@@ -10530,7 +10530,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             tool_name: tc.function.name.clone(),
                             success: false,
                             duration_ms: 0,
-                            error_message: Some("执行失败".to_string()),
+                            error_message: Some(format!("工具不存在: {}", tc.function.name)),
                         })
                         .await;
 
@@ -12899,7 +12899,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         tool_name: tc.function.name.clone(),
                                         success: false,
                                         duration_ms: 0,
-                                        error_message: Some("执行失败".to_string()),
+                                        error_message: Some(err_msg.chars().take(200).collect::<String>()),
                                     })
                                     .await;
 
@@ -13360,7 +13360,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 tool_name: tool_name.clone(),
                                 success: false,
                                 duration_ms: 0,
-                                error_message: Some("执行失败".to_string()),
+                                error_message: Some(err_msg.chars().take(200).collect::<String>()),
                             })
                             .await;
 
@@ -16601,10 +16601,9 @@ let compacted_summary_text = match self
                 tool_name: tc.function.name.clone(),
                 success: false,
                 duration_ms: 0,
-                error_message: Some("执行失败".to_string()),
+                error_message: Some(error_msg.clone()),
             })
             .await;
-
         let error_feedback = format!("工具执行失败: {}", error_msg);
         self.messages.push(ChatMessage::tool_result(&tc.id, &error_feedback));
 

@@ -151,16 +151,6 @@ const PRUNE_PROTECTED_TOOLS: &[&str] = &[
     "search_in_file",
 ];
 
-/// PRUNE_MINIMUM_SAVED_CHARS：prune 剪枝收益阈值（字符）
-///
-/// 借鉴 MiMo-Code prune.ts PRUNE_MINIMUM = 20_000（按 token），折算到字符约 80KB。
-/// 但 MiMo 是 token 级压缩收益阈值，我们这里是字符级——
-/// 压缩管线对每条消息做软裁剪/硬截断，收益取决于内容长度，不是整条消息删除。
-///
-/// 如果 middle 区域总字符 < 1500（约 375 token），压缩后节省量有限，
-/// 不值得冒打乱 tool_call/tool_result 配对的风险，直接放弃。
-const PRUNE_MINIMUM_SAVED_CHARS: usize = 1_500;
-
 /// 计算"达到常规压缩阈值"时的 token 数
 ///
 /// `threshold = total_capacity * COMPACTION_THRESHOLD_RATIO`
@@ -3036,10 +3026,24 @@ impl ContextManager {
         let mut file_read_count = 0usize;
         const MAX_FULL_FILE_READS: usize = 5; // 最多保留 5 个完整的文件读取结果
 
+        // 收藏任务连续性关键信息，防止折叠时把用户指令与任务规划一并丢光
+        //（"失忆"修复：此前折叠分支把所有 middle 消息替换为纯计数摘要，
+        //  用户在上一轮给出的 P0/P1/P2 规划会被整体丢弃，导致下一轮"忘了任务"）
+        let mut first_user_text: Option<String> = None;      // 最早的根任务指令
+        let mut last_user_text: Option<String> = None;       // 最近的用户指令
+        let mut first_assistant_text: Option<String> = None; // 最早助手陈述（通常是方案/规划）
+        let mut last_assistant_text: Option<String> = None;  // 最近助手陈述（通常是进度/总结）
+        const COLLAPSE_KEEP_TEXT_CAP: usize = 900; // 每条在折叠摘要中保留的最大字符数
+
         for msg in middle_msgs {
             match msg.role.as_str() {
                 "user" => {
                     user_msg_count += 1;
+                    let user_raw = msg.content.as_text().to_string();
+                    if first_user_text.is_none() {
+                        first_user_text = Some(user_raw.clone());
+                    }
+                    last_user_text = Some(user_raw);
                     // 用户消息压缩：借鉴 MiMo truncateVerbatimUserMsg 头尾保留策略
                     // 头部 60% + 尾部 30%，中间省略标记。保留开头意图和结尾关键细节
                     let text = msg.content.as_text();
@@ -3074,6 +3078,13 @@ impl ContextManager {
                     }
                     // 助手消息压缩到压力对应的字符上限
                     let text = msg.content.as_text();
+                    if !text.trim().is_empty() {
+                        let t = text.to_string();
+                        if first_assistant_text.is_none() {
+                            first_assistant_text = Some(t.clone());
+                        }
+                        last_assistant_text = Some(t);
+                    }
                     if text.len() > assistant_limit {
                         let truncate_at = content_char_boundary(&text, assistant_limit);
                         compressed_middle.push(ChatMessage {
@@ -3196,6 +3207,43 @@ impl ContextManager {
                 "[历史消息摘要: {} 条用户消息, {} 条工具结果已压缩]",
                 user_msg_count, tool_msg_count
             );
+            // "失忆"修复：折叠时保留用户指令与助手方案/进展，防止后续轮次丢失任务上下文
+            // 恰好一条（first==last）时不重复输出
+            let mut pushed_cap = |label: &str, text: &str| {
+                if text.trim().is_empty() {
+                    return;
+                }
+                let capped = if text.chars().count() > COLLAPSE_KEEP_TEXT_CAP {
+                    let cut: String = text.chars().take(COLLAPSE_KEEP_TEXT_CAP).collect();
+                    format!("{}…", cut)
+                } else {
+                    text.to_string()
+                };
+                summary.push_str("\n");
+                summary.push_str(label);
+                summary.push_str(":\n");
+                summary.push_str(&capped);
+                summary.push('\n');
+            };
+            // 方案/规划（最早助手陈述）通常承载 P0/P1/P2 等任务拆分，必须保留
+            if let Some(ref a) = first_assistant_text {
+                pushed_cap("[规划/方案（助手最早陈述）]", a);
+            }
+            // 根任务指令
+            if let Some(ref u) = first_user_text {
+                pushed_cap("[根任务（最早用户指令）]", u);
+            }
+            // 最近的进展/总结 + 最近用户指令（避免与上面重复输出）
+            if let Some(ref a) = last_assistant_text {
+                if Some(a) != first_assistant_text.as_ref() {
+                    pushed_cap("[最近进展（助手最近陈述）]", a);
+                }
+            }
+            if let Some(ref u) = last_user_text {
+                if Some(u) != first_user_text.as_ref() {
+                    pushed_cap("[最近用户指令]", u);
+                }
+            }
             // 在摘要中保留文件读取元信息，防止 LLM 重复读取文件
             if !file_read_metas.is_empty() {
                 summary.push_str("\n[文件读取记录]:\n");

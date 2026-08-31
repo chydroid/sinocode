@@ -4496,12 +4496,39 @@ async fn execute_edit_file(
     let full_path = resolve_path(file_path, context)?;
 
     // 读取文件内容
-    let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "edit_file".to_string(),
-            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+    let content = match tokio::fs::read_to_string(&full_path).await {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 路径臆造修复：与 read_file 一致，文件不存在时给出同 basename 候选，
+            // 防止模型因路径拼写错误反复失败（如 public/exam/x.php 实际在 src/Views/front/x.php）
+            let suggestions = find_similar_files_deep(&full_path, &context.working_dir);
+            let msg = if suggestions.is_empty() {
+                format!(
+                    "文件 '{}' 不存在。请先用 list_directory 或 glob 查看项目实际目录结构，\
+                     再编辑真实存在的文件，不要臆造路径。",
+                    full_path.display()
+                )
+            } else {
+                format!(
+                    "文件 '{}' 不存在。你是否想找:\n{}\n\
+                     若都不是，请先用 list_directory 或 glob 查看项目实际目录结构，\
+                     然后重试编辑（path 请用项目真实相对路径）。",
+                    full_path.display(),
+                    suggestions.join("\n")
+                )
+            };
+            return Err(ToolError::ExecutionFailed {
+                tool: "edit_file".to_string(),
+                message: msg,
+            });
         }
-    })?;
+        Err(e) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "edit_file".to_string(),
+                message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+            });
+        }
+    };
 
     // 查找 old_str 的匹配次数
     let match_count = content.matches(old_str).count();

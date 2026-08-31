@@ -32,6 +32,17 @@ fn saturating_u32(v: u64) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
 }
 
+/// 将 temperature 四舍五入保留 2 位小数。
+///
+/// 部分 OpenAI 兼容网关（如 SCNet2、Agnes）严格要求 temperature 小数点位数
+/// 不超过 2 位，超出即返回 HTTP 400（code 1210）。f32 在与 serde_json 序列化、
+/// 或经由 f64 中间转换时可能产生浮点噪声（如 0.2 → 0.2000000029802322），
+/// 因此在写入请求体前统一四舍五入到 2 位小数。
+#[inline]
+fn round_temperature(t: f32) -> f32 {
+    (t * 100.0).round() / 100.0
+}
+
 /// 从 serde Value 提取 u64 后做饱和 u32 转换。
 /// 用于统一处理 provider 响应的 token 计数，避免重复的 `as_u64().unwrap_or(0) as u32` 模式。
 #[inline]
@@ -1419,7 +1430,7 @@ impl ModelProvider for OpenAiProvider {
             body["max_tokens"] = serde_json::json!(max_tokens);
         }
         if let Some(temperature) = request.temperature {
-            body["temperature"] = serde_json::json!(temperature);
+            body["temperature"] = serde_json::json!(round_temperature(temperature));
         }
 
         tracing::debug!("OpenAI API 请求: {} ({} 条消息)", request.model, request.messages.len());
@@ -1475,7 +1486,7 @@ impl ModelProvider for OpenAiProvider {
             body["max_tokens"] = serde_json::json!(max_tokens);
         }
         if let Some(temperature) = request.temperature {
-            body["temperature"] = serde_json::json!(temperature);
+            body["temperature"] = serde_json::json!(round_temperature(temperature));
         }
 
         // 默认不发送 stream_options（国内聚合网关普遍不识别此参数，会返回误导性 400）。
@@ -1966,7 +1977,7 @@ impl ModelProvider for AnthropicProvider {
             // thinking 启用时强制 temperature=1.0（Anthropic API 要求）
             body["temperature"] = serde_json::json!(1.0);
         } else if let Some(temperature) = request.temperature {
-            body["temperature"] = serde_json::json!(temperature);
+            body["temperature"] = serde_json::json!(round_temperature(temperature));
         }
 
         // 如果启用了扩展思考，添加 thinking 参数
@@ -2180,7 +2191,7 @@ impl ModelProvider for AnthropicProvider {
         if thinking_enabled {
             body["temperature"] = serde_json::json!(1.0);
         } else if let Some(temperature) = request.temperature {
-            body["temperature"] = serde_json::json!(temperature);
+            body["temperature"] = serde_json::json!(round_temperature(temperature));
         }
 
         // 扩展思考
@@ -2771,7 +2782,7 @@ impl GeminiProvider {
             gen_config["maxOutputTokens"] = serde_json::json!(max_tokens);
         }
         if let Some(temperature) = request.temperature {
-            gen_config["temperature"] = serde_json::json!(temperature);
+            gen_config["temperature"] = serde_json::json!(round_temperature(temperature));
         }
         if let Some(ref stop) = request.stop {
             if !stop.is_empty() {
@@ -3682,7 +3693,7 @@ impl ModelProvider for WenxinProvider {
             body["max_output_tokens"] = serde_json::json!(max_tokens);
         }
         if let Some(temperature) = request.temperature {
-            body["temperature"] = serde_json::json!(temperature);
+            body["temperature"] = serde_json::json!(round_temperature(temperature));
         }
 
         tracing::debug!("文心一言 API 请求: {} ({} 条消息)", request.model, request.messages.len());
@@ -3778,7 +3789,7 @@ impl ModelProvider for WenxinProvider {
             body["max_output_tokens"] = serde_json::json!(max_tokens);
         }
         if let Some(temperature) = request.temperature {
-            body["temperature"] = serde_json::json!(temperature);
+            body["temperature"] = serde_json::json!(round_temperature(temperature));
         }
 
         tracing::debug!(
@@ -4523,7 +4534,7 @@ impl ModelProvider for BedrockProvider {
         }
 
         if let Some(temperature) = request.temperature {
-            body["inferenceConfig"]["temperature"] = serde_json::json!(temperature);
+            body["inferenceConfig"]["temperature"] = serde_json::json!(round_temperature(temperature));
         }
 
         let body_bytes =
@@ -4678,7 +4689,7 @@ impl ModelProvider for BedrockProvider {
         }
 
         if let Some(temperature) = request.temperature {
-            body["inferenceConfig"]["temperature"] = serde_json::json!(temperature);
+            body["inferenceConfig"]["temperature"] = serde_json::json!(round_temperature(temperature));
         }
 
         let body_bytes =

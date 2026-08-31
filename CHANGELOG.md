@@ -4,6 +4,40 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.192] - 2026-09-01
+
+### 跨轮"失忆"修复（任务规划丢失）+ 工具失败信息透传闭合 + CLI temperature 精度 400
+
+**Bug 1 — 上一轮 P0/P1/P2 规划在上下文折叠时被整体丢弃（"失忆"）**
+
+`snip_compact_if_needed` 的折叠分支在中间消息过多时，会把 middle 区整体替换为"仅含消息计数"的纯摘要，用户上一轮下达的根任务（"给出界面提升方案"）与助手的 P0→P1→P2 实施规划被一并丢失，导致下一轮模型"忘了任务"、反复提示"没有找到 P0/P1 任务记录"。
+
+修复（context.rs）：
+- 折叠前收藏任务连续性关键信息：最早/最近的用户指令、最早/最近的助手陈述（方案规划通常承载在最早助手陈述中）
+- 折叠摘要末尾追加四个区块：`[规划/方案]`、`[根任务]`、`[最近进展]`、`[最近用户指令]`，各区块上限 900 字符（`COLLAPSE_KEEP_TEXT_CAP`）
+- 清理已不再引用的 `PRUNE_MINIMUM_SAVED_CHARS` 常量及遗留文档注释
+
+**Bug 2 — 工具调用失败详情被泛化为"执行失败"（不可诊断）**
+
+多处 `ToolCallFinished` 直接把 error_message 写死为字符串 `"执行失败"`，无论工具为何失败，Agent 都只拿到一句空泛提示，无法据此纠正路径/参数，导致 edit_file 等工具反复失败。
+
+修复（agent.rs）：
+- 工具不存在分支：`error_message = "工具不存在: {name}"`（原来错误写"执行失败"）
+- 并行/串行工具调用 Err 分支：透传真实 `err_msg`（截断 200 字符）
+- 断路器 Open 分支：透传给具体 `error_msg`，不再写死"执行失败"
+
+**Bug 3 — edit_file 读不到文件时不提示候选路径（路径臆造反复失败）**
+
+edit_file 文件不存在时只报"读取文件失败"，模型因不知真实目录不断臆造路径（如 `public/exam/*` 实际在 `src/Views/front/*`）。
+
+修复（executor.rs）：文件不存在（NotFound）时复用 `find_similar_files_deep` 给出同 basename 候选路径，并提示先用 list_directory/glob 查看真实结构。
+
+**Bug 4 — CLI 切换模型后 temperature 触发 HTTP 400（限制小数点2位）**
+
+切换模型/提供商后，temperature 序列化时 f32 经转换产生浮点噪声（如 0.2 → 0.2000000029802322），CLI 一调用即 `HTTP 400 Bad Request: temperature 参数非法，限制小数点[2]位`。
+
+修复（provider.rs）：新增 `round_temperature(t)` 将温度统一四舍五入保留 2 位小数，覆盖所有 provider 的 temperature 序列化点（OpenAI 兼容、Anthropic、Bedrock、AWS）。
+
 ## [CLI/GUI 1.0.191] - 2026-09-01
 
 ### ToolCallFinished 事件缺失 error_message 导致失败不可诊断 + API Key 编辑留空保存失败
