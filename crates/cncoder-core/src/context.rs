@@ -1899,7 +1899,7 @@ impl ContextManager {
             auto_compact_threshold: 0.92,
             summary_hierarchy: Vec::new(),
             session_summary: None,
-            session_summary_threshold: 3,
+            session_summary_threshold: 5,
             session_id: None,
             task_goal: None,
         }
@@ -1918,7 +1918,7 @@ impl ContextManager {
             auto_compact_threshold: auto_compact_threshold.clamp(0.5, 0.99),
             summary_hierarchy: Vec::new(),
             session_summary: None,
-            session_summary_threshold: 3,
+            session_summary_threshold: 5,
             session_id: None,
             task_goal: None,
         }
@@ -2195,8 +2195,8 @@ impl ContextManager {
             combined.push_str("\n\n");
         }
 
-        // 限制 session 摘要总长度（最多 2000 字符）
-        combined = truncate_str(&combined, 2000);
+        // 限制 session 摘要总长度（最多 3500 字符，原 2000 对多层合并后信息密度过高）
+        combined = truncate_str(&combined, 3500);
 
         self.session_summary = Some(combined);
         self.summary_hierarchy.clear();
@@ -2248,6 +2248,35 @@ impl ContextManager {
                                         "write_file" | "edit_file" | "apply_patch"
                                             if !modified_files.contains(&p) => { modified_files.push(p); }
                                         _ => {}
+                                    }
+                                }
+                            } else {
+                                // JSON 解析失败时尝试从原始参数字符串中提取路径（fallback）
+                                // 匹配 file_path="..." 或 path="..." 模式
+                                let arg_str = &tc.function.arguments;
+                                let path_candidates = ["file_path=", "path="];
+                                for prefix in &path_candidates {
+                                    if let Some(pos) = arg_str.find(prefix) {
+                                        let rest = &arg_str[pos + prefix.len()..];
+                                        let end = rest.find(['"', '}', ','])
+                                            .map(|e| e + pos + prefix.len())
+                                            .unwrap_or(arg_str.len());
+                                        let extracted = &arg_str[pos + prefix.len()..end];
+                                        if extracted.contains('/') || extracted.contains('\\') {
+                                            let p = extracted.to_string();
+                                            match name.as_str() {
+                                                "read_file" | "read_file_lines" | "grep_search"
+                                                | "search_files" | "search_content" => {
+                                                    if !read_files.contains(&p) { read_files.push(p); }
+                                                }
+                                                "write_file" | "edit_file" | "apply_patch"
+                                                    if !modified_files.contains(&p) => {
+                                                        modified_files.push(p);
+                                                    }
+                                                _ => {}
+                                            }
+                                        }
+                                        break;
                                     }
                                 }
                             }
@@ -2858,7 +2887,7 @@ impl ContextManager {
     /// - 始终保留系统消息
     /// - 始终保留最近 N 条消息（N = keep_recent_count）
     /// - 中间消息：保留用户消息的摘要，移除冗长的工具结果
-    /// 根据上下文压力等级返回对应的截断预算
+    /// - 根据上下文压力等级返回对应的截断预算
     ///
     /// 借鉴 MiMo-Code overflow.ts 的 4 级 pressureLevel 策略：
     /// - pressure 0（<50%）：空闲，完全不裁剪历史消息
@@ -3024,7 +3053,7 @@ impl ContextManager {
         let mut tool_msg_count = 0usize;
         let mut file_read_metas = Vec::new();
         let mut file_read_count = 0usize;
-        const MAX_FULL_FILE_READS: usize = 5; // 最多保留 5 个完整的文件读取结果
+        const MAX_FULL_FILE_READS: usize = 10; // 最多保留 10 个完整的文件读取结果（原 5 对大型项目偏紧）
 
         // 收藏任务连续性关键信息，防止折叠时把用户指令与任务规划一并丢光
         //（"失忆"修复：此前折叠分支把所有 middle 消息替换为纯计数摘要，
@@ -3219,7 +3248,7 @@ impl ContextManager {
                 } else {
                     text.to_string()
                 };
-                summary.push_str("\n");
+                summary.push('\n');
                 summary.push_str(label);
                 summary.push_str(":\n");
                 summary.push_str(&capped);
@@ -3362,8 +3391,8 @@ impl ContextManager {
 
             let text = msg.content.as_text();
             let original_len = text.len();
-            if original_len < 2000 {
-                continue; // 短结果不需要微压缩
+            if original_len < 1000 {
+                continue; // 短结果不需要微压缩（原 2000 偏低，1000 覆盖中等长度工具输出）
             }
 
             let compacted = microcompact_tool_output(&text);
@@ -3758,7 +3787,7 @@ impl ContextManager {
         // 保留"头部（任务发起与早期决策）+ 尾部（最近进展）"，中间截断。
         let max_prompt_chars = {
             let capacity = self.builder.budget().total_capacity;
-            ((capacity as f64 * 0.70) as usize).clamp(8_000, 200_000)
+            ((capacity as f64 * 0.70) as usize).clamp(8_000, 100_000)
         };
         if conversation_text.len() > max_prompt_chars {
             let head_len = max_prompt_chars * 2 / 5;
