@@ -4,6 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.190] - 2026-09-01
+
+### 系统性修复 Schema required+alias 不匹配 + http_request 放行 localhost
+
+全量扫描 90 个工具 Schema，发现 8 处系统性问题：Schema `required` 强制主字段名存在，但同时定义了别名字段。JSON Schema 的 `required` 关键字只做字段名精确匹配，不理解别名语义，导致模型只传别名时被 schema 校验层 dur=0ms 拒绝。
+
+**修复 6 个工具 Schema required 置空**（executor 端已有参数提取函数做真正的必填校验）：
+- grep_search: `required=["pattern"]` → `[]`（模型常传 query/search）
+- search_files/search_content/web_search: 同上
+- move_file/copy_file: `required=["source", "destination"]` → `[]`
+
+**http_request SSRF 放行 localhost**：resolve_and_check_ssrf 新增 allow_loopback 参数，http_request 传 true 允许 localhost/127.0.0.1/::1（用于本地 API 测试），web_fetch 仍保持严格 SSRF 防护。
+
 ## [CLI/GUI 1.0.189] - 2026-09-01
 
 ### 工具调用健壮性全面修复（根因诊断 + 兼容层加固）

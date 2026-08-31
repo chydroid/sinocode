@@ -8107,7 +8107,7 @@ async fn execute_web_fetch(
         tool: "web_fetch".to_string(),
         message: "URL 缺少 host".to_string(),
     })?;
-    let safe_ip = resolve_and_check_ssrf(host)
+    let safe_ip = resolve_and_check_ssrf(host, false)
         .await
         .map_err(|msg| ToolError::InvalidArguments {
             tool: "web_fetch".to_string(),
@@ -8269,7 +8269,7 @@ async fn execute_http_request(
         tool: "http_request".to_string(),
         message: "URL 缺少 host".to_string(),
     })?;
-    let safe_ip = resolve_and_check_ssrf(host)
+    let safe_ip = resolve_and_check_ssrf(host, true)
         .await
         .map_err(|msg| ToolError::InvalidArguments {
             tool: "http_request".to_string(),
@@ -9730,8 +9730,22 @@ fn ip_is_internal(ip: &std::net::IpAddr) -> bool {
 /// # 返回
 /// - `Ok(IpAddr)`：host 通过 SSRF 校验，返回预解析的首个安全 IP（用于 resolve 固定）
 /// - `Err(String)`：拒绝原因（调用方包装为对应 ToolError）
-pub(crate) async fn resolve_and_check_ssrf(host: &str) -> Result<std::net::IpAddr, String> {
-    // 云元数据端点 / localhost 等字面量快速拒绝（无需 DNS）
+pub(crate) async fn resolve_and_check_ssrf(host: &str, allow_loopback: bool) -> Result<std::net::IpAddr, String> {
+    // 若允许 loopback，localhost / 127.0.0.1 / ::1 直接放行
+    if allow_loopback {
+        let h = host.trim_end_matches('.');
+        if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+            return Ok(std::net::IpAddr::from([127, 0, 0, 1]));
+        }
+        // 127.0.0.0/8 整个 loopback 段都放行
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if ip.is_loopback() {
+                return Ok(ip);
+            }
+        }
+    }
+
+    // 云元数据端点 / 内网等快速拒绝（无需 DNS）
     if is_internal_address(host, false) {
         return Err(format!("出于安全考虑，不允许访问内网地址: {}", host));
     }
@@ -16997,20 +17011,34 @@ mod tests {
     // ── http_request 测试 ──
 
     #[tokio::test]
-    async fn test_http_request_ssrf_localhost_blocked() {
+    async fn test_http_request_ssrf_localhost_allowed() {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = test_context(temp_dir.path());
 
-        // localhost 应被 SSRF 防护拦截
+        // http_request 允许 localhost（用于本地 API 测试），不应被 SSRF 拦截
         let args = serde_json::json!({"url": "http://localhost:8080/api"});
         let result = execute_http_request(&args, &context).await;
-        assert!(result.is_err(), "localhost 应被 SSRF 拦截");
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("内网") || err_msg.contains("安全"),
-            "错误信息应提示安全拦截，实际: {}",
-            err_msg
-        );
+        // 允许进入执行阶段——即使连接失败也不是 SSRF 拦截
+        if let Err(e) = result {
+            let err_msg = e.to_string();
+            assert!(
+                !err_msg.contains("内网") && !err_msg.contains("安全"),
+                "localhost 不应被 SSRF 拦截，实际: {}",
+                err_msg
+            );
+        }
+
+        // 127.0.0.1 同理
+        let args = serde_json::json!({"url": "http://127.0.0.1:8080/api"});
+        let result = execute_http_request(&args, &context).await;
+        if let Err(e) = result {
+            let err_msg = e.to_string();
+            assert!(
+                !err_msg.contains("内网") && !err_msg.contains("安全"),
+                "127.0.0.1 不应被 SSRF 拦截，实际: {}",
+                err_msg
+            );
+        }
     }
 
     #[tokio::test]

@@ -835,9 +835,9 @@ export default function Layout() {
           </>
         )}
 
-        {/* 中间区域：编辑器或仪表盘或 DiffViewer + 终端（纯交互模式下隐藏） */}
-        {!focusMode && (
-          <div className="flex-1 flex flex-col overflow-hidden bg-surface-middle">
+        {/* 中间区域：编辑器或仪表盘或 DiffViewer + 终端
+            —— 始终挂载（保证 Editor Tab 容器监听 open-tool-tab 事件），focusMode 时用 CSS 隐藏 */}
+        <div className={`flex-1 flex flex-col overflow-hidden bg-surface-middle ${focusMode ? "hidden" : ""}`}>
             <div className="flex-1 overflow-hidden">
               {dashboardVisible ? (
                 <Dashboard />
@@ -906,7 +906,6 @@ export default function Layout() {
               </>
             )}
           </div>
-        )}
 
         {/* 右侧面板：仪表盘模式下不卸载 ChatPanel，仅用 CSS 隐藏 */}
         {!rightPanelCollapsed && (

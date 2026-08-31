@@ -718,7 +718,7 @@ impl ToolRegistry {
                     "search": {"type": "string", "description": "glob 模式（别名: pattern）"},
                     "path": {"type": "string", "description": "搜索根目录"}, "file_path": {"type": "string", "description": "搜索根目录"}
                 },
-                "required": ["pattern"]
+                "required": []
             })),
         )?;
 
@@ -739,7 +739,7 @@ impl ToolRegistry {
                     "path": {"type": "string", "description": "搜索路径（文件或目录）"}, "file_path": {"type": "string", "description": "搜索路径（文件或目录）"},
                     "glob": {"type": "string", "description": "文件过滤 glob"}
                 },
-                "required": ["pattern"]
+                "required": []
             })),
         )?;
 
@@ -902,7 +902,7 @@ impl ToolRegistry {
                     "search": {"type": "string", "description": "搜索查询（别名: query）"},
                     "num": {"type": "integer", "description": "结果数量", "default": 5}
                 },
-                "required": ["query"]
+                "required": []
             })),
         )?;
 
@@ -1098,7 +1098,7 @@ impl ToolRegistry {
                     "destination": {"type": "string", "description": "目标文件路径"},
                     "dst": {"type": "string", "description": "目标文件路径（别名: destination）"}
                 },
-                "required": ["source", "destination"]
+                "required": []
             })),
         )?;
 
@@ -1118,7 +1118,7 @@ impl ToolRegistry {
                     "destination": {"type": "string", "description": "目标文件路径"},
                     "dst": {"type": "string", "description": "目标文件路径（别名: destination）"}
                 },
-                "required": ["source", "destination"]
+                "required": []
             })),
         )?;
 
@@ -1446,7 +1446,7 @@ impl ToolRegistry {
                     "file_pattern": {"type": "string", "description": "文件过滤 glob 模式（别名: include/glob）"},
                     "case_insensitive": {"type": "boolean", "description": "是否忽略大小写", "default": false}
                 },
-                "required": ["pattern"]
+                "required": []
             })),
         )?;
 
