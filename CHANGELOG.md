@@ -4,6 +4,26 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.189] - 2026-09-01
+
+### 工具调用健壮性全面修复（根因诊断 + 兼容层加固）
+
+基于 17 点后会话日志（57 次工具失败）的系统诊断，修复当前代码中仍存在的 schema/executor 不一致和模型参数误传问题。
+
+**诊断结论**（分析 57 次失败事件）：
+- 26 次为旧版本遗留（edit_file 用 old_string/new_string 别名、multi_file_edit 缺 required 等，v1.0.184-188 已修）
+- 12 次为模型 hallucination（不存在的文件、目录当文件、end_line < start_line）
+- 2 次 MCP Playwright 超时（目标 URL localhost:8000 未启动）
+- **当前代码仍有 2 个真正需要修的 bug**：
+
+- **multi_edit 外层 file 参数强制 required**：schema 中 `required: ["file", "edits"]` 要求外层必须有 file，但模型经常把 multi_edit 当 multi_file_edit 用，在 edits 每项里放 file_path 而忘了外层 file，导致 schema 校验层直接 dur=0 拒绝（session 中 event[6115]/[6120]/[6125]/[6483]/[6511]/[6644] 共 6 次）。修复：schema required 改为 `["edits"]`，executor 先取外层 `file`/`file_path`，缺失则从 `edits[0].file_path` 推断，都没有才报错。同时 executor 接受 `file`/`file_path` 别名。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs#L605-L645) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs#L5055-L5093)）
+- **git_diff schema 与 executor 参数名完全对不上**：schema 只定义了 `staged: boolean`，但 executor 取的是 `args: string`（模型根本没传）。executor 把空字符串传给 `git diff ""` 虽然通常不会报错，但 staged 开关完全被忽略，额外 args 也无法传递。修复：schema 同时定义 `staged` + `args` + `intent`（容忍模型多传 intent），executor 正确处理 staged（加 `--staged` 开关）和额外 args（按空格分割追加）。
+
+### 工程质量提升
+
+- **全量 session 日志工具失败根因分类**：确认 39 次 dur=0 失败中，真正由 schema 校验拦截的只有 multi_edit（file required）这一类；其余都是旧版本调用或模型 hallucination。模型多传 `intent` 字段在所有未显式设 `additionalProperties: false` 的 schema 中都被 JSON Schema 默认规则容忍。
+- **所有 edit 类工具参数别名已全覆盖**：edit_file、multi_edit、multi_file_edit 均支持 old_str/old_string、new_str/new_string、file_path/path 级联 fallback，required 仅保留 edits（multi_edit/multi_file_edit）或置空（edit_file）。
+
 ## [CLI/GUI 1.0.188] - 2026-08-31
 
 ### 双重总结修复 + 工具参数别名补全

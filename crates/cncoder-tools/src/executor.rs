@@ -5056,11 +5056,6 @@ async fn execute_multi_edit(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file = get_string_arg(args, "file").map_err(|_| ToolError::InvalidArguments {
-        tool: "multi_edit".to_string(),
-        message: "缺少必需参数 file".to_string(),
-    })?;
-
     let edits = args
         .get("edits")
         .and_then(|v| v.as_array())
@@ -5076,6 +5071,24 @@ async fn execute_multi_edit(
             message: "edits 不能为空数组".to_string(),
         });
     }
+
+    // R43: file 改为可选——先取外层 file/file_path，缺失则从 edits[0].file_path 推断。
+    // 模型经常把 multi_edit 当作 multi_file_edit 用，在 edits 每项里放 file_path 而忘了
+    // 外层 file，强制 required 会在 schema 校验层直接 dur=0 拒绝调用。
+    let file = args
+        .get("file").or_else(|| args.get("file_path"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            // 回退：从第一个 edit 项取 file_path/path
+            edits.first()
+                .and_then(|e| e.get("file_path"))
+                .or_else(|| edits.first().and_then(|e| e.get("path")))
+                .and_then(|v| v.as_str())
+        })
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "multi_edit".to_string(),
+            message: "缺少文件路径参数：请提供外层 file/file_path，或在 edits 每项中提供 file_path".to_string(),
+        })?;
 
     let full_path = resolve_path(file, context)?;
 
@@ -7787,10 +7800,22 @@ async fn execute_git_diff(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let diff_args = get_optional_string_arg(args, "args").unwrap_or("");
-    let output = command_no_window("git")
-        .args(["diff"])
-        .arg(diff_args)
+    // R43: 正确处理 staged 开关 + 可选额外 args（与 Schema 对齐）
+    let staged = args.get("staged").and_then(|v| v.as_bool()).unwrap_or(false);
+    let extra_args = get_optional_string_arg(args, "args").unwrap_or("");
+
+    let mut cmd = command_no_window("git");
+    cmd.arg("diff");
+    if staged {
+        cmd.arg("--staged");
+    }
+    if !extra_args.trim().is_empty() {
+        // 简单分割空格分隔的参数（不支持引号内空格，但 git diff 参数很少需要）
+        for part in extra_args.trim().split_whitespace() {
+            cmd.arg(part);
+        }
+    }
+    let output = cmd
         .current_dir(&context.working_dir)
         .output()
         .await

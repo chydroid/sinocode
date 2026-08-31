@@ -613,13 +613,15 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file": {"type": "string", "description": "要编辑的文件路径"},
+                    "file": {"type": "string", "description": "要编辑的文件路径（优先使用；若未传则尝试从 edits[0].file_path 推断）"},
+                    "file_path": {"type": "string", "description": "要编辑的文件路径（别名: file）"},
                     "edits": {
                         "type": "array",
                         "description": "编辑操作列表，按顺序依次应用",
                         "items": {
                             "type": "object",
                             "properties": {
+                                "file_path": {"type": "string", "description": "文件路径（可选：若外层 file 未传，executor 会尝试从此字段推断）"},
                                 "old_text": {"type": "string", "description": "要查找的文本"},
                                 "old_str": {"type": "string", "description": "要查找的文本（别名: old_text）"},
                                 "old_string": {"type": "string", "description": "要查找的文本（别名: old_text）"},
@@ -634,7 +636,11 @@ impl ToolRegistry {
                         }
                     }
                 },
-                "required": ["file", "edits"]
+                // required 仅保留 edits；file 改为可选——executor 先取外层 file/file_path，
+                // 缺失则从 edits[0].file_path 推断。模型经常把 multi_edit 当作 multi_file_edit
+                // 用，在 edits 每项里放 file_path 而忘了外层 file，强制 required 会在 schema 校验层
+                // 直接 dur=0 拒绝调用。
+                "required": ["edits"]
             })),
         )?;
 
@@ -860,7 +866,9 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "staged": {"type": "boolean", "description": "是否只查看已暂存的变更"}
+                    "staged": {"type": "boolean", "description": "是否只查看已暂存的变更（默认 false）"},
+                    "args": {"type": "string", "description": "额外传递给 'git diff' 的参数（如 '--stat'、'HEAD~1'、'src/'）"},
+                    "intent": {"type": "string", "description": "操作意图说明（不影响执行，仅用于 LLM 自我提示）"}
                 }
             })),
         )?;
