@@ -11963,23 +11963,33 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             );
         }
 
-        // 4. 强完成信号 + 任务状态验证
-        // detect_task_completion 已包含强完成信号和弱完成信号的检测
-        // 关键修复：即使检测到完成信号，也需要验证任务树状态
-        // 如果任务树显示有未完成任务，且没有明确的完成验证（如测试通过、文件创建），
-        // 则判定为未完成，强制模型继续工作
+        // 4. 完成信号处理
+        // v1.0.188: 区分「强总结信号」和「弱完成信号」：
+        //   - 强总结信号（<summary-start>、## 任务完成、## 总结 等）= 模型已显式生成完整总结，
+        //     无论 task_tree 状态如何，直接放行 Completed，避免强制再输出第二次总结。
+        //   - 弱完成信号（"已完成"、"完成了" 等简短表述）= 可能是模型偷懒，结合 task_tree 检查。
         if Self::detect_task_completion(content_trimmed) {
-            // 检查任务树：如果有未完成任务，且模型没有进行验证性工作，
-            // 则认为模型可能误判任务完成，注入续写提示
+            // 模型已输出规范总结标签 → 直接放行，不再做 task_tree 二次检查
+            // 这是修复"双重总结"的关键：模型已花 token 生成总结，不应被要求再生成一次
+            let has_strong_summary_tag = content_lower.contains("<summary-start>")
+                || content_lower.contains("## 任务完成")
+                || content_lower.contains("## 总结")
+                || content_lower.contains("## 已完成")
+                || content_lower.contains("## 完成");
+            if has_strong_summary_tag {
+                return GoalGateVerdict::Completed;
+            }
+
+            // 弱完成信号：仍需验证 task_tree 状态
             let has_incomplete_tasks = self.task_tree.total_count() > self.task_tree.completed_count();
-            
+
             // 检查模型是否做了验证性工作（最近的工具调用是否是测试/检查类工具）
             let recent_tools_are_verification = self.recent_tools_are_verification();
-            
+
             // 如果有未完成任务，且没有验证性工作，则强制继续
             if has_incomplete_tasks && !recent_tools_are_verification && self.state.iteration > 2 {
                 warn!(
-                    "Goal Gate：检测到完成信号但任务树显示有未完成任务，注入续写提示"
+                    "Goal Gate：弱完成信号但任务树显示有未完成任务，注入续写提示"
                 );
                 self.state.goal_gate_react_count += 1;
                 return GoalGateVerdict::NeedsMoreWork(
@@ -11992,7 +12002,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                      在完成所有工作并进行验证后，再输出最终总结。".to_string()
                 );
             }
-            
+
             return GoalGateVerdict::Completed;
         }
 

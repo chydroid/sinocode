@@ -4,6 +4,14 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.188] - 2026-08-31
+
+### 双重总结修复 + 工具参数别名补全
+
+- **Goal Gate 规则 4 区分强/弱完成信号**（修复任务完成后输出两次总结）：模型已显式生成 `<summary-start>`/`## 任务完成`/`## 总结` 等强总结标签时，无论 task_tree 状态如何，直接放行 Completed，不再强制注入续写提示让模型再生成第二次总结。此前统一做 task_tree 二次检查，只要任务树有未完成子项就判 NeedsMoreWork，导致模型连续多次输出几乎相同的总结。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L11966-L12007)）
+- **multi_edit schema required 置空 + 参数别名补全**：此前 registry 中 `required: ["old_text", "new_text"]` 强制主参数名，executor 只认 `old_text`/`new_text`，模型一旦用 `old_str`/`old_string`/`new_str`/`new_string`（与 multi_file_edit 的字段名混用）就会在 schema 校验层被拒（duration_ms=0），连续失败触发"已自动停止推理"。现 registry 加全 6 个别名 property，required 置空，executor 加 `.or_else(|| edit.get("old_str")).or_else(|| edit.get("old_string"))` 级联 fallback。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs#L605-L639) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs#L5105-L5126)）
+- **multi_file_edit description 改为可选**：schema 顶层 required 从 `["description", "edits"]` 改为 `["edits"]`，executor 用 `get_string_arg(...).unwrap_or("multi_file_edit 事务")` 给默认值，避免模型不传 description 时被 schema 校验拒绝。
+
 ## [CLI/GUI 1.0.187] - 2026-08-31
 
 ### 回退到本轮会话之前状态

@@ -5103,20 +5103,26 @@ async fn execute_multi_edit(
     let mut planned_edits: Vec<PlannedEdit> = Vec::new();
 
     for (idx, edit) in edits.iter().enumerate() {
+        // old_text / old_str / old_string 别名兼容（与 edit_file、multi_file_edit 保持一致）
         let old_text = edit
             .get("old_text")
+            .or_else(|| edit.get("old_str"))
+            .or_else(|| edit.get("old_string"))
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidArguments {
                 tool: "multi_edit".to_string(),
-                message: format!("edits[{}].old_text 缺失或非字符串", idx),
+                message: format!("edits[{}].old_text (或 old_str / old_string) 缺失或非字符串", idx),
             })?;
 
+        // new_text / new_str / new_string 别名兼容
         let new_text = edit
             .get("new_text")
+            .or_else(|| edit.get("new_str"))
+            .or_else(|| edit.get("new_string"))
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidArguments {
                 tool: "multi_edit".to_string(),
-                message: format!("edits[{}].new_text 缺失或非字符串", idx),
+                message: format!("edits[{}].new_text (或 new_str / new_string) 缺失或非字符串", idx),
             })?;
 
         if old_text.is_empty() {
@@ -5349,10 +5355,8 @@ async fn execute_multi_file_edit(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let description = get_string_arg(args, "description").map_err(|_| ToolError::InvalidArguments {
-        tool: "multi_file_edit".to_string(),
-        message: "缺少必需参数 description".to_string(),
-    })?;
+    // description 改为可选：缺失时自动生成默认描述，避免因模型不传 description 被拒
+    let description = get_string_arg(args, "description").unwrap_or("multi_file_edit 事务");
 
     let edits = args
         .get("edits")

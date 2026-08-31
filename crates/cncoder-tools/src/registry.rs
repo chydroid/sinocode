@@ -621,10 +621,16 @@ impl ToolRegistry {
                             "type": "object",
                             "properties": {
                                 "old_text": {"type": "string", "description": "要查找的文本"},
+                                "old_str": {"type": "string", "description": "要查找的文本（别名: old_text）"},
+                                "old_string": {"type": "string", "description": "要查找的文本（别名: old_text）"},
                                 "new_text": {"type": "string", "description": "替换为的文本"},
-                                "occurrence": {"type": "integer", "description": "替换第几次出现（1-based），不指定则替换所有"}
+                                "new_str": {"type": "string", "description": "替换为的文本（别名: new_text）"},
+                                "new_string": {"type": "string", "description": "替换为的文本（别名: new_text）"},
+                                "occurrence": {"type": "integer", "description": "替换第几次出现（1-based），不指定则替换第一处"}
                             },
-                            "required": ["old_text", "new_text"]
+                            // required 置空：executor 接受 old_text/old_str/old_string 与
+                            // new_text/new_str/new_string 别名；缺失参数时由 executor 给出清晰错误。
+                            "required": []
                         }
                     }
                 },
@@ -662,7 +668,9 @@ impl ToolRegistry {
                         }
                     }
                 },
-                "required": ["description", "edits"]
+                // description 改为可选：缺失时 executor 自动生成默认描述，
+                // 避免因模型不传 description 导致 schema 校验拒绝（dur=0）。
+                "required": ["edits"]
             })),
         )?;
 
