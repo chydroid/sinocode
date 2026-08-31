@@ -6,6 +6,7 @@
 // =============================================================================
 
 use crate::error::{ToolError, ToolResult};
+use crate::executor::spawn_codegraph_index_for_files;
 use crate::types::{ToolContext, ToolExecutionResult};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -618,6 +619,23 @@ pub async fn execute_apply_patch(
 
     let success_count = results.iter().filter(|r| r.success).count();
     let fail_count = results.len() - success_count;
+
+    // CodeGraph 主动索引：收集成功 patch 的文件全路径
+    let edited_paths: Vec<std::path::PathBuf> = results
+        .iter()
+        .filter(|r| r.success)
+        .filter_map(|r| {
+            let root = std::path::PathBuf::from(&context.working_dir);
+            let full = root.join(&r.file_path);
+            Some(full)
+        })
+        .collect();
+    if !edited_paths.is_empty() {
+        spawn_codegraph_index_for_files(
+            Path::new(&context.working_dir),
+            &edited_paths,
+        );
+    }
 
     let output = serde_json::to_string_pretty(&results)
         .unwrap_or_else(|_| format!("成功: {}, 失败: {}", success_count, fail_count));

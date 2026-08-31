@@ -181,40 +181,38 @@ fn complete_json_brackets(input: &str) -> String {
     result
 }
 
-/// 在专用线程中执行 CodeGraph 的初始化 + 全量索引（首次）或增量同步（之后）。
+/// 在专用线程中执行 CodeGraph 的**首次全量索引**（已存在 db 则静默跳过）。
 ///
-/// 供 `AgentLoop::ensure_codegraph_indexed` 调用，封装阻塞式同步 I/O。
+/// 设计原则：索引是"首次成本"，此后由 `start_codegraph_auto_sync` 常驻后台
+/// 监听文件修改做增量同步（内容哈希，极快）。会话反复 open 不应该重复 sync，
+/// 避免每次启动都做一遍无意义的检查 I/O。
 ///
-/// R41-FIX: 此前用 `is_initialized`（只检查目录存在）区分 init vs open，
-/// 但 GUI 后台索引器的 create_dir_all 会提前创建空目录，导致 Agent 误判
-/// "已初始化"走 open 路径打开空 db 失败。现在统一用 `init_or_open` 幂等入口，
-/// 由 facade 内部根据 db 文件实际状态决定 init 还是 open。
+/// 同步触发时机：
+/// 1. 首次打开项目文件夹 → GUI 后台全量索引（lib.rs 的 codegraph_index_handle）
+/// 2. 文件修改保存后 → `spawn_auto_sync_watcher` 自动增量同步
+/// 3. 模型主动调用 `codegraph_sync` 工具 → 用户显式请求
+///
+/// Agent 会话启动时只确保索引"已存在"，不主动 sync——避免会话内所有会话都触发 sync。
 fn run_blocking_codegraph_index(root: &std::path::Path) -> Result<(), String> {
     use cncoder_codegraph::facade::{is_initialized, CodeGraph};
     use cncoder_codegraph::IndexProgress;
 
-    let was_initialized = is_initialized(root);
-    let cg = CodeGraph::init_or_open(root).map_err(|e| e.to_string())?;
+    // 已存在 db → 直接跳过（运行时 auto_sync 会持续保持新鲜）
+    if is_initialized(root) {
+        debug!("CodeGraph 索引已存在，跳过会话启动时的重复 sync");
+        return Ok(());
+    }
 
-    if was_initialized {
-        let r = cg
-            .sync::<fn(&IndexProgress)>(None)
-            .map_err(|e| e.to_string())?;
-        info!(
-            "CodeGraph 增量同步完成: checked={} added={} modified={} removed={}",
-            r.files_checked, r.files_added, r.files_modified, r.files_removed
-        );
-    } else {
-        let r = cg
-            .index_all::<fn(&IndexProgress)>(None)
-            .map_err(|e| e.to_string())?;
-        info!(
-            "CodeGraph 全量索引完成: {} 文件, {} 节点, {} 边",
-            r.files_indexed, r.nodes_created, r.edges_created
-        );
-        if !r.success {
-            return Err(format!("全量索引未成功: {:?}", r.errors.first()));
-        }
+    let cg = CodeGraph::init_or_open(root).map_err(|e| e.to_string())?;
+    let r = cg
+        .index_all::<fn(&IndexProgress)>(None)
+        .map_err(|e| e.to_string())?;
+    info!(
+        "CodeGraph 首次全量索引完成: {} 文件, {} 节点, {} 边",
+        r.files_indexed, r.nodes_created, r.edges_created
+    );
+    if !r.success {
+        return Err(format!("全量索引未成功: {:?}", r.errors.first()));
     }
     Ok(())
 }
@@ -5418,11 +5416,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             debug!("CodeGraph 未初始化，跳过运行时自动监听");
             return;
         }
-        let poll_ms = if self.config.auto_codegraph_index_timeout_secs == 0 {
-            2000
-        } else {
-            (self.config.auto_codegraph_index_timeout_secs * 250).max(1000)
-        };
+        // 固定 1000ms 轮询间隔：文件系统事件经 debounce 后最多 1 秒内触发增量同步
+        // 独立于 auto_codegraph_index_timeout_secs（那是全量索引超时，与增量无关）
+        let poll_ms = 1000u64;
         match cncoder_codegraph::spawn_auto_sync_watcher(root, poll_ms) {
             Ok(handle) => {
                 self.codegraph_auto_sync = Some(handle);

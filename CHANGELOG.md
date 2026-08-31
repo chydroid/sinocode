@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.186] - 2026-09-01
+
+### CodeGraph 同步时机 + 使用率优化
+
+- **CodeGraph 引导文本精简（55 行 → 20 行）**：此前系统提示中的 CodeGraph 引导长达 55 行，包含 19 个工具的详细速查表和 11 个低频场景映射，模型需要压缩后才能理解核心指令，严重降低遵循意愿。现精简为"强制规则（CodeGraph 是地图，禁止跳过）+ 5 步核心流程 + 5 个高频场景映射 + 与传统工具配合"，删掉所有低频工具详解（hierarchy/dead_code/uncovered/arch_diff/circular 等只在速查中提及），让模型一眼看到核心规则。（[context.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs)）
+- **工具后主动触发 CodeGraph index_files**：edit_file / write_file / multi_file_edit / syntax_aware_edit / apply_patch 这 5 个文件修改工具，成功写盘后立即通过 `spawn_blocking` 异步调用 `CodeGraph::index_files` 增量索引被修改的文件。与运行时文件系统 watcher（1s 轮询）形成双保险——主动触发确保 Agent 自己的修改最快进入索引，watcher 作为兜底覆盖外部修改。（[executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs) / [patch.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/patch.rs)）
+- **poll_ms 轮询间隔修复**：`start_codegraph_auto_sync` 此前用 `auto_codegraph_index_timeout_secs * 250` 计算 watcher 轮询间隔（如 10 秒超时得到 2500ms），与实际轮询需求无关；改为固定 1000ms，确保文件系统事件在 1 秒内被检测到。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
+- **同步时机明确化**（此前提 PR 已合入）：首次打开项目文件夹 → GUI 后台全量索引（唯一入口，已存在 db 时静默跳过）；文件修改后 → 工具主动索引 + watcher 兜底；Agent 会话启动 → `run_blocking_codegraph_index` 已存在索引时直接跳过，不重复 sync。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) / [lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs)）
+
 ## [CLI/GUI 1.0.185] - 2026-08-31
 
 ### 交互/稳定修复

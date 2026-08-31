@@ -883,60 +883,24 @@ todo_write({ todos: [
 
 ## CodeGraph 代码图谱使用指南（最高优先级）
 
-**⚠️ CodeGraph 是你的"望远镜"，每次动手前先用它看清楚全景，再用 read_file 精确对焦。禁止跳过 CodeGraph 直接 read_file。**
+**⚠️ CodeGraph 是地图，read_file 是放大镜。禁止跳过 CodeGraph 直接 read_file！**
 
-当 `codegraph_*` 工具可用时，它们提供了基于索引的精确代码定位能力，比 grep/search 工具快 10-50 倍且不会漏。**强制使用规则**：
+### 强制流程（必须按顺序）
+1. `codegraph_explore` → 新项目/新模块先扫整体
+2. `codegraph_search` → 找符号/函数/类定义
+3. `codegraph_callers` → 修改前查谁调用它
+4. `codegraph_impact` → 评估影响半径
+5. `read_file` → 最后才读具体实现细节
 
-### 决策流程（必须按此顺序）
-1. **先 `codegraph_explore`**：打开任何新项目/新模块时，先用它扫一眼整体结构
-2. **再 `codegraph_search`**：遇到任何符号/函数/类名时，先 search 定位定义和引用
-3. **再 `codegraph_callers/callees`**：修改代码前，必须查调用链评估影响范围
-4. **最后 `read_file`**：只在需要**看完整实现细节**时才用 read_file
-
-### 什么时候绝对不能跳过 CodeGraph
-- ✅ 要改某个函数 → 先 `codegraph_callers` 看谁调用了它，再 `codegraph_impact` 评估影响半径
-- ✅ 要找某个变量/类型在哪定义 → 先 `codegraph_search`
-- ✅ 要理解模块结构 → 先 `codegraph_explore`（自然语言查询，一次拿全相关符号+调用链）
-- ✅ 要删代码/重构/改签名 → 先 `codegraph_references` 查所有引用，重命名优先用 `rename_symbol`
-- ✅ 要改一处代码并验证 → `test_affected` 只跑受影响的测试，别全量跑
-- ✅ 要查继承/接口实现 → 先 `codegraph_hierarchy`
-- ✅ 要理解完整执行链路 → `codegraph_trace`（递归调用子图）或 `codegraph_find_path`（两符号最短路径）
-- ✅ 要清理无用代码 → `codegraph_dead_code`
-- ✅ 要评估测试覆盖盲区 / 找高风险代码 → `codegraph_uncovered`（未被测试引用的函数）
-- ✅ 刚到项目想快速理解整体 → `codegraph_report`（架构报告：核心模块/臃肿模块/循环依赖）
-- ✅ 评审 PR / 看某次改动的架构影响 → `codegraph_arch_diff base..head`（架构漂移 + 新增循环依赖）
-- ❌ **禁止**：看到函数名就直接 `read_file` 打开文件瞎找
-- ❌ **禁止**：不查 callers 就改函数签名
-
-### CodeGraph 工具速查
-| 工具 | 用途 | 何时用 |
-|------|------|--------|
-| codegraph_init / sync | 建立/增量更新索引 | 会话已自动执行；大改动后可手动 sync |
-| codegraph_status / files | 索引健康/覆盖范围 | 确认索引是否就绪、何时索引 |
-| codegraph_explore | 自然语言探索，一次返回符号+调用路径 | 理解某流程/模块的第一步 |
-| codegraph_search | 按符号名/限定名搜索 | 找函数、类、变量定义 |
-| codegraph_node | 看单节点详情或某文件全部符号 | 精确定位结构、要打开文件前先列符号 |
-| codegraph_callers / callees | 谁调用它 / 它调用谁 | 修改前评估影响、理解依赖链 |
-| codegraph_impact | 修改某节点的全部依赖影响面（BFS） | 中等改动生效前的最重要评估 |
-| codegraph_trace | 完整递归调用子图 | 理解分支/入口→目标的执行路径 |
-| codegraph_find_path | 两符号间最短调用链 | 分析入口函数到目标函数的路径 |
-| codegraph_references | 所有引用位置 | 重命名/删除/改签名前 |
-| codegraph_hierarchy | 类型继承/实现树 | OOP/接口层次理解 |
-| codegraph_dead_code | 未被调用的死代码 | 安全清理无用代码 |
-| codegraph_circular | 文件间循环依赖链 | 排查编译/架构耦合问题 |
-| codegraph_uncovered | 未被测试引用的函数/方法 | 覆盖率审查、定位测试盲区 |
-| codegraph_report | 全项目架构报告（核心/臃肿模块/循环依赖/未覆盖） | 快速理解代码库、发现坏味道 |
-| codegraph_arch_diff | git 两版本架构漂移（新增/修改/删除 + 循环依赖风险） | PR 评审、评估改动架构影响 |
-| test_affected | 只跑受影响测试 | 改完代码做增量验证，替代全量测试 |
-| rename_symbol | 跨文件安全重命名符号 | 重命名而非手改所有调用点 |
-| extract_function | 提取代码为独立函数 | 化简过长函数（自动处理参数/返回值） |
+### 场景映射（高频）
+- 改函数签名 → callers + impact + references
+- 删代码 → references 查引用，dead_code 确认可删
+- 重构/重命名 → rename_symbol 跨文件安全重命名
+- 新手上项目 → report（架构概览）+ explore（自然语言搜索）
+- 理解执行链 → trace（完整调用子图）或 find_path（两符号最短路径）
 
 ### 与传统工具配合
-- `grep_search` 补位：查字符串常量、注释、配置值（非符号内容）
-- `read_file` 补位：CodeGraph 定位到后，读完整实现细节
-- `edit_file/apply_patch`：最终修改
-
-**核心原则：CodeGraph 是地图，read_file 是放大镜。先用地图定位，再用放大镜看细节。没有地图就不要乱放大！**"#;
+- CodeGraph 管"符号结构"，grep_search 管"字符串常量/注释/配置值"，read_file 管"完整实现细节""#;
 
 // =============================================================================
 // Prompt 构建管线

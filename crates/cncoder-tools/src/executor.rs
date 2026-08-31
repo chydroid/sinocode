@@ -28,6 +28,60 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+/// CodeGraph 工具后主动索引辅助函数
+///
+/// Agent 自己写入文件（edit_file / write_file / multi_file_edit / syntax_aware_edit）
+/// 后立即触发单文件增量索引，让 CodeGraph 感知最新代码结构。
+/// 与 spawn_auto_sync_watcher（文件系统事件驱动，1s 轮询）互补，
+/// 主动触发确保 Agent 自己的修改最快可用。
+///
+/// 实现：spawn tokio::spawn + spawn_blocking，不阻塞工具返回路径。
+/// CodeGraph::open + index_files 是同步阻塞 IO，需要 blocking wrapper。
+pub(crate) fn spawn_codegraph_index_for_files(root: &Path, file_paths: &[PathBuf]) {
+    use cncoder_codegraph::facade::{is_initialized, CodeGraph};
+
+    let rel_paths: Vec<String> = file_paths
+        .iter()
+        .filter_map(|p| p.strip_prefix(root).ok())
+        .filter_map(|p| p.to_str().map(|s| s.replace('\\', "/")))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if rel_paths.is_empty() {
+        return;
+    }
+    let root = root.to_path_buf();
+
+    tokio::spawn(async move {
+        tokio::task::spawn_blocking(move || {
+            if !is_initialized(&root) {
+                return;
+            }
+            match CodeGraph::open(&root) {
+                Ok(cg) => {
+                    match cg.index_files(&rel_paths) {
+                        Ok(n) => debug!(
+                            "CodeGraph 工具后主动索引: {} 文件, {} 节点",
+                            rel_paths.len(),
+                            n
+                        ),
+                        Err(e) => debug!(
+                            "CodeGraph 工具后主动索引失败（非致命）: {}",
+                            e
+                        ),
+                    }
+                }
+                Err(e) => debug!(
+                    "CodeGraph open 失败（跳过工具后主动索引）: {}",
+                    e
+                ),
+            }
+        })
+        .await
+        .ok();
+    });
+}
+
 /// Windows 创建进程时隐藏控制台窗口的标志。
 ///
 /// 仅使用 `CREATE_NO_WINDOW`（0x08000000）隐藏控制台窗口，**不要**叠加
@@ -4395,6 +4449,12 @@ async fn execute_write_file(
         }
     })?;
 
+    // CodeGraph 主动索引：工具刚写入文件，立即让图谱感知最新结构
+    spawn_codegraph_index_for_files(
+        Path::new(&context.working_dir),
+        &[full_path.clone()],
+    );
+
     Ok(ToolExecutionResult::success(
         "write_file",
         format!("成功写入文件: {}", full_path.display()),
@@ -4649,6 +4709,12 @@ async fn execute_edit_file(
         old_preview,
         new_preview,
         context_block
+    );
+
+    // CodeGraph 主动索引
+    spawn_codegraph_index_for_files(
+        Path::new(&context.working_dir),
+        &[full_path.clone()],
     );
 
     Ok(ToolExecutionResult::success("edit_file", summary))
@@ -5513,6 +5579,14 @@ async fn execute_multi_file_edit(
         description,
         details
     );
+
+    // CodeGraph 主动索引：批量修改的文件全部重新索引
+    let edited_paths: Vec<PathBuf> = pending_writes.iter().map(|(p, _)| p.clone()).collect();
+    spawn_codegraph_index_for_files(
+        Path::new(&context.working_dir),
+        &edited_paths,
+    );
+
     Ok(ToolExecutionResult::success("multi_file_edit", summary))
 }
 
@@ -5660,6 +5734,12 @@ async fn execute_syntax_aware_edit(
             message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
         }
     })?;
+
+    // CodeGraph 主动索引
+    spawn_codegraph_index_for_files(
+        Path::new(&context.working_dir),
+        &[full_path.clone()],
+    );
 
     Ok(ToolExecutionResult::success("syntax_aware_edit", summary))
 }
