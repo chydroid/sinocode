@@ -1233,7 +1233,7 @@ impl ReplSession {
                 AgentStreamEvent::ToolCallStarted { call_id: _, tool_name, arguments } => {
                     println!("\n[工具调用] {}({})", tool_name, truncate_str(&arguments, 100));
                 }
-                AgentStreamEvent::ToolCallFinished { call_id: _, tool_name, success, duration_ms } => {
+                AgentStreamEvent::ToolCallFinished { call_id: _, tool_name, success, duration_ms, .. } => {
                     if success {
                         println!("[工具结果] {} 成功 (耗时: {:.1}s)", tool_name, duration_ms as f64 / 1000.0);
                     } else {

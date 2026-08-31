@@ -1338,40 +1338,51 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       return;
     }
 
-    // 先测试连接
-    setProviderDialogTesting(true);
-    setProviderDialogTestResult(null);
-    try {
-      const testResult = await invoke<string>("test_connection", {
-        providerType: provider_type,
-        apiKey: api_key,
-        baseUrl: base_url,
-        model,
-        secretKey: null,
-      });
-      setProviderDialogTestResult({ type: "success", message: testResult });
+    // 先测试连接（编辑模式 + API Key 留空时跳过——使用原有密钥无法在前端获取）
+    const keyIsEmpty = !api_key.trim();
+    const needsKey = ["openai", "anthropic", "openrouter", "groq", "mistral", "together", "fireworks", "cohere", "deepseek", "qwen", "zhipu", "wenxin", "moonshot", "minimax", "baichuan", "stepfun", "mimo"].includes(provider_type);
+    const shouldTest = !(editingProvider && keyIsEmpty && needsKey);
 
-      // 测试成功后保存（新增或更新提供商，保存完整模型列表）
-      await invoke("save_provider", {
-        name: name.trim(),
-        providerType: provider_type,
-        baseUrl: base_url,
-        model,
-        availableModels: available_models,
-        apiKey: api_key.trim() || null,
-      });
-
-      toast("success", editingProvider ? `提供商「${name.trim()}」已更新` : `提供商「${name.trim()}」已添加`);
-
-      // 刷新列表
-      await loadConfiguredProviders();
-      window.dispatchEvent(new CustomEvent("config-changed"));
-      closeProviderDialog();
-    } catch (err) {
-      toast("error", `保存失败：${String(err)}`, 4000);
-    } finally {
-      setProviderDialogTesting(false);
+    if (shouldTest) {
+      setProviderDialogTesting(true);
+      setProviderDialogTestResult(null);
+      try {
+        const testResult = await invoke<string>("test_connection", {
+          providerType: provider_type,
+          apiKey: api_key,
+          baseUrl: base_url,
+          model,
+          secretKey: null,
+        });
+        setProviderDialogTestResult({ type: "success", message: testResult });
+      } catch (err) {
+        setProviderDialogTestResult({ type: "error", message: String(err) });
+        toast("error", `连接测试失败：${String(err)}（保存已取消）`, 4000);
+        setProviderDialogTesting(false);
+        return;
+      } finally {
+        setProviderDialogTesting(false);
+      }
+    } else {
+      setProviderDialogTestResult({ type: "success", message: "（编辑模式，保留原有 API Key，跳过连接测试）" });
     }
+
+    // 测试成功后保存（新增或更新提供商，保存完整模型列表）
+    await invoke("save_provider", {
+      name: name.trim(),
+      providerType: provider_type,
+      baseUrl: base_url,
+      model,
+      availableModels: available_models,
+      apiKey: api_key.trim() || null,
+    });
+
+    toast("success", editingProvider ? `提供商「${name.trim()}」已更新` : `提供商「${name.trim()}」已添加`);
+
+    // 刷新列表
+    await loadConfiguredProviders();
+    window.dispatchEvent(new CustomEvent("config-changed"));
+    closeProviderDialog();
   }, [providerDialogForm, editingProvider, loadConfiguredProviders, closeProviderDialog]);
 
   // 设置提供商为默认

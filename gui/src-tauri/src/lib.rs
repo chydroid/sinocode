@@ -2157,7 +2157,7 @@ async fn send_message(
                                                 "arguments": arguments,
                                             }),
                                         },
-                                        AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms } => AgentEventData {
+                                        AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, .. } => AgentEventData {
                                             session_id: session_id.clone(),
                                             event_type: "tool_call_finished".to_string(),
                                             data: serde_json::json!({
@@ -6376,8 +6376,8 @@ async fn get_session(
                     AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => {
                         serde_json::json!({ "type": "tool_call_started", "call_id": call_id, "tool_name": tool_name, "arguments": arguments, "tool_args": arguments })
                     }
-                    AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms } => {
-                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms })
+                    AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, error_message } => {
+                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms, "error_message": error_message })
                     }
                     AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
                         serde_json::json!({ "type": "tool_executed", "tool_name": tool_name, "result": result, "is_error": is_error })
@@ -6791,8 +6791,8 @@ async fn resume_session(
                     AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => {
                         serde_json::json!({ "type": "tool_call_started", "call_id": call_id, "tool_name": tool_name, "arguments": arguments, "tool_args": arguments })
                     }
-                    AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms } => {
-                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms })
+                    AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, error_message } => {
+                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms, "error_message": error_message })
                     }
                     AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
                         serde_json::json!({ "type": "tool_executed", "tool_name": tool_name, "result": result, "is_error": is_error })

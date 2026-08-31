@@ -898,6 +898,8 @@ pub enum AgentStreamEvent {
         success: bool,
         /// 执行耗时（毫秒）
         duration_ms: u64,
+        /// 错误信息（失败时填，用于 session 日志诊断）
+        error_message: Option<String>,
     },
 
     /// 工具执行完成（包含执行结果，用于前端显示工具结果卡片）
@@ -6745,6 +6747,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
             match result {
                 Ok(exec_result) => {
+                    let error_msg = if exec_result.success {
+                        None
+                    } else {
+                        exec_result.error.clone()
+                    };
                     let _ = self
                         .event_tx
                         .send(AgentStreamEvent::ToolCallFinished {
@@ -6752,6 +6759,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             tool_name: step.tool_name.clone(),
                             success: exec_result.success,
                             duration_ms: exec_result.duration_ms,
+                            error_message: error_msg,
                         })
                         .await;
 
@@ -6766,6 +6774,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     self.messages.push(ChatMessage::tool_result(&call_id, &result_content));
                 }
                 Err(e) => {
+                    let error_str = format!("{}", e);
                     let _ = self
                         .event_tx
                         .send(AgentStreamEvent::ToolCallFinished {
@@ -6773,6 +6782,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             tool_name: step.tool_name.clone(),
                             success: false,
                             duration_ms: 0,
+                            error_message: Some(error_str.clone()),
                         })
                         .await;
 
@@ -7972,6 +7982,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         tool_name: "ask_user".to_string(),
                                         success: true,
                                         duration_ms: 0,
+                                        error_message: None,
                                     })
                                     .await;
                                 // 将用户回答作为 user 消息注入，模型据此继续
@@ -7989,6 +8000,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         tool_name: "ask_user".to_string(),
                                         success: false,
                                         duration_ms: 0,
+                                        error_message: Some("ask_user 被取消或通道关闭".to_string()),
                                     })
                                     .await;
                                 self.transition_to(AgentState::BuildingPrompt, None);
@@ -10518,6 +10530,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             tool_name: tc.function.name.clone(),
                             success: false,
                             duration_ms: 0,
+                            error_message: Some("执行失败".to_string()),
                         })
                         .await;
 
@@ -12751,6 +12764,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         tool_name: tc.function.name.clone(),
                                         success: exec_result.success,
                                         duration_ms: exec_result.duration_ms,
+                                        error_message: if exec_result.success { None } else { exec_result.error.clone() },
                                     })
                                     .await;
 
@@ -12885,6 +12899,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         tool_name: tc.function.name.clone(),
                                         success: false,
                                         duration_ms: 0,
+                                        error_message: Some("执行失败".to_string()),
                                     })
                                     .await;
 
@@ -13138,6 +13153,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 tool_name: tool_name.clone(),
                                 success: exec_result.success,
                                 duration_ms: exec_result.duration_ms,
+                                error_message: if exec_result.success { None } else { exec_result.error.clone() },
                             })
                             .await;
 
@@ -13344,6 +13360,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 tool_name: tool_name.clone(),
                                 success: false,
                                 duration_ms: 0,
+                                error_message: Some("执行失败".to_string()),
                             })
                             .await;
 
@@ -16584,6 +16601,7 @@ let compacted_summary_text = match self
                 tool_name: tc.function.name.clone(),
                 success: false,
                 duration_ms: 0,
+                error_message: Some("执行失败".to_string()),
             })
             .await;
 

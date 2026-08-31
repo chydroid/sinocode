@@ -4,6 +4,29 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.191] - 2026-09-01
+
+### ToolCallFinished 事件缺失 error_message 导致失败不可诊断 + API Key 编辑留空保存失败
+
+**Bug 1 — ToolCallFinished 无错误信息（observability 缺失）**
+
+`AgentStreamEvent::ToolCallFinished` 结构体只有 `call_id / tool_name / success / duration_ms` 四个字段，**没有 error_message**。所有工具调用失败（无论是 schema 拒绝、executor 执行错误还是外层 Result::Err），session 日志里都看不到失败原因——这是之前无法诊断 edit_file/multi_edit 等工具 dur=0ms 失败的根本原因。
+
+修复：
+- ToolCallFinished 新增 `error_message: Option<String>` 字段
+- Ok 分支：success=false 时填入 `exec_result.error`
+- Err 分支：填入格式化的错误字符串
+- GUI lib.rs JSON 构造也同步输出 error_message
+- 所有 Rust pattern matching 处加 `..` 忽略新增字段
+
+**Bug 2 — 编辑提供商时 API Key 留空保存失败**
+
+编辑已有提供商时，用户留空 API Key（placeholder 提示"留空则保留原有 API Key"），前端 saveProviderDialog 先调用 test_connection 传入空字符串 apiKey → 连接测试失败 → catch 住整个保存流程报错。
+
+修复：编辑模式 + api_key 为空 + 该提供商需要 API Key（非本地模型）时，跳过 test_connection，直接调用 save_provider（后端已正确处理 api_key=None 时保留原有值）。
+
+---
+
 ## [CLI/GUI 1.0.190] - 2026-09-01
 
 ### 系统性修复 Schema required+alias 不匹配 + http_request 放行 localhost
