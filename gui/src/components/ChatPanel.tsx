@@ -3912,11 +3912,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       )}
 
       {/* 第一行：会话标签栏（会话标签 + 新建 + 回放） */}
-      <div className="flex items-center border-b border-border overflow-x-auto">
+      <div className="flex items-center overflow-x-auto">
         {sessions.map((session, tabIdx) => (
           <div
             key={session.id}
-            className={`relative flex items-center gap-1.5 px-2.5 py-2 cursor-pointer border-r border-border ${
+            className={`relative flex items-center gap-1.5 px-2.5 py-2 cursor-pointer ${
               session.id === activeSessionId
                 ? "bg-surface text-text border-b-2 border-b-accent"
                 : "text-text-secondary hover:bg-surface-hover"
@@ -4269,7 +4269,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       </div>
       {/* 任务进度折叠条：吸附于聊天内容显示区域的最下一行（消息列表底部、输入框上方） */}
       <TaskProgressBar agent={agent} />
-      <div className="border-t border-border p-2">
+      <div className="p-2">
         {/* QueuedMessages: 补充消息(steering)队列面板 —— Agent 运行中发送的消息在此排队，等待被处理 */}
         {steerItems.length > 0 && (
           <div className="mb-2 max-h-32 overflow-auto rounded border border-border/60 bg-surface/40">

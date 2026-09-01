@@ -823,7 +823,7 @@ export default function Layout() {
           <>
             <div
               style={{ width: fileTreeWidth }}
-              className="flex-shrink-0 border-r border-border bg-surface-secondary overflow-auto transition-all duration-200"
+              className="flex-shrink-0 bg-surface-secondary overflow-auto transition-all duration-200"
             >
               <FileTree />
             </div>
@@ -924,7 +924,7 @@ export default function Layout() {
               } ${
                 focusMode
                   ? "flex-1 overflow-hidden flex flex-col"
-                  : "flex-shrink-0 border-l border-border bg-surface-secondary overflow-hidden flex flex-col transition-all duration-200"
+                  : "flex-shrink-0 bg-surface-secondary overflow-hidden flex flex-col transition-all duration-200"
               }`}
             >
               {renderRightPanel()}

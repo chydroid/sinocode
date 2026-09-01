@@ -957,7 +957,7 @@ export default function FileTree() {
         {/* 项目根目录路径（第一行） */}
         {rootPath && (
           <div
-            className="flex items-center gap-2 px-3 py-1.5 text-xs text-text-secondary border-b border-border/50 mb-1 cursor-default"
+            className="flex items-center gap-2 px-3 py-1.5 text-xs text-text-secondary mb-1 cursor-default"
             title={rootPath}
           >
             <FiFolder className="w-3.5 h-3.5 text-accent shrink-0" />

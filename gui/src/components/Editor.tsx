@@ -1465,7 +1465,7 @@ export default function EditorPanel() {
     <div className="flex flex-col h-full">
       {/* 标签栏 */}
       <div
-        className="flex items-center bg-surface-secondary border-b border-border overflow-x-auto"
+        className="flex items-center bg-surface-secondary overflow-x-auto"
         role="tablist"
         aria-label="打开的文件标签页"
       >
@@ -1476,7 +1476,7 @@ export default function EditorPanel() {
           return (
             <div
               key={tab.path}
-              className={`flex items-center gap-1.5 px-3 py-1.5 text-sm cursor-pointer border-r border-border select-none whitespace-nowrap ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 text-sm cursor-pointer select-none whitespace-nowrap ${
                 isActive
                   ? "bg-surface text-text border-t-2 border-t-accent"
                   : "bg-surface-secondary text-text-tertiary hover:bg-surface-hover"
