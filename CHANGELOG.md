@@ -4,52 +4,63 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [CLI/GUI 1.0.197] - 2026-09-01
+## \[CLI/GUI 1.0.197] - 2026-09-01
 
 ### 任务完成总结 Markdown 渲染修复（表格错乱根因）+ GUI 编译错误修复
 
-**Bug — `preprocessMarkdown` 的"补换行"规则把表格单元格拦腰截断，GFM 表格语法被打断导致整表渲染错乱**
+**Bug —** **`preprocessMarkdown`** **的"补换行"规则把表格单元格拦腰截断，GFM 表格语法被打断导致整表渲染错乱**
 
 - 表格行保护：新增 `isTableLine()` 判定（`|...|` 数据行 / `---` 对齐分隔行），表格行内的「中文1、」「中文2.」「中文- 」等黏连修复全部跳过，单元格内容不再被强行拆行（summary.ts）
-- 代码围栏感知：`preprocessMarkdown` 按 ``` 围栏切分，围栏内的中文序号/黏连列表项原样保留，不再被"修复"破坏代码内容（summary.ts）
+
+- 代码围栏感知：`preprocessMarkdown` 按 \`\`\` 围栏切分，围栏内的中文序号/黏连列表项原样保留，不再被"修复"破坏代码内容（summary.ts）
+
 - 孤立编号合并保护：行首孤立编号与下一行合并时，下一行若为表格行（`|` 开头）则不合并（summary.ts）
+
 - 新增 5 个回归测试：表格行保护 ×2、围栏保护、表格外黏连仍修复、隔离验证（summary.test.ts，全套 239 测试通过）
 
 **Bug — v1.0.193 遗留的两个 release 编译错误（阻塞 GUI 打包）**
 
-- E0277：全局 `EMAIL_NOTIFIER` 从 `std::sync::Mutex` 改为 `tokio::sync::Mutex`，`notify_task_completed` / `notify_task_failed` 锁获取改为 `.lock().await`，消除 `MutexGuard` 跨 await 持有导致的非 Send（notify_email.rs、agent.rs）
+- E0277：全局 `EMAIL_NOTIFIER` 从 `std::sync::Mutex` 改为 `tokio::sync::Mutex`，`notify_task_completed` / `notify_task_failed` 锁获取改为 `.lock().await`，消除 `MutexGuard` 跨 await 持有导致的非 Send（notify\_email.rs、agent.rs）
+
 - E0599：`compress_context` 中 tauri `JoinHandle` 改用 `h.inner().is_finished()` 检测运行状态（lib.rs）
 
-## [CLI/GUI 1.0.195] - 2026-09-01
+## \[CLI/GUI 1.0.195] - 2026-09-01
 
 ### 压缩机制优化（session 摘要容量、microcompact 覆盖率、请求体上限）
 
 **改进 — session 摘要保留更多内容，减少多层压缩后的信息丢失**
 
 - `session_summary` 上限：2000 → 3500 字符（原 2000 对 5 次合并后信息密度过高）
+
 - `session_summary_threshold`：3 → 5（减少 session 层压缩频率，保留更多 turn 级细节）
-- `microcompact` 跳过阈值：2000 → 1000 字符（覆盖中等长度工具输出，如 grep_search 返回几百行代码片段）
+
+- `microcompact` 跳过阈值：2000 → 1000 字符（覆盖中等长度工具输出，如 grep\_search 返回几百行代码片段）
+
 - `compact_with_llm` 请求体上限：200K → 100K 字符（防止大会话压缩调用本身超限导致失败）
+
 - `MAX_FULL_FILE_READS`：5 → 10（大型项目需保留更多文件读取元信息）
+
 - `generate_summary` 添加 JSON 解析 fallback：参数解析失败时从原始字符串提取路径（用 `/` 或 `\` 检测）
 
-## [CLI/GUI 1.0.194] - 2026-09-01
+## \[CLI/GUI 1.0.194] - 2026-09-01
 
 ### 1:10 后聊天上下文工具调用持续失败根因修复（可恢复错误误触发"连续失败"硬停止）
 
-**Bug — 同一批次内多个可恢复参数错误把 `consecutive_tool_failures` 灌满，硬停止打断批次并孤儿化剩余工具调用**
+**Bug — 同一批次内多个可恢复参数错误把** **`consecutive_tool_failures`** **灌满，硬停止打断批次并孤儿化剩余工具调用**
 
 会话 `session_202609010108418610000`（GUI，01:10 起）实测：迭代 0 模型在同一批调用里发出 8 个 `todo_write`（参数格式错误，缺 `todos` 数组，顶层直接被塞了 `content/status/priority` 等）加 `list_directory`×2、`search_files`。工具执行返回 `InvalidArguments`（`"todos" is a required property`），但代码**无条件** `consecutive_tool_failures += 1`，5 次即达 `MAX_CONSECUTIVE_TOOL_FAILURES=5`，在 [agent.rs 并行路径](file:///E:/develop/cncoder/crates/cncoder-core/src/agent.rs#L12732) 触发硬 `break`（发 Error 事件"连续 5 次工具执行失败，已自动停止推理…"），本批次剩余 6 个 `tool_calls` 没有结果，被全局修复机制灌成 `[工具调用未完成：未收到有效的工具执行结果]` 占位。此后模型陷入"明明反复调工具却永远拿不到结果"的死循环，既有可恢复错误又与占位混在一起，会话彻底瘫痪。
 
 根因：`ToolErrorClass::is_recoverable()` （参数无效/文件不存在/工具不存在/瞬时错误）在设计上"由模型下一轮自我纠正、不记录断路器失败"，但 E2 连续失败计数却在**所有**失败分支无条件累加，二者自相矛盾——把本该自愈的可恢复错误当成致命连续失败。
 
 修复（agent.rs 全部 6 处 `consecutive_tool_failures += 1`）：
-- 仅当 `!error_class.is_recoverable()`（串行/并行 Ok=false 分支）或 `!recoverable`（Err 分支）时才递增连续失败计数；可恢复错误不再计入硬停止阈值，让错误作为 tool_result 反馈给模型自行纠正，批次内其余有效工具（如 `list_directory`/`search_files`）正常执行、成功后计数归零
+
+- 仅当 `!error_class.is_recoverable()`（串行/并行 Ok=false 分支）或 `!recoverable`（Err 分支）时才递增连续失败计数；可恢复错误不再计入硬停止阈值，让错误作为 tool\_result 反馈给模型自行纠正，批次内其余有效工具（如 `list_directory`/`search_files`）正常执行、成功后计数归零
+
 - 覆盖两套执行路径（并行工具路径、串行工具路径 + 另一 runner 的串行/并行两分支），保持行为一致
 
 效果：同一批次内多个可恢复参数错误不再把会话打挂；模型能读到真实工具结果并自愈继续任务。（真实网络/持久错误仍由断路器与连续失败阈值守护，避免 token 浪费）
 
-## [CLI/GUI 1.0.193] - 2026-09-01
+## \[CLI/GUI 1.0.193] - 2026-09-01
 
 ### /model 切换模型后 AgentLoop 仍绑定旧提供商导致工具调用持续失败（HTTP 431）
 
@@ -57,13 +68,15 @@
 
 用户在 CLI 执行 `/model agnes-2.5-flash` 切换到 Agnes 后，`route_info` 正确显示"提供商: Agnes，模型: agnes-2.5-flash"，但真正的推理请求仍打到旧默认提供商 SCNet（账号已被封禁），持续返回 `HTTP 431 Account Suspension`，导致 AgentLoop 所有迭代（含工具调用）全部失败。
 
-根因：`try_create_agent_loop_with_reason` 用 `router.default_provider_name()` 决定绑定哪个 provider，**始终绑定固定默认提供商，完全忽略 `/model` 设置的用户模型覆盖**。于是 AgentLoop 的 ArrowLoop 请求走的是旧 provider 的 base_url，而 `route_info` 却显示新提供商，二者脱节。
+根因：`try_create_agent_loop_with_reason` 用 `router.default_provider_name()` 决定绑定哪个 provider，**始终绑定固定默认提供商，完全忽略** **`/model`** **设置的用户模型覆盖**。于是 AgentLoop 的 ArrowLoop 请求走的是旧 provider 的 base\_url，而 `route_info` 却显示新提供商，二者脱节。
 
 修复（router.rs、main.rs）：
+
 - 新增 `ModelRouter::resolve_agent_provider_name()`：优先返回"提供用户覆盖模型的提供商"（复用 `find_provider_for_model`，含非冷却期优先），否则才回退到默认提供商
+
 - `try_create_agent_loop_with_reason` 改用该方法选择绑定 AgentLoop 的提供商，确保 `/model` 切换后引擎真正请求新提供商
 
-## [CLI/GUI 1.0.192] - 2026-09-01
+## \[CLI/GUI 1.0.192] - 2026-09-01
 
 ### 跨轮"失忆"修复（任务规划丢失）+ 工具失败信息透传闭合 + CLI temperature 精度 400
 
@@ -72,24 +85,30 @@
 `snip_compact_if_needed` 的折叠分支在中间消息过多时，会把 middle 区整体替换为"仅含消息计数"的纯摘要，用户上一轮下达的根任务（"给出界面提升方案"）与助手的 P0→P1→P2 实施规划被一并丢失，导致下一轮模型"忘了任务"、反复提示"没有找到 P0/P1 任务记录"。
 
 修复（context.rs）：
+
 - 折叠前收藏任务连续性关键信息：最早/最近的用户指令、最早/最近的助手陈述（方案规划通常承载在最早助手陈述中）
+
 - 折叠摘要末尾追加四个区块：`[规划/方案]`、`[根任务]`、`[最近进展]`、`[最近用户指令]`，各区块上限 900 字符（`COLLAPSE_KEEP_TEXT_CAP`）
+
 - 清理已不再引用的 `PRUNE_MINIMUM_SAVED_CHARS` 常量及遗留文档注释
 
 **Bug 2 — 工具调用失败详情被泛化为"执行失败"（不可诊断）**
 
-多处 `ToolCallFinished` 直接把 error_message 写死为字符串 `"执行失败"`，无论工具为何失败，Agent 都只拿到一句空泛提示，无法据此纠正路径/参数，导致 edit_file 等工具反复失败。
+多处 `ToolCallFinished` 直接把 error\_message 写死为字符串 `"执行失败"`，无论工具为何失败，Agent 都只拿到一句空泛提示，无法据此纠正路径/参数，导致 edit\_file 等工具反复失败。
 
 修复（agent.rs）：
+
 - 工具不存在分支：`error_message = "工具不存在: {name}"`（原来错误写"执行失败"）
+
 - 并行/串行工具调用 Err 分支：透传真实 `err_msg`（截断 200 字符）
+
 - 断路器 Open 分支：透传给具体 `error_msg`，不再写死"执行失败"
 
-**Bug 3 — edit_file 读不到文件时不提示候选路径（路径臆造反复失败）**
+**Bug 3 — edit\_file 读不到文件时不提示候选路径（路径臆造反复失败）**
 
-edit_file 文件不存在时只报"读取文件失败"，模型因不知真实目录不断臆造路径（如 `public/exam/*` 实际在 `src/Views/front/*`）。
+edit\_file 文件不存在时只报"读取文件失败"，模型因不知真实目录不断臆造路径（如 `public/exam/*` 实际在 `src/Views/front/*`）。
 
-修复（executor.rs）：文件不存在（NotFound）时复用 `find_similar_files_deep` 给出同 basename 候选路径，并提示先用 list_directory/glob 查看真实结构。
+修复（executor.rs）：文件不存在（NotFound）时复用 `find_similar_files_deep` 给出同 basename 候选路径，并提示先用 list\_directory/glob 查看真实结构。
 
 **Bug 4 — CLI 切换模型后 temperature 触发 HTTP 400（限制小数点2位）**
 
@@ -97,141 +116,177 @@ edit_file 文件不存在时只报"读取文件失败"，模型因不知真实�
 
 修复（provider.rs）：新增 `round_temperature(t)` 将温度统一四舍五入保留 2 位小数，覆盖所有 provider 的 temperature 序列化点（OpenAI 兼容、Anthropic、Bedrock、AWS）。
 
-## [CLI/GUI 1.0.191] - 2026-09-01
+## \[CLI/GUI 1.0.191] - 2026-09-01
 
-### ToolCallFinished 事件缺失 error_message 导致失败不可诊断 + API Key 编辑留空保存失败
+### ToolCallFinished 事件缺失 error\_message 导致失败不可诊断 + API Key 编辑留空保存失败
 
 **Bug 1 — ToolCallFinished 无错误信息（observability 缺失）**
 
-`AgentStreamEvent::ToolCallFinished` 结构体只有 `call_id / tool_name / success / duration_ms` 四个字段，**没有 error_message**。所有工具调用失败（无论是 schema 拒绝、executor 执行错误还是外层 Result::Err），session 日志里都看不到失败原因——这是之前无法诊断 edit_file/multi_edit 等工具 dur=0ms 失败的根本原因。
+`AgentStreamEvent::ToolCallFinished` 结构体只有 `call_id / tool_name / success / duration_ms` 四个字段，**没有 error\_message**。所有工具调用失败（无论是 schema 拒绝、executor 执行错误还是外层 Result::Err），session 日志里都看不到失败原因——这是之前无法诊断 edit\_file/multi\_edit 等工具 dur=0ms 失败的根本原因。
 
 修复：
+
 - ToolCallFinished 新增 `error_message: Option<String>` 字段
+
 - Ok 分支：success=false 时填入 `exec_result.error`
+
 - Err 分支：填入格式化的错误字符串
-- GUI lib.rs JSON 构造也同步输出 error_message
+
+- GUI lib.rs JSON 构造也同步输出 error\_message
+
 - 所有 Rust pattern matching 处加 `..` 忽略新增字段
 
 **Bug 2 — 编辑提供商时 API Key 留空保存失败**
 
-编辑已有提供商时，用户留空 API Key（placeholder 提示"留空则保留原有 API Key"），前端 saveProviderDialog 先调用 test_connection 传入空字符串 apiKey → 连接测试失败 → catch 住整个保存流程报错。
+编辑已有提供商时，用户留空 API Key（placeholder 提示"留空则保留原有 API Key"），前端 saveProviderDialog 先调用 test\_connection 传入空字符串 apiKey → 连接测试失败 → catch 住整个保存流程报错。
 
-修复：编辑模式 + api_key 为空 + 该提供商需要 API Key（非本地模型）时，跳过 test_connection，直接调用 save_provider（后端已正确处理 api_key=None 时保留原有值）。
+修复：编辑模式 + api\_key 为空 + 该提供商需要 API Key（非本地模型）时，跳过 test\_connection，直接调用 save\_provider（后端已正确处理 api\_key=None 时保留原有值）。
 
----
+***
 
-## [CLI/GUI 1.0.190] - 2026-09-01
+## \[CLI/GUI 1.0.190] - 2026-09-01
 
-### 系统性修复 Schema required+alias 不匹配 + http_request 放行 localhost
+### 系统性修复 Schema required+alias 不匹配 + http\_request 放行 localhost
 
 全量扫描 90 个工具 Schema，发现 8 处系统性问题：Schema `required` 强制主字段名存在，但同时定义了别名字段。JSON Schema 的 `required` 关键字只做字段名精确匹配，不理解别名语义，导致模型只传别名时被 schema 校验层 dur=0ms 拒绝。
 
 **修复 6 个工具 Schema required 置空**（executor 端已有参数提取函数做真正的必填校验）：
-- grep_search: `required=["pattern"]` → `[]`（模型常传 query/search）
-- search_files/search_content/web_search: 同上
-- move_file/copy_file: `required=["source", "destination"]` → `[]`
 
-**http_request SSRF 放行 localhost**：resolve_and_check_ssrf 新增 allow_loopback 参数，http_request 传 true 允许 localhost/127.0.0.1/::1（用于本地 API 测试），web_fetch 仍保持严格 SSRF 防护。
+- grep\_search: `required=["pattern"]` → `[]`（模型常传 query/search）
 
-## [CLI/GUI 1.0.189] - 2026-09-01
+- search\_files/search\_content/web\_search: 同上
+
+- move\_file/copy\_file: `required=["source", "destination"]` → `[]`
+
+**http\_request SSRF 放行 localhost**：resolve\_and\_check\_ssrf 新增 allow\_loopback 参数，http\_request 传 true 允许 localhost/127.0.0.1/::1（用于本地 API 测试），web\_fetch 仍保持严格 SSRF 防护。
+
+## \[CLI/GUI 1.0.189] - 2026-09-01
 
 ### 工具调用健壮性全面修复（根因诊断 + 兼容层加固）
 
 基于 17 点后会话日志（57 次工具失败）的系统诊断，修复当前代码中仍存在的 schema/executor 不一致和模型参数误传问题。
 
 **诊断结论**（分析 57 次失败事件）：
-- 26 次为旧版本遗留（edit_file 用 old_string/new_string 别名、multi_file_edit 缺 required 等，v1.0.184-188 已修）
-- 12 次为模型 hallucination（不存在的文件、目录当文件、end_line < start_line）
+
+- 26 次为旧版本遗留（edit\_file 用 old\_string/new\_string 别名、multi\_file\_edit 缺 required 等，v1.0.184-188 已修）
+
+- 12 次为模型 hallucination（不存在的文件、目录当文件、end\_line < start\_line）
+
 - 2 次 MCP Playwright 超时（目标 URL localhost:8000 未启动）
+
 - **当前代码仍有 2 个真正需要修的 bug**：
 
-- **multi_edit 外层 file 参数强制 required**：schema 中 `required: ["file", "edits"]` 要求外层必须有 file，但模型经常把 multi_edit 当 multi_file_edit 用，在 edits 每项里放 file_path 而忘了外层 file，导致 schema 校验层直接 dur=0 拒绝（session 中 event[6115]/[6120]/[6125]/[6483]/[6511]/[6644] 共 6 次）。修复：schema required 改为 `["edits"]`，executor 先取外层 `file`/`file_path`，缺失则从 `edits[0].file_path` 推断，都没有才报错。同时 executor 接受 `file`/`file_path` 别名。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs#L605-L645) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs#L5055-L5093)）
-- **git_diff schema 与 executor 参数名完全对不上**：schema 只定义了 `staged: boolean`，但 executor 取的是 `args: string`（模型根本没传）。executor 把空字符串传给 `git diff ""` 虽然通常不会报错，但 staged 开关完全被忽略，额外 args 也无法传递。修复：schema 同时定义 `staged` + `args` + `intent`（容忍模型多传 intent），executor 正确处理 staged（加 `--staged` 开关）和额外 args（按空格分割追加）。
+- **multi\_edit 外层 file 参数强制 required**：schema 中 `required: ["file", "edits"]` 要求外层必须有 file，但模型经常把 multi\_edit 当 multi\_file\_edit 用，在 edits 每项里放 file\_path 而忘了外层 file，导致 schema 校验层直接 dur=0 拒绝（session 中 event\[6115]/\[6120]/\[6125]/\[6483]/\[6511]/\[6644] 共 6 次）。修复：schema required 改为 `["edits"]`，executor 先取外层 `file`/`file_path`，缺失则从 `edits[0].file_path` 推断，都没有才报错。同时 executor 接受 `file`/`file_path` 别名。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs#L605-L645) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs#L5055-L5093)）
+
+- **git\_diff schema 与 executor 参数名完全对不上**：schema 只定义了 `staged: boolean`，但 executor 取的是 `args: string`（模型根本没传）。executor 把空字符串传给 `git diff ""` 虽然通常不会报错，但 staged 开关完全被忽略，额外 args 也无法传递。修复：schema 同时定义 `staged` + `args` + `intent`（容忍模型多传 intent），executor 正确处理 staged（加 `--staged` 开关）和额外 args（按空格分割追加）。
 
 ### 工程质量提升
 
-- **全量 session 日志工具失败根因分类**：确认 39 次 dur=0 失败中，真正由 schema 校验拦截的只有 multi_edit（file required）这一类；其余都是旧版本调用或模型 hallucination。模型多传 `intent` 字段在所有未显式设 `additionalProperties: false` 的 schema 中都被 JSON Schema 默认规则容忍。
-- **所有 edit 类工具参数别名已全覆盖**：edit_file、multi_edit、multi_file_edit 均支持 old_str/old_string、new_str/new_string、file_path/path 级联 fallback，required 仅保留 edits（multi_edit/multi_file_edit）或置空（edit_file）。
+- **全量 session 日志工具失败根因分类**：确认 39 次 dur=0 失败中，真正由 schema 校验拦截的只有 multi\_edit（file required）这一类；其余都是旧版本调用或模型 hallucination。模型多传 `intent` 字段在所有未显式设 `additionalProperties: false` 的 schema 中都被 JSON Schema 默认规则容忍。
 
-## [CLI/GUI 1.0.188] - 2026-08-31
+- **所有 edit 类工具参数别名已全覆盖**：edit\_file、multi\_edit、multi\_file\_edit 均支持 old\_str/old\_string、new\_str/new\_string、file\_path/path 级联 fallback，required 仅保留 edits（multi\_edit/multi\_file\_edit）或置空（edit\_file）。
+
+## \[CLI/GUI 1.0.188] - 2026-08-31
 
 ### 双重总结修复 + 工具参数别名补全
 
-- **Goal Gate 规则 4 区分强/弱完成信号**（修复任务完成后输出两次总结）：模型已显式生成 `<summary-start>`/`## 任务完成`/`## 总结` 等强总结标签时，无论 task_tree 状态如何，直接放行 Completed，不再强制注入续写提示让模型再生成第二次总结。此前统一做 task_tree 二次检查，只要任务树有未完成子项就判 NeedsMoreWork，导致模型连续多次输出几乎相同的总结。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L11966-L12007)）
-- **multi_edit schema required 置空 + 参数别名补全**：此前 registry 中 `required: ["old_text", "new_text"]` 强制主参数名，executor 只认 `old_text`/`new_text`，模型一旦用 `old_str`/`old_string`/`new_str`/`new_string`（与 multi_file_edit 的字段名混用）就会在 schema 校验层被拒（duration_ms=0），连续失败触发"已自动停止推理"。现 registry 加全 6 个别名 property，required 置空，executor 加 `.or_else(|| edit.get("old_str")).or_else(|| edit.get("old_string"))` 级联 fallback。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs#L605-L639) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs#L5105-L5126)）
-- **multi_file_edit description 改为可选**：schema 顶层 required 从 `["description", "edits"]` 改为 `["edits"]`，executor 用 `get_string_arg(...).unwrap_or("multi_file_edit 事务")` 给默认值，避免模型不传 description 时被 schema 校验拒绝。
+- **Goal Gate 规则 4 区分强/弱完成信号**（修复任务完成后输出两次总结）：模型已显式生成 `<summary-start>`/`## 任务完成`/`## 总结` 等强总结标签时，无论 task\_tree 状态如何，直接放行 Completed，不再强制注入续写提示让模型再生成第二次总结。此前统一做 task\_tree 二次检查，只要任务树有未完成子项就判 NeedsMoreWork，导致模型连续多次输出几乎相同的总结。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L11966-L12007)）
 
-## [CLI/GUI 1.0.187] - 2026-08-31
+- **multi\_edit schema required 置空 + 参数别名补全**：此前 registry 中 `required: ["old_text", "new_text"]` 强制主参数名，executor 只认 `old_text`/`new_text`，模型一旦用 `old_str`/`old_string`/`new_str`/`new_string`（与 multi\_file\_edit 的字段名混用）就会在 schema 校验层被拒（duration\_ms=0），连续失败触发"已自动停止推理"。现 registry 加全 6 个别名 property，required 置空，executor 加 `.or_else(|| edit.get("old_str")).or_else(|| edit.get("old_string"))` 级联 fallback。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs#L605-L639) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs#L5105-L5126)）
+
+- **multi\_file\_edit description 改为可选**：schema 顶层 required 从 `["description", "edits"]` 改为 `["edits"]`，executor 用 `get_string_arg(...).unwrap_or("multi_file_edit 事务")` 给默认值，避免模型不传 description 时被 schema 校验拒绝。
+
+## \[CLI/GUI 1.0.187] - 2026-08-31
 
 ### 回退到本轮会话之前状态
 
 - **输入框左侧新增回退按钮**（↺ 图标）：点击后弹出确认警告弹窗（"你确定要放弃本轮之后的所有变动，回退到本轮聊天之前的状态吗？"），确认后同时撤销最近一次检查点之后的所有文件修改（通过 git checkout 恢复）和截断对话历史（删除本轮及之后的所有消息）。（[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx#L4407-L4421)）
-- **后端 rewind_last_checkpoint 升级**：此前只回滚文件、不截断对话（前端调用后只恢复文件，聊天记录没变，体验上像"没实现"）；现新增 `session_id` 参数，参考 `rewind_to_round` 的截断逻辑，用检查点快照中的可见消息数 - 1 计算截断点，同时同步内存中的 messages 和 events，确保 UI 与后端状态一致。（[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs#L10002-L10099)）
-- **全链路已就绪，前端缺失是之前的"没实现"根因**：后端 checkpoint/rewind 体系（CheckpointManager、git 快照、rewind_to_round、轮次检查点注册表）已在之前的版本中实现并注册到 Tauri command 层，但前端没有任何 UI 入口调用，导致回退功能看起来"不存在"。本次补齐前端按钮 + 确认弹窗后才形成完整闭环。
 
-## [CLI/GUI 1.0.186] - 2026-09-01
+- **后端 rewind\_last\_checkpoint 升级**：此前只回滚文件、不截断对话（前端调用后只恢复文件，聊天记录没变，体验上像"没实现"）；现新增 `session_id` 参数，参考 `rewind_to_round` 的截断逻辑，用检查点快照中的可见消息数 - 1 计算截断点，同时同步内存中的 messages 和 events，确保 UI 与后端状态一致。（[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs#L10002-L10099)）
+
+- **全链路已就绪，前端缺失是之前的"没实现"根因**：后端 checkpoint/rewind 体系（CheckpointManager、git 快照、rewind\_to\_round、轮次检查点注册表）已在之前的版本中实现并注册到 Tauri command 层，但前端没有任何 UI 入口调用，导致回退功能看起来"不存在"。本次补齐前端按钮 + 确认弹窗后才形成完整闭环。
+
+## \[CLI/GUI 1.0.186] - 2026-09-01
 
 ### CodeGraph 同步时机 + 使用率优化
 
-- **CodeGraph 引导文本精简（55 行 → 20 行）**：此前系统提示中的 CodeGraph 引导长达 55 行，包含 19 个工具的详细速查表和 11 个低频场景映射，模型需要压缩后才能理解核心指令，严重降低遵循意愿。现精简为"强制规则（CodeGraph 是地图，禁止跳过）+ 5 步核心流程 + 5 个高频场景映射 + 与传统工具配合"，删掉所有低频工具详解（hierarchy/dead_code/uncovered/arch_diff/circular 等只在速查中提及），让模型一眼看到核心规则。（[context.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs)）
-- **工具后主动触发 CodeGraph index_files**：edit_file / write_file / multi_file_edit / syntax_aware_edit / apply_patch 这 5 个文件修改工具，成功写盘后立即通过 `spawn_blocking` 异步调用 `CodeGraph::index_files` 增量索引被修改的文件。与运行时文件系统 watcher（1s 轮询）形成双保险——主动触发确保 Agent 自己的修改最快进入索引，watcher 作为兜底覆盖外部修改。（[executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs) / [patch.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/patch.rs)）
-- **poll_ms 轮询间隔修复**：`start_codegraph_auto_sync` 此前用 `auto_codegraph_index_timeout_secs * 250` 计算 watcher 轮询间隔（如 10 秒超时得到 2500ms），与实际轮询需求无关；改为固定 1000ms，确保文件系统事件在 1 秒内被检测到。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
+- **CodeGraph 引导文本精简（55 行 → 20 行）**：此前系统提示中的 CodeGraph 引导长达 55 行，包含 19 个工具的详细速查表和 11 个低频场景映射，模型需要压缩后才能理解核心指令，严重降低遵循意愿。现精简为"强制规则（CodeGraph 是地图，禁止跳过）+ 5 步核心流程 + 5 个高频场景映射 + 与传统工具配合"，删掉所有低频工具详解（hierarchy/dead\_code/uncovered/arch\_diff/circular 等只在速查中提及），让模型一眼看到核心规则。（[context.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs)）
+
+- **工具后主动触发 CodeGraph index\_files**：edit\_file / write\_file / multi\_file\_edit / syntax\_aware\_edit / apply\_patch 这 5 个文件修改工具，成功写盘后立即通过 `spawn_blocking` 异步调用 `CodeGraph::index_files` 增量索引被修改的文件。与运行时文件系统 watcher（1s 轮询）形成双保险——主动触发确保 Agent 自己的修改最快进入索引，watcher 作为兜底覆盖外部修改。（[executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs) / [patch.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/patch.rs)）
+
+- **poll\_ms 轮询间隔修复**：`start_codegraph_auto_sync` 此前用 `auto_codegraph_index_timeout_secs * 250` 计算 watcher 轮询间隔（如 10 秒超时得到 2500ms），与实际轮询需求无关；改为固定 1000ms，确保文件系统事件在 1 秒内被检测到。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
+
 - **同步时机明确化**（此前提 PR 已合入）：首次打开项目文件夹 → GUI 后台全量索引（唯一入口，已存在 db 时静默跳过）；文件修改后 → 工具主动索引 + watcher 兜底；Agent 会话启动 → `run_blocking_codegraph_index` 已存在索引时直接跳过，不重复 sync。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) / [lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs)）
 
-## [CLI/GUI 1.0.185] - 2026-08-31
+## \[CLI/GUI 1.0.185] - 2026-08-31
 
 ### 交互/稳定修复
 
 - **右键菜单「停止生成」恢复 + Ctrl+Shift+S 全局快捷键**：此前右键菜单因 `agent.isRunning && session.id === activeSessionId` 条件过严（仅活动会话显示）被移除；现放宽为 `agent.isRunning` 只要会话有运行中的 agent 即显示。同时新增全局 Ctrl+Shift+S / Cmd+Shift+S 快捷键（阻止浏览器默认"另存为"），随时一键停止当前任务。（[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)）
+
 - **提供商编辑下拉框禁用修复**：大模型提供商编辑对话框内，提供商类型 `<select>` 被 `disabled={editingProvider !== null}` 锁住，编辑时无法切换提供商类型；移除该属性恢复可交互。（[Settings.tsx](file:///e:/develop/cncoder/gui/src/components/Settings.tsx)）
+
 - **思考过程 Markdown 渲染**：`ReasoningBlock` 组件此前使用纯文本输出思考内容，模型的 Markdown 格式（代码块、列表、加粗等）无法渲染导致可读性差；现使用 `MarkdownRenderer content={block} preprocess` 渲染，支持代码高亮与格式化。（[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)）
 
 ### Agent / 工具协议修复
 
-- **InvalidTool UI 事件补发 + 死循环拦截**：模型返回不存在的工具名时，agent 内部会生成 tool_result 反馈并直接 transition_to(BuildingPrompt) 开始下一轮推理，但**从未给 UI 发送 ToolCallStarted/Finished 事件**，导致 UI 永远卡在 `has_tool_calls=true` 等待中，而 agent 已在新循环里——形成 UI 与 Agent 状态严重脱节。现对每个无效工具调用补发 ToolCallStarted + ToolCallFinished(success=false)，UI 正确渲染"工具不存在"卡片；同时新增 `all_invalid_tool_runs` 计数器，连续 ≥2 次全无效时注入包含可用工具列表的强纠正提示，连续 ≥3 次触发 Warning 事件并注入最终纠正，彻底阻断"has_tool_calls=true 但空转重试"死循环（之前 session_202608302350338400000.json 中 iteration 55-67 全轮空转即是此 bug）。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
-- **multi_file_edit 别名参数兼容**：schema `edits` 子项的 `required` 强制 `old_str`/`new_str`，模型使用 `old_string`/`new_string` 别名时被参数校验层直接拒绝（duration_ms=0）；`required` 置空 + executor 添加 `old_str`/`old_string`、`new_str`/`new_string`、`file_path`/`path` 别名回退即可命中。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs)）
+- **InvalidTool UI 事件补发 + 死循环拦截**：模型返回不存在的工具名时，agent 内部会生成 tool\_result 反馈并直接 transition\_to(BuildingPrompt) 开始下一轮推理，但**从未给 UI 发送 ToolCallStarted/Finished 事件**，导致 UI 永远卡在 `has_tool_calls=true` 等待中，而 agent 已在新循环里——形成 UI 与 Agent 状态严重脱节。现对每个无效工具调用补发 ToolCallStarted + ToolCallFinished(success=false)，UI 正确渲染"工具不存在"卡片；同时新增 `all_invalid_tool_runs` 计数器，连续 ≥2 次全无效时注入包含可用工具列表的强纠正提示，连续 ≥3 次触发 Warning 事件并注入最终纠正，彻底阻断"has\_tool\_calls=true 但空转重试"死循环（之前 session\_202608302350338400000.json 中 iteration 55-67 全轮空转即是此 bug）。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
 
-## [CLI/GUI 1.0.184] - 2026-08-31
+- **multi\_file\_edit 别名参数兼容**：schema `edits` 子项的 `required` 强制 `old_str`/`new_str`，模型使用 `old_string`/`new_string` 别名时被参数校验层直接拒绝（duration\_ms=0）；`required` 置空 + executor 添加 `old_str`/`old_string`、`new_str`/`new_string`、`file_path`/`path` 别名回退即可命中。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs)）
+
+## \[CLI/GUI 1.0.184] - 2026-08-31
 
 ### 交互/稳定修复
 
 - **思考过程整轮折叠**：取消"单段思考按长度单独折叠"，改为在完整思考过程结束后对整轮折叠为单一预览块；折叠时保留字符数由「设置 → 外观 → 思考折叠预览字符数」控制（流式期间仍展开，超长完成态才整轮折叠，可点击展开/收起）。（[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)）
-- **隐藏「消息历史修复」提示**：agent 对不配对的 tool_calls 补占位 tool_result 属后台自愈，不再作为可见 Warning 推给聊天窗，仅保留日志。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
-- **CodeGraph 使用引导无条件注入**：此前仓库符号地图为空时会把"优先使用 codegraph 工具"的引导整体丢弃，模型随退回 grep/read_file 而从不调用 codegraph；现即便地图为空也注入引导（并注明索引起步中可稍后重查）。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
-- **edit_file 参数校验修复**：模型用 `old_string`/`new_string` 别名调用 edit_file 时，因 schema `required` 强制 `old_str`/`new_str` 被参数校验层直接拒绝（多次编辑失败根因）；`required` 置空，executor 端别名回退即可命中。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs)）
+
+- **隐藏「消息历史修复」提示**：agent 对不配对的 tool\_calls 补占位 tool\_result 属后台自愈，不再作为可见 Warning 推给聊天窗，仅保留日志。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
+
+- **CodeGraph 使用引导无条件注入**：此前仓库符号地图为空时会把"优先使用 codegraph 工具"的引导整体丢弃，模型随退回 grep/read\_file 而从不调用 codegraph；现即便地图为空也注入引导（并注明索引起步中可稍后重查）。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
+
+- **edit\_file 参数校验修复**：模型用 `old_string`/`new_string` 别名调用 edit\_file 时，因 schema `required` 强制 `old_str`/`new_str` 被参数校验层直接拒绝（多次编辑失败根因）；`required` 置空，executor 端别名回退即可命中。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs)）
+
 - **「符号索引已刷新」toast 显示 undefined 修复**：任务启动自动索引 emit 只带 `{op,summary}`，前端却读 `files/nodes` 导致乱码；现后端同时携带计数，前端优先展示实际摘要文本。（[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs) / [useRepoMapInvalidation.ts](file:///e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts)）
 
-## [CLI/GUI 1.0.183] - 2026-08-30
+## \[CLI/GUI 1.0.183] - 2026-08-30
 
-### 媒体/二进制与 reasoning 处理补全（借鉴 MiMo stripNonEssential + jcode content_char_count）
+### 媒体/二进制与 reasoning 处理补全（借鉴 MiMo stripNonEssential + jcode content\_char\_count）
 
 **背景**：v1.0.182 完成了压缩管线的分级/压力/摘要精细化，但对比 MiMo `stripNonEssential` 和 jcode `content_char_count` 发现还有 3 个缺口未处理。
 
-#### 增强 1：estimate_messages_tokens 补 Image blocks 固定 token 成本
+#### 增强 1：estimate\_messages\_tokens 补 Image blocks 固定 token 成本
 
 - 原 `estimate_messages_tokens` 用 `as_text()` 取纯文本 → 多模态 `MessageContent::Blocks` 里的 `ContentBlock::Image` 被完全忽略 → 图片 token 100% 低估
+
 - 修复：检查 `MessageContent::Blocks` 变体，对每个 `ContentBlock::Image` 加 `IMAGE_TOKEN_COST (1600)` 固定成本
+
 - 直接效果：多模态场景下压缩触发时机更准确，不会等实际 payload 超限时才被 `emergency_strip_large_images` 兜底救场
+
 - 借鉴：jcode `content_char_count` 对 Image 固定收 `IMAGE_TOKEN_COST * 4` 字符
 
-#### 增强 2：snip_compact_if_needed pressure ≥ 2 时 strip reasoning_content
+#### 增强 2：snip\_compact\_if\_needed pressure ≥ 2 时 strip reasoning\_content
 
-- 原 reasoning_content 只在 token 估算时计入 → 但压缩管线从不剥离 → 历史思考块累积占用宝贵上下文窗口（长任务里 reasoning 能产 10k+ token）
+- 原 reasoning\_content 只在 token 估算时计入 → 但压缩管线从不剥离 → 历史思考块累积占用宝贵上下文窗口（长任务里 reasoning 能产 10k+ token）
+
 - 修复：pressure ≥ 2（≥ 70% 使用率）时，自动剥离所有 assistant 消息的 `reasoning_content`（设为 None）
+
 - reasoning/thinking 是模型内部思考过程，对后续任务几乎无信息价值，但占用量大
+
 - 借鉴：MiMo-Code `stripNonEssential`（prune.ts level ≥ 2 时剥离 reasoning blocks）
 
-#### 增强 3：snip_compact_if_needed PRUNE_MINIMUM_SAVED_CHARS 剪枝收益阈值
+#### 增强 3：snip\_compact\_if\_needed PRUNE\_MINIMUM\_SAVED\_CHARS 剪枝收益阈值
 
-- 新增常量 `PRUNE_MINIMUM_SAVED_CHARS = 1_500`，当 middle_msgs 为空时提前 return
+- 新增常量 `PRUNE_MINIMUM_SAVED_CHARS = 1_500`，当 middle\_msgs 为空时提前 return
+
 - 避免无意义的空裁剪调用
+
 - 借鉴：MiMo-Code `PRUNE_MINIMUM = 20_000`
 
 #### 关于 audio/video
 
 当前 `ContentBlock` 只有 Text / Image / ToolUse / ToolResult，架构本身不支持音频/视频嵌入。未来如需支持，直接加 ContentBlock 变体 + `isMedia`（mime startsWith "image/" || "audio/" || "video/"）检测即可，无需改动压缩管线。
 
-## [CLI/GUI 1.0.182] - 2026-08-30
+## \[CLI/GUI 1.0.182] - 2026-08-30
 
 ### 上下文压缩精细化（深度借鉴 jcode + MiMo-Code）
 
@@ -242,24 +297,32 @@ edit_file 文件不存在时只报"读取文件失败"，模型因不知真实�
 原逻辑：`len > 12000 → 截断前 12000 + "工具输出已截断"`
 
 新逻辑（4 级保真度分级）：
-- 0 级：结构化输出（read_file/log/diff/search 等含 META 标记）→ **永不压缩**
+
+- 0 级：结构化输出（read\_file/log/diff/search 等含 META 标记）→ **永不压缩**
+
 - 1 级：< 2KB 短输出 → **完全跳过**，零开销
-- 2 级：2KB - 12KB 中等输出 → **软裁剪**（借鉴 MiMo SOFT_TRIM），保留头 1536 + 尾 1536 字符，中间插入"[中间 N 字符已省略]"标记
-- 3 级：> 12KB 长输出 → **硬截断**（借鉴 jcode `emergency_truncated_tool_result`），保留 max/2 头 + max/4 尾，标记"[紧急压缩被截断]"
+
+- 2 级：2KB - 12KB 中等输出 → **软裁剪**（借鉴 MiMo SOFT\_TRIM），保留头 1536 + 尾 1536 字符，中间插入"\[中间 N 字符已省略]"标记
+
+- 3 级：> 12KB 长输出 → **硬截断**（借鉴 jcode `emergency_truncated_tool_result`），保留 max/2 头 + max/4 尾，标记"\[紧急压缩被截断]"
 
 新增辅助函数 `tail_str_boundary`（借鉴 jcode）——安全从尾部截取字符串，不切坏 UTF-8 多字节字符。
 
-#### Phase 2：Prune 压力分级 + 工具级保护（借鉴 MiMo-Code overflow.ts + prune.ts）
+#### Phase 2：Prune 压力分级 + 工具级保护（借鉴 MiMo-Code overflow\.ts + prune.ts）
 
-**pressureLevel 升级为 4 级**（借鉴 MiMo overflow.ts contextPressureLevel）：
+**pressureLevel 升级为 4 级**（借鉴 MiMo overflow\.ts contextPressureLevel）：
+
 - pressure 0（<50% 使用率）：**完全不裁剪**，快速 return
+
 - pressure 1（50-70%）：轻度裁剪，保留更多中间消息
+
 - pressure 2（70-85%）：中度裁剪，积极压缩 user/assistant/tool 历史
+
 - pressure 3（>85%）：紧急裁剪，只保留最精简信息
 
 每级有独立的 user/assistant/tool 字符截断预算，pressure 越高裁剪越积极。
 
-**PRUNE_PROTECTED_TOOLS 工具级保护列表**（借鉴 MiMo prune.ts）：skill、CodeGraph 全部查询工具（search/callers/impact/island/cycle 等）、run_command、file_index、list_directory、search_in_files 等关键工具结果**永不被裁剪**。通过 tool_call_id → tool_name 映射表识别来源工具后直接跳过。
+**PRUNE\_PROTECTED\_TOOLS 工具级保护列表**（借鉴 MiMo prune.ts）：skill、CodeGraph 全部查询工具（search/callers/impact/island/cycle 等）、run\_command、file\_index、list\_directory、search\_in\_files 等关键工具结果**永不被裁剪**。通过 tool\_call\_id → tool\_name 映射表识别来源工具后直接跳过。
 
 **truncateVerbatimUserMsg 风格 user 消息截断**（借鉴 MiMo checkpoint.ts）：从 head-only 截断改为**头尾保留**（60% 头部 + 30% 尾部 + 中间省略标记），保留用户意图和结尾关键细节。
 
@@ -272,47 +335,63 @@ edit_file 文件不存在时只报"读取文件失败"，模型因不知真实�
 **改动文件**：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs)（cncoder-core crate 唯一修改文件）
 **验证**：cargo check ✅ | cargo build --release ✅（8m38s）| 90 个 context 单元测试 ✅
 
-## [CLI/GUI 1.0.178] - 2026-08-30
+## \[CLI/GUI 1.0.178] - 2026-08-30
 
 ### R38/R39/R40 三大严重问题修复
 
-- **R38 CodeGraph 并发锁冲突修复（codegraph_search 偶发失败）**：会话启动的后台全量索引、运行时自动监听同步线程、agent 工具查询可能并发访问同一 SQLite 文件；虽有 WAL + busy_timeout，长事务（全量索引）仍会令其他连接报 "database is locked" → 工具失败 → LLM 误判"索引损坏"转而 grep 遍历。修复：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 新增进程级 `CODEGRAPH_WRITE_LOCK` 串行化 index_all/sync/index_files；[codegraph_tools.rs](file://e:/develop/cncoder/crates/cncoder-tools/src/codegraph_tools.rs) `open_codegraph` 对锁冲突错误最多重试 3 次（间隔 800ms）。
-- **R38 索引过期提示轰炸修复**：CodeGraph 运行时自动同步已保证"代码一改索引即更新"，"检测到项目文件变更，符号索引可能已过期"的 toast 已无意义且在 agent 编辑文件时反复弹出。修复：[useRepoMapInvalidation.ts](file://e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts) 不再弹提示，仅静默记录。
-- **R39 连续 3 次压缩丢任务目标修复（保留段有界化）**：LLM 压缩保留的"最近 20 条"是完整克隆，read_file 等结构化输出受 microcompact skip_markers 保护不压缩，单条可达数万 token；压缩后估算 token 仍超 80% 阈值 → 立即再触发压缩 → 1 分钟内连续 3 次后被强制截断（用户实测 16:21/16:22 三连压后 LLM 丢失任务目标）。修复一：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs) 保留段内非关键状态消息截断到 2000 字符（头部 3/4 + 尾部 1/4），todo/计划/任务树完整保留；修复二：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 强制截断分支此前提前 return 不注入任何任务目标与摘要（丢目标直接原因），现与正常压缩路径一致注入"原始任务目标 + 压缩摘要 + 系统进度摘要"强制续行消息 + 3 次压缩容忍。
-- **R40 中断总结 `<summary-start>` 标记泄露修复**：中断时后端发 `<interrupt-start>` 总结，前端 done 分支的注入条件只检查 `<summary-start>` 前缀，会给中断总结再前置 `<summary-start>\n`，被 `splitSummaryContent` 切入 leadIn 后渲染时裸露显示。修复：[chatTransformers.ts](file://e:/develop/cncoder/gui/src/utils/chatTransformers.ts) 两处注入点跳过 `<interrupt-start>` 前缀；[ChatPanel.tsx](file://e:/develop/cncoder/gui/src/components/ChatPanel.tsx) leadIn 渲染补 `stripSummaryMarkers` 双保险；新增 R40 回归测试。
+- **R38 CodeGraph 并发锁冲突修复（codegraph\_search 偶发失败）**：会话启动的后台全量索引、运行时自动监听同步线程、agent 工具查询可能并发访问同一 SQLite 文件；虽有 WAL + busy\_timeout，长事务（全量索引）仍会令其他连接报 "database is locked" → 工具失败 → LLM 误判"索引损坏"转而 grep 遍历。修复：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 新增进程级 `CODEGRAPH_WRITE_LOCK` 串行化 index\_all/sync/index\_files；[codegraph\_tools.rs](file://e:/develop/cncoder/crates/cncoder-tools/src/codegraph_tools.rs) `open_codegraph` 对锁冲突错误最多重试 3 次（间隔 800ms）。
 
-## [CLI/GUI 1.0.177] - 2026-08-30
+- **R38 索引过期提示轰炸修复**：CodeGraph 运行时自动同步已保证"代码一改索引即更新"，"检测到项目文件变更，符号索引可能已过期"的 toast 已无意义且在 agent 编辑文件时反复弹出。修复：[useRepoMapInvalidation.ts](file://e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts) 不再弹提示，仅静默记录。
+
+- **R39 连续 3 次压缩丢任务目标修复（保留段有界化）**：LLM 压缩保留的"最近 20 条"是完整克隆，read\_file 等结构化输出受 microcompact skip\_markers 保护不压缩，单条可达数万 token；压缩后估算 token 仍超 80% 阈值 → 立即再触发压缩 → 1 分钟内连续 3 次后被强制截断（用户实测 16:21/16:22 三连压后 LLM 丢失任务目标）。修复一：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs) 保留段内非关键状态消息截断到 2000 字符（头部 3/4 + 尾部 1/4），todo/计划/任务树完整保留；修复二：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 强制截断分支此前提前 return 不注入任何任务目标与摘要（丢目标直接原因），现与正常压缩路径一致注入"原始任务目标 + 压缩摘要 + 系统进度摘要"强制续行消息 + 3 次压缩容忍。
+
+- **R40 中断总结** **`<summary-start>`** **标记泄露修复**：中断时后端发 `<interrupt-start>` 总结，前端 done 分支的注入条件只检查 `<summary-start>` 前缀，会给中断总结再前置 `<summary-start>\n`，被 `splitSummaryContent` 切入 leadIn 后渲染时裸露显示。修复：[chatTransformers.ts](file://e:/develop/cncoder/gui/src/utils/chatTransformers.ts) 两处注入点跳过 `<interrupt-start>` 前缀；[ChatPanel.tsx](file://e:/develop/cncoder/gui/src/components/ChatPanel.tsx) leadIn 渲染补 `stripSummaryMarkers` 双保险；新增 R40 回归测试。
+
+## \[CLI/GUI 1.0.177] - 2026-08-30
 
 ### 加强 CodeGraph 充分使用
 
 - **自动初始化 + 自动同步（核心）**：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 新增 `AgentLoopConfig.auto_codegraph_index`（默认开启）与 `auto_codegraph_index_timeout_secs`。会话开始时 `ensure_codegraph_indexed()` 在独立线程自动 `init + 全量索引`（首次）或增量 `sync`（此后，基于内容哈希极快），让仓库符号地图 / 自动 RAG / 全部 `codegraph_*` 工具开箱即用，不再要求模型手动先调 `codegraph_init`。主线程用 `recv_timeout` 限时等待避免大项目卡死启动，超时则后台继续构建。
+
 - **系统提示补强**：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs) 的「CodeGraph 代码图谱使用指南」速查表由 9 个补齐为全部 16 个工具，修正失效旧名 `codegraph_shortest_path` → 实际工具 `codegraph_find_path`；决策规则新增 `codegraph_impact`（影响半径）、`codegraph_trace`/`codegraph_find_path`（链路）、`test_affected`（增量测试）、`rename_symbol`/`extract_function`（重构）、`codegraph_circular`（循环依赖）等场景。
-- **仓库地图文案升级**：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 的 repo map 注入消息改为分类罗列全部 `codegraph_*` 工具并注明"会话已自动索引/同步"，强化"先定位再 read_file"的约束。
+
+- **仓库地图文案升级**：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 的 repo map 注入消息改为分类罗列全部 `codegraph_*` 工具并注明"会话已自动索引/同步"，强化"先定位再 read\_file"的约束。
+
 - **运行时文件监听自动增量同步（本版本新增强化）**：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 新增 `spawn_auto_sync_watcher` 与 `AutoSyncHandle`；[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 会话就绪后持有句柄，后台线程用 `FileWatcher`（notify）监听源文件变更，达到去抖时间后自动增量 `sync()`（内容哈希去重），实现"代码一改索引即更新"，会话结束 drop 自动停止，无需手动 `codegraph_sync`。
+
 - **新增未测试函数检测** `codegraph_uncovered`：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 遍历所有 function/method 业务节点，找出未被测试文件内符号调用/引用的函数，评估覆盖盲区与高风险代码。
+
 - **新增架构报告工具** `codegraph_report`：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 汇总核心模块、臃肿模块、循环依赖、未测试函数，输出 markdown 架构报告，辅助快速理解代码库与发现坏味道。
+
 - **新增 git 架构漂移对比** `codegraph_arch_diff`：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 通过 `git diff --name-status` 取 base..head 增/改/删文件，结合图谱依赖分析输出架构漂移与新增循环依赖风险，用于 PR 评审。
+
 - **修复编译警告**：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs) `apply_tool_result_budget` 参数 `&mut Vec<ChatMessage>` → `&mut [ChatMessage]`，消除 clippy `ptr_arg` 警告。
 
-## [CLI/GUI 1.0.176] - 2026-08-30
+## \[CLI/GUI 1.0.176] - 2026-08-30
 
-### R35 修复：microcompact 启发式压缩导致 LLM 反复重读文件 / edit_file 失败
+### R35 修复：microcompact 启发式压缩导致 LLM 反复重读文件 / edit\_file 失败
 
 **根因**：`microcompact_tool_output` 原先按行数做启发式分策略压缩——
-- 策略1 用裸关键词（"匹配"/"match"/"found"）判定搜索结果并压缩，任何含这些词的普通命令输出（如测试日志"考场密码匹配"）都会被误判成搜索结果显示"[微压缩: N 行 → N 行]"
-- 策略2 对命令输出只保留尾部 N 行，显示"[前 N 行已省略]"
-- 更关键：read_file 经 `optimize_tool_result_content` 优化后，`[FILE_READ_META:]` 被重写为 `[META:]` 形式，而跳过标记列表不含 `[META:`，导致 read_file 输出漏出保护，同样被压缩成几行
 
-模型收到残缺/被标"已压缩"的文件内容后误判"文件被压缩"，于是反复按行/按匹配重读同一文件；又因看不到精确行内容，edit_file 的 old_str 对不上而多次失败。
+- 策略1 用裸关键词（"匹配"/"match"/"found"）判定搜索结果并压缩，任何含这些词的普通命令输出（如测试日志"考场密码匹配"）都会被误判成搜索结果显示"\[微压缩: N 行 → N 行]"
+
+- 策略2 对命令输出只保留尾部 N 行，显示"\[前 N 行已省略]"
+
+- 更关键：read\_file 经 `optimize_tool_result_content` 优化后，`[FILE_READ_META:]` 被重写为 `[META:]` 形式，而跳过标记列表不含 `[META:`，导致 read\_file 输出漏出保护，同样被压缩成几行
+
+模型收到残缺/被标"已压缩"的文件内容后误判"文件被压缩"，于是反复按行/按匹配重读同一文件；又因看不到精确行内容，edit\_file 的 old\_str 对不上而多次失败。
 
 **修复**：
+
 - **删除**策略1（search 只留匹配行）和策略2（命令只留尾部）两类启发式按行压缩，统一改为"结构化输出永不压缩 + 其余内容 12000 字符上限截断"兜底，逻辑单一、不再误分类
-- `TOOL_OUTPUT_SKIP_MARKERS` 补充 `"[META:"`（覆盖 optimize 后重写的 read_file 元信息）与 `"[FILE_SEARCH_META"`（search 结果属结构化输出），确保 read_file / search 输出完整保留
-- 新增回归测试：optimize 后 `[META:` 的 read_file 输出、带 `[FILE_SEARCH_META` 的搜索结果、含"匹配"关键词的普通命令输出均不被压缩；命令输出仅超 12000 字符才截断
 
-### R36 严重修复：工具参数含中文 JSON 被截断时 try_fix_truncated_json panic
+- `TOOL_OUTPUT_SKIP_MARKERS` 补充 `"[META:"`（覆盖 optimize 后重写的 read\_file 元信息）与 `"[FILE_SEARCH_META"`（search 结果属结构化输出），确保 read\_file / search 输出完整保留
 
-**现象**：Agent 调用 read_file（参数 `intent:"读取Paper模型"` 等含中文）后崩溃，日志：`Agent 运行失败: 内部错误: Agent 运行时发生 panic: start byte index 72 is not a char boundary; it is inside '范' (bytes 71..74 of string)`。
+- 新增回归测试：optimize 后 `[META:` 的 read\_file 输出、带 `[FILE_SEARCH_META` 的搜索结果、含"匹配"关键词的普通命令输出均不被压缩；命令输出仅超 12000 字符才截断
+
+### R36 严重修复：工具参数含中文 JSON 被截断时 try\_fix\_truncated\_json panic
+
+**现象**：Agent 调用 read\_file（参数 `intent:"读取Paper模型"` 等含中文）后崩溃，日志：`Agent 运行失败: 内部错误: Agent 运行时发生 panic: start byte index 72 is not a char boundary; it is inside '范' (bytes 71..74 of string)`。
 
 **根因**：`try_fix_truncated_json` 从后往前修复截断的工具调用 JSON 时，按**字节**回退（`for end in (1..=bytes.len()).rev()`），再执行 `&trimmed[..end]` 切片。当参数含多字节 UTF-8 中文/emoji 时，`end` 会落在某个中文字符中间，`&s[..end]` 直接 panic。**与上下文长度/Ctx 计算无关**（压缩刚做过、远未超限），是纯粹的字节-字符边界错误。
 
@@ -322,65 +401,78 @@ edit_file 文件不存在时只报"读取文件失败"，模型因不知真实�
 
 **现象**：点击用户消息左侧的回退按钮，文件被回滚了，但对话历史一条都删不掉，且可能误删后续轮次。
 
-**根因**：`rewind_to_round` 用 `round_info.message_count - 1` 截断会话消息。但 `message_count` 是 **Agent 内部完整消息数**（含系统提示 + CodeGraph/repo_map/记忆等注入的 system 消息），远大于 GUI 会话真正持久化的 user/assistant/tool 消息数。截断点 ≥ 会话消息总数，`Vec::truncate` 什么都不做 → 对话记录始终不减少。
+**根因**：`rewind_to_round` 用 `round_info.message_count - 1` 截断会话消息。但 `message_count` 是 **Agent 内部完整消息数**（含系统提示 + CodeGraph/repo\_map/记忆等注入的 system 消息），远大于 GUI 会话真正持久化的 user/assistant/tool 消息数。截断点 ≥ 会话消息总数，`Vec::truncate` 什么都不做 → 对话记录始终不减少。
 
-**修复**：[lib.rs](file://e:/develop/cncoder/gui/src-tauri/src/lib.rs) 改为：读取该轮检查点的 `conversation_snapshot`，统计其中**非 system（会话可见）**消息数，再减 1 去掉本轮用户消息本身，得到正确的回退截断点（并 clamp 到会话消息总数）。
+**修复**：[lib.rs](file://e:/develop/cncoder/gui/src-tauri/src/lib.rs) 改为：读取该轮检查点的 `conversation_snapshot`，统计其中\*\*非 system（会话可见）\*\*消息数，再减 1 去掉本轮用户消息本身，得到正确的回退截断点（并 clamp 到会话消息总数）。
 
 ### 改进：任务进度条边框调暗
 
 任务进度条上下的两条横线从 `border-border/40` 调暗为 `border-border`，与输入框四周的线条颜色一致。
 
-## [CLI/GUI 1.0.175] - 2026-08-30
+## \[CLI/GUI 1.0.175] - 2026-08-30
 
 ### R30 严重修复：GUI 恢复会话时所有消息时间戳重置为"打开时间"
 
 **根因**：两层问题叠加
+
 - 数据层：`ChatMessage` 结构体缺失 `timestamp_secs` 字段，消息创建时不记录真实创建时间
+
 - 展示层：`map_session_messages` 硬编码所有消息共享 `data.updated_at`（会话最后更新时间），导致 GUI 恢复任何旧会话时每条消息时间都变成当前打开时间
 
 **修复**：
-- `ChatMessage` 新增 `timestamp_secs: Option<u64>` 字段，所有构造器（user/system/assistant/tool/assistant_with_tools 等）自动写入 `chrono::Utc::now().timestamp() as u64`
+
+- `ChatMessage` 新增 `timestamp_secs: Option<u64>` 字段，所有构造器（user/system/assistant/tool/assistant\_with\_tools 等）自动写入 `chrono::Utc::now().timestamp() as u64`
+
 - `map_session_messages` 改为优先读取每条消息独立 `timestamp_secs`，旧会话无该字段时用 `Utc::now() + idx*5s` 兜底，保证消息间有合理先后顺序
+
 - 全仓库 12 处 ChatMessage 字面量初始化补全 `timestamp_secs` 字段
 
-### R31 严重修复：read_file 输出被 microcompact 灾难性截断导致 LLM 重复读取
+### R31 严重修复：read\_file 输出被 microcompact 灾难性截断导致 LLM 重复读取
 
-**根因**：`microcompact_tool_output` 策略 2 对所有 tool 输出一刀切——超过 100 行就只保留最后 30 行。500 行完整文件被砍成最后 30 行，LLM 收到残缺内容后判断"文件被压缩了"，然后反复发起 read_file 重新读取。
+**根因**：`microcompact_tool_output` 策略 2 对所有 tool 输出一刀切——超过 100 行就只保留最后 30 行。500 行完整文件被砍成最后 30 行，LLM 收到残缺内容后判断"文件被压缩了"，然后反复发起 read\_file 重新读取。
 
-**修复**：在 `microcompact_tool_output` 函数入口新增结构化工具输出跳过检测（skip_markers），识别 `[FILE_READ_META:`、`[FILE_INDEX`、`[DIR_LISTING`、`[PATCH_RESULT`、`[GIT_DIFF`、`[SYMBOL_GRAPH`、`[CALL_GRAPH` 等标记，带这些标记的工具输出直接跳过微压缩，保持完整。
+**修复**：在 `microcompact_tool_output` 函数入口新增结构化工具输出跳过检测（skip\_markers），识别 `[FILE_READ_META:`、`[FILE_INDEX`、`[DIR_LISTING`、`[PATCH_RESULT`、`[GIT_DIFF`、`[SYMBOL_GRAPH`、`[CALL_GRAPH` 等标记，带这些标记的工具输出直接跳过微压缩，保持完整。
 
 ### CodeGraph 强制优先级升级
 
 将系统提示中的 CodeGraph 指南从"可选参考"升级为强制优先级规则：
+
 - 决策流程：先 `codegraph_explore` → 再 `codegraph_search` → 再 `codegraph_callers/callees` → 最后才 `read_file`
-- 禁止行为：看到函数名就直接 read_file 打开文件瞎找；不查 callers 就改函数签名
+
+- 禁止行为：看到函数名就直接 read\_file 打开文件瞎找；不查 callers 就改函数签名
+
 - 新增工具速查表和场景对照表
 
 ### 改进：CLI 可信沙箱启动确认 + 环境信息权威注入
 
 - CLI 启动时交互式终端无条件弹"可信沙箱启动确认"，展示操作系统、绝对工作目录、沙箱完全权限
+
 - 系统提示新增权威环境信息块（`=== 环境信息（权威，禁止臆造路径）===`），明令禁止杜撰 `/Users/xxx` 等非本机路径
+
 - 修复模型凭空捏造 `~/.local/...` 路径导致沙箱拦截的问题
 
-## [CLI/GUI 1.0.174] - 2026-08-30
+## \[CLI/GUI 1.0.174] - 2026-08-30
 
 ### 严重修复：上下文压缩后仍可能"立即结束任务并输出与任务无关的旧总结"
 
-> 触发场景：GUI 长会话自动压缩后（接近 Token 上限），Agent 立即结束任务并输出一段"几个小时前用 CLI 修改 readme 任务"的旧总结，与当前进行的任务完全无关。排除了"压缩过度/信息丢失"的直觉猜测，定位到真正的根因是 **`compacted_summary` 残留旧任务摘要**，而非压缩本身丢信息。
+> 触发场景：GUI 长会话自动压缩后（接近 Token 上限），Agent 立即结束任务并输出一段"几个小时前用 CLI 修改 readme 任务"的旧总结，与当前进行的任务完全无关。排除了"压缩过度/信息丢失"的直觉猜测，定位到真正的根因是 **`compacted_summary`** **残留旧任务摘要**，而非压缩本身丢信息。
 
 根因有两点：
 
-1. **旧摘要跨任务/跨会话残留**。`ContextManager.compacted_summary` 会跨压缩、并可经会话持久化（from_parts/to_parts）恢复带入新任务。GUI 复用一个恢复会话时，它里面装的还是数小时前某次任务的摘要。
+1. **旧摘要跨任务/跨会话残留**。`ContextManager.compacted_summary` 会跨压缩、并可经会话持久化（from\_parts/to\_parts）恢复带入新任务。GUI 复用一个恢复会话时，它里面装的还是数小时前某次任务的摘要。
 2. **压缩降级时误用旧摘要**。本次压缩若 LLM 摘要调用失败/降级、未产出新摘要，强制续行提醒会**无条件回退读取这个残留旧摘要**，把它当作"压缩前进展"嵌入上下文，模型于是照它输出无关的旧总结。
 
 修复（[context.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs) / [agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）：
 
 - **每个新任务入口清空残留压缩摘要**：`run()`/`run_single()` 开头调用新增的 `ContextManager::clear_compaction_state()`，杜绝会话恢复带入的旧摘要泄漏。
+
 - **强制续行提醒只用"本次压缩"的新摘要**：`compacted_summary` 现在只可能来源于本次压缩 —— LLM 摘要成功写入新摘要、LLM 降级规则压缩也写入新摘要、无对话消息则显式置 `None`。三者都不可能再返回旧任务的摘要（此前无条件读取该字段）。
-- **`compact_with_llm` 读取真实对话消息**：修复此前读取仅含系统提示词的 `builder.messages`、导致 LLM 摘要因"看不到对话"直接返回 `Ok(false)`、进而用残缺消息覆盖真实历史、让模型失去任务目标的问题。
+
+- **`compact_with_llm`** **读取真实对话消息**：修复此前读取仅含系统提示词的 `builder.messages`、导致 LLM 摘要因"看不到对话"直接返回 `Ok(false)`、进而用残缺消息覆盖真实历史、让模型失去任务目标的问题。
+
 - 保留并强化既有的任务目标注入、压缩容忍计数（压缩后 3 次额外续行机会）、few-shot 剥离等机制。
 
-## [CLI/GUI 1.0.173] - 2026-08-30
+## \[CLI/GUI 1.0.173] - 2026-08-30
 
 ### CLI 增强：最大迭代次数默认提高到 200 / 读取共享配置
 
@@ -391,73 +483,90 @@ CLI 的最大迭代次数原先硬编码默认 50，复杂任务容易过早中�
 CLI 交互模式的 Token 统计此前依赖字符数估算（`chars.len()/4`），与实际计费偏差大。修复：
 
 - **捕获真实 API usage**。`infer_stream` 在流式消费过程中捕获末块的 `usage`，写入 `last_inference_usage`，由 `run_single` 累加到 `total_input_tokens` / `total_output_tokens`（此前恒为 0）[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
-- **`/cost` 与 `[AgentLoop]` 统计改为按输入/输出精确累加**，不再把 totals 单值错误塞入 prompt_tokens [main.rs](file:///e:/develop/cncoder/crates/cncoder-cli/src/main.rs)
+
+- **`/cost`** **与** **`[AgentLoop]`** **统计改为按输入/输出精确累加**，不再把 totals 单值错误塞入 prompt\_tokens [main.rs](file:///e:/develop/cncoder/crates/cncoder-cli/src/main.rs)
+
 - **耗时显示单位由 ms 改为秒（保留 1 位小数）**，覆盖 `[AgentLoop]`、`[工具结果]`、工具执行等所有耗时展示点
 
 ### CLI 增强：工具调用输出
 
 CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExecuted` 事件定义了但核心从未发送）。修复：`run_single` 的工具执行循环现在发送 `ToolCallStarted`（显示正在执行的工具与参数）与 `ToolExecuted`（携带工具输出内容）事件；CLI 以"工具调用块"形式渲染工具输出（字符安全截断 600 字符，防止 UTF-8 边界 panic），实时可见工具做了什么、返回了什么 [agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) / [main.rs](file:///e:/develop/cncoder/crates/cncoder-cli/src/main.rs)
 
-## [GUI 1.0.172] - 2026-08-30
+## \[GUI 1.0.172] - 2026-08-30
 
 ### 严重修复：上下文压缩后任务总结与前面任务不相关 / 任务提前结束
 
 > 触发场景：长会话压缩后，Agent 输出一段与原始任务无关的通用结束语，导致"修了一半"就停。根因是压缩路径为保持"任务连续性"注入的续行消息逻辑错误——普通压缩路径没有保留「原始用户任务目标」，压缩后模型看不到最初的任务目标，依据残存的片段自行"认为任务已完成"。
 
 - **压缩前先捕获「原始任务目标」**。在 `step_compact` 前提取第一条非工具 `user` 消息作为硬性目标（截断到 500 字符），不再依赖后续环境去看历史。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
+
 - **压缩前生成「确定性系统进度摘要」**。复用 `generate_progress_summary`，压缩前同步产出当前任务树 / 关键文件 / 已完成工作，与 LLM 摘要互补。
+
 - **增强强制续行消息**。把「原始任务目标 + 压缩摘要 + 系统进度摘要 + 最近工具结果」一并注入续行 reminder，并显式要求：若摘要/目标提到“待执行 / 计划执行 / 下一步”，必须先执行，不得跳过；最终总结必须准确反映本次实际完成的工作，不得输出无关通用结束语；只有确认所有需求满足、修改验证通过才可停止。
+
 - 同时压缩完成后 emit `CompactionPerformed.source`（尾部最多 30 条被裁消息快照），供前端懒加载查看原始消息（#7）。
 
-### Bug 修复：search_in_file 工具的 `pattern` / `query` 参数兼容
+### Bug 修复：search\_in\_file 工具的 `pattern` / `query` 参数兼容
 
 `search_in_file` schema 的 `required` 只声明了 `query`，导致 LLM 偶发用 `pattern` 传参时被 schema 拒绝而首次调用失败。修复：`required` 置空（执行器已有 `pattern → query → search` 优先级解析回退），并新增回归测试 `test_search_in_file_pattern_query_alias` 验证 `pattern` / `query` 与缺参报错三种情况。[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs)
 
 ### 新功能：B 组低优先级改进（improvements-vs-pi.md #5/#7/#8/#10）
 
 - **#7 压缩卡片懒加载——查看被压缩的原始消息**。压缩卡片新增「查看被压缩的原始消息」入口，按需展开尾部最多 30 条（role + 截断内容）被裁消息，压缩过程对用户可见可回溯。
-- **#8 会话/消息引用跳转**。djb2 哈希为 user/assistant 消息生成稳定锚点 `#msg-<id>`；监听 `hashchange` 自动滚动定位 + 短暂高亮；每条消息带「复制跳转链接」按钮，支持跨消息定位。[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts) / [ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)
-- **#5 编辑冲突检测**。`computeFileEditWarnings` 对 edit 类工具调用做 file→edits 追踪，同一文件被重复修改时在工具卡片显示黄色「潜在冲突」提示（含此前修改次数），提前规避多轮编辑位置重叠。
-- **#10 repo_map 失效事件**。`notify` 递归监听项目根（排除 `target`/`node_modules`/`.git`/`.cncoder` 等），900ms 去抖合并后 emit `repo_map_invalidated`；新增 `codegraph_refresh` 命令重建 CodeGraph 索引；前端 `useRepoMapInvalidation` 弹出「刷新索引」toast，完成后提示符号数。[fs_watch.rs](file:///e:/develop/cncoder/gui/src-tauri/src/fs_watch.rs) / [useRepoMapInvalidation.ts](file:///e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts)
 
-## [GUI 1.0.171] - 2026-08-30
+- **#8 会话/消息引用跳转**。djb2 哈希为 user/assistant 消息生成稳定锚点 `#msg-<id>`；监听 `hashchange` 自动滚动定位 + 短暂高亮；每条消息带「复制跳转链接」按钮，支持跨消息定位。[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts) / [ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)
+
+- **#5 编辑冲突检测**。`computeFileEditWarnings` 对 edit 类工具调用做 file→edits 追踪，同一文件被重复修改时在工具卡片显示黄色「潜在冲突」提示（含此前修改次数），提前规避多轮编辑位置重叠。
+
+- **#10 repo\_map 失效事件**。`notify` 递归监听项目根（排除 `target`/`node_modules`/`.git`/`.cncoder` 等），900ms 去抖合并后 emit `repo_map_invalidated`；新增 `codegraph_refresh` 命令重建 CodeGraph 索引；前端 `useRepoMapInvalidation` 弹出「刷新索引」toast，完成后提示符号数。[fs\_watch.rs](file:///e:/develop/cncoder/gui/src-tauri/src/fs_watch.rs) / [useRepoMapInvalidation.ts](file:///e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts)
+
+## \[GUI 1.0.171] - 2026-08-30
 
 ### 新功能：参照 Pi 项目的后续改进（C 缓存微优化 + A 组中优先级）
 
 > 本版本实现了 improvements-vs-pi.md 中列出的 C 与 A 组核心项，并打通配置持久化闭环。
 
 - **C. 缓存微优化：避免污染 Tier1 静态前缀**。`forced_continue_msg` / `progress_summary` 不再作为 `system` 插到消息队首（位置 0，会使 Tier1 哈希每轮变动、破坏整段静态前缀缓存），改为插入动态后缀之前；在保证模型能看到靠后提醒的前提下，显著提升 prompt cache 命中率。
-- **A1. `/compact` 手动压缩命令**。暴露 `compress_context` Tauri 命令：Agent 运行态时以软中断（`SoftInterruptSource::ManualCompact`）进队列、在迭代边界统一走 `step_compact`；空闲态时直接调用共享的 `ContextManager::compact_conversation_direct` 一次性语义摘要。手动与自动压缩语义一致，支持可选 user directives 自定义压缩指令。[context.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs)
-- **A2. `ask_user` 多模态 ExtensionUi**。扩展 `ask_user` schema 支持 `ask_kind=select`（默认，选项单选）/ `confirm`（确认/取消）/ `input`（单行文本）/ `editor`（多行编辑）；后端 `ApprovalRequired` 携带 `kind + submissionSchema`，前端 `ChatPanel` 按 kind 渲染 combobox / 文本框 / 多行编辑器，取代原固定确认卡片。[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs)
-- **A3. ExtensionUi 双向结构化回填**。`submit_user_input` 除纯字符串外支持提交字段化对象（按 `submission_schema` 序列化），Agent 收到结构化答案而非仅文本，与 A2 配套。
-- **A4. `auto_review` 子 Agent 自动编排**。借鉴 pi 的 ModeAgent/PlanCheck：任务产生最终答复前自动触发 `execute_review`（Security / Performance / Maintainability 维度）子代理校验后回写小结；配置开关 `auto_review`（默认关，避免额外模型成本，需配置 `SubagentManager`）。后端 `AgentLoopConfig.auto_review` 已贯通持久化与运行时。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
 
-## [GUI 1.0.170] - 2026-08-30
+- **A1.** **`/compact`** **手动压缩命令**。暴露 `compress_context` Tauri 命令：Agent 运行态时以软中断（`SoftInterruptSource::ManualCompact`）进队列、在迭代边界统一走 `step_compact`；空闲态时直接调用共享的 `ContextManager::compact_conversation_direct` 一次性语义摘要。手动与自动压缩语义一致，支持可选 user directives 自定义压缩指令。[context.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs)
+
+- **A2.** **`ask_user`** **多模态 ExtensionUi**。扩展 `ask_user` schema 支持 `ask_kind=select`（默认，选项单选）/ `confirm`（确认/取消）/ `input`（单行文本）/ `editor`（多行编辑）；后端 `ApprovalRequired` 携带 `kind + submissionSchema`，前端 `ChatPanel` 按 kind 渲染 combobox / 文本框 / 多行编辑器，取代原固定确认卡片。[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs)
+
+- **A3. ExtensionUi 双向结构化回填**。`submit_user_input` 除纯字符串外支持提交字段化对象（按 `submission_schema` 序列化），Agent 收到结构化答案而非仅文本，与 A2 配套。
+
+- **A4.** **`auto_review`** **子 Agent 自动编排**。借鉴 pi 的 ModeAgent/PlanCheck：任务产生最终答复前自动触发 `execute_review`（Security / Performance / Maintainability 维度）子代理校验后回写小结；配置开关 `auto_review`（默认关，避免额外模型成本，需配置 `SubagentManager`）。后端 `AgentLoopConfig.auto_review` 已贯通持久化与运行时。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
+
+## \[GUI 1.0.170] - 2026-08-30
 
 ### 新功能：QueuedMessages 队列化 —— Agent 运行中可连续发多条补充消息（steering）
 
 > 用户青睐的一项功能：Agent 执行任务过程中，不再只能干等 `done`，而是可以在运行中输入多条消息，实时 steering/followUp，由 Agent 在当前任务的下一个安全点（迭代边界 / 工具执行后）处理。
 
-- **后端：新增 `queue_user_steer` Tauri 命令**。复用既有 `soft_interrupt` 软中断队列，把用户补充消息写入队列（`SoftInterruptSource::UserMessage`），返回该会话当前待处理条数；session_id 为空时回退到当前全局会话。[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs)
-- **后端：新增迭代边界注入 `drain_steering_queue`**。每次推理开始前消费队列并注入补充消息；配合既有 G14 工具后置注入，覆盖「非工具路径」也能及时响应。用户来源统一以 `role:user` 注入（模型当作新指令回应）、系统通知仍为 `system`，通过共享方法 `inject_soft_interrupts` 保证注入语义一致。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
+- **后端：新增** **`queue_user_steer`** **Tauri 命令**。复用既有 `soft_interrupt` 软中断队列，把用户补充消息写入队列（`SoftInterruptSource::UserMessage`），返回该会话当前待处理条数；session\_id 为空时回退到当前全局会话。[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs)
+
+- **后端：新增迭代边界注入** **`drain_steering_queue`**。每次推理开始前消费队列并注入补充消息；配合既有 G14 工具后置注入，覆盖「非工具路径」也能及时响应。用户来源统一以 `role:user` 注入（模型当作新指令回应）、系统通知仍为 `system`，通过共享方法 `inject_soft_interrupts` 保证注入语义一致。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
+
 - **前端：运行中可发消息入队**。`handleSend` 运行分支不再排队等任务结束后自动发送，而是调用 `invoke("queue_user_steer")` 实时 steering；输入框在运行中保持可发送。[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)
+
 - **前端：补充消息队列面板**。在输入框上方展示每条补充消息的状态（排队中 / 已发送 / 发送失败）与待处理计数；Agent 产出新内容时推进为「已发送」，任务结束或切换会话时自动清空，避免串到别的会话。
-- **与 `send_message` 的关系**：`send_message` 仍为「立即打断并新起一轮」；steering 为「当前任务内从安全点插入指令」，二者互补。
 
-## [GUI 1.0.169] - 2026-08-30
+- **与** **`send_message`** **的关系**：`send_message` 仍为「立即打断并新起一轮」；steering 为「当前任务内从安全点插入指令」，二者互补。
 
-### 严重修复：API 密钥全变成 *** 号（密钥管理失效）
+## \[GUI 1.0.169] - 2026-08-30
 
-- **`get_config` 命令用 `mask_secret` 把所有密钥 mask 成 `"***"`**：前端 `Settings.tsx` 里 API key 输入框虽然有 `type="password"` + 点击切换 `show/hide` 逻辑，但后端返回的配置里密钥值已经是固定的 `"***"` 字符串。用户不管点多少次"显示"按钮，看到的永远是三个星号。删除 mask_secret 调用，直接返回原始密钥值。前端 `type="password"` 默认隐藏 + 点击"显示"后可见的机制已经足够提供安全 UI。
+### 严重修复：API 密钥全变成 \*\*\* 号（密钥管理失效）
+
+- **`get_config`** **命令用** **`mask_secret`** **把所有密钥 mask 成** **`"***"`**：前端 `Settings.tsx` 里 API key 输入框虽然有 `type="password"` + 点击切换 `show/hide` 逻辑，但后端返回的配置里密钥值已经是固定的 `"***"` 字符串。用户不管点多少次"显示"按钮，看到的永远是三个星号。删除 mask\_secret 调用，直接返回原始密钥值。前端 `type="password"` 默认隐藏 + 点击"显示"后可见的机制已经足够提供安全 UI。
 
 ### 严重修复：上下文压缩后任务突然结束
 
-> 触发场景：一次 55 轮、89 次工具调用的长会话中，run_command 执行 simulation 脚本 → 触发上下文压缩 → 压缩后 Agent 调用 list_directory（用了 `file_path` 参数失败、重试 `path` 成功）→ Agent 返回一段总结文本 → **任务突然结束**。用户要求的"执行脚本→发现问题→修复"全部没做。
+> 触发场景：一次 55 轮、89 次工具调用的长会话中，run\_command 执行 simulation 脚本 → 触发上下文压缩 → 压缩后 Agent 调用 list\_directory（用了 `file_path` 参数失败、重试 `path` 成功）→ Agent 返回一段总结文本 → **任务突然结束**。用户要求的"执行脚本→发现问题→修复"全部没做。
 
 根因链（两处独立问题叠加）：
 
-- **`forced_continue_msg` 是固定文本、没引用 `compacted_summary`**：压缩摘要（LLM 自己写的"到目前为止做了什么"）生成后存在 `context.compacted_summary` 里，但 `step_compact` 注入的继续执行提醒是硬编码的固定文本，完全没包含摘要内容。LLM 压缩后失忆——它只看最后几条消息（list_directory 成功），忘了之前还写了 simulation 脚本没执行，以为任务就是"看目录"。修复：把 `compacted_summary` 直接嵌入 forced_continue_msg，让模型能回忆起挂起的工作。
-- **`should_continue` 给 LLM 的自省机会只有 1 次**：压缩后 LLM 第一次返回纯文本 → stop_reminder 注入 → `stop_reminder_injected=true` → LLM 第二次还是返回纯文本 → `should_continue = (...) && !true = false` → **直接 break 循环结束**。修复：新增 `compaction_tolerance_remaining: u8` 计数器（压缩后设为 3），在归零前 **强制 continue** 且豁免 stop_reminder 检查。给 LLM 3 次额外机会回忆起压缩前的挂起任务。
+- **`forced_continue_msg`** **是固定文本、没引用** **`compacted_summary`**：压缩摘要（LLM 自己写的"到目前为止做了什么"）生成后存在 `context.compacted_summary` 里，但 `step_compact` 注入的继续执行提醒是硬编码的固定文本，完全没包含摘要内容。LLM 压缩后失忆——它只看最后几条消息（list\_directory 成功），忘了之前还写了 simulation 脚本没执行，以为任务就是"看目录"。修复：把 `compacted_summary` 直接嵌入 forced\_continue\_msg，让模型能回忆起挂起的工作。
+
+- **`should_continue`** **给 LLM 的自省机会只有 1 次**：压缩后 LLM 第一次返回纯文本 → stop\_reminder 注入 → `stop_reminder_injected=true` → LLM 第二次还是返回纯文本 → `should_continue = (...) && !true = false` → **直接 break 循环结束**。修复：新增 `compaction_tolerance_remaining: u8` 计数器（压缩后设为 3），在归零前 **强制 continue** 且豁免 stop\_reminder 检查。给 LLM 3 次额外机会回忆起压缩前的挂起任务。
 
 ### 上下文压缩管线深度改进：结构化保留 todo / 计划 / 任务树
 
@@ -465,13 +574,20 @@ CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExec
 
 改进了压缩管线的**分层保留策略**，参考优秀 Agent 项目的实践：
 
-- **compact_with_llm 摘要输入**：原代码对所有对话消息统一 `take(300)` 截断 → 一个 5 条的 todo 列表肯定被截断！现改为：关键状态类消息（含 `"任务列表已更新"` / `"[x]"`+`"[ ]"` 状态标记 / `"[PLAN]"` / `"[TASK_TREE]"` 标记）**完整保留不截断**，其他放宽到 800 字符。
-- **compact_with_llm 摘要 prompt 重写**：从泛泛的"保留关键信息"改为**明确的保留/压缩分层**：
+- **compact\_with\_llm 摘要输入**：原代码对所有对话消息统一 `take(300)` 截断 → 一个 5 条的 todo 列表肯定被截断！现改为：关键状态类消息（含 `"任务列表已更新"` / `"[x]"`+`"[ ]"` 状态标记 / `"[PLAN]"` / `"[TASK_TREE]"` 标记）**完整保留不截断**，其他放宽到 800 字符。
+
+- **compact\_with\_llm 摘要 prompt 重写**：从泛泛的"保留关键信息"改为**明确的保留/压缩分层**：
+
   - 【必须完整保留】todo 列表/任务清单 → 原样 Markdown 清单，保留状态标记和优先级
+
   - 【必须保留】话题目标、决策、已完成/未完成工作、技术细节
+
   - 【可以压缩】早期已被覆盖的探索性工具结果、重复思考、大文件中间部分
-- **snip_compact_if_needed 裁剪层**：新增两处关键状态保护：
-  - assistant 消息里 tool_calls 包含 `todo_write` / `plan_mode` / `task_write` → 完整保留（arguments JSON 里有完整 todo 列表）
+
+- **snip\_compact\_if\_needed 裁剪层**：新增两处关键状态保护：
+
+  - assistant 消息里 tool\_calls 包含 `todo_write` / `plan_mode` / `task_write` → 完整保留（arguments JSON 里有完整 todo 列表）
+
   - tool 消息里包含关键状态标记（`"任务列表已更新"`、`"[x]"`+`"[ ]"`、`"[PLAN]"`、`"[TASK_TREE]"`）→ 完整保留（原逻辑统一截断到 100 字符）
 
 ### 压缩过程透明化：压缩摘要独立卡片展示（借鉴 pi-app TimelineSummary）
@@ -480,105 +596,150 @@ CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExec
 
 借鉴 pi-app `@earendil-works/pi-coding-agent` 的 **TimelineSummary 独立消息**与 `parseCompactionSummary` 结构化分离思路：
 
-- **后端 `AgentStreamEvent::CompactionPerformed` 新增 `summary: Option<String>`**：发送上下文压缩事件时把 `context.compacted_summary`（LLM 压缩摘要）随事件带上。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L859) / [agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L13679)
+- **后端** **`AgentStreamEvent::CompactionPerformed`** **新增** **`summary: Option<String>`**：发送上下文压缩事件时把 `context.compacted_summary`（LLM 压缩摘要）随事件带上。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L859) / [agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L13679)
+
 - **Tauri 事件透传**：lib.rs 实时路径与两处会话历史回放路径均把 `summary` 放入事件 data（历史回放点直接用 `summary.unwrap_or_default()`），CLI 也打印摘要首行。[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs#L2176)
-- **前端新增 `compaction_summary` 显示项类型**：`useAgent` 提取后端 `summary` 字段；`chatTransformers` 不再丢弃 compaction 事件，而是生成可折叠的摘要卡片。[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts)
-- **`summary.ts` 新增 `parseCompactionSummary`**：解析压缩摘要中的 `<read-files>` / `<modified-files>` 结构化标签，把「压缩前正文」「已读取文件」「已修改/新增文件」分层返回。[summary.ts](file:///e:/develop/cncoder/gui/src/utils/summary.ts)
-- **`ChatPanel` 新增 `CompactionSummaryCard`**：默认折叠，展开后分三区展示（正文 Markdown + 已修改文件 + 已读取文件），用户一眼看到压缩保留了哪些关键信息、避免重复读取。
+
+- **前端新增** **`compaction_summary`** **显示项类型**：`useAgent` 提取后端 `summary` 字段；`chatTransformers` 不再丢弃 compaction 事件，而是生成可折叠的摘要卡片。[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts)
+
+- **`summary.ts`** **新增** **`parseCompactionSummary`**：解析压缩摘要中的 `<read-files>` / `<modified-files>` 结构化标签，把「压缩前正文」「已读取文件」「已修改/新增文件」分层返回。[summary.ts](file:///e:/develop/cncoder/gui/src/utils/summary.ts)
+
+- **`ChatPanel`** **新增** **`CompactionSummaryCard`**：默认折叠，展开后分三区展示（正文 Markdown + 已修改文件 + 已读取文件），用户一眼看到压缩保留了哪些关键信息、避免重复读取。
 
 ### 工具调用成功率：参数别名弹性改造
 
 > 触发场景：用 csip-php 项目实际测试 CnCoder 的工具调用能力时，发现 LLM 对"文件路径类"工具的参数名命名不一致——有的写 `path`，有的写 `file_path`；有的写 `old_str`，有的写 `old_string`。schema 层虽已同时声明多个 key，但 executor 层只用 `get_string_arg(args, "path")` 硬编码查主键，导致 LLM 用别名时 executor 找不到参数直接报错，**一次调用失败、浪费往返**。
 
-- **executor 层新增 7 个 alias-fallback helper**：`get_path_arg`（path→file_path）、`get_optional_path_arg`、`get_old_str_arg`（old_str→old_string）、`get_new_str_arg`（new_str→new_string）、`get_source_arg`（source→src）、`get_destination_arg`（destination→dst）、`get_pattern_arg`（pattern→query→search）。优先查主键、找不到自动 fallback 到别名。
-- **executor 层 36 处硬编码替换**：17 处必需路径参数、7 处可选路径参数、4 处 old/new_str、4 处 source/destination、4 处 pattern/query 全部改用 helper，附带的 `.map_err(|_| ToolError::InvalidArguments {...})` 块一并移除（helper 自带统一错误消息）。
-- **registry schema 层 9 个工具补声明别名 properties**：edit_file、multi_edit 加 old_string/new_string；move_file、copy_file 加 src/dst；search_files、search_content、grep_search、web_search、search_in_file 加 query/search。required 数组仍只声明主键，避免两个参数同时传导致 JSON Schema required 校验冲突。
+- **executor 层新增 7 个 alias-fallback helper**：`get_path_arg`（path→file\_path）、`get_optional_path_arg`、`get_old_str_arg`（old\_str→old\_string）、`get_new_str_arg`（new\_str→new\_string）、`get_source_arg`（source→src）、`get_destination_arg`（destination→dst）、`get_pattern_arg`（pattern→query→search）。优先查主键、找不到自动 fallback 到别名。
+
+- **executor 层 36 处硬编码替换**：17 处必需路径参数、7 处可选路径参数、4 处 old/new\_str、4 处 source/destination、4 处 pattern/query 全部改用 helper，附带的 `.map_err(|_| ToolError::InvalidArguments {...})` 块一并移除（helper 自带统一错误消息）。
+
+- **registry schema 层 9 个工具补声明别名 properties**：edit\_file、multi\_edit 加 old\_string/new\_string；move\_file、copy\_file 加 src/dst；search\_files、search\_content、grep\_search、web\_search、search\_in\_file 加 query/search。required 数组仍只声明主键，避免两个参数同时传导致 JSON Schema required 校验冲突。
 
 ### 严重修复：会话持久化断裂
 
-- **`session_file_path` UUID 校验拦截新格式会话保存**（根因）：`generate_session_id()` 已将会话 ID 改为 `{项目文件夹名}_{YYYYMMDDHHMMSS}` 可读格式（如 `cncoder_20260829143000`），但 `SessionStore::session_file_path()` 仍强制 UUID 格式校验。所有新建会话的 `save_data()`/`save()`/`load()`/`delete()` 调用都会返回"无效的会话 ID 格式"错误，导致会话 JSON 文件从未被写入磁盘。修复：UUID 校验改为 **合法文件名字符校验**（禁止路径分隔符 `/\`、Windows 非法字符 `:*?"<>|`、`.`/`..`），同时保持路径遍历防护。
-- **`compact_oversized` 只扫描 UUID 格式文件**：后台压缩超大历史会话时用 `Uuid::parse_str` 过滤，新格式会话永远不会被压缩。修复：去掉 UUID 过滤，所有 `.json` 文件都进入大小检查。
-- **`SessionId` 仍包装 `Uuid`**：`Session` 内部的 `SessionId(pub Uuid)` 在 `from_data()` 恢复非 UUID 的 `SessionData.id` 时，`unwrap_or_else(SessionId::new())` 会生成全新随机 UUID，彻底丢失原始可读 ID，`to_data()` 后又回写成 UUID 格式。修复：`SessionId` 改为包装 `String`，`from_data()` 直接保留原始 id，`parent_session_id` 同理。
+- **`session_file_path`** **UUID 校验拦截新格式会话保存**（根因）：`generate_session_id()` 已将会话 ID 改为 `{项目文件夹名}_{YYYYMMDDHHMMSS}` 可读格式（如 `cncoder_20260829143000`），但 `SessionStore::session_file_path()` 仍强制 UUID 格式校验。所有新建会话的 `save_data()`/`save()`/`load()`/`delete()` 调用都会返回"无效的会话 ID 格式"错误，导致会话 JSON 文件从未被写入磁盘。修复：UUID 校验改为 **合法文件名字符校验**（禁止路径分隔符 `/\`、Windows 非法字符 `:*?"<>|`、`.`/`..`），同时保持路径遍历防护。
+
+- **`compact_oversized`** **只扫描 UUID 格式文件**：后台压缩超大历史会话时用 `Uuid::parse_str` 过滤，新格式会话永远不会被压缩。修复：去掉 UUID 过滤，所有 `.json` 文件都进入大小检查。
+
+- **`SessionId`** **仍包装** **`Uuid`**：`Session` 内部的 `SessionId(pub Uuid)` 在 `from_data()` 恢复非 UUID 的 `SessionData.id` 时，`unwrap_or_else(SessionId::new())` 会生成全新随机 UUID，彻底丢失原始可读 ID，`to_data()` 后又回写成 UUID 格式。修复：`SessionId` 改为包装 `String`，`from_data()` 直接保留原始 id，`parent_session_id` 同理。
 
 ### 自动更新机制
 
 - **Gitee Release 版本检查**：应用启动后自动从 Gitee API 抓取最新 release tag，与当前版本比对，判断是否需要更新。
+
 - **后台下载 + 原子落盘**：下载安装包到临时 `.part` 文件，完成后校验大小并原子重命名为目标文件，避免半成品。
+
 - **安装脚本 + 自杀重启**：下载完成后生成 PowerShell 安装脚本，主程序退出后自动执行安装并重启。
+
 - **设置页更新 Tab**：新增"更新"设置 Tab，支持自动更新开关（默认允许）、手动检查、手动下载、手动安装三个按钮。
+
 - **帮助按钮绿色徽章**：下载完成后"帮助"按钮右上角显示绿色小圆点 "1"，hover 显示"更新已就绪，重启本项目更新"。
+
 - **单一状态源**：仅通过 `update_pending.json` 一个状态文件标记待安装状态，避免锁文件/版本判定/清理时机互相打架导致无限重启。
+
 - **跨平台保护**：`install_update` 仅 Windows 平台可用，其他平台返回不支持提示，编译时条件编译避免无效代码。
 
 > CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.168）。
 
-## [GUI & CLI 1.0.168] - 2026-08-29
+## \[GUI & CLI 1.0.168] - 2026-08-29
 
 ### CLI 修复
-- **`cncoder-server` 编译失败**：`handlers/session.rs` 中 `SessionData` 构造器遗漏 `iteration_count` 和 `tool_call_decisions` 字段，release build 报 `E0063`。补齐后全 crate 链编译通过。
+
+- **`cncoder-server`** **编译失败**：`handlers/session.rs` 中 `SessionData` 构造器遗漏 `iteration_count` 和 `tool_call_decisions` 字段，release build 报 `E0063`。补齐后全 crate 链编译通过。
 
 ### 通用
-- **会话 ID 由 UUID 改为可读格式**：`generate_session_id()` 取代 `Uuid::new_v4().to_string()` 成为持久化会话 ID 的标准生成器，格式为 `{项目文件夹名}_{YYYYMMDDHHMMSS}`（本地时间，精确到秒），项目文件夹名取 `root_path` 的最后一段并过滤 Windows 非法文件名字符（`/\:*?"<>|` → `_`）。同一秒内同项目不会生成重复 ID；root_path 为空时退化为 `session_YYYYMMDDHHMMSS`。函数在 `cncoder-core::session_store` 模块公开，并导出到 crate 根 `cncoder_core::generate_session_id(Option<&Path>)`。**已替换的调用点**：CLI main.rs 全部 5 处、GUI lib.rs 全部 4 处、cncoder-server session handler 1 处、session_store.rs 测试 3 处。
+
+- **会话 ID 由 UUID 改为可读格式**：`generate_session_id()` 取代 `Uuid::new_v4().to_string()` 成为持久化会话 ID 的标准生成器，格式为 `{项目文件夹名}_{YYYYMMDDHHMMSS}`（本地时间，精确到秒），项目文件夹名取 `root_path` 的最后一段并过滤 Windows 非法文件名字符（`/\:*?"<>|` → `_`）。同一秒内同项目不会生成重复 ID；root\_path 为空时退化为 `session_YYYYMMDDHHMMSS`。函数在 `cncoder-core::session_store` 模块公开，并导出到 crate 根 `cncoder_core::generate_session_id(Option<&Path>)`。**已替换的调用点**：CLI main.rs 全部 5 处、GUI lib.rs 全部 4 处、cncoder-server session handler 1 处、session\_store.rs 测试 3 处。
 
 ### GUI 新增
+
 - **设置窗口改为 Tab 页打开**：设置面板不再以独立模态窗口弹出，改为在 Editor Tab 栏以工具 Tab 形式打开（类似子智能体视图），与文件编辑区同层浏览。打开方式：`Ctrl+,` 快捷键、标题栏齿轮按钮、命令面板（`Ctrl+Shift+P` → "打开设置"）。实现：`Settings.tsx` 从右侧模态覆盖层改为普通容器组件，外层改为 `h-full w-full flex flex-col` 以填满 Tab 容器；`Editor.tsx` 新增 `toolComponent === "Settings"` 分支；`Layout.tsx` 移除 `Settings` 模态挂载，统一派发 `open-tool-tab` 事件；Tab 持久化逻辑过滤工具 Tab，避免下次启动恢复时出现空路径。
+
 - **语音输入主动申请麦克风权限**：点击输入框右侧麦克风按钮时，先通过 `navigator.mediaDevices.getUserMedia({ audio: true })` 主动触发系统原生权限弹窗，授权成功后再启动 Web Speech API 的 SpeechRecognition 识别会话，停止录音/识别结束/报错时正确释放 MediaStream（`getTracks().forEach(t => t.stop())`）归还资源。拒绝权限时 Toast 提示"麦克风权限被拒绝，请在系统隐私设置中允许本应用使用麦克风后重试"。
+
 - **系统通知主动申请权限**：每次发送系统通知（任务完成、等待用户交互）前，主动调用 `ensureNotificationPermission()` 向 Windows 请求通知权限，确保首次遇到通知场景时自动触发系统授权弹窗，而非只在应用启动时静默检查一次。权限授予后继续发送 `notification:notify`，被拒绝时静默降级为应用内右下角 Toast 弹窗。
 
 ### GUI 调整
+
 - **任务进度条分割线细化**：聊天内容区底部 TaskProgressBar 上边线由 `border-border/60` 改为 `border-border/40`，同时下方输入区上边线也统一为 `border-border/40`，两条边线现在等细等灰，视觉更低调。
 
-## [GUI & CLI 1.0.167] - 2026-08-29
+## \[GUI & CLI 1.0.167] - 2026-08-29
 
 ### CLI 新增
-- **终端 Markdown 美化渲染**：CLI 输出不再直接打印 markdown 源码，而是实时渲染为终端友好格式——标题加粗高亮、列表转为 `•` 项目符号、有序列表彩色序号、引用加灰色竖线前缀、分割线化为一条横线、代码块整段变暗、代码围栏（```` ``` ````）本身隐藏，并剥离行内 `**`、`` ` ``、`[]` 等标记符。**实现**：新增 `MarkdownFormatter` 按行缓冲渲染器，接入交互模式的事件流（`process_agent_events`）、简化循环的流式收集（`collect_stream`）、兜底答案打印与 `-p`/`--headless` 模式输出。渲染器感知终端：**在真实终端输出 ANSI 彩色**，在管道/重定向时输出**纯净文本**（不混入转义序列）。同时修复 `-p` 模式结果**重复打印两次**的缺陷（headless 内部与主流程各打印一次，现统一由主流程输出一次）。
 
-## [GUI & CLI 1.0.166] - 2026-08-29
+- **终端 Markdown 美化渲染**：CLI 输出不再直接打印 markdown 源码，而是实时渲染为终端友好格式——标题加粗高亮、列表转为 `•` 项目符号、有序列表彩色序号、引用加灰色竖线前缀、分割线化为一条横线、代码块整段变暗、代码围栏（` ``` `）本身隐藏，并剥离行内 `**`、`` ` ``、`[]` 等标记符。**实现**：新增 `MarkdownFormatter` 按行缓冲渲染器，接入交互模式的事件流（`process_agent_events`）、简化循环的流式收集（`collect_stream`）、兜底答案打印与 `-p`/`--headless` 模式输出。渲染器感知终端：**在真实终端输出 ANSI 彩色**，在管道/重定向时输出**纯净文本**（不混入转义序列）。同时修复 `-p` 模式结果**重复打印两次**的缺陷（headless 内部与主流程各打印一次，现统一由主流程输出一次）。
+
+## \[GUI & CLI 1.0.166] - 2026-08-29
 
 ### CLI 新增
+
 - **交互模式流式输出**：CLI 交互模式现在会**边推理边实时打印输出**，不再等任务结束后一次性显示答案。**实现**：`run_single()` 所用的推理路径 `infer_stream` 在收到内容 Token 时，实时通过事件通道转发 `Token` 事件（与 GUI `run()` 的 `collect_stream` 行为一致）；CLI 的事件消费循环收到即打印。同时成功分支仅在**未流式输出内容**时兜底打印 `run_result.message`，避免与流式内容重复。实测：输入"检查当前项目是否是一个PHP项目"后，结论与判断过程实时逐字出现，随后正常显示工具调用统计并退出。
 
-## [GUI & CLI 1.0.165] - 2026-08-29
+## \[GUI & CLI 1.0.165] - 2026-08-29
 
 ### CLI 修复
+
 - **交互模式在路由提示后无任何输出**：输入内容（如"检查当前项目是否是一个PHP项目"）后只输出 `[路由] 提供商: mimo, 模型: mimo-v2.5`，之后一直无响应、看不到任何回答。**根因**：交互模式复用 `run_single()`，而 `run_single` 的推理路径 `infer_stream` 全程**不通过事件通道输出内容**，答案只保存在返回的 `RunSingleResult.message` 中；同时事件通道因 ToolExecutor 持有 Sender 克隆而永不会关闭。CLI 的 `process_agent_events` 在 `rx.recv().await` 上无限阻塞，永远走不到打印答案的那一步。**修复**：① 新增 `oneshot` 完成信号并在 `tokio::select!` 中监听，`run_single` 结束后进入带 2 秒超时的"排空"阶段再退出，彻底解除无限阻塞；② 成功分支显式打印 `run_result.message`（即最终回答）。实测：CLI 能完整输出"任务已达成，当前项目 /csip-php 确实是一个 PHP 项目"的总结，不再卡死。
 
-## [GUI & CLI 1.0.164] - 2026-08-29
+## \[GUI & CLI 1.0.164] - 2026-08-29
 
 ### CLI 修复
-- **`/models` 命令不显示模型名**：仅输出模型提供商，缺失可用模型列表与切换命令示例。根因：`ProviderConfig` 创建后未回填 `available_models`，导致默认模型无法在 Provider 的可用列表中找到。修复：在 `config.rs` 与 `headless.rs` 各 branch 中回填 `provider_config.available_models`。现在 `/models` 与 `models` 子命令会按提供商分组列出全部可用模型，并输出 `/model <名称>` 与 `/set model <名称>` 切换示例。
+
+- **`/models`** **命令不显示模型名**：仅输出模型提供商，缺失可用模型列表与切换命令示例。根因：`ProviderConfig` 创建后未回填 `available_models`，导致默认模型无法在 Provider 的可用列表中找到。修复：在 `config.rs` 与 `headless.rs` 各 branch 中回填 `provider_config.available_models`。现在 `/models` 与 `models` 子命令会按提供商分组列出全部可用模型，并输出 `/model <名称>` 与 `/set model <名称>` 切换示例。
+
 - **CLI 路由后卡死无输出**：无论输入什么，只输出 `[路由] 提供商: Ecloud, 模型: minimax-m2.5` 后无下文。根因：路由器的 `available_models` 为空，模型与提供商映射失败，退化为固定默认路由。修复后的默认模型能正确路由到对应提供商（冒烟测试实测：正确路由 SCNet/DeepSeek-V4-Flash、读取文件并输出摘要，无卡死）。
-- **`/diagnostics` 报"未知命令"**：导入内置 `SlashCommand` 分发逻辑，`/diagnostics`、`/verify`、`/security`、`/refactor`、`/explain`、`/optimize`、`/tests`、`/docs`、`/fix`、`/commit` 等此前未被 CLI 分发、会误报"未知命令"的命令现在会被渲染为自然语言指令交由完整 AgentLoop 执行。
-- **`/progress` 也报"未知命令"**：`/progress` 与 `/status` 归为同一 `SlashCommand::Progress`，但 CLI 只有 `/status` 原生实现。修复：为 `/progress` 增加 `/status` 别名，走原生状态展示。
+
+- **`/diagnostics`** **报"未知命令"**：导入内置 `SlashCommand` 分发逻辑，`/diagnostics`、`/verify`、`/security`、`/refactor`、`/explain`、`/optimize`、`/tests`、`/docs`、`/fix`、`/commit` 等此前未被 CLI 分发、会误报"未知命令"的命令现在会被渲染为自然语言指令交由完整 AgentLoop 执行。
+
+- **`/progress`** **也报"未知命令"**：`/progress` 与 `/status` 归为同一 `SlashCommand::Progress`，但 CLI 只有 `/status` 原生实现。修复：为 `/progress` 增加 `/status` 别名，走原生状态展示。
+
 - **自定义命令被误杀**：未内置识别的 `/xxx` 会被 `SlashCommand::parse` 归为 `Custom`，此前落入"未知命令"分支并被吞掉，导致用户配置的自定义命令无法执行。修复：`Custom` 改为优先走已注册自定义命令的渲染与执行逻辑，未注册才提示未知。
+
 - **启动确认**：交互模式下未显式指定项目根目录（未用 `--project` 或 config 未设 `project_root`）时，弹出启动确认——询问是否将当前目录作为项目根目录（可输入新路径），并展示安全沙箱网络/严格模式配置。仅标准终端交互会话触发，不影响 headless/单次任务/子命令。
 
 ### GUI 修复
-- **ask_user 内容重开后选项消失**：任务中的"需要你确认"卡片在实时流中正常，但关闭 App 重开后卡片显示为空、无可用选项。根因：后端 `get_session`/`resume_session` 反序列化事件时只输出 `arguments` 字段，而前端 `rebuildDisplayItemsFromEvents` 只读取 `tool_args`。修复：后端两处 `ToolCallStarted` 序列化同时输出 `tool_args`；前端改为读取 `tool_args ?? arguments`，保证重开重放时 question 与 options 完整还原。
 
-## [GUI & CLI 1.0.163] - 2026-08-29
+- **ask\_user 内容重开后选项消失**：任务中的"需要你确认"卡片在实时流中正常，但关闭 App 重开后卡片显示为空、无可用选项。根因：后端 `get_session`/`resume_session` 反序列化事件时只输出 `arguments` 字段，而前端 `rebuildDisplayItemsFromEvents` 只读取 `tool_args`。修复：后端两处 `ToolCallStarted` 序列化同时输出 `tool_args`；前端改为读取 `tool_args ?? arguments`，保证重开重放时 question 与 options 完整还原。
+
+## \[GUI & CLI 1.0.163] - 2026-08-29
 
 ### 界面修复
-- **ask_user 确认卡片 Markdown 渲染**：需要用户确认的内容（如项目审计报告）在 GUI 中以纯文本显示，Markdown 格式（标题、粗体、列表、emoji）均未渲染。根因：`AskUserCard` 组件的 question 字段用普通 `<p>` 标签渲染，未走 `MarkdownRenderer`。修复：改为使用 `<MarkdownRenderer content={item.question} preprocess />`。
+
+- **ask\_user 确认卡片 Markdown 渲染**：需要用户确认的内容（如项目审计报告）在 GUI 中以纯文本显示，Markdown 格式（标题、粗体、列表、emoji）均未渲染。根因：`AskUserCard` 组件的 question 字段用普通 `<p>` 标签渲染，未走 `MarkdownRenderer`。修复：改为使用 `<MarkdownRenderer content={item.question} preprocess />`。
+
 - **上下文压缩提示重复**：压缩触发时连续输出两句提示（"上下文接近/超过限制..." 和 "正在执行上下文压缩..."）。根因：`agent.rs` 有两处 Warning 事件发送。修复：移除第一处，保留第二处并精简为"正在执行上下文压缩，请稍候..."。
-- **任务总结实时显示不完整，重开后才显示完整内容**：任务正常完成时 GUI 只显示部分内容（如"等一下..."），关闭重开后才看到完整的任务总结（如"完成。Lint 提示..."）。**根因**：Agent 的 Token 事件用 	ry_send 发送，通道满时会被丢弃（后端日志有 "Token 事件因通道满被丢弃"），导致前端实时累积的 Token 内容被截断。而 InferenceComplete.content 是后端完整收集的最终文本，被持久化到 event 文件中。前端 inference_complete 处理逻辑有 !hasPendingContent 条件——只有在没有累积 Token 时才用 InferenceComplete.content 补全。实时运行时 Token 已累积 → 跳过 → flush 出截断内容；重开后 Token 事件已被持久化剔除 → 没有累积 → 用完整 content。**修复**：两处（
-ebuildDisplayItemsFromEvents 和 ppendEvents）都移除 !hasPendingContent 条件，只要 InferenceComplete.content 有效就替换 Token 累积内容，因为 InferenceComplete.content 是权威的完整输出。
+
+- **任务总结实时显示不完整，重开后才显示完整内容**：任务正常完成时 GUI 只显示部分内容（如"等一下..."），关闭重开后才看到完整的任务总结（如"完成。Lint 提示..."）。**根因**：Agent 的 Token 事件用 	ry\_send 发送，通道满时会被丢弃（后端日志有 "Token 事件因通道满被丢弃"），导致前端实时累积的 Token 内容被截断。而 InferenceComplete.content 是后端完整收集的最终文本，被持久化到 event 文件中。前端 inference\_complete 处理逻辑有 !hasPendingContent 条件——只有在没有累积 Token 时才用 InferenceComplete.content 补全。实时运行时 Token 已累积 → 跳过 → flush 出截断内容；重开后 Token 事件已被持久化剔除 → 没有累积 → 用完整 content。**修复**：两处（
+  ebuildDisplayItemsFromEvents 和 ppendEvents）都移除 !hasPendingContent 条件，只要 InferenceComplete.content 有效就替换 Token 累积内容，因为 InferenceComplete.content 是权威的完整输出。
+
 - **无意义任务进度步骤**：当 Agent 未输出明确的任务步骤标记（如 StepMarker）时，代码会基于迭代次数生成无意义的兜底步骤（"步骤 1、步骤 2...步骤 13"），严重误导用户。修复：移除兜底步骤生成逻辑，前端正确显示真实状态。
-- **Tokens 数字千分位格式化**：`📊 本轮对话` 统计行中的 tokens 数字（如 2458071）没有千分位分隔符，不直观。修复：后端 `lib.rs` 新增 `fmt_num()` 辅助函数，两处 session_stats 格式化改为使用千分位；前端 `chatTransformers.ts` 已使用 `toLocaleString()` 无需修改。
+
+- **Tokens 数字千分位格式化**：`📊 本轮对话` 统计行中的 tokens 数字（如 2458071）没有千分位分隔符，不直观。修复：后端 `lib.rs` 新增 `fmt_num()` 辅助函数，两处 session\_stats 格式化改为使用千分位；前端 `chatTransformers.ts` 已使用 `toLocaleString()` 无需修改。
 
 ### 修复汇总（v1.0.162 延续）
+
 - CLI headless 模式运行时无响应（SessionData 缺少新字段导致编译失败）
+
 - CLI `/models` 命令只显示提供商名，缺失可用模型列表和切换命令示例
 
-## [GUI & CLI 1.0.162] - 2026-08-30
+## \[GUI & CLI 1.0.162] - 2026-08-30
 
 ### 重大修复
-- **write_file 接受/拒绝状态持久化**：关闭 App 后重新打开，之前点击"全部接受"或"拒绝"的工具调用又恢复为未接受状态。根因是前端 accept/reject 只修改内存 state，未持久化到后端。修复：新增 `save_tool_call_decisions` Tauri 命令，前端每次 accept/reject 操作后立即调用后端保存到 session 文件；后端 `resume_session` 返回值新增 `toolCallDecisions` 和 `iterationCount` 字段；前端恢复会话时读取并恢复这两个状态。
-- **模型连接状态显示"未连接"误报**：minimax-m2.5、GLM-5-Base 等能正常工作的模型在右下角状态栏显示"未连接"。根因是 health_check 使用 `max_tokens=1` 对某些 provider 不兼容（返回空响应或错误）。修复：改为 `max_tokens=10`（与 provider_doctor.rs 测试一致），并验证响应内容非空才算连接成功。
+
+- **write\_file 接受/拒绝状态持久化**：关闭 App 后重新打开，之前点击"全部接受"或"拒绝"的工具调用又恢复为未接受状态。根因是前端 accept/reject 只修改内存 state，未持久化到后端。修复：新增 `save_tool_call_decisions` Tauri 命令，前端每次 accept/reject 操作后立即调用后端保存到 session 文件；后端 `resume_session` 返回值新增 `toolCallDecisions` 和 `iterationCount` 字段；前端恢复会话时读取并恢复这两个状态。
+
+- **模型连接状态显示"未连接"误报**：minimax-m2.5、GLM-5-Base 等能正常工作的模型在右下角状态栏显示"未连接"。根因是 health\_check 使用 `max_tokens=1` 对某些 provider 不兼容（返回空响应或错误）。修复：改为 `max_tokens=10`（与 provider\_doctor.rs 测试一致），并验证响应内容非空才算连接成功。
+
 - **上下文压缩后任务突然结束**：Agent 在上下文压缩后直接终止，未继续执行剩余任务。根因：压缩后 Agent 的 state machine 可能误判任务完成。修复：在 `agent.rs` 的 `step_compact` 后注入强制继续提醒（`forced_continue_msg`），显式指示模型根据压缩摘要继续执行。
+
 - **切换 Session 后状态栏数据未恢复**：从 D1 切换到 D2 再切回 D1 时，Tokens/Ctx/Iter 数据清零未恢复。根因：后端 `resume_session` 未恢复 `current_iteration_count` 和 `current_tool_call_decisions` 到 AppState；`useAgent` hook 未导出 `setCurrentIteration`。修复：`resume_session` 中恢复这两个字段到 AppState，返回值中包含 iterationCount 和 toolCallDecisions；useAgent 导出 setCurrentIteration；前端 ChatPanel 恢复会话时调用 agent.setCurrentIteration 和 setToolCallDecisions。
 
 ### 架构改进
+
 - **SessionData 扩展**：`SessionData` 新增 `iteration_count: usize` 和 `tool_call_decisions: HashMap<String, String>` 字段（均带 `#[serde(default)]` 向后兼容）。
+
 - **AppState 扩展**：新增 `current_iteration_count: Arc<RwLock<usize>>` 和 `current_tool_call_decisions: Arc<RwLock<HashMap<String, String>>>` 运行时状态。
-- **持久化点覆盖**：所有 session 保存路径（周期保存、中断保存、Agent 完成/失败保存、分支保存、窗口关闭保存、增量保存）均已包含 iteration_count 和 tool_call_decisions。
+
+- **持久化点覆盖**：所有 session 保存路径（周期保存、中断保存、Agent 完成/失败保存、分支保存、窗口关闭保存、增量保存）均已包含 iteration\_count 和 tool\_call\_decisions。
+

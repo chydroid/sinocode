@@ -11442,6 +11442,28 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     ///
     /// 绝不影响有文本的正常链接 `[文本](url)` 或图片 `![alt](url)`。
     /// 同时移除 U+FFFC 并折叠连续空行。
+    /// ——以下为标签去重辅助（v1.0.197）：仅保留 `tag` 首次出现，移除其余重复出现。
+    /// 用于任务总结标签去重：`<summary-start>` 是前端识别总结的确定性标志，
+    /// 首个必须保留（历史持久化 + 会话重载渲染依赖），重复出现的多余标签移除。
+    fn keep_first_tag(content: &str, tag: &str) -> String {
+        if !content.contains(tag) {
+            return content.to_string();
+        }
+        let mut out = String::with_capacity(content.len());
+        let mut rest = content;
+        let mut kept = false;
+        while let Some(idx) = rest.find(tag) {
+            out.push_str(&rest[..idx]);
+            if !kept {
+                out.push_str(tag);
+                kept = true;
+            }
+            rest = &rest[idx + tag.len()..];
+        }
+        out.push_str(rest);
+        out
+    }
+
     fn strip_empty_link_refs(content: &str) -> String {
         // re1 使用 fancy-regex（支持 lookahead）：content 组合引用可能含 `)`（HTML 属性），
         // 需匹配到 `)` 后跟换行/行尾/下一个引用为止。`(?!\n\s*<)` 排除多行 HTML 内容中
@@ -11479,12 +11501,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let s = re2s.replace_all(&s, "").to_string();
         let s = re3.replace_all(&s, "").to_string();
         let s = re3s.replace_all(&s, "").to_string();
-        // re5：残缺/多余的任务总结标签。模型在流中断或退化时可能输出缺 `>` 的
-        // `</summary-end`、多余的 `<summary-start>`/`</summary-end>`，这些是
-        // 包裹性标记而非正文，写入历史前剥离，避免残留显示或进入下一轮反馈循环。
-        // v1.0.160: 同时剥离异常的 `</summary-start>` 标签（模型可能把 start/end 搞混）
-        let s = s.replace("<summary-start>", "").replace("</summary-end>", "");
+        // re5：残缺的任务总结标签。模型在流中断或退化时可能输出缺 `>` 的
+        // `</summary-end`、`</summary-start`，这些残缺标记写入历史会残留显示，剥离。
+        // v1.0.197 修复：不再剥离**合法配对**的 `<summary-start>`/`</summary-end>`——
+        // 它是前端识别「任务完成总结」的确定性标志（分隔线/标题/卡片样式全部依赖它），
+        // v1.0.160 连合法配对一起剥掉导致重载会话后总结退化成普通消息（分隔线消失）。
+        // 仅保留首个出现的标签（去重），多余的重复标签由前端渲染时兜底剥离。
+        let s = Self::keep_first_tag(&s, "<summary-start>");
+        // 保护首个合法 </summary-end>，剥离多余的合法项与残缺变体（缺 `>`）
+        let s = s.replacen("</summary-end>", "\u{0}SUMMARY_END_KEEP\u{0}", 1);
         let s = s.replace("</summary-end", "");
+        let s = s.replace("\u{0}SUMMARY_END_KEEP\u{0}", "</summary-end>");
+        // 异常的 `</summary-start>`（模型把 start/end 搞混）
         let s = s.replace("</summary-start>", "").replace("</summary-start", "");
         // v1.0.136: 一并剥离 JS 内省泄漏/未插值占位符（undefined/NaN/[object Object]/`${...}`）
         let s = Self::strip_js_leak_refs(&s);
@@ -19179,6 +19207,34 @@ mod tests {
         assert!(!cleaned2.contains("[file_path:csip-php/src/Core/Response"), "应移除未闭合 file_path");
         assert!(cleaned2.contains("让我检查代码"), "应保留正文");
         assert!(cleaned2.contains("完成"), "应保留结尾");
+    }
+
+    /// 测试任务总结标签保留（v1.0.197 修复：分隔线消失根因）
+    ///
+    /// v1.0.160 起把合法配对的 `<summary-start>`/`</summary-end>` 一并剥离，
+    /// 导致会话重载后前端无法识别任务总结（分隔线/标题/卡片样式全部丢失）。
+    /// 修复后应：保留首个合法配对，剥离残缺变体与多余重复标签。
+    #[test]
+    fn test_strip_empty_link_refs_keeps_summary_tags() {
+        // 合法配对保留
+        let input = "<summary-start>\n## 任务完成\n功能已实现\n</summary-end>";
+        let cleaned = AgentLoop::strip_empty_link_refs(input);
+        assert!(cleaned.contains("<summary-start>"), "应保留合法 <summary-start>");
+        assert!(cleaned.contains("</summary-end>"), "应保留合法 </summary-end>");
+        assert!(cleaned.contains("功能已实现"), "应保留总结正文");
+
+        // 多余重复的 start 标签去重（保留首个），残缺 end（缺 >）剥离
+        let dup = "<summary-start>\n正文\n<summary-start>\n更多\n</summary-end\n尾";
+        let cleaned2 = AgentLoop::strip_empty_link_refs(dup);
+        assert_eq!(cleaned2.matches("<summary-start>").count(), 1, "重复 start 只保留首个");
+        assert!(!cleaned2.contains("</summary-end\n"), "残缺 end 应剥离");
+        assert!(cleaned2.contains("更多"), "应保留中间正文");
+
+        // 异常的 </summary-start>（start/end 搞混）仍剥离
+        let mixed = "<summary-start>\n正文\n</summary-start>";
+        let cleaned3 = AgentLoop::strip_empty_link_refs(mixed);
+        assert!(cleaned3.contains("<summary-start>"), "合法 start 保留");
+        assert!(!cleaned3.contains("</summary-start"), "异常 </summary-start> 剥离");
     }
 
     /// 测试剥离 JS 内省泄漏/未插值占位符（v1.0.136 修复根因）

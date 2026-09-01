@@ -283,6 +283,36 @@ describe("displayItemsFromMessages", () => {
     expect(items[1].type).toBe("assistant");
     expect(items[2].type).toBe("user");
   });
+
+  it("工具调用之后的最后一条助手消息注入 <summary-start>（v1.0.197 分隔线消失修复）", () => {
+    const items = displayItemsFromMessages([
+      makeUserMsg("修复登录 bug"),
+      { ...makeAssistantMsg(""), toolCalls: [{ name: "read_file" }] },
+      makeAssistantMsg("## 任务完成\n已修复登录 bug"),
+    ]);
+    const last = items[items.length - 1] as Extract<ChatDisplayItem, { type: "assistant" }>;
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(true);
+    expect(last.content).toContain("已修复登录 bug");
+  });
+
+  it("无工具调用的纯问答不注入标志", () => {
+    const items = displayItemsFromMessages([
+      makeUserMsg("你好"),
+      makeAssistantMsg("你好，有什么可以帮你？"),
+    ]);
+    const last = items[items.length - 1] as Extract<ChatDisplayItem, { type: "assistant" }>;
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(false);
+  });
+
+  it("已有 <summary-start> 标志（新版后端保留）不重复注入", () => {
+    const items = displayItemsFromMessages([
+      makeUserMsg("修复 bug"),
+      { ...makeAssistantMsg(""), toolCalls: [{ name: "edit_file" }] },
+      makeAssistantMsg("<summary-start>\n## 任务完成\n完成"),
+    ]);
+    const last = items[items.length - 1] as Extract<ChatDisplayItem, { type: "assistant" }>;
+    expect(last.content.match(/<summary-start>/g)?.length).toBe(1);
+  });
 });
 
 // ============================================================================

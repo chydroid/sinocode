@@ -241,13 +241,41 @@ export function parseAskUserArgs(
 export function displayItemsFromMessages(
   messages: SessionMessage[]
 ): ChatDisplayItem[] {
-  return messages
+  const items: ChatDisplayItem[] = messages
     .filter((m) => m.content.trim().length > 0)
-    .map((m) => {
+    .map((m): ChatDisplayItem => {
       if (m.role === "user") return { type: "user", content: m.content, timestamp: m.timestamp };
       if (m.role === "assistant") return { type: "assistant", content: m.content, timestamp: m.timestamp };
       return { type: "system", content: m.content };
     });
+  // v1.0.197：为「工具调用之后流出」的最后一条助手消息补 <summary-start> 标志。
+  // 会话重载（无事件流、仅消息列表）时，历史消息里的总结标志可能已被早期版本
+  // 后端剥离（v1.0.160 误伤），导致总结退化成普通消息——分隔线/标题/卡片全部丢失。
+  // 与 rebuildDisplayItemsFromEvents 的注入逻辑保持一致。
+  const lastUserMsgIdx = messages.map((m) => m.role).lastIndexOf("user");
+  const hadToolCalls = messages.some(
+    (m, i) =>
+      Array.isArray(m.toolCalls) &&
+      m.toolCalls.length > 0 &&
+      (lastUserMsgIdx === -1 || i > lastUserMsgIdx)
+  );
+  if (hadToolCalls) {
+    const lastAssistantIdx = [...items.keys()].reverse().find((i) => items[i].type === "assistant");
+    if (lastAssistantIdx !== undefined) {
+      const last = items[lastAssistantIdx];
+      if (
+        last.type === "assistant" &&
+        !last.content.trimStart().startsWith("<summary-start>") &&
+        !last.content.trimStart().startsWith("<interrupt-start>")
+      ) {
+        items[lastAssistantIdx] = {
+          ...last,
+          content: `<summary-start>\n${last.content}`,
+        };
+      }
+    }
+  }
+  return items;
 }
 
 /// 任务终止（done/error）时，将仍处于 running 状态的工具调用卡片标记为 interrupted，
