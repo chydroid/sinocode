@@ -512,7 +512,7 @@ pub struct AppState {
     /// R9-F11: 当前会话元数据（resume_session 时从 SessionData 同步）
     pub current_session_meta: Arc<RwLock<Option<cncoder_core::session::SessionMeta>>>,
     /// 当前运行的 Agent 任务句柄（用于取消）
-    pub agent_handle: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
+    pub agent_handle: Arc<RwLock<Option<tauri::async_runtime::JoinHandle<()>>>>,
     /// 审批决定发送端
     pub approval_tx: Arc<RwLock<Option<mpsc::Sender<ApprovalDecision>>>>,
     /// ask_user 用户输入发送端（前端提交用户回答用）
@@ -1986,7 +1986,7 @@ async fn send_message(
     let spawn_iteration_count = state.current_iteration_count.clone();
     let spawn_tool_call_decisions = state.current_tool_call_decisions.clone();
 
-    let handle = tokio::spawn(async move {
+    let handle = tauri::async_runtime::spawn(async move {
         let session_id = session_id_clone.clone();
 
         // 将 agent.run() 和事件消费放在两个并发 task 中，
