@@ -4680,19 +4680,22 @@ async fn execute_edit_file(
         } else {
             // 精确和模糊匹配都失败，返回附近行内容帮助模型修正
             let mut hint = "未找到匹配内容（大小写不敏感、忽略缩进的模糊匹配也失败）。".to_string();
-            hint.push_str("可能原因与建议：\n");
-            hint.push_str("1. 目标文件路径可能不对——请先用 search_content/list_directory 确认 \'old_str\' 所在的确切文件（模型有时会选错相似文件，如 Models/ 与 Controllers/ 下的同名类）\n");
-            hint.push_str("2. 目标片段已被修改或缩进/换行与文件实际内容差异过大\n");
-            hint.push_str("3. 可用 start_line 参数缩小搜索范围，或改用 write_file 重写整个文件\n");
-            hint.push_str("文件前 10 行:\n");
-            for (i, line) in content.lines().take(10).enumerate() {
+            hint.push_str("\n【根本原因】目标片段已被之前的编辑修改，或缩进/换行与当前文件内容不一致。\n");
+            hint.push_str("【解决方案】\n");
+            hint.push_str("1. 重新读取文件最新内容：read_file(file_path=\"{path}\")\n");
+            hint.push_str("2. 从最新内容中复制要替换的精确文本作为 old_str\n");
+            hint.push_str("3. 如果文件较大，先 read_file_lines 查看相关行范围\n");
+            hint.push_str("4. 若知道大致位置，可用 start_line 参数缩小搜索范围\n");
+            hint.push_str("【注意】不要重复使用相同的 old_str，必须先 read_file 获取最新内容\n");
+            hint.push_str("\n文件前 15 行（供参考）:\n");
+            for (i, line) in content.lines().take(15).enumerate() {
                 hint.push_str(&format!("{:>6}\t{}\n", i + 1, line));
             }
             if let Some(start) = start_line {
                 let start = start as usize;
-                hint.push_str(&format!("\n第 {} 行附近:\n", start));
-                for (i, line) in content.lines().skip(start.saturating_sub(3)).take(7).enumerate() {
-                    hint.push_str(&format!("{:>6}\t{}\n", start.saturating_sub(3) + i + 1, line));
+                hint.push_str(&format!("\n第 {} 行附近（±5 行）:\n", start));
+                for (i, line) in content.lines().skip(start.saturating_sub(5)).take(11).enumerate() {
+                    hint.push_str(&format!("{:>6}\t{}\n", start.saturating_sub(5) + i + 1, line));
                 }
             }
             return Err(ToolError::ExecutionFailed {

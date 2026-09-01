@@ -5832,6 +5832,13 @@ async fn main_inner() -> anyhow::Result<()> {
         CnCoderConfig::load()
     };
 
+    // M20: 初始化邮件通知器（借鉴 jcode notify_email）
+    // 若用户配置了 SMTP，则启动全局 email notifier；失败时静默忽略，不影响主流程
+    if config.email.enabled && config.email.is_valid() {
+        cncoder_core::notify_email::init_email_notifier(config.email.clone());
+        tracing::info!("已初始化邮件通知器: {}", config.email.smtp_host);
+    }
+
     // ── 解析 CLI 最大迭代次数 ──
     // 1) 用户显式 --max-iterations 时优先采用；
     // 2) 否则读取 GUI/CLI 共享配置的 agent.max_iterations（用户已自定义更高值时采用）；

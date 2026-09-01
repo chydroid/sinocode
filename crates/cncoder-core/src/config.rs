@@ -94,6 +94,13 @@ pub struct CnCoderConfig {
     /// 自定义工具配置列表
     #[serde(default)]
     pub custom_tools: Vec<CustomToolConfig>,
+
+    /// 邮件通知配置（借鉴 jcode notify_email）
+    ///
+    /// 配置 SMTP 服务器后，任务完成/失败/错误时自动发送邮件通知。
+    /// 留空或 `enabled=false` 时不发送任何邮件。
+    #[serde(default)]
+    pub email: crate::notify_email::EmailConfig,
 }
 
 /// 通用配置

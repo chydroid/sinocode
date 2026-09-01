@@ -7695,10 +7695,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         }
                     }
 
-                    let output = AgentOutput::Text(final_text);
-
-                    // 计算任务耗时
+                    // 计算任务耗时（需在 final_text 移动前计算）
                     let elapsed_ms = run_start.elapsed().as_millis() as u64;
+                    // 发送任务完成通知（借鉴 jcode notify_email），需在 final_text 移动前调用
+                    Self::notify_task_completed(&self, &final_text, elapsed_ms).await;
+
+                    let output = AgentOutput::Text(final_text);
 
                     // 发送会话统计（在 Done 之前）
                     let _ = self
@@ -7742,6 +7744,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         );
                     }
                     info!("Agent Loop 正常结束，共迭代 {} 次", self.state.iteration);
+                    // 发送任务完成通知（借鉴 jcode notify_email）
                     // 返回前保存 context_snapshot
                     self.save_context_snapshot().await;
                     return Ok((output, std::mem::take(&mut self.messages)));
@@ -7782,6 +7785,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             crate::event_bus::SessionEndReason::Crashed,
                         );
                     }
+                    // 发送任务失败通知（借鉴 jcode notify_email）
+                    Self::notify_task_failed(&self, &err_msg, elapsed_ms).await;
                     // 返回前保存 context_snapshot
                     self.save_context_snapshot().await;
                     return Ok((AgentOutput::Error(err_msg), std::mem::take(&mut self.messages)));
@@ -15984,6 +15989,64 @@ let compacted_summary_text = match self
         } else {
             // 默认用中性的 chore，不虚假声称是新功能
             "chore"
+        }
+    }
+
+    /// 发送任务完成邮件通知（借鉴 jcode notify_email）
+    ///
+    /// 若已配置 EmailNotifier，则异步发送通知；失败时静默忽略。
+    async fn notify_task_completed(&self, result: &str, elapsed_ms: u64) {
+        use crate::notify_email::try_global_email_notifier;
+        let notifier = try_global_email_notifier();
+        if let Some(notifier) = notifier {
+            let mut locked = match notifier.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!("获取 EmailNotifier 锁失败: {}", e);
+                    return;
+                }
+            };
+            let secs = elapsed_ms as f64 / 1000.0;
+            let summary = if result.len() > 500 {
+                format!("{}...", &result[..500])
+            } else {
+                result.to_string()
+            };
+            let body = format!(
+                "任务已成功完成。\n\n耗时: {:.1} 秒，迭代: {} 次\n\n结果摘要:\n{}",
+                secs, self.state.iteration, summary
+            );
+            if let Err(e) = locked.notify_task_completed("任务完成", &body).await {
+                warn!("发送邮件通知失败: {}", e);
+            }
+        }
+    }
+
+    /// 发送任务失败邮件通知（借鉴 jcode notify_email）
+    async fn notify_task_failed(&self, error: &str, elapsed_ms: u64) {
+        use crate::notify_email::try_global_email_notifier;
+        let notifier = try_global_email_notifier();
+        if let Some(notifier) = notifier {
+            let mut locked = match notifier.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!("获取 EmailNotifier 锁失败: {}", e);
+                    return;
+                }
+            };
+            let secs = elapsed_ms as f64 / 1000.0;
+            let err_summary = if error.len() > 500 {
+                format!("{}...", &error[..500])
+            } else {
+                error.to_string()
+            };
+            let body = format!(
+                "任务执行失败。\n\n耗时: {:.1} 秒，迭代: {} 次\n\n错误信息:\n{}",
+                secs, self.state.iteration, err_summary
+            );
+            if let Err(e) = locked.notify_task_failed("任务失败", &body).await {
+                warn!("发送邮件通知失败: {}", e);
+            }
         }
     }
 
