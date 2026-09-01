@@ -4,6 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.195] - 2026-09-01
+
+### 压缩机制优化（session 摘要容量、microcompact 覆盖率、请求体上限）
+
+**改进 — session 摘要保留更多内容，减少多层压缩后的信息丢失**
+
+- `session_summary` 上限：2000 → 3500 字符（原 2000 对 5 次合并后信息密度过高）
+- `session_summary_threshold`：3 → 5（减少 session 层压缩频率，保留更多 turn 级细节）
+- `microcompact` 跳过阈值：2000 → 1000 字符（覆盖中等长度工具输出，如 grep_search 返回几百行代码片段）
+- `compact_with_llm` 请求体上限：200K → 100K 字符（防止大会话压缩调用本身超限导致失败）
+- `MAX_FULL_FILE_READS`：5 → 10（大型项目需保留更多文件读取元信息）
+- `generate_summary` 添加 JSON 解析 fallback：参数解析失败时从原始字符串提取路径（用 `/` 或 `\` 检测）
+
 ## [CLI/GUI 1.0.194] - 2026-09-01
 
 ### 1:10 后聊天上下文工具调用持续失败根因修复（可恢复错误误触发"连续失败"硬停止）
