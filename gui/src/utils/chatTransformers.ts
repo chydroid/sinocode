@@ -477,21 +477,41 @@ export function rebuildDisplayItemsFromEvents(
         }
         break;
       case "inference_complete": {
-        // 会话历史持久化已剔除 Token 事件（防膨胀），助手正文改由 InferenceComplete.content
-        // 完整承载。InferenceComplete.content 是后端 collect_stream 完整收集的最终文本，是权威来源，
-// 可在无正文时补全。但若当前段落已累积正文（残留流式缓冲/已流式加载的 token），应保留已呈现
-// 内容，避免用「中断总结」重复覆盖用户已看到的内容；仅在无正文时用其补全。
+        // v1.0.200 修复：用 InferenceComplete.content 覆盖 token 累积，但需区分中断场景。
+        //
+        // 正常完成：后端 Token 事件用 try_send 可能被丢弃，InferenceComplete.content
+        // 是 collect_stream 完整收集的权威最终文本（阻塞 send 保证送达），应覆盖补回丢失。
+        //
+        // 手动中断：模型输出部分正文后被截断，后端注入含 <summary-start>/<interrupt-start>
+        // 的中断总结。此时 token 累积是用户已看到的正文（不以 summary/interrupt 标签开头），
+        // 而 InferenceComplete.content 以 summary/interrupt 开头——**不能覆盖**，否则用户
+        // 已看到的正文会被短暂的中断总结替换掉。
+        //
+        // 区分逻辑（仅在有残留 token 时生效）：
+        //   currentBuilder 非空 && InferenceComplete 以 summary/interrupt 开头
+        //   && token 累积不以 summary/interrupt 开头 → 中断场景，保留 token 累积
+        // 其他情况（无残留 token / 两者都以 summary 开头 / 都不以 summary 开头）→ 覆盖。
         const content = event.content || "";
         const pendingReasoning: string[] = currentBuilder?.reasoningParts ?? [];
-        const hasPendingContent = currentBuilder
-          ? currentBuilder.contentParts.join("").trim().length > 0
-          : false;
-        if (content.trim().length >= 2 && !hasPendingContent) {
-          currentBuilder = {
-            contentParts: [content],
-            reasoningParts: pendingReasoning,
-            likelySummary: sawToolCall ? true : undefined,
-          };
+        if (content.trim().length >= 2) {
+          const hasPending = !!currentBuilder && currentBuilder.contentParts.join("").trim().length > 0;
+          const pendingBody = hasPending ? currentBuilder!.contentParts.join("").trim() : "";
+          const startsWithInterruptTag =
+            content.trimStart().startsWith("<summary-start>") ||
+            content.trimStart().startsWith("<interrupt-start>");
+          const pendingStartsWithInterruptTag =
+            pendingBody.trimStart().startsWith("<summary-start>") ||
+            pendingBody.trimStart().startsWith("<interrupt-start>");
+          // 仅当有残留 token 且 InferenceComplete 是中断总结时才保留 token 累积
+          const keepPending = hasPending && startsWithInterruptTag && !pendingStartsWithInterruptTag;
+          if (!keepPending) {
+            currentBuilder = {
+              contentParts: [content],
+              reasoningParts: pendingReasoning,
+              likelySummary: sawToolCall ? true : undefined,
+            };
+          }
+          // hasPending && isInterruptSummary → 保留 token 累积不变
         }
         flushAssistant();
         break;
@@ -907,17 +927,23 @@ export function appendEvents(
         pushCompactionItem(newItems, event);
         break;
       case "inference_complete": {
-        // InferenceComplete.content 是最终文本的权威来源，可在本段落无正文时补全（如纯回放、
-        // 中断后的总结）。但若当前已累积正文（token 已流式加载/残留流式缓冲），须保留已呈现
-        // 内容，避免用「中断总结」重复覆盖用户已看到的部分。
+        // v1.0.200 修复：重建路径同样区分中断场景（同流式路径逻辑）
         const content = event.content || "";
-        const hasPendingContent = currentBuilder
-          ? currentBuilder.contentParts.join("").trim().length > 0
-          : false;
-        if (content.trim().length >= 2 && !hasPendingContent) {
+        if (content.trim().length >= 2) {
           if (!currentBuilder) currentBuilder = { contentParts: [], reasoningParts: [] };
-          if (sawToolCall) currentBuilder.likelySummary = true;
-          currentBuilder.contentParts = [content];
+          const hasPending = currentBuilder.contentParts.join("").trim().length > 0;
+          const pendingBody = hasPending ? currentBuilder.contentParts.join("").trim() : "";
+          const startsWithInterruptTag =
+            content.trimStart().startsWith("<summary-start>") ||
+            content.trimStart().startsWith("<interrupt-start>");
+          const pendingStartsWithInterruptTag =
+            pendingBody.trimStart().startsWith("<summary-start>") ||
+            pendingBody.trimStart().startsWith("<interrupt-start>");
+          const keepPending = hasPending && startsWithInterruptTag && !pendingStartsWithInterruptTag;
+          if (!keepPending) {
+            if (sawToolCall) currentBuilder.likelySummary = true;
+            currentBuilder.contentParts = [content];
+          }
         }
         flushStreaming();
         break;

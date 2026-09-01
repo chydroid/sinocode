@@ -4,7 +4,20 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## \[CLI/GUI 1.0.199] - 2026-09-01
+## [CLI/GUI 1.0.200] - 2026-09-01
+
+### 任务完成总结实时渲染格式错乱根因修复
+
+**根因**：后端 Token 事件用 `try_send`（通道满时静默丢弃），而 `InferenceComplete.content` 是 `collect_stream` 完整收集的权威最终文本（阻塞 `send` 保证送达）。但前端 `appendEvents` 在 `hasPendingContent=true`（有 token 累积）时**跳过了 InferenceComplete.content**，导致被丢弃的 token 无法补回。实时渲染的总结因缺失换行/空格/缩进而 Markdown 解析失败——粗体标记裸露、有序列表不识别、短横线无空格不被识别为列表项。而重载后从持久化的 `InferenceComplete.content` 加载就正确。
+
+**修复**（[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts#L479-L518)）：InferenceComplete 到达时**始终用权威 content 覆盖 token 累积**，但区分手动中断场景（残留 token 是用户已看到的正文，不能被后端注入的中断总结替换）：
+- 正常完成 / 无残留 token / 两者都以 summary 标签开头 / 都不以 summary 开头 → 覆盖（补回被丢弃的 token）
+- 仅当**有残留 token** 且 InferenceComplete 以 `<summary-start>`/`<interrupt-start>` 开头、而 token 累积不以 summary 开头时 → 保留 token 累积（中断场景保护）
+- 流式增量路径与重建路径（rebuildDisplayItemsFromEvents）同步修复
+
+**验证**：242 项前端测试全部通过，含 4 项中断场景回归测试（有/无残留 token × summary/interrupt 标签）
+
+## [CLI/GUI 1.0.199] - 2026-09-01
 
 ### 工具调用失败根因修复（源自 23:11 后真实会话排查）+ 聊天上滚抖动优化
 
