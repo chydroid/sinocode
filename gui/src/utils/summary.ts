@@ -24,20 +24,51 @@ export function stripTaskStepMarkers(text: string): string {
   return text;
 }
 
+/// 判断一行是否属于 Markdown 表格（数据行 / 对齐分隔行）。
+/// 表格行必须原样保留：任何「补换行/补空格」修复都会把单元格拦腰截断，
+/// 打断 GFM 表格语法导致整表渲染错乱（用户报告的"表格是乱的"根因）。
+function isTableLine(line: string): boolean {
+  const t = line.trim();
+  if (!t) return false;
+  // 数据行：| 单元格 | 单元格 |（允许首尾省略一个 |）
+  if ((t.startsWith("|") || t.endsWith("|")) && t.includes("|")) return true;
+  // 对齐分隔行：--- | :---: | ---（无 | 时为 hr，不在此列）
+  if (/^\|?[\s:|-]*-[\s:|-]*\|/.test(t) || (/^[\s:|-]*-[\s:|-]*$/.test(t) && t.includes("|"))) return true;
+  return false;
+}
+
+/// 对一段（围栏外）文本做格式修复，表格行原样跳过
+function preprocessSegment(seg: string): string {
+  const lines = seg.split("\n").map((line) => {
+    if (isTableLine(line)) return line;
+    let l = line;
+    l = l.replace(/^(#{1,6})(?!#)(?=\S)/, "$1 ");
+    l = l.replace(/^(\d+)[、]/, "$1. ");
+    l = l.replace(/^(\d+\.)(?! )/, "$1 ");
+    l = l.replace(/([\u4e00-\u9fa5])(\d+\.\s)/g, "$1\n$2");
+    // 点后无空格的黏连列表项：LLM 流式输出常把「图片5.提交表单后…」并进上一行，
+    // 「点号后直接跟中文」说明是新列表项序号而非小数/版本号，补换行并补空格。
+    // lookahead 限定点后紧跟中文，排除「价格1.5元」(数字)「版本2.0」(数字)「图5.A」(字母)。
+    l = l.replace(/([\u4e00-\u9fa5])(\d+\.(?=[\u4e00-\u9fa5]))/g, "$1\n$2 ");
+    l = l.replace(/([\u4e00-\u9fa5])(\d+、)/g, "$1\n$2");
+    l = l.replace(/([\u4e00-\u9fa5])-\s/g, "$1\n- ");
+    return l;
+  });
+  let out = lines.join("\n");
+  // 行首孤立编号与下一行正文合并为有序列表项；下一行是表格行时不合并（会打断表格）
+  out = out.replace(/^(\d+)\.?[ \t]*$\n(?!\s*\|)(?=\S)/gm, "$1. ");
+  return out;
+}
+
 export function preprocessMarkdown(text: string): string {
   text = stripTaskStepMarkers(text);
-  text = text.replace(/^(#{1,6})(?!#)(?=\S)/gm, "$1 ");
-  text = text.replace(/^(\d+)[、]/gm, "$1. ");
-  text = text.replace(/^(\d+\.)(?! )/gm, "$1 ");
-  text = text.replace(/([\u4e00-\u9fa5])(\d+\.\s)/g, "$1\n$2");
-  // 点后无空格的黏连列表项：LLM 流式输出常把「图片5.提交表单后…」并进上一行，
-  // 「点号后直接跟中文」说明是新列表项序号而非小数/版本号，补换行并补空格。
-  // lookahead 限定点后紧跟中文，排除「价格1.5元」(数字)「版本2.0」(数字)「图5.A」(字母)。
-  text = text.replace(/([\u4e00-\u9fa5])(\d+\.(?=[\u4e00-\u9fa5]))/g, "$1\n$2 ");
-  text = text.replace(/([\u4e00-\u9fa5])(\d+、)/g, "$1\n$2");
-  text = text.replace(/([\u4e00-\u9fa5])-\s/g, "$1\n- ");
-  text = text.replace(/^(\d+)\.?[ \t]*$\n(?=\S)/gm, "$1. ");
-  return text;
+  // 代码围栏感知：围栏内是合法代码/模型输出的原始内容，不做任何格式修复
+  // （否则「中文1.」「中文、」等代码内容会被补换行破坏）。
+  const parts = text.split("```");
+  for (let i = 0; i < parts.length; i += 2) {
+    parts[i] = preprocessSegment(parts[i]);
+  }
+  return parts.join("```");
 }
 
 /// 判断是否为「任务完成总结」：内容中出现 `<summary-start>` 或 `<interrupt-start>` 标志即判定为总结。

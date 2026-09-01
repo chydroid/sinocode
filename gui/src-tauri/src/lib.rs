@@ -7395,7 +7395,7 @@ async fn compress_context(
     // 运行中的 Agent：入队 ManualCompact 软中断，交由 step_compact 处理
     let running = {
         let h = state.agent_handle.read().await;
-        h.as_ref().map(|h| !h.is_finished()).unwrap_or(false)
+        h.as_ref().map(|h| !h.inner().is_finished()).unwrap_or(false)
     };
     if running {
         cncoder_core::soft_interrupt::queue_manual_compact(&sid, &directives);

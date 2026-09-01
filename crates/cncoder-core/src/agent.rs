@@ -15999,13 +15999,7 @@ let compacted_summary_text = match self
         use crate::notify_email::try_global_email_notifier;
         let notifier = try_global_email_notifier();
         if let Some(notifier) = notifier {
-            let mut locked = match notifier.lock() {
-                Ok(g) => g,
-                Err(e) => {
-                    warn!("获取 EmailNotifier 锁失败: {}", e);
-                    return;
-                }
-            };
+            let mut locked = notifier.lock().await;
             let secs = elapsed_ms as f64 / 1000.0;
             let summary = if result.len() > 500 {
                 format!("{}...", &result[..500])
@@ -16027,13 +16021,7 @@ let compacted_summary_text = match self
         use crate::notify_email::try_global_email_notifier;
         let notifier = try_global_email_notifier();
         if let Some(notifier) = notifier {
-            let mut locked = match notifier.lock() {
-                Ok(g) => g,
-                Err(e) => {
-                    warn!("获取 EmailNotifier 锁失败: {}", e);
-                    return;
-                }
-            };
+            let mut locked = notifier.lock().await;
             let secs = elapsed_ms as f64 / 1000.0;
             let err_summary = if error.len() > 500 {
                 format!("{}...", &error[..500])

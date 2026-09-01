@@ -260,4 +260,32 @@ describe("preprocessMarkdown", () => {
   it("孤立编号后跟空行时不合并（避免误伤）", () => {
     expect(preprocessMarkdown("1\n\n配置数据库连接")).toBe("1\n\n配置数据库连接");
   });
+
+  it("表格行内的中文序号/黏连列表项不做补换行（表格语法保护）", () => {
+    const input = [
+      "## 任务完成",
+      "",
+      "| 步骤 | 内容 | 状态 |",
+      "| --- | --- | --- |",
+      "| 1、分析项目 | 完成结构梳理 | ✅ |",
+      "| 功能2.实现 | 模块1、核心逻辑 | ✅ |",
+      "| 描述- 补充 | 数据 - 说明 | ✅ |",
+    ].join("\n");
+    expect(preprocessMarkdown(input)).toBe(input);
+  });
+
+  it("表格行内「中文.数字」黏连补换行不破坏表格（v1.0.196 表格渲染修复回归）", () => {
+    const input = "| 模块1.核心 | 完成重构 |";
+    expect(preprocessMarkdown(input)).toBe("| 模块1.核心 | 完成重构 |");
+  });
+
+  it("代码围栏内的中文序号/黏连列表项不做格式修复（围栏保护）", () => {
+    const input = "```text\n1、第一行\n功能5. 测试验证\n中文- 列表\n```";
+    expect(preprocessMarkdown(input)).toBe(input);
+  });
+
+  it("表格外的中文黏连列表项仍正常修复", () => {
+    const input = "功能5. 测试验证";
+    expect(preprocessMarkdown(input)).toBe("功能\n5. 测试验证");
+  });
 });

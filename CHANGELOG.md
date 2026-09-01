@@ -4,6 +4,22 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.197] - 2026-09-01
+
+### 任务完成总结 Markdown 渲染修复（表格错乱根因）+ GUI 编译错误修复
+
+**Bug — `preprocessMarkdown` 的"补换行"规则把表格单元格拦腰截断，GFM 表格语法被打断导致整表渲染错乱**
+
+- 表格行保护：新增 `isTableLine()` 判定（`|...|` 数据行 / `---` 对齐分隔行），表格行内的「中文1、」「中文2.」「中文- 」等黏连修复全部跳过，单元格内容不再被强行拆行（summary.ts）
+- 代码围栏感知：`preprocessMarkdown` 按 ``` 围栏切分，围栏内的中文序号/黏连列表项原样保留，不再被"修复"破坏代码内容（summary.ts）
+- 孤立编号合并保护：行首孤立编号与下一行合并时，下一行若为表格行（`|` 开头）则不合并（summary.ts）
+- 新增 5 个回归测试：表格行保护 ×2、围栏保护、表格外黏连仍修复、隔离验证（summary.test.ts，全套 239 测试通过）
+
+**Bug — v1.0.193 遗留的两个 release 编译错误（阻塞 GUI 打包）**
+
+- E0277：全局 `EMAIL_NOTIFIER` 从 `std::sync::Mutex` 改为 `tokio::sync::Mutex`，`notify_task_completed` / `notify_task_failed` 锁获取改为 `.lock().await`，消除 `MutexGuard` 跨 await 持有导致的非 Send（notify_email.rs、agent.rs）
+- E0599：`compress_context` 中 tauri `JoinHandle` 改用 `h.inner().is_finished()` 检测运行状态（lib.rs）
+
 ## [CLI/GUI 1.0.195] - 2026-09-01
 
 ### 压缩机制优化（session 摘要容量、microcompact 覆盖率、请求体上限）

@@ -11,7 +11,8 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use tokio::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{debug, error, info, warn};
@@ -1585,7 +1586,7 @@ mod tests {
         init_email_notifier(config);
 
         let notifier = global_email_notifier();
-        let guard = notifier.lock().unwrap();
+        let guard = notifier.try_lock().unwrap();
         assert_eq!(guard.config().smtp_host, "smtp.test.com");
     }
 
