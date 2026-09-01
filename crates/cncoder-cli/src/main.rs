@@ -17,6 +17,7 @@ use cncoder_core::convert::tool_to_definition;
 use cncoder_core::dreaming::{DreamingConfig, DreamingEngine};
 use cncoder_core::session_store::SessionStore;
 use cncoder_core::agent::{AgentLoop, AgentLoopConfig, AgentOutput, AgentStreamEvent, ApprovalDecision, ReviewDimension, ReviewResult, SimplifyResult};
+use cncoder_core::ambient::{start_ambient, stop_ambient, status_report, list_active_sessions, AmbientConfig, AmbientSchedule, AmbientSafetyLimits};
 use cncoder_core::scheduler::TaskScheduler;
 use cncoder_core::slash_commands::SlashCommand;
 use cncoder_models::effort::EffortLevel as AgentEffortLevel;
@@ -4459,6 +4460,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                 println!("  /reject           拒绝当前计划");
                 println!("  /showplan         显示当前计划步骤");
                 println!("  /compact          手动压缩上下文");
+                println!("  /ambient          后台自主循环模式");
                 println!("  /recap            生成会话回顾摘要");
                 println!("  /think            切换扩展思考模式");
                 println!("  /think <level>    设置思考级别 (low/medium/high/xhigh)");
@@ -4885,6 +4887,65 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         }
         "/compact" => {
             session.compact_context();
+        }
+        "/ambient" => {
+            let sub_cmd = if args.is_empty() { "help" } else { args.split_whitespace().next().unwrap_or("help") };
+            match sub_cmd {
+                "start" | "s" => {
+                    // 默认配置：每 300 秒（5 分钟）循环一次，最多 10 次
+                    let objective = if args.is_empty() {
+                        "继续当前任务".to_string()
+                    } else {
+                        args.to_string()
+                    };
+                    let session_id = session.session_id.clone().unwrap_or_else(|| "ambient_default".to_string());
+                    let config = AmbientConfig {
+                        session_id: format!("{}_ambient", session_id),
+                        objective,
+                        schedule: AmbientSchedule::Fixed { interval_secs: 300 },
+                        safety: AmbientSafetyLimits::default(),
+                        started_at: chrono::Utc::now(),
+                        tags: vec!["interactive".to_string()],
+                    };
+                    if start_ambient(config) {
+                        println!("✅ Ambient 模式已启动（5 分钟/次，最多 10 轮）");
+                        println!("💡 使用 /ambient stop 停止，/ambient status 查看状态");
+                    } else {
+                        println!("❌ Ambient 模式启动失败（可能已有同名会话）");
+                    }
+                }
+                "stop" | "exit" => {
+                    let session_id = session.session_id.clone().unwrap_or_else(|| "ambient_default".to_string());
+                    if stop_ambient(&format!("{}_ambient", session_id)) {
+                        println!("🛑 Ambient 模式已停止");
+                    } else {
+                        println!("⚠️ 未找到正在运行的 Ambient 会话");
+                    }
+                }
+                "status" | "list" => {
+                    let sessions = list_active_sessions();
+                    if sessions.is_empty() {
+                        println!("📭 当前没有活跃的 Ambient 会话");
+                    } else {
+                        println!("📊 活跃的 Ambient 会话:");
+                        for sid in &sessions {
+                            if let Some(report) = status_report(sid) {
+                                println!("  {}", report);
+                            }
+                        }
+                    }
+                }
+                "help" | _ => {
+                    println!("Ambient 模式 - 后台自主循环");
+                    println!("  /ambient start [objective]  - 启动后台自主循环");
+                    println!("  /ambient stop               - 停止后台循环");
+                    println!("  /ambient status             - 查看活跃会话");
+                    println!("");
+                    println!("示例:");
+                    println!("  /ambient start 等待构建完成");
+                    println!("  /ambient start 监控日志变化");
+                }
+            }
         }
         "/recap" => {
             if let Err(e) = session.execute_recap().await {
