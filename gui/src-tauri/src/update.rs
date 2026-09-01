@@ -140,10 +140,19 @@ pub fn get_pending_path(exe_dir: &Path) -> PathBuf {
 // =============================================================================
 
 pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, String> {
-    let url = format!(
-        "https://gitee.com/api/v5/repos/{}/{}/releases?access_token=&per_page=5",
-        GITEE_OWNER, GITEE_REPO
-    );
+    // access_token 从环境变量读取，未设置时省略（公开仓库可用，但有限速）
+    let token = std::env::var("GITEE_TOKEN").unwrap_or_default();
+    let url = if token.is_empty() {
+        format!(
+            "https://gitee.com/api/v5/repos/{}/{}/releases?per_page=5",
+            GITEE_OWNER, GITEE_REPO
+        )
+    } else {
+        format!(
+            "https://gitee.com/api/v5/repos/{}/{}/releases?access_token={}&per_page=5",
+            GITEE_OWNER, GITEE_REPO, token
+        )
+    };
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
