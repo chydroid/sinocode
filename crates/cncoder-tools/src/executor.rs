@@ -3029,7 +3029,51 @@ fn format_parameters_summary(parameters: &serde_json::Value) -> String {
 // =============================================================================
 
 /// 根据工具名称分发到对应的执行函数
+///
+/// v1.0.199：git_* 工具的失败结果统一做友好化后处理——非 git 仓库等常见场景
+/// 原样透传 git 的 stderr（含整页 usage 帮助文本，数千字符白白消耗上下文），
+/// 现检测特征串转为一句明确中文提示 + 可操作建议。
 async fn match_tool_and_execute(
+    tool_name: &str,
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let result = match_tool_and_execute_inner(tool_name, args, context).await;
+    if tool_name.starts_with("git_") {
+        if let Ok(r) = &result {
+            if !r.success {
+                if let Some(err_msg) = &r.error {
+                    if let Some(friendly) = friendly_git_error(err_msg) {
+                        return Ok(ToolExecutionResult::failure(tool_name, friendly));
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+/// 检测 git 命令 stderr 是否属于"非 git 仓库"等常见场景，返回友好中文提示。
+/// 命中则返回 Some(提示)；否则返回 None（保留原始错误）。
+fn friendly_git_error(err_output: &str) -> Option<String> {
+    let lower = err_output.to_lowercase();
+    if lower.contains("not a git repository") {
+        return Some(
+            "当前工作目录不是 Git 仓库（未找到 .git）。请先用 run_command 执行 `git init` 初始化，\
+             或确认项目根目录设置正确；若只是想查看文件差异可直接使用 read_file / search_in_file。"
+                .to_string(),
+        );
+    }
+    if lower.contains("does not have any commits yet") || lower.contains("does not have any commits") {
+        return Some("仓库尚无任何提交（首次 commit 前无日志/差异可查）。请先执行 git_add + git_commit。".to_string());
+    }
+    if lower.contains("bad revision") || lower.contains("unknown revision") {
+        return Some("引用的提交/分支不存在。请先用 git_log / git_branch 确认可用的提交与分支名。".to_string());
+    }
+    None
+}
+
+async fn match_tool_and_execute_inner(
     tool_name: &str,
     args: &serde_json::Value,
     context: &ToolContext,
@@ -10390,6 +10434,13 @@ async fn execute_search_in_file(
         ));
     }
 
+    // v1.0.199：模型常把目录当 file_path 传入（如项目根/ui 目录）。
+    // Windows 上对目录 read 直接报 os error 5（拒绝访问），既失败又无指引。
+    // 举一反三：目录参数自动降级为递归搜索该目录下的文本文件。
+    if full_path.is_dir() {
+        return search_in_directory(&full_path, file_path, &query, context_lines, max_results).await;
+    }
+
     let content = match tokio::fs::read_to_string(&full_path).await {
         Ok(c) => c,
         Err(e) => {
@@ -10485,6 +10536,120 @@ async fn execute_search_in_file(
     result.push_str(&meta_info);
 
     Ok(ToolExecutionResult::success("search_in_file", result))
+}
+
+/// search_in_file 的目录降级实现（v1.0.199）
+///
+/// 递归遍历目录下最多 200 个文本文件（按扩展名白名单过滤，跳过 node_modules/.git 等
+/// 噪声目录与 __pycache__），逐文件执行与单文件相同的行匹配，聚合输出。
+/// 单文件命中超过 max_results 或总输出过长时截断，保证上下文不被撑爆。
+async fn search_in_directory(
+    dir: &std::path::Path,
+    display_path: &str,
+    query: &str,
+    context_lines: usize,
+    max_results: usize,
+) -> ToolResult<ToolExecutionResult> {
+    const MAX_FILES: usize = 200;
+    const SKIP_DIRS: &[&str] = &[
+        "node_modules", ".git", ".svn", "target", "dist", "build",
+        "__pycache__", ".venv", "venv", ".idea", ".vscode", ".cncoder", ".codegraph",
+    ];
+    const TEXT_EXTS: &[&str] = &[
+        "rs", "py", "js", "ts", "tsx", "jsx", "json", "md", "txt", "toml",
+        "yml", "yaml", "html", "css", "scss", "c", "h", "cpp", "hpp", "java",
+        "go", "php", "rb", "sh", "ps1", "bat", "sql", "xml", "ini", "cfg", "env",
+    ];
+
+    // 递归收集文本文件
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        if files.len() >= MAX_FILES {
+            break;
+        }
+        let mut entries = match tokio::fs::read_dir(&cur).await {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(e)) => e,
+                _ => break,
+            };
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if !SKIP_DIRS.contains(&name.as_str()) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if TEXT_EXTS.contains(&ext.as_str()) {
+                files.push(path);
+                if files.len() >= MAX_FILES {
+                    break;
+                }
+            }
+        }
+    }
+
+    let query_lower = query.to_lowercase();
+    let mut total_matches = 0usize;
+    let mut out = format!(
+        "'{}' 是目录，已递归搜索其下 {} 个文本文件（最多 {} 个）中 '{}'：\n\n",
+        display_path, files.len(), MAX_FILES, query
+    );
+
+    for file in &files {
+        if total_matches >= max_results {
+            break;
+        }
+        let Ok(content) = tokio::fs::read_to_string(file).await else {
+            continue; // 二进制/编码异常文件跳过，不中断整体搜索
+        };
+        let lines: Vec<&str> = content.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if line.to_lowercase().contains(&query_lower) {
+                total_matches += 1;
+                if total_matches > max_results {
+                    break;
+                }
+                let start = i.saturating_sub(context_lines);
+                let end = (i + context_lines + 1).min(lines.len());
+                out.push_str(&format!(
+                    "--- {} (行 {}-{}) ---\n",
+                    file.display(),
+                    start + 1,
+                    end
+                ));
+                for idx in start..end {
+                    let marker = if idx == i { ">>" } else { "  " };
+                    out.push_str(&format!("{} {:>6}\t{}\n", marker, idx + 1, lines[idx]));
+                }
+                out.push('\n');
+            }
+        }
+    }
+
+    if total_matches == 0 {
+        return Ok(ToolExecutionResult::success(
+            "search_in_file",
+            format!("目录 '{}'（{} 个文本文件）中未找到匹配 '{}' 的内容。", display_path, files.len(), query),
+        ));
+    }
+    if total_matches > max_results {
+        out.push_str(&format!("\n（命中较多，仅显示前 {} 处，可缩小目录范围或增大 max_results）\n", max_results));
+    }
+    out.push_str(&format!(
+        "\n[DIR_SEARCH_META: dir='{}', files_scanned={}, matches={}, query='{}']\n",
+        display_path, files.len(), total_matches.min(max_results), query
+    ));
+    Ok(ToolExecutionResult::success("search_in_file", out))
 }
 
 /// 执行 git_log：查看 Git 提交日志
@@ -14465,6 +14630,61 @@ mod tests {
             .execute("search_in_file", &serde_json::json!({"file_path": "search.rs"}))
             .await;
         assert!(res_missing.is_err(), "缺关键词应报错，实际: {:?}", res_missing);
+    }
+
+    // v1.0.199 回归：search_in_file 收到目录参数时不再报 os error 5（拒绝访问），
+    // 而是递归搜索目录下的文本文件。源自真实会话：模型传项目根/ui 目录导致连续失败。
+    #[tokio::test]
+    async fn test_search_in_file_directory_arg() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let sub = temp_dir.path().join("ui");
+        tokio::fs::create_dir_all(&sub).await.unwrap();
+        tokio::fs::write(sub.join("page.py"), "SCREEN_WIDTH = 800\nSCREEN_HEIGHT = 600\n").await.unwrap();
+        tokio::fs::write(sub.join("other.py"), "print('hello')\n").await.unwrap();
+        // 噪声目录应被跳过
+        let cache = sub.join("__pycache__");
+        tokio::fs::create_dir_all(&cache).await.unwrap();
+        tokio::fs::write(cache.join("junk.py"), "SCREEN_WIDTH junk\n").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let res = executor
+            .execute("search_in_file", &serde_json::json!({
+                "file_path": "ui",
+                "pattern": "SCREEN_WIDTH",
+            }))
+            .await
+            .unwrap();
+        assert!(res.success, "目录参数应递归搜索成功: {:?}", res.error);
+        let content = res.content.unwrap();
+        assert!(content.contains("SCREEN_WIDTH = 800"), "应命中 page.py 的匹配行");
+        assert!(content.contains("page.py"), "应标注来源文件");
+        assert!(!content.contains("junk"), "__pycache__ 噪声目录应被跳过");
+        assert!(!content.contains("other.py") || !content.contains("hello"), "无匹配文件不应出现匹配片段");
+    }
+
+    // v1.0.199 回归：git 工具在非 git 仓库目录下返回一句友好中文提示，
+    // 不再把整页 git usage 帮助文本倾倒进上下文。
+    #[tokio::test]
+    async fn test_git_tools_friendly_error_not_a_repo() {
+        let temp_dir = tempfile::tempdir().unwrap(); // tempdir 不是 git 仓库
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        for tool in ["git_log", "git_diff"] {
+            let res = executor.execute(tool, &serde_json::json!({})).await.unwrap();
+            assert!(!res.success, "{} 在非 git 仓库应失败", tool);
+            let err = res.error.unwrap_or_default();
+            assert!(
+                err.contains("不是 Git 仓库") || err.contains("初始化"),
+                "{} 应返回友好中文提示，实际: {}",
+                tool,
+                &err[..err.len().min(120)]
+            );
+            assert!(!err.contains("usage:"), "不应包含 git usage 帮助文本");
+            assert!(err.len() < 300, "错误信息应简短，实际 {} 字符", err.len());
+        }
     }
 
     // ── run_command 测试 ──

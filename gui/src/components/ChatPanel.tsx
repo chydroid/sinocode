@@ -1779,6 +1779,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const slashCommandsRef = useRef<{ name: string; desc: string; category: string }[] | null>(null);
   const isMountedRef = useRef(true);
   const virtuosoRef = useRef<React.ComponentRef<typeof Virtuoso> | null>(null);
+  // v1.0.199：上滚加载历史消息占位提示——Virtuoso 向上滚动渲染未测量的旧消息时
+  // 高度未定导致视觉抖动；期间在顶部显示"正在加载历史聊天内容…"动画占位，
+  // 渲染稳定（startIndex 停止减小）后短暂延时隐藏，掩盖抖动。
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const prevStartIndexRef = useRef<number | null>(null);
+  const loadingOlderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 待发送消息队列（Agent运行时可继续发送消息，按顺序排队等待）
   const [pendingMessages, setPendingMessages] = useState<{ text: string; images: PastedImage[] }[]>([]);
   void pendingMessages;
@@ -1835,7 +1841,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
   // 组件卸载时标记，防止异步回调 setState
   useEffect(() => {
-    return () => { isMountedRef.current = false; };
+    return () => {
+      isMountedRef.current = false;
+      // v1.0.199：清理历史消息加载提示的防抖定时器
+      if (loadingOlderTimerRef.current) clearTimeout(loadingOlderTimerRef.current);
+    };
   }, []);
 
   // R15-F1: 消息队列指示器 — 监听 message-queued / process-queued-message 事件，
@@ -4086,6 +4096,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
       {/* 消息列表（Virtuoso 虚拟化，支持长对话性能） */}
       <div className="relative flex-1">
+        {/* v1.0.199：上滚渲染历史消息时的顶部占位提示（动态图标 + 文案），掩盖虚拟化测量抖动 */}
+        {loadingOlderMessages && (
+          <div
+            className="absolute top-2 left-1/2 -translate-x-1/2 z-20 pointer-events-none fade-in"
+            role="status"
+            aria-live="polite"
+          >
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-surface-active/90 border border-border shadow-sm text-xs text-text-secondary">
+              <FiLoader className="w-3.5 h-3.5 animate-spin text-accent" />
+              <span>正在加载历史聊天内容…</span>
+            </div>
+          </div>
+        )}
         {activeSession.displayItems.length === 0 &&
         !activeSession.streamingAssistant?.content &&
         !activeSession.streamingAssistant?.reasoning ? (
@@ -4109,6 +4132,18 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 if (p.index <= startIndex) nearest = idx;
               });
               setActiveDot(userMessagePositions.length > 0 ? nearest : -1);
+              // v1.0.199：startIndex 减小 = 正在向上滚动渲染更早的历史消息
+              const prev = prevStartIndexRef.current;
+              prevStartIndexRef.current = startIndex;
+              if (prev !== null && startIndex < prev) {
+                setLoadingOlderMessages(true);
+                if (loadingOlderTimerRef.current) clearTimeout(loadingOlderTimerRef.current);
+                // startIndex 稳定 400ms 后视为渲染完成，隐藏占位提示
+                loadingOlderTimerRef.current = setTimeout(() => {
+                  setLoadingOlderMessages(false);
+                  loadingOlderTimerRef.current = null;
+                }, 400);
+              }
             }}
             data={renderItems}
             computeItemKey={(index, item) => getItemId(item as ChatDisplayItem, index)}

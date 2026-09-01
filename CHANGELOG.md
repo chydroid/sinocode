@@ -4,6 +4,44 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## \[CLI/GUI 1.0.199] - 2026-09-01
+
+### 工具调用失败根因修复（源自 23:11 后真实会话排查）+ 聊天上滚抖动优化
+
+**Bug — search\_in\_file 收到目录参数时报"拒绝访问 (os error 5)"**
+
+- 真实会话中模型两次传入目录（项目根、ui/），工具直接 `read_to_string` 目录在 Windows 上必然失败且无指引（executor.rs）
+
+- 修复：目录参数自动降级为递归搜索——遍历最多 200 个文本文件（扩展名白名单），跳过 node\_modules/.git/__pycache__ 等噪声目录，聚合输出匹配片段并标注来源文件；无命中时返回明确提示（executor.rs）
+
+**Bug — git 工具在非 git 仓库时倾倒整页 usage 帮助文本（数千字符浪费上下文）**
+
+- git\_log/git\_diff 在非仓库目录把 git 的完整 usage 输出原样返回给模型（executor.rs）
+
+- 修复（举一反三，dispatcher 级拦截覆盖全部 13 个 git\_\* 工具）：检测 "not a git repository"/"does not have any commits"/"bad revision" 特征串，转为一句明确中文提示 + 可操作建议（git init / 先提交 / 确认引用）（executor.rs）
+
+- 新增 2 项回归测试：目录参数递归搜索（含噪声目录跳过）、非仓库友好错误（不含 usage、长度 < 300 字符）
+
+**优化 — 聊天上滚查看历史时的抖动**
+
+- Virtuoso 虚拟化列表向上滚动渲染未测量的旧消息时高度未定导致视觉抖动（ChatPanel.tsx）
+
+- 优化：startIndex 减小（正在上滚加载更早消息）期间，顶部居中显示「正在加载历史聊天内容…」+ 旋转动态图标的胶囊占位提示（不拦截点击），渲染稳定 400ms 后淡出；组件卸载时清理防抖定时器（ChatPanel.tsx）
+
+## \[CLI/GUI 1.0.198] - 2026-09-01
+
+### 任务完成总结分隔线消失修复（总结标志被后端误剥离）
+
+**Bug — v1.0.160（8 月 23 日）起** **`strip_empty_link_refs`** **把合法配对的** **`<summary-start>`/`</summary-end>`** **一并剥离，会话重载后总结退化成普通消息**
+
+- 该标志是前端识别「任务完成总结」的确定性依据——logo 分隔线、「任务完成」标题、总结卡片样式全部依赖它（ChatPanel.tsx 的 SummaryDivider）
+
+- 后端修复：新增 `keep_first_tag()` 去重辅助，保留首个合法 `<summary-start>`/`</summary-end>` 配对（多余的重复标签与残缺变体仍剥离），历史持久化不再丢失标志（agent.rs）
+
+- 前端兜底：`displayItemsFromMessages`（无事件流的消息重载路径）为「最后一条 user 之后有工具调用」的最后一条助手消息补注入 `<summary-start>`，与事件重建路径行为一致（chatTransformers.ts）
+
+- 新增测试：后端标签保留/去重/残缺剥离（agent.rs）、前端注入/纯问答不注入/不重复注入（chatTransformers.test.ts）
+
 ## \[CLI/GUI 1.0.197] - 2026-09-01
 
 ### 任务完成总结 Markdown 渲染修复（表格错乱根因）+ GUI 编译错误修复
