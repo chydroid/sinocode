@@ -162,7 +162,7 @@ export default function StatusBar({
   }, [effortLevel]);
 
   return (
-    <div className="flex items-center justify-between px-3 py-0.5 bg-surface-secondary border-t border-border text-xs text-text-secondary select-none">
+    <div className="flex items-center justify-between px-3 py-0.5 bg-surface-secondary border-t border-divider text-xs text-text-secondary select-none">
       {/* 左侧信息 */}
       <div className="flex items-center gap-4">
         {/* 模式切换 */}

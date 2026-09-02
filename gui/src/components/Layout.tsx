@@ -861,7 +861,7 @@ export default function Layout() {
                   className="flex-shrink-0 overflow-hidden flex flex-col transition-all duration-200"
                 >
                   {/* 标签切换 */}
-                  <div className="flex items-center border-b border-border bg-surface-secondary flex-shrink-0">
+                  <div className="flex items-center border-b border-divider bg-surface-secondary flex-shrink-0">
                     <button
                       onClick={() => setBottomPanel("terminal")}
                       className={`flex items-center gap-1 px-3 py-1 text-xs transition-colors ${

@@ -21,6 +21,9 @@
   --border-hover: #5c5c5c;
   --border-active: #6e6e6e;
 
+  /* 分隔线：比边框更柔和，用于面板/区块间的横向与纵向骨线，降低界面割裂感 */
+  --divider: #2a2a2a;
+
   --text: #e0e0e0;
   --text-secondary: #a8a8a8;
   --text-tertiary: #8c8c8c;
@@ -75,6 +78,9 @@
   --border-hover: #8a909c;
   --border-active: #6a707c;
 
+  /* 分隔线：比边框更柔和，用于面板/区块间的横向与纵向骨线，降低界面割裂感 */
+  --divider: #c6ccd4;
+
   --text: #2a2d3a;
   --text-secondary: #3d4050;
   --text-tertiary: #6a6e7a;
@@ -128,6 +134,9 @@
   --border: #6c7086;
   --border-hover: #9ca0ac;
   --border-active: #cdd6f4;
+
+  /* 分隔线：比边框更柔和，用于面板/区块间的横向与纵向骨线，降低界面割裂感 */
+  --divider: #4a5066;
 
   --text: #ffffff;
   --text-secondary: #e0e0e0;

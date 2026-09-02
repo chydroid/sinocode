@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.201] - 2026-09-02
+
+### 界面分隔线柔和化，降低深色界面割裂感
+
+**问题**：界面上的分隔线（标题栏底边、状态栏顶边、底部面板标签栏、编辑器面包屑、任务进度条顶线、总结分隔线等）全部复用 `--border`（深色 `#4a4a4a` 偏亮），在深色界面下对比强烈，视觉上"横七竖八全是线"。
+
+**修复**（[index.css](file:///e:/develop/cncoder/gui/src/index.css) + [tailwind.config.js](file:///e:/develop/cncoder/gui/tailwind.config.js) + [TitleBar.tsx](file:///e:/develop/cncoder/gui/src/components/TitleBar.tsx) + [StatusBar.tsx](file:///e:/develop/cncoder/gui/src/components/StatusBar.tsx) + [Layout.tsx](file:///e:/develop/cncoder/gui/src/components/Layout.tsx) + [Editor.tsx](file:///e:/develop/cncoder/gui/src/components/Editor.tsx) + [ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)）：
+- 新增独立 `--divider` 语义色（深色 `#2a2a2a` / 浅色 `#c6ccd4` / 高对比 `#4a5066`），从 `--border` 中剥离"分隔线"职责
+- 主界面骨线分隔线统一从 `border-border` 切换为 `border-divider`，让分隔线融入面板底色、若有似无
+- 输入框 / 卡片 / 按钮的边框层次保持不变，仅柔和化区块间分隔线
+
 ## [CLI/GUI 1.0.200] - 2026-09-01
 
 ### 任务完成总结实时渲染格式错乱根因修复

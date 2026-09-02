@@ -268,7 +268,7 @@ export default function TitleBar({
   return (
     <>
       <div
-        className="flex items-center h-9 bg-surface-secondary border-b border-border select-none"
+        className="flex items-center h-9 bg-surface-secondary border-b border-divider select-none"
         onMouseDown={handleMouseDown}
         onDoubleClick={handleDoubleClick}
       >
@@ -335,7 +335,7 @@ export default function TitleBar({
           >
             <FiMaximize className="w-4 h-4" />
           </button>
-          <div className="w-px h-4 bg-border mx-0.5" />
+          <div className="w-px h-4 bg-divider mx-0.5" />
           <button
             onClick={onToggleSessionHistory}
             className={`p-1.5 rounded transition-colors ${
@@ -427,7 +427,7 @@ export default function TitleBar({
           >
             <FiGitCommit className="w-4 h-4" />
           </button>
-          <div className="w-px h-4 bg-border mx-0.5" />
+          <div className="w-px h-4 bg-divider mx-0.5" />
           <button
             onClick={handleOpenSettings}
             className="p-1.5 rounded text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"

@@ -1616,7 +1616,7 @@ export default function EditorPanel() {
 
       {/* 面包屑导航栏 + 字号控制 */}
       {currentTab && (
-        <div className="flex items-center px-3 py-1 bg-surface-secondary border-b border-border text-xs text-text-secondary overflow-x-auto">
+        <div className="flex items-center px-3 py-1 bg-surface-secondary border-b border-divider text-xs text-text-secondary overflow-x-auto">
           <div className="flex items-center gap-0.5 flex-1 min-w-0 overflow-hidden">
             {currentTab.path.split(/[/\\]/).map((segment, idx, arr) => (
               <span key={idx} className="flex items-center gap-0.5 whitespace-nowrap">
@@ -1847,7 +1847,7 @@ export default function EditorPanel() {
         {/* Python 运行输出面板 */}
         {runOutput && (
           <div
-            className="border-t border-border bg-surface-secondary flex flex-col flex-shrink-0"
+            className="border-t border-divider bg-surface-secondary flex flex-col flex-shrink-0"
             style={{ height: 200 }}
           >
             <div className="flex items-center justify-between px-3 py-1 text-xs text-text-secondary border-b border-border flex-shrink-0">

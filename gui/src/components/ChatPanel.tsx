@@ -338,7 +338,7 @@ function SummaryDivider() {
         className="w-4 h-4 object-contain shrink-0 opacity-80"
         draggable={false}
       />
-      <div className="h-px flex-1 bg-gradient-to-r from-border to-transparent" />
+      <div className="h-px flex-1 bg-gradient-to-r from-divider to-transparent" />
     </div>
   );
 }
@@ -1640,7 +1640,7 @@ const TaskProgressBar = memo(function TaskProgressBar({ agent }: { agent: AgentA
   return (
     <div
       ref={barRef}
-      className="shrink-0 border-t border-border bg-surface z-10"
+      className="shrink-0 border-t border-divider bg-surface z-10"
     >
       <button
         type="button"

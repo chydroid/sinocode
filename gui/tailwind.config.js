@@ -53,6 +53,9 @@ export default {
           // 向后兼容旧类名
           light: 'var(--border-hover)',
         },
+        divider: {
+          DEFAULT: 'var(--divider)',
+        },
         text: {
           DEFAULT: 'var(--text)',
           secondary: 'var(--text-secondary)',
