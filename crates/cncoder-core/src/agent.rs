@@ -7086,6 +7086,50 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         Ok(true)
     }
 
+    /// 判断用户消息是否为"纯继续"式短指令（无新需求）。
+    ///
+    /// 只有当消息很短且以继续/continue 等关键词开头时才算，避免误伤带具体需求的
+    /// 消息（模型在用户给出新任务时仍按正常流程执行）。
+    fn is_bare_continue_message(msg: &str) -> bool {
+        let t = msg.trim().to_lowercase();
+        // 过长说明带了具体内容/路径，视为新需求而非纯继续
+        if t.chars().count() > 16 {
+            return false;
+        }
+        const KEYS: &[&str] = &[
+            "继续", "接着", "再继续", "继续执行", "继续吧", "接着干",
+            "continue", "go on", "go ahead", "keep going", "继续做",
+        ];
+        KEYS.iter().any(|k| t == *k || t.starts_with(k))
+    }
+
+    /// 若对话近几轮里助手已经产出过"任务完成/完成总结"，返回续跑复核提示。
+    fn continue_after_completion_hint(&self) -> Option<String> {
+        let recent: Vec<String> = self
+            .messages
+            .iter()
+            .rev()
+            .take(6)
+            .filter_map(|m| Some(m.content.as_text()))
+            .collect();
+        let completed = recent.iter().any(|c| {
+            c.contains("任务已完成")
+                || c.contains("任务完成总结")
+                || c.contains("<summary-start>")
+                || c.contains("## 任务完成")
+                || c.contains("全部完成")
+        });
+        if !completed {
+            return None;
+        }
+        Some(
+            "（系统提示）检测到此前的根任务已给出完成总结。如果你只是收到“继续”而没有新的具体需求，\
+             请先复核根任务是否确已完成；若已完成，只输出简洁的完成总结即可，不要重复执行已完成的工作。\
+             若用户给出了新的具体要求，再按新需求执行。"
+                .to_string(),
+        )
+    }
+
     /// 运行 Agent 循环
     ///
     /// 驱动完整的 Agent 执行流程：
@@ -7214,7 +7258,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         // 将展开后的用户消息添加到对话历史
-        let user_msg = ChatMessage::user(expanded_message);
+        let user_msg = ChatMessage::user(expanded_message.clone());
         let user_content = user_msg.content.as_text();
 
         // Bug High 修复：抽取 persistent_memory 注入为辅助方法，run 和 run_single 共用
@@ -7230,6 +7274,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         self.messages.push(user_msg);
+
+        // ── 续跑护栏：用户仅说"继续"但根任务此前已给出完成总结 → 提示先复核而非重跑 ──
+        // 避免模型把历史里的"继续"当作新指令、对已完成的任务从头再做一遍工具调用
+        // （曾导致 800+ 次冗余工具调用及反复失败，最终只能靠手工中断）。
+        if Self::is_bare_continue_message(&expanded_message) {
+            if let Some(hint) = self.continue_after_completion_hint() {
+                self.messages.push(ChatMessage::user(hint));
+            }
+        }
 
         // 追加用户消息日志
         self.log_entry(LogEntry::UserMessage {
