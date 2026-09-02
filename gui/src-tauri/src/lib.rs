@@ -63,6 +63,248 @@ pub struct AgentEventData {
     pub data: serde_json::Value,
 }
 
+/// 构造推送给前端的 Agent 事件数据（AgentStreamEvent → AgentEventData）。
+/// 主事件循环与任务完成后的排空模式共用同一构造，确保任何阶段转发的事件
+/// 都携带完整字段——尤其 InferenceComplete.content（任务完成总结的权威完整
+/// 正文）。v1.0.202 修复：此前排空模式对 Done/Error/SessionStats 之外的
+/// 事件退化为空 data 转发，InferenceComplete 一旦落入排空窗口（任务收尾
+/// 竞态），前端因 content 为空丢弃该事件，只能用丢片的 token 累积渲染，
+/// 导致实时总结缺行且未格式化（重开会话从持久化事件重建才正常）。
+fn build_agent_event_data(session_id: &str, event: &AgentStreamEvent) -> AgentEventData {
+    match event {
+        AgentStreamEvent::User { content } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "user".to_string(),
+            data: serde_json::json!({ "content": content }),
+        },
+        AgentStreamEvent::Token(token) => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "token".to_string(),
+            data: serde_json::json!({ "content": token }),
+        },
+        AgentStreamEvent::Thinking { content } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "thinking".to_string(),
+            data: serde_json::json!({ "content": content }),
+        },
+        AgentStreamEvent::StateChanged { from, to } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "state_changed".to_string(),
+            data: serde_json::json!({
+                "from": format!("{:?}", from),
+                "to": format!("{:?}", to),
+            }),
+        },
+        AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, cost_usd, context_usage_ratio, context_capacity, model_name, .. } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "inference_complete".to_string(),
+            data: serde_json::json!({
+                "content": content,
+                "has_tool_calls": has_tool_calls,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "cost_usd": cost_usd,
+                "context_usage_ratio": context_usage_ratio,
+                "context_capacity": context_capacity,
+                "model_name": model_name,
+            }),
+        },
+        AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "tool_call_started".to_string(),
+            data: serde_json::json!({
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "arguments": arguments,
+            }),
+        },
+        AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, .. } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "tool_call_finished".to_string(),
+            data: serde_json::json!({
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "success": success,
+                "duration_ms": duration_ms,
+            }),
+        },
+        AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "tool_executed".to_string(),
+            data: serde_json::json!({
+                "tool_name": tool_name,
+                "result": result,
+                "is_error": is_error,
+            }),
+        },
+        AgentStreamEvent::ApprovalRequired { tools } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "approval_required".to_string(),
+            data: serde_json::json!({
+                "tools": tools.iter().map(|(name, risk, args)| serde_json::json!({
+                    "tool_name": name,
+                    "risk_level": risk,
+                    "args": args,
+                })).collect::<Vec<_>>(),
+            }),
+        },
+        AgentStreamEvent::PermissionRequired { tools } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "permission_required".to_string(),
+            data: serde_json::json!({
+                "tools": tools.iter().map(|(name, reason, args)| serde_json::json!({
+                    "tool_name": name,
+                    "reason": reason,
+                    "args": args,
+                })).collect::<Vec<_>>(),
+            }),
+        },
+        AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary, source, .. } => {
+            let body = summary.clone().unwrap_or_default();
+            AgentEventData {
+                session_id: session_id.to_string(),
+                event_type: "compaction".to_string(),
+                data: serde_json::json!({
+                    "messages_before": messages_before,
+                    "messages_after": messages_after,
+                    "summary": body,
+                    // R23(#7): 透传被压缩的原始消息快照，供前端"查看被压缩的原始消息"懒加载展示
+                    "source": source,
+                    // R-COMPACT-VISIBLE: 提供 content 供前端展示，
+                    // 否则前端会把空内容的 compaction 事件过滤掉，用户看不到任何提示
+                    "content": format!("上下文已自动压缩（{} 条消息 → {} 条消息），继续执行中...", messages_before, messages_after),
+                }),
+            }
+        }
+        AgentStreamEvent::IterationProgress { current, max } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "iteration_progress".to_string(),
+            data: serde_json::json!({
+                "current": current,
+                "max": max,
+            }),
+        },
+        AgentStreamEvent::TaskSteps { steps, current } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "task_steps".to_string(),
+            data: serde_json::json!({
+                "steps": steps,
+                "current": current,
+            }),
+        },
+        AgentStreamEvent::Done { output } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "done".to_string(),
+            data: serde_json::to_value(output).unwrap_or_default(),
+        },
+        AgentStreamEvent::Error(msg) => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "error".to_string(),
+            data: serde_json::json!({ "message": msg }),
+        },
+        AgentStreamEvent::Warning(msg) => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "warning".to_string(),
+            data: serde_json::json!({ "message": msg }),
+        },
+        AgentStreamEvent::PlanGenerated { plan_path, content } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "plan_generated".to_string(),
+            data: serde_json::json!({
+                "plan_path": plan_path,
+                "content": content,
+            }),
+        },
+        AgentStreamEvent::PlanApproved { steps } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "plan_approved".to_string(),
+            data: serde_json::json!({ "steps": steps }),
+        },
+        AgentStreamEvent::PlanRejected => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "plan_rejected".to_string(),
+            data: serde_json::json!({}),
+        },
+        AgentStreamEvent::ReviewStarted { dimension } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "review_started".to_string(),
+            data: serde_json::json!({
+                "dimension": dimension,
+            }),
+        },
+        AgentStreamEvent::ReviewCompleted { dimension, score, issue_count } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "review_completed".to_string(),
+            data: serde_json::json!({
+                "dimension": dimension,
+                "score": score,
+                "issue_count": issue_count,
+            }),
+        },
+        AgentStreamEvent::SimplifyStarted { file_path } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "simplify_started".to_string(),
+            data: serde_json::json!({
+                "file_path": file_path,
+            }),
+        },
+        AgentStreamEvent::SimplifyCompleted { file_path, suggestion_count, lines_savable } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "simplify_completed".to_string(),
+            data: serde_json::json!({
+                "file_path": file_path,
+                "suggestion_count": suggestion_count,
+                "lines_savable": lines_savable,
+            }),
+        },
+        AgentStreamEvent::CommandOutput { stream_type, line } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "command_output".to_string(),
+            data: serde_json::json!({
+                "stream_type": stream_type,
+                "line": line,
+            }),
+        },
+        AgentStreamEvent::RuleTriggered { rule_name, matched_text, reminder, trigger_count } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "rule_triggered".to_string(),
+            data: serde_json::json!({
+                "rule_name": rule_name,
+                "matched_text": matched_text,
+                "reminder": reminder,
+                "trigger_count": trigger_count,
+            }),
+        },
+        AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count, elapsed_duration_ms } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "session_stats".to_string(),
+            data: serde_json::json!({
+                "total_input_tokens": total_input_tokens,
+                "total_output_tokens": total_output_tokens,
+                "total_cost_usd": total_cost_usd,
+                "tool_call_count": tool_call_count,
+                "iteration_count": iteration_count,
+                "elapsed_duration_ms": elapsed_duration_ms,
+            }),
+        },
+        AgentStreamEvent::InferenceStart { model_name, iteration, .. } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "inference_start".to_string(),
+            data: serde_json::json!({
+                "model_name": model_name,
+                "iteration": iteration,
+            }),
+        },
+        AgentStreamEvent::StreamKeepalive { timestamp } => AgentEventData {
+            session_id: session_id.to_string(),
+            event_type: "stream_keepalive".to_string(),
+            data: serde_json::json!({
+                "timestamp": timestamp,
+            }),
+        },
+    }
+}
+
 /// 聊天消息数据（前端格式）
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2110,238 +2352,10 @@ async fn send_message(
                         event = rx.recv() => {
                             match event {
                                 Some(event) => {
-                                    let event_data = match &event {
-                                        AgentStreamEvent::User { content } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "user".to_string(),
-                                            data: serde_json::json!({ "content": content }),
-                                        },
-                                        AgentStreamEvent::Token(token) => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "token".to_string(),
-                                            data: serde_json::json!({ "content": token }),
-                                        },
-                                        AgentStreamEvent::Thinking { content } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "thinking".to_string(),
-                                            data: serde_json::json!({ "content": content }),
-                                        },
-                                        AgentStreamEvent::StateChanged { from, to } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "state_changed".to_string(),
-                                            data: serde_json::json!({
-                                                "from": format!("{:?}", from),
-                                                "to": format!("{:?}", to),
-                                            }),
-                                        },
-                                        AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, cost_usd, context_usage_ratio, context_capacity, model_name, .. } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "inference_complete".to_string(),
-                                            data: serde_json::json!({
-                                                "content": content,
-                                                "has_tool_calls": has_tool_calls,
-                                                "prompt_tokens": prompt_tokens,
-                                                "completion_tokens": completion_tokens,
-                                                "cost_usd": cost_usd,
-                                                "context_usage_ratio": context_usage_ratio,
-                                                "context_capacity": context_capacity,
-                                                "model_name": model_name,
-                                            }),
-                                        },
-                                        AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "tool_call_started".to_string(),
-                                            data: serde_json::json!({
-                                                "call_id": call_id,
-                                                "tool_name": tool_name,
-                                                "arguments": arguments,
-                                            }),
-                                        },
-                                        AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, .. } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "tool_call_finished".to_string(),
-                                            data: serde_json::json!({
-                                                "call_id": call_id,
-                                                "tool_name": tool_name,
-                                                "success": success,
-                                                "duration_ms": duration_ms,
-                                            }),
-                                        },
-                                        AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "tool_executed".to_string(),
-                                            data: serde_json::json!({
-                                                "tool_name": tool_name,
-                                                "result": result,
-                                                "is_error": is_error,
-                                            }),
-                                        },
-                                        AgentStreamEvent::ApprovalRequired { tools } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "approval_required".to_string(),
-                                            data: serde_json::json!({
-                                                "tools": tools.iter().map(|(name, risk, args)| serde_json::json!({
-                                                    "tool_name": name,
-                                                    "risk_level": risk,
-                                                    "args": args,
-                                                })).collect::<Vec<_>>(),
-                                            }),
-                                        },
-                                        AgentStreamEvent::PermissionRequired { tools } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "permission_required".to_string(),
-                                            data: serde_json::json!({
-                                                "tools": tools.iter().map(|(name, reason, args)| serde_json::json!({
-                                                    "tool_name": name,
-                                                    "reason": reason,
-                                                    "args": args,
-                                                })).collect::<Vec<_>>(),
-                                            }),
-                                        },
-                                        AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary, source, .. } => {
-                                            let body = summary.clone().unwrap_or_default();
-                                            AgentEventData {
-                                                session_id: session_id.clone(),
-                                                event_type: "compaction".to_string(),
-                                                data: serde_json::json!({
-                                                    "messages_before": messages_before,
-                                                    "messages_after": messages_after,
-                                                    "summary": body,
-                                                    // R23(#7): 透传被压缩的原始消息快照，供前端"查看被压缩的原始消息"懒加载展示
-                                                    "source": source,
-                                                    // R-COMPACT-VISIBLE: 提供 content 供前端展示，
-                                                    // 否则前端会把空内容的 compaction 事件过滤掉，用户看不到任何提示
-                                                    "content": format!("上下文已自动压缩（{} 条消息 → {} 条消息），继续执行中...", messages_before, messages_after),
-                                                }),
-                                            }
-                                        },
-                                        AgentStreamEvent::IterationProgress { current, max } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "iteration_progress".to_string(),
-                                            data: serde_json::json!({
-                                                "current": current,
-                                                "max": max,
-                                            }),
-                                        },
-                                        AgentStreamEvent::TaskSteps { steps, current } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "task_steps".to_string(),
-                                            data: serde_json::json!({
-                                                "steps": steps,
-                                                "current": current,
-                                            }),
-                                        },
-                                        AgentStreamEvent::Done { output } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "done".to_string(),
-                                            data: serde_json::to_value(output).unwrap_or_default(),
-                                        },
-                                        AgentStreamEvent::Error(msg) => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "error".to_string(),
-                                            data: serde_json::json!({ "message": msg }),
-                                        },
-                                        AgentStreamEvent::Warning(msg) => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "warning".to_string(),
-                                            data: serde_json::json!({ "message": msg }),
-                                        },
-                                        AgentStreamEvent::PlanGenerated { plan_path, content } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "plan_generated".to_string(),
-                                            data: serde_json::json!({
-                                                "plan_path": plan_path,
-                                                "content": content,
-                                            }),
-                                        },
-                                        AgentStreamEvent::PlanApproved { steps } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "plan_approved".to_string(),
-                                            data: serde_json::json!({ "steps": steps }),
-                                        },
-                                        AgentStreamEvent::PlanRejected => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "plan_rejected".to_string(),
-                                            data: serde_json::json!({}),
-                                        },
-                                        AgentStreamEvent::ReviewStarted { dimension } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "review_started".to_string(),
-                                            data: serde_json::json!({
-                                                "dimension": dimension,
-                                            }),
-                                        },
-                                        AgentStreamEvent::ReviewCompleted { dimension, score, issue_count } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "review_completed".to_string(),
-                                            data: serde_json::json!({
-                                                "dimension": dimension,
-                                                "score": score,
-                                                "issue_count": issue_count,
-                                            }),
-                                        },
-                                        AgentStreamEvent::SimplifyStarted { file_path } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "simplify_started".to_string(),
-                                            data: serde_json::json!({
-                                                "file_path": file_path,
-                                            }),
-                                        },
-                                        AgentStreamEvent::SimplifyCompleted { file_path, suggestion_count, lines_savable } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "simplify_completed".to_string(),
-                                            data: serde_json::json!({
-                                                "file_path": file_path,
-                                                "suggestion_count": suggestion_count,
-                                                "lines_savable": lines_savable,
-                                            }),
-                                        },
-                                        AgentStreamEvent::CommandOutput { stream_type, line } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "command_output".to_string(),
-                                            data: serde_json::json!({
-                                                "stream_type": stream_type,
-                                                "line": line,
-                                            }),
-                                        },
-                                        AgentStreamEvent::RuleTriggered { rule_name, matched_text, reminder, trigger_count } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "rule_triggered".to_string(),
-                                            data: serde_json::json!({
-                                                "rule_name": rule_name,
-                                                "matched_text": matched_text,
-                                                "reminder": reminder,
-                                                "trigger_count": trigger_count,
-                                            }),
-                                        },
-                                        AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count, elapsed_duration_ms } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "session_stats".to_string(),
-                                            data: serde_json::json!({
-                                                "total_input_tokens": total_input_tokens,
-                                                "total_output_tokens": total_output_tokens,
-                                                "total_cost_usd": total_cost_usd,
-                                                "tool_call_count": tool_call_count,
-                                                "iteration_count": iteration_count,
-                                                "elapsed_duration_ms": elapsed_duration_ms,
-                                            }),
-                                        },
-                                        AgentStreamEvent::InferenceStart { model_name, iteration, .. } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "inference_start".to_string(),
-                                            data: serde_json::json!({
-                                                "model_name": model_name,
-                                                "iteration": iteration,
-                                            }),
-                                        },
-                                        AgentStreamEvent::StreamKeepalive { timestamp } => AgentEventData {
-                                            session_id: session_id.clone(),
-                                            event_type: "stream_keepalive".to_string(),
-                                            data: serde_json::json!({
-                                                "timestamp": timestamp,
-                                            }),
-                                        },
-                                    };
+                                    // v1.0.202：事件数据构造提取为 build_agent_event_data，
+                                    // 与排空模式共用，避免两处构造逻辑漂移（排空模式曾因此
+                                    // 丢失 InferenceComplete 完整正文）。
+                                    let event_data = build_agent_event_data(&session_id, &event);
 
                                     // 实时推送事件到前端（thinking/command_output/tool_call_started 事件限流：
                                     // 100ms 内最多推送一条，其余仅持久化，避免高频事件洪泛
@@ -2408,51 +2422,12 @@ async fn send_message(
                                     rx.recv(),
                                 ).await {
                                     Ok(Some(event)) => {
-                                        let event_data = match &event {
-                                            AgentStreamEvent::Done { output } => AgentEventData {
-                                                session_id: session_id.clone(),
-                                                event_type: "done".to_string(),
-                                                data: serde_json::to_value(output).unwrap_or_default(),
-                                            },
-                                            AgentStreamEvent::Error(msg) => AgentEventData {
-                                                session_id: session_id.clone(),
-                                                event_type: "error".to_string(),
-                                                data: serde_json::json!({ "message": msg }),
-                                            },
-                                            AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count, elapsed_duration_ms } => AgentEventData {
-                                                session_id: session_id.clone(),
-                                                event_type: "session_stats".to_string(),
-                                                data: serde_json::json!({
-                                                    "total_input_tokens": total_input_tokens,
-                                                    "total_output_tokens": total_output_tokens,
-                                                    "total_cost_usd": total_cost_usd,
-                                                    "tool_call_count": tool_call_count,
-                                                    "iteration_count": iteration_count,
-                                                    "elapsed_duration_ms": elapsed_duration_ms,
-                                                }),
-                                            },
-                                            _ => {
-                                                // 其他事件类型简化处理（排空模式只转发关键事件）
-                                                let event_type = match &event {
-                                                    AgentStreamEvent::Token(_) => "token",
-                                                    AgentStreamEvent::Thinking { .. } => "thinking",
-                                                    AgentStreamEvent::InferenceStart { .. } => "inference_start",
-                                                    AgentStreamEvent::ToolCallStarted { .. } => "tool_call_started",
-                                                    AgentStreamEvent::ToolCallFinished { .. } => "tool_call_finished",
-                                                    AgentStreamEvent::StateChanged { .. } => "state_changed",
-                                                    AgentStreamEvent::InferenceComplete { .. } => "inference_complete",
-                                                    AgentStreamEvent::IterationProgress { .. } => "iteration_progress",
-                                                    AgentStreamEvent::CompactionPerformed { .. } => "compaction",
-                                                    AgentStreamEvent::CommandOutput { .. } => "command_output",
-                                                    _ => "system",
-                                                };
-                                                AgentEventData {
-                                                    session_id: session_id.clone(),
-                                                    event_type: event_type.to_string(),
-                                                    data: serde_json::json!({}),
-                                                }
-                                            }
-                                        };
+                                        // v1.0.202 修复：排空模式与主循环共用 build_agent_event_data，
+                                        // 携带完整事件数据。此前仅 Done/Error/SessionStats 有完整数据，
+                                        // 其余事件（含 InferenceComplete）退化为空 data——任务收尾竞态下
+                                        // 总结正文为空被前端丢弃，实时渲染只能用丢片的 token 累积，
+                                        // 导致完成总结缺行且未格式化（重开软件才正常）。
+                                        let event_data = build_agent_event_data(&session_id, &event);
                                         if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
                                             tracing::warn!("排空模式推送事件失败: {}", e);
                                         }

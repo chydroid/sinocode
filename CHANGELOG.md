@@ -10,19 +10,14 @@
 
 **问题**：正常任务执行完毕后的「完成总结」，向聊天窗实时推送时只显示总结的一部分，且 Markdown 格式错乱（粗体裸露、有序列表/短横线列表不识别）。但关掉重开会话后，从持久化消息重建的总结却完整、格式化正常可读性强。说明问题只出现在**实时流式渲染路径**，持久化内容本身完整无误。
 
-**根因**（两条因果叠加）：
+**根因**（三层叠加，后端为主）：
+1. **后端排空模式丢正文（主根因）**：任务收尾时 Agent 完成信号先于事件排空到达，`lib.rs` 排空模式仅对 `Done`/`Error`/`SessionStats` 构造完整数据，其余事件（含携带完整总结正文的 `InferenceComplete`）退化为空 `data` 转发；前端因 `inference_complete` content 为空直接丢弃该事件 → 实时渲染只能用 `try_send` 丢片的 token 累积，缺行且未格式化。而会话持久化保存的是完整事件，重开软件重建自然正常。
+2. **前端覆盖判定误分封**：`appendEvents` 把 `<summary-start>` 正常完成总结与 `<interrupt-start>` 中断总结混为一谈，残留 token 存在时误保留缺片缓冲而非用权威完整正文覆盖。
+3. **总结态判别跨批次失效**：`sawToolCall` 每 rAF 批次从 false 重置，总结正文流式时无法标记 `likelySummary`，被当普通正文以纯文本渲染。
 
-1. **token 丢片**：后端 Token 事件走通道 `try_send`，通道忙时静默丢弃，实时累积的总结正文会缺行；而 `InferenceComplete.content` 是后端 `collect_stream` 完整收集的权威最终文本（阻塞 `send` 保证送达），两者不一致。
-2. **覆盖判定误分封**：前端 `appendEvents` 仅在残留 token 为空时才用 `InferenceComplete.content` 覆盖累积；凡有残留 token 都误判为「中断场景」，保留了不完整的 token 累积而不是用权威完整正文覆盖 → 实时只显示缺片内容且未格式化。
-3. **总结态判别跨批次失效**：`sawToolCall` 每批从 `false` 重置，而流式 token 与工具调用事件常落在不同 rAF 批次，导致总结正文流式态无法标记 `likelySummary`，实时渲染把总结当普通正文以纯文本显示。
-
-**修复**（[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts)）：
-
-- `InferenceComplete` 到达时，仅当内容以 `<interrupt-start>` 开头（后端注入的中断总结）且残留 token 不以 summary 开头时才保留 token 累积；其余（含正常完成 `<summary-start>`）一律用权威完整 content 覆盖，补回被丢弃的 token。
-
-- `sawToolCall` 由「每批重置」改为「从历史显示项推断」，保证跨批次判稳总结流式态，实时渲染也按总结 Markdown 渲染。
-
-- 流式增量路径（appendEvents）与重建路径（rebuildDisplayItemsFromEvents）同步修复。
+**修复**：
+- 后端（lib.rs）：事件数据构造提取为 `build_agent_event_data`，主事件循环与排空模式共用，任何阶段转发的 `InferenceComplete` 都携带完整正文，根治竞态丢正文。
+- 前端（chatTransformers.ts）：`InferenceComplete` 到达时仅对 `<interrupt-start>` 中断总结保留残留 token 累积，其余一律用完整 content 覆盖补回丢片；`sawToolCall` 改为从历史显示项推断跨批次判稳；流式增量与重建路径同步修复。
 
 **验证**：`gui` 前端测试 74 项全部通过，含 3 项新增回归（工具调用与总结跨批次、token 丢片覆盖、中断保留正文）。
 
