@@ -4,6 +4,20 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## \[CLI/GUI 1.0.206] - 2026-09-02
+
+### run_command 派生 GUI/后台应用提前返回，修复"启动验证死循环 + 120s 假卡死"
+
+- **问题**：happy_balloon_quiz 会话中任务已修复构建成功并给出 `## 任务完成！` 总结，但 Agent 按"构建后必须启动产物验证"规则尝试启动 Electron GUI 应用时，`run_command` 对每条 `cmd /C start ...app.exe` 都阻塞 120s 后超时失败（"命令超时（120s），已终止"），模型换 `start`/`Start-Process`/`cmd /k` 等方式反复重试，陷入无法收尾的无限循环，直到用户手工中断——这正是用户感知的"明明做完了却又莫名其妙继续"。
+
+- **根因**（executor.rs `execute_run_command_streaming`）：工具只有在 **stdout 与 stderr 两个管道都读到 EOF** 才返回。当命令启动一个 GUI 应用/守护进程时，被派生的子进程**继承了输出管道的写端**，管道永远不会 EOF，导致工具白等满整个超时（120s）。对正常构建/测试命令不适用（直连子进程存活，会正常读到 EOF）。
+
+- **修复**：在流式读取循环中新增周期性探测——直连子进程（如 `cmd /C`）已退出后，若在 2s 宽限期内管道仍未 EOF，判定为"命令已将执行移交/启动后台或 GUI 应用"，立即提前返回当前已捕获的输出（记录 debug 日志），不再阻塞到整体超时；正常结束的子进程仍走标准 EOF 路径，不受影响。
+
+- **效果**：Agent 启动 GUI 应用约 2s 即返回成功，可用 `check_command`/进程探测确认已启动后正常收尾总结；消除连续 120s 假卡死、`已 N 秒未收到新事件，任务可能卡住了` 误报以及由此触发的启动验证死循环。
+
+- 新增回归测试 `test_run_command_returns_early_on_detached_child` 覆盖该路径。
+
 ## \[CLI/GUI 1.0.205] - 2026-09-02
 
 ### 续跑护栏：任务完成后再次"继续"不再从头重跑

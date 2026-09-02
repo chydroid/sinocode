@@ -7196,6 +7196,17 @@ async fn execute_run_command_streaming(
 
     // 带超时的并发读取
     // M6: 返回 Option<ToolExecutionResult>，Some 表示取消时直接返回的结果，None 表示正常完成
+    // GUI/后台应用启动侦察：直连子进程（如 `cmd /C`）退出后，若 stdout/stderr 管道
+    // 仍被派生出的后台子进程（Electron/GUI 应用、守护进程）占用而不 EOF，说明命令
+    // 只是"启动/移交"了一个长时间运行的进程。此时不应等到 pipe EOF（永远不来），
+    // 也不应等到整体超时（白等 120s 并误报"命令超时/任务可能卡住"），而应在父进程
+    // 退出后的一个短宽限期结束后提前返回当前已捕获的输出。
+    // 正常构建/测试命令的直连子进程会一直存活，try_wait 返回 None，不受影响。
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    let grace = std::time::Duration::from_millis(2000);
+    let mut child_exited = false;
+    let mut grace_deadline: Option<std::time::Instant> = None;
+
     let read_result = tokio::time::timeout(effective_timeout, async {
         let mut stdout_done = false;
         let mut stderr_done = false;
@@ -7270,6 +7281,25 @@ async fn execute_run_command_streaming(
                         Err(_) => {
                             // 读取错误视为流结束
                             stderr_done = true;
+                        }
+                    }
+                }
+                // 周期性探测直连子进程是否已退出（如 `cmd /C start app.exe`），
+                // 避免派生的 GUI/后台子进程占用管道导致无限等待到整体超时。
+                _ = tick.tick() => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        if !child_exited {
+                            child_exited = true;
+                            grace_deadline = Some(std::time::Instant::now() + grace);
+                        } else if let Some(deadline) = grace_deadline {
+                            if std::time::Instant::now() >= deadline {
+                                // 父进程已退出但宽限期结束后管道仍未 EOF：
+                                // 判定为"已移交/启动了后台 GUI 应用"，提前返回当前输出。
+                                debug!(
+                                    "run_command: 父进程已退出且宽限期({grace:?})后输出管道仍被占用，判定为后台/图形应用启动，提前返回"
+                                );
+                                break;
+                            }
                         }
                     }
                 }
@@ -14863,6 +14893,58 @@ mod tests {
 
         // 超时应该返回错误
         assert!(result.is_err(), "期望超时错误，但得到: {:?}", result);
+    }
+
+    /// 回归测试：run_command 在“直连子进程已退出，但派生的后台子进程仍占用
+    /// stdout/stderr 管道不 EOF”（典型：`cmd /C start app.exe` 启动 GUI 应用）
+    /// 时应提前返回当前输出，而不是一直阻塞到整体超时（曾导致 120s 假卡死与
+    /// “任务可能卡住了”误报，并让模型反复重试启动 GUI 应用)。
+    ///
+    /// 需要 output_callback（走流式读取路径）。
+    #[tokio::test]
+    async fn test_run_command_returns_early_on_detached_child() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let mut context = test_context(temp_dir.path());
+        // 启用 output_callback，使 execute_run_command 走 execute_run_command_streaming 路径
+        context.output_callback = Arc::new(std::sync::RwLock::new(Some(Arc::new(
+            |_stream: &str, _text: &str| {},
+        ))));
+        let executor = ToolExecutor::new(registry, context);
+
+        // 命令：父进程(shell)立即退出，但派生一个后台子进程持有输出管道 > 宽限期。
+        // Unix: sh -c 'sleep 30 & echo ready'  → 后台 sleep 继承 stdout 管道。
+        // Windows: cmd /C start /b cmd /c "timeout 15" & echo ready → 共享句柄。
+        let command = if cfg!(target_os = "windows") {
+            "start /b cmd /c \"timeout /t 15 /nobreak\" & echo windows_ready"
+        } else {
+            "sleep 30 & echo unix_ready"
+        };
+
+        let start = std::time::Instant::now();
+        let result = executor
+            .execute(
+                "run_command",
+                &serde_json::json!({"command": command, "timeout_ms": 15000}),
+            )
+            .await;
+        let elapsed_ms = start.elapsed().as_millis();
+
+        assert!(result.is_ok(), "命令应正常返回（提前返回成功），实际: {:?}", result);
+        let res = result.unwrap();
+        // 必须在宽限期附近提前返回（远小于 15s 超时），不能在超时点返回失败
+        assert!(
+            res.success,
+            "期望成功结果，实际 success={} error={:?}",
+            res.success,
+            res.error
+        );
+        assert!(
+            elapsed_ms < 9000,
+            "应在父进程退出后的宽限期附近提前返回（实测 {}ms），而不是阻塞到超时",
+            elapsed_ms
+        );
     }
 
     #[tokio::test]
