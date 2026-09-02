@@ -1,11 +1,23 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "path";
+import { readFileSync } from "fs";
 
 const host = process.env.TAURI_DEV_HOST;
 
+// 当前应用版本：读 self package.json（由 scripts/sync-version.ps1 与发布版本同步）
+// 通过 define 注入 import.meta.env.VITE_APP_VERSION，供更新检查做真实的版本比较，
+// 避免 getCurrentVersion() 回落到硬编码旧版本导致"检查不到更新"。
+const pkg = JSON.parse(
+  readFileSync(path.resolve(__dirname, "./package.json"), "utf-8"),
+);
+const appVersion = String(pkg.version ?? "");
+
 export default defineConfig(async () => ({
   plugins: [react()],
+  define: {
+    "import.meta.env.VITE_APP_VERSION": JSON.stringify(appVersion),
+  },
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
