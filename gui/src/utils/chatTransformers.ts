@@ -477,33 +477,18 @@ export function rebuildDisplayItemsFromEvents(
         }
         break;
       case "inference_complete": {
-        // v1.0.200 修复：用 InferenceComplete.content 覆盖 token 累积，但需区分中断场景。
-        //
-        // 正常完成：后端 Token 事件用 try_send 可能被丢弃，InferenceComplete.content
-        // 是 collect_stream 完整收集的权威最终文本（阻塞 send 保证送达），应覆盖补回丢失。
-        //
-        // 手动中断：模型输出部分正文后被截断，后端注入含 <summary-start>/<interrupt-start>
-        // 的中断总结。此时 token 累积是用户已看到的正文（不以 summary/interrupt 标签开头），
-        // 而 InferenceComplete.content 以 summary/interrupt 开头——**不能覆盖**，否则用户
-        // 已看到的正文会被短暂的中断总结替换掉。
-        //
-        // 区分逻辑（仅在有残留 token 时生效）：
-        //   currentBuilder 非空 && InferenceComplete 以 summary/interrupt 开头
-        //   && token 累积不以 summary/interrupt 开头 → 中断场景，保留 token 累积
-        // 其他情况（无残留 token / 两者都以 summary 开头 / 都不以 summary 开头）→ 覆盖。
+        // v1.0.202 修复：仅 `<interrupt-start>`（后端注入的中断总结）触发「保留已读正文」；
+        // 正常完成总结（`<summary-start>`）一律用完整 InferenceComplete.content 覆盖，
+        // 避免长总结流式 token 丢片导致实时只显示部分且未格式化（详见 appendEvents 同分支）。
         const content = event.content || "";
         const pendingReasoning: string[] = currentBuilder?.reasoningParts ?? [];
         if (content.trim().length >= 2) {
           const hasPending = !!currentBuilder && currentBuilder.contentParts.join("").trim().length > 0;
           const pendingBody = hasPending ? currentBuilder!.contentParts.join("").trim() : "";
-          const startsWithInterruptTag =
-            content.trimStart().startsWith("<summary-start>") ||
-            content.trimStart().startsWith("<interrupt-start>");
-          const pendingStartsWithInterruptTag =
-            pendingBody.trimStart().startsWith("<summary-start>") ||
-            pendingBody.trimStart().startsWith("<interrupt-start>");
+          const isInterruptSummary = content.trimStart().startsWith("<interrupt-start>");
+          const pendingIsInterrupt = pendingBody.trimStart().startsWith("<interrupt-start>");
           // 仅当有残留 token 且 InferenceComplete 是中断总结时才保留 token 累积
-          const keepPending = hasPending && startsWithInterruptTag && !pendingStartsWithInterruptTag;
+          const keepPending = hasPending && isInterruptSummary && !pendingIsInterrupt;
           if (!keepPending) {
             currentBuilder = {
               contentParts: [content],
@@ -698,7 +683,14 @@ export function appendEvents(
 
   // 本轮是否执行过工具调用：用于在 run 结束时把最后一个助手消息判定为「任务完成总结」。
   // 只有执行过工具调用的多步骤任务，其结尾消息才应视为任务总结；纯问答不予标记。
-  let sawToolCall = false;
+  // v1.0.202 修复：sawToolCall 由「每批从 false 重置」改为「从历史显示项推断」——
+  // 流式 token 与工具调用事件常落在不同的 rAF 批次里，若每批都重置为 false，总结
+  // 正文流式时就无法标记为 likelySummary，实时渲染会把总结当普通正文以纯文本（未格式化、
+  // 且可能因令牌被 try_send 丢弃而不完整）显示。合并到已有工具调用之后即可跨批次持久。
+  const lastUserIdx0 = [...newItems.keys()].reverse().find((i) => newItems[i].type === "user");
+  let sawToolCall = newItems.some(
+    (item, i) => item.type === "tool_call" && (lastUserIdx0 === undefined || i > lastUserIdx0)
+  );
 
   for (const event of newEvents) {
     switch (event.type) {
@@ -927,19 +919,24 @@ export function appendEvents(
         pushCompactionItem(newItems, event);
         break;
       case "inference_complete": {
-        // v1.0.200 修复：重建路径同样区分中断场景（同流式路径逻辑）
+        // v1.0.202 修复：正常完成总结（`<summary-start>`）与中断总结（`<interrupt-start>`）
+        // 必须区分对待。
+        //
+        // 此前把两者混为一谈：当模型输出正常任务完成总结（内容以 `<summary-start>` 开头，
+        // 或前面带引导语再紧跟 `<summary-start>`）时，若 streaming buffer 仍有残留正文，
+        // keepPending 会被误判为 true，从而「保留」token 累积而不是用 InferenceComplete.content
+        // 权威完整正文覆盖。长总结流式期间后端 Token 事件走 try_send，通道繁忙时可能丢片，
+        // 导致 buffer 不完整——实时渲染因此只显示总结的一部分且未格式化；重开会话从完整
+        // 消息重建时才正常。故仅对真正的中断场景（内容以 `<interrupt-start>` 开头）保留
+        // 用户已看到的正文；正常完成总结一律用完整正文覆盖。
         const content = event.content || "";
         if (content.trim().length >= 2) {
           if (!currentBuilder) currentBuilder = { contentParts: [], reasoningParts: [] };
           const hasPending = currentBuilder.contentParts.join("").trim().length > 0;
           const pendingBody = hasPending ? currentBuilder.contentParts.join("").trim() : "";
-          const startsWithInterruptTag =
-            content.trimStart().startsWith("<summary-start>") ||
-            content.trimStart().startsWith("<interrupt-start>");
-          const pendingStartsWithInterruptTag =
-            pendingBody.trimStart().startsWith("<summary-start>") ||
-            pendingBody.trimStart().startsWith("<interrupt-start>");
-          const keepPending = hasPending && startsWithInterruptTag && !pendingStartsWithInterruptTag;
+          const isInterruptSummary = content.trimStart().startsWith("<interrupt-start>");
+          const pendingIsInterrupt = pendingBody.trimStart().startsWith("<interrupt-start>");
+          const keepPending = hasPending && isInterruptSummary && !pendingIsInterrupt;
           if (!keepPending) {
             if (sawToolCall) currentBuilder.likelySummary = true;
             currentBuilder.contentParts = [content];

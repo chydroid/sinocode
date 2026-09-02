@@ -671,6 +671,75 @@ describe("appendEvents", () => {
     expect(last.content.trimStart().startsWith("<summary-start>")).toBe(false);
   });
 
+  it("v1.0.202 回归：工具调用与总结跨批次，流式总结仍标记 likelySummary=true", () => {
+    // 真实场景 rAF 批次切分：工具调用在前一批，总结正文 token 在后一批。
+    // 修复前 appendEvents 每批把 sawToolCall 重置为 false，后一批总结 token 无法
+    // 标记 likelySummary → 实时渲染把总结当普通正文以未格式化的纯文本显示（格式不对）。
+    const batch1 = appendEvents([], null, new Map(), [
+      makeEvent({ type: "tool_call_started", tool_name: "edit_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "edit_file", success: true }),
+    ]);
+    const batch2 = appendEvents(batch1.items, batch1.streaming, new Map(), [
+      makeEvent({ type: "token", content: "<summary-start>\n## 任务完成\n**结论**：已完成" }),
+    ]);
+    expect(batch2.streaming?.likelySummary).toBe(true);
+  });
+
+  it("v1.0.202 回归：token 丢片导致残留缓冲不完整时，<summary-start> 总结用完整内容覆盖", () => {
+    // 根因复现：长总结流式期间后端 Token 事件走 try_send，通道繁忙时丢片，导致
+    // streamingAssistant 里的缓冲不完整（只到"重构核心模块"为止，缺后续段落）。
+    // 修复前 keepPending 把 `<summary-start>` 与 `<interrupt-start>` 混为一谈，
+    // 在内容以 `<summary-start>` 开头（正常完成）且缓冲有残留时误判 keepPending=true，
+    // 保留不完整缓冲而不是用 InferenceComplete.content 权威完整正文覆盖——
+    // 实时渲染因此只显示总结的一部分且未格式化。修复后仅 `<interrupt-start>` 触发保留。
+    const partial = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "帮我重构" }),
+      makeEvent({ type: "tool_call_started", tool_name: "edit_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "edit_file", success: true }),
+      makeEvent({ type: "token", content: "好的，下面是最终总结：\n<summary-start>\n## 任务完成\n**完成的功能**：重构核心模块" }),
+    ]);
+    // 缓冲不完整（模拟丢片：没有后续的"**修改的文件**"和"**结论**"）
+    expect(partial.streaming?.content).not.toContain("**修改的文件**");
+
+    const full = "好的，下面是最终总结：\n<summary-start>\n## 任务完成\n**完成的功能**：重构核心模块\n**修改的文件**：src/core.rs、src/lib.rs\n**结论**：已完成\n</summary-end>";
+    const result = appendEvents(partial.items, partial.streaming, new Map(), [
+      makeEvent({ type: "inference_complete", content: full, has_tool_calls: false }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants).toHaveLength(1);
+    // 关键断言：用权威完整正文覆盖，而不是保留缺片缓冲——实时渲染与重开一致
+    expect(assistants[0].content).toContain("**修改的文件**");
+    expect(assistants[0].content).toContain("**结论**：已完成");
+    expect(assistants[0].content.trimStart().startsWith("<summary-start>")).toBe(true);
+    expect(result.streaming).toBeNull();
+  });
+
+  it("v1.0.202 回归：中断总结（<interrupt-start>）仍保留用户已看到的正文，不覆盖", () => {
+    // 确保修复没有破坏中断场景：内容以 <interrupt-start> 开头且缓冲为普通正文（非中断）
+    // 时，应保留正文缓冲，不被中断总结覆盖。
+    const batch1 = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "帮我写一个功能" }),
+      makeEvent({ type: "tool_call_started", tool_name: "edit_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "edit_file", success: true }),
+      makeEvent({ type: "token", content: "正在处理，功能部分功能已完成：" }),
+    ]);
+    const interrupt = "<interrupt-start>\n## ⚠ 用户手工中断\n\n任务在执行过程中被用户手工中断\n</interrupt-end>";
+    const result = appendEvents(batch1.items, batch1.streaming, new Map(), [
+      makeEvent({ type: "inference_complete", content: interrupt, has_tool_calls: false }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants).toHaveLength(1);
+    // 保留用户已看到的正文，而非被中断总结覆盖（keepPending 行为在修复后仍成立）
+    expect(assistants[0].content).toContain("正在处理，功能部分功能已完成");
+    expect(assistants[0].content).not.toContain("用户手工中断");
+  });
+
   it("流式阶段：工具调用后流出的正文以 likelySummary=true 标识（供总结动画显示）", () => {
     // 工具调用后正在流式输出总结正文（尚未 done），streaming 结果应带 likelySummary=true
     const result = appendEvents([], null, new Map(), [
@@ -1104,8 +1173,10 @@ describe("appendEvents", () => {
   });
 
   it("中断场景：残留流式缓冲存在时 inference_complete 总结不重复渲染", () => {
-    // 模型中断时残留部分输出在 streaming 中；此时 inference_complete 总结
-    // 应跳过（避免与残留内容拼接重复），残留内容由 done 冲刷为 assistant 消息
+    // 模型中断时残留部分输出在 streaming 中；此时后端注入以 <interrupt-start> 开头的中断总结，
+    // 应跳过（避免与残留内容拼接重复），残留内容由 done 冲刷为 assistant 消息。
+    // 注：真实中断标记是 <interrupt-start>；v1.0.202 起 <summary-start> 归为「正常完成」，
+    // 必须用完整内容覆盖，不再作为中断保活信号。
     const result = appendEvents(
       [],
       { content: "项目的完整性验证已全面完成", reasoning: "" },
@@ -1113,7 +1184,7 @@ describe("appendEvents", () => {
       [
         makeEvent({
           type: "inference_complete",
-          content: "<summary-start>\n## 任务完成（已中断）\n<summary-end>",
+          content: "<interrupt-start>\n## 任务完成（已中断）\n</interrupt-end>",
         }),
         makeEvent({ type: "done" }),
       ]

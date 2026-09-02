@@ -144,8 +144,8 @@ export function UpdateSettings({ onClose: _onClose }: UpdateSettingsProps) {
           aria-pressed={autoEnabled}
         >
           <span
-            className={`absolute top-0.5 w-4 h-4 bg-white rounded-full transition-transform shadow-sm ${
-              autoEnabled ? "translate-x-5" : "translate-x-0.5"
+            className={`absolute left-0.5 top-0.5 w-4 h-4 bg-white rounded-full shadow-sm transition-transform duration-200 ${
+              autoEnabled ? "translate-x-5" : ""
             }`}
           />
         </button>

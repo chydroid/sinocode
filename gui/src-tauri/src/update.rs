@@ -205,8 +205,10 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
         let dl = asset["browser_download_url"].as_str().unwrap_or("").to_string();
         let size = asset["size"].as_u64().unwrap_or(0);
 
-        // GUI EXE: 匹配 CnCoder_*_setup.exe
-        if name.ends_with("_setup.exe") && !name.contains("CLI")
+        // GUI EXE: 匹配 CnCoder_*_x64-setup.exe（注意用连字号 -setup.exe，非下划线）
+        // 历史命名如 CnCoder_1.0.201_x64-setup.exe，结尾为 -setup.exe。
+        // 此前用 ends_with("_setup.exe") 永不匹配，导致 exe_url 恒为空、下载找不到安装包。
+        if name.ends_with("setup.exe") && !name.contains("CLI")
             && exe_url.is_empty() {
                 exe_url = dl.clone();
                 exe_size = size;
