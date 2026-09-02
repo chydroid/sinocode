@@ -11,16 +11,22 @@
 **问题**：正常任务执行完毕后的「完成总结」，向聊天窗实时推送时只显示总结的一部分，且 Markdown 格式错乱（粗体裸露、有序列表/短横线列表不识别）。但关掉重开会话后，从持久化消息重建的总结却完整、格式化正常可读性强。说明问题只出现在**实时流式渲染路径**，持久化内容本身完整无误。
 
 **根因**（两条因果叠加）：
+
 1. **token 丢片**：后端 Token 事件走通道 `try_send`，通道忙时静默丢弃，实时累积的总结正文会缺行；而 `InferenceComplete.content` 是后端 `collect_stream` 完整收集的权威最终文本（阻塞 `send` 保证送达），两者不一致。
 2. **覆盖判定误分封**：前端 `appendEvents` 仅在残留 token 为空时才用 `InferenceComplete.content` 覆盖累积；凡有残留 token 都误判为「中断场景」，保留了不完整的 token 累积而不是用权威完整正文覆盖 → 实时只显示缺片内容且未格式化。
 3. **总结态判别跨批次失效**：`sawToolCall` 每批从 `false` 重置，而流式 token 与工具调用事件常落在不同 rAF 批次，导致总结正文流式态无法标记 `likelySummary`，实时渲染把总结当普通正文以纯文本显示。
 
 **修复**（[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts)）：
+
 - `InferenceComplete` 到达时，仅当内容以 `<interrupt-start>` 开头（后端注入的中断总结）且残留 token 不以 summary 开头时才保留 token 累积；其余（含正常完成 `<summary-start>`）一律用权威完整 content 覆盖，补回被丢弃的 token。
+
 - `sawToolCall` 由「每批重置」改为「从历史显示项推断」，保证跨批次判稳总结流式态，实时渲染也按总结 Markdown 渲染。
+
 - 流式增量路径（appendEvents）与重建路径（rebuildDisplayItemsFromEvents）同步修复。
 
 **验证**：`gui` 前端测试 74 项全部通过，含 3 项新增回归（工具调用与总结跨批次、token 丢片覆盖、中断保留正文）。
+
+另：移除思考过程流式期间的「前 N 段思考已折叠…」提示文案（保留整轮/段落折叠行为，仅去掉这段跳动提醒）。
 
 ## \[CLI/GUI 1.0.201] - 2026-09-02
 

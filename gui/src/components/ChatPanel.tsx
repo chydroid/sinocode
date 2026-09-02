@@ -225,11 +225,6 @@ const ReasoningBlocks = memo(function ReasoningBlocks({
     : Math.max(0, blocks.length - MAX_FINAL_BLOCKS);
   const visibleBlocks = blocks.slice(renderStartEffective);
   const showCursor = isStreaming && visibleBlocks.length > 0;
-  const skipNotice = renderStartEffective > 0
-    ? isStreaming
-      ? `前 ${renderStartEffective} 段思考已折叠（流式期间仅展示最近 ${STREAMING_EXPANDED_BLOCKS} 段）`
-      : `前 ${renderStartEffective} 段思考已略去（超过 ${MAX_FINAL_BLOCKS} 段的旧段落不渲染）`
-    : null;
 
   // 完成态 + 超长 + 收起 → 整轮折叠为单一预览块（保留字符数由设置控制）
   if (!isStreaming && wholeLong && collapsed) {
@@ -278,9 +273,6 @@ const ReasoningBlocks = memo(function ReasoningBlocks({
           </>
         )}
       </div>
-      {skipNotice && (
-        <div className="text-[11px] text-text-tertiary pl-2.5 select-none">{skipNotice}</div>
-      )}
       {visibleBlocks.map((block, idx) => (
         <ReasoningBlock
           key={renderStartEffective + idx}
