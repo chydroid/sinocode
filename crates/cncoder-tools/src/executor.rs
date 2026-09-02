@@ -7592,7 +7592,19 @@ async fn execute_run_python(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let code = get_string_arg(args, "code").map_err(|_| ToolError::InvalidArguments {
+    let code = get_string_arg(args, "code").ok();
+    // 兼容回退：模型若误传 shell 命令（command 参数）给 run_python，自动转交 run_command 执行，
+    // 避免「code is required」拦截导致模型反复重试（见 1.0.202 会话失败根因分析）。
+    let has_command = get_string_arg(args, "command")
+        .map(|c| !c.trim().is_empty())
+        .unwrap_or(false);
+    let has_code = code.as_ref().map(|c| !c.trim().is_empty()).unwrap_or(false);
+    if !has_code && has_command {
+        tracing::warn!("run_python 收到 command 参数但缺 code，自动转交 run_command 执行");
+        return execute_run_command(args, context).await;
+    }
+
+    let code = code.ok_or_else(|| ToolError::InvalidArguments {
         tool: "run_python".to_string(),
         message: "缺少必需参数 code".to_string(),
     })?;
@@ -16364,17 +16376,52 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_python_missing_code() {
-        // 缺少 code 参数应被 JSON Schema 验证拦截，返回 Ok(failure)
+        // 缺 code 且无 command：应被 executor 拦截，返回 Ok(failure) 提示缺少必需参数 code
         let temp_dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ToolRegistry::default());
         let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
 
-        let result = executor.execute("run_python", &serde_json::json!({})).await.unwrap();
-        assert!(!result.success);
+        let result = executor.execute("run_python", &serde_json::json!({})).await;
         assert!(
-            result.error.as_ref().unwrap().contains("参数验证失败"),
-            "期望错误信息包含'参数验证失败'，实际: {:?}",
+            result.is_err(),
+            "缺 code 且无 command 时应返回错误，实际: {:?}",
+            result
+        );
+        let err_msg = format!("{:?}", result.unwrap_err());
+        assert!(
+            err_msg.contains("缺少必需参数 code"),
+            "期望错误信息包含'缺少必需参数 code'，实际: {}",
+            err_msg
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_python_command_fallback() {
+        // 回归(v1.0.202)：模型误传 shell 命令（command 参数）给 run_python 时，
+        // 应自动转交 run_command 执行，而不是因缺 code 被拦截后反复重试。
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "run_python",
+                &serde_json::json!({
+                    "command": "echo hello_python_fallback",
+                    "intent": "测试 command 回退"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            result.success,
+            "run_python command 回退应成功，实际: {:?}",
             result.error
+        );
+        assert!(
+            result.content.as_deref().unwrap_or("").contains("hello_python_fallback"),
+            "回退后的输出应包含 echo 结果，实际: {:?}",
+            result.content
         );
     }
 

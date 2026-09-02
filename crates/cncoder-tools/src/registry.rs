@@ -770,17 +770,20 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "run_python",
-                "执行 Python 代码并返回输出。当需要运行 Python 代码片段时使用。",
+                "执行 Python 代码并返回输出。用于运行 Python 代码片段（提供 code 参数）。\n\
+                 ⚠️ 注意：执行 shell 命令（如 git、pytest、cd、pip 安装等）请使用 run_command 并传 command 参数，\n\
+                 不要往本工具传 shell 命令。若确有需要，本工具也可接受 command 参数并自动转给 run_command 处理。",
                 ToolCategory::Command,
                 RiskLevel::High,
             )
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "code": {"type": "string", "description": "要执行的 Python 代码"},
+                    "code": {"type": "string", "description": "要执行的 Python 代码（与 command 二选一）"},
+                    "command": {"type": "string", "description": "要执行的 shell 命令（兼容回退：若误传命令给本工具，将自动转交 run_command 执行）"},
                     "timeout": {"type": "integer", "description": "超时秒数（默认 30，最大 120）", "default": 30}
                 },
-                "required": ["code"]
+                "required": []
             }))
             .with_parallelizable(false) // 可能有副作用，需串行
             .with_timeout(60),

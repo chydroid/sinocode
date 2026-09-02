@@ -10430,7 +10430,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::Warning(
-                    "压缩后恢复阶段：强制继续执行未完工作".to_string(),
+                    "压缩后继续任务：跟随进度摘要继续执行，勿提前结束".to_string(),
                 ))
                 .await;
             self.messages.push(ChatMessage::user(&reminder));

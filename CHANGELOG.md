@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## \[CLI/GUI 1.0.203] - 2026-09-02
+
+### 工具调用失败自愈（run_python 命令误传回退）
+- 根因：模型执行 shell 命令（git/pytest/cd/pip 等）时误把 `command` 参数传给了 `run_python` 工具，而该工具 schema 要求 `code` 为必填，导致参数验证被拦截后模型反复重试、任务卡住。
+- 修复：`run_python` 的 `required` 由 `["code"]` 置空并新增 `command` 参数；executor 检测到「有 command 无 code」时自动转交 `run_command` 执行。同步强化工具描述，明确区分 Python 代码与 shell 命令。
+- 新增回归测试 `test_run_python_command_fallback` 与 `test_run_python_missing_code` 覆盖该路径，7 项 run_python 测试全部通过。
+
+### 上下文压缩后恢复提示文案优化
+- 将「压缩后恢复阶段：强制继续执行未完工作」改为更清晰温和的「压缩后继续任务：跟随进度摘要继续执行，勿提前结束」，避免「强制」一词造成误解，同时保留任务目标与进度摘要注入逻辑。
+
 ## \[CLI/GUI 1.0.202] - 2026-09-02
 
 ### 任务完成总结 实时显示只展示一部分且格式不正确修复
