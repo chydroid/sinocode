@@ -998,6 +998,23 @@ impl ModelRouter {
         self.route(user_input)
     }
 
+    /// 判断给定模型是否支持图像输入（供前端在发送图片前给出提示）
+    ///
+    /// - "让AI自行选择"（AUTO）→ 乐观返回 true，不阻塞图片发送
+    /// - 具体模型 → 找到首个提供该模型的提供商，取其 supports_images 能力
+    /// - 找不到提供该模型的提供商 → None（由调用方决定默认值）
+    pub fn supports_images(&self, model: &str) -> Option<bool> {
+        if model == AUTO_MODEL_SELECT {
+            return Some(true);
+        }
+        for (_, provider) in &self.providers {
+            if provider.is_model_available(model) {
+                return Some(provider.supports_images());
+            }
+        }
+        None
+    }
+
     /// 获取模型的上下文窗口大小
     ///
     /// 根据已知模型的规格返回上下文窗口大小（Token 数）。

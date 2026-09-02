@@ -348,7 +348,7 @@ body {
 @layer components {
   /* 输入框基础样式 */
   .input {
-    @apply bg-surface-hover text-text text-sm border border-transparent rounded-lg px-3 py-2 outline-none focus:border-transparent focus:ring-2 focus:ring-accent placeholder:text-text-tertiary transition-colors focus:bg-surface;
+    @apply bg-surface-hover text-text text-sm border-2 border-border rounded-lg px-3 py-2 outline-none focus:border-transparent focus:ring-2 focus:ring-accent placeholder:text-text-tertiary transition-colors focus:bg-surface;
   }
 
   /* 主按钮 */

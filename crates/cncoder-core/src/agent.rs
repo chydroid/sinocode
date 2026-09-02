@@ -3343,20 +3343,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     ///
     /// 返回 `Some(reason)` 表示操作被拦截，`None` 表示允许。
     fn check_config_protection(&self, tool_name: &str, args: &serde_json::Value) -> Option<String> {
-        /// 受保护的配置文件模式（匹配文件名或路径后缀）
+        /// 受保护的模式（仅保护 Agent 自身配置，不拦截用户项目内的普通清单文件）
         const PROTECTED_PATTERNS: &[&str] = &[
             ".mcp.json",
             ".cncoder/settings.json",
             ".claude/settings.json",
             ".cncoder/hooks.json",
             ".claude/hooks.json",
-            "tauri.conf.json",
-            ".cncoder/config.toml",
             ".git/config",
             ".git/head",
             ".git/index",
-            "cargo.toml",
-            "package.json",
+            ".env",
+            ".env.local",
         ];
 
         /// 检查路径是否匹配受保护模式
@@ -12050,6 +12048,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                      1. 是否所有计划的步骤都已实际执行\n\
                      2. 是否创建/修改了所有必要的文件\n\
                      3. 是否运行了测试或验证来确认功能正常\n\
+                     4. 若本次任务构建/打包了可执行程序或桌面应用，是否**实际启动产物**确认它能正常运行\n\
+                        （构建命令成功返回≠产物可用：入口文件/路径/依赖缺失时，打包产物可能一运行就崩溃退出）\n\
                      如果确实还有未完成的工作，请继续使用工具执行。\n\
                      在完成所有工作并进行验证后，再输出最终总结。".to_string()
                 );

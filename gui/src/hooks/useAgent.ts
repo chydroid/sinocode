@@ -165,6 +165,10 @@ export function useAgent() {
   const noEventTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastEventTimeRef = useRef<number>(0);
   const interEventTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // 正在执行（已发 ToolCallStarted、尚未发 ToolCallFinished）的工具数。
+  // 长工具（如几百秒的构建命令）执行期间后端不会流式发事件，若不加判断会被下方
+  // INTER_EVENT_TIMEOUT 误判为"卡住"而刷警告。工具在执行期天然无事件，属正常。
+  const pendingToolCallsRef = useRef<number>(0);
 
   // Subscribe to agent events
   useEffect(() => {
@@ -234,9 +238,11 @@ export function useAgent() {
             push(streamEvent);
             break;
           case "tool_call_started":
+            pendingToolCallsRef.current++;
             push(streamEvent);
             break;
           case "tool_call_finished":
+            pendingToolCallsRef.current = Math.max(0, pendingToolCallsRef.current - 1);
             push(streamEvent);
             break;
           case "compaction":
@@ -464,6 +470,8 @@ export function useAgent() {
     setToolCallCount(0);
     // 新一轮开始：清除上一轮的中断提示
     setInterruptReason(null);
+    // 新一轮开始：重置工具执行计数（避免上一轮未配对事件残留导致误跳过"卡住"告警）
+    pendingToolCallsRef.current = 0;
 
     // 启动事件间超时检查：每 10 秒检查一次，如果超过 INTER_EVENT_TIMEOUT_MS 没有新事件，
     // 则发送超时警告，防止一直卡在"思考中"状态
@@ -480,6 +488,11 @@ export function useAgent() {
       }
       const elapsed = Date.now() - lastEventTimeRef.current;
       if (elapsed > INTER_EVENT_TIMEOUT_MS && isRunningRef.current) {
+        // 长工具仍在执行中（如几百秒的构建命令）时，后端不会流式发事件，属正常，
+        // 不等同于卡住。此时跳过"卡住"警告，避免误刷提示；仅在无工具占用的静默期告警。
+        if (pendingToolCallsRef.current > 0) {
+          return;
+        }
         console.warn(`事件间超时: ${elapsed}ms > ${INTER_EVENT_TIMEOUT_MS}ms`);
         const timeoutMsg = [
           `已 ${Math.floor(elapsed / 1000)} 秒未收到新事件，任务可能卡住了。`,

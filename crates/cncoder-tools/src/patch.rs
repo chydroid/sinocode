@@ -20,17 +20,21 @@ pub enum PatchOperation {
     /// 替换文件内容（基于上下文行匹配）
     #[serde(rename = "replace")]
     Replace {
-        /// 文件路径（相对于项目根目录）
+        /// 文件路径（相对于项目根目录）；兼容 model 传 path/file 别名
+        #[serde(alias = "path", alias = "file")]
         file_path: String,
-        /// 要替换的旧内容（上下文行 + 待替换行）
+        /// 要替换的旧内容（上下文行 + 待替换行）；兼容 old_str/old_string 别名
+        #[serde(alias = "old_str", alias = "old_string")]
         old_content: String,
-        /// 替换后的新内容
+        /// 替换后的新内容；兼容 new_str/new_string 别名
+        #[serde(alias = "new_str", alias = "new_string")]
         new_content: String,
     },
     /// 在指定位置插入内容
     #[serde(rename = "insert")]
     Insert {
         /// 文件路径（相对于项目根目录）
+        #[serde(alias = "path", alias = "file")]
         file_path: String,
         /// 插入位置前的内容（用于定位）
         after: String,
@@ -41,6 +45,7 @@ pub enum PatchOperation {
     #[serde(rename = "delete")]
     Delete {
         /// 文件路径（相对于项目根目录）
+        #[serde(alias = "path", alias = "file")]
         file_path: String,
         /// 要删除的内容
         content: String,
@@ -49,6 +54,7 @@ pub enum PatchOperation {
     #[serde(rename = "create")]
     Create {
         /// 文件路径（相对于项目根目录）
+        #[serde(alias = "path", alias = "file")]
         file_path: String,
         /// 文件内容
         content: String,
@@ -939,6 +945,45 @@ mod tests {
 
         let result = apply_patch_operation(&op, &test_context(dir.path())).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_apply_patch_alias_compat() {
+        // 模型常按 schema 别名传参（path / old_str / new_str / file）。
+        // 回归：apply_patch 必须兼容这些别名，否则「参数验证失败」导致模型反复重试。
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "hello world\n")
+            .await
+            .unwrap();
+
+        let args = serde_json::json!({
+            "operations": [
+                {
+                    "type": "replace",
+                    "path": "test.txt",
+                    "old_str": "hello world",
+                    "new_str": "hello rust"
+                },
+                {
+                    "type": "create",
+                    "path": "new.txt",
+                    "content": "alias created"
+                }
+            ]
+        });
+
+        let result = execute_apply_patch(&args, &test_context(dir.path()))
+            .await
+            .unwrap();
+        assert!(result.success, "结果应成功：{result:?}");
+
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert_eq!(content, "hello rust\n");
+        let new_content = tokio::fs::read_to_string(dir.path().join("new.txt"))
+            .await
+            .unwrap();
+        assert_eq!(new_content, "alias created");
     }
 
     #[tokio::test]

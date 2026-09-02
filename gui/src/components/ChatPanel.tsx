@@ -1761,6 +1761,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const historyRef = useRef<HTMLDivElement>(null);
   const [pastedImages, setPastedImages] = useState<PastedImage[]>([]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // 隐藏的"选择图片上传"文件输入：点击工具栏图片图标时触发，实现从本地选择图片
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const runningSessionIdRef = useRef<string | null>(null);
   const processedEventCountRef = useRef(0);
   const toolCallIndexRef = useRef<Map<string, number>>(new Map());
@@ -1814,10 +1816,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
   // 提示词优化状态
   const [isOptimizing, setIsOptimizing] = useState(false);
-
-  // 回退到本轮之前状态：确认弹窗 + 执行中状态
-  const [rewindConfirmOpen, setRewindConfirmOpen] = useState(false);
-  const [rewindBusy, setRewindBusy] = useState(false);
 
   // 右侧圆点导航当前高亮项：点击某圆点后高亮该项；随滚动实时更新；
   // 无点击或新增消息时默认高亮代表最新一轮（最后一个用户消息）的圆点。
@@ -3076,6 +3074,34 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     const targetSessionId = activeSessionId;
     const imagesToSend = pastedImages.map(({ media_type, data }) => ({ media_type, data }));
 
+    // 多模态能力检查：当前模型不支持图像输入时，给出明确提示并忽略图片（仅发送文本），
+    // 避免图片被后端静默丢弃、用户误以为大模型已收到图片。
+    if (imagesToSend.length > 0) {
+      let supportsImages = true;
+      try {
+        supportsImages = await invoke<boolean>("model_supports_images", { model: selectedModel });
+      } catch (e) {
+        console.warn("查询模型图像能力失败，默认允许发送图片:", e);
+      }
+      if (!supportsImages) {
+        const hint =
+          `当前模型（${selectedModel}）为非多模态模型，不支持图片输入，已忽略所附图片，仅发送文字。\n` +
+          `如需发送图片，请在设置中切换到支持图片的多模态模型（如 GPT-4o、Qwen-VL、Claude 等）。`;
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetSessionId
+              ? { ...s, displayItems: [...s.displayItems, { type: "warning" as const, content: hint }] }
+              : s
+          )
+        );
+        toast("warning", hint, 6000);
+        setPastedImages([]);
+        // 忽略图片，仅发送文字
+        if (!trimmed) return;
+        imagesToSend.length = 0;
+      }
+    }
+
     agent.clearEvents();
     runningSessionIdRef.current = targetSessionId;
     processedEventCountRef.current = 0;
@@ -3135,30 +3161,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     // 因为 sendMessage 在后端开始流式输出后就 resolve，Agent 仍在运行。
     // runningSessionIdRef 在 done/error 事件处理中通过 agent.isRunning=false 间接清理。
   };
-
-  // ── 回退到上一个检查点：文件 + 对话历史一起撤销 ──
-  const handleRewindLast = useCallback(async () => {
-    if (rewindBusy) return;
-    setRewindBusy(true);
-    setRewindConfirmOpen(false);
-    try {
-      const result = await invoke<{ success: boolean; message: string }>(
-        "rewind_last_checkpoint",
-        { sessionId: activeSessionId }
-      );
-      if (!isMountedRef.current) return;
-      toast("success", result.message || "已回退");
-      // 重新加载当前会话（后端已截断并同步，前端重新拉取渲染）
-      const detail = await invoke<SessionDetail>("get_session", { id: activeSessionId });
-      await applyLoadedSession(detail);
-    } catch (e) {
-      if (!isMountedRef.current) return;
-      const msg = e instanceof Error ? e.message : String(e);
-      toast("error", `回退失败：${msg}`);
-    } finally {
-      setRewindBusy(false);
-    }
-  }, [rewindBusy, activeSessionId, applyLoadedSession]);
 
   // 插入 @ 引用候选项到 textarea
   const insertRefCandidate = (candidate: RefCandidate) => {
@@ -3326,6 +3328,44 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 移除已粘贴的图像
   const handleRemoveImage = (index: number) => {
     setPastedImages((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  // 点击工具栏图片图标：触发隐藏的文件选择框，从本地选择图片上传
+  const handleImageUploadClick = () => {
+    imageInputRef.current?.click();
+  };
+
+  // 文件选择完成：读取选中图片为 Base64 并加入待发送图片列表（复用剪贴板图片的解析逻辑）
+  const handleImageFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    // 重置 input 值，允许重复选择同一文件触发 change
+    e.target.value = "";
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      toast("warning", "请选择图片文件（png / jpg / jpeg / gif 等）", 3000);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (!isMountedRef.current) return;
+      const dataUrl = reader.result as string;
+      const match = dataUrl.match(/^data:(image\/[\w+]+);base64,(.+)$/);
+      if (match) {
+        const media_type = match[1];
+        const data = match[2];
+        setPastedImages((prev) => [
+          ...prev,
+          { id: crypto.randomUUID(), media_type, data, preview_url: dataUrl },
+        ]);
+      } else {
+        toast("error", "读取图片失败，请重试", 3000);
+      }
+    };
+    reader.onerror = () => {
+      console.error("读取图片文件失败");
+      toast("error", "读取图片文件失败，请重试", 3000);
+    };
+    reader.readAsDataURL(file);
   };
 
   // 输入框自动调整高度
@@ -4432,21 +4472,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           {/* 底部工具栏：引用 / @ / 图片 / 模型选择 / 发送 */}
           <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-between">
             <div className="flex items-center gap-1">
-              {/* 回退到本轮会话之前状态：撤销最近一次文件修改 + 截断对话 */}
-              <button
-                type="button"
-                onClick={() => setRewindConfirmOpen(true)}
-                disabled={agent.isRunning || rewindBusy}
-                className="p-1.5 rounded text-text-tertiary hover:text-error hover:bg-error/10 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                title={agent.isRunning ? "Agent 运行中无法回退" : "回退到本轮会话之前的状态（撤销文件修改 + 对话历史）"}
-                aria-label="回退到本轮之前"
-              >
-                {rewindBusy ? (
-                  <FiLoader className="w-4 h-4 animate-spin" />
-                ) : (
-                  <FiRotateCcw className="w-4 h-4" />
-                )}
-              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -4482,13 +4507,22 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               </button>
               <button
                 type="button"
-                onClick={() => textareaRef.current?.focus()}
+                onClick={handleImageUploadClick}
                 className="p-1.5 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
-                title="粘贴图片 (Ctrl+V)"
-                aria-label="粘贴图片"
+                title="选择图片上传（也可直接 Ctrl+V 粘贴）"
+                aria-label="选择图片上传"
               >
                 <FiImage className="w-4 h-4" />
               </button>
+              {/* 隐藏文件输入：供"选择图片上传"按钮触发本地选图 */}
+              <input
+                ref={imageInputRef}
+                type="file"
+                accept="image/*"
+                multiple={false}
+                style={{ display: "none" }}
+                onChange={handleImageFileChange}
+              />
               {/* 手动上下文压缩：等价于在输入框输入 /compact，运行中入队软中断，空闲态直接压缩 */}
               <button
                 type="button"
@@ -4706,66 +4740,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           </div>
         )}
       </div>
-
-      {/* ── 回退确认弹窗 ── */}
-      {rewindConfirmOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 animate-fade-in"
-          onClick={() => !rewindBusy && setRewindConfirmOpen(false)}
-        >
-          <div
-            className="max-w-md w-full mx-4 rounded-lg border border-border bg-surface shadow-xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* 头部：警告图标 + 标题 */}
-            <div className="flex items-center gap-2 px-4 py-3 border-b border-border">
-              <FiAlertTriangle className="w-5 h-5 text-error shrink-0" />
-              <h3 className="font-semibold text-text">确认回退操作</h3>
-            </div>
-            {/* 内容：警告信息 */}
-            <div className="px-4 py-4 text-sm text-text-secondary leading-relaxed">
-              <p>
-                你确定要 <span className="text-error font-medium">放弃本轮之后的所有变动</span>，
-                回退到本轮聊天之前的状态吗？
-              </p>
-              <ul className="mt-2 ml-4 list-disc space-y-0.5 text-xs">
-                <li>项目文件将恢复到本轮之前的状态</li>
-                <li>本轮及之后的聊天记录将被删除</li>
-                <li>此操作 <span className="text-error font-medium">不可撤销</span></li>
-              </ul>
-            </div>
-            {/* 按钮区 */}
-            <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-border">
-              <button
-                type="button"
-                onClick={() => setRewindConfirmOpen(false)}
-                disabled={rewindBusy}
-                className="px-3 py-1.5 text-xs rounded text-text-secondary hover:text-text hover:bg-surface-hover transition-colors disabled:opacity-50"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={handleRewindLast}
-                disabled={rewindBusy || agent.isRunning}
-                className="px-3 py-1.5 text-xs rounded bg-error text-white hover:bg-error/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5"
-              >
-                {rewindBusy ? (
-                  <>
-                    <FiLoader className="w-3 h-3 animate-spin" />
-                    回退中...
-                  </>
-                ) : (
-                  <>
-                    <FiRotateCcw className="w-3 h-3" />
-                    确认回退
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

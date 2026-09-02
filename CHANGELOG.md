@@ -4,14 +4,34 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## \[CLI/GUI 1.0.204] - 2026-09-02
+
+### 工具调用健壮性修复
+
+- **apply_patch 参数别名兼容**：模型按 schema 别名（`path`/`old_str`/`new_str`/`file`）传参时，`apply_patch` 因 Rust 端仅识别 `file_path`/`old_content`/`new_content` 而报「参数验证失败」导致反复重试。已为 `PatchOperation` 各字段新增 serde `alias` 兼容，不再拦截合法调用。新增回归测试 `test_apply_patch_alias_compat`。
+
+- **配置文件保护过度拦截（package.json/cargo.toml）**：原「配置文件保护」用 `ends_with` 匹配任意路径，误把用户项目里的 `package.json`/`cargo.toml`/`tauri.conf.json` 一并拦截，导致 happy_balloon_quiz 等真实项目构建时反复失败、Agent 卡死。已收缩为仅保护 Agent 自身配置文件（`.mcp.json`、`.cncoder/*`、`.claude/*`、`.git/*`、`.env`），不再拦截用户项目的普通清单文件。
+
+### 多模态图片输入提示 + 图片上传按钮
+
+- **非多模态模型图片提示**：发送带图片消息前先查询所选模型 `supports_images` 能力；若当前模型不支持图片输入，在聊天窗明确提示「已忽略图片，仅发送文字」，不再让图片被后端静默丢弃、用户误以为已发送。后端新增 `Router::supports_images()` 与 `model_supports_images` 命令。
+
+- **输入框图片图标可上传**：原来点击图片图标只是聚焦输入框（点击无效），现改为打开文件选择框，选中图片后读为 Base64 加入待发送列表，与 Ctrl+V 粘贴复用同一逻辑；选择非图片文件会给出提示。
+
+- **删除输入框工具栏冗余「回退」按钮**：输入栏最左侧的「回退到上一检查点」与聊天内容区每条用户消息左侧已有的「回退到本轮」功能重叠且触发完全相同，已删除该按钮及其确认弹窗/处理器/状态，避免误操作。
+
 ## \[CLI/GUI 1.0.203] - 2026-09-02
 
-### 工具调用失败自愈（run_python 命令误传回退）
+### 工具调用失败自愈（run\_python 命令误传回退）
+
 - 根因：模型执行 shell 命令（git/pytest/cd/pip 等）时误把 `command` 参数传给了 `run_python` 工具，而该工具 schema 要求 `code` 为必填，导致参数验证被拦截后模型反复重试、任务卡住。
+
 - 修复：`run_python` 的 `required` 由 `["code"]` 置空并新增 `command` 参数；executor 检测到「有 command 无 code」时自动转交 `run_command` 执行。同步强化工具描述，明确区分 Python 代码与 shell 命令。
-- 新增回归测试 `test_run_python_command_fallback` 与 `test_run_python_missing_code` 覆盖该路径，7 项 run_python 测试全部通过。
+
+- 新增回归测试 `test_run_python_command_fallback` 与 `test_run_python_missing_code` 覆盖该路径，7 项 run\_python 测试全部通过。
 
 ### 上下文压缩后恢复提示文案优化
+
 - 将「压缩后恢复阶段：强制继续执行未完工作」改为更清晰温和的「压缩后继续任务：跟随进度摘要继续执行，勿提前结束」，避免「强制」一词造成误解，同时保留任务目标与进度摘要注入逻辑。
 
 ## \[CLI/GUI 1.0.202] - 2026-09-02
@@ -21,12 +41,15 @@
 **问题**：正常任务执行完毕后的「完成总结」，向聊天窗实时推送时只显示总结的一部分，且 Markdown 格式错乱（粗体裸露、有序列表/短横线列表不识别）。但关掉重开会话后，从持久化消息重建的总结却完整、格式化正常可读性强。说明问题只出现在**实时流式渲染路径**，持久化内容本身完整无误。
 
 **根因**（三层叠加，后端为主）：
+
 1. **后端排空模式丢正文（主根因）**：任务收尾时 Agent 完成信号先于事件排空到达，`lib.rs` 排空模式仅对 `Done`/`Error`/`SessionStats` 构造完整数据，其余事件（含携带完整总结正文的 `InferenceComplete`）退化为空 `data` 转发；前端因 `inference_complete` content 为空直接丢弃该事件 → 实时渲染只能用 `try_send` 丢片的 token 累积，缺行且未格式化。而会话持久化保存的是完整事件，重开软件重建自然正常。
 2. **前端覆盖判定误分封**：`appendEvents` 把 `<summary-start>` 正常完成总结与 `<interrupt-start>` 中断总结混为一谈，残留 token 存在时误保留缺片缓冲而非用权威完整正文覆盖。
 3. **总结态判别跨批次失效**：`sawToolCall` 每 rAF 批次从 false 重置，总结正文流式时无法标记 `likelySummary`，被当普通正文以纯文本渲染。
 
 **修复**：
+
 - 后端（lib.rs）：事件数据构造提取为 `build_agent_event_data`，主事件循环与排空模式共用，任何阶段转发的 `InferenceComplete` 都携带完整正文，根治竞态丢正文。
+
 - 前端（chatTransformers.ts）：`InferenceComplete` 到达时仅对 `<interrupt-start>` 中断总结保留残留 token 累积，其余一律用完整 content 覆盖补回丢片；`sawToolCall` 改为从历史显示项推断跨批次判稳；流式增量与重建路径同步修复。
 
 **验证**：`gui` 前端测试 74 项全部通过，含 3 项新增回归（工具调用与总结跨批次、token 丢片覆盖、中断保留正文）。

@@ -4714,6 +4714,17 @@ async fn list_available_models(
     Ok(all_models)
 }
 
+/// 判断指定模型是否支持图像输入（前端在发送图片前调用，用于给用户提示）
+#[tauri::command]
+async fn model_supports_images(
+    state: tauri::State<'_, Arc<AppState>>,
+    model: String,
+) -> Result<bool, String> {
+    let router = state.router.read().await;
+    // 找不到提供该模型的提供商时，乐观返回 true，避免误阻塞用户发送图片
+    Ok(router.supports_images(&model).unwrap_or(true))
+}
+
 /// 已配置的提供商信息（用于 Settings 页面显示已验证提供商列表）
 #[derive(Debug, Clone, serde::Serialize)]
 struct ConfiguredProviderInfo {
@@ -10913,6 +10924,7 @@ pub fn run() {
             set_config,
             list_available_models,
             list_configured_providers,
+            model_supports_images,
             reorder_providers,
             add_custom_provider,
             remove_custom_provider,
