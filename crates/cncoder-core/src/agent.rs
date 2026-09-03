@@ -7371,6 +7371,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 卡死黑洞（否则拖到 agent_timeout_secs=1800s 总超时，期间 UI 冻结、
         // 停止按钮失效，用户只能强杀进程）。
         let mut last_wall_content_instant = std::time::Instant::now();
+        // 工具同步阻塞执行累计时长：用于从 run 级无正文墙钟中【扣除】真正阻塞在
+        // 长耗时工具上的时间（如 electron-packager / cargo build / pip install 这类
+        // 合法长任务，一次可阻塞数百秒）。墙钟本意是检测"思考+换参工具"死循环，
+        // 但把工具阻塞时间也算进去，会让一个在持续推进的长任务因累积无正文而误被杀停。
+        // 扣除后，纯思考/空转/病态循环的时间仍被如实统计，能继续兜底卡死黑洞。
+        let mut wall_tool_blocked = std::time::Duration::ZERO;
         // 会话级无正文输出超时：每次迭代开始时重置，仅度量单次迭代内的时间。
         // 超时检查移至推理完成后执行（Inferring 状态处理部分），仅当表现出
         // 病态行为（相同工具调用或纯思考）且超时才触发。工具调用变化说明模型
@@ -7442,7 +7448,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // "思考+换参数工具调用"死循环直到 1800s 总超时的黑洞。
             let wall_no_content_secs = self.config.no_content_wall_clock_timeout_secs;
             if wall_no_content_secs > 0
-                && last_wall_content_instant.elapsed().as_secs() >= wall_no_content_secs
+                && last_wall_content_instant
+                    .elapsed()
+                    .saturating_sub(wall_tool_blocked)
+                    .as_secs()
+                    >= wall_no_content_secs
             {
                 let wall_reason = format!(
                     "连续 {}s 未向用户输出任何实际内容（仅思考/工具调用）",
@@ -7451,6 +7461,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 if self.try_model_recovery(&wall_reason).await {
                     // 切到备用模型成功：清零墙钟重新计时，继续执行
                     last_wall_content_instant = std::time::Instant::now();
+                    wall_tool_blocked = std::time::Duration::ZERO;
                     consecutive_no_content_iterations = 0;
                     last_no_content_tool_signature = None;
                     continue;
@@ -7637,6 +7648,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         last_no_content_tool_signature = None;
                         // 真正向用户输出了正文 → 重置 run 级墙钟（卡死黑洞检测基准）
                         last_wall_content_instant = std::time::Instant::now();
+                        // 正文已产出，清空累计的工具阻塞时间（重新起算）
+                        wall_tool_blocked = std::time::Duration::ZERO;
                     } else {
                         // 本次推理仅产出思考/工具调用而无正文。
                         // 改进：若模型调用了与上次不同的工具（正在推进任务），视为正常
@@ -7753,6 +7766,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         "进入 Executing 状态，消息数={}, 迭代={}",
                         self.messages.len(), self.state.iteration
                     );
+                    // 工具同步阻塞执行阶段：将这段"模型被长耗时工具阻塞"的时间从
+                    // run 级无正文墙钟中扣除，避免合法长任务（打包/编译/安装）被误杀停；
+                    // 同时保留对"纯思考/空转/病态工具循环"的兜底检测（见墙钟检查处）。
+                    let exec_start = std::time::Instant::now();
                     if let Err(e) = self.step_execute().await {
                         let msg = format!("{}", e);
                         error!("Executing 步骤失败: {}", msg);
@@ -7763,6 +7780,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         self.state.state = AgentState::Error;
                         continue;
                     }
+                    wall_tool_blocked += exec_start.elapsed();
                     info!("Executing 步骤完成，当前状态={:?}", self.state.state);
                 }
 
