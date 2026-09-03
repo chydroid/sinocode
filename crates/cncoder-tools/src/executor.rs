@@ -367,22 +367,31 @@ impl ToolExecutor {
     /// 检测 Doom Loop（相同工具+参数重复调用）
     ///
     /// 返回 `Some(重复次数)` 表示检测到 Doom Loop，应拒绝执行。
+    ///
+    /// 只统计【连续】的相同 (tool_name, args_hash)，而非窗口内任意相同调用：
+    /// 若中间穿插了其它工具/不同参数（例如"构建→编辑→再构建"的迭代开发），
+    /// 说明任务在推进，不应判定为死循环，避免把合法的迭代重试误拦截。
+    /// 真正的 Doom Loop 是同一调用连续空转、无任何进展，按连续串判定已足够兜底。
     async fn check_doom_loop(&self, tool_name: &str, args: &serde_json::Value) -> Option<usize> {
         let hash = args_hash(args);
         let mut calls = self.recent_calls.lock().await;
-        // 统计最近调用中相同 (tool_name, args_hash) 的出现次数
-        let count = calls
-            .iter()
-            .filter(|(name, h)| name == tool_name && *h == hash)
-            .count();
+        // 统计最近【连续】相同 (tool_name, args_hash) 的次数（从队尾向前数）
+        let mut streak = 0usize;
+        for (name, h) in calls.iter().rev() {
+            if *name == tool_name && *h == hash {
+                streak += 1;
+            } else {
+                break;
+            }
+        }
         // 记录本次调用（保留最近 12 条）
         calls.push_back((tool_name.to_string(), hash));
         if calls.len() > 12 {
             calls.pop_front();
         }
-        // 如果已有 threshold-1 次相同记录（加上本次即为 threshold 次），触发
-        if count + 1 >= self.doom_loop_threshold {
-            Some(count + 1)
+        // 本次也算一个：连续相同共有 streak+1 次
+        if streak + 1 >= self.doom_loop_threshold {
+            Some(streak + 1)
         } else {
             None
         }
@@ -18029,6 +18038,43 @@ mod tests {
             1,
             "原 executor 的 recent_calls 不应被影响"
         );
+    }
+
+    #[tokio::test]
+    async fn test_doom_loop_only_counts_consecutive_identical_calls() {
+        // 回归：合法的"构建→编辑→再构建"迭代（相同 run_command 被其它工具间隔）
+        // 不应触发 Doom Loop 误拦截；只有连续空转的相同调用才触发。
+        let temp = TempDir::new().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let mut executor = ToolExecutor::new(registry, test_context(temp.path()));
+        executor.set_doom_loop_threshold(3);
+
+        let build = serde_json::json!({ "command": "node build.js" });
+        let edit = serde_json::json!({ "path": "main.js", "old": "a", "new": "b" });
+
+        // 1) 迭代开发：build → edit(file) → build → edit(file) → build。
+        //    相同 build 被 edit 间隔，确认 email Review 不误判。
+        assert!(executor.check_doom_loop("run_command", &build).await.is_none());
+        assert!(executor.check_doom_loop("edit_file", &edit).await.is_none());
+        assert!(executor.check_doom_loop("run_command", &build).await.is_none());
+        assert!(executor.check_doom_loop("edit_file", &edit).await.is_none());
+        assert!(
+            executor.check_doom_loop("run_command", &build).await.is_none(),
+            "被其它工具间隔的相同调用不应视为 Doom Loop"
+        );
+
+        // 2) 连续空转：先用不同工具断开连续串，再连调相同 run_command 3 次。
+        //    前 2 次不触发（累计到连续第 2 次），第 3 次触发 Doom Loop。
+        assert!(
+            executor
+                .check_doom_loop("read_file", &serde_json::json!({ "path": "main.js" }))
+                .await
+                .is_none()
+        );
+        assert!(executor.check_doom_loop("run_command", &build).await.is_none());
+        assert!(executor.check_doom_loop("run_command", &build).await.is_none());
+        let triggered = executor.check_doom_loop("run_command", &build).await;
+        assert_eq!(triggered, Some(3), "连续 3 次相同调用应触发 Doom Loop");
     }
 
     // =====================================================================

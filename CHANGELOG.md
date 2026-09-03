@@ -4,14 +4,28 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## \[CLI/GUI 1.0.209] - 2026-09-03
+
+### Doom Loop 误拦截修复：合法的"构建→编辑→再构建"迭代不再被误判死循环，任务不再中途夭折
+
+- **问题（用户实测）**：happy\_balloon\_quiz 打包任务中，模型已定位并修复了 Electron 应用 `loadFile` 路径错误（`index.html` 在 `web/` 子目录；且打包 exe 因 `NODE_ENV` 默认判为 `development` 误走开发分支加载根目录 `index.html`），准备重新打包+启动验证时，合法且必要的 `run_command`（`node build.js`）被 Doom Loop 检测**连拒 3 次**（"工具 'run\_command' 以相同参数重复调用 3 次"）。模型拿不到重新打包结果，被迫提前输出"修复完成"总结 → 打包从未用修复后的代码重新生成 → 手动启动仍失败，任务未完成即终止。
+
+- **根因**（executor.rs `check_doom_loop`）：判定逻辑统计"最近 12 次调用内任意相同 (tool\_name,args\_hash) 的出现次数"，被"构建→编辑→再构建"这类迭代开发中、被其它工具间隔开的相同命令错误累计到阈值，产生误拦截。
+
+- **修复**：改为只统计【连续】相同调用（从最近调用队尾向前数的连续串）。中间穿插其它工具/不同参数说明任务在推进，不再累计；只有同一调用连续空转（真正的死循环）才触发。保留"防死循环"初衷，消除对合法迭代重试的误杀。新增回归测试 `test_doom_loop_only_counts_consecutive_identical_calls`。
+
 ## \[CLI/GUI 1.0.208] - 2026-09-03
 
 ### 修复长耗时工具被"无正文墙钟"误杀，任务不再无故中断停止
 
 - **问题**：会话中任务在反复执行长耗时打包命令（`npx electron-packager`，单次可阻塞 300s）时，run 级"无正文墙钟"（默认连续 600s 未输出正文即停止）把工具**同步阻塞执行的时间**也算进"无正文"窗口。模型正确地在推进任务（打包→读产物→再打包），只是期间没输出正文 Token，累积的 300s×N 工具时间凑满 600s 即被判定"卡死黑洞"硬停，`任务已自动停止：模型连续 600s 未输出实际内容（仅思考/工具调用）`，任务中途夭折、无法收尾。
+
 - **根因**（agent.rs `run` 内无正文墙钟）：`last_wall_content_instant.elapsed()` 是纯墙钟，包含 `step_execute` 内被长耗时工具阻塞的全部时间。设计本意是检测"思考+换参数工具调用"死循环，但未区分"阻塞在长任务上"与"空转/病态循环"。
+
 - **修复**：新增 `wall_tool_blocked` 累计器——对每次 `step_execute` 的同步执行耗时计时并累加，墙钟判定改为有效时间 = `elapsed - wall_tool_blocked`；当真正产出正文 Token（或模型恢复成功）时清零两者。这样：
+
   - 合法长任务（打包/编译/安装/长测试）的阻塞时间不再计入"无正文"窗口 → 不再误杀，任务可正常完成；
+
   - 纯思考、空转、病态工具循环的时间仍被如实统计 → 卡死黑洞兜底检测保留。
 
 ## \[CLI/GUI 1.0.207] - 2026-09-03
@@ -21,11 +35,13 @@
 #### 1. 「继续」不再被误认为新指令，避免反复折腾
 
 - **问题**：会话中用户发「继续」并非新指令，而是要求继续完成当初的目标任务。旧实现仅在"对话近几轮出现过任务完成/总结"时打一条复核提示，一旦用户连发多个「继续」或目标提示被压缩/折叠，模型就会把历史里的 continue 当成新任务，在即将收尾时再次调度大量工具调用、反复总结，浪费大量 tokens。
-- **修复**（agent.rs）：新增 `resolve_root_task_goal` 向上回溯——沿消息历史跳过连续的「继续」式短指令与系统注入提示，取最近一条带真实要求的用户指令作为目标；若历史为空再回退到会话使命（mission）记录的原始目标，最后回退到已捕获的 task_goal。新增 `continue_goal_directive` 生成复核提示，携带真实目标任务，并明确三条规则：目标确已完成 → 不再调用任何工具、只输出简洁最终总结并询问；目标未完成 → 只推进该目标本身；不确定要继续哪项/是否完成 → 直接向用户提问，禁止盲目反复调用工具。
+
+- **修复**（agent.rs）：新增 `resolve_root_task_goal` 向上回溯——沿消息历史跳过连续的「继续」式短指令与系统注入提示，取最近一条带真实要求的用户指令作为目标；若历史为空再回退到会话使命（mission）记录的原始目标，最后回退到已捕获的 task\_goal。新增 `continue_goal_directive` 生成复核提示，携带真实目标任务，并明确三条规则：目标确已完成 → 不再调用任何工具、只输出简洁最终总结并询问；目标未完成 → 只推进该目标本身；不确定要继续哪项/是否完成 → 直接向用户提问，禁止盲目反复调用工具。
 
 #### 2. 工具失败给出具体原因 + 成功给出结果
 
-- **排查**：核查今天 8:41 后会话（session_202609012055348030000）的全部 34 次工具失败事件——read_file / search_in_file / git_log / git_diff / edit_file 等已返回具体原因（文件不存在并附相似路径建议、拒绝访问 os error 5、非 git 仓库、old_str==new_str 等），`run_python` 的参数校验也已指出缺 `code` 字段。**真正的大头是 13 次 `run_command` 反复「命令超时」**——旧超时文案只报一句超时，未给出为何超时、该如何处理，导致模型只能原样重试、反复烧 token。
+- **排查**：核查今天 8:41 后会话（session\_202609012055348030000）的全部 34 次工具失败事件——read\_file / search\_in\_file / git\_log / git\_diff / edit\_file 等已返回具体原因（文件不存在并附相似路径建议、拒绝访问 os error 5、非 git 仓库、old\_str==new\_str 等），`run_python` 的参数校验也已指出缺 `code` 字段。**真正的大头是 13 次** **`run_command`** **反复「命令超时」**——旧超时文案只报一句超时，未给出为何超时、该如何处理，导致模型只能原样重试、反复烧 token。
+
 - **修复**（executor.rs）：把 4 处全局超时错误文案增强为"具体原因 + 分场景应对指引"——区分 长时间下载/编译/安装（pip install 编译 wheel、cargo build、npm install）、卡住等待交互输入、任务本身耗时长，并明确告知模型：确为长任务请用 `run_in_background=true` 转后台或增大 `timeout_ms`/`timeout_secs`，否则先排查是否在等输入或拆分为更小步骤，**不要原样重试**。覆盖：倒置 dispatch 的通用工具超时（`工具 'X' 执行超时（N秒）`，两处）、`run_command` 流式 120s 超时（保留已捕获的部分输出）、`run_python`/`run_javascript` 代码执行超时。成功结果仍经 `tool_result` 消息与 `ToolExecuted` 事件完整返回给 LLM 与 UI。
 
 #### 3. 聊天列表滚动抖动消除
@@ -34,9 +50,9 @@
 
 ## \[CLI/GUI 1.0.206] - 2026-09-02
 
-### run_command 派生 GUI/后台应用提前返回，修复"启动验证死循环 + 120s 假卡死"
+### run\_command 派生 GUI/后台应用提前返回，修复"启动验证死循环 + 120s 假卡死"
 
-- **问题**：happy_balloon_quiz 会话中任务已修复构建成功并给出 `## 任务完成！` 总结，但 Agent 按"构建后必须启动产物验证"规则尝试启动 Electron GUI 应用时，`run_command` 对每条 `cmd /C start ...app.exe` 都阻塞 120s 后超时失败（"命令超时（120s），已终止"），模型换 `start`/`Start-Process`/`cmd /k` 等方式反复重试，陷入无法收尾的无限循环，直到用户手工中断——这正是用户感知的"明明做完了却又莫名其妙继续"。
+- **问题**：happy\_balloon\_quiz 会话中任务已修复构建成功并给出 `## 任务完成！` 总结，但 Agent 按"构建后必须启动产物验证"规则尝试启动 Electron GUI 应用时，`run_command` 对每条 `cmd /C start ...app.exe` 都阻塞 120s 后超时失败（"命令超时（120s），已终止"），模型换 `start`/`Start-Process`/`cmd /k` 等方式反复重试，陷入无法收尾的无限循环，直到用户手工中断——这正是用户感知的"明明做完了却又莫名其妙继续"。
 
 - **根因**（executor.rs `execute_run_command_streaming`）：工具只有在 **stdout 与 stderr 两个管道都读到 EOF** 才返回。当命令启动一个 GUI 应用/守护进程时，被派生的子进程**继承了输出管道的写端**，管道永远不会 EOF，导致工具白等满整个超时（120s）。对正常构建/测试命令不适用（直连子进程存活，会正常读到 EOF）。
 
@@ -50,21 +66,21 @@
 
 ### 续跑护栏：任务完成后再次"继续"不再从头重跑
 
-- **问题**：happy_balloon_quiz 构建会话中，根任务已多次验证完成并给出完成总结后，用户发一个"继续"，模型把历史里的 continue 当作新指令，从头重新执行构建（main.js / package.json / 安装依赖 / 打包 / 验证），单轮产生 800+ 次冗余工具调用、多次失败，最终只能靠用户手工中断。
+- **问题**：happy\_balloon\_quiz 构建会话中，根任务已多次验证完成并给出完成总结后，用户发一个"继续"，模型把历史里的 continue 当作新指令，从头重新执行构建（main.js / package.json / 安装依赖 / 打包 / 验证），单轮产生 800+ 次冗余工具调用、多次失败，最终只能靠用户手工中断。
 
 - **根因**：`run()` 每次收到用户消息都会以全新一轮启动，模型面对历史中的"继续"指令且无新需求时，倾向"继续干活"而非"先判断任务是否已完成"。
 
 - **修复**（agent.rs）：新增续跑护栏——当用户消息是"纯继续"式短指令（「继续」「continue」「接着」「go on」等，且不含具体需求）且对话近几轮已出现过"任务完成"/完成总结时，在进入主循环前注入一条系统提示，要求模型先复核根任务是否确已完成：已完成则仅输出简洁完成总结、不再重复执行；有新的具体要求则按新需求执行。长消息或含具体内容的消息不受影响，仍按正常新任务处理。
 
-- 同时排查确认本会话其余工具失败（apply_patch 参数别名、package.json 配置文件过度保护、run_python 命令误传）均已在 v1.0.204 修复。
+- 同时排查确认本会话其余工具失败（apply\_patch 参数别名、package.json 配置文件过度保护、run\_python 命令误传）均已在 v1.0.204 修复。
 
 ## \[CLI/GUI 1.0.204] - 2026-09-02
 
 ### 工具调用健壮性修复
 
-- **apply_patch 参数别名兼容**：模型按 schema 别名（`path`/`old_str`/`new_str`/`file`）传参时，`apply_patch` 因 Rust 端仅识别 `file_path`/`old_content`/`new_content` 而报「参数验证失败」导致反复重试。已为 `PatchOperation` 各字段新增 serde `alias` 兼容，不再拦截合法调用。新增回归测试 `test_apply_patch_alias_compat`。
+- **apply\_patch 参数别名兼容**：模型按 schema 别名（`path`/`old_str`/`new_str`/`file`）传参时，`apply_patch` 因 Rust 端仅识别 `file_path`/`old_content`/`new_content` 而报「参数验证失败」导致反复重试。已为 `PatchOperation` 各字段新增 serde `alias` 兼容，不再拦截合法调用。新增回归测试 `test_apply_patch_alias_compat`。
 
-- **配置文件保护过度拦截（package.json/cargo.toml）**：原「配置文件保护」用 `ends_with` 匹配任意路径，误把用户项目里的 `package.json`/`cargo.toml`/`tauri.conf.json` 一并拦截，导致 happy_balloon_quiz 等真实项目构建时反复失败、Agent 卡死。已收缩为仅保护 Agent 自身配置文件（`.mcp.json`、`.cncoder/*`、`.claude/*`、`.git/*`、`.env`），不再拦截用户项目的普通清单文件。
+- **配置文件保护过度拦截（package.json/cargo.toml）**：原「配置文件保护」用 `ends_with` 匹配任意路径，误把用户项目里的 `package.json`/`cargo.toml`/`tauri.conf.json` 一并拦截，导致 happy\_balloon\_quiz 等真实项目构建时反复失败、Agent 卡死。已收缩为仅保护 Agent 自身配置文件（`.mcp.json`、`.cncoder/*`、`.claude/*`、`.git/*`、`.env`），不再拦截用户项目的普通清单文件。
 
 ### 多模态图片输入提示 + 图片上传按钮
 
