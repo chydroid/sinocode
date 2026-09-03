@@ -2627,7 +2627,7 @@ mod tests {
     #[test]
     fn test_mcp_client_from_http_config() {
         let config = McpTransportConfig::Http {
-            url: "http://example.com/mcp".to_string(),
+            url: "http://1.1.1.1/mcp".to_string(),
             headers: HashMap::new(),
         };
 
@@ -2710,8 +2710,8 @@ mod tests {
 
     #[test]
     fn test_mcp_http_client_new() {
-        let client = McpHttpClient::new("http://example.com/mcp".to_string()).unwrap();
-        assert_eq!(client.server_url, "http://example.com/mcp");
+        let client = McpHttpClient::new("http://1.1.1.1/mcp".to_string()).unwrap();
+        assert_eq!(client.server_url, "http://1.1.1.1/mcp");
         assert!(client.session_id.is_none());
         assert_eq!(client.next_id, 1);
     }
@@ -2721,7 +2721,7 @@ mod tests {
         let mut headers = HashMap::new();
         headers.insert("Authorization".to_string(), "Bearer token".to_string());
         let client = McpHttpClient::with_headers(
-            "http://example.com/mcp".to_string(),
+            "http://1.1.1.1/mcp".to_string(),
             headers,
         )
         .unwrap();
@@ -2733,7 +2733,7 @@ mod tests {
     fn test_validate_mcp_url_rejects_internal() {
         assert!(validate_mcp_url("http://localhost:3000/mcp").is_err());
         assert!(validate_mcp_url("http://169.254.169.254/").is_err());
-        assert!(validate_mcp_url("http://example.com/mcp").is_ok());
+        assert!(validate_mcp_url("http://1.1.1.1/mcp").is_ok());
     }
 
     /// G2 回归测试：cancel_request 对不存在的 id 返回 RequestNotFound
@@ -2775,7 +2775,7 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_request_http_not_supported() {
         let config = McpTransportConfig::Http {
-            url: "http://example.com/mcp".to_string(),
+            url: "http://1.1.1.1/mcp".to_string(),
             headers: HashMap::new(),
         };
         let client = McpClient::from_transport_config(&config).unwrap();
