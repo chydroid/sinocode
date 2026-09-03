@@ -48,6 +48,8 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
   summary?: string;
   /** 压缩时被移除的原始消息快照（懒加载"查看被压缩的原始消息"用） */
   source?: Array<{ role: string; content: string }>;
+  /** 用户消息附带的多模态图像（media_type + base64 data），用于聊天 UI 缩略图展示 */
+  images?: Array<{ media_type: string; data: string }>;
 }
 
 export type AgentApi = ReturnType<typeof useAgent>;
@@ -195,6 +197,7 @@ export function useAgent() {
           type: agentEvent.event_type as AgentStreamEvent["type"],
           session_id: agentEvent.session_id,
           content: agentEvent.data?.content || agentEvent.data?.text || agentEvent.data?.message,
+          images: agentEvent.data?.images,
           tool_name: agentEvent.data?.tool_name,
           tool_args: agentEvent.data?.arguments || agentEvent.data?.tool_args,
           call_id: agentEvent.data?.call_id,

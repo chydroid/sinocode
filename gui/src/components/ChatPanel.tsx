@@ -315,6 +315,8 @@ interface MessageItemProps {
   msgFocused?: boolean;
   /// #5 编辑冲突检测：本编辑调用触及的、此前已被修改过的文件列表（重复/潜在冲突提示）
   conflictFiles?: Array<{ file: string; priorEditCount: number }>;
+  /// LLM 自洽纠正：本工具调用虽失败，但同一回复中后续又用正确参数成功调用同一工具，故不作为醒目错误展示
+  selfCorrected?: boolean;
 }
 
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
@@ -1156,7 +1158,7 @@ const AskUserCard = memo(function AskUserCard({
 });
 
 const MessageItem = memo(
-  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, onAcceptAllChanges, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [] }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, onAcceptAllChanges, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false }: MessageItemProps) => {
     const { t } = useI18n();
     // 复制指向本条消息的 `#msg-<id>` 链接（供跨消息引用与定位跳转）
     const handleCopyLink = () => {
@@ -1207,6 +1209,18 @@ const MessageItem = memo(
                 </button>
               )}
               <div className="text-sm border border-accent/30 rounded px-3 py-1.5">
+                {item.images && item.images.length > 0 && (
+                  <div className="flex flex-wrap gap-2 mb-2">
+                    {item.images.map((img, i) => (
+                      <img
+                        key={i}
+                        src={`data:${img.media_type};base64,${img.data}`}
+                        alt={`${t("chat.images_attached")} ${i + 1}`}
+                        className="max-w-[220px] max-h-[220px] rounded object-contain border border-border/40 bg-border/10"
+                      />
+                    ))}
+                  </div>
+                )}
                 <MarkdownContent content={item.content} />
               </div>
             </div>
@@ -1276,6 +1290,8 @@ const MessageItem = memo(
           ? extractFilePaths(item.tool_args)
           : [];
         const showMultiFileSummary = multiFiles.length > 1;
+        // LLM 自洽纠正：被后续同工具成功重试覆盖的失败调用，不再作为醒目错误展示
+        const treatedAsError = item.status === "error" && !selfCorrected;
         // #5 冲突提示文案与 tooltip（提前计算，避免 JSX 内联复杂表达式）
         const conflictText = conflictFiles.length === 0
           ? ""
@@ -1287,18 +1303,19 @@ const MessageItem = memo(
           .join("\n");
         return (
           <div className="flex flex-col items-start fade-in">
-            <div className={`my-1 border rounded bg-surface-active/50 transition-colors ${item.status === "error" ? "border-error/30" : isFileEditing ? "border-accent/20" : "border-border"}`}>
+            <div className={`my-1 border rounded bg-surface-active/50 transition-colors ${treatedAsError ? "border-error/30" : isFileEditing ? "border-accent/20" : "border-border"}`}>
               <div
                 className="flex items-center gap-2 px-2 py-1.5 cursor-pointer text-xs hover:bg-surface-hover/50 transition-colors rounded-t"
                 aria-expanded={isExpanded}
                 {...accessibleClick(() => onToggleExpand(toggleId))}
               >
                 {isExpanded ? <FiChevronDown className="w-3 h-3 text-text-tertiary" /> : <FiChevronRight className="w-3 h-3 text-text-tertiary" />}
-                <FiCpu className={`w-3 h-3 ${item.status === "error" ? "text-error" : item.status === "success" ? "text-success" : item.status === "interrupted" ? "text-text-tertiary" : "text-warning"}`} />
-                <span className={`font-mono ${item.status === "error" ? "text-error" : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
+                <FiCpu className={`w-3 h-3 ${item.status === "error" ? (selfCorrected ? "text-success" : "text-error") : item.status === "success" ? "text-success" : item.status === "interrupted" ? "text-text-tertiary" : "text-warning"}`} />
+                <span className={`font-mono ${item.status === "error" ? (selfCorrected ? "text-text-secondary" : "text-error") : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
                 {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
                 {item.status === "success" && <span className="text-success">{t("chat.tool.success")}</span>}
-                {item.status === "error" && <span className="text-error">{t("chat.tool.error")}</span>}
+                {item.status === "error" && !selfCorrected && <span className="text-error">{t("chat.tool.error")}</span>}
+                {item.status === "error" && selfCorrected && <span className="text-success">{t("chat.tool.retried")}</span>}
                 {item.status === "interrupted" && <span className="text-text-tertiary">{t("chat.tool.interrupted")}</span>}
                 {acceptRejectState === "accepted" && (
                   <span className="text-success flex items-center gap-0.5">
@@ -2139,6 +2156,27 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     (activeSession.streamingAssistant.content || activeSession.streamingAssistant.reasoning)
       ? renderItems.length - 1
       : -1;
+
+  // LLM 自洽纠正：若某个失败的 tool_call 之后（同一次渲染序列中）紧邻的关键重试调用同一工具并成功，
+  // 则该失败不显示为醒目错误，而显示为"已重试成功"。取"其后最近的一个同工具调用"判断，避免跨轮误覆盖。
+  const retriedToolCalls = useMemo(() => {
+    const covered = new Set<string>();
+    for (let i = 0; i < renderItems.length; i++) {
+      const it = renderItems[i];
+      if (it.type !== "tool_call" || it.status !== "error") continue;
+      const callId = it.call_id || String(i);
+      for (let j = i + 1; j < renderItems.length; j++) {
+        const jt = renderItems[j];
+        if (jt.type !== "tool_call") continue;
+        // 找到其后最近的一次同工具调用
+        if (jt.tool_name === it.tool_name) {
+          if (jt.status === "success") covered.add(callId);
+          break;
+        }
+      }
+    }
+    return covered;
+  }, [renderItems]);
 
   // 右侧圆点导航：为每一轮用户消息记录其在 renderItems 中的索引、内容与前 15 字预览。
   // 悬停显示预览，点击可精准跳转到对应的聊天位置。
@@ -4230,6 +4268,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                     }
                     onAcceptAllChanges={handleAcceptAllToolCalls}
                     reasoningPreviewLen={effectiveReasoningPreviewLen}
+                    selfCorrected={
+                      typedItem.type === "tool_call" && typedItem.status === "error"
+                        ? retriedToolCalls.has(typedItem.call_id || String(index))
+                        : false
+                    }
                     msgAnchorId={getMessageAnchorId(typedItem) ?? undefined}
                     msgFocused={!!focusedMsgAnchor && focusedMsgAnchor === getMessageAnchorId(typedItem)}
                     conflictFiles={

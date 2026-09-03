@@ -4,6 +4,36 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## \[CLI/GUI 1.0.214] - 2026-09-04
+
+### 聊天发送图片时，用户自己的气泡展示图片缩略图
+
+- **问题**：上传图片后大模型已能收到并解析图片（v1.0.213 解决多模态丢失），但用户在聊天框中自己的消息气泡里看不到所附图片，容易误以为没发出去；多图时也应有多个缩略图。
+
+- **根因**：发送时图片仅传入后端注入 agent 上下文，但回显的用户消息事件 `AgentStreamEvent::User { content }` 只携带纯文本，前端据此仅渲染文本气泡，图片数据在前端即被丢弃。
+
+- **修复**：
+
+  - 后端：`AgentStreamEvent::User` 增加 `images: Vec<(media_type, data)>`（`#[serde(default)]`，旧会话事件反序列化兼容）；`send_message` 构造用户事件时把本次图片一并带上；`build_agent_event_data` 将图片序列化为 `[{"media_type","data"},...]` 推送前端。
+
+  - 前端：`AgentStreamEvent` 与 `ChatDisplayItem` 的 user 类型增加 `images` 字段；事件→显示项转换（含流式增量路径）透传图片；用户气泡内、文本上方按 `flex-wrap` 渲染多张缩略图（`data:<media_type>;base64,<data>`）。
+
+  - 历史重开会话仍经持久化的用户事件重建显示项，缩略图同样可恢复展示。
+
+### 工具行范围参数说明强化 + 自洽纠正的工具调用失败弱化显示
+
+- **改进 1（工具说明）**：`read_file` 工具描述与 `end_line` 参数说明明确"结束行必须大于起始行（end\_line ≥ start\_line）"，且 `start_line` 与 `offset` 二选一、`offset+limit` 必须构成正读取范围，提醒大模型在调用前自检行范围，避免 `end_line(55) < start_line(70)` 这类低效失败（registry.rs）。
+
+- **改进 2（自洽纠正不显示为错误）**：若某个失败的 `tool_call` 之后，LLM 自行用正确参数重新调用同一工具并成功，则该失败调用在聊天 UI 中不再渲染为醒目的红色"失败"卡片，而弱化为中性样式并标注"已重试成功"（图标取成功色、工具名常规色、边框不再标红）；成功的重试调用照常正常展示。实现：渲染层预计算"被后续最近一次同工具成功重试覆盖"的失败调用集合，将其作为 `selfCorrected` 传入 `MessageItem` 判定（ChatPanel.tsx）。
+
+### 修复"压缩后重复总结、任务被拖长"（压缩续行在任务已完成时不再强制继续）
+
+- **问题**：任务在收尾阶段（模型已输出完整的"任务完成总结"）因上下文接近 Token 上限触发自动压缩，压缩后 `compaction_tolerance_remaining`（固定 3 次）导致**每次 Final 都被机械续行**——模型被反复拉回"再检查一遍"，重复输出多次总结并重复读取已读过的文件，浪费大量 tokens 与时间（实测某任务 03:33 本应结束，被拖到 03:36、重复总结 3 次）。
+
+- **根因**：压缩续行机制无条件对压缩后的前 3 次 Final 强制续行，未判断任务是否已实质完成。当压缩恰发生在收尾阶段（任务树此时已全部完成，模型总结本就正确）时，续行反而打断收尾、制造重复工作。
+
+- **修复**：在 run() 与 run\_single() 两条压缩续行路径上增加守护条件——**任务树已全部完成（`completed ≥ total`** **且** **`total > 0`）时跳过强制续行**，让模型正确完成的收尾总结直接结束。任务树仍有未完成项（或为空、无法判定）时保留原有续行机会，防失忆误终止的语义不变（agent.rs）。
+
 ## \[CLI/GUI 1.0.213] - 2026-09-03
 
 ### 修复聊天上传图片后大模型收不到图（多模态丢失）
@@ -18,14 +48,19 @@
 - **修复**：
 
   - `AgentLoop` 新增 `initial_images` 字段与 `set_initial_images()`；`run()`/`run_single()` 注入用户消息时，若携带图片则改用 `ChatMessage::user_multimodal` 将图片作为内容块写入上下文。
+
   - `send_message` 创建 agent 后，把本次发送的图片注入 agent（而非仅存会话历史）。
+
   - `OpenAiProvider` 新增 `openai_messages()`：序列化请求前，把含图片的用户消息改写为 OpenAI 规范的多模态数组 `[{"type":"text",...},{"type":"image_url","image_url":{"url":"data:<media_type>;base64,<data>"}}]`；其余消息（含 assistant 工具调用、tool 结果）保持 `ChatMessage` 完整序列化，不破坏工具调用链路。
+
   - 新增回归单测：验证图片序列化为 `image_url` data url、且 assistant 工具调用消息的 `tool_calls` 字段保留。
 
 ### 修复 MCP SSRF 单测的网络依赖（mcp.rs）
 
 - **问题**：`cargo test --workspace` 中 5 个 MCP 相关单测失败（`test_mcp_http_client_new`、`test_mcp_client_from_http_config`、`test_mcp_http_client_with_headers`、`test_cancel_request_http_not_supported`、`test_validate_mcp_url_rejects_internal`）。断言 `validate_mcp_url("http://example.com/mcp").is_ok()` 返回 Err。
+
 - **根因**：SSRF 校验 `is_internal_address(host, true)` 对域名 `example.com` 做**实时 DNS 解析**（executor.rs）。在离线/受控网络（如国内无法解析 `example.com`）环境下解析失败，触发"未知即拒绝"安全策略，把公网域名误判为内网，导致公网 URL 校验被拒。单测因此依赖外部 DNS，结果随网络环境漂移。
+
 - **修复**：将测试中的外部 URL 由 `http://example.com/mcp` 改为公网 IP 字面量 `http://1.1.1.1/mcp`。IP 字面量无需 DNS 即可由 `ip_is_internal` 判定为公网，测试确定性增强；同时保留对 `localhost:3000`、`169.254.169.254`（云元数据端点）等内网地址的 SSRF 拦截断言，安全语义不变。
 
 ## \[CLI/GUI 1.0.212] - 2026-09-03

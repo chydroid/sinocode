@@ -399,7 +399,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "read_file",
-                "读取文件内容。当需要查看文件内容时使用。设置 with_hashes=true 可获取每行的内容哈希，配合 hash_edit 工具实现低 token 精准编辑。",
+                "读取文件内容。当需要查看文件内容时使用。设置 with_hashes=true 可获取每行的内容哈希，配合 hash_edit 工具实现低 token 精准编辑。行范围参数规则：start_line 与 offset 二选一，二者不可混用；一旦用 start_line/end_line（或 offset/limit）指定了行范围，结束行必须大于起始行（end_line ≥ start_line），offset+limit 必须构成正的读取范围，否则调用会失败。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -412,7 +412,7 @@ impl ToolRegistry {
                     "offset": {"type": "integer", "description": "起始行号（0-based，与 start_line 二选一）"},
                     "limit": {"type": "integer", "description": "读取行数"},
                     "start_line": {"type": "integer", "description": "起始行号（1-based，与 offset 二选一）"},
-                    "end_line": {"type": "integer", "description": "结束行号（1-based，需与 start_line 搭配）"},
+                    "end_line": {"type": "integer", "description": "结束行号（1-based，必须大于等于 start_line，与 start_line 搭配使用）"},
                     "with_hashes": {"type": "boolean", "description": "是否在每行添加内容哈希注释（用于 hash_edit 工具）"}
                 },
                 "required": []

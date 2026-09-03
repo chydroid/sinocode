@@ -72,10 +72,18 @@ pub struct AgentEventData {
 /// 导致实时总结缺行且未格式化（重开会话从持久化事件重建才正常）。
 fn build_agent_event_data(session_id: &str, event: &AgentStreamEvent) -> AgentEventData {
     match event {
-        AgentStreamEvent::User { content } => AgentEventData {
+        AgentStreamEvent::User { content, images } => AgentEventData {
             session_id: session_id.to_string(),
             event_type: "user".to_string(),
-            data: serde_json::json!({ "content": content }),
+            data: serde_json::json!({
+                "content": content,
+                "images": images
+                    .iter()
+                    .map(|(media_type, data)| {
+                        serde_json::json!({ "media_type": media_type, "data": data })
+                    })
+                    .collect::<Vec<_>>(),
+            }),
         },
         AgentStreamEvent::Token(token) => AgentEventData {
             session_id: session_id.to_string(),
@@ -1765,13 +1773,28 @@ async fn send_message(
         }
         collected_events.write().await.push(evt.clone());
     }
+    let user_images: Vec<(String, String)> = images
+        .as_ref()
+        .into_iter()
+        .flat_map(|ims| ims.iter())
+        .map(|i| (i.media_type.clone(), i.data.clone()))
+        .collect();
     collected_events.write().await.push(AgentStreamEvent::User {
         content: message.clone(),
+        images: user_images.clone(),
     });
     let user_event_data = AgentEventData {
         event_type: "user".to_string(),
         session_id: session_id.clone(),
-        data: serde_json::json!({ "content": message }),
+        data: serde_json::json!({
+            "content": message,
+            "images": user_images
+                .iter()
+                .map(|(media_type, data)| {
+                    serde_json::json!({ "media_type": media_type, "data": data })
+                })
+                .collect::<Vec<_>>(),
+        }),
     };
     let _ = app_handle.emit("agent-event", &user_event_data);
 
@@ -6363,7 +6386,7 @@ async fn get_session(
             .map(|event| {
                 use cncoder_core::agent::AgentStreamEvent;
                 match event {
-                    AgentStreamEvent::User { content } => {
+                    AgentStreamEvent::User { content, .. } => {
                         serde_json::json!({ "type": "user", "content": content })
                     }
                     AgentStreamEvent::StateChanged { from, to } => {
@@ -6775,7 +6798,7 @@ async fn resume_session(
             .map(|event| {
                 use cncoder_core::agent::AgentStreamEvent;
                 match event {
-                    AgentStreamEvent::User { content } => {
+                    AgentStreamEvent::User { content, .. } => {
                         serde_json::json!({ "type": "user", "content": content })
                     }
                     AgentStreamEvent::StateChanged { from, to } => {

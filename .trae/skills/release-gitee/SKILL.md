@@ -1,6 +1,6 @@
 ---
 name: "release-gitee"
-description: "Automates CnCoder release: version bump, build GUI EXE + CLI zip, git tag, delete old Gitee releases, create new release with assets. Invoke when user says '发布'/'release'/'打包发行版'."
+description: "Automates full CnCoder release: version bump, README/CHANGELOG, build GUI EXE + CLI zip, git commit/tag, delete old Gitee releases, create new release with assets. Invoke when user says '打包上传'/'发布'/'release'/'打包发行版'."
 ---
 
 # CnCoder Gitee Release Workflow
@@ -10,7 +10,7 @@ Complete release pipeline for CnCoder project: bump version → build → commit
 ## Prerequisites
 
 - **Gitee token file**: `C:\Users\CHY\.gitee_token` (plain text, no BOM)
-- **PowerShell 5.1** on Windows; uses `curl.exe` for HTTP, `System.Net.Http` for multipart uploads
+- **PowerShell 7 (pwsh)** on Windows (project convention, not Windows PowerShell 5.1); uses `curl.exe` for simple HTTP and `System.Net.Http` for JSON POST + multipart uploads
 - **Rust toolchain**: `cargo build --release` works
 - **Node.js**: `npx tauri build` works for GUI
 

@@ -816,8 +816,13 @@ pub struct CompactionSourceMsg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AgentStreamEvent {
 
-    /// 用户消息（用于 UI 恢复）
-    User { content: String },
+    /// 用户消息（用于 UI 恢复）。`images` 携带用户附带的图片，供聊天 UI 展示缩略图。
+    User {
+        content: String,
+        /// 附加图像（media_type, base64 数据）。旧会话反序列化或缺省时为空。
+        #[serde(default)]
+        images: Vec<(String, String)>,
+    },
 
     /// 状态变更：Agent 进入新状态
     StateChanged {
@@ -4577,7 +4582,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             if tool_calls.is_empty() {
                 // R21-FIX-003: 压缩后容忍计数器——在此期间强制 continue，
                 // 豁免 stop_reminder 检查。给 LLM 3 次机会回忆起压缩前的挂起任务。
-                if self.state.compaction_tolerance_remaining > 0 {
+                // 若任务树已全部完成，说明收尾总结无需再被续行拖回，直接结束。
+                let task_fully_done = self.task_tree.total_count() > 0
+                    && self.task_tree.completed_count() >= self.task_tree.total_count();
+                if self.state.compaction_tolerance_remaining > 0 && !task_fully_done {
                     self.state.compaction_tolerance_remaining -= 1;
                     info!(
                         "压缩后容忍计数器递减至 {}，强制注入 continue 提醒",
@@ -10589,8 +10597,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // （仅在 run_single 中消费），导致 GUI 在自动压缩后，模型一返回纯文本"总结"就被当成
         // Final 直接收尾——"压缩后立即结束任务"。此处补齐：压缩后第 1~3 次 Final 回复，
         // 把"原始任务目标 + 系统进度摘要"作为继续提醒回注，强制模型回顾后继续，避免失忆误终止。
+        // 任务树已全部完成时不再强制续行：若压缩发生在任务收尾阶段，模型已输出的
+        // 正确最终总结不会再被"压缩后继续任务"机械拖回，从而避免重复总结与浪费 tokens。
+        let task_fully_done = self.task_tree.total_count() > 0
+            && self.task_tree.completed_count() >= self.task_tree.total_count();
         if classification == StepClassification::Final
             && self.state.compaction_tolerance_remaining > 0
+            && !task_fully_done
         {
             self.state.compaction_tolerance_remaining -= 1;
             info!(

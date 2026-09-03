@@ -34,7 +34,13 @@ export type AskUserDisplayItem = {
 };
 
 export type ChatDisplayItem =
-  | { type: "user"; content: string; timestamp?: string }
+  | {
+      type: "user";
+      content: string;
+      timestamp?: string;
+      /** 用户消息附带的多模态图像（media_type + base64 data），UI 展示缩略图 */
+      images?: Array<{ media_type: string; data: string }>;
+    }
   | { type: "assistant"; content: string; reasoning?: string; timestamp?: string }
   | ToolCallDisplayItem
   | AskUserDisplayItem
@@ -348,7 +354,12 @@ export function rebuildDisplayItemsFromEvents(
     switch (event.type) {
       case "user":
         flushAssistant();
-        items.push({ type: "user", content: event.content || "", timestamp: new Date().toISOString() });
+        items.push({
+          type: "user",
+          content: event.content || "",
+          images: event.images,
+          timestamp: new Date().toISOString(),
+        });
         break;
       case "token":
         if (!currentBuilder) {
@@ -697,7 +708,12 @@ export function appendEvents(
       case "user":
         flushStreaming();
         if ((event.content || "").trim().length >= 2) {
-          newItems.push({ type: "user", content: event.content || "", timestamp: new Date().toISOString() });
+          newItems.push({
+            type: "user",
+            content: event.content || "",
+            images: event.images,
+            timestamp: new Date().toISOString(),
+          });
         }
         break;
       case "token":
