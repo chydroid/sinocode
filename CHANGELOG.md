@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## \[CLI/GUI 1.0.213] - 2026-09-03
+
+### 修复聊天上传图片后大模型收不到图（多模态丢失）
+
+- **问题**：在聊天输入框粘贴/选择图片后发送，模型回复"尚未看到任何图片"（如 `The user wants me to explain a picture, but I haven't seen any image yet.`），图片完全没有进入大模型上下文。
+
+- **根因**（两条链路叠加）：
+
+  1. **agent 未接收图片**（agent.rs / lib.rs）：`send_message` 把图片正确组装成多模态 user 消息存入会话历史 `state.current_messages`，但真正驱动推理的 `agent.run(effective_message)` 只接收**纯文本字符串**，图片从未进入 agent 的 `messages` 上下文。
+  2. **OpenAI 兼容接口序列化图片格式错误**（provider.rs）：OpenAiProvider 直接 `json!(request.messages)` 序列化，而 `MessageContent::Blocks` 里图片块被序列化成 Anthropic 风格内建结构体（`{"type":"image","source":{"type":"base64",...}}`），OpenAI 兼容自定义多模态模型无法识别，图片仍被丢弃。
+
+- **修复**：
+
+  - `AgentLoop` 新增 `initial_images` 字段与 `set_initial_images()`；`run()`/`run_single()` 注入用户消息时，若携带图片则改用 `ChatMessage::user_multimodal` 将图片作为内容块写入上下文。
+  - `send_message` 创建 agent 后，把本次发送的图片注入 agent（而非仅存会话历史）。
+  - `OpenAiProvider` 新增 `openai_messages()`：序列化请求前，把含图片的用户消息改写为 OpenAI 规范的多模态数组 `[{"type":"text",...},{"type":"image_url","image_url":{"url":"data:<media_type>;base64,<data>"}}]`；其余消息（含 assistant 工具调用、tool 结果）保持 `ChatMessage` 完整序列化，不破坏工具调用链路。
+  - 新增回归单测：验证图片序列化为 `image_url` data url、且 assistant 工具调用消息的 `tool_calls` 字段保留。
+
 ## \[CLI/GUI 1.0.212] - 2026-09-03
 
 ### 修复保存文件时"格式化失败: program not found"，并让 JS/TS 自动格式化真正可用

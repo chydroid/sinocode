@@ -1843,6 +1843,20 @@ async fn send_message(
     let fresh_executor = Arc::new(state.executor.clone_shared_with_fresh_token());
     let mut agent = AgentLoop::new(agent_config, provider, fresh_executor);
 
+    // 多模态：将本次发送的图片传入 agent，使图片进入 LLM 上下文。
+    // 此前图片仅被组装进 state.current_messages，但 agent 以 effective_message(纯文本)
+    // 驱动 run()，图片从未进入 agent 上下文导致模型收不到图。
+    if let Some(imgs) = &images {
+        if !imgs.is_empty() {
+            let img_tuples: Vec<(String, String)> = imgs
+                .iter()
+                .map(|i| (i.media_type.clone(), i.data.clone()))
+                .collect();
+            agent.set_initial_images(img_tuples);
+            tracing::info!("已将 {} 张图片注入 Agent Loop", imgs.len());
+        }
+    }
+
     // 注入沙箱守卫到 Agent Loop：使 strict_mode / network_enabled / 危险命令 / 路径越界
     // 等「安全与沙箱」设置在 agent 主流程（check_sandbox_guard → guard_operation）中真正生效。
     // 未注入前 agent.rs 的 check_sandbox_guard 因 sandbox_guard=None 恒返回 Ok(())，

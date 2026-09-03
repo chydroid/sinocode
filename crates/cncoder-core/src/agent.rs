@@ -2321,6 +2321,13 @@ pub struct AgentLoop {
     /// 对话历史（维护完整的消息序列，用于发送给模型）
     messages: Vec<ChatMessage>,
 
+    /// 本轮用户消息附带的多模态图片 ((media_type, base64_data), ...)
+    ///
+    /// GUI 发送带图片的消息时，图片经 send_message 组装为多模态 user 消息后，
+    /// 还需在 run()/run_single() 注入用户消息时一并附加，否则图片进不了 agent 上下文。
+    /// 每次 run 消费后清空（一次性）。
+    initial_images: Vec<(String, String)>,
+
     /// 可用工具定义列表（用于发送给模型）
     tools: Vec<ToolDefinition>,
 
@@ -2690,6 +2697,7 @@ impl AgentLoop {
             event_tx,
             event_rx: Some(event_rx),
             messages: Vec::new(),
+            initial_images: Vec::new(),
             tools,
             last_inference_content: None,
             last_inference_tool_calls: None,
@@ -4182,7 +4190,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.inject_persistent_memory_if_set(&prompt).await;
 
         // 将用户消息添加到对话历史
-        self.messages.push(ChatMessage::user(&prompt));
+        // 若本轮携带了多模态图片，构造带图片块的 user 消息，否则使用纯文本
+        {
+            let images = std::mem::take(&mut self.initial_images);
+            if images.is_empty() {
+                self.messages.push(ChatMessage::user(&prompt));
+            } else {
+                self.messages.push(ChatMessage::user_multimodal(&prompt, images));
+            }
+        }
 
         // 追加用户消息日志
         self.log_entry(LogEntry::UserMessage {
@@ -5774,6 +5790,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.override_model = model;
     }
 
+    /// 设置本轮用户消息附带的多模态图片
+    ///
+    /// GUI 通过 send_message 带上图片时传入 (media_type, base64_data) 列表，
+    /// Agent 在 run()/run_single() 注入用户消息时附加为图片块进入上下文。
+    /// 调用时机：必须在 run()/run_single() 之前调用。
+    pub fn set_initial_images(&mut self, images: Vec<(String, String)>) {
+        if !images.is_empty() {
+            info!("Agent Loop 收到 {} 张待注入图片", images.len());
+        }
+        self.initial_images = images;
+    }
+
     /// 获取当前使用的模型名（优先 override_model，其次 provider.default_model）
     pub fn model_name(&self) -> &str {
         self.override_model
@@ -7316,7 +7344,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         // 将展开后的用户消息添加到对话历史
-        let user_msg = ChatMessage::user(expanded_message.clone());
+        // 若本轮携带了多模态图片，构造带图片块的 user 消息，否则使用纯文本
+        let user_msg = {
+            let images = std::mem::take(&mut self.initial_images);
+            if images.is_empty() {
+                ChatMessage::user(expanded_message.clone())
+            } else {
+                ChatMessage::user_multimodal(&expanded_message, images)
+            }
+        };
         let user_content = user_msg.content.as_text();
 
         // Bug High 修复：抽取 persistent_memory 注入为辅助方法，run 和 run_single 共用

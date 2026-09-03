@@ -1372,6 +1372,61 @@ pub struct OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    /// 将多模态用户消息中的图片块转换为 OpenAI 兼容的 image_url 格式
+    ///
+    /// OpenAiProvider 的 chat()/chat_stream() 直接以 serde_json::json!(request.messages)
+    /// 序列化消息，而 ChatMessage 内嵌的 MessageContent::Blocks 会把图片序列化为
+    /// Anthropic 风格的结构体（{"type":"image","source":{"type":"base64",...}}），
+    /// OpenAI 兼容接口（含自定义多模态模型）无法识别，模型收不到图片。
+    /// 此方法在序列化前把含图片的用户消息改写为 OpenAI 数组格式
+    /// [{"type":"text",...},{"type":"image_url","image_url":{"url":"data:...;base64,..."}}]。
+    ///
+    /// 仅对"包含图片块的 user 消息"做 content 改写，其余消息通过 serde_json::to_value
+    /// 完整保留 ChatMessage 自定义序列化（tool_calls / tool_call_id / reasoning_content
+    /// / content 空置 null 等规则），避免破坏工具调用链路。
+    fn openai_messages(&self, messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+        messages
+            .iter()
+            .map(|m| {
+                let has_image = m.role == "user"
+                    && matches!(&m.content, MessageContent::Blocks(b) if
+                        b.iter().any(|blk| matches!(blk, ContentBlock::Image { .. })));
+                if !has_image {
+                    return serde_json::to_value(m).unwrap_or(serde_json::Value::Null);
+                }
+                let mut v = serde_json::json!({ "role": m.role });
+                let parts: Vec<serde_json::Value> = match &m.content {
+                    MessageContent::Blocks(blocks) => blocks
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Text { text } => {
+                                Some(serde_json::json!({"type": "text", "text": text}))
+                            }
+                            ContentBlock::Image { source } => match source {
+                                ImageSource::Base64 { media_type, data } => {
+                                    Some(serde_json::json!({
+                                        "type": "image_url",
+                                        "image_url": {
+                                            "url": format!("data:{};base64,{}", media_type, data)
+                                        }
+                                    }))
+                                }
+                                ImageSource::Url { url } => Some(serde_json::json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": url }
+                                })),
+                            },
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                v["content"] = serde_json::Value::Array(parts);
+                v
+            })
+            .collect()
+    }
+
     /// 创建新的 OpenAI 提供商实例
     ///
     /// 对于 Ollama/vLLM/LM Studio 等本地提供商，api_key 可为 None，此时跳过 Authorization header。
@@ -1412,7 +1467,7 @@ impl ModelProvider for OpenAiProvider {
         // 条件性构建请求体，避免包含 null 字段
         let mut body = serde_json::json!({
             "model": request.model,
-            "messages": request.messages,
+            "messages": self.openai_messages(&request.messages),
             "stream": false,
         });
 
@@ -1468,7 +1523,7 @@ impl ModelProvider for OpenAiProvider {
         // 条件性构建请求体，避免包含 null 字段
         let mut body = serde_json::json!({
             "model": request.model,
-            "messages": request.messages,
+            "messages": self.openai_messages(&request.messages),
             "stream": true,
         });
 
@@ -5443,6 +5498,65 @@ mod tests {
     }
 
     // ----- 既有测试 -----
+
+    // ----- 多模态图片进入 OpenAI 请求（回归） -----
+    // 覆盖"图片上传后 LLM 收不到"的根因修复：OpenAiProvider 序列化请求时
+    // 必须把含图片的用户消息转换为 OpenAI image_url 格式，且不得破坏 assistant 工具调用消息。
+
+    #[test]
+    fn test_openai_messages_converts_image_user_message() {
+        let provider = OpenAiProvider::new(ProviderConfig::openai("test-key"))
+            .expect("OpenAI provider 应能创建");
+        let user_with_image =
+            ChatMessage::user_multimodal("解释一下这张图", vec![("image/png".into(), "QUJD".into())]);
+        let plain = ChatMessage::user("纯文本消息");
+        let msgs = vec![plain, user_with_image];
+
+        let values = provider.openai_messages(&msgs);
+        assert_eq!(values.len(), 2);
+        // 纯文本消息保持原样
+        assert_eq!(values[0]["role"], "user");
+        assert_eq!(values[0]["content"], "纯文本消息");
+        // 含图片消息 content 必须是数组，且含 image_url(data url)
+        let arr = values[1]["content"].as_array().expect("含图片消息 content 应为数组");
+        let img = arr
+            .iter()
+            .find(|p| p["type"] == "image_url")
+            .expect("应包含 image_url part");
+        assert_eq!(
+            img["image_url"]["url"],
+            "data:image/png;base64,QUJD",
+            "图片必须序列化为 OpenAI 的 data url 格式"
+        );
+        assert!(values[1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["type"] == "text"));
+    }
+
+    #[test]
+    fn test_openai_messages_preserves_assistant_tool_calls() {
+        let provider = OpenAiProvider::new(ProviderConfig::openai("test-key"))
+            .expect("OpenAI provider 应能创建");
+        let tc = ToolCall {
+            id: "call_1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "run_command".into(),
+                arguments: r#"{"cmd":"echo hi"}"#.into(),
+            },
+        };
+        let assistant = ChatMessage::assistant_with_tools("", vec![tc]);
+        let values = provider.openai_messages(&[assistant]);
+        assert_eq!(values.len(), 1);
+        // 工具调用 message 必须保留 tool_calls 字段（不得被最小化序列化丢弃）
+        assert_eq!(values[0]["role"], "assistant");
+        assert!(values[0]["tool_calls"].is_array(), "assistant 工具调用必须保留 tool_calls");
+        assert_eq!(values[0]["tool_calls"][0]["id"], "call_1");
+        // 空 content + tool_calls 时应输出 null（遵守 ChatMessage 自定义序列化规则）
+        assert!(values[0]["content"].is_null(), "空 content 应序列化为 null");
+    }
 
     #[test]
     fn test_provider_config_openai() {
