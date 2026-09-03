@@ -3849,7 +3849,7 @@ async fn format_file(
         "rs" => ("rustfmt".to_string(), vec!["--emit".to_string(), "stdout".to_string(), validated_str.clone()]),
         "ts" | "tsx" | "js" | "jsx" => (
             "npx".to_string(),
-            vec!["prettier".to_string(), "--parser".to_string(), ext_to_prettier_parser(&ext), validated_str.clone()],
+            vec!["--yes".to_string(), "prettier".to_string(), "--parser".to_string(), ext_to_prettier_parser(&ext), validated_str.clone()],
         ),
         "py" => ("python".to_string(), vec!["-m".to_string(), "black".to_string(), "-".to_string()]),
         "go" => ("gofmt".to_string(), vec![validated_str.clone()]),
@@ -3863,8 +3863,14 @@ async fn format_file(
     );
 
     let ext_clone = ext.clone();
+    // 解析 formatter 完整路径（Windows 下 npx → npx.cmd 等），避免 Command::new 找不到程序
+    // 而误报 program not found；formatter 未安装时优雅跳过本次格式化（文件已保存成功）
+    let resolved_formatter = match resolve_command_path(&formatter).await {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
     let result = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
-        let mut cmd = std::process::Command::new(&formatter);
+        let mut cmd = std::process::Command::new(&resolved_formatter);
         cmd.args(&args);
         #[cfg(windows)]
         {
@@ -3877,9 +3883,13 @@ async fn format_file(
             cmd.stdin(std::process::Stdio::piped());
             cmd.stdout(std::process::Stdio::piped());
             cmd.stderr(std::process::Stdio::piped());
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("启动 formatter 失败: {}", e))?;
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                // P7.3b: formatter 程序未安装（program not found）属"格式化工具不可用"，
+                // 文件已保存成功，不应按失败弹黄色警告，优雅跳过本次格式化即可
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("启动 formatter 失败: {}", e)),
+            };
             if let Some(mut stdin) = child.stdin.take() {
                 use std::io::Write;
                 // P7.3a: write_all 失败时（如 formatter 崩溃导致 broken pipe）必须显式 kill 子进程，
@@ -3902,9 +3912,13 @@ async fn format_file(
             return Ok(None);
         }
 
-        let output = cmd
-            .output()
-            .map_err(|e| format!("运行 formatter 失败: {}", e))?;
+        let output = match cmd.output() {
+            Ok(o) => o,
+            // P7.3b: formatter 程序未安装（program not found）属"格式化工具不可用"，
+            // 文件已保存成功，不应按失败弹黄色警告，优雅跳过本次格式化即可
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("运行 formatter 失败: {}", e)),
+        };
         if output.status.success() {
             let formatted = decode_terminal_output(&output.stdout).to_string();
             if formatted != content {

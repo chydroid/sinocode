@@ -4,6 +4,20 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## \[CLI/GUI 1.0.212] - 2026-09-03
+
+### 修复保存文件时"格式化失败: program not found"，并让 JS/TS 自动格式化真正可用
+
+- **问题**：编辑区开启自动格式化后，保存文件反复弹出黄色警告 `格式化失败: 运行 formatter 失败: program not found（文件已保存）`。实际文件已保存成功，但格式化被误报为失败；其中 JS/TS 属常见文件类型却始终无法格式化。
+
+- **修复**（gui/src-tauri/src/lib.rs `format_file`）：
+
+  1. 启动 formatter 前用 `resolve_command_path` 解析完整可执行路径（Windows 下 `npx` → `npx.cmd`，优先 `.cmd/.bat/.exe` 真实文件），不再 `Command::new("npx")` 直接查找而漏掉批处理；
+  2. JS/TS 的 `npx prettier` 增加 `--yes`，避免 npx 首次交互式询问"是否安装 prettier"在非交互环境卡住/失败；
+  3. 各类型（rustfmt / gofmt / python -m black / npx prettier）工具**确实未安装**时判为"格式化工具不可用"，优雅跳过本次格式化并保留 `program not found` 兜底，保存正常、不再弹黄色警告。
+
+- **验证**：`cargo check -p cncoder-gui` 通过；用解析到的 `npx.cmd --yes prettier --parser babel` 对 JS 文件端到端格式化成功（stdout 输出正确格式化结果）。
+
 ## \[CLI/GUI 1.0.208] - 2026-09-03
 
 ### 修复长耗时工具被"无正文墙钟"误杀，任务不再无故中断停止
@@ -22,14 +36,17 @@
 
 ### 端到端验证 1.0.210 的 Electron 打包指导：CnCoder 自主闭环成功
 
-- **验证方式**：将 happy_balloon_quiz 的 `web/main.js` 重置为启动即失败的损坏态（`loadFile('app.asar/index.html')` + `NODE_ENV 未设置默认 development`），用 1.0.210 的 CnCoder CLI 以 `--permission-mode full-auto` 无头运行，任务为「打包为可运行 Windows 桌面应用并实际启动验证」。
+- **验证方式**：将 happy\_balloon\_quiz 的 `web/main.js` 重置为启动即失败的损坏态（`loadFile('app.asar/index.html')` + `NODE_ENV 未设置默认 development`），用 1.0.210 的 CnCoder CLI 以 `--permission-mode full-auto` 无头运行，任务为「打包为可运行 Windows 桌面应用并实际启动验证」。
+
 - **运行结果**：40 迭代、约 11 分钟，`success=true`。模型在系统提示的「桌面/Electron 构建·打包·验证权威规则」引导下**完全自主**完成闭环，无任何人工干预：
+
   1. 列出结构 → 定位真实入口 `web/index.html`（未假设在根）；
   2. 修复 `NODE_ENV 默认 development` → 改用 `const isDev = !app.isPackaged`（杜绝打包 exe 误走开发分支）；
   3. 修复无效路径 `loadFile('app.asar/index.html')` → `loadFile(path.join(__dirname,'web/index.html'))`；
-  4. 同步修复源码与打包副本混淆（web/main.js 与 build_stage/main.js）；
+  4. 同步修复源码与打包副本混淆（web/main.js 与 build\_stage/main.js）；
   5. 修改后重新打包生成最新产物；
   6. 实际启动 `开心打气球.exe` 并检查 stderr：无 `ERR_FILE_NOT_FOUND`/`Cannot find module`/`Error while loading`，进程 PID 存活稳定，判定通过。
+
 - **结论**：CnCoder 已在指令层具备"最正确的打包指挥"能力，无需代改目标工程即可让 LLM 自主完成并自证产物可用。产物：`dist\开心打气球-win32-x64\开心打气球.exe`。
 
 ## \[CLI/GUI 1.0.210] - 2026-09-03
