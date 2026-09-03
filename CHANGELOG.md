@@ -22,6 +22,12 @@
   - `OpenAiProvider` 新增 `openai_messages()`：序列化请求前，把含图片的用户消息改写为 OpenAI 规范的多模态数组 `[{"type":"text",...},{"type":"image_url","image_url":{"url":"data:<media_type>;base64,<data>"}}]`；其余消息（含 assistant 工具调用、tool 结果）保持 `ChatMessage` 完整序列化，不破坏工具调用链路。
   - 新增回归单测：验证图片序列化为 `image_url` data url、且 assistant 工具调用消息的 `tool_calls` 字段保留。
 
+### 修复 MCP SSRF 单测的网络依赖（mcp.rs）
+
+- **问题**：`cargo test --workspace` 中 5 个 MCP 相关单测失败（`test_mcp_http_client_new`、`test_mcp_client_from_http_config`、`test_mcp_http_client_with_headers`、`test_cancel_request_http_not_supported`、`test_validate_mcp_url_rejects_internal`）。断言 `validate_mcp_url("http://example.com/mcp").is_ok()` 返回 Err。
+- **根因**：SSRF 校验 `is_internal_address(host, true)` 对域名 `example.com` 做**实时 DNS 解析**（executor.rs）。在离线/受控网络（如国内无法解析 `example.com`）环境下解析失败，触发"未知即拒绝"安全策略，把公网域名误判为内网，导致公网 URL 校验被拒。单测因此依赖外部 DNS，结果随网络环境漂移。
+- **修复**：将测试中的外部 URL 由 `http://example.com/mcp` 改为公网 IP 字面量 `http://1.1.1.1/mcp`。IP 字面量无需 DNS 即可由 `ip_is_internal` 判定为公网，测试确定性增强；同时保留对 `localhost:3000`、`169.254.169.254`（云元数据端点）等内网地址的 SSRF 拦截断言，安全语义不变。
+
 ## \[CLI/GUI 1.0.212] - 2026-09-03
 
 ### 修复保存文件时"格式化失败: program not found"，并让 JS/TS 自动格式化真正可用
