@@ -4,25 +4,35 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## \[CLI/GUI 1.0.208] - 2026-09-03
+
+### 修复长耗时工具被"无正文墙钟"误杀，任务不再无故中断停止
+
+- **问题**：会话中任务在反复执行长耗时打包命令（`npx electron-packager`，单次可阻塞 300s）时，run 级"无正文墙钟"（默认连续 600s 未输出正文即停止）把工具**同步阻塞执行的时间**也算进"无正文"窗口。模型正确地在推进任务（打包→读产物→再打包），只是期间没输出正文 Token，累积的 300s×N 工具时间凑满 600s 即被判定"卡死黑洞"硬停，`任务已自动停止：模型连续 600s 未输出实际内容（仅思考/工具调用）`，任务中途夭折、无法收尾。
+
+- **根因**（agent.rs `run` 内无正文墙钟）：`last_wall_content_instant.elapsed()` 是纯墙钟，包含 `step_execute` 内被长耗时工具阻塞的全部时间。设计本意是检测"思考+换参数工具调用"死循环，但未区分"阻塞在长任务上"与"空转/病态循环"。
+
+- **修复**：新增 `wall_tool_blocked` 累计器——对每次 `step_execute` 的同步执行耗时计时并累加，墙钟判定改为有效时间 = `elapsed - wall_tool_blocked`；当真正产出正文 Token（或模型恢复成功）时清零两者。这样：
+
+  - 合法长任务（打包/编译/安装/长测试）的阻塞时间不再计入"无正文"窗口 → 不再误杀，任务可正常完成；
+
+  - 纯思考、空转、病态工具循环的时间仍被如实统计 → 卡死黑洞兜底检测保留。
+
+## \[CLI/GUI 1.0.211] - 2026-09-03
+
+### 端到端验证 1.0.210 的 Electron 打包指导：CnCoder 自主闭环成功
+
+- **验证方式**：将 happy_balloon_quiz 的 `web/main.js` 重置为启动即失败的损坏态（`loadFile('app.asar/index.html')` + `NODE_ENV 未设置默认 development`），用 1.0.210 的 CnCoder CLI 以 `--permission-mode full-auto` 无头运行，任务为「打包为可运行 Windows 桌面应用并实际启动验证」。
+- **运行结果**：40 迭代、约 11 分钟，`success=true`。模型在系统提示的「桌面/Electron 构建·打包·验证权威规则」引导下**完全自主**完成闭环，无任何人工干预：
+  1. 列出结构 → 定位真实入口 `web/index.html`（未假设在根）；
+  2. 修复 `NODE_ENV 默认 development` → 改用 `const isDev = !app.isPackaged`（杜绝打包 exe 误走开发分支）；
+  3. 修复无效路径 `loadFile('app.asar/index.html')` → `loadFile(path.join(__dirname,'web/index.html'))`；
+  4. 同步修复源码与打包副本混淆（web/main.js 与 build_stage/main.js）；
+  5. 修改后重新打包生成最新产物；
+  6. 实际启动 `开心打气球.exe` 并检查 stderr：无 `ERR_FILE_NOT_FOUND`/`Cannot find module`/`Error while loading`，进程 PID 存活稳定，判定通过。
+- **结论**：CnCoder 已在指令层具备"最正确的打包指挥"能力，无需代改目标工程即可让 LLM 自主完成并自证产物可用。产物：`dist\开心打气球-win32-x64\开心打气球.exe`。
+
 ## \[CLI/GUI 1.0.210] - 2026-09-03
-
-### CnCoder 侧修复：正确指挥 LLM 完成 Electron 桌面应用打包任务（而非代 LLM 改目标工程）
-
-- **背景**：happy\_balloon\_quiz 打包任务中，LLM 产出的 Electron 代码有误（`loadFile` 硬编码根路径 `index.html`，而实际在 `web/` 子目录；且用"NODE\_ENV 未设置则默认 development"判断环境，导致已打包 exe 永远走开发分支加载错误路径），打包产物一启动即 `ERR_FILE_NOT_FOUND`，任务未从源头走上正确路径。
-
-- **这是 CnCoder 应在指令层解决的问题**：让 CnCoder 用最正确的规则指挥 LLM 自行正确定位并修复，而不是由未来某次会话代改目标工程。
-
-- **修复**（agent.rs 系统提示半动态段新增「桌面/Electron 应用构建·打包·验证权威规则」）：
-
-  1. 入口路径以实际布局为准：加载 HTML 前先 list/search 确认真实位置，用 `path.join(__dirname,'<实际相对路径>')`，不硬编码 `app.asar/...`、不假设在项目根；
-  2. 用 `app.isPackaged` 区分开发/生产，不依赖『NODE\_ENV 未设置则默认 development』；
-  3. 改源码后必须重新打包，验证以最新产物为准；
-  4. 验证=实际启动最新产物并检查 stderr（可用 `--enable-logging`），无 `ERR_FILE_NOT_FOUND`/`Cannot find module` 等且进程稳定才算通过；
-  5. asar 打包用 `npx asar list` 核验入口路径与 loadFile 目标一致。
-
-- 该段置于半动态缓存区，后续轮次命中前缀缓存，重复 Token 成本可控。
-
-## \[CLI/GUI 1.0.209] - 2026-09-03
 
 ### 「继续」向上回溯真实目标任务 + 工具超时失败给出具体原因与应对指引 + 聊天列表滚动抖动消除
 
@@ -40,21 +50,7 @@
 
 #### 3. 聊天列表滚动抖动消除
 
-- **修复**（gui/ChatPanel.tsx）：为 Virtuoso 增加 `increaseViewportBy={{ top: 600, bottom: 600 }}`，预渲染视口上/下方缓冲区的条目，让条目在被滚入视口前就已挂载并完成高度测量，避免虚拟化"滚到边缘才临时挂载→测量→布局跳动"导致的空白/闪烁/抖动。
-
-## \[CLI/GUI 1.0.208] - 2026-09-03
-
-### 修复长耗时工具被"无正文墙钟"误杀，任务不再无故中断停止
-
-- **问题**：会话中任务在反复执行长耗时打包命令（`npx electron-packager`，单次可阻塞 300s）时，run 级"无正文墙钟"（默认连续 600s 未输出正文即停止）把工具**同步阻塞执行的时间**也算进"无正文"窗口。模型正确地在推进任务（打包→读产物→再打包），只是期间没输出正文 Token，累积的 300s×N 工具时间凑满 600s 即被判定"卡死黑洞"硬停，`任务已自动停止：模型连续 600s 未输出实际内容（仅思考/工具调用）`，任务中途夭折、无法收尾。
-
-- **根因**（agent.rs `run` 内无正文墙钟）：`last_wall_content_instant.elapsed()` 是纯墙钟，包含 `step_execute` 内被长耗时工具阻塞的全部时间。设计本意是检测"思考+换参数工具调用"死循环，但未区分"阻塞在长任务上"与"空转/病态循环"。
-
-- **修复**：新增 `wall_tool_blocked` 累计器——对每次 `step_execute` 的同步执行耗时计时并累加，墙钟判定改为有效时间 = `elapsed - wall_tool_blocked`；当真正产出正文 Token（或模型恢复成功）时清零两者。这样：
-
-  - 合法长任务（打包/编译/安装/长测试）的阻塞时间不再计入"无正文"窗口 → 不再误杀，任务可正常完成；
-
-  - 纯思考、空转、病态工具循环的时间仍被如实统计 → 卡死黑洞兜底检测保留。
+- 调整 ChatPanel 虚拟化懒加载：为 Virtuoso 增加 `increaseViewportBy={{ top: 600, bottom: 600 }}`，预渲染视口上下 600px 内的条目，让条目在滚入视口前完成挂载与高度测量，消除"滚到边缘才临时挂载 → 测量 → 布局跳动"导致的空白/闪烁/抖动。
 
 ## \[CLI/GUI 1.0.206] - 2026-09-02
 
