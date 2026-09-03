@@ -160,6 +160,7 @@ Upload-Asset "CnCoder_CLI_1.0.XXX_x64.zip" "CnCoder_CLI_1.0.XXX_x64.zip"
 6. **UTF-8 encoding**: Always use `[System.Text.Encoding]::UTF8` explicitly in PowerShell 5.1 to avoid Chinese character corruption
 7. **Build artifacts** (zip/exe) must NOT be committed — keep them gitignored
 8. **Keep CLI zip OUT of git** — add `CnCoder_CLI_*.zip` to `.gitignore` if missing
+9. **版本号每次有修改都必须升** — 只要本次发布相对上次有源码/文档改动（含 skill 自身、README、CHANGELOG、前端、后端、配置），发布版本号就必须提升到比 `origin/master` 最近一次 tag 更高的版本，**禁止用已发布过的版本号再次发布**；bump 后通过 `Select-String` 校验所有文件版本一致
 
 ## Files & Paths
 

@@ -4541,6 +4541,94 @@ async fn open_in_explorer(
     }
 }
 
+/// 使用系统默认关联应用打开文件（Word/Excel/PPT/PDF/图片/压缩包等二进制文档）
+///
+/// 与 open_in_explorer（在资源管理器中定位文件）不同，本命令把文件交给
+/// 系统默认应用打开；若系统无关联应用则返回错误，前端据此提示用户，
+/// 避免将二进制内容读入编辑器显示为乱码。
+#[tauri::command]
+async fn open_path_external(path: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let mut cmd = std::process::Command::new("cmd");
+        // start "" "path"：交给系统默认关联应用打开；引号包裹路径避免空格/特殊字符问题
+        cmd.args(["/c", "start", "", &path])
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn().map_err(|e| {
+            format!("调用系统默认应用打开失败（可能没有关联的应用程序）: {}", e)
+        })?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("打开失败（可能没有关联的应用程序）: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("打开失败（可能没有关联的应用程序）: {}", e))?;
+        Ok(())
+    }
+}
+
+/// 按扩展名推断图片 MIME 类型（用于图片预览 data URL）
+fn image_mime_for_path(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "tif" | "tiff" => "image/tiff",
+        "svg" => "image/svg+xml",
+        _ => return None,
+    })
+}
+
+/// 读取图片文件为 data URL（资源管理器中双击图片在 GUI 内正确预览，而非二进制乱码）
+#[tauri::command]
+async fn read_image_data(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<String, String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+
+    // 图片预览上限：base64 后约膨胀 1.33 倍，避免 IPC 传输过大
+    const MAX_IMAGE_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
+    let metadata = tokio::fs::metadata(&validated)
+        .await
+        .map_err(|e| format!("读取图片元数据失败: {}", e))?;
+    if metadata.len() > MAX_IMAGE_SIZE {
+        return Err(format!(
+            "图片过大（{} MB），超过预览上限 10 MB，请使用系统默认应用打开。",
+            metadata.len() / 1024 / 1024
+        ));
+    }
+
+    let bytes = tokio::fs::read(&validated)
+        .await
+        .map_err(|e| format!("读取图片失败: {}", e))?;
+    let mime = image_mime_for_path(&validated).unwrap_or("image/png");
+    Ok(format!(
+        "data:{};base64,{}",
+        mime,
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)
+    ))
+}
+
 /// 搜索文件名
 ///
 /// 递归遍历目录树，返回文件名包含指定模式的文件路径列表。
@@ -10964,6 +11052,8 @@ pub fn run() {
             rename_file,
             copy_entry,
             open_in_explorer,
+            open_path_external,
+            read_image_data,
             search_files,
             grep_content,
             list_project_files,

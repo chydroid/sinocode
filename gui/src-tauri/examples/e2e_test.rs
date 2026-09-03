@@ -356,7 +356,7 @@ async fn main() {
     if let Some(mut rx) = event_rx {
         while let Some(event) = rx.recv().await {
             match &event {
-                AgentStreamEvent::User { content } => {
+                AgentStreamEvent::User { content, .. } => {
                     println!("[事件] User: {:?}", content);
                 }
                 AgentStreamEvent::Token(token) => {

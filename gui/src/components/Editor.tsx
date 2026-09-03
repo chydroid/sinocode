@@ -27,8 +27,8 @@ const AgentViewPanel = lazy(() => import("./AgentViewPanel"));
 const ToolBrowser = lazy(() => import("./ToolBrowser"));
 const Settings = lazy(() => import("./Settings"));
 
-// 标签页类型
-type TabType = "file" | "tool";
+// 标签页类型（"image" 为图片预览 Tab，渲染 <img> 而非编辑器/二进制文本）
+type TabType = "file" | "tool" | "image";
 
 // 打开的标签页
 interface Tab {
@@ -47,7 +47,29 @@ interface Tab {
   toolComponent?: string;
   // 工具 Tab 的图标
   toolIcon?: string;
+  // 图片预览 Tab 的 data URL（tabType === "image" 时使用）
+  imageUrl?: string;
 }
+
+// 资源管理器中双击文件时的打开策略：
+// - 图片  → GUI 内图片预览（避免二进制乱码）
+// - 二进制文档 → 调用系统默认应用打开（Word/Excel/PPT/PDF/压缩包/音视频/可执行 等）
+// - 其余文本/代码 → 在编辑器打开
+const IMAGE_EXTS = new Set([
+  "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tif", "svg",
+]);
+const SYSTEM_OPEN_EXTS = new Set([
+  // Office / 文档
+  "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "rtf",
+  // 压缩包
+  "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz",
+  // 音频
+  "mp3", "wav", "flac", "ogg", "aac", "m4a",
+  // 视频
+  "mp4", "mkv", "mov", "avi", "webm", "flv", "wmv",
+  // 可执行 / 系统
+  "exe", "msi", "dll", "iso", "apk",
+]);
 
 // 标签页右键菜单项
 interface TabContextMenuItem {
@@ -510,10 +532,44 @@ export default function EditorPanel() {
         setActiveTab(path);
         return;
       }
-      // 读取文件内容
+      const name = path.split(/[\\/]/).pop() || path;
+      const ext = path.toLowerCase().split(".").pop() || "";
+
+      // 图片：GUI 内预览（避免把二进制读入编辑器变乱码）
+      if (IMAGE_EXTS.has(ext)) {
+        try {
+          const imageUrl = await invoke<string>("read_image_data", { path });
+          setTabs((prev) => {
+            if (prev.find((t) => t.path === path)) return prev;
+            return [
+              ...prev,
+              { path, name, content: "", originalContent: "", language: "", tabType: "image" as TabType, imageUrl },
+            ];
+          });
+          setActiveTab(path);
+        } catch (err) {
+          console.error("图片预览失败:", err);
+          toast("error", `图片预览失败: ${err}`);
+        }
+        return;
+      }
+
+      // 二进制文档（Word/Excel/PPT/PDF/压缩包/音视频/可执行）：调用系统默认应用打开，
+      // 打不开时明确提示，避免在编辑器中显示为乱码。
+      if (SYSTEM_OPEN_EXTS.has(ext)) {
+        try {
+          await invoke("open_path_external", { path });
+          toast("success", "已调用系统默认应用打开该文件");
+        } catch (err) {
+          console.error("调用系统默认应用打开失败:", err);
+          toast("error", `无法用系统应用打开该文件，可能未安装关联程序: ${err}`);
+        }
+        return;
+      }
+
+      // 文本 / 代码文件：在编辑器打开
       try {
         const content = await invoke<string>("read_file", { path });
-        const name = path.split(/[\\/]/).pop() || path;
         const language = detectLanguage(name);
         const newTab: Tab = {
           path,
@@ -1723,6 +1779,20 @@ export default function EditorPanel() {
                 )}
               </div>
             </Suspense>
+          ) : currentTab.tabType === "image" ? (
+            // 图片预览 Tab：居中显示图片（而非编辑器中的二进制乱码）
+            <div className="h-full w-full flex items-center justify-center bg-surface overflow-auto p-4">
+              {currentTab.imageUrl ? (
+                <img
+                  src={currentTab.imageUrl}
+                  alt={currentTab.name}
+                  className="max-w-full max-h-full object-contain rounded shadow-lg shadow-black/20 select-none"
+                  draggable={false}
+                />
+              ) : (
+                <div className="text-text-tertiary">图片加载失败</div>
+              )}
+            </div>
           ) : previewMode && isPreviewable(currentTab.language) ? (
             <FilePreview
               language={currentTab.language}

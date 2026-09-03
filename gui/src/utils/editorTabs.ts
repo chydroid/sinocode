@@ -3,7 +3,7 @@
 export interface SortableTab {
   path: string;
   isPinned?: boolean;
-  tabType?: "file" | "tool";
+  tabType?: "file" | "tool" | "image";
 }
 
 // 排序优先级：工具 Tab（tabType="tool"）排在最前面，然后是固定文件 Tab，最后是普通文件 Tab

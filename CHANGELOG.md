@@ -4,7 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## \[CLI/GUI 1.0.214] - 2026-09-04
+## [CLI/GUI 1.0.215] - 2026-09-04
+
+### 资源管理器打开文件改进：图片正确预览、文档调用系统默认应用、打不开时提示
+
+- **问题**：资源管理器中双击文件统一走 `read_file` 读内容进编辑器，图片/PDF/Office 等二进制文件被渲染成乱码。
+- **修复**：
+  - **图片**（png/jpg/jpeg/gif/webp/bmp/ico/tiff/svg）：在 GUI 内打开图片预览 Tab 居中显示，不再显示二进制乱码（新增后端 `read_image_data` 按扩展名识别 MIME 并返回 data URL，10MB 上限）。
+  - **Office/PDF/压缩包/音视频/可执行等二进制文档**（doc/docx/xls/xlsx/ppt/pptx/pdf/zip/rar/7z/mp4/pdf 等）：调用系统默认关联应用打开（新增后端 `open_path_external`，Windows 用 `cmd /c start`、macOS `open`、Linux `xdg-open`），并在前端提示"已调用系统默认应用打开"。
+  - **打不开时明确提示**：无关联应用时 toast 报错"无法用系统应用打开该文件，可能未安装关联程序"，不再把二进制内容读入编辑器显示乱码。
+  - 文本/代码文件仍照常在编辑器打开。
+- **涉及文件**：gui/src-tauri/src/lib.rs（新增 `open_path_external`/`read_image_data` command 并注册）、gui/src/components/Editor.tsx（打开文件按扩展名分流 + 图片预览 Tab 渲染）、gui/src/utils/editorTabs.ts（`SortableTab.tabType` 支持 "image"）、gui/src-tauri/examples/e2e_test.rs（`AgentStreamEvent::User` 解构兼容新增 `images` 字段）。
+
+## [CLI/GUI 1.0.214] - 2026-09-04
 
 ### 聊天发送图片时，用户自己的气泡展示图片缩略图
 
