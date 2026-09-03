@@ -7103,13 +7103,62 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         KEYS.iter().any(|k| t == *k || t.starts_with(k))
     }
 
-    /// 若对话近几轮里助手已经产出过"任务完成/完成总结"，返回续跑复核提示。
-    fn continue_after_completion_hint(&self) -> Option<String> {
+    /// 判断一段文本是否为系统注入的提示（非用户真实指令）。
+    fn is_agent_hint(text: &str) -> bool {
+        let t = text.trim();
+        t.starts_with("（系统提示）") || t.starts_with("(系统提示)")
+    }
+
+    /// 向上回溯，找出"继续"背后真正的用户目标任务。
+    ///
+    /// 用户发"继续/继续任务/接着..."并非新指令，而是想继续完成最初的目标任务；
+    /// 叠用多条"继续"时应逐层上溯，不能把"继续"本身当成目标。
+    ///
+    /// 优先级：消息历史中最近一条【非"继续"、非系统提示】的用户消息 > 会话使命记录的
+    /// 原始目标 > 已捕获的非"继续" task_goal。
+    fn resolve_root_task_goal(&self) -> Option<String> {
+        // 1. 向上扫描消息历史：跳过连续的"继续"式用户消息与系统注入提示，
+        //    取最近一条带具体要求的用户指令作为真正目标。
+        for m in self.messages.iter().rev() {
+            if m.role == "user" {
+                let t = m.content.as_text();
+                if Self::is_agent_hint(&t) {
+                    continue;
+                }
+                if !Self::is_bare_continue_message(&t) {
+                    return Some(t.to_string());
+                }
+                // 是"继续"→ 继续往上
+            }
+        }
+        // 2. 会话使命记录的原始目标
+        if let Some(sid) = &self.session_id {
+            if let Some(mission) = crate::mission::get(sid) {
+                let obj = mission.objective.trim().to_string();
+                if !obj.is_empty() && !Self::is_bare_continue_message(&obj) {
+                    return Some(obj);
+                }
+            }
+        }
+        // 3. 已捕获的非"继续" task_goal
+        let tg = self.task_goal.trim().to_string();
+        if !tg.is_empty() && !Self::is_bare_continue_message(&tg) {
+            return Some(tg);
+        }
+        None
+    }
+
+    /// 针对"继续"指令，生成一条收尾/复核指令。
+    ///
+    /// 携带真正目标任务；若对话已出现"任务完成/总结"，明确要求【不要再执行工具】，
+    /// 只输出简洁最终总结并询问是否还需其它帮助；若不确认目标是否完成或不知道该继续
+    /// 什么，则要求直接提问用户，避免盲目反复执行。
+    fn continue_goal_directive(&self, real_goal: &str) -> Option<String> {
         let recent: Vec<String> = self
             .messages
             .iter()
             .rev()
-            .take(6)
+            .take(8)
             .filter_map(|m| Some(m.content.as_text()))
             .collect();
         let completed = recent.iter().any(|c| {
@@ -7117,17 +7166,26 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 || c.contains("任务完成总结")
                 || c.contains("<summary-start>")
                 || c.contains("## 任务完成")
-                || c.contains("全部完成")
+                || c.contains("## 任务完成总结")
+                || c.contains("任务完成")
         });
-        if !completed {
-            return None;
-        }
-        Some(
-            "（系统提示）检测到此前的根任务已给出完成总结。如果你只是收到“继续”而没有新的具体需求，\
-             请先复核根任务是否确已完成；若已完成，只输出简洁的完成总结即可，不要重复执行已完成的工作。\
-             若用户给出了新的具体要求，再按新需求执行。"
-                .to_string(),
-        )
+        let state_hint = if completed {
+            "对话中已出现针对该目标的任务完成/总结内容。"
+        } else {
+            "对话中尚未确认该目标已完成。"
+        };
+        Some(format!(
+            "（系统提示）用户回复【继续】并不是一条新的指令，而是希望继续完成最初的目标任务。请据此判断：\n\
+             === 真正的用户目标任务 ===\n{}\n===\n\n\
+             {}\n\
+             规则：\n\
+             1. 若你确认上述目标任务确已完成：请【不要】再执行任何工具调用，只输出一句简洁的最终总结，\
+             并在结尾询问用户是否还需要其他帮助。\n\
+             2. 若你认为目标尚未完成：只继续推进该目标本身，不要重新猜测、也不要重复处理已经完成且无关联的事项。\n\
+             3. 若你无法确定要继续哪项任务、或不确定目标是否真的已完成：请直接向用户提问确认，\
+             而【不要】盲目、反复地调用工具。",
+            real_goal, state_hint
+        ))
     }
 
     /// 运行 Agent 循环
@@ -7279,8 +7337,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 避免模型把历史里的"继续"当作新指令、对已完成的任务从头再做一遍工具调用
         // （曾导致 800+ 次冗余工具调用及反复失败，最终只能靠手工中断）。
         if Self::is_bare_continue_message(&expanded_message) {
-            if let Some(hint) = self.continue_after_completion_hint() {
-                self.messages.push(ChatMessage::user(hint));
+            // 向上回溯"继续"背后的真正目标任务（跳过连续的"继续"与系统提示）。
+            if let Some(real_goal) = self.resolve_root_task_goal() {
+                if let Some(hint) = self.continue_goal_directive(&real_goal) {
+                    self.messages.push(ChatMessage::user(hint));
+                }
             }
         }
 

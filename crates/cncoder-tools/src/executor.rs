@@ -886,7 +886,15 @@ impl ToolExecutor {
                 Err(_) => {
                     return Ok(ToolExecutionResult::failure(
                         tool_name,
-                        format!("工具 '{}' 执行超时（{}秒）", tool_name, timeout_secs),
+                        format!(
+                            "工具 '{}' 执行超时（{}秒），进程已终止。\
+                             \n常见原因：1) 长时间下载/编译/安装（pip install 编译 wheel、cargo build、\
+                             npm install 等）；2) 命令卡住等待交互输入或网络/端口不可用；3) 任务本身耗时长。\
+                             \n建议（按需选择，不要原样重试）：若确为长耗时任务，请改用 run_in_background=true \
+                             转后台执行，或显式增大 timeout_ms / timeout_secs；否则先排查命令是否在等待输入，\
+                             或拆分命令为更小的可重试步骤。",
+                            tool_name, timeout_secs
+                        ),
                     )
                     .with_duration(timeout_secs * 1000));
                 }
@@ -1106,7 +1114,15 @@ impl ToolExecutor {
             Err(_) => {
                 return Ok(ToolExecutionResult::failure(
                     tool_name,
-                    format!("工具 '{}' 执行超时（{}秒）", tool_name, timeout_secs),
+                    format!(
+                        "工具 '{}' 执行超时（{}秒），进程已终止。\
+                         \n常见原因：1) 长时间下载/编译/安装（pip install 编译 wheel、cargo build、\
+                         npm install 等）；2) 命令卡住等待交互输入或网络/端口不可用；3) 任务本身耗时长。\
+                         \n建议（按需选择，不要原样重试）：若确为长耗时任务，请改用 run_in_background=true \
+                         转后台执行，或显式增大 timeout_ms / timeout_secs；否则先排查命令是否在等待输入，\
+                         或拆分命令为更小的可重试步骤。",
+                        tool_name, timeout_secs
+                    ),
                 )
                 .with_duration(timeout_secs * 1000));
             }
@@ -7350,7 +7366,8 @@ async fn execute_run_command_streaming(
         return Ok(ToolExecutionResult::failure(
             "run_command",
             format!(
-                "命令超时（{:?}），已终止\n\n{}\n{}",
+                "命令超时（{:?}），已终止。若是长耗时任务（下载/编译/安装/测试），请改用 \
+                 run_in_background=true 转后台执行，或显式增大 timeout_ms / timeout_secs；不要原样重试。\n\n{}\n{}",
                 effective_timeout, stdout_truncated, stderr_truncated
             ),
         ));
@@ -7595,7 +7612,12 @@ async fn execute_code_with_sandbox(
     };
     let output = cmd_result.map_err(|e| {
         if e.kind() == std::io::ErrorKind::TimedOut {
-            format!("{} 代码执行超时", tool_name)
+            format!(
+                "{} 代码执行超时，进程已终止。可能原因：无限循环/递归无终止条件、等待 stdin 输入、\
+                 或本就需要较长时间。建议（按需选择，不要原样重试）：给循环与递归添加确定的终止条件并复验；\
+                 不在代码中等待 stdin 输入；确需长任务时可拆分为多步或加打印断点分步执行。",
+                tool_name
+            )
         } else {
             format!("执行 {} 失败: {}", tool_name, e)
         }

@@ -4156,6 +4156,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             ref={virtuosoRef}
             className="h-full"
             followOutput={(isAtBottom) => isAtBottom ? "smooth" : false}
+            // 滚动抖动：预渲染视口上/下方缓冲区的条目，让条目在被滚入视口
+            // 之前就已挂载并完成高度测量，避免虚拟化"滚到边缘才临时挂载 → 测量 → 布局
+            // 跳动"导致的空白/闪烁/抖动。
+            increaseViewportBy={{ top: 600, bottom: 600 }}
             rangeChanged={({ startIndex }) => {
               // 随滚动实时更新高亮圆点：高亮当前视口顶部最近的一轮用户消息（其 index 最接近且不超过 startIndex）。
               // 滚到底部时该值即最新一轮，与"无点击默认高亮最新一轮"一致。
