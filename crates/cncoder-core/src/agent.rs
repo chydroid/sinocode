@@ -1958,6 +1958,14 @@ pub struct AgentLoopState {
     #[serde(default)]
     pub compaction_tolerance_remaining: u8,
 
+    /// 上一次上下文压缩是否"零删减"（压缩后消息数未减少，如 LLM 摘要降级+规则压缩
+    /// 因 tool 配对失败/对话段已小于 keep_recent 而原样返回）。
+    /// 用于抑制连续空转压缩：若导航到 BuildingPrompt 时发现刚压缩过却零删减，
+    /// 说明本轮不再有可压缩空间，跳过强制重新压缩，交给下方 4 层管线做字符级裁剪，
+    /// 避免反复注入强制续行消息、反复提示"正在执行上下文压缩"而造成的空转循环。
+    #[serde(default)]
+    pub compaction_no_reduction: bool,
+
     /// 最近 N 次工具调用签名（用于循环检测）
     /// R3b-5: 使用 VecDeque 替代 Vec，使 pop_front() 为 O(1) 而非 O(n)
     #[serde(default)]
@@ -2203,6 +2211,7 @@ impl Default for AgentLoopState {
             waiting_for_user: true,
             consecutive_compactions: 0,
                 compaction_tolerance_remaining: 0,
+            compaction_no_reduction: false,
             recent_tool_signatures: VecDeque::new(),
             loop_detection_threshold: 3,
             failed_approaches: Vec::new(),
@@ -2657,6 +2666,7 @@ impl AgentLoop {
                 waiting_for_user: true,
                 consecutive_compactions: 0,
                 compaction_tolerance_remaining: 0,
+                compaction_no_reduction: false,
                 recent_tool_signatures: VecDeque::new(),
                 loop_detection_threshold: 3,
                 failed_approaches: Vec::new(),
@@ -2835,6 +2845,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             agent_mode: self.state.agent_mode,
             context_limit_retries: self.state.context_limit_retries,
             compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
+            compaction_no_reduction: self.state.compaction_no_reduction,
         }
     }
 
@@ -2901,6 +2912,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 agent_mode: saved.agent_mode,
                 context_limit_retries: saved.context_limit_retries,
                 compaction_tolerance_remaining: saved.compaction_tolerance_remaining,
+                compaction_no_reduction: saved.compaction_no_reduction,
         };
         info!(
             "已恢复 Agent Loop 状态: 迭代={}, 连续超时={}, 状态={:?}",
@@ -8381,14 +8393,26 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 修复：budget.used 在 Agent 循环中不随消息累积更新（仅在会话恢复/压缩时重建），
         // 导致 needs_compaction/should_auto_compact 基于过期数据永不触发。
         if self.context.needs_compaction_for_messages(&self.messages) {
-            let estimated = self.context.estimate_tokens_for(&self.messages);
-            let threshold = self.context.builder().compaction_threshold();
-            info!(
-                "上下文估算 {} tokens 超过压缩阈值 {}，触发压缩",
-                estimated, threshold
-            );
-            self.handle_event(AgentEvent::CompactionNeeded).await?;
-            return Ok(());
+            // FIX(防空转)：刚压缩过却零删减（compaction_no_reduction=true）时，说明压缩已
+            // 无可压缩空间（LLM 摘要降级 + 规则压缩原样返回）。此时若照常触发 Compacting，
+            // 会再次走进 step_compact → 再次零删减 → 再次注入强制续行消息并提示"正在执行
+            // 上下文压缩"，形成空转循环（实测反复出现）。此处跳过本轮强制压缩，交由下方
+            // 4 层压缩管线做字符级裁剪。标志不在此复位，而是在真正构建 Prompt 前复位，
+            // 确保本轮的 4 层管线 LLM 触发也一并被抑制。
+            if self.state.compaction_no_reduction {
+                warn!(
+                    "检测到零删减压缩标志（最近一次压缩未减少消息），跳过空转压缩，改由 4 层管线裁剪"
+                );
+            } else {
+                let estimated = self.context.estimate_tokens_for(&self.messages);
+                let threshold = self.context.builder().compaction_threshold();
+                info!(
+                    "上下文估算 {} tokens 超过压缩阈值 {}，触发压缩",
+                    estimated, threshold
+                );
+                self.handle_event(AgentEvent::CompactionNeeded).await?;
+                return Ok(());
+            }
         }
 
         // 运行 4 层压缩管线（对标 Claude Code 的 compaction pipeline）
@@ -8407,8 +8431,22 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
         // 如果第 4 层（LLM 摘要）需要触发，转入压缩状态
         if pipeline_result.llm_compacted {
-            self.handle_event(AgentEvent::CompactionNeeded).await?;
-            return Ok(());
+            // FIX(防空转)：与上方 needs_compaction_for_messages 分支协同，4 层管线触发的
+            // LLM 摘要同样不应在零删减后再触发，避免重复注入强制续行消息。
+            if self.state.compaction_no_reduction {
+                warn!(
+                    "4 层管线 LLM 摘要被零删减标志抑制，跳过空转压缩"
+                );
+            } else {
+                self.handle_event(AgentEvent::CompactionNeeded).await?;
+                return Ok(());
+            }
+        }
+        // 此处标志安全复位：无论是 needs_compaction_for_messages 还是 llm_compacted
+        // 触发的空转，本轮都已完成检查与处理。若下一轮消息未新增，标志仍会被重新
+        // 置位；若消息新增了，说明有了新的可压缩内容，清空标志让正常压缩能触发。
+        if self.state.compaction_no_reduction {
+            self.state.compaction_no_reduction = false;
         }
 
         // 成功构建 Prompt（无需压缩），重置连续压缩计数器
@@ -9075,6 +9113,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         agent_mode: self.state.agent_mode,
                     context_limit_retries: self.state.context_limit_retries,
                     compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
+                    compaction_no_reduction: self.state.compaction_no_reduction,
                         };
                         return Ok(());
                     }
@@ -9303,6 +9342,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     agent_mode: self.state.agent_mode,
                     context_limit_retries: self.state.context_limit_retries,
                     compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
+                    compaction_no_reduction: self.state.compaction_no_reduction,
                     };
                     return Err(CoreError::ModelError(err_msg));
                 }
@@ -9368,6 +9408,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 agent_mode: self.state.agent_mode,
                 context_limit_retries: self.state.context_limit_retries,
                 compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
+                compaction_no_reduction: self.state.compaction_no_reduction,
                 };
                 return Ok(());
             }
@@ -9424,6 +9465,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     agent_mode: self.state.agent_mode,
                     context_limit_retries: self.state.context_limit_retries,
                     compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
+                    compaction_no_reduction: self.state.compaction_no_reduction,
                     };
                     return Ok(());
                 }
@@ -14665,6 +14707,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         let messages_after = self.messages.len();
 
+        // FIX(零删减压缩)：记录本次压缩是否真正减少了消息数。若压缩后消息数未减少
+        // （LLM 摘要降级→规则压缩因 tool 配对失败/对话段已 ≤ keep_recent 而原样返回），
+        // 说明已无可压缩空间。置位用于抑制下方触发点反复触发空转压缩——否则每导航回
+        // BuildingPrompt 都会再次判超阈值→再次压缩→再次零删减→再次注入强制续行消息，
+        // 表现为一次会话内反复出现"正在执行上下文压缩"提示、消息不断 +1 增长的死循环。
+        self.state.compaction_no_reduction = messages_after >= messages_before;
+        if self.state.compaction_no_reduction {
+            warn!(
+                "上下文压缩零删减（消息数 {} → {}），置位防空转；将由 4 层压缩管线做字符级裁剪",
+                messages_before, messages_after
+            );
+        }
+
         // R28-FIX(压缩比观测，对标用户 20%~30% 目标)：压缩后确定保留段（任务目标 +
         // 进度摘要 + 摘要 + 最近消息）的 token 占比应维持在约 20%~30%，既不过度压缩
         // 丢失关键信息，也不保留过多失去压缩意义。此处记录日志供后续调参。
@@ -16934,6 +16989,7 @@ let compacted_summary_text = match self
             waiting_for_user: true,
             consecutive_compactions: 0,
                 compaction_tolerance_remaining: 0,
+            compaction_no_reduction: false,
             recent_tool_signatures: VecDeque::new(),
             loop_detection_threshold: 3,
             failed_approaches: Vec::new(),

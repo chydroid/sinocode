@@ -4,19 +4,44 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [CLI/GUI 1.0.215] - 2026-09-04
+## \[CLI/GUI 1.0.216] - 2026-09-04
+
+### 上下文压缩执行逻辑加固：空摘要兜底 + 零删减防空转循环
+
+- **问题**：压缩执行在特定情况下出现异常——
+
+  1. **空摘要空壳**：规则压缩对"无归入分段"的被压消息产出只有开/闭标签的空壳摘要（如 `<compaction count="N"></compaction>`），压缩后上下文信息丢失，影响任务连续性。
+  2. **零删减压缩循环**：LLM 摘要降级 + 规则压缩原样返回（tool 配对失败/对话段已 ≤ keep\_recent）时，压缩后消息数未减少，但 `needs_compaction` 仍判超阈值 → 反复触发压缩 → 反复注入强制续行消息并提示"正在执行上下文压缩"，形成空转循环。
+
+- **修复**：
+
+  - **空摘要兜底**：`generate_summary` 当结构化摘要无任何实质分段时，自动追加 `<compaction_fallback>` 确定性兜底段，逐条归总被压消息（每条 ≤400 字符），确保"已压缩历史摘要"始终携带可用实质内容，杜绝空壳摘要。
+
+  - **零删减防空转**：新增 `AgentLoopState.compaction_no_reduction` 标志；`step_compact` 压缩后若 `消息数未减少` 即置位，写入 BuildingPrompt 触发点时（`needs_compaction_for_messages` 与 4 层管线 `llm_compacted` 双入口）均将其抑制一次，改由 4 层压缩管线做字符级裁剪，并在构建 Prompt 前安全复位。避免反复注入强制续行消息、反复弹出"正在执行上下文压缩"的空转死循环。
+
+- **涉及文件**：crates/cncoder-core/src/context.rs（`generate_summary` 空摘要兜底）、crates/cncoder-core/src/agent.rs（新增 `compaction_no_reduction` 字段及防空转逻辑）、CHANGELOG.md、Cargo.toml、gui/src-tauri/tauri.conf.json、gui/package.json、README.md。
+
+- **测试**：新增 `test_generate_summary_fallback_when_sections_empty`；cncoder-core 全量 1857 单测通过。
+
+## \[CLI/GUI 1.0.215] - 2026-09-04
 
 ### 资源管理器打开文件改进：图片正确预览、文档调用系统默认应用、打不开时提示
 
 - **问题**：资源管理器中双击文件统一走 `read_file` 读内容进编辑器，图片/PDF/Office 等二进制文件被渲染成乱码。
-- **修复**：
-  - **图片**（png/jpg/jpeg/gif/webp/bmp/ico/tiff/svg）：在 GUI 内打开图片预览 Tab 居中显示，不再显示二进制乱码（新增后端 `read_image_data` 按扩展名识别 MIME 并返回 data URL，10MB 上限）。
-  - **Office/PDF/压缩包/音视频/可执行等二进制文档**（doc/docx/xls/xlsx/ppt/pptx/pdf/zip/rar/7z/mp4/pdf 等）：调用系统默认关联应用打开（新增后端 `open_path_external`，Windows 用 `cmd /c start`、macOS `open`、Linux `xdg-open`），并在前端提示"已调用系统默认应用打开"。
-  - **打不开时明确提示**：无关联应用时 toast 报错"无法用系统应用打开该文件，可能未安装关联程序"，不再把二进制内容读入编辑器显示乱码。
-  - 文本/代码文件仍照常在编辑器打开。
-- **涉及文件**：gui/src-tauri/src/lib.rs（新增 `open_path_external`/`read_image_data` command 并注册）、gui/src/components/Editor.tsx（打开文件按扩展名分流 + 图片预览 Tab 渲染）、gui/src/utils/editorTabs.ts（`SortableTab.tabType` 支持 "image"）、gui/src-tauri/examples/e2e_test.rs（`AgentStreamEvent::User` 解构兼容新增 `images` 字段）。
 
-## [CLI/GUI 1.0.214] - 2026-09-04
+- **修复**：
+
+  - **图片**（png/jpg/jpeg/gif/webp/bmp/ico/tiff/svg）：在 GUI 内打开图片预览 Tab 居中显示，不再显示二进制乱码（新增后端 `read_image_data` 按扩展名识别 MIME 并返回 data URL，10MB 上限）。
+
+  - **Office/PDF/压缩包/音视频/可执行等二进制文档**（doc/docx/xls/xlsx/ppt/pptx/pdf/zip/rar/7z/mp4/pdf 等）：调用系统默认关联应用打开（新增后端 `open_path_external`，Windows 用 `cmd /c start`、macOS `open`、Linux `xdg-open`），并在前端提示"已调用系统默认应用打开"。
+
+  - **打不开时明确提示**：无关联应用时 toast 报错"无法用系统应用打开该文件，可能未安装关联程序"，不再把二进制内容读入编辑器显示乱码。
+
+  - 文本/代码文件仍照常在编辑器打开。
+
+- **涉及文件**：gui/src-tauri/src/lib.rs（新增 `open_path_external`/`read_image_data` command 并注册）、gui/src/components/Editor.tsx（打开文件按扩展名分流 + 图片预览 Tab 渲染）、gui/src/utils/editorTabs.ts（`SortableTab.tabType` 支持 "image"）、gui/src-tauri/examples/e2e\_test.rs（`AgentStreamEvent::User` 解构兼容新增 `images` 字段）。
+
+## \[CLI/GUI 1.0.214] - 2026-09-04
 
 ### 聊天发送图片时，用户自己的气泡展示图片缩略图
 

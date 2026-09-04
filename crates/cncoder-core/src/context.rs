@@ -2364,6 +2364,36 @@ impl ContextManager {
         parts.push("</compaction>".to_string());
 
         let mut summary = parts.join("\n");
+
+        // 空摘要兜底（防上下文信息丢失）：若结构化摘要没有任何实质内容——只有
+        // `<compaction count="N">` 开标签与 `</compaction>` 闭标签，内部为空——
+        // 说明 to_compress 中没有可归入各角色段的文本（如被压缩段全是空内容/孤立
+        // 消息、或本轮压缩空转）。此时若直接产出空摘要，压缩后模型只能看到一段
+        // 空壳，丢失任务上下文（用户实测：压缩摘要为 `<compaction count="3"></compaction>`
+        // 空壳导致上下文信息丢失）。兜底为确定性归总：逐条消息截断拼接，确保
+        // "已压缩历史摘要"始终带有可用的实质内容。
+        let has_section = ["<actions>", "<decisions>", "<tool_calls>", "<user_intents>", "<context>", "<read-files>", "<modified-files>"]
+            .iter()
+            .any(|s| summary.contains(s));
+        if !has_section {
+            let mut fallback = String::from("<compaction_fallback>\n");
+            for msg in messages {
+                let role = msg.role.as_str();
+                let text = msg.content.as_text();
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                // 每条最多 400 字符，避免兜底段本身过大
+                let snippet: String = trimmed.chars().take(400).collect();
+                fallback.push_str(&format!("  <{role}>{}</{role}>\n", escape_xml(&snippet)));
+            }
+            fallback.push_str("</compaction_fallback>");
+            if fallback.trim().len() > "<compaction_fallback>\n</compaction_fallback>".len() {
+                summary = format!("{}\n{}", summary, fallback);
+            }
+        }
+
         Self::verify_compaction_quality(messages, &mut summary);
         summary
     }
@@ -5844,6 +5874,43 @@ mod tests {
         assert!(summary.contains("count=\"1\""));
         // 摘要应包含操作和决策分类（XML 格式）
         assert!(summary.contains("<actions>") || summary.contains("<decisions>") || summary.contains("<user_intents>"));
+    }
+
+    #[test]
+    fn test_generate_summary_fallback_when_sections_empty() {
+        // 防上下文丢失：当被压缩消息无法归入任一结构化分段（这里用一个无法识别角色
+        // 但带实质内容的"未知"消息模拟"空转压缩"，恰好触发空摘要兜底）时，摘要必须始终
+        // 携带可用的实质内容，而不是产物为只有开/闭标签的空壳（`<compaction count="N"></compaction>`）。
+        let budget = TokenBudget::default();
+        let ctx = ContextManager::new(budget, 150_000);
+
+        let messages = vec![
+            ChatMessage {
+                role: "unknown".to_string(),
+                content: MessageContent::text("系统进入压缩空转，但这里有必须保留的关键上下文XYZ123"),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                reasoning_content: None,
+                timestamp_secs: None,
+            },
+        ];
+
+        let summary = ctx.generate_summary(&messages);
+
+        // 空摘要兜底必须被触发：输出包含 compaction_fallback 段并保留实质内容
+        assert!(
+            summary.contains("<compaction_fallback>"),
+            "空摘要兜底应触发，实际摘要: {:?}",
+            summary
+        );
+        assert!(
+            summary.contains("关键上下文XYZ123"),
+            "摘要必须保留被压缩段的实质内容，实际摘要: {:?}",
+            summary
+        );
+        // 摘要不应是产品裸壳（仅开/闭标签）
+        assert!(summary.trim().len() > "<compaction count=\"0\"> \n</compaction>".len());
     }
 
     #[test]
