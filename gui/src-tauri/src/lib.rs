@@ -1863,7 +1863,12 @@ async fn send_message(
     // 创建 AgentLoop
     // R20-BUG-001: 使用 clone_shared_with_fresh_token 创建含全新 cancellation_token 的执行器，
     // 避免上次"取消推理"导致 token 永久 cancelled、后续推理全部立即失败。
-    let fresh_executor = Arc::new(state.executor.clone_shared_with_fresh_token());
+    let mut fresh_executor = state.executor.clone_shared_with_fresh_token();
+    // 项目根目录切换后，新会话执行器的工具工作目录必须跟随当前 project_root。
+    // 否则 executor 的 working_dir 仍是从旧项目快照克隆来的，工具相对路径解析、
+    // Repository Map、项目扫描等都会落在旧目录（如"开心打气球"），agent 无法感知新项目。
+    fresh_executor.context_mut().working_dir = project_root_str.clone();
+    let fresh_executor = Arc::new(fresh_executor);
     let mut agent = AgentLoop::new(agent_config, provider, fresh_executor);
 
     // 多模态：将本次发送的图片传入 agent，使图片进入 LLM 上下文。

@@ -16,11 +16,6 @@ import {
   FiFileText,
   FiHelpCircle,
   FiInfo,
-  FiRotateCcw,
-  FiRotateCw,
-  FiCopy,
-  FiScissors,
-  FiClipboard,
   FiGithub,
 } from "react-icons/fi";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -82,10 +77,8 @@ export default function TitleBar({
   focusMode,
 }: TitleBarProps) {
   const [appVersion, setAppVersion] = useState("");
-  const [showEditMenu, setShowEditMenu] = useState(false);
   const [showHelpMenu, setShowHelpMenu] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
-  const editMenuRef = useRef<HTMLDivElement>(null);
   const helpMenuRef = useRef<HTMLDivElement>(null);
   const aboutRef = useRef<HTMLDivElement>(null);
 
@@ -111,9 +104,6 @@ export default function TitleBar({
   // 点击外部关闭下拉菜单 + 关于弹窗
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
-      if (editMenuRef.current && !editMenuRef.current.contains(e.target as Node)) {
-        setShowEditMenu(false);
-      }
       if (helpMenuRef.current && !helpMenuRef.current.contains(e.target as Node)) {
         setShowHelpMenu(false);
       }
@@ -127,56 +117,8 @@ export default function TitleBar({
 
   // 关闭菜单
   const closeMenus = useCallback(() => {
-    setShowEditMenu(false);
     setShowHelpMenu(false);
   }, []);
-
-  // ---- 编辑菜单功能 ----
-  const handleUndo = useCallback(() => {
-    closeMenus();
-    document.execCommand("undo");
-  }, [closeMenus]);
-
-  const handleRedo = useCallback(() => {
-    closeMenus();
-    document.execCommand("redo");
-  }, [closeMenus]);
-
-  const handleCopy = useCallback(() => {
-    closeMenus();
-    const selection = document.getSelection()?.toString();
-    if (selection) {
-      navigator.clipboard.writeText(selection).catch(() => {});
-    }
-  }, [closeMenus]);
-
-  const handleCut = useCallback(() => {
-    closeMenus();
-    const selection = document.getSelection()?.toString();
-    if (selection) {
-      navigator.clipboard.writeText(selection).catch(() => {});
-      document.execCommand("delete");
-    }
-  }, [closeMenus]);
-
-  const handlePaste = useCallback(async () => {
-    closeMenus();
-    try {
-      const text = await navigator.clipboard.readText();
-      const active = document.activeElement;
-      if (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) {
-        const start = active.selectionStart ?? 0;
-        const end = active.selectionEnd ?? 0;
-        const before = active.value.substring(0, start);
-        const after = active.value.substring(end);
-        active.value = before + text + after;
-        active.selectionStart = active.selectionEnd = start + text.length;
-        active.dispatchEvent(new Event("input", { bubbles: true }));
-      } else if ((active as HTMLElement)?.isContentEditable) {
-        document.execCommand("insertText", false, text);
-      }
-    } catch { /* 剪贴板权限被拒绝 */ }
-  }, [closeMenus]);
 
   // ---- 帮助菜单功能 ----
   const handleShowChangelog = useCallback(async () => {
@@ -438,30 +380,8 @@ export default function TitleBar({
           </button>
         </div>
 
-        {/* 右侧：编辑 + 帮助菜单 + 窗口控件 */}
+        {/* 右侧：帮助菜单 + 窗口控件 */}
         <div className="flex items-center shrink-0 ml-auto">
-          {/* 编辑菜单 */}
-          <div className="relative" ref={editMenuRef}>
-            <button
-              className="flex items-center gap-1 px-3 h-9 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
-              onClick={() => { setShowEditMenu(!showEditMenu); setShowHelpMenu(false); }}
-              aria-label="编辑菜单"
-              data-no-drag="true"
-            >
-              编辑 <FiChevronDown className="w-3 h-3" />
-            </button>
-            {showEditMenu && (
-              <div className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[200px]">
-                <MenuItem icon={<FiRotateCcw className="w-3.5 h-3.5" />} label="撤销" shortcut="Ctrl+Z" onClick={handleUndo} />
-                <MenuItem icon={<FiRotateCw className="w-3.5 h-3.5" />} label="重做" shortcut="Ctrl+Shift+Z" onClick={handleRedo} />
-                <div className="h-px bg-border my-1 mx-2" />
-                <MenuItem icon={<FiCopy className="w-3.5 h-3.5" />} label="复制" shortcut="Ctrl+C" onClick={handleCopy} />
-                <MenuItem icon={<FiScissors className="w-3.5 h-3.5" />} label="剪切" shortcut="Ctrl+X" onClick={handleCut} />
-                <MenuItem icon={<FiClipboard className="w-3.5 h-3.5" />} label="粘贴" shortcut="Ctrl+V" onClick={handlePaste} />
-              </div>
-            )}
-          </div>
-
           {/* 帮助菜单 */}
           <div className="relative" ref={helpMenuRef}>
             <div
@@ -471,7 +391,7 @@ export default function TitleBar({
             >
               <button
                 className="relative flex items-center gap-1 px-3 h-9 text-xs text-text-secondary hover:bg-surface-hover hover:text-text transition-colors"
-                onClick={() => { setShowHelpMenu(!showHelpMenu); setShowEditMenu(false); }}
+                onClick={() => { setShowHelpMenu(!showHelpMenu); }}
                 aria-label="帮助菜单"
                 data-no-drag="true"
               >

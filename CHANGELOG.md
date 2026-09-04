@@ -4,9 +4,9 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## \[CLI/GUI 1.0.216] - 2026-09-04
+## \[CLI/GUI 1.0.217] - 2026-09-04
 
-### 上下文压缩执行逻辑加固：空摘要兜底 + 零删减防空转循环
+### 上下文压缩执行逻辑加固：空摘要兜底 + 零删减防空转循环；移除 GUI 编辑菜单
 
 - **问题**：压缩执行在特定情况下出现异常——
 
@@ -22,6 +22,20 @@
 - **涉及文件**：crates/cncoder-core/src/context.rs（`generate_summary` 空摘要兜底）、crates/cncoder-core/src/agent.rs（新增 `compaction_no_reduction` 字段及防空转逻辑）、CHANGELOG.md、Cargo.toml、gui/src-tauri/tauri.conf.json、gui/package.json、README.md。
 
 - **测试**：新增 `test_generate_summary_fallback_when_sections_empty`；cncoder-core 全量 1857 单测通过。
+
+### UI：移除顶栏「编辑」菜单，仅保留「帮助」菜单
+
+- **变更**：TitleBar 顶栏去掉「编辑」下拉菜单（撤销/重做/复制/剪切/粘贴），只保留「帮助」菜单与窗口控件，界面更简洁。
+
+- **涉及文件**：gui/src/components/TitleBar.tsx（删除编辑菜单 state/ref/handler、`Edit` 相关图标 import）。
+
+### 修复：切换项目根目录后，新会话 agent 仍读取旧项目内容
+
+- **问题**：在设置中把项目根目录改为新目录（如 `E:\develop\novel_reader`）后，新会话让 agent 了解项目，返回的却仍是旧项目（如"开心打气球"）的结果。原因是运行时切换 project\_root 只更新了配置/状态，而会话执行器（ToolExecutor）的工具工作目录 `working_dir` 是启动时从旧项目快照克隆的，导致工具相对路径解析、Repository Map、项目扫描等仍落在旧目录。
+
+- **修复**：创建新会话执行器时，用当前 `project_root` 覆盖 `working_dir`，使新会话的工具工作目录与设置同步。
+
+- **涉及文件**：gui/src-tauri/src/lib.rs（send-message 会话创建处同步 `fresh_executor.context_mut().working_dir`）。
 
 ## \[CLI/GUI 1.0.215] - 2026-09-04
 
