@@ -13,6 +13,9 @@ export type ToolCallDisplayItem = {
   tool_name: string;
   tool_args?: Record<string, unknown>;
   status: "running" | "success" | "error" | "interrupted";
+  /** 工具调用失败时的具体失败原因（后端 ToolCallFinished.error_message 透传）；
+   *  为空时表示无法提供原因，前端回退展示"读某文件未成功：路径"等中性文案。 */
+  errorReason?: string;
   /** 卡片进入 running 状态的时间戳（毫秒），用于前端超时兜底 */
   startedAt?: number;
 };
@@ -448,6 +451,8 @@ export function rebuildDisplayItemsFromEvents(
           items[lastToolCallIdx] = {
             ...oldItem,
             status: event.success ? "success" : "error",
+            // 失败时透传后端失败原因；成功时清空
+            errorReason: event.success ? undefined : (event.error_message || "").trim() || undefined,
           };
         }
         break;
@@ -794,6 +799,7 @@ export function appendEvents(
           newItems[idx] = {
             ...newItems[idx],
             status: event.success ? "success" : "error",
+            errorReason: event.success ? undefined : (event.error_message || "").trim() || undefined,
           } as ToolCallDisplayItem;
         } else {
           for (let i = newItems.length - 1; i >= 0; i--) {
@@ -806,6 +812,7 @@ export function appendEvents(
               newItems[i] = {
                 ...item,
                 status: event.success ? "success" : "error",
+                errorReason: event.success ? undefined : (event.error_message || "").trim() || undefined,
               };
               break;
             }

@@ -57,6 +57,7 @@ const en: TranslationDict = {
   "chat.tool.running": "Running...",
   "chat.tool.success": "Done",
   "chat.tool.error": "Failed",
+  "chat.tool.error_reason": "Failure reason: ",
   "chat.tool.retried": "Retried (succeeded)",
   "chat.tool.interrupted": "Interrupted",
   "chat.tool.input": "Input:",

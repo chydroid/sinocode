@@ -558,10 +558,20 @@ impl ToolExecutor {
         let path = Path::new(file_path);
         let working_dir = PathBuf::from(&self.context.working_dir);
 
-        // 绝对路径检查：必须在工作目录内
+        // 全权（full）模式下允许访问项目根目录以外的文件（如沙箱外的日志/资源文件），
+        // 但始终保留路径遍历与受保护敏感文件防护，绝不因全权而放开这两道安全底线。
+        let is_full_permission_mode = self
+            .context
+            .permission_mode
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_str()
+            == "full";
+
+        // 绝对路径检查：必须在工作目录内（全权模式下放宽此边界）
         // 使用 strip_verbatim_prefix 去除 Windows UNC 前缀（\\?\），
         // 解决 canonicalize 返回的 verbatim 路径与模型提供的普通绝对路径不匹配的问题
-        if path.is_absolute() {
+        if path.is_absolute() && !is_full_permission_mode {
             let normalized_working = strip_verbatim_prefix(&normalize_path(&working_dir));
             let normalized_path = strip_verbatim_prefix(&normalize_path(path));
             if !normalized_path.starts_with(&normalized_working) {
@@ -3380,7 +3390,16 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
     let path = Path::new(file_path);
     let working_dir = PathBuf::from(&context.working_dir);
 
-    // 处理绝对路径：如果在 working_dir 内，转为相对路径；否则拒绝
+    // 全权（full）模式：允许访问项目根目录以外的文件（读/改沙箱外普通文件），
+    // 但始终保留路径遍历与安全受保护文件检查，不因全权突破这两道底线。
+    let is_full = context
+        .permission_mode
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_str()
+        == "full";
+
+    // 处理绝对路径：如果在 working_dir 内，转为相对路径；否则拒绝（全权模式除外）
     // 使用 strip_verbatim_prefix 去除 Windows UNC 前缀（\\?\），
     // 解决 canonicalize 返回的 verbatim 路径与模型提供的普通绝对路径不匹配的问题
     if path.is_absolute() {
@@ -3394,6 +3413,36 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
             // 用相对路径继续后续校验
             let relative_str = relative.to_string_lossy().to_string();
             return resolve_path(&relative_str, context);
+        } else if is_full {
+            // 全权模式：放行项目根目录外的绝对路径
+            // 但绝对路径同样禁止路径遍历（..），绝不因全权放开安全底线；
+            // 也保留项目根目录内受保护文件检查。
+            if path.components().any(|c| c == std::path::Component::ParentDir) {
+                return Err(ToolError::PermissionDenied(format!(
+                    "路径遍历不允许: {}",
+                    file_path
+                )));
+            }
+            let full_path = normalize_path(path);
+            let root_normalized = strip_verbatim_prefix(&normalize_path(&working_dir));
+            let full_path_normalized = strip_verbatim_prefix(&full_path);
+            if let Ok(relative_to_root) = full_path_normalized.strip_prefix(&root_normalized) {
+                let relative_str =
+                    relative_to_root.to_string_lossy().replace('\\', "/");
+                for protected in &context.protected_files {
+                    let protected_normalized = protected.replace('\\', "/");
+                    let protected_trimmed = protected_normalized.trim_end_matches('/');
+                    if relative_str == protected_trimmed
+                        || relative_str.starts_with(&format!("{}/", protected_trimmed))
+                    {
+                        return Err(ToolError::PermissionDenied(format!(
+                            "访问受保护文件被拒绝: {}",
+                            file_path
+                        )));
+                    }
+                }
+            }
+            return Ok(full_path);
         } else {
             return Err(ToolError::PermissionDenied(format!(
                 "绝对路径不在项目根目录内: {}（项目根目录: {}）",
@@ -14162,6 +14211,43 @@ mod tests {
 
         let result = executor.execute("nonexistent", &serde_json::json!({})).await;
         assert!(result.is_err());
+    }
+
+    /// 全权（full）模式下，resolve_path 允许访问项目根目录以外的文件。
+    #[test]
+    fn test_resolve_path_full_mode_allows_outside_project() {
+        let temp = TempDir::new().unwrap();
+        let context = test_context(temp.path());
+        let outside = if cfg!(windows) {
+            r"C:\nonexistent_outside_project\x.txt"
+        } else {
+            "/nonexistent_outside_project/x.txt"
+        };
+
+        // 非 full 模式：项目外的绝对路径应被拒绝
+        let denied = resolve_path(outside, &context);
+        assert!(denied.is_err(), "非全权模式应拒绝项目外路径，实际: {:?}", denied);
+
+        // full 模式：项目外的绝对路径应被放行
+        *context.permission_mode.write().unwrap() = "full".to_string();
+        let allowed = resolve_path(outside, &context);
+        assert!(allowed.is_ok(), "全权模式应放行项目外路径，实际: {:?}", allowed);
+    }
+
+    /// 全权（full）模式仍然拒绝路径遍历（..），不因全权突破安全底线。
+    #[test]
+    fn test_resolve_path_full_mode_still_rejects_traversal() {
+        let temp = TempDir::new().unwrap();
+        let context = test_context(temp.path());
+        *context.permission_mode.write().unwrap() = "full".to_string();
+
+        let path = if cfg!(windows) {
+            r"C:\project\..\evil.txt"
+        } else {
+            "/project/../evil.txt"
+        };
+        let result = resolve_path(path, &context);
+        assert!(result.is_err(), "全权模式仍应拒绝路径遍历，实际: {:?}", result);
     }
 
     #[tokio::test]

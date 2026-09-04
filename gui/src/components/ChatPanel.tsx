@@ -1292,6 +1292,18 @@ const MessageItem = memo(
         const showMultiFileSummary = multiFiles.length > 1;
         // LLM 自洽纠正：被后续同工具成功重试覆盖的失败调用，不再作为醒目错误展示
         const treatedAsError = item.status === "error" && !selfCorrected;
+        // 工具调用失败原因：优先展示后端透传的 error_message；
+        // 无法得到具体原因时改用中性文案（读文件类工具回退为"读{真实路径}未成功"），
+        // 避免用户看到笼统的"失败"而误以为是别的问题。
+        const errorReasonText = treatedAsError && item.errorReason ? item.errorReason : "";
+        const getFallbackErrorText = () => {
+          if (!treatedAsError) return "";
+          const fp = extractFilePaths(item.tool_args)[0] || "";
+          if (item.tool_name === "read_file" || item.tool_name === "read_file_lines") {
+            return fp ? `读${fp}未成功` : "读取文件未成功";
+          }
+          return fp ? `${item.tool_name}执行未成功（${fp}）` : `${item.tool_name}执行未成功`;
+        };
         // #5 冲突提示文案与 tooltip（提前计算，避免 JSX 内联复杂表达式）
         const conflictText = conflictFiles.length === 0
           ? ""
@@ -1314,7 +1326,11 @@ const MessageItem = memo(
                 <span className={`font-mono ${item.status === "error" ? (selfCorrected ? "text-text-secondary" : "text-error") : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
                 {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
                 {item.status === "success" && <span className="text-success">{t("chat.tool.success")}</span>}
-                {item.status === "error" && !selfCorrected && <span className="text-error">{t("chat.tool.error")}</span>}
+                {item.status === "error" && !selfCorrected && (item.errorReason ? (
+                  <span className="text-error">{t("chat.tool.error")}</span>
+                ) : (
+                  <span className="text-text-secondary">{getFallbackErrorText()}</span>
+                ))}
                 {item.status === "error" && selfCorrected && <span className="text-success">{t("chat.tool.retried")}</span>}
                 {item.status === "interrupted" && <span className="text-text-tertiary">{t("chat.tool.interrupted")}</span>}
                 {acceptRejectState === "accepted" && (
@@ -1342,6 +1358,12 @@ const MessageItem = memo(
                   </span>
                 )}
               </div>
+              {treatedAsError && errorReasonText && (
+                <div className="px-3 py-1.5 text-xs border-t border-error/20 text-error/90 whitespace-pre-wrap break-words">
+                  <span className="font-medium mr-1">{t("chat.tool.error_reason")}</span>
+                  {errorReasonText}
+                </div>
+              )}
               {isExpanded && (
                 <div className="px-3 pb-2 text-xs font-mono text-text-secondary border-t border-border">
                   <div className="mt-1">

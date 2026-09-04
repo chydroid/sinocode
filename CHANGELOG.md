@@ -4,7 +4,40 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## \[CLI/GUI 1.0.217] - 2026-09-04
+## [CLI/GUI 1.0.219] - 2026-09-04
+
+### 改进：工具调用失败在聊天记录中给出原因
+
+- **需求**：失败的 `read_file` 等工具调用，之前在聊天记录里只显示笼统的「失败」，用户看不出具体原因，容易误会是别的问题；后端其实已随 `ToolCallFinished` 事件返回具体失败原因，只是前端从未展示。
+- **实现（前端）**：
+  1. 类型与透传：`AgentStreamEvent` 增加 `error_message` 字段，`useAgent` 从事件数据映射；`ChatDisplayItem.tool_call` 新增 `errorReason`，`chatTransformers` 在 `tool_call_finished` 失败时透传后端原因。
+  2. 展示：工具卡片失败时，若后端提供了原因，则在卡片头部下方常驻显示「失败原因：{具体原因}」（如"文件 '...' 是二进制文件（包含 null 字节），无法作为文本读取"、"访问受保护文件被拒绝: ..."）。
+  3. 兜底：后端未给出原因时，不再标注红色「失败」，改为中性文案——读文件类工具显示「读{真实文件路径}未成功」，其他工具显示「{工具名}执行未成功」。
+- **涉及文件**：gui/src/types/index.ts、gui/src/hooks/useAgent.ts、gui/src/utils/chatTransformers.ts、gui/src/components/ChatPanel.tsx、gui/src/i18n/locales/zh-CN.ts、gui/src/i18n/locales/en.ts。
+
+## [CLI/GUI 1.0.218] - 2026-09-04
+
+### 新增：全权（full）权限模式可访问项目沙箱以外的文件
+
+- **需求**：用户在设置中把权限模式调整到「全权」后，希望 CnCoder 能访问项目根目录以外的文件。
+- **实现**：放宽文件路径边界校验——在 `check_path_permission` 与 `resolve_path` 中，当权限模式为 `full` 时允许访问项目根目录之外的绝对路径；但**始终保留**安全底线：拒绝路径遍历（`..`），并保留项目根目录内受保护敏感文件（如 `.env`/`.git`/`.ssh`）的访问拦截。默认（`recommended`）及 strict/relaxed 行为不变。
+- **涉及文件**：crates/cncoder-tools/src/executor.rs。
+
+### 修复：沙箱网络开关（network_enabled/strict_mode）运行时即时生效
+
+- **问题（根因）**：用户在「安全与沙箱」勾选「允许沙箱环境访问网络」后，任务仍报「沙箱无外网访问权限」。两层根因：
+  1. `set_config` 的 `network_enabled`/`strict_mode` 分支只写内存/配置文件，未重建 `sandbox_guard`，生效依赖配置文件 watcher 热重载，存在滞后/不稳定。
+  2. 会话启动时注入给 agent 的是 `Arc<Mutex<SandboxGuard>>` 的**独立快照**，与 AppState 的 `sandbox_guard` 是两块不同的锁——运行中的任务永远读不到设置变更后的新值。
+- **修复**：
+  1. agent 的 `sandbox_guard` 类型从 `Arc<tokio::sync::Mutex<SandboxGuard>>` 改为 `Arc<tokio::sync::RwLock<SandboxGuard>>`，注入时直接 `state.sandbox_guard.clone()` **共享同一把锁**（不再克隆快照），使运行中的任务即时读到最新沙箱策略。
+  2. `set_config` 的 `network_enabled`/`strict_mode` 分支即时重建共享 `sandbox_guard` 并加载持久化规则，不依赖配置文件 watcher。
+- **涉及文件**：gui/src-tauri/src/lib.rs、crates/cncoder-core/src/agent.rs。
+
+### 重要说明：run_command 子进程发起的网络请求不受沙箱开关约束
+
+- 沙箱网络裁决仅在受控联网工具（`web_fetch`/`web_search`/`http_request`，走 `check_network`）生效；`run_command`（如 `flutter build`、`git clone`、`npm install`）执行时，子进程自行发起的网络请求**不经过** CnCoder 的网络开关。此类下载失败通常源于运行环境到对应域名（如 GitHub）的网络可达性问题（代理/防火墙/被墙），而非沙箱开关未开启。
+
+## [CLI/GUI 1.0.217] - 2026-09-04
 
 ### 上下文压缩执行逻辑加固：空摘要兜底 + 零删减防空转循环；移除 GUI 编辑菜单
 

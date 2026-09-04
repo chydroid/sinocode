@@ -2527,11 +2527,15 @@ pub struct AgentLoop {
     /// 检测、持久化审批规则、审计日志（含 action_tier / permission_request_id）
     /// 对 agent 自动调用的工具真正生效。
     ///
-    /// 使用 `Arc<tokio::sync::Mutex<_>>` 包装，因为 `guard_operation` 需要
+    /// 使用 `Arc<tokio::sync::RwLock<_>>` 包装，因为 `guard_operation` 需要
     /// `&mut self`，而 AgentLoop 在异步上下文中可能被多处引用。
+    /// 关键：应与 AppState.sandbox_guard 共享 **同一个 Arc**，这样 GUI 在
+    /// set_config/热重载中重建守卫后，运行中的 agent 通过同一把锁即时感知
+    /// 最新的 network_enabled / strict_mode / allowed_paths，避免"设置已改、
+    /// 正在跑的任务却仍用旧沙箱策略"的问题。
     /// 未注入时回退到 None，保持向后兼容（仅依赖 check_pre_tool_use +
     /// check_config_protection 的内置检查）。
-    sandbox_guard: Option<Arc<tokio::sync::Mutex<SandboxGuard>>>,
+    sandbox_guard: Option<Arc<tokio::sync::RwLock<SandboxGuard>>>,
 
     /// 锁定的工具快照（借鉴 jcode `locked_tools`）
     ///
@@ -3250,7 +3254,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     ///
     /// 未注入时，agent loop 仅依赖 `check_pre_tool_use` + `check_config_protection`
     /// 的内置检查，保持向后兼容。
-    pub fn set_sandbox_guard(&mut self, guard: Arc<tokio::sync::Mutex<SandboxGuard>>) {
+    pub fn set_sandbox_guard(&mut self, guard: Arc<tokio::sync::RwLock<SandboxGuard>>) {
         info!("Agent Loop 已注入沙箱守卫，工具执行路径将统一走 guard_operation");
         self.sandbox_guard = Some(guard);
     }
@@ -3286,7 +3290,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             None => return Ok(()), // 工具不涉及沙箱检查（如 grep/glob 等只读工具）
         };
 
-        let mut guard = guard.lock().await;
+        let mut guard = guard.write().await;
         match guard.guard_operation(request).await {
             Ok(()) => Ok(()),
             Err(e) => Err(format!("{}", e)),

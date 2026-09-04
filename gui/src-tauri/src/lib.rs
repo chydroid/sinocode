@@ -1889,11 +1889,11 @@ async fn send_message(
     // 等「安全与沙箱」设置在 agent 主流程（check_sandbox_guard → guard_operation）中真正生效。
     // 未注入前 agent.rs 的 check_sandbox_guard 因 sandbox_guard=None 恒返回 Ok(())，
     // 导致 network_enabled=false / strict_mode 在 agent 对话流程中形同虚设。
+    // 关键：直接共享 AppState.sandbox_guard 的同一个 Arc（而非克隆快照），
+    // 这样 set_config/热重载重建守卫后，正在运行的任务也会即时读到最新
+    // network_enabled / strict_mode，而不是一直停留在会话开始时的旧沙箱策略。
     {
-        let guard_snapshot = state.sandbox_guard.read().await.clone();
-        let guard_mutex: Arc<tokio::sync::Mutex<SandboxGuard>> =
-            Arc::new(tokio::sync::Mutex::new(guard_snapshot));
-        agent.set_sandbox_guard(guard_mutex);
+        agent.set_sandbox_guard(state.sandbox_guard.clone());
     }
 
     // 设置上下文快照存储引用，使 agent 能在运行期间保存 context_snapshot
@@ -6200,11 +6200,36 @@ async fn set_config(
             config.sandbox.network_enabled = value
                 .parse()
                 .map_err(|e| format!("无效的布尔值: {}", e))?;
+            // M14 加固：网络开关必须即时重建并共享 sandbox_guard，
+            // 使正在运行/后续的任务都能立刻读到最新值。此前仅写 config 并依赖
+            // 配置文件 watcher 重建，局部不稳定且运行中的 agent 读不到新值，
+            // 导致用户在「安全与沙箱」勾选"网络访问"后任务仍报"沙箱无外网访问权限"。
+            let root = config.general.project_root.clone().unwrap_or_default();
+            let new_sandbox_config = build_sandbox_config(
+                config.sandbox.network_enabled,
+                config.sandbox.strict_mode,
+                &root,
+            );
+            let mut guard = state.sandbox_guard.write().await;
+            *guard = SandboxGuard::new(new_sandbox_config);
+            guard.permissions_mut().load_persistent_rules(&root);
+            tracing::info!("GUI set_config：network_enabled={} 已即时重建 sandbox_guard", config.sandbox.network_enabled);
         }
         "strict_mode" => {
             config.sandbox.strict_mode = value
                 .parse()
                 .map_err(|e| format!("无效的布尔值: {}", e))?;
+            // M14 加固：严格模式开关同样即时重建共享 sandbox_guard（理由同上）。
+            let root = config.general.project_root.clone().unwrap_or_default();
+            let new_sandbox_config = build_sandbox_config(
+                config.sandbox.network_enabled,
+                config.sandbox.strict_mode,
+                &root,
+            );
+            let mut guard = state.sandbox_guard.write().await;
+            *guard = SandboxGuard::new(new_sandbox_config);
+            guard.permissions_mut().load_persistent_rules(&root);
+            tracing::info!("GUI set_config：strict_mode={} 已即时重建 sandbox_guard", config.sandbox.strict_mode);
         }
         "server_host" => {
             config.server.host = value;

@@ -203,6 +203,7 @@ export function useAgent() {
           call_id: agentEvent.data?.call_id,
           success: agentEvent.data?.success,
           duration_ms: agentEvent.data?.duration_ms,
+          error_message: agentEvent.data?.error_message,
           stream_type: agentEvent.data?.stream_type,
           line: agentEvent.data?.line,
           messages_before: agentEvent.data?.messages_before,

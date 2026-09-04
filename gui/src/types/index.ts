@@ -226,6 +226,8 @@ export interface AgentStreamEvent {
   call_id?: string;
   success?: boolean;
   duration_ms?: number;
+  /** 工具调用失败时后端返回的具体失败原因（来自 ToolCallFinished.error_message） */
+  error_message?: string;
   approved?: boolean;
   reason?: string;
   stream_type?: string;
