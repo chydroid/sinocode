@@ -229,6 +229,8 @@ export interface AgentStreamEvent {
   duration_ms?: number;
   /** 工具调用失败时后端返回的具体失败原因（来自 ToolCallFinished.error_message） */
   error_message?: string;
+  /** 是否为可恢复错误（后端按 ToolErrorClass.is_recoverable 分类），前端据此决定中性或红色展示 */
+  recoverable?: boolean;
   approved?: boolean;
   reason?: string;
   stream_type?: string;

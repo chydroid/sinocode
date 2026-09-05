@@ -24,7 +24,7 @@ mod fs_watch;
 pub use update::*;
 
 // 核心引擎导入
-use cncoder_core::agent::{AgentLoop, AgentStreamEvent, ApprovalDecision, AgentOutput};
+use cncoder_core::agent::{AgentLoop, AgentStreamEvent, ApprovalDecision, AgentOutput, ToolErrorClass};
 use cncoder_core::agent_mode::{AgentMode, ModeStateMachine, ModeTransition};
 use cncoder_core::checkpoint::CheckpointManager;
 use cncoder_core::config::{CnCoderConfig, ProviderEntry};
@@ -126,15 +126,23 @@ fn build_agent_event_data(session_id: &str, event: &AgentStreamEvent) -> AgentEv
                 "arguments": arguments,
             }),
         },
-        AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, .. } => AgentEventData {
-            session_id: session_id.to_string(),
-            event_type: "tool_call_finished".to_string(),
-            data: serde_json::json!({
-                "call_id": call_id,
-                "tool_name": tool_name,
-                "success": success,
-                "duration_ms": duration_ms,
-            }),
+        AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, error_message, .. } => {
+            let recoverable = !success
+                && error_message
+                    .as_deref()
+                    .map(ToolErrorClass::from_error_message)
+                    .map_or(false, |c| c.is_recoverable());
+            AgentEventData {
+                session_id: session_id.to_string(),
+                event_type: "tool_call_finished".to_string(),
+                data: serde_json::json!({
+                    "call_id": call_id,
+                    "tool_name": tool_name,
+                    "success": success,
+                    "duration_ms": duration_ms,
+                    "recoverable": recoverable,
+                }),
+            }
         },
         AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => AgentEventData {
             session_id: session_id.to_string(),
@@ -6551,7 +6559,9 @@ async fn get_session(
                         serde_json::json!({ "type": "tool_call_started", "call_id": call_id, "tool_name": tool_name, "arguments": arguments, "tool_args": arguments })
                     }
                     AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, error_message } => {
-                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms, "error_message": error_message })
+                        let recoverable = !success
+                            && error_message.as_deref().map(ToolErrorClass::from_error_message).map_or(false, |c| c.is_recoverable());
+                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms, "error_message": error_message, "recoverable": recoverable })
                     }
                     AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
                         serde_json::json!({ "type": "tool_executed", "tool_name": tool_name, "result": result, "is_error": is_error })
@@ -6966,7 +6976,9 @@ async fn resume_session(
                         serde_json::json!({ "type": "tool_call_started", "call_id": call_id, "tool_name": tool_name, "arguments": arguments, "tool_args": arguments })
                     }
                     AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, error_message } => {
-                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms, "error_message": error_message })
+                        let recoverable = !success
+                            && error_message.as_deref().map(ToolErrorClass::from_error_message).map_or(false, |c| c.is_recoverable());
+                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms, "error_message": error_message, "recoverable": recoverable })
                     }
                     AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
                         serde_json::json!({ "type": "tool_executed", "tool_name": tool_name, "result": result, "is_error": is_error })

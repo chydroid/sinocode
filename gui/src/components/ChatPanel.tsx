@@ -1292,10 +1292,13 @@ const MessageItem = memo(
         const showMultiFileSummary = multiFiles.length > 1;
         // LLM 自洽纠正：被后续同工具成功重试覆盖的失败调用，不再作为醒目错误展示
         const treatedAsError = item.status === "error" && !selfCorrected;
-        // 工具调用失败原因：优先展示后端透传的 error_message；
-        // 无法得到具体原因时改用中性文案（读文件类工具回退为"读{真实路径}未成功"），
-        // 避免用户看到笼统的"失败"而误以为是别的问题。
-        const errorReasonText = treatedAsError && item.errorReason ? item.errorReason : "";
+        // 可恢复错误（参数无效/文件不存在/工具不存在/瞬时，模型可自我纠正）以中性样式展示并打印具体原因，
+        // 避免醒目红色打断；致命错误（持久/未知/网络/超时等）仍保留红色警示。
+        const softRecoverable = treatedAsError && item.recoverable === true;
+        const hardError = treatedAsError && !softRecoverable;
+        // 工具调用失败原因：始终优先打印后端透传的具体 error_message；
+        // 无法得到具体原因时改用中性文案（读文件类工具回退为"读{真实路径}未成功"）。
+        const errorReasonText = hardError || softRecoverable ? (item.errorReason || "") : "";
         const getFallbackErrorText = () => {
           if (!treatedAsError) return "";
           const fp = extractFilePaths(item.tool_args)[0] || "";
@@ -1315,19 +1318,19 @@ const MessageItem = memo(
           .join("\n");
         return (
           <div className="flex flex-col items-start fade-in">
-            <div className={`my-1 border rounded bg-surface-active/50 transition-colors ${treatedAsError ? "border-error/30" : isFileEditing ? "border-accent/20" : "border-border"}`}>
+            <div className={`my-1 border rounded bg-surface-active/50 transition-colors ${hardError ? "border-error/30" : isFileEditing ? "border-accent/20" : "border-border"}`}>
               <div
                 className="flex items-center gap-2 px-2 py-1.5 cursor-pointer text-xs hover:bg-surface-hover/50 transition-colors rounded-t"
                 aria-expanded={isExpanded}
                 {...accessibleClick(() => onToggleExpand(toggleId))}
               >
                 {isExpanded ? <FiChevronDown className="w-3 h-3 text-text-tertiary" /> : <FiChevronRight className="w-3 h-3 text-text-tertiary" />}
-                <FiCpu className={`w-3 h-3 ${item.status === "error" ? (selfCorrected ? "text-success" : "text-error") : item.status === "success" ? "text-success" : item.status === "interrupted" ? "text-text-tertiary" : "text-warning"}`} />
-                <span className={`font-mono ${item.status === "error" ? (selfCorrected ? "text-text-secondary" : "text-error") : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
+                <FiCpu className={`w-3 h-3 ${item.status === "error" ? (selfCorrected ? "text-success" : softRecoverable ? "text-text-tertiary" : "text-error") : item.status === "success" ? "text-success" : item.status === "interrupted" ? "text-text-tertiary" : "text-warning"}`} />
+                <span className={`font-mono ${item.status === "error" ? (selfCorrected || softRecoverable ? "text-text-secondary" : "text-error") : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
                 {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
                 {item.status === "success" && <span className="text-success">{t("chat.tool.success")}</span>}
                 {item.status === "error" && !selfCorrected && (item.errorReason ? (
-                  <span className="text-error">{t("chat.tool.error")}</span>
+                  <span className={softRecoverable ? "text-text-secondary" : "text-error"}>{t("chat.tool.error")}</span>
                 ) : (
                   <span className="text-text-secondary">{getFallbackErrorText()}</span>
                 ))}
@@ -1358,12 +1361,12 @@ const MessageItem = memo(
                   </span>
                 )}
               </div>
-              {treatedAsError && errorReasonText && (
-                <div className="px-3 py-1.5 text-xs border-t border-error/20 text-error/90 whitespace-pre-wrap break-words">
+              {hardError || softRecoverable ? (errorReasonText && (
+                <div className={`px-3 py-1.5 text-xs border-t whitespace-pre-wrap break-words ${softRecoverable ? "border-border text-text-secondary" : "border-error/20 text-error/90"}`}>
                   <span className="font-medium mr-1">{t("chat.tool.error_reason")}</span>
                   {errorReasonText}
                 </div>
-              )}
+              )) : null}
               {isExpanded && (
                 <div className="px-3 pb-2 text-xs font-mono text-text-secondary border-t border-border">
                   <div className="mt-1">

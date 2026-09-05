@@ -16,6 +16,9 @@ export type ToolCallDisplayItem = {
   /** 工具调用失败时的具体失败原因（后端 ToolCallFinished.error_message 透传）；
    *  为空时表示无法提供原因，前端回退展示"读某文件未成功：路径"等中性文案。 */
   errorReason?: string;
+  /** 是否为可恢复错误（后端按 ToolErrorClass.is_recoverable 分类：参数无效/文件不存在/工具不存在/瞬时）。
+   *  可恢复错误可由模型自我纠正，前端以中性样式展示并打印原因；false/未定义表示致命错误，保留红色警示。 */
+  recoverable?: boolean;
   /** 卡片进入 running 状态的时间戳（毫秒），用于前端超时兜底 */
   startedAt?: number;
 };
@@ -453,6 +456,7 @@ export function rebuildDisplayItemsFromEvents(
             status: event.success ? "success" : "error",
             // 失败时透传后端失败原因；成功时清空
             errorReason: event.success ? undefined : (event.error_message || "").trim() || undefined,
+            recoverable: event.success ? undefined : (event.recoverable === true),
           };
         }
         break;
@@ -800,6 +804,7 @@ export function appendEvents(
             ...newItems[idx],
             status: event.success ? "success" : "error",
             errorReason: event.success ? undefined : (event.error_message || "").trim() || undefined,
+            recoverable: event.success ? undefined : (event.recoverable === true),
           } as ToolCallDisplayItem;
         } else {
           for (let i = newItems.length - 1; i >= 0; i--) {

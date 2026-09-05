@@ -518,9 +518,10 @@ impl ToolErrorClass {
             return Self::InvalidArguments;
         }
 
-        // 文件不存在
+        // 文件不存在（含 Windows 中文系统报错"系统找不到指定的路径/文件"，os error 3/2）
         if lower.contains("not found") || lower.contains("不存在")
-            || lower.contains("no such file") || lower.contains("文件不存在") {
+            || lower.contains("no such file") || lower.contains("文件不存在")
+            || lower.contains("找不到") {
             return Self::FileNotFound;
         }
 

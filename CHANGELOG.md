@@ -4,6 +4,20 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.222] - 2026-09-05
+
+### 可恢复工具错误中性化展示
+
+- **可恢复错误不再标红**：模型臆测路径等「参数无效 / 文件不存在 / 工具不存在 / 瞬时」型错误（模型可自我纠正）在聊天工具卡片中改为中性样式展示（中性边框/图标/文字），并在卡片内打印具体的 `失败原因：{具体原因}`，不再红成一团打断阅读；持久/未知/网络/超时等致命错误仍保留红色警示（ChatPanel.tsx）。
+- **后端补全文件不存在识别**：`ToolErrorClass::from_error_message` 的 FileNotFound 分支新增 `找不到` 匹配，覆盖 Windows 中文系统报错「系统找不到指定的路径/文件」（os error 3/2），使此类错误正确归类为可恢复（agent.rs）。
+- **recoverable 标志下传前端**：GUI 三个工具结果事件转换点按 `is_recoverable()` 计算 `recoverable` 字段并随 `tool_call_finished` 事件下发，前端据此区分可恢复/致命错误（lib.rs / chatTransformers.ts / types/index.ts）。
+- **涉及文件**：
+  - crates/cncoder-core/src/agent.rs
+  - gui/src-tauri/src/lib.rs
+  - gui/src/utils/chatTransformers.ts
+  - gui/src/types/index.ts
+  - gui/src/components/ChatPanel.tsx
+
 ## [CLI/GUI 1.0.221] - 2026-09-05
 
 ### 工具系统质保强化
