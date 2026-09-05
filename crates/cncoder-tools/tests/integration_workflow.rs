@@ -302,7 +302,12 @@ async fn integration_error_recovery_workflow() {
         Ok(res) => assert!(!res.success),
         Err(e) => {
             let msg = format!("{}", e);
-            assert!(msg.contains("读取文件") || msg.contains("找不到"));
+            // edit_file 对不存在文件返回"文件 '...' 不存在"的友好指引（与 read_file 一致）
+            assert!(
+                msg.contains("不存在") || msg.contains("读取文件") || msg.contains("找不到"),
+                "edit 不存在文件应有明确失败指引，实际: {}",
+                msg
+            );
         }
     }
 

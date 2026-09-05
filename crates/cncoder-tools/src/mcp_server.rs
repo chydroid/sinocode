@@ -62,6 +62,7 @@ impl Default for McpServerRunConfig {
                 timeout_ms: 30_000,
                 max_file_read_size: 10 * 1024 * 1024,
                 command_timeout_secs: 120,
+                command_idle_timeout_secs: Arc::new(RwLock::new(180)),
                 os_sandbox_config: None,
                 checkpoint_callback: Arc::new(RwLock::new(None)),
                 edit_transaction_callback: None,

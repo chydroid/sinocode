@@ -1563,6 +1563,11 @@ pub struct AgentLoopConfig {
     #[serde(default = "default_no_content_wall_clock_timeout_secs")]
     pub no_content_wall_clock_timeout_secs: u64,
 
+    /// 命令"空闲超时"（秒）：仅当连续 N 秒无任何输出且进程仍存活时才判定为
+    /// "卡死/静默"，此时 run_command 自动转入后台执行（不硬杀）。默认 180，合法区间 60..=900。
+    #[serde(default = "default_command_idle_timeout_secs")]
+    pub command_idle_timeout_secs: u64,
+
     /// 任务完成前自动触发代码审查（子 Agent 编排，借鉴 pi 的 ModeAgent/PlanCheck）。
     /// 开启后，任务产生最终答复前会自动运行 repo_map + review 子代理校验并把小结回写。
     /// 默认关闭（避免额外模型成本）；开启需配置 SubagentManager。
@@ -1624,6 +1629,11 @@ fn default_stream_idle_timeout_secs() -> u64 {
     30
 }
 
+/// `command_idle_timeout_secs` 的默认值函数（供 serde 属性使用）
+fn default_command_idle_timeout_secs() -> u64 {
+    180
+}
+
 /// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）
 fn default_agent_timeout_secs() -> u64 {
     1800
@@ -1681,6 +1691,7 @@ impl Default for AgentLoopConfig {
                 default_max_consecutive_no_content_iterations(),
             no_content_wall_clock_timeout_secs:
                 default_no_content_wall_clock_timeout_secs(),
+            command_idle_timeout_secs: default_command_idle_timeout_secs(),
             auto_review: false,
             auto_codegraph_index: default_auto_codegraph_index(),
             auto_codegraph_index_timeout_secs: default_auto_codegraph_index_timeout_secs(),
@@ -1806,6 +1817,16 @@ impl AgentLoopConfig {
                 "AgentLoopConfig.no_content_wall_clock_timeout_secs 过大（{}s），最大允许 3600s（1小时）",
                 self.no_content_wall_clock_timeout_secs
             )));
+        }
+        // command_idle_timeout_secs 校验：必须落在 60..=900，否则警告。
+        // 运行期 getter（command_idle_timeout()）与 GUI set_config 已做实时钳制，
+        // 此处仅日志告警，不在此 &self 校验中就地写入。
+        if !(60..=900).contains(&self.command_idle_timeout_secs) {
+            let clamped = self.command_idle_timeout_secs.clamp(60, 900);
+            warn!(
+                "AgentLoopConfig.command_idle_timeout_secs={} 越界，运行期会钳制到 {}（合法区间 60..=900）",
+                self.command_idle_timeout_secs, clamped
+            );
         }
 
         Ok(())
@@ -2508,6 +2529,13 @@ pub struct AgentLoop {
     /// 未设置时（None），跳过注册，保持向后兼容。
     session_id: Option<String>,
 
+    /// 已挂接后台看护的命令后台进程 ID 集合（防同一 id 重复 spawn 看护任务）。
+    ///
+    /// 每次 `maybe_spawn_background_watch` 为某个 `background_id` 启动看护任务时
+    /// 将 id 记入；看护任务自行结束（进程完成 / 被兜底杀掉 / executor 已释放）无需
+    /// 显式移除，此集合仅用于避免同一 id 在同一 agent 运行期内被重复 watch。
+    watched_backgrounds: std::collections::HashSet<u64>,
+
     /// Goal Gate 的 LLM Judge 评估器（可选）
     ///
     /// 当 `AgentLoopConfig.goal_judge_model` 配置时创建。在 `goal_gate_check`
@@ -2753,6 +2781,7 @@ impl AgentLoop {
             memory_checkpoint: None,
             cancellation_token,
             session_id: None,
+            watched_backgrounds: std::collections::HashSet::new(),
             goal_evaluator,
             mcp_watchdog_handles: Vec::new(),
             sandbox_guard: None,
@@ -4777,6 +4806,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 let result = self.executor.execute(tool_name, &args).await;
                 match result {
                     Ok(exec_result) => {
+                        // 若工具返回后台 ID（空闲超时自动转后台），挂接后台看护轮询
+                        self.maybe_spawn_background_watch(&exec_result);
                         // todo_write 是任务列表的权威来源：成功后同步任务进度条，
                         // 确保模型调用 todo_write 后进度实时更新（不依赖后续 [task-step] 标记）
                         if tool_name == "todo_write" && exec_result.success {
@@ -12636,6 +12667,116 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         action_keywords.iter().any(|k| request_lower.contains(k))
     }
 
+    /// 若工具执行结果携带后台 ID，挂接后台看护轮询任务。
+    ///
+    /// 被"空闲超时自动转后台"（A2/A1，见 executor.rs）的 `run_command` 返回
+    /// `background_id=Some(id)`。这里为其 spawn 一个独立 tokio 看护任务：
+    /// 每 120s 轮询后台进程输出，有进展重置计数继续等；连续 5 次（5×120s）无任何
+    /// 进展则 kill 进程树并向 GUI（event_tx + event_bus）发布可见错误，避免真卡死
+    /// 无限等待。同一 id 只在同一 agent 运行期内 watch 一次。
+    fn maybe_spawn_background_watch(&mut self, exec_result: &cncoder_tools::types::ToolExecutionResult) {
+        let Some(bg_id) = exec_result.background_id else {
+            return;
+        };
+        if !self.watched_backgrounds.insert(bg_id) {
+            // 已在看护中，跳过避免重复 spawn
+            return;
+        }
+        let executor = self.executor.clone();
+        let event_tx = self.event_tx.clone();
+        let session_id = self.session_id.clone();
+        let command = exec_result
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .lines()
+            .find(|l| l.starts_with("命令:"))
+            .map(|l| l.trim_start_matches("命令:").trim().to_string())
+            .unwrap_or_else(|| format!("后台命令 #{}", bg_id));
+        // 初始输出长度以返回内容为准（ToolExecutionResult 不保留 stdout/stderr，
+        // 后台看护以"返回内容长度"为基线，后续步进看后台缓冲增长）。
+        let initial_len = exec_result.content.as_ref().map(|s| s.len()).unwrap_or(0);
+        tokio::spawn(Self::watch_background_process(
+            executor,
+            event_tx,
+            session_id,
+            bg_id,
+            command,
+            initial_len,
+        ));
+    }
+
+    /// 后台进程看护轮询任务（每 120 秒）。
+    ///
+    /// - 进程自然完成（`running=false`）→ 正常退出，不 kill。
+    /// - 输出有增长（`len > last_output_len`）→ 有进展，重置静默计数，继续轮询。
+    /// - 连续 5 次检查（5×120s）无任何输出增长且进程仍存活 → `kill_background_process`
+    ///   终止进程树，向 GUI 发布"长时间无进展已终止"的可见错误，退出。
+    /// - 后台 id 已不存在 / executor 释放 → 退出。
+    async fn watch_background_process(
+        executor: Arc<ToolExecutor>,
+        event_tx: mpsc::Sender<AgentStreamEvent>,
+        session_id: Option<String>,
+        bg_id: u64,
+        command: String,
+        initial_output_len: usize,
+    ) {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(120));
+        // 首次 tick 立即触发一次初始检查
+        interval.tick().await;
+        let mut last_output_len = initial_output_len;
+        let mut silent_checks = 0u32;
+
+        loop {
+            interval.tick().await;
+            let info = executor.check_background_process(bg_id).await;
+            let info = match info {
+                Ok(info) => info,
+                Err(_) => {
+                    // 后台 id 已不存在（已清理/被外部 kill），无需再看护
+                    tracing::debug!("后台看护：后台进程 {} 已不存在，退出看护", bg_id);
+                    return;
+                }
+            };
+
+            if !info.running {
+                tracing::debug!(
+                    "后台看护：后台进程 {} 已退出（exit={:?}），不再看护",
+                    bg_id, info.exit_code
+                );
+                return;
+            }
+
+            let current_len = info.stdout.len() + info.stderr.len();
+            if current_len > last_output_len {
+                silent_checks = 0;
+                last_output_len = current_len;
+                tracing::info!("后台看护：进程 {} 有新增输出，重置静默计数（len={}）", bg_id, current_len);
+                continue;
+            }
+
+            silent_checks += 1;
+            if silent_checks >= 5 {
+                // 连续 5×120s 无进展：判定卡死，kill + 报错
+                let msg = format!(
+                    "后台命令\"{}\"连续 5 次（约 10 分钟）检查无任何新输出，判定为卡死，已自动终止。",
+                    command
+                );
+                let _ = event_tx.send(AgentStreamEvent::Error(msg.clone())).await;
+                if let Some(sid) = session_id.as_deref() {
+                    crate::event_bus::publish_error(sid, "background_watchdog", &msg);
+                }
+                let _ = executor.kill_background_process(bg_id).await;
+                tracing::warn!("后台看护：进程 {} 连续 5 次无进展，已 kill\n{}", bg_id, msg);
+                return;
+            }
+            tracing::debug!(
+                "后台看护：进程 {} 第 {} 次检查无新输出（len={}），继续观察",
+                bg_id, silent_checks, current_len
+            );
+        }
+    }
+
     /// 步骤：执行工具调用
     ///
     /// 对标 Claude Code 的 StreamingToolExecutor，将工具调用按并发安全性分区执行：
@@ -13424,6 +13565,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                 match result {
                     Ok(exec_result) => {
+                        // 若工具返回后台 ID（空闲超时自动转后台），挂接后台看护轮询
+                        self.maybe_spawn_background_watch(&exec_result);
                         // todo_write 是任务列表的权威来源：成功后同步任务进度条，
                         // 确保模型调用 todo_write 后进度实时更新（不依赖后续 [task-step] 标记）
                         if tool_name == "todo_write" && exec_result.success {

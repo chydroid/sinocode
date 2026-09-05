@@ -21,6 +21,7 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         timeout_ms: 5000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 0,
+        command_idle_timeout_secs: Arc::new(RwLock::new(180)),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(RwLock::new(None)),
         edit_transaction_callback: None,
@@ -49,6 +50,7 @@ fn create_plan_mode_executor(working_dir: &std::path::Path) -> ToolExecutor {
         timeout_ms: 5000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 0,
+        command_idle_timeout_secs: Arc::new(RwLock::new(180)),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(RwLock::new(None)),
         edit_transaction_callback: None,
@@ -100,6 +102,47 @@ fn test_default_timeout_ms() {
         context.timeout_ms, 30_000,
         "默认 timeout_ms 应为 30000 毫秒"
     );
+}
+
+/// 验证命令空闲超时默认值为 180 秒
+#[test]
+fn test_command_idle_timeout_default() {
+    let context = ToolContext::default();
+    assert_eq!(
+        context.command_idle_timeout(),
+        180,
+        "命令空闲超时默认应为 180 秒"
+    );
+}
+
+/// 验证命令空闲超时越界时被钳制到合法区间 60..=900
+#[test]
+fn test_command_idle_timeout_clamp() {
+    let context = ToolContext::default();
+    // 过小：钳制到 60
+    {
+        let mut lock = context.command_idle_timeout_secs.write().unwrap();
+        *lock = 10;
+    }
+    assert_eq!(context.command_idle_timeout(), 60, "小于 60 应钳制到 60");
+
+    // 过大：钳制到 900
+    {
+        let mut lock = context.command_idle_timeout_secs.write().unwrap();
+        *lock = 9999;
+    }
+    assert_eq!(
+        context.command_idle_timeout(),
+        900,
+        "大于 900 应钳制到 900"
+    );
+
+    // 合法值原样返回
+    {
+        let mut lock = context.command_idle_timeout_secs.write().unwrap();
+        *lock = 240;
+    }
+    assert_eq!(context.command_idle_timeout(), 240, "合法值应原样返回");
 }
 
 /// 验证无显式 per-call 超时时，command_timeout_secs 优先于 timeout_ms

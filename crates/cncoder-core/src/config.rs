@@ -891,6 +891,9 @@ thinking_only_timeout_secs = 60
 # 跨迭代"仅思考/工具调用、无正文输出"的全程墙钟超时（秒，0=禁用）。
 # 只在下一次真正输出正文时重置，拦截"思考+换工具"死循环直到总超时。
 no_content_wall_clock_timeout_secs = 300
+# 命令空闲超时（秒，合法区间 60..=900）：仅当连续 N 秒无任何输出且进程仍存活，
+# run_command 才判定"卡死/静默"并自动转入后台执行（不硬杀）。默认 180。
+command_idle_timeout_secs = 180
 
 [sandbox]
 # 是否启用网络访问

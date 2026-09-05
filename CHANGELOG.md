@@ -4,6 +4,41 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.221] - 2026-09-05
+
+### 工具系统质保强化
+
+- **新增「前台执行总时长兜底」**：`run_command` 前台执行即使**持续有输出**（模拟器 / 服务器 / watch 等长驻进程，永不空闲），只要前台执行超过 600 秒且进程仍存活，就判定为长驻进程自动转入后台返回（不杀进程，返回 `background_id`），避免驻留进程无限阻塞 agent 循环直到任务级超时被误判为失败。修复打开昨天的会话中「最后一步启动模拟器后卡死、任务超时失败」的问题（executor.rs）。
+- **CLI 恢复会话消息时间显示修复**：恢复会话时无 `timestamp_secs` 的消息（压缩总结摘要、rewind 重建、导入/上下文重建）的兜底基准时间由「打开时刻」改为「会话创建时间」，不再「一打开就变成今天」（lib.rs `map_session_messages`）。
+- **代码质量（clippy 清理）**：修复 `cncoder-tools` 4 处 lint（`trim_split_whitespace`、`needless_borrow`、`needless_range_loop`、`unnecessary_filter_map`）。
+- **测试修正**：`boundary_edit_no_match` 改为兼容 `edit_file` 对未匹配 `old_string` 返回 `Err` 的失败契约（与 `read_file` 一致，原测试误用 `.unwrap()` 假设返回 `Ok`）。
+- **涉及文件**：
+  - crates/cncoder-tools/src/executor.rs
+  - crates/cncoder-tools/src/patch.rs
+  - crates/cncoder-tools/tests/boundary_input.rs
+  - gui/src-tauri/src/lib.rs
+
+## [CLI/GUI 1.0.220] - 2026-09-04
+
+### 新增：长耗时命令「空闲超时 + 活跃续时 + 后台看护」
+
+- **需求**：执行 `run_command` 跑打包应用、编译、装环境这类**耗时很长但一直在推进**的命令时，旧逻辑用**绝对死线超时**（`command_timeout_secs=120`）在到点后无条件硬杀进程，无论命令是否还在正常产出输出，导致长任务被误杀。用户期望：只要命令有输出/进程存活就一直等；真卡死也不无限等，最终能自动终止并给出可见原因。
+- **实现机制（三层）**：
+  1. **空闲超时 + 活跃续时**：`execute_run_command_streaming` 重写为「只要有输出就重置计时、进程存活就一直等」，仅当**连续 `command_idle_timeout` 秒无任何输出且进程仍存活**才判定「卡死/静默」。空闲阈值默认 180 秒，可在设置中配置，合法区间 60–900 秒。
+  2. **卡死转后台（不硬杀）**：判定空闲超时后，把运行中的子进程**移交进后台进程表**（`register_converted_to_background`，保留同一 BufReader 不丢字节），返回 `background_id` 供继续查询，进程继续运行。
+  3. **后台看护（兜底防无限等）**：agent 为转后台的命令 spawn 看护任务，每 120 秒轮询输出；有新增输出则重置计数继续等；**连续 5 次（约 10 分钟）无任何输出**则 `kill_background_process` 终止进程树，并通过事件总线向 GUI 发布「后台命令已卡死并被终止」的可见原因。
+- **配置与热更新**：新增 `command_idle_timeout_secs` 配置（默认 180，区间 60–900）；`ToolContext` 用 `Arc<RwLock>` 承载，GUI 设置项「命令空闲超时（秒）」修改后**即时热更新**到运行中 executor，无需重启。
+- **结构透出**：`ToolExecutionResult` 新增 `background_id: Option<u64>`，非后台返回 `None`，零行为影响。
+- **涉及文件**：
+  - crates/cncoder-tools/src/types.rs（`command_idle_timeout_secs` 字段 + getter 钳制 + `background_id` 透出）
+  - crates/cncoder-tools/src/executor.rs（空闲超时重写、`register_converted_to_background`、`command_idle_timeout_secs` 注入到各 ToolContext 字面量）
+  - crates/cncoder-core/src/agent.rs（`maybe_spawn_background_watch` + `watch_background_process` 看护任务、`command_idle_timeout_secs` 配置字段与校验）
+  - crates/cncoder-core/src/config.rs（新配置默认值模板）
+  - gui/src-tauri/src/lib.rs（ToolContext 注入 + `set_config` 即时热更新）
+  - gui/src/types/index.ts（`AppConfig.command_idle_timeout_secs`）
+  - gui/src/components/Settings.tsx（「命令空闲超时（秒）」设置输入，min=60 max=900）
+  - crates/cncoder-server/src/main.rs、crates/cncoder-cli/src/*（ToolContext 构造补齐新字段）
+
 ## [CLI/GUI 1.0.219] - 2026-09-04
 
 ### 改进：工具调用失败在聊天记录中给出原因

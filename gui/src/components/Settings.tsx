@@ -52,6 +52,7 @@ type SettingKey =
   | "max_iterations"
   | "auto_review"
   | "stream_idle_timeout_secs"
+  | "command_idle_timeout_secs"
   | "thinking_only_timeout_secs"
   | "no_content_wall_clock_timeout_secs"
   | "output_style"
@@ -2483,6 +2484,23 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 value={config.stream_idle_timeout_secs ?? 180}
                 onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("stream_idle_timeout_secs", n); }}
                 min={0}
+                step={1}
+                className="input w-full"
+              />
+            </SettingField>
+
+            <SettingField
+              label="命令空闲超时（秒）"
+              description="执行命令（打包/编译/装环境等）连续无任何输出的最大间隔，超过后自动转入后台并看护；有输出就一直等。默认 180，合法范围 60–900 秒"
+              saving={savingKey === "command_idle_timeout_secs"}
+              saved={savedKey === "command_idle_timeout_secs"}
+            >
+              <input
+                type="number"
+                value={config.command_idle_timeout_secs ?? 180}
+                onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("command_idle_timeout_secs", n); }}
+                min={60}
+                max={900}
                 step={1}
                 className="input w-full"
               />

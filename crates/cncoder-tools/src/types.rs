@@ -515,6 +515,12 @@ pub struct ToolExecutionResult {
     /// 支持工具返回截图、图表等图片输出
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ToolImage>,
+
+    /// 后台进程 ID（可选）。当命令被转入后台执行（run_in_background /
+    /// timeout_to_background / 空闲超时自动转后台）时为 Some(id)，
+    /// 供 agent 层据此挂接后台看护轮询；非后台返回为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_id: Option<u64>,
 }
 
 impl ToolExecutionResult {
@@ -529,6 +535,7 @@ impl ToolExecutionResult {
             metadata: HashMap::new(),
             title: None,
             images: Vec::new(),
+            background_id: None,
         }
     }
 
@@ -543,6 +550,7 @@ impl ToolExecutionResult {
             metadata: HashMap::new(),
             title: None,
             images: Vec::new(),
+            background_id: None,
         }
     }
 
@@ -1041,6 +1049,13 @@ pub struct ToolContext {
     /// 命令执行超时（秒），0 表示使用 timeout_ms
     pub command_timeout_secs: u64,
 
+    /// 命令"空闲超时"（秒）：只要命令有输出/进程存活就继续等待，
+    /// 仅当连续 command_idle_timeout_secs 秒无任何输出时才判定为卡死，
+    /// 自动转为后台进程而非直接终止。默认 180，合法区间 60..=900。
+    /// 使用 Arc<RwLock> 支持在设置面板热更新后即时生效。
+    #[serde(skip)]
+    pub command_idle_timeout_secs: Arc<RwLock<u64>>,
+
     /// OS 级沙箱配置（可选）
     pub os_sandbox_config: Option<cncoder_sandbox::OsSandboxConfig>,
 
@@ -1130,6 +1145,7 @@ impl Default for ToolContext {
             timeout_ms: 30_000,
             max_file_read_size: 10 * 1024 * 1024, // 10MB
             command_timeout_secs: 120,
+            command_idle_timeout_secs: Arc::new(RwLock::new(180)),
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(RwLock::new(None)),
             edit_transaction_callback: None,
@@ -1150,6 +1166,19 @@ impl Default for ToolContext {
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,
         }
+    }
+}
+
+impl ToolContext {
+    /// 读取命令空闲超时（秒），越界值就地钳制到合法区间 60..=900。
+    /// 锁毒化时回退默认 180。
+    pub fn command_idle_timeout(&self) -> u64 {
+        let v = self
+            .command_idle_timeout_secs
+            .read()
+            .map(|g| *g)
+            .unwrap_or(180);
+        v.clamp(60, 900)
     }
 }
 

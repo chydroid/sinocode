@@ -630,10 +630,10 @@ pub async fn execute_apply_patch(
     let edited_paths: Vec<std::path::PathBuf> = results
         .iter()
         .filter(|r| r.success)
-        .filter_map(|r| {
+        .map(|r| {
             let root = std::path::PathBuf::from(&context.working_dir);
             let full = root.join(&r.file_path);
-            Some(full)
+            full
         })
         .collect();
     if !edited_paths.is_empty() {
@@ -677,6 +677,7 @@ mod tests {
             timeout_ms: 5000,
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 0,
+            command_idle_timeout_secs: Arc::new(RwLock::new(180)),
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(RwLock::new(None)),
             edit_transaction_callback: None,

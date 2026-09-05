@@ -907,6 +907,9 @@ impl AppState {
             timeout_ms: 30_000,
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 120,
+            command_idle_timeout_secs: Arc::new(std::sync::RwLock::new(
+                config.agent.command_idle_timeout_secs,
+            )),
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
             edit_transaction_callback: None,
@@ -6231,6 +6234,19 @@ async fn set_config(
             guard.permissions_mut().load_persistent_rules(&root);
             tracing::info!("GUI set_config：strict_mode={} 已即时重建 sandbox_guard", config.sandbox.strict_mode);
         }
+        "command_idle_timeout_secs" => {
+            let n: u64 = value
+                .parse()
+                .map_err(|e| format!("无效的数字: {}", e))?;
+            // 钳制到合法区间 60..=900
+            let clamped = n.clamp(60, 900);
+            config.agent.command_idle_timeout_secs = clamped;
+            // 热更新：立即写入 executor 的 ToolContext，使运行中/后续命令即时生效，无需重启
+            if let Some(mut lock) = state.executor.context().command_idle_timeout_secs.write().ok() {
+                *lock = clamped;
+            }
+            tracing::info!("GUI set_config：command_idle_timeout_secs={} 已热更新", clamped);
+        }
         "server_host" => {
             config.server.host = value;
         }
@@ -6425,9 +6441,12 @@ async fn list_sessions(
 /// 每条消息按序加 5 秒偏移，保证消息间有合理先后顺序。
 fn map_session_messages(data: &SessionData) -> Vec<serde_json::Value> {
     let model = data.model.clone();
-    // 旧会话兜底基准：data.created_at 是 String，用 chrono 从 RFC3339 解析；
-    // 解析失败则用当前时间。新会话每条 ChatMessage 都有 timestamp_secs。
-    let base_ts_secs: i64 = chrono::Utc::now().timestamp();
+    // 旧会话兜底基准：优先用会话创建时间 created_at（解析 RFC3339），
+    // 解析失败才用当前时间。避免无 timestamp_secs 的消息被兜底成"打开时刻"，
+    // 导致恢复会话时消息时间显示为今天。新会话每条 ChatMessage 都有 timestamp_secs。
+    let base_ts_secs: i64 = data
+        .created_at
+        .timestamp();
     data.messages
         .iter()
         .enumerate()
