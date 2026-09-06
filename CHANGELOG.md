@@ -4,6 +4,21 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.227] - 2026-09-06
+
+### 会话初始化即确定运行环境，权威告知 LLM，禁用不兼容命令
+
+之前 run_command 的环境约定在工具描述里写死为「Windows + PowerShell」，误导 Linux/macOS 用户；且系统提示词里的环境块只写了操作系统名，没有明确 Shell 类型与命令语法，模型仍会凭训练记忆用本机不兼容的命令（如 Windows 下跑 bash 的 ls/mv）反复失败。
+
+- **agent.rs（会话环境块强化）**：安装/启动时即检测确定本版本 CnCoder 的真实环境，系统提示词「环境信息」段新增 `Shell 类型`、`run_command 应使用`（含该 Shell 的正确命令集）与「命令约定（已确定当前环境，禁止使用本环境不兼容的命令）」三级权威说明，并复述文件操作专用工具优先（move_file/copy_file/delete_file/write_file/edit_file/rename_symbol）。跨平台：Windows→PowerShell，Linux→bash，macOS→zsh/bash。
+- **registry.rs（run_command 工具描述中性化）**：不再写死 Windows，改为「具体操作系统与 Shell 类型以系统提示词「环境信息」段为准」，分平台给出正确语法与禁止项。
+- **executor.rs（失败纠错动态化）**：run_command 报「不是内部或外部命令」时，按实际 OS 动态生成纠错提示（Windows 改 PowerShell，POSIX 改标准命令），不再固定写 Windows。
+
+- **涉及文件**：
+  - crates/cncoder-core/src/agent.rs
+  - crates/cncoder-tools/src/registry.rs
+  - crates/cncoder-tools/src/executor.rs
+
 ## [CLI/GUI 1.0.226] - 2026-09-06
 
 ### 任务中临时生成并删除的文件不再计入"文件变动列表"

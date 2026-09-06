@@ -748,8 +748,10 @@ impl ToolRegistry {
             Tool::new(
                 "run_command",
                 "执行 shell 命令。当需要运行终端命令时使用。支持后台执行。\n\
-                 ⚠️ 环境约定：当前为 Windows + PowerShell。请使用 PowerShell 语法（Get-ChildItem、Move-Item、Copy-Item、Remove-Item），\n\
-                 禁止使用 bash/Unix 语法（ls、mv、cp、rm、cat、cd /d 等），否则会反复报'不是内部或外部命令'。\n\
+                 ⚠️ 环境：具体操作系统与 Shell 类型以系统提示词中的「环境信息」段为准（安装/启动时已确定）。\n\
+                 Windows 用 PowerShell 语法（Get-ChildItem、Move-Item、Copy-Item、Remove-Item）；\n\
+                 Linux/macOS 用 POSIX 语法（ls、mv、cp、rm）。禁止使用与本机环境不兼容的命令\n\
+                 （如 Windows 下跑 bash 的 ls/mv，会报'不是内部或外部命令'）。\n\
                  🎯 工具优先：移动文件/重命名→请用 move_file；复制→copy_file；删除→delete_file；创建/写入→write_file；\n\
                  修改现有文件→edit_file；批量改名→rename_symbol。这些专用工具比手写 shell 更可靠、输出更精简。\n\
                  仅在确需执行外部程序（git、dart、flutter、pytest 等）时才使用本工具。",

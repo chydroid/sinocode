@@ -8542,6 +8542,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             "macos" => "macOS",
             other => other,
         };
+        // v1.0.227：确定当前环境需要的 Shell 类型。安装/启动时即确定本版本 CnCoder 运行
+        // 的真实环境，权威地告诉 LLM 该用哪种语法，杜绝"用本环境不兼容的命令"导致的
+        // （如 Windows 下跑 bash 的 ls/mv 报『不是内部或外部命令』）反复失败重试。
+        let shell_display = match os_name {
+            "windows" => "PowerShell（Windows）",
+            "linux" => "bash（POSIX）",
+            "macos" => "zsh/bash（POSIX）",
+            other => other,
+        };
+        let shell_commands_hint = match os_name {
+            "windows" => "PowerShell 语法：Get-ChildItem / Move-Item / Copy-Item / Remove-Item / Set-Content",
+            _ => "POSIX 语法：ls / mv / cp / rm / grep / find",
+        };
+        let shell_forbidden_hint = match os_name {
+            "windows" => "禁止 bash/Unix 语法（ls / mv / cp / rm / cat / cd /d 等），否则脚本不被识别",
+            _ => "禁止在 shell 中使用 Windows 的 cmd/PowerShell 专有语法",
+        };
         let project_root_str = self.project_root.to_string_lossy();
         // R29-FIX(权威环境块/防臆造路径)：环境信息是模型判断"我在哪、能在哪里读文件"的
         // 唯一权威依据。此前该块埋在中段提示词较深处，模型可能凭训练记忆臆造一个
@@ -8564,14 +8581,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         semi_parts.push(format!(
             "\n\n=== 环境信息（权威，禁止臆造路径）===\n\
              操作系统: {}\n\
+             Shell 类型: {}\n\
+             run_command 应使用: {}；{}\n\
              项目根目录(沙箱根): {}\n\n\
+             ⚠️ 命令约定（已确定当前环境，禁止使用本环境不兼容的命令）：\n\
+             调用 run_command 时，必须按上面的 Shell 类型选择语法，不得臆造其他平台的命令。\n\
              ⚠️ 所有文件类工具（read_file / run_command / search 等）的路径必须以\n\
              上方项目根目录为基础构造。项目根目录即当前可信沙箱，你拥有其下文件的\n\
              完全读/写/执行权限；但任何指向**其他顶级目录**的路径（尤其是非本系统\n\
              的 /Users/xxx、~/xxx 等）都会被沙箱拦截。若你真的不确定目标文件路径，\n\
              请先在项目根目录内用 list_directory / search 精确定位，而不是臆造路径。\n\
+             🎯 文件操作优先用专用工具：移动→move_file、复制→copy_file、删除→delete_file、\n\
+             新建→write_file、修改已有→edit_file、批量改名→rename_symbol。\n\
              当前日期: {} (会话开始时间，不会随推理更新)",
             os_display,
+            shell_display,
+            shell_commands_hint,
+            shell_forbidden_hint,
             project_root_escaped,
             self.session_created_at.format("%Y-%m-%d")
         ));

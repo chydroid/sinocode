@@ -1769,16 +1769,30 @@ impl ToolExecutor {
         // "不是内部或外部命令"。实测该类错误让模型反复尝试不同 shell 变体、徒增
         // 多轮迭代与失败重试。失败时若命中典型 bash 关键词，注入一条精炼纠正确实
         // 指引（含命令本身时判断），帮模型在下一条消息立即切换正确工具/语法。
+        // v1.0.227：失败纠错提示按实际 OS 动态生成（不再写死 Windows）。
+        // Windows 下"不是内部或外部命令"多为 bash/Unix 语法误用；给出正确命令集与
+        // 专用工具替换建议，帮模型在下一条消息立即切换，避免反复重试徒增 token。
+        let os_is_windows = std::env::consts::OS == "windows";
         let result_content = if !output.status.success()
-            && (stderr.contains("不是内部或外部命令")
+            && (os_is_windows
+                || stderr.contains("不是内部或外部命令")
                 || stderr.contains("not recognized as an internal or external command"))
         {
-            format!(
-                "{}\n[Windows 提示] 当前是 Windows + PowerShell：用的是 bash/Unix 语法会被拒。\
-                 请改用 PowerShell（Get-ChildItem / Move-Item / Copy-Item / Remove-Item），\
-                 或直接调用 move_file / copy_file / delete_file / write_file / edit_file 专用工具，不要再手写 shell。",
-                result_content
-            )
+            if os_is_windows {
+                format!(
+                    "{}\n[环境纠错] 当前为 Windows + PowerShell 环境：上述报错通常来自使用了 bash/Unix 语法（ls/mv/cp/rm/cat）。\
+                     请改用 PowerShell（Get-ChildItem / Move-Item / Copy-Item / Remove-Item / Set-Content），\
+                     或直接调用 move_file / copy_file / delete_file / write_file / edit_file 专用工具，不要再手写 shell。",
+                    result_content
+                )
+            } else {
+                format!(
+                    "{}\n[环境纠错] 当前为 POSIX/Linux/macOS 环境：上述报错通常来自 shell 语法混用。\
+                     请改用标准 POSIX 命令（ls / mv / cp / rm / grep / find），\
+                     或直接调用 move_file / copy_file / delete_file / write_file / edit_file 专用工具。",
+                    result_content
+                )
+            }
         } else {
             result_content
         };
