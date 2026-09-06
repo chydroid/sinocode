@@ -2935,6 +2935,8 @@ impl ToolExecutor {
     /// 判断工具是否为写操作
     ///
     /// 写操作在执行前需要自动创建检查点。
+    /// v1.0.224：补全清单——notebook_edit/symlink/file_permissions/archive/rename_symbol/
+    /// extract_function 同样修改文件系统，此前遗漏会导致这些工具无检查点、不可撤销。
     fn is_write_operation(tool_name: &str) -> bool {
         matches!(
             tool_name,
@@ -2952,6 +2954,12 @@ impl ToolExecutor {
                 | "multi_edit"
                 | "multi_file_edit"
                 | "syntax_aware_edit"
+                | "notebook_edit"
+                | "symlink"
+                | "file_permissions"
+                | "archive"
+                | "rename_symbol"
+                | "extract_function"
         )
     }
 
@@ -3183,12 +3191,23 @@ fn format_parameters_summary(parameters: &serde_json::Value) -> String {
 /// v1.0.199：git_* 工具的失败结果统一做友好化后处理——非 git 仓库等常见场景
 /// 原样透传 git 的 stderr（含整页 usage 帮助文本，数千字符白白消耗上下文），
 /// 现检测特征串转为一句明确中文提示 + 可操作建议。
+///
+/// v1.0.224：git/gh 专用工具纳入命令白名单（与 run_command 同一策略）。
 async fn match_tool_and_execute(
     tool_name: &str,
     args: &serde_json::Value,
     context: &ToolContext,
     executor: &ToolExecutor,
 ) -> ToolResult<ToolExecutionResult> {
+    // v1.0.224：git/gh 专用工具纳入命令白名单体系。用户配置 allowed_commands 后，
+    // run_command 受限的同时专用工具也必须走同一策略，防止绕过白名单
+    // （如白名单不含 git 时仍可通过 git_push 推送代码）。
+    if tool_name.starts_with("git_") {
+        check_process_whitelist(context, "git", tool_name)?;
+    } else if tool_name == "create_pull_request" {
+        check_process_whitelist(context, "gh", tool_name)?;
+    }
+
     let result = match_tool_and_execute_inner(tool_name, args, context, executor).await;
     if tool_name.starts_with("git_") {
         if let Ok(r) = &result {
@@ -4240,6 +4259,87 @@ async fn execute_read_file(
 
     let full_path = resolve_path(file_path, context)?;
 
+    // ── 参数解析前置（offset/limit/start_line/end_line）：供大文件预检与行切片使用 ──
+    // 支持 offset/limit 按行读取（0-based）；同时兼容 start_line/end_line（1-based），
+    // 借鉴 jcode read 的两种行范围风格，二者不可混用
+    let offset_arg = get_optional_u64_arg(args, "offset");
+    let limit_arg = get_optional_u64_arg(args, "limit");
+    let start_line_arg = get_optional_u64_arg(args, "start_line");
+    let end_line_arg = get_optional_u64_arg(args, "end_line");
+
+    if start_line_arg.is_some() && offset_arg.is_some() {
+        return Err(ToolError::InvalidArguments {
+            tool: "read_file".to_string(),
+            message: "start_line（1-based）与 offset（0-based）不能同时使用，请只使用其中一种风格".to_string(),
+        });
+    }
+
+    let (offset, limit) = if let Some(sl) = start_line_arg {
+        if sl == 0 {
+            return Err(ToolError::InvalidArguments {
+                tool: "read_file".to_string(),
+                message: "start_line 必须 ≥ 1（1-based）".to_string(),
+            });
+        }
+        let start = (sl - 1) as usize;
+        let lim = match end_line_arg {
+            Some(el) => {
+                if el == 0 {
+                    return Err(ToolError::InvalidArguments {
+                        tool: "read_file".to_string(),
+                        message: "end_line 必须 ≥ 1（1-based）".to_string(),
+                    });
+                }
+                if el < sl {
+                    return Err(ToolError::InvalidArguments {
+                        tool: "read_file".to_string(),
+                        message: format!("end_line ({}) 不能小于 start_line ({})", el, sl),
+                    });
+                }
+                Some((el - sl + 1) as usize)
+            }
+            None => limit_arg.map(|l| l as usize),
+        };
+        (start, lim)
+    } else {
+        (offset_arg.unwrap_or(0) as usize, limit_arg.map(|l| l as usize))
+    };
+    let with_hashes = get_optional_bool_arg(args, "with_hashes").unwrap_or(false);
+    let has_range = offset > 0 || limit.is_some();
+
+    // ── 大小预检（防 OOM）：分片读取允许大文件，整读超限直接引导分片 ──
+    // 文件不存在时跳过预检，由下方 read 的 NotFound 分支给出相似文件建议
+    if let Ok(meta) = tokio::fs::metadata(&full_path).await {
+        let hard_cap_bytes: u64 = 512 * 1024 * 1024;
+        if meta.len() > hard_cap_bytes {
+            return Err(ToolError::ExecutionFailed {
+                tool: "read_file".to_string(),
+                message: format!(
+                    "文件 '{}' 大小约 {} MB，超过 {} MB 内存安全上限。请用 search_in_file / grep_search 检索内容，\
+                     或用 read_file 的 offset+limit 按行分片读取（先 file_index 查看结构）。",
+                    full_path.display(),
+                    meta.len() / (1024 * 1024),
+                    hard_cap_bytes / (1024 * 1024)
+                ),
+            });
+        }
+        if !has_range
+            && context.max_file_read_size > 0
+            && meta.len() > context.max_file_read_size as u64 * 8
+        {
+            return Err(ToolError::ExecutionFailed {
+                tool: "read_file".to_string(),
+                message: format!(
+                    "文件 '{}' 大小约 {} MB，远超单次读取预算 {} MB。请先用 file_index 查看结构、\
+                     search_in_file 检索关键词，再用 read_file 的 offset/limit 或 read_file_lines 按行范围分片读取。",
+                    full_path.display(),
+                    meta.len() / (1024 * 1024),
+                    context.max_file_read_size / (1024 * 1024)
+                ),
+            });
+        }
+    }
+
     // R4.3k: 二进制文件检测，避免 read_to_string 遇到非 UTF-8 直接失败
     let raw_bytes = match tokio::fs::read(&full_path).await {
         Ok(bytes) => bytes,
@@ -4286,78 +4386,22 @@ async fn execute_read_file(
             ),
         });
     }
-    // 使用 decode_output 支持多编码（UTF-8/GBK/Shift_JIS/Big5）
-    let content = crate::decode_output(&raw_bytes);
+    // 使用 decode_output 支持多编码（UTF-8/GBK/Shift_JIS/Big5）。
+    // 【H1 修复】保留完整解码内容 full_content：行切片与元信息基于完整内容计算，
+    // 截断只作用于实际输出。旧实现先截断再切片，offset 续读永远只能拿到同一截
+    // 前缀，第二次读取返回空并误报为"(空文件)"，模型可能据此覆盖写入损坏文件。
+    let full_content = crate::decode_output(&raw_bytes);
+    let total_lines = full_content.lines().count();
 
-    // 先截断到最大大小，避免大文件格式化行号时内存爆炸
-    // 对于 Markdown 文件，使用 section-aware 截断（保留结构骨架 + 按章节填充预算）
-    let (content, was_truncated) = if context.max_file_read_size > 0
-        && content.len() > context.max_file_read_size
-    {
-        // Markdown 文件使用 section-aware 读取
-        let is_markdown = full_path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
-            .unwrap_or(false);
-        if is_markdown {
-            let truncated = read_budgeted_section_aware(&content, context.max_file_read_size);
-            (truncated, true)
-        } else {
-            let truncated = safe_truncate(&content, context.max_file_read_size);
-            (truncated.to_string(), true)
-        }
-    } else {
-        (content, false)
-    };
+    // 注：offset 越界（超出总行数）时走下方正常切片路径，切片为空后由
+    // 空结果提示分支返回"(请求的行范围 ... 未产生输出，文件共 N 行)"，
+    // 语义为"成功 + 明确空结果"（TC-8.7 锁定），模型一次即知已到文件末尾。
 
-    // 支持 offset/limit 按行读取（0-based）；同时兼容 start_line/end_line（1-based），
-    // 借鉴 jcode read 的两种行范围风格，二者不可混用
-    let offset_arg = get_optional_u64_arg(args, "offset");
-    let limit_arg = get_optional_u64_arg(args, "limit");
-    let start_line_arg = get_optional_u64_arg(args, "start_line");
-    let end_line_arg = get_optional_u64_arg(args, "end_line");
-
-    if start_line_arg.is_some() && offset_arg.is_some() {
-        return Err(ToolError::InvalidArguments {
-            tool: "read_file".to_string(),
-            message: "start_line（1-based）与 offset（0-based）不能同时使用，请只使用其中一种风格".to_string(),
-        });
-    }
-
-    let (offset, limit) = if let Some(sl) = start_line_arg {
-        if sl == 0 {
-            return Err(ToolError::InvalidArguments {
-                tool: "read_file".to_string(),
-                message: "start_line 必须 ≥ 1（1-based）".to_string(),
-            });
-        }
-        let start = (sl - 1) as usize;
-        let lim = match end_line_arg {
-            Some(el) => {
-                if el == 0 {
-                    return Err(ToolError::InvalidArguments {
-                        tool: "read_file".to_string(),
-                        message: "end_line 必须 ≥ 1（1-based）".to_string(),
-                    });
-                }
-                if el < sl {
-                    return Err(ToolError::InvalidArguments {
-                        tool: "read_file".to_string(),
-                        message: format!("end_line ({}) 不能小于 start_line ({})", el, sl),
-                    });
-                }
-                Some((el - sl + 1) as usize)
-            }
-            None => limit_arg.map(|l| l as usize),
-        };
-        (start, lim)
-    } else {
-        (offset_arg.unwrap_or(0) as usize, limit_arg.map(|l| l as usize))
-    };
-    let with_hashes = get_optional_bool_arg(args, "with_hashes").unwrap_or(false);
-
-    let result_content = if offset > 0 || limit.is_some() {
-        let lines: Vec<&str> = content.lines().collect();
+    // ── 计算实际输出内容 ──
+    // 有行范围时：基于【完整内容】切片（不受预算截断影响，offset 续读真正可用）；
+    // 无范围时：先截断再格式化行号（避免大文件格式化时内存翻倍）。
+    let (result_content, was_truncated, shown_lines) = if has_range {
+        let lines: Vec<&str> = full_content.lines().collect();
         let start = offset.min(lines.len());
         let end = match limit {
             // R13-F2: 使用 saturating_add 防止 limit 极大值导致整数溢出 panic
@@ -4365,7 +4409,7 @@ async fn execute_read_file(
             None => lines.len(),
         };
         // 带行号输出（超长行截断，借鉴 jcode read 的 MAX_LINE_LEN）
-        if with_hashes {
+        let mut formatted = if with_hashes {
             lines[start..end]
                 .iter()
                 .enumerate()
@@ -4382,10 +4426,43 @@ async fn execute_read_file(
                 .map(|(i, line)| format!("{:>6}\t{}", start + i + 1, format_read_line(line)))
                 .collect::<Vec<_>>()
                 .join("\n")
+        };
+        // 只给 offset 不给 limit 时切片可能很大：对输出应用字节预算
+        let mut truncated = false;
+        if context.max_file_read_size > 0 && formatted.len() > context.max_file_read_size {
+            formatted = safe_truncate(&formatted, context.max_file_read_size).to_string();
+            truncated = true;
         }
+        // 实际展示的行数（截断后按输出行数计，未截断则为切片行数）
+        let shown = if truncated { formatted.lines().count() } else { end - start };
+        (formatted, truncated, shown)
     } else {
-        // 完整文件也带行号输出
-        if with_hashes {
+        // 先截断到最大大小，避免大文件格式化行号时内存爆炸
+        // 对于 Markdown 文件，使用 section-aware 截断（保留结构骨架 + 按章节填充预算）
+        let (content, truncated) = if context.max_file_read_size > 0
+            && full_content.len() > context.max_file_read_size
+        {
+            // Markdown 文件使用 section-aware 读取
+            let is_markdown = full_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+                .unwrap_or(false);
+            if is_markdown {
+                (
+                    read_budgeted_section_aware(&full_content, context.max_file_read_size),
+                    true,
+                )
+            } else {
+                (
+                    safe_truncate(&full_content, context.max_file_read_size).to_string(),
+                    true,
+                )
+            }
+        } else {
+            (full_content.clone(), false)
+        };
+        let formatted = if with_hashes {
             content
                 .lines()
                 .enumerate()
@@ -4402,23 +4479,30 @@ async fn execute_read_file(
                 .map(|(i, line)| format!("{:>6}\t{}", i + 1, format_read_line(line)))
                 .collect::<Vec<_>>()
                 .join("\n")
-        }
+        };
+        (formatted, truncated, content.lines().count())
     };
 
-    // 空文件提示（借鉴 jcode read 的 "(empty file)"）
+    // 空结果提示（借鉴 jcode read 的 "(empty file)"）：
+    // 仅真实空文件显示"(空文件)"；行范围为空时说明原因，不再误导模型
     let result_content = if result_content.trim().is_empty() {
-        "(空文件)".to_string()
+        if full_content.trim().is_empty() {
+            "(空文件)".to_string()
+        } else {
+            format!(
+                "(请求的行范围 {}-{} 未产生输出，文件共 {} 行)",
+                offset + 1,
+                offset + shown_lines,
+                total_lines
+            )
+        }
     } else {
         result_content
     };
 
-    // 计算元信息：用于上下文压缩后 LLM 仍能判断文件已被读取
-    let total_lines = content.lines().count();
+    // 计算元信息：total_lines 始终基于完整内容（截断不再污染对文件规模的认知）
     let read_start_line = offset + 1; // 转换为 1-based
-    let read_end_line = match limit {
-        Some(l) => (offset + l).min(total_lines),
-        None => total_lines,
-    };
+    let read_end_line = (offset + shown_lines).min(total_lines);
     let is_full_read = offset == 0 && limit.is_none() && !was_truncated;
     let status = if is_full_read {
         "COMPLETE"
@@ -4439,11 +4523,10 @@ async fn execute_read_file(
     let result_content = format!("{}{}", meta_header, result_content);
 
     // 如果之前截断过，追加截断提示和 offset 读取提示
+    // 借鉴 jcode read：给出精确的续读 offset（基于实际展示行数），避免模型反复猜测
     let result_content = if was_truncated {
-        // 借鉴 jcode read：给出精确的续读 offset，避免模型反复猜测
-        let shown_lines = content.lines().count();
         format!(
-            "{}\n[file too large, truncated to ~{} bytes ({} lines). Use read_file offset={} to read more]",
+            "{}\n[file too large, truncated to ~{} bytes ({} lines shown). Use read_file offset={} to read more]",
             result_content, context.max_file_read_size, shown_lines, shown_lines
         )
     } else {
@@ -4730,9 +4813,9 @@ async fn execute_edit_file(
 
     let full_path = resolve_path(file_path, context)?;
 
-    // 读取文件内容
-    let content = match tokio::fs::read_to_string(&full_path).await {
-        Ok(c) => c,
+    // 读取文件内容（H2 编码对称修复：检测原编码，写回时保持一致，GBK 文件"能读也能改"）
+    let (content, file_encoding, has_bom) = match read_file_for_edit(&full_path).await {
+        Ok(v) => v,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // 路径臆造修复：与 read_file 一致，文件不存在时给出同 basename 候选，
             // 防止模型因路径拼写错误反复失败（如 public/exam/x.php 实际在 src/Views/front/x.php）
@@ -4780,11 +4863,11 @@ async fn execute_edit_file(
     if match_count == 1 {
         // 精确匹配唯一，直接替换
         new_content = content.replacen(old_str, new_str, 1);
-        write_edit_file(&full_path, &new_content)?;
+        write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom)?;
     } else if match_count > 1 && replace_all {
         // 多处匹配且要求全部替换（借鉴 jcode edit：replace_all 时直接全部替换）
         new_content = content.replace(old_str, new_str);
-        write_edit_file(&full_path, &new_content)?;
+        write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom)?;
     } else if match_count > 1 {
         // 多处精确匹配，尝试用 start_line 缩小范围
         if let Some(start) = start_line {
@@ -4836,7 +4919,7 @@ async fn execute_edit_file(
                     });
                 }
                 new_content.replace_range(start..end, new_str);
-                write_edit_file(&full_path, &new_content)?;
+                write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom)?;
             } else {
                 let matches_info = collect_match_contexts(&content, old_str, 2);
                 return Err(ToolError::ExecutionFailed {
@@ -4903,7 +4986,7 @@ async fn execute_edit_file(
                 });
             }
             new_content.replace_range(start..end, new_str);
-            write_edit_file(&full_path, &new_content)?;
+            write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom)?;
         } else if fuzzy_count > 1 {
             return Err(ToolError::ExecutionFailed {
                 tool: "edit_file".to_string(),
@@ -5085,13 +5168,29 @@ fn extract_edit_context(content: &str, edit_start: usize, edit_end: usize, paddi
         .join("\n")
 }
 
-/// 写入编辑后的文件内容
+/// 读取文件用于编辑（H2 编码对称修复）：返回 (解码文本, 编码, BOM 标记)。
 ///
-/// Bug High 修复：使用原子写入（temp file + rename + fsync），
-/// 避免进程崩溃/磁盘满时原文件被截断为半截内容。
-fn write_edit_file(full_path: &Path, new_content: &str) -> ToolResult<()> {
-    crate::atomic_write_file_sync(full_path, new_content.as_bytes()).map_err(|e| ToolError::ExecutionFailed {
-        tool: "edit_file".to_string(),
+/// 与 `write_edit_file_with_encoding` 配对：GBK 等非 UTF-8 文件读取时检测编码，
+/// 写回按同一编码重新编码，保证"能读也能改"且往返不静默改变文件编码。
+/// BOM 被剥离，避免模型复制首行文本做 old_str 时因隐含 BOM 匹配失败。
+async fn read_file_for_edit(
+    full_path: &Path,
+) -> std::io::Result<(String, crate::FileEncoding, bool)> {
+    let bytes = tokio::fs::read(full_path).await?;
+    Ok(crate::decode_with_encoding(&bytes))
+}
+
+/// 原子写入编辑后的文件内容（保留原文件编码与 BOM）
+fn write_edit_file_with_encoding(
+    tool: &str,
+    full_path: &Path,
+    new_content: &str,
+    encoding: crate::FileEncoding,
+    has_bom: bool,
+) -> ToolResult<()> {
+    let bytes = crate::encode_with_encoding(new_content, encoding, has_bom);
+    crate::atomic_write_file_sync(full_path, &bytes).map_err(|e| ToolError::ExecutionFailed {
+        tool: tool.to_string(),
         message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
     })
 }
@@ -5131,9 +5230,12 @@ async fn execute_insert_at_line(
     let full_path = resolve_path(file, context)?;
 
     // 读取现有内容（文件不存在时按空内容处理，即创建新文件）
-    let original = match tokio::fs::read_to_string(&full_path).await {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+    // H2 编码对称 + M2 原子写：检测原编码，写回保持一致
+    let (original, file_encoding, has_bom) = match read_file_for_edit(&full_path).await {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (String::new(), crate::FileEncoding::Utf8, false)
+        }
         Err(e) => return Err(ToolError::ExecutionFailed {
             tool: "insert_at_line".to_string(),
             message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
@@ -5171,12 +5273,8 @@ async fn execute_insert_at_line(
         new_content.push_str(line_ending);
     }
 
-    tokio::fs::write(&full_path, &new_content).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "insert_at_line".to_string(),
-            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
-        }
-    })?;
+    // M2 修复：原子写入（原 tokio::fs::write 崩溃时会把原文件截断为半截内容）
+    write_edit_file_with_encoding("insert_at_line", &full_path, &new_content, file_encoding, has_bom)?;
 
     let summary = format!(
         "文件: {}\n操作: 在第 {} 行前插入\n插入行数: {}\n当前总行数: {}",
@@ -5239,12 +5337,25 @@ async fn execute_replace_lines(
     let full_path = resolve_path(file, context)?;
 
     // 读取文件内容（replace_lines 要求文件已存在）
-    let original = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "replace_lines".to_string(),
-            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+    // H2 编码对称 + M2 原子写：检测原编码，写回保持一致
+    let (original, file_encoding, has_bom) = match read_file_for_edit(&full_path).await {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "replace_lines".to_string(),
+                message: format!(
+                    "文件 '{}' 不存在。请先用 read_file 或 list_directory 确认路径正确后再替换。",
+                    full_path.display()
+                ),
+            });
         }
-    })?;
+        Err(e) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "replace_lines".to_string(),
+                message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+            });
+        }
+    };
 
     // 检测行尾风格以保留原始文件风格
     let line_ending = if original.contains("\r\n") { "\r\n" } else { "\n" };
@@ -5286,12 +5397,8 @@ async fn execute_replace_lines(
         new_content.push_str(line_ending);
     }
 
-    tokio::fs::write(&full_path, &new_content).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "replace_lines".to_string(),
-            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
-        }
-    })?;
+    // M2 修复：原子写入（原 tokio::fs::write 崩溃时会把原文件截断为半截内容）
+    write_edit_file_with_encoding("replace_lines", &full_path, &new_content, file_encoding, has_bom)?;
 
     let summary = format!(
         "文件: {}\n操作: 替换第 {}-{} 行\n替换行数: {} → {}\n当前总行数: {}",
@@ -5358,12 +5465,35 @@ async fn execute_multi_edit(
     let full_path = resolve_path(file, context)?;
 
     // 读取文件内容（文件必须存在）
-    let original_content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "multi_edit".to_string(),
-            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+    // H2 编码对称修复：检测原编码，写回时保持一致
+    let (original_content, file_encoding, has_bom) = match read_file_for_edit(&full_path).await {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let suggestions = find_similar_files_deep(&full_path, &context.working_dir);
+            let msg = if suggestions.is_empty() {
+                format!(
+                    "文件 '{}' 不存在。请先用 list_directory 查看项目实际目录结构，不要臆造路径。",
+                    full_path.display()
+                )
+            } else {
+                format!(
+                    "文件 '{}' 不存在。你是否想找:\n{}",
+                    full_path.display(),
+                    suggestions.join("\n")
+                )
+            };
+            return Err(ToolError::ExecutionFailed {
+                tool: "multi_edit".to_string(),
+                message: msg,
+            });
         }
-    })?;
+        Err(e) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "multi_edit".to_string(),
+                message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+            });
+        }
+    };
 
     // ── 阶段一：在原始内容中定位所有编辑的目标位置 ──
     // 先计算所有位置，避免前面编辑改变后面编辑的 occurrence 定位
@@ -5410,6 +5540,18 @@ async fn execute_multi_edit(
             });
         }
 
+        // L10 修复：与 edit_file 对齐，新旧文本相同属无意义编辑，直接拒绝
+        // （新文本可为空字符串表示删除，故仅拦二者完全相同的场景）
+        if old_text == new_text {
+            return Err(ToolError::InvalidArguments {
+                tool: "multi_edit".to_string(),
+                message: format!(
+                    "edits[{}].old_text 与 new_text 相同，编辑无意义。请确认要替换的内容是否正确。",
+                    idx
+                ),
+            });
+        }
+
         let occurrence = edit.get("occurrence").and_then(|v| v.as_u64());
 
         let (pos, occ) = if let Some(n) = occurrence {
@@ -5453,14 +5595,18 @@ async fn execute_multi_edit(
                 }
             }
         } else {
-            // 未指定 occurrence：替换第一处（保持向后兼容）
+            // 未指定 occurrence：默认替换第一处（v1.0.143「先定位后应用」策略，
+            // 与 Claude Code MultiEdit 序列化语义一致——同一 old_text 出现 N 次时
+            // 用 N 条 edits 依次替换，编辑按序生效）。
+            // v1.0.224：仅保留 0 匹配时的错误指引增强，多处匹配不再强制唯一。
             match original_content.find(old_text) {
                 Some(p) => (p, 1),
                 None => {
                     return Err(ToolError::ExecutionFailed {
                         tool: "multi_edit".to_string(),
                         message: format!(
-                            "edits[{}]: 文件中未找到 'old_text'（原子性失败，文件未修改）",
+                            "edits[{}]: 文件中未找到 'old_text'（原子性失败，文件未修改）。\
+                             请先 read_file 获取最新内容后重试；或提供更长的 old_text 包含前后文",
                             idx
                         ),
                     });
@@ -5546,13 +5692,8 @@ async fn execute_multi_edit(
         ));
     }
 
-    // ── 阶段三：写入文件 ──
-    crate::atomic_write_file(&full_path, content.as_bytes()).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "multi_edit".to_string(),
-            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
-        }
-    })?;
+    // ── 阶段三：写入文件 ──（H2：按原编码写回）
+    write_edit_file_with_encoding("multi_edit", &full_path, &content, file_encoding, has_bom)?;
 
     let summary = format!(
         "文件: {}\n操作: 成功应用 {} / {} 处编辑\n{}",
@@ -5710,18 +5851,23 @@ async fn execute_multi_file_edit(
 
     // 对每个文件：读取 → 串行应用所有替换 → 校验每处 old_str 唯一匹配
     // 全部成功后保存 new_content，任一失败立即返回（无 IO 写入）
-    let mut pending_writes: Vec<(std::path::PathBuf, String)> = Vec::with_capacity(file_order.len());
+    // H2 编码对称 + M2 原子写：记录每个文件的原编码，写回时保持一致
+    let mut pending_writes: Vec<(std::path::PathBuf, String, crate::FileEncoding, bool)> =
+        Vec::with_capacity(file_order.len());
 
     for (slot, edits_for_file) in file_edits.iter().enumerate() {
         let full_path = &file_full_paths[slot];
         let file_display = full_path.display().to_string();
 
-        let mut content = tokio::fs::read_to_string(full_path).await.map_err(|e| {
-            ToolError::ExecutionFailed {
-                tool: "multi_file_edit".to_string(),
-                message: format!("读取文件 '{}' 失败: {}", file_display, e),
+        let (mut content, file_encoding, has_bom) = match read_file_for_edit(full_path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(ToolError::ExecutionFailed {
+                    tool: "multi_file_edit".to_string(),
+                    message: format!("读取文件 '{}' 失败: {}", file_display, e),
+                });
             }
-        })?;
+        };
 
         for (sub_idx, (old_str, new_str)) in edits_for_file.iter().enumerate() {
             let match_count = content.matches(old_str.as_str()).count();
@@ -5760,7 +5906,7 @@ async fn execute_multi_file_edit(
             content = content.replacen(old_str.as_str(), new_str.as_str(), 1);
         }
 
-        pending_writes.push((full_path.clone(), content));
+        pending_writes.push((full_path.clone(), content, file_encoding, has_bom));
     }
 
     // ── 阶段二：开启事务（若配置了回调）──
@@ -5780,9 +5926,13 @@ async fn execute_multi_file_edit(
         None
     };
 
-    // ── 阶段三：逐文件写入，任一失败则回滚 ──
-    for (i, (full_path, new_content)) in pending_writes.iter().enumerate() {
-        if let Err(e) = tokio::fs::write(full_path, new_content).await {
+    // ── 阶段三：逐文件原子写入（保留原编码），任一失败则回滚 ──
+    for (i, (full_path, new_content, file_encoding, has_bom)) in
+        pending_writes.iter().enumerate()
+    {
+        // M2 修复：原子写入（原 tokio::fs::write 崩溃时会把原文件截断为半截内容）
+        let encoded = crate::encode_with_encoding(new_content, *file_encoding, *has_bom);
+        if let Err(e) = crate::atomic_write_file(full_path, &encoded).await {
             // 写入失败：若开启了事务则回滚，并区分回滚成功/失败
             let rollback_status = if let (Some(cb), Some(id)) = (tx_callback, tx_id.as_ref()) {
                 match cb.rollback_transaction(id).await {
@@ -5838,7 +5988,7 @@ async fn execute_multi_file_edit(
     // 生成摘要
     let mut details = String::new();
     let mut total_edits = 0usize;
-    for (i, (full_path, _)) in pending_writes.iter().enumerate() {
+    for (i, (full_path, _, _, _)) in pending_writes.iter().enumerate() {
         let n = file_edits[i].len();
         total_edits += n;
         details.push_str(&format!(
@@ -5863,7 +6013,7 @@ async fn execute_multi_file_edit(
     );
 
     // CodeGraph 主动索引：批量修改的文件全部重新索引
-    let edited_paths: Vec<PathBuf> = pending_writes.iter().map(|(p, _)| p.clone()).collect();
+    let edited_paths: Vec<PathBuf> = pending_writes.iter().map(|(p, _, _, _)| p.clone()).collect();
     spawn_codegraph_index_for_files(
         Path::new(&context.working_dir),
         &edited_paths,
@@ -5899,13 +6049,16 @@ async fn execute_syntax_aware_edit(
 
     let full_path = resolve_path(file, context)?;
 
-    // 读取文件内容
-    let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "syntax_aware_edit".to_string(),
-            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+    // 读取文件内容（H2 编码对称修复：检测原编码，写回时保持一致）
+    let (content, file_encoding, has_bom) = match read_file_for_edit(&full_path).await {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "syntax_aware_edit".to_string(),
+                message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+            });
         }
-    })?;
+    };
 
     // 自动检测语言（基于文件扩展名）
     let detected_language = language
@@ -6009,13 +6162,14 @@ async fn execute_syntax_aware_edit(
         }
     };
 
-    // 写入文件
-    tokio::fs::write(&full_path, &new_content).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "syntax_aware_edit".to_string(),
-            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
-        }
-    })?;
+    // 写入文件（M2 修复：原子写入 + 保留原编码）
+    write_edit_file_with_encoding(
+        "syntax_aware_edit",
+        &full_path,
+        &new_content,
+        file_encoding,
+        has_bom,
+    )?;
 
     // CodeGraph 主动索引
     spawn_codegraph_index_for_files(
@@ -6062,6 +6216,12 @@ fn is_ident_char(c: char) -> bool {
 
 /// 重命名符号（词边界检测，确保不替换子串）
 ///
+/// M6 修复：跳过字符串字面量与注释区段——纯文本词边界替换会误改注释里的
+/// 同名文本和字符串字面量内容（如重命名 data 时把 "data" 字符串一并改掉），
+/// 对"语法感知"的工具语义是实质缺陷。此处用轻量状态机跳过：
+/// - 行注释（// 与 #）与块注释（/* */）内的出现不替换
+/// - 双引号字符串与短字符字面量（'x'、'\n'）内的出现不替换
+///   （单引号 12 字符内未闭合视为 Rust 生命周期等普通语法，不跳过）
 /// 返回新内容和替换次数。
 fn rename_symbol(content: &str, target: &str, new_name: &str) -> (String, usize) {
     let mut result = String::with_capacity(content.len());
@@ -6072,6 +6232,84 @@ fn rename_symbol(content: &str, target: &str, new_name: &str) -> (String, usize)
     let mut i = 0usize;
 
     while i < content_chars.len() {
+        let c = content_chars[i];
+
+        // ── 行注释（// 或 #）整段跳过，不替换其中的出现 ──
+        if (c == '/' && content_chars.get(i + 1) == Some(&'/')) || c == '#' {
+            let start = i;
+            while i < content_chars.len() && content_chars[i] != '\n' {
+                i += 1;
+            }
+            for &ch in &content_chars[start..i] {
+                result.push(ch);
+            }
+            continue;
+        }
+
+        // ── 块注释（/* ... */）整段跳过 ──
+        if c == '/' && content_chars.get(i + 1) == Some(&'*') {
+            let start = i;
+            i = (i + 2).min(content_chars.len());
+            while i < content_chars.len()
+                && !(content_chars[i] == '*' && content_chars.get(i + 1) == Some(&'/'))
+            {
+                i += 1;
+            }
+            i = (i + 2).min(content_chars.len());
+            for &ch in &content_chars[start..i] {
+                result.push(ch);
+            }
+            continue;
+        }
+
+        // ── 双引号字符串字面量整段跳过（含转义）──
+        if c == '"' {
+            let start = i;
+            i += 1;
+            while i < content_chars.len() && content_chars[i] != '"' {
+                if content_chars[i] == '\\' {
+                    i += 1; // 跳过转义字符
+                }
+                i += 1;
+            }
+            if i < content_chars.len() {
+                i += 1; // 含闭合引号
+            }
+            for &ch in &content_chars[start..i] {
+                result.push(ch);
+            }
+            continue;
+        }
+
+        // ── 单引号短字符字面量（'x'、'\n'）跳过；未闭合视为普通语法（Rust 生命周期）──
+        if c == '\'' {
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < content_chars.len() && j - i <= 12 {
+                if content_chars[j] == '\\' {
+                    j += 2;
+                    continue;
+                }
+                if content_chars[j] == '\'' {
+                    j += 1;
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if closed && j <= content_chars.len() {
+                for &ch in &content_chars[i..j] {
+                    result.push(ch);
+                }
+                i = j;
+                continue;
+            }
+            // 未闭合：当普通字符处理
+            result.push(c);
+            i += 1;
+            continue;
+        }
+
         // 检查从 i 位置开始的子串是否匹配 target
         if i + target_len <= content_chars.len()
             && content_chars[i..i + target_len] == target_chars
@@ -6568,8 +6806,19 @@ async fn execute_search_files(
     }
 
     let count = matched_files.len();
+    // v1.0.224：展示上限——`**/*` 类宽泛 pattern 在大项目可能命中数万文件，
+    // 全量 join 会撑爆上下文。最多展示 500 条并说明总数。
+    const MAX_SHOWN: usize = 500;
     let result = if matched_files.is_empty() {
         format!("no files match '{}'", pattern)
+    } else if count > MAX_SHOWN {
+        format!(
+            "{} files found (showing first {}):\n{}\n... 还有 {} 个未展示，请用更精确的 pattern 缩小范围",
+            count,
+            MAX_SHOWN,
+            matched_files[..MAX_SHOWN].join("\n"),
+            count - MAX_SHOWN
+        )
     } else {
         format!(
             "{} files found:\n{}",
@@ -6578,7 +6827,7 @@ async fn execute_search_files(
         )
     };
 
-    Ok(ToolExecutionResult::success("search_files", result))
+    Ok(ToolExecutionResult::success("search_files", truncate_output_smart(&result, 50000)))
 }
 
 /// 执行 search_content：搜索文件内容
@@ -6644,14 +6893,40 @@ async fn execute_search_content_with_ripgrep(
         message: format!("ripgrep execution failed: {}", e),
     })?;
 
+    // v1.0.224：补上 exit code 2 检查。旧实现不检查退出码，rg 出错（非法 glob/
+    // 参数错误等）时 stdout 为空，会被误报成"无匹配"——假阴性误导模型。
+    let exit_code = output.status.code().unwrap_or(-1);
+    if exit_code == 2 {
+        let stderr = crate::decode_output(&output.stderr);
+        return Err(ToolError::ExecutionFailed {
+            tool: "search_content".to_string(),
+            message: format!("ripgrep error: {}", stderr.trim()),
+        });
+    }
+
     let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     let result = if stdout.is_empty() {
-        format!("no matches for '{}'", pattern)
+        let warn_note = if !stderr.trim().is_empty() {
+            format!("\n[stderr] {}", stderr.trim())
+        } else {
+            String::new()
+        };
+        format!("no matches for '{}'{}", pattern, warn_note)
     } else {
-        let lines: Vec<&str> = stdout.lines().take(100).collect();
-        let count = lines.len();
-        format!("{} matches (showing first {}):\n{}", count, count, lines.join("\n"))
+        // v1.0.224：计数修正——报告真实总数，超过 100 条时说明截断情况
+        let all_lines: Vec<&str> = stdout.lines().collect();
+        let total = all_lines.len();
+        let shown: Vec<&str> = all_lines.iter().take(100).copied().collect();
+        if total > shown.len() {
+            format!(
+                "{} matches (showing first {}):\n{}\n... 还有 {} 条未展示，可用 glob 缩小范围或更换更精确的 pattern",
+                total, shown.len(), shown.join("\n"), total - shown.len()
+            )
+        } else {
+            format!("{} matches:\n{}", total, shown.join("\n"))
+        }
     };
 
     Ok(ToolExecutionResult::success("search_content", truncate_output_smart(&result, 50000)))
@@ -6731,7 +7006,7 @@ async fn execute_search_content_fallback(
                 };
                 // 二进制文件检测：检查前 8KB 是否包含 null 字节
                 let check_len = raw_bytes.len().min(8192);
-                if raw_bytes.len() >= 4 && raw_bytes[..check_len].contains(&0x00) {
+                if raw_bytes[..check_len].contains(&0x00) {
                     continue;
                 }
                 let file_content = crate::decode_output(&raw_bytes);
@@ -6987,6 +7262,30 @@ fn contains_inline_code_execution(cmd: &str) -> bool {
     match re {
         Some(r) => r.is_match(cmd),
         None => false,
+    }
+}
+
+/// v1.0.224：检查专用工具依赖的外部程序（git/gh 等）是否在命令白名单中。
+/// 白名单未配置（None）时不限制；配置后支持精确名（"git"）与前缀通配（"git*"）。
+/// 用于让 git_* / create_pull_request 等专用工具与 run_command 走同一策略。
+fn check_process_whitelist(
+    context: &ToolContext,
+    program: &str,
+    tool_name: &str,
+) -> ToolResult<()> {
+    let Some(allowed) = &context.allowed_commands else {
+        return Ok(());
+    };
+    let matched = allowed.iter().any(|p| {
+        p == program || (p.ends_with('*') && program.starts_with(p.trim_end_matches('*')))
+    });
+    if matched {
+        Ok(())
+    } else {
+        Err(ToolError::PermissionDenied(format!(
+            "{}: 命令 '{}' 不在白名单中（专用 git/gh 工具与 run_command 受同一白名单约束）。允许的命令: {:?}",
+            tool_name, program, allowed
+        )))
     }
 }
 
@@ -8260,6 +8559,32 @@ async fn execute_git_status(
     Ok(ToolExecutionResult::success("git_status", stdout.to_string()))
 }
 
+/// v1.0.224：按字节上限流式读取响应体，避免超大响应（下载链接/日志端点）一次性
+/// 读入内存后再截断的浪费与 OOM 风险。返回 (解码文本, 是否因超限截断)。
+async fn read_response_body_capped(
+    mut response: reqwest::Response,
+    cap_bytes: usize,
+) -> Result<(String, bool), String> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() + chunk.len() > cap_bytes {
+                    let remain = cap_bytes.saturating_sub(buf.len());
+                    buf.extend_from_slice(&chunk[..remain]);
+                    truncated = true;
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(format!("读取响应体失败: {}", e)),
+        }
+    }
+    Ok((crate::decode_output(&buf), truncated))
+}
+
 /// 执行 web_search：通过 DuckDuckGo HTML 接口搜索互联网
 ///
 /// 参数: query (必须), num (可选, 默认 5)
@@ -8301,16 +8626,33 @@ async fn execute_web_search(
             })?,
     };
 
-    let html = tokio::select! {
+    // v1.0.224：状态码检查。DDG 限流（403/429）或网关错误时旧实现会解析错误页并
+    // 误报"未找到搜索结果"——假阴性误导模型。明确报出状态码与应对建议。
+    let status = response.status();
+    if !status.is_success() {
+        return Ok(ToolExecutionResult::failure(
+            "web_search",
+            format!(
+                "搜索引擎返回 HTTP {}（{}）。可能被限流或网络受限，请稍后重试、简化查询关键词，或改用 web_fetch 直接访问目标页面。",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("未知原因")
+            ),
+        ));
+    }
+
+    // v1.0.224：响应体流式读取 + 2MB 上限（搜索结果页远小于此，防止异常大响应）
+    let (html, _body_truncated) = tokio::select! {
         _ = context.cancellation_token.cancelled() => {
             return Ok(ToolExecutionResult::failure(
                 "web_search",
                 "读取搜索结果被用户取消".to_string(),
             ));
         }
-        res = response.text() => res.map_err(|e| ToolError::ExecutionFailed {
-            tool: "web_search".to_string(),
-            message: format!("读取响应失败: {}", e),
+        res = read_response_body_capped(response, 2 * 1024 * 1024) => res.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "web_search".to_string(),
+                message: e,
+            }
         })?,
     };
 
@@ -8557,21 +8899,61 @@ async fn execute_web_fetch(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_lowercase();
-    let content = tokio::select! {
+
+    // v1.0.224：非成功状态码（4xx/5xx）不再把错误页当正文返回。
+    // 旧实现 404/500 时会把错误页 HTML 转成 markdown"成功"返回，误导模型。
+    if !status.is_success() {
+        let snippet = read_response_body_capped(response, 1024)
+            .await
+            .map(|(t, _)| truncate_output_smart(&t, 300).to_string())
+            .unwrap_or_default();
+        return Ok(ToolExecutionResult::failure(
+            "web_fetch",
+            format!(
+                "HTTP 请求失败（状态码 {} {}）。请确认 URL 是否正确；若确认可达请检查参数。错误页片段: {}",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or(""),
+                snippet.trim()
+            ),
+        ));
+    }
+
+    // v1.0.224：二进制/非文本内容类型直接拒绝，避免把图片/压缩包等读成乱码文本
+    if content_type.starts_with("image/")
+        || content_type.starts_with("video/")
+        || content_type.starts_with("audio/")
+        || content_type.contains("application/octet-stream")
+        || content_type.contains("application/pdf")
+        || content_type.contains("application/zip")
+        || content_type.contains("application/x-tar")
+    {
+        return Ok(ToolExecutionResult::failure(
+            "web_fetch",
+            format!(
+                "目标 URL 返回二进制内容（Content-Type: {}），web_fetch 仅支持文本类内容。",
+                content_type
+            ),
+        ));
+    }
+
+    // v1.0.224：响应体流式读取 + 10MB 上限，避免下载链接/超大页面一次性读入内存
+    let (content, body_truncated) = tokio::select! {
         _ = context.cancellation_token.cancelled() => {
             return Ok(ToolExecutionResult::failure(
                 "web_fetch",
                 "读取响应被用户取消".to_string(),
             ));
         }
-        res = response.text() => res.map_err(|e| ToolError::ExecutionFailed {
-            tool: "web_fetch".to_string(),
-            message: format!("读取响应失败: {}", e),
+        res = read_response_body_capped(response, 10 * 1024 * 1024) => res.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "web_fetch".to_string(),
+                message: e,
+            }
         })?,
     };
 
     // 按格式处理内容
-    let processed = match format {
+    let mut processed = match format {
         "raw" => content,
         "text" => html_to_text(&content),
         _ => {
@@ -8583,6 +8965,9 @@ async fn execute_web_fetch(
             }
         }
     };
+    if body_truncated {
+        processed.push_str("\n\n[注] 响应体超过 10MB 读取上限，仅保留前 10MB 内容。");
+    }
 
     Ok(ToolExecutionResult::success(
         "web_fetch",
@@ -8718,17 +9103,32 @@ async fn execute_http_request(
     let status = response.status();
     let status_code = status.as_u16();
 
-    // 收集响应头
+    // 收集响应头（v1.0.224：敏感头脱敏，避免 Set-Cookie/Authorization 等凭证
+    // 明文进入模型上下文与会话记录）
     let response_headers: Vec<String> = response
         .headers()
         .iter()
-        .map(|(k, v)| format!("{}: {}", k, v.to_str().unwrap_or("<binary>")))
+        .map(|(k, v)| {
+            let name_lower = k.as_str().to_lowercase();
+            let sensitive = matches!(
+                name_lower.as_str(),
+                "set-cookie" | "authorization" | "proxy-authorization" | "cookie" | "x-api-key" | "x-auth-token"
+            );
+            if sensitive {
+                format!("{}: ***", k)
+            } else {
+                format!("{}: {}", k, v.to_str().unwrap_or("<binary>"))
+            }
+        })
         .collect();
 
-    let body = response.text().await.map_err(|e| ToolError::ExecutionFailed {
-        tool: "http_request".to_string(),
-        message: format!("读取响应体失败: {}", e),
-    })?;
+    // v1.0.224：响应体流式读取 + 10MB 上限，避免超大响应一次性读入内存
+    let (body, body_truncated) = read_response_body_capped(response, 10 * 1024 * 1024)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "http_request".to_string(),
+            message: e,
+        })?;
 
     // 截断响应体避免 token 爆炸
     let truncated_body = truncate_output_smart(&body, 50_000);
@@ -8743,6 +9143,9 @@ async fn execute_http_request(
     }
     result.push_str("\nResponse Body:\n");
     result.push_str(&truncated_body);
+    if body_truncated {
+        result.push_str("\n\n[注] 响应体超过 10MB 读取上限，仅保留前 10MB 内容。");
+    }
 
     Ok(ToolExecutionResult::success("http_request", result))
 }
@@ -10378,16 +10781,41 @@ async fn execute_create_directory(
 
 /// 执行 move_file：移动/重命名文件
 ///
-/// 参数: source (必须), destination (必须)
+/// 参数: source (必须), destination (必须), overwrite (可选, 默认 false)
 async fn execute_move_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
     let source = get_source_arg(args)?;
     let destination = get_destination_arg(args)?;
+    let overwrite = get_optional_bool_arg(args, "overwrite").unwrap_or(false);
 
     let src_path = resolve_path(source, context)?;
     let dst_path = resolve_path(destination, context)?;
+
+    // 源不存在：给出清晰错误（M3 配套，防止模型臆造路径反复失败）
+    if !src_path.exists() {
+        return Err(ToolError::ExecutionFailed {
+            tool: "move_file".to_string(),
+            message: format!(
+                "源文件 '{}' 不存在。请先用 list_directory 确认源路径。",
+                src_path.display()
+            ),
+        });
+    }
+
+    // M3 修复：目标已存在时默认拒绝（Windows 的 rename 会静默替换同名目标，
+    // 拼错目标路径即静默毁掉既有文件），需显式 overwrite=true 才覆盖
+    if dst_path.exists() && !overwrite {
+        return Err(ToolError::ExecutionFailed {
+            tool: "move_file".to_string(),
+            message: format!(
+                "目标 '{}' 已存在，为防止误覆盖已拒绝移动。确认要覆盖请加参数 overwrite=true，\
+                 或换一个目标路径。",
+                dst_path.display()
+            ),
+        });
+    }
 
     // 确保目标父目录存在
     if let Some(parent) = dst_path.parent() {
@@ -10399,40 +10827,91 @@ async fn execute_move_file(
         })?;
     }
 
-    tokio::fs::rename(&src_path, &dst_path).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "move_file".to_string(),
-            message: format!(
-                "移动文件 '{}' -> '{}' 失败: {}",
-                src_path.display(),
-                dst_path.display(),
-                e
-            ),
+    // L5 修复：跨卷/跨盘符移动时 rename 失败（os error 17），降级为 copy + delete
+    if let Err(e) = tokio::fs::rename(&src_path, &dst_path).await {
+        if e.raw_os_error() == Some(17) || e.raw_os_error() == Some(18) {
+            // EXDEV：跨设备链接，降级为复制后删除源
+            tokio::fs::copy(&src_path, &dst_path).await.map_err(|copy_err| {
+                ToolError::ExecutionFailed {
+                    tool: "move_file".to_string(),
+                    message: format!(
+                        "跨盘符移动降级复制失败 '{}' -> '{}': {}",
+                        src_path.display(),
+                        dst_path.display(),
+                        copy_err
+                    ),
+                }
+            })?;
+            tokio::fs::remove_file(&src_path).await.map_err(|del_err| {
+                ToolError::ExecutionFailed {
+                    tool: "move_file".to_string(),
+                    message: format!(
+                        "跨盘符移动已完成复制但删除源文件失败 '{}': {}",
+                        src_path.display(),
+                        del_err
+                    ),
+                }
+            })?;
+        } else {
+            return Err(ToolError::ExecutionFailed {
+                tool: "move_file".to_string(),
+                message: format!(
+                    "移动文件 '{}' -> '{}' 失败: {}",
+                    src_path.display(),
+                    dst_path.display(),
+                    e
+                ),
+            });
         }
-    })?;
+    }
 
     Ok(ToolExecutionResult::success(
         "move_file",
         format!(
-            "成功移动文件: {} -> {}",
+            "成功移动文件: {} -> {}{}",
             src_path.display(),
-            dst_path.display()
+            dst_path.display(),
+            if overwrite && dst_path.exists() { "（已覆盖已存在的目标）" } else { "" }
         ),
     ))
 }
 
 /// 执行 copy_file：复制文件
 ///
-/// 参数: source (必须), destination (必须)
+/// 参数: source (必须), destination (必须), overwrite (可选, 默认 false)
 async fn execute_copy_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
     let source = get_source_arg(args)?;
     let destination = get_destination_arg(args)?;
+    let overwrite = get_optional_bool_arg(args, "overwrite").unwrap_or(false);
 
     let src_path = resolve_path(source, context)?;
     let dst_path = resolve_path(destination, context)?;
+
+    // 源不存在：给出清晰错误
+    if !src_path.exists() {
+        return Err(ToolError::ExecutionFailed {
+            tool: "copy_file".to_string(),
+            message: format!(
+                "源文件 '{}' 不存在。请先用 list_directory 确认源路径。",
+                src_path.display()
+            ),
+        });
+    }
+
+    // M3 修复：目标已存在时默认拒绝，需显式 overwrite=true 才覆盖
+    if dst_path.exists() && !overwrite {
+        return Err(ToolError::ExecutionFailed {
+            tool: "copy_file".to_string(),
+            message: format!(
+                "目标 '{}' 已存在，为防止误覆盖已拒绝复制。确认要覆盖请加参数 overwrite=true，\
+                 或换一个目标路径。",
+                dst_path.display()
+            ),
+        });
+    }
 
     // 确保目标父目录存在
     if let Some(parent) = dst_path.parent() {
@@ -10459,9 +10938,10 @@ async fn execute_copy_file(
     Ok(ToolExecutionResult::success(
         "copy_file",
         format!(
-            "成功复制文件: {} -> {}",
+            "成功复制文件: {} -> {}{}",
             src_path.display(),
-            dst_path.display()
+            dst_path.display(),
+            if overwrite { "（已覆盖已存在的目标）" } else { "" }
         ),
     ))
 }
@@ -10477,6 +10957,14 @@ async fn execute_get_file_info(
 
     let full_path = resolve_path(file_path, context)?;
 
+    // L3 修复：tokio::fs::metadata 跟随符号链接，is_symlink() 恒为 false（死代码）。
+    // 改用 symlink_metadata 判定链接本身，并顺带显示链接目标。
+    let symlink_meta = tokio::fs::symlink_metadata(&full_path).await;
+    let is_symlink = symlink_meta
+        .as_ref()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+
     let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "get_file_info".to_string(),
@@ -10484,10 +10972,19 @@ async fn execute_get_file_info(
         }
     })?;
 
-    let file_type = if metadata.is_dir() {
-        "目录"
-    } else if metadata.is_symlink() {
+    let link_target = if is_symlink {
+        tokio::fs::read_link(&full_path)
+            .await
+            .map(|t| format!(" -> {}", t.display()))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let file_type = if is_symlink {
         "符号链接"
+    } else if metadata.is_dir() {
+        "目录"
     } else {
         "文件"
     };
@@ -10510,6 +11007,11 @@ async fn execute_get_file_info(
         modified,
         readonly
     );
+    let result = if is_symlink {
+        format!("{}{}", result, link_target)
+    } else {
+        result
+    };
 
     Ok(ToolExecutionResult::success("get_file_info", result))
 }
@@ -10570,6 +11072,23 @@ async fn execute_read_file_lines(
         full_path.display()
     );
 
+    // ── 大小预检（防 OOM）：与 read_file 一致的内存安全上限 ──
+    if let Ok(meta) = tokio::fs::metadata(&full_path).await {
+        let hard_cap_bytes: u64 = 512 * 1024 * 1024;
+        if meta.len() > hard_cap_bytes {
+            return Err(ToolError::ExecutionFailed {
+                tool: "read_file_lines".to_string(),
+                message: format!(
+                    "文件 '{}' 大小约 {} MB，超过 {} MB 内存安全上限。请用 search_in_file / grep_search \
+                     按关键词定位，再用更小的行范围读取。",
+                    full_path.display(),
+                    meta.len() / (1024 * 1024),
+                    hard_cap_bytes / (1024 * 1024)
+                ),
+            });
+        }
+    }
+
     // 二进制文件检测 + 多编码支持：先读取原始字节
     let raw_bytes = tokio::fs::read(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
@@ -10579,7 +11098,7 @@ async fn execute_read_file_lines(
     })?;
     // 检查前 8KB 是否包含 null 字节（二进制文件的典型特征）
     let check_len = raw_bytes.len().min(8192);
-    if raw_bytes.len() >= 4 && raw_bytes[..check_len].contains(&0x00) {
+    if raw_bytes[..check_len].contains(&0x00) {
         return Err(ToolError::ExecutionFailed {
             tool: "read_file_lines".to_string(),
             message: format!(
@@ -10598,10 +11117,13 @@ async fn execute_read_file_lines(
     let end_idx = end_line.min(total_lines);
 
     if start_idx >= total_lines {
-        return Ok(ToolExecutionResult::success(
-            "read_file_lines",
-            format!("文件共 {} 行，起始行 {} 超出范围", total_lines, start_line),
-        ));
+        return Err(ToolError::InvalidArguments {
+            tool: "read_file_lines".to_string(),
+            message: format!(
+                "start_line ({}) 超出文件总行数 {}（行号为 1-based，合法范围 1..={}）。请调整行范围后重试。",
+                start_line, total_lines, total_lines
+            ),
+        });
     }
 
     // 带行号输出
@@ -10611,13 +11133,26 @@ async fn execute_read_file_lines(
         .map(|(i, line)| format!("{}→{}", start_idx + i + 1, line))
         .collect();
 
+    // 输出预算：超长范围按字节截断，避免单次结果撑爆上下文（与 read_file 一致）
+    let joined_lines = result_lines.join("\n");
+    let (output_body, out_truncated) = if context.max_file_read_size > 0
+        && joined_lines.len() > context.max_file_read_size
+    {
+        (
+            safe_truncate(&joined_lines, context.max_file_read_size).to_string(),
+            true,
+        )
+    } else {
+        (joined_lines, false)
+    };
+
     // 计算元信息
     let file_name = full_path.file_name().and_then(|n| n.to_str()).unwrap_or("unknown");
     let actual_read_end = end_idx.min(total_lines);
     let is_full_range = start_idx == 0 && actual_read_end >= total_lines;
     let status = if is_full_range { "COMPLETE" } else { "PARTIAL" };
 
-    let result = format!(
+    let mut result = format!(
         "[FILE_READ_META: file='{}', total_lines={}, read_range={}-{}, status={}]\n{} ({}行, {}-{}行):\n{}",
         file_name,
         total_lines,
@@ -10628,8 +11163,14 @@ async fn execute_read_file_lines(
         total_lines,
         start_idx + 1,
         end_idx,
-        result_lines.join("\n")
+        output_body
     );
+    if out_truncated {
+        result.push_str(&format!(
+            "\n\n[输出已按 {} 字节预算截断。请缩小 start_line/end_line 范围后分片读取。]",
+            context.max_file_read_size
+        ));
+    }
 
     Ok(ToolExecutionResult::success(
         "read_file_lines",
@@ -10657,6 +11198,17 @@ async fn execute_file_index(
         ));
     }
 
+    // v1.0.224：目录参数直接给出清晰指引（旧实现对目录 read 会报 os error 5）
+    if full_path.is_dir() {
+        return Err(ToolError::InvalidArguments {
+            tool: "file_index".to_string(),
+            message: format!(
+                "'{}' 是目录而非文件。请用 list_directory 查看目录内容，或用 glob 定位具体文件。",
+                full_path.display()
+            ),
+        });
+    }
+
     let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "file_index".to_string(),
@@ -10664,8 +11216,23 @@ async fn execute_file_index(
         }
     })?;
 
-    let content = match tokio::fs::read_to_string(&full_path).await {
-        Ok(c) => c,
+    // 大小预检（防 OOM）：与 read_file 一致的内存安全上限
+    let hard_cap_bytes: u64 = 512 * 1024 * 1024;
+    if metadata.len() > hard_cap_bytes {
+        return Err(ToolError::ExecutionFailed {
+            tool: "file_index".to_string(),
+            message: format!(
+                "文件 '{}' 大小约 {} MB，超过 {} MB 内存安全上限，无法建立索引。请用 search_in_file 检索关键词。",
+                full_path.display(),
+                metadata.len() / (1024 * 1024),
+                hard_cap_bytes / (1024 * 1024)
+            ),
+        });
+    }
+
+    // v1.0.224：二进制检测 + 多编码解码（GBK 等传统编码文件同样可建立索引）
+    let raw_bytes = match tokio::fs::read(&full_path).await {
+        Ok(b) => b,
         Err(e) => {
             tracing::warn!("file_index 跳过无法读取的文件 '{}': {}", full_path.display(), e);
             return Ok(ToolExecutionResult::failure(
@@ -10674,6 +11241,14 @@ async fn execute_file_index(
             ));
         }
     };
+    let check_len = raw_bytes.len().min(8192);
+    if raw_bytes[..check_len].contains(&0x00) {
+        return Ok(ToolExecutionResult::failure(
+            "file_index",
+            format!("文件 '{}' 是二进制文件，无法建立文本索引", full_path.display()),
+        ));
+    }
+    let content = crate::decode_output(&raw_bytes);
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
 
@@ -10759,15 +11334,27 @@ async fn execute_search_in_file(
         return search_in_directory(&full_path, file_path, query, context_lines, max_results).await;
     }
 
-    let content = match tokio::fs::read_to_string(&full_path).await {
-        Ok(c) => c,
+    // v1.0.224：二进制检测 + 多编码解码（GBK 等传统编码文件同样可搜索）
+    let raw_bytes = match tokio::fs::read(&full_path).await {
+        Ok(b) => b,
         Err(e) => {
             return Ok(ToolExecutionResult::failure(
                 "search_in_file",
-                format!("读取文件失败: {}", e),
+                format!("读取文件 '{}' 失败: {}", full_path.display(), e),
             ));
         }
     };
+    let check_len = raw_bytes.len().min(8192);
+    if raw_bytes[..check_len].contains(&0x00) {
+        return Ok(ToolExecutionResult::failure(
+            "search_in_file",
+            format!(
+                "文件 '{}' 是二进制文件（包含 null 字节），无法作为文本搜索",
+                full_path.display()
+            ),
+        ));
+    }
+    let content = crate::decode_output(&raw_bytes);
 
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
@@ -10927,9 +11514,15 @@ async fn search_in_directory(
         if total_matches >= max_results {
             break;
         }
-        let Ok(content) = tokio::fs::read_to_string(file).await else {
-            continue; // 二进制/编码异常文件跳过，不中断整体搜索
+        // v1.0.224：多编码解码（GBK 等文件同样可搜索）+ 二进制跳过
+        let Ok(raw) = tokio::fs::read(file).await else {
+            continue; // 读取失败跳过，不中断整体搜索
         };
+        let check_len = raw.len().min(8192);
+        if raw[..check_len].contains(&0x00) {
+            continue; // 二进制文件跳过
+        }
+        let content = crate::decode_output(&raw);
         let lines: Vec<&str> = content.lines().collect();
         for (i, line) in lines.iter().enumerate() {
             if line.to_lowercase().contains(&query_lower) {
@@ -12390,11 +12983,28 @@ async fn execute_grep_with_ripgrep(
         .or_else(|| get_optional_string_arg(args, "include"))
         .or_else(|| get_optional_string_arg(args, "glob"));
 
+    // v1.0.224：正则合法性预检。模型常把字面量文本（如 `foo(`、`a|b.txt`）当正则传，
+    // rg 会以 exit 2 报错。此处先用 regex crate 预编译：非法正则自动降级为
+    // --fixed-strings 字面量匹配，并在结果中标注，保证首次调用即有可用结果。
+    let (use_fixed_strings, regex_note) = match regex::Regex::new(pattern) {
+        Ok(_) => (false, String::new()),
+        Err(e) => (
+            true,
+            format!(
+                "[提示] pattern '{}' 不是合法正则（{}），已自动按字面量文本匹配。\n",
+                pattern, e
+            ),
+        ),
+    };
+
     let mut cmd = command_no_window("rg");
     cmd.arg("--color=never")
        .arg("--max-count=50")
-       .arg("--max-filesize=10M")
-       .arg("-e")
+       .arg("--max-filesize=10M");
+    if use_fixed_strings {
+        cmd.arg("--fixed-strings");
+    }
+    cmd.arg("-e")
        .arg(pattern);
 
     cmd.arg("--glob")
@@ -12434,13 +13044,30 @@ async fn execute_grep_with_ripgrep(
     }
 
     let stdout = crate::decode_output(&output.stdout);
+    let stderr = crate::decode_output(&output.stderr);
 
     let result = if stdout.is_empty() {
-        format!("no matches for '{}'", pattern)
+        // v1.0.224：exit 1 = 无匹配（正常）；若同时有 stderr 告警（如个别目录无权限），
+        // 附带说明避免模型误以为全部目录都已搜索。
+        let warn_note = if !stderr.trim().is_empty() {
+            format!("\n[stderr] {}", stderr.trim())
+        } else {
+            String::new()
+        };
+        format!("{}no matches for '{}'{}", regex_note, pattern, warn_note)
     } else {
-        let lines: Vec<&str> = stdout.lines().take(100).collect();
-        let count = lines.len();
-        format!("{} matches (showing first {}):\n{}", count, count, lines.join("\n"))
+        // v1.0.224：计数修正——旧实现把"展示的行数"当"匹配总数"，超过 100 条时误导。
+        let all_lines: Vec<&str> = stdout.lines().collect();
+        let total = all_lines.len();
+        let shown: Vec<&str> = all_lines.iter().take(100).copied().collect();
+        if total > shown.len() {
+            format!(
+                "{}{} matches (showing first {}):\n{}\n... 还有 {} 条未展示，可用 file_pattern 缩小范围或更换更精确的 pattern",
+                regex_note, total, shown.len(), shown.join("\n"), total - shown.len()
+            )
+        } else {
+            format!("{}{} matches:\n{}", regex_note, total, shown.join("\n"))
+        }
     };
 
     Ok(ToolExecutionResult::success("grep_search", truncate_output_smart(&result, 50000)))
@@ -12454,7 +13081,22 @@ async fn execute_grep_fallback(
     case_insensitive: bool,
 ) -> ToolResult<ToolExecutionResult> {
     // 编译正则表达式
-    let re = regex::RegexBuilder::new(pattern)
+    // v1.0.224：与 rg 路径对齐——非法正则自动降级为字面量匹配（regex::escape），
+    // 而非直接报错。模型传 `foo(` 这类文本时两条执行路径行为一致。
+    let (effective_pattern, literal_note) = match regex::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+    {
+        Ok(_) => (pattern.to_string(), String::new()),
+        Err(e) => (
+            regex::escape(pattern),
+            format!(
+                "[提示] pattern '{}' 不是合法正则（{}），已自动按字面量文本匹配。\n",
+                pattern, e
+            ),
+        ),
+    };
+    let re = regex::RegexBuilder::new(&effective_pattern)
         .case_insensitive(case_insensitive)
         .build()
         .map_err(|e| ToolError::InvalidArguments {
@@ -12513,7 +13155,7 @@ async fn execute_grep_fallback(
                 };
                 // 二进制文件检测：检查前 8KB 是否包含 null 字节
                 let check_len = raw_bytes.len().min(8192);
-                if raw_bytes.len() >= 4 && raw_bytes[..check_len].contains(&0x00) {
+                if raw_bytes[..check_len].contains(&0x00) {
                     continue;
                 }
                 let file_content = crate::decode_output(&raw_bytes);
@@ -12541,15 +13183,16 @@ async fn execute_grep_fallback(
     let count = results.len();
     let truncated = count >= MAX_RESULTS;
     let result = if results.is_empty() {
-        format!("no matches for '{}'", pattern)
+        format!("{}no matches for '{}'", literal_note, pattern)
     } else if truncated {
         format!(
-            "{} matches (limit {}, results may be truncated):\n{}",
-            count, MAX_RESULTS, results.join("\n")
+            "{}{} matches (limit {}, results may be truncated):\n{}",
+            literal_note, count, MAX_RESULTS, results.join("\n")
         )
     } else {
         format!(
-            "{} matches:\n{}",
+            "{}{} matches:\n{}",
+            literal_note,
             count,
             results.join("\n")
         )
@@ -13578,23 +14221,38 @@ async fn execute_clipboard_read(
 ) -> ToolResult<ToolExecutionResult> {
     #[cfg(target_os = "windows")]
     {
-        let output = command_no_window("powershell")
-            .args(["-NoProfile", "-command", "Get-Clipboard -Raw"])
-            .output()
-            .await
-            .map_err(|e| ToolError::ExecutionFailed {
-                tool: "clipboard_read".to_string(),
-                message: format!("调用 PowerShell 失败: {}", e),
-            })?;
+        // v1.0.224：显式声明 UTF-8 输出编码，中文剪贴板内容不再依赖系统 OEM
+        // 代码页输出导致乱码；外加 15s 超时防 PowerShell 异常挂起。
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            command_no_window("powershell").args([
+                "-NoProfile",
+                "-command",
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+            ]).output(),
+        )
+        .await
+        .map_err(|_| ToolError::TimeoutError("clipboard_read: 读取剪贴板超时（15s）".to_string()))?
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "clipboard_read".to_string(),
+            message: format!("调用 PowerShell 失败: {}", e),
+        })?;
 
         if !output.status.success() {
+            let stderr = crate::decode_output(&output.stderr);
             return Ok(ToolExecutionResult::failure(
                 "clipboard_read",
-                "读取剪贴板失败".to_string(),
+                format!("读取剪贴板失败: {}", stderr.trim()),
             ));
         }
 
         let content = crate::decode_output(&output.stdout).to_string();
+        if content.trim().is_empty() {
+            return Ok(ToolExecutionResult::success(
+                "clipboard_read",
+                "（剪贴板当前为空）".to_string(),
+            ));
+        }
         Ok(ToolExecutionResult::success(
             "clipboard_read",
             truncate_output_smart(&content, 50000),
@@ -13628,18 +14286,38 @@ async fn execute_clipboard_write(
 
     #[cfg(target_os = "windows")]
     {
-        // PowerShell 中单引号需要转义为两个单引号
-        let escaped = text.replace('\'', "''");
-        let ps_command = format!("Set-Clipboard -Value '{}'", escaped);
-
-        let output = command_no_window("powershell")
-            .args(["-NoProfile", "-command", &ps_command])
-            .output()
-            .await
+        // v1.0.224：改用 stdin 管道传输内容。旧实现把文本拼进 -command 参数：
+        // 1. 受 Windows 命令行 ~32KB 长度限制，长文本（整段代码）直接失败
+        // 2. 显式声明 UTF-8 输入编码，中文不再依赖系统 OEM 代码页
+        let ps_script =
+            "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; $input | Set-Clipboard";
+        let mut child = command_no_window("powershell")
+            .args(["-NoProfile", "-command", ps_script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|e| ToolError::ExecutionFailed {
                 tool: "clipboard_write".to_string(),
                 message: format!("调用 PowerShell 失败: {}", e),
             })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(text.as_bytes()).await;
+            // stdin 随变量 drop 关闭，$input 流结束，Set-Clipboard 正常收尾
+        }
+
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            child.wait_with_output(),
+        )
+        .await
+        .map_err(|_| ToolError::TimeoutError("clipboard_write: 写入剪贴板超时（15s）".to_string()))?
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "clipboard_write".to_string(),
+            message: format!("等待 PowerShell 完成失败: {}", e),
+        })?;
 
         if !output.status.success() {
             let stderr = crate::decode_output(&output.stderr);
@@ -14946,6 +15624,64 @@ mod tests {
         assert!(content.contains("a.txt"));
         assert!(content.contains("c.txt"));
         assert!(!content.contains("b.txt"));
+    }
+
+    /// v1.0.224：grep_search 收到非法正则（如 `foo(`）时自动降级为字面量匹配，
+    /// rg 路径（--fixed-strings）与 fallback 路径（regex::escape）行为一致。
+    #[tokio::test]
+    async fn test_grep_search_invalid_regex_falls_back_to_literal() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("lit.txt"), "call foo(bar, baz)\nplain\n")
+            .await
+            .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("grep_search", &serde_json::json!({"pattern": "foo("}))
+            .await
+            .unwrap();
+        assert!(result.success, "非法正则应降级为字面量匹配而非报错: {:?}", result.content);
+        let content = result.content.unwrap();
+        assert!(content.contains("foo(bar"), "应按字面量命中: {}", content);
+        assert!(content.contains("字面量"), "应标注降级提示: {}", content);
+    }
+
+    /// v1.0.224：git/gh 专用工具纳入命令白名单——配置白名单但不含 git 时
+    /// git_status 应被拒绝；含 git 时放行；未配置白名单时不限制。
+    #[tokio::test]
+    async fn test_git_tools_respect_command_whitelist() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        // 场景 1：白名单不含 git → git_status 被拒绝
+        {
+            let mut ctx = test_context(temp_dir.path());
+            ctx.allowed_commands = Some(vec!["cargo".to_string(), "node".to_string()]);
+            let registry = Arc::new(ToolRegistry::default());
+            let executor = ToolExecutor::new(registry, ctx);
+            let result = executor
+                .execute("git_status", &serde_json::json!({}))
+                .await;
+            assert!(result.is_err(), "白名单不含 git 时应拒绝: {:?}", result);
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("白名单"), "错误信息应说明白名单限制: {}", err);
+        }
+
+        // 场景 2：白名单含 git* 通配 → git_status 放行（git 不存在时也不应报白名单错误）
+        {
+            let mut ctx = test_context(temp_dir.path());
+            ctx.allowed_commands = Some(vec!["git*".to_string()]);
+            let registry = Arc::new(ToolRegistry::default());
+            let executor = ToolExecutor::new(registry, ctx);
+            let result = executor
+                .execute("git_status", &serde_json::json!({}))
+                .await
+                .unwrap();
+            // 通过了白名单检查（无论 git 命令本身是否成功，都不应报"不在白名单中"）
+            let msg = format!("{:?}{:?}", result.error, result.content);
+            assert!(!msg.contains("白名单"), "git* 通配应放行: {}", msg);
+        }
     }
 
     // R22 回归：search_in_file 的搜索关键词参数必须同时兼容 `pattern` 与 `query`。
@@ -18846,6 +19582,58 @@ mod tests {
         assert!(content2.contains("l3") && !content2.contains("l2"), "标准命名应只含第3行: {}", content2);
     }
 
+    /// v1.0.224：read_file_lines 起始行越界 → 报错并附合法范围（而非静默返回空结果）
+    #[tokio::test]
+    async fn test_read_file_lines_start_out_of_range_errors() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("small.txt");
+        std::fs::write(&f, "l1\nl2\nl3").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "path": "small.txt",
+            "start_line": 10,
+            "end_line": 20
+        });
+        let result = execute_read_file_lines(&args, &context).await;
+        assert!(result.is_err(), "起始行越界应报错");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("总行数 3"), "错误信息应包含实际总行数: {}", err);
+        assert!(err.contains("1..=3"), "错误信息应包含合法范围: {}", err);
+    }
+
+    /// v1.0.224：file_index 收到目录参数 → 给出清晰指引（而非 os error 5 拒绝访问）
+    #[tokio::test]
+    async fn test_file_index_directory_arg_guidance() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp_dir.path().join("subdir")).unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({"file_path": "subdir"});
+        let result = execute_file_index(&args, &context).await;
+        assert!(result.is_err(), "目录参数应报错");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("目录"), "错误信息应说明是目录: {}", err);
+        assert!(err.contains("list_directory"), "应指引使用 list_directory: {}", err);
+    }
+
+    /// v1.0.224：search_in_file 支持 GBK 编码文件（多编码解码对称）
+    #[tokio::test]
+    async fn test_search_in_file_gbk_encoded() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("gbk.txt");
+        // "中文" 的 GBK 编码字节（非 UTF-8，read_to_string 会直接失败）
+        std::fs::write(&f, b"hello\n\xd6\xd0\xce\xc4 world\n").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({"file_path": "gbk.txt", "query": "中文"});
+        let result = execute_search_in_file(&args, &context).await.unwrap();
+        assert!(result.success, "GBK 文件应可搜索");
+        let content = result.content.unwrap();
+        assert!(content.contains("world"), "应命中 GBK 行及其上下文: {}", content);
+        assert!(content.contains("找到 1 个匹配"), "应报告 1 处匹配: {}", content);
+    }
+
     /// read_file 文件不存在时给出相似文件建议
     #[tokio::test]
     async fn test_read_file_not_found_suggests_similar() {
@@ -19275,5 +20063,132 @@ mod tests {
             eprintln!("{} expect={} actual={} | {}", status, expect_danger, actual, cmd.chars().take(100).collect::<String>());
             assert_eq!(actual, expect_danger, "命令: {}", cmd);
         }
+    }
+
+    // ── v1.0.224：move_file / copy_file 覆盖保护测试（M3 修复）──
+
+    #[tokio::test]
+    async fn test_move_file_refuses_overwrite_by_default() {
+        // 目标已存在且未声明 overwrite → 拒绝，两个文件都保持原状
+        let temp_dir = tempfile::tempdir().unwrap();
+        let src = temp_dir.path().join("src.txt");
+        let dst = temp_dir.path().join("dst.txt");
+        tokio::fs::write(&src, "SOURCE").await.unwrap();
+        tokio::fs::write(&dst, "DESTINATION").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+        let result = executor
+            .execute(
+                "move_file",
+                &serde_json::json!({"source": "src.txt", "destination": "dst.txt"}),
+            )
+            .await;
+
+        assert!(result.is_err(), "目标已存在时应默认拒绝（返回 Err）");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("overwrite=true"),
+            "错误信息应指引 overwrite 参数: {}", err);
+        // 原子性：源和目标都未被改动
+        assert_eq!(tokio::fs::read_to_string(&src).await.unwrap(), "SOURCE");
+        assert_eq!(tokio::fs::read_to_string(&dst).await.unwrap(), "DESTINATION");
+    }
+
+    #[tokio::test]
+    async fn test_move_file_overwrite_explicit() {
+        // 显式 overwrite=true → 允许覆盖
+        let temp_dir = tempfile::tempdir().unwrap();
+        let src = temp_dir.path().join("src.txt");
+        let dst = temp_dir.path().join("dst.txt");
+        tokio::fs::write(&src, "SOURCE").await.unwrap();
+        tokio::fs::write(&dst, "DESTINATION").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+        let result = executor
+            .execute(
+                "move_file",
+                &serde_json::json!({"source": "src.txt", "destination": "dst.txt", "overwrite": true}),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "显式 overwrite 应成功: {:?}", result.error);
+        assert_eq!(tokio::fs::read_to_string(&dst).await.unwrap(), "SOURCE");
+        assert!(!src.exists(), "移动后源文件应消失");
+    }
+
+    #[tokio::test]
+    async fn test_copy_file_refuses_overwrite_by_default() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let src = temp_dir.path().join("csrc.txt");
+        let dst = temp_dir.path().join("cdst.txt");
+        tokio::fs::write(&src, "SOURCE").await.unwrap();
+        tokio::fs::write(&dst, "DESTINATION").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+        let result = executor
+            .execute(
+                "copy_file",
+                &serde_json::json!({"source": "csrc.txt", "destination": "cdst.txt"}),
+            )
+            .await;
+
+        assert!(result.is_err(), "目标已存在时应默认拒绝（返回 Err）");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("overwrite=true"),
+            "错误信息应指引 overwrite 参数: {}", err);
+        assert_eq!(tokio::fs::read_to_string(&dst).await.unwrap(), "DESTINATION");
+        assert_eq!(tokio::fs::read_to_string(&src).await.unwrap(), "SOURCE");
+    }
+
+    #[tokio::test]
+    async fn test_copy_file_overwrite_explicit() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let src = temp_dir.path().join("csrc.txt");
+        let dst = temp_dir.path().join("cdst.txt");
+        tokio::fs::write(&src, "SOURCE").await.unwrap();
+        tokio::fs::write(&dst, "DESTINATION").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+        let result = executor
+            .execute(
+                "copy_file",
+                &serde_json::json!({"source": "csrc.txt", "destination": "cdst.txt", "overwrite": true}),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "显式 overwrite 应成功: {:?}", result.error);
+        assert_eq!(tokio::fs::read_to_string(&dst).await.unwrap(), "SOURCE");
+        assert_eq!(tokio::fs::read_to_string(&src).await.unwrap(), "SOURCE", "复制后源保留");
+    }
+
+    /// v1.0.224：read_file offset 越界 → 成功返回明确的空结果（TC-8.7 语义）
+    #[tokio::test]
+    async fn test_read_file_offset_beyond_returns_empty_success() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("short.txt");
+        tokio::fs::write(&file_path, "line1\nline2").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+        let result = executor
+            .execute(
+                "read_file",
+                &serde_json::json!({"file_path": "short.txt", "offset": 1000, "limit": 10}),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "offset 越界应返回成功而非报错: {:?}", result.error);
+        let content = result.content.unwrap_or_default();
+        assert!(
+            content.contains("未产生输出") && content.contains("共 2 行"),
+            "应说明行范围未命中且给出总行数: {}",
+            content
+        );
     }
 }

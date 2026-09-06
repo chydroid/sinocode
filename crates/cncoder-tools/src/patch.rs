@@ -159,6 +159,36 @@ fn normalize_path(path: &Path) -> std::path::PathBuf {
     components.iter().collect()
 }
 
+/// v1.0.224：编码对称读取——GBK 等传统编码文件同样可编辑（旧实现 read_to_string
+/// 直接失败），返回 (解码文本, 编码, BOM 标记) 供写回时保持一致。
+async fn read_file_for_patch(
+    full_path: &Path,
+) -> Result<(String, crate::FileEncoding, bool), ToolError> {
+    let bytes = tokio::fs::read(full_path).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })?;
+    Ok(crate::decode_with_encoding(&bytes))
+}
+
+/// v1.0.224：按原编码原子写回（与 read_file_for_patch 配对，保证读-改-写往返一致）。
+async fn write_file_for_patch(
+    full_path: &Path,
+    new_content: &str,
+    encoding: crate::FileEncoding,
+    has_bom: bool,
+) -> Result<(), ToolError> {
+    let bytes = crate::encode_with_encoding(new_content, encoding, has_bom);
+    crate::atomic_write_file(full_path, &bytes).await.map_err(|e| {
+        ToolError::ExecutionFailed {
+            tool: "apply_patch".to_string(),
+            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+        }
+    })
+}
+
 async fn apply_replace(
     context: &ToolContext,
     file_path: &str,
@@ -167,13 +197,8 @@ async fn apply_replace(
 ) -> Result<PatchResult, ToolError> {
     let full_path = resolve_patch_path(file_path, context)?;
 
-    // 读取文件
-    let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "apply_patch".to_string(),
-            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
-        }
-    })?;
+    // v1.0.224：编码对称读取——GBK 等传统编码文件同样可编辑，写回时保持原编码
+    let (content, encoding, has_bom) = read_file_for_patch(&full_path).await?;
 
     // 查找并替换
     let used_fuzzy_match = false;
@@ -205,13 +230,8 @@ async fn apply_replace(
                     new_content,
                     &content[orig_end..]
                 );
-                // 写入文件
-                crate::atomic_write_file(&full_path, new_file_content.as_bytes())
-                    .await
-                    .map_err(|e| ToolError::ExecutionFailed {
-                        tool: "apply_patch".to_string(),
-                        message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
-                    })?;
+                // 按原编码原子写回（v1.0.224 编码对称）
+                write_file_for_patch(&full_path, &new_file_content, encoding, has_bom).await?;
 
                 return Ok(PatchResult {
                     operation: "replace".to_string(),
@@ -246,13 +266,8 @@ async fn apply_replace(
     let new_file_content = content.replacen(old_content, new_content, 1);
     let _ = used_fuzzy_match; // 精确匹配路径不使用模糊标记
 
-    // 写入文件
-    crate::atomic_write_file(&full_path, new_file_content.as_bytes())
-        .await
-        .map_err(|e| ToolError::ExecutionFailed {
-            tool: "apply_patch".to_string(),
-            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
-        })?;
+    // 按原编码原子写回（v1.0.224 编码对称）
+    write_file_for_patch(&full_path, &new_file_content, encoding, has_bom).await?;
 
     Ok(PatchResult {
         operation: "replace".to_string(),
@@ -271,12 +286,8 @@ async fn apply_insert(
 ) -> Result<PatchResult, ToolError> {
     let full_path = resolve_patch_path(file_path, context)?;
 
-    let file_content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "apply_patch".to_string(),
-            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
-        }
-    })?;
+    // v1.0.224：编码对称读取（与 apply_replace 同策略）
+    let (file_content, encoding, has_bom) = read_file_for_patch(&full_path).await?;
 
     let matches: Vec<usize> = file_content.match_indices(after).map(|(i, _)| i).collect();
     if matches.is_empty() {
@@ -309,12 +320,8 @@ async fn apply_insert(
     new_content.push_str(content);
     new_content.push_str(&file_content[insert_pos..]);
 
-    crate::atomic_write_file(&full_path, new_content.as_bytes())
-        .await
-        .map_err(|e| ToolError::ExecutionFailed {
-            tool: "apply_patch".to_string(),
-            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
-        })?;
+    // 按原编码原子写回（v1.0.224 编码对称）
+    write_file_for_patch(&full_path, &new_content, encoding, has_bom).await?;
 
     Ok(PatchResult {
         operation: "insert".to_string(),
@@ -332,12 +339,8 @@ async fn apply_delete(
 ) -> Result<PatchResult, ToolError> {
     let full_path = resolve_patch_path(file_path, context)?;
 
-    let file_content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
-        ToolError::ExecutionFailed {
-            tool: "apply_patch".to_string(),
-            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
-        }
-    })?;
+    // v1.0.224：编码对称读取（与 apply_replace 同策略）
+    let (file_content, encoding, has_bom) = read_file_for_patch(&full_path).await?;
 
     if !file_content.contains(content) {
         return Err(ToolError::ExecutionFailed {
@@ -364,12 +367,8 @@ async fn apply_delete(
         new_content = new_content.replace("\n\n\n", "\n\n");
     }
 
-    crate::atomic_write_file(&full_path, new_content.as_bytes())
-        .await
-        .map_err(|e| ToolError::ExecutionFailed {
-            tool: "apply_patch".to_string(),
-            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
-        })?;
+    // 按原编码原子写回（v1.0.224 编码对称）
+    write_file_for_patch(&full_path, &new_content, encoding, has_bom).await?;
 
     Ok(PatchResult {
         operation: "delete".to_string(),
@@ -1071,5 +1070,64 @@ mod tests {
 
         let result = apply_patch_operation(&op, &test_context(dir.path())).await;
         assert!(result.is_err());
+    }
+
+    /// v1.0.224：编码对称往返——GBK 文件 replace 后仍是 GBK 字节（旧实现
+    /// read_to_string 直接失败，GBK 文件"能读不能改"）
+    #[tokio::test]
+    async fn test_apply_replace_gbk_encoding_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("gbk.txt");
+        // "你好 world" 的 GBK 编码（前 4 字节为 GBK，非 UTF-8）
+        let gbk_bytes: Vec<u8> = vec![0xC4, 0xE3, 0xBA, 0xC3, b' ', b'w', b'o', b'r', b'l', b'd'];
+        tokio::fs::write(&file_path, &gbk_bytes).await.unwrap();
+
+        let op = PatchOperation::Replace {
+            file_path: "gbk.txt".to_string(),
+            old_content: "world".to_string(),
+            new_content: "世界".to_string(),
+        };
+        let result = apply_patch_operation(&op, &test_context(dir.path()))
+            .await
+            .unwrap();
+        assert!(result.success, "GBK 文件应可编辑: {:?}", result.error);
+
+        // 写回后仍是 GBK 编码："你好 世界"
+        let new_bytes = tokio::fs::read(&file_path).await.unwrap();
+        let expected: Vec<u8> = vec![
+            0xC4, 0xE3, 0xBA, 0xC3, b' ', // "你好 "
+            0xCA, 0xC0, 0xBD, 0xE7, // "世界" 的 GBK 编码
+        ];
+        assert_eq!(new_bytes, expected, "写回应保持 GBK 编码");
+        // 确认不是 UTF-8（UTF-8 的"世界"是 6 字节）
+        let (decoded, encoding, _) = crate::decode_with_encoding(&new_bytes);
+        assert_eq!(decoded, "你好 世界");
+        assert!(
+            matches!(encoding, crate::FileEncoding::Legacy(_)),
+            "编码应检测为 Legacy(GBK)"
+        );
+    }
+
+    /// v1.0.224：编码对称——GBK 文件 delete 同样可用且写回保持编码
+    #[tokio::test]
+    async fn test_apply_delete_gbk_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("gbk_del.txt");
+        // "你好\nworld" 的 GBK 编码
+        let gbk_bytes: Vec<u8> = vec![0xC4, 0xE3, 0xBA, 0xC3, b'\n', b'w', b'o', b'r', b'l', b'd'];
+        tokio::fs::write(&file_path, &gbk_bytes).await.unwrap();
+
+        let op = PatchOperation::Delete {
+            file_path: "gbk_del.txt".to_string(),
+            content: "world".to_string(),
+        };
+        let result = apply_patch_operation(&op, &test_context(dir.path()))
+            .await
+            .unwrap();
+        assert!(result.success, "GBK 文件 delete 应成功: {:?}", result.error);
+
+        let new_bytes = tokio::fs::read(&file_path).await.unwrap();
+        let expected: Vec<u8> = vec![0xC4, 0xE3, 0xBA, 0xC3, b'\n']; // "你好\n"
+        assert_eq!(new_bytes, expected, "删除后应保持 GBK 编码");
     }
 }

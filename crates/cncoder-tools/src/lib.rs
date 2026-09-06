@@ -114,6 +114,73 @@ pub fn decode_output(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// 文件编码类型：用于编辑链路"读-改-写"往返一致。
+/// - `Utf8`：UTF-8（或 lossy 回退，回退场景写回按 UTF-8 处理）
+/// - `Legacy(&'static Encoding)`：检测到的传统编码（GBK/Shift_JIS/Big5）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileEncoding {
+    Utf8,
+    Legacy(&'static encoding_rs::Encoding),
+}
+
+/// 检测文件字节流编码并解码，供文件编辑链路使用（H2 编码对称修复）。
+///
+/// 与 `decode_output` 的区别：同时返回检测到的编码与 BOM 标记，
+/// 编辑写回时通过 `encode_with_encoding` 按同一编码重新编码，
+/// 保证 GBK 等非 UTF-8 文件"能读也能改"，且读写往返不静默改变编码。
+///
+/// 返回 `(解码文本, 编码, 是否含 UTF-8 BOM)`。BOM 被剥离，不进入文本，
+/// 避免模型从 read_file 复制首行文本做 old_str 时因隐含 BOM 匹配失败；
+/// 写回时由 `encode_with_encoding` 恢复 BOM。
+pub fn decode_with_encoding(bytes: &[u8]) -> (String, FileEncoding, bool) {
+    // UTF-8 BOM 检测（EF BB BF）
+    let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let payload = if has_bom { &bytes[3..] } else { bytes };
+
+    if let Ok(s) = std::str::from_utf8(payload) {
+        return (s.to_string(), FileEncoding::Utf8, has_bom);
+    }
+
+    #[cfg(windows)]
+    {
+        for enc in [encoding_rs::GBK, encoding_rs::SHIFT_JIS, encoding_rs::BIG5] {
+            let (s, _, had_errors) = enc.decode(payload);
+            if !had_errors {
+                return (s.into_owned(), FileEncoding::Legacy(enc), false);
+            }
+        }
+    }
+
+    (
+        String::from_utf8_lossy(payload).into_owned(),
+        FileEncoding::Utf8,
+        has_bom,
+    )
+}
+
+/// 按指定编码重新编码文本（与 `decode_with_encoding` 配对）。
+///
+/// - UTF-8：直接输出 UTF-8 字节（has_bom 时前置 BOM）
+/// - Legacy：按原编码重新编码，保持文件编码不变
+pub fn encode_with_encoding(
+    content: &str,
+    encoding: FileEncoding,
+    has_bom: bool,
+) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if has_bom {
+        out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    }
+    match encoding {
+        FileEncoding::Utf8 => out.extend_from_slice(content.as_bytes()),
+        FileEncoding::Legacy(enc) => {
+            let (bytes, _, _) = enc.encode(content);
+            out.extend_from_slice(&bytes);
+        }
+    }
+    out
+}
+
 /// 原子写入文件（async 版本）
 ///
 /// 使用 temp file + rename 模式，保证写入要么完全成功要么完全失败，

@@ -4,6 +4,49 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.224] - 2026-09-06
+
+### 工具实现质量全面排查提升（对标 Claude Code / pi / MiMo-Code 工具工程标准）
+
+对全部内置工具做系统性质量审查（84 项问题清单，分四批完成高/中优先级修复），核心成果：
+
+**文件操作类（executor.rs / lib.rs）**
+
+- **read_file 截断顺序修复（H1）**：旧实现先截断再按行切片，`offset` 续读永远只能拿到同一截断前缀，第二次读取返回空并误报「(空文件)」，模型可能据此覆盖写入损坏文件；现改为基于完整内容切片后再对输出应用字节预算，`offset` 续读真正可用，文件总行数等元信息始终基于完整内容计算。
+- **编码对称读写（H2）**：新增 `decode_with_encoding` / `encode_with_encoding`（UTF-8 BOM 感知 + Windows 下 GBK/Shift_JIS/Big5 检测），`edit_file` / `insert_at_line` / `replace_lines` / `multi_edit` / `apply_patch` / `hash_edit` 全编辑链路读-改-写往返编码一致，GBK 文件从「能读不能改」变为完整可编辑且写回保持原编码。
+- **原子写入统一（H3）**：`edit_file` / `insert_at_line` / `replace_lines` / `multi_edit` 等全部编辑工具改用 `atomic_write_file_sync`（临时文件 + rename），进程崩溃或磁盘满不再留下半截文件。
+- **静默覆盖防护（M3）**：`move_file` / `copy_file` 新增 `overwrite` 参数（默认拒绝），目标已存在时返回明确错误并指引 `overwrite=true`，防拼错路径静默毁掉既有文件；跨卷移动自动降级 copy+delete。
+- **符号链接修复**：`get_file_info` 改用 `symlink_metadata` 判定链接本身并显示链接目标（旧实现跟随链接导致判定失效）。
+- **read_file_lines 强化**：大小预检（512MB 内存安全上限 + 指引用 search_in_file 定位）、二进制检测（前 8KB null 字节）、多编码解码、起始行越界报错附合法范围。
+
+**命令/搜索类（executor.rs）**
+
+- **grep_search 正则自愈**：非法正则（模型常传字面量如 `foo(`、`a|b.txt`）自动降级 `--fixed-strings` 字面量匹配并在结果中标注，首次调用即有可用结果；计数修正——旧实现把「展示行数」当「匹配总数」；无匹配时附带 stderr 告警说明。
+- **search_content 退出码语义**：rg exit 2（出错）不再误报「无匹配」，返回真实错误；`search_files` 结果展示上限与总数修正。
+- **file_index / search_in_file**：目录参数指引、大小预检、二进制跳过、多编码解码对齐。
+- **rename_symbol 状态机**：跳过行注释/块注释/字符串字面量中的匹配，不再误改非代码内容。
+
+**Git/Web 类（executor.rs）**
+
+- **git/gh 工具白名单收口**：`git_*` 全家族与 `create_pull_request` 纳入命令白名单体系（与 run_command 同策略），配置 `allowed_commands` 后无法再经专用工具绕过（如白名单不含 git 时仍可 git_push）。
+- **web_fetch 状态码语义**：4xx/5xx 不再把错误页 HTML 当正文「成功」返回，改为失败 + 错误页片段；二进制 Content-Type（图片/压缩包/PDF 等）直接拒绝而非读成乱码文本。
+- **web_search / web_fetch / http_request 大响应体防护**：流式限量读取（OOM 防护），不再一次性读入任意大小响应。
+- **http_request 凭证脱敏**：响应头中 Set-Cookie / Authorization / Proxy-Authorization / WWW-Authenticate 等敏感值替换为 `***`。
+
+**杂项**
+
+- **read_pdf 页码切片（真分页）**：旧实现完全忽略 start/end 页码范围、无论请求哪段都返回全文仅打印假头；现按 `\x0c` 换页符真实切分，仅返回请求页，切分异常时退回全文并说明；文本提取从两遍降为一遍。
+- **剪贴板工具重写**：`clipboard_write` 改 stdin 管道传输（突破 Windows 命令行 ~32KB 限制）+ 显式 UTF-8 编码声明（中文不再乱码）；`clipboard_read` 同步 UTF-8 处理 + 超时保护。
+- **multi_edit 语义确认**：保持 v1.0.143「未指定 occurrence 时替换第一处」序列化编辑语义（与 Claude Code MultiEdit 一致），仅增强 0 匹配错误指引。
+- **写操作清单补全**：`is_write_operation` 补入 `notebook_edit` / `symlink` 等工具，计划模式拦截与审批提示覆盖完整。
+
+- **涉及文件**：
+  - crates/cncoder-tools/src/executor.rs
+  - crates/cncoder-tools/src/lib.rs
+  - crates/cncoder-tools/src/hashline.rs
+  - crates/cncoder-tools/src/patch.rs
+  - crates/cncoder-tools/src/pdf.rs
+
 ## [CLI/GUI 1.0.223] - 2026-09-06
 
 ### 上下文压缩机制全面强化（对标 Claude Code / pi / MiMo-Code / Gemini CLI 最佳实践）

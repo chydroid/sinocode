@@ -306,6 +306,26 @@ fn normalize_path(path: &Path) -> std::path::PathBuf {
     components.iter().collect()
 }
 
+/// v1.0.224：编码对称读取——GBK 等传统编码文件同样可编辑（旧实现 read_to_string
+/// 直接失败），返回 (解码文本, 编码, BOM 标记) 供写回时保持一致。
+async fn read_file_for_hash_edit(
+    full_path: &Path,
+) -> std::io::Result<(String, crate::FileEncoding, bool)> {
+    let bytes = tokio::fs::read(full_path).await?;
+    Ok(crate::decode_with_encoding(&bytes))
+}
+
+/// v1.0.224：按原编码原子写回（与 read_file_for_hash_edit 配对，保证读-改-写往返一致）。
+async fn write_file_for_hash_edit(
+    full_path: &Path,
+    new_content: &str,
+    encoding: crate::FileEncoding,
+    has_bom: bool,
+) -> std::io::Result<()> {
+    let bytes = crate::encode_with_encoding(new_content, encoding, has_bom);
+    crate::atomic_write_file(full_path, &bytes).await
+}
+
 /// 定位目标行，支持锚点消歧
 fn locate_target_line(
     content: &str,
@@ -412,7 +432,7 @@ async fn apply_hash_replace(
     anchor_position: &Option<AnchorPosition>,
 ) -> Result<HashEditResult, ToolError> {
     let full_path = resolve_hash_path(file_path, context)?;
-    let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+    let (content, encoding, has_bom) = read_file_for_hash_edit(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "hash_edit".to_string(),
             message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
@@ -423,7 +443,7 @@ async fn apply_hash_replace(
 
     let new_file_content = replace_line_by_number(&content, target.line_number, new_content);
 
-    crate::atomic_write_file(&full_path, new_file_content.as_bytes())
+    write_file_for_hash_edit(&full_path, &new_file_content, encoding, has_bom)
         .await
         .map_err(|e| ToolError::ExecutionFailed {
             tool: "hash_edit".to_string(),
@@ -452,7 +472,7 @@ async fn apply_hash_delete(
     anchor_position: &Option<AnchorPosition>,
 ) -> Result<HashEditResult, ToolError> {
     let full_path = resolve_hash_path(file_path, context)?;
-    let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+    let (content, encoding, has_bom) = read_file_for_hash_edit(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "hash_edit".to_string(),
             message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
@@ -462,7 +482,7 @@ async fn apply_hash_delete(
     let target = locate_target_line(&content, hash, anchor_hash, anchor_position)?;
     let new_file_content = delete_line_by_number(&content, target.line_number);
 
-    crate::atomic_write_file(&full_path, new_file_content.as_bytes())
+    write_file_for_hash_edit(&full_path, &new_file_content, encoding, has_bom)
         .await
         .map_err(|e| ToolError::ExecutionFailed {
             tool: "hash_edit".to_string(),
@@ -488,7 +508,7 @@ async fn apply_hash_insert(
     after: bool,
 ) -> Result<HashEditResult, ToolError> {
     let full_path = resolve_hash_path(file_path, context)?;
-    let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+    let (content, encoding, has_bom) = read_file_for_hash_edit(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "hash_edit".to_string(),
             message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
@@ -503,7 +523,7 @@ async fn apply_hash_insert(
     };
     let new_file_content = insert_at_line(&content, insert_line, insert_content);
 
-    crate::atomic_write_file(&full_path, new_file_content.as_bytes())
+    write_file_for_hash_edit(&full_path, &new_file_content, encoding, has_bom)
         .await
         .map_err(|e| ToolError::ExecutionFailed {
             tool: "hash_edit".to_string(),
@@ -533,7 +553,7 @@ async fn apply_hash_replace_range(
     new_content: &str,
 ) -> Result<HashEditResult, ToolError> {
     let full_path = resolve_hash_path(file_path, context)?;
-    let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+    let (content, encoding, has_bom) = read_file_for_hash_edit(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "hash_edit".to_string(),
             message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
@@ -595,7 +615,7 @@ async fn apply_hash_replace_range(
 
     let new_file_content = replace_line_range(&content, start_line, end_line, new_content);
 
-    crate::atomic_write_file(&full_path, new_file_content.as_bytes())
+    write_file_for_hash_edit(&full_path, &new_file_content, encoding, has_bom)
         .await
         .map_err(|e| ToolError::ExecutionFailed {
             tool: "hash_edit".to_string(),
