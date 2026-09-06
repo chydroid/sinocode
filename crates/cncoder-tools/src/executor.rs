@@ -1765,6 +1765,24 @@ impl ToolExecutor {
             )
         };
 
+        // v1.0.225：Windows 语法误用提示——bash/Unix 命令在 PowerShell 下直接报
+        // "不是内部或外部命令"。实测该类错误让模型反复尝试不同 shell 变体、徒增
+        // 多轮迭代与失败重试。失败时若命中典型 bash 关键词，注入一条精炼纠正确实
+        // 指引（含命令本身时判断），帮模型在下一条消息立即切换正确工具/语法。
+        let result_content = if !output.status.success()
+            && (stderr.contains("不是内部或外部命令")
+                || stderr.contains("not recognized as an internal or external command"))
+        {
+            format!(
+                "{}\n[Windows 提示] 当前是 Windows + PowerShell：用的是 bash/Unix 语法会被拒。\
+                 请改用 PowerShell（Get-ChildItem / Move-Item / Copy-Item / Remove-Item），\
+                 或直接调用 move_file / copy_file / delete_file / write_file / edit_file 专用工具，不要再手写 shell。",
+                result_content
+            )
+        } else {
+            result_content
+        };
+
         Ok(ToolExecutionResult::success(tool_name, result_content))
     }
 
@@ -10662,20 +10680,35 @@ async fn execute_list_directory(
     // R3.3g: 传入初始深度 0，递归内部会限制最大深度防止符号链接环/过深目录导致栈溢出
     list_directory_recursive(&full_path, recursive, 0, &mut entries).await?;
 
-    let result = if entries.is_empty() {
+    // v1.0.225：条目数上限——递归列出整个大项目（如 1.2 万项）会让结果体积
+    // 巨大、白白占满上下文（实测一次 list_directory 产出数千 token，且后续每轮
+    // 迭代都会重新携带该结果）。仅展示前 MAX_ENTRIES 条 + 明确省略提示，引导模型
+    // 用 search_files / grep_search 定向搜索具体文件。
+    const MAX_ENTRIES: usize = 1500;
+    let total = entries.len();
+    let truncated = total > MAX_ENTRIES;
+    if truncated {
+        entries.truncate(MAX_ENTRIES);
+    }
+
+    let result = if total == 0 {
         format!("目录 '{}' 为空", full_path.display())
     } else {
-        format!(
-            "目录 '{}' 内容 ({} 项):\n{}",
-            full_path.display(),
-            entries.len(),
-            entries.join("\n")
-        )
+        let mut s = format!("目录 '{}' 内容 ({} 项):\n", full_path.display(), total);
+        s.push_str(&entries.join("\n"));
+        if truncated {
+            s.push_str(&format!(
+                "\n...(共 {} 项，仅展示前 {} 项；如需定位具体文件，请用 search_files / grep_search 按关键词定向搜索)",
+                total, MAX_ENTRIES
+            ));
+        }
+        s
     };
 
     Ok(ToolExecutionResult::success(
+        // 目录名通常较短，8000 字符足够约 1200 条目，避免大目录结果占满上下文
         "list_directory",
-        truncate_output_smart(&result, 50000),
+        truncate_output_smart(&result, 8000),
     ))
 }
 

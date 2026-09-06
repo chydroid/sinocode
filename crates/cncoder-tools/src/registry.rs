@@ -747,7 +747,12 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "run_command",
-                "执行 shell 命令。当需要运行终端命令时使用。支持后台执行。",
+                "执行 shell 命令。当需要运行终端命令时使用。支持后台执行。\n\
+                 ⚠️ 环境约定：当前为 Windows + PowerShell。请使用 PowerShell 语法（Get-ChildItem、Move-Item、Copy-Item、Remove-Item），\n\
+                 禁止使用 bash/Unix 语法（ls、mv、cp、rm、cat、cd /d 等），否则会反复报'不是内部或外部命令'。\n\
+                 🎯 工具优先：移动文件/重命名→请用 move_file；复制→copy_file；删除→delete_file；创建/写入→write_file；\n\
+                 修改现有文件→edit_file；批量改名→rename_symbol。这些专用工具比手写 shell 更可靠、输出更精简。\n\
+                 仅在确需执行外部程序（git、dart、flutter、pytest 等）时才使用本工具。",
                 ToolCategory::Command,
                 RiskLevel::High,
             )
@@ -1053,7 +1058,9 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "list_directory",
-                "列出目录内容。当需要查看目录下的文件和子目录时使用。",
+                "列出目录内容。当需要查看目录下的文件和子目录时使用。\n\
+                 ⚠️ 建议：默认不要开启 recursive（会递归到每个子目录，大项目结果很庞大占用大量上下文）。\n\
+                 需要定位特定类型文件时，优先用 search_files / grep_search 按关键词定向搜索，输出更精简。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -1062,7 +1069,7 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "目录路径"}, "file_path": {"type": "string", "description": "目录路径"},
-                    "recursive": {"type": "boolean", "description": "是否递归列出子目录", "default": false}
+                    "recursive": {"type": "boolean", "description": "是否递归列出子目录（默认 false；大项目谨慎开启）", "default": false}
                 },
                 "required": []
             })),

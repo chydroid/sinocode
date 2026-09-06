@@ -4,6 +4,34 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.226] - 2026-09-06
+
+### 任务中临时生成并删除的文件不再计入"文件变动列表"
+
+Agent 完成简单任务时常因绕路临时生成 `_xxx.py`、`_tmp.sh` 等调试脚本，用完后删除。这些文件的最终状态是"不存在"，仍被列入本次任务的改动文件清单会造成误导（也让总结/上下文提示变脏）。本次在两层统计统一剔除：
+
+- **file_activity.rs（文件活动统计）**：`SessionFileActivity::record` 新增临时文件剔除策略——收到 `Delete` 时把该路径从 `file_stats` 移除，于是 `recently_modified()` / `touched_files()`（变动视角）与 `top_files()`（热度/上下文提示）都不再包含它；`records` 仍保留删除记录供审计追溯，`modifying_ops` 仍计入删除本身（删除即修改性操作）。
+- **context.rs（压缩摘要 `<modified-files>`）**：扫描 `assistant` 工具调用时，若某文件先被 `write_file/edit_file/apply_patch` 加入修改列表、随后被 `delete_file/remove_file/delete_files` 删除，则同时从 `modified_files` 与 `read_files` 剔除（JSON 与 fallback 两条路径分支均已覆盖）。
+
+- **涉及文件**：
+  - crates/cncoder-core/src/file_activity.rs
+  - crates/cncoder-core/src/context.rs
+
+## [CLI/GUI 1.0.225] - 2026-09-06
+
+### 简单任务超高 token 消耗根因修复（实测单任务 151 万 tokens）
+
+排查本机会话「把临时测试文件移到 nouse 并排除 git」的诊断：`SessionStats.total_input_tokens=1,510,780`、29 次迭代、73 次工具调用，其中 `list_directory` 递归列出 12K 项（6 次调用产出 45,564 输出 token，每轮迭代都被重新携带进上下文），`run_command` 调用 45 次里大量是 bash/PowerShell 语法误用导致的失败重试（`'Get-ChildItem' 不是内部或外部命令`）。针对两类根因做强化：
+
+- **list_directory 条目上限 + 输出预算收紧（executor.rs）**：递归列出大项目（如 1.2 万项）会让结果体积巨大、占满上下文且每轮迭代重复携带。新增 1500 条目上限，超出仅展示前 1500 条 + 明确省略提示并引导用 `search_files / grep_search` 定向搜索；输出截断预算由 50000 字符降至 8000 字符（目录名短，8000 字符足够约 1200 条目）。
+- **run_command 工具描述注入 Windows 环境约定（registry.rs）**：明确「当前为 Windows + PowerShell，禁用 bash/Unix 语法（ls/mv/cp/rm/cat /cd /d）」并指引文件操作优先用 `move_file / copy_file / delete_file / write_file / edit_file / rename_symbol` 专用工具，仅执行外部程序时（git/dart/flutter/pytest 等）才用 shell。
+- **命令失败即时纠错提示（executor.rs）**：`run_command` 失败且 stderr 命中「不是内部或外部命令 / not recognized」时，在结果末尾注入 Windows 语法纠正指引，帮模型下一条消息立即切换正确工具/语法，避免在同一坑上反复重试、徒增迭代与 token。
+- **list_directory 工具描述建议（registry.rs）**：默认勿开 recursive，定位特定类型文件优先用 search_files / grep_search 定向搜索，输出更精简。
+
+- **涉及文件**：
+  - crates/cncoder-tools/src/executor.rs
+  - crates/cncoder-tools/src/registry.rs
+
 ## [CLI/GUI 1.0.224] - 2026-09-06
 
 ### 工具实现质量全面排查提升（对标 Claude Code / pi / MiMo-Code 工具工程标准）

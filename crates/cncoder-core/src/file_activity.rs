@@ -153,6 +153,21 @@ impl SessionFileActivity {
         let bytes = rec.bytes.unwrap_or(0);
         let ts = rec.timestamp;
 
+        // v1.0.226：临时文件剔除策略——若某文件此前被创建/修改但随后被删除
+        // （典型：跑完即删的临时脚本 _xxx.py/_tmp.sh），它不应再计入"文件变动列表"。
+        // 收到 Delete 时直接把该路径从 file_stats 移除，于是：
+        //   - recently_modified()/touched_files()（变动视角）不再返回它
+        //   - top_files() 热度不再包含它（已被删除，不应再提示进上下文）
+        // records 仍保留 Delete 记录，兼顾安全审计与删除历史追溯。
+        // 删除本身仍是修改性操作（计入 modifying_ops），但从 file_stats 剔除，
+        // 使该文件不再出现在 recently_modified/touched_files（变动视角）。
+        if kind == FileActivityKind::Delete {
+            self.file_stats.remove(&path);
+            self.modifying_ops += 1;
+            self.records.push(rec);
+            return;
+        }
+
         // 更新文件统计
         let stats = self
             .file_stats
@@ -623,6 +638,30 @@ mod tests {
         let score_old = stats.heat_score();
 
         assert!(score_recent > score_old, "近期访问应得更高热度分");
+    }
+
+    /// v1.0.226：临时生成后删除的文件不计入"文件变动列表"
+    #[test]
+    fn test_deleted_temp_file_not_in_modified_list() {
+        let mut activity = SessionFileActivity::default();
+        // 创建临时脚本
+        activity.record(make_record("s1", "/tmp_gen.py", FileActivityKind::Write, "write_file"));
+        // 用完后删除
+        activity.record(make_record("s1", "/tmp_gen.py", FileActivityKind::Delete, "delete_file"));
+        // 真实改动文件保留
+        activity.record(make_record("s1", "/real.rs", FileActivityKind::Edit, "edit_file"));
+
+        // 变动视角：临时文件不再出现在 recently_modified，真实文件仍在
+        let recent = activity.recently_modified(10);
+        assert!(!recent.contains(&"/tmp_gen.py".to_string()), "临时文件不应计入修改列表");
+        assert!(recent.contains(&"/real.rs".to_string()), "真实改动文件应保留");
+
+        // 文件统计中已剔除临时文件
+        assert!(!activity.file_stats.contains_key("/tmp_gen.py"));
+
+        // 删除记录仍保留（审计可追溯），操作计数计入删除
+        assert_eq!(activity.records_for_path("/tmp_gen.py").len(), 2);
+        assert_eq!(activity.modifying_ops, 3); // Write + Delete + Edit（删除也计入操作数）
     }
 
     #[test]

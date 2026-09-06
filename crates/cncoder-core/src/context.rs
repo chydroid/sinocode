@@ -2255,6 +2255,17 @@ impl ContextManager {
                                         }
                                         "write_file" | "edit_file" | "apply_patch"
                                             if !modified_files.contains(&p) => { modified_files.push(p); }
+                                        // v1.0.226：临时生成后删除的文件不计入文件变动列表。
+                                        // 若某文件先被 write/edit，随后被 delete_file 删除，
+                                        // 应从修改列表与读取列表同时剔除（它的最终状态是"不存在"）。
+                                        "delete_file" | "remove_file" | "delete_files" => {
+                                            if let Some(idx) = modified_files.iter().position(|x| *x == p) {
+                                                modified_files.remove(idx);
+                                            }
+                                            if let Some(idx) = read_files.iter().position(|x| *x == p) {
+                                                read_files.remove(idx);
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -2280,6 +2291,16 @@ impl ContextManager {
                                                 "write_file" | "edit_file" | "apply_patch"
                                                     if !modified_files.contains(&p) => {
                                                         modified_files.push(p);
+                                                    }
+                                                // v1.0.226：同 JSON 路径分支——delete 剔除
+                                                "delete_file" | "remove_file" | "delete_files"
+                                                    if modified_files.contains(&p) || read_files.contains(&p) => {
+                                                        if let Some(idx) = modified_files.iter().position(|x| *x == p) {
+                                                            modified_files.remove(idx);
+                                                        }
+                                                        if let Some(idx) = read_files.iter().position(|x| *x == p) {
+                                                            read_files.remove(idx);
+                                                        }
                                                     }
                                                 _ => {}
                                             }
