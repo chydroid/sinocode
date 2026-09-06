@@ -16,6 +16,7 @@ pub mod fuzzy;
 pub mod gitignore;
 pub mod html_utils;
 pub mod hashline;
+pub mod install;
 pub mod mcp;
 pub mod mcp_server;
 pub mod partition;

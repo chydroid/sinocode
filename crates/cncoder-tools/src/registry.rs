@@ -1603,6 +1603,78 @@ impl ToolRegistry {
             })),
         )?;
 
+        // ── 安装与环境路径工具（1.0.228） ──
+        // environment_paths：权威路径文档，安装类任务必须先调用，禁止臆造路径。
+        self.register(
+            Tool::new(
+                "environment_paths",
+                "返回 CnCoder 全部权威运行时路径文档（配置/skills/plugins/agents/MCP等）。凡是涉及安装 skill、plugin、MCP，或需要读写 CnCoder 配置/目录的任务，必须先调用本工具确认真实路径，禁止臆造路径。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {}
+            })),
+        )?;
+
+        // install_skill：从本地目录或 Git 仓库安装 skill。
+        self.register(
+            Tool::new(
+                "install_skill",
+                "安装 skill。source 为本地目录路径或 Git 仓库 URL；scope 为 global（默认，装到 ~/.cncoder/skills，对所有项目生效）或 project（装到 {当前项目}/.cncoder/skills）。若目录含 skills/*/SKILL.md 会自动定位到具体 skill。请先调用 environment_paths 确认真实路径。",
+                ToolCategory::System,
+                RiskLevel::Medium,
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "required": ["source"],
+                "properties": {
+                    "source": {"type": "string", "description": "skill 源：本地目录路径或 Git 仓库 URL"},
+                    "scope": {"type": "string", "description": "global(默认) 或 project", "enum": ["global", "project"]}
+                }
+            })),
+        )?;
+
+        // install_plugin：从本地目录或 Git 仓库安装 plugin。
+        self.register(
+            Tool::new(
+                "install_plugin",
+                "安装 plugin。source 为本地目录路径或 Git 仓库 URL（含 SKILL.md / README.md / rules / hooks / commands / agents / mcp 任一组件即可识别为 plugin）；scope 为 global（默认，装到 ~/.cncoder/plugins）或 project（装到 {当前项目}/.cncoder/plugins）。请先调用 environment_paths 确认真实路径。",
+                ToolCategory::System,
+                RiskLevel::Medium,
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "required": ["source"],
+                "properties": {
+                    "source": {"type": "string", "description": "plugin 源：本地目录路径或 Git 仓库 URL"},
+                    "scope": {"type": "string", "description": "global(默认) 或 project", "enum": ["global", "project"]}
+                }
+            })),
+        )?;
+
+        // install_mcp：把 MCP server 配置追加写入 GUI 读取的 mcp_servers.json。
+        self.register(
+            Tool::new(
+                "install_mcp",
+                "添加一个 MCP server 配置到 GUI 读取的 mcp_servers.json（原子写入，同名不覆盖）。安装完成后需重启 GUI 或重连生效；运行中连接可用 list_mcp_servers 查看。请先调用 environment_paths 确认 mcp_servers.json 的真实路径。",
+                ToolCategory::System,
+                RiskLevel::Medium,
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "required": ["name", "command"],
+                "properties": {
+                    "name": {"type": "string", "description": "MCP server 名称（唯一标识，同名不覆盖）"},
+                    "command": {"type": "string", "description": "启动命令，如 node / python / npx"},
+                    "args": {"type": "array", "items": {"type": "string"}, "description": "命令行参数数组"},
+                    "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "环境变量（可选）"}
+                }
+            })),
+        )?;
+
         self.register(
             Tool::new(
                 "list_processes",

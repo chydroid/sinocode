@@ -3406,6 +3406,10 @@ async fn match_tool_and_execute_inner(
         "rollback_edit_transaction" => execute_rollback_edit_transaction(args, context).await,
         "list_edit_transactions" => execute_list_edit_transactions(args, context).await,
         "env_info" => execute_env_info(args, context).await,
+        "environment_paths" => execute_environment_paths(args, context).await,
+        "install_skill" => execute_install_skill(args, context).await,
+        "install_plugin" => execute_install_plugin(args, context).await,
+        "install_mcp" => execute_install_mcp(args, context).await,
         "list_processes" => execute_list_processes(args, context).await,
         "disk_usage" => execute_disk_usage(args, context).await,
         "todo_write" => execute_todo_write(args, context).await,
@@ -13815,6 +13819,125 @@ async fn execute_env_info(
         "env_info",
         truncate_output_smart(&result, 50000),
     ))
+}
+
+/// 执行 environment_paths：返回 CnCoder 全部权威运行时路径文档。
+///
+/// 供模型直接读取以避免臆造路径（见安装类工具：install_skill / install_plugin / install_mcp）。
+async fn execute_environment_paths(
+    _args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let text = crate::install::environment_paths_text(&context.working_dir);
+    Ok(ToolExecutionResult::success(
+        "environment_paths",
+        truncate_output_smart(&text, 50000),
+    ))
+}
+
+/// 执行 install_skill：安装 skill 到全局或项目级 skills 目录。
+///
+/// 参数: source(本地目录或 Git 仓库 URL), scope(global|project，默认 global)
+async fn execute_install_skill(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let source = get_optional_string_arg(args, "source")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "install_skill".to_string(),
+            message: "缺少必需参数 source（本地目录或 Git 仓库 URL）。".to_string(),
+        })?;
+    let scope = get_optional_string_arg(args, "scope").unwrap_or("global");
+    match crate::install::install_skill(source, scope, &context.working_dir).await {
+        Ok(outcome) => Ok(ToolExecutionResult::success("install_skill", outcome.message)),
+        Err(e) => Err(ToolError::ExecutionFailed {
+            tool: "install_skill".to_string(),
+            message: e,
+        }),
+    }
+}
+
+/// 执行 install_plugin：安装 plugin 到全局或项目级 plugins 目录。
+///
+/// 参数: source(本地目录或 Git 仓库 URL), scope(global|project，默认 global)
+async fn execute_install_plugin(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let source = get_optional_string_arg(args, "source")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "install_plugin".to_string(),
+            message: "缺少必需参数 source（本地目录或 Git 仓库 URL）。".to_string(),
+        })?;
+    let scope = get_optional_string_arg(args, "scope").unwrap_or("global");
+    match crate::install::install_plugin(source, scope, &context.working_dir).await {
+        Ok(outcome) => Ok(ToolExecutionResult::success("install_plugin", outcome.message)),
+        Err(e) => Err(ToolError::ExecutionFailed {
+            tool: "install_plugin".to_string(),
+            message: e,
+        }),
+    }
+}
+
+/// 执行 install_mcp：把 MCP server 配置追加到 GUI 读取的 mcp_servers.json。
+///
+/// 参数: name(必填), command(必填), args(可选数组), env(可选对象)
+async fn execute_install_mcp(
+    args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let name = get_optional_string_arg(args, "name")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "install_mcp".to_string(),
+            message: "缺少必需参数 name（MCP server 名称）。".to_string(),
+        })?;
+    let command = get_optional_string_arg(args, "command")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "install_mcp".to_string(),
+            message: "缺少必需参数 command（启动命令）。".to_string(),
+        })?;
+
+    let mut cfg = crate::mcp::McpServerConfig {
+        name: name.to_string(),
+        command: command.to_string(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    if let Some(list) = args.get("args").and_then(|v| v.as_array()) {
+        cfg.args = list
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .collect();
+    }
+    if !args.get("env").map(|v| v.is_null()).unwrap_or(false) {
+        if let Some(env_obj) = args.get("env").and_then(|v| v.as_object()) {
+            let mut env = std::collections::HashMap::new();
+            for (k, v) in env_obj {
+                if let Some(s) = v.as_str() {
+                    env.insert(k.clone(), s.to_string());
+                } else {
+                    env.insert(k.clone(), v.to_string());
+                }
+            }
+            cfg.env = env;
+        }
+    }
+
+    match crate::install::install_mcp(&cfg) {
+        Ok(message) => Ok(ToolExecutionResult::success("install_mcp", message)),
+        Err(e) => Err(ToolError::ExecutionFailed {
+            tool: "install_mcp".to_string(),
+            message: e,
+        }),
+    }
 }
 
 /// 执行 list_processes：列出运行中的进程

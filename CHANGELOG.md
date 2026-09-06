@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.228] - 2026-09-06
+
+### 安装与环境路径工具 + 防幻觉路径失速检测
+
+本轮聚焦"让 Agent 找准真实路径、用专用工具安装"，避免在安装 skill/plugin/MCP、读写 CnCoder 自身配置目录时臆造路径反复失败烧大量 token。
+
+- **新增 `environment_paths`（权威路径文档）**：输出 CnCoder 全部真实运行时路径——程序入口、数据/配置目录、全局与项目级 skills/plugins/agents、会话/日志/检查点、MCP 配置文件 `mcp_servers.json`。凡是涉及安装 skill/plugin/MCP 或读写 CnCoder 配置的任务，模型必须先调用本工具确认路径，禁止臆造。
+- **新增 `install_skill` / `install_plugin`**：从本地目录或 Git 仓库（`git clone --depth 1`）安装到正确的 `global`（`~/.cncoder/...`）或 `project`（`{项目}/.cncoder/...`）位置；支持 `./SKILL.md`、`./skills/*/SKILL.md`、深层嵌套自动定位；幂等（已存在不覆盖）；`sanitize_name` 剥离开头分隔符/点号防路径穿越。
+- **新增 `install_mcp`**：把 MCP server 配置**原子追加**（临时文件 + rename）写入 GUI 读取的 `mcp_servers.json`，同名去重不覆盖；拆出 `install_mcp_at` 便于测试隔离。
+- **防幻觉路径失速检测（接续 v1.0.227）**：会话初始化即确定真实环境并权威告知 LLM；增加对"反复臆造路径/不兼容命令空转"的检测兜底，修复简单任务烧大量 token 问题。
+
+- **涉及文件**：
+  - crates/cncoder-tools/src/install.rs（新增）
+  - crates/cncoder-tools/src/executor.rs
+  - crates/cncoder-tools/src/registry.rs
+  - crates/cncoder-tools/src/lib.rs
+  - .trae/documents/environment-path-tools.md（新增，开发文档）
+
 ## [CLI/GUI 1.0.227] - 2026-09-06
 
 ### 会话初始化即确定运行环境，权威告知 LLM，禁用不兼容命令
