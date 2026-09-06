@@ -157,6 +157,25 @@ function detectLanguage(filename: string): string {
     cfg: "ini",
     conf: "ini",
     dockerfile: "dockerfile",
+    // ── 常用编程语言扩展（Monaco basic-languages 原生支持）──
+    dart: "dart",
+    scala: "scala",
+    clojure: "clojure",
+    clj: "clojure",
+    cljs: "clojure",
+    elixir: "elixir",
+    ex: "elixir",
+    exs: "elixir",
+    fsharp: "fsharp",
+    fs: "fsharp",
+    fsx: "fsharp",
+    julia: "julia",
+    jl: "julia",
+    graphql: "graphql",
+    gql: "graphql",
+    proto: "protobuf",
+    m: "objective-c",
+    mm: "objective-c",
   };
   return langMap[ext] || "plaintext";
 }

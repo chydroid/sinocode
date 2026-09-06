@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.230] - 2026-09-06
+
+### 代码查看器新增常用语言语法高亮
+
+- **修复 dart 文件全白无高亮**：编辑器基于 Monaco（已内置 Dart 语言），但 `detectLanguage()` 的扩展名映射缺少 `.dart`，导致 Monaco 回退到 `plaintext` 全白色。补上 `dart → dart` 映射（Editor.tsx）。
+- **扩展更多常用语言映射**：新增 Monaco 原生支持但此前未映射的常用语言，覆盖 Scala(`.scala`)、Clojure(`.clj`/`.cljs`)、Elixir(`.ex`/`.exs`)、F#(`.fs`/`.fsx`)、Julia(`.jl`)、GraphQL(`.gql`)、Protocol Buffers(`.proto`)、Objective-C(`.m`/`.mm`)（Editor.tsx）。
+
 ## [CLI/GUI 1.0.229] - 2026-09-06
 
 ### 工具调用失败根因修复 + 历史消息时间戳保留
