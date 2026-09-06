@@ -352,27 +352,141 @@ impl PluginRuntime {
     ///
     /// 根据 Skill 名称，从 SKILL.md 文件读取完整内容（front matter + 正文）。
     /// 用于实现 Progressive Disclosure：元数据常驻上下文，完整内容按需加载。
+    ///
+    /// R-FALLBACK：若内存索引未命中（例如会话启动后新安装的 Skill，尚未被
+    /// `reload()` 重新扫描进索引），则回退到磁盘兜底扫描，直接定位目标
+    /// `SKILL.md` 加载，避免 `load_skill` 误报"未找到 Skill"。
     pub fn load_skill_content(&self, skill_name: &str) -> PluginResult<SkillContent> {
-        let skill = self
-            .plugin
-            .skills
-            .iter()
-            .find(|s| s.metadata.name == skill_name)
-            .ok_or_else(|| PluginError::Other(format!("未找到 Skill: {}", skill_name)))?;
-
-        // 如果 file_path 为空（如测试中直接构造的 Skill），返回错误
-        if skill.metadata.file_path.as_os_str().is_empty() {
-            return Err(PluginError::Other(format!(
-                "Skill '{}' 未记录 SKILL.md 文件路径，无法按需加载（可能是直接构造的 Skill）",
-                skill_name
-            )));
+        // 1) 内存索引查找
+        if let Some(skill) = self.plugin.skills.iter().find(|s| s.metadata.name == skill_name) {
+            // 如果 file_path 为空（如测试中直接构造的 Skill），返回错误
+            if skill.metadata.file_path.as_os_str().is_empty() {
+                return Err(PluginError::Other(format!(
+                    "Skill '{}' 未记录 SKILL.md 文件路径，无法按需加载（可能是直接构造的 Skill）",
+                    skill_name
+                )));
+            }
+            return SkillContent::load(&skill.metadata).map_err(|e| {
+                PluginError::Other(format!("加载 Skill '{}' 内容失败: {}", skill_name, e))
+            });
         }
 
-        SkillContent::load(&skill.metadata).map_err(|e| {
-            PluginError::Other(format!(
-                "加载 Skill '{}' 内容失败: {}",
-                skill_name, e
-            ))
+        // 2) 磁盘兜底扫描（索引未命中，可能是新装/扫描延迟的 Skill）
+        if let Some(skill_dir) = self.locate_skill_on_disk(skill_name) {
+            let skill_md = skill_dir.join("SKILL.md");
+            // 用近似元数据加载；SKILL.md 内 front matter 会被重新解析并覆盖关键字段
+            let metadata = SkillMetadata {
+                name: skill_name.to_string(),
+                file_path: skill_md.clone(),
+                ..Default::default()
+            };
+            warn!(
+                "Skill '{}' 索引未命中，已从磁盘兜底加载: {}",
+                skill_name,
+                skill_md.display()
+            );
+            return SkillContent::load(&metadata).map_err(|e| {
+                PluginError::Other(format!("加载 Skill '{}' 内容失败: {}", skill_name, e))
+            });
+        }
+
+        Err(PluginError::Other(format!("未找到 Skill: {}", skill_name)))
+    }
+
+    /// 在磁盘上定位 Skill 目录（索引未命中时的兜底扫描）。
+    ///
+    /// 按优先级搜索：
+    /// - 项目级 `skills/<name>`（`<root>/.cncoder/` 优先，`<root>/.claude/` 其次）
+    /// - 项目级已安装插件包 `skills/<name>`
+    /// - 全局 `~/.cncoder/skills/<name>`、`~/.claude/skills/<name>`
+    /// - 全局已安装插件包 `skills/<name>`
+    ///
+    /// 命中（目录下存在 `SKILL.md`）则返回该目录，否则返回 `None`。
+    fn locate_skill_on_disk(&self, skill_name: &str) -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+
+        // 项目级根 skills
+        for d in &[".cncoder", ".claude"] {
+            candidates.push(self.project_root.join(d).join("skills").join(skill_name));
+        }
+        // 项目级插件包内 skills
+        for d in &[".cncoder", ".claude"] {
+            let pkgs = self.project_root.join(d).join("plugins");
+            if let Ok(rd) = std::fs::read_dir(&pkgs) {
+                for e in rd.flatten() {
+                    candidates.push(e.path().join("skills").join(skill_name));
+                }
+            }
+        }
+        // 全局根 skills + 全局插件包内 skills
+        if let Some(home) = dirs::home_dir() {
+            for d in &[".cncoder", ".claude"] {
+                candidates.push(home.join(d).join("skills").join(skill_name));
+            }
+            for d in &[".cncoder", ".claude"] {
+                let pkgs = home.join(d).join("plugins");
+                if let Ok(rd) = std::fs::read_dir(&pkgs) {
+                    for e in rd.flatten() {
+                        candidates.push(e.path().join("skills").join(skill_name));
+                    }
+                }
+            }
+        }
+
+        for dir in candidates {
+            if dir.join("SKILL.md").is_file() {
+                return Some(dir);
+            }
+        }
+        None
+    }
+
+    /// 从磁盘兜底加载 Skill 完整内容（含 supporting_files/scripts）。
+    ///
+    /// 供 `SkillLoader::load_skill_content` 在新装 Skill 尚未进入索引时使用。
+    fn load_skill_content_disk(&self, skill_name: &str) -> Option<SkillLoadedContent> {
+        let skill_dir = self.locate_skill_on_disk(skill_name)?;
+        let skill_md = skill_dir.join("SKILL.md");
+        let metadata = SkillMetadata {
+            name: skill_name.to_string(),
+            file_path: skill_md.clone(),
+            ..Default::default()
+        };
+        let content = SkillContent::load(&metadata).ok()?;
+
+        // 收集支持文件与脚本（相对项目根）
+        let mut supporting_files = Vec::new();
+        let mut scripts = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&skill_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p == skill_md {
+                    continue;
+                }
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with('.') {
+                    continue;
+                }
+                let rel = p
+                    .strip_prefix(&self.project_root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .to_string();
+                if p.is_file() {
+                    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    match ext {
+                        "sh" | "ps1" | "py" | "js" | "ts" => scripts.push(rel),
+                        _ => supporting_files.push(rel),
+                    }
+                }
+            }
+        }
+
+        Some(SkillLoadedContent {
+            name: content.metadata.name.clone(),
+            body: content.body,
+            supporting_files,
+            scripts,
         })
     }
 
@@ -836,24 +950,33 @@ impl SkillLoader for PluginRuntime {
     }
 
     fn load_skill_content(&self, skill_name: &str) -> Result<SkillLoadedContent, String> {
-        // 调用固有方法加载 SkillContent（plugins 层类型）
-        let content = PluginRuntime::load_skill_content(self, skill_name)
-            .map_err(|e| e.to_string())?;
-
-        // 查找对应的 Skill 以获取 supporting_files 和 scripts
-        let skill = self
+        // 优先走内存索引（含磁盘兜底）：从中取出 supporting_files/scripts
+        if self
             .plugin
             .skills
             .iter()
-            .find(|s| s.metadata.name == skill_name)
-            .ok_or_else(|| format!("未找到 Skill: {}", skill_name))?;
+            .any(|s| s.metadata.name == skill_name)
+        {
+            // 调用固有方法加载 SkillContent（plugins 层类型）
+            let content = PluginRuntime::load_skill_content(self, skill_name)
+                .map_err(|e| e.to_string())?;
+            let skill = self
+                .plugin
+                .skills
+                .iter()
+                .find(|s| s.metadata.name == skill_name)
+                .ok_or_else(|| format!("未找到 Skill: {}", skill_name))?;
+            return Ok(SkillLoadedContent {
+                name: content.metadata.name.clone(),
+                body: content.body,
+                supporting_files: skill.supporting_files.clone(),
+                scripts: skill.scripts.clone(),
+            });
+        }
 
-        Ok(SkillLoadedContent {
-            name: content.metadata.name.clone(),
-            body: content.body,
-            supporting_files: skill.supporting_files.clone(),
-            scripts: skill.scripts.clone(),
-        })
+        // 索引未命中：磁盘兜底扫描，同时收集 supporting_files/scripts
+        self.load_skill_content_disk(skill_name)
+            .ok_or_else(|| format!("未找到 Skill: {}", skill_name))
     }
 }
 
@@ -1116,6 +1239,50 @@ mod tests {
 
         let skill = runtime.find_matching_skill("nonexistent");
         assert!(skill.is_none());
+    }
+
+    #[test]
+    fn test_load_skill_content_disk_fallback() {
+        // 构造一个磁盘上存在但未进入索引的 Skill，验证磁盘兜底扫描
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let skill_dir = root
+            .join(".cncoder")
+            .join("skills")
+            .join("newly-installed");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: newly-installed\ndescription: 新装技能\ntags: [new]\n---\n# 正文\n新技能说明。",
+        )
+        .unwrap();
+        // 附带一个脚本，验证 supporting_files/scripts 收集
+        fs::write(skill_dir.join("checklist.md"), "# 检查清单").unwrap();
+
+        // 空插件运行时，索引为空
+        let runtime = PluginRuntime::empty(root.to_path_buf());
+
+        // 固有方法：磁盘兜底应能加载正确正文
+        let content = runtime.load_skill_content("newly-installed").unwrap();
+        assert!(content.body.contains("新技能说明"));
+
+        // 工具层 SkillLoader：磁盘兜底应能返回 supporting_files
+        let loader = &runtime as &dyn SkillLoader;
+        let loaded = loader.load_skill_content("newly-installed").unwrap();
+        assert_eq!(loaded.name, "newly-installed");
+        assert!(loaded.body.contains("新技能说明"));
+        // Windows 分隔符为 `\`，此处按平台拼接期望相对路径
+        let expected_rel = skill_dir
+            .join("checklist.md")
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(loaded.supporting_files, vec![expected_rel]);
+        assert!(loaded.scripts.is_empty());
+
+        // 不存在的 Skill 仍报错
+        assert!(runtime.load_skill_content("no-such-skill").is_err());
     }
 
     // ---- Hook 结果判断测试 ----

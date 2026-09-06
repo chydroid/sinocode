@@ -2612,15 +2612,11 @@ impl ToolExecutor {
         command: &str,
         cwd: &Path,
     ) -> ToolResult<u64> {
-        let (shell, shell_arg) = if cfg!(target_os = "windows") {
-            ("cmd", "/C")
-        } else {
-            ("sh", "-c")
-        };
+        let (shell, shell_args) = run_command_shell();
 
-        let mut child_cmd = command_no_window(shell);
+        let mut child_cmd = command_no_window(&shell);
         child_cmd
-            .arg(shell_arg)
+            .args(&shell_args)
             .arg(command)
             .current_dir(cwd)
             .stdout(std::process::Stdio::piped())
@@ -7470,6 +7466,32 @@ fn split_command_chain(command: &str) -> Vec<String> {
 /// 当 OS 级沙箱启用时，使用沙箱执行命令以实现 OS 级隔离；
 /// 否则使用常规的 shell 命令执行。
 ///
+/// run_command 使用的 shell 与固定前缀参数。
+///
+/// Windows 使用 PowerShell：v1.0.228 之前误用 `cmd /C`，但系统提示词《环境信息》
+/// （v1.0.225/227）一直告知模型"Windows + PowerShell"，导致模型照指南发出
+/// `Get-ChildItem / Remove-Item` 等 PowerShell 命令时被 cmd.exe 拒绝，报
+/// "'X' 不是内部或外部命令"，形成反复失败（见 2026-09-06 安装 i-have-adhd 会话）。
+/// 此处改用 Windows 自带 `powershell.exe`（保证通用性），令引擎与文档一致；
+/// POSIX 沿用 `sh -c`。
+fn run_command_shell() -> (String, Vec<String>) {
+    if cfg!(target_os = "windows") {
+        (
+            "powershell".to_string(),
+            vec![
+                "-NoLogo".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-Command".to_string(),
+            ],
+        )
+    } else {
+        ("sh".to_string(), vec!["-c".to_string()])
+    }
+}
+
 /// 当 context.output_callback 可用时，使用流式输出模式（spawn + 逐行读取），
 /// 实时将 stdout/stderr 行通过回调发送；否则使用原来的 cmd.output() 等待全部输出。
 async fn execute_run_command(
@@ -7586,17 +7608,13 @@ async fn execute_run_command(
         if os_sandbox_config.enabled {
             tracing::info!("OS 沙箱已启用，使用沙箱执行命令");
             // 将完整命令通过 shell 执行
-            let (shell, shell_arg) = if cfg!(target_os = "windows") {
-                ("cmd", vec!["/C".to_string(), command.to_string()])
-            } else {
-                ("sh", vec!["-c".to_string(), command.to_string()])
-            };
-
-            let shell_args: Vec<&str> = shell_arg.iter().map(|s| s.as_str()).collect();
+            let (shell, mut shell_args) = run_command_shell();
+            shell_args.push(command.to_string());
+            let shell_args: Vec<&str> = shell_args.iter().map(|s| s.as_str()).collect();
 
             let output = cncoder_sandbox::os_sandbox::execute_in_sandbox(
                 os_sandbox_config,
-                shell,
+                &shell,
                 &shell_args,
                 &cwd,
             )
@@ -7634,12 +7652,8 @@ async fn execute_run_command(
     // 使用进程树隔离执行命令，Windows 通过 Job Object 保证超时后
     // 整个进程树（包括 cmd /C 派生的孙子进程）被可靠回收。
 
-    // 根据操作系统选择 shell
-    let (shell, shell_arg) = if cfg!(target_os = "windows") {
-        ("cmd", "/C")
-    } else {
-        ("sh", "-c")
-    };
+    // 根据操作系统选择 shell（Windows→PowerShell 与文档一致，见 run_command_shell）
+    let (shell, shell_prefix) = run_command_shell();
 
     // 如果有流式输出回调且 stream_output 为 true，使用流式模式
     let has_output_callback = context.output_callback.read().unwrap_or_else(|e| e.into_inner()).is_some();
@@ -7648,8 +7662,8 @@ async fn execute_run_command(
             command,
             &cwd,
             effective_timeout,
-            shell,
-            shell_arg,
+            &shell,
+            &shell_prefix,
             context,
             executor,
         )
@@ -7677,7 +7691,8 @@ async fn execute_run_command(
     // 注意：run_command_with_process_tree 内部使用 spawn_blocking 同步等待，
     // 取消时 future 被 drop 但底层 spawn_blocking 任务会继续到完成（进程树在
     // timeout 后仍会被 Job Object 回收）。select! 让 Agent 立即响应取消。
-    let cmd_args = [shell_arg, command];
+    let mut cmd_args = shell_prefix;
+    cmd_args.push(command.to_string());
     let cmd_result = tokio::select! {
         biased;
         _ = context.cancellation_token.cancelled() => {
@@ -7687,7 +7702,7 @@ async fn execute_run_command(
             ));
         }
         r = crate::process_tree::run_command_with_process_tree(
-            shell, &cmd_args, &cwd, effective_timeout
+            &shell, &cmd_args, &cwd, effective_timeout
         ) => r,
     };
     let output = cmd_result.map_err(|e| {
@@ -7751,12 +7766,12 @@ async fn execute_run_command_streaming(
     cwd: &Path,
     _effective_timeout: std::time::Duration,
     shell: &str,
-    shell_arg: &str,
+    shell_args: &[String],
     context: &ToolContext,
     executor: &ToolExecutor,
 ) -> ToolResult<ToolExecutionResult> {
     let mut cmd = command_no_window(shell);
-    cmd.arg(shell_arg)
+    cmd.args(shell_args)
         .arg(command)
         .current_dir(cwd)
         .kill_on_drop(true);

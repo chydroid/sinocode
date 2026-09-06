@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.229] - 2026-09-06
+
+### 工具调用失败根因修复 + 历史消息时间戳保留
+
+本轮针对会话中高频工具调用失败与重启后消息时间错乱进行根因修复。
+
+- **run_command：Windows 统一改用 PowerShell，与文档环境一致**
+  - 此前误用 `cmd /C`，但系统提示词一直告知模型"Windows + PowerShell"，导致模型按指南发出 `Get-ChildItem`、`Remove-Item` 等命令被 cmd.exe 拒绝，报"不是内部或外部命令"，形成反复失败。
+  - 新增 `run_command_shell()`，Windows 统一用系统自带 `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command`；普通/流式/后台三处执行路径全部对齐（executor.rs）。
+
+- **load_skill：索引未命中时磁盘兜底扫描新装 Skill**
+  - 会话启动后新安装的 Skill 尚未进入内存索引，`load_skill` 会误报"未找到 Skill"。
+  - `load_skill_content` 与 `SkillLoader::load_skill_content` 增加磁盘兜底：按"项目级 → 全局 → 已装插件包内的 skills 目录"直接定位并加载，同步收集 supporting_files/scripts（runtime.rs）。
+
+- **重启后历史聊天记录时间戳保留原时间**
+  - 历史会话经事件流重建显示时用 `new Date()` 兜底成"重新打开的时刻"，导致每条消息时间变成打开时间。
+  - 新增 `backfillOriginalTimestamps`：从后端 `map_session_messages` 已持久化的 `timestamp_secs` 按"角色 + 内容匹配"拷回真实创建时间（chatTransformers.ts / ChatPanel.tsx）。
+
 ## [CLI/GUI 1.0.228] - 2026-09-06
 
 ### 安装与环境路径工具 + 防幻觉路径失速检测

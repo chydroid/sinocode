@@ -55,6 +55,7 @@ import {
   computeFileEditWarnings,
   displayItemsFromMessages,
   rebuildDisplayItemsFromEvents,
+  backfillOriginalTimestamps,
   appendEvents,
   flushStreamingToItem,
   type StreamingAssistant,
@@ -2477,6 +2478,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       } else {
         displayItems = displayItemsFromMessages(session.messages || []);
       }
+      // v1.0.230：回填历史消息的原始时间戳。
+      // 事件重建路径用 new Date() 兜底成"重新打开的时刻"，此处从后端 messages
+      // （持久化的 timestamp_secs 已映射为真实 RFC3339）拷回原创建时间，保证
+      // 重启后每条消息时间保持原样。两条分支都可安全套用（消息分支本就一致）。
+      displayItems = backfillOriginalTimestamps(displayItems, session.messages || []);
 
       setSessions((prev) => {
         const existing = prev.find((s) => s.id === session.id);

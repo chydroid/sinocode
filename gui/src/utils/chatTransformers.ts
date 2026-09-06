@@ -290,6 +290,80 @@ export function displayItemsFromMessages(
   return items;
 }
 
+/// 历史会话恢复时的原始时间戳回填。
+///
+/// 会话详情同时携带 `events`（用于重建结构化对话：推理、工具卡片、总结分隔线等）
+/// 与 `messages`（后端 `map_session_messages` 已用每条消息持久化的 `timestamp_secs`
+/// 生成真实的 RFC3339 时间戳）。但 `events` 本身不携带每条消息的创建时间，
+/// `rebuildDisplayItemsFromEvents` 会用 `new Date()` 兜底成"重新打开软件的时刻"，
+/// 导致重启后历史消息时间全部变成打开时间。此函数把事件重建出的 user/assistant
+/// 显示项，按"角色 + 内容匹配"重新关联到后端消息，用持久化的原始时间戳覆盖，
+/// 使恢复会话后每条消息保持原创建时间。
+///
+/// 匹配策略：
+/// - user 项：与 role=user 且非空内容的消息做**内容精确匹配**（真实用户输入会被逐字存储）。
+/// - assistant 项：与 role=assistant 的消息做**内容前缀/包含匹配**（事件重建可能拆分）。
+/// - 匹配不到或耗尽时：顺序取下一个未用消息，保证尽量拷回正确时间；无可用则保留原值。
+export function backfillOriginalTimestamps(
+  items: ChatDisplayItem[],
+  messages: SessionMessage[]
+): ChatDisplayItem[] {
+  if (!messages || messages.length === 0) return items;
+
+  const userMsgs = messages.filter(
+    (m) => m.role === "user" && m.content.trim().length > 0 && Boolean(m.timestamp)
+  );
+  const asstMsgs = messages.filter(
+    (m) => m.role === "assistant" && Boolean(m.timestamp)
+  );
+  const usedUser = new Set<number>();
+  const usedAsst = new Set<number>();
+
+  const nextUnused = (pool: { timestamp: string }[], used: Set<number>): number => {
+    for (let i = 0; i < pool.length; i++) if (!used.has(i)) return i;
+    return -1;
+  };
+
+  const matchIn = (
+    content: string,
+    pool: SessionMessage[],
+    used: Set<number>,
+    exact: boolean
+  ): number => {
+    const c = content.trim();
+    for (let i = 0; i < pool.length; i++) {
+      if (used.has(i)) continue;
+      const m = pool[i].content.trim();
+      if (m.length === 0) continue;
+      if (exact) {
+        if (m === c) return i;
+      } else if (m.startsWith(c) || c.startsWith(m) || m.includes(c.slice(0, 40))) {
+        return i;
+      }
+    }
+    return -1;
+  };
+
+  return items.map((item) => {
+    if (item.type === "user") {
+      const idx =
+        matchIn(item.content, userMsgs, usedUser, true) ?? nextUnused(userMsgs, usedUser);
+      if (idx >= 0) {
+        usedUser.add(idx);
+        return { ...item, timestamp: userMsgs[idx].timestamp };
+      }
+    } else if (item.type === "assistant") {
+      const idx =
+        matchIn(item.content, asstMsgs, usedAsst, false) ?? nextUnused(asstMsgs, usedAsst);
+      if (idx >= 0) {
+        usedAsst.add(idx);
+        return { ...item, timestamp: asstMsgs[idx].timestamp };
+      }
+    }
+    return item;
+  });
+}
+
 /// 任务终止（done/error）时，将仍处于 running 状态的工具调用卡片标记为 interrupted，
 /// 避免工具调用被中断（无 tool_call_finished 事件）后卡片永久显示"运行中"。
 function markRunningToolsInterrupted(items: ChatDisplayItem[]): void {

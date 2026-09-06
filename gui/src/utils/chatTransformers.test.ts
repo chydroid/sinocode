@@ -7,6 +7,7 @@ import {
   computeFileEditWarnings,
   displayItemsFromMessages,
   rebuildDisplayItemsFromEvents,
+  backfillOriginalTimestamps,
   appendEvents,
   markStaleRunningTools,
 } from "./chatTransformers";
@@ -1242,5 +1243,108 @@ describe("appendEvents", () => {
       },
     ];
     expect(markStaleRunningTools(items, 150_000)).toBe(items);
+  });
+});
+
+// ============================================================================
+// backfillOriginalTimestamps：历史会话恢复时的原始时间戳回填
+// ============================================================================
+
+describe("backfillOriginalTimestamps", () => {
+  it("用后端消息的真实时间戳覆盖事件重建出的 user/assistant 时间（v1.0.230 重开时间修复）", () => {
+    // 事件重建产出的显示项：时间都是 2026-07-02T20:00:00Z（假设的"打开时刻"）
+    const items: ChatDisplayItem[] = [
+      { type: "user", content: "修复登录 bug", timestamp: "2026-07-02T20:00:00Z" },
+      { type: "assistant", content: "好的，我看看", timestamp: "2026-07-02T20:00:00Z" },
+      { type: "assistant", content: "已修复登录 bug", timestamp: "2026-07-02T20:00:00Z" },
+    ];
+    // 后端持久化的消息携带各自真实时间
+    const messages: SessionMessage[] = [
+      {
+        role: "user",
+        content: "修复登录 bug",
+        timestamp: "2026-07-02T10:00:00Z",
+        model: null,
+        tokensUsed: null,
+        toolCalls: null,
+      },
+      {
+        role: "assistant",
+        content: "好的，我看看",
+        timestamp: "2026-07-02T10:00:05Z",
+        model: null,
+        tokensUsed: null,
+        toolCalls: null,
+      },
+      {
+        role: "assistant",
+        content: "已修复登录 bug",
+        timestamp: "2026-07-02T10:01:00Z",
+        model: null,
+        tokensUsed: null,
+        toolCalls: null,
+      },
+    ];
+
+    const out = backfillOriginalTimestamps(items, messages);
+
+    expect((out[0] as { timestamp?: string }).timestamp).toBe("2026-07-02T10:00:00Z");
+    expect((out[1] as { timestamp?: string }).timestamp).toBe("2026-07-02T10:00:05Z");
+    expect((out[2] as { timestamp?: string }).timestamp).toBe("2026-07-02T10:01:00Z");
+  });
+
+  it("空消息列表 / 空显示项时安全退化", () => {
+    const items: ChatDisplayItem[] = [
+      { type: "user", content: "hi", timestamp: "2026-07-02T20:00:00Z" },
+    ];
+    expect(backfillOriginalTimestamps(items, [])).toBe(items);
+
+    const messages: SessionMessage[] = [
+      {
+        role: "user",
+        content: "hi",
+        timestamp: "2026-07-02T10:00:00Z",
+        model: null,
+        tokensUsed: null,
+        toolCalls: null,
+      },
+    ];
+    expect(backfillOriginalTimestamps([], messages)).toEqual([]);
+  });
+
+  it("没有可用 user 项时保留 tool_call 等非时间项不受影响", () => {
+    const items: ChatDisplayItem[] = [
+      { type: "user", content: "帮我写个脚本", timestamp: "2026-07-02T20:00:00Z" },
+      {
+        type: "tool_call",
+        call_id: "c1",
+        tool_name: "run_command",
+        status: "success",
+      },
+      { type: "assistant", content: "脚本已写好", timestamp: "2026-07-02T20:00:00Z" },
+    ];
+    const messages: SessionMessage[] = [
+      {
+        role: "user",
+        content: "帮我写个脚本",
+        timestamp: "2026-07-02T09:00:00Z",
+        model: null,
+        tokensUsed: null,
+        toolCalls: null,
+      },
+      {
+        role: "assistant",
+        content: "脚本已写好",
+        timestamp: "2026-07-02T09:01:00Z",
+        model: null,
+        tokensUsed: null,
+        toolCalls: null,
+      },
+    ];
+    const out = backfillOriginalTimestamps(items, messages);
+    expect((out[0] as { timestamp?: string }).timestamp).toBe("2026-07-02T09:00:00Z");
+    // tool_call 项原样保留
+    expect(out[1]).toBe(items[1]);
+    expect((out[2] as { timestamp?: string }).timestamp).toBe("2026-07-02T09:01:00Z");
   });
 });
