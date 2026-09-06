@@ -124,7 +124,9 @@ async fn test_write_and_read_roundtrip() {
     assert!(content.contains("hello world"));
 }
 
-/// 测试 grep_search 使用无效正则表达式应返回错误
+/// 测试 grep_search 收到无效正则（如 `[invalid regex`）时自动降级为字面量匹配。
+/// 自 v1.0.224 起，非法正则不再报错，而是降级为字面量搜索并标注降级提示，
+/// 与 executor.rs 单元测试 test_grep_search_invalid_regex_falls_back_to_literal 行为一致。
 #[tokio::test]
 async fn test_grep_search_invalid_regex() {
     let tmp = tempfile::tempdir().unwrap();
@@ -140,8 +142,12 @@ async fn test_grep_search_invalid_regex() {
         )
         .await;
 
-    // 无效正则应返回错误
-    assert!(result.is_err());
+    // 非法正应优雅降级为字面量匹配而非报错
+    assert!(!result.is_err(), "非法正则应降级为字面量匹配而非报错");
+    let ret = result.unwrap();
+    assert!(ret.success, "降级路径应返回成功: {:?}", ret.content);
+    let content = ret.content.unwrap();
+    assert!(content.contains("字面量"), "应标注字面量降级提示: {}", content);
 }
 
 /// 测试所有内置工具已正确注册
