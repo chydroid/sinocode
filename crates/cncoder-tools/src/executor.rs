@@ -259,6 +259,68 @@ fn args_hash(args: &serde_json::Value) -> u64 {
     hasher.finish()
 }
 
+/// 计算"归一化目标"的哈希（用于 Doom Loop 检测）。
+///
+/// 与 `args_hash`（原样 JSON 字符串）不同，此处把常见路径参数
+/// （`file_path`/`path`/`directory`，其次 `command`）做归一化后再哈希，
+/// 使同一逻辑目标的不同书写形式（正/反斜杠、相对/绝对、盘符大小写、
+/// `.`/`..` 冗余段、尾部斜杠）得到相同哈希。否则模型反复以轻微变体
+/// 尝试同一（可能不存在的）路径时，Doom Loop 因每次 hash 不同而无法识别
+/// 连续重复，导致无限空转烧 token（见 1.0.225 防幻觉路径失速检测）。
+fn normalized_target_hash(tool_name: &str, args: &serde_json::Value, working_dir: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let key = normalize_tool_identity(tool_name, args, working_dir);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 生成"识别同一逻辑目标"的稳定标识（工具名 + 归一化路径/参数）。
+///
+/// 供 Agent 层的防幻觉失速检测与 Executor 层的 Doom Loop 检测共用，保持两个
+/// 检测层对"同一目标"的判断一致。真实不同的目标不会归一成相同键。
+pub fn normalize_tool_identity(tool_name: &str, args: &serde_json::Value, working_dir: &str) -> String {
+    let target = ["file_path", "path", "directory"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+        .or_else(|| args.get("command").and_then(|v| v.as_str()));
+    let body = match target {
+        Some(p) => normalize_path_for_identity(p, working_dir),
+        None => args.to_string(),
+    };
+    format!("{}:{}", tool_name, body)
+}
+
+/// 将路径参数归一化为稳定形式（用于身份判重，不涉及实际文件访问）。
+fn normalize_path_for_identity(p: &str, working_dir: &str) -> String {
+    let p = p.trim().replace('\\', "/");
+    let parsed = std::path::Path::new(&p);
+    let pb = if parsed.is_absolute() {
+        parsed.to_path_buf()
+    } else {
+        std::path::Path::new(working_dir).join(parsed)
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for comp in pb.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                // 词法回退上一级（越界时忽略，判重用途可容忍）
+                parts.pop();
+            }
+            other => parts.push(other.as_os_str().to_string_lossy().replace('\\', "/")),
+        }
+    }
+    let mut joined = parts.join("/");
+    // 统一盘符小写（仅首字符）
+    if joined.len() >= 2 && joined.as_bytes()[1] == b':' {
+        if let Some(first) = joined.chars().next() {
+            joined = format!("{}{}", first.to_ascii_lowercase(), &joined[first.len_utf8()..]);
+        }
+    }
+    joined.trim_end_matches('/').to_string()
+}
+
 /// 获取单调递增的时间戳（毫秒），用于 LRU 缓存的访问时间记录
 ///
 /// R16-DEEP-040: 修复使用 SystemTime 导致的 LRU 缓存非单调问题。
@@ -373,7 +435,7 @@ impl ToolExecutor {
     /// 说明任务在推进，不应判定为死循环，避免把合法的迭代重试误拦截。
     /// 真正的 Doom Loop 是同一调用连续空转、无任何进展，按连续串判定已足够兜底。
     async fn check_doom_loop(&self, tool_name: &str, args: &serde_json::Value) -> Option<usize> {
-        let hash = args_hash(args);
+        let hash = normalized_target_hash(tool_name, args, &self.context.working_dir);
         let mut calls = self.recent_calls.lock().await;
         // 统计最近【连续】相同 (tool_name, args_hash) 的次数（从队尾向前数）
         let mut streak = 0usize;
@@ -19142,6 +19204,36 @@ mod tests {
         assert!(executor.check_doom_loop("run_command", &build).await.is_none());
         let triggered = executor.check_doom_loop("run_command", &build).await;
         assert_eq!(triggered, Some(3), "连续 3 次相同调用应触发 Doom Loop");
+    }
+
+    // 防幻觉路径失速（1.0.225）：同一逻辑目标的不同书写形式必须得到相同哈希，
+    // 否则模型反复以轻微变体尝试同一不存在路径时会被 Doom Loop 判重绕过。
+    #[test]
+    fn test_normalized_target_hash_identifies_path_variants() {
+        let wd = "E:\\develop\\novel_reader";
+        let a = serde_json::json!({"file_path": "E:/develop/novel_reader/.cncodeskills/i-have-adhd/skills/i-have-adhd/SKILL.md"});
+        let b = serde_json::json!({"file_path": "E:\\develop\\novel_reader\\.cncodeskills\\i-have-adhd\\skills\\i-have-adhd\\SKILL.md"});
+        let c = serde_json::json!({"file_path": ".cncodeskills/i-have-adhd/skills/i-have-adhd/SKILL.md"});
+        let d = serde_json::json!({"file_path": ".cncodeskills/i-have-adhd/./skills/i-have-adhd/SKILL.md"});
+
+        let ha = normalized_target_hash("read_file", &a, wd);
+        assert_eq!(ha, normalized_target_hash("read_file", &b, wd), "正/反斜杠应归一");
+        assert_eq!(ha, normalized_target_hash("read_file", &c, wd), "相对路径应基于工作目录归一");
+        assert_eq!(ha, normalized_target_hash("read_file", &d, wd), "冗余 . 段应归一");
+
+        // 真实不同的目标必须保持不同，避免误判
+        assert_ne!(
+            ha,
+            normalized_target_hash(
+                "read_file",
+                &serde_json::json!({"file_path": ".cncodeskills/OTHER/SKILL.md"}),
+                wd
+            )
+        );
+        // 不同工具名视为不同目标
+        assert_ne!(ha, normalized_target_hash("list_directory", &a, wd));
+        // 与旧"原样字符串哈希"对比：原样下 a 与 c（相对/绝对）hash 不同，归一化后必须相同
+        assert_ne!(args_hash(&a), args_hash(&c));
     }
 
     // =====================================================================

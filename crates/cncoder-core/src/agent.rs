@@ -1654,6 +1654,35 @@ fn tool_calls_signature(tcs: &[ToolCall]) -> String {
     format!("{:x}", hasher.finish())
 }
 
+impl AgentLoop {
+    /// 工具执行失败时，对"同一归一化目标"跨轮累计连续失败次数，
+    /// 并在达到阈值（3、6、9…）时注入换策略强提示。
+    ///
+    /// 成功或更换目标时由调用方复位计数器。
+    fn record_consecutive_failed_target(&mut self, tool_name: &str, args: &serde_json::Value) {
+        let wd = self.executor.context().working_dir.clone();
+        let key = cncoder_tools::executor::normalize_tool_identity(tool_name, args, &wd);
+        if self.state.consecutive_failed_key.as_deref() == Some(key.as_str()) {
+            self.state.consecutive_failed_count = self.state.consecutive_failed_count.saturating_add(1);
+        } else {
+            self.state.consecutive_failed_key = Some(key.clone());
+            self.state.consecutive_failed_count = 1;
+        }
+        let n = self.state.consecutive_failed_count;
+        if n >= 3 && n % 3 == 0 {
+            let hint = format!(
+                "检测到你对同一目标 '{key}' 已连续 {n} 次操作失败：该目标路径可能不存在，或你的方法有误。\
+                 请立即停止对同一目标的重复尝试；先用 search_files 或 list_directory 探查真实存在的路径 \
+                 （不要臆造路径），确认结果后再继续下一步，不要用换一种写法重复相同路径。"
+            );
+            self.messages.push(ChatMessage::system(&hint));
+            if n >= 6 {
+                info!("防幻觉失速检测：同一目标 '{}' 连续失败 {} 次，建议用户介入", key, n);
+            }
+        }
+    }
+}
+
 impl Default for AgentLoopConfig {
     fn default() -> Self {
         Self {
@@ -2013,6 +2042,25 @@ pub struct AgentLoopState {
     #[serde(default)]
     pub consecutive_tool_failures: u32,
 
+    /// 防幻觉路径失速检测 —— 最近一次失败的"工具+归一化目标"键。
+    ///
+    /// 背景：当模型（尤其小模型）陷入对同一不存在路径的反复尝试时
+    /// （如本案例中对 `E:/.../.cncodeskills/.../SKILL.md` 连续失败 28 轮），
+    /// 由于 `FileNotFound` 被标为 `is_recoverable()`（1.0.194），不会递增
+    /// `consecutive_tool_failures`，Doom Loop 又因"中间穿插其它调用/参数书写变体"
+    /// 而无法识别连续重复，导致模型无感知空转、context 线性膨胀烧掉大量 token。
+    ///
+    /// 应对：对"同一归一化目标"跨轮累计连续失败，达到阈值即注入强提示，
+    /// 强制模型换方法（先 search_files/list_directory 探查真实路径），避免无限空转。
+    /// 成功或更换目标时立即复位，不影响正常探索；既不弹权限框打扰用户，
+    /// 也不中途打断批次孤儿化其它 tool_calls。
+    #[serde(default)]
+    pub consecutive_failed_key: Option<String>,
+
+    /// 上述失败键的连续失败次数。
+    #[serde(default)]
+    pub consecutive_failed_count: u32,
+
     /// 连续推理超时次数（超过阈值后终止循环）
     /// 持久化到会话数据中，确保会话恢复后不会丢失超时历史
     #[serde(default)]
@@ -2239,6 +2287,8 @@ impl Default for AgentLoopState {
             failed_approaches: Vec::new(),
             loop_detection_count: 0,
             consecutive_tool_failures: 0,
+            consecutive_failed_key: None,
+            consecutive_failed_count: 0,
             consecutive_timeouts: 0,
             max_iterations_nudge_injected: false,
             invalid_output_continuation_count: 0,
@@ -2705,6 +2755,8 @@ impl AgentLoop {
                 failed_approaches: Vec::new(),
                 loop_detection_count: 0,
             consecutive_tool_failures: 0,
+            consecutive_failed_key: None,
+            consecutive_failed_count: 0,
                 consecutive_timeouts: 0,
                 max_iterations_nudge_injected: false,
             invalid_output_continuation_count: 0,
@@ -2852,6 +2904,8 @@ impl AgentLoop {
             failed_approaches: self.state.failed_approaches.clone(),
             loop_detection_count: self.state.loop_detection_count,
             consecutive_tool_failures: self.state.consecutive_tool_failures,
+            consecutive_failed_key: self.state.consecutive_failed_key.clone(),
+            consecutive_failed_count: self.state.consecutive_failed_count,
             consecutive_timeouts: self.state.consecutive_timeouts,
             max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -2919,6 +2973,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             failed_approaches: saved.failed_approaches,
             loop_detection_count: saved.loop_detection_count,
             consecutive_tool_failures: saved.consecutive_tool_failures,
+            consecutive_failed_key: saved.consecutive_failed_key,
+            consecutive_failed_count: saved.consecutive_failed_count,
             consecutive_timeouts: saved.consecutive_timeouts,
             max_iterations_nudge_injected: saved.max_iterations_nudge_injected,
             invalid_output_continuation_count: saved.invalid_output_continuation_count,
@@ -9149,6 +9205,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             loop_detection_count: self.state.loop_detection_count,
                             // Bug H4 修复：状态转换不应重置 consecutive_tool_failures
                             consecutive_tool_failures: self.state.consecutive_tool_failures,
+                            consecutive_failed_key: self.state.consecutive_failed_key.clone(),
+                            consecutive_failed_count: self.state.consecutive_failed_count,
                             consecutive_timeouts: self.state.consecutive_timeouts,
                             max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -9378,6 +9436,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         // Bug H4 修复：状态转换不应重置 consecutive_tool_failures，
                         // 否则 E2 阈值检查可被绕过（重试推理后计数归零）
                         consecutive_tool_failures: self.state.consecutive_tool_failures,
+                        consecutive_failed_key: self.state.consecutive_failed_key.clone(),
+                        consecutive_failed_count: self.state.consecutive_failed_count,
                         consecutive_timeouts: self.state.consecutive_timeouts,
                         max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -9444,6 +9504,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     loop_detection_count: self.state.loop_detection_count,
                     // Bug H4 修复：状态转换不应重置 consecutive_tool_failures
                     consecutive_tool_failures: self.state.consecutive_tool_failures,
+                    consecutive_failed_key: self.state.consecutive_failed_key.clone(),
+                    consecutive_failed_count: self.state.consecutive_failed_count,
                     consecutive_timeouts: self.state.consecutive_timeouts,
                     max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -9501,6 +9563,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         // Bug H4 修复：状态转换不应重置 consecutive_tool_failures，
                         // 否则 E2 阈值检查可被绕过（重试推理后计数归零）
                         consecutive_tool_failures: self.state.consecutive_tool_failures,
+                        consecutive_failed_key: self.state.consecutive_failed_key.clone(),
+                        consecutive_failed_count: self.state.consecutive_failed_count,
                         consecutive_timeouts: self.state.consecutive_timeouts,
                         max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
             invalid_output_continuation_count: self.state.invalid_output_continuation_count,
@@ -13200,6 +13264,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     // Bug H1 修复：并行工具路径遗漏 E2 计数。
                                     // 工具成功时归零连续失败计数（与串行路径 7472 行一致）
                                     self.state.consecutive_tool_failures = 0;
+                                    // 成功说明目标可达、方法有效，复位防幻觉失速计数
+                                    self.state.consecutive_failed_key = None;
+                                    self.state.consecutive_failed_count = 0;
                                 } else {
                                     // RecoverableError：可恢复错误不记录断路器失败
                                     // （对标 MiMo-Code：参数错误/文件不存在等可由模型自我纠正）
@@ -13217,6 +13284,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     if !error_class.is_recoverable() {
                                         self.state.consecutive_tool_failures += 1;
                                     }
+                                    // 防幻觉失速检测：即便可恢复错误，也统计"同一归一化目标"连续失败，
+                                    // 达到阈值即注入换策略强提示，避免模型（尤其小模型）反复臆造路径空转烧 token。
+                                    self.record_consecutive_failed_target(&tool_name, args);
                                 }
                                 // R3 接入 parallelism_budget：记录工具结果用于自适应调整并行度。
                                 // 成功/失败都会更新 recent_success_rate，maybe_adapt 据此调整 current_concurrent。
@@ -13603,6 +13673,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             self.state.circuit_breaker.record_success();
                             // E2: 工具成功，归零连续失败计数
                             self.state.consecutive_tool_failures = 0;
+                            // 成功说明目标可达、方法有效，复位防幻觉失速计数
+                            self.state.consecutive_failed_key = None;
+                            self.state.consecutive_failed_count = 0;
                         } else {
                             // RecoverableError：可恢复错误不记录断路器失败
                             let error_msg = exec_result.error.as_deref().unwrap_or("未知错误");
@@ -13615,6 +13688,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             if !error_class.is_recoverable() {
                                 self.state.consecutive_tool_failures += 1;
                             }
+                            // 防幻觉失速检测：即便可恢复错误，也统计"同一归一化目标"连续失败，
+                            // 达到阈值即注入换策略强提示，避免模型（尤其小模型）反复臆造路径空转烧 token。
+                            self.record_consecutive_failed_target(&tool_name, &args);
                         }
 
                         // 发送工具调用完成事件
@@ -17169,6 +17245,8 @@ let compacted_summary_text = match self
             failed_approaches: Vec::new(),
             loop_detection_count: 0,
             consecutive_tool_failures: 0,
+            consecutive_failed_key: None,
+            consecutive_failed_count: 0,
             consecutive_timeouts: 0,
             max_iterations_nudge_injected: false,
             invalid_output_continuation_count: 0,
