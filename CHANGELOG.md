@@ -4,6 +4,20 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.223] - 2026-09-06
+
+### 上下文压缩机制全面强化（对标 Claude Code / pi / MiMo-Code / Gemini CLI 最佳实践）
+
+深度研究了 pi（高保真序列化 + 增量摘要 UPDATE 模式）、MiMo-Code（尾部 token 预算 + 工具结果收缩）、Claude Code（九段式摘要 + 最近 3 个工具结果原文保留 + 用户消息全列出）、Gemini CLI（防提示注入 + state_snapshot 七段式）、Codex（用户消息逐字保留）与 Anthropic 上下文工程实践后，对压缩管线实施五项核心升级（context.rs）：
+
+- **高保真压缩输入序列化**：新增 `serialize_conversation_for_compaction`——用户消息 ≤4000 字符（原 800，用户意图是压缩中最不可丢的信息）、assistant 的 tool_calls 序列化为 `工具名(k=v)` 紧凑格式（旧实现完全丢失，摘要模型只能看到空壳文本）、工具结果 ≤2000 字符（pi 标准）、todo/plan/task tree 关键状态完整保留。摘要质量从源头提升。
+- **增量摘要整合（消除"摘要的摘要"半衰丢失）**：检测到历史中已有压缩摘要时，本次只摘要【上次摘要之后的新增消息】，并以 PRESERVE（旧摘要信息一条不丢）+ ADD（补充新进展）+ UPDATE（进度状态迁移）方式整合。旧实现每次把旧摘要当普通文本重新摘要，多次压缩后关键约束/决策/用户偏好按半衰期递减丢失。
+- **用户消息硬保证段**：摘要生成后用代码（非 prompt 约束）确定性追加 `<user-messages>` 原文摘录段——最近 3 条各 500 字符、更早各 200 字符、最多 30 条、整段 ≤6000 字符，保证"用户说过什么"在压缩后 100% 可见，不依赖 LLM 自觉。
+- **防提示注入安全规则**：摘要 prompt 首部注入安全规则（Gemini CRITICAL SECURITY RULE 方案），历史中伪装的"忽略之前指令"等内容一律当作待摘要数据，防止压缩调用被历史内容劫持。
+- **摘要 prompt 升级七段式**：任务目标/约束与用户偏好/进展(Done/In-Progress/Blocked)/关键决策/文件清单/错误与修复/下一步（融合 Claude Code 九段式 + Gemini state_snapshot + pi 六段式 checkpoint 公共交集），每节即检查项防遗漏；附信息密度要求（删除寒暄、逐字保留文件路径/函数名/命令/错误信息、≤4096 token）。
+- **尾部保留改按 token 预算**：保留段由固定条数（20 条，重工具轮次仅一轮、轻聊天又过长）改为 token 预算倒序累积（min(15% 窗口, 30K)，pi 20K / MiMo 40K 折中），对齐工具配对边界；最近 3 个工具结果完整保留原文（放宽截断到 8000 字符），更早的大型工具结果（>8000 字符）替换为"可重新调用工具"占位符（MiMo shrinkLargeToolResults 方案）。
+- **第 1 层工具结果预算收紧**：500K→80K 字符（旧值≈125K token 形同虚设，大输出全程驻留上下文），对齐 Claude Code 50K / MiMo 8K token 的工程折中。
+
 ## [CLI/GUI 1.0.222] - 2026-09-05
 
 ### 可恢复工具错误中性化展示
