@@ -657,23 +657,26 @@ impl PlanGraph {
             }
         }
 
+        // R11-PLANDAG-001 修复：原先"先变更再检测环"，一旦检测到环返回 Err，
+        // 已插入的子节点/Gate、已翻转的父节点会残留在图中，调用方误以为失败但图已污染。
+        // 现在改为先在克隆上执行全部变更并做环检测，通过后才提交到 self。
+        let mut trial = self.clone();
+
         // 插入子节点
         let mut synth_deps = child_ids.clone();
         for mut child in children {
             child.parent = Some(node_id.to_string());
             child.origin = Some(NodeOrigin::Expand);
-            self.nodes.insert(child.id.clone(), child);
+            trial.nodes.insert(child.id.clone(), child);
         }
 
         // Deep 模式：插入 Gate
         let _gate_id = if self.mode.requires_gates() {
             let gate_id = format!("{node_id}::gate");
-            let gate_kind = self.nodes.get(node_id)
-                .map(|n| match n.action {
-                    NodeAction::Implement | NodeAction::Fix => NodeAction::Verify,
-                    _ => NodeAction::Critique,
-                })
-                .unwrap_or(NodeAction::Critique);
+            let gate_kind = match trial.nodes.get(node_id).map(|n| n.action) {
+                Some(NodeAction::Implement) | Some(NodeAction::Fix) => NodeAction::Verify,
+                _ => NodeAction::Critique,
+            };
             let gate_content = match gate_kind {
                 NodeAction::Verify => format!(
                     "验证 '{node_id}' 的工作：运行验收检查。如有失败，注入修复节点。"
@@ -695,7 +698,7 @@ impl PlanGraph {
                 parent: Some(node_id.to_string()),
                 ..Default::default()
             };
-            self.nodes.insert(gate_id.clone(), gate);
+            trial.nodes.insert(gate_id.clone(), gate);
             synth_deps.push(gate_id.clone());
             Some(gate_id)
         } else {
@@ -703,7 +706,7 @@ impl PlanGraph {
         };
 
         // 翻转父节点为复合节点
-        let node = self.nodes.get_mut(node_id)
+        let node = trial.nodes.get_mut(node_id)
             .expect("expand_node: node_id 已通过验证");
         node.expanded = true;
         node.status = NodeStatus::Pending;
@@ -713,13 +716,15 @@ impl PlanGraph {
                 node.dependencies.push(dep);
             }
         }
-        self.version += 1;
+        trial.version += 1;
 
-        // 循环检测
-        if !self.cycle_nodes().is_empty() {
+        // 循环检测（在克隆上进行，失败则 self 保持原状）
+        if !trial.cycle_nodes().is_empty() {
             return Err("expand_node 会形成循环依赖".into());
         }
 
+        // 无环，提交变更
+        *self = trial;
         Ok(child_ids)
     }
 
@@ -757,14 +762,19 @@ impl PlanGraph {
                 return Err(format!("节点 ID 冲突: {cid}"));
             }
         }
+
+        // R11-PLANDAG-002 修复：原实现直接插入新节点并让 Gate/父节点依赖它们，
+        // 但从未检测环——若新节点（经现有图）传递依赖 Gate 或父节点，会直接把
+        // 一个环写进图。现改为在克隆上变更+环检测，失败则 self 保持原状。
+        let mut trial = self.clone();
         for mut child in new_nodes {
             child.parent = parent.clone();
             child.origin = Some(NodeOrigin::Gap);
-            self.nodes.insert(child.id.clone(), child);
+            trial.nodes.insert(child.id.clone(), child);
         }
 
         // 重新排队 Gate
-        let gate = self.nodes.get_mut(gate_id)
+        let gate = trial.nodes.get_mut(gate_id)
             .expect("inject_from_gate: gate_id 已通过验证");
         gate.status = NodeStatus::Pending;
         gate.owner = None;
@@ -776,7 +786,7 @@ impl PlanGraph {
 
         // 父节点也要依赖新节点
         if let Some(parent_id) = &parent {
-            if let Some(parent_node) = self.nodes.get_mut(parent_id) {
+            if let Some(parent_node) = trial.nodes.get_mut(parent_id) {
                 for id in &new_ids {
                     if !parent_node.dependencies.contains(id) {
                         parent_node.dependencies.push(id.clone());
@@ -785,7 +795,15 @@ impl PlanGraph {
             }
         }
 
-        self.version += 1;
+        trial.version += 1;
+
+        // 环检测（在克隆上进行）
+        if !trial.cycle_nodes().is_empty() {
+            return Err("inject_from_gate 会形成循环依赖".into());
+        }
+
+        // 无环，提交变更
+        *self = trial;
         Ok(new_ids)
     }
 
@@ -1628,5 +1646,67 @@ mod tests {
         let mermaid = plan_to_mermaid("test_global_mermaid").unwrap();
         assert!(mermaid.contains("graph TD"));
         remove_plan("test_global_mermaid");
+    }
+
+    /// R11-PLANDAG-001 回归：expand_node 检测到环时应返回 Err，且图保持原状
+    /// （不得残留子节点 / 不得翻转父节点 / 版本号不增）。
+    #[test]
+    fn test_expand_node_cycle_rejected_keeps_graph_intact() {
+        let mut graph = PlanGraph::new();
+        graph.add_node(make_node("a", NodeAction::Implement));
+        graph.nodes.get_mut("a").unwrap().status = NodeStatus::Active;
+        let original_version = graph.version;
+
+        // 子节点依赖父节点 → 形成 a->child->a 环
+        let child = make_node("a::child", NodeAction::Implement).depends_on("a");
+        let res = graph.expand_node("a", "any", vec![child]);
+        assert!(res.is_err(), "应拒绝会产生环的 expand_node");
+
+        // 图必须保持原状
+        assert!(!graph.nodes.contains_key("a::child"), "不应残留子节点");
+        let a = graph.nodes.get("a").unwrap();
+        assert!(!a.expanded, "父节点不应被翻转为复合节点");
+        assert_eq!(a.status, NodeStatus::Active, "父节点状态不应被改动");
+        assert_eq!(a.dependencies.iter().filter(|d| **d == "a::child").count(), 0);
+        assert_eq!(graph.version, original_version, "失败时版本号不应递增");
+    }
+
+    /// R11-PLANDAG-001 回归：子节点之间相互依赖成环同样被拒绝且图不变。
+    #[test]
+    fn test_expand_node_mutual_child_cycle_rejected() {
+        let mut graph = PlanGraph::new();
+        graph.add_node(make_node("a", NodeAction::Implement));
+        graph.nodes.get_mut("a").unwrap().status = NodeStatus::Active;
+        let original_version = graph.version;
+
+        let c1 = make_node("c1", NodeAction::Implement).depends_on("c2");
+        let c2 = make_node("c2", NodeAction::Implement).depends_on("c1");
+        let res = graph.expand_node("a", "any", vec![c1, c2]);
+        assert!(res.is_err(), "子节点相互依赖应被拒绝");
+        assert!(!graph.nodes.contains_key("c1"));
+        assert!(!graph.nodes.contains_key("c2"));
+        assert!(!graph.nodes.get("a").unwrap().expanded);
+        assert_eq!(graph.version, original_version);
+    }
+
+    /// R11-PLANDAG-002 回归：inject_from_gate 注入依赖 Gate 的新节点应被拒绝且图不变。
+    #[test]
+    fn test_inject_from_gate_cycle_rejected_keeps_graph_intact() {
+        let mut graph = PlanGraph::new();
+        let mut gate = make_node("g", NodeAction::Critique);
+        gate.is_gate = true;
+        gate.status = NodeStatus::Active;
+        graph.add_node(gate);
+        let original_version = graph.version;
+
+        // 新节点依赖 Gate → 形成 g->n1->g 环
+        let new_node = make_node("n1", NodeAction::Implement).depends_on("g");
+        let res = graph.inject_from_gate("g", "any", vec![new_node]);
+        assert!(res.is_err(), "应拒绝会产生环的注入");
+        assert!(!graph.nodes.contains_key("n1"), "不应残留注入节点");
+        let g = graph.nodes.get("g").unwrap();
+        assert_eq!(g.status, NodeStatus::Active, "Gate 状态不应被改动");
+        assert!(!g.dependencies.contains(&"n1".to_string()), "Gate 不应新增依赖");
+        assert_eq!(graph.version, original_version, "失败时版本号不应递增");
     }
 }

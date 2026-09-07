@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tokio::task::JoinHandle;
@@ -1505,12 +1505,31 @@ pub trait OvernightTaskExecutor: Send + Sync + 'static {
 /// Overnight 管理器
 ///
 /// 管理任务队列、调度、并发控制、状态转换等。
+///
+/// # 内部状态共享设计
+///
+/// 后台调度循环是一个 `'static` 的 tokio 任务，必须与外部句柄共享同一个
+/// 管理器实例，因此把全部可变状态放入 [`OvernightManagerInner`]，由
+/// `Arc<Mutex<..>>` 管理；`OvernightManager` 只是持有该 Arc 的轻量句柄。
+///
+/// 该共享设计同时修复了原实现的缺陷：
+/// - 调度循环此前硬编码 `global_overnight_manager()`，无论对哪个实例调用
+///   `start()`，循环都作用于全局单例，导致提交到局部实例的任务永不被调度。
+///   现改为把本实例的 inner 传给循环，使其与提交任务的实例严格一致。
+/// - 真实任务句柄此前从不写入 `running_tasks`，导致 `cancel_task` /
+///   `get_task_status` / `get_stats().currently_running` 全部失效。现由循环把
+///   真实句柄写入 `running_tasks`，由实例统一管理。
 pub struct OvernightManager {
+    inner: Arc<Mutex<OvernightManagerInner>>,
+}
+
+/// Overnight 管理器内部状态
+struct OvernightManagerInner {
     /// 配置
     config: OvernightConfig,
     /// 待执行任务队列（按优先级排序）
     pending_tasks: BinaryHeap<PriorityTask>,
-    /// 运行中任务
+    /// 运行中任务（真实任务句柄）
     running_tasks: HashMap<String, JoinHandle<()>>,
     /// 已完成任务
     completed_tasks: Vec<OvernightTask>,
@@ -1522,6 +1541,8 @@ pub struct OvernightManager {
     started_at: Option<Instant>,
     /// 取消令牌
     cancel_token: Option<CancellationToken>,
+    /// 后台调度循环句柄
+    dispatch_handle: Option<JoinHandle<()>>,
     /// 统计计数
     total_submitted: u64,
     total_completed: u64,
@@ -1534,24 +1555,32 @@ impl OvernightManager {
     /// 创建管理器
     pub fn new(config: OvernightConfig) -> Self {
         Self {
-            config,
-            pending_tasks: BinaryHeap::new(),
-            running_tasks: HashMap::new(),
-            completed_tasks: Vec::new(),
-            state: OvernightState::Idle,
-            state_changed_at: Instant::now(),
-            started_at: None,
-            cancel_token: None,
-            total_submitted: 0,
-            total_completed: 0,
-            total_failed: 0,
-            executor: None,
+            inner: Arc::new(Mutex::new(OvernightManagerInner {
+                config,
+                pending_tasks: BinaryHeap::new(),
+                running_tasks: HashMap::new(),
+                completed_tasks: Vec::new(),
+                state: OvernightState::Idle,
+                state_changed_at: Instant::now(),
+                started_at: None,
+                cancel_token: None,
+                dispatch_handle: None,
+                total_submitted: 0,
+                total_completed: 0,
+                total_failed: 0,
+                executor: None,
+            })),
         }
+    }
+
+    /// 获取内部共享状态
+    fn lock_inner(&self) -> MutexGuard<'_, OvernightManagerInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 设置任务执行器
     pub fn set_executor(&mut self, executor: Arc<dyn OvernightTaskExecutor>) {
-        self.executor = Some(executor);
+        self.lock_inner().executor = Some(executor);
     }
 
     // ── 生命周期管理 ──
@@ -1559,8 +1588,12 @@ impl OvernightManager {
     /// 启动 Overnight 模式
     ///
     /// 在后台 tokio 任务中启动任务调度循环。
+    ///
+    /// R13-OMN-003 修复：调度循环被传入本实例的共享内部状态（而非全局单例），
+    /// 使提交到本实例的任务真正被本实例的循环调度执行。
     pub fn start(&mut self) -> CoreResult<()> {
-        if self.state == OvernightState::Running {
+        let mut inner = self.lock_inner();
+        if inner.state == OvernightState::Running {
             return Err(CoreError::SessionError(
                 "Overnight 模式已在运行中".to_string(),
             ));
@@ -1568,61 +1601,63 @@ impl OvernightManager {
 
         let cancel_token = CancellationToken::new();
         let child_token = cancel_token.clone();
-        self.cancel_token = Some(cancel_token);
+        inner.cancel_token = Some(cancel_token);
 
-        self.transition_to(OvernightState::Running);
-        self.started_at = Some(Instant::now());
+        inner.transition_to(OvernightState::Running);
+        inner.started_at = Some(Instant::now());
 
-        let config = self.config.clone();
-        let executor = self
+        let config = inner.config.clone();
+        let executor = inner
             .executor
             .clone()
             .ok_or_else(|| CoreError::SessionError("未设置任务执行器".to_string()))?;
 
         info!("Overnight 模式已启动: max_concurrent={}", config.max_concurrent_tasks);
 
-        // 在后台 task 中运行调度循环
+        // 在后台 task 中运行调度循环，并共享本实例的 inner 状态
+        let mgr = Arc::clone(&self.inner);
         let dispatch_handle = tokio::spawn(async move {
-            run_dispatch_loop(config, executor, child_token).await;
+            run_dispatch_loop(config, executor, child_token, mgr).await;
         });
 
-        // 用特殊前缀标记调度循环的 handle
-        self.running_tasks
-            .insert("__overnight_dispatch_loop__".to_string(), dispatch_handle);
+        inner.dispatch_handle = Some(dispatch_handle);
 
         Ok(())
     }
 
     /// 停止 Overnight 模式
     pub fn stop(&mut self) -> CoreResult<()> {
-        if self.state != OvernightState::Running
-            && self.state != OvernightState::Paused
-            && self.state != OvernightState::Sleeping
+        let mut inner = self.lock_inner();
+        if inner.state != OvernightState::Running
+            && inner.state != OvernightState::Paused
+            && inner.state != OvernightState::Sleeping
         {
             return Err(CoreError::SessionError(format!(
                 "无法在 {} 状态下停止",
-                self.state
+                inner.state
             )));
         }
 
         info!("正在停止 Overnight 模式...");
 
         // 发送取消信号
-        if let Some(token) = self.cancel_token.take() {
+        if let Some(token) = inner.cancel_token.take() {
             token.cancel();
         }
 
-        // 移除调度循环 handle
-        self.running_tasks.remove("__overnight_dispatch_loop__");
+        // 中止调度循环
+        if let Some(handle) = inner.dispatch_handle.take() {
+            handle.abort();
+        }
 
         // 将所有运行中的任务中止
-        for (task_id, handle) in self.running_tasks.drain() {
+        for (task_id, handle) in inner.running_tasks.drain() {
             debug!("中止运行中任务: {}", task_id);
             handle.abort();
         }
 
-        self.transition_to(OvernightState::Stopped);
-        self.started_at = None;
+        inner.transition_to(OvernightState::Stopped);
+        inner.started_at = None;
 
         info!("Overnight 模式已停止");
         Ok(())
@@ -1630,26 +1665,28 @@ impl OvernightManager {
 
     /// 暂停
     pub fn pause(&mut self) -> CoreResult<()> {
-        if self.state != OvernightState::Running {
+        let mut inner = self.lock_inner();
+        if inner.state != OvernightState::Running {
             return Err(CoreError::SessionError(format!(
                 "无法在 {} 状态下暂停",
-                self.state
+                inner.state
             )));
         }
-        self.transition_to(OvernightState::Paused);
+        inner.transition_to(OvernightState::Paused);
         info!("Overnight 模式已暂停");
         Ok(())
     }
 
     /// 恢复
     pub fn resume(&mut self) -> CoreResult<()> {
-        if self.state != OvernightState::Paused && self.state != OvernightState::Sleeping {
+        let mut inner = self.lock_inner();
+        if inner.state != OvernightState::Paused && inner.state != OvernightState::Sleeping {
             return Err(CoreError::SessionError(format!(
                 "无法在 {} 状态下恢复",
-                self.state
+                inner.state
             )));
         }
-        self.transition_to(OvernightState::Running);
+        inner.transition_to(OvernightState::Running);
         info!("Overnight 模式已恢复");
         Ok(())
     }
@@ -1661,10 +1698,11 @@ impl OvernightManager {
     /// # 返回
     /// 任务 ID
     pub fn submit_task(&mut self, task: OvernightTask) -> CoreResult<String> {
-        if self.pending_tasks.len() >= self.config.max_queue_size {
+        let mut inner = self.lock_inner();
+        if inner.pending_tasks.len() >= inner.config.max_queue_size {
             return Err(CoreError::SessionError(format!(
                 "任务队列已满（容量: {}）",
-                self.config.max_queue_size
+                inner.config.max_queue_size
             )));
         }
 
@@ -1674,12 +1712,12 @@ impl OvernightManager {
             task_id, task.name, task.priority
         );
 
-        self.pending_tasks.push(PriorityTask::new(task));
-        self.total_submitted += 1;
+        inner.pending_tasks.push(PriorityTask::new(task));
+        inner.total_submitted += 1;
 
         // 如果处于休眠状态，唤醒
-        if self.state == OvernightState::Sleeping {
-            self.transition_to(OvernightState::Running);
+        if inner.state == OvernightState::Sleeping {
+            inner.transition_to(OvernightState::Running);
         }
 
         Ok(task_id)
@@ -1687,24 +1725,25 @@ impl OvernightManager {
 
     /// 取消任务
     pub fn cancel_task(&mut self, task_id: &str) -> CoreResult<()> {
+        let mut inner = self.lock_inner();
         // 检查运行中的任务
-        if let Some(handle) = self.running_tasks.remove(task_id) {
+        if let Some(handle) = inner.running_tasks.remove(task_id) {
             handle.abort();
             info!("已取消运行中任务: {}", task_id);
-            self.record_task_cancelled(task_id);
+            inner.record_task_cancelled(task_id);
             return Ok(());
         }
 
         // 检查待执行队列中的任务
         // BinaryHeap 不支持按 id 移除，需要重建
-        let old_queue = std::mem::take(&mut self.pending_tasks);
+        let old_queue = std::mem::take(&mut inner.pending_tasks);
         let mut found = false;
         for pt in old_queue {
             if pt.task.id == task_id {
                 info!("已取消待执行任务: {}", task_id);
                 found = true;
             } else {
-                self.pending_tasks.push(pt);
+                inner.pending_tasks.push(pt);
             }
         }
 
@@ -1720,17 +1759,18 @@ impl OvernightManager {
 
     /// 获取任务状态
     pub fn get_task_status(&self, task_id: &str) -> Option<OvernightTaskStatus> {
-        if self.running_tasks.contains_key(task_id) {
+        let inner = self.lock_inner();
+        if inner.running_tasks.contains_key(task_id) {
             return Some(OvernightTaskStatus::Running);
         }
 
-        for pt in &self.pending_tasks {
+        for pt in &inner.pending_tasks {
             if pt.task.id == task_id {
                 return Some(pt.task.status);
             }
         }
 
-        for task in &self.completed_tasks {
+        for task in &inner.completed_tasks {
             if task.id == task_id {
                 return Some(task.status);
             }
@@ -1740,15 +1780,16 @@ impl OvernightManager {
     }
 
     /// 列出所有任务
-    pub fn list_tasks(&self) -> Vec<&OvernightTask> {
-        let mut tasks: Vec<&OvernightTask> = Vec::new();
+    pub fn list_tasks(&self) -> Vec<OvernightTask> {
+        let inner = self.lock_inner();
+        let mut tasks: Vec<OvernightTask> = Vec::new();
 
-        for pt in &self.pending_tasks {
-            tasks.push(&pt.task);
+        for pt in &inner.pending_tasks {
+            tasks.push(pt.task.clone());
         }
 
-        for task in &self.completed_tasks {
-            tasks.push(task);
+        for task in &inner.completed_tasks {
+            tasks.push(task.clone());
         }
 
         tasks
@@ -1756,34 +1797,31 @@ impl OvernightManager {
 
     /// 获取当前状态
     pub fn get_state(&self) -> OvernightState {
-        self.state
+        self.lock_inner().state
     }
 
     /// 获取统计信息
     pub fn get_stats(&self) -> OvernightStats {
-        let uptime_secs = self
+        let inner = self.lock_inner();
+        let uptime_secs = inner
             .started_at
             .map(|t| t.elapsed().as_secs())
             .unwrap_or(0);
 
         OvernightStats {
-            total_submitted: self.total_submitted,
-            total_completed: self.total_completed,
-            total_failed: self.total_failed,
-            currently_running: self.running_tasks.len().saturating_sub(
-                if self.running_tasks.contains_key("__overnight_dispatch_loop__") {
-                    1
-                } else {
-                    0
-                },
-            ),
-            queue_size: self.pending_tasks.len(),
+            total_submitted: inner.total_submitted,
+            total_completed: inner.total_completed,
+            total_failed: inner.total_failed,
+            currently_running: inner.running_tasks.len(),
+            queue_size: inner.pending_tasks.len(),
             uptime_secs,
-            state: self.state.to_string(),
+            state: inner.state.to_string(),
         }
     }
+}
 
-    // ── 内部方法 ──
+impl OvernightManagerInner {
+    // ── 内部方法（作用于共享的 Inner 状态） ──
 
     /// 状态转换
     fn transition_to(&mut self, new_state: OvernightState) {
@@ -1801,28 +1839,33 @@ impl OvernightManager {
     }
 
     /// 记录任务结果
+    ///
+    /// R13-OMN-002 修复：原实现仅接收 task_id，constructed 的 completed_task
+    /// 丢失 name/prompt/priority/session_id/tags/working_dir 等元数据，
+    /// 导致持久化到 results_dir 的完成记录及 list_tasks() 中任务身份不可辨识。
+    /// 改为接收原始任务以保留全部元数据。
     fn record_task_result(
         &mut self,
-        task_id: &str,
+        task: &OvernightTask,
         status: OvernightTaskStatus,
         result: Option<String>,
         error: Option<String>,
     ) {
         let now = Utc::now().to_rfc3339();
         let completed_task = OvernightTask {
-            id: task_id.to_string(),
-            name: String::new(),
-            prompt: String::new(),
-            priority: 0,
+            id: task.id.clone(),
+            name: task.name.clone(),
+            prompt: task.prompt.clone(),
+            priority: task.priority,
             status,
-            created_at: now.clone(),
-            started_at: None,
+            created_at: task.created_at.clone(),
+            started_at: task.started_at.clone(),
             completed_at: Some(now),
             result,
             error,
-            working_dir: None,
-            session_id: None,
-            tags: Vec::new(),
+            working_dir: task.working_dir.clone(),
+            session_id: task.session_id.clone(),
+            tags: task.tags.clone(),
         };
         self.completed_tasks.push(completed_task);
 
@@ -1832,7 +1875,7 @@ impl OvernightManager {
             self.completed_tasks.drain(0..excess);
         }
 
-        self.persist_task_result(task_id);
+        self.persist_task_result(&task.id);
     }
 
     /// 持久化任务结果到文件
@@ -1879,10 +1922,17 @@ impl OvernightManager {
 // =============================================================================
 
 /// 后台调度循环
+///
+/// 接收本实例共享的内部状态 `mgr`，因此作用于启动它的那个管理器实例，
+/// 而非全局单例（R13-OMN-003 修复）。
+///
+/// 运行中任务的真实句柄统一写入 `mgr.running_tasks`，使 `cancel_task` /
+/// `get_task_status` / `get_stats().currently_running` 得以正常工作。
 async fn run_dispatch_loop(
     config: OvernightConfig,
     executor: Arc<dyn OvernightTaskExecutor>,
     cancel_token: CancellationToken,
+    mgr: Arc<Mutex<OvernightManagerInner>>,
 ) {
     info!("Overnight 调度循环已启动");
 
@@ -1890,26 +1940,25 @@ async fn run_dispatch_loop(
     tick_interval.tick().await;
 
     let mut last_activity = Instant::now();
-    let mut active_handles: HashMap<String, JoinHandle<()>> = HashMap::new();
 
     loop {
         tokio::select! {
             _ = cancel_token.cancelled() => {
                 info!("收到取消信号，调度循环退出");
-                for (id, handle) in active_handles.drain() {
+                let mut inner = mgr.lock().unwrap_or_else(|e| e.into_inner());
+                for (id, handle) in inner.running_tasks.drain() {
                     debug!("取消活跃任务: {}", id);
                     handle.abort();
                 }
                 return;
             }
             _ = tick_interval.tick() => {
-                let manager = global_overnight_manager();
-                let mut mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inner = mgr.lock().unwrap_or_else(|e| e.into_inner());
 
-                active_handles.retain(|id, handle| {
+                // 清理已结束任务的句柄
+                inner.running_tasks.retain(|id, handle| {
                     if handle.is_finished() {
                         debug!("任务已完成: {}", id);
-                        mgr.running_tasks.remove(id);
                         false
                     } else {
                         true
@@ -1917,11 +1966,11 @@ async fn run_dispatch_loop(
                 });
 
                 let max_concurrent = config.max_concurrent_tasks;
-                let available_slots = max_concurrent.saturating_sub(active_handles.len());
+                let available_slots = max_concurrent.saturating_sub(inner.running_tasks.len());
 
                 if available_slots > 0 {
                     for _ in 0..available_slots {
-                        let task = mgr.pending_tasks.pop();
+                        let task = inner.pending_tasks.pop();
                         match task {
                             Some(pt) => {
                                 let task_name = pt.task.name.clone();
@@ -1933,7 +1982,10 @@ async fn run_dispatch_loop(
                                 );
 
                                 let exec = executor.clone();
+                                let mgr_for_task = Arc::clone(&mgr);
                                 let task_clone = pt.task.clone();
+                                // 单独克隆一份用于记录完成记录（task_clone 会被移入 execute_task）
+                                let record_task = pt.task.clone();
                                 let max_duration = Duration::from_secs(config.max_task_duration_secs);
                                 let task_id_clone = task_id_for_handle.clone();
 
@@ -1955,15 +2007,18 @@ async fn run_dispatch_loop(
                                         }
                                     };
 
-                                    let mgr = global_overnight_manager();
-                                    let mut mgr = mgr.lock().unwrap_or_else(|e| e.into_inner());
+                                    let mut inner = mgr_for_task
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    // 从运行中句柄表移除自身
+                                    inner.running_tasks.remove(&finished_task_id);
 
                                     match task_result {
                                         Ok(output) => {
                                             info!("任务完成: {}", finished_task_id);
-                                            mgr.total_completed += 1;
-                                            mgr.record_task_result(
-                                                &finished_task_id,
+                                            inner.total_completed += 1;
+                                            inner.record_task_result(
+                                                &record_task,
                                                 OvernightTaskStatus::Completed,
                                                 Some(output),
                                                 None,
@@ -1971,9 +2026,9 @@ async fn run_dispatch_loop(
                                         }
                                         Err(err) => {
                                             warn!("任务失败: {} - {}", finished_task_id, err);
-                                            mgr.total_failed += 1;
-                                            mgr.record_task_result(
-                                                &finished_task_id,
+                                            inner.total_failed += 1;
+                                            inner.record_task_result(
+                                                &record_task,
                                                 OvernightTaskStatus::Failed,
                                                 None,
                                                 Some(err),
@@ -1982,7 +2037,7 @@ async fn run_dispatch_loop(
                                     }
                                 });
 
-                                active_handles.insert(task_id_for_handle, handle);
+                                inner.running_tasks.insert(task_id_for_handle, handle);
                                 last_activity = Instant::now();
                             }
                             None => break,
@@ -1990,13 +2045,13 @@ async fn run_dispatch_loop(
                     }
                 }
 
-                let is_idle = active_handles.is_empty() && mgr.pending_tasks.is_empty();
+                let is_idle = inner.running_tasks.is_empty() && inner.pending_tasks.is_empty();
                 if is_idle {
                     let idle_duration = last_activity.elapsed().as_secs();
                     if idle_duration >= config.idle_timeout_secs
-                        && mgr.state == OvernightState::Running
+                        && inner.state == OvernightState::Running
                     {
-                        mgr.transition_to(OvernightState::Sleeping);
+                        inner.transition_to(OvernightState::Sleeping);
                         info!(
                             "Overnight 进入休眠状态（空闲 {} 秒）",
                             idle_duration
@@ -2380,6 +2435,63 @@ mod tests {
         manager.start().unwrap();
         let result = manager.start();
         assert!(result.is_err());
+
+        manager.stop().unwrap();
+    }
+
+    /// R13-OMN-003 回归：调度循环必须作用于启动它的局部实例，而非全局单例。
+    ///
+    /// 若循环仍硬编码 global_overnight_manager()，本测试提交的任务将永远
+    /// 不会被执行（total_completed 保持 0）。同时验证真实句柄进入 running_tasks
+    /// 后，运行中任务状态可被查询。
+    #[tokio::test]
+    async fn test_local_instance_loop_executes_its_own_tasks() {
+        let config = OvernightConfig {
+            enabled: true,
+            max_concurrent_tasks: 1,
+            max_task_duration_secs: 10,
+            idle_timeout_secs: 60,
+            auto_start_on_idle: false,
+            max_queue_size: 10,
+            results_dir: None,
+            notify_on_completion: false,
+        };
+        let executor = Arc::new(MockExecutor::new(true));
+        let mut manager = OvernightManager::new(config);
+        manager.set_executor(executor);
+
+        let task = OvernightTask::new("局部实例任务", "test", 10);
+        let task_id = manager.submit_task(task).unwrap();
+        // 尚未启动时任务应处于待执行状态
+        assert_eq!(
+            manager.get_task_status(&task_id),
+            Some(OvernightTaskStatus::Pending)
+        );
+
+        manager.start().unwrap();
+
+        // 轮询等待任务被本实例的循环真正执行，最多 5 秒（避免高负载下固定 sleep 竞态）
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if manager.get_stats().total_completed >= 1 {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+
+        assert!(
+            matches!(completed, Ok(true)),
+            "局部实例的调度循环应已执行它自己队列中的任务"
+        );
+        let stats = manager.get_stats();
+        assert_eq!(stats.total_completed, 1);
+        // 任务完成后不应再处于 Running
+        assert_ne!(
+            manager.get_task_status(&task_id),
+            Some(OvernightTaskStatus::Running)
+        );
 
         manager.stop().unwrap();
     }

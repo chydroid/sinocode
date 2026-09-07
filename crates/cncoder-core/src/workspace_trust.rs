@@ -385,7 +385,11 @@ impl WorkspaceTrustManager {
         if let Ok(mut records) = self.records.write() {
             records.retain(|_, record| {
                 if let Some(trusted_at) = record.trusted_at {
-                    if now - trusted_at > expiry_secs {
+                    // R13-WT-001 修复：trusted_at 可能来自可被用户编辑的 JSON 文件。
+                    // 若该时间戳晚于当前时刻（时钟回拨/数据被改大），`now - trusted_at`
+                    // 在 debug 下会 overflow panic，release 下回绕成极大值导致误删信任记录。
+                    // 改用 saturating_sub：now < trusted_at 时视为未过期。
+                    if now.saturating_sub(trusted_at) > expiry_secs {
                         removed += 1;
                         return false;
                     }
@@ -443,7 +447,9 @@ impl WorkspaceTrustManager {
                 .unwrap_or_default()
                 .as_secs();
             let expiry_secs = policy.trust_expiry_days * 86400;
-            if now - trusted_at > expiry_secs {
+            // R13-WT-001 修复：同 cleanup_expired_trusts，防 underflow panic /
+            // release 回绕误判过期。
+            if now.saturating_sub(trusted_at) > expiry_secs {
                 return Some(TrustStatus::Unconfirmed);
             }
         }

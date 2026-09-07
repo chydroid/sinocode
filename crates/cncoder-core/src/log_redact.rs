@@ -33,7 +33,12 @@
 /// ```
 pub fn redact_auth_field(key: &str, value: &str) -> String {
     let key = key.to_ascii_lowercase();
+    // R13-REDACT-001 修复：原列表遗漏 password/passwd/pwd，导致含密码的字段
+    // 走 sanitize_log_value 仅做 URL 脱敏+截断，真实密码值会原样写入日志。
     if key.contains("token")
+        || key.contains("password")
+        || key.contains("passwd")
+        || key.contains("pwd")
         || key.contains("secret")
         || key.contains("key")
         || key.contains("credential")

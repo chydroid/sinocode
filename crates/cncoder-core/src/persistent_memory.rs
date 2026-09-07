@@ -969,8 +969,10 @@ impl PersistentMemoryStore {
                 }
                 current = line.to_string();
                 current.push('\n');
-            } else if line.starts_with("# ") || line.starts_with("> ") {
-                // 跳过文件头
+            } else if current.is_empty() && (line.starts_with("# ") || line.starts_with("> ")) {
+                // R13-PM-001 修复：原实现无条件跳过 `# `/`> ` 起始行，导致章节正文内
+                // 的引用块/子标题行被误当作文件头丢弃，Markdown→SQLite→Markdown 往返丢正文。
+                // 改为仅在尚未进入任何章节（文件头区）时跳过，进入章节后正常保留。
                 continue;
             } else if !current.is_empty() || !line.trim().is_empty() {
                 current.push_str(line);

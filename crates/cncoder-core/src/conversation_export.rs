@@ -540,7 +540,24 @@ impl ConversationExporter {
                         cncoder_models::types::ContentBlock::Image { .. } => {
                             Some("[图片]".to_string())
                         }
-                        _ => None,
+                        // R13-EXPORT-001 修复：原 `_ => None` 会把 ToolUse/ToolResult
+                        // 内容块静默丢弃，导致导出文档看不到工具的调用参数与返回结果，
+                        // 工具交流记录在导出中缺失。改为渲染为可读文本。
+                        cncoder_models::types::ContentBlock::ToolUse { name, input, .. } => {
+                            let input_txt = match serde_json::to_string_pretty(input) {
+                                Ok(s) if s != "null" => s.trim().to_string(),
+                                _ => "(无参数)".to_string(),
+                            };
+                            Some(format!("[工具调用 {}]\n{}", name, input_txt))
+                        }
+                        cncoder_models::types::ContentBlock::ToolResult {
+                            content,
+                            is_error,
+                            ..
+                        } => {
+                            let tag = if *is_error { "错误" } else { "结果" };
+                            Some(format!("[工具{}]\n{}", tag, content))
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join("\n")
@@ -580,11 +597,10 @@ impl ConversationExporter {
             .as_deref()
             .unwrap_or("cncoder_export");
         let ext = self.config.format.extension();
-        let short_id = if session_id.len() > 8 {
-            &session_id[..8]
-        } else {
-            session_id
-        };
+        // R12-EXPORT-001 修复：原先 `&session_id[..8]` 是字节切片，当 session_id 以
+        // 中文等多字节前缀开头时，第 8 字节可能切在多字节字符中间，触发 UTF-8 越界 panic。
+        // 改为按字符计数安全截取前 8 个字符。
+        let short_id: String = session_id.chars().take(8).collect();
         let date = Utc::now().format("%Y%m%d_%H%M%S");
         format!("{}_{}_{}.{}", prefix, short_id, date, ext)
     }
@@ -917,5 +933,48 @@ mod tests {
         let filename = exporter.generate_filename("test-session-12345678");
         assert!(filename.starts_with("cncoder_export_test-ses"));
         assert!(filename.ends_with(".md"));
+    }
+
+    /// R13-EXPORT-001 回归测试：文本导出时必须渲染 ToolUse/ToolResult 内容块，
+    /// 不得静默丢弃，否则工具调用参数与返回结果在导出文档中缺失。
+    #[test]
+    fn test_extract_text_renders_tool_use_and_result() {
+        use cncoder_models::types::{ContentBlock, MessageContent};
+        let content = MessageContent::Blocks(vec![
+            ContentBlock::Text {
+                text: "开始".to_string(),
+            },
+            ContentBlock::ToolUse {
+                id: "call_1".to_string(),
+                name: "read_file".to_string(),
+                input: serde_json::json!({ "path": "src/main.rs" }),
+            },
+            ContentBlock::ToolUse {
+                id: "call_2".to_string(),
+                name: "no_arg_tool".to_string(),
+                input: serde_json::Value::Null,
+            },
+            ContentBlock::ToolResult {
+                tool_use_id: "call_1".to_string(),
+                content: "fn main() {}".to_string(),
+                is_error: false,
+            },
+            ContentBlock::ToolResult {
+                tool_use_id: "call_2".to_string(),
+                content: "boom".to_string(),
+                is_error: true,
+            },
+        ]);
+        let exporter = ConversationExporter::default_exporter();
+        let text = exporter.extract_text_content(&content);
+        assert!(text.contains("开始"));
+        assert!(text.contains("[工具调用 read_file]"));
+        assert!(text.contains("src/main.rs"));
+        assert!(text.contains("[工具调用 no_arg_tool]"));
+        assert!(text.contains("(无参数)"));
+        assert!(text.contains("[工具结果]"));
+        assert!(text.contains("fn main() {}"));
+        assert!(text.contains("[工具错误]"));
+        assert!(text.contains("boom"));
     }
 }

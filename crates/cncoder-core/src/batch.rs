@@ -157,7 +157,16 @@ impl BatchProgress {
     fn recalculate(&mut self) {
         self.succeeded = self.subcalls.iter().filter(|s| s.state == BatchSubcallState::Succeeded).count();
         self.failed = self.subcalls.iter().filter(|s| s.state == BatchSubcallState::Failed).count();
-        self.completed = self.succeeded + self.failed;
+        // R13-BATCH-1 修复：Cancelled 未计入 completed。原实现下若子调用被取消，
+        // is_finished 永远无法达成（completed < total），且被取消的子调用也不再
+        // 出现在 next_ready_operations 的候选里，导致整个 batch 陷入"不再推进、
+        // 永不完结"的死局（调度死锁/状态泄漏）。取消应视作已消耗的槽位计入完成数。
+        let cancelled = self
+            .subcalls
+            .iter()
+            .filter(|s| s.state == BatchSubcallState::Cancelled)
+            .count();
+        self.completed = self.succeeded + self.failed + cancelled;
         self.is_finished = self.completed >= self.total;
     }
 

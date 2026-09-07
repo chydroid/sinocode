@@ -24,6 +24,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+/// 原子写入临时文件的进程内自增计数器。
+/// 配合进程 id 生成唯一的临时文件名，防止多进程并发保存同一会话时踩踏同一个 tmp。
+static TMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 // =============================================================================
 // 会话 ID 生成
 // =============================================================================
@@ -507,7 +511,12 @@ impl SessionStore {
     /// 借鉴 jcode `persistence::save_with_backup`：覆盖前将旧文件备份为 `.bak`，
     /// 使崩溃或新数据损坏时仍可从备份恢复。
     async fn atomic_write(&self, path: &std::path::Path, content: &[u8]) -> CoreResult<()> {
-        let tmp_path = path.with_extension("tmp");
+        // R13-SS-001 修复：临时文件使用唯一后缀（进程 id + 自增序号），
+        // 避免两个独立进程（如 GUI 与 CLI）同时保存同一会话时抢用同一个 `{id}.tmp`：
+        // 进程 A 写完 tmp 后 rename，进程 B 可能在 A rename 前覆盖/删除 tmp，
+        // 造成目标文件内容错乱或缺失。唯一名使每次写入各自独立，互不干扰。
+        let unique = TMP_WRITE_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp_path = path.with_extension(format!("tmp.{}.{}", std::process::id(), unique));
 
         // 若目标文件已存在，先备份为 .bak（best-effort，失败不影响主流程）
         // 借鉴 jcode `backup_previous_session_file`：保留上一版以便回滚
@@ -969,7 +978,17 @@ impl SessionStore {
     /// # 参数
     /// - `id`: 会话 ID 字符串
     pub async fn delete(&self, id: &str) -> CoreResult<()> {
+        let session_id = id.to_string();
         let path = self.session_file_path(id)?;
+
+        // R13-SS-001 修复：delete 与 save 共用同一把 per-session 写锁，串行化两者。
+        // 原实现 delete 既不持锁、又在删除后强制 remove_write_lock(id)；若此刻有在途
+        // save 已取得旧锁 Arc，它会在删完文件后把文件重新写回——已删除会话"复活"；
+        // 同时删除后重建的同 id 会话拿到的是新 Arc，与原在途 Arc 不同，二者可并发写
+        // 同一文件，失去串行化。此处先取同一把锁，in-flight save 先跑完（文件已重写），
+        // delete 再删，杜绝旧保存的复活。删除后的新 save 是合法重建，不受影响。
+        let lock = self.get_write_lock(&session_id);
+        let _guard = lock.lock().await;
 
         if !path.exists() {
             return Err(CoreError::SessionError(format!(
@@ -988,9 +1007,10 @@ impl SessionStore {
             }
         }
 
+        // 先释放锁再清理锁表条目，避免持锁期间 remove 后并发的 get_write_lock 重建新 Arc
+        drop(_guard);
         // R3b-2: 清理 write_locks 条目，防止内存泄漏
-        // 仅当无其他任务持有该锁时才移除（strong_count == 1）
-        self.remove_write_lock(id);
+        self.remove_write_lock(&session_id);
 
         // BUG-056 修复：清理全局注册表中该会话的残留数据，防止内存泄漏。
         // 长期运行的 GUI 进程在多次创建/关闭会话后，这些 HashMap 会无限增长。

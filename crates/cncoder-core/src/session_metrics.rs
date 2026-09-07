@@ -148,9 +148,15 @@ pub fn snapshot(session_id: &str) -> Option<SessionMetricsSnapshot> {
 
     let metrics = reg.get(session_id)?;
 
+    // R13-CORE-002 修复：时间清理仅在 record_token_usage 时执行。若会话在记录后长时间
+    // 无新活动，snapshot 会把遗漏的（已>1小时）过期样本全部计入 recent_total_tokens，
+    // 与文档所述"滑动窗口内近期"语义不符。snapshot 只统计 1 小时窗口内的样本。
+    let cutoff = now
+        .checked_sub(Duration::from_secs(3600));
     let recent_total_tokens: u64 = metrics
         .token_samples
         .iter()
+        .filter(|(ts, _, _)| cutoff.map_or(true, |c| *ts > c))
         .map(|(_, total, _)| total)
         .sum();
 

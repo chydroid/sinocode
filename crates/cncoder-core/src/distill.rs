@@ -242,8 +242,18 @@ impl DistillEngine {
                 // 注意：同一会话内多次出现也算
                 sessions.len() >= self.config.min_occurrences
             })
-            .map(|(tool_sequence, source_sessions)| {
-                let occurrence_count = source_sessions.len();
+            .map(|(tool_sequence, occurrences)| {
+                // Bug 修复：pattern_counts 按「出现次数」累积，每个出现（含同一会话内
+                // 的多个窗口）都会 push 一次 session_id，导致 source_sessions 含大量
+                // 重复，且 distill_skill 据此打印"出现在 N 个会话中"时把重复当成不同会话，
+                // 会话数被显著夸大。此处去重：occurrence_count 保留总出现次数，
+                // source_sessions 去重后只表示"不重复的会话列表"。
+                let occurrence_count = occurrences.len();
+                let mut seen = std::collections::HashSet::new();
+                let source_sessions: Vec<String> = occurrences
+                    .into_iter()
+                    .filter(|sid| seen.insert(sid.clone()))
+                    .collect();
                 let first_seen = pattern_first_seen.get(&tool_sequence).copied().unwrap_or_else(Utc::now);
                 let last_seen = pattern_last_seen.get(&tool_sequence).copied().unwrap_or_else(Utc::now);
                 let name = Self::generate_pattern_name(&tool_sequence);

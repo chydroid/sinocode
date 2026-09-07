@@ -385,6 +385,14 @@ impl SmtpClient {
                     message: format!("STARTTLS 响应异常: {}", e),
                 };
             }
+            // R13-NOTIFY-002 修复：此客户端仅发送 STARTTLS 命令却从未真正升级为
+            // TLS 连接，接着仍用明文 socket 发送 AUTH LOGIN 的 base64 凭据，
+            // 在 `use_tls=true`（默认）下会静默泄露 SMTP 用户名/密码。
+            // 这里不依赖额外 TLS 库，改为显式失败，避免明文泄露凭据。
+            return SmtpResult {
+                success: false,
+                message: "此 SMTP 客户端未实现真正的 TLS 握手（send 仅发送 STARTTLS 而不升级连接），为避免明文泄露凭据已中止。请配置禁用 TLS（use_tls=false）或改用支持真实 TLS 的 SMTP 实现。".to_string(),
+            };
         }
 
         // AUTH LOGIN
@@ -490,6 +498,10 @@ impl SmtpClient {
             body_text,
             body_html,
         );
+        // R13-NOTIFY-001 修复：SMTP DATA 阶段未做 dot-stuffing。按 RFC 5321，
+        // 以 "." 开头的行会被服务器当作正文结束标记（`\r\n.\r\n`）处理，
+        // 导致邮件正文被静默截断。此处对 MIME 内容做行级 dot-stuffing 后再发送。
+        let mime_content = dot_stuff(&mime_content);
         if let Err(e) = conn.send_raw(&mime_content).await {
             return SmtpResult {
                 success: false,
@@ -745,9 +757,30 @@ fn wrap_base64(input: &str) -> String {
         .join("\r\n")
 }
 
+/// SMTP DATA dot-stuffing：在每行行首的 "." 前再补一个 "."。
+/// 按 RFC 5321 4.5.2，以 "." 开头的行必须被转义为 ".."，
+/// 否则服务器会把该行当作正文结束标记（`\r\n.\r\n`），导致后续正文被截断。
+fn dot_stuff(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for line in input.split_inclusive('\n') {
+        if line.starts_with('.') {
+            out.push('.');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 // =============================================================================
 // Email 通知器
 // =============================================================================
+
+/// 已发送通知历史记录的上限
+///
+/// `EmailNotifier` 长期运行时会持续把发送成功的通知追加到 `sent_notifications`，
+/// 若不设上限将无界增长、持续占用内存。保留最近 `MAX_SENT_HISTORY` 条即可满足
+/// 历史查询（`sent_history()`）需求，超出部分按最旧优先裁剪。
+const MAX_SENT_HISTORY: usize = 500;
 
 /// Email 通知器
 pub struct EmailNotifier {
@@ -845,7 +878,7 @@ impl EmailNotifier {
             if result.success {
                 notification.status = NotificationStatus::Sent;
                 self.total_sent += 1;
-                self.sent_notifications.push(notification);
+                self.record_sent(notification);
                 info!(
                     "邮件通知发送成功 [{}] (尝试 {}/{})",
                     notification_id, attempt, MAX_RETRIES
@@ -1041,6 +1074,18 @@ impl EmailNotifier {
         self.config = config;
     }
 
+    /// 记录一次成功的发送
+    ///
+    /// R13-EMAIL-003 修复：限制已发送历史记录数量，避免长期运行无界增长。
+    /// 超出 `MAX_SENT_HISTORY` 时丢弃最旧记录，仅保留最近的记录。
+    fn record_sent(&mut self, notification: EmailNotification) {
+        if self.sent_notifications.len() >= MAX_SENT_HISTORY {
+            let excess = self.sent_notifications.len() + 1 - MAX_SENT_HISTORY;
+            self.sent_notifications.drain(0..excess);
+        }
+        self.sent_notifications.push(notification);
+    }
+
     /// 获取已发送通知的历史记录
     pub fn sent_history(&self) -> &[EmailNotification] {
         &self.sent_notifications
@@ -1071,10 +1116,25 @@ pub fn global_email_notifier() -> &'static Mutex<EmailNotifier> {
 /// 初始化全局 Email 通知器
 ///
 /// 幂等：重复调用会覆盖之前的配置。
+///
+/// R13-EMAIL-004 修复：原实现用 `OnceLock::set`，其首次调用成功后再次调用
+/// 会被静默忽略，导致文档所称"重复调用会覆盖之前的配置"并不成立——后传入的
+/// 配置永远不会生效。现改为：未初始化时创建新实例；已初始化时仅更新其配置
+/// （保留历史记录与待发送队列），使重复初始化真正覆盖配置。
 pub fn init_email_notifier(config: EmailConfig) {
-    let notifier = EmailNotifier::new(config);
-    // OnceLock::set 在已经设置时会返回 Err，此时我们忽略（保持旧实例）
-    let _ = EMAIL_NOTIFIER.set(Mutex::new(notifier));
+    match EMAIL_NOTIFIER.get() {
+        Some(existing) => {
+            // 已初始化：仅更新配置（保留历史与队列）。try_lock 为同步获取 tokio 锁，
+            // 极端并发占用下加锁失败则跳过本次覆盖（不损坏既有状态）。
+            if let Ok(mut guard) = existing.try_lock() {
+                guard.update_config(config);
+            }
+        }
+        None => {
+            let notifier = EmailNotifier::new(config);
+            let _ = EMAIL_NOTIFIER.set(Mutex::new(notifier));
+        }
+    }
 }
 
 /// 获取全局 Email 通知器（可选）
@@ -1130,6 +1190,34 @@ mod tests {
         assert!(NotificationPriority::High > NotificationPriority::Normal);
         assert!(NotificationPriority::Normal > NotificationPriority::Low);
         assert_eq!(NotificationPriority::Normal, NotificationPriority::Normal);
+    }
+
+    /// R13-EMAIL-003 回归：已发送历史应被 `MAX_SENT_HISTORY` 限制，
+    /// 不会无界增长，且最旧的记录被最先丢弃。
+    #[test]
+    fn test_sent_history_bounded() {
+        let mut notifier = EmailNotifier::new(EmailConfig::default());
+
+        // 累计发送远超上限的通知
+        for i in 0..(MAX_SENT_HISTORY + 100) {
+            notifier.record_sent(EmailNotification::new(
+                NotificationType::Custom,
+                vec!["a@b.com".to_string()],
+                format!("主题 {}", i),
+                "正文".to_string(),
+                NotificationPriority::Normal,
+            ));
+        }
+
+        let hist = notifier.sent_history();
+        assert_eq!(hist.len(), MAX_SENT_HISTORY, "历史记录不应超过上限");
+        // 最旧的应被丢弃：最新一条的主题应是最后写入的
+        assert_eq!(hist.last().unwrap().subject, format!("主题 {}", MAX_SENT_HISTORY + 99));
+        // 最古老被丢弃：第一条不应是最初写入的
+        assert_eq!(
+            hist.first().unwrap().subject,
+            format!("主题 {}", 100)
+        );
     }
 
     #[test]
@@ -1588,6 +1676,22 @@ mod tests {
         let notifier = global_email_notifier();
         let guard = notifier.try_lock().unwrap();
         assert_eq!(guard.config().smtp_host, "smtp.test.com");
+    }
+
+    /// R13-EMAIL-004 回归：重复 init 应覆盖配置（此前 OnceLock::set 会静默忽略）
+    #[test]
+    fn test_global_notifier_reinit_overwrites_config() {
+        init_email_notifier(EmailConfig {
+            smtp_host: "smtp.first.com".to_string(),
+            ..Default::default()
+        });
+        init_email_notifier(EmailConfig {
+            smtp_host: "smtp.second.com".to_string(),
+            ..Default::default()
+        });
+
+        let guard = global_email_notifier().try_lock().unwrap();
+        assert_eq!(guard.config().smtp_host, "smtp.second.com");
     }
 
     #[test]

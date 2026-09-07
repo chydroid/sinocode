@@ -232,6 +232,11 @@ fn harden_unix(path: &Path, mode: u32) -> HardenResult {
         Err(e) => return HardenResult::Failed(format!("读取元数据失败: {}", e)),
     };
     let current_mode = meta.permissions().mode();
+    // R13-HP-001 修复：`Permissions::mode()` 返回完整 st_mode（含文件类型位，
+    // 如普通文件 0o100644、目录 0o40755），而 target_mode 只含权限位（0o600/0o400），
+    // 二者永远不会相等，导致 AlreadySecure 永不返回、每次调用都无条件 chmod 一次。
+    // 掩去类型位/特殊位后与 target_mode 比较。
+    let current_mode = current_mode & 0o7777;
     let target_mode = if path.is_dir() {
         // 目录需要执行权限才能进入
         mode | 0o100

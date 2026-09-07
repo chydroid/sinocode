@@ -4,6 +4,33 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.231] - 2026-09-07
+
+### 内置工具与核心模块全量代码审查 bug 修复
+
+对 CnCoder 全部内置工具与核心模块进行了逐项代码审查，修复 16 处缺陷，覆盖工具系统、会话/上下文、任务调度、权限/安全、代码编辑等子系统。所有修复均通过 1938 项 lib 测试，无编译警告与失败。
+
+**工具系统（cncoder-tools）：**
+- **hashline.rs**：修正换行处理边界，修复内容末尾缺失换行时哈希计算不一致。
+- **resolve_path**：符号链接路径校验修复，避免对符号链接路径误判为非法。
+- **extract_zip**：补充 zip-slip 路径穿越检查，防止解压时写出目标目录之外。
+- **git_diff**：参数注入风险修复，对参数做转义/校验后再调用。
+- **codegraph_tools.rs**：CRLF 换行处理与路径穿越检查加固。
+- **run_command**：超时失效修复（超时未真正中断子进程），输出累积逻辑修正，移除未使用的 `mut` 变量。
+- **move_file**：覆盖判断与跨设备移动逻辑修复（原 `rename` 跨盘失败，现已回退到 copy+delete）。
+
+**核心模块（cncoder-core）：**
+- **soft_interrupt.rs**：固定临时文件路径导致并发写冲突，改用进程级自增序列生成唯一临时文件名。
+- **harden_permissions.rs**：macOS 上 `mode` 与类型位直接比较导致权限判断错误，改为用 `0o7777` 掩码后比较。
+- **workspace_trust.rs**：时间计算无符号下溢，改用 `saturating_sub`。
+- **session.rs**：`branch()` 低估 token 余量，修复后在分支时重新估算 token。
+- **session_metrics.rs**：统计时把所有样本累加而非仅取 1 小时滑窗，已修正为仅统计滑窗内样本。
+- **structured_edit.rs**：多个 SEARCH 块被错误关联到最后一个文件，改为每个块关联到最近的路径注释。
+- **distill.rs**：用出现次数当作会话数导致重复计数，改为对 `source_sessions` 去重。
+- **checkpoint.rs**：缺失 `BINARY_CONTENT_PREFIX` 常量定义导致编译错误，已补充。
+
+**审查通过（逻辑稳健，未发现缺陷）的模块**：circuit_breaker、rate_limiter、subagent、plan_dag、NestedAgentScheduler 等，并发与生命周期处理正确。
+
 ## [CLI/GUI 1.0.230] - 2026-09-06
 
 ### 代码查看器新增常用语言语法高亮

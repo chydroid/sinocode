@@ -436,7 +436,10 @@ fn python_package_files() -> Vec<TemplateFile> {
             "pyproject.toml",
             r#"[build-system]
 requires = ["setuptools>=61.0"]
-build-backend = "setuptools.backends._legacy:_Backend"
+# R13-SCF-001 修复：原值 "setuptools.backends._legacy:_Backend" 是不存在的
+# 模块路径，会导致 `pip install -e .` 报 "invalid build backend" 而无法构建
+# 任何由该模板生成的 Python 项目。改为标准 PEP 517 后端。
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "{{project_name}}"

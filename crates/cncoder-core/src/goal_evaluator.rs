@@ -247,21 +247,12 @@ impl GoalEvaluator {
 
         goal.evaluation_count += 1;
 
-        // 检查是否超过最大迭代次数
-        if current_iteration >= goal.max_iterations {
-            goal.completed = true;
-            return Ok(GoalEvaluationResult {
-                satisfied: true,
-                criteria_met: 0,
-                criteria_total: goal.success_criteria.len(),
-                details: vec![],
-                summary: format!(
-                    "已达最大迭代次数 {}，强制停止",
-                    goal.max_iterations
-                ),
-                confidence: 1.0,
-            });
-        }
+        // 记录本轮是否已达最大迭代次数。R12-GOAL-001 修复：原实现在这里直接
+        // 返回 satisfied=true + confidence=1.0，把"因停止条件而强制中断"误报为
+        // "已成功达成目标"，误导上层按成功终止循环。现在仍照常评估各条件，
+        // satisfied/confidence 反映真实达标情况；满迭代仅在结束阶段强制置 completed
+        // 以便循环安全停止，但不再伪造成功结论。
+        let at_max_iterations = current_iteration >= goal.max_iterations;
 
         // 评估每个条件
         let mut details = Vec::new();
@@ -283,17 +274,25 @@ impl GoalEvaluator {
             0.0
         };
 
-        if satisfied {
+        if satisfied || at_max_iterations {
             goal.completed = true;
         }
 
-        let summary = format!(
+        let mut summary = format!(
             "目标「{}」: {}/{} 条件满足{}",
             goal.description,
             met_count,
             total,
             if satisfied { "（已达成）" } else { "" }
         );
+        // 满迭代但未达成：在总结中如实标注强制停止，避免与"真实成功"混淆。
+        if at_max_iterations && !satisfied {
+            goal.completed = true;
+            summary.push_str(&format!(
+                "（已达最大迭代次数 {}，强制停止且未确认达成）",
+                goal.max_iterations
+            ));
+        }
 
         debug!("目标评估: {}", summary);
 
@@ -743,9 +742,12 @@ mod tests {
 
         let evidence = EvaluationEvidence::default();
         let result = evaluator.evaluate(&evidence, 5).unwrap();
-        assert!(result.satisfied);
-        assert!(result.summary.contains("最大迭代次数"));
-        assert_eq!(result.confidence, 1.0);
+        // R12-GOAL-001：满迭代且条件未满足时不得误报成功
+        assert!(!result.satisfied);
+        assert!(result.summary.contains("强制停止"));
+        assert_eq!(result.confidence, 0.0);
+        // 满迭代仍需强制停止循环
+        assert!(evaluator.goal().unwrap().completed);
     }
 
     #[test]

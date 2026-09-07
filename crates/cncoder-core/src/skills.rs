@@ -383,52 +383,79 @@ impl SkillManager {
         reason: &str,
         params: HashMap<String, String>,
     ) -> Result<(), String> {
-        let skill_enabled = {
-            let skill = self
-                .skills
-                .get(skill_name)
-                .ok_or_else(|| format!("技能不存在: {}", skill_name))?;
+        // R12-SKILL-001 修复：原实现先递归激活依赖、再压入 active_skills，
+        // 若技能依赖存在环（a 依赖 b、b 依赖 a），激活在途技能因尚未进入
+        // active_skills 而永远不会判定为已激活，导致无限自递归直至栈溢出。
+        // 新增 activating 在途集合做环检测：凡当前调用链已出现的技能不再重复进入，
+        // 命中环则返回错误而非崩溃。
+        let mut activating = std::collections::HashSet::new();
+        self.activate_inner(skill_name, reason, params, &mut activating)
+    }
 
-            if !skill.enabled {
-                return Err(format!("技能已禁用: {}", skill_name));
-            }
-
-            // 收集依赖（在释放不可变借用后激活）
-            let deps_to_activate: Vec<String> = skill
-                .dependencies
-                .iter()
-                .filter(|dep| {
-                    self.skills.contains_key(*dep)
-                        && !self.active_skills.iter().any(|a| a.skill_name == **dep)
-                })
-                .cloned()
-                .collect();
-
-            (deps_to_activate, skill_name.to_string())
-        };
-
-        let (deps_to_activate, skill_name) = skill_enabled;
-
-        // 激活依赖（在释放不可变借用后）
-        for dep in &deps_to_activate {
-            self.activate(dep, &format!("被 {} 依赖", skill_name), HashMap::new())?;
-        }
-
-        // 检查是否已激活
+    /// 激活技能内部实现（带在途环检测）
+    fn activate_inner(
+        &mut self,
+        skill_name: &str,
+        reason: &str,
+        params: HashMap<String, String>,
+        activating: &mut std::collections::HashSet<String>,
+    ) -> Result<(), String> {
+        // 已激活则直接返回，避免重复激活（也是菱形依赖的收敛条件）
         if self.active_skills.iter().any(|a| a.skill_name == skill_name) {
-            debug!("技能已激活: {}", skill_name);
             return Ok(());
         }
+        // 环检测：技能已在当前激活调用链中 → 依赖成环
+        if !activating.insert(skill_name.to_string()) {
+            return Err(format!(
+                "技能依赖存在循环依赖，无法激活: {}（形成环）",
+                skill_name
+            ));
+        }
 
-        self.active_skills.push(SkillActivation {
-            skill_name: skill_name.to_string(),
-            activated_at: chrono::Utc::now(),
-            params,
-            reason: reason.to_string(),
-        });
+        let result = (|| {
+            let deps_to_activate: Vec<String> = {
+                let skill = self
+                    .skills
+                    .get(skill_name)
+                    .ok_or_else(|| format!("技能不存在: {}", skill_name))?;
+                if !skill.enabled {
+                    return Err(format!("技能已禁用: {}", skill_name));
+                }
+                skill
+                    .dependencies
+                    .iter()
+                    .filter(|dep| {
+                        self.skills.contains_key(*dep)
+                            && !self.active_skills.iter().any(|a| a.skill_name == **dep)
+                    })
+                    .cloned()
+                    .collect()
+            };
 
-        info!("技能已激活: {} (原因: {})", skill_name, reason);
-        Ok(())
+            // 激活依赖
+            for dep in &deps_to_activate {
+                self.activate_inner(
+                    dep,
+                    &format!("被 {} 依赖", skill_name),
+                    HashMap::new(),
+                    activating,
+                )?;
+            }
+
+            self.active_skills.push(SkillActivation {
+                skill_name: skill_name.to_string(),
+                activated_at: chrono::Utc::now(),
+                params,
+                reason: reason.to_string(),
+            });
+
+            info!("技能已激活: {} (原因: {})", skill_name, reason);
+            Ok(())
+        })();
+
+        // 无论成败，移除在途标记，释放本层对调用链的占用
+        activating.remove(skill_name);
+        result
     }
 
     /// 停用技能
@@ -1225,6 +1252,28 @@ tags: [unit-test]
 
         manager.deactivate("main");
         assert_eq!(manager.active_count(), 1); // 只停用了 main，dep 还在
+    }
+
+    /// R12-SKILL-001 回归测试：技能依赖成环（a↔b）时 activate 必须返回错误
+    /// 而不是无限自递归栈溢出。
+    #[test]
+    fn test_skill_manager_activate_cyclic_dependency_no_stack_overflow() {
+        let mut manager = SkillManager::new();
+        let mut skill_a = Skill::new("a", "技能A");
+        skill_a.dependencies = vec!["b".to_string()];
+        let mut skill_b = Skill::new("b", "技能B");
+        skill_b.dependencies = vec!["a".to_string()];
+        manager.register(skill_a);
+        manager.register(skill_b);
+
+        // 第一次激活 a → 依赖 b → 依赖 a 成环，应报错而非崩溃
+        let err = manager.activate("a", "测试", HashMap::new()).unwrap_err();
+        assert!(err.contains("循环"), "应报告循环依赖: {}", err);
+        assert_eq!(manager.active_count(), 0); // 整个失败调用链不得残留半激活
+
+        // 修复后再次调用也不得崩溃（确保不会留下在途标记污染后续调用）
+        let err = manager.activate("a", "测试", HashMap::new()).unwrap_err();
+        assert!(err.contains("循环"));
     }
 
     #[test]

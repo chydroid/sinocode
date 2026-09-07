@@ -161,21 +161,29 @@ impl CircuitBreaker {
 
     /// 记录失败
     pub fn record_failure(&mut self) {
-        self.failure_count += 1;
-        self.last_failure_time = Some(SystemTime::now());
-
         match self.state {
             CircuitState::Closed => {
+                self.failure_count += 1;
+                // 时间戳在真正触发断路（本次达到阈值）时记录，作为 Open 窗口的起点
+                self.last_failure_time = Some(SystemTime::now());
                 if self.failure_count >= self.config.failure_threshold {
                     self.transition_to(CircuitState::Open);
                 }
             }
             CircuitState::HalfOpen => {
+                // 半开下的失败：重新打开，记录此刻以启动新熔断窗口
+                self.last_failure_time = Some(SystemTime::now());
                 self.transition_to(CircuitState::Open);
                 self.success_count = 0;
                 self.half_open_calls = 0;
             }
-            CircuitState::Open => {}
+            CircuitState::Open => {
+                // R12-CB-001 修复：原实现无条件 `last_failure_time = now`，
+                // Open 期间任何一次 record_failure 都会顺延熔断窗口，可能让
+                // 断路器长期卡死在 Open，与本文件"避免卡死 Open"的目标相悖。
+                // Open 状态仅累计失败计数，不再刷新熔断窗口起点。
+                self.failure_count += 1;
+            }
         }
     }
 
@@ -291,6 +299,29 @@ mod tests {
         cb.allow_request();
         cb.record_failure();
         assert_eq!(cb.state(), CircuitState::Open);
+    }
+
+    /// R12-CB-001 回归测试：Open 期间调用 record_failure 不得顺延熔断窗口。
+    /// 若实现会无条件刷新 last_failure_time，断路器会因反复失败而长期卡死在 Open。
+    #[test]
+    fn test_open_not_extended_by_failure_during_open() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 2,
+            open_duration: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let mut cb = CircuitBreaker::new(config);
+        cb.record_failure();
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+        // 等待熔断窗口到期（t>50ms）
+        std::thread::sleep(Duration::from_millis(70));
+        // Open 期间再次记录失败——旧实现会把窗口起点刷到此刻，
+        // 导致紧接着的 allow_request 判定窗口未到期、仍停留 Open。
+        cb.record_failure();
+        // 窗口起点沿用首次开路时刻，应已到期并进入 HalfOpen 探测
+        assert!(cb.allow_request());
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
     }
 
     /// Bug L1 回归测试：CircuitBreaker 应支持序列化与反序列化，

@@ -336,6 +336,17 @@ impl UpdateManager {
         asset: &GitHubAsset,
         dest_dir: &std::path::Path,
     ) -> Result<PathBuf, String> {
+        // R13-UPDATE-001 修复：asset.name 来自远端 Release 元数据（不可信），
+        // 若包含路径分隔符或 ".."，dest_dir.join(&asset.name) 会把下载文件写到
+        // dest_dir 之外，构成路径穿越/任意文件写入。拒绝不安全的文件名。
+        if asset.name.is_empty()
+            || asset.name.contains('/')
+            || asset.name.contains('\\')
+            || asset.name.contains("..")
+        {
+            return Err(format!("无效的资源文件名（含路径分隔符）: {}", asset.name));
+        }
+
         let dest_path = dest_dir.join(&asset.name);
 
         // 确保目标目录存在

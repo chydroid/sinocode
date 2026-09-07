@@ -828,17 +828,10 @@ fn map_normalized_to_raw(raw: &str, normalized: &str, normalized_pos: usize) -> 
 /// ```
 pub fn parse_search_replace_blocks(text: &str) -> Vec<SearchReplaceBlock> {
     let mut blocks = Vec::new();
-    let mut current_file: Option<PathBuf> = None;
 
-    // 模式2: 先解析文件路径注释行
+    // 模式2: 文件路径注释行
     let file_pattern = regex::Regex::new(r"(?m)^\s*(?://|#|--)\s*(.+\.\w+)\s*$")
         .expect("文件路径注释正则表达式硬编码，不应失败");
-    for cap in file_pattern.captures_iter(text) {
-        let path = cap[1].trim();
-        if path.contains('.') && !path.contains(' ') {
-            current_file = Some(PathBuf::from(path));
-        }
-    }
 
     // 模式1: SEARCH/REPLACE 块格式
     let search_replace_pattern = regex::Regex::new(
@@ -846,15 +839,34 @@ pub fn parse_search_replace_blocks(text: &str) -> Vec<SearchReplaceBlock> {
     )
     .expect("SEARCH/REPLACE 正则表达式硬编码，不应失败");
 
+    // Bug 修复：原实现先收集文本中「所有」路径注释行，最后用最后一个注释路径
+    // current_file 套用到所有 SEARCH 块上。当 LLM 输出包含多个文件（每个文件各自
+    // 带路径注释）时，所有块都会被错误地关联到最后一个文件。改为对每个 SEARCH 块
+    // 取其「之前最近」的路径注释行，使块与文件正确一一对应。
     for cap in search_replace_pattern.captures_iter(text) {
         let search = cap[1].to_string();
         let replace = cap[2].to_string();
 
-        if let Some(ref file) = current_file {
+        // 找到该块起始位置之前最近的路径注释行
+        let block_start = cap.get(0).map(|m| m.start()).unwrap_or(0);
+        let prefix = &text[..block_start];
+        let file = file_pattern
+            .captures_iter(prefix)
+            .last()
+            .and_then(|c| {
+                let path = c[1].trim();
+                if path.contains('.') && !path.contains(' ') {
+                    Some(PathBuf::from(path))
+                } else {
+                    None
+                }
+            });
+
+        if let Some(file) = file {
             blocks.push(SearchReplaceBlock {
                 search,
                 replace,
-                file_path: file.clone(),
+                file_path: file,
                 strategy: EditStrategy::Smart,
                 description: None,
                 expected_matches: None,

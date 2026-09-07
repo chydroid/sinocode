@@ -87,6 +87,14 @@ fn store_path(session_id: &str) -> std::path::PathBuf {
     store_dir().join(format!("{}.json", safe_id))
 }
 
+/// 递增序号，为每次持久化生成唯一临时文件名（R13-SI-001）
+static PERSIST_TMP_SEQ: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
+fn next_persist_tmp_seq() -> u64 {
+    PERSIST_TMP_SEQ
+        .get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 将软中断入队（借鉴 jcode `queue_soft_interrupt`）
 ///
 /// # 参数
@@ -260,7 +268,12 @@ fn persist_soft_interrupts(session_id: &str) -> std::io::Result<()> {
     // R7-BUG-007 修复：原实现 std::fs::write 非原子，崩溃时可能留下半截文件，
     // 导致 restore_persisted_soft_interrupts 解析失败丢失待注入中断。
     // 改用 tmp + sync_all + rename 原子写入，与 checkpoint.rs 保持一致。
-    let tmp_path = path.with_extension("json.tmp");
+    // R13-SI-001 修复：R7-BUG-007 只用固定 `json.tmp`，但 persist 是在释放
+    // queue 锁之后执行的，同一 session 的并发 queue_soft_interrupt/take_* 会
+    // 对同一 tmp 路径并发 File::create(截断)/write/rename，可能把半截或相互
+    // 覆盖的缓冲 rename 到目标文件，导致持久化损坏（崩溃恢复解析失败）。
+    // 改用递增序号生成唯一 tmp 名，每次写独占、完整落盘后再原子替换。
+    let tmp_path = path.with_extension(format!("json.tmp{}", next_persist_tmp_seq()));
     let write_result: std::io::Result<()> = (|| {
         use std::io::Write;
         let mut file = std::fs::File::create(&tmp_path)?;

@@ -234,6 +234,11 @@ impl CodeValidator {
                 }
                 Err(e) => {
                     warn!("编译检查执行失败: {}", e);
+                    // R13-CODEVAL-001 修复：原实现仅在 fail_fast 时置 passed=false；
+                    // 非 fail_fast 下失败被记录进 compile_errors 但 passed 保持 true，
+                    // 若后续 tests/lint 通过，summary 会误报"所有验证通过"。
+                    // 编译执行失败是致命错误，无论 fail_fast 与否都须置失败。
+                    result.passed = false;
                     result.compile_errors.push(CompileError {
                         file: file_path.display().to_string(),
                         line: None,
@@ -243,7 +248,6 @@ impl CodeValidator {
                         suggestion: None,
                     });
                     if self.config.fail_fast {
-                        result.passed = false;
                         result.duration_ms = start.elapsed().as_millis() as u64;
                         result.summary = format!("编译检查执行失败: {}", e);
                         return Ok(result);
@@ -477,6 +481,28 @@ impl CodeValidator {
                     }
                 }
             }
+        }
+
+        // R13-CODEVAL-001 修复：仅解析带 spans 的结构化错误会漏掉无 spans 的
+        // 失败输出（如 "error: could not compile"、找不到 crate 等纯文本错误）。
+        // 若进程退出码非 0 且没有任何结构化 error，必须显式判为编译失败，
+        // 否则 errors 为空 → passed 误判为 true（真实编译错误被当成通过）。
+        if !output.status.success() && errors.is_empty() {
+            let brief = stdout
+                .lines()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .last()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "cargo check 失败（退出码非 0）".to_string());
+            errors.push(CompileError {
+                file: String::new(),
+                line: None,
+                column: None,
+                message: brief,
+                code: None,
+                suggestion: None,
+            });
         }
 
         Ok((errors, warnings))

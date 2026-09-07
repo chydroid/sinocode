@@ -721,6 +721,17 @@ async fn download_asset_with_progress(
         .timeout(Duration::from_secs(600)) // 10 分钟下载超时
         .build()?;
 
+    // R13-UPDATE-002 修复：asset.name 来自远端 Release 元数据（不可信），
+    // 若包含路径分隔符或 ".."，join 到 temp_dir 会构成路径穿越，把文件写到
+    // 系统临时目录之外（任意文件写入）。拒绝不安全的文件名。
+    if asset.name.is_empty()
+        || asset.name.contains('/')
+        || asset.name.contains('\\')
+        || asset.name.contains("..")
+    {
+        anyhow::bail!("无效的附件文件名（含路径分隔符）: {}", asset.name);
+    }
+
     let mut request = client.get(&asset.browser_download_url);
 
     // 断点续传：检查是否有临时文件
@@ -764,13 +775,20 @@ async fn download_asset_with_progress(
         resp.content_length().unwrap_or(asset.size)
     };
 
-    // 打开文件（追加模式用于断点续传）
-    let mut file = if downloaded_bytes > 0 {
-        std::fs::OpenOptions::new()
+    // R13-UPDATE-003 修复：断点续传的文件打开模式不应由"是否已有部分文件"决定，
+    // 而应由服务器是否真正返回 206 分块响应决定。若服务器忽略 Range 头返回
+    // 200 全量内容（部分旧服务器/CDN），此时若仍以 append 打开会把完整 body
+    // 追加到已有部分文件之后，导致文件数据重复损坏（SHA256 必然校验失败）。
+    // 仅在 206 时追加；否则一律新建/截断并从 0 开始写入。
+    let is_partial = status.as_u16() == 206;
+    let (mut file, mut current_bytes) = if is_partial && downloaded_bytes > 0 {
+        let f = std::fs::OpenOptions::new()
             .append(true)
-            .open(&temp_path)?
+            .open(&temp_path)?;
+        (f, downloaded_bytes)
     } else {
-        std::fs::File::create(&temp_path)?
+        let f = std::fs::File::create(&temp_path)?;
+        (f, 0u64)
     };
 
     let start_time = Instant::now();
@@ -779,7 +797,6 @@ async fn download_asset_with_progress(
 
     // 流式下载
     let mut stream = resp.bytes_stream();
-    let mut current_bytes = downloaded_bytes;
 
     while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
         let chunk = chunk?;

@@ -133,8 +133,10 @@ impl MemoryEdgeType {
             Self::Before => Some(Self::After),
             Self::After => Some(Self::Before),
             Self::RelatedTo => Some(Self::RelatedTo),
+            // R13-MG-001 修复：SimilarTo 声明为双向（is_bidirectional 包含），
+            // 但原 `_ => None` 不为其生成反向边，与 RelatedTo/Contradicts 契约不一致。
+            Self::SimilarTo => Some(Self::SimilarTo),
             Self::Contradicts => Some(Self::Contradicts),
-            _ => None,
         }
     }
 }
@@ -374,7 +376,11 @@ impl MemoryGraph {
             )
             .collect();
         for edge_id in &edge_ids {
-            self.edges.remove(edge_id);
+            // R13-MG-001 修复：原 `self.edges.remove(edge_id)` 只从 edges 表删除，
+            // 对端节点的 adjacency/reverse_adjacency 仍保留该失效 edge_id，
+            // 反复 add/evict/remove 会让邻接表无限累积悬空 id（内存泄漏 + 遍历开销渐增）。
+            // 逐条 remove_edge 会同步清理源端 adjacency 与目标端 reverse_adjacency。
+            self.remove_edge(edge_id);
         }
         self.adjacency.remove(id);
         self.reverse_adjacency.remove(id);

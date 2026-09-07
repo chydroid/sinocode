@@ -797,12 +797,18 @@ impl GatewayManager {
             }
         } else if let Some(ref session_id) = msg.session_id {
             // 会话内消息
-            if let Some(client_ids) = self.routes.get(session_id) {
-                for client_id in client_ids {
-                    // 不发送给源客户端
-                    if client_id != &msg.source_client_id {
-                        recipients.push(client_id.clone());
-                    }
+            // R13-GW-001：会话不存在或已关闭时不入队，否则该消息将永远无法被
+            // 消费（all_received 永不满足），成为永久污染数据并挤占有界队列。
+            let Some(client_ids) = self.routes.get(session_id) else {
+                return Err(CoreError::SessionError(format!(
+                    "会话不存在或已关闭: {}",
+                    session_id
+                )));
+            };
+            for client_id in client_ids {
+                // 不发送给源客户端
+                if client_id != &msg.source_client_id {
+                    recipients.push(client_id.clone());
                 }
             }
         } else if self.config.enable_broadcast {
@@ -812,6 +818,17 @@ impl GatewayManager {
                     recipients.push(client_id.clone());
                 }
             }
+        }
+
+        // R13-GW-001 修复：无有效接收者的消息（会话内除源无其他人、广播被禁用，
+        // 或在广播路径中除源外无在线客户端）不入队。若仍入队，poll_messages 里
+        // all_received 永远不会满足，消息只能一直滞留，挤占有界队列并冲刷新消息。
+        if recipients.is_empty() {
+            debug!(
+                "消息无有效接收者，跳过入队 (ent={:?} target={:?} session={:?})",
+                msg.message_id, msg.target_client_id, msg.session_id
+            );
+            return Ok(recipients);
         }
 
         // 将消息入队到待处理队列
@@ -1623,6 +1640,57 @@ mod tests {
         assert!(!recipients.contains(&owner_id));
     }
 
+    /// R13-GW-001 回归测试：向已关闭/不存在的会话发消息必须报错且不得入队，
+    /// 否则消息将永久滞留队列成为污染数据。
+    #[test]
+    fn test_route_message_to_nonexistent_session_errors_and_queues_nothing() {
+        let mut manager = create_test_manager();
+        let owner = create_test_client("Owner");
+        let owner_id = owner.client_id.clone();
+        manager.register_client(owner).unwrap();
+
+        // 会话不存在
+        let msg_to_missing = GatewayMessage::new(
+            owner_id.clone(),
+            GatewayMessageType::NewMessage,
+            serde_json::json!({}),
+        )
+        .with_session("no_such_session".to_string());
+        let result = manager.route_message(msg_to_missing);
+        assert!(result.is_err());
+        assert_eq!(manager.pending_message_count(), 0);
+
+        // 会话存在但随后被关闭
+        let session = create_test_session(&owner_id);
+        let session_id = session.session_id.clone();
+        manager.create_session(session).unwrap();
+        manager.close_session(&session_id).unwrap();
+        let msg_to_closed = GatewayMessage::new(
+            owner_id,
+            GatewayMessageType::NewMessage,
+            serde_json::json!({}),
+        )
+        .with_session(session_id);
+        let result = manager.route_message(msg_to_closed);
+        assert!(result.is_err());
+        assert_eq!(manager.pending_message_count(), 0);
+    }
+
+    /// R13-GW-001 回归测试：广播开启但除源外无其他在线客户端时，消息不应入队。
+    /// 否则该广播无任何接收者，永远无法投递完成，会滞留队列挤占容量。
+    #[test]
+    fn test_broadcast_only_source_queues_nothing() {
+        let mut manager = create_test_manager(); // enable_broadcast 默认开启
+        let c1 = create_test_client("C1");
+        let c1_id = c1.client_id.clone();
+        manager.register_client(c1).unwrap();
+
+        let result = manager.broadcast(&c1_id, GatewayMessageType::SystemNotification, serde_json::json!({}));
+        // 广播开启、但除源自身外无其他客户端 → 无有效接收者 → 不入队
+        assert!(result.is_ok());
+        assert_eq!(manager.pending_message_count(), 0);
+    }
+
     #[test]
     fn test_broadcast_message() {
         let mut manager = create_test_manager();
@@ -1654,8 +1722,9 @@ mod tests {
 
         let result = manager.broadcast(&c1_id, GatewayMessageType::SystemNotification, serde_json::json!({}));
         assert!(result.is_ok());
-        // 广播禁用时，消息仍然入队但没有接收者
-        assert_eq!(manager.pending_message_count(), 1);
+        // R13-GW-001修正：广播禁用时无任何有效接收者，消息不应入队，
+        // 否则将永久滞留队列并挤占容量。返回成功但入队数为 0。
+        assert_eq!(manager.pending_message_count(), 0);
     }
 
     #[test]

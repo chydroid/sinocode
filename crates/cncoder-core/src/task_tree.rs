@@ -289,12 +289,10 @@ impl TaskTree {
                 task.updated_at = Utc::now();
                 // 如果标记为完成，且所有子任务未完成，自动完成所有子任务
                 if status == TaskStatus::Completed {
-                    for child in &mut task.children {
-                        if !child.status.is_done() {
-                            child.status = TaskStatus::Completed;
-                            child.updated_at = Utc::now();
-                        }
-                    }
+                    // R13-TASK-001 修复：原只遍历 task.children 一层，
+                    // 孙级及以下后代保持 Pending，父完成而后代未完成。
+                    // 改为递归完成整棵子树。
+                    Self::complete_subtree(task);
                 }
                 return true;
             }
@@ -374,6 +372,20 @@ impl TaskTree {
             count += 1;
         }
         count
+    }
+
+    /// 递归将整棵子树标记为完成（含所有层级的后代）。
+    ///
+    /// R13-TASK-001 修复：set_status 将父任务置为 Completed 时原只完成直接子任务，
+    /// 孙级及以下后代仍是 Pending，形成"父完成、后代未完成"的不一致树。
+    fn complete_subtree(node: &mut TaskNode) {
+        for child in &mut node.children {
+            if !child.status.is_done() {
+                child.status = TaskStatus::Completed;
+                child.updated_at = Utc::now();
+            }
+            Self::complete_subtree(child);
+        }
     }
 
     /// 转为 Markdown（缩进表示层级）

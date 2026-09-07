@@ -428,6 +428,21 @@ impl MaxModeRunner {
             scored.push(attempt);
         }
 
+        // R13-OMN-001 修复：attempts 为空时 scored 为空，下面 scored[best_idx]
+        // 会越界 panic（best_idx 在 max_by 返回 None 时 fallback 为 0）。
+        // 提前返回空的评估结果，避免崩溃。
+        if scored.is_empty() {
+            let best = ReasoningAttempt::new(0, String::new());
+            return MaxModeResult {
+                best: best.clone(),
+                all_attempts: vec![best],
+                all_low_quality: true,
+                average_score: 0.0,
+                score_variance: 0.0,
+                total_elapsed_ms: start.elapsed().as_millis() as u64,
+            };
+        }
+
         // 选出最佳
         let best_idx = scored
             .iter()

@@ -319,11 +319,27 @@ fn extract_value(content: &str, key: &str) -> Option<String> {
 /// 统计项目文件
 fn count_files(root: &PathBuf) -> FileStats {
     let mut stats = FileStats::default();
-    count_files_recursive(root, &mut stats);
+    // R13-SELF-1 修复：传递已访问目录集合用于环路检测（见 count_files_recursive）。
+    let mut seen = std::collections::HashSet::<std::path::PathBuf>::new();
+    count_files_recursive(root, &mut stats, &mut seen);
     stats
 }
 
-fn count_files_recursive(dir: &PathBuf, stats: &mut FileStats) {
+fn count_files_recursive(
+    dir: &PathBuf,
+    stats: &mut FileStats,
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+) {
+    // R13-SELF-1 修复：原实现按目录递归统计文件时不检测环路。当项目含指向其
+    // 祖先目录的符号链接（如 `ln -s . selfloop`）时，is_dir() 会跟随软链向下递归，
+    // 造成无限递归并最终栈溢出（panic/崩溃）。通过 canonicalize 记录已访问目录，
+    // 重复进入同一真实目录时直接返回，避免死循环。
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        if !seen.insert(canon) {
+            return;
+        }
+    }
+
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -334,7 +350,7 @@ fn count_files_recursive(dir: &PathBuf, stats: &mut FileStats) {
                 if name == "target" || name == ".git" || name == "node_modules" {
                     continue;
                 }
-                count_files_recursive(&path, stats);
+                count_files_recursive(&path, stats, seen);
             } else if path.is_file() {
                 stats.total_files = stats.total_files.saturating_add(1);
                 if name.ends_with(".rs") {

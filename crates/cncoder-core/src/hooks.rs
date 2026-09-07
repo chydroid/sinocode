@@ -545,16 +545,35 @@ impl HookManager {
         }
 
         // 如果通过 stdin 传递上下文
-        if hook.pass_context_via_stdin {
-            let _context_json = serde_json::to_string(context).unwrap_or_default();
+        // R13-HOOK-1 修复：原实现只设置 stdin(piped) 却从不写入任何数据，导致
+        // pass_context_via_stdin 勾选项静默失效——子进程只能读到空输入（EOF）。
+        // 现在先将上下文 JSON 预序列化，随后真正写进子进程 stdin 并关闭。
+        let stdin_context = if hook.pass_context_via_stdin {
+            Some(serde_json::to_string(context).unwrap_or_default())
+        } else {
+            None
+        };
+        if stdin_context.is_some() {
             cmd.stdin(std::process::Stdio::piped());
-            // 注意：tokio Command 的 stdin 支持有限，这里使用 spawn 方式
         }
 
         // 执行命令
+        let run = async {
+            if let Some(context_json) = stdin_context {
+                use tokio::io::AsyncWriteExt;
+                let mut child = cmd.spawn()?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(context_json.as_bytes()).await?;
+                    stdin.shutdown().await?;
+                }
+                child.wait_with_output().await
+            } else {
+                cmd.output().await
+            }
+        };
         let result = match tokio::time::timeout(
             std::time::Duration::from_secs(hook.timeout_secs),
-            cmd.output(),
+            run,
         )
         .await
         {

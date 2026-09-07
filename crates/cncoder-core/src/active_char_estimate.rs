@@ -145,6 +145,14 @@ impl ActiveCharEstimate {
     /// - `delta`: 新增的字符数
     /// - `message_count_delta`: 新增的消息条数（通常为 1）
     pub fn add_delta(&mut self, delta: usize, message_count_delta: usize) {
+        // R13-012-003 修复：增量只对"已知有效"的缓存才有意义。
+        // 若 dirty 已被置位（mark_dirty/new/reset 后、或既有消息被改动），
+        // cached_chars 是旧基线，在此之上叠加增量会得到错误结果，
+        // 不能因此清除 dirty，否则 value() 会一直返回错误值。
+        // 此时保持 dirty，交由 value() 触发全量重算。
+        if self.dirty {
+            return;
+        }
         self.cached_chars = self.cached_chars.saturating_add(delta);
         self.last_message_count = self
             .last_message_count
@@ -162,6 +170,10 @@ impl ActiveCharEstimate {
     /// - `delta`: 扣减的字符数
     /// - `message_count_delta`: 扣减的消息条数
     pub fn sub_delta(&mut self, delta: usize, message_count_delta: usize) {
+        // R13-012-003 修复：同 add_delta，脏缓存上的增量不成立，保持 dirty 由 value() 重算
+        if self.dirty {
+            return;
+        }
         self.cached_chars = self.cached_chars.saturating_sub(delta);
         self.last_message_count = self
             .last_message_count

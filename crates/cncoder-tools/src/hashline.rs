@@ -706,6 +706,11 @@ fn insert_at_line(content: &str, line_number: usize, insert_content: &str) -> St
 
     if !inserted && line_number == total_lines + 1 {
         let has_newline = insert_content.ends_with('\n');
+        // 若原文件最后一行无换行符，需先补一个换行分隔符，避免插入内容与最后一行
+        // 拼接成同一行（数据错乱）。
+        if !result.ends_with('\n') {
+            result.push('\n');
+        }
         result.push_str(insert_content);
         if !has_newline {
             result.push('\n');

@@ -3725,12 +3725,39 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
             }
         }
         Err(e) => {
-            // 文件尚不存在（新建场景），保留 lexical 校验
-            warn!(
-                "无法 canonicalize '{}'（可能尚不存在）: {}",
-                full_path.display(),
-                e
-            );
+            // 目标尚不存在（新建文件/目录场景）：词法校验可被工作目录内指向外部的
+            // 符号链接目录绕过（如 workdir/link -> /etc，写 link/sub/new.txt 会写到外部）。
+            // 此时 canonicalize 无法直接解析目标，改为向上查找"最深存在的祖先"并解析，
+            // 校验其真实路径仍位于工作目录内。working_dir 本身必然存在，故最终必能找到祖先。
+            let mut ancestor = full_path.as_path();
+            let mut found_existing = false;
+            loop {
+                match std::fs::canonicalize(ancestor) {
+                    Ok(canon_ancestor) => {
+                        if let Ok(canonical_root) = std::fs::canonicalize(&root_normalized) {
+                            if !path_lexically_within(&canon_ancestor, &canonical_root) {
+                                return Err(ToolError::PermissionDenied(format!(
+                                    "路径（经符号链接解析后）超出项目范围: {}",
+                                    file_path
+                                )));
+                            }
+                        }
+                        found_existing = true;
+                        break;
+                    }
+                    Err(_) => match ancestor.parent() {
+                        Some(parent) if parent != ancestor => ancestor = parent,
+                        _ => break,
+                    },
+                }
+            }
+            if !found_existing {
+                warn!(
+                    "无法 canonicalize '{}'（路径及祖先均不存在）: {}",
+                    full_path.display(),
+                    e
+                );
+            }
         }
     }
 
@@ -7661,7 +7688,7 @@ async fn execute_run_command(
         let mut res = execute_run_command_streaming(
             command,
             &cwd,
-            effective_timeout,
+            explicit_timeout_ms.map(std::time::Duration::from_millis),
             &shell,
             &shell_prefix,
             context,
@@ -7761,10 +7788,35 @@ async fn execute_run_command(
 /// 避免不解退出的驻留进程无限阻塞整个 agent 循环直到任务级超时被误判为失败。
 const MAX_FOREGROUND_WALL: u64 = 600;
 
+/// 流式捕获输出上限：防止高频/持续输出导致内存无界增长（按字节计）。
+/// 超过上限后停止向结果累积（回调仍实时转发），仅保留截止到上限的最近内容。
+const MAX_CAPTURED_STDOUT: usize = 10 * 1024 * 1024;
+const MAX_CAPTURED_STDERR: usize = 5 * 1024 * 1024;
+
+/// 将 text 追加到 out，但以字节上限 cap 截断整体累积内容（UTF-8 安全），
+/// 防止命令高频/持续输出导致内存无界增长。超限后不再累积。
+fn append_capped(out: &mut String, text: &str, cap: usize) {
+    if out.len() >= cap {
+        return;
+    }
+    if out.len() + text.len() + 1 <= cap {
+        out.push_str(text);
+        out.push('\n');
+        return;
+    }
+    // 剩余空间不足一行：按字符边界安全截断
+    let room = cap - out.len() - 1;
+    if room > 0 {
+        let cut = text.floor_char_boundary(room.min(text.len()));
+        out.push_str(&text[..cut]);
+        out.push('\n');
+    }
+}
+
 async fn execute_run_command_streaming(
     command: &str,
     cwd: &Path,
-    _effective_timeout: std::time::Duration,
+    user_timeout: Option<std::time::Duration>,
     shell: &str,
     shell_args: &[String],
     context: &ToolContext,
@@ -7789,6 +7841,10 @@ async fn execute_run_command_streaming(
             stderr_content: String,
         },
         Cancelled,
+        TimedOut {
+            stdout_content: String,
+            stderr_content: String,
+        },
         ConvertedToBackground(u64, &'static str),
     }
 
@@ -7867,8 +7923,8 @@ async fn execute_run_command_streaming(
                                 &stdout_buf[..]
                             };
                             let text = crate::decode_output(line_bytes);
-                            stdout_content.push_str(&text);
-                            stdout_content.push('\n');
+                            // 累计捕获设上限，避免高频/持续输出导致内存无界增长
+                            append_capped(&mut stdout_content, &text, MAX_CAPTURED_STDOUT);
                             // 通过回调发送流式输出
                             if let Some(ref cb) = callback {
                                 cb("stdout", &text);
@@ -7893,8 +7949,8 @@ async fn execute_run_command_streaming(
                                 &stderr_buf[..]
                             };
                             let text = crate::decode_output(line_bytes);
-                            stderr_content.push_str(&text);
-                            stderr_content.push('\n');
+                            // 累计捕获设上限，避免高频/持续输出导致内存无界增长
+                            append_capped(&mut stderr_content, &text, MAX_CAPTURED_STDERR);
                             // 通过回调发送流式输出
                             if let Some(ref cb) = callback {
                                 cb("stderr", &text);
@@ -7930,6 +7986,26 @@ async fn execute_run_command_streaming(
                 _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
                     if stdout_done && stderr_done {
                         break;
+                    }
+                    // 用户显式指定的 timeout_ms：作为硬性超时，到期即终止整棵进程树。
+                    // 仅当模型/调用方显式传入 timeout_ms 时生效；未显式传入时保持
+                    // 既有"空闲/长驻转后台"语义，避免把无超时的长任务（编译/服务）误杀。
+                    if let Some(t) = user_timeout {
+                        if foreground_start.elapsed() >= t {
+                            warn!(
+                                "run_command: 命令执行超过 {}ms 的用户指定超时，终止进程树",
+                                t.as_millis()
+                            );
+                            child.terminate_tree();
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(3),
+                                child.wait(),
+                            ).await;
+                            return ReadOutcome::TimedOut {
+                                stdout_content,
+                                stderr_content,
+                            };
+                        }
                     }
                     // 总前台执行时长兜底：进程持续输出不进入"空闲超时"，但只要在前台跑了
                     // 足够久仍未退出，就按长驻进程处理转为后台，避免无限阻塞。
@@ -8028,6 +8104,22 @@ async fn execute_run_command_streaming(
                 ),
             );
             res.background_id = Some(bg_id);
+            return Ok(res);
+        }
+        ReadOutcome::TimedOut {
+            stdout_content,
+            stderr_content,
+        } => {
+            let stdout = truncate_output_smart(&stdout_content, 50000);
+            let stderr = truncate_output_smart(&stderr_content, 10000);
+            let res = ToolExecutionResult::success(
+                "run_command",
+                format!(
+                    "命令执行超过用户指定的超时时间，已终止进程树。\n命令: {}\n\
+                     [stdout 截止] {}\n[stderr 截止] {}",
+                    command, stdout, stderr
+                ),
+            );
             return Ok(res);
         }
         ReadOutcome::Completed {
@@ -8614,9 +8706,42 @@ async fn execute_git_diff(
         cmd.arg("--staged");
     }
     if !extra_args.trim().is_empty() {
-        // 简单分割空格分隔的参数（不支持引号内空格，但 git diff 参数很少需要）
+        // 只读白名单：git diff 仅允许这些无副作用开关，防止 --output/-o 等把 diff
+        // 写到项目根目录之外，或 --no-index 读取任意路径。
+        const SAFE_FLAGS: [&str; 10] = [
+            "--stat",
+            "--numstat",
+            "--shortstat",
+            "--name-only",
+            "--name-status",
+            "--summary",
+            "--no-color",
+            "--color=never",
+            "--no-renames",
+            "--compact-summary",
+        ];
         for part in extra_args.split_whitespace() {
-            cmd.arg(part);
+            if part.starts_with('-') {
+                if !SAFE_FLAGS.contains(&part) {
+                    return Err(ToolError::InvalidArguments {
+                        tool: "git_diff".to_string(),
+                        message: format!(
+                            "不支持的 git diff 参数: {}（仅允许只读白名单: --stat/--numstat/--name-only/--name-status/--no-color 等）",
+                            part
+                        ),
+                    });
+                }
+                cmd.arg(part);
+            } else {
+                // 裸路径参数：限定在项目根目录内，禁止越界读取/写入
+                let resolved = resolve_path(part, context).map_err(|_| {
+                    ToolError::InvalidArguments {
+                        tool: "git_diff".to_string(),
+                        message: format!("git_diff 路径参数必须在项目根目录内: {}", part),
+                    }
+                })?;
+                cmd.arg(resolved);
+            }
         }
     }
     let output = cmd
@@ -9836,20 +9961,56 @@ fn extract_zip(archive_path: &std::path::Path, dest: &std::path::Path) -> std::i
             continue;
         }
         let out_path = dest.join(&entry_name);
+        // 安全父目录校验（与 tar 提取一致，防止经 dest 内符号链接组件逃逸到 dest 外）
+        if let Some(parent) = out_path.parent() {
+            if parent.exists() {
+                if let Ok(canonical_parent) = parent.canonicalize() {
+                    if !canonical_parent.starts_with(&canonical_dest) {
+                        tracing::warn!(
+                            "跳过逃逸目标目录的 zip 条目: {} (父目录解析为 {})",
+                            entry_name,
+                            canonical_parent.display()
+                        );
+                        continue;
+                    }
+                }
+                if is_path_through_symlink(parent, &canonical_dest) {
+                    tracing::warn!(
+                        "跳过含 symlink 组件的 zip 条目父目录: {} -> {}",
+                        entry_name,
+                        parent.display()
+                    );
+                    continue;
+                }
+            }
+        }
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path)?;
         } else {
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            // canonicalize 后验证最终路径仍在 dest 内
-            let canonical_out = out_path.canonicalize().unwrap_or_else(|_| out_path.clone());
-            if !canonical_out.starts_with(&canonical_dest) {
-                tracing::warn!("跳过逃逸目标目录的 zip 条目: {}", entry_name);
-                continue;
-            }
             let mut out_file = std::fs::File::create(&out_path)?;
             std::io::copy(&mut entry, &mut out_file)?;
+        }
+        // 落盘后再次规范化校验作为最终防线，并回滚逃逸产物（与 tar 提取一致）
+        let canonical_out = out_path.canonicalize().unwrap_or_else(|_| out_path.clone());
+        if !canonical_out.starts_with(&canonical_dest) {
+            tracing::warn!(
+                "跳过逃逸目标目录的 zip 条目: {} (解析为 {})",
+                entry_name,
+                canonical_out.display()
+            );
+            if let Err(e) = std::fs::remove_file(&out_path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::error!(
+                        "安全回滚失败：无法删除逃逸文件 {}: {}",
+                        out_path.display(),
+                        e
+                    );
+                }
+            }
+            continue;
         }
         count += 1;
     }
@@ -10907,7 +11068,7 @@ async fn execute_create_directory(
     ))
 }
 
-/// 执行 move_file：移动/重命名文件
+/// 执行 move_file：移动/重命名文件或目录
 ///
 /// 参数: source (必须), destination (必须), overwrite (可选, 默认 false)
 async fn execute_move_file(
@@ -10932,9 +11093,14 @@ async fn execute_move_file(
         });
     }
 
+    // 记录目标在移动前是否已存在，用于准确判断"是否发生了覆盖"（M5 修复，
+    // 原实现用移动后的 dst_path.exists() 判断导致 overwrite=true 时永远误报已覆盖）
+    let dst_existed_before = dst_path.exists();
+    let src_is_dir = src_path.is_dir();
+
     // M3 修复：目标已存在时默认拒绝（Windows 的 rename 会静默替换同名目标，
     // 拼错目标路径即静默毁掉既有文件），需显式 overwrite=true 才覆盖
-    if dst_path.exists() && !overwrite {
+    if dst_existed_before && !overwrite {
         return Err(ToolError::ExecutionFailed {
             tool: "move_file".to_string(),
             message: format!(
@@ -10955,36 +11121,61 @@ async fn execute_move_file(
         })?;
     }
 
-    // L5 修复：跨卷/跨盘符移动时 rename 失败（os error 17），降级为 copy + delete
-    if let Err(e) = tokio::fs::rename(&src_path, &dst_path).await {
+    // EXDEV / 跨卷：跨盘符、跨设备时 rename 失败（os error 17/18），需降级为复制后删除源。
+    // M5 修复：源是目录时 tokio::fs::copy 不支持目录，需走递归复制目录。
+    let moved = tokio::fs::rename(&src_path, &dst_path).await;
+    if let Err(e) = moved {
         if e.raw_os_error() == Some(17) || e.raw_os_error() == Some(18) {
-            // EXDEV：跨设备链接，降级为复制后删除源
-            tokio::fs::copy(&src_path, &dst_path).await.map_err(|copy_err| {
-                ToolError::ExecutionFailed {
-                    tool: "move_file".to_string(),
-                    message: format!(
-                        "跨盘符移动降级复制失败 '{}' -> '{}': {}",
-                        src_path.display(),
-                        dst_path.display(),
-                        copy_err
-                    ),
-                }
-            })?;
-            tokio::fs::remove_file(&src_path).await.map_err(|del_err| {
-                ToolError::ExecutionFailed {
-                    tool: "move_file".to_string(),
-                    message: format!(
-                        "跨盘符移动已完成复制但删除源文件失败 '{}': {}",
-                        src_path.display(),
-                        del_err
-                    ),
-                }
-            })?;
+            if src_is_dir {
+                copy_dir_recursive(&src_path, &dst_path).await.map_err(|copy_err| {
+                    ToolError::ExecutionFailed {
+                        tool: "move_file".to_string(),
+                        message: format!(
+                            "跨盘符移动目录降级复制失败 '{}' -> '{}': {}",
+                            src_path.display(),
+                            dst_path.display(),
+                            copy_err
+                        ),
+                    }
+                })?;
+                tokio::fs::remove_dir_all(&src_path).await.map_err(|del_err| {
+                    ToolError::ExecutionFailed {
+                        tool: "move_file".to_string(),
+                        message: format!(
+                            "跨盘符移动已完成复制目录但删除源目录失败 '{}': {}",
+                            src_path.display(),
+                            del_err
+                        ),
+                    }
+                })?;
+            } else {
+                tokio::fs::copy(&src_path, &dst_path).await.map_err(|copy_err| {
+                    ToolError::ExecutionFailed {
+                        tool: "move_file".to_string(),
+                        message: format!(
+                            "跨盘符移动降级复制失败 '{}' -> '{}': {}",
+                            src_path.display(),
+                            dst_path.display(),
+                            copy_err
+                        ),
+                    }
+                })?;
+                tokio::fs::remove_file(&src_path).await.map_err(|del_err| {
+                    ToolError::ExecutionFailed {
+                        tool: "move_file".to_string(),
+                        message: format!(
+                            "跨盘符移动已完成复制但删除源文件失败 '{}': {}",
+                            src_path.display(),
+                            del_err
+                        ),
+                    }
+                })?;
+            }
         } else {
             return Err(ToolError::ExecutionFailed {
                 tool: "move_file".to_string(),
                 message: format!(
-                    "移动文件 '{}' -> '{}' 失败: {}",
+                    "移动 '{}' -> '{}' 失败: {}",
                     src_path.display(),
                     dst_path.display(),
                     e
@@ -10993,15 +11184,66 @@ async fn execute_move_file(
         }
     }
 
+    // 用移动前记录的 dst_existed_before 判断是否真的覆盖了已存在目标，
+    // 避免移动成功后 dst_path 必然存在而误报"已覆盖"。
     Ok(ToolExecutionResult::success(
         "move_file",
         format!(
-            "成功移动文件: {} -> {}{}",
+            "成功移动{}: {} -> {}{}",
+            if src_is_dir { "目录" } else { "文件" },
             src_path.display(),
             dst_path.display(),
-            if overwrite && dst_path.exists() { "（已覆盖已存在的目标）" } else { "" }
+            if overwrite && dst_existed_before { "（已覆盖已存在的目标）" } else { "" }
         ),
     ))
+}
+
+/// 递归复制目录（用于跨设备移动目录的降级路径）
+#[cfg(not(target_os = "windows"))]
+async fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    tokio::fs::create_dir_all(dst).await?;
+    let mut entries = tokio::fs::read_dir(src).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ft = entry.file_type().await?;
+        if ft.is_dir() {
+            Box::pin(copy_dir_recursive(&from, &to)).await?;
+        } else if ft.is_symlink() {
+            let target = tokio::fs::read_link(&from).await?;
+            let _ = std::os::unix::fs::symlink(&target, &to);
+        } else {
+            tokio::fs::copy(&from, &to).await?;
+        }
+    }
+    Ok(())
+}
+
+/// 递归复制目录（用于跨设备移动目录的降级路径，Windows 版：符号链接仅尽力重建）
+#[cfg(target_os = "windows")]
+async fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    tokio::fs::create_dir_all(dst).await?;
+    let mut entries = tokio::fs::read_dir(src).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ft = entry.file_type().await?;
+        if ft.is_dir() {
+            Box::pin(copy_dir_recursive(&from, &to)).await?;
+        } else if ft.is_symlink() {
+            let is_dir_link = from.is_dir();
+            let target = tokio::fs::read_link(&from).await?;
+            let r = if is_dir_link {
+                std::os::windows::fs::symlink_dir(&target, &to)
+            } else {
+                std::os::windows::fs::symlink_file(&target, &to)
+            };
+            let _ = r;
+        } else {
+            tokio::fs::copy(&from, &to).await?;
+        }
+    }
+    Ok(())
 }
 
 /// 执行 copy_file：复制文件

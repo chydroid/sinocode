@@ -2118,7 +2118,13 @@ pub async fn execute_rename_symbol(
                 }
             };
 
-            let content_lines: Vec<&str> = content.lines().collect();
+            // 保留原始行结束符（CRLF/LF），避免 lines() 剥离 \r 导致 CRLF→LF 全文件改动
+            let has_crlf = content.contains("\r\n");
+            let content_lines: Vec<&str> = if has_crlf {
+                content.split("\r\n").collect()
+            } else {
+                content.split('\n').collect()
+            };
             let mut modified_lines: Vec<String> =
                 content_lines.iter().map(|s| s.to_string()).collect();
             let mut changes_in_file = 0usize;
@@ -2147,13 +2153,17 @@ pub async fn execute_rename_symbol(
             }
 
             if changes_in_file > 0 {
-                let new_content = modified_lines.join("\n");
-                // 保留末尾换行（如果原文件有的话）
-                let final_content = if content.ends_with('\n') {
-                    format!("{}\n", new_content)
+                let (sep, ends_nl) = if has_crlf {
+                    ("\r\n", content.ends_with("\r\n"))
                 } else {
-                    new_content
+                    ("\n", content.ends_with('\n'))
                 };
+                let mut new_content = modified_lines.join(sep);
+                // 保留末尾换行（如果原文件有的话）
+                if ends_nl {
+                    new_content.push_str(sep);
+                }
+                let final_content = new_content;
 
                 // R9-IMPROVE-001 (TOOLS-013): 使用原子写入，避免崩溃/断电时留下半截文件
                 // rename_symbol 可能批量修改多个文件，中途崩溃会导致部分文件已修改、部分未修改。
@@ -2323,7 +2333,36 @@ pub async fn execute_extract_function(
                     }
                 }
             } else {
-                project_root.join(&p)
+                // 相对路径同样需规范化并在项目根目录内（与 rename_symbol 一致），
+                // 防止 ../../ 相对路径逃逸读写项目根之外的任意文件
+                let joined = project_root.join(&p);
+                match joined.canonicalize() {
+                    Ok(canonical) => {
+                        let root_canonical = project_root
+                            .canonicalize()
+                            .unwrap_or_else(|_| project_root.clone());
+                        if !canonical.starts_with(&root_canonical) {
+                            return Err(format!(
+                                "相对路径逃逸出项目根目录: {}",
+                                file_path_clone
+                            ));
+                        }
+                        canonical
+                    }
+                    Err(_) => {
+                        // 目标文件不存在（如测试的 nonexistent.rs）：无法 canonicalize。
+                        // 此时仅做词法越界检查（防 ../ 逃逸），真正的读取交后续
+                        // read_to_string 报"读取文件失败"；文件不存在即无可读内容，
+                        // 不存在经符号链接父目录逃逸的读取风险。
+                        if !joined.starts_with(&project_root) {
+                            return Err(format!(
+                                "相对路径逃逸出项目根目录: {}",
+                                file_path_clone
+                            ));
+                        }
+                        joined
+                    }
+                }
             }
         };
 
@@ -2334,7 +2373,13 @@ pub async fn execute_extract_function(
             }
         };
 
-        let all_lines: Vec<&str> = content.lines().collect();
+        // 保留原始行结束符（CRLF/LF），避免 lines() 剥离 \r 导致 CRLF→LF 全文件改动
+        let has_crlf = content.contains("\r\n");
+        let all_lines: Vec<&str> = if has_crlf {
+            content.split("\r\n").collect()
+        } else {
+            content.split('\n').collect()
+        };
 
         // R15-DEEP-026: 严格校验行范围参数，防止 usize 下溢和切片越界 panic。
         // 原实现仅校验 end_line > all_lines.len()，未校验：
@@ -2406,12 +2451,18 @@ pub async fn execute_extract_function(
             }
         }
 
-        let new_content = new_lines.join("\n");
-        let final_content = if content.ends_with('\n') {
-            format!("{}\n", new_content)
+        let sep = if has_crlf { "\r\n" } else { "\n" };
+        let ends_nl = if has_crlf {
+            content.ends_with("\r\n")
         } else {
-            new_content
+            content.ends_with('\n')
         };
+        let mut new_content = new_lines.join(sep);
+        // 保留末尾换行（如果原文件有的话）
+        if ends_nl {
+            new_content.push_str(sep);
+        }
+        let final_content = new_content;
 
         // R9-IMPROVE-002 (TOOLS-014): 使用原子写入，避免崩溃时原文件被截断损坏
         // extract_function 替换原代码为新函数定义 + 函数调用，写入中途崩溃会丢失代码。

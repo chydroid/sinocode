@@ -883,6 +883,13 @@ impl ToolOrchestrator {
 
         for (batch_idx, batch) in parallel_steps.into_iter().enumerate() {
             let mut batch_max_ms = 0u64;
+            // R12-TOOL-001 修复：本批开始前已生成的步数（即"上一批结束"），
+            // 本批每一步应依赖 1..=prev_end（所有更早批次的步）。
+            // 原实现在 batch_idx>0 时用 `1..=step_counter` 生成依赖，step_counter 已经
+            // 把当前步自身算进去，导致：① 依赖包含自己（自环）；② 同批步互相依赖；
+            // ③ (0..batch_idx) 重复生成 batch_idx 遍。自环会让 resolve_execution_order
+            // 中该步入度永不归零而被静默丢弃（步骤漏跑）。
+            let prev_end = step_counter;
             for (tool_name, args) in batch {
                 step_counter += 1;
                 let step_id = format!("step_{}", step_counter);
@@ -899,12 +906,7 @@ impl ToolOrchestrator {
                     tool_name: tool_name.to_string(),
                     arguments: args,
                     depends_on: if batch_idx > 0 {
-                        // 依赖上一批的所有步骤
-                        (0..batch_idx)
-                            .flat_map(|_i| {
-                                (1..=step_counter).map(move |j| format!("step_{}", j))
-                            })
-                            .collect()
+                        (1..=prev_end).map(|j| format!("step_{}", j)).collect()
                     } else {
                         Vec::new()
                     },
@@ -1442,6 +1444,38 @@ mod tests {
         assert_eq!(order.len(), 2);
         assert_eq!(order[0].len(), 1); // step_1
         assert_eq!(order[1].len(), 2); // step_2, step_3
+    }
+
+    /// R12-TOOL-001 回归测试：parallel_plan 跨批依赖不得包含自身、不得重复、
+    /// 不得造成自环；且 resolve_execution_order 不应静默丢弃任何步骤。
+    #[test]
+    fn test_parallel_plan_cross_batch_dependencies() {
+        let mut discoverer = ToolDiscoverer::new();
+        for name in ["tool_a", "tool_b", "tool_c"] {
+            discoverer.register(EnhancedToolMetadata::builder(name, name).build());
+        }
+        let orchestrator = ToolOrchestrator::new(discoverer);
+        let plan = orchestrator.parallel_plan(
+            "测试并行计划",
+            vec![
+                vec![("tool_a", serde_json::json!({}))],
+                vec![("tool_b", serde_json::json!({}))],
+                vec![("tool_c", serde_json::json!({}))],
+            ],
+        );
+
+        // 结构：step_1(a) / step_2(b) / step_3(c)
+        assert!(plan.steps[0].depends_on.is_empty());
+        // b 只依赖更早批次的 step_1，不得包含自身 step_2 或重复
+        assert_eq!(plan.steps[1].depends_on, vec!["step_1"]);
+        // c 依赖 step_1、step_2，不得包含自身 step_3 或重复
+        assert_eq!(plan.steps[2].depends_on, vec!["step_1", "step_2"]);
+
+        // 依赖无自环，拓扑解析必须输出全部 3 步（不静默丢弃）
+        let order = orchestrator.resolve_execution_order(&plan);
+        let total_steps: usize = order.iter().map(|b| b.len()).sum();
+        assert_eq!(total_steps, 3);
+        assert_eq!(order[0], vec!["step_1"]);
     }
 
     // ── 安全审计器测试 ──

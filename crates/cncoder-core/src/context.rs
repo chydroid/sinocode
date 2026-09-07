@@ -3078,6 +3078,20 @@ impl ContextManager {
             }
         }
 
+        // 构建 tool_call_id → tool_name 映射表（借鉴 MiMo PRUNE_PROTECTED_TOOLS）
+        // 让 tool 消息的 prune 能识别其来源工具，保护关键工具结果
+        // R13-001 修复：原实现在下方 messages.drain(..) 之后从空的 messages 构建映射表，
+        // 导致映射表恒为空，PRUNE_PROTECTED_TOOLS 保护在此处永不生效（关键工具结果被无差别截断）。
+        // 故在 non_system 被 into_iter 消费前构建。
+        let mut tool_call_name_map = std::collections::HashMap::new();
+        for m in &non_system {
+            if let Some(tcs) = &m.tool_calls {
+                for tc in tcs {
+                    tool_call_name_map.insert(tc.id.clone(), tc.function.name.clone());
+                }
+            }
+        }
+
         for (i, msg) in non_system.into_iter().enumerate() {
             if i >= recent_start {
                 recent_msgs.push(msg);
@@ -3093,17 +3107,6 @@ impl ContextManager {
         // 保守起见只做空检查，让后面的压缩逻辑自行决定裁剪强度。
         if middle_msgs.is_empty() {
             return false;
-        }
-
-        // 构建 tool_call_id → tool_name 映射表（借鉴 MiMo PRUNE_PROTECTED_TOOLS）
-        // 让 tool 消息的 prune 能识别其来源工具，保护关键工具结果
-        let mut tool_call_name_map = std::collections::HashMap::new();
-        for m in &messages[..] {
-            if let Some(tcs) = &m.tool_calls {
-                for tc in tcs {
-                    tool_call_name_map.insert(tc.id.clone(), tc.function.name.clone());
-                }
-            }
         }
 
         // 压缩中间消息：完全保留文件读取结果，积极压缩其他消息

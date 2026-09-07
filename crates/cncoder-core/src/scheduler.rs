@@ -213,8 +213,14 @@ impl CronSchedule {
     /// 调用方无法区分"7天后执行"和"7天内无匹配"）。
     pub fn next_run_after(&self, from: &DateTime<chrono::Local>) -> Option<DateTime<chrono::Local>> {
         let mut check = *from;
-        // 逐分钟检查（最多检查7天）
-        for _ in 0..10080 {
+        // 逐分钟检查。原实现固定只搜索 7 天，这会导致低频 cron 任务（如
+        // "0 0 1 * *" 每月的 1 号、"0 30 15 * *" 某一天）在本次触发后若下次
+        // 触发时间落在 7 天之外，next_run 返回 None，`check_due_tasks` 因而
+        // 不再判定任务到期，任务从此永久失效（状态泄漏，永不触发）。
+        // R13-SCHED-1 修复：把搜索窗口扩到跨一整年（366 天），覆盖任意
+        // "某月某日"类低频调度，保证低频 cron 任务仍能周期触发。
+        const MAX_SEARCH_MINS: u32 = 366 * 24 * 60;
+        for _ in 0..MAX_SEARCH_MINS {
             check += chrono::Duration::minutes(1);
             if self.matches(&check) {
                 return Some(check);

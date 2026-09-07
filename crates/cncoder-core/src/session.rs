@@ -579,6 +579,16 @@ impl Session {
         // 同步消息到 AgentLoop，否则新分支的 AgentLoop 消息为空
         agent_loop.set_messages(self.messages.clone());
 
+        // R13-CORE-001 修复：分支共享父会话的完整消息历史，必须重建 ContextManager 的
+        // token 使用量估算。此前分支的 context 初始 token_usage=0，而 messages 和 agent_loop
+        // 已含全部历史，导致 needs_compaction()/token_usage() 严重低估余量，
+        // 长上下文分支可能溢出窗口（与 from_data() 的恢复逻辑保持一致）。
+        let mut context = ContextManager::new(
+            TokenBudget::for_model(context_window),
+            context_window * 3 / 4,
+        );
+        context.rebuild_usage_from_messages(&self.messages);
+
         Ok(Session {
             id: new_id,
             created_at: now,
@@ -586,10 +596,7 @@ impl Session {
             status: SessionStatus::New,
             config: self.config.clone(),
             agent_loop,
-            context: ContextManager::new(
-                TokenBudget::for_model(context_window),
-                context_window * 3 / 4,
-            ),
+            context,
             title: self.title.clone(),
             messages: self.messages.clone(),
             snapshots: Vec::new(),

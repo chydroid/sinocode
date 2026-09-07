@@ -82,6 +82,14 @@ pub struct StreamRuleEngine {
     /// content[0..scan_cursor] 已确认无匹配，下次只需扫描
     /// content[scan_cursor.saturating_sub(OVERLAP)..]。
     scan_cursor: usize,
+    /// 上一次已匹配并消费的内容末尾（字节偏移）
+    ///
+    /// R13-007-001 修复：触发匹配时会把 scan_cursor 设到匹配结束位置，
+    /// 但下一次 check() 会按 SCAN_OVERLAP(2048B) 回绕起点，而流式内容通常远小于该值，
+    /// 导致已消费的同一匹配片段被反复重新扫描并重复计数：
+    /// 同一个出现会耗尽 max_triggers，后续真正新出现的匹配反而被静默跳过。
+    /// 这里以下界形式封住回绕起点，确保回绕窗口不会越过最近一次已消费的匹配末尾。
+    last_match_end: usize,
     /// 规则信息缓存（避免每次 check() 重建 HashMap）
     rule_info_cache: Option<std::collections::HashMap<String, (usize, String)>>,
 }
@@ -106,6 +114,7 @@ impl StreamRuleEngine {
             trigger_counts: std::collections::HashMap::new(),
             compiled: None,
             scan_cursor: 0,
+            last_match_end: 0,
             rule_info_cache: None,
         };
         engine.compile_patterns();
@@ -153,6 +162,7 @@ impl StreamRuleEngine {
         self.compiled = None;
         self.rule_info_cache = None;
         self.scan_cursor = 0;
+        self.last_match_end = 0;
     }
 
     /// 当前规则数量
@@ -186,7 +196,12 @@ impl StreamRuleEngine {
 
         let content_len = accumulated_content.len();
         // 计算本次扫描的起始位置（带重叠窗口，防止跨边界匹配被遗漏）
-        let scan_start = self.scan_cursor.saturating_sub(SCAN_OVERLAP);
+        // R13-007-001 修复：以 last_match_end 为下界封住回绕窗口，
+        // 否则已消费匹配会被回绕的 OVERLAP 窗口重新纳入扫描区而重复计数。
+        let scan_start = self
+            .scan_cursor
+            .saturating_sub(SCAN_OVERLAP)
+            .max(self.last_match_end);
         // 注意：scan_start 可能落在 UTF-8 字符中间，需对齐到字符边界
         let scan_start = self.align_to_char_boundary(accumulated_content, scan_start);
         let scan_region = &accumulated_content[scan_start..];
@@ -229,6 +244,8 @@ impl StreamRuleEngine {
 
                 // 触发后，将游标移动到匹配结束位置，以便后续继续检测重复触发
                 self.scan_cursor = abs_end;
+                // R13-007-001 修复：记录本次已消费的匹配末尾，作为下一次回绕的下界
+                self.last_match_end = abs_end;
                 return Some(result);
             }
         }
@@ -258,6 +275,7 @@ impl StreamRuleEngine {
         self.trigger_counts.clear();
         // 新一轮推理开始，内容会重新累积，重置扫描游标
         self.scan_cursor = 0;
+        self.last_match_end = 0;
     }
 
     /// 获取指定规则的触发次数
@@ -365,16 +383,21 @@ mod tests {
         }];
         let mut engine = StreamRuleEngine::from_rules(rules);
 
+        // 用逐步追加的方式模拟真实流式（R13-007-001 修复后，
+        // 每次 check 只扫描新增/未消费区间，独立字符串否则无法复现触发）
+        let mut content = "BAD content 1".to_string();
         // 第一次触发
-        assert!(engine.check("BAD content 1").is_some());
+        assert!(engine.check(&content).is_some());
         assert_eq!(engine.trigger_count("limit-test"), 1);
 
-        // 第二次触发
-        assert!(engine.check("BAD content 2").is_some());
+        // 追加产生第二个独立出现 → 第二次触发
+        content.push_str(" BAD content 2");
+        assert!(engine.check(&content).is_some());
         assert_eq!(engine.trigger_count("limit-test"), 2);
 
-        // 第三次应被跳过（达到 max_triggers）
-        assert!(engine.check("BAD content 3").is_none());
+        // 追加产生第三个出现时应被跳过（已达到 max_triggers=2）
+        content.push_str(" BAD content 3");
+        assert!(engine.check(&content).is_none());
         assert_eq!(engine.trigger_count("limit-test"), 2);
     }
 
@@ -496,9 +519,13 @@ mod tests {
         }];
         let mut engine = StreamRuleEngine::from_rules(rules);
 
-        assert!(engine.check("password = 'my_secret'").is_some());
-        assert!(engine.check("API_KEY = \"abc123\"").is_some());
-        assert!(engine.check("const x = 1").is_none());
+        // 逐步追加模拟真实流式（R13-007-001 修复后每次 check 只扫未消费区间）
+        let mut content = "password = 'my_secret'".to_string();
+        assert!(engine.check(&content).is_some());
+        content.push_str(" API_KEY = \"abc123\"");
+        assert!(engine.check(&content).is_some());
+        content.push_str(" const x = 1");
+        assert!(engine.check(&content).is_none());
     }
 
     #[test]

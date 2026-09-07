@@ -19,6 +19,15 @@ use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// R13-CKPT-002 修复：二进制文件快照的前缀标记。
+///
+/// 非 UTF-8（二进制）文件不能直接作为字符串保存，否则会被误当作
+/// content=None（视为"检查点后新建"）而在 rewind 时被错误删除。
+/// snapshot_file 将二进制内容十六进制编码并加此前缀，restore_file
+/// 按前缀解码还原。前缀特意不含十六进制数字前的纯字符组合，避免与
+/// 正常文本内容首行误匹配。
+const BINARY_CONTENT_PREFIX: &str = "@@cncoder-binary-hex-v1:";
+
 /// R9-F5: 原子写入 JSON 文件（tmp + fsync + rename），防止崩溃导致半截文件
 ///
 /// PERSIST-BUG-001 修复：在 rename 前对 tmp 文件执行 sync_all（fsync），
@@ -455,6 +464,34 @@ impl CheckpointManager {
             match Self::rewind_git_snapshot(&self.project_root, tree_hash, &paths).await {
                 Ok(restored) => {
                     restored_files = restored;
+                    // R13-CKPT-001 修复：git 成功路径原来不处理 content.is_none() 的快照
+                    // （检查点后新建的文件），导致 git checkout 恢复后这些文件仍残留在工作区，
+                    // 回滚不完整。与 git 失败回退分支对称地补齐删除逻辑。
+                    for snapshot in &checkpoint.file_snapshots {
+                        if snapshot.content.is_none() {
+                            let full_path = match Self::validate_path_within_root(
+                                &snapshot.path,
+                                &self.project_root,
+                            ) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    warn!("文件路径验证失败 {}: {}", snapshot.path, e);
+                                    continue;
+                                }
+                            };
+                            if tokio::fs::try_exists(&full_path).await.unwrap_or(false) {
+                                match tokio::fs::remove_file(&full_path).await {
+                                    Ok(()) => {
+                                        deleted_files.push(snapshot.path.clone());
+                                        info!("删除检查点后新建的文件: {}", snapshot.path);
+                                    }
+                                    Err(e) => {
+                                        warn!("删除文件失败 {}: {}", snapshot.path, e);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     warn!("git 快照恢复失败，回退到文件快照: {}", e);
@@ -1167,9 +1204,19 @@ impl CheckpointManager {
             });
         }
 
-        let content = tokio::fs::read_to_string(path).await.map_err(|e| {
+        let raw = tokio::fs::read(path).await.map_err(|e| {
             CoreError::Internal(format!("读取文件快照失败 {:?}: {}", path, e))
         })?;
+        let content = match String::from_utf8(raw.clone()) {
+            Ok(text) => text,
+            Err(_) => {
+                // R13-CKPT-002 修复：非 UTF-8（二进制）文件若被当作 content=None 记录，
+                // rewind 时会把仍存在的该文件误判为"检查点后新建"而删除——数据丢失。
+                // 改为十六进制保存并加前缀标记，restore_file 按标记解码还原。
+                let hex_text: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
+                format!("{}{}", BINARY_CONTENT_PREFIX, hex_text)
+            }
+        };
         let hash = Self::compute_file_hash(path).await?;
 
         Ok(FileSnapshot {
@@ -1177,6 +1224,21 @@ impl CheckpointManager {
             content: Some(content),
             hash: Some(hash),
         })
+    }
+
+    /// 将十六进制快照内容还原为字节
+    fn decode_hex_snapshot(hex: &str) -> CoreResult<Vec<u8>> {
+        let hex = hex.trim();
+        if hex.len() % 2 != 0 {
+            return Err(CoreError::Internal("十六进制快照长度非法".to_string()));
+        }
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        for i in (0..hex.len()).step_by(2) {
+            let b = u8::from_str_radix(&hex[i..i + 2], 16)
+                .map_err(|_| CoreError::Internal("十六进制快照解码失败".to_string()))?;
+            bytes.push(b);
+        }
+        Ok(bytes)
     }
 
     /// 恢复文件快照
@@ -1193,7 +1255,13 @@ impl CheckpointManager {
                         CoreError::Internal(format!("恢复文件创建目录失败 {:?}: {}", parent, e))
                     })?;
                 }
-                tokio::fs::write(&full_path, content).await.map_err(|e| {
+                // 二进制快照（带标记）解码为字节还原；文本原样写出
+                let bytes = if let Some(hex_part) = content.strip_prefix(BINARY_CONTENT_PREFIX) {
+                    Self::decode_hex_snapshot(hex_part)?
+                } else {
+                    content.as_bytes().to_vec()
+                };
+                tokio::fs::write(&full_path, bytes).await.map_err(|e| {
                     CoreError::Internal(format!("恢复文件写入失败 {:?}: {}", full_path, e))
                 })?;
                 debug!("已恢复文件: {}", snapshot.path);
