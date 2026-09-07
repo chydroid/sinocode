@@ -32,6 +32,54 @@ static TOKEN_CACHE: std::sync::OnceLock<std::sync::Mutex<TokenCache>> =
 
 const TOKEN_CACHE_CAPACITY: usize = 256;
 
+// =============================================================================
+// P1-2：tokPerChar 校准（借鉴 Reasonix tokPerChar 从真实 usage 自适应）
+//
+// 启发式估算与真实 tokenizer 存在系统性偏差（不同模型/语言差异可达 ±50%）。
+// 每次推理后用 API 返回的真实 prompt_tokens 观测值校准全局缩放因子（EMA 平滑，
+// 比例限制在 [0.25, 4.0] 防异常样本污染），后续估算自动逼近真实值，
+// 压缩触发阈值 / verbatim tail 预算的判定随之更准确。
+// =============================================================================
+
+/// 校准因子定点数基数（1_000_000 表示 1.0，避免 AtomicF64 依赖）
+const CALIBRATION_FIXED: u64 = 1_000_000;
+
+/// 全局校准因子（定点数），初始 1.0
+static TOKEN_CALIBRATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(CALIBRATION_FIXED);
+
+/// 获取当前校准因子
+pub fn calibration_factor() -> f64 {
+    TOKEN_CALIBRATION.load(std::sync::atomic::Ordering::Relaxed) as f64
+        / CALIBRATION_FIXED as f64
+}
+
+/// 用真实 usage 校准 token 估算
+///
+/// `estimated`：本地对同一请求消息的估算 token；`actual`：API 返回的 prompt_tokens。
+/// EMA 平滑系数 0.2，比例钳制到 [0.25, 4.0]。
+pub fn observe_actual_tokens(estimated: usize, actual: usize) {
+    use std::sync::atomic::Ordering;
+    if estimated == 0 || actual == 0 {
+        return;
+    }
+    let ratio = (actual as f64 / estimated as f64).clamp(0.25, 4.0);
+    let current = calibration_factor();
+    let next = current * 0.8 + ratio * 0.2;
+    // 钳制整体因子范围，防长期漂移到荒谬值
+    let next = next.clamp(0.25, 4.0);
+    TOKEN_CALIBRATION.store((next * CALIBRATION_FIXED as f64) as u64, Ordering::Relaxed);
+}
+
+/// 重置校准因子（测试用）
+#[cfg(test)]
+pub fn reset_calibration() {
+    TOKEN_CALIBRATION.store(
+        CALIBRATION_FIXED,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// R10-F15: token 缓存（HashMap + VecDeque 维护插入顺序）
 struct TokenCache {
     /// key → token 数
@@ -99,9 +147,19 @@ impl TokenCounter {
             return 0;
         }
 
+        // P1-2: 应用全局校准因子（缓存/计算均存原始估算，出口统一缩放）
+        let apply_calibration = |raw: usize| -> usize {
+            let factor = calibration_factor();
+            if (factor - 1.0).abs() < f64::EPSILON {
+                raw
+            } else {
+                ((raw as f64) * factor).ceil() as usize
+            }
+        };
+
         // B3: 短文本（< 32 字符）不缓存，计算比查表更快
         if text.len() < 32 {
-            return Self::count_tokens_uncached(text);
+            return apply_calibration(Self::count_tokens_uncached(text));
         }
 
         // B3: 查询缓存
@@ -111,7 +169,7 @@ impl TokenCounter {
         });
         if let Ok(cache) = cache.lock() {
             if let Some(count) = cache.get(&key) {
-                return count;
+                return apply_calibration(count);
             }
         }
 
@@ -122,7 +180,7 @@ impl TokenCounter {
             cache.insert(key, count, TOKEN_CACHE_CAPACITY);
         }
 
-        count
+        apply_calibration(count)
     }
 
     /// 不带缓存的 token 计数（内部实现）

@@ -5231,6 +5231,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             let usage_total = last_usage
                 .as_ref()
                 .map(|u| (u.prompt_tokens + u.completion_tokens) as u64);
+            // P1-2：用真实 usage 校准 token 估算（tokPerChar 自适应）
+            // 测试构建下跳过：全局校准因子会被 mock usage 污染，影响其他测试的 token 断言
+            #[cfg(not(test))]
+            if let Some(ref u) = last_usage {
+                let estimated = self.context.estimate_tokens_for(&self.messages);
+                crate::token_counter::observe_actual_tokens(estimated, u.prompt_tokens as usize);
+            }
             self.last_inference_usage = last_usage;
 
             // 借鉴 jcode `OpenAIStreamFailure`：根据错误类型决定是否重试
@@ -8023,6 +8030,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     }
                     info!("Agent Loop 正常结束，共迭代 {} 次", self.state.iteration);
                     // 发送任务完成通知（借鉴 jcode notify_email）
+                    // P0-2：任务轮完成后，后台预生成缓存对齐的轮次摘要备用
+                    // （不阻塞返回；压缩触发时直接拼装「预生成摘要 + verbatim tail」）
+                    self.context.spawn_turn_digest_if_worthwhile(
+                        &self.messages,
+                        self.provider.clone(),
+                        self.model_name().to_string(),
+                    );
                     // 返回前保存 context_snapshot
                     self.save_context_snapshot().await;
                     return Ok((output, std::mem::take(&mut self.messages)));
@@ -9315,6 +9329,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     self.sync_task_steps(&content).await;
                     self.last_inference_content = Some(content);
                     self.last_inference_tool_calls = Some(tool_calls);
+                    // P1-2：用真实 usage 校准 token 估算（tokPerChar 自适应）
+                    // 测试构建下跳过：防止 mock usage 污染全局校准因子
+                    #[cfg(not(test))]
+                    if let Some(ref u) = usage {
+                        let estimated = self.context.estimate_tokens_for(&self.messages);
+                        crate::token_counter::observe_actual_tokens(
+                            estimated,
+                            u.prompt_tokens as usize,
+                        );
+                    }
                     self.last_inference_usage = usage;
                     self.last_finish_reason = finish_reason;
 
@@ -9667,6 +9691,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 // 保存推理结果，供决策步骤使用
                 self.last_inference_content = Some(content);
                 self.last_inference_tool_calls = Some(tool_calls);
+                // P1-2：用真实 usage 校准 token 估算（tokPerChar 自适应）
+                // 测试构建下跳过：防止 mock usage 污染全局校准因子
+                #[cfg(not(test))]
+                if let Some(ref u) = usage {
+                    let estimated = self.context.estimate_tokens_for(&self.messages);
+                    crate::token_counter::observe_actual_tokens(estimated, u.prompt_tokens as usize);
+                }
                 self.last_inference_usage = usage;
                 self.last_finish_reason = finish_reason;
 
@@ -14901,9 +14932,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // compact_with_llm 返回 Ok(true)=真正走 LLM 语义摘要；Ok(false)=内部已降级到规则关键词压缩。
         // 两者都已在内部重建了压缩后的 builder 状态，故统一同步 compacted_messages，
         // 仅日志与 checkpoint（仅 LLM 摘要存在时保存）不同，避免重复压缩。
+        let compact_model = self.model_name().to_string();
         let llm_compact_success = match self
             .context
-            .compact_with_llm(&self.messages, self.provider.as_ref(), directives)
+            .compact_with_llm(
+                &self.messages,
+                self.provider.as_ref(),
+                &compact_model,
+                directives,
+            )
             .await
         {
             Ok(true) => {

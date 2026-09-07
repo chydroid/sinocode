@@ -4,6 +4,32 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.232] - 2026-09-07
+
+### 输入缓存对齐与上下文压缩策略升级（借鉴 DeepSeek-Reasonix）
+
+对上下文压缩与 token 估算子系统进行了缓存命中率导向的重构，压缩调用与主对话共享相同前缀，显著提升 provider 输入缓存命中；引入预生成轮次摘要机制，压缩触发时零 LLM 调用完成拼装。全部 1881 + 58 项测试通过，无警告。
+
+**压缩请求缓存对齐（context.rs）：**
+- 压缩摘要请求改为「系统提示词 + 原样消息前缀重放 + 追加唯一压缩指令」形态，与主对话请求共享前缀，命中输入缓存，边际成本大幅降低。
+- 摘要调用使用会话当前模型而非 default_model，输出预算上限 8192 token（`SUMMARY_OUTPUT_MAX_TOKENS`）。
+- 前缀估算 token 不足时降级为有界序列化形态，防止缓存未命中时的浪费。
+
+**预生成轮次摘要（context.rs / agent.rs）：**
+- 任务轮完成后，若该轮新增消息 ≥ 3000 token（`TURN_DIGEST_MIN_TOKENS`），后台生成缓存对齐的轮次摘要存入 `PreparedDigestStore` 备用（不注入消息流）。
+- 压缩触发时优先拼装「预生成摘要们 + 16% token 预算的 verbatim tail」，无需再发起大摘要调用；含旧 compacted_summary 合并与水位线签名校验（消息列表被重建时自动重置）。
+- 未覆盖中段过大时回退 LLM 摘要，保证压缩质量。
+
+**verbatim tail token 预算制（context.rs）：**
+- 压缩时原样保留的最近对话由固定条数改为窗口容量 16%（`RECENT_TAIL_BUDGET_RATIO`）的 token 预算制，大窗口下保留更多、小窗口下不过度膨胀。
+
+**token 估算校准（token_counter.rs）：**
+- 借鉴 Reasonix tokPerChar 自适应：每次推理后用 API 真实 usage 校准全局估算因子（EMA 平滑 0.2，比例钳制 [0.25, 4.0]），压缩触发阈值与尾部预算判定自动逼近真实值。
+
+**压缩经济性与降级：**
+- 折叠区估算 token < 400（`MIN_FOLD_TOKENS`）时跳过 LLM 摘要调用，避免小对话浪费。
+- 新增单元测试覆盖：请求形态、阈值门控、摘要拼装、水位线校验、经济性判断等场景。
+
 ## [CLI/GUI 1.0.231] - 2026-09-07
 
 ### 内置工具与核心模块全量代码审查 bug 修复
