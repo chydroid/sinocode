@@ -360,12 +360,16 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
   // 流式阶段无法读取 <summary-start>（run 结束才注入），用 likelySummary 提前判定总结流式态
   const streamingSummary = isStreaming && (isSummary || streamingLikelySummary);
 
-  // —— 总结流式态：显示「正在生成任务完成总结」动画，不展示原始文本
+  // —— 总结流式态：实时渲染已生成的 Markdown（格式化），而非动画或原始文本，
+  // 避免任务收尾时总结整段以「原生文本」出现（重开会话才格式化）的体验落差。
   if (streamingSummary) {
     return (
-      <div className="flex items-center gap-2 text-xs text-text-secondary py-1.5 fade-in">
-        <FiLoader className="w-3.5 h-3.5 text-accent animate-spin" />
-        <span>正在生成任务完成总结…</span>
+      <div className="py-1.5 fade-in">
+        <MarkdownRenderer
+          content={stripSummaryMarkers(stripTaskStepMarkers(stripEmptyLinkRefs(content)))}
+          preprocess
+        />
+        <span className="streaming-cursor" />
       </div>
     );
   }
@@ -377,10 +381,15 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
     return (
       <>
         {isStreaming ? (
-          <p className="whitespace-pre-wrap">
-            {stripSummaryMarkers(stripTaskStepMarkers(stripEmptyLinkRefs(content)))}
+          // 流式内容实时用 Markdown 渲染（而非 whitespace-pre-wrap 原生文本），
+          // 保证即使总结的 likelySummary 判定未命中，收尾总结也以格式化呈现。
+          <div className="fade-in">
+            <MarkdownRenderer
+              content={stripSummaryMarkers(stripTaskStepMarkers(stripEmptyLinkRefs(content)))}
+              preprocess
+            />
             <span className="streaming-cursor" />
-          </p>
+          </div>
         ) : isSummary && summaryParts ? (
           <>
             {summaryParts.leadIn && (

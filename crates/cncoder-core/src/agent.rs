@@ -11069,7 +11069,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         let _ = self
                             .event_tx
                             .send(AgentStreamEvent::Warning(format!(
-                                "[自动续写] 模型仅返回思考内容，注入续写提示（第 {}/{} 次）",
+                                "模型本轮仅返回了思考内容、未输出正文或执行操作，系统已自动继续推进任务（第 {}/{} 次）。这是正常自动续跑，无需您操作。",
                                 self.state.think_only_retries, THINK_ONLY_LIMIT
                             )))
                             .await;
@@ -11094,7 +11094,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         let _ = self
                             .event_tx
                             .send(AgentStreamEvent::Warning(format!(
-                                "[自动续写] 模型返回空响应，注入重试提示（第 {}/{} 次）",
+                                "模型本轮返回了空响应，系统已自动重试推进（第 {}/{} 次）。正常自动续跑中，无需您操作。",
                                 self.state.invalid_retries, INVALID_LIMIT
                             )))
                             .await;
@@ -11118,7 +11118,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         let _ = self
                             .event_tx
                             .send(AgentStreamEvent::Warning(format!(
-                                "[自动续写] 模型用文字描述操作而非调用工具，注入提示（第 {}/{} 次）",
+                                "模型本轮用文字描述操作而未实际调用工具，系统已自动提示其改用工具执行（第 {}/{} 次）。正常自动续跑中，无需您操作。",
                                 self.state.text_tool_call_retries, TEXT_TOOL_CALL_LIMIT
                             )))
                             .await;

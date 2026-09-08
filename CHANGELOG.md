@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.239] - 2026-09-08
+
+### 修改：收尾任务总结不再显示原始文本 + 自动续写提示文案自明化
+
+- **收尾总结实时格式化**（前端 ChatPanel）：此前任务最后的总结在流式期间走 `whitespace-pre-wrap` 原生文本显示（整段以 `###`、`| 编号 |` 等原始 Markdown 呈现），关闭重开才格式化。现改为流式期间即用 `MarkdownRenderer` 实时渲染，即使 `likelySummary` 判定未命中也有兜底，保证总结始终以格式化效果呈现。
+- **自动续写提示文案优化**（后端 agent.rs）：`ThinkOnly`/空响应/文本描述三类自动续写 Warning 文案由晦涩的 `[自动续写] …注入续航提示` 改为自明描述，明确「是系统正常自动续跑、无需用户操作、与上下文压缩无关」，消除把黄色提示误认为压缩后状态的困惑。
+
+关联修改：`gui/src/components/ChatPanel.tsx`、`crates/cncoder-core/src/agent.rs`。
+
 ## [CLI/GUI 1.0.238] - 2026-09-08
 
 ### 修改：代码格式化工具改名 format → format_code
