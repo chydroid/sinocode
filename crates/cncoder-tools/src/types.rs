@@ -1133,6 +1133,18 @@ pub struct ToolContext {
     /// 使用 `UnboundedSender` 避免工具执行阻塞在 channel 满时。
     #[serde(skip)]
     pub stdin_request_tx: Option<tokio::sync::mpsc::UnboundedSender<StdinInputRequest>>,
+
+    /// 文件内容指纹注册表（规范化路径 -> 内容哈希）
+    ///
+    /// 用于检测文件内容是否过期：
+    /// - `read_file` 读取成功后记录最新内容指纹；
+    /// - 各写工具（write_file/edit_file/multi_edit/multi_file_edit 等）写入成功后更新指纹；
+    /// - `multi_edit` 执行前比对当前内容与注册表指纹，不一致说明模型基于的旧内容已过期，
+    ///   工具将自动基于最新内容重读编辑并提示模型，避免 old_text 匹配失败反复重试。
+    ///
+    /// 采用 `Arc<Mutex<HashMap>>` 使所有持有 ToolContext 克隆的执行器共享同一份状态。
+    #[serde(skip)]
+    pub file_fingerprints: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl Default for ToolContext {
@@ -1165,6 +1177,7 @@ impl Default for ToolContext {
             current_tool_name: Arc::new(RwLock::new(None)),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,
+            file_fingerprints: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }

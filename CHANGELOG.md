@@ -4,6 +4,21 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.236] - 2026-09-08
+
+### 功能：multi_edit 前检测文件内容是否过期，过期自动重读后再编辑
+
+模型基于旧内容调用 multi_edit 时，old_text 经常因文件已被其他工具/外部修改而匹配失败，需要反复重试。本次为写工具引入**文件内容指纹注册表**（`ToolContext.file_fingerprints`：规范化路径 → 内容哈希，全执行器共享）：
+
+- `read_file` 读取成功后记录完整内容指纹（基于解码后文本）；
+- 各写工具（write_file / edit_file / insert_at_line / replace_lines / multi_edit / multi_file_edit / syntax_aware_edit）写入成功后同步更新指纹；
+- `multi_edit` 执行前比对当前内容与注册表指纹：
+  - 无记录（从未 read_file）→ 不视为过期，直接编辑；
+  - 指纹一致 → 内容未过期，正常编辑；
+  - 不一致 → **已过期**：工具已读到最新内容，自动基于最新内容重读编辑（无需模型手动重读），编辑成功时结果附 `[过期提示]`；若 old_text 在新内容中找不到，错误信息明确指引「先 read_file 重读最新内容后再编辑」。
+
+关联修改：`crates/cncoder-tools/src/types.rs`（ToolContext 新增字段）、`crates/cncoder-tools/src/executor.rs`（指纹辅助函数 + read/write/multi_edit 接入）、`crates/cncoder-tools/src/mcp_server.rs`、`crates/cncoder-cli/src/{headless.rs,main.rs,provider_factory.rs}`、`crates/cncoder-server/src/main.rs`、`gui/src-tauri/src/lib.rs`（ToolContext 构造点补齐字段）、`crates/cncoder-tools/src/{hashline.rs,patch.rs}`（测试构造点）。新增 5 个单测覆盖过期自动重读、过期未找到提示、未过期无提示、无记录直接编辑、写后指纹更新不误报。
+
 ## [CLI/GUI 1.0.235] - 2026-09-08
 
 ### 修复：超长任务输出被 max_tokens 截断后被误判为「已完成」，产生残缺 Done

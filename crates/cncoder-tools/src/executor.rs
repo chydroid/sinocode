@@ -4723,6 +4723,10 @@ async fn execute_read_file(
         result_content
     };
 
+    // 读取成功：记录完整内容指纹，供 multi_edit 等写工具检测文件内容是否过期
+    // （指纹基于解码后的完整内容，与 read_file_for_edit 返回的内容口径一致）
+    record_file_fingerprint(context, &full_path, &full_content);
+
     Ok(ToolExecutionResult::success("read_file", result_content))
 }
 
@@ -4942,6 +4946,9 @@ async fn execute_write_file(
         }
     })?;
 
+    // 写入成功：更新文件内容指纹，避免后续 multi_edit 误报过期
+    record_file_fingerprint(context, &full_path, content);
+
     // CodeGraph 主动索引：工具刚写入文件，立即让图谱感知最新结构
     spawn_codegraph_index_for_files(
         Path::new(&context.working_dir),
@@ -5038,11 +5045,11 @@ async fn execute_edit_file(
     if match_count == 1 {
         // 精确匹配唯一，直接替换
         new_content = content.replacen(old_str, new_str, 1);
-        write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom)?;
+        write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom, context)?;
     } else if match_count > 1 && replace_all {
         // 多处匹配且要求全部替换（借鉴 jcode edit：replace_all 时直接全部替换）
         new_content = content.replace(old_str, new_str);
-        write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom)?;
+        write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom, context)?;
     } else if match_count > 1 {
         // 多处精确匹配，尝试用 start_line 缩小范围
         if let Some(start) = start_line {
@@ -5094,7 +5101,7 @@ async fn execute_edit_file(
                     });
                 }
                 new_content.replace_range(start..end, new_str);
-                write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom)?;
+                write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom, context)?;
             } else {
                 let matches_info = collect_match_contexts(&content, old_str, 2);
                 return Err(ToolError::ExecutionFailed {
@@ -5161,7 +5168,7 @@ async fn execute_edit_file(
                 });
             }
             new_content.replace_range(start..end, new_str);
-            write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom)?;
+            write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom, context)?;
         } else if fuzzy_count > 1 {
             return Err(ToolError::ExecutionFailed {
                 tool: "edit_file".to_string(),
@@ -5356,18 +5363,68 @@ async fn read_file_for_edit(
 }
 
 /// 原子写入编辑后的文件内容（保留原文件编码与 BOM）
+///
+/// 写入成功后同步更新文件内容指纹注册表，使后续 multi_edit 的过期校验
+/// 基于最新内容比对，避免误报过期。
 fn write_edit_file_with_encoding(
     tool: &str,
     full_path: &Path,
     new_content: &str,
     encoding: crate::FileEncoding,
     has_bom: bool,
+    context: &ToolContext,
 ) -> ToolResult<()> {
     let bytes = crate::encode_with_encoding(new_content, encoding, has_bom);
     crate::atomic_write_file_sync(full_path, &bytes).map_err(|e| ToolError::ExecutionFailed {
         tool: tool.to_string(),
         message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
-    })
+    })?;
+    // 写入成功：以最新写入内容更新指纹（读到的编码可能被解码为 \r\n 归一化，
+    // 指纹始终基于解码后文本，与 read_file / read_file_for_edit 的记录口径一致）
+    record_file_fingerprint(context, full_path, new_content);
+    Ok(())
+}
+
+/// 计算文件内容指纹（默认 SipHash-1-3，仅需会话内一致性，无需密码学强度）
+fn content_fingerprint(content: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    content.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 生成注册表键：Windows 路径大小写不敏感统一小写，分隔符统一为正斜杠
+fn fingerprint_key(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let normalized = if cfg!(windows) {
+        s.replace('\\', "/").to_lowercase()
+    } else {
+        s.replace('\\', "/")
+    };
+    normalized
+}
+
+/// 记录文件内容指纹（读/写工具在成功路径上调用）
+fn record_file_fingerprint(context: &ToolContext, path: &Path, content: &str) {
+    if let Ok(mut guard) = context.file_fingerprints.lock() {
+        guard.insert(fingerprint_key(path), content_fingerprint(content));
+    }
+}
+
+/// 检查文件内容是否过期：
+/// - 注册表无记录（从未 read_file）→ 不视为过期（首次编辑直接执行）；
+/// - 注册表记录与当前内容指纹一致 → 未过期；
+/// - 不一致 → 过期（模型基于的内容已不是最新）。
+fn is_file_content_stale(context: &ToolContext, path: &Path, current_content: &str) -> bool {
+    let key = fingerprint_key(path);
+    let Ok(guard) = context.file_fingerprints.lock() else {
+        return false;
+    };
+    match guard.get(&key) {
+        Some(&prev) => prev != content_fingerprint(current_content),
+        None => false,
+    }
 }
 
 /// 执行 insert_at_line：在指定行号前插入内容
@@ -5449,7 +5506,7 @@ async fn execute_insert_at_line(
     }
 
     // M2 修复：原子写入（原 tokio::fs::write 崩溃时会把原文件截断为半截内容）
-    write_edit_file_with_encoding("insert_at_line", &full_path, &new_content, file_encoding, has_bom)?;
+    write_edit_file_with_encoding("insert_at_line", &full_path, &new_content, file_encoding, has_bom, context)?;
 
     let summary = format!(
         "文件: {}\n操作: 在第 {} 行前插入\n插入行数: {}\n当前总行数: {}",
@@ -5573,7 +5630,7 @@ async fn execute_replace_lines(
     }
 
     // M2 修复：原子写入（原 tokio::fs::write 崩溃时会把原文件截断为半截内容）
-    write_edit_file_with_encoding("replace_lines", &full_path, &new_content, file_encoding, has_bom)?;
+    write_edit_file_with_encoding("replace_lines", &full_path, &new_content, file_encoding, has_bom, context)?;
 
     let summary = format!(
         "文件: {}\n操作: 替换第 {}-{} 行\n替换行数: {} → {}\n当前总行数: {}",
@@ -5668,6 +5725,19 @@ async fn execute_multi_edit(
                 message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
             });
         }
+    };
+
+    // ── 文件内容过期检测 ──
+    // 比对当前内容与注册表中上次 read_file/write 记录的指纹：不一致说明模型基于的
+    // 是旧内容（文件已被其他工具或外部修改）。此时 read_file_for_edit 已读到最新内容，
+    // 工具自动基于最新内容重读编辑（无需模型手动重读）；同时标记过期，用于：
+    // - 编辑成功时在结果中提示，让模型意识到旧内容已失效；
+    // - old_text 匹配失败时明确指引"先 read_file 重读最新内容"。
+    let file_was_stale = is_file_content_stale(context, &full_path, &original_content);
+    let stale_hint = if file_was_stale {
+        "检测到文件内容自上次读取后已过期（可能被其他工具或外部修改），本次已自动重读最新内容后执行编辑"
+    } else {
+        ""
     };
 
     // ── 阶段一：在原始内容中定位所有编辑的目标位置 ──
@@ -5781,8 +5851,9 @@ async fn execute_multi_edit(
                         tool: "multi_edit".to_string(),
                         message: format!(
                             "edits[{}]: 文件中未找到 'old_text'（原子性失败，文件未修改）。\
-                             请先 read_file 获取最新内容后重试；或提供更长的 old_text 包含前后文",
-                            idx
+                             请先 read_file 获取最新内容后重试；或提供更长的 old_text 包含前后文{}",
+                            idx,
+                            if file_was_stale { format!("\n[过期提示] {}。old_text 可能基于旧内容，请先 read_file 重新读取最新内容后再编辑", stale_hint) } else { String::new() }
                         ),
                     });
                 }
@@ -5868,14 +5939,19 @@ async fn execute_multi_edit(
     }
 
     // ── 阶段三：写入文件 ──（H2：按原编码写回）
-    write_edit_file_with_encoding("multi_edit", &full_path, &content, file_encoding, has_bom)?;
+    write_edit_file_with_encoding("multi_edit", &full_path, &content, file_encoding, has_bom, context)?;
 
     let summary = format!(
-        "文件: {}\n操作: 成功应用 {} / {} 处编辑\n{}",
+        "文件: {}\n操作: 成功应用 {} / {} 处编辑\n{}{}",
         full_path.display(),
         applied_count,
         edits.len(),
-        details.join("\n")
+        details.join("\n"),
+        if file_was_stale {
+            format!("\n[过期提示] {}", stale_hint)
+        } else {
+            String::new()
+        }
     );
     Ok(ToolExecutionResult::success("multi_edit", summary))
 }
@@ -6134,6 +6210,8 @@ async fn execute_multi_file_edit(
                 tracing::warn!("multi_file_edit 审计记录失败 (tx={}): {}", id, e);
             }
         }
+        // 写入成功：更新文件内容指纹，避免后续 multi_edit 误报过期
+        record_file_fingerprint(context, full_path, new_content);
         let _ = i; // 占位避免 unused 警告
     }
 
@@ -6344,6 +6422,7 @@ async fn execute_syntax_aware_edit(
         &new_content,
         file_encoding,
         has_bom,
+        context,
     )?;
 
     // CodeGraph 主动索引
@@ -15620,6 +15699,7 @@ mod tests {
             current_tool_name: Default::default(),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,
+            file_fingerprints: Default::default(),
         }
     }
 
@@ -18377,6 +18457,153 @@ mod tests {
         assert!(result.is_err(), "空 edits 应返回错误");
         let err = result.unwrap_err().to_string();
         assert!(err.contains("空"), "错误信息应提示空数组: {}", err);
+    }
+
+    #[tokio::test]
+    async fn test_multi_edit_stale_auto_reread() {
+        // 文件内容过期检测：read_file 记录指纹后外部修改文件，
+        // multi_edit 应检测到过期并自动基于最新内容重读编辑，结果给出过期提示
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("stale.txt");
+        std::fs::write(&file_path, "hello world\nsecond line").unwrap();
+
+        let context = test_context(temp_dir.path());
+        // 1) read_file 记录指纹
+        let read_args = serde_json::json!({"file_path": "stale.txt"});
+        let read_res = execute_read_file(&read_args, &context).await;
+        assert!(read_res.is_ok(), "read_file 应成功: {:?}", read_res);
+
+        // 2) 模拟外部修改：文件内容已与上次读取不一致（过期）
+        std::fs::write(&file_path, "hello world\nchanged line").unwrap();
+
+        // 3) multi_edit 基于旧内容中不存在的文本编辑，应检测过期并自动重读后成功
+        let args = serde_json::json!({
+            "file": "stale.txt",
+            "edits": [
+                {"old_text": "changed line", "new_text": "EDITED"}
+            ]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_ok(), "过期时应自动重读并编辑成功: {:?}", result);
+        let summary = result.unwrap().content.unwrap_or_default();
+        assert!(
+            summary.contains("过期") && summary.contains("自动重读"),
+            "成功结果应包含过期/自动重读提示: {}",
+            summary
+        );
+        // 编辑基于最新内容生效
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "hello world\nEDITED"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_multi_edit_stale_not_found_hint() {
+        // 过期且 old_text 在新内容中不存在：错误信息应包含过期提示，指引先重读
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("stale2.txt");
+        std::fs::write(&file_path, "old content A").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let read_args = serde_json::json!({"file_path": "stale2.txt"});
+        let _ = execute_read_file(&read_args, &context).await;
+
+        // 外部修改
+        std::fs::write(&file_path, "new content B").unwrap();
+
+        // old_text 基于旧内容，新内容中不存在
+        let args = serde_json::json!({
+            "file": "stale2.txt",
+            "edits": [{"old_text": "old content A", "new_text": "X"}]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_err(), "old_text 找不到应失败");
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("过期") && err.contains("read_file"),
+            "错误信息应包含过期提示与重读指引: {}",
+            err
+        );
+        // 原子性：文件未被修改
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "new content B");
+    }
+
+    #[tokio::test]
+    async fn test_multi_edit_fresh_no_stale_hint() {
+        // 内容未过期（read_file 后未修改）：编辑成功且结果不出现过期提示
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("fresh.txt");
+        std::fs::write(&file_path, "hello world").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let read_args = serde_json::json!({"file_path": "fresh.txt"});
+        let _ = execute_read_file(&read_args, &context).await;
+
+        let args = serde_json::json!({
+            "file": "fresh.txt",
+            "edits": [{"old_text": "hello", "new_text": "HELLO"}]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_ok(), "未过期应直接成功: {:?}", result);
+        let summary = result.unwrap().content.unwrap_or_default();
+        assert!(
+            !summary.contains("过期"),
+            "未过期时不应出现过期提示: {}",
+            summary
+        );
+    }
+
+    #[tokio::test]
+    async fn test_multi_edit_no_prior_read() {
+        // 从未 read_file（注册表无记录）：不视为过期，直接编辑
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("noprior.txt");
+        std::fs::write(&file_path, "hello world").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file": "noprior.txt",
+            "edits": [{"old_text": "hello", "new_text": "HELLO"}]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_ok(), "无记录应直接编辑: {:?}", result);
+        let summary = result.unwrap().content.unwrap_or_default();
+        assert!(!summary.contains("过期"), "无记录不应提示过期: {}", summary);
+    }
+
+    #[tokio::test]
+    async fn test_multi_edit_write_updates_fingerprint() {
+        // multi_edit 写成功后更新指纹：随后 read_file 再比对不误报过期
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("upd.txt");
+        std::fs::write(&file_path, "hello world").unwrap();
+
+        let context = test_context(temp_dir.path());
+        // 首次 read 记录指纹
+        let read_args = serde_json::json!({"file_path": "upd.txt"});
+        let _ = execute_read_file(&read_args, &context).await;
+
+        // 编辑成功
+        let args = serde_json::json!({
+            "file": "upd.txt",
+            "edits": [{"old_text": "hello", "new_text": "HELLO"}]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_ok(), "编辑应成功: {:?}", result);
+
+        // 第二次 read 记录最新指纹（内容已变为 HELLO world，与磁盘一致）
+        let _ = execute_read_file(&read_args, &context).await;
+
+        // 再编辑不应误报过期
+        let args2 = serde_json::json!({
+            "file": "upd.txt",
+            "edits": [{"old_text": "world", "new_text": "WORLD"}]
+        });
+        let result2 = execute_multi_edit(&args2, &context).await;
+        assert!(result2.is_ok(), "再次编辑不应误报过期: {:?}", result2);
+        let summary2 = result2.unwrap().content.unwrap_or_default();
+        assert!(!summary2.contains("过期"), "不应出现过期提示: {}", summary2);
     }
 
     // ── multi_file_edit 工具测试 ──

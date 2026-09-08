@@ -7,40 +7,32 @@ gui/node_modules/
 gui/dist/
 gui/.vite/
 gui/test-results/
-
 # Tauri
 gui/src-tauri/target/
-
 # IDE
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
-
 # OS
 .DS_Store
 Thumbs.db
 desktop.ini
-
 # Environment
 .env
 .env.*
 !.env.example
-
 # CnCoder runtime
 .cncoder/
 .claude/
-
 # Logs
 *.log
-
 # Install temp files
 rs_*.txt
 rustc_ver*.txt
 rustup_*.txt
 test_*.txt
-
 # Build logs and temp files
 cargo_build_log.txt
 clippy_output.txt
@@ -49,21 +41,16 @@ plan_doc_text.txt
 tauri_build_log*.txt
 tauri_verbose_log.txt
 tauri_final_build.txt
-
 # Release binaries
 release/
 dist/
 dist_cli/
-
 # Crash dumps
 crashdumps/
-
 # Monitor scripts
 monitor_*.ps1
-
 # Dev tools
 tools/
-
 # e2e 临时诊断脚本与截图（排查问题用，不入库）
 gui/e2e/diag-*.cjs
 gui/e2e/diag-*.png
@@ -73,6 +60,4 @@ gui/e2e/real-summary*.png
 gui/e2e/real-summary*.spec.ts
 gui/e2e/summary-render*.png
 gui/e2e/summary-render*.spec.ts
-
-CnCoder_CLI_*.zip
 CnCoder_CLI_*.zip
