@@ -10745,7 +10745,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             return StepClassification::TextToolCall;
         }
 
-        // 6. 正常完成
+        // 6. 输出被 max_tokens 截断（finish_reason=length/max_tokens/...）→ 禁止判为最终。
+        //    截断意味着模型尚未说完/尚未发出工具调用（常因超大上下文耗尽了输出配额，
+        //    只剩一段没写完的诊断/计划文字）。此时复用「ThinkOnly / 需续写」路径注入
+        //    续写提示继续推进，避免把半截的「先重新读取文件确认现状：」当最终回复收尾，
+        //    产生残缺的 Done 输出。
+        if Self::is_truncated_finish_reason(finish_reason) {
+            return StepClassification::ThinkOnly;
+        }
+
+        // 7. 正常完成
         StepClassification::Final
     }
 

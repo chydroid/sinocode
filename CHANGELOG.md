@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.235] - 2026-09-08
+
+### 修复：超长任务输出被 max_tokens 截断后被误判为「已完成」，产生残缺 Done
+
+用户报告排查会话记录：一次长任务（prompt 约 8.9 万 tokens）在 normal_reader 项目执行多轮修复后，`completion_tokens` 恰好打满 16384（输出上限）且 `has_tool_calls=false`，模型只留下一句没写完的诊断（"…先重新读取文件确认现状："），会话却以 `status=Completed` 收尾，交付了一段残缺的最终回复。
+
+**根因（agent.rs `classify_assistant_step`）**：当输出被 `finish_reason=length/max_tokens` 截断、又没有工具调用时，原分类会经过「6. 正常完成」落到 `StepClassification::Final`，把半截内容当作最终回复 → run() 走 FinalResponse 收尾完成。`is_truncated_finish_reason` 此前只在「过滤损坏工具调用」处使用，未用于阻止"截断却被判完成"。
+
+**修复**：在分类逻辑第 6 步前新增守卫——`is_truncated_finish_reason(finish_reason)` 即返回 `StepClassification::ThinkOnly`，复用已有的「注入续写提示继续推进」路径（有界重试）。截断即未完成，模型获得新一轮输出预算继续产出，不再产生残缺的 Done。
+
 ## [CLI/GUI 1.0.234] - 2026-09-08
 
 ### 修复：有正常输出的长任务被固定 1800s 墙钟误杀
