@@ -61,3 +61,4 @@ gui/e2e/real-summary*.spec.ts
 gui/e2e/summary-render*.png
 gui/e2e/summary-render*.spec.ts
 CnCoder_CLI_*.zip
+CnCoder_CLI_*.zip

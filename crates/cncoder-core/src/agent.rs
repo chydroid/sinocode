@@ -8238,7 +8238,43 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     // run 级无正文墙钟中扣除，避免合法长任务（打包/编译/安装）被误杀停；
                     // 同时保留对"纯思考/空转/病态工具循环"的兜底检测（见墙钟检查处）。
                     let exec_start = std::time::Instant::now();
-                    if let Err(e) = self.step_execute().await {
+
+                    // ── 工具执行阶段兜底（修复"run_command 卡死后一直转圈、停止无响应"）──
+                    // 此前 step_execute() 是无外层超时、也不与取消令牌竞态的裸 `.await`：
+                    // 一旦某个工具内部的 await 永不返回（未自护的 MCP/task/hook、或守护进程
+                    // 持续占用管道的旧场景），run 级超时检查全停留在每轮状态机顶部无法执行，
+                    // → Agent 无限"转圈"、输入/输出 Token 均为 0；用户点"停止"也因取消只
+                    // 写入工具内部 select 而无反应，只能手工强制中断。
+                    // 此处给工具阶段外包一层竞态：
+                    //   ① 取消令牌 → "停止"按钮对任何卡死工具立即生效；
+                    //   ② 前台上限 → 工具执行超过上限即强制中止返回，防止无限卡死。
+                    // 被 drop 的 run_command future 会由 ProcessTreeChild::drop 回收整棵进程树；
+                    // 已转入后台的命令仍留在 executor 后台表由看护轮询继续管理，不受影响。
+                    const TOOL_PHASE_WALL_SECS: u64 = 1200; // 20 分钟上限，远超任何合法长任务
+                    // step_err/step_aborted 是独立于 self 的局部变量，可在 select 分支内赋值
+                    // （工具 future 持 &mut self，分支内不得触碰 self）。
+                    let mut step_err: Option<crate::error::CoreError> = None;
+                    let mut step_aborted = false;
+                    {
+                        // 内层作用域：让工具 future 在 select 结束后立即被 drop，
+                        // 及时释放其对 self 的独占借用，外层才可安全继续访问 self。
+                        let tool_cancel = self.cancellation_token.clone();
+                        let tool_exec = self.step_execute();
+                        tokio::pin!(tool_exec);
+                        let _ = tokio::select! {
+                            biased;
+                            _ = tool_cancel.cancelled() => { step_aborted = true; }
+                            r = &mut tool_exec => match r {
+                                Ok(()) => {}
+                                Err(e) => step_err = Some(e),
+                            },
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(TOOL_PHASE_WALL_SECS)) => {
+                                step_aborted = true;
+                            }
+                        };
+                    }
+                    // 工具 future 已被消费/丢弃，独占借用释放，可安全访问 self。
+                    if let Some(e) = step_err {
                         let msg = format!("{}", e);
                         error!("Executing 步骤失败: {}", msg);
                         if let Some(sid) = self.session_id.as_deref() {
@@ -8247,6 +8283,27 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         self.state.error_message = Some(msg);
                         self.state.state = AgentState::Error;
                         continue;
+                    }
+                    if step_aborted {
+                        let cancelled = self.cancellation_token.is_cancelled();
+                        if cancelled {
+                            warn!("Executing 阶段收到停止信号，已中止工具执行（不再等待工具自清理）");
+                        } else {
+                            warn!(
+                                "step_execute 未能在 {}s 兜底上限内返回，已强制中止工具执行（原工具 future 被丢弃、进程树由 Drop 回收）",
+                                TOOL_PHASE_WALL_SECS
+                            );
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Error(format!(
+                                    "工具执行超过 {}s 兜底上限，系统已强制终止本次操作并恢复（可能是命令挂起或被守护进程阻塞）。",
+                                    TOOL_PHASE_WALL_SECS
+                                )))
+                                .await;
+                            // 当前仍卡在 Executing 且令牌未取消：交回给模型重新决策下一步，
+                            // 而不是让状态机在未知扇区无限转圈。
+                            self.state.state = AgentState::BuildingPrompt;
+                        }
                     }
                     wall_tool_blocked += exec_start.elapsed();
                     // 产出感知总超时的滚动基准同步重置：有工具执行即视为有产出，
@@ -21401,6 +21458,67 @@ mod tests {
             agent.cancellation_token().is_cancelled(),
             "clone 的 token 触发取消后，原 token 也应处于取消状态（共享内部 Arc）"
         );
+    }
+
+    /// 回归测试（"run_command 卡死后一直转圈/停止无响应"）：当模型发起一个会无限挂起的
+    /// run_command（持续输出——因此不触发"空闲超时转后台"，且远未到 600s 长驻上限）时，
+    /// step_execute 原本是裸 `.await`，取消令牌只在工具内部 select 被监听，停止无效 →
+    /// Agent 输入/输出 Token 恒为 0、无限转圈。修复后 Executing 阶段将 step_execute 与
+    /// 取消令牌竞态，用户一点"停止"应立即返回。本测试在挂起命令执行中触发取消，并断言
+    /// run() 在很短的时间内返回（而不是等到 20 分钟超时）。
+    ///
+    /// 进度命令不依赖具体 shell 特性：Windows(PowerShell)/Unix(sh) 均有等效写法，
+    /// 通过每 200ms 输出一行保持"有产出"，确保挂起期不会被空闲超时转后台。
+    #[tokio::test]
+    async fn test_run_step_execute_aborts_promptly_on_cancel_with_hanging_command() {
+        let hanging_command = if cfg!(target_os = "windows") {
+            // PowerShell 语法
+            "while ($true) { Write-Output x; Start-Sleep -Milliseconds 200 }".to_string()
+        } else {
+            // POSIX sh 语法
+            "while true; do echo x; sleep 0.2; done".to_string()
+        };
+        let provider = MockQueueProvider::new(vec![MockQueueProvider::tool_call_response(
+            "run_command",
+            &serde_json::json!({ "command": hanging_command }).to_string(),
+        )]);
+        let agent = create_test_agent(provider);
+        let cancel = agent.cancellation_token().clone();
+
+        let handle = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let r = agent.run("测试挂起命令的取消".to_string()).await;
+            (r, started.elapsed())
+        });
+
+        // 等待 run_command 真正启动并开始执行（连续挂起），然后触发取消。
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        cancel.cancel();
+
+        let (result, elapsed) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            handle,
+        )
+        .await
+        .expect("取消后 run() 应立即返回，而不是无限挂起")
+        .expect("run 任务不应 panic");
+
+        assert!(
+            elapsed.as_secs() < 20,
+            "取消应在短时间内生效，实际耗时 {}s（修复前会卡到约 20 分钟）",
+            elapsed.as_secs()
+        );
+        // 取消路径：run() 返回 Ok((AgentOutput::Error("推理已被用户取消"), _))
+        match result {
+            Ok((AgentOutput::Error(msg), _)) => {
+                assert!(
+                    msg.contains("取消"),
+                    "取消错误提示应包含取消信息，实际: {}",
+                    msg
+                );
+            }
+            other => panic!("取消后应以 Error 输出返回，实际: {:?}", other),
+        }
     }
 
     /// Bug C3 回归测试：含多字节 UTF-8 字符的签名截断不应 panic

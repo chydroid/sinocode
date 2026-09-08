@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.241] - 2026-09-08
+
+### 修复：run_command 卡死后 Agent 无限转圈、停止按钮无响应
+
+- 背景现象：执行长任务（如打包 APK）时某次 `run_command` 挂起后，Agent 一直转圈无反应，输入/输出 Token 长时间为 0（20 分钟），点"停止"也无效，只能手工中断。
+- 根因（`crates/cncoder-core/src/agent.rs`）：Executing 阶段的 `step_execute()` 是无外层超时、也不与取消令牌竞态的裸 `.await`。run 循环所有超时判定都写在每轮状态机顶部，一旦卡进 `step_execute()` 内部，这些检查永远轮不到执行；而取消令牌只在个别工具内部 `select!` 监听，卡死工具若不监听，点"停止"也无人消费信号 → 无限空转、零 Token。
+- 修复：给 `step_execute()` 外包一层 `tokio::select!` 竞态——① 取消令牌：点"停止"立即中止卡死工具的执行（被丢弃的 run_command future 由 `ProcessTreeChild::drop` 回收整棵进程树，已转后台命令仍由 executor 看护轮询继续管理）；② 前台上限兜底 20 分钟：工具执行超过上限即强制中止返回，把状态交回模型重新决策，杜绝无限卡死。
+- 回归测试：`test_run_step_execute_aborts_promptly_on_cancel_with_hanging_command`——让模型发起持续输出、无限挂起的 run_command，2 秒后触发取消，断言 run() 在短时内返回（修复前会卡约 20 分钟）。
+
+关联修改：`crates/cncoder-core/src/agent.rs`。
+
 ## [CLI/GUI 1.0.240] - 2026-09-08
 
 ### 修复：模型连接正常却显示"未连接"的误报
