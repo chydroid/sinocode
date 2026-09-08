@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.240] - 2026-09-08
+
+### 修复：模型连接正常却显示"未连接"的误报
+
+- 根因（后端 `gui/src-tauri/src/lib.rs` 的 `health_check`）：连接判定要求返回的正文**非空**才算已连接（R21-FIX-003）。但推理类模型在 `max_tokens=10` 的 ping 请求下会优先把预算用于思考、正文常为空，导致"模型能正常连上、状态栏却长期显示红色未连接"。
+- 修复：改为只要 `chat` 请求成功返回且**至少含一个 choice** 即判定为已连接；只有真实的请求失败（`Err`）或无任何候选响应才判未连接。既消除误报，也保留对异常提供商的拦截。
+- 前端已有配套：会话收到 token/thinking 事件即时置绿、切换模型用选中模型重新检查。
+
+关联修改：`gui/src-tauri/src/lib.rs`。
+
 ## [CLI/GUI 1.0.239] - 2026-09-08
 
 ### 修改：收尾任务总结不再显示原始文本 + 自动续写提示文案自明化

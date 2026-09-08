@@ -3074,12 +3074,13 @@ async fn health_check(
             .with_max_tokens(10);
             match provider.chat(request).await {
                 Ok(resp) => {
-                    // R21-FIX-003: 即使请求成功，也检查返回内容是否合理，
-                    // 排除空响应或仅错误信息的情况
-                    let has_valid_content = resp.choices.iter().any(|c| {
-                        !c.message.content.as_text().trim().is_empty()
-                    });
-                    if has_valid_content {
+                    // R21-FIX-003: 判断"连接是否可用"应以是否成功拿到合法的模型响应为准，
+                    // 而不是要求返回的正文非空。推理类模型在 max_tokens 较小（如 ping）
+                    // 时会优先把预算用于思考、正文可能为空；
+                    // 只要 API 正常返回且至少含一个 choice，就说明连接是通的，
+                    // 否则会出现"模型连接正常却显示未连接"的误报。
+                    let has_choice = !resp.choices.is_empty();
+                    if has_choice {
                         Ok(HealthCheckResult {
                             connected: true,
                             error: None,
@@ -3088,12 +3089,12 @@ async fn health_check(
                         })
                     } else {
                         tracing::warn!(
-                            "健康检查返回空内容 (provider={}, model={})",
+                            "健康检查返回了空 choices (provider={}, model={})",
                             provider_name, model
                         );
                         Ok(HealthCheckResult {
                             connected: false,
-                            error: Some("提供商返回了空响应内容".to_string()),
+                            error: Some("提供商未返回任何候选响应".to_string()),
                             provider: Some(provider_name),
                             model: Some(model),
                         })
