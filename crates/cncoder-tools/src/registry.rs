@@ -2071,8 +2071,8 @@ impl ToolRegistry {
 
         self.register(
             Tool::new(
-                "format",
-                "对项目运行代码格式化工具。自动检测项目类型：Rust(cargo fmt)、Python(ruff format)、JS/TS(prettier --write)、Go(gofmt -w)。直接修改文件，谨慎使用。",
+                "format_code",
+                "对项目运行代码格式化工具。自动检测项目类型：Rust(cargo fmt)、Python(ruff format)、JS/TS(prettier --write)、Go(gofmt -w)。直接修改文件，谨慎使用。（此工具仅格式化代码；与磁盘格式化命令无关，命令名取 format_code 以明确区分）",
                 ToolCategory::FileSystem,
                 RiskLevel::Medium,
             )

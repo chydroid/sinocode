@@ -4,6 +4,20 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.238] - 2026-09-08
+
+### 修改：代码格式化工具改名 format → format_code
+
+原「项目代码格式化」工具名 `format` 与磁盘格式化高危命令 `format`（Windows `format` 可格式化硬盘分区）名称相同，存在模型误调用、被安全规则拦截误判等风险。将工具名改为 **`format_code`**，明确区分：
+
+- 工具注册名（registry.rs）：`format` → `format_code`，描述补充说明「仅格式化代码，与磁盘格式化命令无关」；
+- 工具分发（executor.rs）+ `execute_format` 内部成功/失败结果名同步改为 `format_code`；
+- 测试断言同步更新（`registry.contains("format_code")`）。
+
+功能不变：自动检测项目类型运行格式化工具（Rust `cargo fmt` / Python `ruff format` / JS/TS `prettier --write` / Go `gofmt -w`）。全量单测 795 通过。
+
+关联修改：`crates/cncoder-tools/src/registry.rs`、`crates/cncoder-tools/src/executor.rs`。
+
 ## [CLI/GUI 1.0.237] - 2026-09-08
 
 ### 修复：移除编辑冲突角标，消除重复的三角叹号

@@ -3477,7 +3477,7 @@ async fn match_tool_and_execute_inner(
         "version" => execute_version(args, context).await,
         // ── 质量检查工具 ──
         "lint" => execute_lint(args, context).await,
-        "format" => execute_format(args, context).await,
+        "format_code" => execute_format(args, context).await,
         "check_dependencies" => execute_check_dependencies(args, context).await,
         // ── CodeGraph 工具 ──
         "codegraph_init" => crate::codegraph_tools::execute_codegraph_init(args, context).await,
@@ -15448,7 +15448,7 @@ async fn execute_format(_args: &serde_json::Value, context: &ToolContext) -> Too
         "go" => ("gofmt", vec!["-w", "."]),
         _ => {
             return Ok(ToolExecutionResult::failure(
-                "format",
+                "format_code",
                 "无法识别项目类型（未找到 Cargo.toml/package.json/pyproject.toml/go.mod）",
             ))
         }
@@ -15459,7 +15459,7 @@ async fn execute_format(_args: &serde_json::Value, context: &ToolContext) -> Too
         Ok((exit_code, stdout, stderr)) => {
             if exit_code == 0 {
                 Ok(ToolExecutionResult::success(
-                    "format",
+                    "format_code",
                     format!("✓ 格式化完成（项目类型: {}）", project_type),
                 ))
             } else {
@@ -15474,11 +15474,11 @@ async fn execute_format(_args: &serde_json::Value, context: &ToolContext) -> Too
                     truncate_output_smart(&combined, 30000)
                 );
                 // R9-IMPROVE-009 (TOOLS-001): 格式化失败时返回 failure 而非 success
-                Ok(ToolExecutionResult::failure("format", output))
+                Ok(ToolExecutionResult::failure("format_code", output))
             }
         }
         Err(e) => Ok(ToolExecutionResult::failure(
-            "format",
+            "format_code",
             format!("⚠ 格式化工具不可用（项目类型: {}）：{}", project_type, e),
         )),
     }
@@ -19063,7 +19063,7 @@ mod tests {
     fn test_lint_format_check_dependencies_registered() {
         let registry = ToolRegistry::default();
         assert!(registry.contains("lint"), "lint 工具未注册");
-        assert!(registry.contains("format"), "format 工具未注册");
+        assert!(registry.contains("format_code"), "format_code 工具未注册");
         assert!(
             registry.contains("check_dependencies"),
             "check_dependencies 工具未注册"
