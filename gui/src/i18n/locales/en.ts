@@ -117,10 +117,6 @@ const en: TranslationDict = {
   "chat.copy.link": "Message link copied",
   "chat.copy-link.tooltip": "Copy jump link to this message",
 
-  // #5 Edit conflict detection
-  "chat.conflict.single": "⚠ File {file} has been edited {n} times",
-  "chat.conflict.multi": "⚠ {n} files were edited before",
-
   // #10 Index invalidation
   "repoMap.stale": "Project files changed; the symbol index may be stale",
   "repoMap.refresh": "Refresh index",

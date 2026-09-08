@@ -28,7 +28,6 @@ import {
   FiServer,
   FiMinimize2,
   FiLink,
-  FiAlertTriangle,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -1308,18 +1307,16 @@ const MessageItem = memo(
           }
           return fp ? `${item.tool_name}执行未成功（${fp}）` : `${item.tool_name}执行未成功`;
         };
-        // #5 冲突提示文案与 tooltip（提前计算，避免 JSX 内联复杂表达式）
-        const conflictText = conflictFiles.length === 0
-          ? ""
-          : conflictFiles.length === 1
-            ? t("chat.conflict.single", { file: conflictFiles[0].file.split(/[\\/]/).pop() || conflictFiles[0].file, n: conflictFiles[0].priorEditCount })
-            : t("chat.conflict.multi", { n: conflictFiles.length });
+        // #5 冲突悬停说明：不再显示可视化角标（避免与工具图标重复），仅在整行悬停时提示
         const conflictTooltip = conflictFiles
           .map((cf) => `${cf.file}：此前已被编辑 ${cf.priorEditCount} 次，注意修改位置是否重叠（潜在冲突）`)
           .join("\n");
         return (
           <div className="flex flex-col items-start fade-in">
-            <div className={`my-1 border rounded bg-surface-active/50 transition-colors ${hardError ? "border-error/30" : isFileEditing ? "border-accent/20" : "border-border"}`}>
+            <div
+              className={`my-1 border rounded bg-surface-active/50 transition-colors ${hardError ? "border-error/30" : isFileEditing ? "border-accent/20" : "border-border"}`}
+              title={conflictFiles.length > 0 ? conflictTooltip : undefined}
+            >
               <div
                 className="flex items-center gap-2 px-2 py-1.5 cursor-pointer text-xs hover:bg-surface-hover/50 transition-colors rounded-t"
                 aria-expanded={isExpanded}
@@ -1350,15 +1347,6 @@ const MessageItem = memo(
                 {isFileEditing && item.tool_name !== "delete_file" && item.status === "success" && (
                   <span className="text-accent/70 text-[10px]" title="Diff 预览已在编辑器中打开">
                     · Diff 预览
-                  </span>
-                )}
-                {conflictFiles.length > 0 && (
-                  <span
-                    className="text-amber-500 flex items-center gap-0.5 text-[10px]"
-                    title={conflictTooltip}
-                  >
-                    <FiAlertTriangle className="w-3 h-3" />
-                    {conflictText}
                   </span>
                 )}
               </div>

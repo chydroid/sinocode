@@ -115,10 +115,6 @@ const zhCN = {
   "chat.copy.link": "消息链接已复制",
   "chat.copy-link.tooltip": "复制此消息的跳转链接",
 
-  // #5 编辑冲突检测
-  "chat.conflict.single": "⚠ 文件 {file} 已被修改 {n} 次",
-  "chat.conflict.multi": "⚠ {n} 个文件此前已被修改",
-
   // #10 索引失效提示
   "repoMap.stale": "检测到项目文件变更，符号索引可能已过期",
   "repoMap.refresh": "刷新索引",

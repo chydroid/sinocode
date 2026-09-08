@@ -4,6 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.237] - 2026-09-08
+
+### 修复：移除编辑冲突角标，消除重复的三角叹号
+
+此前工具调用出现编辑冲突提示时，同一处会重复显示两个三角叹号：JSX 渲染了 `<FiAlertTriangle />` 图标，同时 i18n 文案又自带 `⚠` 前缀字符。经确认「已被修改 N 次」的具体次数对用户信息量有限，采纳用户意见**彻底去掉这条可视化提示**：
+
+- 移除冲突角标（图标 + "文件 xxx 已被修改 N 次 / 此前已被修改"文案），不再渲染；
+- 保留冲突悬停说明：将 tooltip 挂到工具调用整行（title），悬停仍可看到"此前已被编辑 N 次，注意是否重叠（潜在冲突）"；
+- 清理不再使用的 i18n 键 `chat.conflict.single/multi`（zh-CN / en）及 `FiAlertTriangle` 未使用的引入；
+- 冲突检测数据流（chatTransformers 产生的 warnings → conflictFiles）保持不变，不影响测试。
+
+关联修改：`gui/src/components/ChatPanel.tsx`、`gui/src/i18n/locales/zh-CN.ts`、`gui/src/i18n/locales/en.ts`。前端依次通过 tsc 类型检查与 77 个 chatTransformers 单测。
+
 ## [CLI/GUI 1.0.236] - 2026-09-08
 
 ### 功能：multi_edit 前检测文件内容是否过期，过期自动重读后再编辑
