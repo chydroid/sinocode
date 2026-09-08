@@ -1862,8 +1862,22 @@ async fn send_message(
     // 读取当前消息历史和 Agent 配置
     let config = state.config.read().await;
     let agent_config = config.agent.clone();
-    // 整个 agent.run() 的总超时（与单次推理超时解耦，默认 1800s = 30 分钟）
+    // 整个 agent.run() 的外层兜底总超时（绝对墙钟，仅防灾难性挂死）。
+    // agent_timeout_secs（默认 1800s）语义已改为内部「产出感知」滚动超时：
+    // 持续推进的长任务会自动重置，不再被固定墙钟误停。因此外层兜底需放得更宽，
+    // 以容纳 max_iterations * 单次推理 + 长工具预留，同时保证内部优雅路径先于
+    // 外层触发（外层只在真正的灾难性挂死时才兜底）。
     let agent_timeout_secs = agent_config.agent_timeout_secs;
+    let agent_outer_timeout_secs = {
+        let per_iter_budget = agent_config.inference_timeout_secs.max(60);
+        let iterations = (agent_config.max_iterations.max(1)) as u64;
+        let tool_margin: u64 = 3 * 60 * 60; // 长工具（打包/编译/安装）预留 3h
+        per_iter_budget
+            .saturating_mul(iterations)
+            .saturating_add(tool_margin)
+            .max(agent_timeout_secs)
+            .min(24 * 60 * 60) // 上限 24h
+    };
     let project_root_str = config
         .general
         .project_root
@@ -2302,8 +2316,8 @@ async fn send_message(
         // 注意：agent_timeout_secs 与 inference_timeout_secs 解耦——
         // 后者保护单次 LLM 调用（默认 120s），前者保护整个 agent.run()（默认 1800s）。
         let agent_run = async move {
-            tracing::info!("Agent 任务开始执行，消息长度: {} 字符，超时: {}s", effective_message.len(), agent_timeout_secs);
-            let timeout = tokio::time::Duration::from_secs(agent_timeout_secs);
+            tracing::info!("Agent 任务开始执行，消息长度: {} 字符，静止超时: {}s，外层兜底: {}s", effective_message.len(), agent_timeout_secs, agent_outer_timeout_secs);
+            let timeout = tokio::time::Duration::from_secs(agent_outer_timeout_secs);
             let result = tokio::time::timeout(
                 timeout,
                 AssertUnwindSafe(agent.run(effective_message.clone()))
@@ -2331,9 +2345,9 @@ async fn send_message(
                     )));
                 }
                 Err(_) => {
-                    tracing::error!("Agent 运行超时 ({}s)", agent_timeout_secs);
+                    tracing::error!("Agent 运行异常挂死（外层兜底 {}s 触发）", agent_outer_timeout_secs);
                     let _ = result_tx.send(Err(cncoder_core::error::CoreError::Internal(
-                        format!("Agent 运行超时 ({}秒)，请检查网络连接或模型配置", agent_timeout_secs),
+                        format!("Agent 运行异常挂死（超过外层兜底 {} 秒），任务已终止。若任务确实还在推进，请增加 agent_timeout_secs 配置或拆分任务。", agent_outer_timeout_secs),
                     )));
                 }
             }

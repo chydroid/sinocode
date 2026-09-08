@@ -4,6 +4,23 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.234] - 2026-09-08
+
+### 修复：有正常输出的长任务被固定 1800s 墙钟误杀
+
+用户报告：任务有正常输出时仍被"Agent 运行超时 (1800秒)"终止。经查，根因是 GUI 外层 `tokio::time::timeout(1800s, agent.run())` 的**纯墙钟硬上限**，与模型输出多少无关；它拦截了仍在正常推进（有正文/有工具活动）的长任务，且提示"请检查网络连接或模型配置"具有误导性。
+
+**核心修复：总超时改为「产出感知」滚动超时（agent.rs）：**
+- 新增 `last_activity_instant` 滚动基准：只要近期有正文输出（Inferring 产出正文）或工具有效执行（Executing 完成）即被重置。持续推进的长任务（打包/编译/安装/大量工具调用）不再因固定 1800s 墙钟被误停。
+- 仅当整个窗口内既无正文、也无工具活动（模型/网络真正卡死）才触发 `agent_timeout_secs` 超时。
+- 触发后再先**自动注入一次「继续」**（`MAX_AUTO_CONTINUE_NUDGES=1`）尝试续跑，仍无产出才以**准确文案**停止（"连续 Ns 无有效产出…任务已停止"），不再提示网络/配置。
+
+**外层兜底放宽（lib.rs）：**
+- GUI 外层 `tokio::time::timeout` 由固定 1800s 改为更宽的兜底：`max(agent_timeout_secs, inference_timeout_secs × max_iterations + 3h)`，上限 24h，保证内部优雅路径先触发、外层仅在灾难性挂死时兜底。
+- 外层报错文案改为"Agent 运行异常挂死（超过外层兜底 …秒），任务已终止"，不再误导用户检查网络。
+
+**迭代上限提示校验：** 超出 max_iterations 的提示本就走独立分支（"已达到最大迭代次数…"），文案准确，无需改动。
+
 ## [CLI/GUI 1.0.233] - 2026-09-08
 
 ### 输入缓存深层对齐与工具调用防御（借鉴 DeepSeek-Reasonix）

@@ -1328,9 +1328,12 @@ pub struct AgentLoopConfig {
 
     /// 整个 Agent 运行的总超时时间（秒）
     ///
-    /// 与 `inference_timeout_secs` 解耦：后者保护单次 LLM 调用，
-    /// 本字段保护整个 agent.run()，防止无限循环同时允许复杂多步骤任务完成。
-    /// 默认 1800（30 分钟），可按需调整。
+    /// 与 `inference_timeout_secs` 解耦：后者保护单次 LLM 调用，本字段保护整个
+    /// agent.run() 的「静止窗口」。语义为**产出感知滚动超时**（默认 1800s）：
+    /// 只要近期有正文输出或有工具在有效执行，滚动基准 `last_activity_instant`
+    /// 就会被重置，持续推进的长任务不会因固定墙钟被误停；仅当整个窗口内既无
+    /// 正文、也无工具活动（模型/网络真正卡死）才触发，并先自动注入一次「继续」
+    /// 尝试续跑（最多一次），仍无产出才停止。
     #[serde(default = "default_agent_timeout_secs")]
     pub agent_timeout_secs: u64,
 
@@ -1639,6 +1642,9 @@ fn default_command_idle_timeout_secs() -> u64 {
 fn default_agent_timeout_secs() -> u64 {
     1800
 }
+
+/// 产出感知总超时触发后，自动「继续」续跑的最大次数（防真死时无限空转）。
+const MAX_AUTO_CONTINUE_NUDGES: u32 = 1;
 
 /// 生成工具调用的唯一签名（基于工具名和参数的哈希）
 ///
@@ -7803,6 +7809,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // ── 主循环 ──
         let run_start = std::time::Instant::now();
+        // （R2033）产出感知总超时的滚动基准：只要近期有正文输出或工具有效执行，
+        // 就会被重置，因此持续推进的长任务不会因固定 1800s 墙钟被误杀停。
+        let mut last_activity_instant = std::time::Instant::now();
+        // 自动「继续」续跑次数：达到 agent_timeout 的静默窗口后仍无正文/工具活动，
+        // 最多自动注入一次「继续」给模型机会续跑，避免真死时无限空转。
+        let mut auto_continue_nudges: u32 = 0;
         // run 级"面向用户正文"墙钟：只在下一次真正产出正文 Token 时重置，
         // 迭代边界与工具调用签名变化都【不会】重置。用于兜底"思考+换参数工具
         // 调用"跨流循环——该场景下每个流很短、签名在变，单流 thinking_only
@@ -7856,24 +7868,39 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 ));
             }
 
-            // agent_timeout_secs 总超时检查（保护整个 run 循环）
-            let elapsed_secs = run_start.elapsed().as_secs();
-            if elapsed_secs >= self.config.agent_timeout_secs {
+            // agent_timeout_secs 总超时：改为「产出感知」滚动超时，而非固定墙钟。
+            // 只要近期有正文输出（Inferring 产出正文）或工具有效执行（Executing 完成），
+            // last_activity_instant 都会被重置 → 持续推进的长任务不会因固定 1800s
+            // 墙钟被一刀切（这正是偶发的"有正常输出却被判 Agent 运行超时(1800s)"根因）。
+            // 仅当整个窗口内既无正文、也无工具活动（模型/网络真正卡死）才触发超时。
+            let inactivity_secs = last_activity_instant.elapsed().as_secs();
+            if inactivity_secs >= self.config.agent_timeout_secs {
+                // 自动「继续」续跑：可能是瞬时卡顿/网络抖动，给模型一次机会后再判。
+                if auto_continue_nudges < MAX_AUTO_CONTINUE_NUDGES {
+                    auto_continue_nudges += 1;
+                    warn!(
+                        "[auto-continue] Agent 连续 {}s 无正文输出且无工具活动，自动注入「继续」续跑（第 {}/{} 次）",
+                        inactivity_secs, auto_continue_nudges, MAX_AUTO_CONTINUE_NUDGES
+                    );
+                    self.messages.push(ChatMessage::user("请继续当前任务。"));
+                    last_activity_instant = std::time::Instant::now();
+                    continue;
+                }
                 warn!(
-                    "Agent run 运行时间 {}s 超过总超时 {}s，终止推理循环",
-                    elapsed_secs, self.config.agent_timeout_secs
+                    "Agent 连续 {}s 无正文输出且无工具活动（超过产出感知总超时 {}s），终止推理循环",
+                    inactivity_secs, self.config.agent_timeout_secs
                 );
                 let _ = self
                     .event_tx
                     .send(AgentStreamEvent::Error(format!(
-                        "运行超时（{}s / {}s），推理已停止",
-                        elapsed_secs, self.config.agent_timeout_secs
+                        "Agent 连续 {}s 无有效产出（超过总超时 {}s），任务已停止：模型疑似卡死，请检查模型配置。",
+                        inactivity_secs, self.config.agent_timeout_secs
                     )))
                     .await;
                 return Ok((
                     AgentOutput::Error(format!(
-                        "Agent 运行超时（{}s / {}s），已停止。",
-                        elapsed_secs, self.config.agent_timeout_secs
+                        "Agent 连续 {}s 无有效产出（超过总超时 {}s），任务已停止。",
+                        inactivity_secs, self.config.agent_timeout_secs
                     )),
                     std::mem::take(&mut self.messages),
                 ));
@@ -8089,6 +8116,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         last_wall_content_instant = std::time::Instant::now();
                         // 正文已产出，清空累计的工具阻塞时间（重新起算）
                         wall_tool_blocked = std::time::Duration::ZERO;
+                        // 产出感知总超时的滚动基准同步重置：有正文输出即视为有产出
+                        last_activity_instant = std::time::Instant::now();
                     } else {
                         // 本次推理仅产出思考/工具调用而无正文。
                         // 改进：若模型调用了与上次不同的工具（正在推进任务），视为正常
@@ -8220,6 +8249,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         continue;
                     }
                     wall_tool_blocked += exec_start.elapsed();
+                    // 产出感知总超时的滚动基准同步重置：有工具执行即视为有产出，
+                    // 持续推进的长任务（打包/编译/安装等长工具）不会因固定墙钟被误杀停。
+                    last_activity_instant = std::time::Instant::now();
                     info!("Executing 步骤完成，当前状态={:?}", self.state.state);
                 }
 
