@@ -419,6 +419,29 @@ impl ToolRegistry {
             })),
         )?;
 
+        // B1：本地保留工具结果的恢复读取（对齐 Reasonix `session_tool_result`）
+        // 工具输出因过长被截断时，完整内容仍保存在本地；模型调用本工具
+        // 按 tool_call_id 分页读取，避免重新调用原始工具获取完整输出。
+        self.register(
+            Tool::new(
+                "read_tool_result",
+                "读取本地保留的完整工具结果。当工具返回内容被截断（结果末尾出现[完整结果已暂存于本地，可用 read_tool_result 工具读取]提示）时，用本工具按 tool_call_id 分页读取被省略的完整内容。参数 tool_call_id 必须取自工具结果提示中的 ID。",
+                ToolCategory::FileSystem,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_timeout(15)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "tool_call_id": {"type": "string", "description": "工具结果提示中的 tool_call_id（必需）"},
+                    "page": {"type": "integer", "description": "页号（0-based，默认 0）"},
+                    "page_size": {"type": "integer", "description": "每页字符数（200-20000，默认 4000）"}
+                },
+                "required": ["tool_call_id"]
+            })),
+        )?;
+
         self.register(
             Tool::new(
                 "write_file",

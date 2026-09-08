@@ -15,13 +15,53 @@
 // =============================================================================
 
 use chrono::{DateTime, Utc};
-use cncoder_models::types::ChatMessage;
+use cncoder_models::types::{ChatMessage, ToolDefinition};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use tracing::{debug, info, warn};
 
 /// 前缀哈希历史记录的最大条数
 const MAX_HISTORY: usize = 10;
+
+/// 工具 schema 的确定性指纹（C2，对齐 Reasonix `CaptureShape` 的 ToolsHash）
+///
+/// 工具列表是 provider 前缀缓存的一部分（Reasonix 的 PrefixShape 同时哈希
+/// system、tools 与消息）。消息前缀哈希（`prefix_hashes_for_messages`）不含
+/// 工具 schema —— 若工具列表变化但没人重置 tracker，真实缓存 miss 会被静默
+/// 吞掉。本函数对工具列表按「名称 → 描述 → 参数 JSON」三级排序后序列化哈希，
+/// 字节序列确定（与 `AgentLoop::deduplicate_tools` 排序语义一致），用于在
+/// `record_request` 时检测"工具 schema 意外变化"。
+///
+/// 传 `None` 表示本次请求不携带工具（如纯对话压缩请求），不参与指纹对比。
+pub fn tools_fingerprint(tools: Option<&[ToolDefinition]>) -> Option<u64> {
+    let tools = tools?;
+    if tools.is_empty() {
+        return None;
+    }
+    // 三级排序（name → description → parameters JSON），保证序列化字节确定
+    let mut sorted: Vec<&ToolDefinition> = tools.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.function
+            .name
+            .cmp(&b.function.name)
+            .then_with(|| a.function.description.cmp(&b.function.description))
+            .then_with(|| {
+                let a_params = serde_json::to_string(&a.function.parameters).unwrap_or_default();
+                let b_params = serde_json::to_string(&b.function.parameters).unwrap_or_default();
+                a_params.cmp(&b_params)
+            })
+    });
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for t in sorted {
+        t.function.name.hash(&mut hasher);
+        t.function.description.hash(&mut hasher);
+        if let Ok(params) = serde_json::to_string(&t.function.parameters) {
+            params.hash(&mut hasher);
+        }
+    }
+    Some(hasher.finish())
+}
 
 /// 单条消息的稳定哈希（u64，使用 FxHasher 风格的快速哈希）
 ///
@@ -90,6 +130,8 @@ pub struct CacheViolation {
 pub struct CacheTracker {
     /// 上一次请求的完整前缀哈希序列
     previous_prefix_hashes: Option<Vec<u64>>,
+    /// 上一次请求的工具 schema 指纹（C2；None = 未记录或已重置）
+    previous_tools_fingerprint: Option<u64>,
     /// 历史哈希记录（最近 MAX_HISTORY 条，用于调试）
     hash_history: VecDeque<u64>,
     /// 当前 turn 计数
@@ -101,6 +143,7 @@ impl CacheTracker {
     pub fn new() -> Self {
         Self {
             previous_prefix_hashes: None,
+            previous_tools_fingerprint: None,
             hash_history: VecDeque::with_capacity(MAX_HISTORY),
             turn: 0,
         }
@@ -112,21 +155,32 @@ impl CacheTracker {
     pub fn reset(&mut self) {
         debug!("CacheTracker 已重置（prompt cache 将在下次请求重建）");
         self.previous_prefix_hashes = None;
+        self.previous_tools_fingerprint = None;
         // 保留 hash_history 用于事后调试
     }
 
-    /// 记录一次请求并检测前缀哈希违背
+    /// 记录一次请求并检测前缀哈希违背（无工具场景）
+    pub fn record_request(&mut self, messages: &[ChatMessage]) -> Option<CacheViolation> {
+        self.record_request_with_tools(messages, None)
+    }
+
+    /// 记录一次请求并检测前缀哈希违背（含工具 schema 指纹对比，C2）
     ///
     /// 借鉴 jcode `record_request` + `record_prefix_hashes`：
     /// 1. 计算当前消息列表的前缀哈希序列
     /// 2. 与上次请求的前缀哈希对比
     /// 3. 若前缀在某个位置发生 divergence，返回 CacheViolation
-    /// 4. 更新 previous_prefix_hashes 和 hash_history
+    /// 4. 对比工具 schema 指纹（与消息前缀哈希互补，覆盖"工具列表变化"）
+    /// 5. 更新 previous_prefix_hashes 和 hash_history
     ///
     /// 返回值：
     /// - `Some(CacheViolation)`：检测到前缀哈希违背
     /// - `None`：前缀稳定（或首次请求）
-    pub fn record_request(&mut self, messages: &[ChatMessage]) -> Option<CacheViolation> {
+    pub fn record_request_with_tools(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: Option<&[ToolDefinition]>,
+    ) -> Option<CacheViolation> {
         self.turn += 1;
         let current_hashes = prefix_hashes_for_messages(messages);
         let actual_hash = current_hashes.last().copied().unwrap_or(0);
@@ -136,6 +190,25 @@ impl CacheTracker {
             self.hash_history.pop_front();
         }
         self.hash_history.push_back(actual_hash);
+
+        let current_tools_fp = tools_fingerprint(tools);
+
+        // C2：工具 schema 指纹对比（消息前缀不含工具，此处单独检测）
+        let tools_violation = match (self.previous_tools_fingerprint, current_tools_fp) {
+            (Some(prev), Some(cur)) if prev != cur => Some(CacheViolation {
+                turn: self.turn,
+                message_count: current_hashes.len(),
+                expected_hash: Some(prev),
+                actual_hash: cur,
+                reason: format!(
+                    "工具 schema 指纹变化（expected {:016x} != actual {:016x}）—— 工具列表被修改\
+                     但 CacheTracker 未被 reset，真实缓存 miss 被静默。可能来源：MCP 工具刷新/重连、\
+                     动态注册、或某处绕过 reset 直接改了 tools",
+                    prev, cur
+                ),
+            }),
+            _ => None,
+        };
 
         let violation = if let Some(ref prev) = self.previous_prefix_hashes {
             // 对比前缀哈希序列，找到第一个 divergence 位置
@@ -175,7 +248,11 @@ impl CacheTracker {
             None
         };
 
+        // 工具指纹违背优先报告（工具变化等价于整个前缀缓存失效）
+        let violation = tools_violation.or(violation);
+
         self.previous_prefix_hashes = Some(current_hashes);
+        self.previous_tools_fingerprint = current_tools_fp;
         violation
     }
 
@@ -322,6 +399,98 @@ pub fn record_global_request(messages: &[ChatMessage]) -> Option<String> {
     result
 }
 
+// =============================================================================
+// 真实 usage 缓存命中率观测（借鉴 Reasonix `CompareShape` 的 CacheHit/Miss 诊断）
+// =============================================================================
+// CacheTracker 只对比消息前缀哈希（"我们改了什么"），这里补充 provider 返回的
+// 真实缓存命中率信号（"provider 实际命中了多少"）。二者配合：
+// - 前缀哈希违背 + 命中率下降 → 已知变更导致的 miss（预期行为）
+// - 前缀哈希稳定 + 命中率骤降 → 消息序列被意外修改 或 provider 缓存被外部清空
+// 这可以捕获"某处代码悄悄改了消息前缀但没人重置 tracker"的回归（Reasonix 中
+// 称为 harness bust）。
+// =============================================================================
+
+/// 上一次真实 usage 缓存观测（用于对比命中率变化）
+struct CacheUsageObservation {
+    hit_tokens: u64,
+    total_tokens: u64,
+    timestamp: DateTime<Utc>,
+}
+
+static CACHE_USAGE_OBSERVATION: Mutex<Option<CacheUsageObservation>> = Mutex::new(None);
+
+/// 命中率骤降判定：上一次命中率高于该值时，本次骤降才值得告警
+const HIT_RATIO_DROP_FROM: f64 = 0.50;
+/// 命中率骤降判定：本次命中率低于该值时触发告警
+const HIT_RATIO_DROP_TO: f64 = 0.10;
+
+/// 记录一次真实缓存命中率并做骤降诊断
+///
+/// `hit_tokens`：缓存命中的输入 token（`cache_read_input_tokens` /
+/// `prompt_cache_hit_tokens` / `cached_tokens` 归并后的值）
+/// `total_tokens`：总输入 token（`prompt_tokens`，OpenAI 语义已含缓存命中部分）
+///
+/// 前缀哈希稳定（record_request 无违背）但命中率从 >50% 骤降到 <10% 时，
+/// 输出 harness-bust 诊断；若时间窗口内有已知失效记录则归因为预期行为。
+pub fn observe_cache_usage(hit_tokens: u64, total_tokens: u64) {
+    if total_tokens == 0 {
+        return;
+    }
+    let ratio = hit_tokens as f64 / total_tokens as f64;
+    let now = Utc::now();
+    let mut guard = CACHE_USAGE_OBSERVATION.lock().unwrap_or_else(|e| {
+        static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        LOGGED.get_or_init(|| {
+            tracing::error!(
+                "CacheTracker CACHE_USAGE_OBSERVATION Mutex 中毒（observe_cache_usage 路径），已恢复"
+            );
+        });
+        e.into_inner()
+    });
+    if let Some(prev) = guard.as_ref() {
+        if prev.total_tokens > 0 {
+            let prev_ratio = prev.hit_tokens as f64 / prev.total_tokens as f64;
+            if prev_ratio > HIT_RATIO_DROP_FROM && ratio < HIT_RATIO_DROP_TO {
+                let invalidations = crate::prompt_cache::cache_invalidation_since(prev.timestamp);
+                if invalidations.is_empty() {
+                    tracing::warn!(
+                        "缓存命中率骤降诊断: 命中率 {:.0}% → {:.0}%（total {} → {}），\
+                         前缀哈希未见违背且无已知失效记录 —— 疑似消息序列被意外修改 \
+                         或 provider 端缓存被外部清空（TTL/其他客户端）",
+                        prev_ratio * 100.0,
+                        ratio * 100.0,
+                        prev.total_tokens,
+                        total_tokens
+                    );
+                } else {
+                    tracing::info!(
+                        "缓存命中率骤降已归因（{:.0}% → {:.0}%），失效来源: {:?}",
+                        prev_ratio * 100.0,
+                        ratio * 100.0,
+                        invalidations
+                            .iter()
+                            .map(|r| r.source.as_str())
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+    *guard = Some(CacheUsageObservation {
+        hit_tokens,
+        total_tokens,
+        timestamp: now,
+    });
+}
+
+/// 重置缓存命中率观测（测试用）
+#[cfg(test)]
+pub fn reset_cache_usage_observation() {
+    *CACHE_USAGE_OBSERVATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// 检查最近是否有已知的 cache 失效记录可以解释当前违背
 ///
 /// 借鉴 jcode 的"归因"机制：若有 CacheInvalidationRecord 能解释这次违背，
@@ -381,6 +550,7 @@ pub fn attribute_violation_with_time_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cncoder_models::types::FunctionDefinition;
 
     #[test]
     fn stable_message_hash_is_deterministic() {
@@ -605,5 +775,86 @@ mod tests {
         // 首次请求不应返回违背
         assert!(record_global_request(&msgs).is_none());
         reset_global_tracker();
+    }
+
+    // =========================================================================
+    // C2：工具 schema 指纹测试（对齐 Reasonix `CaptureShape` ToolsHash）
+    // =========================================================================
+
+    fn tool_def(name: &str, description: &str, params: serde_json::Value) -> ToolDefinition {
+        ToolDefinition {
+            tool_type: "function".to_string(),
+            function: FunctionDefinition {
+                name: name.to_string(),
+                description: description.to_string(),
+                parameters: params,
+            },
+            cache_control: None,
+        }
+    }
+
+    #[test]
+    fn tools_fingerprint_stable_across_registration_order() {
+        let a = tool_def("b_tool", "描述 B", serde_json::json!({"type": "object"}));
+        let b = tool_def(
+            "a_tool",
+            "描述 A",
+            serde_json::json!({"type": "object", "properties": {"x": {"type": "string"}}}),
+        );
+        let c = tool_def("c_tool", "描述 C", serde_json::json!({"type": "object", "required": ["y"]}));
+
+        let fp_forward = tools_fingerprint(Some(&[a.clone(), b.clone(), c.clone()])).unwrap();
+        let fp_reversed = tools_fingerprint(Some(&[c.clone(), b.clone(), a.clone()])).unwrap();
+        assert_eq!(fp_forward, fp_reversed, "注册顺序不同时指纹必须一致");
+
+        // 空列表 → None（不参与对比）
+        assert!(tools_fingerprint(Some(&[])).is_none());
+        assert!(tools_fingerprint(None).is_none());
+    }
+
+    #[test]
+    fn tools_fingerprint_changes_when_schema_changes() {
+        let base = vec![tool_def("read_file", "读取", serde_json::json!({"type": "object"}))];
+        let changed_desc = vec![tool_def("read_file", "读取文件", serde_json::json!({"type": "object"}))];
+        let changed_params = vec![tool_def(
+            "read_file",
+            "读取",
+            serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        )];
+        let fp_base = tools_fingerprint(Some(&base)).unwrap();
+        assert_ne!(
+            fp_base,
+            tools_fingerprint(Some(&changed_desc)).unwrap(),
+            "描述变化应改变指纹"
+        );
+        assert_ne!(
+            fp_base,
+            tools_fingerprint(Some(&changed_params)).unwrap(),
+            "参数变化应改变指纹"
+        );
+    }
+
+    #[test]
+    fn cache_tracker_detects_tools_fingerprint_violation() {
+        let mut tracker = CacheTracker::new();
+        let msgs = vec![ChatMessage::system("系统")];
+        let tools1 = vec![tool_def("read_file", "读取", serde_json::json!({"type": "object"}))];
+
+        // 首次：记录基准
+        assert!(tracker
+            .record_request_with_tools(&msgs, Some(&tools1))
+            .is_none());
+
+        // 消息前缀未变，但工具 schema 变化 → 应检测到违背（工具指纹 violation）
+        let tools2 = vec![tool_def("read_file", "读取文件", serde_json::json!({"type": "object"}))];
+        let violation = tracker.record_request_with_tools(&msgs, Some(&tools2));
+        assert!(violation.is_some(), "工具 schema 变化应触发违背");
+        assert!(violation.unwrap().reason.contains("工具 schema 指纹变化"));
+
+        // reset 后不再对比 → 无违背
+        tracker.reset();
+        assert!(tracker
+            .record_request_with_tools(&msgs, Some(&tools2))
+            .is_none());
     }
 }

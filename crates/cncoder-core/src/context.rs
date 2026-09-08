@@ -24,7 +24,9 @@ use crate::compaction_event::{
 use crate::error::{CoreError, CoreResult};
 use crate::token_counter::TokenCounter;
 use cncoder_models::provider::ModelProvider;
-use cncoder_models::types::{ChatMessage, FunctionCall, MessageContent, ToolCall};
+use cncoder_models::types::{
+    ChatMessage, FunctionCall, MessageContent, ToolCall, ToolDefinition,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
@@ -1049,6 +1051,11 @@ impl PromptBuilder {
     /// 设置仓库符号地图摘要（注入系统提示词，帮助 Agent 理解项目结构）
     pub fn set_repo_map_summary(&mut self, summary: String) {
         self.repo_map_summary = summary;
+    }
+
+    /// 返回 Skills 元数据（供 session-context 信封复用，避免与系统前缀重复维护）
+    pub fn skills_metadata(&self) -> &str {
+        &self.skills_metadata
     }
 
     /// 检测项目技术栈
@@ -2121,6 +2128,7 @@ impl ContextManager {
         messages: &[ChatMessage],
         provider: Arc<dyn ModelProvider>,
         model: String,
+        tools: Option<Vec<ToolDefinition>>,
     ) {
         let non_system: Vec<&ChatMessage> = messages
             .iter()
@@ -2158,7 +2166,8 @@ impl ContextManager {
         let prefix: Vec<ChatMessage> = messages.to_vec();
         let capacity = self.builder.budget().total_capacity;
         tokio::spawn(async move {
-            let result = generate_turn_digest(&prefix, provider, &model, capacity).await;
+            let result = generate_turn_digest(&prefix, provider, &model, capacity, tools.as_deref())
+                .await;
             let mut store = match store.lock() {
                 Ok(s) => s,
                 Err(_) => return,
@@ -4011,7 +4020,7 @@ impl ContextManager {
         // R27-FIX: 传入真实对话消息（与此前 compact_with_llm 签名变更保持一致），
         // 确保 LLM 摘要基于实际对话而非 builder 中的系统提示词。
         let _llm_ok = ctx
-            .compact_with_llm(messages, provider, provider.default_model(), directives)
+            .compact_with_llm(messages, provider, provider.default_model(), directives, None)
             .await?;
         let compacted: Vec<ChatMessage> = ctx
             .compacted_messages()
@@ -4044,6 +4053,7 @@ impl ContextManager {
         provider: &dyn ModelProvider,
         model: &str,
         directives: &str,
+        tools: Option<&[ToolDefinition]>,
     ) -> CoreResult<bool> {
         // 修复根因：使用调用方传入的【真实对话消息】（Agent 循环中的 self.messages）。
         // 此前读取 self.builder.messages —— 该列表在 Agent 循环中只含系统提示词、
@@ -4279,6 +4289,14 @@ impl ContextManager {
             req_messages.push(ChatMessage::user(instruction));
             let mut req = cncoder_models::types::ChatRequest::new(model.to_string(), req_messages);
             req.max_tokens = Some(SUMMARY_OUTPUT_MAX_TOKENS);
+            // C3：携带与主请求一致的工具 schema（对齐 Reasonix `summaryRequest` 的
+            // `Tools: schemas`）。压缩请求与主请求共享「系统 + 工具 + 消息」完整前缀，
+            // 若 provider 将工具计入前缀缓存，压缩调用同样命中，边际成本进一步降低。
+            if let Some(tools) = tools {
+                if !tools.is_empty() && provider.supports_tools() {
+                    req.tools = Some(tools.to_vec());
+                }
+            }
             req
         } else {
             // 溢出降级形态：有界序列化 + 头尾截断（保留 R27-FIX 行为）
@@ -4872,11 +4890,16 @@ impl ContextManager {
 ///
 /// 请求形态与主请求共享同一消息前缀（原样重放 + 追加摘要指令），
 /// provider 的 KV 前缀缓存可复用，边际成本很低。
+/// C3：同时携带与主请求一致的工具 schema（对齐 Reasonix `summaryRequest`
+/// 的 `Tools: schemas`），使压缩/摘要请求与主请求共享「系统 + 工具 + 消息」
+/// 完整缓存前缀；若 provider 将工具计入前缀缓存（Anthropic 多断点 /
+/// 部分 OpenAI 系），摘要调用同样命中缓存。
 async fn generate_turn_digest(
     prefix: &[ChatMessage],
     provider: Arc<dyn ModelProvider>,
     model: &str,
     capacity: usize,
+    tools: Option<&[ToolDefinition]>,
 ) -> CoreResult<String> {
     // 溢出保护：前缀超出窗口时从头部丢弃旧消息（保留最近部分）
     let mut prefix_vec: Vec<ChatMessage> = prefix.to_vec();
@@ -4908,6 +4931,12 @@ async fn generate_turn_digest(
     req_messages.push(ChatMessage::user(instruction.to_string()));
     let mut request = cncoder_models::types::ChatRequest::new(model.to_string(), req_messages);
     request.max_tokens = Some(SUMMARY_OUTPUT_MAX_TOKENS);
+    // C3：携带与主请求一致的工具 schema，共享完整缓存前缀
+    if let Some(tools) = tools {
+        if !tools.is_empty() && provider.supports_tools() {
+            request.tools = Some(tools.to_vec());
+        }
+    }
     let response = provider
         .chat(request)
         .await
@@ -7937,7 +7966,7 @@ mod tests {
             ChatMessage::user("你好"),
             ChatMessage::assistant("你好！"),
         ];
-        ctx.spawn_turn_digest_if_worthwhile(&messages, noop_provider(), "test-model".into());
+        ctx.spawn_turn_digest_if_worthwhile(&messages, noop_provider(), "test-model".into(), None);
         let store = ctx.prepared_digests_store();
         let store = store.lock().unwrap();
         assert!(!store.generating, "短对话轮不应触发后台摘要生成");
@@ -7953,7 +7982,7 @@ mod tests {
             ChatMessage::user("任务：执行一个大型任务"),
             ChatMessage::assistant("x".repeat(40_000)), // ≈10K token，超过阈值
         ];
-        ctx.spawn_turn_digest_if_worthwhile(&messages, noop_provider(), "test-model".into());
+        ctx.spawn_turn_digest_if_worthwhile(&messages, noop_provider(), "test-model".into(), None);
         let store = ctx.prepared_digests_store();
         {
             let store = store.lock().unwrap();
@@ -8132,7 +8161,7 @@ mod tests {
         messages.push(ChatMessage::assistant("z".repeat(4_000))); // ≈1K token，过经济性门槛
 
         let ok = ctx
-            .compact_with_llm(&messages, provider.as_ref(), "test-model", "")
+            .compact_with_llm(&messages, provider.as_ref(), "test-model", "", None)
             .await
             .unwrap();
         assert!(ok, "应成功生成 LLM 摘要");
@@ -8157,12 +8186,101 @@ mod tests {
         // 模型选择与输出预算
         assert_eq!(req.model, "test-model", "应使用会话当前模型而非 default_model");
         assert_eq!(req.max_tokens, Some(SUMMARY_OUTPUT_MAX_TOKENS));
+        // 未传入工具时，请求不附加工具 schema
+        assert!(req.tools.is_none() || req.tools.as_ref().unwrap().is_empty());
         // 摘要生效
         assert!(ctx.compacted_summary().is_some());
         // 压缩后预生成摘要已重置（水位线失效）
         let digest_store = ctx.prepared_digests_store();
         let store = digest_store.lock().unwrap();
         assert!(store.digests.is_empty());
+    }
+
+    /// C3：压缩请求携带工具 schema（对齐 Reasonix `summaryRequest` 的 Tools）
+    ///
+    /// 传入工具列表时，缓存对齐压缩请求应附加与主请求一致的工具 schema，
+    /// 使压缩调用与主请求共享「系统 + 工具 + 消息」完整前缀缓存。
+    #[tokio::test]
+    async fn test_compact_with_llm_carries_tools() {
+        use cncoder_models::types::{Choice, FunctionDefinition, ToolDefinition, Usage};
+        use std::sync::Mutex as StdMutex;
+
+        fn tool_def(name: &str) -> ToolDefinition {
+            ToolDefinition {
+                tool_type: "function".to_string(),
+                function: FunctionDefinition {
+                    name: name.to_string(),
+                    description: "工具描述".to_string(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+                cache_control: None,
+            }
+        }
+
+        struct CapturingProvider {
+            config: cncoder_models::provider::ProviderConfig,
+            captured: StdMutex<Vec<cncoder_models::types::ChatRequest>>,
+        }
+
+        #[async_trait::async_trait]
+        impl cncoder_models::provider::ModelProvider for CapturingProvider {
+            async fn chat(
+                &self,
+                request: cncoder_models::types::ChatRequest,
+            ) -> cncoder_models::error::ModelResult<cncoder_models::types::ChatResponse> {
+                self.captured.lock().unwrap().push(request.clone());
+                Ok(cncoder_models::types::ChatResponse {
+                    id: "mock".to_string(),
+                    model: "mock".to_string(),
+                    choices: vec![Choice {
+                        index: 0,
+                        message: ChatMessage::assistant("压缩摘要"),
+                        finish_reason: "stop".to_string(),
+                    }],
+                    usage: Usage::default(),
+                    thinking: None,
+                })
+            }
+            fn context_window(&self) -> usize {
+                128_000
+            }
+            fn supports_tools(&self) -> bool {
+                true
+            }
+            fn provider_type(&self) -> cncoder_models::provider::ProviderType {
+                cncoder_models::provider::ProviderType::OpenAI
+            }
+            fn config(&self) -> &cncoder_models::provider::ProviderConfig {
+                &self.config
+            }
+        }
+
+        let provider = std::sync::Arc::new(CapturingProvider {
+            config: cncoder_models::provider::ProviderConfig::openai("mock-key"),
+            captured: StdMutex::new(Vec::new()),
+        });
+
+        let mut ctx = ContextManager::new(TokenBudget::default(), 150_000);
+        ctx.set_task_goal("完成测试任务");
+        let mut messages = vec![ChatMessage::system("系统指令")];
+        messages.push(ChatMessage::user("任务：执行测试"));
+        messages.push(ChatMessage::assistant("z".repeat(4_000)));
+
+        let tools = vec![tool_def("read_file"), tool_def("write_file")];
+        let ok = ctx
+            .compact_with_llm(&messages, provider.as_ref(), "test-model", "", Some(&tools))
+            .await
+            .unwrap();
+        assert!(ok, "应成功生成 LLM 摘要");
+
+        let captured = provider.captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let req = &captured[0];
+        // 工具 schema 已附加（与主请求一致，供前缀缓存复用）
+        let req_tools = req.tools.as_ref().expect("压缩请求应携带工具 schema");
+        assert_eq!(req_tools.len(), 2);
+        assert_eq!(req_tools[0].function.name, "read_file");
+        assert_eq!(req_tools[1].function.name, "write_file");
     }
 
     /// P2 经济性门槛：对话总量过小（< MIN_FOLD_TOKENS）直接跳过 LLM 摘要
@@ -8175,7 +8293,7 @@ mod tests {
             ChatMessage::assistant("你好！"),
         ];
         let ok = ctx
-            .compact_with_llm(&messages, noop_provider().as_ref(), "test-model", "")
+            .compact_with_llm(&messages, noop_provider().as_ref(), "test-model", "", None)
             .await
             .unwrap();
         assert!(!ok, "对话总量过小应跳过 LLM 摘要调用");

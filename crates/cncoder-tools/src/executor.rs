@@ -3333,6 +3333,59 @@ fn friendly_git_error(err_output: &str) -> Option<String> {
     None
 }
 
+/// 读取本地保留的完整工具结果（B1，对齐 Reasonix `session_tool_result`）
+///
+/// 工具输出写入消息流前若被截断，完整原始内容仍保存在全局
+/// `tool_result_store` 中；模型可通过 `read_tool_result` 按 tool_call_id
+/// 分页读取，避免为恢复被截断的大文件读取 / 命令输出而重新调用原始工具。
+async fn execute_read_tool_result(
+    args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let tool_call_id = get_string_arg(args, "tool_call_id")?;
+    let page = get_optional_u64_arg(args, "page").unwrap_or(0) as usize;
+    let page_size = get_optional_u64_arg(args, "page_size").unwrap_or(4000) as usize;
+    let page_size = page_size.clamp(200, 20_000);
+
+    let full = match crate::tool_result_store::get_result(&tool_call_id) {
+        Some(full) => full,
+        None => {
+            return Ok(ToolExecutionResult::failure(
+                "read_tool_result",
+                format!(
+                    "未找到 tool_call_id={} 的保留结果。该结果可能已被上下文压缩清理，\
+                     或原始输出超过 1MB 保留阈值。请直接调用原始工具重新获取完整内容。",
+                    tool_call_id
+                ),
+            ));
+        }
+    };
+
+    let total = full.chars().count();
+    let pages = if page_size == 0 { 0 } else { total.div_ceil(page_size) };
+    let start_char = page * page_size;
+    if start_char >= total {
+        return Ok(ToolExecutionResult::success(
+            "read_tool_result",
+            format!(
+                "[read_tool_result: tool_call_id={} 共 {} 字符, 页 {} 超出范围（共 {} 页）]",
+                tool_call_id, total, page, pages
+            ),
+        ));
+    }
+    let end_char = (start_char + page_size).min(total);
+    // 按字符边界分页，不切断 UTF-8 多字节字符
+    let page_text: String = full.chars().skip(start_char).take(end_char - start_char).collect();
+
+    Ok(ToolExecutionResult::success(
+        "read_tool_result",
+        format!(
+            "[read_tool_result: tool_call_id={}, 页 {}/{}（每页 {} 字符, 共 {} 字符）]\n{}",
+            tool_call_id, page, pages.max(1), page_size, total, page_text
+        ),
+    ))
+}
+
 async fn match_tool_and_execute_inner(
     tool_name: &str,
     args: &serde_json::Value,
@@ -3341,6 +3394,7 @@ async fn match_tool_and_execute_inner(
 ) -> ToolResult<ToolExecutionResult> {
     match tool_name {
         "read_file" => execute_read_file(args, context).await,
+        "read_tool_result" => execute_read_tool_result(args, context).await,
         "write_file" => execute_write_file(args, context).await,
         "edit_file" => execute_edit_file(args, context).await,
         "delete_file" => execute_delete_file(args, context).await,

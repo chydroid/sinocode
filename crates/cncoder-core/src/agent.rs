@@ -2366,6 +2366,88 @@ impl Default for AgentLoopState {
 ///     }
 /// }
 /// ```
+/// 写工具重复失败熔断单条记录（D2，对齐 Reasonix `repeatFailureRecord`）
+#[derive(Debug, Clone)]
+struct WriteFailureRecord {
+    /// 连续失败次数
+    count: u8,
+    /// 失败分类（如 `old_string_not_found` / `old_string_not_unique` / 首行错误文案）
+    err_class: String,
+    /// 归一化后的受影响文件路径（用于"同路径写成功后清除"）
+    paths: Vec<String>,
+    /// 是否为可精确复核的状态类失败（阻塞前先读文件复核锚点）
+    state_recheck: bool,
+}
+
+/// 语义级写工具重复失败熔断阈值（对齐 Reasonix `repeatFailureBreakThreshold = 2`）
+///
+/// edit_file/multi_edit 以「old_string 锚点」为语义签名：同一条 old_string 失败
+/// 达到该次数即阻塞。Read 不重置该预算——重读不会让过期的写锚点变得有效。
+const WRITE_FAILURE_FUSE_THRESHOLD: u8 = 2;
+
+/// 写工具「重复成功」循环熔断阈值（对齐 Reasonix `repeatSuccessBreakThreshold`）
+///
+/// 与失败熔断不同，此处针对 **同参写工具连续成功** 的循环：即使每次写入都成功，
+/// 同一写工具以相同参数在同轮内重复执行 N 次，往往是模型陷入空转（反复写同一文件、
+/// 反复执行相同写入型命令）。达到该次数即在执行前阻塞，提示模型换策略。
+const WRITE_SUCCESS_FUSE_THRESHOLD: u8 = 3;
+
+/// 将 old_strings 安全 join 成语义签名子串（`\u{1}` 分隔，替换内容内置分隔符）
+fn sanitize_join_failed_old_strings(old_strings: &[String]) -> String {
+    let seps = |s: &str| s.replace('\u{1}', " ").replace('\u{0}', " ");
+    old_strings
+        .iter()
+        .map(|s| seps(s))
+        .collect::<Vec<_>>()
+        .join("\u{1}")
+}
+
+/// 判断一条 shell 命令是否属于「写入文件型」命令（对齐 Reasonix `isShellFileWriteCommand`）
+///
+/// 覆盖 POSIX 与 Windows/PowerShell 的常见写文件形态：
+/// - 重定向写：`>` / `>>` / `1>` 等
+/// - 写文件子命令：`cat >`、`echo >`、`printf >`、`tee -a`
+/// - PowerShell 卷标：`Set-Content`、`Add-Content`、`Out-File`（含 `> file`）
+/// - 追加/写入类：`New-Item -ItemType File` 等
+/// 仅检测「命令本身要写文件」，避免把纯读操作误判为写型循环工具。
+fn is_shell_file_write_command(cmd: &str) -> bool {
+    let lower = cmd.trim().to_lowercase();
+    // 归一化空白便于检测 `> file` 与 `>> file`
+    let compact: String = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.contains(" >") || compact.starts_with('>') {
+        return true;
+    }
+    // 常见写文件子命令（允许命令后有重定向或直接写入）
+    for pat in [
+        "cat >",
+        "cat >>",
+        "echo >",
+        "echo >>",
+        "printf >",
+        "printf >>",
+        "tee ",
+        "set-content",
+        "add-content",
+        "out-file",
+        "set-content -path",
+        "new-item -itemtype file",
+        "copy-nowrite",
+    ] {
+        if compact.contains(pat) {
+            return true;
+        }
+        if compact.starts_with(pat.trim_start()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 归一化 shell 写入命令：压缩空白、去首尾空格，用于生成稳定的成功签名
+fn normalize_shell_command(cmd: &str) -> String {
+    cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub struct AgentLoop {
     /// 当前执行状态
     state: AgentLoopState,
@@ -2642,6 +2724,21 @@ pub struct AgentLoop {
     /// 意外破坏。当工具列表变化、rewind、会话切换时调用 reset()。
     cache_tracker: crate::cache_tracker::CacheTracker,
 
+    /// 本轮工具结果指纹（B2，借鉴 Reasonix `dedupeProviderVisibleResult`）
+    ///
+    /// fingerprint(sha256 前 12 字节) → 首次出现的 tool_call_id。
+    /// 同一推理轮内模型重复调用同一工具且结果字节一致时，后续结果
+    /// 替换为一行去重标记，避免重复工具输出重复占用上下文与缓存前缀。
+    /// 每轮推理循环开始时清空。
+    turn_result_fingerprints: std::collections::HashMap<String, String>,
+
+    /// 本轮已成功执行的只读工具调用（I4，对齐 Reasonix `tool_call_parse` duplicate blocking）
+    ///
+    /// key = "tool_name::<args JSON>"，value = 首次成功的 tool_call_id。
+    /// 同一推理轮内模型以相同参数重复调用同一只读工具时，跳过重复执行，
+    /// 直接复用首次结果，避免重复 IO 与上下文冗余。每轮推理循环开始时清空。
+    turn_executed_calls: std::collections::HashMap<String, String>,
+
     /// 上下文快照存储引用（可选，用于在 agent 运行期间保存 Ctx 数据）
     ///
     /// 外部通过此 Arc 引用，在 agent 运行期间定期更新 context_snapshot，
@@ -2652,6 +2749,21 @@ pub struct AgentLoop {
     last_system_build: Option<(String, String, String)>,
     /// 上一次构建时的 Tier1 哈希，用于快速判断是否需要重建
     last_tier1_hash: u64,
+
+    /// 语义级写工具重复失败熔断记录（D2，对齐 Reasonix `repeat_failure_guard`）
+    ///
+    /// key = 语义签名 `"{tool_name}\u{0}{path}\u{0}{old_strings}"`。区别于已有的
+    /// 「归一化目标连续失败」（按文件路径粒度）与 `tool_cooldown`（按工具名粒度），
+    /// 本记录针对 **同一条 old_string 锚点**（即使 new_string 变化仍算重复）统计
+    /// 失败，因为 edit_file 反复失败的根因是 old_string 找不到，换 new_string 无用。
+    /// 达到 `WRITE_FAILURE_FUSE_THRESHOLD` 后阻塞该锚点调用，并提示模型改策略；
+    /// old_string_not_found/not_unique 类失败在阻塞前会复核文件当前状态，若锚点
+    /// 已可重新匹配则放行并清空记录（对齐 `repeatFailurePreviewRechecksState`）。
+    write_failure_records: std::collections::HashMap<String, WriteFailureRecord>,
+
+    /// 写工具「重复成功」熔断计数，键为 `success_repeat_signature`（对齐 Reasonix
+    /// `repeatSuccessCounts`）。同一写工具同参成功达到阈值后，在执行前阻塞。
+    write_success_records: std::collections::HashMap<String, u8>,
 }
 
 impl Drop for AgentLoop {
@@ -2844,6 +2956,10 @@ impl AgentLoop {
             context_snapshot_store: None,
             last_system_build: None,
             last_tier1_hash: 0,
+            turn_result_fingerprints: std::collections::HashMap::new(),
+            turn_executed_calls: std::collections::HashMap::new(),
+            write_failure_records: std::collections::HashMap::new(),
+            write_success_records: std::collections::HashMap::new(),
         }
     }
 
@@ -3872,24 +3988,64 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         tools
     }
 
-    /// 对工具列表按名称去重（保留首次出现的工具）
+    /// 对工具列表按 (名称, 描述, 参数) 三级排序并去重
     ///
     /// 防止 MCP 工具注册或刷新过程中出现重复名称导致 API 报错 `Tool names must be unique`。
-    fn deduplicate_tools(&self, tools: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
-        let mut seen = HashSet::new();
-        let mut result = Vec::with_capacity(tools.len());
-        for tool in tools {
-            if seen.insert(tool.function.name.clone()) {
-                result.push(tool);
-            }
+    ///
+    /// **排序归一化（对齐 Reasonix `normalizeToolSchemas`）**：底层工具注册表用
+    /// `HashMap` 存储，迭代顺序不确定。若直接按注册顺序导出，跨进程/跨会话的
+    /// 工具列表字节序列可能不同，破坏 provider 自动前缀缓存的跨会话命中。
+    /// 这里按「名称 → 描述 → 参数 JSON」三级排序后再去重（同名保留排序后第一个），
+    /// 保证工具 schema 字节序列完全确定 —— 与系统提示词一同构成字节级稳定的
+    /// 缓存前缀。三级排序额外覆盖"同一工具的描述/参数因注册顺序不同而字节
+    /// 不同"的场景（Reasonix 原文：sort by Name, then Description, then Parameters）。
+    ///
+    /// **深度归一化（对齐 Reasonix `CanonicalizeSchema`）**：排序前先对每个工具的
+    /// 参数 schema 做递归归一化 —— 空/null → `{"type":"object","properties":{}}`、
+    /// 注入缺失的 `type`/`properties`、`required` 数组排序、剔除 OpenAPI 非法形式。
+    /// 修复 MCP 服务器输出 `parameters: null` / OpenAPI 风格 `required: true` 等
+    /// 非规范 schema 导致的严格 provider HTTP 400，并进一步稳定参数 JSON 字节。
+    fn deduplicate_tools(&self, mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
+        for tool in &mut tools {
+            tool.function.parameters = crate::schema_canon::canonicalize_schema(
+                std::mem::take(&mut tool.function.parameters),
+            );
         }
-        result
+        tools.sort_by(|a, b| Self::tool_schema_cmp(a, b));
+        let mut seen = HashSet::new();
+        tools.retain(|tool| seen.insert(tool.function.name.clone()));
+        tools
     }
 
-    /// 对 self.tools 原地按名称去重（保留首次出现的工具）
+    /// 对 self.tools 原地按 (名称, 描述, 参数) 三级排序并去重
+    ///
+    /// 排序保证与 `deduplicate_tools` 一致（确定性工具 schema 前缀），
+    /// 去重保留排序后第一个工具。排序前同样先做参数 schema 深度归一化。
     fn deduplicate_tools_in_place(&mut self) {
+        for tool in &mut self.tools {
+            tool.function.parameters = crate::schema_canon::canonicalize_schema(
+                std::mem::take(&mut tool.function.parameters),
+            );
+        }
+        self.tools.sort_by(|a, b| Self::tool_schema_cmp(a, b));
         let mut seen = HashSet::new();
         self.tools.retain(|tool| seen.insert(tool.function.name.clone()));
+    }
+
+    /// 工具 schema 三级比较键（对齐 Reasonix `normalizeToolSchemas`）
+    ///
+    /// 比较顺序：名称 → 描述 → 参数 JSON（确定性序列化）。返回 `(name, description, params)`，
+    /// 可直接作为排序键；参数 JSON 序列化一次而非每次比较重新生成。
+    fn tool_schema_cmp(a: &ToolDefinition, b: &ToolDefinition) -> std::cmp::Ordering {
+        a.function
+            .name
+            .cmp(&b.function.name)
+            .then_with(|| a.function.description.cmp(&b.function.description))
+            .then_with(|| {
+                let a_params = serde_json::to_string(&a.function.parameters).unwrap_or_default();
+                let b_params = serde_json::to_string(&b.function.parameters).unwrap_or_default();
+                a_params.cmp(&b_params)
+            })
     }
 
     /// 检测 registry 中是否有 locked 快照里没有的 mcp__ 工具
@@ -4250,6 +4406,28 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .get(tool_name)
             .map(|t| t.risk_level == RiskLevel::Low)
             .unwrap_or(false)
+    }
+
+    /// 将工具完整输出存入全局保留存储（B1，对齐 Reasonix `session_tool_result`）
+    ///
+    /// 存储由 cncoder-tools 的 `tool_result_store` 模块管理，容量上限
+    /// （64 条 / 32MB / 单条 1MB）在模块内部兜底。
+    fn store_tool_result(&mut self, tool_call_id: &str, content: &str) {
+        cncoder_tools::tool_result_store::store_result(tool_call_id, content);
+    }
+
+    /// 按 tool_call_id 读取本地保留的完整工具结果（B1，供 read_tool_result 工具使用）
+    pub fn get_stored_tool_result(&self, tool_call_id: &str) -> Option<String> {
+        cncoder_tools::tool_result_store::get_result(tool_call_id)
+    }
+
+    /// 计算工具结果指纹（B2）：SHA-256 前 12 字节的十六进制串
+    ///
+    /// 用作同轮重复结果去重的判定键；12 字节（96 bit）碰撞概率可忽略。
+    fn tool_result_fingerprint(content: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(content.as_bytes());
+        digest[..12].iter().map(|b| format!("{:02x}", b)).collect()
     }
 
     // =========================================================================
@@ -4758,6 +4936,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
 
             // 执行工具调用
+            // 新一轮 assistant 工具调用开始前，清空上一轮的重复结果指纹与
+            // 只读调用记录（B2/I4 按轮生命周期管理）
+            self.turn_result_fingerprints.clear();
+            self.turn_executed_calls.clear();
+            self.write_success_records.clear();
             // P3.3: 使用索引遍历，以便在 break 前为剩余 tool_calls 补占位 tool_result，
             // 避免 assistant(tool_calls) 后缺 tool 消息导致 API 400 错误
             for (idx, tc) in tool_calls.iter().enumerate() {
@@ -4849,6 +5032,44 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     continue;
                 }
 
+                // I4：同轮只读工具重复调用阻断（对齐 Reasonix `tool_call_parse`
+                // 的 duplicate blocking）。同一推理轮内，同一只读工具以相同参数
+                // 已成功执行过时，跳过重复执行并提示模型复用首次结果，
+                // 避免重复 IO 与上下文冗余。有副作用工具不做此阻断（可能有意重复）。
+                let dup_key = format!("{}::{}", tool_name, args);
+                // D2：语义级写工具重复失败熔断（对齐 Reasonix `repeatedFailureBlock`）
+                // 在 cooldown（按工具名粒度）之前，按「old_string 锚点」语义粒度拦截：
+                // 同一锚点连续失败达阈值后，先复核文件状态，锚点仍不可用则提示换策略。
+                // S2：写工具重复成功熔断（对齐 Reasonix `repeatedSuccessBlock`）——即使
+                // 每次都成功，同参写工具/写型命令在轮内重复达阈值也预先拦截，避免空转。
+                if let Some(block_msg) = self.check_write_success_fuse(tool_name, &args) {
+                    tracing::warn!("语义级成功熔断拦截 '{}': {}", tool_name, block_msg);
+                    self.messages.push(ChatMessage::tool_result(&tc.id, &block_msg));
+                    continue;
+                }
+                if self.is_anchor_edit_tool(tool_name) {
+                    if let Some(block_msg) = self.check_write_failure_fuse(tool_name, &args).await {
+                        tracing::warn!("语义级熔断拦截 '{}': {}", tool_name, block_msg);
+                        self.messages.push(ChatMessage::tool_result(&tc.id, &block_msg));
+                        continue;
+                    }
+                }
+                if self.is_readonly_tool(tool_name) {
+                    if let Some(prev_id) = self.turn_executed_calls.get(&dup_key).cloned() {
+                        let dedup_msg = format!(
+                            "[重复工具调用已跳过: 本轮已用相同参数成功执行过 tool_call_id={}，\
+                             结果相同。如需查看完整内容，可用 read_tool_result 工具读取该 ID]",
+                            prev_id
+                        );
+                        warn!(
+                            "同轮重复只读调用 '{}'（参数一致），跳过执行（首次 tool_call_id={}）",
+                            tool_name, prev_id
+                        );
+                        self.messages.push(ChatMessage::tool_result(&tc.id, &dedup_msg));
+                        continue;
+                    }
+                }
+
                 // 发送工具调用开始事件（CLI/前端据此实时展示正在执行的工具）
                 let _ = self
                     .event_tx
@@ -4859,10 +5080,24 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     })
                     .await;
 
-                // 执行工具
-                let result = self.executor.execute(tool_name, &args).await;
+                // 执行工具（B3：只读/幂等工具瞬时错误自动重试，对齐 Reasonix `tool_dispatch` 的
+                // transient 重试策略；非幂等工具内部直接透传单次执行）
+                let result = self.execute_tool_with_retry(tool_name, &args).await;
                 match result {
                     Ok(exec_result) => {
+                        // D2：写工具成功后清除同路径失败记录（对齐 `clearRepeatFailuresAfterMutation`）
+                        if exec_result.success {
+                            self.clear_write_failures_after_mutation(tool_name, &args);
+                        }
+                        // S2：写工具成功后记录「重复成功」计数（同参重复达阈值后执行前拦截）
+                        if exec_result.success {
+                            self.record_write_success(tool_name, &args);
+                        }
+                        // I4：记录本轮已成功执行的只读调用（供后续同参数调用复用）
+                        if exec_result.success && self.is_readonly_tool(tool_name) {
+                            self.turn_executed_calls
+                                .insert(dup_key, tc.id.clone());
+                        }
                         // 若工具返回后台 ID（空闲超时自动转后台），挂接后台看护轮询
                         self.maybe_spawn_background_watch(&exec_result);
                         // todo_write 是任务列表的权威来源：成功后同步任务进度条，
@@ -4891,6 +5126,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 if !ToolErrorClass::from_error_message(&err_msg).is_recoverable() {
                                     self.state.consecutive_tool_failures += 1;
                                 }
+                                // D2：语义级写工具重复失败熔断记录（按 old_string 锚点判重）
+                                self.record_write_failure(tool_name, &args, &err_msg);
                                 // 借鉴 jcode `tool_cooldown`：记录失败，连续失败达阈值后进入冷却
                                 let cooldown_snap =
                                     crate::tool_cooldown::record_failure(tool_name, None, None);
@@ -4905,6 +5142,32 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             }
                             format!("工具执行失败: {}", err_msg)
                         };
+
+                        // B2：同轮重复工具结果指纹去重（对齐 Reasonix `dedupeProviderVisibleResult`）
+                        // 仅对成功且非空的输出计算 SHA-256 指纹；同一推理轮内已出现字节一致的
+                        // 输出时，后续结果替换为一行去重标记（完整内容仍按首次 tool_call_id
+                        // 保留在 tool_result_store，见 B1 的 read_tool_result 恢复）。
+                        // 失败结果与空输出不参与去重，避免误合并不同错误。
+                        let mut raw_content = raw_content;
+                        if exec_result.success && !raw_content.is_empty() {
+                            let fingerprint = Self::tool_result_fingerprint(&raw_content);
+                            if let Some(existing_id) = self
+                                .turn_result_fingerprints
+                                .get(&fingerprint)
+                                .cloned()
+                            {
+                                raw_content = format!(
+                                    "[重复工具结果已省略: 与本轮 tool_call_id={} 的输出完全一致。\
+                                     如需完整内容，可用 read_tool_result 工具按该 ID 分页读取]",
+                                    existing_id
+                                );
+                            } else {
+                                self.turn_result_fingerprints
+                                    .insert(fingerprint, tc.id.clone());
+                                self.store_tool_result(&tc.id, &raw_content);
+                            }
+                        }
+
                         // guard_context_overflow：执行期对单条工具输出做预算控制
                         // （借鉴 jcode `guard_context_overflow`，防止单条 grep/cat 撑爆历史）
                         let result_content = crate::context::guard_context_overflow(
@@ -4919,6 +5182,22 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             tool_name,
                             &result_content,
                         );
+
+                        // B1：截断恢复提示（对齐 Reasonix `session_tool_result`）
+                        // 完整原始输出已存 tool_result_store；模型可见内容若被截断/压缩
+                        // （与本地完整内容不一致），附加一行提示，模型可用 read_tool_result
+                        // 按 tool_call_id 分页恢复完整内容。去重标记本身已含恢复指引，不再追加。
+                        let result_content = if result_content != raw_content
+                            && !result_content.starts_with("[重复工具结果已省略")
+                        {
+                            format!(
+                                "{}\n\n[完整结果已暂存于本地，可用 read_tool_result 工具读取 \
+                                 tool_call_id={} 的完整内容（分页）]",
+                                result_content, tc.id
+                            )
+                        } else {
+                            result_content
+                        };
                         self.messages.push(ChatMessage::tool_result(&tc.id, &result_content));
 
                         // 发送工具执行结果事件（包含输出内容，CLI/前端据此展示工具输出）
@@ -5237,6 +5516,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             if let Some(ref u) = last_usage {
                 let estimated = self.context.estimate_tokens_for(&self.messages);
                 crate::token_counter::observe_actual_tokens(estimated, u.prompt_tokens as usize);
+                // A2：真实缓存命中率观测（前缀稳定但命中率骤降 → harness bust 诊断）
+                crate::cache_tracker::observe_cache_usage(
+                    u.cache_read_input_tokens as u64,
+                    u.prompt_tokens as u64,
+                );
             }
             self.last_inference_usage = last_usage;
 
@@ -8032,10 +8316,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     // 发送任务完成通知（借鉴 jcode notify_email）
                     // P0-2：任务轮完成后，后台预生成缓存对齐的轮次摘要备用
                     // （不阻塞返回；压缩触发时直接拼装「预生成摘要 + verbatim tail」）
+                    // C3：携带与主请求一致的工具 schema，后台摘要请求同样命中输入缓存。
+                    let digest_tools = self.tool_definitions().await;
                     self.context.spawn_turn_digest_if_worthwhile(
                         &self.messages,
                         self.provider.clone(),
                         self.model_name().to_string(),
+                        if digest_tools.is_empty() { None } else { Some(digest_tools) },
                     );
                     // 返回前保存 context_snapshot
                     self.save_context_snapshot().await;
@@ -8524,6 +8811,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 运行 4 层压缩管线（对标 Claude Code 的 compaction pipeline）
         // 在构建最终 Prompt 前对消息列表进行渐进式压缩
         let pipeline_result = self.context.compact_pipeline(&mut self.messages);
+        // 压缩后旧 tool_call_id 可能已被摘要折叠，清空保留存储与指纹，
+        // 避免 stale id 的 read_tool_result 引用悬空（B1/B2 生命周期管理）
+        cncoder_tools::tool_result_store::clear_results();
+        self.turn_result_fingerprints.clear();
         if pipeline_result.tool_result_truncated > 0
             || pipeline_result.snip_compacted
             || pipeline_result.microcompact_saved > 0
@@ -8734,11 +9025,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // C2: 移除上一轮注入的 few-shot 消息（通过 name == "fewshot" 标记识别），防止累积
         self.messages.retain(|m| m.name.as_deref() != Some("fewshot"));
 
-        // 2. 记忆摘要（注入动态系统段，避免污染静态缓存前缀）
+        // E3: 移除上一轮注入的 session-context 信封（通过内容精确识别），防止跨轮累积；
+        // 本轮会在 assembly 末尾注入 fresh 信封，旧信封历史中一般只保留在摘要里。
+        self.messages.retain(|m| match &m.content {
+            cncoder_models::types::MessageContent::Text(s) => {
+                !crate::session_context::is_content(s)
+            }
+            _ => true,
+        });
+
+        // 2. 记忆摘要（不注入动态系统段；改由 session-context 信封承载背景记忆，
+        //    使 per-turn 系统前缀保持字节稳定、信封块单独缓存对齐——对齐 Reasonix
+        //    `sessioncontext.Sections{BackgroundMemory}`）
+        let mut background_memory: String = String::new();
         if let Some(ref memory) = self.memory {
             let summary = memory.memory_summary().await;
             if !summary.is_empty() {
-                dynamic_parts.push(format!("--- 长期记忆 ---\n{}", summary));
+                background_memory = summary;
             }
         }
 
@@ -8792,8 +9095,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let mut final_messages = Vec::new();
 
         // 1a. 静态系统提示词（稳定前缀，参与缓存）
+        // 前置追加 host 生成的 session-context 权威指令（PolicyBlock，字节稳定），
+        // 声明运行态信封的语义，使逐轮系统前缀保持稳定以最大化前缀缓存命中。
         if !static_system.is_empty() {
-            final_messages.push(ChatMessage::system(&static_system));
+            let content = format!(
+                "{}\n\n{}",
+                crate::session_context::policy_block(),
+                static_system
+            );
+            final_messages.push(ChatMessage::system(&content));
         }
 
         // 1b. 半动态系统中段（偶尔变化，独立缓存断点，紧随静态前缀）
@@ -8842,6 +9152,28 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         // 3. 对话历史
+        // 3a. 先注入 session-context 信封（对齐 Reasonix `sessioncontext.Build`）：
+        //     host 生成的运行态快照（环境 + 工作区 + 背景记忆）封装成一条带 digest 的
+        //     user 消息，紧邻对话历史之前，作为独立缓存对齐的信封块；当记忆更新时仅
+        //     此块重排，系统前缀与工具列表继续命中缓存。Skills 目录已由系统前缀承载，
+        //     不在此重复注入，避免 token 三倍膨胀。
+        let env_display = format!(
+            "操作系统: {}\nShell 类型: {}\n会话开始日期: {}",
+            os_display,
+            shell_display,
+            self.session_created_at.format("%Y-%m-%d")
+        );
+        let snapshot = crate::session_context::build(crate::session_context::Sections {
+            environment: env_display,
+            workspace: project_root_escaped,
+            background_memory,
+            skills_catalog: String::new(),
+        });
+        if !snapshot.content.is_empty() {
+            debug!("注入 session-context 信封 (digest={})", &snapshot.digest[..8]);
+            final_messages.push(ChatMessage::user(&snapshot.content));
+        }
+
         final_messages.extend(self.messages.clone());
 
         // 用构建好的消息列表替换 self.messages，供后续推理使用
@@ -9338,6 +9670,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             estimated,
                             u.prompt_tokens as usize,
                         );
+                        // A2：真实缓存命中率观测
+                        crate::cache_tracker::observe_cache_usage(
+                            u.cache_read_input_tokens as u64,
+                            u.prompt_tokens as u64,
+                        );
                     }
                     self.last_inference_usage = usage;
                     self.last_finish_reason = finish_reason;
@@ -9370,13 +9707,26 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 如果有可用工具且模型支持工具调用，则附加工具定义
         // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
         let tools_snapshot = self.tool_definitions().await;
+        // C2：先捕获工具 schema 切片供缓存指纹对比（with_tools 会消费所有权）
+        let tools_for_tracker: Option<&[ToolDefinition]> = if tools_snapshot.is_empty() {
+            None
+        } else {
+            Some(&tools_snapshot)
+        };
         if !tools_snapshot.is_empty() && self.provider.supports_tools() {
-            request = request.with_tools(tools_snapshot);
+            // clone：tools_snapshot 仍被 tools_for_tracker（缓存指纹对比）借用，
+            // with_tools 按值消费，故克隆一份交给请求（工具列表更新频率低，开销可忽略）
+            request = request.with_tools(tools_snapshot.clone());
             request = request.with_tool_choice(cncoder_models::types::ToolChoice::Auto);
         }
 
-        // 借鉴 jcode `CacheTracker::record_request`：记录前缀哈希以检测 cache 违背
-        if let Some(violation) = self.cache_tracker.record_request(&self.messages) {
+        // 借鉴 jcode `CacheTracker::record_request`：记录前缀哈希以检测 cache 违背。
+        // C2：同时记录工具 schema 指纹（消息前缀哈希不含工具，两者互补，
+        // 对齐 Reasonix `CaptureShape` 对 system/tools/messages 的分部哈希诊断）。
+        if let Some(violation) = self
+            .cache_tracker
+            .record_request_with_tools(&self.messages, tools_for_tracker)
+        {
             // 检查是否有已知失效记录可以解释这次违背
             let invalidations = crate::prompt_cache::cache_invalidation_since(
                 chrono::Utc::now() - chrono::Duration::minutes(5),
@@ -9697,6 +10047,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 if let Some(ref u) = usage {
                     let estimated = self.context.estimate_tokens_for(&self.messages);
                     crate::token_counter::observe_actual_tokens(estimated, u.prompt_tokens as usize);
+                    // A2：真实缓存命中率观测
+                    crate::cache_tracker::observe_cache_usage(
+                        u.cache_read_input_tokens as u64,
+                        u.prompt_tokens as u64,
+                    );
                 }
                 self.last_inference_usage = usage;
                 self.last_finish_reason = finish_reason;
@@ -13111,6 +13466,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 若某层触发连续失败上限，后续层中的成功工具会把 consecutive_tool_failures 归零，
         // 绕过"自动停止"设计意图。此处在外层循环顶部加守护检查，确保一旦触发上限
         // 即终止所有剩余层的执行。
+        // 新一轮 assistant 工具调用开始前，清空上一轮的重复结果指纹与
+        // 只读调用记录（B2/I4 按轮生命周期管理）。
+        // 注意：必须放在 layer 循环【之前】——若放在每层开头，跨层去重会失效
+        // （同轮内第 2 层的相同只读调用因 map 已被清空而无法识别为重复）。
+        // 对齐 Reasonix `tool_call_parse` 的 per-turn duplicate blocking：
+        // 同一推理轮（同一 assistant tool_calls 消息）内的所有层共享去重状态。
+        self.turn_result_fingerprints.clear();
+        self.turn_executed_calls.clear();
+        self.write_success_records.clear();
+
         for layer in &layers {
             // 连续失败上限守护：内层 break 后此处再次判断并退出外层循环
             if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
@@ -13166,6 +13531,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     // 构建并发调用列表（同时应用 PreToolUse hook 过滤）
                     let mut filtered_concurrent: Vec<(&ToolCall, (String, serde_json::Value))> =
                         Vec::new();
+                    // I4（并发路径）：本层并发组内已排入执行的只读调用（dup_key → 首个 tool_call_id）。
+                    // 并发批内模型常以相同参数并行调用只读工具，仅执行首个，其余合并提示；
+                    // 跨层去重则复用 turn_executed_calls（按轮生命周期，见 layer 循环前的清空点）。
+                    let mut layer_scheduled: std::collections::HashMap<String, String> =
+                        std::collections::HashMap::new();
                     for tc in &allowed_concurrent {
                         let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
                             Ok(v) => v,
@@ -13231,6 +13601,47 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 self.messages
                                     .push(ChatMessage::tool_result(&tc.id, &reason));
                             } else {
+                                // I4：同轮只读工具重复调用阻断（并发路径，跨层 + 同批去重）。
+                                // 同一推理轮内，同一只读工具以相同参数【已成功执行过】（跨层）
+                                // 或【已排入本层并发组】（同批）时，跳过重复执行，提示模型复用
+                                // 首次结果，避免重复 IO 与上下文冗余。有副作用工具不做此阻断。
+                                if self.is_readonly_tool(&tc.function.name) {
+                                    let dup_key = format!("{}::{}", tc.function.name, args);
+                                    if let Some(prev_id) =
+                                        self.turn_executed_calls.get(&dup_key).cloned()
+                                    {
+                                        let dedup_msg = format!(
+                                            "[重复工具调用已跳过: 本轮已用相同参数成功执行过 tool_call_id={}，\
+                                             结果相同。如需查看完整内容，可用 read_tool_result 工具读取该 ID]",
+                                            prev_id
+                                        );
+                                        warn!(
+                                            "同轮重复只读调用 '{}'（参数一致，跨层），跳过执行（首次 tool_call_id={}）",
+                                            tc.function.name, prev_id
+                                        );
+                                        self.messages
+                                            .push(ChatMessage::tool_result(&tc.id, &dedup_msg));
+                                        continue;
+                                    }
+                                    if let Some(first_id) =
+                                        layer_scheduled.get(&dup_key).cloned()
+                                    {
+                                        let dedup_msg = format!(
+                                            "[重复工具调用已合并: 本批并行调用与 tool_call_id={} 参数一致，\
+                                             已合并执行，以该调用的结果为准。如需查看完整内容，\
+                                             可用 read_tool_result 工具读取该 ID]",
+                                            first_id
+                                        );
+                                        warn!(
+                                            "同批重复只读调用 '{}'（参数一致），跳过执行（同批首个 tool_call_id={}）",
+                                            tc.function.name, first_id
+                                        );
+                                        self.messages
+                                            .push(ChatMessage::tool_result(&tc.id, &dedup_msg));
+                                        continue;
+                                    }
+                                    layer_scheduled.insert(dup_key, tc.id.clone());
+                                }
                                 filtered_concurrent.push((tc, (tc.function.name.clone(), args)));
                             }
                         } else {
@@ -13298,6 +13709,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     // 成功说明目标可达、方法有效，复位防幻觉失速计数
                                     self.state.consecutive_failed_key = None;
                                     self.state.consecutive_failed_count = 0;
+                                    // I4（并发路径）：记录本轮已成功执行的只读调用，
+                                    // 供后续层/轮的同参数调用复用（跨层去重）。
+                                    if self.is_readonly_tool(&tool_name) {
+                                        let dup_key = format!("{}::{}", tool_name, args);
+                                        self.turn_executed_calls
+                                            .insert(dup_key, tc.id.clone());
+                                    }
                                 } else {
                                     // RecoverableError：可恢复错误不记录断路器失败
                                     // （对标 MiMo-Code：参数错误/文件不存在等可由模型自我纠正）
@@ -13362,6 +13780,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         tool_name, error_msg, error_class.recovery_hint()
                                     )
                                 };
+
+                                // B2：同轮重复工具结果指纹去重（并发路径，对齐 Reasonix
+                                // `dedupeProviderVisibleResult`）。并发批次内模型常以相同参数
+                                // 并行调用只读工具，字节一致的输出合并为一行去重标记。
+                                let mut result_content = result_content;
+                                if exec_result.success && !result_content.is_empty() {
+                                    let fingerprint = Self::tool_result_fingerprint(&result_content);
+                                    if let Some(existing_id) = self
+                                        .turn_result_fingerprints
+                                        .get(&fingerprint)
+                                        .cloned()
+                                    {
+                                        result_content = format!(
+                                            "[重复工具结果已省略: 与本轮 tool_call_id={} 的输出完全一致。\
+                                             如需完整内容，可用 read_tool_result 工具按该 ID 分页读取]",
+                                            existing_id
+                                        );
+                                    } else {
+                                        self.turn_result_fingerprints
+                                            .insert(fingerprint, tc.id.clone());
+                                        self.store_tool_result(&tc.id, &result_content);
+                                    }
+                                }
 
                                 // Bug H2 修复：并行工具路径遗漏 E3 审计。
                                 // 注入工具 token 统计（与串行路径 7586 行一致）
@@ -13664,6 +14105,26 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     crate::event_bus::publish_tool_started(sid, &call_id, &tool_name);
                 }
 
+                // I4：同轮只读工具重复调用阻断（流式串行路径，对齐 Reasonix
+                // `tool_call_parse` duplicate blocking）。同一推理轮内，同一只读
+                // 工具以相同参数已成功执行过时，跳过重复执行并提示模型复用首次结果。
+                let dup_key = format!("{}::{}", tool_name, args);
+                if self.is_readonly_tool(&tool_name) {
+                    if let Some(prev_id) = self.turn_executed_calls.get(&dup_key).cloned() {
+                        let dedup_msg = format!(
+                            "[重复工具调用已跳过: 本轮已用相同参数成功执行过 tool_call_id={}，\
+                             结果相同。如需查看完整内容，可用 read_tool_result 工具读取该 ID]",
+                            prev_id
+                        );
+                        warn!(
+                            "同轮重复只读调用 '{}'（参数一致），跳过执行（首次 tool_call_id={}）",
+                            tool_name, prev_id
+                        );
+                        self.messages.push(ChatMessage::tool_result(&call_id, &dedup_msg));
+                        continue;
+                    }
+                }
+
                 // 拦截 task 工具调用，委托给 SubagentManager
                 info!("开始执行工具: {}", tool_name);
                 let result = if tool_name == "task" {
@@ -13707,6 +14168,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             // 成功说明目标可达、方法有效，复位防幻觉失速计数
                             self.state.consecutive_failed_key = None;
                             self.state.consecutive_failed_count = 0;
+                            // I4：记录本轮已成功执行的只读调用（供后续同参数调用复用）
+                            if self.is_readonly_tool(&tool_name) {
+                                self.turn_executed_calls
+                                    .insert(dup_key, call_id.clone());
+                            }
                         } else {
                             // RecoverableError：可恢复错误不记录断路器失败
                             let error_msg = exec_result.error.as_deref().unwrap_or("未知错误");
@@ -13817,6 +14283,30 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             }
                         };
 
+                        // B2：同轮重复工具结果指纹去重（流式串行路径，对齐 Reasonix
+                        // `dedupeProviderVisibleResult`）。同一推理轮内已出现字节一致的
+                        // 成功输出时，后续结果替换为一行去重标记（完整内容按首次
+                        // tool_call_id 保留在全局 store，供 read_tool_result 恢复）。
+                        let mut result_content = result_content;
+                        if exec_result.success && !result_content.is_empty() {
+                            let fingerprint = Self::tool_result_fingerprint(&result_content);
+                            if let Some(existing_id) = self
+                                .turn_result_fingerprints
+                                .get(&fingerprint)
+                                .cloned()
+                            {
+                                result_content = format!(
+                                    "[重复工具结果已省略: 与本轮 tool_call_id={} 的输出完全一致。\
+                                     如需完整内容，可用 read_tool_result 工具按该 ID 分页读取]",
+                                    existing_id
+                                );
+                            } else {
+                                self.turn_result_fingerprints
+                                    .insert(fingerprint, call_id.clone());
+                                self.store_tool_result(&call_id, &result_content);
+                            }
+                        }
+
                         // 编辑后钩子：自动 lint / 自动 test
                         // 借鉴 Aider：文件修改后自动检查代码质量，形成"编辑→检查→修复"闭环
                         let result_content = if exec_result.success && self.is_file_edit_tool(&tool_name) {
@@ -13824,6 +14314,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         } else {
                             result_content
                         };
+
+                        // B1：记录截断前的完整内容，用于判定是否发生截断并附加恢复提示
+                        let result_content_before_cap = result_content.clone();
 
                         // guard_context_overflow：执行期对单条工具输出做预算控制
                         // （借鉴 jcode `guard_context_overflow`，防止单条 grep/cat 撑爆历史）
@@ -13839,6 +14332,21 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             &tool_name,
                             &result_content,
                         );
+
+                        // B1：截断恢复提示（流式串行路径，对齐 Reasonix `session_tool_result`）
+                        // 模型可见内容若被截断/压缩（与本地完整内容不一致），附加一行提示，
+                        // 模型可用 read_tool_result 按 tool_call_id 分页恢复完整内容。
+                        let result_content = if result_content != result_content_before_cap
+                            && !result_content.starts_with("[重复工具结果已省略")
+                        {
+                            format!(
+                                "{}\n\n[完整结果已暂存于本地，可用 read_tool_result 工具读取 \
+                                 tool_call_id={} 的完整内容（分页）]",
+                                result_content, call_id
+                            )
+                        } else {
+                            result_content
+                        };
 
                         self.messages
                             .push(ChatMessage::tool_result(&call_id, &result_content));
@@ -14126,6 +14634,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 执行 4 层压缩管线的前 3 层（规则压缩，无 LLM）
         let result = self.context.compact_pipeline(&mut self.messages);
+        // 压缩后旧 tool_call_id 可能已被摘要折叠，清空保留存储与指纹（B1）
+        cncoder_tools::tool_result_store::clear_results();
+        self.turn_result_fingerprints.clear();
 
         let after_len = self.messages.len();
         let after_tokens = self.context.token_usage();
@@ -14933,6 +15444,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 两者都已在内部重建了压缩后的 builder 状态，故统一同步 compacted_messages，
         // 仅日志与 checkpoint（仅 LLM 摘要存在时保存）不同，避免重复压缩。
         let compact_model = self.model_name().to_string();
+        // C3：压缩请求携带工具 schema（缓存对齐）。锁定的工具快照与主请求一致，
+        // 使压缩请求与主请求共享「系统 + 工具 + 消息」完整前缀，命中输入缓存。
+        let compact_tools = self.tool_definitions().await;
+        let compact_tools_slice: Option<&[ToolDefinition]> =
+            if compact_tools.is_empty() { None } else { Some(&compact_tools) };
         let llm_compact_success = match self
             .context
             .compact_with_llm(
@@ -14940,6 +15456,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 self.provider.as_ref(),
                 &compact_model,
                 directives,
+                compact_tools_slice,
             )
             .await
         {
@@ -16183,7 +16700,7 @@ let compacted_summary_text = match self
     fn is_tool_idempotent(tool_name: &str) -> bool {
         match tool_name {
             // 只读文件工具：幂等
-            "read_file" | "view" | "view_file" => true,
+            "read_file" | "view" | "view_file" | "read_tool_result" => true,
             // 只读搜索工具：幂等
             "search_files" | "search_content" | "grep" | "find" | "glob" => true,
             // 只读列表工具：幂等
@@ -16341,6 +16858,335 @@ let compacted_summary_text = match self
                 | "apply_patch" | "create_file" | "delete_file"
                 | "move_file" | "copy_file"
         )
+    }
+
+    // =========================================================================
+    // D2：语义级写工具重复失败熔断（对齐 Reasonix `repeat_failure_guard.go`）
+    // =========================================================================
+
+    /// 是否为语义级熔断关注的写工具（edit_file / multi_edit / multi_file_edit）
+    ///
+    /// 仅针对「以 old_string 锚点定位」的编辑工具：其失败根因通常是锚点过期
+    /// （内容已变/未找到/不唯一），换 new_string 无法解决，故按 old_string 判重。
+    /// 其他写工具（write_file 全量覆盖等）重复失败由既有 tool_cooldown/连续失败
+    /// 机制处理，不纳入本熔断。
+    fn is_anchor_edit_tool(&self, tool_name: &str) -> bool {
+        matches!(tool_name, "edit_file" | "multi_edit" | "multi_file_edit")
+    }
+
+    /// 从工具参数提取语义签名：`"{tool}\u{0}{path}\u{0}{old_strings}"`
+    ///
+    /// old_strings 用 `\u{1}` 连接（multi_edit 取全部 edits 的 old_string）。
+    /// 归一化 path：相对路径拼接 project_root，统一正斜杠、去 `\\?\`。返回
+    /// `(signature, paths, old_strings)`；解析失败返回 None（不参与熔断）。
+    fn anchor_edit_signature(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<(String, Vec<String>, Vec<String>)> {
+        let file_path = args
+            .get("file_path")
+            .or_else(|| args.get("path"))
+            .or_else(|| args.get("file"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)?;
+
+        // 收集 old_string 锚点
+        let mut old_strings: Vec<String> = Vec::new();
+        match tool_name {
+            "edit_file" => {
+                let old = args
+                    .get("old_string")
+                    .or_else(|| args.get("old_str"))
+                    .or_else(|| args.get("old"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                old_strings.push(old.unwrap_or_default());
+            }
+            "multi_edit" | "multi_file_edit" => {
+                if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+                    for edit in edits {
+                        let old = edit
+                            .get("old_string")
+                            .or_else(|| edit.get("old_str"))
+                            .or_else(|| edit.get("old"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .unwrap_or_default();
+                        old_strings.push(old);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if old_strings.is_empty() || old_strings.iter().all(|s| s.trim().is_empty()) {
+            return None;
+        }
+
+        // 归一化文件路径
+        let normalized = self.normalize_edit_path(&file_path);
+        let signature = format!(
+            "{}\u{0}{}\u{0}{}",
+            tool_name,
+            normalized,
+            sanitize_join_failed_old_strings(&old_strings)
+        );
+        Some((signature, vec![normalized.clone()], old_strings))
+    }
+
+    /// 归一化编辑文件路径（统一正斜杠、去 `\\?\` 扩展前缀，最终用相对片段）
+    ///
+    /// 返回的是相对 project_root 的归一化片段，用于构造稳定语义签名与路径比较。
+    fn normalize_edit_path(&self, raw: &str) -> String {
+        let mut p = raw.trim().to_string();
+        for prefix in ["\\\\?\\", "//?/"] {
+            if let Some(rest) = p.strip_prefix(prefix) {
+                p = rest.to_string();
+                break;
+            }
+        }
+        p = p.replace('\\', "/");
+        let p_trim = p.trim_start_matches('/');
+        let pr = self.project_root.to_string_lossy();
+        let pr_norm = pr.trim_start_matches("\\\\?\\").trim_start_matches("//?/").replace('\\', "/");
+        let pr_norm = pr_norm.trim_end_matches('/');
+        if let Some(stripped) = p_trim.strip_prefix(&format!("{}/", pr_norm)) {
+            return stripped.to_string();
+        }
+        p_trim.to_string()
+    }
+
+    /// 解析写工具失败的错误分类（对齐 `repeatFailureErrorClass`）
+    fn edit_failure_class(tool_name: &str, err_msg: &str) -> String {
+        if !matches!(tool_name, "edit_file" | "multi_edit" | "multi_file_edit") {
+            return err_msg.to_string();
+        }
+        let first = err_msg.lines().next().unwrap_or(err_msg).to_string();
+        let lower = first.to_lowercase();
+        if lower.contains("old_string not found")
+            || lower.contains("old_string 未找到")
+            || lower.contains("找不到 old")
+            || lower.contains("anchor not found")
+            || lower.contains("没有找到")
+        {
+            "old_string_not_found".to_string()
+        } else if lower.contains("old_string is not unique")
+            || lower.contains("不唯一")
+            || lower.contains("multiple matches")
+            || lower.contains("not unique")
+        {
+            "old_string_not_unique".to_string()
+        } else {
+            first
+        }
+    }
+
+    /// 判断是否需要在阻塞前复核文件状态（对齐 `repeatFailurePreviewRechecksState`）
+    fn edit_failure_needs_recheck(tool_name: &str, err_class: &str) -> bool {
+        matches!(tool_name, "edit_file" | "multi_edit" | "multi_file_edit")
+            && (err_class == "old_string_not_found" || err_class == "old_string_not_unique")
+    }
+
+    /// 记录一次写工具失败（对齐 `recordRepeatFailure`）。错误分类变化视为新的失败序列。
+    fn record_write_failure(&mut self, tool_name: &str, args: &serde_json::Value, err_msg: &str) {
+        if !self.is_anchor_edit_tool(tool_name) {
+            return;
+        }
+        let Some((sig, paths, _)) = self.anchor_edit_signature(tool_name, args) else {
+            return;
+        };
+        let err_class = Self::edit_failure_class(tool_name, err_msg);
+        let state_recheck = Self::edit_failure_needs_recheck(tool_name, &err_class);
+        let entry = self.write_failure_records.entry(sig).or_insert(WriteFailureRecord {
+            count: 0,
+            err_class: String::new(),
+            paths,
+            state_recheck,
+        });
+        // 失败分类变化 → 重置序列（不同失败原因另行计数）
+        if entry.err_class != err_class {
+            entry.err_class = err_class;
+            entry.count = 0;
+            entry.state_recheck = state_recheck;
+        }
+        entry.count = entry.count.saturating_add(1);
+        if entry.count >= WRITE_FAILURE_FUSE_THRESHOLD && entry.count == WRITE_FAILURE_FUSE_THRESHOLD {
+            tracing::warn!(
+                "语义级熔断: 写工具 '{}' 同一条 old_string 锚点连续失败 {} 次（分类: {}），\
+                 后续调用将被拦截直至锚点可用",
+                tool_name, entry.count, entry.err_class
+            );
+        }
+    }
+
+    /// 同文件写成功后清除该文件的写失败记录（对齐 `clearRepeatFailuresAfterMutation`）
+    ///
+    /// 对 state_recheck 类（old_string_not_found/not_unique）保留历史，直到复核确认
+    /// 锚点已可用——不同编辑不会让旧锚点自动重新匹配；对普通类失败，同路径写成功
+    /// 即认为失败条件已解除，直接清除。无法推断受影响路径时保守不清除。
+    fn clear_write_failures_after_mutation(&mut self, tool_name: &str, args: &serde_json::Value) {
+        if self.write_failure_records.is_empty() {
+            return;
+        }
+        let mutated_paths: Vec<String> =
+            Self::extract_affected_files(tool_name, args, &self.project_root);
+        if mutated_paths.is_empty() {
+            return; // 无法归因受影响路径，保守保留记录
+        }
+        let keep_state = mutated_paths; // 见下方 retain 语义
+        self.write_failure_records.retain(|_, rec| {
+            if rec.state_recheck {
+                return true; // 交由阻塞前复核决定
+            }
+            !keep_state
+                .iter()
+                .any(|m| rec.paths.iter().any(|p| p == m || m.contains(p) || p.contains(m)))
+        });
+    }
+
+    /// 阻塞前状态复核（对齐 `repeatedFailureBlock` + `Preview` 复核）：读当前文件，
+    /// 若 old_string 锚点当前可精确匹配（找到了且该处可命中），放行并清空记录。
+    async fn recheck_anchor_after_fuse(
+        &self,
+        _tool_name: &str,
+        args: &serde_json::Value,
+        old_strings: &[String],
+    ) -> bool {
+        // 通过 read_file 复核：读文件确认锚点当前可匹配
+        let file_path = args
+            .get("file_path")
+            .or_else(|| args.get("path"))
+            .or_else(|| args.get("file"))
+            .and_then(|v| v.as_str());
+        let Some(file_path) = file_path else {
+            return false;
+        };
+        let mut read_args = serde_json::Map::new();
+        read_args.insert("file_path".into(), serde_json::Value::String(file_path.to_string()));
+        let read_res = self
+            .executor
+            .execute("read_file", &serde_json::Value::Object(read_args))
+            .await;
+        let Ok(read_res) = read_res else {
+            return false;
+        };
+        let content = read_res.content.unwrap_or_default();
+        old_strings
+            .iter()
+            .filter(|o| !o.trim().is_empty())
+            .all(|o| content.contains(&**o))
+    }
+
+    /// 执行写工具前的熔断检查：达到阈值后生成阻塞消息
+    ///
+    /// 返回 `Some(block_msg)` 表示应阻塞该调用；`None` 表示放行。
+    async fn check_write_failure_fuse(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<String> {
+        if !self.is_anchor_edit_tool(tool_name) || self.write_failure_records.is_empty() {
+            return None;
+        }
+        let (sig, _, old_strings) = self.anchor_edit_signature(tool_name, args)?;
+        let record = self.write_failure_records.get(&sig)?;
+        if record.count < WRITE_FAILURE_FUSE_THRESHOLD {
+            return None;
+        }
+        // 状态类失败：阻塞前复核当前文件，锚点已可用则放行并清空记录
+        if record.state_recheck {
+            if self.recheck_anchor_after_fuse(tool_name, args, &old_strings).await {
+                self.write_failure_records.remove(&sig);
+                tracing::info!("语义级熔断复核放行: '{}' 锚点已可重新匹配，清除熔断记录", tool_name);
+                return None;
+            }
+        }
+        let directive = if record.state_recheck {
+            "重新读取当前文件内容，基于最新内容构造新的 old_string；\
+             用 multi_edit 处理相关改动，或更换定位锚点"
+        } else {
+            "更换 old_string 锚点 / 改用多文件编辑 / 直接重写整段，不要用相同参数重试"
+        };
+        Some(format!(
+            "[loop guard] 写工具 '{}' 的这条 old_string 锚点已连续失败 {} 次（分类: {}）。\
+             锚点已过期或不再唯一，继续重试同一 anchor 不会成功。请{directive}，\
+             或把当前遇到的阻塞原因写进最终答复。",
+            tool_name, record.count, record.err_class
+        ))
+    }
+
+    /// 计算写工具「重复成功」签名（对齐 Reasonix `repeatSuccessSignature`）
+    ///
+    /// - 只读工具返回 None（不参与成功循环防护）
+    /// - 同参写工具（write_file/edit_file/multi_edit/multi_file_edit/move_file）：
+    ///   签名 = `"{tool}\u{0}{canonical_args}"`，两次相同参数的调用视为重复成功
+    /// - 写入型 shell 命令（run_command/shell/bash 中带文件写重定向/写入子命令）：
+    ///   签名 = `"shell\u{0}{normalized_command}"`，覆盖「反复执行相同写入命令」的空转
+    fn success_repeat_signature(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<String> {
+        if self.is_readonly_tool(tool_name) {
+            return None;
+        }
+        match tool_name {
+            "write_file" | "edit_file" | "multi_edit" | "multi_file_edit" | "move_file" => {
+                let canonical = serde_json::to_string(args).unwrap_or_default();
+                Some(format!("{}\u{0}{}", tool_name, canonical))
+            }
+            "run_command" | "run_command_shell" | "shell" | "bash" | "cmd" => {
+                let cmd = args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                if is_shell_file_write_command(&cmd) {
+                    Some(format!("shell\u{0}{}", normalize_shell_command(&cmd)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// 执行前检查「重复成功」熔断：同参写工具成功达到阈值后生成阻塞消息
+    ///
+    /// 返回 `Some(block_msg)` 表示应阻塞该调用；`None` 表示放行。
+    fn check_write_success_fuse(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<String> {
+        let sig = self.success_repeat_signature(tool_name, args)?;
+        let count = *self.write_success_records.get(&sig)?;
+        if count < WRITE_SUCCESS_FUSE_THRESHOLD {
+            return None;
+        }
+        Some(format!(
+            "[loop guard] 写工具 '{}' 已用相同参数成功 {} 次（{}）。\
+             同一参数重复执行同一写入不会带来新结果，只会空转消耗 token 或反复写文件。\
+             请改策略：用 edit_file/multi_edit 精改、用 read/run 验证结果，\
+             若确有必要重跑请换用不同参数；或把当前阻塞原因写进最终答复。",
+            tool_name, count, sig
+        ))
+    }
+
+    /// 记录一次写工具「重复成功」计数（仅对成功且非只读、且属于受防护写工具/写型 shell）
+    fn record_write_success(&mut self, tool_name: &str, args: &serde_json::Value) {
+        let Some(sig) = self.success_repeat_signature(tool_name, args) else {
+            return;
+        };
+        let entry = self.write_success_records.entry(sig).or_insert(0);
+        *entry = entry.saturating_add(1);
+        if *entry == WRITE_SUCCESS_FUSE_THRESHOLD {
+            tracing::warn!(
+                "语义级成功熔断: 写工具 '{}' 同参成功 {} 次，下一次同参调用将被拦截",
+                tool_name, *entry
+            );
+        }
     }
 
     /// G9: 记录文件活动到 file_activity 全局追踪器
@@ -17572,7 +18418,8 @@ mod tests {
     use cncoder_models::error::ModelResult;
     use cncoder_models::provider::{ModelProvider, ProviderConfig, ProviderType};
     use cncoder_models::types::{
-        ChatMessage, ChatRequest, ChatResponse, Choice, FunctionCall, ToolCall, Usage,
+        ChatMessage, ChatRequest, ChatResponse, Choice, FunctionCall, FunctionDefinition,
+        ToolCall, ToolDefinition, Usage,
     };
     use cncoder_tools::executor::ToolExecutor;
     use cncoder_tools::registry::ToolRegistry;
@@ -17637,6 +18484,14 @@ mod tests {
     }
 
     impl MockProvider {
+        /// 创建无响应 Mock（仅用于不发起推理的纯函数测试，如工具 schema 归一化）
+        fn new() -> Self {
+            Self {
+                config: ProviderConfig::openai("mock-key"),
+                response: None,
+            }
+        }
+
         /// 创建返回纯文本回复的 Mock
         fn new_with_text_response(text: &str) -> Self {
             Self {
@@ -17831,6 +18686,194 @@ mod tests {
         let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
         let config = AgentLoopConfig::default();
         AgentLoop::new(config, Arc::new(provider), executor)
+    }
+
+    // =======================================================================
+    // D2：语义级写工具重复失败熔断测试（对齐 Reasonix `repeat_failure_guard.go`）
+    // =======================================================================
+
+    /// 构造一个 edit_file 工具参数（new_string 可变化以验证「跨 new_string 判重」）
+    fn anchor_args(file_path: &str, old: &str, new: &str) -> serde_json::Value {
+        serde_json::json!({
+            "file_path": file_path,
+            "old_string": old,
+            "new_string": new,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_write_fuse_same_anchor_across_new_string() {
+        let mut agent = create_test_agent(MockProvider::new());
+        let args_a = anchor_args("src/main.rs", "fn old()", "A");
+        let args_b = anchor_args("src/main.rs", "fn old()", "B");
+
+        for _ in 0..2 {
+            agent.record_write_failure("edit_file", &args_a, "some failure");
+        }
+        // 达到阈值后，即使 new_string 变化（同一 old_string 锚点）也应被拦截
+        let block = agent.check_write_failure_fuse("edit_file", &args_b).await;
+        assert!(block.is_some(), "同 old_string 跨 new_string 变体应被熔断拦截");
+        let msg = block.unwrap();
+        assert!(msg.contains("loop guard"), "消息应含 loop guard 标记，实际: {}", msg);
+    }
+
+    #[tokio::test]
+    async fn test_write_fuse_below_threshold_not_blocked() {
+        let mut agent = create_test_agent(MockProvider::new());
+        agent.record_write_failure("edit_file", &anchor_args("a.rs", "old", "x"), "boom");
+        // 仅 1 次失败 < 阈值(2)，不应拦截
+        let block = agent
+            .check_write_failure_fuse("edit_file", &anchor_args("a.rs", "old", "y"))
+            .await;
+        assert!(block.is_none(), "阈值未达不应拦截: {:?}", block);
+    }
+
+    #[tokio::test]
+    async fn test_write_fuse_class_change_resets_count() {
+        let mut agent = create_test_agent(MockProvider::new());
+        let args = anchor_args("a.rs", "old", "x");
+        // 同一锚点两次错误分类 A
+        agent.record_write_failure("edit_file", &args, "errA");
+        agent.record_write_failure("edit_file", &args, "errA");
+        let block = agent.check_write_failure_fuse("edit_file", &args).await;
+        assert!(block.is_some());
+
+        // 错误分类变化 → 序列重置，count 回到 1，不再拦截（非状态类）
+        agent.record_write_failure("edit_file", &args, "errB");
+        let block = agent.check_write_failure_fuse("edit_file", &args).await;
+        assert!(block.is_none(), "错误分类变化应重置失败序列");
+    }
+
+    #[test]
+    fn test_write_fuse_anchor_error_classification() {
+        assert_eq!(
+            AgentLoop::edit_failure_class("edit_file", "old_string not found: xxx"),
+            "old_string_not_found"
+        );
+        assert_eq!(
+            AgentLoop::edit_failure_class("edit_file", "old_string is not unique"),
+            "old_string_not_unique"
+        );
+        // 普通错误 → 原样首行，且不触发状态复核
+        let cls = AgentLoop::edit_failure_class("edit_file", "permission denied");
+        assert_eq!(cls, "permission denied");
+        assert!(!AgentLoop::edit_failure_needs_recheck("edit_file", &cls));
+        assert!(AgentLoop::edit_failure_needs_recheck(
+            "edit_file",
+            "old_string_not_found"
+        ));
+    }
+
+    // =======================================================================
+    // S2：写工具「重复成功」熔断测试（对齐 Reasonix `repeatedSuccessBlock`）
+    // =======================================================================
+
+    fn write_args(path: &str) -> serde_json::Value {
+        serde_json::json!({ "file_path": path, "content": "same" })
+    }
+
+    #[test]
+    fn test_success_signature_skips_readonly() {
+        let agent = create_test_agent(MockProvider::new());
+        assert!(agent
+            .success_repeat_signature("read_file", &write_args("a.rs"))
+            .is_none());
+        assert!(agent
+            .success_repeat_signature("search_files", &write_args("."))
+            .is_none());
+    }
+
+    #[test]
+    fn test_success_signature_for_write_and_shell() {
+        let agent = create_test_agent(MockProvider::new());
+        // 写工具（同参）→ Some，且两次相同参数得到相同签名
+        let a = agent
+            .success_repeat_signature("write_file", &write_args("a.rs"))
+            .unwrap();
+        let b = agent
+            .success_repeat_signature("write_file", &write_args("a.rs"))
+            .unwrap();
+        assert_eq!(a, b);
+
+        // 写型 shell → Some
+        let shell_args = serde_json::json!({ "command": "echo x > out.txt" });
+        assert!(agent
+            .success_repeat_signature("run_command_shell", &shell_args)
+            .is_some());
+        // 非写型 shell → None
+        let read_args = serde_json::json!({ "command": "Get-ChildItem" });
+        assert!(agent
+            .success_repeat_signature("run_command_shell", &read_args)
+            .is_none());
+    }
+
+    #[test]
+    fn test_write_success_fuse_blocks_after_threshold() {
+        let mut agent = create_test_agent(MockProvider::new());
+        let args = write_args("a.rs");
+        assert!(agent.check_write_success_fuse("write_file", &args).is_none());
+        agent.record_write_success("write_file", &args);
+        assert!(agent.check_write_success_fuse("write_file", &args).is_none());
+        agent.record_write_success("write_file", &args);
+        assert!(agent.check_write_success_fuse("write_file", &args).is_none());
+        // 第三次成功达到阈值？阈值=3，检查发生在第4次（count>=3 时拦截）
+        agent.record_write_success("write_file", &args);
+        assert!(
+            agent.check_write_success_fuse("write_file", &args).is_some(),
+            "同参成功达阈值后应拦截"
+        );
+    }
+
+    #[test]
+    fn test_write_success_fuse_resets_per_turn() {
+        let mut agent = create_test_agent(MockProvider::new());
+        let args = write_args("a.rs");
+        agent.record_write_success("write_file", &args);
+        agent.record_write_success("write_file", &args);
+        agent.write_success_records.clear();
+        assert!(agent.check_write_success_fuse("write_file", &args).is_none());
+    }
+
+    #[test]
+    fn test_shell_write_command_detection() {
+        assert!(is_shell_file_write_command("echo hello > a.txt"));
+        assert!(is_shell_file_write_command("cat > b.md"));
+        assert!(is_shell_file_write_command(">> log.txt echo x"));
+        assert!(is_shell_file_write_command("Set-Content -Path out.txt -Value x"));
+        assert!(is_shell_file_write_command("printf '%s' x | tee c.txt"));
+        assert!(!is_shell_file_write_command("Get-ChildItem"));
+        assert!(!is_shell_file_write_command("git status"));
+        assert!(!is_shell_file_write_command("cat a.txt"));
+        assert_eq!(normalize_shell_command("  echo   hello   > a.txt "), "echo hello > a.txt");
+    }
+
+    #[test]
+    fn test_write_fuse_cleared_on_path_mutation() {
+        let mut agent = create_test_agent(MockProvider::new());
+        agent.record_write_failure("edit_file", &anchor_args("src/main.rs", "old", "x"), "boom");
+        assert_eq!(agent.write_failure_records.len(), 1);
+
+        // 同文件 write_file 成功后清除该路径的（非状态类）熔断记录
+        let write_args = serde_json::json!({"file_path": "src/main.rs", "content": "..."});
+        agent.clear_write_failures_after_mutation("write_file", &write_args);
+        assert_eq!(
+            agent.write_failure_records.len(),
+            0,
+            "同路径写成功后应清除普通类熔断记录"
+        );
+    }
+
+    #[test]
+    fn test_write_fuse_state_recheck_record_kept_until_recheck() {
+        let mut agent = create_test_agent(MockProvider::new());
+        agent.record_write_failure("edit_file", &anchor_args("a.rs", "old", "x"), "old_string not found");
+        assert_eq!(agent.write_failure_records.len(), 1);
+        let rec = agent.write_failure_records.values().next().unwrap();
+        assert!(rec.state_recheck, "old_string_not_found 应标记为需复核");
+        // 同路径写成功不应清除状态复核记录（交由阻塞前复核决定）
+        let write_args = serde_json::json!({"file_path": "a.rs", "content": "..."});
+        agent.clear_write_failures_after_mutation("write_file", &write_args);
+        assert_eq!(agent.write_failure_records.len(), 1, "状态复核记录应保留");
     }
 
     /// 测试 Agent 初始状态
@@ -18773,6 +19816,7 @@ mod tests {
         assert!(AgentLoop::is_tool_idempotent("glob"));
         assert!(AgentLoop::is_tool_idempotent("list_files"));
         assert!(AgentLoop::is_tool_idempotent("resolve_uri"));
+        assert!(AgentLoop::is_tool_idempotent("read_tool_result"));
 
         // 有副作用的工具：非幂等
         assert!(!AgentLoop::is_tool_idempotent("write_file"));
@@ -18789,6 +19833,198 @@ mod tests {
 
         // 未知工具：保守不重试
         assert!(!AgentLoop::is_tool_idempotent("unknown_tool"));
+    }
+
+    /// A3：工具 schema 排序归一化字节稳定性测试（对齐 Reasonix `normalizeToolSchemas`）
+    ///
+    /// 工具注册表底层为 HashMap，迭代顺序不确定。若工具列表按注册顺序导出，
+    /// 跨进程/跨会话的字节序列会漂移，破坏 provider 前缀缓存命中。
+    /// 本测试验证：无论以何种顺序注册，`deduplicate_tools` 输出的序列化字节
+    /// 完全一致（确定性缓存前缀）；排序键为「名称 → 描述 → 参数 JSON」三级。
+    #[test]
+    fn test_tool_schema_normalization_byte_stability() {
+        fn tool(name: &str, description: &str, params: serde_json::Value) -> ToolDefinition {
+            ToolDefinition {
+                tool_type: "function".to_string(),
+                function: FunctionDefinition {
+                    name: name.to_string(),
+                    description: description.to_string(),
+                    parameters: params,
+                },
+                cache_control: None,
+            }
+        }
+
+        // 三个工具：名称、描述、参数各不相同（含描述/参数顺序不同的场景）
+        let tools = vec![
+            tool("b_tool", "描述 B", serde_json::json!({"type": "object"})),
+            tool(
+                "a_tool",
+                "描述 A",
+                serde_json::json!({"type": "object", "properties": {"x": {"type": "string"}}}),
+            ),
+            tool("c_tool", "描述 C", serde_json::json!({"type": "object", "required": ["y"]})),
+        ];
+
+        let agent = create_test_agent(MockProvider::new());
+        let normalized = agent.deduplicate_tools(tools.clone());
+        assert_eq!(normalized.len(), 3);
+        // 三级排序：名称升序
+        assert_eq!(normalized[0].function.name, "a_tool");
+        assert_eq!(normalized[1].function.name, "b_tool");
+        assert_eq!(normalized[2].function.name, "c_tool");
+
+        // 乱序注册 → 序列化字节一致
+        let mut reversed = tools.clone();
+        reversed.reverse();
+        let normalized_rev = agent.deduplicate_tools(reversed);
+        let json_a = serde_json::to_vec(&normalized).unwrap();
+        let json_b = serde_json::to_vec(&normalized_rev).unwrap();
+        assert_eq!(json_a, json_b, "不同注册顺序必须产出字节一致的 schema 序列");
+    }
+
+    /// A3：同描述/同参数工具在不同注册顺序下字节仍一致（三级排序兜底）
+    ///
+    /// 仅按名称排序时，若两个工具的描述/参数因注册顺序不同而字节不同，
+    /// 序列仍会漂移。三级排序（name → description → parameters）兜底覆盖。
+    #[test]
+    fn test_tool_schema_normalization_three_level_sort() {
+        fn tool(name: &str, description: &str, params: serde_json::Value) -> ToolDefinition {
+            ToolDefinition {
+                tool_type: "function".to_string(),
+                function: FunctionDefinition {
+                    name: name.to_string(),
+                    description: description.to_string(),
+                    parameters: params,
+                },
+                cache_control: None,
+            }
+        }
+
+        // 同名工具去重保留排序后第一个；描述/参数参与排序不影响名称去重结果
+        let tools = vec![
+            tool("read_file", "读取文件 B", serde_json::json!({"type": "object"})),
+            tool("grep", "搜索 A", serde_json::json!({"type": "object"})),
+            tool("read_file", "读取文件 A", serde_json::json!({"type": "object"})),
+        ];
+        let agent = create_test_agent(MockProvider::new());
+        let normalized = agent.deduplicate_tools(tools);
+        // 名称去重：read_file 只保留一个；排序后 a...g...r 顺序
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized[0].function.name, "grep");
+        assert_eq!(normalized[1].function.name, "read_file");
+    }
+
+    /// A3：同一工具 schema 的描述顺序不同 → 序列化字节仍稳定
+    ///
+    /// 模拟"描述字符串相同但注册顺序相反"的边界场景，验证三级排序后的
+    /// 字节序列与注册顺序无关。
+    #[test]
+    fn test_tool_schema_normalization_desc_order_irrelevant() {
+        fn tool(name: &str, description: &str) -> ToolDefinition {
+            ToolDefinition {
+                tool_type: "function".to_string(),
+                function: FunctionDefinition {
+                    name: name.to_string(),
+                    description: description.to_string(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+                cache_control: None,
+            }
+        }
+
+        let forward = vec![
+            tool("z_tool", "描述 Z"),
+            tool("a_tool", "描述 A"),
+            tool("m_tool", "描述 M"),
+        ];
+        let shuffled = vec![
+            tool("m_tool", "描述 M"),
+            tool("z_tool", "描述 Z"),
+            tool("a_tool", "描述 A"),
+        ];
+
+        let agent = create_test_agent(MockProvider::new());
+        let nf = agent.deduplicate_tools(forward);
+        let ns = agent.deduplicate_tools(shuffled);
+        assert_eq!(
+            serde_json::to_vec(&nf).unwrap(),
+            serde_json::to_vec(&ns).unwrap(),
+            "描述相同的工具在不同注册顺序下字节序列必须一致"
+        );
+    }
+
+    /// D1：deduplicate_tools 深度归一化（对齐 Reasonix CanonicalizeSchema）
+    ///
+    /// MCP 服务器常输出 `parameters: null` / 空参数 / OpenAPI 风格 `required: true`
+    /// 等非规范 schema，导致严格 provider HTTP 400 且缓存前缀字节不稳定。
+    /// 归一化后：null → `{"properties":{},"type":"object"}`、非法 required 剔除，
+    /// 且乱序注册仍产出字节一致的工具列表。
+    #[test]
+    fn test_dedup_canonicalizes_nonstandard_schemas() {
+        fn tool(name: &str, params: serde_json::Value) -> ToolDefinition {
+            ToolDefinition {
+                tool_type: "function".to_string(),
+                function: FunctionDefinition {
+                    name: name.to_string(),
+                    description: "工具".to_string(),
+                    parameters: params,
+                },
+                cache_control: None,
+            }
+        }
+
+        // 含 null 参数、空对象参数、OpenAPI 非法 required 的工具
+        let tools = vec![
+            tool("mcp_null", serde_json::Value::Null),
+            tool("mcp_empty", serde_json::json!({})),
+            tool(
+                "mcp_openapi_required",
+                serde_json::json!({"type": "object", "required": true}),
+            ),
+        ];
+
+        let agent = create_test_agent(MockProvider::new());
+        let normalized = agent.deduplicate_tools(tools);
+
+        // null/空参数 → 空 object schema（不再泄漏 null）
+        for t in &normalized {
+            assert!(
+                !t.function.parameters.is_null(),
+                "{} 的 null 参数必须被归一化",
+                t.function.name
+            );
+            assert_eq!(
+                t.function.parameters.get("type").and_then(|v| v.as_str()),
+                Some("object"),
+                "{} 必须注入 type=object",
+                t.function.name
+            );
+        }
+        // 非法 required:true 被剔除
+        let openapi = normalized
+            .iter()
+            .find(|t| t.function.name == "mcp_openapi_required")
+            .unwrap();
+        assert!(
+            openapi.function.parameters.get("required").is_none(),
+            "OpenAPI 风格 required:true 应被删除"
+        );
+        assert!(
+            openapi.function.parameters.get("properties").is_some(),
+            "object schema 应注入 properties"
+        );
+
+        // 乱序注册 → 字节一致（归一化 + 三级排序后完全确定）
+        let mut reversed = normalized.clone();
+        reversed.reverse();
+        let agent2 = create_test_agent(MockProvider::new());
+        let normalized_rev = agent2.deduplicate_tools(reversed);
+        assert_eq!(
+            serde_json::to_vec(&normalized).unwrap(),
+            serde_json::to_vec(&normalized_rev).unwrap(),
+            "非规范 schema 归一化后跨注册顺序字节必须一致"
+        );
     }
 
     // ===================================================================

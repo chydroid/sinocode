@@ -4,6 +4,28 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.233] - 2026-09-08
+
+### 输入缓存深层对齐与工具调用防御（借鉴 DeepSeek-Reasonix）
+
+将输入缓存对齐从「概要指令对齐」推进到「session-context 信封」级别，并补齐工具调用侧的重复成败熔断与 bash 写文件防护。全部测试通过，无编译警告。
+
+**session-context 信封（新增 session_context.rs / agent.rs / context.rs）：**
+- 新增 session-context 信封机制：将运行态快照（环境 / 工作区 / 背景记忆）封装成一条带 SHA-256 digest 的独立 user 消息，插在对话历史最前方，紧邻用户轮之前。
+- 系统提示前置注入 PolicyBlock，声明信封为「最新后台事实」，可覆盖早前信封但绝不覆盖系统提示或用户当前请求。
+- 信封按「稳定段在前」渲染（Environment → Workspace → Background memory），后面的段变化时前面的稳定段仍能复用前缀缓存。
+- 每轮组装时先移除上一轮注入的信封（按内容精确识别），再注入 fresh 信封，防止跨轮累积。
+- 背景记忆从动态系统段移入信封承载，逐轮系统前缀保持字节稳定、信封块单独缓存对齐。
+- 压缩请求 / 后台摘要请求通过前缀重放已组装消息列表，同样携带信封，与主请求共享完整缓存前缀。
+
+**写工具重复成败熔断（agent.rs）：**
+- 新增语义级写工具「重复成功」熔断：write_file / edit_file / multi_edit / multi_file_edit / move_file 及写入型 bash 命令，按「工具名 + 参数语义签名」检测重复成功，达到阈值（3 次）后阻塞并提示换策略，防止反复写文件空转。
+- bash 写文件命令识别（`is_shell_file_write_command`）：识别 `cat > / <<`、`echo > / >>`、`sed -i`、`tee`、`curl -o` 等写入型命令，纳入成败熔断签名。
+
+**工具结果全局保留存储（新增 tool_result_store.rs / executor.rs）：**
+- 进程级全局存储，按 tool_call_id 索引完整工具结果（容量上限防膨胀），支持被截断后按需读取恢复。
+- FIFO 插入顺序淘汰，确定性可测试（修复 HashMap 迭代顺序导致的不确定淘汰）。
+
 ## [CLI/GUI 1.0.232] - 2026-09-07
 
 ### 输入缓存对齐与上下文压缩策略升级（借鉴 DeepSeek-Reasonix）

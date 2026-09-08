@@ -30,6 +30,7 @@ pub mod code_metrics;
 pub mod codegraph_tools;
 pub mod snippet_manager;
 pub mod test_gen;
+pub mod tool_result_store;
 pub mod tool_search;
 pub mod types;
 pub mod uri_resolver;
