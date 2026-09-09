@@ -5030,6 +5030,15 @@ async fn execute_edit_file(
         }
     };
 
+    // 内容过期检测（与 multi_edit 对齐）：比对本次读取内容与上次 read/write 记录的指纹，
+    // 不一致说明模型基于旧内容编辑（文件已被其他工具或外部修改）。用于在匹配失败时明示根因。
+    let file_was_stale = is_file_content_stale(context, &full_path, &content);
+    let stale_hint = if file_was_stale {
+        "检测到文件内容自上次读取后已过期（可能被其他工具或外部修改），请先 read_file 获取最新内容后再编辑"
+    } else {
+        ""
+    };
+
     // 查找 old_str 的匹配次数
     let match_count = content.matches(old_str).count();
 
@@ -5179,9 +5188,13 @@ async fn execute_edit_file(
             });
         } else {
             // 精确和模糊匹配都失败，返回附近行内容帮助模型修正
-            let mut hint = "未找到匹配内容（大小写不敏感、忽略缩进的模糊匹配也失败）。".to_string();
-            hint.push_str("\n【根本原因】目标片段已被之前的编辑修改，或缩进/换行与当前文件内容不一致。\n");
-            hint.push_str("【解决方案】\n");
+            let mut hint =
+                format!("未找到匹配内容（文件 '{}'，大小写不敏感、忽略缩进的模糊匹配也失败）。", full_path.display());
+            hint.push_str("\n【根本原因】目标片段已被之前的编辑修改，或缩进/换行与当前文件内容不一致。");
+            if file_was_stale {
+                hint.push_str(&format!("\n[过期提示] {}", stale_hint));
+            }
+            hint.push_str("\n【解决方案】\n");
             hint.push_str("1. 重新读取文件最新内容：read_file(file_path=\"{path}\")\n");
             hint.push_str("2. 从最新内容中复制要替换的精确文本作为 old_str\n");
             hint.push_str("3. 如果文件较大，先 read_file_lines 查看相关行范围\n");
@@ -5240,6 +5253,13 @@ async fn execute_edit_file(
         new_preview,
         context_block
     );
+    // 内容过期时，本次已自动重读磁盘最新内容后再编辑；在成功结果中明确告知，
+    // 让模型意识到其先前读取的内容已失效（与 multi_edit 行为完全一致）。
+    let summary = if file_was_stale {
+        format!("{}\n\n[过期提示] {}", summary, stale_hint)
+    } else {
+        summary
+    };
 
     // CodeGraph 主动索引
     spawn_codegraph_index_for_files(
@@ -18604,6 +18624,94 @@ mod tests {
         assert!(result2.is_ok(), "再次编辑不应误报过期: {:?}", result2);
         let summary2 = result2.unwrap().content.unwrap_or_default();
         assert!(!summary2.contains("过期"), "不应出现过期提示: {}", summary2);
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_stale_reports_accurate_reason() {
+        // edit_file 内容过期时，匹配失败的原因应包含 [过期提示] 与具体文件路径，
+        // 让模型/用户能直接看到"文件已被外部修改"这一准确根因（而非泛化文案）。
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("stale.txt");
+        std::fs::write(&file_path, "hello world").unwrap();
+
+        let context = test_context(temp_dir.path());
+        // 首次 read 记录指纹（模型基于"hello world"）
+        let _ = execute_read_file(
+            &serde_json::json!({"file_path": "stale.txt"}),
+            &context,
+        )
+        .await;
+
+        // 外部把文件改为 "goodbye world"，使上次读取的内容过期
+        std::fs::write(&file_path, "goodbye world").unwrap();
+
+        // 模型仍按旧内容提交 old_str="hello"
+        let result = execute_edit_file(
+            &serde_json::json!({
+                "file_path": "stale.txt",
+                "old_str": "hello",
+                "new_str": "HELLO"
+            }),
+            &context,
+        )
+        .await;
+        let err = result.err().expect("匹配过期内容应失败");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("[过期提示]"),
+            "过期时原因应包含 [过期提示]: {}",
+            msg
+        );
+        assert!(
+            msg.contains("stale.txt"),
+            "原因应包含具体文件路径: {}",
+            msg
+        );
+        // 文件未被误改
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "goodbye world");
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_stale_autorescues_by_reediting_latest() {
+        // 文件过期但 old_str 仍存在于最新内容时：工具应自动重读磁盘最新内容后再编辑，
+        // 直接成功（不报错），并在结果中附 [过期提示]，让模型知晓其先前读取已失效。
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("auto.txt");
+        std::fs::write(&file_path, "hello world").unwrap();
+
+        let context = test_context(temp_dir.path());
+        // 首次 read 记录指纹（模型基于 old "hello world"）
+        let _ = execute_read_file(
+            &serde_json::json!({"file_path": "auto.txt"}),
+            &context,
+        )
+        .await;
+
+        // 外部在中间插入内容，old_str="hello" 仍在最新内容里
+        std::fs::write(&file_path, "hello brave world").unwrap();
+
+        // 直接编辑：应基于最新内容成功替换，而非因内容过期而失败
+        let result = execute_edit_file(
+            &serde_json::json!({
+                "file_path": "auto.txt",
+                "old_str": "hello",
+                "new_str": "HELLO"
+            }),
+            &context,
+        )
+        .await;
+        assert!(result.is_ok(), "过期但 old_str 存在时应自动重读后编辑成功: {:?}", result);
+        let summary = result.unwrap().content.unwrap_or_default();
+        assert!(
+            summary.contains("[过期提示]"),
+            "成功结果应附 [过期提示] 告知内容已过期重读: {}",
+            summary
+        );
+        // 基于最新内容（而非过期内容）完成编辑
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "HELLO brave world"
+        );
     }
 
     // ── multi_file_edit 工具测试 ──

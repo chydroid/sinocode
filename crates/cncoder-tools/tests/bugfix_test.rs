@@ -35,6 +35,7 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         current_tool_name: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
+        file_fingerprints: Default::default(),
     };
     ToolExecutor::new(registry, context)
 }
@@ -64,6 +65,7 @@ fn create_plan_mode_executor(working_dir: &std::path::Path) -> ToolExecutor {
         current_tool_name: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
+        file_fingerprints: Default::default(),
     };
     ToolExecutor::new(registry, context)
 }
@@ -497,3 +499,4 @@ fn test_tool_execution_result_success_semantics() {
     assert!(result.error.is_none(), "success 结果不应有 error 字段");
     assert_eq!(result.tool_name, "test_tool");
 }
+

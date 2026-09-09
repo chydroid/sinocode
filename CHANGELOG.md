@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.245] - 2026-09-09
+
+### 改进：edit_file / multi_edit 工具调用失败的准确原因展示与过期提示
+
+- **前端（`gui/src/components/ChatPanel.tsx`）**：工具调用失败的"准确原因"现直接内联显示在工具卡片标题行（`失败：<原因首行>`，超出省略、悬停看全文），不再只显示泛泛的"失败"或 `edit_file执行未成功（路径）` 这类无信息的兜底文案；展开卡片仍展示完整失败原因。
+- **后端（`crates/cncoder-tools/src/executor.rs`）**：`edit_file` 对齐 `multi_edit` 增加文件内容过期检测——当模型基于过期内容编辑导致匹配失败时，失败原因明确标注 `[过期提示]`（"文件内容自上次读取后已过期，可能被其他工具或外部修改，请先 read_file 再编辑"）；"未找到匹配内容"的提示同步带上具体文件路径，避免套话模板。过期但 `old_str` 仍在最新内容中时直接编辑成功，在成功结果中附 `[过期提示]` 告知模型已自动重读。
+- 新增回归测试：`test_edit_file_stale_reports_accurate_reason`（过期时原因含 `[过期提示]` 与文件路径、文件未被误改）、`test_edit_file_stale_autorescues_by_reediting_latest`（过期但匹配仍在时自动重读后编辑成功）。
+
+### 修复：会话文件变动列表只显示部分文件、行数统计只算一条
+
+- **根因**：`checkpoint::record_session_change` 以原始 `file_path` 为 HashMap key，同一文件在不同工具路径/不同调用方分别传入相对路径（`test/foo.dart`）与绝对路径（`E:/.../test/foo.dart`），导致 session_changes.json 里同文件存储两条条目。前端 `ChatPanel.tsx` 的旧去重逻辑又仅按"basename（最后一段文件名）"作 key 合并，合并后只保留其中一条的行数，其余文件在汇总条显示为零或只算一条。
+- **后端修复（`crates/cncoder-core/src/checkpoint.rs`）**：新增 `normalize_to_project_relative` 辅助函数，`record_session_change` 写入前先归一化（绝对路径剥离 project_root 前缀、分隔符统一正斜杠），`session_changes()` 读取时再次归一并合并历史遗留的相对/绝对双条目，必要时回写覆盖 session_changes.json。
+- **前端修复（`gui/src/components/ChatPanel.tsx`）**：去重改为用"完整规范化路径（正斜杠 + 小写）"作 key，跨目录同名文件不再被误合并；遇到绝对/相对两条 key 指向同一文件时优先保留相对路径那条。
+
+### 修复：集成测试 ToolContext 缺少 `file_fingerprints` 字段
+
+- `ToolContext` 1.0.236 新增 `file_fingerprints` 字段后，多处集成/工具测试仍按旧结构初始化，编译报错 `missing field 'file_fingerprints'`。为 `cncoder-core/tests/integration/tools_test.rs`、`cncoder-tools/tests/bugfix_test.rs`、`cncoder-server/src/main.rs` 等文件补齐 `file_fingerprints: Default::default(),`。
+
 ## [CLI/GUI 1.0.244] - 2026-09-09
 
 ### 新增：持久轨迹与用量核算（对齐 Reasonix `trajectory` 与 `usagecatalog`）

@@ -1458,6 +1458,23 @@ fn count_diff_lines(old_content: &str, new_content: &str) -> (usize, usize) {
     (added, removed)
 }
 
+/// 将任意文件路径（绝对/相对/反斜杠）规范化为项目根相对路径（正斜杠）。
+/// 若输入已是相对路径（不匹配 project_root），则只做分隔符规范化；
+/// 若是绝对路径且落在 project_root 下，则剥离 project_root 前缀。
+fn normalize_to_project_relative(file_path: &str, project_root: &std::path::Path) -> String {
+    let normalized_slashes = file_path.replace('\\', "/");
+    let p = std::path::Path::new(&normalized_slashes);
+    if p.is_absolute() {
+        if let Ok(rel) = p.strip_prefix(project_root) {
+            rel.to_string_lossy().replace('\\', "/")
+        } else {
+            normalized_slashes
+        }
+    } else {
+        normalized_slashes
+    }
+}
+
 // =============================================================================
 // CheckpointCallback 实现
 // =============================================================================
@@ -1580,18 +1597,25 @@ impl CheckpointCallbackWrapper {
     /// 保证后续 diff/还原都基于"本次修改前"的状态。
     /// 该写操作在工具真正写文件前调用（钩子），此时若目标文件尚不存在，
     /// 说明它是本轮"新增"文件，标记 was_new=true，使其统计为"新增"而非"修改"。
+    ///
+    /// 路径规范化（R3-DEDUPE-FIX）：无论调用方传入相对/绝对路径，均统一归为
+    /// 项目根相对路径（正斜杠）作为 HashMap key，避免同文件在 session_changes
+    /// 中同时存"相对"和"绝对"两条记录，导致前端只显示其中一条、行数统计
+    /// 丢失其他文件。
     pub fn record_session_change(&self, file_path: &str, checkpoint_id: &str) {
-        let is_new = !self.inner.project_root().join(file_path).exists();
+        let normalized = normalize_to_project_relative(file_path, self.inner.project_root());
+        // was_new 判定以规范化后的相对路径为准（磁盘不存在 = 新增）
+        let is_new = !self.inner.project_root().join(&normalized).exists();
         let now = Utc::now().timestamp_millis() as u64;
         {
             let mut map = self
                 .session_changes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            map.entry(file_path.to_string())
+            map.entry(normalized.clone())
                 .and_modify(|c| c.last_modified = now)
                 .or_insert_with(|| SessionFileChange {
-                    file_path: file_path.to_string(),
+                    file_path: normalized.clone(),
                     baseline_checkpoint_id: checkpoint_id.to_string(),
                     was_new: is_new,
                     last_modified: now,
@@ -1601,19 +1625,48 @@ impl CheckpointCallbackWrapper {
     }
 
     /// 获取本次会话中被修改的文件及基线检查点 ID 列表
+    ///
+    /// R3-DEDUPE-FIX：加载时对每条记录的 file_path 再做一次规范化，
+    /// 合并历史遗留的"同文件多条相对/绝对路径键"到一条（取较早/较可信的基线）。
     pub fn session_changes(&self) -> Vec<SessionFileChange> {
         let map = self
             .session_changes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut items: Vec<SessionFileChange> = map
-            .iter()
-            .map(|(k, v)| {
-                let mut c = v.clone();
-                c.file_path = k.clone();
-                c
-            })
-            .collect();
+        let project_root = self.inner.project_root();
+
+        // 先规范化每条记录的 key/file_path，再以规范化路径为键做二次合并
+        let mut merged: std::collections::BTreeMap<String, SessionFileChange> = std::collections::BTreeMap::new();
+        for (k, v) in map.iter() {
+            let norm = normalize_to_project_relative(k, project_root);
+            let mut entry = v.clone();
+            entry.file_path = norm.clone();
+            match merged.get_mut(&norm) {
+                Some(existing) => {
+                    // 保留较老（先写）的基线检查点与 was_new 标记；last_modified 取较新
+                    if entry.last_modified > existing.last_modified {
+                        existing.last_modified = entry.last_modified;
+                    }
+                }
+                None => {
+                    merged.insert(norm, entry);
+                }
+            }
+        }
+        // 若规范化合并改变了 map 的形状，立即回写以免后续仍存双条目
+        if merged.len() != map.len() {
+            drop(map); // 先释放锁才能重新获取 mut
+            let mut guard = self
+                .session_changes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.clear();
+            guard.extend(merged.iter().map(|(k, v)| (k.clone(), v.clone())));
+            drop(guard);
+            self.persist_session_changes();
+        }
+
+        let mut items: Vec<SessionFileChange> = merged.into_values().collect();
         // 按最近修改时间倒序，保证前端"最近修改的 3 个文件"语义
         items.sort_by_key(|b| std::cmp::Reverse(b.last_modified));
         items

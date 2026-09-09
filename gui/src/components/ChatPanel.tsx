@@ -726,26 +726,30 @@ const TaskSummaryCard = memo(function TaskSummaryCard({
   const refresh = useCallback(async () => {
     try {
       const data = await invoke<SessionChangesDto>("get_session_changes");
-      // 文件去重：如果同一文件同时出现相对路径和绝对路径，保留相对路径
+      // 文件去重：对每个 filePath 做正斜杠规范化；用完整相对路径作 key（而非仅 basename），
+      // 避免不同目录下同名文件被误合并；key 再统一小写以兼容 Windows 大小写不敏感文件系统。
       if (data.files.length > 1) {
-        const seen = new Set<string>();
-        const deduped: SessionFileChangeDto[] = [];
+        const seen = new Map<string, SessionFileChangeDto>();
         for (const f of data.files) {
-          // 用正斜杠统一路径分隔符
           const normalized = f.filePath.replace(/\\/g, "/");
-          // 提取最后一段作为 key（相同文件名视为同一文件）
-          const key = normalized.split("/").filter(Boolean).pop() || normalized;
-          if (!seen.has(key)) {
-            seen.add(key);
-            deduped.push({ ...f, filePath: normalized });
+          const key = normalized.toLowerCase();
+          const existing = seen.get(key);
+          if (!existing) {
+            seen.set(key, { ...f, filePath: normalized });
+          } else {
+            // 两个 path 键落到同一文件 → 保留 filePath 更"干净"的那条（优先相对路径）
+            const keep = /^[A-Za-z]:\//.test(existing.filePath) && !/^[A-Za-z]:\//.test(normalized)
+              ? { ...f, filePath: normalized }
+              : existing;
+            seen.set(key, keep);
           }
         }
-        data.files = deduped;
-        // 重新统计文件变更类型
+        data.files = [...seen.values()];
+        // 重新统计文件变更类型（因为合并了条目）
         data.modifiedCount = 0;
         data.addedCount = 0;
         data.deletedCount = 0;
-        for (const f of deduped) {
+        for (const f of data.files) {
           if (f.diffType === "Added") data.addedCount++;
           else if (f.diffType === "Deleted") data.deletedCount++;
           else data.modifiedCount++;
@@ -1364,8 +1368,13 @@ const MessageItem = memo(
                 <span className={`font-mono ${item.status === "error" ? (selfCorrected || softRecoverable ? "text-text-secondary" : "text-error") : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
                 {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
                 {item.status === "success" && <span className="text-success">{t("chat.tool.success")}</span>}
-                {item.status === "error" && !selfCorrected && (item.errorReason ? (
-                  <span className={softRecoverable ? "text-text-secondary" : "text-error"}>{t("chat.tool.error")}</span>
+                {item.status === "error" && !selfCorrected && (errorReasonText ? (
+                  <span
+                    className={`inline-block max-w-[30em] truncate align-middle ${softRecoverable ? "text-text-secondary" : "text-error"}`}
+                    title={errorReasonText}
+                  >
+                    {t("chat.tool.error")}：{(errorReasonText.split("\n")[0] || "").trim()}
+                  </span>
                 ) : (
                   <span className="text-text-secondary">{getFallbackErrorText()}</span>
                 ))}

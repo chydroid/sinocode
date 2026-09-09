@@ -540,6 +540,7 @@ mod tests {
             current_tool_name: Default::default(),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,
+        file_fingerprints: Default::default(),
         };
         let executor = std::sync::Arc::new(cncoder_tools::executor::ToolExecutor::new(
             registry,
@@ -633,3 +634,4 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::OK);
     }
 }
+

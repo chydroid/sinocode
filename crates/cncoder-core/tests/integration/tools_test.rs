@@ -37,6 +37,7 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         current_tool_name: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
+        file_fingerprints: Default::default(),
     };
     ToolExecutor::new(registry, context)
 }
