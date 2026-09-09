@@ -2419,6 +2419,34 @@ mod tests {
     }
 
     #[test]
+    fn test_unified_diff_line_prefixes_countable() {
+        // 验证 similar 生成的 hunk 行均以 '+'(新增)/'-'(删除)/空格(上下文)开头，
+        // 可被 count_diff_lines(patch, '+') 的 "以+开头且非++开头" 规则可靠统计
+        let old = "line1\nline2\nline3\n";
+        let new = "line1\nline2_modified\nline3\nline4\n";
+        let patch = generate_unified_diff("test.rs", old, new);
+        let mut plus = 0usize;
+        let mut minus = 0usize;
+        let mut hunk_lines = 0usize;
+        for line in patch.lines().skip(2) {
+            // skip 掉 ---/+++ 两个文件头
+            if line.starts_with('+') && !line.starts_with("++") {
+                plus += 1;
+            }
+            if line.starts_with('-') && !line.starts_with("--") {
+                minus += 1;
+            }
+            if line.starts_with("@@") {
+                hunk_lines += 1;
+            }
+        }
+        // 修改 1 行 = 新增1 + 删除1；追加 1 行 = 新增1
+        assert_eq!(plus, 2, "patch 应含 2 个新增行:\n{}", patch);
+        assert_eq!(minus, 1, "patch 应含 1 个删除行:\n{}", patch);
+        assert!(hunk_lines >= 1);
+    }
+
+    #[test]
     fn test_count_diff_lines() {
         let old = "a\nb\nc\n";
         let new = "a\nB\nc\nd\n";

@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.250] - 2026-09-10
+
+### 修复：文件变动列表的行数增减统计仍不显示
+
+- **根因①（新增文件）**：`get_session_changes` 统计"新增"文件行数时直接 `read_to_string(ch.file_path)`，而 `ch.file_path` 是**相对项目根目录**的路径（如 `src/main.rs`），Tauri 进程工作目录是安装目录而非项目根，读取失败恒返回 0 → 新增文件的行数徽标从不显示。
+- **根因②（diff 行统计误伤）**：`count_diff_lines` 用 `!starts_with("++")` 排除文件头，会把**内容本身以 `++` 开头的真实增行**（如新增 `++abc` 行）误排除；`--` 同理。
+- **修复（`gui/src-tauri/src/lib.rs`）**：① Added 分支改为基于 `project_root` 拼绝对路径后再读文件行数；② `count_diff_lines` 改为只排除 `--- `/`+++ ` 文件头，其余 `+`/`-` 行全部计入。
+- **测试**：新增 `count_diff_lines_tests`（文件头不计数、空 patch 计 0、`++` 内容行不误伤）与 `checkpoint::tests::test_unified_diff_line_prefixes_countable`（验证 similar 生成的 hunk 行可被可靠统计），全部通过。
+
 ## [CLI/GUI 1.0.249] - 2026-09-09
 
 ### 修复：.gradle 等文件仍全白无高亮（语言疑似过期导致）

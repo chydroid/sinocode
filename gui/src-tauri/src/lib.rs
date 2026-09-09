@@ -10030,6 +10030,11 @@ async fn get_session_changes(
     let mut files = Vec::with_capacity(changes.len());
     let (mut modified_count, mut added_count, mut deleted_count) = (0, 0, 0);
 
+    // 项目根目录：新增文件的行数统计需基于根目录解析相对路径后读磁盘，
+    // 不能直接 read(ch.file_path)（ch.file_path 是相对 project_root 的路径，
+    // 而 Tauri 进程的工作目录是安装目录，直接读会失败返回 0）
+    let project_root = get_project_root(&state).await;
+
     // 逐个文件判断变更类型（基于基线检查点 vs 当前磁盘），并统计增删行数
     let manager = callback.manager();
     for ch in &changes {
@@ -10038,7 +10043,15 @@ async fn get_session_changes(
         if ch.was_new {
             added_count += 1;
             // 新增文件：全部行视为新增（行数为当前磁盘内容行数）
-            let lines_added = count_physical_file_lines(&ch.file_path);
+            let full_path = if std::path::Path::new(&ch.file_path).is_absolute() {
+                ch.file_path.clone()
+            } else {
+                std::path::Path::new(&project_root)
+                    .join(&ch.file_path)
+                    .to_string_lossy()
+                    .to_string()
+            };
+            let lines_added = count_physical_file_lines(&full_path);
             files.push(SessionFileChangeDto {
                 file_path: ch.file_path.clone(),
                 baseline_checkpoint_id: ch.baseline_checkpoint_id.clone(),
@@ -10597,11 +10610,47 @@ async fn slash_commands_list() -> Result<Vec<cncoder_core::slash_commands::Comma
 }
 
 /// 统计 unified diff 中 +/- 行数
+///
+/// 排除规则：跳过 unified diff 文件头（`--- a/path` / `+++ b/path`），
+/// 其余以 `+`/`-` 开头的行（含内容本身以 `++`/`--` 开头的真实增删行）都计入。
 fn count_diff_lines(patch: &str, prefix: char) -> usize {
     patch
         .lines()
-        .filter(|line| line.starts_with(prefix) && !line.starts_with(&format!("{}{}", prefix, prefix)))
+        .filter(|line| {
+            // 只排除三个连字符的文件头 `--- ` / `+++ `，避免误伤内容以 `++` 开头的增行
+            if line.starts_with(prefix)
+                && !line.starts_with(&format!("{}{}{} ", prefix, prefix, prefix))
+            {
+                return true;
+            }
+            false
+        })
         .count()
+}
+
+#[cfg(test)]
+mod count_diff_lines_tests {
+    use super::*;
+
+    #[test]
+    fn counts_plus_and_minus_lines_but_not_headers() {
+        let patch = "--- a/test.rs\n+++ b/test.rs\n@@ -1,2 +1,3 @@\n-old\n+new1\n+new2\n context\n";
+        assert_eq!(count_diff_lines(patch, '+'), 2);
+        assert_eq!(count_diff_lines(patch, '-'), 1);
+    }
+
+    #[test]
+    fn empty_patch_yields_zero() {
+        assert_eq!(count_diff_lines("", '+'), 0);
+        assert_eq!(count_diff_lines("", '-'), 0);
+    }
+
+    #[test]
+    fn plusplus_content_line_not_double_counted() {
+        // 内容行本身以 ++ 开头时，不应与 +++ 文件头混淆
+        let patch = "--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n++abc\n";
+        assert_eq!(count_diff_lines(patch, '+'), 1);
+    }
 }
 
 /// 统计磁盘上真实文件的行数（用于"新增文件"的增行统计）；读取失败按 0 计。
