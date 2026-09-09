@@ -716,7 +716,9 @@ export default function EditorPanel() {
                 name,
                 content,
                 originalContent: content,
-                language: t.language || detectLanguage(name),
+                // 语言始终按文件名重新检测，避免使用 localStorage 里可能过期的旧值：
+                // 例如 .gradle 在新增 groovy 高亮之前被缓存为 "plaintext"，直接沿用会导致全白无高亮
+                language: detectLanguage(name),
                 isPinned: !!t.isPinned,
               },
             ];

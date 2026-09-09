@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.249] - 2026-09-09
+
+### 修复：.gradle 等文件仍全白无高亮（语言疑似过期导致）
+
+- **根因**：编辑器标签的语言被持久化到 `localStorage`（`t.language`），恢复标签时用的是 `t.language || detectLanguage(name)`。而某个 `.gradle` 标签若在 1.0.247 新增 groovy 高亮**之前**打开过，当时 `detectLanguage` 返回 `"plaintext"`，该旧值被存进 localStorage 成为 truthy，后续启动恢复时 `t.language`（"plaintext"）直接覆盖了重新检测 → Monaco 模型语言仍是 plaintext → 全白无高亮。
+- **修复（`gui/src/components/Editor.tsx`）**：恢复标签时语言一律用 `detectLanguage(name)` 按文件名重新计算，不再沿用可能过期的 `t.language`。`detectLanguage` 是确定性的（由文件名/扩展名推导），且编辑器无手动改语言功能，故重检测绝对安全。`.gradle` → groovy、`.gradle.kts` → kotlin、Makefile/CMakeLists.txt/nginx.conf 等均按最新映射生效。
+
 ## [CLI/GUI 1.0.248] - 2026-09-09
 
 ### 紧急修复：1.0.247 打开后整屏黑屏
