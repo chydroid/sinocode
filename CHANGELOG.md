@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.247] - 2026-09-09
+
+### 新增：Monaco 编辑器扩展高亮补全（Gradle/Groovy 等常用构建脚本）
+
+- **问题**：`Editor.tsx` 的 `detectLanguage()` 里 langMap 只覆盖了约 50 种扩展名，Monaco 已原生支持但缺失的有 `.kt/.kts`、`.scala/.sc/.sbt`、`.clojure/.cljs`、`.ex/.exs`（Elixir）、`.fs/.fsx`（F#）、`.pas`（Pascal）、`.pug/.jade`、`.twig`、`.liquid`、`.handlebars/.hbs`、`.bat/.cmd`、`.properties`、`.systemverilog/.sv`、`.verilog/.v` 等；另外 `.gradle`、`.groovy`、`.makefile`、`.cmake`、`.zig`、`.nginx` 这类 Monaco basic-languages 根本没有的语言直接落回 plaintext。
+- **前端修复（`gui/src/components/Editor.tsx`）**：
+  - langMap 扩充到 150+ 扩展名，完整覆盖 Monaco basic-languages 原生支持的所有语言扩展（kt→kotlin、scala/sc/sbt→scala、ex/exs→elixir、clj/cljs→clojure、fsharp/fs/fsx→fsharp、pascal/pas→pascal、pug/jade→pug、twig→twig、liquid→liquid、handlebars/hbs→handlebars、bat/cmd→bat、properties→ini、systemverilog/sv→systemverilog、verilog/v→verilog、bat/cmd→bat、mts/cts→typescript、csx→csharp、asm→mips 等）。
+  - 新增组合扩展名特判：`.gradle.kts`→kotlin（Kotlin DSL）、`.gradle`→groovy（Groovy DSL）、`.d.ts`→typescript。
+  - 新增固定文件名特判：Dockerfile/makefile/cmakelists.txt/gemfile/rakefile/podfile/pubspec.yaml/nginx.conf。
+  - 特殊文件近似：CUDA `.cu/.cuh` 回退 cpp，Vue SFC `.vue` / Svelte `.svelte` 回退 html（Monaco 原生 Vue/Svelte 需额外插件）。
+- **前端修复（`gui/src/main.tsx`）**：为 Monaco basic-languages 未覆盖的 5 种语言注册 Monarch tokenizer：
+  - `groovy`（同时覆盖 `.gradle` 文件）——关键字：class/def/task/plugin/dependencies 等 Gradle DSL 关键字 + Groovy 通用关键字 + 字符串 + 注释
+  - `makefile`——关键字：ifeq/ifdef/else/endif/include/define + 变量语法 `$(VAR)` / `$@` / `$<` + recipe 起始 tab
+  - `cmake`——关键字/所有函数调用（CMake 大小写不敏感）+ 字符串 + 注释
+  - `zig`——关键字：pub/fn/struct/enum/union/comptime + 字符串 + 注释
+  - `nginx`——关键字：server/http/events/location/proxy_pass/listen + 变量 `$arg_xxx` + 注释
+- Markdown 渲染层（`MarkdownRenderer.tsx` 用 react-syntax-highlighter Prism）本身已原生支持 gradle/groovy/makefile/cmake/zig/nginx 等 300+ 语言，聊天中的 ```gradle 代码块已正常高亮，无需额外修改。
+
 ## [CLI/GUI 1.0.246] - 2026-09-09
 
 ### 修复：任务完成瞬间出现两份总结、Markdown 未格式化、footer 缺失
