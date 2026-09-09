@@ -2195,11 +2195,34 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 自动滚动由 Virtuoso 的 followOutput 管理，无需手动 scrollIntoView
 
   // 虚拟化渲染项：流式输出时追加临时 assistant 项
+  // ⚠️ R1.0.246 关键修复：flushStreaming() 已经把内容写入 displayItems，
+  // 但 React 状态批处理导致 streamingAssistant 在一帧内尚未被清空，
+  // renderItems 会错误地在 displayItems 末尾再追加一份流式气泡，
+  // 造成任务完成瞬间 "两份总结同时出现（一份已格式化 + 一份原始未格式化）"。
+  // 修复：检测 displayItems 最后一条 assistant 的内容是否已包含流式内容，
+  // 已包含则跳过 streaming bubble，避免重复渲染。
   const renderItems = useMemo<ChatDisplayItem[]>(() => {
     const sa = activeSession.streamingAssistant;
     if (sa && (sa.content || sa.reasoning)) {
+      // 已 flush 到 displayItems → 跳过 streaming bubble
+      const saContent = (sa.content || "").trim();
+      const saReasoning = (sa.reasoning || "").trim();
+      if (saContent || saReasoning) {
+        const lastIdx = activeSession.displayItems.length - 1;
+        const last = lastIdx >= 0 ? activeSession.displayItems[lastIdx] : null;
+        if (last && last.type === "assistant") {
+          const lastContent = (last.content || "").trim();
+          const lastReasoning = (last as any).reasoning || "";
+          // 流式内容是已 flush 内容的子串（done 注入 <summary-start> 会加长）
+          const contentAlreadyFlushed = saContent.length > 0 && lastContent.includes(saContent.slice(0, Math.min(40, saContent.length))) && lastContent.length >= saContent.length;
+          const reasoningAlreadyFlushed = saReasoning.length > 0 && lastReasoning.includes(saReasoning);
+          if ((saContent && contentAlreadyFlushed) || (saReasoning && reasoningAlreadyFlushed)) {
+            return activeSession.displayItems;
+          }
+        }
+      }
       const item: ChatDisplayItem =
-        sa.reasoning.trim().length > 0
+        saReasoning.length > 0
           ? { type: "assistant", content: sa.content, reasoning: sa.reasoning }
           : { type: "assistant", content: sa.content };
       return [...activeSession.displayItems, item];
@@ -2211,11 +2234,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     activeSession.streamingAssistant?.reasoning,
   ]);
 
-  const streamingIdx =
-    activeSession.streamingAssistant &&
-    (activeSession.streamingAssistant.content || activeSession.streamingAssistant.reasoning)
-      ? renderItems.length - 1
-      : -1;
+  // streamingIdx 必须与 renderItems 保持一致：若 renderItems 因 flush 检测
+  // 跳过了 streaming bubble（返回原 displayItems），streamingIdx 必须为 -1，
+  // 否则会错误地把 task_summary / system 行当成正在流式输出。
+  const hasStreamingBubble =
+    !!activeSession.streamingAssistant &&
+    (activeSession.streamingAssistant.content || activeSession.streamingAssistant.reasoning) &&
+    renderItems.length > activeSession.displayItems.length;
+  const streamingIdx = hasStreamingBubble ? renderItems.length - 1 : -1;
 
   // LLM 自洽纠正：若某个失败的 tool_call 之后（同一次渲染序列中）紧邻的关键重试调用同一工具并成功，
   // 则该失败不显示为醒目错误，而显示为"已重试成功"。取"其后最近的一个同工具调用"判断，避免跨轮误覆盖。
@@ -2884,6 +2910,26 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           if (!session.isLoading) return session;
           const sa = session.streamingAssistant;
           if (sa && (sa.content || sa.reasoning)) {
+            // R1.0.246：防重复 flush（done 事件已在 appendEvents 里 flush）
+            // 检查 displayItems 末尾是否已包含相同流式内容
+            const saContent = (sa.content || "").trim();
+            const saReasoning = (sa.reasoning || "").trim();
+            const lastIdx = session.displayItems.length - 1;
+            const last = lastIdx >= 0 ? session.displayItems[lastIdx] : null;
+            let alreadyFlushed = false;
+            if (last && last.type === "assistant") {
+              const lastContent = (last.content || "").trim();
+              const lastReasoning = (last as any).reasoning || "";
+              if (saContent.length > 0 && lastContent.includes(saContent.slice(0, Math.min(40, saContent.length))) && lastContent.length >= saContent.length) {
+                alreadyFlushed = true;
+              }
+              if (saReasoning.length > 0 && lastReasoning.includes(saReasoning)) {
+                alreadyFlushed = true;
+              }
+            }
+            if (alreadyFlushed) {
+              return { ...session, isLoading: false, streamingAssistant: null };
+            }
             const flushed = flushStreamingToItem(sa, new Date().toISOString());
             return {
               ...session,

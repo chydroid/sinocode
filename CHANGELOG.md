@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.246] - 2026-09-09
+
+### 修复：任务完成瞬间出现两份总结、Markdown 未格式化、footer 缺失
+
+- **根因**：React 状态批处理时序竞态。`appendEvents` 在处理 `done` 事件时，先通过 `flushStreaming()` 将流式内容写入 `displayItems`，并返回 `streaming: null`。但同一渲染帧内 `streamingAssistant` 的 state 更新尚未生效，`renderItems` 的 useMemo 读取到旧的 `streamingAssistant`（仍有内容），在 `displayItems` 末尾又追加一份临时 streaming bubble → 一帧内同时显示两份总结。第二份因为是从 `streamingAssistant` 原始内容构造（done 还未来得及注入 `<summary-start>` 前缀），未走 `CollapsibleAssistantContent` 的格式化分支 → 显示原始 `###` 符号、表格不破折；footer 也被这份多余气泡的位置挤压，视觉上"看起来没显示"。关闭 APP 后从事件重建（`rebuildDisplayItemsFromEvents`）时不存在这个时序窗口，所以重开正常（这正是"上次说修好了"后又在 1.0.245 里复发的原因——那次只修了数据模型路径，未修 renderItems 渲染层）。
+- **前端修复（`ChatPanel.tsx`）**：
+  - `renderItems` 追加 streaming bubble 前，先检查 `displayItems` 末尾 assistant 是否已包含该流式内容的前缀（前 40 字符）且长度 ≥ 流式内容长度 → 已 flush 就跳过。
+  - `streamingIdx` 改为与 `renderItems.length > displayItems.length` 同步（而非仅看 `streamingAssistant` 是否存在），避免把 `task_summary` / `system` 行误当成正在流式输出。
+  - `isRunning=false` 清理 effect 增加同样的防重复 flush 检测，兜底 effect 链执行顺序导致的二次 flush。
+
 ## [CLI/GUI 1.0.245] - 2026-09-09
 
 ### 改进：edit_file / multi_edit 工具调用失败的准确原因展示与过期提示
