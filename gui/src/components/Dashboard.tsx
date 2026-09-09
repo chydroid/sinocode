@@ -12,7 +12,11 @@ import {
   FiTool,
   FiRefreshCw,
 } from "react-icons/fi";
-import type { DashboardStats, SessionMetadata } from "../types";
+import type {
+  DashboardStats,
+  SessionMetadata,
+  UsageAccountingStats,
+} from "../types";
 
 // 格式化 Token 数量
 export function formatTokens(n: number): string {
@@ -115,6 +119,7 @@ function ProgressBar({ percent, color, label }: { percent: number; color: string
 
 export default function Dashboard() {
   const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [usage, setUsage] = useState<UsageAccountingStats | null>(null);
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -133,10 +138,12 @@ export default function Dashboard() {
     try {
       setLoading(true);
       // R7.3h: 并行加载仪表盘统计和会话列表，任一失败不影响另一个
-      const [statsResult, sessionsResult] = await Promise.allSettled([
-        invoke<DashboardStats>("get_dashboard_stats"),
-        invoke<SessionMetadata[]>("list_sessions"),
-      ]);
+      const [statsResult, sessionsResult, usageResult] =
+        await Promise.allSettled([
+          invoke<DashboardStats>("get_dashboard_stats"),
+          invoke<SessionMetadata[]>("list_sessions"),
+          invoke<UsageAccountingStats>("get_dashboard_usage"),
+        ]);
       if (!isMountedRef.current) return;
       let hasError = false;
       if (statsResult.status === "fulfilled") {
@@ -149,10 +156,16 @@ export default function Dashboard() {
       } else {
         hasError = true;
       }
+      if (usageResult.status === "fulfilled") {
+        setUsage(usageResult.value);
+      } else {
+        hasError = true;
+      }
       if (hasError) {
         const failedMsg = [
           statsResult.status === "rejected" ? `统计: ${statsResult.reason}` : null,
           sessionsResult.status === "rejected" ? `会话: ${sessionsResult.reason}` : null,
+          usageResult.status === "rejected" ? `用量: ${usageResult.reason}` : null,
         ].filter(Boolean).join("; ");
         setError(failedMsg);
       } else {
@@ -172,10 +185,12 @@ export default function Dashboard() {
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      const [statsResult, sessionsResult] = await Promise.allSettled([
-        invoke<DashboardStats>("get_dashboard_stats"),
-        invoke<SessionMetadata[]>("list_sessions"),
-      ]);
+      const [statsResult, sessionsResult, usageResult] =
+        await Promise.allSettled([
+          invoke<DashboardStats>("get_dashboard_stats"),
+          invoke<SessionMetadata[]>("list_sessions"),
+          invoke<UsageAccountingStats>("get_dashboard_usage"),
+        ]);
       if (!isMountedRef.current) return;
       let hasError = false;
       if (statsResult.status === "fulfilled") {
@@ -188,10 +203,16 @@ export default function Dashboard() {
       } else {
         hasError = true;
       }
+      if (usageResult.status === "fulfilled") {
+        setUsage(usageResult.value);
+      } else {
+        hasError = true;
+      }
       if (hasError) {
         const failedMsg = [
           statsResult.status === "rejected" ? `统计: ${statsResult.reason}` : null,
           sessionsResult.status === "rejected" ? `会话: ${sessionsResult.reason}` : null,
+          usageResult.status === "rejected" ? `用量: ${usageResult.reason}` : null,
         ].filter(Boolean).join("; ");
         setError(failedMsg);
       } else {
@@ -250,6 +271,11 @@ export default function Dashboard() {
   // 按模型分类的用量
   const modelEntries = Object.entries(token_usage.by_model);
   const modelMax = Math.max(...modelEntries.map(([, v]) => v), 1);
+
+  // 用量核算按模型的最大值（用于该区块的进度条归一化）
+  const usageMax = usage
+    ? Math.max(...usage.by_model.map((m) => m.prompt + m.completion), 1)
+    : 1;
 
   // 输入/输出 Token 比例
   const totalTokens = token_usage.input_tokens + token_usage.output_tokens;
@@ -568,6 +594,103 @@ export default function Dashboard() {
               </div>
             )}
           </div>
+
+          {/* 用量核算（持久账本） */}
+          {usage && (
+            <div className="bg-surface-secondary rounded-lg border border-border p-4">
+              <div className="flex items-center gap-2 mb-4">
+                <FiActivity className="w-5 h-5 text-accent" />
+                <h3 className="text-base font-medium text-text">用量核算（持久账本）</h3>
+              </div>
+
+              {/* 概览数字：今日 / 本月 / 总计 */}
+              <div className="grid grid-cols-3 gap-3 mb-4">
+                <div className="bg-surface-active rounded p-3 text-center">
+                  <p className="text-xs text-text-secondary mb-1">今日</p>
+                  <p className="text-lg font-semibold text-text">
+                    {formatTokens(usage.today_input + usage.today_output)}
+                  </p>
+                  <p className="text-xs text-success mt-1">
+                    {formatCost(usage.today_cost, "CNY")}
+                  </p>
+                </div>
+                <div className="bg-surface-active rounded p-3 text-center">
+                  <p className="text-xs text-text-secondary mb-1">本月</p>
+                  <p className="text-lg font-semibold text-text">
+                    {formatTokens(usage.month_input + usage.month_output)}
+                  </p>
+                  <p className="text-xs text-success mt-1">
+                    {formatCost(usage.month_cost, "CNY")}
+                  </p>
+                </div>
+                <div className="bg-surface-active rounded p-3 text-center">
+                  <p className="text-xs text-text-secondary mb-1">总计</p>
+                  <p className="text-lg font-semibold text-text">
+                    {formatTokens(usage.all_input + usage.all_output)}
+                  </p>
+                  <p className="text-xs text-success mt-1">
+                    {formatCost(usage.all_cost, "CNY")}
+                  </p>
+                </div>
+              </div>
+
+              {/* 输入/输出 + 缓存命中 */}
+              <div className="rounded-md bg-surface-active p-3">
+                <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                  <div>
+                    <p className="text-text-secondary mb-1">输入</p>
+                    <p className="font-medium text-text">
+                      {usage.all_input.toLocaleString()}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-text-secondary mb-1">输出</p>
+                    <p className="font-medium text-text">
+                      {usage.all_output.toLocaleString()}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-text-secondary mb-1">缓存命中</p>
+                    <p className="font-medium text-success">
+                      {(() => {
+                        const total = usage.all_input + usage.all_output + usage.cache_miss;
+                        const pct =
+                          total > 0 ? Math.min(100, Math.round((usage.cache_hit / total) * 100)) : 0;
+                        return `${formatTokens(usage.cache_hit)} (${pct}%)`;
+                      })()}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* 按模型分类 */}
+              {usage.by_model.length > 0 && (
+                <div className="mt-4">
+                  <p className="text-xs text-text-tertiary mb-2">按模型用量</p>
+                  <div className="space-y-2">
+                    {usage.by_model.map((m) => {
+                      const mc = m.prompt + m.completion;
+                      return (
+                        <div key={m.model}>
+                          <div className="flex justify-between text-xs mb-1">
+                            <span className="text-text-secondary">{m.model}</span>
+                            <span className="text-text-secondary">
+                              {formatTokens(mc)} / {formatCost(m.cost_usd, "CNY")}
+                            </span>
+                          </div>
+                          <ProgressBar
+                            percent={usageMax > 0 ? (mc / usageMax) * 100 : 0}
+                            color="bg-accent"
+                            label={`用量：${m.model}`}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* 会话概览 */}
           <div className="bg-surface-secondary rounded-lg border border-border p-4">

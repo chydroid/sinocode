@@ -106,8 +106,10 @@ pub mod tool_cache;
 pub mod tool_cooldown;
 pub mod tool_core;
 pub mod tool_suggestion;
+pub mod trajectory;
 pub mod turn_cancel_registry;
 pub mod update_core;
+pub mod usage_accounting;
 pub mod util;
 pub mod workspace_trust;
 

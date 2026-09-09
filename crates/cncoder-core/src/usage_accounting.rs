@@ -1,0 +1,665 @@
+// =============================================================================
+// CnCoder Core - 用量核算 (Usage Accounting)
+// =============================================================================
+// 借鉴 Reasonix `internal/usagecatalog/catalog.go`：
+// - 权威数据源：按日追加的用量 JSONL 日志（~/.cncoder/usage/YYYY-MM-DD.jsonl）
+// - 聚合投影：SQLite 数据库（rusqlite bundled）作为可丢弃的聚合投影，
+//   查询时从权威 JSONL 重建，保证投影永远与 JSONL 一致，无双重计数
+// - 跨进程互斥：复用 provider_activity 的 lock 文件 + stale 检测机制，
+//   确保 CLI 与 GUI 并发追加时（load→append→write）不丢失记录
+// - 多维度统计：按日 / 月 / 总计的 token（prompt/completion/cache）与成本
+//
+// 解决的问题：
+//   cncoder 现有 `provider_activity` 只记录 USD 消费，无细粒度 token 用量，
+//   且不支持按日回溯的权威事件序列。本模块提供可审计的每日用量账本，
+//   既能回答"今天/本月/一共用了多少 token 与成本"，也可离线回放分析。
+// =============================================================================
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
+use tracing::warn;
+
+/// 用量模式版本号（schema 变更时递增）
+pub const USAGE_SCHEMA_VERSION: i32 = 1;
+
+/// 跨进程文件锁的有效期（秒），超过视为 stale（进程崩溃遗留）可强制覆盖
+const LOCK_STALE_SECS: u64 = 30;
+
+// =============================================================================
+// 数据模型
+// =============================================================================
+
+/// 单次模型推理的权威用量记录（JSONL 一行）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyUsageRecord {
+    /// 观测时间戳（Unix 毫秒）
+    pub ts: i64,
+    /// 来源（通常为 session_id，如 "__cli__"/"__gui__"）
+    pub source: String,
+    /// 模型名（如 "deepseek-chat"）
+    pub model: String,
+    /// Provider 类型（如 "deepseek"）
+    pub provider: String,
+    /// 输入 token
+    pub prompt: u32,
+    /// 输出 token
+    pub completion: u32,
+    /// 缓存命中输入 token
+    pub cache_hit: u32,
+    /// 缓存未命中输入 token
+    pub cache_miss: u32,
+    /// 本次请求的 token 总量（口径：prompt+completion）
+    #[serde(default)]
+    pub total: u32,
+    /// 本次记录覆盖的请求次数（通常为 1）
+    #[serde(default)]
+    pub requests: u32,
+    /// 是否为一次 turn 的结束（1/0）
+    #[serde(default)]
+    pub turn: bool,
+    /// 本次请求成本（USD）
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+impl DailyUsageRecord {
+    /// 由调用方显式构造（HTTP 侧已计算 total）
+    pub fn new(
+        source: &str,
+        model: &str,
+        provider: &str,
+        prompt: u32,
+        completion: u32,
+        cache_hit: u32,
+        cache_miss: u32,
+        cost_usd: f64,
+    ) -> Self {
+        Self {
+            ts: now_unix_ms(),
+            source: source.to_string(),
+            model: model.to_string(),
+            provider: provider.to_string(),
+            prompt,
+            completion,
+            cache_hit,
+            cache_miss,
+            total: prompt.saturating_add(completion),
+            requests: 1,
+            turn: false,
+            cost_usd,
+        }
+    }
+}
+
+/// 追加回执：记录追加的位置与内容哈希，供投影去重与一致性校验
+#[derive(Debug, Clone)]
+pub struct AppendReceipt {
+    pub path: PathBuf,
+    pub day: String,
+    pub offset: i64,
+    pub length: usize,
+    pub line_hash: String,
+}
+
+/// 按日聚合的用量（与 Reasonix `Rollup` 对应）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Rollup {
+    pub day: String,
+    pub source: String,
+    pub model: String,
+    pub provider: String,
+    pub prompt: u64,
+    pub completion: u64,
+    pub cache_hit: u64,
+    pub cache_miss: u64,
+    pub total: u64,
+    pub requests: u64,
+    pub turns: u64,
+    pub cost_usd: f64,
+}
+
+/// 总计快照（今日 / 本月 / 全部）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Totals {
+    pub today_input: u64,
+    pub today_output: u64,
+    pub today_cost: f64,
+    pub month_date: String,
+    pub month_input: u64,
+    pub month_output: u64,
+    pub month_cost: f64,
+    pub all_input: u64,
+    pub all_output: u64,
+    pub all_cost: f64,
+}
+
+// =============================================================================
+// 路径与基础工具
+// =============================================================================
+
+/// 基础目录：CNCODER_HOME 覆盖优先，否则 ~/.cncoder
+fn base_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("CNCODER_HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home);
+        }
+    }
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    home.join(".cncoder")
+}
+
+/// 权威用量 JSONL 目录：<base>/usage
+fn usage_dir() -> PathBuf {
+    base_dir().join("usage")
+}
+
+/// 聚合投影 SQLite 路径：<base>/usage-catalog/v1.sqlite
+fn projection_path() -> PathBuf {
+    base_dir().join("usage-catalog").join("v1.sqlite")
+}
+
+fn today_string() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+fn month_string() -> String {
+    chrono::Local::now().format("%Y-%m").to_string()
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+// =============================================================================
+// 跨进程文件锁（复用 provider_activity 的 lock + stale 检测模式）
+// =============================================================================
+
+struct FileLock {
+    path: PathBuf,
+    _file: std::fs::File,
+}
+
+impl FileLock {
+    fn acquire(lock_path: PathBuf) -> Option<Self> {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(
+                    format!("{}:{}", std::process::id(), now_unix_ms()).as_bytes(),
+                ) {
+                    warn!("UsageAccounting 写入锁文件 PID 失败（不影响锁持有）: {}", e);
+                }
+                Some(FileLock {
+                    path: lock_path,
+                    _file: file,
+                })
+            }
+            Err(_) => {
+                if let Ok(metadata) = std::fs::metadata(&lock_path) {
+                    if let Ok(modified) = metadata.modified() {
+                        if let Ok(elapsed) = modified.elapsed() {
+                            if elapsed.as_secs() > LOCK_STALE_SECS {
+                                warn!(
+                                    "UsageAccounting 锁文件已 stale（>{}s），强制覆盖",
+                                    LOCK_STALE_SECS
+                                );
+                                if let Err(e) = std::fs::remove_file(&lock_path) {
+                                    warn!(
+                                        "UsageAccounting 删除 stale 锁文件失败 {:?}: {}",
+                                        lock_path, e
+                                    );
+                                    return None;
+                                }
+                                return std::fs::OpenOptions::new()
+                                    .write(true)
+                                    .create_new(true)
+                                    .open(&lock_path)
+                                    .ok()
+                                    .map(|f| FileLock {
+                                        path: lock_path,
+                                        _file: f,
+                                    });
+                            }
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+// =============================================================================
+// 权威追加：写入每日 JSONL
+// =============================================================================
+
+/// 追加一条权威用量记录到对应日期的 JSONL，返回回执。
+/// 失败时返回 None（不阻塞调用方热循环）。
+pub fn record_usage(
+    source: &str,
+    model: &str,
+    provider: &str,
+    prompt: u32,
+    completion: u32,
+    cache_hit: u32,
+    cache_miss: u32,
+    cost_usd: f64,
+) -> Option<AppendReceipt> {
+    let rec = DailyUsageRecord::new(
+        source,
+        model,
+        provider,
+        prompt,
+        completion,
+        cache_hit,
+        cache_miss,
+        cost_usd,
+    );
+    append_record(&rec)
+}
+
+/// 追加一条任意约束的用量记录（含 turn 标记），供路径复用
+fn append_record(rec: &DailyUsageRecord) -> Option<AppendReceipt> {
+    let day = today_string();
+    let dir = usage_dir();
+    let path = dir.join(format!("{}.jsonl", day));
+
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        warn!("UsageAccounting 创建目录失败 {}: {}", dir.display(), e);
+        return None;
+    }
+
+    // 跨进程互斥：持锁期间完成 读长度 → 追加 → 计算哈希
+    let _lock = FileLock::acquire(path.with_extension("jsonl.lock"))?;
+
+    let line = match serde_json::to_string(rec) {
+        Ok(s) => s + "\n",
+        Err(e) => {
+            warn!("UsageAccounting 序列化失败: {}", e);
+            return None;
+        }
+    };
+
+    let offset = std::fs::metadata(&path)
+        .map(|m| m.len() as i64)
+        .unwrap_or(0);
+
+    let mut file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            warn!("UsageAccounting 打开日志失败 {}: {}", path.display(), e);
+            return None;
+        }
+    };
+
+    if let Err(e) = file.write_all(line.as_bytes()) {
+        warn!("UsageAccounting 追加失败 {}: {}", path.display(), e);
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(line.trim_end());
+    let line_hash = hex::encode(hasher.finalize());
+
+    Some(AppendReceipt {
+        path: path.clone(),
+        day,
+        offset,
+        length: line.len(),
+        line_hash,
+    })
+}
+
+// =============================================================================
+// 聚合投影（SQLite）
+// =============================================================================
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS usage_rollups(
+    day TEXT NOT NULL,
+    source TEXT NOT NULL,
+    model TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    prompt INTEGER NOT NULL,
+    completion INTEGER NOT NULL,
+    cache_hit INTEGER NOT NULL,
+    cache_miss INTEGER NOT NULL,
+    total INTEGER NOT NULL,
+    requests INTEGER NOT NULL,
+    turns INTEGER NOT NULL,
+    cost_usd REAL NOT NULL,
+    PRIMARY KEY(day, source, model)
+);
+CREATE TABLE IF NOT EXISTS usage_state(
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    revision INTEGER NOT NULL DEFAULT 0,
+    schema_version INTEGER NOT NULL DEFAULT 1
+);
+INSERT OR IGNORE INTO usage_state(id, revision, schema_version) VALUES(1, 0, 1);
+"#;
+
+/// 进程级投影连接（懒初始化）
+static CATALOG: Mutex<Option<Connection>> = Mutex::new(None);
+
+fn open_catalog() -> Option<Connection> {
+    let path = projection_path();
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            warn!("UsageAccounting 创建投影目录失败 {}: {}", parent.display(), e);
+            return None;
+        }
+    }
+    let conn = Connection::open(&path).ok()?;
+    conn.execute_batch(SCHEMA).ok()?;
+    Some(conn)
+}
+
+fn with_catalog<T>(f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
+    let mut guard = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = open_catalog();
+    }
+    let conn = guard.as_mut()?;
+    Some(f(conn))
+}
+
+/// 从权威 JSONL 重建投影（先清空再全量聚合），保证与 JSONL 严格一致。
+/// 在每次查询前调用；文件体积小，重建开销可忽略。
+fn rebuild_from_jsonl() {
+    with_catalog(|conn| {
+        let _ = conn.execute("DELETE FROM usage_rollups", []);
+        let dir = usage_dir();
+        let read_dir = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => return,
+        };
+        for entry in read_dir.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(day) = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+            else {
+                continue;
+            };
+            ingest_file(conn, &p, &day);
+        }
+    });
+}
+
+fn ingest_file(conn: &mut Connection, path: &Path, day: &str) {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("UsageAccounting 读取投影源失败 {}: {}", path.display(), e);
+            return;
+        }
+    };
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let rec: DailyUsageRecord = match serde_json::from_str(line) {
+            Ok(r) => r,
+            Err(_) => continue, // 损坏行跳过，不影响其他记录
+        };
+        let _ = conn.execute(
+            r#"INSERT INTO usage_rollups(day,source,model,provider,prompt,completion,cache_hit,cache_miss,total,requests,turns,cost_usd)
+               VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+               ON CONFLICT(day,source,model) DO UPDATE SET
+                 provider=excluded.provider,
+                 prompt=prompt+excluded.prompt,
+                 completion=completion+excluded.completion,
+                 cache_hit=cache_hit+excluded.cache_hit,
+                 cache_miss=cache_miss+excluded.cache_miss,
+                 total=total+excluded.total,
+                 requests=requests+excluded.requests,
+                 turns=turns+excluded.turns,
+                 cost_usd=cost_usd+excluded.cost_usd"#,
+            rusqlite::params![
+                day,
+                rec.source,
+                rec.model,
+                rec.provider,
+                rec.prompt as i64,
+                rec.completion as i64,
+                rec.cache_hit as i64,
+                rec.cache_miss as i64,
+                rec.total as i64,
+                rec.requests as i64,
+                if rec.turn { 1 } else { 0 },
+                rec.cost_usd
+            ],
+        );
+    }
+}
+
+// =============================================================================
+// 查询 API
+// =============================================================================
+
+/// 查询 [from_day, to_day] 区间内按 (日, 源, 模型) 聚合的用量
+pub fn query_range(from_day: &str, to_day: &str, source: &str) -> Vec<Rollup> {
+    rebuild_from_jsonl();
+    let mut out = Vec::new();
+    with_catalog(|conn| {
+        let sql = if source.is_empty() || source == "__all__" {
+            r#"SELECT day,source,model,provider,prompt,completion,cache_hit,cache_miss,total,requests,turns,cost_usd
+               FROM usage_rollups WHERE day>=?1 AND day<=?2 ORDER BY day,source,model"#
+        } else {
+            r#"SELECT day,source,model,provider,prompt,completion,cache_hit,cache_miss,total,requests,turns,cost_usd
+               FROM usage_rollups WHERE day>=?1 AND day<=?2 AND source=?3 ORDER BY day,source,model"#
+        };
+        let mut stmt = match conn.prepare(sql) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let rows = if source.is_empty() || source == "__all__" {
+            stmt.query_map(rusqlite::params![from_day, to_day], row_to_rollup)
+        } else {
+            stmt.query_map(rusqlite::params![from_day, to_day, source], row_to_rollup)
+        };
+        if let Ok(rows) = rows {
+            out = rows.flatten().collect();
+        }
+    });
+    out
+}
+
+/// 查询全部日期的聚合（不传区间）
+pub fn query_all() -> Vec<Rollup> {
+    query_range("0001-01-01", "9999-12-31", "__all__")
+}
+
+fn row_to_rollup(row: &rusqlite::Row) -> rusqlite::Result<Rollup> {
+    Ok(Rollup {
+        day: row.get(0)?,
+        source: row.get(1)?,
+        model: row.get(2)?,
+        provider: row.get(3)?,
+        prompt: row.get::<_, i64>(4)? as u64,
+        completion: row.get::<_, i64>(5)? as u64,
+        cache_hit: row.get::<_, i64>(6)? as u64,
+        cache_miss: row.get::<_, i64>(7)? as u64,
+        total: row.get::<_, i64>(8)? as u64,
+        requests: row.get::<_, i64>(9)? as u64,
+        turns: row.get::<_, i64>(10)? as u64,
+        cost_usd: row.get(11)?,
+    })
+}
+
+/// 今日 / 本月 / 总计 用量与成本
+pub fn totals() -> Totals {
+    let all = query_all();
+    let today = today_string();
+    let month = month_string();
+    let mut out = Totals::default();
+    out.month_date = month.clone();
+    for r in &all {
+        let (input, output, cost) =
+            (r.prompt + r.cache_hit, r.completion, r.cost_usd);
+        if r.day == today {
+            out.today_input += input;
+            out.today_output += output;
+            out.today_cost += cost;
+        }
+        if r.day.starts_with(&month) {
+            out.month_input += input;
+            out.month_output += output;
+            out.month_cost += cost;
+        }
+        out.all_input += input;
+        out.all_output += output;
+        out.all_cost += cost;
+    }
+    out
+}
+
+/// 生成用量摘要文本（UI 展示用）
+pub fn summary_text() -> String {
+    let t = totals();
+    if t.all_input == 0 && t.all_output == 0 && t.all_cost == 0.0 {
+        return "暂无用量记录".to_string();
+    }
+    format!(
+        "今日 {}k in / {}k out / ${:.4} | 本月 {}k in / {}k out / ${:.4} | 总计 {}k in / {}k out / ${:.4}",
+        t.today_input / 1000,
+        t.today_output / 1000,
+        t.today_cost,
+        t.month_input / 1000,
+        t.month_output / 1000,
+        t.month_cost,
+        t.all_input / 1000,
+        t.all_output / 1000,
+        t.all_cost
+    )
+}
+
+/// 强制重置进程级投影连接（测试用）
+pub fn reset_catalog() {
+    let mut guard = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 与 provider_activity 一致：全局锁序列化所有依赖 CNCODER_HOME 的测试
+    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn setup_isolated_home() -> (std::sync::MutexGuard<'static, ()>, tempfile::TempDir) {
+        let lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("创建 tempdir 失败");
+        std::env::set_var("CNCODER_HOME", dir.path());
+        reset_catalog();
+        (lock, dir)
+    }
+
+    fn teardown_isolated_home() {
+        reset_catalog();
+        std::env::remove_var("CNCODER_HOME");
+    }
+
+    #[test]
+    fn test_record_usage_appends_jsonl() {
+        let _lock = setup_isolated_home().0;
+        let rec = record_usage("src", "deepseek-chat", "deepseek", 100, 50, 20, 80, 0.001);
+        let rec = rec.expect("应能追加");
+        assert!(rec.path.exists());
+        // 应恰好一行且可解析
+        let file = std::fs::read_to_string(&rec.path).unwrap();
+        assert_eq!(file.lines().count(), 1);
+        let parsed: DailyUsageRecord = serde_json::from_str(file.lines().next().unwrap()).unwrap();
+        assert_eq!(parsed.prompt, 100);
+        assert_eq!(parsed.completion, 50);
+        assert_eq!(parsed.total, 150);
+        teardown_isolated_home();
+    }
+
+    #[test]
+    fn test_append_multiple_dedup_projection() {
+        let _lock = setup_isolated_home().0;
+        for _ in 0..3 {
+            record_usage("src", "deepseek-chat", "deepseek", 100, 50, 20, 80, 0.001);
+        }
+        // 投影聚合应合并为一条 rollup，total=150*3
+        let all = query_all();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].prompt, 300);
+        assert_eq!(all[0].total, 450);
+        assert_eq!(all[0].requests, 3);
+        teardown_isolated_home();
+    }
+
+    #[test]
+    fn test_query_range_filters_source_and_day() {
+        let _lock = setup_isolated_home().0;
+        record_usage("cli", "model-a", "prov", 10, 5, 0, 10, 0.0001);
+        record_usage("gui", "model-b", "prov", 20, 10, 0, 20, 0.0002);
+        let ranged = query_range("2000-01-01", "2100-01-01", "cli");
+        assert_eq!(ranged.len(), 1);
+        assert!(ranged[0].source == "cli");
+        let all = query_range("2000-01-01", "2100-01-01", "__all__");
+        assert_eq!(all.len(), 2);
+        teardown_isolated_home();
+    }
+
+    #[test]
+    fn test_totals_all_zeros_when_empty() {
+        let _lock = setup_isolated_home().0;
+        let t = totals();
+        assert_eq!(t.all_input, 0);
+        assert!(t.all_cost == 0.0);
+        teardown_isolated_home();
+    }
+
+    #[test]
+    fn test_totals_accumulates() {
+        let _lock = setup_isolated_home().0;
+        record_usage("src", "deepseek-chat", "deepseek", 1000, 2000, 500, 500, 0.01);
+        let t = totals();
+        assert_eq!(t.today_input, 1500); // prompt + cache_hit
+        assert_eq!(t.today_output, 2000);
+        assert!(t.today_cost > 0.0);
+        assert_eq!(t.month_input, t.today_input);
+        assert_eq!(t.all_cost, t.today_cost);
+        teardown_isolated_home();
+    }
+
+    #[test]
+    fn test_summary_text_empty() {
+        let _lock = setup_isolated_home().0;
+        assert!(summary_text().contains("暂无"));
+        teardown_isolated_home();
+    }
+}

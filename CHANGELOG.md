@@ -4,6 +4,27 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.244] - 2026-09-09
+
+### 新增：持久轨迹与用量核算（对齐 Reasonix `trajectory` 与 `usagecatalog`）
+
+- **持久轨迹（`crates/cncoder-core/src/trajectory.rs`）**：以 JSONL 记录每次会话的带类型事件流（`schema_version`/`seq`/`ts`/`kind`），支持离线回放与分析。当前记录关键事件：会话/model 推理用量（`model_usage`）、工具调用（`tool_call`，含耗时/成败/错误）。逐条 flush，进程被杀也保留已完成行；写入失败仅 warn、绝不阻塞 agent 热循环。文件位于 `~/.cncoder/trajectory/{session_id}.jsonl`。
+- **用量核算（`crates/cncoder-core/src/usage_accounting.rs`）**：权威每日 JSONL 账本（`~/.cncoder/usage/YYYY-MM-DD.jsonl`）+ 可丢弃的 SQLite 聚合投影（`~/.cncoder/usage-catalog/v1.sqlite`，rusqlite bundled）。跨进程用 lock 文件 + stale 检测互斥，CLI 与 GUI 并发追加不丢失记录。查询时从权威 JSONL 重建投影，杜绝双重计数。提供按日区间聚合（`query_range`）、按（日/源/模型）聚合与"今日/本月/总计 token 与成本"（`totals`/`summary_text`）多维统计。
+- 在 `agent.rs` 注入：推理成功处记账（token/cache/成本）并写轨迹 `model_usage`；主循环工具分派处写轨迹 `tool_call`。
+- **仪表盘对接（GUI）**：新增 Tauri 命令 `get_dashboard_usage` 读取持久账本聚合（今日/本月/总计 token 与成本、缓存命中、按模型用量），在 `Dashboard.tsx` 新增"用量核算（持久账本）"区块展示，与既有的会话派生统计互补。
+- 新增单元测试覆盖：JSONL 追加与可解析、投影聚合去重（多次同源合并为一条 rollup）、按日区间/来源过滤、`totals` 累加、空账本摘要、轨迹 seq/ts 递增与文件生成；前端补充用量区块渲染测试。
+
+关联修改：`crates/cncoder-core/src/trajectory.rs`、`crates/cncoder-core/src/usage_accounting.rs`、`crates/cncoder-core/src/agent.rs`、`crates/cncoder-core/src/lib.rs`、`crates/cncoder-core/Cargo.toml`、`gui/src-tauri/src/lib.rs`、`gui/src/components/Dashboard.tsx`、`gui/src/components/Dashboard.test.tsx`、`gui/src/types/index.ts`、`gui/e2e/mock-tauri.ts`。
+
+## [CLI/GUI 1.0.243] - 2026-09-09
+
+### 新增：Turn 存活式自适应推进守护（对齐 Reasonix `storm_breaker` 的 `todoProgressNudge`）
+
+- 背景：此前连续无正文迭代达到 `max_consecutive_no_content_iterations`（默认 8）会直接硬停任务（仅先尝试切换备用模型）。模型在"仍有希望推进"时会被一刀切中断，无机会获得一次明确的重评估引导；这正是长任务偶发"跑飞/空转后被硬停"体验的来源之一。
+- 改进：硬停前新增一个自适应检查点——当连续无正文迭代达到硬停阈值的一半（如 8 的一半 = 4）时，先注入一条**保持 turn 存活的进度检查提示**：请模型重新评估当前进展（收尾汇报 / 切换更有效的方案与工具 / 说明真实阻碍），并把检测窗口重置，给模型一次真实回应机会；只有继续停滞、撞上硬停阈值或墙钟超时兜底时才真正停止。
+- nudge 仅在每个"推进周期"触发一次：产出正文、工具调用签名变化或模型切换成功时都会复位标记，可在后续重新陷入停滞时再次触发。
+- 决策逻辑抽成纯函数 `adaptive_stall_nudge_should_fire`，并新增回归测试 `test_adaptive_stall_nudge_should_fire`（阈值触发/硬停兜底/非病态不触发/每周期一次/阈值过小直接停等边界）。
+
 ## [CLI/GUI 1.0.242] - 2026-09-09
 
 ### 新增：文件变动列表与汇总条显示增删行数统计

@@ -673,6 +673,37 @@ struct TaskInfo {
     created_at: String,
 }
 
+/// 用量核算统计（来自持久账本 `usage_accounting`，权威每日 JSONL + SQLite 投影）
+#[derive(Serialize)]
+struct UsageAccountingStats {
+    today_input: u64,
+    today_output: u64,
+    today_cost: f64,
+    month_date: String,
+    month_input: u64,
+    month_output: u64,
+    month_cost: f64,
+    all_input: u64,
+    all_output: u64,
+    all_cost: f64,
+    /// 缓存命中的输入 Token（总计）
+    cache_hit: u64,
+    /// 缓存未命中的输入 Token（总计）
+    cache_miss: u64,
+    /// 按模型聚合（含 provider 与成本）
+    by_model: Vec<ModelUsageEntry>,
+}
+
+/// 单模型用量条目
+#[derive(Serialize)]
+struct ModelUsageEntry {
+    model: String,
+    provider: String,
+    prompt: u64,
+    completion: u64,
+    cost_usd: f64,
+}
+
 /// 成本估算
 #[derive(Serialize)]
 struct CostEstimate {
@@ -9086,6 +9117,51 @@ async fn get_dashboard_stats(
     })
 }
 
+/// 获取用量核算（持久账本 `usage_accounting`）
+///
+/// 读取权威每日用量 JSONL 对应的聚合投影，返回今日/本月/总计的 token 与成本、
+/// 缓存命中/未命中输入，以及按模型维度的用量清单。作为仪表盘上"用量核算"
+/// 区块的数据来源，与 `get_dashboard_stats`（会话派生统计）互补。
+#[tauri::command]
+fn get_dashboard_usage() -> Result<UsageAccountingStats, String> {
+    let t = cncoder_core::usage_accounting::totals();
+    let all = cncoder_core::usage_accounting::query_all();
+
+    let mut by_model: HashMap<String, ModelUsageEntry> = HashMap::new();
+    for r in &all {
+        let e = by_model.entry(r.model.clone()).or_insert_with(|| ModelUsageEntry {
+            model: r.model.clone(),
+            provider: r.provider.clone(),
+            prompt: 0,
+            completion: 0,
+            cost_usd: 0.0,
+        });
+        e.prompt += r.prompt;
+        e.completion += r.completion;
+        e.cost_usd += r.cost_usd;
+    }
+    let mut by_model_vec: Vec<ModelUsageEntry> = by_model.into_values().collect();
+    by_model_vec.sort_by(|a, b| {
+        (b.prompt + b.completion).cmp(&(a.prompt + a.completion))
+    });
+
+    Ok(UsageAccountingStats {
+        today_input: t.today_input,
+        today_output: t.today_output,
+        today_cost: t.today_cost,
+        month_date: t.month_date,
+        month_input: t.month_input,
+        month_output: t.month_output,
+        month_cost: t.month_cost,
+        all_input: t.all_input,
+        all_output: t.all_output,
+        all_cost: t.all_cost,
+        cache_hit: all.iter().map(|r| r.cache_hit).sum(),
+        cache_miss: all.iter().map(|r| r.cache_miss).sum(),
+        by_model: by_model_vec,
+    })
+}
+
 // =============================================================================
 // Tauri Commands - MCP 服务器管理
 // =============================================================================
@@ -11238,6 +11314,7 @@ pub fn run() {
             run_python_file,
             // 仪表盘
             get_dashboard_stats,
+            get_dashboard_usage,
             // MCP 服务器管理
             get_mcp_server_status,
             get_mcp_configs,

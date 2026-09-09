@@ -172,6 +172,32 @@ export interface DashboardStats {
   avg_response_ms?: number | null;
 }
 
+/// 单模型用量条目
+export interface ModelUsageEntry {
+  model: string;
+  provider: string;
+  prompt: number;
+  completion: number;
+  cost_usd: number;
+}
+
+/// 用量核算统计（来自持久账本 `usage_accounting`）
+export interface UsageAccountingStats {
+  today_input: number;
+  today_output: number;
+  today_cost: number;
+  month_date: string;
+  month_input: number;
+  month_output: number;
+  month_cost: number;
+  all_input: number;
+  all_output: number;
+  all_cost: number;
+  cache_hit: number;
+  cache_miss: number;
+  by_model: ModelUsageEntry[];
+}
+
 // =============================================================================
 // 会话历史相关类型
 // =============================================================================

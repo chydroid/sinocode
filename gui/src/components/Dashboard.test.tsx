@@ -107,4 +107,41 @@ describe("Dashboard 组件", () => {
       expect(screen.getByText(/加载失败/)).toBeInTheDocument();
     });
   });
+
+  it("用量核算接口返回数据时展示持久账本区块", async () => {
+    mockInvoke((cmd: string) => {
+      if (cmd === "get_dashboard_usage") {
+        return Promise.resolve({
+          today_input: 100,
+          today_output: 50,
+          today_cost: 0.001,
+          month_date: "2026-09",
+          month_input: 1000,
+          month_output: 500,
+          month_cost: 0.01,
+          all_input: 2000,
+          all_output: 1000,
+          all_cost: 0.02,
+          cache_hit: 500,
+          cache_miss: 1500,
+          by_model: [
+            { model: "deepseek-chat", provider: "deepseek", prompt: 2000, completion: 1000, cost_usd: 0.02 },
+          ],
+        });
+      }
+      if (cmd === "get_dashboard_stats") return Promise.resolve(mockStats);
+      if (cmd === "list_sessions") return Promise.resolve([]);
+      return Promise.resolve(undefined);
+    });
+    render(<Dashboard />);
+    await waitFor(() => {
+      expect(screen.getByText("用量核算（持久账本）")).toBeInTheDocument();
+    });
+    // 总计 token = 2000 + 1000 = 3.0K
+    await waitFor(() => {
+      expect(screen.getByText("3.0K")).toBeInTheDocument();
+    });
+    // 按模型条目（用量核算区块出现 deepseek-chat）
+    expect(screen.getAllByText("deepseek-chat").length).toBeGreaterThan(0);
+  });
 });

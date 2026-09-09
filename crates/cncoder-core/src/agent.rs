@@ -1660,6 +1660,35 @@ fn tool_calls_signature(tcs: &[ToolCall]) -> String {
     format!("{:x}", hasher.finish())
 }
 
+/// 自适应推进守护的"是否触发 nudge"决策（纯函数，便于单元测试）。
+///
+/// 对齐 Reasonix `storm_breaker.go` 的 `todoProgressNudge` 设计：硬停前先在
+/// 阈值一半的自适应检查点注入一条保持 turn 存活的进度检查提示。
+///
+/// 返回 `Some(阈值)` 表示应当触发 nudge（该值用于文案中提示"已连续多少轮"），
+/// `None` 表示不应触发（阈值过小/已 nudge 过/非病态）。
+///
+/// - `is_pathological`：本轮是否为病态循环（重复相同工具调用或纯思考）。
+/// - `consecutive`：已连续的无正文迭代计数。
+/// - `max_consecutive`：硬停阈值。
+/// - `nudge_done`：本推进周期是否已触发过 nudge。
+fn adaptive_stall_nudge_should_fire(
+    is_pathological: bool,
+    consecutive: u64,
+    max_consecutive: u64,
+    nudge_done: bool,
+) -> Option<u64> {
+    if !is_pathological || nudge_done || max_consecutive < 2 {
+        return None;
+    }
+    let at = (max_consecutive / 2).max(1);
+    if consecutive >= at {
+        Some(at)
+    } else {
+        None
+    }
+}
+
 impl AgentLoop {
     /// 工具执行失败时，对"同一归一化目标"跨轮累计连续失败次数，
     /// 并在达到阈值（3、6、9…）时注入换策略强提示。
@@ -4720,6 +4749,35 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             // BUG-024 修复：使用 as_str() 替代 {:?}，避免 Debug 格式随枚举重命名而变化
                             let source_key = format!("{}:{}", self.provider.provider_type().as_str(), model_name);
                             cncoder_models::provider_activity::record_spend(&source_key, cost);
+
+                            // 用量核算：权威每日 JSONL + SQLite 聚合投影（"今天/本月/总计 token 与成本"）
+                            let sess_key = self
+                                .session_id
+                                .clone()
+                                .unwrap_or_else(|| "__default__".to_string());
+                            let prov_key = self.provider.provider_type().as_str().to_string();
+                            crate::usage_accounting::record_usage(
+                                &sess_key,
+                                &model_name,
+                                &prov_key,
+                                u.prompt_tokens,
+                                u.completion_tokens,
+                                u.cache_read_input_tokens,
+                                u.cache_creation_input_tokens,
+                                cost,
+                            );
+
+                            // 持久轨迹：记录一次模型推理的用量事件
+                            crate::trajectory::record_model_usage(
+                                &sess_key,
+                                &prov_key,
+                                &model_name,
+                                u.prompt_tokens,
+                                u.completion_tokens,
+                                u.cache_read_input_tokens,
+                                u.cache_creation_input_tokens,
+                                cost,
+                            );
                         }
                     }
 
@@ -5088,7 +5146,28 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                 // 执行工具（B3：只读/幂等工具瞬时错误自动重试，对齐 Reasonix `tool_dispatch` 的
                 // transient 重试策略；非幂等工具内部直接透传单次执行）
+                let tool_start = std::time::Instant::now();
                 let result = self.execute_tool_with_retry(tool_name, &args).await;
+                let tool_elapsed_ms = tool_start.elapsed().as_millis() as u64;
+                let tool_success = result.as_ref().map_or(false, |r| r.success);
+                if let Some(sid) = &self.session_id {
+                    let tool_err = if tool_success {
+                        String::new()
+                    } else {
+                        result
+                            .as_ref()
+                            .ok()
+                            .and_then(|r| r.error.clone())
+                            .unwrap_or_else(|| "工具执行失败".to_string())
+                    };
+                    crate::trajectory::record_tool_call(
+                        sid,
+                        tool_name,
+                        tool_elapsed_ms,
+                        tool_success,
+                        &tool_err,
+                    );
+                }
                 match result {
                     Ok(exec_result) => {
                         // D2：写工具成功后清除同路径失败记录（对齐 `clearRepeatFailuresAfterMutation`）
@@ -7844,6 +7923,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 上一次无正文迭代的工具调用签名：用于区分"正常探索进展"（工具调用
         // 发生变化 → 重置计数）与"病态工具调用循环"（重复相同工具调用 → 递增）。
         let mut last_no_content_tool_signature: Option<String> = None;
+        // ── Turn 存活式自适应推进守护（对齐 Reasonix storm_breaker 的
+        //    todoProgressNudge/maxTodoStallRounds 设计）────────────────────────
+        // 原实现：连续无正文迭代达到 max_consecutive_no_content_iterations 时
+        // 直接硬停任务（在尝试切换备用模型之后）。这会让模型被一刀切中断，无法
+        // 在"仍有希望推进"时获一次明确的重评估引导。
+        // 本守护：在计数达到硬停阈值的"一半"（自适应检查点，见
+        // adaptive_stall_nudge_should_fire）时，先注入一条保持 turn 存活的
+        // 进度检查提示，请模型重评估 / 换方案 / 报告阻碍，并把检测窗口重置，
+        // 给模型一次真实回应机会；只有继续停滞、撞上硬停阈值或墙钟超时兜底时
+        // 才真正停下。nudge 仅在每个"推进周期"触发一次（nudge_done 在产出正文、
+        // 工具调用变化或模型切换时复位）。
+        let mut adaptive_nudge_done = false;
         loop {
             info!("Agent 迭代 #{} 开始，状态: {:?}", self.state.iteration, self.state.state);
 
@@ -8112,6 +8203,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     {
                         consecutive_no_content_iterations = 0;
                         last_no_content_tool_signature = None;
+                        adaptive_nudge_done = false;
                         // 真正向用户输出了正文 → 重置 run 级墙钟（卡死黑洞检测基准）
                         last_wall_content_instant = std::time::Instant::now();
                         // 正文已产出，清空累计的工具阻塞时间（重新起算）
@@ -8135,6 +8227,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 if last_no_content_tool_signature.as_deref() != Some(sig.as_str()) {
                                     // 工具调用发生变化 → 正常进展，重置计数
                                     consecutive_no_content_iterations = 0;
+                                    adaptive_nudge_done = false;
                                     // 同步重置会话级无正文超时计时器：工具调用变化说明模型
                                     // 在积极推进任务（而非陷入循环），不应被时间超时误杀。
                                     last_content_instant = std::time::Instant::now();
@@ -8159,6 +8252,41 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             }
                         }
 
+                        // ── 自适应推进守护：硬停前先注入一条保持 turn 存活的
+                        //    进度检查提示（对齐 Reasonix todoProgressNudge）。
+                        //    计数达到阈值一半时，把窗口重置，让模型有机会回应。──
+                        if let Some(nudge_at) = adaptive_stall_nudge_should_fire(
+                            is_pathological,
+                            consecutive_no_content_iterations,
+                            max_no_content_iterations,
+                            adaptive_nudge_done,
+                        ) {
+                            adaptive_nudge_done = true;
+                            // 重置检测窗口：模型将在下轮拿着 nudge 提示继续推进，
+                            // 若仍然停滞则继续计数，最终撞上硬停阈值或墙钟兜底。
+                            consecutive_no_content_iterations = 0;
+                            last_no_content_tool_signature = None;
+                            let nudge = format!(
+                                "进度检查：模型已连续 {} 轮未向用户输出实际内容（仅思考或重复工具调用）。\
+                                 请重新评估当前进展：若当前事项已完成就收尾汇报；\
+                                 若剩余工作需要在方案或工具上改变思路，就切换另一种更有效的方式继续推进；\
+                                 若你遇到了真正的阻碍或需要用户决策，请在最终答复中清楚地说明原因和后续选项。\
+                                 请不要仅仅为了重置本检查而重复读取、运行命令或写文件。",
+                                nudge_at
+                            );
+                            self.messages.push(ChatMessage::user(&nudge));
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Warning(format!(
+                                    "识别到模型可能陷入无实质进展循环，已注入进度检查提示请其重评估并继续（第 1 次）。"
+                                )))
+                                .await;
+                            info!(
+                                "Turn 存活式自适应守护：连续无正文迭代达 {}，已注入进度检查 nudge 并重置检测窗口",
+                                nudge_at
+                            );
+                        }
+
                         // 会话级无正文超时检查：仅当表现出病态行为（相同工具调用
                         // 或纯思考）时才触发。工具调用变化说明模型在正常推进任务，
                         // 即使耗时长也不应判定为超时。
@@ -8175,6 +8303,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 // 模型切换成功，重置超时计数器
                                 consecutive_no_content_iterations = 0;
                                 last_no_content_tool_signature = None;
+                                adaptive_nudge_done = false;
                                 // 通知用户模型已切换
                                 continue;
                             }
@@ -18572,6 +18701,43 @@ mod tests {
         assert_ne!(
             tool_calls_signature(std::slice::from_ref(&tc_a)),
             tool_calls_signature(&[tc_a.clone(), tc_b.clone()])
+        );
+    }
+
+    /// 回归测试：自适应推进守护（对齐 Reasonix todoProgressNudge）
+    /// 必须在硬停前于"阈值一半"处触发 nudge，且只在病态停滞、每周期一次时触发。
+    #[test]
+    fn test_adaptive_stall_nudge_should_fire() {
+        // 病态 + 计数达阈值一半（8 的一半 = 4）→ 触发，返回阈值
+        assert_eq!(
+            adaptive_stall_nudge_should_fire(true, 4, 8, false),
+            Some(4)
+        );
+        // 达到硬停阈值后仍会触发（作为最后一道 nudge）
+        assert_eq!(
+            adaptive_stall_nudge_should_fire(true, 8, 8, false),
+            Some(4)
+        );
+        // 未达一半 → 不触发
+        assert_eq!(adaptive_stall_nudge_should_fire(true, 3, 8, false), None);
+        // 非病态（正常进展）→ 不触发
+        assert_eq!(adaptive_stall_nudge_should_fire(false, 4, 8, false), None);
+        // 本周期已 nudge 过 → 不触发（保持 turn 存活但避免重复刷屏）
+        assert_eq!(adaptive_stall_nudge_should_fire(true, 4, 8, true), None);
+        // 阈值过小（1）→ 不值得 nudge，直接硬停
+        assert_eq!(adaptive_stall_nudge_should_fire(true, 1, 1, false), None);
+        // 阈值 0（禁用）→ 不触发
+        assert_eq!(adaptive_stall_nudge_should_fire(true, 0, 0, false), None);
+        // 奇数值阈值：3 的一半 = 1（向上取整到至少 1）
+        assert_eq!(
+            adaptive_stall_nudge_should_fire(true, 1, 3, false),
+            Some(1)
+        );
+        assert_eq!(adaptive_stall_nudge_should_fire(true, 1, 3, true), None);
+        // 复位后（nudge_done=false）可再次触发
+        assert_eq!(
+            adaptive_stall_nudge_should_fire(true, 4, 8, false),
+            Some(4)
         );
     }
 
