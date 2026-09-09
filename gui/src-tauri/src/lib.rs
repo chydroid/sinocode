@@ -9910,6 +9910,10 @@ pub struct SessionFileChangeDto {
     pub baseline_checkpoint_id: String,
     /// 变更类型：Added / Modified / Deleted（与基线检查点对比）
     pub diff_type: String,
+    /// 本次会话中该文件新增的行数
+    pub lines_added: usize,
+    /// 本次会话中该文件删除的行数
+    pub lines_removed: usize,
 }
 
 /// 会话文件 diff（前端格式）
@@ -9950,17 +9954,21 @@ async fn get_session_changes(
     let mut files = Vec::with_capacity(changes.len());
     let (mut modified_count, mut added_count, mut deleted_count) = (0, 0, 0);
 
-    // 逐个文件判断变更类型（基于基线检查点 vs 当前磁盘）
+    // 逐个文件判断变更类型（基于基线检查点 vs 当前磁盘），并统计增删行数
     let manager = callback.manager();
     for ch in &changes {
         // 本轮"新增"的文件（首次写操作时磁盘上尚不存在）：即使后续又被多次
         // 修改/覆盖，仍应统计为"新增"而非"修改"。
         if ch.was_new {
             added_count += 1;
+            // 新增文件：全部行视为新增（行数为当前磁盘内容行数）
+            let lines_added = count_physical_file_lines(&ch.file_path);
             files.push(SessionFileChangeDto {
                 file_path: ch.file_path.clone(),
                 baseline_checkpoint_id: ch.baseline_checkpoint_id.clone(),
                 diff_type: "Added".to_string(),
+                lines_added,
+                lines_removed: 0,
             });
             continue;
         }
@@ -9976,6 +9984,8 @@ async fn get_session_changes(
                     file_path: ch.file_path.clone(),
                     baseline_checkpoint_id: ch.baseline_checkpoint_id.clone(),
                     diff_type: "Modified".to_string(),
+                    lines_added: 0,
+                    lines_removed: 0,
                 });
                 continue;
             }
@@ -9994,10 +10004,14 @@ async fn get_session_changes(
                 "Modified".to_string()
             }
         };
+        let patch = diff.patch.as_deref().unwrap_or_default();
+        let (lines_added, lines_removed) = (count_diff_lines(patch, '+'), count_diff_lines(patch, '-'));
         files.push(SessionFileChangeDto {
             file_path: ch.file_path.clone(),
             baseline_checkpoint_id: ch.baseline_checkpoint_id.clone(),
             diff_type,
+            lines_added,
+            lines_removed,
         });
     }
 
@@ -10512,6 +10526,13 @@ fn count_diff_lines(patch: &str, prefix: char) -> usize {
         .lines()
         .filter(|line| line.starts_with(prefix) && !line.starts_with(&format!("{}{}", prefix, prefix)))
         .count()
+}
+
+/// 统计磁盘上真实文件的行数（用于"新增文件"的增行统计）；读取失败按 0 计。
+fn count_physical_file_lines(path: &str) -> usize {
+    std::fs::read_to_string(path)
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
 }
 
 // =============================================================================

@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.242] - 2026-09-09
+
+### 新增：文件变动列表与汇总条显示增删行数统计
+
+- 任务总结卡片的"文件变动条"（头部汇总）新增所有文件累计的增删行数，如 `+32 -14`。
+- "变动文件列表"每个文件行在类型标签旁新增该文件的增删行数，如 `+32 -14`（新增/修改/删除文件均显示）。
+- 配色遵循统一约定：`+N` 用绿色（text-success）、`-N` 用红色（text-error）；某文件无增删（均为 0）时不显示徽标。
+- 后端 `get_session_changes` 现为每个文件预计算增删行数（`linesAdded`/`linesRemoved`）随列表一并返回：对"新增文件"按磁盘当前内容行数计，对其余类型由基线检查点 diff 统计，无需前端逐项展开 diff 即可直接展示。
+
+关联修改：`gui/src/components/ChatPanel.tsx`、`gui/src-tauri/src/lib.rs`。
+
 ## [CLI/GUI 1.0.241] - 2026-09-08
 
 ### 修复：run_command 卡死后 Agent 无限转圈、停止按钮无响应

@@ -502,6 +502,8 @@ interface SessionFileChangeDto {
   filePath: string;
   baselineCheckpointId: string;
   diffType: string;
+  linesAdded: number;
+  linesRemoved: number;
 }
 interface SessionChangesDto {
   files: SessionFileChangeDto[];
@@ -522,6 +524,24 @@ const DIFF_TYPE_STYLE: Record<string, { label: string; cls: string }> = {
   Modified: { label: "修改", cls: "bg-warning/15 text-warning" },
   Deleted: { label: "删除", cls: "bg-error/15 text-error" },
 };
+
+/// 增删行数徽标：`+32 -14`，+ 绿色、- 红色；无变动（均为 0）时不显示
+const LineCountBadge = memo(function LineCountBadge({
+  added,
+  removed,
+}: {
+  added: number;
+  removed: number;
+}) {
+  if (!added && !removed) return null;
+  return (
+    <span className="shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums text-text-tertiary">
+      <span className="text-success">+{added}</span>
+      <span> </span>
+      <span className="text-error">-{removed}</span>
+    </span>
+  );
+});
 
 /// 单个文件变动行（内联列表与全量模态框共用）
 const FileChangeRow = memo(function FileChangeRow({
@@ -559,6 +579,10 @@ const FileChangeRow = memo(function FileChangeRow({
           <span className="font-mono truncate text-text">{file.filePath}</span>
         </button>
         <span className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${style.cls}`}>{style.label}</span>
+        <LineCountBadge
+          added={diff?.linesAdded ?? file.linesAdded}
+          removed={diff?.linesRemoved ?? file.linesRemoved}
+        />
         <button
           onClick={onRevert}
           disabled={busy}
@@ -816,6 +840,9 @@ const TaskSummaryCard = memo(function TaskSummaryCard({
   if (!changes || changes.files.length === 0) {
     return null;
   }
+  // 全部文件累计的增删行数（用于头部"文件变动条"汇总）
+  const totalLinesAdded = changes.files.reduce((s, f) => s + (f.linesAdded || 0), 0);
+  const totalLinesRemoved = changes.files.reduce((s, f) => s + (f.linesRemoved || 0), 0);
 
   return (
     <>
@@ -853,6 +880,7 @@ const TaskSummaryCard = memo(function TaskSummaryCard({
               return totalText + segText;
             })()}
           </span>
+          <LineCountBadge added={totalLinesAdded} removed={totalLinesRemoved} />
         </div>
         <div className="flex gap-2 text-xs shrink-0">
           <button
