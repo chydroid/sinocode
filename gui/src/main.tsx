@@ -24,11 +24,15 @@ loader.config({ monaco });
     { open:"'", close:"'" }, { open:'"', close:'"' },
   ];
 
+  // 注册过程包裹 try/catch：任何一次注册抛错都不应阻塞应用启动（黑屏兜底）。
+  try {
   // ── Groovy（同时覆盖 .gradle DSL）──
   register("groovy",
     ["groovy", "gradle", "Groovy", "Gradle"],
     [".groovy", ".gvy", ".gradle"],
-    [{ match: /(^|\/)build\.gradle($|\..+)$/ }],
+    // ⚠️ filenamePatterns 必须是字符串 glob，不能是 RegExp 对象——
+    // Monaco 在 register 时会调用 filepattern.toLowerCase()，RegExp 无此方法会抛 TypeError
+    ["**/build.gradle", "**/*.gradle", "**/*.groovy", "**/*.gvy"],
     {
       defaultToken: "source",
       ignoreCase: false,
@@ -55,8 +59,8 @@ loader.config({ monaco });
   // ── Makefile ──
   register("makefile",
     ["makefile", "Makefile", "make"],
-    [],
-    [null, /^[Mm]akefile/],
+    [".mk"],
+    ["**/Makefile", "**/makefile", "**/GNUmakefile", "**/makefile.am"],
     {
       defaultToken: "source",
       ignoreCase: false,
@@ -81,7 +85,7 @@ loader.config({ monaco });
   register("cmake",
     ["cmake", "CMake"],
     [".cmake", ".cmm"],
-    [{ match: /(^|\/)CMakeLists\.txt$/ }],
+    ["**/CMakeLists.txt"],
     {
       defaultToken: "source",
       ignoreCase: true,
@@ -104,7 +108,7 @@ loader.config({ monaco });
   register("zig",
     ["zig", "Zig"],
     [".zig"],
-    null,
+    ["**/*.zig"],
     {
       defaultToken: "source",
       ignoreCase: false,
@@ -126,7 +130,7 @@ loader.config({ monaco });
   register("nginx",
     ["nginx", "Nginx"],
     [],
-    [{ match: /(^|\/)nginx\.conf$/ }, { match: /\.nginx\.conf$/ }],
+    ["**/nginx.conf", "**/*.nginx.conf"],
     {
       defaultToken: "source",
       ignoreCase: false,
@@ -143,6 +147,10 @@ loader.config({ monaco });
     },
     { comments: { lineComment: "#" }, brackets: [["{","}"]], autoClosingPairs: [{ open:"{", close:"}" }] }
   );
+  } catch (err) {
+    // 注册失败只打印日志，绝不让应用黑屏
+    console.error("[cncoder] 自定义语言注册失败（不影响启动）:", err);
+  }
 })();
 
 

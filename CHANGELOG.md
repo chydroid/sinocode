@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.248] - 2026-09-09
+
+### 紧急修复：1.0.247 打开后整屏黑屏
+
+- **根因**：1.0.247 在 `main.tsx` 模块顶层注册 Monaco 自定义语言时，`filenamePatterns` 误用了 **RegExp 对象**（如 `[{ match: /build\.gradle/ }]`）。Monaco 的 `ILanguageExtensionPoint.filenamePatterns` 类型是 `GlobPattern[]`（**字符串**），其内部 `toLanguageAssociationItem` 会直接调用 `filepattern.toLowerCase()`，而 `RegExp.prototype` **没有 `.toLowerCase()` 方法** → 第一次 `monaco.languages.register("groovy", ...)` 就同步抛出 `TypeError: ...toLowerCase is not a function`。该 IIFE 又位于 `ReactDOM.render(...)` 之前且未捕获异常，导致 **React 根节点从未挂载 → 全屏黑、无任何内容**。
+- **修复（`gui/src/main.tsx`）**：
+  - 所有 `filenamePatterns` 从 RegExp 对象改为 **字符串 glob**：groovy → `"**/build.gradle"`/`"**/*.gradle"`/`"**/*.groovy"`/`"**/*.gvy"`；makefile → `"**/Makefile"`/`"**/makefile"`/`"**/GNUmakefile"`/`"**/makefile.am"`；cmake → `"**/CMakeLists.txt"`；zig → `"**/*.zig"`；nginx → `"**/nginx.conf"`/`"**/*.nginx.conf"`。
+  - 移除 makefile 中非法的 `null` 条目。
+  - 整个注册过程包裹 `try/catch`：即使未来任何语言注册抛错，也只 `console.error` 一条日志，**绝不再阻塞应用启动**。
+- 高亮功能本身（Editor.tsx langMap 150+ 扩展名、5 种 Monarch tokenizer）保持不变，1.0.247 新增内容在 1.0.248 中全部保留并生效。
+
 ## [CLI/GUI 1.0.247] - 2026-09-09
 
 ### 新增：Monaco 编辑器扩展高亮补全（Gradle/Groovy 等常用构建脚本）
