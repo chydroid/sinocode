@@ -197,9 +197,14 @@ fn run_blocking_codegraph_index(root: &std::path::Path) -> Result<(), String> {
     use cncoder_codegraph::facade::{is_initialized, CodeGraph};
     use cncoder_codegraph::IndexProgress;
 
-    // 已存在 db → 直接跳过（运行时 auto_sync 会持续保持新鲜）
+    // 已存在 db → 用 `open_self_healing` 打开：内部会探测健康度，
+    // 若已存在但损坏（如 FTS 索引损坏）会自动删除重建，而非一刀切跳过。
+    // 原实现只看 `is_initialized`（db 文件存在）就返回，导致损坏库被当成好的
+    // 反复使用，codegraph_search 全部失败、模型从此放弃 CodeGraph。
     if is_initialized(root) {
-        debug!("CodeGraph 索引已存在，跳过会话启动时的重复 sync");
+        let cg = CodeGraph::open_self_healing(root).map_err(|e| e.to_string())?;
+        debug!("CodeGraph 索引已存在，健康检查通过，跳过会话启动时的重复全量索引（运行时 auto_sync 持续保持新鲜）");
+        let _ = cg;
         return Ok(());
     }
 

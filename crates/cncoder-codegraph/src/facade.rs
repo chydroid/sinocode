@@ -310,6 +310,74 @@ impl CodeGraph {
         })
     }
 
+    /// 探测已打开数据库是否健康可用。
+    ///
+    /// 关键：`PRAGMA integrity_check` **不校验 FTS5 shadow 表内容完整性**，
+    /// FTS 索引损坏时 `integrity_check` 仍可能返回 ok，但 `search_nodes` 走
+    /// `nodes_fts MATCH` 会报 `database disk image is malformed`（267）。
+    /// 因此此处必须对 FTS 做一次真实的 MATCH 查询来判定健康度。
+    ///
+    /// **重要**：不能使用 `count(*)` 聚合探测——SQLite 对 FTS 的
+    /// `count(*)` 走行扫描，损坏索引仍可能返回 0 而不触发索引页读取，
+    /// 误判健康。必须用 `SELECT rowid ... MATCH ... LIMIT 1` 强制读取索引页。
+    pub fn is_healthy(&self) -> bool {
+        // 用确定性不可能命中的词触发 FTS MATCH，读取真实索引页。
+        // 外部内容表上查询词即使未命中也会读取/校验索引结构，
+        // 索引损坏时 SQLite 返回 `database disk image is malformed`(267)。
+        let probe = "__cncoder_health_probe_nonexistent__";
+        match self.db.connection().query_row(
+            "SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ?1 LIMIT 1",
+            [format!("\"{}\"", probe)],
+            |row| row.get::<_, i64>(0),
+        ) {
+            Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => true,
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("malformed") || msg.contains("corrupt") =>
+            {
+                false
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// 打开项目；若已存在但数据库损坏（如 FTS 索引损坏），自动删除并重建索引。
+    ///
+    /// 解决"索引损坏后 codegraph_search 全部失败、模型从此放弃使用 CodeGraph"
+    /// 的根因：原 `init_or_open` 只检测 db 文件存在，把损坏库当成好的直接打开。
+    ///
+    /// **注意**：重建是全量索引，耗时随项目规模递增，应在独立线程中调用。
+    pub fn open_self_healing(project_root: impl AsRef<Path>) -> CodeGraphResult<Self> {
+        let root = project_root.as_ref().to_path_buf();
+        let codegraph_dir = get_codegraph_dir(&root);
+        let db_path = get_database_path(&root);
+
+        // 未初始化 → 正常初始化
+        if !is_initialized(&root) {
+            let cg = Self::init(&root)?;
+            let _ = cg.index_all::<fn(&IndexProgress)>(None);
+            return Ok(cg);
+        }
+
+        // 已存在：先探测健康度
+        let healthy = Self::open(&root).map(|cg| cg.is_healthy()).unwrap_or(false);
+        if healthy {
+            return Self::open(&root);
+        }
+
+        // 损坏：删除遗留 db（含 WAL/shm），重建
+        tracing::warn!(
+            "CodeGraph 数据库损坏（FTS/查询不可用），自动删除重建: {}",
+            db_path.display()
+        );
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+        let _ = std::fs::create_dir_all(&codegraph_dir);
+        let cg = Self::init(&root)?;
+        let _ = cg.index_all::<fn(&IndexProgress)>(None);
+        Ok(cg)
+    }
+
     /// 初始化或打开（幂等：已存在则打开，不存在则创建）
     pub fn init_or_open(project_root: impl AsRef<Path>) -> CodeGraphResult<Self> {
         let root = project_root.as_ref();

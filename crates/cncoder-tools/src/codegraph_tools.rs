@@ -456,7 +456,9 @@ fn open_codegraph(working_dir: &str) -> Result<CodeGraph, String> {
     }
     let mut last_err = String::new();
     for attempt in 0..3 {
-        match CodeGraph::open(&root) {
+        // 自愈打开：db 已存在但损坏（如 FTS 索引损坏）时自动删除重建全量索引。
+        // 解决 codegraph_search 反复 `database disk image is malformed`、模型放弃 CodeGraph 的根因。
+        match CodeGraph::open_self_healing(&root) {
             Ok(cg) => return Ok(cg),
             Err(e) => {
                 last_err = format!("打开 CodeGraph 失败: {}", e);

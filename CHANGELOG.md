@@ -4,6 +4,18 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.252] - 2026-09-11
+
+### 修复：CodeGraph 索引损坏后长期不可用；打开项目时即保障索引就绪
+
+- **根因**：FTS5 全文索引损坏（外部内容表与索引不同步，`PRAGMA integrity_check` 无法检出）时，`codegraph_search` 全部返回 `database disk image is malformed`；原实现打开项目时只检查 db 文件是否存在（`is_initialized`），损坏库被当成好的反复使用，模型连续几次失败后就放弃 CodeGraph。
+- **修复（`cncoder-codegraph/src/facade.rs`）**：
+  - 新增 `is_healthy()`：用 `SELECT rowid FROM nodes_fts WHERE MATCH ?1 LIMIT 1` 强制读取 FTS 索引页探测健康度（`count(*)` 走行扫描读不出损坏，误判健康）。
+  - 新增 `open_self_healing()`：探测到损坏（FTS 不可用）即自动删除 db + WAL/SHM 并重建全量索引，未初始化时同样自动建库建索引。
+- **打开项目即保障（`gui/src-tauri/src/lib.rs`）**：打开项目时后台线程做健康探测——未初始化→建立索引；已损坏→自动删库重建；健康→静默跳过（不重复全量索引、不弹 toast）。此前只有首次打开（db 不存在）才索引，损坏库要等任务中 `codegraph_search` 报错才被发现。
+- **会话启动兜底（`cncoder-core/src/agent.rs`、`cncoder-tools/src/codegraph_tools.rs`）**：`ensure_codegraph_indexed` 与工具调用均改用 `open_self_healing`，损坏库自动修复，不再永久失效。
+- **验证**：真实项目 `csip-php` 实测 `codegraph_search("MonitorController")` 返回 9 个结果；`verify_selfheal` 覆盖健康/损坏/全新数据库三场景。
+
 ## [CLI/GUI 1.0.251] - 2026-09-10
 
 ### 提升：联网搜索多引擎 + 国内优先自动降级
