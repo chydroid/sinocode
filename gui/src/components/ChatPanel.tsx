@@ -1957,12 +1957,45 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         }
         unlistenRef.queued = uq;
 
-        const up = await listen<{ queue_remaining: number }>("process-queued-message", (e) => {
+        const up = await listen<
+          {
+            message?: string;
+            images?: { media_type: string; data: string }[] | null;
+            model?: string | null;
+            queue_remaining: number;
+          }
+        >("process-queued-message", (e) => {
           if (!active || !isMountedRef.current) return;
           // queue_remaining 是取出当前消息后剩余的数量
           const remaining = e.payload?.queue_remaining ?? 0;
           pendingQueueCountRef.current = remaining;
           setPendingQueueCount(remaining);
+          // R15-F2: 真正发送排队消息给 LLM（此前该监听只更新队列计数，
+          // 消息从未真正发出 → "排队了但没发给 LLM"）。payload 携带
+          // message/images/model，直接调用 agent.sendMessage。
+          const msg = e.payload?.message;
+          if (msg) {
+            const images = e.payload?.images ?? null;
+            const model = e.payload?.model ?? undefined;
+            agent.sendMessage(msg, model, images ?? []).catch(async (err) => {
+              // Agent 仍运行中（连续消息场景）：sendMessage 会抛出
+              // "正在处理上一个请求"，此时重新 invoke send_message 让后端
+              // 再次入队，Agent 完成后会再次 emit process-queued-message。
+              if (String(err).includes("正在处理上一个请求")) {
+                try {
+                  await invoke("send_message", {
+                    message: msg,
+                    model: model || null,
+                    images: images || null,
+                  });
+                } catch (e2) {
+                  console.error("重新入队排队消息失败:", e2);
+                }
+              } else {
+                console.error("处理排队消息失败:", err);
+              }
+            });
+          }
         });
         // 组件可能在 await 期间卸载，立即清理
         if (!active) {

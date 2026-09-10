@@ -2568,6 +2568,33 @@ async fn send_message(
         let now = chrono::Utc::now();
         match result {
             Ok((output, agent_messages)) => {
+                // 竞态窗口残留 steer 接管：Agent 运行期间用户发送的补充消息
+                // （queue_user_steer → soft_interrupt 队列）若在最后一次迭代边界之后
+                // 才到达（Agent 已不会再进入新迭代边界消费），会残留队列无人处理，
+                // 导致"消息排队了但没真正发给 LLM"。此处将残留的用户消息转交 E4
+                // pending_messages 队列，由下方 E4 逻辑 emit `process-queued-message`
+                // 让前端重新发送，形成闭环（Agent 运行中的常规消息仍走迭代边界注入）。
+                {
+                    let leftover = cncoder_core::soft_interrupt::take_source_soft_interrupt(
+                        &session_id_clone,
+                        cncoder_core::soft_interrupt::SoftInterruptSource::UserMessage,
+                    );
+                    if !leftover.is_empty() {
+                        tracing::info!(
+                            "QueuedMessages: Agent 完成，转交 {} 条残留补充消息到 E4 队列",
+                            leftover.len()
+                        );
+                        let mut queue = pending_messages_clone.lock().await;
+                        for i in leftover {
+                            queue.push_back(QueuedMessage {
+                                message: i.content,
+                                images: None,
+                                model: None,
+                            });
+                        }
+                    }
+                }
+
                 // 用 Agent 返回的完整消息历史替换 current_messages
                 // 这解决了"上下文没有记忆"问题：agent_messages 包含完整的对话历史
                 // （之前的历史 + 本次用户消息 + 工具调用 + 工具结果 + 最终回复）

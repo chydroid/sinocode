@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.253] - 2026-09-11
+
+### 修复：Agent 运行中发送的补充消息"排队了但没真正发给 LLM"
+
+- **根因**：Agent 运行期间用户发送的消息经 `queue_user_steer` 入队 soft_interrupt 队列，Agent 只在**下一次迭代边界**（`drain_steering_queue`）或**工具执行后**（G14）消费。若消息在最后一次迭代推理期间到达，Agent 已不会再进入新迭代 → 消息残留队列、Agent 结束后无人消费，前端又无条件清空"排队中"提示 → 用户看到消息排队却从未被 LLM 处理。
+- **后端（`gui/src-tauri/src/lib.rs`）**：Agent 完成（Ok 分支）时，将残留的 `UserMessage` 软中断转交 E4 `pending_messages` 队列，由 E4 逻辑 emit `process-queued-message` 让前端重发，形成闭环；Agent 运行中的常规消息仍走迭代边界注入，不受影响。
+- **前端（`gui/src/components/ChatPanel.tsx`）**：`process-queued-message` 监听此前**只更新队列计数、从不发送消息**——现改为携带 payload 中的 `message/images/model` 真正调用 `agent.sendMessage`；若 Agent 仍运行中（连续消息）则重新 `invoke("send_message")` 交由后端再次排队，消息不再丢失。
+- **验证**：GUI 249 项 vitest 全部通过；`cargo check` 通过。
+
 ## [CLI/GUI 1.0.252] - 2026-09-11
 
 ### 修复：CodeGraph 索引损坏后长期不可用；打开项目时即保障索引就绪
