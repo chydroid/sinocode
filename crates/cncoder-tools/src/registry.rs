@@ -921,7 +921,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "web_search",
-                "搜索互联网内容。当需要获取最新信息时使用。",
+                "搜索互联网内容。当需要获取最新信息时使用。国内网络自动优先使用 Bing 国内版，失败时自动降级到 DuckDuckGo。",
                 ToolCategory::Network,
                 RiskLevel::Medium,
             )

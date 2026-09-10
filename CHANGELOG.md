@@ -4,6 +4,23 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.251] - 2026-09-10
+
+### 提升：联网搜索多引擎 + 国内优先自动降级
+
+- **不再写死 DuckDuckGo**：`web_search` 现支持多引擎，国内网络默认优先使用 **Bing 国内版（cn.bing.com）**，失败自动降级到 DuckDuckGo。此前写死 DuckDuckGo，国内直连常超时失败。
+- **引擎选择（环境变量 `CNCODER_SEARCH_ENGINE`）**：
+  - `auto`（默认）：Bing 国内版 → DuckDuckGo，失败自动降级
+  - `bing` / `bingcn` / `bing_cn` / `cnding`：固定 Bing 国内版
+  - `duckduckgo` / `ddg`：固定 DuckDuckGo
+- **实现**（`cncoder-tools/src/executor.rs`）：
+  - 重构 `execute_web_search` 为引擎降级循环，返回第一个有结果的引擎；全部失败则汇总各引擎原因（状态码/无结果），给模型明确应对指引。
+  - 新增 Bing 国内版 HTML 解析器 `parse_bing_cn_results`（过滤 `#`/`javascript:` 等杂项链接）。
+  - 统一结果结构 `SearchResultItem`，DuckDuckGo 解析器改走该结构。
+- **工具描述**：`web_search` 说明补充"国内优先 Bing，失败降级 DuckDuckGo"。
+- **测试**：新增 `resolve_search_engines`（默认/指定/非法值回退）、`build_search_url`、`parse_bing_cn_results`（基础/空/过滤杂项+max 限制）回归测试；cncoder-tools 全部 802 项通过。
+- **连通性验证**：实测 `cn.bing.com/search?q=rust` 国内可达（HTTP 200，含 `b_algo` 结果块）。
+
 ## [CLI/GUI 1.0.250] - 2026-09-10
 
 ### 修复：文件变动列表的行数增减统计仍不显示

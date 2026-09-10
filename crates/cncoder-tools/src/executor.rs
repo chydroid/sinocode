@@ -8976,9 +8976,58 @@ async fn read_response_body_capped(
     Ok((crate::decode_output(&buf), truncated))
 }
 
-/// 执行 web_search：通过 DuckDuckGo HTML 接口搜索互联网
+/// web_search 可用的搜索引擎
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchEngine {
+    /// DuckDuckGo HTML 版（国内网络通常需代理）
+    DuckDuckGo,
+    /// Bing 国内版 cn.bing.com（国内网络可直连）
+    BingCN,
+}
+
+impl SearchEngine {
+    fn name(&self) -> &'static str {
+        match self {
+            SearchEngine::DuckDuckGo => "DuckDuckGo",
+            SearchEngine::BingCN => "BingCN",
+        }
+    }
+}
+
+/// 解析引擎选择（环境变量 CNCODER_SEARCH_ENGINE）。
+///
+/// 支持值：
+/// - `bing` / `bingcn` / `bing_cn` / `cnding`：固定用 Bing 国内版
+/// - `duckduckgo` / `ddg`：固定用 DuckDuckGo
+/// - `auto`（默认）：国内优先，Bing 失败自动降级到 DuckDuckGo
+/// - 未设置或非法值：视为 `auto`
+///
+/// 返回尝试顺序（第一个优先）。
+fn resolve_search_engines() -> Vec<SearchEngine> {
+    let v = std::env::var("CNCODER_SEARCH_ENGINE")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    match v.as_str() {
+        "bing" | "bingcn" | "bing_cn" | "cnding" => vec![SearchEngine::BingCN],
+        "duckduckgo" | "ddg" => vec![SearchEngine::DuckDuckGo],
+        // auto 及任何非法值：国内优先 + 自动降级
+        _ => vec![SearchEngine::BingCN, SearchEngine::DuckDuckGo],
+    }
+}
+
+/// 搜索结果条目（统一结构，供各引擎解析器返回）
+struct SearchResultItem {
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+/// 执行 web_search：多引擎搜索互联网（国内优先，失败自动降级）
 ///
 /// 参数: query (必须), num (可选, 默认 5)
+///
+/// 引擎选择与降级顺序见 [`resolve_search_engines`]。
 async fn execute_web_search(
     args: &serde_json::Value,
     context: &ToolContext,
@@ -8991,91 +9040,128 @@ async fn execute_web_search(
         .unwrap_or(5)
         .min(10);
 
-    let encoded_query = urlencoding::encode(query);
-    let search_url = format!("https://html.duckduckgo.com/html/?q={}", encoded_query);
-
     let client = get_http_request_client(true).map_err(|e| ToolError::ExecutionFailed {
         tool: "web_search".to_string(),
         message: format!("创建 HTTP 客户端失败: {}", e),
     })?;
 
-    // M6: 用 select! 包裹 send()，收到取消信号时立即返回
-    let response = tokio::select! {
-        _ = context.cancellation_token.cancelled() => {
-            return Ok(ToolExecutionResult::failure(
-                "web_search",
-                "搜索请求被用户取消".to_string(),
-            ));
-        }
-        res = client
-            .get(&search_url)
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-            .header("Accept-Language", "en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7")
-            .send() => res.map_err(|e| ToolError::ExecutionFailed {
-                tool: "web_search".to_string(),
-                message: format!("搜索请求失败: {}", e),
-            })?,
-    };
+    let engines = resolve_search_engines();
+    let mut errors: Vec<String> = Vec::new();
 
-    // v1.0.224：状态码检查。DDG 限流（403/429）或网关错误时旧实现会解析错误页并
-    // 误报"未找到搜索结果"——假阴性误导模型。明确报出状态码与应对建议。
-    let status = response.status();
-    if !status.is_success() {
-        return Ok(ToolExecutionResult::failure(
-            "web_search",
-            format!(
-                "搜索引擎返回 HTTP {}（{}）。可能被限流或网络受限，请稍后重试、简化查询关键词，或改用 web_fetch 直接访问目标页面。",
+    // 按降级顺序尝试各引擎，返回第一个有结果的；全部失败则汇总各引擎原因报错
+    for engine in &engines {
+        let search_url = build_search_url(*engine, query);
+
+        // M6: 用 select! 包裹 send()，收到取消信号时立即返回
+        let response = tokio::select! {
+            _ = context.cancellation_token.cancelled() => {
+                return Ok(ToolExecutionResult::failure(
+                    "web_search",
+                    "搜索请求被用户取消".to_string(),
+                ));
+            }
+            res = client
+                .get(&search_url)
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                .header("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
+                .send() => res.map_err(|e| ToolError::ExecutionFailed {
+                    tool: "web_search".to_string(),
+                    message: format!("搜索请求失败: {}", e),
+                })?,
+        };
+
+        // 状态码检查：引擎限流（403/429）或网关错误时旧实现会解析错误页并
+        // 误报"未找到搜索结果"——假阴性误导模型。明确报出状态码并尝试下一引擎。
+        let status = response.status();
+        if !status.is_success() {
+            errors.push(format!(
+                "[{}] HTTP {}（{}）",
+                engine.name(),
                 status.as_u16(),
                 status.canonical_reason().unwrap_or("未知原因")
-            ),
-        ));
-    }
-
-    // v1.0.224：响应体流式读取 + 2MB 上限（搜索结果页远小于此，防止异常大响应）
-    let (html, _body_truncated) = tokio::select! {
-        _ = context.cancellation_token.cancelled() => {
-            return Ok(ToolExecutionResult::failure(
-                "web_search",
-                "读取搜索结果被用户取消".to_string(),
             ));
+            continue;
         }
-        res = read_response_body_capped(response, 2 * 1024 * 1024) => res.map_err(|e| {
-            ToolError::ExecutionFailed {
-                tool: "web_search".to_string(),
-                message: e,
+
+        // v1.0.224：响应体流式读取 + 2MB 上限（搜索结果页远小于此，防止异常大响应）
+        let (html, _body_truncated) = tokio::select! {
+            _ = context.cancellation_token.cancelled() => {
+                return Ok(ToolExecutionResult::failure(
+                    "web_search",
+                    "读取搜索结果被用户取消".to_string(),
+                ));
             }
-        })?,
+            res = read_response_body_capped(response, 2 * 1024 * 1024) => res.map_err(|e| {
+                ToolError::ExecutionFailed {
+                    tool: "web_search".to_string(),
+                    message: e,
+                }
+            })?,
+        };
+
+        let results = parse_search_results(*engine, &html, num);
+
+        if !results.is_empty() {
+            let mut output = format!(
+                "搜索 \"{}\" 的结果（共 {} 条，来自 {}）:\n\n",
+                query,
+                results.len(),
+                engine.name()
+            );
+            for (i, result) in results.iter().enumerate() {
+                output.push_str(&format!(
+                    "{}. {}\n   URL: {}\n   {}\n\n",
+                    i + 1,
+                    result.title,
+                    result.url,
+                    result.snippet
+                ));
+            }
+            return Ok(ToolExecutionResult::success("web_search", output));
+        }
+
+        errors.push(format!("[{}] 未找到结果", engine.name()));
+    }
+
+    // 所有引擎都失败/无结果时，汇总原因给模型，便于其判断下一步（改措辞/web_fetch等）
+    let detail = if errors.is_empty() {
+        "未知原因".to_string()
+    } else {
+        errors.join("；")
     };
-
-    let results = parse_ddg_results(&html, num);
-
-    if results.is_empty() {
-        return Ok(ToolExecutionResult::failure(
-            "web_search",
-            format!("未找到搜索结果。查询: {}", query),
-        ));
-    }
-
-    let mut output = format!("搜索 \"{}\" 的结果（共 {} 条）:\n\n", query, results.len());
-    for (i, result) in results.iter().enumerate() {
-        output.push_str(&format!(
-            "{}. {}\n   URL: {}\n   {}\n\n",
-            i + 1,
-            result.title,
-            result.url,
-            result.snippet
-        ));
-    }
-
-    Ok(ToolExecutionResult::success("web_search", output))
+    Ok(ToolExecutionResult::failure(
+        "web_search",
+        format!(
+            "搜索引擎均未能返回结果。已尝试: {}。详情：{}。请稍后重试、简化查询关键词，或改用 web_fetch 直接访问目标页面。",
+            engines.iter().map(|e| e.name()).collect::<Vec<_>>().join(" → "),
+            detail
+        ),
+    ))
 }
 
-/// DuckDuckGo 搜索结果条目
-struct DdgResult {
-    title: String,
-    url: String,
-    snippet: String,
+/// 构造指定引擎的搜索 URL
+fn build_search_url(engine: SearchEngine, query: &str) -> String {
+    let encoded_query = urlencoding::encode(query);
+    match engine {
+        SearchEngine::DuckDuckGo => {
+            format!("https://html.duckduckgo.com/html/?q={}", encoded_query)
+        }
+        SearchEngine::BingCN => {
+            format!("https://cn.bing.com/search?q={}&setlang=zh-hans", encoded_query)
+        }
+    }
 }
+
+/// 按引擎解析搜索结果 HTML
+fn parse_search_results(engine: SearchEngine, html: &str, max: usize) -> Vec<SearchResultItem> {
+    match engine {
+        SearchEngine::DuckDuckGo => parse_ddg_results(html, max),
+        SearchEngine::BingCN => parse_bing_cn_results(html, max),
+    }
+}
+
+/// DuckDuckGo 搜索结果条目（后续 parse_ddg_results 仍返回该类型的别名）
+type DdgResult = SearchResultItem;
 
 /// 解析 DuckDuckGo HTML 搜索结果
 fn parse_ddg_results(html: &str, max: usize) -> Vec<DdgResult> {
@@ -9153,6 +9239,98 @@ fn parse_ddg_results(html: &str, max: usize) -> Vec<DdgResult> {
 
         if !title.is_empty() && !url.is_empty() {
             results.push(DdgResult { title, url, snippet });
+        }
+    }
+
+    results
+}
+
+/// 解析 Bing 国内版 (cn.bing.com) HTML 搜索结果
+///
+/// 结果块结构：`<li class="b_algo">...<h2><a href="URL">Title</a></h2>...<p>snippet</p></li>`
+fn parse_bing_cn_results(html: &str, max: usize) -> Vec<SearchResultItem> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static RE_ALGO: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_TITLE: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_URL: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_SNIPPET: OnceLock<Option<Regex>> = OnceLock::new();
+
+    let re_algo = RE_ALGO.get_or_init(|| {
+        match Regex::new(r#"(?s)<li class="b_algo".*?</li>"#) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::error!("Bing 正则编译失败: {}", e);
+                None
+            }
+        }
+    });
+    let re_title = RE_TITLE.get_or_init(|| {
+        match Regex::new(r#"(?s)<h2[^>]*>\s*<a[^>]*>(.*?)</a>"#) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::error!("Bing 标题正则编译失败: {}", e);
+                None
+            }
+        }
+    });
+    let re_url = RE_URL.get_or_init(|| {
+        match Regex::new(r#"(?s)<a[^>]*href="(.*?)""#) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::error!("Bing URL 正则编译失败: {}", e);
+                None
+            }
+        }
+    });
+    let re_snippet = RE_SNIPPET.get_or_init(|| {
+        match Regex::new(r#"(?s)<p[^>]*>(.*?)</p>"#) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::error!("Bing 简介正则编译失败: {}", e);
+                None
+            }
+        }
+    });
+
+    let (re_algo, re_title, re_url, re_snippet) = match (re_algo, re_title, re_url, re_snippet) {
+        (Some(a), Some(t), Some(u), Some(p)) => (a, t, u, p),
+        _ => {
+            tracing::warn!("Bing 搜索正则未就绪，返回空结果");
+            return Vec::new();
+        }
+    };
+
+    let mut results = Vec::new();
+    for block in re_algo.find_iter(html) {
+        if results.len() >= max {
+            break;
+        }
+        let block = block.as_str();
+
+        let url = re_url
+            .captures(block)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_string())
+            .filter(|u| !u.is_empty() && u != "javascript:" && u != "#")
+            .unwrap_or_default();
+
+        let title = re_title
+            .captures(block)
+            .and_then(|c| c.get(1))
+            .map(|m| strip_html_tags(m.as_str()).trim().to_string())
+            .unwrap_or_default();
+
+        let snippet = re_snippet
+            .captures(block)
+            .and_then(|c| c.get(1))
+            .map(|m| strip_html_tags(m.as_str()).trim().to_string())
+            .unwrap_or_default();
+
+        // 过滤 Bing 站内功能链接（如"试试 Bing 中的图片搜索"等），仅保留真实结果
+        if !title.is_empty() && !url.is_empty() {
+            results.push(SearchResultItem { title, url, snippet });
         }
     }
 
@@ -19847,6 +20025,82 @@ mod tests {
         let results = parse_ddg_results(html, 1);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].title, "Title 1");
+    }
+
+    // =========================================================================
+    // web_search：多引擎降级 回归测试
+    // =========================================================================
+
+    #[test]
+    fn test_resolve_search_engines_env_behavior() {
+        use std::env;
+        // 合并到单个测试，串行操作环境变量，避免并行测试间 env 竞争
+        // 默认（未设置）：BingCN → DuckDuckGo（国内优先 + 自动降级）
+        env::remove_var("CNCODER_SEARCH_ENGINE");
+        assert_eq!(resolve_search_engines(), vec![SearchEngine::BingCN, SearchEngine::DuckDuckGo]);
+
+        // 指定 Bing
+        env::set_var("CNCODER_SEARCH_ENGINE", "bing");
+        assert_eq!(resolve_search_engines(), vec![SearchEngine::BingCN]);
+        env::set_var("CNCODER_SEARCH_ENGINE", "cnding");
+        assert_eq!(resolve_search_engines(), vec![SearchEngine::BingCN]);
+
+        // 指定 DuckDuckGo
+        env::set_var("CNCODER_SEARCH_ENGINE", "ddg");
+        assert_eq!(resolve_search_engines(), vec![SearchEngine::DuckDuckGo]);
+        env::set_var("CNCODER_SEARCH_ENGINE", "duckduckgo");
+        assert_eq!(resolve_search_engines(), vec![SearchEngine::DuckDuckGo]);
+
+        // 非法值：回退到默认降级顺序
+        env::set_var("CNCODER_SEARCH_ENGINE", "garbage-value");
+        assert_eq!(resolve_search_engines(), vec![SearchEngine::BingCN, SearchEngine::DuckDuckGo]);
+
+        // 清理，避免影响其他测试
+        env::remove_var("CNCODER_SEARCH_ENGINE");
+    }
+
+    #[test]
+    fn test_build_search_url() {
+        assert_eq!(
+            build_search_url(SearchEngine::BingCN, "rust"),
+            "https://cn.bing.com/search?q=rust&setlang=zh-hans"
+        );
+        let d = build_search_url(SearchEngine::DuckDuckGo, "hello world");
+        assert!(d.starts_with("https://html.duckduckgo.com/html/?q=hello%20world"));
+    }
+
+    #[test]
+    fn test_parse_bing_cn_results_basic() {
+        let html = r##"<li class="b_algo">
+            <h2><a href="https://example.com/page">Example Page</a></h2>
+            <p>This is the <b>snippet</b> text</p>
+        </li>"##;
+        let results = parse_bing_cn_results(html, 5);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Example Page");
+        assert_eq!(results[0].url, "https://example.com/page");
+        assert_eq!(results[0].snippet, "This is the snippet text");
+    }
+
+    #[test]
+    fn test_parse_bing_cn_results_empty() {
+        assert!(parse_bing_cn_results("", 5).is_empty());
+    }
+
+    #[test]
+    fn test_parse_bing_cn_filters_junk_and_max_limit() {
+        let html = r##"<li class="b_algo"><h2><a href="https://a.com">A</a></h2><p>sa</p></li>
+            <li class="b_algo"><h2><a href="#">Junk</a></h2><p>jb</p></li>
+            <li class="b_algo"><h2><a href="https://b.com">B</a></h2><p>sb</p></li>"##;
+        let results = parse_bing_cn_results(html, 5);
+        // 过滤掉 href="#" 的杂项结果，仅保留真实 URL 结果
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].url, "https://a.com");
+        assert_eq!(results[1].url, "https://b.com");
+
+        let limited = parse_bing_cn_results(html, 1);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].url, "https://a.com");
     }
 
     // =========================================================================
