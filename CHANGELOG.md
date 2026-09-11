@@ -4,6 +4,23 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.258] - 2026-09-11
+
+### 修复：插话后模型可能忘记继续原任务，提前结束本轮
+
+- **根因**：任务执行中用户"插话"（软中断）注入的补充信息被视为独立指令，部分模型可能据此提前结束本轮，忘记继续插话前尚未完成的任务。
+- **修复（`crates/cncoder-core/src/soft_interrupt.rs`）**：注入的用户补充信息末尾追加兜底指令"请在处理以上补充信息后，继续完成你尚未结束的原有任务，不要提前结束本轮任务。"
+
+### 修复：`run_command` 误将良性 PowerShell 只读命令判为"危险命令"
+
+- **根因**：POSIX 命令替换启发式（`$(` / 反引号）对 PowerShell 也会生效，但 `looks_like_powershell` 识别面过窄（仅 $_ / $env: / ForEach-Object 等），无法识别 `$p = '...'` 变量赋值、`.NET 静态调用（`[System.IO.File]::ReadAllBytes`）以及 `Write-Host`/`Get-Content` 等常见 cmdlet，导致内联 PowerShell（如本次真实故障中的 BOM 检查命令）被误拦。
+- **修复（`crates/cncoder-tools/src/executor.rs`）**：强化 `looks_like_powershell`，新增识别 .NET 静态调用 `]::`、常见 PowerShell cmdlet、以及 `$ident = ...` 变量赋值（新增 `regex_var_assign` 手写扫描，仅认含赋值符 `=` 的形态，保住 POSIX 命令替换拦截）。补充今天真实命令回归断言，`echo $(rm -rf ...)`/反引号命令替换仍被拦截。
+
+### 修复：`read_file_lines` 因参数名混淆（offset/limit）被参数校验拦截
+
+- **根因**：`read_file_lines` 的 schema 硬性 `required:["start_line","end_line"]` 且不含别名；模型把 `read_file` 风格 `offset`/`limit` 误用到 `read_file_lines` 时，JSON Schema 校验（先于执行函数）直接拒绝，报"start_line is a required property"。
+- **修复（`crates/cncoder-tools/src/registry.rs` + `executor.rs`）**：schema 新增 `start`/`end`/`offset`/`limit` 别名属性并移除硬性 required；执行函数按能力降序解析，`offset`(0-based)+`limit` 正确换算为 `start_line`/`end_line`，仅给 `start_line` 时默认读该行。
+
 ## [CLI/GUI 1.0.257] - 2026-09-11
 
 ### 增强：文件变动列表过滤掉为完成任务临时生成的脚本文件

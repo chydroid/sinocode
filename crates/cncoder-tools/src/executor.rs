@@ -7400,6 +7400,82 @@ fn is_dangerous_root_deletion(cmd_normalized: &str) -> bool {
     false
 }
 
+/// 粗略判断命令是否为 PowerShell 风格，用于对"命令替换"类启发式做降火：
+/// PowerShell 中 `$()` 是子表达式、反引号是转义符，均良性，不应按 POSIX
+/// 命令替换拦截。此处仅需"比较可靠地识别 PowerShell 惯用法"即可，
+/// 无需穷尽——被误判为 PowerShell 的 POSIX 命令只是失去 `$()`/反引号两条
+/// 启发式，仍受管道到 sh、eval/exec/source、iex、-Encoding 等规则保护。
+fn looks_like_powershell(cmd: &str) -> bool {
+    let c = cmd.to_lowercase();
+    // 注意：不能把 $() 或反引号当作 PowerShell 特征——这两者同时是 POSIX
+    // 命令替换标记，若列入特征会使 POSIX 命令替换失去拦截。
+    //
+    // 以下特征均为 PowerShell 特有/强惯用，绝不会出现在 POSIX 命令替换标记
+    // （$() 与反引号）中，因此作为"PS 降火"指示器是安全的：
+    // - 内建自动变量 / 成员访问：$_、$psitem、$env:、$args、$pwd、$host
+    // - .NET 静态类型调用（[Namespace.Type]::Method(...)）
+    // - PowerShell cmdlet：Write-Host / Get-Content / Set-Content /
+    //   (Get|Set|Join|Split)-Path / Out-File / ForEach-Object 等
+    // - 变量赋值（含引号字面量），如 `$p = 'public/assets/...'`
+    c.contains("$_")
+        || c.contains("$psitem")
+        || c.contains("$env:")
+        || c.contains("$args")
+        || c.contains("$pwd")
+        || c.contains("-join")
+        || c.contains("select-string")
+        || c.contains("| foreach")
+        || c.contains("| where")
+        || c.contains("| select ")
+        || c.contains("-foreach")
+        || c.contains(".count)")
+        || c.contains("]::") // [System.IO.File]::ReadAllBytes 等 .NET 静态调用
+        || c.contains("write-host")
+        || c.contains("write-output")
+        || c.contains("get-content")
+        || c.contains("set-content")
+        || c.contains("get-childitem")
+        || c.contains("split-path")
+        || c.contains("join-path")
+        || c.contains("out-file")
+        || // 变量赋值形态：`$ident` 后跟 '='（PS 常见 `$p = 'literal'` / `$raw=[...]`）
+        regex_var_assign(&c)
+        || c.starts_with("pwsh")
+        || c.starts_with("powershell")
+}
+
+/// 粗略判断命令中是否含 PowerShell 式变量赋值 `$ident = ...` 或 `$ident=...`。
+///
+/// 仅当存在赋值运算符 `=` 时才视为 PS —— 避免把纯 POSIX 的 `$VAR` 引用（无 `=`）
+/// 误判为 PowerShell，从而保住 POSIX 命令替换（$() / 反引号）的拦截。
+fn regex_var_assign(cmd: &str) -> bool {
+    // 手写扫描（避免引入额外正则依赖），仅接受 `$ident = ...` / `$ident=...` 形态。
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            // 定位 `$ident` 结束（标识符字符）
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let has_ident = j > i + 1;
+            // 允许跳过空白后跟 =
+            let mut k = j;
+            while k < bytes.len() && bytes[k] == b' ' {
+                k += 1;
+            }
+            if has_ident && k < bytes.len() && bytes[k] == b'=' {
+                return true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// 检查命令是否危险
 ///
 /// 通过黑名单匹配、模式匹配和正则检测危险命令。
@@ -7441,8 +7517,6 @@ pub fn is_dangerous_command(command: &str) -> bool {
             | \beval\b                     # eval 命令
             | \bexec\b                     # exec 命令
             | \bsource\b                   # source 命令
-            | \$\(                         # 命令替换 $()
-            | `                            # 反引号命令替换
             | \$IFS                        # $IFS 变量滥用
             | base64\s+.*\|\s*(sh|bash)    # base64 解码后管道到 shell
             | (curl|wget)\b.*\|\s*(sh|bash) # curl/wget 管道到 shell（RCE）
@@ -7464,6 +7538,17 @@ pub fn is_dangerous_command(command: &str) -> bool {
         if re.is_match(&cmd_normalized) {
             return true;
         }
+    }
+
+    // 命令替换规则（$() 与 反引号）是 POSIX shell（sh/bash）概念，
+    // 仅对非 PowerShell 命令生效，避免误杀 PowerShell：
+    // - $() 在 PowerShell 中是子表达式，反引号是转义符（`n/`t），均良性；
+    //   PowerShell 真正的危险（下载并执行/编码执行/进程外执行）已由上面
+    //   invoke-*、iex、-EncodedCommand、管道到 sh/bash 等规则覆盖。
+    if !looks_like_powershell(&cmd_normalized)
+        && (cmd_normalized.contains("$(") || cmd_normalized.contains('`'))
+    {
+        return true;
     }
 
     // 模式匹配：重定向到关键系统文件
@@ -11727,19 +11812,33 @@ async fn execute_read_file_lines(
 ) -> ToolResult<ToolExecutionResult> {
     let file_path = get_path_arg(args)?;
 
+    // 行范围参数解析（兼容多组别名，按"能力最强"优先）：
+    //   首选：start_line / end_line（read_file_lines 规范参数名）
+    //   别名: start / end
+    //   read_file 风格: offset / limit —— offset 为 0-based 起始行，limit 为读取行数
     let start_line = get_line_range_arg(args, "start_line")
         .or_else(|| get_line_range_arg(args, "start"))
+        // 退化：read_file 风格 offset（0-based）→ 1-based start
+        .or_else(|| get_line_range_arg(args, "offset").map(|o| o + 1))
+        .or_else(|| get_line_range_arg(args, "offset_line").map(|o| o + 1))
         .ok_or_else(|| ToolError::InvalidArguments {
             tool: "read_file_lines".to_string(),
-            message: "缺少必需参数 start_line（或别名 start）".to_string(),
+            message: "缺少必需参数 start_line（或别名 start / offset）".to_string(),
         })?;
 
-    let end_line = get_line_range_arg(args, "end_line")
-        .or_else(|| get_line_range_arg(args, "end"))
-        .ok_or_else(|| ToolError::InvalidArguments {
-            tool: "read_file_lines".to_string(),
-            message: "缺少必需参数 end_line（或别名 end）".to_string(),
-        })?;
+    // end_line 解析：
+    //   1) 显式 end_line / end；
+    //   2) 退化为 limit / line_count（与 offset 组合：end = start + limit - 1）；
+    //   3) 均无 → 只读 start 起始的 1 行（上限由下方 min(total_lines) 兜底，避免越界）。
+    let end_line =
+        get_line_range_arg(args, "end_line")
+            .or_else(|| get_line_range_arg(args, "end"))
+            .or_else(|| {
+                get_line_range_arg(args, "limit")
+                    .or_else(|| get_line_range_arg(args, "line_count"))
+                    .map(|lim| start_line + lim.saturating_sub(1))
+            })
+            .unwrap_or(start_line);
 
     if start_line == 0 || end_line == 0 {
         return Err(ToolError::InvalidArguments {
@@ -19318,6 +19417,22 @@ mod tests {
         assert!(!is_dangerous_command("echo hello world"));
         assert!(!is_dangerous_command("rustfmt src/main.rs"));
         assert!(!is_dangerous_command("python script.py"));
+        // 回归：只读 PowerShell 管道的单反引号转义（`n 换行）不应再被误判为危险
+        // （历史故障：该命令被反引号"命令替换"启发式误拦，导致 11:14:42 工具调用失败）
+        assert!(!is_dangerous_command(
+            "Select-String -Path src/Helpers/Helper.php -Pattern 'function verifyCsrf|function csrfToken' -Context 0,8 | ForEach-Object { $_.Line + \"`n\" + (($_.Context.PostContext -join \"`n\")) }"
+        ));
+        // PowerShell 的 $() 子表达式亦属良性，不应误拦
+        assert!(!is_dangerous_command("Get-Content app.config | ForEach-Object { $_.Replace($(hostname), 'x') }"));
+        // 回归：read_file 式 .NET + 变量赋值的 PowerShell 只读命令（今天 15:xx 的真实 BOM 检查）
+        // 含 `$p = '...'` 赋值与 `[System.IO.File]::ReadAllBytes`，内含 $() 子表达式，
+        // 必须识别为 PowerShell 而非误判为 POSIX 命令替换危险命令。
+        assert!(!is_dangerous_command(
+            "$p = 'public/assets/css/admin.css'; $raw = [System.IO.File]::ReadAllBytes($p); Write-Host \"BOM: $($raw[0] -eq 0xEF -and $raw[1] -eq 0xBB -and $raw[2] -eq 0xBF)\"; $lines = [System.IO.File]::ReadAllLines($p)"
+        ));
+        // 但 POSIX 的 $()/反引号命令替换仍必须拦截
+        assert!(is_dangerous_command("echo $(rm -rf /tmp/x)"));
+        assert!(is_dangerous_command("echo `ls -la /etc`"));
     }
 
     #[test]
@@ -20742,6 +20857,36 @@ mod tests {
         let result2 = execute_read_file_lines(&args2, &context).await.unwrap();
         let content2 = result2.content.unwrap();
         assert!(content2.contains("l3") && !content2.contains("l2"), "标准命名应只含第3行: {}", content2);
+    }
+
+    /// read_file_lines 兼容 read_file 风格 offset/limit（相似工具参数混淆兜底）：
+    /// offset 0-based、limit 计数 → 正确换算为 start_line/end_line。
+    #[tokio::test]
+    async fn test_read_file_lines_accepts_offset_limit_alias() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("ofl.txt");
+        std::fs::write(&f, "l1\nl2\nl3\nl4\nl5\nl6").unwrap();
+
+        let context = test_context(temp_dir.path());
+        // offset=1（0-based，即第 2 行）起，读 3 行 → 第 2/3/4 行
+        let args = serde_json::json!({ "file_path": "ofl.txt", "offset": 1, "limit": 3 });
+        let result = execute_read_file_lines(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("l2") && content.contains("l3") && content.contains("l4"), "应读到 2-4 行: {}", content);
+        assert!(!content.contains("l1"), "offset=1 不应含第 1 行: {}", content);
+        assert!(!content.contains("l5"), "limit=3 不应含第 5 行: {}", content);
+
+        // offset_line/line_count 别名等价可用
+        let args2 = serde_json::json!({ "path": "ofl.txt", "offset_line": 0, "line_count": 2 });
+        let result2 = execute_read_file_lines(&args2, &context).await.unwrap();
+        let content2 = result2.content.unwrap();
+        assert!(content2.contains("l1") && content2.contains("l2") && !content2.contains("l3"), "别名应读 1-2 行: {}", content2);
+
+        // 仅给 start_line 而无 end_line：默认读 1 行，不应报缺 end_line
+        let args3 = serde_json::json!({ "file_path": "ofl.txt", "start_line": 5 });
+        let result3 = execute_read_file_lines(&args3, &context).await.unwrap();
+        let content3 = result3.content.unwrap();
+        assert!(content3.contains("l5") && !content3.contains("l6"), "仅 start_line 应默认读该行: {}", content3);
     }
 
     /// v1.0.224：read_file_lines 起始行越界 → 报错并附合法范围（而非静默返回空结果）

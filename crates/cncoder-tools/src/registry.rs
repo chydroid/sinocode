@@ -1187,10 +1187,14 @@ impl ToolRegistry {
                 "properties": {
                     "path": {"type": "string", "description": "文件路径（推荐参数名）。示例: E:/path/to/file.php"},
                     "file_path": {"type": "string", "description": "文件路径（path 的别名，等价使用）。示例: E:/path/to/file.php"},
-                    "start_line": {"type": "integer", "description": "起始行号（从 1 开始）。必须使用 start_line 作为参数名"},
-                    "end_line": {"type": "integer", "description": "结束行号（包含，1-based）。必须使用 end_line 作为参数名"}
+                    "start_line": {"type": "integer", "description": "起始行号（从 1 开始，含）。规范参数名。别名: start"},
+                    "end_line": {"type": "integer", "description": "结束行号（1-based，含）。规范参数名。别名: end"},
+                    "start": {"type": "integer", "description": "起始行号（start_line 的别名，从 1 开始）"},
+                    "end": {"type": "integer", "description": "结束行号（end_line 的别名，1-based 含）"},
+                    "offset": {"type": "integer", "description": "起始行（0-based，read_file 风格别名，等价于 start_line = offset + 1）"},
+                    "limit": {"type": "integer", "description": "读取行数（read_file 风格别名，与 offset 配合：end_line = offset + limit）"}
                 },
-                "required": ["start_line", "end_line"]
+                "required": []
             })),
         )?;
 

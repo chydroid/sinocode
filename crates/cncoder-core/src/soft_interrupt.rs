@@ -369,6 +369,10 @@ pub fn format_injected_message(interrupts: &[SoftInterrupt]) -> Option<String> {
         ));
     }
 
+    // 兜底：提示模型在回应补充信息后，继续完成插话前尚未结束的原有任务，
+    // 避免模型把插话当作新的主指令而提前结束本轮任务。
+    output.push_str("请在处理以上补充信息后，继续完成你尚未结束的原有任务，不要提前结束本轮任务。\n");
+
     Some(output)
 }
 
@@ -525,6 +529,8 @@ mod tests {
         assert!(result.contains("[用户补充信息]"));
         assert!(result.contains("1. 改用 Python"));
         assert!(result.contains("2. 加错误处理"));
+        // 兜底：必须包含"继续完成原有任务"指令
+        assert!(result.contains("继续完成你尚未结束的原有任务"));
     }
 
     #[test]
@@ -539,6 +545,7 @@ mod tests {
         let result = format_injected_message(&interrupts).unwrap();
         assert!(result.contains("(紧急)"));
         assert!(result.contains("立即停止"));
+        assert!(result.contains("继续完成你尚未结束的原有任务"));
     }
 
     #[test]
