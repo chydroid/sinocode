@@ -2432,6 +2432,25 @@ impl ContextManager {
         result
     }
 
+    /// 生成"父分支上下文摘要"（差距二：分支摘要）。
+    ///
+    /// 复用 `generate_summary` 的确定性结构化摘要管线，把源分支的消息压缩成
+    /// 摘要文本，供新分支挂到其头部。不修改本 ContextManager 的压缩计数或
+    /// 摘要层级状态（只读）。摘要以 `<branch-summary parent="...">` 包裹，
+    /// 便于分支模型清晰识别来源上下文。
+    pub fn generate_branch_summary(
+        &self,
+        parent_id: &str,
+        messages: &[ChatMessage],
+    ) -> String {
+        let body = self.generate_summary(messages);
+        format!(
+            "<branch__summary parent=\"{}\">\n{}\n</branch__summary>",
+            escape_xml(parent_id),
+            body
+        )
+    }
+
     /// 将 turn 层摘要合并为 session 层摘要（多层级压缩核心方法）
     ///
     /// 借鉴 MiMo-Code hierarchical summarization：
@@ -6967,6 +6986,28 @@ mod tests {
         );
         // 摘要不应是产品裸壳（仅开/闭标签）
         assert!(summary.trim().len() > "<compaction count=\"0\"> \n</compaction>".len());
+    }
+
+    #[test]
+    fn test_generate_branch_summary_wraps_and_preserves_content() {
+        // 差距二：分支摘要应包裹父分支 id，并复用结构化摘要管线。
+        let budget = TokenBudget::default();
+        let ctx = ContextManager::new(budget, 150_000);
+        let messages = vec![
+            ChatMessage::user("帮我实现用户模块"),
+            ChatMessage::assistant("已创建 user.rs 并实现注册接口"),
+            ChatMessage::user("继续"),
+        ];
+        let summary = ctx.generate_branch_summary("parent_sess_123", &messages);
+        assert!(
+            summary.contains("<branch__summary parent=\"parent_sess_123\">"),
+            "应包含父分支来源标记: {}",
+            summary
+        );
+        assert!(summary.contains("</branch__summary>"), "应包含闭合标签");
+        assert!(summary.contains("<user_intents>"), "应复用结构化摘要管线");
+        // 不修改压缩计数：多次调用保持 count=0
+        assert!(summary.contains("count=\"0\""), "应是独立调用，计数为 0: {}", summary);
     }
 
     #[test]

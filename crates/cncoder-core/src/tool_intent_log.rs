@@ -219,6 +219,20 @@ impl ToolIntentLog {
         self.len() == 0
     }
 
+    /// 崩溃恢复辅助：把未完成的写意图（ReplayPolicy::Never 且 Pending）标记为
+    /// Interrupted，并返回其 tool_call_id，交由上层注入"中断标记"消息。
+    /// 只读意图（Safe）保持不动（幂等可安全重放）。
+    pub fn close_pending_writes(&self, mark: bool) -> Vec<String> {
+        let pend = self.pending_never_replay();
+        let ids: Vec<String> = pend.iter().map(|r| r.tool_call_id.clone()).collect();
+        if mark {
+            for r in &pend {
+                let _ = self.mark_interrupted(&r.tool_call_id);
+            }
+        }
+        ids
+    }
+
     fn upsert(&self, rec: ToolIntentRecord) -> std::io::Result<()> {
         {
             let mut m = self.current.lock().unwrap();
@@ -349,6 +363,40 @@ mod tests {
         let never = log.pending_never_replay();
         assert_eq!(never.len(), 1);
         assert_eq!(never[0].tool_name, "edit_file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_close_pending_writes_marks_interrupted_keeps_safe() {
+        let dir = tmp_dir("close");
+        let log = ToolIntentLog::open(&dir).unwrap();
+        log.record("w1", "edit_file", fnv1a64("y"), ReplayPolicy::Never)
+            .unwrap();
+        log.record("r1", "read_file", fnv1a64("z"), ReplayPolicy::Safe)
+            .unwrap();
+        log.record("wdone", "write_file", fnv1a64("q"), ReplayPolicy::Never)
+            .unwrap();
+        log.mark_done("wdone").unwrap(); // 已完成的不应被回收
+
+        // 未标记占用：返回写意图 id，但状态仍为 Pending
+        let ids = log.close_pending_writes(false);
+        assert_eq!(ids, vec!["w1"]);
+        assert_eq!(
+            log.get("w1").unwrap().status,
+            ToolIntentStatus::Pending
+        );
+
+        // 标记占用：返回写意图 id，并将 w1 置为 Interrupted；只读 r1 保持 Pending
+        let ids2 = log.close_pending_writes(true);
+        assert_eq!(ids2, vec!["w1"]);
+        assert_eq!(
+            log.get("w1").unwrap().status,
+            ToolIntentStatus::Interrupted
+        );
+        assert_eq!(
+            log.get("r1").unwrap().status,
+            ToolIntentStatus::Pending
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

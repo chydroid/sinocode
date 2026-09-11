@@ -2504,6 +2504,11 @@ pub struct AgentLoop {
     /// 工具执行器
     executor: Arc<ToolExecutor>,
 
+    /// 工具意图日志（差距一：可选的持久化意图 + 操作级工具记忆）。
+    /// Some 时，每次工具执行前记录意图、完成后标记 Done；崩溃恢复时读取
+    /// Pending 的写意图注入"中断标记"。None = 不启用（默认，零开销）。
+    tool_intent_log: Option<crate::tool_intent_log::ToolIntentLog>,
+
     /// 上下文管理器
     context: ContextManager,
 
@@ -2942,6 +2947,7 @@ impl AgentLoop {
             router: None,
             executor,
             context,
+            tool_intent_log: None,
             checkpoint_callback: None,
             subagent_manager: None,
             mcp_clients: None,
@@ -3247,6 +3253,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.router.as_ref()
     }
 
+    /// 构建故障转移用户提示（三b：故障切换可见）。
+    ///
+    /// 当路由发生模型回退时，用 `ProviderFailoverPrompt` 生成带预估 token
+    /// 成本的中文提示，让用户对"静默切换"的 token 消耗有感知。预估 token 数
+    /// 基于即将重发的用户输入字符数换算（见 `estimate_tokens_from_chars`）。
+    fn failover_user_notice(
+        route_info: &cncoder_models::router::RouteInfo,
+        user_input: &str,
+    ) -> String {
+        let estimated_chars = user_input.chars().count() as u64;
+        let prompt = cncoder_models::failover::ProviderFailoverPrompt::new(
+            route_info.original_model.clone(),
+            route_info.actual_model.clone(),
+            route_info.fallback_reason.clone(),
+            estimated_chars,
+        );
+        format!("🔄 {}", prompt.to_user_notice())
+    }
+
     /// 判断错误是否为认证/凭证类错误（API Key 无效、过期、余额不足等）。
     ///
     /// 此类错误重试同一模型毫无意义（同样的坏 Key 会再次失败），
@@ -3499,6 +3524,49 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     pub fn set_sandbox_guard(&mut self, guard: Arc<tokio::sync::RwLock<SandboxGuard>>) {
         info!("Agent Loop 已注入沙箱守卫，工具执行路径将统一走 guard_operation");
         self.sandbox_guard = Some(guard);
+    }
+
+    /// 启用工具意图日志（差距一）。
+    ///
+    /// 传入连词目录 `dir`：会在 `dir/tool_intent_log.jsonl` 创建/复用意图日志。
+    /// 之后每次工具执行前记录意图、完成后标记 Done；`recover_interrupted_tool_calls`
+    /// 可用其注入崩溃时被中断的写工具标记。目录不存在会自动创建。
+    pub fn set_tool_intent_log_dir(&mut self, dir: PathBuf) {
+        match crate::tool_intent_log::ToolIntentLog::open(&dir) {
+            Ok(log) => {
+                self.tool_intent_log = Some(log);
+                info!("工具意图日志已启用: {:?}", dir);
+            }
+            Err(e) => warn!("启用工具意图日志失败({:?}): {}", dir, e),
+        }
+    }
+
+    /// 崩溃/中断恢复：将仍未完成的写工具意图（ReplayPolicy::Never 且 Pending）
+    /// 以"工具执行被中断，结果未知"的中断标记注入消息序列，并标记为 Interrupted。
+    ///
+    /// 返回被注入中断标记的 tool_call_id 列表。在会话恢复、续跑开始时调用。
+    /// 只读意图（replay=Safe）本就幂等可安全重放，此处保持 Pending 不动，
+    /// 由续跑时模型按需自然重放。
+    pub fn recover_interrupted_tool_calls(&mut self) -> Vec<String> {
+        let Some(log) = self.tool_intent_log.as_ref() else {
+            return Vec::new();
+        };
+        let injected = log.close_pending_writes(true);
+        if injected.is_empty() {
+            return Vec::new();
+        }
+        for id in &injected {
+            self.messages.push(ChatMessage::tool_result(
+                id,
+                "工具执行被中断，结果未知。请重新评估当前任务状态后继续。",
+            ));
+        }
+        warn!(
+            "崩溃恢复：已为 {} 个未完成写工具意图注入中断标记: {:?}",
+            injected.len(),
+            injected
+        );
+        injected
     }
 
     /// 沙箱守卫检查（借鉴 jcode `Registry::execute` 的 pre_tool gate）
@@ -9257,14 +9325,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 .map(|(_, m)| m)
                 .unwrap_or_else(|_| self.model_name().to_string());
 
-            // 检查是否发生了模型回退，如果有则通知用户
+            // 检查是否发生了模型回退，如果有则通知用户（三b：故障切换可见）
+            // 使用 ProviderFailoverPrompt 生成带预估 token 成本的中文提示，避免静默切换。
             if let Some(route_info) = router.get_last_route_info() {
                 if route_info.fallback_occurred {
-                    let _ = self.event_tx
-                        .send(AgentStreamEvent::Warning(format!(
-                            "🔄 模型已自动切换：{}",
-                            route_info.fallback_reason
-                        )))
+                    let notice = Self::failover_user_notice(&route_info, &user_input_owned);
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Warning(format!("🔄 {}", notice)))
                         .await;
                 }
             }
@@ -16674,6 +16742,24 @@ let compacted_summary_text = match self
             .all(|(_, name, _)| self.is_readonly_tool(name));
         let parallel = exec_batch.len() >= 2 && all_readonly;
 
+        // 差距一：执行前记录工具意图（崩溃时据此判断哪些工具中途断掉）。
+        // 只读工具可安全重放（Safe），写工具若中断需注入"中断标记"（Never）。
+        if let Some(log) = &self.tool_intent_log {
+            use crate::tool_intent_log::{fnv1a64, ReplayPolicy};
+            for (idx, name, args) in &exec_batch {
+                let id = &tool_calls[*idx].id;
+                let replay = if self.is_readonly_tool(name) {
+                    ReplayPolicy::Safe
+                } else {
+                    ReplayPolicy::Never
+                };
+                let args_hash = fnv1a64(&args.to_string());
+                if let Err(e) = log.record(id, name, args_hash, replay) {
+                    tracing::warn!("记录工具意图失败(工具={}): {}", name, e);
+                }
+            }
+        }
+
         let mut results_by_idx: std::collections::HashMap<
             usize,
             Result<
@@ -16721,6 +16807,13 @@ let compacted_summary_text = match self
                             message: "工具执行结果丢失".to_string(),
                         })
                     });
+
+                    // 差距一：执行已有结论，标记意图为 Done（不再处于待回收状态）。
+                    if let Some(log) = &self.tool_intent_log {
+                        if let Err(e) = log.mark_done(&tc.id) {
+                            tracing::warn!("标记工具意图 Done 失败(id={}): {}", tc.id, e);
+                        }
+                    }
 
                     // ---- 执行结果处理（与原串行循环逐字对齐） ----
                     let tool_start = std::time::Instant::now();
@@ -22154,6 +22247,23 @@ mod tests {
         // 短暂等待后应无事件
         let timeout = tokio::time::timeout(std::time::Duration::from_millis(100), event_rx.recv()).await;
         assert!(timeout.is_err(), "普通正文不应触发 TaskSteps 事件");
+    }
+
+    /// 三b：故障切换可见——路由回退时构建带预估 token 成本的中文提示
+    #[test]
+    fn test_failover_user_notice_includes_token_estimate() {
+        let route_info = cncoder_models::router::RouteInfo {
+            fallback_occurred: true,
+            original_model: "gpt-4o".to_string(),
+            actual_model: "deepseek-chat".to_string(),
+            fallback_reason: "主模型 'gpt-4o' 不可用，自动回退".to_string(),
+        };
+        // 3600 字符 → 约 1200 token（CHARS_PER_TOKEN=3）
+        let notice = AgentLoop::failover_user_notice(&route_info, &"x".repeat(3600));
+        assert!(notice.contains("gpt-4o"), "应包含源 provider: {notice}");
+        assert!(notice.contains("deepseek-chat"), "应包含目标 provider: {notice}");
+        assert!(notice.contains("1200"), "应包含预估 token 数: {notice}");
+        assert!(notice.contains("input tokens"), "应包含 token 提示文本: {notice}");
     }
 
     /// sync_task_steps 步骤推进：`[task-current N]` 更新当前完成数

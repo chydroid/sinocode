@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.261] - 2026-09-11
+
+### 新增：借鉴 Pi 的延续项落地（工具意图日志消费方 / 分支摘要 / 故障切换可见）
+
+接续 1.0.260 已落地的差距 A/B/C/D，本轮补齐继续项清单（`crates/cncoder-core`）：
+
+- **差距一（工具意图日志的崩溃恢复消费方 · `agent.rs` + `tool_intent_log.rs`）**：新增 `close_pending_writes()`——崩溃时把 `replay=Never` 的写类未完成意图标记为 interrupted 并返回其 id；`AgentLoop` 新增 `set_tool_intent_log_dir` / `recover_interrupted_tool_calls()`，在 GUI 会话初始化时对崩溃恢复的写意图注入"工具执行被中断，结果未知，请重新评估后继续"的中断标记消息，避免 Agent 在结果未知的情况下假定写入成功或失败。
+- **差距二（切分支生成父分支摘要 · `context.rs` + `session.rs`）**：`ContextManager.generate_branch_summary()` 基于既有结构化摘要规则（actions/decisions/files/tools/progress）生成 `<branch__summary>` XML 摘要；分支会话创建时将其作为 system 消息注入新分支最前，之前工作的高层语义得以保留，避免新分支丢失上下文。
+- **差距三b（故障切换可见 · `agent.rs`）**：路由发生模型回退时不再只发一句"模型已自动切换"，改用 `ProviderFailoverPrompt` 生成包含源/目标 provider、失败原因与**预估重发 input tokens** 的中文提示（依托 `estimate_tokens_from_chars` 按用户输入字符数估算），通过 `AgentStreamEvent::Warning` 以中性样式告知用户，避免静默切换造成的 token 消耗无感知。
+
 ## [CLI/GUI 1.0.260] - 2026-09-11
 
 ### 新增：借鉴 Pi 的差距补齐（工具并行执行 / per-file 队列 / 提示词模板 / 工具意图日志 + 工具记忆）

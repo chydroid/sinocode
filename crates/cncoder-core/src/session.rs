@@ -576,18 +576,29 @@ impl Session {
         let context_window = self.config.context_window;
 
         let mut agent_loop = AgentLoop::new(agent_config, provider, executor);
-        // 同步消息到 AgentLoop，否则新分支的 AgentLoop 消息为空
-        agent_loop.set_messages(self.messages.clone());
-
         // R13-CORE-001 修复：分支共享父会话的完整消息历史，必须重建 ContextManager 的
         // token 使用量估算。此前分支的 context 初始 token_usage=0，而 messages 和 agent_loop
         // 已含全部历史，导致 needs_compaction()/token_usage() 严重低估余量，
         // 长上下文分支可能溢出窗口（与 from_data() 的恢复逻辑保持一致）。
+        // 此 context 需在生成分支摘要前创建。
         let mut context = ContextManager::new(
             TokenBudget::for_model(context_window),
             context_window * 3 / 4,
         );
         context.rebuild_usage_from_messages(&self.messages);
+
+        // 同步消息到 AgentLoop，否则新分支的 AgentLoop 消息为空
+        // 差距二：生成父分支结构化摘要并挂到新分支头部，作为上下文锚点。
+        // 复用 context.generate_summary 的确定性摘要管线，全程无需 LLM 调用；
+        // 保留全量历史以保证分支可完整续跑，摘要仅作为高层语义锚点。
+        let branch_summary = context.generate_branch_summary(&self.id.to_string(), &self.messages);
+        let mut branch_messages = vec![ChatMessage::system(format!(
+            "[父分支上下文摘要]\n当前分支源自会话 {name}，其先前工作的结构化摘要如下，请结合\n下方保留的完整历史继续后续任务：\n{summary}",
+            name = self.id,
+            summary = branch_summary,
+        ))];
+        branch_messages.extend(self.messages.clone());
+        agent_loop.set_messages(branch_messages);
 
         Ok(Session {
             id: new_id,

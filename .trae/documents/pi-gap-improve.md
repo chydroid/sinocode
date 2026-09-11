@@ -6,7 +6,7 @@
 - ✅ **B per-file 变更串行队列**：新增 `file_mutation_queue.rs`（规范化路径 + 作用域锁），6 项测试通过。
 - ✅ **D 提示词模板**：新增 `prompt_templates.rs`（frontmatter + $1/$@/${name} 替换），7 项测试通过。
 - ✅ **C 工具意图日志 + 操作级工具记忆**：新增 `tool_intent_log.rs`（JSONL + replay 分类 + set/load_memo），6 项测试通过。消费方（崩溃自动重放/中断注入）并入下方"差距一"待落地。
-- ⏳ **一/二/三b**：尚未落地。
+- ✅ **一/二/三b**：1.0.261 全部落地——差距一（工具意图日志消费方 `close_pending_writes` + `recover_interrupted_tool_calls`）、差距二（`generate_branch_summary` 分支摘要注入）、差距三b（`ProviderFailoverPrompt` 故障切换可见）。
 
 ---
 
@@ -68,17 +68,17 @@
 
 ## Part Ⅱ · 前两版已识别、尚待落地的差距
 
-### 差距一：工具调用的"持久化意图 + 崩溃/中断恢复与安全重放"（effect system）
-`crash_recovery.rs` 只能做 PID 存活检测，无法定位哪个工具中途断裂。方案：新增 `tool_intent_log.rs`——执行前写 `{tool_call_id, tool_name, args_hash, replay:never/safe, status:pending}`，完成后写 `status:done`；崩溃恢复时对 `replay="safe"`（read/grep/codegraph/web_search）自动安全重放，对不安全用"中断标记"收尾注入 `tool_result(isError=true, "工具执行被中断，结果未知")`。
+### 差距一：工具调用的"持久化意图 + 崩溃/中断恢复与安全重放"（effect system）【1.0.261 已落地】
+`crash_recovery.rs` 只能做 PID 存活检测，无法定位哪个工具中途断裂。方案：新增 `tool_intent_log.rs`——执行前写 `{tool_call_id, tool_name, args_hash, replay:never/safe, status:pending}`，完成后写 `status:done`；崩溃恢复时对 `replay="safe"`（read/grep/codegraph/web_search）自动安全重放，对不安全用"中断标记"收尾注入 `tool_result(isError=true, "工具执行被中断，结果未知")`。✓ 已实现消费方：`close_pending_writes()` + `AgentLoop::recover_interrupted_tool_calls()` 在 GUI 会话初始化注入中断标记。
 
-### 差距二：分支切换时的"分支摘要"（branch-summarization）
-`session.rs` 有 `branch()` 复制历史，但切分支后旧分支上下文不压缩保留。方案：`context.rs` 复用 `compact()` 摘要管线，分支创建时把源分支压缩为结构化摘要挂到新分支头部，复用 `AgentStreamEvent::CompactionSummary`。
+### 差距二：分支切换时的"分支摘要"（branch-summarization）【1.0.261 已落地】
+`session.rs` 有 `branch()` 复制历史，但切分支后旧分支上下文不压缩保留。方案：`context.rs` 复用 `compact()` 摘要管线，分支创建时把源分支压缩为结构化摘要挂到新分支头部，复用 `AgentStreamEvent::CompactionSummary`。✓ 已实现 `generate_branch_summary()` 并以 system 消息注入新分支。
 
 ### 差距三a：重试退避可取消（✅ 已实现）
 `ChatRequest.cancel_token` + `ModelError::Cancelled` + `provider.rs` 内 `cancellable_sleep`；用户点"停止"即可打断退避。
 
-### 差距三b：故障切换可见（未落地）
-`router.rs` 静默切换；复用 `ProviderFailoverPrompt::to_user_notice()` + `AgentStreamEvent::Warning`，把"切换+原因+预计重发 token"推给聊天窗。
+### 差距三b：故障切换可见（✅ 1.0.261 已实现）
+`router.rs` 静默切换；复用 `ProviderFailoverPrompt::to_user_notice()` + `AgentStreamEvent::Warning`，把"切换+原因+预计重发 token"推给聊天窗。✓ 已实现 `AgentLoop::failover_user_notice()`。
 
 ---
 

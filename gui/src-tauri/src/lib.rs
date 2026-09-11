@@ -2247,6 +2247,24 @@ async fn send_message(
         }
     }
 
+    // 差距一：工具意图日志（按会话隔离目录）。崩溃/续跑时对上次未完成的
+    // 写工具注入"中断标记"。须在 set_messages(history) 之后、subscribe 之前，
+    // 使注入的中断 tool_result 进入发送给模型的序列。
+    if !session_id.is_empty() {
+        if let Some(home) = dirs::home_dir() {
+            let safe = session_id.replace(['/', '\\', ':'], "_");
+            agent.set_tool_intent_log_dir(home.join(".cncoder").join("intents").join(safe));
+            let injected = agent.recover_interrupted_tool_calls();
+            if !injected.is_empty() {
+                tracing::info!(
+                    "崩溃恢复：注入 {} 个工具中断标记: {:?}",
+                    injected.len(),
+                    injected
+                );
+            }
+        }
+    }
+
     // 订阅事件流
     let event_rx = agent.subscribe();
 
