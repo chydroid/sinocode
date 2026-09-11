@@ -10140,6 +10140,32 @@ pub struct SessionChangesDto {
     pub deleted_count: usize,
 }
 
+/// 判断某文件是否为"为完成任务临时生成的脚本文件"，应从文件变动列表中过滤。
+///
+/// 规则（按推荐的通用启发式）：
+/// - 路径中含临时目录段（`temp` / `tmp` / `scratch` 等），如 `temp/verify_*.php`；
+/// - 文件名带临时/校验性关键字：`temp_` / `tmp_` / `verify_` / `tst_` 前缀，
+///   `_temp` / `_tmp` 后缀，或 `.tmp` 扩展名。
+fn is_temp_script_file(rel_path: &str) -> bool {
+    const TEMP_DIRS: [&str; 3] = ["temp", "tmp", "scratch"];
+    const TEMP_PREFIXES: [&str; 4] = ["temp_", "tmp_", "verify_", "tst_"];
+    const TEMP_SUFFIXES: [&str; 2] = ["_temp", "_tmp"];
+
+    let norm = rel_path.replace('\\', "/");
+    let segments: Vec<&str> = norm.split('/').collect();
+    let (dirs, file_name) = segments.split_at(segments.len().saturating_sub(1));
+    let file_name = file_name.first().copied().unwrap_or("");
+    // 目录段命中临时目录名
+    if dirs.iter().any(|d| TEMP_DIRS.contains(d)) {
+        return true;
+    }
+    // 文件名（忽略扩展名）命中临时关键字
+    let stem = file_name.split('.').next().unwrap_or(file_name);
+    TEMP_PREFIXES.iter().any(|p| stem.starts_with(p))
+        || TEMP_SUFFIXES.iter().any(|s| stem.ends_with(s))
+        || file_name.ends_with(".tmp")
+}
+
 /// 获取本次会话中被修改的文件列表（含基线检查点 ID）
 #[tauri::command]
 async fn get_session_changes(
@@ -10165,6 +10191,11 @@ async fn get_session_changes(
     // 逐个文件判断变更类型（基于基线检查点 vs 当前磁盘），并统计增删行数
     let manager = callback.manager();
     for ch in &changes {
+        // 过滤掉为完成任务临时生成的脚本文件（temp/tmp/verify_ 等），不列入变动列表
+        if is_temp_script_file(&ch.file_path) {
+            tracing::debug!("文件变动列表跳过临时脚本: {}", ch.file_path);
+            continue;
+        }
         // 优先使用"会话写前基线"（写操作执行前主线程同步捕获，非 git 也可靠）：
         // 对当前磁盘内容做精确 diff，得到增删行数，完全绕开 git/后台快照竞态。
         if let Some(base) = callback.session_baseline(&ch.file_path) {
@@ -10843,6 +10874,38 @@ mod count_diff_lines_tests {
         // 内容行本身以 ++ 开头时，不应与 +++ 文件头混淆
         let patch = "--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n++abc\n";
         assert_eq!(count_diff_lines(patch, '+'), 1);
+    }
+}
+
+/// 临时脚本过滤判定测试
+#[cfg(test)]
+mod is_temp_script_file_tests {
+    use super::is_temp_script_file;
+
+    #[test]
+    fn filters_by_temp_directory() {
+        assert!(is_temp_script_file("temp/verify_1.php"));
+        assert!(is_temp_script_file("scripts/tmp/probe.py"));
+        assert!(is_temp_script_file("scratch/helper.sh"));
+    }
+
+    #[test]
+    fn filters_by_temp_filename_keywords() {
+        assert!(is_temp_script_file("temp_check.sh"));
+        assert!(is_temp_script_file("tmp_import.py"));
+        assert!(is_temp_script_file("verify_counter.ts"));
+        assert!(is_temp_script_file("probe_tmp.py"));
+        assert!(is_temp_script_file("data.tmp"));
+    }
+
+    #[test]
+    fn keeps_real_source_files() {
+        assert!(!is_temp_script_file("src/main.rs"));
+        assert!(!is_temp_script_file("src/utils/helpers.rs"));
+        assert!(!is_temp_script_file("src/auth/verify.rs")); // 文件名"verify"带 verify_ 前缀才命中
+        assert!(!is_temp_script_file("tests/test_auth.rs"));
+        assert!(!is_temp_script_file("webpack.config.js"));
+        assert!(!is_temp_script_file("README.md"));
     }
 }
 

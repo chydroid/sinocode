@@ -4,6 +4,14 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.257] - 2026-09-11
+
+### 增强：文件变动列表过滤掉为完成任务临时生成的脚本文件
+
+- **问题**：AI 完成任务时常会写入 `temp/verify_*`、`tmp/probe`、`scratch/helper` 等一次性临时脚本，它们出现在"文件变动"列表（含任务总结的内联列表与全量模态框）中，干扰对真实改动的查看。
+- **修复（`gui/src-tauri/src/lib.rs`）**：新增 `is_temp_script_file` 判定，在 `get_session_changes` 汇总时跳过此类文件（同时不影响 modified/added/deleted 计数）。规则为通用启发式：路径含临时目录段（`temp`/`tmp`/`scratch`），或文件名带 `temp_`/`tmp_`/`verify_`/`tst_` 前缀、`_temp`/`_tmp` 后缀、`.tmp` 扩展名。任务总结的文件变动（同样来自 `get_session_changes`）一并生效。
+- **验证**：新增 `is_temp_script_file_tests` 回归测试 3 项全通过；`cargo check` 通过。
+
 ## [CLI/GUI 1.0.256] - 2026-09-11
 
 ### 修复：项目仪表盘"今日 Token 使用仍为 0"，并实现今日/本周/本月卡片点击联动
