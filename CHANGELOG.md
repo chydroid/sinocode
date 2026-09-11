@@ -4,6 +4,35 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.266] - 2026-09-12
+
+### 修复：最新版实际会话暴露的三处工具失败
+
+对最新版产生的近期会话（`session_20260912020802`，全面分析类任务）逐一核查工具调用失败，其中三处为**代码缺陷**，已修复：
+
+- **web_fetch 抓取 GitHub 返回 403 Forbidden（×3 根因）**：GitHub 要求所有 REST/页面请求必须携带 `User-Agent` 头，否则按管理规则拒绝（"must have a User-Agent header"）。`get_web_fetch_client()`（web_fetch 共享 HTTP 客户端）此前未设置 UA，导致抓取 GitHub 仓库/搜索 API 常被拒，模型被迫改用 `http_request` 手动补 UA 兜底。**修复**：在 `execute_web_fetch` 的共享 `reqwest::Client` 注入默认 `User-Agent`（与 web_search 一致）。[executor.rs](crates/cncoder-tools/src/executor.rs)
+- **check_code_health 空存根（调用即失败）**：该工具在 registry.rs 注册进模型工具清单，却无对应执行 handler，模型一调用即返回"尚未实现执行逻辑"，白消耗一次调用并误导。**修复**：移除该未实现 stub 的注册（全库无其它引用）；如需复杂代码健康统计，用 `grep_search`/`search_content` 组合或实现 handler 后再单独注册。避免发布"注册了却用不了"的空工具。[registry.rs](crates/cncoder-tools/src/registry.rs)
+
+- **begin/commit/rollback/list_edit_transaction 四个编辑事务工具——注册即必败空存根**：四个 handler 全部依赖 `context.edit_transaction_callback`，而该回调在 CLI/GUI/server 所有入口统一为 `None`（从未接线），模型调用任何一个必然返回"编辑事务回调未配置"。与 check_code_health 同一类缺陷。**修复**：移除这四个工具的注册；多文件原子编辑由 `multi_edit` 承担，其内部已内置优雅降级（callback 为 None 时退化为非事务模式，仍保证原子性）。handler 与分发分支保留作为将来真正实现事务回调后的可恢复地基。[registry.rs](crates/cncoder-tools/src/registry.rs)
+
+其余 4 次失败归因为环境/凭据，非代码缺陷（提示已足够明确，不重复诱导调用）：
+- `mcp__Tavily_Search__tavily_search` 未注册：当前未连接该 MCP 服务器，属模型对可用工具集误判，工具已正确报"未注册"。
+- `mcp__builtin_github__list_repos` 401 `Requires authentication`：GitHub 令牌未配置，缺凭据所致。
+- `web_fetch` 之外的 `http_request` 抓 GitHub 仓库页：新版已携带 UA 后规避（见上）。
+
+### 过程与 CodeGraph 观察
+- 本次（最新版）`codegraph_report`/`codegraph_explore` 已可成功调用，印证 CodeGraph 索引自愈（WAL + 运行期重建）已让图谱在真实项目可用；随后模型仍较多用 `read_file` 整文件读"臃肿控制器"，符号级定位可进一步依赖 CodeGraph（配合 1.0.265 已强化的 `codegraph_search` 描述与系统引导）。
+
+### 修复：编辑失败"反复出现"的深度根因（multi_edit / edit_file）
+
+用户实测指出 `multi_edit` "old_text 未找到"不应反复出现。对会话 `session_20260912020802` 逐帧复盘发现：**一次 multi_edit 失败（#300）引发连续 4 次整文件 read_file + 3 次 edit_file 只为补缩进**。深入多角度、多边界排查后确认三类根因并修复（`executor.rs`）：
+
+1. **未找到 old_text 时缺乏根因诊断**：multi_edit 仅报"未找到"，模型被迫盲读整文件再盲试。**修复**：对齐 edit_file，失败信息现在包含【根本原因】（基于过期内容/目标片段已被修改）、【解决方案】（read_file 取最新内容、用 codegraph_search 定位行号）、以及文件前 15 行真实内容，让模型一次性看清再编辑，切断"失败→重读→再盲试"循环。
+2. **缩进无关匹配缺失**：edit_file 已有（`normalize_whitespace` + `map_fuzzy_pos_to_original`），multi_edit 没有。**修复**：multi_edit 在精确匹配失败时也尝试缩进/换行无关匹配，唯一命中自动修正整行并保留文件原有缩进（`new_text` 去前导空白），并给出 [模糊修正] 提示。
+3. **部分缩进子串命中破坏行缩进**（历史会话反复修缩进的根因）：当 old_text 以空白开头且命中位置落在行缩进中间（如 2 空格命中 4 空格行）时，直接精确替换会把缩进砍半，导致模型编辑后又得多次 edit_file 补缩进。**修复**：multi_edit 与 edit_file 均检测该边界（`hit_offset < line_indent`），回退到缩进无关整行修正，无法可靠修正时明确报错并给出该行真实内容。
+
+新增 4 个边界回归测试（`test_multi_edit_not_found_enhanced_diagnosis` / `test_multi_edit_indent_insensitive_auto_fix` / `test_multi_edit_partial_indent_substring_preserved` / `test_edit_file_partial_indent_substring_preserved`）。cncoder-tools 全量 808 测试通过。
+
 ## [CLI/GUI 1.0.265] - 2026-09-12
 
 ### 修复：重开 APP 后聊天记录时间变成"打开时刻"（根治）

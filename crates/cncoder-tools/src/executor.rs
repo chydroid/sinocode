@@ -5053,6 +5053,90 @@ async fn execute_edit_file(
 
     if match_count == 1 {
         // 精确匹配唯一，直接替换
+        // R2.4-FIX 边界：old_str 以空白开头且命中位置是"行缩进中间"时（如
+        // old_str="  doWork();" 命中 "    doWork();" 行中间），直接替换会破坏
+        // 缩进，正是模型编辑后反复用 edit_file 修缩进的根因。此时回退到
+        // 缩进无关匹配：trim 后唯一命中则整行修正，否则明确报错。
+        let p = content.find(old_str).unwrap_or(0);
+        let leading_ws = old_str.len() - old_str.trim_start().len();
+        let line_start = content[..p].rfind('\n').map(|q| q + 1).unwrap_or(0);
+        let hit_offset = p - line_start;
+        // 行实际缩进长度（行首到第一个非空白字符）
+        let line_indent = content[line_start..]
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        // old_str 从缩进区中间开始（命中偏移小于行实际缩进）时，精确替换
+        // 会把行缩进砍掉，视为缩进不匹配，走缩进无关的整行修正。
+        let hit_in_indent = hit_offset > 0
+            && leading_ws > 0
+            && hit_offset < line_indent
+            && content[line_start..p].chars().all(|c| c.is_whitespace());
+        if hit_in_indent {
+            let normalized_old = normalize_whitespace(old_str);
+            let normalized_content = normalize_whitespace(&content);
+            let fuzzy_count = normalized_content.matches(&normalized_old).count();
+            if fuzzy_count == 1 {
+                if let Some((ostart, oend)) = map_fuzzy_pos_to_original(
+                    &content,
+                    &normalized_content,
+                    normalized_content.find(&normalized_old).unwrap_or(0),
+                    &normalized_old,
+                ) {
+                    if ostart <= oend
+                        && ostart < content.len()
+                        && oend <= content.len()
+                        && content.is_char_boundary(ostart)
+                        && content.is_char_boundary(oend)
+                    {
+                        warn!("edit_file: old_str 是行缩进子串，改用缩进无关匹配整行修正");
+                        new_content = content.clone();
+                        // 保留文件原有缩进：只替换 trim 后的内容部分（ostart 为内容起点），
+                        // new_str 也去掉其前导空白，避免"原缩进 + new_str 自带缩进"叠加。
+                        new_content.replace_range(ostart..oend, new_str.trim_start());
+                        write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom, context)?;
+                        // 编辑后上下文回显（与正常路径一致）
+                        let old_preview = truncate_str_preview(old_str, 200);
+                        let new_preview = truncate_str_preview(new_str, 200);
+                        let diff = generate_edit_diff(&content, &new_content, 30);
+                        let context_block = first_diff_pos(&content, &new_content)
+                            .map(|pos| {
+                                let start_line = byte_pos_to_line(&content, pos);
+                                let end_line = start_line + new_str.lines().count().saturating_sub(1);
+                                let ctx = extract_edit_context(&new_content, start_line, end_line, 3);
+                                if ctx.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("\n编辑后上下文:\n{}", ctx)
+                                }
+                            })
+                            .unwrap_or_default();
+                        let summary = format!(
+                            "文件: {}\n操作: 精确匹配失败，使用缩进无关匹配自动修正（old_str 是行缩进子串）\nold_str: {}\nnew_str: {}\n{}[模糊修正] 本次编辑因缩进不一致自动修正，后续编辑请以最新内容为准。{}",
+                            full_path.display(),
+                            old_preview,
+                            new_preview,
+                            diff,
+                            context_block
+                        );
+                        return Ok(ToolExecutionResult::success("edit_file", summary));
+                    }
+                }
+            }
+            return Err(ToolError::ExecutionFailed {
+                tool: "edit_file".to_string(),
+                message: format!(
+                    "old_str 的缩进与文件第 {} 行实际缩进不一致（old_str 以空白开头，但命中位置在缩进中间），未执行替换。\
+                     请不要用部分缩进子串做 old_str；请先用 read_file 查看最新内容，复制包含完整缩进的精确文本作为 old_str。\
+                     {}\n\
+                     第 {} 行实际内容: {:?}",
+                    byte_pos_to_line(&content, p),
+                    if file_was_stale { format!("[过期提示] {}", stale_hint) } else { String::new() },
+                    byte_pos_to_line(&content, p),
+                    content.lines().nth(byte_pos_to_line(&content, p).saturating_sub(1)).unwrap_or("")
+                ),
+            });
+        }
         new_content = content.replacen(old_str, new_str, 1);
         write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom, context)?;
     } else if match_count > 1 && replace_all {
@@ -5774,6 +5858,8 @@ async fn execute_multi_edit(
     }
 
     let mut planned_edits: Vec<PlannedEdit> = Vec::new();
+    // R2.4-FIX：记录是否有某处编辑走了缩进无关的模糊匹配，便于在 summary 中提示。
+    let mut used_fuzzy = false;
 
     for (idx, edit) in edits.iter().enumerate() {
         // old_text / old_str / old_string 别名兼容（与 edit_file、multi_file_edit 保持一致）
@@ -5865,16 +5951,150 @@ async fn execute_multi_edit(
             // 用 N 条 edits 依次替换，编辑按序生效）。
             // v1.0.224：仅保留 0 匹配时的错误指引增强，多处匹配不再强制唯一。
             match original_content.find(old_text) {
-                Some(p) => (p, 1),
+                Some(p) => {
+                    // R2.4-FIX 边界：old_text 以空白开头且命中位置是"行缩进中间"
+                    // （命中点之前还有更多空白）时，精确替换会破坏该行缩进——
+                    // 如 old_text="  doWork();"（2 空格）命中 "    doWork();"（4 空格）
+                    // 行中间，替换后缩进被砍半，正是历史会话中模型反复用 edit_file
+                    // 修缩进的根因。此时视为缩进不匹配，走缩进无关的整行修正。
+                    let leading_ws = old_text.len() - old_text.trim_start().len();
+                    let line_start = original_content[..p].rfind('\n').map(|q| q + 1).unwrap_or(0);
+                    let hit_offset = p - line_start;
+                    // 行实际缩进长度（行首到第一个非空白字符）
+                    let line_indent = original_content[line_start..]
+                        .bytes()
+                        .take_while(|&b| b == b' ' || b == b'\t')
+                        .count();
+                    // old_text 从缩进区中间开始（命中偏移小于行实际缩进）时，精确替换
+                    // 会把行缩进砍掉，视为缩进不匹配，走缩进无关的整行修正。
+                    let hit_in_indent = hit_offset > 0
+                        && leading_ws > 0
+                        && hit_offset < line_indent
+                        && original_content[line_start..p].chars().all(|c| c.is_whitespace());
+                    if hit_in_indent {
+                        // 回退到缩进无关匹配：trim 后唯一命中则整行修正，否则报错
+                        let normalized_old = normalize_whitespace(old_text);
+                        let normalized_content = normalize_whitespace(&original_content);
+                        let fuzzy_count = normalized_content.matches(&normalized_old).count();
+                        if fuzzy_count == 1 {
+                            if let Some((ostart, oend)) = map_fuzzy_pos_to_original(
+                                &original_content,
+                                &normalized_content,
+                                normalized_content.find(&normalized_old).unwrap_or(0),
+                                &normalized_old,
+                            ) {
+                                if ostart <= oend
+                                    && ostart < original_content.len()
+                                    && oend <= original_content.len()
+                                    && original_content.is_char_boundary(ostart)
+                                    && original_content.is_char_boundary(oend)
+                                {
+                                    warn!(
+                                        "multi_edit: edits[{}] old_text 是行缩进子串，改用缩进无关匹配整行修正",
+                                        idx
+                                    );
+                                    used_fuzzy = true;
+                                    planned_edits.push(PlannedEdit {
+                                        edit_idx: idx,
+                                        old_text: original_content[ostart..oend].to_string(),
+                                        // 保留文件原有缩进：去掉 new_text 自带前导空白，避免
+                                        // "原缩进 + new_text 缩进"叠加（ostart 为内容起点，不含缩进）。
+                                        new_text: new_text.trim_start().to_string(),
+                                        pos: ostart,
+                                        end: oend,
+                                        line_no: original_content[..ostart].matches('\n').count() + 1,
+                                        occurrence: 1,
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                        // 无法可靠整行修正：明确报错，避免破坏缩进
+                        return Err(ToolError::ExecutionFailed {
+                            tool: "multi_edit".to_string(),
+                            message: format!(
+                                "edits[{}]: old_text 的缩进与文件第 {} 行实际缩进不一致（old_text 以空白开头，但命中位置在缩进中间）。\
+                                 请不要用部分缩进子串做 old_text；请先用 read_file 查看最新内容，复制包含完整缩进的精确文本作为 old_text，\
+                                 {}\n\
+                                 第 {} 行实际内容: {:?}",
+                                idx,
+                                byte_pos_to_line(&original_content, p),
+                                if file_was_stale { format!("[过期提示] {}", stale_hint) } else { String::new() },
+                                byte_pos_to_line(&original_content, p),
+                                original_content
+                                    .lines()
+                                    .nth(byte_pos_to_line(&original_content, p).saturating_sub(1))
+                                    .unwrap_or("")
+                            ),
+                        });
+                    }
+                    (p, 1)
+                }
                 None => {
+                    // R2.4-FIX：模型基于过期内容构造 old_text 时（multi_edit 会话实测
+                    // #300：一次失败引发连续 4 次 read_file + 3 次 edit_file 的补救循环），
+                    // 仅报"未找到"会迫使模型盲目重读整个文件再盲试。这里对齐 edit_file：
+                    // 给出明确的根因诊断 + 可复制的附近行片段，让模型一次性看清真实内容。
+                    // 也尝试缩进无关的模糊匹配（normalize_whitespace 后唯一匹配可自动修正）。
+                    let mut hint = format!(
+                        "edits[{}]: 文件中未找到 'old_text'（原子性失败，文件未修改）。",
+                        idx
+                    );
+                    // 缩进/换行无关的模糊匹配：唯一命中时直接自动修正，并提示模型
+                    let normalized_old = normalize_whitespace(old_text);
+                    let normalized_content = normalize_whitespace(&original_content);
+                    let fuzzy_count = normalized_content.matches(&normalized_old).count();
+                    if fuzzy_count == 1 {
+                        // 唯一模糊匹配：映射回原始内容并自动修正
+                        if let Some((ostart, oend)) = map_fuzzy_pos_to_original(
+                            &original_content,
+                            &normalized_content,
+                            normalized_content.find(&normalized_old).unwrap_or(0),
+                            &normalized_old,
+                        ) {
+                            if ostart <= oend
+                                && ostart < original_content.len()
+                                && oend <= original_content.len()
+                                && original_content.is_char_boundary(ostart)
+                                && original_content.is_char_boundary(oend)
+                            {
+                                warn!(
+                                    "multi_edit: edits[{}] 精确匹配失败，使用缩进无关匹配自动修正",
+                                    idx
+                                );
+                                used_fuzzy = true;
+                                planned_edits.push(PlannedEdit {
+                                    edit_idx: idx,
+                                    old_text: original_content[ostart..oend].to_string(),
+                                    // 保留文件原有缩进：去掉 new_text 自带前导空白
+                                    new_text: new_text.trim_start().to_string(),
+                                    pos: ostart,
+                                    end: oend,
+                                    line_no: original_content[..ostart].matches('\n').count() + 1,
+                                    occurrence: 1,
+                                });
+                                continue;
+                            }
+                        }
+                        hint.push_str("\n【模糊匹配】找到 1 处缩进/换行无关匹配，但无法可靠映射到原文件位置，请使用精确 old_text。");
+                    } else if fuzzy_count > 1 {
+                        hint.push_str(&format!(
+                            "\n【模糊匹配】找到 {} 处缩进/换行无关匹配，请提供更长的 old_text 包含前后文。",
+                            fuzzy_count
+                        ));
+                    }
+                    hint.push_str("\n【根本原因】old_text 基于过期的文件内容——目标片段已被之前的编辑修改，或缩进/换行/大小写与当前文件不一致。");
+                    if file_was_stale {
+                        hint.push_str(&format!("\n[过期提示] {}。", stale_hint));
+                    }
+                    hint.push_str("\n【解决方案】不要重复使用相同 old_text。先用 read_file 获取最新内容，从最新内容中复制要替换的精确文本作为 old_text；文件较大时可用 read_file_lines 或 codegraph_search 定位行号。");
+                    hint.push_str("\n文件前 15 行（供参考）:\n");
+                    for (i, line) in original_content.lines().take(15).enumerate() {
+                        hint.push_str(&format!("{:>6}\t{}\n", i + 1, line));
+                    }
                     return Err(ToolError::ExecutionFailed {
                         tool: "multi_edit".to_string(),
-                        message: format!(
-                            "edits[{}]: 文件中未找到 'old_text'（原子性失败，文件未修改）。\
-                             请先 read_file 获取最新内容后重试；或提供更长的 old_text 包含前后文{}",
-                            idx,
-                            if file_was_stale { format!("\n[过期提示] {}。old_text 可能基于旧内容，请先 read_file 重新读取最新内容后再编辑", stale_hint) } else { String::new() }
-                        ),
+                        message: hint,
                     });
                 }
             }
@@ -5962,7 +6182,7 @@ async fn execute_multi_edit(
     write_edit_file_with_encoding("multi_edit", &full_path, &content, file_encoding, has_bom, context)?;
 
     let summary = format!(
-        "文件: {}\n操作: 成功应用 {} / {} 处编辑\n{}{}",
+        "文件: {}\n操作: 成功应用 {} / {} 处编辑\n{}{}{}",
         full_path.display(),
         applied_count,
         edits.len(),
@@ -5971,6 +6191,11 @@ async fn execute_multi_edit(
             format!("\n[过期提示] {}", stale_hint)
         } else {
             String::new()
+        },
+        if used_fuzzy {
+            "\n[模糊修正] 部分 old_text 因缩进/换行差异使用了缩进无关匹配自动修正，后续编辑请以本次结果为准。"
+        } else {
+            ""
         }
     );
     Ok(ToolExecutionResult::success("multi_edit", summary))
@@ -11019,6 +11244,12 @@ fn get_web_fetch_client() -> Result<&'static reqwest::Client, reqwest::Error> {
             reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
+                // R2.4-CLEANUP(GitHub 403 根因)：GitHub/REST API 要求请求必须携带
+                // User-Agent 头，否则返回 403 Forbidden（"must have a User-Agent
+                // header"）。此前 web_fetch 共享客户端未设置 UA，导致模型抓取
+                // GitHub 仓库页/搜索 API 常被拒，只能改用 http_request 兜底。
+                // 这里为所有 web_fetch 请求注入默认 UA（与 web_search 一致）。
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                 .build()
         })
         .as_ref()
@@ -18901,6 +19132,116 @@ mod tests {
         assert!(result2.is_ok(), "再次编辑不应误报过期: {:?}", result2);
         let summary2 = result2.unwrap().content.unwrap_or_default();
         assert!(!summary2.contains("过期"), "不应出现过期提示: {}", summary2);
+    }
+
+    #[tokio::test]
+    async fn test_multi_edit_not_found_enhanced_diagnosis() {
+        // R2.4-FIX 回归：old_text 在当前文件中不存在（模型基于过期内容编辑）时，
+        // 错误信息必须包含根因诊断 + 解决方案 + 文件参考行，而非只报"未找到"，
+        // 让模型一次性看清真实内容，避免"失败→整文件重读→再盲试"的补救循环。
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("enh.txt");
+        std::fs::write(&file_path, "line one\nline two\nline three").unwrap();
+
+        let context = test_context(temp_dir.path());
+        // old_text 在文件中不存在（模拟模型基于过期内容）
+        let args = serde_json::json!({
+            "file": "enh.txt",
+            "edits": [{"old_text": "totally missing", "new_text": "X"}]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_err(), "未找到 old_text 应失败: {:?}", result);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("根本原因"), "应包含根因诊断: {}", err);
+        assert!(err.contains("解决方案"), "应包含解决方案: {}", err);
+        assert!(err.contains("文件前 15 行"), "应包含参考行: {}", err);
+        assert!(err.contains("line two"), "参考行应包含真实内容: {}", err);
+        // 原子性：文件未被修改
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "line one\nline two\nline three"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_multi_edit_indent_insensitive_auto_fix() {
+        // R2.4-FIX：old_text 与文件内容仅缩进不同（内容同构）时，
+        // multi_edit 应像 edit_file 一样用缩进无关匹配自动修正，而非直接失败。
+        // 注意：old_text 故意用 3 空格（不是文件的子串，避免精确命中行内缩进）。
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("indent.txt");
+        // 文件实际缩进：4 空格
+        std::fs::write(&file_path, "if (true) {\n    doWork();\n    nextStep();\n}").unwrap();
+
+        let context = test_context(temp_dir.path());
+        // 模型基于旧内容（3 空格缩进）构造 old_text，trim 后与文件内容同构
+        let args = serde_json::json!({
+            "file": "indent.txt",
+            "edits": [{"old_text": "   doWork();", "new_text": "   doWorkFast();"}]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_ok(), "缩进差异应自动修正并成功: {:?}", result);
+        let summary = result.unwrap().content.unwrap_or_default();
+        assert!(summary.contains("缩进无关"), "应提示使用缩进无关匹配: {}", summary);
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "if (true) {\n    doWorkFast();\n    nextStep();\n}",
+            "应基于最新内容完成编辑且不破坏其它行"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_multi_edit_partial_indent_substring_preserved() {
+        // R2.4-FIX 边界：old_text 是文件某行的"部分缩进子串"时（如 2 空格命中
+        // 4 空格行），绝不能直接精确替换破坏缩进——这正是历史会话中模型编辑后
+        // 反复用 edit_file 修缩进的根因。应识别为缩进不匹配，回退到缩进无关
+        // 整行修正（保留文件实际缩进）。
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("indsub.txt");
+        // 文件实际缩进：4 空格
+        std::fs::write(&file_path, "function test() {\n    doWork();\n    nextStep();\n}").unwrap();
+
+        let context = test_context(temp_dir.path());
+        // old_text 以 2 空格开头，恰好是 4 空格行的子串（命中在缩进中间）
+        let args = serde_json::json!({
+            "file": "indsub.txt",
+            "edits": [{"old_text": "  doWork();", "new_text": "  doWorkFast();"}]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_ok(), "部分缩进子串应被安全处理: {:?}", result);
+        let summary = result.unwrap().content.unwrap_or_default();
+        assert!(summary.contains("缩进无关"), "应回退到缩进无关匹配: {}", summary);
+        // 关键断言：文件缩进被保留为 4 空格，未被破坏为 2 空格
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "function test() {\n    doWorkFast();\n    nextStep();\n}",
+            "替换不应破坏行缩进"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_partial_indent_substring_preserved() {
+        // R2.4-FIX 边界：edit_file 的 old_str 是文件某行的"部分缩进子串"（2 空格
+        // 命中 4 空格行）时，不能直接替换破坏缩进，应回退到缩进无关整行修正。
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("eindsub.txt");
+        std::fs::write(&file_path, "function t() {\n    work();\n}").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "file_path": "eindsub.txt",
+            "old_str": "  work();",
+            "new_str": "  fast();"
+        });
+        let result = execute_edit_file(&args, &context).await;
+        assert!(result.is_ok(), "缩进子串应被安全处理: {:?}", result);
+        let summary = result.unwrap().content.unwrap_or_default();
+        assert!(summary.contains("缩进"), "应提示缩进相关修正: {}", summary);
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "function t() {\n    fast();\n}",
+            "替换不应破坏行缩进"
+        );
     }
 
     #[tokio::test]

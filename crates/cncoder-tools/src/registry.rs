@@ -1543,77 +1543,16 @@ impl ToolRegistry {
             })),
         )?;
 
-        // ── 多文件原子编辑事务（借鉴 Aider/Cursor 多文件原子编辑） ──
-        // 当需要同时修改多个相互依赖的文件时，使用事务确保原子性：
-        // 任一文件编辑失败 → rollback 恢复所有文件到事务开始前的状态。
-        self.register(
-            Tool::new(
-                "begin_edit_transaction",
-                "开始一个多文件原子编辑事务。在事务期间执行的所有 edit_file/write_file 操作都可被原子回滚。当需要同时修改多个相互依赖的文件（如重命名被多处引用的函数）时使用。返回事务 ID。",
-                ToolCategory::FileSystem,
-                RiskLevel::Medium, // 创建检查点（写检查点存储），中等风险
-            )
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "description": {"type": "string", "description": "事务描述（如 '重构 UserService 并更新调用方'）"},
-                    "affected_files": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "事务覆盖的文件路径列表（相对于工作目录），用于创建检查点"
-                    }
-                },
-                "required": ["description", "affected_files"]
-            })),
-        )?;
-
-        self.register(
-            Tool::new(
-                "commit_edit_transaction",
-                "提交编辑事务，标记所有编辑成功完成。提交后检查点保留，仍可通过 /rewind 回滚。返回事务详情。",
-                ToolCategory::FileSystem,
-                RiskLevel::Low, // 仅更新事务状态，无文件写入
-            )
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "transaction_id": {"type": "string", "description": "要提交的事务 ID"}
-                },
-                "required": ["transaction_id"]
-            })),
-        )?;
-
-        self.register(
-            Tool::new(
-                "rollback_edit_transaction",
-                "回滚编辑事务，恢复所有受影响文件到事务开始前的状态。当事务内任一编辑操作失败时调用，确保不留半成品状态。返回事务详情。",
-                ToolCategory::FileSystem,
-                RiskLevel::High, // 会覆盖当前文件内容，高风险
-            )
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "transaction_id": {"type": "string", "description": "要回滚的事务 ID"}
-                },
-                "required": ["transaction_id"]
-            })),
-        )?;
-
-        self.register(
-            Tool::new(
-                "list_edit_transactions",
-                "列出编辑事务。可列出所有事务或仅活跃事务。用于查看当前有哪些事务在进行中。",
-                ToolCategory::FileSystem,
-                RiskLevel::Low,
-            )
-            .with_parallelizable(true) // 只读，可并发
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "active_only": {"type": "boolean", "description": "仅返回活跃事务（默认 false）", "default": false}
-                }
-            })),
-        )?;
+        // ── 多文件原子编辑事务 ──
+        // R2.4-CLEANUP：begin/commit/rollback/list_edit_transaction 这四个工具曾在
+        // 模型工具清单中注册，但其执行 handler 全部依赖 `context.edit_transaction_callback`，
+        // 而该回调在 CLI/GUI/server 所有入口统一为 None（从未真正接线），导致模型
+        // 调用任何一个必然返回「编辑事务回调未配置」。与已移除的 check_code_health
+        // 属同类缺陷——注册即必败的空存根。故一并移除注册，避免模型进入
+        // begin→commit/rollback 的必失败流程。
+        // 多文件原子编辑由 multi_edit 承担：其内部已实现优雅降级
+        // （edit_transaction_callback 为 None 时退化为非事务模式，仍保证原子性）。
+        // 若后续在入口真正实现 EditTransactionCallback，再单独恢复上述工具注册。
 
         // ── 系统工具（新增） ──
         self.register(
@@ -2238,31 +2177,11 @@ impl ToolRegistry {
         )?;
 
         // ── 代码健康检查工具 ──
-        self.register(
-            Tool::new(
-                "check_code_health",
-                "分析项目代码健康度，生成代码指标与健康检查报告。统计代码行数（代码行/注释行/空行）、圈复杂度、认知复杂度、嵌套深度、TODO/FIXME 跟踪，并输出 0-100 分健康评分和 Markdown 报告。支持 Rust、Python、JavaScript/TypeScript、Go 语言。",
-                ToolCategory::CodeAnalysis,
-                RiskLevel::Low,
-            )
-            .with_parallelizable(true) // 只读分析，可并发
-            .with_timeout(120)
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "project_path": {"type": "string", "description": "项目根目录路径（默认为当前工作目录）"},
-                    "check_complexity": {"type": "boolean", "description": "是否检查代码复杂度，默认 true", "default": true},
-                    "track_todos": {"type": "boolean", "description": "是否跟踪 TODO/FIXME 标记，默认 true", "default": true},
-                    "max_function_length_threshold": {"type": "integer", "description": "最大函数长度阈值（行数），默认 50", "default": 50},
-                    "max_complexity_threshold": {"type": "integer", "description": "最大圈复杂度阈值，默认 15", "default": 15},
-                    "max_nesting_threshold": {"type": "integer", "description": "最大嵌套深度阈值，默认 4", "default": 4},
-                    "generate_markdown": {"type": "boolean", "description": "是否生成 Markdown 报告，默认 true", "default": true},
-                    "file_extensions": {"type": "array", "items": {"type": "string"}, "description": "文件扩展名过滤（空表示自动检测所有支持语言）"},
-                    "exclude_dirs": {"type": "array", "items": {"type": "string"}, "description": "要排除的目录，默认排除 node_modules/target/.git/__pycache__/dist/build/vendor"},
-                    "recursive": {"type": "boolean", "description": "是否递归扫描子目录，默认 true", "default": true}
-                }
-            })),
-        )?;
+        // R2.4-CLEANUP：check_code_health 曾经的注册是"有描述无实现"的空存根——
+        // 注册进模型工具清单却无对应执行 handler，导致模型调用即返回
+        // "尚未实现执行逻辑"。已移除该注册，避免模型反复调用必失败的 stub。
+        // 如需该能力（复杂度/坏味道统计），用 grep_search/search_content 组合或
+        // 后续实现 handler 后再单独注册。注册即应可用，不发布空工具。
 
         // ── 项目结构分析工具 ──
         self.register(
