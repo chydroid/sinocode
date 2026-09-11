@@ -306,14 +306,23 @@ export function displayItemsFromMessages(
 /// - 匹配不到或耗尽时：顺序取下一个未用消息，保证尽量拷回正确时间；无可用则保留原值。
 export function backfillOriginalTimestamps(
   items: ChatDisplayItem[],
-  messages: SessionMessage[]
+  messages: SessionMessage[],
+  /** 会话创建时间（get_session 的 createdAt，固定不变）。会话发生冲突压缩后，
+   *  rebuildDisplayItemsFromEvents 从事件重建出的 user/assistant 项常多于 messages
+   *  （压缩把多轮内容折叠成 summary，原始消息被移出），这些"多出来的"项无法在
+   *  messages 中匹配到时间。若放任不管，它们会保留事件重建时的 `new Date()`
+   *  （= 重新打开软件的时刻），导致每次重开时间都不同。这里为无法匹配的项回填为
+   *  「最近一条已匹配消息的时间」，否则用会话创建时间兜底，保证时间跨重开稳定。 */
+  fallbackTs?: string
 ): ChatDisplayItem[] {
-  if (!messages || messages.length === 0) return items;
-
-  const userMsgs = messages.filter(
+  /* 安全退化：无可匹配的消息，或无显示项可回填，直接返回原数组（保持引用，避免无谓重建） */
+  if (!messages || messages.length === 0 || items.length === 0) {
+    return items;
+  }
+  const userMsgs = (messages || []).filter(
     (m) => m.role === "user" && m.content.trim().length > 0 && Boolean(m.timestamp)
   );
-  const asstMsgs = messages.filter(
+  const asstMsgs = (messages || []).filter(
     (m) => m.role === "assistant" && Boolean(m.timestamp)
   );
   const usedUser = new Set<number>();
@@ -344,24 +353,37 @@ export function backfillOriginalTimestamps(
     return -1;
   };
 
-  return items.map((item) => {
+  // 记录最近一条成功匹配（或回填）到真实时间的时间戳，供其后无法匹配的项复用，
+  // 保证这些项也不会落到 `new Date()`（重开时刻）。
+  let lastTs: string | undefined;
+  const result: ChatDisplayItem[] = [];
+
+  for (const item of items) {
     if (item.type === "user") {
       const idx =
         matchIn(item.content, userMsgs, usedUser, true) ?? nextUnused(userMsgs, usedUser);
       if (idx >= 0) {
         usedUser.add(idx);
-        return { ...item, timestamp: userMsgs[idx].timestamp };
+        lastTs = userMsgs[idx].timestamp;
+        result.push({ ...item, timestamp: lastTs });
+      } else {
+        result.push({ ...item, timestamp: lastTs ?? fallbackTs ?? item.timestamp });
       }
     } else if (item.type === "assistant") {
       const idx =
         matchIn(item.content, asstMsgs, usedAsst, false) ?? nextUnused(asstMsgs, usedAsst);
       if (idx >= 0) {
         usedAsst.add(idx);
-        return { ...item, timestamp: asstMsgs[idx].timestamp };
+        lastTs = asstMsgs[idx].timestamp;
+        result.push({ ...item, timestamp: lastTs });
+      } else {
+        result.push({ ...item, timestamp: lastTs ?? fallbackTs ?? item.timestamp });
       }
+    } else {
+      result.push(item);
     }
-    return item;
-  });
+  }
+  return result;
 }
 
 /// 任务终止（done/error）时，将仍处于 running 状态的工具调用卡片标记为 interrupted，
@@ -408,6 +430,10 @@ export function rebuildDisplayItemsFromEvents(
   // 用数组累积 token/thinking 文本，避免 += 在长会话上的 O(n²) 字符串复制。
   // flush 时一次性 join 为最终字符串。
   let currentBuilder: StreamingBuilder | null = null;
+  // 待写入下一条助手消息的真实创建时间（来自 inference_complete 事件的 created_at，后端
+  // 由持久化的 InferenceComplete.created_at 透传）。inference_complete 到来时记录，flush 时
+  // 优先使用；无该字段（旧会话事件未带时间）时回退 `new Date()`（此时再由 backfill 兜底）。
+  let pendingAssistantTs: string | undefined = undefined;
   // 会话范围内是否执行过工具调用：用于把工具调用之后的助手消息判定为「任务完成总结」
   let sawToolCall = false;
   // 记录「工具调用之后流出」的助手消息在 items 中的索引（即任务总结），用于结束时光注 <summary-start>
@@ -422,9 +448,10 @@ export function rebuildDisplayItemsFromEvents(
     const hasContent = content.trim().length >= 2;
     const hasReasoning = reasoning.trim().length >= 2;
     if (hasContent || hasReasoning) {
-      items.push(
-        flushStreamingToItem({ content, reasoning }, new Date().toISOString())
-      );
+      const ts = pendingAssistantTs ?? new Date().toISOString();
+      // 已消费，重置以免后续 flush 复用陈旧时间
+      pendingAssistantTs = undefined;
+      items.push(flushStreamingToItem({ content, reasoning }, ts));
       // 该助手消息出现在工具调用之后 → 它就是任务总结
       if (isLikelySummary) summaryAssistantIdx = items.length - 1;
     }
@@ -438,7 +465,8 @@ export function rebuildDisplayItemsFromEvents(
           type: "user",
           content: event.content || "",
           images: event.images,
-          timestamp: new Date().toISOString(),
+          // 优先用后端透传的真实创建时间；无（旧会话）时回退 new Date()，再由 backfill 兜底
+          timestamp: event.created_at || new Date().toISOString(),
         });
         break;
       case "token":
@@ -575,6 +603,7 @@ export function rebuildDisplayItemsFromEvents(
         // 正常完成总结（`<summary-start>`）一律用完整 InferenceComplete.content 覆盖，
         // 避免长总结流式 token 丢片导致实时只显示部分且未格式化（详见 appendEvents 同分支）。
         const content = event.content || "";
+        pendingAssistantTs = event.created_at;
         const pendingReasoning: string[] = currentBuilder?.reasoningParts ?? [];
         if (content.trim().length >= 2) {
           const hasPending = !!currentBuilder && currentBuilder.contentParts.join("").trim().length > 0;

@@ -829,6 +829,9 @@ pub enum AgentStreamEvent {
         /// 附加图像（media_type, base64 数据）。旧会话反序列化或缺省时为空。
         #[serde(default)]
         images: Vec<(String, String)>,
+        /// 用户消息创建时间（用于恢复会话时还原真实创建时间戳，避免重开后显示为打开时刻）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at: Option<chrono::DateTime<chrono::Utc>>,
     },
 
     /// 状态变更：Agent 进入新状态

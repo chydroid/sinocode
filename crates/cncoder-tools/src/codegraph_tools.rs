@@ -61,7 +61,8 @@ pub fn register_codegraph_tools(registry: &ToolRegistry) -> ToolResult<()> {
     registry.register(
         Tool::new(
             "codegraph_search",
-            "按名称或限定名搜索代码符号（函数/类/结构体等）。使用 FTS5 全文索引，支持模糊匹配。返回符号位置、类型、签名等信息。",
+            "按名称或限定名搜索代码符号（函数/类/结构体等）。使用 FTS5 全文索引，支持模糊匹配，返回符号位置、类型、签名等信息。\
+\n\n【优先使用】凡需定位符号/定义/函数/类/引用注入点，一律先用本工具得到精确文件路径+行号，再对结果 read_file 精确读取，禁止用 read_file 全文扫描或 grep_search 反复搜同一符号——那样会读取大量无关内容、浪费 Token。grep_search 只用于检索字符串常量/注释/配置值等符号框架外的内容。",
             ToolCategory::CodeAnalysis,
             RiskLevel::Low,
         )

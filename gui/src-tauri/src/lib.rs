@@ -72,7 +72,7 @@ pub struct AgentEventData {
 /// 导致实时总结缺行且未格式化（重开会话从持久化事件重建才正常）。
 fn build_agent_event_data(session_id: &str, event: &AgentStreamEvent) -> AgentEventData {
     match event {
-        AgentStreamEvent::User { content, images } => AgentEventData {
+        AgentStreamEvent::User { content, images, .. } => AgentEventData {
             session_id: session_id.to_string(),
             event_type: "user".to_string(),
             data: serde_json::json!({
@@ -1849,6 +1849,7 @@ async fn send_message(
     collected_events.write().await.push(AgentStreamEvent::User {
         content: message.clone(),
         images: user_images.clone(),
+        created_at: Some(chrono::Utc::now()),
     });
     let user_event_data = AgentEventData {
         event_type: "user".to_string(),
@@ -6649,8 +6650,13 @@ async fn get_session(
             .map(|event| {
                 use cncoder_core::agent::AgentStreamEvent;
                 match event {
-                    AgentStreamEvent::User { content, .. } => {
-                        serde_json::json!({ "type": "user", "content": content })
+                    AgentStreamEvent::User { content, images, created_at } => {
+                        serde_json::json!({
+                            "type": "user",
+                            "content": content,
+                            // 透传用户消息创建时间，供前端重建显示项时还原真实时间戳
+                            "created_at": created_at.map(|d| d.to_rfc3339()),
+                        })
                     }
                     AgentStreamEvent::StateChanged { from, to } => {
                         serde_json::json!({ "type": "state_changed", "from": format!("{:?}", from), "to": format!("{:?}", to) })
@@ -6661,7 +6667,7 @@ async fn get_session(
                     AgentStreamEvent::Thinking { content } => {
                         serde_json::json!({ "type": "thinking", "content": content })
                     }
-                    AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, cost_usd, context_usage_ratio, model_name, .. } => {
+                    AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, cost_usd, context_usage_ratio, model_name, created_at, .. } => {
                         serde_json::json!({
                             "type": "inference_complete",
                             "content": content,
@@ -6671,6 +6677,7 @@ async fn get_session(
                             "cost_usd": cost_usd,
                             "context_usage_ratio": context_usage_ratio,
                             "model_name": model_name,
+                            "created_at": created_at.map(|d| d.to_rfc3339()),
                         })
                     }
                     AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => {
@@ -7063,8 +7070,13 @@ async fn resume_session(
             .map(|event| {
                 use cncoder_core::agent::AgentStreamEvent;
                 match event {
-                    AgentStreamEvent::User { content, .. } => {
-                        serde_json::json!({ "type": "user", "content": content })
+                    AgentStreamEvent::User { content, images, created_at } => {
+                        serde_json::json!({
+                            "type": "user",
+                            "content": content,
+                            // 透传用户消息创建时间，供前端重建显示项时还原真实时间戳
+                            "created_at": created_at.map(|d| d.to_rfc3339()),
+                        })
                     }
                     AgentStreamEvent::StateChanged { from, to } => {
                         serde_json::json!({ "type": "state_changed", "from": format!("{:?}", from), "to": format!("{:?}", to) })
@@ -7072,7 +7084,7 @@ async fn resume_session(
                     AgentStreamEvent::Token(token) => {
                         serde_json::json!({ "type": "token", "content": token })
                     }
-                    AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, cost_usd, context_usage_ratio, model_name, .. } => {
+                    AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, cost_usd, context_usage_ratio, model_name, created_at, .. } => {
                         serde_json::json!({
                             "type": "inference_complete",
                             "content": content,
@@ -7082,6 +7094,7 @@ async fn resume_session(
                             "cost_usd": cost_usd,
                             "context_usage_ratio": context_usage_ratio,
                             "model_name": model_name,
+                            "created_at": created_at.map(|d| d.to_rfc3339()),
                         })
                     }
                     AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {

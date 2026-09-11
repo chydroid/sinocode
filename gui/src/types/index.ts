@@ -282,6 +282,9 @@ export interface AgentStreamEvent {
   context_usage_ratio?: number;
   context_capacity?: number;
   model_name?: string;
+  /** 事件发生时间（RFC3339）。user/inference_complete 事件由后端透传真实创建时间，
+   *  供会话重载重建显示项时还原时间戳，避免显示为"重开时刻"。 */
+  created_at?: string;
   diff_preview?: string;
   tools?: Array<{ tool_name: string; risk_level: string; args: string }>;
   // SessionStats 事件字段

@@ -2,7 +2,34 @@
 
 本文件记录 CnCoder 的版本变更历史。
 
-格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
+格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
+
+## [CLI/GUI 1.0.265] - 2026-09-12
+
+### 修复：重开 APP 后聊天记录时间变成"打开时刻"（根治）
+
+此前关闭再打开 APP，各条聊天记录显示时间会变成重开那一刻，且每次重开都不一致。经查根因（非猜测，用真实会话数据复现并实测验证）：
+
+- **测量证据**：对真实会话文件复刻后端 `get_session`，事件重建出 **293 条 assistant / 10 条 user** 展示项，而持久化消息仅 **48 条 assistant / 5 条 user**（压缩把多轮内容折叠成 summary，消息被移出但事件未折叠）。两者严重不对应。
+- **根因**：`AgentStreamEvent::InferenceComplete` 持久化时虽已携带真实 `created_at`，但后端 `get_session`/`resume_session` 序列化事件时用 `..` 把该字段**丢弃了**；`AgentStreamEvent::User` 甚至没有 `created_at` 字段。前端 `rebuildDisplayItemsFromEvents` 因事件无时间，对每条 user/assistant 用 `new Date()` 兜底成"打开时刻"。旁路的 `backfillOriginalTimestamps` 靠内容匹配最多回填 48 条，其余约 245 条落回重开时刻 → 重开即变时间。
+
+**修复（让时间源头自带时间，而非事后旁路凑）**：
+
+- `crates/cncoder-core/src/agent.rs`：`AgentStreamEvent::User` 新增 `created_at` 字段（`serde(default, skip_serializing_if=Option::is_none)`，旧会话兼容）。
+- `gui/src-tauri/src/lib.rs`：发送用户消息时给 `User` 事件写入 `Some(Utc::now())`；`get_session` 与 `resume_session` 将 `user` / `inference_complete` 事件的 `created_at` 透传给前端。
+- `gui/src/utils/chatTransformers.ts`：`rebuildDisplayItemsFromEvents` 生成 user 项直接读 `event.created_at`；assistant 项新增 `pendingAssistantTs`，由 `inference_complete` 事件透传的真实时间驱动，无该字段才回退 `new Date()`。
+- `gui/src/types/index.ts`：事件类型新增 `created_at?`。
+- `gui/src/components/ChatPanel.tsx`：`backfillOriginalTimestamps` 传入 `session.createdAt` 作为最终兜底，确保旧会话（事件无 created_at）匹配不到时也落到固定创建时间而非重开时刻。
+
+**验证**：对真实会话数据的决定性复现测试，重开候选条目由修复前 4 条降至 **0**；chatTransformers 全部 84 项原有测试通过，`cncoder-core` 与 GUI 后端 `cargo check` 通过，前端 `vue-tsc` 无新增类型错误。
+
+### 改进：CodeGraph 高频使用，减少无效读取与 Token
+
+对真实会话文件（`session_20260910191814` 等）实证统计工具调用：
+
+- **测量证据**：`codegraph_search` 仅调用 **2 次且全失败**（`database disk image is malformed`），而 `read_file`(80)/`read_file_lines`(64)/`grep_search`(62) 成为暴力读文件主力——每轮大量读取无关内容、浪费 Token。
+- **根因**：会话运行期为旧版本，`codegraph_search` 一旦失败，模型即放弃 CodeGraph 转而 grep/read。失败两大来源：① CodeGraph SQLite 索引损坏（运行期后台索引并发写导致 FTS 页损坏，**已在此前版本用 `open_self_healing` + 查询命中时重建重试修复**）；② 模型参数生成缺字段（edit_file 缺 `path`/`old_str`、apply_patch 缺 `type`）——属可恢复错误，系统已按中性样式提示模型自我纠正。
+- **本版增强**：`crates/cncoder-tools/src/codegraph_tools.rs` 强化 `codegraph_search` 工具描述，明确【优先使用】语义——定位符号/定义/引用时一律先用它拿到精确文件+行号再精确 `read_file`，禁止 `read_file` 全文扫描或 `grep_search` 反复搜同一符号，`grep_search` 仅用于字符串常量/注释/配置值。配合既有"CodeGraph 使用指南（含强制流程）"系统提示与自动索引，从工具选择层驱动模型优先 CodeGraph，减少对项目文件的无效读取、降低 Token 消耗、提升效率。
 
 ## [CLI/GUI 1.0.264] - 2026-09-11
 
