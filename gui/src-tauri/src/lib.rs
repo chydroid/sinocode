@@ -10093,6 +10093,9 @@ async fn get_session_changes(
                         .unwrap_or(0);
                 }
             }
+            // 快照也缺失（历史检查点未保存 per-file 快照）时，无法恢复新增文件
+            // 的"删除前行数"（新增文件在基线检查点时刻尚不存在，git 树/HEAD 也不含它），
+            // 保持 0，避免编译失败的无效引用。
             files.push(SessionFileChangeDto {
                 file_path: ch.file_path.clone(),
                 baseline_checkpoint_id: ch.baseline_checkpoint_id.clone(),

@@ -4,6 +4,25 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.255] - 2026-09-11
+
+### 修复：更新下载完成后切换页面再返回，状态丢失导致需重新下载
+
+- **根因**：前端 `UpdateSettings` 的 `checkResult` 存于组件本地 state，页面切换（组件卸载）即丢失，切回时结果区不渲染；且 `checkUpdate` 无条件把 phase 重置为 `idle`，用户再点"检查更新"后又回到"下载"按钮，观感上像重新下载（后端 `download_to_file` 实际有断点续传，并不会真的重新下载）。
+- **修复（`gui/src/services/update.ts`）**：新增 localStorage 持久化 `cncoder.update.readyDownload` 存储"已下载就绪"信息（版本/exePath/exeSize）；`downloadUpdate` 成功后写入；`checkUpdate` 若该版本已本地就绪则保持 `ready` 而不重置 `idle`；`installUpdate` 发起时清除。
+- **修复（`gui/src/components/UpdateSettings.tsx`）**：组件初始化时若存在持久化的就绪信息且全局状态为 ready，则恢复 `checkResult` 并展示"安装包已就绪 + 立即安装并重启"，页面切换后不再需要重新下载。
+- **验证**：前端 249 项 vitest 全部通过；`tsc --noEmit` 通过。
+
+### 修复：任务总结"文件变动"列表仅个别文件显示增删行数（全面梳理基线解析）
+
+- **根因**：`get_session_changes` 为"修改"文件统计行数依赖 `diff_checkpoint_file_with_current`，而基线内容来源单一且脆弱，任一环节失败该文件行数即变 0，多点叠加导致展开列表里大部分文件缺行数：
+  1. **基线检查点缺失**：写操作前自动检查点会"超限清理"（`create_checkpoint_background` 末尾 `cleanup()`），历史基线被 GC 后 `load_checkpoint` 报错 → 该文件直接命中 Err 分支 0 行数（如 `src/Views/admin/monitor/select.php`）。
+  2. **快照内容为空**：`snapshot_file` 在文件暂缺/读取失败时 `content=None`，当作"新增"或恢复失败；历史版本 git 快照成功时还跳过 per-file 快照。
+  3. **后台快照竞态**：自动检查点用 `tokio::spawn` 后台抓取文件内容，可能比写工具更晚执行 → 快照 = **写后**内容 → `old==new` 判定"未变化"，行数统计为 0。
+- **修复（checkpoint.rs）**：新增统一基线解析 `resolve_baseline_content`，按可靠性降序多来源兜底：检查点 per-file 快照内容 → 检查点记录的 git 树哈希 → **git HEAD 基线**（即使基线检查点已被清理也能恢复）；并增加竞态判定——检查点候选与当前相同但 HEAD 与当前不同时，判定快照为"写后捕获"，改用 HEAD 回填写前基线。`diff_checkpoint_file_with_current` 改用它（不再因检查点缺失直接报错），`diff_session_file` 同步受益。
+- **修复（gui lib.rs）**：删除 `was_new` 分支中引用了不存在函数 `read_git_tree_file_for` 的无效降级（新增文件在基线时刻尚不存在，git 树/HEAD 均不含它，本就无法恢复其"删除前行数"），消除编译失败隐患，简化逻辑。
+- **验证**：新增回归测试 `test_diff_race_snapshot_falls_back_to_git_head`（模拟快照竞态捕获写后内容，HEAD 兜底算出正确增删行数）；checkpoint 39 项测试通过；`cargo build -p cncoder-gui` 通过。
+
 ## [CLI/GUI 1.0.254] - 2026-09-11
 
 ### 修复：任务总结"文件变动"的增删行数不显示

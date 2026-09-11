@@ -827,21 +827,10 @@ impl CheckpointManager {
         checkpoint_id: &str,
         file_path: &str,
     ) -> CoreResult<FileDiff> {
-        let checkpoint = self.load_checkpoint(checkpoint_id).await?;
-        let snapshot = checkpoint
-            .file_snapshots
-            .iter()
-            .find(|s| s.path == file_path)
-            .ok_or_else(|| {
-                CoreError::Internal(format!(
-                    "检查点中不包含文件 {}（可能未在该检查点记录）: {}",
-                    file_path, checkpoint_id
-                ))
-            })?;
-
+        // 基线内容解析：优先检查点快照/git 树；缺失（历史快照为空、基线检查点被
+        // 超限清理）或遭后台快照"竞态捕获为写后内容"时，兜底 git HEAD 恢复，
+        // 保证"文件变动"行数统计稳定可用（此前多次修不好，多因基线来源不可靠）。
         let full_path = Self::validate_path_within_root(file_path, &self.project_root)?;
-        let old_content = snapshot.content.as_deref().unwrap_or("");
-        let old_exists = snapshot.content.is_some();
 
         // R6-BUG-002 同 diff_with_current：只调用一次 try_exists，避免 TOCTOU 竞态
         let new_exists = tokio::fs::try_exists(&full_path).await.unwrap_or(false);
@@ -853,16 +842,19 @@ impl CheckpointManager {
             String::new()
         };
 
+        let (old_content, old_exists) =
+            self.resolve_baseline_content(checkpoint_id, file_path, &new_content).await;
+
         let (diff_type, patch) = if !old_exists && new_exists {
             (FileDiffType::Added, Some(generate_unified_diff(file_path, "", &new_content)))
         } else if old_exists && !new_exists {
-            (FileDiffType::Deleted, Some(generate_unified_diff(file_path, old_content, "")))
+            (FileDiffType::Deleted, Some(generate_unified_diff(file_path, &old_content, "")))
         } else if old_content == new_content {
             (FileDiffType::Unchanged, None)
         } else {
             (
                 FileDiffType::Modified,
-                Some(generate_unified_diff(file_path, old_content, &new_content)),
+                Some(generate_unified_diff(file_path, &old_content, &new_content)),
             )
         };
 
@@ -871,6 +863,78 @@ impl CheckpointManager {
             diff_type,
             patch,
         })
+    }
+
+    /// 解析某文件在基线检查点时刻的内容，用于 diff 与行数统计。
+    ///
+    /// 按可靠性降序尝试多种来源，最终总尝试 git HEAD 兜底——即使基线检查点
+    /// 已被清理（超限 GC）、或快照被后台并发"竞态捕获"为写后内容也能恢复：
+    /// 1. 检查点 per-file 快照内容（若与当前不同 → 确凿"写前"基线，采用，避免跨会话叠加 HEAD 统计）
+    /// 2. 检查点记录的 git 树哈希（`git cat-file blob <tree>:<path>`）
+    /// 3. git HEAD 基线（`git cat-file blob HEAD:<path>`）：若 HEAD 与当前不同，
+    ///    说明检查点快照可能是写后/缺省，用 HEAD 回填更早基准计算行数
+    /// 返回 `(old_content, old_exists)`；无法恢复时 `("", false)`。
+    async fn resolve_baseline_content(
+        &self,
+        checkpoint_id: &str,
+        file_path: &str,
+        new_content: &str,
+    ) -> (String, bool) {
+        // 收集"检查点来源"候选（快照内容 + git 树内容）
+        let mut checkpoint_candidates: Vec<String> = Vec::new();
+        match self.load_checkpoint(checkpoint_id).await {
+            Ok(cp) => {
+                if let Some(s) = cp.file_snapshots.iter().find(|s| s.path == file_path) {
+                    if let Some(c) = s.content.as_deref() {
+                        checkpoint_candidates.push(c.to_string());
+                    }
+                }
+                if let Some(hash) = cp.git_tree_hash.as_deref() {
+                    match Self::read_git_tree_file(&self.project_root, hash, file_path).await {
+                        Ok(Some(c)) => checkpoint_candidates.push(c),
+                        Ok(None) => {}
+                        Err(e) => {
+                            warn!("检查点 {} 读取 git 树文件 {} 失败: {}", checkpoint_id, file_path, e);
+                        }
+                    }
+                }
+            }
+            // 基线检查点已被清理 → 无法从其恢复，直接靠 HEAD 兜底
+            Err(_) => {
+                warn!(
+                    "基线检查点 {} 缺失（可能被超限清理），用 git HEAD 兜底恢复基线 {}",
+                    checkpoint_id, file_path
+                );
+            }
+        }
+
+        // git HEAD 兜底来源（无论检查点是否存在都尝试）
+        let head_content = Self::read_git_tree_file(&self.project_root, "HEAD", file_path)
+            .await
+            .ok()
+            .flatten();
+
+        // 1) 与当前不同的检查点候选 → 确凿写前基线
+        for c in &checkpoint_candidates {
+            if c != new_content {
+                return (c.clone(), true);
+            }
+        }
+        // 2) 检查点候选与当前相同（或缺失）但 HEAD 与当前不同 → 快照可能竞态捕获为写后，改用 HEAD
+        if let Some(h) = &head_content {
+            if h != new_content {
+                return (h.clone(), true);
+            }
+        }
+        // 3) 存在检查点候选（与当前相同 → 真未变化），返回之
+        if let Some(c) = checkpoint_candidates.into_iter().next() {
+            return (c, true);
+        }
+        // 4) 仅剩 HEAD（可能与当前相同或为 None）
+        match head_content {
+            Some(h) => (h, true),
+            None => (String::new(), false),
+        }
     }
 
     /// 将单个文件恢复到指定检查点中的状态（还原该文件的本次修改）
@@ -1074,6 +1138,42 @@ impl CheckpointManager {
             Ok(None)
         } else {
             Ok(Some(hash))
+        }
+    }
+
+    /// 从 git 树对象读取指定文件的基线内容（降级恢复用）
+    ///
+    /// 当基线检查点没有保存 per-file 快照（历史版本在 git 快照成功时跳过），
+    /// 用 `git cat-file blob <tree_hash>:<path>` 从树哈希读取该文件在基线时刻的内容。
+    /// 输出非 UTF-8（如二进制）时返回 None；文件在树中不存在也返回 None。
+    async fn read_git_tree_file(
+        project_root: &Path,
+        tree_hash: &str,
+        file_path: &str,
+    ) -> CoreResult<Option<String>> {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.args(["cat-file", "blob", &format!("{}:{}", tree_hash, file_path)])
+            .current_dir(project_root);
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| CoreError::Internal(format!("git cat-file 执行失败: {}", e)))?;
+
+        if !output.status.success() {
+            // 文件在树中不存在或命令失败
+            return Ok(None);
+        }
+        match String::from_utf8(output.stdout) {
+            Ok(s) => Ok(Some(s)),
+            Err(_) => {
+                // 非 UTF-8（二进制文件）不适合做文本 diff，视为不可恢复
+                warn!("git 树文件 {} 不是有效 UTF-8，跳过基线恢复", file_path);
+                Ok(None)
+            }
         }
     }
 
@@ -1858,6 +1958,27 @@ mod tests {
     use tempfile::TempDir;
 
     /// 创建测试用的检查点管理器
+    async fn is_git_available() -> bool {
+        tokio::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// 在指定目录运行 git 命令，返回值字符串
+    async fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+        let output = tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+            .expect("git 命令执行失败");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
     fn create_test_manager() -> (TempDir, TempDir, CheckpointManager) {
         let project_dir = TempDir::new().unwrap();
         let storage_dir = TempDir::new().unwrap();
@@ -1989,6 +2110,118 @@ mod tests {
             checkpoint.file_snapshots[0].content.is_some(),
             "快照内容不应为空"
         );
+    }
+
+    /// 回归测试：`read_git_tree_file` 能从 git 树哈希读取基线文件内容
+    ///
+    /// 用于 `diff_checkpoint_file_with_current` 的降级恢复——历史基线检查点缺失
+    /// per-file 快照时，从检查点记录的 git 树哈希读取基线内容，保证行数统计可用。
+    #[tokio::test]
+    async fn test_read_git_tree_file_falls_back_to_git_commit() {
+        // git 不可用时跳过
+        if !is_git_available().await {
+            eprintln!("git 不可用，跳过");
+            return;
+        }
+
+        let (project_dir, _storage_dir, _manager) = create_test_manager();
+        let root = project_dir.path();
+        let file_path = "sample.txt";
+
+        // 初始化 git 仓库并提交「基线」内容
+        run_git(root, &["init"]).await;
+        // 设置 user 以便 commit
+        let _ = run_git(root, &["config", "user.email", "test@example.com"]).await;
+        let _ = run_git(root, &["config", "user.name", "Test"]).await;
+        tokio::fs::write(root.join(file_path), "\nline0\nline1\nline2\n").await.unwrap();
+        run_git(root, &["add", file_path]).await;
+        run_git(root, &["commit", "-m", "baseline"]).await;
+
+        // 从 HEAD 得到树哈希，作为基线检查点记录的 git_tree_hash
+        let tree_hash = run_git(root, &["rev-parse", "HEAD:"])
+            .await
+            .trim()
+            .to_string();
+        assert!(!tree_hash.is_empty());
+
+        // 修改磁盘内容（模拟"当前"状态）
+        tokio::fs::write(
+            root.join(file_path),
+            "\nline0\nline1\nline2\nline3\nline4\n",
+        )
+        .await
+        .unwrap();
+
+        // read_git_tree_file 应返回基线（HEAD 时）的 4 行内容
+        let old = CheckpointManager::read_git_tree_file(root, &tree_hash, file_path)
+            .await
+            .unwrap();
+        let old = old.expect("应从 git 树读到基线内容");
+        assert_eq!(old.lines().count(), 4, "基线应为 4 行（含首空行）");
+        assert!(!old.contains("line3"), "基线不应包含后续新行");
+    }
+
+    /// 回归测试：后台快照被"竞态捕获为写后内容"时，
+    /// `diff_checkpoint_file_with_current` 用 git HEAD 兜底，仍能算出正确行数。
+    ///
+    /// 背景：write 工具执行前自动检查点走 `tokio::spawn` 后台快照，可能比写工具
+    /// 更晚抓到文件内容 → 快照 = 当前（写后）内容 → old==new 判定为"未变化"，
+    /// 行数统计为 0。此测试模拟该情形，验证 HEAD 兜底恢复"写前"基线。
+    #[tokio::test]
+    async fn test_diff_race_snapshot_falls_back_to_git_head() {
+        if !is_git_available().await {
+            eprintln!("git 不可用，跳过");
+            return;
+        }
+
+        let (project_dir, _storage_dir, manager) = create_test_manager();
+        let root = project_dir.path();
+        let file_path = "sample.txt";
+
+        // 基线：HEAD 提交 2 行
+        run_git(root, &["init"]).await;
+        let _ = run_git(root, &["config", "user.email", "test@example.com"]).await;
+        let _ = run_git(root, &["config", "user.name", "Test"]).await;
+        tokio::fs::write(root.join(file_path), "line1\nline2\n").await.unwrap();
+        run_git(root, &["add", file_path]).await;
+        run_git(root, &["commit", "-m", "baseline"]).await;
+
+        // 模拟竞态：磁盘已是写后内容（3 行），随后 create_checkpoint 捕获到的就是
+        // 这 3 行（等同"后台快照晚于写工具抓到写后内容"）；而 HEAD 仍是 2 行基线。
+        tokio::fs::write(root.join(file_path), "line1\nline2\nline3\n").await.unwrap();
+        let cp_id = manager
+            .create_checkpoint(
+                crate::checkpoint::CheckpointTrigger::Manual,
+                "race".into(),
+                vec![file_path.to_string()],
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let diff = manager
+            .diff_checkpoint_file_with_current(&cp_id, file_path)
+            .await
+            .unwrap();
+        // 快照(=3 行) == 当前(3 行)，但 HEAD(2 行) != 当前 → 应回填 HEAD 得出"增 1 行"
+        assert_eq!(diff.diff_type, crate::checkpoint::FileDiffType::Modified);
+        let patch = diff.patch.clone().unwrap_or_default();
+        assert!(
+            patch.contains("line3"),
+            "应基于 HEAD 基线生成含新增 line3 的 diff，实际: {}",
+            patch
+        );
+        // 统计增行应为 1（line3），删行为 0
+        let added = patch
+            .lines()
+            .filter(|l| l.starts_with('+') && !l.starts_with("+++ "))
+            .count();
+        let removed = patch
+            .lines()
+            .filter(|l| l.starts_with('-') && !l.starts_with("--- "))
+            .count();
+        assert_eq!(added, 1, "新增行数应为 1");
+        assert_eq!(removed, 0, "删除行数应为 0");
     }
 
     /// 会话变更：新增文件标记 was_new，且记录持久化后新实例能恢复

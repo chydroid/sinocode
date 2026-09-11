@@ -51,6 +51,7 @@ export interface UpdatePending {
 // =============================================================================
 
 const PREF_KEY = "cncoder.update.autoEnabled";
+const READY_KEY = "cncoder.update.readyDownload";
 
 /** 默认允许自动更新 */
 export function isAutoUpdateEnabled(): boolean {
@@ -61,6 +62,34 @@ export function isAutoUpdateEnabled(): boolean {
 
 export function setAutoUpdateEnabled(enabled: boolean): void {
   localStorage.setItem(PREF_KEY, String(enabled));
+}
+
+/** 已下载就绪的安装包信息（持久化，供页面切换/重启后恢复"立即安装"） */
+export interface ReadyDownloadInfo {
+  version: string;
+  exePath: string;
+  exeSize: number;
+}
+
+/** 保存已下载就绪的安装包信息 */
+export function saveReadyDownload(info: ReadyDownloadInfo): void {
+  localStorage.setItem(READY_KEY, JSON.stringify(info));
+}
+
+/** 读取已下载就绪的安装包信息；无则返回 null */
+export function getReadyDownload(): ReadyDownloadInfo | null {
+  try {
+    const raw = localStorage.getItem(READY_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as ReadyDownloadInfo;
+  } catch {
+    return null;
+  }
+}
+
+/** 清除已下载就绪信息（安装发起/清除已就绪标记时） */
+export function clearReadyDownload(): void {
+  localStorage.removeItem(READY_KEY);
 }
 
 // =============================================================================
@@ -127,11 +156,20 @@ export async function checkUpdate(
     const result = await invoke<UpdateCheckResult>("update_check", {
       currentVersion,
     });
+
+    // 若该版本安装包已在本地就绪（持久化），则保持 ready，避免页面切换后
+    // 再次"检查更新"把状态重置回 idle、让用户误以为要重新下载。
+    const ready = getReadyDownload();
+    const alreadyReady =
+      ready && ready.version === result.latest_version;
+
     setState({
       ..._downloadState,
-      phase: "idle",
+      phase: alreadyReady ? "ready" : "idle",
       latestVersion: result.latest_version,
       currentVersion: result.current_version,
+      exePath: alreadyReady ? ready!.exePath : "",
+      exeSize: alreadyReady ? ready!.exeSize : 0,
     });
     return result;
   } catch (e: any) {
@@ -176,6 +214,13 @@ export async function downloadUpdate(
       phase: "ready",
       percent: 100,
       exePath: filePath,
+      exeSize: expectedSize,
+    });
+    // 持久化"已下载就绪"信息，供页面切换后恢复"立即安装"、避免重新下载
+    saveReadyDownload({
+      version: latestVersion,
+      exePath: filePath,
+      exeSize: expectedSize,
     });
   } catch (e: any) {
     setState({ phase: "error", error: String(e) });
@@ -194,6 +239,7 @@ export async function installUpdate(
   exeSize: number,
 ): Promise<void> {
   setState({ phase: "idle" });
+  clearReadyDownload(); // 安装已发起，清除就绪标记
   await invoke("update_install", { version, exePath, exeSize });
 }
 

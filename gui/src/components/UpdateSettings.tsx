@@ -21,6 +21,7 @@ import {
   getCurrentVersion,
   subscribeUpdate,
   getDownloadState,
+  getReadyDownload,
   type UpdateCheckResult,
 } from "../services/update";
 
@@ -28,9 +29,34 @@ interface UpdateSettingsProps {
   onClose?: () => void;
 }
 
+/** 根据已下载就绪信息构造一个"可安装"状态，供页面切换后恢复 UI */
+function buildReadyCheckResult(
+  ready: NonNullable<ReturnType<typeof getReadyDownload>>,
+  currentVersion: string,
+): UpdateCheckResult {
+  return {
+    current_version: currentVersion,
+    latest_version: ready.version,
+    update_available: true,
+    release_url: "",
+    body: "",
+    exe_url: "",
+    cli_zip_url: "",
+    exe_size: ready.exeSize,
+    cli_zip_size: 0,
+  };
+}
+
 export function UpdateSettings({ onClose: _onClose }: UpdateSettingsProps) {
   const [autoEnabled, setAutoEnabled] = useState(isAutoUpdateEnabled());
-  const [checkResult, setCheckResult] = useState<UpdateCheckResult | null>(null);
+  // 初始化 from: 全局内存态 + 持久化就绪信息（页面切换后 checkResult 不丢）
+  const [checkResult, setCheckResult] = useState<UpdateCheckResult | null>(() => {
+    const ready = getReadyDownload();
+    if (ready && getDownloadState().phase === "ready") {
+      return buildReadyCheckResult(ready, getCurrentVersion());
+    }
+    return null;
+  });
   const [state, setState] = useState(getDownloadState());
 
   // 订阅全局下载状态
