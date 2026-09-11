@@ -75,10 +75,18 @@ fn create_executor(
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
 
-    if !custom_tools.is_empty() {
-        if let Err(e) = registry.register_custom_tools(custom_tools) {
+    // 注册配置文件中的自定义工具 + 运行时宿主扩展工具（差距 F）
+    let mut all_tools = custom_tools.to_vec();
+    let extension_tools = plugin_runtime.blocking_read().extension_tools();
+    let ext_count = extension_tools.len();
+    all_tools.extend(extension_tools);
+    if !all_tools.is_empty() {
+        if let Err(e) = registry.register_custom_tools(&all_tools) {
             tracing::warn!("注册自定义工具失败: {}", e);
         }
+    }
+    if ext_count > 0 {
+        tracing::info!("已注册 {} 个宿主扩展自定义工具", ext_count);
     }
 
     let context = ToolContext {

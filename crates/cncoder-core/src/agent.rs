@@ -60,6 +60,7 @@ use cncoder_tools::partition::infer_dependencies;
 use cncoder_tools::types::{PermissionPolicy, RiskLevel, ToolExecutionResult};
 use cncoder_tools::error::ToolError;
 use cncoder_plugins::hooks::{HookContext, HookEvent, HookManager};
+use cncoder_plugins::{load_extensions_from_dir, render_dynamic_resources, DynamicResource};
 use cncoder_sandbox::guard::SandboxGuard;
 use cncoder_sandbox::permission::{OperationRequest, OperationType, RiskLevel as SandboxRiskLevel};
 use futures::StreamExt;
@@ -5524,6 +5525,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
         }
 
+        // 注入宿主扩展贡献的动态上下文资源（差距 F：dynamic resources 落地）
+        // 扫描 .cncoder/extensions / .claude/extensions 的 extension.json，渲染其
+        // Text/File/Glob 资源并作为系统提示块注入，实现"加扩展即注入上下文"。
+        if let Some(dynamic) = Self::render_extension_dynamic_resources(&root) {
+            match self.context.builder_mut().add_system_prompt(dynamic.clone()) {
+                Ok(()) => info!("已注入扩展动态上下文资源: {} 字符", dynamic.len()),
+                Err(e) => warn!("扩展动态上下文资源注入失败（超出预算）: {}", e),
+            }
+        }
+
         self.project_root = root;
 
         // D1: 自动生成仓库符号地图（repo map）并注入系统提示词。
@@ -5534,6 +5545,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.generate_and_inject_repo_map();
         // 索引就绪后启动运行时自动监听 + 增量同步（代码一改索引即更新）
         self.start_codegraph_auto_sync();
+    }
+
+    /// 渲染宿主扩展贡献的动态上下文资源为可注入系统提示的文本块
+    ///
+    /// 扫描 `<root>/.cncoder/extensions/*/extension.json` 与 `.claude` 兼容目录，
+    /// 汇总各扩展的 `resources`（Text/File/Glob），经 `render_dynamic_resources`
+    /// 渲染成 `[扩展动态资源] ... [/扩展动态资源]` 文本。无任何扩展或全部为空则
+    /// 返回 None（调用方跳过注入）。
+    fn render_extension_dynamic_resources(root: &std::path::Path) -> Option<String> {
+        let extensions = load_extensions_from_dir(root);
+        if extensions.is_empty() {
+            return None;
+        }
+        let resources: Vec<DynamicResource> = extensions
+            .into_iter()
+            .flat_map(|e| e.resources.into_iter())
+            .collect();
+        let rendered = render_dynamic_resources(&resources);
+        if rendered.is_empty() {
+            None
+        } else {
+            Some(rendered)
+        }
     }
 
     /// 确保 CodeGraph 索引在会话开始时已就绪（自动初始化 + 同步）。
@@ -18772,6 +18806,44 @@ mod tests {
     use cncoder_tools::executor::ToolExecutor;
     use cncoder_tools::registry::ToolRegistry;
     use cncoder_tools::types::ToolContext;
+
+    /// 回归测试：render_extension_dynamic_resources 应发现扩展的 Text/File 资源
+    /// 并渲染出可注入系统提示的文本块；无扩展时返回 None。
+    #[test]
+    fn test_render_extension_dynamic_resources() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        // 无扩展 → None
+        assert_eq!(AgentLoop::render_extension_dynamic_resources(root), None);
+
+        // 构造一个声明 Text + File 资源的扩展
+        let ext_dir = root
+            .join(".cncoder")
+            .join("extensions")
+            .join("demo-ext");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("note.txt"), "note-body").unwrap();
+        let manifest = serde_json::json!({
+            "id": "demo-ext",
+            "tools": [],
+            "resources": [
+                { "id": "intro", "kind": "text", "source": "这是介绍" },
+                { "id": "note", "kind": "file", "source": "note.txt" }
+            ]
+        });
+        std::fs::write(
+            ext_dir.join("extension.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let rendered = AgentLoop::render_extension_dynamic_resources(root).unwrap();
+        assert!(rendered.contains("[扩展动态资源]"));
+        assert!(rendered.contains("这是介绍"));
+        assert!(rendered.contains("note-body"));
+        assert!(rendered.contains("[/扩展动态资源]"));
+    }
 
     /// 回归测试：tool_calls_signature 必须区分不同工具调用、识别相同调用
     #[test]

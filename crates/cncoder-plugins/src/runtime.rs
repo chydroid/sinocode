@@ -11,10 +11,13 @@
 use crate::commands::SlashCommand;
 use crate::compat::{ClaudeCodePlugin, PluginCompatLayer, RuleFile};
 use crate::error::{PluginError, PluginResult};
+use crate::extensions::{
+    load_extensions_from_dir, render_dynamic_resources, DynamicResource, HostExtension,
+};
 use crate::hooks::{HookContext, HookEvent, HookManager, HookResult};
 use crate::skills::{Skill, SkillContent, SkillMetadata};
 use crate::subagents::SubagentConfig;
-use cncoder_tools::types::{SkillLoader, SkillLoadedContent, SkillMetadataInfo};
+use cncoder_tools::types::{CustomToolConfig, SkillLoader, SkillLoadedContent, SkillMetadataInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -34,6 +37,8 @@ pub struct PluginRuntime {
     hook_manager: Arc<RwLock<HookManager>>,
     /// Hook 执行结果缓存
     hook_results: Arc<RwLock<HashMap<String, HookResult>>>,
+    /// 运行时宿主扩展（差距 F：registerTool + 动态上下文资源）
+    extensions: Vec<HostExtension>,
 }
 
 /// Hook 执行结果（兼容旧接口）
@@ -126,12 +131,17 @@ impl PluginRuntime {
             }
         }
 
+        let extensions = load_extensions_from_dir(&project_root);
+
         info!(
-            "插件运行时初始化完成: {} 个 Skills, {} 个 Hooks, {} 个命令, {} 个 Subagents",
+            "插件运行时初始化完成: {} 个 Skills, {} 个 Hooks, {} 个命令, {} 个 Subagents, {} 个扩展({} 工具/{} 资源)",
             plugin.skills.len(),
             hook_manager.list_hooks().len(),
             plugin.commands.len(),
             plugin.subagents.len(),
+            extensions.len(),
+            extensions.iter().map(|e| e.tools.len()).sum::<usize>(),
+            extensions.iter().map(|e| e.resources.len()).sum::<usize>(),
         );
 
         Ok(Self {
@@ -139,6 +149,7 @@ impl PluginRuntime {
             project_root,
             hook_manager: Arc::new(RwLock::new(hook_manager)),
             hook_results: Arc::new(RwLock::new(HashMap::new())),
+            extensions,
         })
     }
 
@@ -149,6 +160,7 @@ impl PluginRuntime {
             project_root,
             hook_manager: Arc::new(RwLock::new(HookManager::new())),
             hook_results: Arc::new(RwLock::new(HashMap::new())),
+            extensions: Vec::new(),
         }
     }
 
@@ -176,6 +188,9 @@ impl PluginRuntime {
         }
 
         *self.hook_manager.write().await = hook_manager;
+
+        // 重新扫描宿主扩展（工具/资源的增删随热重载生效）
+        self.extensions = load_extensions_from_dir(&self.project_root);
 
         info!("插件运行时重新加载完成");
         Ok(())
@@ -925,6 +940,50 @@ impl PluginRuntime {
             .map(|s| (s.name.as_str(), s.description.as_str()))
             .collect()
     }
+
+    // =========================================================================
+    // 宿主扩展（差距 F：registerTool + 动态上下文资源）
+    // =========================================================================
+
+    /// 注册一个宿主扩展（工具 + 动态资源）
+    ///
+    /// 调用方可程序化地把"自定义工具 + 动态上下文资源"注入运行时；
+    /// 工具经 `extension_tools()` 交执行器注册，资源经 `render_dynamic_resources()`
+    /// 注入系统提示。同名扩展 id 会替换旧实例（热更）。
+    pub fn register_extension(&mut self, extension: HostExtension) {
+        self.extensions.retain(|e| e.id != extension.id);
+        self.extensions.push(extension);
+        info!("已注册宿主扩展 '{}'", self.extensions.last().unwrap().id);
+    }
+
+    /// 全部已加载宿主扩展
+    pub fn extensions(&self) -> &[HostExtension] {
+        &self.extensions
+    }
+
+    /// 展开所有扩展声明的自定义工具（供执行器 `register_custom_tools` 注册）
+    pub fn extension_tools(&self) -> Vec<CustomToolConfig> {
+        self.extensions
+            .iter()
+            .flat_map(|e| e.tools.iter().cloned())
+            .collect()
+    }
+
+    /// 全部扩展贡献的动态上下文资源
+    pub fn dynamic_resources(&self) -> Vec<DynamicResource> {
+        self.extensions
+            .iter()
+            .flat_map(|e| e.resources.iter().cloned())
+            .collect()
+    }
+
+    /// 渲染所有扩展的动态上下文资源为可注入系统提示的文本块
+    ///
+    /// 无资源时返回空串。
+    pub fn render_dynamic_resources(&self) -> String {
+        let resources = self.dynamic_resources();
+        render_dynamic_resources(&resources)
+    }
 }
 
 // =============================================================================
@@ -1178,6 +1237,7 @@ mod tests {
             project_root: PathBuf::from("/tmp/test-project"),
             hook_manager: Arc::new(RwLock::new(hook_manager)),
             hook_results: Arc::new(RwLock::new(HashMap::new())),
+            extensions: Vec::new(),
         }
     }
 

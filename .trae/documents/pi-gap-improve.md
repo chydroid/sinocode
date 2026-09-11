@@ -82,6 +82,41 @@
 
 ---
 
+## Part Ⅲ · 第四轮研究：harness 之外的新差距（1.0.262 待评估）
+
+> 本轮把研究范围从 `harness` 核心扩展到 Pi 的 **modes/权限、扩展宿主、compaction 语义、模型认证/流式/协议** 四块（第四轮），并用 Grep 反向核实 CnCoder。结论：**权限分级、审批队列、Hook 门控、压缩管线、子代理编排（单/并行+共享黑板）均与 Pi 持平**，故不计为差距；真正验证过的**新增差距集中在两块**：认证抽象 与 运行时宿主扩展 API。
+
+### 差距 E：模型接入的"认证层"缺失（OAuth 登录/刷新/多账号）【已验证缺失】
+
+**Pi 的做法**（`packages/ai/src/auth/oauth/`）：
+- `device-code.ts`：按 RFC 8628 实现**设备码 OAuth**——发起设备码、长轮询、处理 `slow_down`、按服务端 interval、超时与 abort。
+- `load.ts`：按 provider 动态注册 OAuth flow，覆盖 Anthropic / OpenAI Codex / GitHub Copilot / OpenRouter / Kimi / XAI / Radius 等。
+- 提供 `access_token + refresh_token` 持久化 + **自动刷新**，多账号可切换；是"登录型"厂商（订阅/BYOK 网页授权）的唯一入口。
+
+**CnCoder 现状（已验证缺失）**：`ProviderConfig`（`crates/cncoder-models/src/provider.rs`）只有 `base_url/api_key/secret_key` 字符串；全仓 Grep `oauth|device.?code|authorize|verification_uri` 无任何登录流实现。唯一例外是文心一言单厂商硬编码的 `oauth/2.0/token` 换 access_token（provider.rs:3618）。**没有任何面向用户 OAuth 的设备码/浏览器授权/刷新/多账号体验**。当对接 Kimi/文心/以及未来登录型厂商时是硬缺口（API-key 靠用户去厂商控制台自取，门槛高）。
+
+**提升方案**：给模型层加统一"认证接口"抽象——`enum AuthKind { ApiKey, Bearer, OauthDevice }`；新增 `auth/mod.rs` 实现设备码流（复用 `tauri` 打开浏览器 + RFC 8628 轮询）+ `refresh_token` 自动刷新与 `~/.cncoder/auth/*.json` 持久化；GUI 设置页加"登录"入口与账号列表。价值：高（架构性，一次到位覆盖所有登录型厂商）；难度：中高；涉及 `crates/cncoder-models/src/provider.rs`、`provider.rs`、新增 `crates/cncoder-models/src/auth.rs`、`gui` 设置页。
+
+### 差距 F：运行时"宿主扩展 API"缺失（注册工具/命令/动态上下文资源）【✅ 1.0.263 已落地】
+
+**Pi 的做法**（`packages/coding-agent/src/core/extensions/loader.ts` + `index.ts`）：
+- 扩展通过**宿主 API** 程序化交互：`api.on(event)` 订阅事件、`api.registerTool(tool)` 注册新工具、`api.registerCommand(cmd)` 注册新命令（loader.ts:278-308、672-723 发现规则）。
+- `examples/extensions/dynamic-resources/`：扩展能在运行期贡献**动态提示词/上下文资源**。
+
+**CnCoder 现状（已验证缺失）**：`PluginRuntime`（`crates/cncoder-plugins/src/runtime.rs`）是**配置/文件驱动**——导入 Claude Code 的 skills/slash commands/rules/hooks、扫描 `SKILL.md` 匹配加载，能力来自"预置文件"，**没有"第三方扩展在运行期编程式注册新工具/命令/订阅事件/贡献上下文"的宿主 API**。真要新增一个工具，开发者得改 Rust 源码注册，不能像 Pi 那样由扩展热插拔。
+
+**提升方案**：在 `PluginRuntime` 之上加一层"扩展宿主" trait——`register_tool(Box<dyn ToolDef>)`、`register_command(SlashCommand)`、`subscribe(HookEvent)`，把扩展声明的工具/命令并入工具注册表；动态资源通过现有 hook 观察者口子注入 prompt。价值：中（生态开放性）；难度：中高；涉及 `crates/cncoder-plugins/src/runtime.rs`、`crates/cncoder-tools/src/registry.rs`、`agent.rs` 工具装载。
+
+> **落地（1.0.263）**：声明式宿主扩展，`<root>/.cncoder/extensions/*/extension.json` 声明 `tools`（复用 `CustomToolConfig`）+ `resources`（Text/File/Glob）。`PluginRuntime` 加 `register_extension/extension_tools/dynamic_resources/render_dynamic_resources`；`cncoder-cli/cli-provider_factory/server/gui` 四个执行器把 `extension_tools()` 并入 `register_custom_tools`；`agent.rs` 会话初始化时渲染扩展动态资源并经 `add_system_prompt` 注入。覆盖面：工具注册 + 动态上下文（命令注册与符号级 `register_tool` 回调器尚未做，命令后续若需走 `SlashCommand` 目录即可）。
+
+### 观察项（非重点，供后续评估，不拟优先实施）
+
+- **preflight 预检回调**：Pi `AgentSession` 暴露 `preflightResult` 供外部模式观察"prompt 是否被接受/拒绝"；CnCoder 已有权限/审批链路与 Hook 门控，强相关但缺"协议化的预检观察接口"。低价值。
+- **结构化 SSE 流事件**：Pi `pi-messages.ts` 提供 `text_delta/thinking_delta/toolcall_delta/done/error` 结构化事件；CnCoder 流以回合/增量字发（`chatTransformers` 清洗），未按 thinking/toolcall 增量细化。体验相关，非架构短板。低价值。
+- **子代理"链式编排"**：Pi subagent 扩展支持 single/parallel/chain；CnCoder 已有单/并行 + `SharedBlackboard`，链式可由模型顺序调用子代理实现，属持平，不计差距。
+
+---
+
 ## 实施顺序与范围
 
 | 项 | 内容 | 风险 | 涉及 |

@@ -4,6 +4,31 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.263] - 2026-09-11
+
+### 新增：运行时宿主扩展（差距 F）—— registerTool + 动态上下文资源
+
+对标 Pi 的"活体宿主 API"，让扩展能运行期程序化注册新工具并注入动态上下文，无需改 Rust 源码即可热插拔新能力。
+
+`crates/cncoder-plugins`：
+
+- **新增 `extensions.rs`**：`HostExtension`（一次扩展 = 自定义工具 + 动态上下文资源）、`DynamicResource`（Text / File / Glob 三类来源）、`ExtensionManifest`（`extension.json` 容器）；`load_extensions_from_dir` 扫描 `<root>/.cncoder/extensions/*/extension.json`（含 `.claude` 兼容目录），并把 File/Glob 相对路径绝对化到扩展目录。
+- **轻量 glob 展开 `expand_glob`**：纯 std 实现，支持 `**`（递归）、`*`（通配）、`?`（单字符），覆盖 `**/*.ext` / `dir/*.md` 常见场景，不引第三方 crate。
+- **渲染 `render_dynamic_resources`**：把资源的流 / 文件 / glob 内容渲染为 `[扩展动态资源] <resource id=...> ... [/扩展动态资源]` 可注入系统提示的文本块。
+- **PluginRuntime 宿主 API**：新增 `register_extension` / `extensions` / `extension_tools` / `dynamic_resources` / `render_dynamic_resources`，`new` 与 `reload` 均扫描扩展目录，实现扩展增删随热重载生效。
+
+执行器接入（扩展声明的工具经既有 `register_custom_tools` 流入模型可用工具列表）：
+
+- `cncoder-cli/src/main.rs`、`provider_factory.rs`：`create_executor` 把 `extension_tools()` 并入自定义工具注册。
+- `cncoder-server/src/main.rs`：服务端执行器启动时注册宿主扩展工具。
+- `gui/src-tauri/src/lib.rs`：GUI 执行器构建时注册宿主扩展工具。
+
+动态上下文注入（单处薄接入）：
+
+- `cncoder-core/src/agent.rs`：会话初始化注入项目指令处，同步渲染宿主扩展动态资源并经 `add_system_prompt` 注入系统提示，实现"加一个 `extension.json` 即注入新上下文 + 提供新工具"。
+
+回归测试：`extensions.rs` 6 项（渲染/文件/glob/清单往返/目录发现）+ `agent.rs` 1 项（扩展动态资源渲染与注入）。
+
 ## [CLI/GUI 1.0.262] - 2026-09-11
 
 ### 新增：模型接入认证层（差距 E · 阶段1）——通用 OAuth token 模型 + 跨进程持久化

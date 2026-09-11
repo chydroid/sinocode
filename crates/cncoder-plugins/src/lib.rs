@@ -10,6 +10,7 @@ pub mod commands;
 pub mod compat;
 pub mod config_import;
 pub mod error;
+pub mod extensions;
 pub mod hooks;
 pub mod import_config;
 pub mod marketplace;
@@ -20,6 +21,10 @@ pub mod subagents;
 pub use commands::{CustomCommand, SlashCommand, load_all_custom_commands, load_commands_from_dir};
 pub use compat::{ClaudeCodePlugin, ClaudeCodeSettings, PluginCompatLayer, RuleFile};
 pub use error::{PluginError, PluginResult};
+pub use extensions::{
+    load_extensions_from_dir, render_dynamic_resources, DynamicResource, DynamicResourceKind,
+    ExtensionManifest, HostExtension,
+};
 pub use hooks::{
     AgentHookConfig, Hook, HookContext, HookEvent, HookLlmProvider, HookManager, HookResult,
     HookType,

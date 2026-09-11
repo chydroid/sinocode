@@ -155,6 +155,17 @@ async fn main() -> anyhow::Result<()> {
 
     // ── 初始化工具执行器（注入 skill_loader 使 load_skill 工具和 skill:// URI 可用） ──
     let registry = Arc::new(ToolRegistry::default());
+
+    // 注册运行时宿主扩展声明的自定义工具（差距 F：registerTool 落地）
+    let extension_tools = plugin_runtime.read().await.extension_tools();
+    if !extension_tools.is_empty() {
+        if let Err(e) = registry.register_custom_tools(&extension_tools) {
+            tracing::warn!("注册宿主扩展自定义工具失败: {}", e);
+        } else {
+            tracing::info!("已注册 {} 个宿主扩展自定义工具", extension_tools.len());
+        }
+    }
+
     let tool_context = ToolContext {
         working_dir: project_root.clone(),
         plan_mode: Arc::new(std::sync::RwLock::new(config.agent.plan_mode)),
