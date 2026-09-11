@@ -845,24 +845,79 @@ impl CheckpointManager {
         let (old_content, old_exists) =
             self.resolve_baseline_content(checkpoint_id, file_path, &new_content).await;
 
-        let (diff_type, patch) = if !old_exists && new_exists {
-            (FileDiffType::Added, Some(generate_unified_diff(file_path, "", &new_content)))
-        } else if old_exists && !new_exists {
-            (FileDiffType::Deleted, Some(generate_unified_diff(file_path, &old_content, "")))
-        } else if old_content == new_content {
-            (FileDiffType::Unchanged, None)
-        } else {
-            (
-                FileDiffType::Modified,
-                Some(generate_unified_diff(file_path, &old_content, &new_content)),
-            )
-        };
+        let (diff_type, patch) = Self::build_file_diff(file_path, &old_content, old_exists, &new_content);
 
         Ok(FileDiff {
             path: file_path.to_string(),
             diff_type,
             patch,
         })
+    }
+
+    /// 依据"旧(基线)内容 + 新(当前)内容"生成文件 diff 与类型。
+    /// `old_exists=false` 表示基线中文件不存在（→ 新增）；`new_content` 非空即当前存在。
+    fn build_file_diff(
+        file_path: &str,
+        old_content: &str,
+        old_exists: bool,
+        new_content: &str,
+    ) -> (FileDiffType, Option<String>) {
+        let new_exists = !new_content.is_empty();
+        if !old_exists && new_exists {
+            (
+                FileDiffType::Added,
+                Some(generate_unified_diff(file_path, "", new_content)),
+            )
+        } else if old_exists && !new_exists {
+            (
+                FileDiffType::Deleted,
+                Some(generate_unified_diff(file_path, old_content, "")),
+            )
+        } else if old_content == new_content {
+            (FileDiffType::Unchanged, None)
+        } else {
+            (
+                FileDiffType::Modified,
+                Some(generate_unified_diff(file_path, old_content, new_content)),
+            )
+        }
+    }
+
+    /// 使用"会话写前基线"对当前磁盘内容生成 diff。
+    ///
+    /// 由主代理线程在 `record_session_change`（写操作执行前）同步捕获的基线，
+    /// 不依赖 git、也不受后台快照"竞态捕获为写后内容"影响，因此**非版本管理、
+    /// 非 git 工作区也能稳定统计文件变动行数**。基线缺失时返回 None，交由调用方
+    /// 回退到检查点/git 逻辑。
+    pub async fn diff_with_session_baseline(
+        &self,
+        file_path: &str,
+        existed: bool,
+        old_content: Option<String>,
+    ) -> CoreResult<Option<FileDiff>> {
+        let full_path = Self::validate_path_within_root(file_path, &self.project_root)?;
+        let new_exists = tokio::fs::try_exists(&full_path).await.unwrap_or(false);
+        let old = old_content.unwrap_or_default();
+
+        if !existed && !new_exists {
+            // 写前与当前都不存在：无有意义的 diff
+            return Ok(None);
+        }
+
+        let new_content = if new_exists {
+            tokio::fs::read_to_string(&full_path).await.map_err(|e| {
+                CoreError::Internal(format!("读取文件 {} 失败: {}", full_path.display(), e))
+            })?
+        } else {
+            String::new()
+        };
+
+        let (diff_type, patch) = Self::build_file_diff(file_path, &old, existed, &new_content);
+        Ok(Some(FileDiff {
+            path: file_path.to_string(),
+            diff_type,
+            patch,
+        }))
     }
 
     /// 解析某文件在基线检查点时刻的内容，用于 diff 与行数统计。
@@ -1596,8 +1651,26 @@ pub struct CheckpointCallbackWrapper {
     /// 当前会话内被修改文件 → 变更记录（含基线检查点 ID 与是否新增）
     /// 用 std Mutex 保护，仅在同步块内持锁，不跨 await。
     session_changes: std::sync::Mutex<std::collections::HashMap<String, SessionFileChange>>,
+    /// 当前会话内每个被修改文件的"写前基线"（在主代理线程、写操作执行前同步捕获）。
+    /// 不依赖 git、不受后台快照竞态影响，保证非版本管理工作区也能稳定统计行数。
+    session_baselines: std::sync::Mutex<std::collections::HashMap<String, SessionBaseline>>,
     /// 轮次检查点注册表：按用户消息发送顺序记录每个轮次的回退目标检查点
     round_checkpoints: std::sync::Mutex<Vec<RoundCheckpointInfo>>,
+}
+
+/// 会话级"写前基线"。
+///
+/// 在 `record_session_change`（写操作真正执行前）由主代理线程同步读取文件内容生成，
+/// 因此无论是否 git 版本管理、也无论后台快照是否竞态，都是可靠的"修改前"参照，
+/// 用于任务总结中该文件增删行数的精确统计。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionBaseline {
+    /// 文件路径（项目根相对，正斜杠）
+    pub file_path: String,
+    /// 写前磁盘上是否存在该文件
+    pub existed: bool,
+    /// 写前完整内容（existed=true 时可能有值；读取失败/过大则为 None）
+    pub content: Option<String>,
 }
 
 /// 轮次回退检查点信息（供前端"回退到本轮聊天之前的状态"）
@@ -1653,6 +1726,7 @@ impl CheckpointCallbackWrapper {
         Self {
             inner: Arc::new(manager),
             session_changes: std::sync::Mutex::new(map),
+            session_baselines: std::sync::Mutex::new(std::collections::HashMap::new()),
             round_checkpoints: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -1709,11 +1783,15 @@ impl CheckpointCallbackWrapper {
         // was_new 判定以规范化后的相对路径为准（磁盘不存在 = 新增）
         let is_new = !self.inner.project_root().join(&normalized).exists();
         let now = Utc::now().timestamp_millis() as u64;
+        let mut first_record = false;
         {
             let mut map = self
                 .session_changes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if !map.contains_key(&normalized) {
+                first_record = true;
+            }
             map.entry(normalized.clone())
                 .and_modify(|c| c.last_modified = now)
                 .or_insert_with(|| SessionFileChange {
@@ -1723,7 +1801,58 @@ impl CheckpointCallbackWrapper {
                     last_modified: now,
                 });
         }
+        // 首次记录该文件时：在主代理线程、写操作真正执行前，**同步**捕获"写前内容"
+        // 作为会话基线。这既不依赖 git、也不受后台快照"竞态捕获为写后内容"影响，
+        // 保证非版本管理/非 git 工作区也能稳定显示文件变动行数。
+        if first_record {
+            self.capture_session_baseline(&normalized, !is_new);
+        }
         self.persist_session_changes();
+    }
+
+    /// 同步捕获某文件的会话级"写前基线"（写操作执行前调用）。
+    /// 已在缓存中则跳过（保留最早的一次基线）。读失败/内容过大时 content=None，仍保留 existed 标记。
+    fn capture_session_baseline(&self, normalized: &str, existed: bool) {
+        let mut bl = self
+            .session_baselines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if bl.contains_key(normalized) {
+            return;
+        }
+        let content = if existed {
+            // 限制单文件捕获大小，避免超大文件（如 node_modules 产物）阻塞主线程太久
+            const MAX_CAPTURE_BYTES: u64 = 4 * 1024 * 1024; // 4MiB
+            match std::fs::metadata(self.inner.project_root().join(normalized)) {
+                Ok(m) if m.len() <= MAX_CAPTURE_BYTES => {
+                    std::fs::read_to_string(self.inner.project_root().join(normalized)).ok()
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        bl.insert(
+            normalized.to_string(),
+            SessionBaseline {
+                file_path: normalized.to_string(),
+                existed,
+                content,
+            },
+        );
+    }
+
+    /// 获取某文件在本次会话中的"写前基线"（无则 None）。
+    ///
+    /// 用于任务总结的增删行数统计：优先使用该基线对当前磁盘内容做精确 diff，
+    /// 完全不依赖 git/检查点，非版本管理工作区同样可靠。
+    pub fn session_baseline(&self, file_path: &str) -> Option<SessionBaseline> {
+        let normalized = normalize_to_project_relative(file_path, self.inner.project_root());
+        self.session_baselines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&normalized)
+            .cloned()
     }
 
     /// 获取本次会话中被修改的文件及基线检查点 ID 列表
@@ -2222,6 +2351,53 @@ mod tests {
             .count();
         assert_eq!(added, 1, "新增行数应为 1");
         assert_eq!(removed, 0, "删除行数应为 0");
+    }
+
+    /// 回归测试：**非 git / 非版本管理**工作区也能稳定统计文件变动行数。
+    ///
+    /// `record_session_change` 在写操作执行前同步捕获"写前基线"，任何仓库形态都不
+    /// 依赖后台快照竞态。此处用普通临时目录（无 git）验证：修改后 diff 仍能算出正确增删行数。
+    #[tokio::test]
+    async fn test_session_baseline_counts_lines_without_git() {
+        let (project_dir, _storage_dir, manager) = create_test_manager();
+        let root = project_dir.path();
+        let file_path = "a.txt";
+
+        // 非 git 目录下的既有文件：写前 2 行
+        tokio::fs::write(root.join(file_path), "line1\nline2\n").await.unwrap();
+
+        let w = CheckpointCallbackWrapper::new(manager);
+        // 模拟"写操作前"记录变更 → 同步捕获写前基线
+        w.record_session_change(file_path, "cp_baseline");
+
+        let base = w
+            .session_baseline(file_path)
+            .expect("写前基线应被同步捕获");
+        assert!(base.existed, "写前文件应已存在");
+        assert_eq!(base.content.as_deref().map(|c| c.lines().count()).unwrap_or(0), 2);
+
+        // 写工具真正执行：改到 3 行
+        tokio::fs::write(root.join(file_path), "line1\nline2\nline3\n").await.unwrap();
+
+        // 用会话基线对当前磁盘 diff → 应得到 修改 +1 行
+        let diff = w
+            .manager()
+            .diff_with_session_baseline(&file_path, base.existed, base.content)
+            .await
+            .unwrap()
+            .expect("非 git 下也应能基于写前基线生成 diff");
+        assert_eq!(diff.diff_type, crate::checkpoint::FileDiffType::Modified);
+        let patch = diff.patch.unwrap_or_default();
+        let added = patch
+            .lines()
+            .filter(|l| l.starts_with('+') && !l.starts_with("+++ "))
+            .count();
+        let removed = patch
+            .lines()
+            .filter(|l| l.starts_with('-') && !l.starts_with("--- "))
+            .count();
+        assert_eq!(added, 1, "非 git 下新增行数应为 1");
+        assert_eq!(removed, 0, "非 git 下删除行数应为 0");
     }
 
     /// 会话变更：新增文件标记 was_new，且记录持久化后新实例能恢复

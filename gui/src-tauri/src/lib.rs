@@ -10066,6 +10066,40 @@ async fn get_session_changes(
     // 逐个文件判断变更类型（基于基线检查点 vs 当前磁盘），并统计增删行数
     let manager = callback.manager();
     for ch in &changes {
+        // 优先使用"会话写前基线"（写操作执行前主线程同步捕获，非 git 也可靠）：
+        // 对当前磁盘内容做精确 diff，得到增删行数，完全绕开 git/后台快照竞态。
+        if let Some(base) = callback.session_baseline(&ch.file_path) {
+            if let Ok(Some(diff)) = manager
+                .diff_with_session_baseline(&ch.file_path, base.existed, base.content)
+                .await
+            {
+                let diff_type = match diff.diff_type {
+                    cncoder_core::checkpoint::FileDiffType::Added => {
+                        added_count += 1;
+                        "Added".to_string()
+                    }
+                    cncoder_core::checkpoint::FileDiffType::Deleted => {
+                        deleted_count += 1;
+                        "Deleted".to_string()
+                    }
+                    _ => {
+                        modified_count += 1;
+                        "Modified".to_string()
+                    }
+                };
+                let patch = diff.patch.as_deref().unwrap_or_default();
+                let (lines_added, lines_removed) =
+                    (count_diff_lines(patch, '+'), count_diff_lines(patch, '-'));
+                files.push(SessionFileChangeDto {
+                    file_path: ch.file_path.clone(),
+                    baseline_checkpoint_id: ch.baseline_checkpoint_id.clone(),
+                    diff_type,
+                    lines_added,
+                    lines_removed,
+                });
+                continue;
+            }
+        }
         // 本轮"新增"的文件（首次写操作时磁盘上尚不存在）：即使后续又被多次
         // 修改/覆盖，仍应统计为"新增"而非"修改"。
         if ch.was_new {
@@ -10178,10 +10212,26 @@ async fn diff_session_file(
         .baseline_checkpoint_id;
 
     let manager = callback.manager();
-    let diff = manager
-        .diff_checkpoint_file_with_current(&baseline, &file_path)
-        .await
-        .map_err(|e| format!("获取文件 diff 失败: {}", e))?;
+    // 优先使用"会话写前基线"（非 git 也可靠）计算单文件 diff
+    let diff = if let Some(base) = callback.session_baseline(&file_path) {
+        match manager
+            .diff_with_session_baseline(&file_path, base.existed, base.content)
+            .await
+        {
+            Ok(Some(d)) => d,
+            _ => {
+                manager
+                    .diff_checkpoint_file_with_current(&baseline, &file_path)
+                    .await
+                    .map_err(|e| format!("获取文件 diff 失败: {}", e))?
+            }
+        }
+    } else {
+        manager
+            .diff_checkpoint_file_with_current(&baseline, &file_path)
+            .await
+            .map_err(|e| format!("获取文件 diff 失败: {}", e))?
+    };
 
     let patch = diff.patch.clone().unwrap_or_default();
     let (lines_added, lines_removed) = (count_diff_lines(&patch, '+'), count_diff_lines(&patch, '-'));

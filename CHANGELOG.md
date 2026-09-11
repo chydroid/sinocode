@@ -20,8 +20,9 @@
   2. **快照内容为空**：`snapshot_file` 在文件暂缺/读取失败时 `content=None`，当作"新增"或恢复失败；历史版本 git 快照成功时还跳过 per-file 快照。
   3. **后台快照竞态**：自动检查点用 `tokio::spawn` 后台抓取文件内容，可能比写工具更晚执行 → 快照 = **写后**内容 → `old==new` 判定"未变化"，行数统计为 0。
 - **修复（checkpoint.rs）**：新增统一基线解析 `resolve_baseline_content`，按可靠性降序多来源兜底：检查点 per-file 快照内容 → 检查点记录的 git 树哈希 → **git HEAD 基线**（即使基线检查点已被清理也能恢复）；并增加竞态判定——检查点候选与当前相同但 HEAD 与当前不同时，判定快照为"写后捕获"，改用 HEAD 回填写前基线。`diff_checkpoint_file_with_current` 改用它（不再因检查点缺失直接报错），`diff_session_file` 同步受益。
+- **增强（非 git 工作区支持）**：上述 git 兜底仅用于 git 仓库。为让**未使用 git 版本管理**的工作区也能稳定显示行数，新增"会话写前基线"：`record_session_change`（在写工具真正执行前）由主线程**同步**读取文件"写前内容"存入 `SessionBaseline`，不依赖后台快照竞态、不依赖 git。`get_session_changes`/`diff_session_file` 优先用该基线对当前磁盘做精确 diff；基线缺失时回退检查点/git 逻辑。
 - **修复（gui lib.rs）**：删除 `was_new` 分支中引用了不存在函数 `read_git_tree_file_for` 的无效降级（新增文件在基线时刻尚不存在，git 树/HEAD 均不含它，本就无法恢复其"删除前行数"），消除编译失败隐患，简化逻辑。
-- **验证**：新增回归测试 `test_diff_race_snapshot_falls_back_to_git_head`（模拟快照竞态捕获写后内容，HEAD 兜底算出正确增删行数）；checkpoint 39 项测试通过；`cargo build -p cncoder-gui` 通过。
+- **验证**：新增回归测试 `test_diff_race_snapshot_falls_back_to_git_head`（模拟快照竞态捕获写后内容，HEAD 兜底算出正确增删行数）、`test_session_baseline_counts_lines_without_git`（非 git 目录下写前基线正确算行数）；checkpoint 41 项测试通过；`cargo build -p cncoder-gui` 通过。
 
 ## [CLI/GUI 1.0.254] - 2026-09-11
 
