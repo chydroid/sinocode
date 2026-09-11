@@ -4,6 +4,18 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.262] - 2026-09-11
+
+### 新增：模型接入认证层（差距 E · 阶段1）——通用 OAuth token 模型 + 跨进程持久化
+
+`crates/cncoder-models`：
+
+- **新增 `auth.rs`**：`OAuthToken`（access_token / refresh_token / issued_at / expires_in，含 `is_valid` 提前续期窗口判定与 `expires_at`）与 `AuthTokenStore`（令牌按 provider 落盘到 `~/.cncoder/auth/<provider>.json`，负载 `load/save/remove`；写入采用"临时文件+改名"避免半截 JSON）。为后续 device-code 登录流与多账号铺路。特殊签名类认证（Bedrock SigV4、Gemini `?key=`）不属于"可经 OAuth 取得的 Bearer token"，不并入本抽象。
+- **文心一言改造**：`WenxinProvider` 复用 `OAuthToken` + `AuthTokenStore`，`get_access_token` 改为三档兜底——内存缓存 → 本地持久化令牌（跨进程冷启动免换取）→ `client_credentials` 申请新令牌并缓存落盘；token 过期判定由固定"29 天"改为以服务端 `expires_in` 为准（缺省 30 天、留 1 天续期窗口）。
+- 持久化保存失败仅记 warn 不影响本次使用；token 落盘路径由既有 `harden_permissions` 体系统一收紧权限。
+
+> 阶段2（device-code 交互流 + GUI 登录/多账号）另行排期。
+
 ## [CLI/GUI 1.0.261] - 2026-09-11
 
 ### 新增：借鉴 Pi 的延续项落地（工具意图日志消费方 / 分支摘要 / 故障切换可见）

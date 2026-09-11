@@ -14,6 +14,7 @@
 //!   - 国产模型 (DeepSeek, 通义千问, 智谱GLM) - Phase 1+
 
 pub mod attempt_tracker;
+pub mod auth;
 pub mod effort;
 pub mod embedding;
 pub mod error;
@@ -30,6 +31,7 @@ pub mod types;
 
 // 重新导出核心类型
 pub use error::ModelError;
+pub use auth::{AuthTokenStore, OAuthToken};
 pub use failover::{
     classify_failover_error_message, estimate_tokens_from_chars, should_mark_provider_unavailable,
     FailoverDecision, ProviderFailoverPrompt,

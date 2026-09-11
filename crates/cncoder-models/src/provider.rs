@@ -3579,21 +3579,16 @@ pub struct WenxinProvider {
     config: ProviderConfig,
     /// HTTP 客户端
     client: reqwest::Client,
-    /// 缓存的 access_token 和过期时间（合并为单锁，避免双锁死锁风险）
-    token_cache: tokio::sync::RwLock<TokenCache>,
+    /// 内存缓存的 OAuth 令牌（合并为单锁，避免双锁死锁风险）
+    token_cache: tokio::sync::RwLock<Option<crate::auth::OAuthToken>>,
+    /// 令牌持久化（跨进程复用，避免每次冷启动重新换取）
+    token_store: crate::auth::AuthTokenStore,
 }
 
-/// 文心一言 Token 缓存
-///
-/// 将 access_token 和过期时间合并到一个结构体中，
-/// 用一把锁保护，避免两个独立 RwLock 的死锁风险。
-#[derive(Default)]
-struct TokenCache {
-    /// 缓存的 access_token
-    access_token: Option<String>,
-    /// access_token 过期时间
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
-}
+/// 文心 access_token 提前续期窗口（秒）：30 天令牌留 1 天余量
+const WENXIN_TOKEN_SKEW_SECS: i64 = 24 * 3600;
+/// 文心 access_token 默认时长（秒）：服务端未返回 expires_in 时按 30 天计
+const WENXIN_TOKEN_DEFAULT_TTL_SECS: i64 = 30 * 24 * 3600;
 
 impl WenxinProvider {
     /// 创建新的文心一言提供商实例
@@ -3609,26 +3604,44 @@ impl WenxinProvider {
         Ok(Self {
             config,
             client,
-            token_cache: tokio::sync::RwLock::new(TokenCache::default()),
+            token_cache: tokio::sync::RwLock::new(None),
+            token_store: crate::auth::AuthTokenStore::default(),
         })
     }
 
     /// 获取 access_token
     ///
-    /// 文心一言使用 OAuth 2.0 获取 access_token，有效期 30 天。
-    /// 缓存 token 直到过期。
+    /// 文心一言使用 OAuth 2.0 获取 access_token，有效期约 30 天。
+    ///
+    /// 解析顺序（三档兜底）：
+    /// 1. 内存缓存命中且未过期 → 直接返回（避免并发重复换取）。
+    /// 2. 内存未命中 → 读本地持久化令牌（`~/.cncoder/auth/wenxin.json`），
+    ///    有效则载入内存并返回（跨进程冷启动免换取，差距 E 的持久化收益）。
+    /// 3. 均无效 → 用 client_credentials 请求百度换取新令牌，缓存并落盘。
     async fn get_access_token(&self) -> ModelResult<String> {
-        // 检查缓存的 token 是否有效（单锁读取，避免双锁死锁）
+        let now = chrono::Utc::now().timestamp();
+
+        // 档 1：内存缓存
         {
             let cache = self.token_cache.read().await;
-            if let (Some(ref t), Some(ref exp)) = (&cache.access_token, &cache.expires_at) {
-                if *exp > chrono::Utc::now() {
-                    return Ok(t.clone());
+            if let Some(ref token) = *cache {
+                if token.is_valid(now, WENXIN_TOKEN_SKEW_SECS) {
+                    return Ok(token.access_token.clone());
                 }
             }
         }
 
-        // 获取新 token
+        // 档 2：本地持久化令牌（跨进程复用）
+        if let Some(saved) = self.token_store.load("wenxin") {
+            if saved.is_valid(now, WENXIN_TOKEN_SKEW_SECS) {
+                let token = saved;
+                let mut cache = self.token_cache.write().await;
+                *cache = Some(token.clone());
+                return Ok(token.access_token);
+            }
+        }
+
+        // 档 3：申请新令牌
         let api_key = self.config.api_key.as_ref()
             .ok_or_else(|| ModelError::MissingApiKey("文心 API Key 未配置".to_string()))?;
         let secret_key = self.config.secret_key.as_ref()
@@ -3682,12 +3695,26 @@ impl WenxinProvider {
             .ok_or_else(|| ModelError::ApiError("获取文心 access_token 失败".to_string()))?
             .to_string();
 
-        // 缓存 token（单锁写入，避免双锁死锁），设置 29 天过期（留 1 天余量）
-        let mut cache = self.token_cache.write().await;
-        cache.access_token = Some(token.clone());
-        cache.expires_at = Some(chrono::Utc::now() + chrono::Duration::days(29));
+        // 服务端可能返回 expires_in（秒）；未返回时按 30 天兜底
+        let issued_at = now;
+        let expires_in = data
+            .get("expires_in")
+            .and_then(|v| v.as_i64())
+            .filter(|ttl| *ttl > 0)
+            .unwrap_or(WENXIN_TOKEN_DEFAULT_TTL_SECS);
 
-        Ok(token)
+        let oauth = crate::auth::OAuthToken::new(token, None, issued_at, Some(expires_in));
+
+        // 缓存到内存（单锁写入）并落盘（跨进程复用）
+        {
+            let mut cache = self.token_cache.write().await;
+            *cache = Some(oauth.clone());
+        }
+        if let Err(e) = self.token_store.save("wenxin", &oauth) {
+            tracing::warn!("保存文心 access_token 失败（不影响本次使用）: {}", e);
+        }
+
+        Ok(oauth.access_token)
     }
 
     /// 根据模型名称获取文心 API 的 chat 端点 URL
