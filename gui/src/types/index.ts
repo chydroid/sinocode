@@ -118,13 +118,22 @@ export interface TokenUsageStats {
   today: number;
   week: number;
   month: number;
-  by_model: Record<string, number>;
-  input_tokens: number;
-  output_tokens: number;
-  /** 命中缓存的输入 Token 数（prompt cache hit） */
-  cache_read_tokens?: number;
-  /** 写入缓存的输入 Token 数（prompt cache creation） */
-  cache_creation_tokens?: number;
+  /** 今日输入/输出/缓存命中 */
+  today_input: number;
+  today_output: number;
+  today_cache_read?: number;
+  /** 本周输入/输出/缓存命中 */
+  week_input: number;
+  week_output: number;
+  week_cache_read?: number;
+  /** 本月输入/输出/缓存命中 */
+  month_input: number;
+  month_output: number;
+  month_cache_read?: number;
+  /** 各区间按模型拆分 */
+  today_models: Record<string, number>;
+  week_models: Record<string, number>;
+  month_models: Record<string, number>;
 }
 
 /// 任务信息

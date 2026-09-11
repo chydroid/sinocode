@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.256] - 2026-09-11
+
+### 修复：项目仪表盘"今日 Token 使用仍为 0"，并实现今日/本周/本月卡片点击联动
+
+- **根因**：`get_dashboard_stats` 的"今日/本周/本月"Token 统计此前依赖**会话事件流**（`InferenceComplete` 的 token 明细）。会话事件在持久化/重启后不一定完整保留每条推理的 token 与时间戳，导致今日用量长期为 0，多次小修未能根治。
+- **修复（`gui/src-tauri/src/lib.rs`）**：改为以**权威用量账本** `usage_accounting`（每日 JSONL + SQLite 投影，`agent.rs` 每次推理均写入）为数据源，统一按"推理实际发生日"聚合今日/本周/本月的 输入/输出/缓存命中/成本/按模型分布；会话事件值先复位再覆盖，避免双重计数；仅当账本为空时才回退到会话事件结果。
+- **交互（`gui/src/components/Dashboard.tsx` + `gui/src/types/index.ts`）**：新增 `period`（今日/本周/本月）状态，三个卡片改为可点击；下方"输入/输出分配 / 输入命中 / 按模型分类"随所选区间联动更新对应数据。
+- **验证**：`cargo check`（gui）通过；前端 `Dashboard.test.tsx` 10 项 vitest 全通过（含区间联动用例）。
+
 ## [CLI/GUI 1.0.255] - 2026-09-11
 
 ### 修复：更新下载完成后切换页面再返回，状态丢失导致需重新下载

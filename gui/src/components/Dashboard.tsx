@@ -68,14 +68,18 @@ function ActivityIcon({ action }: { action: string }) {
 function BarChart({
   data,
   maxVal,
+  highlight,
 }: {
   data: { label: string; value: number }[];
   maxVal: number;
+  /** 高亮柱子对应的 label（可选，当前选中区间） */
+  highlight?: string;
 }) {
   return (
     <div className="flex items-end gap-2 h-32">
       {data.map((item) => {
         const height = maxVal > 0 ? (item.value / maxVal) * 100 : 0;
+        const isSelected = item.label === highlight;
         return (
           <div
             key={item.label}
@@ -86,11 +90,25 @@ function BarChart({
             </span>
             <div className="w-full relative" style={{ height: "100px" }}>
               <div
-                className="absolute bottom-0 w-full rounded-t bg-accent/70 transition-all duration-500"
+                className={`absolute bottom-0 w-full rounded-t transition-all duration-500 ${
+                  isSelected ? "bg-accent" : "bg-accent/40"
+                }`}
                 style={{ height: `${height}%` }}
               />
+              {isSelected && (
+                <div
+                  className="absolute inset-x-0 rounded-t ring-2 ring-accent/60"
+                  style={{ bottom: 0, height: `${height}%` }}
+                />
+              )}
             </div>
-            <span className="text-xs text-text-tertiary">{item.label}</span>
+            <span
+              className={`text-xs ${
+                isSelected ? "text-accent font-medium" : "text-text-tertiary"
+              }`}
+            >
+              {item.label}
+            </span>
           </div>
         );
       })}
@@ -133,6 +151,10 @@ export default function Dashboard() {
       isMountedRef.current = false;
     };
   }, []);
+
+  // 区间选择：今日/本周/本月（默认今日），点击卡片切换后，
+  // 下方"输入/输出分配 / 输入命中 / 按模型分类"随所选区间联动。
+  const [period, setPeriod] = useState<"today" | "week" | "month">("today");
 
   const fetchStats = useCallback(async () => {
     try {
@@ -268,19 +290,41 @@ export default function Dashboard() {
   ];
   const tokenChartMax = Math.max(...tokenChartData.map((d) => d.value), 1);
 
-  // 按模型分类的用量
-  const modelEntries = Object.entries(token_usage.by_model);
-  const modelMax = Math.max(...modelEntries.map(([, v]) => v), 1);
+  // 按所选区间（今日/本周/本月）聚合的子面板数据：输入/输出/缓存命中/按模型
+  const periodData = {
+    today: {
+      input: token_usage.today_input,
+      output: token_usage.today_output,
+      cacheRead: token_usage.today_cache_read ?? 0,
+      models: Object.entries(token_usage.today_models),
+    },
+    week: {
+      input: token_usage.week_input,
+      output: token_usage.week_output,
+      cacheRead: token_usage.week_cache_read ?? 0,
+      models: Object.entries(token_usage.week_models),
+    },
+    month: {
+      input: token_usage.month_input,
+      output: token_usage.month_output,
+      cacheRead: token_usage.month_cache_read ?? 0,
+      models: Object.entries(token_usage.month_models),
+    },
+  }[period];
+
+  // 按模型分类（随所选区间）
+  const periodModels = periodData.models;
+  const modelMax = Math.max(...periodModels.map(([, v]) => v), 1);
 
   // 用量核算按模型的最大值（用于该区块的进度条归一化）
   const usageMax = usage
     ? Math.max(...usage.by_model.map((m) => m.prompt + m.completion), 1)
     : 1;
 
-  // 输入/输出 Token 比例
-  const totalTokens = token_usage.input_tokens + token_usage.output_tokens;
+  // 输入/输出 Token 比例（随所选区间）
+  const totalTokens = periodData.input + periodData.output;
   const inputPercent =
-    totalTokens > 0 ? (token_usage.input_tokens / totalTokens) * 100 : 0;
+    totalTokens > 0 ? (periodData.input / totalTokens) * 100 : 0;
 
   // 预算使用百分比
   const budgetPercent =
@@ -436,39 +480,63 @@ export default function Dashboard() {
               <h3 className="text-base font-medium text-text">Token 使用统计</h3>
             </div>
 
-            {/* 概览数字 */}
-            <div className="grid grid-cols-3 gap-3 mb-4">
-              <div className="bg-surface-active rounded p-3 text-center">
-                <p className="text-xs text-text-secondary mb-1">今日</p>
-                <p className="text-lg font-semibold text-text">
-                  {formatTokens(token_usage.today)}
-                </p>
-              </div>
-              <div className="bg-surface-active rounded p-3 text-center">
-                <p className="text-xs text-text-secondary mb-1">本周</p>
-                <p className="text-lg font-semibold text-text">
-                  {formatTokens(token_usage.week)}
-                </p>
-              </div>
-              <div className="bg-surface-active rounded p-3 text-center">
-                <p className="text-xs text-text-secondary mb-1">本月</p>
-                <p className="text-lg font-semibold text-text">
-                  {formatTokens(token_usage.month)}
-                </p>
-              </div>
+            {/* 概览数字（可点击切换区间，联动下方子面板） */}
+            <div className="grid grid-cols-3 gap-3 mb-4" role="tablist">
+              {(
+                [
+                  { key: "today" as const, label: "今日", value: token_usage.today },
+                  { key: "week" as const, label: "本周", value: token_usage.week },
+                  { key: "month" as const, label: "本月", value: token_usage.month },
+                ] as const
+              ).map((c) => {
+                const selected = period === c.key;
+                return (
+                  <button
+                    key={c.key}
+                    onClick={() => setPeriod(c.key)}
+                    role="tab"
+                    aria-selected={selected}
+                    title={selected ? `${c.label}（当前选中）` : `查看${c.label}用量`}
+                    className={`rounded p-3 text-center transition-colors cursor-pointer ${
+                      selected
+                        ? "bg-accent/10 border border-accent/50"
+                        : "bg-surface-active border border-transparent hover:bg-surface-hover hover:border-border"
+                    }`}
+                  >
+                    <p className="text-xs text-text-secondary mb-1">{c.label}</p>
+                    <p
+                      className={`text-lg font-semibold ${
+                        selected ? "text-accent" : "text-text"
+                      }`}
+                    >
+                      {formatTokens(c.value)}
+                    </p>
+                  </button>
+                );
+              })}
             </div>
 
-            {/* 柱状图 - 日均用量 */}
+            {/* 柱状图 - 日均用量（高亮当前选中区间） */}
             <p className="text-xs text-text-tertiary mb-2">日均 Token 用量</p>
             <BarChart
               data={tokenChartData}
               maxVal={tokenChartMax}
+              highlight={{
+                today: "今日",
+                week: "本周",
+                month: "本月",
+              }[period]}
             />
 
-            {/* 输入/输出分配 */}
+            {/* 输入/输出分配（随所选区间联动） */}
             <div className="mt-4">
               <p className="text-xs text-text-tertiary mb-2">
-                输入/输出分配
+                输入/输出分配（{{
+                  today: "今日",
+                  week: "本周",
+                  month: "本月",
+                }[period]}
+                ）
               </p>
               <div className="flex items-center gap-3">
                 <div className="flex-1">
@@ -479,25 +547,22 @@ export default function Dashboard() {
                   />
                 </div>
                 <span className="text-xs text-text-secondary w-24 text-right">
-                  输入 {token_usage.input_tokens.toLocaleString()} / 输出{" "}
-                  {token_usage.output_tokens.toLocaleString()}
+                  输入 {periodData.input.toLocaleString()} / 输出{" "}
+                  {periodData.output.toLocaleString()}
                 </span>
               </div>
             </div>
 
-            {/* 缓存命中统计（prompt cache） */}
+            {/* 缓存命中统计（prompt cache，随所选区间联动） */}
             <div className="mt-4 rounded-md bg-surface-active p-3">
               <div className="flex items-center justify-between mb-1">
                 <span className="text-xs text-text">输入命中（缓存）</span>
                 <span className="text-xs font-semibold text-success">
-                  {formatTokens(token_usage.cache_read_tokens ?? 0)} tokens (
+                  {formatTokens(periodData.cacheRead)} tokens (
                   {totalTokens > 0
                     ? Math.min(
                         100,
-                        Math.round(
-                          ((token_usage.cache_read_tokens ?? 0) / totalTokens) *
-                            100
-                        )
+                        Math.round((periodData.cacheRead / totalTokens) * 100)
                       )
                     : 0}
                   %)
@@ -506,11 +571,7 @@ export default function Dashboard() {
               <ProgressBar
                 percent={
                   totalTokens > 0
-                    ? Math.min(
-                        100,
-                        ((token_usage.cache_read_tokens ?? 0) / totalTokens) *
-                          100
-                      )
+                    ? Math.min(100, (periodData.cacheRead / totalTokens) * 100)
                     : 0
                 }
                 color="bg-success"
@@ -518,12 +579,12 @@ export default function Dashboard() {
               />
             </div>
 
-            {/* 按模型分类 */}
-            {modelEntries.length > 0 && (
+            {/* 按模型分类（随所选区间联动） */}
+            {periodModels.length > 0 && (
               <div className="mt-4">
                 <p className="text-xs text-text-tertiary mb-2">按模型分类</p>
                 <div className="space-y-2">
-                  {modelEntries.map(([model, tokens]) => (
+                  {periodModels.map(([model, tokens]) => (
                     <div key={model}>
                       <div className="flex justify-between text-xs mb-1">
                         <span className="text-text-secondary">{model}</span>

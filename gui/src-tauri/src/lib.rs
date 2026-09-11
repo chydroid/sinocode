@@ -646,21 +646,34 @@ struct ToolUsageEntry {
     count: u64,
 }
 
-/// Token 使用统计
+/// Token 使用统计。
+///
+/// `today/week/month` 为各区间输入+输出总 Token；另带每个区间的
+/// 输入/输出/缓存命中与按模型拆分，供仪表盘"今日/本周/本月"卡片点击切换后，
+/// 下方"输入/输出分配 / 输入命中 / 按模型分类"随所选区间联动。
+///
+/// **区间归属以 Token 实际消耗时刻（每条 InferenceComplete 的 created_at）为准**，
+/// 而非会话创建时间——否则跨天续用的会话会让"今日"长期为 0。
 #[derive(Serialize)]
 struct TokenUsageStats {
     today: u64,
     week: u64,
     month: u64,
-    by_model: HashMap<String, u64>,
-    input_tokens: u64,
-    output_tokens: u64,
-    /// 命中缓存的输入 Token 数（prompt cache hit），可用于估算节省的费用
+    today_input: u64,
+    today_output: u64,
     #[serde(default)]
-    cache_read_tokens: u64,
-    /// 写入缓存的输入 Token 数（prompt cache creation）
+    today_cache_read: u64,
+    week_input: u64,
+    week_output: u64,
     #[serde(default)]
-    cache_creation_tokens: u64,
+    week_cache_read: u64,
+    month_input: u64,
+    month_output: u64,
+    #[serde(default)]
+    month_cache_read: u64,
+    today_models: HashMap<String, u64>,
+    week_models: HashMap<String, u64>,
+    month_models: HashMap<String, u64>,
 }
 
 /// 任务信息
@@ -8930,20 +8943,21 @@ async fn get_dashboard_stats(
     let week_start = today_start - chrono::Duration::days(6);
     let month_start = today_start - chrono::Duration::days(29);
 
-    let mut total_input: u64 = 0;
-    let mut total_output: u64 = 0;
-    let mut total_cache_read: u64 = 0;
-    let mut total_cache_creation: u64 = 0;
     let mut today_input: u64 = 0;
     let mut today_output: u64 = 0;
+    let mut today_cache_read: u64 = 0;
     let mut week_input: u64 = 0;
     let mut week_output: u64 = 0;
+    let mut week_cache_read: u64 = 0;
     let mut month_input: u64 = 0;
     let mut month_output: u64 = 0;
+    let mut month_cache_read: u64 = 0;
     let mut today_cost: f64 = 0.0;
     let mut week_cost: f64 = 0.0;
     let mut month_cost: f64 = 0.0;
-    let mut by_model: HashMap<String, u64> = HashMap::new();
+    let mut today_models: HashMap<String, u64> = HashMap::new();
+    let mut week_models: HashMap<String, u64> = HashMap::new();
+    let mut month_models: HashMap<String, u64> = HashMap::new();
     let mut session_token_map: HashMap<String, (u64, u64)> = HashMap::new();
     // 真实工具调用统计与活动记录（来自会话事件）
     let mut tool_usage_map: HashMap<String, u64> = HashMap::new();
@@ -8967,7 +8981,6 @@ async fn get_dashboard_stats(
                             prompt_tokens,
                             completion_tokens,
                             cache_read_tokens,
-                            cache_creation_tokens,
                             model_name,
                             cost_usd,
                             created_at,
@@ -8976,15 +8989,41 @@ async fn get_dashboard_stats(
                         {
                             let p = (*prompt_tokens).unwrap_or(0) as u64;
                             let c = (*completion_tokens).unwrap_or(0) as u64;
+                            let cr = (*cache_read_tokens).unwrap_or(0) as u64;
                             input += p;
                             output += c;
-                            total_cache_read += (*cache_read_tokens).unwrap_or(0) as u64;
-                            total_cache_creation += (*cache_creation_tokens).unwrap_or(0) as u64;
                             if let Some(cost) = cost_usd {
                                 session_cost += *cost;
                             }
-                            if let Some(model) = model_name {
-                                *by_model.entry(model.clone()).or_insert(0) += p + c;
+                            // 区间归属以"Token 实际消耗时刻"为准（而非会话创建时间），
+                            // 保证跨天续用的会话其"今日"用量也能正确计入
+                            let event_date = created_at
+                                .map(|d| d.date_naive())
+                                .unwrap_or_else(|| meta.created_at.date_naive());
+                            let model = model_name.clone();
+                            if event_date >= today_start {
+                                today_input += p;
+                                today_output += c;
+                                today_cache_read += cr;
+                                if let Some(m) = &model {
+                                    *today_models.entry(m.clone()).or_insert(0) += p + c;
+                                }
+                            }
+                            if event_date >= week_start {
+                                week_input += p;
+                                week_output += c;
+                                week_cache_read += cr;
+                                if let Some(m) = &model {
+                                    *week_models.entry(m.clone()).or_insert(0) += p + c;
+                                }
+                            }
+                            if event_date >= month_start {
+                                month_input += p;
+                                month_output += c;
+                                month_cache_read += cr;
+                                if let Some(m) = &model {
+                                    *month_models.entry(m.clone()).or_insert(0) += p + c;
+                                }
                             }
                             // 用推理完整事件自带的时间戳计算单次响应时长
                             if let Some(ts) = created_at {
@@ -9003,11 +9042,25 @@ async fn get_dashboard_stats(
                         }
                     }
                 }
-                // 如果事件中没有 token/费用信息（events 未持久化），从 agent_loop_state 读取
+                // 事件未持久化（无推理完成记录）时，退回到 agent_loop_state 的聚合读数，
+                // 并按会话创建日期归入区间（此时没有每条事件的缓存/按模型详情）
                 if input == 0 && output == 0 {
                     if let Some(loop_state) = &data.agent_loop_state {
                         input = loop_state.total_input_tokens;
                         output = loop_state.total_output_tokens;
+                    }
+                    let created_date = meta.created_at.date_naive();
+                    if created_date >= today_start {
+                        today_input += input;
+                        today_output += output;
+                    }
+                    if created_date >= week_start {
+                        week_input += input;
+                        week_output += output;
+                    }
+                    if created_date >= month_start {
+                        month_input += input;
+                        month_output += output;
                     }
                 }
                 if session_cost == 0.0 {
@@ -9034,24 +9087,63 @@ async fn get_dashboard_stats(
             }
         };
 
-        total_input += session_tokens.0;
-        total_output += session_tokens.1;
-
-        let created_date = meta.created_at.date_naive();
-        if created_date >= today_start {
-            today_input += session_tokens.0;
-            today_output += session_tokens.1;
-        }
-        if created_date >= week_start {
-            week_input += session_tokens.0;
-            week_output += session_tokens.1;
-        }
-        if created_date >= month_start {
-            month_input += session_tokens.0;
-            month_output += session_tokens.1;
-        }
-
         session_token_map.insert(meta.id.clone(), session_tokens);
+    }
+
+    // ── 今日/本周/本月 Token 统计：以权威用量账本为准 ──
+    // 会话事件流不一定完整持久化每条推理的 token 明细（曾导致"今日=0"）。
+    // usage_accounting 的每日 JSONL 账本逐条记录每次推理（agent.rs 每次推理写入），
+    // 是权威数据源。此处统一按日期聚合今日/本周/本月的 输入/输出/缓存命中/按模型/成本，
+    // 并复位会话循环中的事件派生值，避免双重计数。账本为空时才回退到会话事件结果。
+    let rollups = cncoder_core::usage_accounting::query_all();
+    if !rollups.is_empty() {
+        today_input = 0;
+        today_output = 0;
+        today_cache_read = 0;
+        week_input = 0;
+        week_output = 0;
+        week_cache_read = 0;
+        month_input = 0;
+        month_output = 0;
+        month_cache_read = 0;
+        today_cost = 0.0;
+        week_cost = 0.0;
+        month_cost = 0.0;
+        today_models = HashMap::new();
+        week_models = HashMap::new();
+        month_models = HashMap::new();
+        let now_l = chrono::Local::now();
+        let today_str = now_l.format("%Y-%m-%d").to_string();
+        let week_start = now_l.date_naive() - chrono::Duration::days(6);
+        let month_start = now_l.date_naive() - chrono::Duration::days(29);
+        for r in &rollups {
+            let input = r.prompt + r.cache_hit;
+            let output = r.completion;
+            let cr = r.cache_hit;
+            if r.day == today_str {
+                today_input += input;
+                today_output += output;
+                today_cache_read += cr;
+                today_cost += r.cost_usd;
+                *today_models.entry(r.model.clone()).or_insert(0) += input + output;
+            }
+            if let Ok(d) = chrono::NaiveDate::parse_from_str(&r.day, "%Y-%m-%d") {
+                if d >= week_start {
+                    week_input += input;
+                    week_output += output;
+                    week_cache_read += cr;
+                    week_cost += r.cost_usd;
+                    *week_models.entry(r.model.clone()).or_insert(0) += input + output;
+                }
+                if d >= month_start {
+                    month_input += input;
+                    month_output += output;
+                    month_cache_read += cr;
+                    month_cost += r.cost_usd;
+                    *month_models.entry(r.model.clone()).or_insert(0) += input + output;
+                }
+            }
+        }
     }
 
     // 从会话历史派生任务列表（每个会话映射为一个任务）
@@ -9121,11 +9213,18 @@ async fn get_dashboard_stats(
             today: today_input + today_output,
             week: week_input + week_output,
             month: month_input + month_output,
-            by_model,
-            input_tokens: total_input,
-            output_tokens: total_output,
-            cache_read_tokens: total_cache_read,
-            cache_creation_tokens: total_cache_creation,
+            today_input,
+            today_output,
+            today_cache_read,
+            week_input,
+            week_output,
+            week_cache_read,
+            month_input,
+            month_output,
+            month_cache_read,
+            today_models,
+            week_models,
+            month_models,
         },
         tasks,
         cost: CostEstimate {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import Dashboard, { formatTokens, formatCost } from "./Dashboard";
 import { mockInvoke } from "../test/setup";
 import type { DashboardStats } from "../types";
@@ -9,9 +9,18 @@ const mockStats: DashboardStats = {
     today: 1500,
     week: 10500,
     month: 45000,
-    by_model: { "deepseek-chat": 30000, "claude-sonnet-4": 15000 },
-    input_tokens: 30000,
-    output_tokens: 15000,
+    today_input: 1000,
+    today_output: 500,
+    today_cache_read: 200,
+    week_input: 7000,
+    week_output: 3500,
+    week_cache_read: 1000,
+    month_input: 30000,
+    month_output: 15000,
+    month_cache_read: 6000,
+    today_models: { "deepseek-chat": 1500 },
+    week_models: { "deepseek-chat": 7000, "claude-sonnet-4": 3500 },
+    month_models: { "deepseek-chat": 30000, "claude-sonnet-4": 15000 },
   },
   tasks: [
     {
@@ -97,6 +106,29 @@ describe("Dashboard 组件", () => {
     render(<Dashboard />);
     await waitFor(() => {
       expect(screen.getByText(/0\.15/)).toBeInTheDocument();
+    });
+  });
+
+  it("点击今日/本周/本月卡片，下方输入/输出分配与按模型分类随区间联动", async () => {
+    render(<Dashboard />);
+    // 默认今日：输入 1,000 / 输出 500；今日仅 deepseek-chat
+    await waitFor(() => {
+      expect(screen.getByText("输入 1,000 / 输出 500")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("claude-sonnet-4")).not.toBeInTheDocument();
+
+    // 点击"本周"卡片 → 子面板联动为本周数据
+    fireEvent.click(screen.getByRole("tab", { name: /本周/ }));
+    await waitFor(() => {
+      expect(screen.getByText("输入 7,000 / 输出 3,500")).toBeInTheDocument();
+    });
+    // 本周按模型出现 claude-sonnet-4
+    expect(screen.getByText("claude-sonnet-4")).toBeInTheDocument();
+
+    // 点击"本月"卡片 → 联动为本月数据
+    fireEvent.click(screen.getByRole("tab", { name: /本月/ }));
+    await waitFor(() => {
+      expect(screen.getByText("输入 30,000 / 输出 15,000")).toBeInTheDocument();
     });
   });
 
