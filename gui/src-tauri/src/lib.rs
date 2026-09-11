@@ -11391,6 +11391,29 @@ pub fn run() {
                         env!("CARGO_PKG_VERSION")
                     ));
                 }
+
+                // Windows：为 toast 通知显式设置进程 AppUserModelID（AUMID）。
+                // Tauri 的通知插件在 Windows 上调用 WinRT ToastNotificationManager 时，
+                // 要求进程已设置 AUMID，否则 toast 通知静默失败（不弹出右下角气泡）。
+                #[cfg(target_os = "windows")]
+                {
+                    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+                    // 与 tauri.conf.json 中安装后注册的 AUMID 保持一致
+                    let aumid = "com.cncoder.app";
+                    // 编码为 UTF-16 空结尾字符串
+                    let mut utf16: Vec<u16> = aumid.encode_utf16().collect();
+                    utf16.push(0);
+                    let hr = unsafe {
+                        SetCurrentProcessExplicitAppUserModelID(
+                            windows::core::PCWSTR::from_raw(utf16.as_ptr()),
+                        )
+                    };
+                    if hr.is_ok() {
+                        tracing::info!("已设置 Windows toast 通知 AUMID: {}", aumid);
+                    } else {
+                        tracing::warn!("设置 Windows toast 通知 AUMID 失败: {}", hr.err().unwrap());
+                    }
+                }
                 Ok(())
             }
         })

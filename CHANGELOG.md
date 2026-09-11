@@ -4,6 +4,32 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.264] - 2026-09-11
+
+### 修复：系统通知真正弹出右下角气泡 + 声音
+
+此前"任务完成"提示只降级显示在应用内 Toasts，系统通知从未真正弹出。根因有二，均已修复：
+
+- `gui/src/services/notification.ts`：Tauri v2 插件命令命名空间错配。前端用 `invoke("notification:notify")` 调用，而插件的真实命令是 `plugin:notification|notify`（`is_permission_granted` / `request_permission` 同理）。命令名不匹配导致 `invoke` 抛错，`sendNotification` 总是落入 catch 降级为应用内弹窗。改为正确的 `plugin:notification|*` 前缀后，系统气泡与声音可正常弹出。
+- `gui/src-tauri/src/lib.rs`：在 setup 钩子中对 Windows 进程调用 `SetCurrentProcessExplicitAppUserModelID("com.cncoder.app")`（与 tauri.conf.json 的 `identifier` 一致）。此前缺失 AUMID，WinRT ToastNotificationManager 在 Windows 上静默失败。
+- 启动时权限申请：`App.tsx` 已调用 `ensureNotificationPermission()`（首次请求系统权限，已授权则直接放行），结合上述修复，任务完成时在操作系统右下角弹出通知并播放声音。
+
+### 修复：codegraph_search 工具反复失败（23:37 后多次工具调用失败）
+
+排查会话日志：失败工具为 `codegraph_search`，报错 `SQLite 错误: database disk image is malfunction`（索引损坏）。根因：
+
+- `open_self_healing` 仅在**打开时**探测 FTS 健康度；后台索引器并发写入中断导致 FTS 索引在**运行期**中途损坏时，打开的连接后续 `search()` 命中损坏页即失败，而此前的失败只会返回给模型，不会自愈，表现为多次工具调用连续失败。
+
+针对性修复（`crates/cncoder-tools/src/codegraph_tools.rs`）：
+
+- 新增 `is_sqlite_corrupt_err`：识别 `malformed` / `malfunction` / `corrupt` 型 SQLite 损坏错误。
+- `execute_codegraph_search`：查询命中损坏型错误时丢弃当前句柄并重开（`open_self_healing` 此时可探测到损坏 → 自动删除重建全量索引），重试一次。把"不可恢复的连续失败"转变为"自愈后的单次重试"。
+- 回归测试 `test_is_sqlite_corrupt_err`（4 例命中 + 2 例非损坏不误判）。
+
+### 修复：扩展工具注册在异步运行时内 blocking_read() 触发 panic
+
+`cncoder-cli/src/main.rs`、`provider_factory.rs` 的 `create_executor` 原先在 async 上下文中对 `Arc<RwLock<PluginRuntime>>`（tokio RwLock）调用 `blocking_read()`，在 tokio 运行时内可能 panic（`there is no reactor running`）。改为由调用方在 async 上下文中经 `read().await` 先取出 `extension_tools` 再传入 `create_executor`，彻底规避。
+
 ## [CLI/GUI 1.0.263] - 2026-09-11
 
 ### 新增：运行时宿主扩展（差距 F）—— registerTool + 动态上下文资源

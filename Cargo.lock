@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-cli"
-version = "1.0.263"
+version = "1.0.264"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-gui"
-version = "1.0.263"
+version = "1.0.264"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -923,6 +923,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "uuid",
+ "windows 0.58.0",
 ]
 
 [[package]]

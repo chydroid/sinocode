@@ -56,11 +56,14 @@ pub async fn build_provider_and_executor(
         });
     let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
 
+    // 在 async 上下文中经 read().await 取出扩展工具，避免在运行时内 blocking_read() panic
+    let extension_tools = plugin_runtime.read().await.extension_tools();
     let executor = create_executor(
         plan_mode,
         project_dir,
         &config.custom_tools,
         plugin_runtime.clone(),
+        extension_tools,
     );
 
     Ok(BuiltRuntime { provider, executor })
@@ -72,12 +75,13 @@ fn create_executor(
     project_dir: &str,
     custom_tools: &[CustomToolConfig],
     plugin_runtime: Arc<RwLock<PluginRuntime>>,
+    extension_tools: Vec<CustomToolConfig>,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
 
     // 注册配置文件中的自定义工具 + 运行时宿主扩展工具（差距 F）
+    // 注：ext_tools 由调用方在 async 上下文中经 read().await 取出后传入。
     let mut all_tools = custom_tools.to_vec();
-    let extension_tools = plugin_runtime.blocking_read().extension_tools();
     let ext_count = extension_tools.len();
     all_tools.extend(extension_tools);
     if !all_tools.is_empty() {

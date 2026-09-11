@@ -89,7 +89,7 @@ export async function checkNotificationPermission(): Promise<NotificationPermiss
   try {
     // 使用 notification 插件的内置命令
     const result = await invoke<{ data: { permission: string } } | string>(
-      "notification:is_permission_granted"
+      "plugin:notification|is_permission_granted"
     );
     // 兼容不同返回格式
     let granted = false;
@@ -116,7 +116,7 @@ export async function checkNotificationPermission(): Promise<NotificationPermiss
 export async function requestNotificationPermission(): Promise<boolean> {
   try {
     const result = await invoke<{ data: { permission: string } } | string>(
-      "notification:request_permission"
+      "plugin:notification|request_permission"
     );
     let granted = false;
     if (typeof result === "string") {
@@ -179,7 +179,7 @@ export async function sendNotification(options: NotificationOptions): Promise<vo
   // 2. 发送系统通知弹窗
   if (showPopup) {
     try {
-      await invoke("notification:notify", {
+      await invoke("plugin:notification|notify", {
         title,
         body,
       });

@@ -3277,12 +3277,14 @@ fn create_executor(
     project_dir: &str,
     custom_tools: &[CustomToolConfig],
     plugin_runtime: Arc<RwLock<PluginRuntime>>,
+    extension_tools: Vec<CustomToolConfig>,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
 
     // 注册配置文件中的自定义工具 + 运行时宿主扩展工具（差距 F）
+    // 注：ext_tools 由调用方在 async 上下文中经 read().await 取出后传入，
+    // 避免在 async 运行时内对 tokio RwLock 调用 blocking_read() 触发 panic。
     let mut all_tools = custom_tools.to_vec();
-    let extension_tools = plugin_runtime.blocking_read().extension_tools();
     let ext_count = extension_tools.len();
     all_tools.extend(extension_tools);
     if !all_tools.is_empty() {
@@ -6150,7 +6152,9 @@ async fn main_inner() -> anyhow::Result<()> {
     let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
 
     // ── 创建工具执行器 ──
-    let executor = create_executor(cli.plan, &project_dir, &config.custom_tools, plugin_runtime.clone());
+    // 在 async 上下文中经 read().await 取出扩展工具，再同步传入 create_executor
+    let extension_tools = plugin_runtime.read().await.extension_tools();
+    let executor = create_executor(cli.plan, &project_dir, &config.custom_tools, plugin_runtime.clone(), extension_tools);
 
     // ── 确定当前模型名称 ──
     // 显式指定 --model 时使用之；未指定时回退到配置默认提供商的默认模型

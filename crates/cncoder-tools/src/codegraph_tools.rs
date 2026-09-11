@@ -442,6 +442,17 @@ pub fn register_codegraph_tools(registry: &ToolRegistry) -> ToolResult<()> {
 // 辅助函数
 // =============================================================================
 
+/// 判断错误是否为 SQLite 索引损坏型错误（database disk image is malformed / corrupt）。
+/// 这类错误通常由后台索引并发写入中断导致 FTS 索引页损坏，是"运行期"才暴露的，
+/// 打开时的 is_healthy() 探测可能恰好未命中损坏页，故必须在此针对性识别并触发自愈。
+fn is_sqlite_corrupt_err(err: &dyn std::fmt::Display) -> bool {
+    let msg = err.to_string().to_lowercase();
+    msg.contains("database disk image is malformed")
+        || msg.contains("database disk image is malfunction")
+        || msg.contains("malformed")
+        || msg.contains("corrupt")
+}
+
 /// 从工作目录打开 CodeGraph，未初始化时返回友好错误
 ///
 /// R38-FIX(打开重试)：会话启动后台全量索引或自动增量同步进行中时，
@@ -802,7 +813,21 @@ pub async fn execute_codegraph_search(
             ..Default::default()
         };
 
-        let results = cg.search(&query, &options).map_err(|e| format!("搜索失败: {}", e))?;
+        let results = match cg.search(&query, &options) {
+            Ok(r) => r,
+            Err(e) if is_sqlite_corrupt_err(&e) => {
+                // 运行期自愈：查询命中 SQLite 损坏（database disk image is malformed /
+                // corrupt）时，丢弃当前句柄并重开。open_self_healing 在重开时会
+                // 再次探测 FTS 健康度，此刻损坏可被检测到 → 自动删除数据库并全量重建。
+                // 解决"工具调用期间后台索引并发写入导致 FTS 中途损坏、codegraph_search
+                // 反复失败"的根因，把不可恢复的失败转变为自愈后的单次重试。
+                drop(cg);
+                let cg = open_codegraph(&working_dir)?;
+                cg.search(&query, &options)
+                    .map_err(|e2| format!("搜索失败: {}", e2))?
+            }
+            Err(e) => return Err(format!("搜索失败: {}", e)),
+        };
 
         if results.is_empty() {
             return Ok(format!("未找到匹配 '{}' 的符号。", query));
@@ -2834,6 +2859,18 @@ mod tests {
 
         let search_tool = registry.get("codegraph_search").unwrap();
         assert_eq!(search_tool.risk_level, RiskLevel::Low);
+    }
+
+    #[test]
+    fn test_is_sqlite_corrupt_err() {
+        // 识别 SQLite 索引损坏型错误（触发运行期自愈重试的分支）
+        assert!(is_sqlite_corrupt_err(&"SQLite 错误: database disk image is malformed"));
+        assert!(is_sqlite_corrupt_err(&"database disk image is malfunction"));
+        assert!(is_sqlite_corrupt_err(&"disk image is corrupt"));
+        assert!(is_sqlite_corrupt_err(&"FTS corrupt index"));
+        // 非损坏型错误不应误判
+        assert!(!is_sqlite_corrupt_err(&"数据库已锁定 (database is locked)"));
+        assert!(!is_sqlite_corrupt_err(&"打开 CodeGraph 失败: 文件不存在"));
     }
 
     #[test]
