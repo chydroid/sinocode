@@ -10079,7 +10079,20 @@ async fn get_session_changes(
                     .to_string_lossy()
                     .to_string()
             };
-            let lines_added = count_physical_file_lines(&full_path);
+            // 若文件已被删除（如验证后清理的临时文件），磁盘读不到行数，
+            // 回退到基线检查点快照统计"删除前创建的行数"，避免显示 0
+            let mut lines_added = count_physical_file_lines(&full_path);
+            if lines_added == 0 {
+                if let Ok(cp) = manager.get_checkpoint(&ch.baseline_checkpoint_id).await {
+                    lines_added = cp
+                        .file_snapshots
+                        .iter()
+                        .find(|s| s.path == ch.file_path)
+                        .and_then(|s| s.content.as_deref())
+                        .map(|c| c.lines().count())
+                        .unwrap_or(0);
+                }
+            }
             files.push(SessionFileChangeDto {
                 file_path: ch.file_path.clone(),
                 baseline_checkpoint_id: ch.baseline_checkpoint_id.clone(),

@@ -947,35 +947,37 @@ impl CheckpointManager {
                 None
             };
 
+            // 无论 git 快照是否成功都保存 per-file 内容快照，与同步版 create_checkpoint
+            // 保持一致。此前仅当 git_tree_hash.is_none() 时才保存——git 仓库中基线检查点
+            // file_snapshots 恒为空，导致 diff_checkpoint_file_with_current（任务总结的
+            // 单文件 diff 与增删行数统计）找不到快照直接报错，"文件变动"行数全部显示 0。
             let mut file_snapshots = Vec::with_capacity(affected_files.len());
-            if git_tree_hash.is_none() {
-                for file_path in &affected_files {
-                    let full_path = match Self::validate_path_within_root(file_path, &manager.project_root) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            warn!("文件路径验证失败 {}: {}", file_path, e);
-                            file_snapshots.push(FileSnapshot {
-                                path: file_path.clone(),
-                                content: None,
-                                hash: None,
-                            });
-                            continue;
-                        }
-                    };
-                    match Self::snapshot_file(&full_path).await {
-                        Ok(s) => file_snapshots.push(FileSnapshot {
+            for file_path in &affected_files {
+                let full_path = match Self::validate_path_within_root(file_path, &manager.project_root) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!("文件路径验证失败 {}: {}", file_path, e);
+                        file_snapshots.push(FileSnapshot {
                             path: file_path.clone(),
-                            content: s.content,
-                            hash: s.hash,
-                        }),
-                        Err(e) => {
-                            warn!("文件快照失败 {}: {}", file_path, e);
-                            file_snapshots.push(FileSnapshot {
-                                path: file_path.clone(),
-                                content: None,
-                                hash: None,
-                            });
-                        }
+                            content: None,
+                            hash: None,
+                        });
+                        continue;
+                    }
+                };
+                match Self::snapshot_file(&full_path).await {
+                    Ok(s) => file_snapshots.push(FileSnapshot {
+                        path: file_path.clone(),
+                        content: s.content,
+                        hash: s.hash,
+                    }),
+                    Err(e) => {
+                        warn!("文件快照失败 {}: {}", file_path, e);
+                        file_snapshots.push(FileSnapshot {
+                            path: file_path.clone(),
+                            content: None,
+                            hash: None,
+                        });
                     }
                 }
             }
@@ -1929,6 +1931,64 @@ mod tests {
         assert_eq!(checkpoints[0].description, "修改了 test.txt");
         assert_eq!(checkpoints[0].affected_files, vec!["test.txt"]);
         assert_eq!(checkpoints[0].message_count, 1);
+    }
+
+    /// 回归测试：git 仓库中 create_checkpoint_background 也必须保存 file_snapshots
+    ///
+    /// 此前仅当 git_tree_hash.is_none()（git 快照失败/非 git 仓库）才保存文件快照，
+    /// git 仓库中基线检查点 file_snapshots 恒为空 → diff_checkpoint_file_with_current
+    /// 找不到快照报错 → 任务总结"文件变动"的增删行数全部显示 0。
+    #[tokio::test]
+    async fn test_background_checkpoint_saves_snapshots_in_git_repo() {
+        let (project_dir, _storage_dir, manager) = create_test_manager();
+
+        // 初始化 git 仓库，确保 create_git_snapshot 成功（走 git 快照路径）
+        let git_init = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(project_dir.path())
+            .output();
+        if git_init.is_err() || !git_init.unwrap().status.success() {
+            eprintln!("git 不可用，跳过回归测试");
+            return;
+        }
+
+        // 创建文件并加入 git index（git write-tree 需要内容在 index 中）
+        let test_file = project_dir.path().join("test.txt");
+        tokio::fs::write(&test_file, "hello\nworld\n").await.unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["add", "test.txt"])
+            .current_dir(project_dir.path())
+            .output();
+
+        let conversation = vec![serde_json::json!({"role": "user", "content": "test"})];
+        let manager = std::sync::Arc::new(manager);
+        let cp_id = manager.create_checkpoint_background(
+            CheckpointTrigger::AutoBeforeWrite,
+            "写操作前自动检查点".to_string(),
+            vec!["test.txt".to_string()],
+            conversation,
+        );
+
+        // 后台任务异步保存，轮询等待检查点落盘
+        let mut checkpoint = None;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if let Ok(c) = manager.get_checkpoint(&cp_id).await {
+                checkpoint = Some(c);
+                break;
+            }
+        }
+        let checkpoint = checkpoint.expect("后台检查点应在 5s 内保存完成");
+
+        assert!(
+            !checkpoint.file_snapshots.is_empty(),
+            "git 仓库中后台检查点也应保存文件快照"
+        );
+        assert_eq!(checkpoint.file_snapshots[0].path, "test.txt");
+        assert!(
+            checkpoint.file_snapshots[0].content.is_some(),
+            "快照内容不应为空"
+        );
     }
 
     /// 会话变更：新增文件标记 was_new，且记录持久化后新实例能恢复

@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.254] - 2026-09-11
+
+### 修复：任务总结"文件变动"的增删行数不显示
+
+- **根因**：Agent 写操作前自动检查点走 `create_checkpoint_background`（`cncoder-core/src/checkpoint.rs`），其中**仅当 git 快照失败/非 git 仓库（`git_tree_hash.is_none()`）才保存 per-file 内容快照**。项目是 git 仓库时基线检查点 `file_snapshots` 恒为空 → `diff_checkpoint_file_with_current` 找不到快照直接报错 → `get_session_changes` 中该文件行数按 0 处理 → 前端 LineCountBadge（+绿/-红）因均为 0 不渲染。同步版 `create_checkpoint` 无此问题（注释明确"无论是否 git 仓库都保存内容快照"）。
+- **修复（checkpoint.rs）**：`create_checkpoint_background` 与同步版一致，**无论 git 快照是否成功都保存 file_snapshots**；git 快照仍仅用于整树快速回滚。新增回归测试 `test_background_checkpoint_saves_snapshots_in_git_repo`（git 仓库中后台检查点快照非空且内容完整）。
+- **增强（gui lib.rs `get_session_changes`）**：`was_new` 新增文件若已被删除（如验证后清理的临时文件），磁盘读不到行数时回退到基线检查点快照统计"删除前创建的行数"，避免新增文件行数显示 0。
+- **验证**：cncoder-core 1933 项测试通过（含新回归测试；2 项既有 flaky 串行通过，与本次无关）；GUI cargo check 通过。
+
 ## [CLI/GUI 1.0.253] - 2026-09-11
 
 ### 修复：Agent 运行中发送的补充消息"排队了但没真正发给 LLM"
