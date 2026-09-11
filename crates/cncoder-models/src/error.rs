@@ -58,6 +58,10 @@ pub enum ModelError {
     /// 所有模型（含回退链）均请求失败
     #[error("所有模型均请求失败（主模型及回退链）")]
     AllModelsFailed,
+
+    /// 请求被取消（停止任务打断重试退避/等待网络恢复）
+    #[error("请求已取消")]
+    Cancelled,
 }
 
 impl ModelError {
@@ -98,6 +102,7 @@ impl ModelError {
             ModelError::ParseError(_) => false,
             ModelError::JsonError(_) => false,
             ModelError::AllModelsFailed => false,
+            ModelError::Cancelled => false,
         }
     }
 }

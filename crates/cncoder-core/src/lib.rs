@@ -45,6 +45,9 @@ pub mod gateway;
 pub mod event_bus;
 pub mod hooks;
 pub mod file_activity;
+// 借鉴 Pi（tool/file-mutation-queue + harness/prompt-templates）新增模块
+pub mod file_mutation_queue;
+pub mod prompt_templates;
 pub mod goal_evaluator;
 pub mod harden_permissions;
 pub mod import_core;
@@ -104,6 +107,7 @@ pub mod telemetry;
 pub mod token_counter;
 pub mod tool_cache;
 pub mod tool_cooldown;
+pub mod tool_intent_log;
 pub mod tool_core;
 pub mod tool_suggestion;
 pub mod trajectory;

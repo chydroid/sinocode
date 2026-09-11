@@ -263,8 +263,36 @@ pub async fn wait_until_probably_online() -> bool {
         }
         // 抖动退避：base * (0.8..1.2 随机)，避免惊群
         let jittered = jitter_duration(delay);
-        sleep(jittered).await;
+        if cancellable_sleep(jittered, None).await.is_err() {
+            return false;
+        }
         delay = (delay * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// 可被取消信号打断的退避 sleep。
+///
+/// 传入 `cancel` 时，若令牌已取消则返回 `Err(ModelError::Cancelled)`，
+/// 使"停止任务"能立即打断重试退避，无需等满一个退避期。
+/// 未传 `cancel` 时行为与普通 `tokio::time::sleep` 一致。
+pub(crate) async fn cancellable_sleep(
+    delay: Duration,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<(), crate::error::ModelError> {
+    match cancel {
+        Some(token) => {
+            if token.is_cancelled() {
+                return Err(crate::error::ModelError::Cancelled);
+            }
+            tokio::select! {
+                _ = token.cancelled() => Err(crate::error::ModelError::Cancelled),
+                _ = sleep(delay) => Ok(()),
+            }
+        }
+        None => {
+            sleep(delay).await;
+            Ok(())
+        }
     }
 }
 

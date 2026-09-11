@@ -941,6 +941,7 @@ async fn request_with_retry(
     client: &reqwest::Client,
     request_builder: reqwest::RequestBuilder,
     max_retries: u32,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> ModelResult<reqwest::Response> {
     let mut last_error = None;
     for attempt in 0..=max_retries {
@@ -993,7 +994,7 @@ async fn request_with_retry(
                         "HTTP {} (重试 {}/{}, 等待 {:?})",
                         status, attempt, max_retries, delay
                     );
-                    tokio::time::sleep(delay).await;
+                    crate::network_retry::cancellable_sleep(delay, cancel).await?;
                     last_error = Some(ModelError::ApiError(format!(
                         "HTTP {} (重试 {}/{})",
                         status, attempt, max_retries
@@ -1046,7 +1047,7 @@ async fn request_with_retry(
                             masked, attempt, max_retries, delay
                         );
                     }
-                    tokio::time::sleep(delay).await;
+                    crate::network_retry::cancellable_sleep(delay, cancel).await?;
                     last_error = Some(ModelError::RequestError(masked));
                     continue;
                 }
@@ -1063,7 +1064,7 @@ async fn request_with_retry(
                 if attempt < max_retries {
                     let delay = crate::network_retry::retry_delay(attempt, 500, None);
                     tracing::warn!("{}，等待 {:?}", msg, delay);
-                    tokio::time::sleep(delay).await;
+                    crate::network_retry::cancellable_sleep(delay, cancel).await?;
                     last_error = Some(ModelError::TimeoutError(msg));
                     continue;
                 }
@@ -1494,6 +1495,7 @@ impl ModelProvider for OpenAiProvider {
             &self.client,
             self.client.post(&url).json(&body),
             DEFAULT_MAX_RETRIES,
+            request.cancel_token.as_ref(),
         )
         .await?;
 
@@ -1559,6 +1561,7 @@ impl ModelProvider for OpenAiProvider {
                 &self.client,
                 self.client.post(&url).json(&body),
                 DEFAULT_MAX_RETRIES,
+                request.cancel_token.as_ref(),
             ),
         )
         .await;
@@ -1586,6 +1589,7 @@ impl ModelProvider for OpenAiProvider {
                             &self.client,
                             self.client.post(&url).json(&body),
                             DEFAULT_MAX_RETRIES,
+                            request.cancel_token.as_ref(),
                         ),
                     )
                     .await;
@@ -2055,6 +2059,7 @@ impl ModelProvider for AnthropicProvider {
             &self.client,
             self.client.post(&url).json(&body),
             DEFAULT_MAX_RETRIES,
+            request.cancel_token.as_ref(),
         )
         .await?;
 
@@ -2271,6 +2276,7 @@ impl ModelProvider for AnthropicProvider {
                 &self.client,
                 self.client.post(&url).json(&body),
                 DEFAULT_MAX_RETRIES,
+                request.cancel_token.as_ref(),
             ),
         )
         .await
@@ -2966,6 +2972,7 @@ impl GeminiProvider {
             &self.client,
             self.client.get(&url),
             DEFAULT_MAX_RETRIES,
+            None,
         )
         .await?;
 
@@ -3049,6 +3056,7 @@ impl ModelProvider for GeminiProvider {
             &self.client,
             self.client.post(&url).json(&body),
             DEFAULT_MAX_RETRIES,
+            request.cancel_token.as_ref(),
         )
         .await?;
 
@@ -3089,6 +3097,7 @@ impl ModelProvider for GeminiProvider {
                 &self.client,
                 self.client.post(&url).json(&body),
                 DEFAULT_MAX_RETRIES,
+                request.cancel_token.as_ref(),
             ),
         )
         .await
@@ -3760,6 +3769,7 @@ impl ModelProvider for WenxinProvider {
             &self.client,
             self.client.post(&url).json(&body),
             DEFAULT_MAX_RETRIES,
+            request.cancel_token.as_ref(),
         )
         .await?;
 
@@ -3860,6 +3870,7 @@ impl ModelProvider for WenxinProvider {
                 &self.client,
                 self.client.post(&url).json(&body),
                 DEFAULT_MAX_RETRIES,
+                request.cancel_token.as_ref(),
             ),
         )
         .await
@@ -4509,6 +4520,7 @@ impl BedrockProvider {
                 .header("x-amz-date", &sig.amz_date)
                 .header("x-amz-content-sha256", &sig.content_sha256),
             DEFAULT_MAX_RETRIES,
+            None,
         )
         .await?;
 
@@ -4617,6 +4629,7 @@ impl ModelProvider for BedrockProvider {
                 .header("x-amz-content-sha256", &sig.content_sha256)
                 .body(body_bytes),
             DEFAULT_MAX_RETRIES,
+            request.cancel_token.as_ref(),
         )
         .await?;
 
@@ -4774,6 +4787,7 @@ impl ModelProvider for BedrockProvider {
                     .header("x-amz-content-sha256", &sig.content_sha256)
                     .body(body_bytes),
                 DEFAULT_MAX_RETRIES,
+                request.cancel_token.as_ref(),
             ),
         )
         .await

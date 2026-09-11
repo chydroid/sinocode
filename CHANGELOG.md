@@ -4,6 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.260] - 2026-09-11
+
+### 新增：借鉴 Pi 的差距补齐（工具并行执行 / per-file 队列 / 提示词模板 / 工具意图日志 + 工具记忆）
+
+深入通读 Pi（Anthropic 开源编码智能体）`agent/src/harness` 源码后落地 4 项已验证差距，见 `.trae/documents/pi-gap-improve.md`（第三版）：
+
+- **差距 A（工具级并行执行 · 安全子集，`crates/cncoder-core/src/agent.rs`）**：把工具执行主循环重构为三阶段 `process_tool_calls`——Phase 1 逐项守卫检查（空工具名/JSON 解析/PreToolUse Hook/配置保护/沙箱/AgentMode/冷却/重复熔断/只读去重），Phase 2 全只读批用 `FuturesUnordered` 并发执行（结果按序号归位），写类或单调用仍串行，Phase 3 按原始索引顺序输出，`tool_result` 序列与 `tool_calls` 完全一致；只读工具无副作用故并发安全。
+- **差距 B（per-file 变更串行队列 · 新增 `crates/cncoder-core/src/file_mutation_queue.rs`）**：按规范化路径为每个文件维护异步互斥锁，`with_file_lock(path, fut)` 提供作用域锁，同一文件读写严格互斥、不同文件可并发——未来并行写文件的安全前提。
+- **差距 D（提示词模板 · 新增 `crates/cncoder-core/src/prompt_templates.rs`）**：扫描 `.cncoder/prompts/*.md` 的 YAML frontmatter（name/description/arguments）+ 正文参数替换（`$1/$@/$ARGUMENTS/${@:N}/${name}`），供模型/用户按名调用拼装上下文。
+- **差距 C（工具意图日志 + 操作级工具记忆 · 新增 `crates/cncoder-core/src/tool_intent_log.rs`）**：以 `tool_call_id` 为键、JSONL 落盘的工具意图日志，记录 `{tool_name, args_hash, replay, status}`；执行前写 `Pending`、完成后写 `Done`；`replay=Safe`（只读）与 `never`（写类）用于崩溃恢复分类；提供 `set_memo`/`load_memo` 支持工具跨崩溃保留自身进度（差距 C），为"工具意图日志 + 中断标记 + 安全重放"（差距一）提供数据基础。
+
+本版仅落地基础模块与只读并行安全子集；差距 C 的崩溃自动重放/中断注入消费方（差距一）、分支摘要（差距二）、故障切换可见（差距三b）留待后续。
+
 ## [CLI/GUI 1.0.259] - 2026-09-11
 
 ### 修复：工具调用失败提示重复工具名、且有时只显示无意义噪音行

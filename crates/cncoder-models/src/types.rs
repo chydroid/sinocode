@@ -546,6 +546,10 @@ pub struct ChatRequest {
     /// 扩展思考配置
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extended_thinking: Option<ExtendedThinkingConfig>,
+
+    /// 取消令牌（用于打断重试退避/等待网络恢复）。仅在内存传递，不参与序列化。
+    #[serde(skip)]
+    pub cancel_token: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl ChatRequest {
@@ -593,6 +597,7 @@ impl ChatRequest {
             stream: None,
             stop: None,
             extended_thinking: None,
+            cancel_token: None,
         }
     }
 
@@ -629,6 +634,12 @@ impl ChatRequest {
     /// 设置扩展思考配置
     pub fn with_extended_thinking(mut self, config: ExtendedThinkingConfig) -> Self {
         self.extended_thinking = Some(config);
+        self
+    }
+
+    /// 设置取消令牌（用于打断重试退避 / 等待网络恢复）
+    pub fn with_cancel_token(mut self, token: tokio_util::sync::CancellationToken) -> Self {
+        self.cancel_token = Some(token);
         self
     }
 }

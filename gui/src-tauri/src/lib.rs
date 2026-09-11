@@ -5343,6 +5343,7 @@ async fn test_connection(
         stream: Some(false),
         stop: None,
         extended_thinking: None,
+        cancel_token: None,
     };
 
     // 使用 tokio::time::timeout 限制测试请求时间（15 秒）

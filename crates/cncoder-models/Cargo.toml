@@ -12,6 +12,7 @@ repository = "https://github.com/cncoder-community/cncoder"
 tokio = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
+tokio-util = "0.7"
 
 # HTTP 客户端
 reqwest = { workspace = true }
