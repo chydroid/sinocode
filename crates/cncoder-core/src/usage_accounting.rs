@@ -574,11 +574,11 @@ pub fn reset_catalog() {
 mod tests {
     use super::*;
 
-    // 与 provider_activity 一致：全局锁序列化所有依赖 CNCODER_HOME 的测试
-    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    // R2.4-FIX：与 trajectory / restart_snapshot 共享 crate 级全局锁，
+    // 序列化所有依赖 CNCODER_HOME 的测试（此前各模块独立的 static 锁
+    // 互不互斥，跨模块并行时 CNCODER_HOME 被互相覆盖导致偶发失败）
     fn setup_isolated_home() -> (std::sync::MutexGuard<'static, ()>, tempfile::TempDir) {
-        let lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = crate::test_env_lock();
         let dir = tempfile::tempdir().expect("创建 tempdir 失败");
         std::env::set_var("CNCODER_HOME", dir.path());
         reset_catalog();

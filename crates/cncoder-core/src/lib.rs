@@ -410,3 +410,21 @@ pub fn spawn_session_backup_pruning_task(
         }
     });
 }
+
+// =============================================================================
+// 测试工具：全局环境变量锁
+// =============================================================================
+// R2.4-FIX：trajectory / usage_accounting / restart_snapshot 等模块的测试都会
+// 通过 std::env::set_var("CNCODER_HOME", ...) 修改进程级环境变量。此前各模块
+// 各自声明 static ENV_TEST_LOCK，互不共享，导致跨模块并行时互相覆盖
+// CNCODER_HOME，出现偶发失败（实测：trajectory::test_append_db_reopen_preserves_seq
+// 与 usage_accounting::test_append_multiple_dedup_projection 并行必失败、隔离必通过）。
+// 这里统一定义全局锁，所有依赖 CNCODER_HOME 的测试模块复用同一把锁。
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 获取全局环境变量测试锁（锁 poisoned 时自动恢复，避免单个测试 panic 阻塞后续）
+#[cfg(test)]
+pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}

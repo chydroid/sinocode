@@ -801,7 +801,13 @@ impl ToolExecutor {
                 .get(tool_name)
                 .ok_or_else(|| {
                     let suggestion = format_tool_suggestion(tool_name, &self.registry.names());
-                    ToolError::ToolNotFound(format!("{}{}", tool_name, suggestion))
+                    // R2.4-FIX：未找到工具时除了纠错建议，还明确告知"工具不存在，
+                    // 请使用工具清单中的名称"，避免模型把失败误解为参数问题而反复重试
+                    // 同一臆造名（实测会话：create_file 连续被调用）。
+                    ToolError::ToolNotFound(format!(
+                        "工具不存在: {}{}。请只使用工具清单中提供的工具名（详见工具定义），不要臆造或推测工具名。",
+                        tool_name, suggestion
+                    ))
                 })?;
 
             // 3.1 权限规则检查（对标 Claude Code 的 allow/deny/ask 系统）
@@ -4307,6 +4313,44 @@ fn levenshtein(a: &str, b: &str) -> usize {
 /// 从候选工具名中找出与 `requested` 编辑距离最近的若干个，阈值按名称长度缩放。
 /// 返回最多 3 个建议（按距离升序）。
 fn suggest_tool_names(requested: &str, candidates: &[String]) -> Vec<String> {
+    // R2.4-FIX：显式别名映射——模型常"想当然"臆造其他 AI 编程助手的工具名，
+    // 其与真实工具名的编辑距离可能超过模糊匹配阈值（如 create_file→write_file），
+    // 导致无建议、模型只能盲目重试。这里给出确定性的别名→真实工具映射，
+    // 命中时优先返回真实工具名，从根本上切断"调用不存在的工具"的循环。
+    const ALIASES: &[(&str, &str)] = &[
+        ("create_file", "write_file"),
+        ("create", "write_file"),
+        ("new_file", "write_file"),
+        ("make_file", "write_file"),
+        ("create_folder", "create_directory"),
+        ("create_dir", "create_directory"),
+        ("new_folder", "create_directory"),
+        ("mkdir", "create_directory"),
+        ("remove_file", "delete_file"),
+        ("rm", "delete_file"),
+        ("delete", "delete_file"),
+        ("modify", "edit_file"),
+        ("modify_file", "edit_file"),
+        ("find", "grep_search"),
+        ("search", "search_content"),
+        ("list", "list_directory"),
+        ("list_files", "list_directory"),
+        ("rename", "move_file"),
+        ("move", "move_file"),
+        ("copy", "copy_file"),
+        ("read", "read_file"),
+        ("open", "read_file"),
+        ("update_file", "edit_file"),
+    ];
+    let needle_lower = requested.to_ascii_lowercase();
+    for (alias, real) in ALIASES {
+        if needle_lower == *alias || needle_lower == *real {
+            if candidates.iter().any(|c| c == real) {
+                return vec![real.to_string()];
+            }
+        }
+    }
+
     let needle = requested.to_ascii_lowercase();
     let mut scored: Vec<(usize, &str)> = Vec::new();
     for candidate in candidates {

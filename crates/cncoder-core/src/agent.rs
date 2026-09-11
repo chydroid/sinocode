@@ -4203,6 +4203,42 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
     }
 
+    /// 检测"幽灵 MCP 服务器"：注册表中有其 `mcp__{server}__{tool}` 工具，
+    /// 但当前没有任何客户端连接的服务器（服务器未配置/连接失败/已移除且
+    /// 磁盘缓存残留）。这类工具暴露给模型后调用必失败（如
+    /// `mcp__Tavily_Search__tavily_search`），这里把它们找出来以便清理。
+    ///
+    /// # 参数
+    /// - `registry_names`: 注册表全部工具名
+    /// - `active_servers`: 当前实际连接的 MCP 服务器名（sanitized 形式）
+    ///
+    /// # 返回
+    /// 需要清理的服务器名列表（内部 `builtin_` 服务器始终存在，排除在外）
+    fn detect_ghost_mcp_servers(
+        registry_names: &[String],
+        active_servers: &HashSet<String>,
+    ) -> Vec<String> {
+        let mut ghost_servers: Vec<String> = Vec::new();
+        for name in registry_names {
+            if !name.starts_with("mcp__") {
+                continue;
+            }
+            // mcp__{server}__{tool}（服务器名可能含连字符/下划线，按前两段切分）
+            let rest = &name[5..];
+            let server = match rest.find("__") {
+                Some(idx) => &rest[..idx],
+                None => continue,
+            };
+            if server.starts_with("builtin_") {
+                continue;
+            }
+            if !active_servers.contains(server) && !ghost_servers.iter().any(|s| s == server) {
+                ghost_servers.push(server.to_string());
+            }
+        }
+        ghost_servers
+    }
+
     /// 刷新 MCP 工具到工具定义列表和注册表
     ///
     /// 从所有 MCP 客户端获取工具列表，并添加到 self.tools 中，
@@ -4219,6 +4255,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 只保留 registry 中的工具（移除之前添加的 MCP 工具定义）
         self.tools.retain(|t| registry_tool_names.contains(&t.function.name));
+
+        // R2.4-FIX：记录当前实际连接的 MCP 服务器（sanitized 形式）。
+        // 用于末尾清理"幽灵 MCP 工具"——服务器未配置/未连接/已移除时，
+        // 其 mcp__ 工具仍残留在 registry 与 self.tools 中，模型看到但调用
+        // 必然"未找到"（实测：mcp__Tavily_Search__tavily_search）。
+        let mut active_mcp_servers: HashSet<String> = HashSet::new();
 
         // 从 MCP 客户端获取工具，同时注册到 ToolRegistry
         if let Some(ref mcp_clients) = self.mcp_clients {
@@ -4240,6 +4282,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 // server_name() 是 O(1) 内存读取，无需拆分锁。
                 let mut client = client_arc.lock().await;
                 let server_name = client.server_name().to_string();
+                active_mcp_servers
+                    .insert(cncoder_tools::types::sanitize_tool_name(&server_name));
 
                 // 快速跳过不健康服务器（watchdog 已标记），避免 30s 超时等待
                 if !client.is_healthy() {
@@ -4327,6 +4371,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             if cache_dirty {
                 schema_cache.save();
             }
+        }
+
+        // R2.4-FIX：清理"幽灵 MCP 工具"——注册在 registry / self.tools 中但当前
+        // 没有任何客户端连接的 mcp__ 工具（服务器未配置、连接失败或已移除，且
+        // 磁盘缓存残留）。这类工具会暴露给模型但调用必然报"未找到"
+        // （实测：mcp__Tavily_Search__tavily_search），既浪费 token 又诱导模型
+        // 反复尝试。这里按 mcp__{server}__{tool} 解析服务器名，只清理
+        // 不在 active_mcp_servers 集合中的外部 MCP 服务器（内置 builtin_ 服务器
+        // 由 ToolRegistry 静态注册、始终存在，不在此列）。
+        let registry_names: Vec<String> = self.executor.registry().names();
+        let ghost_servers = Self::detect_ghost_mcp_servers(&registry_names, &active_mcp_servers);
+        for server in ghost_servers {
+            warn!(
+                "清理幽灵 MCP 服务器 '{}' 的工具（无客户端连接，从模型工具清单移除）",
+                server
+            );
+            self.executor.registry().unregister_mcp_tools(&server);
+            let prefix = format!("mcp__{}__", server);
+            self.tools.retain(|t| !t.function.name.starts_with(&prefix));
         }
 
         // 最终去重：确保 self.tools 中没有重复的工具名称
@@ -18846,6 +18909,52 @@ mod tests {
         assert!(rendered.contains("这是介绍"));
         assert!(rendered.contains("note-body"));
         assert!(rendered.contains("[/扩展动态资源]"));
+    }
+
+    /// R2.4-FIX 回归测试：detect_ghost_mcp_servers 应识别出"注册表有工具但
+    /// 无客户端连接"的幽灵 MCP 服务器（如 Tavily_Search），并放行正常服务器
+    /// 与内置 builtin_ 服务器。
+    #[test]
+    fn test_detect_ghost_mcp_servers() {
+        let registry_names = vec![
+            "read_file".to_string(),
+            "write_file".to_string(),
+            // 内置 github 服务器：静态注册、始终存在，不应被清理
+            "mcp__builtin_github__list_repos".to_string(),
+            // 活跃外部服务器：有客户端连接，不应被清理
+            "mcp__playwright__navigate".to_string(),
+            // 幽灵服务器：注册表有残留工具但无客户端连接（实测场景）
+            "mcp__Tavily_Search__tavily_search".to_string(),
+            "mcp__Tavily_Search__tavily_extract".to_string(),
+            // 另一个幽灵服务器（多工具应去重为一个服务器名）
+            "mcp__ghost_srv__tool_a".to_string(),
+            "mcp__ghost_srv__tool_b".to_string(),
+        ];
+        let active: HashSet<String> =
+            ["playwright", "builtin_github"].iter().map(|s| s.to_string()).collect();
+
+        let ghosts = AgentLoop::detect_ghost_mcp_servers(&registry_names, &active);
+        assert!(
+            ghosts.contains(&"Tavily_Search".to_string()),
+            "Tavily_Search 无客户端连接，应被识别为幽灵: {:?}",
+            ghosts
+        );
+        assert!(
+            ghosts.contains(&"ghost_srv".to_string()),
+            "ghost_srv 无客户端连接，应被识别为幽灵: {:?}",
+            ghosts
+        );
+        assert_eq!(ghosts.len(), 2, "不应包含内置/活跃服务器: {:?}", ghosts);
+        assert!(
+            !ghosts.iter().any(|s| s.starts_with("builtin_")),
+            "内置服务器不应被清理: {:?}",
+            ghosts
+        );
+        assert!(
+            !ghosts.iter().any(|s| s == "playwright"),
+            "活跃服务器不应被清理: {:?}",
+            ghosts
+        );
     }
 
     /// 回归测试：tool_calls_signature 必须区分不同工具调用、识别相同调用

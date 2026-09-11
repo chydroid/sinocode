@@ -897,9 +897,11 @@ todo_write({ todos: [
 
 ## 工具调用规范
 
+- **只能用工具清单中的工具名**：每个工具名由系统提供（`tool` 参数里的 function name），必须严格照抄，禁止臆造、拼写变体或"想当然"的别名。常见误区：创建文件用 `write_file`（不是 create_file）、创建目录用 `create_directory`（不是 mkdir/create_folder）、编辑用 `edit_file`/`multi_edit`（不是 modify）、删除用 `delete_file`、搜索用 `grep_search`/`search_content`（不是 find/search）。若清单中确实没有所需工具，用现有工具的合理组合完成，不要发明工具名。
 - file_path 必须是绝对路径
 - edit_file 的 old_string 必须与文件内容完全一致
 - 独立只读操作并行调用，写操作串行执行
+- **禁止重复全文读取**：同一文件已 read_file 过就不再重复全文读取；需要查看局部内容时用 `read_file_lines` 按行范围增量读取，避免每轮都把整个大文件重新读一遍（浪费 token）
 - run_command 确认操作系统后使用兼容命令（Windows用PowerShell语法，Unix用sh语法）
 - 禁止高危模式（rm -rf /、curl|sh、eval等），沙箱会拦截
 - 批量操作优先写脚本文件执行

@@ -4,6 +4,39 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.267] - 2026-09-12
+
+### 修复：最新会话剩余工具失败根因（Tavily 幽灵工具 / GitHub 401）
+
+对 `session_20260912020802` 的 188 次工具事件逐帧复盘，确认 1.0.266 已修复 web_fetch 403 / check_code_health / begin_edit_transaction 后，剩余失败根因并修复：
+
+- **mcp__Tavily_Search__tavily_search 幽灵工具（调用即"未注册"）**：该服务器未配置/未连接，但其 `mcp__` 工具名因磁盘缓存残留仍进入模型工具清单，模型看到就调用、调用必失败。**修复**：`refresh_mcp_tools` 末尾新增幽灵服务器检测（`detect_ghost_mcp_servers`），凡注册表中有 `mcp__{server}__{tool}` 但当前无任何客户端连接的服务器，一律从 registry 与工具清单清除（内置 `builtin_` 服务器始终放行）。新增单元测试 `test_detect_ghost_mcp_servers` 覆盖：幽灵服务器识别、多工具去重、内置/活跃服务器放行。[agent.rs](crates/cncoder-core/src/agent.rs)
+- **mcp__builtin_github__list_repos 401 Requires authentication**：未配置 GitHub 令牌时请求 `/user/repos` 必然 401，此前只透传 GitHub 原文，模型无法判断根因。**修复**：① 无 token 且未指定 owner 时**提前拦截**，不发起注定失败的请求，直接给出可操作引导（配置 GITHUB_TOKEN/GH_TOKEN，或指定公开 owner 走公开端点）；② 401/403 统一转成带【原因与修复】的错误；③ `list_repos` 工具描述明确标注认证前提。新增测试 `test_github_list_repos_no_token_preemptive_guide` / `test_github_api_error_401_has_guidance`。[builtin_mcp.rs](crates/cncoder-tools/src/builtin_mcp.rs)
+
+### 改进：减少模型臆造工具名（create_file 等）
+
+会话中模型臆造 `create_file`（真实名 `write_file`）、`begin_edit_transaction`（已移除）等不存在的工具名，报"工具不存在"后仍盲重试。三重修复从源头抑制：
+
+1. **确定性别名映射**：`suggest_tool_names` 内置 create_file→write_file、create_folder→create_directory、modify_file→edit_file、list_files→list_directory 等高频臆造名映射，命中直接给出真实工具名（编辑距离匹配覆盖不了的场景）。[executor.rs](crates/cncoder-tools/src/executor.rs)
+2. **未找到工具的错误信息升级**：由"工具不存在: xxx"升级为"工具不存在: xxx + 请只使用工具清单中提供的工具名，不要臆造或推测工具名"，切断"失败→误以为参数问题→重试同一臆造名"的循环。[executor.rs](crates/cncoder-tools/src/executor.rs)
+3. **系统提示显式约束**：工具调用规范新增"只能用工具清单中的工具名，禁止臆造/拼写变体/想当然别名"，并列出常见误区对照表。[context.rs](crates/cncoder-core/src/context.rs)
+
+新增集成测试 `test_unknown_tool_alias_suggests_real_tool` 覆盖 4 组臆造名→真实名建议。
+
+### 改进：禁止重复全文读取（会话实测 10 次重读同一文件）
+
+`session_20260912020802` 中 `ExamController.php` 被整文件读取 **10 次**（一次 multi_edit 失败引发连续 4 次整文件重读），composer.json/BaseModel.php 连续 3 次重复读。工具调用规范新增"禁止重复全文读取：已 read_file 过的文件不再重复全文读取，需要局部内容用 `read_file_lines` 按行范围增量读取"。[context.rs](crates/cncoder-core/src/context.rs)
+
+### 修复：单元测试跨模块并行偶发失败（共享 CNCODER_HOME 竞态）
+
+`cargo test -p cncoder-core` 全量并行时 `trajectory::test_append_db_reopen_preserves_seq` 与 `usage_accounting::test_append_multiple_dedup_projection` 必失败、隔离运行必通过。**根因**：三个模块（trajectory / usage_accounting / restart_snapshot）各自声明独立的 `static ENV_TEST_LOCK`，互不互斥，却都通过 `std::env::set_var("CNCODER_HOME", ...)` 修改进程级环境变量——并行时互相覆盖导致读错目录。**修复**：在 crate 根新增共享测试锁 `crate::test_env_lock()`，三个模块统一复用同一把锁。全量测试由"1957 通过 + 2 失败"恢复为 **1960 全部通过**。[lib.rs](crates/cncoder-core/src/lib.rs) / [trajectory.rs](crates/cncoder-core/src/trajectory.rs) / [usage_accounting.rs](crates/cncoder-core/src/usage_accounting.rs) / [restart_snapshot.rs](crates/cncoder-core/src/restart_snapshot.rs)
+
+### 验证
+
+- cncoder-tools：全量测试通过（含新增 3 个回归测试）。
+- cncoder-core：1960 项单元测试全部通过（含新增幽灵检测测试）。
+- 全工作区 `cargo check --workspace` 通过。
+
 ## [CLI/GUI 1.0.266] - 2026-09-12
 
 ### 修复：最新版实际会话暴露的三处工具失败

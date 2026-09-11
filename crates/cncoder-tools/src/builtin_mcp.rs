@@ -400,7 +400,7 @@ fn get_github_tools() -> Vec<McpTool> {
     vec![
         McpTool {
             name: "list_repos".to_string(),
-            description: "列出用户或组织的 GitHub 仓库。可指定 owner（用户名或组织名），不指定则列出当前用户仓库。".to_string(),
+            description: "列出用户或组织的 GitHub 仓库。可指定 owner（用户名或组织名）访问公开仓库（无需认证）；不指定 owner 则列出当前认证用户的仓库（需配置 GITHUB_TOKEN/GH_TOKEN 环境变量，否则会因未认证失败）。".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -523,13 +523,41 @@ async fn execute_github_api_get(path: &str) -> ToolResult<String> {
         })?;
 
     if !status.is_success() {
-        return Err(ToolError::ExecutionFailed {
-            tool: "github_api".to_string(),
-            message: format!("GitHub API 返回错误 ({}): {}", status.as_u16(), body),
-        });
+        return Err(github_api_error(status.as_u16(), &body));
     }
 
     Ok(body)
+}
+
+fn github_api_error(status: u16, body: &str) -> ToolError {
+    github_api_error_for_test(status, body)
+}
+
+/// 将 GitHub API 错误转换为带明确引导的错误信息（独立函数，便于测试直接调用）。
+///
+/// R2.4-FIX：401 时（未配置 GITHUB_TOKEN 却请求认证端点，如 list_repos 不带
+/// owner）此前只透传 GitHub 原文 "Requires authentication"，模型无法判断根因，
+/// 会重复尝试或换工具。这里给出可操作的修复指引，帮助模型一次调整到位。
+pub fn github_api_error_for_test(status: u16, body: &str) -> ToolError {
+    if status == 401 || status == 403 {
+        let token_hint = if std::env::var("GITHUB_TOKEN").is_ok() || std::env::var("GH_TOKEN").is_ok() {
+            "当前已配置 GITHUB_TOKEN/GH_TOKEN，但仍被拒绝，请检查令牌是否有效或已过期。"
+        } else {
+            "未检测到 GITHUB_TOKEN/GH_TOKEN 环境变量。请先配置令牌（GitHub → Settings → Developer settings → Personal access tokens），再重试；或改用公开端点（如 list_repos 时指定公开的 owner 参数访问公共仓库，无需认证）。"
+        };
+        ToolError::ExecutionFailed {
+            tool: "github_api".to_string(),
+            message: format!(
+                "GitHub API 返回错误 ({}): {}\n【原因与修复】{}",
+                status, body, token_hint
+            ),
+        }
+    } else {
+        ToolError::ExecutionFailed {
+            tool: "github_api".to_string(),
+            message: format!("GitHub API 返回错误 ({}): {}", status, body),
+        }
+    }
 }
 
 async fn execute_github_api_post(path: &str, body: &Value) -> ToolResult<String> {
@@ -562,10 +590,7 @@ async fn execute_github_api_post(path: &str, body: &Value) -> ToolResult<String>
         })?;
 
     if !status.is_success() {
-        return Err(ToolError::ExecutionFailed {
-            tool: "github_api".to_string(),
-            message: format!("GitHub API 返回错误 ({}): {}", status.as_u16(), body),
-        });
+        return Err(github_api_error(status.as_u16(), &body));
     }
 
     Ok(body)
@@ -583,6 +608,16 @@ async fn execute_github_tool(
             let path = if let Some(owner) = owner {
                 format!("/users/{}/repos?per_page={}&sort=updated", owner, per_page)
             } else {
+                // R2.4-FIX：未配置 token 时 /user/repos 必然 401。提前拦截并给出
+                // 明确引导，避免发起注定失败的网络请求、浪费时间和 token。
+                if get_github_token().is_none() {
+                    return Err(ToolError::ExecutionFailed {
+                        tool: "list_repos".to_string(),
+                        message: "未指定 owner 时 list_repos 需要认证（/user/repos）。当前未配置 GITHUB_TOKEN/GH_TOKEN 环境变量。\
+                         请配置令牌后重试，或改用公开端点：指定 owner 参数（如 \"owner\": \"octocat\"）访问公开仓库，无需认证。"
+                            .to_string(),
+                    });
+                }
                 format!("/user/repos?per_page={}&sort=updated", per_page)
             };
             let body = execute_github_api_get(&path).await?;

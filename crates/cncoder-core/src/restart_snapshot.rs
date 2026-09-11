@@ -289,14 +289,15 @@ mod tests {
     // R7-BUG-014 修复：多个测试通过 std::env::set_var("CNCODER_HOME", ...) 修改
     // 进程级环境变量，并行执行时互相干扰（A 设置后 B 覆盖，A 读取时得到 B 的路径）。
     // 用全局 Mutex 序列化所有依赖 CNCODER_HOME 的测试，确保同一时刻只有一个测试在运行。
-    // 注意：std::sync::Mutex 的 lock 在测试 panic 时会 poison，这里用 parking_lot
-    // 风格的 try_lock_for 不适用（std 没有），改为在 poison 时恢复（into_inner）。
-    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // R2.4-FIX：改用 crate 级共享锁（crate::test_env_lock），与 trajectory /
+    // usage_accounting 等同样依赖 CNCODER_HOME 的模块互斥，避免跨模块并行覆盖。
+    // 注意：std::sync::Mutex 的 lock 在测试 panic 时会 poison，这里在 poison 时
+    // 恢复（into_inner），避免一个测试 panic 阻塞后续所有测试。
 
     /// 获取环境变量测试锁，确保 CNCODER_HOME 相关测试串行执行
     /// 锁 poisoned 时自动恢复（避免一个测试 panic 阻塞后续所有测试）
     fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        crate::test_env_lock()
     }
 
     #[test]
