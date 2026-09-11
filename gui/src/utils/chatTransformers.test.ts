@@ -10,6 +10,8 @@ import {
   backfillOriginalTimestamps,
   appendEvents,
   markStaleRunningTools,
+  cleanToolErrorReason,
+  fallbackToolErrorText,
 } from "./chatTransformers";
 import { splitSummaryContent, stripSummaryMarkers } from "./summary";
 import type { AgentStreamEvent } from "../hooks/useAgent";
@@ -1243,6 +1245,57 @@ describe("appendEvents", () => {
       },
     ];
     expect(markStaleRunningTools(items, 150_000)).toBe(items);
+  });
+});
+
+// ============================================================================
+// cleanToolErrorReason：工具调用失败原因清洗
+// ============================================================================
+
+describe("cleanToolErrorReason", () => {
+  it("去掉「工具 <tool> 执行失败」冗余前缀（避免与卡片工具名重复）", () => {
+    expect(
+      cleanToolErrorReason("工具 mcp__Playwright__browser_navigate 执行失败: 工具执行超时xxx", "mcp__Playwright__browser_navigate")
+    ).toBe("工具执行超时xxx");
+  });
+
+  it("剥离 ANSI 控制码", () => {
+    expect(cleanToolErrorReason("a\u001b[2mb\u001b[22m\nc", "x")).toBe("ab\nc");
+  });
+
+  it("丢弃「### Error」/「**Error**」表头噪音，但保留「Error: <详情>」并去掉其前缀", () => {
+    const input =
+      "### Error\n" +
+      "Error: browserBackend.callTool: net::ERR_ABORTED at http://localhost:8099/_hover_test.html\n" +
+      "Call log:\n" +
+      "  - navigating to \"http://localhost:8099/_hover_test.html\"";
+    expect(cleanToolErrorReason(input, "x")).toBe(
+      "browserBackend.callTool: net::ERR_ABORTED at http://localhost:8099/_hover_test.html\nCall log:\n- navigating to \"http://localhost:8099/_hover_test.html\""
+    );
+  });
+
+  it("空原因/纯噪音返回空串（前端此时改用中性兜底文案）", () => {
+    expect(cleanToolErrorReason("", "x")).toBe("");
+    expect(cleanToolErrorReason("### Error\nError\n", "x")).toBe("");
+  });
+});
+
+// ============================================================================
+// fallbackToolErrorText：工具调用失败的中性兜底文案（不重复工具名）
+// ============================================================================
+
+describe("fallbackToolErrorText", () => {
+  it("读文件类工具返回「读{路径}未成功」，不重复工具名", () => {
+    expect(fallbackToolErrorText("read_file", "E:/a/b.php")).toBe("读E:/a/b.php未成功");
+    expect(fallbackToolErrorText("read_file_lines", "")).toBe("读取文件未成功");
+  });
+
+  it("其他工具无路径时返回不带工具名的「执行未成功」", () => {
+    expect(fallbackToolErrorText("mcp__Playwright__browser_navigate", "")).toBe("执行未成功");
+  });
+
+  it("其他工具有路径时返回「执行未成功（路径）」", () => {
+    expect(fallbackToolErrorText("run_command", "E:/a/b.php")).toBe("执行未成功（E:/a/b.php）");
   });
 });
 

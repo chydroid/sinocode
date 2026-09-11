@@ -4,6 +4,14 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.259] - 2026-09-11
+
+### 修复：工具调用失败提示重复工具名、且有时只显示无意义噪音行
+
+- **根因**：失败提示文案把工具名重复了（原始 `error_message` 带"工具 x 执行失败"前缀，又在工具卡片旁重复显示）；且清洗逻辑把"Error: <详情>"这类携带真实排错信息的行也一并过滤掉了（如 Playwright 浏览器导航失败的 `net::ERR_ABORTED`），导致只显示无意义的"Call log:"噪音行。
+- **修复（`gui/src/utils/chatTransformers.ts`）**：新增 `cleanToolErrorReason` / `fallbackToolErrorText`，彻底去掉"工具 x 执行失败"前缀以去重工具名；剥离 ANSI 控制码；只丢弃纯表头噪音（`### Error` 等），保留 `Error: <详情>` 并去掉其前缀，只暴露具体原因；无法给出原因时前端改用不带工具名的中性兜底文案（读文件类为"读{路径}未成功"，其余为"执行未成功"）。
+- **排障**：排查了 15:48 后两次 `mcp__Playwright__browser_navigate` 失败——①首次调用 30s 超时，根因是 Playwright 浏览器冷启动慢于 MCP 响应超时（瞬时、可重试，模型已自动重试）；②重试导航报 `net::ERR_ABORTED`，是上文超时后标签页残留导航状态导致的瞬时浏览器导航失败，非代码缺陷。此类失败为瞬时性，模型依赖 `should_retry` + 自动重试即可恢复。
+
 ## [CLI/GUI 1.0.258] - 2026-09-11
 
 ### 修复：插话后模型可能忘记继续原任务，提前结束本轮

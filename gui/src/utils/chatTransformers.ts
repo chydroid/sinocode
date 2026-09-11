@@ -1063,3 +1063,45 @@ export function appendEvents(
 
   return { items: newItems, streaming: currentBuilder ? builderToStreaming(currentBuilder) : null };
 }
+
+/**
+ * 清洗工具调用失败原因，供前端展示：
+ * 1) 去掉后端透传原因里冗余的「工具 <tool> 执行失败[:：] / 工具 '<tool>' 执行失败[:：]」前缀，
+ *    避免与工具调用卡片左侧的工具名重复；
+ * 2) 剥离 ANSI 控制码；
+ * 3) 丢弃纯表头噪音行（如 "### Error"/"**Error**"/"Error" 单独成行），
+ *    但保留 "Error: <具体详情>" 这类携带真实排错信息的行，并去掉其 "Error:" 前缀，
+ *    仅暴露具体原因（例如浏览器导航失败时保留 net::ERR_ABORTED 详情）。
+ */
+export function cleanToolErrorReason(reason: string, toolName: string): string {
+  let r = (reason || "").trim();
+  const name = String(toolName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  r = r.replace(
+    new RegExp(`^工具\\s+['\"]?${name}['\"]?\\s*执行失败\\s*[:：]?\\s*`, "i"),
+    ""
+  );
+  return r
+    .split("\n")
+    .map((line) => line.replace(/\u001b\[[0-9;]*m/g, "").trim())
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        // 纯表头噪音：markdown 标题 / 加粗 / 单独成行的 "Error"（可带冒号或破折号等装饰符）。
+        // 注意不能匹配 "Error: <详情>"，否则会误删真正的原因行。
+        !/^(?:#{1,6}|\*+|_+|-+|\[)[^\s:：]*\s*error\b[^\w\s]*$/i.test(line) &&
+        !/^error\s*[:：]*$/i.test(line)
+    )
+    .map((line) =>
+      // 去掉 "Error: / ERROR: <详情>" 的前缀噪音，仅保留详情本身
+      line.replace(/^(?:error|failure|错误)\s*[:：]\s*/i, "")
+    )
+    .join("\n");
+}
+
+/** 工具调用失败时的中性兜底文案：不重复工具名（工具名已在卡片 chip 显示）。 */
+export function fallbackToolErrorText(toolName: string, targetPath: string): string {
+  if (toolName === "read_file" || toolName === "read_file_lines") {
+    return targetPath ? `读${targetPath}未成功` : "读取文件未成功";
+  }
+  return targetPath ? `执行未成功（${targetPath}）` : "执行未成功";
+}

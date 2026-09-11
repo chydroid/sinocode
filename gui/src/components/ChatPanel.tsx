@@ -59,6 +59,8 @@ import {
   flushStreamingToItem,
   type StreamingAssistant,
   markStaleRunningTools,
+  cleanToolErrorReason,
+  fallbackToolErrorText,
 } from "../utils/chatTransformers";
 import {
   generateMockReasoningEvents,
@@ -1337,16 +1339,15 @@ const MessageItem = memo(
         // 避免醒目红色打断；致命错误（持久/未知/网络/超时等）仍保留红色警示。
         const softRecoverable = treatedAsError && item.recoverable === true;
         const hardError = treatedAsError && !softRecoverable;
-        // 工具调用失败原因：始终优先打印后端透传的具体 error_message；
-        // 无法得到具体原因时改用中性文案（读文件类工具回退为"读{真实路径}未成功"）。
+        // 工具调用失败原因：始终优先打印后端透传的具体 error_message（已清洗掉冗余
+        // 的「工具 X 执行失败」前缀与噪音行）；无法得到具体原因时改用中性文案
+        // （读文件类工具回退为"读{真实路径}未成功"，其余为不带工具名的"执行未成功"）。
         const errorReasonText = hardError || softRecoverable ? (item.errorReason || "") : "";
+        const displayReason = cleanToolErrorReason(errorReasonText, item.tool_name);
         const getFallbackErrorText = () => {
           if (!treatedAsError) return "";
           const fp = extractFilePaths(item.tool_args)[0] || "";
-          if (item.tool_name === "read_file" || item.tool_name === "read_file_lines") {
-            return fp ? `读${fp}未成功` : "读取文件未成功";
-          }
-          return fp ? `${item.tool_name}执行未成功（${fp}）` : `${item.tool_name}执行未成功`;
+          return fallbackToolErrorText(item.tool_name, fp);
         };
         // #5 冲突悬停说明：不再显示可视化角标（避免与工具图标重复），仅在整行悬停时提示
         const conflictTooltip = conflictFiles
@@ -1368,12 +1369,12 @@ const MessageItem = memo(
                 <span className={`font-mono ${item.status === "error" ? (selfCorrected || softRecoverable ? "text-text-secondary" : "text-error") : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
                 {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
                 {item.status === "success" && <span className="text-success">{t("chat.tool.success")}</span>}
-                {item.status === "error" && !selfCorrected && (errorReasonText ? (
+                {item.status === "error" && !selfCorrected && (displayReason ? (
                   <span
                     className={`inline-block max-w-[30em] truncate align-middle ${softRecoverable ? "text-text-secondary" : "text-error"}`}
-                    title={errorReasonText}
+                    title={displayReason}
                   >
-                    {t("chat.tool.error")}：{(errorReasonText.split("\n")[0] || "").trim()}
+                    {t("chat.tool.error")}：{(displayReason.split("\n")[0] || "").trim()}
                   </span>
                 ) : (
                   <span className="text-text-secondary">{getFallbackErrorText()}</span>
@@ -1396,12 +1397,12 @@ const MessageItem = memo(
                   </span>
                 )}
               </div>
-              {hardError || softRecoverable ? (errorReasonText && (
+              {!!displayReason && (
                 <div className={`px-3 py-1.5 text-xs border-t whitespace-pre-wrap break-words ${softRecoverable ? "border-border text-text-secondary" : "border-error/20 text-error/90"}`}>
                   <span className="font-medium mr-1">{t("chat.tool.error_reason")}</span>
-                  {errorReasonText}
+                  {displayReason}
                 </div>
-              )) : null}
+              )}
               {isExpanded && (
                 <div className="px-3 pb-2 text-xs font-mono text-text-secondary border-t border-border">
                   <div className="mt-1">
