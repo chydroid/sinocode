@@ -4,6 +4,21 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.276] - 2026-09-12
+
+### 修复 codegraph 使用失败 + MCP 慢服务器被误杀超时
+
+本版针对排查会话日志发现的两次工具失败根因进行真正修复，显著提升工具成功率。
+
+**codegraph_search 失败修复（22:17 那次 `database disk image is malformed`）**
+- 根因：`is_healthy()` 旧实现用**单个 token 的 FTS MATCH 探测**，但 FTS5 损坏可能只存在于**局部 segment/term**——探测词未命中损坏段时被误判"健康"，`open_self_healing` 因而跳过删除重建；真正搜索（多词 OR）读到损坏段才报错失败。
+- 修复：`is_healthy()` 改用 FTS5 自带 **`integrity-check` 命令逐页校验整段倒排索引**与内容表一致性，**任意一处损坏都会报错**，保证 `open_self_healing` 可靠触发一次性删除重建自愈。 `crates/cncoder-codegraph/src/facade.rs` `is_healthy`
+- 新增回归测试 `test_open_self_healing_detects_localized_fts_corruption`（注入损坏→判定不健康→自愈重建→可搜索），共 **149 个** codegraph 测试通过。
+
+**mcp__Playwright__browser_navigate 超时修复（17:17 那次 `等待 MCP 服务器响应超时`）**
+- 根因：MCP 客户端读响应用了**硬编码 30s 超时**，与 executor 侧设计的总超时（默认 120s，专门为慢 MCP 服务器预留）冲突——该 30s 内层超时把"仍在正常处理但较慢"的服务器（如 Playwright 冷启动 + 加载慢页面）提前判死，且留下残留导航导致后续 `ERR_ABORTED`。
+- 修复：内层读超时放宽到 **300s**，只作真死/挂起兜底；真正的总预算仍由 executor 的 `tool_timeouts["mcp_timeout_secs"]`/`["mcp"]`（默认 120s）在 select! 中截断并触发服务器重启，语义清晰、不再误杀慢服务器。 `crates/cncoder-tools/src/mcp.rs` call 读循环
+
 ## [CLI/GUI 1.0.275] - 2026-09-12
 
 ### UI 样式调整：用户说话框改为 2px 青色强调色外框

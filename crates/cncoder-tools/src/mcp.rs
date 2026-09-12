@@ -728,8 +728,15 @@ impl StdioMcpClient {
                 let mut line = String::new();
 
                 // 设置读取超时
+                //
+                // 该超时只用于兜底：服务器若为真死/挂起，最终由 executor 侧的总超时
+                // （tool_timeouts["mcp_timeout_secs"]/["mcp"]，默认 120s）截断并重启，
+                // 本层无需过早打断。故这里放宽到 300s，避免把一个"仍在正常处理但较慢"
+                // 的 MCP 服务器（如 Playwright 冷启动 + 加载慢页面，browser_navigate
+                // 曾因 30s 内未返回首行响应被误杀，报 `等待 MCP 服务器响应超时`）判为失败。
+                // 外层 executor 的 select! sleep 会在总预算到期时主动丢弃本 future。
                 let read_result = tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
+                    std::time::Duration::from_secs(300),
                     stdout_guard.read_line(&mut line),
                 )
                 .await

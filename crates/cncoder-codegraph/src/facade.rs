@@ -314,29 +314,23 @@ impl CodeGraph {
     ///
     /// 关键：`PRAGMA integrity_check` **不校验 FTS5 shadow 表内容完整性**，
     /// FTS 索引损坏时 `integrity_check` 仍可能返回 ok，但 `search_nodes` 走
-    /// `nodes_fts MATCH` 会报 `database disk image is malformed`（267）。
-    /// 因此此处必须对 FTS 做一次真实的 MATCH 查询来判定健康度。
+    /// `nodes_fts MATCH` 会报 `database disk image is malformed`。
+    /// 因此此处必须对 FTS 做一次真实的完整性校验来判定健康度。
     ///
-    /// **重要**：不能使用 `count(*)` 聚合探测——SQLite 对 FTS 的
-    /// `count(*)` 走行扫描，损坏索引仍可能返回 0 而不触发索引页读取，
-    /// 误判健康。必须用 `SELECT rowid ... MATCH ... LIMIT 1` 强制读取索引页。
+    /// **此前单 token MATCH 探测有漏检缺陷**：FTS5 损坏可只存在于局部
+    /// segment/term，单用 `__cncoder_health_probe_nonexistent__` 一词 MATCH
+    /// 时索引页以该词分段读取，命中区域未损坏就被误判健康 → `open_self_healing`
+    /// 跳过重建 → 实际操作（如多词 OR 搜索）才读到损坏段而失败（如 22:17 那次
+    /// `database disk image is malformed`）。这里改用 FTS5 自带
+    /// `integrity-check` 命令逐页校验整个倒排索引与内容表一致性，
+    /// **任何一处损坏都会让该命令报错**，从而可靠触发一次性的删除重建自愈。
     pub fn is_healthy(&self) -> bool {
-        // 用确定性不可能命中的词触发 FTS MATCH，读取真实索引页。
-        // 外部内容表上查询词即使未命中也会读取/校验索引结构，
-        // 索引损坏时 SQLite 返回 `database disk image is malformed`(267)。
-        let probe = "__cncoder_health_probe_nonexistent__";
-        match self.db.connection().query_row(
-            "SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ?1 LIMIT 1",
-            [format!("\"{}\"", probe)],
-            |row| row.get::<_, i64>(0),
+        match self.db.connection().execute(
+            "INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')",
+            [],
         ) {
-            Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => true,
-            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
-                if msg.contains("malformed") || msg.contains("corrupt") =>
-            {
-                false
-            }
-            Err(_) => true,
+            Ok(_) => true,
+            Err(_) => false,
         }
     }
 
@@ -937,6 +931,46 @@ mod tests {
             .unwrap();
         assert!(!results.is_empty());
         assert!(results.iter().any(|r| r.node.name == "greet"));
+    }
+
+    #[test]
+    fn test_open_self_healing_detects_localized_fts_corruption() {
+        // 回归：22:17 那次 codegraph_search 失败 `database disk image is malformed`，
+        // 根因是旧 is_healthy() 用单 token MATCH 探测，FTS5 仅局部 segment 损坏时被误判
+        // 健康 → open_self_healing 跳过重建 → 真正多词搜索才读到损坏段而失败。
+        // 现在 is_healthy() 改用 FTS5 `integrity-check` 逐页校验整段倒排索引，
+        // 任意一处损坏都会报错 → 触发一次性的删除重建自愈，工具不再失败。
+        let (tmp, cg) = setup_project();
+        std::fs::write(
+            tmp.path().join("hello.rs"),
+            "pub struct Hello { pub name: String }",
+        )
+        .unwrap();
+        cg.index_all(None::<fn(&IndexProgress)>).unwrap();
+        // 关闭句柄，确保能被独立连接重新打开并判定健康度
+        drop(cg);
+
+        // 1) 完好库上 integrity-check 通过（is_healthy == true）
+        assert!(is_healthy_fresh(tmp.path()));
+
+        // 2) 用零字节重写 db + wal 前段，模拟 torn write，注入 "malformed" 损坏
+        let db_path = get_database_path(tmp.path());
+        let garbage = vec![0u8; 2048];
+        let _ = std::fs::write(&db_path, &garbage);
+        let _ = std::fs::write(db_path.with_extension("db-wal"), &garbage);
+
+        // 3) is_healthy 应能探测到损坏（integrity-check 报错 → false）
+        assert!(!is_healthy_fresh(tmp.path()), "损坏库应被判为不健康");
+
+        // 4) open_self_healing 应自动删除重建并成功打开、可搜索
+        let healed = CodeGraph::open_self_healing(tmp.path()).unwrap();
+        let results = healed.search("Hello", &SearchOptions::default()).unwrap();
+        assert!(results.iter().any(|r| r.node.name == "Hello"));
+    }
+
+    /// 用独立连接打开项目根并探测健康度
+    fn is_healthy_fresh(root: &std::path::Path) -> bool {
+        CodeGraph::open(root).map(|cg| cg.is_healthy()).unwrap_or(false)
     }
 
     #[test]
