@@ -4,6 +4,31 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.272] - 2026-09-12
+
+### 任务完成总结稳定格式化 + token 统计兜底根治
+
+本版彻底修复「任务结束后的任务完成总结，有时正常格式化并带本轮 token 统计、有时只有未格式化的总结且缺 token 统计」的间歇性问题。
+
+**1. 收官兜底从「仅 isLoading 时」改为「每次 running→done 迁移必然执行」** `ChatPanel.tsx`
+
+- 原兜底 effect 用 `if (!session.isLoading) return` 作守卫，而正常 `done` 路径里上一 effect 已把 `isLoading` 置为 false，导致最终确定性收官在 `done` 路径成为 no-op——一旦 `done` 分支的注入被竞态吞掉（rAF 批量边界 / Tauri drain 模式 2 秒超时 / 事件分批拆分），总结就未格式化且无统计，且无任何挽救。
+- 改为通过 `prevRunningRef` 检测「曾经运行 → 现在结束」的迁移，对真正结束的那一轮**无条件**调用 `finalizeFinishedTurn`，并收敛到本轮实际运行的会话（`runId`）。
+- `finalizeFinishedTurn` 内建去重守卫：`done` 已正确处理时是纯 no-op，不会重复注入 `<summary-start>` / 任务完成卡片 / 📊 统计行；未处理时则补全，形成独立于 `done` 的第二道确定性保险。
+
+**2. 修复 `finalizeFinishedTurn` 的类型错误** `chatTransformers.ts`
+
+- 索引访问 `copy[lastAssistantIdx]` 重新展开为联合类型，`content` 属性不存在于 `ToolCallDisplayItem`，导致 `tsc` 报错（此前被 vite/esbuild 构建掩盖）。
+- 改为使用已被收窄的 `last` 变体构造替换项，`tsc` 通过。
+
+**3. 修复测试遗漏的导入** `chatTransformers.test.ts`
+
+- `finalizeFinishedTurn` 测试用例已存在但漏了 import，导致 3 个用例 `ReferenceError`；补上后 124 个转换/摘要测试全部通过。
+
+**4. 解除 `tsc` 构建阻塞** `tsconfig.json`
+
+- TS 5.9.3 将 `baseUrl` 标记为弃用并报错 `TS5101`，阻塞 `npm run build` 的 `tsc` 步骤；移除冗余 `baseUrl`，`paths` 改为相对写法 `./src/*`，完整构建（`tsc && vite build`）恢复正常。
+
 ## [CLI/GUI 1.0.271] - 2026-09-12
 
 ### codegraph 集成细节补全（对照原版 E:\develop\codegraph）

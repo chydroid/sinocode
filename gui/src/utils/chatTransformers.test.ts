@@ -12,6 +12,7 @@ import {
   markStaleRunningTools,
   cleanToolErrorReason,
   fallbackToolErrorText,
+  finalizeFinishedTurn,
 } from "./chatTransformers";
 import { splitSummaryContent, stripSummaryMarkers } from "./summary";
 import type { AgentStreamEvent } from "../hooks/useAgent";
@@ -1399,5 +1400,84 @@ describe("backfillOriginalTimestamps", () => {
     // tool_call 项原样保留
     expect(out[1]).toBe(items[1]);
     expect((out[2] as { timestamp?: string }).timestamp).toBe("2026-07-02T09:01:00Z");
+  });
+
+  it("finalizeFinishedTurn：done 之外的收尾（无 done 事件）也能注入 <summary-start> 并补统计行", () => {
+    // 模拟真实故障时序：流式总结 + 工具调用已入 items，但 run 以非 done 路径结束
+    // （如后端 Error 只发 session_stats 不发 done、中止、超时重置）。
+    // 此时 appendEvents 的 done 分支未执行 → 修复前总结未格式化、统计缺失。
+    const base: ChatDisplayItem[] = [
+      { type: "user", content: "帮我修复 bug" },
+      { type: "tool_call", call_id: "c1", tool_name: "edit_file", status: "success" },
+      { type: "assistant", content: "Bug已修复，问题已解决" },
+    ];
+    const finalized = finalizeFinishedTurn(base, {
+      total_input_tokens: 1000,
+      total_output_tokens: 500,
+      total_cost_usd: 0.001,
+      tool_call_count: 1,
+      iteration_count: 3,
+    });
+    const assistants = finalized.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants).toHaveLength(1);
+    // 总结被格式化（注入 <summary-start>）
+    expect(assistants[0].content.trimStart().startsWith("<summary-start>")).toBe(true);
+    // token 统计可见
+    const stats = finalized.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "system" }> =>
+        i.type === "system" && i.content.startsWith("📊")
+    );
+    expect(stats).toHaveLength(1);
+    expect(stats[0].content).toContain("1 次工具调用");
+    // 任务完成卡片存在
+    expect(finalized.some((i) => i.type === "task_summary")).toBe(true);
+  });
+
+  it("finalizeFinishedTurn：done 已正常处理时是 no-op（不重复注入/统计）", () => {
+    // 模拟 done 分支已工作的结果：最后一个 assistant 已带 <summary-start>，
+    // 且已有 📊 统计行与 task_summary 卡片。
+    const base: ChatDisplayItem[] = [
+      { type: "user", content: "帮我改功能" },
+      { type: "tool_call", call_id: "c1", tool_name: "edit_file", status: "success" },
+      { type: "assistant", content: "<summary-start>\n## 任务完成\n功能已实现" },
+      { type: "system", content: "📊 本轮对话：输入100 / 输出50 tokens，1 次工具调用" },
+      { type: "task_summary" },
+    ];
+    const before = JSON.stringify(base);
+    const finalized = finalizeFinishedTurn(base, {
+      total_input_tokens: 100,
+      total_output_tokens: 50,
+      total_cost_usd: 0,
+      tool_call_count: 1,
+      iteration_count: 1,
+    });
+    expect(JSON.stringify(finalized)).toBe(before);
+  });
+
+  it("finalizeFinishedTurn：无工具调用的纯问答不注入 <summary-start>，但补统计行", () => {
+    const base: ChatDisplayItem[] = [
+      { type: "user", content: "2+2=?" },
+      { type: "assistant", content: "答案是 4" },
+    ];
+    const finalized = finalizeFinishedTurn(base, {
+      total_input_tokens: 88,
+      total_output_tokens: 12,
+      total_cost_usd: 0,
+      tool_call_count: 0,
+      iteration_count: 1,
+    });
+    const assistants = finalized.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants[0].content.trimStart().startsWith("<summary-start>")).toBe(false);
+    expect(finalized.some((i) => i.type === "task_summary")).toBe(false);
+    const stats = finalized.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "system" }> =>
+        i.type === "system" && i.content.startsWith("📊")
+    );
+    expect(stats).toHaveLength(1);
+    expect(stats[0].content).toContain("输入88");
   });
 });

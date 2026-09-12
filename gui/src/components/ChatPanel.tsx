@@ -57,6 +57,7 @@ import {
   backfillOriginalTimestamps,
   appendEvents,
   flushStreamingToItem,
+  finalizeFinishedTurn,
   type StreamingAssistant,
   markStaleRunningTools,
   cleanToolErrorReason,
@@ -2938,53 +2939,76 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
   }, [agent.events, agent.droppedEventCount, agent.isRunning, activeSessionId]);
 
-  // 独立处理 isRunning 变为 false 时的状态清理
-  // 当 stopInference 被调用但后端未发出新事件时（如 abort 后无残余事件），
-  // 上面的 useEffect 会因 events 无增长而早返回，导致 isLoading 永远为 true、spinner 永久旋转。
-  // 此 effect 确保无论是否有新事件，isRunning=false 时都会清理 loading 状态。
-  // 注意：清理时把残留的流式内容冲刷为正式消息，而非直接丢弃——正常完成路径
-  // 已由 done 事件（useAgent 同步冲刷）处理，此处兜底异常终止/超时等无终止事件的场景。
+  // 独立处理 isRunning 从 true 变为 false 时的状态清理。
+  //
+  // 背景：上一 effect（agent.events 驱动）只在收到新事件时才 appendEvents；一旦本轮
+  // 以 done 之外的方式收尾（后端 Error 只发 SessionStats 不发 Done、用户中止、超时自动
+  // 重置、rAF 批量边界、Tauri drain 模式 2 秒超时竞态等），或 done 事件虽到达却因竞态
+  // 未被上一 effect 正常注入，就会出现「任务总结未格式化 + 本轮 token 统计缺失」。
+  //
+  // 本 effect 采用 running→done 迁移检测，对真正结束的那一轮进行【确定性收官】：
+  //   - 把残留的流式内容冲刷为正式消息（复用 alreadyFlushed 防重复，避免与 done 分支重复）；
+  //   - 无条件调用 finalizeFinishedTurn，保证最后一个助手消息被格式化（注入 <summary-start>）
+  //     且本轮 token 统计行始终可见。
+  // 因此无论 done/SessionStats 事件是否已正确处理，收尾必定发生；finalizeFinishedTurn 的
+  // 内建去重守卫使它在 done 已正确处理时是纯 no-op，不会重复注入。
+  const prevRunningRef = useRef(agent.isRunning);
   useEffect(() => {
-    if (!agent.isRunning) {
-      setSessions((prev) =>
-        prev.map((session) => {
-          if (!session.isLoading) return session;
-          const sa = session.streamingAssistant;
-          if (sa && (sa.content || sa.reasoning)) {
-            // R1.0.246：防重复 flush（done 事件已在 appendEvents 里 flush）
-            // 检查 displayItems 末尾是否已包含相同流式内容
-            const saContent = (sa.content || "").trim();
-            const saReasoning = (sa.reasoning || "").trim();
-            const lastIdx = session.displayItems.length - 1;
-            const last = lastIdx >= 0 ? session.displayItems[lastIdx] : null;
-            let alreadyFlushed = false;
-            if (last && last.type === "assistant") {
-              const lastContent = (last.content || "").trim();
-              const lastReasoning = (last as any).reasoning || "";
-              if (saContent.length > 0 && lastContent.includes(saContent.slice(0, Math.min(40, saContent.length))) && lastContent.length >= saContent.length) {
-                alreadyFlushed = true;
-              }
-              if (saReasoning.length > 0 && lastReasoning.includes(saReasoning)) {
-                alreadyFlushed = true;
-              }
+    const wasRunning = prevRunningRef.current;
+    prevRunningRef.current = agent.isRunning;
+    // 仅在「曾经运行 → 现在结束」的迁移时收尾；挂载/会话加载时 isRunning 恒为 false，不处理。
+    if (!wasRunning || agent.isRunning) return;
+
+    const runId = runningSessionIdRef.current || activeSessionId;
+    const fallbackStats = {
+      total_input_tokens: agent.inputTokenCount,
+      total_output_tokens: agent.outputTokenCount,
+      total_cost_usd: agent.cost,
+      tool_call_count: agent.toolCallCount,
+      iteration_count: agent.currentIteration,
+    };
+    setSessions((prev) =>
+      prev.map((session) => {
+        // 只收官本轮实际运行的会话；其他会话保持原样。
+        if (session.id !== runId) return session;
+        const sa = session.streamingAssistant;
+        let nextItems = session.displayItems;
+        if (sa && (sa.content || sa.reasoning)) {
+          // R1.0.246：防重复 flush（done 事件已在 appendEvents 里 flush）
+          // 检查 displayItems 末尾是否已包含相同流式内容
+          const saContent = (sa.content || "").trim();
+          const saReasoning = (sa.reasoning || "").trim();
+          const lastIdx = session.displayItems.length - 1;
+          const last = lastIdx >= 0 ? session.displayItems[lastIdx] : null;
+          let alreadyFlushed = false;
+          if (last && last.type === "assistant") {
+            const lastContent = (last.content || "").trim();
+            const lastReasoning = (last as any).reasoning || "";
+            if (saContent.length > 0 && lastContent.includes(saContent.slice(0, Math.min(40, saContent.length))) && lastContent.length >= saContent.length) {
+              alreadyFlushed = true;
             }
-            if (alreadyFlushed) {
-              return { ...session, isLoading: false, streamingAssistant: null };
+            if (saReasoning.length > 0 && lastReasoning.includes(saReasoning)) {
+              alreadyFlushed = true;
             }
-            const flushed = flushStreamingToItem(sa, new Date().toISOString());
-            return {
-              ...session,
-              isLoading: false,
-              displayItems: [...session.displayItems, flushed],
-              streamingAssistant: null,
-            };
           }
-          return { ...session, isLoading: false, streamingAssistant: null };
-        })
-      );
-      runningSessionIdRef.current = null;
-    }
-  }, [agent.isRunning]);
+          if (!alreadyFlushed) {
+            const flushed = flushStreamingToItem(sa, new Date().toISOString());
+            nextItems = [...session.displayItems, flushed];
+          }
+        }
+        // 确定性收官：即使 done/SessionStats 事件缺失或未被上一 effect 正常处理，
+        // 也确保总结被格式化且本轮 token 统计始终可见（内建去重，done 已处理时为 no-op）。
+        const finalized = finalizeFinishedTurn(nextItems, fallbackStats);
+        return {
+          ...session,
+          isLoading: false,
+          streamingAssistant: null,
+          displayItems: finalized,
+        };
+      })
+    );
+    runningSessionIdRef.current = null;
+  }, [agent.isRunning, activeSessionId]);
 
   // QueuedMessages: 补充消息(steering)状态推进
   // - 运行期间，一旦 Agent 在该补充消息之后产出新内容/工具调用，视为已消费 → pending→received。

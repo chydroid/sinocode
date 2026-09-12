@@ -1094,6 +1094,98 @@ export function appendEvents(
 }
 
 /**
+ * 任务收官兜底：把 displayItems 确定性收尾为一轮「任务完成」。
+ *
+ * 为什么需要：总结格式化（注入 `<summary-start>`）与 token 统计行的注入，原本
+ * 都捆绑在 `appendEvents` 的 `done` 事件分支里。一旦 run 以 **done 之外的路径**收尾
+ * —— 后端 Error 路径只发 SessionStats 不发 Done、用户中止、超时自动重置、rAF 批量
+ * 边界跳过 done 等 —— `done` 分支就不执行，于是最后一个助手消息保持未格式化（无
+ * `<summary-start>`），且本轮统计行缺失。这正是一次性修复「有时总结未格式化且无
+ * token 统计」的根治点。
+ *
+ * 本函数由 ChatPanel 的 isRunning→false 兜底 effect 调用，作为独立于 `done` 的
+ * 第二道保险。内部采用与 appendEvents done 分支相同的去重守卫：
+ *   - 不会重复注入：已有 `<summary-start>`/`<interrupt-start>` 不再前置；
+ *   - 不会重复统计：最后一个 user 之后已有 📊 行则跳过；
+ *   - 已有 task_summary 卡片则不重复添加。
+ * 因此 done 已被正常处理时，本函数是 no-op，不会破坏既有展示。
+ */
+export function finalizeFinishedTurn(
+  items: ChatDisplayItem[],
+  fallbackStats?: {
+    total_input_tokens: number;
+    total_output_tokens: number;
+    total_cost_usd: number;
+    tool_call_count: number;
+    iteration_count: number;
+    elapsed_duration_ms?: number;
+  }
+): ChatDisplayItem[] {
+  let out = items;
+
+  const lastUserIdx = [...out.keys()].reverse().find((i) => out[i].type === "user");
+  const hadToolCalls = out.some(
+    (item, i) => item.type === "tool_call" && (lastUserIdx === undefined || i > lastUserIdx)
+  );
+
+  // 1) 工具调用式轮次：为最后一个助手消息（任务总结）补 <summary-start> 标志，保证格式化。
+  if (hadToolCalls) {
+    const lastAssistantIdx = [...out.keys()]
+      .reverse()
+      .find((i) => out[i].type === "assistant");
+    if (lastAssistantIdx !== undefined) {
+      const last = out[lastAssistantIdx];
+      if (
+        last.type === "assistant" &&
+        !last.content.trimStart().startsWith("<summary-start>") &&
+        !last.content.trimStart().startsWith("<interrupt-start>")
+      ) {
+        // last 已收窄为 assistant 变体，直接用其构造替换项，避免索引访问重新展开为联合类型
+        const copy = out.slice();
+        copy[lastAssistantIdx] = {
+          ...last,
+          content: `<summary-start>\n${last.content}`,
+        };
+        out = copy;
+      }
+    }
+  }
+
+  // 2) 任务完成卡片（与 done 分支一致：去重，避免 session_stats 等事件插入破坏去重）
+  if (hadToolCalls && !out.some((item) => item.type === "task_summary")) {
+    out = [...out, { type: "task_summary" }];
+  }
+
+  // 3) token 统计行：本轮最后一个 user 之后没有 📊 行时，用 fallbackStats 补一条。
+  if (fallbackStats) {
+    const lu = [...out.keys()].reverse().find((i) => out[i].type === "user");
+    const hasStatsAfterUser = out.some(
+      (item, i) =>
+        item.type === "system" &&
+        (item.content || "").startsWith("📊") &&
+        (lu === undefined || i > lu)
+    );
+    if (!hasStatsAfterUser) {
+      const elapsedStr =
+        fallbackStats.elapsed_duration_ms && fallbackStats.elapsed_duration_ms > 0
+          ? `，任务耗时：${Math.floor(fallbackStats.elapsed_duration_ms / 60000)}分${Math.floor(
+              (fallbackStats.elapsed_duration_ms % 60000) / 1000
+            )}秒`
+          : "";
+      out = [
+        ...out,
+        {
+          type: "system" as const,
+          content: `📊 本轮对话：输入${(fallbackStats.total_input_tokens ?? 0).toLocaleString()} / 输出${(fallbackStats.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(fallbackStats.total_cost_usd ?? 0).toFixed(4)}，${fallbackStats.tool_call_count ?? 0} 次工具调用、${fallbackStats.iteration_count ?? 0} 轮迭代${elapsedStr}`,
+        },
+      ];
+    }
+  }
+
+  return out;
+}
+
+/**
  * 清洗工具调用失败原因，供前端展示：
  * 1) 去掉后端透传原因里冗余的「工具 <tool> 执行失败[:：] / 工具 '<tool>' 执行失败[:：]」前缀，
  *    避免与工具调用卡片左侧的工具名重复；
