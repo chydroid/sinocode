@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.275] - 2026-09-12
+
+### UI 样式调整：用户说话框改为 2px 青色强调色外框
+
+- 用户说话框由 3px 橙色外框调整为 **2px 宽度的青色强调色（accent）外框**（跟随主题 `--accent`，浅色/深色/暗色主题自适应），去除背景色。 `ChatPanel.tsx`
+
 ## [CLI/GUI 1.0.274] - 2026-09-12
 
 ### UI 样式调整：用户说话框改为 3px 橙色外框
