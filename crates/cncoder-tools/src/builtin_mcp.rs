@@ -543,7 +543,9 @@ pub fn github_api_error_for_test(status: u16, body: &str) -> ToolError {
         let token_hint = if std::env::var("GITHUB_TOKEN").is_ok() || std::env::var("GH_TOKEN").is_ok() {
             "当前已配置 GITHUB_TOKEN/GH_TOKEN，但仍被拒绝，请检查令牌是否有效或已过期。"
         } else {
-            "未检测到 GITHUB_TOKEN/GH_TOKEN 环境变量。请先配置令牌（GitHub → Settings → Developer settings → Personal access tokens），再重试；或改用公开端点（如 list_repos 时指定公开的 owner 参数访问公共仓库，无需认证）。"
+            "未检测到 GITHUB_TOKEN/GH_TOKEN 环境变量。请先配置令牌（GitHub → Settings → Developer settings → Personal access tokens），\
+             \n  将 `GITHUB_TOKEN=你的token` 写入项目根目录 `.env` 或用户全局 `~/.cncoder/.env`（推荐用全局文件）后重启 CnCoder；\
+             \n  或指定公开的 owner/repo 等参数访问公共仓库，无需认证。"
         };
         ToolError::ExecutionFailed {
             tool: "github_api".to_string(),
@@ -613,8 +615,10 @@ async fn execute_github_tool(
                 if get_github_token().is_none() {
                     return Err(ToolError::ExecutionFailed {
                         tool: "list_repos".to_string(),
-                        message: "未指定 owner 时 list_repos 需要认证（/user/repos）。当前未配置 GITHUB_TOKEN/GH_TOKEN 环境变量。\
-                         请配置令牌后重试，或改用公开端点：指定 owner 参数（如 \"owner\": \"octocat\"）访问公开仓库，无需认证。"
+                        message: "未指定 owner 时 list_repos 需要认证（/user/repos）。当前未配置 GITHUB_TOKEN/GH_TOKEN。\
+                          GitHub 内置需要认证的工具暂不可用，请先配置令牌后重试：\
+                          \n  ① 在项目根目录 `.env` 或用户全局 `~/.cncoder/.env` 中写入 `GITHUB_TOKEN=你的token`（推荐用全局文件，所有项目生效），然后重启 CnCoder；\
+                          \n  ② 或改用公开端点：指定 owner 参数（如 \"owner\": \"octocat\"）访问公开仓库，无需认证。"
                             .to_string(),
                     });
                 }

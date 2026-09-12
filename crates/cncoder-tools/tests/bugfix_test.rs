@@ -610,3 +610,118 @@ fn test_github_api_error_401_has_guidance() {
     assert!(msg.contains("原因与修复"), "应包含原因与修复: {}", msg);
 }
 
+// =============================================================================
+// R2.4-ENH：内置 MCP 服务器功能可用性验证
+// =============================================================================
+// 覆盖内置 memory / sqlite / github 三类服务器的代表工具，验证可用性。
+
+/// 内置 builtin_memory：remember → recall → search → list → forget 全链路
+#[tokio::test]
+async fn test_builtin_memory_crud_works() {
+    let tmp = tempfile::tempdir().unwrap();
+    let executor = create_executor(tmp.path());
+    let key = format!("test_key_{}", std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+
+    let r = executor
+        .execute("mcp__builtin_memory__remember", &serde_json::json!({
+            "key": key, "value": "hello", "tags": ["test"]
+        }))
+        .await;
+    assert!(r.is_ok(), "remember 应成功: {:?}", r.err());
+
+    let r = executor
+        .execute("mcp__builtin_memory__recall", &serde_json::json!({"key": key}))
+        .await;
+    assert!(r.is_ok(), "recall 应成功: {:?}", r.err());
+    assert!(format!("{:?}", r.unwrap()).contains("hello"), "recall 应返回存入值");
+
+    let r = executor
+        .execute("mcp__builtin_memory__search_memories", &serde_json::json!({"query": "hello"}))
+        .await;
+    assert!(r.is_ok(), "search 应成功: {:?}", r.err());
+
+    let r = executor
+        .execute("mcp__builtin_memory__list_memories", &serde_json::json!({}))
+        .await;
+    assert!(r.is_ok(), "list 应成功: {:?}", r.err());
+
+    let r = executor
+        .execute("mcp__builtin_memory__forget", &serde_json::json!({"key": key}))
+        .await;
+    assert!(r.is_ok(), "forget 应成功: {:?}", r.err());
+}
+
+/// 内置 builtin_sqlite：用 rusqlite 预建数据，走只读 query/list_tables/describe_table
+#[tokio::test]
+async fn test_builtin_sqlite_query_works() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("test.db");
+    let db_str = db_path.to_string_lossy().to_string();
+
+    // 预建带数据的库（sqlite 内置工具是只读的，建表必须由外部完成）
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users(name) VALUES('alice');",
+        )
+        .unwrap();
+    }
+    let _tmp = tmp;
+
+    // list_tables 验证
+    let r = executor_create_and_setup().execute(
+        "mcp__builtin_sqlite__list_tables",
+        &serde_json::json!({"database_path": db_str}),
+    ).await;
+    assert!(r.is_ok(), "list_tables 应成功: {:?}", r.err());
+    assert!(format!("{:?}", r.unwrap()).contains("users"), "应列出 users 表");
+
+    // 只读 SELECT 查询验证
+    let r = executor_create_and_setup().execute(
+        "mcp__builtin_sqlite__query",
+        &serde_json::json!({
+            "database_path": db_str,
+            "sql": "SELECT * FROM users"
+        }),
+    ).await;
+    assert!(r.is_ok(), "SELECT 应成功: {:?}", r.err());
+    assert!(format!("{:?}", r.unwrap()).contains("alice"), "查询应返回插入的数据");
+
+    // describe_table 验证
+    let r = executor_create_and_setup().execute(
+        "mcp__builtin_sqlite__describe_table",
+        &serde_json::json!({"database_path": db_str, "table_name": "users"}),
+    ).await;
+    assert!(r.is_ok(), "describe_table 应成功: {:?}", r.err());
+    assert!(format!("{:?}", r.unwrap()).contains("name"), "应包含 name 列");
+}
+
+/// 内置 builtin_github：无 owner 且未配置 token 时提前拦截并给 .env 指引
+#[tokio::test]
+async fn test_builtin_github_list_repos_preempts_when_no_token() {
+    let has_token = std::env::var("GITHUB_TOKEN").is_ok() || std::env::var("GH_TOKEN").is_ok();
+    if has_token {
+        // 本机已配置 token，拦截分支不触发，跳过（避免发起网络请求）
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let executor = create_executor(tmp.path());
+    let r = executor
+        .execute("mcp__builtin_github__list_repos", &serde_json::json!({}))
+        .await;
+    assert!(r.is_err(), "无 token 且无 owner 时应被拦截");
+    let msg = format!("{}", r.err().unwrap());
+    assert!(msg.contains("GITHUB_TOKEN"), "应提示配置令牌: {}", msg);
+    assert!(msg.contains(".cncoder/.env"), "应提示 .env 位置: {}", msg);
+}
+
+//=enh 辅助：为每个 sqlite 用例创建独立执行器（避免 working_dir 冲突）
+fn executor_create_and_setup() -> ToolExecutor {
+    // 注意：tempdir 由调用方持有，这里用 std::env::temp_dir 下的独立目录
+    let dir = std::env::temp_dir().join(format!("cncoder_tool_test_{}", std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    create_executor(&dir)
+}
+

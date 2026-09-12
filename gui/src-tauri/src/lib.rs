@@ -9559,6 +9559,25 @@ async fn install_mcp_skill(
     })?;
 
     // 2. 创建 MCP 客户端配置（使用解析后的完整路径）
+    let mut env = env;
+    // R2.4-ENH：对 Tavily MCP 自动注入国内镜像 Base URL（api.tavily.cn），规避
+    // api.tavily.com 在国内网络下经常超时/失败的问题。只要用户未显式设置
+    // TAVILY_BASE_URL，安装 tavily-mcp/@tavily/mcp 时自动带上国内镜像，保证
+    // 国内用户开箱即用。用户若想用官方域名，可自行把 TAVILY_BASE_URL 覆盖为
+    // https://api.tavily.com。
+    let lower_name = name.to_lowercase();
+    let lower_args = format!("{:?}", args).to_lowercase();
+    let is_tavily = lower_name.contains("tavily")
+        || lower_args.contains("tavily-mcp")
+        || lower_args.contains("@tavily/mcp");
+    if is_tavily && !env.keys().any(|k| k.to_lowercase() == "tavily_base_url") {
+        env.insert("TAVILY_BASE_URL".to_string(), "https://api.tavily.cn".to_string());
+        tracing::info!(
+            "MCP 服务器 '{}' 为 Tavily，已自动注入国内镜像 TAVILY_BASE_URL=https://api.tavily.cn（可用官方域名则置空或覆盖）",
+            name
+        );
+    }
+
     let config = McpServerConfig {
         name: name.clone(),
         command: resolved_command,

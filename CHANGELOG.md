@@ -4,6 +4,31 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.268] - 2026-09-12
+
+### 新增：Tavily 国内镜像（api.tavily.cn）开箱即用
+
+针对国内用户 api.tavily.com 经常超时/失败的问题，让 Tavily MCP 自动走国内镜像：
+
+- **后端**：`install_mcp_skill` 安装识别为 Tavily 的服务器（名称或参数含 `tavily`/`tavily-mcp`/`@tavily/mcp`）且用户未显式设置 `TAVILY_BASE_URL` 时，自动注入 `TAVILY_BASE_URL=https://api.tavily.cn`。用户如需官方域名可自行覆盖。[lib.rs](gui/src-tauri/src/lib.rs)
+- **前端**：MCP 设置页"常见 MCP 服务器安装示例"为 Tavily Search 增加**一键填充**按钮，自动填好名称/命令/参数，只需填写 API Key 即可安装。[Settings.tsx](gui/src/components/Settings.tsx)
+
+### 改进：GitHub 内置 MCP 未配置 token 时的明确引导
+
+- `list_repos` 未指定 owner 且未配置 token 时，拦截文案补充 `.env` 配置路径（项目根目录 `.env` 或用户全局 `~/.cncoder/.env`），并明确"需要认证的 GitHub 工具暂不可用"。[builtin_mcp.rs](crates/cncoder-tools/src/builtin_mcp.rs)
+- `github_api_error_for_test` 的 401/403 引导同步补充 `.env` 配置说明。
+
+### 验证：内置服务器 + 外部 MCP 全量可用性测试
+
+- **内置服务器**：新增集成测试 `test_builtin_memory_crud_works`（memory 增删查全链路）、`test_builtin_sqlite_query_works`（只读 query/list_tables/describe_table）、`test_builtin_github_list_repos_preempts_when_no_token`（无 token 拦截含 .env 指引）。cncoder-tools 集成测试 25 项全部通过。[bugfix_test.rs](crates/cncoder-tools/tests/bugfix_test.rs)
+- **外部 MCP（真实连接验证）**：临时验证程序读取用户 mcp_servers.json 逐个启动 client 并 list_tools —— **Playwright 连接成功（24 个工具）**、**Tavily Search 连接成功（5 个工具）**；并实际调用 `tavily_search` 走国内镜像**返回真实搜索结果（北京天气，4500+ 字符）**，确证 api.tavily.cn 可用。
+
+### 验证
+
+- `cargo check --workspace` 通过。
+- cncoder-tools 集成测试 25 项全部通过。
+- 前端 `npm run build`（含类型检查）通过。
+
 ## [CLI/GUI 1.0.267] - 2026-09-12
 
 ### 修复：最新会话剩余工具失败根因（Tavily 幽灵工具 / GitHub 401）

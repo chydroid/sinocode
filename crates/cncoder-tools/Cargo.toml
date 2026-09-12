@@ -99,3 +99,4 @@ libc = "0.2"
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 pretty_assertions = { workspace = true }
+rusqlite = { workspace = true }

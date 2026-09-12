@@ -1550,6 +1550,18 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     };
   }, []);
 
+  //=enh: 一键填充内置推荐 MCP 服务器表单（当前为 Tavily 搜索，自动带国内镜像）
+  const fillRecommendedMcp = (preset: "tavily") => {
+    if (preset === "tavily") {
+      setNewMcpName("Tavily Search");
+      setNewMcpCommand("npx");
+      setNewMcpArgs("-y @tavily/mcp");
+      setNewMcpEnvKey("TAVILY_API_KEY");
+      setNewMcpEnvValue("");
+      toast("info", "已填充 Tavily 参数；TAVILY_BASE_URL 将自动指向国内镜像 api.tavily.cn，只需填写 API Key 即可安装", 4000);
+    }
+  };
+
   // Add MCP server
   const addMcpServer = useCallback(async () => {
     if (!newMcpName.trim() || !newMcpCommand.trim()) return;
@@ -3240,7 +3252,15 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   <span className="text-accent">Fetch</span>
                   <span>命令: <code className="text-text-secondary">uvx</code> 参数: <code className="text-text-secondary">mcp-server-fetch</code>（Python 包，需安装 <code className="text-text-secondary">uv</code>）</span>
                   <span className="text-accent">Tavily Search</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @tavily/mcp</code>（API Key 填在下方"API Key"字段，国内可用，需配置 TAVILY_API_KEY）</span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @tavily/mcp</code>（API Key 填在下方"API Key"字段，自动内置国内镜像 <code className="text-text-secondary">api.tavily.cn</code>，国内可直接使用）
+                    <button
+                      type="button"
+                      onClick={() => fillRecommendedMcp("tavily")}
+                      className="ml-2 px-2 py-0.5 text-[11px] bg-accent/15 text-accent border border-accent/30 rounded hover:bg-accent/25 transition-colors"
+                    >
+                      一键填充
+                    </button>
+                  </span>
                   <span className="text-accent">npm 搜索</span>
                   <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y mcp-server-npms</code>（无需 API Key）</span>
                 </div>
