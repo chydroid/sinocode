@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.274] - 2026-09-12
+
+### UI 样式调整：用户说话框改为 3px 橙色外框
+
+- 移除用户说话框的橙色半透明背景色，改为仅保留**3px 宽度的橙色实线外框**，观感更轻量清晰。 `ChatPanel.tsx`
+
 ## [CLI/GUI 1.0.273] - 2026-09-12
 
 ### 集成 ARKTS 解析器 + 常用编程语言支持扩展

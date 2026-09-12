@@ -1252,7 +1252,7 @@ const MessageItem = memo(
                   <FiRotateCcw className="w-3.5 h-3.5" />
                 </button>
               )}
-              <div className="text-sm bg-orange-500/15 border border-orange-500/40 rounded px-3 py-1.5">
+              <div className="text-sm border-[3px] border-orange-500 rounded px-3 py-1.5">
                 {item.images && item.images.length > 0 && (
                   <div className="flex flex-wrap gap-2 mb-2">
                     {item.images.map((img, i) => (
