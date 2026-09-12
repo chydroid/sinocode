@@ -36,6 +36,7 @@ pub mod completion;
 pub use types::*;
 pub use error::CodeGraphError;
 pub use db::DatabaseConnection;
+pub use db::queries::{parse_search_query, ParsedSearchQuery};
 pub use extractor::{LanguageExtractor, TreeSitterExtractor, ExtractionEngine};
 pub use graph::{GraphTraverser, GraphQueryManager};
 pub use context::{ContextBuilder, extract_symbols_from_query, format_context_as_markdown, format_context_as_json};

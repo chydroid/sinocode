@@ -531,6 +531,10 @@ pub struct SearchOptions {
     pub limit: usize,
     pub kinds: Vec<NodeKind>,
     pub languages: Vec<Language>,
+    /// `path:` 过滤：file_path 不区分大小写子串（多值 OR'd）
+    pub path_contains: Vec<String>,
+    /// `name:` 过滤：node.name 不区分大小写子串（多值 OR'd）
+    pub name_contains: Vec<String>,
 }
 
 impl Default for SearchOptions {
@@ -539,6 +543,8 @@ impl Default for SearchOptions {
             limit: 10,
             kinds: Vec::new(),
             languages: Vec::new(),
+            path_contains: Vec::new(),
+            name_contains: Vec::new(),
         }
     }
 }

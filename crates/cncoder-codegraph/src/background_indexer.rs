@@ -18,6 +18,7 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 use crate::extractor::ExtractionEngine;
 use crate::db::DatabaseConnection;
 use crate::db::queries::QueryBuilder;
+use crate::types::FileEntry;
 
 /// 后台索引进度信息
 ///
@@ -437,6 +438,37 @@ impl BackgroundIndexer {
             }
         }
 
+        // 持久化文件记录（含 content_hash），供后续增量索引跳过未变更文件。
+        // 无论节点/边是否为空都写入，否则空文件永远无法被增量标记为不变。
+        use sha2::{Digest as _, Sha256};
+        let mut content_hasher = Sha256::new();
+        content_hasher.update(source.as_bytes());
+        let content_hash = format!("{:x}", content_hasher.finalize());
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let modified_at = std::fs::metadata(file_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(now_secs);
+        let q = QueryBuilder::new(self.db.connection());
+        if let Err(e) = q.upsert_file(&FileEntry {
+            path: path_str.clone(),
+            content_hash,
+            language,
+            size: source.len() as u64,
+            modified_at,
+            indexed_at: now_secs,
+            node_count: result.nodes.len() as u32,
+            errors: result.errors.clone(),
+        }) {
+            // 文件记录写入失败不影响主流程，仅记录日志
+            tracing::warn!("写入文件记录失败 ({}): {}", path_str, e);
+        }
+
         Ok((nodes, edges))
     }
 
@@ -524,11 +556,17 @@ impl BackgroundIndexer {
         Ok(Some(hash))
     }
 
-    /// 检查文件是否未变更
-    fn is_file_unchanged(&self, _path: &Path, _hash: &str) -> bool {
-        // 简化实现：始终返回 false 以触发重新索引
-        // 完整实现需要查询数据库中的文件哈希
-        false
+    /// 检查文件是否未变更（对照数据库已存 content_hash）
+    ///
+    /// 增量索引依据：若 files 表已有该路径记录，且其 content_hash 与当前
+    /// 计算值一致，则说明内容未变，可跳过重新提取。注意 files 记录由
+    /// `index_file` 在每次索引时写入，否则首轮全量后仍会每次重扫。
+    fn is_file_unchanged(&self, path: &Path, hash: &str) -> bool {
+        let path_str = path.to_string_lossy();
+        match QueryBuilder::new(self.db.connection()).get_file(&path_str) {
+            Ok(Some(entry)) => entry.content_hash == hash,
+            _ => false,
+        }
     }
 
     /// 更新进度
@@ -635,6 +673,37 @@ mod tests {
         assert!(indexer.is_source_file(Path::new("util.c")));
         assert!(!indexer.is_source_file(Path::new("image.png")));
         assert!(!indexer.is_source_file(Path::new("document.pdf")));
+    }
+
+    #[test]
+    fn test_incremental_skip_after_index() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let file = proj.join("demo.php");
+        std::fs::write(&file, "<?php function hello() { return 1; }\n").unwrap();
+
+        let db_path = tmp.path().join("test.db");
+        #[allow(clippy::arc_with_non_send_sync)]
+        let db = Arc::new(DatabaseConnection::initialize(&db_path).unwrap());
+        let indexer = BackgroundIndexer::new(BackgroundIndexConfig::default(), db);
+
+        // 首次索引：写入节点 + 文件记录
+        let (nodes, _edges) = indexer.index_file(&file).unwrap();
+        assert!(nodes > 0, "PHP 函数应被提取为节点");
+
+        // 内容未变 → 应判定为未变更，增量可跳过
+        let hash = indexer.get_file_hash(&file).unwrap().unwrap();
+        assert!(
+            indexer.is_file_unchanged(&file, &hash),
+            "首索引后 content_hash 一致 → 应跳过重扫"
+        );
+
+        // 修改内容后 → 判定为已变更，需重索引
+        std::fs::write(&file, "<?php function hello() { return 2; }\n").unwrap();
+        let hash2 = indexer.get_file_hash(&file).unwrap().unwrap();
+        assert_ne!(hash, hash2);
+        assert!(!indexer.is_file_unchanged(&file, &hash2));
     }
 
     #[test]

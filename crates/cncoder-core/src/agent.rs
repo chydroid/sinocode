@@ -5920,8 +5920,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         let options = SearchOptions {
             limit: 10,
-            kinds: Vec::new(),
-            languages: Vec::new(),
+            ..Default::default()
         };
 
         let results = match cg.search(&query, &options) {

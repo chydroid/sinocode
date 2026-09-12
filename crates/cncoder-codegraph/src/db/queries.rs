@@ -506,6 +506,32 @@ impl<'a> QueryBuilder<'a> {
             }
         }
 
+        // path: 过滤 —— file_path 不区分大小写子串（多值 OR'd）
+        if !options.path_contains.is_empty() {
+            let conds: Vec<&str> = options
+                .path_contains
+                .iter()
+                .map(|_| "LOWER(n.file_path) LIKE '%' || LOWER(?) || '%'")
+                .collect();
+            sql.push_str(&format!(" AND ({})", conds.join(" OR ")));
+            for p in &options.path_contains {
+                params.push(Box::new(p.clone()));
+            }
+        }
+
+        // name: 过滤 —— node.name 不区分大小写子串（多值 OR'd）
+        if !options.name_contains.is_empty() {
+            let conds: Vec<&str> = options
+                .name_contains
+                .iter()
+                .map(|_| "LOWER(n.name) LIKE '%' || LOWER(?) || '%'")
+                .collect();
+            sql.push_str(&format!(" AND ({})", conds.join(" OR ")));
+            for p in &options.name_contains {
+                params.push(Box::new(p.clone()));
+            }
+        }
+
         sql.push_str(" ORDER BY bm25(nodes_fts) LIMIT ?");
         params.push(Box::new(options.limit as i64));
 
@@ -829,6 +855,114 @@ fn build_fts_query(query: &str) -> String {
         .join(" OR ")
 }
 
+/// 结构化搜索查询解析结果（移植自原版 `search/query-parser.ts`）
+#[derive(Debug, Clone, Default)]
+pub struct ParsedSearchQuery {
+    /// 自由文本部分（交由 FTS），可能为空
+    pub text: String,
+    /// `kind:` 过滤（OR'd）
+    pub kinds: Vec<NodeKind>,
+    /// `lang:`/`language:` 过滤（OR'd）
+    pub languages: Vec<Language>,
+    /// `path:` 过滤（file_path 不区分大小写子串，OR'd）
+    pub path_contains: Vec<String>,
+    /// `name:` 过滤（node.name 不区分大小写子串，OR'd）
+    pub name_contains: Vec<String>,
+}
+
+/// 去掉值外围的一对双引号，让 `path:"my dir/file"` 能保留内部空格
+fn unquote_search_value(s: &str) -> String {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// 解析结构化搜索查询，如 `kind:method name:auth path:src/api authenticate`。
+///
+/// 支持 `kind:` / `lang:`（别名 `language:`）/ `path:` / `name:` 限定符，
+/// 值可加双引号以保留内部空格。解析出的限定符转为过滤项，剩余分词作为
+/// 自由文本交给 FTS。未知的字段前缀（如 `foo:bar`、`TODO:`）原样作为自由
+/// 文本透传，避免因解析失败而丢结果。与 FTS 组合：过滤narrow结果集，FTS 在
+/// 过滤后的集合内排序。移植自原版 `src/search/query-parser.ts` 的 parseQuery。
+pub fn parse_search_query(raw: &str) -> ParsedSearchQuery {
+    use std::str::FromStr as _;
+
+    let mut out = ParsedSearchQuery::default();
+
+    // 分词：按空白切分，但保留引号内的空格作为同一 token 的一部分
+    let chars: Vec<char> = raw.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    let mut tokens: Vec<String> = Vec::new();
+    while i < n {
+        while i < n && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let start = i;
+        while i < n && !chars[i].is_whitespace() {
+            if chars[i] == '"' {
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < n {
+                    if chars[j] == '"' {
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if !closed {
+                    // 未闭合引号：吞掉剩余输入，宽容处理
+                    i = n;
+                    break;
+                }
+                i = j + 1;
+                continue;
+            }
+            i += 1;
+        }
+        tokens.push(chars[start..i].iter().collect());
+    }
+
+    let mut text_parts: Vec<String> = Vec::new();
+    for tok in tokens {
+        // 提取 `key:value`
+        let colon = match tok.find(':') {
+            Some(c) if c > 0 && c < tok.len() - 1 => c,
+            _ => {
+                text_parts.push(tok);
+                continue;
+            }
+        };
+        let key = tok[..colon].to_lowercase();
+        let value_raw = unquote_search_value(&tok[colon + 1..]);
+        if value_raw.is_empty() {
+            text_parts.push(tok);
+            continue;
+        }
+        match key.as_str() {
+            "kind" => match NodeKind::from_str(&value_raw.to_lowercase()) {
+                Ok(k) => out.kinds.push(k),
+                Err(_) => text_parts.push(tok),
+            },
+            "lang" | "language" => match Language::from_str(&value_raw.to_lowercase()) {
+                Ok(l) => out.languages.push(l),
+                Err(_) => text_parts.push(tok),
+            },
+            "path" => out.path_contains.push(value_raw),
+            "name" => out.name_contains.push(value_raw),
+            _ => text_parts.push(tok),
+        }
+    }
+
+    out.text = text_parts.join(" ").trim().to_string();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,6 +984,115 @@ mod tests {
         assert_eq!(build_fts_query("   "), "");
         // 特殊字符转义
         assert_eq!(build_fts_query(r#"a"b"#), r#""a""b"*"#);
+    }
+
+    #[test]
+    fn test_parse_search_query_kind_lang_path_name() {
+        let p = parse_search_query("kind:method name:auth path:src/api authenticate");
+        assert_eq!(p.kinds, vec![NodeKind::Method]);
+        assert_eq!(p.name_contains, vec!["auth".to_string()]);
+        assert_eq!(p.path_contains, vec!["src/api".to_string()]);
+        assert_eq!(p.text, "authenticate");
+    }
+
+    #[test]
+    fn test_parse_search_query_quoted_path_and_free_text() {
+        let p = parse_search_query(r#"path:"my dir/file" kind:class fmt"#);
+        assert_eq!(p.path_contains, vec!["my dir/file".to_string()]);
+        assert_eq!(p.kinds, vec![NodeKind::Class]);
+        assert_eq!(p.text, "fmt");
+    }
+
+    #[test]
+    fn test_parse_search_query_unknown_prefix_passthrough() {
+        // TODO: 这类未知前缀应作为自由文本透传，不因解析失败丢结果
+        let p = parse_search_query(r#"TODO: FIXME foo:bar calculate"#);
+        assert_eq!(p.text, "TODO: FIXME foo:bar calculate");
+        assert!(p.kinds.is_empty());
+        assert!(p.languages.is_empty());
+    }
+
+    #[test]
+    fn test_parse_search_query_lang_alias_and_unknown_kind_passthrough() {
+        let p = parse_search_query("language:php kind:whatever calculate");
+        // language: 别名生效
+        assert_eq!(p.languages, vec![Language::Php]);
+        // 未知 kind 值透传为自由文本
+        assert!(p.kinds.is_empty());
+        assert_eq!(p.text, "kind:whatever calculate");
+    }
+
+    #[test]
+    fn test_parse_search_query_nothing_parsed_is_free_text() {
+        // 空查询或无限定符：全部是自由文本
+        assert_eq!(parse_search_query("").text, "");
+        assert_eq!(parse_search_query("just some words").text, "just some words");
+    }
+
+    #[test]
+    fn test_search_node_path_and_name_filters() {
+        let (_tmp, db) = setup_db();
+        let qb = QueryBuilder::new(db.connection());
+
+        qb.insert_node(&Node {
+            id: "n1".to_string(),
+            kind: NodeKind::Method,
+            name: "doAuth".to_string(),
+            qualified_name: "AuthService::doAuth".to_string(),
+            file_path: "src/api/auth.php".to_string(),
+            language: Language::Php,
+            ..Default::default()
+        })
+        .unwrap();
+        qb.insert_node(&Node {
+            id: "n2".to_string(),
+            kind: NodeKind::Function,
+            name: "helper".to_string(),
+            qualified_name: "helper".to_string(),
+            file_path: "src/util/helper.php".to_string(),
+            language: Language::Php,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // path 过滤（子串、不区分大小写）
+        let r = qb
+            .search_nodes(
+                "doAuth",
+                &SearchOptions {
+                    path_contains: vec!["src/API".to_string()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].node.name, "doAuth");
+
+        // name 过滤（子串、不区分大小写）
+        let r = qb
+            .search_nodes(
+                "Helper",
+                &SearchOptions {
+                    name_contains: vec!["helper".to_string()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].node.name, "helper");
+
+        // name 过滤不匹配时返回空
+        let r = qb
+            .search_nodes(
+                "doAuth",
+                &SearchOptions {
+                    path_contains: vec!["src/util".to_string()],
+                    name_contains: vec!["nope".to_string()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(r.is_empty(), "path+name 组合过滤应严格收窄结果");
     }
 
     #[test]

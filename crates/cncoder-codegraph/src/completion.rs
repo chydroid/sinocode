@@ -329,8 +329,7 @@ impl<'a> CompletionEngine<'a> {
         // 使用 FTS5 全文搜索
         let options = SearchOptions {
             limit: request.max_results,
-            kinds: Vec::new(),
-            languages: Vec::new(),
+            ..Default::default()
         };
 
         let results = self.queries.search_nodes(search_term, &options)?;

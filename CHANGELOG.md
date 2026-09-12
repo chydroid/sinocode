@@ -4,6 +4,23 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.271] - 2026-09-12
+
+### codegraph 集成细节补全（对照原版 E:\develop\codegraph）
+
+本版聚焦上一版暴露的"功能看着有、细节不完整"问题，修复两处真实缺口：
+
+**1. 增量索引占位真实实现** `background_indexer.rs`
+
+- 原 `is_file_unchanged` 是占位，恒返回 `false`，导致后台索引每次全量重扫所有文件，增量(incremental)配置形同虚设。
+- 现改为查询 `files` 表已存 `content_hash` 与当前文件哈希比对，未变更则跳过。
+- 同时 `index_file` 在每次索引后持久化 `FileEntry`（含 content_hash / modified_at / node_count），使增量判断真正生效（此前从不写文件记录，跳过永远不成立）。
+- 新增回归测试 `test_incremental_skip_after_index`：首索引后同哈希判定为未变更，修改后判定为需重索引。
+
+**2. 结构化搜索解析编译/接口收尾**
+
+- 上一版新增的 `SearchOptions.path_contains/name_contains` 出现在多个显式初始化点（completion.rs、agent.rs），未加 `..Default::default()` 导致编译失败；已补齐，保证接口变更对全工作区可用。
+
 ## [CLI/GUI 1.0.270] - 2026-09-12
 
 ### 修复：codegraph_explore 自然语言探索常返回空
