@@ -4,6 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.270] - 2026-09-12
+
+### 修复：codegraph_explore 自然语言探索常返回空
+
+**根因**：`codegraph_explore` 的 query 常是一整句自然语言（如「正式考试 与 模拟考试 的区别 examinfo exam_status exam_source」）。FTS5 查询构造 `build_fts_query` 把每个关键词用空格连接，而 FTS5 空格术语之间是**隐式 AND** 语义，要求同一节点同时命中 ALL 关键词才返回，这对多关键词整句几乎永不满足，故 explore 常返回「没有有效内容」。
+
+**修复**：`build_fts_query` 改用 **OR** 语义（任一词命中即可入候选），再由 bm25 排序 + `min_score` 过滤保证相关度，大幅提升召回率。[queries.rs](crates/cncoder-codegraph/src/db/queries.rs)
+
+**严格测试**：
+- 单元：插入含 `exam_source` 字段与中文 docstring 的节点后，单关键词可命中、完整自然语言 query 现可召回两个 exam 节点。[queries.rs](crates/cncoder-codegraph/src/db/queries.rs)
+- 端到端：索引 PHP 的 ExamController（含中文 docstring），`build_context_formatted` 用与事故一致的 query 现返回非空 `## Code Context`。[facade.rs](crates/cncoder-codegraph/src/facade.rs)
+- 全量：cncoder-codegraph 132 项、cncoder-tools 808 项测试全部通过，无回归。
+
 ## [CLI/GUI 1.0.269] - 2026-09-12
 
 ### 调整：聊天界面用户消息视觉

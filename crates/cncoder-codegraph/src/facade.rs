@@ -1047,6 +1047,58 @@ mod tests {
         assert_eq!(result.entry_points[0].name, "explore_me");
     }
 
+    /// R2.6-端到端：复现 codegraph_explore 的原始事故——自然语言一整句 query 返回空。
+    /// 旧 FTS 用 AND 语义，`正式考试 与 模拟考试 的区别 examinfo exam_status exam_source`
+    /// 要求同一节点同时含所有词 → 返回空上下文（探索没返回有效内容）。OR 修复后
+    /// 应能构建出非空代码上下文。
+    #[test]
+    fn test_build_context_natural_language_query_non_empty() {
+        let (tmp, cg) = setup_project();
+
+        std::fs::write(
+            tmp.path().join("ExamController.php"),
+            r#"<?php
+namespace App\Http\Controllers;
+
+/**
+ * 正式考试和模拟考试的区别。
+ * exam_status 与 exam_source 决定考试属于正式还是模拟。
+ */
+class ExamController extends Controller {
+    public function diff(Exam $exam) {
+        return $exam->status() . $exam->source();
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        cg.index_all(None::<fn(&IndexProgress)>).unwrap();
+
+        let options = BuildContextOptions {
+            include_code: true,
+            min_score: 0.05, // 小索引 bm25 分数整体偏低，放宽阈值只测“能召回而非必然空"
+            ..Default::default()
+        };
+        // 与聊天记录一致的原始 query
+        let result = cg
+            .build_context_formatted(
+                "正式考试 与 模拟考试 的区别 examinfo exam_status exam_source",
+                &options,
+            )
+            .unwrap();
+        // 修复前返回空/几乎空，导致“探索没返回有效内容”；修复后应包含代码上下文
+        assert!(
+            !result.is_empty(),
+            "自然语言多关键词如今应返回非空代码上下文"
+        );
+        assert!(
+            result.contains("## Code Context"),
+            "应包含 Code Context 结构: {}",
+            result
+        );
+    }
+
     #[test]
     fn test_sync_incremental() {
         let (tmp, cg) = setup_project();

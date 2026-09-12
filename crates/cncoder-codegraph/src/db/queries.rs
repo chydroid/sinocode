@@ -3,7 +3,7 @@
 //! 对应 codegraph 的 src/db/QueryBuilder.ts
 //! 封装所有节点/边/文件的 CRUD 操作与全文搜索。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use rusqlite::Connection;
 use crate::error::CodeGraphResult;
 use crate::types::*;
@@ -809,9 +809,14 @@ impl<'a> QueryBuilder<'a> {
 /// 构建 FTS5 查询字符串
 ///
 /// 将用户输入按空白拆分，每个词包裹在双引号中（转义内部引号）并追加 `*`
-/// 实现前缀匹配。各词之间用空格连接（FTS5 默认为 AND 语义）。
+/// 实现前缀匹配。各词之间用 `OR` 连接，使“任一词命中即可”成为候选，
+/// 再由 bm25 排序 + min_score 过滤。这是针对 codegraph_explore 的修复：
+/// 旧实现用空格（FTS5 隐式 AND）连接多关键词，而 explore 的 query 常是一整句
+/// 自然语言（如「正式考试 与 模拟考试 的区别 examinfo exam_status exam_source」），
+/// AND 要求同一节点同时含 ALL 关键词，几乎永不满足 → 常返回空。改用 OR 后
+/// 任意关键词命中即可入候选，配合排序大幅提升召回率。
 ///
-/// 示例：`"calculate total"` → `"calculate"* "total"*`
+/// 示例：`"calculate total"` → `"calculate"* OR "total"*`
 fn build_fts_query(query: &str) -> String {
     query
         .split_whitespace()
@@ -821,7 +826,7 @@ fn build_fts_query(query: &str) -> String {
             format!("\"{}\"*", escaped)
         })
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" OR ")
 }
 
 #[cfg(test)]
@@ -840,7 +845,7 @@ mod tests {
     #[test]
     fn test_build_fts_query() {
         assert_eq!(build_fts_query("calculate"), r#""calculate"*"#);
-        assert_eq!(build_fts_query("calculate total"), r#""calculate"* "total"*"#);
+        assert_eq!(build_fts_query("calculate total"), r#""calculate"* OR "total"*"#);
         assert_eq!(build_fts_query(""), "");
         assert_eq!(build_fts_query("   "), "");
         // 特殊字符转义
@@ -1092,6 +1097,69 @@ mod tests {
             )
             .unwrap();
         assert_eq!(funcs.len(), 2);
+    }
+
+    /// R2.6-回归：自然语言多关键词曾被 implicit AND 语义坑掉导致 explore 返回空。
+    /// codegraph_explore 的 query 是一整句（如「正式考试 与 模拟考试 的区别 examinfo
+    /// exam_status exam_source」），旧 build_fts_query 用空格连接（FTS5 隐式 AND），
+    /// 要求同一节点同时含 ALL 关键词，几乎永不满足 → 返回空。修复为 OR 语义后，
+    /// 应能召回与任一关键词相关的 exam 节点。本测试先验证单关键词可命中，再验证
+    /// 完整自然语言 query 能召回 exam 相关节点，防止 AND 语义回潮。
+    #[test]
+    fn test_natural_language_explore_recovers_with_or_semantics() {
+        let (_tmp, db) = setup_db();
+        let qb = QueryBuilder::new(db.connection());
+
+        // 插入一个含 exam 相关标识符与中文 docstring 的节点
+        qb.insert_node(&Node {
+            id: "exam_ctrl".to_string(),
+            kind: NodeKind::Method,
+            name: "diffExamAndMock".to_string(),
+            qualified_name: "src/ExamController.php::diffExamAndMock".to_string(),
+            file_path: "src/ExamController.php".to_string(),
+            language: Language::Php,
+            docstring: Some("正式考试和模拟考试的区别，exam_status 与 exam_source 不同".to_string()),
+            signature: Some("public function diffExamAndMock()".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        // 再插入一个零散的 exam_source 字段节点
+        qb.insert_node(&Node {
+            id: "exam_source_col".to_string(),
+            kind: NodeKind::Field,
+            name: "exam_source".to_string(),
+            qualified_name: "Exam::exam_source".to_string(),
+            file_path: "src/Models/Exam.php".to_string(),
+            language: Language::Php,
+            signature: Some("public ?string exam_source".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1) 单一清晰关键词 search 应能命中 exam_source 字段
+        let single = qb
+            .search_nodes("exam_source", &SearchOptions::default())
+            .unwrap();
+        assert!(!single.is_empty(), "单关键词应能命中索引");
+
+        // 2) 全套自然语言 query（同聊天记录）→ AND 语义下旧实现返回 0；
+        //    OR 修复后应能召回 exam 相关节点。
+        let nl = "正式考试 与 模拟考试 的区别 examinfo exam_status exam_source";
+        let results = qb.search_nodes(nl, &SearchOptions::default()).unwrap();
+        assert!(
+            !results.is_empty(),
+            "OR 修复后多关键词自然语言 query 应命中 exam 相关节点"
+        );
+        // 关键：必须召回 exam_source 字段与含中文 docstring 的 Exam 方法节点
+        let names: HashSet<String> = results
+            .iter()
+            .map(|r| r.node.id.clone())
+            .collect();
+        assert!(
+            names.contains("exam_source_col"),
+            "应召回 exam_source 字段节点"
+        );
+        assert!(names.contains("exam_ctrl"), "应召回含中文 docstring 的方法节点");
     }
 
     #[test]
