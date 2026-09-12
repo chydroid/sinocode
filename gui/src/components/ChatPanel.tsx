@@ -1234,8 +1234,8 @@ const MessageItem = memo(
         return (
           <div
             className={`flex flex-col items-end fade-in ${
-              msgFocused ? "ring-2 ring-accent/70 rounded-xl" : ""
-            }`}
+              index > 0 ? "mt-[70px]" : ""
+            } ${msgFocused ? "ring-2 ring-accent/70 rounded-xl" : ""}`}
             id={msgAnchorId ? `msg-${msgAnchorId}` : undefined}
           >
             <div className="flex items-start gap-2 max-w-[90%]">
@@ -1251,7 +1251,7 @@ const MessageItem = memo(
                   <FiRotateCcw className="w-3.5 h-3.5" />
                 </button>
               )}
-              <div className="text-sm border border-accent/30 rounded px-3 py-1.5">
+              <div className="text-sm bg-orange-500/15 border border-orange-500/40 rounded px-3 py-1.5">
                 {item.images && item.images.length > 0 && (
                   <div className="flex flex-wrap gap-2 mb-2">
                     {item.images.map((img, i) => (

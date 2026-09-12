@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.269] - 2026-09-12
+
+### 调整：聊天界面用户消息视觉
+
+- **用户说话框改为橙色**：用户消息气泡背景与边框由主题色改为橙色（`bg-orange-500/15` + `border-orange-500/40`），在明暗主题下均可清晰辨识。[ChatPanel.tsx](gui/src/components/ChatPanel.tsx)
+- **轮次间距 70px**：每轮对话中，用户说话框与上一轮会话之间留出 70px 垂直距离（`mt-[70px]`，首条消息除外），消息轮次分隔更清晰。[ChatPanel.tsx](gui/src/components/ChatPanel.tsx)
+
 ## [CLI/GUI 1.0.268] - 2026-09-12
 
 ### 新增：Tavily 国内镜像（api.tavily.cn）开箱即用
