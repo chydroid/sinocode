@@ -32,6 +32,13 @@ pub mod swift_extractor;
 pub mod kotlin_extractor;
 pub mod dart_extractor;
 pub mod lua_extractor;
+pub mod scala_extractor;
+pub mod r_extractor;
+pub mod bash_extractor;
+pub mod haskell_extractor;
+
+#[cfg(test)]
+pub mod lang_probe;
 
 pub use trait_def::{LanguageExtractor, ImportInfo, VariableInfo};
 pub use engine::{TreeSitterExtractor, ExtractionEngine};
@@ -49,6 +56,10 @@ pub use swift_extractor::SwiftExtractor;
 pub use kotlin_extractor::KotlinExtractor;
 pub use dart_extractor::DartExtractor;
 pub use lua_extractor::LuaExtractor;
+pub use scala_extractor::ScalaExtractor;
+pub use r_extractor::RExtractor;
+pub use bash_extractor::BashExtractor;
+pub use haskell_extractor::HaskellExtractor;
 
 use crate::types::Language;
 
@@ -75,6 +86,12 @@ pub fn get_extractor(language: Language) -> Option<Box<dyn LanguageExtractor>> {
         Language::Kotlin => Some(Box::new(KotlinExtractor::new())),
         Language::Dart => Some(Box::new(DartExtractor::new())),
         Language::Lua => Some(Box::new(LuaExtractor::new())),
+        // ArkTS 复用 TypeScript 提取器（ArkTS 是 TS 超集，字段/方法/类结构一致）
+        Language::ArkTs => Some(Box::new(TypeScriptExtractor::new())),
+        Language::Scala => Some(Box::new(ScalaExtractor::new())),
+        Language::R => Some(Box::new(RExtractor::new())),
+        Language::Bash => Some(Box::new(BashExtractor::new())),
+        Language::Haskell => Some(Box::new(HaskellExtractor::new())),
         _ => None,
     }
 }
@@ -109,6 +126,16 @@ pub fn detect_language(file_path: &str) -> Language {
         "dart" => Language::Dart,
         // Lua
         "lua" => Language::Lua,
+        // ArkTS (HarmonyOS, TS 超集)
+        "ets" | "arkts" => Language::ArkTs,
+        // R
+        "r" => Language::R,
+        // Scala
+        "scala" | "sc" => Language::Scala,
+        // Bash / Shell
+        "sh" | "bash" | "zsh" | "ksh" => Language::Bash,
+        // Haskell
+        "hs" | "lhs" => Language::Haskell,
         _ => Language::Unknown,
     }
 }

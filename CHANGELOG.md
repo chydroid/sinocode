@@ -4,6 +4,26 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.273] - 2026-09-12
+
+### 集成 ARKTS 解析器 + 常用编程语言支持扩展
+
+本版聚焦 CodeGraph 语言支持扩展，新增 5 门语言解析，加上原有 16 门，合计支持 21 门常见编程语言。
+
+**1. 新增语言支持（tree-sitter 解析 + 符号提取）**
+
+- **ArkTS（HarmonyOS，`.ets`/`.arkts`）**：ArkTS 是 TS 超集，复用 TypeScript 语法与提取器，类/方法/字段结构一致。
+- **R（`.r`）**：特殊处理 `name <- function(...)` 结构，函数名从父节点 `binary_operator` 左侧 `identifier` 解析。
+- **Scala（`.scala`/`.sc`）**：类 / object / trait / 枚举 / 类型别名。
+- **Bash（`.sh`/`.bash`/`.zsh`/`.ksh`）**：函数定义 + 变量赋值。
+- **Haskell（`.hs`/`.lhs`）**：函数 / bind / 类型签名、data 类型、类型类、import 导入解析。
+
+主要改动：`types.rs` 语言枚举扩展、`mod.rs` detect_language/get_extractor 接线、`engine.rs` get_parser_language 语法桥接、新增 `bash_extractor.rs`/`haskell_extractor.rs`/`r_extractor.rs`/`scala_extractor.rs` 提取器、Cargo.toml 新增 R/Scala/Bash/Haskell grammar 依赖（与 tree-sitter 0.22 兼容）。
+
+SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.22 版本冲突（原生库 links 唯一）暂缓接入。
+
+**3. 全量回归**：cncoder-codegraph 148 个测试全部通过（含新增 ArkTS/R/Scala/Bash/Haskell 集成测试），cncoder-tools 依赖构建正常；顺带清理 `queries.rs` 未使用的 `HashSet` 导入告警。
+
 ## [CLI/GUI 1.0.272] - 2026-09-12
 
 ### 任务完成总结稳定格式化 + token 统计兜底根治

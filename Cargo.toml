@@ -29,7 +29,7 @@ resolver = "2"
 # 下次发版只改这里一行
 # =============================================================================
 [workspace.package]
-version = "1.0.272"
+version = "1.0.273"
 edition = "2021"
 authors = ["CnCoder Team"]
 license = "Apache-2.0"
@@ -114,7 +114,7 @@ sha2 = "0.10"
 notify = { version = "6", features = ["serde"] }
 
 # ── Tree-sitter 代码解析 ──
-tree-sitter = "0.22"
+tree-sitter = "0.22.6"
 tree-sitter-rust = "0.21"
 tree-sitter-python = "0.21"
 tree-sitter-javascript = "0.21"
@@ -131,6 +131,13 @@ tree-sitter-kotlin = "0.3.8"
 tree-sitter-dart = "0.0.4"
 tree-sitter-lua = "0.1"
 tree-sitter-html = "0.23"
+tree-sitter-r = "1"
+tree-sitter-scala = "0.22"
+tree-sitter-bash = "0.21"
+tree-sitter-haskell = "0.21"
+# 说明：sql/objc/zig/perl 唯一可用的 crates.io 语法分别硬性要求 tree-sitter
+# ^0.19/^0.24/^0.23/^0.26，与项目共用的核心 0.22 冲突（原生库 links 唯一），
+# 无法与本仓库 15 门语法同仓共存，故暂缓接入。
 
 # ── ONNX 推理运行时（本地 Embedding）──
 tract-onnx = "0.21"
@@ -217,6 +224,14 @@ opt-level = 3
 [profile.dev.package."tree-sitter-lua"]
 opt-level = 3
 [profile.dev.package."tree-sitter-html"]
+opt-level = 3
+[profile.dev.package."tree-sitter-r"]
+opt-level = 3
+[profile.dev.package."tree-sitter-scala"]
+opt-level = 3
+[profile.dev.package."tree-sitter-bash"]
+opt-level = 3
+[profile.dev.package."tree-sitter-haskell"]
 opt-level = 3
 
 # ── 正则表达式引擎（ripgrep 核心，grep/glob 工具高频使用）──

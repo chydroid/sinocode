@@ -3,7 +3,7 @@
 //! 对应 codegraph 的 src/db/QueryBuilder.ts
 //! 封装所有节点/边/文件的 CRUD 操作与全文搜索。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use rusqlite::Connection;
 use crate::error::CodeGraphResult;
 use crate::types::*;
@@ -965,6 +965,7 @@ pub fn parse_search_query(raw: &str) -> ParsedSearchQuery {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use super::*;
     use crate::db::DatabaseConnection;
     use tempfile::TempDir;

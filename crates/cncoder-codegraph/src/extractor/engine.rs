@@ -1066,7 +1066,19 @@ fn get_parser_language(language: Language) -> Option<tree_sitter::Language> {
         Language::Kotlin => Some(tree_sitter_kotlin::language()),
         Language::Dart => Some(tree_sitter_dart::language()),
         Language::Lua => Some(tree_sitter_lua::language()),
-        Language::Unknown => None,
+        // ArkTS 复用 TypeScript 语法（ArkTS 是 TS 超集）
+        Language::ArkTs => Some(tree_sitter_typescript::language_typescript()),
+        // R：现代 tree-sitter 语法，通过 `LANGUAGE.into_raw()` 桥接核心 0.22
+        Language::R => unsafe {
+            let raw = tree_sitter_r::LANGUAGE.into_raw();
+            Some(tree_sitter::Language::from_raw(
+                raw() as *const tree_sitter::ffi::TSLanguage
+            ))
+        },
+        Language::Scala => Some(tree_sitter_scala::language()),
+        Language::Bash => Some(tree_sitter_bash::language()),
+        Language::Haskell => Some(tree_sitter_haskell::language()),
+        Language::Unknown | _ => None,
     }
 }
 
@@ -1524,5 +1536,180 @@ fn caller() {
             "Should have callee call: {:?}",
             call_names
         );
+    }
+
+    #[test]
+    fn test_extract_arkts_ets_file() {
+        let engine = ExtractionEngine::new();
+        // ArkTS（HarmonyOS）复用 TypeScript 语法与提取器
+        let source = r#"
+export class Greeter {
+  name: string = ""
+  greet(prefix: string): string {
+    return prefix + this.name
+  }
+}
+function helper(): void { }
+"#;
+        let result = engine.extract_file("test.ets", source);
+        assert!(result.errors.is_empty(), "ArkTS errors: {:?}", result.errors);
+
+        let class_node = result
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Class)
+            .expect("Should have class node");
+        assert_eq!(class_node.name, "Greeter");
+        assert!(class_node.is_exported, "exported class should be exported");
+
+        let func = result
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Function && n.name == "helper")
+            .expect("Should have helper function");
+        assert_eq!(func.name, "helper");
+    }
+
+    #[test]
+    fn test_extract_r_function() {
+        let engine = ExtractionEngine::new();
+        let source = r#"
+add_two <- function(x, y) {
+  x + y
+}
+"#;
+        let result = engine.extract_file("test.R", source);
+        assert!(result.errors.is_empty(), "R errors: {:?}", result.errors);
+
+        let func = result
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Function)
+            .expect("Should have function node");
+        // R 函数名在父节点 binary_operator 左侧 identifier
+        assert_eq!(func.name, "add_two");
+    }
+
+    #[test]
+    fn test_extract_scala_class_and_object() {
+        let engine = ExtractionEngine::new();
+        let source = r#"
+class Greeter(name: String) {
+  def greet(prefix: String): String = prefix + name
+}
+object Main {
+  def main(args: Array[String]): Unit = {
+    println("hi")
+  }
+}
+trait Shape {
+  def area(): Double
+}
+"#;
+        let result = engine.extract_file("test.scala", source);
+        assert!(result.errors.is_empty(), "Scala errors: {:?}", result.errors);
+
+        let class_node = result
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Class && n.name == "Greeter")
+            .expect("Should have Greeter class");
+        assert_eq!(class_node.name, "Greeter");
+
+        let obj = result
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Class && n.name == "Main")
+            .expect("Should have Main object");
+        assert_eq!(obj.name, "Main");
+
+        let trait_node = result
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Interface)
+            .expect("Should have trait/interface node");
+        assert_eq!(trait_node.name, "Shape");
+    }
+
+    #[test]
+    fn test_extract_bash_function_and_variables() {
+        let engine = ExtractionEngine::new();
+        let source = r#"
+greet() {
+  echo "hello $1"
+}
+foo=bar
+export BAZ=qux
+"#;
+        let result = engine.extract_file("test.sh", source);
+        assert!(result.errors.is_empty(), "Bash errors: {:?}", result.errors);
+
+        let func = result
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Function)
+            .expect("Should have function node");
+        assert_eq!(func.name, "greet");
+
+        let vars: Vec<_> = result
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Variable)
+            .collect();
+        assert!(!vars.is_empty(), "Should have variable nodes: {:?}", vars);
+        let var_names: Vec<_> = vars.iter().map(|v| v.name.as_str()).collect();
+        assert!(var_names.contains(&"foo"), "foo var: {:?}", var_names);
+        assert!(var_names.contains(&"BAZ"), "BAZ var (exported): {:?}", var_names);
+    }
+
+    #[test]
+    fn test_extract_haskell_function_and_import() {
+        let engine = ExtractionEngine::new();
+        let source = r#"
+module Main where
+import Data.List (sort)
+greet :: String -> String
+greet name = "Hello, " ++ name
+data Point = Point Int Int
+class Shape a where
+  area :: a -> Double
+"#;
+        let result = engine.extract_file("test.hs", source);
+        assert!(result.errors.is_empty(), "Haskell errors: {:?}", result.errors);
+
+        let func = result
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Function && n.name == "greet")
+            .unwrap_or_else(|| {
+                let all: Vec<_> = result
+                    .nodes
+                    .iter()
+                    .map(|n| format!("{:?}/{}", n.kind, n.name))
+                    .collect();
+                panic!("no greet function. all nodes: {:?}", all)
+            });
+        assert_eq!(func.name, "greet");
+
+        let imp = result
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Import)
+            .expect("Should have import node");
+        assert_eq!(imp.name, "Data.List");
+
+        let st = result
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Struct && n.name == "Point")
+            .expect("Should have Point data type");
+        assert_eq!(st.name, "Point");
+
+        let cls = result
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Class && n.name == "Shape")
+            .expect("Should have Shape typeclass");
+        assert_eq!(cls.name, "Shape");
     }
 }

@@ -196,6 +196,15 @@ pub enum Language {
     Kotlin,
     Dart,
     Lua,
+    ArkTs,
+    R,
+    Scala,
+    ObjectiveC,
+    Sql,
+    Bash,
+    Perl,
+    Haskell,
+    Zig,
     Unknown,
 }
 
@@ -220,6 +229,15 @@ impl Language {
             Language::Kotlin => "kotlin",
             Language::Dart => "dart",
             Language::Lua => "lua",
+            Language::ArkTs => "arkts",
+            Language::R => "r",
+            Language::Scala => "scala",
+            Language::ObjectiveC => "objective_c",
+            Language::Sql => "sql",
+            Language::Bash => "bash",
+            Language::Perl => "perl",
+            Language::Haskell => "haskell",
+            Language::Zig => "zig",
             Language::Unknown => "unknown",
         }
     }
@@ -248,6 +266,15 @@ impl std::str::FromStr for Language {
             "kotlin" => Ok(Self::Kotlin),
             "dart" => Ok(Self::Dart),
             "lua" => Ok(Self::Lua),
+            "arkts" => Ok(Self::ArkTs),
+            "r" => Ok(Self::R),
+            "scala" => Ok(Self::Scala),
+            "objective_c" | "objectivec" | "objc" => Ok(Self::ObjectiveC),
+            "sql" => Ok(Self::Sql),
+            "bash" | "shell" | "sh" => Ok(Self::Bash),
+            "perl" => Ok(Self::Perl),
+            "haskell" => Ok(Self::Haskell),
+            "zig" => Ok(Self::Zig),
             _ => Ok(Self::Unknown),
         }
     }

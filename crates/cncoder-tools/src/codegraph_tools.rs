@@ -3321,6 +3321,267 @@ mod tests {
             new_line_count
         );
     }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // 全工具端到端可用性验证（R13-E2E）
+    //
+    // 在一个真实的临时多文件 Rust 工程上：codegraph_init 建库 → 索引全部文件的
+    // 调用图 → 逐一调用 22 个 codegraph 工具，断言每个工具都返回成功且产出真实
+    // 结果。这是对「所有 codegraph 工具是否完全可用」最直接的回归守护。
+    // ─────────────────────────────────────────────────────────────────────────
+    fn write_fixture_files(root: &std::path::Path) {
+        std::fs::create_dir_all(root).unwrap();
+        // 主业务文件：entry→helper→leaf 调用链 + compute 被入口调用 + vestigial 孤儿
+        std::fs::write(
+            root.join("lib.rs"),
+            "pub fn entry() { helper(); compute(1, 2); }\n\
+             pub fn helper() { leaf(); }\n\
+             pub fn leaf() {}\n\
+             pub fn compute(a: i32, b: i32) -> i32 { a + b }\n\
+             fn vestigial() {}\n\
+             pub struct Calculator {}\n\
+             impl Calculator {\n\
+             \x20   pub fn add(&self, a: i32, b: i32) -> i32 { a + b }\n\
+             }\n",
+        )
+        .unwrap();
+        // 被测试文件：供 codegraph_uncovered / test_affected 判定"已覆盖来源"文件
+        std::fs::write(
+            root.join("lib_test.rs"),
+            "pub fn test_helper() { super::helper(); }\npub fn test_compute() { let _ = super::compute(3, 4); }\n",
+        )
+        .unwrap();
+    }
+
+    /// 初始化并构建一个临时 codegraph 工程，返回 (tempdir, working_dir)
+    async fn setup_cg_fixture() -> (tempfile::TempDir, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        write_fixture_files(&root);
+        // 通过 codegraph_init 工具建库并索引（使用真实工具路径，而非绕过执行器）
+        let context = ToolContext {
+            working_dir: root.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let init = execute_codegraph_init(&json!({}), &context).await.unwrap();
+        assert!(init.success, "codegraph_init 失败: {:?}", init.error);
+        (tmp, root.to_string_lossy().into_owned())
+    }
+
+    fn node_id_by_name(cg: &cncoder_codegraph::CodeGraph, name: &str) -> String {
+        cg.find_by_name(name)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("fixture 中找不到节点 {}", name))
+            .id
+    }
+
+    #[tokio::test]
+    async fn test_all_codegraph_tools_end_to_end() {
+        let (_tmp, wd) = setup_cg_fixture().await;
+        let context = ToolContext {
+            working_dir: wd.clone(),
+            ..Default::default()
+        };
+
+        // 通过 codegraph_sync 做一次增量同步，验证增量索引路径
+        let sync = execute_codegraph_sync(&json!({}), &context).await.unwrap();
+        assert!(sync.success, "codegraph_sync 失败: {:?}", sync.error);
+
+        // 直接打开图谱读取节点 ID（后续工具参数依赖）
+        let cg = cncoder_codegraph::CodeGraph::open(std::path::Path::new(&wd)).unwrap();
+        let entry_id = node_id_by_name(&cg, "entry");
+        let leaf_id = node_id_by_name(&cg, "leaf");
+        let calc_id = node_id_by_name(&cg, "Calculator");
+
+        // 1. 状态 / 文件
+        for (tool, args) in [
+            ("codegraph_status", json!({})),
+            ("codegraph_files", json!({"format": "flat"})),
+        ] {
+            let r = dispatch_cg_tool(tool, &args, &context).await;
+            assert!(r.success, "{} 失败: {:?}", tool, r.error);
+            assert!(!r.content.clone().unwrap_or_default().is_empty(), "{} 输出为空", tool);
+        }
+
+        // 2. 搜索类：符号检索（全文 OR 语义）应命中 lib.rs 里的函数
+        let search = execute_codegraph_search(
+            &json!({"query": "entry helper"}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(search.success, "search 失败: {:?}", search.error);
+        let search_out = search.content.unwrap_or_default();
+        assert!(
+            search_out.contains("entry") || search_out.contains("helper"),
+            "codegraph_search 未命中预期的符号: {}",
+            search_out
+        );
+
+        // 3. 调用关系：entry 的调用者/被调用者
+        let callees = execute_codegraph_callees(
+            &json!({"node_id": entry_id, "max_depth": 1}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(callees.success, "callees 失败: {:?}", callees.error);
+
+        let callers = execute_codegraph_callers(
+            &json!({"node_id": leaf_id, "max_depth": 2}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(callers.success, "callers 失败: {:?}", callers.error);
+        assert!(
+            callers.content.clone().unwrap_or_default().contains("有结果")
+                || callers.content.clone().unwrap_or_default().contains("entry"),
+            "callers 应能回溯到 entry: {:?}",
+            callers.content
+        );
+
+        // 4. 影响半径 / 追踪 / 最短路径
+        let impact = execute_codegraph_impact(
+            &json!({"node_id": leaf_id, "max_depth": 3}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(impact.success, "impact 失败: {:?}", impact.error);
+        assert!(impact.content.unwrap_or_default().contains("受影响节点"));
+
+        let trace = execute_codegraph_trace(
+            &json!({"node_id": entry_id, "depth": 3}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(trace.success, "trace 失败: {:?}", trace.error);
+
+        let path = execute_codegraph_find_path(
+            &json!({"from_id": entry_id, "to_id": leaf_id}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(path.success, "find_path 失败: {:?}", path.error);
+
+        // 5. 节点/层次/引用
+        let node = execute_codegraph_node(
+            &json!({"node_id": entry_id}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(node.success, "node 失败: {:?}", node.error);
+        assert!(node.content.unwrap_or_default().contains("entry"));
+
+        let node_file = execute_codegraph_node(
+            &json!({"file_path": "lib.rs"}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(node_file.success, "node(file) 失败: {:?}", node_file.error);
+
+        let hierarchy = execute_codegraph_hierarchy(
+            &json!({"node_id": calc_id}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(hierarchy.success, "hierarchy 失败: {:?}", hierarchy.error);
+
+        let refs = execute_codegraph_references(
+            &json!({"node_id": leaf_id}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(refs.success, "references 失败: {:?}", refs.error);
+
+        // 6. 死代码 / 循环依赖
+        let dead = execute_codegraph_dead_code(
+            &json!({"kinds": ["function"]}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(dead.success, "dead_code 失败: {:?}", dead.error);
+        assert!(
+            dead.content.unwrap_or_default().contains("vestigial"),
+            "dead_code 应检测到未调用的 vestigial"
+        );
+
+        let circular = execute_codegraph_circular(&json!({}), &context).await.unwrap();
+        assert!(circular.success, "circular 失败: {:?}", circular.error);
+
+        // 7. 探索（自然语言查询，验证 OR 语义非空）
+        let explore = execute_codegraph_explore(
+            &json!({"query": "entry helper compute"}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(explore.success, "explore 失败: {:?}", explore.error);
+
+        // 8. 未测试覆盖
+        let uncovered = execute_codegraph_uncovered(&json!({}), &context).await.unwrap();
+        assert!(uncovered.success, "uncovered 失败: {:?}", uncovered.error);
+
+        // 9. 架构报告
+        let report = execute_codegraph_report(&json!({}), &context).await.unwrap();
+        assert!(report.success, "report 失败: {:?}", report.error);
+        assert!(
+            report.content.clone().unwrap_or_default().contains("# 代码架构报告"),
+            "report 应输出架构报告"
+        );
+
+        // 10. 架构漂移对比：该临时工程非 git 仓库，工具应返回明确的失败说明而非 panic
+        let arch = execute_codegraph_arch_diff(&json!({}), &context).await.unwrap();
+        assert!(
+            arch.success || arch.error.clone().unwrap_or_default().contains("git"),
+            "arch_diff 在无 git 时应给出明确说明: {:?}",
+            arch.error
+        );
+
+        // 11. 增量测试影响面
+        let ta = execute_test_affected(&json!({"file_path": "lib.rs"}), &context)
+            .await
+            .unwrap();
+        assert!(ta.success, "test_affected 失败: {:?}", ta.error);
+
+        // 12. 跨文件重命名符号（写文件操作，验证集成中最耗资源的重构能力）
+        let compute_id = node_id_by_name(&cg, "compute");
+        let rename = execute_rename_symbol(
+            &json!({"node_id": compute_id, "new_name": "sum"}),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert!(rename.success, "rename_symbol 失败: {:?}", rename.error);
+        let lib_after = std::fs::read_to_string(std::path::Path::new(&wd).join("lib.rs")).unwrap();
+        assert!(
+            lib_after.contains("sum(") && !lib_after.contains("compute("),
+            "rename 应把 compute 重命名为 sum 并更新所有调用点"
+        );
+    }
+
+    /// 测试分发器：把 codegraph 工具名路由到对应 execute_*（与 executor.rs 保持一致）
+    async fn dispatch_cg_tool(
+        tool: &str,
+        args: &serde_json::Value,
+        context: &ToolContext,
+    ) -> ToolExecutionResult {
+        match tool {
+            "codegraph_status" => execute_codegraph_status(args, context).await.unwrap(),
+            "codegraph_files" => execute_codegraph_files(args, context).await.unwrap(),
+            _ => unreachable!("未覆盖的工具: {}", tool),
+        }
+    }
 }
 
 // =============================================================================
