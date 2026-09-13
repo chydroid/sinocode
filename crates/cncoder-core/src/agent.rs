@@ -1731,10 +1731,14 @@ impl AgentLoop {
 impl Default for AgentLoopConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 50,
+            max_iterations: 200,
             inference_timeout_secs: 120,
             agent_timeout_secs: default_agent_timeout_secs(),
-            compaction_threshold: 150_000,
+            // v1.0.282：压缩阈值 150k→100k。实测长会话在跨多个无关任务后首轮推理可达
+            // ~120k token（本会话简单 SQL 修复即 121k 起步）：上下文越大每次推理越慢、越贵，
+            // 且会显著削弱模型聚焦导致反复重读同一文件（42 次迭代/260 万 token 的根因之一）。
+            // 提前压缩既能摊薄每次推理成本，也让模型在处理新任务时从精简聚焦的上下文起步。
+            compaction_threshold: 100_000,
             auto_approve_low_risk: true,
             permission_mode: "recommended".to_string(),
             tool_profile: String::new(), // 空字符串等价于 "full"
@@ -10953,6 +10957,57 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // ── doom_loop 检测（对标 MiMo-Code DOOM_LOOP_THRESHOLD）──
         // 检测到连续相同工具调用达到阈值时，弹出权限对话框让用户决定是否继续，
         // 而非仅注入策略提示。用户批准则继续执行，拒绝则注入策略调整提示。
+        // ── FAIL-FLAIL 守卫：只读工具对同一目标反复"重读-重推"打转检测 ──
+        // 既有 doom_loop 只认【连续完全相同的工具签名】，模型换一下参数/换一个工具即可绕过。
+        // 实测会把同一文件重读 13 次仍在反复数 25/26 列：42 次迭代、260 万 token 都耗在
+        // "再读一次、再推导一次"上。此处放宽判定：最近窗口内同一【只读目标】重复 ≥ N 次
+        // 且窗口内无任何文件改动工具，即注入收敛提示（仅提示、不强停、可恢复），让模型
+        // 基于已有信息直接修改或结案，而不是无限重读重推。
+        const READ_ONLY_CHURN_THRESHOLD: usize = 4;
+        const MUTATING_TOOLS: &[&str] = &[
+            "edit_file", "multi_edit", "write_file", "apply_patch",
+            "insert_at_line", "delete_file", "move_file", "create_directory",
+        ];
+        {
+            let sigs: Vec<&str> = self
+                .state
+                .recent_tool_signatures
+                .iter()
+                .map(|s| s.as_str())
+                .collect();
+            let has_mutation = sigs
+                .iter()
+                .any(|s| MUTATING_TOOLS.contains(&s.split(':').next().unwrap_or("")));
+            if !has_mutation {
+                let mut counts: HashMap<&str, usize> = HashMap::new();
+                for s in &sigs {
+                    if let Some(pos) = s.find(':') {
+                        let (name, target) = (&s[..pos], &s[pos + 1..]);
+                        if !target.is_empty() && self.is_readonly_tool(name) {
+                            *counts.entry(target).or_insert(0) += 1;
+                        }
+                    }
+                }
+                if let Some((target, cnt)) =
+                    counts.iter().find(|(_, c)| **c >= READ_ONLY_CHURN_THRESHOLD)
+                {
+                    warn!(
+                        "检测到只读重读打转：目标 '{}' 近窗口内被反复只读 {} 次且无文件改动，注入收敛提示",
+                        target, cnt
+                    );
+                    let hint = format!(
+                        "（系统提示）你已连续多次只读/调查同一目标「{}」却始终未产生任何实际文件改动。\
+                         请停止重复读取与重复推导，直接基于你已有的信息做出决定：\
+                         要么立即修改文件以推进任务，要么明确输出最终结论并结束。",
+                        target
+                    );
+                    self.messages.push(ChatMessage::system(&hint));
+                    // 清空窗口，避免每轮都重复注入同一提示
+                    self.state.recent_tool_signatures.clear();
+                }
+            }
+        }
+
         if self.state.recent_tool_signatures.len() >= self.state.loop_detection_threshold {
             let recent = &self.state.recent_tool_signatures;
             if let Some(last) = recent.back() {

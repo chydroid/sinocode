@@ -135,9 +135,9 @@ fn test_default_config_values() {
     assert!(config.general.project_root.is_none());
 
     // Agent 配置
-    assert_eq!(config.agent.max_iterations, 50);
+    assert_eq!(config.agent.max_iterations, 200);
     assert_eq!(config.agent.inference_timeout_secs, 120);
-    assert_eq!(config.agent.compaction_threshold, 150_000);
+    assert_eq!(config.agent.compaction_threshold, 100_000);
     assert!(config.agent.auto_approve_low_risk);
     assert!(!config.agent.plan_mode);
 

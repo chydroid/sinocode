@@ -308,8 +308,6 @@ interface MessageItemProps {
   onAskUserAnswer?: (callId: string, answer: string | Record<string, unknown>) => void;
   /// ask_user 交互卡片：该提问是否已被回答（用于禁用选项按钮）
   askUserAnswered?: boolean;
-  /// 任务总结卡片：全部接受文件变更时回调
-  onAcceptAllChanges?: () => void;
   /// 思考过程折叠预览字符数
   reasoningPreviewLen?: number;
   /// 消息锚点 ID（user/assistant 才有）：用于 `#msg-<id>` 定位跳转，渲染为 DOM id 与链接
@@ -1202,7 +1200,7 @@ const AskUserCard = memo(function AskUserCard({
 });
 
 const MessageItem = memo(
-  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, onAcceptAllChanges, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false }: MessageItemProps) => {
     const { t } = useI18n();
     // 复制指向本条消息的 `#msg-<id>` 链接（供跨消息引用与定位跳转）
     const handleCopyLink = () => {
@@ -1557,7 +1555,9 @@ const MessageItem = memo(
         return <CompactionSummaryCard item={item} />;
       }
       case "task_summary":
-        return <TaskSummaryCard onAcceptAllChanges={onAcceptAllChanges} />;
+        // v1.0.280：文件变动框已改为吸附在聊天框最下方固定显示（见下方 TaskSummaryCard），
+        // 这里不再内联渲染，避免重复。渲染流程已从 renderItems 剔除该类型，此处为双重保险。
+        return null;
       case "iteration_progress":
         return (
           <div className="flex flex-col items-start">
@@ -2237,14 +2237,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 修复：检测 displayItems 最后一条 assistant 的内容是否已包含流式内容，
   // 已包含则跳过 streaming bubble，避免重复渲染。
   const renderItems = useMemo<ChatDisplayItem[]>(() => {
+    // v1.0.280：文件变动框从"每轮内联"改为"面板底部吸附固定显示"，
+    // 故从消息流中剔除内联的 task_summary 项，避免面板下方已有固定框时出现重复/空位。
     const sa = activeSession.streamingAssistant;
+    const base = activeSession.displayItems.filter(
+      (it) => it.type !== "task_summary"
+    );
     if (sa && (sa.content || sa.reasoning)) {
       // 已 flush 到 displayItems → 跳过 streaming bubble
       const saContent = (sa.content || "").trim();
       const saReasoning = (sa.reasoning || "").trim();
       if (saContent || saReasoning) {
-        const lastIdx = activeSession.displayItems.length - 1;
-        const last = lastIdx >= 0 ? activeSession.displayItems[lastIdx] : null;
+        const lastIdx = base.length - 1;
+        const last = lastIdx >= 0 ? base[lastIdx] : null;
         if (last && last.type === "assistant") {
           const lastContent = (last.content || "").trim();
           const lastReasoning = (last as any).reasoning || "";
@@ -2252,7 +2257,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           const contentAlreadyFlushed = saContent.length > 0 && lastContent.includes(saContent.slice(0, Math.min(40, saContent.length))) && lastContent.length >= saContent.length;
           const reasoningAlreadyFlushed = saReasoning.length > 0 && lastReasoning.includes(saReasoning);
           if ((saContent && contentAlreadyFlushed) || (saReasoning && reasoningAlreadyFlushed)) {
-            return activeSession.displayItems;
+            return base;
           }
         }
       }
@@ -2260,9 +2265,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         saReasoning.length > 0
           ? { type: "assistant", content: sa.content, reasoning: sa.reasoning }
           : { type: "assistant", content: sa.content };
-      return [...activeSession.displayItems, item];
+      return [...base, item];
     }
-    return activeSession.displayItems;
+    return base;
   }, [
     activeSession.displayItems,
     activeSession.streamingAssistant?.content,
@@ -4442,7 +4447,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                         ? answeredAskUserIds.has(typedItem.call_id)
                         : false
                     }
-                    onAcceptAllChanges={handleAcceptAllToolCalls}
                     reasoningPreviewLen={effectiveReasoningPreviewLen}
                     selfCorrected={
                       typedItem.type === "tool_call" && typedItem.status === "error"
@@ -4524,8 +4528,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       </div>
       {/* 任务进度折叠条：吸附于聊天内容显示区域的最下一行（消息列表底部、输入框上方） */}
       <TaskProgressBar agent={agent} />
-      <div className="p-2">
-        {/* QueuedMessages: 补充消息(steering)队列面板 —— Agent 运行中发送的消息在此排队，等待被处理 */}
+      {/* v1.0.280：文件变动框始终吸附在聊天框最下方（消息列表底部、输入框上方）。
+          无文件变动时 TaskSummaryCard 返回 null 自动收起，不占用空间。 */}
+      <TaskSummaryCard onAcceptAllChanges={handleAcceptAllToolCalls} />
+      <div className="p-2">{/* QueuedMessages: 补充消息(steering)队列面板 —— Agent 运行中发送的消息在此排队，等待被处理 */}
         {steerItems.length > 0 && (
           <div className="mb-2 max-h-32 overflow-auto rounded border border-border/60 bg-surface/40">
             <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] text-text-secondary border-b border-border/40">

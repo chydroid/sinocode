@@ -7,6 +7,16 @@ import type { AgentStreamEvent } from "../hooks/useAgent";
 import type { SessionMessage } from "../types";
 import { parseCompactionSummary } from "./summary";
 
+/// v1.0.280：将耗时毫秒格式化为 `，耗时：MM分SS秒`（秒零填充两位，便于读秒）。
+/// 无耗时或为 0 时返回空串，不追加任何后缀。
+export function formatElapsedSuffix(ms?: number): string {
+  if (!ms || ms <= 0) return "";
+  const totalSecs = Math.floor(ms / 1000);
+  const minutes = Math.floor(totalSecs / 60);
+  const seconds = totalSecs % 60;
+  return `，耗时：${minutes}分${String(seconds).padStart(2, "0")}秒`;
+}
+
 export type ToolCallDisplayItem = {
   type: "tool_call";
   call_id: string;
@@ -589,11 +599,11 @@ export function rebuildDisplayItemsFromEvents(
         // 格式化会话统计：优先使用已有 content（来自会话历史），否则用结构化字段组装
         {
           const elapsedMs = event.elapsed_duration_ms ?? 0;
-          const elapsedStr = elapsedMs > 0
-            ? `，任务耗时：${Math.floor(elapsedMs / 60000)}分${Math.floor((elapsedMs % 60000) / 1000)}秒`
-            : '';
+          const elapsedStr = formatElapsedSuffix(elapsedMs);
           const statsContent = event.content
-            ? event.content
+            ? event.content.includes("耗时")
+              ? event.content
+              : `${event.content}${formatElapsedSuffix(elapsedMs)}`
             : `📊 本轮对话：输入${(event.total_input_tokens ?? 0).toLocaleString()} / 输出${(event.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(4)}，${event.tool_call_count ?? 0} 次工具调用、${event.iteration_count ?? 0} 轮迭代${elapsedStr}`;
           items.push({ type: "system", content: statsContent });
         }
@@ -1006,9 +1016,7 @@ export function appendEvents(
               (lastUserIdx === undefined || i > lastUserIdx)
           );
           if (!hasStatsAfterUser) {
-            const elapsedStr = fallbackStats.elapsed_duration_ms && fallbackStats.elapsed_duration_ms > 0
-              ? `，任务耗时：${Math.floor(fallbackStats.elapsed_duration_ms / 60000)}分${Math.floor((fallbackStats.elapsed_duration_ms % 60000) / 1000)}秒`
-              : '';
+            const elapsedStr = formatElapsedSuffix(fallbackStats.elapsed_duration_ms);
             newItems.push({
               type: "system",
               content: `📊 本轮对话：输入${(fallbackStats.total_input_tokens ?? 0).toLocaleString()} / 输出${(fallbackStats.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(fallbackStats.total_cost_usd ?? 0).toFixed(4)}，${fallbackStats.tool_call_count ?? 0} 次工具调用、${fallbackStats.iteration_count ?? 0} 轮迭代${elapsedStr}`,
@@ -1021,11 +1029,11 @@ export function appendEvents(
         // 格式化会话统计：优先使用已有 content（来自会话历史），否则用结构化字段组装
         {
           const elapsedMs = event.elapsed_duration_ms ?? 0;
-          const elapsedStr = elapsedMs > 0
-            ? `，任务耗时：${Math.floor(elapsedMs / 60000)}分${Math.floor((elapsedMs % 60000) / 1000)}秒`
-            : '';
+          const elapsedStr = formatElapsedSuffix(elapsedMs);
           const statsContent = event.content
-            ? event.content
+            ? event.content.includes("耗时")
+              ? event.content
+              : `${event.content}${formatElapsedSuffix(elapsedMs)}`
             : `📊 本轮对话：输入${(event.total_input_tokens ?? 0).toLocaleString()} / 输出${(event.total_output_tokens ?? 0).toLocaleString()} tokens，估费¥${(event.total_cost_usd ?? 0).toFixed(4)}，${event.tool_call_count ?? 0} 次工具调用、${event.iteration_count ?? 0} 轮迭代${elapsedStr}`;
           if (statsContent.trim().length >= 2) {
             newItems.push({ type: "system", content: statsContent });
@@ -1166,12 +1174,7 @@ export function finalizeFinishedTurn(
         (lu === undefined || i > lu)
     );
     if (!hasStatsAfterUser) {
-      const elapsedStr =
-        fallbackStats.elapsed_duration_ms && fallbackStats.elapsed_duration_ms > 0
-          ? `，任务耗时：${Math.floor(fallbackStats.elapsed_duration_ms / 60000)}分${Math.floor(
-              (fallbackStats.elapsed_duration_ms % 60000) / 1000
-            )}秒`
-          : "";
+      const elapsedStr = formatElapsedSuffix(fallbackStats.elapsed_duration_ms);
       out = [
         ...out,
         {

@@ -2504,7 +2504,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             >
               <input
                 type="number"
-                value={config.max_iterations ?? 50}
+                value={config.max_iterations ?? 200}
                 onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("max_iterations", n); }}
                 min={1}
                 step={1}

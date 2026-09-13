@@ -871,13 +871,14 @@ api_key_env = "OPENAI_API_KEY"
 
 [agent]
 # 最大迭代次数（工具调用循环）
-max_iterations = 50
+max_iterations = 200
 # 推理超时时间（秒）
 inference_timeout_secs = 120
 # Agent 运行总超时（秒，默认 1800=30 分钟，包裹整个 agent.run()）
 agent_timeout_secs = 1800
 # 上下文压缩阈值（Token 数，超过此值触发压缩）
-compaction_threshold = 150000
+# v1.0.282：150000 → 100000，更早压缩以降低长会话单次推理成本并提升模型聚焦
+compaction_threshold = 100000
 # 计划模式（true: 先规划再执行，false: 直接执行）
 plan_mode = false
 # 自动审批低风险工具
@@ -1320,10 +1321,10 @@ mod tests {
     fn test_agent_default_config() {
         let config = CnCoderConfig::default();
 
-        assert_eq!(config.agent.max_iterations, 50);
+        assert_eq!(config.agent.max_iterations, 200);
         assert_eq!(config.agent.inference_timeout_secs, 120);
         assert_eq!(config.agent.agent_timeout_secs, 1800);
-        assert_eq!(config.agent.compaction_threshold, 150_000);
+        assert_eq!(config.agent.compaction_threshold, 100_000);
         assert!(config.agent.auto_approve_low_risk);
         assert!(!config.agent.plan_mode);
         // 卡死黑洞墙钟默认 600s（10 分钟），低于总超时 1800s 且 0/上限校验合法
@@ -1343,7 +1344,7 @@ mod tests {
         config.general.default_provider = "anthropic".to_string();
         config.general.default_model = "claude-4-sonnet".to_string();
         config.api_keys.insert("openai".to_string(), "sk-test-key".to_string());
-        config.agent.max_iterations = 50;
+        config.agent.max_iterations = 200;
         config.sandbox.strict_mode = true;
 
         // 序列化为 TOML
@@ -1355,7 +1356,7 @@ mod tests {
         assert_eq!(deserialized.general.default_provider, "anthropic");
         assert_eq!(deserialized.general.default_model, "claude-4-sonnet");
         assert_eq!(deserialized.api_keys.get("openai").unwrap(), "sk-test-key");
-        assert_eq!(deserialized.agent.max_iterations, 50);
+        assert_eq!(deserialized.agent.max_iterations, 200);
         assert!(deserialized.sandbox.strict_mode);
     }
 
@@ -1495,7 +1496,7 @@ openai = "sk-openai-key"
 anthropic = "sk-ant-key"
 
 [agent]
-max_iterations = 50
+max_iterations = 200
 inference_timeout_secs = 60
 compaction_threshold = 100000
 auto_approve_low_risk = false
@@ -1526,7 +1527,7 @@ strict_mode = true
         assert_eq!(config.api_keys.get("openai").unwrap(), "sk-openai-key");
         assert_eq!(config.api_keys.get("anthropic").unwrap(), "sk-ant-key");
 
-        assert_eq!(config.agent.max_iterations, 50);
+        assert_eq!(config.agent.max_iterations, 200);
         assert_eq!(config.agent.inference_timeout_secs, 60);
         assert_eq!(config.agent.compaction_threshold, 100_000);
         assert!(!config.agent.auto_approve_low_risk);
@@ -1552,7 +1553,7 @@ default_provider = "deepseek"
         assert_eq!(config.general.default_model, "");
         assert_eq!(config.general.context_window, 200_000);
         assert!(config.api_keys.is_empty());
-        assert_eq!(config.agent.max_iterations, 50);
+        assert_eq!(config.agent.max_iterations, 200);
         assert!(config.sandbox.network_enabled);
     }
 

@@ -12,6 +12,7 @@ import {
   markStaleRunningTools,
   cleanToolErrorReason,
   fallbackToolErrorText,
+  formatElapsedSuffix,
   finalizeFinishedTurn,
 } from "./chatTransformers";
 import { splitSummaryContent, stripSummaryMarkers } from "./summary";
@@ -56,6 +57,7 @@ const makeEvent = (partial: Partial<AgentStreamEvent> & { type: string }): Agent
     total_cost_usd: partial.total_cost_usd,
     tool_call_count: partial.tool_call_count,
     iteration_count: partial.iteration_count,
+    elapsed_duration_ms: partial.elapsed_duration_ms,
   }) as AgentStreamEvent;
 
 // ============================================================================
@@ -1059,6 +1061,74 @@ describe("appendEvents", () => {
     expect(stats).toHaveLength(1);
     expect(stats[0].content).toContain("输入100");
     expect(stats[0].content).not.toContain("输入999");
+  });
+
+  it("v1.0.280：formatElapsedSuffix 输出 耗时：MM分SS秒（秒零填充）", () => {
+    // 无耗时/0 → 空串
+    expect(formatElapsedSuffix()).toBe("");
+    expect(formatElapsedSuffix(0)).toBe("");
+    // 25 分 3 秒 → 秒补零
+    expect(formatElapsedSuffix(25 * 60 * 1000 + 3 * 1000)).toBe("，耗时：25分03秒");
+    // 恰好 60 秒 → 1分00秒
+    expect(formatElapsedSuffix(60 * 1000)).toBe("，耗时：1分00秒");
+    // 纯秒不足 1 分
+    expect(formatElapsedSuffix(9 * 1000)).toBe("，耗时：0分09秒");
+  });
+
+  it("v1.0.280：session_stats 带头耗时剔除；已有 content 未带耗时则追加", () => {
+    // 结构化字段组装：耗时拼到统计行末尾
+    const r1 = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "hi" }),
+      makeEvent({
+        type: "session_stats",
+        total_input_tokens: 100,
+        total_output_tokens: 200,
+        total_cost_usd: 0.0,
+        tool_call_count: 3,
+        iteration_count: 5,
+        elapsed_duration_ms: 1503000,
+      }),
+      makeEvent({ type: "done" }),
+    ]);
+    const s1 = r1.items.filter((i) => i.type === "system");
+    expect(s1[0].content).toContain("5 轮迭代");
+    expect(s1[0].content).toContain("，耗时：25分03秒");
+
+    // 历史回放：content 已存在但未带耗时 → 追加耗时
+    const r2 = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "hi" }),
+      makeEvent({
+        type: "session_stats",
+        content: "📊 本轮对话：输入100 / 输出200 tokens，估费¥0.0000，3 次工具调用、5 轮迭代",
+        total_input_tokens: 100,
+        total_output_tokens: 200,
+        total_cost_usd: 0.0,
+        tool_call_count: 3,
+        iteration_count: 5,
+        elapsed_duration_ms: 1503000,
+      }),
+      makeEvent({ type: "done" }),
+    ]);
+    const s2 = r2.items.filter((i) => i.type === "system");
+    expect(s2[0].content).toContain("，耗时：25分03秒");
+
+    // 已带耗时 → 不重复追加
+    const r3 = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "hi" }),
+      makeEvent({
+        type: "session_stats",
+        content: "📊 本轮对话：3 次工具调用、5 轮迭代，耗时：25分03秒",
+        total_input_tokens: 100,
+        total_output_tokens: 200,
+        total_cost_usd: 0.0,
+        tool_call_count: 3,
+        iteration_count: 5,
+        elapsed_duration_ms: 1503000,
+      }),
+      makeEvent({ type: "done" }),
+    ]);
+    const s3 = r3.items.filter((i) => i.type === "system");
+    expect(s3[0].content.match(/耗时：/g)).toHaveLength(1);
   });
 
   it("中断场景：inference_complete 携带总结内容且无残留 token 时渲染为 assistant 消息", () => {

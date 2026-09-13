@@ -68,7 +68,7 @@ export function useAgent() {
   const [contextUsage, setContextUsage] = useState(0);
   const [contextCapacity, setContextCapacity] = useState<number | null>(null);
   const [currentIteration, setCurrentIteration] = useState(0);
-  const [maxIterations, setMaxIterations] = useState(50);
+  const [maxIterations, setMaxIterations] = useState(200);
   const isMountedRef = useRef(true);
   // 从后端配置读取最大迭代次数（用户设置的值）
   const loadMaxIterFromConfig = useCallback(async () => {

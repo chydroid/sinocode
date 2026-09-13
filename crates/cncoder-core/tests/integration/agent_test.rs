@@ -39,9 +39,9 @@ fn test_agent_state_initial_values() {
 fn test_agent_loop_config_default() {
     let config = AgentLoopConfig::default();
 
-    assert_eq!(config.max_iterations, 50);
+    assert_eq!(config.max_iterations, 200);
     assert_eq!(config.inference_timeout_secs, 120);
-    assert_eq!(config.compaction_threshold, 150_000);
+    assert_eq!(config.compaction_threshold, 100_000);
     assert!(config.auto_approve_low_risk);
     assert!(!config.plan_mode);
     assert!(config.trusted_tools.is_empty());
