@@ -1337,7 +1337,9 @@ impl AppState {
         let api_key = api_key.unwrap_or_default();
         let secret_key = secret_key.unwrap_or_default();
         let mut config = match provider_type.to_lowercase().as_str() {
-            "openai" | "mimo" => ProviderConfig::openai(api_key),
+            // v1.0.284 修复：自定义 OpenAI 兼容提供商（provider_type 为 custom/custom_openai/lmstudio）
+            // 在编辑保存后仍能按 OpenAI 兼容协议路由，避免此前"编辑后提供商失效"的问题。
+            "openai" | "mimo" | "custom" | "custom_openai" | "lmstudio" => ProviderConfig::openai(api_key),
             "anthropic" => ProviderConfig::anthropic(api_key),
             "deepseek" => ProviderConfig::deepseek(api_key),
             "qwen" => ProviderConfig::qwen(api_key),
@@ -5213,6 +5215,7 @@ async fn add_custom_provider(
 async fn save_provider(
     state: tauri::State<'_, Arc<AppState>>,
     name: String,
+    original_name: Option<String>,
     provider_type: String,
     base_url: String,
     model: String,
@@ -5254,24 +5257,62 @@ async fn save_provider(
 
     let mut config = state.config.write().await;
 
-    if let Some(entry) = config.general.providers.iter_mut().find(|p| p.name == name) {
-        // 更新已有提供商
-        entry.provider_type = provider_type;
-        entry.model = default_model.clone();
-        entry.available_models = models;
-        entry.base_url = if base_url.trim().is_empty() { None } else { Some(base_url.trim().to_string()) };
+    // v1.0.284 修复：编辑时允许改名。若按新名称找不到、但原始名称存在，则更新原条目而非新增，
+    // 并把 API Key / default_provider 一并迁移到新名称，避免"编辑变成新建"导致旧配置残留。
+    let original = original_name
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != &name);
+
+    // 先定位要更新的条目索引（与后续对 config.api_keys / default_provider 的修改错开，避免借用冲突）
+    let mut target_index: Option<usize> = None;
+    let rename_from: Option<String> = if config.general.providers.iter().any(|p| p.name == name) {
+        None
+    } else if let Some(orig) = &original {
+        let Some(pos) = config.general.providers.iter().position(|p| p.name == *orig) else {
+            return Err(format!("要编辑的提供商 '{}' 不存在", orig));
+        };
+        target_index = Some(pos);
+        Some(orig.clone())
     } else {
-        // 新增提供商
-        config.general.providers.push(ProviderEntry {
-            name: name.clone(),
-            provider_type,
-            model: default_model.clone(),
-            available_models: models,
-            api_key_env: None,
-            base_url: if base_url.trim().is_empty() { None } else { Some(base_url.trim().to_string()) },
-            secret_key_env: None,
-            send_stream_options: false,
-        });
+        None
+    };
+
+    // 重命名时先迁移 API Key 与 default_provider
+    if let Some(orig) = &rename_from {
+        if let Some(key) = config.api_keys.remove(orig) {
+            config.api_keys.insert(name.clone(), key);
+        }
+        if config.general.default_provider == *orig {
+            config.general.default_provider = name.clone();
+        }
+    }
+
+    match target_index {
+        Some(i) => {
+            // 更新已有提供商（含重命名）
+            let entry = &mut config.general.providers[i];
+            if rename_from.is_some() {
+                entry.name = name.clone();
+            }
+            entry.provider_type = provider_type;
+            entry.model = default_model.clone();
+            entry.available_models = models;
+            entry.base_url = if base_url.trim().is_empty() { None } else { Some(base_url.trim().to_string()) };
+        }
+        None => {
+            // 新增提供商
+            config.general.providers.push(ProviderEntry {
+                name: name.clone(),
+                provider_type,
+                model: default_model.clone(),
+                available_models: models,
+                api_key_env: None,
+                base_url: if base_url.trim().is_empty() { None } else { Some(base_url.trim().to_string()) },
+                secret_key_env: None,
+                send_stream_options: false,
+            });
+        }
     }
 
     // 更新 API Key（非空时覆盖）

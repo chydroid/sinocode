@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.284] - 2026-09-13
+
+### 修复：设置中「编辑提供商」功能对自定义 OpenAI 提供商失效
+
+用户反馈：通过「自定义 OpenAI 兼容」方式添加的提供商，打开编辑框时：
+
+- 提供商类型下拉框错误显示为内置提供商（如 DeepSeek/OpenAI），而非「自定义 OpenAI 兼容」；
+- 手动切换下拉框到「自定义 OpenAI 兼容」后，提供商名称不可修改，且 API 端点 / API Key 被清空——这是「编辑」不是「新建」，不应清空原配置。
+
+根因：自定义提供商经 `add_custom_provider` 存储的 `provider_type` 是 `"openai"`（区分自定义提供商靠「名称是否内置」），编辑时未做归一化；同时类型下拉框的 `onChange` 在切换类型时会覆盖清空 name/base_url/模型；名称输入框在编辑态被 `disabled` 禁用。
+
+修复（前端 `gui/src/components/Settings.tsx` + 后端 `gui/src-tauri/src/lib.rs`）：
+
+- **类型归一化**：编辑时若提供商名非内置（或历史类型为 `custom/custom_openai/lmstudio/openai`），下拉框统一显示为「自定义 OpenAI 兼容」(`custom`)，不再误显示内置类型。
+- **编辑态切换类型不再清空**：编辑模式下切换类型仅改 `provider_type`，保留已填写的名称 / API 端点 / API Key / 模型列表。
+- **名称可编辑**：移除编辑态的 `disabled`，允许改名；保存时传入 `originalName`，后端据此更新同名条目并迁移 API Key 与 `default_provider`，避免"编辑变新建"。
+- **路由器兼容 `custom`**：`build_provider_config` 将 `custom/custom_openai/lmstudio` 一律按 OpenAI 兼容协议构建，确保编辑保存后提供商仍正常路由，不会失效。
+
 ## [CLI/GUI 1.0.283] - 2026-09-13
 
 ### 聊天交互窗口宽度规范（Layout）

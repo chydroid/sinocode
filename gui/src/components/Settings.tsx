@@ -1216,8 +1216,16 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     if (cleanModel === "__cncoder_auto__" || !cleanModel) {
       cleanModel = cleanModels[0] || "";
     }
+    // v1.0.284 修复：编辑自定义 OpenAI 提供商时，提供商类型下拉框应显示「自定义 OpenAI 兼容」，
+    // 而不是错误地显示为内置提供商（历史数据中自定义提供商的 provider_type 可能是
+    // custom / custom_openai / lmstudio / openai，均视为「自定义 OpenAI 兼容」）。
+    const builtinNames = new Set(PROVIDERS.map(p => p.value));
+    const isBuiltinName = builtinNames.has(provider.name);
+    const dropdownValues = new Set([...builtinNames, "custom"]);
+    const rawType = isBuiltinName ? (provider.provider_type || "custom") : "custom";
+    const providerType = dropdownValues.has(rawType) ? rawType : "custom";
     setProviderDialogForm({
-      provider_type: provider.provider_type,
+      provider_type: providerType,
       name: provider.name,
       base_url: provider.base_url || "",
       model: cleanModel,
@@ -1376,6 +1384,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     // 测试成功后保存（新增或更新提供商，保存完整模型列表）
     await invoke("save_provider", {
       name: name.trim(),
+      // v1.0.284 修复：编辑时允许改名，需传入原始名称，后端据此更新而非新增
+      originalName: editingProvider?.name ?? null,
       providerType: provider_type,
       baseUrl: base_url,
       model,
@@ -3614,6 +3624,13 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   onChange={(e) => {
                     const providerType = e.target.value;
                     const providerInfo = findProvider(providerType);
+                    // v1.0.284 修复：编辑模式下切换提供商类型时，保留已填写的名称/端点/模型/Key，
+                    // 绝不误清空——这是「编辑」不是「新建」，否则会丢失用户原有配置。
+                    const isEditing = editingProvider !== null;
+                    if (isEditing) {
+                      setProviderDialogForm(prev => ({ ...prev, provider_type: providerType }));
+                      return;
+                    }
                     setProviderDialogForm(prev => ({
                       ...prev,
                       provider_type: providerType,
@@ -3647,7 +3664,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   onChange={(e) => setProviderDialogForm(prev => ({ ...prev, name: e.target.value }))}
                   placeholder="例如: mimo"
                   className="input w-full"
-                  disabled={editingProvider !== null}
+                  disabled={false}
                 />
               </div>
 
