@@ -7783,9 +7783,6 @@ pub fn is_dangerous_command(command: &str) -> bool {
             \|\s*(sh|bash|zsh)\b          # 管道到 shell（任意空格）
             | \|/bin/(sh|bash)             # 管道到 /bin/sh
             | \|/usr/bin/(sh|bash)         # 管道到 /usr/bin/sh
-            | \beval\b                     # eval 命令
-            | \bexec\b                     # exec 命令
-            | \bsource\b                   # source 命令
             | \$IFS                        # $IFS 变量滥用
             | base64\s+.*\|\s*(sh|bash)    # base64 解码后管道到 shell
             | (curl|wget)\b.*\|\s*(sh|bash) # curl/wget 管道到 shell（RCE）
@@ -7841,6 +7838,69 @@ pub fn is_dangerous_command(command: &str) -> bool {
         return true;
     }
 
+    // shell 内建 eval/exec/source（词边界且非对象方法）
+    // 原先在 DANGER_RE 中用 \beval\b|\bexec\b|\bsource\b 匹配，会误杀内联代码中的
+    // 对象方法调用（$pdo->exec 等），且 regex crate 不支持 lookbehind 排除。故改为
+    // 手动扫描：前置字符非方法访问符（. :> -）与非标识符字符，后置为空白/（/结尾。
+    if has_bare_call(&cmd_normalized, &["eval", "exec", "source"], false) {
+        return true;
+    }
+
+    false
+}
+
+/// 手动扫描是否存在"裸危险调用/令牌"（区分对象方法，替代不支持 lookbehind 的 regex）。
+///
+/// - `require_call` 为 true：匹配 `fn(` 形式的语言级函数调用（如 `exec(`、`system(`、
+///   `shell_exec(`），前置字符必须不是方法/作用域访问符（`.`/`>`/`:`/`-`）也不是
+///   更长标识符的一部分（字母/数字/下划线），从而区分 `$pdo->exec(` 与裸 `exec(`。
+/// - `require_call` 为 false：shell 内建令牌（eval/exec/source），后置要求为空白/`(`/结尾，
+///   既排除对象方法（`->exec`、`obj.eval`），也避免误伤字符串字面量（如 `'exec'`）。
+fn has_bare_call(cmd: &str, idents: &[&str], require_call: bool) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        for f in idents {
+            let fb = f.as_bytes();
+            if bytes.len().saturating_sub(i) >= fb.len()
+                && bytes[i..i + fb.len()].eq_ignore_ascii_case(fb)
+            {
+                let prev = if i == 0 { b' ' } else { bytes[i - 1] };
+                // 前置字符决定当前 token 是否为"裸命令字 / 裸函数名"。以下前置字符
+                // 都说明它是某个标识符/成员的一部分而非独立命令，应排除，避免误杀：
+                // - 方法/作用域访问：`->exec`、`obj.eval`（. : > -）
+                // - 变量前缀 `$exec`（PHP/Perl/Shell 变量以危险词命名，如 $exec/$eval/$source）
+                // - 更长标识符前缀：`curl_exec`（_ 或字母数字）
+                // `@exec()` 仍应捕获（PHP 错误抑制符并不改变它是真命令执行）。
+                if prev == b'.'
+                    || prev == b'>'
+                    || prev == b':'
+                    || prev == b'-'
+                    || prev == b'$'
+                    || prev == b'_'
+                    || prev.is_ascii_alphanumeric()
+                {
+                    break;
+                }
+                let mut j = i + fb.len();
+                if require_call {
+                    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'(' {
+                        return true;
+                    }
+                } else if j >= bytes.len()
+                    || bytes[j] == b' '
+                    || bytes[j] == b'\t'
+                    || bytes[j] == b'('
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
     false
 }
 
@@ -7862,35 +7922,37 @@ fn contains_inline_code_execution(cmd: &str) -> bool {
         return false;
     }
 
-    // 危险函数列表（语言无关，覆盖 PHP/Python/Node/Ruby/Perl 常见危险函数）
-    // 用 \b 词边界确保只匹配函数名，不匹配变量/字符串中的子串
-    static DANGER_FN_RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
-    let re = DANGER_FN_RE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?ix)
-            \beval\s*\(
-            | \bexec\s*\(
-            | \bshell_exec\s*\(
-            | \bpassthru\s*\(
-            | \bsystem\s*\(
-            | \bproc_open\s*\(
-            | \bpopen\s*\(
-            | \bpcntl_exec\s*\(
-            | \bos\.system\s*\(
-            | \bos\.popen\s*\(
-            | \bsubprocess\.call\s*\(
-            | \bsubprocess\.Popen\s*\(
-            | \bchild_process\.exec\s*\(
-            | \bchild_process\.spawn\s*\(
-            | \bchild_process\.fork\s*\(
-            ",
-        )
-        .ok()
-    });
-    match re {
-        Some(r) => r.is_match(cmd),
-        None => false,
+    let lower = cmd.to_lowercase();
+
+    // 限定路径（模块级）的致命代码执行，始终危险：
+    // os.system / os.popen（Python）、subprocess.call / subprocess.Popen（Python）、
+    // child_process.exec / spawn / fork（Node）
+    const QUALIFIED: &[&str] = &[
+        "os.system(",
+        "os.popen(",
+        "subprocess.call(",
+        "subprocess.popen(",
+        "child_process.exec(",
+        "child_process.spawn(",
+        "child_process.fork(",
+    ];
+    if QUALIFIED.iter().any(|q| lower.contains(q)) {
+        return true;
     }
+
+    // 裸危险函数调用（eval/exec/shell_exec/passthru/system/proc_open/popen/pcntl_exec）：
+    // 排除对象方法（$pdo->exec）与更长标识符（curl_exec），仅匹配真正的裸 `fn(` 调用。
+    const BARE: &[&str] = &[
+        "eval",
+        "exec",
+        "shell_exec",
+        "passthru",
+        "system",
+        "proc_open",
+        "popen",
+        "pcntl_exec",
+    ];
+    has_bare_call(cmd, BARE, true)
 }
 
 /// v1.0.224：检查专用工具依赖的外部程序（git/gh 等）是否在命令白名单中。
@@ -21740,10 +21802,24 @@ mod tests {
             (r#"php -r "require 'config.php'; echo json_encode(['a'=>1]);""#, false),
             (r#"php -r "$r = file_get_contents('http://localhost'); echo $r;""#, false),
             (r#"php -r "$c = curl_init('http://test'); curl_exec($c); curl_close($c);""#, false),
+            // v1.0.278 回归：对象方法 exec/system 不是 OS 命令执行，不应被误杀
+            // （根因：$pdo->exec('USE db') 的 PDO::exec 是"运行 SQL 语句"，非 exec() 命令执行）
+            (r#"php -r "$pdo->exec('USE csip_exam'); echo 'ok';""#, false),
+            (r#"php -r "$pdo->exec('UPDATE t SET c=1'); echo 'ok';""#, false),
+            (r#"php -r "$db->system('ls'); echo 'ok';""#, false),
+            (r#"php -r "$rs = $pdo->query('SELECT * FROM t')->fetchAll();""#, false),
+            (r#"php -r "require 'config/app.php'; $pdo->exec('USE csip_exam'); echo json_encode(['a'=>1]);""#, false),
             // 含 eval 应被拦截
             (r#"php -r "eval($_GET['x']);""#, true),
             // 含 exec PHP 函数（执行外部命令）应被拦截
             (r#"php -r "exec('rm -rf /tmp/test');""#, true),
+            // 真实裸 exec() 命令执行必须仍被拦截
+            (r#"php -r "$cmd='whoami'; exec($cmd);""#, true),
+            // 举一反三：危险词作为变量名下划线/文档分隔不应误杀
+            (r#"php -r "$exec = 'hello'; echo $exec;""#, false),
+            (r#"php -r "$eval = [1,2,3]; print_r($eval);""#, false),
+            (r#"php -r "$source = file_get_contents('a.php');""#, false),
+            (r#"php -r "@exec('ls'); echo 'ok';""#, true), // @ 抑制符不改变真 exec 命令执行
             // 含 shell_exec 应被拦截
             (r#"php -r "shell_exec('whoami');""#, true),
             // system PHP 函数应被拦截
