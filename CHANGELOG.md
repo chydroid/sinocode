@@ -4,6 +4,31 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.279] - 2026-09-13
+
+### 命令权限不足时改为用户审批（拒绝/本次允许/始终允许），杜绝直接执行失败
+
+本版建立"权限不足不再硬失败"的命令执行权限机制：当执行某一命令时权限不足，会向用户弹出审批对话框，由用户在「拒绝 / 本次允许 / 始终允许」三选一中选择；若选「始终允许」，该命令自动写入持久化白名单（跨会话、跨项目生效）。机制与设置页「安全与沙箱」的权限模式、命令白名单、沙箱严格模式紧密联动，真正把执行权限交给用户配置。
+
+**执行器（`cncoder-tools/src/executor.rs`）**
+- 白名单门不再硬失败：命令不在白名单时返回 `ToolError::RequiresApproval`，由上层汇入用户审批对话框；新增 `session_allowed_commands` 会话级放行集，用户选「本次允许」后本会话内放行。
+- 复合命令（含 `&&`、`||`、`;`、`|`）拆分后逐条校验，防止 `ls && rm -rf /` 借首词绕过白名单。
+- 危险命令（`rm -rf /`、`format` 等）仍**硬性拦截、绝不弹窗**，先于白名单门校验。
+
+**Agent（`cncoder-core/src/agent.rs`）**
+- `check_sandbox_guard` 拒绝结果分类为 `SandboxDenial::Hard`（破坏性/路径越界，直接反馈失败）与 `Ask`（权限不足可询问用户，汇入审批弹窗）。
+- `ApprovedAll`（始终允许）→ 同步会话放行 + 写入持久化审批规则 + 持久化信任列表；`Approved`（本次允许）→ 仅会话放行。
+
+**沙箱（`cncoder-sandbox/src/{error.rs,permission.rs,guard.rs}`）**
+- 新增 `SandboxError::ApprovalRequired` 变体；`guard_operation` 将权限不足与破坏性命令区分返回。
+- 新增 `is_destructive_command`、`list_persistent_rules`、`remove_persistent_rule`、`list_all_persistent_rules`、`remove_persistent_rule_all`；持久化规则存于 `~/.cncoder/approval_rules.json`。
+- 新增回归测试：破坏性命令硬拒、严格模式未知命令可询问、持久化规则加载。
+
+**服务端 / GUI（`cncoder-server/src/main.rs`、`gui/src-tauri/src/lib.rs`）**
+- `SandboxGuard` 初始化与配置热重载时均 `load_persistent_rules(project_root)`，使「始终允许」规则重启后仍生效。
+- 新增 Tauri 命令 `get_approval_rules` / `remove_approval_rule`。
+- 设置页「安全与沙箱」新增「已信任命令列表」，展示并管理跨项目持久化信任命令。
+
 ## [CLI/GUI 1.0.277] - 2026-09-13
 
 ### 修复项目仪表盘数据全部错误/停滞

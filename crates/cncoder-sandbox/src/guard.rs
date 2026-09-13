@@ -7,8 +7,8 @@ use crate::audit::{AuditEntry, AuditFilter, AuditLogger};
 use crate::config::SandboxConfig;
 use crate::error::{SandboxError, SandboxResult};
 use crate::permission::{
-    ActionTier, ApprovalResult, OperationRequest, PermissionManager, PermissionRequest,
-    PermissionResult,
+    ActionTier, ApprovalResult, OperationRequest, OperationType, PermissionManager,
+    PermissionRequest, PermissionResult,
 };
 
 /// 沙箱守卫
@@ -67,13 +67,37 @@ impl SandboxGuard {
         // 1. 先进行硬性安全检查（危险命令、黑名单、路径越界等）
         let check_result = self.permission_manager.check_operation(&request);
 
-        // 2. 硬性检查拒绝：直接拒绝并记录审计（无审批请求 ID）
+        // 2. 硬性检查拒绝：区分"不可覆盖的破坏性命令"与"权限不足但可询问"两类。
+        //    破坏性命令（rm -rf /、format、黑名单等）直接硬拒、绝不弹窗；
+        //    其余权限不足的命令（白名单外、严格模式未知命令）返回 ApprovalRequired，
+        //    由调用方汇入用户审批对话框（拒绝/本次允许/始终允许）。
         if !check_result.is_allowed() {
             let details = match &check_result {
                 ApprovalResult::Denied { reason } => Some(reason.clone()),
                 _ => None,
             };
-            // 硬性拒绝的操作风险较高，归类为 RequiresPermission（但未走审批流程）
+            // 是否可询问：命令操作且非破坏性 → 可询问；文件/网络等其他操作保持原硬拒语义
+            let is_askable_command = matches!(request.operation, OperationType::CommandExecute)
+                && !self.permission_manager.is_destructive_command(&request.target);
+            if is_askable_command {
+                let reason = match &check_result {
+                    ApprovalResult::Denied { reason } => reason.clone(),
+                    _ => "命令权限不足，需要用户确认".to_string(),
+                };
+                let entry = AuditLogger::create_entry_with_tier(
+                    request.operation.clone(),
+                    request.target.clone(),
+                    request.risk_level.clone(),
+                    check_result.clone(),
+                    Some(reason.clone()),
+                    Some(ActionTier::RequiresPermission),
+                    None,
+                );
+                self.audit_logger.log(entry).await;
+                return Err(SandboxError::ApprovalRequired(reason));
+            }
+
+            // 破坏性命令（或非命令操作）：硬性拒绝并记录审计（无审批请求 ID）
             let entry = AuditLogger::create_entry_with_tier(
                 request.operation.clone(),
                 request.target.clone(),
@@ -263,6 +287,47 @@ mod tests {
             RiskLevel::Dangerous,
         );
         assert!(guard.guard_operation(request).await.is_err());
+    }
+
+    /// v1.0.279 回归：破坏性命令 → 硬性 PermissionDenied（绝不弹窗审批）
+    #[tokio::test]
+    async fn test_guard_destructive_command_is_hard_denial() {
+        use crate::error::SandboxError;
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = SandboxGuard::with_log_dir(test_config(), dir.path().to_path_buf());
+
+        let request = OperationRequest::new(
+            OperationType::CommandExecute,
+            "rm -rf /".to_string(),
+            RiskLevel::Dangerous,
+        );
+        match guard.guard_operation(request).await {
+            Err(SandboxError::PermissionDenied(_)) => {}
+            other => panic!("破坏性命令应返回 PermissionDenied（硬拒），实际: {:?}", other),
+        }
+    }
+
+    /// v1.0.279 回归：严格模式下未授权普通命令 → ApprovalRequired（可询问用户三选一）
+    #[tokio::test]
+    async fn test_guard_scrict_mode_unknown_command_is_approval() {
+        use crate::error::SandboxError;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.strict_mode = true;
+        config.allowed_commands = vec!["echo".to_string()];
+        let mut guard = SandboxGuard::with_log_dir(config, dir.path().to_path_buf());
+
+        let request = OperationRequest::new(
+            OperationType::CommandExecute,
+            "ls -la".to_string(),
+            RiskLevel::High,
+        );
+        let result = guard.guard_operation(request).await;
+        assert!(
+            matches!(result, Err(SandboxError::ApprovalRequired(_))),
+            "严格模式未知命令应返回 ApprovalRequired，实际: {:?}",
+            result
+        );
     }
 
     #[tokio::test]

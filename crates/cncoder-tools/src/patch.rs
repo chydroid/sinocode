@@ -683,6 +683,7 @@ mod tests {
             skill_loader: None,
             output_callback: Arc::new(RwLock::new(None)),
             allowed_commands: None,
+            session_allowed_commands: Arc::new(RwLock::new(std::collections::HashSet::new())),
             tool_timeouts: Default::default(),
             permission_rules: Default::default(),
             protected_files: Default::default(),

@@ -61,6 +61,7 @@ use cncoder_tools::types::{PermissionPolicy, RiskLevel, ToolExecutionResult};
 use cncoder_tools::error::ToolError;
 use cncoder_plugins::hooks::{HookContext, HookEvent, HookManager};
 use cncoder_plugins::{load_extensions_from_dir, render_dynamic_resources, DynamicResource};
+use cncoder_sandbox::error::SandboxError;
 use cncoder_sandbox::guard::SandboxGuard;
 use cncoder_sandbox::permission::{OperationRequest, OperationType, RiskLevel as SandboxRiskLevel};
 use futures::StreamExt;
@@ -2824,6 +2825,42 @@ impl Drop for AgentLoop {
     }
 }
 
+/// 沙箱守卫 `check_sandbox_guard` 拒绝结果的分类。
+///
+/// 区分"不可覆盖的硬性拒绝"与"权限不足但可询问用户"：
+/// - `Hard`：破坏性命令、路径越界、黑名单等 → 调用方直接反馈失败结果，绝不弹窗。
+/// - `Ask`：命令权限不足（白名单外、strict 模式未知命令）→ 汇入 `pending_permission_denied`，
+///   触发用户三选一对话框（拒绝 / 本次允许 / 始终允许）。
+#[derive(Debug)]
+enum SandboxDenial {
+    Hard(String),
+    Ask(String),
+}
+
+impl std::fmt::Display for SandboxDenial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SandboxDenial::Hard(s) | SandboxDenial::Ask(s) => write!(f, "{}", s),
+        }
+    }
+}
+
+/// 从待审批工具调用中提取命令文本（仅 run_command / bash 等命令工具）。
+///
+/// 用户在选择"本次允许/始终允许"时，把提取到的命令写入会话级或持久化放行集，
+/// 使执行器白名单门（is_command_allowed）与沙箱审批规则均放行该命令。
+fn extract_pending_command(tc: &ToolCall) -> Option<String> {
+    let name = tc.function.name.as_str();
+    if name != "run_command" && name != "bash" {
+        return None;
+    }
+    let args: serde_json::Value =
+        serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::Value::Null);
+    args.get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
 impl AgentLoop {
     /// 创建新的 Agent Loop 实例
     ///
@@ -3587,12 +3624,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     ///
     /// # 返回
     /// - `Ok(())`: 操作允许（自动放行或用户已审批）
-    /// - `Err(reason)`: 操作被拒绝（含拒绝原因，可直接反馈给模型）
+    /// - `Err(SandboxDenial::Hard(reason))`: 不可覆盖的硬性拒绝（破坏性命令、路径越界等），
+    ///   调用方应直接反馈失败结果，**绝不弹窗**。
+    /// - `Err(SandboxDenial::Ask(reason))`: 权限不足但可询问用户，调用方应把该工具调用
+    ///   汇入 `pending_permission_denied`，触发用户三选一对话框（拒绝/本次允许/始终允许）。
     async fn check_sandbox_guard(
         &self,
         tool_name: &str,
         args: &serde_json::Value,
-    ) -> Result<(), String> {
+    ) -> Result<(), SandboxDenial> {
         let guard = match self.sandbox_guard {
             Some(ref g) => g.clone(),
             None => return Ok(()), // 未注入，回退到原行为
@@ -3607,8 +3647,31 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let mut guard = guard.write().await;
         match guard.guard_operation(request).await {
             Ok(()) => Ok(()),
-            Err(e) => Err(format!("{}", e)),
+            Err(e) => match e {
+                // 权限不足但可询问 → 交给调用方汇入审批对话框
+                SandboxError::ApprovalRequired(reason) => Err(SandboxDenial::Ask(reason)),
+                // 其余（含 PermissionDenied 硬拒）→ 硬性拒绝
+                other => Err(SandboxDenial::Hard(format!("{}", other))),
+            },
         }
+    }
+
+    /// 把用户选择"始终允许"的命令写入沙箱持久化审批规则（`~/.cncoder/approval_rules.json`），
+    /// 使跨会话（含重启后）该命令被沙箱 `check_command` 自动放行。
+    ///
+    /// 同时由调用方把命令写入会话级放行集与执行器白名单，保证当前会话立即生效。
+    async fn add_persistent_command_rule(&self, command: &str) {
+        let Some(guard) = self.sandbox_guard.clone() else {
+            warn!("sandbox_guard 未注入，无法持久化命令审批规则: {}", command);
+            return;
+        };
+        let mut guard = guard.write().await;
+        guard.permissions_mut().add_persistent_rule(
+            command.to_string(),
+            "CommandExecute".to_string(),
+            self.project_root.to_string_lossy().to_string(),
+        );
+        info!("已将命令加入持久化审批规则（始终允许）: {}", command);
     }
 
     /// 根据工具名和参数构造 OperationRequest
@@ -8630,6 +8693,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                             let name = tc.function.name.clone();
                                             overrides_write.insert(name.clone());
                                             self.temp_approved_tools.insert(name);
+                                            // 本次允许：命令级会话放行（run_command/bash），
+                                            // 使执行器白名单门 is_command_allowed 在本会话内放行
+                                            if let Some(cmd) = extract_pending_command(tc) {
+                                                self.executor
+                                                    .context()
+                                                    .session_allowed_commands
+                                                    .write()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .insert(cmd);
+                                            }
                                         }
                                     }
                                     self.pending_permission_denied.clear();
@@ -8641,6 +8714,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                     self.config.auto_approve_low_risk = true;
                                     // 将当前待审批的工具添加到信任列表（持久化白名单）
                                     let overrides = self.executor.context().runtime_overrides.clone();
+                                    // 收集需持久化的命令，释放写锁后再 await，
+                                    // 避免持 std::sync::RwLockWriteGuard 跨 await 导致 future !Send
+                                    let mut persist_commands: Vec<String> = Vec::new();
                                     {
                                         let mut overrides_write = overrides
                                             .write()
@@ -8649,7 +8725,23 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                             let tool_name = tc.function.name.clone();
                                             self.config.trusted_tools.insert(tool_name.clone());
                                             overrides_write.insert(tool_name);
+                                            // 始终允许：命令级处理（run_command/bash）
+                                            if let Some(cmd) = extract_pending_command(tc) {
+                                                // 1) 会话放行：使执行器白名单门 is_command_allowed 放行（当前会话）
+                                                self.executor
+                                                    .context()
+                                                    .session_allowed_commands
+                                                    .write()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .insert(cmd.clone());
+                                                persist_commands.push(cmd);
+                                            }
                                         }
+                                    } // 释放 overrides 写锁（sync 作用域，无 await 跨越）
+                                    // 2) 持久化审批规则：跨会话生效，
+                                    //    沙箱 check_command 命中即自动放行
+                                    for cmd in &persist_commands {
+                                        self.add_persistent_command_rule(cmd).await;
                                     }
                                     // 持久化信任列表
                                     if let Err(e) = self.save_trusted_tools().await {
@@ -13630,14 +13722,30 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 warn!("{}", reason);
                                 self.messages
                                     .push(ChatMessage::tool_result(&tc.id, &reason));
-                            } else if let Err(reason) = self
+                            } else if let Err(denial) = self
                                 .check_sandbox_guard(&tc.function.name, &args)
                                 .await
                             {
-                                // 沙箱守卫拒绝（危险命令 / 路径越界 / 审批未通过）
-                                warn!("沙箱守卫拒绝工具 '{}': {}", tc.function.name, reason);
-                                self.messages
-                                    .push(ChatMessage::tool_result(&tc.id, &reason));
+                                match denial {
+                                    // 权限不足但可询问 → 汇入审批对话框（拒绝/本次允许/始终允许）
+                                    SandboxDenial::Ask(reason) => {
+                                        warn!(
+                                            "沙箱守卫要求审批工具 '{}': {}",
+                                            tc.function.name, reason
+                                        );
+                                        self.pending_permission_denied
+                                            .push(((*tc).clone(), reason));
+                                    }
+                                    // 硬性拒绝（危险命令/路径越界等）→ 直接反馈，绝不弹窗
+                                    SandboxDenial::Hard(reason) => {
+                                        warn!(
+                                            "沙箱守卫拒绝工具 '{}': {}",
+                                            tc.function.name, reason
+                                        );
+                                        self.messages
+                                            .push(ChatMessage::tool_result(&tc.id, reason));
+                                    }
+                                }
                             } else {
                                 // I4：同轮只读工具重复调用阻断（并发路径，跨层 + 同批去重）。
                                 // 同一推理轮内，同一只读工具以相同参数【已成功执行过】（跨层）
@@ -14103,9 +14211,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 // 沙箱守卫检查（借鉴 jcode `Registry::execute` 单一拦截入口）
                 // 在 pre_tool hook + config_protection 通过后，调用 guard_operation
                 // 统一执行危险命令检测、路径越界检测、审批流程、审计日志
-                if let Err(reason) = self.check_sandbox_guard(&tool_name, &args).await {
-                    warn!("沙箱守卫拒绝工具 '{}': {}", tool_name, reason);
-                    self.messages.push(ChatMessage::tool_result(&call_id, &reason));
+                if let Err(denial) = self.check_sandbox_guard(&tool_name, &args).await {
+                    match denial {
+                        // 权限不足但可询问 → 汇入审批对话框（拒绝/本次允许/始终允许）
+                        SandboxDenial::Ask(reason) => {
+                            warn!("沙箱守卫要求审批工具 '{}': {}", tool_name, reason);
+                            self.pending_permission_denied.push(((*tc).clone(), reason));
+                        }
+                        // 硬性拒绝（危险命令/路径越界等）→ 直接反馈，绝不弹窗
+                        SandboxDenial::Hard(reason) => {
+                            warn!("沙箱守卫拒绝工具 '{}': {}", tool_name, reason);
+                            self.messages.push(ChatMessage::tool_result(&call_id, reason));
+                        }
+                    }
                     continue;
                 }
 
@@ -16794,9 +16912,19 @@ let compacted_summary_text = match self
                 continue;
             }
             // 沙箱守卫检查
-            if let Err(reason) = self.check_sandbox_guard(tool_name, &args).await {
-                warn!("沙箱守卫拒绝工具 '{}': {}", tool_name, reason);
-                pending.push(Pending::Skip(reason));
+            if let Err(denial) = self.check_sandbox_guard(tool_name, &args).await {
+                match denial {
+                    // 权限不足但可询问 → 汇入审批对话框（拒绝/本次允许/始终允许）
+                    SandboxDenial::Ask(reason) => {
+                        warn!("沙箱守卫要求审批工具 '{}': {}", tool_name, reason);
+                        self.pending_permission_denied.push(((*tc).clone(), reason));
+                    }
+                    // 硬性拒绝（危险命令/路径越界等）→ 直接反馈，绝不弹窗
+                    SandboxDenial::Hard(reason) => {
+                        warn!("沙箱守卫拒绝工具 '{}': {}", tool_name, reason);
+                        pending.push(Pending::Skip(reason));
+                    }
+                }
                 continue;
             }
             // R15-F4: AgentMode 工具白名单强制检查

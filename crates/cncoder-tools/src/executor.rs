@@ -1019,41 +1019,17 @@ impl ToolExecutor {
                     }
                 };
 
-                // 检查命令白名单（与前台命令执行路径保持一致，防止后台命令绕过白名单）
-                if let Some(allowed) = &self.context.allowed_commands {
-                    let sub_commands = split_command_chain(command);
-                    for sub in &sub_commands {
-                        let cmd_first = sub.split_whitespace().next().unwrap_or(sub.as_str());
-                        let is_allowed = allowed.iter().any(|pattern| {
-                            if pattern.contains('*') || pattern.contains('?') {
-                                // 先转义所有正则元字符，再将 \* 和 \? 替换为正则通配符，
-                                // 最后用 ^...$ 锚定确保全串匹配，防止白名单绕过（与前台路径一致）
-                                let escaped = regex::escape(pattern);
-                                let regex_pattern = escaped.replace("\\*", ".*").replace("\\?", ".");
-                                let anchored = format!("^{}$", regex_pattern);
-                                regex::Regex::new(&anchored).is_ok_and(|re| re.is_match(cmd_first))
-                            } else {
-                                pattern == cmd_first
-                            }
-                        });
-                        if !is_allowed {
-                            return Ok(ToolExecutionResult::failure(
-                                "run_command",
-                                format!(
-                                    "后台命令 '{}' 不在白名单中（子命令 '{}' 不被允许）。允许的命令: {:?}",
-                                    command, cmd_first, allowed
-                                ),
-                            ));
-                        }
-                    }
-                }
-
-                // 检查危险命令
+                // 检查危险命令（破坏性命令硬拦截，绝不弹窗）
                 if is_dangerous_command(command) {
                     return Ok(ToolExecutionResult::failure(
                         "run_command",
                         format!("危险命令被阻止: {}", command),
                     ));
+                }
+
+                // 白名单门（与前台路径一致）：未放行则走用户审批，绝不硬失败
+                if let Err(reason) = is_command_allowed(&self.context, command) {
+                    return Err(ToolError::RequiresApproval(reason));
                 }
 
                 let cwd = match get_optional_string_arg(args, "cwd") {
@@ -2434,39 +2410,17 @@ impl ToolExecutor {
             }
         };
 
-        // 检查命令白名单（与前台路径一致）
-        if let Some(allowed) = &self.context.allowed_commands {
-            let sub_commands = split_command_chain(command);
-            for sub in &sub_commands {
-                let cmd_first = sub.split_whitespace().next().unwrap_or(sub.as_str());
-                let is_allowed = allowed.iter().any(|pattern| {
-                    if pattern.contains('*') || pattern.contains('?') {
-                        let escaped = regex::escape(pattern);
-                        let regex_pattern = escaped.replace("\\*", ".*").replace("\\?", ".");
-                        let anchored = format!("^{}$", regex_pattern);
-                        regex::Regex::new(&anchored).is_ok_and(|re| re.is_match(cmd_first))
-                    } else {
-                        pattern == cmd_first
-                    }
-                });
-                if !is_allowed {
-                    return Ok(ToolExecutionResult::failure(
-                        "run_command",
-                        format!(
-                            "命令 '{}' 不在白名单中（子命令 '{}' 不被允许）。允许的命令: {:?}",
-                            command, cmd_first, allowed
-                        ),
-                    ));
-                }
-            }
-        }
-
-        // 检查危险命令
+        // 检查危险命令（破坏性命令硬拦截，绝不弹窗）
         if is_dangerous_command(command) {
             return Ok(ToolExecutionResult::failure(
                 "run_command",
                 format!("危险命令被阻止: {}", command),
             ));
+        }
+
+        // 白名单门（与前台路径一致）：未放行则走用户审批，绝不硬失败
+        if let Err(reason) = is_command_allowed(&self.context, command) {
+            return Err(ToolError::RequiresApproval(reason));
         }
 
         let cwd = match get_optional_string_arg(args, "cwd") {
@@ -8088,6 +8042,64 @@ fn run_command_shell() -> (String, Vec<String>) {
     }
 }
 
+/// 判断命令是否被"放行"（白名单门）。
+///
+/// 满足任一条件即放行：
+/// - 配置白名单 `allowed_commands` 未启用（`None`）→ 无白名单限制，放行
+/// - 命令（或其首词）命中配置白名单 `allowed_commands`
+/// - 命令（或其首词）命中会话级放行集 `session_allowed_commands`（用户选择"本次允许"）
+///
+/// # 返回
+/// - `Ok(())`：命令被放行
+/// - `Err(原因)`：命令不在白名单且未在会话放行集内（对应"权限不足，需用户三选一"）
+///
+/// 注意：**破坏性命令**不在此处处理，由调用方先调用 `is_dangerous_command` 硬拦截后再进入本门。
+fn is_command_allowed(context: &ToolContext, command: &str) -> Result<(), String> {
+    // 白名单未配置 → 无限制，直接放行
+    let Some(allowed) = &context.allowed_commands else {
+        return Ok(());
+    };
+
+    // 会话级放行集（用户选择"本次允许"后写入）
+    let session_allowed = match context.session_allowed_commands.read() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+
+    // 对复合命令（含 &&、||、;、|）拆分后逐个校验，
+    // 防止 `ls && rm -rf /` 类命令利用首词通过白名单后执行未授权命令。
+    let sub_commands = split_command_chain(command);
+    for sub in &sub_commands {
+        let cmd_first = sub.split_whitespace().next().unwrap_or(sub.as_str());
+
+        // 会话级放行：整条命令精确匹配或首词匹配均放行
+        if session_allowed.contains(command) || session_allowed.contains(cmd_first) {
+            continue;
+        }
+
+        // 配置白名单匹配（支持简单通配符 * 和 ?）
+        let is_allowed = allowed.iter().any(|pattern| {
+            if pattern.contains('*') || pattern.contains('?') {
+                // 先转义所有正则元字符，再将 \* 和 \? 替换为正则通配符，
+                // 最后用 ^...$ 锚定确保全串匹配，防止白名单绕过
+                let escaped = regex::escape(pattern);
+                let regex_pattern = escaped.replace("\\*", ".*").replace("\\?", ".");
+                let anchored = format!("^{}$", regex_pattern);
+                regex::Regex::new(&anchored).is_ok_and(|re| re.is_match(cmd_first))
+            } else {
+                pattern == cmd_first
+            }
+        });
+        if !is_allowed {
+            return Err(format!(
+                "命令 '{}' 不在白名单中（子命令 '{}' 不被允许）。允许的命令: {:?}",
+                command, cmd_first, allowed
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 当 context.output_callback 可用时，使用流式输出模式（spawn + 逐行读取），
 /// 实时将 stdout/stderr 行通过回调发送；否则使用原来的 cmd.output() 等待全部输出。
 async fn execute_run_command(
@@ -8100,43 +8112,22 @@ async fn execute_run_command(
         message: "缺少必需参数 command".to_string(),
     })?;
 
-    // 检查命令白名单：对复合命令（含 &&、||、;、|）拆分后逐个校验，
-    // 防止 `ls && rm -rf /` 类命令利用首词通过白名单后执行未授权命令。
-    if let Some(allowed) = &context.allowed_commands {
-        let sub_commands = split_command_chain(command);
-        for sub in &sub_commands {
-            let cmd_first = sub.split_whitespace().next().unwrap_or(sub.as_str());
-            let is_allowed = allowed.iter().any(|pattern| {
-                // 支持简单通配符 * 和 ?
-                if pattern.contains('*') || pattern.contains('?') {
-                    // 先转义所有正则元字符，再将 \* 和 \? 替换为正则通配符，
-                    // 最后用 ^...$ 锚定确保全串匹配，防止白名单绕过
-                    let escaped = regex::escape(pattern);
-                    let regex_pattern = escaped.replace("\\*", ".*").replace("\\?", ".");
-                    let anchored = format!("^{}$", regex_pattern);
-                    regex::Regex::new(&anchored).is_ok_and(|re| re.is_match(cmd_first))
-                } else {
-                    pattern == cmd_first
-                }
-            });
-            if !is_allowed {
-                return Ok(ToolExecutionResult::failure(
-                    "run_command",
-                    format!(
-                        "命令 '{}' 不在白名单中（复合命令中的子命令 '{}' 不被允许）。允许的命令: {:?}",
-                        command, cmd_first, context.allowed_commands
-                    ),
-                ));
-            }
-        }
-    }
-
-    // 检查危险命令黑名单
+    // 危险命令黑名单：破坏性命令（rm -rf /、format、黑名单等）硬拦截、绝不弹窗。
+    // 必须先于白名单门校验，防止破坏性命令退化为用户审批弹窗。
     if is_dangerous_command(command) {
         return Ok(ToolExecutionResult::failure(
             "run_command",
             format!("危险命令被阻止: {}", command),
         ));
+    }
+
+    // 检查命令白名单：对复合命令（含 &&、||、;、|）拆分后逐个校验，
+    // 防止 `ls && rm -rf /` 类命令利用首词通过白名单后执行未授权命令。
+    // 白名单未配置或命令已放行（配置白名单 / 会话级"本次允许"）→ 继续执行；
+    // 否则返回 RequiresApproval，由上层汇入用户审批对话框（拒绝/本次允许/始终允许），
+    // 绝不直接硬失败。
+    if let Err(reason) = is_command_allowed(context, command) {
+        return Err(ToolError::RequiresApproval(reason));
     }
 
     // 解析工作目录：默认项目根目录；显式传入的 cwd 若不存在（模型常传尚未创建的
@@ -16326,6 +16317,7 @@ mod tests {
             skill_loader: None,
             output_callback: Arc::new(RwLock::new(None)),
             allowed_commands: None,
+            session_allowed_commands: Arc::new(RwLock::new(std::collections::HashSet::new())),
             tool_timeouts: Default::default(),
             permission_rules: Default::default(),
             protected_files: Default::default(),
@@ -17171,14 +17163,77 @@ mod tests {
         context.allowed_commands = Some(vec!["echo".to_string()]);
         let executor = ToolExecutor::new(registry, context);
 
+        // 未授权命令（非破坏性）→ 返回 RequiresApproval，进入用户审批而非硬失败
         let args = serde_json::json!({"command": "rm -rf /tmp/test", "timeout": 10});
-        let result = executor.execute("run_command", &args).await.unwrap();
-
-        assert!(!result.success);
+        let result = executor.execute("run_command", &args).await;
+        let err = format!(
+            "{}",
+            result.expect_err("未授权命令应返回 RequiresApproval，而非 Ok(failure)")
+        );
         assert!(
-            result.error.as_ref().unwrap().contains("不在白名单中"),
-            "期望错误信息包含'不在白名单中'，实际: {:?}",
+            err.contains("不在白名单中"),
+            "期望错误信息包含'不在白名单中'，实际: {}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_command_destructive_blocked_not_approval() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let mut context = test_context(temp_dir.path());
+        // 即使白名单（明确）不含破坏性命令，破坏性命令仍硬拦截、绝不弹窗审批
+        context.allowed_commands = Some(vec!["rm".to_string()]);
+        let executor = ToolExecutor::new(registry, context);
+
+        let result = executor
+            .execute("run_command", &serde_json::json!({"command": "rm -rf /"}))
+            .await
+            .unwrap();
+        assert!(!result.success, "破坏性命令应被硬拦截");
+        assert!(
+            result.error.as_ref().unwrap().contains("危险命令"),
+            "应提示危险命令被阻止，实际: {:?}",
             result.error
+        );
+    }
+
+    #[test]
+    fn test_is_command_allowed_whitelist_and_session() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut context = test_context(temp_dir.path());
+
+        // 无白名单配置 → 默认放行
+        assert!(
+            is_command_allowed(&context, "ls").is_ok(),
+            "无白名单默认放行"
+        );
+
+        context.allowed_commands = Some(vec!["echo".to_string()]);
+        assert!(is_command_allowed(&context, "echo hi").is_ok(), "命中白名单放行");
+        assert!(
+            is_command_allowed(&context, "ls -la").is_err(),
+            "未在白名单应拒绝（走审批）"
+        );
+        assert!(
+            is_command_allowed(&context, "ls -la && rm -rf /tmp/x").is_err(),
+            "复合命令未授权应拒绝"
+        );
+
+        // 会话级放行（用户"本次允许"）→ 通过白名单门
+        context
+            .session_allowed_commands
+            .write()
+            .unwrap()
+            .insert("ls".to_string());
+        assert!(
+            is_command_allowed(&context, "ls -la").is_ok(),
+            "会话放行后应通过白名单门"
+        );
+        assert!(
+            is_command_allowed(&context, "ls && unknown_tool").is_err(),
+            "会话放行不豁免复合命令中其他未授权子命令"
         );
     }
 

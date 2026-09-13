@@ -108,6 +108,7 @@ fn create_executor(
         skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime))),
         output_callback: Arc::new(StdRwLock::new(None)),
         allowed_commands: None,
+        session_allowed_commands: Arc::new(StdRwLock::new(std::collections::HashSet::new())),
         tool_timeouts: Default::default(),
         permission_rules: load_permission_rules_with_settings(Path::new(project_dir)),
         protected_files: Default::default(),

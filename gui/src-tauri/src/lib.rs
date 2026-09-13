@@ -983,6 +983,7 @@ impl AppState {
             } else {
                 Some(config.general.allowed_commands.clone())
             },
+            session_allowed_commands: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
             tool_timeouts: Default::default(),
             permission_rules: Default::default(),            protected_files: Default::default(),
             runtime_overrides: Default::default(),
@@ -1042,7 +1043,9 @@ impl AppState {
             config.sandbox.strict_mode,
             &startup_root,
         );
-        let sandbox_guard = SandboxGuard::new(sandbox_config);
+        let mut sandbox_guard = SandboxGuard::new(sandbox_config);
+        // 加载持久化审批规则（`~/.cncoder/approval_rules.json`），使"始终允许"的命令重启后仍生效
+        sandbox_guard.permissions_mut().load_persistent_rules(&startup_root);
 
         // 初始化持久化记忆存储（SQLite FTS5 + Markdown 双层存储）
         // 存储路径：<project_root>/.cncoder/memory/
@@ -1211,6 +1214,7 @@ impl AppState {
                 {
                     let mut guard = app_state.sandbox_guard.write().await;
                     *guard = SandboxGuard::new(new_sandbox_config);
+                    guard.permissions_mut().load_persistent_rules(&reload_root);
                     tracing::info!("GUI 配置热重载：sandbox_guard 已重建");
                 }
 
@@ -7575,6 +7579,35 @@ async fn submit_approval(
     }
 }
 
+/// 获取全量"始终允许"信任命令（跨所有项目）
+///
+/// 供安全/沙箱设置页的"已信任命令列表"展示。直接读取
+/// `~/.cncoder/approval_rules.json`，涵盖设置页入口所在项目之外的历史信任项。
+#[tauri::command]
+async fn get_approval_rules(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<cncoder_sandbox::permission::PersistentApprovalRule>, String> {
+    let rules = state
+        .sandbox_guard
+        .read()
+        .await
+        .permissions()
+        .list_all_persistent_rules();
+    Ok(rules)
+}
+
+/// 移除一条"始终允许"信任命令（跨所有项目），供设置页管理
+#[tauri::command]
+async fn remove_approval_rule(
+    state: tauri::State<'_, Arc<AppState>>,
+    pattern: String,
+) -> Result<bool, String> {
+    let mut guard = state.sandbox_guard.write().await;
+    Ok(guard
+        .permissions_mut()
+        .remove_persistent_rule_all(&pattern))
+}
+
 /// 提交 ask_user 用户回答
 ///
 /// 当 Agent 调用 ask_user 工具暂停等待输入时，前端通过此命令提交用户回答，
@@ -11675,6 +11708,8 @@ pub fn run() {
             execute_tool,
             // 审批
             submit_approval,
+            get_approval_rules,
+            remove_approval_rule,
             // ask_user 用户输入
             submit_user_input,
             // QueuedMessages: Agent 运行中发送补充消息（steering）

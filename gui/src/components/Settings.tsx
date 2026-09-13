@@ -525,6 +525,11 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
   // Available tools for permission settings
   const [availableTools, setAvailableTools] = useState<ToolInfo[]>([]);
   const [toolsLoading, setToolsLoading] = useState(false);
+  // 已信任命令列表（持久化"始终允许"规则，跨项目）
+  const [approvalRules, setApprovalRules] = useState<
+    Array<{ pattern: string; operation: string; project_path: string }>
+  >([]);
+  const [approvalRulesLoading, setApprovalRulesLoading] = useState(false);
   // 删除确认对话框状态
   const [deleteConfirm, setDeleteConfirm] = useState<{
     type: "mcp" | "apiKey";
@@ -1526,11 +1531,46 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     }
   }, []);
 
+  // 加载"已信任命令列表"（持久化审批规则）
+  const loadApprovalRules = useCallback(async () => {
+    setApprovalRulesLoading(true);
+    try {
+      const rules = await invoke<
+        Array<{ pattern: string; operation: string; project_path: string }>
+      >("get_approval_rules");
+      if (!mountedRef.current) return;
+      setApprovalRules(rules || []);
+    } catch (err) {
+      console.error("Failed to load approval rules:", err);
+      if (!mountedRef.current) return;
+      setApprovalRules([]);
+    } finally {
+      if (mountedRef.current) {
+        setApprovalRulesLoading(false);
+      }
+    }
+  }, []);
+
+  // 移除一条已信任命令
+  const removeApprovalRule = useCallback(
+    async (pattern: string) => {
+      try {
+        await invoke("remove_approval_rule", { pattern });
+        setApprovalRules((prev) => prev.filter((r) => r.pattern !== pattern));
+        toast("success", `已移除信任命令: ${pattern}`);
+      } catch (err) {
+        toast("error", `移除信任命令失败: ${err}`, 4000);
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     if (activeTab === "security") {
       loadAvailableTools();
+      loadApprovalRules();
     }
-  }, [activeTab, loadAvailableTools]);
+  }, [activeTab, loadAvailableTools, loadApprovalRules]);
 
   // 清理防抖定时器，避免卸载后 setState；同步 flush 挂起的保存避免丢失
   useEffect(() => {
@@ -2888,6 +2928,51 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 className="w-full h-24 bg-surface-secondary border border-border rounded px-2 py-1 text-sm text-text focus:border-accent outline-none"
                 placeholder={`每行一个命令，支持 * 通配符\n例如：cargo*\n      git`}
               />
+            </div>
+
+            {/* 已信任命令列表（审批时选择"始终允许"产生的持久化规则，跨项目） */}
+            <div className="space-y-2">
+              <h4 className="text-sm font-medium text-text-secondary">
+                已信任命令列表
+              </h4>
+              <p className="text-xs text-text-tertiary">
+                你在命令审批中点击"始终允许"后，命令会自动加入此列表并持久生效（跨项目）。如需撤销信任，可在此移除。
+              </p>
+              {approvalRulesLoading && (
+                <div className="flex items-center gap-2 text-text-tertiary py-2">
+                  <FiLoader className="w-4 h-4 animate-spin" />
+                  <span className="text-xs">加载已信任命令...</span>
+                </div>
+              )}
+              {!approvalRulesLoading && approvalRules.length === 0 && (
+                <div className="text-xs text-text-tertiary py-1">
+                  暂无已信任命令。收到命令审批请求时点击"始终允许"即可添加。
+                </div>
+              )}
+              {!approvalRulesLoading &&
+                approvalRules.map((rule) => (
+                  <div
+                    key={`${rule.pattern}|${rule.operation}`}
+                    className="flex items-center justify-between py-1"
+                  >
+                    <div className="flex-1 min-w-0 mr-2">
+                      <div className="text-sm text-text truncate font-mono">
+                        {rule.pattern}
+                      </div>
+                      <div className="text-xs text-text-tertiary">
+                        操作: {rule.operation}
+                        {rule.project_path ? ` · ${rule.project_path}` : ""}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => removeApprovalRule(rule.pattern)}
+                      className="text-text-tertiary hover:text-danger text-xs shrink-0"
+                      title="移除信任"
+                    >
+                      移除
+                    </button>
+                  </div>
+                ))}
             </div>
           </div>
         );

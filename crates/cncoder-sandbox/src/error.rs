@@ -9,6 +9,11 @@ pub enum SandboxError {
     #[error("权限不足: {0}")]
     PermissionDenied(String),
 
+    /// 权限不足但可询问用户（区别于不可覆盖的 `PermissionDenied`）。
+    /// 调用方应把此类操作汇入用户审批对话框（拒绝/本次允许/始终允许）。
+    #[error("需要审批: {0}")]
+    ApprovalRequired(String),
+
     #[error("沙箱配置错误: {0}")]
     ConfigError(String),
 

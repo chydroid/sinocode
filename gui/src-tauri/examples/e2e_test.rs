@@ -318,6 +318,7 @@ async fn main() {
         skill_loader: None,
         output_callback: Arc::new(RwLock::new(None)),
         allowed_commands: None,
+        session_allowed_commands: Arc::new(RwLock::new(std::collections::HashSet::new())),
         tool_timeouts: Default::default(),
         permission_rules: Default::default(),
         protected_files: Default::default(),
@@ -325,6 +326,7 @@ async fn main() {
         current_tool_name: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
+        file_fingerprints: Default::default(),
     };
     let executor = Arc::new(ToolExecutor::new(registry, tool_context));
 

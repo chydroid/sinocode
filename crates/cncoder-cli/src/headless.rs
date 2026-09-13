@@ -589,6 +589,7 @@ fn create_headless_executor(
         skill_loader: Some(Arc::new(cncoder_plugins::PluginRuntimeSkillLoader::new(plugin_runtime))),
         output_callback: Arc::new(RwLock::new(None)),
         allowed_commands: None,
+        session_allowed_commands: Arc::new(RwLock::new(std::collections::HashSet::new())),
         tool_timeouts: Default::default(),
         // R11-DEEP-001: 修复 headless 模式跳过权限规则加载的安全漏洞。
         // 原实现 `Default::default()` 导致用户在 ~/.cncoder/permissions.json

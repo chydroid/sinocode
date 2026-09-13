@@ -185,6 +185,7 @@ async fn main() -> anyhow::Result<()> {
         } else {
             Some(config.general.allowed_commands.clone())
         },
+        session_allowed_commands: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         tool_timeouts: Default::default(),
         permission_rules: Default::default(),
         protected_files: Default::default(),
@@ -203,7 +204,9 @@ async fn main() -> anyhow::Result<()> {
         strict_mode: config.sandbox.strict_mode,
         ..Default::default()
     };
-    let sandbox_guard = SandboxGuard::new(sandbox_config);
+    let mut sandbox_guard = SandboxGuard::new(sandbox_config);
+    // 加载持久化审批规则（`~/.cncoder/approval_rules.json`），使"始终允许"的命令重启后仍生效
+    sandbox_guard.permissions_mut().load_persistent_rules(&project_root);
     tracing::info!("沙箱守卫已初始化");
 
     // ── 构建应用状态 ──
@@ -286,6 +289,8 @@ async fn main() -> anyhow::Result<()> {
                         {
                             let mut guard = app_state_for_reload.sandbox_guard.write().await;
                             *guard = SandboxGuard::new(new_sandbox_config);
+                            // 热重载后重新加载持久化审批规则
+                            guard.permissions_mut().load_persistent_rules(&project_root);
                             tracing::info!("配置热重载：sandbox_guard 已重建");
                         }
 
@@ -544,6 +549,9 @@ mod tests {
             skill_loader: None,
             output_callback: Arc::new(std::sync::RwLock::new(None)),
             allowed_commands: None,
+            session_allowed_commands: std::sync::Arc::new(std::sync::RwLock::new(
+                std::collections::HashSet::new(),
+            )),
             tool_timeouts: Default::default(),
             permission_rules: Default::default(),
             protected_files: Default::default(),

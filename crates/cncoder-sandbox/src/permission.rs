@@ -552,6 +552,12 @@ impl PermissionManager {
         all_rules.retain(|r| !current_projects.contains(r.project_path.as_str()));
         all_rules.extend(self.persistent_rules.iter().cloned());
 
+        Self::write_rules_file(&all_rules);
+    }
+
+    /// 将全量持久化规则写入 `~/.cncoder/approval_rules.json`
+    fn write_rules_file(rules: &[PersistentApprovalRule]) {
+        let path = Self::rules_file_path();
         // 确保目录存在
         if let Some(parent) = path.parent() {
             // R14-F12: 记录目录创建失败，便于排查
@@ -562,7 +568,7 @@ impl PermissionManager {
             }
         }
 
-        match serde_json::to_string_pretty(&all_rules) {
+        match serde_json::to_string_pretty(rules) {
             Ok(json) => {
                 if let Err(e) = std::fs::write(&path, json) {
                     tracing::warn!("保存 approval_rules.json 失败: {}", e);
@@ -586,6 +592,84 @@ impl PermissionManager {
     pub fn clear_persistent_rules(&mut self) {
         self.persistent_rules.clear();
         self.save_persistent_rules();
+    }
+
+    /// 列出当前项目的持久化"始终允许"规则（供安全/沙箱设置页管理）
+    pub fn list_persistent_rules(&self) -> Vec<PersistentApprovalRule> {
+        self.persistent_rules.clone()
+    }
+
+    /// 删除一条持久化"始终允许"规则并保存
+    ///
+    /// 返回是否删除了至少一条。删除后同步写回磁盘（合并全局规则）。
+    pub fn remove_persistent_rule(&mut self, pattern: &str) -> bool {
+        let before = self.persistent_rules.len();
+        self.persistent_rules.retain(|r| r.pattern != pattern);
+        let removed = self.persistent_rules.len() < before;
+        if removed {
+            self.save_persistent_rules();
+        }
+        removed
+    }
+
+    /// 读取磁盘上的全量持久化"始终允许"规则（跨所有项目）
+    ///
+    /// 供安全/沙箱设置页的"已信任命令列表"展示。与 `list_persistent_rules`
+    /// （仅返回当前内存中当前项目的规则）不同，此方法直接从
+    /// `~/.cncoder/approval_rules.json` 读取，涵盖所有项目，便于用户统一管理。
+    pub fn list_all_persistent_rules(&self) -> Vec<PersistentApprovalRule> {
+        Self::read_all_rules()
+    }
+
+    /// 读取全量持久化规则文件
+    fn read_all_rules() -> Vec<PersistentApprovalRule> {
+        let path = Self::rules_file_path();
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|c| serde_json::from_str::<Vec<PersistentApprovalRule>>(&c).ok())
+            .unwrap_or_default()
+    }
+
+    /// 跨项目删除一条持久化"始终允许"规则（供设置页管理）
+    ///
+    /// 从磁盘全量文件中按 `pattern` 删除（不区分项目），并同步更新内存中
+    /// 当前项目的规则。返回是否删除了至少一条。
+    pub fn remove_persistent_rule_all(&mut self, pattern: &str) -> bool {
+        let mut all = Self::read_all_rules();
+        let before = all.len();
+        all.retain(|r| r.pattern != pattern);
+        let removed = all.len() < before;
+        if removed {
+            Self::write_rules_file(&all);
+            // 同步更新内存中的当前项目规则
+            self.persistent_rules.retain(|r| r.pattern != pattern);
+        }
+        removed
+    }
+
+    /// 判断命令是否属于"不可覆盖的破坏性命令"。
+    ///
+    /// 此类命令（rm -rf /、format、危险模式、黑名单等）必须**硬性拦截、绝不弹窗**，
+    /// 与"权限不足但可询问用户"的命令区分开。复用 `check_command` 用到的
+    /// `DANGEROUS_PATTERNS` / `WINDOWS_DANGEROUS_COMMANDS` / `forbidden_commands` 列表。
+    pub fn is_destructive_command(&self, command: &str) -> bool {
+        let command_lower = command.trim().to_lowercase();
+        for pattern in DANGEROUS_PATTERNS {
+            if command_contains_pattern(&command_lower, pattern) {
+                return true;
+            }
+        }
+        for pattern in WINDOWS_DANGEROUS_COMMANDS {
+            if command_contains_pattern(&command_lower, pattern) {
+                return true;
+            }
+        }
+        for forbidden in &self.config.forbidden_commands {
+            if command_contains_pattern(&command_lower, &forbidden.to_lowercase()) {
+                return true;
+            }
+        }
+        false
     }
 
     /// 检查操作是否被允许，返回审批结果

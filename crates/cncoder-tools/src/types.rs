@@ -1093,6 +1093,11 @@ pub struct ToolContext {
     #[serde(default)]
     pub allowed_commands: Option<Vec<String>>,
 
+    /// 会话级命令放行集：用户在审批对话框选择"本次允许"后，把命令写入此集合，
+    /// 使同一会话内再次出现时直接放行（跨会话由持久化规则 / allowed_commands 覆盖）。
+    #[serde(skip)]
+    pub session_allowed_commands: Arc<RwLock<HashSet<String>>>,
+
     /// 工具级超时覆盖（秒），按工具名覆盖其默认超时
     #[serde(default)]
     pub tool_timeouts: HashMap<String, u64>,
@@ -1164,6 +1169,7 @@ impl Default for ToolContext {
             skill_loader: None,
             output_callback: Arc::new(RwLock::new(None)),
             allowed_commands: None,
+            session_allowed_commands: Arc::new(RwLock::new(HashSet::new())),
             tool_timeouts: HashMap::new(),
             permission_rules: PermissionRules::default(),
             protected_files: vec![
