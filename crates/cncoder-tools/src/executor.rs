@@ -3839,7 +3839,7 @@ fn get_old_str_arg(args: &serde_json::Value) -> ToolResult<&str> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArguments {
             tool: String::new(),
-            message: "缺少必需参数 old_str (或 old_string)".to_string(),
+            message: "缺少必需参数 old_str (或 old_string)。edit 类工具需要 old_str 来定位要替换的旧内容；请提供准确复制的旧片段。若你想整体覆写/创建文件内容，应改用 write_file(file_path=..., content=...)".to_string(),
         })
 }
 
@@ -10069,9 +10069,36 @@ async fn execute_http_request(
             ));
         }
         res = request_builder.send() => res.map_err(|e| {
+            // v1.0.280：请求失败的原因细分，给出可操作的下一步建议，
+            // 避免模型读到笼统的 "请求失败" 后无法定位问题。
+            let msg = if e.is_redirect() {
+                format!(
+                    "请求失败: 重定向处理失败（{}）。\
+                     \n可能原因：目标服务返回了重定向循环（超过 10 次）。\
+                     \n处理建议：\
+                     \n  1) 本地调试服务若在跟随重定向时循环，可传 follow_redirects=false 仅取首次响应；\
+                     \n  2) 若重定向目标是登录/鉴权跳转，先走对应登录流程或带上会话 Cookie/头。",
+                    e
+                )
+            } else if e.is_timeout() {
+                format!(
+                    "请求失败: 请求超时（{}）。可以考虑增大 timeout_secs 参数重试。",
+                    e
+                )
+            } else if e.is_connect() {
+                format!(
+                    "请求失败: 无法连接目标服务: {}。\
+                     \n建议：确认服务已在监听且 URL/host 正确（本地服务可用 run_command 探查端口）。",
+                    e
+                )
+            } else if e.is_body() {
+                format!("请求失败: 请求体发送失败: {}", e)
+            } else {
+                format!("请求失败: {}", e)
+            };
             ToolError::ExecutionFailed {
                 tool: "http_request".to_string(),
-                message: format!("请求失败: {}", e),
+                message: msg,
             }
         })?,
     };

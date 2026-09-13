@@ -4,6 +4,24 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.280] - 2026-09-13
+
+### 修复常见工具调用失败，提升任务完成率
+
+针对真实项目（csip-php）今日使用过程中暴露的几类高频工具失败做了根因定位与修复，避免任务中途因工具失败卡住：
+
+**write_file / 原子写入（`cncoder-tools/src/lib.rs`）**
+- 修复写入目标文件时因 Windows 只读属性或文件被其它进程占用而报「拒绝访问 (os error 5)」的失败。
+- 加固 `atomic_write_file_sync`：写入前自动清除目标只读属性；`NamedTempFile.persist`（rename 覆盖）遭 PermissionDenied 时，自动降级为直接截断写入并带短时重试，优先保证内容写成功。
+- 新增 Windows 只读覆盖回归测试。
+
+**http_request（`cncoder-tools/src/executor.rs`）**
+- 修复跟随重定向失败（如目标服务返回重定向循环超过 10 次）时只输出笼统「请求失败」、模型无法定位的问题。
+- 请求失败原因细分：重定向失败 / 超时 / 连接失败 / 请求体失败，并给出可操作建议（如本地服务循环可传 `follow_redirects=false`）。
+
+**edit_file / multi_edit（`cncoder-tools/src/executor.rs`）**
+- 「缺少必需参数 old_str」改为给出下一步指引：需提供准确复制的旧片段；若要整体覆写文件请改用 `write_file`，引导模型自纠，避免盲试。
+
 ## [CLI/GUI 1.0.279] - 2026-09-13
 
 ### 命令权限不足时改为用户审批（拒绝/本次允许/始终允许），杜绝直接执行失败

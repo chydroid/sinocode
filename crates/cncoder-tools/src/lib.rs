@@ -206,8 +206,15 @@ pub async fn atomic_write_file(path: &Path, content: &[u8]) -> std::io::Result<(
 
 /// 原子写入文件（sync 版本，用于 spawn_blocking 场景或同步代码路径）
 ///
-/// 使用 tempfile crate 的 NamedTempFile + persist，它在 Windows 上
-/// 正确处理 MoveFileEx + MOVEFILE_REPLACE_EXISTING，避免 "拒绝访问" 错误。
+/// 优先使用 tempfile crate 的 NamedTempFile + persist，它在 Windows 上
+/// 正确处理 MoveFileEx + MOVEFILE_REPLACE_EXISTING，同时保证"要么全写要么不写"。
+///
+/// 针对本产品在真实项目（如 csip-php）里遇到的 os error 5（拒绝访问）做了加固：
+/// 1. 写入前清除目标文件的 Windows 只读属性——只读文件无法被 rename 替换；
+/// 2. 若 persist（rename 覆盖）仍因目标文件被其它进程占用 / ACL 拒绝而失败，
+///    且是 PermissionDenied，则降级为直接截断写入（File::create + write）。
+///    Windows 上文件即使被打开（仅读/写共享）断开 rename 时，截断写入仍可成功，
+///    优先保证内容写成功，用一次非原子性换可靠性。
 pub fn atomic_write_file_sync(path: &Path, content: &[u8]) -> std::io::Result<()> {
     use tempfile::NamedTempFile;
 
@@ -217,18 +224,96 @@ pub fn atomic_write_file_sync(path: &Path, content: &[u8]) -> std::io::Result<()
 
     std::fs::create_dir_all(parent)?;
 
+    // Windows 上只读目标文件会阻止 rename 替换（os error 5），先清除只读属性
+    #[cfg(target_os = "windows")]
+    clear_readonly_attribute(path);
+
     // 在同目录创建临时文件（避免跨设备 rename 失败）
-    let mut tmp = NamedTempFile::new_in(parent)?;
+    let mut tmp = match NamedTempFile::new_in(parent) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // 同目录创建临时文件被拒（目录 ACL 或临时文件冲突）：直接截断写入
+            return write_file_direct_with_retry(path, content);
+        }
+        Err(e) => return Err(e),
+    };
     {
         use std::io::Write;
         tmp.write_all(content)?;
         tmp.as_file().sync_all()?;
     }
-    // persist 会原子地 rename 到目标路径（Windows 上使用 MoveFileEx + REPLACE_EXISTING）
-    tmp.persist(path).map_err(|e| {
-        std::io::Error::other(format!("原子写入 persist 失败: {}", e))
-    })?;
-    Ok(())
+    match tmp.persist(path) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            // persist（rename 覆盖）失败：最常见是目标文件被其它进程占用
+            // （Windows 上 rename 替换需目标具备 FILE_SHARE_DELETE），或文件/目录 ACL 拒绝。
+            // 降级为直接截断写入——目标被打开（允许读/写共享）时仍可成功。
+            if err.error.kind() == std::io::ErrorKind::PermissionDenied {
+                return write_file_direct_with_retry(path, content);
+            }
+            Err(std::io::Error::other(format!("原子写入 persist 失败: {}", err.error)))
+        }
+    }
+}
+
+/// 直接截断写入并用尽力短暂重试（覆盖被占用/瞬时锁的目录与文件）
+fn write_file_direct_with_retry(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..3 {
+        match std::fs::File::create(path) {
+            Ok(mut f) => {
+                match f.write_all(content).and_then(|_| f.sync_all()) {
+                    Ok(()) => {
+                        // 清除可能的只读残留（Windows），确保后续可再次覆盖
+                        #[cfg(target_os = "windows")]
+                        clear_readonly_attribute(path);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        // 允许 write_all 的 would_block 型瞬时锁短暂等待后重试
+                        if attempt < 2 {
+                            std::thread::sleep(std::time::Duration::from_millis(40 * (attempt + 1)));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(40 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    let detail = last_err.map(|e| e.to_string()).unwrap_or_else(|| "未知".to_string());
+    Err(std::io::Error::other(format!(
+        "原子写入被拒(文件可能被占用或目录只读)，直接写入也未能完成: {}",
+        detail
+    )))
+}
+
+/// 清除目标文件的 Windows 只读属性（防止 rename 覆盖目标时 os error 5）
+#[cfg(target_os = "windows")]
+fn clear_readonly_attribute(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ptr = PCWSTR(wide.as_ptr());
+    let attrs = unsafe { GetFileAttributesW(ptr) };
+    if attrs == u32::MAX {
+        // INVALID_FILE_ATTRIBUTES
+        return;
+    }
+    if attrs & FILE_ATTRIBUTE_READONLY.0 != 0 {
+        let _ = unsafe {
+            SetFileAttributesW(ptr, FILE_FLAGS_AND_ATTRIBUTES(attrs & !FILE_ATTRIBUTE_READONLY.0))
+        };
+    }
 }
 
 #[cfg(test)]
@@ -285,5 +370,35 @@ mod atomic_write_tests {
 
         let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(entries.len(), 1, "应只保留目标文件，无临时文件残留");
+    }
+
+    /// v1.0.280 回归：Windows 上目标文件带只读属性时必须能成功覆盖
+    ///
+    /// 复现场景：模型 write_file 时若目标被设过只读，rename 替换会报
+    /// "拒绝访问 (os error 5)"。本测试先用 windows 只读属性标记目标，
+    /// 再调用原子写，验证 clear_readonly_attribute + 成功覆盖。
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn test_atomic_write_file_overwrites_readonly_windows() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES};
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("readonly.txt");
+        std::fs::write(&path, b"old").unwrap();
+
+        // 设置只读属性
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ptr = windows::core::PCWSTR(wide.as_ptr());
+        let attrs = unsafe { GetFileAttributesW(ptr) };
+        unsafe { SetFileAttributesW(ptr, FILE_FLAGS_AND_ATTRIBUTES(attrs | FILE_ATTRIBUTE_READONLY.0)) }.unwrap();
+        assert_ne!(unsafe { GetFileAttributesW(ptr) } & FILE_ATTRIBUTE_READONLY.0, 0, "前置条件失败：应已设为只读");
+
+        // 覆盖写入
+        atomic_write_file_sync(&path, b"new-content").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new-content", "只读文件也应能被覆盖");
+
+        // 写完后不应残留只读属性（保证后续可再覆盖）
+        let after = unsafe { GetFileAttributesW(ptr) };
+        assert_eq!(after & FILE_ATTRIBUTE_READONLY.0, 0, "写入后应清除只读属性");
     }
 }
