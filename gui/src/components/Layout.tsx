@@ -7,7 +7,7 @@ import Editor from "./Editor";
 import ChatPanel from "./ChatPanel";
 import StatusBar from "./StatusBar";
 import TitleBar from "./TitleBar";
-import SessionHistory from "./SessionHistory";
+
 import PluginManager from "./PluginManager";
 import Dashboard from "./Dashboard";
 import Terminal from "./Terminal";
@@ -28,9 +28,11 @@ import { AUTO_MODEL_SELECT, AUTO_MODEL_SELECT_LABEL } from "../types";
 // 面板最小宽度
 const MIN_PANEL_WIDTH = 200;
 // 聊天窗口拖动调节时的最小宽度
-const MIN_CHAT_PANEL_WIDTH = 400;
+const MIN_CHAT_PANEL_WIDTH = 460;
 const FILE_TREE_DEFAULT_WIDTH = 260;
-const CHAT_PANEL_DEFAULT_WIDTH = 450;
+const CHAT_PANEL_DEFAULT_WIDTH = 520;
+// v1.0.283：聊天交互窗口拖拽最大宽度 760px（纯交互/专注模式下分隔条隐藏、面板全宽，不受此上限）
+const MAX_CHAT_PANEL_WIDTH = 760;
 const TERMINAL_DEFAULT_HEIGHT = 200;
 
 // 右侧面板类型
@@ -326,7 +328,10 @@ export default function Layout() {
         setFileTreeWidth(newWidth);
       } else if (dragging.current === "chatPanel") {
         const delta = e.clientX - startX.current;
-        const newWidth = Math.max(MIN_CHAT_PANEL_WIDTH, startWidth.current - delta);
+        const newWidth = Math.min(
+          MAX_CHAT_PANEL_WIDTH,
+          Math.max(MIN_CHAT_PANEL_WIDTH, startWidth.current - delta)
+        );
         setChatPanelWidth(newWidth);
       } else if (dragging.current === "terminal") {
         const delta = e.clientY - startY.current;
@@ -412,6 +417,15 @@ export default function Layout() {
     []
   );
   const handleSessionLoaded = useCallback(() => setLoadedSession(null), []);
+
+  // 会话历史嵌入 Editor 工具 Tab 后，选中会话通过全局事件回传加载到 Chat 面板
+  useEffect(() => {
+    const handler = (e: Event) => {
+      handleSelectSession((e as CustomEvent).detail as SessionDetail);
+    };
+    window.addEventListener("select-session", handler);
+    return () => window.removeEventListener("select-session", handler);
+  }, [handleSelectSession]);
 
   // 启动时加载上次活跃会话，其他标签页由 ChatPanel 从 localStorage 恢复
   useEffect(() => {
@@ -749,12 +763,6 @@ export default function Layout() {
         {/* 覆盖层：其他右侧面板（Git / 会话历史 / 插件 / 记忆 / 任务树 / 子智能体） */}
         {isOverlay && (
           <div className="absolute inset-0 bg-surface-secondary">
-            {rightPanel === "sessionHistory" && (
-              <SessionHistory
-                onSelectSession={handleSelectSession}
-                onClose={closeOverlayPanel}
-              />
-            )}
             {rightPanel === "pluginManager" && (
               <PluginManager onClose={closeOverlayPanel} />
             )}
@@ -787,7 +795,7 @@ export default function Layout() {
         }}
         onToggleSessionHistory={() => {
           if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch { /* ignore */ } }
-          if (!dashboardVisible) handleToggleRightPanel("sessionHistory");
+          if (!dashboardVisible) handleOpenToolTab("__tool__sessionHistory", "会话历史", "SessionHistory");
         }}
         // 工具面板统一在 Editor Tab 中打开（排在文件 Tab 最前面）
         onTogglePluginManager={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__pluginManager", "插件管理", "PluginManager"); }}

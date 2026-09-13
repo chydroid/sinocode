@@ -4,6 +4,14 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.283] - 2026-09-13
+
+### 聊天交互窗口宽度规范（Layout）
+
+- 启动默认宽度 450 → **520px**
+- 拖拽最小宽度 400 → **460px**，并新增**最大宽度 760px**
+- 纯交互（专注）模式下分隔条隐藏、面板全宽（`flex-1`），**不受 760px 最大宽度限制**
+
 ## [CLI/GUI 1.0.282] - 2026-09-13
 
 ### 系统提示词直接约束"无谓重读"（前端提示 + 事中守卫双管齐下）
