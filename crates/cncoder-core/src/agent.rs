@@ -4878,13 +4878,53 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     if let Some(ref u) = usage {
                         self.state.total_input_tokens += u.prompt_tokens as u64;
                         self.state.total_output_tokens += u.completion_tokens as u64;
-                        if let Some(cost) = estimate_cost_with_cache(
+
+                        // 成本估算：仅对已登记价格的模型返回 Some。不可与 token 记录耦合——
+                        // 若模型未登记价格（如 agnes-*），estimate 返回 None，会导致下方 token 账本
+                        // 与轨迹一并被跳过，仪表盘"今日/本周/本月 Token"恒为 0 / 停滞。修复：
+                        // token 级别的记录（用量账本 + 轨迹）不再依赖成本，无条件落地；仅成本
+                        // 相关的 record_spend / total_cost_usd 仍受估算结果约束。
+                        let est_cost = estimate_cost_with_cache(
                             &model_name,
                             u.prompt_tokens,
                             u.completion_tokens,
                             u.cache_read_input_tokens,
                             u.cache_creation_input_tokens,
-                        ) {
+                        );
+
+                        // 用量核算：权威每日 JSONL + SQLite 聚合投影（"今天/本月/总计 token 与成本"）。
+                        // 无条件记录每次推理的 token（成本未知时按 0 计），保证仪表盘 Token 统计始终准确。
+                        let sess_key = self
+                            .session_id
+                            .clone()
+                            .unwrap_or_else(|| "__default__".to_string());
+                        let prov_key = self.provider.provider_type().as_str().to_string();
+                        let cost_value = est_cost.unwrap_or(0.0);
+                        crate::usage_accounting::record_usage(
+                            &sess_key,
+                            &model_name,
+                            &prov_key,
+                            u.prompt_tokens,
+                            u.completion_tokens,
+                            u.cache_read_input_tokens,
+                            u.cache_creation_input_tokens,
+                            cost_value,
+                        );
+
+                        // 持久轨迹：记录一次模型推理的用量事件（同样不依赖成本估算）
+                        crate::trajectory::record_model_usage(
+                            &sess_key,
+                            &prov_key,
+                            &model_name,
+                            u.prompt_tokens,
+                            u.completion_tokens,
+                            u.cache_read_input_tokens,
+                            u.cache_creation_input_tokens,
+                            cost_value,
+                        );
+
+                        // 成本相关部分仍仅在可估算成本时执行
+                        if let Some(cost) = est_cost {
                             self.state.total_cost_usd += cost;
 
                             // G11: 记录跨 Provider 消费账本（借鉴 jcode provider_activity）
@@ -4892,35 +4932,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             // BUG-024 修复：使用 as_str() 替代 {:?}，避免 Debug 格式随枚举重命名而变化
                             let source_key = format!("{}:{}", self.provider.provider_type().as_str(), model_name);
                             cncoder_models::provider_activity::record_spend(&source_key, cost);
-
-                            // 用量核算：权威每日 JSONL + SQLite 聚合投影（"今天/本月/总计 token 与成本"）
-                            let sess_key = self
-                                .session_id
-                                .clone()
-                                .unwrap_or_else(|| "__default__".to_string());
-                            let prov_key = self.provider.provider_type().as_str().to_string();
-                            crate::usage_accounting::record_usage(
-                                &sess_key,
-                                &model_name,
-                                &prov_key,
-                                u.prompt_tokens,
-                                u.completion_tokens,
-                                u.cache_read_input_tokens,
-                                u.cache_creation_input_tokens,
-                                cost,
-                            );
-
-                            // 持久轨迹：记录一次模型推理的用量事件
-                            crate::trajectory::record_model_usage(
-                                &sess_key,
-                                &prov_key,
-                                &model_name,
-                                u.prompt_tokens,
-                                u.completion_tokens,
-                                u.cache_read_input_tokens,
-                                u.cache_creation_input_tokens,
-                                cost,
-                            );
                         }
                     }
 
@@ -11225,6 +11236,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             if let Some(cost) = cost_usd {
                 self.state.total_cost_usd += cost;
             }
+            // 用量核算：无条件记录每次推理的 token（成本未知按 0），
+            // 否则 GUI 的 step_decide 路径不会写入每日账本，仪表盘"今日/本周/本月 Token"恒为 0 / 停滞。
+            let cost_value = cost_usd.unwrap_or(0.0);
+            crate::usage_accounting::record_usage(
+                &self.session_id.clone().unwrap_or_else(|| "__default__".to_string()),
+                &model_name,
+                self.provider.provider_type().as_str(),
+                prompt_tokens.unwrap_or(0),
+                completion_tokens.unwrap_or(0),
+                cache_read_tokens.unwrap_or(0),
+                cache_creation_tokens.unwrap_or(0),
+                cost_value,
+            );
             // 用模型 API 实际返回的输入 Token 计算上下文使用率（比内部静态估算更真实，多轮后不再恒为 1%-2%）
             let context_usage_ratio = prompt_tokens
                 .map(|pt| self.context.usage_ratio_for_prompt(pt as usize))
@@ -11652,6 +11676,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             if let Some(cost) = cost_usd {
                 self.state.total_cost_usd += cost;
             }
+            // 用量核算：无条件记录每次推理的 token（成本未知按 0）
+            let cost_value = cost_usd.unwrap_or(0.0);
+            crate::usage_accounting::record_usage(
+                &self.session_id.clone().unwrap_or_else(|| "__default__".to_string()),
+                &model_name,
+                self.provider.provider_type().as_str(),
+                prompt_tokens.unwrap_or(0),
+                completion_tokens.unwrap_or(0),
+                cache_read_tokens.unwrap_or(0),
+                cache_creation_tokens.unwrap_or(0),
+                cost_value,
+            );
             // 用模型 API 实际返回的输入 Token 计算上下文使用率（比内部静态估算更真实，多轮后不再恒为 1%-2%）
             let context_usage_ratio = prompt_tokens
                 .map(|pt| self.context.usage_ratio_for_prompt(pt as usize))

@@ -9189,10 +9189,13 @@ async fn get_dashboard_stats(
         }
     }
 
-    // 从会话历史派生任务列表（每个会话映射为一个任务）
+    // 从会话历史派生任务列表（每个会话映射为一个任务）。
+    // 注意：session_store.list() 已按 updated_at 降序（最新在前），
+    // 故此处直接 take(20) 取最近会话；原先 `iter().rev().take(20)` 会
+    // 反转为最早会话并取 20 条最早记录，一旦会话数超过 20，
+    // 新任务/最近活动永远进不了列表 → "任务进度不更新"。
     let tasks: Vec<TaskInfo> = sessions
         .iter()
-        .rev()
         .take(20)
         .map(|s| {
             let (input, output) = session_token_map.get(&s.id).copied().unwrap_or((0, 0));

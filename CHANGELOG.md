@@ -4,6 +4,22 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.277] - 2026-09-13
+
+### 修复项目仪表盘数据全部错误/停滞
+
+本版针对仪表盘失效（任务进度不更新、Token 今日=0 / 周月停滞、会话概览与工具统计不准）定位到两处根因并根治，同时修正任务列表选取逻辑。
+
+**Token 统计"今日恒 0 / 周月停滞"根因修复**
+- 根因：仪表盘 Token 权威来源是每日用量账本 `~/.cncoder/usage/YYYY-MM-DD.jsonl`，而 GUI 真正入口是 `agent.run()`（分步循环），推理完成在 `step_decide` 的两个分支（工具调用 / 最终回复）定案——此前这两处只发 `InferenceComplete` 事件、**从不写账本**，导致今日文件缺失（账本停在 09-12）。上一轮修复落在 `run_single`，GUI 根本不走该路径，等同无效。
+- 修复：在 `crates/cncoder-core/src/agent.rs` `step_decide` 的两个推理定案分支各补 `record_usage` 无条件落账，token 记录与成本估算解耦（未知价格按 0）。 `agent.rs` `step_decide`
+
+**任务进度"新任务不显示"根因修复**
+- 根因：`get_dashboard_stats` 取任务列表用 `sessions.iter().rev().take(20)`，但 `session_store.list()` 已按 `updated_at` **降序**返回，`.rev()` 反成升序再 `take(20)` 取的是 **20 条最早会话**；会话数一超 20，新会话永远进不了列表。
+- 修复：`gui/src-tauri/src/lib.rs` 改为 `sessions.iter().take(20)` 直接取最近 20 条会话。 `lib.rs` `get_dashboard_stats`
+
+最近活动、会话概览、工具 Top5、效率指标本质是同一会话事件流派生，随会话列表修正与 Token 账本恢复而正常更新，非独立故障。
+
 ## [CLI/GUI 1.0.276] - 2026-09-12
 
 ### 修复 codegraph 使用失败 + MCP 慢服务器被误杀超时
