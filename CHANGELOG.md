@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.288] - 2026-09-14
+
+### 修复：PHP 项目 lint 报"无法识别项目类型" + apply_patch 缺 `type` 容错推断
+
+针对考试项目（csip-php）会话 19:38 后暴露的工具层问题做根治，避免类似失败复发：
+
+- **修复：PHP 项目 lint 不再误报"无法识别项目类型"**。[executor.rs](crates/cncoder-tools/src/executor.rs) 的项目类型检测新增 `composer.json` → `php`；`lint` 对 PHP 项目改为等价语法检查：递归收集 `.php` 文件（排除 `vendor/`）逐文件执行 `php -l` 并汇总语法错误。此前模型明知是 PHP 项目仍会调用 lint 却收到"无法识别"这类提示不足的报错。
+- **补充：`format_code` / `check_dependencies` 补齐 PHP 分支**。`format_code` 对 PHP 给出明确引导（`php-cs-fixer fix .`），`check_dependencies` 用 `composer outdated` / `composer audit`，统一"无法识别项目类型"提示也一并补充 `composer.json` 说明。
+- **修复：apply_patch 漏传 operation `type` 的容错**。[patch.rs](crates/cncoder-tools/src/patch.rs) 新增 `infer_and_fill_operation_types`：解析前对无歧义字段组合（`old_content`+`new_content`→`replace`；含 `after`→`insert`）自动补齐 `type`；[registry.rs](crates/cncoder-tools/src/registry.rs) 相应把 apply_patch 的 `type` 放宽为可选。避免因漏 `type` 被 schema 拦截后模型盲目重试。
+- 新增回归测试 `test_collect_php_files`、`test_apply_patch_infers_missing_type`，并更新 `test_detect_project_type_tool` 覆盖 PHP。
+
 ## [CLI/GUI 1.0.287] - 2026-09-14
 
 ### 增强：CodeGraph 检索召回补强 + 修复仓库符号地图截断计数

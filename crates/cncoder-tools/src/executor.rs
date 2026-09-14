@@ -16001,6 +16001,8 @@ pub(crate) fn detect_project_type_tool(working_dir: &Path) -> &'static str {
         "python"
     } else if working_dir.join("go.mod").exists() {
         "go"
+    } else if working_dir.join("composer.json").exists() {
+        "php"
     } else {
         "unknown"
     }
@@ -16042,10 +16044,87 @@ pub(crate) async fn run_tool_command(
     }
 }
 
+/// 递归收集项目下的 PHP 源文件（排除 vendor/ 目录），供 `php -l` 语法检查用
+fn collect_php_files(dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name == "vendor" || name == ".git" || name == "node_modules" {
+                    continue;
+                }
+                stack.push(path);
+            } else if path.extension().map(|e| e.eq_ignore_ascii_case("php")).unwrap_or(false) {
+                if let Ok(rel) = path.strip_prefix(dir) {
+                    // 统一为正斜杠，保证工具输出可读且 Windows/Linux 一致
+                    files.push(
+                        rel.components()
+                            .map(|c| c.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                    );
+                }
+            }
+        }
+    }
+    files
+}
+
 /// lint: 对项目运行 linter
 async fn execute_lint(_args: &serde_json::Value, context: &ToolContext) -> ToolResult<ToolExecutionResult> {
     let working_dir = PathBuf::from(&context.working_dir);
     let project_type = detect_project_type_tool(&working_dir);
+
+    // PHP 没有统一的整仓 linter，等价做法是对每个 PHP 文件跑 `php -l` 做语法检查
+    if project_type == "php" {
+        let php_files = collect_php_files(&working_dir);
+        if php_files.is_empty() {
+            return Ok(ToolExecutionResult::failure(
+                "lint",
+                "未发现 PHP 源文件，无需检查；若要手工检查单文件请执行 `php -l <文件>`。",
+            ));
+        }
+        let mut failures: Vec<String> = Vec::new();
+        for file in &php_files {
+            let result = run_tool_command("php", &["-l", file], &working_dir, 60).await;
+            match result {
+                Ok((exit_code, _stdout, stderr)) => {
+                    if exit_code != 0 {
+                        let msg = if stderr.is_empty() {
+                            format!("{} 语法错误", file)
+                        } else {
+                            format!("{}:\n{}", file, stderr.trim())
+                        };
+                        failures.push(msg);
+                    }
+                }
+                Err(e) => {
+                    return Ok(ToolExecutionResult::failure(
+                        "lint",
+                        format!("⚠ 无法运行 php -l（项目类型: php）：{}。请确认 PHP 已安装并在 PATH 中。", e),
+                    ))
+                }
+            }
+        }
+        if failures.is_empty() {
+            return Ok(ToolExecutionResult::success(
+                "lint",
+                format!("✓ Lint 检查通过（项目类型: php，共检查 {} 个文件）", php_files.len()),
+            ));
+        }
+        let summary = format!(
+            "✗ Lint 检查失败（项目类型: php，{} 个文件存在语法错误）\n\n{}",
+            failures.len(),
+            failures.join("\n\n")
+        );
+        return Ok(ToolExecutionResult::failure("lint", truncate_output_smart(&summary, 30000)));
+    }
 
     let (program, args): (&str, Vec<&str>) = match project_type {
         "rust" => ("cargo", vec!["clippy", "--all-targets", "--", "-D", "warnings"]),
@@ -16111,10 +16190,17 @@ async fn execute_format(_args: &serde_json::Value, context: &ToolContext) -> Too
         "python" => ("ruff", vec!["format", "."]),
         "javascript" => ("npx", vec!["prettier", "--write", "."]),
         "go" => ("gofmt", vec!["-w", "."]),
+        "php" => {
+            // 本工程未内置 PHP formatter，明确引导而非报"无法识别项目类型"
+            return Ok(ToolExecutionResult::failure(
+                "format_code",
+                "PHP 项目无内置格式化工具；如需代码风格格式化，可安装 php-cs-fixer 后执行 `php-cs-fixer fix .`。",
+            ))
+        }
         _ => {
             return Ok(ToolExecutionResult::failure(
                 "format_code",
-                "无法识别项目类型（未找到 Cargo.toml/package.json/pyproject.toml/go.mod）",
+                "无法识别项目类型（未找到 Cargo.toml/package.json/pyproject.toml/go.mod/composer.json）",
             ))
         }
     };
@@ -16163,10 +16249,11 @@ async fn execute_check_dependencies(
         "javascript" => ("npm", vec!["outdated"]),
         "python" => ("pip", vec!["list", "--outdated"]),
         "go" => ("go", vec!["list", "-m", "-u", "all"]),
+        "php" => ("composer", vec!["outdated"]),
         _ => {
             return Ok(ToolExecutionResult::failure(
                 "check_dependencies",
-                "无法识别项目类型（未找到 Cargo.toml/package.json/pyproject.toml/go.mod）",
+                "无法识别项目类型（未找到 Cargo.toml/package.json/pyproject.toml/go.mod/composer.json）",
             ))
         }
     };
@@ -16175,10 +16262,11 @@ async fn execute_check_dependencies(
         "javascript" => ("npm", vec!["audit"]),
         "python" => ("pip-audit", vec![]),
         "go" => ("govulncheck", vec!["./..."]),
+        "php" => ("composer", vec!["audit"]),
         _ => {
             return Ok(ToolExecutionResult::failure(
                 "check_dependencies",
-                "无法识别项目类型（未找到 Cargo.toml/package.json/pyproject.toml/go.mod）",
+                "无法识别项目类型（未找到 Cargo.toml/package.json/pyproject.toml/go.mod/composer.json）",
             ))
         }
     };
@@ -20039,6 +20127,30 @@ mod tests {
         // Go 项目
         std::fs::write(dir.join("go.mod"), "module test\n").unwrap();
         assert_eq!(detect_project_type_tool(dir), "go");
+        std::fs::remove_file(dir.join("go.mod")).unwrap();
+
+        // PHP 项目（composer.json）
+        std::fs::write(dir.join("composer.json"), "{}").unwrap();
+        assert_eq!(detect_project_type_tool(dir), "php");
+    }
+
+    #[test]
+    fn test_collect_php_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/Admin")).unwrap();
+        std::fs::create_dir_all(dir.path().join("vendor/pkg")).unwrap();
+        std::fs::write(dir.path().join("index.php"), "<?php\n").unwrap();
+        std::fs::write(dir.path().join("src/Admin/A.php"), "<?php\n").unwrap();
+        std::fs::write(dir.path().join("src/Admin/B.inc"), "not php ext").unwrap();
+        std::fs::write(dir.path().join("vendor/pkg/x.php"), "<?php\n").unwrap();
+
+        let files = collect_php_files(dir.path());
+        assert!(files.contains(&"index.php".to_string()));
+        assert!(files.contains(&"src/Admin/A.php".to_string()));
+        // vendor 下的 PHP 应被排除
+        assert!(!files.contains(&"vendor/pkg/x.php".to_string()));
+        // 非 .php 扩展名不应被收录
+        assert!(!files.contains(&"src/Admin/B.inc".to_string()));
     }
 
     // ── validate_git_ref 安全函数单元测试 ──

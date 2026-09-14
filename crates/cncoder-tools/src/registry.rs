@@ -567,14 +567,13 @@ impl ToolRegistry {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "type": {"type": "string", "enum": ["replace", "insert", "delete", "create"], "description": "操作类型"},
+                                "type": {"type": "string", "enum": ["replace","insert","delete","create"], "description": "操作类型（可省略；工具会从字段组合自动推断 replace/insert）"},
                                 "file_path": {"type": "string", "description": "文件路径（相对于项目根目录）"}, "path": {"type": "string", "description": "文件路径（相对于项目根目录）"},
                                 "old_content": {"type": "string", "description": "要替换的旧内容（replace 操作需要）"},
                                 "new_content": {"type": "string", "description": "替换后的新内容（replace 操作需要）"},
                                 "after": {"type": "string", "description": "插入位置前的内容（insert 操作需要）"},
                                 "content": {"type": "string", "description": "要插入或删除的内容"}
-                            },
-                            "required": ["type"]
+                            }
                         }
                     }
                 },

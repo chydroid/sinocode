@@ -581,6 +581,49 @@ fn make_replace_op(file: &Option<String>, old: &[String], new: &[String]) -> Pat
     }
 }
 
+/// 对模型传入的 operations 做容忍归一化：当某项缺 `type` 但从字段组合能无歧义推断时自动补齐，
+/// 避免 `replace`/`insert` 因漏传 type 被 schema 拦截后模型盲目重试。
+///
+/// 仅推断无歧义组合（避免误判产生破坏性编辑）：
+/// - 同时含 old_content 与 new_content → replace
+/// - 含 after（插入锚点）→ insert
+/// 其余情况原样保留，交给 serde 精确报错（缺 type 仍会明确提示）。
+fn infer_and_fill_operation_types(operations: &mut serde_json::Value) {
+    let Some(arr) = operations.as_array_mut() else {
+        return;
+    };
+    for op in arr.iter_mut() {
+        let obj = match op.as_object_mut() {
+            Some(o) => o,
+            None => continue,
+        };
+        let has_type = obj
+            .get("type")
+            .and_then(|t| t.as_str())
+            .map(|t| !t.is_empty())
+            .unwrap_or(false);
+        if has_type {
+            continue;
+        }
+        let has_old = [
+            "old_content", "old_str", "old_string",
+        ]
+        .iter()
+        .any(|k| obj.contains_key(*k));
+        let has_new = [
+            "new_content", "new_str", "new_string",
+        ]
+        .iter()
+        .any(|k| obj.contains_key(*k));
+        let has_after = ["after"].iter().any(|k| obj.contains_key(*k));
+        if has_old && has_new {
+            obj.insert("type".to_string(), serde_json::Value::String("replace".into()));
+        } else if has_after {
+            obj.insert("type".to_string(), serde_json::Value::String("insert".into()));
+        }
+    }
+}
+
 /// 执行 apply_patch 工具
 ///
 /// 参数: operations (必须，数组)
@@ -595,8 +638,13 @@ pub async fn execute_apply_patch(
         }
     })?;
 
+    let mut operations_value = operations.clone();
+    // 容忍归一化：模型常漏传 operation 的 `type`（schema 拒绝后只能盲目重试）。
+    // 从字段组合做无歧义推断并自动补齐，避免改个小文件反复卡在参数校验。
+    infer_and_fill_operation_types(&mut operations_value);
+
     let ops: Vec<PatchOperation> =
-        serde_json::from_value(operations.clone()).map_err(|e| ToolError::InvalidArguments {
+        serde_json::from_value(operations_value).map_err(|e| ToolError::InvalidArguments {
             tool: "apply_patch".to_string(),
             message: format!("解析 Patch 操作失败: {}", e),
         })?;
@@ -905,6 +953,34 @@ mod tests {
 
         let content = tokio::fs::read_to_string(&file_path).await.unwrap();
         assert_eq!(content, "hello rust\n");
+    }
+
+    /// 回归：模型漏传 operation 的 `type`（再现 2026-09-14 考试项目会话 /operations/0: "type"
+    /// is a required property）。字段组合 old+new 无歧义时应自动推断为 replace，而不是被拦截。
+    #[tokio::test]
+    async fn test_apply_patch_infers_missing_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("infer.txt");
+        tokio::fs::write(&file_path, "alpha beta\n").await.unwrap();
+
+        // 无 type 字段，仅 old_content + new_content → 应推断为 replace
+        let args = serde_json::json!({
+            "operations": [
+                {
+                    "file_path": "infer.txt",
+                    "old_content": "alpha beta",
+                    "new_content": "alpha omega"
+                }
+            ]
+        });
+
+        let result = execute_apply_patch(&args, &test_context(dir.path()))
+            .await
+            .unwrap();
+        assert!(result.success, "缺 type 的 replace 应被自动推断执行");
+
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert_eq!(content, "alpha omega\n");
     }
 
     #[tokio::test]
