@@ -4,6 +4,27 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.285] - 2026-09-14
+
+### GUI 前端统一规整：固定色全面迁移到主题语义 token
+
+此前多个组件绕过设计系统，直接使用写死的 Tailwind 颜色类（gray-* / green-600 / orange-600 / amber-500 / red-500 等），不随深色/浅色/高对比主题切换，造成界面割裂。
+
+本次统一（保留刻意设计：FileTree 文件类型图标色、Toast 深底白字）：
+
+- [DiffViewer](gui/src/components/DiffViewer.tsx)：灰字 → `text-text-tertiary`，hover 底 → `surface-hover`，标签底 → `surface-active`；「回滚」按钮 `orange-600` → `warning` 色系
+- [Settings](gui/src/components/Settings.tsx)：5 处「保存」绿色按钮 `green-600` → `success` 色系
+- [UpdateSettings](gui/src/components/UpdateSettings.tsx)：版本状态 `green-500`/`red-500` → `success`/`error`
+- [ChatPanel](gui/src/components/ChatPanel.tsx)：中断提醒/待处理状态 `amber-500` → `warning`；语音录音与失败提示 `red-500` → `error`
+
+### 工具调用失败根因修复（杜绝再犯）
+
+排查 08:48 后聊天记录中的工具失败：5 例真实失败、其中 `codegraph_search` 的 `database disk image is malformed` 在同场会话**重复发生 2 次**（此前 v1.0.276 的 FTS 完整性自愈重建仍复发）。
+
+- **根因（codegraph 反复损坏）**：CodeGraph 数据库开启 `mmap_size=256MB`，且会话期间后台全量索引/增量同步会并发写同一 SQLite 文件。WAL 模式下只读方本有一致快照，但**内存映射读取与并发写方提交/checkpoint 竞争**，会在查询期抖出 `malformed`；`open_self_healing` 即便重建，也会被并发写方在一侧重新写坏，故"自愈后仍复发"。[db/mod.rs](crates/cncoder-codegraph/src/db/mod.rs) 现禁用 mmap（`mmap_size=0`），彻底移除该损坏来源。
+- **根因（read_file 被混用参数打死）**：模型同时传 1-based 与 0-based 两种行范围风格时，工具直接 `InvalidArguments` 硬报错，打断任务并诱发重试。[executor.rs](crates/cncoder-tools/src/executor.rs) 改为**优先调和而非拒绝**：给 end_line 用 `start_line..end_line`、否则有 offset 用 0-based、否则用 start_line、都无则整读；任何混用组合都能得到合法范围。新增回归测试 `test_read_file_reconciles_mixed_range_styles`。
+- 其余（`edit_file` 未找到匹配、`replace_lines` 缺 file）为模型选词/漏参，工具已给恢复引导，无代码缺陷。
+
 ## [CLI/GUI 1.0.284] - 2026-09-13
 
 ### 修复：设置中「编辑提供商」功能对自定义 OpenAI 提供商失效

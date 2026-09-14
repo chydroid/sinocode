@@ -71,7 +71,13 @@ impl DatabaseConnection {
         self.conn.pragma_update(None, "synchronous", "NORMAL")?;
         self.conn.pragma_update(None, "cache_size", -64000)?;
         self.conn.pragma_update(None, "temp_store", "MEMORY")?;
-        self.conn.pragma_update(None, "mmap_size", 268435456i64)?;
+        // R47-根因修复：禁用 mmap（mmap_size=0）。
+        // 背景全量索引/增量同步会在会话运行时与 codegraph_search 并发写同一 SQLite 文件。
+        // 此前的 mmap_size=256MB 使读连接把 db 页映射进内存；当并发写方通过 WAL 提交/checkpoint
+        // 时，只读方映射到的旧页变脏，会在查询期暴露为反复出现的 `database disk image is malformed`
+        // （即便 open_self_healing 重建，重建的同时又被背景写方重新写坏，故"自愈后仍复发"）。
+        // WAL 本身给只读方一致快照，无需 mmap 也不会阻塞；禁用 mmap 彻底消除该抖动性损坏来源。
+        self.conn.pragma_update(None, "mmap_size", 0)?;
         Ok(())
     }
 

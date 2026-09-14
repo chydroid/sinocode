@@ -1981,7 +1981,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                       type="button"
                       onClick={handleAddCustomProvider}
                       disabled={addingCustom}
-                      className="flex items-center gap-1 px-3 py-1.5 text-xs rounded bg-green-600/90 text-white hover:bg-green-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                      className="flex items-center gap-1 px-3 py-1.5 text-xs rounded bg-success/20 text-success hover:bg-success/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       {addingCustom ? <FiLoader className="w-3 h-3 animate-spin" /> : <FiPlus className="w-3 h-3" />}
                       保存提供商
@@ -2255,7 +2255,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                         );
                       }}
                       disabled={testingConnection || !modelDraft.default_model.trim()}
-                      className="w-full px-4 py-2 text-sm bg-green-600/90 text-white rounded-lg hover:bg-green-600 transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                      className="w-full px-4 py-2 text-sm bg-success/20 text-success rounded-lg hover:bg-success/30 transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       {testingConnection ? <FiLoader className="w-4 h-4 animate-spin" /> : <FiCheck className="w-4 h-4" />}
                       {testingConnection ? "测试连接中..." : "测试连接并完成配置"}
@@ -2328,7 +2328,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 <button
                   onClick={saveGlobalSettings}
                   disabled={!modelDirty}
-                  className="px-3 py-1.5 text-xs bg-green-600/90 text-white rounded-lg hover:bg-green-600 transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="px-3 py-1.5 text-xs bg-success/20 text-success rounded-lg hover:bg-success/30 transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
                   title={modelDirty ? "保存全局设置" : "无未保存的更改"}
                 >
                   <FiSave className="w-3 h-3" />
@@ -2391,7 +2391,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 <button
                   onClick={saveModelSelection}
                   disabled={!modelSelectionDirty}
-                  className="px-3 py-1.5 text-xs bg-green-600/90 text-white rounded-lg hover:bg-green-600 transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="px-3 py-1.5 text-xs bg-success/20 text-success rounded-lg hover:bg-success/30 transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
                   title={modelSelectionDirty ? "保存模型选择" : "无未保存的更改"}
                 >
                   <FiSave className="w-3 h-3" />
@@ -3843,7 +3843,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 type="button"
                 onClick={saveProviderDialog}
                 disabled={providerDialogTesting}
-                className="px-3 py-1.5 text-xs rounded bg-green-600/90 text-white hover:bg-green-600 transition-colors flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
+                className="px-3 py-1.5 text-xs rounded bg-success/20 text-success hover:bg-success/30 transition-colors flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {providerDialogTesting ? <FiLoader className="w-3 h-3 animate-spin" /> : <FiSave className="w-3 h-3" />}
                 {editingProvider ? "保存修改" : "添加"}

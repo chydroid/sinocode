@@ -286,7 +286,7 @@ const CheckpointMode: React.FC = () => {
           <button
             onClick={handleRewindLast}
             disabled={rewinding || checkpoints.length === 0}
-            className="px-2 py-1 text-xs bg-orange-600 hover:bg-orange-700 disabled:opacity-50 rounded text-white"
+            className="px-2 py-1 text-xs bg-warning/20 text-warning hover:bg-warning/30 disabled:opacity-50 rounded"
           >
             {rewinding ? '⏳' : '↶ 回滚上次'}
           </button>
@@ -315,9 +315,9 @@ const CheckpointMode: React.FC = () => {
         {/* 左侧：检查点列表 */}
         <div className="w-64 border-r border-border overflow-y-auto bg-surface-hover">
           {checkpoints.length === 0 ? (
-            <div className="p-3 text-xs text-gray-500 text-center">
+            <div className="p-3 text-xs text-text-tertiary text-center">
               {loading ? '加载中...' : '暂无检查点'}
-              <div className="mt-2 text-gray-600">
+              <div className="mt-2 text-text-tertiary">
                 发送消息让 Agent 修改文件后会自动创建检查点
               </div>
             </div>
@@ -342,7 +342,7 @@ const CheckpointMode: React.FC = () => {
                         ? 'bg-purple-600/20 border-purple-500'
                         : isTo
                         ? 'bg-purple-600/30 border-purple-400'
-                        : 'border-transparent hover:bg-gray-700/50'
+                        : 'border-transparent hover:bg-surface-hover'
                     }`}
                   >
                     <div className="font-medium truncate">
@@ -350,11 +350,11 @@ const CheckpointMode: React.FC = () => {
                       {isTo && <span className="text-purple-300 mr-1">[终点]</span>}
                       {cp.description || '(无描述)'}
                     </div>
-                    <div className="flex items-center gap-2 mt-1 text-gray-500">
+                    <div className="flex items-center gap-2 mt-1 text-text-tertiary">
                       <span>{new Date(cp.createdAt).toLocaleString()}</span>
-                      <span className="px-1 bg-gray-700 rounded">{cp.fileCount} 文件</span>
+                      <span className="px-1 bg-surface-active rounded">{cp.fileCount} 文件</span>
                     </div>
-                    <div className="text-gray-600 mt-0.5">{cp.trigger}</div>
+                    <div className="text-text-tertiary mt-0.5">{cp.trigger}</div>
                   </li>
                 );
               })}
@@ -377,7 +377,7 @@ const CheckpointMode: React.FC = () => {
                   <button
                     onClick={() => selectedCheckpoint && handleRewind(selectedCheckpoint)}
                     disabled={rewinding}
-                    className="ml-auto px-2 py-0.5 bg-orange-600 hover:bg-orange-700 disabled:opacity-50 rounded text-white"
+                    className="ml-auto px-2 py-0.5 bg-warning/20 text-warning hover:bg-warning/30 disabled:opacity-50 rounded"
                   >
                     {rewinding ? '⏳ 回滚中' : '↶ 回滚到此点'}
                   </button>
@@ -397,7 +397,7 @@ const CheckpointMode: React.FC = () => {
                         className={`px-3 py-1.5 cursor-pointer text-xs flex items-center justify-between ${
                           selectedFile === f.path
                             ? 'bg-accent/20'
-                            : 'hover:bg-gray-700/50'
+                            : 'hover:bg-surface-hover'
                         }`}
                       >
                         <span className="truncate" title={f.path}>
@@ -420,13 +420,13 @@ const CheckpointMode: React.FC = () => {
                   {selectedFileDiff ? (
                     <DiffPatchView patch={selectedFileDiff.patch} />
                   ) : (
-                    <div className="p-4 text-xs text-gray-500">选择一个文件查看 diff</div>
+                    <div className="p-4 text-xs text-text-tertiary">选择一个文件查看 diff</div>
                   )}
                 </div>
               </div>
             </>
           ) : (
-            <div className="flex-1 flex items-center justify-center text-xs text-gray-500">
+            <div className="flex-1 flex items-center justify-center text-xs text-text-tertiary">
               {loading ? '加载中...' : compareMode ? '← 选择两个检查点进行对比（先点起点，再点终点）' : '← 选择一个检查点查看 diff'}
             </div>
           )}
@@ -567,7 +567,7 @@ const GitDiffMode: React.FC = () => {
           </div>
         </div>
         {files.length === 0 ? (
-          <div className="p-3 text-xs text-gray-500 text-center">
+          <div className="p-3 text-xs text-text-tertiary text-center">
             {loading ? '加载中...' : t('diff.git.no_changes')}
           </div>
         ) : (
@@ -582,7 +582,7 @@ const GitDiffMode: React.FC = () => {
                 className={`px-3 py-1.5 cursor-pointer text-xs flex items-center gap-2 ${
                   selectedFile === f.path
                     ? 'bg-accent/20'
-                    : 'hover:bg-gray-700/50'
+                    : 'hover:bg-surface-hover'
                 }`}
               >
                 <span className="text-xs font-mono w-6 shrink-0 text-text-tertiary">
@@ -607,7 +607,7 @@ const GitDiffMode: React.FC = () => {
         {patch ? (
           <DiffPatchView patch={patch} />
         ) : (
-          <div className="p-4 text-xs text-gray-500">
+          <div className="p-4 text-xs text-text-tertiary">
             {loading ? '加载中...' : '← 选择一个文件查看 diff，或点击"全部"查看完整变更'}
           </div>
         )}
@@ -666,7 +666,7 @@ const CompareFilesMode: React.FC = () => {
           placeholder={t('diff.compare.file_a')}
           className="flex-1 px-2 py-1 text-xs bg-surface text-text border border-border rounded outline-none focus:border-accent"
         />
-        <span className="text-gray-500 text-xs">vs</span>
+        <span className="text-text-tertiary text-xs">vs</span>
         <input
           type="text"
           value={fileB}
@@ -688,7 +688,7 @@ const CompareFilesMode: React.FC = () => {
         {patch ? (
           <DiffPatchView patch={patch} />
         ) : (
-          <div className="p-4 text-xs text-gray-500">
+          <div className="p-4 text-xs text-text-tertiary">
             {t('diff.compare.select_files')}
           </div>
         )}
@@ -703,7 +703,7 @@ const CompareFilesMode: React.FC = () => {
 
 export const DiffPatchView = React.memo(function DiffPatchView({ patch }: { patch: string }) {
   if (!patch) {
-    return <div className="p-4 text-xs text-gray-500">（无 diff 内容）</div>;
+    return <div className="p-4 text-xs text-text-tertiary">（无 diff 内容）</div>;
   }
 
   const lines = patch.split('\n');

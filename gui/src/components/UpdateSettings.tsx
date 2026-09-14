@@ -243,7 +243,7 @@ export function UpdateSettings({ onClose: _onClose }: UpdateSettingsProps) {
               {/* 下载完成 */}
               {state.phase === "ready" && (
                 <div className="flex items-center gap-2 mt-2">
-                  <FiCheck className="w-4 h-4 text-green-500" />
+                  <FiCheck className="w-4 h-4 text-success" />
                   <span className="text-xs text-text-tertiary">
                     安装包已就绪：{state.exePath}
                   </span>
@@ -266,14 +266,14 @@ export function UpdateSettings({ onClose: _onClose }: UpdateSettingsProps) {
                   <button
                     type="button"
                     onClick={handleInstall}
-                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded bg-green-500/20 text-green-500 hover:bg-green-500/30 transition-colors"
+                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded bg-success/20 text-success hover:bg-success/30 transition-colors"
                   >
                     <FiCheck className="w-3.5 h-3.5" />
                     立即安装并重启
                   </button>
                 )}
                 {state.phase === "error" && (
-                  <div className="flex items-center gap-1.5 text-xs text-red-500">
+                  <div className="flex items-center gap-1.5 text-xs text-error">
                     <FiAlertCircle className="w-3.5 h-3.5" />
                     {state.error}
                   </div>
@@ -292,7 +292,7 @@ export function UpdateSettings({ onClose: _onClose }: UpdateSettingsProps) {
             </div>
           ) : (
             <div className="flex items-center gap-2 text-sm">
-              <FiCheck className="w-4 h-4 text-green-500" />
+              <FiCheck className="w-4 h-4 text-success" />
               <span>已是最新版本 {checkResult.latest_version}</span>
             </div>
           )}

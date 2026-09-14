@@ -4440,14 +4440,44 @@ async fn execute_read_file(
     let start_line_arg = get_optional_u64_arg(args, "start_line");
     let end_line_arg = get_optional_u64_arg(args, "end_line");
 
-    if start_line_arg.is_some() && offset_arg.is_some() {
-        return Err(ToolError::InvalidArguments {
-            tool: "read_file".to_string(),
-            message: "start_line（1-based）与 offset（0-based）不能同时使用，请只使用其中一种风格".to_string(),
-        });
-    }
-
-    let (offset, limit) = if let Some(sl) = start_line_arg {
+    // R47-健壮性根因修复：模型偶尔把 1-based（start_line/end_line）与 0-based（offset/limit）
+    // 两种行范围风格同时传入。此前直接抛 InvalidArguments 硬报错，会打断本可推进的任务、
+    // 诱发模型来回重试。改为"优先调和而非拒绝"——只要语义确定就给合理结果，优先级：
+    //   ① 给了 end_line → 按 start_line..end_line（1-based，end 含）精确范围；
+    //   ② 否则给了 offset → 按 offset..offset+limit（0-based，read_file 原生风格）；
+    //   ③ 否则给了 start_line → 按 start_line..start_line+limit（1-based）；
+    //   ④ 均未给 → 整读。
+    // 任何"混用"组合都能得到一个合法范围，不再因两风格并存而失败。
+    let (offset, limit) = if let Some(with_end) = end_line_arg {
+        let sl = match start_line_arg {
+            Some(v) if v >= 1 => v,
+            _ => {
+                return Err(ToolError::InvalidArguments {
+                    tool: "read_file".to_string(),
+                    message: "读取范围：end_line 需要搭配 start_line（1-based）使用".to_string(),
+                });
+            }
+        };
+        if with_end == 0 {
+            return Err(ToolError::InvalidArguments {
+                tool: "read_file".to_string(),
+                message: "end_line 必须 ≥ 1（1-based）".to_string(),
+            });
+        }
+        if with_end < sl {
+            return Err(ToolError::InvalidArguments {
+                tool: "read_file".to_string(),
+                message: format!("end_line ({}) 不能小于 start_line ({})", with_end, sl),
+            });
+        }
+        let start = (sl - 1) as usize;
+        let lim = (with_end - sl + 1) as usize;
+        (start, Some(lim))
+    } else if let Some(ofs) = offset_arg {
+        let start = ofs as usize;
+        let lim = limit_arg.map(|l| l as usize);
+        (start, lim)
+    } else if let Some(sl) = start_line_arg {
         if sl == 0 {
             return Err(ToolError::InvalidArguments {
                 tool: "read_file".to_string(),
@@ -4455,27 +4485,10 @@ async fn execute_read_file(
             });
         }
         let start = (sl - 1) as usize;
-        let lim = match end_line_arg {
-            Some(el) => {
-                if el == 0 {
-                    return Err(ToolError::InvalidArguments {
-                        tool: "read_file".to_string(),
-                        message: "end_line 必须 ≥ 1（1-based）".to_string(),
-                    });
-                }
-                if el < sl {
-                    return Err(ToolError::InvalidArguments {
-                        tool: "read_file".to_string(),
-                        message: format!("end_line ({}) 不能小于 start_line ({})", el, sl),
-                    });
-                }
-                Some((el - sl + 1) as usize)
-            }
-            None => limit_arg.map(|l| l as usize),
-        };
+        let lim = limit_arg.map(|l| l as usize);
         (start, lim)
     } else {
-        (offset_arg.unwrap_or(0) as usize, limit_arg.map(|l| l as usize))
+        (0, None)
     };
     let with_hashes = get_optional_bool_arg(args, "with_hashes").unwrap_or(false);
     let has_range = offset > 0 || limit.is_some();
@@ -21349,6 +21362,42 @@ mod tests {
         assert!(content.contains("line4"));
         assert!(!content.contains("line1"), "不应包含第 1 行: {}", content);
         assert!(!content.contains("line5"), "不应包含第 5 行: {}", content);
+    }
+
+    /// R47 回归：模型同时传 1-based（start_line/end_line）与 0-based（offset/limit）时必须调和而非报错。
+    /// - start_line+offset 同给、无 end_line → 以 offset 为准（0-based）
+    /// - start_line+offset+end_line 同给 → 以 start_line..end_line 为准（1-based）
+    /// 彻底杜绝 `start_line 与 offset 不能同时使用` 这类把可推进任务打死的无效报错。
+    #[tokio::test]
+    async fn test_read_file_reconciles_mixed_range_styles() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("mix.txt");
+        std::fs::write(&f, "a1\na2\na3\na4\na5").unwrap();
+        let context = test_context(temp_dir.path());
+
+        // ① start_line + offset（无 end_line）→ offset 胜出（0-based）
+        let args = serde_json::json!({
+            "file_path": "mix.txt",
+            "start_line": 1,
+            "offset": 2,
+            "limit": 2
+        });
+        let result = execute_read_file(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("a3") && content.contains("a4"), "应读取第 3-4 行: {}", content);
+        assert!(!content.contains("a1"));
+
+        // ② start_line + offset + end_line → start_line..end_line 胜出（1-based，end 含）
+        let args = serde_json::json!({
+            "file_path": "mix.txt",
+            "start_line": 2,
+            "end_line": 4,
+            "offset": 99
+        });
+        let result = execute_read_file(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("a2") && content.contains("a3") && content.contains("a4"), "应读取第 2-4 行: {}", content);
+        assert!(!content.contains("a5"));
     }
 
     /// read_file_lines 兼容别名 start/end 与数字字符串表示

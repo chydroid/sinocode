@@ -4470,7 +4470,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 if (agent.interruptReason && !agent.isRunning) {
                   return (
                     <div className="px-4 py-2">
-                      <span className="text-sm font-medium text-amber-500">
+                      <span className="text-sm font-medium text-warning">
                         ⚠ {agent.interruptReason}
                       </span>
                     </div>
@@ -4547,7 +4547,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   <span
                     className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                       s.status === "pending"
-                        ? "bg-amber-500"
+                        ? "bg-warning"
                         : s.status === "received"
                         ? "bg-success"
                         : "bg-error"
@@ -4560,7 +4560,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   <span
                     className={`shrink-0 text-[10px] ${
                       s.status === "pending"
-                        ? "text-amber-500"
+                        ? "text-warning"
                         : s.status === "received"
                         ? "text-success"
                         : "text-error"
@@ -4929,7 +4929,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 onClick={handleToggleVoiceInput}
                 className={`p-1.5 rounded transition-colors ${
                   isListening
-                    ? "text-red-500 bg-red-500/10 animate-pulse"
+                    ? "text-error bg-error/10 animate-pulse"
                     : "text-text-tertiary hover:text-text hover:bg-surface-hover"
                 }`}
                 title={isListening ? "停止语音输入" : "语音输入"}
