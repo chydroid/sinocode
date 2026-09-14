@@ -202,15 +202,16 @@ impl ToolRegistry {
     /// 以便与内置工具区分，并在执行时路由到正确的 MCP 服务器。
     pub fn register_mcp_tool(&self, tool: McpTool, server_name: String) {
         let registered_name = crate::types::sanitize_tool_name(&format!("mcp__{}__{}", server_name, tool.name));
+        let risk = Self::infer_mcp_tool_risk(&server_name, &tool.name);
         let registered = Tool::new(
             &registered_name,
             tool.description.clone(),
             ToolCategory::Mcp,
             // 安全：MCP 工具来自外部进程，副作用未知，
-            // 默认标记为 High 风险确保始终需要用户审批，
-            // 即使 auto_approve_low_risk=true 也不会自动执行。
-            // 用户可通过 trusted_tools 机制显式信任特定 MCP 工具。
-            RiskLevel::High,
+            // 不再一律标记为 High——按服务器/工具名推断实际风险；
+            // 仅对识别不出的未知第三方服务器保留 High 兜底（始终强制审批）。
+            // 已被用户显式信任的 MCP 工具由 trusted_tools 机制单独放行。
+            risk,
         )
         .with_parameters(tool.input_schema.clone())
         .with_parallelizable(true); // MCP 工具默认可并发
@@ -246,6 +247,51 @@ impl ToolRegistry {
         for tool in tools {
             self.register_mcp_tool(tool, server_name.to_string());
         }
+    }
+
+    /// 为 MCP 工具推断风险等级。
+    ///
+    /// 不再把所有外部 MCP 工具一律标为高风险，而是按服务器/工具名与其
+    /// 实际行为副作用分级：只读/纯检索降为低风险，浏览器自动化等交互型
+    /// 工具为中风险，仅对识别不出的未知第三方服务器保留高风险兜底。
+    fn infer_mcp_tool_risk(server_name: &str, tool_name: &str) -> RiskLevel {
+        let server = server_name.to_lowercase();
+        let tool = tool_name.to_lowercase();
+
+        // 内置记忆：纯键值记忆存取，无破坏性副作用 → 低
+        if server == "builtin_memory" {
+            return RiskLevel::Low;
+        }
+        // 内置 SQLite：只读查询与 Schema 检查（描述标明只读）→ 低
+        if server == "builtin_sqlite" {
+            return RiskLevel::Low;
+        }
+        // 内置 GitHub：读操作为低，写操作（创建/变更）为中
+        if server == "builtin_github" {
+            if tool.starts_with("list")
+                || tool.starts_with("get")
+                || tool.starts_with("search")
+                || tool.contains("read")
+                || tool.contains("view")
+            {
+                return RiskLevel::Low;
+            }
+            return RiskLevel::Medium; // create_issue 等外部写副作用
+        }
+        // Tavily 网络检索：只读搜索/调研 → 低
+        if server.contains("tavily") {
+            return RiskLevel::Low;
+        }
+        // Playwright 浏览器自动化：导航/交互对本地无破坏性，不读写本地文件 → 中
+        if server.contains("playwright") {
+            if tool.starts_with("browser_") {
+                return RiskLevel::Medium;
+            }
+            // 其余（HTTP 请求 / evaluate JS / 上传文件等）也为中风险
+            return RiskLevel::Medium;
+        }
+        // 兜底：未知第三方 MCP 服务器副作用未知 → 保持高风险，强制用户审批
+        RiskLevel::High
     }
 
     /// 移除指定 MCP 服务器的所有工具
@@ -2427,6 +2473,55 @@ impl Default for ToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_infer_mcp_tool_risk_heuristic() {
+        // Tavily 网络检索 → 低风险
+        assert_eq!(
+            ToolRegistry::infer_mcp_tool_risk("Tavily_Search", "tavily_research"),
+            RiskLevel::Low
+        );
+        // Playwright 浏览器导航/交互 → 中风险
+        assert_eq!(
+            ToolRegistry::infer_mcp_tool_risk("Playwright", "browser_navigate"),
+            RiskLevel::Medium
+        );
+        assert_eq!(
+            ToolRegistry::infer_mcp_tool_risk("Playwright", "browser_click"),
+            RiskLevel::Medium
+        );
+        assert_eq!(
+            ToolRegistry::infer_mcp_tool_risk("Playwright", "get_visible_text"),
+            RiskLevel::Medium
+        );
+        // 内置记忆 / SQLite → 低风险
+        assert_eq!(
+            ToolRegistry::infer_mcp_tool_risk("builtin_memory", "remember"),
+            RiskLevel::Low
+        );
+        assert_eq!(
+            ToolRegistry::infer_mcp_tool_risk("builtin_sqlite", "query"),
+            RiskLevel::Low
+        );
+        // 内置 GitHub：读操作为低，写操作为中
+        assert_eq!(
+            ToolRegistry::infer_mcp_tool_risk("builtin_github", "list_issues"),
+            RiskLevel::Low
+        );
+        assert_eq!(
+            ToolRegistry::infer_mcp_tool_risk("builtin_github", "search_code"),
+            RiskLevel::Low
+        );
+        assert_eq!(
+            ToolRegistry::infer_mcp_tool_risk("builtin_github", "create_issue"),
+            RiskLevel::Medium
+        );
+        // 未知第三方服务器 → 保持高风险兜底
+        assert_eq!(
+            ToolRegistry::infer_mcp_tool_risk("unknown_third_party", "do_anything"),
+            RiskLevel::High
+        );
+    }
 
     #[test]
     fn test_register_and_get() {

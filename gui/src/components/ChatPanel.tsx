@@ -711,8 +711,10 @@ const CompactionSummaryCard = memo(function CompactionSummaryCard({
 });
 
 const TaskSummaryCard = memo(function TaskSummaryCard({
+  agent,
   onAcceptAllChanges,
 }: {
+  agent: AgentApi;
   onAcceptAllChanges?: () => void;
 }) {
   const { t } = useI18n();
@@ -778,6 +780,19 @@ const TaskSummaryCard = memo(function TaskSummaryCard({
       if (unlisten) unlisten();
     };
   }, [refresh]);
+
+  // R47-修复：后端只在「接受/还原」动作时才广播 session-changes-updated，
+  // 而 Agent 正常运行中写入文件并不会触发该事件，导致文件变动框在任务跑了只写文件的
+  // 对话里一直拿不到数据、显示不出来。这里在每一轮 Agent 运行结束（isRunning 变为
+  // false）时主动重新拉取会话文件变更，确保任务完成瞬间框内即为最新文件列表。
+  const wasRunning = useRef(agent.isRunning);
+  useEffect(() => {
+    const nowRunning = agent.isRunning;
+    if (wasRunning.current && !nowRunning) {
+      refresh();
+    }
+    wasRunning.current = nowRunning;
+  }, [agent.isRunning, refresh]);
 
   const toggleFile = useCallback(async (filePath: string) => {
     setExpanded((prev) => {
@@ -4530,7 +4545,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       <TaskProgressBar agent={agent} />
       {/* v1.0.280：文件变动框始终吸附在聊天框最下方（消息列表底部、输入框上方）。
           无文件变动时 TaskSummaryCard 返回 null 自动收起，不占用空间。 */}
-      <TaskSummaryCard onAcceptAllChanges={handleAcceptAllToolCalls} />
+      <TaskSummaryCard agent={agent} onAcceptAllChanges={handleAcceptAllToolCalls} />
       <div className="p-2">{/* QueuedMessages: 补充消息(steering)队列面板 —— Agent 运行中发送的消息在此排队，等待被处理 */}
         {steerItems.length > 0 && (
           <div className="mb-2 max-h-32 overflow-auto rounded border border-border/60 bg-surface/40">

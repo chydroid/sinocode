@@ -486,6 +486,10 @@ pub enum ToolErrorClass {
     PermissionDenied,
     /// 参数无效
     InvalidArguments,
+    /// 内容锚点不一致（R47）：编辑类工具待替换的 old_content/hash/行锚点
+    /// 与磁盘当前内容不一致（未找到 / 匹配不唯一 / 部分操作失败）。根因通常是
+    /// 读取内容过时或模型凭记忆编造上下文，恢复方式是重新读取最新内容而非改 new_string。
+    EditConflict,
     /// 网络错误
     NetworkError,
     /// 速率限制
@@ -523,6 +527,24 @@ impl ToolErrorClass {
             || lower.contains("missing required") || lower.contains("缺少必要参数")
             || lower.contains("参数验证失败") || lower.contains("工具参数错误") {
             return Self::InvalidArguments;
+        }
+
+        // 内容锚点不一致（R47）——必须在 FileNotFound 之前检查：
+        // "未找到要替换的内容" 这类编辑定位失败属于可恢复的内容过期，而非文件不存在，
+        // 应引导模型重新读取最新内容而不是去搜文件。识别：锚点未找到 / 匹配不唯一 /
+        // 部分操作失败 / 哈希未命中 等编辑类工具才会产生的报错。
+        if lower.contains("未找到要替换")
+            || lower.contains("未找到对应行")
+            || lower.contains("哈希未命中")
+            || lower.contains("matches for target string were not")
+            || lower.contains("部分操作失败")
+            || lower.contains("多处匹配")
+            || lower.contains("处匹配")
+            || lower.contains("不唯一")
+            || lower.contains("multiple matches")
+            || lower.contains("did not match any instances")
+            || lower.contains("not found in the specified file") {
+            return Self::EditConflict;
         }
 
         // 文件不存在（含 Windows 中文系统报错"系统找不到指定的路径/文件"，os error 3/2）
@@ -587,6 +609,7 @@ impl ToolErrorClass {
             Self::FileNotFound => "文件不存在，请检查路径是否正确，或使用 search_files 搜索文件",
             Self::PermissionDenied => "权限不足，请检查文件权限或尝试使用其他路径",
             Self::InvalidArguments => "参数无效，请检查参数格式和必填字段",
+            Self::EditConflict => "编辑目标与文件当前内容不一致（可能上次编辑已生效或内容已变化），请先 read_file 读取该文件最新内容，再基于最新内容重新编辑",
             Self::NetworkError => "网络错误，请检查网络连接后重试",
             Self::RateLimited => "速率限制，请稍后重试",
             Self::Timeout => "操作超时，请尝试减少操作范围或增加超时时间",
@@ -627,7 +650,11 @@ impl ToolErrorClass {
     pub fn is_recoverable(&self) -> bool {
         matches!(
             self,
-            Self::InvalidArguments | Self::FileNotFound | Self::ToolNotFound | Self::Transient
+            Self::InvalidArguments
+                | Self::FileNotFound
+                | Self::ToolNotFound
+                | Self::Transient
+                | Self::EditConflict
         )
     }
 }
@@ -14446,42 +14473,67 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             let error_msg =
                                 exec_result.error.unwrap_or_else(|| "未知错误".to_string());
 
-                            // edit_file 失败时自动重试：读取最新文件内容，帮助模型基于最新内容重新编辑
-                            if tool_name == "edit_file" {
-                                let file_path = args.get("path")
-                                    .or_else(|| args.get("file_path"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
+                            // 失败时自动重试：读取最新文件内容，帮助模型基于最新内容重新编辑。
+                            // R47-根因修复：从仅 edit_file 扩展至所有"锚点定位型"编辑工具
+                            // （edit_file / multi_edit / multi_file_edit / syntax_aware_edit /
+                            // apply_patch / patch / hash_edit / hashline_edit / insert_at_line /
+                            // replace_lines）。这些工具的失败根因几乎等价——待替换的
+                            // old_content/anchor 与磁盘当前内容不一致（上次编辑已生效、读取
+                            // 内容过时或模型凭记忆编造上下文），此时换 new_string 无济于事，
+                            // 必须给模型最新文件内容才能真正收敛；否则失败会退化为
+                            // "建议: 未知错误"，模型只能盲目重试。
+                            if Self::is_anchor_reread_tool(&tool_name) {
+                                // 复用 extract_affected_files 提取受影响的第一个文件
+                                let file_path = Self::extract_affected_files(
+                                    &tool_name,
+                                    &args,
+                                    &self.project_root,
+                                )
+                                .into_iter()
+                                .next()
+                                .unwrap_or_default();
 
-                                let read_result = self.executor.execute(
-                                    "read_file",
-                                    &serde_json::json!({"path": file_path}),
-                                ).await;
+                                if file_path.is_empty() {
+                                    // 未能确定目标文件时退化为分类提示，避免空 path 触发 read_file 报错
+                                    let error_class =
+                                        ToolErrorClass::from_error_message(&error_msg);
+                                    format!(
+                                        "工具 {} 执行失败: {}\n建议: {}",
+                                        tool_name,
+                                        error_msg,
+                                        error_class.recovery_hint()
+                                    )
+                                } else {
+                                    let read_result = self.executor.execute(
+                                        "read_file",
+                                        &serde_json::json!({"path": &file_path}),
+                                    ).await;
 
-                                match read_result {
-                                    Ok(read_exec) if read_exec.success => {
-                                        let latest_content = read_exec.content.unwrap_or_default();
-                                        // 截断过长的文件内容，避免上下文爆炸
-                                        let truncated = if latest_content.len() > 8000 {
-                                            // 安全截断：找到 8000 字节附近的字符边界
-                                            let mut end = 8000;
-                                            while end > 0 && !latest_content.is_char_boundary(end) {
-                                                end -= 1;
-                                            }
-                                            format!("{}...(已截断，共 {} 字符)", &latest_content[..end], latest_content.chars().count()) // R13-F15: 显示字符数而非字节数
-                                        } else {
-                                            latest_content
-                                        };
-                                        format!(
-                                            "编辑失败: {}\n\n已自动读取最新文件内容:\n{}\n\n请基于此内容重新编辑。",
-                                            error_msg, truncated
-                                        )
-                                    }
-                                    _ => {
-                                        format!(
-                                            "编辑失败: {}\n提示: 请先使用 read_file 读取文件最新内容，然后重新编辑。",
-                                            error_msg
-                                        )
+                                    match read_result {
+                                        Ok(read_exec) if read_exec.success => {
+                                            let latest_content = read_exec.content.unwrap_or_default();
+                                            // 截断过长的文件内容，避免上下文爆炸
+                                            let truncated = if latest_content.len() > 8000 {
+                                                // 安全截断：找到 8000 字节附近的字符边界
+                                                let mut end = 8000;
+                                                while end > 0 && !latest_content.is_char_boundary(end) {
+                                                    end -= 1;
+                                                }
+                                                format!("{}...(已截断，共 {} 字符)", &latest_content[..end], latest_content.chars().count()) // R13-F15: 显示字符数而非字节数
+                                            } else {
+                                                latest_content
+                                            };
+                                            format!(
+                                                "编辑失败: {}\n\n已自动读取最新文件内容:\n{}\n\n请基于此内容重新编辑。",
+                                                error_msg, truncated
+                                            )
+                                        }
+                                        _ => {
+                                            format!(
+                                                "编辑失败: {}\n提示: 请先使用 read_file 读取文件最新内容，然后重新编辑。",
+                                                error_msg
+                                            )
+                                        }
                                     }
                                 }
                             } else {
@@ -17526,6 +17578,29 @@ let compacted_summary_text = match self
         )
     }
 
+    /// 是否为"锚点定位型"编辑工具（R47）。
+    ///
+    /// 这些工具都依赖 `old_content / anchor / hash` 在磁盘内容里定位再做替换，
+    /// 失败根因几乎都是锚点与磁盘当前内容不一致（上次编辑已生效 / 读取过时 /
+    /// 模型凭记忆编造上下文）。失败时应自动读取最新内容回灌给模型，而非退化为
+    /// "建议: 未知错误"。与 is_anchor_edit_tool 的区别：这里覆盖 apply_patch/hash_edit/
+    /// 行级编辑等所有锚点型工具，是失败恢复路径的判定，不涉及语义级熔断。
+    fn is_anchor_reread_tool(tool_name: &str) -> bool {
+        matches!(
+            tool_name,
+            "edit_file"
+                | "multi_edit"
+                | "multi_file_edit"
+                | "syntax_aware_edit"
+                | "apply_patch"
+                | "patch"
+                | "hash_edit"
+                | "hashline_edit"
+                | "insert_at_line"
+                | "replace_lines"
+        )
+    }
+
     // =========================================================================
     // D2：语义级写工具重复失败熔断（对齐 Reasonix `repeat_failure_guard.go`）
     // =========================================================================
@@ -20382,6 +20457,23 @@ mod tests {
         assert_eq!(
             ToolErrorClass::from_error_message("工具不存在"),
             ToolErrorClass::ToolNotFound
+        );
+        // 内容锚点不一致应归类为 EditConflict（可恢复，而非 FileNotFound/Unknown）
+        assert_eq!(
+            ToolErrorClass::from_error_message("未找到要替换的内容。请检查 old_content"),
+            ToolErrorClass::EditConflict
+        );
+        assert_eq!(
+            ToolErrorClass::from_error_message("找到 3 处匹配，替换操作不唯一。请提供更多上下文行"),
+            ToolErrorClass::EditConflict
+        );
+        assert_eq!(
+            ToolErrorClass::from_error_message("部分操作失败: 成功 2, 失败 1\n失败原因：\n- [replace] src/a.php: 未找到要替换的内容"),
+            ToolErrorClass::EditConflict
+        );
+        assert!(
+            ToolErrorClass::EditConflict.is_recoverable(),
+            "EditConflict 应可恢复（模型重读最新内容即可自纠）"
         );
     }
 

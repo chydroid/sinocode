@@ -648,13 +648,22 @@ pub async fn execute_apply_patch(
     if fail_count == 0 {
         Ok(ToolExecutionResult::success("apply_patch", output))
     } else {
-        Ok(ToolExecutionResult::failure(
-            "apply_patch",
-            format!(
-                "部分操作失败: 成功 {}, 失败 {}",
-                success_count, fail_count
-            ),
-        ))
+        // R47 修复：失败消息必须给出每个失败操作的**具体原因**（哪个文件、哪类操作、报了什么错），
+        // 而不能只报"成功 X, 失败 Y"的计数结果。此前把 error 丢弃，导致模型拿到「部分操作失败:
+        // 成功 2, 失败 1」+「建议: 未知错误」毫无可修正信息，只能盲目重试。
+        let mut detail = format!("部分操作失败: 成功 {}, 失败 {}", success_count, fail_count);
+        let failing: Vec<_> = results.iter().filter(|r| !r.success).collect();
+        if !failing.is_empty() {
+            detail.push_str("\n失败原因：");
+            for r in failing {
+                // operation 是 PatchOperation 的 Debug 输出（含 old/new_content，过长），
+                // 只取前缀来标识操作类型，主体展示文件 + 真实错误原因。
+                let kind = r.operation.split(' ').next().unwrap_or("replace");
+                let reason = r.error.as_deref().unwrap_or("无错误详情");
+                detail.push_str(&format!("\n- [{}] {}: {}", kind, r.file_path, reason));
+            }
+        }
+        Ok(ToolExecutionResult::failure("apply_patch", detail))
     }
 }
 

@@ -758,7 +758,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
               <select
                 value={selectedMarket}
                 onChange={(e) => setSelectedMarket(e.target.value)}
-                className="input py-1.5 w-40 text-xs"
+                className="input py-1.5 w-52 text-xs"
               >
                 <option value="">全部市场</option>
                 {marketplaces.map((m) => (

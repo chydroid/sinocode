@@ -793,10 +793,18 @@ pub async fn execute_hash_edit(
     if fail_count == 0 {
         Ok(ToolExecutionResult::success("hash_edit", output))
     } else {
-        Ok(ToolExecutionResult::failure(
-            "hash_edit",
-            format!("部分操作失败: 成功 {}, 失败 {}", success_count, fail_count),
-        ))
+        // R47：与 apply_patch 对齐——失败必须给出每个失败操作的具体原因，而非只报计数。
+        let mut detail = format!("部分操作失败: 成功 {}, 失败 {}", success_count, fail_count);
+        let failing: Vec<_> = results.iter().filter(|r| !r.success).collect();
+        if !failing.is_empty() {
+            detail.push_str("\n失败原因：");
+            for r in failing {
+                let kind = r.operation.split(' ').next().unwrap_or("edit");
+                let reason = r.error.as_deref().unwrap_or("无错误详情");
+                detail.push_str(&format!("\n- [{}] {}: {}", kind, r.file_path, reason));
+            }
+        }
+        Ok(ToolExecutionResult::failure("hash_edit", detail))
     }
 }
 

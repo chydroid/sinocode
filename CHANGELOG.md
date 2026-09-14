@@ -4,6 +4,23 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.286] - 2026-09-14
+
+### 修复：工具失败要显示"具体原因"而非"失败结果"
+
+排查 10:24 之后聊天记录中的 `apply_patch` 失败（10:30:04、10:43:31），当时仅显示 `部分操作失败: 成功 2, 失败 1` + `建议: 未知错误`，不含任何可修正信息，模型只能盲目重试。
+
+- **根因（只报结果未报原因）**：[patch.rs](crates/cncoder-tools/src/patch.rs) 与 [hashline.rs](crates/cncoder-tools/src/hashline.rs) 处理多操作批量编辑时，只聚合"成功 X, 失败 Y"的计数，逐个丢弃了 `error` 细节。[patch.rs] [hashline.rs] 现改为逐个列出失败操作：`- [Replace] src/Services/ExamService.php: 未找到要替换的内容…`
+- **全面排查其它工具**：改动范围内，仅 `apply_patch`/`hash_edit` 存在该"计数丢原因"写法（`multi_file_edit`、`codegraph_*`、`run_command` 等其它工具均直接携带具体错误信息），无需改动。
+- **根因（失败退化成"未知错误"无路可走）**：[agent.rs](crates/cncoder-core/src/agent.rs) 中失败自动重读最新内容的恢复只覆盖 `edit_file`，`apply_patch` 等锚点型编辑工具则落入分类器显示"未知错误"。现新增 `is_anchor_reread_tool`，把所有锚点定位型工具（apply_patch / hash_edit / multi_edit / multi_file_edit / syntax_aware_edit / insert_at_line / replace_lines）统一纳入——失败时自动读取最新文件内容回灌模型；并新增 `ToolErrorClass::EditConflict` 分类，即便取不到文件也给出"请 read_file 读取最新内容"的明确建议。
+
+### 修复：文件变更框未固定在聊天最下方
+
+文件变动框在布局上一直吸附于输入框上方的底部，但**只有后端「接受/还原」动作才广播 `session-changes-updated`**，Agent 正常写文件并不触发，因此只写文件的对话里变动框拿不到数据、表现为不显示。
+
+- [ChatPanel.tsx](gui/src/components/ChatPanel.tsx)：`TaskSummaryCard` 接收 `agent`，在每一轮 Agent 运行结束（`isRunning` 变 false）时主动重新拉取 `get_session_changes`，任务完成即刻展示最新文件列表。
+- 新增错误分类回归测试 `test_error_classification_edit_conflict`（agent.rs），断言锚点不一致类报错归为可恢复的 `EditConflict`。
+
 ## [CLI/GUI 1.0.285] - 2026-09-14
 
 ### GUI 前端统一规整：固定色全面迁移到主题语义 token

@@ -26,6 +26,7 @@ const GitPanel = lazy(() => import("./GitPanel"));
 const AgentViewPanel = lazy(() => import("./AgentViewPanel"));
 const ToolBrowser = lazy(() => import("./ToolBrowser"));
 const Settings = lazy(() => import("./Settings"));
+const SessionHistory = lazy(() => import("./SessionHistory"));
 
 // 标签页类型（"image" 为图片预览 Tab，渲染 <img> 而非编辑器/二进制文本）
 type TabType = "file" | "tool" | "image";
@@ -1829,6 +1830,18 @@ export default function EditorPanel() {
                 )}
                 {currentTab.toolComponent === "Settings" && (
                   <Settings onClose={() => requestCloseTabs([currentTab.path])} />
+                )}
+                {currentTab.toolComponent === "SessionHistory" && (
+                  <SessionHistory
+                    onClose={() => requestCloseTabs([currentTab.path])}
+                    onSelectSession={(session) => {
+                      // 选中会话：通过全局事件交给 Layout 加载，并关闭本工具 Tab
+                      window.dispatchEvent(
+                        new CustomEvent("select-session", { detail: session })
+                      );
+                      requestCloseTabs([currentTab.path]);
+                    }}
+                  />
                 )}
               </div>
             </Suspense>
