@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.287] - 2026-09-14
+
+### 增强：CodeGraph 检索召回补强 + 修复仓库符号地图截断计数
+
+对集成进判定链路的 codegraph 代码知识图谱（22 个 codegraph_* 工具）做了一次系统梳理，确认调用图边构建（`resolve_all` 覆盖 `index_all`/`sync`/`index_file` 三处路径）、每轮自动上下文注入、跨语言解析全部可用，并修复/补强两处检索缺陷：
+
+- **修复：仓库符号地图截断计数错误**：[agent.rs](crates/cncoder-core/src/agent.rs) 中「另有 N 个符号」原来恒显示 ≤15（用 `symbols.len()`），现正确显示被省略的符号数 `top_level_total - MAX_SYMBOLS_PER_FILE`。
+- **增强：camelCase 中段词 / 中文中间词检索恢复**：[queries.rs](crates/cncoder-codegraph/src/db/queries.rs) 中 FTS5 默认 unicode61 分词无法拆开 `getUserById` 与连续中文，导致搜 `byId`、`获取用户` 中间段漏召回；`name_segment_vocab` 拆分表建了却从未接入检索。现 `search_nodes` 在 FTS 命中不足时追加段匹配回退（全小写 name 包含每个查询段的子串匹配，`ESCAPE` + `like_escape` 防通配符注入），不动 schema、免重建索引，`codegraph_search` 工具与每轮自动 RAG 同时受益。
+- 新增回归测试 `test_search_segment_fallback_camelcase_and_cjk`；全量 150 个 codegraph 测试通过。
+
 ## [CLI/GUI 1.0.286] - 2026-09-14
 
 ### 修复：工具失败要显示"具体原因"而非"失败结果"

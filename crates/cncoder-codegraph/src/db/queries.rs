@@ -551,7 +551,118 @@ impl<'a> QueryBuilder<'a> {
         for row in rows {
             results.push(row?);
         }
+
+        // 段匹配回退：FTS5 默认 unicode61 分词无法拆开 camelCase（getUserById）与连续中文，
+        // 导致“byId / 用户名中段词”这类查询命不中。当 FTS 命中不足时，用
+        // “全小写 name 包含每个查询段”的名内子串匹配兜底，补齐这两类召回。
+        self.fill_search_results_from_segments(query, &mut results, options)?;
+
         Ok(results)
+    }
+
+    /// 段匹配回退填充：对 FTS 未拿满的结果，追加按列名/中文「包含每一段」匹配的节点。
+    ///
+    /// - 全小写后匹配，天然命中 `getUserById` 中的 `byid`（FTS 拆不开的驼峰中断词）。
+    /// - 需所有查询段都包含，避免 FTS 的 OR 引入无关噪音。
+    /// - 仅当 FTS 命中不足时才执行，避免在大仓库全表 LIKE 拖慢正常检索。
+    fn fill_search_results_from_segments(
+        &self,
+        query: &str,
+        results: &mut Vec<SearchResult>,
+        options: &SearchOptions,
+    ) -> CodeGraphResult<()> {
+        if results.len() >= options.limit {
+            return Ok(());
+        }
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.trim_matches(|c: char| c == '"' || c.is_whitespace()).to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Ok(());
+        }
+
+        let mut sql = String::from(
+            "SELECT n.* FROM nodes n WHERE 1=1 \
+             AND LOWER(n.name) LIKE ? ESCAPE '\\'",
+        );
+        // 每个查询段都必须命中（AND 关系），保证精确
+        for _ in tokens.iter().skip(1) {
+            sql.push_str(" AND LOWER(n.name) LIKE ? ESCAPE '\\'");
+        }
+        if !options.kinds.is_empty() {
+            let placeholders: Vec<&str> = options.kinds.iter().map(|_| "?").collect();
+            sql.push_str(&format!(" AND n.kind IN ({})", placeholders.join(", ")));
+        }
+        if !options.languages.is_empty() {
+            let placeholders: Vec<&str> = options.languages.iter().map(|_| "?").collect();
+            sql.push_str(&format!(" AND n.language IN ({})", placeholders.join(", ")));
+        }
+        if !options.path_contains.is_empty() {
+            let conds: Vec<&str> = options
+                .path_contains
+                .iter()
+                .map(|_| "LOWER(n.file_path) LIKE '%' || LOWER(?) || '%'")
+                .collect();
+            sql.push_str(&format!(" AND ({})", conds.join(" OR ")));
+        }
+        if !options.name_contains.is_empty() {
+            let conds: Vec<&str> = options
+                .name_contains
+                .iter()
+                .map(|_| "LOWER(n.name) LIKE '%' || LOWER(?) || '%'")
+                .collect();
+            sql.push_str(&format!(" AND ({})", conds.join(" OR ")));
+        }
+        // 短名的符号命中概率更高，先返回短的
+        sql.push_str(" ORDER BY length(n.name) ASC LIMIT ?");
+
+        let remaining = options.limit.saturating_sub(results.len());
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        for t in tokens {
+            params.push(Box::new(format!("%{}%", like_escape(&t.to_lowercase()))));
+        }
+        for kind in &options.kinds {
+            params.push(Box::new(kind.as_str().to_string()));
+        }
+        for lang in &options.languages {
+            params.push(Box::new(lang.as_str().to_string()));
+        }
+        for p in &options.path_contains {
+            params.push(Box::new(p.clone()));
+        }
+        for n in &options.name_contains {
+            params.push(Box::new(n.clone()));
+        }
+        // LIMIT ? —— 追加顺序与 SQL 占位符一致（token/kinds/lang/path/name 后）
+        params.push(Box::new(remaining as i64));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let rows = stmt.query_map(param_refs.as_slice(), |row| {
+            let node = row_to_node(row)?;
+            Ok((node, -1.0_f64 * (results.len() as f64)))
+        })?;
+
+        let mut seen: std::collections::HashSet<String> =
+            results.iter().map(|r| r.node.id.clone()).collect();
+        let mut extra: Vec<SearchResult> = Vec::new();
+        for row in rows {
+            let (node, fake): (Node, f64) = row?;
+            if seen.insert(node.id.clone()) {
+                extra.push(SearchResult {
+                    node,
+                    score: fake,
+                    highlights: Vec::new(),
+                });
+                if extra.len() >= remaining {
+                    break;
+                }
+            }
+        }
+        results.extend(extra);
+        Ok(())
     }
 
     // ── File 操作 ──
@@ -853,6 +964,21 @@ fn build_fts_query(query: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" OR ")
+}
+
+/// 转义 LIKE 模式中的通配符（配合 `ESCAPE '\'` 使用），把用户输入当作字面量匹配
+fn like_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '%' | '_' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// 结构化搜索查询解析结果（移植自原版 `search/query-parser.ts`）
@@ -1341,6 +1467,55 @@ mod tests {
             )
             .unwrap();
         assert_eq!(funcs.len(), 2);
+    }
+
+    /// 段匹配回退回归：FTS5 unicode61 无法拆开驼峰/连续中文，
+    /// `getUserById` 搜中段词 `byId`、`获取用户` 搜 `用户` 时应能命中。
+    #[test]
+    fn test_search_segment_fallback_camelcase_and_cjk() {
+        let (_tmp, db) = setup_db();
+        let qb = QueryBuilder::new(db.connection());
+
+        for (id, name) in [
+            ("camel_func", "getUserById"),
+            ("snake_func", "get_user_by_id"),
+            ("cjk_func", "获取用户"),
+        ] {
+            qb.insert_node(&Node {
+                id: id.to_string(),
+                kind: NodeKind::Function,
+                name: name.to_string(),
+                qualified_name: format!("src/x.rs::{}", name),
+                file_path: "src/x.rs".to_string(),
+                language: Language::Rust,
+                updated_at: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let opts = SearchOptions {
+            limit: 20,
+            ..Default::default()
+        };
+        // camelCase 中段词：FTS 拆不开，靠段回退命中
+        let camel = qb.search_nodes("byId", &opts).unwrap();
+        assert!(
+            camel.iter().any(|r| r.node.name == "getUserById"),
+            "byId 应命中 getUserById"
+        );
+        // 中文中间词：FTS 拆不开连续 CJK，靠段回退命中
+        let cjk = qb.search_nodes("用户", &opts).unwrap();
+        assert!(
+            cjk.iter().any(|r| r.node.name == "获取用户"),
+            "用户 应命中 获取用户"
+        );
+        // snake_case 中段词：unicode61 已按 _ 拆分，FTS 即可命中
+        let snake = qb.search_nodes("user", &opts).unwrap();
+        assert!(
+            snake.iter().any(|r| r.node.name == "get_user_by_id"),
+            "user 应命中 get_user_by_id"
+        );
     }
 
     /// R2.6-回归：自然语言多关键词曾被 implicit AND 语义坑掉导致 explore 返回空。

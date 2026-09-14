@@ -5924,7 +5924,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
 
             // 每文件最多 MAX_SYMBOLS_PER_FILE 个符号
-            let truncated = top_level.len() > MAX_SYMBOLS_PER_FILE;
+            let top_level_total = top_level.len();
+            let truncated = top_level_total > MAX_SYMBOLS_PER_FILE;
             let symbols: Vec<_> = top_level.into_iter().take(MAX_SYMBOLS_PER_FILE).collect();
 
             repo_map.push_str(&format!("{}:\n", file.path));
@@ -5938,7 +5939,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 total_symbols += 1;
             }
             if truncated {
-                repo_map.push_str(&format!("  ... (另有 {} 个符号)\n", symbols.len()));
+                let omitted = top_level_total - MAX_SYMBOLS_PER_FILE;
+                repo_map.push_str(&format!("  ... (另有 {} 个符号)\n", omitted));
             }
             repo_map.push('\n');
         }
