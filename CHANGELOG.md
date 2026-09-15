@@ -4,6 +4,60 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.301] - 2026-09-15
+
+### 修复：任务总结格式化竞态（isFinalAssistantMessage 守卫移除）+ 编辑工具 fingerprint 全量覆盖
+
+**问题 1 — 任务完成后总结有时不格式化，关 APP 重开才正常**：
+
+ChatPanel 里 `isSummary` 判定需要同时满足两个条件：
+```ts
+const isSummary = isFinalAssistantMessage !== false && hasSummaryTag;
+```
+其中 `isFinalAssistantMessage` 依赖遍历 renderItems 检查后面是否还有
+tool_call/assistant——在 streaming bubble 残留、done 事件未被正确 flush、
+或 React 18 批量更新竞态下会被误判为 false，导致含 `<summary-start>` 的
+真正总结消息被当成普通文本渲染（无总结卡片、无标题、无格式化）。
+
+关闭 APP 重开后从 JSON 全量 rebuild（`rebuildDisplayItemsFromEvents`）
+绕过了这个竞态，所以格式化恢复。
+
+**修复**：移除 `isFinalAssistantMessage !== false` 守卫，改为
+```ts
+const isSummary = hasSummaryTag;
+```
+
+**安全性分析**：
+- 曾用这个守卫防止"模型在早期用 `<summary-start>` 包装计划/进展"导致误判
+- 但现在有 **双保险**：
+  1. `finalizeFinishedTurn`（isRunning→false effect 兜底）只给"工具调用之后的
+     最后一个助手消息"注入 summary-start 标签
+  2. `appendEvents`（增量路径）同理
+- 模型自己在中间位置输出 `<summary-start>` 的情况极低（progressive summary）
+  且渲染为总结卡片也无大碍
+
+**问题 2 — 编辑工具 fingerprint 未全量覆盖**：
+
+此前只有 edit_file、write_file、multi_edit、multi_file_edit、
+insert_at_line、replace_lines、syntax_aware_edit 中部分工具调用了
+`record_file_fingerprint`，导致 stale check 在其他工具成功编辑后失效。
+
+**修复**：批量在所有 `write_edit_file_with_encoding(...)` 成功路径后加
+`record_file_fingerprint(context, &full_path, &content)`，确保：
+- edit_file（多成功分支）× 4
+- insert_at_line × 1
+- multi_edit × 1
+- replace_lines（之前已修）
+- 加上 write_file（之前已修）
+- 共 **7 处**补全
+
+### 修复清单
+
+| 文件 | 改动 |
+|------|------|
+| gui/src/components/ChatPanel.tsx | 移除 isFinalAssistantMessage 守卫 |
+| crates/cncoder-tools/src/executor.rs | 7 处 write_edit_file_with_encoding 后补 record_file_fingerprint |
+
 ## [CLI/GUI 1.0.300] - 2026-09-15
 
 ### 修复：LLM 摘要文件清单标注"不存在"状态 + edit_file 错误精准推断

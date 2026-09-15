@@ -5023,6 +5023,7 @@ async fn execute_write_file(
         &[full_path.clone()],
     );
 
+    record_file_fingerprint(context, &full_path, content);
     Ok(ToolExecutionResult::success(
         "write_file",
         format!("成功写入文件: {}", full_path.display()),
@@ -5207,10 +5208,12 @@ async fn execute_edit_file(
         }
         new_content = content.replacen(old_str, new_str, 1);
         write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom, context)?;
+        record_file_fingerprint(context, &full_path, &new_content);
     } else if match_count > 1 && replace_all {
         // 多处匹配且要求全部替换（借鉴 jcode edit：replace_all 时直接全部替换）
         new_content = content.replace(old_str, new_str);
         write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom, context)?;
+        record_file_fingerprint(context, &full_path, &new_content);
     } else if match_count > 1 {
         // 多处精确匹配，尝试用 start_line 缩小范围
         if let Some(start) = start_line {
@@ -5263,6 +5266,7 @@ async fn execute_edit_file(
                 }
                 new_content.replace_range(start..end, new_str);
                 write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom, context)?;
+                record_file_fingerprint(context, &full_path, &new_content);
             } else {
                 let matches_info = collect_match_contexts(&content, old_str, 2);
                 return Err(ToolError::ExecutionFailed {
@@ -5330,6 +5334,7 @@ async fn execute_edit_file(
             }
             new_content.replace_range(start..end, new_str);
             write_edit_file_with_encoding("edit_file", &full_path, &new_content, file_encoding, has_bom, context)?;
+            record_file_fingerprint(context, &full_path, &new_content);
         } else if fuzzy_count > 1 {
             return Err(ToolError::ExecutionFailed {
                 tool: "edit_file".to_string(),
@@ -5693,6 +5698,7 @@ async fn execute_insert_at_line(
 
     // M2 修复：原子写入（原 tokio::fs::write 崩溃时会把原文件截断为半截内容）
     write_edit_file_with_encoding("insert_at_line", &full_path, &new_content, file_encoding, has_bom, context)?;
+    record_file_fingerprint(context, &full_path, &new_content);
 
     let summary = format!(
         "文件: {}\n操作: 在第 {} 行前插入\n插入行数: {}\n当前总行数: {}",
@@ -5817,6 +5823,7 @@ async fn execute_replace_lines(
 
     // M2 修复：原子写入（原 tokio::fs::write 崩溃时会把原文件截断为半截内容）
     write_edit_file_with_encoding("replace_lines", &full_path, &new_content, file_encoding, has_bom, context)?;
+    record_file_fingerprint(context, &full_path, &new_content);
 
     let summary = format!(
         "文件: {}\n操作: 替换第 {}-{} 行\n替换行数: {} → {}\n当前总行数: {}",
@@ -6262,6 +6269,7 @@ async fn execute_multi_edit(
 
     // ── 阶段三：写入文件 ──（H2：按原编码写回）
     write_edit_file_with_encoding("multi_edit", &full_path, &content, file_encoding, has_bom, context)?;
+    record_file_fingerprint(context, &full_path, &content);
 
     let summary = format!(
         "文件: {}\n操作: 成功应用 {} / {} 处编辑\n{}{}{}",
@@ -22371,4 +22379,5 @@ mod tests {
         );
     }
 }
+
 

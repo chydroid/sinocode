@@ -346,20 +346,22 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
   content,
   isStreaming,
   streamingLikelySummary,
-  isFinalAssistantMessage,
 }: {
   content: string;
   isStreaming: boolean;
   streamingLikelySummary?: boolean;
-  isFinalAssistantMessage?: boolean;
 }) {
   const { t } = useI18n();
   // R-FIX(任务一启动即误判完成)：模型常拿 `<summary-start>` 包装任务**早期**的计划/进展
   // （如"## 全面代码审查计划"），旧逻辑只看内容是否含该标签就渲染"任务完成"卡片。
-  // 现在仅当其所在轮**再无后续工具调用/助手消息**（即真正的终局总结）时才被判为任务完成；
-  // `streamingLikelySummary`（出现在工具调用之后 / done 补标）仍作为流式阶段的判定依据。
+  // v1.0.300 修复：移除 isFinalAssistantMessage 守卫——它在 renderItems 竞态下会误判
+  // （如 streaming bubble 残留、done 事件未被正确 flush），导致真正的总结消息被当成
+  // 普通文本渲染（关闭重开才恢复）。finalizeFinishedTurn 已作为独立兜底：它只给
+  // "工具调用之后的最后一个助手消息"注入 summary-start 标签，且模型在中间位置自己输出
+  // summary-start 的情况极低（progressive summary 场景），渲染为总结卡片也无大碍。
+  // 因此现在只要 hasSummaryTag 为 true 就按总结渲染。
   const hasSummaryTag = isTaskSummaryContent(content);
-  const isSummary = isFinalAssistantMessage !== false && hasSummaryTag;
+  const isSummary = hasSummaryTag;
   const isInterrupt = isSummary && isInterruptSummaryContent(content);
   const summaryParts = isSummary ? splitSummaryContent(content) : null;
   const lines = content.split("\n");
@@ -1226,7 +1228,7 @@ const AskUserCard = memo(function AskUserCard({
 });
 
 const MessageItem = memo(
-  ({ item, index, isStreaming, streamingLikelySummary, isFinalAssistantMessage, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false }: MessageItemProps) => {
     const { t } = useI18n();
     // 复制指向本条消息的 `#msg-<id>` 链接（供跨消息引用与定位跳转）
     const handleCopyLink = () => {
@@ -1332,8 +1334,7 @@ const MessageItem = memo(
                 content={item.content}
                 isStreaming={!!isStreaming}
                 streamingLikelySummary={streamingLikelySummary}
-                isFinalAssistantMessage={isFinalAssistantMessage}
-              />
+                              />
             </div>
             <div className="flex items-center gap-2 mt-0.5">
               {assistantTime && !isStreaming && (
@@ -4427,21 +4428,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             itemContent={(index, item) => {
               const typedItem = item as ChatDisplayItem;
               const callId = typedItem.type === "tool_call" ? (typedItem.call_id || String(index)) : "";
-              const decision = callId ? toolCallDecisions.get(callId) : undefined;
-              // 终结判定：助手消息后到下一个 user(或列表末尾)之间若再无任何工具调用/助手消息，
-              // 才是真正的"任务完成总结"。拦截模型早早期拿 <summary-start> 包装计划导致的误判。
-              let isFinalAssistantMessage: boolean | undefined;
-              if (typedItem.type === "assistant") {
-                isFinalAssistantMessage = true;
-                for (let j = index + 1; j < renderItems.length; j++) {
-                  const nxt = renderItems[j].type;
-                  if (nxt === "user") break;
-                  if (nxt === "tool_call" || nxt === "assistant") {
-                    isFinalAssistantMessage = false;
-                    break;
-                  }
-                }
-              }
+              const decision = callId ? toolCallDecisions.get(callId) : undefined;              // v1.0.300: isFinalAssistantMessage 已废弃。
+              // 历史上用于检查助手消息后是否还有 tool_call/assistant 来防止模型早期
+              // 用 <summary-start> 包装计划导致误判。但 renderItems 竞态下会误判为 false，
+              // 导致总结不格式化（关 APP 重开才恢复）。现在由 finalizeFinishedTurn 兜底。
+
               return (
                 <div className="px-3 py-1.5">
                   <MessageItem
@@ -4453,8 +4444,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                         ? activeSession.streamingAssistant?.likelySummary
                         : undefined
                     }
-                    isFinalAssistantMessage={isFinalAssistantMessage}
-                    isExpanded={expandedTools.has(
+                                        isExpanded={expandedTools.has(
                       typedItem.type === "tool_call" ? callId : ""
                     )}
                     onToggleExpand={toggleToolExpand}
