@@ -2861,13 +2861,20 @@ impl ContextManager {
             );
         }
 
-        // 第 2 层：历史消息裁剪（当估算 Token 超过上下文窗口 65% 时提前触发）
-        // 关键修复：原 80% 阈值太晚，导致压缩前 LLM 已需处理超长上下文
-        // 降低到 65% 让压缩更早触发，避免 LLM 因上下文过长而推理变慢（长考）
-        // Phase 2 新增：根据压力等级调整裁剪强度，借鉴 MiMo-Code prune.ts
+        // 第 2 层：历史消息裁剪（渐进式轻量裁剪，压缩阈值 65% 时触发）
+        // v1.0.297 修复：此前用硬编码 budget.total_capacity * 65% 作为触发条件，
+        // 无视用户设置的 compaction_threshold，导致 70K tokens 就提前触发压缩
+        // （用户设 384K 阈值，但 budget.total_capacity=200K 导致 65%=130K 被估算器高估越过）。
+        // 现在统一使用 compaction_threshold 作为唯一权威阈值：
+        // - 第 2 层渐进裁剪：compaction_threshold * 65%
+        // - 第 4 层 LLM 摘要：compaction_threshold * 80%
+        // - needs_compaction_for_messages：> compaction_threshold
+        let compaction_threshold = self.builder.compaction_threshold();
+        // clamp 到 budget.total_capacity，防止用户设置超过模型窗口导致永远不触发
+        let effective_threshold = compaction_threshold.min(budget.total_capacity);
         let estimated_tokens_before = Self::estimate_messages_tokens(messages);
-        let pressure = Self::compute_pressure_level(estimated_tokens_before, budget.total_capacity);
-        if estimated_tokens_before > budget.total_capacity * 65 / 100 {
+        let pressure = Self::compute_pressure_level(estimated_tokens_before, effective_threshold);
+        if estimated_tokens_before > effective_threshold * 65 / 100 {
             result.snip_compacted = Self::snip_compact_if_needed(
                 messages,
                 budget.max_messages,
@@ -2891,10 +2898,10 @@ impl ContextManager {
             );
         }
 
-        // 第 4 层：LLM 自动摘要（当 token 超过 80% 时触发）
-        // 关键修复：原 90% 阈值太晚，降低到 80% 提前触发 LLM 摘要
+        // 第 4 层：LLM 自动摘要（渐进阈值 80% 时触发）
+        // v1.0.297 修复：统一使用 compaction_threshold * 80%，与第 2 层保持一致
         let estimated_tokens_after = Self::estimate_messages_tokens(messages);
-        if estimated_tokens_after > budget.total_capacity * 80 / 100 {
+        if estimated_tokens_after > effective_threshold * 80 / 100 {
             result.llm_compacted = true;
             debug!(
                 "第 4 层压缩（LLM 摘要）: 需要触发，当前估算 {} tokens",

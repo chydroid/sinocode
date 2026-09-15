@@ -4,6 +4,27 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.298] - 2026-09-15
+
+### 紧急修复：compact_pipeline 硬编码阈值绕过用户设置，导致新会话 6 次迭代就触发压缩
+
+**用户报告**：18:40 新开一个对话，发了任务后 CnCoder 只做了一个 todo_write 和 5 次 read_file 就开始上下文压缩。
+
+**根因**：`compact_pipeline` 第 2/4 层使用硬编码的 `budget.total_capacity * 65% / 80%` 作为触发阈值，
+完全绕过了用户设置的 `compaction_threshold`。在用户配置 `context_window=500000`（但 ProviderConfig::openai
+默认 max_context_window=200000 未被用户值覆盖）的情况下，硬编码阈值变成 130K / 160K，而本地 token 估算器
+可能高估 2 倍以上，导致实际 API prompt 仅 70K 时估算已超过 160K，第 4 层 LLM 摘要被触发。
+
+**修复**：统一使用 `compaction_threshold`（用户设置值，clamp 到 budget.total_capacity）作为唯一权威阈值：
+- 第 2 层渐进裁剪：`compaction_threshold * 65%`
+- 第 4 层 LLM 摘要：`compaction_threshold * 80%`
+- `needs_compaction_for_messages`：`> compaction_threshold`（原本正确）
+
+形成三层渐进式触发：65% → 80% → 100%，全部基于用户设置值。
+
+附带修复：ProviderConfig 默认 `max_context_window=200_000` 不跟随用户设置的 `general.context_window`，
+但这不影响本次修复效果——compact_pipeline 现在以 compaction_threshold 为准。
+
 ## [CLI/GUI 1.0.297] - 2026-09-15
 
 ### 新能力：search_session_history 工具——让模型主动找回被压缩的历史消息
