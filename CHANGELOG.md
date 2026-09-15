@@ -4,6 +4,25 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.296] - 2026-09-15
+
+### 根本性修复：用户消息在压缩中被截断丢失
+
+用户反馈：发给 CnCoder 的长任务指令（如 P0/P1/P2 共 32 个问题的完整列表）在上下文压缩后被截断，导致模型忘记了原始任务意图，后续对话无法理解"继续修复 P1/P2"的含义。
+
+**根因**：两层压缩管线都在截断用户消息：
+
+1. **第 2 层 `snip_compact_if_needed`**（压力分级裁剪）：当上下文使用率超过 50%（pressure 1）时，中间段用户消息被截断到 500 字符（头尾保留）；超过 70% 降到 300 字符；超过 85% 降到 150 字符。用户长指令一旦不在最近 20 条消息内，就会被截头去尾，关键细节丢失。
+
+2. **`promote_to_session_summary`**（多层级 session 摘要合并）：每累计 5 次压缩，把所有 turn 摘要合并为 session 摘要时，**每个 turn 摘要只截取前 500 字符**。但 turn 摘要里 `<user_intents>`（用户意图）段排在 actions/decisions/tool_calls 之后，前 500 字符根本到不了用户意图段。即便到了，session 摘要总长还有 3500 字符上限，会把后面的用户意图截掉。
+
+**修复**：
+
+- **用户消息永不截断**：`snip_compact_if_needed` 的用户消息分支改为完整保留（直接 push），移除了 `truncate_with_head_tail` 头尾保留逻辑。assistant/tool 消息仍按压力等级裁剪（因为这些是执行结果，截断安全）。
+- **session 摘要完整保留用户意图段**：`promote_to_session_summary` 改为先从每个 turn 摘要里把 `<user_intents>` 段完整提取并单独拼接，用 `<session-user-intents>` 包裹放在最前面；非用户意图部分（actions/decisions/tool_calls/context/file refs）再按原逻辑压缩合并。这样无论合并多少轮、总长度怎么截，用户意图都完整无损。
+
+编译验证：全 workspace 通过（仅 2 个无关 `images` 警告）；1960 个单元测试全部通过，0 失败。
+
 ## [CLI/GUI 1.0.295] - 2026-09-15
 
 ### 修复：更新"成功"提示误报 + 明确安装结果

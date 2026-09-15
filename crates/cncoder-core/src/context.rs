@@ -2462,25 +2462,46 @@ impl ContextManager {
             return;
         }
 
-        // 合并所有 turn 摘要为 session 摘要
+        // 关键修复：用户意图（<user_intents>）是任务意图的唯一来源，必须完整保留。
+        // 先从每个 turn 摘要里把 <user_intents> 段完整提取出来单独拼接，
+        // 其它段（actions/decisions/tool_calls/context/file refs）再按原逻辑压缩合并。
         let mut combined = String::new();
-        if let Some(ref existing) = self.session_summary {
-            combined.push_str(existing);
+        let mut user_intents_block = String::from("<session-user-intents>\n");
+        let mut has_any_intent = false;
+
+        for summary in self.summary_hierarchy.iter() {
+            // 提取并完整保留 <user_intents> 段
+            if let Some(start) = summary.find("<user_intents>") {
+                if let Some(end) = summary.find("</user_intents>") {
+                    let end_tag = "</user_intents>";
+                    let intent_chunk = &summary[start..end + end_tag.len()];
+                    user_intents_block.push_str(intent_chunk);
+                    user_intents_block.push_str("\n");
+                    has_any_intent = true;
+                }
+            }
+
+            // 非 user_intents 部分：每 turn 只保留前 500 字符（原逻辑）
+            let non_user_part = summary
+                .split("<user_intents>")
+                .next()
+                .unwrap_or("");
+            let truncated = truncate_str(non_user_part.trim(), 500);
+            combined.push_str(&truncated);
             combined.push_str("\n\n---\n\n");
         }
 
-        for (i, summary) in self.summary_hierarchy.iter().enumerate() {
-            combined.push_str(&format!("## 压缩轮次 #{}\n", i + 1));
-            // 截取每个 turn 摘要的关键部分（前 500 字符），避免无限增长
-            let truncated = truncate_str(summary, 500);
-            combined.push_str(&truncated);
-            combined.push_str("\n\n");
-        }
-
-        // 限制 session 摘要总长度（最多 3500 字符，原 2000 对多层合并后信息密度过高）
+        // 限制 session 摘要的非用户段总长度（原 3500）
         combined = truncate_str(&combined, 3500);
 
-        self.session_summary = Some(combined);
+        let final_summary = if has_any_intent {
+            user_intents_block.push_str("</session-user-intents>\n\n");
+            format!("{}{}", user_intents_block, combined)
+        } else {
+            combined
+        };
+
+        self.session_summary = Some(final_summary);
         self.summary_hierarchy.clear();
 
         debug!(
@@ -3290,7 +3311,8 @@ impl ContextManager {
         }
 
         // 根据压力等级获取截断预算（借鉴 MiMo-Code prune.ts 压力分级裁剪）
-        let (user_limit, assistant_limit, tool_limit) = Self::pressure_trim_budget(pressure);
+        // 用户消息永不截断，这里只返回 assistant / tool 的截断上限
+        let (_user_limit, assistant_limit, tool_limit) = Self::pressure_trim_budget(pressure);
 
         // 先分离系统消息，再基于非系统消息的位置判断分界点
         // 修复：drain 后用原始索引判断会导致索引偏移，系统消息被提取后
@@ -3409,24 +3431,10 @@ impl ContextManager {
                         first_user_text = Some(user_raw.clone());
                     }
                     last_user_text = Some(user_raw);
-                    // 用户消息压缩：借鉴 MiMo truncateVerbatimUserMsg 头尾保留策略
-                    // 头部 60% + 尾部 30%，中间省略标记。保留开头意图和结尾关键细节
-                    let text = msg.content.as_text();
-                    if user_limit < usize::MAX && text.len() > user_limit {
-                        let head_tail = truncate_with_head_tail(
-                            &text,
-                            user_limit,
-                            0.60,  // MiMo 默认 60% 头部
-                            0.30,  // MiMo 默认 30% 尾部
-                            "[用户消息中间已省略]",
-                        );
-                        compressed_middle.push(ChatMessage {
-                            content: MessageContent::text(head_tail),
-                            ..msg
-                        });
-                    } else {
-                        compressed_middle.push(msg);
-                    }
+                    // 用户指令完整保留（永不截断）。用户消息是任务意图的唯一来源，
+                    // 一旦截断丢失，模型就忘了"P0/P1/P2 共 32 个问题"这种关键清单，
+                    // 后续指令都会跑偏。assistant/tool 消息可按压力裁剪，但用户消息不可。
+                    compressed_middle.push(msg);
                 }
                 "assistant" => {
                     // 调用 todo_write / plan 等关键状态工具的消息完整保留
