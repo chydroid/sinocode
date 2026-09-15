@@ -35,6 +35,10 @@ const UPDATE_DIR_NAME: &str = "cncoder_update";
 /// pending 标记文件名（放安装目录旁边，重启后可读取）
 const PENDING_MARKER: &str = "update_pending.json";
 
+/// 安装成功标记文件名。仅由安装引导脚本在**确认安装成功并启动新版后**写入，
+/// 前端只在读到它时才提示"已成功更新"，避免自然失败时误报成功。
+const SUCCESS_MARKER: &str = "update_success.json";
+
 // =============================================================================
 // 数据结构
 // =============================================================================
@@ -132,6 +136,11 @@ pub fn get_update_dir() -> PathBuf {
 /// 查到，但更简单的方式是：让前端在 install_update 时传入 install_dir。
 pub fn get_pending_path(exe_dir: &Path) -> PathBuf {
     exe_dir.join(PENDING_MARKER)
+}
+
+/// 安装成功标记路径（与 pending 同目录）
+pub fn get_success_marker_path(exe_dir: &Path) -> PathBuf {
+    exe_dir.join(SUCCESS_MARKER)
 }
 
 // =============================================================================
@@ -409,6 +418,28 @@ pub fn clear_pending(exe_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 读取安装成功标记（安装引导脚本在确认成功后写入的版本号文本）
+pub fn read_success_marker(exe_dir: &Path) -> Option<String> {
+    let marker = get_success_marker_path(exe_dir);
+    if !marker.exists() {
+        return None;
+    }
+    std::fs::read_to_string(&marker)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 清除安装成功标记
+pub fn clear_success_marker(exe_dir: &Path) -> Result<(), String> {
+    let marker = get_success_marker_path(exe_dir);
+    if marker.exists() {
+        std::fs::remove_file(&marker)
+            .map_err(|e| format!("Remove success marker failed: {}", e))?;
+    }
+    Ok(())
+}
+
 // =============================================================================
 // 生成安装引导脚本（按平台：cmd / sh）
 // =============================================================================
@@ -486,8 +517,10 @@ rem    确保装完再重启，避免跑到安装完成前就拉起旧版。
 rem    注意：不用 /S、不用 /D=（那是静默安装）。引号内第一对双引号是 start 的标题占位。
 start "" /wait "{exe_path}"
 
-rem 4. 安装完成、向导关闭 → 自动重启新版本（NSIS 已用新版覆盖 {launch_exe}）。
+rem 4. 安装完成、向导关闭 → 确认新版存在 → 写成功标记 → 自动重启新版本。
+rem    仅在确认新版 exe 就绪（=安装真正成功）时才写成功标记并启动，避免误报。
 if exist "{launch_exe}" (
+  echo {version}> "{install_dir}\update_success.json"
   start "" "{launch_exe}"
 )
 
@@ -500,6 +533,7 @@ exit /b 0
         install_dir = install_dir,
         exe_path = exe_path,
         launch_exe = launch_exe,
+        version = pending.version,
     )
 }
 
@@ -559,13 +593,20 @@ fi
 # 5. 卸载挂载卷
 hdiutil detach "$VOL" -quiet 2>/dev/null
 
-# 6. 自动重启新版
+# 6. 确认新版 .app 就绪 → 写成功标记 → 自动重启新版
+if [ -d "$DEST" ]; then
+  echo "{version}" > "{install_dir}/update_success.json"
+  rm -f "{install_dir}/update_pending.json"
+  open "$DEST"
+  exit 0
+fi
+
 rm -f "{install_dir}/update_pending.json"
-open "$DEST"
-exit 0
+exit 1
 "#,
         install_dir = install_dir,
         pkg_path = pkg_path,
+        version = pending.version,
     )
 }
 
@@ -592,6 +633,7 @@ case "{pkg_path}" in
     # AppImage 自行解压到 /tmp 运行
     chmod +x "{pkg_path}"
     "{pkg_path}" &
+    echo "{version}" > "{install_dir}/update_success.json"
     rm -f "{install_dir}/update_pending.json"
     exit 0
     ;;
@@ -606,6 +648,7 @@ case "{pkg_path}" in
       for cand in /usr/bin/$EXE "$HOME/.local/bin/$EXE" /opt/*/$EXE; do
         if [ -x "$cand" ]; then
           "$cand" &
+          echo "{version}" > "{install_dir}/update_success.json"
           rm -f "{install_dir}/update_pending.json"
           exit 0
         fi
@@ -625,6 +668,7 @@ exit 0
         install_dir = install_dir,
         pkg_path = pkg_path,
         exe_name = exe_name,
+        version = pending.version,
     )
 }
 
@@ -793,5 +837,21 @@ pub fn update_clear_pending() -> Result<(), String> {
     let dir = get_current_install_dir()
         .ok_or_else(|| "Cannot determine install directory".to_string())?;
     clear_pending(&dir)
+}
+
+/// 读取安装成功标记（仅装完且启动新版后由安装脚本写入）。返回成功安装的版本号文本。
+#[tauri::command]
+pub fn update_success_status() -> Result<Option<String>, String> {
+    let dir = get_current_install_dir()
+        .ok_or_else(|| "Cannot determine install directory".to_string())?;
+    Ok(read_success_marker(&dir))
+}
+
+/// 清除安装成功标记（成功提示展示后调用）
+#[tauri::command]
+pub fn update_clear_success() -> Result<(), String> {
+    let dir = get_current_install_dir()
+        .ok_or_else(|| "Cannot determine install directory".to_string())?;
+    clear_success_marker(&dir)
 }
 

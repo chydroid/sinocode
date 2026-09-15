@@ -248,9 +248,19 @@ export async function readPending(): Promise<UpdatePending | null> {
   return invoke<UpdatePending | null>("update_pending_status");
 }
 
-/** 清除 pending 标记（成功提示后调用） */
+/** 清除 pending 标记（处理完成后调用；残留=上次更新未完成） */
 export async function clearPending(): Promise<void> {
   await invoke("update_clear_pending");
+}
+
+/** 读取安装成功标记（仅安装引导脚本在真正装完并启动新版后写入） */
+export async function readSuccess(): Promise<string | null> {
+  return invoke<string | null>("update_success_status");
+}
+
+/** 清除安装成功标记（成功提示展示后调用） */
+export async function clearSuccess(): Promise<void> {
+  await invoke("update_clear_success");
 }
 
 // =============================================================================

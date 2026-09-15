@@ -6,7 +6,7 @@ import { NotificationToast } from "./components/NotificationToast";
 import { useConfigReload } from "./hooks/useConfigReload";
 import { useRepoMapInvalidation } from "./hooks/useRepoMapInvalidation";
 import { ensureNotificationPermission } from "./services/notification";
-import { runAutoUpdateFlow, readPending, clearPending } from "./services/update";
+import { runAutoUpdateFlow, readPending, clearPending, readSuccess, clearSuccess } from "./services/update";
 
 export default function App() {
   // G6: 监听后端配置热重载事件（外部编辑 config.toml 触发），
@@ -16,26 +16,36 @@ export default function App() {
   // #10: 监听 repo_map_invalidated，提示刷新 CodeGraph 符号索引
   useRepoMapInvalidation();
 
-  // 应用启动时：通知权限 + 自动更新检查 + pending 标记处理
+  // 应用启动时：通知权限 + 自动更新检查 + pending/success 标记处理
   useEffect(() => {
     // 1) 通知权限（静默，失败不阻塞）
     ensureNotificationPermission().catch(() => {});
 
-    // 2) 检查 pending 标记（上次更新是否成功完成）
-    readPending()
-      .then((pending) => {
-        if (pending) {
-          toast(
-            "success",
-            `已成功更新到 ${pending.version}`,
-            3500,
-          );
-          clearPending().catch(() => {});
+    // 2) 先查"安装成功标记"。仅当安装引导脚本真实装完并启动了新版后，才会写入该标记，
+    //    存在才提示"已成功更新到 vX"。绝不以 pending 标记（写在安装开始前）当成功凭证。
+    readSuccess()
+      .then((installedVersion) => {
+        if (installedVersion) {
+          toast("success", `已成功更新到 ${installedVersion}`, 3500);
+          clearSuccess().catch(() => {});
+          clearPending().catch(() => {}); // 顺手清理残留的 pending
+        } else {
+          // 3) 无成功标记但仍有 pending → 上次更新未真实完成（安装未跑/被打断）
+          return readPending().then((pending) => {
+            if (pending) {
+              toast(
+                "error",
+                `上次更新（v${pending.version}）未完成，安装未成功，请重新下载更新`,
+                4000,
+              );
+              clearPending().catch(() => {});
+            }
+          });
         }
       })
       .catch(() => {});
 
-    // 3) 自动更新检查 + 后台下载
+    // 4) 自动更新检查 + 后台下载
     runAutoUpdateFlow().catch(() => {});
   }, []);
 
