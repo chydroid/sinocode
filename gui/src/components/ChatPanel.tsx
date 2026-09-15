@@ -1301,7 +1301,8 @@ const MessageItem = memo(
                     ))}
                   </div>
                 )}
-                <MarkdownContent content={item.content} />
+                {/* 用户输入一律原文显示，不做 Markdown 格式化 */}
+                <div className="whitespace-pre-wrap break-words leading-[1.6]">{item.content}</div>
               </div>
             </div>
             <div className="flex items-center gap-2 mt-0.5">

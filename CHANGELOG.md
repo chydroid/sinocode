@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.306] - 2026-09-16
+
+### 优化：用户输入原文显示，不再做 Markdown 格式化
+
+用户消息气泡（青色外框内）改用纯文本原样渲染，保留原始换行与空格，
+`whitespace-pre-wrap`。不再对 `#`、`##`、`**`、`-`、代码围栏等做 Markdown
+解析。图片缩略图、青色 2px 外框、70px 轮次间距等样式保持不变。
+
+**文件**：`gui/src/components/ChatPanel.tsx`（用户气泡行 1304-1305，`MarkdownContent`
+替换为 `<div className="whitespace-pre-wrap break-words leading-[1.6]">`）。
+
 ## [CLI/GUI 1.0.305] - 2026-09-15
 
 ### 修复一：`search_session_history` 工具找不到压缩后的历史内容
