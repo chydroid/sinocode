@@ -178,7 +178,8 @@ async fn main() -> anyhow::Result<()> {
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
         edit_transaction_callback: None,
-        skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime.clone()))),
+            session_history_searcher: None,
+            skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime.clone()))),
         output_callback: Arc::new(std::sync::RwLock::new(None)),
         allowed_commands: if config.general.allowed_commands.is_empty() {
             None
@@ -546,6 +547,7 @@ mod tests {
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
             edit_transaction_callback: None,
+            session_history_searcher: None,
             skill_loader: None,
             output_callback: Arc::new(std::sync::RwLock::new(None)),
             allowed_commands: None,

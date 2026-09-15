@@ -586,6 +586,7 @@ fn create_headless_executor(
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(RwLock::new(checkpoint_callback)),
         edit_transaction_callback: None,
+        session_history_searcher: None,
         skill_loader: Some(Arc::new(cncoder_plugins::PluginRuntimeSkillLoader::new(plugin_runtime))),
         output_callback: Arc::new(RwLock::new(None)),
         allowed_commands: None,

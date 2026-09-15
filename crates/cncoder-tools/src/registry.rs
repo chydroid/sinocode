@@ -1068,6 +1068,38 @@ impl ToolRegistry {
             })),
         )?;
 
+        // ── 会话记忆工具 ──
+        // 让模型在上下文压缩后仍能主动检索持久化会话历史，找回被压缩/摘要化的早期消息
+        self.register(
+            Tool::new(
+                "search_session_history",
+                "从持久化的会话历史中搜索关键词。当你感觉上下文压缩后忘记了之前讨论过的内容（如用户最初给的需求列表、之前做过的决定、代码片段的来源），用本工具搜索。query 写你想找的关键词，用空格分隔多关键词（AND 匹配）。返回带角色和消息序号的匹配片段，支持你定位到完整原始内容。",
+                ToolCategory::ProjectManagement,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "搜索关键词，大小写不敏感。空格分隔多关键词时 AND 匹配（同时出现）。"
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "最多返回多少条匹配（默认 10，最大 50）。",
+                        "default": 10
+                    },
+                    "role": {
+                        "type": "string",
+                        "enum": ["user", "assistant", "tool"],
+                        "description": "可选，按角色过滤搜索范围。"
+                    }
+                },
+                "required": ["query"]
+            })),
+        )?;
+
         // ── 用户交互工具 ──
         self.register(
             Tool::new(

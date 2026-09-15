@@ -30,7 +30,7 @@ use cncoder_core::checkpoint::CheckpointManager;
 use cncoder_core::config::{CnCoderConfig, ProviderEntry};
 use cncoder_core::config_watcher::ConfigWatcher;
 use cncoder_core::persistent_memory::{MemoryCategory, MemoryEntry, PersistentMemoryStore};
-use cncoder_core::session_store::{SessionData, SessionStore};
+use cncoder_core::session_store::{SessionData, SessionStore, SessionStoreSearcher};
 use cncoder_core::slash_commands::{build_prompt as build_slash_prompt, SlashCommand};
 use cncoder_core::subagent::SubagentManager;
 use cncoder_core::task_tree::{TaskNode, TaskPriority, TaskStatus, TaskTree};
@@ -962,6 +962,21 @@ impl AppState {
             }
         }
 
+
+        // 提前创建 SessionStore：ToolContext 需注入 SessionStoreSearcher
+        let session_store_raw = SessionStore::default_path().unwrap_or_else(|e| {
+            tracing::error!(
+                "默认会话存储初始化失败，降级到系统临时目录: {}",
+                e
+            );
+            let fallback_dir = std::env::temp_dir().join("cncoder_sessions_fallback");
+            SessionStore::new(fallback_dir)
+        });
+        let session_store = Arc::new(session_store_raw);
+
+        // 创建会话历史检索器，注入 ToolContext
+        let history_searcher = Arc::new(SessionStoreSearcher::new(session_store.clone()));
+
         let tool_context = ToolContext {
             working_dir: working_dir.clone(),
             plan_mode: Arc::new(std::sync::RwLock::new(false)),
@@ -976,6 +991,7 @@ impl AppState {
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
             edit_transaction_callback: None,
+            session_history_searcher: Some(history_searcher),
             skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime.clone()))),
             output_callback: Arc::new(std::sync::RwLock::new(None)),
             allowed_commands: if config.general.allowed_commands.is_empty() {
@@ -1019,18 +1035,6 @@ impl AppState {
 
         // 创建会话存储
         //
-        // Bug Critical 修复：原先 SessionStore::default_path() 失败会直接返回 Err，
-        // 进而在调用处触发 `std::process::exit(1)` 让整个 GUI 启动崩溃。
-        // 改为：失败时降级到系统临时目录，保证应用至少能启动并提示用户。
-        let session_store = SessionStore::default_path().unwrap_or_else(|e| {
-            tracing::error!(
-                "默认会话存储初始化失败，降级到系统临时目录: {}",
-                e
-            );
-            let fallback_dir = std::env::temp_dir().join("cncoder_sessions_fallback");
-            SessionStore::new(fallback_dir)
-        });
-
         // 创建沙箱守卫
         // 启动时若已配置项目根目录，将其加入 allowed_paths，授予默认沙箱权限
         let startup_root = config
@@ -1102,7 +1106,6 @@ impl AppState {
         let current_tool_call_decisions = Arc::new(RwLock::new(std::collections::HashMap::<String, String>::new()));
 
         // 借鉴 jcode `prune_old_backups`：启动时后台清理过期 .bak 备份（保留 30 天）
-        let session_store = Arc::new(session_store);
         session_store.spawn_backup_prune_task(30);
 
         let app_state = Self {

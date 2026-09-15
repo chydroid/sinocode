@@ -3423,6 +3423,7 @@ async fn match_tool_and_execute_inner(
         "list_processes" => execute_list_processes(args, context).await,
         "disk_usage" => execute_disk_usage(args, context).await,
         "todo_write" => execute_todo_write(args, context).await,
+        "search_session_history" => execute_search_session_history(args, context).await,
         "load_skill" => execute_load_skill(args, context).await,
         "file_watch" => execute_file_watch(args, context).await,
         "watch_files" => execute_watch_files(args, context).await,
@@ -15153,6 +15154,67 @@ fn format_size(bytes: u64) -> String {
 /// 执行 todo_write：管理任务列表
 ///
 /// 参数: todos (必须，数组), merge (可选，布尔)
+async fn execute_search_session_history(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let query = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if query.is_empty() {
+        return Ok(ToolExecutionResult::success(
+            "search_session_history",
+            "搜索关键词不能为空。请提供 query 参数（如 'P0 问题 32个'）。",
+        ));
+    }
+
+    let max_results = args
+        .get("max_results")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10) as usize;
+    let max_results = max_results.clamp(1, 50);
+
+    // 从回调获取搜索器
+    let searcher = match &context.session_history_searcher {
+        Some(s) => s,
+        None => {
+            return Ok(ToolExecutionResult::failure(
+                "search_session_history",
+                "会话历史搜索器未初始化，无法执行搜索。",
+            ));
+        }
+    };
+
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str());
+
+    let role = args.get("role").and_then(|v| v.as_str());
+
+    let results = searcher
+        .search_history(&query, max_results, session_id, role)
+        .await;
+
+    if results.is_empty() {
+        return Ok(ToolExecutionResult::success(
+            "search_session_history",
+            format!(
+                "在会话历史中未找到匹配「{}」的消息。可以尝试简化关键词或用更短的词组搜索。",
+                query
+            ),
+        ));
+    }
+
+    Ok(ToolExecutionResult::success(
+        "search_session_history",
+        truncate_output_smart(&results, 80_000),
+    ))
+}
+
 async fn execute_todo_write(
     args: &serde_json::Value,
     _context: &ToolContext,
@@ -16450,6 +16512,7 @@ mod tests {
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(RwLock::new(None)),
             edit_transaction_callback: None,
+            session_history_searcher: None,
             skill_loader: None,
             output_callback: Arc::new(RwLock::new(None)),
             allowed_commands: None,

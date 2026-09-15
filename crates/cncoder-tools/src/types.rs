@@ -101,6 +101,40 @@ pub trait EditTransactionCallback: Send + Sync {
 }
 
 // =============================================================================
+// 会话历史检索 trait
+// =============================================================================
+
+/// 会话历史检索回调 trait
+///
+/// 定义工具执行器从持久化会话数据中搜索历史消息的接口。
+/// 由 cncoder-core 的 SessionStore 实现，
+/// 通过依赖倒置避免 cncoder-tools 对 cncoder-core 的循环依赖。
+///
+/// 为什么需要这个：上下文压缩后，早期消息可能被摘要/裁剪，
+/// 模型若需回忆"P0/P1/P2 完整列表"等已在压缩中丢失的细节，
+/// 可主动调用 search_session_history 工具从持久化 JSON 中检索。
+#[async_trait::async_trait]
+pub trait SessionHistorySearcher: Send + Sync {
+    /// 在会话的持久化消息中搜索匹配关键词的片段。
+    ///
+    /// # 参数
+    /// - `query`: 搜索关键词（大小写不敏感，空格分隔多关键词时 AND 匹配）
+    /// - `max_results`: 最多返回多少条匹配
+    /// - `session_id`: 可选，指定会话 ID；None 时搜索最新活跃会话
+    /// - `role`: 可选，按 user/assistant/tool 角色过滤
+    ///
+    /// # 返回
+    /// 格式化的搜索结果文本（角色 + 消息序号 + 匹配片段），空字符串表示无匹配。
+    async fn search_history(
+        &self,
+        query: &str,
+        max_results: usize,
+        session_id: Option<&str>,
+        role: Option<&str>,
+    ) -> String;
+}
+
+// =============================================================================
 // Skill 加载器 trait
 // =============================================================================
 
@@ -1073,6 +1107,13 @@ pub struct ToolContext {
     #[serde(skip)]
     pub edit_transaction_callback: Option<Arc<dyn EditTransactionCallback>>,
 
+    /// 会话历史检索器（可选，用于 search_session_history 工具）
+    ///
+    /// 由 cncoder-core 实现 SessionHistorySearcher trait 后注入，
+    /// 使模型在上下文压缩后仍能主动从持久化会话 JSON 中检索历史消息。
+    #[serde(skip)]
+    pub session_history_searcher: Option<Arc<dyn SessionHistorySearcher>>,
+
     /// Skill 加载器（可选，用于按需加载 Skill 完整内容）
     ///
     /// 由 cncoder-plugins 的 PluginRuntime 实现 SkillLoader trait 后注入，
@@ -1166,6 +1207,7 @@ impl Default for ToolContext {
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(RwLock::new(None)),
             edit_transaction_callback: None,
+            session_history_searcher: None,
             skill_loader: None,
             output_callback: Arc::new(RwLock::new(None)),
             allowed_commands: None,

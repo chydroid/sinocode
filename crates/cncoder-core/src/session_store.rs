@@ -1920,3 +1920,139 @@ mod tests {
         assert_eq!(pruned, 0, "不存在的目录应清理 0 个文件");
     }
 }
+
+// =============================================================================
+// 会话历史检索实现 SessionStoreSearcher
+// =============================================================================
+// 让 cncoder-tools 的 search_session_history 工具能从持久化会话 JSON 中
+// 检索历史消息，使模型在上下文压缩后仍能主动找回早期被裁剪的消息内容。
+
+/// 会话历史检索器，包装 Arc<SessionStore>，实现 SessionHistorySearcher trait。
+///
+/// 放在 cncoder-core 的 session_store.rs 里实现，
+/// 避免 cncoder-tools 反向依赖 cncoder-core 造成循环依赖。
+pub struct SessionStoreSearcher {
+    store: Arc<SessionStore>,
+}
+
+impl SessionStoreSearcher {
+    pub fn new(store: Arc<SessionStore>) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait::async_trait]
+impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
+    async fn search_history(
+        &self,
+        query: &str,
+        max_results: usize,
+        session_id: Option<&str>,
+        role: Option<&str>,
+    ) -> String {
+        let query_lower = query.to_lowercase();
+        let keywords: Vec<&str> = query_lower.split_whitespace().collect();
+        if keywords.is_empty() {
+            return String::new();
+        }
+
+        // 确定要搜索哪个会话：指定的 session_id，否则用最新活跃会话
+        let target_id = if let Some(id) = session_id {
+            id.to_string()
+        } else {
+            match self.store.list().await {
+                Ok(sessions) => sessions
+                    .into_iter()
+                    .max_by_key(|s| s.updated_at)
+                    .map(|s| s.id)
+                    .unwrap_or_default(),
+                Err(_) => return String::new(),
+            }
+        };
+
+        if target_id.is_empty() {
+            return String::new();
+        }
+
+        // 从持久化 JSON 加载会话数据
+        let data = match self.store.load(&target_id).await {
+            Ok(d) => d,
+            Err(_) => {
+                return format!(
+                    "无法加载会话 {} 的持久化数据（可能尚未保存）。",
+                    target_id
+                );
+            }
+        };
+
+        let mut matches: Vec<(usize, String, String)> = Vec::new(); // (msg_idx, role, snippet)
+
+        for (idx, msg) in data.messages.iter().enumerate() {
+            // 按角色过滤
+            if let Some(role_filter) = role {
+                if msg.role != role_filter {
+                    continue;
+                }
+            }
+
+            let text = msg.content.as_text().to_lowercase();
+            if text.is_empty() {
+                continue;
+            }
+
+            // 多关键词 AND 匹配
+            let all_match = keywords.iter().all(|kw| text.contains(kw));
+            if !all_match {
+                continue;
+            }
+
+            // 截取匹配片段（取第一个关键词附近 200 字符）
+            let snippet = if let Some(pos) = text.find(keywords[0]) {
+                let start = pos.saturating_sub(100);
+                let end = (pos + keywords[0].len() + 100).min(text.len());
+                let mut s = msg.content.as_text();
+                let sl = s.len();
+                let start_orig = start.min(sl);
+                let end_orig = end.min(sl);
+                s.truncate(end_orig);
+                if start_orig > 0 {
+                    s = format!("...{}", &s[start_orig..]);
+                }
+                if end_orig < sl {
+                    s.push_str("...");
+                }
+                s
+            } else {
+                let mut s = msg.content.as_text();
+                let sl = s.len();
+                if sl > 400 {
+                    s.truncate(400);
+                    s.push_str("...");
+                }
+                s
+            };
+
+            matches.push((idx, msg.role.clone(), snippet));
+        }
+
+        if matches.is_empty() {
+            return String::new();
+        }
+
+        matches.truncate(max_results);
+
+        let mut output = format!(
+            "【会话历史搜索结果】关键词:「{}」 命中 {} 条\n",
+            query,
+            matches.len()
+        );
+        for (idx, r, snippet) in &matches {
+            output.push_str(&format!(
+                "  [消息#{} · {}]\n  {}\n\n",
+                idx, r, snippet
+            ));
+        }
+
+        output
+    }
+}

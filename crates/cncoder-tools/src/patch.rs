@@ -737,6 +737,7 @@ mod tests {
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(RwLock::new(None)),
             edit_transaction_callback: None,
+            session_history_searcher: None,
             skill_loader: None,
             output_callback: Arc::new(RwLock::new(None)),
             allowed_commands: None,

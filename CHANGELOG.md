@@ -4,7 +4,35 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.297] - 2026-09-15
+
+### 新能力：search_session_history 工具——让模型主动找回被压缩的历史消息
+
+上下文压缩后，即使 v1.0.296 保证了用户消息永不截断 + session 摘要完整保留用户意图段，
+模型在多轮对话中仍可能因摘要裁剪而丢失早期完整细节（如用户最初给的 P0/P1/P2 共 32 个
+问题的完整列表、之前做过的某个关键决定）。
+
+本次新增 `search_session_history` 内置工具，让模型可以**主动从持久化会话 JSON 文件中
+按关键词检索历史消息**，相当于给压缩后的会话加了一个"可搜索的外部记忆层"。
+
+**使用方式**：`search_session_history(query="P0 问题", max_results=5, role="user")`
+- query: 搜索关键词，空格分隔多关键词时 AND 匹配（同时出现）
+- role: 可选，按 user/assistant/tool 角色过滤
+- max_results: 可选，默认 10，最多 50 条
+
+**实现架构**：
+- 新增 `SessionHistorySearcher` trait（cncoder-tools::types），避免 cncoder-tools 反向依赖 cncoder-core 的循环依赖
+- `SessionStoreSearcher`（cncoder-core::session_store）实现该 trait，直接从 `SessionStore::load()` 读取
+  持久化 JSON，做关键词过滤 + 片段截取
+- ToolContext 新增 `session_history_searcher` 字段，GUI 启动时注入 `Arc<SessionStoreSearcher>`
+- executor.rs 新增 `execute_search_session_history` 执行器函数
+- registry.rs 注册为 `ProjectManagement` 类内置工具
+
+这是业界主流编程 AI（Claude Code / Cursor / GitHub Copilot）的通用做法——
+完整历史存 JSON，压缩管线做摘要裁剪，模型按需主动检索。
+
 ## [CLI/GUI 1.0.296] - 2026-09-15
+
 
 ### 根本性修复：用户消息在压缩中被截断丢失
 
