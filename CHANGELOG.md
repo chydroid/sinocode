@@ -4,6 +4,34 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.302] - 2026-09-15
+
+### 修复：Windows 自动更新"立即安装并重启"只关窗口无后续
+
+**问题**：点击"立即安装并重启"后，APP 窗口关闭但安装向导不出现。
+
+**根因**：`spawn_install_script` 用 `Command::new("cmd").creation_flags(0x09000200).spawn()`
++ `std::process::exit(0)`。`creation_flags(0x09000200)` = 
+`CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`。
+
+**但 Windows Job Object 机制**：
+- Windows 8+ 把子进程挂进父进程的 Job Object（Tauri/WebView2 常在 Job 中运行）
+- `CREATE_BREAKAWAY_FROM_JOB` 只有当父 Job 设有 `JOB_OBJECT_LIMIT_BREAKAWAY_OK`
+  标志（Win10 1809+ 才普遍支持）时才生效
+- 如果标志缺失，CREATE_BREAKAWAY_FROM_JOB 被 **静默忽略**
+- 然后 `std::process::exit(0)` 触发 Job Manager 清理所有 Job 成员
+  → cmd.exe（还在 sleep 等待杀掉旧进程）被一起终止 → 安装向导根本没拉起
+
+**修复**：改用 Win32 `ShellExecuteW` 替代 `CreateProcess` 族。
+ShellExecuteW 不继承父进程的 Job Object（它走 Shell 服务进程），
+彻底脱离父进程的 Job 绑定，保证 install_update.cmd 在父 exit 后继续运行。
+
+| 对比 | `Command::new` (CreateProcess) | `ShellExecuteW` |
+|------|-------------------------------|-----------------|
+| Job 继承 | ✅ 默认继承父 Job（需 BREAKAWAY_OK 才能脱离） | ❌ 完全不继承 |
+| 被 exit 连带杀 | 风险高（依赖 Job 配置） | 零风险 |
+| 工作目录 | 默认继承父进程 CWD | 显式传入 working_dir |
+
 ## [CLI/GUI 1.0.301] - 2026-09-15
 
 ### 修复：任务总结格式化竞态（isFinalAssistantMessage 守卫移除）+ 编辑工具 fingerprint 全量覆盖

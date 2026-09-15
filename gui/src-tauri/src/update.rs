@@ -684,22 +684,69 @@ exit 0
 /// 此前仅用 `DETACHED_PROCESS(0x8)`（且注释误写为 CREATE_NO_WINDOW），没有
 /// `CREATE_BREAKAWAY_FROM_JOB`。Windows 8+ 会把子进程挂进父进程的 Job Object，
 /// 父进程退出时 cmd（还在 sleep 等待杀掉旧进程）被一起终止，导致安装向导根本没拉起。
-/// 现组合使用：`CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`
-/// = 0x01000000 | 0x0200 | 0x08000000 = 0x09000200，保证 cmd 脱离父 Job 存活到安装完成。
+/// 现用 `ShellExecuteW` 替代 `CreateProcess` 族——ShellExecute 不继承父进程的
+/// Job Object，彻底解决 `CREATE_BREAKAWAY_FROM_JOB` 在父 Job 未设 `BREAKAWAY_OK`
+/// 时被静默忽略、导致 cmd 被父 exit 连带杀掉的问题。
 #[cfg(windows)]
 fn spawn_install_script(script_path: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
+    use std::ffi::c_int;
 
-    let cmd_str = script_path.to_string_lossy().to_string();
-    let child = Command::new("cmd")
-        .args(["/c", &cmd_str])
-        // CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-        .creation_flags(0x09000200)
-        .spawn()
-        .map_err(|e| format!("Spawn install cmd failed: {}", e))?;
-    // drop 后即为 orphan（detached）进程，主进程退出后它通过 Job 脱离继续跑
-    drop(child);
+    // ShellExecuteW 常量
+    const SW_HIDE: c_int = 0;
+    // SW_HIDE 隐藏 cmd.exe 自身窗口，安装向导由 .cmd 里的 start /wait 独立显示（不会被隐藏）
+    // ShellExecuteW 的 show 只影响被 Shell 直接启动的进程（这里是 cmd.exe），（.cmd 里的 start "" /wait）能正常显示。
+    const SHOW_CMD: c_int = SW_HIDE;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_op: *const u16,
+            lp_file: *const u16,
+            lp_params: *const u16,
+            lp_dir: *const u16,
+            n_show: c_int,
+        ) -> *mut std::ffi::c_void;
+    }
+
+    // 构造 "cmd /c \"path/to/script.cmd\"" 字符串，UTF-16 零终止
+    let script_dir = script_path
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("");
+    let cmd_path = "cmd.exe\0".encode_utf16().collect::<Vec<u16>>();
+    let verb = "open\0".encode_utf16().collect::<Vec<u16>>(); // 用 "open" 让 Shell 关联处理
+    let params = format!(
+        "/c \"{}\"\0",
+        script_path.to_string_lossy()
+    ).encode_utf16().collect::<Vec<u16>>();
+    let working_dir = format!("{}\0", script_dir)
+        .encode_utf16()
+        .collect::<Vec<u16>>();
+
+    unsafe {
+        let ret = ShellExecuteW(
+            std::ptr::null_mut(), // hwnd = 无 owner
+            verb.as_ptr(),
+            cmd_path.as_ptr(),
+            params.as_ptr(),
+            working_dir.as_ptr(),
+            SHOW_CMD,
+        );
+        // ShellExecuteW 返回 HINSTANCE（非负 = 成功），失败时返回 <= 32
+        if ret as c_int <= 32 {
+            // GetLastError 拿具体错误
+            let err_code = {
+                #[link(name = "kernel32")]
+                extern "system" { fn GetLastError() -> u32; }
+                GetLastError()
+            };
+            return Err(format!(
+                "ShellExecuteW failed (code={}, last_error={}): run cmd manually 'cmd /c \"{}\"'",
+                ret as c_int, err_code, script_path.display()
+            ));
+        }
+    }
     Ok(())
 }
 
