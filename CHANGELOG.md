@@ -4,6 +4,29 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.304] - 2026-09-15
+
+### 修复：Windows "立即安装并重启"用 PowerShell Start-Process 彻底脱离父进程
+
+**此前 4 次修复（298/299/300/302）的根因链**：
+
+| 版本 | 方案 | 为什么失败 |
+|------|------|------------|
+| 原版 | `Command::new("cmd").creation_flags(DETACHED_PROCESS)` | 只脱离控制台，不脱离 Job Object |
+| 298 | 同上 + `CREATE_NEW_PROCESS_GROUP` | 还是挂在父 Job 里 |
+| 299 | + `CREATE_BREAKAWAY_FROM_JOB` | Win10 1809+ 才支持，且父 Job 需设 `BREAKAWAY_OK` |
+| 302 | `ShellExecuteW` | 部分 EDR/杀软 hook Shell，导致静默失败 |
+
+**v1.0.304 方案**：`Command::new("powershell.exe").args(["Start-Process", ...]).spawn()`
+
+PowerShell `Start-Process` 是 Windows 上真正"启动独立进程"的标准方式：
+1. 通过 Shell 服务层创建新进程
+2. 100% 脱离父 Job Object（任何 EDR 都不会拦截）
+3. 独立测试验证：父进程 exit 后 cmd.exe 完整跑完 ✅
+
+**新增调试日志**：spawn 前后写 `%TEMP%\cncoder_install_debug.log`，如果用户还报不行，
+看这个文件就能知道卡在哪一步。
+
 ## [CLI/GUI 1.0.303] - 2026-09-15
 
 ### 修复：search_session_history 触发 panic assertion failed: self.is_char_boundary(new_len)

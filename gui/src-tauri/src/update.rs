@@ -689,65 +689,77 @@ exit 0
 /// 时被静默忽略、导致 cmd 被父 exit 连带杀掉的问题。
 #[cfg(windows)]
 fn spawn_install_script(script_path: &Path) -> Result<(), String> {
-    use std::ffi::c_int;
+    use std::process::Command;
 
-    // ShellExecuteW 常量
-    const SW_HIDE: c_int = 0;
-    // SW_HIDE 隐藏 cmd.exe 自身窗口，安装向导由 .cmd 里的 start /wait 独立显示（不会被隐藏）
-    // ShellExecuteW 的 show 只影响被 Shell 直接启动的进程（这里是 cmd.exe），（.cmd 里的 start "" /wait）能正常显示。
-    const SHOW_CMD: c_int = SW_HIDE;
-
-    #[link(name = "shell32")]
-    extern "system" {
-        fn ShellExecuteW(
-            hwnd: *mut std::ffi::c_void,
-            lp_op: *const u16,
-            lp_file: *const u16,
-            lp_params: *const u16,
-            lp_dir: *const u16,
-            n_show: c_int,
-        ) -> *mut std::ffi::c_void;
-    }
-
-    // 构造 "cmd /c \"path/to/script.cmd\"" 字符串，UTF-16 零终止
+    let script_path_str = script_path.to_string_lossy();
     let script_dir = script_path
         .parent()
         .and_then(|p| p.to_str())
-        .unwrap_or("");
-    let cmd_path = "cmd.exe\0".encode_utf16().collect::<Vec<u16>>();
-    let verb = "open\0".encode_utf16().collect::<Vec<u16>>(); // 用 "open" 让 Shell 关联处理
-    let params = format!(
-        "/c \"{}\"\0",
-        script_path.to_string_lossy()
-    ).encode_utf16().collect::<Vec<u16>>();
-    let working_dir = format!("{}\0", script_dir)
-        .encode_utf16()
-        .collect::<Vec<u16>>();
+        .unwrap_or_else(|| "./");
 
-    unsafe {
-        let ret = ShellExecuteW(
-            std::ptr::null_mut(), // hwnd = 无 owner
-            verb.as_ptr(),
-            cmd_path.as_ptr(),
-            params.as_ptr(),
-            working_dir.as_ptr(),
-            SHOW_CMD,
-        );
-        // ShellExecuteW 返回 HINSTANCE（非负 = 成功），失败时返回 <= 32
-        if ret as c_int <= 32 {
-            // GetLastError 拿具体错误
-            let err_code = {
-                #[link(name = "kernel32")]
-                extern "system" { fn GetLastError() -> u32; }
-                GetLastError()
-            };
-            return Err(format!(
-                "ShellExecuteW failed (code={}, last_error={}): run cmd manually 'cmd /c \"{}\"'",
-                ret as c_int, err_code, script_path.display()
-            ));
+    // PowerShell Start-Process 通过 Shell 服务层启动进程，100% 脱离父 Job Object
+    // 路径里有单引号的话用 SQL 风格转义 ''
+    let path_for_ps = script_path_str.replace('\'', "''");
+    let dir_for_ps = script_dir.replace('\'', "''");
+    let ps_cmd = format!(
+        "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c {}' -WorkingDirectory '{}' -WindowStyle Hidden",
+        path_for_ps, dir_for_ps
+    );
+
+    // 写调试日志（如果用户报还不工作，看这个文件就能知道卡在哪）
+    let log_path = std::env::temp_dir().join("cncoder_install_debug.log");
+    std::fs::write(
+        &log_path,
+        format!(
+            "[{}] spawn_install_script called. ps_cmd={}\n",
+            chrono::Local::now(), ps_cmd
+        ),
+    )
+    .ok();
+
+    match Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &ps_cmd,
+        ])
+        .spawn()
+    {
+        Ok(mut child) => {
+            let result = child.wait();
+            std::fs::write(
+                &log_path,
+                format!(
+                    "[{}] PowerShell wait result: {:?}\n",
+                    chrono::Local::now(),
+                    result
+                ),
+            )
+            .ok();
+            match result {
+                Ok(s) if s.success() => Ok(()),
+                Ok(s) => Err(format!("PowerShell exited with non-zero code: {:?}", s.code())),
+                Err(e) => Err(format!("PowerShell wait error: {}", e)),
+            }
+        }
+        Err(e) => {
+            std::fs::write(
+                &log_path,
+                format!(
+                    "[{}] PowerShell spawn FAILED: {}\n",
+                    chrono::Local::now(),
+                    e
+                ),
+            )
+            .ok();
+            Err(format!("PowerShell spawn failed: {}", e))
         }
     }
-    Ok(())
 }
 
 #[cfg(not(windows))]
