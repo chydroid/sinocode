@@ -430,10 +430,16 @@ pub fn generate_install_script(
     script_path: &Path,
     current_pid: u32,
 ) -> Result<(), String> {
+    // 当前可执行文件名：mac 判断 .app、Linux 判断 pkill/路径探测用；Windows 内部派生 exe 名。
+    let exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "CnCoder".to_string());
+
     let content: String = match std::env::consts::OS {
         "windows" => windows_install_cmd(pending, current_pid),
         "macos" => macos_install_sh(pending),
-        "linux" => linux_install_sh(pending),
+        "linux" => linux_install_sh(pending, &exe_name),
         other => {
             return Err(format!(
                 "Auto-update install is not supported on OS {}",
@@ -449,26 +455,43 @@ pub fn generate_install_script(
 }
 
 /// Windows：原生 .cmd 批处理。全程无 CLI 窗口（由调用方 CREATE_NO_WINDOW 隐藏控制台）。
+/// R34-FIX：新增 `/wait` 等待安装向导关闭 + 装完后自动重启本应用（补全"自动重启"环节）。
 fn windows_install_cmd(pending: &UpdatePending, current_pid: u32) -> String {
     let install_dir = &pending.install_dir;
     let exe_path = &pending.exe_path;
+    // 安装后重启的目标：NSIS currentUser 重装会覆盖本应用所在目录下的同名 exe，即新版。
+    // 用当前进程 exe 名派生（而非硬编码"CnCoder.exe"），productName 变更时仍成立。
+    let current_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "CnCoder.exe".to_string());
+    let launch_exe = std::path::Path::new(install_dir)
+        .join(&current_name)
+        .to_string_lossy()
+        .to_string();
     format!(
         r#"@echo off
 rem CnCoder Auto-Update Bootstrap. Auto-generated. DO NOT EDIT.
+rem 本脚本由主进程分离(spawn)后独立存活：等待旧进程退出 → 拉起安装向导并等待装完 → 自动重启新版本。
 
 rem 1. 等主进程真正退出（解除对安装目录/文件的占用）。ping 做约 1.4s 延时，纯原生命令。
 ping -n 3 127.0.0.1 >nul 2>&1
 
-rem 2. 确保当前进程已退出；下面用 start 拉起的安装器是独立进程，不受影响。
+rem 2. 兜底结束旧进程（若未退出）。start 拉起的安装器与后续重启都是独立进程，不受影响。
 taskkill /PID {pid} /F >nul 2>&1
 ping -n 2 127.0.0.1 >nul 2>&1
 
-rem 3. 启动正常的 GUI 安装向导（非静默）。用 start "" 以独立进程拉起 NSIS 安装界面，
-rem    用户能看到标准安装向导；本批处理窗口已被 CREATE_NO_WINDOW 隐藏，只显示安装界面。
+rem 3. 启动正常的 GUI 安装向导（非静默，用户能看到标准 NSIS 界面），并 /wait 等待关闭，
+rem    确保装完再重启，避免跑到安装完成前就拉起旧版。
 rem    注意：不用 /S、不用 /D=（那是静默安装）。引号内第一对双引号是 start 的标题占位。
-start "" "{exe_path}"
+start "" /wait "{exe_path}"
 
-rem 4. 清理 pending 标记（安装向导完成或用户取消后，都不会再残留误导标记）。
+rem 4. 安装完成、向导关闭 → 自动重启新版本（NSIS 已用新版覆盖 {launch_exe}）。
+if exist "{launch_exe}" (
+  start "" "{launch_exe}"
+)
+
+rem 5. 清理 pending 标记（安装完成后不再残留误导标记）。
 del /q "{install_dir}\update_pending.json" >nul 2>&1
 
 exit /b 0
@@ -476,11 +499,12 @@ exit /b 0
         pid = current_pid,
         install_dir = install_dir,
         exe_path = exe_path,
+        launch_exe = launch_exe,
     )
 }
 
-/// macOS：挂载 dmg 并以 Finder 打开（标准 Mac 安装体验）。不自动杀进程——macOS 允许
-/// 替换正在运行的 .app，新版由用户拖入 Applications 后自行替换。
+/// macOS：全自动安装 + 自动重启。挂载 dmg → 拷贝 .app 到用户 Applications（免 root）
+/// → 结束旧实例 → 打开新版。真实实现"自动下载→自动安装→自动重启"。
 fn macos_install_sh(pending: &UpdatePending) -> String {
     let install_dir = &pending.install_dir;
     let pkg_path = &pending.exe_path;
@@ -491,16 +515,53 @@ fn macos_install_sh(pending: &UpdatePending) -> String {
 sleep 2
 set +e
 
-# 挂载 dmg（-nobrowse 不自动在侧边栏/桌面显示挂载图标，-autoopen 打开挂载卷的 Finder 窗口）
-hdiutil attach -nobrowse -autoopen -quiet "{pkg_path}"
+# 1. 挂载 dmg，并从 plist 输出中提取挂载点
+INFO=$(hdiutil attach -nobrowse -plist -quiet "{pkg_path}" 2>/dev/null)
 RC=$?
 if [ $RC -ne 0 ]; then
   echo "[Update] Failed to mount dmg: {pkg_path}" >&2
+  rm -f "{install_dir}/update_pending.json"
+  exit 1
+fi
+VOL=$(echo "$INFO" | grep -A1 'mount-point' | grep '<string>' | sed 's/.*<string>\(.*\)<\/string>.*/\1/' | head -1)
+if [ -z "$VOL" ]; then
+  echo "[Update] Cannot locate mounted volume" >&2
+  rm -f "{install_dir}/update_pending.json"
+  exit 1
 fi
 
-# 清理 pending 标记（best-effort）
-rm -f "{install_dir}/update_pending.json"
+# 2. 定位卷根下的 .app
+APP=$(find "$VOL" -maxdepth 2 -name "*.app" -print 2>/dev/null | head -1)
+if [ -z "$APP" ]; then
+  echo "[Update] No .app found in volume $VOL" >&2
+  hdiutil detach "$VOL" -quiet 2>/dev/null
+  rm -f "{install_dir}/update_pending.json"
+  exit 1
+fi
+APPNAME=$(basename "$APP")
 
+# 3. 结束旧实例（避免旧版占用资源 / 混淆）
+pkill -f "$APPNAME" 2>/dev/null
+sleep 1
+
+# 4. 安装到用户 Applications（$HOME/Applications，免 root 权限）；先移除旧版再拷贝新版
+DEST="$HOME/Applications/$APPNAME"
+mkdir -p "$HOME/Applications"
+rm -rf "$DEST"
+cp -R "$APP" "$DEST"
+if [ ! -d "$DEST" ]; then
+  echo "[Update] Copy .app failed" >&2
+  hdiutil detach "$VOL" -quiet 2>/dev/null
+  rm -f "{install_dir}/update_pending.json"
+  exit 1
+fi
+
+# 5. 卸载挂载卷
+hdiutil detach "$VOL" -quiet 2>/dev/null
+
+# 6. 自动重启新版
+rm -f "{install_dir}/update_pending.json"
+open "$DEST"
 exit 0
 "#,
         install_dir = install_dir,
@@ -508,8 +569,9 @@ exit 0
     )
 }
 
-/// Linux：AppImage 直接运行新版（结束旧进程后启动）；deb/rpm 交给系统软件中心安装。
-fn linux_install_sh(pending: &UpdatePending) -> String {
+/// Linux：AppImage 结束旧进程后直接运行新版；deb/rpm 交给系统软件中心安装，
+/// 装完后轮询探测安装产物并自动启动新版（补全"自动重启"）。
+fn linux_install_sh(pending: &UpdatePending, exe_name: &str) -> String {
     let install_dir = &pending.install_dir;
     let pkg_path = &pending.exe_path;
     format!(
@@ -519,17 +581,38 @@ fn linux_install_sh(pending: &UpdatePending) -> String {
 sleep 2
 set +e
 
+EXE="{exe_name}"
+
+# 结束旧实例（AppImage 或已安装二进制同名进程）
+pkill -f "$EXE" 2>/dev/null
+sleep 1
+
 case "{pkg_path}" in
   *.AppImage)
-    # 结束旧实例，然后运行新版 AppImage（AppImage 自行解压到 /tmp 运行）
-    pkill -f CnCoder 2>/dev/null
-    sleep 1
+    # AppImage 自行解压到 /tmp 运行
     chmod +x "{pkg_path}"
     "{pkg_path}" &
+    rm -f "{install_dir}/update_pending.json"
+    exit 0
     ;;
   *.deb|*.rpm)
     # 交给系统软件中心/自带安装器，走"正常图形化安装"
     xdg-open "{pkg_path}" 2>/dev/null
+
+    # 软件中心为异步安装，轮询常见安装产物路径（最多等 120s），就绪后自动启动新版
+    tries=0
+    while [ $tries -lt 120 ]; do
+      # Tauri deb/rpm 默认安装到 /usr/bin 下的可执行文件；兼容 ~/.local/bin 与 /opt 目录
+      for cand in /usr/bin/$EXE "$HOME/.local/bin/$EXE" /opt/*/$EXE; do
+        if [ -x "$cand" ]; then
+          "$cand" &
+          rm -f "{install_dir}/update_pending.json"
+          exit 0
+        fi
+      done
+      tries=$((tries+1))
+      sleep 1
+    done
     ;;
   *)
     echo "[Update] Unknown package: {pkg_path}" >&2
@@ -537,11 +620,11 @@ case "{pkg_path}" in
 esac
 
 rm -f "{install_dir}/update_pending.json"
-
 exit 0
 "#,
         install_dir = install_dir,
         pkg_path = pkg_path,
+        exe_name = exe_name,
     )
 }
 
@@ -550,8 +633,15 @@ exit 0
 // =============================================================================
 
 /// 以独立/隐藏窗口进程 spawn 安装引导脚本，主进程 exit 后它接管安装并继续运行。
-///  - Windows：`cmd /c script.cmd` + CREATE_NO_WINDOW（不弹任何 CLI 窗口）；
+///  - Windows：`cmd /c script.cmd` + CREATE_NO_WINDOW（不弹任何 CLI 窗口）。
 ///  - Unix（macOS/Linux）：`sh script.sh`（后台运行，不依赖运行时）。
+///
+/// R34-BUG-FIX：主进程 `std::process::exit(0)` 后，此 cmd 必须存活到底。
+/// 此前仅用 `DETACHED_PROCESS(0x8)`（且注释误写为 CREATE_NO_WINDOW），没有
+/// `CREATE_BREAKAWAY_FROM_JOB`。Windows 8+ 会把子进程挂进父进程的 Job Object，
+/// 父进程退出时 cmd（还在 sleep 等待杀掉旧进程）被一起终止，导致安装向导根本没拉起。
+/// 现组合使用：`CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`
+/// = 0x01000000 | 0x0200 | 0x08000000 = 0x09000200，保证 cmd 脱离父 Job 存活到安装完成。
 #[cfg(windows)]
 fn spawn_install_script(script_path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -560,10 +650,11 @@ fn spawn_install_script(script_path: &Path) -> Result<(), String> {
     let cmd_str = script_path.to_string_lossy().to_string();
     let child = Command::new("cmd")
         .args(["/c", &cmd_str])
-        .creation_flags(0x00000008) // CREATE_NO_WINDOW
+        // CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        .creation_flags(0x09000200)
         .spawn()
         .map_err(|e| format!("Spawn install cmd failed: {}", e))?;
-    // drop 后即为 orphan（detached）进程，主进程退出后它继续跑
+    // drop 后即为 orphan（detached）进程，主进程退出后它通过 Job 脱离继续跑
     drop(child);
     Ok(())
 }
@@ -634,7 +725,8 @@ pub async fn update_download(
     Ok(path.to_string_lossy().to_string())
 }
 
-/// 触发安装流程：写 pending 标记 → 生成 PowerShell 安装脚本 → spawn 执行 → 立即退出
+/// 触发安装流程：写 pending 标记 → 生成当前平台安装引导脚本 → spawn 执行（脱离父 Job）→ 立即退出
+/// 脚本会等待安装向导装完并自动重启新版本。
 ///
 /// 调用前前端应确保没有进行中的 agent 任务（主动 stop）。
 #[tauri::command]

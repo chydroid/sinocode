@@ -4,6 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.294] - 2026-09-15
+
+### 修复：自动安装重启在三平台完整实现
+
+此前"自动下载 → 自动安装 → 自动重启"在三平台均不完整/有缺陷：
+
+- **Windows**：安装引导 cmd 仅用 `DETACHED_PROCESS`，缺少 `CREATE_BREAKAWAY_FROM_JOB`。Windows 8+ 把子进程挂进父进程 Job Object，主进程 `std::process::exit(0)` 后 cmd 刚 spawn 出来（还在 pings 延时）就被一并终止，安装向导根本没拉起；且脚本跑完即退出、从不重启应用。
+  - 修复：spawn 标志改为 `CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`（0x09000200），cmd 脱离父 Job 存活到底；脚本改为 `start "" /wait` 等待 NSIS 安装向导关闭，装完自动启动新版；重启目标从当前进程 exe 名派生（不再硬编码）。
+- **macOS**：原实现仅挂载 dmg + Finder 打开，安装与重启全靠用户手动拖入。
+  - 修复：改为全自动——挂载 dmg 提取挂载点 → 定位 `.app` → 杀旧实例 → 拷贝到 `$HOME/Applications`（免 root）→ 卸载卷 → `open` 自动重启新版，每步带回退与 pending 清理。
+- **Linux deb/rpm**：原实现仅 `xdg-open` 交给系统软件中心，装完不自动重启。
+  - 修复：AppImage 结束旧进程后直接运行新版；deb/rpm 装完后脚本轮询常见安装路径（`/usr/bin`、`~/.local/bin`、`/opt/*`）最多 120s，就绪后自动启动新版；pkill 结束旧实例。
+
 ## [CLI/GUI 1.0.293] - 2026-09-15
 
 ### 修复：上下文压缩过于频繁

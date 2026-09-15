@@ -232,7 +232,7 @@ export async function downloadUpdate(
   return filePath;
 }
 
-/** 触发安装流程：写 pending 标记 + 启动 PowerShell 脚本 + 自杀退出 */
+/** 触发安装流程：写 pending 标记 + 启动安装引导脚本 + 自杀退出（脚本装完自动重启新版本） */
 export async function installUpdate(
   version: string,
   exePath: string,
