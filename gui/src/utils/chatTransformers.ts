@@ -1215,10 +1215,27 @@ export function cleanToolErrorReason(reason: string, toolName: string): string {
         !/^(?:#{1,6}|\*+|_+|-+|\[)[^\s:：]*\s*error\b[^\w\s]*$/i.test(line) &&
         !/^error\s*[:：]*$/i.test(line)
     )
-    .map((line) =>
-      // 去掉 "Error: / ERROR: <详情>" 的前缀噪音，仅保留详情本身
-      line.replace(/^(?:error|failure|错误)\s*[:：]\s*/i, "")
-    )
+    .map((line) => {
+      let cleaned = line.replace(/^(?:error|failure|错误)\s*[:：]\s*/i, "");
+      // 清理 io::Error Display 的调试噪音："(os error N)" 对用户无意义
+      cleaned = cleaned.replace(/\s*\(os error \d+\)\s*/gi, "");
+      // 清理过长的 Windows 完整路径：把 'E:\develop\...\deep\nested\file.php'
+      // 简化为只保留最后两级目录 + 文件名，避免占满显示空间。
+      // 匹配单引号或双引号包裹的 Windows 驱动器路径（如 'E:\develop\foo\bar.php'）
+      cleaned = cleaned.replace(
+        /['"]([A-Za-z]:\\(?:[^'"\\]+\\){2,}[^'"\\]+)['"]/g,
+        (_m, p: string) => {
+          const parts = p.split(/[\\/]/).filter(Boolean);
+          if (parts.length > 4) {
+            // 保留最后 3 段：.../src/Views/teacher
+            const tail = parts.slice(-3).join("/");
+            return `'.../${tail}'`;
+          }
+          return _m;
+        }
+      );
+      return cleaned;
+    })
     .join("\n");
 }
 

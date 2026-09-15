@@ -4,6 +4,37 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.299] - 2026-09-15
+
+### 修复：工具错误消息冗余完整路径 + 清理 os error 噪音 + 前端增强显示
+
+**问题**：工具调用失败后，前端只显示长完整路径（如 `E:\develop\csip-php\src\Views\teacher`），
+真正的失败原因（"文件不存在" / "权限不足"）被挤到了 `io::Error Display` 里（如
+`"系统找不到指定的文件。 (os error 2)"`）。
+
+**根因**：executor.rs 中 27 处文件 IO 错误直接把 `std::io::Error Display` 拼进 ToolError，
+再加上完整路径占位，导致错误消息格式如：
+`"无法访问路径 'E:\develop\csip-php\src\Views\teacher': 系统找不到指定的文件。 (os error 2)"`
+
+**后端修复**（crates/cncoder-tools/src/executor.rs）：
+1. 新增 `io_error_reason(&std::io::Error) -> &'static str` 辅助函数：
+   - 按 `io::ErrorKind` 分类返回固定中文短句（NotFound→"文件或目录不存在"、
+     PermissionDenied→"权限不足"、AlreadyExists→"目标已存在" 等）
+   - 兜底分支覆盖 Windows 中文本地化 io 错误文本（"系统找不到指定的文件"）
+   - 完全丢弃 `(os error N)` 调试噪音
+2. 27 处错误消息简化：去掉路径占位，只保留动作 + 精简原因
+   - 原：`format!("无法访问路径 '{}': {}", full_path.display(), e)`
+   - 新：`format!("无法访问路径: {}", io_error_reason(&e))`
+
+**前端修复**（gui/src/utils/chatTransformers.ts cleanToolErrorReason）：
+- 新增 `(os error N)` 正则清理
+- 新增长 Windows 完整路径截断：超过 3 级目录的路径简化为 `'.../src/Views/teacher'`
+
+**效果**：
+- 错误消息从 120+ 字符压缩到 20-30 字符
+- 真正的失败原因（"文件或目录不存在"）直接出现在工具卡片上
+- 模型在压缩后收到的错误反馈也更简洁，减少无效 token 消耗
+
 ## [CLI/GUI 1.0.298] - 2026-09-15
 
 ### 紧急修复：compact_pipeline 硬编码阈值绕过用户设置，导致新会话 6 次迭代就触发压缩

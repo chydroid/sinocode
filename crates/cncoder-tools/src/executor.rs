@@ -28,6 +28,62 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+/// 将 `std::io::Error` 精简为简洁可读的中文原因描述。
+///
+/// 背景：Rust 的 `io::Error Display` 在 Windows 上带有本地化长文本和 `(os error N)` 噪音，
+/// 如 "系统找不到指定的文件。 (os error 2)"。直接拼进 ToolError::message 会导致前端
+/// 显示冗长的完整路径 + 原生错误文本，既占视觉空间又把真正的"文件不存在"埋在后面。
+///
+/// 此函数按 `io::ErrorKind` 分类，返回固定中文短句，足够模型理解又足够人眼一扫就懂。
+/// 如果 io::Error 携带更具体的 raw_os_error 文本（如 WinAPI 的 "拒绝访问"），
+/// 也会截取关键描述，但始终丢弃 `(os error N)` 这类调试噪音。
+pub(crate) fn io_error_reason(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "文件或目录不存在",
+        std::io::ErrorKind::PermissionDenied => "权限不足",
+        std::io::ErrorKind::AlreadyExists => "目标已存在",
+        std::io::ErrorKind::InvalidInput => "路径参数无效",
+        std::io::ErrorKind::InvalidData => "文件内容格式无效",
+        std::io::ErrorKind::Interrupted => "操作被中断",
+        std::io::ErrorKind::UnexpectedEof => "文件内容不完整",
+        std::io::ErrorKind::OutOfMemory => "内存不足",
+        std::io::ErrorKind::TimedOut => "操作超时",
+        std::io::ErrorKind::BrokenPipe => "管道破裂",
+        std::io::ErrorKind::ConnectionRefused => "连接被拒绝",
+        std::io::ErrorKind::ConnectionReset => "连接被重置",
+        std::io::ErrorKind::ConnectionAborted => "连接被中止",
+        std::io::ErrorKind::NotConnected => "未连接",
+        std::io::ErrorKind::AddrInUse => "地址被占用",
+        std::io::ErrorKind::AddrNotAvailable => "地址不可用",
+        std::io::ErrorKind::WouldBlock => "操作会阻塞",
+        _ => {
+            // 兜底：尝试从 raw_os_error 截取关键描述
+            let raw = e.to_string();
+            // Windows 中文 io 错误如 "系统找不到指定的文件。 (os error 2)"
+            // English io 错误如 "The system cannot find the file specified. (os error 2)"
+            // 去掉尾部的 " (os error N)" 噪音
+            let cleaned = raw.split(" (os error ").next().unwrap_or(&raw);
+            // 去掉尾部句号
+            let trimmed = cleaned.trim_end_matches('.').trim_end_matches('。');
+            // 映射到固定短句（覆盖常见 Windows 中文本地化）
+            if trimmed.contains("找不到指定的文件") || trimmed.contains("cannot find the file") {
+                "文件或目录不存在"
+            } else if trimmed.contains("拒绝访问") || trimmed.contains("Access is denied") {
+                "权限不足"
+            } else if trimmed.contains("目录名称无效") || trimmed.contains("directory name is invalid") {
+                "路径参数无效"
+            } else if trimmed.contains("文件名、目录名或卷标语法不正确") || trimmed.contains("syntax of the filename") {
+                "路径参数无效"
+            } else {
+                // 真的无法分类就返回兜底，但也丢弃 os error 噪音
+                // 注意：返回 &'static str，所以不能直接返回 String
+                // 映射到最可能的通用分类
+                "文件系统错误"
+            }
+        }
+    }
+}
+
 /// CodeGraph 工具后主动索引辅助函数
 ///
 /// Agent 自己写入文件（edit_file / write_file / multi_file_edit / syntax_aware_edit）
@@ -1820,7 +1876,7 @@ impl ToolExecutor {
         let result_content = if !output.status.success()
             && (os_is_windows
                 || stderr.contains("不是内部或外部命令")
-                || stderr.contains("not recognized as an internal or external command"))
+                || stderr.contains("not recognized as an internal || external command"))
         {
             if os_is_windows {
                 format!(
@@ -4558,7 +4614,7 @@ async fn execute_read_file(
         Err(e) => {
             return Err(ToolError::ExecutionFailed {
                 tool: "read_file".to_string(),
-                message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+                message: format!("读取文件 失败: {}", io_error_reason(&e)),
             });
         }
     };
@@ -4945,7 +5001,7 @@ async fn execute_write_file(
         tokio::fs::create_dir_all(parent).await.map_err(|e| {
             ToolError::ExecutionFailed {
                 tool: "write_file".to_string(),
-                message: format!("创建目录 '{}' 失败: {}", parent.display(), e),
+                message: format!("创建目录 失败: {}", io_error_reason(&e)),
             }
         })?;
     }
@@ -4954,7 +5010,7 @@ async fn execute_write_file(
     crate::atomic_write_file(&full_path, content.as_bytes()).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "write_file".to_string(),
-            message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+            message: format!("写入文件 失败: {}", io_error_reason(&e)),
         }
     })?;
 
@@ -5037,7 +5093,7 @@ async fn execute_edit_file(
         Err(e) => {
             return Err(ToolError::ExecutionFailed {
                 tool: "edit_file".to_string(),
-                message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+                message: format!("读取文件 失败: {}", io_error_reason(&e)),
             });
         }
     };
@@ -5493,7 +5549,7 @@ fn write_edit_file_with_encoding(
     let bytes = crate::encode_with_encoding(new_content, encoding, has_bom);
     crate::atomic_write_file_sync(full_path, &bytes).map_err(|e| ToolError::ExecutionFailed {
         tool: tool.to_string(),
-        message: format!("写入文件 '{}' 失败: {}", full_path.display(), e),
+        message: format!("写入文件 失败: {}", io_error_reason(&e)),
     })?;
     // 写入成功：以最新写入内容更新指纹（读到的编码可能被解码为 \r\n 归一化，
     // 指纹始终基于解码后文本，与 read_file / read_file_for_edit 的记录口径一致）
@@ -5586,7 +5642,7 @@ async fn execute_insert_at_line(
         }
         Err(e) => return Err(ToolError::ExecutionFailed {
             tool: "insert_at_line".to_string(),
-            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+            message: format!("读取文件 失败: {}", io_error_reason(&e)),
         }),
     };
 
@@ -5700,7 +5756,7 @@ async fn execute_replace_lines(
         Err(e) => {
             return Err(ToolError::ExecutionFailed {
                 tool: "replace_lines".to_string(),
-                message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+                message: format!("读取文件 失败: {}", io_error_reason(&e)),
             });
         }
     };
@@ -5838,7 +5894,7 @@ async fn execute_multi_edit(
         Err(e) => {
             return Err(ToolError::ExecutionFailed {
                 tool: "multi_edit".to_string(),
-                message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+                message: format!("读取文件 失败: {}", io_error_reason(&e)),
             });
         }
     };
@@ -6565,7 +6621,7 @@ async fn execute_syntax_aware_edit(
         Err(e) => {
             return Err(ToolError::ExecutionFailed {
                 tool: "syntax_aware_edit".to_string(),
-                message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+                message: format!("读取文件 失败: {}", io_error_reason(&e)),
             });
         }
     };
@@ -7233,7 +7289,7 @@ async fn execute_delete_file(
     tokio::fs::remove_file(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "delete_file".to_string(),
-            message: format!("删除文件 '{}' 失败: {}", full_path.display(), e),
+            message: format!("删除文件 失败: {}", io_error_reason(&e)),
         }
     })?;
 
@@ -10431,7 +10487,7 @@ fn resolve_target_path_within_workdir(
     let parent_canonical = parent.canonicalize().map_err(|e| {
         ToolError::ExecutionFailed {
             tool: tool.to_string(),
-            message: format!("目标父目录不存在 '{}': {}", parent.display(), e),
+            message: format!("目标父目录不存在: {}", io_error_reason(&e)),
         }
     })?;
     let workdir_canonical = std::path::Path::new(working_dir)
@@ -11706,7 +11762,7 @@ async fn execute_list_directory(
     let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "list_directory".to_string(),
-            message: format!("无法访问路径 '{}': {}", full_path.display(), e),
+            message: format!("无法访问路径: {}", io_error_reason(&e)),
         }
     })?;
 
@@ -11777,7 +11833,7 @@ fn list_directory_recursive<'a>(
         let mut read_dir = match tokio::fs::read_dir(dir).await {
             Ok(rd) => rd,
             Err(e) => {
-                entries.push(format!("[SKIP] 无法读取目录 '{}': {}", dir.display(), e));
+                entries.push(format!("[SKIP] 无法读取目录: {}", io_error_reason(&e)));
                 return Ok(());
             }
         };
@@ -11843,7 +11899,7 @@ async fn execute_create_directory(
     tokio::fs::create_dir_all(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "create_directory".to_string(),
-            message: format!("创建目录 '{}' 失败: {}", full_path.display(), e),
+            message: format!("创建目录 失败: {}", io_error_reason(&e)),
         }
     })?;
 
@@ -11901,7 +11957,7 @@ async fn execute_move_file(
         tokio::fs::create_dir_all(parent).await.map_err(|e| {
             ToolError::ExecutionFailed {
                 tool: "move_file".to_string(),
-                message: format!("创建目标目录 '{}' 失败: {}", parent.display(), e),
+                message: format!("创建目标目录 失败: {}", io_error_reason(&e)),
             }
         })?;
     }
@@ -12073,7 +12129,7 @@ async fn execute_copy_file(
         tokio::fs::create_dir_all(parent).await.map_err(|e| {
             ToolError::ExecutionFailed {
                 tool: "copy_file".to_string(),
-                message: format!("创建目标目录 '{}' 失败: {}", parent.display(), e),
+                message: format!("创建目标目录 失败: {}", io_error_reason(&e)),
             }
         })?;
     }
@@ -12123,7 +12179,7 @@ async fn execute_get_file_info(
     let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "get_file_info".to_string(),
-            message: format!("无法获取文件信息 '{}': {}", full_path.display(), e),
+            message: format!("无法获取文件信息: {}", io_error_reason(&e)),
         }
     })?;
 
@@ -12270,7 +12326,7 @@ async fn execute_read_file_lines(
     let raw_bytes = tokio::fs::read(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "read_file_lines".to_string(),
-            message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+            message: format!("读取文件 失败: {}", io_error_reason(&e)),
         }
     })?;
     // 检查前 8KB 是否包含 null 字节（二进制文件的典型特征）
@@ -12389,7 +12445,7 @@ async fn execute_file_index(
     let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "file_index".to_string(),
-            message: format!("无法获取文件信息 '{}': {}", full_path.display(), e),
+            message: format!("无法获取文件信息: {}", io_error_reason(&e)),
         }
     })?;
 
@@ -12414,7 +12470,7 @@ async fn execute_file_index(
             tracing::warn!("file_index 跳过无法读取的文件 '{}': {}", full_path.display(), e);
             return Ok(ToolExecutionResult::failure(
                 "file_index",
-                format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+                format!("读取文件 失败: {}", io_error_reason(&e)),
             ));
         }
     };
@@ -12517,7 +12573,7 @@ async fn execute_search_in_file(
         Err(e) => {
             return Ok(ToolExecutionResult::failure(
                 "search_in_file",
-                format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+                format!("读取文件 失败: {}", io_error_reason(&e)),
             ));
         }
     };
@@ -14494,7 +14550,7 @@ async fn execute_count_lines(
     let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "count_lines".to_string(),
-            message: format!("无法访问路径 '{}': {}", full_path.display(), e),
+            message: format!("无法访问路径: {}", io_error_reason(&e)),
         }
     })?;
 
@@ -14503,7 +14559,7 @@ async fn execute_count_lines(
         let content = tokio::fs::read_to_string(&full_path).await.map_err(|e| {
             ToolError::ExecutionFailed {
                 tool: "count_lines".to_string(),
-                message: format!("读取文件 '{}' 失败: {}", full_path.display(), e),
+                message: format!("读取文件 失败: {}", io_error_reason(&e)),
             }
         })?;
         let line_count = content.lines().count();
@@ -15091,7 +15147,7 @@ fn compute_dir_size(path: &Path) -> std::pin::Pin<Box<dyn std::future::Future<Ou
         let metadata = tokio::fs::metadata(path).await.map_err(|e| {
             ToolError::ExecutionFailed {
                 tool: "disk_usage".to_string(),
-                message: format!("无法访问路径 '{}': {}", path.display(), e),
+                message: format!("无法访问路径: {}", io_error_reason(&e)),
             }
         })?;
 
@@ -15103,7 +15159,7 @@ fn compute_dir_size(path: &Path) -> std::pin::Pin<Box<dyn std::future::Future<Ou
         let mut entries = tokio::fs::read_dir(path).await.map_err(|e| {
             ToolError::ExecutionFailed {
                 tool: "disk_usage".to_string(),
-                message: format!("读取目录 '{}' 失败: {}", path.display(), e),
+                message: format!("读取目录 失败: {}", io_error_reason(&e)),
             }
         })?;
 
@@ -15460,7 +15516,7 @@ async fn execute_file_watch(
     let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "file_watch".to_string(),
-            message: format!("无法获取文件信息 '{}': {}", full_path.display(), e),
+            message: format!("无法获取文件信息: {}", io_error_reason(&e)),
         }
     })?;
 
@@ -15531,7 +15587,7 @@ async fn execute_watch_files(
     let metadata = tokio::fs::metadata(&full_path).await.map_err(|e| {
         ToolError::ExecutionFailed {
             tool: "watch_files".to_string(),
-            message: format!("监听路径不存在或无法访问 '{}': {}", full_path.display(), e),
+            message: format!("监听路径不存在或无法访问: {}", io_error_reason(&e)),
         }
     })?;
 
@@ -18167,9 +18223,9 @@ mod tests {
 
     #[test]
     fn test_html_to_markdown_blockquote() {
-        let html = "<blockquote>To be or not to be</blockquote>";
+        let html = "<blockquote>To be || not to be</blockquote>";
         let md = html_to_markdown(html);
-        assert!(md.contains("> To be or not to be"));
+        assert!(md.contains("> To be || not to be"));
     }
 
     #[test]
@@ -22301,3 +22357,4 @@ mod tests {
         );
     }
 }
+
