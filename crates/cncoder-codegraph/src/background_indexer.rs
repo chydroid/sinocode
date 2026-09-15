@@ -18,6 +18,7 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 use crate::extractor::ExtractionEngine;
 use crate::db::DatabaseConnection;
 use crate::db::queries::QueryBuilder;
+use crate::facade::CODEGRAPH_WRITE_LOCK;
 use crate::types::FileEntry;
 
 /// 后台索引进度信息
@@ -424,6 +425,12 @@ impl BackgroundIndexer {
         let edges = result.edges.len() as u64;
 
         // R10-BUG-001: 将提取的节点和边持久化到数据库
+        // R2-FIX(主表损坏根因)：后台索引器原先持独立长连接、不经 CODEGRAPH_WRITE_LOCK，
+        // 与自动同步线程/agent 工具的写者并发打同一个 codegraph.db → 「database disk
+        // image is malformed」主表损坏频发。这里与 facade 各写入口共用同一把进程级写锁，
+        // 保证进程内同一时刻只有一个写者；同时“删旧节点→插新节点/边→写文件记录”三段
+        // 聚合在同一个锁域内，等价于对该文件的主表做一次性原子重建。
+        let _write_guard = CODEGRAPH_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !result.nodes.is_empty() || !result.edges.is_empty() {
             let q = QueryBuilder::new(self.db.connection());
             // 先删除该文件的旧数据（支持增量更新）

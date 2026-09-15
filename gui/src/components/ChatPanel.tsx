@@ -292,6 +292,10 @@ interface MessageItemProps {
   index: number;
   isStreaming: boolean;
   streamingLikelySummary?: boolean;
+  /// 是否为其所在轮(到下一个 user 或列表末尾)的**终局**助手消息（其后无任何工具调用/助手消息）。
+  /// 用于拦截模型在任务早期拿 `<summary-start>` 包装"计划/进展"导致误判"任务完成"。
+  /// 缺省(undefined)时按旧行为放行，仅 ChatPanel 主渲染路径传入显式布尔。
+  isFinalAssistantMessage?: boolean;
   isExpanded: boolean;
   onToggleExpand: (id: string) => void;
   onApproval: (approved: boolean, approveAll?: boolean) => void;
@@ -342,13 +346,20 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
   content,
   isStreaming,
   streamingLikelySummary,
+  isFinalAssistantMessage,
 }: {
   content: string;
   isStreaming: boolean;
   streamingLikelySummary?: boolean;
+  isFinalAssistantMessage?: boolean;
 }) {
   const { t } = useI18n();
-  const isSummary = isTaskSummaryContent(content);
+  // R-FIX(任务一启动即误判完成)：模型常拿 `<summary-start>` 包装任务**早期**的计划/进展
+  // （如"## 全面代码审查计划"），旧逻辑只看内容是否含该标签就渲染"任务完成"卡片。
+  // 现在仅当其所在轮**再无后续工具调用/助手消息**（即真正的终局总结）时才被判为任务完成；
+  // `streamingLikelySummary`（出现在工具调用之后 / done 补标）仍作为流式阶段的判定依据。
+  const hasSummaryTag = isTaskSummaryContent(content);
+  const isSummary = isFinalAssistantMessage !== false && hasSummaryTag;
   const isInterrupt = isSummary && isInterruptSummaryContent(content);
   const summaryParts = isSummary ? splitSummaryContent(content) : null;
   const lines = content.split("\n");
@@ -1215,7 +1226,7 @@ const AskUserCard = memo(function AskUserCard({
 });
 
 const MessageItem = memo(
-  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isFinalAssistantMessage, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false }: MessageItemProps) => {
     const { t } = useI18n();
     // 复制指向本条消息的 `#msg-<id>` 链接（供跨消息引用与定位跳转）
     const handleCopyLink = () => {
@@ -1321,6 +1332,7 @@ const MessageItem = memo(
                 content={item.content}
                 isStreaming={!!isStreaming}
                 streamingLikelySummary={streamingLikelySummary}
+                isFinalAssistantMessage={isFinalAssistantMessage}
               />
             </div>
             <div className="flex items-center gap-2 mt-0.5">
@@ -4421,6 +4433,20 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               const typedItem = item as ChatDisplayItem;
               const callId = typedItem.type === "tool_call" ? (typedItem.call_id || String(index)) : "";
               const decision = callId ? toolCallDecisions.get(callId) : undefined;
+              // 终结判定：助手消息后到下一个 user(或列表末尾)之间若再无任何工具调用/助手消息，
+              // 才是真正的"任务完成总结"。拦截模型早早期拿 <summary-start> 包装计划导致的误判。
+              let isFinalAssistantMessage: boolean | undefined;
+              if (typedItem.type === "assistant") {
+                isFinalAssistantMessage = true;
+                for (let j = index + 1; j < renderItems.length; j++) {
+                  const nxt = renderItems[j].type;
+                  if (nxt === "user") break;
+                  if (nxt === "tool_call" || nxt === "assistant") {
+                    isFinalAssistantMessage = false;
+                    break;
+                  }
+                }
+              }
               return (
                 <div className="px-3 py-1.5">
                   <MessageItem
@@ -4432,6 +4458,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                         ? activeSession.streamingAssistant?.likelySummary
                         : undefined
                     }
+                    isFinalAssistantMessage={isFinalAssistantMessage}
                     isExpanded={expandedTools.has(
                       typedItem.type === "tool_call" ? callId : ""
                     )}

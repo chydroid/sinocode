@@ -258,7 +258,13 @@ pub fn spawn_auto_sync_watcher(
 /// 但长事务（万文件全量索引）会令另一个写连接在 busy_timeout 后报
 /// "database is locked"（实测表现为 codegraph_search 等工具偶发失败、
 /// LLM 误判"索引损坏"）。此全局锁保证同一时刻只有一个写者。
-static CODEGRAPH_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+///
+/// R2-FIX(主表损坏根因)：此前该锁只有 facade 的 index_all/sync/index_files 三个入口持有，
+/// 而 GUI 后台全量索引器 `BackgroundIndexer` 持有一条**独立的长连接**（`self.db`），
+/// 不经过此锁，与自动同步线程/agent 工具形成**两个并发写者**打到同一个 codegraph.db，
+/// 于是「database disk image is malformed」主表损坏频发。现由 `pub(crate)` 暴露，
+/// 后台索引器同样在此锁内执行写入 → 进程内同一时刻仅存在一个写者，杜绝并发写损坏。
+pub(crate) static CODEGRAPH_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl CodeGraph {
     /// 初始化新的 CodeGraph 项目
@@ -325,13 +331,23 @@ impl CodeGraph {
     /// `integrity-check` 命令逐页校验整个倒排索引与内容表一致性，
     /// **任何一处损坏都会让该命令报错**，从而可靠触发一次性的删除重建自愈。
     pub fn is_healthy(&self) -> bool {
-        match self.db.connection().execute(
+        let conn = self.db.connection();
+
+        // 1) 整库结构检查：`PRAGMA quick_check` 逐页遍历所有表（nodes/edges/files）的页链，
+        //    能捕获表现为 `database disk image is malformed` 的主表页损坏。
+        //    此前仅做 FTS5 局部检查，主表页损坏时被误判健康 → open_self_healing 返回坏库，
+        //    导致 codegraph_* 工具在下一次查询即失败且反复出现。任何错误或非 "ok" 结果都视为不健康。
+        match conn.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0)) {
+            Ok(result) if result.trim() == "ok" => {}
+            _ => return false,
+        }
+
+        // 2) FTS5 倒排索引局部检查（前一轮修复，针对只损坏 FTS 局部分段的情况）
+        conn.execute(
             "INSERT INTO nodes_fts(nodes_fts) VALUES('integrity-check')",
             [],
-        ) {
-            Ok(_) => true,
-            Err(_) => false,
-        }
+        )
+        .is_ok()
     }
 
     /// 打开项目；若已存在但数据库损坏（如 FTS 索引损坏），自动删除并重建索引。
@@ -363,10 +379,15 @@ impl CodeGraph {
             "CodeGraph 数据库损坏（FTS/查询不可用），自动删除重建: {}",
             db_path.display()
         );
-        let _ = std::fs::remove_file(&db_path);
-        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
-        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
-        let _ = std::fs::create_dir_all(&codegraph_dir);
+        // R2-FIX：删除必须在写锁内进行——否则后台索引器/自动同步若正在写，删掉一个
+        // 被占用的 db/WAL 会把活连接的文件撕毁，反而制造更大损坏。
+        {
+            let _guard = CODEGRAPH_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = std::fs::remove_file(&db_path);
+            let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+            let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+            let _ = std::fs::create_dir_all(&codegraph_dir);
+        }
         let cg = Self::init(&root)?;
         let _ = cg.index_all::<fn(&IndexProgress)>(None);
         Ok(cg)
@@ -971,6 +992,55 @@ mod tests {
     /// 用独立连接打开项目根并探测健康度
     fn is_healthy_fresh(root: &std::path::Path) -> bool {
         CodeGraph::open(root).map(|cg| cg.is_healthy()).unwrap_or(false)
+    }
+
+    #[test]
+    fn test_is_healthy_catches_main_table_corruption_keeps_header() {
+        // 回归：codegraph_explore 反复 `database disk image is malformed`（2026-09-15 会话
+        // 仅 9ms 即败）的根因——旧 is_healthy() 只做 FTS5 integrity-check，主表(nodes)页损坏
+        // 被误判健康 → open_self_healing 返回坏库 → 下一个真实查询立刻抛 malformed。
+        // 修复后 quick_check 整库扫描应能捕获主表页损坏。
+        let (tmp, cg) = setup_project();
+        std::fs::write(
+            tmp.path().join("app.rs"),
+            "pub struct User {}\npub fn find_user() {}",
+        )
+        .unwrap();
+        cg.index_all(None::<fn(&IndexProgress)>).unwrap();
+        drop(cg);
+
+        // 关闭后，定位 nodes 表根页并清零（保留 db 文件头与其余页）→ 可打开但主表数据损坏
+        let db_path = get_database_path(tmp.path());
+        let mut bytes = std::fs::read(&db_path).unwrap();
+        let page_size = u16::from_be_bytes([bytes[16], bytes[17]]) as usize;
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let rootpage: i64 = conn
+                .query_row(
+                    "SELECT rootpage FROM sqlite_master WHERE type='table' AND name='nodes'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let offset = 100 + (rootpage as usize - 1) * page_size;
+            for b in bytes.iter_mut().skip(offset).take(page_size) {
+                *b = 0;
+            }
+        }
+        std::fs::write(&db_path, &bytes).unwrap();
+
+        // 主表页损坏 → is_healthy 判为不健康（即便文件头完好、可正常 open）
+        assert!(
+            !is_healthy_fresh(tmp.path()),
+            "主表(nodes)页损坏应被判为不健康，从而触发重建"
+        );
+
+        // open_self_healing 应删除重建并可用
+        let healed = CodeGraph::open_self_healing(tmp.path()).unwrap();
+        let results = healed
+            .search("find_user", &SearchOptions::default())
+            .unwrap();
+        assert!(results.iter().any(|r| r.node.name == "find_user"));
     }
 
     #[test]

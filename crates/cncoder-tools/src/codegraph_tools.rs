@@ -454,6 +454,34 @@ fn is_sqlite_corrupt_err(err: &dyn std::fmt::Display) -> bool {
         || msg.contains("corrupt")
 }
 
+/// 打开 CodeGraph 后执行一次查询；若查询命中 SQLite 损坏（database disk image is malformed /
+/// corrupt），丢弃当前句柄并自愈重开后重试一次。
+///
+/// 根因：损坏常是**运行期**才暴露的——`open_self_healing` 打开时的健康度探测（
+/// `PRAGMA quick_check` + FTS `integrity-check`）可能恰好未命中损坏页，真正执行查询
+/// （FTS MATCH / 主表遍历）时才抛 `database disk image is malformed`。此前仅
+/// `codegraph_search` 在查询处做了自愈重试，`codegraph_explore`/`codegraph_callers` 等
+/// 其余查询工具都是裸调，命中损坏便直接失败返回给模型（模型只能手动 `codegraph_init --force`
+/// 重建）。本函数把「开库 + 查询 + 自愈重试」收敛到一处，供各查询工具统一复用，
+/// 根治"打开时探测未命中、查询时才损坏导致工具偶发失败"的问题。
+fn run_codegraph_query<T>(
+    working_dir: &str,
+    query: impl Fn(&CodeGraph) -> Result<T, String>,
+) -> Result<T, String> {
+    let cg = open_codegraph(working_dir)?;
+    match query(&cg) {
+        Ok(v) => Ok(v),
+        Err(e) if is_sqlite_corrupt_err(&e) => {
+            // 自愈重试：此刻损坏已能被 is_healthy（open_self_healing）检测到 → 自动删库重建后重试一次。
+            // 重建是全量索引，耗时随项目规模递增，但只在该工具调用内发生，可接受。
+            drop(cg);
+            let cg = open_codegraph(working_dir)?;
+            query(&cg)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// 从工作目录打开 CodeGraph，未初始化时返回友好错误
 ///
 /// R38-FIX(打开重试)：会话启动后台全量索引或自动增量同步进行中时，
@@ -885,10 +913,10 @@ pub async fn execute_codegraph_callers(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
-        let callers = cg
-            .get_callers(&node_id, max_depth)
-            .map_err(|e| format!("查询调用者失败: {}", e))?;
+        let callers = run_codegraph_query(&working_dir, |cg| {
+            cg.get_callers(&node_id, max_depth)
+                .map_err(|e| format!("查询调用者失败: {}", e))
+        })?;
 
         let output = format_node_edge_pairs(&callers, "调用者");
         Ok(output)
@@ -926,10 +954,10 @@ pub async fn execute_codegraph_callees(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
-        let callees = cg
-            .get_callees(&node_id, max_depth)
-            .map_err(|e| format!("查询被调用者失败: {}", e))?;
+        let callees = run_codegraph_query(&working_dir, |cg| {
+            cg.get_callees(&node_id, max_depth)
+                .map_err(|e| format!("查询被调用者失败: {}", e))
+        })?;
 
         let output = format_node_edge_pairs(&callees, "被调用者");
         Ok(output)
@@ -1107,8 +1135,6 @@ pub async fn execute_codegraph_explore(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
-
         let options = BuildContextOptions {
             max_nodes,
             max_code_blocks: 10,
@@ -1120,9 +1146,12 @@ pub async fn execute_codegraph_explore(
             min_score: 0.1,
         };
 
-        let markdown = cg
-            .build_context_formatted(&query, &options)
-            .map_err(|e| format!("探索失败: {}", e))?;
+        // 统一走自愈重试：查询命中 SQLite 损坏时自动删库重建重试，而非直接失败（根治
+        // codegraph_explore 反复 `database disk image is malformed` 的根因）。
+        let markdown = run_codegraph_query(&working_dir, |cg| {
+            cg.build_context_formatted(&query, &options)
+                .map_err(|e| format!("探索失败: {}", e))
+        })?;
 
         Ok(markdown)
     })
@@ -1291,10 +1320,10 @@ pub async fn execute_codegraph_references(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
-        let usages = cg
-            .find_usages(&node_id)
-            .map_err(|e| format!("查找引用失败: {}", e))?;
+        let usages = run_codegraph_query(&working_dir, |cg| {
+            cg.find_usages(&node_id)
+                .map_err(|e| format!("查找引用失败: {}", e))
+        })?;
         Ok(format_node_edge_pairs(&usages, "引用位置"))
     })
     .await
@@ -1329,10 +1358,10 @@ pub async fn execute_codegraph_hierarchy(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
-        let sg = cg
-            .get_type_hierarchy(&node_id)
-            .map_err(|e| format!("获取类型层次结构失败: {}", e))?;
+        let sg = run_codegraph_query(&working_dir, |cg| {
+            cg.get_type_hierarchy(&node_id)
+                .map_err(|e| format!("获取类型层次结构失败: {}", e))
+        })?;
         Ok(format_subgraph(&sg, "类型层次结构"))
     })
     .await
@@ -1657,10 +1686,10 @@ pub async fn execute_codegraph_find_path(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
-        let path = cg
-            .find_path(&from_id, &to_id, &edge_kinds)
-            .map_err(|e| format!("路径查找失败: {}", e))?;
+        let path = run_codegraph_query(&working_dir, |cg| {
+            cg.find_path(&from_id, &to_id, &edge_kinds)
+                .map_err(|e| format!("路径查找失败: {}", e))
+        })?;
 
         let mut lines = Vec::new();
         lines.push("**最短路径查找结果:**".to_string());
@@ -1743,8 +1772,9 @@ pub async fn execute_test_affected(
 
     // 第一阶段：spawn_blocking 中查询 CodeGraph，收集受影响的测试函数名
     let affected_tests_result = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
-        let cg = open_codegraph(&working_dir_for_cg)?;
-
+        // 反例：test_affected 内部多次 get_callers，同样会命中运行期 SQLite 损坏，
+        // 统一走自愈重试（开库+查询+损坏自愈重开重试一致封装）。
+        run_codegraph_query(&working_dir_for_cg, |cg| {
         // 规范化 file_path：相对路径直接使用，绝对路径转为相对项目根的路径
         // R12-F4: strip_prefix 失败时返回错误，而非保留绝对路径（防止信息泄露与不一致）
         let normalized_path = {
@@ -1800,6 +1830,7 @@ pub async fn execute_test_affected(
         }
 
         Ok(test_names.into_iter().collect())
+        })
     })
     .await
     .map_err(|e| ToolError::ExecutionFailed {
@@ -2017,8 +2048,8 @@ pub async fn execute_rename_symbol(
 
     // 第一阶段：spawn_blocking 中查询 CodeGraph，收集所有需要修改的位置
     let locations_result = tokio::task::spawn_blocking(move || -> Result<RenamePlan, String> {
-        let cg = open_codegraph(&working_dir)?;
-
+        // 统一走自愈重试：get_node / find_usages 都可能命中运行期 SQLite 损坏。
+        run_codegraph_query(&working_dir, |cg| {
         // 获取目标节点
         let target_node = cg
             .get_node(&node_id_for_cg)
@@ -2051,9 +2082,10 @@ pub async fn execute_rename_symbol(
 
         Ok(RenamePlan {
             old_name,
-            new_name: new_name_for_cg,
+            new_name: new_name_for_cg.clone(),
             locations,
             target_node,
+        })
         })
     })
     .await

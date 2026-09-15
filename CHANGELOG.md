@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.289] - 2026-09-15
+
+### 修复：CodeGraph 主表损坏根因 + 前端"任务一启动即误判完成"
+
+针对 09:09 之后会话暴露的两处根因问题做彻底修复：
+
+- **修复：CodeGraph 主表频繁损坏（`database disk image is malformed`）根因**。[background_indexer.rs](crates/cncoder-codegraph/src/background_indexer.rs) 持独立长连接写库、绕过 [facade.rs](crates/cncoder-codegraph/src/facade.rs) 的进程级 `CODEGRAPH_WRITE_LOCK`，与自动同步线程/agent 工具形成**两个并发写者**打到同一个 `codegraph.db`，导致主表被并发写坏、查询时才暴露。现 `CODEGRAPH_WRITE_LOCK` 暴露为 `pub(crate)`，后台索引器写库（删旧→插节点/边→写文件记录）纳入同一把锁 → 进程内同一时刻只有一个写者；`open_self_healing` 自愈的删库+重建也持锁，避免删掉正被写入的活连接文件。
+- **修复：所有 codegraph 查询工具缺失"运行期损坏自愈重试"**。[codegraph_tools.rs](crates/cncoder-tools/src/codegraph_tools.rs) 新增统一入口 `run_codegraph_query`（开库→查询→命中 SQLite 损坏则自愈重建→重试一次），应用到 `explore / callers / callees / references / hierarchy / path / test_affected / rename_symbol` 等此前裸调的查询工具——此前仅 `search` 有重试，`codegraph_explore` 命中损坏便直接失败返回、模型被迫手动 `codegraph_init --force` 重建。
+- **增强：`is_healthy()` 增加 `PRAGMA quick_check`**，[facade.rs](crates/cncoder-codegraph/src/facade.rs) 现可探测主表（nodes/edges）页损坏，不再只查 FTS5；新增回归测试 `test_is_healthy_catches_main_table_corruption_keeps_header`。全量 151 个 codegraph 测试通过。
+- **修复：任务一启动即误判"任务完成"**。[ChatPanel.tsx](gui/src/components/ChatPanel.tsx) 新增 `isFinalAssistantMessage` 终局判定——只有当某助手消息是其所在轮**最终消息**（其后再无工具调用/助手消息）时才把 `<summary-start>` 渲染为"任务完成"。此前模型在任务**早期**用 `<summary-start>` 包装"计划/进展"（如"## 全面代码审查计划"）也会被误判为完成。
+
 ## [CLI/GUI 1.0.288] - 2026-09-14
 
 ### 修复：PHP 项目 lint 报"无法识别项目类型" + apply_patch 缺 `type` 容错推断
