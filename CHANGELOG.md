@@ -4,6 +4,30 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.303] - 2026-09-15
+
+### 修复：search_session_history 触发 panic assertion failed: self.is_char_boundary(new_len)
+
+**触发条件**：消息内容包含 lowercasing 后 byte 长度变化的 Unicode 字符
+（如土耳其语 `İ`→`i`、德语 `SS`→`ß`、部分全角字符）。
+
+**根因**（session_store.rs search_history 片段截取）：
+```rust
+let text = msg.content.as_text().to_lowercase();
+let pos = text.find(keywords[0]);         // byte 偏移 into lowercased text
+// ... then 把 pos 应用到原始未 lowercased 的 s ...
+s.truncate(end_orig);                     // panic! end_orig 不是 char boundary
+&s[start_orig..]                          // panic! start_orig 不是 char boundary
+```
+
+当 lowercasing 改变了某些字符的 byte 长度，text 和 s 的 byte 位置不再对齐，
+用 text 的 byte 偏移切 s 就很可能切到多字节 UTF-8 字符中间 → panic。
+
+**修复**：全部改用 char 级操作：
+1. 在原始 s 的 lowercased 版本里找关键词位置（保证对齐）
+2. 用 `chars().collect::<Vec<char>>()` 按 char 索引截取
+3. 兜底分支也从 `s.truncate(400)` 改为 `s.chars().take(400).collect()`
+
 ## [CLI/GUI 1.0.302] - 2026-09-15
 
 ### 修复：Windows 自动更新"立即安装并重启"只关窗口无后续

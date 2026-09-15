@@ -2007,29 +2007,41 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
             }
 
             // 截取匹配片段（取第一个关键词附近 200 字符）
+            // 重要：必须用 char-safe 操作，不能用 byte 偏移量切片。
+            // 原代码用 text（lowercased）的 byte 偏移应用到原始 s，遇到
+            // lowercasing 改变 byte 长度的 Unicode 字符（如 İ→i、SS→ß）时
+            // 会触发 "assertion failed: self.is_char_boundary" panic。
             let snippet = if let Some(pos) = text.find(keywords[0]) {
-                let start = pos.saturating_sub(100);
-                let end = (pos + keywords[0].len() + 100).min(text.len());
-                let mut s = msg.content.as_text();
-                let sl = s.len();
-                let start_orig = start.min(sl);
-                let end_orig = end.min(sl);
-                s.truncate(end_orig);
-                if start_orig > 0 {
-                    s = format!("...{}", &s[start_orig..]);
+                // pos 是 text（lowercased）中的 byte 位置；我们需要在原始 s 里
+                // 找"同一个字符位置"——更安全的做法是在 s 里搜索 lowercased 关键词
+                let lowercased_s = msg.content.as_text().to_lowercase();
+                let pos_in_orig = lowercased_s.find(keywords[0]).unwrap_or(pos);
+                let s_chars: Vec<char> = msg.content.as_text().chars().collect();
+                let total = s_chars.len();
+                // 把 byte 偏移近似转换为 char 偏移（通常 1:1，中文也是 1 char = 3 bytes，但 100 bytes ≈ 33 chars）
+                // 更精确：直接按 char 数截取前后各 80 chars
+                let pos_chars = msg.content.as_text()[..pos_in_orig]
+                    .chars()
+                    .count();
+                let start_c = pos_chars.saturating_sub(80);
+                let end_c = (pos_chars + keywords[0].chars().count() + 80).min(total);
+                let mut snip: String = s_chars[start_c..end_c].iter().collect();
+                if start_c > 0 {
+                    snip = format!("...{}", snip);
                 }
-                if end_orig < sl {
-                    s.push_str("...");
+                if end_c < total {
+                    snip.push_str("...");
                 }
-                s
+                snip
             } else {
-                let mut s = msg.content.as_text();
-                let sl = s.len();
-                if sl > 400 {
-                    s.truncate(400);
-                    s.push_str("...");
+                let s = msg.content.as_text();
+                let total = s.chars().count();
+                if total > 400 {
+                    let truncated: String = s.chars().take(400).collect();
+                    format!("{}...", truncated)
+                } else {
+                    s.to_string()
                 }
-                s
             };
 
             matches.push((idx, msg.role.clone(), snippet));
