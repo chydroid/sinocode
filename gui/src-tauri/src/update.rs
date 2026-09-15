@@ -8,9 +8,13 @@
 //   下载到 .part 临时文件，HTTP 200 + 文件大小校验通过后才 rename 为 .exe，
 //   防止“文件尚未完整写入就触发安装”。
 //
-// 外部安装脚本：
-//   所有复杂逻辑（自杀 → 静默卸载旧版 → 静默安装新版 → 自动重启）
-//   由 PowerShell 脚本处理，Rust 端只负责：检查、下载、写标记、启动脚本后退出。
+// 外部安装引导（跨平台）：
+//   所有复杂逻辑（自杀退出 → 拉起安装器）由各平台的独立引导脚本处理
+//   （Windows: cmd 批处理；macOS/Linux: sh 脚本），Rust 端只负责：检查、下载、写标记、
+//   启动脚本后退出。
+//   安装走"正常图形化安装体验"，非静默命令行列式：
+//     Windows → NSIS GUI 安装向导；macOS → 挂载 dmg 并打开 Finder；Linux → 运行 AppImage /
+//     以系统软件中心安装 deb/rpm。
 //
 // 版本比较：
 //   tag_name 形如 "v1.0.168" → 去掉 v 前缀后按 . 分割为 [major, minor, patch] 数字
@@ -19,8 +23,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use tauri::Emitter;
 
 /// Gitee 仓库（可硬编码，后续如需配置化再迁移）
@@ -32,9 +34,6 @@ const UPDATE_DIR_NAME: &str = "cncoder_update";
 
 /// pending 标记文件名（放安装目录旁边，重启后可读取）
 const PENDING_MARKER: &str = "update_pending.json";
-
-/// 当前产品名（用于生成安装文件名）
-const PRODUCT_NAME: &str = "CnCoder";
 
 // =============================================================================
 // 数据结构
@@ -193,8 +192,17 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
 
     let body = latest["body"].as_str().unwrap_or("").to_string();
 
-    // 找 GUI EXE 资产 + CLI zip 资产
+    // 找"当前平台"的 GUI 安装包资产 + CLI zip 资产。
+    // exe_url/exe_size 语义=当前平台的安装包（Windows: setup.exe；macOS: .dmg；Linux: AppImage/deb/rpm）。
     let assets = latest["assets"].as_array().cloned().unwrap_or_default();
+    let is_target_pkg = |name: &str| match std::env::consts::OS {
+        "windows" => name.ends_with("setup.exe") && !name.contains("CLI"),
+        "macos" => name.ends_with(".dmg"),
+        "linux" => {
+            name.ends_with(".AppImage") || name.ends_with(".deb") || name.ends_with(".rpm")
+        }
+        _ => false,
+    };
     let mut exe_url = String::new();
     let mut exe_size = 0u64;
     let mut cli_zip_url = String::new();
@@ -205,14 +213,11 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
         let dl = asset["browser_download_url"].as_str().unwrap_or("").to_string();
         let size = asset["size"].as_u64().unwrap_or(0);
 
-        // GUI EXE: 匹配 CnCoder_*_x64-setup.exe（注意用连字号 -setup.exe，非下划线）
-        // 历史命名如 CnCoder_1.0.201_x64-setup.exe，结尾为 -setup.exe。
-        // 此前用 ends_with("_setup.exe") 永不匹配，导致 exe_url 恒为空、下载找不到安装包。
-        if name.ends_with("setup.exe") && !name.contains("CLI")
-            && exe_url.is_empty() {
-                exe_url = dl.clone();
-                exe_size = size;
-            }
+        // 当前平台的 GUI 安装包（注意结尾是 -setup.exe，此前用 ends_with("_setup.exe") 永不匹配）
+        if is_target_pkg(name) && exe_url.is_empty() {
+            exe_url = dl.clone();
+            exe_size = size;
+        }
         // CLI zip: 匹配 CnCoder_CLI_*.zip
         if name.contains("CLI") && name.ends_with(".zip")
             && cli_zip_url.is_empty() {
@@ -405,121 +410,175 @@ pub fn clear_pending(exe_dir: &Path) -> Result<(), String> {
 }
 
 // =============================================================================
-// 生成安装 PowerShell 脚本
+// 生成安装引导脚本（按平台：cmd / sh）
 // =============================================================================
 
-/// 生成一个自包含的 PowerShell 脚本，执行：
-///   1. 杀掉当前进程
-///   2. 静默卸载旧版
-///   3. 静默安装新版
-///   4. 重启 CnCoder
+/// 生成一个自包含的、当前平台对应的安装引导脚本：
+///   - Windows：.cmd 批处理（原生 cmd，无 pwsh 依赖）。等待主进程退出 → taskkill 兜底
+///              → `start ""` 以独立进程拉起 NSIS GUI 安装向导（非静默，不弹 CLI 窗口）。
+///   - macOS：.sh。卸载 dmg 并以 Finder 打开挂载卷（标准 Mac 安装体验，用户拖入 Applications）。
+///   - Linux：.sh。AppImage → 结束旧进程后直接运行新包；deb/rpm → `xdg-open` 交给系统软件中心。
 ///
-/// 脚本写入 update 目录，由主进程 spawn 执行后立即退出
+/// 说明：旧逻辑先是 `unins000 /S` 静默卸载 + `setup.exe /S /D=` 静默安装，后来改用
+/// `pwsh -File install_update.ps1` 拉起 GUI——都只考虑 Windows 且依赖 PowerShell/pwsh，
+/// 而最终用户机器未必安装 PowerShell 7，导致安装环节无反应/失败高。现改为各平台原生方式，
+/// Windows 用 cmd 必装的批处理，mac/Linux 用 sh 脚本，均无第三方运行时依赖。
+///
+/// 脚本写入 update 目录，主进程 spawn 执行后立即退出。
 pub fn generate_install_script(
     pending: &UpdatePending,
     script_path: &Path,
     current_pid: u32,
-    exe_name: &str,
 ) -> Result<(), String> {
-    // 找到卸载程序（NSIS 生成 unins000.exe）
-    let unins000 = Path::new(&pending.install_dir).join("unins000.exe");
-    let unins_str = if unins000.exists() {
-        format!(
-            "  $uninstaller = '{}'\n  if (Test-Path $uninstaller) {{ & $uninstaller /S 2>$null }}",
-            unins000.to_string_lossy().replace('\'', "''")
-        )
-    } else {
-        "".to_string()
+    let content: String = match std::env::consts::OS {
+        "windows" => windows_install_cmd(pending, current_pid),
+        "macos" => macos_install_sh(pending),
+        "linux" => linux_install_sh(pending),
+        other => {
+            return Err(format!(
+                "Auto-update install is not supported on OS {}",
+                other
+            ))
+        }
     };
 
-    let install_dir = &pending.install_dir;
-    let exe_path = &pending.exe_path;
-
-    let ps1 = format!(
-        r#"# CnCoder Auto-Update Installer
-# Auto-generated. DO NOT EDIT.
-param()
-
-$ErrorActionPreference = 'SilentlyContinue'
-Start-Sleep -Milliseconds 1500   # 等主进程真正退出
-
-# ── 1. 确保当前进程已退出 ──
-try {{
-  Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue
-}} catch {{}}
-Start-Sleep -Milliseconds 800
-
-# ── 2. 静默卸载旧版（如果存在 unins000.exe）──
-$installDir = '{install_dir}'
-{unins_block}
-
-# 卸载后如果旧目录还存在，强制清理（保留用户数据子目录）
-$userData = Join-Path $installDir 'UserData'
-$config   = Join-Path $installDir 'config'
-$release  = Join-Path $installDir 'release'
-$userDataBackup = Join-Path $env:TEMP 'cncoder_userdata_backup'
-
-if (Test-Path $userData) {{ Copy-Item -Recurse -Force $userData $userDataBackup 2>$null }}
-if (Test-Path $config)   {{ Copy-Item -Recurse -Force $config   $userDataBackup 2>$null }}
-if (Test-Path $release)  {{ Copy-Item -Recurse -Force $release  $userDataBackup 2>$null }}
-
-if (Test-Path $installDir) {{
-  Remove-Item -Recurse -Force $installDir -ErrorAction SilentlyContinue
-}}
-Start-Sleep -Milliseconds 500
-
-# ── 3. 静默安装新版 ──
-$exe = '{exe_path}'
-if (-not (Test-Path $exe)) {{
-  Write-Host '[Update] Installer not found:' $exe
-  exit 1
-}}
-
-# NSIS 静默安装 + 指定目录
-& $exe /S /D=$installDir
-Start-Sleep -Seconds 3
-
-# 恢复用户数据
-$newUserData = Join-Path $installDir 'UserData'
-if ((Test-Path $userDataBackup) -and (Test-Path $newUserData)) {{
-  # 合并：保留新安装的默认文件，但覆盖用户自己的文件
-  Copy-Item -Recurse -Force "$userDataBackup\*" $newUserData -ErrorAction SilentlyContinue
-}}
-Remove-Item -Recurse -Force $userDataBackup -ErrorAction SilentlyContinue
-
-# ── 4. 清理 pending 标记 ──
-$marker = Join-Path $installDir 'update_pending.json'
-if (Test-Path $marker) {{ Remove-Item $marker -Force }}
-
-# ── 5. 重启 CnCoder ──
-$newExe = Join-Path $installDir '{exe_name}'
-if (Test-Path $newExe) {{
-  Start-Process -FilePath $newExe
-}} else {{
-  Write-Host '[Update] New exe not found at:' $newExe
-}}
-
-Write-Host '[Update] Done'
-"#,
-        pid = current_pid,
-        install_dir = install_dir.replace('\\', "/"),
-        unins_block = unins_str.replace('\\', "/"),
-        exe_path = exe_path.replace('\\', "/"),
-        exe_name = exe_name,
-    );
-
-    std::fs::write(script_path, ps1.as_bytes())
+    std::fs::write(script_path, content.as_bytes())
         .map_err(|e| format!("Write install script failed: {}", e))?;
 
-    // 执行策略绕过：生成 .cmd 包装器，这样即使 PowerShell 执行策略受限也能运行
-    let cmd_path = script_path.with_extension("cmd");
-    let cmd = format!(
-        "@echo off\r\npwsh -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r\n",
-        script_path.to_string_lossy()
-    );
-    std::fs::write(&cmd_path, cmd.as_bytes())
-        .map_err(|e| format!("Write wrapper cmd failed: {}", e))?;
+    Ok(())
+}
 
+/// Windows：原生 .cmd 批处理。全程无 CLI 窗口（由调用方 CREATE_NO_WINDOW 隐藏控制台）。
+fn windows_install_cmd(pending: &UpdatePending, current_pid: u32) -> String {
+    let install_dir = &pending.install_dir;
+    let exe_path = &pending.exe_path;
+    format!(
+        r#"@echo off
+rem CnCoder Auto-Update Bootstrap. Auto-generated. DO NOT EDIT.
+
+rem 1. 等主进程真正退出（解除对安装目录/文件的占用）。ping 做约 1.4s 延时，纯原生命令。
+ping -n 3 127.0.0.1 >nul 2>&1
+
+rem 2. 确保当前进程已退出；下面用 start 拉起的安装器是独立进程，不受影响。
+taskkill /PID {pid} /F >nul 2>&1
+ping -n 2 127.0.0.1 >nul 2>&1
+
+rem 3. 启动正常的 GUI 安装向导（非静默）。用 start "" 以独立进程拉起 NSIS 安装界面，
+rem    用户能看到标准安装向导；本批处理窗口已被 CREATE_NO_WINDOW 隐藏，只显示安装界面。
+rem    注意：不用 /S、不用 /D=（那是静默安装）。引号内第一对双引号是 start 的标题占位。
+start "" "{exe_path}"
+
+rem 4. 清理 pending 标记（安装向导完成或用户取消后，都不会再残留误导标记）。
+del /q "{install_dir}\update_pending.json" >nul 2>&1
+
+exit /b 0
+"#,
+        pid = current_pid,
+        install_dir = install_dir,
+        exe_path = exe_path,
+    )
+}
+
+/// macOS：挂载 dmg 并以 Finder 打开（标准 Mac 安装体验）。不自动杀进程——macOS 允许
+/// 替换正在运行的 .app，新版由用户拖入 Applications 后自行替换。
+fn macos_install_sh(pending: &UpdatePending) -> String {
+    let install_dir = &pending.install_dir;
+    let pkg_path = &pending.exe_path;
+    format!(
+        r#"#!/bin/sh
+# CnCoder Auto-Update Bootstrap (macOS). Auto-generated. DO NOT EDIT.
+
+sleep 2
+set +e
+
+# 挂载 dmg（-nobrowse 不自动在侧边栏/桌面显示挂载图标，-autoopen 打开挂载卷的 Finder 窗口）
+hdiutil attach -nobrowse -autoopen -quiet "{pkg_path}"
+RC=$?
+if [ $RC -ne 0 ]; then
+  echo "[Update] Failed to mount dmg: {pkg_path}" >&2
+fi
+
+# 清理 pending 标记（best-effort）
+rm -f "{install_dir}/update_pending.json"
+
+exit 0
+"#,
+        install_dir = install_dir,
+        pkg_path = pkg_path,
+    )
+}
+
+/// Linux：AppImage 直接运行新版（结束旧进程后启动）；deb/rpm 交给系统软件中心安装。
+fn linux_install_sh(pending: &UpdatePending) -> String {
+    let install_dir = &pending.install_dir;
+    let pkg_path = &pending.exe_path;
+    format!(
+        r#"#!/bin/sh
+# CnCoder Auto-Update Bootstrap (Linux). Auto-generated. DO NOT EDIT.
+
+sleep 2
+set +e
+
+case "{pkg_path}" in
+  *.AppImage)
+    # 结束旧实例，然后运行新版 AppImage（AppImage 自行解压到 /tmp 运行）
+    pkill -f CnCoder 2>/dev/null
+    sleep 1
+    chmod +x "{pkg_path}"
+    "{pkg_path}" &
+    ;;
+  *.deb|*.rpm)
+    # 交给系统软件中心/自带安装器，走"正常图形化安装"
+    xdg-open "{pkg_path}" 2>/dev/null
+    ;;
+  *)
+    echo "[Update] Unknown package: {pkg_path}" >&2
+    ;;
+esac
+
+rm -f "{install_dir}/update_pending.json"
+
+exit 0
+"#,
+        install_dir = install_dir,
+        pkg_path = pkg_path,
+    )
+}
+
+// =============================================================================
+// 跨平台 spawn 安装引导脚本
+// =============================================================================
+
+/// 以独立/隐藏窗口进程 spawn 安装引导脚本，主进程 exit 后它接管安装并继续运行。
+///  - Windows：`cmd /c script.cmd` + CREATE_NO_WINDOW（不弹任何 CLI 窗口）；
+///  - Unix（macOS/Linux）：`sh script.sh`（后台运行，不依赖运行时）。
+#[cfg(windows)]
+fn spawn_install_script(script_path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let cmd_str = script_path.to_string_lossy().to_string();
+    let child = Command::new("cmd")
+        .args(["/c", &cmd_str])
+        .creation_flags(0x00000008) // CREATE_NO_WINDOW
+        .spawn()
+        .map_err(|e| format!("Spawn install cmd failed: {}", e))?;
+    // drop 后即为 orphan（detached）进程，主进程退出后它继续跑
+    drop(child);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn spawn_install_script(script_path: &Path) -> Result<(), String> {
+    use std::process::Command;
+
+    // 用 sh 执行 .sh 引导脚本（无需 chmod，直接 sh 显式调用）
+    let child = Command::new("sh")
+        .arg(script_path)
+        .spawn()
+        .map_err(|e| format!("Spawn install script failed: {}", e))?;
+    // drop 后即 detach，父进程 exit 后脚本由 init 接管继续运行
+    drop(child);
     Ok(())
 }
 
@@ -603,37 +662,19 @@ pub async fn update_install(
     // 1) 写 pending 标记
     write_pending(&pending)?;
 
-    // 2) 生成 PowerShell 安装脚本
+    // 2) 生成当前平台对应的安装引导脚本（Windows: .cmd，macOS/Linux: .sh）
     let update_dir = get_update_dir();
-    let script_path = update_dir.join("install_update.ps1");
+    let script_ext = if cfg!(windows) { "cmd" } else { "sh" };
+    let script_path = update_dir.join(format!("install_update.{}", script_ext));
     let current_pid = std::process::id();
     generate_install_script(
         &pending,
         &script_path,
         current_pid,
-        PRODUCT_NAME,
     )?;
 
-    // 3) spawn 执行（.cmd 包装器，绕过执行策略）
-    let cmd_path = script_path.with_extension("cmd");
-    let cmd_str = cmd_path.to_string_lossy().to_string();
-
-    #[cfg(windows)]
-    {
-        use std::process::Command;
-        let child = Command::new("cmd")
-            .args(["/c", &cmd_str])
-            .creation_flags(0x00000008) // CREATE_NO_WINDOW
-            .spawn()
-            .map_err(|e| format!("Spawn install cmd failed: {}", e))?;
-        // spawn 后 drop 即变为 orphan 进程（detached），主进程退出后它继续跑
-        drop(child);
-    }
-    #[cfg(not(windows))]
-    {
-        // 非 Windows（Mac/Linux）暂不支持
-        return Err("Auto-update install is only supported on Windows".to_string());
-    }
+    // 3) spawn 执行引导脚本（独立/隐藏窗口进程，主进程退出后它接管安装）
+    spawn_install_script(&script_path)?;
 
     // 4) 发送事件通知前端即将退出
     let _ = app.emit(
@@ -641,8 +682,8 @@ pub async fn update_install(
         serde_json::json!({"version": version}),
     );
 
-    // 5) 立即退出当前进程（让 PowerShell 脚本接管）
-    //    Windows 上 exit 会关闭进程，此时 PowerShell 脚本已经 start 了，可以继续跑
+    // 5) 立即退出当前进程（让已 detach 的 .cmd 引导脚本接管）
+    //    Windows 上 exit 会关闭进程，此时 install_update.cmd 已独立运行，会拉起 GUI 安装向导
     std::process::exit(0);
 }
 

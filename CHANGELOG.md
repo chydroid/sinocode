@@ -4,6 +4,18 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.290] - 2026-09-15
+
+### 修复：自动更新安装失败（安装环节没反应）+ 更新功能跨平台化
+
+针对用户反馈"检查/下载正常，但点安装没反应、看不到正常安装界面"做根治，并把更新功能从仅 Windows 扩展为跨平台：
+
+- **修复：安装引导不再依赖 PowerShell/pwsh**。[update.rs](gui/src-tauri/src/update.rs) 原逻辑 `unins000 /S` 静默卸载 + `setup.exe /S /D=` 静默安装，后改由 `pwsh -File install_update.ps1` 拉起安装器——但最终用户机器未必装有 PowerShell 7（`pwsh` 不在 PATH），导致点击安装后脚本直接失败、界面毫无反应。现改为各平台原生方式，无第三方运行时依赖。
+- **Windows：原生 `.cmd` 批处理拉起 NSIS GUI 安装向导**。等待主进程退出 → `taskkill` 兜底结束旧进程 → `start "" setup.exe` 以独立进程拉起**正常的 GUI 安装向导**（非静默），`CREATE_NO_WINDOW` 隐藏控制台，全程不弹任何 CLI 窗口，用户看到标准安装界面。
+- **跨平台：`check_update` 按当前平台选择安装包**（Windows `setup.exe` / macOS `.dmg` / Linux `.AppImage`·`.deb`·`.rpm`），不再只认 Windows 包。
+- **跨平台：安装引导脚本按平台生成**——macOS 用 `.sh` 挂载 dmg 并打开 Finder；Linux 用 `.sh` 运行 AppImage 或交由系统软件中心安装 deb/rpm。
+- **跨平台：进程拉起按平台**——Windows `cmd /c`（隐藏窗口）、macOS/Linux `sh script.sh`（后台运行），`cfg` 门控保证三个平台均可编译。
+
 ## [CLI/GUI 1.0.289] - 2026-09-15
 
 ### 修复：CodeGraph 主表损坏根因 + 前端"任务一启动即误判完成"
