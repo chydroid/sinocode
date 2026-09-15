@@ -1395,16 +1395,11 @@ const MessageItem = memo(
                 <span className={`font-mono ${item.status === "error" ? (selfCorrected || softRecoverable ? "text-text-secondary" : "text-error") : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
                 {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
                 {item.status === "success" && <span className="text-success">{t("chat.tool.success")}</span>}
-                {item.status === "error" && !selfCorrected && (displayReason ? (
-                  <span
-                    className={`inline-block max-w-[30em] truncate align-middle ${softRecoverable ? "text-text-secondary" : "text-error"}`}
-                    title={displayReason}
-                  >
-                    {t("chat.tool.error")}：{(displayReason.split("\n")[0] || "").trim()}
-                  </span>
-                ) : (
-                  <span className="text-text-secondary">{getFallbackErrorText()}</span>
-                ))}
+                {item.status === "error" &&
+                  !selfCorrected &&
+                  !displayReason && (
+                    <span className="text-text-secondary">{getFallbackErrorText()}</span>
+                  )}
                 {item.status === "error" && selfCorrected && <span className="text-success">{t("chat.tool.retried")}</span>}
                 {item.status === "interrupted" && <span className="text-text-tertiary">{t("chat.tool.interrupted")}</span>}
                 {acceptRejectState === "accepted" && (
