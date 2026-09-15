@@ -4,6 +4,43 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.300] - 2026-09-15
+
+### 修复：LLM 摘要文件清单标注"不存在"状态 + edit_file 错误精准推断
+
+**问题 1 — 压缩后模型幻觉不存在的文件路径**：
+18:40 会话在压缩后（iteration 100+），模型开始尝试读取 `src/Views/teacher`、
+`monitor_view.php`、`public/index.html` 这些不存在的路径——被压缩的"文件清单"
+只列了路径，没有标注"已确认不存在"状态，模型默认所有被提到的文件都存在。
+
+**根因**：
+- LLM 摘要 prompt 的文件清单只要求"读取过/修改过/创建过/删除过的重要文件路径"，
+  没有要求记录"list_directory/read_file 失败（文件不存在）"的情况
+- 摘要里 `未读待查：README.md、public/index.html` 让模型误以为这些文件存在
+
+**修复**（crates/cncoder-core/src/context.rs LLM 摘要 prompt）：
+文件清单要求分三类列出，每条开头必须带状态标记：
+- ✅ 存在/已读/已修改/已创建
+- ❌ 已确认不存在：list_directory/read_file 失败的文件必须在此体现
+- ❓ 问题清单提到但未验证
+→ 压缩后模型看到 ❌ 标记就不会再尝试读取这些路径
+
+**问题 2 — edit_file 失败错误消息不够精准**：
+edit_file 匹配失败时，错误消息笼统说"已被之前的编辑修改"，不区分"外部修改"
+和"模型自己的多轮编辑冲突"。
+
+**根因**：`file_was_stale`（指纹检测）在**成功 edit 后会被更新为最新**，
+所以当模型 A 成功 edit 后，模型 B 用 A 之前的 old_str 编辑时——文件指纹和记录的一致，
+stale check 返回 false。但 old_str 确实找不到！
+
+**修复**（crates/cncoder-tools/src/executor.rs execute_edit_file 错误分支）：
+错误消息根据 `file_was_stale` 分两条完全不同的路径：
+- file_was_stale = true → "文件已被外部修改，指纹失效，请重新读取"
+- file_was_stale = false → "文件未被外部修改，极可能是你之前 edit_file 成功后
+  改变了文件结构，当前 old_str 已不存在。这不是工具 bug，是多轮编辑的自然冲突。"
+  
+  并给出针对性建议："重点检查你刚才 edit 成功修改的那个区域附近"
+
 ## [CLI/GUI 1.0.299] - 2026-09-15
 
 ### 修复：工具错误消息冗余完整路径 + 清理 os error 噪音 + 前端增强显示

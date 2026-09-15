@@ -5340,18 +5340,32 @@ async fn execute_edit_file(
             });
         } else {
             // 精确和模糊匹配都失败，返回附近行内容帮助模型修正
-            let mut hint =
-                format!("未找到匹配内容（文件 '{}'，大小写不敏感、忽略缩进的模糊匹配也失败）。", full_path.display());
-            hint.push_str("\n【根本原因】目标片段已被之前的编辑修改，或缩进/换行与当前文件内容不一致。");
+            let mut hint = if file_was_stale {
+                // 文件被外部修改（fingerprint 检测到不一致）
+                format!("未找到匹配内容（文件 '{}' 已被外部修改，旧内容指纹失效）。", full_path.display())
+            } else {
+                // 文件指纹没变 → 外部没改 → 只能是模型自己之前的编辑导致 old_str 失效
+                format!("未找到匹配内容（文件 '{}'，且文件自上次读取后未被外部修改）。", full_path.display())
+            };
             if file_was_stale {
+                hint.push_str(&format!("\n【根本原因】文件自上次读取后被外部修改（git checkout / 编辑器保存 / 其他工具），旧内容指纹已过期。"));
                 hint.push_str(&format!("\n[过期提示] {}", stale_hint));
+            } else {
+                hint.push_str("\n【根本原因】文件未被外部修改，极可能是你之前 edit_file 成功执行后改变了文件结构，导致当前 old_str 已不存在或缩进/换行发生变化。\n");
+                hint.push_str("→ 典型场景：你先 edit 了函数 A 的结尾部分（成功），现在要 edit 函数 A 的同一个位置或紧挨着的位置——文件内容已经变了。\n");
+                hint.push_str("→ 这不是工具 bug，是多轮编辑的自然冲突。");
             }
             hint.push_str("\n【解决方案】\n");
-            hint.push_str("1. 重新读取文件最新内容：read_file(file_path=\"{path}\")\n");
-            hint.push_str("2. 从最新内容中复制要替换的精确文本作为 old_str\n");
-            hint.push_str("3. 如果文件较大，先 read_file_lines 查看相关行范围\n");
-            hint.push_str("4. 若知道大致位置，可用 start_line 参数缩小搜索范围\n");
-            hint.push_str("【注意】不要重复使用相同的 old_str，必须先 read_file 获取最新内容\n");
+            if file_was_stale {
+                hint.push_str("1. 先 read_file(file_path=\"{path}\") 获取最新内容\n");
+                hint.push_str("2. 从最新内容中复制要替换的精确文本作为 old_str\n");
+            } else {
+                hint.push_str("1. 先 read_file(file_path=\"{path}\") 获取最新内容（文件指纹没变但结构已被你之前的编辑改变）\n");
+                hint.push_str("2. 重点检查你刚才 edit_file 成功修改的那个区域附近——函数签名/缩进/换行可能已经和你预期的不同\n");
+                hint.push_str("3. 从最新内容中复制要替换的精确文本作为 old_str\n");
+            }
+            hint.push_str("4. 如果文件较大，先 read_file_lines 查看相关行范围\n");
+            hint.push_str("5. 若知道大致位置，可用 start_line 参数缩小搜索范围\n");
             hint.push_str("\n文件前 15 行（供参考）:\n");
             for (i, line) in content.lines().take(15).enumerate() {
                 hint.push_str(&format!("{:>6}\t{}\n", i + 1, line));
