@@ -4,6 +4,84 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.308] - 2026-09-16
+
+### 失败展示优化：不再用文件路径兜底，始终显示具体失败原因
+
+用户反馈 v1.0.305 下工具调用失败时只显示"读{路径}未成功"/"执行未成功（{路径}）"
+这类路径兜底文案，看不到真实失败原因。本轮彻底调整失败展示策略：
+
+- **删除路径兜底**：`fallbackToolErrorText` 不再拼接文件路径——所有工具失败时，
+  若后端未提供原因，统一显示"原因未知"，绝不显示路径兜底文案。
+- **原因清洗增强**：`cleanToolErrorReason` 额外剥离"工具执行失败 [工具名]:"、
+  "工具参数错误 [工具名]:"、"工具调用失败 [工具名]:" 前缀，只保留具体原因
+  （如"读取范围：end_line 需要搭配 start_line（1-based）使用"、"第 1 处编辑:
+  未找到 old_str。"）；原因中若包含 Windows 完整路径，仍自动缩短为末三级目录。
+- 结合 v1.0.307 的后端修复（read_file 只传 end_line 自动补 start_line=1、
+  `file` 路径别名、ToolCallFinished 全链路透传 error_message/recoverable），
+  工具失败卡片现在始终优先显示具体失败原因。
+
+**文件**：`gui/src/utils/chatTransformers.ts`、`gui/src/components/ChatPanel.tsx`、
+`gui/src/utils/chatTransformers.test.ts`（更新 2 组测试）。
+
+### 根因修复：实时与重放事件序列化路径统一（一次解决一类问题）
+
+彻查发现失败原因始终无法显示的**根本原因**：同一事件存在两条序列化路径——
+实时转发（`build_agent_event_data`）与会话重放（`get_session`/`restore_session`），
+两处字段全集长期不一致。实时路径此前**一直漏发 `error_message`**（v1.0.305/307 均缺），
+导致实时看到工具失败时前端 `errorReason` 为空，只能退到路径兜底文案；重放路径正常
+只是因为该路径一直带该字段。同时审计出多条同类字段漂移。本轮实现机制性修复，
+杜绝"同一事件两路径字段不一致"类问题反复出现：
+
+- **单一权威序列化函数** `agent_stream_event_json`：实时转发与两处重放路径全部共用，
+  输出 `{type, ...全字段}` 统一字段全集，从机制上杜绝两路径字段再次漂移。
+- **补齐全部缺失字段**（实时/重放各自缺失的一并补齐）：
+  - 实时路径补发 `error_message`/`recoverable`（工具失败原因根因）、`created_at`
+    （user/inference_complete 真实时间）、`context_capacity`、`content` 展示文案
+    （session_stats/iteration_progress/plan_approved 等）；
+  - 重放路径补发 `images`、`context_capacity`、`source`/`messages_before`/
+    `messages_after`（压缩原始消息快照——重开会话后"查看被压缩的原始消息"恢复可用）、
+    `steps`（plan_approved）、`dimension`/`score`/`issue_count`、`file_path`/
+    `suggestion_count`/`lines_savable`、`current`/`max`、`reminder`/
+    `trigger_count`（rule_triggered）、`timestamp`（stream_keepalive）、
+    session_stats 全部结构化字段。
+  - error/warning 键名统一为 `content`（此前实时用 `message`、重放用 `content`）。
+  - done 事件统一输出 content 展示文本（此前实时输出 AgentOutput 内部结构）。
+- **前端透传补齐**：`useAgent` 新增 `created_at`/`elapsed_duration_ms` 映射，
+  实时与会话重载对同一字段的消费完全一致。
+- **CLI**：工具失败时打印具体失败原因（无原因显示"原因未知"），不再只有"失败"二字。
+- 新增 8 组 Rust 回归测试：断言实时与重放字段全集/值完全一致，以及上述关键字段
+  在两条路径下均存在。
+
+**文件**：`gui/src-tauri/src/lib.rs`（agent_stream_event_json + build_agent_event_data
+统一 + 两处重放路径统一，新增 8 组单测）、`crates/cncoder-cli/src/main.rs`、
+`gui/src/hooks/useAgent.ts`。
+
+### 根因修复：任务完成总结 Markdown 实时渲染不一致（流式与重放）
+
+用户反馈任务完成总结的 Markdown 有时正常渲染、有时不渲染（只有纯文本/残缺内容），
+但重启 APP 后重放总是正常。彻查发现这是 React 18 异步 updater 陷阱导致的事件数组
+截断计数 bug：
+
+- **根因**：`useAgent` 的 `flush()` 在 `setEvents(prev => ...)` 的 updater 内部
+  给外部局部变量 `dropped` 赋值，再于 updater 之外同步读取。React 18 的 updater
+  在 render 阶段才异步执行，updater 外同步读取到的 `dropped` 恒为初始值 0，
+  导致 `droppedEventCount` 永不增长。events 数组一旦超过 2000 条上限被截断，
+  ChatPanel 的绝对位置计算（`events.length + droppedEventCount`）即错位，
+  长任务（单轮 >2000 事件）后半段的所有事件——含最终总结的 `inference_complete`
+  与 `done`——被永久跳过，实时总结残缺/未渲染 Markdown，重启重放才正常。
+- **修复**：改用 `eventsTotalRef` 镜像精确跟踪「本运行周期已 push 的事件总数」，
+  在 updater 外部完成截断计数（`dropped = eventsTotalRef.current - MAX_EVENTS`），
+  `clearEvents()` 时一并重置；从机制上杜绝此类 updater 陷阱反复出现。
+- 实证扫描 12 个会话确认单轮事件量多次超过 2000 上限（如
+  session_202609061815338020000 达 35438 事件），与"有时正常有时不正常"吻合。
+- 新增 `gui/src/utils/realtimeVsReplay.test.ts` 6 组回归测试：模拟截断流程验证
+  修复后无事件丢失、修复前部分丢失+永久冻结，以及实时与重放路径下最终总结内容
+  与 `isTurnFinal` 标记完全一致。
+
+**文件**：`gui/src/hooks/useAgent.ts`、`gui/src/utils/realtimeVsReplay.test.ts`、
+`CHANGELOG.md`。
+
 ## [CLI/GUI 1.0.307] - 2026-09-16
 
 ### 修复一：工具调用失败的根本原因（举一反三彻底解决）

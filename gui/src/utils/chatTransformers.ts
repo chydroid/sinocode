@@ -24,7 +24,7 @@ export type ToolCallDisplayItem = {
   tool_args?: Record<string, unknown>;
   status: "running" | "success" | "error" | "interrupted";
   /** 工具调用失败时的具体失败原因（后端 ToolCallFinished.error_message 透传）；
-   *  为空时表示无法提供原因，前端回退展示"读某文件未成功：路径"等中性文案。 */
+   *  为空时表示无法提供原因，前端固定展示"原因未知"（不用路径兜底，R-v1.0.308）。 */
   errorReason?: string;
   /** 是否为可恢复错误（后端按 ToolErrorClass.is_recoverable 分类：参数无效/文件不存在/工具不存在/瞬时）。
    *  可恢复错误可由模型自我纠正，前端以中性样式展示并打印原因；false/未定义表示致命错误，保留红色警示。 */
@@ -1211,8 +1211,14 @@ export function finalizeFinishedTurn(
 export function cleanToolErrorReason(reason: string, toolName: string): string {
   let r = (reason || "").trim();
   const name = String(toolName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // R-v1.0.308：一次剥离后端错误消息里所有常见冗余前缀，避免与工具卡片左侧工具名重复：
+  //   - 工具 read_file 执行失败: / 工具 'read_file' 执行失败:
+  //   - 工具执行失败 [read_file]: / 工具参数错误 [read_file]: / 工具调用失败 [read_file]:
   r = r.replace(
-    new RegExp(`^工具\\s+['\"]?${name}['\"]?\\s*执行失败\\s*[:：]?\\s*`, "i"),
+    new RegExp(
+      `^工具\\s*(?:参数错误|执行失败|调用失败)?\\s*\\[?['"]?${name}['"]?\\]?\\s*(?:执行失败)?\\s*[:：]?\\s*`,
+      "i"
+    ),
     ""
   );
   return r
@@ -1250,10 +1256,12 @@ export function cleanToolErrorReason(reason: string, toolName: string): string {
     .join("\n");
 }
 
-/** 工具调用失败时的中性兜底文案：不重复工具名（工具名已在卡片 chip 显示）。 */
-export function fallbackToolErrorText(toolName: string, targetPath: string): string {
-  if (toolName === "read_file" || toolName === "read_file_lines") {
-    return targetPath ? `读${targetPath}未成功` : "读取文件未成功";
-  }
-  return targetPath ? `执行未成功（${targetPath}）` : "执行未成功";
+/**
+ * 工具调用失败时的兜底文案（R-v1.0.308）：
+ * 只用于「后端确实没有提供失败原因」的场景，固定返回"原因未知"。
+ * 不再展示工具名（工具名已在卡片 chip 显示），也不再拼接文件路径——
+ * 用户明确要求：失败时显示具体原因，不要用路径兜底。
+ */
+export function fallbackToolErrorText(_toolName?: string, _targetPath?: string): string {
+  return "原因未知";
 }

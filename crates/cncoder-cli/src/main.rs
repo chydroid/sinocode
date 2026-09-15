@@ -1236,11 +1236,13 @@ impl ReplSession {
                 AgentStreamEvent::ToolCallStarted { call_id: _, tool_name, arguments } => {
                     println!("\n[工具调用] {}({})", tool_name, truncate_str(&arguments, 100));
                 }
-                AgentStreamEvent::ToolCallFinished { call_id: _, tool_name, success, duration_ms, .. } => {
+                AgentStreamEvent::ToolCallFinished { call_id: _, tool_name, success, duration_ms, error_message, .. } => {
                     if success {
                         println!("[工具结果] {} 成功 (耗时: {:.1}s)", tool_name, duration_ms as f64 / 1000.0);
                     } else {
-                        println!("[工具结果] {} 失败 (耗时: {:.1}s)", tool_name, duration_ms as f64 / 1000.0);
+                        // R-v1.0.308：失败时打印具体失败原因（不再只有"失败"二字）
+                        let reason = error_message.as_deref().unwrap_or("原因未知");
+                        println!("[工具结果] {} 失败 (耗时: {:.1}s): {}", tool_name, duration_ms as f64 / 1000.0, reason);
                     }
                 }
                 AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary, .. } => {

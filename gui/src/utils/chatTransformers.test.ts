@@ -1452,28 +1452,36 @@ describe("cleanToolErrorReason", () => {
     );
   });
 
-  it("空原因/纯噪音返回空串（前端此时改用中性兜底文案）", () => {
+  it("空原因/纯噪音返回空串（前端此时改用「原因未知」兜底）", () => {
     expect(cleanToolErrorReason("", "x")).toBe("");
     expect(cleanToolErrorReason("### Error\nError\n", "x")).toBe("");
+  });
+
+  it("R-v1.0.308：剥离「工具参数错误 [read_file]: / 工具执行失败 [tool]:」前缀，只留具体原因", () => {
+    expect(cleanToolErrorReason("工具参数错误 [read_file]: 读取范围：end_line 需要搭配 start_line（1-based）使用", "read_file")).toBe(
+      "读取范围：end_line 需要搭配 start_line（1-based）使用"
+    );
+    expect(
+      cleanToolErrorReason(
+        "工具执行失败 [multi_file_edit]: 文件 'E:\\develop\\csip-php\\src\\Controllers\\Admin\\AdminController.php' 第 1 处编辑: 未找到 old_str。",
+        "multi_file_edit"
+      )
+    ).toBe("文件 '.../Controllers/Admin/AdminController.php' 第 1 处编辑: 未找到 old_str。");
   });
 });
 
 // ============================================================================
-// fallbackToolErrorText：工具调用失败的中性兜底文案（不重复工具名）
+// fallbackToolErrorText：工具调用失败时的兜底文案
+// R-v1.0.308：不再用路径兜底——失败时优先显示具体原因；确无原因时固定"原因未知"。
 // ============================================================================
 
 describe("fallbackToolErrorText", () => {
-  it("读文件类工具返回「读{路径}未成功」，不重复工具名", () => {
-    expect(fallbackToolErrorText("read_file", "E:/a/b.php")).toBe("读E:/a/b.php未成功");
-    expect(fallbackToolErrorText("read_file_lines", "")).toBe("读取文件未成功");
-  });
-
-  it("其他工具无路径时返回不带工具名的「执行未成功」", () => {
-    expect(fallbackToolErrorText("mcp__Playwright__browser_navigate", "")).toBe("执行未成功");
-  });
-
-  it("其他工具有路径时返回「执行未成功（路径）」", () => {
-    expect(fallbackToolErrorText("run_command", "E:/a/b.php")).toBe("执行未成功（E:/a/b.php）");
+  it("任何工具、无论是否携带路径，都固定返回「原因未知」", () => {
+    expect(fallbackToolErrorText("read_file", "E:/a/b.php")).toBe("原因未知");
+    expect(fallbackToolErrorText("read_file_lines", "")).toBe("原因未知");
+    expect(fallbackToolErrorText("mcp__Playwright__browser_navigate", "")).toBe("原因未知");
+    expect(fallbackToolErrorText("run_command", "E:/a/b.php")).toBe("原因未知");
+    expect(fallbackToolErrorText()).toBe("原因未知");
   });
 });
 

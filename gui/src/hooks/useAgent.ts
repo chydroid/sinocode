@@ -91,6 +91,16 @@ export function useAgent() {
   const unlistenRef = useRef<UnlistenFn | null>(null);
   const pendingRef = useRef<AgentStreamEvent[]>([]);
   const rafRef = useRef<number | null>(null);
+  // events 数组保留上限：防止长会话事件无限增长导致内存膨胀（冻结诱因之一）。
+  // 截断时丢弃数组头部最旧事件，仅保留最近 MAX_EVENTS 条。
+  const MAX_EVENTS = 2000;
+  // R-v1.0.308: 镜像「本运行周期（clearEvents 以来）已 push 的事件总数」。
+  // React 18 的 setState updater 在 render 阶段异步执行——若在 updater 内部给外部
+  // 局部变量赋值再同步读取，得到的恒是初始值（0），导致 droppedEventCount 永不更新、
+  // events 数组被截断后 ChatPanel 的绝对位置计算彻底错位，长任务（单轮 >2000 事件）
+  // 后续所有事件（含最终总结的 inference_complete/done）被永久跳过，实时总结残缺不渲染、
+  // 重启重放才正常。用 ref 在 updater 外部同步计数，彻底消除该竞态。
+  const eventsTotalRef = useRef(0);
 
   // rAF 批量 flush：token/thinking 延迟到下一帧，gating 事件立即 flush 保证顺序
   const flush = useCallback(() => {
@@ -113,19 +123,26 @@ export function useAgent() {
     batch = merged;
     // 限制 events 数组大小，防止长会话内存泄漏
     // 保留最近 2000 条事件，旧事件已由 ChatPanel 的 processedEventCountRef 处理
-    let dropped = 0;
+    // R-v1.0.308 根因修复：截断计数必须在 updater 外部完成。React 18 的 setState
+    // updater 异步执行（render 阶段才运行），在 updater 内部写入 dropped 再于外部
+    // 同步读取恒为 0，导致 droppedEventCount 永不增长 → 数组截断后 ChatPanel 的
+    // 绝对位置计算（events.length + droppedEventCount）错位，长任务后半段事件
+    // （含总结 InferenceComplete 与 Done）被永久跳过，实时总结残缺/未格式化，
+    // 重启重放才正常。现用 eventsTotalRef 镜像精确跟踪已推送总数。
+    eventsTotalRef.current += batch.length;
+    const dropped = Math.max(0, eventsTotalRef.current - MAX_EVENTS);
+    if (dropped > 0) {
+      // 增量累加：每次 flush 仅贡献本次新增的截断量（绝对式 setDroppedEventCount 无法
+      // 表达「数组实际剩余长度 = 总数 - 已丢弃」的自洽关系，故用增量保证幂等累加）
+      setDroppedEventCount(d => d + dropped);
+    }
     setEvents(prev => {
       const next = prev.concat(batch);
-      if (next.length > 2000) {
-        dropped = next.length - 2000;
-        return next.slice(-2000);
+      if (next.length > MAX_EVENTS) {
+        return next.slice(-MAX_EVENTS);
       }
       return next;
     });
-    // 在 updater 外部更新 droppedEventCount，避免 StrictMode 双重调用导致计数翻倍
-    if (dropped > 0) {
-      setDroppedEventCount(d => d + dropped);
-    }
   }, []);
 
   // R10-FREEZE: 所有事件统一走 rAF 批处理，移除 immediate 参数。
@@ -219,6 +236,9 @@ export function useAgent() {
           context_usage_ratio: agentEvent.data?.context_usage_ratio,
           context_capacity: agentEvent.data?.context_capacity,
           model_name: agentEvent.data?.model_name,
+          // R-v1.0.308: 透传 user/inference_complete 的真实创建时间（字段全集已统一，
+          // 实时与重放路径一致），供会话重建显示项时还原真实时间戳
+          created_at: agentEvent.data?.created_at,
           diff_preview: agentEvent.data?.diff_preview,
           tools: agentEvent.data?.tools,
           summary: agentEvent.data?.summary || agentEvent.data?.compacted_summary,
@@ -228,6 +248,8 @@ export function useAgent() {
           total_cost_usd: agentEvent.data?.total_cost_usd,
           tool_call_count: agentEvent.data?.tool_call_count,
           iteration_count: agentEvent.data?.iteration_count,
+          // R-v1.0.308: 透传任务耗时毫秒（与 content 展示文案并存，字段全集实时/重放一致）
+          elapsed_duration_ms: agentEvent.data?.elapsed_duration_ms,
         };
 
         switch (agentEvent.event_type) {
@@ -584,6 +606,7 @@ export function useAgent() {
     pendingRef.current = [];
     setEvents([]);
     setDroppedEventCount(0);
+    eventsTotalRef.current = 0;
     setTokenCount(0);
     setInputTokenCount(0);
     setOutputTokenCount(0);

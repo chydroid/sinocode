@@ -1379,14 +1379,13 @@ const MessageItem = memo(
         const softRecoverable = treatedAsError && item.recoverable === true;
         const hardError = treatedAsError && !softRecoverable;
         // 工具调用失败原因：始终优先打印后端透传的具体 error_message（已清洗掉冗余
-        // 的「工具 X 执行失败」前缀与噪音行）；无法得到具体原因时改用中性文案
-        // （读文件类工具回退为"读{真实路径}未成功"，其余为不带工具名的"执行未成功"）。
+        // 的「工具 X 执行失败」前缀与噪音行）；后端确无原因时回退"原因未知"，
+        // 不再用文件路径兜底（用户要求：失败时显示原因，不要显示路径）。
         const errorReasonText = hardError || softRecoverable ? (item.errorReason || "") : "";
         const displayReason = cleanToolErrorReason(errorReasonText, item.tool_name);
         const getFallbackErrorText = () => {
           if (!treatedAsError) return "";
-          const fp = extractFilePaths(item.tool_args)[0] || "";
-          return fallbackToolErrorText(item.tool_name, fp);
+          return fallbackToolErrorText();
         };
         // #5 冲突悬停说明：不再显示可视化角标（避免与工具图标重复），仅在整行悬停时提示
         const conflictTooltip = conflictFiles
