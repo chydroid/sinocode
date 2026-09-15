@@ -6731,10 +6731,14 @@ async fn get_session(
                     AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => {
                         serde_json::json!({ "type": "tool_call_started", "call_id": call_id, "tool_name": tool_name, "arguments": arguments, "tool_args": arguments })
                     }
-                    AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, error_message } => {
-                        let recoverable = !success
-                            && error_message.as_deref().map(ToolErrorClass::from_error_message).map_or(false, |c| c.is_recoverable());
-                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms, "error_message": error_message, "recoverable": recoverable })
+                    AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, error_message, recoverable } => {
+                        // R-v1.0.307: 优先透传事件自带的 recoverable 分类（断路器/工具不存在/
+                        // ask_user 取消等精确值）；旧会话反序列化缺该字段（default=false）时，
+                        // 按 error_message 用 ToolErrorClass 分类兜底，保证可恢复错误中性展示。
+                        let effective_recoverable = *recoverable
+                            || (!success
+                                && error_message.as_deref().map(ToolErrorClass::from_error_message).map_or(false, |c| c.is_recoverable()));
+                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms, "error_message": error_message, "recoverable": effective_recoverable })
                     }
                     AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
                         serde_json::json!({ "type": "tool_executed", "tool_name": tool_name, "result": result, "is_error": is_error })
@@ -7154,10 +7158,14 @@ async fn resume_session(
                     AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => {
                         serde_json::json!({ "type": "tool_call_started", "call_id": call_id, "tool_name": tool_name, "arguments": arguments, "tool_args": arguments })
                     }
-                    AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, error_message } => {
-                        let recoverable = !success
-                            && error_message.as_deref().map(ToolErrorClass::from_error_message).map_or(false, |c| c.is_recoverable());
-                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms, "error_message": error_message, "recoverable": recoverable })
+                    AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, error_message, recoverable } => {
+                        // R-v1.0.307: 优先透传事件自带的 recoverable 分类（断路器/工具不存在/
+                        // ask_user 取消等精确值）；旧会话反序列化缺该字段（default=false）时，
+                        // 按 error_message 用 ToolErrorClass 分类兜底，保证可恢复错误中性展示。
+                        let effective_recoverable = *recoverable
+                            || (!success
+                                && error_message.as_deref().map(ToolErrorClass::from_error_message).map_or(false, |c| c.is_recoverable()));
+                        serde_json::json!({ "type": "tool_call_finished", "call_id": call_id, "tool_name": tool_name, "success": success, "duration_ms": duration_ms, "error_message": error_message, "recoverable": effective_recoverable })
                     }
                     AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
                         serde_json::json!({ "type": "tool_executed", "tool_name": tool_name, "result": result, "is_error": is_error })

@@ -49,6 +49,8 @@ const makeEvent = (partial: Partial<AgentStreamEvent> & { type: string }): Agent
     tool_args: partial.tool_args,
     call_id: partial.call_id,
     success: partial.success,
+    error_message: partial.error_message,
+    recoverable: partial.recoverable,
     tools: partial.tools,
     line: partial.line,
     model_name: partial.model_name,
@@ -383,6 +385,53 @@ describe("rebuildDisplayItemsFromEvents", () => {
     ]);
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({ type: "tool_call", status: "success" });
+  });
+
+  it("tool_call_finished 失败时透传 errorReason 与 recoverable 分类", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({
+        type: "tool_call_started",
+        call_id: "call-1",
+        tool_name: "read_file",
+      }),
+      makeEvent({
+        type: "tool_call_finished",
+        call_id: "call-1",
+        tool_name: "read_file",
+        success: false,
+        error_message: "文件不存在: E:/a/b.txt",
+        recoverable: true,
+      }),
+    ]);
+    expect(items[0]).toMatchObject({
+      type: "tool_call",
+      status: "error",
+      errorReason: "文件不存在: E:/a/b.txt",
+      recoverable: true,
+    });
+  });
+
+  it("tool_call_finished 失败且无 recoverable 时映射为 false（致命错误红色展示）", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({
+        type: "tool_call_started",
+        call_id: "call-1",
+        tool_name: "run_command",
+      }),
+      makeEvent({
+        type: "tool_call_finished",
+        call_id: "call-1",
+        tool_name: "run_command",
+        success: false,
+        error_message: "命令执行超时",
+      }),
+    ]);
+    expect(items[0]).toMatchObject({
+      type: "tool_call",
+      status: "error",
+      errorReason: "命令执行超时",
+      recoverable: false,
+    });
   });
 
   it("done 事件将残留 running 工具卡片标记为 interrupted", () => {

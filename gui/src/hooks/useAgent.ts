@@ -204,6 +204,8 @@ export function useAgent() {
           success: agentEvent.data?.success,
           duration_ms: agentEvent.data?.duration_ms,
           error_message: agentEvent.data?.error_message,
+          // v1.0.307: 透传后端 ToolCallFinished 的 recoverable 分类（可恢复错误中性展示）
+          recoverable: agentEvent.data?.recoverable,
           stream_type: agentEvent.data?.stream_type,
           line: agentEvent.data?.line,
           messages_before: agentEvent.data?.messages_before,

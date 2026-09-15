@@ -4,6 +4,43 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.307] - 2026-09-16
+
+### 修复一：工具调用失败的根本原因（举一反三彻底解决）
+
+分析 00:53 后会话记录发现 5 处工具调用失败，根因集中在两类参数问题，已从根上修复：
+
+- **`read_file` 只传 `end_line` 漏传 `start_line`**（3 次失败）：此前硬报"end_line 需要搭配
+  start_line"，现在与 `read_file_lines` 对齐——只给 `end_line` 时默认 `start_line=1`
+  （从头读到 end_line），并同步补齐 `start`/`end`/`line_count` 别名，模型换参数名
+  也能首次调用成功。
+- **路径参数名用 `file` 别名**（`search_in_file` 失败）：`get_path_arg` /
+  `get_optional_path_arg` 此前只认 `path`/`file_path`，现补 `file` 别名，所有走该入口的
+  20+ 路径工具（read_file/write_file/edit_file/search_in_file 等）一并受益。
+- 臆造路径（如 `HomController.php`）失败：工具已自带相似文件建议，无需修改。
+
+**文件**：`crates/cncoder-tools/src/executor.rs`（execute_read_file 行范围解析、
+get_path_arg/get_optional_path_arg、新增 3 个单测）。
+
+### 修复二：工具调用失败原因始终显示（不再只显示"读xxx未成功"中性文案）
+
+根因：后端 `ToolCallFinished` 事件从未发送 `recoverable` 分类字段，前端所有失败都被当作
+致命错误红色展示，且部分路径 errorReason 透传不完整，导致失败时只能看到
+"读{路径}未成功"这类兜底文案而看不到真实原因。本次全链路打通：
+
+- 后端 `AgentStreamEvent::ToolCallFinished` 新增 `recoverable: bool` 字段
+  （`#[serde(default)]` 兼容旧会话），10 处构造点全部透传精确分类（可恢复错误如参数无效/
+  文件不存在/工具不存在/断路器瞬时 = 中性样式，致命错误 = 红色警示）。
+- Tauri 事件序列化层（实时 + 会话回放两处）优先透传事件自带 `recoverable`，旧会话
+  缺少该字段时按 `error_message` 用 `ToolErrorClass` 分类兜底。
+- 前端 `useAgent` 透传 `recoverable`；`chatTransformers` 两条事件路径（流式 append +
+  会话重建）都透传 `errorReason` 与 `recoverable`，保证失败卡片始终优先展示后端
+  具体失败原因（已清洗冗余前缀），仅当确无原因时才回退中性文案。
+
+**文件**：`crates/cncoder-core/src/agent.rs`、`gui/src-tauri/src/lib.rs`、
+`gui/src/hooks/useAgent.ts`、`gui/src/utils/chatTransformers.ts`、
+`gui/src/utils/chatTransformers.test.ts`（新增 2 个前端单测）。
+
 ## [CLI/GUI 1.0.306] - 2026-09-16
 
 ### 优化：用户输入原文显示，不再做 Markdown 格式化

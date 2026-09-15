@@ -3875,10 +3875,14 @@ fn get_string_arg<'a>(args: &'a serde_json::Value, key: &str) -> ToolResult<&'a 
 fn get_path_arg(args: &serde_json::Value) -> ToolResult<&str> {
     args.get("path")
         .or_else(|| args.get("file_path"))
+        // R-v1.0.307：模型常把文件路径参数写成 `file`（search_in_file/inspect 等工具
+        // 的自然命名），而 schema 只声明 path / file_path，导致"缺少路径参数"。
+        // 作为所有路径工具共用入口，这里补 file 别名，从根上消除这一整类误报。
+        .or_else(|| args.get("file"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArguments {
             tool: String::new(),
-            message: "缺少必需的路径参数 (path 或 file_path)".to_string(),
+            message: "缺少必需的路径参数 (path / file_path / file)".to_string(),
         })
 }
 
@@ -3886,6 +3890,7 @@ fn get_path_arg(args: &serde_json::Value) -> ToolResult<&str> {
 fn get_optional_path_arg(args: &serde_json::Value) -> Option<&str> {
     args.get("path")
         .or_else(|| args.get("file_path"))
+        .or_else(|| args.get("file"))
         .and_then(|v| v.as_str())
 }
 
@@ -4491,11 +4496,16 @@ async fn execute_read_file(
 
     // ── 参数解析前置（offset/limit/start_line/end_line）：供大文件预检与行切片使用 ──
     // 支持 offset/limit 按行读取（0-based）；同时兼容 start_line/end_line（1-based），
-    // 借鉴 jcode read 的两种行范围风格，二者不可混用
+    // 借鉴 jcode read 的两种行范围风格，二者不可混用。
+    // R-v1.0.307 对齐 read_file_lines：start_line 兼容 start 别名、end_line 兼容 end 别名、
+    // limit 兼容 line_count 别名，避免模型换个参数名就报"缺少必需参数"。
     let offset_arg = get_optional_u64_arg(args, "offset");
-    let limit_arg = get_optional_u64_arg(args, "limit");
-    let start_line_arg = get_optional_u64_arg(args, "start_line");
-    let end_line_arg = get_optional_u64_arg(args, "end_line");
+    let limit_arg = get_optional_u64_arg(args, "limit")
+        .or_else(|| get_optional_u64_arg(args, "line_count"));
+    let start_line_arg = get_line_range_arg(args, "start_line")
+        .or_else(|| get_line_range_arg(args, "start"));
+    let end_line_arg = get_line_range_arg(args, "end_line")
+        .or_else(|| get_line_range_arg(args, "end"));
 
     // R47-健壮性根因修复：模型偶尔把 1-based（start_line/end_line）与 0-based（offset/limit）
     // 两种行范围风格同时传入。此前直接抛 InvalidArguments 硬报错，会打断本可推进的任务、
@@ -4505,15 +4515,14 @@ async fn execute_read_file(
     //   ③ 否则给了 start_line → 按 start_line..start_line+limit（1-based）；
     //   ④ 均未给 → 整读。
     // 任何"混用"组合都能得到一个合法范围，不再因两风格并存而失败。
+    // R-v1.0.307（与 read_file_lines 对齐）：只给 end_line 而漏传 start_line 时，
+    //   默认 start_line=1（从头读到 end_line），而不是硬报错——模型常漏传，
+    //   报错只会诱发来回重试。
     let (offset, limit) = if let Some(with_end) = end_line_arg {
         let sl = match start_line_arg {
             Some(v) if v >= 1 => v,
-            _ => {
-                return Err(ToolError::InvalidArguments {
-                    tool: "read_file".to_string(),
-                    message: "读取范围：end_line 需要搭配 start_line（1-based）使用".to_string(),
-                });
-            }
+            // 只给了 end_line：默认从第 1 行读到 end_line
+            _ => 1,
         };
         if with_end == 0 {
             return Err(ToolError::InvalidArguments {
@@ -16747,6 +16756,26 @@ mod tests {
         );
     }
 
+    /// R-v1.0.307 回归：模型用 `file` 作为路径参数名（search_in_file/inspect 的自然命名）
+    /// 时，get_path_arg 应识别为路径别名，不再报"缺少必需的路径参数"。
+    #[tokio::test]
+    async fn test_read_file_accepts_file_alias_for_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("alias.txt");
+        std::fs::write(&f, "hello alias").unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 仅传 `file`（无 path / file_path）也应成功读取
+        let result = executor
+            .execute("read_file", &serde_json::json!({ "file": "alias.txt" }))
+            .await;
+        assert!(result.is_ok(), "file 别名应生效: {:?}", result.err());
+        let content = result.unwrap().content.unwrap_or_default();
+        assert!(content.contains("hello alias"), "应读到文件内容: {}", content);
+    }
+
     // ── JSON Schema 验证测试 ──
 
     #[tokio::test]
@@ -21659,6 +21688,62 @@ mod tests {
         let content = result.content.unwrap();
         assert!(content.contains("a2") && content.contains("a3") && content.contains("a4"), "应读取第 2-4 行: {}", content);
         assert!(!content.contains("a5"));
+    }
+
+    /// R-v1.0.307 回归（与 read_file_lines 对齐）：模型只传 end_line 而漏传 start_line 时，
+    /// 默认 start_line=1（从头读到 end_line），不再硬报"缺少 start_line"诱发来回重试。
+    #[tokio::test]
+    async fn test_read_file_end_only_defaults_start_to_1() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("endonly.txt");
+        std::fs::write(&f, "l1\nl2\nl3\nl4\nl5").unwrap();
+        let context = test_context(temp_dir.path());
+
+        // 只给 end_line → 从第 1 行读到 end_line（含）
+        let args = serde_json::json!({
+            "file_path": "endonly.txt",
+            "end_line": 3
+        });
+        let result = execute_read_file(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("l1") && content.contains("l2") && content.contains("l3"), "应从第 1 行读到第 3 行: {}", content);
+        assert!(!content.contains("l4"), "不应包含第 4 行: {}", content);
+        assert!(!content.contains("l5"));
+
+        // end_line=0 仍然明确报错
+        let args0 = serde_json::json!({ "file_path": "endonly.txt", "end_line": 0 });
+        assert!(execute_read_file(&args0, &context).await.is_err(), "end_line=0 应报错");
+    }
+
+    /// R-v1.0.307 举一反三：read_file 与 read_file_lines 对齐 start/end/line_count 别名，
+    /// 模型换参数名也能首次调用成功。
+    #[tokio::test]
+    async fn test_read_file_accepts_start_end_line_count_aliases() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("alias2.txt");
+        std::fs::write(&f, "b1\nb2\nb3\nb4\nb5").unwrap();
+        let context = test_context(temp_dir.path());
+
+        // start/end 别名（1-based）
+        let args = serde_json::json!({
+            "file_path": "alias2.txt",
+            "start": 2,
+            "end": 4
+        });
+        let result = execute_read_file(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("b2") && content.contains("b3") && content.contains("b4"), "start/end 别名应读取 2-4 行: {}", content);
+        assert!(!content.contains("b1") && !content.contains("b5"));
+
+        // line_count 别名等价于 limit（offset 0-based）
+        let args2 = serde_json::json!({
+            "file_path": "alias2.txt",
+            "offset": 1,
+            "line_count": 2
+        });
+        let result2 = execute_read_file(&args2, &context).await.unwrap();
+        let content2 = result2.content.unwrap();
+        assert!(content2.contains("b2") && content2.contains("b3") && !content2.contains("b1"), "line_count 别名应读取第 2-3 行: {}", content2);
     }
 
     /// read_file_lines 兼容别名 start/end 与数字字符串表示

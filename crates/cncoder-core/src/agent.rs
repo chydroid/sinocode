@@ -943,6 +943,11 @@ pub enum AgentStreamEvent {
         duration_ms: u64,
         /// 错误信息（失败时填，用于 session 日志诊断）
         error_message: Option<String>,
+        /// 是否为可恢复错误（按 ToolErrorClass.is_recoverable 分类：参数无效/文件不存在/
+        /// 工具不存在/瞬时等）。前端据此用中性样式展示并打印原因，而非红色致命警示。
+        /// 带 default 兼容旧会话反序列化。
+        #[serde(default)]
+        recoverable: bool,
     },
 
     /// 工具执行完成（包含执行结果，用于前端显示工具结果卡片）
@@ -7162,6 +7167,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             success: exec_result.success,
                             duration_ms: exec_result.duration_ms,
                             error_message: error_msg,
+                            recoverable: if exec_result.success {
+                                false
+                            } else {
+                                ToolErrorClass::from_error_message(
+                                    exec_result.error.as_deref().unwrap_or("未知错误")
+                                ).is_recoverable()
+                            },
                         })
                         .await;
 
@@ -7185,6 +7197,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             success: false,
                             duration_ms: 0,
                             error_message: Some(error_str.clone()),
+                            recoverable: ToolErrorClass::from_error_message(&error_str).is_recoverable(),
                         })
                         .await;
 
@@ -8673,6 +8686,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         success: true,
                                         duration_ms: 0,
                                         error_message: None,
+                                        recoverable: false,
                                     })
                                     .await;
                                 // 将用户回答作为 user 消息注入，模型据此继续
@@ -8691,6 +8705,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         success: false,
                                         duration_ms: 0,
                                         error_message: Some("ask_user 被取消或通道关闭".to_string()),
+                                        recoverable: true,
                                     })
                                     .await;
                                 self.transition_to(AgentState::BuildingPrompt, None);
@@ -11503,6 +11518,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             success: false,
                             duration_ms: 0,
                             error_message: Some(format!("工具不存在: {}", tc.function.name)),
+                            // InvalidTool 属可恢复错误（模型可自查工具列表纠正）
+                            recoverable: true,
                         })
                         .await;
 
@@ -13979,6 +13996,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         success: exec_result.success,
                                         duration_ms: exec_result.duration_ms,
                                         error_message: if exec_result.success { None } else { exec_result.error.clone() },
+                                        recoverable: if exec_result.success {
+                                            false
+                                        } else {
+                                            ToolErrorClass::from_error_message(
+                                                exec_result.error.as_deref().unwrap_or("未知错误")
+                                            ).is_recoverable()
+                                        },
                                     })
                                     .await;
 
@@ -14139,6 +14163,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         success: false,
                                         duration_ms: 0,
                                         error_message: Some(err_msg.chars().take(200).collect::<String>()),
+                                        recoverable,
                                     })
                                     .await;
 
@@ -14439,6 +14464,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 success: exec_result.success,
                                 duration_ms: exec_result.duration_ms,
                                 error_message: if exec_result.success { None } else { exec_result.error.clone() },
+                                recoverable: if exec_result.success {
+                                    false
+                                } else {
+                                    ToolErrorClass::from_error_message(
+                                        exec_result.error.as_deref().unwrap_or("未知错误")
+                                    ).is_recoverable()
+                                },
                             })
                             .await;
 
@@ -14713,6 +14745,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 success: false,
                                 duration_ms: 0,
                                 error_message: Some(err_msg.chars().take(200).collect::<String>()),
+                                recoverable,
                             })
                             .await;
 
@@ -18838,6 +18871,8 @@ let compacted_summary_text = match self
                 success: false,
                 duration_ms: 0,
                 error_message: Some(error_msg.clone()),
+                // 断路器瞬时拒绝：可恢复，提示稍后重试
+                recoverable: true,
             })
             .await;
         let error_feedback = format!("工具执行失败: {}", error_msg);

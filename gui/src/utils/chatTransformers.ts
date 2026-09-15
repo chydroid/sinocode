@@ -942,6 +942,7 @@ export function appendEvents(
                 ...item,
                 status: event.success ? "success" : "error",
                 errorReason: event.success ? undefined : (event.error_message || "").trim() || undefined,
+                recoverable: event.success ? undefined : (event.recoverable === true),
               };
               break;
             }
