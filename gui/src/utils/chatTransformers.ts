@@ -57,7 +57,18 @@ export type ChatDisplayItem =
       /** 用户消息附带的多模态图像（media_type + base64 data），UI 展示缩略图 */
       images?: Array<{ media_type: string; data: string }>;
     }
-  | { type: "assistant"; content: string; reasoning?: string; timestamp?: string }
+  | {
+      type: "assistant";
+      content: string;
+      reasoning?: string;
+      timestamp?: string;
+      /**
+       * 仅当该助手消息是**本轮真正的最后一条总结**（run 结束/收官时由 done/finalize 明确标记）为 true。
+       * 用途：防止模型在任务中段自行输出 `<summary-start>`（如逐阶段进度总结）被误渲染成「任务完成」卡片。
+       * 只有在显示为 true 的收尾总结上才显示「任务完成」标题/分隔线，中间消息一律按普通文本渲染。
+       */
+      isTurnFinal?: boolean;
+    }
   | ToolCallDisplayItem
   | AskUserDisplayItem
   | {
@@ -690,17 +701,17 @@ export function rebuildDisplayItemsFromEvents(
   // 陈述误判为总结；模型已输出该标志时不再重复注入。
   if (summaryAssistantIdx !== -1) {
     const last = items[summaryAssistantIdx];
-    // R40-FIX(中断标记泄露)：已有 <summary-start> 或 <interrupt-start>（中断总结）
-    // 前缀时均不再注入，否则给中断总结前置 <summary-start> 会被 splitSummaryContent
-    // 切入 leadIn 并在渲染时裸露显示。
-    if (
+    const shouldInject =
       last.type === "assistant" &&
       !last.content.trimStart().startsWith("<summary-start>") &&
-      !last.content.trimStart().startsWith("<interrupt-start>")
-    ) {
+      !last.content.trimStart().startsWith("<interrupt-start>");
+    // 无论是否已带 summary 标记，都明确标记为真正的收尾总结；
+    // 使重载会话也能用 isTurnFinal 精准识别最终总结，而非任何含标记的中间消息。
+    if (last.type === "assistant") {
       items[summaryAssistantIdx] = {
         ...last,
-        content: `<summary-start>\n${last.content}`,
+        isTurnFinal: true,
+        ...(shouldInject ? { content: `<summary-start>\n${last.content}` } : {}),
       };
     }
   }
@@ -984,16 +995,15 @@ export function appendEvents(
               .find((i) => newItems[i].type === "assistant");
             if (lastAssistantIdx !== undefined) {
               const last = newItems[lastAssistantIdx];
-              // R40-FIX(中断标记泄露)：中断总结（<interrupt-start>）已自带标志，
-              // 再前置 <summary-start> 会导致标记切入 leadIn 裸露显示，跳过注入。
-              if (
-                last.type === "assistant" &&
-                !last.content.trimStart().startsWith("<summary-start>") &&
-                !last.content.trimStart().startsWith("<interrupt-start>")
-              ) {
+              if (last.type === "assistant") {
+                const shouldInject =
+                  !last.content.trimStart().startsWith("<summary-start>") &&
+                  !last.content.trimStart().startsWith("<interrupt-start>");
                 newItems[lastAssistantIdx] = {
                   ...last,
-                  content: `<summary-start>\n${last.content}`,
+                  // 标记为真正的收尾总结（done 分支才设置，避免渲染期竞态误判）
+                  isTurnFinal: true,
+                  ...(shouldInject ? { content: `<summary-start>\n${last.content}` } : {}),
                 };
               }
             }
@@ -1143,16 +1153,16 @@ export function finalizeFinishedTurn(
       .find((i) => out[i].type === "assistant");
     if (lastAssistantIdx !== undefined) {
       const last = out[lastAssistantIdx];
-      if (
-        last.type === "assistant" &&
-        !last.content.trimStart().startsWith("<summary-start>") &&
-        !last.content.trimStart().startsWith("<interrupt-start>")
-      ) {
-        // last 已收窄为 assistant 变体，直接用其构造替换项，避免索引访问重新展开为联合类型
+      if (last.type === "assistant") {
+        const shouldInject =
+          !last.content.trimStart().startsWith("<summary-start>") &&
+          !last.content.trimStart().startsWith("<interrupt-start>");
+        // 明确标记为真正的收尾总结（无论模型是否已自带 summary 标记）
         const copy = out.slice();
         copy[lastAssistantIdx] = {
           ...last,
-          content: `<summary-start>\n${last.content}`,
+          isTurnFinal: true,
+          ...(shouldInject ? { content: `<summary-start>\n${last.content}` } : {}),
         };
         out = copy;
       }

@@ -346,23 +346,33 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
   content,
   isStreaming,
   streamingLikelySummary,
+  isTurnFinal = false,
 }: {
   content: string;
   isStreaming: boolean;
   streamingLikelySummary?: boolean;
+  /**
+   * 仅当该助手消息是本轮真正收尾总结（done/finalize 明确标记）才为 true。
+   * 用于精确识别「任务完成」总结，避免模型在任务中段自己输出 `<summary-start>`
+   * 包裹的进度/阶段性总结（progressive summary）被误渲染成「任务完成」卡片。
+   */
+  isTurnFinal?: boolean;
 }) {
   const { t } = useI18n();
   // R-FIX(任务一启动即误判完成)：模型常拿 `<summary-start>` 包装任务**早期**的计划/进展
-  // （如"## 全面代码审查计划"），旧逻辑只看内容是否含该标签就渲染"任务完成"卡片。
-  // v1.0.300 修复：移除 isFinalAssistantMessage 守卫——它在 renderItems 竞态下会误判
-  // （如 streaming bubble 残留、done 事件未被正确 flush），导致真正的总结消息被当成
-  // 普通文本渲染（关闭重开才恢复）。finalizeFinishedTurn 已作为独立兜底：它只给
-  // "工具调用之后的最后一个助手消息"注入 summary-start 标签，且模型在中间位置自己输出
-  // summary-start 的情况极低（progressive summary 场景），渲染为总结卡片也无大碍。
-  // 因此现在只要 hasSummaryTag 为 true 就按总结渲染。
+  // （如"## 全面代码审查计划"）。旧逻辑只看内容是否含该标签就渲染"任务完成"卡片。
+  // v1.0.300 曾引入 isFinalAssistantMessage 守卫，但它在 renderItems 竞态下会误判，
+  // 导致真正的总结消息被当成普通文本渲染（关闭重开才恢复）。
+  // 本版（v1.0.305 起）改用「done/finalize 时显式打标 isTurnFinal」的稳定方案：
+  //   只在收尾时对真正的最后一条助手消息设置 isTurnFinal=true，从而：
+  //   - 中间模型自带的 `<summary-start>` 进度总结 → 不显示「任务完成」卡片（按普通文本）；
+  //   - 真正的收尾总结 → 正常显示「任务完成」卡片，且不受渲染期竞态影响（标记提前打好）。
   const hasSummaryTag = isTaskSummaryContent(content);
-  const isSummary = hasSummaryTag;
-  const isInterrupt = isSummary && isInterruptSummaryContent(content);
+  // 仅「真正收尾」的普通总结（isTurnFinal）或「中断总结」（interrupt-start 属终极停点）渲染为总结卡片；
+  // 中间模型自带的 <summary-start> 进度总结不会误渲染成「任务完成」。
+  const isInterruptContent = isInterruptSummaryContent(content);
+  const isSummary = hasSummaryTag && (isTurnFinal || isInterruptContent);
+  const isInterrupt = isSummary && isInterruptContent;
   const summaryParts = isSummary ? splitSummaryContent(content) : null;
   const lines = content.split("\n");
 
@@ -1334,7 +1344,8 @@ const MessageItem = memo(
                 content={item.content}
                 isStreaming={!!isStreaming}
                 streamingLikelySummary={streamingLikelySummary}
-                              />
+                isTurnFinal={item.isTurnFinal}
+              />
             </div>
             <div className="flex items-center gap-2 mt-0.5">
               {assistantTime && !isStreaming && (

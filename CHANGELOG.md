@@ -4,6 +4,36 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.305] - 2026-09-15
+
+### 修复一：`search_session_history` 工具找不到压缩后的历史内容
+
+**根因**：上下文压缩会改写持久化的 `messages` 数组，把长对话折叠成一条 summary user 消息；
+但真正的内容仍完整保留在会话的 **events 账本**（`User`/`InferenceComplete`/`CompactionPerformed`）中。
+旧实现只扫描 `data.messages`，所以模型用关键词（如"32 个问题"）搜索压缩后的内容时永远落空。
+
+**修复**（`crates/cncoder-core/src/session_store.rs`）：
+- `search_history` 重写为同时搜索 `messages` 与 `events` 两个来源；
+- 新增 `collect_history_matches`：扫描 messages，以及 events 中的 `User`、`InferenceComplete`、
+  `CompactionPerformed`（summary + source），按 `(role, text)` 去重；
+- 新增 char-safe 的 `make_history_snippet`（`is_char_boundary()` 防护，杜绝 v1.0.303 的 Unicode 越界）；
+- 目标会话无命中且未指定 session_id 时，跨多个最近会话 fallback；
+- 新增 4 个单测（含"仅存在于 events 的内容可被搜索"用例）。
+
+### 修复二：任务中途出现"任务完成"总结卡片后又继续调用工具
+
+**根因**：模型经常拿 `<summary-start>` 包裹任务**中途**的阶段性/计划总结。旧判定只看内容是否
+含该标签就渲染成"任务完成"卡片，导致出现"summary → read_file/run_command 继续干活"的割裂现象。
+v1.0.300 曾用 `isFinalAssistantMessage` 守卫修复，但它在渲染期竞态下会误判真正的总结。
+
+**修复**（`gui/src/utils/chatTransformers.ts`、`gui/src/components/ChatPanel.tsx`）：
+- 新增 `isTurnFinal` 显式标记：仅在 `done`（run 收官）、会话重载最终的 assistant、以及
+  `finalizeFinishedTurn` 兜底路径三处，对**真正的最后一条**助手消息打标；
+- `CollapsibleAssistantContent` 改为 `isSummary = hasSummaryTag && (isTurnFinal || isInterruptContent)`：
+  中途带 summary 标记的助手消息按普通文本渲染，只有真正的收尾总结（或中断总结）才显示"任务完成"卡片；
+- 标记在 done/finalize 时提前打好，彻底规避渲染期竞态；
+- 新增 3 个前端单测（done / rebuild / finalize 三条路径分别验证）。
+
 ## [CLI/GUI 1.0.304] - 2026-09-15
 
 ### 修复：Windows "立即安装并重启"用 PowerShell Start-Process 彻底脱离父进程

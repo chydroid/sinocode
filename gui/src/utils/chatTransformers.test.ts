@@ -1227,6 +1227,64 @@ describe("appendEvents", () => {
     expect(strippedBody).toContain("功能已实现");
   });
 
+  it("v1.0.305：done 仅对真正的收尾助手消息打标 isTurnFinal=true", () => {
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "帮我重构" }),
+      makeEvent({ type: "tool_call_started", tool_name: "read_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "read_file", success: true }),
+      makeEvent({ type: "token", content: "第一阶段已核对" }),
+      makeEvent({ type: "tool_call_started", tool_name: "edit_file", call_id: "c2" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c2", tool_name: "edit_file", success: true }),
+      makeEvent({ type: "token", content: "<summary-start>\n## 任务完成\n重构完成\n</summary-end>" }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    // 有 2 条助手消息：中间进度陈述 + 收尾总结
+    expect(assistants.length).toBeGreaterThanOrEqual(2);
+    // 只有最后一条（收尾总结）被标记 isTurnFinal，中间进度陈述不被标记
+    const last = assistants[assistants.length - 1];
+    expect(last.isTurnFinal).toBe(true);
+    assistants.slice(0, -1).forEach((m) => expect(m.isTurnFinal).not.toBe(true));
+  });
+
+  it("v1.0.305：rebuild 路径同样只对收尾助手消息打标 isTurnFinal", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "user", content: "帮我改功能" }),
+      makeEvent({ type: "tool_call_started", tool_name: "edit_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "edit_file", success: true }),
+      makeEvent({ type: "token", content: "中间进度…" }),
+      makeEvent({ type: "inference_complete", content: "最后收尾总结，任务完成\n</summary-end>" }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    const last = assistants[assistants.length - 1];
+    // 收尾助手消息被注入 <summary-start> 且打标 isTurnFinal
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(true);
+    expect(last.isTurnFinal).toBe(true);
+    // 中间进度陈述未被标记
+    assistants.slice(0, -1).forEach((m) => expect(m.isTurnFinal).not.toBe(true));
+  });
+
+  it("v1.0.305：finalizeFinishedTurn 兜底路径为收尾助手消息打标 isTurnFinal", () => {
+    // 模拟无 done 事件的收尾：工具调用 + 未带 summary 标记的总结文本已入 items
+    const base: ChatDisplayItem[] = [
+      { type: "user", content: "帮我修复 bug" },
+      { type: "tool_call", call_id: "c1", tool_name: "edit_file", status: "success" },
+      { type: "assistant", content: "bug 已修复" },
+    ];
+    const finalized = finalizeFinishedTurn(base);
+    const assistants = finalized.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    const last = assistants[assistants.length - 1];
+    expect(last.isTurnFinal).toBe(true);
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(true);
+  });
+
   it("正常流式：inference_complete 内容已由 token 承载时不重复渲染", () => {
     // 正常流程中正文已通过 token 事件流式输出，inference_complete 只是标记，
     // 不应把完整正文再渲染一遍导致重复
@@ -1506,12 +1564,12 @@ describe("backfillOriginalTimestamps", () => {
   });
 
   it("finalizeFinishedTurn：done 已正常处理时是 no-op（不重复注入/统计）", () => {
-    // 模拟 done 分支已工作的结果：最后一个 assistant 已带 <summary-start>，
-    // 且已有 📊 统计行与 task_summary 卡片。
+    // 模拟 done 分支已工作的结果：最后一个 assistant 已带 <summary-start> 且已打标 isTurnFinal，
+    // 且已有 📊 统计行与 task_summary 卡片 → finalize 应为真正 no-op。
     const base: ChatDisplayItem[] = [
       { type: "user", content: "帮我改功能" },
       { type: "tool_call", call_id: "c1", tool_name: "edit_file", status: "success" },
-      { type: "assistant", content: "<summary-start>\n## 任务完成\n功能已实现" },
+      { type: "assistant", content: "<summary-start>\n## 任务完成\n功能已实现", isTurnFinal: true },
       { type: "system", content: "📊 本轮对话：输入100 / 输出50 tokens，1 次工具调用" },
       { type: "task_summary" },
     ];
