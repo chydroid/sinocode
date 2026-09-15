@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.291] - 2026-09-15
+
+### 修复：read_file_lines 缺 start_line 时硬报错，导致工具调用失败
+
+针对今天 10 点后会话（PHP 考试站项目）暴露的工具调用失败做根治——**不靠重试兜底，保证首次调用即成功**。排查该会话工具调用失败共 5 处，逐一处置：
+
+- **修复：`read_file_lines` 只传 `end_line` 而漏传 `start_line` 时硬报"缺少必需参数"**。[executor.rs](crates/cncoder-tools/src/executor.rs) 的 `execute_read_file_lines` 此前把 `start_line` 视为必需，模型多次只传 `end_line`+`file_path` 便整体失败（本次会话 3 处）。现按"调和而非拒绝"原则：只给 `end_line` 时把 `start_line` 默认到 1（从头读到 `end_line`），仅 `start_line` 与 `end_line` 都缺才报错。新增回归测试 `test_read_file_lines_end_only_defaults_start_to_1`。
+- **codegraph_explore `database disk image is malformed`（1 处）**：根因（主表并发写坏）与查询工具自愈重试已在 1.0.289 修复并纳入写锁，`codegraph_explore` 已走 `run_codegraph_query` 自愈入口；本会话发生在修复版本部署前，当前代码已覆盖，无需新增改动。
+- **read_file 臆造路径 `src/Core/Controller.php`（1 处）**：属模型路径猜测，`read_file` 已具备"文件不存在时给出相似文件建议"的恢复能力，不属工具 bug。
+
 ## [CLI/GUI 1.0.290] - 2026-09-15
 
 ### 修复：自动更新安装失败（安装环节没反应）+ 更新功能跨平台化

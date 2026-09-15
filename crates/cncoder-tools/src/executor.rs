@@ -12180,33 +12180,41 @@ async fn execute_read_file_lines(
 ) -> ToolResult<ToolExecutionResult> {
     let file_path = get_path_arg(args)?;
 
-    // 行范围参数解析（兼容多组别名，按"能力最强"优先）：
-    //   首选：start_line / end_line（read_file_lines 规范参数名）
-    //   别名: start / end
-    //   read_file 风格: offset / limit —— offset 为 0-based 起始行，limit 为读取行数
-    let start_line = get_line_range_arg(args, "start_line")
+    // R-修复：模型经常只传 end_line（+file_path）而漏传 start_line，此前直接硬报
+    //    "缺少必需参数 start_line"，与"调和而非拒绝"的既有原则相悖。这里在"只给 end_line"
+    //    时把 start_line 默认到 1（从头读到 end_line），保证首次调用即成功，避免模型来回重试。
+    let start_line_arg = get_line_range_arg(args, "start_line")
         .or_else(|| get_line_range_arg(args, "start"))
         // 退化：read_file 风格 offset（0-based）→ 1-based start
         .or_else(|| get_line_range_arg(args, "offset").map(|o| o + 1))
-        .or_else(|| get_line_range_arg(args, "offset_line").map(|o| o + 1))
-        .ok_or_else(|| ToolError::InvalidArguments {
-            tool: "read_file_lines".to_string(),
-            message: "缺少必需参数 start_line（或别名 start / offset）".to_string(),
-        })?;
+        .or_else(|| get_line_range_arg(args, "offset_line").map(|o| o + 1));
 
     // end_line 解析：
     //   1) 显式 end_line / end；
-    //   2) 退化为 limit / line_count（与 offset 组合：end = start + limit - 1）；
-    //   3) 均无 → 只读 start 起始的 1 行（上限由下方 min(total_lines) 兜底，避免越界）。
-    let end_line =
-        get_line_range_arg(args, "end_line")
-            .or_else(|| get_line_range_arg(args, "end"))
-            .or_else(|| {
-                get_line_range_arg(args, "limit")
-                    .or_else(|| get_line_range_arg(args, "line_count"))
-                    .map(|lim| start_line + lim.saturating_sub(1))
-            })
-            .unwrap_or(start_line);
+    let end_line_arg = get_line_range_arg(args, "end_line")
+        .or_else(|| get_line_range_arg(args, "end"));
+
+    // 统一决定起始行：给了 start → 用它；只给 end → 从 1 开始；否则报缺参。
+    let start_line = match start_line_arg {
+        Some(s) => s,
+        None if end_line_arg.is_some() => 1,
+        None => {
+            return Err(ToolError::InvalidArguments {
+                tool: "read_file_lines".to_string(),
+                message: "缺少必需参数 start_line（或别名 start / offset）".to_string(),
+            });
+        }
+    };
+
+    // 统一决定结束行：显式 end → 用它；否则退化为 limit / line_count（end = start + limit - 1）；
+    // 都无 → 只读 start 起始的 1 行（上限由下方 min(total_lines) 兜底，避免越界）。
+    let end_line = end_line_arg
+        .or_else(|| {
+            get_line_range_arg(args, "limit")
+                .or_else(|| get_line_range_arg(args, "line_count"))
+                .map(|lim| start_line + lim.saturating_sub(1))
+        })
+        .unwrap_or(start_line);
 
     if start_line == 0 || end_line == 0 {
         return Err(ToolError::InvalidArguments {
@@ -21577,6 +21585,33 @@ mod tests {
         let result3 = execute_read_file_lines(&args3, &context).await.unwrap();
         let content3 = result3.content.unwrap();
         assert!(content3.contains("l5") && !content3.contains("l6"), "仅 start_line 应默认读该行: {}", content3);
+    }
+
+    /// 回归：模型只传 end_line（+file_path）而漏传 start_line → 默认从第 1 行读到 end_line，
+    /// 保证首次调用即成功，不再硬报"缺少必需参数 start_line"。
+    #[tokio::test]
+    async fn test_read_file_lines_end_only_defaults_start_to_1() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("endo.txt");
+        std::fs::write(&f, "l1\nl2\nl3\nl4\nl5").unwrap();
+
+        let context = test_context(temp_dir.path());
+        // 真实失败形态：{ end_line, file_path }，无 start_line
+        let args = serde_json::json!({ "file_path": "endo.txt", "end_line": 3 });
+        let result = execute_read_file_lines(&args, &context).await.unwrap();
+        let content = result.content.unwrap();
+        assert!(content.contains("l1"), "缺 start_line 应从第 1 行读: {}", content);
+        assert!(content.contains("l2"));
+        assert!(content.contains("l3"));
+        assert!(!content.contains("l4"), "end_line=3 不应含第 4 行: {}", content);
+        assert!(!content.contains("l5"), "end_line=3 不应含第 5 行: {}", content);
+
+        // 字符串形式的 end_line 同样兜底
+        let args2 = serde_json::json!({ "path": "endo.txt", "end": "2" });
+        let result2 = execute_read_file_lines(&args2, &context).await.unwrap();
+        let content2 = result2.content.unwrap();
+        assert!(content2.contains("l1") && content2.contains("l2") && !content2.contains("l3"),
+            "end 别名缺 start 也应从头读: {}", content2);
     }
 
     /// v1.0.224：read_file_lines 起始行越界 → 报错并附合法范围（而非静默返回空结果）
