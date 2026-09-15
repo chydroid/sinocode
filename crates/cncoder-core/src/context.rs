@@ -2287,17 +2287,14 @@ impl ContextManager {
     /// 修复：Agent 循环直接向 `self.messages` 追加消息，`budget.used` 仅在
     /// 会话恢复/压缩时重建，导致 `needs_compaction`/`should_auto_compact`
     /// 基于过期数据永不触发。此方法直接基于实际消息估算，确保压缩正常触发。
+    ///
+    /// 压缩阈值唯一取自用户设置的 `compaction_threshold`（经 AgentLoopConfig
+    /// 传入）。此前附加的 `usage_ratio >= auto_compact_threshold`（0.92 × 模型
+    /// 硬编码窗口）属于"另外设置"，无视用户配置，导致压缩过早、过于频繁——
+    /// 已移除，仅以配置阈值为准。
     pub fn needs_compaction_for_messages(&self, messages: &[ChatMessage]) -> bool {
         let estimated = Self::estimate_messages_tokens(messages);
-        if estimated > self.builder.compaction_threshold() {
-            return true;
-        }
-        let budget = self.builder.budget();
-        if budget.total_capacity == 0 {
-            return false;
-        }
-        let usage_ratio = estimated as f64 / budget.total_capacity as f64;
-        usage_ratio >= self.auto_compact_threshold
+        estimated > self.builder.compaction_threshold()
     }
 
     /// 估算消息列表的 Token 数（公开包装 estimate_messages_tokens）

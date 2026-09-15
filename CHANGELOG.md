@@ -4,6 +4,14 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.293] - 2026-09-15
+
+### 修复：上下文压缩过于频繁
+
+修复用户 14:05 之后观察到的上下文压缩频繁触发问题。此前压缩触发条件除用户设置的压缩阈值外，还附带了一个"额外设置"的比例阈值：当消息估算 Token 达到**模型硬编码上下文窗口的 92%**（`auto_compact_threshold`）时也会触发压缩。由于模型窗口（如 128k/200k）远小于用户配置的上下文窗口，该比例会无视用户设置提前、频繁触发压缩。
+
+现改为**压缩阈值唯一取自用户设置中的 `compaction_threshold`**（经由 `AgentLoopConfig` 传入），移除按模型窗口比例触发的附加条件，仅当估算 Token 超过该配置阈值时才执行压缩。
+
 ## [CLI/GUI 1.0.292] - 2026-09-15
 
 ### 修复：工具调用失败原因重复显示两次
