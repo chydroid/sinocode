@@ -14,6 +14,7 @@ import {
   fallbackToolErrorText,
   formatElapsedSuffix,
   finalizeFinishedTurn,
+  isTerminalCompletionContent,
 } from "./chatTransformers";
 import { splitSummaryContent, stripSummaryMarkers } from "./summary";
 import type { AgentStreamEvent } from "../hooks/useAgent";
@@ -1664,5 +1665,67 @@ describe("backfillOriginalTimestamps", () => {
     );
     expect(stats).toHaveLength(1);
     expect(stats[0].content).toContain("输入88");
+  });
+});
+
+describe("isTerminalCompletionContent", () => {
+  // 阶段性小结（仍要继续动手）→ 判定为非终态，避免误报「任务完成」
+  it("英文延续意图（Let me verify/check …）判为非终态", () => {
+    expect(
+      isTerminalCompletionContent("All three items are complete. Let me verify the backup directory issue is actually correct")
+    ).toBe(false);
+    expect(isTerminalCompletionContent("Let me check the current file state first")).toBe(false);
+    expect(isTerminalCompletionContent("Now I'll review the remaining references")).toBe(false);
+    expect(isTerminalCompletionContent("I need to confirm __DIR resolves correctly")).toBe(false);
+  });
+
+  it("中文延续意图（接下来/现在处理/我还要…）判为非终态", () => {
+    expect(isTerminalCompletionContent("P1-1 基本完成。现在处理 P1-2（备份目录多退一级）。")).toBe(false);
+    expect(isTerminalCompletionContent("P2-1 done，接下来我要先验证一下逻辑。")).toBe(false);
+    expect(isTerminalCompletionContent("我马上要去处理剩余的问题。")).toBe(false);
+  });
+
+  it("明确的未完成项信号判为非终态", () => {
+    expect(isTerminalCompletionContent("已完成大部分，把剩下的 bug 修复完即可")).toBe(false);
+    expect(isTerminalCompletionContent("All three P1/P2 items are complete. Let me run a final syntax check")).toBe(false);
+  });
+
+  it("真正的最终收尾总结判为终态", () => {
+    expect(isTerminalCompletionContent("Bug 已修复，测试全部通过。")).toBe(true);
+    expect(isTerminalCompletionContent("## 任务完成\n功能已实现并验证")).toBe(true);
+    expect(isTerminalCompletionContent("全部完成，已提交。")).toBe(true);
+    expect(isTerminalCompletionContent("答案是 42")).toBe(true);
+  });
+});
+
+describe("finalizeFinishedTurn 防误报（v1.0.313）", () => {
+  it("阶段性小结（仍要继续动手）不渲染任务完成卡片，但统计行仍补", () => {
+    // 复现用户反馈：模型口称完成却又紧跟 "Let me verify..." 继续动手，
+    // 旧逻辑把它打成 isTurnFinal 并弹「任务完成」卡片（实为误报）。
+    const base: ChatDisplayItem[] = [
+      { type: "user", content: "修复全部 P1/P2 bug" },
+      { type: "tool_call", call_id: "c1", tool_name: "edit_file", status: "success" },
+      { type: "assistant", content: "All three items are complete. Let me verify the backup directory issue is actually correct" },
+    ];
+    const finalized = finalizeFinishedTurn(base, {
+      total_input_tokens: 900,
+      total_output_tokens: 400,
+      total_cost_usd: 0.0001,
+      tool_call_count: 1,
+      iteration_count: 5,
+    });
+    const assistants = finalized.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    const last = assistants[assistants.length - 1];
+    // 不判为收尾：不注入 <summary-start>、不打 isTurnFinal → 不渲染「任务完成」标题（按普通文本展示）
+    expect(last.isTurnFinal).toBeUndefined();
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(false);
+    // 统计行仍补（不影响可用性）与文件变更卡片仍保留
+    const stats = finalized.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "system" }> =>
+        i.type === "system" && i.content.startsWith("📊")
+    );
+    expect(stats).toHaveLength(1);
   });
 });

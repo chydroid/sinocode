@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.313] - 2026-09-17
+
+### 修复：任务执行中的"阶段性小结"被误报为"任务完成"
+- 现象：多轮大任务中，模型中途输出"已完成 xxx 但仍要继续动手"的阶段性小结（如 "All three items are complete. Let me verify the backup directory..."），被误打上 isTurnFinal 并弹出"任务完成"标题
+- 根因：done/finalize/reload 三处只要该消息是本轮最后一个助手消息，就无条件注入 `<summary-start>`、打 isTurnFinal → isSummary 门控（`hasSummaryTag && isTurnFinal`）判定为任务完成
+- 修复：新增 `isTerminalCompletionContent()` 终态判定，识别"仍要继续动手"的延续意图（Let me verify/check…、Now I'll…、I need to…、接下来/现在要…、把剩下的…）；命中即不入 `<summary-start>`、不打 isTurnFinal，阶段性小结按普通文本展示，不再渲染"任务完成"标题
+- 三处注入点（appendEvents done 分支 / finalizeFinishedTurn / 会话重载）统一应用该门控；token 统计与文件变更卡片不受影响
+- 新增 `isTerminalCompletionContent` 与 finalize 防误报单测
+
 ## [CLI/GUI 1.0.312] - 2026-09-17
 
 ### 工具调用失败——"先读后改"机制（消除盲猜编辑）

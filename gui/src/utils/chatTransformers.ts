@@ -701,13 +701,16 @@ export function rebuildDisplayItemsFromEvents(
   // 陈述误判为总结；模型已输出该标志时不再重复注入。
   if (summaryAssistantIdx !== -1) {
     const last = items[summaryAssistantIdx];
+    // v1.0.313：仅「真正的收尾总结」标记为任务完成；阶段性小结（仍要继续动手）不注入标记、不判完成。
+    const terminal =
+      last.type === "assistant" && isTerminalCompletionContent(last.content);
     const shouldInject =
-      last.type === "assistant" &&
+      terminal &&
       !last.content.trimStart().startsWith("<summary-start>") &&
       !last.content.trimStart().startsWith("<interrupt-start>");
     // 无论是否已带 summary 标记，都明确标记为真正的收尾总结；
     // 使重载会话也能用 isTurnFinal 精准识别最终总结，而非任何含标记的中间消息。
-    if (last.type === "assistant") {
+    if (terminal) {
       items[summaryAssistantIdx] = {
         ...last,
         isTurnFinal: true,
@@ -997,15 +1000,21 @@ export function appendEvents(
             if (lastAssistantIdx !== undefined) {
               const last = newItems[lastAssistantIdx];
               if (last.type === "assistant") {
+                // v1.0.313：只把「真正的收尾总结」标记为 isTurnFinal（渲染「任务完成」标题的开关）；
+                // 阶段性小结（仍要继续动手）不注入 <summary-start>、不打标，按普通文本展示，避免误报。
+                const terminal = isTerminalCompletionContent(last.content);
                 const shouldInject =
+                  terminal &&
                   !last.content.trimStart().startsWith("<summary-start>") &&
                   !last.content.trimStart().startsWith("<interrupt-start>");
-                newItems[lastAssistantIdx] = {
-                  ...last,
-                  // 标记为真正的收尾总结（done 分支才设置，避免渲染期竞态误判）
-                  isTurnFinal: true,
-                  ...(shouldInject ? { content: `<summary-start>\n${last.content}` } : {}),
-                };
+                if (terminal) {
+                  newItems[lastAssistantIdx] = {
+                    ...last,
+                    // 标记为真正的收尾总结（done 分支才设置，避免渲染期竞态误判）
+                    isTurnFinal: true,
+                    ...(shouldInject ? { content: `<summary-start>\n${last.content}` } : {}),
+                  };
+                }
               }
             }
           }
@@ -1113,6 +1122,43 @@ export function appendEvents(
 }
 
 /**
+ * 判定一条「run 收尾」的助手消息是否为真正的最终完成任务总结。
+ *
+ * 背景（v1.0.313）：模型在长任务执行中途常输出“阶段性小结”——口称“已完成 …”，却又紧跟
+ * “接下来 / Let me …”继续动手，并在此后多轮继续执行。旧逻辑只要该消息恰好是本轮最后一个
+ * 助手消息，就把它打成 isTurnFinal 并追加「任务完成」卡片，导致中途的阶段性小结被误报为任务
+ * 完成（实例：reported session 于 18:22 误报、真正的收尾在 18:24）。
+ *
+ * 本函数把“仍要继续动手”的延续意图当作【非最终总结】信号：只要收尾消息里命中延续动作标记
+ * （“Let me verify/check/confirm …”“Now I’ll …”“接下来 / 现在还要 …”），即判为非终态，
+ * 从而不注入 `<summary-start>`、不渲染「任务完成」卡片，仅按普通文本展示这份阶段性小结。
+ *
+ * 倾向：宁可少弹一次卡片，也绝不误报任务完成（符合用户“真正避免误报”的要求）。
+ *
+ * @returns true=确认为真正的最终收尾总结；false=属于阶段性小结（不出「任务完成」卡片）。
+ */
+export function isTerminalCompletionContent(content: string): boolean {
+  const text = content || "";
+  // 常见“继续动手”动作动词集（中英混合，均表示将要做实质工作）。
+  const act = "(?:check|verify|confirm|look|examine|inspect|find|locate|fix|update|edit|make|read|run|test|try|open|see|review|refactor|add|remove|ensure|make\\s+sure)";
+  // —— 英文延续意图 ——
+  // "Let me <动作>"（Let me verify/check/confirm/run ...）
+  if (new RegExp(`\\blet me(?:\\s+(?:just|now|first|then|also))?\\s+${act}\\b`, "i").test(text)) return false;
+  // "Now I'll / Now I am / Now let's ..."（开场即要继续）
+  if (/\bnow\s+(?:i'?ll|i\s+will|i\s+am|i'm|let'?s|(?:go|move)\s+on)\b/i.test(text)) return false;
+  // "I'll / I will / I am going to / I need to / I must (<float>) 动作"
+  if (new RegExp(`\\bi(?:'?ll|\\s+will|\\s+am\\s+going\\s+to|\\s+need\\s+to|\\s+must)\\s+(?:just|now|then|first|also)?\\s*(?:${act})\\b`, "i").test(text)) return false;
+  // —— 中文延续意图（前缀必须真实出现，避免普通语境误伤） ——
+  // "接下来/然后/下面/现在 … 还要继续做动作"（中间允许多个如"我要先/再要"等级联关键字）
+  if (/(?:接下来|然后|下面|紧接着|随后|现在)(?:我|我们)?(?:要|还需要|再|先|去|把|继续){0,3}(?:处理|验证|检查|确认|修复|修改|更新|测试|读取|运行|落地|启动|接入|改|看)/.test(text)) return false;
+  // "我现在要 / 让我先 / 我马上 / 我这就 …"
+  if (/(?:我现在|现在让我|让我|我马上|马上|我这就|这就)(?:要|去|来|先|再|继续){0,3}(?:处理|验证|检查|确认|修复|修改|更新|测试|读取|运行|落地|启动|改|看)/.test(text)) return false;
+  // 明确的"还有未完成项"信号
+  if (/(?:把剩下的|继续(?:处理|完成|修复)|剩下还有|还有部分工作|尚未完成|还差|待我继续)/.test(text)) return false;
+  return true;
+}
+
+/**
  * 任务收官兜底：把 displayItems 确定性收尾为一轮「任务完成」。
  *
  * 为什么需要：总结格式化（注入 `<summary-start>`）与 token 统计行的注入，原本
@@ -1147,7 +1193,8 @@ export function finalizeFinishedTurn(
     (item, i) => item.type === "tool_call" && (lastUserIdx === undefined || i > lastUserIdx)
   );
 
-  // 1) 工具调用式轮次：为最后一个助手消息（任务总结）补 <summary-start> 标志，保证格式化。
+  // 1) 工具调用式轮次：为「真正的收尾总结」补 <summary-start> 标志，保证格式化；
+  //    阶段性小结（仍要继续动手）不注入 <summary-start>、不判为完成（v1.0.313 防误报）。
   if (hadToolCalls) {
     const lastAssistantIdx = [...out.keys()]
       .reverse()
@@ -1155,17 +1202,22 @@ export function finalizeFinishedTurn(
     if (lastAssistantIdx !== undefined) {
       const last = out[lastAssistantIdx];
       if (last.type === "assistant") {
+        // v1.0.313：只把「真正的收尾总结」标记为 isTurnFinal；阶段性小结按普通文本展示。
+        const terminal = isTerminalCompletionContent(last.content);
         const shouldInject =
+          terminal &&
           !last.content.trimStart().startsWith("<summary-start>") &&
           !last.content.trimStart().startsWith("<interrupt-start>");
-        // 明确标记为真正的收尾总结（无论模型是否已自带 summary 标记）
-        const copy = out.slice();
-        copy[lastAssistantIdx] = {
-          ...last,
-          isTurnFinal: true,
-          ...(shouldInject ? { content: `<summary-start>\n${last.content}` } : {}),
-        };
-        out = copy;
+        if (terminal) {
+          // 明确标记为真正的收尾总结（无论模型是否已自带 summary 标记）
+          const copy = out.slice();
+          copy[lastAssistantIdx] = {
+            ...last,
+            isTurnFinal: true,
+            ...(shouldInject ? { content: `<summary-start>\n${last.content}` } : {}),
+          };
+          out = copy;
+        }
       }
     }
   }
