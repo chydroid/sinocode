@@ -1198,24 +1198,66 @@ impl ToolRegistry {
             })),
         )?;
 
-        // ── 子代理工具 ──
+        // ── 子代理工具（v1.0.316 增强：详细说明 + 并行版本） ──
         self.register(
             Tool::new(
                 "task",
-                "启动子代理执行任务。当需要将复杂任务委派给专门的子代理时使用。",
+                "启动一个子代理（独立 Agent Loop）执行子任务。适用场景：① 单一的复杂子任务（如'帮我实现用户认证模块'）② 探索/理解代码库（explore 类型，只读）③ 制定/优化计划（plan 类型，只读）。\n\
+                 三种子代理类型区别：\n\
+                 - explore：只读权限，最大 10 轮，仅 read_file/search_files/search_content。适合代码理解、结构分析。\n\
+                 - plan：只读权限，最大 15 轮，适合制定方案、评估可行性、输出计划清单。\n\
+                 - general：完整读写权限（除不能再调用 task 防递归），最大 20 轮。适合实际执行文件修改、运行命令等需要写操作的任务。\n\
+                 返回子代理的执行结果文本（成功/失败 + 错误信息）。如需**同时派多个子代理并行工作**，用 run_subagents_parallel 工具而非多次调用本工具。",
                 ToolCategory::ProjectManagement,
                 RiskLevel::Medium,
             )
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "description": {"type": "string", "description": "任务的简短描述"},
-                    "agent_type": {"type": "string", "description": "子代理类型: explore/plan/general", "enum": ["explore", "plan", "general"]},
-                    "prompt": {"type": "string", "description": "子代理的详细指令"}
+                    "description": {"type": "string", "description": "任务的简短名称（用于日志和追踪，如'修复 CSRF 漏洞'）"},
+                    "agent_type": {"type": "string", "description": "子代理类型：explore=只读探索代码 / plan=只读制定计划 / general=完整读写执行（默认 general）", "enum": ["explore", "plan", "general"]},
+                    "prompt": {"type": "string", "description": "子代理的详细指令。用完整自然语言描述你想要它做什么、产出什么结果。子代理会启动独立 Agent Loop，自己做工具调用直到产出最终答案"}
                 },
                 "required": ["description", "prompt"]
             }))
-            .with_parallelizable(false), // 子代理，需串行
+            .with_parallelizable(true), // 改 true：让主代理一轮内可同时派发多个 task，executor 层并行分发
+        )?;
+
+        // ── 并行子代理工具（v1.0.316 新增：真正的并行执行） ──
+        self.register(
+            Tool::new(
+                "run_subagents_parallel",
+                "同时启动**多个**子代理并行执行独立子任务。这是处理'用户给 10+ 项任务清单'场景的最佳工具——自动按文件/模块分组，派 N 个子代理（上限 7）同时工作，主代理等所有子代理完成后汇总结果。\n\
+                 使用场景（强烈推荐在这些场景优先用本工具而非串行一个个调用 task）：\n\
+                 - 用户给了 5+ 项独立 bug 要修（不同文件/模块）\n\
+                 - 批量重构/替换（不同文件但同类型操作）\n\
+                 - 多个独立功能同时开发\n\
+                 - 代码库不同区域的同时探索\n\
+                 \n\
+                 返回一个合并的结果文本，包含每个子代理的任务名称、成功/失败状态、输出摘要。",
+                ToolCategory::ProjectManagement,
+                RiskLevel::Medium,
+            )
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "description": "要并行执行的子任务数组（建议 3-7 个，上限 7）。每个任务含 description、agent_type、prompt 三个字段，含义同 task 工具。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "description": {"type": "string", "description": "子任务简短名称"},
+                                "agent_type": {"type": "string", "description": "explore/plan/general（默认 general）", "enum": ["explore", "plan", "general"]},
+                                "prompt": {"type": "string", "description": "子任务的完整指令"}
+                            },
+                            "required": ["description", "prompt"]
+                        }
+                    }
+                },
+                "required": ["tasks"]
+            }))
+            .with_parallelizable(false), // 并行工具本身需串行调用（一次派发一批子代理）
         )?;
 
         // ── 文件系统工具（新增） ──

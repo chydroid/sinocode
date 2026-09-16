@@ -3429,6 +3429,7 @@ async fn match_tool_and_execute_inner(
         "apply_patch" => crate::patch::execute_apply_patch(args, context).await,
         "hash_edit" => crate::hashline::execute_hash_edit(args, context).await,
         "task" => execute_task(args, context).await,
+        "run_subagents_parallel" => execute_run_subagents_parallel(args, context).await,
         "git_diff" => execute_git_diff(args, context).await,
         "git_status" => execute_git_status(args, context).await,
         "web_search" => execute_web_search(args, context).await,
@@ -9396,6 +9397,29 @@ async fn execute_task(
     Ok(ToolExecutionResult::failure(
         "task",
         "子代理管理器未初始化，task 工具不可用。请在配置中启用子代理功能。".to_string(),
+    ))
+}
+
+/// 执行 run_subagents_parallel（v1.0.316 新增）
+///
+/// 占位实现：实际执行由 cncoder-core 的 AgentLoop 拦截，
+/// 委托给 SubagentManager.execute_parallel() 并行执行。
+async fn execute_run_subagents_parallel(
+    args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    // 验证必需参数存在
+    let _tasks = args
+        .get("tasks")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| ToolError::InvalidArguments {
+            tool: "run_subagents_parallel".to_string(),
+            message: "缺少必需参数 tasks（数组）".to_string(),
+        })?;
+
+    Ok(ToolExecutionResult::failure(
+        "run_subagents_parallel",
+        "子代理管理器未初始化，run_subagents_parallel 工具不可用。".to_string(),
     ))
 }
 

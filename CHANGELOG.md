@@ -4,6 +4,23 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.316] - 2026-09-17
+
+### 核心增强：子代理并行执行能力（解决"多任务串行慢"问题）
+- **run_subagents_parallel**（新工具）：一次派发多个子代理真正并行执行，调用 SubagentManager.execute_parallel()（7 个并行上限、3 层嵌套限制）。处理 22 项独立 bug 场景时可从 15min 缩短到 5min
+- **task 工具增强**：完善描述（explore/plan/general 三种子代理类型区别、适用场景、递归防护说明）；改 parallelizable=true 让 executor 层并行分发
+- 系统提示词新增 **"子代理并行工作"** 章节：明确告诉模型"用户给 5+ 项独立任务时自动按文件/模块分组派多个子代理并行"，含使用示例、执行流程、约束条件
+- 子代理 allowed_tools 递归防护：general 类型显式排除 task 和 run_subagents_parallel，防止无限递归
+
+### 核心增强：任务完成验证（解决"部分完成就说结束"问题）
+- 系统提示词新增 **"任务完成验证"** 章节：强制模型在输出 `<summary-start>` 之前回到用户原始任务清单逐条核对覆盖率；覆盖率 < 90% 禁止输出总结，必须继续执行或显式声明跳过原因
+- 示例覆盖 reported session（22 项 bug 只修 4 项的场景），给出错误/正确做法对比
+
+### 底层改造
+- agent.rs：新增 execute_subagents_parallel_tool() 实现；execute_task_tool() 和拦截点同步更新
+- executor.rs：新增 run_subagents_parallel 路由和占位函数
+- is_tool_idempotent：run_subagents_parallel 标记为非幂等（不重试）
+
 ## [CLI/GUI 1.0.315] - 2026-09-17
 
 ### 新增：直接读取会话历史工具（解决"失忆"问题）

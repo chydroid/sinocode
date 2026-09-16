@@ -14390,10 +14390,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     }
                 }
 
-                // 拦截 task 工具调用，委托给 SubagentManager
+                // 拦截子代理工具调用（v1.0.316：新增 run_subagents_parallel）
                 info!("开始执行工具: {}", tool_name);
                 let result = if tool_name == "task" {
                     self.execute_task_tool(&args).await
+                } else if tool_name == "run_subagents_parallel" {
+                    self.execute_subagents_parallel_tool(&args).await
                 } else if self.executor.registry().get(&tool_name).is_some() {
                     // 标准工具：带自动重试（瞬时错误自动恢复）
                     self.execute_tool_with_retry(&tool_name, &args).await
@@ -16917,6 +16919,243 @@ let compacted_summary_text = match self
         }
     }
 
+    /// 执行 run_subagents_parallel 工具（v1.0.316 新增）
+    ///
+    /// 一次派发多个子代理并行执行，调用 SubagentManager.execute_parallel()。
+    /// 比串行调用 task 快得多——22 项任务可能从 15min 缩短到 5min。
+    async fn execute_subagents_parallel_tool(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
+        use crate::subagent::{ModelSelectionStrategy, SubagentConfig, SubagentType};
+
+        // 获取子代理管理器
+        let manager = match self.subagent_manager {
+            Some(ref m) => m,
+            None => {
+                return self
+                    .executor
+                    .execute("run_subagents_parallel", args)
+                    .await;
+            }
+        };
+
+        // 解析 tasks 数组
+        let tasks_arr = args
+            .get("tasks")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| cncoder_tools::error::ToolError::InvalidArguments {
+                tool: "run_subagents_parallel".to_string(),
+                message: "缺少必需参数 tasks（数组）".to_string(),
+            })?;
+
+        let task_count = tasks_arr.len();
+        if task_count > 7 {
+            return Err(cncoder_tools::error::ToolError::InvalidArguments {
+                tool: "run_subagents_parallel".to_string(),
+                message: format!(
+                    "tasks 数组最多支持 7 个，当前 {} 个。请分批执行。",
+                    task_count
+                ),
+            });
+        }
+
+        // Auto 模型选择（全部用父代理当前模型，保证子代理能正常执行）
+        let auto_model_selection = ModelSelectionStrategy::Auto {
+            simple_model: Some(self.model_name().to_string()),
+            medium_model: Some(self.model_name().to_string()),
+            complex_model: Some(self.model_name().to_string()),
+        };
+
+        // 为每个子任务构建 SubagentConfig
+        let mut configs: Vec<(SubagentConfig, String)> = Vec::new();
+        for (idx, task) in tasks_arr.iter().enumerate() {
+            let description = task
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&format!("并行子任务 #{}", idx + 1))
+                .to_string();
+            let prompt = task
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let agent_type_str = task
+                .get("agent_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("general");
+
+            if prompt.is_empty() {
+                return Err(cncoder_tools::error::ToolError::InvalidArguments {
+                    tool: "run_subagents_parallel".to_string(),
+                    message: format!("tasks[{}] 缺少必需参数 prompt", idx),
+                });
+            }
+
+            let config = match agent_type_str {
+                "explore" => SubagentConfig {
+                    agent_type: SubagentType::Explore,
+                    name: format!("explore-{}", idx + 1),
+                    description: description.to_string(),
+                    permission: crate::subagent::SubagentPermission::ReadOnly,
+                    system_prompt_prefix: None,
+                    max_iterations: 10,
+                    max_tokens: 50_000,
+                    allowed_tools: Some(vec![
+                        "read_file".to_string(),
+                        "search_files".to_string(),
+                        "search_content".to_string(),
+                    ]),
+                    model_selection: auto_model_selection.clone(),
+                    execution_mode: crate::subagent::SubagentExecutionMode::default(),
+                    timeout_secs: 0,
+                    cost_cap: None,
+                    id: None,
+                    cancellation_token: self.child_cancellation_token(),
+                    parent_id: None,
+                    nesting_level: 0,
+                },
+                "plan" => SubagentConfig {
+                    agent_type: SubagentType::Plan,
+                    name: format!("plan-{}", idx + 1),
+                    description: description.to_string(),
+                    permission: crate::subagent::SubagentPermission::ReadOnly,
+                    system_prompt_prefix: None,
+                    max_iterations: 15,
+                    max_tokens: 80_000,
+                    allowed_tools: Some(vec![
+                        "read_file".to_string(),
+                        "search_files".to_string(),
+                        "search_content".to_string(),
+                    ]),
+                    model_selection: auto_model_selection.clone(),
+                    execution_mode: crate::subagent::SubagentExecutionMode::default(),
+                    timeout_secs: 0,
+                    cost_cap: None,
+                    id: None,
+                    cancellation_token: self.child_cancellation_token(),
+                    parent_id: None,
+                    nesting_level: 0,
+                },
+                _ => SubagentConfig {
+                    agent_type: SubagentType::General,
+                    name: format!("general-{}", idx + 1),
+                    description: description.to_string(),
+                    permission: crate::subagent::SubagentPermission::FullAccess,
+                    system_prompt_prefix: None,
+                    max_iterations: 20,
+                    max_tokens: 100_000,
+                    allowed_tools: Some(vec![
+                        "read_file".to_string(),
+                        "write_file".to_string(),
+                        "edit_file".to_string(),
+                        "multi_edit".to_string(),
+                        "multi_file_edit".to_string(),
+                        "search_files".to_string(),
+                        "search_content".to_string(),
+                        "grep_search".to_string(),
+                        "run_command".to_string(),
+                        "run_python".to_string(),
+                        "run_javascript".to_string(),
+                        "git_status".to_string(),
+                        "git_diff".to_string(),
+                        "git_log".to_string(),
+                        "git_show".to_string(),
+                        "git_branch".to_string(),
+                        "git_add".to_string(),
+                        "git_commit".to_string(),
+                        "git_blame".to_string(),
+                        "git_stash".to_string(),
+                        "git_checkout".to_string(),
+                        "list_directory".to_string(),
+                        "create_directory".to_string(),
+                        "move_file".to_string(),
+                        "copy_file".to_string(),
+                        "delete_file".to_string(),
+                        "insert_at_line".to_string(),
+                        "replace_lines".to_string(),
+                        "hash_edit".to_string(),
+                        "apply_patch".to_string(),
+                        "web_fetch".to_string(),
+                        "web_search".to_string(),
+                        "code_review".to_string(),
+                        "check_code".to_string(),
+                        "todo_write".to_string(),
+                        "note".to_string(),
+                    ]),
+                    model_selection: auto_model_selection.clone(),
+                    execution_mode: crate::subagent::SubagentExecutionMode::default(),
+                    timeout_secs: 0,
+                    cost_cap: None,
+                    id: None,
+                    cancellation_token: self.child_cancellation_token(),
+                    parent_id: None,
+                    nesting_level: 0,
+                },
+            };
+
+            configs.push((config, prompt.to_string()));
+        }
+
+        info!(
+            "通过 run_subagents_parallel 启动 {} 个并行子代理",
+            task_count
+        );
+
+        // 调用 execute_parallel 真正并行执行
+        match manager.execute_parallel(configs).await {
+            Ok(results) => {
+                // 合并所有子代理的结果
+                let mut output = format!(
+                    "【并行子代理执行结果】共 {} 个任务，全部已完成\n\n",
+                    results.len()
+                );
+                let mut success_count = 0;
+                let mut fail_count = 0;
+
+                for (idx, result) in results.iter().enumerate() {
+                    let status = if result.success { "✅ 成功" } else { "❌ 失败" };
+                    if result.success {
+                        success_count += 1;
+                    } else {
+                        fail_count += 1;
+                    }
+                    output.push_str(&format!(
+                        "--- 任务 #{}: {} ---\n状态: {}\n耗时: {}ms\n\n",
+                        idx + 1,
+                        result.name,
+                        status,
+                        result.duration_ms
+                    ));
+                    // 输出截断到 2000 字符
+                    let text = if result.output.chars().count() > 2000 {
+                        let mut s: String = result.output.chars().take(2000).collect();
+                        s.push_str("\n...(已截断)");
+                        s
+                    } else {
+                        result.output.clone()
+                    };
+                    output.push_str(&text);
+                    output.push('\n');
+                }
+
+                output.push_str(&format!(
+                    "\n【汇总】✅ {} 成功，❌ {} 失败\n",
+                    success_count, fail_count
+                ));
+
+                Ok(cncoder_tools::types::ToolExecutionResult::success(
+                    "run_subagents_parallel",
+                    output,
+                ))
+            }
+            Err(e) => Ok(cncoder_tools::types::ToolExecutionResult::failure(
+                "run_subagents_parallel",
+                format!("并行子代理执行错误: {}", e),
+            )),
+        }
+    }
+
     /// 带重试的工具执行
     ///
     /// 对瞬时错误（网络错误、速率限制、超时）自动重试，最多 3 次。
@@ -17471,7 +17710,7 @@ let compacted_summary_text = match self
             // 命令执行：非幂等（命令可能已部分执行）
             "bash" | "run_command" | "shell" | "exec" => false,
             // 子代理/任务：非幂等（可能已产生副作用）
-            "task" | "subagent" => false,
+            "task" | "run_subagents_parallel" | "subagent" => false,
             // 检查点/回滚：非幂等
             "checkpoint" | "rollback" | "restore" => false,
             // MCP 工具：副作用未知，保守不重试
