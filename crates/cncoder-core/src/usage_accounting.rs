@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::SystemTime;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
 use tracing::warn;
 
 /// 用量模式版本号（schema 变更时递增）
@@ -252,6 +252,20 @@ impl Drop for FileLock {
 
 /// 追加一条权威用量记录到对应日期的 JSONL，返回回执。
 /// 失败时返回 None（不阻塞调用方热循环）。
+// ── Rollup 内存缓存（TTL 30s） ──
+static ROLLUP_CACHE: OnceLock<Mutex<(Vec<Rollup>, Instant)>> = OnceLock::new();
+fn rollup_cache() -> &'static Mutex<(Vec<Rollup>, Instant)> {
+    ROLLUP_CACHE.get_or_init(|| Mutex::new((Vec::new(), Instant::now() - std::time::Duration::from_secs(3600))))
+}
+#[allow(dead_code)]
+pub(crate) fn invalidate_rollup_cache() {
+    if let Ok(mut g) = rollup_cache().lock() {
+        g.0 = Vec::new();
+        g.1 = Instant::now() - std::time::Duration::from_secs(60);
+    }
+}
+const ROLLUP_TTL_SECS: u64 = 30;
+
 pub fn record_usage(
     source: &str,
     model: &str,
@@ -493,7 +507,18 @@ pub fn query_range(from_day: &str, to_day: &str, source: &str) -> Vec<Rollup> {
 
 /// 查询全部日期的聚合（不传区间）
 pub fn query_all() -> Vec<Rollup> {
-    query_range("0001-01-01", "9999-12-31", "__all__")
+    let now = Instant::now();
+    if let Ok(g) = rollup_cache().lock() {
+        if !g.0.is_empty() && now.duration_since(g.1).as_secs() < ROLLUP_TTL_SECS {
+            return g.0.clone();
+        }
+    }
+    let result = query_range("0001-01-01", "9999-12-31", "__all__");
+    if let Ok(mut g) = rollup_cache().lock() {
+        g.0 = result.clone();
+        g.1 = Instant::now();
+    }
+    result
 }
 
 fn row_to_rollup(row: &rusqlite::Row) -> rusqlite::Result<Rollup> {

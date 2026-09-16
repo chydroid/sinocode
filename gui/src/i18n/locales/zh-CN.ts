@@ -206,6 +206,8 @@ const zhCN = {
   "settings.tab.appearance": "外观",
   "settings.tab.project": "项目",
   "settings.tab.update": "更新",
+  "settings.tab.feishu": "飞书通知",
+  "settings.tab.environment": "环境变量",
 
   // Settings - Agent 行为
   "settings.agent.auto_lint": "自动 Lint",

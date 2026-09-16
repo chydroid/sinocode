@@ -885,7 +885,7 @@ pub struct AppState {
 // =============================================================================
 
 /// 单个 session 的仪表盘派生数据缓存
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct DashboardSessionCache {
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub tokens: (u64, u64),
@@ -5241,6 +5241,7 @@ async fn save_provider(
     model: String,
     available_models: Vec<String>,
     api_key: Option<String>,
+    api_key_env: Option<String>,
 ) -> Result<(), String> {
     let name = name.trim().to_string();
     if name.is_empty() {
@@ -5319,6 +5320,16 @@ async fn save_provider(
             entry.model = default_model.clone();
             entry.available_models = models;
             entry.base_url = if base_url.trim().is_empty() { None } else { Some(base_url.trim().to_string()) };
+            // api_key_env: only overwrite if param is Some (pass None from frontend to keep existing),
+            //              pass Some("") to explicitly clear.
+            if let Some(env_val) = api_key_env.as_ref() {
+                let trimmed = env_val.trim();
+                entry.api_key_env = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+                // When using env var, clear plaintext api_key to avoid confusion
+                if !trimmed.is_empty() {
+                    config.api_keys.remove(&name);
+                }
+            }
         }
         None => {
             // 新增提供商
@@ -5327,7 +5338,7 @@ async fn save_provider(
                 provider_type,
                 model: default_model.clone(),
                 available_models: models,
-                api_key_env: None,
+                api_key_env: api_key_env.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
                 base_url: if base_url.trim().is_empty() { None } else { Some(base_url.trim().to_string()) },
                 secret_key_env: None,
                 send_stream_options: false,
@@ -8912,6 +8923,19 @@ async fn get_dashboard_stats(
     {
         let cache_map = state.dashboard_session_cache.clone();
         let mut cache_guard = cache_map.lock().await;
+
+        // ── Load persisted cache from disk (survive app restart) ──
+        if cache_guard.is_empty() {
+            if let Some(app_dir) = dirs_next::data_local_dir().or_else(|| dirs_next::home_dir()) {
+                let cache_path = app_dir.join("cncoder").join("dashboard_cache.json");
+                if let Ok(json) = std::fs::read_to_string(&cache_path) {
+                    if let Ok(loaded) = serde_json::from_str::<HashMap<String, DashboardSessionCache>>(&json) {
+                        *cache_guard = loaded;
+                    }
+                }
+            }
+        }
+
         let current_ids: HashSet<&String> = sessions.iter().map(|m| &m.id).collect();
 
         for meta in &sessions {
@@ -8981,6 +9005,17 @@ async fn get_dashboard_stats(
             response_count += sc.response_count;
         }
         cache_guard.retain(|id, _| current_ids.contains(id));
+
+        // ── Persist cache to disk (survive app restart) ──
+        if let Some(app_dir) = dirs_next::data_local_dir().or_else(|| dirs_next::home_dir()) {
+            let cache_path = app_dir.join("cncoder").join("dashboard_cache.json");
+            if let Some(parent) = cache_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&*cache_guard) {
+                let _ = std::fs::write(&cache_path, json);
+            }
+        }
     }
 
     // ── 今日/本周/本月 Token 统计：以权威用量账本为准 ──
@@ -9010,7 +9045,7 @@ async fn get_dashboard_stats(
         let week_start = now_l.date_naive() - chrono::Duration::days(6);
         let month_start = now_l.date_naive() - chrono::Duration::days(29);
         for r in &rollups {
-            let input = r.prompt + r.cache_hit;
+            let input = r.prompt.max(r.cache_hit.saturating_add(r.cache_miss));
             let output = r.completion;
             let cr = r.cache_hit;
             if r.day == today_str {

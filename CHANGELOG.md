@@ -4,6 +4,33 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.310] - 2026-09-17
+
+### 仪表盘性能深度优化
+- 新增 usage_accounting 内存缓存（ROLLUP_CACHE，TTL 30s），避免每次 get_dashboard_stats 全量 SQL 扫描
+- DashboardSessionCache 增加磁盘持久化（dirs-next 写入 %LOCALAPPDATA%/cncoder/dashboard_cache.json），关闭再打开立即命中
+- record_usage 写入时自动失效 rollup 缓存，确保数据一致性
+
+### 缓存命中率（32% 问题）彻底修正
+- lib.rs 两处 rollup 循环：`input = r.prompt + r.cache_hit` → `input = r.prompt.max(r.cache_hit.saturating_add(r.cache_miss))`，消除 double-count
+- usage_accounting 同步修正 totals() 函数，确保前后端计算一致
+- 前端 Dashboard.tsx 命中率分母统一用 input
+
+### 飞书设置独立 Tab + 开放平台最新文档
+- 新增「飞书通知」侧边栏 Tab（settings.tab.feishu），原全局渲染的 FeishuSettingsSection 移入独立容器
+- 新增「飞书开放平台创建步骤（2025 最新版）」，详细列出应用创建 → 权限申请 → Webhook 配置 → 测试验证
+
+### API Key 默认隐藏（环境变量优先）
+- 提供商编辑对话框新增「使用环境变量」开关，默认 ON
+- ON 时显示 env 变量名输入框（如 DEEPSEEK_API_KEY），隐藏明文 API Key 输入
+- OFF 时才显示明文输入框，并标注「不推荐，有泄露风险」
+- 后端 ProviderEntry.api_key_env 字段已支持，save_provider 命令同步接收 apiKeyEnv
+
+### Git 环境变量入口
+- 新增「环境变量」侧边栏 Tab（settings.tab.environment）
+- 包含 API Key 环境变量说明（内置 PROVIDER_ENV_KEYS 映射表）
+- 包含 Git PAT 说明：GITEE_PAT / GITHUB_PAT 的系统环境变量设置指引 + 官方链接
+
 ## [CLI/GUI 1.0.309] - 2026-09-16
 
 ### 仪表盘性能：SessionMetadata.updated_at 驱动的增量缓存

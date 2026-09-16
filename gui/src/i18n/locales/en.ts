@@ -207,6 +207,8 @@ const en: TranslationDict = {
   "settings.tab.appearance": "Appearance",
   "settings.tab.project": "Project",
   "settings.tab.update": "Update",
+  "settings.tab.feishu": "Feishu Notifications",
+  "settings.tab.environment": "Environment",
 
   // Settings - Agent behavior
   "settings.agent.auto_lint": "Auto Lint",

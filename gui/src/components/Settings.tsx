@@ -29,6 +29,9 @@ import {
   FiTool,
   FiPlay,
   FiArrowDown,
+  FiMessageCircle,
+  FiSettings,
+  FiGitMerge,
 } from "react-icons/fi";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ToolInfo } from "../types";
@@ -81,7 +84,7 @@ type SettingKey =
   | "complex_model"
   | "reasoning_preview_len";
 
-type TabId = "model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "hooks" | "update";
+type TabId = "model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "hooks" | "update" | "feishu" | "environment";
 
 interface TabDef {
   id: TabId;
@@ -100,6 +103,8 @@ const TABS: TabDef[] = [
   { id: "appearance", labelKey: "settings.tab.appearance", icon: <FiEye className="w-4 h-4" /> },
   { id: "project", labelKey: "settings.tab.project", icon: <FiFolder className="w-4 h-4" /> },
   { id: "update", labelKey: "settings.tab.update", icon: <FiArrowDown className="w-4 h-4" /> },
+  { id: "feishu", labelKey: "settings.tab.feishu", icon: <FiMessageCircle className="w-4 h-4" /> },
+  { id: "environment", labelKey: "settings.tab.environment", icon: <FiSettings className="w-4 h-4" /> },
 ];
 
 // 提供商分组结构（国内/国际/本地/自定义）
@@ -409,6 +414,8 @@ export default function Settings({ onClose }: SettingsProps) {
     base_url: "",
     model: "",
     api_key: "",
+    use_env: true,
+    api_key_env: "",
     available_models: [] as string[],
   });
   const [providerDialogTesting, setProviderDialogTesting] = useState(false);
@@ -1192,6 +1199,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       base_url: defaultProvider?.baseUrl ?? "",
       model: "",
       api_key: "",
+      use_env: true,
+      api_key_env: "",
       available_models: defaultProvider?.models ?? [],
     });
     setProviderDialogTestResult(null);
@@ -1225,12 +1234,16 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     const dropdownValues = new Set([...builtinNames, "custom"]);
     const rawType = isBuiltinName ? (provider.provider_type || "custom") : "custom";
     const providerType = dropdownValues.has(rawType) ? rawType : "custom";
+    const envFromProvider = (provider as any).api_key_env || (provider as any).apiKeyEnv || "";
+    const hasPlainKey = !!(config?.api_keys?.[provider.name]);
     setProviderDialogForm({
       provider_type: providerType,
       name: provider.name,
       base_url: provider.base_url || "",
       model: cleanModel,
-      api_key: config?.api_keys?.[provider.name] || "",
+      api_key: hasPlainKey ? (config?.api_keys?.[provider.name] || "") : "",
+      use_env: !!envFromProvider || !hasPlainKey,
+      api_key_env: envFromProvider,
       available_models: cleanModels,
     });
     setProviderDialogTestResult(null);
@@ -1250,10 +1263,24 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
   // 从提供商官网获取模型列表
   const fetchProviderDialogModels = useCallback(async () => {
-    const { provider_type, base_url, api_key } = providerDialogForm;
-    if (!api_key.trim() || !base_url.trim()) {
-      setProviderDialogFetchError("请先填写 API Key 和 API 端点");
-      return;
+    const { provider_type, base_url, api_key, use_env, api_key_env } = providerDialogForm;
+    if (use_env) {
+      if (!base_url.trim()) {
+        setProviderDialogFetchError("请先填写 API 端点 (Base URL)");
+        return;
+      }
+      // When using env var, try to get key from process env
+      const env_key = api_key_env.trim() || `${provider_type.toUpperCase()}_API_KEY`;
+      const key_from_env = (window as any).__CnCoderGetEnvVar__ ? await (window as any).__CnCoderGetEnvVar__(env_key) : '';
+      if (!key_from_env) {
+        setProviderDialogFetchError(`环境变量 ${env_key} 未设置或为空。请先在系统环境变量中配置，或临时切换到明文模式。`);
+        return;
+      }
+    } else {
+      if (!api_key.trim() || !base_url.trim()) {
+        setProviderDialogFetchError("请先填写 API Key 和 API 端点");
+        return;
+      }
     }
     setProviderDialogFetchingModels(true);
     setProviderDialogFetchError(null);
@@ -1335,7 +1362,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
   // 保存对话框中的提供商配置（一次可保存多个模型，其中一个是默认模型）
   const saveProviderDialog = useCallback(async () => {
-    const { provider_type, name, base_url, model, api_key, available_models } = providerDialogForm;
+    const { provider_type, name, base_url, model, api_key, available_models, use_env, api_key_env } = providerDialogForm;
     if (!name.trim()) {
       toast("error", "提供商名称不能为空");
       return;
@@ -1391,7 +1418,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       baseUrl: base_url,
       model,
       availableModels: available_models,
-      apiKey: api_key.trim() || null,
+      apiKey: use_env ? null : (api_key.trim() || null),
+      apiKeyEnv: use_env ? api_key_env.trim() : null,
     });
 
     toast("success", editingProvider ? `提供商「${name.trim()}」已更新` : `提供商「${name.trim()}」已添加`);
@@ -3548,6 +3576,108 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
         );
       case "update":
         return <UpdateSettings />;
+      case "feishu":
+        return (
+          <div className="space-y-4">
+            <div className="border border-border rounded-lg p-4 space-y-4">
+              <div className="flex items-center gap-2 pb-3 border-b border-border">
+                <FiMessageCircle className="w-4 h-4 text-accent" />
+                <h3 className="text-sm font-medium text-text">飞书双向通知</h3>
+                <span className="text-xs text-text-tertiary">Feishu Two-Way Notification</span>
+              </div>
+              <FeishuSettingsSection
+                config={config}
+                onFieldChange={(key, value) => {
+                  void invoke('set_config', { key, value: String(value) });
+                  setConfig((prev) => prev ? { ...prev, [key]: value } : prev);
+                }}
+                onSave={async () => { await invoke('save_config'); }}
+              />
+            </div>
+            {/* Feishu Open Platform setup guide */}
+            <div className="border border-border rounded-lg p-4 space-y-2">
+              <div className="flex items-center gap-2 pb-2 border-b border-border">
+                <FiSettings className="w-4 h-4 text-text-secondary" />
+                <h4 className="text-sm font-medium text-text">飞书开放平台创建步骤（2025 最新）</h4>
+              </div>
+              <ol className="list-decimal list-inside text-xs text-text-secondary space-y-1.5">
+                <li>访问 <a className="text-accent hover:underline" href="https://open.feishu.cn/app" target="_blank">飞书开放平台</a> 并登录</li>
+                <li>点击「<b>创建应用</b>」→ 填写应用名称（如 CnCoder）→ 选择「<b>自建应用</b>」→ 创建</li>
+                <li>进入应用详情页 → 左侧菜单「<b>凭证与基础信息</b>」→ 复制 <code className="bg-surface-active px-1 rounded">App ID</code> 和 <code className="bg-surface-active px-1 rounded">App Secret</code></li>
+                <li>左侧菜单「<b>添加应用能力</b>」→ 添加「<b>机器人</b>」→ 开启「<b>发送消息</b>」</li>
+                <li>左侧菜单「<b>权限管理</b>」→ 申请以下权限并发布版本审核：
+                  <ul className="list-disc list-inside ml-4 mt-1 text-[11px]">
+                    <li><code>im:message</code> 获取与发送消息</li>
+                    <li><code>im:message.send_as_bot</code> 以应用身份发送消息</li>
+                    <li><code>im:chat</code> 获取群组信息（如需群通知）</li>
+                    <li><code>contact:user.base:readonly</code> 获取用户基本信息</li>
+                  </ul>
+                </li>
+                <li>左侧菜单「<b>事件订阅</b>」→「<b>事件配置</b>」→ 开启 Webhook → 输入 CnCoder 显示的回调 URL</li>
+                <li>在飞书客户端搜索「应用开发者」→ 找到你的应用 → 添加到对话 → @机器人 测试</li>
+                <li>回到本页面，填写 App ID / App Secret / 你的飞书 User ID → 保存 → 点击「发送测试消息」验证</li>
+              </ol>
+            </div>
+          </div>
+        );
+      case "environment":
+        return (
+          <div className="space-y-4">
+            {/* API Key environment variables section */}
+            <div className="border border-border rounded-lg p-4 space-y-3">
+              <div className="flex items-center gap-2 pb-3 border-b border-border">
+                <FiKey className="w-4 h-4 text-accent" />
+                <h3 className="text-sm font-medium text-text">API Key 环境变量（推荐）</h3>
+              </div>
+              <p className="text-xs text-text-secondary leading-relaxed">
+                CnCoder 已内置从环境变量读取 API Key 的能力。为避免密钥明文写入配置文件（有泄露风险），
+                强烈推荐以下两种方式之一：
+              </p>
+              <div className="space-y-2 pl-2">
+                <div className="text-xs text-text-secondary">
+                  <b>方式 A：通用提供商变量</b>（已自动识别）
+                  <div className="mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5 text-[11px] text-text-tertiary font-mono">
+                    <span>OPENAI_API_KEY</span><span>ANTHROPIC_API_KEY</span>
+                    <span>DEEPSEEK_API_KEY</span><span>GOOGLE_API_KEY</span>
+                    <span>ZHIPU_API_KEY</span><span>MOONSHOT_API_KEY</span>
+                    <span>DASHSCOPE_API_KEY</span><span>WENXIN_API_KEY</span>
+                  </div>
+                </div>
+                <div className="text-xs text-text-secondary">
+                  <b>方式 B：在提供商编辑对话框中</b> → 打开某个提供商 → 「使用环境变量」开关 → 填入变量名（如 <code className="bg-surface-active px-1 rounded">MY_AI_KEY</code>）
+                </div>
+              </div>
+              <div className="mt-2 p-2 bg-accent/10 border border-accent/20 rounded text-[11px] text-text-secondary">
+                💡 设置系统环境变量：Windows 搜索「环境变量」→ 编辑用户变量 → 新建 → 变量名如 <code>OPENAI_API_KEY</code>，值粘贴你的 key → 重启 CnCoder 生效。
+              </div>
+            </div>
+
+            {/* Git PAT section */}
+            <div className="border border-border rounded-lg p-4 space-y-3">
+              <div className="flex items-center gap-2 pb-3 border-b border-border">
+                <FiGitMerge className="w-4 h-4 text-accent" />
+                <h3 className="text-sm font-medium text-text">Git 仓库访问令牌（PAT）</h3>
+              </div>
+              <p className="text-xs text-text-secondary leading-relaxed">
+                CnCoder 内置打包上传、Gitee/GitHub Release 等功能需要仓库写权限。
+                请在系统环境变量中设置以下令牌之一（或多个），CnCoder 启动时会自动读取：
+              </p>
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-3 text-xs">
+                  <code className="bg-surface-active px-2 py-0.5 rounded font-mono w-36">GITEE_PAT</code>
+                  <span className="text-text-secondary">Gitee 个人访问令牌（推荐）— 前往 <a className="text-accent hover:underline" href="https://gitee.com/profile/personal_access_tokens" target="_blank">gitee.com → 设置 → 私人令牌</a> 生成，权限选 projects + user_info</span>
+                </div>
+                <div className="flex items-center gap-3 text-xs">
+                  <code className="bg-surface-active px-2 py-0.5 rounded font-mono w-36">GITHUB_PAT</code>
+                  <span className="text-text-secondary">GitHub 个人访问令牌 — 前往 <a className="text-accent hover:underline" href="https://github.com/settings/tokens" target="_blank">github.com → Settings → Developer settings → Personal access tokens</a> 生成，勾选 repo 范围</span>
+                </div>
+              </div>
+              <div className="p-2 bg-accent/10 border border-accent/20 rounded text-[11px] text-text-secondary">
+                💡 Windows 设置环境变量后，需<b>重启 CnCoder</b>才能生效。可在 PowerShell 临时验证：<code className="ml-1 bg-surface-active px-1 rounded">[Environment]::GetEnvironmentVariable('GITEE_PAT','User')</code>
+              </div>
+            </div>
+          </div>
+        );
     }
   };
 
@@ -3683,24 +3813,51 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
               {/* API Key */}
               <div>
-                <label className="block text-xs text-text-secondary mb-1">API Key</label>
-                <div className="relative">
-                  <input
-                    type={showApiKey[providerDialogForm.name] ? "text" : "password"}
-                    value={providerDialogForm.api_key}
-                    onChange={(e) => setProviderDialogForm(prev => ({ ...prev, api_key: e.target.value }))}
-                    placeholder="输入 API Key..."
-                    className="input w-full pr-8"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowApiKey(prev => ({ ...prev, [providerDialogForm.name]: !prev[providerDialogForm.name] }))}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text transition-colors"
-                  >
-                    <FiEye className="w-3.5 h-3.5" />
-                  </button>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs text-text-secondary">API Key</label>
+                  <label className="flex items-center gap-1.5 text-[11px] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={providerDialogForm.use_env}
+                      onChange={(e) => setProviderDialogForm(prev => ({ ...prev, use_env: e.target.checked }))}
+                      className="w-3 h-3 accent-accent"
+                    />
+                    <span className="text-text-secondary">使用环境变量</span>
+                  </label>
                 </div>
-                {editingProvider && (
+                {providerDialogForm.use_env ? (
+                  <div className="space-y-1">
+                    <input
+                      type="text"
+                      value={providerDialogForm.api_key_env}
+                      onChange={(e) => setProviderDialogForm(prev => ({ ...prev, api_key_env: e.target.value }))}
+                      placeholder="例如: DEEPSEEK_API_KEY 或 MY_CUSTOM_KEY"
+                      className="input w-full font-mono"
+                    />
+                    <p className="text-[11px] text-text-tertiary">
+                      CnCoder 启动时会自动从系统环境变量读取该值。推荐设置 Windows 系统环境变量，
+                      避免明文写入配置文件。也可留空使用内置的标准名称（如 DEEPSEEK_API_KEY）。
+                    </p>
+                  </div>
+                ) : (
+                  <div className="relative">
+                    <input
+                      type={showApiKey[providerDialogForm.name] ? "text" : "password"}
+                      value={providerDialogForm.api_key}
+                      onChange={(e) => setProviderDialogForm(prev => ({ ...prev, api_key: e.target.value }))}
+                      placeholder="输入 API Key...（不推荐，有泄露风险）"
+                      className="input w-full pr-8"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowApiKey(prev => ({ ...prev, [providerDialogForm.name]: !prev[providerDialogForm.name] }))}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-text-tertiary hover:text-text transition-colors"
+                    >
+                      <FiEye className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+                {editingProvider && !providerDialogForm.use_env && (
                   <p className="mt-1 text-xs text-text-tertiary">留空则保留原有 API Key</p>
                 )}
                 <button
@@ -3870,15 +4027,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
         onCancel={() => setDeleteConfirm(null)}
       />
 
-      {/* R-v1.0.309: Feishu two-way notifications */}
-      <FeishuSettingsSection
-        config={config}
-        onFieldChange={(key, value) => {
-          void invoke('set_config', { key, value: String(value) });
-          setConfig((prev) => prev ? { ...prev, [key]: value } : prev);
-        }}
-        onSave={async () => { await invoke('save_config'); }}
-      />
+
     </div>
   );
 }

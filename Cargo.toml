@@ -29,7 +29,7 @@ resolver = "2"
 # 下次发版只改这里一行
 # =============================================================================
 [workspace.package]
-version = "1.0.309"
+version = "1.0.310"
 edition = "2021"
 authors = ["CnCoder Team"]
 license = "Apache-2.0"
@@ -114,7 +114,7 @@ sha2 = "0.10"
 notify = { version = "6", features = ["serde"] }
 
 # ── 飞书开放平台 SDK（双向通知 + 卡片交互）──
-# v1.0.309: 用于 feishu_timeout 超时提醒 + ask_user 回复回写
+# v1.0.310: 用于 feishu_timeout 超时提醒 + ask_user 回复回写
 larksuite-oapi-sdk-rs = { version = "0.3", features = ["ws"] }
 
 # ── Tree-sitter 代码解析 ──
