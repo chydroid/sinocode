@@ -42,6 +42,7 @@ glob = { workspace = true }
 reqwest = { workspace = true }
 axum = { workspace = true }
 tower-http = { workspace = true, features = ["fs"] }
+larksuite-oapi-sdk-rs = { workspace = true }
 
 # Windows 平台：为 toast 通知显式设置进程 AppUserModelID（AUMID）
 # 复用 cncoder-tools 已引入的同一 windows 版本，避免额外拉取

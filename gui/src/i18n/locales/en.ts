@@ -73,7 +73,36 @@ const en: TranslationDict = {
   "chat.ask_user.confirm": "Confirm",
   "chat.ask_user.cancel": "Cancel",
   "chat.ask_user.editor_placeholder": "Type or edit your answer...",
+  // R-v1.0.309: select/confirm two-phase interaction new keys
+  "chat.ask_user.selected": "Selected: ",
+  "chat.ask_user.note_optional": "Additional note (optional)",
+  "chat.ask_user.note_placeholder": "Add any additional context...",
+  "chat.ask_user.note_label": "Note",
+  "chat.ask_user.back": "← Change selection",
+  "chat.ask_user.submit_without_note": "Submit without note",
   "chat.compact.requested": "Compacting context...",
+
+  // R-v1.0.309: Feishu two-way notification
+  "settings.feishu.title": "Feishu Two-way Notifications",
+  "settings.feishu.enabled": "Enable Feishu notifications",
+  "settings.feishu.enabled_desc": "Send Feishu messages when Agent finishes a task or ask_user waits > 30 minutes",
+  "settings.feishu.app_id": "App ID",
+  "settings.feishu.app_secret": "App Secret",
+  "settings.feishu.target": "Recipient (open_id or group chat_id)",
+  "settings.feishu.target_hint": "open_id starts with ou_ (personal), chat_id starts with oc_ (group)",
+  "settings.feishu.timeout": "ask_user timeout (minutes)",
+  "settings.feishu.test_conn": "Test connection",
+  "settings.feishu.test_send": "Send test message",
+  "settings.feishu.testing": "Testing...",
+  "settings.feishu.guide_title": "Feishu Open Platform Setup Steps",
+  "settings.feishu.guide_1": "1. Visit open.feishu.cn → Create enterprise app → Fill name → Create",
+  "settings.feishu.guide_2": "2. On the left, enable the Bot capability",
+  "settings.feishu.guide_3": "3. Permissions: enable im:message, im:message.receive_v1, contact:user.base:readonly; add im:chat if sending to groups",
+  "settings.feishu.guide_4": "4. Event subscription: choose WebSocket long connection → Save (no public IP needed)",
+  "settings.feishu.guide_5": "5. Add events: im.message.receive_v1, card.action.trigger_v1",
+  "settings.feishu.guide_6": "6. Version management → Create version → Publish → Available to org",
+  "settings.feishu.guide_7": "7. Copy App ID / App Secret from Credentials page; copy target open_id from Bot info",
+
 
   // Input area
   "chat.send": "Send message",

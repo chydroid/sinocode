@@ -35,6 +35,7 @@ import type { AppConfig, ToolInfo } from "../types";
 import { useTheme } from "../hooks/useTheme";
 import { parseOutputStyle } from "../utils/settingsParsers";
 import { useI18n, type Language, type TranslationKey } from "../i18n";
+import FeishuSettingsSection from "./FeishuSettingsSection";
 
 interface SettingsProps {
   onClose: () => void;
@@ -3868,6 +3869,16 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
         onConfirm={handleDeleteConfirm}
         onCancel={() => setDeleteConfirm(null)}
       />
+
+      {/* R-v1.0.309: Feishu two-way notifications */}
+      <FeishuSettingsSection
+        config={config}
+        onFieldChange={(key, value) => {
+          void invoke('set_config', { key, value: String(value) });
+          setConfig((prev) => prev ? { ...prev, [key]: value } : prev);
+        }}
+        onSave={async () => { await invoke('save_config'); }}
+      />
     </div>
   );
 }
@@ -4228,3 +4239,4 @@ function ToolBrowserTab() {
     </div>
   );
 }
+

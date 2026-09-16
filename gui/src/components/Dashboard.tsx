@@ -325,6 +325,8 @@ export default function Dashboard() {
   const totalTokens = periodData.input + periodData.output;
   const inputPercent =
     totalTokens > 0 ? (periodData.input / totalTokens) * 100 : 0;
+  // FIX: 缓存命中率分母应该是输入 token（不是 input+output）
+  const cacheHitRateDenominator = periodData.input;
 
   // 预算使用百分比
   const budgetPercent =
@@ -559,10 +561,10 @@ export default function Dashboard() {
                 <span className="text-xs text-text">输入命中（缓存）</span>
                 <span className="text-xs font-semibold text-success">
                   {formatTokens(periodData.cacheRead)} tokens (
-                  {totalTokens > 0
+                  {cacheHitRateDenominator > 0
                     ? Math.min(
                         100,
-                        Math.round((periodData.cacheRead / totalTokens) * 100)
+                        Math.round((periodData.cacheRead / cacheHitRateDenominator) * 100)
                       )
                     : 0}
                   %)
@@ -570,8 +572,8 @@ export default function Dashboard() {
               </div>
               <ProgressBar
                 percent={
-                  totalTokens > 0
-                    ? Math.min(100, (periodData.cacheRead / totalTokens) * 100)
+                  cacheHitRateDenominator > 0
+                    ? Math.min(100, (periodData.cacheRead / cacheHitRateDenominator) * 100)
                     : 0
                 }
                 color="bg-success"
@@ -714,9 +716,12 @@ export default function Dashboard() {
                     <p className="text-text-secondary mb-1">缓存命中</p>
                     <p className="font-medium text-success">
                       {(() => {
-                        const total = usage.all_input + usage.all_output + usage.cache_miss;
+                        // FIX: cache_hit rate denominator = all_input (prompt already includes cache_hit)
+                        const allInputForRate = usage.all_input > 0
+                          ? usage.all_input
+                          : usage.cache_hit + usage.cache_miss;
                         const pct =
-                          total > 0 ? Math.min(100, Math.round((usage.cache_hit / total) * 100)) : 0;
+                          allInputForRate > 0 ? Math.min(100, Math.round((usage.cache_hit / allInputForRate) * 100)) : 0;
                         return `${formatTokens(usage.cache_hit)} (${pct}%)`;
                       })()}
                     </p>

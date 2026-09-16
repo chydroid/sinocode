@@ -75,6 +75,12 @@ export interface AppConfig {
   permission_mode?: string;
   show_international_models?: boolean;
   reasoning_preview_len?: number;
+  // R-v1.0.309: 飞书双向通知
+  feishu_enabled?: boolean;
+  feishu_app_id?: string;
+  feishu_app_secret?: string;
+  feishu_target_open_id?: string;
+  feishu_timeout_minutes?: number;
 }
 
 // 工具信息

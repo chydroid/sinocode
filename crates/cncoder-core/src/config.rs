@@ -153,6 +153,18 @@ pub struct GeneralConfig {
     /// 思考过程折叠预览字符数（0 表示不折叠，最大 1000）
     #[serde(default = "default_reasoning_preview_len")]
     pub reasoning_preview_len: usize,
+
+    // ── R-v1.0.309: 飞书双向通知 ──
+    #[serde(default)]
+    pub feishu_enabled: bool,
+    #[serde(default)]
+    pub feishu_app_id: String,
+    #[serde(default)]
+    pub feishu_app_secret: String,
+    #[serde(default)]
+    pub feishu_target_open_id: String,
+    #[serde(default)]
+    pub feishu_timeout_minutes: u64,
 }
 
 /// "让AI自行选择" 模型哨兵值
@@ -217,6 +229,11 @@ impl Default for GeneralConfig {
             simple_model: String::new(),
             complex_model: String::new(),
             reasoning_preview_len: default_reasoning_preview_len(),
+            feishu_enabled: false,
+            feishu_app_id: String::new(),
+            feishu_app_secret: String::new(),
+            feishu_target_open_id: String::new(),
+            feishu_timeout_minutes: 30,
         }
     }
 }

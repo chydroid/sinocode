@@ -4,6 +4,27 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.309] - 2026-09-16
+
+### 仪表盘性能：SessionMetadata.updated_at 驱动的增量缓存
+- 新增 `DashboardSessionCache` 结构体，按 session_id → (updated_at, tokens, tool_usage, response_time) 缓存
+- `AppState` 持有 `Arc<tokio::sync::Mutex<HashMap<String, DashboardSessionCache>>>`，避免跨 await 持有 std::sync MutexGuard 导致 Send trait 问题
+- 首次打开：所有 session miss → load + 计算 + 写回缓存
+- 二次打开 / 关闭再打开 / 只有 metadata 没变化的 session → 零磁盘 IO 直接命中缓存
+- 已删除 session 的缓存条目自动清理（`cache_guard.retain(|id| current_ids.contains(id))`）
+- 区间统计（today/week/month input/output/cache/cost/models）完全来自 `usage_accounting` 权威账本，不再从 session events 重复计算
+
+### 缓存命中率修正（双重错误修复）
+- 后端 `usage_accounting::totals()` 与 `get_dashboard_stats`：旧版 `input = prompt + cache_hit` 把 cache_hit 重复计算了一次（provider API 的 prompt_tokens 已包含 cache_read_tokens）
+- 统一改为 `true_input = max(prompt, cache_hit + cache_miss)`，兼容不同 provider 定义
+- 前端 Dashboard.tsx：缓存命中率分母从 `input + output` 改为 `input`（缓存只作用于输入 token）
+- 全时段缓存命中率 `all_input` 作为分母，fallback 到 `cache_hit + cache_miss`
+
+### 飞书双向通知完善
+- 修复 `FeishuBridge.user_input_tx` 与 `AppState.user_input_tx` 从未关联的 bug：Agent 启动时同步设置 bridge.user_input_tx，结束/中断时清除
+- App 启动时自动检测飞书配置并初始化 WebSocket 长连接（之前只在手动开开关或 set_config 时才初始化）
+- set_config 配置变更自动触发 `reload_config`，重建 client + 重启 WS
+
 ## [CLI/GUI 1.0.308] - 2026-09-16
 
 ### 失败展示优化：不再用文件路径兜底，始终显示具体失败原因

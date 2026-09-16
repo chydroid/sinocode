@@ -71,7 +71,36 @@ const zhCN = {
   "chat.ask_user.confirm": "确认",
   "chat.ask_user.cancel": "取消",
   "chat.ask_user.editor_placeholder": "请输入或编辑你的回答...",
+  // R-v1.0.309: select/confirm 两阶段交互新增词条
+  "chat.ask_user.selected": "已选择：",
+  "chat.ask_user.note_optional": "补充说明（可选）",
+  "chat.ask_user.note_placeholder": "需要补充的内容...",
+  "chat.ask_user.note_label": "补充",
+  "chat.ask_user.back": "← 返回重选",
+  "chat.ask_user.submit_without_note": "直接提交",
   "chat.compact.requested": "正在压缩上下文...",
+
+  // R-v1.0.309: 飞书双向通知
+  "settings.feishu.title": "飞书双向通知",
+  "settings.feishu.enabled": "启用飞书通知",
+  "settings.feishu.enabled_desc": "Agent 完成任务或 ask_user 等待超时 30 分钟时发送飞书消息",
+  "settings.feishu.app_id": "App ID",
+  "settings.feishu.app_secret": "App Secret",
+  "settings.feishu.target": "接收方（open_id 或群 chat_id）",
+  "settings.feishu.target_hint": "open_id 以 ou_ 开头（个人），chat_id 以 oc_ 开头（群）",
+  "settings.feishu.timeout": "ask_user 超时分钟数",
+  "settings.feishu.test_conn": "测试连接",
+  "settings.feishu.test_send": "发送测试消息",
+  "settings.feishu.testing": "测试中...",
+  "settings.feishu.guide_title": "飞书开放平台创建步骤",
+  "settings.feishu.guide_1": "1. 访问 open.feishu.cn → 创建企业自建应用 → 填写名称 → 创建",
+  "settings.feishu.guide_2": "2. 左侧开启机器人能力",
+  "settings.feishu.guide_3": "3. 权限管理：搜索并开通 im:message、im:message.receive_v1、contact:user.base:readonly；需要发群再加 im:chat",
+  "settings.feishu.guide_4": "4. 事件订阅：选使用长连接接收事件 → 保存（无需公网 IP）",
+  "settings.feishu.guide_5": "5. 事件列表添加：im.message.receive_v1、card.action.trigger_v1",
+  "settings.feishu.guide_6": "6. 版本管理 → 创建版本 → 发布 → 企业内可用",
+  "settings.feishu.guide_7": "7. 凭证与基础信息页面复制 App ID / App Secret；开发者后台 → 应用 → 机器人 → Bot 信息 复制目标用户 open_id",
+
 
   // 输入区
   "chat.send": "发送消息",

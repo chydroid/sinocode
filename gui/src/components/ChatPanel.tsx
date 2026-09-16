@@ -1050,6 +1050,12 @@ const AskUserCard = memo(function AskUserCard({
   const [customOpen, setCustomOpen] = useState(false);
   const [customText, setCustomText] = useState("");
   const [textValue, setTextValue] = useState("");
+  // R-v1.0.309: select/confirm 两阶段交互 state
+  // phase="choose"：展示选项按钮，等待用户选中
+  // phase="confirm"：展示已选中项 + 补充输入框 + 提交按钮
+  const [phase, setPhase] = useState<"choose" | "confirm">("choose");
+  const [pendingChoice, setPendingChoice] = useState<string | Record<string, unknown>>("");
+  const [extraNote, setExtraNote] = useState("");
   // Agent 暂停等待输入时 isRunning 为 true，但按钮应可点击；
   // 仅已回答或出错时禁用
   const disabled = answered || item.status === "error";
@@ -1058,18 +1064,63 @@ const AskUserCard = memo(function AskUserCard({
     ? Object.entries(item.submissionSchema).map(([key, label]) => ({ key, label: String(label) }))
     : [];
 
-  const handleOption = (opt: string) => {
+  // 是否启用"两阶段：选项→下一步补充→提交"
+  // select（有 options）和 confirm 都走两阶段；input/editor 本身是单阶段输入，保持原样
+  const useTwoPhase = (kind === "select" && item.options.length > 0) || kind === "confirm";
+
+  // 两阶段：用户点击 select 选项按钮，先记录选择进入 confirm 阶段
+  const handleSelectOption = (opt: string) => {
     const isCustom = /其它|其他|other/i.test(opt);
     if (isCustom) {
       setCustomOpen(true);
       return;
     }
-    // 结构化 schema 时回填字段化对象 { field0: 选中项 }
+    setPendingChoice(opt);
+    setPhase("confirm");
+  };
+
+  // 两阶段：用户点击 confirm 的"确认"/"取消"按钮，先记录选择进入 confirm 阶段
+  const handleConfirmChoice = (choice: string | Record<string, unknown>) => {
+    setPendingChoice(choice);
+    setPhase("confirm");
+  };
+
+  // 两阶段：用户点击"返回重选"
+  const handleBackToChoose = () => {
+    setPhase("choose");
+    setPendingChoice("");
+    setExtraNote("");
+  };
+
+  // 两阶段：统一拼 answer（纯文本 / schema 结构化对象）
+  const buildTwoPhaseAnswer = (
+    choice: string | Record<string, unknown>,
+    note: string,
+  ): string | Record<string, unknown> => {
+    const trimmedNote = note.trim();
+    // 结构化 schema 单字段（非 field 前缀）：返回对象 { [key]: choice, note?: note }
     if (schemaEntries.length === 1 && !schemaEntries[0].key.startsWith("field")) {
-      onAnswer({ [schemaEntries[0].key]: opt });
-      return;
+      const base =
+        typeof choice === "string"
+          ? { [schemaEntries[0].key]: choice.trim() }
+          : (choice as Record<string, unknown>);
+      if (trimmedNote) {
+        return { ...base, note: trimmedNote };
+      }
+      return base;
     }
-    onAnswer(opt);
+    // 多字段 schema / 非 schema：纯文本拼接
+    const choiceText = typeof choice === "string" ? choice.trim() : JSON.stringify(choice);
+    if (trimmedNote) {
+      return `${choiceText}\n${t("chat.ask_user.note_label")}：${trimmedNote}`;
+    }
+    return choiceText;
+  };
+
+  const submitTwoPhase = (skipNote = false) => {
+    const finalNote = skipNote ? "" : extraNote;
+    if (!pendingChoice || (typeof pendingChoice === "string" && !pendingChoice.trim())) return;
+    onAnswer(buildTwoPhaseAnswer(pendingChoice, finalNote));
   };
 
   const buildStructuredFromText = (text: string): string | Record<string, unknown> => {
@@ -1092,10 +1143,6 @@ const AskUserCard = memo(function AskUserCard({
     onAnswer(buildStructuredFromText(text));
   };
 
-  const submitConfirm = () => {
-    onAnswer(schemaEntries.length > 0 ? Object.fromEntries(schemaEntries.map((s) => [s.key, "是"])) : "确认");
-  };
-
   const headerLabel = kind === "confirm" ? "chat.ask_user.title" : "chat.ask_user.title";
 
   return (
@@ -1112,64 +1159,137 @@ const AskUserCard = memo(function AskUserCard({
         <div className="px-3 py-2.5">
           <div className="text-sm text-text mb-2 leading-relaxed prose-sm"><MarkdownRenderer content={item.question || t("chat.ask_user.empty_question")} preprocess /></div>
 
-          {/* confirm：确认/取消 */}
-          {kind === "confirm" && (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={disabled}
-                onClick={submitConfirm}
-                className="px-3 py-1.5 text-xs bg-accent text-white rounded hover:bg-accent/90 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-              >
-                {t("chat.ask_user.confirm")}
-              </button>
-              <button
-                type="button"
-                disabled={disabled}
-                onClick={() => onAnswer(schemaEntries.length > 0 ? Object.fromEntries(schemaEntries.map((s) => [s.key, "否"])) : "取消")}
-                className="px-3 py-1.5 text-xs border border-border bg-surface rounded hover:bg-surface-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-              >
-                {t("chat.ask_user.cancel")}
-              </button>
-            </div>
-          )}
-
-          {/* select：选项按钮 + 其它自定义输入（默认） */}
-          {kind === "select" && item.options.length > 0 && (
-            <div className="flex flex-col gap-1.5">
-              {item.options.map((opt, i) => (
-                <button
-                  key={i}
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => handleOption(opt)}
-                  className="text-left text-xs px-3 py-1.5 rounded border border-border bg-surface hover:border-accent/50 hover:bg-surface-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                >
-                  {opt}
-                </button>
-              ))}
-              {customOpen && (
-                <div className="flex items-center gap-1.5 mt-1">
-                  <input
-                    autoFocus
-                    value={customText}
-                    onChange={(e) => setCustomText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") submitCustom();
-                    }}
-                    placeholder={t("chat.ask_user.custom_placeholder")}
-                    className="flex-1 min-w-0 text-xs px-2 py-1.5 rounded border border-accent/40 bg-surface text-text focus:outline-none focus:border-accent"
-                  />
+          {/* confirm + select：两阶段交互，phase 驱动 */}
+          {useTwoPhase && phase === "choose" && (
+            <>
+              {/* confirm：确认/取消 —— 进入 confirm 阶段而非直接提交 */}
+              {kind === "confirm" && (
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={submitCustom}
-                    disabled={!customText.trim()}
-                    className="shrink-0 px-2.5 py-1.5 text-xs bg-accent text-white rounded hover:bg-accent/90 disabled:opacity-50 transition-colors"
+                    disabled={disabled}
+                    onClick={() => handleConfirmChoice(
+                      schemaEntries.length > 0
+                        ? Object.fromEntries(schemaEntries.map((s) => [s.key, "是"]))
+                        : "确认"
+                    )}
+                    className="px-3 py-1.5 text-xs bg-accent text-white rounded hover:bg-accent/90 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                  >
+                    {t("chat.ask_user.confirm")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => handleConfirmChoice(
+                      schemaEntries.length > 0
+                        ? Object.fromEntries(schemaEntries.map((s) => [s.key, "否"]))
+                        : "取消"
+                    )}
+                    className="px-3 py-1.5 text-xs border border-border bg-surface rounded hover:bg-surface-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                  >
+                    {t("chat.ask_user.cancel")}
+                  </button>
+                </div>
+              )}
+
+              {/* select：选项按钮 + 其它自定义输入（默认） */}
+              {kind === "select" && item.options.length > 0 && (
+                <div className="flex flex-col gap-1.5">
+                  {item.options.map((opt, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => handleSelectOption(opt)}
+                      className="text-left text-xs px-3 py-1.5 rounded border border-border bg-surface hover:border-accent/50 hover:bg-surface-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                    >
+                      {opt}
+                    </button>
+                  ))}
+                  {customOpen && (
+                    <div className="flex items-center gap-1.5 mt-1">
+                      <input
+                        autoFocus
+                        value={customText}
+                        onChange={(e) => setCustomText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") submitCustom();
+                        }}
+                        placeholder={t("chat.ask_user.custom_placeholder")}
+                        className="flex-1 min-w-0 text-xs px-2 py-1.5 rounded border border-accent/40 bg-surface text-text focus:outline-none focus:border-accent"
+                      />
+                      <button
+                        type="button"
+                        onClick={submitCustom}
+                        disabled={!customText.trim()}
+                        className="shrink-0 px-2.5 py-1.5 text-xs bg-accent text-white rounded hover:bg-accent/90 disabled:opacity-50 transition-colors"
+                      >
+                        {t("chat.ask_user.submit")}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+
+          {/* confirm 阶段：已选中项高亮 + 补充输入 + 提交/返回 */}
+          {useTwoPhase && phase === "confirm" && (
+            <div className="flex flex-col gap-2">
+              {/* 已选中项高亮 */}
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] text-text-secondary">{t("chat.ask_user.selected")}</span>
+                <span className="text-xs px-2 py-0.5 rounded bg-accent/15 text-accent border border-accent/30 font-medium">
+                  {typeof pendingChoice === "string"
+                    ? pendingChoice
+                    : JSON.stringify(pendingChoice)}
+                </span>
+              </div>
+
+              {/* 补充内容 textarea */}
+              <div className="flex flex-col gap-1">
+                <label className="text-[10px] text-text-secondary">
+                  {t("chat.ask_user.note_optional")}
+                </label>
+                <textarea
+                  autoFocus
+                  value={extraNote}
+                  onChange={(e) => setExtraNote(e.target.value)}
+                  rows={3}
+                  placeholder={t("chat.ask_user.note_placeholder")}
+                  className="w-full text-xs px-2 py-1.5 rounded border border-accent/40 bg-surface text-text focus:outline-none focus:border-accent resize-y"
+                />
+              </div>
+
+              {/* 提交按钮行 */}
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={handleBackToChoose}
+                  className="px-2.5 py-1.5 text-xs text-text-secondary hover:text-text disabled:opacity-50 transition-colors"
+                >
+                  {t("chat.ask_user.back")}
+                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => submitTwoPhase(true)}
+                    className="px-3 py-1.5 text-xs border border-border bg-surface rounded hover:bg-surface-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                  >
+                    {t("chat.ask_user.submit_without_note")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => submitTwoPhase(false)}
+                    className="px-3 py-1.5 text-xs bg-accent text-white rounded hover:bg-accent/90 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                   >
                     {t("chat.ask_user.submit")}
                   </button>
                 </div>
-              )}
+              </div>
             </div>
           )}
 

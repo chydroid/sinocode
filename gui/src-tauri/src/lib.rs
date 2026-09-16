@@ -9,7 +9,7 @@
 // =============================================================================
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
@@ -21,6 +21,7 @@ use chrono::Datelike;
 // 自动更新模块（单一状态源 + 原子 rename 下载落盘 + PowerShell 外部安装脚本）
 mod update;
 mod fs_watch;
+mod feishu;
 pub use update::*;
 
 // 核心引擎导入
@@ -836,6 +837,8 @@ pub struct AppState {
     /// 项目根目录（用于检查点管理器初始化）
     pub project_root: Arc<RwLock<String>>,
     // ── 借鉴 MiMo-Code 的新增模块 ──
+    /// 仪表盘 session 级增量缓存（用 metadata.updated_at 校验）
+    pub dashboard_session_cache: Arc<tokio::sync::Mutex<HashMap<String, DashboardSessionCache>>>,
     /// 持久化记忆存储（SQLite FTS5 + Markdown 双层存储）
     pub memory_store: Arc<RwLock<PersistentMemoryStore>>,
     /// 树形任务跟踪
@@ -874,6 +877,22 @@ pub struct AppState {
     /// 在 AgentLoop 运行期间创建并保存，用于在关闭软件时保存上下文状态，
     /// 当软件重新打开时读取并恢复上下文状态，确保上下文压缩信息不会丢失。
     pub context_snapshot: Arc<RwLock<Option<cncoder_core::context::ContextSnapshot>>>,
+    pub feishu_bridge: Arc<feishu::FeishuBridge>,
+}
+
+// =============================================================================
+// Dashboard session 级增量缓存（v1.0.310）
+// =============================================================================
+
+/// 单个 session 的仪表盘派生数据缓存
+#[derive(Debug, Clone, Default)]
+pub struct DashboardSessionCache {
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub tokens: (u64, u64),
+    pub tool_usage: HashMap<String, u64>,
+    pub tool_activities: Vec<(String, String, chrono::DateTime<chrono::Utc>)>,
+    pub response_total_ms: f64,
+    pub response_count: u64,
 }
 
 /// R21: HTML 预览临时 http 服务器句柄
@@ -1139,6 +1158,8 @@ impl AppState {
             codegraph_index_handle: Arc::new(std::sync::Mutex::new(None)),
             preview_server: Arc::new(tokio::sync::Mutex::new(None)),
             context_snapshot: Arc::new(RwLock::new(None)),
+            feishu_bridge: Arc::new(feishu::FeishuBridge::new()),
+            dashboard_session_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
 
         // 启动时重建路由器，注册所有已配置的提供商（支持全量提供商类型）
@@ -2295,8 +2316,9 @@ async fn send_message(
     let user_input_sender = agent.user_input_sender();
     {
         let mut tx = state.user_input_tx.write().await;
-        *tx = user_input_sender;
+        *tx = user_input_sender.clone();
     }
+    state.feishu_bridge.set_user_input_tx(user_input_sender).await;
 
     // 在后台运行 Agent
     let app_handle_clone = app_handle.clone();
@@ -2882,6 +2904,7 @@ async fn stop_inference(
         *state.approval_tx.write().await = None;
         // 清除 ask_user 用户输入通道（避免泄漏）
         *state.user_input_tx.write().await = None;
+        state.feishu_bridge.set_user_input_tx(None).await;
 
         // 生成中断总结：基于已收集的事件（任务步骤、工具调用数），
         // 让用户中断后也能看到结构化的任务收尾总结，而不是戛然而止
@@ -3955,7 +3978,6 @@ async fn apply_replacements(
     state: tauri::State<'_, Arc<AppState>>,
     replacements: Vec<ReplacePreview>,
 ) -> Result<u32, String> {
-    use std::collections::HashMap;
     let project_root = get_project_root(&state).await;
     let mut by_file: HashMap<String, Vec<ReplacePreview>> = HashMap::new();
     for r in replacements {
@@ -6569,6 +6591,63 @@ async fn set_config(
 }
 
 // =============================================================================
+// Tauri Commands - feishu notifications (R-v1.0.309)
+// =============================================================================
+
+#[tauri::command]
+async fn feishu_test_connection(
+    app_id: String,
+    app_secret: String,
+) -> Result<String, String> {
+    feishu::test_connection(&app_id, &app_secret).await
+}
+
+#[tauri::command]
+async fn feishu_send_test_message(
+    state: tauri::State<'_, Arc<AppState>>,
+    probe_text: Option<String>,
+) -> Result<String, String> {
+    let cfg = state.config.read().await;
+    let fc = feishu::FeishuConfig {
+        enabled: cfg.general.feishu_enabled,
+        app_id: cfg.general.feishu_app_id.clone(),
+        app_secret: cfg.general.feishu_app_secret.clone(),
+        target_open_id: cfg.general.feishu_target_open_id.clone(),
+        timeout_minutes: cfg.general.feishu_timeout_minutes,
+    };
+    drop(cfg);
+    if !fc.enabled { return Err("feishu disabled".to_string()); }
+    if fc.app_id.is_empty() || fc.app_secret.is_empty() { return Err("app_id/app_secret missing".to_string()); }
+    if fc.target_open_id.is_empty() { return Err("target open_id/chat_id missing".to_string()); }
+    if state.feishu_bridge.client.read().await.is_none() {
+        state.feishu_bridge.rebuild_client(&fc.app_id, &fc.app_secret).await;
+    }
+    state.feishu_bridge.test_send(&probe_text.unwrap_or_else(|| "test from CnCoder".to_string())).await
+}
+
+// Helper: feishu ask_user timeout card JSON
+#[allow(dead_code)]
+fn feishu_timeout_card_json(call_id: &str, prompt: &str) -> String {
+    let prompt_short = if prompt.chars().count() > 500 {
+        format!("{}...", prompt.chars().take(500).collect::<String>())
+    } else {
+        prompt.to_string()
+    };
+    serde_json::json!({
+        "config": { "wide_screen_mode": true },
+        "header": {
+            "title": { "tag": "plain_text", "content": "⏰ CnCoder 等待你的回复" },
+            "template": "orange"
+        },
+        "elements": [
+            { "tag": "div", "text": { "tag": "lark_md", "content": "**ask_user 等待超时，请直接回复本消息以继续 Agent 执行**" } },
+            { "tag": "div", "text": { "tag": "lark_md", "content": format!("> {}", prompt_short) } },
+            { "tag": "note", "elements": [ { "tag": "plain_text", "content": format!("call_id: {} | reply below to resume", call_id) } ] }
+        ]
+    }).to_string()
+}
+
+// =============================================================================
 // Tauri Commands - 会话
 // =============================================================================
 
@@ -8803,8 +8882,8 @@ async fn get_dashboard_stats(
 
     let now = chrono::Utc::now();
     let today_start = now.date_naive();
-    let week_start = today_start - chrono::Duration::days(6);
-    let month_start = today_start - chrono::Duration::days(29);
+    let _week_start = today_start - chrono::Duration::days(6);
+    let _month_start = today_start - chrono::Duration::days(29);
 
     let mut today_input: u64 = 0;
     let mut today_output: u64 = 0;
@@ -8829,128 +8908,79 @@ async fn get_dashboard_stats(
     let mut response_total_ms: f64 = 0.0;
     let mut response_count: u64 = 0;
 
-    for meta in &sessions {
-        let updated_at = meta.updated_at;
-        let session_tokens: (u64, u64) = match state.session_store.load(&meta.id).await {
-            Ok(data) => {
-                let mut input: u64 = 0;
-                let mut output: u64 = 0;
-                let mut session_cost: f64 = 0.0;
-                // 记录最近一次推理开始时间，用于配对计算单次响应时长
-                let mut pending_start: Option<chrono::DateTime<chrono::Utc>> = None;
-                if let Some(events) = &data.events {
-                    for event in events {
-                        if let AgentStreamEvent::InferenceComplete {
-                            prompt_tokens,
-                            completion_tokens,
-                            cache_read_tokens,
-                            model_name,
-                            cost_usd,
-                            created_at,
-                            ..
-                        } = event
-                        {
-                            let p = (*prompt_tokens).unwrap_or(0) as u64;
-                            let c = (*completion_tokens).unwrap_or(0) as u64;
-                            let cr = (*cache_read_tokens).unwrap_or(0) as u64;
-                            input += p;
-                            output += c;
-                            if let Some(cost) = cost_usd {
-                                session_cost += *cost;
-                            }
-                            // 区间归属以"Token 实际消耗时刻"为准（而非会话创建时间），
-                            // 保证跨天续用的会话其"今日"用量也能正确计入
-                            let event_date = created_at
-                                .map(|d| d.date_naive())
-                                .unwrap_or_else(|| meta.created_at.date_naive());
-                            let model = model_name.clone();
-                            if event_date >= today_start {
-                                today_input += p;
-                                today_output += c;
-                                today_cache_read += cr;
-                                if let Some(m) = &model {
-                                    *today_models.entry(m.clone()).or_insert(0) += p + c;
-                                }
-                            }
-                            if event_date >= week_start {
-                                week_input += p;
-                                week_output += c;
-                                week_cache_read += cr;
-                                if let Some(m) = &model {
-                                    *week_models.entry(m.clone()).or_insert(0) += p + c;
-                                }
-                            }
-                            if event_date >= month_start {
-                                month_input += p;
-                                month_output += c;
-                                month_cache_read += cr;
-                                if let Some(m) = &model {
-                                    *month_models.entry(m.clone()).or_insert(0) += p + c;
-                                }
-                            }
-                            // 用推理完整事件自带的时间戳计算单次响应时长
-                            if let Some(ts) = created_at {
-                                if let Some(start) = pending_start.take() {
-                                    let dur_ms =
-                                        (*ts - start).num_milliseconds().max(0) as f64;
-                                    response_total_ms += dur_ms;
-                                    response_count += 1;
-                                }
-                            }
-                        } else if let AgentStreamEvent::InferenceStart { created_at, .. } = event {
-                            pending_start = *created_at;
-                        } else if let AgentStreamEvent::ToolCallStarted { tool_name, .. } = event {
-                            *tool_usage_map.entry(tool_name.clone()).or_insert(0) += 1;
-                            tool_activities.push((meta.id.clone(), tool_name.clone(), updated_at));
-                        }
-                    }
-                }
-                // 事件未持久化（无推理完成记录）时，退回到 agent_loop_state 的聚合读数，
-                // 并按会话创建日期归入区间（此时没有每条事件的缓存/按模型详情）
-                if input == 0 && output == 0 {
-                    if let Some(loop_state) = &data.agent_loop_state {
-                        input = loop_state.total_input_tokens;
-                        output = loop_state.total_output_tokens;
-                    }
-                    let created_date = meta.created_at.date_naive();
-                    if created_date >= today_start {
-                        today_input += input;
-                        today_output += output;
-                    }
-                    if created_date >= week_start {
-                        week_input += input;
-                        week_output += output;
-                    }
-                    if created_date >= month_start {
-                        month_input += input;
-                        month_output += output;
-                    }
-                }
-                if session_cost == 0.0 {
-                    if let Some(loop_state) = &data.agent_loop_state {
-                        session_cost = loop_state.total_cost_usd;
-                    }
-                }
-                // 按会话创建日期归入今日/本周/本月成本
-                let created_date = meta.created_at.date_naive();
-                if created_date >= today_start {
-                    today_cost += session_cost;
-                }
-                if created_date >= week_start {
-                    week_cost += session_cost;
-                }
-                if created_date >= month_start {
-                    month_cost += session_cost;
-                }
-                (input, output)
-            }
-            Err(e) => {
-                tracing::warn!("加载会话 {} 失败，Dashboard 跳过该会话: {}", meta.id, e);
-                (0, 0)
-            }
-        };
+    // ── v1.0.310: session 级增量缓存 ──
+    {
+        let cache_map = state.dashboard_session_cache.clone();
+        let mut cache_guard = cache_map.lock().await;
+        let current_ids: HashSet<&String> = sessions.iter().map(|m| &m.id).collect();
 
-        session_token_map.insert(meta.id.clone(), session_tokens);
+        for meta in &sessions {
+            let cache_hit = cache_guard
+                .get(&meta.id)
+                .map(|cc| cc.updated_at == meta.updated_at)
+                .unwrap_or(false);
+
+            let sc: DashboardSessionCache = if cache_hit {
+                cache_guard[&meta.id].clone()
+            } else {
+                let mut fresh = DashboardSessionCache {
+                    updated_at: meta.updated_at,
+                    ..Default::default()
+                };
+                match state.session_store.load(&meta.id).await {
+                    Ok(data) => {
+                        let mut input: u64 = 0;
+                        let mut output: u64 = 0;
+                        let mut pending_start: Option<chrono::DateTime<chrono::Utc>> = None;
+                        if let Some(events) = &data.events {
+                            for event in events {
+                                if let AgentStreamEvent::InferenceComplete {
+                                    prompt_tokens, completion_tokens, created_at, ..
+                                } = event {
+                                    let p = (*prompt_tokens).unwrap_or(0) as u64;
+                                    let cc = (*completion_tokens).unwrap_or(0) as u64;
+                                    input += p; output += cc;
+                                    if let Some(ts) = created_at {
+                                        if let Some(start) = pending_start.take() {
+                                            let dur_ms =
+                                                (*ts - start).num_milliseconds().max(0) as f64;
+                                            fresh.response_total_ms += dur_ms;
+                                            fresh.response_count += 1;
+                                        }
+                                    }
+                                } else if let AgentStreamEvent::InferenceStart { created_at, .. } = event {
+                                    pending_start = *created_at;
+                                } else if let AgentStreamEvent::ToolCallStarted { tool_name, .. } = event {
+                                    *fresh.tool_usage.entry(tool_name.clone()).or_insert(0) += 1;
+                                    fresh.tool_activities.push((
+                                        meta.id.clone(), tool_name.clone(), meta.updated_at,
+                                    ));
+                                }
+                            }
+                        }
+                        if input == 0 && output == 0 {
+                            if let Some(ls) = &data.agent_loop_state {
+                                input = ls.total_input_tokens;
+                                output = ls.total_output_tokens;
+                            }
+                        }
+                        fresh.tokens = (input, output);
+                    }
+                    Err(e) => tracing::warn!("Dashboard load session {} failed: {}", meta.id, e),
+                }
+                cache_guard.insert(meta.id.clone(), fresh.clone());
+                fresh
+            };
+
+            session_token_map.insert(meta.id.clone(), sc.tokens);
+            for (name, cnt) in &sc.tool_usage {
+                *tool_usage_map.entry(name.clone()).or_insert(0) += cnt;
+            }
+            tool_activities.extend(sc.tool_activities.iter().cloned());
+            response_total_ms += sc.response_total_ms;
+            response_count += sc.response_count;
+        }
+        cache_guard.retain(|id, _| current_ids.contains(id));
     }
 
     // ── 今日/本周/本月 Token 统计：以权威用量账本为准 ──
@@ -11085,6 +11115,25 @@ pub fn run() {
         })
     });
 
+    // R-v1.0.309: 启动时自动初始化飞书（配置已启用则连接 WS）
+    {
+        let bridge = app_state.feishu_bridge.clone();
+        let cfg = tauri::async_runtime::block_on(async { app_state.config.read().await.clone() });
+        let fc = feishu::FeishuConfig {
+            enabled: cfg.general.feishu_enabled,
+            app_id: cfg.general.feishu_app_id.clone(),
+            app_secret: cfg.general.feishu_app_secret.clone(),
+            target_open_id: cfg.general.feishu_target_open_id.clone(),
+            timeout_minutes: cfg.general.feishu_timeout_minutes,
+        };
+        if fc.enabled && !fc.app_id.is_empty() && !fc.app_secret.is_empty() {
+            tokio::spawn(async move {
+                bridge.reload_config(fc).await;
+                tracing::info!("[feishu] auto-init on app start");
+            });
+        }
+    }
+
     // =============================================================================
     // 系统通知与声音提醒
     // =============================================================================
@@ -11575,6 +11624,8 @@ pub fn run() {
             update_install,
             update_pending_status,
             update_clear_pending,
+            feishu_test_connection,
+            feishu_send_test_message,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|e| {

@@ -521,8 +521,11 @@ pub fn totals() -> Totals {
     let mut out = Totals::default();
     out.month_date = month.clone();
     for r in &all {
+        // FIX: provider prompt_tokens already includes cache_hit, no double-count
+        // FIX: 真实输入=max(prompt, cache_hit+cache_miss)，兼容不同 provider 定义
+        let true_input = r.prompt.max(r.cache_hit.saturating_add(r.cache_miss));
         let (input, output, cost) =
-            (r.prompt + r.cache_hit, r.completion, r.cost_usd);
+            (true_input, r.completion, r.cost_usd);
         if r.day == today {
             out.today_input += input;
             out.today_output += output;
@@ -648,7 +651,9 @@ mod tests {
         let _lock = setup_isolated_home().0;
         record_usage("src", "deepseek-chat", "deepseek", 1000, 2000, 500, 500, 0.01);
         let t = totals();
-        assert_eq!(t.today_input, 1500); // prompt + cache_hit
+        // FIX: 真实输入=max(prompt=1000, cache_hit+cache_miss=1000)=1000
+        // 旧值 1500 是 prompt + cache_hit 的重复计算（prompt 已包含 cache）
+        assert_eq!(t.today_input, 1000);
         assert_eq!(t.today_output, 2000);
         assert!(t.today_cost > 0.0);
         assert_eq!(t.month_input, t.today_input);
