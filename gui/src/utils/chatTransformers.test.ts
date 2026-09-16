@@ -1728,4 +1728,50 @@ describe("finalizeFinishedTurn 防误报（v1.0.313）", () => {
     );
     expect(stats).toHaveLength(1);
   });
+
+  it("手动终止（interrupted=true）的轮次不渲染任务完成，统计行仍补", () => {
+    const base: ChatDisplayItem[] = [
+      { type: "user", content: "修复所有 bug" },
+      { type: "tool_call", call_id: "c1", tool_name: "edit_file", status: "success" },
+      { type: "assistant", content: "已实现其中一部分逻辑" },
+    ];
+    const finalized = finalizeFinishedTurn(
+      base,
+      { total_input_tokens: 500, total_output_tokens: 200, total_cost_usd: 0.0001, tool_call_count: 1, iteration_count: 3 },
+      { interrupted: true }
+    );
+    const assistants = finalized.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    // 不被判为任务完成：不打 isTurnFinal、不注入 <summary-start>、不添加 task_summary 卡片
+    expect(assistants[assistants.length - 1].isTurnFinal).toBeUndefined();
+    expect(assistants[assistants.length - 1].content.trimStart().startsWith("<summary-start>")).toBe(false);
+    expect(finalized.some((i) => i.type === "task_summary")).toBe(false);
+    // 统计行仍补
+    const stats = finalized.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "system" }> =>
+        i.type === "system" && i.content.startsWith("📊")
+    );
+    expect(stats).toHaveLength(1);
+  });
+
+  it("正常收尾（interrupted=false/未传）仍判为任务完成", () => {
+    const base: ChatDisplayItem[] = [
+      { type: "user", content: "修复所有 bug" },
+      { type: "tool_call", call_id: "c1", tool_name: "edit_file", status: "success" },
+      { type: "assistant", content: "全部完成，测试通过。" },
+    ];
+    const finalized = finalizeFinishedTurn(base, {
+      total_input_tokens: 500,
+      total_output_tokens: 200,
+      total_cost_usd: 0.0001,
+      tool_call_count: 1,
+      iteration_count: 3,
+    });
+    const assistants = finalized.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants[assistants.length - 1].isTurnFinal).toBe(true);
+    expect(finalized.some((i) => i.type === "task_summary")).toBe(true);
+  });
 });

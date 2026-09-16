@@ -185,6 +185,8 @@ export interface DashboardStats {
   tool_usage?: ToolUsageEntry[];
   /** 平均推理响应时间（毫秒）；无数据时为 null */
   avg_response_ms?: number | null;
+  /** 输出速度（TPS，tok/s）；无数据时为 null */
+  tps?: number | null;
 }
 
 /// 单模型用量条目

@@ -4,6 +4,23 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.314] - 2026-09-17
+
+### 修复：手动终止任务时不再输出"任务完成"
+- 现象：用户手动点停止中止任务后，残留的未结束消息仍被判为"任务完成"并弹出标题
+- 根因：手动停止 `agent.stopInference()` 乐观置 `isRunning=false`，触发 ChatPanel 的 `isRunning→false` 兜底 effect，对残留的部分消息也走任务完成判定
+- 修复：`finalizeFinishedTurn` 新增 `interrupted` 选项，手动中断时不注入 `<summary-start>`、不打 isTurnFinal、不加"任务完成"卡片（统计行仍补）；ChatPanel 在手动终止时传 `{ interrupted: true }`
+- 新增 interrupted 场景单测
+
+### 输入命中（缓存）率排查与记账修正
+- **结论（如实）**：今日 45% 命中率计算正确、无重复计数，根因是 provider `agnes-3.0-flash` 只对静态系统前缀（约 40K）返回 cache_read，增长的对话历史全程不缓存读（命中量恒定 ~40K，prompt 却 47K→67K），另有 10.6% 请求整段归零（新阶段首请求/缓存过期）——属服务端上下文缓存行为，我们侧难以保证干到 80%
+- 记账归一：provider 未上报 `cache_miss`（恒 0）且命中 < 输入时，派生 `cache_miss = prompt - cache_hit`，使 `hit + miss == prompt` 自洽，命中率分母不虚增；显式上报 miss 时仍信任上报值
+- 根治 rolling cache 测试竞态：`reset_catalog()` 同步失效 ROLLUP_CACHE（30s TTL 内存缓存），消除 `summary_text_empty` 类断言在测试间间歇性失败
+
+### 输出速度（TPS）
+- 命中显示后新增"输出速度（TPS）tok/s"，口径=推理输出 token 合计 / 推理总时长(秒)，与平均响应时间同源（InferenceStart→InferenceComplete）
+- 后端：`DashboardSessionCache` 新增 `response_output_tokens` 累计；`DashboardStats` 新增 `tps` 字段；前端 Dashboard 在"输入命中（缓存）"下展示
+
 ## [CLI/GUI 1.0.313] - 2026-09-17
 
 ### 修复：任务执行中的"阶段性小结"被误报为"任务完成"

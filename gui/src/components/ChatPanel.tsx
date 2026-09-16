@@ -3157,7 +3157,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         }
         // 确定性收官：即使 done/SessionStats 事件缺失或未被上一 effect 正常处理，
         // 也确保总结被格式化且本轮 token 统计始终可见（内建去重，done 已处理时为 no-op）。
-        const finalized = finalizeFinishedTurn(nextItems, fallbackStats);
+        // v1.0.314：手动终止/超时/长时间无响应（agent.interruptReason 非空）的轮次不判为任务完成。
+        const finalized = finalizeFinishedTurn(nextItems, fallbackStats, {
+          interrupted: agent.interruptReason != null,
+        });
         return {
           ...session,
           isLoading: false,

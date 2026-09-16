@@ -79,6 +79,15 @@ impl DailyUsageRecord {
         cache_miss: u32,
         cost_usd: f64,
     ) -> Self {
+        // 记账归一：当 provider 未上报 cache_miss（恒为 0）但输入超过缓存命中时，
+        // 派生 cache_miss = prompt - cache_hit，使 hit + miss == prompt 自洽（缓存读 +
+        // 未命中输入 = 全部输入），避免仪表盘命中率分母失真。仅当调用方显式上报了
+        // miss 时（>0）才信任上报值。
+        let miss = if cache_miss > 0 {
+            cache_miss
+        } else {
+            prompt.saturating_sub(cache_hit)
+        };
         Self {
             ts: now_unix_ms(),
             source: source.to_string(),
@@ -87,7 +96,7 @@ impl DailyUsageRecord {
             prompt,
             completion,
             cache_hit,
-            cache_miss,
+            cache_miss: miss,
             total: prompt.saturating_add(completion),
             requests: 1,
             turn: false,
@@ -649,6 +658,10 @@ pub fn summary_text() -> String {
 pub fn reset_catalog() {
     let mut guard = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
     *guard = None;
+    // 同步失效 ROLLUP_CACHE 内存缓存（30s TTL）：否则测试间切换 CNCODER_HOME 时，
+    // totals()/query 会读到上个用例缓存的用量，导致如 summary_text_empty 这类断言
+    // 间歇性失败（预存在竞态，此处根治）。
+    invalidate_rollup_cache();
 }
 
 // =============================================================================
@@ -689,6 +702,23 @@ mod tests {
         assert_eq!(parsed.completion, 50);
         assert_eq!(parsed.total, 150);
         teardown_isolated_home();
+    }
+
+    #[test]
+    fn test_cache_miss_derived_when_provider_omits() {
+        // provider 未上报 cache_miss（传 0）但命中 < 输入：派生 miss = prompt - cache_hit，
+        // 使 hit + miss == prompt 自洽，命中率分母不虚增。
+        let r = DailyUsageRecord::new("s", "agnes-3.0-flash", "openai", 47838, 100, 40960, 0, 0.0);
+        assert_eq!(r.cache_miss, 47838 - 40960);
+        assert_eq!(r.cache_hit + r.cache_miss, r.prompt);
+        // 头部无缓存命中（首请求）时 miss 回退为整段输入
+        let r0 = DailyUsageRecord::new("s", "agnes-3.0-flash", "openai", 47098, 50, 0, 0, 0.0);
+        assert_eq!(r0.cache_hit, 0);
+        assert_eq!(r0.cache_miss, 47098);
+        // provider 显式上报了 miss>0：信任上报值，不做覆盖
+        let rx = DailyUsageRecord::new("s", "m", "openai", 1000, 10, 700, 250, 0.0);
+        assert_eq!(rx.cache_miss, 250);
+        assert_eq!(rx.cache_hit + rx.cache_miss, 950);
     }
 
     #[test]

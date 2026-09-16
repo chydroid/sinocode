@@ -581,6 +581,18 @@ export default function Dashboard() {
               />
             </div>
 
+            {/* 输出速度（TPS）—— 追加在输入命中显示之后 */}
+            {stats.tps != null && (
+              <div className="mt-4 rounded-md bg-surface-active p-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-text">输出速度（TPS）</span>
+                  <span className="text-xs font-semibold text-info">
+                    {stats.tps.toFixed(2)} tok/s
+                  </span>
+                </div>
+              </div>
+            )}
+
             {/* 按模型分类（随所选区间联动） */}
             {periodModels.length > 0 && (
               <div className="mt-4">

@@ -1184,9 +1184,16 @@ export function finalizeFinishedTurn(
     tool_call_count: number;
     iteration_count: number;
     elapsed_duration_ms?: number;
+  },
+  opts?: {
+    /** 该轮 run 是否因「手动终止 / 超时 / 长时间无响应」等非正常收尾结束。
+     *  为 true 时不再把最后一个助手消息判为任务完成（不注入 <summary-start>、不打 isTurnFinal、
+     *  不添加 task_summary 卡片），避免被终止的任务误报「任务完成」（v1.0.314）。统计行仍补。 */
+    interrupted?: boolean;
   }
 ): ChatDisplayItem[] {
   let out = items;
+  const endedByInterrupt = opts?.interrupted === true;
 
   const lastUserIdx = [...out.keys()].reverse().find((i) => out[i].type === "user");
   const hadToolCalls = out.some(
@@ -1195,7 +1202,8 @@ export function finalizeFinishedTurn(
 
   // 1) 工具调用式轮次：为「真正的收尾总结」补 <summary-start> 标志，保证格式化；
   //    阶段性小结（仍要继续动手）不注入 <summary-start>、不判为完成（v1.0.313 防误报）。
-  if (hadToolCalls) {
+  //    被手动终止/超时的轮次一律不判为任务完成（v1.0.314）。
+  if (hadToolCalls && !endedByInterrupt) {
     const lastAssistantIdx = [...out.keys()]
       .reverse()
       .find((i) => out[i].type === "assistant");
@@ -1222,8 +1230,8 @@ export function finalizeFinishedTurn(
     }
   }
 
-  // 2) 任务完成卡片（与 done 分支一致：去重，避免 session_stats 等事件插入破坏去重）
-  if (hadToolCalls && !out.some((item) => item.type === "task_summary")) {
+  // 2) 任务完成卡片（与 done 分支一致：去重，避免 session_stats 等事件插入破坏去重；被终止的轮次不添加）
+  if (hadToolCalls && !endedByInterrupt && !out.some((item) => item.type === "task_summary")) {
     out = [...out, { type: "task_summary" }];
   }
 

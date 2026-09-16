@@ -633,6 +633,10 @@ struct DashboardStats {
     /// 平均推理响应时间（毫秒），来自事件时间戳；无数据时为 None
     #[serde(default, skip_serializing_if = "Option::is_none")]
     avg_response_ms: Option<f64>,
+    /// 输出速度（TPS，tok/s）：仅统计有完整推理时长的输入/输出；
+    /// 口径 = 推理输出 token 合计 / 推理总时长(秒)，与 avg_response_ms 同源。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tps: Option<f64>,
 }
 
 /// 工具使用统计条目
@@ -893,6 +897,10 @@ pub struct DashboardSessionCache {
     pub tool_activities: Vec<(String, String, chrono::DateTime<chrono::Utc>)>,
     pub response_total_ms: f64,
     pub response_count: u64,
+    /// 推理时段的输出 token 合计（仅统计有 start/complete 完整时长的推理），
+    /// 用于计算输出速度 TPS = output_tokens / (推理总时长秒)。
+    #[serde(default)]
+    pub response_output_tokens: u64,
 }
 
 /// R21: HTML 预览临时 http 服务器句柄
@@ -8918,6 +8926,8 @@ async fn get_dashboard_stats(
     // 平均推理响应时间：累积所有推理时长（毫秒）与次数
     let mut response_total_ms: f64 = 0.0;
     let mut response_count: u64 = 0;
+    // 输出速度（TPS）：有完整推理时长（start/complete）时的输出 token 合计
+    let mut response_output_tokens: u64 = 0;
 
     // ── v1.0.310: session 级增量缓存 ──
     {
@@ -8974,6 +8984,9 @@ async fn get_dashboard_stats(
                                                 (*ts - start).num_milliseconds().max(0) as f64;
                                             fresh.response_total_ms += dur_ms;
                                             fresh.response_count += 1;
+                                            // TPS 口径：与响应时长同源（同一批有完整
+                                            // start/complete 的推理），累加其输出 token
+                                            fresh.response_output_tokens += cc;
                                         }
                                     }
                                 } else if let AgentStreamEvent::InferenceStart { created_at, .. } = event {
@@ -9007,6 +9020,7 @@ async fn get_dashboard_stats(
             tool_activities.extend(sc.tool_activities.iter().cloned());
             response_total_ms += sc.response_total_ms;
             response_count += sc.response_count;
+            response_output_tokens += sc.response_output_tokens;
         }
         cache_guard.retain(|id, _| current_ids.contains(id));
 
@@ -9176,6 +9190,11 @@ async fn get_dashboard_stats(
         tool_usage,
         avg_response_ms: if response_count > 0 {
             Some(response_total_ms / response_count as f64)
+        } else {
+            None
+        },
+        tps: if response_total_ms > 0.0 && response_output_tokens > 0 {
+            Some(response_output_tokens as f64 / (response_total_ms / 1000.0))
         } else {
             None
         },
