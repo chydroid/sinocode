@@ -5049,7 +5049,29 @@ async fn execute_edit_file(
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
     let file_path = get_path_arg(args)?;
-    let old_str = get_old_str_arg(args)?;
+    let old_str = match get_old_str_arg(args) {
+        Ok(v) => v,
+        Err(e) => {
+            // R-v1.0.312：缺 old_str 时，若本会话从未 read_file 过该文件，则在错误中追加
+            // "先读后改"确定性指引，引导模型先 read_file 拿到真实内容再复制精确的 old_str，
+            // 避免在未读到真实内容下反复盲猜重试。
+            let err = match (e, resolve_path(file_path, context)) {
+                (
+                    ToolError::InvalidArguments { tool, message },
+                    Ok(full_path),
+                ) if message.starts_with("缺少必需参数 old_str")
+                    && !has_file_been_read(context, &full_path) =>
+                {
+                    ToolError::InvalidArguments {
+                        tool,
+                        message: format!("{}{}", message, read_first_hint(context, &full_path)),
+                    }
+                }
+                (e, _) => e,
+            };
+            return Err(err);
+        }
+    };
 
     // 检查 old_str 是否为空字符串
     if old_str.is_empty() {
@@ -5391,6 +5413,11 @@ async fn execute_edit_file(
                     hint.push_str(&format!("{:>6}\t{}\n", start.saturating_sub(5) + i + 1, line));
                 }
             }
+            // R-v1.0.312：精确/模糊均未命中。若本会话从未 read_file 过该文件，追加"先读后改"
+            // 确定性指引，引导模型先 read_file 拿到真实内容再复制精确的 old_str。
+            if !has_file_been_read(context, &full_path) {
+                hint.push_str(&read_first_hint(context, &full_path));
+            }
             return Err(ToolError::ExecutionFailed {
                 tool: "edit_file".to_string(),
                 message: hint,
@@ -5625,6 +5652,26 @@ fn is_file_content_stale(context: &ToolContext, path: &Path, current_content: &s
         Some(&prev) => prev != content_fingerprint(current_content),
         None => false,
     }
+}
+
+/// 判断目标文件本会话是否已在上下文读取/写入过（file_fingerprints 有记录）。
+/// 无记录 → 模型从未 read_file 该文件，编辑只能靠对内容的猜测，应引导其先读取。
+pub(crate) fn has_file_been_read(context: &ToolContext, path: &Path) -> bool {
+    let Ok(guard) = context.file_fingerprints.lock() else {
+        return false;
+    };
+    guard.contains_key(&fingerprint_key(path))
+}
+
+/// 生成"先 read_file 再编辑"的确定性指引文案。
+/// 在 edit_file/apply_patch 因内容未命中或缺 old_str 而失败，且目标文件本会话尚未被
+/// read_file 读取过时追加到错误 message 中，引导模型先 get 真实内容再复制精确文本重试。
+/// 仅作提示：任何读取失败都只返回指引本身，绝不 panic。
+pub(crate) fn read_first_hint(_context: &ToolContext, full_path: &Path) -> String {
+    format!(
+        "\n[读后改] 本会话尚未用 read_file 读取过该文件，你给出的 old_str/old_content 只能靠猜测，极易不匹配。请先 read_file '{}' 获取当前真实内容，再据此复制精确的 old_str 重试编辑。",
+        full_path.display()
+    )
 }
 
 /// 执行 insert_at_line：在指定行号前插入内容
@@ -12435,6 +12482,10 @@ async fn execute_read_file_lines(
             context.max_file_read_size
         ));
     }
+
+    // R-v1.0.312：记录"本会话已读"指纹，供 edit_file/apply_patch 判断文件是否已读取，
+    // 避免模型未先读文件就凭猜测内容编辑导致失败。
+    record_file_fingerprint(context, &full_path, &content);
 
     Ok(ToolExecutionResult::success(
         "read_file_lines",

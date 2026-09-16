@@ -6,7 +6,7 @@
 // =============================================================================
 
 use crate::error::{ToolError, ToolResult};
-use crate::executor::spawn_codegraph_index_for_files;
+use crate::executor::{has_file_been_read, read_first_hint, spawn_codegraph_index_for_files};
 use crate::types::{ToolContext, ToolExecutionResult};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -245,9 +245,15 @@ async fn apply_replace(
                 });
             }
         }
+        // R-v1.0.312：精确/模糊均未命中。若本会话从未 read_file 过该文件，追加"先读后改"
+        // 确定性指引，引导模型先 read_file 拿到真实内容再复制精确的 old_content。
+        let mut base_msg = "未找到要替换的内容。请检查 old_content 是否与文件中的内容完全一致。".to_string();
+        if !has_file_been_read(context, &full_path) {
+            base_msg.push_str(&read_first_hint(context, &full_path));
+        }
         return Err(ToolError::ExecutionFailed {
             tool: "apply_patch".to_string(),
-            message: "未找到要替换的内容。请检查 old_content 是否与文件中的内容完全一致。".to_string(),
+            message: base_msg,
         });
     }
 

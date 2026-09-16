@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.312] - 2026-09-17
+
+### 工具调用失败——"先读后改"机制（消除盲猜编辑）
+- 根因：模型调用 edit_file/apply_patch 前未把目标文件读入上下文，导致漏传 old_str 或 old_content 与实际内容不匹配
+- read_file / read_file_lines 成功后记录"本会话已读"指纹
+- edit_file / apply_patch 内容未命中或缺 old_str 时，若目标文件本会话未读取过，追加确定性指引"请先 read_file 获取真实内容再重试"，让模型当场拿到正确参数而非盲猜重试
+
 ## [CLI/GUI 1.0.311] - 2026-09-17
 
 ### 仪表盘慢（用户反馈"还是很慢"）——彻底根因修复
