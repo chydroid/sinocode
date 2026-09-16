@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.320] - 2026-09-17
+
+### SummaryDivider + 助手前缀 UI
+- SummaryDivider（logo + 渐隐分隔线 + 任务完成标题）只在 `isSummary=true`（真终态 isTurnFinal 或中断）时渲染，撤回 v1.0.319 中间态也显示的放宽改动
+- 任务完成标题前加 ✅ emoji，更显眼
+- 新增：每次助手消息前显示 logo + "CnCoder" 品牌前缀，流式时多一个闪烁点
+
 ## [CLI/GUI 1.0.319] - 2026-09-17
 
 ### 完成图标+渐隐分隔线回归修复
