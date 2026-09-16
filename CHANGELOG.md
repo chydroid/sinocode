@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.311] - 2026-09-17
+
+### 仪表盘慢（用户反馈"还是很慢"）——彻底根因修复
+- **根因**：`query_range` 每次打开仪表盘都会调 `rebuild_from_jsonl()`（DELETE 整表后从全部 JSONL 逐行重灌），实测单次 12.8 秒
+- 写入 JSONL 时即时增量 `upsert_rollup` 到 SQLite 投影；查询路径仅在投影表为空时才全量重建（`ensure_projection_ready`）
+- 打开仪表盘的 session 缓存改为仅 dirty 时写盘 + compact JSON，省去每次同步写 1MB+ 开销
+- 基准验证：`query_all cold` 从 12856ms 降至 4ms
+
+### 12 点后工具调用失败：load_skill 自我纠正
+- `load_skill` 未命中时回报可用 Skill 清单，帮助模型/用户改用真实存在的 skill 名，避免反复用不存在的 skill 重试
+
 ## [CLI/GUI 1.0.310] - 2026-09-17
 
 ### 仪表盘性能深度优化

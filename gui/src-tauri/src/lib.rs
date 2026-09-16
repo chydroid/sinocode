@@ -8938,6 +8938,9 @@ async fn get_dashboard_stats(
 
         let current_ids: HashSet<&String> = sessions.iter().map(|m| &m.id).collect();
 
+        // 仅当确有 session 需要重算/新增时才落盘，避免每次打开都同步写 1MB+ 文件
+        let mut cache_dirty = false;
+
         for meta in &sessions {
             let cache_hit = cache_guard
                 .get(&meta.id)
@@ -8947,6 +8950,7 @@ async fn get_dashboard_stats(
             let sc: DashboardSessionCache = if cache_hit {
                 cache_guard[&meta.id].clone()
             } else {
+                cache_dirty = true;
                 let mut fresh = DashboardSessionCache {
                     updated_at: meta.updated_at,
                     ..Default::default()
@@ -9007,13 +9011,16 @@ async fn get_dashboard_stats(
         cache_guard.retain(|id, _| current_ids.contains(id));
 
         // ── Persist cache to disk (survive app restart) ──
-        if let Some(app_dir) = dirs_next::data_local_dir().or_else(|| dirs_next::home_dir()) {
-            let cache_path = app_dir.join("cncoder").join("dashboard_cache.json");
-            if let Some(parent) = cache_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(json) = serde_json::to_string_pretty(&*cache_guard) {
-                let _ = std::fs::write(&cache_path, json);
+        // 有变化才写盘：省去每次打开时同步写 1MB+ JSON 的开销
+        if cache_dirty {
+            if let Some(app_dir) = dirs_next::data_local_dir().or_else(|| dirs_next::home_dir()) {
+                let cache_path = app_dir.join("cncoder").join("dashboard_cache.json");
+                if let Some(parent) = cache_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(json) = serde_json::to_string(&*cache_guard) {
+                    let _ = std::fs::write(&cache_path, json);
+                }
             }
         }
     }

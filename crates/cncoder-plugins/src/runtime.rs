@@ -405,7 +405,22 @@ impl PluginRuntime {
             });
         }
 
-        Err(PluginError::Other(format!("未找到 Skill: {}", skill_name)))
+        // 未命中：回报可用 Skill 清单，帮助模型/用户自我纠正，避免反复用不存在的 skill 名重试
+        let available: Vec<&str> = self
+            .plugin
+            .skills
+            .iter()
+            .map(|s| s.metadata.name.as_str())
+            .collect();
+        if available.is_empty() {
+            Err(PluginError::Other(format!("未找到 Skill: {}", skill_name)))
+        } else {
+            Err(PluginError::Other(format!(
+                "未找到 Skill: {}。可用 Skill: {}。请改用其中一个真实存在的 skill 名",
+                skill_name,
+                available.join(", ")
+            )))
+        }
     }
 
     /// 在磁盘上定位 Skill 目录（索引未命中时的兜底扫描）。

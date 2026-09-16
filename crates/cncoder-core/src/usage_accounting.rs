@@ -252,13 +252,15 @@ impl Drop for FileLock {
 
 /// 追加一条权威用量记录到对应日期的 JSONL，返回回执。
 /// 失败时返回 None（不阻塞调用方热循环）。
+
 // ── Rollup 内存缓存（TTL 30s） ──
 static ROLLUP_CACHE: OnceLock<Mutex<(Vec<Rollup>, Instant)>> = OnceLock::new();
 fn rollup_cache() -> &'static Mutex<(Vec<Rollup>, Instant)> {
     ROLLUP_CACHE.get_or_init(|| Mutex::new((Vec::new(), Instant::now() - std::time::Duration::from_secs(3600))))
 }
-#[allow(dead_code)]
-pub(crate) fn invalidate_rollup_cache() {
+/// 写入新用量记录后失效查询缓存：投影 SELECT 本身很快（毫秒级），
+/// 使仪表盘读取的统计始终最新，无需等待 TTL。
+fn invalidate_rollup_cache() {
     if let Ok(mut g) = rollup_cache().lock() {
         g.0 = Vec::new();
         g.1 = Instant::now() - std::time::Duration::from_secs(60);
@@ -332,6 +334,11 @@ fn append_record(rec: &DailyUsageRecord) -> Option<AppendReceipt> {
         return None;
     }
 
+    // 增量维护聚合投影：写入 JSONL 后即刻 upsert 到 SQLite，避免查询时全量重建
+    // （全量重建 rebuild_from_jsonl 在历史上曾耗 12s+，导致仪表盘加载极慢）
+    upsert_rollup(rec, &day);
+    invalidate_rollup_cache();
+
     let mut hasher = Sha256::new();
     hasher.update(line.trim_end());
     let line_hash = hex::encode(hasher.finalize());
@@ -398,8 +405,43 @@ fn with_catalog<T>(f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
     Some(f(conn))
 }
 
+/// 增量 upsert 单条用量记录到聚合投影（写入 JSONL 后调用）。
+/// 使投影与 JSONL 保持同步，查询时无需全量重建（修复仪表盘加载 12s+ 极慢问题）。
+fn upsert_rollup(rec: &DailyUsageRecord, day: &str) {
+    with_catalog(|conn| {
+        let _ = conn.execute(
+            r#"INSERT INTO usage_rollups(day,source,model,provider,prompt,completion,cache_hit,cache_miss,total,requests,turns,cost_usd)
+               VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+               ON CONFLICT(day,source,model) DO UPDATE SET
+                 provider=excluded.provider,
+                 prompt=prompt+excluded.prompt,
+                 completion=completion+excluded.completion,
+                 cache_hit=cache_hit+excluded.cache_hit,
+                 cache_miss=cache_miss+excluded.cache_miss,
+                 total=total+excluded.total,
+                 requests=requests+excluded.requests,
+                 turns=turns+excluded.turns,
+                 cost_usd=cost_usd+excluded.cost_usd"#,
+            rusqlite::params![
+                day,
+                &rec.source,
+                &rec.model,
+                &rec.provider,
+                rec.prompt as i64,
+                rec.completion as i64,
+                rec.cache_hit as i64,
+                rec.cache_miss as i64,
+                rec.total as i64,
+                rec.requests as i64,
+                if rec.turn { 1 } else { 0 },
+                rec.cost_usd
+            ],
+        );
+    });
+}
+
 /// 从权威 JSONL 重建投影（先清空再全量聚合），保证与 JSONL 严格一致。
-/// 在每次查询前调用；文件体积小，重建开销可忽略。
+/// 仅在投影表为空（全新数据库 / 重建回填）时调用，正常运行时无需重建。
 fn rebuild_from_jsonl() {
     with_catalog(|conn| {
         let _ = conn.execute("DELETE FROM usage_rollups", []);
@@ -477,9 +519,24 @@ fn ingest_file(conn: &mut Connection, path: &Path, day: &str) {
 // 查询 API
 // =============================================================================
 
+/// 查询预处理：仅在投影表为空（全新数据库 / 重建回填）时全量重建，
+/// 正常运行时投影由 write 路径增量 upsert 维护，无需重建。
+fn ensure_projection_ready() {
+    let empty = with_catalog(|conn| {
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_rollups", [], |r| r.get(0))
+            .unwrap_or(-1);
+        count <= 0
+    })
+    .unwrap_or(false);
+    if empty {
+        rebuild_from_jsonl();
+    }
+}
+
 /// 查询 [from_day, to_day] 区间内按 (日, 源, 模型) 聚合的用量
 pub fn query_range(from_day: &str, to_day: &str, source: &str) -> Vec<Rollup> {
-    rebuild_from_jsonl();
+    ensure_projection_ready();
     let mut out = Vec::new();
     with_catalog(|conn| {
         let sql = if source.is_empty() || source == "__all__" {
