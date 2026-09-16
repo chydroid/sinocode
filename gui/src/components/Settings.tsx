@@ -1269,9 +1269,9 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
         setProviderDialogFetchError("请先填写 API 端点 (Base URL)");
         return;
       }
-      // When using env var, try to get key from process env
+      // When using env var, try to get key from process env via Tauri command
       const env_key = api_key_env.trim() || `${provider_type.toUpperCase()}_API_KEY`;
-      const key_from_env = (window as any).__CnCoderGetEnvVar__ ? await (window as any).__CnCoderGetEnvVar__(env_key) : '';
+      const key_from_env: string | null = await invoke('get_env_var', { key: env_key });
       if (!key_from_env) {
         setProviderDialogFetchError(`环境变量 ${env_key} 未设置或为空。请先在系统环境变量中配置，或临时切换到明文模式。`);
         return;

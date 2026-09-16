@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.318] - 2026-09-17
+
+### 提供商管理 Bug 修复
+- **保存变新增（v1.0.318 修复）**: save_provider 定位逻辑有严重缺陷——编辑但不改名字时，original_name 被 filter 掉（s != &name），导致走不到更新分支直接 push 新增。重写定位顺序：先按 name 找（覆盖最常见的编辑不改名字场景），再按 original_name 找（改名场景）
+- **删除联动（同因修复）**: 两个同名提供商 `retain(|p| p.name != name)` 自然一起删
+- **环境变量检测永远失败**: 前端 `window.__CnCoderGetEnvVar__` 从未被注入，env var UI 检测永远返回空。新增 `get_env_var` Tauri command，前端改调用 `invoke('get_env_var', { key })`
+
 ## [CLI/GUI 1.0.317] - 2026-09-17
 
 ### Goal Gate 强信号双重检查（解决"部分完成就输出总结"问题）

@@ -5286,25 +5286,31 @@ async fn save_provider(
 
     let mut config = state.config.write().await;
 
-    // v1.0.284 修复：编辑时允许改名。若按新名称找不到、但原始名称存在，则更新原条目而非新增，
-    // 并把 API Key / default_provider 一并迁移到新名称，避免"编辑变成新建"导致旧配置残留。
-    let original = original_name
+    // v1.0.318 修复：彻底重写定位逻辑，确保"编辑但不改名字"也能走更新而非新增
+    //
+    // 正确的定位顺序：
+    // 1. 先按 name 匹配 → 覆盖"编辑不改名字"的最常见场景
+    // 2. name 找不到 + original_name 存在 → 按 original_name 匹配 → 编辑改名字的场景
+    // 3. 都找不到 → 新增
+    let raw_original = original_name
         .as_deref()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s != &name);
+        .filter(|s| !s.is_empty());
 
-    // 先定位要更新的条目索引（与后续对 config.api_keys / default_provider 的修改错开，避免借用冲突）
-    let mut target_index: Option<usize> = None;
-    let rename_from: Option<String> = if config.general.providers.iter().any(|p| p.name == name) {
-        None
-    } else if let Some(orig) = &original {
-        let Some(pos) = config.general.providers.iter().position(|p| p.name == *orig) else {
-            return Err(format!("要编辑的提供商 '{}' 不存在", orig));
-        };
-        target_index = Some(pos);
-        Some(orig.clone())
-    } else {
-        None
+    let (target_index, rename_from) = {
+        // 1) 先按新名字找（编辑不改名字 OR 新增时刚好 name 不重复）
+        if let Some(pos) = config.general.providers.iter().position(|p| p.name == name) {
+            (Some(pos), None)
+        } else if let Some(orig) = &raw_original {
+            // 2) 新名字找不到，但 original_name 存在（编辑改名字场景）
+            let Some(pos) = config.general.providers.iter().position(|p| p.name == *orig) else {
+                return Err(format!("要编辑的提供商 '{}' 不存在", orig));
+            };
+            (Some(pos), Some(orig.clone()))
+        } else {
+            // 3) 全新增
+            (None, None)
+        }
     };
 
     // 重命名时先迁移 API Key 与 default_provider
@@ -5407,6 +5413,20 @@ async fn remove_custom_provider(
     // 重建路由器
     state.rebuild_router().await;
     Ok(())
+}
+
+/// 读取指定环境变量的值（v1.0.318 新增，供前端 UI 检测 env var 是否配置）
+#[tauri::command]
+async fn get_env_var(key: String) -> Option<String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    // 安全：只允许字母、数字、下划线，防止路径遍历/命令注入
+    if !key.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
 /// 测试 LLM 提供商连接
@@ -11569,6 +11589,7 @@ pub fn run() {
             save_provider,
             test_connection,
             fetch_provider_models,
+            get_env_var,
             // Hooks
             list_hooks,
             save_hooks,
