@@ -4,6 +4,14 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.317] - 2026-09-17
+
+### Goal Gate 强信号双重检查（解决"部分完成就输出总结"问题）
+- **B1：强信号门控**：即使模型输出 `<summary-start>` 或 `## 任务完成`，也必须通过两道门：① todo 清单里不能有 pending/in_progress；② 用户原始编号覆盖率 ≥ 70%（P1-1、BUG-17 等）。修复 reported session 里模型用总结标签绕过检查的问题
+- **B2：每轮注入 todo 进度**：step_build_prompt 自动生成 developer 角色的进度提示消息（已完成 N | 进行中 M | 待完成 P），已存在则更新不堆积，上下文压缩有保护不会丢
+- **并行触发阈值调整**：系统提示词从"5+ 项独立任务自动并行"改为 **2+ 项** 就触发子代理并行
+- **C1：响应阶段覆盖率扫描**：已在 B1 goal_gate 实现，总结被拦截时会列出缺失的具体编号项
+
 ## [CLI/GUI 1.0.316] - 2026-09-17
 
 ### 核心增强：子代理并行执行能力（解决"多任务串行慢"问题）

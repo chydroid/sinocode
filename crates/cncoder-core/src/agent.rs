@@ -8905,6 +8905,44 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             return Ok(());
         }
 
+        // ── v1.0.316 B2：每轮注入 todo 清单状态 ──
+        // 让模型每轮都能看到自己的进度：[x] N 已完成 / [~] M 进行中 / [ ] P 待完成
+        // 放在 developer 消息里，避免被上下文压缩丢（developer 级别有保护）
+        {
+            let (pending, in_progress, completed, total) = self.extract_todo_write_status();
+            if total > 0 {
+                let todo_hint = format!(
+                    "【当前任务进度】\n已完成: {} | 进行中: {} | 待完成: {} | 总计: {}\n\
+                     工作时记得更新 todo_write 状态，结束前确认所有待完成项都已处理。",
+                    completed, in_progress, pending, total
+                );
+                // 检查是否已有 todo 状态 developer 消息，有则更新，无则追加
+                let mut found_existing = false;
+                for msg in self.messages.iter_mut() {
+                    if msg.role == "developer" {
+                        let text = msg.content.as_text();
+                        if text.starts_with("【当前任务进度】") {
+                            msg.content = MessageContent::text(todo_hint.clone());
+                            found_existing = true;
+                            break;
+                        }
+                    }
+                }
+                if !found_existing {
+                    self.messages.push(ChatMessage {
+                        role: "developer".to_string(),
+                        content: MessageContent::text(todo_hint),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                        reasoning_content: None,
+                        timestamp_secs: None,
+                    });
+                }
+                debug!("注入 todo 进度提示: {}/{}/{}", completed, in_progress, pending);
+            }
+        }
+
         // B5: 消息条数硬上限保护（防止 token 压缩未触发但消息堆积导致内存增长）
         // 当消息数超过 500 条时，强制触发压缩，避免内存线性增长
         const MAX_MESSAGES_BEFORE_FORCE_COMPACT: usize = 500;
@@ -12265,6 +12303,186 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         false
     }
 
+    // ── v1.0.316 新增：B1 阶段 Helper 函数 ──
+
+    /// 从对话历史中提取最近一次 todo_write 的任务状态
+    ///
+    /// 返回 (pending_count, in_progress_count, completed_count, total_count)
+    /// 如果没有找到 todo_write 工具调用，返回 (0, 0, 0, 0)
+    fn extract_todo_write_status(&self) -> (usize, usize, usize, usize) {
+        let mut pending: usize = 0;
+        let mut in_progress: usize = 0;
+        let mut completed: usize = 0;
+        let mut found_todo: bool = false;
+
+        // 从后往前扫 tool 消息，找到最近一次 todo_write 的输出
+        for msg in self.messages.iter().rev() {
+            if msg.role != "tool" {
+                continue;
+            }
+            // 找到 tool 消息后，往上找对应的 assistant 消息确认是 todo_write
+            // 简化做法：直接从 tool 消息的 content 里解析 [x] / [ ] / [~] 标记
+            let content_text = msg.content.as_text();
+            if content_text.contains("[x]") || content_text.contains("[ ]") || content_text.contains("[~]") {
+                // 这很可能是 todo_write 的输出
+                found_todo = true;
+                for line in content_text.lines() {
+                    let line_lower = line.trim().to_lowercase();
+                    if line_lower.starts_with("[x]") {
+                        completed += 1;
+                    } else if line_lower.starts_with("[ ]") {
+                        pending += 1;
+                    } else if line_lower.starts_with("[~]") {
+                        in_progress += 1;
+                    }
+                }
+                if found_todo {
+                    break; // 只取最近一次
+                }
+            }
+        }
+
+        let total = pending + in_progress + completed;
+        if found_todo && total > 0 {
+            (pending, in_progress, completed, total)
+        } else {
+            (0, 0, 0, 0)
+        }
+    }
+
+    /// 从用户原始消息中提取编号任务清单（如 P1-1, Q3-2, BUG-17, #42）
+    ///
+    /// 返回 (all_ids, count)
+    fn extract_user_task_ids(&self) -> (Vec<String>, usize) {
+        let mut ids: Vec<String> = Vec::new();
+        // 只看 user 消息
+        for msg in &self.messages {
+            if msg.role != "user" {
+                continue;
+            }
+            let text = msg.content.as_text();
+            let chars: Vec<char> = text.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                let c = chars[i];
+                // 模式 1: 大写字母开头 + 可选数字 + 连字符 + 数字
+                //   P1-1, P10-3, Q3-2, BUG-17, P-1
+                if c.is_ascii_uppercase() {
+                    let start = i;
+                    // 收集大写字母（BUG 也是合法前缀）
+                    let mut letters: String = String::new();
+                    while i < chars.len() && chars[i].is_ascii_uppercase() {
+                        letters.push(chars[i]);
+                        i += 1;
+                    }
+                    // 可选的中间数字（P 后面可能跟 1，形成 P1-1）
+                    let mut middle_digits: String = String::new();
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        middle_digits.push(chars[i]);
+                        i += 1;
+                    }
+                    // 必须跟连字符
+                    if i < chars.len() && chars[i] == '-' {
+                        i += 1;
+                        let mut tail_num: String = String::new();
+                        while i < chars.len() && chars[i].is_ascii_digit() {
+                            tail_num.push(chars[i]);
+                            i += 1;
+                        }
+                        if !tail_num.is_empty() && !letters.is_empty() {
+                            let id = format!("{}{}-{}", letters, middle_digits, tail_num);
+                            if !ids.contains(&id) {
+                                ids.push(id);
+                            }
+                        }
+                    } else {
+                        // 不匹配，回退一个字符重试
+                        i = start + 1;
+                    }
+                }
+                // 模式 2: #数字（#42, #123，至少 2 位避免 #1 这类误匹配）
+                else if c == '#' {
+                    let start = i;
+                    i += 1;
+                    let mut num_str: String = String::new();
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        num_str.push(chars[i]);
+                        i += 1;
+                    }
+                    if num_str.len() >= 2 {
+                        let id = format!("#{}", num_str);
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    } else {
+                        i = start + 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        (ids.clone(), ids.len())
+    }
+
+    /// 从总结文本中提取它声称覆盖的编号项
+    fn extract_claimed_task_ids(content: &str) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        let chars: Vec<char> = content.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_ascii_uppercase() {
+                let start = i;
+                let mut letters: String = String::new();
+                while i < chars.len() && chars[i].is_ascii_uppercase() {
+                    letters.push(chars[i]);
+                    i += 1;
+                }
+                let mut middle_digits: String = String::new();
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    middle_digits.push(chars[i]);
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == '-' {
+                    i += 1;
+                    let mut tail_num: String = String::new();
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        tail_num.push(chars[i]);
+                        i += 1;
+                    }
+                    if !tail_num.is_empty() && !letters.is_empty() {
+                        let id = format!("{}{}-{}", letters, middle_digits, tail_num);
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                } else {
+                    i = start + 1;
+                }
+            } else if c == '#' {
+                let start = i;
+                i += 1;
+                let mut num_str: String = String::new();
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    num_str.push(chars[i]);
+                    i += 1;
+                }
+                if num_str.len() >= 2 {
+                    let id = format!("#{}", num_str);
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                } else {
+                    i = start + 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        ids
+    }
+
     /// 检查最近的工具调用是否为验证性工作
     ///
     /// 验证性工具包括：
@@ -13011,14 +13229,76 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         //     无论 task_tree 状态如何，直接放行 Completed，避免强制再输出第二次总结。
         //   - 弱完成信号（"已完成"、"完成了" 等简短表述）= 可能是模型偷懒，结合 task_tree 检查。
         if Self::detect_task_completion(content_trimmed) {
-            // 模型已输出规范总结标签 → 直接放行，不再做 task_tree 二次检查
-            // 这是修复"双重总结"的关键：模型已花 token 生成总结，不应被要求再生成一次
+            // 模型已输出规范总结标签
             let has_strong_summary_tag = content_lower.contains("<summary-start>")
                 || content_lower.contains("## 任务完成")
                 || content_lower.contains("## 总结")
                 || content_lower.contains("## 已完成")
                 || content_lower.contains("## 完成");
             if has_strong_summary_tag {
+                // ── v1.0.316 B1：即使强完成信号也要做双重检查 ──
+                // 不再"直接放行"，而是检查 todo 状态 + 用户编号覆盖率
+                // 这修复了 reported session 里模型用 <summary-start> 绕过检查的问题
+                let mut should_block = false;
+                let mut block_reason = String::new();
+
+                // 检查 1: todo_write 状态
+                let (pending, in_progress, completed, total) = self.extract_todo_write_status();
+                if total > 0 && (pending > 0 || in_progress > 0) {
+                    should_block = true;
+                    block_reason.push_str(&format!(
+                        "todo 清单显示仍有 {} 项待完成 + {} 项进行中（共完成 {}/{}）。",
+                        pending, in_progress, completed, total
+                    ));
+                }
+
+                // 检查 2: 用户原始编号覆盖率（P1-1, Q3-2, BUG-17 等）
+                let (user_ids, user_count) = self.extract_user_task_ids();
+                if user_count >= 3 {
+                    let claimed_ids = Self::extract_claimed_task_ids(content_trimmed);
+                    let claimed_set: std::collections::HashSet<String> =
+                        claimed_ids.into_iter().collect();
+                    let matched = user_ids
+                        .iter()
+                        .filter(|id| claimed_set.contains(*id))
+                        .count();
+                    let coverage = matched as f64 / user_count as f64;
+                    if coverage < 0.7 {
+                        should_block = true;
+                        let missing_ids: Vec<String> = user_ids
+                            .iter()
+                            .filter(|id| !claimed_set.contains(*id))
+                            .take(10)
+                            .cloned()
+                            .collect();
+                        block_reason.push_str(&format!(
+                            "用户原始任务清单有 {} 个编号项，但总结只覆盖了 {} 个（覆盖率 {:.0}%），缺少的项包括: {}{}。",
+                            user_count,
+                            matched,
+                            coverage * 100.0,
+                            missing_ids.join(", "),
+                            if user_ids.len() > 10 { "..." } else { "" }
+                        ));
+                    }
+                }
+
+                if should_block {
+                    self.state.goal_gate_react_count += 1;
+                    warn!(
+                        "Goal Gate 强信号门控触发（第 {}/{} 次反应）: {}",
+                        self.state.goal_gate_react_count, MAX_GOAL_REACT, block_reason
+                    );
+                    let hint = format!(
+                        "【Goal Gate v1.0.316 检查】你的总结被拦截，原因：\n{}\n\n\
+                         请回到用户原始任务清单，完成所有未完成的项目后再输出总结。\n\
+                         如果确实有部分项目无法或无需完成，请**明确列出并说明原因**，\n\
+                         然后再输出 `<summary-start>` 总结。",
+                        block_reason
+                    );
+                    return GoalGateVerdict::NeedsMoreWork(hint);
+                }
+
+                // 所有检查通过，放行
                 return GoalGateVerdict::Completed;
             }
 
@@ -23200,7 +23480,7 @@ mod tests {
         let provider = MockQueueProvider::new(vec![
             MockQueueProvider::tool_call_response(
                 "todo_write",
-                r#"{"todos":[{"content":"分析项目结构","status":"completed"},{"content":"实现功能一","status":"in_progress"},{"content":"验证功能一效果","status":"pending"}],"merge":false}"#,
+                r#"{"todos":[{"content":"分析项目结构","status":"completed"},{"content":"实现功能一","status":"completed"},{"content":"验证功能一效果","status":"completed"}],"merge":false}"#,
             ),
             MockQueueProvider::text_response("## 任务完成\n已完成"),
         ]);
