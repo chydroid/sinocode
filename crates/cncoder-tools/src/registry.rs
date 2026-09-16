@@ -1104,7 +1104,8 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "read_session_history",
-                "按时间顺序直接读取会话历史的完整消息，不要用关键词搜索猜内容——当你忘记用户最初的完整任务清单、或者需要回忆之前的对话上下文时，用本工具从头到尾浏览。优先用 events 账本（保留压缩前原文），比 messages 数组更完整。返回格式化的消息列表，每条带序号、角色和完整文本。",
+                "按时间顺序直接读取会话历史的完整消息，不要用关键词搜索猜内容——当你忘记用户最初的完整任务清单、或者需要回忆之前的对话上下文时，用本工具从头到尾浏览。优先用 events 账本（保留压缩前原文），比 messages 数组更完整。返回格式化的消息列表，每条带序号、角色和完整文本。\n\
+                 【智能 fallback】如果你不指定 session_id，工具会从最新活跃会话开始读；若最新会话没有可展示消息（比如被 role_filter 全过滤了、或是刚创建的空会话），会自动读次新的、再次新的，最多尝试 max_fallback_sessions+1 个后停止。找到即返回，不会一次性读全部。这让你不需要先调 list_sessions 再反复试 session_id。",
                 ToolCategory::ProjectManagement,
                 RiskLevel::Low,
             )
@@ -1114,7 +1115,7 @@ impl ToolRegistry {
                 "properties": {
                     "session_id": {
                         "type": "string",
-                        "description": "可选，指定要读取的会话 ID。不填则读最新活跃会话。"
+                        "description": "可选，指定要读取的会话 ID。不填则从最新活跃会话开始读，若为空自动 fallback 到次新的（最多 max_fallback_sessions 次）。"
                     },
                     "scope": {
                         "type": "string",
@@ -1136,6 +1137,11 @@ impl ToolRegistry {
                         "type": "string",
                         "enum": ["user", "assistant", "tool"],
                         "description": "可选，只读取指定角色的消息。比如只想看用户原始指令就设 role_filter=user。"
+                    },
+                    "max_fallback_sessions": {
+                        "type": "integer",
+                        "description": "可选（默认 3）。当不指定 session_id 时，从最新开始读，若返回空则自动读次新的，最多额外尝试多少个后停止。设为 0 表示只读最新一个。",
+                        "default": 3
                     }
                 }
             })),

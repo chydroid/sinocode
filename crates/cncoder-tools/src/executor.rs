@@ -15405,9 +15405,13 @@ async fn execute_read_session_history(
         .and_then(|v| v.as_u64())
         .unwrap_or(30) as usize;
     let role_filter = args.get("role_filter").and_then(|v| v.as_str());
+    let max_fallback_sessions = args
+        .get("max_fallback_sessions")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3) as usize;
 
     let results = searcher
-        .read_history(session_id, scope, from_offset, count, role_filter)
+        .read_history(session_id, scope, from_offset, count, role_filter, max_fallback_sessions)
         .await;
 
     if results.is_empty() {

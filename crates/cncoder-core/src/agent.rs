@@ -8993,10 +8993,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 运行 4 层压缩管线（对标 Claude Code 的 compaction pipeline）
         // 在构建最终 Prompt 前对消息列表进行渐进式压缩
         let pipeline_result = self.context.compact_pipeline(&mut self.messages);
-        // 压缩后旧 tool_call_id 可能已被摘要折叠，清空保留存储与指纹，
-        // 避免 stale id 的 read_tool_result 引用悬空（B1/B2 生命周期管理）
-        cncoder_tools::tool_result_store::clear_results();
-        self.turn_result_fingerprints.clear();
+        // v1.0.318：从全清改成智能保留——只清 tool_call_id 已从 messages 完全消失的条目。
+        // 旧代码直接 clear_results() 会导致截断消息里的 read_tool_result 引用悬空（消息还在但存储没了）
+        let live_ids: std::collections::HashSet<&str> = self
+            .messages
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        cncoder_tools::tool_result_store::retain_only(&live_ids);
+        // 指纹表也同理保留仍在 messages 里的
+        self.turn_result_fingerprints.retain(|_, tc_id| live_ids.contains(tc_id.as_str()));
         if pipeline_result.tool_result_truncated > 0
             || pipeline_result.snip_compacted
             || pipeline_result.microcompact_saved > 0
@@ -15214,9 +15220,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 执行 4 层压缩管线的前 3 层（规则压缩，无 LLM）
         let result = self.context.compact_pipeline(&mut self.messages);
-        // 压缩后旧 tool_call_id 可能已被摘要折叠，清空保留存储与指纹（B1）
-        cncoder_tools::tool_result_store::clear_results();
-        self.turn_result_fingerprints.clear();
+        // v1.0.318：智能保留——只清 tool_call_id 已从 messages 消失的，防止截断消息引用悬空
+        let live_ids: std::collections::HashSet<&str> = self
+            .messages
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        cncoder_tools::tool_result_store::retain_only(&live_ids);
+        self.turn_result_fingerprints.retain(|_, tc_id| live_ids.contains(tc_id.as_str()));
 
         let after_len = self.messages.len();
         let after_tokens = self.context.token_usage();

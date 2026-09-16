@@ -79,6 +79,22 @@ pub fn clear_results() {
     inner.order.clear();
 }
 
+/// 智能清理：只清掉 tool_call_id 不在 live_ids 里的条目
+///
+/// 上下文压缩后，tool 消息可能还在（只是内容被截断），其 tool_call_id 也还在消息里。
+/// 这种情况下直接 clear_results() 会让消息里的 read_tool_result 引用悬空。
+/// 传入压缩后仍在 messages 里的 tool_call_id 列表，只清掉已经完全消失的条目。
+///
+/// # 参数
+/// - `live_ids`: 压缩后 messages 里仍出现的 tool_call_id 集合
+pub fn retain_only(live_ids: &std::collections::HashSet<&str>) {
+    let mut inner = store().lock().unwrap_or_else(|e| e.into_inner());
+    // 先清 map
+    inner.map.retain(|k, _| live_ids.contains(k.as_str()));
+    // 再清 order（保持顺序一致）
+    inner.order.retain(|id| live_ids.contains(id.as_str()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

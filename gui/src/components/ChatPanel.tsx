@@ -372,8 +372,8 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
   // 中间模型自带的 <summary-start> 进度总结不会误渲染成「任务完成」。
   const isInterruptContent = isInterruptSummaryContent(content);
   const isSummary = hasSummaryTag && (isTurnFinal || isInterruptContent);
-  const isInterrupt = isSummary && isInterruptContent;
-  const summaryParts = isSummary ? splitSummaryContent(content) : null;
+  const isInterrupt = isInterruptContent; // v1.0.319：独立，只要有 interrupt-start 就是中断（isSummary 守卫在渲染处）
+  const summaryParts = hasSummaryTag ? splitSummaryContent(content) : null;
   const lines = content.split("\n");
 
   // ⚠️ 硬性规则：总结内容绝对不可折叠
@@ -414,15 +414,15 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
             />
             <span className="streaming-cursor" />
           </div>
-        ) : isSummary && summaryParts ? (
+        ) : hasSummaryTag && summaryParts ? (
           <>
             {summaryParts.leadIn && (
               // R40-FIX：leadIn 也剥离 summary/interrupt 标记（双保险，防标记裸露显示）
               <MarkdownContent content={stripSummaryMarkers(stripTaskStepMarkers(summaryParts.leadIn))} />
             )}
             <SummaryDivider />
-            {/* 根据是否为中断总结显示不同的标题 */}
-            {isInterrupt ? (
+            {/* 根据是否为中断总结显示不同的标题 —— 仅真终态才显示（v1.0.319 保留标题守卫，放宽分隔线守卫） */}
+            {isSummary && (isInterrupt ? (
               <div className="text-lg font-semibold text-warning mb-2">
                 ⚠️ {t("chat.summary.interrupt")}
               </div>
@@ -430,11 +430,15 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
               <div className="text-lg font-semibold text-accent mb-2">
                 {t("chat.summary.done")}
               </div>
-            )}
+            ))}
             <MarkdownContent
-              content={stripLeadingDoneHeading(
-                stripSummaryMarkers(stripTaskStepMarkers(summaryParts.body))
-              )}
+              content={
+                isSummary
+                  ? stripLeadingDoneHeading(
+                      stripSummaryMarkers(stripTaskStepMarkers(summaryParts.body))
+                    )
+                  : stripSummaryMarkers(stripTaskStepMarkers(summaryParts.body))
+              }
             />
           </>
         ) : (

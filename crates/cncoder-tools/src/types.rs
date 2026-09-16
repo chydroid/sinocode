@@ -139,14 +139,17 @@ pub trait SessionHistorySearcher: Send + Sync {
     /// 不要猜测关键词去搜，直接读取消息从头到尾浏览。
     ///
     /// # 参数
-    /// - `session_id`: 可选，指定会话 ID；None 时读取最新活跃会话
+    /// - `session_id`: 可选，指定会话 ID；None 时按更新时间倒序从最新开始读
     /// - `scope`: 可选，"messages"（当前工作视图）/ "events"（含压缩前原文，更完整）/ "all"（默认，优先 events，fallback messages）
     /// - `from_offset`: 可选，从第几条开始（0-based，默认 0）
     /// - `count`: 可选，读多少条（默认 30，最大 100）
     /// - `role_filter`: 可选，只看 user/assistant/tool 角色
+    /// - `max_fallback_sessions`: 可选（默认 3）。当不指定 session_id 时，从最新 session 开始读，
+    ///   若返回空则自动读次新的，最多尝试多少个后停止。设为 0 表示只读最新一个。
+    ///   这避免了模型需要先调 list_sessions 再调多次 read_session_history 才能找到目标会话的低效。
     ///
     /// # 返回
-    /// 格式化的消息列表文本，空字符串表示无可用消息。
+    /// 格式化的消息列表文本；若遍历所有 fallback 会话都无内容，返回说明文本。
     async fn read_history(
         &self,
         session_id: Option<&str>,
@@ -154,6 +157,7 @@ pub trait SessionHistorySearcher: Send + Sync {
         from_offset: usize,
         count: usize,
         role_filter: Option<&str>,
+        max_fallback_sessions: usize,
     ) -> String;
 
     /// 列出最近活跃的会话（供 read_history 选择 session_id）。

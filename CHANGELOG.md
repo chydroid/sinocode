@@ -4,6 +4,23 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.319] - 2026-09-17
+
+### 完成图标+渐隐分隔线回归修复
+- **根因**：v1.0.305 修复"任务中途误判完成"时，把 `isSummary` 条件从 `hasSummaryTag` 收紧为 `hasSummaryTag && (isTurnFinal || isInterruptContent)`。`SummaryDivider` 也绑在了 `isSummary` 上，导致模型自己输出 `<summary-start>` 但没被 finalizeFinishedTurn 打标 `isTurnFinal=true` 时，分隔线不渲染
+- **修复**：`SummaryDivider` 渲染条件放宽到 `hasSummaryTag`（只要有 `<summary-start>` 标签就显示），但"任务完成/中断"标题和正文剥离仍走 `isTurnFinal` 守卫。视觉符号永不缺席，"任务完成"标题只在真终态才出
+
+### read_tool_result 生命周期修复
+- **根因**：上下文压缩后 `clear_results()` 全清 tool_result_store，导致截断消息里的 `read_tool_result` 引用悬空（消息还在但存储没了）
+- **修复**：改成 `retain_only(live_ids)` — 只清掉 tool_call_id 已从 messages 完全消失的条目；指纹表同步用 retain
+
+### read_session_history 智能 fallback
+- 加 `max_fallback_sessions` 参数（默认 3）。不指定 session_id 时从最新开始逐个尝试，返回空自动读次新的，最多 4 个会话后停止。找到即返回，省读文件
+
+### 其他
+- 工具失败原因前端截断到第一个句号（后端消息保持完整给 LLM）
+- 系统提示词加强"先想清楚再动手"约束（明确禁止用户说什么就立刻甩工具）
+
 ## [CLI/GUI 1.0.318] - 2026-09-17
 
 ### 提供商管理 Bug 修复

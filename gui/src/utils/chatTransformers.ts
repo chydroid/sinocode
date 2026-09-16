@@ -1468,6 +1468,17 @@ export function cleanToolErrorReason(reason: string, toolName: string): string {
       return cleaned;
     })
     .join("\n");
+
+  // v1.0.319：真人只看首因。截断到第一个句号（中英文均可），
+  // 把后面写给 LLM 的长解释留在后端/tool_result_store 里。
+  // 例："缺少必需参数 old_str (或 old_string)。edit 类工具需要..." → 只留第一句
+  if (r.includes("。")) {
+    r = r.split("。")[0].trim() + "。";
+  } else if (r.includes(". ")) {
+    // 英文句号后带空格
+    r = r.split(/\.\s/)[0].trim() + ".";
+  }
+  return r;
 }
 
 /**

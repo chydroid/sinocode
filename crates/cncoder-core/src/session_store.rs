@@ -2035,199 +2035,174 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
         from_offset: usize,
         count: usize,
         role_filter: Option<&str>,
+        max_fallback_sessions: usize,
     ) -> String {
         let scope = scope.unwrap_or("all").to_lowercase();
         let count = count.clamp(1, 100);
 
-        // 确定目标会话
-        let target_id = if let Some(id) = session_id {
-            Some(id.to_string())
+        // ── 1) 构造要尝试的 session ID 列表 ──
+        let attempt_ids: Vec<String> = if let Some(id) = session_id {
+            vec![id.to_string()]
         } else {
             match self.store.list().await {
-                Ok(sessions) => sessions
-                    .into_iter()
-                    .max_by_key(|s| s.updated_at)
-                    .map(|s| s.id),
-                Err(_) => None,
+                Ok(s) if !s.is_empty() => s.into_iter()
+                    .take(1 + max_fallback_sessions.clamp(0, 10))
+                    .map(|m| m.id)
+                    .collect(),
+                Ok(_) => return "没有可用的会话记录。".to_string(),
+                Err(e) => return format!("获取会话列表失败: {}", e),
             }
         };
 
-        let tid = match &target_id {
-            Some(id) if !id.is_empty() => id.clone(),
-            _ => return "没有可用的会话记录。".to_string(),
-        };
+        let role_filter_owned = role_filter.map(|s| s.to_string());
+        let mut empty_count: usize = 0;
+        let attempt_count = attempt_ids.len();
 
-        let data = match self.store.load(&tid).await {
-            Ok(d) => d,
-            Err(e) => return format!("加载会话 {} 失败: {}", tid, e),
-        };
+        // ── 2) 逐个尝试，找到有内容的立即返回 ──
+        for tid in attempt_ids {
+            let data = match self.store.load(&tid).await {
+                Ok(d) => d,
+                Err(_) => { empty_count += 1; continue; }
+            };
 
-        // 收集可展示的 (index, role, text) 条目
-        let mut entries: Vec<(usize, String, String)> = Vec::new();
+            // 收集可展示的 (index, role, text) 条目
+            let mut entries: Vec<(usize, String, String)> = Vec::new();
 
-        // scope = "messages"：只用 messages 数组（压缩后的工作视图）
-        if scope == "messages" {
-            for (idx, msg) in data.messages.iter().enumerate() {
-                let text = msg.content.as_text();
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Some(rf) = role_filter {
-                    if msg.role != rf {
-                        continue;
-                    }
-                }
-                entries.push((idx, msg.role.clone(), text.to_string()));
-            }
-        } else {
-            // scope = "events" 或 "all"：优先用 events 账本（保留压缩前原文）
-            let mut source_events = false;
-            if let Some(events) = &data.events {
-                source_events = true;
-                for (ev_idx, ev) in events.iter().enumerate() {
-                    match ev {
-                        AgentStreamEvent::User { content, .. } => {
-                            let trimmed = content.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            if let Some(rf) = role_filter {
-                                if rf != "user" {
-                                    continue;
-                                }
-                            }
-                            entries.push((ev_idx, "user".to_string(), content.clone()));
-                        }
-                        AgentStreamEvent::InferenceComplete { content, .. } => {
-                            let trimmed = content.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            if let Some(rf) = role_filter {
-                                if rf != "assistant" {
-                                    continue;
-                                }
-                            }
-                            entries.push((
-                                ev_idx,
-                                "assistant".to_string(),
-                                content.clone(),
-                            ));
-                        }
-                        AgentStreamEvent::ToolExecuted {
-                            tool_name,
-                            result,
-                            ..
-                        } => {
-                            let trimmed = result.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            if let Some(rf) = role_filter {
-                                if rf != "tool" {
-                                    continue;
-                                }
-                            }
-                            // 工具结果截断到合理长度
-                            let truncated = if result.chars().count() > 500 {
-                                let mut s: String = result.chars().take(500).collect();
-                                s.push_str("...(已截断)");
-                                s
-                            } else {
-                                result.clone()
-                            };
-                            entries.push((
-                                ev_idx,
-                                format!("tool[{}]", tool_name),
-                                truncated,
-                            ));
-                        }
-                        AgentStreamEvent::CompactionPerformed { summary, .. } => {
-                            // 压缩摘要也作为一条插入，让模型知道"这里发生过压缩"
-                            if let Some(s) = summary {
-                                let trimmed = s.trim();
-                                if !trimmed.is_empty() {
-                                    entries.push((
-                                        ev_idx,
-                                        "system[压缩摘要]".to_string(),
-                                        s.clone(),
-                                    ));
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            // 如果 events 为空（旧会话），fallback 到 messages
-            if !source_events || entries.is_empty() {
-                entries.clear();
+            if scope == "messages" {
                 for (idx, msg) in data.messages.iter().enumerate() {
                     let text = msg.content.as_text();
                     let trimmed = text.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Some(rf) = role_filter {
-                        if msg.role != rf {
-                            continue;
-                        }
+                    if trimmed.is_empty() { continue; }
+                    if let Some(ref rf) = role_filter_owned {
+                        if msg.role != rf.as_str() { continue; }
                     }
                     entries.push((idx, msg.role.clone(), text.to_string()));
                 }
+            } else {
+                let mut source_events = false;
+                if let Some(events) = &data.events {
+                    source_events = true;
+                    for (ev_idx, ev) in events.iter().enumerate() {
+                        match ev {
+                            AgentStreamEvent::User { content, .. } => {
+                                let trimmed = content.trim();
+                                if trimmed.is_empty() { continue; }
+                                if let Some(ref rf) = role_filter_owned {
+                                    if rf != "user" { continue; }
+                                }
+                                entries.push((ev_idx, "user".to_string(), content.clone()));
+                            }
+                            AgentStreamEvent::InferenceComplete { content, .. } => {
+                                let trimmed = content.trim();
+                                if trimmed.is_empty() { continue; }
+                                if let Some(ref rf) = role_filter_owned {
+                                    if rf != "assistant" { continue; }
+                                }
+                                entries.push((ev_idx, "assistant".to_string(), content.clone()));
+                            }
+                            AgentStreamEvent::ToolExecuted { tool_name, result, .. } => {
+                                let trimmed = result.trim();
+                                if trimmed.is_empty() { continue; }
+                                if let Some(ref rf) = role_filter_owned {
+                                    if rf != "tool" { continue; }
+                                }
+                                let truncated = if result.chars().count() > 500 {
+                                    let mut s: String = result.chars().take(500).collect();
+                                    s.push_str("...(已截断)");
+                                    s
+                                } else { result.clone() };
+                                entries.push((ev_idx, format!("tool[{}]", tool_name), truncated));
+                            }
+                            AgentStreamEvent::CompactionPerformed { summary, .. } => {
+                                if let Some(s) = summary {
+                                    if !s.trim().is_empty() {
+                                        entries.push((ev_idx, "system[压缩摘要]".to_string(), s.clone()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !source_events || entries.is_empty() {
+                    entries.clear();
+                    for (idx, msg) in data.messages.iter().enumerate() {
+                        let text = msg.content.as_text();
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() { continue; }
+                        if let Some(ref rf) = role_filter_owned {
+                            if msg.role != rf.as_str() { continue; }
+                        }
+                        entries.push((idx, msg.role.clone(), text.to_string()));
+                    }
+                }
             }
+
+            // 这个 session 有内容 → 立即返回
+            if !entries.is_empty() {
+                let total = entries.len();
+                let start = from_offset.min(total.saturating_sub(1));
+                let end = (start + count).min(total);
+
+                let mut output = format!(
+                    "【会话历史: {}】共 {} 条消息，读取区间 [{}..{}]\n",
+                    tid, total, start, end
+                );
+                if let Some(title) = &data.title {
+                    output.push_str(&format!("标题: {}\n", title));
+                }
+                output.push_str(&format!(
+                    "时间: {} ~ {}\n\n",
+                    data.created_at.format("%Y-%m-%d %H:%M"),
+                    data.updated_at.format("%Y-%m-%d %H:%M")
+                ));
+
+                for (i, (idx, role, text)) in entries[start..end].iter().enumerate() {
+                    output.push_str(&format!("--- [{}/{} role={}] (原始序号#{}) ---\n", start + i, total, role, idx));
+                    let display: String = if text.chars().count() > 3000 {
+                        let mut s: String = text.chars().take(3000).collect();
+                        s.push_str("\n...(已截断，如需完整内容请缩小 count)");
+                        s
+                    } else { text.clone() };
+                    output.push_str(&display);
+                    output.push('\n');
+                }
+
+                if end < total {
+                    output.push_str(&format!(
+                        "\n--- 还有 {} 条未读，用 from_offset={} 继续读取 ---\n",
+                        total - end, end
+                    ));
+                }
+
+                if empty_count > 0 {
+                    return format!(
+                        "（自动跳过了 {} 个空会话后找到目标会话）\n\n{}",
+                        empty_count, output
+                    );
+                }
+                return output;
+            }
+
+            // 这个 session 没内容，继续 fallback
+            empty_count += 1;
         }
 
-        if entries.is_empty() {
+        // ── 3) 所有尝试都空 ──
+        if let Some(id) = session_id {
+            // 明确指定的 session_id → 直接返回错误
             return format!(
                 "会话 {} 没有可展示的消息{}。",
-                tid,
-                role_filter.map(|r| format!("（role={}）", r)).unwrap_or_default()
+                id,
+                role_filter_owned.as_deref().map(|r| format!("（role={}）", r)).unwrap_or_default()
             );
         }
-
-        // 按 from_offset + count 截取
-        let total = entries.len();
-        let start = from_offset.min(total.saturating_sub(1));
-        let end = (start + count).min(total);
-
-        let mut output = format!(
-            "【会话历史: {}】共 {} 条消息，读取区间 [{}..{}]\n",
-            tid, total, start, end
-        );
-        if let Some(title) = &data.title {
-            output.push_str(&format!("标题: {}\n", title));
-        }
-        output.push_str(&format!(
-            "时间: {} ~ {}\n\n",
-            data.created_at.format("%Y-%m-%d %H:%M"),
-            data.updated_at.format("%Y-%m-%d %H:%M")
-        ));
-
-        for (i, (idx, role, text)) in entries[start..end].iter().enumerate() {
-            output.push_str(&format!("--- [{}/{} role={}] (原始序号#{}) ---\n", start + i, total, role, idx));
-            // 单条消息截断到 3000 字符（防止工具结果/大文件内容撑爆 token）
-            let display: String = if text.chars().count() > 3000 {
-                let mut s: String = text.chars().take(3000).collect();
-                s.push_str("\n...(已截断，如需完整内容请缩小 count 或用 events 账本直接搜索)");
-                s
-            } else {
-                text.clone()
-            };
-            output.push_str(&display);
-            output.push('\n');
-        }
-
-        if end < total {
-            output.push_str(&format!(
-                "\n--- 还有 {} 条未读，用 from_offset={} 继续读取 ---\n",
-                total - end, end
-            ));
-        }
-
-        output
+        let filter_note = role_filter_owned.as_deref().map(|r| format!("（role_filter={} 过滤后全空）", r)).unwrap_or_default();
+        format!(
+            "最近 {} 个会话都没有可展示的消息{}。\n提示：可以去掉 role_filter 或者指定具体 session_id。",
+            attempt_count,
+            filter_note
+        )
     }
 
     async fn list_sessions(&self, limit: usize) -> String {
