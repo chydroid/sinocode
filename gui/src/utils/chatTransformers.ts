@@ -284,7 +284,8 @@ export function displayItemsFromMessages(
   // v1.0.197：为「工具调用之后流出」的最后一条助手消息补 <summary-start> 标志。
   // 会话重载（无事件流、仅消息列表）时，历史消息里的总结标志可能已被早期版本
   // 后端剥离（v1.0.160 误伤），导致总结退化成普通消息——分隔线/标题/卡片全部丢失。
-  // 与 rebuildDisplayItemsFromEvents 的注入逻辑保持一致。
+  // v1.0.313：仅「真正的收尾总结」才注入；阶段性小结（仍要继续动手）不注入。
+  // v1.0.315：同时检查「选择性完成」门控。
   const lastUserMsgIdx = messages.map((m) => m.role).lastIndexOf("user");
   const hadToolCalls = messages.some(
     (m, i) =>
@@ -296,15 +297,26 @@ export function displayItemsFromMessages(
     const lastAssistantIdx = [...items.keys()].reverse().find((i) => items[i].type === "assistant");
     if (lastAssistantIdx !== undefined) {
       const last = items[lastAssistantIdx];
-      if (
-        last.type === "assistant" &&
-        !last.content.trimStart().startsWith("<summary-start>") &&
-        !last.content.trimStart().startsWith("<interrupt-start>")
-      ) {
-        items[lastAssistantIdx] = {
-          ...last,
-          content: `<summary-start>\n${last.content}`,
-        };
+      if (last.type === "assistant") {
+        // v1.0.313：检查是否为真正的终态总结
+        const terminal = isTerminalCompletionContent(last.content);
+        // v1.0.315：选择性完成检查
+        const allUserTexts = items
+          .filter((i) => i.type === "user")
+          .map((i) => (i as ChatDisplayItem & { content?: string }).content || "");
+        const isPartial = isPartialCompletionClaim(last.content, allUserTexts);
+        const actuallyTerminal = terminal && !isPartial;
+        if (
+          actuallyTerminal &&
+          !last.content.trimStart().startsWith("<summary-start>") &&
+          !last.content.trimStart().startsWith("<interrupt-start>")
+        ) {
+          items[lastAssistantIdx] = {
+            ...last,
+            isTurnFinal: true,
+            content: `<summary-start>\n${last.content}`,
+          };
+        }
       }
     }
   }
@@ -680,11 +692,35 @@ export function rebuildDisplayItemsFromEvents(
         // 推理开始事件：仅用于状态指示，不产生显示项
         break;
       case "done":
-        // 任务完成：将残留的 running 工具卡片标记为 interrupted，并插入任务总结卡片（去重）
+        // 任务完成：将残留的 running 工具卡片标记为 interrupted
         flushAssistant();
         markRunningToolsInterrupted(items);
-        if (!items.some(item => item.type === "task_summary")) {
-          items.push({ type: "task_summary" });
+        // v1.0.315：无工具调用的纯问答直接加卡片（保持原行为）；
+        // 有工具调用的任务先检查是否真的终态（避免选择性完成误报）
+        if (!items.some((item) => item.type === "task_summary")) {
+          // 判断是否有工具调用（简化版：items 中是否出现过 tool_call 卡片）
+          const hadToolCalls = items.some((i) => i.type === "tool_call");
+          let shouldAddCard = true; // 无工具调用默认加
+          if (hadToolCalls) {
+            // 有工具调用才需要检查终态
+            const allUserTexts = items
+              .filter((i) => i.type === "user")
+              .map((i) => (i as ChatDisplayItem & { content?: string }).content || "");
+            const lastAssistantIdx = [...items.keys()]
+              .reverse()
+              .find((i) => items[i].type === "assistant");
+            if (lastAssistantIdx !== undefined) {
+              const last = items[lastAssistantIdx];
+              if (last.type === "assistant") {
+                const partial = isPartialCompletionClaim(last.content, allUserTexts);
+                const terminal = isTerminalCompletionContent(last.content);
+                shouldAddCard = terminal && !partial;
+              }
+            }
+          }
+          if (shouldAddCard) {
+            items.push({ type: "task_summary" });
+          }
         }
         break;
       default:
@@ -699,18 +735,24 @@ export function rebuildDisplayItemsFromEvents(
   // 也能仅凭该确定性标志被识别为「任务完成总结」，而不依赖标题开头或模型是否真的输出了标志。
   // 仅标记真正出现在工具调用之后的助手消息（summaryAssistantIdx），避免把工具调用前的中间
   // 陈述误判为总结；模型已输出该标志时不再重复注入。
+  // v1.0.315：同时检查「选择性完成」门控。
   if (summaryAssistantIdx !== -1) {
     const last = items[summaryAssistantIdx];
     // v1.0.313：仅「真正的收尾总结」标记为任务完成；阶段性小结（仍要继续动手）不注入标记、不判完成。
     const terminal =
       last.type === "assistant" && isTerminalCompletionContent(last.content);
+    // v1.0.315：选择性完成检查
+    const allUserTexts = items
+      .filter((i) => i.type === "user")
+      .map((i) => (i as ChatDisplayItem & { content?: string }).content || "");
+    const isPartial = last.type === "assistant" && isPartialCompletionClaim(last.content, allUserTexts);
+    const actuallyTerminal = terminal && !isPartial;
     const shouldInject =
-      terminal &&
+      actuallyTerminal &&
       !last.content.trimStart().startsWith("<summary-start>") &&
       !last.content.trimStart().startsWith("<interrupt-start>");
-    // 无论是否已带 summary 标记，都明确标记为真正的收尾总结；
-    // 使重载会话也能用 isTurnFinal 精准识别最终总结，而非任何含标记的中间消息。
-    if (terminal) {
+    // 只有真正的终态总结才标记 isTurnFinal 并注入 <summary-start>
+    if (actuallyTerminal) {
       items[summaryAssistantIdx] = {
         ...last,
         isTurnFinal: true,
@@ -986,6 +1028,9 @@ export function appendEvents(
         // 2) 找到最后一个 assistant 消息（session_stats 等事件已在 items 末尾插入统计行，
         //    不能假设最后一个 assistant 就是 items 的最后一项）。
         // 模型本身已输出 <summary-start> 时不再重复注入。
+        //
+        // v1.0.315 新增：同时检查「选择性完成」门控——如果用户给了大量编号任务清单，
+        // 但总结只覆盖了很小一部分，不判为终态。
         {
           const lastUserIdx = [...newItems.keys()]
             .reverse()
@@ -993,6 +1038,12 @@ export function appendEvents(
           const hadToolCalls = newItems.some(
             (item, i) => item.type === "tool_call" && (lastUserIdx === undefined || i > lastUserIdx)
           );
+          // 预先收集所有 user 消息文本
+          const allUserTexts = newItems
+            .filter((i) => i.type === "user")
+            .map((i) => (i as ChatDisplayItem & { content?: string }).content || "");
+          let actuallyTerminal = false;
+          let isPartial = false;
           if (hadToolCalls) {
             const lastAssistantIdx = [...newItems.keys()]
               .reverse()
@@ -1003,25 +1054,42 @@ export function appendEvents(
                 // v1.0.313：只把「真正的收尾总结」标记为 isTurnFinal（渲染「任务完成」标题的开关）；
                 // 阶段性小结（仍要继续动手）不注入 <summary-start>、不打标，按普通文本展示，避免误报。
                 const terminal = isTerminalCompletionContent(last.content);
+                // v1.0.315 新增门控：选择性完成检查
+                isPartial = isPartialCompletionClaim(last.content, allUserTexts);
+                actuallyTerminal = terminal && !isPartial;
                 const shouldInject =
-                  terminal &&
+                  actuallyTerminal &&
                   !last.content.trimStart().startsWith("<summary-start>") &&
                   !last.content.trimStart().startsWith("<interrupt-start>");
-                if (terminal) {
+                if (actuallyTerminal) {
                   newItems[lastAssistantIdx] = {
                     ...last,
                     // 标记为真正的收尾总结（done 分支才设置，避免渲染期竞态误判）
                     isTurnFinal: true,
                     ...(shouldInject ? { content: `<summary-start>\n${last.content}` } : {}),
                   };
+                } else if (isPartial) {
+                  // v1.0.315：选择性完成——追加中性提示，但不注入 summary 标记、不打 isTurnFinal
+                  const hint =
+                    "\n\n> ⚠️ 检测到您的原始任务清单中有编号项未在本次总结中提及，部分任务可能尚未完成。";
+                  if (!last.content.includes(hint.trim())) {
+                    newItems[lastAssistantIdx] = {
+                      ...last,
+                      content: last.content + hint,
+                    };
+                  }
                 }
               }
             }
           }
-        }
-        // 任务完成时插入任务总结卡片（去重：检查是否已存在，避免 session_stats 等事件插入中间破坏去重）
-        if (!newItems.some(item => item.type === "task_summary")) {
-          newItems.push({ type: "task_summary" });
+          // 任务完成时插入任务总结卡片（去重）
+          // v1.0.315：有工具调用的任务才需要终态门控；纯问答无工具调用直接添加（保持原行为）
+          if (
+            !newItems.some((item) => item.type === "task_summary") &&
+            (!hadToolCalls || actuallyTerminal)
+          ) {
+            newItems.push({ type: "task_summary" });
+          }
         }
         // 兜底：若本轮任务未收到 session_stats 事件（异常/竞态），用 useAgent 状态补一条统计行，
         // 保证任务完成后统计信息始终可见。仅当最后一个 user 消息之后没有任何 📊 统计行时补全。
@@ -1159,6 +1227,63 @@ export function isTerminalCompletionContent(content: string): boolean {
 }
 
 /**
+ * v1.0.315 新增：检测助手总结是否为「选择性完成」——
+ * 即用户原始任务列出了大量编号项（如 P1-1, P2-1...），但总结只声称完成了其中一小部分，
+ * 就急着宣布"任务完成"。
+ *
+ * 背景：reported session 2026-09-16 中，用户给了 P1×2 + P2×9 + P3×11 = 22 项问题清单，
+ * 模型只修了 P1-1/P1-2/P2-1/P2-2 这 4 项就输出 <summary-start>，被 isTerminalCompletionContent
+ * 误判为终态（因为总结里没有延续信号）。
+ *
+ * 检测逻辑：
+ * 1. 扫描所有 user 消息，提取其中所有编号项（如 P1-1, Q3-2, BUG-17, #42 等模式）
+ * 2. 从总结文本里提取它提到的编号项
+ * 3. 如果覆盖率（总结提到的 / 用户给出的）低于 60% → 判定为「选择性完成」，不应出任务完成卡片
+ *
+ * @param summaryContent 助手的总结文本
+ * @param allUserContents 所有历史 user 消息的 content 数组
+ * @returns true=选择性完成（不应判为终态），false=可能是真的全部完成或原始任务无编号列表
+ */
+export function isPartialCompletionClaim(
+  summaryContent: string,
+  allUserContents: string[]
+): boolean {
+  if (!summaryContent) return false;
+
+  // 1. 从所有 user 消息里提取编号项（P1-1 / Q3-2 / BUG-17 / #42 等）
+  const allIds = new Set<string>();
+  for (const msg of allUserContents) {
+    if (!msg) continue;
+    const re = /\b([A-Z][A-Z0-9]*\d*-\d+|#\d{2,})\b/gi;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(msg)) !== null) {
+      allIds.add(m[1].toUpperCase());
+    }
+  }
+
+  // 原始任务编号太少（<3），不做选择性完成检测——模型可能真的完成了全部
+  if (allIds.size < 3) return false;
+
+  // 2. 从总结里提取它提到的编号项
+  const summaryIds = new Set<string>();
+  const re2 = /\b([A-Z][A-Z0-9]*\d*-\d+|#\d{2,})\b/gi;
+  let m2: RegExpExecArray | null;
+  while ((m2 = re2.exec(summaryContent)) !== null) {
+    summaryIds.add(m2[1].toUpperCase());
+  }
+
+  // 3. 计算覆盖率
+  const covered = Array.from(allIds).filter((id) => summaryIds.has(id));
+  const coverage = covered.length / allIds.size;
+
+  // 覆盖率低于 60% → 选择性完成，不算真的结束
+  // 边界情况：如果总结里根本没提到任何编号，但列表项很少且用户只给了少量任务
+  if (summaryIds.size === 0 && allIds.size <= 5) return false;
+
+  return coverage < 0.6;
+}
+
+/**
  * 任务收官兜底：把 displayItems 确定性收尾为一轮「任务完成」。
  *
  * 为什么需要：总结格式化（注入 `<summary-start>`）与 token 统计行的注入，原本
@@ -1200,9 +1325,16 @@ export function finalizeFinishedTurn(
     (item, i) => item.type === "tool_call" && (lastUserIdx === undefined || i > lastUserIdx)
   );
 
+  // 预先计算 allUserTexts，供后续多处使用
+  const allUserTexts = out
+    .filter((i) => i.type === "user")
+    .map((i) => (i as ChatDisplayItem & { content?: string }).content || "");
+
   // 1) 工具调用式轮次：为「真正的收尾总结」补 <summary-start> 标志，保证格式化；
   //    阶段性小结（仍要继续动手）不注入 <summary-start>、不判为完成（v1.0.313 防误报）。
   //    被手动终止/超时的轮次一律不判为任务完成（v1.0.314）。
+  //    选择性完成（只做了部分编号项就说"任务完成"）也不判终态（v1.0.315）。
+  let actuallyTerminal = false;
   if (hadToolCalls && !endedByInterrupt) {
     const lastAssistantIdx = [...out.keys()]
       .reverse()
@@ -1212,11 +1344,15 @@ export function finalizeFinishedTurn(
       if (last.type === "assistant") {
         // v1.0.313：只把「真正的收尾总结」标记为 isTurnFinal；阶段性小结按普通文本展示。
         const terminal = isTerminalCompletionContent(last.content);
+        // v1.0.315 新增门控：从所有 user 消息中提取原始任务编号列表，检查总结是否只覆盖了其中一部分
+        const partialClaim = isPartialCompletionClaim(last.content, allUserTexts);
+        // 必须同时通过两个检查才算真的终态
+        actuallyTerminal = terminal && !partialClaim;
         const shouldInject =
-          terminal &&
+          actuallyTerminal &&
           !last.content.trimStart().startsWith("<summary-start>") &&
           !last.content.trimStart().startsWith("<interrupt-start>");
-        if (terminal) {
+        if (actuallyTerminal) {
           // 明确标记为真正的收尾总结（无论模型是否已自带 summary 标记）
           const copy = out.slice();
           copy[lastAssistantIdx] = {
@@ -1225,13 +1361,31 @@ export function finalizeFinishedTurn(
             ...(shouldInject ? { content: `<summary-start>\n${last.content}` } : {}),
           };
           out = copy;
+        } else if (partialClaim) {
+          // v1.0.315：选择性完成——给总结加一个中性提示，告诉用户可能还有未完成项
+          // 但不注入 <summary-start>，不打 isTurnFinal，不出任务完成卡片
+          const hint =
+            "\n\n> ⚠️ 检测到您的原始任务清单中有编号项未在本次总结中提及，部分任务可能尚未完成。";
+          if (!last.content.includes(hint.trim())) {
+            const copy = out.slice();
+            copy[lastAssistantIdx] = {
+              ...last,
+              content: last.content + hint,
+            };
+            out = copy;
+          }
         }
       }
     }
   }
 
-  // 2) 任务完成卡片（与 done 分支一致：去重，避免 session_stats 等事件插入破坏去重；被终止的轮次不添加）
-  if (hadToolCalls && !endedByInterrupt && !out.some((item) => item.type === "task_summary")) {
+  // 2) 任务完成卡片：只有真正确认为终态（非阶段性小结、非选择性完成、非中断）才添加
+  if (
+    hadToolCalls &&
+    !endedByInterrupt &&
+    actuallyTerminal &&
+    !out.some((item) => item.type === "task_summary")
+  ) {
     out = [...out, { type: "task_summary" }];
   }
 

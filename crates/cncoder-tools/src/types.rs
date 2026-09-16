@@ -132,6 +132,38 @@ pub trait SessionHistorySearcher: Send + Sync {
         session_id: Option<&str>,
         role: Option<&str>,
     ) -> String;
+
+    /// 按时间顺序直接读取会话历史消息（原始内容，不经关键词过滤）。
+    ///
+    /// 这是比 `search_history` 更可靠的"回忆"方式——当你忘记用户最初的完整任务清单时，
+    /// 不要猜测关键词去搜，直接读取消息从头到尾浏览。
+    ///
+    /// # 参数
+    /// - `session_id`: 可选，指定会话 ID；None 时读取最新活跃会话
+    /// - `scope`: 可选，"messages"（当前工作视图）/ "events"（含压缩前原文，更完整）/ "all"（默认，优先 events，fallback messages）
+    /// - `from_offset`: 可选，从第几条开始（0-based，默认 0）
+    /// - `count`: 可选，读多少条（默认 30，最大 100）
+    /// - `role_filter`: 可选，只看 user/assistant/tool 角色
+    ///
+    /// # 返回
+    /// 格式化的消息列表文本，空字符串表示无可用消息。
+    async fn read_history(
+        &self,
+        session_id: Option<&str>,
+        scope: Option<&str>,
+        from_offset: usize,
+        count: usize,
+        role_filter: Option<&str>,
+    ) -> String;
+
+    /// 列出最近活跃的会话（供 read_history 选择 session_id）。
+    ///
+    /// # 参数
+    /// - `limit`: 最多列出多少个（默认 10，最大 30）
+    ///
+    /// # 返回
+    /// 格式化的会话列表文本（id、标题、最后更新时间、消息数），空字符串表示无会话。
+    async fn list_sessions(&self, limit: usize) -> String;
 }
 
 // =============================================================================

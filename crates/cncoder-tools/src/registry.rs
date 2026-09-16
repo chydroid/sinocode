@@ -1100,6 +1100,68 @@ impl ToolRegistry {
             })),
         )?;
 
+        // ── 直接读取会话历史（比关键词搜索更可靠的回忆方式） ──
+        self.register(
+            Tool::new(
+                "read_session_history",
+                "按时间顺序直接读取会话历史的完整消息，不要用关键词搜索猜内容——当你忘记用户最初的完整任务清单、或者需要回忆之前的对话上下文时，用本工具从头到尾浏览。优先用 events 账本（保留压缩前原文），比 messages 数组更完整。返回格式化的消息列表，每条带序号、角色和完整文本。",
+                ToolCategory::ProjectManagement,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "可选，指定要读取的会话 ID。不填则读最新活跃会话。"
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["messages", "events", "all"],
+                        "description": "数据源：events=压缩前原始内容（推荐，最完整）；messages=当前工作视图（压缩后可能是摘要）；all=events 优先，无 events 时 fallback messages（默认）。",
+                        "default": "all"
+                    },
+                    "from_offset": {
+                        "type": "integer",
+                        "description": "从第几条开始读（0-based，默认 0 即从头开始）。配合 count 可以分段读取。",
+                        "default": 0
+                    },
+                    "count": {
+                        "type": "integer",
+                        "description": "读取多少条消息（默认 30，最大 100）。如果消息很长可以设小一点分段读。",
+                        "default": 30
+                    },
+                    "role_filter": {
+                        "type": "string",
+                        "enum": ["user", "assistant", "tool"],
+                        "description": "可选，只读取指定角色的消息。比如只想看用户原始指令就设 role_filter=user。"
+                    }
+                }
+            })),
+        )?;
+
+        // ── 列出最近活跃的会话 ──
+        self.register(
+            Tool::new(
+                "list_sessions",
+                "列出最近活跃的会话 ID、标题、更新时间和消息数。当你需要读取特定历史会话但不确定 session_id 时，先用本工具列出可用会话，再把目标会话的 ID 传给 read_session_history。",
+                ToolCategory::ProjectManagement,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "最多列出多少个会话（默认 10，最大 30）。",
+                        "default": 10
+                    }
+                }
+            })),
+        )?;
+
         // ── 用户交互工具 ──
         self.register(
             Tool::new(

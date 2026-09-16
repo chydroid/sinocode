@@ -3480,6 +3480,8 @@ async fn match_tool_and_execute_inner(
         "disk_usage" => execute_disk_usage(args, context).await,
         "todo_write" => execute_todo_write(args, context).await,
         "search_session_history" => execute_search_session_history(args, context).await,
+        "read_session_history" => execute_read_session_history(args, context).await,
+        "list_sessions" => execute_list_sessions(args, context).await,
         "load_skill" => execute_load_skill(args, context).await,
         "file_watch" => execute_file_watch(args, context).await,
         "watch_files" => execute_watch_files(args, context).await,
@@ -15349,6 +15351,78 @@ async fn execute_search_session_history(
 
     Ok(ToolExecutionResult::success(
         "search_session_history",
+        truncate_output_smart(&results, 80_000),
+    ))
+}
+
+/// 执行 read_session_history：按时间顺序直接读取会话历史消息
+async fn execute_read_session_history(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let searcher = match &context.session_history_searcher {
+        Some(s) => s,
+        None => {
+            return Ok(ToolExecutionResult::failure(
+                "read_session_history",
+                "会话历史搜索器未初始化，无法读取会话历史。",
+            ));
+        }
+    };
+
+    let session_id = args.get("session_id").and_then(|v| v.as_str());
+    let scope = args.get("scope").and_then(|v| v.as_str());
+    let from_offset = args
+        .get("from_offset")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let count = args
+        .get("count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(30) as usize;
+    let role_filter = args.get("role_filter").and_then(|v| v.as_str());
+
+    let results = searcher
+        .read_history(session_id, scope, from_offset, count, role_filter)
+        .await;
+
+    if results.is_empty() {
+        return Ok(ToolExecutionResult::success(
+            "read_session_history",
+            "没有可读取的会话历史消息。",
+        ));
+    }
+
+    Ok(ToolExecutionResult::success(
+        "read_session_history",
+        truncate_output_smart(&results, 120_000),
+    ))
+}
+
+/// 执行 list_sessions：列出最近活跃的会话
+async fn execute_list_sessions(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let searcher = match &context.session_history_searcher {
+        Some(s) => s,
+        None => {
+            return Ok(ToolExecutionResult::failure(
+                "list_sessions",
+                "会话历史搜索器未初始化，无法列出会话。",
+            ));
+        }
+    };
+
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10) as usize;
+
+    let results = searcher.list_sessions(limit).await;
+
+    Ok(ToolExecutionResult::success(
+        "list_sessions",
         truncate_output_smart(&results, 80_000),
     ))
 }

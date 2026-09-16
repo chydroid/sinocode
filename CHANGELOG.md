@@ -4,6 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.315] - 2026-09-17
+
+### 新增：直接读取会话历史工具（解决"失忆"问题）
+- **read_session_history**：按时间顺序直接读取会话完整消息，优先 events 账本（保留压缩前原文），支持分段读取（from_offset/count）和角色过滤。模型不再需要猜测关键词去搜索，直接浏览就能找回用户最初的完整任务清单
+- **list_sessions**：列出最近活跃的会话 ID、标题、更新时间，供 read_session_history 选择目标会话
+- search_session_history 工具保留（适用于已知精确关键词的场景），但工具描述已引导模型优先使用 read_session_history
+
+### 修复：部分完成即输出"任务完成"的误报
+- 现象：用户给了 P1×2 + P2×9 + P3×11 = 22 项问题清单，模型只修了 P1-1/P1-2/P2-1/P2-2 这 4 项就宣布"任务完成"并渲染完成卡片
+- 根因：`isTerminalCompletionContent` 只检查"有没有延续信号"（Let me verify/接下来...），如果模型的总结里没有延续信号就判为终态；没有任何机制对比用户原始任务清单和实际完成清单
+- 修复：新增 `isPartialCompletionClaim` 门控函数——从所有 user 消息中提取编号项（P1-1/Q3-2/BUG-17/#42 等），统计总数；从总结文本中提取它声称完成的编号；覆盖率低于 60% 时判为"选择性完成"，不注入 `<summary-start>`、不打 isTurnFinal、不出任务完成卡片，并追加中性警告提示
+- 所有任务完成判定路径（appendEvents done 分支、finalizeFinishedTurn 兜底、rebuildDisplayItemsFromEvents 重载、displayItemsFromMessages 重载）均已加入此门控
+
 ## [CLI/GUI 1.0.314] - 2026-09-17
 
 ### 修复：手动终止任务时不再输出"任务完成"
