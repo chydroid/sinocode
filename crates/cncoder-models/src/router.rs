@@ -11,7 +11,7 @@
 //   用户可手动指定模型，覆盖自动路由
 // =============================================================================
 
-use crate::error::ModelResult;
+use crate::error::{ModelError, ModelResult};
 use crate::provider::ModelProvider;
 use crate::types::{ChatRequest, ChatResponse, ChatStreamChunk};
 use std::collections::HashMap;
@@ -180,6 +180,29 @@ pub struct ModelRouter {
     last_route_info: Mutex<Option<RouteInfo>>,
 }
 
+impl Clone for ModelRouter {
+    /// 廉价克隆：provider 都是 `Arc<dyn ModelProvider>`（含鉴权/cookie/HTTP 客户端），
+    /// 克隆后子代理拿到的 provider 与父会话完全一致（v1.0.325：修复子代理因使用
+    /// 启动期默认 provider 而丢鉴权，导致 401 "No cookie auth credentials found"）。
+    /// 路由决策为 per-call 状态，克隆体重新开始（last_route_info 置空）。
+    fn clone(&self) -> Self {
+        let mut cloned = Self::new();
+        for (name, provider) in &self.providers {
+            cloned.add_provider(
+                name.clone(),
+                provider.clone(),
+                self.provider_configs.get(name).cloned(),
+            );
+        }
+        if let Some(default) = &self.default_provider {
+            cloned.set_default_provider(default.clone());
+        }
+        cloned.set_router_config(self.config.clone());
+        cloned.set_fallback_models(self.fallback_models.clone());
+        cloned
+    }
+}
+
 impl ModelRouter {
     /// 创建新的模型路由器
     pub fn new() -> Self {
@@ -193,6 +216,63 @@ impl ModelRouter {
         }
     }
 
+    /// 按请求中指定的模型解析提供商并发起**流式**推理。
+    ///
+    /// 与 [ModelRouter::chat_with_model] 的提供商解析规则一致（声明该模型的候选 →
+    /// 冷却跳过 → 多候选依次尝试 → 默认提供商兜底），区别仅在于调用 `chat_stream`。
+    /// 供子代理使用：必须与父代理走完全相同的「模型→提供商（含鉴权）」解析链路，
+    /// 同时流式输出可规避非流式请求在长输出时的「响应体读取超时」。
+    pub async fn chat_stream_for_model(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>> {
+        let model = request.model.clone();
+
+        // 收集声明支持该模型的提供商，跳过冷却中的
+        let candidates: Vec<(&String, &Arc<dyn ModelProvider>)> = self
+            .providers
+            .iter()
+            .filter(|(_, p)| p.is_model_available(model.as_str()))
+            .collect();
+
+        let mut last_err: Option<ModelError> = None;
+        for (name, provider) in &candidates {
+            if crate::provider_health::should_skip_provider(name) {
+                tracing::info!("流式推理跳过冷却中的提供商 {}", name);
+                continue;
+            }
+            match provider.chat_stream(request.clone()).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    crate::provider_health::record_failure(name);
+                    let err_msg = format!("{}", e);
+                    if is_model_unsupported_error(&err_msg) {
+                        tracing::warn!("提供商 {} 拒绝模型 {}，尝试下一个候选", name, model);
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        // 无候选或全部拒绝 → 默认提供商兜底（替换为其默认模型名，避免 406）
+        if let Some(name) = &self.default_provider {
+            if let Some(provider) = self.providers.get(name) {
+                if !crate::provider_health::should_skip_provider(name) {
+                    let mut fallback_request = request.clone();
+                    fallback_request.model = provider.config().default_model.clone();
+                    tracing::info!("模型 {} 无可用候选，流式回退到默认提供商 {}", model, name);
+                    return provider.chat_stream(fallback_request).await;
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            crate::error::ModelError::ApiError(format!("未找到支持模型 {} 的可用提供商", model))
+        }))
+    }
+
     /// 获取最近一次路由决策信息
     pub fn get_last_route_info(&self) -> Option<RouteInfo> {
         self.last_route_info.lock().unwrap().clone()
@@ -201,6 +281,14 @@ impl ModelRouter {
     /// 清除最近一次路由决策信息
     pub fn clear_last_route_info(&self) {
         *self.last_route_info.lock().unwrap() = None;
+    }
+
+    /// 按请求中指定的模型解析提供商并发起**非流式**推理。
+    ///
+    /// 与 [ModelRouter::chat_stream_for_model] 相同的提供商解析/兜底规则，
+    /// 供不支持流式的 provider 作为回退路径使用。
+    pub async fn chat_for_model(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.chat_with_model(request).await
     }
 
     /// 设置最近一次路由决策信息
@@ -238,6 +326,22 @@ impl ModelRouter {
     /// 获取提供商数量
     pub fn provider_count(&self) -> usize {
         self.providers.len()
+    }
+
+    /// 路由器内是否有任一提供商声明支持该模型（v1.0.325：供子代理选模型时
+    /// 做可用性校验，避免再用启动期固定 provider 的模型列表误判而调包模型名）
+    pub fn is_model_available(&self, model: &str) -> bool {
+        self.providers
+            .values()
+            .any(|p| p.is_model_available(model))
+    }
+
+    /// 默认提供商的默认模型名（找不到默认提供商时返回 None）
+    pub fn default_model(&self) -> Option<String> {
+        self.default_provider
+            .as_ref()
+            .and_then(|name| self.providers.get(name))
+            .map(|p| p.config().default_model.clone())
     }
 
     /// 用户手动指定模型（覆盖自动路由）

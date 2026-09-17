@@ -13,7 +13,11 @@
 use crate::convert::tool_to_definition;
 use crate::error::{CoreError, CoreResult};
 use cncoder_models::provider::ModelProvider;
-use cncoder_models::types::{ChatMessage, ChatRequest, ToolDefinition};
+use cncoder_models::router::ModelRouter;
+use cncoder_models::types::{
+    ChatMessage, ChatRequest, ChatResponse, ChatStreamChunk, Choice, FunctionCall, ToolCall,
+    ToolDefinition, Usage,
+};
 use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::types::{RiskLevel, Tool, ToolCategory};
 use serde::{Deserialize, Serialize};
@@ -388,8 +392,11 @@ pub struct AgentTreeNode {
 /// - 最大并行数：MAX_CONCURRENT_AGENTS (7)
 /// - 最大嵌套深度：MAX_NESTING_DEPTH (3层)
 pub struct SubagentManager {
-    /// 模型提供商
+    /// 模型提供商（无路由器时的兜底）
     provider: Arc<dyn ModelProvider>,
+    /// 模型路由器（v1.0.325）：存在时子代理按「模型→提供商（含鉴权）」解析，
+    /// 与父会话完全一致。None 时退回固定 provider（旧行为，易丢鉴权）。
+    router: Option<ModelRouter>,
     /// 工具执行器
     executor: Arc<ToolExecutor>,
     /// 活跃的子代理
@@ -416,6 +423,7 @@ impl SubagentManager {
         let default_provider = provider.provider_type().as_str().to_string();
         Self {
             provider,
+            router: None,
             executor,
             active_agents: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             default_provider,
@@ -427,10 +435,59 @@ impl SubagentManager {
         }
     }
 
+    /// 附带模型路由器创建子代理管理器（推荐路径：鉴权/模型解析与父会话一致）
+    pub fn with_router(
+        provider: Arc<dyn ModelProvider>,
+        executor: Arc<ToolExecutor>,
+        router: ModelRouter,
+    ) -> Self {
+        let mut manager = Self::new(provider, executor);
+        manager.router = Some(router);
+        manager
+    }
+
     /// 设置最大并发子代理数
     pub fn with_max_concurrent(mut self, max: usize) -> Self {
         self.max_concurrent = max.min(MAX_CONCURRENT_AGENTS);
         self
+    }
+
+    /// 派生一个共享全部运行时句柄（executor/活跃表/黑板/令牌深度）、但替换路由器的
+    /// 管理器副本。子代理按调用（父 AgentLoop 传入其会话路由器）使用，确保鉴权一致。
+    fn derive_with_router(&self, router_override: Option<ModelRouter>) -> Self {
+        SubagentManager {
+            provider: self.provider.clone(),
+            router: router_override.or_else(|| self.router.clone()),
+            executor: self.executor.clone(),
+            active_agents: self.active_agents.clone(),
+            default_provider: self.default_provider.clone(),
+            default_model: self.default_model.clone(),
+            blackboard: self.blackboard.clone(),
+            worker_command: self.worker_command.clone(),
+            max_concurrent: self.max_concurrent,
+            current_nesting_depth: self.current_nesting_depth.clone(),
+        }
+    }
+
+    /// 带子代理使用的模型路由器执行单个任务（推荐；鉴权与父会话一致）
+    pub async fn execute_with_router(
+        &self,
+        config: SubagentConfig,
+        task: String,
+        router: Option<ModelRouter>,
+    ) -> CoreResult<SubagentResult> {
+        self.derive_with_router(router).execute(config, task).await
+    }
+
+    /// 带子代理使用的模型路由器并行执行多个任务（推荐）
+    pub async fn execute_parallel_with_router(
+        &self,
+        tasks: Vec<(SubagentConfig, String)>,
+        router: Option<ModelRouter>,
+    ) -> CoreResult<Vec<SubagentResult>> {
+        self.derive_with_router(router)
+            .execute_parallel_inner(tasks)
+            .await
     }
 
     /// 获取当前活跃子代理数量
@@ -603,7 +660,16 @@ impl SubagentManager {
         }
     }
 
-    /// 并行执行多个子代理
+
+    /// 并行执行多个子代理（使用管理器自身路由器；新代码请用 execute_parallel_with_router）
+    pub async fn execute_parallel(
+        &self,
+        tasks: Vec<(SubagentConfig, String)>,
+    ) -> CoreResult<Vec<SubagentResult>> {
+        self.execute_parallel_inner(tasks).await
+    }
+
+    /// 并行执行的内部实现（在已确定路由器的 self 上运行）
     ///
     /// 使用 tokio::task::JoinSet 并行启动多个子代理。
     /// 每个子代理在独立的 tokio task 中运行，任何一个失败不影响其他。
@@ -612,7 +678,7 @@ impl SubagentManager {
     /// 1. 活跃子代理数量是否超过最大并行数
     /// 2. 嵌套深度是否超过最大限制
     /// 3. 任务数量是否超过可用的并发槽位
-    pub async fn execute_parallel(
+    async fn execute_parallel_inner(
         &self,
         tasks: Vec<(SubagentConfig, String)>,
     ) -> CoreResult<Vec<SubagentResult>> {
@@ -673,6 +739,8 @@ impl SubagentManager {
         for (config, task) in tasks {
             // 克隆 Arc 引用，每个子代理共享同一个 provider 和 executor
             let provider = self.provider.clone();
+            // v1.0.325：路由器一并下发，保证子代理与父会话相同的鉴权/模型解析
+            let router = self.router.clone();
             let executor = self.executor.clone();
             let active_agents = self.active_agents.clone();
             let default_provider = self.default_provider.clone();
@@ -689,6 +757,7 @@ impl SubagentManager {
                 // 所有子代理共享同一个 blackboard 实例
                 let manager = SubagentManager {
                     provider,
+                    router,
                     executor,
                     active_agents,
                     default_provider,
@@ -1142,6 +1211,140 @@ impl SubagentManager {
         ))
     }
 
+    /// 子代理单次推理：
+    /// - 有路由器：走与父会话一致的「模型→提供商（含 cookie/APIKey 鉴权）」流式链路；
+    /// - 无路由器：退回固定 provider 的非流式调用（兼容旧测试/外部直接构造的 manager）。
+    async fn run_subagent_inference(
+        &self,
+        request: ChatRequest,
+        id: &str,
+        iteration: usize,
+    ) -> CoreResult<ChatResponse> {
+        if let Some(router) = &self.router {
+            let model = request.model.clone();
+            // 优先流式：与父会话相同鉴权链路，且规避非流式长输出读超时。
+            match router.chat_stream_for_model(request.clone()).await {
+                Ok(stream) => {
+                    return Self::collect_subagent_stream(stream, model)
+                        .await
+                        .map_err(|e| {
+                            warn!("子代理 [{}] 第 {} 次流式推理失败: {}", id, iteration + 1, e);
+                            CoreError::ModelError(format!("{}", e))
+                        });
+                }
+                Err(cncoder_models::error::ModelError::UnsupportedFeature(msg)) => {
+                    // provider 未实现流式（trait 默认报错）→ 回退同链路非流式，
+                    // 不让「不支持流式」直接判子代理死刑
+                    warn!(
+                        "子代理 [{}] 第 {} 次推理：{}，回退非流式请求",
+                        id,
+                        iteration + 1,
+                        msg
+                    );
+                    return router
+                        .chat_for_model(request)
+                        .await
+                        .map_err(|e| CoreError::ModelError(format!("{}", e)));
+                }
+                Err(e) => {
+                    return Err(CoreError::ModelError(format!("{}", e)));
+                }
+            }
+        }
+        self.provider
+            .chat(request)
+            .await
+            .map_err(|e| CoreError::ModelError(format!("{}", e)))
+    }
+
+    /// 轻量流式收集器：把 SSE 增量聚合为一个非流式形态的 ChatResponse
+    /// （正文 + 按 index 合并的工具调用 + 末块 usage），供子代理主循环统一处理。
+    async fn collect_subagent_stream(
+        mut stream: Box<
+            dyn futures::Stream<Item = cncoder_models::error::ModelResult<ChatStreamChunk>> + Unpin + Send,
+        >,
+        model: String,
+    ) -> cncoder_models::error::ModelResult<ChatResponse> {
+        use futures::StreamExt;
+
+        let mut content = String::new();
+        let mut finish_reason = String::new();
+        let mut usage = Usage::default();
+        // index → (id, name, arguments 累积)
+        let mut calls: std::collections::BTreeMap<u32, (String, String, String)> =
+            std::collections::BTreeMap::new();
+
+        while let Some(chunk_result) = stream.next().await {
+            let chunk = chunk_result?;
+            if let Some(u) = chunk.usage {
+                usage = u;
+            }
+            for choice in chunk.choices {
+                if let Some(fr) = choice.finish_reason {
+                    finish_reason = fr;
+                }
+                let delta = choice.delta;
+                if let Some(text) = delta.content {
+                    content.push_str(&text);
+                }
+                if let Some(tcs) = delta.tool_calls {
+                    for tc in tcs {
+                        let entry = calls.entry(tc.index).or_default();
+                        if let Some(cid) = tc.id {
+                            if !cid.is_empty() {
+                                entry.0 = cid;
+                            }
+                        }
+                        if let Some(name) = tc.name {
+                            if !name.is_empty() {
+                                entry.1 = name;
+                            }
+                        }
+                        if let Some(args) = tc.arguments {
+                            entry.2.push_str(&args);
+                        }
+                    }
+                }
+            }
+        }
+
+        let tool_calls: Vec<ToolCall> = calls
+            .into_values()
+            .enumerate()
+            .map(|(i, (call_id, name, arguments))| ToolCall {
+                id: if call_id.is_empty() {
+                    format!("subcall-{}-{}", model, i)
+                } else {
+                    call_id
+                },
+                call_type: "function".to_string(),
+                function: FunctionCall { name, arguments },
+            })
+            .collect();
+
+        let message = if tool_calls.is_empty() {
+            ChatMessage::assistant(content)
+        } else {
+            ChatMessage::assistant_with_tools(content, tool_calls)
+        };
+
+        Ok(ChatResponse {
+            id: format!("subagent-{}", uuid::Uuid::new_v4()),
+            model,
+            choices: vec![Choice {
+                index: 0,
+                message,
+                finish_reason: if finish_reason.is_empty() {
+                    "stop".to_string()
+                } else {
+                    finish_reason
+                },
+            }],
+            usage,
+            thinking: None,
+        })
+    }
+
     /// 内联执行子代理的 Agent Loop
     async fn run_agent_loop_inline(
         &self,
@@ -1259,6 +1462,8 @@ impl SubagentManager {
             // 调用模型推理，同时监听取消令牌与单次推理超时
             // 取消令牌触发时立即中断正在进行的 HTTP 请求；
             // 单次推理超过 INFERENCE_TIMEOUT_SECS 无响应时强制中断（防止无限思考）。
+            // v1.0.325：优先走路由器流式推理（与父会话同一条鉴权链路，且流式可规避
+            // 非流式长输出「响应体读取超时」）；无路由器时退回固定 provider 非流式。
             debug!("子代理 [{}] 第 {} 次推理", id, iterations + 1);
             let response = tokio::select! {
                 biased;
@@ -1271,8 +1476,8 @@ impl SubagentManager {
                         id, iterations + 1, INFERENCE_TIMEOUT_SECS
                     )));
                 }
-                r = self.provider.chat(request) => {
-                    r.map_err(|e| CoreError::ModelError(format!("{}", e)))?
+                r = self.run_subagent_inference(request, id, iterations) => {
+                    r?
                 }
             };
 
@@ -1415,18 +1620,38 @@ impl SubagentManager {
             }
         };
 
-        // R13-FIX-003: 校验所选模型是否在 provider 的可用列表中。
-        // 若不可用（如父代理使用了另一个 provider 的模型），回退到 provider 默认模型。
-        if !self.provider.is_model_available(&model_name) {
-            let available = self.provider.config().available_models.join(", ");
-            warn!(
-                "子代理所选模型 '{}' 不在 provider '{}' 的可用列表 [{}] 中，回退到默认模型 '{}'",
-                model_name, provider_name, available, self.default_model
-            );
-            (provider_name, self.default_model.clone())
+        // v1.0.325：模型可用性校验必须与实际推理链路一致。
+        // - 有路由器（GUI 正常路径）：以父会话路由器为准——此前这里只查启动期固定
+        //   provider，父会话模型不在其列表中时模型名被调包成默认 provider 的模型，
+        //   随后流式推理按调包后的模型路由到无 cookie 的 provider，仍然 401。
+        // - 无路由器（测试/外部直接构造 manager）：维持对固定 provider 的校验回退。
+        let available = if let Some(router) = &self.router {
+            router.is_model_available(&model_name)
         } else {
-            (provider_name, model_name)
+            self.provider.is_model_available(&model_name)
+        };
+        if !available {
+            let fallback = if let Some(router) = &self.router {
+                router.default_model()
+            } else {
+                Some(self.default_model.clone())
+            };
+            if let Some(fallback_model) = fallback.filter(|m| !m.is_empty() && m != &model_name) {
+                let via = if provider_name.is_empty() {
+                    String::new()
+                } else {
+                    format!("（提供商: {}）", provider_name)
+                };
+                warn!(
+                    "子代理所选模型 '{}' 不可用，回退到模型 '{}'{}",
+                    model_name, fallback_model, via
+                );
+                return (provider_name, fallback_model);
+            }
+            // 无可用回退模型：保留原名交给 chat_stream_for_model 的默认提供商兜底，
+            // 不再强行换成固定 provider 的默认模型（那正是丢鉴权的根源）。
         }
+        (provider_name, model_name)
     }
 
     /// 估算任务复杂度
@@ -2570,6 +2795,49 @@ mod tests {
         assert_eq!(model, manager.default_model);
     }
 
+    /// v1.0.325 回归：子代理持有父会话路由器时，模型可用性校验必须以路由器为准。
+    ///
+    /// 复现 2026-09-17 线上事故：父会话模型不在子代理「启动期固定 provider」的
+    /// 可用列表中，旧逻辑把模型名调包成固定 provider 的默认模型，流式推理随后
+    /// 按调包后的模型路由到无 cookie 的 provider → 401，四个子代理全部失败。
+    #[test]
+    fn test_select_model_with_router_keeps_parent_model() {
+        use cncoder_models::router::ModelRouter;
+
+        // 启动期固定 provider：只认识 local-model
+        let local: Arc<dyn ModelProvider> = Arc::new(MockProvider::with_config(ProviderConfig {
+            default_model: "local-model".to_string(),
+            available_models: vec!["local-model".to_string()],
+            ..ProviderConfig::openai("mock-key")
+        }));
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+
+        // 父会话路由器中的 cookie 鉴权 provider 支持 parent-model
+        let parent: Arc<dyn ModelProvider> = Arc::new(MockProvider::with_config(ProviderConfig {
+            default_model: "parent-model".to_string(),
+            available_models: vec!["parent-model".to_string()],
+            ..ProviderConfig::openai("cookie")
+        }));
+        let mut router = ModelRouter::new();
+        router.add_provider("cookie-provider", parent, None);
+        router.set_default_provider("cookie-provider");
+        assert!(router.is_model_available("parent-model"));
+        assert!(!router.is_model_available("nonexistent-model"));
+        assert_eq!(router.default_model().as_deref(), Some("parent-model"));
+
+        let manager = SubagentManager::with_router(local, executor, router);
+        let strategy = ModelSelectionStrategy::Auto {
+            simple_model: Some("parent-model".to_string()),
+            medium_model: Some("parent-model".to_string()),
+            complex_model: Some("parent-model".to_string()),
+        };
+        let (_, model) = manager.select_model(&strategy, "查找所有 TODO 注释");
+        assert_eq!(
+            model, "parent-model",
+            "有父会话路由器时，父模型名不得被启动期固定 provider 调包"
+        );
+    }
     // ── estimate_complexity 测试 ──
 
     #[test]

@@ -614,6 +614,146 @@ impl CnCoderConfig {
         })
     }
 
+    /// 读取「当前最新」的环境变量值（v1.0.325）。
+    ///
+    /// 先查进程环境（`std::env::var`，应用启动时继承）；Windows 上若未命中，
+    /// 再直接查询注册表中的用户级与系统级环境变量——用户刚在系统设置里新增/修改的
+    /// 环境变量默认不会注入已运行的进程（通常要重启应用），注册表兜底可让「测试连接」
+    /// 与密钥解析立即读到最新值，无需重启。
+    ///
+    /// 安全：变量名仅允许字母/数字/下划线，杜绝命令注入。
+    pub fn env_var_current(name: &str) -> Option<String> {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        if let Ok(v) = std::env::var(name) {
+            if !v.trim().is_empty() {
+                return Some(v);
+            }
+        }
+        Self::env_var_from_registry(name)
+    }
+
+    /// Windows 注册表环境变量兜底（用户级优先于系统级）。非 Windows 返回 None。
+    ///
+    /// 直接调用 advapi32 的 Unicode 版注册表 API，而不是 `reg query` 子进程：
+    /// - reg.exe 管道输出按 OEM 代码页（中文系统为 GBK）编码，非 ASCII 值会乱码；
+    /// - 原生 W 系列 API 返回 UTF-16，无编码问题、无黑框、无子进程启动开销。
+    #[cfg(windows)]
+    fn env_var_from_registry(name: &str) -> Option<String> {
+        use std::os::windows::ffi::OsStrExt;
+
+        const HKEY_CURRENT_USER: isize = 0x8000_0001;
+        const HKEY_LOCAL_MACHINE: isize = 0x8000_0002;
+        const KEY_READ: u32 = 0x20019;
+        const REG_SZ: u32 = 1;
+        const REG_EXPAND_SZ: u32 = 2;
+        const ERROR_SUCCESS: i32 = 0;
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegOpenKeyExW(
+                hkey: isize,
+                lp_sub_key: *const u16,
+                ul_options: u32,
+                sam_desired: u32,
+                phk_result: *mut isize,
+            ) -> i32;
+            fn RegQueryValueExW(
+                hkey: isize,
+                lp_value_name: *const u16,
+                lp_reserved: *mut u32,
+                lp_type: *mut u32,
+                lp_data: *mut u8,
+                lpcb_data: *mut u32,
+            ) -> i32;
+            fn RegCloseKey(hkey: isize) -> i32;
+        }
+
+        fn to_wide(s: &str) -> Vec<u16> {
+            std::ffi::OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+
+        /// 查询单个注册表字符串值，返回 (类型, 去掉结尾 NUL 的值)
+        fn query_value(hkey: isize, sub_key: &str, name: &str) -> Option<(u32, String)> {
+            let sub = to_wide(sub_key);
+            let val = to_wide(name);
+            let mut handle: isize = 0;
+            unsafe {
+                if RegOpenKeyExW(hkey, sub.as_ptr(), 0, KEY_READ, &mut handle) != ERROR_SUCCESS {
+                    return None;
+                }
+                let mut value_type: u32 = 0;
+                let mut byte_len: u32 = 0;
+                let rc = RegQueryValueExW(
+                    handle,
+                    val.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut value_type,
+                    std::ptr::null_mut(),
+                    &mut byte_len,
+                );
+                if rc != ERROR_SUCCESS || byte_len == 0 {
+                    RegCloseKey(handle);
+                    return None;
+                }
+                let mut buf = vec![0u8; byte_len as usize];
+                let mut len2 = byte_len;
+                let rc = RegQueryValueExW(
+                    handle,
+                    val.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut value_type,
+                    buf.as_mut_ptr(),
+                    &mut len2,
+                );
+                RegCloseKey(handle);
+                if rc != ERROR_SUCCESS {
+                    return None;
+                }
+                buf.truncate(len2 as usize);
+                let units: Vec<u16> = buf
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|&u| u != 0)
+                    .collect();
+                Some((value_type, String::from_utf16_lossy(&units)))
+            }
+        }
+
+        for (hkey, sub_key) in [
+            (HKEY_CURRENT_USER, "Environment"),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
+        ] {
+            let Some((value_type, raw)) = query_value(hkey, sub_key, name) else {
+                continue;
+            };
+            let value = raw.trim();
+            if value.is_empty() {
+                continue;
+            }
+            if value_type == REG_SZ {
+                return Some(value.to_string());
+            }
+            if value_type == REG_EXPAND_SZ {
+                return Some(expand_env_placeholders(value));
+            }
+            // DWORD/BINARY 等非字符串类型不作为密钥使用，继续查下一根
+        }
+        None
+    }
+
+    #[cfg(not(windows))]
+    fn env_var_from_registry(_name: &str) -> Option<String> {
+        None
+    }
+
     /// 获取指定提供商的 API Key（安全解析）
     ///
     /// 查找优先级：
@@ -632,11 +772,10 @@ impl CnCoderConfig {
             .find(|p| p.name.eq_ignore_ascii_case(&provider_lower))
         {
             if let Some(env_name) = entry.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if let Ok(key) = env::var(env_name) {
-                    if !key.trim().is_empty() {
-                        debug!("从配置的环境变量 {} 获取 {} 的 API Key", env_name, provider);
-                        return Some(key.trim().to_string());
-                    }
+                // v1.0.325：env_var_current 含注册表兜底，刚配置的变量无需重启即可读到
+                if let Some(key) = Self::env_var_current(env_name) {
+                    debug!("从配置的环境变量 {} 获取 {} 的 API Key", env_name, provider);
+                    return Some(key.trim().to_string());
                 }
             }
         }
@@ -644,22 +783,18 @@ impl CnCoderConfig {
         // 1. 从环境变量查找（优先，最安全）
         for (name, env_key) in PROVIDER_ENV_KEYS {
             if *name == provider_lower {
-                if let Ok(key) = env::var(env_key) {
-                    if !key.is_empty() {
-                        debug!("从环境变量 {} 获取 {} 的 API Key", env_key, provider);
-                        return Some(key);
-                    }
+                if let Some(key) = Self::env_var_current(env_key) {
+                    debug!("从环境变量 {} 获取 {} 的 API Key", env_key, provider);
+                    return Some(key);
                 }
             }
         }
 
         // 尝试通用环境变量格式：{PROVIDER}_API_KEY（全大写，符合环境变量约定）
         let env_key = format!("{}_API_KEY", provider_lower.to_uppercase());
-        if let Ok(key) = env::var(&env_key) {
-            if !key.is_empty() {
-                debug!("从环境变量 {} 获取 {} 的 API Key", env_key, provider);
-                return Some(key);
-            }
+        if let Some(key) = Self::env_var_current(&env_key) {
+            debug!("从环境变量 {} 获取 {} 的 API Key", env_key, provider);
+            return Some(key);
         }
 
         // 2. 从配置文件查找（不推荐，有泄露风险）——仅为启动时打 debug，避免每启动刷屏
@@ -1330,6 +1465,38 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// 展开注册表 REG_EXPAND_SZ 值中的 `%VAR%` 占位符（如 `%USERPROFILE%\keys`）。
+/// 找不到的变量保留原样；非占位符字符串原样返回。
+#[cfg(windows)]
+fn expand_env_placeholders(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel) = input[i + 1..].find('%') {
+                let name = &input[i + 1..i + 1 + rel];
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    if let Ok(val) = std::env::var(name) {
+                        out.push_str(&val);
+                        i += 1 + rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // 按字符边界追加（环境变量路径一般为 ASCII，用 chars 保证 UTF-8 安全）
+        let ch = input[i..].chars().next().unwrap_or('%');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 // =============================================================================
 // 单元测试
 // =============================================================================
@@ -1533,7 +1700,30 @@ mod tests {
         env::remove_var("CNCODER_TEST_CUSTOM_KEY_324");
     }
 
-    /// 测试完整的 TOML 配置解析
+    /// v1.0.325：env_var_current 的变量名校验必须拒绝非法名（防命令/键注入），
+    /// 进程环境命中时直接返回最新值。
+    #[test]
+    fn test_env_var_current_validation_and_read() {
+        assert_eq!(CnCoderConfig::env_var_current(""), None);
+        assert_eq!(CnCoderConfig::env_var_current("BAD-NAME"), None);
+        assert_eq!(CnCoderConfig::env_var_current("a.b"), None);
+        assert_eq!(
+            CnCoderConfig::env_var_current("CNCODER_TEST_325; rm -rf /"),
+            None
+        );
+
+        env::set_var("CNCODER_TEST_ENV_325", "sk-live-value");
+        assert_eq!(
+            CnCoderConfig::env_var_current("CNCODER_TEST_ENV_325"),
+            Some("sk-live-value".to_string())
+        );
+        env::remove_var("CNCODER_TEST_ENV_325");
+        // 未配置的变量返回 None（注册表中通常也不存在）
+        assert_eq!(
+            CnCoderConfig::env_var_current("CNCODER_DEFINITELY_MISSING_325"),
+            None
+        );
+    }
     #[test]
     fn test_full_toml_parse() {
         let toml_str = r#"

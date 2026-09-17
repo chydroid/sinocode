@@ -4,6 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.325] - 2026-09-18
+
+### 修复
+- **并行子代理（run_subagents_parallel）全部失败的根因修复**（真实事故：4 个代码审查子代理全部 ❌，日志确认为 `HTTP 401: No cookie auth credentials found`，另有 1 个非流式请求「响应体读取超时 120 秒」）
+  - 根因：子代理使用启动期捕获的固定 provider，不共享父会话运行时的 ModelRouter，cookie 等动态鉴权信息丢失；且非流式长输出易触发响应体读取超时
+  - 子代理推理改走父会话路由器的新增 `chat_stream_for_model` 流式链路：模型→提供商（含鉴权）的解析与父会话完全一致，流式同时规避长输出读超时；`ModelRouter` 实现廉价 Clone（provider 均为 Arc），并行任务每个子代理共享同一路由器
+  - **顺带挖出并修复一个隐藏漏洞**：`select_model` 此前用启动期固定 provider 的模型列表做可用性校验，父会话模型不在其中时会把模型名调包成默认 provider 的模型——即使带上路由器，请求仍会被路由到无 cookie 的 provider 而 401。现改为有路由器时以路由器为准校验/回退（新增 `ModelRouter::is_model_available/default_model`），无路由器才维持旧行为；新增回归测试锁死该行为
+  - 失败可见性：并行结果中每个失败子任务输出具体失败原因（截断 800 字符）；汇总标题由误导性的「全部已完成」改为如实显示「✅ X 成功，❌ Y 失败」；单子任务结果截断上限 2000 → 6000 字符，避免审查类长结果丢失有效发现
+- **环境变量刚配置未生效**：Windows 上新设/修改的环境变量不会注入已运行进程（通常需重启应用），导致「测试连接」读不到刚配置的变量。新增 `env_var_current` 注册表兜底：进程环境未命中时直接调用 advapi32 的 Unicode 版注册表 API（`RegOpenKeyExW/RegQueryValueExW`，用户级优先于系统级、正确处理 REG_SZ/REG_EXPAND_SZ），替代有 GBK 代码页乱码隐患的 `reg query` 子进程方案；`test_connection`、`get_env_var`、运行时密钥解析统一走该通道，配置后无需重启即可读到，并新增校验回归测试
+
+### 新增
+- **任务执行中模型切换明确通知**：每轮推理前对比上一轮实际使用的模型，发生变化时在聊天流中显示警告卡片「🕒 当前时间 模型已切换：旧模型 → 新模型」；故障自动回退（failover）仍保留原有的带预估 token 成本提示
+
 ## [CLI/GUI 1.0.324] - 2026-09-17
 
 ### 修复

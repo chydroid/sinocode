@@ -5416,17 +5416,11 @@ async fn remove_custom_provider(
 }
 
 /// 读取指定环境变量的值（v1.0.318 新增，供前端 UI 检测 env var 是否配置）
+/// v1.0.325：进程环境未命中时回退读取 Windows 注册表（用户级/系统级），
+/// 用户刚在系统设置中新增的环境变量无需重启应用即可被检测到。
 #[tauri::command]
 async fn get_env_var(key: String) -> Option<String> {
-    let key = key.trim();
-    if key.is_empty() {
-        return None;
-    }
-    // 安全：只允许字母、数字、下划线，防止路径遍历/命令注入
-    if !key.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return None;
-    }
-    std::env::var(key).ok().filter(|v| !v.is_empty())
+    cncoder_core::config::CnCoderConfig::env_var_current(key.trim())
 }
 
 /// 测试 LLM 提供商连接
@@ -5453,17 +5447,11 @@ async fn test_connection(
         if !env_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
             return Err(format!("环境变量名非法（仅允许字母、数字、下划线）: {}", env_name));
         }
-        match std::env::var(env_name) {
-            Ok(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
-            Ok(_) => {
+        match cncoder_core::config::CnCoderConfig::env_var_current(env_name) {
+            Some(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
+            _ => {
                 return Err(format!(
-                    "环境变量 {} 已设置但值为空，请在系统环境变量中填入 API Key 后重启应用",
-                    env_name
-                ));
-            }
-            Err(_) => {
-                return Err(format!(
-                    "未在应用进程环境中检测到环境变量 {}。请确认已在系统环境变量中配置，并在配置后重启 CnCoder（环境变量在进程启动时继承）",
+                    "未检测到环境变量 {}（已检查进程环境与系统注册表）。请确认已在系统环境变量中配置并保存；若仍失败，重启一次 CnCoder 即可",
                     env_name
                 ));
             }
@@ -5557,7 +5545,7 @@ async fn fetch_provider_models(
         Some(api_key.trim().to_string())
     } else if let Some(env_name) = api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if env_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            std::env::var(env_name).ok().filter(|v| !v.trim().is_empty()).map(|v| v.trim().to_string())
+            cncoder_core::config::CnCoderConfig::env_var_current(env_name)
         } else {
             None
         }

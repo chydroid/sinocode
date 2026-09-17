@@ -2597,6 +2597,9 @@ pub struct AgentLoop {
     /// 上一次推理使用的模型名称
     last_inference_model: Option<String>,
 
+    /// 上一轮迭代使用的模型名称（v1.0.325：用于检测任务中途的模型切换并明确通知用户）
+    last_iteration_model: Option<String>,
+
     /// 模型超时恢复：是否已尝试切换备选模型
     ///
     /// 当模型长时间无正文输出触发超时后，AI 会尝试切换到另一个配置的模型
@@ -3038,6 +3041,7 @@ impl AgentLoop {
             last_inference_tool_calls: None,
             last_inference_usage: None,
             last_inference_model: None,
+            last_iteration_model: None,
             model_recovery_attempted: false,
             model_recovery_original_model: None,
             last_finish_reason: None,
@@ -3347,6 +3351,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             estimated_chars,
         );
         format!("🔄 {}", prompt.to_user_notice())
+    }
+
+    /// v1.0.325：任务执行过程中模型发生切换时，向用户发送明确通知——
+    /// 包含切换前模型、切换后模型与本地当前时间（如手动改选、故障回退生效后的新一轮）。
+    /// 仅在与「上一轮迭代所用模型」不同且非首轮时通知，避免每次推理都刷屏。
+    async fn notify_model_switch(&mut self, current_model: &str) {
+        if let Some(prev) = self.last_iteration_model.as_deref() {
+            if prev != current_model {
+                let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Warning(format!(
+                        "🕒 {} 模型已切换：{} → {}",
+                        now, prev, current_model
+                    )))
+                    .await;
+            }
+        }
+        self.last_iteration_model = Some(current_model.to_string());
     }
 
     /// 判断错误是否为认证/凭证类错误（API Key 无效、过期、余额不足等）。
@@ -9661,6 +9684,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 }
             }
 
+            // v1.0.325：任务执行中途模型发生变化时，明确告知用户 from→to + 当前时间
+            self.notify_model_switch(&model).await;
             self.last_inference_model = Some(model.clone());
             let mut request = ChatRequest::new(model, self.messages.clone());
 
@@ -9919,6 +9944,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // 构建推理请求
         let model = self.model_name().to_string();
+        // v1.0.325：任务执行中途模型发生变化时，明确告知用户 from→to + 当前时间
+        self.notify_model_switch(&model).await;
         self.last_inference_model = Some(model.clone());
         let mut request = ChatRequest::new(model, self.messages.clone());
 
@@ -17233,8 +17260,11 @@ let compacted_summary_text = match self
 
         info!("通过 task 工具启动子代理 [type={}]: {}", agent_type_str, description);
 
-        // 执行子代理
-        match manager.execute(config, prompt.to_string()).await {
+        // 执行子代理（v1.0.325：传入父会话路由器，保证鉴权/模型解析一致）
+        match manager
+            .execute_with_router(config, prompt.to_string(), self.router.clone())
+            .await
+        {
             Ok(result) => {
                 if result.success {
                     Ok(cncoder_tools::types::ToolExecutionResult::success(
@@ -17439,33 +17469,48 @@ let compacted_summary_text = match self
         );
 
         // 调用 execute_parallel 真正并行执行
-        match manager.execute_parallel(configs).await {
+        // v1.0.325：传入父会话路由器——此前子代理用启动期捕获的默认 provider，
+        // 丢失 cookie 等鉴权，导致全部 401 失败。
+        match manager
+            .execute_parallel_with_router(configs, self.router.clone())
+            .await
+        {
             Ok(results) => {
-                // 合并所有子代理的结果
+                let total = results.len();
+                let success_count = results.iter().filter(|r| r.success).count();
+                let fail_count = total - success_count;
+                // 合并所有子代理的结果（标题如实反映成败，避免全失败时仍显示"全部已完成"）
                 let mut output = format!(
-                    "【并行子代理执行结果】共 {} 个任务，全部已完成\n\n",
-                    results.len()
+                    "【并行子代理执行结果】共 {} 个任务：✅ {} 成功，❌ {} 失败\n\n",
+                    total, success_count, fail_count
                 );
-                let mut success_count = 0;
-                let mut fail_count = 0;
 
                 for (idx, result) in results.iter().enumerate() {
                     let status = if result.success { "✅ 成功" } else { "❌ 失败" };
-                    if result.success {
-                        success_count += 1;
-                    } else {
-                        fail_count += 1;
-                    }
                     output.push_str(&format!(
-                        "--- 任务 #{}: {} ---\n状态: {}\n耗时: {}ms\n\n",
+                        "--- 任务 #{}: {} ---\n状态: {}\n耗时: {}ms\n",
                         idx + 1,
                         result.name,
                         status,
                         result.duration_ms
                     ));
-                    // 输出截断到 2000 字符
-                    let text = if result.output.chars().count() > 2000 {
-                        let mut s: String = result.output.chars().take(2000).collect();
+                    // v1.0.325：失败必须给出具体原因（此前只有"失败"二字，
+                    // 模型与用户都无法判断是鉴权/超时/参数问题）
+                    if !result.success {
+                        let reason = result
+                            .error
+                            .as_deref()
+                            .unwrap_or("（无错误详情）")
+                            .chars()
+                            .take(800)
+                            .collect::<String>();
+                        output.push_str(&format!("失败原因: {}\n", reason.trim()));
+                    }
+                    output.push('\n');
+                    // 输出截断到 6000 字符（审查/排查类子任务结果较长，
+                    // 2000 会丢失大量有效发现；7 任务 × 6000 仍在父模型上下文承受范围内）
+                    let text = if result.output.chars().count() > 6000 {
+                        let mut s: String = result.output.chars().take(6000).collect();
                         s.push_str("\n...(已截断)");
                         s
                     } else {
