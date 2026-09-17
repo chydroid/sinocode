@@ -817,9 +817,14 @@ impl ToolRegistry {
                 "run_command",
                 "执行 shell 命令。当需要运行终端命令时使用。支持后台执行。\n\
                  ⚠️ 环境：具体操作系统与 Shell 类型以系统提示词中的「环境信息」段为准（安装/启动时已确定）。\n\
-                 Windows 用 PowerShell 语法（Get-ChildItem、Move-Item、Copy-Item、Remove-Item）；\n\
+                 Windows 使用 PowerShell 7（pwsh，已默认配置；极少数未安装时才回退旧版 5.1），\n\
+                 语法示例：Get-ChildItem、Move-Item、Copy-Item、Remove-Item；\n\
                  Linux/macOS 用 POSIX 语法（ls、mv、cp、rm）。禁止使用与本机环境不兼容的命令\n\
                  （如 Windows 下跑 bash 的 ls/mv，会报'不是内部或外部命令'）。\n\
+                 📜 多行/复杂脚本不要内联：执行多行 PHP/Node/Python 等代码时，\n\
+                 不要用 `php -r '多行'`、`node -e '多行'` 这类内联形式（引号/变量转义极易出错），\n\
+                 应先用 write_file 写入临时脚本文件（如 ./.cncoder_tmp_check.php），再执行 `php 文件路径`，\n\
+                 完成后删除临时文件；Python/JavaScript 代码片段可直接用 run_python/run_javascript（内部已走临时文件）。\n\
                  🎯 工具优先：移动文件/重命名→请用 move_file；复制→copy_file；删除→delete_file；创建/写入→write_file；\n\
                  修改现有文件→edit_file；批量改名→rename_symbol。这些专用工具比手写 shell 更可靠、输出更精简。\n\
                  仅在确需执行外部程序（git、dart、flutter、pytest 等）时才使用本工具。",

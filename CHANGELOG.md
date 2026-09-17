@@ -4,6 +4,21 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.326] - 2026-09-18
+
+### 修复
+- **run_command 工具反复失败的根因：Windows 上误用 PowerShell 5.1**（真实事故：2026-09-17 会话中 `php -r 'echo "...";'` 内联脚本连续 3 次报 PHP Parse error，错误与会话记录一字不差）
+  - 根因：工具 shell 硬编码系统自带 Windows PowerShell 5.1，其向原生命令传参时会错误剥离内嵌双引号，模型常用的 `php -r`/`node -e`/`python -c` 内联脚本模式必然失败；5.1 还按 ANSI/GBK 处理编码导致中文乱码
+  - 新增 `windows_shell_program()`：优先探测 PowerShell 7（PATH → ProgramFiles → 绿色安装目录 `D:\ProgramFiles\pwsh\7` 等），进程级缓存，找不到才回退 5.1；run_command、剪贴板读写、磁盘检测全部切换
+  - 新增端到端回归测试：经进程树以 pwsh 执行含内嵌双引号的 `php -r` 必须成功；已安装 pwsh 7 时禁止静默回退 5.1
+- **任务完成后会话消息全部丢失（严重）**：event_consume 协程每 2 秒的周期快照与 agent_run 的最终保存跨任务并发——周期快照先 clone「仅历史 user」的旧消息，最终保存写入完整消息后，旧快照才落盘覆盖，导致会话只剩 user 消息（实测 38 轮、72 次工具调用的任务完成后文件仅 4 条 user，1 分多钟后的另一次保存才恢复）
+  - 新增 `RunSaveGuard`（finished 标志 + 互斥锁）：本轮运行的周期快照与最终/失败保存串行化；运行结束后残留的 Running 快照直接放弃，最终保存必为最后写入
+  - **session-context 信封污染聊天记录**：host 注入模型的 `<session-context>` 运行态信封以 role=user 存在于消息历史，被落盘后重开会话显示成"用户说的话"并排到消息最前打乱顺序；现统一在落盘、会话恢复（resume）、get_session 三处过滤
+- **编辑后检查的误导性警告**：PHP 等无内置 linter/测试框架的项目，每次写文件都收到「⚠️ 检查被跳过（非通过）…请修复代码」，模型可能对不存在的问题做无谓修复。改为：全部跳过仅显示中性「自动检查未执行（非代码错误，无需修复）」；真实失败与跳过混合时仍保留红色警告；Unknown 文案改为指引项目自带检查（如 `php -l`、phpunit），不再诱导安装无关工具
+
+### 优化
+- run_command 工具描述与系统提示词明确「Windows 使用 PowerShell 7 (pwsh)」，并指引多行/复杂脚本（php/node 等）先 write_file 成临时文件再执行，Python/JS 片段直接用 run_python/run_javascript，从源头规避引号转义陷阱
+
 ## [CLI/GUI 1.0.325] - 2026-09-18
 
 ### 修复

@@ -969,9 +969,9 @@ task({ description: "重构用户认证模块", agent_type: "general",
 - edit_file 的 old_string 必须与文件内容完全一致
 - 独立只读操作并行调用，写操作串行执行
 - **禁止重复全文读取**：同一文件已 read_file 过就不再重复全文读取；需要查看局部内容时用 `read_file_lines` 按行范围增量读取，避免每轮都把整个大文件重新读一遍（浪费 token）
-- run_command 确认操作系统后使用兼容命令（Windows用PowerShell语法，Unix用sh语法）
+- run_command 确认操作系统后使用兼容命令（Windows 用 PowerShell 7/pwsh 语法，Unix 用 sh 语法）
 - 禁止高危模式（rm -rf /、curl|sh、eval等），沙箱会拦截
-- 批量操作优先写脚本文件执行
+- 批量操作优先写脚本文件执行；php/node 等多行代码不要内联 `-r`/`-e`，先 write_file 成临时脚本再执行
 
 ## 沟通
 

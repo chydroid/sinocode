@@ -959,7 +959,10 @@ fn disk_space(path: &PathBuf) -> Result<DiskInfo, String> {
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;
-                let mut cmd = std::process::Command::new("powershell");
+                // v1.0.326：优先 pwsh 7，避免 Windows PowerShell 5.1 的编码/引号问题
+                let mut cmd = std::process::Command::new(
+                    cncoder_tools::executor::windows_shell_program(),
+                );
                 cmd.args([
                     "-NoProfile",
                     "-Command",

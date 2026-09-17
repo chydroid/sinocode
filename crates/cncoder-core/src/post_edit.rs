@@ -183,11 +183,13 @@ pub async fn run_lint(working_dir: &Path, _edited_file: &str) -> PostEditResult 
         ProjectType::Go => ("go", vec!["vet".to_string(), "./...".to_string()]),
         ProjectType::Unknown => {
             info!("未知项目类型，跳过 lint 检查");
-            // Bug 修复：原返回 lint_passed()，与 run_tests/format_code 的 Unknown 分支
-            // 不一致，且与 Bug High 修复（linter 不可用应 lint_skipped）的初衷矛盾——
-            // 未知项目类型时并未真正运行 lint，误报 passed 会让 Agent 认为代码无问题。
+            // 未知项目类型时并未真正运行 lint，不能误报 passed；但这不是代码缺陷，
+            // 措辞必须中性（PHP/Java 等项目本就无内置 linter），避免模型把"跳过"
+            // 当成"出错"去做无谓修复或反复要求用户安装工具。
             return PostEditResult::lint_skipped(
-                "未知项目类型，无法识别 linter（支持 Rust/Python/JavaScript/Go）".to_string(),
+                "项目类型暂无内置 linter（内置支持 Rust/Python/JavaScript/Go），未执行自动 lint；\
+                 可按需手动运行项目自带语法检查（如 PHP：php -l 路径）"
+                    .to_string(),
             );
         }
     };
@@ -232,9 +234,11 @@ pub async fn run_tests(working_dir: &Path) -> PostEditResult {
         ProjectType::Go => ("go", vec!["test".to_string(), "./...".to_string()]),
         ProjectType::Unknown => {
             info!("未知项目类型，跳过测试");
-            // Bug C2 修复：未知项目类型不应误报为"测试通过"
+            // 未真正运行测试，不能误报通过；中性措辞，不构成"需要修复的问题"
             return PostEditResult::test_skipped(
-                "未知项目类型，无法识别测试框架（支持 Rust/Python/JavaScript/Go）".to_string()
+                "项目类型暂无内置测试框架（内置支持 Rust/Python/JavaScript/Go），未执行自动测试；\
+                 可按需手动运行项目自带测试（如 PHP：vendor/bin/phpunit 或自建测试脚本）"
+                    .to_string(),
             );
         }
     };
@@ -400,19 +404,39 @@ fn count_test_failures(output: &str, project_type: &ProjectType) -> usize {
 
 /// 生成反馈给 Agent 的消息
 ///
-/// 将 lint/test 结果格式化为系统消息，指导 Agent 进行修复
+/// 将 lint/test 结果格式化为消息指导 Agent：
+/// - 存在真实失败（!passed 且非 skipped）→ 警告并要求修复；
+/// - 全部只是跳过（如 PHP 等无内置检查的项目）→ 中性信息提示，明确"无需修复"，
+///   避免模型把自动检查缺失误判为代码缺陷、反复做无意义动作（v1.0.326 实测问题）。
 pub fn format_feedback(results: &[PostEditResult]) -> Option<String> {
-    // Bug C2 修复：把 skipped 项也加入反馈（用不同措辞），
-    // 避免测试命令缺失被误报为"测试通过"
-    let failures: Vec<&PostEditResult> = results.iter().filter(|r| !r.passed).collect();
-    if failures.is_empty() {
-        return None;
+    // 真实失败（命令确实运行且返回非零）
+    let hard_failures: Vec<&PostEditResult> =
+        results.iter().filter(|r| !r.passed && !r.skipped).collect();
+    // 仅跳过（未运行，非缺陷）
+    let skipped: Vec<&PostEditResult> = results.iter().filter(|r| r.skipped).collect();
+
+    if hard_failures.is_empty() {
+        if skipped.is_empty() {
+            return None;
+        }
+        // 全是跳过：中性告知，不写"发现问题/请修复"
+        let mut feedback = String::from("ℹ️ 编辑后自动检查未执行（非代码错误，无需修复）：\n\n");
+        for result in &skipped {
+            let noun = if result.check_type == "test" { "测试" } else { "检查" };
+            feedback.push_str(&format!(
+                "【{}】{}已跳过：{}\n\n",
+                result.check_type,
+                noun,
+                result.output.trim()
+            ));
+        }
+        return Some(feedback);
     }
 
     let mut feedback = String::new();
     feedback.push_str("⚠️ 编辑后检查发现问题，请修复：\n\n");
 
-    for result in failures {
+    for result in hard_failures {
         // 截断过长的输出，只保留前 2000 字节的安全字符边界
         let output_display = if result.output.len() > 2000 {
             // 使用 char_indices 找到不超过 2000 字节的最大字符边界
@@ -428,22 +452,23 @@ pub fn format_feedback(results: &[PostEditResult]) -> Option<String> {
             result.output.trim().to_string()
         };
 
-        if result.skipped {
-            // Bug C2 修复：明确告知 Agent 检查被跳过的原因
-            // 用 check_type 区分 lint/test，避免对 lint 结果误称"测试被跳过"
-            let noun = if result.check_type == "test" { "测试" } else { "检查" };
-            feedback.push_str(&format!(
-                "【{}】{}被跳过（非通过）\n```\n{}\n```\n请提示用户安装对应工具或确认项目类型。\n\n",
-                result.check_type, noun, output_display
-            ));
-        } else {
-            feedback.push_str(&format!(
-                "【{}】{} 个错误\n```\n{}\n```\n\n",
-                result.check_type,
-                result.error_count,
-                output_display
-            ));
-        }
+        feedback.push_str(&format!(
+            "【{}】{} 个错误\n```\n{}\n```\n\n",
+            result.check_type,
+            result.error_count,
+            output_display
+        ));
+    }
+
+    // 夹杂的跳过项中性附注（不作为必须修复的问题）
+    for result in &skipped {
+        let noun = if result.check_type == "test" { "测试" } else { "检查" };
+        feedback.push_str(&format!(
+            "【{}】{}已跳过（非错误）：{}\n\n",
+            result.check_type,
+            noun,
+            result.output.trim()
+        ));
     }
 
     feedback.push_str("请根据上述错误信息修复代码。");
@@ -524,5 +549,32 @@ mod tests {
     fn test_format_feedback_passed_still_silent() {
         let results = vec![PostEditResult::lint_passed(), PostEditResult::test_passed()];
         assert!(format_feedback(&results).is_none());
+    }
+
+    /// v1.0.326：全是 skipped（如 PHP 项目无内置检查）时必须是中性提示，
+    /// 不得出现"发现问题/请修复"，否则模型会把检查缺失误判为代码缺陷
+    #[test]
+    fn test_format_feedback_all_skipped_is_neutral() {
+        let results = vec![
+            PostEditResult::lint_skipped("项目类型暂无内置 linter".to_string()),
+            PostEditResult::test_skipped("项目类型暂无内置测试框架".to_string()),
+        ];
+        let msg = format_feedback(&results).unwrap();
+        assert!(msg.contains("无需修复"), "全 skip 应明确无需修复，实际: {}", msg);
+        assert!(!msg.contains("请修复"), "全 skip 不得要求修复，实际: {}", msg);
+        assert!(!msg.contains("发现问题"), "全 skip 不得称发现问题，实际: {}", msg);
+    }
+
+    /// v1.0.326：真实失败与跳过混合时仍必须要求修复（不能因去噪放松硬失败）
+    #[test]
+    fn test_format_feedback_hard_failure_with_skip_still_warns() {
+        let results = vec![
+            PostEditResult::test_failed("FAILED x".to_string(), 1),
+            PostEditResult::lint_skipped("无 linter".to_string()),
+        ];
+        let msg = format_feedback(&results).unwrap();
+        assert!(msg.contains("请根据上述错误信息修复代码"));
+        assert!(msg.contains("1 个错误"));
+        assert!(msg.contains("非错误"), "skip 项应中性附注，实际: {}", msg);
     }
 }

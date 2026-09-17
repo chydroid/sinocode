@@ -9148,13 +9148,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 的真实环境，权威地告诉 LLM 该用哪种语法，杜绝"用本环境不兼容的命令"导致的
         // （如 Windows 下跑 bash 的 ls/mv 报『不是内部或外部命令』）反复失败重试。
         let shell_display = match os_name {
-            "windows" => "PowerShell（Windows）",
+            "windows" => "PowerShell 7 / pwsh（Windows）",
             "linux" => "bash（POSIX）",
             "macos" => "zsh/bash（POSIX）",
             other => other,
         };
         let shell_commands_hint = match os_name {
-            "windows" => "PowerShell 语法：Get-ChildItem / Move-Item / Copy-Item / Remove-Item / Set-Content",
+            "windows" => "PowerShell 语法：Get-ChildItem / Move-Item / Copy-Item / Remove-Item / Set-Content；多行脚本请写临时文件执行，不要内联 php -r/node -e",
             _ => "POSIX 语法：ls / mv / cp / rm / grep / find",
         };
         let shell_forbidden_hint = match os_name {

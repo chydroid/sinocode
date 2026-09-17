@@ -8173,12 +8173,12 @@ fn split_command_chain(command: &str) -> Vec<String> {
 /// （v1.0.225/227）一直告知模型"Windows + PowerShell"，导致模型照指南发出
 /// `Get-ChildItem / Remove-Item` 等 PowerShell 命令时被 cmd.exe 拒绝，报
 /// "'X' 不是内部或外部命令"，形成反复失败（见 2026-09-06 安装 i-have-adhd 会话）。
-/// 此处改用 Windows 自带 `powershell.exe`（保证通用性），令引擎与文档一致；
+/// v1.0.326 起优先使用 PowerShell 7（pwsh），回退系统自带 Windows PowerShell 5.1。
 /// POSIX 沿用 `sh -c`。
 fn run_command_shell() -> (String, Vec<String>) {
     if cfg!(target_os = "windows") {
         (
-            "powershell".to_string(),
+            windows_shell_program(),
             vec![
                 "-NoLogo".to_string(),
                 "-NoProfile".to_string(),
@@ -8191,6 +8191,69 @@ fn run_command_shell() -> (String, Vec<String>) {
     } else {
         ("sh".to_string(), vec!["-c".to_string()])
     }
+}
+
+/// 探测 Windows 上可用的最佳 PowerShell 可执行程序（v1.0.326）。
+///
+/// **必须优先 pwsh 7+，不能直接用系统自带的 powershell（5.1）**，真实事故
+/// （2026-09-17 csip-php 会话，连续 3 次失败）：Windows PowerShell 5.1 把
+/// 含内嵌双引号的参数传给原生命令时会错误剥离引号，模型最常用的
+/// `php -r 'echo "x";'`、`node -e '...'`、`python -c '...'` 内联脚本模式
+/// 在 5.1 下必然报 PHP Parse error / node 语法错误；pwsh 7 的
+/// `$PSNativeCommandArgumentPassing` 正确处理引号，同样命令一次成功。
+/// 此外 5.1 按 ANSI/GBK 处理脚本编码，中文输出易乱码。
+///
+/// 探测顺序：PATH 中的 pwsh.exe → 常见安装路径（含绿色目录）→ 回退 powershell。
+/// 结果进程级缓存，只探测一次。
+#[cfg(windows)]
+pub fn windows_shell_program() -> String {
+    use std::sync::OnceLock;
+    static DETECTED: OnceLock<String> = OnceLock::new();
+    DETECTED
+        .get_or_init(|| {
+            // 1. PATH 中的 pwsh.exe（官方 MSI 安装与绿色安装加入 PATH 后均可命中）
+            if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    let candidate = dir.join("pwsh.exe");
+                    if candidate.is_file() {
+                        debug!("检测到 PATH 中的 PowerShell 7: {}", candidate.display());
+                        return candidate.to_string_lossy().into_owned();
+                    }
+                }
+            }
+            // 2. 常见安装路径（PATH 缺失时兜底，如 GUI 服务会话继承的 PATH 不全）
+            let mut fixed: Vec<PathBuf> = Vec::new();
+            for env_key in ["ProgramFiles", "ProgramW6432"] {
+                if let Some(pf) = std::env::var_os(env_key) {
+                    fixed.push(PathBuf::from(pf).join("PowerShell").join("7").join("pwsh.exe"));
+                }
+            }
+            // 用户机器的绿色安装约定路径
+            for drive in ['C', 'D', 'E'] {
+                fixed.push(PathBuf::from(format!(
+                    "{drive}:\\ProgramFiles\\pwsh\\7\\pwsh.exe"
+                )));
+                fixed.push(PathBuf::from(format!(
+                    "{drive}:\\Program Files\\PowerShell\\7\\pwsh.exe"
+                )));
+            }
+            for candidate in fixed {
+                if candidate.is_file() {
+                    debug!("检测到固定路径的 PowerShell 7: {}", candidate.display());
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+            // 3. 回退系统自带 PowerShell 5.1
+            warn!("未检测到 PowerShell 7 (pwsh)，回退 Windows PowerShell 5.1；含引号的原生命令内联脚本可能失败，建议安装 PowerShell 7");
+            "powershell".to_string()
+        })
+        .clone()
+}
+
+/// 非 Windows 平台的占位（保持跨平台编译签名一致）。
+#[cfg(not(windows))]
+pub fn windows_shell_program() -> String {
+    "sh".to_string()
 }
 
 /// 判断命令是否被"放行"（白名单门）。
@@ -15822,7 +15885,7 @@ async fn execute_clipboard_read(
         // 代码页输出导致乱码；外加 15s 超时防 PowerShell 异常挂起。
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            command_no_window("powershell").args([
+            command_no_window(windows_shell_program()).args([
                 "-NoProfile",
                 "-command",
                 "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
@@ -15888,7 +15951,7 @@ async fn execute_clipboard_write(
         // 2. 显式声明 UTF-8 输入编码，中文不再依赖系统 OEM 代码页
         let ps_script =
             "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; $input | Set-Clipboard";
-        let mut child = command_no_window("powershell")
+        let mut child = command_no_window(windows_shell_program())
             .args(["-NoProfile", "-command", ps_script])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -17540,6 +17603,95 @@ mod tests {
             "CREATE_NO_WINDOW + 管道 stdio 下 cmd /C echo 应正常输出，实际: {:?} (elapsed {:?})",
             out,
             t.elapsed()
+        );
+    }
+
+    /// v1.0.326：Windows 上只要系统装了 PowerShell 7（PATH 或固定路径），
+    /// shell 探测就必须选 pwsh，禁止静默回退 5.1。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_windows_shell_prefers_pwsh7_when_installed() {
+        let shell = windows_shell_program();
+        assert!(!shell.is_empty());
+        // 探测系统是否真的装有 pwsh（PATH 或任一固定候选路径）
+        let mut pwsh_exists = false;
+        if let Some(path_var) = std::env::var_os("PATH") {
+            pwsh_exists |= std::env::split_paths(&path_var)
+                .any(|d| d.join("pwsh.exe").is_file());
+        }
+        for env_key in ["ProgramFiles", "ProgramW6432"] {
+            if let Some(pf) = std::env::var_os(env_key) {
+                let p = PathBuf::from(pf).join("PowerShell").join("7").join("pwsh.exe");
+                if p.is_file() {
+                    pwsh_exists = true;
+                }
+            }
+        }
+        for drive in ['C', 'D', 'E'] {
+            let p1 = PathBuf::from(format!("{drive}:\\ProgramFiles\\pwsh\\7\\pwsh.exe"));
+            let p2 = PathBuf::from(format!("{drive}:\\Program Files\\PowerShell\\7\\pwsh.exe"));
+            if p1.is_file() || p2.is_file() {
+                pwsh_exists = true;
+            }
+        }
+        if pwsh_exists {
+            assert!(
+                Path::new(&shell).file_name().is_some_and(|n| n == "pwsh.exe") || shell == "pwsh",
+                "已安装 PowerShell 7 时必须选用 pwsh，实际: {}",
+                shell
+            );
+        }
+    }
+
+    /// v1.0.326 事故回归（2026-09-17 csip-php 会话）：
+    /// 模型通过 run_command 执行 `php -r 'echo "带双引号的内联代码";'` 时，
+    /// Windows PowerShell 5.1 会错误剥离内嵌双引号导致 PHP Parse error，连续失败。
+    /// 换 pwsh 7 后必须成功。php 不在 PATH 的机器自动跳过（不断言失败）。
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn test_run_command_native_inline_php_quotes() {
+        // php 不存在则跳过
+        if std::process::Command::new("php")
+            .arg("-v")
+            .output()
+            .is_err()
+        {
+            eprintln!("跳过：未安装 php");
+            return;
+        }
+        // 未装 pwsh 7 时本断言无意义（5.1 已知失败），跳过
+        let shell_name = windows_shell_program();
+        if !Path::new(&shell_name)
+            .file_name()
+            .is_some_and(|n| n == "pwsh.exe")
+            && shell_name != "pwsh"
+        {
+            eprintln!("跳过：未检测到 PowerShell 7");
+            return;
+        }
+
+        let (shell, mut args) = run_command_shell();
+        // 与会话中失败命令同形态：单引号包裹、内嵌双引号的 PHP 一行代码
+        args.push(r#"php -r 'echo "pwsh-inline-ok" . PHP_EOL;'"#.to_string());
+        let output = crate::process_tree::run_command_with_process_tree(
+            &shell,
+            &args,
+            std::path::Path::new("."),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("命令应能启动");
+        let stdout = crate::decode_output(&output.stdout);
+        assert!(
+            output.status.success(),
+            "php -r 内联脚本应在 pwsh 7 下成功，stdout={:?} stderr={:?}",
+            stdout,
+            crate::decode_output(&output.stderr)
+        );
+        assert!(
+            stdout.contains("pwsh-inline-ok"),
+            "应输出脚本内容，实际: {:?}",
+            stdout
         );
     }
 

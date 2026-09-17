@@ -1642,6 +1642,23 @@ fn clean_persist_events(events: Vec<AgentStreamEvent>) -> Vec<AgentStreamEvent> 
         .collect()
 }
 
+/// 过滤掉不应作为聊天历史展示/持久化的消息（v1.0.326）。
+///
+/// - session-context 信封：host 注入模型的临时运行态上下文（role=user 仅用于
+///   前缀缓存对齐），不是用户发言；旧版本曾把它落盘，重开会话会显示成一条
+///   "用户消息"并打乱顺序，加载历史时必须剔除。
+fn clean_chat_messages(messages: Vec<ModelChatMessage>) -> Vec<ModelChatMessage> {
+    messages
+        .into_iter()
+        .filter(|m| match &m.content {
+            cncoder_models::types::MessageContent::Text(s) => {
+                !cncoder_core::session_context::is_content(s)
+            }
+            _ => true,
+        })
+        .collect()
+}
+
 /// 后台压缩超大历史会话文件
 ///
 /// 历史版本曾将海量 `StateChanged` 事件无上限持久化，导致某些会话 JSON 膨胀到数百 MB，
@@ -1662,6 +1679,29 @@ async fn compact_large_session_files(store: Arc<SessionStore>, _sessions_dir: &s
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 单次 Agent 运行的持久化防覆盖守卫（v1.0.326）。
+///
+/// 真实事故（2026-09-17 22:14 会话）：event_consume task 每 2 秒的周期快照与
+/// agent_run task 的「最终保存」并发——周期快照先 clone 了「仅 4 条历史 user」的
+/// 旧消息，最终保存写入完整 116 条后，周期快照才执行完 save_data，用旧数据覆盖了
+/// 新文件，导致任务完成后会话里只剩 user 消息（1 分多钟后的另一次保存才恢复）。
+///
+/// 防护：本轮运行的所有保存点共用一把锁串行化，且周期快照在锁内确认运行未结束；
+/// 运行一旦结束（finished=true），残留的 Running 快照直接放弃，最终保存必为最后写入。
+#[derive(Default)]
+struct RunSaveGuard {
+    finished: std::sync::atomic::AtomicBool,
+    lock: tokio::sync::Mutex<()>,
+}
+
+impl RunSaveGuard {
+    /// 标记本轮运行已结束（最终/失败保存前置位）
+    fn mark_finished(&self) {
+        self.finished
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 async fn persist_session_snapshot(
     session_store: Arc<SessionStore>,
     session_id: &str,
@@ -1672,10 +1712,32 @@ async fn persist_session_snapshot(
     context_snapshot: Option<Arc<RwLock<Option<cncoder_core::context::ContextSnapshot>>>>,
     iteration_count: usize,
     tool_call_decisions: std::collections::HashMap<String, String>,
+    save_guard: Option<&RunSaveGuard>,
 ) {
+    // 与本轮运行的其它保存点互斥；无守卫的外部保存点（中断/切会话）不参与互斥
+    let _guard_lock = if let Some(g) = save_guard {
+        Some(g.lock.lock().await)
+    } else {
+        None
+    };
+    // 运行已结束后的残留 Running 快照必须放弃，避免覆盖最终保存
+    if save_guard.is_some_and(|g| {
+        status == cncoder_core::session::SessionStatus::Running
+            && g.finished.load(std::sync::atomic::Ordering::Acquire)
+    }) {
+        tracing::debug!(
+            "会话 {} 的运行已结束，放弃过期的周期快照保存（status=Running）",
+            session_id
+        );
+        return;
+    }
     let now = chrono::Utc::now();
+    // 锁内读取消息/事件快照，确保「检查 finished → clone → 写盘」之间不被最终保存插入
     let messages_snapshot = current_messages.read().await.clone();
     let events_snapshot = events.read().await.clone();
+
+    // v1.0.326：剔除 host 临时注入、不属于聊天历史的消息（session-context 信封等）
+    let messages_snapshot: Vec<ModelChatMessage> = clean_chat_messages(messages_snapshot);
     // R11-F12: load 失败时记录日志而非静默吞没
     let existing = match session_store.load(session_id).await {
         Ok(d) => Some(d),
@@ -2419,6 +2481,10 @@ async fn send_message(
         // done 信号：agent_run 完成后通知 event_consume 进入排空模式
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
+        // v1.0.326：本轮运行的保存防覆盖守卫（周期快照 vs 最终/失败保存互斥）
+        let save_guard = Arc::new(RunSaveGuard::default());
+        let tick_save_guard = save_guard.clone();
+
         // Task 1: 运行 Agent（使用经 slash 命令展开、模式/记忆增强后的 effective_message）
         // 使用 catch_unwind 捕获 panic，防止 Agent 静默崩溃导致前端无响应
         // 添加超时检测：如果 Agent 运行超过 agent_timeout_secs 秒仍未完成，
@@ -2523,6 +2589,7 @@ async fn send_message(
                                 Some(save_context_snapshot.clone()),
                                 iter,
                                 decisions,
+                                Some(&tick_save_guard),
                             ).await;
                         }
                         // 正常接收事件
@@ -2642,7 +2709,6 @@ async fn send_message(
         });
 
         // 处理 Agent 运行结果
-        let now = chrono::Utc::now();
         match result {
             Ok((output, agent_messages)) => {
                 // 竞态窗口残留 steer 接管：Agent 运行期间用户发送的补充消息
@@ -2672,6 +2738,10 @@ async fn send_message(
                     }
                 }
 
+                // v1.0.326：先标记运行结束，再替换消息并最终保存——残留的周期快照
+                // 持锁后会看到 finished=true 而放弃，杜绝旧消息覆盖最终结果。
+                save_guard.mark_finished();
+
                 // 用 Agent 返回的完整消息历史替换 current_messages
                 // 这解决了"上下文没有记忆"问题：agent_messages 包含完整的对话历史
                 // （之前的历史 + 本次用户消息 + 工具调用 + 工具结果 + 最终回复）
@@ -2691,45 +2761,23 @@ async fn send_message(
                     }
                 }
 
-                // 保存会话到持久化存储
-                // 加载已有会话数据以保留 title/created_at/config 等字段
-                let messages_snapshot = current_messages.read().await.clone();
-                let events_snapshot = collected_events.read().await.clone();
-                // R11-F12: load 失败时记录日志而非静默吞没
-                let existing = match session_store.load(&session_id_clone).await {
-                    Ok(d) => Some(d),
-                    Err(e) => {
-                        tracing::warn!("加载会话数据失败（将使用空元数据）: {}", e);
-                        None
-                    }
-                };
-                // 读取 context_snapshot 从 AppState
-                let ctx_snapshot = {
-                    let ctx_guard = context_snapshot_arc.read().await;
-                    ctx_guard.clone()
-                };
-                let session_data = cncoder_core::session_store::SessionData {
-                    id: session_id_clone,
-                    title: existing.as_ref().and_then(|d| d.title.clone()),
-                    created_at: existing.as_ref().map(|d| d.created_at).unwrap_or(now),
-                    updated_at: now,
-                    status: cncoder_core::session::SessionStatus::Completed,
-                    config: existing.as_ref().map(|d| d.config.clone()).unwrap_or_default(),
-                    messages: messages_snapshot,
-                    snapshots: existing.as_ref().map(|d| d.snapshots.clone()).unwrap_or_default(),
-                    snapshot_index: existing.as_ref().map(|d| d.snapshot_index).unwrap_or(0),
-                    events: if events_snapshot.is_empty() { None } else { Some(clean_persist_events(events_snapshot)) },
-                    parent_session_id: existing.as_ref().and_then(|d| d.parent_session_id.clone()),
-                    agent_loop_state: None,
-                    model: existing.as_ref().and_then(|d| d.model.clone()),
-                    interrupt_reason: existing.as_ref().and_then(|d| d.interrupt_reason.clone()),
-                    context_snapshot: ctx_snapshot,
-                    iteration_count: *spawn_iteration_count.read().await,
-                    tool_call_decisions: spawn_tool_call_decisions.read().await.clone(),
-                };
-                if let Err(e) = session_store.save_data(&session_data).await {
-                    tracing::warn!("保存会话失败: {}", e);
-                }
+                // 最终保存（Completed）：与周期快照共用守卫锁，内部会再次过滤
+                // system 消息与 session-context 信封
+                let iter = *spawn_iteration_count.read().await;
+                let decisions = spawn_tool_call_decisions.read().await.clone();
+                persist_session_snapshot(
+                    session_store.clone(),
+                    &session_id_clone,
+                    current_messages.clone(),
+                    collected_events.clone(),
+                    cncoder_core::session::SessionStatus::Completed,
+                    None,
+                    Some(context_snapshot_arc.clone()),
+                    iter,
+                    decisions,
+                    Some(&save_guard),
+                )
+                .await;
             }
             Err(e) => {
                 tracing::error!("Agent 运行失败: {}", e);
@@ -2740,44 +2788,23 @@ async fn send_message(
                 };
                 let _ = app_handle_clone.emit("agent-event", &event_data);
 
-                // 失败时同样保存已收集的事件
-                let messages_snapshot = current_messages.read().await.clone();
-                let events_snapshot = collected_events.read().await.clone();
-                // R11-F12: load 失败时记录日志而非静默吞没
-                let existing = match session_store.load(&session_id_clone).await {
-                    Ok(d) => Some(d),
-                    Err(e) => {
-                        tracing::warn!("加载会话数据失败（将使用空元数据）: {}", e);
-                        None
-                    }
-                };
-                // 读取 context_snapshot（使用已克隆的 Arc，避免借用逃逸）
-                let ctx_snapshot = {
-                    let ctx_guard = context_snapshot_arc.read().await;
-                    ctx_guard.clone()
-                };
-                let session_data = cncoder_core::session_store::SessionData {
-                    id: session_id_clone.clone(),
-                    title: existing.as_ref().and_then(|d| d.title.clone()),
-                    created_at: existing.as_ref().map(|d| d.created_at).unwrap_or(now),
-                    updated_at: now,
-                    status: cncoder_core::session::SessionStatus::Error,
-                    config: existing.as_ref().map(|d| d.config.clone()).unwrap_or_default(),
-                    messages: messages_snapshot,
-                    snapshots: existing.as_ref().map(|d| d.snapshots.clone()).unwrap_or_default(),
-                    snapshot_index: existing.as_ref().map(|d| d.snapshot_index).unwrap_or(0),
-                    events: if events_snapshot.is_empty() { None } else { Some(clean_persist_events(events_snapshot)) },
-                    parent_session_id: existing.as_ref().and_then(|d| d.parent_session_id.clone()),
-                    agent_loop_state: None,
-                    model: existing.as_ref().and_then(|d| d.model.clone()),
-                    interrupt_reason: existing.as_ref().and_then(|d| d.interrupt_reason.clone()),
-                    context_snapshot: ctx_snapshot,
-                    iteration_count: *spawn_iteration_count.read().await,
-                    tool_call_decisions: spawn_tool_call_decisions.read().await.clone(),
-                };
-                if let Err(save_err) = session_store.save_data(&session_data).await {
-                    tracing::warn!("保存失败会话失败: {}", save_err);
-                }
+                // v1.0.326：失败路径同样先置位 finished，防止周期快照覆盖错误态保存
+                save_guard.mark_finished();
+                let iter = *spawn_iteration_count.read().await;
+                let decisions = spawn_tool_call_decisions.read().await.clone();
+                persist_session_snapshot(
+                    session_store.clone(),
+                    &session_id_clone,
+                    current_messages.clone(),
+                    collected_events.clone(),
+                    cncoder_core::session::SessionStatus::Error,
+                    None,
+                    Some(context_snapshot_arc.clone()),
+                    iter,
+                    decisions,
+                    Some(&save_guard),
+                )
+                .await;
             }
         }
 
@@ -2991,6 +3018,7 @@ async fn stop_inference(
                 Some(state.context_snapshot.clone()),
                 iter,
                 decisions,
+                None,
             )
             .await;
         }
@@ -6771,6 +6799,13 @@ fn map_session_messages(data: &SessionData) -> Vec<serde_json::Value> {
         .timestamp();
     data.messages
         .iter()
+        // v1.0.326：剔除旧版本落盘的 session-context 信封（role=user 的 host 临时消息）
+        .filter(|msg| match &msg.content {
+            cncoder_models::types::MessageContent::Text(s) => {
+                !cncoder_core::session_context::is_content(s)
+            }
+            _ => true,
+        })
         .enumerate()
         .map(|(idx, msg)| {
             // 优先使用消息自身的 timestamp_secs；旧会话无该字段时兜底
@@ -7054,12 +7089,12 @@ async fn resume_session(
         .await
         .map_err(|e| format!("加载会话失败: {}", e))?;
 
-    // 恢复消息历史
+    // 恢复消息历史（v1.0.326：剔除旧版本落盘的 session-context 信封等非聊天消息）
     let msg_count = {
         let mut messages = state.current_messages.write().await;
         messages.clear();
-        for msg in &data.messages {
-            messages.push(msg.clone());
+        for msg in clean_chat_messages(data.messages.clone()) {
+            messages.push(msg);
         }
         messages.len()
     };
@@ -7745,6 +7780,7 @@ async fn compress_context(
         Some(state.context_snapshot.clone()),
         *state.current_iteration_count.read().await,
         state.current_tool_call_decisions.read().await.clone(),
+        None,
     )
     .await;
 
