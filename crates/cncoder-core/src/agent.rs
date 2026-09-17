@@ -7686,6 +7686,12 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 重置 Text Loop / N-gram 恢复计数器（新对话轮次开始）
         self.state.text_loop_recovery_count = 0;
         self.state.text_ngram_recovery_count = 0;
+        // v1.0.322：重置上个任务的 todo 清单状态。否则旧任务的 task_step_statuses 会跨
+        // 用户轮次残留，导致新任务（未使用 todo_write）仍被注入旧进度提示、Goal Gate 误报
+        // 有待完成项。step_build_prompt 会同步清除历史注入的进度消息。
+        self.state.task_steps.clear();
+        self.state.task_step_statuses.clear();
+        self.state.task_current = 0;
 
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(user_message.clone());
@@ -8907,7 +8913,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // ── v1.0.316 B2：每轮注入 todo 清单状态 ──
         // 让模型每轮都能看到自己的进度：[x] N 已完成 / [~] M 进行中 / [ ] P 待完成
-        // 放在 developer 消息里，避免被上下文压缩丢（developer 级别有保护）
+        // v1.0.322：
+        //   ① 角色从 developer 改为 system——developer 角色会原样发给 OpenAI 兼容 API，
+        //      DeepSeek/MiMo 等国内提供商只接受 system/user/assistant/tool，可能直接 400；
+        //   ② total==0（本任务未使用 todo_write，含旧版本遗留）时移除残留进度消息，
+        //      避免上个任务的进度污染新任务。
         {
             let (pending, in_progress, completed, total) = self.extract_todo_write_status();
             if total > 0 {
@@ -8916,12 +8926,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                      工作时记得更新 todo_write 状态，结束前确认所有待完成项都已处理。",
                     completed, in_progress, pending, total
                 );
-                // 检查是否已有 todo 状态 developer 消息，有则更新，无则追加
+                // 检查是否已有 todo 状态消息（兼容历史 developer 角色注入），有则更新，无则追加
                 let mut found_existing = false;
                 for msg in self.messages.iter_mut() {
-                    if msg.role == "developer" {
+                    if msg.role == "system" || msg.role == "developer" {
                         let text = msg.content.as_text();
                         if text.starts_with("【当前任务进度】") {
+                            msg.role = "system".to_string();
                             msg.content = MessageContent::text(todo_hint.clone());
                             found_existing = true;
                             break;
@@ -8930,7 +8941,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 }
                 if !found_existing {
                     self.messages.push(ChatMessage {
-                        role: "developer".to_string(),
+                        role: "system".to_string(),
                         content: MessageContent::text(todo_hint),
                         tool_calls: None,
                         tool_call_id: None,
@@ -8940,6 +8951,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     });
                 }
                 debug!("注入 todo 进度提示: {}/{}/{}", completed, in_progress, pending);
+            } else {
+                // 本任务没有 todo：清除历史注入的进度消息（旧任务残留/会话恢复带入）
+                let before_len = self.messages.len();
+                self.messages.retain(|m| {
+                    !(m.role == "system" || m.role == "developer")
+                        || !m.content.as_text().starts_with("【当前任务进度】")
+                });
+                if self.messages.len() != before_len {
+                    debug!("无活动 todo，移除残留的任务进度提示消息");
+                }
             }
         }
 
@@ -8995,11 +9016,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let pipeline_result = self.context.compact_pipeline(&mut self.messages);
         // v1.0.318：从全清改成智能保留——只清 tool_call_id 已从 messages 完全消失的条目。
         // 旧代码直接 clear_results() 会导致截断消息里的 read_tool_result 引用悬空（消息还在但存储没了）
-        let live_ids: std::collections::HashSet<&str> = self
+        // live id 来源有两类：① tool 结果消息的 tool_call_id；② assistant 工具调用消息
+        // tool_calls 内的 id。压缩若只保留其一，另一引用仍指向存储结果，不能误清。
+        let mut live_ids: std::collections::HashSet<&str> = self
             .messages
             .iter()
             .filter_map(|m| m.tool_call_id.as_deref())
             .collect();
+        for m in &self.messages {
+            if let Some(tcs) = m.tool_calls.as_ref() {
+                for tc in tcs {
+                    live_ids.insert(tc.id.as_str());
+                }
+            }
+        }
         cncoder_tools::tool_result_store::retain_only(&live_ids);
         // 指纹表也同理保留仍在 messages 里的
         self.turn_result_fingerprints.retain(|_, tc_id| live_ids.contains(tc_id.as_str()));
@@ -12316,40 +12346,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 返回 (pending_count, in_progress_count, completed_count, total_count)
     /// 如果没有找到 todo_write 工具调用，返回 (0, 0, 0, 0)
     fn extract_todo_write_status(&self) -> (usize, usize, usize, usize) {
+        // v1.0.322：权威来源改为 state.task_step_statuses——它只在模型真正调用
+        // todo_write 工具时由 sync_task_steps_from_todo_write 同步。
+        // 旧实现扫描任意 tool 结果文本里的 [x]/[ ]/[~] 标记，read_file 读到含 Markdown
+        // 勾选框的文件、run_command 输出含复选框时都会被误判为 todo，进而：
+        //   ① 每轮注入错误的「当前任务进度」提示；
+        //   ② Goal Gate 检查 1 误报「仍有待完成项」，拦截正常总结。
         let mut pending: usize = 0;
         let mut in_progress: usize = 0;
         let mut completed: usize = 0;
-        let mut found_todo: bool = false;
-
-        // 从后往前扫 tool 消息，找到最近一次 todo_write 的输出
-        for msg in self.messages.iter().rev() {
-            if msg.role != "tool" {
-                continue;
-            }
-            // 找到 tool 消息后，往上找对应的 assistant 消息确认是 todo_write
-            // 简化做法：直接从 tool 消息的 content 里解析 [x] / [ ] / [~] 标记
-            let content_text = msg.content.as_text();
-            if content_text.contains("[x]") || content_text.contains("[ ]") || content_text.contains("[~]") {
-                // 这很可能是 todo_write 的输出
-                found_todo = true;
-                for line in content_text.lines() {
-                    let line_lower = line.trim().to_lowercase();
-                    if line_lower.starts_with("[x]") {
-                        completed += 1;
-                    } else if line_lower.starts_with("[ ]") {
-                        pending += 1;
-                    } else if line_lower.starts_with("[~]") {
-                        in_progress += 1;
-                    }
-                }
-                if found_todo {
-                    break; // 只取最近一次
-                }
+        for status in &self.state.task_step_statuses {
+            match status.as_str() {
+                "completed" => completed += 1,
+                "in_progress" => in_progress += 1,
+                _ => pending += 1,
             }
         }
 
         let total = pending + in_progress + completed;
-        if found_todo && total > 0 {
+        if total > 0 {
             (pending, in_progress, completed, total)
         } else {
             (0, 0, 0, 0)
@@ -12361,8 +12376,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 返回 (all_ids, count)
     fn extract_user_task_ids(&self) -> (Vec<String>, usize) {
         let mut ids: Vec<String> = Vec::new();
-        // 只看 user 消息
-        for msg in &self.messages {
+        // v1.0.322：只统计「当前任务段」内的编号——从最后一个「其后还出现过 user 消息」
+        // 的总结/中断边界之后开始。旧实现扫描全部历史 user 消息，长会话中上一个任务的
+        // 编号（如 22 项旧清单）会永久累积，导致后续无关小任务的总结被 Goal Gate 以
+        // 「覆盖率不足」反复拦截。要求边界之后仍有 user 消息，是为了不把本轮执行途中
+        // 模型自己输出的阶段性 <summary-start> 误当成边界（那样会漏掉本任务的原始清单）。
+        let mut boundary: usize = 0;
+        for (idx, m) in self.messages.iter().enumerate() {
+            if m.role == "assistant" {
+                let text = m.content.as_text();
+                if text.contains("<summary-start>") || text.contains("<interrupt-start>") {
+                    let followed_by_user = self
+                        .messages
+                        .iter()
+                        .skip(idx + 1)
+                        .any(|mm| mm.role == "user");
+                    if followed_by_user {
+                        boundary = idx + 1;
+                    }
+                }
+            }
+        }
+        // 只看边界之后的 user 消息
+        for msg in self.messages.iter().skip(boundary) {
             if msg.role != "user" {
                 continue;
             }
@@ -15221,11 +15257,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 执行 4 层压缩管线的前 3 层（规则压缩，无 LLM）
         let result = self.context.compact_pipeline(&mut self.messages);
         // v1.0.318：智能保留——只清 tool_call_id 已从 messages 消失的，防止截断消息引用悬空
-        let live_ids: std::collections::HashSet<&str> = self
+        // live id 来源有两类：① tool 结果消息的 tool_call_id；② assistant 工具调用消息
+        // tool_calls 内的 id。压缩若只保留其一，另一引用仍指向存储结果，不能误清。
+        let mut live_ids: std::collections::HashSet<&str> = self
             .messages
             .iter()
             .filter_map(|m| m.tool_call_id.as_deref())
             .collect();
+        for m in &self.messages {
+            if let Some(tcs) = m.tool_calls.as_ref() {
+                for tc in tcs {
+                    live_ids.insert(tc.id.as_str());
+                }
+            }
+        }
         cncoder_tools::tool_result_store::retain_only(&live_ids);
         self.turn_result_fingerprints.retain(|_, tc_id| live_ids.contains(tc_id.as_str()));
 
@@ -23448,6 +23493,87 @@ mod tests {
 
         let timeout = tokio::time::timeout(std::time::Duration::from_millis(100), event_rx.recv()).await;
         assert!(timeout.is_err(), "空 todos 不应触发 TaskSteps 事件");
+    }
+
+    /// v1.0.322：extract_todo_write_status 只认 todo_write 同步的权威状态，
+    /// 不被其它工具结果文本里的 [ ]/[x] 标记（如 read_file 读到的 Markdown 勾选框）误导
+    #[tokio::test]
+    async fn test_extract_todo_write_status_ignores_non_todo_tool_output() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+
+        // 无任何 todo_write → 即使消息里有勾选框也必须返回 0
+        agent.messages.push(ChatMessage::tool_result(
+            "call_read_1",
+            "文件内容:\n- [ ] 未完成事项 A\n- [x] 已完成事项 B",
+        ));
+        assert_eq!(agent.extract_todo_write_status(), (0, 0, 0, 0));
+
+        // 真正调用 todo_write：2 completed + 1 in_progress + 1 pending
+        let args = serde_json::json!({
+            "todos": [
+                {"description": "a", "status": "completed"},
+                {"description": "b", "status": "completed"},
+                {"description": "c", "status": "in_progress"},
+                {"description": "d", "status": "pending"}
+            ],
+            "merge": false
+        });
+        agent.sync_task_steps_from_todo_write(&args).await;
+        assert_eq!(agent.extract_todo_write_status(), (1, 1, 2, 4));
+
+        // 再来一条带勾选框的普通工具结果，统计不变（权威来源不被污染）
+        agent.messages.push(ChatMessage::tool_result(
+            "call_read_2",
+            "- [ ] x\n- [ ] y\n- [~] z",
+        ));
+        assert_eq!(agent.extract_todo_write_status(), (1, 1, 2, 4));
+    }
+
+    /// v1.0.322：编号提取以「上个任务总结边界」为界，旧任务编号不污染新任务门控
+    #[test]
+    fn test_extract_user_task_ids_scoped_to_current_task() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+
+        // 旧任务：6 个编号项 + 已完成总结（其后跟新 user 消息 => 合法边界）
+        agent.messages.push(ChatMessage::user(
+            "请修复 P1-1、P1-2、P2-1、P2-2、P3-1、P3-2",
+        ));
+        agent.messages.push(ChatMessage::assistant(
+            "<summary-start>\n## 任务完成\nP1-1、P1-2、P2-1、P2-2、P3-1、P3-2 全部完成",
+        ));
+        // 新任务：无编号
+        agent.messages.push(ChatMessage::user("帮我把 README 标题改一下"));
+
+        let (ids, count) = agent.extract_user_task_ids();
+        assert_eq!(count, 0, "新任务段内无编号，旧编号不应泄漏: {:?}", ids);
+
+        // 新任务自己给出 3 个编号 → 只统计新段内的
+        agent.messages.push(ChatMessage::user("再处理 Q1-1、Q1-2、Q1-3"));
+        let (ids, count) = agent.extract_user_task_ids();
+        assert_eq!(count, 3);
+        assert!(ids.iter().any(|id| id == "Q1-1") && ids.iter().any(|id| id == "Q1-2") && ids.iter().any(|id| id == "Q1-3"));
+        assert!(!ids.iter().any(|id| id.starts_with('P')), "不应包含旧任务 P 编号: {:?}", ids);
+    }
+
+    /// v1.0.322：本轮执行途中模型自己输出的阶段性 <summary-start>（其后无 user 消息）
+    /// 不算任务边界，本任务编号必须完整保留
+    #[test]
+    fn test_extract_user_task_ids_keeps_mid_turn_progressive_summary() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+
+        agent.messages.push(ChatMessage::user(
+            "请修复 P1-1、P1-2、P2-1、P2-2、P3-1、P3-2",
+        ));
+        agent.messages.push(ChatMessage::assistant(
+            "<summary-start>\n## 阶段性进展\nP1-1 完成，继续其余项",
+        ));
+        agent.messages.push(ChatMessage::tool_result("c1", "ok"));
+
+        let (ids, count) = agent.extract_user_task_ids();
+        assert_eq!(count, 6, "中途阶段性总结不能当边界，6 个编号都应保留: {:?}", ids);
     }
 
     /// run 全流程：模型输出 `[task-step]` 标记时，TaskSteps 事件在运行中被发送

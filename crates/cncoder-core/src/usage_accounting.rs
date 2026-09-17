@@ -265,14 +265,27 @@ impl Drop for FileLock {
 // ── Rollup 内存缓存（TTL 30s） ──
 static ROLLUP_CACHE: OnceLock<Mutex<(Vec<Rollup>, Instant)>> = OnceLock::new();
 fn rollup_cache() -> &'static Mutex<(Vec<Rollup>, Instant)> {
-    ROLLUP_CACHE.get_or_init(|| Mutex::new((Vec::new(), Instant::now() - std::time::Duration::from_secs(3600))))
+    // 初始时间戳刻意落在「过去」使缓存首次即失效；Windows 上 Instant 自开机计时，
+    // 开机不足 1 小时时直接减 3600s 会下溢 panic，用 checked_sub 兜底（此时 vec 为空，
+    // query_all 本就会以 is_empty 判定为未命中，时间戳取 now 无副作用）。
+    ROLLUP_CACHE.get_or_init(|| {
+        Mutex::new((
+            Vec::new(),
+            Instant::now()
+                .checked_sub(std::time::Duration::from_secs(3600))
+                .unwrap_or_else(Instant::now),
+        ))
+    })
 }
 /// 写入新用量记录后失效查询缓存：投影 SELECT 本身很快（毫秒级），
 /// 使仪表盘读取的统计始终最新，无需等待 TTL。
 fn invalidate_rollup_cache() {
     if let Ok(mut g) = rollup_cache().lock() {
         g.0 = Vec::new();
-        g.1 = Instant::now() - std::time::Duration::from_secs(60);
+        // 同理用 checked_sub，开机不足 60s 时避免下溢 panic（空 vec 已保证缓存不命中）
+        g.1 = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .unwrap_or_else(Instant::now);
     }
 }
 const ROLLUP_TTL_SECS: u64 = 30;

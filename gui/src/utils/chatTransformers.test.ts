@@ -322,6 +322,49 @@ describe("displayItemsFromMessages", () => {
     const last = items[items.length - 1] as Extract<ChatDisplayItem, { type: "assistant" }>;
     expect(last.content.match(/<summary-start>/g)?.length).toBe(1);
   });
+
+  it("v1.0.322：上个任务的编号清单不污染新任务——总结后新轮无编号任务正常判终态", () => {
+    // 旧任务：6 个编号项 + 已完成总结（总结边界，且其后还有新 user 消息）
+    // 新任务：无编号的小请求，总结未提任何旧编号——旧实现覆盖率 0/6 永远拦截，
+    // 分段后新任务段内无编号（<3），应正常注入终态标志。
+    const oldTask = "请修复 P1-1、P1-2、P2-1、P2-2、P3-1、P3-2 这 6 个问题";
+    const oldSummary =
+      "<summary-start>\n## 任务完成\nP1-1、P1-2、P2-1、P2-2、P3-1、P3-2 全部完成";
+    const items = displayItemsFromMessages([
+      makeUserMsg(oldTask),
+      { ...makeAssistantMsg(""), toolCalls: [{ name: "read_file" }] },
+      makeAssistantMsg(oldSummary),
+      makeUserMsg("帮我把 README 标题改一下"),
+      { ...makeAssistantMsg(""), toolCalls: [{ name: "edit_file" }] },
+      makeAssistantMsg("## 任务完成\nREADME 标题已修改"),
+    ]);
+    const last = items[items.length - 1] as Extract<ChatDisplayItem, { type: "assistant" }>;
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(true);
+  });
+
+  it("v1.0.322：同一任务段内只覆盖少量编号仍判选择性完成（门控不放松）", () => {
+    const items = displayItemsFromMessages([
+      makeUserMsg("请修复 P1-1、P1-2、P2-1、P2-2、P3-1、P3-2 这 6 个问题"),
+      { ...makeAssistantMsg(""), toolCalls: [{ name: "edit_file" }] },
+      makeAssistantMsg("## 任务完成\n只完成了 P1-1，其余先这样"),
+    ]);
+    const last = items[items.length - 1] as Extract<ChatDisplayItem, { type: "assistant" }>;
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(false);
+  });
+
+  it("v1.0.322：本轮执行途中的阶段性 <summary-start> 不当作任务边界（不漏算本任务编号）", () => {
+    // 模型中途自带 <summary-start> 小结，但其后没有 user 消息 → 不是上个任务结束边界；
+    // 最终总结只覆盖 1/6 编号时仍应被门控拦截。
+    const items = displayItemsFromMessages([
+      makeUserMsg("请修复 P1-1、P1-2、P2-1、P2-2、P3-1、P3-2 这 6 个问题"),
+      { ...makeAssistantMsg(""), toolCalls: [{ name: "read_file" }] },
+      makeAssistantMsg("<summary-start>\n## 阶段性进展\nP1-1 已完成，继续其余项"),
+      { ...makeAssistantMsg(""), toolCalls: [{ name: "edit_file" }] },
+      makeAssistantMsg("## 任务完成\n完成 P1-1"),
+    ]);
+    const last = items[items.length - 1] as Extract<ChatDisplayItem, { type: "assistant" }>;
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(false);
+  });
 });
 
 // ============================================================================

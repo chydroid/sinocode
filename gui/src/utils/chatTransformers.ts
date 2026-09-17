@@ -300,10 +300,8 @@ export function displayItemsFromMessages(
       if (last.type === "assistant") {
         // v1.0.313：检查是否为真正的终态总结
         const terminal = isTerminalCompletionContent(last.content);
-        // v1.0.315：选择性完成检查
-        const allUserTexts = items
-          .filter((i) => i.type === "user")
-          .map((i) => (i as ChatDisplayItem & { content?: string }).content || "");
+        // v1.0.315：选择性完成检查（v1.0.322：仅统计当前任务段内的 user 编号）
+        const allUserTexts = currentTaskUserTexts(items);
         const isPartial = isPartialCompletionClaim(last.content, allUserTexts);
         const actuallyTerminal = terminal && !isPartial;
         if (
@@ -702,10 +700,8 @@ export function rebuildDisplayItemsFromEvents(
           const hadToolCalls = items.some((i) => i.type === "tool_call");
           let shouldAddCard = true; // 无工具调用默认加
           if (hadToolCalls) {
-            // 有工具调用才需要检查终态
-            const allUserTexts = items
-              .filter((i) => i.type === "user")
-              .map((i) => (i as ChatDisplayItem & { content?: string }).content || "");
+            // 有工具调用才需要检查终态（v1.0.322：仅当前任务段内的 user 编号）
+            const allUserTexts = currentTaskUserTexts(items);
             const lastAssistantIdx = [...items.keys()]
               .reverse()
               .find((i) => items[i].type === "assistant");
@@ -741,10 +737,8 @@ export function rebuildDisplayItemsFromEvents(
     // v1.0.313：仅「真正的收尾总结」标记为任务完成；阶段性小结（仍要继续动手）不注入标记、不判完成。
     const terminal =
       last.type === "assistant" && isTerminalCompletionContent(last.content);
-    // v1.0.315：选择性完成检查
-    const allUserTexts = items
-      .filter((i) => i.type === "user")
-      .map((i) => (i as ChatDisplayItem & { content?: string }).content || "");
+    // v1.0.315：选择性完成检查（v1.0.322：仅当前任务段内的 user 编号）
+    const allUserTexts = currentTaskUserTexts(items);
     const isPartial = last.type === "assistant" && isPartialCompletionClaim(last.content, allUserTexts);
     const actuallyTerminal = terminal && !isPartial;
     const shouldInject =
@@ -1038,10 +1032,8 @@ export function appendEvents(
           const hadToolCalls = newItems.some(
             (item, i) => item.type === "tool_call" && (lastUserIdx === undefined || i > lastUserIdx)
           );
-          // 预先收集所有 user 消息文本
-          const allUserTexts = newItems
-            .filter((i) => i.type === "user")
-            .map((i) => (i as ChatDisplayItem & { content?: string }).content || "");
+          // v1.0.322：仅收集当前任务段内的 user 文本（排除上个任务的编号清单）
+          const allUserTexts = currentTaskUserTexts(newItems);
           let actuallyTerminal = false;
           let isPartial = false;
           if (hadToolCalls) {
@@ -1284,6 +1276,37 @@ export function isPartialCompletionClaim(
 }
 
 /**
+ * v1.0.322：只提取「当前任务段」内的 user 消息，供选择性完成门控使用。
+ *
+ * 旧实现收集全部历史 user 文本：长会话里上一个任务的编号清单（如 22 项 P1-1…）
+ * 会永久累积，导致后续无关小任务的总结因覆盖率永远 <60% 而无法显示「任务完成」卡片。
+ *
+ * 分段规则：取最后一个「其后还出现过 user 消息」的总结/中断边界（<summary-start>/
+ * <interrupt-start>）作为上个任务结束点，只返回该点之后的 user 文本。
+ * 要求边界之后仍有 user 消息，避免把本轮执行途中模型自己输出的阶段性总结误当边界，
+ * 从而漏掉本任务原始清单。无边界时返回全部 user 文本（首个任务，行为同旧版）。
+ */
+function currentTaskUserTexts(
+  items: ReadonlyArray<{ type: string; content?: string }>
+): string[] {
+  let boundary = -1;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (
+      it.type === "assistant" &&
+      /<summary-start>|<interrupt-start>/.test(it.content || "")
+    ) {
+      const followedByUser = items.slice(i + 1).some((x) => x.type === "user");
+      if (followedByUser) boundary = i;
+    }
+  }
+  return items
+    .slice(boundary + 1)
+    .filter((i) => i.type === "user")
+    .map((i) => i.content || "");
+}
+
+/**
  * 任务收官兜底：把 displayItems 确定性收尾为一轮「任务完成」。
  *
  * 为什么需要：总结格式化（注入 `<summary-start>`）与 token 统计行的注入，原本
@@ -1325,10 +1348,8 @@ export function finalizeFinishedTurn(
     (item, i) => item.type === "tool_call" && (lastUserIdx === undefined || i > lastUserIdx)
   );
 
-  // 预先计算 allUserTexts，供后续多处使用
-  const allUserTexts = out
-    .filter((i) => i.type === "user")
-    .map((i) => (i as ChatDisplayItem & { content?: string }).content || "");
+  // 预先计算当前任务段内的 user 文本（v1.0.322：排除上个任务编号清单），供后续多处使用
+  const allUserTexts = currentTaskUserTexts(out);
 
   // 1) 工具调用式轮次：为「真正的收尾总结」补 <summary-start> 标志，保证格式化；
   //    阶段性小结（仍要继续动手）不注入 <summary-start>、不判为完成（v1.0.313 防误报）。

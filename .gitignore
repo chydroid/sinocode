@@ -1,6 +1,7 @@
 # Rust
 /target/
 **/*.rs.bk
+**/*.pdb
 
 # Node.js / GUI
 gui/node_modules/
@@ -61,7 +62,5 @@ gui/e2e/real-summary*.spec.ts
 gui/e2e/summary-render*.png
 gui/e2e/summary-render*.spec.ts
 CnCoder_CLI_*.zip
-CnCoder_CLI_*.zip
-CnCoder_CLI_*.zip
-CnCoder_CLI_*.zip
-CnCoder_CLI_*.zip
+# 根目录误建的 node_modules（真实依赖在 gui/node_modules）
+/node_modules/

@@ -283,15 +283,20 @@ pub fn force_reset(tool_name: &str) {
 pub fn prune_stale_entries() -> usize {
     ensure_init();
     let now = Instant::now();
-    let cutoff = now - Duration::from_secs(FAILURE_HISTORY_TTL_SECS);
 
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
 
     let before = reg.len();
     reg.retain(|_, state| {
-        // 保留：仍在冷却中，或最后更新时间在 TTL 内
-        state.cooldown_until.is_some() || state.last_updated > cutoff
+        // 保留：仍在冷却中，或最后更新时间在 TTL 内。
+        // 用 saturating_duration_since 比较而非 `now - TTL`：Windows 上 Instant 自开机计时，
+        // 开机时长不足 TTL（1h）时减法会下溢 panic（短开机时间内 prune 必崩）。
+        state.cooldown_until.is_some()
+            || now
+                .saturating_duration_since(state.last_updated)
+                .as_secs()
+                < FAILURE_HISTORY_TTL_SECS
     });
     let removed = before - reg.len();
 
@@ -439,7 +444,12 @@ mod tests {
             let mut reg = REGISTRY.lock().unwrap();
             let reg = reg.as_mut().unwrap();
             let state = reg.get_mut(tool).unwrap();
-            state.cooldown_until = Some(Instant::now() - Duration::from_secs(1));
+            state.cooldown_until = Some(
+                // checked_sub：开机不足 1s 的极端环境下避免 Instant 下溢
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now),
+            );
         }
         assert!(!is_cooling_down(tool));
         // 冷却到期后 cooldown_count 仍为 1（保留退避历史）
@@ -511,7 +521,12 @@ mod tests {
             let mut reg = REGISTRY.lock().unwrap();
             let reg = reg.as_mut().unwrap();
             let state = reg.get_mut(tool).unwrap();
-            state.cooldown_until = Some(Instant::now() - Duration::from_secs(1));
+            state.cooldown_until = Some(
+                // checked_sub：开机不足 1s 的极端环境下避免 Instant 下溢
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now),
+            );
         }
         // is_cooling_down 会自动清除过期冷却
         assert!(!is_cooling_down(tool));

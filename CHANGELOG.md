@@ -2,7 +2,24 @@
 
 本文件记录 CnCoder 的版本变更历史。
 
-格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
+格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
+
+## [CLI/GUI 1.0.322] - 2026-09-17
+
+### 修复
+- **开机短时间内多处 Instant 下溢 panic（9 项测试连带失败的根因）**：Windows 上 `Instant` 自开机计时，开机不足 1 小时时 `Instant::now() - Duration` 直接溢出 panic
+  - `usage_accounting.rs`：ROLLUP_CACHE 初始化（减 3600s）与失效逻辑（减 60s）改用 `checked_sub` 兜底，影响仪表盘缓存
+  - `tool_cooldown.rs`：`prune_stale_entries`（TTL 1 小时）改用 `saturating_duration_since` 比较，开机 1 小时内定期清理必崩的生产问题
+- **todo 进度误判**：`extract_todo_write_status` 旧实现扫描任意工具结果文本中的 `[x]/[ ]/[~]`，`read_file` 读到含 Markdown 勾选框的文件、命令输出含复选框时都会被误判为 todo，导致每轮注入错误进度提示、Goal Gate 误报「仍有待完成项」拦截正常总结；改为只认 `todo_write` 工具同步的权威状态 `task_step_statuses`
+- **进度提示消息角色兼容**：每轮注入的「当前任务进度」消息角色由 `developer` 改为 `system`——`developer` 会原样发给 OpenAI 兼容 API，DeepSeek/MiMo 等国内提供商只接受 system/user/assistant/tool，存在 400 风险；同时本任务无 todo 时清除历史残留，新轮次重置 todo 状态，杜绝跨任务污染
+- **任务编号覆盖率门控跨任务污染（前后端）**：Goal Gate/前端选择性完成门控旧实现累积扫描全部历史 user 消息，长会话中上一个任务的编号清单（如 22 项）会导致后续无关任务总结被永久拦截；改为只统计「最近一个总结/中断边界之后」的当前任务段，且阶段性小结不被误当边界
+- **read_tool_result 存储清理加固**：智能保留的 live id 同时纳入 assistant 消息内 tool_calls 的 id，压缩只保留调用方/结果方之一时不再误清
+- 新增后端 4 项、前端 3 项回归单测
+
+### 工程
+- 清理项目磁盘占用：删除可再生构建产物 `target/debug` 等约 176GB（201.7GB → 25.4GB，保留 release）
+- 移除误提交进 Git 的二进制/缓存：`dist_cli/cncoder.exe`（51.8MB）、`test_full.pdb`、`test_job.pdb`、vitest `results.json`
+- `.gitignore` 补齐 `**/*.pdb` 与根目录 `/node_modules/`，去除重复条目
 
 ## [CLI/GUI 1.0.321] - 2026-09-17
 
