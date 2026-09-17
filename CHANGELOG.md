@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)：
 
+## [CLI/GUI 1.0.321] - 2026-09-17
+
+### 助手前缀每轮只出现一次
+- logo + "CnCoder" 前缀从「每条 assistant 消息都出」改为「仅本轮 user 之后的第一条 assistant 消息出一次」
+- 用 `isFirstAfterUser` prop 判定：`renderItems[index-1]?.type === "user"`
+
 ## [CLI/GUI 1.0.320] - 2026-09-17
 
 ### SummaryDivider + 助手前缀 UI

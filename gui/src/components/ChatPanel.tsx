@@ -322,6 +322,8 @@ interface MessageItemProps {
   conflictFiles?: Array<{ file: string; priorEditCount: number }>;
   /// LLM 自洽纠正：本工具调用虽失败，但同一回复中后续又用正确参数成功调用同一工具，故不作为醒目错误展示
   selfCorrected?: boolean;
+  /// v1.0.320：该助手消息是否为「本轮 user 之后的第一条」，用于控制 logo + CnCoder 前缀每轮只出现一次
+  isFirstAfterUser?: boolean;
 }
 
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
@@ -1358,7 +1360,7 @@ const AskUserCard = memo(function AskUserCard({
 });
 
 const MessageItem = memo(
-  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false }: MessageItemProps) => {
     const { t } = useI18n();
     // 复制指向本条消息的 `#msg-<id>` 链接（供跨消息引用与定位跳转）
     const handleCopyLink = () => {
@@ -1454,21 +1456,23 @@ const MessageItem = memo(
             id={msgAnchorId ? `msg-${msgAnchorId}` : undefined}
           >
             <div className="max-w-[90%] text-sm">
-              {/* v1.0.320：助手消息前缀 — logo + CnCoder 品牌标识 */}
-              <div className="flex items-center gap-1.5 mb-1.5 select-none">
-                <img
-                  src="/logo.png"
-                  alt=""
-                  className="w-3.5 h-3.5 object-contain shrink-0 opacity-90"
-                  draggable={false}
-                />
-                <span className="text-xs font-semibold text-accent tracking-wide">
-                  CnCoder
-                </span>
-                {isStreaming && (
-                  <span className="inline-block w-1.5 h-1.5 rounded-full bg-accent animate-pulse ml-0.5" />
-                )}
-              </div>
+              {/* v1.0.320：每轮 user 之后的第一条助手消息才显示 logo + CnCoder 前缀 */}
+              {isFirstAfterUser && (
+                <div className="flex items-center gap-1.5 mb-1.5 select-none">
+                  <img
+                    src="/logo.png"
+                    alt=""
+                    className="w-3.5 h-3.5 object-contain shrink-0 opacity-90"
+                    draggable={false}
+                  />
+                  <span className="text-xs font-semibold text-accent tracking-wide">
+                    CnCoder
+                  </span>
+                  {isStreaming && (
+                    <span className="inline-block w-1.5 h-1.5 rounded-full bg-accent animate-pulse ml-0.5" />
+                  )}
+                </div>
+              )}
               {item.reasoning && (
                 <ReasoningBlocks
                   reasoning={item.reasoning}
@@ -4635,6 +4639,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                       typedItem.type === "tool_call" && typedItem.call_id
                         ? fileEditWarnings.get(typedItem.call_id) ?? []
                         : []
+                    }
+                    isFirstAfterUser={
+                      typedItem.type === "assistant" &&
+                      index > 0 &&
+                      renderItems[index - 1]?.type === "user"
                     }
                   />
                 </div>
