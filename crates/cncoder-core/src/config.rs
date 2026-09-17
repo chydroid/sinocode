@@ -622,6 +622,25 @@ impl CnCoderConfig {
     pub fn get_api_key(&self, provider: &str) -> Option<String> {
         let provider_lower = provider.to_lowercase();
 
+        // 0. 用户在提供商配置中显式指定的环境变量名（ProviderEntry.api_key_env）——意图最明确，
+        //    优先级最高。v1.0.324 修复：此前该字段保存后运行时完全未被读取，导致
+        //    「用环境变量配置的提供商」重建路由器时拿不到 key（测试连接同样失败）。
+        if let Some(entry) = self
+            .general
+            .providers
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&provider_lower))
+        {
+            if let Some(env_name) = entry.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(key) = env::var(env_name) {
+                    if !key.trim().is_empty() {
+                        debug!("从配置的环境变量 {} 获取 {} 的 API Key", env_name, provider);
+                        return Some(key.trim().to_string());
+                    }
+                }
+            }
+        }
+
         // 1. 从环境变量查找（优先，最安全）
         for (name, env_key) in PROVIDER_ENV_KEYS {
             if *name == provider_lower {
@@ -1484,6 +1503,34 @@ mod tests {
 
         let key = config.get_api_key("openai");
         assert_eq!(key, None);
+    }
+
+    /// v1.0.324：ProviderEntry.api_key_env 指定的自定义环境变量必须被 get_api_key 读取
+    /// （真实事故：env 方式保存的提供商运行时重建路由器拿不到 key，测试连接同样失败）
+    #[test]
+    fn test_get_api_key_from_provider_entry_custom_env() {
+        let mut config = CnCoderConfig::default();
+        config.general.providers.push(ProviderEntry {
+            name: "ECloud".to_string(),
+            provider_type: "openai".to_string(),
+            model: "cm-code-latest".to_string(),
+            available_models: vec!["cm-code-latest".to_string()],
+            api_key_env: Some("CNCODER_TEST_CUSTOM_KEY_324".to_string()),
+            base_url: Some("https://example.invalid/v1".to_string()),
+            secret_key_env: None,
+            send_stream_options: false,
+        });
+        // 无明文 key
+        env::remove_var("CNCODER_TEST_CUSTOM_KEY_324");
+        assert_eq!(config.get_api_key("ECloud"), None);
+
+        // 配置环境变量后即可读取（大小写不敏感匹配提供商名）
+        env::set_var("CNCODER_TEST_CUSTOM_KEY_324", "sk-from-custom-env");
+        assert_eq!(
+            config.get_api_key("ecloud"),
+            Some("sk-from-custom-env".to_string())
+        );
+        env::remove_var("CNCODER_TEST_CUSTOM_KEY_324");
     }
 
     /// 测试完整的 TOML 配置解析

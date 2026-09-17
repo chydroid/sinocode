@@ -324,6 +324,9 @@ interface MessageItemProps {
   selfCorrected?: boolean;
   /// v1.0.320：该助手消息是否为「本轮 user 之后的第一条」，用于控制 logo + CnCoder 前缀每轮只出现一次
   isFirstAfterUser?: boolean;
+  /// v1.0.324：task_summary 锚点处内联渲染的文件变更卡片（由主组件按轮次构造，
+  /// 最新一轮可交互，历史轮次为只读留痕）
+  summarySlot?: React.ReactNode;
 }
 
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
@@ -735,19 +738,38 @@ const CompactionSummaryCard = memo(function CompactionSummaryCard({
   );
 });
 
-const TaskSummaryCard = memo(function TaskSummaryCard({
+/**
+ * v1.0.324：文件变更卡片由「吸附聊天框底部固定」改为「消息流内联」——
+ * 渲染在每轮任务完成总结（task_summary 锚点）之后，下一轮任务输入后随消息流自然上移。
+ *
+ * 两种模式：
+ * - interactive=true（最新一轮的卡片）：实时拉取、可展开看 diff、可接受/还原，
+ *   行为与历史上固定在底部的 TaskSummaryCard 完全一致；
+ * - interactive=false（历史轮次留痕）：挂载时拉取一次并冻结为只读快照（由父级缓存，
+ *   虚拟化卸载重挂不重复拉取、不随后续任务跳变），仅展示标题与统计，无操作按钮。
+ */
+const SummaryChangesCard = memo(function SummaryChangesCard({
   agent,
+  interactive,
+  cachedSnapshot,
+  onSnapshotCached,
   onAcceptAllChanges,
 }: {
   agent: AgentApi;
+  interactive: boolean;
+  cachedSnapshot?: SessionChangesDto | null;
+  onSnapshotCached?: (s: SessionChangesDto) => void;
   onAcceptAllChanges?: () => void;
 }) {
   const { t } = useI18n();
-  const [changes, setChanges] = useState<SessionChangesDto | null>(null);
+  const [changes, setChanges] = useState<SessionChangesDto | null>(
+    // 历史留痕卡片直接用父级冻结的快写照常渲染，避免任何加载闪烁
+    interactive ? null : (cachedSnapshot ?? null)
+  );
   const [diffs, setDiffs] = useState<Record<string, SessionFileDiffDto>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showAllFiles, setShowAllFiles] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(interactive && !cachedSnapshot);
   const [busy, setBusy] = useState(false);
   const [isFileListExpanded, setIsFileListExpanded] = useState(false);
 
@@ -784,14 +806,28 @@ const TaskSummaryCard = memo(function TaskSummaryCard({
         }
       }
       setChanges(data);
+      // 历史留痕卡片：首次拉取到数据后冻结到父级快照，后续不再变化
+      if (!interactive) {
+        onSnapshotCached?.(data);
+      }
     } catch (e) {
       console.error("加载会话文件变更失败:", e);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [interactive, onSnapshotCached]);
 
   useEffect(() => {
+    // 历史留痕卡片：父级已有冻结快照时直接渲染，不再拉取/监听/刷新
+    if (!interactive) {
+      if (cachedSnapshot) {
+        setChanges(cachedSnapshot);
+        setLoading(false);
+      } else {
+        refresh();
+      }
+      return;
+    }
     refresh();
     // 监听后端广播：会话文件变更发生变化时刷新（联动编辑器/其他入口的接受/还原操作）
     let unlisten: (() => void) | null = null;
@@ -804,20 +840,22 @@ const TaskSummaryCard = memo(function TaskSummaryCard({
     return () => {
       if (unlisten) unlisten();
     };
-  }, [refresh]);
+  }, [refresh, interactive, cachedSnapshot]);
 
   // R47-修复：后端只在「接受/还原」动作时才广播 session-changes-updated，
   // 而 Agent 正常运行中写入文件并不会触发该事件，导致文件变动框在任务跑了只写文件的
   // 对话里一直拿不到数据、显示不出来。这里在每一轮 Agent 运行结束（isRunning 变为
   // false）时主动重新拉取会话文件变更，确保任务完成瞬间框内即为最新文件列表。
+  // 仅最新一轮（interactive）卡片需要，历史留痕卡片保持快照不变。
   const wasRunning = useRef(agent.isRunning);
   useEffect(() => {
+    if (!interactive) return;
     const nowRunning = agent.isRunning;
     if (wasRunning.current && !nowRunning) {
       refresh();
     }
     wasRunning.current = nowRunning;
-  }, [agent.isRunning, refresh]);
+  }, [agent.isRunning, refresh, interactive]);
 
   const toggleFile = useCallback(async (filePath: string) => {
     setExpanded((prev) => {
@@ -888,6 +926,28 @@ const TaskSummaryCard = memo(function TaskSummaryCard({
   // 全部文件累计的增删行数（用于头部"文件变动条"汇总）
   const totalLinesAdded = changes.files.reduce((s, f) => s + (f.linesAdded || 0), 0);
   const totalLinesRemoved = changes.files.reduce((s, f) => s + (f.linesRemoved || 0), 0);
+
+  // 历史轮次留痕：只读精简条（标题 + 统计 + 行数），无展开/接受/还原操作。
+  // 它只记录"该轮任务完成时的变更概况"，交互操作统一由最新一轮的卡片承担。
+  if (!interactive) {
+    const segs: string[] = [];
+    if (changes.modifiedCount > 0) segs.push(`${t("chat.summary.countModified")} ${changes.modifiedCount}`);
+    if (changes.addedCount > 0) segs.push(`${t("chat.summary.countAdded")} ${changes.addedCount}`);
+    if (changes.deletedCount > 0) segs.push(`${t("chat.summary.countDeleted")} ${changes.deletedCount}`);
+    return (
+      <div className="my-2 border rounded border-border/70 bg-surface/40 fade-in">
+        <div className="px-3 py-2 flex items-center gap-2 text-xs">
+          <FiLayers className="w-3.5 h-3.5 text-text-tertiary shrink-0" />
+          <span className="font-medium text-text-secondary whitespace-nowrap">{t("chat.summary.title")}</span>
+          <span className="text-text-tertiary whitespace-nowrap">
+            {t("chat.summary.countsTotal", { total: changes.files.length })}
+            {segs.length ? `（${segs.join(" · ")}）` : ""}
+          </span>
+          <LineCountBadge added={totalLinesAdded} removed={totalLinesRemoved} />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <>
@@ -1360,7 +1420,7 @@ const AskUserCard = memo(function AskUserCard({
 });
 
 const MessageItem = memo(
-  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false, summarySlot }: MessageItemProps) => {
     const { t } = useI18n();
     // 复制指向本条消息的 `#msg-<id>` 链接（供跨消息引用与定位跳转）
     const handleCopyLink = () => {
@@ -1728,9 +1788,9 @@ const MessageItem = memo(
         return <CompactionSummaryCard item={item} />;
       }
       case "task_summary":
-        // v1.0.280：文件变动框已改为吸附在聊天框最下方固定显示（见下方 TaskSummaryCard），
-        // 这里不再内联渲染，避免重复。渲染流程已从 renderItems 剔除该类型，此处为双重保险。
-        return null;
+        // v1.0.324：文件变更卡片内联在消息流中（紧跟本轮任务完成总结），
+        // 下一轮任务输入后随消息流自然上移。最新一轮可交互，历史轮次为只读留痕。
+        return <>{summarySlot}</>;
       case "iteration_progress":
         return (
           <div className="flex flex-col items-start">
@@ -2410,12 +2470,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 修复：检测 displayItems 最后一条 assistant 的内容是否已包含流式内容，
   // 已包含则跳过 streaming bubble，避免重复渲染。
   const renderItems = useMemo<ChatDisplayItem[]>(() => {
-    // v1.0.280：文件变动框从"每轮内联"改为"面板底部吸附固定显示"，
-    // 故从消息流中剔除内联的 task_summary 项，避免面板下方已有固定框时出现重复/空位。
+    // v1.0.324：task_summary 保留在消息流中内联渲染文件变更卡片（紧跟本轮总结，
+    // 新任务输入后随消息流上移），不再固定吸附在聊天框底部。
     const sa = activeSession.streamingAssistant;
-    const base = activeSession.displayItems.filter(
-      (it) => it.type !== "task_summary"
-    );
+    const base = activeSession.displayItems;
     if (sa && (sa.content || sa.reasoning)) {
       // 已 flush 到 displayItems → 跳过 streaming bubble
       const saContent = (sa.content || "").trim();
@@ -2455,6 +2513,28 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     (activeSession.streamingAssistant.content || activeSession.streamingAssistant.reasoning) &&
     renderItems.length > activeSession.displayItems.length;
   const streamingIdx = hasStreamingBubble ? renderItems.length - 1 : -1;
+
+  // v1.0.324：消息流内联文件变更卡片的支撑数据
+  // ① summaryIndices：renderItems 中各轮 task_summary 的位置（顺序即轮次序号），
+  //    最后一个为"最新一轮"（可交互），其余为历史留痕（只读快照）；
+  // ② summarySnapshots：历史卡片首次挂载时拉取并冻结的快照，key=`${sessionId}#${轮次序号}`，
+  //    虚拟化卸载重挂不重复拉取、也不随后续任务的文件变化而跳变。
+  const summaryIndices = useMemo(() => {
+    const out: number[] = [];
+    renderItems.forEach((it, i) => {
+      if (it.type === "task_summary") out.push(i);
+    });
+    return out;
+  }, [renderItems]);
+  const latestSummaryIndex = summaryIndices.length > 0 ? summaryIndices[summaryIndices.length - 1] : -1;
+  const [summarySnapshots, setSummarySnapshots] = useState<Record<string, SessionChangesDto>>({});
+  // 切换会话时清空快照（轮次序号在新会话中重新计数）
+  useEffect(() => {
+    setSummarySnapshots({});
+  }, [activeSessionId]);
+  const cacheSummarySnapshot = useCallback((key: string, snapshot: SessionChangesDto) => {
+    setSummarySnapshots((prev) => (prev[key] ? prev : { ...prev, [key]: snapshot }));
+  }, []);
 
   // LLM 自洽纠正：若某个失败的 tool_call 之后（同一次渲染序列中）紧邻的关键重试调用同一工具并成功，
   // 则该失败不显示为醒目错误，而显示为"已重试成功"。取"其后最近的一个同工具调用"判断，避免跨轮误覆盖。
@@ -4645,6 +4725,26 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                       index > 0 &&
                       renderItems[index - 1]?.type === "user"
                     }
+                    summarySlot={
+                      typedItem.type === "task_summary"
+                        ? (() => {
+                            // 该 task_summary 在本会话中的轮次序号（0 起，跨渲染稳定）
+                            const ordinal = summaryIndices.indexOf(index);
+                            const snapshotKey = `${activeSessionId}#${ordinal}`;
+                            const isLatest = index === latestSummaryIndex;
+                            return (
+                              <SummaryChangesCard
+                                key={snapshotKey}
+                                agent={agent}
+                                interactive={isLatest}
+                                cachedSnapshot={summarySnapshots[snapshotKey] ?? null}
+                                onSnapshotCached={(s) => cacheSummarySnapshot(snapshotKey, s)}
+                                onAcceptAllChanges={handleAcceptAllToolCalls}
+                              />
+                            );
+                          })()
+                        : undefined
+                    }
                   />
                 </div>
               );
@@ -4713,9 +4813,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       </div>
       {/* 任务进度折叠条：吸附于聊天内容显示区域的最下一行（消息列表底部、输入框上方） */}
       <TaskProgressBar agent={agent} />
-      {/* v1.0.280：文件变动框始终吸附在聊天框最下方（消息列表底部、输入框上方）。
-          无文件变动时 TaskSummaryCard 返回 null 自动收起，不占用空间。 */}
-      <TaskSummaryCard agent={agent} onAcceptAllChanges={handleAcceptAllToolCalls} />
+      {/* v1.0.324：文件变动卡片已移入消息流（每轮任务完成总结之后内联渲染），不再固定底部 */}
       <div className="p-2">{/* QueuedMessages: 补充消息(steering)队列面板 —— Agent 运行中发送的消息在此排队，等待被处理 */}
         {steerItems.length > 0 && (
           <div className="mb-2 max-h-32 overflow-auto rounded border border-border/60 bg-surface/40">

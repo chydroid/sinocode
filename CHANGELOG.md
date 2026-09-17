@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.324] - 2026-09-17
+
+### 修复
+- **环境变量方式配置的提供商测试连接失败（明文 APIKey 却成功）**
+  - 根因：三处 `test_connection` 前端调用从不传环境变量名，后端命令也没有该参数——env 模式下明文 key 为空，临时 provider 完全不带认证，必然 401
+  - `test_connection` / `fetch_provider_models` 新增 `api_key_env` 参数：明文 key 优先，其次从指定环境变量（留空回退 `{TYPE}_API_KEY`）读取；变量名做字符合法性校验，未设置/为空时返回明确的中文指引（提示需重启应用以继承环境变量）
+  - 更深一层根因：`CnCoderConfig::get_api_key` 此前完全忽略 `ProviderEntry.api_key_env` 字段——即使测试通过并保存，实际运行重建路由器时 env 提供商仍拿不到 key。现改为优先读取用户显式配置的环境变量（大小写不敏感匹配提供商名），新增回归测试
+- **文件变更显示条位置调整**：由「吸附聊天框底部固定」改为消息流内联——渲染在每轮任务完成总结之后；下一轮任务输入后随消息流自然上移。最新一轮的卡片保留展开 diff、全部接受/还原等完整交互；历史轮次自动转为只读留痕条（数据在该轮完成时冻结快照，不随后续任务变化，虚拟化滚动不重复拉取）
+
 ## [CLI/GUI 1.0.323] - 2026-09-17
 
 ### 修复

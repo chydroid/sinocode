@@ -5440,13 +5440,44 @@ async fn test_connection(
     base_url: String,
     model: String,
     secret_key: Option<String>,
+    api_key_env: Option<String>,
 ) -> Result<String, String> {
+    // v1.0.324：支持「环境变量」方式测试连接。
+    // 旧实现只接收明文 api_key：env 模式下前端传入空串 → provider 无认证 → 401，
+    // 表现为"环境变量配置测试不成功、直接填 APIKey 却成功"。
+    // 解析优先级：明文 api_key > api_key_env 指定的环境变量 > 无 key。
+    let resolved_api_key: Option<String> = if !api_key.trim().is_empty() {
+        Some(api_key.trim().to_string())
+    } else if let Some(env_name) = api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // 与 get_env_var 相同的安全校验：只允许字母/数字/下划线
+        if !env_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Err(format!("环境变量名非法（仅允许字母、数字、下划线）: {}", env_name));
+        }
+        match std::env::var(env_name) {
+            Ok(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
+            Ok(_) => {
+                return Err(format!(
+                    "环境变量 {} 已设置但值为空，请在系统环境变量中填入 API Key 后重启应用",
+                    env_name
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "未在应用进程环境中检测到环境变量 {}。请确认已在系统环境变量中配置，并在配置后重启 CnCoder（环境变量在进程启动时继承）",
+                    env_name
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
     // 构建 ProviderConfig
     let provider_type_str = AppState::provider_type_for_name(&provider_type);
     let mut config = AppState::build_provider_config(
         &provider_type_str,
         &model,
-        if api_key.is_empty() { None } else { Some(api_key) },
+        resolved_api_key,
         secret_key,
         &[],
     )
@@ -5516,15 +5547,30 @@ async fn fetch_provider_models(
     provider_type: String,
     api_key: String,
     base_url: String,
+    api_key_env: Option<String>,
 ) -> Result<Vec<String>, String> {
     let provider_type_lower = provider_type.to_lowercase();
+
+    // v1.0.324：与 test_connection 相同的 key 解析——明文优先，其次环境变量。
+    // 旧实现 env 模式拿不到 key，/models 请求无 Authorization 头，拉取模型列表静默失败。
+    let resolved_api_key: Option<String> = if !api_key.trim().is_empty() {
+        Some(api_key.trim().to_string())
+    } else if let Some(env_name) = api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if env_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            std::env::var(env_name).ok().filter(|v| !v.trim().is_empty()).map(|v| v.trim().to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     // 获取内置默认模型列表
     let builtin_models = || -> Vec<String> {
         let config = AppState::build_provider_config(
             &AppState::provider_type_for_name(&provider_type_lower),
             "",
-            if api_key.is_empty() { None } else { Some(api_key.clone()) },
+            resolved_api_key.clone(),
             None,
             &[],
         );
@@ -5537,7 +5583,7 @@ async fn fetch_provider_models(
         let config = AppState::build_provider_config(
             &AppState::provider_type_for_name(&provider_type_lower),
             "",
-            if api_key.is_empty() { None } else { Some(api_key.clone()) },
+            resolved_api_key.clone(),
             None,
             &[],
         );
@@ -5563,8 +5609,8 @@ async fn fetch_provider_models(
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
 
     let mut req = client.get(&models_url);
-    if !api_key.is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", api_key));
+    if let Some(ref key) = resolved_api_key {
+        req = req.header("Authorization", format!("Bearer {}", key));
     }
 
     // 发送请求（10 秒超时）
