@@ -11149,6 +11149,16 @@ pub fn run() {
                         eprintln!("PANIC: {}", payload);
                         tracing::error!("PANIC: {}", payload);
                     }
+
+                    // v1.0.323：强制捕获 backtrace 写入日志。release 构建默认无 RUST_BACKTRACE，
+                    // 此前时间类 panic（如 "overflow when subtracting duration from instant"）
+                    // 只能看到 std 库帧、无法定位用户代码调用点，排查极困难。
+                    // force_capture 不依赖环境变量；整体已在 catch_unwind 内，截断长度防日志爆炸。
+                    let bt = std::backtrace::Backtrace::force_capture().to_string();
+                    const MAX_BT_CHARS: usize = 6000;
+                    let bt: String = bt.chars().take(MAX_BT_CHARS).collect();
+                    eprintln!("PANIC backtrace:\n{}", bt);
+                    tracing::error!("PANIC backtrace:\n{}", bt);
                 }));
 
                 // 如果 panic hook 内部发生了 panic（双重 panic），使用 eprintln 输出回退消息

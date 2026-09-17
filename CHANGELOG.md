@@ -4,6 +4,14 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.323] - 2026-09-17
+
+### 修复
+- **彻底核实并修复「overflow when subtracting duration from instant」panic**
+  - 真实事故复盘（v1.0.321，2026-09-17 12:04）：开机仅 24 分钟时发起任务，第一次推理完成（约 11 秒）后记账 `record_usage → invalidate_rollup_cache`，首次触发 ROLLUP_CACHE 的 OnceLock 初始化 `Instant::now() - Duration::from_secs(3600)`；Windows 上 Instant 自开机计时，当前时刻 < 开机后 3600 秒，减法下溢直接 panic，Agent 报「运行时发生 panic」。根因修复已在 v1.0.322 落地（`checked_sub` 兜底），本版经全仓逐点审计确认生产代码再无任何 `Instant - Duration` 裸运算（仅存 3 处 SystemTime 减法均在测试代码内）
+  - **全局 panic hook 增强**：panic 时强制捕获 backtrace 并写入日志（`Backtrace::force_capture`，不依赖 RUST_BACKTRACE 环境变量，截断 6000 字符防刷屏，整体 catch_unwind 保护防双重 panic）。此前 release 构建只能看到 std 库帧、无法定位调用点，今后任何 panic 都能在 `%APPDATA%/cncoder/logs` 直接看到完整调用栈
+  - 新增 `test_rollup_cache_init_is_stale_and_no_panic` 回归测试，锁死「缓存初始即未命中且任何开机时长下初始化不 panic」契约
+
 ## [CLI/GUI 1.0.322] - 2026-09-17
 
 ### 修复

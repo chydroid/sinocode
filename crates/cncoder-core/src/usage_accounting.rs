@@ -701,6 +701,33 @@ mod tests {
         std::env::remove_var("CNCODER_HOME");
     }
 
+    /// v1.0.322 回归：ROLLUP_CACHE 首次初始化必须处于「已失效」状态，且初始化过程
+    /// 绝不能 panic。
+    ///
+    /// 真实事故（v1.0.321，2026-09-17）：初始化表达式为
+    /// `Instant::now() - Duration::from_secs(3600)`。Windows 上 Instant 自开机计时，
+    /// 开机不足 1 小时（实测 24 分钟）时首次 record_usage → invalidate_rollup_cache
+    /// → 触发 OnceLock 初始化，减法直接下溢 panic："overflow when subtracting
+    /// duration from instant"，Agent 任务在第一次推理完成后崩溃。
+    #[test]
+    fn test_rollup_cache_init_is_stale_and_no_panic() {
+        // 触发懒初始化（旧实现用裸减法，Windows 开机不足 1 小时时会在此 panic）
+        let g = rollup_cache().lock().unwrap_or_else(|e| e.into_inner());
+        // 契约：query_all 的命中条件是「非空 且 年龄 < TTL」。初始缓存无论时间戳取值如何
+        // （短开机环境 checked_sub 回退为 now；正常环境为 now-3600s）都必须判为未命中。
+        let age = Instant::now().saturating_duration_since(g.1);
+        let cache_hit = !g.0.is_empty() && age.as_secs() < ROLLUP_TTL_SECS;
+        assert!(!cache_hit, "初始缓存必须是未命中态（空 vec 或已过 TTL）");
+        drop(g);
+
+        // invalidate 同样不得 panic（旧实现内部为 now - 60s，开机 60s 内会崩）
+        invalidate_rollup_cache();
+        let g2 = rollup_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let age2 = Instant::now().saturating_duration_since(g2.1);
+        let cache_hit2 = !g2.0.is_empty() && age2.as_secs() < ROLLUP_TTL_SECS;
+        assert!(!cache_hit2);
+    }
+
     #[test]
     fn test_record_usage_appends_jsonl() {
         let _lock = setup_isolated_home().0;
