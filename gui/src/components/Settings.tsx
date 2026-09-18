@@ -3607,30 +3607,6 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 onSave={async () => { await invoke('save_config'); }}
               />
             </div>
-            {/* Feishu Open Platform setup guide */}
-            <div className="border border-border rounded-lg p-4 space-y-2">
-              <div className="flex items-center gap-2 pb-2 border-b border-border">
-                <FiSettings className="w-4 h-4 text-text-secondary" />
-                <h4 className="text-sm font-medium text-text">飞书开放平台创建步骤（2025 最新）</h4>
-              </div>
-              <ol className="list-decimal list-inside text-xs text-text-secondary space-y-1.5">
-                <li>访问 <a className="text-accent hover:underline" href="https://open.feishu.cn/app" target="_blank">飞书开放平台</a> 并登录</li>
-                <li>点击「<b>创建应用</b>」→ 填写应用名称（如 CnCoder）→ 选择「<b>自建应用</b>」→ 创建</li>
-                <li>进入应用详情页 → 左侧菜单「<b>凭证与基础信息</b>」→ 复制 <code className="bg-surface-active px-1 rounded">App ID</code> 和 <code className="bg-surface-active px-1 rounded">App Secret</code></li>
-                <li>左侧菜单「<b>添加应用能力</b>」→ 添加「<b>机器人</b>」→ 开启「<b>发送消息</b>」</li>
-                <li>左侧菜单「<b>权限管理</b>」→ 申请以下权限并发布版本审核：
-                  <ul className="list-disc list-inside ml-4 mt-1 text-[11px]">
-                    <li><code>im:message</code> 获取与发送消息</li>
-                    <li><code>im:message.send_as_bot</code> 以应用身份发送消息</li>
-                    <li><code>im:chat</code> 获取群组信息（如需群通知）</li>
-                    <li><code>contact:user.base:readonly</code> 获取用户基本信息</li>
-                  </ul>
-                </li>
-                <li>左侧菜单「<b>事件订阅</b>」→「<b>事件配置</b>」→ 开启 Webhook → 输入 CnCoder 显示的回调 URL</li>
-                <li>在飞书客户端搜索「应用开发者」→ 找到你的应用 → 添加到对话 → @机器人 测试</li>
-                <li>回到本页面，填写 App ID / App Secret / 你的飞书 User ID → 保存 → 点击「发送测试消息」验证</li>
-              </ol>
-            </div>
           </div>
         );
       case "environment":

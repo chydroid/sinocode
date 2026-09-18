@@ -1265,7 +1265,28 @@ impl AppState {
                     }
                 }
 
-                // 5. G6 加固：通知前端配置已重载
+                // 5. 飞书桥热重载：reload_config 此前仅在应用启动时被调
+                //     （L11303 auto-init on app start），用户改完 feishu_enabled /
+                //     app_id / app_secret 后保存到 config.toml → ConfigWatcher 触发
+                //     热重载，但 router/sandbox 都重载了，唯独 feishu bridge 没重载，
+                //     导致必须重启应用才能让新配置生效。补上这步后，用户改完启用
+                //     开关或凭证即可实时生效（停旧 WS、重建 client、启新 WS）。
+                {
+                    let fc = feishu::FeishuConfig {
+                        enabled: new_config.general.feishu_enabled,
+                        app_id: new_config.general.feishu_app_id.clone(),
+                        app_secret: new_config.general.feishu_app_secret.clone(),
+                        target_open_id: new_config.general.feishu_target_open_id.clone(),
+                        timeout_minutes: new_config.general.feishu_timeout_minutes,
+                    };
+                    let bridge = app_state.feishu_bridge.clone();
+                    tokio::spawn(async move {
+                        bridge.reload_config(fc).await;
+                    });
+                    tracing::info!("GUI 配置热重载：feishu_bridge 已 reload_config");
+                }
+
+                // 6. G6 加固：通知前端配置已重载
                 // 此前前端仅靠 Settings.tsx 派发的 DOM CustomEvent "config-changed"
                 // 感知设置面板内的修改，无法感知外部编辑 config.toml 触发的热重载。
                 // 通过 tauri 事件桥接：前端 useConfigReload hook 监听此事件，

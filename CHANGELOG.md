@@ -4,6 +4,19 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.334] - 2026-09-18
+
+### 修复
+- **Settings.tsx 里存在一套默认展开的、2025 年过时的硬编码引导块**——与 FeishuSettingsSection 里的折叠引导是两套并存，用户实际看到的是下面这套（标题仍写「2025 最新」，权限列表里赫然写着 `im:message.send_as_bot`，事件订阅步骤写着"开启 Webhook → 输入回调 URL"），完全没走我改过的 i18n。彻底删除这块重复的过时引导，只保留 FeishuSettingsSection 里默认展开的、2026 年核对过的版本。
+- **引导文案彻底清除 `send_as_bot` / `send_as_user` 提及**——zh-CN.ts / en.ts 的 guide_4、fill_open_id_empty、fill_open_id_not_connected 中任何提及这两个不存在的权限点的文字全部删除。
+- **引导文案"保存"描述修正**——此前错误地说"点保存"，实际 FeishuSettingsSection 的 onFieldChange 直接调 `invoke('set_config')` 持久化，无独立保存按钮。但热重载此前漏掉了 feishu bridge，用户改完必须重启才能让 WS 生效。现已在 ConfigWatcher 热重载逻辑中补上 `feishu_bridge.reload_config`（L1268-1287），用户改完启用开关或凭证即可实时生效。引导描述改为"改完自动生效，无需手动保存"。
+
+### 改动文件
+- gui/src/components/Settings.tsx（删除 L3610-L3633 硬编码过时引导块）
+- gui/src-tauri/src/lib.rs（ConfigWatcher 热重载补上 feishu_bridge.reload_config）
+- gui/src/i18n/locales/zh-CN.ts / en.ts（彻底清除 send_as_bot/send_as_user；guide_8/fill_open_id_empty/fill_open_id_not_connected 修正保存描述）
+- gui/src/components/FeishuSettingsSection.tsx（guide 默认展开）
+
 ## [CLI/GUI 1.0.333] - 2026-09-18
 
 ### 修复

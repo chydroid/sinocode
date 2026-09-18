@@ -4,7 +4,7 @@
 >
 > AI 开发框架，支持 GUI 与 CLI 双界面，兼容 Claude Code 插件生态与 MCP 协议。
 
-🟢 **Stable** | 当前版本 `1.0.333`
+🟢 **Stable** | 当前版本 `1.0.334`
 
 ## 主要特性
 
@@ -104,11 +104,7 @@ cd gui && npx tsc --noEmit
 
 ## 文档
 
-- [开发文档](DEVELOPMENT.md) — 项目结构、质量指标、开发路线图
-- [架构设计](ARCHITECTURE.md) — 模块划分与内部设计
-- [贡献指南](CONTRIBUTING.md) — 如何参与贡献
 - [变更历史](CHANGELOG.md) — 各版本更新记录
-- [问题模板](BUG_REPORT.md) — 提交 Bug 报告
 
 ## 许可证
 

@@ -20,7 +20,7 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
   const [testing, setTesting] = useState(false);
   const [sending, setSending] = useState(false);
   const [filling, setFilling] = useState(false);
-  const [guideOpen, setGuideOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(true);
 
   const enabled = config?.feishu_enabled ?? false;
   const appId = config?.feishu_app_id ?? "";

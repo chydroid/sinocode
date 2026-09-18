@@ -64,3 +64,5 @@ gui/e2e/summary-render*.spec.ts
 CnCoder_CLI_*.zip
 # 根目录误建的 node_modules（真实依赖在 gui/node_modules）
 /node_modules/
+# 已移至 nouse/ 的无用文件归档
+nouse/
