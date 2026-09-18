@@ -11,8 +11,10 @@
 //! - 图遍历：`get_callers` / `get_callees` / `get_call_graph`
 //!   `get_type_hierarchy` / `find_usages` / `find_path`
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::context::ContextBuilder;
 use crate::db::DatabaseConnection;
@@ -63,6 +65,89 @@ pub fn get_database_path(project_root: &Path) -> PathBuf {
 pub fn is_initialized(project_root: &Path) -> bool {
     let db_path = get_database_path(project_root);
     db_path.exists() && db_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+}
+
+/// 健康探测正缓存 TTL：同一路径 60 秒内不再重复 quick_check + FTS
+/// integrity-check 全页扫描。损坏发生在缓存窗口内时，由查询层的退避重试
+/// + [`CodeGraph::force_rebuild`] 兜底，不依赖探测时效。
+const HEALTH_PROBE_TTL: Duration = Duration::from_secs(60);
+
+/// db 路径 → 最近一次探测健康的时间
+static HEALTH_CACHE: LazyLock<Mutex<HashMap<PathBuf, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 带 TTL 缓存的健康探测。探测失败时清除缓存条目。
+fn probe_healthy_cached(project_root: &Path) -> bool {
+    let db_path = get_database_path(project_root);
+    {
+        let cache = HEALTH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = cache.get(&db_path) {
+            if Instant::now().saturating_duration_since(*t) < HEALTH_PROBE_TTL {
+                return true;
+            }
+        }
+    }
+    let healthy = CodeGraph::open(project_root)
+        .map(|cg| cg.is_healthy())
+        .unwrap_or(false);
+    let mut cache = HEALTH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if healthy {
+        cache.insert(db_path, Instant::now());
+    } else {
+        cache.remove(&db_path);
+    }
+    healthy
+}
+
+/// 记录某 db 此刻健康（重建/双重探测成功后调用，立即放行后续工具调用）
+fn mark_healthy(project_root: &Path) {
+    let db_path = get_database_path(project_root);
+    let mut cache = HEALTH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(db_path, Instant::now());
+}
+
+/// 将旧库三件套（db / db-wal / db-shm）重命名为 `.corrupt-<时间戳>` 后缀，
+/// 与新库隔离。
+///
+/// Windows 上**重命名**一个被其他句柄打开的文件可以成功（句柄继续指向
+/// 重命名后的孤立文件），而删除会直接 sharing violation——这正是旧实现
+/// `remove_file` 失败被静默忽略、随后在坏库上"重建"却仍复发的根因之一。
+/// 返回成功隔离（原路径已不存在）的目标路径列表，供重建后尽力清理。
+fn move_db_files_aside(db_path: &Path) -> Vec<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let candidates = [
+        db_path.to_path_buf(),
+        db_path.with_extension("db-wal"),
+        db_path.with_extension("db-shm"),
+    ];
+    let mut moved = Vec::new();
+    for p in candidates {
+        if !p.exists() {
+            continue;
+        }
+        let file_name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let dest = p.with_file_name(format!("{}.corrupt-{}", file_name, stamp));
+        let mut renamed = false;
+        for _ in 0..3 {
+            match std::fs::rename(&p, &dest) {
+                Ok(()) => {
+                    renamed = true;
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(150)),
+            }
+        }
+        if renamed {
+            moved.push(dest);
+        } else {
+            // 极端情况下重命名也失败（目录权限/杀软锁目录）：退回删除兜底
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    moved
 }
 
 /// 判断文件路径是否为测试文件
@@ -350,16 +435,17 @@ impl CodeGraph {
         .is_ok()
     }
 
-    /// 打开项目；若已存在但数据库损坏（如 FTS 索引损坏），自动删除并重建索引。
+    /// 打开项目；若已存在但数据库损坏（如 FTS 索引损坏），自动换库重建索引。
     ///
     /// 解决"索引损坏后 codegraph_search 全部失败、模型从此放弃使用 CodeGraph"
     /// 的根因：原 `init_or_open` 只检测 db 文件存在，把损坏库当成好的直接打开。
     ///
+    /// 健康探测结果按 db 路径缓存 60 秒，避免每个工具调用都做一次全页
+    /// quick_check + FTS 全量 integrity-check（大库上是秒级开销）。
+    ///
     /// **注意**：重建是全量索引，耗时随项目规模递增，应在独立线程中调用。
     pub fn open_self_healing(project_root: impl AsRef<Path>) -> CodeGraphResult<Self> {
         let root = project_root.as_ref().to_path_buf();
-        let codegraph_dir = get_codegraph_dir(&root);
-        let db_path = get_database_path(&root);
 
         // 未初始化 → 正常初始化
         if !is_initialized(&root) {
@@ -368,29 +454,82 @@ impl CodeGraph {
             return Ok(cg);
         }
 
-        // 已存在：先探测健康度
-        let healthy = Self::open(&root).map(|cg| cg.is_healthy()).unwrap_or(false);
-        if healthy {
+        // 已存在：先探测健康度（带短 TTL 缓存）
+        if probe_healthy_cached(&root) {
             return Self::open(&root);
         }
 
-        // 损坏：删除遗留 db（含 WAL/shm），重建
-        tracing::warn!(
-            "CodeGraph 数据库损坏（FTS/查询不可用），自动删除重建: {}",
-            db_path.display()
-        );
-        // R2-FIX：删除必须在写锁内进行——否则后台索引器/自动同步若正在写，删掉一个
-        // 被占用的 db/WAL 会把活连接的文件撕毁，反而制造更大损坏。
-        {
-            let _guard = CODEGRAPH_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = std::fs::remove_file(&db_path);
-            let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
-            let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+        Self::force_rebuild(&root)
+    }
+
+    /// 强制换库重建（跳过健康缓存）。供查询工具在多次瞬时退避重试仍命中
+    /// 损坏错误后兜底调用；同样由 [`Self::open_self_healing`] 在探测失败时调用。
+    ///
+    /// 流程（全部在按 db 路径串行的重建锁内，杜绝并发重建互相写坏）：
+    /// 1. 双重健康探测（可能另一个线程刚完成重建）；
+    /// 2. 排空进程内连接池（Windows 上被打开的 db 文件无法删除）；
+    /// 3. 将旧 db/-wal/-shm **重命名**到一旁（Windows 允许重命名被占用文件，
+    ///    旧句柄继续安全读到孤立文件；删除则直接 sharing violation）；
+    /// 4. 建空库 + 全量索引（此期间池槽位保持"死亡"，其他借取方阻塞等待，
+    ///    绝不会读到半成品库）；
+    /// 5. 放行连接池并尽力清理旧库文件。
+    pub fn force_rebuild(project_root: impl AsRef<Path>) -> CodeGraphResult<Self> {
+        let root = project_root.as_ref().to_path_buf();
+        let db_path = get_database_path(&root);
+        let codegraph_dir = get_codegraph_dir(&root);
+
+        crate::db::pool::with_rebuild_lock(&db_path, || -> CodeGraphResult<Self> {
+            // 双重探测：可能前一个持锁线程已完成重建
+            if is_initialized(&root) {
+                let healthy = Self::open(&root).map(|cg| cg.is_healthy()).unwrap_or(false);
+                if healthy {
+                    mark_healthy(&root);
+                    return Self::open(&root);
+                }
+            }
+
+            tracing::warn!(
+                "CodeGraph 数据库损坏（FTS/查询不可用），排空连接池并换库重建: {}",
+                db_path.display()
+            );
+
+            // 排空连接池：关闭空闲连接、等待在途查询归还。超时则放弃破坏性重建
+            // （存在长事务占用），保留现场返回错误，由上层重试/提示。
+            if !crate::db::pool::begin_rebuild(&db_path) {
+                return Err(CodeGraphError::DatabaseError(format!(
+                    "数据库损坏且连接池排空超时，已跳过自动重建: {}",
+                    db_path.display()
+                )));
+            }
+
+            // 旧库文件重命名隔离（短重试应对杀软瞬时占用）
+            let moved: Vec<PathBuf> = move_db_files_aside(&db_path);
             let _ = std::fs::create_dir_all(&codegraph_dir);
-        }
-        let cg = Self::init(&root)?;
-        let _ = cg.index_all::<fn(&IndexProgress)>(None);
-        Ok(cg)
+
+            // 建立新库并全量索引（池槽位仍处于死亡状态，其他线程借取会等待）
+            let cg = Self::init(&root)?;
+            let index_result = cg.index_all::<fn(&IndexProgress)>(None);
+
+            // 无论索引结果如何都放行连接池；索引失败时上层会报错，下次调用重新自愈
+            crate::db::pool::finish_rebuild(&db_path);
+
+            if let Err(e) = index_result {
+                tracing::warn!("CodeGraph 换库后全量索引失败: {}", e);
+            }
+
+            // 尽力清理已隔离的旧库文件（可能仍被其他进程句柄占用，失败不影响新库）
+            for old in moved {
+                for _ in 0..2 {
+                    if std::fs::remove_file(&old).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+
+            mark_healthy(&root);
+            Ok(cg)
+        })
     }
 
     /// 初始化或打开（幂等：已存在则打开，不存在则创建）
@@ -401,6 +540,12 @@ impl CodeGraph {
         } else {
             Self::init(root)
         }
+    }
+
+    /// 消费自身并丢弃底层连接（不归还池）。查询命中 SQLite 损坏后做退避
+    /// 重试前调用，确保重试拿到的是全新连接而非同一条坏连接。
+    pub fn discard(self) {
+        self.db.discard();
     }
 
     /// 获取项目根路径
@@ -974,7 +1119,9 @@ mod tests {
         // 1) 完好库上 integrity-check 通过（is_healthy == true）
         assert!(is_healthy_fresh(tmp.path()));
 
-        // 2) 用零字节重写 db + wal 前段，模拟 torn write，注入 "malformed" 损坏
+        // 2) 用零字节重写 db + wal 前段，模拟 torn write，注入 "malformed" 损坏。
+        //    写前先排空池连接（健康断言借出的连接可能仍在池中打开该文件）。
+        drain_pooled_connections(tmp.path());
         let db_path = get_database_path(tmp.path());
         let garbage = vec![0u8; 2048];
         let _ = std::fs::write(&db_path, &garbage);
@@ -992,6 +1139,18 @@ mod tests {
     /// 用独立连接打开项目根并探测健康度
     fn is_healthy_fresh(root: &std::path::Path) -> bool {
         CodeGraph::open(root).map(|cg| cg.is_healthy()).unwrap_or(false)
+    }
+
+    /// 文件级损坏注入前调用：关闭该项目在进程连接池中的全部空闲连接。
+    ///
+    /// 并行测试进程里连接池开关可能已被其他用例打开；若不排空，被零字节
+    /// 重写的主库页仍可能被池内旧连接的有效 WAL 快照"掩盖"，导致损坏探测
+    /// 断言抖动。生产路径上等价的排空由 force_rebuild → begin_rebuild 完成。
+    fn drain_pooled_connections(root: &std::path::Path) {
+        let db_path = get_database_path(root);
+        if crate::db::pool::begin_rebuild(&db_path) {
+            crate::db::pool::finish_rebuild(&db_path);
+        }
     }
 
     #[test]
@@ -1027,6 +1186,8 @@ mod tests {
                 *b = 0;
             }
         }
+        // 写回损坏字节前排空池连接，避免旧连接的有效 WAL 快照掩盖主表页损坏
+        drain_pooled_connections(tmp.path());
         std::fs::write(&db_path, &bytes).unwrap();
 
         // 主表页损坏 → is_healthy 判为不健康（即便文件头完好、可正常 open）
@@ -1041,6 +1202,83 @@ mod tests {
             .search("find_user", &SearchOptions::default())
             .unwrap();
         assert!(results.iter().any(|r| r.node.name == "find_user"));
+    }
+
+    #[test]
+    fn test_force_rebuild_replaces_corrupt_db_and_cleans_aside() {
+        // 回归 2026-09-18 11:36 事故场景的兜底路径：查询连续命中损坏后
+        // force_rebuild 排空池 → 旧库重命名隔离 → 全量重建 → 旧文件清理。
+        let (tmp, cg) = setup_project();
+        std::fs::write(
+            tmp.path().join("svc.rs"),
+            "pub fn rebuild_target() { let _ = 1 + 1; }",
+        )
+        .unwrap();
+        cg.index_all(None::<fn(&IndexProgress)>).unwrap();
+        drop(cg);
+
+        // 健康断言一次（同时验证 TTL 缓存不影响 force 路径），随后破坏库文件
+        assert!(is_healthy_fresh(tmp.path()));
+        drain_pooled_connections(tmp.path());
+        let db_path = get_database_path(tmp.path());
+        std::fs::write(&db_path, vec![0u8; 2048]).unwrap();
+
+        // force_rebuild 不经健康缓存，必须完成换库重建
+        let rebuilt = CodeGraph::force_rebuild(tmp.path()).unwrap();
+        let results = rebuilt
+            .search("rebuild_target", &SearchOptions::default())
+            .unwrap();
+        assert!(
+            results.iter().any(|r| r.node.name == "rebuild_target"),
+            "重建后应能搜索到源文件中的符号"
+        );
+        drop(rebuilt);
+
+        // 新库健康；隔离的 .corrupt-* 旧文件被尽力清理
+        assert!(is_healthy_fresh(tmp.path()));
+        let leftovers: Vec<_> = std::fs::read_dir(get_codegraph_dir(tmp.path()))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt-"))
+            .collect();
+        assert!(leftovers.is_empty(), "旧库隔离文件应被清理: {:?}", leftovers);
+    }
+
+    #[test]
+    fn test_concurrent_search_hammer_with_pool_enabled() {
+        // 连接池根因回归：8 个线程并发高频「打开→FTS 查询→关闭」200 轮，
+        // 复刻 11:35 事故时 spawn_blocking 多线程短连接开关场景。
+        // 连接池启用后不应出现死锁/panic，且全部查询成功（无 malformed）。
+        crate::db::pool::enable();
+        let (tmp, cg) = setup_project();
+        std::fs::write(
+            tmp.path().join("hammer.rs"),
+            "pub fn hammer_entry() { let _ = hammer_helper(); }\npub fn hammer_helper() {}\n",
+        )
+        .unwrap();
+        cg.index_all(None::<fn(&IndexProgress)>).unwrap();
+        drop(cg);
+
+        let root = tmp.path().to_path_buf();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = barrier.clone();
+            let r = root.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..200 {
+                    let cg = CodeGraph::open(&r).expect("并发打开不应失败");
+                    let results = cg
+                        .search("hammer", &SearchOptions::default())
+                        .expect("并发查询不应出现 malformed");
+                    assert!(!results.is_empty());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("查询线程不应 panic");
+        }
     }
 
     #[test]

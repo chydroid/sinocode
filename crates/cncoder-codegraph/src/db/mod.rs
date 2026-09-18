@@ -5,14 +5,37 @@
 pub mod schema;
 pub mod queries;
 pub mod models;
+pub mod pool;
 
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use crate::error::{CodeGraphError, CodeGraphResult};
 
+/// 内部连接持有方式：直接连接（测试/池未启用）或池租约（生产常驻复用）。
+enum ConnHolder {
+    Direct(Connection),
+    Pooled(pool::PoolLease),
+}
+
+impl ConnHolder {
+    fn get(&self) -> &Connection {
+        match self {
+            ConnHolder::Direct(c) => c,
+            ConnHolder::Pooled(l) => l,
+        }
+    }
+
+    /// 立即关闭且不归还连接池（连接命中不可恢复错误时使用）
+    fn discard(self) {
+        if let ConnHolder::Pooled(l) = self {
+            l.discard();
+        }
+    }
+}
+
 /// SQLite 数据库连接管理器
 pub struct DatabaseConnection {
-    conn: Connection,
+    conn: ConnHolder,
     db_path: PathBuf,
 }
 
@@ -23,17 +46,24 @@ impl DatabaseConnection {
             std::fs::create_dir_all(parent)?;
         }
 
-        let conn = Connection::open(db_path)?;
-        let db = Self {
-            conn,
-            db_path: db_path.to_path_buf(),
+        // 新库走「初始化 pragma」（需要把 journal_mode 持久写为 WAL），
+        // 不经过池复用——池里不可能存在一个尚未建表的同名连接。
+        let raw = Connection::open(db_path)?;
+        apply_init_pragmas(&raw)?;
+        raw.execute_batch(schema::SCHEMA_SQL)?;
+
+        let holder = if pool::is_enabled() {
+            // 建表完成后立刻归还池，后续工具调用复用同一连接，避免首查即短连接抖动
+            ConnHolder::Pooled(pool::wrap_initialized(db_path, raw)?)
+        } else {
+            ConnHolder::Direct(raw)
         };
 
-        db.configure_pragmas()?;
-        db.conn.execute_batch(schema::SCHEMA_SQL)?;
-
         tracing::info!("CodeGraph 数据库已初始化: {}", db_path.display());
-        Ok(db)
+        Ok(Self {
+            conn: holder,
+            db_path: db_path.to_path_buf(),
+        })
     }
 
     /// 打开现有数据库
@@ -45,14 +75,18 @@ impl DatabaseConnection {
             )));
         }
 
-        let conn = Connection::open(db_path)?;
-        let db = Self {
-            conn,
-            db_path: db_path.to_path_buf(),
+        let holder = if pool::is_enabled() {
+            ConnHolder::Pooled(pool::acquire(db_path, apply_runtime_pragmas)?)
+        } else {
+            let raw = Connection::open(db_path)?;
+            apply_runtime_pragmas(&raw)?;
+            ConnHolder::Direct(raw)
         };
 
-        db.configure_pragmas()?;
-        Ok(db)
+        Ok(Self {
+            conn: holder,
+            db_path: db_path.to_path_buf(),
+        })
     }
 
     /// 初始化或打开（自动判断）
@@ -64,25 +98,14 @@ impl DatabaseConnection {
         }
     }
 
-    fn configure_pragmas(&self) -> CodeGraphResult<()> {
-        self.conn.pragma_update(None, "busy_timeout", 5000)?;
-        self.conn.pragma_update(None, "foreign_keys", "ON")?;
-        self.conn.pragma_update(None, "journal_mode", "WAL")?;
-        self.conn.pragma_update(None, "synchronous", "NORMAL")?;
-        self.conn.pragma_update(None, "cache_size", -64000)?;
-        self.conn.pragma_update(None, "temp_store", "MEMORY")?;
-        // R47-根因修复：禁用 mmap（mmap_size=0）。
-        // 背景全量索引/增量同步会在会话运行时与 codegraph_search 并发写同一 SQLite 文件。
-        // 此前的 mmap_size=256MB 使读连接把 db 页映射进内存；当并发写方通过 WAL 提交/checkpoint
-        // 时，只读方映射到的旧页变脏，会在查询期暴露为反复出现的 `database disk image is malformed`
-        // （即便 open_self_healing 重建，重建的同时又被背景写方重新写坏，故"自愈后仍复发"）。
-        // WAL 本身给只读方一致快照，无需 mmap 也不会阻塞；禁用 mmap 彻底消除该抖动性损坏来源。
-        self.conn.pragma_update(None, "mmap_size", 0)?;
-        Ok(())
+    /// 消费自身并立即关闭连接，不归还池（连接命中 SQLite 损坏等不可恢复错误后，
+    /// 避免坏连接被后续重试复用）
+    pub fn discard(self) {
+        self.conn.discard();
     }
 
     pub fn connection(&self) -> &Connection {
-        &self.conn
+        self.conn.get()
     }
 
     pub fn db_path(&self) -> &Path {
@@ -93,6 +116,40 @@ impl DatabaseConnection {
     pub fn db_size(&self) -> u64 {
         std::fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0)
     }
+}
+
+/// 新建数据库时的 pragma：journal_mode=WAL 是**持久属性**，仅在建库时写一次。
+/// 历史上每次 open 都执行 `PRAGMA journal_mode=WAL`，该语句需要排他锁、
+/// 高频短连接场景下放大锁竞争与 -wal/-shm 抖动（参见 pool 模块根因说明）。
+fn apply_init_pragmas(conn: &Connection) -> CodeGraphResult<()> {
+    conn.pragma_update(None, "busy_timeout", 30000)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    apply_runtime_pragmas(conn)?;
+    Ok(())
+}
+
+/// 每次连接（含池内新连接）的运行时 pragma。
+/// journal_mode 已在建库时持久化，这里仅在发现当前不是 WAL（如老版本
+/// 建库/被外部工具改写）时补设一次，正常路径零锁开销。
+fn apply_runtime_pragmas(conn: &Connection) -> CodeGraphResult<()> {
+    conn.pragma_update(None, "busy_timeout", 30000)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+    }
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "cache_size", -64000)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    // R47-根因修复：禁用 mmap（mmap_size=0）。
+    // 背景全量索引/增量同步会在会话运行时与 codegraph_search 并发写同一 SQLite 文件。
+    // 此前的 mmap_size=256MB 使读连接把 db 页映射进内存；当并发写方通过 WAL 提交/checkpoint
+    // 时，只读方映射到的旧页变脏，会在查询期暴露为反复出现的 `database disk image is malformed`
+    // （即便 open_self_healing 重建，重建的同时又被背景写方重新写坏，故"自愈后仍复发"）。
+    // WAL 本身给只读方一致快照，无需 mmap 也不会阻塞；禁用 mmap 彻底消除该抖动性损坏来源。
+    conn.pragma_update(None, "mmap_size", 0)?;
+    Ok(())
 }
 
 #[cfg(test)]

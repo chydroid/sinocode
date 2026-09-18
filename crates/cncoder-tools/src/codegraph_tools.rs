@@ -443,6 +443,12 @@ pub fn register_codegraph_tools(registry: &ToolRegistry) -> ToolResult<()> {
 // 辅助函数
 // =============================================================================
 
+/// 启用进程级 CodeGraph SQLite 连接池。CLI/GUI 入口应在启动早期调用一次，
+/// 消除 WAL 短连接高频开关在 Windows 上的瞬时 `database disk image is malformed`。
+pub fn enable_connection_pool() {
+    cncoder_codegraph::db::pool::enable();
+}
+
 /// 判断错误是否为 SQLite 索引损坏型错误（database disk image is malformed / corrupt）。
 /// 这类错误通常由后台索引并发写入中断导致 FTS 索引页损坏，是"运行期"才暴露的，
 /// 打开时的 is_healthy() 探测可能恰好未命中损坏页，故必须在此针对性识别并触发自愈。
@@ -454,32 +460,66 @@ fn is_sqlite_corrupt_err(err: &dyn std::fmt::Display) -> bool {
         || msg.contains("corrupt")
 }
 
-/// 打开 CodeGraph 后执行一次查询；若查询命中 SQLite 损坏（database disk image is malformed /
-/// corrupt），丢弃当前句柄并自愈重开后重试一次。
+/// 打开 CodeGraph 后执行查询，对 SQLite 瞬时损坏做分级自愈。
 ///
-/// 根因：损坏常是**运行期**才暴露的——`open_self_healing` 打开时的健康度探测（
-/// `PRAGMA quick_check` + FTS `integrity-check`）可能恰好未命中损坏页，真正执行查询
-/// （FTS MATCH / 主表遍历）时才抛 `database disk image is malformed`。此前仅
-/// `codegraph_search` 在查询处做了自愈重试，`codegraph_explore`/`codegraph_callers` 等
-/// 其余查询工具都是裸调，命中损坏便直接失败返回给模型（模型只能手动 `codegraph_init --force`
-/// 重建）。本函数把「开库 + 查询 + 自愈重试」收敛到一处，供各查询工具统一复用，
-/// 根治"打开时探测未命中、查询时才损坏导致工具偶发失败"的问题。
+/// 背景（2026-09-18 11:36 事故）：健康库（事后 integrity_check 全 ok）在
+/// WAL 短连接高频开关 + Windows 杀软扫描的窄竞争窗口中会**瞬时**抛
+/// `database disk image is malformed`，同一连接稍后查询即恢复。
+///
+/// 分级策略（既不浪费全量重建，也不放过真损坏）：
+/// 1. **瞬时退避重试**：命中损坏错误后丢弃坏连接（不归还池），间隔
+///    150ms / 450ms 各用全新连接重试一次——覆盖杀软/WAL 抖动；
+/// 2. **强制换库重建兜底**：连续 3 次均损坏说明不是瞬时抖动，调用
+///    `force_rebuild` 排空连接池、隔离旧库、全量重建后再试一次。
+///
+/// 此前 codegraph_explore/codegraph_callers 等查询工具裸调，命中损坏便
+/// 直接失败返回给模型；本函数把「开库 + 查询 + 分级自愈」收敛到一处。
 fn run_codegraph_query<T>(
     working_dir: &str,
     query: impl Fn(&CodeGraph) -> Result<T, String>,
 ) -> Result<T, String> {
-    let cg = open_codegraph(working_dir)?;
-    match query(&cg) {
-        Ok(v) => Ok(v),
-        Err(e) if is_sqlite_corrupt_err(&e) => {
-            // 自愈重试：此刻损坏已能被 is_healthy（open_self_healing）检测到 → 自动删库重建后重试一次。
-            // 重建是全量索引，耗时随项目规模递增，但只在该工具调用内发生，可接受。
-            drop(cg);
-            let cg = open_codegraph(working_dir)?;
-            query(&cg)
+    const TRANSIENT_BACKOFF_MS: [u64; 2] = [150, 450];
+    const TOTAL_ATTEMPTS: usize = 1 + TRANSIENT_BACKOFF_MS.len();
+
+    let mut cg: Option<CodeGraph> = Some(open_codegraph(working_dir)?);
+    let mut last_err = String::new();
+    for (attempt, delay_ms) in std::iter::once(0u64)
+        .chain(TRANSIENT_BACKOFF_MS.iter().copied())
+        .enumerate()
+    {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         }
-        Err(e) => Err(e),
+        let current = cg.take().expect("codegraph handle must be present");
+        match query(&current) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if !is_sqlite_corrupt_err(&e) {
+                    return Err(e);
+                }
+                last_err = e;
+                // 丢弃坏连接（不归还池），下一轮以全新连接重试
+                current.discard();
+                if attempt < TOTAL_ATTEMPTS - 1 {
+                    cg = Some(match open_codegraph(working_dir) {
+                        Ok(c) => c,
+                        Err(open_err) => return Err(open_err),
+                    });
+                }
+            }
+        }
     }
+
+    // 连续 3 次损坏：强制换库重建后最后尝试一次
+    tracing::warn!(
+        "codegraph 查询连续命中 SQLite 损坏，触发强制换库重建: {}（末次错误: {}）",
+        working_dir,
+        last_err
+    );
+    let root = PathBuf::from(working_dir);
+    CodeGraph::force_rebuild(&root).map_err(|e| format!("索引损坏且自动重建失败: {}", e))?;
+    let cg = open_codegraph(working_dir)?;
+    query(&cg)
 }
 
 /// 从工作目录打开 CodeGraph，未初始化时返回友好错误
@@ -826,8 +866,6 @@ pub async fn execute_codegraph_search(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
-
         let kinds: Vec<NodeKind> = match kind_str {
             Some(s) => match s.parse::<NodeKind>() {
                 Ok(k) => vec![k],
@@ -842,40 +880,30 @@ pub async fn execute_codegraph_search(
             ..Default::default()
         };
 
-        let results = match cg.search(&query, &options) {
-            Ok(r) => r,
-            Err(e) if is_sqlite_corrupt_err(&e) => {
-                // 运行期自愈：查询命中 SQLite 损坏（database disk image is malformed /
-                // corrupt）时，丢弃当前句柄并重开。open_self_healing 在重开时会
-                // 再次探测 FTS 健康度，此刻损坏可被检测到 → 自动删除数据库并全量重建。
-                // 解决"工具调用期间后台索引并发写入导致 FTS 中途损坏、codegraph_search
-                // 反复失败"的根因，把不可恢复的失败转变为自愈后的单次重试。
-                drop(cg);
-                let cg = open_codegraph(&working_dir)?;
-                cg.search(&query, &options)
-                    .map_err(|e2| format!("搜索失败: {}", e2))?
-            }
-            Err(e) => return Err(format!("搜索失败: {}", e)),
-        };
+        run_codegraph_query(&working_dir, |cg| {
+            let results = cg
+                .search(&query, &options)
+                .map_err(|e| format!("搜索失败: {}", e))?;
 
-        if results.is_empty() {
-            return Ok(format!("未找到匹配 '{}' 的符号。", query));
-        }
-
-        let mut lines = Vec::new();
-        lines.push(format!("# 搜索结果: '{}' ({} 个匹配)\n", query, results.len()));
-        for r in &results {
-            lines.push(format_node_brief(&r.node));
-            if r.score > 0.0 {
-                lines.push(format!("  - 相关度: {:.2}", r.score));
+            if results.is_empty() {
+                return Ok(format!("未找到匹配 '{}' 的符号。", query));
             }
-            if let Some(ref sig) = r.node.signature {
-                if !sig.is_empty() {
-                    lines.push(format!("  - 签名: `{}`", sig));
+
+            let mut lines = Vec::new();
+            lines.push(format!("# 搜索结果: '{}' ({} 个匹配)\n", query, results.len()));
+            for r in &results {
+                lines.push(format_node_brief(&r.node));
+                if r.score > 0.0 {
+                    lines.push(format!("  - 相关度: {:.2}", r.score));
+                }
+                if let Some(ref sig) = r.node.signature {
+                    if !sig.is_empty() {
+                        lines.push(format!("  - 签名: `{}`", sig));
+                    }
                 }
             }
-        }
-        Ok(lines.join("\n"))
+            Ok(lines.join("\n"))
+        })
     })
     .await
     .map_err(|e| ToolError::ExecutionFailed {
@@ -995,30 +1023,31 @@ pub async fn execute_codegraph_impact(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
-        let subgraph = cg
-            .get_impact_radius(&node_id, max_depth)
-            .map_err(|e| format!("影响分析失败: {}", e))?;
+        run_codegraph_query(&working_dir, |cg| {
+            let subgraph = cg
+                .get_impact_radius(&node_id, max_depth)
+                .map_err(|e| format!("影响分析失败: {}", e))?;
 
-        let mut lines = Vec::new();
-        lines.push("# 影响半径分析\n".to_string());
-        lines.push(format!("- 起始节点: `{}`", node_id));
-        lines.push(format!("- 受影响节点: {}", subgraph.nodes.len()));
-        lines.push(format!("- 关联边: {}", subgraph.edges.len()));
+            let mut lines = Vec::new();
+            lines.push("# 影响半径分析\n".to_string());
+            lines.push(format!("- 起始节点: `{}`", node_id));
+            lines.push(format!("- 受影响节点: {}", subgraph.nodes.len()));
+            lines.push(format!("- 关联边: {}", subgraph.edges.len()));
 
-        if !subgraph.nodes.is_empty() {
-            lines.push("\n**受影响节点:**".to_string());
-            let mut nodes: Vec<&Node> = subgraph.nodes.values().collect();
-            nodes.sort_by_key(|n| (n.file_path.clone(), n.start_line));
-            for n in nodes.iter().take(50) {
-                lines.push(format_node_brief(n));
+            if !subgraph.nodes.is_empty() {
+                lines.push("\n**受影响节点:**".to_string());
+                let mut nodes: Vec<&Node> = subgraph.nodes.values().collect();
+                nodes.sort_by_key(|n| (n.file_path.clone(), n.start_line));
+                for n in nodes.iter().take(50) {
+                    lines.push(format_node_brief(n));
+                }
+                if nodes.len() > 50 {
+                    lines.push(format!("- ... 还有 {} 个节点", nodes.len() - 50));
+                }
             }
-            if nodes.len() > 50 {
-                lines.push(format!("- ... 还有 {} 个节点", nodes.len() - 50));
-            }
-        }
 
-        Ok(lines.join("\n"))
+            Ok(lines.join("\n"))
+        })
     })
     .await
     .map_err(|e| ToolError::ExecutionFailed {
@@ -1052,9 +1081,8 @@ pub async fn execute_codegraph_node(
     }
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
-
-        if let Some(id) = node_id {
+        run_codegraph_query(&working_dir, |cg| {
+        if let Some(id) = node_id.clone() {
             let node = cg
                 .get_node(&id)
                 .map_err(|e| format!("查询节点失败: {}", e))?;
@@ -1103,7 +1131,7 @@ pub async fn execute_codegraph_node(
                     Err(msg)
                 }
             }
-        } else if let Some(fp) = file_path {
+        } else if let Some(fp) = file_path.clone() {
             let q = cg.queries();
             // R9-IMPROVE-010 (TOOLS-020): 规范化 file_path，与 execute_test_affected 一致。
             // 此前直接将用户输入（可能是绝对路径或含 \ 的 Windows 路径）传给
@@ -1139,6 +1167,7 @@ pub async fn execute_codegraph_node(
         } else {
             Err("需要提供 node_id 或 file_path 参数".to_string())
         }
+        })
     })
     .await
     .map_err(|e| ToolError::ExecutionFailed {
@@ -1228,7 +1257,7 @@ pub async fn execute_codegraph_status(
             );
         }
 
-        let cg = CodeGraph::open(&root).map_err(|e| format!("打开 CodeGraph 失败: {}", e))?;
+        run_codegraph_query(&working_dir, |cg| {
         let stats = cg.get_stats().map_err(|e| format!("获取统计失败: {}", e))?;
 
         let mut lines = Vec::new();
@@ -1264,6 +1293,7 @@ pub async fn execute_codegraph_status(
         }
 
         Ok(lines.join("\n"))
+        })
     })
     .await
     .map_err(|e| ToolError::ExecutionFailed {
@@ -1286,7 +1316,7 @@ pub async fn execute_codegraph_files(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
+        run_codegraph_query(&working_dir, |cg| {
         let files = cg.get_files().map_err(|e| format!("获取文件列表失败: {}", e))?;
 
         let filtered: Vec<_> = match &lang_filter {
@@ -1306,7 +1336,7 @@ pub async fn execute_codegraph_files(
         if filtered.is_empty() {
             return Ok(format!(
                 "未找到已索引的文件{}。",
-                lang_filter.map(|l| format!("（语言: {}）", l)).unwrap_or_default()
+                lang_filter.clone().map(|l| format!("（语言: {}）", l)).unwrap_or_default()
             ));
         }
 
@@ -1328,6 +1358,7 @@ pub async fn execute_codegraph_files(
         }
 
         Ok(lines.join("\n"))
+        })
     })
     .await
     .map_err(|e| ToolError::ExecutionFailed {
@@ -1444,7 +1475,7 @@ pub async fn execute_codegraph_dead_code(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
+        run_codegraph_query(&working_dir, |cg| {
         let dead = cg
             .find_dead_code(&kinds)
             .map_err(|e| format!("死代码检测失败: {}", e))?;
@@ -1457,6 +1488,7 @@ pub async fn execute_codegraph_dead_code(
             lines.push(format_node_brief(n));
         }
         Ok(lines.join("\n"))
+        })
     })
     .await
     .map_err(|e| ToolError::ExecutionFailed {
@@ -1481,7 +1513,7 @@ pub async fn execute_codegraph_circular(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
+        run_codegraph_query(&working_dir, |cg| {
         let cycles = cg
             .find_circular_dependencies()
             .map_err(|e| format!("循环依赖检测失败: {}", e))?;
@@ -1494,6 +1526,7 @@ pub async fn execute_codegraph_circular(
             lines.push(format!("{}. {}", i + 1, cycle.join(" → ")));
         }
         Ok(lines.join("\n"))
+        })
     })
     .await
     .map_err(|e| ToolError::ExecutionFailed {
@@ -1665,7 +1698,7 @@ pub async fn execute_codegraph_trace(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
+        run_codegraph_query(&working_dir, |cg| {
         let sg = cg
             .get_call_graph(&node_id, depth)
             .map_err(|e| format!("追踪调用图失败: {}", e))?;
@@ -1675,6 +1708,7 @@ pub async fn execute_codegraph_trace(
             depth
         ));
         Ok(output)
+        })
     })
     .await
     .map_err(|e| ToolError::ExecutionFailed {
@@ -3451,6 +3485,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_run_codegraph_query_transient_corrupt_retries_then_succeeds() {
+        // 回归 2026-09-18 11:36：健康库瞬时 `database disk image is malformed`
+        // 不应直接失败——前 2 次损坏经退避后第 3 次成功，且不得触发删库重建。
+        let (_tmp, wd) = setup_cg_fixture().await;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let result = run_codegraph_query(&wd, |_cg| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                Err("SQLite 错误: database disk image is malformed".to_string())
+            } else {
+                Ok(7u32)
+            }
+        });
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "应恰好尝试 3 次");
+    }
+
+    #[tokio::test]
     async fn test_all_codegraph_tools_end_to_end() {
         let (_tmp, wd) = setup_cg_fixture().await;
         let context = ToolContext {
@@ -3673,7 +3726,7 @@ pub async fn execute_codegraph_uncovered(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
+        run_codegraph_query(&working_dir, |cg| {
         let uncovered = cg
             .find_uncovered_functions()
             .map_err(|e| format!("未测试函数检测失败: {}", e))?;
@@ -3695,6 +3748,7 @@ pub async fn execute_codegraph_uncovered(
             lines.push(format!("… 其余 {} 个（可提高 limit 查看）", uncovered.len() - limit));
         }
         Ok(lines.join("\n"))
+        })
     })
     .await
     .map_err(|e| ToolError::ExecutionFailed {
@@ -3719,9 +3773,10 @@ pub async fn execute_codegraph_report(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
-        cg.generate_architecture_report()
-            .map_err(|e| format!("生成架构报告失败: {}", e))
+        run_codegraph_query(&working_dir, |cg| {
+            cg.generate_architecture_report()
+                .map_err(|e| format!("生成架构报告失败: {}", e))
+        })
     })
     .await
     .map_err(|e| ToolError::ExecutionFailed {
@@ -3756,7 +3811,7 @@ pub async fn execute_codegraph_arch_diff(
     let working_dir = context.working_dir.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let cg = open_codegraph(&working_dir)?;
+        run_codegraph_query(&working_dir, |cg| {
         let report = cg
             .arch_diff(&base, &head)
             .map_err(|e| format!("架构漂移对比失败: {}", e))?;
@@ -3788,6 +3843,7 @@ pub async fn execute_codegraph_arch_diff(
             lines.push("\n本次变更未触及现有循环依赖 ✔".to_string());
         }
         Ok(lines.join("\n"))
+        })
     })
     .await
     .map_err(|e| ToolError::ExecutionFailed {

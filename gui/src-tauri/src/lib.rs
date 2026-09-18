@@ -11056,6 +11056,11 @@ fn clean_old_logs(log_dir: &std::path::Path, max_weeks: u32) {
 
 /// Tauri 应用入口
 pub fn run() {
+    // 启用 CodeGraph 进程级 SQLite 连接池（须在任何 codegraph 连接打开之前）：
+    // 常驻复用连接，消除 WAL「最后连接关闭即 checkpoint/删 -wal/-shm」抖动，
+    // 根治 Windows 上健康库偶发 `database disk image is malformed` 的瞬时失败。
+    cncoder_codegraph::db::pool::enable();
+
     // 修正代理环境变量：系统代理环境变量可能存在格式错误（如 http://http://127.0.0.1:port），
     // reqwest 会读取这些变量并失败，需要在应用启动时修正
     for key in &["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {

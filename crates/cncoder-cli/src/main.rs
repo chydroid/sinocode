@@ -5772,6 +5772,11 @@ fn cli_color(s: &str, code: &str) -> String {
 
 #[tokio::main]
 async fn main() {
+    // 启用 CodeGraph 进程级 SQLite 连接池（须在任何 codegraph 连接打开之前）：
+    // 消除 WAL 短连接高频开关在 Windows 上触发的瞬时
+    // `database disk image is malformed`。
+    cncoder_tools::codegraph_tools::enable_connection_pool();
+
     // ── Panic 钩子：捕获 panic 并暂停，防止双击闪退 ──
     let default_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

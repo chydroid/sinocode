@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.330] - 2026-09-18
+
+### 修复
+- **codegraph 健康库偶发 `database disk image is malformed`（根因清零）**：11:36 会话中 codegraph_explore 对一个事后 `PRAGMA integrity_check` 与 FTS5 `integrity-check` 全部 ok 的健康库报 malformed（此前 22:10、08:42 已复发 3 次）。
+  - 根因：WAL 模式下每个工具调用都新建/关闭一条 SQLite 连接，**最后一个连接关闭会触发 checkpoint 并删除 -wal/-shm**；启动初期多线程高频短连接开关使这两个文件反复创建/删除，在 Windows 上与实时杀软扫描、WAL 热恢复形成窄竞争窗口，瞬时读到不一致状态即报 malformed——与磁盘数据无关。
+  - 新增**进程级常驻连接池**（[pool.rs](crates/cncoder-codegraph/src/db/pool.rs)，GUI/CLI 启动时启用）：同库连接复用、不再随工具调用关闭，消除"最后连接"抖动；每库空闲上限 6、最多 4 个项目 LRU、槽位随 db 路径失效自动清理。
+  - 自愈重建重构：重建前**排空池内全部连接并等待在途查询归还**（Windows 无法删除打开的文件），旧 db/-wal/-shm 改为**重命名隔离**（旧句柄安全读到孤立文件，绕开 sharing violation）后建新库+全量索引，完成再放行等待中的借取方；按 db 路径的重建串行锁杜绝并发重建互相写坏；健康探测结果 60 秒 TTL 缓存，避免每次工具调用全页扫描。
+  - 查询层分级自愈：瞬时损坏先丢弃坏连接并以 150ms/450ms 退避、用全新连接重试 2 次；连续 3 次才判定真损坏并强制换库重建，杜绝"健康库瞬时抖动→全量重建"的浪费与二次风险。search/explore/node/callers/callees/impact/files/status/dead_code/circular/trace/report/arch_diff/uncovered 全部查询工具统一走该入口。
+  - busy_timeout 5s→30s；journal_mode=WAL 仅建库时持久写一次，打开连接不再重复加锁切换。
+  - 新增回归测试：连接池借还/排空等待、force_rebuild 换库恢复与旧文件清理、8 线程×200 轮并发查询无死锁无 malformed、瞬时损坏 2 次后重试成功。
+
 ## [CLI/GUI 1.0.329] - 2026-09-18
 
 ### 综合修复
