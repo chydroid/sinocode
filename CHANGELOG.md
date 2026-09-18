@@ -4,6 +4,14 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.335] - 2026-09-18
+
+### 修复
+- **`set_config` match 完全遗漏 `feishu_*` key——飞书功能从 v1.0.309 上线以来所有配置修改都被静默拒绝**：前端 `FeishuSettingsSection` 通过 `onFieldChange` 调 `invoke('set_config', { key, value: String(value) })` 传 `feishu_enabled` / `feishu_app_id` / `feishu_app_secret` / `feishu_target_open_id` / `feishu_timeout_minutes` 这 5 个 key，但 set_config 的 Rust match 只处理了 default_model / default_provider / sandbox / agent 等配置项，**没有任何 feishu_* case**。所有飞书配置修改直接走到 `_ => return Err("未知的配置项")` 分支。前端 `void invoke()` 吞掉错误用户看不到，导致飞书配置从未持久化、WS 长连接永远不会启动（ConfigWatcher 热重载时读不到 feishu_enabled=true）。补上 5 个 feishu_ case：enabled 用 bool parse，timeout_minutes 用 u64 parse + clamp [5,1440]，其余三个 String 直接赋值。这是飞书双向通知功能从上线以来就存在的核心根因，所有之前的引导/热重载修复都没触及到——因为配置根本没存下去。
+
+### 改动文件
+- gui/src-tauri/src/lib.rs（set_config match 补 5 个 feishu_* case）
+
 ## [CLI/GUI 1.0.334] - 2026-09-18
 
 ### 修复

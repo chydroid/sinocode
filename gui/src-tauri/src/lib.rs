@@ -6685,6 +6685,34 @@ async fn set_config(
             }
             config.general.reasoning_preview_len = len;
         }
+        // ── R-v1.0.334: 飞书双向通知配置项 ──
+        // 这些 key 自 v1.0.309 飞书功能上线起就在 GeneralConfig 中存在，
+        // 但 set_config 的 match 此前遗漏了处理，所有 feishu_* 修改被静默拒绝（前端
+        // void invoke() 吞掉 Err，用户看不到错误），导致配置从未真正持久化，
+        // ConfigWatcher 热重载也读不到 feishu_enabled=true，WS 长连接永远不会启动。
+        // 补上后，前端设置页的飞书配置修改才能真正生效。
+        "feishu_enabled" => {
+            let v: bool = value
+                .parse()
+                .map_err(|e| format!("无效的布尔值: {}", e))?;
+            config.general.feishu_enabled = v;
+        }
+        "feishu_app_id" => {
+            config.general.feishu_app_id = value;
+        }
+        "feishu_app_secret" => {
+            config.general.feishu_app_secret = value;
+        }
+        "feishu_target_open_id" => {
+            config.general.feishu_target_open_id = value;
+        }
+        "feishu_timeout_minutes" => {
+            let n: u64 = value
+                .parse()
+                .map_err(|e| format!("无效的分钟数: {}", e))?;
+            let clamped = n.clamp(5, 1440);
+            config.general.feishu_timeout_minutes = clamped;
+        }
         _ => {
             return Err(format!("未知的配置项: {}", key));
         }
