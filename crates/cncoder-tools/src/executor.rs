@@ -11916,9 +11916,16 @@ async fn execute_list_directory(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let dir_path = get_path_arg(args)?;
+    // v1.0.327：path 缺省时回退到项目工作目录（根），而非硬失败。
+    // 真实事故（2026-09-18 08:36）：模型首轮发出 {"intent":"...","recursive":false}
+    // 漏传 path，工具直接报「缺少必需的路径参数」，浪费一轮迭代。模型此时的意图
+    // 几乎总是"先看项目根目录有什么"，回退根目录既安全又符合预期。
+    let dir_path = match get_optional_path_arg(args) {
+        Some(p) if !p.trim().is_empty() => p.to_string(),
+        _ => context.working_dir.clone(),
+    };
 
-    let full_path = resolve_path(dir_path, context)?;
+    let full_path = resolve_path(&dir_path, context)?;
 
     let recursive = args
         .get("recursive")
@@ -11969,10 +11976,20 @@ async fn execute_list_directory(
         s
     };
 
+    // 缺省 path 时明确告知模型本次列的是项目根目录，避免它误以为列的是目标目录
+    let prefix = if get_optional_path_arg(args)
+        .map(|p| p.trim().is_empty())
+        .unwrap_or(true)
+    {
+        format!("（未指定 path，已默认列出项目根目录 '{}'）\n", full_path.display())
+    } else {
+        String::new()
+    };
+
     Ok(ToolExecutionResult::success(
         // 目录名通常较短，8000 字符足够约 1200 条目，避免大目录结果占满上下文
         "list_directory",
-        truncate_output_smart(&result, 8000),
+        truncate_output_smart(&format!("{prefix}{result}"), 8000),
     ))
 }
 
@@ -22163,6 +22180,30 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(err.contains("总行数 3"), "错误信息应包含实际总行数: {}", err);
         assert!(err.contains("1..=3"), "错误信息应包含合法范围: {}", err);
+    }
+
+    /// v1.0.327：list_directory 缺省 path（模型漏传）必须回退项目工作目录并成功，
+    /// 而非硬报「缺少必需的路径参数」（2026-09-18 08:36 真实失败）。
+    #[tokio::test]
+    async fn test_list_directory_missing_path_defaults_to_workdir() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(temp_dir.path().join("a.txt"), b"x").unwrap();
+        std::fs::create_dir(temp_dir.path().join("sub")).unwrap();
+
+        let context = test_context(temp_dir.path());
+
+        // 完全不传 path（事故现场参数形态：只有 intent + recursive）
+        let args = serde_json::json!({"intent": "看一下项目结构", "recursive": false});
+        let result = execute_list_directory(&args, &context).await;
+        let out = result.expect("缺省 path 不应报错").content.unwrap();
+        assert!(out.contains("a.txt"), "应列出工作目录下文件: {}", out);
+        assert!(out.contains("[DIR]") && out.contains("sub"), "应列出子目录: {}", out);
+        assert!(out.contains("默认列出项目根目录"), "应注明使用了默认目录: {}", out);
+
+        // 空字符串 path 同样回退
+        let args2 = serde_json::json!({"path": "   "});
+        let r2 = execute_list_directory(&args2, &context).await;
+        assert!(r2.is_ok(), "空白 path 也应回退工作目录");
     }
 
     /// v1.0.224：file_index 收到目录参数 → 给出清晰指引（而非 os error 5 拒绝访问）

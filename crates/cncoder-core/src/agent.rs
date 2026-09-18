@@ -17488,10 +17488,11 @@ let compacted_summary_text = match self
                 for (idx, result) in results.iter().enumerate() {
                     let status = if result.success { "✅ 成功" } else { "❌ 失败" };
                     output.push_str(&format!(
-                        "--- 任务 #{}: {} ---\n状态: {}\n耗时: {}ms\n",
+                        "--- 任务 #{}: {} ---\n状态: {}\n迭代: {} 轮，耗时: {}ms\n",
                         idx + 1,
                         result.name,
                         status,
+                        result.iterations,
                         result.duration_ms
                     ));
                     // v1.0.325：失败必须给出具体原因（此前只有"失败"二字，

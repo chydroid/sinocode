@@ -1276,6 +1276,7 @@ impl ToolRegistry {
             Tool::new(
                 "list_directory",
                 "列出目录内容。当需要查看目录下的文件和子目录时使用。\n\
+                 path 可省略：不传时默认列出当前项目根目录。\n\
                  ⚠️ 建议：默认不要开启 recursive（会递归到每个子目录，大项目结果很庞大占用大量上下文）。\n\
                  需要定位特定类型文件时，优先用 search_files / grep_search 按关键词定向搜索，输出更精简。",
                 ToolCategory::FileSystem,
@@ -1285,7 +1286,7 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "目录路径"}, "file_path": {"type": "string", "description": "目录路径"},
+                    "path": {"type": "string", "description": "目录路径（可省略，默认项目根目录）"}, "file_path": {"type": "string", "description": "目录路径（path 的别名）"},
                     "recursive": {"type": "boolean", "description": "是否递归列出子目录（默认 false；大项目谨慎开启）", "default": false}
                 },
                 "required": []

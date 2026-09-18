@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.327] - 2026-09-18
+
+### 修复
+- **并行子代理"✅ 成功但零发现、零落盘"（严重误导）**：2026-09-17 22:06 三个 general 子代理各跑约 60 秒后全部报成功，但输出为空、git diff 无任何改动
+  - 根因：子代理主循环缺少主代理已有的空响应/仅思考守门——reasoning 模型（union-alpha 类）首轮整轮只输出思考内容（或被 max_tokens 在思考阶段截断、finish_reason=length），正文与工具调用皆空时，旧逻辑把"无工具调用"直接当成最终回复，以空字符串标记成功返回
+  - 流式聚合器新增 `had_thinking` 标记（捕获 thinking/reasoning_content 增量）与 finish_reason 截断识别；空回合时撤回空 assistant 消息并按场景注入续写提醒（截断续行/仅思考续作/纯空响应强制开工），最多 3 轮；连续空转、预算耗尽且无正文等路径一律返回**失败**并带具体原因，`execute()` 再对空白输出做兜底判失败
+  - 过滤名称为空的残次工具调用（流截断防护）；并行结果新增「迭代 N 轮」展示，父代理可直接识别子代理是否真正干活
+  - 新增空响应 provider 回归测试锁死"空输出不得报成功"契约
+- **list_directory 漏传 path 硬失败**：2026-09-18 08:36 模型首轮发出 `{"intent":...,"recursive":false}` 未带 path（schema 本就把 path 标为可选，执行器却强制要求），直接报「缺少必需的路径参数」浪费一轮
+  - path 缺省/空白时回退当前项目工作目录（根），结果开头注明"未指定 path，已默认列出项目根目录"，杜绝这一整类失败；工具描述与 schema 同步明确 path 可省略；新增回归测试
+
 ## [CLI/GUI 1.0.326] - 2026-09-18
 
 ### 修复

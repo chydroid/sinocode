@@ -622,9 +622,29 @@ impl SubagentManager {
 
         match result {
             Ok((output, tokens_used, iterations)) => {
+                // v1.0.327 兜底：任何路径返回的空白输出都不得标记成功，
+                // 防止父代理收到"✅ 成功"却无任何发现（真实事故：3 个子代理空输出成功）
+                if output.trim().is_empty() {
+                    let msg = format!(
+                        "子代理 [{}] 结束但未产出任何输出（迭代 {} 次），判定为失败而非成功",
+                        id, iterations
+                    );
+                    error!("{}", msg);
+                    return Ok(SubagentResult {
+                        id,
+                        name: config.name,
+                        agent_type: config.agent_type,
+                        output: String::new(),
+                        tokens_used,
+                        iterations,
+                        success: false,
+                        error: Some(msg),
+                        duration_ms,
+                    });
+                }
                 info!(
-                    "子代理 [{}] 完成，迭代 {} 次，耗时 {}ms",
-                    id, iterations, duration_ms
+                    "子代理 [{}] 完成，迭代 {} 次，耗时 {}ms，输出 {} 字符",
+                    id, iterations, duration_ms, output.chars().count()
                 );
                 let result = SubagentResult {
                     id: id.clone(),
@@ -1219,7 +1239,7 @@ impl SubagentManager {
         request: ChatRequest,
         id: &str,
         iteration: usize,
-    ) -> CoreResult<ChatResponse> {
+    ) -> CoreResult<(ChatResponse, bool)> {
         if let Some(router) = &self.router {
             let model = request.model.clone();
             // 优先流式：与父会话相同鉴权链路，且规避非流式长输出读超时。
@@ -1244,6 +1264,7 @@ impl SubagentManager {
                     return router
                         .chat_for_model(request)
                         .await
+                        .map(|resp| (resp, false))
                         .map_err(|e| CoreError::ModelError(format!("{}", e)));
                 }
                 Err(e) => {
@@ -1254,21 +1275,28 @@ impl SubagentManager {
         self.provider
             .chat(request)
             .await
+            .map(|resp| (resp, false))
             .map_err(|e| CoreError::ModelError(format!("{}", e)))
     }
 
     /// 轻量流式收集器：把 SSE 增量聚合为一个非流式形态的 ChatResponse
     /// （正文 + 按 index 合并的工具调用 + 末块 usage），供子代理主循环统一处理。
+    ///
+    /// 同时返回 `had_thinking`：本轮是否只收到 reasoning/thinking 增量。
+    /// reasoning 模型（如 union-alpha 类）经常出现"整轮只思考、不输出正文也不
+    /// 调工具"的回合，主循环据此续写而非误判为任务完成（v1.0.327 真实事故：
+    /// 三个子代理首轮空响应即报"成功"，无任何发现/落盘）。
     async fn collect_subagent_stream(
         mut stream: Box<
             dyn futures::Stream<Item = cncoder_models::error::ModelResult<ChatStreamChunk>> + Unpin + Send,
         >,
         model: String,
-    ) -> cncoder_models::error::ModelResult<ChatResponse> {
+    ) -> cncoder_models::error::ModelResult<(ChatResponse, bool)> {
         use futures::StreamExt;
 
         let mut content = String::new();
         let mut finish_reason = String::new();
+        let mut had_thinking = false;
         let mut usage = Usage::default();
         // index → (id, name, arguments 累积)
         let mut calls: std::collections::BTreeMap<u32, (String, String, String)> =
@@ -1286,6 +1314,11 @@ impl SubagentManager {
                 let delta = choice.delta;
                 if let Some(text) = delta.content {
                     content.push_str(&text);
+                }
+                if delta.thinking.as_deref().is_some_and(|s| !s.is_empty())
+                    || delta.reasoning_content.as_deref().is_some_and(|s| !s.is_empty())
+                {
+                    had_thinking = true;
                 }
                 if let Some(tcs) = delta.tool_calls {
                     for tc in tcs {
@@ -1328,7 +1361,7 @@ impl SubagentManager {
             ChatMessage::assistant_with_tools(content, tool_calls)
         };
 
-        Ok(ChatResponse {
+        let response = ChatResponse {
             id: format!("subagent-{}", uuid::Uuid::new_v4()),
             model,
             choices: vec![Choice {
@@ -1342,7 +1375,8 @@ impl SubagentManager {
             }],
             usage,
             thinking: None,
-        })
+        };
+        Ok((response, had_thinking))
     }
 
     /// 内联执行子代理的 Agent Loop
@@ -1375,6 +1409,10 @@ impl SubagentManager {
         let mut total_tokens = 0usize;
         let mut iterations = 0usize;
         let mut total_cost = 0.0f64;
+        // v1.0.327：空响应/仅思考回合计数。reasoning 模型常出现"整轮只思考、
+        // 无正文无工具调用"或被 max_tokens 截断的回合，必须续写而不是当成功结束。
+        let mut empty_rounds = 0u32;
+        const MAX_EMPTY_ROUNDS: u32 = 3;
 
         // ── 超时保护（Inline 模式此前无任何超时，模型无限思考会导致
         //    父代理阻塞在 manager.execute()，前端冻结、窗口控制失效）──
@@ -1480,6 +1518,7 @@ impl SubagentManager {
                     r?
                 }
             };
+            let (response, had_thinking) = response;
 
             // 统计 Token 使用（使用 saturating_add 防止溢出）
             total_tokens = total_tokens.saturating_add(response.usage.total_tokens as usize);
@@ -1501,7 +1540,15 @@ impl SubagentManager {
                 .ok_or_else(|| CoreError::ModelError("模型返回空响应".to_string()))?;
 
             let content = choice.message.content;
-            let tool_calls = choice.message.tool_calls.unwrap_or_default();
+            let mut tool_calls = choice.message.tool_calls.unwrap_or_default();
+            // 过滤掉名称为空的残次工具调用（流截断/网关异常时可能出现），
+            // 避免把 "" 当工具名执行；若过滤后为空，按"无工具调用"路径处理。
+            tool_calls.retain(|tc| !tc.function.name.trim().is_empty());
+            let text = content.as_text();
+            let truncated = matches!(
+                choice.finish_reason.as_str(),
+                "length" | "max_tokens" | "content_filter"
+            );
 
             // 将助手响应添加到对话历史
             let assistant_msg = if tool_calls.is_empty() {
@@ -1513,9 +1560,48 @@ impl SubagentManager {
 
             // 如果没有工具调用，说明模型返回了最终回复
             if tool_calls.is_empty() {
-                debug!("子代理 [{}] 返回最终回复", id);
-                return Ok((content.as_text(), total_tokens, iterations + 1));
+                if !text.trim().is_empty() {
+                    debug!("子代理 [{}] 返回最终回复", id);
+                    return Ok((text, total_tokens, iterations + 1));
+                }
+
+                // v1.0.327 核心守门：空内容 + 无工具调用不能当作"成功完成"。
+                // reasoning 模型首轮只思考（had_thinking）或输出被 max_tokens 截断时
+                // 必然走到这里，旧逻辑直接返回空字符串并标记成功——父代理收到
+                // "✅ 成功"却没有任何发现，也没有落盘改动（2026-09-17 真实事故）。
+                empty_rounds += 1;
+                iterations += 1;
+                if empty_rounds > MAX_EMPTY_ROUNDS {
+                    return Err(CoreError::ModelError(format!(
+                        "子代理 [{}] 连续 {} 轮未产出任何正文或工具调用{}，已终止（避免空转冒充成功）",
+                        id,
+                        MAX_EMPTY_ROUNDS,
+                        if truncated { "（输出被长度上限截断）" } else { "" },
+                    )));
+                }
+                // 撤回刚加入的空 assistant 消息（部分网关拒绝空 assistant content），
+                // 改为注入续写提醒
+                messages.pop();
+                let nudge = if truncated {
+                    "你上一轮的输出在生成正文/工具调用前就被长度上限截断了。\
+                     请立即继续：直接进行下一步（调用需要的工具），最终用简洁文字给出发现与改动。"
+                } else if had_thinking {
+                    "你上一轮只输出了思考过程，没有给出任何正文或工具调用。\
+                     请立即继续执行任务：该读文件/列目录就调用对应工具，完成后输出包含具体发现与改动的结论。"
+                } else {
+                    "你上一轮返回了空响应。必须立即继续执行分配给你的任务：\
+                     先调用 list_directory/read_file 等工具开展实际工作，完成后输出具体发现、改动与验证结果。\
+                     禁止以空消息结束。"
+                };
+                warn!(
+                    "子代理 [{}] 第 {} 轮空响应（thinking={}, truncated={}），注入续写提醒 {}/{}",
+                    id, iterations, had_thinking, truncated, empty_rounds, MAX_EMPTY_ROUNDS
+                );
+                messages.push(ChatMessage::user(nudge));
+                continue;
             }
+            // 收到有效工具调用，空响应计数归零
+            empty_rounds = 0;
 
             // 执行工具调用
             for tc in &tool_calls {
@@ -1575,6 +1661,14 @@ impl SubagentManager {
             .map(|m| m.content.as_text())
             .unwrap_or_default();
 
+        // v1.0.327：达到迭代/token 上限但没有任何正文产出时，不能报成功——
+        // 父代理会据此误以为子代理已完成审查/修复。返回明确失败，由父代理决定重试或亲自处理。
+        if final_output.trim().is_empty() {
+            return Err(CoreError::Internal(format!(
+                "子代理 [{}] 达到资源上限（迭代 {}/{}）但未产出任何结论正文，任务未完成",
+                id, iterations, config.max_iterations
+            )));
+        }
         Ok((final_output, total_tokens, iterations))
     }
 
@@ -2793,6 +2887,59 @@ mod tests {
         };
         let (_, model) = manager.select_model(&strategy, "任意任务");
         assert_eq!(model, manager.default_model);
+    }
+
+    /// v1.0.327 事故回归：模型连续返回空响应（reasoning 模型只思考/被截断）时，
+    /// 子代理绝不能标记"成功"——必须经 3 轮续写提醒后判失败并带原因，
+    /// 防止父代理收到"✅ 成功"却无任何发现/落盘（2026-09-17 三子代理空输出事故）。
+    #[tokio::test]
+    async fn test_empty_response_subagent_not_reported_success() {
+        /// 永远返回空正文、无工具调用的 provider（模拟 reasoning 模型空回合）
+        struct EmptyProvider {
+            config: ProviderConfig,
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for EmptyProvider {
+            async fn chat(&self, _request: ChatRequest) -> cncoder_models::error::ModelResult<ChatResponse> {
+                Ok(ChatResponse {
+                    id: "empty-id".to_string(),
+                    model: "empty-model".to_string(),
+                    choices: vec![Choice {
+                        index: 0,
+                        message: ChatMessage::assistant(""),
+                        finish_reason: "stop".to_string(),
+                    }],
+                    usage: Usage::default(),
+                    thinking: None,
+                })
+            }
+            fn provider_type(&self) -> ProviderType {
+                ProviderType::OpenAI
+            }
+            fn config(&self) -> &ProviderConfig {
+                &self.config
+            }
+        }
+
+        let provider = Arc::new(EmptyProvider {
+            config: ProviderConfig::openai("mock-key"),
+        });
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let manager = SubagentManager::new(provider, executor);
+        let config = SubagentConfig {
+            name: "empty-test".to_string(),
+            ..Default::default()
+        };
+        let result = manager.execute(config, "审查并修复所有 bug".to_string()).await.unwrap();
+        assert!(
+            !result.success,
+            "连续空响应必须判失败，不能冒充成功（output={:?}）",
+            result.output
+        );
+        assert!(result.output.trim().is_empty());
+        let err = result.error.unwrap_or_default();
+        assert!(err.contains("未产出"), "失败原因应说明未产出，实际: {}", err);
     }
 
     /// v1.0.325 回归：子代理持有父会话路由器时，模型可用性校验必须以路由器为准。
