@@ -479,6 +479,7 @@ mod tests {
     /// - `test_active_pids_dir_env_override` 会临时改写 `ENV_PIDS_DIR`，改写期间其他用例
     ///   的写入与读取落在不同目录，分组断言随机失败（实测
     ///   `test_detect_crashed_sessions_grouping` 在 workspace 全量并行下偶发失败）。
+    ///
     /// 故本模块用例串行执行：`setup_test_dir()` 返回锁 guard，存活到用例结束。
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 

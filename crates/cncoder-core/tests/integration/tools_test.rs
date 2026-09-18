@@ -146,7 +146,7 @@ async fn test_grep_search_invalid_regex() {
         .await;
 
     // 非法正应优雅降级为字面量匹配而非报错
-    assert!(!result.is_err(), "非法正则应降级为字面量匹配而非报错");
+    assert!(result.is_ok(), "非法正则应降级为字面量匹配而非报错");
     let ret = result.unwrap();
     assert!(ret.success, "降级路径应返回成功: {:?}", ret.content);
     let content = ret.content.unwrap();

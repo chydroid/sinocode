@@ -535,10 +535,10 @@ impl ConversationExporter {
             cncoder_models::types::MessageContent::Blocks(blocks) => {
                 blocks
                     .iter()
-                    .filter_map(|b| match b {
-                        cncoder_models::types::ContentBlock::Text { text } => Some(text.clone()),
+                    .map(|b| match b {
+                        cncoder_models::types::ContentBlock::Text { text } => text.clone(),
                         cncoder_models::types::ContentBlock::Image { .. } => {
-                            Some("[图片]".to_string())
+                            "[图片]".to_string()
                         }
                         // R13-EXPORT-001 修复：原 `_ => None` 会把 ToolUse/ToolResult
                         // 内容块静默丢弃，导致导出文档看不到工具的调用参数与返回结果，
@@ -548,7 +548,7 @@ impl ConversationExporter {
                                 Ok(s) if s != "null" => s.trim().to_string(),
                                 _ => "(无参数)".to_string(),
                             };
-                            Some(format!("[工具调用 {}]\n{}", name, input_txt))
+                            format!("[工具调用 {}]\n{}", name, input_txt)
                         }
                         cncoder_models::types::ContentBlock::ToolResult {
                             content,
@@ -556,7 +556,7 @@ impl ConversationExporter {
                             ..
                         } => {
                             let tag = if *is_error { "错误" } else { "结果" };
-                            Some(format!("[工具{}]\n{}", tag, content))
+                            format!("[工具{}]\n{}", tag, content)
                         }
                     })
                     .collect::<Vec<_>>()

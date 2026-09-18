@@ -4951,12 +4951,12 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                         }
                     }
                 }
-                "help" | _ => {
+                _ => {
                     println!("Ambient 模式 - 后台自主循环");
                     println!("  /ambient start [objective]  - 启动后台自主循环");
                     println!("  /ambient stop               - 停止后台循环");
                     println!("  /ambient status             - 查看活跃会话");
-                    println!("");
+                    println!();
                     println!("示例:");
                     println!("  /ambient start 等待构建完成");
                     println!("  /ambient start 监控日志变化");
@@ -5795,6 +5795,18 @@ async fn main_inner() -> anyhow::Result<()> {
     // ── 预解析命令行参数以获取 verbose/debug 标志 ──
     // 需要在正式 parse 之前知道日志级别，所以先做一次轻量解析
     let pre_cli = Cli::try_parse();
+    // `--help` / `--version` 不是错误：clap 以 Err(DisplayHelp/DisplayVersion) 携带待显示文本。
+    // 若放任其冒泡到 main()，帮助/版本文本会被冠以「[程序异常退出]」横幅、退出码变 1
+    // （脚本/CI 误判为失败）。此处提前正常输出并零退出，也不初始化日志（不产生副作用）。
+    if let Err(e) = &pre_cli {
+        if matches!(
+            e.kind(),
+            clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+        ) {
+            e.print().ok();
+            std::process::exit(0);
+        }
+    }
     let (verbose, debug) = match &pre_cli {
         Ok(cli) => (cli.verbose, cli.debug),
         Err(_) => (false, false),

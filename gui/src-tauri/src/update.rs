@@ -445,10 +445,11 @@ pub fn clear_success_marker(exe_dir: &Path) -> Result<(), String> {
 // =============================================================================
 
 /// 生成一个自包含的、当前平台对应的安装引导脚本：
-///   - Windows：.cmd 批处理（原生 cmd，无 pwsh 依赖）。等待主进程退出 → taskkill 兜底
-///              → `start ""` 以独立进程拉起 NSIS GUI 安装向导（非静默，不弹 CLI 窗口）。
-///   - macOS：.sh。卸载 dmg 并以 Finder 打开挂载卷（标准 Mac 安装体验，用户拖入 Applications）。
-///   - Linux：.sh。AppImage → 结束旧进程后直接运行新包；deb/rpm → `xdg-open` 交给系统软件中心。
+///
+/// - Windows：.cmd 批处理（原生 cmd，无 pwsh 依赖）。等待主进程退出 → taskkill 兜底
+///   → `start ""` 以独立进程拉起 NSIS GUI 安装向导（非静默，不弹 CLI 窗口）。
+/// - macOS：.sh。卸载 dmg 并以 Finder 打开挂载卷（标准 Mac 安装体验，用户拖入 Applications）。
+/// - Linux：.sh。AppImage → 结束旧进程后直接运行新包；deb/rpm → `xdg-open` 交给系统软件中心。
 ///
 /// 说明：旧逻辑先是 `unins000 /S` 静默卸载 + `setup.exe /S /D=` 静默安装，后来改用
 /// `pwsh -File install_update.ps1` 拉起 GUI——都只考虑 Windows 且依赖 PowerShell/pwsh，
@@ -695,7 +696,7 @@ fn spawn_install_script(script_path: &Path) -> Result<(), String> {
     let script_dir = script_path
         .parent()
         .and_then(|p| p.to_str())
-        .unwrap_or_else(|| "./");
+        .unwrap_or("./");
 
     // PowerShell Start-Process 通过 Shell 服务层启动进程，100% 脱离父 Job Object
     // 路径里有单引号的话用 SQL 风格转义 ''

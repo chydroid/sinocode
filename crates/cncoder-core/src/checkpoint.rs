@@ -928,6 +928,7 @@ impl CheckpointManager {
     /// 2. 检查点记录的 git 树哈希（`git cat-file blob <tree>:<path>`）
     /// 3. git HEAD 基线（`git cat-file blob HEAD:<path>`）：若 HEAD 与当前不同，
     ///    说明检查点快照可能是写后/缺省，用 HEAD 回填更早基准计算行数
+    ///
     /// 返回 `(old_content, old_exists)`；无法恢复时 `("", false)`。
     async fn resolve_baseline_content(
         &self,
@@ -1386,7 +1387,7 @@ impl CheckpointManager {
     /// 将十六进制快照内容还原为字节
     fn decode_hex_snapshot(hex: &str) -> CoreResult<Vec<u8>> {
         let hex = hex.trim();
-        if hex.len() % 2 != 0 {
+        if !hex.len().is_multiple_of(2) {
             return Err(CoreError::Internal("十六进制快照长度非法".to_string()));
         }
         let mut bytes = Vec::with_capacity(hex.len() / 2);
@@ -2382,7 +2383,7 @@ mod tests {
         // 用会话基线对当前磁盘 diff → 应得到 修改 +1 行
         let diff = w
             .manager()
-            .diff_with_session_baseline(&file_path, base.existed, base.content)
+            .diff_with_session_baseline(file_path, base.existed, base.content)
             .await
             .unwrap()
             .expect("非 git 下也应能基于写前基线生成 diff");

@@ -19,6 +19,7 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
   const { t } = useI18n();
   const [testing, setTesting] = useState(false);
   const [sending, setSending] = useState(false);
+  const [filling, setFilling] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
 
   const enabled = config?.feishu_enabled ?? false;
@@ -43,6 +44,24 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
       toast("error", `${t("settings.feishu.testing")}: ${msg}`, 5000);
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleFillOpenId = async () => {
+    setFilling(true);
+    try {
+      // 从长连接收到过的最新一条消息里取发送者 open_id（app 侧已缓存）
+      const openId = await invoke<string | null>("feishu_last_sender_open_id");
+      if (!openId) {
+        toast("error", t("settings.feishu.fill_open_id_empty"), 8000);
+        return;
+      }
+      onFieldChange("feishu_target_open_id", openId);
+      toast("success", `${t("settings.feishu.fill_open_id_done")}${openId}`, 6000);
+    } catch (e: any) {
+      toast("error", e?.toString?.() ?? String(e), 5000);
+    } finally {
+      setFilling(false);
     }
   };
 
@@ -95,6 +114,7 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
             <div>{t("settings.feishu.guide_5")}</div>
             <div>{t("settings.feishu.guide_6")}</div>
             <div>{t("settings.feishu.guide_7")}</div>
+            <div>{t("settings.feishu.guide_8")}</div>
           </div>
         </div>
       )}
@@ -154,9 +174,19 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
 
           {/* 接收方 */}
           <div>
-            <label className="block text-[11px] text-text-secondary mb-1">
-              {t("settings.feishu.target")}
-            </label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-[11px] text-text-secondary">
+                {t("settings.feishu.target")}
+              </label>
+              <button
+                type="button"
+                disabled={filling}
+                onClick={handleFillOpenId}
+                className="text-[10px] text-accent hover:underline disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {filling ? t("settings.feishu.testing") : t("settings.feishu.fill_open_id")}
+              </button>
+            </div>
             <input
               type="text"
               value={targetOpenId}

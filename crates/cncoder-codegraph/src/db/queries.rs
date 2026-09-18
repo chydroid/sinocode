@@ -642,7 +642,7 @@ impl<'a> QueryBuilder<'a> {
         let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
         let rows = stmt.query_map(param_refs.as_slice(), |row| {
             let node = row_to_node(row)?;
-            Ok((node, -1.0_f64 * (results.len() as f64)))
+            Ok((node, -(results.len() as f64)))
         })?;
 
         let mut seen: std::collections::HashSet<String> =

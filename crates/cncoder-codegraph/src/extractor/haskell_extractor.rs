@@ -6,7 +6,7 @@
 //! - `data_type` 数据类型声明（含 data 构造器）
 //! - `class` 类型类（映射为类）
 //! - `type_synomym` 类型同义词
-//! `import` 导入语句（field `module` 为被导入模块名）
+//! - `import` 导入语句（field `module` 为被导入模块名）
 //!
 //! Haskell 各声明的名称均位于 `name` 字段：
 //! `function`/`bind`/`signature` 的 `name` 指向 `variable`（函数名），

@@ -47,11 +47,10 @@ impl PromptTemplateStore {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().map(|e| e == "md").unwrap_or(false) {
-                if self.load_from_file(&path) {
+            if path.extension().map(|e| e == "md").unwrap_or(false)
+                && self.load_from_file(&path) {
                     count += 1;
                 }
-            }
         }
         count
     }
@@ -244,7 +243,7 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
                 let num: String = range[..end].chars().take_while(|c| c.is_ascii_digit()).collect();
                 if let Ok(n) = num.parse::<usize>() {
                     if n >= 1 {
-                        out.push_str(&args[n.checked_sub(1).unwrap_or(0)..].join(" "));
+                        out.push_str(&args[n.saturating_sub(1)..].join(" "));
                     }
                     i += 1 + 1 + "@:".len();
                     i += end;

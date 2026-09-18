@@ -593,6 +593,7 @@ fn make_replace_op(file: &Option<String>, old: &[String], new: &[String]) -> Pat
 /// 仅推断无歧义组合（避免误判产生破坏性编辑）：
 /// - 同时含 old_content 与 new_content → replace
 /// - 含 after（插入锚点）→ insert
+///
 /// 其余情况原样保留，交给 serde 精确报错（缺 type 仍会明确提示）。
 fn infer_and_fill_operation_types(operations: &mut serde_json::Value) {
     let Some(arr) = operations.as_array_mut() else {
@@ -685,8 +686,8 @@ pub async fn execute_apply_patch(
         .filter(|r| r.success)
         .map(|r| {
             let root = std::path::PathBuf::from(&context.working_dir);
-            let full = root.join(&r.file_path);
-            full
+            
+            root.join(&r.file_path)
         })
         .collect();
     if !edited_paths.is_empty() {

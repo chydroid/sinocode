@@ -2113,12 +2113,10 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
                                 } else { result.clone() };
                                 entries.push((ev_idx, format!("tool[{}]", tool_name), truncated));
                             }
-                            AgentStreamEvent::CompactionPerformed { summary, .. } => {
-                                if let Some(s) = summary {
-                                    if !s.trim().is_empty() {
-                                        entries.push((ev_idx, "system[压缩摘要]".to_string(), s.clone()));
-                                    }
-                                }
+                            AgentStreamEvent::CompactionPerformed { summary: Some(s), .. }
+                                if !s.trim().is_empty() =>
+                            {
+                                entries.push((ev_idx, "system[压缩摘要]".to_string(), s.clone()));
                             }
                             _ => {}
                         }
@@ -2517,6 +2515,5 @@ mod history_search_tests {
         let s2 = "ABCDEFG  İABCD 目标关键字".to_string();
         let _ = make_history_snippet(&s2, "目标关键字");
         let _ = make_history_snippet("纯中文短文本", "中文");
-        assert!(true);
     }
 }

@@ -69,6 +69,7 @@ pub struct DailyUsageRecord {
 
 impl DailyUsageRecord {
     /// 由调用方显式构造（HTTP 侧已计算 total）
+    #[allow(clippy::too_many_arguments)] // 与结构体字段一一对应，拆结构体会让调用点更啰嗦
     pub fn new(
         source: &str,
         model: &str,
@@ -259,9 +260,6 @@ impl Drop for FileLock {
 // 权威追加：写入每日 JSONL
 // =============================================================================
 
-/// 追加一条权威用量记录到对应日期的 JSONL，返回回执。
-/// 失败时返回 None（不阻塞调用方热循环）。
-
 // ── Rollup 内存缓存（TTL 30s） ──
 static ROLLUP_CACHE: OnceLock<Mutex<(Vec<Rollup>, Instant)>> = OnceLock::new();
 fn rollup_cache() -> &'static Mutex<(Vec<Rollup>, Instant)> {
@@ -290,6 +288,9 @@ fn invalidate_rollup_cache() {
 }
 const ROLLUP_TTL_SECS: u64 = 30;
 
+/// 追加一条权威用量记录到对应日期的 JSONL，返回回执。
+/// 失败时返回 None（不阻塞调用方热循环）。
+#[allow(clippy::too_many_arguments)] // 与 DailyUsageRecord 字段一一对应，拆结构体会让调用点更啰嗦
 pub fn record_usage(
     source: &str,
     model: &str,
@@ -622,8 +623,10 @@ pub fn totals() -> Totals {
     let all = query_all();
     let today = today_string();
     let month = month_string();
-    let mut out = Totals::default();
-    out.month_date = month.clone();
+    let mut out = Totals {
+        month_date: month.clone(),
+        ..Totals::default()
+    };
     for r in &all {
         // FIX: provider prompt_tokens already includes cache_hit, no double-count
         // FIX: 真实输入=max(prompt, cache_hit+cache_miss)，兼容不同 provider 定义

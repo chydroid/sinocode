@@ -135,7 +135,7 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
                     && error_message
                         .as_deref()
                         .map(ToolErrorClass::from_error_message)
-                        .map_or(false, |c| c.is_recoverable()));
+                        .is_some_and(|c| c.is_recoverable()));
             serde_json::json!({
                 "type": "tool_call_finished",
                 "call_id": call_id,
@@ -1702,6 +1702,7 @@ impl RunSaveGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // 快照落盘需要会话/消息/事件/状态等多方只读视图，逐个拆包会割裂调用点
 async fn persist_session_snapshot(
     session_store: Arc<SessionStore>,
     session_id: &str,
@@ -2224,10 +2225,7 @@ async fn send_message(
                                 Err(_) => true, // 打开失败（如损坏）→ 需要重建
                             }
                         }));
-                        let need_work = match need_work {
-                            Ok(v) => v,
-                            Err(_) => true, // 探测 panic → 保守重建
-                        };
+                        let need_work = need_work.unwrap_or(true);
                         if !need_work {
                             // 已初始化且健康 → 完全跳过（静默，不 emit 任何事件）
                             tracing::debug!(
@@ -5268,6 +5266,7 @@ async fn add_custom_provider(
 /// 这解决了"一个提供商只能配置一种模型"的问题：添加提供商时可以勾选多个模型，
 /// 并指定其中一个为默认模型。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // 参数与前端 invoke 载荷字段一一对应，合并结构体会破坏 IPC 契约
 async fn save_provider(
     state: tauri::State<'_, Arc<AppState>>,
     name: String,
@@ -6535,7 +6534,7 @@ async fn set_config(
             let clamped = n.clamp(60, 900);
             config.agent.command_idle_timeout_secs = clamped;
             // 热更新：立即写入 executor 的 ToolContext，使运行中/后续命令即时生效，无需重启
-            if let Some(mut lock) = state.executor.context().command_idle_timeout_secs.write().ok() {
+            if let Ok(mut lock) = state.executor.context().command_idle_timeout_secs.write() {
                 *lock = clamped;
             }
             tracing::info!("GUI set_config：command_idle_timeout_secs={} 已热更新", clamped);
@@ -6704,6 +6703,13 @@ async fn feishu_test_connection(
 }
 
 #[tauri::command]
+async fn feishu_last_sender_open_id(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Option<String>, String> {
+    Ok(state.feishu_bridge.last_sender_open_id().await)
+}
+
+#[tauri::command]
 async fn feishu_send_test_message(
     state: tauri::State<'_, Arc<AppState>>,
     probe_text: Option<String>,
@@ -6814,7 +6820,7 @@ fn map_session_messages(data: &SessionData) -> Vec<serde_json::Value> {
                 .map(|s| s as i64)
                 .unwrap_or_else(|| base_ts_secs + (idx as i64) * 5);
             let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(ts_secs, 0)
-                .unwrap_or_else(|| chrono::Utc::now());
+                .unwrap_or_else(chrono::Utc::now);
             let timestamp_rfc = dt.to_rfc3339();
             serde_json::json!({
                 "role": msg.role,
@@ -6877,7 +6883,7 @@ async fn get_session(
         };
         filtered_evs
             .into_iter()
-            .map(|event| agent_stream_event_json(event))
+            .map(agent_stream_event_json)
             .collect::<Vec<_>>()
     });
 
@@ -7159,7 +7165,7 @@ async fn resume_session(
     let messages = map_session_messages(&data);
     let events = data.events.as_ref().map(|evs| {
         evs.iter()
-            .map(|event| agent_stream_event_json(event))
+            .map(agent_stream_event_json)
             .collect::<Vec<_>>()
     });
 
@@ -9026,7 +9032,7 @@ async fn get_dashboard_stats(
 
         // ── Load persisted cache from disk (survive app restart) ──
         if cache_guard.is_empty() {
-            if let Some(app_dir) = dirs_next::data_local_dir().or_else(|| dirs_next::home_dir()) {
+            if let Some(app_dir) = dirs_next::data_local_dir().or_else(dirs_next::home_dir) {
                 let cache_path = app_dir.join("cncoder").join("dashboard_cache.json");
                 if let Ok(json) = std::fs::read_to_string(&cache_path) {
                     if let Ok(loaded) = serde_json::from_str::<HashMap<String, DashboardSessionCache>>(&json) {
@@ -9117,7 +9123,7 @@ async fn get_dashboard_stats(
         // ── Persist cache to disk (survive app restart) ──
         // 有变化才写盘：省去每次打开时同步写 1MB+ JSON 的开销
         if cache_dirty {
-            if let Some(app_dir) = dirs_next::data_local_dir().or_else(|| dirs_next::home_dir()) {
+            if let Some(app_dir) = dirs_next::data_local_dir().or_else(dirs_next::home_dir) {
                 let cache_path = app_dir.join("cncoder").join("dashboard_cache.json");
                 if let Some(parent) = cache_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -11792,6 +11798,7 @@ pub fn run() {
             update_pending_status,
             update_clear_pending,
             feishu_test_connection,
+            feishu_last_sender_open_id,
             feishu_send_test_message,
         ])
         .run(tauri::generate_context!())

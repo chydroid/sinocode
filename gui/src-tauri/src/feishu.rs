@@ -61,6 +61,10 @@ pub struct FeishuBridge {
     ws_control: RwLock<Option<larksuite_oapi_sdk_rs::ws::WsClientControl>>,
     /// 飞书回复回写：收到用户在飞书的回复 → send → agent ask_user 分支 recv()
     user_input_tx: RwLock<Option<mpsc::Sender<String>>>,
+    /// 最近一次收到消息的发送者 open_id。
+    /// 设置页可用它一键回填「接收方」——用户只要先给机器人发一条消息，
+    /// 就能拿到自己的 open_id，不必再去 API 调试台或日志检索里翻。
+    last_sender_open_id: RwLock<Option<String>>,
 }
 
 impl FeishuBridge {
@@ -71,7 +75,13 @@ impl FeishuBridge {
             ws_handle: RwLock::new(None),
             ws_control: RwLock::new(None),
             user_input_tx: RwLock::new(None),
+            last_sender_open_id: RwLock::new(None),
         }
+    }
+
+    /// 最近一次收到消息的发送者 open_id（未收到过则为 None）
+    pub async fn last_sender_open_id(&self) -> Option<String> {
+        self.last_sender_open_id.read().await.clone()
     }
 
     // ── 热重载 ──
@@ -170,6 +180,18 @@ impl FeishuBridge {
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
                     .and_then(|j| j.get("text").and_then(|t| t.as_str()).map(|t| t.to_string()))
                     .unwrap_or_default();
+
+                // 记下发送者 open_id（设置页「一键回填接收方」用）
+                let sender_open_id = event
+                    .get("sender")
+                    .and_then(|s| s.get("sender_id"))
+                    .and_then(|i| i.get("open_id"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                if let Some(open_id) = sender_open_id {
+                    info!("[feishu] sender open_id={}", open_id);
+                    *bridge.last_sender_open_id.write().await = Some(open_id);
+                }
 
                 if !text.is_empty() {
                     info!("[feishu] received im.message.receive_v1, text={}", text);
@@ -387,12 +409,40 @@ impl FeishuBridge {
 // =============================================================================
 
 /// 测试飞书 app_id/app_secret 是否有效。
-/// 实现：创建 LarkClient 并立即调用 `im.message.create`（故意发往占位 open_id），
-/// 飞书鉴权会在请求发出前自动换取 tenant_access_token；API 本身返回"open_id 不存在"但
-/// 这不影响鉴权有效性判断。
+/// 实现：直接向 `auth/v3/tenant_access_token/internal` 换取 tenant_access_token。
+/// 这是唯一能**确定性**判断凭证对错的探针——`LarkClient::builder().build()` 只做本地
+/// 构造、不发任何请求，所以旧实现（v1.0.332 之前）填错 App Secret 也会显示"连接正常"。
 pub async fn test_connection(app_id: &str, app_secret: &str) -> Result<String, String> {
-    let _ = LarkClient::builder(app_id, app_secret)
-        .build()
-        .map_err(|e| format!("飞书客户端初始化失败: {:?}", e))?;
-    Ok("飞书 App 连接正常（app_id/app_secret 有效）".to_string())
+    let (app_id, app_secret) = (app_id.trim(), app_secret.trim());
+    if app_id.is_empty() || app_secret.is_empty() {
+        return Err("App ID / App Secret 不能为空".to_string());
+    }
+
+    let resp = reqwest::Client::new()
+        .post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal")
+        .json(&serde_json::json!({ "app_id": app_id, "app_secret": app_secret }))
+        .send()
+        .await
+        .map_err(|e| format!("网络请求失败：{e}"))?;
+
+    let status = resp.status();
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("响应解析失败（HTTP {status}）：{e}"))?;
+
+    let code = body.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+    if code == 0 {
+        let expire = body
+            .get("expire")
+            .and_then(|v| v.as_i64())
+            .map(|s| format!("，token 有效期 {s} 秒"))
+            .unwrap_or_default();
+        Ok(format!("飞书凭证校验通过（App ID / App Secret 有效{expire}）"))
+    } else {
+        let msg = body.get("msg").and_then(|m| m.as_str()).unwrap_or("未知错误");
+        Err(format!(
+            "飞书凭证校验失败：code={code}, msg={msg}\n常见原因：App Secret 复制不全或已重置；应用未发布（需在「版本管理与发布」创建版本并通过审核）"
+        ))
+    }
 }

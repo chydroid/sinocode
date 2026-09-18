@@ -463,12 +463,9 @@ impl PluginRuntime {
             }
         }
 
-        for dir in candidates {
-            if dir.join("SKILL.md").is_file() {
-                return Some(dir);
-            }
-        }
-        None
+        candidates
+            .into_iter()
+            .find(|dir| dir.join("SKILL.md").is_file())
     }
 
     /// 从磁盘兜底加载 Skill 完整内容（含 supporting_files/scripts）。

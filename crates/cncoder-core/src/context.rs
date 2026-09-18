@@ -2572,7 +2572,7 @@ impl ContextManager {
                     let end_tag = "</user_intents>";
                     let intent_chunk = &summary[start..end + end_tag.len()];
                     user_intents_block.push_str(intent_chunk);
-                    user_intents_block.push_str("\n");
+                    user_intents_block.push('\n');
                     has_any_intent = true;
                 }
             }
@@ -6458,8 +6458,7 @@ mod tests {
     /// 高保真序列化：用户消息 / tool_calls / 工具结果按差异化预算保留
     #[test]
     fn test_serialize_conversation_basic_roles() {
-        let messages = vec![
-            ChatMessage::user("请帮我修复登录 bug"),
+        let messages = [ChatMessage::user("请帮我修复登录 bug"),
             ChatMessage {
                 role: "assistant".to_string(),
                 content: cncoder_models::types::MessageContent::text("我先查看相关文件"),
@@ -6484,8 +6483,7 @@ mod tests {
                 name: Some("read_file".to_string()),
                 reasoning_content: None,
                 timestamp_secs: None,
-            },
-        ];
+            }];
 
         let refs: Vec<&ChatMessage> = messages.iter().collect();
         let text = serialize_conversation_for_compaction(&refs);
@@ -6506,8 +6504,7 @@ mod tests {
         let long_user: String = "用".repeat(5_000);
         let long_tool: String = "x".repeat(3_000);
 
-        let messages = vec![
-            ChatMessage::user(&long_user),
+        let messages = [ChatMessage::user(&long_user),
             ChatMessage {
                 role: "tool".to_string(),
                 content: cncoder_models::types::MessageContent::text(long_tool),
@@ -6516,8 +6513,7 @@ mod tests {
                 name: Some("run_command".to_string()),
                 reasoning_content: None,
                 timestamp_secs: None,
-            },
-        ];
+            }];
         let refs: Vec<&ChatMessage> = messages.iter().collect();
         let text = serialize_conversation_for_compaction(&refs);
 
@@ -6532,7 +6528,7 @@ mod tests {
     fn test_serialize_conversation_critical_state_kept_full() {
         let todo_content = format!("任务列表已更新\n{}", "[ ] 待办项".repeat(150));
 
-        let messages = vec![ChatMessage::user(&todo_content)];
+        let messages = [ChatMessage::user(&todo_content)];
         let refs: Vec<&ChatMessage> = messages.iter().collect();
         let text = serialize_conversation_for_compaction(&refs);
 
@@ -6544,8 +6540,7 @@ mod tests {
     /// 序列化：few-shot 示例被跳过
     #[test]
     fn test_serialize_conversation_skips_fewshot() {
-        let messages = vec![
-            ChatMessage {
+        let messages = [ChatMessage {
                 role: "user".to_string(),
                 content: cncoder_models::types::MessageContent::text("fewshot 示例内容"),
                 tool_calls: None,
@@ -6554,8 +6549,7 @@ mod tests {
                 reasoning_content: None,
                 timestamp_secs: None,
             },
-            ChatMessage::user("真实用户消息"),
-        ];
+            ChatMessage::user("真实用户消息")];
         let refs: Vec<&ChatMessage> = messages.iter().collect();
         let text = serialize_conversation_for_compaction(&refs);
 
@@ -8278,8 +8272,8 @@ mod tests {
         let mut ctx = ContextManager::new(TokenBudget::default(), 150_000);
         let mut messages = vec![ChatMessage::system("系统指令")];
         for i in 0..8 {
-            messages.push(ChatMessage::user(&format!("消息{}", i)));
-            messages.push(ChatMessage::assistant(&format!("回复{}", i)));
+            messages.push(ChatMessage::user(format!("消息{}", i)));
+            messages.push(ChatMessage::assistant(format!("回复{}", i)));
         }
         ctx.compacted_summary = Some("旧摘要内容".to_string());
 
@@ -8312,8 +8306,8 @@ mod tests {
         let mut ctx = ContextManager::new(TokenBudget::default(), 150_000);
         let mut messages = vec![ChatMessage::system("系统指令")];
         for i in 0..8 {
-            messages.push(ChatMessage::user(&format!("消息{}", i)));
-            messages.push(ChatMessage::assistant(&format!("回复{}", i)));
+            messages.push(ChatMessage::user(format!("消息{}", i)));
+            messages.push(ChatMessage::assistant(format!("回复{}", i)));
         }
 
         {
@@ -8352,7 +8346,7 @@ mod tests {
         messages.push(ChatMessage::assistant("开始执行"));
         // 中段：大量未被摘要覆盖的内容（≈ 30K token，远超 TURN_DIGEST_MIN_TOKENS）
         for i in 0..6 {
-            messages.push(ChatMessage::assistant(&format!(
+            messages.push(ChatMessage::assistant(format!(
                 "中段内容{}：{}",
                 i,
                 "y".repeat(20_000)

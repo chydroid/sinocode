@@ -70,9 +70,11 @@ pub(crate) fn io_error_reason(e: &std::io::Error) -> &'static str {
                 "文件或目录不存在"
             } else if trimmed.contains("拒绝访问") || trimmed.contains("Access is denied") {
                 "权限不足"
-            } else if trimmed.contains("目录名称无效") || trimmed.contains("directory name is invalid") {
-                "路径参数无效"
-            } else if trimmed.contains("文件名、目录名或卷标语法不正确") || trimmed.contains("syntax of the filename") {
+            } else if trimmed.contains("目录名称无效")
+                || trimmed.contains("directory name is invalid")
+                || trimmed.contains("文件名、目录名或卷标语法不正确")
+                || trimmed.contains("syntax of the filename")
+            {
                 "路径参数无效"
             } else {
                 // 真的无法分类就返回兜底，但也丢弃 os error 噪音
@@ -2766,6 +2768,7 @@ impl ToolExecutor {
     /// 将运行中的子进程移交进 `background_processes` 表，返回新的后台 ID；
     /// **不终止进程**。移交时保留同一个 `BufReader`（含其已缓冲未消费字节）并继续读取，
     /// 保证不丢字节；agent 层可据返回的 ID 挂接后台看护轮询。
+    #[allow(clippy::too_many_arguments)] // 移交现场参数彼此独立（进程/命令/目录/双流读写缓冲），拆结构体无收益
     async fn register_converted_to_background(
         &self,
         child: ProcessTreeChild,
@@ -3363,7 +3366,7 @@ async fn execute_read_tool_result(
     let page_size = get_optional_u64_arg(args, "page_size").unwrap_or(4000) as usize;
     let page_size = page_size.clamp(200, 20_000);
 
-    let full = match crate::tool_result_store::get_result(&tool_call_id) {
+    let full = match crate::tool_result_store::get_result(tool_call_id) {
         Some(full) => full,
         None => {
             return Ok(ToolExecutionResult::failure(
@@ -4363,11 +4366,10 @@ fn suggest_tool_names(requested: &str, candidates: &[String]) -> Vec<String> {
     ];
     let needle_lower = requested.to_ascii_lowercase();
     for (alias, real) in ALIASES {
-        if needle_lower == *alias || needle_lower == *real {
-            if candidates.iter().any(|c| c == real) {
+        if (needle_lower == *alias || needle_lower == *real)
+            && candidates.iter().any(|c| c == real) {
                 return vec![real.to_string()];
             }
-        }
     }
 
     let needle = requested.to_ascii_lowercase();
@@ -4539,8 +4541,8 @@ async fn execute_read_file(
                 message: format!("end_line ({}) 不能小于 start_line ({})", with_end, sl),
             });
         }
-        let start = (sl - 1) as usize;
-        let lim = (with_end - sl + 1) as usize;
+        let start = sl - 1;
+        let lim = with_end - sl + 1;
         (start, Some(lim))
     } else if let Some(ofs) = offset_arg {
         let start = ofs as usize;
@@ -4553,7 +4555,7 @@ async fn execute_read_file(
                 message: "start_line 必须 ≥ 1（1-based）".to_string(),
             });
         }
-        let start = (sl - 1) as usize;
+        let start = sl - 1;
         let lim = limit_arg.map(|l| l as usize);
         (start, lim)
     } else {
@@ -5032,7 +5034,7 @@ async fn execute_write_file(
     // CodeGraph 主动索引：工具刚写入文件，立即让图谱感知最新结构
     spawn_codegraph_index_for_files(
         Path::new(&context.working_dir),
-        &[full_path.clone()],
+        std::slice::from_ref(&full_path),
     );
 
     record_file_fingerprint(context, &full_path, content);
@@ -5387,7 +5389,7 @@ async fn execute_edit_file(
                 format!("未找到匹配内容（文件 '{}'，且文件自上次读取后未被外部修改）。", full_path.display())
             };
             if file_was_stale {
-                hint.push_str(&format!("\n【根本原因】文件自上次读取后被外部修改（git checkout / 编辑器保存 / 其他工具），旧内容指纹已过期。"));
+                hint.push_str("\n【根本原因】文件自上次读取后被外部修改（git checkout / 编辑器保存 / 其他工具），旧内容指纹已过期。");
                 hint.push_str(&format!("\n[过期提示] {}", stale_hint));
             } else {
                 hint.push_str("\n【根本原因】文件未被外部修改，极可能是你之前 edit_file 成功执行后改变了文件结构，导致当前 old_str 已不存在或缩进/换行发生变化。\n");
@@ -5474,7 +5476,7 @@ async fn execute_edit_file(
     // CodeGraph 主动索引
     spawn_codegraph_index_for_files(
         Path::new(&context.working_dir),
-        &[full_path.clone()],
+        std::slice::from_ref(&full_path),
     );
 
     Ok(ToolExecutionResult::success("edit_file", summary))
@@ -5627,12 +5629,12 @@ fn content_fingerprint(content: &str) -> u64 {
 /// 生成注册表键：Windows 路径大小写不敏感统一小写，分隔符统一为正斜杠
 fn fingerprint_key(path: &Path) -> String {
     let s = path.to_string_lossy();
-    let normalized = if cfg!(windows) {
+    
+    if cfg!(windows) {
         s.replace('\\', "/").to_lowercase()
     } else {
         s.replace('\\', "/")
-    };
-    normalized
+    }
 }
 
 /// 记录文件内容指纹（读/写工具在成功路径上调用）
@@ -6822,7 +6824,7 @@ async fn execute_syntax_aware_edit(
     // CodeGraph 主动索引
     spawn_codegraph_index_for_files(
         Path::new(&context.working_dir),
-        &[full_path.clone()],
+        std::slice::from_ref(&full_path),
     );
 
     Ok(ToolExecutionResult::success("syntax_aware_edit", summary))
@@ -6870,6 +6872,7 @@ fn is_ident_char(c: char) -> bool {
 /// - 行注释（// 与 #）与块注释（/* */）内的出现不替换
 /// - 双引号字符串与短字符字面量（'x'、'\n'）内的出现不替换
 ///   （单引号 12 字符内未闭合视为 Rust 生命周期等普通语法，不跳过）
+///
 /// 返回新内容和替换次数。
 fn rename_symbol(content: &str, target: &str, new_name: &str) -> (String, usize) {
     let mut result = String::with_capacity(content.len());
@@ -8573,7 +8576,7 @@ fn append_capped(out: &mut String, text: &str, cap: usize) {
     if out.len() >= cap {
         return;
     }
-    if out.len() + text.len() + 1 <= cap {
+    if out.len() + text.len() < cap {
         out.push_str(text);
         out.push('\n');
         return;
@@ -8610,7 +8613,7 @@ async fn execute_run_command_streaming(
 
     enum ReadOutcome {
         Completed {
-            child: ProcessTreeChild,
+            child: Box<ProcessTreeChild>,
             stdout_content: String,
             stderr_content: String,
         },
@@ -8854,7 +8857,7 @@ async fn execute_run_command_streaming(
 
         // 正常完成（含"已移交 GUI/后台应用"的提前返回）
         ReadOutcome::Completed {
-            child,
+            child: Box::new(child),
             stdout_content,
             stderr_content,
         }
@@ -8900,7 +8903,7 @@ async fn execute_run_command_streaming(
             child,
             stdout_content,
             stderr_content,
-        } => (child, stdout_content, stderr_content),
+        } => (*child, stdout_content, stderr_content),
     };
 
     // 正常等待进程退出，加超时防止守护进程等场景无限阻塞
@@ -17732,9 +17735,8 @@ mod tests {
         }
         // 未装 pwsh 7 时本断言无意义（5.1 已知失败），跳过
         let shell_name = windows_shell_program();
-        if !Path::new(&shell_name)
-            .file_name()
-            .is_some_and(|n| n == "pwsh.exe")
+        if Path::new(&shell_name)
+            .file_name().is_none_or(|n| n != "pwsh.exe")
             && shell_name != "pwsh"
         {
             eprintln!("跳过：未检测到 PowerShell 7");
@@ -20116,7 +20118,7 @@ mod tests {
             &context,
         )
         .await;
-        let err = result.err().expect("匹配过期内容应失败");
+        let err = result.expect_err("匹配过期内容应失败");
         let msg = err.to_string();
         assert!(
             msg.contains("[过期提示]"),

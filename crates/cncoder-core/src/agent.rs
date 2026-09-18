@@ -1950,7 +1950,7 @@ impl AgentLoop {
             self.state.consecutive_failed_count = 1;
         }
         let n = self.state.consecutive_failed_count;
-        if n >= 3 && n % 3 == 0 {
+        if n >= 3 && n.is_multiple_of(3) {
             let hint = format!(
                 "检测到你对同一目标 '{key}' 已连续 {n} 次操作失败：该目标路径可能不存在，或你的方法有误。\
                  请立即停止对同一目标的重复尝试；先用 search_files 或 list_directory 探查真实存在的路径 \
@@ -2680,7 +2680,7 @@ const WRITE_SUCCESS_FUSE_THRESHOLD: u8 = 3;
 
 /// 将 old_strings 安全 join 成语义签名子串（`\u{1}` 分隔，替换内容内置分隔符）
 fn sanitize_join_failed_old_strings(old_strings: &[String]) -> String {
-    let seps = |s: &str| s.replace('\u{1}', " ").replace('\u{0}', " ");
+    let seps = |s: &str| s.replace(['\u{1}', '\u{0}'], " ");
     old_strings
         .iter()
         .map(|s| seps(s))
@@ -2695,6 +2695,7 @@ fn sanitize_join_failed_old_strings(old_strings: &[String]) -> String {
 /// - 写文件子命令：`cat >`、`echo >`、`printf >`、`tee -a`
 /// - PowerShell 卷标：`Set-Content`、`Add-Content`、`Out-File`（含 `> file`）
 /// - 追加/写入类：`New-Item -ItemType File` 等
+///
 /// 仅检测「命令本身要写文件」，避免把纯读操作误判为写型循环工具。
 fn is_shell_file_write_command(cmd: &str) -> bool {
     let lower = cmd.trim().to_lowercase();
@@ -4472,7 +4473,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 std::mem::take(&mut tool.function.parameters),
             );
         }
-        tools.sort_by(|a, b| Self::tool_schema_cmp(a, b));
+        tools.sort_by(Self::tool_schema_cmp);
         let mut seen = HashSet::new();
         tools.retain(|tool| seen.insert(tool.function.name.clone()));
         tools
@@ -4488,7 +4489,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 std::mem::take(&mut tool.function.parameters),
             );
         }
-        self.tools.sort_by(|a, b| Self::tool_schema_cmp(a, b));
+        self.tools.sort_by(Self::tool_schema_cmp);
         let mut seen = HashSet::new();
         self.tools.retain(|tool| seen.insert(tool.function.name.clone()));
     }
@@ -6206,8 +6207,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             // codegraph_* 工具而非默认 grep/search_files/read_file —— 此前这里
             // 直接 return 会导致该引导整体丢失，模型因此从不调用 codegraph。
             debug!("Codegraph 仓库符号地图为空（无可用符号），仍注入使用引导");
-            let guidance_only = format!(
-                "--- 仓库符号地图 (空) ---\n\
+            let guidance_only = "--- 仓库符号地图 (空) ---\n\
                  \n\
                  ⚠️  CodeGraph 已就绪（会话自动索引 + 运行时监听自动增量同步）！全部 codegraph_* 工具可用：\n\
                  \n\
@@ -6216,8 +6216,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                  - 重构清理：codegraph_references / rename_symbol / extract_function / codegraph_dead_code / codegraph_circular\n\
                  \n\
                  处理代码问题时优先用这些工具定位与评估，比 grep/search_files 更高效精准，切忌跳过它直接 read_file。\n\
-                 若当前返回为空，说明索引仍在构建，可稍后再查或改用手动 codegraph_sync。\n"
-            );
+                 若当前返回为空，说明索引仍在构建，可稍后再查或改用手动 codegraph_sync。\n".to_string();
             self.context.builder_mut().set_repo_map_summary(guidance_only);
             return;
         }
@@ -7812,7 +7811,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .iter()
             .rev()
             .take(8)
-            .filter_map(|m| Some(m.content.as_text()))
+            .map(|m| m.content.as_text())
             .collect();
         let completed = recent.iter().any(|c| {
             c.contains("任务已完成")
@@ -8448,9 +8447,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             self.messages.push(ChatMessage::user(&nudge));
                             let _ = self
                                 .event_tx
-                                .send(AgentStreamEvent::Warning(format!(
-                                    "识别到模型可能陷入无实质进展循环，已注入进度检查提示请其重评估并继续（第 1 次）。"
-                                )))
+                                .send(AgentStreamEvent::Warning("识别到模型可能陷入无实质进展循环，已注入进度检查提示请其重评估并继续（第 1 次）。".to_string()))
                                 .await;
                             info!(
                                 "Turn 存活式自适应守护：连续无正文迭代达 {}，已注入进度检查 nudge 并重置检测窗口",
@@ -8655,7 +8652,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         let tool_cancel = self.cancellation_token.clone();
                         let tool_exec = self.step_execute();
                         tokio::pin!(tool_exec);
-                        let _ = tokio::select! {
+                        tokio::select! {
                             biased;
                             _ = tool_cancel.cancelled() => { step_aborted = true; }
                             r = &mut tool_exec => match r {
@@ -18115,7 +18112,7 @@ let compacted_summary_text = match self
                     // ---- 执行结果处理（与原串行循环逐字对齐） ----
                     let tool_start = std::time::Instant::now();
                     let tool_elapsed_ms = tool_start.elapsed().as_millis() as u64;
-                    let tool_success = result.as_ref().map_or(false, |r| r.success);
+                    let tool_success = result.as_ref().is_ok_and(|r| r.success);
                     if let Some(sid) = &self.session_id {
                         let tool_err = if tool_success {
                             String::new()
@@ -18163,12 +18160,12 @@ let compacted_summary_text = match self
                                         tool_name, err_msg
                                     );
                                 } else {
-                                    if !ToolErrorClass::from_error_message(&err_msg)
+                                    if !ToolErrorClass::from_error_message(err_msg)
                                         .is_recoverable()
                                     {
                                         self.state.consecutive_tool_failures += 1;
                                     }
-                                    self.record_write_failure(&tool_name, &args, &err_msg);
+                                    self.record_write_failure(&tool_name, &args, err_msg);
                                     let cooldown_snap =
                                         crate::tool_cooldown::record_failure(&tool_name, None, None);
                                     if cooldown_snap.is_cooling_down {
@@ -18762,13 +18759,12 @@ let compacted_summary_text = match self
             return None;
         }
         // 状态类失败：阻塞前复核当前文件，锚点已可用则放行并清空记录
-        if record.state_recheck {
-            if self.recheck_anchor_after_fuse(tool_name, args, &old_strings).await {
+        if record.state_recheck
+            && self.recheck_anchor_after_fuse(tool_name, args, &old_strings).await {
                 self.write_failure_records.remove(&sig);
                 tracing::info!("语义级熔断复核放行: '{}' 锚点已可重新匹配，清除熔断记录", tool_name);
                 return None;
             }
-        }
         let directive = if record.state_recheck {
             "重新读取当前文件内容，基于最新内容构造新的 old_string；\
              用 multi_edit 处理相关改动，或更换定位锚点"

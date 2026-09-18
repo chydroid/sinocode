@@ -4,6 +4,23 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.332] - 2026-09-18
+
+### 修复
+- **飞书配置引导与开放平台真实页面严重不符（照旧引导配不出可用应用）**：进开发者后台逐页核对了当前页面结构，修正了三处硬错误——① 旧引导把 `im.message.receive_v1` 当权限点写（它是**事件**，权限管理里搜不到），且漏掉必开的 `im:message` 与 `im:message.p2p_msg:readonly`；② 卡片回调写成了旧版 `card.action.trigger_v1`，而代码注册的是 `card.action.trigger`，**这是卡片上「继续等待/取消任务」按钮点了没反应的直接原因**；③ 获取目标 open_id 写的是"应用 → 机器人 → Bot 信息"，那里根本拿不到，正确位置是 API 调试台或事件日志。新引导按后台真实标签重写为 8 步（企业自建应用 → 应用凭证 → 添加应用能力·机器人 → 权限管理·开通权限 → 事件配置·长连接 → **回调配置·长连接（独立 Tab，需单独设置订阅方式）** → 版本管理与发布 → 接收方），并特别标注"应用发布后当前配置方可生效"。
+- **「测试连接」形同虚设**：原实现只调用 `LarkClient::builder(...).build()` 做本地构造，**一个 HTTP 请求都不发**（注释却声称会调 `im.message.create`），因此 App Secret 填错也照样显示"连接正常"，会把人长期带偏。现改为真正向 `auth/v3/tenant_access_token/internal` 换取 tenant_access_token：`code == 0` 才算通过并显示 token 有效期；失败则回显飞书的 `code`/`msg` 并附常见原因（Secret 复制不全/已重置、应用未发布）。
+- **`cncoder --help` / `--version` 误报「[程序异常退出]」且退出码为 1**：clap 是把帮助/版本文本以 `Err(DisplayHelp / DisplayVersion)` 的形式返回的，而 `main()` 对 `main_inner()` 的 Err 一律按故障处理——正常帮助文本被冠以「[程序异常退出]」横幅、还多出一句"按 Enter 键退出..."，退出码 1 会让脚本/CI 误判为失败。现在 `main_inner()` 预解析阶段提前拦截这两种 kind：用 clap 自身的 `Error::print()` 正常输出（自带 stdout 与刷新处理）、以退出码 0 返回，并且不再初始化日志（`--help` 不再顺带创建 `~/.cncoder/logs` 目录）。真正的用法错误仍保持非零退出码与错误横幅。
+
+### 新增
+- **接收方可一键获取 open_id**：长连接收到消息时把发送者的 `sender.sender_id.open_id` 缓存下来，设置页「接收方」右侧新增「读取最近发消息的用户」按钮——先给机器人发一条消息再点一下即可自动填入自己的 open_id，不必再去 API 调试台或日志检索里翻（未收到过消息时给出含排查步骤的提示）。新增 Tauri command `feishu_last_sender_open_id`。
+
+### 优化
+- **全工作区 clippy 告警清零（74 → 0）**：`cargo clippy --workspace --all-targets` 从 74 条告警降到 0 条，涉及 cncoder-core / tools / codegraph / plugins / models / cli / gui 共 30 个文件。其中约 44 条由 `cargo clippy --fix` 自动修（`vec![]`→数组字面量、冗余 `clone`/闭包/`as` 转换、`map_or(false, ..)`→`is_some_and`、`filter(..).last()`→`rfind`、`sort_by`→`sort_by_key`、`Err(_) => {}`→`if let Ok`、`format!("常量")`→`"常量".to_string()` 等）；余下逐条人工修：
+  - **6 处 `too_many_arguments`**（`record_model_usage`、`DailyUsageRecord::new`、`record_usage`、`register_converted_to_background`、`persist_session_snapshot`、`save_provider`）：加 `#[allow]` 并注明理由——参数与结构体字段 / Tauri command / 前端 invoke 载荷一一对应，硬拆结构体只是把复杂度转嫁到调用点或破坏 IPC 契约。
+  - **文档注释规范**：列表项续行缩进对齐、列表后补空行（agent / checkpoint / crash_recovery / tool_intent_log / executor / patch / update / haskell_extractor）、把悬空 doc 注释放回它真正描述的函数（usage_accounting）。
+  - **`codegraph_tools.rs` 测试模块后置项**：原本位于 `mod tests` 之后的架构/增量分析执行函数（uncovered、arch_diff 等约 150 行）整体前移到测试模块之前。
+  - **其他语义等价改写**：`if let` 嵌套折叠为 match guard（session_store）、`Totals::default()` 后逐字段赋值改为结构体更新语法、`ProcessTreeChild` 大变体 Box 化（消除 328 字节枚举尺寸差）、按索引访问的 `lengths` 循环改切片迭代、`session_context.rs` 复杂数组类型抽出 `SectionSpec` 别名、测试中无意义的 `assert!(true)` 清理。
+
 ## [CLI/GUI 1.0.331] - 2026-09-18
 
 ### 修复

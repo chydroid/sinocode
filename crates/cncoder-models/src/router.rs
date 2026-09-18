@@ -1111,7 +1111,7 @@ impl ModelRouter {
         if model == AUTO_MODEL_SELECT {
             return Some(true);
         }
-        for (_, provider) in &self.providers {
+        for provider in self.providers.values() {
             if provider.is_model_available(model) {
                 return Some(provider.supports_images());
             }

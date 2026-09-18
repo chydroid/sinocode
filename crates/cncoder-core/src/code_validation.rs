@@ -490,9 +490,7 @@ impl CodeValidator {
         if !output.status.success() && errors.is_empty() {
             let brief = stdout
                 .lines()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .last()
+                .map(|s| s.trim()).rfind(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "cargo check 失败（退出码非 0）".to_string());
             errors.push(CompileError {

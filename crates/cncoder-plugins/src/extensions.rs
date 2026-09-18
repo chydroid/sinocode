@@ -28,8 +28,10 @@ use std::path::{Path, PathBuf};
 /// 动态上下文资源的来源类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum DynamicResourceKind {
     /// 静态文本（source 即内容）
+    #[default]
     Text,
     /// 读取单个文件（source 为文件路径，支持相对扩展目录）
     File,
@@ -37,11 +39,6 @@ pub enum DynamicResourceKind {
     Glob,
 }
 
-impl Default for DynamicResourceKind {
-    fn default() -> Self {
-        Self::Text
-    }
-}
 
 /// 一条动态上下文资源
 ///

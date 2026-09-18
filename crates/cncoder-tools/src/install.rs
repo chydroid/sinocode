@@ -21,7 +21,7 @@ pub fn environment_paths_text(working_dir: &str) -> String {
     let config_dir = config_dir().unwrap_or_else(|| home.join(".config"));
     let exe = std::env::current_exe()
         .ok()
-        .map(|p| display(p))
+        .map(display)
         .unwrap_or_else(|| "<无法获取>".to_string());
 
     let cn_dir = home.join(".cncoder");
@@ -31,7 +31,7 @@ pub fn environment_paths_text(working_dir: &str) -> String {
     let arch = std::env::consts::ARCH;
 
     let mut out = String::new();
-    out.push_str(&format!("# CnCoder 环境路径（权威文档，可直接使用）\n\n"));
+    out.push_str("# CnCoder 环境路径（权威文档，可直接使用）\n\n");
     out.push_str(&format!("操作系统: {os} / {arch}\n"));
     out.push_str(&format!("工作目录: {working_dir}\n"));
     out.push_str(&format!("程序入口(可执行文件): {exe}\n\n"));
@@ -440,7 +440,7 @@ fn locate_skill_root(src: &Path) -> Result<(String, PathBuf), String> {
             }
         }
     }
-    Err(format!("未找到 SKILL.md。"))
+    Err("未找到 SKILL.md。".to_string())
 }
 
 fn find_skill_in(dir: PathBuf) -> Option<(String, PathBuf)> {

@@ -774,7 +774,7 @@ pub fn index_files(&self, rel_paths: &[String]) -> CodeGraphResult<usize> {
             let dependents = q.get_dependent_file_paths(&f.path)?.len();
             dep_counts.push((f.path.clone(), dependents));
         }
-        dep_counts.sort_by(|a, b| b.1.cmp(&a.1));
+        dep_counts.sort_by_key(|x| std::cmp::Reverse(x.1));
         s.push_str("| 文件 | 被依赖数 |\n|------|----------|\n");
         for (path, count) in dep_counts.iter().take(10) {
             s.push_str(&format!("| `{}` | {} |\n", path, count));
@@ -786,7 +786,7 @@ pub fn index_files(&self, rel_paths: &[String]) -> CodeGraphResult<usize> {
             .iter()
             .map(|f| (f.path.clone(), f.node_count))
             .collect();
-        size_list.sort_by(|a, b| b.1.cmp(&a.1));
+        size_list.sort_by_key(|x| std::cmp::Reverse(x.1));
         for (path, count) in size_list.iter().take(10) {
             if *count > 0 {
                 s.push_str(&format!("- `{}`: {} 个符号\n", path, count));
@@ -841,14 +841,15 @@ pub fn index_files(&self, rel_paths: &[String]) -> CodeGraphResult<usize> {
         head: &str,
     ) -> CodeGraphResult<ArchDiffReport> {
         let (added, modified, removed) = git_diff_name_status(&self.project_root, base, head)?;
-        let mut report = ArchDiffReport::default();
-
         // 填充统计
-        report.base = base.to_string();
-        report.head = head.to_string();
-        report.added = added.clone();
-        report.modified = modified.clone();
-        report.removed = removed.clone();
+        let mut report = ArchDiffReport {
+            base: base.to_string(),
+            head: head.to_string(),
+            added: added.clone(),
+            modified: modified.clone(),
+            removed: removed.clone(),
+            ..Default::default()
+        };
 
         // 对新增/修改文件，检查是否引入新的循环依赖（结合文件依赖关系）
         let q = self.queries();
@@ -869,11 +870,10 @@ pub fn index_files(&self, rel_paths: &[String]) -> CodeGraphResult<usize> {
                 continue;
             }
             for cycle in &cycles {
-                if cycle.iter().any(|c| c == &norm) {
-                    if !report.new_circular_contains(&norm) {
+                if cycle.iter().any(|c| c == &norm)
+                    && !report.new_circular_contains(&norm) {
                         report.circular_impact.push(cycle.clone());
                     }
-                }
             }
         }
 

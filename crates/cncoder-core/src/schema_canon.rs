@@ -66,7 +66,7 @@ fn canonicalize_schema_value(v: Value) -> Value {
                 match req {
                     Value::Array(arr) => {
                         let mut sorted = arr.clone();
-                        sorted.sort_by(|a, b| schema_json_string(a).cmp(&schema_json_string(b)));
+                        sorted.sort_by_key(schema_json_string);
                         map.insert("required".to_string(), Value::Array(sorted));
                     }
                     _ => {
@@ -111,7 +111,7 @@ fn canonicalize_dependent_required(v: Value) -> Value {
             for (key, inner) in map {
                 match inner {
                     Value::Array(mut arr) => {
-                        arr.sort_by(|a, b| schema_json_string(a).cmp(&schema_json_string(b)));
+                        arr.sort_by_key(schema_json_string);
                         out.insert(key, Value::Array(arr));
                     }
                     _ => { /* 丢弃非数组项 */ }

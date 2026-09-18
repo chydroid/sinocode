@@ -267,6 +267,9 @@ fn normalize_section(value: String, heading: &str) -> String {
     }
 }
 
+/// Section 规格：标题 + 赋值函数
+type SectionSpec = (&'static str, fn(&mut Sections, String));
+
 /// 从正文解析各 Section。要求以 PREAMBLE + manifest 开头的 framing 形态，
 /// 并通过 manifest 长度逐段截取，避免歧义。
 fn parse_sections(body: &str) -> Option<Sections> {
@@ -275,7 +278,7 @@ fn parse_sections(body: &str) -> Option<Sections> {
     let (manifest_line, payload) = rest.split_once("\n\n")?;
     let lengths = parse_manifest(manifest_line)?;
 
-    let specs: [(&str, fn(&mut Sections, String)); 4] = [
+    let specs: [SectionSpec; 4] = [
         ("## Environment\n\n", |s: &mut Sections, v| s.environment = v),
         ("## Workspace\n\n", |s: &mut Sections, v| s.workspace = v),
         (
@@ -309,8 +312,8 @@ fn parse_sections(body: &str) -> Option<Sections> {
         set(&mut sections, value.to_string());
         payload = &payload[n..];
         // 跳过下一个有内容的 Section 前的分隔
-        for j in (i + 1)..4 {
-            if lengths[j] > 0 {
+        for &len in &lengths[(i + 1)..4] {
+            if len > 0 {
                 if !payload.starts_with("\n\n") {
                     return None;
                 }

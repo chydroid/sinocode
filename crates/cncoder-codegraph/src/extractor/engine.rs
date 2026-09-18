@@ -1078,7 +1078,12 @@ fn get_parser_language(language: Language) -> Option<tree_sitter::Language> {
         Language::Scala => Some(tree_sitter_scala::language()),
         Language::Bash => Some(tree_sitter_bash::language()),
         Language::Haskell => Some(tree_sitter_haskell::language()),
-        Language::Unknown | _ => None,
+        // 暂无可用语法（sql/objc/zig/perl 的 crates.io 语法与核心 tree-sitter 0.22 冲突）
+        Language::Unknown
+        | Language::ObjectiveC
+        | Language::Sql
+        | Language::Perl
+        | Language::Zig => None,
     }
 }
 

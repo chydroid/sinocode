@@ -186,6 +186,7 @@ pub fn record_run_start(session_id: &str, model: &str, task: &str) {
 }
 
 /// 便捷封装：ModelUsage
+#[allow(clippy::too_many_arguments)] // 字段与 TrajectoryEvent::ModelUsage 一一对应，拆结构体会让调用点更啰嗦
 pub fn record_model_usage(
     session_id: &str,
     provider: &str,

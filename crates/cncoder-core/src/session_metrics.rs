@@ -156,7 +156,7 @@ pub fn snapshot(session_id: &str) -> Option<SessionMetricsSnapshot> {
     let recent_total_tokens: u64 = metrics
         .token_samples
         .iter()
-        .filter(|(ts, _, _)| cutoff.map_or(true, |c| *ts > c))
+        .filter(|(ts, _, _)| cutoff.is_none_or(|c| *ts > c))
         .map(|(_, total, _)| total)
         .sum();
 
