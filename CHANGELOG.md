@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.333] - 2026-09-18
+
+### 修复
+- **飞书引导中权限名再次与后台不匹配**：用户实际应用里搜不到 `im:message:send_as_bot` 这个独立权限点——飞书在 2026 年已将其合并进 `im:message` 的"应用身份"维度。旧引导让用户去搜一个已不存在的权限，导致配置卡壳。重写引导第 4 步：明确说 `im:message` 的"应用身份"行就是以机器人身份发消息的能力，不再有单独的 `send_as_bot`；同时说明 `im:message.send_as_user` 是内测的"以用户身份发消息"场景，CnCoder 不需要可以忽略。
+- **「接收方一键回填」按钮几乎必定显示空**：根因有三层——① 按钮未禁用（enabled=false 或凭证为空时也能点，点了只给模糊的"还没收到过消息"）；② 错误提示排查清单不够具体（没列"已保存 / 应用已发布 / 在可用范围 / 机器人已加群"这四个硬前置）；③ 按钮旁没有 helper 提示用户完整操作流程（保存 → 飞书发消息 → 点按钮）。修复：disabled 条件改为 `filling || !enabled || !appId || !appSecret`，disabled 时 title 提示"长连接未启动，请先勾选启用、填好凭证、点保存"；错误提示新增 fill_open_id_not_connected（前置缺失时友好提示）和 fill_open_id_empty 扩展版（带 4 项排查清单）；按钮旁新增 fill_open_id_hint 提示"先在飞书给机器人发一条消息，再点此按钮"；引导第 8 步重写为明确的三步流程并说明"仅需 App ID + App Secret 启动 WS，无需先填接收方"。
+
+### 改动文件
+- gui/src/i18n/locales/zh-CN.ts / en.ts（guide_4 / guide_8 重写；新增 fill_open_id_hint / fill_open_id_not_connected key；fill_open_id_empty 扩展）
+- gui/src/components/FeishuSettingsSection.tsx（按钮 disabled 条件、title、helper 提示；handleFillOpenId 前置检查）
+
 ## [CLI/GUI 1.0.332] - 2026-09-18
 
 ### 修复

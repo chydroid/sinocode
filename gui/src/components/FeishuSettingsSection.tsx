@@ -48,12 +48,20 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
   };
 
   const handleFillOpenId = async () => {
+    if (!enabled) {
+      toast("error", t("settings.feishu.fill_open_id_not_connected"), 6000);
+      return;
+    }
+    if (!appId.trim() || !appSecret.trim()) {
+      toast("error", t("settings.feishu.fill_open_id_not_connected"), 6000);
+      return;
+    }
     setFilling(true);
     try {
       // 从长连接收到过的最新一条消息里取发送者 open_id（app 侧已缓存）
       const openId = await invoke<string | null>("feishu_last_sender_open_id");
       if (!openId) {
-        toast("error", t("settings.feishu.fill_open_id_empty"), 8000);
+        toast("error", t("settings.feishu.fill_open_id_empty"), 9000);
         return;
       }
       onFieldChange("feishu_target_open_id", openId);
@@ -180,9 +188,10 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
               </label>
               <button
                 type="button"
-                disabled={filling}
+                disabled={filling || !enabled || !appId.trim() || !appSecret.trim()}
                 onClick={handleFillOpenId}
                 className="text-[10px] text-accent hover:underline disabled:opacity-40 disabled:cursor-not-allowed"
+                title={!enabled || !appId.trim() || !appSecret.trim() ? t("settings.feishu.fill_open_id_not_connected") : ""}
               >
                 {filling ? t("settings.feishu.testing") : t("settings.feishu.fill_open_id")}
               </button>
@@ -197,6 +206,9 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
             />
             <div className="text-[10px] text-text-tertiary mt-0.5">
               {t("settings.feishu.target_hint")}
+              {!enabled || !appId.trim() || !appSecret.trim() ? "" : (
+                <span className="ml-2 text-accent/70">{t("settings.feishu.fill_open_id_hint")}</span>
+              )}
             </div>
           </div>
 

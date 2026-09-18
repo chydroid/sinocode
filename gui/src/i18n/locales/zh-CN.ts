@@ -96,13 +96,15 @@ const zhCN = {
   "settings.feishu.guide_1": "1. 打开 open.feishu.cn/app → 顶部「企业自建应用」→ 点「创建企业自建应用」",
   "settings.feishu.guide_2": "2. 左侧「凭证与基础信息」→ 顶部「应用凭证」区块 → 复制 App ID / App Secret 填到下面",
   "settings.feishu.guide_3": "3. 左侧「添加应用能力」→「按能力添加」→「机器人」→ 点「添加」",
-  "settings.feishu.guide_4": "4. 左侧「权限管理」→ 搜索框逐个搜索并勾选 → 点「开通权限」。必开：im:message（获取与发送单聊、群组消息）、im:message.p2p_msg:readonly（读取用户发给机器人的单聊消息）；群里 @机器人 再加 im:message.group_at_msg.include_bot:readonly；要发群再加 im:chat",
+  "settings.feishu.guide_4": "4. 左侧「权限管理」→ 搜索框逐个搜索并勾选 → 点「开通权限」。必开：im:message（获取与发送单聊、群组消息，确认「应用身份」维度已开通——这就是以机器人身份发消息的能力，2026 年已合并进此权限，不再有独立的 send_as_bot 权限点）、im:message.p2p_msg:readonly（读取用户发给机器人的单聊消息）；群里 @机器人 再加 im:message.group_at_msg.include_bot:readonly；要发群再加 im:chat。看到 im:message.send_as_user 可忽略——这是内测的「以用户身份发消息」场景，CnCoder 用不到",
   "settings.feishu.guide_5": "5. 左侧「事件与回调」→「事件配置」→ 点「订阅方式」选「使用 长连接 接收事件」并保存 → 点「添加事件」搜索 im.message.receive_v1 添加（无需公网 IP）",
   "settings.feishu.guide_6": "6. 同页切到「回调配置」（注意：事件配置和回调配置是两个独立 Tab，订阅方式要各自设置一次）→ 点「订阅方式」选「使用 长连接 接收回调」并保存 → 点「添加回调」→ 分类「卡片」→ 勾选「卡片回传交互 card.action.trigger」→ 添加。切勿选「消息卡片回传交互（旧）card.action.trigger_v1」，否则卡片按钮点了没反应",
   "settings.feishu.guide_7": "7. 左侧「版本管理与发布」→「创建版本」→ 填「应用版本号 / 更新说明」→「可用范围」把自己加进去 → 提交企业管理员审核。页面提示「应用发布后，当前配置方可生效」，不发布前面全白配",
-  "settings.feishu.guide_8": "8. 接收方：先给机器人发一条消息，再点「读取最近发消息的用户」自动填入你的 open_id；群 chat_id（oc_ 开头）可从「日志检索 → 事件日志检索」里 im.message.receive_v1 的记录详情取",
+  "settings.feishu.guide_8": "8. 接收方获取（三步）：① CnCoder 中勾选「启用飞书通知」→ 填 App ID / App Secret → 点「保存」（仅需这三项，无需先填接收方）；② 打开飞书，在顶部搜索框搜应用名「cncoder用」进入单聊，给机器人发任意一条消息；③ 回到 CnCoder 设置页，在「接收方」旁点「读取最近发消息的用户」——会自动填入你的 open_id（ou_ 开头）。群 chat_id（oc_ 开头）同样先 @机器人发一条消息，再读取即可",
   "settings.feishu.fill_open_id": "读取最近发消息的用户",
-  "settings.feishu.fill_open_id_empty": "还没收到过消息。请确认已勾选「启用飞书通知」并保存、应用已在「版本管理与发布」发布生效、你的账号在可用范围内，然后先在飞书里给机器人发一条消息，再点此按钮",
+  "settings.feishu.fill_open_id_hint": "先在飞书给机器人发一条消息，再点此按钮",
+  "settings.feishu.fill_open_id_empty": "还没收到过消息。排查清单：① 已勾选「启用飞书通知」并点了保存吗？② 应用已在「版本管理与发布」发布生效吗（页面提示「配置生效需应用发布」）？③ 你的账号在应用「可用范围」里吗？④ 机器人已添加到目标群吗？全部确认后，先在飞书里给机器人发一条消息，再点此按钮",
+  "settings.feishu.fill_open_id_not_connected": "长连接未启动。请先勾选「启用飞书通知」、填好 App ID / App Secret，点「保存」后再试",
   "settings.feishu.fill_open_id_done": "已填入 open_id：",
 
 
