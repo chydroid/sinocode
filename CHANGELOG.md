@@ -4,6 +4,11 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.329] - 2026-09-18
+
+### 综合修复
+- 工具失败根因清零：并行子代理空输出不报成功、list_directory 缺 path 回退项目根、http_request 重定向循环自动降级、codegraph_node 未命中给候选、PowerShell 7 优先、会话持久化防覆盖、session-context 信封不落盘、PHP 项目 post-edit 中性提示
+
 ## [CLI/GUI 1.0.328] - 2026-09-18
 
 ### 修复
