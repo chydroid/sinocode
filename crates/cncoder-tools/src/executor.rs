@@ -10276,7 +10276,7 @@ async fn execute_http_request(
     // R15-DEEP-023: 同 web_fetch，resolve() 在当前 reqwest 配置下不可用，靠预解析校验缓解。
     let _ = safe_ip;
     let mut request_builder = client
-        .request(method, url)
+        .request(method.clone(), url)
         .timeout(std::time::Duration::from_secs(timeout_secs));
 
     // 添加自定义请求头
@@ -10298,6 +10298,11 @@ async fn execute_http_request(
     }
 
     // M6: 用 select! 包裹 send()，收到取消信号时立即返回
+    // v1.0.328：跟随重定向遇到循环（如未登录访问鉴权页面被 302 反复弹回登录页，
+    // 这是排查鉴权问题时的常见正当场景）不再硬失败——自动用"不跟随重定向"的
+    // 客户端重试一次，直接把首个 3xx 响应（状态码 + Location）作为观察结果返回，
+    // 模型无需再手动改 follow_redirects=false 重试一轮。
+    let mut redirect_loop_note: Option<String> = None;
     let response = tokio::select! {
         _ = context.cancellation_token.cancelled() => {
             return Ok(ToolExecutionResult::failure(
@@ -10305,40 +10310,86 @@ async fn execute_http_request(
                 "请求被用户取消".to_string(),
             ));
         }
-        res = request_builder.send() => res.map_err(|e| {
-            // v1.0.280：请求失败的原因细分，给出可操作的下一步建议，
-            // 避免模型读到笼统的 "请求失败" 后无法定位问题。
-            let msg = if e.is_redirect() {
-                format!(
-                    "请求失败: 重定向处理失败（{}）。\
-                     \n可能原因：目标服务返回了重定向循环（超过 10 次）。\
-                     \n处理建议：\
-                     \n  1) 本地调试服务若在跟随重定向时循环，可传 follow_redirects=false 仅取首次响应；\
-                     \n  2) 若重定向目标是登录/鉴权跳转，先走对应登录流程或带上会话 Cookie/头。",
-                    e
-                )
-            } else if e.is_timeout() {
-                format!(
-                    "请求失败: 请求超时（{}）。可以考虑增大 timeout_secs 参数重试。",
-                    e
-                )
-            } else if e.is_connect() {
-                format!(
-                    "请求失败: 无法连接目标服务: {}。\
-                     \n建议：确认服务已在监听且 URL/host 正确（本地服务可用 run_command 探查端口）。",
-                    e
-                )
-            } else if e.is_body() {
-                format!("请求失败: 请求体发送失败: {}", e)
-            } else {
-                format!("请求失败: {}", e)
-            };
-            ToolError::ExecutionFailed {
-                tool: "http_request".to_string(),
-                message: msg,
+        res = request_builder.send() => match res {
+            Ok(resp) => Ok(resp),
+            Err(e) if e.is_redirect() && follow_redirects => {
+                tracing::info!("重定向跟随超限，自动降级为不跟随重定向重试: {}", url);
+                let no_follow_client = get_http_request_client(false).map_err(|e2| {
+                    ToolError::ExecutionFailed {
+                        tool: "http_request".to_string(),
+                        message: format!("创建 HTTP 客户端失败: {}", e2),
+                    }
+                })?;
+                let mut rb2 = no_follow_client
+                    .request(method.clone(), url)
+                    .timeout(std::time::Duration::from_secs(timeout_secs));
+                if let Some(headers) = args.get("headers").and_then(|v| v.as_object()) {
+                    for (key, value) in headers {
+                        if let Some(hv) = value.as_str() {
+                            rb2 = rb2.header(key, hv);
+                        }
+                    }
+                }
+                if let Some(body) = args.get("body").and_then(|v| v.as_str()) {
+                    rb2 = rb2.body(body.to_string());
+                }
+                let resp2 = rb2.send().await.map_err(|e2| ToolError::ExecutionFailed {
+                    tool: "http_request".to_string(),
+                    message: format!(
+                        "请求失败: 重定向处理失败（{}）；不跟随重试也失败（{}）。\
+                         可显式传 follow_redirects=false 只取首次响应，或检查目标服务的登录/鉴权跳转是否成环。",
+                        e, e2
+                    ),
+                })?;
+                let loc = resp2
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                redirect_loop_note = Some(format!(
+                    "目标在跟随重定向时成环（超过 10 次），已自动停止跟随。\
+                     首次响应为 {}（鉴权/登录页跳转通常属预期），Location: {}\n\n",
+                    resp2.status().as_u16(),
+                    if loc.is_empty() { "(无 Location 头)" } else { &loc }
+                ));
+                Ok(resp2)
             }
-        })?,
-    };
+            Err(e) => Err({
+                // v1.0.280：请求失败的原因细分，给出可操作的下一步建议，
+                // 避免模型读到笼统的 "请求失败" 后无法定位问题。
+                let msg = if e.is_redirect() {
+                    format!(
+                        "请求失败: 重定向处理失败（{}）。\
+                         \n可能原因：目标服务返回了重定向循环（超过 10 次）。\
+                         \n处理建议：\
+                         \n  1) 本地调试服务若在跟随重定向时循环，可传 follow_redirects=false 仅取首次响应；\
+                         \n  2) 若重定向目标是登录/鉴权跳转，先走对应登录流程或带上会话 Cookie/头。",
+                        e
+                    )
+                } else if e.is_timeout() {
+                    format!(
+                        "请求失败: 请求超时（{}）。可以考虑增大 timeout_secs 参数重试。",
+                        e
+                    )
+                } else if e.is_connect() {
+                    format!(
+                        "请求失败: 无法连接目标服务: {}。\
+                         \n建议：确认服务已在监听且 URL/host 正确（本地服务可用 run_command 探查端口）。",
+                        e
+                    )
+                } else if e.is_body() {
+                    format!("请求失败: 请求体发送失败: {}", e)
+                } else {
+                    format!("请求失败: {}", e)
+                };
+                ToolError::ExecutionFailed {
+                    tool: "http_request".to_string(),
+                    message: msg,
+                }
+            }),
+        },
+    }?;
 
     let status = response.status();
     let status_code = status.as_u16();
@@ -10374,6 +10425,9 @@ async fn execute_http_request(
     let truncated_body = truncate_output_smart(&body, 50_000);
 
     let mut result = String::new();
+    if let Some(note) = &redirect_loop_note {
+        result.push_str(&format!("[提示] {}\n", note.trim()));
+    }
     result.push_str(&format!("HTTP {}\n", status_code));
     result.push_str(&format!("Status: {}\n", status.canonical_reason().unwrap_or("")));
     result.push_str("\nResponse Headers:\n");
@@ -20850,6 +20904,45 @@ mod tests {
             "错误信息应提示协议不允许，实际: {}",
             err_msg
         );
+    }
+
+    /// v1.0.328：目标返回重定向循环时，http_request 自动降级为不跟随，
+    /// 返回首个 3xx 作为成功观察结果，而不是硬失败（鉴权测试常见场景）。
+    #[tokio::test]
+    async fn test_http_request_redirect_loop_auto_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // 后台服务器：任何请求都 302 回自己（/login），制造循环
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = test_context(temp_dir.path());
+        let url = format!("http://127.0.0.1:{}/admin/admins", port);
+        let args = serde_json::json!({"url": url, "intent": "鉴权测试"});
+        let result = execute_http_request(&args, &context)
+            .await
+            .expect("重定向循环不应硬失败，应自动降级成功返回");
+        assert!(result.success, "降级后应为成功结果: {:?}", result.error);
+        let body = result.content.unwrap_or_default();
+        assert!(body.contains("HTTP 302"), "应返回首个 302 响应: {}", body);
+        assert!(body.contains("自动停止跟随"), "应注明已自动停止跟随: {}", body);
+        assert!(body.contains("Location"), "应展示 Location: {}", body);
     }
 
     // ── notebook_edit 测试 ──

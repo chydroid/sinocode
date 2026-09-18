@@ -1060,7 +1060,48 @@ pub async fn execute_codegraph_node(
                 .map_err(|e| format!("查询节点失败: {}", e))?;
             match node {
                 Some(n) => Ok(format_node_detail(&n)),
-                None => Err(format!("未找到节点: {}", id)),
+                None => {
+                    // v1.0.328：精确 node_id 未命中时不要只回一句"未找到节点"
+                    // （模型常按 file::method 猜 ID，拼写/命名不一致就失败、浪费一轮）。
+                    // 提取 id 中的符号名（':' 分隔后的尾段）做 FTS 模糊搜索，
+                    // 返回最接近的候选及其精确 node_id，给出可直接复用的下一步。
+                    let symbol_hint = id
+                        .rsplit(|c: char| c == ':' || c == '\\' || c == '/')
+                        .next()
+                        .unwrap_or(&id)
+                        .trim();
+                    let mut hints = Vec::new();
+                    if !symbol_hint.is_empty() {
+                        let opts = SearchOptions {
+                            limit: 8,
+                            ..Default::default()
+                        };
+                        if let Ok(found) = cg.search(symbol_hint, &opts) {
+                            for r in found.into_iter().take(8) {
+                                hints.push(format!(
+                                    "- `{}` @ {}:{} [{}/{}]",
+                                    r.node.qualified_name,
+                                    r.node.file_path,
+                                    r.node.start_line,
+                                    r.node.kind.as_str(),
+                                    r.node.language.as_str()
+                                ));
+                            }
+                        }
+                    }
+                    let mut msg = format!("未找到节点: `{}`", id);
+                    if !hints.is_empty() {
+                        msg.push_str("\n\n以下是按符号名匹配到的候选节点（请用其精确标识重新调用 codegraph_node）：\n");
+                        msg.push_str(&hints.join("\n"));
+                        msg.push_str("\n\n也可用 codegraph_search（按关键词）或 codegraph_explore（自然语言）定位。");
+                    } else {
+                        msg.push_str(
+                            "\n\n未找到相似符号。请改用 codegraph_search（关键词搜索）\
+                             或 codegraph_explore（自然语言查询）定位，或用 codegraph_node 传 file_path 列出文件内全部符号。",
+                        );
+                    }
+                    Err(msg)
+                }
             }
         } else if let Some(fp) = file_path {
             let q = cg.queries();
