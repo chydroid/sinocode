@@ -3876,7 +3876,12 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 <button
                   type="button"
                   onClick={fetchProviderDialogModels}
-                  disabled={providerDialogFetchingModels || !providerDialogForm.api_key.trim() || !providerDialogForm.base_url.trim()}
+                  disabled={
+                    providerDialogFetchingModels ||
+                    !providerDialogForm.base_url.trim() ||
+                    // 环境变量模式下明文 key 必为空，不能据此禁用；仅在明文模式才要求填 key
+                    (!providerDialogForm.use_env && !providerDialogForm.api_key.trim())
+                  }
                   className="mt-2 w-full py-1.5 text-xs rounded border border-border hover:bg-surface-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1"
                 >
                   {providerDialogFetchingModels ? (

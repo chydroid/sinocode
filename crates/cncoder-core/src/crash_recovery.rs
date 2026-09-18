@@ -468,13 +468,26 @@ fn parse_rfc3339(s: &str) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
 
     /// 测试专用的临时目录
     static TEST_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-    /// 设置测试环境变量，指向临时目录
-    fn setup_test_dir() {
+    /// 本模块全部用例共享同一个进程级 PID 目录（`TEST_DIR` + `ENV_PIDS_DIR` 环境变量），
+    /// 而 cargo test 默认多线程并行：
+    /// - 其他用例写入的 PID 记录会污染 `detect_crashed_sessions` 的分组统计；
+    /// - `test_active_pids_dir_env_override` 会临时改写 `ENV_PIDS_DIR`，改写期间其他用例
+    ///   的写入与读取落在不同目录，分组断言随机失败（实测
+    ///   `test_detect_crashed_sessions_grouping` 在 workspace 全量并行下偶发失败）。
+    /// 故本模块用例串行执行：`setup_test_dir()` 返回锁 guard，存活到用例结束。
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 串行化本模块用例，并设置测试环境变量指向临时目录。
+    ///
+    /// 返回值是进程级测试锁的 guard，必须绑定到局部变量（如 `let _guard = setup_test_dir();`），
+    /// 否则会在语句结束即释放、失去串行化效果。
+    fn setup_test_dir() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         TEST_DIR.get_or_init(|| {
             let dir = tempfile::tempdir().ok().map(|t| t.keep());
             if let Some(ref p) = dir {
@@ -482,6 +495,7 @@ mod tests {
             }
             dir
         });
+        guard
     }
 
     #[test]
@@ -499,7 +513,7 @@ mod tests {
 
     #[test]
     fn test_mark_active_and_mark_closed() {
-        setup_test_dir();
+        let _guard = setup_test_dir();
         let sid = "test_mark_active_session";
         mark_closed(sid); // 清理可能残留的旧文件
 
@@ -540,7 +554,7 @@ mod tests {
 
     #[test]
     fn test_find_crashed_sessions_with_dead_pid() {
-        setup_test_dir();
+        let _guard = setup_test_dir();
         let sid = "test_crash_dead_pid";
         mark_closed(sid);
 
@@ -562,7 +576,7 @@ mod tests {
 
     #[test]
     fn test_find_crashed_sessions_excludes_alive() {
-        setup_test_dir();
+        let _guard = setup_test_dir();
         let sid = "test_crash_alive_pid";
         mark_closed(sid);
 
@@ -584,7 +598,7 @@ mod tests {
 
     #[test]
     fn test_detect_crashed_sessions_grouping() {
-        setup_test_dir();
+        let _guard = setup_test_dir();
 
         // 创建多个崩溃会话（都使用不存在的 PID）
         let sids = ["test_group_1", "test_group_2", "test_group_3"];
@@ -609,7 +623,7 @@ mod tests {
 
     #[test]
     fn test_detect_crashed_sessions_excludes_recovered() {
-        setup_test_dir();
+        let _guard = setup_test_dir();
 
         let sid = "test_recovered_excluded";
         mark_closed(sid);
@@ -630,7 +644,7 @@ mod tests {
 
     #[test]
     fn test_detect_crashed_sessions_empty() {
-        setup_test_dir();
+        let _guard = setup_test_dir();
         // 确保没有崩溃会话
         let recovered = HashSet::new();
         // 注意：其他测试可能创建了崩溃会话，这里只验证不 panic
@@ -639,7 +653,7 @@ mod tests {
 
     #[test]
     fn test_list_active_sessions_includes_current() {
-        setup_test_dir();
+        let _guard = setup_test_dir();
         let sid = "test_list_active_current";
         mark_closed(sid);
         let current_pid = std::process::id();
@@ -655,7 +669,7 @@ mod tests {
 
     #[test]
     fn test_cleanup_stale_pid_files() {
-        setup_test_dir();
+        let _guard = setup_test_dir();
         let sid = "test_cleanup_stale";
         mark_closed(sid);
         mark_active(sid, u32::MAX - 400); // 不存在的 PID
@@ -670,7 +684,7 @@ mod tests {
 
     #[test]
     fn test_corrupted_pid_file_cleaned() {
-        setup_test_dir();
+        let _guard = setup_test_dir();
         let sid = "test_corrupted";
         mark_closed(sid);
 
@@ -699,7 +713,7 @@ mod tests {
 
     #[test]
     fn test_pid_file_path_sanitizes_session_id() {
-        setup_test_dir();
+        let _guard = setup_test_dir();
         // 包含路径分隔符的 session_id 应被替换
         let path = pid_file_path("session/with\\slashes:test").unwrap();
         let filename = path.file_name().unwrap().to_str().unwrap();

@@ -1593,6 +1593,21 @@ pub struct AgentLoopConfig {
     #[serde(default = "default_max_consecutive_no_content_iterations")]
     pub max_consecutive_no_content_iterations: u64,
 
+    /// 连续"低产出"迭代上限：run 循环中连续多少次迭代既未调用任何文件改动/
+    /// 任务规划工具，正文又短于 `LOW_OUTPUT_CONTENT_THRESHOLD`，即判定为
+    /// "只读空转"（反复读文件、反复推导却始终不落笔）并强制终止循环。
+    ///
+    /// 与 `max_consecutive_no_content_iterations` 互补：后者依赖"工具名+完整
+    /// 参数"签名，模型只要换文件、换行范围就被判为"正常进展"并清零计数，
+    /// 因此"反复读不同文件、反复得出同一结论"的高 token 空转完全不受约束
+    /// （实测：72 轮迭代 / 216 次工具调用中 66 次 read_file_lines，同一文件
+    /// 反复重读、同一 bug 结论在 iter 34→49→70→71 反复复述，全程无任何干预）。
+    /// 本字段只认"本轮是否真的产生实质产出"，与工具参数无关。
+    /// 达到该值一半时先注入收敛提示（可恢复），达到该值硬停。
+    /// 默认 16，0 表示禁用（仅依赖其余超时/循环检测）。
+    #[serde(default = "default_max_low_output_iterations")]
+    pub max_low_output_iterations: u64,
+
     /// 跨迭代"面向用户正文"墙钟超时（秒）：自上次真正产出正文 Token 起，
     /// 若整个 run 循环超过该时长仍无任何正文输出（仅思考/工具调用），
     /// 即判定为"卡死黑洞"，强制触发模型恢复（切换备用模型），无可切换模型
@@ -1656,6 +1671,11 @@ fn default_max_consecutive_no_content_iterations() -> u64 {
     8
 }
 
+/// `max_low_output_iterations` 的默认值（供 serde 属性使用）
+fn default_max_low_output_iterations() -> u64 {
+    16
+}
+
 /// `no_content_wall_clock_timeout_secs` 的默认值（供 serde 属性使用）
 fn default_no_content_wall_clock_timeout_secs() -> u64 {
     600
@@ -1700,6 +1720,190 @@ fn tool_calls_signature(tcs: &[ToolCall]) -> String {
         tc.function.arguments.hash(&mut hasher);
     }
     format!("{:x}", hasher.finish())
+}
+
+/// 会实际改变工作区状态的工具名单。
+///
+/// "实质产出"判定（低产出空转守卫）与"只读重读打转"检测共用同一份名单，
+/// 避免两处各写一份导致判定口径不一致。
+const MUTATING_TOOL_NAMES: &[&str] = &[
+    "edit_file",
+    "multi_edit",
+    "write_file",
+    "apply_patch",
+    "insert_at_line",
+    "delete_file",
+    "move_file",
+    "create_directory",
+];
+
+/// 单轮迭代"实质产出"的正文最小字符数。
+///
+/// 正文短于该值且未调用任何文件改动/任务规划工具，即视为一次"低产出轮"：
+/// 模型只在做只读探索与重复推导，既没有向用户交付结论，也没有推进任何文件。
+const LOW_OUTPUT_CONTENT_THRESHOLD: usize = 200;
+
+/// `recent_tool_signatures` 的保留窗口长度。
+///
+/// 原为 10：模型读 40+ 个文件时，同一目标的重读签名会被其他文件的签名挤出
+/// 窗口，"只读重读打转"检测永不触发（实测 66 次 read_file_lines 全程零告警）。
+/// 扩大到 24 后，同一目标在窗口内被重读达到 `READ_ONLY_CHURN_THRESHOLD` 次
+/// 即可被识别。
+const RECENT_TOOL_SIGNATURE_WINDOW: usize = 24;
+
+/// 只读重读打转阈值：自最近一次文件改动以来，同一【只读目标】被重复只读
+/// 达到该次数即注入收敛提示。
+///
+/// 取 6（而非 4）以避开"合法分块读取大文件"（同一文件按不同行范围读 4~5 段）；
+/// 真实打转场景远高于此（实测同一文件被重读 6 次以上）。
+const READ_ONLY_CHURN_THRESHOLD: usize = 6;
+
+/// 宽泛任务开头"并行派发提醒"的强注入轮数（前 N 轮每轮都注入）。
+///
+/// 取 3：足够覆盖模型从"开始读文件"到"意识到该并行"的窗口。
+const PARALLEL_HINT_EARLY_ROUNDS: u32 = 3;
+
+/// 行为纠偏阈值：未派发并行子代理前，累计只读工具调用达到该次数即补注入一次提醒。
+///
+/// 只靠开头几轮的提醒不够——实测模型常先 codegraph_explore/list_directory/todo_write，
+/// 头几轮一过就退化成"自己一个文件一个文件顺序读"（9-18 14:15 会话实锤）。
+/// 因此在模型已大量只读探索却仍未派发并行子代理时按调用量补提醒；
+/// 发生写操作（`MUTATING_TOOL_NAMES`）或成功派发并行子代理后计数归零。
+const PARALLEL_HINT_REINFORCE_READONLY_CALLS: u32 = 8;
+
+/// 宽泛任务全程注入并行派发提醒的次数上限，避免在任务确实不可切分时持续打扰。
+const PARALLEL_HINT_MAX: u8 = 8;
+
+/// 宽泛任务开头注入的并行派发强提醒（v1.0.331）。
+///
+/// 只出现在 `step_build_prompt` 的 dynamic_parts 中，逐轮重建不累积；
+/// 模型成功派发并行子代理后立即停止注入。
+const PARALLEL_SUBAGENT_HINT: &str = "【并行派发提醒】本任务属于『单一但可切分』的宽泛任务：\
+    动手前先按目录/模块/关注点切成 3-7 个互不重叠的区域，\
+    一次调用 run_subagents_parallel 并行派发子代理（只读排查用 explore，边查边改用 general），\
+    再由你汇总去重、补查遗漏、统一验证。\
+    禁止自己逐个文件顺序读取来做全项目检查——那正是本工具要替代的做法。";
+
+/// 判断本轮是否需要向提示词注入"并行派发提醒"（纯函数，便于单元测试）。
+///
+/// 触发条件（满足其一，且尚未成功派发、未达注入上限）：
+/// - 任务开头前 [`PARALLEL_HINT_EARLY_ROUNDS`] 轮（iteration 为 0 基）；
+/// - 自最近一次写操作以来累计只读调用已达 [`PARALLEL_HINT_REINFORCE_READONLY_CALLS`]。
+fn should_inject_parallel_hint(
+    applicable: bool,
+    dispatched: bool,
+    iteration: usize,
+    readonly_calls: u32,
+    hints_sent: u8,
+) -> bool {
+    applicable
+        && !dispatched
+        && hints_sent < PARALLEL_HINT_MAX
+        && (iteration < PARALLEL_HINT_EARLY_ROUNDS as usize
+            || readonly_calls >= PARALLEL_HINT_REINFORCE_READONLY_CALLS)
+}
+
+/// 判断用户任务是否为"单一但可切分的宽泛任务"（纯函数，便于单元测试）。
+///
+/// 这类任务（全面检查/审查/排查/审计整个项目…）天然可按区域拆成多个互不重叠的子任务
+/// 并行执行，但措辞上只有"一件事"，模型容易退化成自己逐个文件顺序读。
+/// 判定需要同时命中"范围词"与"动作词"，避免把单文件小改动也误判成宽泛任务。
+fn is_broad_decomposable_task(user_message: &str) -> bool {
+    /// 范围词：表明任务覆盖整个项目/多个模块，而非单个文件
+    const SCOPE_WORDS: &[&str] = &[
+        "全面",
+        "整体",
+        "全项目",
+        "本项目",
+        "这个项目",
+        "该项目",
+        "整个项目",
+        "项目代码",
+        "代码库",
+        "所有模块",
+        "全部模块",
+        "各个模块",
+        "各模块",
+        "全量",
+        "整个代码库",
+        "全代码库",
+        "整个仓库",
+        "全仓",
+        "通读",
+        "逐个模块",
+        "所有文件",
+        "全部文件",
+    ];
+    /// 动作词：表明要做检查/分析类工作，而非单点修改
+    const ACTION_WORDS: &[&str] = &[
+        "检查",
+        "审查",
+        "排查",
+        "审计",
+        "巡检",
+        "体检",
+        "梳理",
+        "重构",
+        "review",
+        "audit",
+    ];
+
+    let msg = user_message.to_lowercase();
+    SCOPE_WORDS.iter().any(|w| msg.contains(w)) && ACTION_WORDS.iter().any(|w| msg.contains(w))
+}
+
+/// 判断单轮迭代是否属于"只读空转轮"（纯函数，便于单元测试）。
+///
+/// 只读空转 = 本轮至少发起了一次工具调用，且这些调用**全部**是只读工具
+/// （不含任何会改动工作区的工具与任务清单工具），同时向用户输出的正文
+/// 短于 [`LOW_OUTPUT_CONTENT_THRESHOLD`]。
+///
+/// - `tools`：本轮全部工具调用，元素为 `(工具名, 是否只读工具)`。
+/// - `content_chars`：本轮正文（trim 后）字符数。
+///
+/// 纯思考轮（无工具调用）不在此计数：那属于 `max_consecutive_no_content_iterations`
+/// 的职责，避免同一现象被两条守卫重复处罚。
+fn is_low_output_iteration(tools: &[(&str, bool)], content_chars: usize) -> bool {
+    if tools.is_empty() {
+        return false;
+    }
+    let has_mutation = tools.iter().any(|(n, _)| MUTATING_TOOL_NAMES.contains(n));
+    let has_todo = tools.iter().any(|(n, _)| *n == "todo_write");
+    let all_readonly = tools.iter().all(|(_, readonly)| *readonly);
+    !has_mutation && !has_todo && all_readonly && content_chars < LOW_OUTPUT_CONTENT_THRESHOLD
+}
+
+/// 从"最近工具签名"窗口中找出只读重读打转的目标（纯函数，便于单元测试）。
+///
+/// 计数口径：自最近一次文件改动工具出现以来，同一【只读目标】（签名中 `:` 之后的
+/// 部分，通常是 file_path/command）被重复只读的次数；一旦出现
+/// [`MUTATING_TOOL_NAMES`] 中的工具即清零重算——只惩罚"自最近一次改动之后的重复
+/// 只读"，既不放过打转，也不会把"改一点、读一点"的正常交替误判成打转。
+///
+/// - `signatures`：按时间先后排列的工具签名。
+/// - `is_readonly`：判定工具名是否为只读工具的谓词（调用方传
+///   `AgentLoop::is_readonly_tool`）。
+///
+/// 返回首个达到 [`READ_ONLY_CHURN_THRESHOLD`] 的目标及其次数。
+fn find_readonly_churn(
+    signatures: &[String],
+    is_readonly: impl Fn(&str) -> bool,
+) -> Option<(String, usize)> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for s in signatures {
+        if let Some(pos) = s.find(':') {
+            let (name, target) = (&s[..pos], &s[pos + 1..]);
+            if MUTATING_TOOL_NAMES.contains(&name) {
+                counts.clear();
+            } else if !target.is_empty() && is_readonly(name) {
+                *counts.entry(target).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
+        .iter()
+        .find(|(_, c)| **c >= READ_ONLY_CHURN_THRESHOLD)
+        .map(|(target, cnt)| (target.to_string(), *cnt))
 }
 
 /// 自适应推进守护的"是否触发 nudge"决策（纯函数，便于单元测试）。
@@ -1800,6 +2004,7 @@ impl Default for AgentLoopConfig {
             no_content_timeout_secs: default_no_content_timeout_secs(),
             max_consecutive_no_content_iterations:
                 default_max_consecutive_no_content_iterations(),
+            max_low_output_iterations: default_max_low_output_iterations(),
             no_content_wall_clock_timeout_secs:
                 default_no_content_wall_clock_timeout_secs(),
             command_idle_timeout_secs: default_command_idle_timeout_secs(),
@@ -2714,6 +2919,24 @@ pub struct AgentLoop {
     /// 停止提醒是否已注入（防止无限循环）
     stop_reminder_injected: bool,
 
+    /// 当前用户轮次是否属于"宽泛可切分任务"（决定是否启用并行派发提醒，见 `run()`）
+    ///
+    /// 用户给出"全面细致地检查本项目"这类**单一但可切分**的宽泛任务时，仅靠系统提示词
+    /// 并不足以让模型主动并行——实测模型仍会自己逐个文件顺序读。
+    parallel_hint_applicable: bool,
+
+    /// 已注入并行派发提醒的次数（上限 `PARALLEL_HINT_MAX`）
+    parallel_hints_sent: u8,
+
+    /// 自最近一次写操作以来累计的只读工具调用数（行为纠偏计数器）
+    ///
+    /// 达到 `PARALLEL_HINT_REINFORCE_READONLY_CALLS` 时补注入一次提醒并归零；
+    /// 发生写操作或成功派发并行子代理后同样归零。
+    readonly_calls_without_parallel: u32,
+
+    /// 当前用户轮次是否已成功派发过并行子代理（派发成功即停止提醒）
+    parallel_dispatched: bool,
+
     /// 会话创建时间（用于在系统提示词中注入稳定的日期信息）
     ///
     /// 对标 MiMo-Code 的 prompt cache 优化：使用会话创建时间而非每次推理的当前时间，
@@ -3067,6 +3290,10 @@ impl AgentLoop {
             task_tree: crate::task_tree::TaskTree::new(),
             codegraph_auto_sync: None,
             stop_reminder_injected: false,
+            parallel_hint_applicable: false,
+            parallel_hints_sent: 0,
+            readonly_calls_without_parallel: 0,
+            parallel_dispatched: false,
             session_created_at: chrono::Utc::now(),
             override_model: None,
             persistent_memory: None,
@@ -6375,11 +6602,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     system_prompt_prefix: Some(prompt),
                     max_iterations: 10,
                     max_tokens: 50_000,
-                    allowed_tools: Some(vec![
-                        "read_file".to_string(),
-                        "search_files".to_string(),
-                        "search_content".to_string(),
-                    ]),
+                    allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                     model_selection: crate::subagent::ModelSelectionStrategy::Auto {
                         // 硬编码模型名（deepseek-v4-flash 等）可能不被用户 provider 支持，
                         // 导致子代理一启动即 400 失败。统一使用父代理当前模型，保证可用。
@@ -6606,11 +6829,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     system_prompt_prefix: Some(prompt),
                     max_iterations: 10,
                     max_tokens: 50_000,
-                    allowed_tools: Some(vec![
-                        "read_file".to_string(),
-                        "search_files".to_string(),
-                        "search_content".to_string(),
-                    ]),
+                    allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                     model_selection: crate::subagent::ModelSelectionStrategy::Auto {
                         // 硬编码模型名可能不被用户 provider 支持，统一使用父代理当前模型
                         simple_model: Some(self.model_name().to_string()),
@@ -7719,6 +7938,24 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(user_message.clone());
 
+        // v1.0.331：宽泛可切分任务（如"全面细致地检查本项目并修复 bug"）→ 注入并行派发提醒。
+        // 仅靠系统提示词时，实测模型仍会自己逐个文件顺序读（9-18 14:15 会话 30 轮零派发）。
+        // 无子代理管理器（未配置 provider）或非自主循环时不提醒，避免空提醒刷屏。
+        self.parallel_dispatched = false;
+        self.parallel_hints_sent = 0;
+        self.readonly_calls_without_parallel = 0;
+        self.parallel_hint_applicable = self.subagent_manager.is_some()
+            && self.config.max_iterations > 1
+            && is_broad_decomposable_task(&user_message);
+        if self.parallel_hint_applicable {
+            info!(
+                "检测到宽泛可切分任务，将在前 {} 轮强提醒并行派发子代理，并在累计 {} 次只读调用后补提醒（上限 {} 次）",
+                PARALLEL_HINT_EARLY_ROUNDS,
+                PARALLEL_HINT_REINFORCE_READONLY_CALLS,
+                PARALLEL_HINT_MAX
+            );
+        }
+
         // R28-FIX(会话/任务隔离)：新任务开始时清除上下文管理器里跨任务残留的
         // 旧压缩摘要（compacted_summary / session_summary，可能从会话恢复带入）。
         // 否则本次压缩一旦 LLM 降级未产出新摘要，强制续行提醒会误用数小时前
@@ -7859,6 +8096,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 才真正停下。nudge 仅在每个"推进周期"触发一次（nudge_done 在产出正文、
         // 工具调用变化或模型切换时复位）。
         let mut adaptive_nudge_done = false;
+        // ── 低产出空转守卫（与工具调用参数签名无关）──────────────────────────
+        // 见 AgentLoopConfig::max_low_output_iterations 的说明：
+        // consecutive_no_content_iterations 依赖"工具名+完整参数"签名，模型只要
+        // 换文件/换行范围就被判为"正常进展"并清零计数；本守卫改判"本轮是否真的
+        // 产生实质产出"，因此换参数的伪进展无法绕过。
+        // 达阈值一半时注入收敛提示（可恢复，nudge 后计数继续累积），达阈值硬停。
+        let max_low_output_iterations = self.config.max_low_output_iterations;
+        let max_low_output_enabled = max_low_output_iterations > 0;
+        let mut low_output_iterations: u64 = 0;
+        let mut low_output_nudge_done = false;
         loop {
             info!("Agent 迭代 #{} 开始，状态: {:?}", self.state.iteration, self.state.state);
 
@@ -8256,6 +8503,100 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 )),
                                 std::mem::take(&mut self.messages),
                             ));
+                        }
+                    }
+                    if max_low_output_enabled {
+                        let iter_tools: Vec<(&str, bool)> = self
+                            .last_inference_tool_calls
+                            .as_ref()
+                            .map(|tcs| {
+                                tcs.iter()
+                                    .map(|tc| {
+                                        let name = tc.function.name.as_str();
+                                        (name, self.is_readonly_tool(name))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let content_chars = self
+                            .last_inference_content
+                            .as_deref()
+                            .map(|c| c.trim().chars().count())
+                            .unwrap_or(0);
+                        if is_low_output_iteration(&iter_tools, content_chars) {
+                            low_output_iterations += 1;
+                        } else {
+                            low_output_iterations = 0;
+                            low_output_nudge_done = false;
+                        }
+
+                        // 硬停：已给过一次收敛提示仍连续只读空转 → 判定为打转
+                        if low_output_iterations >= max_low_output_iterations {
+                            let reason = format!(
+                                "连续 {} 轮只读探索且无实质产出（未修改任何文件、未更新任务清单、正文过短）",
+                                low_output_iterations
+                            );
+                            // 先尝试切换备用模型（排障兜底），失败才真正止损
+                            if self.try_model_recovery(&reason).await {
+                                low_output_iterations = 0;
+                                low_output_nudge_done = false;
+                                continue;
+                            }
+                            warn!(
+                                "低产出空转守卫：{}，终止推理循环（阈值 {}）",
+                                reason, max_low_output_iterations
+                            );
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Warning(format!(
+                                    "{}。已多次提示收敛仍未推进，任务已自动停止。请把任务拆小或更换模型后重试。",
+                                    reason
+                                )))
+                                .await;
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Error(format!(
+                                    "任务已自动停止：{}",
+                                    reason
+                                )))
+                                .await;
+                            return Ok((
+                                AgentOutput::Error(format!(
+                                    "{}，已自动停止。",
+                                    reason
+                                )),
+                                std::mem::take(&mut self.messages),
+                            ));
+                        }
+
+                        // 自适应收敛提示：达阈值一半时给模型一次自纠机会
+                        if let Some(nudge_at) = adaptive_stall_nudge_should_fire(
+                            true,
+                            low_output_iterations,
+                            max_low_output_iterations,
+                            low_output_nudge_done,
+                        ) {
+                            low_output_nudge_done = true;
+                            let nudge = format!(
+                                "（系统提示）你已连续 {} 轮只做只读探索：既没有修改任何文件，\
+                                 也没有向用户输出实质内容。请立即停止重复读取和重复推导——\
+                                 先把你已经确认的问题、结论一次性完整列出来交给用户；\
+                                 若任务确实需要动手改代码，就基于现有信息直接开始修改；\
+                                 若任务只需分析，就直接给出最终结论并结束。",
+                                nudge_at
+                            );
+                            self.messages.push(ChatMessage::user(&nudge));
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Warning(format!(
+                                    "识别到模型连续 {} 轮只读探索且无实质产出，已注入收敛提示请其整理结论并推进。",
+                                    nudge_at
+                                )))
+                                .await;
+                            info!(
+                                "低产出空转守卫：连续低产出迭代达 {}，已注入收敛提示（累计 {}）",
+                                nudge_at, low_output_iterations
+                            );
                         }
                     }
                     info!("Inferring 步骤完成，当前状态={:?}", self.state.state);
@@ -9329,6 +9670,28 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 "已注入自主循环提醒（第 {}/{} 轮）",
                 self.state.iteration + 1,
                 self.config.max_iterations
+            );
+        }
+
+        // v1.0.331：宽泛可切分任务的并行派发提醒。放在 dynamic_parts 中逐轮重建，
+        // 不会累积；模型一旦成功派发并行子代理（parallel_dispatched）即停止注入。
+        // 两种触发：① 任务开头前 N 轮强提醒；② 已累计大量只读调用却仍未派发时补提醒
+        // （只靠 ① 不够——实测头几轮一过模型就退化成逐个文件顺序读）。
+        if should_inject_parallel_hint(
+            self.parallel_hint_applicable,
+            self.parallel_dispatched,
+            self.state.iteration,
+            self.readonly_calls_without_parallel,
+            self.parallel_hints_sent,
+        ) {
+            dynamic_parts.push(PARALLEL_SUBAGENT_HINT.to_string());
+            self.parallel_hints_sent += 1;
+            self.readonly_calls_without_parallel = 0;
+            debug!(
+                "已注入并行派发提醒（第 {} 次，轮次 {}，此前累计只读调用触发={}）",
+                self.parallel_hints_sent,
+                self.state.iteration + 1,
+                self.state.iteration >= PARALLEL_HINT_EARLY_ROUNDS as usize
             );
         }
 
@@ -11105,51 +11468,34 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // ── FAIL-FLAIL 守卫：只读工具对同一目标反复"重读-重推"打转检测 ──
         // 既有 doom_loop 只认【连续完全相同的工具签名】，模型换一下参数/换一个工具即可绕过。
         // 实测会把同一文件重读 13 次仍在反复数 25/26 列：42 次迭代、260 万 token 都耗在
-        // "再读一次、再推导一次"上。此处放宽判定：最近窗口内同一【只读目标】重复 ≥ N 次
-        // 且窗口内无任何文件改动工具，即注入收敛提示（仅提示、不强停、可恢复），让模型
-        // 基于已有信息直接修改或结案，而不是无限重读重推。
-        const READ_ONLY_CHURN_THRESHOLD: usize = 4;
-        const MUTATING_TOOLS: &[&str] = &[
-            "edit_file", "multi_edit", "write_file", "apply_patch",
-            "insert_at_line", "delete_file", "move_file", "create_directory",
-        ];
+        // "再读一次、再推导一次"上。此处放宽判定：自最近一次文件改动以来，同一【只读目标】
+        // 被重复只读 ≥ READ_ONLY_CHURN_THRESHOLD 次即注入收敛提示（仅提示、不强停、可恢复），
+        // 让模型基于已有信息直接修改或结案，而不是无限重读重推。
+        //
+        // 计数口径修正（v1.0.331）：
+        // ① 窗口由 10 扩到 RECENT_TOOL_SIGNATURE_WINDOW(24)——实测读 40+ 文件的场景下，
+        //    同一目标的重读签名会被其他文件的签名挤出 10 条窗口，检测永不触发；
+        // ② 不再用"窗口内出现过任何一个写工具就整体放弃检测"这种一刀切抑制，改为遇到写
+        //    操作就清空计数：只惩罚"自最近一次改动之后"的重复只读，既能拦住打转，也不会
+        //    把"改一点、读一点"的正常交替误判成打转。
         {
-            let sigs: Vec<&str> = self
-                .state
-                .recent_tool_signatures
-                .iter()
-                .map(|s| s.as_str())
-                .collect();
-            let has_mutation = sigs
-                .iter()
-                .any(|s| MUTATING_TOOLS.contains(&s.split(':').next().unwrap_or("")));
-            if !has_mutation {
-                let mut counts: HashMap<&str, usize> = HashMap::new();
-                for s in &sigs {
-                    if let Some(pos) = s.find(':') {
-                        let (name, target) = (&s[..pos], &s[pos + 1..]);
-                        if !target.is_empty() && self.is_readonly_tool(name) {
-                            *counts.entry(target).or_insert(0) += 1;
-                        }
-                    }
-                }
-                if let Some((target, cnt)) =
-                    counts.iter().find(|(_, c)| **c >= READ_ONLY_CHURN_THRESHOLD)
-                {
-                    warn!(
-                        "检测到只读重读打转：目标 '{}' 近窗口内被反复只读 {} 次且无文件改动，注入收敛提示",
-                        target, cnt
-                    );
-                    let hint = format!(
-                        "（系统提示）你已连续多次只读/调查同一目标「{}」却始终未产生任何实际文件改动。\
-                         请停止重复读取与重复推导，直接基于你已有的信息做出决定：\
-                         要么立即修改文件以推进任务，要么明确输出最终结论并结束。",
-                        target
-                    );
-                    self.messages.push(ChatMessage::system(&hint));
-                    // 清空窗口，避免每轮都重复注入同一提示
-                    self.state.recent_tool_signatures.clear();
-                }
+            let signatures: Vec<String> =
+                self.state.recent_tool_signatures.iter().cloned().collect();
+            let churn = find_readonly_churn(&signatures, |name| self.is_readonly_tool(name));
+            if let Some((target, cnt)) = churn {
+                warn!(
+                    "检测到只读重读打转：目标 '{}' 自最近一次文件改动以来被反复只读 {} 次，注入收敛提示",
+                    target, cnt
+                );
+                let hint = format!(
+                    "（系统提示）你已连续多次只读/调查同一目标「{}」却始终未产生任何实际文件改动。\
+                     请停止重复读取与重复推导，直接基于你已有的信息做出决定：\
+                     要么立即修改文件以推进任务，要么明确输出最终结论并结束。",
+                    target
+                );
+                self.messages.push(ChatMessage::system(&hint));
+                // 清空窗口，避免每轮都重复注入同一提示
+                self.state.recent_tool_signatures.clear();
             }
         }
 
@@ -14287,7 +14633,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 .unwrap_or("")
                         );
                         self.state.recent_tool_signatures.push_back(signature);
-                        if self.state.recent_tool_signatures.len() > 10 {
+                        if self.state.recent_tool_signatures.len() > RECENT_TOOL_SIGNATURE_WINDOW {
                             self.state.recent_tool_signatures.pop_front();
                         }
 
@@ -14741,10 +15087,25 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                 // 拦截子代理工具调用（v1.0.316：新增 run_subagents_parallel）
                 info!("开始执行工具: {}", tool_name);
+                // v1.0.331：宽泛任务的行为纠偏计数——累计只读调用，遇写操作归零。
+                // 达到阈值后由 step_build_prompt 补注入一次并行派发提醒。
+                if self.parallel_hint_applicable && !self.parallel_dispatched {
+                    if MUTATING_TOOL_NAMES.contains(&tool_name.as_str()) {
+                        self.readonly_calls_without_parallel = 0;
+                    } else if self.is_readonly_tool(&tool_name) {
+                        self.readonly_calls_without_parallel += 1;
+                    }
+                }
                 let result = if tool_name == "task" {
                     self.execute_task_tool(&args).await
                 } else if tool_name == "run_subagents_parallel" {
-                    self.execute_subagents_parallel_tool(&args).await
+                    let parallel_result = self.execute_subagents_parallel_tool(&args).await;
+                    if parallel_result.is_ok() {
+                        // v1.0.331：已成功派发并行子代理，停止宽泛任务的并行提醒
+                        self.parallel_dispatched = true;
+                        self.readonly_calls_without_parallel = 0;
+                    }
+                    parallel_result
                 } else if self.executor.registry().get(&tool_name).is_some() {
                     // 标准工具：带自动重试（瞬时错误自动恢复）
                     self.execute_tool_with_retry(&tool_name, &args).await
@@ -14764,7 +15125,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         .unwrap_or("")
                 );
                 self.state.recent_tool_signatures.push_back(signature);
-                if self.state.recent_tool_signatures.len() > 10 {
+                if self.state.recent_tool_signatures.len() > RECENT_TOOL_SIGNATURE_WINDOW {
                     self.state.recent_tool_signatures.pop_front();
                 }
 
@@ -17158,11 +17519,7 @@ let compacted_summary_text = match self
                 system_prompt_prefix: None,
                 max_iterations: 10,
                 max_tokens: 50_000,
-                allowed_tools: Some(vec![
-                    "read_file".to_string(),
-                    "search_files".to_string(),
-                    "search_content".to_string(),
-                ]),
+                allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                 model_selection: auto_model_selection.clone(),
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
@@ -17181,11 +17538,7 @@ let compacted_summary_text = match self
                 system_prompt_prefix: None,
                 max_iterations: 15,
                 max_tokens: 80_000,
-                allowed_tools: Some(vec![
-                    "read_file".to_string(),
-                    "search_files".to_string(),
-                    "search_content".to_string(),
-                ]),
+                allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                 model_selection: auto_model_selection.clone(),
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
@@ -17208,44 +17561,7 @@ let compacted_summary_text = match self
                 // 之前为 None（允许所有工具），若子代理调用 task 会再次进入 execute_task_tool，
                 // 形成 A→task→B→task→C 的递归调用链，最终栈溢出。
                 // 通用工具集仍覆盖读写、搜索、命令、git、web 等绝大多数场景。
-                allowed_tools: Some(vec![
-                    "read_file".to_string(),
-                    "write_file".to_string(),
-                    "edit_file".to_string(),
-                    "multi_edit".to_string(),
-                    "multi_file_edit".to_string(),
-                    "search_files".to_string(),
-                    "search_content".to_string(),
-                    "grep_search".to_string(),
-                    "run_command".to_string(),
-                    "run_python".to_string(),
-                    "run_javascript".to_string(),
-                    "git_status".to_string(),
-                    "git_diff".to_string(),
-                    "git_log".to_string(),
-                    "git_show".to_string(),
-                    "git_branch".to_string(),
-                    "git_add".to_string(),
-                    "git_commit".to_string(),
-                    "git_blame".to_string(),
-                    "git_stash".to_string(),
-                    "git_checkout".to_string(),
-                    "list_directory".to_string(),
-                    "create_directory".to_string(),
-                    "move_file".to_string(),
-                    "copy_file".to_string(),
-                    "delete_file".to_string(),
-                    "insert_at_line".to_string(),
-                    "replace_lines".to_string(),
-                    "hash_edit".to_string(),
-                    "apply_patch".to_string(),
-                    "web_fetch".to_string(),
-                    "web_search".to_string(),
-                    "code_review".to_string(),
-                    "check_code".to_string(),
-                    "todo_write".to_string(),
-                    "note".to_string(),
-                ]),
+                allowed_tools: Some(crate::subagent::general_subagent_toolset()),
                 model_selection: auto_model_selection,
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
                 timeout_secs: 0,
@@ -17367,11 +17683,7 @@ let compacted_summary_text = match self
                     system_prompt_prefix: None,
                     max_iterations: 10,
                     max_tokens: 50_000,
-                    allowed_tools: Some(vec![
-                        "read_file".to_string(),
-                        "search_files".to_string(),
-                        "search_content".to_string(),
-                    ]),
+                    allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                     model_selection: auto_model_selection.clone(),
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
                     timeout_secs: 0,
@@ -17389,11 +17701,7 @@ let compacted_summary_text = match self
                     system_prompt_prefix: None,
                     max_iterations: 15,
                     max_tokens: 80_000,
-                    allowed_tools: Some(vec![
-                        "read_file".to_string(),
-                        "search_files".to_string(),
-                        "search_content".to_string(),
-                    ]),
+                    allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                     model_selection: auto_model_selection.clone(),
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
                     timeout_secs: 0,
@@ -17411,44 +17719,7 @@ let compacted_summary_text = match self
                     system_prompt_prefix: None,
                     max_iterations: 20,
                     max_tokens: 100_000,
-                    allowed_tools: Some(vec![
-                        "read_file".to_string(),
-                        "write_file".to_string(),
-                        "edit_file".to_string(),
-                        "multi_edit".to_string(),
-                        "multi_file_edit".to_string(),
-                        "search_files".to_string(),
-                        "search_content".to_string(),
-                        "grep_search".to_string(),
-                        "run_command".to_string(),
-                        "run_python".to_string(),
-                        "run_javascript".to_string(),
-                        "git_status".to_string(),
-                        "git_diff".to_string(),
-                        "git_log".to_string(),
-                        "git_show".to_string(),
-                        "git_branch".to_string(),
-                        "git_add".to_string(),
-                        "git_commit".to_string(),
-                        "git_blame".to_string(),
-                        "git_stash".to_string(),
-                        "git_checkout".to_string(),
-                        "list_directory".to_string(),
-                        "create_directory".to_string(),
-                        "move_file".to_string(),
-                        "copy_file".to_string(),
-                        "delete_file".to_string(),
-                        "insert_at_line".to_string(),
-                        "replace_lines".to_string(),
-                        "hash_edit".to_string(),
-                        "apply_patch".to_string(),
-                        "web_fetch".to_string(),
-                        "web_search".to_string(),
-                        "code_review".to_string(),
-                        "check_code".to_string(),
-                        "todo_write".to_string(),
-                        "note".to_string(),
-                    ]),
+                    allowed_tools: Some(crate::subagent::general_subagent_toolset()),
                     model_selection: auto_model_selection.clone(),
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
                     timeout_secs: 0,
@@ -19958,6 +20229,146 @@ mod tests {
             tool_calls_signature(std::slice::from_ref(&tc_a)),
             tool_calls_signature(&[tc_a.clone(), tc_b.clone()])
         );
+    }
+
+    /// 回归测试：低产出（只读空转）判定——与工具调用参数签名无关。
+    ///
+    /// 现场事故：模型靠"换文件/换行范围"让 `consecutive_no_content_iterations`
+    /// 反复清零，72 轮迭代 / 216 次工具调用里 66 次是 read_file_lines 只读打转，
+    /// 全程没有任何守卫介入。
+    #[test]
+    fn test_is_low_output_iteration() {
+        // 只读工具 + 正文过短 → 低产出（只读打转信号）
+        assert!(is_low_output_iteration(
+            &[("read_file_lines", true)],
+            LOW_OUTPUT_CONTENT_THRESHOLD - 1
+        ));
+        // 只读工具 + 正文足够长（已在向用户交付内容）→ 不算低产出
+        assert!(!is_low_output_iteration(
+            &[("read_file", true)],
+            LOW_OUTPUT_CONTENT_THRESHOLD
+        ));
+        // 出现文件改动工具 → 有实质产出
+        assert!(!is_low_output_iteration(&[("edit_file", false)], 0));
+        // 更新任务清单 → 有实质产出
+        assert!(!is_low_output_iteration(&[("todo_write", false)], 0));
+        // 只读 + 非只读混合（如边读边跑命令）→ 不算"只读空转"
+        assert!(!is_low_output_iteration(
+            &[("read_file", true), ("run_command", false)],
+            0
+        ));
+        // 纯思考轮（无工具调用）→ 由无正文迭代守卫负责，不在此重复计数
+        assert!(!is_low_output_iteration(&[], 0));
+    }
+
+    /// 回归测试：只读重读打转检测（按目标计数、遇写操作清零、大窗口）
+    #[test]
+    fn test_find_readonly_churn() {
+        let sig = |name: &str, target: &str| format!("{}:{}", name, target);
+        let readonly = |name: &str| name == "read_file" || name == "read_file_lines";
+
+        // 同一目标被不同只读工具反复读，累计达阈值 → 命中
+        let sigs: Vec<String> = (0..READ_ONLY_CHURN_THRESHOLD)
+            .map(|i| {
+                if i % 2 == 0 {
+                    sig("read_file", "/a/App.php")
+                } else {
+                    sig("read_file_lines", "/a/App.php")
+                }
+            })
+            .collect();
+        assert_eq!(
+            find_readonly_churn(&sigs, readonly),
+            Some(("/a/App.php".to_string(), READ_ONLY_CHURN_THRESHOLD))
+        );
+
+        // 低于阈值 → 不命中（避开合法分块读取大文件）
+        let sigs: Vec<String> = (0..READ_ONLY_CHURN_THRESHOLD - 1)
+            .map(|_| sig("read_file_lines", "/a/Big.php"))
+            .collect();
+        assert_eq!(find_readonly_churn(&sigs, readonly), None);
+
+        // 中间出现文件改动 → 之前的重复只读清零，不命中
+        let mut sigs: Vec<String> = (0..READ_ONLY_CHURN_THRESHOLD - 1)
+            .map(|_| sig("read_file", "/a/App.php"))
+            .collect();
+        sigs.push(sig("edit_file", "/a/App.php"));
+        assert_eq!(find_readonly_churn(&sigs, readonly), None);
+
+        // 读过大量其他文件后仍然记得同一目标的重读（窗口 24 而非 10）
+        let mut sigs: Vec<String> = (0..18)
+            .map(|i| sig("read_file", &format!("/a/other{}.php", i)))
+            .collect();
+        for _ in 0..READ_ONLY_CHURN_THRESHOLD {
+            sigs.push(sig("read_file_lines", "/a/App.php"));
+        }
+        assert!(find_readonly_churn(&sigs, readonly).is_some());
+    }
+
+    /// 回归测试：宽泛可切分任务识别（驱动并行子代理的强提醒）
+    #[test]
+    fn test_is_broad_decomposable_task() {
+        // 真实漏用场景：单一但可切分的宽泛检查任务 → 命中
+        assert!(is_broad_decomposable_task(
+            "全面细致地检查本项目，发现bug或潜在bug要做好详细记录，然后制定一个完善的修复计划并实施"
+        ));
+        assert!(is_broad_decomposable_task("整体审查一下整个项目的安全性"));
+        assert!(is_broad_decomposable_task("全量排查所有模块的并发问题"));
+        assert!(is_broad_decomposable_task("请对整个代码库做一次全面 audit"));
+        // 常见口语措辞（此前漏判导致提醒不生效）
+        assert!(is_broad_decomposable_task("检查一下本项目有没有潜在 bug"));
+        assert!(is_broad_decomposable_task("审查这个项目代码的并发安全"));
+        assert!(is_broad_decomposable_task("对这个项目做一次全面体检"));
+
+        // 只有动作词、范围是单个文件 → 不命中（避免单点修改被误判）
+        assert!(!is_broad_decomposable_task(
+            "检查一下 src/main.rs 第 20 行的空指针 bug"
+        ));
+        assert!(!is_broad_decomposable_task("修复登录页的拼写错误"));
+
+        // 只有范围词、没有检查类动作 → 不命中
+        assert!(!is_broad_decomposable_task("把整个项目的版本号改成 2.0"));
+        assert!(!is_broad_decomposable_task("解释一下整个项目的架构"));
+    }
+
+    /// 回归测试：并行派发提醒的注入时机（开头强提醒 + 只读泛滥补提醒 + 上限收敛）
+    #[test]
+    fn test_should_inject_parallel_hint() {
+        // 非宽泛任务：任何情况下都不注入
+        assert!(!should_inject_parallel_hint(false, false, 0, 99, 0));
+
+        // 任务开头前 3 轮强提醒
+        assert!(should_inject_parallel_hint(true, false, 0, 0, 0));
+        assert!(should_inject_parallel_hint(true, false, 2, 0, 0));
+        // 第 4 轮起且只读调用未达阈值 → 不注入（避免每轮刷屏）
+        assert!(!should_inject_parallel_hint(true, false, 3, 7, 3));
+
+        // 只读调用累计达阈值 → 补提醒（正是"自己一个个读文件"的纠偏点）
+        assert!(should_inject_parallel_hint(
+            true,
+            false,
+            12,
+            PARALLEL_HINT_REINFORCE_READONLY_CALLS,
+            3
+        ));
+        assert!(!should_inject_parallel_hint(
+            true,
+            false,
+            12,
+            PARALLEL_HINT_REINFORCE_READONLY_CALLS - 1,
+            3
+        ));
+
+        // 已成功派发 → 停止注入
+        assert!(!should_inject_parallel_hint(true, true, 0, 99, 0));
+        // 达注入上限 → 停止注入
+        assert!(!should_inject_parallel_hint(
+            true,
+            false,
+            0,
+            99,
+            PARALLEL_HINT_MAX
+        ));
     }
 
     /// 回归测试：自适应推进守护（对齐 Reasonix todoProgressNudge）

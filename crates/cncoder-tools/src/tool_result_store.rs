@@ -99,8 +99,13 @@ pub fn retain_only(live_ids: &std::collections::HashSet<&str>) {
 mod tests {
     use super::*;
 
+    /// 本模块的存储在进程内全局共享，而 cargo test 默认多线程并行，
+    /// 用例之间的 clear_results() 会互相清空数据导致断言随机失败，故串行执行。
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_store_and_get_roundtrip() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_results();
         store_result("call_1", "完整内容");
         assert_eq!(get_result("call_1").as_deref(), Some("完整内容"));
@@ -111,6 +116,7 @@ mod tests {
 
     #[test]
     fn test_single_size_cap_skips_huge() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_results();
         let huge = "x".repeat(MAX_SINGLE_BYTES + 1);
         store_result("call_huge", &huge);
@@ -120,6 +126,7 @@ mod tests {
 
     #[test]
     fn test_entry_cap_evicts_oldest() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_results();
         for i in 0..MAX_ENTRIES + 10 {
             store_result(&format!("call_{}", i), &format!("content_{}", i));

@@ -415,6 +415,84 @@ pub struct SubagentManager {
     current_nesting_depth: Arc<std::sync::atomic::AtomicU32>,
 }
 
+/// 只读子代理（explore / plan / 审查类）的可用工具集。
+///
+/// 修复：此前只开放 `read_file` / `search_files` / `search_content`，导致并行探查
+/// 子代理用不了 `grep_search`、`read_file_lines` 与 CodeGraph 图谱工具——而这些正是
+/// 系统提示词规定的"最高优先级"探索路径。子代理能力被阉割后，主代理宁可自己逐个
+/// 文件顺序读，也不愿派子代理并行探索（派出去也查不动）。
+///
+/// 统一在此维护，避免 task / run_subagents_parallel / 自动审查等多处各写一份而口径不一。
+pub fn readonly_subagent_toolset() -> Vec<String> {
+    [
+        // 基础读取与定位
+        "read_file",
+        "read_file_lines",
+        "list_directory",
+        "search_files",
+        "search_content",
+        "grep_search",
+        "read_tool_result",
+        // CodeGraph 图谱（系统提示词规定的最优先探索路径）
+        "codegraph_explore",
+        "codegraph_search",
+        "codegraph_node",
+        "codegraph_callers",
+        "codegraph_callees",
+        "codegraph_impact",
+        "codegraph_files",
+        "codegraph_status",
+        // 只读的版本库信息
+        "git_status",
+        "git_diff",
+        "git_log",
+        "git_show",
+        "git_blame",
+        // 外部资料
+        "web_fetch",
+        "web_search",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// 通用子代理（general）的可用工具集：只读探索手段 + 全部写操作。
+pub fn general_subagent_toolset() -> Vec<String> {
+    let mut tools = readonly_subagent_toolset();
+    tools.extend(
+        [
+            "write_file",
+            "edit_file",
+            "multi_edit",
+            "multi_file_edit",
+            "apply_patch",
+            "insert_at_line",
+            "replace_lines",
+            "hash_edit",
+            "create_directory",
+            "move_file",
+            "copy_file",
+            "delete_file",
+            "run_command",
+            "run_python",
+            "run_javascript",
+            "git_add",
+            "git_commit",
+            "git_branch",
+            "git_stash",
+            "git_checkout",
+            "code_review",
+            "check_code",
+            "todo_write",
+            "note",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    tools
+}
+
 impl SubagentManager {
     /// 创建子代理管理器
     pub fn new(provider: Arc<dyn ModelProvider>, executor: Arc<ToolExecutor>) -> Self {
@@ -959,11 +1037,7 @@ impl SubagentManager {
                 system_prompt_prefix: None,
                 max_iterations: 10,
                 max_tokens: 50_000,
-                allowed_tools: Some(vec![
-                    "read_file".to_string(),
-                    "search_files".to_string(),
-                    "search_content".to_string(),
-                ]),
+                allowed_tools: Some(readonly_subagent_toolset()),
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
                 timeout_secs: 0,
@@ -982,11 +1056,7 @@ impl SubagentManager {
                 system_prompt_prefix: None,
                 max_iterations: 15,
                 max_tokens: 80_000,
-                allowed_tools: Some(vec![
-                    "read_file".to_string(),
-                    "search_files".to_string(),
-                    "search_content".to_string(),
-                ]),
+                allowed_tools: Some(readonly_subagent_toolset()),
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
                 timeout_secs: 0,
@@ -1024,13 +1094,7 @@ impl SubagentManager {
                 system_prompt_prefix: Some(crate::code_review::CODE_REVIEW_SYSTEM_PROMPT.to_string()),
                 max_iterations: 15,
                 max_tokens: 80_000,
-                allowed_tools: Some(vec![
-                    "read_file".to_string(),
-                    "search_files".to_string(),
-                    "search_content".to_string(),
-                    "git_diff".to_string(),
-                    "git_status".to_string(),
-                ]),
+                allowed_tools: Some(readonly_subagent_toolset()),
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
                 timeout_secs: 0,

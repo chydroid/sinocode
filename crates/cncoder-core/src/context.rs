@@ -901,14 +901,28 @@ todo_write({ todos: [
 
 4. **总结时不要产生新步骤**：任务完成总结中的编号列表（如完成的功能列表）不是新的任务步骤，不要将其解析为进度步骤。
 
-## 子代理并行工作（v1.0.316 新增）
+## 子代理并行工作（最高优先级）
 
-**你拥有真正的多智能体并行执行能力！** 当用户一次给了多项独立任务时，**不要串行一个个做**，而是**派多个子代理同时工作**，速度可提升 3-7 倍。
+**你拥有真正的多智能体并行执行能力！** 动手前先判断：这件事能不能切成几块**互不重叠**的独立工作？能切就**派并行子代理**，不要自己一个文件一个文件地顺序读。
 
-### 什么时候用并行子代理
-- 用户给了 **2+ 项**独立任务（修多个 bug、改多个文件、批量重构）
-- 任务之间**互不依赖**（可以按文件/模块/功能分组）
-- 代码库不同区域的**同时探索/分析**
+### 什么时候必须用并行子代理
+1. **单一宽泛任务但可切分（最容易漏用的场景）**：
+   "全面细致地检查本项目并修复 bug"、"审查/排查所有模块的 XX 问题"、
+   "大范围重构"、"先完整理解这个项目再动手"、"给全项目补测试"。
+   → 先按**目录/模块/关注点**切成 3-7 个**互不重叠**的区域，一次派出去并行做，再汇总。
+2. 用户一次给了 **2+ 项**独立任务（修多个 bug、改多个文件、批量重构）。
+3. 任务之间**互不依赖**（可按文件/模块/功能分组）。
+
+### ❌ 反模式（禁止）
+- 打算"逐个文件 read/grep 把项目读一遍"来检查或分析 → **这正是必须派并行子代理的场景**，自己串行读几十个文件既慢又占满上下文。
+- 只 `codegraph_explore` 扫一遍全局就自己逐个文件深挖 → 图谱是地图，各区域的深挖交给子代理并行做。
+- 把可以并行的检查拆成 todo 步骤后**自己顺序执行** → todo 是进度追踪，不是并行替代品。
+
+### ✅ 怎么切分（按区域切，不是按步骤切）
+每个子代理负责**互不重叠**的目录/模块/关注点，例如"认证与会话"、"SQL 与事务一致性"、
+"上传与文件处理"、"前端视图与 XSS"、"定时任务与并发"。要求每个子代理**返回结论清单**
+（发现的问题 + `文件:行` + 证据 + 是否已修复），主代理负责汇总去重、补查遗漏、统一验证。
+子代理之间**不要互相协调**，协调成本由主代理承担。
 
 ### 怎么用
 ```
@@ -922,20 +936,36 @@ run_subagents_parallel({ tasks: [
 ] })
 ```
 
+宽泛任务的切分示例（"全面检查本项目并修 bug"）：
+```
+run_subagents_parallel({ tasks: [
+  { description: "认证与会话排查", agent_type: "general",
+    prompt: "只排查 src/Auth、src/Core/Session.php 及其调用链的认证与会话缺陷；先用 codegraph/grep 定位，确认可证的 bug 就地修复；报告 文件:行 + 证据 + 修复内容；不要动职责范围外的文件" },
+  { description: "SQL 与事务一致性排查", agent_type: "general",
+    prompt: "只排查 src/Models 下的 SQL 参数化、事务边界、并发竞态；确认可证的 bug 就地修复并给出验证方式；报告 文件:行 + 证据" },
+  { description: "上传与文件处理排查", agent_type: "general",
+    prompt: "只排查 src/Controllers/Admin/UploadController.php、AvatarService 等文件处理链路的校验与异常泄露；确认可证的 bug 就地修复；报告 文件:行 + 证据" },
+  { description: "视图与 XSS 排查", agent_type: "general",
+    prompt: "只排查 src/Views 下的输出转义与 CSRF；确认可证的 bug 就地修复；报告 文件:行 + 证据" }
+] })
+```
+
 ### 执行流程
-1. **主代理**：收到用户任务 → 按文件/模块分组成 3-7 个独立子任务 → 一次调用 `run_subagents_parallel`
-2. **子代理（并行执行）**：每个子代理启动独立 Agent Loop，自己做 read/edit/run_command
-3. **主代理**：等所有子代理完成 → 收集结果 → 汇总验证 → 输出覆盖率 100% 的总结
+1. **主代理**：收到任务 → 按区域分成 3-7 个互不重叠的子任务 → 一次调用 `run_subagents_parallel`
+2. **子代理（并行执行）**：每个子代理启动独立 Agent Loop，自己做 codegraph/grep/read/edit/run_command
+3. **主代理**：等所有子代理完成 → 汇总去重 → **补查子代理未覆盖的区域** → 统一验证 → 输出覆盖率 100% 的总结
 
 ### 三种子代理类型
-- **explore**：只读权限，最大 10 轮。适合代码理解、结构分析、搜索定位
+- **explore**：只读权限，最大 10 轮。适合**区域探索/只读排查**（可用 read_file/read_file_lines/grep_search/codegraph 全套只读工具）
 - **plan**：只读权限，最大 15 轮。适合制定方案、评估可行性、输出计划清单
-- **general**：完整读写权限（除不能再调用子代理防递归），最大 20 轮。适合实际执行文件修改
+- **general**：完整读写权限（除不能再调用子代理防递归），最大 20 轮。适合"边查边改"的任务
 
 ### 约束
 - 并行上限 **7 个**子代理，超出报错（分批）
 - 嵌套深度上限 **3 层**（子代理不能再派子代理）
 - 写操作并行执行要注意：不同子代理如果改同一个文件可能冲突，分组时确保**每个子代理负责不同文件/模块**
+- 派发后主代理**不要同时自己重复读同一批文件**（会与子代理重复劳动），应等待结果并做汇总与补漏
+- 纯问答、单文件小改动、需要与用户来回确认的任务不要派子代理
 
 ### 单个子代理
 如果只有一项复杂子任务，用 `task` 工具而非 `run_subagents_parallel`：
@@ -1000,7 +1030,8 @@ task({ description: "重构用户认证模块", agent_type: "general",
 - 理解执行链 → trace（完整调用子图）或 find_path（两符号最短路径）
 
 ### 与传统工具配合
-- CodeGraph 管"符号结构"，grep_search 管"字符串常量/注释/配置值"，read_file 管"完整实现细节""#;
+- CodeGraph 管"符号结构"，grep_search 管"字符串常量/注释/配置值"，read_file 管"完整实现细节"
+- 需要跨多个区域/模块排查时，把各区域的 CodeGraph 探查分派给并行子代理执行（见「子代理并行工作」），不要自己串行扫完所有区域"#;
 
 // =============================================================================
 // Prompt 构建管线
@@ -3349,6 +3380,57 @@ impl ContextManager {
         else { 0 }
     }
 
+    /// 单行截断到 `cap` 字符（按字符边界，避免多字节 UTF-8 截断 panic）
+    fn cap_line(line: &str, cap: usize) -> String {
+        if line.chars().count() <= cap {
+            line.to_string()
+        } else {
+            let cut: String = line.chars().take(cap).collect();
+            format!("{}…", cut)
+        }
+    }
+
+    /// 从一段助手陈述中摘出"发现/结论"类关键行，供上下文折叠时保留。
+    ///
+    /// 背景：折叠分支（见 `snip_compact_if_needed` 末尾）原本只保留 first/last
+    /// 助手陈述，中间几十轮"发现 bug X / 根因 Y"的结论被整体丢弃，模型后续只能
+    /// 重新推导同一结论（实测同一 bug 在 iter 34→49→70→71 被反复复述，最后陷入
+    /// 反复 read_file_lines 的死循环）。此处把中间助手陈述里的关键行摘出来，
+    /// 折叠时单独拼成清单保留。
+    ///
+    /// - 命中关键词的行原样保留（单行截断到 `FINDING_LINE_CAP`），单条消息最多
+    ///   摘 `MAX_FINDINGS_PER_MESSAGE` 行，避免长报告把清单撑爆；
+    /// - 一行都没命中时退回保留首个非空行，保证不空手。
+    fn collect_findings(text: &str, out: &mut Vec<String>) {
+        const KEYWORDS: &[&str] = &[
+            "bug", "问题", "缺陷", "根因", "原因", "结论", "发现", "修复", "P0", "P1", "P2",
+            "todo", "待办", "风险", "建议",
+        ];
+        const FINDING_LINE_CAP: usize = 160;
+        const MAX_FINDINGS_PER_MESSAGE: usize = 8;
+
+        let mut pushed = 0usize;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_lowercase();
+            if KEYWORDS.iter().any(|k| lower.contains(k)) {
+                out.push(Self::cap_line(trimmed, FINDING_LINE_CAP));
+                pushed += 1;
+                if pushed >= MAX_FINDINGS_PER_MESSAGE {
+                    return;
+                }
+            }
+        }
+        if pushed == 0 {
+            if let Some(first) = text.lines().find(|l| !l.trim().is_empty()) {
+                out.push(Self::cap_line(first.trim(), FINDING_LINE_CAP));
+            }
+        }
+    }
+
     pub fn snip_compact_if_needed(
         messages: &mut Vec<ChatMessage>,
         max_messages: usize,
@@ -3492,6 +3574,9 @@ impl ContextManager {
         let mut last_user_text: Option<String> = None;       // 最近的用户指令
         let mut first_assistant_text: Option<String> = None; // 最早助手陈述（通常是方案/规划）
         let mut last_assistant_text: Option<String> = None;  // 最近助手陈述（通常是进度/总结）
+        // 折叠时用于保留"中间轮次的发现/结论"（详见 collect_findings 的说明）
+        let mut middle_findings: Vec<String> = Vec::new();
+        const COLLAPSE_FINDINGS_CAP: usize = 2000; // 结论清单总字符上限
         const COLLAPSE_KEEP_TEXT_CAP: usize = 900; // 每条在折叠摘要中保留的最大字符数
 
         for msg in middle_msgs {
@@ -3529,6 +3614,9 @@ impl ContextManager {
                             first_assistant_text = Some(t.clone());
                         }
                         last_assistant_text = Some(t);
+                        // 折叠时只保留 first/last 助手陈述会丢掉中间轮次的结论，
+                        // 导致模型重新推导同一结论；这里顺手把关键行摘出来备用。
+                        Self::collect_findings(&text, &mut middle_findings);
                     }
                     if text.len() > assistant_limit {
                         let truncate_at = content_char_boundary(&text, assistant_limit);
@@ -3606,14 +3694,18 @@ impl ContextManager {
                                 let meta_section = &text[..=meta_end + 1];
                                 compressed_middle.push(ChatMessage {
                                     content: MessageContent::text(format!(
-                                        "[工具结果已压缩] {}[完整内容已省略，文件已在之前读取]",
+                                        "[工具结果已压缩] {}[该文件正文已因上下文压缩被省略：META 只代表「读过」，\
+                                         不代表内容还在上下文里。确需原文请重新读取，\
+                                         但不要重复读取相同的文件/相同的行范围]",
                                         meta_section
                                     )),
                                     ..msg
                                 });
                             } else {
                                 compressed_middle.push(ChatMessage {
-                                    content: MessageContent::text("[工具结果已压缩] [文件读取结果，完整内容已省略]"),
+                                    content: MessageContent::text(
+                                            "[工具结果已压缩] [文件读取结果因上下文压缩被省略；确需原文请重新读取，但不要重复读取相同的行范围]",
+                                        ),
                                     ..msg
                                 });
                             }
@@ -3689,6 +3781,28 @@ impl ContextManager {
                     pushed_cap("[最近用户指令]", u);
                 }
             }
+            // 中间轮次的发现/结论清单：不保留会让模型重新推导同一结论（死循环诱因之一）
+            if !middle_findings.is_empty() {
+                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                let mut listing = String::new();
+                for finding in &middle_findings {
+                    if !seen.insert(finding.as_str()) {
+                        continue;
+                    }
+                    if listing.chars().count() + finding.chars().count() > COLLAPSE_FINDINGS_CAP {
+                        break;
+                    }
+                    listing.push_str("- ");
+                    listing.push_str(finding);
+                    listing.push('\n');
+                }
+                if !listing.is_empty() {
+                    summary.push_str(
+                        "\n[历史发现/结论清单（来自已被折叠的中间轮次，可直接复用，不要重新推导）]\n",
+                    );
+                    summary.push_str(&listing);
+                }
+            }
             // 在摘要中保留文件读取元信息，防止 LLM 重复读取文件
             if !file_read_metas.is_empty() {
                 summary.push_str("\n[文件读取记录]:\n");
@@ -3696,7 +3810,12 @@ impl ContextManager {
                     summary.push_str(meta);
                     summary.push('\n');
                 }
-                summary.push_str("注意: 上述文件已读取，请勿重复调用 read_file 读取同一文件。\n");
+                summary.push_str(
+                    "注意: 上述文件【读取过】，但其正文可能已被上下文压缩省略（META 只代表读过，\
+                     不代表内容还在上下文里）。确需原文请直接重新读取，但不要重复读取相同的\
+                     文件/相同的行范围；已经得出的结论请直接复用上方[历史发现/结论清单]，\
+                     不要重新推导一遍。\n",
+                );
             }
             compressed_middle = vec![ChatMessage::user(&summary)];
         } else if !file_read_metas.is_empty() {
@@ -3707,7 +3826,11 @@ impl ContextManager {
                 meta_summary.push_str(meta);
                 meta_summary.push('\n');
             }
-            meta_summary.push_str("注意: 上述文件已读取，请勿重复调用 read_file 读取同一文件。\n");
+            meta_summary.push_str(
+                "注意: 上述文件【读取过】，但其正文可能已被上下文压缩省略（META 只代表读过，\
+                 不代表内容还在上下文里）。确需原文请直接重新读取，但不要重复读取相同的\
+                 文件/相同的行范围，也不要重复推导已经得出的结论。\n",
+            );
             // 插入到中间消息的最前面
             compressed_middle.insert(0, ChatMessage::user(&meta_summary));
         }
@@ -7490,6 +7613,32 @@ mod tests {
         // 短内容不应被截断
         assert_eq!(truncated, 0);
         assert_eq!(messages[0].content.as_text(), "短内容");
+    }
+
+    #[test]
+    fn test_collect_findings_keeps_key_lines() {
+        // 命中关键词的行被摘出（"发现"/"根因"），无关行丢弃
+        let mut out = Vec::new();
+        ContextManager::collect_findings(
+            "检查完成。\n发现 examOver GET action=submit 缺少 CSRF 校验。\n这是一段无关说明。\n根因：路由未注册中间件。",
+            &mut out,
+        );
+        assert_eq!(out.len(), 2);
+        assert!(out[0].contains("CSRF"));
+        assert!(out[1].contains("根因"));
+
+        // 一行都没命中关键词 → 退回保留首个非空行，保证不空手
+        let mut out2 = Vec::new();
+        ContextManager::collect_findings("先看一下这个文件。\n然后继续。", &mut out2);
+        assert_eq!(out2.len(), 1);
+        assert!(out2[0].starts_with("先看一下"));
+
+        // 单行超长时按字符边界截断（不 panic、不超长）
+        let long = format!("问题：{}", "很长的描述".repeat(100));
+        let mut out3 = Vec::new();
+        ContextManager::collect_findings(&long, &mut out3);
+        assert_eq!(out3.len(), 1);
+        assert!(out3[0].chars().count() <= 161);
     }
 
     #[test]

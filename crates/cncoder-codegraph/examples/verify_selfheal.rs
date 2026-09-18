@@ -17,7 +17,7 @@ fn main() {
             let cg = CodeGraph::open_self_healing(&root).expect("self_healing");
             drop(cg);
             let db = root.join(".codegraph/codegraph.db");
-            let mut conn = Connection::open(&db).expect("open conn");
+            let conn = Connection::open(&db).expect("open conn");
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             println!("checkpoint done");
             let cg2 = CodeGraph::open(&root).expect("open2");
@@ -81,7 +81,7 @@ fn main() {
 
             // 绕过触发器直接改 nodes 表（不触发 FTS 同步）→ 索引与内容不一致
             let db = fresh.join(".codegraph/codegraph.db");
-            let mut conn = Connection::open(&db).expect("open conn");
+            let conn = Connection::open(&db).expect("open conn");
             conn.execute_batch(
                 "PRAGMA foreign_keys=OFF;
                  UPDATE nodes SET name='XXXXXXXX' WHERE name='MonitorController';",
