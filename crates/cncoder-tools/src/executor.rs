@@ -5930,22 +5930,31 @@ async fn execute_multi_edit(
         });
     }
 
-    // R43: file 改为可选——先取外层 file/file_path，缺失则从 edits[0].file_path 推断。
-    // 模型经常把 multi_edit 当作 multi_file_edit 用，在 edits 每项里放 file_path 而忘了
+    // R43: file 改为可选——先取外层 file/file_path/path，缺失则从 edits[0] 推断。
+    // 模型经常把 multi_edit 当作 multi_file_edit 用，在 edits 每项里放路径而忘了
     // 外层 file，强制 required 会在 schema 校验层直接 dur=0 拒绝调用。
+    // v1.0.340：edits 项内的路径同时接受 file/file_path/path 三个别名——真实事故中
+    // 模型在 edit 项里用了 "file" 键（与外层键同名），旧实现只读 file_path/path 导致
+    // "缺少文件路径参数" 误拒（同文件两处编辑被迫拆成两次 edit_file）。
     let file = args
-        .get("file").or_else(|| args.get("file_path"))
+        .get("file")
+        .or_else(|| args.get("file_path"))
+        .or_else(|| args.get("path"))
         .and_then(|v| v.as_str())
         .or_else(|| {
-            // 回退：从第一个 edit 项取 file_path/path
-            edits.first()
-                .and_then(|e| e.get("file_path"))
-                .or_else(|| edits.first().and_then(|e| e.get("path")))
+            // 回退：从第一个 edit 项取 file/file_path/path
+            edits
+                .first()
+                .and_then(|e| {
+                    e.get("file")
+                        .or_else(|| e.get("file_path"))
+                        .or_else(|| e.get("path"))
+                })
                 .and_then(|v| v.as_str())
         })
         .ok_or_else(|| ToolError::InvalidArguments {
             tool: "multi_edit".to_string(),
-            message: "缺少文件路径参数：请提供外层 file/file_path，或在 edits 每项中提供 file_path".to_string(),
+            message: "缺少文件路径参数：请提供外层 file/file_path，或在 edits 每项中提供 file/file_path".to_string(),
         })?;
 
     let full_path = resolve_path(file, context)?;
@@ -6450,15 +6459,19 @@ async fn execute_multi_file_edit(
     let mut file_full_paths: Vec<std::path::PathBuf> = Vec::new();
 
     for (idx, edit) in edits.iter().enumerate() {
-        // R42-FIX: edits 子项也支持 file_path/path、old_str/old_string、new_str/new_string 别名，
+        // R42-FIX: edits 子项也支持 file/file_path/path、old_str/old_string、new_str/new_string 别名，
         // 与 edit_file 保持一致；否则模型用别名时会在 schema 校验层被拒（dur=0），
         // 导致 multi_file_edit 从未到达 executor。
+        // v1.0.340：补上 "file" 别名——multi_edit 外层路径键就叫 file，模型在两个工具间
+        // 切换时经常在 multi_file_edit 的 edit 项里也写 file（真实事故 2026-09-20）。
         let file_path = edit
-            .get("file_path").or_else(|| edit.get("path"))
+            .get("file_path")
+            .or_else(|| edit.get("path"))
+            .or_else(|| edit.get("file"))
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidArguments {
                 tool: "multi_file_edit".to_string(),
-                message: format!("edits[{}].file_path (或 path) 缺失或非字符串", idx),
+                message: format!("edits[{}].file_path (或 path/file) 缺失或非字符串", idx),
             })?;
         let old_str = edit
             .get("old_str").or_else(|| edit.get("old_string"))
@@ -9508,7 +9521,7 @@ async fn execute_git_diff(
     if !extra_args.trim().is_empty() {
         // 只读白名单：git diff 仅允许这些无副作用开关，防止 --output/-o 等把 diff
         // 写到项目根目录之外，或 --no-index 读取任意路径。
-        const SAFE_FLAGS: [&str; 10] = [
+        const SAFE_FLAGS: [&str; 11] = [
             "--stat",
             "--numstat",
             "--shortstat",
@@ -9519,14 +9532,23 @@ async fn execute_git_diff(
             "--color=never",
             "--no-renames",
             "--compact-summary",
+            "--",
         ];
+        // R-prompt-cache: 支持 git 标准 `--` 分隔符（后续 token 视为路径，
+        // 即使以 - 开头也不被当作 flag），避免模型用 `--stat -- <path>` 时 404。
+        let mut after_double_dash = false;
         for part in extra_args.split_whitespace() {
-            if part.starts_with('-') {
+            if part == "--" {
+                cmd.arg(part);
+                after_double_dash = true;
+                continue;
+            }
+            if part.starts_with('-') && !after_double_dash {
                 if !SAFE_FLAGS.contains(&part) {
                     return Err(ToolError::InvalidArguments {
                         tool: "git_diff".to_string(),
                         message: format!(
-                            "不支持的 git diff 参数: {}（仅允许只读白名单: --stat/--numstat/--name-only/--name-status/--no-color 等）",
+                            "不支持的 git diff 参数: {}（仅允许只读白名单: --stat/--numstat/--name-only/--name-status/--no-color/-- 等）",
                             part
                         ),
                     });
@@ -12493,7 +12515,7 @@ async fn execute_read_file_lines(
         .or_else(|| get_line_range_arg(args, "end"));
 
     // 统一决定起始行：给了 start → 用它；只给 end → 从 1 开始；否则报缺参。
-    let start_line = match start_line_arg {
+    let mut start_line = match start_line_arg {
         Some(s) => s,
         None if end_line_arg.is_some() => 1,
         None => {
@@ -12506,7 +12528,11 @@ async fn execute_read_file_lines(
 
     // 统一决定结束行：显式 end → 用它；否则退化为 limit / line_count（end = start + limit - 1）；
     // 都无 → 只读 start 起始的 1 行（上限由下方 min(total_lines) 兜底，避免越界）。
-    let end_line = end_line_arg
+    //
+    // R-prompt-cache 兼容：模型常同时传 offset+limit（read_file 风格）和 end_line（别名），
+    // 导致 start（来自 offset+1）> end（来自显式 end_line）。此时以 offset+limit 为权威，
+    // 忽略冲突的 end_line，避免硬报错让模型重试消耗轮次。
+    let mut end_line = end_line_arg
         .or_else(|| {
             get_line_range_arg(args, "limit")
                 .or_else(|| get_line_range_arg(args, "line_count"))
@@ -12521,11 +12547,31 @@ async fn execute_read_file_lines(
         });
     }
 
+    // R-fix: 参数冲突恢复 — 模型常同时传 offset+limit 和 end_line 导致 start > end。
+    // 优先用 offset+limit 恢复意图范围；仍冲突则 auto-swap 并警告。
     if start_line > end_line {
-        return Err(ToolError::InvalidArguments {
-            tool: "read_file_lines".to_string(),
-            message: "start_line 不能大于 end_line".to_string(),
-        });
+        let mut resolved = false;
+        if let Some(lim) = get_line_range_arg(args, "limit") {
+            let offset_val = get_line_range_arg(args, "offset")
+                .or_else(|| get_line_range_arg(args, "offset_line"))
+                .unwrap_or(start_line.saturating_sub(1));
+            let recovered_end = offset_val.saturating_add(lim);
+            if recovered_end >= start_line {
+                tracing::warn!(
+                    "read_file_lines: start({}) > end({}), offset+limit 恢复为 {}-{}",
+                    start_line, end_line, start_line, recovered_end
+                );
+                end_line = recovered_end;
+                resolved = true;
+            }
+        }
+        if !resolved {
+            tracing::warn!(
+                "read_file_lines: start({}) > end({}), 自动交换",
+                start_line, end_line
+            );
+            std::mem::swap(&mut start_line, &mut end_line);
+        }
     }
 
     info!(
@@ -19833,6 +19879,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_multi_edit_path_in_edit_items_file_alias() {
+        // v1.0.340：外层无 file，每个 edit 项用 "file" 键给路径（真实事故调用形态），
+        // 应从 edits[0] 推断路径并成功应用同文件多处编辑，而不是报"缺少文件路径参数"。
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("same.txt");
+        std::fs::write(&file_path, "alpha beta\ngamma delta").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "edits": [
+                {"file": "same.txt", "old_string": "alpha", "new_string": "ALPHA"},
+                {"file": "same.txt", "old_string": "gamma", "new_string": "GAMMA"}
+            ]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_ok(), "edits 项内 file 键应被接受: {:?}", result);
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "ALPHA beta\nGAMMA delta"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_multi_edit_path_in_edit_items_path_alias() {
+        // v1.0.340：edit 项内 path 别名同样可推断路径
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("p.txt");
+        std::fs::write(&file_path, "one two").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "edits": [
+                {"path": "p.txt", "old_string": "one", "new_string": "ONE"}
+            ]
+        });
+        let result = execute_multi_edit(&args, &context).await;
+        assert!(result.is_ok(), "edits 项内 path 键应被接受: {:?}", result);
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "ONE two");
+    }
+
+    #[tokio::test]
     async fn test_multi_edit_stale_auto_reread() {
         // 文件内容过期检测：read_file 记录指纹后外部修改文件，
         // multi_edit 应检测到过期并自动基于最新内容重读编辑，结果给出过期提示
@@ -20200,6 +20287,29 @@ mod tests {
         assert!(result.is_ok(), "multi_file_edit 应成功: {:?}", result);
         let res = result.unwrap();
         assert!(res.success, "应返回成功: {:?}", res.error);
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "ALPHA beta");
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "GAMMA delta");
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_edit_file_alias_in_items() {
+        // v1.0.340：edit 项里用 "file" 键（而非 file_path）也应被接受
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f1 = temp_dir.path().join("a.txt");
+        let f2 = temp_dir.path().join("b.txt");
+        std::fs::write(&f1, "alpha beta").unwrap();
+        std::fs::write(&f2, "gamma delta").unwrap();
+
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({
+            "description": "file 键别名测试",
+            "edits": [
+                {"file": "a.txt", "old_string": "alpha", "new_string": "ALPHA"},
+                {"file": "b.txt", "old_string": "gamma", "new_string": "GAMMA"}
+            ]
+        });
+        let result = execute_multi_file_edit(&args, &context).await;
+        assert!(result.is_ok(), "file 别名应被接受: {:?}", result);
         assert_eq!(std::fs::read_to_string(&f1).unwrap(), "ALPHA beta");
         assert_eq!(std::fs::read_to_string(&f2).unwrap(), "GAMMA delta");
     }

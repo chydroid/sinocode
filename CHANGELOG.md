@@ -4,6 +4,21 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.340] - 2026-09-20
+
+### 修复
+- **multi_edit / multi_file_edit 路径键名不统一导致模型调用被误拒**（2026-09-20 00:10 后真实会话）：
+  - 事故现场：模型要对**同一个文件 AiController.php 做 2 处编辑**，调 `multi_edit` 时按 `multi_file_edit` 的形状把路径放进每个 edit 项，且用了 `"file"` 键（与 multi_edit 外层键同名）、漏传外层路径 → executor 回退只读 `file_path`/`path` 不认 `file`，报"缺少文件路径参数"；模型改调 `multi_file_edit` 重试又因锚点不匹配原子失败，最终被迫拆成两次 `edit_file` 才完成，多花 2 轮工具调用
+  - 根因：三个位置的路径键名口径不一致——multi_edit 外层收 `file`/`file_path`，edit 项回退只认 `file_path`/`path`；multi_file_edit 每项只认 `file_path`/`path`，都没有 `file` 别名
+  - 修复：两个工具的 edit 项路径解析统一接受 **file / file_path / path 三个别名**（[executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs) multi_edit 外层也补 path、multi_file_edit 项内补 file）；schema 同步文档化别名
+  - 顺带补上两处预存的审计/防护缺口：[extract_affected_files](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 原来**完全没有 multi_file_edit 分支**（受影响文件落空 Vec，权限预检/审计漏文件）、multi_edit 不读 edit 项路径；[anchor_edit_signature](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 语义熔断签名对"路径在 edit 项内"的形态返回 None，现统一从 edits[0] 回退并收集全部涉及文件
+  - 3 个回归测试：multi_edit 项内 `file`/`path` 别名、multi_file_edit 项内 `file` 别名
+- 顺手清零 clippy 预存告警：read_file_lines 手动交换 start/end 改为 `std::mem::swap`
+
+### 说明
+- 00:10 后窗口内另一处 `.env` 读取无 Finished 事件是**沙箱正确拦截密钥文件**，模型妥善绕过（改走项目 Database 类），非 bug
+- multi_file_edit 第二次失败"未找到 old_str"是模型锚点与磁盘内容不符，工具的原子失败行为本身正确，第一次参数误拒修复后该重试链不再产生
+
 ## [CLI/GUI 1.0.339] - 2026-09-19
 
 ### 改进

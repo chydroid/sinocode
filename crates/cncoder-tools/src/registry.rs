@@ -689,7 +689,9 @@ impl ToolRegistry {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "file_path": {"type": "string", "description": "文件路径（可选：若外层 file 未传，executor 会尝试从此字段推断）"},
+                                "file_path": {"type": "string", "description": "文件路径（可选：若外层 file 未传，executor 会尝试从此字段推断；别名 file/path 同样接受）"},
+                                "file": {"type": "string", "description": "文件路径（别名: file_path）"},
+                                "path": {"type": "string", "description": "文件路径（别名: file_path）"},
                                 "old_text": {"type": "string", "description": "要查找的文本"},
                                 "old_str": {"type": "string", "description": "要查找的文本（别名: old_text）"},
                                 "old_string": {"type": "string", "description": "要查找的文本（别名: old_text）"},
@@ -730,7 +732,7 @@ impl ToolRegistry {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "file_path": {"type": "string", "description": "文件绝对路径"}, "path": {"type": "string", "description": "文件绝对路径（别名: file_path）"},
+                                "file_path": {"type": "string", "description": "文件绝对路径（别名 path/file 同样接受）"}, "path": {"type": "string", "description": "文件绝对路径（别名: file_path）"}, "file": {"type": "string", "description": "文件绝对路径（别名: file_path）"},
                                 "old_str":  {"type": "string", "description": "要替换的旧内容（在所属文件内必须唯一匹配）"},
                                 "old_string":  {"type": "string", "description": "要替换的旧内容（别名: old_str）"},
                                 "new_str":  {"type": "string", "description": "替换后的新内容"},

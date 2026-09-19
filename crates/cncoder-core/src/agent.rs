@@ -9573,7 +9573,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             }
             None => self.model_name().to_string(),
         };
-        semi_parts.push(format!(
+        dynamic_parts.push(format!(
             "\n\n[[当前模型]]\n你当前运行使用的模型名称是: {}\n当用户询问\"当前使用的模型\"或\"你是什么模型\"等问题时，请如实回答该名称，不要虚构或臆造其他模型身份。",
             resolved_model
         ));
@@ -9711,6 +9711,16 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         // 构建最终消息列表
+        // R26-FIX: 上下文压缩后在 dynamic_parts 中注入指引，提示模型 few-shot 示例仅作
+        // 格式参考而非真实任务，避免模型将压缩后残留的 few-shot 误当作已完成任务。
+        if self.context.compaction_count() > 0 {
+            dynamic_parts.push(
+                "\n\n⚠️ 上下文已压缩：few-shot 教学示例（name=fewshot）仅用于格式参考，\
+                 不是真实用户任务。请以压缩摘要和最近真实对话为依据执行。"
+                    .to_string(),
+            );
+        }
+
         let mut final_messages = Vec::new();
 
         // 1a. 静态系统提示词（稳定前缀，参与缓存）
@@ -9736,39 +9746,13 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         // C2: 注入 few-shot 工具调用示例（对标 MiMo-Code 的 message-based few-shot）
-        // 在系统提示词之后插入，让模型通过 in-context learning
-        // 学习正确的工具调用格式、参数规范和调用时机
-        //
-        // Token 节约：few-shot 每轮重新注入（~16 条消息）。但工具调用的格式由
-        // API 的 tools schema 强制约束，few-shot 主要教调用时机与并行策略——这些
-        // 一旦在真实历史中出现，就成为更强的 in-context 示例。因此当真实工具调用
-        // 累计达到阈值后跳过 few-shot 注入，每轮节省约 500 tokens。
-        // 首轮（无历史）仍注入 few-shot 提供初始示范。
-        const FEW_SHOT_REAL_TOOL_CALL_THRESHOLD: usize = 6;
-        // R26-FIX: 一旦发生过上下文压缩（compaction_count > 0），绝不重新注入 few-shot。
-        // 压缩后历史由「摘要 + 最近原始消息」组成，若再注入 few-shot 的 user 示例消息，
-        // 模型会误把它们当成真实用户任务（本次会话实测：压缩后模型把 few-shot 的
-        // "改 docs/guide.md 标题 / 找 config 与 TODO" 当成已完成任务输出无关总结）。
-        // 真实对话历史本身就是更强的 in-context 示例，无需再注入教学示例。
-        let real_tool_call_turns = self
-            .messages
-            .iter()
-            .filter(|m| {
-                m.role == "assistant"
-                    && m.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty())
-            })
-            .count();
-        if self.context.compaction_count() == 0
-            && real_tool_call_turns < FEW_SHOT_REAL_TOOL_CALL_THRESHOLD
-        {
-            let few_shot_messages = builder.build_few_shot_messages();
-            final_messages.extend(few_shot_messages);
-        } else {
-            debug!(
-                "跳过 few-shot 注入（历史已有 {} 轮真实工具调用，作为 in-context 示例）",
-                real_tool_call_turns
-            );
-        }
+        // 始终注入 few-shot 示例以保持消息结构稳定（避免条件跳过导致 prefix cache 断裂）。
+        // 示例内容由 `build_few_shot_messages` 确定性生成，字节序列每轮不变。
+        // R26-FIX 关注点（压缩后模型误把 few-shot user 消息当真实任务）通过
+        // 下方 dynamic_parts 中注入的指引语解决，而非移除 few-shot 本身。
+        let few_shot_messages = builder.build_few_shot_messages();
+        final_messages.extend(few_shot_messages);
+
 
         // 3. 对话历史
         // 3a. 先注入 session-context 信封（对齐 Reasonix `sessioncontext.Build`）：
@@ -18616,11 +18600,59 @@ let compacted_summary_text = match self
                 })
                 .unwrap_or_default(),
             // 行级编辑：file 参数（部分工具也支持 file_path）
-            "insert_at_line" | "replace_lines" | "multi_edit" | "syntax_aware_edit" => args
+            "insert_at_line" | "replace_lines" | "syntax_aware_edit" => args
                 .get("file")
                 .or_else(|| args.get("file_path"))
                 .and_then(|v| v.as_str())
                 .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            // multi_edit：外层 file/file_path/path 优先；缺失时从 edits 项推断
+            // （模型常把路径放在每个 edit 项里，键名可能是 file/file_path/path）。
+            "multi_edit" => {
+                let outer = args
+                    .get("file")
+                    .or_else(|| args.get("file_path"))
+                    .or_else(|| args.get("path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                match outer {
+                    Some(p) => vec![p],
+                    None => args
+                        .get("edits")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|op| {
+                                    op.get("file")
+                                        .or_else(|| op.get("file_path"))
+                                        .or_else(|| op.get("path"))
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                })
+                                .collect::<std::collections::BTreeSet<_>>()
+                                .into_iter()
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default(),
+                }
+            }
+            // multi_file_edit：路径在 edits 每项内（file_path/path/file 别名）
+            "multi_file_edit" => args
+                .get("edits")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|op| {
+                            op.get("file_path")
+                                .or_else(|| op.get("path"))
+                                .or_else(|| op.get("file"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        })
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -18702,12 +18734,26 @@ let compacted_summary_text = match self
         tool_name: &str,
         args: &serde_json::Value,
     ) -> Option<(String, Vec<String>, Vec<String>)> {
-        let file_path = args
+        // v1.0.340：multi_edit/multi_file_edit 路径可能放在 edits 每项里
+        // （file/file_path/path 别名），外层缺失时从 edits[0] 推断，保证熔断签名
+        // 能覆盖"路径写在 edit 项内"的调用形态。
+        let outer_path = args
             .get("file_path")
             .or_else(|| args.get("path"))
             .or_else(|| args.get("file"))
             .and_then(|v| v.as_str())
-            .map(str::to_string)?;
+            .map(str::to_string);
+        let edits_arr = args.get("edits").and_then(|v| v.as_array());
+        let item_path = |i: usize| -> Option<String> {
+            edits_arr?.get(i).and_then(|e| {
+                e.get("file")
+                    .or_else(|| e.get("file_path"))
+                    .or_else(|| e.get("path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+        };
+        let file_path = outer_path.or_else(|| item_path(0))?;
 
         // 收集 old_string 锚点
         let mut old_strings: Vec<String> = Vec::new();
@@ -18722,7 +18768,7 @@ let compacted_summary_text = match self
                 old_strings.push(old.unwrap_or_default());
             }
             "multi_edit" | "multi_file_edit" => {
-                if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+                if let Some(edits) = edits_arr {
                     for edit in edits {
                         let old = edit
                             .get("old_string")
@@ -18743,13 +18789,28 @@ let compacted_summary_text = match self
 
         // 归一化文件路径
         let normalized = self.normalize_edit_path(&file_path);
+        // multi_file_edit 外层无路径时，paths 收集全部 edit 项涉及的文件，
+        // 供熔断记录展示与复核；签名仍以首个文件 + 全部锚点构造。
+        let mut paths = vec![normalized.clone()];
+        if tool_name == "multi_file_edit" {
+            if let Some(edits) = edits_arr {
+                for (i, _e) in edits.iter().enumerate().skip(1) {
+                    if let Some(p) = item_path(i) {
+                        let np = self.normalize_edit_path(&p);
+                        if !paths.contains(&np) {
+                            paths.push(np);
+                        }
+                    }
+                }
+            }
+        }
         let signature = format!(
             "{}\u{0}{}\u{0}{}",
             tool_name,
             normalized,
             sanitize_join_failed_old_strings(&old_strings)
         );
-        Some((signature, vec![normalized.clone()], old_strings))
+        Some((signature, paths, old_strings))
     }
 
     /// 归一化编辑文件路径（统一正斜杠、去 `\\?\` 扩展前缀，最终用相对片段）

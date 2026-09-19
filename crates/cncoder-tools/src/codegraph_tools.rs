@@ -1088,6 +1088,10 @@ pub async fn execute_codegraph_node(
                 None => {
                     // v1.0.328：精确 node_id 未命中时不要只回一句"未找到节点"
                     // （模型常按 file::method 猜 ID，拼写/命名不一致就失败、浪费一轮）。
+                    // R-fix: 检测 file:line-range 格式（模型误用 codegraph_node 查行范围）
+                    let is_file_line_range = id.contains(".php") || id.contains(".rs")
+                        || id.contains(".py") || id.contains(".js") || id.contains(".ts");
+
                     // 提取 id 中的符号名（':' 分隔后的尾段）做 FTS 模糊搜索，
                     // 返回最接近的候选及其精确 node_id，给出可直接复用的下一步。
                     let symbol_hint = id
@@ -1114,7 +1118,14 @@ pub async fn execute_codegraph_node(
                             }
                         }
                     }
-                    let mut msg = format!("未找到节点: `{}`", id);
+                    let mut msg = if is_file_line_range {
+                        format!(
+                            "codegraph_node 接收的是符号名（如 ClassName::method），不是文件行号。\n你传入的 `{}` 看起来是文件+行范围格式。请改用：\n- read_file_lines 按行号读取文件特定行\n- codegraph_search 按关键词搜索符号\n- codegraph_node + file_path 参数列出文件内全部符号",
+                            id
+                        )
+                    } else {
+                        format!("未找到节点: `{}`", id)
+                    };
                     if !hints.is_empty() {
                         msg.push_str("\n\n以下是按符号名匹配到的候选节点（请用其精确标识重新调用 codegraph_node）：\n");
                         msg.push_str(&hints.join("\n"));

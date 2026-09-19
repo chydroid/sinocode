@@ -1393,7 +1393,41 @@ impl OpenAiProvider {
                     && matches!(&m.content, MessageContent::Blocks(b) if
                         b.iter().any(|blk| matches!(blk, ContentBlock::Image { .. })));
                 if !has_image {
-                    return serde_json::to_value(m).unwrap_or(serde_json::Value::Null);
+                    // 手动构建 JSON，排除 timestamp_secs（非协议字段），
+                    // 保持 prefix 字节稳定以提升 provider 自动前缀缓存命中率。
+                    let has_tool_calls = m
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|tcs| !tcs.is_empty());
+                    let should_null_content = m.role == "assistant"
+                        && has_tool_calls
+                        && m.content.is_empty();
+
+                    let mut v = serde_json::json!({
+                        "role": m.role,
+                    });
+                    if should_null_content {
+                        v["content"] = serde_json::Value::Null;
+                    } else {
+                        v["content"] = serde_json::to_value(&m.content)
+                            .unwrap_or(serde_json::Value::Null);
+                    }
+                    if m.tool_calls.is_some() {
+                        v["tool_calls"] =
+                            serde_json::to_value(&m.tool_calls).unwrap();
+                    }
+                    if m.tool_call_id.is_some() {
+                        v["tool_call_id"] =
+                            serde_json::Value::String(m.tool_call_id.clone().unwrap());
+                    }
+                    if m.name.is_some() {
+                        v["name"] = serde_json::Value::String(m.name.clone().unwrap());
+                    }
+                    if m.reasoning_content.is_some() {
+                        v["reasoning_content"] =
+                            serde_json::Value::String(m.reasoning_content.clone().unwrap());
+                    }
+                    return v;
                 }
                 let mut v = serde_json::json!({ "role": m.role });
                 let parts: Vec<serde_json::Value> = match &m.content {
