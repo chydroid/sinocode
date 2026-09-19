@@ -4,6 +4,27 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.336] - 2026-09-19
+
+### 修复
+- **子代理集体空转烧 token——"达到资源上限（迭代 X/10）但未产出任何结论正文"**（2026-09-18 真实事故：5 个 explore 子代理各塞了 5-6 个深挖方向，4-6 轮就烧光 50k token，约 25 万 token 白烧，主代理被迫亲自重查）：
+  - 统一预算常量（[subagent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/subagent.rs) 新增 `EXPLORE_MAX_ITERATIONS=12/EXPLORE_MAX_TOKENS=120_000` 等 6 个常量），explore 50k→**120k token**、10→**12 轮**，plan 80k→100k，general 100k→150k；[builtin_configs](file:///e:/develop/cncoder/crates/cncoder-core/src/subagent.rs#L1051-L1101)、[task 工具](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L17510-L17568)、[run_subagents_parallel](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L17674-L17728)、[SubagentConfig::default](file:///e:/develop/cncoder/crates/cncoder-core/src/subagent.rs#L285-L303) 四处硬编码全部改为引用常量，杜绝再次漂移
+  - 主循环记录**真实触顶原因**（迭代/Token/费用），错误信息现带"累计 token X/Y"并给出可操作建议（收窄到 1 区域 2-3 检查点），不再误导排障方向
+  - 触顶时**保全阶段性结论**（新增 `collect_partial_findings`）：聚合对话中所有非空 assistant 正文保序去重，只要中途留过实质发现就作为"⚠️ 不完整阶段性结论"成功返回，让父代理补漏而非从零重查
+  - 强化 [Explore/General 系统提示词](file:///e:/develop/cncoder/crates/cncoder-core/src/subagent.rs#L2037-L2072)：严格聚焦检查点、**边查边记录不许攒到最后**、大文件符号定位+行段精读不整文件通读
+  - 父代理引导加 [切分粒度铁律](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs#L927-L937)：每个子任务只负责 1 区域 + 2-3 检查点，超出继续拆（最多 7 个），触顶时禁止原样重派宽任务
+
+- **总结连续重复——模型同一条消息同时写"长正文审计记录"和 `<summary-start>` 精简总结**：
+  - 根因：前端 splitSummaryContent 把 summary 标签前 leadIn 和标签内 body 两部分都渲染；后端此前无任何归一化。会话消息 [82] 结构"长审计 + summary 块 + 追问"，同一份结论用户连看两遍
+  - 新增后端 [normalize_final_summary](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L12992-L13018)：检测到标签前 ≥300 字实质长文 + 合法配对 summary 块时判定为双份，只保留规范块；在 Done 组装前调用并**回写最后一条 assistant 消息**，保证事件/持久化/上下文三处一致（重开会话也不再双份）
+  - 提示词堵源头：[TASK_SUMMARY_INSTRUCTION](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L397-L411) 与 [context.rs 回复规范第 5 条](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs#L856) 明确"只输出这一份总结"
+  - 3 个单元测试覆盖：长文+块去重、短引导保留、无标签/未闭合透传
+
+### 改动文件
+- crates/cncoder-core/src/subagent.rs（新增预算常量、触顶结论保全函数、错误原因增强、Explore/General 系统提示词强化、测试数据同步）
+- crates/cncoder-core/src/agent.rs（三处 config 引用常量、normalize_final_summary 归一化函数、Done 组装接入点、TASK_SUMMARY_INSTRUCTION 约束、3 个单测）
+- crates/cncoder-core/src/context.rs（切分粒度铁律、单份总结约束）
+
 ## [CLI/GUI 1.0.335] - 2026-09-18
 
 ### 修复

@@ -405,7 +405,10 @@ const TASK_SUMMARY_INSTRUCTION: &str = "\
 - **遗留事项/后续建议**：未完成或建议下一步做的事；全部完成则省略\n\
 - **结论**：一句话概括最终状态\n\
 要求：与上文已输出的内容保持一致但不重复堆砌；列表结束后若有结束语，必须先空一行再独立成段，\
-禁止把结束语粘贴在最后一个列表项后面或紧邻的下一行。";
+禁止把结束语粘贴在最后一个列表项后面或紧邻的下一行。\n\
+**只输出这一份总结**：`<summary-start>` 块之外不要再写另一篇详细总结/审计记录，\
+也不要在同一条回复里先写长结论再贴一份精简总结（会造成同一份结论重复展示）。\
+需要交代的细节全部放进总结块的分区里；块前最多保留一句话引导（也可不写）。";
 
 /// E2: 连续工具调用失败次数上限（Mistake Limits）
 ///
@@ -8735,7 +8738,22 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         continue;
                     }
                     // 最终回复已在 step_decide 中提取
-                    let final_text = self.extract_final_response();
+                    let mut final_text = self.extract_final_response();
+                    // v1.0.336：归一化双份总结（长正文 + <summary-start> 精简块并存时
+                    // 只保留规范块），防止前端把同一结论渲染两遍。归一化后同步回写
+                    // 最后一条 assistant 消息，保证 Done 事件、持久化会话、上下文
+                    // 三处内容一致（否则重开会话仍会看到双份）。
+                    let normalized = Self::normalize_final_summary(&final_text);
+                    if normalized != final_text {
+                        final_text = normalized;
+                        if let Some(last_assistant) =
+                            self.messages.iter_mut().rev().find(|m| m.role == "assistant")
+                        {
+                            last_assistant.content = cncoder_models::types::MessageContent::Text(
+                                final_text.clone(),
+                            );
+                        }
+                    }
 
                     // 自动提交钩子（借鉴 Aider 的自动提交机制）
                     if self.config.auto_commit_after_task {
@@ -12957,6 +12975,48 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .map(|i| start + i)
             .unwrap_or(content.len());
         &content[start..end]
+    }
+
+    /// 最终回复归一化：消除"长正文总结 + `<summary-start>` 精简总结"双份重复。
+    ///
+    /// 真实事故（2026-09-18 会话）：模型在最后一条消息里先写了一整篇详细审计记录，
+    /// 随后又用 `<summary-start>…</summary-end>` 写了一份内容高度重叠的精简总结，
+    /// 前端 splitSummaryContent 会把标签前的 leadIn（长正文）和标签内 body（精简总结）
+    /// 同时渲染——同一份结论用户连看两遍，总结"连续重复好几次"观感即来源于此。
+    ///
+    /// 策略：仅当消息含**合法配对**的 `<summary-start>` 块、且标签前的引导正文是
+    /// **实质长文**（≥300 字符，排除正常的一句话引导如"下面是总结："）时，
+    /// 判定为"双份总结"，只保留标签包裹的规范总结（前端据此渲染唯一的任务完成卡片），
+    /// 丢弃前面重复的长正文。标签前是短引导语时保持原样（那是设计支持的形态）。
+    /// 无配对标签 / 空块 / 块内比块前更长（块前只是引言）时不动内容，避免误伤。
+    fn normalize_final_summary(content: &str) -> String {
+        let tag = match content.find("<summary-start>") {
+            Some(i) => i,
+            None => return content.to_string(),
+        };
+        let body_start = tag + "<summary-start>".len();
+        let end_rel = match content[body_start..].find("</summary-end") {
+            Some(i) => i,
+            None => return content.to_string(),
+        };
+        let body = content[body_start..body_start + end_rel].trim();
+        // 块内为空不处理（交给既有的空总结恢复逻辑）
+        if body.chars().count() < 30 {
+            return content.to_string();
+        }
+        let lead = content[..tag].trim();
+        // 短引导语是设计支持的形态（"前三个阶段已完成，下面是总结："），保留
+        if lead.chars().count() < 300 {
+            return content.to_string();
+        }
+        // 块前是实质长文且块内存在规范总结 → 双份重复，只保留规范总结块。
+        // 重新按规范格式输出，保证前端 splitSummaryContent 命中（leadIn 为空）。
+        warn!(
+            "最终回复归一化：检测到长正文({}字符)+summary块({}字符)双份总结，已合并为单一规范总结",
+            lead.chars().count(),
+            body.chars().count()
+        );
+        format!("<summary-start>\n{}\n</summary-end>", body.trim_end())
     }
 
     /// 检测模型输出是否看起来像要执行任务但没有实际工具调用
@@ -17514,8 +17574,8 @@ let compacted_summary_text = match self
                 description: description.to_string(),
                 permission: crate::subagent::SubagentPermission::ReadOnly,
                 system_prompt_prefix: None,
-                max_iterations: 10,
-                max_tokens: 50_000,
+                max_iterations: crate::subagent::EXPLORE_MAX_ITERATIONS,
+                max_tokens: crate::subagent::EXPLORE_MAX_TOKENS,
                 allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                 model_selection: auto_model_selection.clone(),
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
@@ -17533,8 +17593,8 @@ let compacted_summary_text = match self
                 description: description.to_string(),
                 permission: crate::subagent::SubagentPermission::ReadOnly,
                 system_prompt_prefix: None,
-                max_iterations: 15,
-                max_tokens: 80_000,
+                max_iterations: crate::subagent::PLAN_MAX_ITERATIONS,
+                max_tokens: crate::subagent::PLAN_MAX_TOKENS,
                 allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                 model_selection: auto_model_selection.clone(),
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
@@ -17552,8 +17612,8 @@ let compacted_summary_text = match self
                 description: description.to_string(),
                 permission: crate::subagent::SubagentPermission::FullAccess,
                 system_prompt_prefix: None,
-                max_iterations: 20,
-                max_tokens: 100_000,
+                max_iterations: crate::subagent::GENERAL_MAX_ITERATIONS,
+                max_tokens: crate::subagent::GENERAL_MAX_TOKENS,
                 // Bug M4 修复：显式排除 "task" 工具，防止子代理再调用 task 形成无限递归。
                 // 之前为 None（允许所有工具），若子代理调用 task 会再次进入 execute_task_tool，
                 // 形成 A→task→B→task→C 的递归调用链，最终栈溢出。
@@ -17678,8 +17738,8 @@ let compacted_summary_text = match self
                     description: description.to_string(),
                     permission: crate::subagent::SubagentPermission::ReadOnly,
                     system_prompt_prefix: None,
-                    max_iterations: 10,
-                    max_tokens: 50_000,
+                    max_iterations: crate::subagent::EXPLORE_MAX_ITERATIONS,
+                    max_tokens: crate::subagent::EXPLORE_MAX_TOKENS,
                     allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                     model_selection: auto_model_selection.clone(),
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
@@ -17696,8 +17756,8 @@ let compacted_summary_text = match self
                     description: description.to_string(),
                     permission: crate::subagent::SubagentPermission::ReadOnly,
                     system_prompt_prefix: None,
-                    max_iterations: 15,
-                    max_tokens: 80_000,
+                    max_iterations: crate::subagent::PLAN_MAX_ITERATIONS,
+                    max_tokens: crate::subagent::PLAN_MAX_TOKENS,
                     allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                     model_selection: auto_model_selection.clone(),
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
@@ -17714,8 +17774,8 @@ let compacted_summary_text = match self
                     description: description.to_string(),
                     permission: crate::subagent::SubagentPermission::FullAccess,
                     system_prompt_prefix: None,
-                    max_iterations: 20,
-                    max_tokens: 100_000,
+                    max_iterations: crate::subagent::GENERAL_MAX_ITERATIONS,
+                    max_tokens: crate::subagent::GENERAL_MAX_TOKENS,
                     allowed_tools: Some(crate::subagent::general_subagent_toolset()),
                     model_selection: auto_model_selection.clone(),
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
@@ -24303,5 +24363,40 @@ mod tests {
         assert!(saw_done, "Headless 模式应直接完成，不暂停等待用户输入");
         let run_result = handle.await.unwrap();
         assert!(run_result.is_ok(), "run 应成功: {:?}", run_result.err());
+    }
+
+    /// v1.0.336：长正文 + summary 精简块并存（双份总结）时，归一化只保留规范块
+    #[test]
+    fn test_normalize_final_summary_dedupes_long_lead() {
+        let long_lead = "本轮复查已完成。".to_string()
+            + &"这是一段非常详细的审计记录，包含大量排查过程和证据描述。".repeat(20);
+        let body = "## 任务完成\n- 修复 A 问题并回归验证\n- 修复 B 问题并回归验证\n结论：本轮任务全部完成";
+        let input = format!("{}\n\n<summary-start>\n{}\n</summary-end>\n还要继续吗？", long_lead, body);
+        let out = AgentLoop::normalize_final_summary(&input);
+        // 长正文引导被丢弃
+        assert!(!out.contains("审计记录"), "长正文应被移除，实际: {}", out);
+        // 块后的追问也不保留（双份场景整体收敛为规范总结）
+        assert!(!out.contains("还要继续吗"));
+        // 规范块保留且唯一
+        assert_eq!(out.matches("<summary-start>").count(), 1);
+        assert!(out.contains("修复 A"));
+        assert!(out.contains("</summary-end>"));
+    }
+
+    /// v1.0.336：短引导语 + summary 块是设计支持的正常形态，不得改动
+    #[test]
+    fn test_normalize_final_summary_keeps_short_lead() {
+        let input = "前三个阶段已完成，下面是总结：\n<summary-start>\n## 任务完成\n全部完成\n</summary-end>";
+        let out = AgentLoop::normalize_final_summary(input);
+        assert_eq!(out, input);
+    }
+
+    /// v1.0.336：无 summary 标签 / 块未闭合时原样返回
+    #[test]
+    fn test_normalize_final_summary_passthrough() {
+        assert_eq!(AgentLoop::normalize_final_summary("普通回复，没有标签"), "普通回复，没有标签");
+        let long = "x".repeat(500);
+        let unclosed = format!("{}<summary-start>\n## 任务完成\n内容", long);
+        assert_eq!(AgentLoop::normalize_final_summary(&unclosed), unclosed);
     }
 }

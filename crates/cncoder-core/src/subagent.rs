@@ -39,6 +39,26 @@ pub const MAX_CONCURRENT_AGENTS: usize = 7;
 /// 最大嵌套深度（子代理派生子代理的层数）
 pub const MAX_NESTING_DEPTH: u32 = 3;
 
+// ── 各类子代理资源预算（v1.0.336 调整）──────────────────────────────────────
+// 真实事故（2026-09-18 会话）：5 个 explore 子代理各领了"5-6 个深挖方向"的
+// 宽任务，每轮全量重发含大文件（490 行控制器等）的对话历史，4-6 轮就烧光
+// 50k 累计 token 预算，全部零正文失败，约 25 万 token 白白浪费。
+// 教训：① 预算要给只读探索留够"定位→精读→记录"的空间，真正的用量控制靠
+// 父代理切分粒度（见 context.rs 并行切分约束），而不是把预算卡到必然触顶；
+// ② 各预算口径（builtin_configs / task / run_subagents_parallel）必须统一
+// 引用常量，禁止多处硬编码导致再次漂移。
+pub const EXPLORE_MAX_ITERATIONS: usize = 12;
+pub const EXPLORE_MAX_TOKENS: usize = 120_000;
+pub const PLAN_MAX_ITERATIONS: usize = 15;
+pub const PLAN_MAX_TOKENS: usize = 100_000;
+pub const GENERAL_MAX_ITERATIONS: usize = 20;
+pub const GENERAL_MAX_TOKENS: usize = 150_000;
+
+/// 子代理触顶时保全"阶段性结论"的最小正文长度（字符）。
+/// 达到预算上限但此前已输出过超过该长度的实质正文时，按"不完整成功"返回
+/// （附截断说明），而不是把已完成的探索发现全部丢弃并报失败。
+const PARTIAL_FINDINGS_MIN_CHARS: usize = 80;
+
 // =============================================================================
 // 子代理共享黑板
 // =============================================================================
@@ -268,8 +288,8 @@ impl Default for SubagentConfig {
             description: "通用子代理".to_string(),
             permission: SubagentPermission::FullAccess,
             system_prompt_prefix: None,
-            max_iterations: 20,
-            max_tokens: 100_000,
+            max_iterations: GENERAL_MAX_ITERATIONS,
+            max_tokens: GENERAL_MAX_TOKENS,
             allowed_tools: None,
             model_selection: ModelSelectionStrategy::default(),
             execution_mode: SubagentExecutionMode::default(),
@@ -1035,8 +1055,8 @@ impl SubagentManager {
                 description: "只读代码搜索代理，用于探索代码库结构和查找代码".to_string(),
                 permission: SubagentPermission::ReadOnly,
                 system_prompt_prefix: None,
-                max_iterations: 10,
-                max_tokens: 50_000,
+                max_iterations: EXPLORE_MAX_ITERATIONS,
+                max_tokens: EXPLORE_MAX_TOKENS,
                 allowed_tools: Some(readonly_subagent_toolset()),
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
@@ -1054,8 +1074,8 @@ impl SubagentManager {
                 description: "规划代理，研究代码库后制定详细的实施计划".to_string(),
                 permission: SubagentPermission::ReadOnly,
                 system_prompt_prefix: None,
-                max_iterations: 15,
-                max_tokens: 80_000,
+                max_iterations: PLAN_MAX_ITERATIONS,
+                max_tokens: PLAN_MAX_TOKENS,
                 allowed_tools: Some(readonly_subagent_toolset()),
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
@@ -1073,8 +1093,8 @@ impl SubagentManager {
                 description: "通用子代理，可以读取文件、修改代码、执行命令".to_string(),
                 permission: SubagentPermission::FullAccess,
                 system_prompt_prefix: None,
-                max_iterations: 20,
-                max_tokens: 100_000,
+                max_iterations: GENERAL_MAX_ITERATIONS,
+                max_tokens: GENERAL_MAX_TOKENS,
                 allowed_tools: None,
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
@@ -1473,6 +1493,13 @@ impl SubagentManager {
         let mut total_tokens = 0usize;
         let mut iterations = 0usize;
         let mut total_cost = 0.0f64;
+        // v1.0.336：记录真实的资源上限触顶原因。旧实现无论因迭代还是 token 预算
+        // break，统一报"达到资源上限（迭代 X/Y）"，真实事故中 explore 4-6 轮就
+        // 烧光 50k token 预算，报错却显示"迭代 4/10"，严重误导排障方向。
+        // 初值 None 在首次触顶时覆盖；clippy 对该赋值模式报 unused_assignments，
+        // 但保留显式类型初始化更清晰，在此局部允许。
+        #[allow(unused_assignments)]
+        let mut limit_reason: Option<&'static str> = None;
         // v1.0.327：空响应/仅思考回合计数。reasoning 模型常出现"整轮只思考、
         // 无正文无工具调用"或被 max_tokens 截断的回合，必须续写而不是当成功结束。
         let mut empty_rounds = 0u32;
@@ -1512,12 +1539,14 @@ impl SubagentManager {
                     "子代理 [{}] 达到最大迭代次数 {}",
                     id, config.max_iterations
                 );
+                limit_reason = Some("迭代次数上限");
                 break;
             }
 
             // 检查 Token 预算
             if total_tokens >= config.max_tokens {
                 warn!("子代理 [{}] 达到 Token 预算限制 {}", id, config.max_tokens);
+                limit_reason = Some("Token 预算上限");
                 break;
             }
 
@@ -1528,6 +1557,7 @@ impl SubagentManager {
                         "子代理 [{}] 达到费用上限 ${:.4}（配额 ${:.4}）",
                         id, total_cost, cap
                     );
+                    limit_reason = Some("费用上限");
                     break;
                 }
             }
@@ -1717,23 +1747,105 @@ impl SubagentManager {
             iterations += 1;
         }
 
-        // 达到限制，返回最后的助手消息
-        let final_output = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "assistant")
-            .map(|m| m.content.as_text())
-            .unwrap_or_default();
+        // 达到限制，收集最终产出
+        // v1.0.336 结论保全：旧实现只取最后一条 assistant 消息。探索型子代理在
+        // 触顶前每一轮通常只发起工具调用（assistant content 为空），发现全攒着
+        // "最后一轮再写"，结果预算耗尽 → 最后一条 assistant 是空的 → 全部探索
+        // 成果归零、5 个代理集体报失败（2026-09-18 真实事故，25 万 token 白烧）。
+        // 现在聚合全部 assistant 非空正文（保序去重），只要中途留下过实质发现，
+        // 就作为"不完整结论"成功返回并醒目标注截断，让父代理能利用已有成果而不是
+        // 从零重查；只有完全没有留下任何正文时才判失败。
+        let partial_output = self.collect_partial_findings(&messages);
+        let final_output = partial_output
+            .clone()
+            .unwrap_or_else(|| {
+                messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "assistant")
+                    .map(|m| m.content.as_text())
+                    .unwrap_or_default()
+            });
 
         // v1.0.327：达到迭代/token 上限但没有任何正文产出时，不能报成功——
         // 父代理会据此误以为子代理已完成审查/修复。返回明确失败，由父代理决定重试或亲自处理。
+        // v1.0.336：错误信息带上真实触顶原因（迭代/Token/费用）与已耗资源，
+        // 并给出可操作的粒度建议，帮助父代理决定"缩小范围重试"还是"亲自窄查"。
         if final_output.trim().is_empty() {
+            let reason = limit_reason.unwrap_or("资源上限");
             return Err(CoreError::Internal(format!(
-                "子代理 [{}] 达到资源上限（迭代 {}/{}）但未产出任何结论正文，任务未完成",
-                id, iterations, config.max_iterations
+                "子代理 [{}] 达到{reason}（迭代 {}/{}，累计 token {}/{}）且未产出任何结论正文，任务未完成。\
+                 常见原因：任务范围太宽（单个子代理被要求排查 5 个以上方向）或读取了过多大文件，\
+                 建议把任务收窄到 1 个区域、2-3 个具体检查点后重试，或由主代理亲自定向排查",
+                id, iterations, config.max_iterations, total_tokens, config.max_tokens,
+                reason = reason,
             )));
         }
+
+        // 有阶段性结论但确实是触顶退出的：标注"不完整"，避免父代理当成全覆盖结论
+        if partial_output.is_some() {
+            if let Some(reason) = limit_reason {
+                warn!(
+                    "子代理 [{}] 达到{reason}，保全阶段性结论（{} 字符，迭代 {}/{}，token {}/{}）",
+                    id, final_output.chars().count(), iterations, config.max_iterations,
+                    total_tokens, config.max_tokens, reason = reason,
+                );
+                return Ok((
+                    format!(
+                        "⚠️ **注意：子代理达到{reason}，以下为不完整的阶段性结论（迭代 {it}/{max_it}，token {tok}/{max_tok}），未覆盖全部任务点，请主代理据此补查剩余部分。**\n\n{out}",
+                        reason = reason,
+                        it = iterations,
+                        max_it = config.max_iterations,
+                        tok = total_tokens,
+                        max_tok = config.max_tokens,
+                        out = final_output,
+                    ),
+                    total_tokens,
+                    iterations,
+                ));
+            }
+        }
         Ok((final_output, total_tokens, iterations))
+    }
+
+    /// 聚合子代理对话历史中所有 assistant 的非空正文，作为"阶段性发现"保全。
+    ///
+    /// 探索型子代理常被要求"边查边记"，但模型未必遵守；若它在中间轮次输出过
+    /// 部分发现、触顶时最后一条却是空工具消息，旧逻辑会把这些发现全部丢弃。
+    /// 这里按出现顺序拼接所有非空、非纯工具轨迹的 assistant 文本（去重、用
+    /// 分隔线区隔），总长超过 [`PARTIAL_FINDINGS_MIN_CHARS`] 才视为有效结论。
+    fn collect_partial_findings(&self, messages: &[ChatMessage]) -> Option<String> {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut parts: Vec<String> = Vec::new();
+        for m in messages {
+            if m.role != "assistant" {
+                continue;
+            }
+            let text = m.content.as_text();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // 过短的语气词（"好的"、"继续"）不算实质发现
+            if trimmed.chars().count() < 20 {
+                continue;
+            }
+            // 按前 120 字符去重，避免模型重复同一段结论时被反复拼接
+            let fingerprint: String = trimmed.chars().take(120).collect();
+            if !seen.insert(fingerprint) {
+                continue;
+            }
+            parts.push(trimmed.to_string());
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let joined = parts.join("\n\n---\n\n");
+        if joined.chars().count() >= PARTIAL_FINDINGS_MIN_CHARS {
+            Some(joined)
+        } else {
+            None
+        }
     }
 
     /// 根据策略选择模型
@@ -1935,8 +2047,16 @@ impl SubagentManager {
                  你的任务是高效地探索代码库，找到用户需要的信息。\
                  请使用 read_file、search_files、search_content 等工具来搜索和阅读代码。\
                  独立的搜索和读取操作必须并行调用以提高效率；但依赖前一次结果的操作（如先定位文件再读取）必须串行。\
-                 先用搜索定位再针对性读取，不要凭猜测路径反复尝试。\
-                 完成搜索后，请提供清晰、结构化的总结：只报告与任务相关的发现，不复述全部文件内容，不臆测未验证的信息。".to_string()
+                 先用搜索定位再针对性读取，不要凭猜测路径反复尝试。\n\
+                 【工作纪律——违反会导致任务因预算耗尽而失败】\n\
+                 1. 严格聚焦任务列出的检查点，不要自行扩大排查范围；任务外的可疑点只需在结论里用一句话提示，不展开深挖。\n\
+                 2. 边查边记录：每确认一个发现，立即用简短正文输出一条结论（格式：文件:行 + 证据 + 结论 + 严重程度），\
+                 禁止把所有发现攒到最后一轮——预算可能在你写结论前耗尽，导致全部发现丢失。\n\
+                 3. 控制读取粒度：大文件先用 codegraph 符号/大纲定位，再用 read_file_lines 精读相关行段，\
+                 不要整文件通读；与检查点无关的文件不读。\n\
+                 4. 预算有限（对话每轮全量重发，读入的内容越多越快触顶）：宁可窄而深，不要广而泛。\n\
+                 完成搜索后，请提供清晰、结构化的总结：只报告与任务相关的发现，不复述全部文件内容，不臆测未验证的信息；\
+                 没有发现问题的检查点也要明确写'未发现问题'。".to_string()
             }
             SubagentType::Plan => {
                 "你是一个规划代理。你需要研究代码库，然后制定详细的实施计划。\
@@ -1950,7 +2070,12 @@ impl SubagentManager {
                 "你是一个通用代理。你可以读取文件、修改代码、执行命令。\
                  请根据任务要求，使用合适的工具完成任务。\
                  修改前先读取相关文件确认当前内容；独立的只读操作并行调用，有依赖的操作串行。\
-                 难以撤销或外发的操作（删除、force-push 等）不执行或先说明。\
+                 难以撤销或外发的操作（删除、force-push 等）不执行或先说明。\n\
+                 【工作纪律】\n\
+                 1. 严格聚焦任务范围，不自行扩大战场。\n\
+                 2. 边做边记录：每完成一处修复/验证，立即用简短正文记下 文件:行 + 改动 + 结果，\
+                 不要把所有结论攒到最后（预算可能提前耗尽导致成果丢失）。\n\
+                 3. 大文件先定位符号/行段再精读，控制读取量。\n\
                  完成任务后，请提供清晰的总结说明你做了什么——如实汇报结果，失败带输出，跳过就明说。".to_string()
             }
             SubagentType::Custom(ref desc) => {
@@ -2344,8 +2469,8 @@ mod tests {
         assert_eq!(config.agent_type, SubagentType::General);
         assert_eq!(config.name, "general");
         assert_eq!(config.permission, SubagentPermission::FullAccess);
-        assert_eq!(config.max_iterations, 20);
-        assert_eq!(config.max_tokens, 100_000);
+        assert_eq!(config.max_iterations, GENERAL_MAX_ITERATIONS);
+        assert_eq!(config.max_tokens, GENERAL_MAX_TOKENS);
         assert!(config.allowed_tools.is_none());
         assert_eq!(config.model_selection, ModelSelectionStrategy::SameAsParent);
     }
@@ -2358,8 +2483,8 @@ mod tests {
             description: "测试探索代理".to_string(),
             permission: SubagentPermission::ReadOnly,
             system_prompt_prefix: Some("自定义前缀".to_string()),
-            max_iterations: 10,
-            max_tokens: 50_000,
+            max_iterations: EXPLORE_MAX_ITERATIONS,
+            max_tokens: EXPLORE_MAX_TOKENS,
             allowed_tools: Some(vec!["read_file".to_string()]),
             model_selection: ModelSelectionStrategy::SameAsParent,
             execution_mode: SubagentExecutionMode::default(),
@@ -2376,7 +2501,7 @@ mod tests {
         assert_eq!(deserialized.agent_type, SubagentType::Explore);
         assert_eq!(deserialized.name, "test_explore");
         assert_eq!(deserialized.permission, SubagentPermission::ReadOnly);
-        assert_eq!(deserialized.max_iterations, 10);
+        assert_eq!(deserialized.max_iterations, EXPLORE_MAX_ITERATIONS);
     }
 
     // ── 内置配置测试 ──
@@ -2390,7 +2515,8 @@ mod tests {
         let explore = configs.iter().find(|c| c.agent_type == SubagentType::Explore).unwrap();
         assert_eq!(explore.name, "explore");
         assert_eq!(explore.permission, SubagentPermission::ReadOnly);
-        assert_eq!(explore.max_iterations, 10);
+        assert_eq!(explore.max_iterations, EXPLORE_MAX_ITERATIONS);
+        assert_eq!(explore.max_tokens, EXPLORE_MAX_TOKENS);
         assert!(explore.allowed_tools.is_some());
         let explore_tools = explore.allowed_tools.as_ref().unwrap();
         assert!(explore_tools.contains(&"read_file".to_string()));
@@ -2401,13 +2527,15 @@ mod tests {
         let plan = configs.iter().find(|c| c.agent_type == SubagentType::Plan).unwrap();
         assert_eq!(plan.name, "plan");
         assert_eq!(plan.permission, SubagentPermission::ReadOnly);
-        assert_eq!(plan.max_iterations, 15);
+        assert_eq!(plan.max_iterations, PLAN_MAX_ITERATIONS);
+        assert_eq!(plan.max_tokens, PLAN_MAX_TOKENS);
 
         // General 配置
         let general = configs.iter().find(|c| c.agent_type == SubagentType::General).unwrap();
         assert_eq!(general.name, "general");
         assert_eq!(general.permission, SubagentPermission::FullAccess);
-        assert_eq!(general.max_iterations, 20);
+        assert_eq!(general.max_iterations, GENERAL_MAX_ITERATIONS);
+        assert_eq!(general.max_tokens, GENERAL_MAX_TOKENS);
         assert!(general.allowed_tools.is_none());
     }
 
