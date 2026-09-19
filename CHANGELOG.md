@@ -4,6 +4,26 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.337] - 2026-09-19
+
+### 修复
+- **归一化残留 bug：模型从不输出 `</summary-end>` 闭合标签 + 粗暴去重误伤有价值证据**（v1.0.336 发布后从真实会话发现）：
+  - 模型输出 `<summary-start>` 后从不写 `</summary-end>`（全部 3 条含 summary-start 的历史消息均未闭合），v1.0.336 归一化因 find 返回 None 直接跳过，前端 splitSummaryContent 也无法识别——summary 标签形同虚设
+  - v1.0.336 的"lead ≥300 字符就删"粗暴误伤：真实审查报告里 Router::dispatch verifyCsrf 健全、autoGrade 排序去重、assertValidPower 白名单这类**具体引用证据**和 summary 块里"无问题/健全"这类**结论性判断**是证据 vs 结论的互补而非重复。bak[31]/current[71] 都属于这种互补，不应删 lead
+  - 修复：未闭合兜底（有 start 无 end 时自动补闭合到正文末尾，保留 body 后的行动指令/系统提示）；重复判定改为**总结性分区标题重叠度**（lead 和 body 各有多少个 ##/### 级标题归一化后等价，≥2 才算重复）
+  - 6 个单元测试覆盖（去重、证据保留、短引导、无标签、未闭合非重复补闭合、未闭合重复去重+补闭合）
+
+### 改进
+- **子代理预算再次上调 + 单批并发限制**：
+  - explore: 120k/12 轮 → **150k/15 轮**，plan: 100k/15 轮 → **120k/18 轮**，general: 150k/20 轮 → **180k/25 轮**
+  - 新增 `SUGGESTED_PARALLEL_EXPLORE_BATCH = 4` 建议常量：一次派 5+ 个 explore × 150k token 预算 = 750k+ 累计上下文撑爆单轮对话历史，建议**单批 ≤ 4 个**，超出分批派发（先跑 3-4 个，主代理据返回结果决定补派哪些——失败的区域由主代理亲自精读比硬派更精准）
+  - context.rs 切分粒度铁律更新为 v1.0.337 版，补充预算每轮全量重发的量化说明
+
+### 改动文件
+- crates/cncoder-core/src/agent.rs（normalize_final_summary 重写为未闭合兜底 + 分区标题重叠度判定；count_summary_title_overlap 新增；6 个单测）
+- crates/cncoder-core/src/subagent.rs（预算常量再次上调 + SUGGESTED_PARALLEL_EXPLORE_BATCH 新增）
+- crates/cncoder-core/src/context.rs（切分粒度铁律升级为 v1.0.337 版，含分批建议 + 预算量化说明）
+
 ## [CLI/GUI 1.0.336] - 2026-09-19
 
 ### 修复

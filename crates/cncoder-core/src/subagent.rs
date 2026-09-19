@@ -36,23 +36,32 @@ use tracing::{debug, error, info, warn};
 /// 最大并发子代理数
 pub const MAX_CONCURRENT_AGENTS: usize = 7;
 
+/// 父代理派发 run_subagents_parallel 时建议的**单批 explore 上限**。
+/// 超过此数应分批派发（先 3 个跑，主代理据返回结果决定是否补派）。
+/// 真实事故教训：一次派 5 个 explore 虽然理论上可行，但每个 explore 在同一份
+/// 对话历史上跑，每轮又全量重发父代理解释 + 自己的工具返回，5×150k 累计非常浪费。
+/// 3-4 个并行足够覆盖多数"互不重叠区域"场景，且预留 1-2 个名额给主代理亲自精读
+/// 失败/遗漏的区域（比硬派给子代理更精准）。
+pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 4;
+
 /// 最大嵌套深度（子代理派生子代理的层数）
 pub const MAX_NESTING_DEPTH: u32 = 3;
 
-// ── 各类子代理资源预算（v1.0.336 调整）──────────────────────────────────────
-// 真实事故（2026-09-18 会话）：5 个 explore 子代理各领了"5-6 个深挖方向"的
-// 宽任务，每轮全量重发含大文件（490 行控制器等）的对话历史，4-6 轮就烧光
-// 50k 累计 token 预算，全部零正文失败，约 25 万 token 白白浪费。
-// 教训：① 预算要给只读探索留够"定位→精读→记录"的空间，真正的用量控制靠
-// 父代理切分粒度（见 context.rs 并行切分约束），而不是把预算卡到必然触顶；
-// ② 各预算口径（builtin_configs / task / run_subagents_parallel）必须统一
-// 引用常量，禁止多处硬编码导致再次漂移。
-pub const EXPLORE_MAX_ITERATIONS: usize = 12;
-pub const EXPLORE_MAX_TOKENS: usize = 120_000;
-pub const PLAN_MAX_ITERATIONS: usize = 15;
-pub const PLAN_MAX_TOKENS: usize = 100_000;
-pub const GENERAL_MAX_ITERATIONS: usize = 20;
-pub const GENERAL_MAX_TOKENS: usize = 150_000;
+// ── 各类子代理资源预算（v1.0.336→v1.0.337 再次上调）───────────────────────
+// v1.0.336 把 explore 从 50k/10 轮调到 120k/12 轮，真实会话里子代理已能撑过
+// 6-8 轮不触发预算触顶。但还有两个剩余瓶颈：
+// ① 探索型任务"定位→精读 2-3 个大文件→边查边记"的完整流程在 120k 下仍紧张
+// （每轮全量重发对话历史 + 工具返回的文件内容），150k 给足余量；
+// ② plan 代理要先探索再写方案，general 代理要边改边验证，都比 explore 更耗。
+// 同时，"预算再多也不如父代理一次少派几个"——run_subagents_parallel 一次派 5 个
+// explore 等于 5×150k=750k 累计上下文，很容易撑爆单轮对话历史。父代理引导里建议
+// "一次 3-4 个 explore，超出分批"，见 context.rs 切分粒度铁律。
+pub const EXPLORE_MAX_ITERATIONS: usize = 15;
+pub const EXPLORE_MAX_TOKENS: usize = 150_000;
+pub const PLAN_MAX_ITERATIONS: usize = 18;
+pub const PLAN_MAX_TOKENS: usize = 120_000;
+pub const GENERAL_MAX_ITERATIONS: usize = 25;
+pub const GENERAL_MAX_TOKENS: usize = 180_000;
 
 /// 子代理触顶时保全"阶段性结论"的最小正文长度（字符）。
 /// 达到预算上限但此前已输出过超过该长度的实质正文时，按"不完整成功"返回

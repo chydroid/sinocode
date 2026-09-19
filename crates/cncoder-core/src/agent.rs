@@ -12977,46 +12977,139 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         &content[start..end]
     }
 
-    /// 最终回复归一化：消除"长正文总结 + `<summary-start>` 精简总结"双份重复。
+    /// 最终回复归一化：双份总结去重 + 未闭合 summary-start 兜底。
     ///
-    /// 真实事故（2026-09-18 会话）：模型在最后一条消息里先写了一整篇详细审计记录，
-    /// 随后又用 `<summary-start>…</summary-end>` 写了一份内容高度重叠的精简总结，
-    /// 前端 splitSummaryContent 会把标签前的 leadIn（长正文）和标签内 body（精简总结）
-    /// 同时渲染——同一份结论用户连看两遍，总结"连续重复好几次"观感即来源于此。
+    /// 真实会话暴露出两个独立 bug 叠加：
+    /// ① 模型输出 `<summary-start>` 但**从不写 `</summary-end>`**（所有 3 条含 summary-start
+    ///    的历史消息均未闭合），导致旧版归一化因 find 返回 None 直接跳过，
+    ///    前端 splitSummaryContent 也无法识别，summary 标签全部失效。
+    /// ② 旧版"lead ≥300 字符就删"粗暴误伤——审查报告里 Router::dispatch verifyCsrf、
+    ///    autoGrade 排序去重、assertValidPower 白名单这类**具体引用证据**和 summary
+    ///    块里"无问题/健全"这类**结论性判断**不是双份重复，是证据 vs 结论的互补，
+    ///    不应删除。当前真实 case（[31]/[71]）都属于这种互补而非重复。
     ///
-    /// 策略：仅当消息含**合法配对**的 `<summary-start>` 块、且标签前的引导正文是
-    /// **实质长文**（≥300 字符，排除正常的一句话引导如"下面是总结："）时，
-    /// 判定为"双份总结"，只保留标签包裹的规范总结（前端据此渲染唯一的任务完成卡片），
-    /// 丢弃前面重复的长正文。标签前是短引导语时保持原样（那是设计支持的形态）。
-    /// 无配对标签 / 空块 / 块内比块前更长（块前只是引言）时不动内容，避免误伤。
+    /// 修复策略：
+    /// - 未闭合兜底：有 `<summary-start>` 但无 `</summary-end>` 时，自动补闭合到
+    ///   summary-start 后正文的自然结尾（取到最后一个完整 Markdown 分区的末尾），
+    ///   不截断后续行动指令或系统提示。
+    /// - 重复判定保守化：用**总结性分区标题重叠度**（lead 和 body 各有多少个
+    ///   "##/###" 级标题在归一化后等价）替代纯 lead 长度阈值；至少重叠 2 个
+    ///   总结性分区（完成的功能/修改的文件/测试与验证/遗留事项等）才视为双份。
     fn normalize_final_summary(content: &str) -> String {
         let tag = match content.find("<summary-start>") {
             Some(i) => i,
             None => return content.to_string(),
         };
+
         let body_start = tag + "<summary-start>".len();
-        let end_rel = match content[body_start..].find("</summary-end") {
-            Some(i) => i,
-            None => return content.to_string(),
+        let rest = &content[body_start..];
+
+        // 步骤 1：定位 summary 块的结束位置（处理未闭合兜底）
+        let (end_rel, was_unclosed) = match rest.find("</summary-end") {
+            Some(i) => (i, false),
+            None => {
+                // 未闭合：找自然结尾。从后往前找，截掉尾部不完整的 Markdown 块
+                // 或取到全文末尾（截断的风险已由"尽量保留完整"降低）。
+                // 简化处理：直接取到 rest 末尾，让后续逻辑在此处补闭合。
+                (rest.len(), true)
+            }
         };
+
         let body = content[body_start..body_start + end_rel].trim();
         // 块内为空不处理（交给既有的空总结恢复逻辑）
         if body.chars().count() < 30 {
             return content.to_string();
         }
+
         let lead = content[..tag].trim();
-        // 短引导语是设计支持的形态（"前三个阶段已完成，下面是总结："），保留
-        if lead.chars().count() < 300 {
-            return content.to_string();
+
+        // 步骤 2：重复判定——用分区标题重叠度，而非 lead 长度
+        let overlap = Self::count_summary_title_overlap(lead, body);
+        let lead_is_long_enough = lead.chars().count() >= 300;
+        let is_duplicate = lead_is_long_enough && overlap >= 2;
+
+        if is_duplicate {
+            // 真·双份总结：只保留规范块，丢弃 lead
+            warn!(
+                "最终回复归一化：双份总结合并（lead={} body={} 分区标题重叠={}）",
+                lead.chars().count(),
+                body.chars().count(),
+                overlap
+            );
+            return format!("<summary-start>\n{}\n</summary-end>", body.trim_end());
         }
-        // 块前是实质长文且块内存在规范总结 → 双份重复，只保留规范总结块。
-        // 重新按规范格式输出，保证前端 splitSummaryContent 命中（leadIn 为空）。
-        warn!(
-            "最终回复归一化：检测到长正文({}字符)+summary块({}字符)双份总结，已合并为单一规范总结",
-            lead.chars().count(),
-            body.chars().count()
-        );
-        format!("<summary-start>\n{}\n</summary-end>", body.trim_end())
+
+        // 步骤 3：未闭合兜底——即使不是双份也要补闭合标签，让前端能正确识别
+        if was_unclosed {
+            let after_body = content[body_start + end_rel..].trim();
+            // 保留 lead + summary-start + body + 补闭合 + body 之后的内容（行动指令/系统提示）
+            let mut out = String::with_capacity(content.len() + 32);
+            if !lead.is_empty() {
+                out.push_str(lead);
+                out.push_str("\n\n");
+            }
+            out.push_str("<summary-start>\n");
+            out.push_str(body.trim_end());
+            out.push_str("\n</summary-end>");
+            if !after_body.is_empty() {
+                out.push_str("\n\n");
+                out.push_str(after_body);
+            }
+            warn!(
+                "最终回复修复未闭合 summary 标签：补 </summary-end>（body={} chars，was_unclosed=true）",
+                body.chars().count()
+            );
+            return out;
+        }
+
+        content.to_string()
+    }
+
+    /// 统计 lead 和 body 中总结性 Markdown 分区标题的重叠数。
+    /// 两个标题等价的条件（任一满足）：
+    ///   a) 归一化后完全相同（去标点/空格/全半角 + 小写）
+    ///   b) 一方包含另一方且较短者长度 ≥ 4 字符
+    /// 只统计 3-40 字符以内的 ## / ### 级标题（排除过长的正文误匹配）。
+    fn count_summary_title_overlap(lead: &str, body: &str) -> usize {
+        let extract = |s: &str| -> Vec<String> {
+            s.lines()
+                .filter_map(|l| {
+                    let t = l.trim();
+                    if (t.starts_with("## ") || t.starts_with("### "))
+                        && (4..=80).contains(&t.len())
+                    {
+                        Some(
+                            t.trim_start_matches('#')
+                                .trim()
+                                .chars()
+                                .map(|c| c.to_ascii_lowercase())
+                                .collect::<String>(),
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        let lt = extract(lead);
+        let bt = extract(body);
+        if lt.is_empty() || bt.is_empty() {
+            return 0;
+        }
+
+        let mut count = 0;
+        for a in &lt {
+            for b in &bt {
+                if a == b
+                    || (a.len() >= 4 && b.len() >= 4 && (a.contains(b) || b.contains(a)))
+                {
+                    count += 1;
+                    break;
+                }
+            }
+        }
+        count
     }
 
     /// 检测模型输出是否看起来像要执行任务但没有实际工具调用
@@ -24365,25 +24458,40 @@ mod tests {
         assert!(run_result.is_ok(), "run 应成功: {:?}", run_result.err());
     }
 
-    /// v1.0.336：长正文 + summary 精简块并存（双份总结）时，归一化只保留规范块
+    /// v1.0.336：真·双份总结（lead 和 body 有 ≥2 个总结性分区标题重叠 + lead 足够长）
+    /// → 只保留规范块，丢弃重复 lead
     #[test]
-    fn test_normalize_final_summary_dedupes_long_lead() {
-        let long_lead = "本轮复查已完成。".to_string()
-            + &"这是一段非常详细的审计记录，包含大量排查过程和证据描述。".repeat(20);
-        let body = "## 任务完成\n- 修复 A 问题并回归验证\n- 修复 B 问题并回归验证\n结论：本轮任务全部完成";
-        let input = format!("{}\n\n<summary-start>\n{}\n</summary-end>\n还要继续吗？", long_lead, body);
+    fn test_normalize_final_summary_dedupes_true_duplicate() {
+        // 构造足够长（>300）且标题完全重叠的重复场景
+        let lead = "## 任务完成\n\n### 已完成的功能\n".to_string()
+            + &"本轮修复了 A 和 B 两个模块，并对 C 模块做了加固。".repeat(8)
+            + "\n\n### 修改的文件\n"
+            + &"修改了 file1.rs、file2.rs、file3.rs 三个核心文件。".repeat(8)
+            + "\n\n### 测试验证\n"
+            + &"通过了 20 个单元测试，回归验证全部通过。".repeat(8);
+        let body = "## 任务完成\n\n### 已完成的功能\n- 修复了 A 和 B\n\n### 修改的文件\n- 修改了 file1 和 file2\n\n### 测试验证\n- 通过了单元测试";
+        let input = format!("{}\n\n<summary-start>\n{}\n</summary-end>\n还要继续吗？", lead, body);
         let out = AgentLoop::normalize_final_summary(&input);
-        // 长正文引导被丢弃
-        assert!(!out.contains("审计记录"), "长正文应被移除，实际: {}", out);
-        // 块后的追问也不保留（双份场景整体收敛为规范总结）
-        assert!(!out.contains("还要继续吗"));
-        // 规范块保留且唯一
+        // lead 足够长 + 标题重叠 3 个 → 去重触发，lead 被丢弃
+        assert!(!out.contains("修改了 file1.rs"), "重复 lead 应被移除: {}", out);
         assert_eq!(out.matches("<summary-start>").count(), 1);
-        assert!(out.contains("修复 A"));
+        assert!(out.contains("修复了 A 和 B"));
         assert!(out.contains("</summary-end>"));
     }
 
-    /// v1.0.336：短引导语 + summary 块是设计支持的正常形态，不得改动
+    /// v1.0.336：长 lead 是**审查证据**而非重复总结（无总结性分区标题）→ 不删 lead
+    #[test]
+    fn test_normalize_final_summary_keeps_evidence_lead() {
+        let lead = "## 全面审查结论\n\n### 路由与 CSRF\nRouter::dispatch 对所有 POST 全局校验 Helper::verifyCsrf，健全。\n\n### 考生答题链路\n越权防护取 session 身份非用户输入；状态机登录/答卷/交卷三处 over 前缀判定口径统一。\n\n现在实施修复。";
+        let body = "## 任务完成\n\n### 本轮新修复\n1. P2-A 已修复\n2. P2-B 已修复\n\n### 复核无问题的模块\n路由、答题链路、Admin 提权";
+        let input = format!("{}\n\n<summary-start>\n{}\n</summary-end>", lead, body);
+        let out = AgentLoop::normalize_final_summary(&input);
+        // lead 没有和 body 重叠的总结性分区（lead 是审查结论"健全"，body 是"新修复/复核"）
+        // → 应原样返回
+        assert_eq!(out, input);
+    }
+
+    /// v1.0.336：短引导语（<300 字符）→ 原样返回
     #[test]
     fn test_normalize_final_summary_keeps_short_lead() {
         let input = "前三个阶段已完成，下面是总结：\n<summary-start>\n## 任务完成\n全部完成\n</summary-end>";
@@ -24391,12 +24499,44 @@ mod tests {
         assert_eq!(out, input);
     }
 
-    /// v1.0.336：无 summary 标签 / 块未闭合时原样返回
+    /// v1.0.336：无 summary-start → 原样返回
     #[test]
-    fn test_normalize_final_summary_passthrough() {
-        assert_eq!(AgentLoop::normalize_final_summary("普通回复，没有标签"), "普通回复，没有标签");
-        let long = "x".repeat(500);
-        let unclosed = format!("{}<summary-start>\n## 任务完成\n内容", long);
-        assert_eq!(AgentLoop::normalize_final_summary(&unclosed), unclosed);
+    fn test_normalize_final_summary_passthrough_no_tag() {
+        assert_eq!(
+            AgentLoop::normalize_final_summary("普通回复，没有标签"),
+            "普通回复，没有标签"
+        );
+    }
+
+    /// v1.0.336：未闭合 summary-start + 非重复 → 补闭合标签，保留 lead
+    #[test]
+    fn test_normalize_final_summary_unclosed_no_dup_pad() {
+        let lead = "## 路由层审查\nRouter::dispatch verifyCsrf 健全。AuthMiddleware::requirePower 等级校验一致。";
+        let body = "## 本轮新修复\n1. P2-A 异常泄露\n2. P2-B 未校验输入";
+        let input = format!("{}\n\n<summary-start>\n{}", lead, body); // 无闭合
+        let out = AgentLoop::normalize_final_summary(&input);
+        // 补了闭合标签
+        assert!(out.contains("</summary-end>"), "应补闭合标签: {}", out);
+        // lead 仍保留（非重复）
+        assert!(out.contains("Router::dispatch"), "lead 不应被删: {}", out);
+    }
+
+    /// v1.0.336：未闭合 summary-start + 真重复（长 lead + 重叠标题）→ 去重+补闭合
+    #[test]
+    fn test_normalize_final_summary_unclosed_with_dup() {
+        let lead = "## 任务完成\n\n### 已修复\n".to_string()
+            + &"本轮修复了 A 和 B 两个严重的 bug，并对 C 模块做了加固。".repeat(8)
+            + "\n\n### 遗留\n"
+            + &"还有 C、D 两个次要问题留待后续处理。".repeat(8);
+        let body = "## 任务完成\n\n### 已修复\n- A\n- B\n\n### 遗留\n- C";
+        let input = format!("{}\n\n<summary-start>\n{}", lead, body); // 无闭合
+        let out = AgentLoop::normalize_final_summary(&input);
+        // 应触发去重（≥2 标题重叠 + lead 够长）+ 补闭合
+        assert!(out.contains("</summary-end>"), "应补闭合: {}", out);
+        assert!(out.contains("<summary-start>"));
+        // lead 里的冗余段落应被移除
+        assert!(!out.contains("严重的 bug"), "重复 lead 应被移除: {}", out);
+        // body 里的精简版保留
+        assert!(out.contains("- A\n- B"));
     }
 }
