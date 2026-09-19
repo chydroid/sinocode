@@ -2022,7 +2022,19 @@ impl ModelProvider for AnthropicProvider {
         let system_blocks: Vec<serde_json::Value> = {
             let system_parts: Vec<String> = messages.iter()
                 .filter(|m| m["role"].as_str() == Some("system"))
-                .map(|m| m["content"].as_str().unwrap_or("").to_string())
+                .map(|m| {
+                    // 兼容 Text（字符串）和 Blocks（数组含 text 块）两种 content 形态
+                    if let Some(s) = m["content"].as_str() {
+                        s.to_string()
+                    } else if let Some(arr) = m["content"].as_array() {
+                        arr.iter()
+                            .filter_map(|blk| blk.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("")
+                    } else {
+                        String::new()
+                    }
+                })
                 .collect();
             system_parts
                 .into_iter()
