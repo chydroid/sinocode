@@ -56,11 +56,11 @@ pub const MAX_NESTING_DEPTH: u32 = 3;
 // 同时，"预算再多也不如父代理一次少派几个"——run_subagents_parallel 一次派 5 个
 // explore 等于 5×150k=750k 累计上下文，很容易撑爆单轮对话历史。父代理引导里建议
 // "一次 3-4 个 explore，超出分批"，见 context.rs 切分粒度铁律。
-pub const EXPLORE_MAX_ITERATIONS: usize = 15;
+pub const EXPLORE_MAX_ITERATIONS: usize = 50;
 pub const EXPLORE_MAX_TOKENS: usize = 150_000;
-pub const PLAN_MAX_ITERATIONS: usize = 18;
+pub const PLAN_MAX_ITERATIONS: usize = 50;
 pub const PLAN_MAX_TOKENS: usize = 120_000;
-pub const GENERAL_MAX_ITERATIONS: usize = 25;
+pub const GENERAL_MAX_ITERATIONS: usize = 50;
 pub const GENERAL_MAX_TOKENS: usize = 180_000;
 
 /// 子代理触顶时保全"阶段性结论"的最小正文长度（字符）。

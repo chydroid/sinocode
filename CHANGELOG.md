@@ -4,6 +4,11 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.338] - 2026-09-19
+
+### 改进
+- 子代理**最大轮次统一放开到 50**（EXPLORE 15→50 / PLAN 18→50 / GENERAL 25→50），真正的紧约束是 token 预算（每轮 3-5k token，50 轮 ≈ 150-250k 必然先触顶 token 预算，iteration 上限在当前预算下基本不会先触发，作为安全兜底保留）。token 预算不变：explore 150k、plan 120k、general 180k
+
 ## [CLI/GUI 1.0.337] - 2026-09-19
 
 ### 修复
