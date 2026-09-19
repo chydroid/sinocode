@@ -34,7 +34,7 @@ use tracing::{debug, error, info, warn};
 // =============================================================================
 
 /// 最大并发子代理数
-pub const MAX_CONCURRENT_AGENTS: usize = 7;
+pub const MAX_CONCURRENT_AGENTS: usize = 4;
 
 /// 父代理派发 run_subagents_parallel 时建议的**单批 explore 上限**。
 /// 超过此数应分批派发（先 3 个跑，主代理据返回结果决定是否补派）。
@@ -47,21 +47,18 @@ pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 3;
 /// 最大嵌套深度（子代理派生子代理的层数）
 pub const MAX_NESTING_DEPTH: u32 = 3;
 
-// ── 各类子代理资源预算（v1.0.336→v1.0.337 再次上调）───────────────────────
-// v1.0.336 把 explore 从 50k/10 轮调到 120k/12 轮，真实会话里子代理已能撑过
-// 6-8 轮不触发预算触顶。但还有两个剩余瓶颈：
-// ① 探索型任务"定位→精读 2-3 个大文件→边查边记"的完整流程在 120k 下仍紧张
-// （每轮全量重发对话历史 + 工具返回的文件内容），150k 给足余量；
-// ② plan 代理要先探索再写方案，general 代理要边改边验证，都比 explore 更耗。
-// 同时，"预算再多也不如父代理一次少派几个"——run_subagents_parallel 一次派 5 个
-// explore 等于 5×150k=750k 累计上下文，很容易撑爆单轮对话历史。父代理引导里建议
-// "一次 3-4 个 explore，超出分批"，见 context.rs 切分粒度铁律。
+// ── 各类子代理资源预算（v1.0.341 收紧并发 + 微调预算）─────────────────────
+// v1.0.341 调整：
+// ① 并发上限从 7 降至 4（一般只派 3 个），避免免费模型并发 401 失败；
+// ② 每个子代理 token 预算 180k，迭代上限 50 轮；
+// ③ 任务切分原则：给每个子代理的任务量不要太大，超出时应拆分为更小的
+//    互不重叠子任务分批派发，避免单个子代理撑满预算导致 401/超时失败。
 pub const EXPLORE_MAX_ITERATIONS: usize = 50;
-pub const EXPLORE_MAX_TOKENS: usize = 192_000;
+pub const EXPLORE_MAX_TOKENS: usize = 180_000;
 pub const PLAN_MAX_ITERATIONS: usize = 50;
-pub const PLAN_MAX_TOKENS: usize = 192_000;
+pub const PLAN_MAX_TOKENS: usize = 180_000;
 pub const GENERAL_MAX_ITERATIONS: usize = 50;
-pub const GENERAL_MAX_TOKENS: usize = 192_000;
+pub const GENERAL_MAX_TOKENS: usize = 180_000;
 
 /// 子代理触顶时保全"阶段性结论"的最小正文长度（字符）。
 /// 达到预算上限但此前已输出过超过该长度的实质正文时，按"不完整成功"返回
