@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.339] - 2026-09-19
+
+### 改进
+- 三类子代理 token 预算统一到 **192k**（explore 150k→192k / plan 120k→192k / general 180k→192k），最大轮次仍为 50
+- 建议单批并行从 **≤4 改为 ≤3 个**（`SUGGESTED_PARALLEL_EXPLORE_BATCH = 3`）。预算提了，单批数量相应收紧避免 4+×192k 撑爆上下文；父代理引导同步更新为 3 个
+
 ## [CLI/GUI 1.0.338] - 2026-09-19
 
 ### 改进

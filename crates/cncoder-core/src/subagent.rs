@@ -42,7 +42,7 @@ pub const MAX_CONCURRENT_AGENTS: usize = 7;
 /// 对话历史上跑，每轮又全量重发父代理解释 + 自己的工具返回，5×150k 累计非常浪费。
 /// 3-4 个并行足够覆盖多数"互不重叠区域"场景，且预留 1-2 个名额给主代理亲自精读
 /// 失败/遗漏的区域（比硬派给子代理更精准）。
-pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 4;
+pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 3;
 
 /// 最大嵌套深度（子代理派生子代理的层数）
 pub const MAX_NESTING_DEPTH: u32 = 3;
@@ -57,11 +57,11 @@ pub const MAX_NESTING_DEPTH: u32 = 3;
 // explore 等于 5×150k=750k 累计上下文，很容易撑爆单轮对话历史。父代理引导里建议
 // "一次 3-4 个 explore，超出分批"，见 context.rs 切分粒度铁律。
 pub const EXPLORE_MAX_ITERATIONS: usize = 50;
-pub const EXPLORE_MAX_TOKENS: usize = 150_000;
+pub const EXPLORE_MAX_TOKENS: usize = 192_000;
 pub const PLAN_MAX_ITERATIONS: usize = 50;
-pub const PLAN_MAX_TOKENS: usize = 120_000;
+pub const PLAN_MAX_TOKENS: usize = 192_000;
 pub const GENERAL_MAX_ITERATIONS: usize = 50;
-pub const GENERAL_MAX_TOKENS: usize = 180_000;
+pub const GENERAL_MAX_TOKENS: usize = 192_000;
 
 /// 子代理触顶时保全"阶段性结论"的最小正文长度（字符）。
 /// 达到预算上限但此前已输出过超过该长度的实质正文时，按"不完整成功"返回
