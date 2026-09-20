@@ -4,6 +4,29 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.342] - 2026-09-20
+
+### 修复
+- **聊天定位圆点与滚动位置不匹配**：
+  - 根因：`rangeChanged` 用视口最顶部条目（`startIndex`）+ 固定余量推导"最近 user 消息"——视口可显示十几条时顶部条目早已滚出视野中部，推导结果系统性偏上一轮；且无回滞，边界附近来回滚一格圆点就在相邻轮次间横跳
+  - 修复：改用**视口中心**（`(startIndex+endIndex)/2`）为基准，回滞半径 = 可视条目数的 40%（下限 3 条）；user 消息落入中心带内才切换圆点，否则保持上次值
+  - 点击圆点 / `#msg` 跳转设为**显式定位态**（`explicitDotRef`），滚动推导不覆盖；用户滚离目标位置（目标不在中心带内）后自动恢复滚动跟随
+  - 会话切换时重置显式定位态
+- **任务完成折叠误伤总结**（上一版本过程折叠功能的回归）：
+  - 根因：`collapseCompletedProcesses` 以 `task_summary` 卡片位置为切分点，而 `task_summary` 在数据流中总被移到轮次末尾，导致 `isTurnFinal` 总结消息也被卷进折叠区
+  - 修复：切分点改为**最后一条过程项之后**；`isTurnFinal`、带 `<summary-start>`/`<interrupt-start>` 标志的 assistant（含中断总结）与 `task_summary` 卡片全部保持独立完整显示
+  - 3 行渐隐预览改取折叠区内第一个 assistant 正文（折叠区以工具卡片开头时不再显示空预览）
+  - 新增 6 个 `collapseCompletedProcesses` 单测（常规折叠 / 工具卡片开头 / 中断总结独立 / 运行中不折叠最新轮次 / 运行中折叠历史轮次 / 无总结不折叠）
+
+## [CLI/GUI 1.0.341] - 2026-09-20
+
+### 改进
+- 已完成任务过程折叠（3 行渐隐 + 可展开）：已完成轮次的中间过程折叠为 `process_collapse` 显示项，总结保持完整显示；agent 运行中不折叠最新轮次
+
+### 修复
+- 聊天定位圆点稳定性 + 滚动跳变修复
+- 子代理并发限制收紧 + 预算调整
+
 ## [CLI/GUI 1.0.340] - 2026-09-20
 
 ### 修复
