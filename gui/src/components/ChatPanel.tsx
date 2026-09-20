@@ -2663,10 +2663,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     return groups;
   }, [providerModelsMap, availableModels]);
 
-  // 用户消息轮次变化（新增/加载会话）时，默认高亮最新一轮（最后一个用户消息）的圆点。
+  // 仅在切换会话时重置圆点到最新一轮；流式追加消息不触发，避免圆点乱跳。
+  const prevSessionIdRef = useRef<string>("");
   useEffect(() => {
-    setActiveDot(Math.max(userMessagePositions.length - 1, -1));
-  }, [userMessagePositions]);
+    const sid = activeSession.id;
+    if (prevSessionIdRef.current !== sid) {
+      prevSessionIdRef.current = sid;
+      setActiveDot(Math.max(userMessagePositions.length - 1, -1));
+    }
+    // 仅依赖 session id，不依赖 userMessagePositions（后者流式更新频繁）
+  }, [activeSession.id]);
 
   // 挂载时加载可用模型列表与默认模型
   useEffect(() => {
@@ -4631,18 +4637,26 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             ref={virtuosoRef}
             className="h-full"
             followOutput={(isAtBottom) => isAtBottom ? "smooth" : false}
+            // 给 Virtuoso 一个最小条目高度估算，减少可变高度消息导致的滚动位置跳变
+
             // 滚动抖动：预渲染视口上/下方缓冲区的条目，让条目在被滚入视口
             // 之前就已挂载并完成高度测量，避免虚拟化"滚到边缘才临时挂载 → 测量 → 布局
             // 跳动"导致的空白/闪烁/抖动。
-            increaseViewportBy={{ top: 600, bottom: 600 }}
+            increaseViewportBy={{ top: 800, bottom: 800 }}
             rangeChanged={({ startIndex }) => {
-              // 随滚动实时更新高亮圆点：高亮当前视口顶部最近的一轮用户消息（其 index 最接近且不超过 startIndex）。
-              // 滚到底部时该值即最新一轮，与"无点击默认高亮最新一轮"一致。
+              // 随滚动更新高亮圆点：使用滞回策略——只有当用户明确滚过某条用户消息
+              // （startIndex 超过该消息的 index 一定余量）时才切换 activeDot，
+              // 避免可变高度消息在边界附近频繁跳动。
+              const HYSTERESIS = 3; // 至少需要越过 user message 位置 3 条才切换
               let nearest = 0;
               userMessagePositions.forEach((p, idx) => {
-                if (p.index <= startIndex) nearest = idx;
+                if (p.index + HYSTERESIS <= startIndex) nearest = idx;
               });
-              setActiveDot(userMessagePositions.length > 0 ? nearest : -1);
+              // 只在 activeDot 确实变化时 setState，避免无效重渲染
+              setActiveDot(prev => {
+                const current = userMessagePositions.length > 0 ? nearest : -1;
+                return current === prev ? prev : current;
+              });
               // v1.0.199：startIndex 减小 = 正在向上滚动渲染更早的历史消息
               const prev = prevStartIndexRef.current;
               prevStartIndexRef.current = startIndex;
@@ -5255,3 +5269,5 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     </div>
   );
 }
+
+
