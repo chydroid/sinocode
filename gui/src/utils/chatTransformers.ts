@@ -5,7 +5,7 @@
 
 import type { AgentStreamEvent } from "../hooks/useAgent";
 import type { SessionMessage } from "../types";
-import { parseCompactionSummary } from "./summary";
+import { isTaskSummaryContent, isInterruptSummaryContent, parseCompactionSummary } from "./summary";
 
 /// v1.0.280：将耗时毫秒格式化为 `，耗时：MM分SS秒`（秒零填充两位，便于读秒）。
 /// 无耗时或为 0 时返回空串，不追加任何后缀。
@@ -1529,9 +1529,10 @@ export function fallbackToolErrorText(_toolName?: string, _targetPath?: string):
  *
  * 规则：
  * - 识别"已完成轮次"：从 user 消息开始，到 task_summary 或 isTurnFinal assistant 结束
- * - 该轮次中间的所有条目（assistant/tool_call/system/iteration_progress 等）
+ * - 该轮次中间的过程条目（普通 assistant / tool_call / system / iteration_progress 等）
  *   合并为一个 process_collapse 项（3 行渐隐，可展开）
- * - 最终的总结（isTurnFinal assistant + task_summary）保持独立不折叠
+ * - 总结条目（isTurnFinal 或带 <summary-start>/<interrupt-start> 标志的 assistant、
+ *   task_summary）保持独立，不折叠
  * - 仅对 agent 不在运行状态时生效（运行中仍完整显示过程）
  *
  * @param items 原始 renderItems
@@ -1562,42 +1563,43 @@ export function collapseCompletedProcesses(
       roundEnd++;
     }
 
-    // 本轮次是否已完成：存在 task_summary 或 isTurnFinal assistant
     const roundItems = items.slice(roundStart, roundEnd);
-    const hasTaskSummary = roundItems.some((it) => it.type === "task_summary");
-    const hasFinalAssistant = roundItems.some(
-      (it) => it.type === "assistant" && (it as any).isTurnFinal === true,
-    );
-    const isCompleted = hasTaskSummary || hasFinalAssistant;
+
+    // 判断是否为「总结条目」：isTurnFinal 标志、带 <summary-start>/<interrupt-start>
+    // 的 assistant、以及 task_summary 卡片。总结必须保持完整独立显示，绝不折叠。
+    const isSummaryItem = (it: ChatDisplayItem): boolean =>
+      it.type === "task_summary" ||
+      (it.type === "assistant" &&
+        (it.isTurnFinal === true ||
+          isTaskSummaryContent(it.content) ||
+          isInterruptSummaryContent(it.content)));
+
+    const lastSummaryIdx = roundItems
+      .map((it, idx) => (isSummaryItem(it) ? idx : -1))
+      .filter((idx) => idx >= 0)
+      .pop();
+
+    // 已完成轮次（存在总结条目）
+    const isCompleted = lastSummaryIdx !== undefined;
 
     // 判断是否折叠：已完成且（非最新轮次 OR agent 不在运行）
     const isLatestRound = roundEnd >= items.length;
-    const shouldCollapse =
-      isCompleted && (!isLatestRound || !isRunning) && roundItems.length > 2;
+    const shouldCollapse = isCompleted && (!isLatestRound || !isRunning);
 
-    if (!shouldCollapse) {
+    if (!shouldCollapse || lastSummaryIdx === undefined) {
       // 不折叠：原样输出
       result.push(...roundItems);
     } else {
-      // 折叠：找到最后一条"总结"位置（isTurnFinal assistant 或 task_summary），
-      // 它之前的非 user 条目折叠为 process_collapse
-      // 总结条目（task_summary + 紧邻的 isTurnFinal assistant）保持独立
-
-      // 从后往前找 task_summary 位置
-      let summaryIdx = -1;
-      for (let j = roundItems.length - 1; j >= 0; j--) {
-        if (roundItems[j].type === "task_summary") {
-          summaryIdx = j;
-          break;
-        }
-      }
-
-      // 折叠区：roundItems[1] 到 summaryIdx-1（跳过第一条 user，保留总结区）
-      const processEnd = summaryIdx >= 0 ? summaryIdx : roundItems.length;
+      // 折叠：user 与全部总结条目保持独立，仅中间过程折叠为 process_collapse。
+      // 折叠区切分点 = 最后一条「过程项」的下一位（总结可能在 task_summary 之前，
+      // task_summary 又可能在末尾，不能简单以 task_summary 位置切分）。
+      const lastProcessIdx = roundItems
+        .map((it, idx) => (isSummaryItem(it) ? -1 : idx))
+        .filter((idx) => idx >= 0)
+        .pop()!;
+      const processEnd = lastProcessIdx + 1;
       const processItems = roundItems.slice(1, processEnd);
-      const summaryItems = roundItems.slice(
-        summaryIdx >= 0 ? summaryIdx : processEnd,
-      );
+      const summaryItems = roundItems.slice(processEnd);
 
       result.push(roundItems[0]); // user 消息
       if (processItems.length > 0) {

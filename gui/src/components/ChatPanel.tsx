@@ -1826,7 +1826,17 @@ const MessageItem = memo(
             ) : (
               <div className="relative h-12 overflow-hidden mt-1 ml-4 border-l-2 border-border/40 pl-2">
                 <div className="text-xs text-text-tertiary space-y-1">
-                  <p>{item.children[0]?.type === "assistant" ? (item.children[0] as any).content?.slice(0, 80) + "…" : "…"}</p>
+                  {(() => {
+                    // 预览取第一个 assistant 正文；折叠区常以工具卡片开头，需跳过
+                    const firstAsst = item.children.find(
+                      (c): c is Extract<typeof c, { type: "assistant" }> => c.type === "assistant",
+                    );
+                    return firstAsst ? (
+                      <p>{firstAsst.content?.slice(0, 80) + "…"}</p>
+                    ) : (
+                      <p>…</p>
+                    );
+                  })()}
                   {item.children.length > 1 && <p className="text-text-tertiary/50">…{item.stepCount} 步执行记录…</p>}
                 </div>
                 <div className="absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-surface to-transparent" />
@@ -2180,6 +2190,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 右侧圆点导航当前高亮项：点击某圆点后高亮该项；随滚动实时更新；
   // 无点击或新增消息时默认高亮代表最新一轮（最后一个用户消息）的圆点。
   const [activeDot, setActiveDot] = useState(-1);
+  // activeDot 是否由「显式交互」（点击圆点 / 消息引用跳转）设置。
+  // 显式设置期间，滚动推导不得覆盖用户选择；用户一旦滚离目标位置（rangeChanged
+  // 推导出的圆点不再等于显式值）即视为放弃显式定位，恢复跟随滚动。
+  const explicitDotRef = useRef(false);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0] || {
     id: "empty",
@@ -2662,6 +2676,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     if (index === undefined) return false;
     pendingAnchorRef.current = null;
     setFocusedMsgAnchor(anchorId);
+    // 跳转目标若是某轮 user 消息，显式定位到对应圆点（滚离后自动恢复滚动跟随）
+    const posIdx = userMessagePositions.findIndex((p) => p.index === index);
+    if (posIdx >= 0) {
+      explicitDotRef.current = true;
+      setActiveDot(posIdx);
+    }
     // Virtuoso 虚拟化渲染可能需多帧完成，多次尝试滚动
     [30, 120, 300].forEach((d) => {
       setTimeout(() => { virtuosoRef.current?.scrollToIndex({ index, align: "center" }); }, d);
@@ -2669,7 +2689,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     // 高亮 2.2s 后淡出
     window.setTimeout(() => setFocusedMsgAnchor((cur) => (cur === anchorId ? null : cur)), 2200);
     return true;
-  }, [anchorIndexMap]);
+  }, [anchorIndexMap, userMessagePositions]);
 
   useEffect(() => {
     const parseAndJump = () => {
@@ -2719,6 +2739,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     const sid = activeSession.id;
     if (prevSessionIdRef.current !== sid) {
       prevSessionIdRef.current = sid;
+      explicitDotRef.current = false;
       setActiveDot(Math.max(userMessagePositions.length - 1, -1));
     }
     // 仅依赖 session id，不依赖 userMessagePositions（后者流式更新频繁）
@@ -4693,20 +4714,53 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             // 之前就已挂载并完成高度测量，避免虚拟化"滚到边缘才临时挂载 → 测量 → 布局
             // 跳动"导致的空白/闪烁/抖动。
             increaseViewportBy={{ top: 800, bottom: 800 }}
-            rangeChanged={({ startIndex }) => {
-              // 随滚动更新高亮圆点：使用滞回策略——只有当用户明确滚过某条用户消息
-              // （startIndex 超过该消息的 index 一定余量）时才切换 activeDot，
-              // 避免可变高度消息在边界附近频繁跳动。
-              const HYSTERESIS = 3; // 至少需要越过 user message 位置 3 条才切换
-              let nearest = 0;
+            rangeChanged={({ startIndex, endIndex }) => {
+              // 随滚动更新高亮圆点。
+              //
+              // 根因说明（此前"滚轮滚动时圆点与内容不匹配"）：
+              // 1. 旧逻辑用 rangeChanged 的 startIndex（= 视口最上边缘可见条目）+ 固定 3 条余量
+              //    推导圆点——视口可显示十几条时，最顶部条目早已被滚出视野中部，推导出的
+              //    "最近 user 消息"必然偏上一轮，圆点与用户实际所在位置错开若干条消息。
+              // 2. 无回滞（hysteresis）：user 消息处于视口边界附近来回滚一格，推导值在
+              //    相邻两个圆点间反复横跳，快速滚轮时尤为明显。
+              //
+              // 修复：以「user 消息是否位于视口水平中心 ± 回滞半径内」为判定基准——
+              // 中心带内必有且仅有一个 user 消息时立即切换到该轮；无中心带命中时保留
+              // 上一次状态（显式定位或上次命中值），不随边界抖动。
+              if (userMessagePositions.length === 0) {
+                setActiveDot(-1);
+                return;
+              }
+              const rangeMid = (startIndex + endIndex) / 2;
+              // 回滞半径：视口可视条目的 40%（约半个视口），快速滚动期间保证圆点
+              // 只向"已滚过"方向推进、不往回跳，且边界小幅来回不改变圆点。
+              const rangeSpan = Math.max(endIndex - startIndex, 1);
+              const HYSTERESIS = Math.max(3, Math.round(rangeSpan * 0.4));
+
+              // ① 显式定位（点击圆点 / #msg 跳转）：仅当用户滚离目标（无 user 消息落在
+              // 目标 ± HYSTERESIS 内）时才交还给滚动推导，目标仍可见时不被滚动覆盖。
+              if (explicitDotRef.current) {
+                const target = activeDot;
+                if (target >= 0 && target < userMessagePositions.length) {
+                  const within = userMessagePositions[target].index;
+                  if (Math.abs(within - rangeMid) <= HYSTERESIS) {
+                    // 目标仍在视口中心附近：维持显式值，不更新
+                    return;
+                  }
+                }
+                explicitDotRef.current = false;
+              }
+
+              // ② 中心带命中：某条 user 消息落在 [rangeMid ± HYSTERESIS] 内 → 定位到它。
+              // user 消息间距通常 ≥ HYSTERESIS，带内至多一条；万一有两条（超长折叠轮次
+              // 被压缩成少数渲染项）取靠下的一条（当前正在阅读的位置）。
+              let hit = -1;
               userMessagePositions.forEach((p, idx) => {
-                if (p.index + HYSTERESIS <= startIndex) nearest = idx;
+                if (Math.abs(p.index - rangeMid) <= HYSTERESIS) hit = idx;
               });
-              // 只在 activeDot 确实变化时 setState，避免无效重渲染
-              setActiveDot(prev => {
-                const current = userMessagePositions.length > 0 ? nearest : -1;
-                return current === prev ? prev : current;
-              });
+              if (hit >= 0 && hit !== activeDot) setActiveDot(hit);
+              // ③ 无命中（中心处于一条 user 消息的"过程区"内）：保持上一次圆点不变。
+
               // v1.0.199：startIndex 减小 = 正在向上滚动渲染更早的历史消息
               const prev = prevStartIndexRef.current;
               prevStartIndexRef.current = startIndex;
@@ -4850,6 +4904,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 key={i}
                 type="button"
                 onClick={() => {
+                  // 点击圆点 = 显式定位：抑制后续滚动推导覆盖，直到用户滚离目标位置
+                  explicitDotRef.current = true;
                   setActiveDot(i);
                   virtuosoRef.current?.scrollToIndex({ index: pos.index, align: "center" });
                 }}
