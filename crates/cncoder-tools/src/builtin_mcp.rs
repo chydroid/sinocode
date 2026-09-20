@@ -670,6 +670,16 @@ async fn execute_github_tool(
                 tool: "search_code".to_string(), message: "缺少 'query' 参数".to_string(),
             })?;
             let per_page = args["per_page"].as_u64().unwrap_or(10).min(100);
+            // v1.0.343：GitHub /search/code 端点即使搜公开仓库也强制要求认证
+            // （匿名请求一律 401 "Requires authentication"，实测 2026-09-20 会话）。
+            // 调用前预检 token，未配置时直接返回可操作的修复指引，避免模型把 401
+            // 误判为查询语法错误后反复重试。
+            if get_github_token().is_none() {
+                return Err(ToolError::ExecutionFailed {
+                    tool: "mcp__builtin_github__search_code".to_string(),
+                    message: "GitHub 代码搜索 /search/code 端点必须认证（匿名请求返回 401），未检测到 GITHUB_TOKEN/GH_TOKEN 环境变量。请先配置令牌（GitHub → Settings → Developer settings → Personal access tokens），将 `GITHUB_TOKEN=你的token` 写入项目根目录 `.env` 或用户全局 `~/.cncoder/.env` 后重启 CnCoder；调研同类项目时建议改用 web_search 等无需认证的方式。".to_string(),
+                });
+            }
             let encoded = urlencoding::encode(query);
             let path = format!("/search/code?q={}&per_page={}", encoded, per_page);
             let body = execute_github_api_get(&path).await?;

@@ -1953,4 +1953,95 @@ describe("collapseCompletedProcesses", () => {
     ];
     expect(collapseCompletedProcesses(items, false)).toEqual(items);
   });
+
+  // ── v1.0.343 回归：任务总结（最后一条 assistant）绝不能被折进"执行过程" ──
+
+  it("选择性完成（无 isTurnFinal/无 summary 标志）时最后一条 assistant 仍保持独立不折叠", () => {
+    // 模型总结命中了"部分完成"门控：不打 isTurnFinal、不注入 <summary-start>、
+    // 但本轮 task_summary 卡片已存在（用户实际看到的最后一条总结不能被折叠）
+    const items: ChatDisplayItem[] = [
+      { type: "user", content: "修 P1-1 到 P1-9" },
+      { type: "tool_call", call_id: "c1", tool_name: "edit_file", status: "success" },
+      {
+        type: "assistant",
+        content: "已完成 P1-1、P1-2。",
+      },
+      { type: "task_summary" },
+    ];
+    const out = collapseCompletedProcesses(items, false);
+    expect(out).toHaveLength(4);
+    expect(out[1].type).toBe("process_collapse");
+    if (out[1].type === "process_collapse") {
+      // 折叠区只含工具调用，不含总结
+      expect(out[1].children).toHaveLength(1);
+      expect(out[1].children[0].type).toBe("tool_call");
+    }
+    // 最后一条 assistant（收尾总结）保持独立
+    expect(out[2].type).toBe("assistant");
+    if (out[2].type === "assistant") {
+      expect(out[2].content).toBe("已完成 P1-1、P1-2。");
+      expect(out[2].isTurnFinal).toBeUndefined();
+    }
+    expect(out[3]).toEqual({ type: "task_summary" });
+  });
+
+  it("isTerminalCompletionContent 误判（总结含'接下来'）时最后一条 assistant 仍保持独立", () => {
+    // 收尾总结文本恰好命中"延续意图"误判，isTurnFinal 未被打上，但 task_summary 卡片存在
+    const items: ChatDisplayItem[] = [
+      { type: "user", content: "修 bug" },
+      { type: "tool_call", call_id: "c1", tool_name: "edit_file", status: "success" },
+      {
+        type: "assistant",
+        content: "修复完成。接下来可以运行测试验证。",
+      },
+      { type: "task_summary" },
+    ];
+    const out = collapseCompletedProcesses(items, false);
+    expect(out).toHaveLength(4);
+    expect(out[1].type).toBe("process_collapse");
+    if (out[1].type === "process_collapse") {
+      expect(out[1].children).toHaveLength(1);
+      expect(out[1].children[0].type).toBe("tool_call");
+    }
+    expect(out[2].type).toBe("assistant");
+    expect(out[3]).toEqual({ type: "task_summary" });
+  });
+
+  it("无完成标志的普通轮次行为不变（不折叠、不判总结）", () => {
+    const items: ChatDisplayItem[] = [
+      { type: "user", content: "你是谁" },
+      { type: "assistant", content: "我是 CnCoder。" },
+      { type: "user", content: "帮我修 bug" },
+      { type: "tool_call", call_id: "c1", tool_name: "edit_file", status: "success" },
+      { type: "assistant", content: "好的，我先看看代码。" },
+    ];
+    expect(collapseCompletedProcesses(items, false)).toEqual(items);
+  });
+});
+
+describe("getItemId", () => {
+  it("process_collapse 的 key 由内容派生，不随位置漂移", () => {
+    const items: ChatDisplayItem[] = [
+      { type: "user", content: "修 bug" },
+      {
+        type: "process_collapse",
+        children: [{ type: "tool_call", call_id: "c1", tool_name: "edit_file", status: "success" }],
+        stepCount: 1,
+      },
+      { type: "task_summary" },
+    ];
+    const pc = items[1] as Extract<ChatDisplayItem, { type: "process_collapse" }>;
+    const keyAt1 = getItemId(pc, 1);
+    // 位置变化（插入/移除其它项）时 key 不变
+    const keyAt3 = getItemId(pc, 3);
+    expect(keyAt1).toBe(keyAt3);
+    expect(keyAt1).toMatch(/^pc-.*x1$/);
+    // 不同子项序列 → 不同 key
+    const other: ChatDisplayItem = {
+      type: "process_collapse",
+      children: [{ type: "tool_call", call_id: "c2", tool_name: "read_file", status: "success" }],
+      stepCount: 1,
+    };
+    expect(getItemId(other, 1)).not.toBe(keyAt1);
+  });
 });

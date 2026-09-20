@@ -328,6 +328,11 @@ interface MessageItemProps {
   /// v1.0.324：task_summary 锚点处内联渲染的文件变更卡片（由主组件按轮次构造，
   /// 最新一轮可交互，历史轮次为只读留痕）
   summarySlot?: React.ReactNode;
+  /// v1.0.343：process_collapse 容器是否展开（由主组件维护，避免在 switch case 内
+  /// 调用 useState 造成 hooks 违规与虚拟化重挂状态丢失）
+  processExpanded?: boolean;
+  /// v1.0.343：process_collapse 容器展开/折叠回调
+  onToggleProcessExpand?: (id: string) => void;
 }
 
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
@@ -1421,7 +1426,7 @@ const AskUserCard = memo(function AskUserCard({
 });
 
 const MessageItem = memo(
-  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false, summarySlot }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false, summarySlot, processExpanded = false, onToggleProcessExpand }: MessageItemProps) => {
     const { t } = useI18n();
     // 复制指向本条消息的 `#msg-<id>` 链接（供跨消息引用与定位跳转）
     const handleCopyLink = () => {
@@ -1789,28 +1794,33 @@ const MessageItem = memo(
         return <CompactionSummaryCard item={item} />;
       }
       case "process_collapse": {
-        const [expanded, setExpanded] = useState(false);
+        // v1.0.343：展开状态提升到 ChatPanel 层（processExpanded / onToggleProcessExpand），
+        // 不再在本 switch case 内调用 useState（旧写法违反 hooks 规则：按 case 分支
+        // 差异调用、虚拟化卸载重挂后状态丢失，是圆点错位/重复渲染的根因之一）。
+        // 子项用父项位置 index-1 作 key 基准：展开时子项与父项在虚拟化列表中互为
+        // 相邻虚拟项，key 跨展开/折叠状态保持稳定。
+        const processKey = getItemId(item, index);
         return (
           <div className="px-3 py-1">
             <button
               type="button"
-              onClick={() => setExpanded(!expanded)}
+              onClick={() => onToggleProcessExpand?.(processKey)}
               className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-xs text-text-tertiary hover:text-text-secondary transition-colors group"
             >
-              <span className={`transition-transform ${expanded ? "rotate-90" : ""}`}>
+              <span className={`transition-transform ${processExpanded ? "rotate-90" : ""}`}>
                 <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5l7 7-7 7"/>
                 </svg>
               </span>
               <span>执行过程（{item.stepCount} 步）</span>
               <span className="ml-auto text-[10px] opacity-0 group-hover:opacity-100">
-                {expanded ? "收起" : "展开"}
+                {processExpanded ? "收起" : "展开"}
               </span>
             </button>
-            {expanded ? (
+            {processExpanded ? (
               <div className="pl-4 border-l-2 border-border/40 mt-1 space-y-1">
                 {item.children.map((child, ci) => (
-                  <div key={getItemId(child, ci)} className="px-2 py-1">
+                  <div key={getItemId(child, index - 1 + ci)} className="px-2 py-1">
                     <MessageItem
                       item={child}
                       index={-1}
@@ -2116,6 +2126,23 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 输入框展开状态（false=默认约5行，true=展开至约12行/400px）
   const [inputExpanded, setInputExpanded] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
+  // v1.0.343：process_collapse 容器展开状态（按容器 key 索引）。
+  // 旧实现在 MessageItem 的 switch case 内调用 useState（hooks 违规 + 虚拟化卸载
+  // 重挂时状态丢失 + 渲染树深度随滚动变化），导致滚动时圆点与内容错位（Bug D）。
+  // 状态提升到 ChatPanel 层，key 用 process_collapse 的 getItemId（内容派生、跨渲染稳定）。
+  const [expandedProcessIds, setExpandedProcessIds] = useState<Set<string>>(new Set());
+  const toggleProcessExpand = useCallback((id: string) => {
+    setExpandedProcessIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  // 切换会话时清空展开状态（新会话的 process_collapse 从折叠态开始）
+  useEffect(() => {
+    setExpandedProcessIds(new Set());
+  }, [activeSessionId]);
   // 文件编辑工具调用的 Accept/Reject 状态（按 call_id 索引）
   const [toolCallDecisions, setToolCallDecisions] = useState<Map<string, "accepted" | "rejected">>(new Map());
   // 历史会话事件回放状态
@@ -4727,6 +4754,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               // 修复：以「user 消息是否位于视口水平中心 ± 回滞半径内」为判定基准——
               // 中心带内必有且仅有一个 user 消息时立即切换到该轮；无中心带命中时保留
               // 上一次状态（显式定位或上次命中值），不随边界抖动。
+              // v1.0.343：带内多条 user（超长过程区被折叠后中心带可能横跨两轮）时
+              // 取「最靠下且不超过中心」的 user（用户当前阅读位置），
+              // 取代旧的"最后赋值胜出"（带内靠上的一条会被靠下的一条覆盖 → 圆点往回跳）。
               if (userMessagePositions.length === 0) {
                 setActiveDot(-1);
                 return;
@@ -4751,15 +4781,20 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 explicitDotRef.current = false;
               }
 
-              // ② 中心带命中：某条 user 消息落在 [rangeMid ± HYSTERESIS] 内 → 定位到它。
-              // user 消息间距通常 ≥ HYSTERESIS，带内至多一条；万一有两条（超长折叠轮次
-              // 被压缩成少数渲染项）取靠下的一条（当前正在阅读的位置）。
+              // ② 中心带命中：取带内「最靠下且不超过中心」的 user 消息；
+              // 中心位于过程区内时退化为带内最靠下的一条（当前正在阅读的位置）。
               let hit = -1;
               userMessagePositions.forEach((p, idx) => {
-                if (Math.abs(p.index - rangeMid) <= HYSTERESIS) hit = idx;
+                if (Math.abs(p.index - rangeMid) <= HYSTERESIS) {
+                  if (p.index <= rangeMid) {
+                    if (hit < 0 || p.index > userMessagePositions[hit].index) hit = idx;
+                  } else if (hit < 0) {
+                    hit = idx;
+                  }
+                }
               });
               if (hit >= 0 && hit !== activeDot) setActiveDot(hit);
-              // ③ 无命中（中心处于一条 user 消息的"过程区"内）：保持上一次圆点不变。
+              // ③ 无命中（中心与所有 user 消息均超出回滞带）：保持上一次圆点不变。
 
               // v1.0.199：startIndex 减小 = 正在向上滚动渲染更早的历史消息
               const prev = prevStartIndexRef.current;
@@ -4863,6 +4898,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                           })()
                         : undefined
                     }
+                    processExpanded={
+                      typedItem.type === "process_collapse"
+                        ? expandedProcessIds.has(getItemId(typedItem, index))
+                        : false
+                    }
+                    onToggleProcessExpand={
+                      typedItem.type === "process_collapse" ? toggleProcessExpand : undefined
+                    }
                   />
                 </div>
               );
@@ -4907,7 +4950,18 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   // 点击圆点 = 显式定位：抑制后续滚动推导覆盖，直到用户滚离目标位置
                   explicitDotRef.current = true;
                   setActiveDot(i);
+                  // 立即跳一次，先给出视觉反馈
                   virtuosoRef.current?.scrollToIndex({ index: pos.index, align: "center" });
+                  // v1.0.343：Virtuoso 虚拟化下首次跳转常因未测量条目的高度估算偏差而
+                  // 定位不准（表现为"展开过程后圆点位置不准确"）。分帧重发滚动指令，
+                  // 让条目完成高度测量后再次校正到精确中心；
+                  // 重发期间 explicitDotRef 保持 true，防止中间态触发滚动推导覆盖。
+                  [30, 150, 400].forEach((d) => {
+                    setTimeout(() => {
+                      virtuosoRef.current?.scrollToIndex({ index: pos.index, align: "center" });
+                      if (d >= 400) explicitDotRef.current = false;
+                    }, d);
+                  });
                 }}
                 className="group relative w-4 h-4 flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded"
                 aria-label={pos.preview}

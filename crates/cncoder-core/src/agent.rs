@@ -4644,15 +4644,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         "MCP 服务器 '{}' 标记为不健康，跳过工具列表刷新（等待 watchdog 重连）",
                         server_name
                     );
-                    // 回退到磁盘缓存
-                    if let Some(cached_tools) = schema_cache.get(&server_name) {
-                        info!(
-                            "MCP 服务器 '{}' 不健康，使用磁盘缓存（{} 个工具）",
-                            server_name,
-                            cached_tools.len()
-                        );
-                        self.register_mcp_tools_from_cache(&server_name, &cached_tools);
-                    }
+                    // v1.0.343：不健康/失败的服务器不再回退磁盘缓存暴露工具给模型——
+                    // 旧实现会把缓存中的工具注册进 self.tools，模型看到后调用必然报
+                    // 「MCP 工具未注册」幽灵失败（实测：mcp__Tavily_Search__tavily_search，
+                    // 服务器配置存在但缺 API key 始终连不上，残留缓存反复诱导模型尝试）。
+                    // 缓存仅保留在磁盘，供恢复后快速重建定义使用。
                     continue;
                 }
 
@@ -4695,26 +4691,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     }
                     Ok(Err(e)) => {
                         warn!("从 MCP 服务器 '{}' 获取工具失败: {}", server_name, e);
-                        // 回退到磁盘缓存
-                        if let Some(cached_tools) = schema_cache.get(&server_name) {
+                        // v1.0.343：获取失败不再回退磁盘缓存暴露工具给模型（同上不健康
+                        // 分支）——服务器在 mcp_clients 中存在但 list_tools 失败时，模型调用
+                        // 仍会走实时客户端；残留缓存只会制造"模型看到的工具调用必失败"的
+                        // 幽灵条目。缓存保留在磁盘，恢复后自动重新暴露。
+                        if schema_cache.get(&server_name).is_some() {
                             info!(
-                                "MCP 服务器 '{}' 获取失败，使用磁盘缓存（{} 个工具）",
-                                server_name,
-                                cached_tools.len()
+                                "MCP 服务器 '{}' 获取失败且无实时工具，已停用其磁盘缓存（服务器恢复后重新生效）",
+                                server_name
                             );
-                            self.register_mcp_tools_from_cache(&server_name, &cached_tools);
+                            schema_cache.remove(&server_name);
+                            cache_dirty = true;
                         }
                     }
                     Err(_) => {
                         warn!("从 MCP 服务器 '{}' 获取工具超时（30秒），跳过", server_name);
-                        // 回退到磁盘缓存
-                        if let Some(cached_tools) = schema_cache.get(&server_name) {
+                        // v1.0.343：同上，超时不再回退磁盘缓存暴露工具
+                        if schema_cache.get(&server_name).is_some() {
                             info!(
-                                "MCP 服务器 '{}' 超时，使用磁盘缓存（{} 个工具）",
-                                server_name,
-                                cached_tools.len()
+                                "MCP 服务器 '{}' 获取超时且无实时工具，已停用其磁盘缓存（服务器恢复后重新生效）",
+                                server_name
                             );
-                            self.register_mcp_tools_from_cache(&server_name, &cached_tools);
+                            schema_cache.remove(&server_name);
+                            cache_dirty = true;
                         }
                     }
                 }
@@ -4765,36 +4764,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             self.locked_tools = None;
             // 注意：不重置 mcp_late_register_resolved，因为 refresh_mcp_tools
             // 是显式调用（如 set_mcp_clients），不属于"后台异步注册 race"
-        }
-    }
-
-    /// 从缓存的 MCP 工具列表注册到 registry 和 tools 列表
-    ///
-    /// 当 MCP 服务器不可用时，使用磁盘缓存中的工具定义回退。
-    fn register_mcp_tools_from_cache(
-        &mut self,
-        server_name: &str,
-        cached_tools: &[cncoder_tools::mcp::McpTool],
-    ) {
-        self.executor.registry().unregister_mcp_tools(server_name);
-
-        // 从 self.tools 中移除该服务器旧的工具定义，避免重复
-        self.tools.retain(|t| {
-            let prefix = format!("mcp__{}__", cncoder_tools::types::sanitize_tool_name(server_name));
-            !t.function.name.starts_with(&prefix)
-        });
-        self.executor
-            .registry()
-            .register_mcp_tools(cached_tools.to_vec(), server_name);
-
-        for mcp_tool in cached_tools {
-            let prefixed_name = cncoder_tools::types::sanitize_tool_name(&format!("mcp__{}__{}", server_name, mcp_tool.name));
-            let prefixed_tool = cncoder_tools::mcp::McpTool {
-                name: prefixed_name.clone(),
-                description: mcp_tool.description.clone(),
-                input_schema: mcp_tool.input_schema.clone(),
-            };
-            self.tools.push(mcp_tool_to_definition(&prefixed_tool));
         }
     }
 

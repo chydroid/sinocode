@@ -118,18 +118,17 @@ pub async fn apply_patch_operation(
 /// 解析文件路径，验证安全性
 fn resolve_patch_path(file_path: &str, context: &ToolContext) -> ToolResult<std::path::PathBuf> {
     let path = Path::new(file_path);
-
-    // 拒绝绝对路径
-    if path.is_absolute() {
-        return Err(ToolError::PermissionDenied(format!(
-            "不允许使用绝对路径: {}",
-            file_path
-        )));
-    }
-
     let working_dir = std::path::PathBuf::from(&context.working_dir);
     let normalized_working_dir = normalize_path(&working_dir);
-    let full_path = normalize_path(&working_dir.join(path));
+
+    let full_path = if path.is_absolute() {
+        // v1.0.343：模型传绝对路径时不再一律拒绝——只要规范化后仍落在工作目录内
+        // 即放行（实测：apply_patch 对 E:/develop/xxx/src/... 报「不允许使用绝对路径」，
+        // 导致同轮编辑全部失败）。越出工作目录的绝对路径仍拒绝。
+        normalize_path(path)
+    } else {
+        normalize_path(&working_dir.join(path))
+    };
 
     // 验证解析后的路径仍在工作目录内（与规范化后的工作目录比较）
     if !full_path.starts_with(&normalized_working_dir) {

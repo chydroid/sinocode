@@ -129,7 +129,13 @@ export function getItemId(item: ChatDisplayItem, index: number): string {
     return `ask-${item.call_id || index}`;
   }
   if (item.type === "process_collapse") {
-    return `pc-${index}`;
+    // v1.0.343 关键修复：旧实现用位置 key `pc-${index}`，折叠/展开或数组长度变化时
+    // key 漂移，Virtuoso 按新 key 创建全新虚拟项（默认从顶部布局）→ 滚轮滚动时
+    // 反复出现"某个工具卡片无限重复"的视觉假象（Bug A）。
+    // 新 key 完全由子项内容级联哈希派生（各子项 getItemId 串联后 djb2 哈希），
+    // 跨渲染/跨会话重载稳定；不同轮次的子项序列各异（call_id 不同），不会碰撞。
+    const childSig = item.children.map((c) => getItemId(c, 0)).join("|");
+    return `pc-${hashString(childSig)}x${item.children.length}`;
   }
   // 使用 index + type 作为后备，保证跨流式追加时的稳定性
   return `${item.type}-${index}`;
@@ -1565,8 +1571,21 @@ export function collapseCompletedProcesses(
 
     const roundItems = items.slice(roundStart, roundEnd);
 
-    // 判断是否为「总结条目」：isTurnFinal 标志、带 <summary-start>/<interrupt-start>
-    // 的 assistant、以及 task_summary 卡片。总结必须保持完整独立显示，绝不折叠。
+    // 判断是否为「总结条目」。总结必须保持完整独立显示，绝不折叠。
+    // v1.0.343 放宽：旧实现只看 isTurnFinal 标志/summary 标志/task_summary 卡片，
+    // 但存在这些情况导致任务总结被误折进"执行过程"（v1.0.342 修复后仍复现）：
+    //   ① 模型收尾总结恰好命中 isTerminalCompletionContent 的"延续意图"误判
+    //      （如总结里出现 "Let me …"/"接下来…"），isTurnFinal 永远打不上；
+    //   ② 选择性完成（v1.0.315）故意不打 isTurnFinal、不注入 <summary-start>，
+    //      用户实际看到的最后一条 assistant 总结仍被折进过程区。
+    // 新规则：若本轮存在 task_summary 卡片或 isTurnFinal/带标志的总结，
+    // 则「最后一条 assistant」即本轮收尾总结，保持独立；
+    // 无完成标志的纯问答轮次行为不变（不折叠，同旧版）。
+    const lastAssistantIdx = roundItems
+      .map((it, idx) => (it.type === "assistant" ? idx : -1))
+      .filter((idx) => idx >= 0)
+      .pop();
+
     const isSummaryItem = (it: ChatDisplayItem): boolean =>
       it.type === "task_summary" ||
       (it.type === "assistant" &&
@@ -1574,30 +1593,49 @@ export function collapseCompletedProcesses(
           isTaskSummaryContent(it.content) ||
           isInterruptSummaryContent(it.content)));
 
-    const lastSummaryIdx = roundItems
-      .map((it, idx) => (isSummaryItem(it) ? idx : -1))
-      .filter((idx) => idx >= 0)
-      .pop();
+    const hasCompletedMarker = roundItems.some(
+      (it) =>
+        it.type === "task_summary" ||
+        (it.type === "assistant" && it.isTurnFinal === true)
+    );
+
+    // 最后一条 assistant = 本轮收尾总结（仅在存在完成标志时才认定）
+    const lastAssistantIsSummary = hasCompletedMarker && lastAssistantIdx !== undefined;
+
+    const summaryIdxs = roundItems
+      .map(
+        (it, idx) =>
+          isSummaryItem(it) || (lastAssistantIsSummary && idx === lastAssistantIdx)
+            ? idx
+            : -1
+      )
+      .filter((idx) => idx >= 0);
+
+    const lastSummaryIdx = summaryIdxs.length > 0 ? summaryIdxs[summaryIdxs.length - 1] : -1;
 
     // 已完成轮次（存在总结条目）
-    const isCompleted = lastSummaryIdx !== undefined;
+    const isCompleted = lastSummaryIdx >= 0;
 
     // 判断是否折叠：已完成且（非最新轮次 OR agent 不在运行）
     const isLatestRound = roundEnd >= items.length;
     const shouldCollapse = isCompleted && (!isLatestRound || !isRunning);
 
-    if (!shouldCollapse || lastSummaryIdx === undefined) {
+    if (!shouldCollapse || !isCompleted) {
       // 不折叠：原样输出
       result.push(...roundItems);
     } else {
       // 折叠：user 与全部总结条目保持独立，仅中间过程折叠为 process_collapse。
       // 折叠区切分点 = 最后一条「过程项」的下一位（总结可能在 task_summary 之前，
       // task_summary 又可能在末尾，不能简单以 task_summary 位置切分）。
+      // 判定"过程项"用与上方完全一致的同一套规则，保证最后一条
+      // assistant（带完成标志时即收尾总结）永远落在总结区、不被折进过程区。
+      const isProcessItem = (it: ChatDisplayItem, idx: number): boolean =>
+        !isSummaryItem(it) && !(lastAssistantIsSummary && idx === lastAssistantIdx);
       const lastProcessIdx = roundItems
-        .map((it, idx) => (isSummaryItem(it) ? -1 : idx))
+        .map((it, idx) => (isProcessItem(it, idx) ? idx : -1))
         .filter((idx) => idx >= 0)
-        .pop()!;
-      const processEnd = lastProcessIdx + 1;
+        .pop();
+      const processEnd = (lastProcessIdx ?? 0) + 1;
       const processItems = roundItems.slice(1, processEnd);
       const summaryItems = roundItems.slice(processEnd);
 

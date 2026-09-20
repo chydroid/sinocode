@@ -4,6 +4,33 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.343] - 2026-09-20
+
+### 修复
+- **运行中滚动聊天记录时某工具卡片无限重复**（Bug A）：
+  - 根因：`getItemId` 对 `process_collapse` 用**位置键** `pc-${index}`；Virtuoso 虚拟化时折叠区子项数量随展开/滚动变化，同一逻辑项在不同渲染帧落在不同 index，键随之漂移 → React 判定为新组件、旧工具卡片被反复重建，视觉上表现为同一工具无限堆叠
+  - 修复：`process_collapse` 的 key 改为由**子项内容派生**（`pc-<hashString(子项 getItemId 序列)>x<数量>`），与位置解耦、跨帧稳定
+  - `MessageItem` 里 `process_collapse` 的展开态从"switch 分支内 useState"（违反 hooks 规则、虚拟化卸载即丢）提升到 `ChatPanel` 顶层 `expandedProcessIds` Set，切换会话时重置
+  - 新增 `getItemId` 单测：折叠区 key 不随位置漂移、不同子序列 → 不同 key
+- **展开任务过程后右侧"当前轮次"小圆点定位不准**（Task 4）：
+  - 根因：展开折叠区会新增渲染子项（在展开项 index-1 处插入），使已算好的 `userMessagePositions` 与真实渲染错位；圆点点击首次跳转又基于过期位置
+  - 修复：① 展开态提升 + 稳定 key 后位置不再错位；② `rangeChanged` 圆点命中检测改为"取最靠下且不超过视口中心"的 user 消息（带回滞，边界不横跳）；③ 点击圆点时先立即 `scrollToIndex` 重测，再在 30/150/400ms 三次重发定位（最后一次清除显式定位态交还滚动跟随）
+- **任务总结被误折叠**（Task 3 回归）：
+  - 根因：`isTerminalCompletionContent`/`isPartialCompletionClaim` 漏判时 `isTurnFinal` 未被置位，最后一条 assistant（实为总结）落入过程区被卷进折叠
+  - 修复：`collapseCompletedProcesses` 对**已完成轮次**（有 `task_summary` 或 `isTurnFinal` 标志）把最后一条 assistant 一律识别为总结保持独立；无完成标志的普通轮次行为不变
+  - 新增 3 个单测：选择性完成仍保持总结独立 / 总结含"接下来"误判词仍独立 / 无标志普通轮次不折叠
+- **工具调用失败——MCP 幽灵工具**（Task 1，源自当日 15:00 后真实会话日志）：
+  - 根因：MCP 服务器不健康时，`refresh_mcp_tools` 回退**磁盘 schema 缓存**把已失效服务器（如 Tavily）的工具注册给模型，模型照调 → 全部"未注册/连接失败"
+  - 修复：`refresh_mcp_tools` 不健康/超时/`Ok(Err)` 分支不再回退注册缓存工具，反而 `remove` 缓存使失效工具不再进模型工具列表；删除已死代码 `register_mcp_tools_from_cache`
+- **工具调用失败——apply_patch / hash_edit 拒绝绝对路径**（Task 1）：
+  - 根因：模型常把 `resolve_path` 得到的**绝对路径**回传，而 `resolve_patch_path`/`resolve_hash_path` 一律拒绝绝对路径（"不允许使用绝对路径"）
+  - 修复：绝对路径只要归一化后仍落在工作目录内即接受，仅拒绝逃逸出工作目录的路径
+- **工具调用失败——MCP 工具缺参/错形未本地拦截**（Task 1）：
+  - 根因：executor 3.6 段对 MCP 工具跳过 JSON Schema 预检，缺参（hash_edit 缺 hash、write_file 缺 content）要到 MCP 端才报错
+  - 修复：3.6 段对所有工具取 `registry` schema 做本地预检；MCP 校验失败返回可恢复的 `InvalidArguments`（不触发熔断、无 checkpoint 副作用）；顺带把 builtin 只读 MCP 工具纳入结果缓存（自定义 stdio/HTTP 有外部副作用不缓存）
+- **工具调用失败——GitHub 401（未配置 token 仍调用 search_code）**（Task 1）：
+  - 修复：`builtin_mcp::search_code` 增加预检，无 `GITHUB_TOKEN` 时直接返回可操作错误（引导配置 token 或改用 web_search），避免空跑到 401
+
 ## [CLI/GUI 1.0.342] - 2026-09-20
 
 ### 修复

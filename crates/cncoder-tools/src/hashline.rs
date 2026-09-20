@@ -271,15 +271,14 @@ pub struct HashEditResult {
 /// 解析文件路径（复用 patch 模块的安全检查逻辑）
 fn resolve_hash_path(file_path: &str, context: &ToolContext) -> ToolResult<std::path::PathBuf> {
     let path = Path::new(file_path);
-    if path.is_absolute() {
-        return Err(ToolError::PermissionDenied(format!(
-            "不允许使用绝对路径: {}",
-            file_path
-        )));
-    }
     let working_dir = std::path::PathBuf::from(&context.working_dir);
     let normalized_working_dir = normalize_path(&working_dir);
-    let full_path = normalize_path(&working_dir.join(path));
+    // v1.0.343：与 patch.rs 保持一致——绝对路径规范化后落在工作目录内即放行
+    let full_path = if path.is_absolute() {
+        normalize_path(path)
+    } else {
+        normalize_path(&working_dir.join(path))
+    };
     // 与规范化后的工作目录比较，避免 working_dir 含 "." 组件时检查失效
     if !full_path.starts_with(&normalized_working_dir) {
         return Err(ToolError::PermissionDenied(format!(

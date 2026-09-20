@@ -915,12 +915,12 @@ impl ToolExecutor {
             }
         }
 
-        // 3.5. 获取工具定义（用于参数验证和超时配置）
-        let tool_def = if !is_mcp_tool {
-            self.registry.get(tool_name)
-        } else {
-            None
-        };
+        // 3.6. JSON Schema 参数验证
+        // v1.0.343：MCP 工具也做本地 schema 预检——registry 中 MCP 工具（register_mcp_tool
+        // 用 with_parameters(input_schema) 注册）携带 JSON Schema，把缺参/类型错误（如
+        // hash_edit 缺 hash、apply_patch 缺 type、write_file 缺 content）提前在本地拦截，
+        // 省一次无效 MCP 往返并让模型拿到精确的错误位置信息。
+        let tool_def = self.registry.get(tool_name);
 
         // 3.6. JSON Schema 参数验证
         if let Some(tool) = &tool_def {
@@ -933,6 +933,17 @@ impl ToolExecutor {
                             .take(5)
                             .map(|e| format!("{}: {}", e.instance_path, e))
                             .collect();
+                        if is_mcp_tool {
+                            // MCP 工具：可恢复参数错误，让模型修正后重试（不带 checkpoint/undo 副作用）
+                            return Err(ToolError::InvalidArguments {
+                                tool: tool_name.to_string(),
+                                message: format!(
+                                    "MCP 工具 '{}' 参数校验失败:\n{}\n请按工具的 JSON Schema 修正参数后重试。",
+                                    tool_name,
+                                    error_msgs.join("\n")
+                                ),
+                            });
+                        }
                         return Ok(ToolExecutionResult::failure(
                             tool_name,
                             format!("参数验证失败:\n{}", error_msgs.join("\n")),
@@ -964,8 +975,26 @@ impl ToolExecutor {
         let tool_timeout = Duration::from_secs(timeout_secs);
 
         // 3.8. 只读工具结果缓存检查（借鉴 MiMo-Code 工具结果缓存）
-        // 对可缓存的只读幂等工具，按参数哈希查找缓存命中
-        if !is_mcp_tool && Self::is_cacheable_read_only(tool_name) {
+        // 对可缓存的只读幂等工具，按参数哈希查找缓存命中。
+        // 仅缓存 builtin 只读服务器（builtin_memory/builtin_sqlite/builtin_github）的工具：
+        // 自定义 stdio/HTTP MCP 服务器（Playwright、数据库等）有外部副作用，绝不缓存。
+        let mcp_server = if is_mcp_tool {
+            // mcp__{server}__{tool} → 取 server 段（tool 段本身可能含下划线，故从第 3 段起取）
+            tool_name
+                .strip_prefix("mcp__")
+                .and_then(|rest| {
+                    let parts: Vec<&str> = rest.splitn(2, "__").collect();
+                    parts.first().copied()
+                })
+        } else {
+            None
+        };
+        let is_mcp_readonly_cacheable = mcp_server.is_some_and(|s| {
+            matches!(s, "builtin_memory" | "builtin_sqlite" | "builtin_github")
+        });
+        if (!is_mcp_tool && Self::is_cacheable_read_only(tool_name))
+            || is_mcp_readonly_cacheable
+        {
             let cache_key = Self::compute_cache_key(tool_name, args);
             if let Ok(mut cache) = self.result_cache.lock() {
                 if let Some(cached) = cache.get_mut(&cache_key) {
