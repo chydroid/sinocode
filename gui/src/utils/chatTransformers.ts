@@ -93,6 +93,14 @@ export type ChatDisplayItem =
       modifiedFiles: string[];
       /** 压缩时被移除的原始消息快照（懒加载"查看被压缩的原始消息"用） */
       source?: Array<{ role: string; content: string }>;
+    }
+  | {
+      /** 已完成任务的过程折叠容器（3 行渐隐，可展开） */
+      type: "process_collapse";
+      /** 折叠的子项列表 */
+      children: ChatDisplayItem[];
+      /** 步骤数（用于显示"共 N 步"） */
+      stepCount: number;
     };
 
 // 从 compaction 事件生成可折叠的摘要显示项。
@@ -119,6 +127,9 @@ export function getItemId(item: ChatDisplayItem, index: number): string {
   }
   if (item.type === "ask_user") {
     return `ask-${item.call_id || index}`;
+  }
+  if (item.type === "process_collapse") {
+    return `pc-${index}`;
   }
   // 使用 index + type 作为后备，保证跨流式追加时的稳定性
   return `${item.type}-${index}`;
@@ -1510,4 +1521,97 @@ export function cleanToolErrorReason(reason: string, toolName: string): string {
  */
 export function fallbackToolErrorText(_toolName?: string, _targetPath?: string): string {
   return "原因未知";
+}
+
+
+/**
+ * 将已完成轮次的中间过程条目折叠为 process_collapse 项。
+ *
+ * 规则：
+ * - 识别"已完成轮次"：从 user 消息开始，到 task_summary 或 isTurnFinal assistant 结束
+ * - 该轮次中间的所有条目（assistant/tool_call/system/iteration_progress 等）
+ *   合并为一个 process_collapse 项（3 行渐隐，可展开）
+ * - 最终的总结（isTurnFinal assistant + task_summary）保持独立不折叠
+ * - 仅对 agent 不在运行状态时生效（运行中仍完整显示过程）
+ *
+ * @param items 原始 renderItems
+ * @param isRunning 主代理是否正在运行（运行中不折叠最新轮次）
+ * @returns 折叠后的 items
+ */
+export function collapseCompletedProcesses(
+  items: ChatDisplayItem[],
+  isRunning: boolean,
+): ChatDisplayItem[] {
+  const result: ChatDisplayItem[] = [];
+  let i = 0;
+
+  while (i < items.length) {
+    const item = items[i];
+
+    // 找到 user 消息开头
+    if (item.type !== "user") {
+      result.push(item);
+      i++;
+      continue;
+    }
+
+    // 从 user 消息开始，找下一个 user 消息或列表末尾（确定本轮次范围）
+    const roundStart = i;
+    let roundEnd = i + 1;
+    while (roundEnd < items.length && items[roundEnd].type !== "user") {
+      roundEnd++;
+    }
+
+    // 本轮次是否已完成：存在 task_summary 或 isTurnFinal assistant
+    const roundItems = items.slice(roundStart, roundEnd);
+    const hasTaskSummary = roundItems.some((it) => it.type === "task_summary");
+    const hasFinalAssistant = roundItems.some(
+      (it) => it.type === "assistant" && (it as any).isTurnFinal === true,
+    );
+    const isCompleted = hasTaskSummary || hasFinalAssistant;
+
+    // 判断是否折叠：已完成且（非最新轮次 OR agent 不在运行）
+    const isLatestRound = roundEnd >= items.length;
+    const shouldCollapse =
+      isCompleted && (!isLatestRound || !isRunning) && roundItems.length > 2;
+
+    if (!shouldCollapse) {
+      // 不折叠：原样输出
+      result.push(...roundItems);
+    } else {
+      // 折叠：找到最后一条"总结"位置（isTurnFinal assistant 或 task_summary），
+      // 它之前的非 user 条目折叠为 process_collapse
+      // 总结条目（task_summary + 紧邻的 isTurnFinal assistant）保持独立
+
+      // 从后往前找 task_summary 位置
+      let summaryIdx = -1;
+      for (let j = roundItems.length - 1; j >= 0; j--) {
+        if (roundItems[j].type === "task_summary") {
+          summaryIdx = j;
+          break;
+        }
+      }
+
+      // 折叠区：roundItems[1] 到 summaryIdx-1（跳过第一条 user，保留总结区）
+      const processEnd = summaryIdx >= 0 ? summaryIdx : roundItems.length;
+      const processItems = roundItems.slice(1, processEnd);
+      const summaryItems = roundItems.slice(
+        summaryIdx >= 0 ? summaryIdx : processEnd,
+      );
+
+      result.push(roundItems[0]); // user 消息
+      if (processItems.length > 0) {
+        result.push({
+          type: "process_collapse",
+          children: processItems,
+          stepCount: processItems.length,
+        });
+      }
+      result.push(...summaryItems);
+    }
+
+    i = roundEnd;
+  }
+
+  return result;
 }

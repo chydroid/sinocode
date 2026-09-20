@@ -62,6 +62,7 @@ import {
   markStaleRunningTools,
   cleanToolErrorReason,
   fallbackToolErrorText,
+  collapseCompletedProcesses,
 } from "../utils/chatTransformers";
 import {
   generateMockReasoningEvents,
@@ -1787,6 +1788,53 @@ const MessageItem = memo(
         // 压缩摘要独立卡片：默认折叠，点击展开查看压缩前进展与已读/已修改文件
         return <CompactionSummaryCard item={item} />;
       }
+      case "process_collapse": {
+        const [expanded, setExpanded] = useState(false);
+        return (
+          <div className="px-3 py-1">
+            <button
+              type="button"
+              onClick={() => setExpanded(!expanded)}
+              className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-xs text-text-tertiary hover:text-text-secondary transition-colors group"
+            >
+              <span className={`transition-transform ${expanded ? "rotate-90" : ""}`}>
+                <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5l7 7-7 7"/>
+                </svg>
+              </span>
+              <span>执行过程（{item.stepCount} 步）</span>
+              <span className="ml-auto text-[10px] opacity-0 group-hover:opacity-100">
+                {expanded ? "收起" : "展开"}
+              </span>
+            </button>
+            {expanded ? (
+              <div className="pl-4 border-l-2 border-border/40 mt-1 space-y-1">
+                {item.children.map((child, ci) => (
+                  <div key={getItemId(child, ci)} className="px-2 py-1">
+                    <MessageItem
+                      item={child}
+                      index={-1}
+                      isStreaming={false}
+                      isExpanded={false}
+                      onToggleExpand={() => {}}
+                      onApproval={() => {}}
+                      isRunning={false}
+                    />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="relative h-12 overflow-hidden mt-1 ml-4 border-l-2 border-border/40 pl-2">
+                <div className="text-xs text-text-tertiary space-y-1">
+                  <p>{item.children[0]?.type === "assistant" ? (item.children[0] as any).content?.slice(0, 80) + "…" : "…"}</p>
+                  {item.children.length > 1 && <p className="text-text-tertiary/50">…{item.stepCount} 步执行记录…</p>}
+                </div>
+                <div className="absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-surface to-transparent" />
+              </div>
+            )}
+          </div>
+        );
+      }
       case "task_summary":
         // v1.0.324：文件变更卡片内联在消息流中（紧跟本轮任务完成总结），
         // 下一轮任务输入后随消息流自然上移。最新一轮可交互，历史轮次为只读留痕。
@@ -2498,11 +2546,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           : { type: "assistant", content: sa.content };
       return [...base, item];
     }
-    return base;
+    // sa 为 null/空时直接走 base；已完成轮次折叠为 process_collapse
+    return collapseCompletedProcesses(base, agent.isRunning);
   }, [
     activeSession.displayItems,
     activeSession.streamingAssistant?.content,
     activeSession.streamingAssistant?.reasoning,
+    agent.isRunning,
   ]);
 
   // streamingIdx 必须与 renderItems 保持一致：若 renderItems 因 flush 检测
