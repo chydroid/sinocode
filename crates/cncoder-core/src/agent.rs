@@ -17735,12 +17735,14 @@ let compacted_summary_text = match self
             })?;
 
         let task_count = tasks_arr.len();
-        if task_count > 7 {
+        // v1.0.345：从硬编码 7 改为与 SubagentManager.MAX_CONCURRENT_AGENTS 对齐
+        let max_tasks = crate::subagent::MAX_CONCURRENT_AGENTS;
+        if task_count > max_tasks {
             return Err(cncoder_tools::error::ToolError::InvalidArguments {
                 tool: "run_subagents_parallel".to_string(),
                 message: format!(
-                    "tasks 数组最多支持 7 个，当前 {} 个。请分批执行。",
-                    task_count
+                    "tasks 数组最多支持 {} 个（当前并发上限），当前 {} 个。请分批执行：每次最多派 {} 个，第一批跑完再派下一批。",
+                    max_tasks, task_count, max_tasks,
                 ),
             });
         }

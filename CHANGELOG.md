@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.346] - 2026-09-20
+
+### 修复
+- **子代理并发静默丢弃超额任务**（Critical Silent Failure）：
+  - 根因：`execute_parallel_inner` 在 `tasks.len() > available_slots` 时用 `take(actual_tasks)` 截断前 N 个、仅 `warn!` 日志，**跳过的任务直接被丢弃**。主代理收到"N 个成功"以为全部跑完，完全不知道还有任务被静默丢弃
+  - 修复：超过可用槽位时直接返回 `CoreError::Internal`，错误消息明确提示"请求 X 个但只有 Y 个槽位，请分批执行：每次最多派 Y 个"，让模型被迫分批派发
+- **run_subagents_parallel 硬编码上限与并发配置脱节**：
+  - `task_count > 7` 硬编码 7 与 `MAX_CONCURRENT_AGENTS`（现为 2）完全无关，导致"工具层允许 7 个但并发层只支持 2 个"的矛盾
+  - 修复：改为 `task_count > crate::subagent::MAX_CONCURRENT_AGENTS`，单一数据源驱动
+
 ## [CLI/GUI 1.0.345] - 2026-09-20
 
 ### 变更

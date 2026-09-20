@@ -827,28 +827,28 @@ impl SubagentManager {
             )));
         }
 
-        // 计算实际可执行的任务数量
+        // v1.0.345 修复：请求任务数必须 ≤ 可用槽位，否则直接返回错误让主代理分批，
+        // 不再静默丢弃超额任务。此前 `take(actual_tasks)` 截断会导致模型以为 5 个都派出去了，
+        // 实际只跑了 2 个、其余 3 个无任何报错被丢弃——典型的 silent failure。
         let total = tasks.len();
-        let actual_tasks = tasks.len().min(available_slots);
-        let skipped = total - actual_tasks;
-
-        if skipped > 0 {
-            warn!(
-                "并行任务数 ({}) 超过可用槽位 ({})，将只执行前 {} 个任务，跳过 {} 个",
-                total, available_slots, actual_tasks, skipped
-            );
+        if total > available_slots {
+            return Err(CoreError::Internal(format!(
+                "请求 {} 个子代理但当前只有 {} 个可用槽位（并发上限 {}），\
+                 请分批执行：每次最多派 {} 个，第一批跑完再派下一批。",
+                total, available_slots, self.max_concurrent, available_slots,
+            )));
         }
 
         let mut join_set = tokio::task::JoinSet::new();
 
         // R7-BUG-005 修复：预生成本批次每个子代理的 id，写入 config.id，
         // 清理僵尸时只处理这些 id，避免误伤其他并发批次的 Running 代理。
-        let batch_ids: std::collections::HashSet<String> = (0..actual_tasks)
+        let batch_ids: std::collections::HashSet<String> = (0..total)
             .map(|_| uuid::Uuid::new_v4().to_string())
             .collect();
         let tasks: Vec<(SubagentConfig, String)> = tasks
             .into_iter()
-            .take(actual_tasks)
+            .take(total)
             .zip(batch_ids.iter().cloned())
             .map(|((mut config, task), id)| {
                 config.id = Some(id);
@@ -856,7 +856,7 @@ impl SubagentManager {
             })
             .collect();
 
-        info!("并行启动 {} 个子代理（可用槽位: {}，跳过: {}）", actual_tasks, available_slots, skipped);
+        info!("并行启动 {} 个子代理（可用槽位: {}）", total, available_slots);
 
         for (config, task) in tasks {
             // 克隆 Arc 引用，每个子代理共享同一个 provider 和 executor
