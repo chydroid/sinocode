@@ -33,32 +33,30 @@ use tracing::{debug, error, info, warn};
 // 常量与限制
 // =============================================================================
 
-/// 最大并发子代理数
-pub const MAX_CONCURRENT_AGENTS: usize = 4;
+/// 最大并发子代理数（v1.0.345：从 4 降至 2，避免免费模型并发 401/限流）
+pub const MAX_CONCURRENT_AGENTS: usize = 2;
 
 /// 父代理派发 run_subagents_parallel 时建议的**单批 explore 上限**。
-/// 超过此数应分批派发（先 3 个跑，主代理据返回结果决定是否补派）。
-/// 真实事故教训：一次派 5 个 explore 虽然理论上可行，但每个 explore 在同一份
-/// 对话历史上跑，每轮又全量重发父代理解释 + 自己的工具返回，5×150k 累计非常浪费。
-/// 3-4 个并行足够覆盖多数"互不重叠区域"场景，且预留 1-2 个名额给主代理亲自精读
-/// 失败/遗漏的区域（比硬派给子代理更精准）。
-pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 3;
+/// 与 MAX_CONCURRENT_AGENTS 保持一致，避免硬派更多导致槽位拒绝。
+pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 2;
 
 /// 最大嵌套深度（子代理派生子代理的层数）
 pub const MAX_NESTING_DEPTH: u32 = 3;
 
-// ── 各类子代理资源预算（v1.0.341 收紧并发 + 微调预算）─────────────────────
-// v1.0.341 调整：
-// ① 并发上限从 7 降至 4（一般只派 3 个），避免免费模型并发 401 失败；
-// ② 每个子代理 token 预算 180k，迭代上限 50 轮；
-// ③ 任务切分原则：给每个子代理的任务量不要太大，超出时应拆分为更小的
-//    互不重叠子任务分批派发，避免单个子代理撑满预算导致 401/超时失败。
-pub const EXPLORE_MAX_ITERATIONS: usize = 50;
-pub const EXPLORE_MAX_TOKENS: usize = 180_000;
-pub const PLAN_MAX_ITERATIONS: usize = 50;
-pub const PLAN_MAX_TOKENS: usize = 180_000;
-pub const GENERAL_MAX_ITERATIONS: usize = 50;
-pub const GENERAL_MAX_TOKENS: usize = 180_000;
+// ── 各类子代理资源预算（v1.0.345：并发收紧 + 预算放宽）─────────────────────
+// v1.0.345 调整：
+// ① 并发上限从 4 降至 2，彻底规避免费模型并发 401/限流；
+// ② token 预算从 180k 升至 240k，迭代上限从 50 轮升至 60 轮——用户实测反馈
+//    180k/50 轮对中等复杂度任务（3-5 个文件精读）经常刚够甚至不够，
+//    放宽后减少因预算耗尽导致的"阶段性结论不完整"问题；
+// ③ 单批只派 2 个，父代理据此 2 个结果决定是否补派或亲自处理，
+//    避免 4 个同时 401 全军覆没。
+pub const EXPLORE_MAX_ITERATIONS: usize = 60;
+pub const EXPLORE_MAX_TOKENS: usize = 240_000;
+pub const PLAN_MAX_ITERATIONS: usize = 60;
+pub const PLAN_MAX_TOKENS: usize = 240_000;
+pub const GENERAL_MAX_ITERATIONS: usize = 60;
+pub const GENERAL_MAX_TOKENS: usize = 240_000;
 
 /// 子代理触顶时保全"阶段性结论"的最小正文长度（字符）。
 /// 达到预算上限但此前已输出过超过该长度的实质正文时，按"不完整成功"返回
@@ -1231,12 +1229,12 @@ impl SubagentManager {
         })?;
 
         let cancel_token = config.cancellation_token.clone();
-        // Fork 模式超时：优先使用 config.timeout_secs，为 0 时使用默认 600 秒。
+        // Fork 模式超时：优先使用 config.timeout_secs，为 0 时使用默认 900 秒（v1.0.345 与 Inline 对齐）。
         // 修复：此前误将 max_iterations（迭代次数）当作秒数使用，导致复杂任务过早超时。
         let timeout_secs = if config.timeout_secs > 0 {
             config.timeout_secs
         } else {
-            600
+            900
         };
         let effective_timeout = std::time::Duration::from_secs(timeout_secs);
 
@@ -1508,21 +1506,24 @@ impl SubagentManager {
         let mut limit_reason: Option<&'static str> = None;
         // v1.0.327：空响应/仅思考回合计数。reasoning 模型常出现"整轮只思考、
         // 无正文无工具调用"或被 max_tokens 截断的回合，必须续写而不是当成功结束。
+        // v1.0.345：从 3 放宽到 4，给 reasoning 模型更多"思考后再输出"的空间。
         let mut empty_rounds = 0u32;
-        const MAX_EMPTY_ROUNDS: u32 = 3;
+        const MAX_EMPTY_ROUNDS: u32 = 4;
 
         // ── 超时保护（Inline 模式此前无任何超时，模型无限思考会导致
         //    父代理阻塞在 manager.execute()，前端冻结、窗口控制失效）──
-        // 总执行超时：优先使用 config.timeout_secs，为 0 时使用默认 600 秒（与 Fork 模式一致）。
+        // 总执行超时：优先使用 config.timeout_secs，为 0 时使用默认 900 秒（15 分钟，
+        // v1.0.345 从 600s 放宽，配合 60 轮迭代 + 240K token 的新预算）。
         let total_timeout_secs = if config.timeout_secs > 0 {
             config.timeout_secs
         } else {
-            600
+            900
         };
         let run_start = std::time::Instant::now();
         // 单次推理超时：非流式 chat() 无法区分"思考中"与"已卡死"，
         // 超过阈值即强制中断本次推理，防止模型无限思考。
-        const INFERENCE_TIMEOUT_SECS: u64 = 180;
+        // v1.0.345：从 180s 放宽到 240s（4 分钟），reasoning 模型长思考常超 3 分钟。
+        const INFERENCE_TIMEOUT_SECS: u64 = 240;
         let inference_timeout = std::time::Duration::from_secs(INFERENCE_TIMEOUT_SECS);
 
         // Agent Loop 主循环
@@ -1603,7 +1604,9 @@ impl SubagentManager {
             // v1.0.325：优先走路由器流式推理（与父会话同一条鉴权链路，且流式可规避
             // 非流式长输出「响应体读取超时」）；无路由器时退回固定 provider 非流式。
             debug!("子代理 [{}] 第 {} 次推理", id, iterations + 1);
-            let response = tokio::select! {
+            // v1.0.345：瞬时错误重试——网络抖动、网关 5xx、限流等一次性错误重试一次；
+            // 认证错误（401/403）不重试，直接失败，避免浪费迭代次数。
+            let response: (ChatResponse, bool) = tokio::select! {
                 biased;
                 _ = config.cancellation_token.cancelled() => {
                     return Err(CoreError::Internal(format!("子代理 [{}] 已被取消", id)));
@@ -1614,8 +1617,38 @@ impl SubagentManager {
                         id, iterations + 1, INFERENCE_TIMEOUT_SECS
                     )));
                 }
-                r = self.run_subagent_inference(request, id, iterations) => {
-                    r?
+                r = self.run_subagent_inference(request.clone(), id, iterations) => {
+                    match r {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let err_str = format!("{}", e);
+                            let is_auth = err_str.contains("401") || err_str.contains("403")
+                                || err_str.to_lowercase().contains("unauthorized")
+                                || err_str.to_lowercase().contains("auth");
+                            if !is_auth {
+                                // 瞬时错误：等 1s 后重试一次
+                                warn!("子代理 [{}] 第 {} 次推理出错（非认证），1s 后重试: {}", id, iterations + 1, err_str);
+                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                tokio::select! {
+                                    biased;
+                                    _ = config.cancellation_token.cancelled() => {
+                                        return Err(CoreError::Internal(format!("子代理 [{}] 已被取消", id)));
+                                    }
+                                    _ = tokio::time::sleep(inference_timeout) => {
+                                        return Err(CoreError::Internal(format!(
+                                            "子代理 [{}] 第 {} 次推理重试超时（{}s 无响应），已中断",
+                                            id, iterations + 1, INFERENCE_TIMEOUT_SECS
+                                        )));
+                                    }
+                                    retry = self.run_subagent_inference(request.clone(), id, iterations) => {
+                                        retry.map_err(|re| CoreError::ModelError(format!("推理失败（重试后仍错）: {} / {}", err_str, re)))?
+                                    }
+                                }
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                    }
                 }
             };
             let (response, had_thinking) = response;
