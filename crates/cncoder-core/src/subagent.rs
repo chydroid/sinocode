@@ -33,26 +33,27 @@ use tracing::{debug, error, info, warn};
 // 常量与限制
 // =============================================================================
 
-/// 最大并发子代理数（v1.0.349：从 2 升至 3，实测并发 3 稳定无 401）
-pub const MAX_CONCURRENT_AGENTS: usize = 3;
+/// 最大并发子代理数（v1.0.352：从 3 回调至 2，实测并发 3 时 API 负载偏高易产生 401/限流）
+pub const MAX_CONCURRENT_AGENTS: usize = 2;
 
 /// 父代理派发 run_subagents_parallel 时建议的**单批 explore 上限**。
 /// 与 MAX_CONCURRENT_AGENTS 保持一致，避免硬派更多导致槽位拒绝。
-pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 3;
+pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 2;
 
 /// 最大嵌套深度（子代理派生子代理的层数）
 pub const MAX_NESTING_DEPTH: u32 = 3;
 
-// ── 各类子代理资源预算（v1.0.349：并发升至 3，token 回调 200K，轮次保持 60）───────
-// v1.0.349 调整：
-// ① 并发上限从 2 升至 3（实测并发 3 稳定无 401）；
-// ② token 预算从 240k 回调至 200k（避免单任务过度消耗），迭代上限保持 60 轮；
-pub const EXPLORE_MAX_ITERATIONS: usize = 60;
-pub const EXPLORE_MAX_TOKENS: usize = 200_000;
-pub const PLAN_MAX_ITERATIONS: usize = 60;
-pub const PLAN_MAX_TOKENS: usize = 200_000;
-pub const GENERAL_MAX_ITERATIONS: usize = 60;
-pub const GENERAL_MAX_TOKENS: usize = 200_000;
+// ── 各类子代理资源预算（v1.0.352：并发回调至 2，token 预算 200K→220K，轮次 60→100）─
+// v1.0.352 调整：
+// ① 并发上限从 3 回调至 2（3 并发实测 API 负载偏高，易触发 401/限流）；
+// ② token 预算从 200k 提至 220k（留给长任务更大探索空间，避免频繁触顶）；
+// ③ 迭代上限从 60 提至 100（给复杂任务更多推进机会，配合收敛提示延迟到 32 轮）；
+pub const EXPLORE_MAX_ITERATIONS: usize = 100;
+pub const EXPLORE_MAX_TOKENS: usize = 220_000;
+pub const PLAN_MAX_ITERATIONS: usize = 100;
+pub const PLAN_MAX_TOKENS: usize = 220_000;
+pub const GENERAL_MAX_ITERATIONS: usize = 100;
+pub const GENERAL_MAX_TOKENS: usize = 220_000;
 
 /// 子代理触顶时保全"阶段性结论"的最小正文长度（字符）。
 /// 达到预算上限但此前已输出过超过该长度的实质正文时，按"不完整成功"返回

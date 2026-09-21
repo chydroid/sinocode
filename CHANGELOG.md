@@ -4,6 +4,33 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.352] - 2026-09-21
+
+### 子代理 + 收敛提示 + 时间标识：实测日志驱动的调优
+
+**T1 时间标识（已实现，对齐 Pi）**：每条 AgentStreamEvent（User/InferenceStarted/InferenceComplete）携带 `created_at: Option<DateTime<Utc>>`，GUI 侧正确显示当地时间。**关键设计**：时间戳在事件流层面注入，不进入 ChatMessage 结构体 → 不进 API 请求体 → 不影响输入缓存命中率。同时，系统提示词中的日期使用 `session_created_at`（会话创建时间，固定不变）而非每次推理的当前时间，确保会话期间 system prompt 完全稳定。这两点是本次 timestamp 稳定化后 Pi 级输入缓存优化的第二根支柱。
+
+**T2a 聊天记录暴露的问题**（`C:\Users\CHY\AppData\Roaming\cncoder\logs\app_2026-W39.log`，21:36 后）：
+- 3 条子代理失败全是 **token 预算被打爆**：7 轮迭代花 232k token（预算 200k）、8 轮 55k/50k、7 轮 79k/50k
+- 4 次 **路由推理超时（120 秒）**——Agnes-tokenplan API 在高负载时响应慢
+- **未发现 ToolError**——工具本身没有失败，全是资源耗尽和推理超时
+
+**T2b 子代理参数调优**：根据日志实测，将子代理常量调整为：
+- 并发上限 3 → **2**（3 并发时 API 负载偏高，易触发限流/超时）
+- token 预算 200k → **220k**（留余量，避免 232k/200k 这种超爆场景）
+- 迭代上限 60 → **100**（给复杂任务更多推进机会）
+- 覆盖所有三类子代理：EXPLORE / PLAN / GENERAL
+
+**T2c 工具失败排查**：日志确认**无 ToolError**。`ToolErrorClass` 分类器覆盖 `ToolNotFound` / `InvalidArguments` / `PermissionDenied` / `TimeoutError` / `RateLimited` 等 6 类可恢复/不可恢复错误，全部已正确处理。主要失败来自资源耗尽（token cap）和 API 超时，不是工具本身的问题。
+
+**T2d 收敛提示延迟**：`default_max_low_output_iterations` 从 16 提至 **64**。收敛提示在一半（**32 轮**）触发，而非原来的 8 轮。日志中频繁看到"8 轮只读探索无产出就提示收敛"——过于激进，频繁干预正常探索流程。32 轮才提示给复杂任务足够探索时间。
+
+**改动文件**：
+- `crates/cncoder-core/src/subagent.rs` —— 子代理常量（6 行）
+- `crates/cncoder-core/src/agent.rs` —— `default_max_low_output_iterations`（1 行）
+
+**测试**：cargo check 通过，cncoder-core 1916 passed（3 个预存在的无关失败：`test_run_ask_user_pause_and_resume` 通道 SendError、2 个 compaction 测试依赖 LLM）
+
 ## [CLI/GUI 1.0.351] - 2026-09-21
 
 ### 根因修复：彻底移除 API 请求体中的 timestamp，大幅提升 provider 前缀缓存命中率

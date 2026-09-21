@@ -1651,8 +1651,10 @@ fn default_max_consecutive_no_content_iterations() -> u64 {
 }
 
 /// `max_low_output_iterations` 的默认值（供 serde 属性使用）
+/// v1.0.352：从 16 提至 64，收敛提示在一半（32 轮）触发，
+/// 给复杂任务足够探索时间。原 8 轮提示过于激进，频繁干预正常探索流程。
 fn default_max_low_output_iterations() -> u64 {
-    16
+    64
 }
 
 /// `no_content_wall_clock_timeout_secs` 的默认值（供 serde 属性使用）
