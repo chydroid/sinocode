@@ -108,8 +108,8 @@ impl Default for ToolCacheConfig {
         per_tool_ttl.insert("find_references".to_string(), 120);
         per_tool_ttl.insert("get_definition".to_string(), 120);
         // 代码图谱查询：较长 TTL
-        per_tool_ttl.insert("codegraph_query".to_string(), 120);
-        per_tool_ttl.insert("codegraph_search".to_string(), 120);
+        per_tool_ttl.insert("//REMOVED_CODEGRAPH//codegraph_query".to_string(), 120);
+        per_tool_ttl.insert("//REMOVED_CODEGRAPH//codegraph_search".to_string(), 120);
 
         Self {
             default_ttl_secs: 60,

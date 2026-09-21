@@ -69,7 +69,6 @@ dirs = { workspace = true }
 # 内部依赖
 cncoder-sandbox = { workspace = true }
 cncoder-models = { workspace = true }
-cncoder-codegraph = { workspace = true }
 
 # PDF 解析
 pdf-extract = "0.7"

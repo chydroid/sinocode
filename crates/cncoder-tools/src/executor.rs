@@ -86,60 +86,6 @@ pub(crate) fn io_error_reason(e: &std::io::Error) -> &'static str {
     }
 }
 
-/// CodeGraph 工具后主动索引辅助函数
-///
-/// Agent 自己写入文件（edit_file / write_file / multi_file_edit / syntax_aware_edit）
-/// 后立即触发单文件增量索引，让 CodeGraph 感知最新代码结构。
-/// 与 spawn_auto_sync_watcher（文件系统事件驱动，1s 轮询）互补，
-/// 主动触发确保 Agent 自己的修改最快可用。
-///
-/// 实现：spawn tokio::spawn + spawn_blocking，不阻塞工具返回路径。
-/// CodeGraph::open + index_files 是同步阻塞 IO，需要 blocking wrapper。
-pub(crate) fn spawn_codegraph_index_for_files(root: &Path, file_paths: &[PathBuf]) {
-    use cncoder_codegraph::facade::{is_initialized, CodeGraph};
-
-    let rel_paths: Vec<String> = file_paths
-        .iter()
-        .filter_map(|p| p.strip_prefix(root).ok())
-        .filter_map(|p| p.to_str().map(|s| s.replace('\\', "/")))
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if rel_paths.is_empty() {
-        return;
-    }
-    let root = root.to_path_buf();
-
-    tokio::spawn(async move {
-        tokio::task::spawn_blocking(move || {
-            if !is_initialized(&root) {
-                return;
-            }
-            match CodeGraph::open(&root) {
-                Ok(cg) => {
-                    match cg.index_files(&rel_paths) {
-                        Ok(n) => debug!(
-                            "CodeGraph 工具后主动索引: {} 文件, {} 节点",
-                            rel_paths.len(),
-                            n
-                        ),
-                        Err(e) => debug!(
-                            "CodeGraph 工具后主动索引失败（非致命）: {}",
-                            e
-                        ),
-                    }
-                }
-                Err(e) => debug!(
-                    "CodeGraph open 失败（跳过工具后主动索引）: {}",
-                    e
-                ),
-            }
-        })
-        .await
-        .ok();
-    });
-}
-
 /// Windows 创建进程时隐藏控制台窗口的标志。
 ///
 /// 仅使用 `CREATE_NO_WINDOW`（0x08000000）隐藏控制台窗口，**不要**叠加
@@ -1451,24 +1397,20 @@ impl ToolExecutor {
         let server_name = parts[1];
         let actual_tool_name = parts[2];
 
-        // 内置 MCP 工具：直接路由到内置处理器，无需外部 MCP 客户端
-        // 工具名格式: mcp__builtin_{server}__{tool}，如 mcp__builtin_memory__remember
+        // 内置 MCP 已移除，提示用户安装外部 MCP 服务器
         if server_name.starts_with("builtin_") {
-            debug!(
-                "execute_mcp_tool: 路由到内置 MCP 处理器，服务器='{}'，工具='{}'",
-                server_name, actual_tool_name
-            );
-            return crate::builtin_mcp::execute_builtin_tool(
-                server_name,
-                actual_tool_name,
-                args,
-                &self.context,
-            )
-            .await;
+            return Ok(ToolExecutionResult {
+                success: false,
+                tool_name: actual_tool_name.to_string(),
+                content: None,
+                error: Some(format!("内置 MCP 服务器 {} 已被移除，请通过 MCP 配置文件自行安装外部替代方案。", server_name)),
+                duration_ms: 0,
+                metadata: HashMap::new(),
+                title: None,
+                images: Vec::new(),
+                background_id: None,
+            });
         }
-
-        // 通过 mcp_clients 调用
-        // clone Arc 后立即释放 RwLockReadGuard，避免 guard 跨 await 持有（非 Send）
         let mcp_clients = {
             let guard = self.mcp_clients.read().unwrap_or_else(|e| e.into_inner());
             guard.clone()
@@ -3105,7 +3047,7 @@ impl ToolExecutor {
     ///
     /// 对涉及文件路径的只读工具（read_file/file_info/list_directory 等），
     /// 将文件/目录的 mtime 纳入缓存键，确保文件在外部被修改后缓存自动失效（智能失效）。
-    /// 无文件路径参数的工具（grep/glob/codegraph_*）使用工具名+参数哈希。
+    /// 无文件路径参数的工具（grep/glob）使用工具名+参数哈希。
     fn compute_cache_key(tool_name: &str, args: &serde_json::Value) -> String {
         let path = args
             .get("file_path")
@@ -3139,16 +3081,6 @@ impl ToolExecutor {
                 | "list_files"
                 | "file_info"
                 | "list_directory"
-                | "codegraph_search"
-                | "codegraph_status"
-                | "codegraph_list_files"
-                | "codegraph_get_node"
-                | "codegraph_get_callers"
-                | "codegraph_get_callees"
-                | "codegraph_get_impact_radius"
-                | "codegraph_find_usages"
-                | "codegraph_get_type_hierarchy"
-                | "codegraph_get_subgraph"
         )
     }
 
@@ -3531,31 +3463,6 @@ async fn match_tool_and_execute_inner(
         "lint" => execute_lint(args, context).await,
         "format_code" => execute_format(args, context).await,
         "check_dependencies" => execute_check_dependencies(args, context).await,
-        // ── CodeGraph 工具 ──
-        "codegraph_init" => crate::codegraph_tools::execute_codegraph_init(args, context).await,
-        "codegraph_sync" => crate::codegraph_tools::execute_codegraph_sync(args, context).await,
-        "codegraph_search" => crate::codegraph_tools::execute_codegraph_search(args, context).await,
-        "codegraph_callers" => crate::codegraph_tools::execute_codegraph_callers(args, context).await,
-        "codegraph_callees" => crate::codegraph_tools::execute_codegraph_callees(args, context).await,
-        "codegraph_impact" => crate::codegraph_tools::execute_codegraph_impact(args, context).await,
-        "codegraph_node" => crate::codegraph_tools::execute_codegraph_node(args, context).await,
-        "codegraph_explore" => crate::codegraph_tools::execute_codegraph_explore(args, context).await,
-        "codegraph_status" => crate::codegraph_tools::execute_codegraph_status(args, context).await,
-        "codegraph_files" => crate::codegraph_tools::execute_codegraph_files(args, context).await,
-        "codegraph_references" => crate::codegraph_tools::execute_codegraph_references(args, context).await,
-        "codegraph_hierarchy" => crate::codegraph_tools::execute_codegraph_hierarchy(args, context).await,
-        "codegraph_dead_code" => crate::codegraph_tools::execute_codegraph_dead_code(args, context).await,
-        "codegraph_circular" => crate::codegraph_tools::execute_codegraph_circular(args, context).await,
-        "codegraph_trace" => crate::codegraph_tools::execute_codegraph_trace(args, context).await,
-        "codegraph_find_path" => crate::codegraph_tools::execute_codegraph_find_path(args, context).await,
-        "codegraph_uncovered" => crate::codegraph_tools::execute_codegraph_uncovered(args, context).await,
-        "codegraph_report" => crate::codegraph_tools::execute_codegraph_report(args, context).await,
-        "codegraph_arch_diff" => crate::codegraph_tools::execute_codegraph_arch_diff(args, context).await,
-        // ── 工作流工具 ──
-        "test_affected" => crate::codegraph_tools::execute_test_affected(args, context).await,
-        // ── 重构工具 ──
-        "rename_symbol" => crate::codegraph_tools::execute_rename_symbol(args, context).await,
-        "extract_function" => crate::codegraph_tools::execute_extract_function(args, context).await,
         _ => Err(ToolError::ExecutionFailed {
             tool: tool_name.to_string(),
             message: format!("工具 '{}' 尚未实现执行逻辑", tool_name),
@@ -5060,13 +4967,6 @@ async fn execute_write_file(
     // 写入成功：更新文件内容指纹，避免后续 multi_edit 误报过期
     record_file_fingerprint(context, &full_path, content);
 
-    // CodeGraph 主动索引：工具刚写入文件，立即让图谱感知最新结构
-    spawn_codegraph_index_for_files(
-        Path::new(&context.working_dir),
-        std::slice::from_ref(&full_path),
-    );
-
-    record_file_fingerprint(context, &full_path, content);
     Ok(ToolExecutionResult::success(
         "write_file",
         format!("成功写入文件: {}", full_path.display()),
@@ -5501,12 +5401,6 @@ async fn execute_edit_file(
     } else {
         summary
     };
-
-    // CodeGraph 主动索引
-    spawn_codegraph_index_for_files(
-        Path::new(&context.working_dir),
-        std::slice::from_ref(&full_path),
-    );
 
     Ok(ToolExecutionResult::success("edit_file", summary))
 }
@@ -6275,7 +6169,7 @@ async fn execute_multi_edit(
                     if file_was_stale {
                         hint.push_str(&format!("\n[过期提示] {}。", stale_hint));
                     }
-                    hint.push_str("\n【解决方案】不要重复使用相同 old_text。先用 read_file 获取最新内容，从最新内容中复制要替换的精确文本作为 old_text；文件较大时可用 read_file_lines 或 codegraph_search 定位行号。");
+                    hint.push_str("\n【解决方案】不要重复使用相同 old_text。先用 read_file 获取最新内容，从最新内容中复制要替换的精确文本作为 old_text；文件较大时可用 read_file_lines 或 search_content 定位行号。");
                     hint.push_str("\n文件前 15 行（供参考）:\n");
                     for (i, line) in original_content.lines().take(15).enumerate() {
                         hint.push_str(&format!("{:>6}\t{}\n", i + 1, line));
@@ -6703,13 +6597,6 @@ async fn execute_multi_file_edit(
         details
     );
 
-    // CodeGraph 主动索引：批量修改的文件全部重新索引
-    let edited_paths: Vec<PathBuf> = pending_writes.iter().map(|(p, _, _, _)| p.clone()).collect();
-    spawn_codegraph_index_for_files(
-        Path::new(&context.working_dir),
-        &edited_paths,
-    );
-
     Ok(ToolExecutionResult::success("multi_file_edit", summary))
 }
 
@@ -6862,12 +6749,6 @@ async fn execute_syntax_aware_edit(
         has_bom,
         context,
     )?;
-
-    // CodeGraph 主动索引
-    spawn_codegraph_index_for_files(
-        Path::new(&context.working_dir),
-        std::slice::from_ref(&full_path),
-    );
 
     Ok(ToolExecutionResult::success("syntax_aware_edit", summary))
 }
@@ -7433,6 +7314,25 @@ async fn execute_search_files(
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
     let pattern = get_pattern_arg(args)?;
+
+
+    // 🔀 双模式：有 content/grep 参数 → 内容搜索（ripgrep）；否则 → 文件名 glob
+    let content_pattern = args.get("content")
+        .or_else(|| args.get("grep"))
+        .or_else(|| args.get("search_content"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    if let Some(content_pat) = content_pattern {
+        let case_insensitive = args.get("case_insensitive").and_then(|v| v.as_bool()).unwrap_or(false);
+        let search_dir = get_optional_path_arg(args)
+            .map(|p| resolve_path(p, context))
+            .transpose()?
+            .unwrap_or_else(|| std::path::PathBuf::from(&context.working_dir));
+        if has_ripgrep() {
+            return execute_grep_with_ripgrep(&content_pat, &search_dir, args, case_insensitive).await;
+        }
+        return execute_grep_fallback(&content_pat, &search_dir, args, case_insensitive).await;
+    }
 
     let search_dir = get_optional_path_arg(args)
         .map(|p| resolve_path(p, context))

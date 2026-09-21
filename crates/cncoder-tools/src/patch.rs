@@ -6,7 +6,7 @@
 // =============================================================================
 
 use crate::error::{ToolError, ToolResult};
-use crate::executor::{has_file_been_read, read_first_hint, spawn_codegraph_index_for_files};
+use crate::executor::{has_file_been_read, read_first_hint};
 use crate::types::{ToolContext, ToolExecutionResult};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -690,10 +690,6 @@ pub async fn execute_apply_patch(
         })
         .collect();
     if !edited_paths.is_empty() {
-        spawn_codegraph_index_for_files(
-            Path::new(&context.working_dir),
-            &edited_paths,
-        );
     }
 
     let output = serde_json::to_string_pretty(&results)

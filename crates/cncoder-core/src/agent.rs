@@ -196,31 +196,7 @@ fn complete_json_brackets(input: &str) -> String {
 ///
 /// Agent 会话启动时只确保索引"已存在"，不主动 sync——避免会话内所有会话都触发 sync。
 fn run_blocking_codegraph_index(root: &std::path::Path) -> Result<(), String> {
-    use cncoder_codegraph::facade::{is_initialized, CodeGraph};
-    use cncoder_codegraph::IndexProgress;
-
-    // 已存在 db → 用 `open_self_healing` 打开：内部会探测健康度，
-    // 若已存在但损坏（如 FTS 索引损坏）会自动删除重建，而非一刀切跳过。
-    // 原实现只看 `is_initialized`（db 文件存在）就返回，导致损坏库被当成好的
-    // 反复使用，codegraph_search 全部失败、模型从此放弃 CodeGraph。
-    if is_initialized(root) {
-        let cg = CodeGraph::open_self_healing(root).map_err(|e| e.to_string())?;
-        debug!("CodeGraph 索引已存在，健康检查通过，跳过会话启动时的重复全量索引（运行时 auto_sync 持续保持新鲜）");
-        let _ = cg;
-        return Ok(());
-    }
-
-    let cg = CodeGraph::init_or_open(root).map_err(|e| e.to_string())?;
-    let r = cg
-        .index_all::<fn(&IndexProgress)>(None)
-        .map_err(|e| e.to_string())?;
-    info!(
-        "CodeGraph 首次全量索引完成: {} 文件, {} 节点, {} 边",
-        r.files_indexed, r.nodes_created, r.edges_created
-    );
-    if !r.success {
-        return Err(format!("全量索引未成功: {:?}", r.errors.first()));
-    }
+    debug!("run_blocking_codegraph_index: codegraph removed");
     Ok(())
 }
 
@@ -2918,7 +2894,7 @@ pub struct AgentLoop {
     ///
     /// 挂载在 `set_project_root`：索引就绪后启动后台监听线程，代码一改自动增量 sync，
     /// 让 repo map / 自动 RAG / codegraph_* 工具始终基于最新索引（收益点#3）。
-    codegraph_auto_sync: Option<cncoder_codegraph::AutoSyncHandle>,
+    codegraph_auto_sync: Option<()>,
 
     /// 停止提醒是否已注入（防止无限循环）
     stop_reminder_injected: bool,
@@ -5983,34 +5959,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// - 超时后本次放弃生成仓库地图，但后台线程继续构建，供后续自动 RAG 与
     ///   `codegraph_*` 工具使用。
     fn ensure_codegraph_indexed(&self) {
-        if !self.config.auto_codegraph_index {
-            debug!("auto_codegraph_index 关闭，跳过自动索引/同步");
-            return;
-        }
-        let root = self.project_root.clone();
-        let timeout = std::time::Duration::from_secs(self.config.auto_codegraph_index_timeout_secs);
-
-        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        std::thread::Builder::new()
-            .name("codegraph-auto-index".to_string())
-            .spawn(move || {
-                let result = run_blocking_codegraph_index(&root);
-                let _ = tx.send(result);
-            })
-            .map_err(|e| warn!("启动 CodeGraph 自动索引线程失败: {}", e))
-            .ok();
-
-        match rx.recv_timeout(timeout) {
-            Ok(Ok(())) => info!("CodeGraph 索引已就绪（自动初始化/同步完成）"),
-            Ok(Err(e)) => warn!(
-                "CodeGraph 自动索引/同步失败（仍可手动调用 codegraph_init）: {}",
-                e
-            ),
-            Err(_) => warn!(
-                "CodeGraph 自动索引/同步在 {}s 内未完成，本次跳过仓库地图，后台继续构建中",
-                timeout.as_secs()
-            ),
-        }
+        debug!("ensure_codegraph_indexed: codegraph removed");
     }
 
     /// 启动 CodeGraph 运行时自动监听 + 增量同步
@@ -6022,28 +5971,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     ///
     /// 若索引未就绪或启动失败则静默跳过（不影响 Agent 主流程）。
     fn start_codegraph_auto_sync(&mut self) {
-        if !self.config.auto_codegraph_index {
-            return;
-        }
-        if self.codegraph_auto_sync.is_some() {
-            return;
-        }
-        use cncoder_codegraph::facade::is_initialized;
-        let root = self.project_root.clone();
-        if !is_initialized(&root) {
-            debug!("CodeGraph 未初始化，跳过运行时自动监听");
-            return;
-        }
-        // 固定 1000ms 轮询间隔：文件系统事件经 debounce 后最多 1 秒内触发增量同步
-        // 独立于 auto_codegraph_index_timeout_secs（那是全量索引超时，与增量无关）
-        let poll_ms = 1000u64;
-        match cncoder_codegraph::spawn_auto_sync_watcher(root, poll_ms) {
-            Ok(handle) => {
-                self.codegraph_auto_sync = Some(handle);
-                info!("CodeGraph 运行时自动监听同步已启动（delay {}ms）", poll_ms);
-            }
-            Err(e) => warn!("启动 CodeGraph 运行时自动监听失败: {}", e),
-        }
+        debug!("start_codegraph_auto_sync: codegraph removed");
+        self.codegraph_auto_sync = None;
     }
 
     /// 截断签名到 max_chars 字符（按字符而非字节，避免 UTF-8 panic）
@@ -6072,155 +6001,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// - 仅包含顶级符号（Function/Method/Class/Struct/Enum/Interface/Trait/Module）
     /// - codegraph 未初始化或无数据时静默跳过
     fn generate_and_inject_repo_map(&mut self) {
-        use cncoder_codegraph::facade::{is_initialized, CodeGraph};
-        use cncoder_codegraph::types::NodeKind;
-
-        let root = &self.project_root;
-        if !is_initialized(root) {
-            debug!("Codegraph 未初始化，跳过 repo map 生成");
-            return;
-        }
-
-        let cg = match CodeGraph::open(root) {
-            Ok(cg) => cg,
-            Err(e) => {
-                debug!("打开 Codegraph 失败，跳过 repo map: {}", e);
-                return;
-            }
-        };
-
-        let files = match cg.get_files() {
-            Ok(files) if !files.is_empty() => files,
-            Ok(_) => {
-                debug!("Codegraph 无已索引文件，跳过 repo map");
-                return;
-            }
-            Err(e) => {
-                warn!("获取 Codegraph 文件列表失败: {}", e);
-                return;
-            }
-        };
-
-        let queries = cg.queries();
-        const MAX_SYMBOLS_PER_FILE: usize = 15;
-        const MAX_REPO_MAP_SIZE: usize = 4096;
-        // R11-F10: 限制处理的文件数，避免 N+1 查询在大型项目上阻塞 runtime 过久
-        // 完整修复需要添加批量查询接口 + 缓存 repo map（记录为已知性能优化项）
-        const MAX_FILES_FOR_REPO_MAP: usize = 500;
-        // 顶级符号类型（排除局部变量、参数、字段等细节符号）
-        const TOP_LEVEL_KINDS: &[NodeKind] = &[
-            NodeKind::Function,
-            NodeKind::Method,
-            NodeKind::Class,
-            NodeKind::Struct,
-            NodeKind::Enum,
-            NodeKind::Interface,
-            NodeKind::Trait,
-            NodeKind::Module,
-            NodeKind::Constant,
-            NodeKind::TypeAlias,
-        ];
-
-        let mut repo_map = String::with_capacity(2048);
-        let mut total_symbols = 0usize;
-
-        for (idx, file) in files.iter().enumerate() {
-            if repo_map.len() >= MAX_REPO_MAP_SIZE {
-                repo_map.push_str(&format!("\n... (已截断，共 {} 个文件)\n", files.len()));
-                break;
-            }
-            // R11-F10: 超过文件数上限时停止，避免 N+1 查询阻塞过久
-            if idx >= MAX_FILES_FOR_REPO_MAP {
-                repo_map.push_str(&format!("\n... (仅扫描前 {} 个文件，共 {} 个)\n", MAX_FILES_FOR_REPO_MAP, files.len()));
-                break;
-            }
-
-            let nodes = match queries.get_nodes_by_file(&file.path) {
-                Ok(nodes) => nodes,
-                Err(_) => continue,
-            };
-
-            // 过滤顶级符号并按行号排序
-            let mut top_level: Vec<_> = nodes
-                .into_iter()
-                .filter(|n| TOP_LEVEL_KINDS.contains(&n.kind))
-                .collect();
-            top_level.sort_by_key(|n| n.start_line);
-
-            if top_level.is_empty() {
-                continue;
-            }
-
-            // 每文件最多 MAX_SYMBOLS_PER_FILE 个符号
-            let top_level_total = top_level.len();
-            let truncated = top_level_total > MAX_SYMBOLS_PER_FILE;
-            let symbols: Vec<_> = top_level.into_iter().take(MAX_SYMBOLS_PER_FILE).collect();
-
-            repo_map.push_str(&format!("{}:\n", file.path));
-            for node in &symbols {
-                let kind_str = node.kind.as_str();
-                let sig = node.signature.as_deref().unwrap_or(&node.name);
-                // Bug C3 修复：原 `&sig[..77]` 是字节切片，遇到多字节 UTF-8 字符
-                // （如中文函数名/注释）会 panic。改为按字符截断。
-                let sig_display = Self::truncate_signature_safe(sig, 80);
-                repo_map.push_str(&format!("  {} {} (line {})\n", kind_str, sig_display, node.start_line));
-                total_symbols += 1;
-            }
-            if truncated {
-                let omitted = top_level_total - MAX_SYMBOLS_PER_FILE;
-                repo_map.push_str(&format!("  ... (另有 {} 个符号)\n", omitted));
-            }
-            repo_map.push('\n');
-        }
-
-        if repo_map.is_empty() {
-            // 即便仓库符号地图为空（首次索引尚未完成 / 项目无可解析符号），
-            // 也仍注入 CodeGraph 使用引导，确保模型在代码探索时始终优先选用
-            // codegraph_* 工具而非默认 grep/search_files/read_file —— 此前这里
-            // 直接 return 会导致该引导整体丢失，模型因此从不调用 codegraph。
-            debug!("Codegraph 仓库符号地图为空（无可用符号），仍注入使用引导");
-            let guidance_only = "--- 仓库符号地图 (空) ---\n\
-                 \n\
-                 ⚠️  CodeGraph 已就绪（会话自动索引 + 运行时监听自动增量同步）！全部 codegraph_* 工具可用：\n\
-                 \n\
-                 - 定位：codegraph_search / codegraph_explore / codegraph_node\n\
-                 - 影响面：codegraph_callers / codegraph_callees / codegraph_impact / codegraph_trace / codegraph_find_path\n\
-                 - 重构清理：codegraph_references / rename_symbol / extract_function / codegraph_dead_code / codegraph_circular\n\
-                 \n\
-                 处理代码问题时优先用这些工具定位与评估，比 grep/search_files 更高效精准，切忌跳过它直接 read_file。\n\
-                 若当前返回为空，说明索引仍在构建，可稍后再查或改用手动 codegraph_sync。\n".to_string();
-            self.context.builder_mut().set_repo_map_summary(guidance_only);
-            return;
-        }
-
-        let summary = format!(
-            "--- 仓库符号地图 ({} 个文件, {} 个符号) ---\n\
-             \n\
-             ⚠️  CodeGraph 已就绪（会话已自动索引 + 运行时监听自动增量同步）！全部 codegraph_* 工具可用且索引始终新鲜：\n\
-             \n\
-             - 定位：codegraph_search / codegraph_explore / codegraph_node\n\
-             - 影响面：codegraph_callers / codegraph_callees / codegraph_impact / codegraph_trace / codegraph_find_path\n\
-             - 重构清理：codegraph_references / rename_symbol / extract_function / codegraph_dead_code / codegraph_circular\n\
-             - 架构审查：codegraph_uncovered（未测试函数）/ codegraph_report（架构报告）/ codegraph_arch_diff（git 架构漂移）\n\
-             - 增量化验证：test_affected（只跑受影响测试）\n\
-             \n\
-             处理代码问题时优先用这些工具定位与评估，比 grep_search 更高效精准，切忌跳过它直接 read_file。\n\
-             代码一旦被修改，索引会自动增量更新，无需手动 codegraph_sync。\n\
-             详见系统提示中的「CodeGraph 代码图谱使用指南」。\n\
-             \n\
-             {}",
-            files.len(),
-            total_symbols,
-            repo_map.trim_end()
-        );
-
-        self.context.builder_mut().set_repo_map_summary(summary);
-        info!(
-            "已注入 Codegraph 仓库符号地图: {} 个文件, {} 个符号, {} 字符",
-            files.len(),
-            total_symbols,
-            repo_map.len()
-        );
+        debug!("generate_and_inject_repo_map: codegraph removed");
     }
 
     /// 从 codegraph 检索与用户查询相关的代码符号（D2: 自动 RAG）
@@ -6234,68 +6015,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// - 总大小限制 2KB
     /// - codegraph 未初始化或无匹配时返回 None
     fn search_codegraph_for_context(&self, user_message: &str) -> Option<String> {
-        use cncoder_codegraph::facade::{is_initialized, CodeGraph};
-        use cncoder_codegraph::types::SearchOptions;
-
-        let root = &self.project_root;
-        if !is_initialized(root) {
-            return None;
-        }
-
-        // 从用户消息中提取搜索关键词
-        let keywords = self.extract_search_keywords(user_message);
-        if keywords.is_empty() {
-            return None;
-        }
-
-        let cg = CodeGraph::open(root).ok()?;
-        let query = keywords.join(" ");
-
-        let options = SearchOptions {
-            limit: 10,
-            ..Default::default()
-        };
-
-        let results = match cg.search(&query, &options) {
-            Ok(results) if !results.is_empty() => results,
-            Ok(_) => return None,
-            Err(e) => {
-                debug!("Codegraph 搜索失败: {}", e);
-                return None;
-            }
-        };
-
-        const MAX_CONTEXT_SIZE: usize = 2048;
-        let mut context = String::with_capacity(1024);
-        context.push_str("--- 相关代码符号（Codegraph 自动检索） ---\n");
-        context.push_str("💡 这些符号可能与你的任务相关。可用 codegraph_search 精确搜索、codegraph_callers 查看调用关系、read_file 读取完整实现。\n\n");
-
-        for result in &results {
-            if context.len() >= MAX_CONTEXT_SIZE {
-                context.push_str("... (已截断)\n");
-                break;
-            }
-
-            let file = &result.node.file_path;
-            let name = &result.node.name;
-            let kind = result.node.kind.as_str();
-            let line = result.node.start_line;
-            let sig = result.node.signature.as_deref().unwrap_or(name);
-
-            // Bug C3 修复：原 `&sig[..77]` 是字节切片，遇到多字节 UTF-8 字符会 panic。
-            let sig_display = Self::truncate_signature_safe(sig, 80);
-
-            context.push_str(&format!(
-                "{} {} ({}:{}) — {}\n",
-                kind, sig_display, file, line, name
-            ));
-        }
-
-        if context.lines().count() <= 1 {
-            return None;
-        }
-
-        Some(context.trim_end().to_string())
+        debug!("search_codegraph_for_context: codegraph removed");
+        None
     }
 
     /// 从用户消息中提取搜索关键词

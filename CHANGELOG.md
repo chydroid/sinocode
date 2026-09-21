@@ -4,6 +4,33 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.348] - 2026-09-21
+
+### 精简工具集：98 → 19，保留核心能力 + 子代理并行 + 会话历史搜索
+
+**核心变更**：将内置工具从 98 个精简到 19 个，大幅降低工具 schema token 消耗（-82%），同时保留关键能力。
+
+**移除但用其他方式覆盖**：
+- codegraph 自动代码图谱集成（改为用户按需 MCP 外置）
+- 内置 MCP servers（memory / github / sqlite 外置化）
+- 大量 run_command 可替代的工具（run_python / run_js / docker_run / lint / format_code / clipboard / read_image / read_pdf / env_info 等）
+- git 子命令单独工具（git_add/commit/push/log/checkout/merge → run_command git ...）
+- web_fetch / http_request（→ run_command curl）
+- LLM 压缩摘要（compact_with_llm 禁用，改规则式 microcompact_messages）
+
+**保留的 19 个工具**：
+- 文件系统（10）：read_file, write_file（自动建父目录）, edit_file, delete_file, copy_file, move_file, apply_patch, list_directory, search_files（**双模式**：glob 文件名 + ripgrep 内容搜索）, search_content（独立 ripgrep 正则搜索）
+- Git（2）：git_diff, git_status
+- 命令执行（1）：run_command（后台 + 危险命令拦截 + 超时转后台）
+- 网络（1）：web_search（BingCN → DDG 降级）
+- 项目管理（1）：todo_write
+- 子代理（1）：run_subagents_parallel — **完整接线**（agent.rs execute_subagents_parallel_tool 205行 + SubagentManager 从 GUI 注入，降级路径有明确错误提示）
+- 会话历史（3）：search_session_history, list_sessions, read_session_history — **完整接线**（session_history_searcher 从 GUI 注入 ToolContext）
+
+**修复**：
+- registry.rs search_files 参数声明括号数量错误导致编译失败
+- executor.rs write_file 重复 record_file_fingerprint 调用
+
 ## [CLI/GUI 1.0.347] - 2026-09-20
 
 ### 修复：子代理并行 401 鉴权失败根因修复

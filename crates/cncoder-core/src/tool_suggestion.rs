@@ -202,16 +202,16 @@ impl ToolSuggestionEngine {
 
         // 代码图谱
         self.add_tool(
-            "codegraph_query",
+            "//REMOVED_CODEGRAPH//codegraph_query",
             "查询代码知识图谱",
             vec!["图谱".to_string(), "graph".to_string(), "关系".to_string(), "依赖".to_string(), "dependency".to_string(), "relation".to_string()],
-            vec!["codegraph_search".to_string()],
+            vec!["//REMOVED_CODEGRAPH//codegraph_search".to_string()],
         );
         self.add_tool(
-            "codegraph_search",
+            "//REMOVED_CODEGRAPH//codegraph_search",
             "搜索代码知识图谱",
             vec!["图谱".to_string(), "graph".to_string(), "搜索".to_string(), "search".to_string()],
-            vec!["codegraph_query".to_string()],
+            vec!["//REMOVED_CODEGRAPH//codegraph_query".to_string()],
         );
 
         // 测试
@@ -323,11 +323,11 @@ impl ToolSuggestionEngine {
         );
         self.task_keyword_tools.insert(
             "搜索".to_string(),
-            vec!["grep".to_string(), "glob".to_string(), "search_codebase".to_string(), "codegraph_search".to_string()],
+            vec!["grep".to_string(), "glob".to_string(), "search_codebase".to_string(), "//REMOVED_CODEGRAPH//codegraph_search".to_string()],
         );
         self.task_keyword_tools.insert(
             "search".to_string(),
-            vec!["grep".to_string(), "glob".to_string(), "search_codebase".to_string(), "codegraph_search".to_string()],
+            vec!["grep".to_string(), "glob".to_string(), "search_codebase".to_string(), "//REMOVED_CODEGRAPH//codegraph_search".to_string()],
         );
         self.task_keyword_tools.insert(
             "查找".to_string(),
@@ -351,19 +351,19 @@ impl ToolSuggestionEngine {
         );
         self.task_keyword_tools.insert(
             "分析".to_string(),
-            vec!["read".to_string(), "grep".to_string(), "get_symbol".to_string(), "find_references".to_string(), "codegraph_query".to_string()],
+            vec!["read".to_string(), "grep".to_string(), "get_symbol".to_string(), "find_references".to_string(), "//REMOVED_CODEGRAPH//codegraph_query".to_string()],
         );
         self.task_keyword_tools.insert(
             "analyze".to_string(),
-            vec!["read".to_string(), "grep".to_string(), "get_symbol".to_string(), "find_references".to_string(), "codegraph_query".to_string()],
+            vec!["read".to_string(), "grep".to_string(), "get_symbol".to_string(), "find_references".to_string(), "//REMOVED_CODEGRAPH//codegraph_query".to_string()],
         );
         self.task_keyword_tools.insert(
             "理解".to_string(),
-            vec!["read".to_string(), "grep".to_string(), "get_symbol".to_string(), "find_references".to_string(), "codegraph_query".to_string()],
+            vec!["read".to_string(), "grep".to_string(), "get_symbol".to_string(), "find_references".to_string(), "//REMOVED_CODEGRAPH//codegraph_query".to_string()],
         );
         self.task_keyword_tools.insert(
             "understand".to_string(),
-            vec!["read".to_string(), "grep".to_string(), "get_symbol".to_string(), "find_references".to_string(), "codegraph_query".to_string()],
+            vec!["read".to_string(), "grep".to_string(), "get_symbol".to_string(), "find_references".to_string(), "//REMOVED_CODEGRAPH//codegraph_query".to_string()],
         );
         self.task_keyword_tools.insert(
             "文档".to_string(),

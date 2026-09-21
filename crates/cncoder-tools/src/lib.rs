@@ -8,7 +8,7 @@
 
 pub mod api_doc;
 pub mod batch;
-pub mod builtin_mcp;
+// REMOVED (external MCP): // pub mod builtin_mcp;
 pub mod dep_analyzer;
 pub mod error;
 pub mod executor;
@@ -27,7 +27,6 @@ pub mod proj_struct;
 pub mod registry;
 pub mod repo_map;
 pub mod code_metrics;
-pub mod codegraph_tools;
 pub mod snippet_manager;
 pub mod test_gen;
 pub mod tool_result_store;

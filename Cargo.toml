@@ -14,7 +14,6 @@ members = [
     "crates/cncoder-tools",     # 工具系统：内置工具 + MCP 客户端
     "crates/cncoder-sandbox",   # 安全沙箱：权限控制、沙箱隔离、审计日志
     "crates/cncoder-plugins",   # 插件系统：Skills/Hooks/Subagents/Commands
-    "crates/cncoder-codegraph", # 代码知识图谱：tree-sitter 解析 + SQLite 图存储
     "crates/cncoder-cli",       # CLI 界面：终端交互、命令解析
     "crates/cncoder-server",    # 本地 HTTP 服务：供 GUI 调用的后端服务
     "gui/src-tauri",            # Tauri GUI 桌面应用
@@ -29,7 +28,7 @@ resolver = "2"
 # 下次发版只改这里一行
 # =============================================================================
 [workspace.package]
-version = "1.0.347"
+version = "1.0.348"
 edition = "2021"
 authors = ["CnCoder Team"]
 license = "Apache-2.0"
@@ -153,7 +152,6 @@ cncoder-models = { path = "crates/cncoder-models" }
 cncoder-tools = { path = "crates/cncoder-tools" }
 cncoder-sandbox = { path = "crates/cncoder-sandbox" }
 cncoder-plugins = { path = "crates/cncoder-plugins" }
-cncoder-codegraph = { path = "crates/cncoder-codegraph" }
 
 # =============================================================================
 # 全局 Profile 配置

@@ -69,7 +69,6 @@ cncoder-models = { workspace = true }
 cncoder-tools = { workspace = true }
 cncoder-sandbox = { workspace = true }
 cncoder-plugins = { workspace = true }
-cncoder-codegraph = { workspace = true }
 
 # 进程标题设置（跨平台，proctitle::set_title）
 # Linux/macOS 修改 argv[0]；Windows 设置控制台窗口标题

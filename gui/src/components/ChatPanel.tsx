@@ -5047,7 +5047,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             ))}
           </div>
         )}
-        <div className={`relative flex-1 min-h-0 flex flex-col ${inputExpanded ? "min-h-[200px]" : "min-h-[88px]"}`}>
+        <div className={`relative flex-1 min-h-0 flex flex-col ${inputExpanded ? "min-h-[200px]" : "min-h-[100px]"}`}>
           {slashOpen && slashSuggestions.length > 0 && (
             <div className="absolute bottom-full left-0 right-0 mb-1 max-h-48 overflow-auto bg-surface border border-border rounded shadow-lg z-50">
               {slashSuggestions.map((s, i) => (
@@ -5143,7 +5143,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             className={`input w-full resize-none flex-1 min-h-0 overflow-y-auto leading-relaxed ${inputExpanded ? "" : ""}`}
           />
           {/* 底部工具栏：引用 / @ / 图片 / 模型选择 / 发送 */}
-          <div className="flex items-center justify-between shrink-0 pt-1 mt-0.5 border-t border-border/40">
+          <div className="flex items-center justify-between shrink-0 pt-1 mt-0.5">
             <div className="flex items-center gap-1">
               <button
                 type="button"
