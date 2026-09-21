@@ -4,6 +4,96 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.353] - 2026-09-21
+
+### Pi 级对比分析：确认 cncoder 架构已对齐 Pi，记录差距给后续迭代
+
+**核心结论**：经过对 `E:\develop\cncoder-ref\pi`（earendil-works/pi）三大核心机制的深度对比，**cncoder 已经在架构层面做了 Pi 级的大部分准备工作**。本轮没有新增代码改动，而是完成了系统性的差距分析。
+
+---
+
+### 对比发现：已对齐的能力
+
+| 维度 | Pi 做法 | cncoder 实现 | 结论 |
+|------|---------|-------------|------|
+| **timestamp 稳定化** | Message 有 timestamp，但 API 层显式挑选字段剥离 | ChatMessage 所有构造器默认 timestamp_secs=None；Serialize skip_serializing_if=is_none | ✅ 已对齐（v1.0.351） |
+| **系统提示词日期** | 会话固定时间，非每次推理 Utc::now() | session_created_at.format("%Y-%m-%d")，注入 semi_parts | ✅ 已对齐 |
+| **System Prompt 分层** | XML tag sections（preamble/tools/rules/cwd...），独立可替换 | Tier1 静态前缀（compute_static_hash 检测）+ Tier2 半动态中段 + Tier3 动态后缀，三条独立 system 消息 | ✅ 架构等效 |
+| **增量构建** | buildSystemPromptSections + diff sections | build_system_message_incremental + last_system_build 缓存 | ✅ 等效 |
+| **Tier1 变化检测** | （Pi 隐式通过 sections diff） | compute_static_hash() 哈希检测，不变跳过重建 | ✅ 更显式 |
+| **本地缓存** | 无（纯 provider 端） | PromptCache::with_default_dir(100) | ✅ cncoder 额外多一层 |
+| **keepRecentTokens 策略** | 默认 20k token 倒序累积确定 cut point | TokenBudget RECENT_TAIL_BUDGET_RATIO 预算制 verbatim tail | ✅ 等效 |
+
+---
+
+### 对比发现：存在差距（留给后续迭代）
+
+| 维度 | Pi 实现 | cncoder 现状 | 差距规模 | 落地难度 |
+|------|---------|-------------|---------|---------|
+| **Compaction LLM 结构化摘要** | ✅ 固定格式（Goal/Progress/Key Decisions）+ 迭代式更新（UPDATE_SUMMARIZATION_INSTRUCTIONS）+ `cacheRetention: "none"` 一次性 | **DISABLED**！compact_with_llm 直接返回 Ok(false)，只有规则式微压缩 + assemble_prepared_digest_summary 预生成摘要拼装 | 大 | 极高（重新实现 LLM compaction 引擎） |
+| **Cache Warmer 主动刷新** | ✅ prompt cache TTL 90% 时发 maxTokens:1 刷新；经济性决策 continuationProbability * missCost - warmCost ≥ $0.05 | 完全没有 | 大 | 高（需要 provider API 支持 + 定时器 + 成本模型） |
+| **Compaction 请求 cacheRetention** | compaction 请求显式设 `cacheRetention: "none"`（一次性，不污染 prompt cache） | 未区分，所有请求同样处理 | 中 | 中低（provider 层加选项透传） |
+| **CompactionEntry 文件跟踪** | details.readFiles + details.modifiedFiles 累积追踪 | cncoder-core 有 auto_compact_threshold 但 compaction 记录格式不同 | 小 | 低 |
+
+---
+
+### Pi Compaction 核心机制详解（摘自 compaction.md + compaction.ts）
+
+**为什么 Pi 不会有 "compaction makes model dumber" 问题**：
+1. **迭代式更新而非从零生成**：
+   ```
+   // Pi 的 UPDATE_SUMMARIZATION_INSTRUCTIONS 提示词
+   // "Update the existing structured summary with new information. RULES:
+   //  - PRESERVE all previous Goals/Progress/Key Decisions
+   //  - UPDATE the Progress section: move items from In Progress to Done
+   //  - ADD only new decisions, never overwrite old ones"
+   ```
+2. **固定结构化格式**：
+   ```markdown
+   ## Goal
+   ## Progress
+   ### Done
+   ### In Progress
+   ## Key Decisions
+   - **[Decision]**: [Brief rationale] (preserve all previous, add new)
+   ```
+3. **summary 请求标记为一次性**：`cacheRetention: "none"`，不污染 provider prompt cache
+
+**Compaction 触发条件**：`contextTokens > contextWindow - reserveTokens`（reserve 默认 16384 token）
+
+---
+
+### Pi Cache Warmer 核心机制详解（摘自 cache-warmer.ts）
+
+**触发时机**：prompt cache TTL 到 90% 时（`getCacheWarmingDelayMs: ttlMs * 0.9`）
+
+**经济性决策（$0.05 门槛）**：
+```
+warmCost = price(cacheRead + 1 output token)
+missCost = price(full prompt on cache miss)
+continuationProbability = idle 时 0.15，streaming 时更高
+expectedSavings = continuationProbability * missCost - warmCost
+→ 只有 expectedSavings ≥ $0.05 才发刷新请求
+```
+
+**刷新方式**：发送与上一次请求**完全相同的 context + maxTokens: 1**，利用 provider 自动前缀缓存命中 prompt cache
+
+---
+
+### 代码质量安全验证
+
+本轮运行 cargo check + 全局搜索确认：
+1. ✅ 所有 Utc::now() / Local::now() 调用都在内部状态跟踪（updated_at / created_at_ms / CompactionEvent timestamp），不泄漏进 API 请求体
+2. ✅ 系统提示词日期使用 session_created_at（会话固定），不是 Utc::now()
+3. ✅ Tier1 static_system 构建不包含任何每次变化的变量
+4. ✅ few-shot 示例的 tool_call_id 是硬编码的稳定字符串
+
+---
+
+**改动文件**：CHANGELOG.md + 版本号三文件（零代码改动）
+
+**版本号 1.0.352 → 1.0.353**
+
 ## [CLI/GUI 1.0.352] - 2026-09-21
 
 ### 子代理 + 收敛提示 + 时间标识：实测日志驱动的调优
