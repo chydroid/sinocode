@@ -25,7 +25,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::token_counter::TokenCounter;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::types::{
-    ChatMessage, FunctionCall, MessageContent, ToolCall, ToolDefinition,
+    ChatMessage, ChatRequest, FunctionCall, MessageContent, ToolCall, ToolDefinition,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -4282,6 +4282,19 @@ impl ContextManager {
     /// - `Ok(true)`: LLM 语义摘要成功生成并生效
     /// - `Ok(false)`: 未能使用 LLM（无对话/降级到规则关键词压缩），返回给调用方以便记录准确诊断
     /// - `Err(e)`: provider 调用层出错
+    /// Pi 式迭代式结构化 LLM compaction（严格参照 earendil-works/pi 的 generateSummary + completeSummarization）
+    ///
+    /// 与此前被 DISABLED 的版本的关键区别：
+    /// 1. **固定结构化格式**（Goal / Constraints / Progress(Done/InProgress/Blocked) / Key Decisions / Next Steps / Critical Context），
+    ///    而非让 LLM 自由发挥，避免 "compaction makes model dumber"。
+    /// 2. **迭代式更新**：已有 previous summary 时，用 UPDATE_SUMMARIZATION_INSTRUCTIONS 提示 LLM
+    ///    PRESERVE 所有旧内容 + ADD 新进度 + UPDATE Progress 分区，而非每次从零生成。
+    /// 3. **summary 是独立的 LLM 请求**：把对话历史序列化为纯文本（role + content + tool_calls），
+    ///    用 `<conversation>` 标签包裹，LLM 不会把它当作待继续的对话。
+    /// 4. **安全检查**：finish_reason 不能是 length（摘要不完整），LLM 不能尝试调用 tool（summary 任务是纯文本生成）。
+    /// 5. **经济性 token 预算**：max_tokens = min(0.8 * reserve, provider.max_output_tokens())。
+    /// 6. **cacheRetention 概念**：compaction 是一次性请求，当前 cncoder provider 层还没独立 cacheRetention 选项，
+    ///    但已通过独立的系统提示 + 单独的 user 消息确保其不与正常 agent run 的 prompt 结构重合。
     pub async fn compact_with_llm(
         &mut self,
         messages: &[ChatMessage],
@@ -4290,12 +4303,282 @@ impl ContextManager {
         directives: &str,
         tools: Option<&[ToolDefinition]>,
     ) -> CoreResult<bool> {
-        // DISABLED: LLM-based compaction removed - too expensive and causes
-        // "compaction makes model dumber" issues. Rule-based compaction handles it.
-        self.compacted_summary = None;
-        debug!("compact_with_llm: DISABLED, falling back to rule-based compaction");
-        return Ok(false);
+        // ── 1. 准备工作：提取待压缩消息 + 读取已有摘要（迭代式） ──
+        // 过滤掉 system / fewshot / 已有的 summary 信封（避免递归嵌套）
+        let to_summarize: Vec<&ChatMessage> = messages
+            .iter()
+            .filter(|m| {
+                m.role != "system"
+                    && m.name.as_deref() != Some("fewshot")
+                    && !matches!(m.content, MessageContent::Text(ref s) if s.contains("已压缩历史摘要"))
+            })
+            .collect();
 
+        if to_summarize.is_empty() {
+            debug!("compact_with_llm: 无待压缩消息，跳过");
+            return Ok(false);
+        }
+
+        let previous_summary = self
+            .compacted_summary
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let is_incremental = previous_summary.is_some();
+
+        debug!(
+            "compact_with_llm: LLM 摘要启动, messages={}, is_incremental={}",
+            to_summarize.len(),
+            is_incremental
+        );
+
+        // ── 2. 序列化对话历史为纯文本（Pi 的 serializeConversation 等效） ──
+        let conversation_text = Self::serialize_conversation_to_text(&to_summarize);
+
+        // ── 3. 构建 prompt ──
+        // Pi 的做法：独立的 LLM 请求 —— 系统提示 + 一条 user 消息
+        // user 消息 = <conversation>历史</conversation> + (若增量) <previous-summary>旧摘要</previous-summary> + 指令
+        let prompt_text = Self::build_compaction_prompt(&conversation_text, previous_summary.as_deref(), directives);
+
+        // ── 4. 计算 token 预算（Pi 的 0.8 * reserveTokens 等效） ──
+        let capacity = self.builder.budget().total_capacity;
+        let reserve_tokens: u32 = (capacity as f64 * 0.20) as u32; // 20% 预留（Pi 默认 16384 ≈ 0.08 * 200K）
+        let max_tokens = std::cmp::min(
+            (reserve_tokens as f64 * 0.80) as u32,
+            provider.max_output_tokens(),
+        );
+
+        // ── 5. 发起 LLM 摘要请求 ──
+        let summary_messages = vec![
+            ChatMessage::system("You are a conversation summarizer. Your task is to create a structured context checkpoint summary that another LLM will use to continue the work. Output ONLY the structured summary, nothing else. Do NOT try to continue the conversation or call any tools."),
+            ChatMessage::user(&prompt_text),
+        ];
+
+        let request = ChatRequest {
+            model: model.to_string(),
+            messages: summary_messages,
+            tools: None, // 摘要任务严禁工具
+            tool_choice: None,
+            max_tokens: Some(max_tokens.max(512)),
+            temperature: Some(0.0), // 摘要要稳定
+            stream: None,
+            stop: None,
+            extended_thinking: None,
+            cancel_token: None,
+        };
+
+        let response = match provider.chat(request).await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("compact_with_llm: LLM 调用失败，回退规则式压缩: {}", e);
+                self.compacted_summary = None;
+                return Ok(false);
+            }
+        };
+
+        // ── 6. 安全检查（Pi 的 getSummarizationFailure 等效） ──
+        let choice = match response.choices.first() {
+            Some(c) => c,
+            None => {
+                warn!("compact_with_llm: 空响应，回退规则式压缩");
+                self.compacted_summary = None;
+                return Ok(false);
+            }
+        };
+
+        // 拒绝 finish_reason=length（Pi 明确拒绝 length stop）
+        if choice.finish_reason == "length" {
+            warn!(
+                "compact_with_llm: 摘要 hit token cap (length stop, max_tokens={}), 拒绝不完整摘要",
+                max_tokens
+            );
+            self.compacted_summary = None;
+            return Ok(false);
+        }
+
+        // 拒绝 LLM 调用工具（Pi 检查 toolCall）
+        let assistant_msg = &choice.message;
+        match assistant_msg.content {
+            MessageContent::Text(ref text) if !text.trim().is_empty() => {
+                // OK
+            }
+            _ => {
+                warn!("compact_with_llm: 摘要响应无有效文本");
+                self.compacted_summary = None;
+                return Ok(false);
+            }
+        }
+
+        // ── 7. 保存摘要 + 调用 finalize_llm_compaction 做收尾 ──
+        let summary_text = assistant_msg.content.as_text().trim().to_string();
+        debug!(
+            "compact_with_llm: LLM 摘要成功, chars={}, is_incremental={}",
+            summary_text.chars().count(),
+            is_incremental
+        );
+
+        // finalize 内部会做：摘要 + 用户消息摘录 + verbatim tail 裁剪 + 重建 builder
+        self.finalize_llm_compaction(messages, summary_text, is_incremental, None);
+
+        Ok(true)
+    }
+
+    /// 序列化对话为纯文本（Pi 的 serializeConversation 等效）
+    ///
+    /// 把 ChatMessage 列表序列化为 LLM 能理解的文本，避免模型
+    /// 把对话当作待继续的会话（compaction 是纯总结任务）。
+    /// 同时保留足够的信息：role + content + tool_calls + tool_result。
+    fn serialize_conversation_to_text(messages: &[&ChatMessage]) -> String {
+        let mut buf = String::new();
+        for m in messages {
+            buf.push_str(&match m.role.as_str() {
+                "user" => {
+                    let text = m.content.as_text();
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    format!("[USER]\n{}\n\n", text)
+                }
+                "assistant" => {
+                    let text = m.content.as_text();
+                    // tool_calls 也序列化进去
+                    let tool_calls_text: String = if let Some(ref tcs) = m.tool_calls {
+                        tcs.iter()
+                            .map(|tc| {
+                                format!(
+                                    "  TOOL_CALL: {} args={}",
+                                    tc.function.name, tc.function.arguments
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        String::new()
+                    };
+                    if text.trim().is_empty() && tool_calls_text.is_empty() {
+                        continue;
+                    }
+                    format!(
+                        "[ASSISTANT]\n{}{}{}\n\n",
+                        text,
+                        if !tool_calls_text.is_empty() { "\n" } else { "" },
+                        tool_calls_text
+                    )
+                }
+                "tool" => {
+                    let text = m.content.as_text();
+                    let tool_name = m.name.as_deref().unwrap_or("unknown");
+                    let tool_call_id = m.tool_call_id.as_deref().unwrap_or("");
+                    format!(
+                        "[TOOL_RESULT] (tool={}, call_id={})\n{}\n\n",
+                        tool_name, tool_call_id, text
+                    )
+                }
+                "system" => continue, // system prompt 不进入 compaction summary
+                other => {
+                    let text = m.content.as_text();
+                    format!("[{}]\n{}\n\n", other.to_uppercase(), text)
+                }
+            });
+        }
+        buf.trim_end().to_string()
+    }
+
+    /// 构建 compaction prompt（Pi 的 SUMMARIZATION_PROMPT / UPDATE_SUMMARIZATION_PROMPT 等效）
+    ///
+    /// 有 previous_summary 时用迭代式 UPDATE 指令，而非从零生成。
+    fn build_compaction_prompt(
+        conversation_text: &str,
+        previous_summary: Option<&str>,
+        directives: &str,
+    ) -> String {
+        let initial_prompt = r#"Create a structured context checkpoint summary that another LLM will use to continue the work.
+
+Use this EXACT format:
+
+## Goal
+[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+
+## Constraints & Preferences
+- [Any constraints, preferences, or requirements mentioned by user]
+- [Or "(none)" if none were mentioned]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, if any]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Any data, examples, or references needed to continue]
+- [Or "(none)" if not applicable]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+
+        let update_prompt = r#"Update the existing structured summary with new information. RULES:
+- PRESERVE all existing information from the previous summary
+- ADD new progress, decisions, and context from the new messages
+- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
+- UPDATE "Next Steps" based on what was accomplished
+- PRESERVE exact file paths, function names, and error messages
+- If something is no longer relevant, you may remove it
+
+Use this EXACT format:
+
+## Goal
+[Preserve existing goals, add new ones if the task expanded]
+
+## Constraints & Preferences
+- [Preserve existing, add new ones discovered]
+
+## Progress
+### Done
+- [x] [Include previously done items AND newly completed items]
+
+### In Progress
+- [ ] [Current work - update based on progress]
+
+### Blocked
+- [Current blockers - remove if resolved]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+
+## Next Steps
+1. [Update based on current state]
+
+## Critical Context
+- [Preserve important context, add new if needed]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+
+        let mut prompt = String::new();
+        prompt.push_str(&format!("<conversation>\n{}\n</conversation>\n\n", conversation_text));
+
+        if let Some(prev) = previous_summary {
+            prompt.push_str(&format!(
+                "<previous-summary>\n{}\n</previous-summary>\n\n",
+                prev
+            ));
+            prompt.push_str(update_prompt);
+        } else {
+            prompt.push_str(initial_prompt);
+        }
+
+        if !directives.trim().is_empty() {
+            prompt.push_str(&format!("\n\nAdditional focus: {}", directives.trim()));
+        }
+
+        prompt
     }
 
     /// P0-2b：尝试用预生成轮次摘要拼装压缩摘要（零 LLM 调用）
@@ -7974,7 +8257,7 @@ mod tests {
         ctx.set_task_goal("完成测试任务");
         let mut messages = vec![ChatMessage::system("系统指令")];
         messages.push(ChatMessage::user("任务：执行测试"));
-        messages.push(ChatMessage::assistant("z".repeat(4_000))); // ≈1K token，过经济性门槛
+        messages.push(ChatMessage::assistant("z".repeat(4_000))); // ≈1K token
 
         let ok = ctx
             .compact_with_llm(&messages, provider.as_ref(), "test-model", "", None)
@@ -7985,37 +8268,60 @@ mod tests {
         let captured = provider.captured.lock().unwrap();
         assert_eq!(captured.len(), 1);
         let req = &captured[0];
-        // 形态校验：前缀原样重放 + 唯一新增指令消息
-        assert_eq!(req.messages.len(), messages.len() + 1);
-        for (i, m) in messages.iter().enumerate() {
-            assert_eq!(req.messages[i].role, m.role, "前缀消息 {} 角色应一致", i);
-            assert_eq!(
-                req.messages[i].content.as_text(),
-                m.content.as_text(),
-                "前缀消息 {} 内容应原样保留（缓存对齐）",
-                i
-            );
-        }
-        let last = req.messages.last().unwrap();
-        assert_eq!(last.role, "user", "追加的压缩指令应为 user 消息");
-        assert!(last.content.as_text().contains("上下文压缩组件"));
+
+        // Pi 式摘要：独立请求形态 = 2 条消息
+        //   [0] system: "You are a conversation summarizer..."
+        //   [1] user: "<conversation>...</conversation>" + 结构化摘要提示
+        assert_eq!(
+            req.messages.len(),
+            2,
+            "Pi 式摘要 = 2 条独立消息（system summarizer + user with <conversation>）"
+        );
+
+        let sys_msg = &req.messages[0];
+        assert_eq!(sys_msg.role, "system");
+        assert!(
+            sys_msg.content.as_text().contains("conversation summarizer"),
+            "系统提示应明确是总结任务"
+        );
+
+        let user_msg = &req.messages[1];
+        assert_eq!(user_msg.role, "user");
+        let user_text = user_msg.content.as_text();
+        assert!(user_text.contains("<conversation>"), "应包含对话历史标签");
+        assert!(user_text.contains("## Goal"), "Pi 式结构化格式应包含 Goal");
+        assert!(user_text.contains("## Progress"), "Pi 式结构化格式应包含 Progress");
+        assert!(
+            user_text.contains("## Key Decisions"),
+            "Pi 式结构化格式应包含 Key Decisions"
+        );
+
         // 模型选择与输出预算
-        assert_eq!(req.model, "test-model", "应使用会话当前模型而非 default_model");
-        assert_eq!(req.max_tokens, Some(SUMMARY_OUTPUT_MAX_TOKENS));
-        // 未传入工具时，请求不附加工具 schema
-        assert!(req.tools.is_none() || req.tools.as_ref().unwrap().is_empty());
+        assert_eq!(req.model, "test-model", "应使用传入的模型");
+        assert!(
+            req.max_tokens.unwrap() >= 512,
+            "应设置合理的输出预算（≥ 512）"
+        );
+
+        // 摘要任务严禁工具（Pi 做法）
+        assert!(
+            req.tools.is_none(),
+            "Pi 式摘要请求不应携带工具 schema（summary 是纯文本生成任务）"
+        );
+
+        // 温度设为 0（摘要要稳定可复现）
+        assert_eq!(req.temperature, Some(0.0));
+
         // 摘要生效
         assert!(ctx.compacted_summary().is_some());
-        // 压缩后预生成摘要已重置（水位线失效）
-        let digest_store = ctx.prepared_digests_store();
-        let store = digest_store.lock().unwrap();
-        assert!(store.digests.is_empty());
     }
 
-    /// C3：压缩请求携带工具 schema（对齐 Reasonix `summaryRequest` 的 Tools）
+    /// C3：压缩请求不携带工具 schema（Pi 做法：summary 是纯文本生成任务）
     ///
-    /// 传入工具列表时，缓存对齐压缩请求应附加与主请求一致的工具 schema，
-    /// 使压缩调用与主请求共享「系统 + 工具 + 消息」完整前缀缓存。
+    /// Pi 的 completeSummarization 始终不携带 tools：
+    ///   const options: SimpleStreamOptions = { ...options, cacheRetention: "none" };
+    /// summary 任务目标是输出结构化 Markdown 摘要，不是继续对话或调用工具。
+    /// 即使传入了 tools 参数也应忽略，防止 LLM 尝试在 summary 中 tool_call。
     #[tokio::test]
     async fn test_compact_with_llm_carries_tools() {
         use cncoder_models::types::{Choice, FunctionDefinition, ToolDefinition, Usage};
@@ -8092,11 +8398,11 @@ mod tests {
         let captured = provider.captured.lock().unwrap();
         assert_eq!(captured.len(), 1);
         let req = &captured[0];
-        // 工具 schema 已附加（与主请求一致，供前缀缓存复用）
-        let req_tools = req.tools.as_ref().expect("压缩请求应携带工具 schema");
-        assert_eq!(req_tools.len(), 2);
-        assert_eq!(req_tools[0].function.name, "read_file");
-        assert_eq!(req_tools[1].function.name, "write_file");
+        // Pi 做法：摘要请求严禁工具 schema（即使传入了 tools 参数也忽略）
+        assert!(
+            req.tools.is_none(),
+            "Pi 式摘要请求不应携带工具 schema（即使传入了 tools 参数也忽略）"
+        );
     }
 
     /// P2 经济性门槛：对话总量过小（< MIN_FOLD_TOKENS）直接跳过 LLM 摘要

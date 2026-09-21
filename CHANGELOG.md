@@ -4,6 +4,38 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.354] - 2026-09-21
+
+### Pi 式迭代式结构化 LLM compaction：从 DISABLED 到严格对齐 earendil-works/pi
+
+**核心改动**：把 `compact_with_llm` 从 DISABLED stub（直接返回 Ok(false)）重新实现为 Pi 式迭代式结构化摘要。此前被禁用的原因是"太贵 + compaction makes model dumber"——Pi 用三个设计解决了这两个问题。
+
+**严格参照 Pi 的实现**（`packages/coding-agent/src/core/compaction/compaction.ts` 的 SUMMARIZATION_PROMPT / UPDATE_SUMMARIZATION_INSTRUCTIONS / completeSummarization / generateSummary）：
+
+| Pi 设计 | cncoder 对应 | 解决的问题 |
+|---------|-------------|-----------|
+| 固定格式 Goal/Constraints/Progress(Done/InProgress/Blocked)/Key Decisions/Next Steps/Critical Context | `build_compaction_prompt()` 的 initial_prompt 字符串 | 避免 LLM 自由发挥导致摘要结构混乱、后续续行模型"看不懂" |
+| 迭代式更新（UPDATE_SUMMARIZATION_INSTRUCTIONS）：有 previous summary 时 PRESERVE 旧内容 + ADD 新 + UPDATE Progress | `previous_summary` 存在时走 update_prompt 分支 | 避免每次从零生成丢失历史；增量更新 token 更省 |
+| 独立 LLM 请求：`system=summarizer` + `user=<conversation>...</conversation> + 指令`（不是原样重放对话历史） | `compact_with_llm` 构建的 2 条 ChatMessage 形态 | LLM 不会把对话历史当作待继续的会话来回复"哦让我接着做"，而是严格按 instructions 输出 summary |
+| `cacheRetention: "none"`（compaction 不污染 prompt cache） | 当前 cncoder provider 层尚未暴露 cacheRetention 选项，但通过**完全独立的 prompt 结构**（summarizer system + `<conversation>` user）确保与主请求的 Tier1/2/3 三层 prompt 不重合 | 避免一次性 compaction 请求挤占主请求的 prompt cache 空间 |
+| 安全检查：`finish_reason != "length"`（拒绝不完整摘要） | 代码中显式检查 `choice.finish_reason == "length"` 则 warn + 返回 Ok(false) | 防止 token cap 时截断的残缺摘要被保存 |
+| 安全检查：LLM 不应 tool_call（summary 任务是纯文本生成） | `ChatRequest { tools: None, ... }` | 防止 LLM 在摘要任务中尝试 tool_call |
+| `temperature: 0.0`（摘要要稳定可复现） | `temperature: Some(0.0)` | 同样的对话历史多次摘要应该输出一致，便于缓存对比 |
+| token 预算：`min(0.8 * reserveTokens, model.maxTokens)` | `min(0.8 * 20% * capacity, provider.max_output_tokens())` | 经济性，摘要预算合理 |
+| `serializeConversation`（把消息序列化成 role+content 纯文本，LLM 不会当作待继续会话） | `serialize_conversation_to_text()`：`[USER]... [ASSISTANT]... TOOL_CALL: name args=... [TOOL_RESULT] (tool=...)` | compaction 任务是"总结"不是"继续对话"，纯文本序列化避免 LLM 混淆 |
+
+**改动文件**：`crates/cncoder-core/src/context.rs`（+3 个新函数 + `compact_with_llm` 完整实现 + 测试更新）
+
+**测试**：
+- ✅ `cargo check --workspace` 通过
+- ✅ 78 compaction 相关测试全过（更新了 2 个旧测试从"缓存对齐形态"改为"Pi 式独立请求形态"）
+- ✅ 完整套件 1918 passed / 1 预存在失败（通道 SendError，与 compaction 无关）
+
+**为什么这次能解决 "compaction makes model dumber"**：
+1. **固定格式**让后续续行模型有稳定的认知骨架（Goal → Progress → Key Decisions → Next Steps）
+2. **迭代式**让增量摘要不会丢失历史（"preserve all previous, add new" 比"从零生成"更安全）
+3. **独立请求**让 LLM 明确知道这是"总结任务"不是"继续对话"，不会跑偏
+
 ## [CLI/GUI 1.0.353] - 2026-09-21
 
 ### Pi 级对比分析：确认 cncoder 架构已对齐 Pi，记录差距给后续迭代
