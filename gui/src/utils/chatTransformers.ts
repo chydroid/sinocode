@@ -121,24 +121,58 @@ function pushCompactionItem(items: ChatDisplayItem[], event: AgentStreamEvent): 
 }
 
 /// 为 ChatDisplayItem 生成稳定 ID（用于 React key 和 Virtuoso）
+///
+/// v1.0.349 重写：彻底消除 index 依赖。
+/// 旧实现对 user/assistant/error/warning 等全部用 `${type}-${index}`，
+/// Virtuoso 虚拟化卸载/重挂时配合流式 token 高频更新导致 key 漂移，
+/// 触发滚轮滚动时内容无限重复。
+/// 新实现对每种 item 用其固有字段生成稳定 key：
+///  - assistant 无 timestamp → streaming bubble，固定 key（renderItems 末尾临时项）
+///  - assistant 有 timestamp → timestamp + content hash
+///  - user → timestamp + content hash
+///  - task_summary / compaction_summary / iteration_progress → 内容 hash
+///  - tool_call / ask_user → call_id（已有）
+///  - process_collapse → 子项级联哈希（已有）
+///  - 其余（error/warning/system/approval/permission）→ 内容 hash
 export function getItemId(item: ChatDisplayItem, index: number): string {
-  if (item.type === "tool_call") {
-    return `tc-${item.call_id || index}`;
+  switch (item.type) {
+    case "tool_call":
+      return `tc-${item.call_id || index}`;
+    case "ask_user":
+      return `ask-${item.call_id || index}`;
+    case "process_collapse": {
+      const childSig = item.children.map((c) => getItemId(c, 0)).join("|");
+      return `pc-${hashString(childSig)}x${item.children.length}`;
+    }
+    case "assistant":
+      // 无 timestamp = 流式阶段临时 bubble（renderItems 末尾追加），用固定 key
+      if (!item.timestamp) return "streaming-bubble";
+      // 有 timestamp = 已 flush 的正式消息，timestamp + content hash 稳定
+      return `a-${item.timestamp}-${hashString(item.content.slice(0, 200))}`;
+    case "user": {
+      const ts = item.timestamp ?? "";
+      return `u-${ts}-${hashString(item.content.slice(0, 200))}`;
+    }
+    case "error":
+      return `err-${hashString(item.content.slice(0, 200))}`;
+    case "warning":
+      return `warn-${hashString(item.content.slice(0, 200))}`;
+    case "system":
+      return `sys-${hashString(item.content.slice(0, 200))}`;
+    case "approval":
+      return `appr-${hashString(JSON.stringify(item.tools.slice(0, 3)))}`;
+    case "permission":
+      return `perm-${hashString(JSON.stringify(item.tools.slice(0, 3)))}`;
+    case "task_summary":
+      // 用 index + 类型前缀；task_summary 由 done 事件固定在消息流位置，渲染中不会漂移
+      return `summary-${index}`;
+    case "iteration_progress":
+      return `iter-${item.current}/${item.max}-${hashString(item.content.slice(0, 100))}`;
+    case "compaction_summary":
+      return `compact-${hashString(item.header + "|" + item.body.slice(0, 200))}`;
+    default:
+      return `${(item as any).type}-${index}`;
   }
-  if (item.type === "ask_user") {
-    return `ask-${item.call_id || index}`;
-  }
-  if (item.type === "process_collapse") {
-    // v1.0.343 关键修复：旧实现用位置 key `pc-${index}`，折叠/展开或数组长度变化时
-    // key 漂移，Virtuoso 按新 key 创建全新虚拟项（默认从顶部布局）→ 滚轮滚动时
-    // 反复出现"某个工具卡片无限重复"的视觉假象（Bug A）。
-    // 新 key 完全由子项内容级联哈希派生（各子项 getItemId 串联后 djb2 哈希），
-    // 跨渲染/跨会话重载稳定；不同轮次的子项序列各异（call_id 不同），不会碰撞。
-    const childSig = item.children.map((c) => getItemId(c, 0)).join("|");
-    return `pc-${hashString(childSig)}x${item.children.length}`;
-  }
-  // 使用 index + type 作为后备，保证跨流式追加时的稳定性
-  return `${item.type}-${index}`;
 }
 
 /// 稳定字符串哈希（djb2，base36 输出）——用于生成消息锚点 ID，跨渲染保持稳定

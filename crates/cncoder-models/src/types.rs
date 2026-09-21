@@ -314,13 +314,13 @@ pub struct ChatMessage {
     #[serde(default, alias = "reasoning")]
     pub reasoning_content: Option<String>,
 
-    /// R30 严重修复：消息创建时间戳（Unix 秒）。
+    /// 消息创建时间戳（Unix 秒）。
     ///
-    /// GUI 版本恢复会话历史时，若此缺失，每条消息的时间都会变成"打开时间"
-    /// （前端用 new Date() 兜底），导致用户看不到消息真实的创建先后。
-    /// 所有 ChatMessage 构造器（user/system/assistant/tool/assistant_with_tools）
-    /// 都会自动写入 Utc::now().timestamp()；反序列化旧会话无该字段时自动填 None
-    /// （serde default 兼容），GUI 再兜底显示即可。
+    /// **不参与 API 请求序列化**——设为 None 时不输出（skip_serializing_if），
+    /// 构造器默认写入 None 以保持输入稳定、提升 provider 自动前缀缓存命中率。
+    /// GUI 显示时间从 session_store 的创建时间或每条消息在列表中的位置获取。
+    /// 会话持久化/反序列化时，如果 JSON 中有 timestamp_secs 字段（兼容旧会话），
+    /// 会被自动加载；新构造的消息不再写入此值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp_secs: Option<u64>,
 }
@@ -388,7 +388,9 @@ impl Default for ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
+            // timestamp_secs 默认为 None——不参与 API 请求序列化，保持输入稳定以提升 provider 前缀缓存命中率。
+            // GUI 显示需要时间戳时从会话持久化层（session_store 的创建时间）获取，不从每条消息读取。
+            timestamp_secs: None,
         }
     }
 }
@@ -403,7 +405,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
+            timestamp_secs: None,
         }
     }
 
@@ -416,7 +418,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
+            timestamp_secs: None,
         }
     }
 
@@ -429,7 +431,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
+            timestamp_secs: None,
         }
     }
 
@@ -442,7 +444,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
+            timestamp_secs: None,
         }
     }
 
@@ -455,7 +457,7 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id.into()),
             name: None,
             reasoning_content: None,
-            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
+            timestamp_secs: None,
         }
     }
 
@@ -486,7 +488,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-            timestamp_secs: Some(chrono::Utc::now().timestamp() as u64),
+            timestamp_secs: None,
         }
     }
 

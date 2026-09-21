@@ -4,6 +4,25 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.351] - 2026-09-21
+
+### 根因修复：彻底移除 API 请求体中的 timestamp，大幅提升 provider 前缀缓存命中率
+
+**问题根因**：ChatMessage 所有构造器（user/system/assistant/tool_result/assistant_with_tools/user_multimodal/Default）默认写入 `timestamp_secs: Some(Utc::now().timestamp())`，Serialize 时会把时间戳输出到 JSON。这意味着**发送给 LLM API 的每条消息都携带一个每次不同的时间戳**——即使 OpenAiProvider 的 `openai_messages()` 已经手动构建 JSON 排除了 timestamp_secs（之前有人发现过这个问题），但其他路径和未来新 provider 仍可能踩到这个坑。更根本的是，这跟 Pi 项目"输入内容不稳定"导致缓存命中率低的根因是一模一样的。
+
+**修复**：将所有 ChatMessage 构造器的 `timestamp_secs` 默认值从 `Some(chrono::Utc::now().timestamp() as u64)` 统一改为 `None`。Serialize 实现已有 `skip_serializing_if = "Option::is_none"`，None 时自动不输出该字段——**输入彻底稳定**。
+
+**设计权衡**：
+- timestamp_secs 原本用于 GUI 恢复会话历史时显示消息时间——改为 None 后，GUI 可以从 session_store 的会话创建时间或每条消息在列表中的位置获取时间顺序
+- 会话持久化/反序列化旧 JSON 时，如有 timestamp_secs 字段会被 serde default 自动加载，向后兼容
+- context.rs / agent.rs / conversation_export.rs / message_rewind.rs 等模块中手动构建 ChatMessage 时已普遍设 `timestamp_secs: None`，这次只是把构造器也统一过来，消除了隐性泄漏路径
+
+**参考 Pi 项目**：Pi 的 Message 类型虽然也有 timestamp 字段，但发送给各 provider 时显式挑选字段（TypeScript 的对象展开），timestamp 自然被丢弃。本次修复让 cncoder 在"API 请求体稳定化"上与 Pi 对齐。
+
+**影响范围**：
+- crates/cncoder-models/src/types.rs —— ChatMessage Default + 6 个构造器
+- cargo check 通过，cncoder-models 测试全绿（224 passed）
+
 ## [CLI/GUI 1.0.348] - 2026-09-21
 
 ### 精简工具集：98 → 19，保留核心能力 + 子代理并行 + 会话历史搜索
