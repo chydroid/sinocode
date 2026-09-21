@@ -454,11 +454,9 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径（必需）。示例: E:/path/to/file.php"}, "path": {"type": "string", "description": "文件绝对路径（必需）。示例: E:/path/to/file.php"},
-                    "offset": {"type": "integer", "description": "起始行号（0-based，与 start_line 二选一）"},
-                    "limit": {"type": "integer", "description": "读取行数"},
-                    "start_line": {"type": "integer", "description": "起始行号（1-based，与 offset 二选一）"},
-                    "end_line": {"type": "integer", "description": "结束行号（1-based，必须大于等于 start_line，与 start_line 搭配使用）"},
+                    "file_path": {"type": "string", "description": "文件绝对路径（必需）。示例: E:/path/to/file.php"},
+                    "start_line": {"type": "integer", "description": "起始行号（1-based）"},
+                    "end_line": {"type": "integer", "description": "结束行号（1-based，必须大于等于 start_line）"},
                     "with_hashes": {"type": "boolean", "description": "是否在每行添加内容哈希注释（用于 hash_edit 工具）"}
                 },
                 "required": []
@@ -481,7 +479,7 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径"}, "path": {"type": "string", "description": "文件绝对路径"},
+                    "file_path": {"type": "string", "description": "文件绝对路径"},
                     "content": {"type": "string", "description": "文件内容"}
                 },
                 "required": ["content"]
@@ -499,18 +497,12 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径"}, "path": {"type": "string", "description": "文件绝对路径"},
+                    "file_path": {"type": "string", "description": "文件绝对路径"},
                     "old_str": {"type": "string", "description": "要替换的旧内容"},
-                    "old_string": {"type": "string", "description": "要替换的旧内容（别名: old_str）"},
                     "new_str": {"type": "string", "description": "替换后的新内容"},
-                    "new_string": {"type": "string", "description": "替换后的新内容（别名: new_str）"},
                     "start_line": {"type": "integer", "description": "1-based 行号，用于多匹配时缩小搜索范围"},
                     "replace_all": {"type": "boolean", "description": "是否替换所有匹配（默认 false，多匹配时需配合 start_line 或设为 true）"}
                 },
-                // required 置空：executor 通过 get_old_str_arg/get_new_str_arg 同时接受
-                // old_str/new_str 与别名 old_string/new_string。若在此强制 old_str/new_str，
-                // 模型使用别名 old_string/new_string 时会在参数校验层被立即拒绝（dur=0），
-                // 导致 edit 从未到达 executor。缺失参数时由 executor 给出 "缺少必需参数 old_str (或 old_string)" 的清晰错误。
                 "required": []
             })),
         )?;
@@ -589,10 +581,8 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "description": "[文件名] glob 匹配如 **/*.rs"},
-                    "query": {"type": "string", "description": "[文件名] glob（别名）"},
                     "path": {"type": "string", "description": "搜索根目录"},
                     "content": {"type": "string", "description": "[内容搜索] 正则搜文件内部（ripgrep 优先）"},
-                    "grep": {"type": "string", "description": "[内容搜索] 同 content"},
                     "case_insensitive": {"type": "boolean", "description": "内容搜索忽略大小写", "default": false}
                 }
             })),
@@ -761,7 +751,7 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "目录路径（可省略，默认项目根目录）"}, "file_path": {"type": "string", "description": "目录路径（path 的别名）"},
+                    "file_path": {"type": "string", "description": "目录路径（可省略，默认项目根目录）"},
                     "recursive": {"type": "boolean", "description": "是否递归列出子目录（默认 false；大项目谨慎开启）", "default": false}
                 },
                 "required": []
