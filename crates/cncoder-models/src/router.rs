@@ -12,6 +12,7 @@
 // =============================================================================
 
 use crate::error::{ModelError, ModelResult};
+use crate::failover::classify_failover_error_message;
 use crate::provider::ModelProvider;
 use crate::types::{ChatRequest, ChatResponse, ChatStreamChunk};
 use std::collections::HashMap;
@@ -244,14 +245,32 @@ impl ModelRouter {
             match provider.chat_stream(request.clone()).await {
                 Ok(stream) => return Ok(stream),
                 Err(e) => {
-                    crate::provider_health::record_failure(name);
                     let err_msg = format!("{}", e);
-                    if is_model_unsupported_error(&err_msg) {
-                        tracing::warn!("提供商 {} 拒绝模型 {}，尝试下一个候选", name, model);
-                        last_err = Some(e);
-                        continue;
+                    // v1.0.347：用 classify_failover_error_message 统一判断故障转移策略
+                    // 之前只处理了 is_model_unsupported_error，401/403/429 直接传播错误
+                    let decision = classify_failover_error_message(&err_msg);
+                    if decision.should_mark_unavailable() {
+                        // 401/403/429 等确定性故障：立即触发冷却（连记 3 次失败跳过阈值）
+                        crate::provider_health::record_failure(name);
+                        crate::provider_health::record_failure(name);
+                        crate::provider_health::record_failure(name);
+                        tracing::warn!(
+                            "提供商 {} 因 {} 立即标记冷却，流式尝试下一个候选",
+                            name, err_msg
+                        );
+                    } else if decision.should_switch_provider() {
+                        crate::provider_health::record_failure(name);
+                        tracing::warn!(
+                            "提供商 {} 拒绝模型 {}（{}），流式尝试下一个候选",
+                            name, model, err_msg
+                        );
+                    } else {
+                        crate::provider_health::record_failure(name);
+                        // 瞬时传输错误 / 未知错误：不切换，直接返回让上层重试
+                        return Err(e);
                     }
-                    return Err(e);
+                    last_err = Some(e);
+                    continue;
                 }
             }
         }
@@ -787,12 +806,33 @@ impl ModelRouter {
             // 单一候选（常态）：直接移交所有权，零克隆
             let (name, provider) = claiming[0];
             if !crate::provider_health::should_skip_provider(name) {
-                let result = provider.chat(request).await;
+                // v1.0.347：确定性故障需要掉出本分支走到默认提供商兜底，
+                // 提前 clone 一份避免 request 被消费后兜底不可用
+                let result = provider.chat(request.clone()).await;
                 match &result {
-                    Ok(_) => crate::provider_health::record_success(name),
-                    Err(_) => crate::provider_health::record_failure(name),
+                    Ok(_) => {
+                        crate::provider_health::record_success(name);
+                        return result;
+                    }
+                    Err(e) => {
+                        let err_msg = format!("{}", e);
+                        let decision = classify_failover_error_message(&err_msg);
+                        if decision.should_mark_unavailable() {
+                            // 401/403/429 等确定性故障立即冷却，掉出 if 到默认提供商兜底
+                            crate::provider_health::record_failure(name);
+                            crate::provider_health::record_failure(name);
+                            crate::provider_health::record_failure(name);
+                            tracing::warn!(
+                                "单一候选 {} 因 {} 立即冷却，尝试默认提供商兜底",
+                                name, err_msg
+                            );
+                        } else {
+                            crate::provider_health::record_failure(name);
+                            return result;
+                        }
+                    }
                 }
-                return result;
+                // 确定性故障已记录冷却，继续往下走到默认提供商兜底
             }
             tracing::info!(
                 "跳过冷却中的提供商 {}（模型 {}），回退到默认提供商",
@@ -820,19 +860,32 @@ impl ModelRouter {
                         return result;
                     }
                     Err(e) => {
-                        crate::provider_health::record_failure(name);
                         let err_msg = format!("{}", e);
-                        if is_model_unsupported_error(&err_msg) {
+                        // v1.0.347：统一用 classify_failover_error_message 判断故障转移
+                        let decision = classify_failover_error_message(&err_msg);
+                        if decision.should_mark_unavailable() {
+                            // 401/403/429 等确定性故障：立即冷却，切下一个候选
+                            crate::provider_health::record_failure(name);
+                            crate::provider_health::record_failure(name);
+                            crate::provider_health::record_failure(name);
+                            tracing::warn!(
+                                "提供商 {} 因 {} 立即标记冷却，尝试下一个候选提供商",
+                                name, err_msg
+                            );
+                        } else if decision.should_switch_provider() {
+                            crate::provider_health::record_failure(name);
                             tracing::warn!(
                                 "提供商 {} 声明支持模型 {} 但 API 拒绝（{}），尝试下一个候选提供商",
                                 name,
                                 model,
                                 err_msg
                             );
-                            last_result = Some(result);
-                            continue;
+                        } else {
+                            crate::provider_health::record_failure(name);
+                            return result;
                         }
-                        return result;
+                        last_result = Some(result);
+                        continue;
                     }
                 }
             }

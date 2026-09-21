@@ -4,6 +4,22 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.347] - 2026-09-20
+
+### 修复：子代理并行 401 鉴权失败根因修复
+
+**根因**：`failover` 模块已写好完整的故障转移逻辑（401/403/429 → 标记不可用 + 切换 provider），但 `ModelRouter::chat_stream_for_model`（子代理用的流式路径）和 `chat_with_model` 里**只处理了 `is_model_unsupported_error`**，401/403/429 直接 `return Err(e)` 传播，failover 逻辑完全没被 router 调用。同时子代理的瞬时重试把 401 归为"认证错误不重试"，导致并发 2 个子代理时一旦 provider 触发临时 401 就全军覆没。
+
+**三重修复**：
+- **router 层面**：`chat_stream_for_model` + `chat_with_model`（单候选 + 多候选）统一用 `classify_failover_error_message` 判断故障转移策略。401/403/429 等确定性故障立即标记冷却（连记 3 次失败跳过 3 次阈值），然后切换到下一个候选 provider；多 provider 配置自动降级，单 provider 配置掉出到默认提供商兜底
+- **子代理层面**：401/403 不再直接失败——router 已经标记冷却会在重试时切到其他 provider，单 provider 场景下免费 provider 的并发 cookie 临时失效等 1s 通常就能恢复（cookie jar 后台刷新 / 并发限流过去）。只有 `No cookie auth` / `No API key` 等明确的启动时就没配置凭据才直接失败
+- **router 引入 failover 模块**：`use crate::failover::classify_failover_error_message;`，让之前写好的故障转移逻辑真正生效
+
+**场景覆盖**：
+- 多 provider 配置：401 自动切到下一个 provider 继续推理
+- 单 provider 配置 + 免费模型并发临时 401：router 标记冷却，子代理等 1s 重试时兜底默认 provider（如果是同一个，等冷却期过后自动恢复）
+- 完全没配置凭据：启动时就知道，直接失败不浪费时间
+
 ## [CLI/GUI 1.0.346] - 2026-09-20
 
 ### 修复

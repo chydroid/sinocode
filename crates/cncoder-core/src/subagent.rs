@@ -1622,12 +1622,19 @@ impl SubagentManager {
                         Ok(v) => v,
                         Err(e) => {
                             let err_str = format!("{}", e);
-                            let is_auth = err_str.contains("401") || err_str.contains("403")
-                                || err_str.to_lowercase().contains("unauthorized")
-                                || err_str.to_lowercase().contains("auth");
-                            if !is_auth {
-                                // 瞬时错误：等 1s 后重试一次
-                                warn!("子代理 [{}] 第 {} 次推理出错（非认证），1s 后重试: {}", id, iterations + 1, err_str);
+                            // v1.0.347：401/403 也等 1s 重试一次。原因：
+                            // 1) router 层已对 401 立即标记冷却并切下一个候选（多 provider 配置）；
+                            // 2) 单 provider 配置时，免费 provider 的并发 cookie 失效/临时 401
+                            //    等 1s 就能恢复（cookie jar 后台刷新 / 并发限流过去）；
+                            // 3) 只有 "No credentials found" / "API key not configured" 这类
+                            //    明确的启动时就没配置凭据才直接失败（重试没意义）。
+                            let has_no_creds = err_str.contains("No cookie auth")
+                                || err_str.contains("No API key")
+                                || err_str.contains("credentials not configured")
+                                || err_str.contains("auth credentials found");
+                            if !has_no_creds {
+                                // 瞬时错误（含 401 并发临时失效）：等 1s 后重试一次
+                                warn!("子代理 [{}] 第 {} 次推理出错，1s 后重试: {}", id, iterations + 1, err_str);
                                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                                 tokio::select! {
                                     biased;

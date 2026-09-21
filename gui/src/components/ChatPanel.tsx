@@ -3947,18 +3947,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     reader.readAsDataURL(file);
   };
 
-  // 输入框自动调整高度
+  // 输入框：高度由 flex 布局自动分配（父容器 min-h-0 + flex-1 + overflow-y-auto），
+  // 不再需要手动 autoResize。展开/收起通过 min-height 控制最小高度。
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
     setInput(value);
     // R16-DEEP-033: 用户手动编辑时退出历史浏览模式
     historyNavIndexRef.current = -1;
-    const textarea = e.target;
-    textarea.style.height = "auto";
-    // 根据展开状态调整高度限制：默认 min 88/max 150，展开时 min 400/max 800
-    const minHeight = inputExpanded ? 400 : 88;
-    const maxHeight = inputExpanded ? 800 : 150;
-    textarea.style.height = Math.min(Math.max(textarea.scrollHeight, minHeight), maxHeight) + "px";
 
     // 斜杠命令补全
     if (value.startsWith("/")) {
@@ -4988,7 +4983,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       {/* 任务进度折叠条：吸附于聊天内容显示区域的最下一行（消息列表底部、输入框上方） */}
       <TaskProgressBar agent={agent} />
       {/* v1.0.324：文件变动卡片已移入消息流（每轮任务完成总结之后内联渲染），不再固定底部 */}
-      <div className="p-2">{/* QueuedMessages: 补充消息(steering)队列面板 —— Agent 运行中发送的消息在此排队，等待被处理 */}
+      <div className="flex flex-col p-2 min-h-0 overflow-hidden">{/* QueuedMessages: 补充消息(steering)队列面板 —— Agent 运行中发送的消息在此排队，等待被处理 */}
         {steerItems.length > 0 && (
           <div className="mb-2 max-h-32 overflow-auto rounded border border-border/60 bg-surface/40">
             <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] text-text-secondary border-b border-border/40">
@@ -5052,7 +5047,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             ))}
           </div>
         )}
-        <div className="relative flex-1">
+        <div className={`relative flex-1 min-h-0 flex flex-col ${inputExpanded ? "min-h-[200px]" : "min-h-[88px]"}`}>
           {slashOpen && slashSuggestions.length > 0 && (
             <div className="absolute bottom-full left-0 right-0 mb-1 max-h-48 overflow-auto bg-surface border border-border rounded shadow-lg z-50">
               {slashSuggestions.map((s, i) => (
@@ -5125,15 +5120,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           <button
             type="button"
             onClick={() => {
-              const newExpanded = !inputExpanded;
-              setInputExpanded(newExpanded);
-              // 切换高度
-              if (textareaRef.current) {
-                textareaRef.current.style.height = "auto";
-                const minHeight = newExpanded ? 200 : 88;
-                const maxHeight = newExpanded ? 400 : 150;
-                textareaRef.current.style.height = Math.min(Math.max(textareaRef.current.scrollHeight, minHeight), maxHeight) + "px";
-              }
+              setInputExpanded(!inputExpanded);
             }}
             className="absolute top-1 right-1 z-10 p-1 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
             title={inputExpanded ? "收起输入框" : "展开输入框"}
@@ -5152,11 +5139,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             placeholder={t("chat.input.placeholder")}
-            rows={inputExpanded ? 24 : 4}
-            className={`input w-full resize-none pb-9 pr-7 ${inputExpanded ? "min-h-[400px]" : "min-h-[88px]"}`}
+            rows={1}
+            className={`input w-full resize-none flex-1 min-h-0 overflow-y-auto leading-relaxed ${inputExpanded ? "" : ""}`}
           />
           {/* 底部工具栏：引用 / @ / 图片 / 模型选择 / 发送 */}
-          <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-between">
+          <div className="flex items-center justify-between shrink-0 pt-1 mt-0.5 border-t border-border/40">
             <div className="flex items-center gap-1">
               <button
                 type="button"
