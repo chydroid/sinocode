@@ -451,7 +451,6 @@ pub fn readonly_subagent_toolset() -> Vec<String> {
         "read_file_lines",
         "list_directory",
         "search_files",
-        "search_content",
         "grep_search",
         "read_tool_result",
         // CodeGraph 图谱（系统提示词规定的最优先探索路径）
@@ -463,9 +462,7 @@ pub fn readonly_subagent_toolset() -> Vec<String> {
         "//REMOVED_CODEGRAPH//codegraph_impact",
         "//REMOVED_CODEGRAPH//codegraph_files",
         "//REMOVED_CODEGRAPH//codegraph_status",
-        // 只读的版本库信息
-        "git_status",
-        "git_diff",
+        // 只读的版本库信息（git_status/git_diff 已废弃，用 run_command 替代）
         "git_log",
         "git_show",
         "git_blame",
@@ -487,13 +484,13 @@ pub fn general_subagent_toolset() -> Vec<String> {
             "edit_file",
             "multi_edit",
             "multi_file_edit",
-            "apply_patch",
+            // apply_patch 已废弃：用 edit_file 多次调用或 run_command 临时脚本
             "insert_at_line",
             "replace_lines",
             "hash_edit",
             "create_directory",
             "move_file",
-            "copy_file",
+            // copy_file 已废弃：用 run_command "Copy-Item" 或 cp
             "delete_file",
             "run_command",
             "run_python",
@@ -2118,7 +2115,7 @@ impl SubagentManager {
             SubagentType::Explore => {
                 "你是一个只读代码搜索代理。你只能读取文件和搜索代码，不能修改任何文件。\
                  你的任务是高效地探索代码库，找到用户需要的信息。\
-                 请使用 read_file、search_files、search_content 等工具来搜索和阅读代码。\
+                 请使用 read_file、search_files、grep_search 等工具来搜索和阅读代码。\
                  独立的搜索和读取操作必须并行调用以提高效率；但依赖前一次结果的操作（如先定位文件再读取）必须串行。\
                  先用搜索定位再针对性读取，不要凭猜测路径反复尝试。\n\
                  【工作纪律——违反会导致任务因预算耗尽而失败】\n\
@@ -2188,7 +2185,10 @@ impl SubagentManager {
     /// 从工具注册表中筛选允许的工具，并注入子代理专用的黑板工具
     /// （`blackboard_read` 和 `blackboard_write`），使子代理能够通过黑板共享发现。
     fn filter_tools(&self, config: &SubagentConfig) -> Vec<ToolDefinition> {
-        let all_tools = self.executor.registry().all();
+        // v1.0.365：用 visible_to_llm() 而非 all()，让子代理与父代理看到同样的工具集。
+        // 此前用 all() 导致子代理能看到父代理已 hidden_from_llm 的废弃工具
+        // （apply_patch/search_content/git_diff 等），与父代理工具列表不一致。
+        let all_tools = self.executor.registry().visible_to_llm();
 
         let mut tools: Vec<ToolDefinition> = all_tools
             .iter()
@@ -2594,7 +2594,9 @@ mod tests {
         let explore_tools = explore.allowed_tools.as_ref().unwrap();
         assert!(explore_tools.contains(&"read_file".to_string()));
         assert!(explore_tools.contains(&"search_files".to_string()));
-        assert!(explore_tools.contains(&"search_content".to_string()));
+        assert!(explore_tools.contains(&"grep_search".to_string()));
+        // search_content 已废弃，父代理和子代理都不应看到
+        assert!(!explore_tools.contains(&"search_content".to_string()));
 
         // Plan 配置
         let plan = configs.iter().find(|c| c.agent_type == SubagentType::Plan).unwrap();
