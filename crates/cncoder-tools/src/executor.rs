@@ -3918,13 +3918,16 @@ fn get_destination_arg(args: &serde_json::Value) -> ToolResult<&str> {
 }
 
 /// pattern / query / search alias (search tools)
-fn get_pattern_arg(args: &serde_json::Value) -> ToolResult<&str> {
+///
+/// `tool` 参数用于在错误信息中填入实际工具名，避免出现 "工具参数错误 []:"
+/// 这种 tool 名为空的丑陋提示（[] 来自 String::new()）。
+fn get_pattern_arg<'a>(args: &'a serde_json::Value, tool: &str) -> ToolResult<&'a str> {
     args.get("pattern")
         .or_else(|| args.get("query"))
         .or_else(|| args.get("search"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArguments {
-            tool: String::new(),
+            tool: tool.to_string(),
             message: "缺少必需参数 pattern (或 query / search)".to_string(),
         })
 }
@@ -4741,20 +4744,29 @@ async fn execute_read_file(
             // 增强：先同目录扫描，无结果时向上层目录递归搜索同名/相似文件，
             // 覆盖模型臆造整个目录（如 config/database.php 实际在 src/Core/Database.php）的场景。
             let suggestions = find_similar_files_deep(&full_path, &context.working_dir);
+            // 无相似建议时，给出最近存在的祖先目录，让模型知道该 list 哪里
+            let anchor = deepest_existing_ancestor(&full_path)
+                .or_else(|| deepest_existing_ancestor(std::path::Path::new(&context.working_dir)))
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| context.working_dir.clone());
             let msg = if suggestions.is_empty() {
                 format!(
-                    "文件 '{}' 不存在。请先用 list_directory 或 glob 查看项目实际目录结构，\
-                     再读取真实存在的文件，不要臆造路径。",
-                    full_path.display()
+                    "文件 '{}' 不存在，且未找到相似文件。请先用 list_directory 查看 '{}' \
+                     的实际内容，或用 glob 搜索真实文件名，再读取真实存在的文件，不要臆造路径。",
+                    full_path.display(),
+                    anchor
                 )
             } else {
                 format!(
                     "文件 '{}' 不存在。你是否想找:\n{}\n\
-                     若都不是，请先用 list_directory 或 glob 查看项目实际目录结构。",
+                     若都不是，请先用 list_directory 查看 '{}' 的实际内容，\
+                     或用 glob 搜索真实文件名。",
                     full_path.display(),
-                    suggestions.join("\n")
+                    suggestions.join("\n"),
+                    anchor
                 )
             };
+
             return Err(ToolError::ExecutionFailed {
                 tool: "read_file".to_string(),
                 message: msg,
@@ -4975,15 +4987,34 @@ pub(crate) fn find_similar_files(path: &Path) -> Vec<String> {
     if filename.is_empty() {
         return suggestions;
     }
+    // 目标 stem（去掉扩展名）。空 stem（如纯扩展名文件 ".env"）作为目标也无意义。
+    let target_stem = filename
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(&filename);
+    if target_stem.is_empty() {
+        return suggestions;
+    }
     if let Ok(entries) = std::fs::read_dir(parent) {
         for entry in entries.filter_map(|e| e.ok()) {
             let name = entry.file_name().to_string_lossy().to_lowercase();
             if name == filename {
                 continue;
             }
+            // 跳过隐藏文件/目录（.env .git .cneider 等）：其 stem 为空，
+            // 会因"任意字符串包含空串"而误匹配所有目标，污染建议列表。
+            if name.starts_with('.') {
+                continue;
+            }
             // 简单相似度：目标名包含候选名，或候选名包含目标名（忽略扩展名差异）
-            let target_stem = filename.rsplit_once('.').map(|(s, _)| s).unwrap_or(&filename);
-            let name_stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+            let name_stem = name
+                .rsplit_once('.')
+                .map(|(s, _)| s)
+                .unwrap_or(&name);
+            // name_stem 为空时跳过（候选为隐藏文件，已在上方过滤，此处防御性处理）
+            if name_stem.is_empty() {
+                continue;
+            }
             if name.contains(&filename)
                 || filename.contains(&name)
                 || name_stem.contains(target_stem)
@@ -5080,6 +5111,22 @@ pub(crate) fn find_similar_files_deep(path: &Path, search_root: &str) -> Vec<Str
     results
 }
 
+/// 返回 path 最近（最深）存在的祖先目录（含 path 自身若为目录且存在）。
+///
+/// 用于 read_file 等工具在"文件不存在且无相似文件建议"时，告诉模型应该
+/// 用 list_directory 查看哪一个真实目录，避免模型继续臆造整条路径。
+fn deepest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut anc = Some(path);
+    let mut nearest = None;
+    while let Some(a) = anc {
+        if a.exists() {
+            nearest = Some(a.to_path_buf());
+        }
+        anc = a.parent();
+    }
+    nearest
+}
+
 /// 递归遍历目录，查找与目标 stem 相似的文件（限制深度、跳过隐藏目录）
 fn find_similar_walk(
     dir: &Path,
@@ -5108,7 +5155,16 @@ fn find_similar_walk(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_lowercase();
+        // 跳过隐藏文件（.env .gitignore .cneider 等）：其 stem 为空，
+        // 会因"任意字符串包含空串"而误匹配所有目标，污染建议列表。
+        if name.starts_with('.') {
+            continue;
+        }
         let name_stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+        // name_stem 为空时跳过（防御性处理，隐藏文件已在上方过滤）
+        if name_stem.is_empty() {
+            continue;
+        }
         // 匹配规则：目标 stem 是候选 stem 的一部分，或候选 stem 是目标 stem 的一部分
         let stem_match = name_stem.contains(stem) || stem.contains(name_stem);
         if !stem_match {
@@ -5235,21 +5291,29 @@ async fn execute_edit_file(
             // 路径臆造修复：与 read_file 一致，文件不存在时给出同 basename 候选，
             // 防止模型因路径拼写错误反复失败（如 public/exam/x.php 实际在 src/Views/front/x.php）
             let suggestions = find_similar_files_deep(&full_path, &context.working_dir);
+            // 无相似建议时，给出最近存在的祖先目录，让模型知道该 list 哪里
+            let anchor = deepest_existing_ancestor(&full_path)
+                .or_else(|| deepest_existing_ancestor(std::path::Path::new(&context.working_dir)))
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| context.working_dir.clone());
             let msg = if suggestions.is_empty() {
                 format!(
-                    "文件 '{}' 不存在。请先用 list_directory 或 glob 查看项目实际目录结构，\
-                     再编辑真实存在的文件，不要臆造路径。",
-                    full_path.display()
+                    "文件 '{}' 不存在，且未找到相似文件。请先用 list_directory 查看 '{}' \
+                     的实际内容，或用 glob 搜索真实文件名，再编辑真实存在的文件，不要臆造路径。",
+                    full_path.display(),
+                    anchor
                 )
             } else {
                 format!(
                     "文件 '{}' 不存在。你是否想找:\n{}\n\
-                     若都不是，请先用 list_directory 或 glob 查看项目实际目录结构，\
-                     然后重试编辑（path 请用项目真实相对路径）。",
+                     若都不是，请先用 list_directory 查看 '{}' 的实际内容，\
+                     或用 glob 搜索真实文件名，然后重试编辑（path 请用项目真实相对路径）。",
                     full_path.display(),
-                    suggestions.join("\n")
+                    suggestions.join("\n"),
+                    anchor
                 )
             };
+
             return Err(ToolError::ExecutionFailed {
                 tool: "edit_file".to_string(),
                 message: msg,
@@ -6122,18 +6186,29 @@ async fn execute_multi_edit(
         Ok(v) => v,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let suggestions = find_similar_files_deep(&full_path, &context.working_dir);
+            // 无相似建议时，给出最近存在的祖先目录，让模型知道该 list 哪里
+            let anchor = deepest_existing_ancestor(&full_path)
+                .or_else(|| deepest_existing_ancestor(std::path::Path::new(&context.working_dir)))
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| context.working_dir.clone());
             let msg = if suggestions.is_empty() {
                 format!(
-                    "文件 '{}' 不存在。请先用 list_directory 查看项目实际目录结构，不要臆造路径。",
-                    full_path.display()
+                    "文件 '{}' 不存在，且未找到相似文件。请先用 list_directory 查看 '{}' \
+                     的实际内容，或用 glob 搜索真实文件名，再编辑真实存在的文件，不要臆造路径。",
+                    full_path.display(),
+                    anchor
                 )
             } else {
                 format!(
-                    "文件 '{}' 不存在。你是否想找:\n{}",
+                    "文件 '{}' 不存在。你是否想找:\n{}\n\
+                     若都不是，请先用 list_directory 查看 '{}' 的实际内容，\
+                     或用 glob 搜索真实文件名。",
                     full_path.display(),
-                    suggestions.join("\n")
+                    suggestions.join("\n"),
+                    anchor
                 )
             };
+
             return Err(ToolError::ExecutionFailed {
                 tool: "multi_edit".to_string(),
                 message: msg,
@@ -7547,10 +7622,12 @@ async fn execute_search_files(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let pattern = get_pattern_arg(args)?;
-
-
     // 🔀 双模式：有 content/grep 参数 → 内容搜索（ripgrep）；否则 → 文件名 glob
+    //
+    // 关键修复（v1.0.365）：先检查 content/grep，再要求 pattern。
+    // 此前 get_pattern_arg 写在最前面，导致模型只传 content（不传 pattern）
+    // 做内容搜索时被误报"缺少必需参数 pattern"，首次调用即失败。
+    // 现在 content 搜索分支不依赖 pattern，文件名 glob 分支才要求 pattern。
     let content_pattern = args.get("content")
         .or_else(|| args.get("grep"))
         .or_else(|| args.get("search_content"))
@@ -7567,6 +7644,9 @@ async fn execute_search_files(
         }
         return execute_grep_fallback(&content_pat, &search_dir, args, case_insensitive).await;
     }
+
+    // 文件名 glob 搜索：pattern 为必需（content/grep 均未提供时）
+    let pattern = get_pattern_arg(args, "search_files")?;
 
     let search_dir = get_optional_path_arg(args)
         .map(|p| resolve_path(p, context))
@@ -7666,7 +7746,7 @@ async fn execute_search_content(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let pattern = get_pattern_arg(args)?;
+    let pattern = get_pattern_arg(args, "search_content")?;
 
     let search_dir = get_optional_path_arg(args)
         .map(|p| resolve_path(p, context))
@@ -9894,7 +9974,7 @@ async fn execute_web_search(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let query = get_pattern_arg(args)?;
+    let query = get_pattern_arg(args, "web_search")?;
     let num = args
         .get("num")
         .and_then(|v| v.as_u64())
@@ -13030,7 +13110,7 @@ async fn execute_search_in_file(
 ) -> ToolResult<ToolExecutionResult> {
     let file_path = get_path_arg(args)?;
 
-    let query = get_pattern_arg(args)?;
+    let query = get_pattern_arg(args, "search_in_file")?;
 
     let context_lines = get_optional_u64_arg(args, "context_lines").unwrap_or(3) as usize;
     let max_results = get_optional_u64_arg(args, "max_results").unwrap_or(10) as usize;
@@ -14681,7 +14761,7 @@ async fn execute_grep_search(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let pattern = get_pattern_arg(args)?;
+    let pattern = get_pattern_arg(args, "grep_search")?;
 
     let case_insensitive = args
         .get("case_insensitive")
@@ -22401,6 +22481,41 @@ mod tests {
         let sugg2 = find_similar_files_deep(&unrelated, root.to_str().unwrap());
         assert!(sugg2.is_empty(), "无关文件不应有跨目录建议: {:?}", sugg2);
     }
+    /// find_similar_files：隐藏文件（.env/.git/.cneider 等）不得污染建议列表
+    ///
+    /// 根因修复（v1.0.365）：隐藏文件经 rsplit_once('.') 后 stem 为空，
+    /// `"任意字符串".contains("")` 恒为 true，导致 .env/.git/.cneider 等
+    /// 对任何目标都"相似"，污染建议并使"无相似文件"的兜底提示永不触发。
+    #[test]
+    fn test_find_similar_files_skips_hidden_files() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        // 真正与 package 相近的文件
+        std::fs::write(temp_dir.path().join("package-lock.json"), "{}").unwrap();
+        // 各种隐藏文件（stem 为空，修复前会误匹配所有目标）
+        std::fs::write(temp_dir.path().join(".env"), "x").unwrap();
+        std::fs::write(temp_dir.path().join(".gitignore"), "x").unwrap();
+        std::fs::create_dir(temp_dir.path().join(".cneider")).unwrap();
+        std::fs::write(temp_dir.path().join(".config.toml"), "x").unwrap();
+
+        let target = temp_dir.path().join("package.json");
+        let suggestions = find_similar_files(&target);
+
+        // 应当只建议真正相近的 package-lock.json，不含任何隐藏文件
+        assert!(
+            suggestions.iter().any(|s| s.ends_with("package-lock.json")),
+            "应建议 package-lock.json，实际: {:?}",
+            suggestions
+        );
+        for s in &suggestions {
+            assert!(
+                !s.contains(".env") && !s.contains(".git") && !s.contains(".cneider")
+                    && !s.contains(".config"),
+                "隐藏文件不得出现在建议中，实际: {:?}",
+                suggestions
+            );
+        }
+    }
+
 
     /// format_read_line：超长行截断
     #[test]

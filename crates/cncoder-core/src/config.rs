@@ -121,6 +121,12 @@ pub struct GeneralConfig {
     /// 项目根目录
     #[serde(default)]
     pub project_root: Option<String>,
+    /// 最近打开的项目列表（完整路径，按最近打开时间倒序）
+    ///
+    /// 用于「从历史项目中打开」下拉菜单。每次通过 set_config 打开项目时，
+    /// 将该路径前置（去重），最多保留 20 条。
+    #[serde(default)]
+    pub recent_projects: Vec<String>,
 
     /// 所有配置的提供商
     #[serde(default)]
@@ -221,6 +227,7 @@ impl Default for GeneralConfig {
             default_model: default_model(),
             context_window: default_context_window(),
             project_root: None,
+            recent_projects: Vec::new(),
             providers: Vec::new(),
             allowed_commands: Vec::new(),
             theme: default_theme(),

@@ -1,0 +1,262 @@
+custom_tools = []
+
+[general]
+default_provider = "Agnes-tokenplan"
+default_model = "agnes-3.0-flash"
+context_window = 500000
+project_root = 'E:\develop\novel-creator\novel-writer'
+allowed_commands = []
+theme = "dark"
+language = "zh-CN"
+fallback_models = ["agnes-3.0-flash"]
+simple_model = "agnes-3.0-flash"
+complex_model = "nex-agi/nex-n2.5-pro:free"
+reasoning_preview_len = 80
+feishu_enabled = false
+feishu_app_id = ""
+feishu_app_secret = ""
+feishu_target_open_id = ""
+feishu_timeout_minutes = 0
+
+[[general.providers]]
+name = "Agnes-tokenplan"
+provider_type = "custom"
+model = "agnes-3.0-flash"
+available_models = ["agnes-3.0-flash"]
+api_key_env = "AGNES_APIKEY"
+base_url = "https://apihub.agnes-ai.com/v1"
+send_stream_options = false
+
+[[general.providers]]
+name = "OpenRouter"
+provider_type = "custom"
+model = "nex-agi/nex-n2.5-pro:free"
+available_models = [
+    "stealth/union-alpha",
+    "nex-agi/nex-n2.5-pro:free",
+    "inclusionai/ling-3.0-flash-vl:free",
+]
+base_url = "https://openrouter.ai/api/v1"
+send_stream_options = false
+
+[[general.providers]]
+name = "小红书dots"
+provider_type = "openai"
+model = "dots3-note-prev"
+available_models = ["dots3-note-prev"]
+base_url = "https://note3-prev-api.askdiandian.com/v1"
+send_stream_options = false
+
+[api_keys]
+agnes-tokenplan = "cpk-KB0dMn3BlQW3OFdlaf0w01Sn6x6IwKlsd6qIplOK2Ck1QKwr"
+agnes-no-tokenplan = "sk-AcVGILUdjw8N4t2L5WhAGTZiaGeMTgTqTECGWVZbICGe6N2o"
+openrouter = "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"
+"小红书dots" = "（P1-2 Plan-Boundary Compaction）"
+
+[agent]
+max_iterations = 300
+inference_timeout_secs = 120
+agent_timeout_secs = 1800
+compaction_threshold = 384000
+auto_approve_low_risk = true
+permission_mode = "full"
+tool_profile = ""
+enabled_tools = []
+disabled_tools = []
+show_international_models = false
+plan_mode = false
+output_style = "default"
+agent_effort_level = "ultra"
+trusted_tools = []
+architect_mode = false
+auto_lint_after_edit = false
+auto_test_after_edit = true
+auto_commit_after_task = false
+auto_fix_after_edit = true
+autonomous_mode = false
+stream_idle_timeout_secs = 180
+thinking_only_timeout_secs = 180
+no_content_timeout_secs = 180
+max_consecutive_no_content_iterations = 8
+max_low_output_iterations = 64
+no_content_wall_clock_timeout_secs = 600
+command_idle_timeout_secs = 180
+auto_review = true
+auto_codegraph_index = true
+auto_codegraph_index_timeout_secs = 180
+
+[agent.tool_permissions]
+list_processes = "auto"
+docker_run = "auto"
+git_reset = "auto"
+analyze_project_structure = "auto"
+git_commit = "auto"
+git_merge = "auto"
+codegraph_node = "auto"
+mcp__builtin_sqlite__describe_table = "auto"
+web_fetch = "auto"
+mcp__Playwright__browser_evaluate = "auto"
+mcp__builtin_github__list_pull_requests = "auto"
+web_search = "auto"
+mcp__Playwright__browser_press_key = "auto"
+archive = "auto"
+copy_file = "auto"
+git_rebase = "auto"
+git_tag = "auto"
+clipboard_write = "auto"
+read_tool_result = "auto"
+format = "auto"
+format_code = "auto"
+git_log = "auto"
+multi_file_edit = "auto"
+codegraph_init = "auto"
+begin_edit_transaction = "auto"
+disk_usage = "auto"
+ask_user = "auto"
+check_dependencies = "auto"
+multi_edit = "auto"
+get_file_info = "auto"
+delete_file = "auto"
+mcp__Playwright__browser_hover = "auto"
+mcp__builtin_memory__forget = "auto"
+commit_edit_transaction = "auto"
+write_file = "auto"
+todo_write = "auto"
+code_review = "auto"
+mcp__builtin_github__list_repos = "auto"
+mcp__Tavily_Search__tavily_extract = "auto"
+check_code = "auto"
+list_edit_transactions = "auto"
+test_affected = "auto"
+move_file = "auto"
+check_command = "auto"
+git_branch = "auto"
+create_directory = "auto"
+codegraph_impact = "auto"
+list_mcp_servers = "auto"
+mcp__Playwright__browser_wait_for = "auto"
+git_pull = "auto"
+mcp__Playwright__browser_console_messages = "auto"
+git_remote = "auto"
+extract_function = "auto"
+mcp__Playwright__browser_snapshot = "auto"
+lint = "auto"
+read_file_lines = "auto"
+run_python = "auto"
+codegraph_sync = "auto"
+hash_edit = "auto"
+git_blame = "auto"
+environment_paths = "auto"
+git_show = "auto"
+symlink = "auto"
+output_style = "auto"
+file_permissions = "auto"
+count_lines = "auto"
+apply_patch = "auto"
+mcp__Playwright__browser_network_requests = "auto"
+check_code_health = "auto"
+manage_snippets = "auto"
+read_file = "auto"
+test_gen = "auto"
+notebook_edit = "auto"
+codegraph_arch_diff = "auto"
+task = "auto"
+generate_api_doc = "auto"
+mcp__Playwright__browser_find = "auto"
+search_content = "auto"
+mcp__Playwright__browser_resize = "auto"
+edit_file = "auto"
+clipboard_read = "auto"
+mcp__builtin_github__search_code = "auto"
+codegraph_files = "auto"
+mcp__Tavily_Search__tavily_map = "auto"
+mcp__Playwright__browser_fill_form = "auto"
+git_diff = "auto"
+mcp__Tavily_Search__tavily_search = "auto"
+codegraph_references = "auto"
+search_files = "auto"
+mcp__Playwright__browser_handle_dialog = "auto"
+mcp__Playwright__browser_network_request = "auto"
+mcp__builtin_memory__search_memories = "auto"
+git_push = "auto"
+codegraph_dead_code = "auto"
+file_index = "auto"
+watch_files = "auto"
+version = "auto"
+run_javascript = "auto"
+list_directory = "auto"
+mcp__builtin_github__get_pull_request = "auto"
+rollback_edit_transaction = "auto"
+git_stash = "auto"
+syntax_aware_edit = "auto"
+codegraph_status = "auto"
+kill_background_command = "auto"
+env_info = "auto"
+symbol_search = "auto"
+rename_symbol = "auto"
+mcp__builtin_sqlite__query = "auto"
+git_status = "auto"
+codegraph_callers = "auto"
+mcp__Playwright__browser_drag = "auto"
+mcp__Playwright__browser_type = "auto"
+file_watch = "auto"
+run_command = "auto"
+replace_lines = "auto"
+load_skill = "auto"
+grep_search = "auto"
+release_notes = "auto"
+mcp__builtin_github__get_issue = "auto"
+read_pdf = "auto"
+git_fetch = "auto"
+list_ollama_models = "auto"
+git_checkout = "auto"
+note = "auto"
+repo_map = "auto"
+http_request = "auto"
+mcp__builtin_memory__remember = "auto"
+codegraph_circular = "auto"
+mcp__Playwright__browser_navigate_back = "auto"
+insert_at_line = "auto"
+list_available_tools = "auto"
+codegraph_search = "auto"
+git_add = "auto"
+mcp__Playwright__browser_close = "auto"
+mcp__Tavily_Search__tavily_crawl = "auto"
+codegraph_explore = "auto"
+list_background_commands = "auto"
+analyze_dependencies = "auto"
+create_pull_request = "auto"
+read_image = "auto"
+codegraph_callees = "auto"
+undo_edit = "auto"
+mcp__builtin_sqlite__list_databases = "auto"
+codegraph_hierarchy = "auto"
+
+[agent.extended_thinking]
+enabled = true
+budget_tokens = 10000
+effort_level = "medium"
+
+[sandbox]
+network_enabled = true
+strict_mode = false
+
+[server]
+host = "127.0.0.1"
+port = 9876
+
+[email]
+smtp_host = ""
+smtp_port = 587
+from_email = ""
+from_name = "CnCoder"
+username = ""
+password = ""
+use_tls = true
+default_recipients = []
+enabled = false
+notify_on = [
+    "TaskCompleted",
+    "TaskFailed",
+    "ErrorAlert",
+]

@@ -1,0 +1,25 @@
+async fn execute_search_files(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+        // 🔀 双模式：有 content/grep 参数 → 内容搜索（ripgrep）；否则 → 文件名 glob
+    //
+    // 关锯修复（v1.0.365）：先检查 content/grep，再要求 pattern。
+    // 此前 get_pattern_arg 写在最前面，导致模型只传 content（不传 pattern）
+    // 做内容搜索时被误报"缺少必需参数 pattern"，首次调用即失败。
+    // 现在 content 搜索分支不依赖 pattern，文件名 glob 分支才要求 pattern。
+    let content_pattern = args.get("content")
+        .or_else(|| args.get("grep"))
+        .or_else(|| args.get("search_content"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    if let Some(content_pat) = content_pattern {
+        let case_insensitive = args.get("case_insensitive").and_then(|v| v.as_bool()).unwrap_or(false);
+        let search_dir = get_optional_path_arg(args)
+            .map(|p| resolve_path(p, context))
+            .transpose()?
+            .unwrap_or_else(|| std::path::PathBuf::from(&context.working_dir));
+        if has_ripgrep() {
+            return execute_grep_with_ripgrep(&content_pat, &search_dir, args, case_insensitive).await;
+        }
+        return execute_grep_fallback(&content_pat, &search_dir, args, case_insensitive).awai

@@ -18,6 +18,7 @@ import {
   FiTrash2,
   FiFolderPlus,
   FiRefreshCw,
+  FiClock,
   FiEdit3,
   FiCopy,
   FiScissors,
@@ -411,7 +412,13 @@ export default function FileTree() {
     (async () => {
       try {
         const cfg = await invoke<AppConfig>("get_config");
-        if (!cancelled && cfg.project_root) {
+        // 加载最近打开项目列表，供「从历史项目中打开」下拉菜单使用
+        if (!cancelled) {
+          setRecentProjects(cfg.recent_projects || []);
+        }
+        // 仅第一个窗口实例恢复上一次的项目；第二个实例（已在运行的窗口）
+        // 不自动加载项目，显示空项目状态
+        if (!cancelled && !cfg.is_second_instance && cfg.project_root) {
           setRootPath(cfg.project_root);
         }
       } catch (e) {
@@ -421,6 +428,28 @@ export default function FileTree() {
     return () => { cancelled = true; };
   }, []);
 
+  // 从历史项目中打开（下拉菜单）
+  const [showHistory, setShowHistory] = useState(false);
+  const [historyPos, setHistoryPos] = useState({ x: 0, y: 0 });
+  const [recentProjects, setRecentProjects] = useState<string[]>([]);
+  const historyBtnRef = useRef<HTMLButtonElement>(null);
+  // 下拉菜单打开时，根据按钮位置计算浮动坐标
+  useEffect(() => {
+    if (!showHistory) return;
+    const updatePos = () => {
+      const btn = historyBtnRef.current;
+      if (!btn) return;
+      const rect = btn.getBoundingClientRect();
+      setHistoryPos({ x: rect.left, y: rect.bottom + 4 });
+    };
+    updatePos();
+    window.addEventListener("resize", updatePos);
+    window.addEventListener("scroll", updatePos, true);
+    return () => {
+      window.removeEventListener("resize", updatePos);
+      window.removeEventListener("scroll", updatePos, true);
+    };
+  }, [showHistory]);
   // 右键菜单
   const [contextMenu, setContextMenu] = useState<{
     x: number;
@@ -589,7 +618,7 @@ export default function FileTree() {
 
   // 点击其他区域关闭右键菜单
   useEffect(() => {
-    const handleClick = () => setContextMenu(null);
+    const handleClick = () => { setContextMenu(null); setShowHistory(false); };
     document.addEventListener("click", handleClick);
     return () => document.removeEventListener("click", handleClick);
   }, []);
@@ -697,6 +726,31 @@ export default function FileTree() {
       toast("error", message, 5000);
     }
   };
+
+  // 从历史项目中打开：点击后设置项目根目录并持久化
+  const handleOpenHistoryProject = async (path: string) => {
+    setShowHistory(false);
+    try {
+      setRootPath(path);
+      await invoke("set_config", { key: "project_root", value: path });
+    } catch (e) {
+      const message = `打开历史项目失败: ${e}`;
+      console.error(message);
+      toast("error", message, 5000);
+    }
+  };
+
+  /// 截断项目显示名：
+  /// - 包含中文字符时，最多显示前 15 个字符
+  /// - 纯英文/数字时，最多显示前 28 个字符
+  /// 超长时末尾追加省略号
+  function truncateDisplayName(name: string): string {
+    const hasCJK = /[一-鿿]/.test(name);
+    const limit = hasCJK ? 15 : 28;
+    const chars = Array.from(name);
+    if (chars.length <= limit) return name;
+    return chars.slice(0, limit).join("") + "…";
+  }
 
   // R16-DEEP-037: 重命名文件/文件夹
   const handleRename = (entry: FileEntry) => {
@@ -949,9 +1003,18 @@ export default function FileTree() {
           >
             <FiFolder className="w-3.5 h-3.5" />
           </button>
+          <button
+            ref={historyBtnRef}
+            className="p-1 hover:bg-surface-active rounded relative"
+            title="从历史项目中打开"
+            aria-label="从历史项目中打开"
+            aria-expanded={showHistory}
+            onClick={(e) => { e.stopPropagation(); setShowHistory((v) => !v); }}
+          >
+            <FiClock className="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
-
       {/* 文件树内容 */}
       <div className="flex-1 overflow-auto py-1">
         {/* 项目根目录路径（第一行） */}
@@ -993,6 +1056,45 @@ export default function FileTree() {
         )}
       </div>
 
+
+      {/* 从历史项目中打开 下拉菜单 */}
+      {showHistory && (
+        <div
+          className="fixed bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[220px]"
+          style={{ left: historyPos.x, top: historyPos.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {recentProjects.length === 0 ? (
+            <div className="px-3 py-2 text-xs text-text-tertiary">暂无历史项目</div>
+          ) : (
+            recentProjects.map((path) => {
+              const parts = path.split(/[/\\]/);
+              const name = parts.pop() || path;
+              const parent = parts.pop() || "";
+              // 重名时显示「上级文件夹/项目名」，否则只显示项目名
+              const sameNameCount = recentProjects.filter(
+                (p) => (p.split(/[/\\]/).pop() || "") === name
+              ).length;
+              let display = name;
+              if (sameNameCount >= 2 && parent) {
+                display = `${parent}/${name}`;
+              }
+              display = truncateDisplayName(display);
+              return (
+                <button
+                  key={path}
+                  className="flex items-center gap-2 w-full px-3 py-1.5 text-xs text-text hover:bg-surface-hover transition-colors text-left"
+                  title={path}
+                  onClick={() => handleOpenHistoryProject(path)}
+                >
+                  <FiFolder className="w-3.5 h-3.5 text-accent shrink-0" />
+                  <span className="truncate flex-1">{display}</span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      )}
       {/* 右键菜单 */}
       {contextMenu && (
         <div

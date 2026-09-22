@@ -22,6 +22,7 @@ use chrono::Datelike;
 mod update;
 mod fs_watch;
 mod feishu;
+mod instance;
 pub use update::*;
 
 // 核心引擎导入
@@ -425,6 +426,8 @@ struct AppConfig {
     server_port: u16,
     #[serde(default)]
     project_root: String,
+    is_second_instance: bool,
+    recent_projects: Vec<String>,
     #[serde(default)]
     context_window: usize,
     #[serde(default)]
@@ -813,6 +816,7 @@ pub struct AppState {
     pub checkpoint_callback: Arc<RwLock<Option<Arc<cncoder_core::checkpoint::CheckpointCallbackWrapper>>>>,
     /// 项目根目录（用于检查点管理器初始化）
     pub project_root: Arc<RwLock<String>>,
+    is_second_instance: bool,
     // ── 借鉴 MiMo-Code 的新增模块 ──
     /// 仪表盘 session 级增量缓存（用 metadata.updated_at 校验）
     pub dashboard_session_cache: Arc<tokio::sync::Mutex<HashMap<String, DashboardSessionCache>>>,
@@ -916,14 +920,16 @@ impl AppState {
     ///
     /// 加载配置、创建各核心组件。如果部分组件初始化失败，
     /// 使用降级方案（空实例）确保应用可以启动。
-    pub async fn new() -> Result<Self, String> {
+    pub async fn new(is_second_instance: bool) -> Result<Self, String> {
         // 加载配置
-        let config = CnCoderConfig::load();
-        let working_dir = config
-            .general
-            .project_root
-            .clone()
-            .unwrap_or_else(|| ".".to_string());
+        let mut config = CnCoderConfig::load();
+        // 第二个窗口实例：不恢复上一个窗口正在使用的项目，显示空项目状态
+        let working_dir = if is_second_instance {
+            config.general.project_root = None;
+            ".".to_string()
+        } else {
+            config.general.project_root.clone().unwrap_or_else(|| ".".to_string())
+        };
 
         // 创建模型路由器（空，后续通过 rebuild_router 填充）
         // 遗留代码仅注册 openai/custom 类型，已移除；rebuild_router 支持全量提供商类型
@@ -1122,6 +1128,7 @@ impl AppState {
             pending_messages: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
             checkpoint_callback: Arc::new(RwLock::new(None)),
             project_root: Arc::new(RwLock::new(".".to_string())),
+            is_second_instance,
             // 借鉴 MiMo-Code 的新增模块
             memory_store: Arc::new(RwLock::new(memory_store)),
             task_tree: Arc::new(RwLock::new(task_tree)),
@@ -4581,8 +4588,10 @@ async fn get_config(
         agent_effort_level: format!("{:?}", config.agent.agent_effort_level).to_lowercase(),
         custom_instructions: String::new(),
         server_host: config.server.host.clone(),
+        is_second_instance: state.is_second_instance,
         server_port: config.server.port,
         project_root: config.general.project_root.clone().unwrap_or_default(),
+        recent_projects: config.general.recent_projects.clone(),
         context_window: config.general.context_window,
         inference_timeout_secs: config.agent.inference_timeout_secs,
         agent_timeout_secs: config.agent.agent_timeout_secs,
@@ -5936,6 +5945,18 @@ async fn set_config(
                 .unwrap_or(&canonical_str)
                 .to_string();
             config.general.project_root = Some(canonical_str.clone());
+            // 记录到最近打开项目列表（用于「从历史项目中打开」下拉菜单）
+            {
+                let mut recent = config.general.recent_projects.clone();
+                // 去重：移除同路径项后前置，保持最近打开在前
+                recent.retain(|p| p != &canonical_str);
+                recent.insert(0, canonical_str.clone());
+                // 最多保留 20 条，避免配置文件无限膨胀
+                if recent.len() > 20 {
+                    recent.truncate(20);
+                }
+                config.general.recent_projects = recent;
+            }
 
             // 打开目录后立即授予该文件夹的默认沙箱权限（类似 VS Code 信任当前文件夹）
             // 将项目根目录加入 sandbox_guard 的 allowed_paths，使项目内文件操作自动放行，
@@ -10883,8 +10904,11 @@ pub fn run() {
     // R11-F6: 若未来代码改动引入新的失败路径导致 Err 返回，此处 panic 会让进程崩溃。
     // 这是故意的开发期诊断手段：比静默 exit 更易定位（panic 带完整 backtrace）。
     // 生产环境若触发此路径，用户需查看日志文件排查根因。
+    // 检测是否为第二个窗口实例：若已有窗口在运行，本次启动不恢复其项目，
+    // 直接显示空项目状态（仅第一个窗口恢复上一次关闭时的项目）
+    let is_second_instance = instance::is_second_instance();
     let app_state = tauri::async_runtime::block_on(async {
-        AppState::new().await.unwrap_or_else(|e| {
+        AppState::new(is_second_instance).await.unwrap_or_else(|e| {
             tracing::error!("AppState::new() 返回错误（理论上不应发生）: {}", e);
             panic!("AppState::new() 返回错误且未走降级路径: {}", e);
         })

@@ -57,6 +57,9 @@ export interface AppConfig {
   server_host: string;
   server_port: number;
   project_root: string;
+  /** 是否为第二个窗口实例（已有窗口在运行时为 true，不自动恢复项目） */
+  is_second_instance?: boolean;
+  recent_projects: string[];
   context_window: number;
   inference_timeout_secs: number;
   agent_timeout_secs: number;
