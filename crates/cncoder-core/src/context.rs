@@ -1135,6 +1135,9 @@ pub struct PromptBuilder {
 
     /// 仓库符号地图摘要（可选，由 Agent Loop 在会话开始时生成）
     repo_map_summary: String,
+
+    /// 工具使用指南段落（Pi 式 promptSnippet + promptGuidelines 汇总，注入 Tier1）
+    tools_prompt_section: String,
 }
 
 impl PromptBuilder {
@@ -1152,6 +1155,7 @@ impl PromptBuilder {
             active_rules: Vec::new(),
             project_dir: None,
             repo_map_summary: String::new(),
+            tools_prompt_section: String::new(),
         }
     }
 
@@ -1163,6 +1167,14 @@ impl PromptBuilder {
     /// 设置仓库符号地图摘要（注入系统提示词，帮助 Agent 理解项目结构）
     pub fn set_repo_map_summary(&mut self, summary: String) {
         self.repo_map_summary = summary;
+    }
+
+    /// 设置工具使用指南段落（Pi 式 promptSnippet + promptGuidelines 汇总）
+    ///
+    /// 注入 Tier1 静态前缀，会话期间不变。由 ToolRegistry::system_prompt_section() 生成。
+    /// 空字符串时不注入，对模型无影响。
+    pub fn set_tools_prompt_section(&mut self, section: String) {
+        self.tools_prompt_section = section;
     }
 
     /// 返回 Skills 元数据（供 session-context 信封复用，避免与系统前缀重复维护）
@@ -1630,6 +1642,11 @@ impl PromptBuilder {
             static_parts.push(format!("<skills_metadata>\n{}\n</skills_metadata>", self.skills_metadata));
         }
 
+        // 工具使用指南：启动时注入，会话内稳定（Pi 式 promptSnippet + promptGuidelines 汇总）
+        if !self.tools_prompt_section.is_empty() {
+            static_parts.push(self.tools_prompt_section.clone());
+        }
+
         // ===== Tier2 半动态中段（偶尔变化，独立缓存断点）=====
         // 仓库符号地图：仅在重新索引时变化
         if !self.repo_map_summary.is_empty() {
@@ -1682,6 +1699,7 @@ impl PromptBuilder {
         self.developer_instructions.hash(&mut hasher);
         self.project_instructions.hash(&mut hasher);
         self.skills_metadata.hash(&mut hasher);
+        self.tools_prompt_section.hash(&mut hasher);
 
         // 哈希项目技术栈检测结果（如果有项目目录）
         if let Some(ref project_dir) = self.project_dir {

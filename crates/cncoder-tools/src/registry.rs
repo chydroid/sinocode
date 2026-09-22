@@ -126,6 +126,41 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// 生成所有已注册工具的系统提示词贡献段（Pi 式 promptSnippet + promptGuidelines）
+    ///
+    /// 格式：XML 标签化，注入 Tier1 静态前缀，会话期间不变
+    /// 仅对有 system_prompt_snippet 或 usage_guidelines 的工具生成条目
+    /// 无贡献时返回空字符串
+    pub fn system_prompt_section(&self) -> String {
+        let tools = self.all();
+        let mut entries: Vec<String> = Vec::new();
+
+        for tool in &tools {
+            let snippet = tool.system_prompt_snippet.as_ref();
+            let guidelines = &tool.usage_guidelines;
+            if snippet.is_none() && guidelines.is_empty() {
+                continue;
+            }
+            let mut entry = String::new();
+            if let Some(s) = snippet {
+                entry.push_str(&format!("**{}**: {}\n", tool.name, s));
+            }
+            for g in guidelines {
+                entry.push_str(&format!("  - {}\n", g));
+            }
+            entries.push(entry);
+        }
+
+        if entries.is_empty() {
+            return String::new();
+        }
+
+        format!(
+            "<tool_usage_guidelines>\n{}\n</tool_usage_guidelines>",
+            entries.join("\n")
+        )
+    }
+
     /// 按分类获取工具
     ///
     /// 返回匹配分类的工具克隆列表。
@@ -462,7 +497,12 @@ impl ToolRegistry {
                     "with_hashes": {"type": "boolean", "description": "是否在每行添加内容哈希注释（用于 hash_edit 工具）"}
                 },
                 "required": []
-            })),
+            }))
+            .with_system_prompt_snippet("读取文件内容；读之前必须知道文件内容")
+            .with_usage_guidelines([
+                "大文件（>200 行）必须用 start_line/end_line 分段读取，避免一次性读全量",
+                "start_line 与 offset 二选一，end_line 必须 ≥ start_line"
+            ]),
         )?;
 
         // B1：本地保留工具结果的恢复读取（对齐 Reasonix `session_tool_result`）
@@ -485,7 +525,12 @@ impl ToolRegistry {
                     "content": {"type": "string", "description": "文件内容"}
                 },
                 "required": ["content"]
-            })),
+            }))
+            .with_system_prompt_snippet("创建或覆盖整个文件；不需要保留旧内容时用")
+            .with_usage_guidelines([
+                "覆盖写入前必须先 read_file 确认现有内容，防止误删",
+                "大文件分多次写入优于单次超长 content"
+            ]),
         )?;
 
         self.register(
@@ -512,7 +557,12 @@ impl ToolRegistry {
                 // 模型使用别名 old_string/new_string 时会在参数校验层被立即拒绝（dur=0），
                 // 导致 edit 从未到达 executor。缺失参数时由 executor 给出 "缺少必需参数 old_str (或 old_string)" 的清晰错误。
                 "required": []
-            })),
+            }))
+            .with_system_prompt_snippet("精准替换文件中某段内容；old_str 必须精确匹配文件中的原始内容")
+            .with_usage_guidelines([
+                "old_str 必须精确匹配文件中的原始内容（包含前后空白/制表），一次只替换一处",
+                "多匹配时用 start_line 或 replace_all=true 消除歧义；多个独立改动分多次调用"
+            ]),
         )?;
 
         self.register(
@@ -560,7 +610,12 @@ impl ToolRegistry {
                     }
                 },
                 "required": ["operations"]
-            })),
+            }))
+            .with_system_prompt_snippet("结构化 patch：支持 replace/insert/delete/create，比 edit_file 更安全的多步改动")
+            .with_usage_guidelines([
+                "单个文件多个独立改动优先用 apply_patch（一次提交比多次 edit_file 更安全）",
+                "operations 数组里的 old_content 匹配原始文件，不是前一个 operation 的结果"
+            ]),
         )?;
 
 
@@ -595,7 +650,12 @@ impl ToolRegistry {
                     "grep": {"type": "string", "description": "[内容搜索] 同 content"},
                     "case_insensitive": {"type": "boolean", "description": "内容搜索忽略大小写", "default": false}
                 }
-            })),
+            }))
+            .with_system_prompt_snippet("glob 找文件 / ripgrep 搜内容；不知道改哪个文件时先用这个定位")
+            .with_usage_guidelines([
+                "文件名搜索用 pattern（glob **/*.rs），内容搜索用 content（正则）",
+                "结果过多时加 path 限定目录，避免全仓库扫描"
+            ]),
         )?;
 
 
@@ -632,7 +692,12 @@ impl ToolRegistry {
                 "required": ["command"]
             }))
             .with_parallelizable(false) // 可能有副作用，需串行
-            .with_timeout(300),
+            .with_timeout(300)
+            .with_system_prompt_snippet("执行外部 shell 命令；仅当专用工具无法完成时才用")
+            .with_usage_guidelines([
+                "移动→move_file、复制→copy_file、删除→delete_file、改文件→edit_file 等专用工具优先",
+                "多行脚本先 write_file 写临时文件再执行；Windows 用 pwsh 语法"
+            ]),
         )?;
 
         // ── 代码执行工具（Python / JavaScript）──
@@ -765,7 +830,12 @@ impl ToolRegistry {
                     "recursive": {"type": "boolean", "description": "是否递归列出子目录（默认 false；大项目谨慎开启）", "default": false}
                 },
                 "required": []
-            })),
+            }))
+            .with_system_prompt_snippet("列出目录文件/子目录；了解项目结构的入口")
+            .with_usage_guidelines([
+                "大项目慎用 recursive=true（输出过长被截断反而看不清），建议先顶层 list 再逐层深入",
+                "配合 search_files 定位文件比盲目递归更高效"
+            ]),
         )?;
 
 

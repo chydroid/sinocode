@@ -3120,7 +3120,16 @@ impl AgentLoop {
         executor: Arc<ToolExecutor>,
     ) -> Self {
         let budget = TokenBudget::for_model(provider.context_window());
-        let context = ContextManager::new(budget, config.compaction_threshold);
+        let mut context = ContextManager::new(budget, config.compaction_threshold);
+
+        // 注入工具使用指南（Pi 式 promptSnippet + promptGuidelines 汇总）
+        // Tier1 静态前缀的一部分，会话期间不变
+        {
+            let tools_section = executor.registry().system_prompt_section();
+            if !tools_section.is_empty() {
+                context.builder_mut().set_tools_prompt_section(tools_section);
+            }
+        }
 
         // 创建事件 channel，缓冲区大小 1024
         // （thinking 限流后事件量大幅下降，1024 提供充足余量避免瞬时洪泛阻塞）

@@ -4,6 +4,28 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.357] - 2026-09-22
+
+### Pi 对齐 #10：工具使用指南注入系统提示词
+
+实现 Pi 式 `promptSnippet` + `promptGuidelines` 机制——让每个工具贡献一句话 + 2-3 条精简规则到系统提示词 Tier1。
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| Tool 结构体加新字段 | types.rs | `system_prompt_snippet: Option<String>` + `usage_guidelines: Vec<String>` + `with_*` builder |
+| ToolRegistry 新方法 | registry.rs | `system_prompt_section()` 汇总所有工具贡献为 XML 标签化字符串 |
+| 6 个关键工具填指南 | registry.rs | read_file / write_file / edit_file / apply_patch / search_files / run_command / list_directory |
+| Tier1 注入 | context.rs | `PromptBuilder` 加 `tools_prompt_section` + `set_tools_prompt_section()` + `build_system_message_split()` 拼入 + `compute_static_hash()` 哈希 |
+| AgentLoop 初始化 | agent.rs | `AgentLoop::new()` 自动从 `executor.registry()` 取并注入 |
+
+**为什么有价值**：把"edit 的 old_str 必须精确匹配"这类关键规则从 JSON schema 的 description 里抽到 Tier1 静态前缀里，模型更容易注意到。会话期间不变，不影响 cache 命中率。
+
+**向后兼容**：所有 Tool 的新字段默认 `None`/空 Vec，不填指南的工具不注入，对 MCP 工具无影响。
+
+**验证**：✅ `cargo check --workspace` 通过，仅 7 条预存 warning
+
+---
+
 ## [CLI/GUI 1.0.356] - 2026-09-22
 
 ### Pi 深度对齐：5 项工具/截断/compact 健壮性改进

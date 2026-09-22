@@ -280,6 +280,16 @@ pub struct Tool {
     /// 工具最后使用时间
     #[serde(skip)]
     pub last_used: Arc<Mutex<Option<SystemTime>>>,
+
+    /// 工具使用指南一句话（注入系统提示词 Tier1，Pi 式 promptSnippet）
+    /// 说明"这个工具做什么 + 什么时候用"，比 description 更精简
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub system_prompt_snippet: Option<String>,
+
+    /// 工具使用指南 bullet points（注入系统提示词 Tier1，Pi 式 promptGuidelines）
+    /// 每个工具 2-3 条关键规则，帮助模型正确调用。精简、明确、不啰嗦
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub usage_guidelines: Vec<String>,
 }
 
 /// 默认工具超时时间（秒）
@@ -310,6 +320,8 @@ impl Tool {
             custom_args: None,
             usage_count: Arc::new(AtomicU64::new(0)),
             last_used: Arc::new(Mutex::new(None)),
+            system_prompt_snippet: None,
+            usage_guidelines: Vec::new(),
         }
     }
 
@@ -352,6 +364,19 @@ impl Tool {
     /// 设置自定义工具的命令参数模板（仅用于 Custom 类别工具）
     pub fn with_custom_args(mut self, args: Vec<String>) -> Self {
         self.custom_args = Some(args);
+        self
+    }
+
+    /// 设置工具系统提示词贡献一句话（注入 Tier1，Pi 式 promptSnippet）
+    pub fn with_system_prompt_snippet(mut self, snippet: impl Into<String>) -> Self {
+        self.system_prompt_snippet = Some(snippet.into());
+        self
+    }
+
+    /// 设置工具使用指南 bullet points（注入 Tier1，Pi 式 promptGuidelines）
+    /// 每个工具 2-3 条精简规则，帮助模型正确调用
+    pub fn with_usage_guidelines(mut self, guidelines: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.usage_guidelines = guidelines.into_iter().map(Into::into).collect();
         self
     }
 }
