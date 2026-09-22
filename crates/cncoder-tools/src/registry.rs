@@ -522,7 +522,8 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "文件绝对路径"}, "path": {"type": "string", "description": "文件绝对路径"},
-                    "content": {"type": "string", "description": "文件内容"}
+                    "content": {"type": "string", "description": "文件内容"},
+                    "then_run": {"type": "object", "description": "[可选] write 成功后立即执行的命令（Then-Run 原子化：把 write+bash 两轮合并成一轮，省一个模型 round-trip）", "properties": {"command": {"type": "string", "description": "要执行的命令（如 cargo check, npm install, pip install -e .）"}, "timeout_ms": {"type": "integer", "description": "超时时间毫秒（可选）"}}}
                 },
                 "required": ["content"]
             }))
@@ -550,7 +551,8 @@ impl ToolRegistry {
                     "new_str": {"type": "string", "description": "替换后的新内容"},
                     "new_string": {"type": "string", "description": "替换后的新内容（别名: new_str）"},
                     "start_line": {"type": "integer", "description": "1-based 行号，用于多匹配时缩小搜索范围"},
-                    "replace_all": {"type": "boolean", "description": "是否替换所有匹配（默认 false，多匹配时需配合 start_line 或设为 true）"}
+                    "replace_all": {"type": "boolean", "description": "是否替换所有匹配（默认 false，多匹配时需配合 start_line 或设为 true）"},
+                    "then_run": {"type": "object", "description": "[可选] edit 成功后立即执行的命令（Then-Run 原子化：把 edit+bash 两轮合并成一轮，省一个模型 round-trip）", "properties": {"command": {"type": "string", "description": "要执行的命令（如 cargo test, npm run build, python -m pytest）"}, "timeout_ms": {"type": "integer", "description": "超时时间毫秒（可选）"}}}
                 },
                 // required 置空：executor 通过 get_old_str_arg/get_new_str_arg 同时接受
                 // old_str/new_str 与别名 old_string/new_string。若在此强制 old_str/new_str，
@@ -579,7 +581,12 @@ impl ToolRegistry {
                     "file_path": {"type": "string", "description": "要删除的文件绝对路径"}, "path": {"type": "string", "description": "要删除的文件绝对路径"}
                 },
                 "required": []
-            })),
+            }))
+            .with_system_prompt_snippet("删除文件；不可逆操作，确认路径正确再调用")
+            .with_usage_guidelines([
+                "删除前先用 search_files 确认路径无歧义",
+                "优先 git rm（保留 Git 历史）而非物理删除"
+            ]),
         )?;
 
         self.register(
@@ -607,7 +614,8 @@ impl ToolRegistry {
                                 "content": {"type": "string", "description": "要插入或删除的内容"}
                             }
                         }
-                    }
+                    },
+                    "then_run": {"type": "object", "description": "[可选] patch 成功后立即执行的命令（Then-Run 原子化：把 apply_patch+bash 两轮合并成一轮）", "properties": {"command": {"type": "string", "description": "要执行的命令"}, "timeout_ms": {"type": "integer", "description": "超时时间毫秒（可选）"}}}
                 },
                 "required": ["operations"]
             }))
@@ -713,10 +721,15 @@ impl ToolRegistry {
 
 
         // ── Git 工具 ──
+        // [DEPRECATED] 2026-09 渐进式废弃：
+        // - search_content → 用 search_files 的 content 参数（search_files 同时做 glob 找文件 + ripgrep 搜内容）
+        // - git_status / git_diff → 用 run_command: "git status" / "git diff" 更灵活
+        // - copy_file → 用 run_command: Windows 用 Copy-Item，Linux/macOS 用 cp
+        // executor 保留 dispatch 逻辑，外部 MCP 调用仍可用
         self.register(
             Tool::new(
                 "git_diff",
-                "查看 Git 差异。当需要查看代码变更时使用。",
+                "[已废弃，请用 run_command 'git diff'] 查看 Git 差异。当需要查看代码变更时使用。",
                 ToolCategory::Git,
                 RiskLevel::Low,
             )
@@ -1032,10 +1045,15 @@ impl ToolRegistry {
 
 
         // ── 回补：功能空洞修复 ──
+        // [DEPRECATED] 2026-09 渐进式废弃：
+        // - search_content → 用 search_files 的 content 参数（search_files 同时做 glob 找文件 + ripgrep 搜内容）
+        // - git_status / git_diff → 用 run_command: "git status" / "git diff" 更灵活
+        // - copy_file → 用 run_command: Windows 用 Copy-Item，Linux/macOS 用 cp
+        // executor 保留 dispatch 逻辑，外部 MCP 调用仍可用
         self.register(
             Tool::new(
                 "search_content",
-                "按 ripgrep 正则搜索文件内容。查函数定义、变量名、错误消息在哪些文件里出现时用。",
+                "[已废弃，请用 search_files 的 content 参数] 按 ripgrep 正则搜索文件内容。查函数定义、变量名、错误消息在哪些文件里出现时用。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -1071,10 +1089,15 @@ impl ToolRegistry {
             }))
         )?;
 
+        // [DEPRECATED] 2026-09 渐进式废弃：
+        // - search_content → 用 search_files 的 content 参数（search_files 同时做 glob 找文件 + ripgrep 搜内容）
+        // - git_status / git_diff → 用 run_command: "git status" / "git diff" 更灵活
+        // - copy_file → 用 run_command: Windows 用 Copy-Item，Linux/macOS 用 cp
+        // executor 保留 dispatch 逻辑，外部 MCP 调用仍可用
         self.register(
             Tool::new(
                 "copy_file",
-                "复制文件或目录。自动处理父目录创建。",
+                "[已废弃，请用 run_command: Windows Copy-Item / macOS/Linux cp] 复制文件或目录。自动处理父目录创建。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -1089,10 +1112,15 @@ impl ToolRegistry {
             }))
         )?;
 
+        // [DEPRECATED] 2026-09 渐进式废弃：
+        // - search_content → 用 search_files 的 content 参数（search_files 同时做 glob 找文件 + ripgrep 搜内容）
+        // - git_status / git_diff → 用 run_command: "git status" / "git diff" 更灵活
+        // - copy_file → 用 run_command: Windows 用 Copy-Item，Linux/macOS 用 cp
+        // executor 保留 dispatch 逻辑，外部 MCP 调用仍可用
         self.register(
             Tool::new(
                 "git_status",
-                "查看 Git 工作区状态（modified/staged/untracked）。",
+                "[已废弃，请用 run_command 'git status'] 查看 Git 工作区状态（modified/staged/untracked）。",
                 ToolCategory::Git,
                 RiskLevel::Low,
             )
@@ -1136,6 +1164,11 @@ impl ToolRegistry {
                 },
                 "required": ["tasks"]
             }))
+            .with_system_prompt_snippet("并行派发多个子代理同时执行独立任务")
+            .with_usage_guidelines([
+                "每个子代理的任务必须独立，不要有状态依赖",
+                "子代理数量 ≤ CPU 核数，避免资源耗尽"
+            ]),
         )?;
 
         // ── 会话历史持久化搜索 ──

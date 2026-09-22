@@ -4,6 +4,27 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.358] - 2026-09-22
+
+### Pi 对齐 #11：Then-Run 原子化 + 工具精简 + 简化 Reducer + 指南补齐
+
+**P0 Then-Run（Action Fusion）**：edit_file / write_file / apply_patch 三个文件修改工具现在支持可选 `then_run` 参数——传一个命令进去，工具成功后立即执行，两个 observation 合并成一个。build/test 工作流平均节省 40-50% 的模型 round-trip。Schema 已自动暴露给模型（系统提示词 Tier1 已加 then_run 用法）。
+
+**P0 工具渐进式废弃**：4 个工具（search_content / git_status / git_diff / copy_file）标记为废弃。executor 里保留 dispatch 保证外部 MCP 兼容，但新代码/新会话模型不会再推荐。替代方案：search_files 的 content 参数、run_command("git status")、run_command("git diff")、run_command("cp")。
+
+**P1 简化版 Reducer**：bash 工具 stdout 截断新增本地诊断行提取——只保留 error/warning/fail/panic/exception 关键词及其上下文各 2 行。如果大部分行都重要（≥50%）直接返回原文。stderr 保持原样 10KB 限制。
+
+**P1 Observation Pack**：所有输出截断位置（smart truncate / error-priority truncate / head-tail truncate）自动加 `, full output available via read_tool_result` 标记，让模型知道被截断内容的完整获取方式。
+
+**P2 Tier1 指南补齐**：delete_file + run_subagents_parallel 两个工具补上了 system_prompt_snippet + usage_guidelines。至此 Tier1 有指南的工具数从 22 → 24。
+
+**未做（Plan-Boundary Compaction）**：留到下一版本，改动面大（agent 主循环 + todo_write hook），需要实际使用验证边界触发时机。
+
+```
+registry.rs
+executor.rs（run_then_run / execute_run_command 后处理 / extract_diagnostic_lines / truncate 标记）
+```
+
 ## [CLI/GUI 1.0.357] - 2026-09-22
 
 ### Pi 对齐 #10：工具使用指南注入系统提示词

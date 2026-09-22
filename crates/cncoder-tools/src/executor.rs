@@ -1822,11 +1822,18 @@ impl ToolExecutor {
         };
 
         // #3 使用 Pi 式双维度截断（行数 2000 + 字节 50KB）
-        let stdout = truncate_output_smart_v2(
-            &crate::decode_output(&output.stdout),
-            TRUNCATE_DEFAULT_MAX_LINES,
-            TRUNCATE_DEFAULT_MAX_BYTES,
-        ).content;
+        // 先尝试诊断行提取，不够再回退到 v2 smart truncate
+        let decoded_stdout = crate::decode_output(&output.stdout);
+        let diagnostic = extract_diagnostic_lines(&decoded_stdout, TRUNCATE_DEFAULT_MAX_BYTES);
+        let stdout = if diagnostic.len() > TRUNCATE_DEFAULT_MAX_BYTES {
+            truncate_output_smart_v2(
+                &diagnostic,
+                TRUNCATE_DEFAULT_MAX_LINES,
+                TRUNCATE_DEFAULT_MAX_BYTES,
+            ).content
+        } else {
+            diagnostic
+        };
         let stderr = truncate_output_smart(&crate::decode_output(&output.stderr), 10000);
         let exit_code = output.status.code().unwrap_or(-1);
 
@@ -3284,6 +3291,31 @@ async fn match_tool_and_execute(
     }
 
     let result = match_tool_and_execute_inner(tool_name, args, context, executor).await;
+
+    // Then-Run（SoL-Pi Action Fusion）：edit_file / write_file / apply_patch 成功后，
+    // 如果 args.then_run 提供了 follow-up 命令，自动执行并合并到同一个 observation 返回。
+    // 省一个模型 round-trip（edit 完通常就是跑 cargo test / npm run build）。
+    let result = match result {
+        Ok(mut res) if res.success => {
+            if matches!(tool_name, "edit_file" | "write_file" | "apply_patch") {
+                if args.get("then_run").is_some() {
+                    if let Some(then_result) = run_then_run(args, context, executor).await {
+                        let existing = res.content.clone().unwrap_or_default();
+                        let separator = if existing.ends_with('\n') { "" } else { "\n" };
+                        let then_output = then_result.content.unwrap_or_default();
+                        res.content = Some(format!("{}{}{}", existing, separator, then_output));
+                        if !then_result.success {
+                            res.success = false;
+                            res.error = then_result.error.or(res.error);
+                        }
+                    }
+                }
+            }
+            Ok(res)
+        }
+        other => other,
+    };
+
     if tool_name.starts_with("git_") {
         if let Ok(r) = &result {
             if !r.success {
@@ -4024,7 +4056,7 @@ pub fn truncate_output_smart_v2(
     let truncated_lines = total_lines.saturating_sub(kept_lines.len());
     let truncated_bytes = total_bytes.saturating_sub(kept_content.len());
     let content = format!(
-        "{}\n...[truncated {} lines / {} bytes]...",
+        "{}\n...[truncated {} lines / {} bytes, full output available via read_tool_result]...",
         kept_content, truncated_lines, truncated_bytes
     );
 
@@ -4035,6 +4067,74 @@ pub fn truncate_output_smart_v2(
         total_lines,
         total_bytes,
     }
+}
+
+/// 简化版 Reducer（SoL-Pi 风格）：从 bash 输出中提取真正重要的行
+///
+/// 保留：含 error/warning/fail/fatal/panic/exception/traceback 关键词的行
+/// 保留：前后各 2 行上下文
+/// 丢弃：纯进度行（进度条、百分比、... done 等）
+///
+/// 如果提取结果 ≥ 原文 50%，直接返回原文（说明大部分行都重要）
+pub fn extract_diagnostic_lines(output: &str, max_chars: usize) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let important_keywords: &[&str] = &[
+        "error",
+        "warning",
+        "warn",
+        "fail",
+        "failed",
+        "failure",
+        "fatal",
+        "panic",
+        "exception",
+        "traceback",
+        "e[",  // Rust tracing 格式
+        "w[",  // Rust tracing 格式
+        "thread",
+        "finished",
+        "compiling",
+    ];
+
+    // 标记每行是否重要
+    let mut is_important = vec![false; lines.len()];
+    for (i, line) in lines.iter().enumerate() {
+        let lower = line.to_lowercase();
+        for kw in important_keywords {
+            if lower.contains(kw) {
+                is_important[i] = true;
+                // 前后各扩 2 行
+                let start = i.saturating_sub(2);
+                let end = (i + 3).min(lines.len());
+                for flag in &mut is_important[start..end] {
+                    *flag = true;
+                }
+                break;
+            }
+        }
+    }
+
+    let important_lines: Vec<&str> = lines.iter().enumerate()
+        .filter(|(i, _)| is_important[*i])
+        .map(|(_, l)| *l)
+        .collect();
+
+    let total_chars = output.len();
+    let important_chars: usize = important_lines.iter().map(|l| l.len() + 1).sum();
+
+    // 如果提取结果 ≥ 50% 或 max_chars 限制没超，返回原文
+    if important_chars * 2 >= total_chars || important_chars <= max_chars {
+        return output.to_string();
+    }
+
+    // 否则只返回重要行（加标记说明被截断）
+    let result = important_lines.join("\n");
+    format!(
+        "{}\n\n[诊断行提取: 原文 {} 行，保留 {} 行，其余为普通进度行]",
+        result,
+        lines.len(),
+        important_lines.len()
+    )
 }
 
 /// 智能截断：错误行优先保留 + 头尾截断回退
@@ -4074,7 +4174,7 @@ pub fn truncate_output_smart(content: &str, max_bytes: usize) -> String {
     let tail = &content[tail_boundary..];
 
     format!(
-        "{}\n...[truncated {} bytes]...\n{}",
+        "{}\n...[truncated {} bytes, full output available via read_tool_result]...\n{}",
         head,
         content.len().saturating_sub(max_bytes),
         tail
@@ -4199,7 +4299,7 @@ fn truncate_with_error_priority(content: &str, max_chars: usize) -> Option<Strin
                 .map(|l| l.len() + 1)
                 .sum::<usize>();
             result.push_str(&format!(
-                "\n...[truncated {} lines / {} chars]...\n",
+                "\n...[truncated {} lines / {} chars, full output available via read_tool_result]...\n",
                 start - last_end,
                 skipped
             ));
@@ -8610,7 +8710,14 @@ async fn execute_run_command(
         }
     })?;
 
-    let stdout = truncate_output_smart(&crate::decode_output(&output.stdout), 50000);
+    // 先尝试诊断行提取，不够再回退到 smart truncate
+    let decoded_stdout = crate::decode_output(&output.stdout);
+    let diagnostic = extract_diagnostic_lines(&decoded_stdout, 50_000);
+    let stdout = if diagnostic.len() > 50_000 {
+        truncate_output_smart(&diagnostic, 50_000)
+    } else {
+        diagnostic
+    };
     let stderr = truncate_output_smart(&crate::decode_output(&output.stderr), 10000);
     let exit_code = output.status.code().unwrap_or(-1);
 
@@ -16932,6 +17039,66 @@ pub async fn fetch_url_for_context(url: &str, max_length: usize) -> Result<Strin
         Ok(result) if result.success => Ok(result.content.unwrap_or_default()),
         Ok(result) => Err(result.error.unwrap_or_else(|| "未知错误".to_string())),
         Err(e) => Err(format!("{}", e)),
+    }
+}
+
+// =============================================================================
+// Then-Run（SoL-Pi Action Fusion）—— 把 edit/write/apply_patch 后的 follow-up
+// 命令合并成一个 observation，省一个模型 round-trip。
+// =============================================================================
+
+/// edit_file / write_file / apply_patch 成功后，如果 args.then_run 存在，
+/// 自动执行其中的命令（复用 run_command 逻辑，继承危险命令黑名单/白名单检查）。
+///
+/// 跳过条件：then_run.command 缺失、工具本身失败、then_run 命令被拒绝（审批失败）。
+/// 返回 Option<ToolExecutionResult>：None = 跳过（无 then_run 或 command 缺失），Some = 已执行结果。
+async fn run_then_run(
+    args: &serde_json::Value,
+    context: &ToolContext,
+    executor: &ToolExecutor,
+) -> Option<ToolExecutionResult> {
+    let then_run = args.get("then_run")?;
+    let command = then_run.get("command")?.as_str()?.trim();
+    if command.is_empty() {
+        return Some(ToolExecutionResult::failure(
+            "then_run",
+            "[then_run:skipped] command 为空".to_string(),
+        ));
+    }
+
+    let timeout_ms = then_run
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(30_000); // 默认 30 秒
+
+    let mut run_args = serde_json::json!({
+        "command": command,
+        "timeout_ms": timeout_ms,
+    });
+    // 继承原 args 的 cwd（如果有）
+    if let Some(cwd) = args.get("cwd").or_else(|| args.get("path")) {
+        run_args["cwd"] = cwd.clone();
+    }
+
+    // 复用 run_command 的完整逻辑（黑名单/白名单/cwd fallback/超时等）
+    match execute_run_command(&run_args, context, executor).await {
+        Ok(mut res) => {
+            let existing = res.content.unwrap_or_default();
+            let tagged = if res.success {
+                format!("[then_run:succeeded]\n{}", existing)
+            } else {
+                format!("[then_run:failed]\n{}", existing)
+            };
+            res.content = Some(tagged);
+            Some(res)
+        }
+        Err(e) => {
+            // run_command 返回 ToolError（审批被拒等）——降级为 skipped
+            Some(ToolExecutionResult::failure(
+                "then_run",
+                format!("[then_run:skipped] then_run 命令未执行: {}", e),
+            ))
+        }
     }
 }
 
