@@ -290,6 +290,13 @@ pub struct Tool {
     /// 每个工具 2-3 条关键规则，帮助模型正确调用。精简、明确、不啰嗦
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub usage_guidelines: Vec<String>,
+
+    /// 是否对 LLM 隐藏（标记为 true 的工具仍在 registry 里，executor 能 dispatch，
+    /// 但不会出现在给模型的 ToolDefinition 列表里）。用于渐进式废弃工具：
+    /// executor 保留兼容性但 LLM 看不到，不会主动调用。
+    /// 典型场景：search_content → search_files、git_status → run_command 等。
+    #[serde(default)]
+    pub hidden_from_llm: bool,
 }
 
 /// 默认工具超时时间（秒）
@@ -322,7 +329,14 @@ impl Tool {
             last_used: Arc::new(Mutex::new(None)),
             system_prompt_snippet: None,
             usage_guidelines: Vec::new(),
+            hidden_from_llm: false,
         }
+    }
+
+    /// 对 LLM 隐藏此工具（渐进式废弃场景：executor 保留兼容但 LLM 看不到）
+    pub fn with_hidden_from_llm(mut self) -> Self {
+        self.hidden_from_llm = true;
+        self
     }
 
     /// 设置参数 Schema

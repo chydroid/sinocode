@@ -3181,12 +3181,12 @@ impl AgentLoop {
         // 创建 ask_user 用户输入 channel，缓冲区大小 4
         let (user_input_tx, user_input_rx) = mpsc::channel(4);
 
-        // 从工具注册表导出工具定义
+        // 从工具注册表导出对 LLM 可见的工具定义（过滤掉 hidden_from_llm 的废弃工具）
         let tools = executor
             .registry()
-            .all()
-            .iter()
-            .map(tool_to_definition)
+            .visible_to_llm()
+            .into_iter()
+            .map(|t| tool_to_definition(&t))
             .collect();
 
         // 将 event_tx 包装为 output_callback 设置到 ToolExecutor 的上下文中
@@ -4641,14 +4641,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// 在调用前会先移除之前添加的 MCP 工具，避免重复。
     pub async fn refresh_mcp_tools(&mut self) {
         // 移除之前的 MCP 工具（通过检查是否在 registry 中来区分）
+        // v1.0.363：用 visible_to_llm() 过滤掉废弃工具，确保 refresh 也不会把它们放回 self.tools
         let registry_tool_names: HashSet<String> = self.executor
             .registry()
-            .all()
-            .iter()
-            .map(|t| t.name.clone())
+            .visible_to_llm()
+            .into_iter()
+            .map(|t| t.name)
             .collect();
 
-        // 只保留 registry 中的工具（移除之前添加的 MCP 工具定义）
+        // 只保留 registry 中对 LLM 可见的工具（移除废弃工具和旧 MCP 工具定义）
         self.tools.retain(|t| registry_tool_names.contains(&t.function.name));
 
         // R2.4-FIX：记录当前实际连接的 MCP 服务器（sanitized 形式）。

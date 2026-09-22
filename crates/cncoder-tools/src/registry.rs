@@ -116,7 +116,7 @@ impl ToolRegistry {
 
     /// 获取所有工具
     ///
-    /// 返回所有工具的克隆列表。
+    /// 返回所有工具的克隆列表（包括 hidden_from_llm 的，给 executor/MCP 内部用）。
     pub fn all(&self) -> Vec<Tool> {
         self.tools
             .read()
@@ -124,6 +124,13 @@ impl ToolRegistry {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// 返回对 LLM 可见的工具列表（过滤掉 hidden_from_llm 的）。
+    /// agent 初始化 / refresh_mcp_tools 构建 ToolDefinition 列表时用这个，
+    /// 确保废弃工具（search_content、git_status 等）不会暴露给模型。
+    pub fn visible_to_llm(&self) -> Vec<Tool> {
+        self.all().into_iter().filter(|t| !t.hidden_from_llm).collect()
     }
 
     /// 生成所有已注册工具的系统提示词贡献段（Pi 式 promptSnippet + promptGuidelines）
@@ -592,7 +599,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "apply_patch",
-                "结构化 Patch 工具，支持 replace/insert/delete/create 四种操作，比简单字符串替换更精确安全。当需要精确修改文件内容时使用。",
+                "[已废弃，请用 edit_file 多次调用或 run_command 写临时脚本] 结构化 Patch 工具，支持 replace/insert/delete/create 四种操作。executor 保留 dispatch 兼容但不对 LLM 暴露。",
                 ToolCategory::FileSystem,
                 RiskLevel::Medium,
             )
@@ -623,7 +630,8 @@ impl ToolRegistry {
             .with_usage_guidelines([
                 "单个文件多个独立改动优先用 apply_patch（一次提交比多次 edit_file 更安全）",
                 "operations 数组里的 old_content 匹配原始文件，不是前一个 operation 的结果"
-            ]),
+            ])
+            .with_hidden_from_llm(),
         )?;
 
 
@@ -741,7 +749,8 @@ impl ToolRegistry {
                     "args": {"type": "string", "description": "额外传递给 'git diff' 的参数（如 '--stat'、'HEAD~1'、'src/'）"},
                     "intent": {"type": "string", "description": "操作意图说明（不影响执行，仅用于 LLM 自我提示）"}
                 }
-            })),
+            }))
+            .with_hidden_from_llm(),
         )?;
 
 
@@ -1069,6 +1078,7 @@ impl ToolRegistry {
                 },
                 "required": ["pattern"]
              }))
+            .with_hidden_from_llm()
          )?;
 
         // grep_search：executor 有 dispatch + 完整实现（ripgrep 优先），但之前漏了 registry 注册。
@@ -1136,6 +1146,7 @@ impl ToolRegistry {
                 },
                 "required": ["source", "target"]
             }))
+            .with_hidden_from_llm()
         )?;
 
         // [DEPRECATED] 2026-09 渐进式废弃：
@@ -1157,6 +1168,7 @@ impl ToolRegistry {
                     "short": {"type": "boolean", "description": "简短格式", "default": true}
                 }
             }))
+            .with_hidden_from_llm()
         )?;
 
 
