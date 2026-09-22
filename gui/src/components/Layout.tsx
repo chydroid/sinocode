@@ -427,8 +427,15 @@ export default function Layout() {
     return () => window.removeEventListener("select-session", handler);
   }, [handleSelectSession]);
 
-  // 启动时加载上次活跃会话，其他标签页由 ChatPanel 从 localStorage 恢复
+  // v1.0.367：依赖 config?.is_second_instance——config 为 null 时等待异步加载完成，
+  // is_second_instance=true 时跳过整个会话恢复（第二个窗口显示空项目空聊天状态，
+  // 用户从 FileTree 历史项目下拉选择后才加载该项目的最新会话）
   useEffect(() => {
+    // config 还没从后端拉回来，等下一轮 effect
+    if (!config) return;
+    // 第二个窗口：不恢复任何项目/会话，显示空状态
+    if (config.is_second_instance) return;
+
     const loadLastSession = async () => {
       try {
         // 优先使用持久化的上次活跃会话 ID（精确记录用户最后操作的会话）
@@ -472,8 +479,7 @@ export default function Layout() {
       }
     };
     loadLastSession();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [config?.is_second_instance]);
 
   // 切换终端
   const handleToggleTerminal = useCallback(() => {
