@@ -5047,7 +5047,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             ))}
           </div>
         )}
-        <div className={`relative flex-1 min-h-0 flex flex-col ${inputExpanded ? "min-h-[200px]" : "min-h-[100px]"}`}>
+        <div className={`relative flex-1 min-h-0 flex flex-col ${inputExpanded ? "min-h-[235px]" : "min-h-[135px]"}`}>
           {slashOpen && slashSuggestions.length > 0 && (
             <div className="absolute bottom-full left-0 right-0 mb-1 max-h-48 overflow-auto bg-surface border border-border rounded shadow-lg z-50">
               {slashSuggestions.map((s, i) => (
@@ -5274,11 +5274,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   <>
                     {/* 点击外部关闭 */}
                     <div
-                      className="fixed inset-0 z-40"
-                      onClick={() => setModelDropdownOpen(false)}
-                    />
+                       className="fixed inset-0 z-[199]"
+                       onClick={() => setModelDropdownOpen(false)}
+                     />
                     {/* 向上弹出的模型列表 */}
-                    <div className="absolute bottom-full left-0 mb-1 z-50 min-w-[200px] max-h-[260px] overflow-y-auto rounded-lg border border-border bg-surface shadow-lg">
+                     <div className="absolute bottom-full left-0 mb-1 z-[200] min-w-[200px] max-h-[260px] overflow-y-auto rounded-lg border border-border bg-surface shadow-lg">
                       {/* "让AI自行选择" 选项（固定在顶部） */}
                       <button
                         key={AUTO_MODEL_SELECT}

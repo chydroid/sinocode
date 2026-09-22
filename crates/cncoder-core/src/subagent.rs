@@ -410,7 +410,7 @@ pub struct AgentTreeNode {
 /// 支持单个执行和并行执行，每个子代理拥有独立的对话历史。
 ///
 /// 资源限制：
-/// - 最大并行数：MAX_CONCURRENT_AGENTS (7)
+/// - 最大并行数：MAX_CONCURRENT_AGENTS (2)
 /// - 最大嵌套深度：MAX_NESTING_DEPTH (3层)
 pub struct SubagentManager {
     /// 模型提供商（无路由器时的兜底）
@@ -3474,7 +3474,7 @@ mod tests {
 
     #[test]
     fn test_max_concurrent_constant() {
-        assert_eq!(MAX_CONCURRENT_AGENTS, 7);
+        assert_eq!(MAX_CONCURRENT_AGENTS, 2);
     }
 
     #[test]
@@ -3504,7 +3504,7 @@ mod tests {
     fn test_with_max_concurrent_capped() {
         let manager = create_test_manager();
         let custom_manager = manager.with_max_concurrent(10);
-        assert_eq!(custom_manager.max_concurrent, 7); // 应被限制在 MAX_CONCURRENT_AGENTS 以内
+        assert_eq!(custom_manager.max_concurrent, 2); // 应被限制在 MAX_CONCURRENT_AGENTS 以内
     }
 
     #[test]
