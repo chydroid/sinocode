@@ -17670,6 +17670,22 @@ let compacted_summary_text = match self
         } else {
             parent_model // 无 router 时保持原状
         };
+
+        // v1.0.366：动态计算子代理 token 预算（必须在 auto_model_selection 之前，
+        // 因为 complex_model 会 move 掉 resolved_model）
+        // 每个子代理都应该能用满模型的 context_window（减去固定开销），
+        // 而非 5 个子代理挤着共享父代理的 512K。
+        let context_window = self
+            .router
+            .as_ref()
+            .map(|r| r.get_context_window(&resolved_model))
+            .unwrap_or_else(|| self.provider.context_window());
+        let subagent_token_budget = crate::subagent::compute_subagent_token_budget(context_window);
+        info!(
+            "子代理: resolved_model={}, context_window={}, subagent_token_budget={}",
+            resolved_model, context_window, subagent_token_budget
+        );
+
         let auto_model_selection = ModelSelectionStrategy::Auto {
             simple_model: Some(resolved_model.clone()),
             medium_model: Some(resolved_model.clone()),
@@ -17709,7 +17725,7 @@ let compacted_summary_text = match self
                     permission: crate::subagent::SubagentPermission::ReadOnly,
                     system_prompt_prefix: None,
                     max_iterations: crate::subagent::EXPLORE_MAX_ITERATIONS,
-                    max_tokens: crate::subagent::EXPLORE_MAX_TOKENS,
+                    max_tokens: subagent_token_budget,
                     allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                     model_selection: auto_model_selection.clone(),
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
@@ -17727,7 +17743,7 @@ let compacted_summary_text = match self
                     permission: crate::subagent::SubagentPermission::ReadOnly,
                     system_prompt_prefix: None,
                     max_iterations: crate::subagent::PLAN_MAX_ITERATIONS,
-                    max_tokens: crate::subagent::PLAN_MAX_TOKENS,
+                    max_tokens: subagent_token_budget,
                     allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                     model_selection: auto_model_selection.clone(),
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),
@@ -17745,7 +17761,7 @@ let compacted_summary_text = match self
                     permission: crate::subagent::SubagentPermission::FullAccess,
                     system_prompt_prefix: None,
                     max_iterations: crate::subagent::GENERAL_MAX_ITERATIONS,
-                    max_tokens: crate::subagent::GENERAL_MAX_TOKENS,
+                    max_tokens: subagent_token_budget,
                     allowed_tools: Some(crate::subagent::general_subagent_toolset()),
                     model_selection: auto_model_selection.clone(),
                     execution_mode: crate::subagent::SubagentExecutionMode::default(),

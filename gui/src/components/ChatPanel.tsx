@@ -2170,6 +2170,22 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const slashCommandsRef = useRef<{ name: string; desc: string; category: string }[] | null>(null);
   const isMountedRef = useRef(true);
   const virtuosoRef = useRef<React.ComponentRef<typeof Virtuoso> | null>(null);
+  // v1.0.366 流式滚动修复：用户滚离底部记忆 + 回到底部浮动按钮
+  // 根因：Virtuoso 的 followOutput={(isAtBottom) => isAtBottom ? "smooth" : false}
+  // 在流式输出时，内容不断追加导致 Virtuoso 内部高度重算，isAtBottom 会在
+  // true/false 之间快速抖动（容差窗口竞争条件），followOutput 偶尔重新激活，
+  // 把用户从历史阅读位置突然拉回底部——用户感觉"聊天记录无限变长，滚不动了"。
+  // 修复：一旦用户在流式期间主动滚离过底部，就永久停止 followOutput，
+  // 直到用户显式点"回到底部"或流式结束后重新运行。
+  const isUserAwayFromBottomRef = useRef(false);
+  const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
+  // 流式结束（agent.isRunning: true→false）时重置滚离标记，为下一轮对话准备干净状态
+  useEffect(() => {
+    if (!agent.isRunning) {
+      isUserAwayFromBottomRef.current = false;
+      setShowScrollBottomBtn(false);
+    }
+  }, [agent.isRunning]);
   // v1.0.199：上滚加载历史消息占位提示——Virtuoso 向上滚动渲染未测量的旧消息时
   // 高度未定导致视觉抖动；期间在顶部显示"正在加载历史聊天内容…"动画占位，
   // 渲染稳定（startIndex 停止减小）后短暂延时隐藏，掩盖抖动。
@@ -4729,7 +4745,26 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           <Virtuoso
             ref={virtuosoRef}
             className="h-full"
-            followOutput={(isAtBottom) => isAtBottom ? "smooth" : false}
+            // v1.0.366：流式滚动修复
+            // 旧逻辑：(isAtBottom) => isAtBottom ? "smooth" : false
+            // 问题：Virtuoso 的 isAtBottom 在流式追加时因高度重算容差窗口抖动，
+            // 偶尔短暂变 true → followOutput 重新激活 → 把用户从历史阅读位置拉回底部。
+            // 新逻辑：流式期间一旦用户滚离过底部（isUserAwayFromBottomRef=true），
+            // 就永久 stop followOutput，直到用户显式回到底部。
+            followOutput={() =>
+              agent.isRunning && !isUserAwayFromBottomRef.current ? "smooth" : false
+            }
+            atBottomStateChange={(isAtBottom) => {
+              if (agent.isRunning && !isAtBottom) {
+                // 流式期间用户主动滚离底部 → 标记，永久停止自动跟随
+                isUserAwayFromBottomRef.current = true;
+                setShowScrollBottomBtn(true);
+              } else if (isAtBottom) {
+                // 用户回到底部（显式点击或自然滚回）→ 解除标记
+                isUserAwayFromBottomRef.current = false;
+                setShowScrollBottomBtn(false);
+              }
+            }}
             // 给 Virtuoso 一个最小条目高度估算，减少可变高度消息导致的滚动位置跳变
 
             // 滚动抖动：预渲染视口上/下方缓冲区的条目，让条目在被滚入视口
@@ -4979,8 +5014,34 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             ))}
           </div>
         )}
+        {/* v1.0.366：流式期间用户滚离底部时，显示"回到底部"浮动按钮
+            - 触发条件：流式输出中（agent.isRunning）+ 用户主动滚离底部（isUserAwayFromBottomRef=true）
+            - 点击后：回到底部 + 重置滚离标记，让 followOutput 恢复正常跟随 */}
+        {showScrollBottomBtn && agent.isRunning && (
+          <button
+            type="button"
+            onClick={() => {
+              isUserAwayFromBottomRef.current = false;
+              setShowScrollBottomBtn(false);
+              const idx = activeSession.displayItems.length - 1;
+              virtuosoRef.current?.scrollToIndex({ index: idx, behavior: "smooth" });
+            }}
+            className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20
+                       flex items-center gap-1.5 px-3 py-1.5 rounded-full
+                       bg-surface border border-border shadow-lg
+                       text-xs text-text-secondary hover:text-text hover:bg-surface-hover
+                       transition-all duration-150 hover:scale-105"
+            aria-label="回到底部"
+            title="回到底部（流式输出中已停止自动跟随）"
+          >
+            <FiChevronDown className="w-3.5 h-3.5" />
+            <span>回到底部</span>
+            {activeSession.streamingAssistant?.content && (
+              <span className="w-2 h-2 rounded-full bg-accent animate-pulse" />
+            )}
+          </button>
+        )}
       </div>
-      {/* 任务进度折叠条：吸附于聊天内容显示区域的最下一行（消息列表底部、输入框上方） */}
       <TaskProgressBar agent={agent} />
       {/* v1.0.324：文件变动卡片已移入消息流（每轮任务完成总结之后内联渲染），不再固定底部 */}
       <div className="flex flex-col p-2 min-h-0 overflow-visible">{/* QueuedMessages: 补充消息(steering)队列面板 —— Agent 运行中发送的消息在此排队，等待被处理；注意：不能 overflow-hidden，否则模型选择下拉（absolute bottom-full 向上弹出）会被裁掉 */}

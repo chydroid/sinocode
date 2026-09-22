@@ -33,27 +33,56 @@ use tracing::{debug, error, info, warn};
 // 常量与限制
 // =============================================================================
 
-/// 最大并发子代理数（v1.0.352：从 3 回调至 2，实测并发 3 时 API 负载偏高易产生 401/限流）
-pub const MAX_CONCURRENT_AGENTS: usize = 2;
+/// 最大并发子代理数（v1.0.366：从 2 提至 4，动态 token 预算后每个子代理能独立拉满 context_window）
+pub const MAX_CONCURRENT_AGENTS: usize = 4;
 
 /// 父代理派发 run_subagents_parallel 时建议的**单批 explore 上限**。
 /// 与 MAX_CONCURRENT_AGENTS 保持一致，避免硬派更多导致槽位拒绝。
-pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 2;
+pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 4;
 
 /// 最大嵌套深度（子代理派生子代理的层数）
 pub const MAX_NESTING_DEPTH: u32 = 3;
 
-// ── 各类子代理资源预算（v1.0.352：并发回调至 2，token 预算 200K→220K，轮次 60→100）─
-// v1.0.352 调整：
-// ① 并发上限从 3 回调至 2（3 并发实测 API 负载偏高，易触发 401/限流）；
-// ② token 预算从 200k 提至 220k（留给长任务更大探索空间，避免频繁触顶）；
-// ③ 迭代上限从 60 提至 100（给复杂任务更多推进机会，配合收敛提示延迟到 32 轮）；
+// ── 各类子代理资源预算 ──
+// v1.0.366：max_tokens 改为**动态计算**，由调用方传入模型 context_window 后通过
+// compute_subagent_token_budget() 得出。以下常量仅作为兜底值（context_window 拿不到时用）。
+// 迭代上限 100 轮不变。
 pub const EXPLORE_MAX_ITERATIONS: usize = 100;
-pub const EXPLORE_MAX_TOKENS: usize = 220_000;
+pub const EXPLORE_MAX_TOKENS_FALLBACK: usize = 220_000;
 pub const PLAN_MAX_ITERATIONS: usize = 100;
-pub const PLAN_MAX_TOKENS: usize = 220_000;
+pub const PLAN_MAX_TOKENS_FALLBACK: usize = 220_000;
 pub const GENERAL_MAX_ITERATIONS: usize = 100;
-pub const GENERAL_MAX_TOKENS: usize = 220_000;
+pub const GENERAL_MAX_TOKENS_FALLBACK: usize = 220_000;
+
+// 保持旧常量名作为 deprecated alias，让旧代码不会立刻编译挂（agent.rs 里还有多处硬引用）
+pub const EXPLORE_MAX_TOKENS: usize = EXPLORE_MAX_TOKENS_FALLBACK;
+pub const PLAN_MAX_TOKENS: usize = PLAN_MAX_TOKENS_FALLBACK;
+pub const GENERAL_MAX_TOKENS: usize = GENERAL_MAX_TOKENS_FALLBACK;
+
+/// 子代理固定开销 token 数（系统提示词 + fork_notice + 任务起始 user 消息）
+/// 子代理 messages 起步 3 条，system prompt 约 1500-3000 token，取保守值
+const SUBAGENT_FIXED_OVERHEAD_TOKENS: usize = 8_000;
+
+/// 安全余量：留给最后一轮推理 + 工具调用返回 + 最终总结
+const SUBAGENT_SAFETY_MARGIN_TOKENS: usize = 8_000;
+
+/// 子代理 token 预算上限（即使模型有 1M context_window，也不给子代理超过 400K，
+/// 防止并发 4 个时总请求量爆炸）
+const SUBAGENT_MAX_BUDGET_CAP: usize = 400_000;
+
+/// 子代理最小 token 预算（模型极小时也要给够用的探索空间）
+const SUBAGENT_MIN_BUDGET: usize = 50_000;
+
+/// 根据模型 context_window 动态计算子代理 token 预算。
+///
+/// 公式：budget = clamp(context_window - fixed_overhead - safety_margin, MIN, MAX_CAP)
+///
+/// 这样每个子代理都能拉满模型的实际上下文（减去固定开销），而非写死 220K。
+/// 例如：GPT-5 (256K) → 240K；Claude-Sonnet (200K) → 184K；gpt-5.4 (1M) → 400K cap。
+pub fn compute_subagent_token_budget(context_window: usize) -> usize {
+    let raw = context_window.saturating_sub(SUBAGENT_FIXED_OVERHEAD_TOKENS + SUBAGENT_SAFETY_MARGIN_TOKENS);
+    raw.clamp(SUBAGENT_MIN_BUDGET, SUBAGENT_MAX_BUDGET_CAP)
+}
 
 /// 子代理触顶时保全"阶段性结论"的最小正文长度（字符）。
 /// 达到预算上限但此前已输出过超过该长度的实质正文时，按"不完整成功"返回
