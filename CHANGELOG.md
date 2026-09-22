@@ -4,32 +4,6 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [CLI/GUI 1.0.355] - 2026-09-22
-
-### 工具 schema 精简 + progress 系统检查
-
-**工具 schema 精简**（参考 Pi 的极简工具设计——每个工具只声明核心参数）：
-
-| 工具 | 删除的别名参数 | 保留的核心参数 |
-|------|--------------|--------------|
-| `read_file` | `path`、`offset`、`limit` | `file_path`、`start_line`、`end_line`、`with_hashes` |
-| `write_file` | `path` | `file_path`、`content` |
-| `edit_file` | `path`、`old_string`、`new_string` | `file_path`、`old_str`、`new_str`、`start_line`、`replace_all` |
-| `search_files` | `query`、`grep`（及未使用的 `search`） | `pattern`、`path`、`content`、`case_insensitive` |
-| `list_directory` | `path` | `file_path`、`recursive` |
-
-**设计意图**：
-- 从 Pi 对比中发现 Pi 工具 schema 极简，每个工具只有核心参数，而 cncoder 部分工具重复声明同一含义的参数（`file_path` 和 `path` 同时存在、`pattern` 和 `query` 和 `search` 同时存在）
-- 这种膨胀让 schema 过长、增加 LLM 理解负担、浪费 prompt token（每轮把整个 tools schema 都塞进 system prompt）
-
-**向后兼容**：executor.rs 的别名解析逻辑（如 `get_old_str_arg` 同时接受 `old_str` 和 `old_string`）**完全保留**，仅精简 schema 声明层，不影响已有 agent 或自定义 provider 的调用兼容性。
-
-**改动文件**：`crates/cncoder-tools/src/registry.rs`（5 个工具的 schema properties 层精简）
-
-**progress 系统检查**：审查了 `agent.rs` 中所有 `sync_task_steps` 调用点——共 3 个模型推理路径后（行 5377、9958、10339）+ 3 个 todo_write 工具专属同步路径（行 14470、14965、17979）。由于 `sync_task_steps` 解析的是 assistant 文本中的 `[task-step]` / `[task-current N]` 标记，工具执行本身不产出这类内容，现有触发点已足够，无需额外添加。
-
-**测试**：✅ `cargo check --workspace` 通过
-
 ## [CLI/GUI 1.0.354] - 2026-09-21
 
 ### Pi 式迭代式结构化 LLM compaction：从 DISABLED 到严格对齐 earendil-works/pi
