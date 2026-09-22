@@ -2459,6 +2459,41 @@ pub struct AgentLoopState {
     /// 成功推理后归零。超过 MAX_CONTEXT_LIMIT_RETRIES 后放弃重试。
     #[serde(default)]
     pub context_limit_retries: u32,
+
+    // =========================================================================
+    // Plan-Boundary Compaction（SoL-Pi 对齐 #11 P1-2）
+    //
+    // 核心思想：只在 todo_write 标记 step 完成（boundary）时才允许触发 compaction。
+    // 避免"任务半途中压缩导致挂起操作丢失"，同时让压缩有明确的语义边界。
+    //
+    // 触发条件（与现有 needs_compaction_for_messages 管线融合）：
+    //   1. pending_boundary 存在（本轮有 step 被标记为 completed）
+    //   2. context_tokens >= compaction_threshold - window_reserve (默认 16384)
+    //   3. 简化版 economics：已跑过 ≥1 个 boundary（任务在推进中），且当前 context 超 60%
+    // =========================================================================
+
+    /// 当前 boundary 内累计的 turn 数（每轮 agent loop 递增）
+    /// 一个 boundary = 两个 todo_write completed 之间的 turn 区间
+    #[serde(default)]
+    pub current_boundary_turns: usize,
+
+    /// 历史每个已完成 boundary 的 turn 数（用于预估未来还需要多少 turn）
+    /// Pi 叫 completedBoundaryRequestCounts
+    #[serde(default)]
+    pub completed_boundary_request_counts: Vec<usize>,
+
+    /// 等待下一个 turn_end 再判断 compaction 的 pending boundary
+    /// todo_write 检测到 step 完成时设为 Some(completed_count)，turn_end 时消费
+    #[serde(default, skip)]
+    pub pending_boundary: Option<usize>,
+
+    /// 上一次已知的 todos 状态（序列化的 statuses 数组，用于检测 completed 状态变化）
+    #[serde(default, skip)]
+    pub last_todos_json: Option<String>,
+
+    /// 已执行过的 plan-boundary compaction 次数（区分 first vs subsequent）
+    #[serde(default)]
+    pub plan_boundary_compaction_count: usize,
 }
 
 impl fmt::Display for AgentLoopState {
@@ -2581,6 +2616,11 @@ impl Default for AgentLoopState {
             text_ngram_recovery_count: 0,
             agent_mode: AgentMode::Build,
             context_limit_retries: 0,
+            current_boundary_turns: 0,
+            completed_boundary_request_counts: Vec::new(),
+            pending_boundary: None,
+            last_todos_json: None,
+            plan_boundary_compaction_count: 0,
         }
     }
 }
@@ -3235,6 +3275,11 @@ impl AgentLoop {
             text_ngram_recovery_count: 0,
             agent_mode: AgentMode::Build,
             context_limit_retries: 0,
+            current_boundary_turns: 0,
+            completed_boundary_request_counts: Vec::new(),
+            pending_boundary: None,
+            last_todos_json: None,
+            plan_boundary_compaction_count: 0,
             },
             config,
             provider,
@@ -3393,6 +3438,11 @@ text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             agent_mode: self.state.agent_mode,
             context_limit_retries: self.state.context_limit_retries,
+            current_boundary_turns: self.state.current_boundary_turns,
+            completed_boundary_request_counts: self.state.completed_boundary_request_counts.clone(),
+            pending_boundary: self.state.pending_boundary,
+            last_todos_json: self.state.last_todos_json.clone(),
+            plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
             compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
             compaction_no_reduction: self.state.compaction_no_reduction,
         }
@@ -3462,6 +3512,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 text_ngram_recovery_count: saved.text_ngram_recovery_count,
                 agent_mode: saved.agent_mode,
                 context_limit_retries: saved.context_limit_retries,
+                current_boundary_turns: saved.current_boundary_turns,
+                completed_boundary_request_counts: saved.completed_boundary_request_counts.clone(),
+                pending_boundary: None,
+                last_todos_json: None,
+                plan_boundary_compaction_count: saved.plan_boundary_compaction_count,
                 compaction_tolerance_remaining: saved.compaction_tolerance_remaining,
                 compaction_no_reduction: saved.compaction_no_reduction,
         };
@@ -6810,6 +6865,40 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 })
                 .await;
         }
+
+        // ── Plan-Boundary Compaction 检测 ──────────────────────────────────────
+        // SoL-Pi 对齐 #11 P1-2：todo_write 是 task boundary 的权威标记。
+        // 当 step 状态从 pending/in_progress → completed 时，设置 pending_boundary。
+        {
+            // 注意：statuses 在上方 `if steps_changed` 分支已被 move 到 self.state.task_step_statuses，
+            // 这里必须用 self.state.task_step_statuses 来访问（否则 borrow checker 报错 E0382）。
+            let cur_statuses = &self.state.task_step_statuses;
+            let completed_now = cur_statuses.iter().filter(|s| *s == "completed").count();
+            let prev_snapshot = self.state.last_todos_json.as_ref().cloned();
+
+            let prev_completed = prev_snapshot
+                .as_ref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .map(|v| v.iter().filter(|s| *s == "completed").count())
+                .unwrap_or(0);
+
+            if completed_now > prev_completed {
+                let delta = completed_now - prev_completed;
+                debug!(
+                    "Plan-Boundary Compaction: {prev_completed}→{completed_now} ({delta} step 刚完成)，设置 pending_boundary"
+                );
+                self.state
+                    .completed_boundary_request_counts
+                    .push(self.state.current_boundary_turns);
+                self.state.current_boundary_turns = 0;
+                self.state.pending_boundary = Some(delta);
+            } else {
+                self.state.current_boundary_turns += 1;
+            }
+
+            // 存本轮 statuses snapshot 用于下一轮对比
+            self.state.last_todos_json = serde_json::to_string(cur_statuses).ok();
+        }
     }
 
     /// 解析任务步骤声明标记，兼容模型常见的三种输出风格（按出现顺序提取）：
@@ -9068,26 +9157,48 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 检查是否需要上下文压缩（基于实际消息估算 Token）
         // 修复：budget.used 在 Agent 循环中不随消息累积更新（仅在会话恢复/压缩时重建），
         // 导致 needs_compaction/should_auto_compact 基于过期数据永不触发。
-        if self.context.needs_compaction_for_messages(&self.messages) {
-            // FIX(防空转)：刚压缩过却零删减（compaction_no_reduction=true）时，说明压缩已
-            // 无可压缩空间（LLM 摘要降级 + 规则压缩原样返回）。此时若照常触发 Compacting，
-            // 会再次走进 step_compact → 再次零删减 → 再次注入强制续行消息并提示"正在执行
-            // 上下文压缩"，形成空转循环（实测反复出现）。此处跳过本轮强制压缩，交由下方
-            // 4 层压缩管线做字符级裁剪。标志不在此复位，而是在真正构建 Prompt 前复位，
-            // 确保本轮的 4 层管线 LLM 触发也一并被抑制。
-            if self.state.compaction_no_reduction {
-                warn!(
-                    "检测到零删减压缩标志（最近一次压缩未减少消息），跳过空转压缩，改由 4 层管线裁剪"
+        //
+        // Plan-Boundary Compaction（SoL-Pi 对齐 #11 P1-2）：
+        // 默认只在 todo_write 标记 step 完成（pending_boundary 存在）时才触发 compaction。
+        // 唯一例外是 window_protection：context 接近硬上限（剩 16K token 预留）时强制触发。
+        {
+            let estimated = self.context.estimate_tokens_for(&self.messages);
+            let threshold = self.context.builder().compaction_threshold();
+            const WINDOW_RESERVE_TOKENS: usize = 16_384; // 与 Pi DEFAULT_COMPACTION_ECONOMICS.windowReserveTokens 对齐
+            let window_protection = estimated >= threshold.saturating_sub(WINDOW_RESERVE_TOKENS);
+
+            if self.context.needs_compaction_for_messages(&self.messages) {
+                let boundary_ok = self.state.pending_boundary.is_some();
+                let should_compact = boundary_ok || window_protection;
+
+                if !should_compact {
+                    debug!(
+                        "Plan-Boundary Compaction: 抑制 compaction（无 pending_boundary，context {estimated}/{threshold} 还够），等下一个 step 完成再触发"
+                    );
+                } else if self.state.compaction_no_reduction {
+                    warn!(
+                        "检测到零删减压缩标志，跳过空转压缩，改由 4 层管线裁剪"
+                    );
+                    self.state.pending_boundary = None;
+                } else {
+                    info!(
+                        "上下文估算 {} tokens 超过压缩阈值 {}，{}触发压缩{}",
+                        estimated,
+                        threshold,
+                        if boundary_ok { "[plan-boundary]" } else { "[window-protection]" },
+                        if let Some(n) = self.state.pending_boundary { format!(" (pending_boundary={n})") } else { String::new() }
+                    );
+                    if boundary_ok {
+                        self.state.plan_boundary_compaction_count += 1;
+                    }
+                    self.state.pending_boundary = None;
+                    self.handle_event(AgentEvent::CompactionNeeded).await?;
+                    return Ok(());
+                }
+            } else if self.state.pending_boundary.is_some() && estimated >= threshold * 60 / 100 {
+                debug!(
+                    "Plan-Boundary Compaction: pending_boundary 存在但 context {estimated}/{threshold} 未达阈值，让 4 层管线先裁剪"
                 );
-            } else {
-                let estimated = self.context.estimate_tokens_for(&self.messages);
-                let threshold = self.context.builder().compaction_threshold();
-                info!(
-                    "上下文估算 {} tokens 超过压缩阈值 {}，触发压缩",
-                    estimated, threshold
-                );
-                self.handle_event(AgentEvent::CompactionNeeded).await?;
-                return Ok(());
             }
         }
 
@@ -9884,6 +9995,11 @@ text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         agent_mode: self.state.agent_mode,
                     context_limit_retries: self.state.context_limit_retries,
+                    current_boundary_turns: self.state.current_boundary_turns,
+                    completed_boundary_request_counts: self.state.completed_boundary_request_counts.clone(),
+                    pending_boundary: self.state.pending_boundary,
+                    last_todos_json: self.state.last_todos_json.clone(),
+                    plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
                     compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
                     compaction_no_reduction: self.state.compaction_no_reduction,
                         };
@@ -10145,6 +10261,11 @@ text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     agent_mode: self.state.agent_mode,
                     context_limit_retries: self.state.context_limit_retries,
+                    current_boundary_turns: self.state.current_boundary_turns,
+                    completed_boundary_request_counts: self.state.completed_boundary_request_counts.clone(),
+                    pending_boundary: self.state.pending_boundary,
+                    last_todos_json: self.state.last_todos_json.clone(),
+                    plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
                     compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
                     compaction_no_reduction: self.state.compaction_no_reduction,
                     };
@@ -10213,6 +10334,11 @@ text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 agent_mode: self.state.agent_mode,
                 context_limit_retries: self.state.context_limit_retries,
+                current_boundary_turns: self.state.current_boundary_turns,
+                completed_boundary_request_counts: self.state.completed_boundary_request_counts.clone(),
+                pending_boundary: self.state.pending_boundary,
+                last_todos_json: self.state.last_todos_json.clone(),
+                plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
                 compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
                 compaction_no_reduction: self.state.compaction_no_reduction,
                 };
@@ -10272,6 +10398,11 @@ text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     agent_mode: self.state.agent_mode,
                     context_limit_retries: self.state.context_limit_retries,
+                    current_boundary_turns: self.state.current_boundary_turns,
+                    completed_boundary_request_counts: self.state.completed_boundary_request_counts.clone(),
+                    pending_boundary: self.state.pending_boundary,
+                    last_todos_json: self.state.last_todos_json.clone(),
+                    plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
                     compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
                     compaction_no_reduction: self.state.compaction_no_reduction,
                     };
@@ -19738,6 +19869,11 @@ text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             agent_mode: self.state.agent_mode,
             context_limit_retries: self.state.context_limit_retries,
+            current_boundary_turns: self.state.current_boundary_turns,
+            completed_boundary_request_counts: self.state.completed_boundary_request_counts.clone(),
+            pending_boundary: self.state.pending_boundary,
+            last_todos_json: self.state.last_todos_json.clone(),
+            plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
         };
         self.last_system_build = None;
         self.last_tier1_hash = 0;

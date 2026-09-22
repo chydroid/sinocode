@@ -4,6 +4,32 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.359] - 2026-09-22
+
+### Pi 对齐 #11 P1-2：Plan-Boundary Compaction
+
+**核心思想（参考 SoL-Pi `online-context-compact/extension.ts` + `economics.ts` + `plan.ts`）**：
+
+默认只在 `todo_write` 标记 step 完成（boundary）时才触发 compaction。避免"任务半途中压缩导致挂起操作丢失"。
+
+**实现机制**：
+1. AgentLoopState 新增 5 个 boundary tracking 字段：`current_boundary_turns`（当前 boundary 内的 turn 数）、`completed_boundary_request_counts`（历史每个 boundary 的 turn 数，Pi 叫 `completedBoundaryRequestCounts`）、`pending_boundary`（等待消费的 boundary 信号）、`last_todos_json`（上一轮 todos statuses snapshot，用于检测 completed 增量）、`plan_boundary_compaction_count`（已执行次数，区分 first vs subsequent）
+2. `sync_task_steps_from_todo_write` 末尾增加 boundary detection：对比本轮 vs 上轮 `completed` 状态数，有增量则设置 `pending_boundary = Some(delta)`，并把当前 boundary 的 turn 数 push 进历史
+3. `step_build_prompt` 里 `needs_compaction_for_messages` 检查重写为 plan-boundary gate：
+   - **有 pending_boundary** → 正常触发（最佳 boundary）
+   - **无 pending_boundary 但接近硬上限**（≥ threshold - 16384 token）→ 强制触发（window_protection，与 Pi `DEFAULT_COMPACTION_ECONOMICS.windowReserveTokens` 对齐）
+   - **无 pending_boundary 且 context 还够** → 抑制，等下一个 step 完成
+4. 空转（compaction_no_reduction）时也消费 pending_boundary，让下一轮重新积累
+
+**与 Pi 原版的取舍**：
+- ✅ 保留：plan boundary 作为 compaction 唯一合法触发时机、window_protection 硬阈值、boundary request count 历史记录
+- ❌ 简化：去掉 Pi 那套完整 `decideCompaction` economics（breakeven requests / cache debt / firstCompaction scale / subsequent margin）——那套需要 provider 的 cacheWriteReadRatio 和更复杂的状态持久化，当前 cncoder 架构不支持
+- ❌ 简化：去掉 Pi 的 `agent_settled` hook + abort turn + post-compact reminder 自动注入——cncoder 的 compaction 是同步阻塞的（`handle_event(AgentEvent::CompactionNeeded).await`），不需要 abort + 重进
+
+```
+agent.rs (AgentLoopState struct + Default + sync_task_steps_from_todo_write boundary detection + step_build_prompt compaction gate)
+```
+
 ## [CLI/GUI 1.0.358] - 2026-09-22
 
 ### Pi 对齐 #11：Then-Run 原子化 + 工具精简 + 简化 Reducer + 指南补齐
