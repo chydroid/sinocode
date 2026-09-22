@@ -4,6 +4,30 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [CLI/GUI 1.0.356] - 2026-09-22
+
+### Pi 深度对齐：5 项工具/截断/compact 健壮性改进
+
+对比 Pi 的 12 条差异，本轮按 ROI 实现了 5 项（#3/#9/#11/#12，#5 已存在无需改，#6 已实现）。
+
+| Pi 改进点 | cncoder 改动 | 影响文件 |
+|----------|-------------|---------|
+| 工具输出双维度截断（`truncate.ts`: 2000 行 + 50KB） | 新增 `truncate_output_smart_v2()` + `TruncationResult` 元数据，bash stdout 改用双维度 | executor.rs |
+| Edit 参数 3 层 prepare（`edit.ts`: JSON string→array / single→array / legacy→迁移） | 新增 `prepare_edits_arg()` + `normalize_edits_value()`，修复 Opus 4.6/GLM-5.1 等模型的 edits 字段序列化错误 | executor.rs |
+| Grep 单行 500 字符截断（`truncate.ts`: `GREP_MAX_LINE_LENGTH=500`） | 新增 `truncate_grep_line()`，ripgrep 路径 + fallback 路径均应用 | executor.rs |
+| auto_compact 绝对 reserve（`compaction.ts`: `contextWindow - reserveTokens=2000`） | `should_auto_compact` 追加 `budget.used >= total_capacity.saturating_sub(2000)` 兜底检查，小窗口下避免压缩后立即溢出 | context.rs |
+
+**未改**：
+- #5 文件追踪 XML 结构化：cncoder compaction 已用 `<read-files>` / `<modified-files>` 标签化注入，无需追加
+- #6 compaction 中 tool_result 2000 字符截断：cncoder 已有 `TOOL_RESULT_MAX_CHARS=2000`
+- #10 promptSnippet/promptGuidelines：待规划（需要 Tool 结构体增字段 + build_system_message 拼入）
+
+**向后兼容**：旧函数 `truncate_output_smart()` 保留，别名参数（old_str/old_string/file_path/path 等）全部保留。
+
+**验证**：✅ `cargo check --workspace` 通过，仅 7 条预存 warning 无新增
+
+---
+
 ## [CLI/GUI 1.0.354] - 2026-09-21
 
 ### Pi 式迭代式结构化 LLM compaction：从 DISABLED 到严格对齐 earendil-works/pi

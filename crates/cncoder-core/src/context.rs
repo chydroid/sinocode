@@ -2924,15 +2924,23 @@ impl ContextManager {
 
     /// 检查是否需要自动压缩
     ///
-    /// 当上下文使用达到阈值（默认 92%）时返回 true
+    /// 当上下文使用达到阈值（默认 92%）时返回 true。
+    /// v1.0.355：额外加上 Pi 式绝对 reserve_tokens 检查（默认 2000），
+    /// 小窗口（如 8K）下比例阈值可能不触发，但剩余 token 不够时兜底触发。
     pub fn should_auto_compact(&self) -> bool {
         let budget = self.builder.budget();
         // 防止 total_capacity 为 0 时产生 NaN/Infinity 导致逻辑失效
         if budget.total_capacity == 0 {
             return false;
         }
+        // 1. 比例阈值（保持原有）
         let usage_ratio = budget.used as f64 / budget.total_capacity as f64;
-        usage_ratio >= self.auto_compact_threshold
+        if usage_ratio >= self.auto_compact_threshold {
+            return true;
+        }
+        // 2. Pi 式绝对 reserve 检查：不管比例如何，剩余 token 不够 2000 时也触发 compact
+        let reserve_tokens: usize = 2_000;
+        budget.used >= budget.total_capacity.saturating_sub(reserve_tokens)
     }
 
     // =========================================================================

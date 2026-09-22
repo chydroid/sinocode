@@ -1821,7 +1821,12 @@ impl ToolExecutor {
             })?,
         };
 
-        let stdout = truncate_output_smart(&crate::decode_output(&output.stdout), 50000);
+        // #3 使用 Pi 式双维度截断（行数 2000 + 字节 50KB）
+        let stdout = truncate_output_smart_v2(
+            &crate::decode_output(&output.stdout),
+            TRUNCATE_DEFAULT_MAX_LINES,
+            TRUNCATE_DEFAULT_MAX_BYTES,
+        ).content;
         let stderr = truncate_output_smart(&crate::decode_output(&output.stderr), 10000);
         let exit_code = output.status.code().unwrap_or(-1);
 
@@ -3938,6 +3943,100 @@ pub(crate) fn safe_truncate(s: &str, max_bytes: usize) -> &str {
     &s[..boundary]
 }
 
+// =============================================================================
+// #3 Pi 式工具输出截断：双维度默认值（行数 2000 + 字节 50KB）
+// =============================================================================
+/// Pi 式工具输出截断双维度默认值
+pub const TRUNCATE_DEFAULT_MAX_LINES: usize = 2000;
+pub const TRUNCATE_DEFAULT_MAX_BYTES: usize = 50 * 1024; // 50KB
+
+/// 双维度截断结果元数据
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruncationResult {
+    pub content: String,
+    pub truncated: bool,
+    /// 触发截断的维度（"lines" / "bytes" / None 未截断）
+    pub truncated_by: Option<&'static str>,
+    pub total_lines: usize,
+    pub total_bytes: usize,
+}
+
+/// Pi 式工具输出截断（v2）：双维度 — 行数 + 字节
+///
+/// 逐行累加 bytes（含换行符），超过任一阈值即停止，保留已累加的完整行。
+/// 不截断时原样返回；截断时尾部追加 `\n...[truncated N lines / M bytes]...` 提示。
+///
+/// 与旧的 `truncate_output_smart` 并存，便于渐进迁移。
+pub fn truncate_output_smart_v2(
+    content: &str,
+    max_lines: usize,
+    max_bytes: usize,
+) -> TruncationResult {
+    let total_lines = content.lines().count();
+    let total_bytes = content.len();
+
+    // 同时满足两个阈值：直接返回不截断
+    if total_lines <= max_lines && total_bytes <= max_bytes {
+        return TruncationResult {
+            content: content.to_string(),
+            truncated: false,
+            truncated_by: None,
+            total_lines,
+            total_bytes,
+        };
+    }
+
+    // 逐行累加，保留完整行
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut kept_bytes: usize = 0;
+    let mut line_count: usize = 0;
+    // utf-8 安全的按行迭代（保留原始行的换行符处理）
+    let mut it = content.lines().peekable();
+    while let Some(line) = it.next() {
+        // 估计这一行会占用的字节（行内容 + 可能的换行符 — 最后一行无换行）
+        let is_last = it.peek().is_none();
+        let line_bytes = line.len() + if is_last { 0 } else { 1 }; // 近似：\n 占 1 字节
+        let would_exceed_lines = line_count + 1 > max_lines;
+        let would_exceed_bytes = kept_bytes + line_bytes > max_bytes;
+        if would_exceed_lines || would_exceed_bytes {
+            break;
+        }
+        kept_lines.push(line);
+        kept_bytes += line_bytes;
+        line_count += 1;
+    }
+
+    let truncated_by = if kept_lines.is_empty() {
+        // 第一行就超出：按字节维度（否则按触发阈值判断）
+        if total_lines > max_lines {
+            "lines"
+        } else {
+            "bytes"
+        }
+    } else if total_lines > max_lines && kept_lines.len() >= max_lines {
+        "lines"
+    } else {
+        "bytes"
+    };
+
+    // 重建内容 — 保持原始行分隔符感知：用 '\n' 拼接（工具输出通常是 LF）
+    let kept_content = kept_lines.join("\n");
+    let truncated_lines = total_lines.saturating_sub(kept_lines.len());
+    let truncated_bytes = total_bytes.saturating_sub(kept_content.len());
+    let content = format!(
+        "{}\n...[truncated {} lines / {} bytes]...",
+        kept_content, truncated_lines, truncated_bytes
+    );
+
+    TruncationResult {
+        content,
+        truncated: true,
+        truncated_by: Some(truncated_by),
+        total_lines,
+        total_bytes,
+    }
+}
+
 /// 智能截断：错误行优先保留 + 头尾截断回退
 ///
 /// E1: 对标 Cline v4.0 的工具结果相关性截断。改进原有 60/40 头尾固定截断：
@@ -5821,6 +5920,41 @@ async fn execute_replace_lines(
     Ok(ToolExecutionResult::success("replace_lines", summary))
 }
 
+/// #9 Pi 式参数自动修复：处理模型对 complex schema 的错误序列化
+///
+/// Opus 4.6 / GLM-5.1 等模型偶尔会：
+/// 1. 把整个 edits 数组 JSON.stringify 成一个字符串 → 需要 JSON.parse 解包
+/// 2. 单个 edit 对象没包成数组 → 需要自动包装成 `[obj]`
+fn prepare_edits_arg(raw: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    // 情况 1：edits 被 JSON.stringify 成字符串 → 尝试 JSON.parse
+    if let Some(s) = raw.as_str() {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+            return normalize_edits_value(&parsed);
+        }
+        return None;
+    }
+    normalize_edits_value(raw)
+}
+
+fn normalize_edits_value(v: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    if let Some(arr) = v.as_array() {
+        Some(arr.clone())
+    } else if let Some(obj) = v.as_object() {
+        // 情况 2：单个 edit 对象没包成数组 → 自动包装
+        if obj.contains_key("old_str")
+            || obj.contains_key("oldText")
+            || obj.contains_key("old_string")
+            || obj.contains_key("old_text")
+        {
+            Some(vec![v.clone()])
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// 执行 multi_edit：对单个文件执行多次查找替换（原子性）
 ///
 /// 参数:
@@ -5839,7 +5973,7 @@ async fn execute_multi_edit(
 ) -> ToolResult<ToolExecutionResult> {
     let edits = args
         .get("edits")
-        .and_then(|v| v.as_array())
+        .and_then(prepare_edits_arg)
         .ok_or_else(|| ToolError::InvalidArguments {
             tool: "multi_edit".to_string(),
             message: "缺少必需参数 edits（应为数组）".to_string(),
@@ -14393,6 +14527,20 @@ fn parse_git_blame_porcelain(output: &str) -> Vec<serde_json::Value> {
     results
 }
 
+// =============================================================================
+// #11 Grep 单行 500 字符截断（Pi 式，防 minified JS 场景输出爆炸）
+// =============================================================================
+const GREP_MAX_LINE_LENGTH: usize = 500;
+
+fn truncate_grep_line(line: &str) -> String {
+    if line.chars().count() <= GREP_MAX_LINE_LENGTH {
+        line.to_string()
+    } else {
+        let truncated: String = line.chars().take(GREP_MAX_LINE_LENGTH).collect();
+        format!("{}... [truncated]", truncated)
+    }
+}
+
 /// 执行 grep_search：正则搜索文件内容
 ///
 /// 参数: pattern (必须), path (可选), file_pattern (可选), case_insensitive (可选)
@@ -14512,7 +14660,8 @@ async fn execute_grep_with_ripgrep(
         // v1.0.224：计数修正——旧实现把"展示的行数"当"匹配总数"，超过 100 条时误导。
         let all_lines: Vec<&str> = stdout.lines().collect();
         let total = all_lines.len();
-        let shown: Vec<&str> = all_lines.iter().take(100).copied().collect();
+        // #11 行级截断（minified JS 行可能上万字符）
+        let shown: Vec<String> = all_lines.iter().take(100).map(|l| truncate_grep_line(l)).collect();
         if total > shown.len() {
             format!(
                 "{}{} matches (showing first {}):\n{}\n... 还有 {} 条未展示，可用 file_pattern 缩小范围或更换更精确的 pattern",
@@ -14617,7 +14766,9 @@ async fn execute_grep_fallback(
                 for line in file_content.lines() {
                     if re.is_match(line) {
                         let file_path_str = entry.to_string_lossy().to_string();
-                        results.push(format!("{}: {}", file_path_str, line));
+                        // #11 行级截断（minified JS 等长行）
+                        let truncated_line = truncate_grep_line(line);
+                        results.push(format!("{}: {}", file_path_str, truncated_line));
                         if results.len() >= MAX_RESULTS {
                             break;
                         }
