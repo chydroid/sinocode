@@ -9657,14 +9657,37 @@ async fn execute_run_subagents_parallel(
     args: &serde_json::Value,
     _context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    // 验证必需参数存在
-    let _tasks = args
-        .get("tasks")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| ToolError::InvalidArguments {
-            tool: "run_subagents_parallel".to_string(),
-            message: "缺少必需参数 tasks（数组）".to_string(),
-        })?;
+    // v1.0.362：带容错的 tasks 解析（与 agent.rs execute_subagents_parallel_tool 保持一致）
+    // 这个函数仅作为 SubagentManager 未初始化时的 fallback 返回失败提示，
+    // 但仍需先正确解析参数（带容错）才能给出有意义的错误消息
+    let _tasks_arr: Vec<serde_json::Value> = {
+        let raw = args.get("tasks")
+            .or_else(|| args.get("task_list"))
+            .or_else(|| args.get("subtasks"))
+            .or_else(|| args.get("parameter_tasks"))
+            .or_else(|| args.get("parameter=tasks"));
+        match raw {
+            Some(v) if v.is_array() => v.as_array().unwrap().clone(),
+            Some(v) if v.is_string() => {
+                let s = v.as_str().unwrap_or("").trim();
+                match serde_json::from_str::<Vec<serde_json::Value>>(s) {
+                    Ok(arr) => arr,
+                    Err(_) => {
+                        return Err(ToolError::InvalidArguments {
+                            tool: "run_subagents_parallel".to_string(),
+                            message: format!("tasks 是字符串但无法 parse 为 JSON 数组: {}", s.chars().take(100).collect::<String>()),
+                        });
+                    }
+                }
+            }
+            _ => {
+                return Err(ToolError::InvalidArguments {
+                    tool: "run_subagents_parallel".to_string(),
+                    message: "缺少必需参数 tasks（数组）。提示：tasks 必须是 JSON 数组格式，每个元素包含 description + prompt + agent_type。".to_string(),
+                });
+            }
+        }
+    };
 
     Ok(ToolExecutionResult::failure(
         "run_subagents_parallel",

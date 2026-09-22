@@ -275,14 +275,32 @@ impl ModelRouter {
             }
         }
 
-        // 无候选或全部拒绝 → 默认提供商兜底（替换为其默认模型名，避免 406）
-        if let Some(name) = &self.default_provider {
-            if let Some(provider) = self.providers.get(name) {
-                if !crate::provider_health::should_skip_provider(name) {
-                    let mut fallback_request = request.clone();
-                    fallback_request.model = provider.config().default_model.clone();
-                    tracing::info!("模型 {} 无可用候选，流式回退到默认提供商 {}", model, name);
-                    return provider.chat_stream(fallback_request).await;
+        // 无候选或全部拒绝 → 多 provider 兜底链
+        // v1.0.362：原来只兜底 default_provider，如果它也冷却就直接报错。
+        // 现在遍历所有 provider 的 default_model，只要有一个不冷却就用。
+        tracing::warn!(
+            "模型 {} 无可用候选，default_provider={:?} 也不可用/冷却，尝试遍历全部 provider",
+            model, self.default_provider
+        );
+        for (name, provider) in &self.providers {
+            if crate::provider_health::should_skip_provider(name) {
+                continue;
+            }
+            let fallback_model = provider.config().default_model.clone();
+            if fallback_model.is_empty() {
+                continue;
+            }
+            let mut fallback_request = request.clone();
+            fallback_request.model = fallback_model.clone();
+            tracing::info!(
+                "模型 {} 无可用候选，流式回退到提供商 {} 的默认模型 {}",
+                model, name, fallback_model
+            );
+            match provider.chat_stream(fallback_request).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    tracing::warn!("提供商 {} 兜底模型 {} 也失败: {}", name, fallback_model, e);
+                    continue;
                 }
             }
         }

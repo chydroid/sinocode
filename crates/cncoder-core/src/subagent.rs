@@ -1944,25 +1944,55 @@ impl SubagentManager {
             self.provider.is_model_available(&model_name)
         };
         if !available {
-            let fallback = if let Some(router) = &self.router {
+            // 三级 fallback 链：router.default_model → 当前 provider.default_model → SubagentManager.default_model
+            // v1.0.362：原来只兜底 router.default_model，若该模型也不可用则直接交由底层报错。
+            // 现在链式尝试多个来源，尽量找到一个有效模型。
+            let fallback_from_router = if let Some(router) = &self.router {
                 router.default_model()
             } else {
-                Some(self.default_model.clone())
+                None
             };
-            if let Some(fallback_model) = fallback.filter(|m| !m.is_empty() && m != &model_name) {
-                let via = if provider_name.is_empty() {
-                    String::new()
+            let fallback_from_provider = if let Some(router) = &self.router {
+                // 有路由器：通过 provider_name 在路由器里找对应 provider 的 default_model
+                if !provider_name.is_empty() {
+                    router.get_provider(&provider_name).map(|p| {
+                        p.config().default_model.clone()
+                    }).filter(|m| !m.is_empty())
                 } else {
-                    format!("（提供商: {}）", provider_name)
-                };
-                warn!(
-                    "子代理所选模型 '{}' 不可用，回退到模型 '{}'{}",
-                    model_name, fallback_model, via
-                );
-                return (provider_name, fallback_model);
+                    None
+                }
+            } else {
+                // 无路由器：直接用固定 provider 的 default_model
+                let dm = self.provider.default_model().to_string();
+                if dm.is_empty() { None } else { Some(dm) }
+            };
+            let fallback_from_self = Some(self.default_model.clone()).filter(|m| !m.is_empty());
+
+            let fallbacks: Vec<String> = vec![
+                fallback_from_router,
+                fallback_from_provider,
+                fallback_from_self,
+            ].into_iter().filter_map(|x| x).collect();
+
+            for fb in fallbacks {
+                if fb != model_name && !fb.is_empty() {
+                    let via = if !provider_name.is_empty() {
+                        format!("（提供商: {}）", provider_name)
+                    } else {
+                        String::new()
+                    };
+                    warn!(
+                        "子代理所选模型 '{}' 不可用，回退到模型 '{}'{}",
+                        model_name, fb, via
+                    );
+                    return (provider_name, fb);
+                }
             }
-            // 无可用回退模型：保留原名交给 chat_stream_for_model 的默认提供商兜底，
-            // 不再强行换成固定 provider 的默认模型（那正是丢鉴权的根源）。
+            // 所有 fallback 都无效：保留原名交给 chat_stream_for_model 的多 provider 兜底链
+            warn!(
+                "子代理所选模型 '{}' 不可用且无有效 fallback，交由底层兜底链",
+                model_name
+            );
         }
         (provider_name, model_name)
     }

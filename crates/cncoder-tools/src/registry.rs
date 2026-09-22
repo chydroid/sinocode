@@ -1068,6 +1068,32 @@ impl ToolRegistry {
                     "max_results": {"type": "integer", "description": "最大返回行数", "default": 100}
                 },
                 "required": ["pattern"]
+             }))
+         )?;
+
+        // grep_search：executor 有 dispatch + 完整实现（ripgrep 优先），但之前漏了 registry 注册。
+        // 模型从 agent.rs system prompt 学到 grep_search 名字就调用，主循环查 registry 找不到直接报
+        // "工具不存在"（连 executor 都没走到）。补上注册让它成为正式工具。
+        // 与 search_content 功能重叠（都是 ripgrep），但 grep_search 是模型历史习惯名字，保留兼容。
+        self.register(
+            Tool::new(
+                "grep_search",
+                "[ripgrep] 按正则表达式搜索文件内容（已废弃别名：请用 search_files 的 content 参数）。查函数定义、变量名、错误消息在哪些文件里出现时用。",
+                ToolCategory::FileSystem,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_timeout(30)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "正则表达式（ripgrep 语法）"},
+                    "path": {"type": "string", "description": "搜索根目录（可省略）"},
+                    "glob": {"type": "string", "description": "文件过滤 glob（如 **/*.rs）"},
+                    "case_insensitive": {"type": "boolean", "description": "忽略大小写", "default": false},
+                    "max_results": {"type": "integer", "description": "最大返回行数", "default": 100}
+                },
+                "required": ["pattern"]
             }))
         )?;
 

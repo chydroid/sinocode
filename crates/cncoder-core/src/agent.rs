@@ -17470,10 +17470,29 @@ let compacted_summary_text = match self
         // 硬编码模型名（deepseek-v4-flash/claude-sonnet-4-20250514）可能不被用户
         // provider 支持（实测返回 400 "Unsupported model"），导致 task 工具一启动
         // 即失败。统一使用父代理当前模型，保证子代理可正常执行。
+        // v1.0.362：父模型可能因 API key 失效/provider 冷却等不可用，
+        // 需先通过 router 校验，不可用则回退到 provider 的 default_model
+        let parent_model = self.model_name().to_string();
+        let resolved_model = if let Some(router) = &self.router {
+            if router.is_model_available(&parent_model) {
+                parent_model
+            } else {
+                let fallback = router.default_model().unwrap_or_else(|| {
+                    self.provider.default_model().to_string()
+                });
+                warn!(
+                    "子代理(task): 父模型 '{}' 在 router 中不可用，回退到 '{}'",
+                    parent_model, fallback
+                );
+                fallback
+            }
+        } else {
+            parent_model // 无 router 时保持原状
+        };
         let auto_model_selection = ModelSelectionStrategy::Auto {
-            simple_model: Some(self.model_name().to_string()),
-            medium_model: Some(self.model_name().to_string()),
-            complex_model: Some(self.model_name().to_string()),
+            simple_model: Some(resolved_model.clone()),
+            medium_model: Some(resolved_model.clone()),
+            complex_model: Some(resolved_model),
         };
 
         let config = match agent_type_str {
@@ -17588,14 +17607,34 @@ let compacted_summary_text = match self
             }
         };
 
-        // 解析 tasks 数组
-        let tasks_arr = args
-            .get("tasks")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| cncoder_tools::error::ToolError::InvalidArguments {
-                tool: "run_subagents_parallel".to_string(),
-                message: "缺少必需参数 tasks（数组）".to_string(),
-            })?;
+        // 解析 tasks 数组（带容错：模型常把 tasks 字符串化或放错 key）
+        // v1.0.362：会话实测出现过 {"parameter=tasks": "[...]"} 和字符串化 tasks
+        let tasks_arr_raw = args.get("tasks")
+            .or_else(|| args.get("task_list"))
+            .or_else(|| args.get("subtasks"))
+            .or_else(|| args.get("parameter_tasks"))
+            .or_else(|| args.get("parameter=tasks"));
+        let tasks_arr: Vec<serde_json::Value> = match tasks_arr_raw {
+            Some(v) if v.is_array() => v.as_array().unwrap().clone(),
+            Some(v) if v.is_string() => {
+                let s = v.as_str().unwrap_or("").trim();
+                match serde_json::from_str::<Vec<serde_json::Value>>(s) {
+                    Ok(arr) => arr,
+                    Err(_) => {
+                        return Err(cncoder_tools::error::ToolError::InvalidArguments {
+                            tool: "run_subagents_parallel".to_string(),
+                            message: format!("tasks 是字符串但无法 parse 为 JSON 数组: {}", s.chars().take(100).collect::<String>()),
+                        });
+                    }
+                }
+            }
+            _ => {
+                return Err(cncoder_tools::error::ToolError::InvalidArguments {
+                    tool: "run_subagents_parallel".to_string(),
+                    message: "缺少必需参数 tasks（数组）。提示：tasks 必须是 JSON 数组格式，每个元素包含 description + prompt + agent_type。".to_string(),
+                });
+            }
+        };
 
         let task_count = tasks_arr.len();
         // v1.0.345：从硬编码 7 改为与 SubagentManager.MAX_CONCURRENT_AGENTS 对齐
@@ -17610,11 +17649,30 @@ let compacted_summary_text = match self
             });
         }
 
-        // Auto 模型选择（全部用父代理当前模型，保证子代理能正常执行）
+        // Auto 模型选择（继承父代理当前模型，但先校验可用性）
+        // v1.0.362：父模型可能因 API key 失效/provider 冷却等不可用，
+        // 需先通过 router 校验，不可用则回退到 provider 的 default_model
+        let parent_model = self.model_name().to_string();
+        let resolved_model = if let Some(router) = &self.router {
+            if router.is_model_available(&parent_model) {
+                parent_model
+            } else {
+                let fallback = router.default_model().unwrap_or_else(|| {
+                    self.provider.default_model().to_string()
+                });
+                warn!(
+                    "子代理: 父模型 '{}' 在 router 中不可用，回退到 '{}'",
+                    parent_model, fallback
+                );
+                fallback
+            }
+        } else {
+            parent_model // 无 router 时保持原状
+        };
         let auto_model_selection = ModelSelectionStrategy::Auto {
-            simple_model: Some(self.model_name().to_string()),
-            medium_model: Some(self.model_name().to_string()),
-            complex_model: Some(self.model_name().to_string()),
+            simple_model: Some(resolved_model.clone()),
+            medium_model: Some(resolved_model.clone()),
+            complex_model: Some(resolved_model),
         };
 
         // 为每个子任务构建 SubagentConfig
