@@ -4983,7 +4983,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       {/* 任务进度折叠条：吸附于聊天内容显示区域的最下一行（消息列表底部、输入框上方） */}
       <TaskProgressBar agent={agent} />
       {/* v1.0.324：文件变动卡片已移入消息流（每轮任务完成总结之后内联渲染），不再固定底部 */}
-      <div className="flex flex-col p-2 min-h-0 overflow-hidden">{/* QueuedMessages: 补充消息(steering)队列面板 —— Agent 运行中发送的消息在此排队，等待被处理 */}
+      <div className="flex flex-col p-2 min-h-0 overflow-visible">{/* QueuedMessages: 补充消息(steering)队列面板 —— Agent 运行中发送的消息在此排队，等待被处理；注意：不能 overflow-hidden，否则模型选择下拉（absolute bottom-full 向上弹出）会被裁掉 */}
         {steerItems.length > 0 && (
           <div className="mb-2 max-h-32 overflow-auto rounded border border-border/60 bg-surface/40">
             <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] text-text-secondary border-b border-border/40">
