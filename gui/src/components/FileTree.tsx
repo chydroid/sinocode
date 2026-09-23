@@ -727,18 +727,45 @@ export default function FileTree() {
     }
   };
 
-  // 从历史项目中打开：点击后设置项目根目录并持久化
+  // 从历史项目中打开：如果是当前窗口正在用的项目 → toast 提示；否则启动新窗口实例
   const handleOpenHistoryProject = async (path: string) => {
     setShowHistory(false);
     try {
-      setRootPath(path);
-      await invoke("set_config", { key: "project_root", value: path });
-    } catch (e) {
-      const message = `打开历史项目失败: ${e}`;
-      console.error(message);
-      toast("error", message, 5000);
+      await invoke("launch_new_window", { projectPath: path });
+      // 新窗口启动成功（detached），给用户一个轻量反馈
+      toast("success", "已在新窗口中打开该项目", 2000);
+    } catch (e: unknown) {
+      const msg = String(e ?? "");
+      if (msg.includes("ALREADY_OPEN")) {
+        toast("warning", "当前项目已经在本窗口中打开", 3000);
+      } else {
+        toast("error", `打开历史项目失败: ${msg}`, 5000);
+      }
     }
   };
+
+  // v1.0.369: 监听 "app-start-open-project" 事件
+  // 新进程带 --project-root 参数启动时，后端 emit 此事件，前端自动调 set_config 加载项目
+  useEffect(() => {
+    let unlisten: UnlistenFn | null = null;
+    (async () => {
+      unlisten = await listen<string>("app-start-open-project", (event) => {
+        const path = event.payload;
+        console.log("[app-start-open-project] auto loading:", path);
+        // 用 setTimeout 确保 get_config 的初始加载 effect 先完成
+        setTimeout(async () => {
+          try {
+            setRootPath(path);
+            await invoke("set_config", { key: "project_root", value: path });
+            toast("success", `已加载项目: ${path.split(/[/\\]/).pop() || path}`, 3000);
+          } catch (err) {
+            toast("error", `自动加载项目失败: ${err}`, 5000);
+          }
+        }, 500);
+      });
+    })();
+    return () => { unlisten?.(); };
+  }, []);
 
   /// 截断项目显示名：
   /// - 包含中文字符时，最多显示前 15 个字符

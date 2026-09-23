@@ -5,6 +5,24 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
 
+
+## [CLI/GUI 1.0.370] - 2026-09-23
+
+### Summary of changes
+
+**🛠️ "从历史项目中打开"全流程修复**：此前点击历史项目要么在当前窗口盲切（丢会话），要么第二窗口里根本加载不起来。v1.0.370 重构为多进程隔离架构：
+
+- 🆕 **后端 launch_new_window command**：canonicalize 比对当前窗口项目根 → 相同返回 ALREADY_OPEN 让前端提示；不同则 spawn 新进程 --project-root PATH（Windows 用 CREATE_NEW_PROCESS_GROUP + DETACHED_PROCESS 完全独立）
+- 🆕 **命令行参数 --project-root**：新进程启动后 setup 钩子 emit "app-start-open-project" event，前端自动调 set_config("project_root") → 复用后端完整的 reload_plugin_runtime + 清空会话 + sandbox 重建逻辑
+- 🔁 **set_config 完整复用 0 代码重复**：后端 project_root 变更的所有副作用（重置会话状态、PluginRuntime 重建、sandbox 授予权限、recent_projects 去重更新）全部通过 set_config 入口自然触发
+
+### 用户体验
+
+| 场景 | 行为 |
+|------|------|
+| 点当前窗口正在用的项目 | ⚠️ toast "当前项目已经在本窗口中打开" |
+| 点其他历史项目 | ✅ 新窗口进程启动，自动加载目标项目 |
+
 ## [CLI/GUI 1.0.369] - 2026-09-23
 
 ### Summary of changes
@@ -3441,5 +3459,6 @@ CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExec
 - **AppState 扩展**：新增 `current_iteration_count: Arc<RwLock<usize>>` 和 `current_tool_call_decisions: Arc<RwLock<HashMap<String, String>>>` 运行时状态。
 
 - **持久化点覆盖**：所有 session 保存路径（周期保存、中断保存、Agent 完成/失败保存、分支保存、窗口关闭保存、增量保存）均已包含 iteration\_count 和 tool\_call\_decisions。
+
 
 

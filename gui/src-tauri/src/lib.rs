@@ -6343,6 +6343,72 @@ async fn set_config(
     Ok(())
 }
 
+/// v1.0.369: 启动新进程（新窗口实例）并加载指定项目。
+/// 由前端在「从历史项目中打开」下拉菜单触发——如果所选项目不是当前窗口正在用的，
+/// 启动新进程带 --project-root PATH 参数，新进程启动后 emit event 让前端自动调 set_config。
+#[tauri::command]
+async fn launch_new_window(
+    state: tauri::State<'_, Arc<AppState>>,
+    project_path: String,
+) -> Result<(), String> {
+    let canonical = tokio::fs::canonicalize(&project_path)
+        .await
+        .map_err(|e| format!("无法解析路径 {}: {}", project_path, e))?;
+    if !canonical.is_dir() {
+        return Err(format!("路径不是目录: {}", canonical.display()));
+    }
+    let canonical_str = canonical.to_string_lossy().to_string();
+    let canonical_str = canonical_str
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&canonical_str)
+        .to_string();
+
+    // 比对当前窗口的项目根目录：如果相同，返回特殊错误让前端提示
+    {
+        let current_root = state.project_root.read().await;
+        if !current_root.is_empty() {
+            let cur_canonical = tokio::fs::canonicalize(&*current_root)
+                .await
+                .map(|p| {
+                    let s = p.to_string_lossy().to_string();
+                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+                })
+                .unwrap_or_else(|_| current_root.clone());
+            if cur_canonical == canonical_str {
+                return Err("ALREADY_OPEN".to_string());
+            }
+        }
+    }
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("无法获取当前可执行文件路径: {}", e))?;
+    let path_str = canonical_str;
+
+    #[cfg(target_os = "windows")]
+    {
+        // Windows: CreateProcessW 独立启动，脱离父进程避免被宿主关闭时连带 kill
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--project-root").arg(&path_str);
+        // CREATE_NEW_PROCESS_GROUP + DETACHED_PROCESS，让新进程完全独立
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        cmd.spawn().map_err(|e| format!("启动新进程失败: {}", e))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new(&exe)
+            .arg("--project-root")
+            .arg(&path_str)
+            .spawn()
+            .map_err(|e| format!("启动新进程失败: {}", e))?;
+    }
+
+    tracing::info!("launch_new_window: 已启动新进程加载 {}", path_str);
+    Ok(())
+}
+
 // =============================================================================
 // Tauri Commands - feishu notifications (R-v1.0.309)
 // =============================================================================
@@ -10706,6 +10772,17 @@ fn clean_old_logs(log_dir: &std::path::Path, max_weeks: u32) {
 
 pub fn run() {
 
+    // v1.0.369: 解析命令行参数 --project-root PATH，用于"在新窗口中打开历史项目"。
+    // 新进程启动时带此参数，跳过"second_instance 不恢复项目"的空态，直接加载目标项目。
+    let cli_project_root: Option<String> = std::env::args()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find(|w| w[0] == "--project-root")
+        .map(|w| w[1].clone());
+    if let Some(p) = &cli_project_root {
+        tracing::info!("命令行 --project-root: {}", p);
+    }
+
     // 修正代理环境变量：系统代理环境变量可能存在格式错误（如 http://http://127.0.0.1:port），
     // reqwest 会读取这些变量并失败，需要在应用启动时修正
     for key in &["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
@@ -11005,8 +11082,17 @@ pub fn run() {
         .setup({
             let app_state_for_setup = app_state.clone();
             let sessions_dir = sessions_dir_for_setup.clone();
+            let cli_open_path = cli_project_root.clone();
             move |app| {
                 app_state_for_setup.set_app_handle(app.handle().clone());
+
+                // v1.0.369: 如果启动时带了 --project-root 参数（由 launch_new_window command 启动的新进程），
+                // emit event 让前端启动后自动调 set_config("project_root")，复用完整的项目切换逻辑。
+                // 这样后端 0 代码重复，set_config 里的 reload_plugin_runtime / 清空会话 / 重置 sandbox 全部复用。
+                if let Some(path) = cli_open_path.as_ref() {
+                    tracing::info!("emit app-start-open-project: {}", path);
+                    let _ = app.emit("app-start-open-project", path.clone());
+                }
 
                 // #10 索引失效事件：订阅 fs 变更，repo_map 变化时 emit "repo_map_invalidated"
                 fs_watch::spawn_repo_map_watcher(app.handle().clone(), std::sync::Arc::new(app_state_for_setup.clone()));
@@ -11299,6 +11385,7 @@ pub fn run() {
             get_config,
             get_version,
             set_config,
+            launch_new_window,
             list_available_models,
             list_configured_providers,
             model_supports_images,
