@@ -215,8 +215,7 @@ const ReasoningBlocks = memo(function ReasoningBlocks({
     } else {
       setCollapsed(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isStreaming, wholeLong]);
+  }, [isStreaming, wholeLong, reasoningPreviewLen]);
 
   if (blocks.length === 0) return null;
 
@@ -2179,12 +2178,38 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 直到用户显式点"回到底部"或流式结束后重新运行。
   const isUserAwayFromBottomRef = useRef(false);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
+  // v1.0.374：用户最近一次滚动时间戳，用于 10 秒无操作后自动回到底部
+  const lastUserScrollTimeRef = useRef(0);
+  const autoScrollResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 流式结束（agent.isRunning: true→false）时重置滚离标记，为下一轮对话准备干净状态
   useEffect(() => {
     if (!agent.isRunning) {
       isUserAwayFromBottomRef.current = false;
       setShowScrollBottomBtn(false);
+      if (autoScrollResetTimerRef.current) {
+        clearTimeout(autoScrollResetTimerRef.current);
+        autoScrollResetTimerRef.current = null;
+      }
     }
+  }, [agent.isRunning]);
+  // v1.0.374：流式期间若用户滚离底部超过 10 秒无操作，自动解除滚离标记
+  // 让 followOutput 恢复跟随，将视口平滑拉回底部，避免内容重复/卡死
+  useEffect(() => {
+    if (!agent.isRunning) return;
+    if (autoScrollResetTimerRef.current) {
+      clearTimeout(autoScrollResetTimerRef.current);
+    }
+    autoScrollResetTimerRef.current = setTimeout(() => {
+      if (isUserAwayFromBottomRef.current && !agent.isRunning) return;
+      isUserAwayFromBottomRef.current = false;
+      setShowScrollBottomBtn(false);
+    }, 10000);
+    return () => {
+      if (autoScrollResetTimerRef.current) {
+        clearTimeout(autoScrollResetTimerRef.current);
+        autoScrollResetTimerRef.current = null;
+      }
+    };
   }, [agent.isRunning]);
   // v1.0.199：上滚加载历史消息占位提示——Virtuoso 向上滚动渲染未测量的旧消息时
   // 高度未定导致视觉抖动；期间在顶部显示"正在加载历史聊天内容…"动画占位，
@@ -4772,6 +4797,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             // 跳动"导致的空白/闪烁/抖动。
             increaseViewportBy={{ top: 800, bottom: 800 }}
             rangeChanged={({ startIndex, endIndex }) => {
+              // v1.0.374：记录用户最近一次滚动时间，用于 10 秒无操作后自动回到底部
+              lastUserScrollTimeRef.current = Date.now();
               // 随滚动更新高亮圆点。
               //
               // 根因说明（此前"滚轮滚动时圆点与内容不匹配"）：
@@ -5023,6 +5050,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             onClick={() => {
               isUserAwayFromBottomRef.current = false;
               setShowScrollBottomBtn(false);
+              lastUserScrollTimeRef.current = Date.now();
+              if (autoScrollResetTimerRef.current) {
+                clearTimeout(autoScrollResetTimerRef.current);
+                autoScrollResetTimerRef.current = null;
+              }
               const idx = activeSession.displayItems.length - 1;
               virtuosoRef.current?.scrollToIndex({ index: idx, behavior: "smooth" });
             }}
