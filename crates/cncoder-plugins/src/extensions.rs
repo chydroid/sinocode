@@ -239,15 +239,42 @@ fn split_glob(pattern: &Path) -> (PathBuf, Vec<String>) {
 }
 
 /// 递归遍历 `dir`（以 `base` 为相对锚点），把匹配 `glob_segs` 的文件收集进 `out`
+///
+/// 递归保护（v1.0.368 加固）：
+/// 1. MAX_WALK_DEPTH 防止极端目录嵌套导致栈溢出
+/// 2. 跳过符号链接目录，防止 `link → parent_dir` 软链接循环导致无限递归
 fn walk_and_match(dir: &Path, base: &Path, glob_segs: &[String], out: &mut Vec<PathBuf>) {
+    walk_and_match_inner(dir, base, glob_segs, out, 0);
+}
+
+fn walk_and_match_inner(
+    dir: &Path,
+    base: &Path,
+    glob_segs: &[String],
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+) {
+    const MAX_WALK_DEPTH: usize = 128;
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            walk_and_match(&path, base, glob_segs, out);
-        } else if path.is_file() {
+        // 用 file_type() 而非 metadata()——前者不跟随符号链接，能正确识别 is_symlink()；
+        // metadata() 会跟随 symlink 返回目标的 file_type，导致 is_symlink() 永远 false。
+        let Some(ft) = entry.file_type().ok() else {
+            continue;
+        };
+        // 跳过符号链接（目录或文件）——防止 link → parent_dir 循环导致无限递归 / 栈溢出
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            walk_and_match_inner(&path, base, glob_segs, out, depth + 1);
+        } else if ft.is_file() {
             if let Ok(rel) = path.strip_prefix(base) {
                 let segs: Vec<String> = rel
                     .components()

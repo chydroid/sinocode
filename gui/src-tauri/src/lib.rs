@@ -924,9 +924,15 @@ impl AppState {
         // 加载配置
         let mut config = CnCoderConfig::load();
         // 第二个窗口实例：不恢复上一个窗口正在使用的项目，显示空项目状态
-        let working_dir = if is_second_instance {
+        // v1.0.368 加固：不用 "."（可能是 C:\ 或含巨型 target 目录的项目根），
+        // 用系统临时目录确保 PluginRuntime::new 不会递归扫描大目录导致栈溢出 / OOM
+        let working_dir: String = if is_second_instance {
             config.general.project_root = None;
-            ".".to_string()
+            let temp = std::env::temp_dir().join("cncoder_second_instance");
+            // 确保目录存在——PluginRuntime::new 需要它（虽内部会 gracefully fallback，
+            // 但提前创建能避免多余的 "目录不存在" warn 日志）
+            let _ = std::fs::create_dir_all(&temp);
+            temp.to_string_lossy().to_string()
         } else {
             config.general.project_root.clone().unwrap_or_else(|| ".".to_string())
         };
@@ -6018,6 +6024,15 @@ async fn set_config(
                 {
                     let mut root = state.project_root.write().await;
                     *root = canonical_str.clone();
+                }
+
+                // 关键：项目根目录变更后，立即重建 PluginRuntime。
+                // 此前遗漏此步骤，导致用户在第二窗口选择新项目后，PluginRuntime 仍指向
+                // 初始临时目录（%TEMP%\cncoder_second_instance），项目级插件/Skills/
+                // Subagents 全部丢失。reload_plugin_runtime 内部会从 state 读取新的
+                // project_root 并重新 PluginRuntime::new()。
+                if let Err(e) = reload_plugin_runtime(&state).await {
+                    tracing::warn!("项目根目录变更后重建 PluginRuntime 失败: {}", e);
                 }
 
                 tracing::info!("项目根目录变更，已重置会话状态: {}", canonical_str);

@@ -980,15 +980,15 @@ pub fn resolve_tool_name(name: &str) -> &str {
         "Bash" | "bash" | "shell" | "shell_exec" | "Command" | "command" => "run_command",
 
         // 搜索工具
-        "Grep" | "grep" | "file_grep" => "search_content",
+        "Grep" | "grep" | "file_grep" => "search_files",
         "Glob" | "glob" => "search_files",
 
         // 网络工具
         "WebFetch" | "webfetch" => "web_fetch",
         "WebSearch" | "websearch" => "web_search",
 
-        // Git 工具（Git 是泛称，映射到最常用的 git_status）
-        "Git" | "git" => "git_status",
+        // Git 泛称 → run_command
+        "Git" | "git" => "run_command",
 
         // 其他未识别的名称原样返回
         other => other,
@@ -1012,7 +1012,7 @@ fn tool_aliases(tool_name: &str) -> Vec<&str> {
         "run_command" => aliases.extend_from_slice(&["Bash", "bash", "Command", "command"]),
         "run_python" => aliases.extend_from_slice(&["RunPython", "runPython", "python"]),
         "run_javascript" => aliases.extend_from_slice(&["RunJavascript", "runJavascript", "js", "node"]),
-        "search_files" | "search_content" => aliases.extend_from_slice(&["Grep", "grep"]),
+        "search_files" => aliases.extend_from_slice(&["Grep", "grep"]),
         "list_files" => aliases.extend_from_slice(&["Glob", "glob"]),
         "web_fetch" => aliases.extend_from_slice(&["WebFetch", "webfetch"]),
         "web_search" => aliases.extend_from_slice(&["WebSearch", "websearch"]),
@@ -1021,7 +1021,7 @@ fn tool_aliases(tool_name: &str) -> Vec<&str> {
         "list_ollama_models" => aliases.extend_from_slice(&["ListOllamaModels", "ollama_models"]),
         "list_available_tools" => aliases.extend_from_slice(&["ListAvailableTools", "listTools", "list_tools"]),
         "list_mcp_servers" => aliases.extend_from_slice(&["ListMcpServers", "listMcp", "mcp_servers"]),
-        "git_status" | "git_diff" | "git_add" | "git_commit" | "git_blame" | "git_log" | "git_branch" | "git_show" | "git_checkout" => {
+        "git_add" | "git_commit" | "git_blame" | "git_log" | "git_branch" | "git_show" | "git_checkout" => {
             aliases.extend_from_slice(&["Git", "git"]);
         }
         _ => {}

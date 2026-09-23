@@ -1,3 +1,50 @@
+
+/// 内联 hash_line：对文件内容一行计算 SHA-256 前 12 hex 字符的短哈希。
+/// 独立于 hash_edit 工具，供 read_file(with_hashes=true) 输出使用。
+fn hash_line(content: &str) -> String {
+    use sha2::{Sha256, Digest};
+    let trimmed = content.strip_suffix('\n').unwrap_or(content);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    let mut hasher = Sha256::new();
+    hasher.update(trimmed.as_bytes());
+    let result = hasher.finalize();
+    let hex: String = result.iter().map(|b| format!("{:02x}", b)).collect();
+    hex[..12].to_string()
+}
+
+/// v1.0.368: 清洗 LLM 输出污染的工具名。
+/// 实测会话：tool_call.name = "git add -A\n</parameter" → registry 找不到。
+/// 本函数剥离 HTML/XML 闭合标签、尾随引号/反引号、控制字符、非 ASCII 尾部垃圾。
+pub fn sanitize_tool_name(input: &str) -> String {
+    let mut s = input.trim().to_string();
+
+    // 1. 剥离尾部 HTML/XML 闭合标签（完整 </xxx> 或不完整的 </xxx 残片）
+    //    实测 LLM 输出 "git add -A\n</parameter"（无闭合 >）→ 也要截
+    while let Some(idx) = s.rfind("</") {
+        s.truncate(idx);
+        s = s.trim_end().to_string();
+    }
+
+    // 2. 剥离尾随反引号、引号、逗号
+    s = s.trim_end_matches(|c: char| c == '`' || c == '"' || c == '\'' || c == ',').to_string();
+
+    // 3. 剥离尾随的 ASCII 控制字符和空格
+    s = s.trim_end_matches(|c: char| {
+        c == '\n' || c == '\r' || c == '\t' || c == '\x0B' || c == '\x0C' || c == ' '
+    }).to_string();
+
+    // 4. 剥离尾部非合法工具名字符（保留 [a-zA-Z0-9_-]）
+    while let Some(last) = s.chars().last() {
+        let is_valid = last.is_ascii_alphanumeric() || last == '_' || last == '-';
+        if is_valid {
+            break;
+        }
+        s.pop();
+    }
+
+    s
+}
+
 // =============================================================================
 // CnCoder Tools - 工具执行器
 // =============================================================================
@@ -708,8 +755,13 @@ impl ToolExecutor {
     ) -> ToolResult<ToolExecutionResult> {
         let start = Instant::now();
 
-        // M6 加固：execute() 主入口统一取消检查
-        // 在调用任何工具前检查 cancellation_token，让 70+ 工具自动获得"调用前取消"能力，
+        // v1.0.368: LLM 输出污染清洗——去掉工具名里混进的 HTML 标签残片、引号、控制字符等垃圾。
+        // 实测会话：tool_call.name = "git add -A\n</parameter" → registry 找不到 → 返回 ToolNotFound → 模型循环重试。
+        // 现在 execute() 入口统一清洗，所有工具自动获得鲁棒的名字归一化能力。
+        let sanitized = sanitize_tool_name(tool_name);
+        let tool_name: &str = sanitized.as_str();
+
+        // 在调用任何工具前检查 cancellation_token
         // 避免每个工具重复实现入口检查。取消语义：返回 Ok(failure) 而非 Err，
         // 让 Agent 层能继续处理（与现有 run_command/run_python 等入口检查保持一致）
         if self.context.cancellation_token.is_cancelled() {
@@ -3422,17 +3474,12 @@ async fn match_tool_and_execute_inner(
         "syntax_aware_edit" => execute_syntax_aware_edit(args, context).await,
         // undo_edit 在 ToolExecutor::execute 中作为特殊用例处理（需访问撤销栈）
         "search_files" => execute_search_files(args, context).await,
-        "search_content" => execute_search_content(args, context).await,
         "run_command" => execute_run_command(args, context, executor).await,
         "run_python" => execute_run_python(args, context, executor).await,
         "run_javascript" => execute_run_javascript(args, context, executor).await,
         "analyze_project_structure" => execute_analyze_project_structure(args, context).await,
-        "apply_patch" => crate::patch::execute_apply_patch(args, context).await,
-        "hash_edit" => crate::hashline::execute_hash_edit(args, context).await,
         "task" => execute_task(args, context).await,
         "run_subagents_parallel" => execute_run_subagents_parallel(args, context).await,
-        "git_diff" => execute_git_diff(args, context).await,
-        "git_status" => execute_git_status(args, context).await,
         "web_search" => execute_web_search(args, context).await,
         "web_fetch" => execute_web_fetch(args, context).await,
         "http_request" => execute_http_request(args, context).await,
@@ -4818,7 +4865,7 @@ async fn execute_read_file(
                 .iter()
                 .enumerate()
                 .map(|(i, line)| {
-                    let hash = crate::hashline::hash_line(line);
+                    let hash = hash_line(line);
                     format!("{:>6}\t#{} | {}", start + i + 1, hash, format_read_line(line))
                 })
                 .collect::<Vec<_>>()
@@ -4871,7 +4918,7 @@ async fn execute_read_file(
                 .lines()
                 .enumerate()
                 .map(|(i, line)| {
-                    let hash = crate::hashline::hash_line(line);
+                    let hash = hash_line(line);
                     format!("{:>6}\t#{} | {}", i + 1, hash, format_read_line(line))
                 })
                 .collect::<Vec<_>>()
@@ -17214,6 +17261,46 @@ mod tests {
     use super::*;
     use crate::registry::ToolRegistry;
     use tempfile::TempDir;
+
+    // ── sanitize_tool_name 单元测试（v1.0.368 新增）───────────────────────────
+
+    #[test]
+    fn test_sanitize_pure_name_unchanged() {
+        assert_eq!(sanitize_tool_name("read_file"), "read_file");
+        assert_eq!(sanitize_tool_name("search_files"), "search_files");
+        assert_eq!(sanitize_tool_name("mcp__Playwright__browser_take_screenshot"), "mcp__Playwright__browser_take_screenshot");
+    }
+
+    #[test]
+    fn test_sanitize_strips_html_tag_tail() {
+        assert_eq!(sanitize_tool_name("git add -A\n</parameter"), "git add -A");
+        assert_eq!(sanitize_tool_name("read_file</tool_result>"), "read_file");
+    }
+
+    #[test]
+    fn test_sanitize_strips_quotes_and_backticks() {
+        assert_eq!(sanitize_tool_name("read_file`"), "read_file");
+        assert_eq!(sanitize_tool_name("write_file\""), "write_file");
+        assert_eq!(sanitize_tool_name("search_files'"), "search_files");
+    }
+
+    #[test]
+    fn test_sanitize_strips_newlines_and_whitespace() {
+        assert_eq!(sanitize_tool_name("search_files\n"), "search_files");
+        assert_eq!(sanitize_tool_name("list_tools\r\n"), "list_tools");
+        assert_eq!(sanitize_tool_name("  read_file  "), "read_file");
+    }
+
+    #[test]
+    fn test_sanitize_preserves_mid_word_chars() {
+        assert_eq!(sanitize_tool_name("read_file"), "read_file");
+        assert_eq!(sanitize_tool_name("mcp__Playwright__browser_navigate"), "mcp__Playwright__browser_navigate");
+    }
+
+    #[test]
+    fn test_sanitize_all_pollution_combined() {
+        assert_eq!(sanitize_tool_name("read_file`\" \n</parameter"), "read_file");
+    }
 
     #[test]
     fn test_levenshtein_basic() {

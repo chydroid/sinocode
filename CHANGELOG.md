@@ -4,6 +4,27 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+
+## [CLI/GUI 1.0.369] - 2026-09-23
+
+### Summary of changes
+
+**Breaking: 精简内置工具集到 13 个**（此前 registry 注册 20 个，其中 7 个已废弃/别名/冷门，全部彻底删除）：
+
+- 🔧 **彻底删除 7 个废弃工具**：pply_patch、git_diff、git_status、copy_file、search_content、grep_search、search_session_history
+  - 删独立模块文件 patch.rs（1223 行）、hashline.rs（1320 行）
+  - 删所有 registry register 块、dispatch arm、partition/types/agent 里的字符串引用
+  - 别名映射 search_content → search_files、git_status → run_command
+  - 净减 **2766 行**
+- ✨ **丰富 ead_session_history**：补齐 registry 参数 schema（scope/role_filter/from_offset/count/fallback），支持只读用户指令、只读助手总结、不用指定 session_id 自动 fallback
+- 🐛 **新增 sanitize_tool_name() 防止 ToolNotFound**：LLM 输出的 tool_call.name 常混入 HTML 标签残片（如 "git add -A\n</parameter"），execute() 入口统一清洗；6 个单元测试覆盖实测场景
+- 🧠 **系统提示词强化"先查清根因再动手"**：bug 修复强制先定位 root cause 再改代码；第一步通常是"定位根因"
+- 🧩 **修复第二窗口崩溃**：working_dir 用 %TEMP%\cncoder_second_instance 隔离；process lock retry + flush；directory walker MAX_WALK_DEPTH=128 + symlink 保护
+
+### Remaining 13 builtin tools
+
+read_file · write_file · edit_file · delete_file · move_file · list_directory · search_files · run_command · web_search · todo_write · run_subagents_parallel · list_sessions · read_session_history
+
 ## [CLI/GUI 1.0.359] - 2026-09-22
 
 ### Pi 对齐 #11 P1-2：Plan-Boundary Compaction
@@ -3420,4 +3441,5 @@ CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExec
 - **AppState 扩展**：新增 `current_iteration_count: Arc<RwLock<usize>>` 和 `current_tool_call_decisions: Arc<RwLock<HashMap<String, String>>>` 运行时状态。
 
 - **持久化点覆盖**：所有 session 保存路径（周期保存、中断保存、Agent 完成/失败保存、分支保存、窗口关闭保存、增量保存）均已包含 iteration\_count 和 tool\_call\_decisions。
+
 

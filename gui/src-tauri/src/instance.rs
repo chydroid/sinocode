@@ -9,11 +9,16 @@
 //!   进程存活期间其他实例无法创建同名文件。
 //! - 第二个实例：锁文件已存在，读取其中 PID 判断是否为陈旧锁（进程已死）。
 //!   若存活则为第二个实例；若已死（崩溃残留）则清除锁并作为第一个实例。
+//!
+//! v1.0.368 加固：两个进程几乎同时启动时的竞态——P1 拿到锁后还没来得及写 PID 就被
+//! 调度出去，P2 读到空文件，误判为陈旧锁并抢锁。加 retry 退避让 P2 等 P1 写完。
 
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
 
 /// 锁文件名
 const INSTANCE_LOCK_FILE: &str = "instance.lock";
@@ -36,6 +41,7 @@ fn try_acquire_lock(path: &PathBuf) -> Option<File> {
         .ok()?;
     let pid = std::process::id();
     let _ = write!(file, "{}", pid);
+    let _ = file.flush();
     Some(file)
 }
 
@@ -63,17 +69,41 @@ pub fn is_second_instance() -> bool {
         return false;
     }
 
-    // 锁文件已存在，读取 PID 判断是否为陈旧锁（前一个实例已崩溃退出）
-    if let Ok(content) = fs::read_to_string(&path) {
-        if let Ok(pid) = content.trim().parse::<u32>() {
-            if pid != std::process::id() && cncoder_core::crash_recovery::is_pid_running(pid) {
-                // 该 PID 仍在运行，说明另一个窗口实例正在使用
+    // 锁文件已存在——retry 退避 3 次，每次等 10ms
+    // 只在「文件为空」这种瞬时状态下 retry（P1 刚创建文件但还没来得及写 PID）；
+    // 其他情况（PID 存活 / PID 已死 / 文件损坏 / 读不到文件）都立即 break 走对应分支。
+    const RETRY_COUNT: usize = 3;
+    let mut empty_retries = 0usize;
+    loop {
+        let content = match fs::read_to_string(&path) {
+            Ok(c) => c,
+            // 读不到文件（权限等）→ 直接进陈旧锁清理
+            Err(_) => break,
+        };
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            // 只有空文件才 retry——给 P1 时间写完 PID
+            if empty_retries < RETRY_COUNT {
+                empty_retries += 1;
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            // 等了 30ms 还是空文件 → 异常状态，进陈旧锁清理
+            break;
+        }
+        match trimmed.parse::<u32>() {
+            Ok(pid) if pid == std::process::id() => break, // 自己的 PID，陈旧锁
+            Ok(pid) if cncoder_core::crash_recovery::is_pid_running(pid) => {
+                // 另一个进程的存活 PID → 第二个实例
                 return true;
             }
+            _ => break, // parse 失败 或 PID 已死 → 进陈旧锁清理
         }
     }
 
     // 陈旧锁或内容异常：清除后重试，作为第一个实例
+    // 注意：remove_file + try_acquire_lock 之间存在极小的竞态窗口（另一个进程也在清理重试），
+    // 但此时两个进程都判断对方已死 → 最终 create_new 原子性保证只有一个拿到锁
     let _ = fs::remove_file(&path);
     if let Some(file) = try_acquire_lock(&path) {
         if let Ok(mut handle) = INSTANCE_LOCK_HANDLE.lock() {

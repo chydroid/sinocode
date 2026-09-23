@@ -598,58 +598,6 @@ impl ToolRegistry {
 
         self.register(
             Tool::new(
-                "apply_patch",
-                "[已废弃，请用 edit_file 多次调用或 run_command 写临时脚本] 结构化 Patch 工具，支持 replace/insert/delete/create 四种操作。executor 保留 dispatch 兼容但不对 LLM 暴露。",
-                ToolCategory::FileSystem,
-                RiskLevel::Medium,
-            )
-            .with_parallelizable(false) // 写入，需串行
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "operations": {
-                        "type": "array",
-                        "description": "要执行的 Patch 操作列表",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "type": {"type": "string", "enum": ["replace","insert","delete","create"], "description": "操作类型（可省略；工具会从字段组合自动推断 replace/insert）"},
-                                "file_path": {"type": "string", "description": "文件路径（相对于项目根目录）"}, "path": {"type": "string", "description": "文件路径（相对于项目根目录）"},
-                                "old_content": {"type": "string", "description": "要替换的旧内容（replace 操作需要）"},
-                                "new_content": {"type": "string", "description": "替换后的新内容（replace 操作需要）"},
-                                "after": {"type": "string", "description": "插入位置前的内容（insert 操作需要）"},
-                                "content": {"type": "string", "description": "要插入或删除的内容"}
-                            }
-                        }
-                    },
-                    "then_run": {"type": "object", "description": "[可选] patch 成功后立即执行的命令（Then-Run 原子化：把 apply_patch+bash 两轮合并成一轮）", "properties": {"command": {"type": "string", "description": "要执行的命令"}, "timeout_ms": {"type": "integer", "description": "超时时间毫秒（可选）"}}}
-                },
-                "required": ["operations"]
-            }))
-            .with_system_prompt_snippet("结构化 patch：支持 replace/insert/delete/create，比 edit_file 更安全的多步改动")
-            .with_usage_guidelines([
-                "单个文件多个独立改动优先用 apply_patch（一次提交比多次 edit_file 更安全）",
-                "operations 数组里的 old_content 匹配原始文件，不是前一个 operation 的结果"
-            ])
-            .with_hidden_from_llm(),
-        )?;
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-        self.register(
-            Tool::new(
                 "search_files",
                 "双模式搜索：pattern → glob 文件名匹配；content/grep → ripgrep 内容搜索。",
                 ToolCategory::FileSystem,
@@ -734,28 +682,6 @@ impl ToolRegistry {
         // - git_status / git_diff → 用 run_command: "git status" / "git diff" 更灵活
         // - copy_file → 用 run_command: Windows 用 Copy-Item，Linux/macOS 用 cp
         // executor 保留 dispatch 逻辑，外部 MCP 调用仍可用
-        self.register(
-            Tool::new(
-                "git_diff",
-                "[已废弃，请用 run_command 'git diff'] 查看 Git 差异。当需要查看代码变更时使用。",
-                ToolCategory::Git,
-                RiskLevel::Low,
-            )
-            .with_parallelizable(true) // 只读，可并发
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "staged": {"type": "boolean", "description": "是否只查看已暂存的变更（默认 false）"},
-                    "args": {"type": "string", "description": "额外传递给 'git diff' 的参数（如 '--stat'、'HEAD~1'、'src/'）"},
-                    "intent": {"type": "string", "description": "操作意图说明（不影响执行，仅用于 LLM 自我提示）"}
-                }
-            }))
-            .with_hidden_from_llm(),
-        )?;
-
-
-
-        // ── 网络工具 ──
         self.register(
             Tool::new(
                 "web_search",
@@ -1061,54 +987,6 @@ impl ToolRegistry {
         // executor 保留 dispatch 逻辑，外部 MCP 调用仍可用
         self.register(
             Tool::new(
-                "search_content",
-                "[已废弃，请用 search_files 的 content 参数] 按 ripgrep 正则搜索文件内容。查函数定义、变量名、错误消息在哪些文件里出现时用。",
-                ToolCategory::FileSystem,
-                RiskLevel::Low,
-            )
-            .with_parallelizable(true)
-            .with_timeout(30)
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "pattern": {"type": "string", "description": "正则表达式（ripgrep 语法）"},
-                    "path": {"type": "string", "description": "搜索根目录（可省略）"},
-                    "case_insensitive": {"type": "boolean", "description": "忽略大小写", "default": false},
-                    "max_results": {"type": "integer", "description": "最大返回行数", "default": 100}
-                },
-                "required": ["pattern"]
-             }))
-            .with_hidden_from_llm()
-         )?;
-
-        // grep_search：executor 有 dispatch + 完整实现（ripgrep 优先），但之前漏了 registry 注册。
-        // 模型从 agent.rs system prompt 学到 grep_search 名字就调用，主循环查 registry 找不到直接报
-        // "工具不存在"（连 executor 都没走到）。补上注册让它成为正式工具。
-        // 与 search_content 功能重叠（都是 ripgrep），但 grep_search 是模型历史习惯名字，保留兼容。
-        self.register(
-            Tool::new(
-                "grep_search",
-                "[ripgrep] 按正则表达式搜索文件内容（已废弃别名：请用 search_files 的 content 参数）。查函数定义、变量名、错误消息在哪些文件里出现时用。",
-                ToolCategory::FileSystem,
-                RiskLevel::Low,
-            )
-            .with_parallelizable(true)
-            .with_timeout(30)
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "pattern": {"type": "string", "description": "正则表达式（ripgrep 语法）"},
-                    "path": {"type": "string", "description": "搜索根目录（可省略）"},
-                    "glob": {"type": "string", "description": "文件过滤 glob（如 **/*.rs）"},
-                    "case_insensitive": {"type": "boolean", "description": "忽略大小写", "default": false},
-                    "max_results": {"type": "integer", "description": "最大返回行数", "default": 100}
-                },
-                "required": ["pattern"]
-            }))
-        )?;
-
-        self.register(
-            Tool::new(
                 "move_file",
                 "移动或重命名文件/目录。自动处理父目录创建。",
                 ToolCategory::FileSystem,
@@ -1130,49 +1008,6 @@ impl ToolRegistry {
         // - git_status / git_diff → 用 run_command: "git status" / "git diff" 更灵活
         // - copy_file → 用 run_command: Windows 用 Copy-Item，Linux/macOS 用 cp
         // executor 保留 dispatch 逻辑，外部 MCP 调用仍可用
-        self.register(
-            Tool::new(
-                "copy_file",
-                "[已废弃，请用 run_command: Windows Copy-Item / macOS/Linux cp] 复制文件或目录。自动处理父目录创建。",
-                ToolCategory::FileSystem,
-                RiskLevel::Low,
-            )
-            .with_parallelizable(true)
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "source": {"type": "string", "description": "源路径"},
-                    "target": {"type": "string", "description": "目标路径"}
-                },
-                "required": ["source", "target"]
-            }))
-            .with_hidden_from_llm()
-        )?;
-
-        // [DEPRECATED] 2026-09 渐进式废弃：
-        // - search_content → 用 search_files 的 content 参数（search_files 同时做 glob 找文件 + ripgrep 搜内容）
-        // - git_status / git_diff → 用 run_command: "git status" / "git diff" 更灵活
-        // - copy_file → 用 run_command: Windows 用 Copy-Item，Linux/macOS 用 cp
-        // executor 保留 dispatch 逻辑，外部 MCP 调用仍可用
-        self.register(
-            Tool::new(
-                "git_status",
-                "[已废弃，请用 run_command 'git status'] 查看 Git 工作区状态（modified/staged/untracked）。",
-                ToolCategory::Git,
-                RiskLevel::Low,
-            )
-            .with_parallelizable(true)
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "short": {"type": "boolean", "description": "简短格式", "default": true}
-                }
-            }))
-            .with_hidden_from_llm()
-        )?;
-
-
-        // ── 子代理并行执行 ──
         self.register(
             Tool::new(
                 "run_subagents_parallel",
@@ -1213,27 +1048,6 @@ impl ToolRegistry {
         // ── 会话历史持久化搜索 ──
         self.register(
             Tool::new(
-                "search_session_history",
-                "在持久化的会话历史中搜索关键词，找回被上下文压缩/摘要化的早期决策、错误修复、代码讨论。当当前会话的消息被截断丢失时特别有用。",
-                ToolCategory::System,
-                RiskLevel::Low,
-            )
-            .with_parallelizable(true)
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "搜索关键词（支持空格分隔多词 AND）"},
-                    "session_id": {"type": "string", "description": "限定搜索某个会话（可省略，默认所有历史会话）"},
-                    "limit": {"type": "integer", "description": "最多返回条数", "default": 20}
-                },
-                "required": ["query"]
-            }))
-        )?;
-
-
-        // ── 会话历史读取（配合 search_session_history 使用） ──
-        self.register(
-            Tool::new(
                 "list_sessions",
                 "列出最近的历史会话及其基本信息（session_id、标题、时间、消息条数）。用于在 search_session_history 之前先浏览会话列表定位会话 ID。",
                 ToolCategory::System,
@@ -1252,7 +1066,12 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "read_session_history",
-                "读取指定历史会话的完整消息（支持分页）。配合 list_sessions 获取 session_id，或 search_session_history 的返回结果中的 session_id。返回内容可能包含已被摘要压缩的早期决策。",
+                "读取指定历史会话的消息历史，支持按角色过滤、按范围读取、分页浏览。当需要回忆用户最初的任务指令、查看子代理执行结果、或找到被上下文压缩掉的早期决策时使用。\n\n\
+                 典型用法：\n\
+                 - 读完整会话：session_id + scope='all'（默认）\n\
+                 - 只读用户指令：role_filter='user'\n\
+                 - 只读助手总结：role_filter='assistant' + scope='events'（events 包含压缩前完整原文）\n\
+                 - 不指定 session_id 时自动从最新活跃会话开始，空则 fallback 到次新会话",
                 ToolCategory::System,
                 RiskLevel::Low,
             )
@@ -1260,11 +1079,13 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "session_id": {"type": "string", "description": "要读取的会话 ID（来自 list_sessions 或 search_session_history 结果）"},
-                    "page": {"type": "integer", "description": "从第几页开始（每页 20 条）", "default": 0},
-                    "page_size": {"type": "integer", "description": "每页条数", "default": 20}
-                },
-                "required": ["session_id"]
+                    "session_id": {"type": "string", "description": "要读取的会话 ID（来自 list_sessions）。不填时自动读最新活跃会话"},
+                    "scope": {"type": "string", "enum": ["messages","events","all"], "description": "'messages'=当前工作视图（可能已压缩摘要）；'events'=含压缩前完整原文；'all'=优先 events 回退 messages", "default": "all"},
+                    "role_filter": {"type": "string", "enum": ["user","assistant","tool","system"], "description": "只看某一角色的消息。user=用户原始指令；assistant=助手回复和执行总结；tool=工具调用结果"},
+                    "from_offset": {"type": "integer", "description": "从第几条开始（0-based），配合 count 实现分页", "default": 0},
+                    "count": {"type": "integer", "description": "读取条数，默认 30，最大 100", "default": 30},
+                    "max_fallback_sessions": {"type": "integer", "description": "不指定 session_id 时最多尝试多少个最新会话（空则 fallback）", "default": 3}
+                }
             }))
         )?;
 

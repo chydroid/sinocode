@@ -3535,7 +3535,7 @@ mod tests {
 
     #[test]
     fn test_max_concurrent_constant() {
-        assert_eq!(MAX_CONCURRENT_AGENTS, 2);
+        assert_eq!(MAX_CONCURRENT_AGENTS, 4); // v1.0.367: 并发上限从 2 提升到 4
     }
 
     #[test]
@@ -3565,7 +3565,7 @@ mod tests {
     fn test_with_max_concurrent_capped() {
         let manager = create_test_manager();
         let custom_manager = manager.with_max_concurrent(10);
-        assert_eq!(custom_manager.max_concurrent, 2); // 应被限制在 MAX_CONCURRENT_AGENTS 以内
+        assert_eq!(custom_manager.max_concurrent, 4); // 应被限制在 MAX_CONCURRENT_AGENTS 以内
     }
 
     #[test]

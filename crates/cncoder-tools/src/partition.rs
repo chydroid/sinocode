@@ -129,7 +129,7 @@ pub fn infer_dependencies(
 /// 从工具参数中提取操作目标（文件路径或命令）
 fn get_tool_target(name: &str, args: &serde_json::Value) -> Option<String> {
     match name {
-        "read_file" | "write_file" | "edit_file" | "delete_file" | "apply_patch" | "file_index" => {
+        "read_file" | "write_file" | "edit_file" | "delete_file" | "file_index" => {
             args.get("file_path").or_else(|| args.get("path"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
@@ -138,7 +138,7 @@ fn get_tool_target(name: &str, args: &serde_json::Value) -> Option<String> {
             // 命令中引用的文件路径（简化处理）
             args.get("command").and_then(|v| v.as_str()).map(|s| s.to_string())
         }
-        "search_files" | "search_content" | "grep_search" => {
+        "search_files" => {
             args.get("directory").or_else(|| args.get("path"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
@@ -151,7 +151,7 @@ fn get_tool_target(name: &str, args: &serde_json::Value) -> Option<String> {
 fn is_write_tool(name: &str) -> bool {
     matches!(
         name,
-        "write_file" | "edit_file" | "delete_file" | "apply_patch" | "create_directory" | "move_file" | "copy_file"
+        "write_file" | "edit_file" | "delete_file" | "create_directory" | "move_file"
             | "multi_edit" | "multi_file_edit" | "syntax_aware_edit" | "hash_edit"
             | "insert_at_line" | "replace_lines"
     )
