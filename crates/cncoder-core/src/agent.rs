@@ -17822,11 +17822,11 @@ let compacted_summary_text = match self
                         output.push_str(&format!("失败原因: {}\n", reason.trim()));
                     }
                     output.push('\n');
-                    // v1.0.372: 输出截断策略从"硬砍末尾 6000"改为"中间砍"（保留头尾）
+                    // v1.0.372: 输出截断策略从"硬砍末尾"改为"中间砍"（保留头尾）
                     // 子代理完整输出 = Part A assistant 正文 + Part B 工具结果摘要
                     // 中间的冗长过程（重复搜索/空轮次）不重要，头（问题+上下文）尾（结论+建议）才是父代理最需要的
-                    // 上限提到 12000（7 任务 × 12000 ≈ 84K，父代理 200K context 完全承受）
-                    const SUBAGENT_OUTPUT_MAX_CHARS: usize = 12_000;
+                    // 上限 16000（7 任务 × 16000 ≈ 112K，父代理 200K context 仍有 44% 余量）
+                    const SUBAGENT_OUTPUT_MAX_CHARS: usize = 16_000;
                     let text = if result.output.chars().count() > SUBAGENT_OUTPUT_MAX_CHARS {
                         let total = result.output.chars().count();
                         let head_chars = SUBAGENT_OUTPUT_MAX_CHARS * 2 / 3; // 头部 2/3

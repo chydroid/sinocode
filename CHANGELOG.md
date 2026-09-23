@@ -8,6 +8,14 @@
 
 
 
+
+## [CLI/GUI 1.0.373] - 2026-09-23
+
+### Summary of changes
+
+并行子代理结果父代理可见性提升：单任务截断上限从 12000 → **16000 字符**。
+7 任务 × 16000 ≈ 112K，父代理 200K context 仍有 44% 余量。
+
 ## [CLI/GUI 1.0.372] - 2026-09-23
 
 ### Summary of changes
@@ -3495,6 +3503,7 @@ CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExec
 - **AppState 扩展**：新增 `current_iteration_count: Arc<RwLock<usize>>` 和 `current_tool_call_decisions: Arc<RwLock<HashMap<String, String>>>` 运行时状态。
 
 - **持久化点覆盖**：所有 session 保存路径（周期保存、中断保存、Agent 完成/失败保存、分支保存、窗口关闭保存、增量保存）均已包含 iteration\_count 和 tool\_call\_decisions。
+
 
 
 
