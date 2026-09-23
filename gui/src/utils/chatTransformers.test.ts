@@ -16,6 +16,7 @@ import {
   finalizeFinishedTurn,
   isTerminalCompletionContent,
   collapseCompletedProcesses,
+  stampStableIds,
 } from "./chatTransformers";
 import { splitSummaryContent, stripSummaryMarkers } from "./summary";
 import type { AgentStreamEvent } from "../hooks/useAgent";
@@ -272,13 +273,13 @@ describe("displayItemsFromMessages", () => {
   it("单条 user 消息转换为 user item", () => {
     const items = displayItemsFromMessages([makeUserMsg("hello")]);
     expect(items).toHaveLength(1);
-    expect(items[0]).toEqual({ type: "user", content: "hello", timestamp: "2026-07-02T10:00:00Z" });
+    expect(items[0]).toEqual({ type: "user", content: "hello", timestamp: "2026-07-02T10:00:00Z", _id: "m0" });
   });
 
   it("单条 assistant 消息转换为 assistant item", () => {
     const items = displayItemsFromMessages([makeAssistantMsg("world")]);
     expect(items).toHaveLength(1);
-    expect(items[0]).toEqual({ type: "assistant", content: "world", timestamp: "2026-07-02T10:00:05Z" });
+    expect(items[0]).toEqual({ type: "assistant", content: "world", timestamp: "2026-07-02T10:00:05Z", _id: "m0" });
   });
 
   it("未知角色消息转换为 system item", () => {
@@ -533,7 +534,7 @@ describe("rebuildDisplayItemsFromEvents", () => {
       makeEvent({ type: "error", content: "boom" }),
     ]);
     expect(items).toHaveLength(1);
-    expect(items[0]).toEqual({ type: "error", content: "boom" });
+    expect(items[0]).toEqual({ type: "error", content: "boom", _id: "m0" });
   });
 
   it("approval_required 事件转换为 approval item", () => {
@@ -947,9 +948,10 @@ describe("appendEvents", () => {
       makeEvent({ type: "user", content: "new" }),
     ]);
     expect(original).toHaveLength(1); // 原数组不变
+    expect(original[0]).toEqual({ type: "user", content: "original" }); // 原对象不被突变（无 _id）
     expect(result.items).toHaveLength(2);
-    expect(result.items[0]).toEqual({ type: "user", content: "original" });
-    expect(result.items[1]).toEqual(expect.objectContaining({ type: "user", content: "new" }));
+    expect(result.items[0]).toEqual({ type: "user", content: "original", _id: "m0" });
+    expect(result.items[1]).toEqual(expect.objectContaining({ type: "user", content: "new", _id: "m1" }));
   });
 
   it("appendEvents：session_stats 事件生成「📊 本轮对话」统计行", () => {
@@ -1682,8 +1684,8 @@ describe("backfillOriginalTimestamps", () => {
       { type: "system", content: "📊 本轮对话：输入100 / 输出50 tokens，1 次工具调用" },
       { type: "task_summary" },
     ];
-    const before = JSON.stringify(base);
-    const finalized = finalizeFinishedTurn(base, {
+    const before = JSON.stringify(stampStableIds(base));
+    const finalized = finalizeFinishedTurn(stampStableIds(base), {
       total_input_tokens: 100,
       total_output_tokens: 50,
       total_cost_usd: 0,
@@ -1930,5 +1932,98 @@ describe("getItemId", () => {
       stepCount: 1,
     };
     expect(getItemId(other, 1)).not.toBe(keyAt1);
+  });
+});
+
+// ============================================================================
+// v1.0.382：虚拟化稳定身份 _id —— 根治滚动时「同内容无限反复出现 / 抖动」
+// 旧实现按内容 hash 生成 key，重复内容（同一句"继续"、重复统计行/错误提示）
+// key 碰撞，Virtuoso 把同一 key 挂到多个滚动位置；task_summary 模块计数器在
+// 重放时漂移。新实现由转换层按最终下标确定性盖戳。
+// ============================================================================
+describe("stampStableIds / 虚拟化稳定身份", () => {
+  it("displayItemsFromMessages：内容与时间戳完全相同的消息，key 仍然全部唯一", () => {
+    // 用户连发多句"继续"——旧实现 key=u-<ts>-<hash> 全部相同 → 滚动时重复出现
+    const messages: SessionMessage[] = Array.from({ length: 6 }, () => ({
+      ...makeUserMsg("继续"),
+    }));
+    const items = displayItemsFromMessages(messages);
+    expect(items.length).toBe(6);
+    const keys = items.map((it, i) => getItemId(it, i));
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(keys).toEqual(["m0", "m1", "m2", "m3", "m4", "m5"]);
+  });
+
+  it("rebuildDisplayItemsFromEvents：同一事件序列重放两次，_id 序列逐项一致（跨重载稳定）", () => {
+    const events: AgentStreamEvent[] = [
+      makeEvent({ type: "user", content: "任务A" }),
+      makeEvent({ type: "tool_call_start", call_id: "c1", tool_name: "read_file", tool_args: "{}" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "read_file", success: true }),
+      makeEvent({ type: "token", content: "<summary-start>\n## 任务完成\nA 已完成\n<summary-end>" }),
+      makeEvent({ type: "inference_complete", content: "<summary-start>\n## 任务完成\nA 已完成\n<summary-end>" }),
+      makeEvent({ type: "done" }),
+    ];
+    const first = rebuildDisplayItemsFromEvents(events);
+    const second = rebuildDisplayItemsFromEvents(events);
+    expect(first.length).toBe(second.length);
+    expect(first.map((it) => it._id)).toEqual(second.map((it) => it._id));
+    // 全列表唯一
+    const ids = first.map((it) => it._id!);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids[0]).toBe("m0");
+  });
+
+  it("appendEvents 分批追加：旧项 _id 保留不动，新项按最终下标续号，全列表唯一", () => {
+    const batch1 = appendEvents(
+      [],
+      null,
+      new Map(),
+      [makeEvent({ type: "user", content: "第一批" })]
+    );
+    const beforeKeys = batch1.items.map((it) => it._id!);
+    expect(beforeKeys).toEqual(["m0"]);
+
+    const batch2 = appendEvents(
+      batch1.items,
+      batch1.streaming,
+      new Map(),
+      [
+        makeEvent({ type: "token", content: "收到，开始处理。" }),
+        makeEvent({ type: "inference_complete", content: "收到，开始处理。" }),
+      ]
+    );
+    const afterKeys = batch2.items.map((it, i) => getItemId(it, i));
+    // 旧项身份不变
+    expect(afterKeys[0]).toBe("m0");
+    // 新项续号
+    expect(afterKeys[1]).toBe("m1");
+    // 全列表唯一
+    expect(new Set(afterKeys).size).toBe(afterKeys.length);
+  });
+
+  it("stampStableIds 幂等：全部已盖戳时返回同一数组引用（不触发无谓重渲染）", () => {
+    const items = stampStableIds([
+      { type: "system", content: "a" },
+      { type: "system", content: "b" },
+    ]);
+    expect(stampStableIds(items)).toBe(items);
+  });
+
+  it("stampStableIds：只为本批新增项续号，已盖戳项保持同一对象引用", () => {
+    const old = stampStableIds([
+      { type: "system", content: "a" },
+      { type: "system", content: "b" },
+    ]);
+    const merged = stampStableIds([...old, { type: "error", content: "失败" }]);
+    expect(merged[0]).toBe(old[0]);
+    expect(merged[1]).toBe(old[1]);
+    expect(merged[2]._id).toBe("m2");
+  });
+
+  it("未盖戳的裸 item（测试/外部构造）仍回退到旧的内容派生 key，流式气泡保持固定 key", () => {
+    const streaming: ChatDisplayItem = { type: "assistant", content: "流式中…" };
+    expect(getItemId(streaming, 9)).toBe("streaming-bubble");
+    const sys: ChatDisplayItem = { type: "system", content: "x" };
+    expect(getItemId(sys, 2)).toBe(`sys-${hashString("x")}`);
   });
 });

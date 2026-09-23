@@ -1767,11 +1767,9 @@ const PARALLEL_HINT_MAX: u8 = 8;
 ///
 /// 只出现在 `step_build_prompt` 的 dynamic_parts 中，逐轮重建不累积；
 /// 模型成功派发并行子代理后立即停止注入。
-const PARALLEL_SUBAGENT_HINT: &str = "【并行派发提醒】本任务属于『单一但可切分』的宽泛任务：\
-    动手前先按目录/模块/关注点切成若干互不重叠的区域，\
-    一次调用 run_subagents_parallel 并行派发（平时默认派 3 个，单批最多 4 个、超出分批；只读排查用 explore，边查边改用 general），\
-    再由你汇总去重、补查遗漏、统一验证。\
-    禁止自己逐个文件顺序读取来做全项目检查——那正是本工具要替代的做法。";
+const PARALLEL_SUBAGENT_HINT: &str = "【并行派发提醒】这是可切分的宽泛任务：按目录/模块/关注点切成互不重叠区域，\
+一次调用 run_subagents_parallel 并行派发（默认 3、上限 4、超出分批；只读用 explore，边查边改用 general），\
+再由你汇总、补漏、统一验证。禁止自己逐个文件顺序读全项目。";
 
 /// 判断本轮是否需要向提示词注入"并行派发提醒"（纯函数，便于单元测试）。
 ///
@@ -2551,10 +2549,7 @@ fn generate_strategy_hint(failed_approaches: &[String]) -> String {
 fn build_autonomous_loop_reminder(iteration: usize, max_iterations: usize) -> String {
     format!(
         "<system-reminder>\n\
-         你正处于自主任务循环的第 {current}/{max} 轮迭代。请继续你的工作循环：\n\
-         上方的工具结果是自主循环中的真实历史记录，请处理它们并继续到下一次迭代。\n\
-         响应下方的工具结果并推进到下一步。如果任务尚未完成，不要停止——\n\
-         继续执行下一个具体步骤，直到任务规格被真正满足。\n\
+         自主循环第 {current}/{max} 轮：处理上方工具结果并继续下一步，任务未真正完成前不要停止。\n\
          </system-reminder>",
         current = iteration + 1,
         max = max_iterations

@@ -63,6 +63,7 @@ import {
   cleanToolErrorReason,
   fallbackToolErrorText,
   collapseCompletedProcesses,
+  stampStableIds,
 } from "../utils/chatTransformers";
 import {
   generateMockReasoningEvents,
@@ -3555,7 +3556,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         );
         return {
           ...session,
-          displayItems: [...session.displayItems, flushed],
+          displayItems: stampStableIds([...session.displayItems, flushed]),
           streamingAssistant: null,
         };
       })
@@ -3596,7 +3597,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       setSessions((prev) =>
         prev.map((s) =>
           s.id === sid
-            ? { ...s, displayItems: [...s.displayItems, { type: "error" as const, content: msg }] }
+            ? { ...s, displayItems: stampStableIds([...s.displayItems, { type: "error" as const, content: msg }]) }
             : s
         )
       );
@@ -3641,7 +3642,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         setSessions((prev) =>
           prev.map((s) =>
             s.id === compactSessionId
-              ? { ...s, displayItems: [...s.displayItems, { type: "user" as const, content: trimmed }] }
+              ? { ...s, displayItems: stampStableIds([...s.displayItems, { type: "user" as const, content: trimmed }]) }
               : s
           )
         );
@@ -3711,7 +3712,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         setSessions((prev) =>
           prev.map((s) =>
             s.id === targetSessionId
-              ? { ...s, displayItems: [...s.displayItems, { type: "warning" as const, content: hint }] }
+              ? { ...s, displayItems: stampStableIds([...s.displayItems, { type: "warning" as const, content: hint }]) }
               : s
           )
         );
@@ -3770,7 +3771,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             ? {
                 ...s,
                 isLoading: false,
-                displayItems: [...s.displayItems, { type: "error" as const, content: `${t("chat.send.failed")}: ${errMsg}` }],
+                displayItems: stampStableIds([...s.displayItems, { type: "error" as const, content: `${t("chat.send.failed")}: ${errMsg}` }]),
               }
             : s
         )
@@ -4792,6 +4793,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               }
             }}
             // 给 Virtuoso 一个最小条目高度估算，减少可变高度消息导致的滚动位置跳变
+
+            // v1.0.382：未测量条目（快速滚轮时刚进入渲染窗口的历史消息）的高度估算。
+            // 缺省值偏小（约 0~元素初始高度）会让 Virtuoso 先按错误高度排版、实测后
+            // 再整体修正，快速滚动时表现为列表上下猛跳/抖动。消息气泡多为 50~200px，
+            // 取 120 作为先验，实测高度到达后 Virtuoso 会自动平滑修正。
+            defaultItemHeight={120}
 
             // 滚动抖动：预渲染视口上/下方缓冲区的条目，让条目在被滚入视口
             // 之前就已挂载并完成高度测量，避免虚拟化"滚到边缘才临时挂载 → 测量 → 布局

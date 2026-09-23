@@ -1,3 +1,14 @@
+## [CLI/GUI 1.0.382] - 2026-09-24
+
+### Summary of changes
+
+- **首轮输入 token 再降约 42%**（用户实测"你是谁？"首轮输入 16,942 → 估算约 10,000 tokens；固定开销估算 15,117 → 8,679），不改变任何功能行为：
+  - **系统提示词重写精炼**（6,501 → 3,259 估算 token，-50%）：核心原则由 11 条合并为 6 条，删除「Token 节约/工具规范/沟通/错误恢复」间的重复表述，子代理段与并行 hint、工具 schema 三处去重；全部硬规则（先探索后改、最小变更、构建后冒烟、高危命令、子代理默认 3/上限 4/80% 预算/100 轮等）一条不少。
+  - **总结格式改为按任务自适应**：不再强制固定模板和分节——纯问答直接回答、不用总结标记；多步任务才用 `<summary-start>` 包裹一份总结，长短由任务与完成情况决定；保留"不得谎称完成、跳过必须声明、完成前逐项核对"的底线。
+  - **工具 schema 瘦身**（7,928 → 4,908 估算 token，-38%）：从对外 schema 隐藏执行器仍兼容的重复别名参数（read_file 的 path/start_line/end_line，edit_file 的 path/old_string/new_string，write_file/delete_file 的 path，search_files 的 query/grep，web_search 的 pattern/search，todo_write 的 description 等）；`intent` 描述缩短并随 13 个工具线性省 token；run_command 等长描述压缩并移除对未注册工具（run_python/run_javascript/copy_file/rename_symbol/grep_search/hash_edit）的引用；各工具 guidelines 与系统提示去重。
+  - few-shot 消息缩短工具调用 id 与工具结果文本（994 → 892）；自主循环提醒 215 → 79；并行派发提醒 257 → 179。
+- **修复聊天记录快速滚动时内容抖动/无限重复**：Virtuoso 列表 key 此前用消息内容 hash 生成，重复的统计行/错误/同句消息发生 key 碰撞，快速滚动时同一 key 挂到多个位置。改为转换出口统一给每条展示项盖稳定下标 id（`stampStableIds`），增量追加只给新项续号、重放确定且幂等；列表补充 defaultItemHeight。
+- 测试：Rust 全量无新增失败（既有失败与本次改动无关，已用 stash 对照确认）；前端 20 个测试文件 295 个用例全绿，tsc/vite 构建通过。
 
 ## [CLI/GUI 1.0.381] - 2026-09-24
 

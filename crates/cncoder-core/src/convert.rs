@@ -15,7 +15,7 @@ use cncoder_tools::types::Tool;
 /// 用于 UI 紧凑展示（如显示"查找 main 函数"而非完整 grep 命令）。
 /// 保持简短：该描述会注入每一个工具的 JSON schema，冗长文本会随工具数量线性放大输入 token。
 pub const TOOL_INTENT_DESCRIPTION: &str =
-    "一句话说明本次调用的目的，仅用于界面展示，不能替代其他必填参数。";
+    "界面展示用的一句话调用目的（不影响执行）";
 
 /// 在工具参数 schema 中注入 `intent` 必填字段（借鉴 jcode `ensure_intent_in_schema`）
 ///

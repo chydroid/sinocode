@@ -49,7 +49,7 @@ export type AskUserDisplayItem = {
   submissionSchema?: Record<string, unknown>;
 };
 
-export type ChatDisplayItem =
+export type ChatDisplayItem = (
   | {
       type: "user";
       content: string;
@@ -101,7 +101,25 @@ export type ChatDisplayItem =
       children: ChatDisplayItem[];
       /** 步骤数（用于显示"共 N 步"） */
       stepCount: number;
-    };
+    }) & {
+  /**
+   * 虚拟化稳定身份（v1.0.382）：由转换层（displayItemsFromMessages /
+   * rebuildDisplayItemsFromEvents / appendEvents / finalizeFinishedTurn）
+   * 在出口统一盖戳，格式 `m<最终数组下标>`。
+   *
+   * 为什么必须存在（历史教训）：
+   * - 旧 key 用内容 hash（且只取前 100~200 字符），长会话中重复的统计行、
+   *   错误提示、同秒同前缀的消息会产生**相同 key**。Virtuoso 按 key 跟踪行，
+   *   快速滚动时同一 key 被挂到多个滚动位置，表现为「同一条内容无限反复出现」。
+   * - task_summary 旧用模块级自增计数器，事件重放/会话重载时重新发号，
+   *   已挂载行的 key 漂移 → DOM 复用错乱 → 滚动抖动、内容重叠。
+   *
+   * 稳定性论证：全量构建是事件/消息序列的确定性纯函数，最终下标即稳定身份，
+   * 同输入跨次重放得到完全相同的 _id；流式增量只在末尾追加（旧项下标永不变），
+   * 新项从「最终下标」续号，保证同一列表内唯一。
+   */
+  _id?: string;
+};
 
 // 从 compaction 事件生成可折叠的摘要显示项。
 // 优先使用后端 LLM 摘要（summary 字段）并结构化解析 read-files/modified-files；
@@ -142,7 +160,29 @@ export function getTaskSummaryId(): number {
   return taskSummaryIdCounter++;
 }
 
+/// 为显示项列表盖上虚拟化稳定身份 _id（见 ChatDisplayItem._id 的设计说明）。
+///
+/// - 已有 _id 的项原样保留（流式增量场景：旧项身份不动）；
+/// - 缺失的项按**当前最终下标**盖 `m<i>`；
+/// - 任一项缺失才重建数组，否则原样返回（保持引用稳定，避免无谓重渲染）。
+///
+/// 调用时机：必须在每个转换函数的**最终出口**调用——过滤/移动完成之后，
+/// 这样下标与最终渲染顺序一致；同输入跨次重放产生的 _id 序列完全相同。
+export function stampStableIds(items: ChatDisplayItem[]): ChatDisplayItem[] {
+  let changed = false;
+  const stamped = items.map((it, i) => {
+    if (it._id !== undefined) return it;
+    changed = true;
+    return { ...it, _id: `m${i}` };
+  });
+  return changed ? stamped : items;
+}
+
 export function getItemId(item: ChatDisplayItem, index: number): string {
+  // v1.0.382：优先使用转换层盖的稳定身份。它由最终下标确定性生成，
+  // 同一列表内绝对唯一、跨渲染/重放稳定，根治内容 hash 碰撞导致的
+  // 「滚动时同一条内容无限反复出现」与计数器漂移导致的抖动。
+  if (item._id !== undefined) return item._id;
   switch (item.type) {
     case "tool_call":
       return `tc-${item.call_id || index}`;
@@ -378,7 +418,7 @@ export function displayItemsFromMessages(
       }
     }
   }
-  return items;
+  return stampStableIds(items);
 }
 
 /// 历史会话恢复时的原始时间戳回填。
@@ -831,7 +871,8 @@ export function rebuildDisplayItemsFromEvents(
     items2.push(summary);
   }
 
-  return items2;
+  // 盖戳放在过滤/重排之后：_id 必须与最终渲染下标一致
+  return stampStableIds(items2);
 }
 
 /// 流式助手消息的中间状态：content 为正文，reasoning 为思考过程
@@ -1238,7 +1279,8 @@ export function appendEvents(
     newItems.push(summary);
   }
 
-  return { items: newItems, streaming: currentBuilder ? builderToStreaming(currentBuilder) : null };
+  // 盖戳放在 summary 移动之后：旧项保留原 _id，仅为本批新增项续号
+  return { items: stampStableIds(newItems), streaming: currentBuilder ? builderToStreaming(currentBuilder) : null };
 }
 
 /**
@@ -1491,7 +1533,8 @@ export function finalizeFinishedTurn(
     }
   }
 
-  return out;
+  // 旧项保留原 _id（来自 appendEvents），仅为收尾新增的 summary/统计行续号
+  return stampStableIds(out);
 }
 
 /**

@@ -487,7 +487,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "read_file",
-                "读取文件内容。当需要查看文件内容时使用。设置 with_hashes=true 可获取每行的内容哈希，配合 hash_edit 工具实现低 token 精准编辑。行范围参数规则：start_line 与 offset 二选一，二者不可混用；一旦用 start_line/end_line（或 offset/limit）指定了行范围，结束行必须大于起始行（end_line ≥ start_line），offset+limit 必须构成正的读取范围，否则调用会失败。",
+                "读取文件内容。大文件（>200 行）用 offset/limit 分段读。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -496,19 +496,16 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径（必需）。示例: E:/path/to/file.php"}, "path": {"type": "string", "description": "文件绝对路径（必需）。示例: E:/path/to/file.php"},
-                    "offset": {"type": "integer", "description": "起始行号（0-based，与 start_line 二选一）"},
+                    "file_path": {"type": "string", "description": "文件绝对路径"},
+                    "offset": {"type": "integer", "description": "起始行号（0-based）"},
                     "limit": {"type": "integer", "description": "读取行数"},
-                    "start_line": {"type": "integer", "description": "起始行号（1-based，与 offset 二选一）"},
-                    "end_line": {"type": "integer", "description": "结束行号（1-based，必须大于等于 start_line，与 start_line 搭配使用）"},
-                    "with_hashes": {"type": "boolean", "description": "是否在每行添加内容哈希注释（用于 hash_edit 工具）"}
+                    "with_hashes": {"type": "boolean", "description": "是否输出每行内容哈希"}
                 },
                 "required": []
             }))
-            .with_system_prompt_snippet("读取文件内容；读之前必须知道文件内容")
+            .with_system_prompt_snippet("读取文件内容；改文件前必须先读")
             .with_usage_guidelines([
-                "大文件（>200 行）必须用 start_line/end_line 分段读取，避免一次性读全量",
-                "start_line 与 offset 二选一，end_line 必须 ≥ start_line"
+                "大文件分段读；status=COMPLETE 表示全文已读完，勿重复整文件读取"
             ]),
         )?;
 
@@ -528,16 +525,15 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径"}, "path": {"type": "string", "description": "文件绝对路径"},
+                    "file_path": {"type": "string", "description": "文件绝对路径"},
                     "content": {"type": "string", "description": "文件内容"},
-                    "then_run": {"type": "object", "description": "[可选] write 成功后立即执行的命令（Then-Run 原子化：把 write+bash 两轮合并成一轮，省一个模型 round-trip）", "properties": {"command": {"type": "string", "description": "要执行的命令（如 cargo check, npm install, pip install -e .）"}, "timeout_ms": {"type": "integer", "description": "超时时间毫秒（可选）"}}}
+                    "then_run": {"type": "object", "description": "[可选] 写入成功后立即执行的命令", "properties": {"command": {"type": "string", "description": "要执行的命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒（可选）"}}}
                 },
                 "required": ["content"]
             }))
-            .with_system_prompt_snippet("创建或覆盖整个文件；不需要保留旧内容时用")
+            .with_system_prompt_snippet("创建或覆盖整个文件")
             .with_usage_guidelines([
-                "覆盖写入前必须先 read_file 确认现有内容，防止误删",
-                "大文件分多次写入优于单次超长 content"
+                "覆盖前先 read_file 确认现有内容，防止误删"
             ]),
         )?;
 
@@ -552,25 +548,19 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径"}, "path": {"type": "string", "description": "文件绝对路径"},
-                    "old_str": {"type": "string", "description": "要替换的旧内容"},
-                    "old_string": {"type": "string", "description": "要替换的旧内容（别名: old_str）"},
+                    "file_path": {"type": "string", "description": "文件绝对路径"},
+                    "old_str": {"type": "string", "description": "要替换的旧内容（逐字精确匹配）"},
                     "new_str": {"type": "string", "description": "替换后的新内容"},
-                    "new_string": {"type": "string", "description": "替换后的新内容（别名: new_str）"},
-                    "start_line": {"type": "integer", "description": "1-based 行号，用于多匹配时缩小搜索范围"},
-                    "replace_all": {"type": "boolean", "description": "是否替换所有匹配（默认 false，多匹配时需配合 start_line 或设为 true）"},
-                    "then_run": {"type": "object", "description": "[可选] edit 成功后立即执行的命令（Then-Run 原子化：把 edit+bash 两轮合并成一轮，省一个模型 round-trip）", "properties": {"command": {"type": "string", "description": "要执行的命令（如 cargo test, npm run build, python -m pytest）"}, "timeout_ms": {"type": "integer", "description": "超时时间毫秒（可选）"}}}
+                    "start_line": {"type": "integer", "description": "1-based 行号，多匹配时缩小范围"},
+                    "replace_all": {"type": "boolean", "description": "替换所有匹配（默认 false）"},
+                    "then_run": {"type": "object", "description": "[可选] 替换成功后立即执行的命令", "properties": {"command": {"type": "string", "description": "要执行的命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒（可选）"}}}
                 },
-                // required 置空：executor 通过 get_old_str_arg/get_new_str_arg 同时接受
-                // old_str/new_str 与别名 old_string/new_string。若在此强制 old_str/new_str，
-                // 模型使用别名 old_string/new_string 时会在参数校验层被立即拒绝（dur=0），
-                // 导致 edit 从未到达 executor。缺失参数时由 executor 给出 "缺少必需参数 old_str (或 old_string)" 的清晰错误。
+                // required 置空：缺失参数时由 executor 给出清晰错误
                 "required": []
             }))
-            .with_system_prompt_snippet("精准替换文件中某段内容；old_str 必须精确匹配文件中的原始内容")
+            .with_system_prompt_snippet("精准替换文件中某段内容；old_str 必须与文件逐字一致")
             .with_usage_guidelines([
-                "old_str 必须精确匹配文件中的原始内容（包含前后空白/制表），一次只替换一处",
-                "多匹配时用 start_line 或 replace_all=true 消除歧义；多个独立改动分多次调用"
+                "old_str 含缩进空白逐字匹配，一次只替换一处；多匹配用 start_line 或 replace_all；多个改动分多次调用"
             ]),
         )?;
 
@@ -585,21 +575,20 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "要删除的文件绝对路径"}, "path": {"type": "string", "description": "要删除的文件绝对路径"}
+                    "file_path": {"type": "string", "description": "要删除的文件绝对路径"}
                 },
                 "required": []
             }))
-            .with_system_prompt_snippet("删除文件；不可逆操作，确认路径正确再调用")
+            .with_system_prompt_snippet("删除文件；不可逆，确认路径正确再调用")
             .with_usage_guidelines([
-                "删除前先用 search_files 确认路径无歧义",
-                "优先 git rm（保留 Git 历史）而非物理删除"
+                "删除前先用 search_files 确认路径无歧义"
             ]),
         )?;
 
         self.register(
             Tool::new(
                 "search_files",
-                "双模式搜索：pattern → glob 文件名匹配；content/grep → ripgrep 内容搜索。",
+                "双模式搜索：pattern 做 glob 文件名匹配；content 做 ripgrep 内容搜索。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -607,17 +596,14 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "description": "[文件名] glob 匹配如 **/*.rs"},
-                    "query": {"type": "string", "description": "[文件名] glob（别名）"},
+                    "pattern": {"type": "string", "description": "[文件名] glob 如 **/*.rs"},
                     "path": {"type": "string", "description": "搜索根目录"},
-                    "content": {"type": "string", "description": "[内容搜索] 正则搜文件内部（ripgrep 优先）"},
-                    "grep": {"type": "string", "description": "[内容搜索] 同 content"},
+                    "content": {"type": "string", "description": "[内容] ripgrep 正则"},
                     "case_insensitive": {"type": "boolean", "description": "内容搜索忽略大小写", "default": false}
                 }
             }))
-            .with_system_prompt_snippet("glob 找文件 / ripgrep 搜内容；不知道改哪个文件时先用这个定位")
+            .with_system_prompt_snippet("glob 找文件 / ripgrep 搜内容；不知道改哪个文件时先定位")
             .with_usage_guidelines([
-                "文件名搜索用 pattern（glob **/*.rs），内容搜索用 content（正则）",
                 "结果过多时加 path 限定目录，避免全仓库扫描"
             ]),
         )?;
@@ -628,19 +614,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "run_command",
-                "执行 shell 命令。当需要运行终端命令时使用。支持后台执行。\n\
-                 ⚠️ 环境：具体操作系统与 Shell 类型以系统提示词中的「环境信息」段为准（安装/启动时已确定）。\n\
-                 Windows 使用 PowerShell 7（pwsh，已默认配置；极少数未安装时才回退旧版 5.1），\n\
-                 语法示例：Get-ChildItem、Move-Item、Copy-Item、Remove-Item；\n\
-                 Linux/macOS 用 POSIX 语法（ls、mv、cp、rm）。禁止使用与本机环境不兼容的命令\n\
-                 （如 Windows 下跑 bash 的 ls/mv，会报'不是内部或外部命令'）。\n\
-                 📜 多行/复杂脚本不要内联：执行多行 PHP/Node/Python 等代码时，\n\
-                 不要用 `php -r '多行'`、`node -e '多行'` 这类内联形式（引号/变量转义极易出错），\n\
-                 应先用 write_file 写入临时脚本文件（如 ./.cncoder_tmp_check.php），再执行 `php 文件路径`，\n\
-                 完成后删除临时文件；Python/JavaScript 代码片段可直接用 run_python/run_javascript（内部已走临时文件）。\n\
-                 🎯 工具优先：移动文件/重命名→请用 move_file；复制→copy_file；删除→delete_file；创建/写入→write_file；\n\
-                 修改现有文件→edit_file；批量改名→rename_symbol。这些专用工具比手写 shell 更可靠、输出更精简。\n\
-                 仅在确需执行外部程序（git、dart、flutter、pytest 等）时才使用本工具。",
+                "执行 shell 命令，支持后台执行。仅用于外部程序（git、cargo、npm、pytest 等）；文件操作一律用专用工具。OS 与 shell 以「环境信息」段为准（Windows 用 pwsh）。多行脚本先 write_file 成临时文件再执行，不要内联 -r/-e。",
                 ToolCategory::Command,
                 RiskLevel::High,
             )
@@ -650,17 +624,16 @@ impl ToolRegistry {
                     "command": {"type": "string", "description": "要执行的命令"},
                     "cwd": {"type": "string", "description": "工作目录"},
                     "timeout_ms": {"type": "integer", "description": "超时时间（毫秒）"},
-                    "run_in_background": {"type": "boolean", "description": "是否在后台运行（不阻塞，返回进程 ID）", "default": false},
-                    "timeout_to_background": {"type": "boolean", "description": "超时后自动转为后台执行（不终止进程，返回后台进程 ID）", "default": false}
+                    "run_in_background": {"type": "boolean", "description": "后台运行，返回进程 ID", "default": false},
+                    "timeout_to_background": {"type": "boolean", "description": "超时后自动转后台", "default": false}
                 },
                 "required": ["command"]
             }))
             .with_parallelizable(false) // 可能有副作用，需串行
             .with_timeout(300)
-            .with_system_prompt_snippet("执行外部 shell 命令；仅当专用工具无法完成时才用")
+            .with_system_prompt_snippet("执行外部 shell 命令；专用工具无法完成时才用")
             .with_usage_guidelines([
-                "移动→move_file、复制→copy_file、删除→delete_file、改文件→edit_file 等专用工具优先",
-                "多行脚本先 write_file 写临时文件再执行；Windows 用 pwsh 语法"
+                "移动 move_file、删除 delete_file、改文件 edit_file 等专用工具优先"
             ]),
         )?;
 
@@ -685,7 +658,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "web_search",
-                "搜索互联网内容。当需要获取最新信息时使用。国内网络自动优先使用 Bing 国内版，失败时自动降级到 DuckDuckGo。",
+                "搜索互联网内容。国内自动优先 Bing，失败降级 DuckDuckGo。",
                 ToolCategory::Network,
                 RiskLevel::Medium,
             )
@@ -695,8 +668,6 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "搜索查询"},
-                    "pattern": {"type": "string", "description": "搜索查询（别名: query）"},
-                    "search": {"type": "string", "description": "搜索查询（别名: query）"},
                     "num": {"type": "integer", "description": "结果数量", "default": 5}
                 },
                 "required": []
@@ -712,7 +683,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "todo_write",
-                "管理任务列表。当需要追踪多步骤任务进度时使用。",
+                "管理任务列表，追踪多步骤任务进度。",
                 ToolCategory::ProjectManagement,
                 RiskLevel::Low,
             )
@@ -722,19 +693,18 @@ impl ToolRegistry {
                 "properties": {
                     "todos": {
                         "type": "array",
-                        "description": "任务列表。每个元素是一个对象",
+                        "description": "任务列表",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "content": {"type": "string", "description": "任务描述（推荐）"},
-                                "description": {"type": "string", "description": "任务描述（content 的别名）"},
+                                "content": {"type": "string", "description": "任务描述"},
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "任务状态"},
                                 "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "优先级"}
                             },
                             "required": ["content"]
                         }
                     },
-                    "merge": {"type": "boolean", "description": "是否合并到现有列表（默认 false，即全量替换）"}
+                    "merge": {"type": "boolean", "description": "合并到现有列表（默认 false=全量替换）"}
                 },
                 "required": ["todos"]
             })),
@@ -763,10 +733,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "list_directory",
-                "列出目录内容。当需要查看目录下的文件和子目录时使用。\n\
-                 path 可省略：不传时默认列出当前项目根目录。\n\
-                 ⚠️ 建议：默认不要开启 recursive（会递归到每个子目录，大项目结果很庞大占用大量上下文）。\n\
-                 需要定位特定类型文件时，优先用 search_files / grep_search 按关键词定向搜索，输出更精简。",
+                "列出目录内容。path 省略时默认项目根目录。大项目慎用 recursive（结果庞大）。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -774,15 +741,14 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "目录路径（可省略，默认项目根目录）"}, "file_path": {"type": "string", "description": "目录路径（path 的别名）"},
-                    "recursive": {"type": "boolean", "description": "是否递归列出子目录（默认 false；大项目谨慎开启）", "default": false}
+                    "path": {"type": "string", "description": "目录路径（可省略，默认项目根目录）"},
+                    "recursive": {"type": "boolean", "description": "递归子目录（默认 false，大项目慎用）", "default": false}
                 },
                 "required": []
             }))
             .with_system_prompt_snippet("列出目录文件/子目录；了解项目结构的入口")
             .with_usage_guidelines([
-                "大项目慎用 recursive=true（输出过长被截断反而看不清），建议先顶层 list 再逐层深入",
-                "配合 search_files 定位文件比盲目递归更高效"
+                "先列顶层再逐层深入；定位文件优先用 search_files"
             ]),
         )?;
 
@@ -1011,10 +977,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "run_subagents_parallel",
-                 "并行派发多个子代理同时执行独立任务，汇总结果。适合宽泛任务（大规模代码库探索、多模块同步重构），可显著缩短迭代时间。\n\
-                  ⚠️ 平时默认派 3 个；单批并发上限 4 个（MAX_CONCURRENT_AGENTS=4），更多任务请分批：第一批跑完再派下一批。\n\
-                  每个子代理的 token 预算为设置中模型上下文窗口的 80%，最大迭代 100 轮。\n\
-                  ⚠️ 前提：当前会话需已注入 SubagentManager（GUI/CLI 启动时自动完成）。未注入则降级为失败提示。",
+                 "并行派发多个独立子代理并汇总结果。默认 3 个，单批上限 4，超出分批；每个子代理预算=模型上下文窗口 80%、最多 100 轮。",
                 ToolCategory::System,
                 RiskLevel::Medium,
             )
@@ -1025,13 +988,13 @@ impl ToolRegistry {
                 "properties": {
                     "tasks": {
                          "type": "array",
-                         "description": "子任务数组（平时默认 3 个；最多 4 个，超过分批：第一批 ≤ 4 个跑完再派下一批）",
+                         "description": "子任务数组（默认 3 个，最多 4 个，超出分批）",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "prompt": {"type": "string", "description": "子代理要完成的具体任务指令"},
-                                "description": {"type": "string", "description": "任务简短描述（用于结果汇总时识别）"},
-                                "agent_type": {"type": "string", "enum": ["explore", "general", "plan"], "description": "子代理类型（explore=只读搜索/分析，general=可读写执行，plan=规划）；未填按 general 执行", "default": "general"}
+                                "prompt": {"type": "string", "description": "具体任务指令"},
+                                "description": {"type": "string", "description": "任务简短描述"},
+                                "agent_type": {"type": "string", "enum": ["explore", "general", "plan"], "description": "explore=只读搜索，general=可读写（默认），plan=规划", "default": "general"}
                             },
                             "required": ["prompt"]
                         }
@@ -1039,11 +1002,9 @@ impl ToolRegistry {
                 },
                 "required": ["tasks"]
             }))
-            .with_system_prompt_snippet("并行派发多个子代理同时执行独立任务（默认 3 个、上限 4，超出分批派）")
+            .with_system_prompt_snippet("并行派发独立子代理（默认 3、上限 4，超出分批）")
             .with_usage_guidelines([
-                "平时默认派 3 个；tasks 数组最多 4 项，超过请分批派——第一批跑完再派下一批",
-                "每个子代理 token 预算 = 设置中上下文窗口的 80%，最大迭代 100 轮",
-                "每个子代理的任务必须独立，不要有状态依赖"
+                "任务必须独立、按区域切分，写操作各管不同文件；第一批跑完再派下一批"
             ]),
         )?;
 
@@ -1051,7 +1012,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "list_sessions",
-                "列出最近的历史会话及其基本信息（session_id、标题、时间、消息条数）。用于在 search_session_history 之前先浏览会话列表定位会话 ID。",
+                "列出最近历史会话（id、标题、时间、消息条数），先定位会话 ID 再读历史。",
                 ToolCategory::System,
                 RiskLevel::Low,
             )
@@ -1068,12 +1029,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "read_session_history",
-                "读取指定历史会话的消息历史，支持按角色过滤、按范围读取、分页浏览。当需要回忆用户最初的任务指令、查看子代理执行结果、或找到被上下文压缩掉的早期决策时使用。\n\n\
-                 典型用法：\n\
-                 - 读完整会话：session_id + scope='all'（默认）\n\
-                 - 只读用户指令：role_filter='user'\n\
-                 - 只读助手总结：role_filter='assistant' + scope='events'（events 包含压缩前完整原文）\n\
-                 - 不指定 session_id 时自动从最新活跃会话开始，空则 fallback 到次新会话",
+                "读取历史会话消息，支持角色过滤、范围与分页；不指定 session_id 时自动读最新活跃会话。",
                 ToolCategory::System,
                 RiskLevel::Low,
             )
@@ -1081,12 +1037,11 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "session_id": {"type": "string", "description": "要读取的会话 ID（来自 list_sessions）。不填时自动读最新活跃会话"},
-                    "scope": {"type": "string", "enum": ["messages","events","all"], "description": "'messages'=当前工作视图（可能已压缩摘要）；'events'=含压缩前完整原文；'all'=优先 events 回退 messages", "default": "all"},
-                    "role_filter": {"type": "string", "enum": ["user","assistant","tool","system"], "description": "只看某一角色的消息。user=用户原始指令；assistant=助手回复和执行总结；tool=工具调用结果"},
-                    "from_offset": {"type": "integer", "description": "从第几条开始（0-based），配合 count 实现分页", "default": 0},
-                    "count": {"type": "integer", "description": "读取条数，默认 30，最大 100", "default": 30},
-                    "max_fallback_sessions": {"type": "integer", "description": "不指定 session_id 时最多尝试多少个最新会话（空则 fallback）", "default": 3}
+                    "session_id": {"type": "string", "description": "会话 ID（来自 list_sessions），不填则读最新"},
+                    "scope": {"type": "string", "enum": ["messages","events","all"], "description": "messages=工作视图（可能已压缩）；events=压缩前原文；all=优先 events（默认）", "default": "all"},
+                    "role_filter": {"type": "string", "enum": ["user","assistant","tool","system"], "description": "只看某一角色"},
+                    "from_offset": {"type": "integer", "description": "起始条目（0-based）", "default": 0},
+                    "count": {"type": "integer", "description": "读取条数（默认 30，最大 100）", "default": 30}
                 }
             }))
         )?;
