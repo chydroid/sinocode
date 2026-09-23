@@ -263,6 +263,16 @@ export async function clearSuccess(): Promise<void> {
   await invoke("update_clear_success");
 }
 
+/** 读取安装失败标记（引导脚本确认 exit 非 0 或文件未替换时写入，JSON 原文） */
+export async function readFailed(): Promise<string | null> {
+  return invoke<string | null>("update_failed_status");
+}
+
+/** 清除安装失败标记（失败提示展示后调用） */
+export async function clearFailed(): Promise<void> {
+  await invoke("update_clear_failed");
+}
+
 // =============================================================================
 // 事件监听：subscribe 后端事件
 // =============================================================================

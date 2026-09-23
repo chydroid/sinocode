@@ -1012,7 +1012,8 @@ impl ToolRegistry {
             Tool::new(
                 "run_subagents_parallel",
                  "并行派发多个子代理同时执行独立任务，汇总结果。适合宽泛任务（大规模代码库探索、多模块同步重构），可显著缩短迭代时间。\n\
-                  ⚠️ 并发上限 4 个（MAX_CONCURRENT_AGENTS=4），多任务请分批：第一批跑完再派下一批。\n\
+                  ⚠️ 平时默认派 3 个；单批并发上限 4 个（MAX_CONCURRENT_AGENTS=4），更多任务请分批：第一批跑完再派下一批。\n\
+                  每个子代理的 token 预算为设置中模型上下文窗口的 80%，最大迭代 100 轮。\n\
                   ⚠️ 前提：当前会话需已注入 SubagentManager（GUI/CLI 启动时自动完成）。未注入则降级为失败提示。",
                 ToolCategory::System,
                 RiskLevel::Medium,
@@ -1024,13 +1025,13 @@ impl ToolRegistry {
                 "properties": {
                     "tasks": {
                          "type": "array",
-                         "description": "子任务数组（最多 4 个，分批执行：第一批 ≤ 4 个跑完再派下一批）",
+                         "description": "子任务数组（平时默认 3 个；最多 4 个，超过分批：第一批 ≤ 4 个跑完再派下一批）",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "prompt": {"type": "string", "description": "子代理要完成的具体任务指令"},
                                 "description": {"type": "string", "description": "任务简短描述（用于结果汇总时识别）"},
-                                "agent_type": {"type": "string", "enum": ["explore", "general", "plan", "critic"], "description": "子代理类型（explore=只读搜索/分析，general=可读写执行，plan=规划，critic=审查）", "default": "general"}
+                                "agent_type": {"type": "string", "enum": ["explore", "general", "plan"], "description": "子代理类型（explore=只读搜索/分析，general=可读写执行，plan=规划）；未填按 general 执行", "default": "general"}
                             },
                             "required": ["prompt"]
                         }
@@ -1038,9 +1039,10 @@ impl ToolRegistry {
                 },
                 "required": ["tasks"]
             }))
-            .with_system_prompt_snippet("并行派发多个子代理同时执行独立任务（⚠️ 并发上限 4，分批派）")
+            .with_system_prompt_snippet("并行派发多个子代理同时执行独立任务（默认 3 个、上限 4，超出分批派）")
             .with_usage_guidelines([
-                "并发上限 4 个：tasks 数组最多 4 项，超过请分批派——第一批跑完再派下一批",
+                "平时默认派 3 个；tasks 数组最多 4 项，超过请分批派——第一批跑完再派下一批",
+                "每个子代理 token 预算 = 设置中上下文窗口的 80%，最大迭代 100 轮",
                 "每个子代理的任务必须独立，不要有状态依赖"
             ]),
         )?;

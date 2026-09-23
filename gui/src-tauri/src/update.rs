@@ -39,6 +39,10 @@ const PENDING_MARKER: &str = "update_pending.json";
 /// 前端只在读到它时才提示"已成功更新"，避免自然失败时误报成功。
 const SUCCESS_MARKER: &str = "update_success.json";
 
+/// 安装失败标记文件名（v1.0.381）。引导脚本在确认"安装包退出码非 0 或文件未替换"时写入，
+/// 前端据此明确提示"更新失败"，而不是静默回到旧版让用户误以为已更新。
+const FAILED_MARKER: &str = "update_failed.json";
+
 // =============================================================================
 // 数据结构
 // =============================================================================
@@ -141,6 +145,11 @@ pub fn get_pending_path(exe_dir: &Path) -> PathBuf {
 /// 安装成功标记路径（与 pending 同目录）
 pub fn get_success_marker_path(exe_dir: &Path) -> PathBuf {
     exe_dir.join(SUCCESS_MARKER)
+}
+
+/// 安装失败标记路径
+pub fn get_failed_marker_path(exe_dir: &Path) -> PathBuf {
+    exe_dir.join(FAILED_MARKER)
 }
 
 // =============================================================================
@@ -440,6 +449,28 @@ pub fn clear_success_marker(exe_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 读取安装失败标记（引导脚本确认安装失败时写入的 JSON 原文）
+pub fn read_failed_marker(exe_dir: &Path) -> Option<String> {
+    let marker = get_failed_marker_path(exe_dir);
+    if !marker.exists() {
+        return None;
+    }
+    std::fs::read_to_string(&marker)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 清除安装失败标记
+pub fn clear_failed_marker(exe_dir: &Path) -> Result<(), String> {
+    let marker = get_failed_marker_path(exe_dir);
+    if marker.exists() {
+        std::fs::remove_file(&marker)
+            .map_err(|e| format!("Remove failed marker failed: {}", e))?;
+    }
+    Ok(())
+}
+
 // =============================================================================
 // 生成安装引导脚本（按平台：cmd / sh）
 // =============================================================================
@@ -447,7 +478,8 @@ pub fn clear_success_marker(exe_dir: &Path) -> Result<(), String> {
 /// 生成一个自包含的、当前平台对应的安装引导脚本：
 ///
 /// - Windows：.cmd 批处理（原生 cmd，无 pwsh 依赖）。等待主进程退出 → taskkill 兜底
-///   → `start ""` 以独立进程拉起 NSIS GUI 安装向导（非静默，不弹 CLI 窗口）。
+///   → 以 **NSIS 静默模式**（`/S /D=目录`，无向导窗口）原地覆盖安装 → 校验新文件确实
+///   落盘后启动新版；失败则写失败标记并重启旧版。
 /// - macOS：.sh。卸载 dmg 并以 Finder 打开挂载卷（标准 Mac 安装体验，用户拖入 Applications）。
 /// - Linux：.sh。AppImage → 结束旧进程后直接运行新包；deb/rpm → `xdg-open` 交给系统软件中心。
 ///
@@ -486,120 +518,108 @@ pub fn generate_install_script(
     Ok(())
 }
 
-/// Windows：原生 .cmd 批处理。全程无 CLI 窗口。
+/// Windows：原生 .cmd 批处理。全程无窗口（NSIS 静默安装）。
 ///
-/// R35-FIX（v1.0.376 → 1.0.377）三件套：
-///   1) NSIS 用 /D= 锁定安装目录到当前进程目录——让便携版和 NSIS 版更新都能
-///      正确覆盖，用户不会被"选安装目录"打断，新版也不会跑到别处
-///   2) 装完后**带重试**探测并启动新版（最多 10 次 × 1s）——NSIS 刚退出时
-///      可能还在做最后清理，exe 会短暂不存在/被占
-///   3) 全程写 install_update.log（temp_dir）——再失败看日志就知道卡在哪步
+/// v1.0.381 修复（此前"只重启、没装上"的根因）：
+///   旧脚本执行 `start "" /wait "setup.exe" /D="D:\path"`，有两个致命问题：
+///   1) **NSIS 的 /D 规则：必须是最后一个参数、绝不能带引号**（/D 取命令行末尾原文，
+///      连空格也合法）。带引号时 NSIS 解析出非法 INSTDIR，静默安装直接 exit 1。
+///   2) `start` 命令自己也有 `/D` 开关（指定启动目录），会吞掉本应传给 NSIS 的参数。
+///   实测：`/S /D="path"` → exit 1 什么都不装；`/S /D=path`（含空格也可）→ exit 0 成功。
+///
+/// 新流程：
+///   1) 等旧进程自然退出 → taskkill 按 PID + 按映像名兜底
+///   2) 记录安装前 exe 签名（大小+时间戳）
+///   3) 直接调用 `setup /S /D=<dir>`（不加 start、不加引号；批处理直接调用会等待退出）
+///   4) 只有 exit code=0 **且** exe 签名确实变了才算成功：启动新版 + 写 success 标记；
+///      否则写 failed 标记并重启旧版，绝不再"没装成也报成功"
+///   5) 全程追加写 install_update.log（与脚本同目录）
 fn windows_install_cmd(pending: &UpdatePending, current_pid: u32) -> String {
     let install_dir = &pending.install_dir;
     let exe_path = &pending.exe_path;
     let current_name = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "CnCoder.exe".to_string());
+        .unwrap_or_else(|| "cncoder-gui.exe".to_string());
     let launch_exe = std::path::Path::new(install_dir)
         .join(&current_name)
         .to_string_lossy()
         .to_string();
-    let log_dir = std::env::temp_dir().to_string_lossy().to_string();
-    let log_path = format!("{}\\cncoder_install_bootstrap.log", log_dir);
+    let log_path = std::env::temp_dir()
+        .join(UPDATE_DIR_NAME)
+        .join("install_update.log")
+        .to_string_lossy()
+        .to_string();
     format!(
         r#"@echo off
 setlocal enabledelayedexpansion
 rem CnCoder Auto-Update Bootstrap. Auto-generated. DO NOT EDIT.
-rem 更新流程：等待旧进程 → 等文件释放 → NSIS 向导(/D=锁目录) → 装完等文件就绪 → 自动重启 → 写标记
 
-set LOG={log_path}
-echo [%time%] === CnCoder update bootstrap START === >> "%LOG%"
-echo [%time%] install_dir={install_dir} >> "%LOG%"
-echo [%time%] setup={exe_path} >> "%LOG%"
-echo [%time%] launch={launch_exe} >> "%LOG%"
-echo [%time%] version={version} >> "%LOG%"
-echo [%time%] old_pid={pid} >> "%LOG%"
+set "LOG={log_path}"
+set "INSTALL_DIR={install_dir}"
+set "SETUP={exe_path}"
+set "LAUNCH={launch_exe}"
+set "VERSION={version}"
+set "OLDPID={pid}"
 
-rem === 阶段 1：确保旧进程死透 ===
-rem 先等几秒让它自然退出（可能在做清理），再兜底 kill，再等文件句柄释放
+echo [%date% %time%] === bootstrap START version=%VERSION% === >> "%LOG%"
+echo setup=%SETUP% >> "%LOG%"
+echo install_dir=%INSTALL_DIR% >> "%LOG%"
+
+rem Clear stale markers from previous runs
+del /q "%INSTALL_DIR%\update_success.json" >nul 2>&1
+del /q "%INSTALL_DIR%\update_failed.json" >nul 2>&1
+
+rem === Stage 1: stop every old instance (graceful wait, then kill by PID and image name) ===
 ping -n 4 127.0.0.1 >nul 2>&1
-echo [%time%] [1] ping 4 OK >> "%LOG%"
-taskkill /PID {pid} /F >nul 2>&1
-echo [%time%] [1] taskkill /PID {pid} /F done >> "%LOG%"
-
-rem 等旧 exe 文件句柄被 OS 释放（最多等 15 秒）
-set WAIT_UNLOCK=0
-for /L %%i in (1,1,30) do (
-  if !WAIT_UNLOCK!==0 (
-    rem 尝试独占打开旧 exe——成功=句柄已释放；失败=还被占
-    2>nul (>>"{launch_exe}") (
-      rem 能写入=文件不被锁了（append 成功=独占获得）
-      set WAIT_UNLOCK=1
-      echo [%time%] [1] old exe handle released after %%i tries >> "%LOG%"
-    ) else (
-      rem 还被锁，再等
-    )
-    ping -n 1 127.0.0.1 >nul 2>&1
-  )
-)
-if !WAIT_UNLOCK!==0 echo [%time%] [1] WARNING: old exe still locked after 30s, continuing anyway >> "%LOG%"
-
-rem === 阶段 2：启动 NSIS 安装向导 ===
-rem /D= 锁定安装目录——NSIS 最高优先级，覆盖注册表记忆值和默认路径
-rem 关键：/D= 路径必须用引号包围，否则带空格的路径会被 cmd 截断！
-rem    start "" /wait "setup.exe" /D="D:\Program Files\CnCoder"  ✅ 正确
-rem    start "" /wait "setup.exe" /D=D:\Program Files\CnCoder    ❌ 被截断
-rem 引号会被 Windows CommandLineToArgvW 自动剥离，NSIS 拿到干净路径
-rem /wait 让 cmd 阻塞到 setup 退出
-start "" /wait "{exe_path}" /D="{install_dir}"
-set NSIS_EXIT=%ERRORLEVEL%
-echo [%time%] [2] NSIS exit_code=%NSIS_EXIT% >> "%LOG%"
-if !NSIS_EXIT! neq 0 (
-  echo [%time%] [2] NSIS returned non-zero — installation may have failed >> "%LOG%"
-)
-
-rem === 阶段 3：等 NSIS 完全 release 文件（它关闭向导后还在做最后清理）===
+taskkill /PID %OLDPID% /F >nul 2>&1
+taskkill /IM {current_name} /F >nul 2>&1
 ping -n 3 127.0.0.1 >nul 2>&1
+echo [%date% %time%] [1] old processes killed >> "%LOG%"
 
-rem === 阶段 4：带重试探测并启动新版（最多 10 次 × 2s = 20 秒）===
-set LAUNCHED=0
-for /L %%i in (1,1,10) do (
-  if !LAUNCHED!==0 (
-    if exist "{launch_exe}" (
-      echo [%time%] [4] [%%i] found launch exe, starting >> "%LOG%"
-      start "" "{launch_exe}"
-      if !ERRORLEVEL!==0 (
-        set LAUNCHED=1
-        echo [%time%] [4] [%%i] launch SUCCESS >> "%LOG%"
-      ) else (
-        echo [%time%] [4] [%%i] launch failed code=!ERRORLEVEL! >> "%LOG%"
-      )
-    ) else (
-      echo [%time%] [4] [%%i] launch exe NOT YET PRESENT >> "%LOG%"
-    )
-    ping -n 2 127.0.0.1 >nul 2>&1
-  )
-)
-if !LAUNCHED!==0 echo [%time%] [4] FAILED TO LAUNCH NEW VERSION after 10 retries >> "%LOG%"
+rem Snapshot the old exe signature (size_timestamp) BEFORE install
+set "BEFORE=missing"
+if exist "%LAUNCH%" for %%F in ("%LAUNCH%") do set "BEFORE=%%~zF_%%~tF"
+echo [%date% %time%] [2] before=%BEFORE% >> "%LOG%"
 
-rem === 阶段 5：写成功标记 + 清 pending ===
-if exist "{launch_exe}" (
-  echo {version}> "{install_dir}\update_success.json"
-  echo [%time%] [5] wrote update_success.json >> "%LOG%"
+rem === Stage 2: SILENT install ===
+rem NSIS rules: /S silent; /D must be the LAST argument and MUST NOT be quoted
+rem (it consumes the raw tail of the command line, spaces are allowed).
+rem Direct invocation (no `start`) so cmd blocks until the installer exits.
+"%SETUP%" /S /D=%INSTALL_DIR%
+set NSIS_EXIT=%ERRORLEVEL%
+ping -n 3 127.0.0.1 >nul 2>&1
+echo [%date% %time%] [3] nsis_exit=%NSIS_EXIT% >> "%LOG%"
+
+rem Snapshot AFTER install
+set "AFTER=missing"
+if exist "%LAUNCH%" for %%F in ("%LAUNCH%") do set "AFTER=%%~zF_%%~tF"
+echo [%date% %time%] [4] after=%AFTER% >> "%LOG%"
+
+rem === Stage 3: success requires exit 0 AND a genuinely replaced exe ===
+set "OK=0"
+if %NSIS_EXIT%==0 if not "!AFTER!"=="missing" if not "!AFTER!"=="!BEFORE!" set "OK=1"
+
+if "!OK!"=="1" (
+  start "" "%LAUNCH%"
+  echo %VERSION%> "%INSTALL_DIR%\update_success.json"
+  del /q "%INSTALL_DIR%\update_pending.json" >nul 2>&1
+  echo [%date% %time%] [5] SUCCESS - new version started >> "%LOG%"
 ) else (
-  echo [%time%] [5] SKIP success marker — exe still not found >> "%LOG%"
+  (echo {{"version":"%VERSION%","exit_code":%NSIS_EXIT%}})> "%INSTALL_DIR%\update_failed.json"
+  echo [%date% %time%] [5] FAILED exit=%NSIS_EXIT% before=!BEFORE! after=!AFTER! >> "%LOG%"
+  rem relaunch the OLD app so the user is never left with nothing
+  if exist "%LAUNCH%" start "" "%LAUNCH%"
 )
-del /q "{install_dir}\update_pending.json" >nul 2>&1
-echo [%time%] [5] update_pending.json removed >> "%LOG%"
 
-echo [%time%] === bootstrap END === >> "%LOG%"
+echo [%date% %time%] === bootstrap END === >> "%LOG%"
 exit /b 0
 "#,
         pid = current_pid,
         install_dir = install_dir,
         exe_path = exe_path,
         launch_exe = launch_exe,
+        current_name = current_name,
         version = pending.version,
         log_path = log_path,
     )
@@ -769,7 +789,15 @@ fn spawn_install_script(script_path: &Path) -> Result<(), String> {
 
     let write_log = |msg: &str| {
         let entry = format!("[{}] {}\n", now(), msg);
-        std::fs::write(&log_path, entry).ok();
+        // 追加而非覆盖：多次尝试的记录都保留，便于诊断"最后一次成功但其实是前几次失败"
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let _ = f.write_all(entry.as_bytes());
+        }
     };
 
     write_log(&format!(
@@ -979,5 +1007,79 @@ pub fn update_clear_success() -> Result<(), String> {
     let dir = get_current_install_dir()
         .ok_or_else(|| "Cannot determine install directory".to_string())?;
     clear_success_marker(&dir)
+}
+
+/// 读取安装失败标记（引导脚本确认安装失败时写入，JSON 原文）
+#[tauri::command]
+pub fn update_failed_status() -> Result<Option<String>, String> {
+    let dir = get_current_install_dir()
+        .ok_or_else(|| "Cannot determine install directory".to_string())?;
+    Ok(read_failed_marker(&dir))
+}
+
+/// 清除安装失败标记（失败提示展示后调用）
+#[tauri::command]
+pub fn update_clear_failed() -> Result<(), String> {
+    let dir = get_current_install_dir()
+        .ok_or_else(|| "Cannot determine install directory".to_string())?;
+    clear_failed_marker(&dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_pending() -> UpdatePending {
+        UpdatePending {
+            version: "v1.0.381".to_string(),
+            exe_path: r"C:\Users\tester\AppData\Local\Temp\cncoder_update\CnCoder_1.0.381_x64-setup.exe".to_string(),
+            exe_size: 15_600_000,
+            install_dir: r"D:\Program Files\CnCoder".to_string(),
+            need_gui: true,
+            need_cli: false,
+            cli_zip_path: String::new(),
+            cli_zip_size: 0,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn test_windows_cmd_uses_silent_nsis_with_unquoted_d() {
+        let script = windows_install_cmd(&sample_pending(), 1234);
+
+        // 必须静默安装
+        assert!(script.contains("/S"), "installer must run silently with /S");
+
+        // 安装行必须是直接调用 + 静默 + 裸 /D 变量（cmd 运行时展开为路径）
+        assert!(
+            script.contains(r#""%SETUP%" /S /D=%INSTALL_DIR%"#),
+            "install line must be direct call with /S and unquoted /D, got:\n{script}"
+        );
+        assert!(
+            !script.contains("/D=\""),
+            "/D must never be quoted (NSIS exits 1), got:\n{script}"
+        );
+
+        // 不能再用 start 调安装器（start 自带 /D 开关会吞参）
+        assert!(
+            !script.contains("start \"\" /wait"),
+            "must not invoke installer via `start /wait`, got:\n{script}"
+        );
+
+        // 成功标记只在校验通过后写
+        assert!(script.contains("update_success.json"));
+        assert!(script.contains("update_failed.json"));
+        // 必须对比安装前后的 exe 签名，防止"没装成也报成功"
+        assert!(script.contains("BEFORE"));
+        assert!(script.contains("AFTER"));
+    }
+
+    #[test]
+    fn test_is_newer() {
+        assert!(is_newer("1.0.378", "v1.0.380"));
+        assert!(is_newer("1.0.379", "1.0.381"));
+        assert!(!is_newer("1.0.380", "1.0.380"));
+        assert!(!is_newer("1.0.381", "1.0.380"));
+    }
 }
 

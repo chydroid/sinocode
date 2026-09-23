@@ -2031,7 +2031,10 @@ async fn send_message(
 
     // 读取当前消息历史和 Agent 配置
     let config = state.config.read().await;
-    let agent_config = config.agent.clone();
+    let mut agent_config = config.agent.clone();
+    // v1.0.381：把设置中的「上下文窗口」(general.context_window) 传给 Agent，
+    // 派发子代理时每个子代理的 token 预算 = 该值的 80%。
+    agent_config.context_window_override = Some(config.general.context_window);
     // 整个 agent.run() 的外层兜底总超时（绝对墙钟，仅防灾难性挂死）。
     // agent_timeout_secs（默认 1800s）语义已改为内部「产出感知」滚动超时：
     // 持续推进的长任务会自动重置，不再被固定墙钟误停。因此外层兜底需放得更宽，
@@ -11785,6 +11788,10 @@ Start-Sleep -Milliseconds 300
             update_install,
             update_pending_status,
             update_clear_pending,
+            update_success_status,
+            update_clear_success,
+            update_failed_status,
+            update_clear_failed,
             feishu_test_connection,
             feishu_last_sender_open_id,
             feishu_send_test_message,

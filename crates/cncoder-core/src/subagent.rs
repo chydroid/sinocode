@@ -36,52 +36,48 @@ use tracing::{debug, error, info, warn};
 /// 最大并发子代理数（v1.0.366：从 2 提至 4，动态 token 预算后每个子代理能独立拉满 context_window）
 pub const MAX_CONCURRENT_AGENTS: usize = 4;
 
-/// 父代理派发 run_subagents_parallel 时建议的**单批 explore 上限**。
-/// 与 MAX_CONCURRENT_AGENTS 保持一致，避免硬派更多导致槽位拒绝。
-pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 4;
+/// 父代理派发 run_subagents_parallel 时**默认/建议的单批子代理数**。
+/// 硬上限 MAX_CONCURRENT_AGENTS=4（任务确有必要时最多派 4 个），
+/// 但平时默认派 3 个：在并行收益与上下文/成本开销之间取得平衡。
+pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 3;
 
 /// 最大嵌套深度（子代理派生子代理的层数）
 pub const MAX_NESTING_DEPTH: u32 = 3;
 
 // ── 各类子代理资源预算 ──
-// v1.0.366：max_tokens 改为**动态计算**，由调用方传入模型 context_window 后通过
-// compute_subagent_token_budget() 得出。以下常量仅作为兜底值（context_window 拿不到时用）。
-// 迭代上限 100 轮不变。
+// v1.0.381：max_tokens 统一为**模型上下文窗口（设置项 general.context_window）的 80%**，
+// 由调用方通过 compute_subagent_token_budget() 动态计算。
+// 剩余 20% 作为余量，容纳最后一轮推理、工具返回与最终总结，避免触顶截断。
+// 以下常量仅作为兜底值（context_window 拿不到时用），取默认窗口 200K 的 80%。
+// 迭代上限统一 100 轮。
 pub const EXPLORE_MAX_ITERATIONS: usize = 100;
-pub const EXPLORE_MAX_TOKENS_FALLBACK: usize = 220_000;
+pub const EXPLORE_MAX_TOKENS_FALLBACK: usize = 160_000;
 pub const PLAN_MAX_ITERATIONS: usize = 100;
-pub const PLAN_MAX_TOKENS_FALLBACK: usize = 220_000;
+pub const PLAN_MAX_TOKENS_FALLBACK: usize = 160_000;
 pub const GENERAL_MAX_ITERATIONS: usize = 100;
-pub const GENERAL_MAX_TOKENS_FALLBACK: usize = 220_000;
+pub const GENERAL_MAX_TOKENS_FALLBACK: usize = 160_000;
 
 // 保持旧常量名作为 deprecated alias，让旧代码不会立刻编译挂（agent.rs 里还有多处硬引用）
 pub const EXPLORE_MAX_TOKENS: usize = EXPLORE_MAX_TOKENS_FALLBACK;
 pub const PLAN_MAX_TOKENS: usize = PLAN_MAX_TOKENS_FALLBACK;
 pub const GENERAL_MAX_TOKENS: usize = GENERAL_MAX_TOKENS_FALLBACK;
 
-/// 子代理固定开销 token 数（系统提示词 + fork_notice + 任务起始 user 消息）
-/// 子代理 messages 起步 3 条，system prompt 约 1500-3000 token，取保守值
-const SUBAGENT_FIXED_OVERHEAD_TOKENS: usize = 8_000;
+/// 子代理 token 预算占模型上下文窗口的比例（80%）。
+/// 用整数 4/5 计算，避免浮点与取整歧义。
+const SUBAGENT_BUDGET_NUMERATOR: usize = 4;
+const SUBAGENT_BUDGET_DENOMINATOR: usize = 5;
 
-/// 安全余量：留给最后一轮推理 + 工具调用返回 + 最终总结
-const SUBAGENT_SAFETY_MARGIN_TOKENS: usize = 8_000;
-
-/// 子代理 token 预算上限（即使模型有 1M context_window，也不给子代理超过 400K，
-/// 防止并发 4 个时总请求量爆炸）
-const SUBAGENT_MAX_BUDGET_CAP: usize = 400_000;
-
-/// 子代理最小 token 预算（模型极小时也要给够用的探索空间）
-const SUBAGENT_MIN_BUDGET: usize = 50_000;
-
-/// 根据模型 context_window 动态计算子代理 token 预算。
+/// 根据模型上下文窗口动态计算单个子代理的 token 预算。
 ///
-/// 公式：budget = clamp(context_window - fixed_overhead - safety_margin, MIN, MAX_CAP)
+/// 公式：budget = context_window × 4 / 5（即上下文窗口的 **80%**）
 ///
-/// 这样每个子代理都能拉满模型的实际上下文（减去固定开销），而非写死 220K。
-/// 例如：GPT-5 (256K) → 240K；Claude-Sonnet (200K) → 184K；gpt-5.4 (1M) → 400K cap。
+/// 例如：200K → 160K；256K → 204.8K；500K → 400K；1M → 800K。
+/// 每个子代理拥有独立上下文，不再多个子代理挤用父代理预算；
+/// 余下 20% 留给收尾推理与工具返回，降低触顶失败概率。
 pub fn compute_subagent_token_budget(context_window: usize) -> usize {
-    let raw = context_window.saturating_sub(SUBAGENT_FIXED_OVERHEAD_TOKENS + SUBAGENT_SAFETY_MARGIN_TOKENS);
-    raw.clamp(SUBAGENT_MIN_BUDGET, SUBAGENT_MAX_BUDGET_CAP)
+    context_window
+        .saturating_mul(SUBAGENT_BUDGET_NUMERATOR)
+        / SUBAGENT_BUDGET_DENOMINATOR
 }
 
 /// 子代理触顶时保全"阶段性结论"的最小正文长度（字符）。
@@ -439,7 +435,7 @@ pub struct AgentTreeNode {
 /// 支持单个执行和并行执行，每个子代理拥有独立的对话历史。
 ///
 /// 资源限制：
-/// - 最大并行数：MAX_CONCURRENT_AGENTS (2)
+/// - 最大并行数：MAX_CONCURRENT_AGENTS (4，平时默认派 3 个)
 /// - 最大嵌套深度：MAX_NESTING_DEPTH (3层)
 pub struct SubagentManager {
     /// 模型提供商（无路由器时的兜底）
@@ -1139,8 +1135,8 @@ impl SubagentManager {
                 description: "优先级代码审查代理，按 P0-P3 分级输出审查发现".to_string(),
                 permission: SubagentPermission::ReadOnly,
                 system_prompt_prefix: Some(crate::code_review::CODE_REVIEW_SYSTEM_PROMPT.to_string()),
-                max_iterations: 15,
-                max_tokens: 80_000,
+                max_iterations: 100,
+                max_tokens: GENERAL_MAX_TOKENS_FALLBACK,
                 allowed_tools: Some(readonly_subagent_toolset()),
                 model_selection: ModelSelectionStrategy::default(),
                 execution_mode: SubagentExecutionMode::default(),
@@ -3594,6 +3590,25 @@ mod tests {
     #[test]
     fn test_max_concurrent_constant() {
         assert_eq!(MAX_CONCURRENT_AGENTS, 4); // v1.0.367: 并发上限从 2 提升到 4
+    }
+
+    #[test]
+    fn test_suggested_batch_default_is_three() {
+        // v1.0.381：平时默认派 3 个，硬上限仍为 4
+        assert_eq!(SUGGESTED_PARALLEL_EXPLORE_BATCH, 3);
+        assert!(SUGGESTED_PARALLEL_EXPLORE_BATCH < MAX_CONCURRENT_AGENTS);
+    }
+
+    #[test]
+    fn test_token_budget_is_80_percent_of_context_window() {
+        // v1.0.381：每个子代理预算 = 设置中上下文窗口的 80%
+        assert_eq!(compute_subagent_token_budget(200_000), 160_000);
+        assert_eq!(compute_subagent_token_budget(256_000), 204_800);
+        assert_eq!(compute_subagent_token_budget(500_000), 400_000);
+        assert_eq!(compute_subagent_token_budget(1_000_000), 800_000);
+        assert_eq!(compute_subagent_token_budget(128_000), 102_400);
+        // 零窗口兜底为 0（实际配置层有 MIN_CONTEXT_WINDOW=1000 校验）
+        assert_eq!(compute_subagent_token_budget(0), 0);
     }
 
     #[test]

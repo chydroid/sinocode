@@ -6,7 +6,7 @@ import { NotificationToast } from "./components/NotificationToast";
 import { useConfigReload } from "./hooks/useConfigReload";
 import { useRepoMapInvalidation } from "./hooks/useRepoMapInvalidation";
 import { ensureNotificationPermission } from "./services/notification";
-import { runAutoUpdateFlow, readPending, clearPending, readSuccess, clearSuccess } from "./services/update";
+import { runAutoUpdateFlow, readPending, clearPending, readSuccess, clearSuccess, readFailed, clearFailed } from "./services/update";
 
 export default function App() {
   // G6: 监听后端配置热重载事件（外部编辑 config.toml 触发），
@@ -42,6 +42,28 @@ export default function App() {
             }
           });
         }
+      })
+      .catch(() => {});
+
+    // 2.5) 安装失败标记（v1.0.381 起引导脚本在确认"没装成"时写入）
+    readFailed()
+      .then((raw) => {
+        if (!raw) return;
+        let version = "";
+        let exitCode = "";
+        try {
+          const obj = JSON.parse(raw) as { version?: string; exit_code?: number };
+          version = obj.version ?? "";
+          exitCode = obj.exit_code != null ? `（安装程序退出码 ${obj.exit_code}）` : "";
+        } catch {
+          // 标记不是合法 JSON 也不影响提示
+        }
+        toast(
+          "error",
+          `更新${version ? " " + version : ""}未安装成功${exitCode}，当前仍是旧版本，可重试或手动下载安装包`,
+          5000,
+        );
+        clearFailed().catch(() => {});
       })
       .catch(() => {});
 

@@ -1628,6 +1628,14 @@ pub struct AgentLoopConfig {
     /// 但索引仍会在后台线程继续构建，供后续自动 RAG 和 `codegraph_*` 工具使用。
     #[serde(default = "default_auto_codegraph_index_timeout_secs")]
     pub auto_codegraph_index_timeout_secs: u64,
+
+    /// 用户在设置中配置的模型上下文窗口（token 数，general.context_window）。
+    ///
+    /// 派发子代理时以此值的 **80%** 作为每个子代理的 token 预算
+    /// （见 `subagent::compute_subagent_token_budget`）；
+    /// None 时回退到模型元数据（router/provider 的 context_window）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_override: Option<usize>,
 }
 
 /// `auto_codegraph_index` 的默认值
@@ -1761,7 +1769,7 @@ const PARALLEL_HINT_MAX: u8 = 8;
 /// 模型成功派发并行子代理后立即停止注入。
 const PARALLEL_SUBAGENT_HINT: &str = "【并行派发提醒】本任务属于『单一但可切分』的宽泛任务：\
     动手前先按目录/模块/关注点切成若干互不重叠的区域，\
-    一次调用 run_subagents_parallel 并行派发（单批最多 4 个、超出分批；只读排查用 explore，边查边改用 general），\
+    一次调用 run_subagents_parallel 并行派发（平时默认派 3 个，单批最多 4 个、超出分批；只读排查用 explore，边查边改用 general），\
     再由你汇总去重、补查遗漏、统一验证。\
     禁止自己逐个文件顺序读取来做全项目检查——那正是本工具要替代的做法。";
 
@@ -1992,6 +2000,7 @@ impl Default for AgentLoopConfig {
             auto_review: false,
             auto_codegraph_index: default_auto_codegraph_index(),
             auto_codegraph_index_timeout_secs: default_auto_codegraph_index_timeout_secs(),
+            context_window_override: None,
         }
     }
 }
@@ -17435,6 +17444,22 @@ let compacted_summary_text = match self
             .unwrap_or_default()
     }
 
+    /// 解析子代理使用的模型上下文窗口（token）。
+    ///
+    /// 优先级：设置项「上下文窗口」general.context_window（context_window_override）
+    /// → 路由器内模型元数据 → provider 元数据。
+    /// 子代理 token 预算取该值的 80%（见 `subagent::compute_subagent_token_budget`）。
+    fn resolve_subagent_context_window(&self, resolved_model: &str) -> usize {
+        self.config
+            .context_window_override
+            .or_else(|| {
+                self.router
+                    .as_ref()
+                    .map(|r| r.get_context_window(resolved_model))
+            })
+            .unwrap_or_else(|| self.provider.context_window())
+    }
+
     /// 执行 task 工具：启动子代理执行任务
     ///
     /// 拦截 task 工具调用，将任务委托给 SubagentManager 执行。
@@ -17492,6 +17517,16 @@ let compacted_summary_text = match self
         } else {
             parent_model // 无 router 时保持原状
         };
+        // v1.0.381：子代理预算 = 设置中上下文窗口的 80%。
+        // 必须在 auto_model_selection 之前计算：其 complex_model 会 move 掉 resolved_model。
+        let context_window = self.resolve_subagent_context_window(&resolved_model);
+        let subagent_token_budget =
+            crate::subagent::compute_subagent_token_budget(context_window);
+        info!(
+            "子代理(task): resolved_model={}, context_window={}, subagent_token_budget={}",
+            resolved_model, context_window, subagent_token_budget
+        );
+
         let auto_model_selection = ModelSelectionStrategy::Auto {
             simple_model: Some(resolved_model.clone()),
             medium_model: Some(resolved_model.clone()),
@@ -17506,7 +17541,7 @@ let compacted_summary_text = match self
                 permission: crate::subagent::SubagentPermission::ReadOnly,
                 system_prompt_prefix: None,
                 max_iterations: crate::subagent::EXPLORE_MAX_ITERATIONS,
-                max_tokens: crate::subagent::EXPLORE_MAX_TOKENS,
+                max_tokens: subagent_token_budget,
                 allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                 model_selection: auto_model_selection.clone(),
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
@@ -17525,7 +17560,7 @@ let compacted_summary_text = match self
                 permission: crate::subagent::SubagentPermission::ReadOnly,
                 system_prompt_prefix: None,
                 max_iterations: crate::subagent::PLAN_MAX_ITERATIONS,
-                max_tokens: crate::subagent::PLAN_MAX_TOKENS,
+                max_tokens: subagent_token_budget,
                 allowed_tools: Some(crate::subagent::readonly_subagent_toolset()),
                 model_selection: auto_model_selection.clone(),
                 execution_mode: crate::subagent::SubagentExecutionMode::default(),
@@ -17544,7 +17579,7 @@ let compacted_summary_text = match self
                 permission: crate::subagent::SubagentPermission::FullAccess,
                 system_prompt_prefix: None,
                 max_iterations: crate::subagent::GENERAL_MAX_ITERATIONS,
-                max_tokens: crate::subagent::GENERAL_MAX_TOKENS,
+                max_tokens: subagent_token_budget,
                 // Bug M4 修复：显式排除 "task" 工具，防止子代理再调用 task 形成无限递归。
                 // 之前为 None（允许所有工具），若子代理调用 task 会再次进入 execute_task_tool，
                 // 形成 A→task→B→task→C 的递归调用链，最终栈溢出。
@@ -17673,15 +17708,11 @@ let compacted_summary_text = match self
             parent_model // 无 router 时保持原状
         };
 
-        // v1.0.366：动态计算子代理 token 预算（必须在 auto_model_selection 之前，
-        // 因为 complex_model 会 move 掉 resolved_model）
-        // 每个子代理都应该能用满模型的 context_window（减去固定开销），
-        // 而非 5 个子代理挤着共享父代理的 512K。
-        let context_window = self
-            .router
-            .as_ref()
-            .map(|r| r.get_context_window(&resolved_model))
-            .unwrap_or_else(|| self.provider.context_window());
+        // v1.0.381：每个子代理的 token 预算 = 设置中「上下文窗口」的 80%
+        // （resolve_subagent_context_window 优先取设置项 general.context_window，
+        // 再回退路由器/provider 的模型元数据）。
+        // 每个子代理拥有独立上下文，不再多个子代理挤用父代理预算。
+        let context_window = self.resolve_subagent_context_window(&resolved_model);
         let subagent_token_budget = crate::subagent::compute_subagent_token_budget(context_window);
         info!(
             "子代理: resolved_model={}, context_window={}, subagent_token_budget={}",

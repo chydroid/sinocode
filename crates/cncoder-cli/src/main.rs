@@ -574,6 +574,10 @@ struct ReplSession {
     /// 退出时不自动保存会话（--no-save 标志）
     no_save: bool,
 
+    /// 设置中的模型上下文窗口（token，general.context_window），
+    /// 子代理 token 预算取其 80%
+    context_window: usize,
+
     /// 详细输出模式（--verbose 标志）
     verbose: bool,
 }
@@ -606,6 +610,7 @@ impl ReplSession {
         max_iterations: usize,
         plugin_runtime: Arc<RwLock<PluginRuntime>>,
         verbose: bool,
+        context_window: usize,
     ) -> Self {
         // 从工具注册表导出工具定义
         let mut tools = executor
@@ -638,7 +643,7 @@ impl ReplSession {
         }
 
         // 尝试从路由器的默认提供商创建 AgentLoop
-        let mut agent_loop = match Self::try_create_agent_loop_with_reason(&router, &executor, plan_mode, max_iterations) {
+        let mut agent_loop = match Self::try_create_agent_loop_with_reason(&router, &executor, plan_mode, max_iterations, context_window) {
             Ok(al) => Some(al),
             Err(reason) => {
                 println!("[AgentLoop] 核心引擎创建失败，将使用简化循环");
@@ -727,6 +732,7 @@ impl ReplSession {
             permission_rules,
             auto_approve: false,
             no_save: false,
+            context_window,
             verbose,
         }
     }
@@ -737,6 +743,7 @@ impl ReplSession {
         executor: &Arc<ToolExecutor>,
         plan_mode: bool,
         max_iterations: usize,
+        context_window: usize,
     ) -> Result<AgentLoop, String> {
         // 优先绑定用户覆盖模型对应的提供商（如 /model 切换到的提供商），
         // 避免 AgentLoop 始终绑定固定默认提供商导致切模型后请求仍打到旧提供商
@@ -752,6 +759,8 @@ impl ReplSession {
             max_iterations,
             plan_mode,
             auto_approve_low_risk: true,
+            // v1.0.381：子代理预算 = 设置中上下文窗口的 80%
+            context_window_override: Some(context_window),
             ..AgentLoopConfig::default()
         };
 
@@ -2002,7 +2011,7 @@ impl ReplSession {
     /// 重建成功后，将现有对话历史同步到新的 AgentLoop。
     /// 如果重建失败，AgentLoop 将被设为 None，降级为简化循环。
     fn rebuild_agent_loop(&mut self) {
-        match Self::try_create_agent_loop_with_reason(&self.router, &self.executor, self.plan_mode, self.max_tool_iterations) {
+        match Self::try_create_agent_loop_with_reason(&self.router, &self.executor, self.plan_mode, self.max_tool_iterations, self.context_window) {
             Ok(mut new_agent_loop) => {
                 self.approval_tx = new_agent_loop.approval_sender();
                 self.agent_loop = Some(new_agent_loop);
@@ -3103,6 +3112,7 @@ impl ReplSession {
         let executor = self.executor.clone();
         let max_iterations = self.max_tool_iterations;
         let plan_mode = self.plan_mode;
+        let context_window = self.context_window;
 
         for (i, task) in tasks.iter().enumerate() {
             let task = task.to_string();
@@ -3148,6 +3158,7 @@ impl ReplSession {
                     &executor,
                     max_iterations,
                     plan_mode,
+                    context_window,
                 )
                 .await;
 
@@ -3184,6 +3195,7 @@ impl ReplSession {
         executor: &Arc<ToolExecutor>,
         max_iterations: usize,
         plan_mode: bool,
+        context_window: usize,
     ) -> BatchTaskResult {
         // 验证 worktree 路径存在
         if !worktree_path.exists() {
@@ -3226,6 +3238,8 @@ impl ReplSession {
             max_iterations,
             plan_mode,
             auto_approve_low_risk: true,
+            // v1.0.381：子代理预算 = 设置中上下文窗口的 80%
+            context_window_override: Some(context_window),
             ..AgentLoopConfig::default()
         };
         let mut agent_loop = AgentLoop::new(config, provider, Arc::new(task_executor));
@@ -6210,7 +6224,7 @@ async fn main_inner() -> anyhow::Result<()> {
     if std::io::stdin().is_terminal() && cli.message.is_none() {
         interactive_startup_confirm(&mut project_dir, &config)?;
     }
-    let mut session = ReplSession::new(router, executor, current_model, cli.plan, PathBuf::from(&project_dir), max_iterations, plugin_runtime.clone(), cli.verbose);
+    let mut session = ReplSession::new(router, executor, current_model, cli.plan, PathBuf::from(&project_dir), max_iterations, plugin_runtime.clone(), cli.verbose, config.general.context_window);
 
     // ── 加载 MCP 服务器配置 ──
     session.load_mcp_clients().await;
@@ -6252,7 +6266,7 @@ async fn main_inner() -> anyhow::Result<()> {
                         // 更新进程标题为会话模式（借鉴 jcode set_client_session_title）
                         cncoder_core::process_title::set_client_session_title(&session_id);
                         // 恢复会话后，尝试重建 AgentLoop，保留完整能力
-                        session.agent_loop = match ReplSession::try_create_agent_loop_with_reason(&session.router, &session.executor, session.plan_mode, session.max_tool_iterations) {
+                        session.agent_loop = match ReplSession::try_create_agent_loop_with_reason(&session.router, &session.executor, session.plan_mode, session.max_tool_iterations, session.context_window) {
                             Ok(mut al) => {
                                 al.set_messages(session.messages.clone());
                                 session.approval_tx = al.approval_sender();
