@@ -135,24 +135,12 @@ export async function requestNotificationPermission(): Promise<boolean> {
 }
 
 /**
- * 播放系统声音
- */
-async function playSound(soundType: string): Promise<void> {
-  try {
-    await invoke("play_system_sound", { sound_type: soundType });
-  } catch (err) {
-    console.warn("播放系统声音失败:", err);
-  }
-}
-
-/**
- * 发送系统通知
+ * 发送系统通知 + 播放声音
  *
- * 优先使用系统级通知（右下角弹出）+ 声音提醒
- * 如果系统通知不可用，降级为应用内 Toast 提醒
- *
- * 每次发送前主动向系统请求/确认通知权限，确保 Windows 上应用
- * 在首次使用时被标记为允许发送通知。
+ * v1.0.376：彻底绕过 tauri-plugin-notification（在 Windows 上静默失败），
+ * 改为调用后端自定义命令 show_system_notification——它通过 PowerShell
+ * 内联脚本直接调用 WinRT ToastNotificationManager + System.Media，
+ * 一个命令同时搞定 toast 弹窗和声音播放，已实测可靠工作。
  */
 export async function sendNotification(options: NotificationOptions): Promise<void> {
   const {
@@ -163,29 +151,18 @@ export async function sendNotification(options: NotificationOptions): Promise<vo
     showPopup = true,
   } = options;
 
-  // 0. 先确保通知权限已被系统授予（首次会触发系统权限申请）
-  try {
-    await ensureNotificationPermission();
-  } catch {
-    // 权限请求失败不阻塞通知，继续尝试发送
-  }
+  // 映射声音类型到后端识别值
+  const soundType = type === "task_complete" ? "task_complete" : type === "question" ? "question" : "beep";
 
-  // 1. 播放声音（独立于系统通知）
-  if (sound) {
-    const soundType = type === "task_complete" ? "task_complete" : type === "question" ? "question" : "beep";
-    playSound(soundType).catch(() => {});
-  }
-
-  // 2. 发送系统通知弹窗
-  if (showPopup) {
+  if (showPopup || sound) {
     try {
-      await invoke("plugin:notification|notify", {
+      await invoke("show_system_notification", {
         title,
         body,
+        soundType: sound ? soundType : null,
       });
     } catch (err) {
-      // 系统通知不可用，降级为应用内弹窗
-      console.warn("系统通知发送失败，降级为应用内提醒:", err);
+      console.warn("show_system_notification 失败，降级为应用内提醒:", err);
       window.dispatchEvent(
         new CustomEvent("cncoder:notification", {
           detail: { title, body, type, sound },

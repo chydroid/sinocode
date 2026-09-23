@@ -11142,51 +11142,125 @@ pub fn run() {
     }
 
     // =============================================================================
-    // 系统通知与声音提醒
+    // 系统通知与声音提醒（v1.0.376：统一后端命令，绕过 tauri-plugin-notification 的静默失败）
     // =============================================================================
 
-    /// 播放系统提示音（借用系统自带声音）
+    /// 发送系统通知 + 播放声音（一个命令搞定两件事）
+    ///
+    /// Windows：通过 PowerShell 内联脚本调用 WinRT ToastNotificationManager 发 toast
+    ///         + System.Media.SystemSounds 播系统提示音
+    ///         AUMID 统一为 com.cncoder.app（与 setup 里 SetCurrentProcessExplicitAppUserModelID 一致）
+    /// macOS：  osascript + afplay
+    /// Linux：  notify-send + paplay
+    ///
+    /// 为什么绕过 tauri-plugin-notification：
+    ///   实测发现 plugin:notification|notify 在 Windows 上调用时静默失败（不弹 toast，
+    ///   也不报错）。根因可能是 plugin 内部对 WinRT toast 的模板选择或图标加载有兼容性问题。
+    ///   直接调用 WinRT ToastNotificationManager.CreateToastNotifier(AUMID).Show(toast)
+    ///   在 PowerShell 里已验证可靠工作，且可与声音播放合并为一条命令。
     #[tauri::command]
-    async fn play_system_sound(
-        _app: tauri::AppHandle,
-        sound_type: String,
+    async fn show_system_notification(
+        title: String,
+        body: String,
+        sound_type: Option<String>,
     ) -> Result<(), String> {
-        // 使用 std::process::Command 直接调用系统 API 播放提示音
-        // 避免依赖 shell 插件的 API 版本差异
+        let sound = sound_type.unwrap_or_else(|| "beep".to_string());
 
         #[cfg(target_os = "windows")]
         {
-            let ps_command = match sound_type.as_str() {
+            // 构建 PowerShell 内联命令：WinRT toast + System.Media 声音
+            // 注意：title/body 里的单引号要转义，避免 PowerShell 字符串断裂
+            let title_escaped = title.replace('\'', "''");
+            let body_escaped = body.replace('\'', "''");
+            let sound_ps = match sound.as_str() {
                 "task_complete" => "[System.Media.SystemSounds]::Asterisk.Play()",
                 "question" => "[System.Media.SystemSounds]::Question.Play()",
                 _ => "[System.Media.SystemSounds]::Beep.Play()",
             };
+            let ps = format!(
+                r#"
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom,ContentType=WindowsRuntime] | Out-Null
+$t = '<toast><visual><binding template="ToastText02"><text id="1">{title}</text><text id="2">{body}</text></binding></visual></toast>'
+$x = [Windows.Data.Xml.Dom.XmlDocument]::new()
+$x.LoadXml($t)
+$toast = [Windows.UI.Notifications.ToastNotification]::new($x)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('com.cncoder.app').Show($toast)
+Start-Sleep -Milliseconds 300
+{sound}
+"#,
+                title = title_escaped,
+                body = body_escaped,
+                sound = sound_ps,
+            );
 
-            let result = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", ps_command])
-                .spawn();
-
-            match result {
-                Ok(_) => tracing::debug!("已播放系统提示音: {}", sound_type),
-                Err(e) => tracing::warn!("播放系统提示音失败: {}", e),
+            // spawn 子进程异步执行，不阻塞前端
+            match std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .spawn()
+            {
+                Ok(_) => tracing::info!(
+                    "show_system_notification: toast + sound({}) sent OK",
+                    sound
+                ),
+                Err(e) => {
+                    tracing::warn!("show_system_notification: spawn failed: {}", e);
+                    return Err(format!("spawn PowerShell 失败: {}", e));
+                }
             }
         }
 
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         {
-            let sound_cmd = match sound_type.as_str() {
-                "task_complete" => "afplay /System/Library/Sounds/Glass.aiff 2>/dev/null || paplay /usr/share/sounds/freedesktop/stereo/complete.oga 2>/dev/null || true",
-                "question" => "afplay /System/Library/Sounds/Question.aiff 2>/dev/null || paplay /usr/share/sounds/freedesktop/stereo/question.oga 2>/dev/null || true",
-                _ => "afplay /System/Library/Sounds/Blow.aiff 2>/dev/null || paplay /usr/share/sounds/freedesktop/stereo/bell.oga 2>/dev/null || true",
-            };
-
-            let _ = std::process::Command::new("sh")
-                .args(["-c", sound_cmd])
+            // macOS: osascript 发通知 + afplay 播声音
+            let _ = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    &format!(
+                        "display notification \"{}\" with title \"{}\"",
+                        body, title
+                    ),
+                ])
                 .spawn();
-            tracing::debug!("已播放系统提示音: {}", sound_type);
+            let sound_file = match sound.as_str() {
+                "task_complete" => "/System/Library/Sounds/Glass.aiff",
+                "question" => "/System/Library/Sounds/Question.aiff",
+                _ => "/System/Library/Sounds/Blow.aiff",
+            };
+            let _ = std::process::Command::new("afplay")
+                .arg(sound_file)
+                .spawn();
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            // Linux: notify-send + paplay
+            let _ = std::process::Command::new("notify-send")
+                .args(["-u", "normal", &title, &body])
+                .spawn();
+            let sound_file = match sound.as_str() {
+                "task_complete" => "/usr/share/sounds/freedesktop/stereo/complete.oga",
+                "question" => "/usr/share/sounds/freedesktop/stereo/question.oga",
+                _ => "/usr/share/sounds/freedesktop/stereo/bell.oga",
+            };
+            let _ = std::process::Command::new("paplay").arg(sound_file).spawn();
         }
 
         Ok(())
+    }
+
+    /// 播放系统提示音（保留兼容，内部转调 show_system_notification）
+    #[tauri::command]
+    async fn play_system_sound(
+        sound_type: String,
+    ) -> Result<(), String> {
+        show_system_notification(
+            "".to_string(),
+            "".to_string(),
+            Some(sound_type),
+        )
+        .await
     }
 
     tauri::Builder::default()
@@ -11526,7 +11600,8 @@ pub fn run() {
         })
         .manage(Arc::new(app_state))
         .invoke_handler(tauri::generate_handler![
-            // 系统通知与声音提醒
+            // 系统通知与声音提醒（v1.0.376：show_system_notification 统一通知+声音）
+            show_system_notification,
             play_system_sound,
             // 对话（Agent 集成）
             send_message,

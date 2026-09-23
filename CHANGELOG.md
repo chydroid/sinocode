@@ -1,4 +1,21 @@
-# Changelog
+
+## [CLI/GUI 1.0.376] - 2026-09-23
+
+### Summary of changes
+
+- **根因修复**：任务完成/需要用户提问时没有系统通知 + 声音提醒（用户多次反馈）
+  - 根因：	auri-plugin-notification 的 plugin:notification|notify 在 Windows 上静默失败
+    （后端调了 toast 但 Windows 不弹气泡，AUMID 虽然设了 com.cncoder.app 但插件内部可能
+    对模板或图标有额外要求）。play_system_sound 仅用 powershell 5.1 播声音是 OK 的，
+    但前端之前是两层调用——先调 playSound 再调 notify——两层都可能各自静默失败
+  - 修复：完全绕过 tauri-plugin-notification，新增后端统一命令 show_system_notification，
+    通过 PowerShell 内联脚本直接调 WinRT ToastNotificationManager.CreateToastNotifier
+    ('com.cncoder.app').Show(toast) + System.Media.SystemSounds 播提示音，一个命令搞定两件事。
+    前端 notification.ts 改为统一调这个命令。macOS/Linux 也做了跨平台 fallback
+  - 实测：PowerShell WinRT toast + System.Media 声音均工作正常，注册表里 com.cncoder.app
+    已被 Windows 正确识别
+  - 影响：任务完成（done 事件）、审批/提问（approval_required/permission_required 事件）
+    两种场景的系统通知 + 声音现在都能可靠触发# Changelog
 
 本文件记录 CnCoder 的版本变更历史。
 
