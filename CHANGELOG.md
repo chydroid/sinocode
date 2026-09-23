@@ -6,6 +6,21 @@
 
 
 
+
+## [CLI/GUI 1.0.371] - 2026-09-23
+
+### Summary of changes
+
+**🏗️ 跨窗口打开历史项目完整实现 + 动态窗口标题**
+
+- 🆕 **跨进程窗口注册表**（~/.cncoder/windows_registry.json）：每个存活窗口注册 {pid, project_root, hwnd}；setup 注册、CloseRequested 反注册、启动时自动清理陈旧条目
+- 🔄 **launch_new_window 三分支决策**：
+  - **SAME_PROCESS**：本窗口已打开 → toast "本项目已经在当前窗口中打开"，**不 reload 不开新窗口**
+  - **FOCUSED**：其他窗口已打开 → Windows SetForegroundWindow + BringWindowToTop 拉到前台
+  - **LAUNCHED**：无窗口打开 → spawn 新进程 --project-root PATH
+- 📝 **动态窗口标题**：setup 时若 project_root 为空 → "请打开项目或文件夹-CnCoder"；set_config("project_root") 后自动更新为 文件夹名-CnCoder
+- 🐛 **fix setup→emit race**：setup 中命令行 --project-root 改为 AppState 兜底 + 1.5s/2.5s 双 emit；新增 get_pending_project_root command 让前端主动 query
+
 ## [CLI/GUI 1.0.370] - 2026-09-23
 
 ### Summary of changes
@@ -3459,6 +3474,7 @@ CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExec
 - **AppState 扩展**：新增 `current_iteration_count: Arc<RwLock<usize>>` 和 `current_tool_call_decisions: Arc<RwLock<HashMap<String, String>>>` 运行时状态。
 
 - **持久化点覆盖**：所有 session 保存路径（周期保存、中断保存、Agent 完成/失败保存、分支保存、窗口关闭保存、增量保存）均已包含 iteration\_count 和 tool\_call\_decisions。
+
 
 
 

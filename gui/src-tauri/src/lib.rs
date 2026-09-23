@@ -23,6 +23,7 @@ mod update;
 mod fs_watch;
 mod feishu;
 mod instance;
+mod window_registry;
 pub use update::*;
 
 // 核心引擎导入
@@ -816,6 +817,11 @@ pub struct AppState {
     pub checkpoint_callback: Arc<RwLock<Option<Arc<cncoder_core::checkpoint::CheckpointCallbackWrapper>>>>,
     /// 项目根目录（用于检查点管理器初始化）
     pub project_root: Arc<RwLock<String>>,
+    /// v1.0.370: 启动时命令行 --project-root 参数的值（如果有）
+    /// setup emit 和前端 useEffect 存在 race condition；
+    /// 前端 mount 后可主动 query 此字段作为兜底
+    /// 在 setup 钩子中由 run() 里解析到的 cli_project_root 写入
+    pub cli_pending_project_root: Arc<RwLock<Option<String>>>,
     is_second_instance: bool,
     // ── 借鉴 MiMo-Code 的新增模块 ──
     /// 仪表盘 session 级增量缓存（用 metadata.updated_at 校验）
@@ -1134,6 +1140,7 @@ impl AppState {
             pending_messages: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
             checkpoint_callback: Arc::new(RwLock::new(None)),
             project_root: Arc::new(RwLock::new(".".to_string())),
+            cli_pending_project_root: Arc::new(RwLock::new(None)),
             is_second_instance,
             // 借鉴 MiMo-Code 的新增模块
             memory_store: Arc::new(RwLock::new(memory_store)),
@@ -6036,6 +6043,23 @@ async fn set_config(
                 }
 
                 tracing::info!("项目根目录变更，已重置会话状态: {}", canonical_str);
+
+                // v1.0.371: 同步更新跨进程窗口注册表
+                window_registry::update_project_root(canonical_str.clone());
+
+                // v1.0.371: 动态更新窗口标题 → 项目文件夹名-CnCoder
+                let folder_name = std::path::Path::new(&canonical_str)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("项目")
+                    .to_string();
+                let new_title = format!("{}-CnCoder", folder_name);
+                if let Some(handle) = state.app_handle.read().unwrap().clone() {
+                    if let Some(win) = handle.get_webview_window("main") {
+                        let _ = win.set_title(&new_title);
+                        tracing::info!("窗口标题已更新: {}", new_title);
+                    }
+                }
             }
         }
         "plan_mode" => {
@@ -6343,14 +6367,15 @@ async fn set_config(
     Ok(())
 }
 
-/// v1.0.369: 启动新进程（新窗口实例）并加载指定项目。
-/// 由前端在「从历史项目中打开」下拉菜单触发——如果所选项目不是当前窗口正在用的，
-/// 启动新进程带 --project-root PATH 参数，新进程启动后 emit event 让前端自动调 set_config。
+/// v1.0.371: 跨窗口打开历史项目 — 三分支决策：
+/// 1) 本窗口已打开 → 返回 SAME_PROCESS，前端 toast "本项目已经在当前窗口打开"
+/// 2) 其他窗口已打开 → SetForegroundWindow 拉到前台，返回 FOCUSED
+/// 3) 没任何窗口打开 → spawn 新进程 --project-root PATH
 #[tauri::command]
 async fn launch_new_window(
     state: tauri::State<'_, Arc<AppState>>,
     project_path: String,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let canonical = tokio::fs::canonicalize(&project_path)
         .await
         .map_err(|e| format!("无法解析路径 {}: {}", project_path, e))?;
@@ -6363,20 +6388,29 @@ async fn launch_new_window(
         .unwrap_or(&canonical_str)
         .to_string();
 
-    // 比对当前窗口的项目根目录：如果相同，返回特殊错误让前端提示
-    {
-        let current_root = state.project_root.read().await;
-        if !current_root.is_empty() {
-            let cur_canonical = tokio::fs::canonicalize(&*current_root)
-                .await
-                .map(|p| {
-                    let s = p.to_string_lossy().to_string();
-                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-                })
-                .unwrap_or_else(|_| current_root.clone());
-            if cur_canonical == canonical_str {
-                return Err("ALREADY_OPEN".to_string());
-            }
+    // 跨进程查找：是否已有窗口打开该项目
+    match window_registry::find_window_with_project(&canonical_str) {
+        (true, Some(_)) => {
+            // 分支 1：本进程（本窗口）已打开 → 前端 toast 提示，不 reload 不开新窗口
+            tracing::info!(
+                "launch_new_window: 本窗口已打开项目 {}",
+                canonical_str
+            );
+            return Ok("SAME_PROCESS".to_string());
+        }
+        (false, Some(entry)) => {
+            // 分支 2：其他进程（其他窗口）已打开 → SetForegroundWindow 拉到前台
+            tracing::info!(
+                "launch_new_window: 其他窗口已打开项目 {} (hwnd={}, pid={})，拉到前台",
+                canonical_str,
+                entry.hwnd,
+                entry.pid
+            );
+            window_registry::focus_window(entry.hwnd);
+            return Ok("FOCUSED".to_string());
+        }
+        (_, None) => {
+            // 分支 3：没有任何窗口打开 → 继续 spawn 新进程
         }
     }
 
@@ -6386,10 +6420,8 @@ async fn launch_new_window(
 
     #[cfg(target_os = "windows")]
     {
-        // Windows: CreateProcessW 独立启动，脱离父进程避免被宿主关闭时连带 kill
         let mut cmd = std::process::Command::new(&exe);
         cmd.arg("--project-root").arg(&path_str);
-        // CREATE_NEW_PROCESS_GROUP + DETACHED_PROCESS，让新进程完全独立
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
         const DETACHED_PROCESS: u32 = 0x00000008;
@@ -6406,7 +6438,20 @@ async fn launch_new_window(
     }
 
     tracing::info!("launch_new_window: 已启动新进程加载 {}", path_str);
-    Ok(())
+    Ok("LAUNCHED".to_string())
+}
+
+/// v1.0.370: 前端 mount 后主动查询启动时是否有 --project-root 参数（兜底）。
+/// setup emit 和 React useEffect 存在 race condition，这个 command 确保即使事件丢了也能加载。
+#[tauri::command]
+async fn get_pending_project_root(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Option<String>, String> {
+    let mut pending = state.cli_pending_project_root.write().await;
+    let val = pending.clone();
+    // 读后清空，防止下次轮询重复触发
+    *pending = None;
+    Ok(val)
 }
 
 // =============================================================================
@@ -11086,12 +11131,79 @@ pub fn run() {
             move |app| {
                 app_state_for_setup.set_app_handle(app.handle().clone());
 
+                // v1.0.371: 注册本窗口到跨进程注册表
+                // 初始 project_root 从 AppState 读（可能是 "." 占位），set_config("project_root") 时会 update
+                {
+                    let current_root = app_state_for_setup
+                        .project_root
+                        .blocking_read()
+                        .clone();
+                    if let Some(win) = app.get_webview_window("main") {
+                        #[cfg(target_os = "windows")]
+                        let hwnd = win
+                            .hwnd()
+                            .map(|h| h.0 as isize)
+                            .unwrap_or(0);
+                        #[cfg(not(target_os = "windows"))]
+                        let hwnd = 0isize;
+                        window_registry::register_window(
+                            current_root.clone(),
+                            hwnd,
+                            "main".to_string(),
+                        );
+                        tracing::info!(
+                            "窗口已注册: pid={} project_root={} hwnd={}",
+                            std::process::id(),
+                            current_root,
+                            hwnd
+                        );
+
+                        // v1.0.371: 启动时设置初始窗口标题
+                        // 有有效项目路径 → 文件夹名-CnCoder；没有 → 请打开项目或文件夹-CnCoder
+                        let initial_title = if current_root.is_empty()
+                            || current_root == "."
+                            || current_root == "./"
+                        {
+                            "请打开项目或文件夹-CnCoder".to_string()
+                        } else {
+                            let folder = std::path::Path::new(&current_root)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("项目");
+                            format!("{}-CnCoder", folder)
+                        };
+                        let _ = win.set_title(&initial_title);
+                    }
+                }
+
                 // v1.0.369: 如果启动时带了 --project-root 参数（由 launch_new_window command 启动的新进程），
                 // emit event 让前端启动后自动调 set_config("project_root")，复用完整的项目切换逻辑。
                 // 这样后端 0 代码重复，set_config 里的 reload_plugin_runtime / 清空会话 / 重置 sandbox 全部复用。
+                // 注意：Tauri setup 钩子 emit 发生在 React useEffect 注册 listener 之前，会丢失事件！
+                // 解决方案：① 存到 AppState 作为兜底 ② spawn 异步任务延迟发送 + 重发。
                 if let Some(path) = cli_open_path.as_ref() {
-                    tracing::info!("emit app-start-open-project: {}", path);
-                    let _ = app.emit("app-start-open-project", path.clone());
+                    let handle = app.handle().clone();
+                    let p = path.clone();
+                    let app_state = app_state_for_setup.clone();
+
+                    // 兜底：存到 AppState，前端 mount 后可主动 query
+                    // 注意：AppState::cli_pending_project_root 是 Arc<RwLock<Option<String>>>
+                    {
+                        let mut pending = app_state.cli_pending_project_root.blocking_write();
+                        *pending = Some(p.clone());
+                    }
+
+                    tracing::info!("setup 发现 --project-root，已写入 AppState 并将延迟 emit: {}", p);
+                    tauri::async_runtime::spawn(async move {
+                        // 1.5s 后第一次 emit（给 React useEffect listen 注册时间）
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                        tracing::info!("emit app-start-open-project (1/2): {}", p);
+                        let _ = handle.emit("app-start-open-project", p.clone());
+                        // 2.5s 后再 emit 一次（防止第一次因初始化时序问题丢包）
+                        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                        tracing::info!("emit app-start-open-project (2/2): {}", p);
+                        let _ = handle.emit("app-start-open-project", p.clone());
+                    });
                 }
 
                 // #10 索引失效事件：订阅 fs 变更，repo_map 变化时 emit "repo_map_invalidated"
@@ -11241,6 +11353,10 @@ pub fn run() {
                     .kind(MessageDialogKind::Warning)
                     .show(move |confirmed| {
                         if confirmed {
+                            // v1.0.371: 先从跨进程注册表反注册
+                            window_registry::unregister_window();
+                            tracing::info!("窗口已从注册表反注册");
+
                             // 先 abort 推理任务，避免任务在窗口销毁后继续运行
                             // 可能导致半写入文件或未完成的 git 操作
                             // 获取 Arc 的克隆，确保在 spawn 中不会借用 win
@@ -11386,6 +11502,7 @@ pub fn run() {
             get_version,
             set_config,
             launch_new_window,
+            get_pending_project_root,
             list_available_models,
             list_configured_providers,
             model_supports_images,

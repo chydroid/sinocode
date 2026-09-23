@@ -727,44 +727,68 @@ export default function FileTree() {
     }
   };
 
-  // 从历史项目中打开：如果是当前窗口正在用的项目 → toast 提示；否则启动新窗口实例
+  // 从历史项目中打开：三分支（后端 v1.0.371 返回字符串枚举）
+  // "SAME_PROCESS" → 本窗口已打开 → toast 提示，不 reload 不开新窗口
+  // "FOCUSED" → 其他窗口已打开 → 已把那个窗口拉到前台
+  // "LAUNCHED" → 没有任何窗口打开 → spawn 新进程加载
   const handleOpenHistoryProject = async (path: string) => {
     setShowHistory(false);
     try {
-      await invoke("launch_new_window", { projectPath: path });
-      // 新窗口启动成功（detached），给用户一个轻量反馈
-      toast("success", "已在新窗口中打开该项目", 2000);
-    } catch (e: unknown) {
-      const msg = String(e ?? "");
-      if (msg.includes("ALREADY_OPEN")) {
-        toast("warning", "当前项目已经在本窗口中打开", 3000);
-      } else {
-        toast("error", `打开历史项目失败: ${msg}`, 5000);
+      const result = await invoke<string>("launch_new_window", { projectPath: path });
+      if (result === "SAME_PROCESS") {
+        toast("warning", "本项目已经在当前窗口中打开", 3000);
+      } else if (result === "FOCUSED") {
+        toast("info", "已将打开该项目的窗口切换到前台", 2500);
+      } else if (result === "LAUNCHED") {
+        toast("success", "已在新窗口中打开该项目", 2000);
       }
+    } catch (e: unknown) {
+      toast("error", `打开历史项目失败: ${e}`, 5000);
     }
   };
 
-  // v1.0.369: 监听 "app-start-open-project" 事件
-  // 新进程带 --project-root 参数启动时，后端 emit 此事件，前端自动调 set_config 加载项目
+  // v1.0.370: 双重保险自动加载 --project-root
+  // 保险 A：setup 延迟 1.5s/2.5s emit 事件，React useEffect 监听
+  // 保险 B：mount 后主动 query get_pending_project_root（兜底）
+  const autoLoadCliProject = async (path: string) => {
+    console.log("[autoLoadCliProject] loading:", path);
+    try {
+      setRootPath(path);
+      await invoke("set_config", { key: "project_root", value: path });
+      toast("success", `已加载项目: ${path.split(/[/\\]/).pop() || path}`, 3000);
+    } catch (err) {
+      console.error("[autoLoadCliProject] failed:", err);
+      toast("error", `自动加载项目失败: ${err}`, 5000);
+    }
+  };
+
+  // 保险 A：事件监听
   useEffect(() => {
     let unlisten: UnlistenFn | null = null;
     (async () => {
       unlisten = await listen<string>("app-start-open-project", (event) => {
-        const path = event.payload;
-        console.log("[app-start-open-project] auto loading:", path);
-        // 用 setTimeout 确保 get_config 的初始加载 effect 先完成
-        setTimeout(async () => {
-          try {
-            setRootPath(path);
-            await invoke("set_config", { key: "project_root", value: path });
-            toast("success", `已加载项目: ${path.split(/[/\\]/).pop() || path}`, 3000);
-          } catch (err) {
-            toast("error", `自动加载项目失败: ${err}`, 5000);
-          }
-        }, 500);
+        autoLoadCliProject(event.payload);
       });
     })();
     return () => { unlisten?.(); };
+  }, []);
+
+  // 保险 B：mount 后主动 query（兜底，setup emit 可能早于 useEffect 注册）
+  useEffect(() => {
+    const t = setTimeout(async () => {
+      try {
+        const pending = await invoke<string | null>("get_pending_project_root");
+        if (pending) {
+          console.log("[mount] get_pending_project_root 命中:", pending, "(兜底加载)");
+          await autoLoadCliProject(pending);
+        } else {
+          console.log("[mount] 无 pending 项目");
+        }
+      } catch (e) {
+        console.warn("[mount] get_pending_project_root 异常:", e);
+      }
+    }, 800);
+    return () => clearTimeout(t);
   }, []);
 
   /// 截断项目显示名：

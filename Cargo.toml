@@ -28,7 +28,7 @@ resolver = "2"
 # 下次发版只改这里一行
 # =============================================================================
 [workspace.package]
-version = "1.0.370"
+version = "1.0.371"
 edition = "2021"
 authors = ["CnCoder Team"]
 license = "Apache-2.0"
@@ -313,6 +313,7 @@ opt-level = 3
 opt-level = 3
 [profile.test.package."memchr"]
 opt-level = 3
+
 
 
 
