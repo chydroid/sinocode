@@ -898,7 +898,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     setModelDraft(prev => ({
       ...prev,
       default_provider: provider,
-      api_key: config?.api_keys?.[provider] ?? "",
+      // v1.0.375: api_keys 键后端统一用小写，前端也需 toLowerCase 匹配
+      api_key: config?.api_keys?.[provider] ?? config?.api_keys?.[provider.toLowerCase()] ?? "",
       base_url: baseUrl,
       default_model: defaultModel,
     }));
@@ -914,7 +915,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       if (!mountedRef.current) return;
       setFetchingModels(true);
       try {
-        const plainKey = config?.api_keys?.[provider] ?? "";
+        const plainKey = config?.api_keys?.[provider] ?? config?.api_keys?.[provider.toLowerCase()] ?? "";
         const models = await invoke<string[]>("fetch_provider_models", {
           providerType: provider,
           apiKey: plainKey,
@@ -1241,13 +1242,15 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     const rawType = isBuiltinName ? (provider.provider_type || "custom") : "custom";
     const providerType = dropdownValues.has(rawType) ? rawType : "custom";
     const envFromProvider = (provider as any).api_key_env || (provider as any).apiKeyEnv || "";
-    const hasPlainKey = !!(config?.api_keys?.[provider.name]);
+    // v1.0.375: api_keys 键后端统一用小写，前端也需 toLowerCase 匹配
+    const providerNameLower = provider.name.toLowerCase();
+    const hasPlainKey = !!(config?.api_keys?.[provider.name] ?? config?.api_keys?.[providerNameLower]);
     setProviderDialogForm({
       provider_type: providerType,
       name: provider.name,
       base_url: provider.base_url || "",
       model: cleanModel,
-      api_key: hasPlainKey ? (config?.api_keys?.[provider.name] || "") : "",
+      api_key: hasPlainKey ? (config?.api_keys?.[provider.name] ?? config?.api_keys?.[providerNameLower] ?? "") : "",
       use_env: !!envFromProvider || !hasPlainKey,
       api_key_env: envFromProvider,
       available_models: cleanModels,

@@ -4952,9 +4952,15 @@ async fn save_provider(
     };
 
     // 重命名时先迁移 API Key 与 default_provider
+    // v1.0.375: api_keys 键统一用小写，修复保存/查找大小写不一致导致 key 丢失
     if let Some(orig) = &rename_from {
-        if let Some(key) = config.api_keys.remove(orig) {
-            config.api_keys.insert(name.clone(), key);
+        let orig_lower = orig.to_lowercase();
+        let new_lower = name.to_lowercase();
+        if let Some(key) = config.api_keys.remove(&orig_lower) {
+            config.api_keys.insert(new_lower, key);
+        } else if let Some(key) = config.api_keys.remove(orig) {
+            // 兜底：历史数据可能用原始大小写存的
+            config.api_keys.insert(new_lower, key);
         }
         if config.general.default_provider == *orig {
             config.general.default_provider = name.clone();
@@ -4979,7 +4985,7 @@ async fn save_provider(
                 entry.api_key_env = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
                 // When using env var, clear plaintext api_key to avoid confusion
                 if !trimmed.is_empty() {
-                    config.api_keys.remove(&name);
+                    config.api_keys.remove(&name.to_lowercase());
                 }
             }
         }
@@ -4999,9 +5005,10 @@ async fn save_provider(
     }
 
     // 更新 API Key（非空时覆盖）
+    // v1.0.375: api_keys 键统一用小写，修复保存/查找大小写不一致
     if let Some(key) = api_key {
         if !key.trim().is_empty() {
-            config.api_keys.insert(name.clone(), key.trim().to_string());
+            config.api_keys.insert(name.to_lowercase(), key.trim().to_string());
         }
     }
 
@@ -5031,7 +5038,8 @@ async fn remove_custom_provider(
         return Err(format!("提供商 '{}' 不存在", name));
     }
 
-    // 从 api_keys 中移除
+    // 从 api_keys 中移除（v1.0.375: api_keys 键统一用小写，兼容历史数据先查小写再查原始）
+    config.api_keys.remove(&name.to_lowercase());
     config.api_keys.remove(&name);
 
     // 如果删除的是 default_provider，则重置为第一个
@@ -5065,8 +5073,14 @@ async fn get_env_var(key: String) -> Option<String> {
 ///
 /// 使用提供的配置创建临时 provider，发送一个最小化测试请求。
 /// 成功返回 Ok(模型回复文本)，失败返回 Err(错误信息)。
+///
+/// v1.0.375：加 State 参数做兜底——当前端没传 api_key 也没传 api_key_env 时，
+/// 从当前运行时 config.general.providers 里按 provider_type 匹配读取已保存的
+/// api_key_env / api_keys，避免因前端漏传字段导致连接测试无认证 → 401。
+/// env_var_current 自带注册表兜底，刚保存的系统环境变量不重启也能读到。
 #[tauri::command]
 async fn test_connection(
+    state: tauri::State<'_, Arc<AppState>>,
     provider_type: String,
     api_key: String,
     base_url: String,
@@ -5074,10 +5088,14 @@ async fn test_connection(
     secret_key: Option<String>,
     api_key_env: Option<String>,
 ) -> Result<String, String> {
-    // v1.0.324：支持「环境变量」方式测试连接。
-    // 旧实现只接收明文 api_key：env 模式下前端传入空串 → provider 无认证 → 401，
-    // 表现为"环境变量配置测试不成功、直接填 APIKey 却成功"。
-    // 解析优先级：明文 api_key > api_key_env 指定的环境变量 > 无 key。
+    // v1.0.324 / v1.0.375：支持「环境变量」方式 + 运行时 config 兜底。
+    // 解析优先级：
+    //   1. 前端显式传了明文 api_key
+    //   2. 前端显式传了 api_key_env → env_var_current (进程+注册表)
+    //   3. 前端漏传（向导 saveModelConfig 等路径）→ 从 config.providers 按 provider_type 匹配
+    //      读取已保存的 api_key_env 或 api_keys[provider.name.to_lowercase()]
+    //   4. 标准格式 {PROVIDER}_API_KEY → env_var_current
+    //   5. 无 key
     let resolved_api_key: Option<String> = if !api_key.trim().is_empty() {
         Some(api_key.trim().to_string())
     } else if let Some(env_name) = api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -5085,6 +5103,7 @@ async fn test_connection(
         if !env_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
             return Err(format!("环境变量名非法（仅允许字母、数字、下划线）: {}", env_name));
         }
+        // env_var_current 含注册表兜底：刚配置的系统环境变量不重启也能读到
         match cncoder_core::config::CnCoderConfig::env_var_current(env_name) {
             Some(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
             _ => {
@@ -5095,7 +5114,37 @@ async fn test_connection(
             }
         }
     } else {
-        None
+        // v1.0.375 兜底：从运行时 config 读取已保存的凭据
+        let config = state.config.read().await;
+        let type_lower = provider_type.to_lowercase();
+
+        // 3) 从 config.providers 匹配 api_key_env（用户可能用了环境变量配置）
+        if let Some(entry) = config.general.providers.iter().find(|p| {
+            p.provider_type.eq_ignore_ascii_case(&type_lower)
+                || p.name.eq_ignore_ascii_case(&type_lower)
+        }) {
+            if let Some(env_name) = entry.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(key) = cncoder_core::config::CnCoderConfig::env_var_current(env_name) {
+                    tracing::debug!(
+                        "test_connection：从 config.providers[{}.api_key_env] 兜底读到 key",
+                        entry.name
+                    );
+                    Some(key.trim().to_string())
+                } else {
+                    // env 没读到 → 尝试明文 api_keys（后端统一用小写存）
+                    config.api_keys.get(&entry.name.to_lowercase()).cloned()
+                        .or_else(|| config.api_keys.get(&entry.name).cloned())
+                }
+            } else {
+                // 没指定 api_key_env → 读明文 api_keys
+                config.api_keys.get(&entry.name.to_lowercase()).cloned()
+                    .or_else(|| config.api_keys.get(&entry.name).cloned())
+            }
+        } else {
+            // 4) 通用格式 {PROVIDER}_API_KEY
+            let env_key = format!("{}_API_KEY", type_lower.to_uppercase());
+            cncoder_core::config::CnCoderConfig::env_var_current(&env_key)
+        }
     };
 
     // 构建 ProviderConfig
@@ -5168,8 +5217,13 @@ async fn test_connection(
 ///
 /// 通过 HTTP GET 请求提供商的 /models 端点获取实时模型列表。
 /// 对于不支持 /models 端点的提供商，返回内置的默认模型列表。
+///
+/// v1.0.375：加 State 参数做兜底——编辑模式前端可能没传 api_key/api_key_env 字段，
+/// 从运行时 config.providers 按 provider_type 匹配读取已保存的 api_key_env 或 api_keys。
+/// env_var_current 自带注册表兜底，刚配置的系统环境变量不重启也能读到。
 #[tauri::command]
 async fn fetch_provider_models(
+    state: tauri::State<'_, Arc<AppState>>,
     provider_type: String,
     api_key: String,
     base_url: String,
@@ -5177,8 +5231,7 @@ async fn fetch_provider_models(
 ) -> Result<Vec<String>, String> {
     let provider_type_lower = provider_type.to_lowercase();
 
-    // v1.0.324：与 test_connection 相同的 key 解析——明文优先，其次环境变量。
-    // 旧实现 env 模式拿不到 key，/models 请求无 Authorization 头，拉取模型列表静默失败。
+    // v1.0.324 / v1.0.375：key 解析与 test_connection 同构——明文 > 显式 env 名 > config 兜底
     let resolved_api_key: Option<String> = if !api_key.trim().is_empty() {
         Some(api_key.trim().to_string())
     } else if let Some(env_name) = api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -5188,7 +5241,25 @@ async fn fetch_provider_models(
             None
         }
     } else {
-        None
+        // v1.0.375 兜底：从运行时 config 读取已保存的凭据
+        let config = state.config.read().await;
+        if let Some(entry) = config.general.providers.iter().find(|p| {
+            p.provider_type.eq_ignore_ascii_case(&provider_type_lower)
+                || p.name.eq_ignore_ascii_case(&provider_type_lower)
+        }) {
+            if let Some(env_name) = entry.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cncoder_core::config::CnCoderConfig::env_var_current(env_name)
+                    .or_else(|| config.api_keys.get(&entry.name.to_lowercase()).cloned())
+                    .or_else(|| config.api_keys.get(&entry.name).cloned())
+            } else {
+                config.api_keys.get(&entry.name.to_lowercase()).cloned()
+                    .or_else(|| config.api_keys.get(&entry.name).cloned())
+            }
+        } else {
+            // 通用格式 {PROVIDER}_API_KEY
+            let env_key = format!("{}_API_KEY", provider_type_lower.to_uppercase());
+            cncoder_core::config::CnCoderConfig::env_var_current(&env_key)
+        }
     };
 
     // 获取内置默认模型列表
