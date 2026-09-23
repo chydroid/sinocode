@@ -17822,12 +17822,19 @@ let compacted_summary_text = match self
                         output.push_str(&format!("失败原因: {}\n", reason.trim()));
                     }
                     output.push('\n');
-                    // 输出截断到 6000 字符（审查/排查类子任务结果较长，
-                    // 2000 会丢失大量有效发现；7 任务 × 6000 仍在父模型上下文承受范围内）
-                    let text = if result.output.chars().count() > 6000 {
-                        let mut s: String = result.output.chars().take(6000).collect();
-                        s.push_str("\n...(已截断)");
-                        s
+                    // v1.0.372: 输出截断策略从"硬砍末尾 6000"改为"中间砍"（保留头尾）
+                    // 子代理完整输出 = Part A assistant 正文 + Part B 工具结果摘要
+                    // 中间的冗长过程（重复搜索/空轮次）不重要，头（问题+上下文）尾（结论+建议）才是父代理最需要的
+                    // 上限提到 12000（7 任务 × 12000 ≈ 84K，父代理 200K context 完全承受）
+                    const SUBAGENT_OUTPUT_MAX_CHARS: usize = 12_000;
+                    let text = if result.output.chars().count() > SUBAGENT_OUTPUT_MAX_CHARS {
+                        let total = result.output.chars().count();
+                        let head_chars = SUBAGENT_OUTPUT_MAX_CHARS * 2 / 3; // 头部 2/3
+                        let tail_chars = SUBAGENT_OUTPUT_MAX_CHARS / 3; // 尾部 1/3
+                        let head: String = result.output.chars().take(head_chars).collect();
+                        let tail_start = total.saturating_sub(tail_chars);
+                        let tail: String = result.output.chars().skip(tail_start).collect();
+                        format!("{}\n\n...（中间 {} 字符的冗长过程已省略）...\n\n{}", head, total - head_chars - tail_chars, tail)
                     } else {
                         result.output.clone()
                     };

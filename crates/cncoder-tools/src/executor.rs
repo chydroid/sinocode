@@ -42,7 +42,23 @@ pub fn sanitize_tool_name(input: &str) -> String {
         s.pop();
     }
 
-    s
+    // 5. v1.0.372: 废弃工具名 → 现有工具名别名重写
+    //    registry 已删除这些旧工具，但 LLM 从历史对话/指令里还会输出。
+    //    实测 session: grep_search 被调 4 次全 ToolNotFound
+    let rewritten = match s.as_str() {
+        "grep_search" | "grep" | "search_content" => "search_files",
+        "git_diff" | "git_status" | "git_log" | "git_branch" | "git_show" => "run_command",
+        "copy_file" | "cp" => "run_command",
+        "search_session_history" => "read_session_history",
+        _ => &s,
+    };
+    if rewritten != s.as_str() {
+        warn!(
+            "sanitize_tool_name: 废弃工具名 '{}' 重写为 '{}'",
+            s, rewritten
+        );
+    }
+    rewritten.to_string()
 }
 
 // =============================================================================

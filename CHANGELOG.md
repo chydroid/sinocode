@@ -7,6 +7,27 @@
 
 
 
+
+## [CLI/GUI 1.0.372] - 2026-09-23
+
+### Summary of changes
+
+**🐞 工具调用根因修复：废弃工具名→别名重写 + 并行子代理结果不截断**
+
+- 🔄 **sanitize_tool_name 第 5 步：废弃工具名→现有工具重写**（实测 session：grep_search 被调 4 次全 ToolNotFound）
+  - grep_search / search_content / grep → search_files
+  - git_diff / git_status / git_* → un_command
+  - copy_file → un_command
+  - search_session_history → ead_session_history
+- 🛠️ **collect_partial_findings 扩展为同时收集 tool_call 结果摘要**
+  - 探索型子代理 80%+ 的发现藏在 run_command/search_files/read_file 等工具结果里
+  - 此前只收 assistant 正文，触顶时 tool_result 全丢 → 父代理只能拿到"最后一分钟草草写的总结"
+  - 现在额外抓最近 15 条工具结果的 1500 字符摘要，带"🛠️ 工具结果摘要"区块合并进阶段性结论
+- ✂️ **并行子代理结果合并策略改进**
+  - 截断从"硬砍末尾 6000"改为"中间砍 12000"（保留头尾 2/3+1/3，丢弃中间冗长过程）
+  - 父代理 200K context 完全承受（7 任务 × 12000 ≈ 84K）
+- 📊 **token 预算链已查清**：agnes-3.0-flash 200K context → 动态计算 budget = clamp(200K-8K-8K, 50K, 400K) = 184K
+
 ## [CLI/GUI 1.0.371] - 2026-09-23
 
 ### Summary of changes
@@ -3474,6 +3495,7 @@ CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExec
 - **AppState 扩展**：新增 `current_iteration_count: Arc<RwLock<usize>>` 和 `current_tool_call_decisions: Arc<RwLock<HashMap<String, String>>>` 运行时状态。
 
 - **持久化点覆盖**：所有 session 保存路径（周期保存、中断保存、Agent 完成/失败保存、分支保存、窗口关闭保存、增量保存）均已包含 iteration\_count 和 tool\_call\_decisions。
+
 
 
 

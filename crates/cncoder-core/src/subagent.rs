@@ -1886,6 +1886,8 @@ impl SubagentManager {
     fn collect_partial_findings(&self, messages: &[ChatMessage]) -> Option<String> {
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut parts: Vec<String> = Vec::new();
+
+        // Part A: 收集 assistant 的非空正文（原有逻辑）
         for m in messages {
             if m.role != "assistant" {
                 continue;
@@ -1906,6 +1908,62 @@ impl SubagentManager {
             }
             parts.push(trimmed.to_string());
         }
+
+        // v1.0.372: Part B — 额外收集 tool role 的工具结果摘要
+        // 探索型子代理 80%+ 的发现藏在 run_command / search_files / read_file 等工具结果里！
+        // 此前 collect_partial_findings 只收 assistant 文本，触顶时 tool_result 全丢，
+        // 父代理只能拿到模型在"最后一分钟"草草写的总结，大量实质性发现归零。
+        // 现在额外抓最近 N 条成功工具结果的**摘要**（截断到合理长度，带工具名），
+        // 作为"工具侧发现"补充进阶段性结论。
+        let mut tool_summaries: Vec<String> = Vec::new();
+        let mut tool_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        const MAX_TOOL_SUMMARIES: usize = 15; // 最多保留 15 条工具结果
+        const TOOL_RESULT_MAX_CHARS: usize = 1500; // 每条截断到 1500 字符
+
+        // 反向遍历（最近的在前），先收重要的
+        for m in messages.iter().rev() {
+            if tool_summaries.len() >= MAX_TOOL_SUMMARIES {
+                break;
+            }
+            if m.role != "tool" {
+                continue;
+            }
+            let text = m.content.as_text();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // 跳过明显是失败的短错误消息
+            if trimmed.len() < 10 && (trimmed.contains("error") || trimmed.contains("Error")) {
+                continue;
+            }
+            // 取前 1500 字符作为摘要
+            let summary: String = trimmed.chars().take(TOOL_RESULT_MAX_CHARS).collect();
+            let summary = if trimmed.chars().count() > TOOL_RESULT_MAX_CHARS {
+                format!("{}...(truncated)", summary)
+            } else {
+                summary
+            };
+            // 按前 80 字符去重（同一个搜索被调多次）
+            let fp: String = trimmed.chars().take(80).collect();
+            if !tool_seen.insert(fp) {
+                continue;
+            }
+            tool_summaries.push(summary);
+        }
+
+        // 反转 tool_summaries 恢复时间顺序
+        tool_summaries.reverse();
+
+        // 合并
+        if !tool_summaries.is_empty() {
+            parts.push(format!(
+                "### 🛠️ 工具结果摘要（{} 条，按执行顺序）\n\n{}",
+                tool_summaries.len(),
+                tool_summaries.join("\n\n---\n\n")
+            ));
+        }
+
         if parts.is_empty() {
             return None;
         }
