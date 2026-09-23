@@ -1386,80 +1386,119 @@ impl OpenAiProvider {
     /// 完整保留 ChatMessage 自定义序列化（tool_calls / tool_call_id / reasoning_content
     /// / content 空置 null 等规则），避免破坏工具调用链路。
     fn openai_messages(&self, messages: &[ChatMessage]) -> Vec<serde_json::Value> {
-        messages
-            .iter()
-            .map(|m| {
-                let has_image = m.role == "user"
-                    && matches!(&m.content, MessageContent::Blocks(b) if
-                        b.iter().any(|blk| matches!(blk, ContentBlock::Image { .. })));
-                if !has_image {
-                    // 手动构建 JSON，排除 timestamp_secs（非协议字段），
-                    // 保持 prefix 字节稳定以提升 provider 自动前缀缓存命中率。
-                    let has_tool_calls = m
-                        .tool_calls
-                        .as_ref()
-                        .is_some_and(|tcs| !tcs.is_empty());
-                    let should_null_content = m.role == "assistant"
-                        && has_tool_calls
-                        && m.content.is_empty();
-
-                    let mut v = serde_json::json!({
-                        "role": m.role,
-                    });
-                    if should_null_content {
-                        v["content"] = serde_json::Value::Null;
-                    } else {
-                        v["content"] = serde_json::to_value(&m.content)
-                            .unwrap_or(serde_json::Value::Null);
-                    }
-                    if m.tool_calls.is_some() {
-                        v["tool_calls"] =
-                            serde_json::to_value(&m.tool_calls).unwrap();
-                    }
-                    if m.tool_call_id.is_some() {
-                        v["tool_call_id"] =
-                            serde_json::Value::String(m.tool_call_id.clone().unwrap());
-                    }
-                    if m.name.is_some() {
-                        v["name"] = serde_json::Value::String(m.name.clone().unwrap());
-                    }
-                    if m.reasoning_content.is_some() {
-                        v["reasoning_content"] =
-                            serde_json::Value::String(m.reasoning_content.clone().unwrap());
-                    }
-                    return v;
+        // Tier3 动态系统后缀（逐轮变化）不保留为 system 消息：它会截断
+        // DeepSeek/Qwen 等按消息前缀匹配的自动缓存。收集后并入当轮最后
+        // 一条 user 消息（该消息每轮本来就是新内容）。
+        let mut dynamic_parts: Vec<String> = Vec::new();
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        for m in messages {
+            if m.role == "system" && m.name.as_deref() == Some(DYNAMIC_SYSTEM_NAME) {
+                let text = m.content.as_text();
+                if !text.is_empty() {
+                    dynamic_parts.push(text.to_string());
                 }
-                let mut v = serde_json::json!({ "role": m.role });
-                let parts: Vec<serde_json::Value> = match &m.content {
-                    MessageContent::Blocks(blocks) => blocks
-                        .iter()
-                        .filter_map(|block| match block {
-                            ContentBlock::Text { text } => {
-                                Some(serde_json::json!({"type": "text", "text": text}))
-                            }
-                            ContentBlock::Image { source } => match source {
-                                ImageSource::Base64 { media_type, data } => {
-                                    Some(serde_json::json!({
-                                        "type": "image_url",
-                                        "image_url": {
-                                            "url": format!("data:{};base64,{}", media_type, data)
-                                        }
-                                    }))
+                continue;
+            }
+            out.push(Self::openai_one_message(m));
+        }
+
+        let dynamic_text = dynamic_parts.join("\n\n");
+        if !dynamic_text.is_empty() {
+            match out.last_mut() {
+                // 末条是 user：并入其内容（字符串追加 / 多模态数组追加 text part）
+                Some(last) if last["role"].as_str() == Some("user") => {
+                    let content = last["content"].take();
+                    last["content"] = match content {
+                        serde_json::Value::String(s) if s.is_empty() => {
+                            serde_json::Value::String(dynamic_text)
+                        }
+                        serde_json::Value::String(s) => {
+                            serde_json::Value::String(format!("{s}\n\n{dynamic_text}"))
+                        }
+                        serde_json::Value::Array(mut arr) => {
+                            arr.push(serde_json::json!({"type": "text", "text": dynamic_text}));
+                            serde_json::Value::Array(arr)
+                        }
+                        _ => serde_json::Value::String(dynamic_text),
+                    };
+                }
+                // 末条是 tool/assistant（自主循环续跑）：tool→user 合法交替，新增一条 user
+                _ => out.push(serde_json::json!({"role": "user", "content": dynamic_text})),
+            }
+        }
+        out
+    }
+
+    /// 构造单条 OpenAI 协议消息（排除 timestamp_secs 等非协议字段，
+    /// 保持前缀字节稳定以提升 provider 自动前缀缓存命中率）。
+    fn openai_one_message(m: &ChatMessage) -> serde_json::Value {
+        let has_image = m.role == "user"
+            && matches!(&m.content, MessageContent::Blocks(b) if
+                b.iter().any(|blk| matches!(blk, ContentBlock::Image { .. })));
+        if !has_image {
+            let has_tool_calls = m
+                .tool_calls
+                .as_ref()
+                .is_some_and(|tcs| !tcs.is_empty());
+            let should_null_content = m.role == "assistant"
+                && has_tool_calls
+                && m.content.is_empty();
+
+            let mut v = serde_json::json!({
+                "role": m.role,
+            });
+            if should_null_content {
+                v["content"] = serde_json::Value::Null;
+            } else {
+                v["content"] = serde_json::to_value(&m.content)
+                    .unwrap_or(serde_json::Value::Null);
+            }
+            if m.tool_calls.is_some() {
+                v["tool_calls"] =
+                    serde_json::to_value(&m.tool_calls).unwrap();
+            }
+            if m.tool_call_id.is_some() {
+                v["tool_call_id"] =
+                    serde_json::Value::String(m.tool_call_id.clone().unwrap());
+            }
+            if m.name.is_some() {
+                v["name"] = serde_json::Value::String(m.name.clone().unwrap());
+            }
+            if m.reasoning_content.is_some() {
+                v["reasoning_content"] =
+                    serde_json::Value::String(m.reasoning_content.clone().unwrap());
+            }
+            return v;
+        }
+        let mut v = serde_json::json!({ "role": m.role });
+        let parts: Vec<serde_json::Value> = match &m.content {
+            MessageContent::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => {
+                        Some(serde_json::json!({"type": "text", "text": text}))
+                    }
+                    ContentBlock::Image { source } => match source {
+                        ImageSource::Base64 { media_type, data } => {
+                            Some(serde_json::json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!("data:{};base64,{}", media_type, data)
                                 }
-                                ImageSource::Url { url } => Some(serde_json::json!({
-                                    "type": "image_url",
-                                    "image_url": { "url": url }
-                                })),
-                            },
-                            _ => None,
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                v["content"] = serde_json::Value::Array(parts);
-                v
-            })
-            .collect()
+                            }))
+                        }
+                        ImageSource::Url { url } => Some(serde_json::json!({
+                            "type": "image_url",
+                            "image_url": { "url": url }
+                        })),
+                    },
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        v["content"] = serde_json::Value::Array(parts);
+        v
     }
 
     /// 创建新的 OpenAI 提供商实例
@@ -1876,6 +1915,100 @@ impl AnthropicProvider {
             .collect()
     }
 
+    /// 拆分系统消息：返回 `(稳定 system blocks, 动态后缀文本)`。
+    ///
+    /// 稳定块（Tier1 静态前缀、Tier2 半动态中段）各自标记 ephemeral 断点；
+    /// 带 [`DYNAMIC_SYSTEM_NAME`] 标记的 Tier3 动态后缀（轮次提醒等逐轮变化
+    /// 内容）不进 system 字段——它位于 tools 断点之前，留在 system 中会使
+    /// tools 缓存逐轮失效，改由 [`Self::relocate_dynamic_system`] 注入当轮
+    /// 最后一条 user 消息。
+    fn build_anthropic_system_blocks(
+        messages: &[ChatMessage],
+    ) -> (Vec<serde_json::Value>, String) {
+        let mut stable = Vec::new();
+        let mut dynamic_parts: Vec<String> = Vec::new();
+        for m in messages.iter().filter(|m| m.role == "system") {
+            let text = m.content.as_text();
+            if text.is_empty() {
+                continue;
+            }
+            if m.name.as_deref() == Some(DYNAMIC_SYSTEM_NAME) {
+                dynamic_parts.push(text.to_string());
+            } else {
+                stable.push(serde_json::json!({
+                    "type": "text",
+                    "text": text,
+                    "cache_control": {"type": "ephemeral"},
+                }));
+            }
+        }
+        (stable, dynamic_parts.join("\n\n"))
+    }
+
+    /// 把动态系统后缀追加到最后一条 user 消息末尾，并在倒数第二条消息上放置
+    /// 第 4 个 ephemeral 缓存断点（覆盖 few-shot/会话信封/对话历史；最后一条
+    /// 消息每轮都是新的，不标记）。
+    ///
+    /// 动态文本落在每轮本来就变化的最新 user/tool_result 消息中，历史消息
+    /// 一旦形成即字节固定，因此 system→tools→历史前缀全程稳定，缓存断点可
+    /// 逐轮滚动命中。
+    fn relocate_dynamic_system(messages: &mut Vec<serde_json::Value>, dynamic_text: &str) {
+        if !dynamic_text.is_empty() {
+            match messages
+                .iter()
+                .rposition(|m| m["role"].as_str() == Some("user"))
+            {
+                Some(idx) => Self::append_text_block(&mut messages[idx], dynamic_text),
+                None => messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": dynamic_text}],
+                })),
+            }
+        }
+        if messages.len() >= 2 {
+            let idx = messages.len() - 2;
+            Self::mark_last_block_cached(&mut messages[idx]);
+        }
+    }
+
+    /// 向 Anthropic 消息追加一个 text content block（字符串 content 自动升级为数组）。
+    fn append_text_block(message: &mut serde_json::Value, text: &str) {
+        let content = message["content"].take();
+        message["content"] = match content {
+            serde_json::Value::String(s) => serde_json::json!([
+                {"type": "text", "text": s},
+                {"type": "text", "text": text},
+            ]),
+            serde_json::Value::Array(mut arr) => {
+                arr.push(serde_json::json!({"type": "text", "text": text}));
+                serde_json::Value::Array(arr)
+            }
+            _ => serde_json::json!([{"type": "text", "text": text}]),
+        };
+    }
+
+    /// 在消息的最后一个 content block 上标记 ephemeral 缓存断点（字符串 content
+    /// 自动升级为单元素数组）。
+    fn mark_last_block_cached(message: &mut serde_json::Value) {
+        let content = message["content"].take();
+        message["content"] = match content {
+            serde_json::Value::String(s) => serde_json::json!([{
+                "type": "text",
+                "text": s,
+                "cache_control": {"type": "ephemeral"},
+            }]),
+            serde_json::Value::Array(mut arr) => {
+                if let Some(last) = arr.last_mut() {
+                    if last.get("cache_control").is_none() {
+                        last["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                    }
+                }
+                serde_json::Value::Array(arr)
+            }
+            other => other,
+        };
+    }
+
     /// 将通用消息格式转换为 Anthropic API 格式
     ///
     /// Anthropic API 的消息格式与 OpenAI 不同：
@@ -2015,44 +2148,14 @@ impl ModelProvider for AnthropicProvider {
         // 使用 convert_messages 转换消息格式
         let mut messages = self.convert_messages(&request.messages);
 
-        // 提取 system 消息，输出为 blocks 数组（支持 prompt caching）
-        // Tier1 静态前缀（第 1 条）与 Tier2 半动态中段（第 2 条）各标记一个
-        // cache_control ephemeral 断点；Tier3 动态后缀不标记。
-        // 多断点缓存：中段变化时只使中段之后的缓存失效，静态前缀仍可命中。
-        let system_blocks: Vec<serde_json::Value> = {
-            let system_parts: Vec<String> = messages.iter()
-                .filter(|m| m["role"].as_str() == Some("system"))
-                .map(|m| {
-                    // 兼容 Text（字符串）和 Blocks（数组含 text 块）两种 content 形态
-                    if let Some(s) = m["content"].as_str() {
-                        s.to_string()
-                    } else if let Some(arr) = m["content"].as_array() {
-                        arr.iter()
-                            .filter_map(|blk| blk.get("text").and_then(|t| t.as_str()))
-                            .collect::<Vec<_>>()
-                            .join("")
-                    } else {
-                        String::new()
-                    }
-                })
-                .collect();
-            system_parts
-                .into_iter()
-                .enumerate()
-                .map(|(i, text)| {
-                    let mut block = serde_json::json!({
-                        "type": "text",
-                        "text": text,
-                    });
-                    // 静态前缀 + 半动态中段参与缓存（前两个系统块）
-                    if i < 2 {
-                        block["cache_control"] = serde_json::json!({"type": "ephemeral"});
-                    }
-                    block
-                })
-                .collect()
-        };
+        // 提取 system 消息，输出为 blocks 数组（支持 prompt caching）。
+        // Tier1 静态前缀、Tier2 半动态中段各是一个 ephemeral 断点；
+        // Tier3 动态后缀（cncoder_dynamic 标记）不进 system 字段，重定位到
+        // 当轮最后一条 user 消息——否则逐轮变化的它会让 tools 断点失效。
+        let (system_blocks, dynamic_text) =
+            Self::build_anthropic_system_blocks(&request.messages);
         messages.retain(|m| m["role"].as_str() != Some("system"));
+        Self::relocate_dynamic_system(&mut messages, &dynamic_text);
 
         // 构建 Anthropic 请求体
         let mut body = serde_json::json!({
@@ -2240,34 +2343,14 @@ impl ModelProvider for AnthropicProvider {
         // 转换消息格式
         let mut messages = self.convert_messages(&request.messages);
 
-        // 提取 system 消息，输出为 blocks 数组（支持 prompt caching）
-        // P6.5: 同 chat()，直接从原始 ChatMessage 提取文本
-        // Tier1 静态前缀（第 1 条）与 Tier2 半动态中段（第 2 条）各标记一个
-        // cache_control ephemeral 断点；Tier3 动态后缀不标记。
-        // 多断点缓存：中段变化时只使中段之后的缓存失效，静态前缀仍可命中。
-        let system_blocks: Vec<serde_json::Value> = {
-            let system_parts: Vec<String> = request.messages.iter()
-                .filter(|m| m.role == "system")
-                .map(|m| m.content.as_text())
-                .filter(|s| !s.is_empty())
-                .collect();
-            system_parts
-                .into_iter()
-                .enumerate()
-                .map(|(i, text)| {
-                    let mut block = serde_json::json!({
-                        "type": "text",
-                        "text": text,
-                    });
-                    // 静态前缀 + 半动态中段参与缓存（前两个系统块）
-                    if i < 2 {
-                        block["cache_control"] = serde_json::json!({"type": "ephemeral"});
-                    }
-                    block
-                })
-                .collect()
-        };
+        // 提取 system 消息，输出为 blocks 数组（支持 prompt caching）。
+        // 同 chat()：Tier1/Tier2 稳定块带 ephemeral 断点；Tier3 动态后缀
+        // （cncoder_dynamic 标记）重定位到最后一条 user 消息；倒数第二条
+        // 消息放置覆盖对话历史的第 4 断点。
+        let (system_blocks, dynamic_text) =
+            Self::build_anthropic_system_blocks(&request.messages);
         messages.retain(|m| m["role"].as_str() != Some("system"));
+        Self::relocate_dynamic_system(&mut messages, &dynamic_text);
 
         // 构建请求体
         let mut body = serde_json::json!({
@@ -2727,11 +2810,22 @@ impl GeminiProvider {
     fn convert_messages(&self, messages: &[ChatMessage]) -> (Vec<serde_json::Value>, Option<serde_json::Value>) {
         let mut contents = Vec::new();
         let mut system_parts: Vec<String> = Vec::new();
+        // Tier3 动态后缀不进 system_instruction：Gemini 隐式上下文缓存按
+        // 前缀匹配，逐轮变化的 system_instruction 会使整段缓存失效。
+        // 收集后并入最后一条真实 user 消息的 parts。
+        let mut dynamic_parts: Vec<String> = Vec::new();
 
         for m in messages {
             match m.role.as_str() {
                 "system" => {
-                    system_parts.push(m.content.as_text());
+                    let text = m.content.as_text();
+                    if m.name.as_deref() == Some(DYNAMIC_SYSTEM_NAME) {
+                        if !text.is_empty() {
+                            dynamic_parts.push(text);
+                        }
+                    } else {
+                        system_parts.push(text);
+                    }
                 }
                 "user" => {
                     let parts = Self::content_to_gemini_parts(&m.content);
@@ -2785,6 +2879,26 @@ impl GeminiProvider {
                     }));
                 }
                 _ => {}
+            }
+        }
+
+        // 动态后缀并入最后一条真实 user 消息（tool 结果在 Gemini 中 role 为
+        // "function"，不会被误选）；没有 user 消息时新增一条。
+        let dynamic_text = dynamic_parts.join("\n\n");
+        if !dynamic_text.is_empty() {
+            match contents
+                .iter()
+                .rposition(|c| c["role"].as_str() == Some("user"))
+            {
+                Some(idx) => {
+                    if let Some(parts) = contents[idx]["parts"].as_array_mut() {
+                        parts.push(serde_json::json!({"text": dynamic_text}));
+                    }
+                }
+                None => contents.push(serde_json::json!({
+                    "role": "user",
+                    "parts": [{"text": dynamic_text}],
+                })),
             }
         }
 
@@ -5620,6 +5734,236 @@ mod tests {
             .unwrap()
             .iter()
             .any(|p| p["type"] == "text"));
+    }
+
+    // ----- Tier3 动态系统后缀重定位（输入前缀缓存保护） -----
+    //
+    // 背景：自主循环轮次提醒等 Tier3 内容逐轮变化。若作为 system 消息留在
+    // 系统前缀中，会截断 Anthropic 的 tools/历史断点以及 OpenAI 系按消息
+    // 前缀匹配的自动缓存。约定打 DYNAMIC_SYSTEM_NAME 标记，由发送层移入
+    // 当轮最后一条 user 消息（该消息每轮本来就是新内容）。
+
+    fn dynamic_system_msg(text: &str) -> ChatMessage {
+        let mut m = ChatMessage::system(text);
+        m.name = Some(DYNAMIC_SYSTEM_NAME.to_string());
+        m
+    }
+
+    #[test]
+    fn test_anthropic_system_blocks_split_dynamic_suffix() {
+        let msgs = vec![
+            ChatMessage::system("STATIC"),
+            ChatMessage::system("SEMI"),
+            dynamic_system_msg("ITER-7"),
+            ChatMessage::user("hi"),
+        ];
+        let (blocks, dynamic) = AnthropicProvider::build_anthropic_system_blocks(&msgs);
+        assert_eq!(blocks.len(), 2, "仅 Tier1/Tier2 稳定块进入 system");
+        assert_eq!(blocks[0]["text"], "STATIC");
+        assert_eq!(blocks[1]["text"], "SEMI");
+        for b in &blocks {
+            assert_eq!(
+                b["cache_control"]["type"], "ephemeral",
+                "稳定 system 块必须带 ephemeral 断点"
+            );
+        }
+        assert_eq!(dynamic, "ITER-7", "动态后缀应被单独收集");
+    }
+
+    #[test]
+    fn test_anthropic_relocate_dynamic_and_history_breakpoint() {
+        let provider = AnthropicProvider::new(ProviderConfig::anthropic("test-key"))
+            .expect("Anthropic provider 应能创建");
+        let msgs = vec![
+            ChatMessage::system("STATIC"),
+            dynamic_system_msg("ITER-7"),
+            ChatMessage::user("第一轮输入"),
+            ChatMessage::assistant("第一轮回复"),
+            ChatMessage::user("第二轮输入"),
+        ];
+        let mut converted = provider.convert_messages(&msgs);
+        converted.retain(|m| m["role"].as_str() != Some("system"));
+        AnthropicProvider::relocate_dynamic_system(&mut converted, "ITER-7");
+
+        // 无残留 system 消息
+        assert!(!converted.iter().any(|m| m["role"] == "system"));
+
+        // 末条 user：原始输入 + 动态后缀（两个 text block）
+        let last = converted.last().unwrap();
+        assert_eq!(last["role"], "user");
+        let blocks = last["content"].as_array().expect("应升级为 blocks 数组");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["text"], "第二轮输入");
+        assert_eq!(blocks[1]["text"], "ITER-7");
+
+        // 倒数第二条（assistant）放置覆盖历史的第 4 断点
+        let penultimate = &converted[converted.len() - 2];
+        assert_eq!(penultimate["role"], "assistant");
+        let pb = penultimate["content"]
+            .as_array()
+            .expect("字符串 content 标记断点时应升级为数组");
+        assert_eq!(pb[0]["text"], "第一轮回复");
+        assert_eq!(pb[0]["cache_control"]["type"], "ephemeral");
+
+        // 历史 user 消息保持字节纯净，动态后缀不得污染可缓存前缀
+        assert_eq!(converted[0]["content"].as_str(), Some("第一轮输入"));
+    }
+
+    #[test]
+    fn test_anthropic_relocate_dynamic_appends_to_tool_result_user() {
+        // 自主循环续跑：末条是 tool 结果（转换后为 role=user 的 tool_result），
+        // 动态文本作为追加 text block 与其共存；倒数第二条 assistant(tool_use)
+        // 获得历史断点。
+        let provider = AnthropicProvider::new(ProviderConfig::anthropic("test-key"))
+            .expect("Anthropic provider 应能创建");
+        let tc = ToolCall {
+            id: "call_1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "run_command".into(),
+                arguments: r#"{"cmd":"ls"}"#.into(),
+            },
+        };
+        let msgs = vec![
+            ChatMessage::system("STATIC"),
+            dynamic_system_msg("ITER-9"),
+            ChatMessage::assistant_with_tools("", vec![tc]),
+            ChatMessage::tool_result("call_1", "done"),
+        ];
+        let mut converted = provider.convert_messages(&msgs);
+        converted.retain(|m| m["role"].as_str() != Some("system"));
+        AnthropicProvider::relocate_dynamic_system(&mut converted, "ITER-9");
+
+        let last = converted.last().unwrap();
+        assert_eq!(last["role"], "user");
+        let blocks = last["content"].as_array().unwrap();
+        assert!(
+            blocks.iter().any(|b| b["type"] == "tool_result"),
+            "tool_result 块必须保留"
+        );
+        assert!(
+            blocks.iter().any(|b| b["type"] == "text" && b["text"] == "ITER-9"),
+            "动态后缀应追加到 tool_result user 消息"
+        );
+        // 倒数第二条 assistant(tool_use) 带断点
+        let penultimate = &converted[converted.len() - 2];
+        assert_eq!(penultimate["role"], "assistant");
+        let pb = penultimate["content"].as_array().unwrap();
+        assert!(pb.iter().any(|b| b["cache_control"]["type"] == "ephemeral"));
+    }
+
+    #[test]
+    fn test_anthropic_no_dynamic_no_spurious_breakpoint_on_short_history() {
+        // 无动态后缀时不注入额外内容；只有 1 条消息时不放置历史断点
+        let provider = AnthropicProvider::new(ProviderConfig::anthropic("test-key")).unwrap();
+        let msgs = vec![ChatMessage::system("STATIC"), ChatMessage::user("hi")];
+        let mut converted = provider.convert_messages(&msgs);
+        converted.retain(|m| m["role"].as_str() != Some("system"));
+        AnthropicProvider::relocate_dynamic_system(&mut converted, "");
+        assert_eq!(converted.len(), 1);
+        assert_eq!(converted[0]["content"].as_str(), Some("hi"));
+        assert!(
+            converted[0]
+                .get("cache_control")
+                .and_then(|v| v.as_str())
+                .is_none(),
+            "短历史不应标记断点"
+        );
+        // 字符串 content 不应被意外升级为数组
+        assert!(converted[0]["content"].is_string());
+    }
+
+    #[test]
+    fn test_openai_dynamic_system_relocated_prefix_kept_stable() {
+        let provider = OpenAiProvider::new(ProviderConfig::openai("test-key"))
+            .expect("OpenAI provider 应能创建");
+
+        let values = provider.openai_messages(&vec![
+            ChatMessage::system("STATIC"),
+            dynamic_system_msg("ITER-7"),
+            ChatMessage::user("任务A"),
+        ]);
+        // STATIC 保留为 system；动态后缀不得作为 system 消息出现
+        assert!(values.iter().any(|m| m["role"] == "system" && m["content"] == "STATIC"));
+        assert!(!values
+            .iter()
+            .any(|m| m["role"] == "system" && m["content"] == "ITER-7"));
+        // 末条 user 合并原始输入与动态后缀
+        let last = values.last().unwrap();
+        assert_eq!(last["role"], "user");
+        let merged = last["content"].as_str().unwrap();
+        assert!(merged.contains("任务A") && merged.contains("ITER-7"));
+
+        // 下一轮：历史 user 必须字节纯净（不含上一轮动态后缀），system 前缀稳定，
+        // 新动态后缀只落在最新 user —— 前缀缓存可逐轮命中。
+        let next = provider.openai_messages(&vec![
+            ChatMessage::system("STATIC"),
+            dynamic_system_msg("ITER-8"),
+            ChatMessage::user("任务A"),
+            ChatMessage::assistant("回复A"),
+            ChatMessage::user("任务B"),
+        ]);
+        assert_eq!(next[0], values[0], "system 前缀跨轮字节一致");
+        assert_eq!(next[1]["role"], "user");
+        assert_eq!(next[1]["content"].as_str(), Some("任务A"), "历史 user 不被动态后缀污染");
+        assert_eq!(next[2]["content"].as_str(), Some("回复A"));
+        let last2 = next.last().unwrap();
+        let merged2 = last2["content"].as_str().unwrap();
+        assert!(merged2.contains("任务B") && merged2.contains("ITER-8"));
+        assert!(!merged2.contains("ITER-7"));
+    }
+
+    #[test]
+    fn test_openai_dynamic_system_after_tool_result_gets_new_user_message() {
+        // 自主循环续跑：末条是 tool 角色消息，OpenAI 协议下新增一条 user
+        // 承载动态后缀（tool→user 合法交替），历史结构不被污染。
+        let provider = OpenAiProvider::new(ProviderConfig::openai("test-key")).unwrap();
+        let values = provider.openai_messages(&vec![
+            ChatMessage::system("STATIC"),
+            dynamic_system_msg("ITER-3"),
+            ChatMessage::assistant_with_tools(
+                "",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall {
+                        name: "list_directory".into(),
+                        arguments: "{}".into(),
+                    },
+                }],
+            ),
+            ChatMessage::tool_result("c1", "[]"),
+        ]);
+        let last = values.last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(last["content"].as_str().unwrap().contains("ITER-3"));
+        assert_eq!(values[values.len() - 2]["role"], "tool");
+    }
+
+    #[test]
+    fn test_gemini_dynamic_system_excluded_from_system_instruction() {
+        let provider = GeminiProvider::new(ProviderConfig::gemini("test-key"))
+            .expect("Gemini provider 应能创建");
+        let (contents, system_instruction) = provider
+            .convert_messages(&vec![
+                ChatMessage::system("STATIC"),
+                dynamic_system_msg("ITER-7"),
+                ChatMessage::user("hi"),
+            ]);
+        let si = system_instruction.expect("应存在 system_instruction").to_string();
+        assert!(si.contains("STATIC"));
+        assert!(!si.contains("ITER-7"), "动态后缀不得进入逐轮缓存的 system_instruction");
+
+        let last = contents.last().unwrap();
+        assert_eq!(last["role"], "user");
+        let texts: Vec<&str> = last["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect();
+        assert!(texts.contains(&"hi"));
+        assert!(texts.contains(&"ITER-7"), "动态后缀应并入最后一条 user 的 parts");
     }
 
     #[test]

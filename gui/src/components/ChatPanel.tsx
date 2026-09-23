@@ -186,7 +186,9 @@ const ReasoningBlock = memo(
 /// 思考过程渲染：按 \n\n 分段。流式期间展示最近若干段（DOM 安全防冻结）；
 /// 完整思考过程结束后，若整轮超长则"整轮折叠"为单一预览块（保留字符数由
 /// reasoningPreviewLen 控制），单段不再按长度单独折叠。最后一段显示流式光标。
-const ReasoningBlocks = memo(function ReasoningBlocks({
+///
+/// 导出供单元测试直接验证「思考折叠预览字符数」设置（0=不折叠）。
+export const ReasoningBlocks = memo(function ReasoningBlocks({
   reasoning,
   isStreaming,
   reasoningPreviewLen,

@@ -9560,8 +9560,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         // 1c. 动态系统后缀（随带变化，不参与前缀缓存，置于最末）
+        // 打 cncoder_dynamic 标记：provider 发送层会将其移出 system 前缀、
+        // 重定位到当轮最后一条 user 消息，避免逐轮变化的文本打断 tools/历史
+        // 的前缀缓存（Anthropic tools 断点与 OpenAI 系自动前缀缓存）。
         if !dynamic_parts.is_empty() {
-            final_messages.push(ChatMessage::system(dynamic_parts.join("\n\n")));
+            let mut dynamic_msg =
+                ChatMessage::system(dynamic_parts.join("\n\n"));
+            dynamic_msg.name =
+                Some(cncoder_models::types::DYNAMIC_SYSTEM_NAME.to_string());
+            final_messages.push(dynamic_msg);
         }
 
         // C2: 注入 few-shot 工具调用示例（对标 MiMo-Code 的 message-based few-shot）
