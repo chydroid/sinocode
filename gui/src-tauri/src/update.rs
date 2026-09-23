@@ -511,7 +511,7 @@ fn windows_install_cmd(pending: &UpdatePending, current_pid: u32) -> String {
         r#"@echo off
 setlocal enabledelayedexpansion
 rem CnCoder Auto-Update Bootstrap. Auto-generated. DO NOT EDIT.
-rem 更新流程：等待旧进程 → NSIS 向导 → 装完重启 → 写成功标记 → 清 pending
+rem 更新流程：等待旧进程 → 等文件释放 → NSIS 向导(/D=锁目录) → 装完等文件就绪 → 自动重启 → 写标记
 
 set LOG={log_path}
 echo [%time%] === CnCoder update bootstrap START === >> "%LOG%"
@@ -521,55 +521,77 @@ echo [%time%] launch={launch_exe} >> "%LOG%"
 echo [%time%] version={version} >> "%LOG%"
 echo [%time%] old_pid={pid} >> "%LOG%"
 
-rem 1. 等主进程真正退出（release 文件占用）
-ping -n 3 127.0.0.1 >nul 2>&1
-echo [%time%] ping sleep 3 OK >> "%LOG%"
-
-rem 2. 兜底结束旧进程
+rem === 阶段 1：确保旧进程死透 ===
+rem 先等几秒让它自然退出（可能在做清理），再兜底 kill，再等文件句柄释放
+ping -n 4 127.0.0.1 >nul 2>&1
+echo [%time%] [1] ping 4 OK >> "%LOG%"
 taskkill /PID {pid} /F >nul 2>&1
-ping -n 2 127.0.0.1 >nul 2>&1
-echo [%time%] taskkill + ping 2 OK >> "%LOG%"
+echo [%time%] [1] taskkill /PID {pid} /F done >> "%LOG%"
 
-rem 3. 启动 NSIS GUI 安装向导，/D= 锁定安装目录（/D 后无等号直接跟路径）
-rem    用户仍能看到标准 NSIS 界面，但路径已经预填好→ 不会装到别处
-rem    /wait 让 cmd 阻塞到 setup 退出
+rem 等旧 exe 文件句柄被 OS 释放（最多等 15 秒）
+set WAIT_UNLOCK=0
+for /L %%i in (1,1,30) do (
+  if !WAIT_UNLOCK!==0 (
+    rem 尝试独占打开旧 exe——成功=句柄已释放；失败=还被占
+    2>nul (>>"{launch_exe}") (
+      rem 能写入=文件不被锁了（append 成功=独占获得）
+      set WAIT_UNLOCK=1
+      echo [%time%] [1] old exe handle released after %%i tries >> "%LOG%"
+    ) else (
+      rem 还被锁，再等
+    )
+    ping -n 1 127.0.0.1 >nul 2>&1
+  )
+)
+if !WAIT_UNLOCK!==0 echo [%time%] [1] WARNING: old exe still locked after 30s, continuing anyway >> "%LOG%"
+
+rem === 阶段 2：启动 NSIS 安装向导 ===
+rem /D= 锁定安装目录——NSIS 最高优先级，覆盖注册表记忆值和默认路径
+rem 关键：/D= 路径必须用引号包围，否则带空格的路径会被 cmd 截断！
+rem    start "" /wait "setup.exe" /D="D:\Program Files\CnCoder"  ✅ 正确
+rem    start "" /wait "setup.exe" /D=D:\Program Files\CnCoder    ❌ 被截断
+rem 引号会被 Windows CommandLineToArgvW 自动剥离，NSIS 拿到干净路径
+rem /wait 让 cmd 阻塞到 setup 退出
 start "" /wait "{exe_path}" /D="{install_dir}"
 set NSIS_EXIT=%ERRORLEVEL%
-echo [%time%] NSIS exit_code=%NSIS_EXIT% >> "%LOG%"
+echo [%time%] [2] NSIS exit_code=%NSIS_EXIT% >> "%LOG%"
+if !NSIS_EXIT! neq 0 (
+  echo [%time%] [2] NSIS returned non-zero — installation may have failed >> "%LOG%"
+)
 
-rem 4. 等 NSIS 完全 release 文件（装完向导关闭后它可能还在清理）
-ping -n 2 127.0.0.1 >nul 2>&1
+rem === 阶段 3：等 NSIS 完全 release 文件（它关闭向导后还在做最后清理）===
+ping -n 3 127.0.0.1 >nul 2>&1
 
-rem 5. 带重试探测并启动新版（最多 10 次 × 1s）
+rem === 阶段 4：带重试探测并启动新版（最多 10 次 × 2s = 20 秒）===
 set LAUNCHED=0
 for /L %%i in (1,1,10) do (
   if !LAUNCHED!==0 (
     if exist "{launch_exe}" (
-      echo [%time%] [%%i] found launch exe, starting >> "%LOG%"
+      echo [%time%] [4] [%%i] found launch exe, starting >> "%LOG%"
       start "" "{launch_exe}"
       if !ERRORLEVEL!==0 (
         set LAUNCHED=1
-        echo [%time%] [%%i] launch SUCCESS >> "%LOG%"
+        echo [%time%] [4] [%%i] launch SUCCESS >> "%LOG%"
       ) else (
-        echo [%time%] [%%i] launch failed code=!ERRORLEVEL! >> "%LOG%"
+        echo [%time%] [4] [%%i] launch failed code=!ERRORLEVEL! >> "%LOG%"
       )
     ) else (
-      echo [%time%] [%%i] launch exe NOT FOUND >> "%LOG%"
+      echo [%time%] [4] [%%i] launch exe NOT YET PRESENT >> "%LOG%"
     )
     ping -n 2 127.0.0.1 >nul 2>&1
   )
 )
-if !LAUNCHED!==0 echo [%time%] FAILED TO LAUNCH NEW VERSION after 10 retries >> "%LOG%"
+if !LAUNCHED!==0 echo [%time%] [4] FAILED TO LAUNCH NEW VERSION after 10 retries >> "%LOG%"
 
-rem 6. 写成功标记（仅当启动成功或至少 exe 存在时写）
+rem === 阶段 5：写成功标记 + 清 pending ===
 if exist "{launch_exe}" (
   echo {version}> "{install_dir}\update_success.json"
-  echo [%time%] wrote update_success.json >> "%LOG%"
+  echo [%time%] [5] wrote update_success.json >> "%LOG%"
+) else (
+  echo [%time%] [5] SKIP success marker — exe still not found >> "%LOG%"
 )
-
-rem 7. 清理 pending 标记
 del /q "{install_dir}\update_pending.json" >nul 2>&1
-echo [%time%] update_pending.json removed >> "%LOG%"
+echo [%time%] [5] update_pending.json removed >> "%LOG%"
 
 echo [%time%] === bootstrap END === >> "%LOG%"
 exit /b 0
