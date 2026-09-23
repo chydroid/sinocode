@@ -583,36 +583,8 @@ async fn test_github_list_repos_no_token_preemptive_guide() {
     let _ = had_token;
 }
 
-/// 验证 github_api_error 对 401 给出可操作的修复引导
-#[test]
-fn test_github_api_error_401_has_guidance() {
-    // 直接调用错误转换函数（无需网络）
-    let had_token = std::env::var("GITHUB_TOKEN").is_ok() || std::env::var("GH_TOKEN").is_ok();
-    let err = cncoder_tools::builtin_mcp::github_api_error_for_test(
-        401,
-        r#"{"message":"Requires authentication","documentation_url":"https://docs.github.com/rest"}"#,
-    );
-    let msg = format!("{}", err);
-    if had_token {
-        assert!(
-            msg.contains("检查令牌是否有效"),
-            "已配置 token 时应提示检查有效性: {}",
-            msg
-        );
-    } else {
-        assert!(
-            msg.contains("GITHUB_TOKEN") || msg.contains("GH_TOKEN"),
-            "未配置 token 时应提示配置令牌: {}",
-            msg
-        );
-        assert!(
-            msg.contains("owner"),
-            "应提示改用公开 owner 端点: {}",
-            msg
-        );
-    }
-    assert!(msg.contains("原因与修复"), "应包含原因与修复: {}", msg);
-}
+// 注：test_github_api_error_401_has_guidance 已随内置 builtin_mcp 模块一并移除
+// （github 内置 MCP 服务器已删除，github_api_error_for_test 不再存在）。
 
 // =============================================================================
 // R2.4-ENH：内置 MCP 服务器功能可用性验证

@@ -1943,6 +1943,7 @@ const MessageItem = memo(
   },
   (prevProps, nextProps) =>
     prevProps.item === nextProps.item &&
+    prevProps.index === nextProps.index &&
     prevProps.isStreaming === nextProps.isStreaming &&
     prevProps.isExpanded === nextProps.isExpanded &&
     prevProps.isRunning === nextProps.isRunning &&

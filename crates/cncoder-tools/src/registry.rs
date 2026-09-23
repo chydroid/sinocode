@@ -1012,7 +1012,7 @@ impl ToolRegistry {
             Tool::new(
                 "run_subagents_parallel",
                  "并行派发多个子代理同时执行独立任务，汇总结果。适合宽泛任务（大规模代码库探索、多模块同步重构），可显著缩短迭代时间。\n\
-                  ⚠️ 并发上限 2 个（MAX_CONCURRENT_AGENTS=2），多任务请分批：第一批跑完再派下一批。\n\
+                  ⚠️ 并发上限 4 个（MAX_CONCURRENT_AGENTS=4），多任务请分批：第一批跑完再派下一批。\n\
                   ⚠️ 前提：当前会话需已注入 SubagentManager（GUI/CLI 启动时自动完成）。未注入则降级为失败提示。",
                 ToolCategory::System,
                 RiskLevel::Medium,
@@ -1024,7 +1024,7 @@ impl ToolRegistry {
                 "properties": {
                     "tasks": {
                          "type": "array",
-                         "description": "子任务数组（最多 2 个，分批执行：第一批 ≤ 2 个跑完再派下一批）",
+                         "description": "子任务数组（最多 4 个，分批执行：第一批 ≤ 4 个跑完再派下一批）",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -1038,9 +1038,9 @@ impl ToolRegistry {
                 },
                 "required": ["tasks"]
             }))
-            .with_system_prompt_snippet("并行派发多个子代理同时执行独立任务（⚠️ 并发上限 2，分批派）")
+            .with_system_prompt_snippet("并行派发多个子代理同时执行独立任务（⚠️ 并发上限 4，分批派）")
             .with_usage_guidelines([
-                "并发上限 2 个：tasks 数组最多 2 项，超过请分批派——第一批跑完再派下一批",
+                "并发上限 4 个：tasks 数组最多 4 项，超过请分批派——第一批跑完再派下一批",
                 "每个子代理的任务必须独立，不要有状态依赖"
             ]),
         )?;

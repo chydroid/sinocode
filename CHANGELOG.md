@@ -1,4 +1,34 @@
 
+## [CLI/GUI 1.0.380] - 2026-09-23
+
+### Summary of changes
+
+- **大幅削减每轮无效输入 token**（用户反馈：只问一句"你是谁？"，输入却达 28,713 tokens）
+  - **【根因修复】few-shot 教学消息被错误持久化进会话历史**：9 条工具教学消息（name=fewshot）本应由 `step_build_prompt` 每轮重新注入，却随会话快照落盘。恢复老会话后变成「历史里一份 + 每轮新注入一份」重复发送，且教学示例引用了已删除的 `grep_search` 工具，持续误导模型。
+    - `gui/src-tauri/src/lib.rs`：`clean_chat_messages()` 增加 fewshot 过滤（保存与加载双向生效，**存量脏会话下次加载时自动清理**）；agent 消息写回 `current_messages` 处增加同名过滤双重保险。
+  - **系统提示词 Tier1 静态段瘦身约 45%**（10,629 → 5,226 字符）：
+    - 删除整段「CodeGraph 代码图谱使用指南」（codegraph 工具早已移除，属死指令）；
+    - 删除 6 个不存在工具的幻觉引用（`read_file_lines`/`grep_search`/`search_in_file`/`file_index`/`get_file_info`/`count_lines`）及围绕它们的 R36 阈值策略；
+    - 核心原则、Token 节约、输出规范等章节去口语化合并，保留全部强制规则与测试依赖的关键断言字符串；
+    - 子代理章节重写：删除两个大段 JSON 示例与过时预算数字（120k/100k/150k/192k、上限 7、建议 ≤3），统一为「单批最多 4 个、超出分批」（与 `MAX_CONCURRENT_AGENTS=4` 一致）；删除不存在的 `task` 工具引用；
+    - 任务完成验证段保留 90% 覆盖率核对规则，删除冗长的 22 项 bug 示例。
+  - **工具 schema 瘦身约 17%**（11,556 → 9,580 字符）：`intent` 字段的英文长描述（230 字符 × 13 工具）压缩为一句中文，字段机制与必填性不变；修正 `run_subagents_parallel` 描述/参数/snippet 中"并发上限 2"为 4；并行提醒 hint 中"3-7 个区域"同步修正。
+  - **桌面打包规则改为按需注入**：Electron 构建验证 5 条铁则（约 900 字符）此前每轮无条件注入，普通问答（如"你是谁"）纯白花销；现仅在最近消息命中 electron/tauri/nsis/打包/exe 等关键词时注入，规则本身一条不少。
+  - **环境信息块压缩约 60%**（约 900 → 350 字符）：合并重复的 Shell 约定长段，移除 `copy_file`/`rename_symbol` 两个不存在工具的引用。
+  - few-shot 并行搜索示例由已删除的 `grep_search` 改为 `search_files`（content/pattern 双模式参数）。
+  - 实测首轮固定开销由 ~9,660 估算 token 降至 ~6,560（**-32%**），且功能行为不变；普通对话每轮再省约 1,250 字符动态注入。
+- **修复预存测试编译错误**：`crates/cncoder-tools/tests/bugfix_test.rs` 仍调用随内置 MCP 模块一并删除的 `github_api_error_for_test`（v1.0.378 起 `cargo test --workspace` 无法编译），移除该死测试函数。
+
+## [CLI/GUI 1.0.379] - 2026-09-23
+
+### Summary of fixes
+
+- **修复聊天记录滚动时内容重复/重叠**（用户反馈：鼠标滚轮查看历史消息时，部分内容重复出现遮挡真正该显示的内容）
+  - 根因：`getItemId` 对 `task_summary` 类型用 `summary-${index}` 作为 Virtuoso `computeItemKey`。向上滚动加载历史消息时新条目整体前置，已有条目的绝对索引前移 → key 漂移 → Virtuoso 无法将旧 DOM 节点匹配到新条目 → 节点复用错乱。且去重逻辑是 per-batch/per-turn 而非全局，列表中可存在多个内容完全相同的 `task_summary`，内容 hash 无法区分。
+  - 修复 1：`ChatDisplayItem` 的 `task_summary` 变体增加可选 `id?: number`；模块级计数器 `taskSummaryIdCounter` + 导出 `getTaskSummaryId()`，在 3 个创建点分配稳定唯一 id；`getItemId` 改为 `summary-${item.id ?? index}`，key 与位置解耦。
+  - 修复 2：`ChatPanel.tsx` 的 `MessageItem` memo 比较器补充 `prevProps.index === nextProps.index`，防止索引前移后 `isFirstAfterUser` 等派生 prop 陈旧化。
+  - 参考：commit 1ddb427 用同类模式修复了 `process_collapse` 的滚动重复问题。
+
 ## [CLI/GUI 1.0.378] - 2026-09-23
 
 ### Summary of changes

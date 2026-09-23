@@ -1760,8 +1760,8 @@ const PARALLEL_HINT_MAX: u8 = 8;
 /// 只出现在 `step_build_prompt` 的 dynamic_parts 中，逐轮重建不累积；
 /// 模型成功派发并行子代理后立即停止注入。
 const PARALLEL_SUBAGENT_HINT: &str = "【并行派发提醒】本任务属于『单一但可切分』的宽泛任务：\
-    动手前先按目录/模块/关注点切成 3-7 个互不重叠的区域，\
-    一次调用 run_subagents_parallel 并行派发子代理（只读排查用 explore，边查边改用 general），\
+    动手前先按目录/模块/关注点切成若干互不重叠的区域，\
+    一次调用 run_subagents_parallel 并行派发（单批最多 4 个、超出分批；只读排查用 explore，边查边改用 general），\
     再由你汇总去重、补查遗漏、统一验证。\
     禁止自己逐个文件顺序读取来做全项目检查——那正是本工具要替代的做法。";
 
@@ -9351,20 +9351,11 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         let project_root_escaped = root_str.replace('\\', "/");
         semi_parts.push(format!(
             "\n\n=== 环境信息（权威，禁止臆造路径）===\n\
-             操作系统: {}\n\
-             Shell 类型: {}\n\
-             run_command 应使用: {}；{}\n\
-             项目根目录(沙箱根): {}\n\n\
-             ⚠️ 命令约定（已确定当前环境，禁止使用本环境不兼容的命令）：\n\
-             调用 run_command 时，必须按上面的 Shell 类型选择语法，不得臆造其他平台的命令。\n\
-             ⚠️ 所有文件类工具（read_file / run_command / search 等）的路径必须以\n\
-             上方项目根目录为基础构造。项目根目录即当前可信沙箱，你拥有其下文件的\n\
-             完全读/写/执行权限；但任何指向**其他顶级目录**的路径（尤其是非本系统\n\
-             的 /Users/xxx、~/xxx 等）都会被沙箱拦截。若你真的不确定目标文件路径，\n\
-             请先在项目根目录内用 list_directory / search 精确定位，而不是臆造路径。\n\
-             🎯 文件操作优先用专用工具：移动→move_file、复制→copy_file、删除→delete_file、\n\
-             新建→write_file、修改已有→edit_file、批量改名→rename_symbol。\n\
-             当前日期: {} (会话开始时间，不会随推理更新)",
+             操作系统: {} | Shell: {}（run_command 用 {}；{}）\n\
+             项目根目录(沙箱根): {}\n\
+             文件类工具路径必须以项目根目录为基础构造；指向其他顶级目录（如非本机的 /Users/xxx、~/xxx）会被沙箱拦截。不确定路径时先 list_directory/search_files 定位。\n\
+             文件操作优先用专用工具：新建 write_file、修改 edit_file、移动 move_file、删除 delete_file。\n\
+             当前日期: {}",
             os_display,
             shell_display,
             shell_commands_hint,
@@ -9391,31 +9382,42 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             resolved_model
         ));
 
-        // 桌面/Electron 应用构建与打包权威规则（半动态缓存段，命中前缀缓存减少重复传输）。
-        // 解决 real-world 事故：LLM 打包 Electron 应用时，
-        //   ① 误认为 index.html 一定在项目根，实际在 web/ 子目录 → loadFile 加载根路径报 ERR_FILE_NOT_FOUND；
-        //   ② 用"NODE_ENV 未设置则默认 development"分支，导致已打包 exe 永远走开发分支加载错误路径；
-        //   ③ 改完源码未重新打包就去验证，验证的是旧产物；
-        //   ④ 只看到"构建命令成功返回"，没实际启动产物确认能运行（build 成功≠产物可用）。
-        // 这些规则让模型在编写/修正打包类任务的代码时一步到位、并能自证产物可用。
-        semi_parts.push(
-            "\n\n=== 桌面/Electron 应用构建·打包·验证权威规则 ===\n\
-             当任务涉及构建、打包、运行或验证可执行程序 / 桌面应用（如 Electron、electron-packager、electron-builder）时，必须遵守：\n\
-             1. 【入口路径以实际布局为准】加载 HTML 入口前，先用 list_directory/search 确认 index.html 的真实位置\n\
-                （可能位于 web/、src/、public/ 等子目录），用 `path.join(__dirname, '<实际相对路径>')` 加载；\n\
-                绝不硬编码 `app.asar/...`，也绝不要假设它在项目根目录。\n\
-             2. 【用 app.isPackaged 区分开发/生产】判断开发环境用 `app.isPackaged`（开发跑 electron . 为 false，\n\
-                打包后为 true）。不能依赖『NODE_ENV 未设置则默认 development』——已打包的 exe 通常不会设置 NODE_ENV，\n\
-                否则会默认走开发分支、加载错误的入口路径而启动失败。esbuild/Vite 场景同理，打包产物要用 `!app.isPackaged` 或准确的 NODE_ENV 判定。\n\
-             3. 【改源码必须重新打包】每修改一次源码后，都要重新执行打包命令以重新生成产物；\n\
-                先打包后改的产物并不包含本次修复，验证前务必以『最新产物』为准。\n\
-             4. 【验证=实际启动产物】打包完成后，必须实际启动最新产物并检查其 stderr / 日志（可用 `--enable-logging`），\n\
-                确认无 `ERR_FILE_NOT_FOUND`、`Cannot find module`、`Error while loading` 等启动期错误，进程稳定存活才算通过。\n\
-                构建命令成功返回 ≠ 产物可用：入口/路径/依赖缺失时产物可能一运行即崩溃。\n\
-             5. 【asar 校验】若产物被打进 asar，可用 `npx asar list <路径>/app.asar` 核验入口文件的实际路径，\n\
-                确保 loadFile 目标与 asar 内真实路径一致。"
+        // 桌面/Electron 应用构建与打包规则：仅当近期任务与打包相关时才注入。
+        // 解决 real-world 事故：① 误认为 index.html 一定在项目根，实际在子目录，loadFile 报 ERR_FILE_NOT_FOUND；
+        // ② "NODE_ENV 未设置则默认 development" 导致已打包 exe 误走开发分支；③ 改完源码未重新打包就验证旧产物；
+        // ④ 只看构建命令成功、没实际启动产物确认能运行。与打包无关的普通问答（如"你是谁"）不需要这些规则，
+        // 每轮无条件注入会白送近 1k 输入 token，故按关键词门控。
+        let packaging_keywords = [
+            "electron", "asar", "nsis", "tauri", "electron-builder", "electron-packager",
+            "打包", "安装包", "可执行程序", ".exe",
+        ];
+        let recent_texts: Vec<String> = self
+            .messages
+            .iter()
+            .rev()
+            .take(12)
+            .map(|m| m.content.as_text().to_lowercase())
+            .collect();
+        let current_input = self.last_user_input.clone().unwrap_or_default().to_lowercase();
+        let packaging_relevant = recent_texts
+            .iter()
+            .map(|s| s.as_str())
+            .chain(std::iter::once(current_input.as_str()))
+            .any(|t| packaging_keywords.iter().any(|k| t.contains(k)));
+        if packaging_relevant {
+            semi_parts.push(
+            "\n\n=== 桌面应用构建·打包·验证规则（当前任务涉及打包）===\n\
+             1. 【入口路径以实际布局为准】加载 HTML 前先 list_directory/search_files 确认 index.html 真实位置\n\
+                （可能在 web/、src/、public/ 等子目录），用 `path.join(__dirname, '<相对路径>')` 加载；不硬编码 `app.asar/...`，不假设在项目根。\n\
+             2. 【用 app.isPackaged 区分开发/生产】不要用『NODE_ENV 未设置则默认 development』——打包后的 exe 通常不设 NODE_ENV，\n\
+                会误走开发分支、加载错误入口而启动失败；esbuild/Vite 场景用 `!app.isPackaged` 或准确的环境判定。\n\
+             3. 【改源码必须重新打包】先打包后改的产物不含本次修复，验证以最新产物为准。\n\
+             4. 【验证=实际启动产物】必须实际启动最新产物并检查 stderr/日志（可加 `--enable-logging`），\n\
+                确认无 `ERR_FILE_NOT_FOUND`、`Cannot find module`、`Error while loading` 等启动错误、进程稳定存活；构建命令成功 ≠ 产物可用。\n\
+             5. 【asar 校验】可用 `npx asar list <路径>/app.asar` 核验入口文件实际路径。"
                 .to_string(),
         );
+        }
 
         // 移除上一轮注入的系统消息（系统提示词和自主循环提醒），防止重复注入
         // 仅移除开头和结尾的系统消息，保留对话中间的持久系统消息（如记忆注入、策略提示）

@@ -82,7 +82,7 @@ export type ChatDisplayItem =
   | { type: "system"; content: string }
   | { type: "error"; content: string }
   | { type: "warning"; content: string }
-  | { type: "task_summary" }
+  | { type: "task_summary"; id?: number }
   | { type: "iteration_progress"; content: string; current: number; max: number }
   | {
       // 压缩摘要独立卡片（借鉴 pi-app TimelineSummary）：压缩前进展、已读/已改文件分层展示
@@ -134,6 +134,14 @@ function pushCompactionItem(items: ChatDisplayItem[], event: AgentStreamEvent): 
 ///  - tool_call / ask_user → call_id（已有）
 ///  - process_collapse → 子项级联哈希（已有）
 ///  - 其余（error/warning/system/approval/permission）→ 内容 hash
+/// v1.0.379：task_summary 全局计数器——为每个 task_summary 分配稳定唯一 id，
+/// 使 getItemId 的 key 与位置解耦（旧实现用 index，滚动加载历史消息时
+/// 索引整体前移 → key 漂移 → Virtuoso 无法正确复用 DOM 节点 → 内容重复/重叠）。
+let taskSummaryIdCounter = 0;
+export function getTaskSummaryId(): number {
+  return taskSummaryIdCounter++;
+}
+
 export function getItemId(item: ChatDisplayItem, index: number): string {
   switch (item.type) {
     case "tool_call":
@@ -164,8 +172,9 @@ export function getItemId(item: ChatDisplayItem, index: number): string {
     case "permission":
       return `perm-${hashString(JSON.stringify(item.tools.slice(0, 3)))}`;
     case "task_summary":
-      // 用 index + 类型前缀；task_summary 由 done 事件固定在消息流位置，渲染中不会漂移
-      return `summary-${index}`;
+      // v1.0.379：用稳定唯一 id（创建时分配）代替 index，避免滚动加载历史消息
+      // 时索引整体前移导致 key 漂移 → Virtuoso DOM 节点复用错乱 → 内容重复/重叠。
+      return `summary-${item.id ?? index}`;
     case "iteration_progress":
       return `iter-${item.current}/${item.max}-${hashString(item.content.slice(0, 100))}`;
     case "compaction_summary":
@@ -766,7 +775,7 @@ export function rebuildDisplayItemsFromEvents(
             }
           }
           if (shouldAddCard) {
-            items.push({ type: "task_summary" });
+            items.push({ type: "task_summary", id: getTaskSummaryId() });
           }
         }
         break;
@@ -1131,7 +1140,7 @@ export function appendEvents(
             !newItems.some((item) => item.type === "task_summary") &&
             (!hadToolCalls || actuallyTerminal)
           ) {
-            newItems.push({ type: "task_summary" });
+            newItems.push({ type: "task_summary", id: getTaskSummaryId() });
           }
         }
         // 兜底：若本轮任务未收到 session_stats 事件（异常/竞态），用 useAgent 状态补一条统计行，
@@ -1458,7 +1467,7 @@ export function finalizeFinishedTurn(
     actuallyTerminal &&
     !out.some((item) => item.type === "task_summary")
   ) {
-    out = [...out, { type: "task_summary" }];
+    out = [...out, { type: "task_summary", id: getTaskSummaryId() }];
   }
 
   // 3) token 统计行：本轮最后一个 user 之后没有 📊 行时，用 fallbackStats 补一条。

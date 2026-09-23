@@ -1659,11 +1659,19 @@ fn clean_persist_events(events: Vec<AgentStreamEvent>) -> Vec<AgentStreamEvent> 
 fn clean_chat_messages(messages: Vec<ModelChatMessage>) -> Vec<ModelChatMessage> {
     messages
         .into_iter()
-        .filter(|m| match &m.content {
-            cncoder_models::types::MessageContent::Text(s) => {
-                !cncoder_core::session_context::is_content(s)
+        .filter(|m| {
+            // few-shot 教学消息由 step_build_prompt 每轮重新注入，绝不能落盘进会话历史：
+            // 否则恢复会话后会出现「历史里一份 + 每轮新注入一份」的重复传输，
+            // 且教学示例的工具名可能已过时（如已删除的 grep_search），会误导模型。
+            if m.name.as_deref() == Some("fewshot") {
+                return false;
             }
-            _ => true,
+            match &m.content {
+                cncoder_models::types::MessageContent::Text(s) => {
+                    !cncoder_core::session_context::is_content(s)
+                }
+                _ => true,
+            }
         })
         .collect()
 }
@@ -2658,7 +2666,9 @@ async fn send_message(
                     let mut msgs = current_messages.write().await;
                     msgs.clear();
                     for m in agent_messages {
-                        if m.role != "system" {
+                        // 过滤 system 消息（每轮重建）与 few-shot 教学消息（每轮重新注入，
+                        // 不能作为聊天历史累积，否则恢复/续聊时重复发送并误导模型）
+                        if m.role != "system" && m.name.as_deref() != Some("fewshot") {
                             msgs.push(m);
                         }
                     }

@@ -261,6 +261,33 @@
 
 ---
 
+## 第 6 轮：前端虚拟化滚动重复/重叠修复（v1.0.379）
+
+### 确认并修复的 bug
+
+#### BUG-6.1: `task_summary` 键随索引漂移导致滚动时内容重复/重叠 [已修复]
+- **文件**：[chatTransformers.ts](file:///e:/develop/cocoder/gui/src/utils/chatTransformers.ts)
+- **根因**：`getItemId` 对 `task_summary` 用 `summary-${index}` 作为 Virtuoso `computeItemKey`。当用户向上滚动加载历史消息时，新条目整体前置，所有已有条目的绝对索引前移，`task_summary` 的 key 随之漂移。由于：
+  1. 去重逻辑是 per-batch/per-turn（`appendEvents`/`rebuildDisplayItemsFromEvents`/`finalizeFinishedTurn` 各自检查本批/本轮），不是全局去重，因此列表中可以存在**多个** `task_summary`；
+  2. 所有 `task_summary` 内容完全相同（`{ type: "task_summary" }`），内容 hash 无法区分；
+  3. `index` 前移后 key 变化 → Virtuoso 无法将旧 DOM 节点匹配到新条目 → 节点复用错乱 → 滚动时内容重复出现、遮挡真正该显示的内容。
+- **触发条件**：会话有多个已完成轮次（多个 `task_summary`）+ 用户向上滚动加载历史消息。
+- **严重性**：High（用户直接感知的功能缺陷，与 commit 1ddb427 修复的 `process_collapse` 滚动重复同类）
+- **修复**：
+  - `ChatDisplayItem` 的 `task_summary` 变体增加可选 `id?: number` 字段；
+  - 模块级计数器 `taskSummaryIdCounter` + 导出 `getTaskSummaryId()`，在 3 个创建点（`rebuildDisplayItemsFromEvents` L778、`appendEvents` L1143、`finalizeFinishedTurn` L1470）分配稳定唯一 id；
+  - `getItemId` 的 `task_summary` 分支改为 `summary-${item.id ?? index}`，key 与位置解耦；
+  - `ChatPanel.tsx` 的 `MessageItem` memo 比较器补充 `prevProps.index === nextProps.index`，防止索引前移后 `isFirstAfterUser` 等派生 prop 陈旧化。
+
+### 排查后确认非 bug（避免误改）
+
+- **`process_collapse` 的 `getItemId`**：已改为内容派生 key（commit 1ddb427），且 `collapseCompletedProcesses` 在 v1.0.345 禁用，不存在该类型条目，不受影响。
+- **`user` / `assistant` 的 key**：已用 timestamp + content hash，与位置解耦，稳定。
+- **`tool_call` / `ask_user` 的 key**：用 `call_id`，天然稳定。
+- **`summaryIndices` / `ordinal` 计算**：`summaryIndices.indexOf(index)` 在索引前移后仍返回正确的轮次序号（相对顺序不变），`snapshotKey` 跨渲染稳定。
+
+---
+
 ## 后续轮次（待执行）
 
 - 第6轮：全项目复查与收尾发版（更新版本号到 1.0.9、CHANGELOG、提交 gitee、构建 EXE）
