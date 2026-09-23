@@ -1,4 +1,20 @@
 
+## [CLI/GUI 1.0.377] - 2026-09-23
+
+### Summary of changes
+
+- **自动更新重启/安装不生效彻底修复**（v1.0.376 发布后用户反馈：APP 关掉了但没重启，手动重启后还是老版本）
+  - 现场勘验：v1.0.376 setup.exe 下载成功、引导脚本生成成功、NSIS 覆盖旧 exe 成功
+    （ProductVersion 已 = 1.0.376），但脚本最后几行（写成功标记 + 启动新版）根本没执行
+    —— update_success.json / update_pending.json 都不存在
+  - 根因 1：引导脚本的 start "" /wait setup.exe 没带 /D=，NSIS 默认装到
+    %LOCALAPPDATA%\Programs\CnCoder\，而用户实际运行的是 D:\ProgramFiles\CnCoder\
+    （便携版目录），导致"旧版看起来没变"——其实新版装到了别处
+  - 根因 2：脚本写成功标记 + 启动新版没加重试——NSIS 向导刚关闭时可能还在清理，
+    exe 短暂不可访问，if exist 就这么误判"安装失败"跳过后续
+  - 修复 1：NSIS 加 /D=install_dir 锁目录——便携版和 NSIS 版都能正确覆盖原位置
+  - 修复 2：启动新版加重试（最多 10 次 × 1s），同时用 enabledelayedexpansion
+  - 修复 3：全程写 install_update_bootstrap.log 到 temp_dir，下次再失败看日志就知道卡在哪
 ## [CLI/GUI 1.0.376] - 2026-09-23
 
 ### Summary of changes

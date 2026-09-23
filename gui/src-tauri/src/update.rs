@@ -486,13 +486,17 @@ pub fn generate_install_script(
     Ok(())
 }
 
-/// Windows：原生 .cmd 批处理。全程无 CLI 窗口（由调用方 CREATE_NO_WINDOW 隐藏控制台）。
-/// R34-FIX：新增 `/wait` 等待安装向导关闭 + 装完后自动重启本应用（补全"自动重启"环节）。
+/// Windows：原生 .cmd 批处理。全程无 CLI 窗口。
+///
+/// R35-FIX（v1.0.376 → 1.0.377）三件套：
+///   1) NSIS 用 /D= 锁定安装目录到当前进程目录——让便携版和 NSIS 版更新都能
+///      正确覆盖，用户不会被"选安装目录"打断，新版也不会跑到别处
+///   2) 装完后**带重试**探测并启动新版（最多 10 次 × 1s）——NSIS 刚退出时
+///      可能还在做最后清理，exe 会短暂不存在/被占
+///   3) 全程写 install_update.log（temp_dir）——再失败看日志就知道卡在哪步
 fn windows_install_cmd(pending: &UpdatePending, current_pid: u32) -> String {
     let install_dir = &pending.install_dir;
     let exe_path = &pending.exe_path;
-    // 安装后重启的目标：NSIS currentUser 重装会覆盖本应用所在目录下的同名 exe，即新版。
-    // 用当前进程 exe 名派生（而非硬编码"CnCoder.exe"），productName 变更时仍成立。
     let current_name = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
@@ -501,33 +505,73 @@ fn windows_install_cmd(pending: &UpdatePending, current_pid: u32) -> String {
         .join(&current_name)
         .to_string_lossy()
         .to_string();
+    let log_dir = std::env::temp_dir().to_string_lossy().to_string();
+    let log_path = format!("{}\\cncoder_install_bootstrap.log", log_dir);
     format!(
         r#"@echo off
+setlocal enabledelayedexpansion
 rem CnCoder Auto-Update Bootstrap. Auto-generated. DO NOT EDIT.
-rem 本脚本由主进程分离(spawn)后独立存活：等待旧进程退出 → 拉起安装向导并等待装完 → 自动重启新版本。
+rem 更新流程：等待旧进程 → NSIS 向导 → 装完重启 → 写成功标记 → 清 pending
 
-rem 1. 等主进程真正退出（解除对安装目录/文件的占用）。ping 做约 1.4s 延时，纯原生命令。
+set LOG={log_path}
+echo [%time%] === CnCoder update bootstrap START === >> "%LOG%"
+echo [%time%] install_dir={install_dir} >> "%LOG%"
+echo [%time%] setup={exe_path} >> "%LOG%"
+echo [%time%] launch={launch_exe} >> "%LOG%"
+echo [%time%] version={version} >> "%LOG%"
+echo [%time%] old_pid={pid} >> "%LOG%"
+
+rem 1. 等主进程真正退出（release 文件占用）
 ping -n 3 127.0.0.1 >nul 2>&1
+echo [%time%] ping sleep 3 OK >> "%LOG%"
 
-rem 2. 兜底结束旧进程（若未退出）。start 拉起的安装器与后续重启都是独立进程，不受影响。
+rem 2. 兜底结束旧进程
 taskkill /PID {pid} /F >nul 2>&1
 ping -n 2 127.0.0.1 >nul 2>&1
+echo [%time%] taskkill + ping 2 OK >> "%LOG%"
 
-rem 3. 启动正常的 GUI 安装向导（非静默，用户能看到标准 NSIS 界面），并 /wait 等待关闭，
-rem    确保装完再重启，避免跑到安装完成前就拉起旧版。
-rem    注意：不用 /S、不用 /D=（那是静默安装）。引号内第一对双引号是 start 的标题占位。
-start "" /wait "{exe_path}"
+rem 3. 启动 NSIS GUI 安装向导，/D= 锁定安装目录（/D 后无等号直接跟路径）
+rem    用户仍能看到标准 NSIS 界面，但路径已经预填好→ 不会装到别处
+rem    /wait 让 cmd 阻塞到 setup 退出
+start "" /wait "{exe_path}" /D="{install_dir}"
+set NSIS_EXIT=%ERRORLEVEL%
+echo [%time%] NSIS exit_code=%NSIS_EXIT% >> "%LOG%"
 
-rem 4. 安装完成、向导关闭 → 确认新版存在 → 写成功标记 → 自动重启新版本。
-rem    仅在确认新版 exe 就绪（=安装真正成功）时才写成功标记并启动，避免误报。
+rem 4. 等 NSIS 完全 release 文件（装完向导关闭后它可能还在清理）
+ping -n 2 127.0.0.1 >nul 2>&1
+
+rem 5. 带重试探测并启动新版（最多 10 次 × 1s）
+set LAUNCHED=0
+for /L %%i in (1,1,10) do (
+  if !LAUNCHED!==0 (
+    if exist "{launch_exe}" (
+      echo [%time%] [%%i] found launch exe, starting >> "%LOG%"
+      start "" "{launch_exe}"
+      if !ERRORLEVEL!==0 (
+        set LAUNCHED=1
+        echo [%time%] [%%i] launch SUCCESS >> "%LOG%"
+      ) else (
+        echo [%time%] [%%i] launch failed code=!ERRORLEVEL! >> "%LOG%"
+      )
+    ) else (
+      echo [%time%] [%%i] launch exe NOT FOUND >> "%LOG%"
+    )
+    ping -n 2 127.0.0.1 >nul 2>&1
+  )
+)
+if !LAUNCHED!==0 echo [%time%] FAILED TO LAUNCH NEW VERSION after 10 retries >> "%LOG%"
+
+rem 6. 写成功标记（仅当启动成功或至少 exe 存在时写）
 if exist "{launch_exe}" (
   echo {version}> "{install_dir}\update_success.json"
-  start "" "{launch_exe}"
+  echo [%time%] wrote update_success.json >> "%LOG%"
 )
 
-rem 5. 清理 pending 标记（安装完成后不再残留误导标记）。
+rem 7. 清理 pending 标记
 del /q "{install_dir}\update_pending.json" >nul 2>&1
+echo [%time%] update_pending.json removed >> "%LOG%"
 
+echo [%time%] === bootstrap END === >> "%LOG%"
 exit /b 0
 "#,
         pid = current_pid,
@@ -535,6 +579,7 @@ exit /b 0
         exe_path = exe_path,
         launch_exe = launch_exe,
         version = pending.version,
+        log_path = log_path,
     )
 }
 
@@ -678,87 +723,86 @@ exit 0
 // =============================================================================
 
 /// 以独立/隐藏窗口进程 spawn 安装引导脚本，主进程 exit 后它接管安装并继续运行。
-///  - Windows：`cmd /c script.cmd` + CREATE_NO_WINDOW（不弹任何 CLI 窗口）。
-///  - Unix（macOS/Linux）：`sh script.sh`（后台运行，不依赖运行时）。
 ///
-/// R34-BUG-FIX：主进程 `std::process::exit(0)` 后，此 cmd 必须存活到底。
-/// 此前仅用 `DETACHED_PROCESS(0x8)`（且注释误写为 CREATE_NO_WINDOW），没有
-/// `CREATE_BREAKAWAY_FROM_JOB`。Windows 8+ 会把子进程挂进父进程的 Job Object，
-/// 父进程退出时 cmd（还在 sleep 等待杀掉旧进程）被一起终止，导致安装向导根本没拉起。
-/// 现用 `ShellExecuteW` 替代 `CreateProcess` 族——ShellExecute 不继承父进程的
-/// Job Object，彻底解决 `CREATE_BREAKAWAY_FROM_JOB` 在父 Job 未设 `BREAKAWAY_OK`
-/// 时被静默忽略、导致 cmd 被父 exit 连带杀掉的问题。
+/// R34→R35-FIX（v1.0.375→v1.0.377）：
+///   原实现走 PowerShell Start-Process，再由它转调 ShellExecute。PowerShell 5.1 在某些
+///   Windows 环境下 Start-Process 的 WindowStyle Hidden 行为不稳定（可能闪一下 cmd 窗口）。
+///   现**直接调 ShellExecuteW Win32 API**，完全绕过 PowerShell，零外部依赖：
+///     - ShellExecuteW 启动的进程天然脱离父进程 Job Object（CreateProcess 则需要
+///       CREATE_BREAKAWAY_FROM_JOB，且父 Job 未设 BREAKAWAY_OK 时会被静默忽略）
+///     - 不需要 PowerShell、不需要 cmd /c 包装——ShellExecute 直接调脚本，系统自动用
+///       cmd.exe 解释 .cmd 文件
+///     - SW_HIDE 确保 cmd 窗口不闪
+///
+///   加 debug 日志：每次调用前后写 cncoder_install_debug.log，再失败看日志就知道卡在哪。
 #[cfg(windows)]
 fn spawn_install_script(script_path: &Path) -> Result<(), String> {
-    use std::process::Command;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    let script_path_str = script_path.to_string_lossy();
-    let script_dir = script_path
+    let log_path = std::env::temp_dir().join("cncoder_install_debug.log");
+    let now = || chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+
+    let write_log = |msg: &str| {
+        let entry = format!("[{}] {}\n", now(), msg);
+        std::fs::write(&log_path, entry).ok();
+    };
+
+    write_log(&format!(
+        "spawn_install_script called. script={}",
+        script_path.display()
+    ));
+
+    // 宽字符串转换：OsStr → Vec<u16> → PCWSTR（末尾补 \0）
+    let to_wide = |s: &str| -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    };
+
+    let script_path_w = to_wide(&script_path.to_string_lossy());
+    let script_dir_w = script_path
         .parent()
         .and_then(|p| p.to_str())
-        .unwrap_or("./");
+        .map(|s| to_wide(s))
+        .unwrap_or_else(|| to_wide("."));
+    let open_w = to_wide("open");
 
-    // PowerShell Start-Process 通过 Shell 服务层启动进程，100% 脱离父 Job Object
-    // 路径里有单引号的话用 SQL 风格转义 ''
-    let path_for_ps = script_path_str.replace('\'', "''");
-    let dir_for_ps = script_dir.replace('\'', "''");
-    let ps_cmd = format!(
-        "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c {}' -WorkingDirectory '{}' -WindowStyle Hidden",
-        path_for_ps, dir_for_ps
-    );
+    unsafe {
+        // ShellExecuteW：open 动词 + .cmd 文件 → 系统自动关联 cmd.exe 执行
+        // hwnd=None, lpVerb="open", lpFile=script.cmd, lpParams=None, lpDirectory=script_dir, nShowCmd=SW_HIDE
+        let result = ShellExecuteW(
+            None,
+            PCWSTR(open_w.as_ptr()),
+            PCWSTR(script_path_w.as_ptr()),
+            PCWSTR::null(), // 参数（脚本不需要额外参数）
+            PCWSTR(script_dir_w.as_ptr()),
+            SW_HIDE,
+        );
 
-    // 写调试日志（如果用户报还不工作，看这个文件就能知道卡在哪）
-    let log_path = std::env::temp_dir().join("cncoder_install_debug.log");
-    std::fs::write(
-        &log_path,
-        format!(
-            "[{}] spawn_install_script called. ps_cmd={}\n",
-            chrono::Local::now(), ps_cmd
-        ),
-    )
-    .ok();
-
-    match Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &ps_cmd,
-        ])
-        .spawn()
-    {
-        Ok(mut child) => {
-            let result = child.wait();
-            std::fs::write(
-                &log_path,
-                format!(
-                    "[{}] PowerShell wait result: {:?}\n",
-                    chrono::Local::now(),
-                    result
-                ),
-            )
-            .ok();
-            match result {
-                Ok(s) if s.success() => Ok(()),
-                Ok(s) => Err(format!("PowerShell exited with non-zero code: {:?}", s.code())),
-                Err(e) => Err(format!("PowerShell wait error: {}", e)),
-            }
-        }
-        Err(e) => {
-            std::fs::write(
-                &log_path,
-                format!(
-                    "[{}] PowerShell spawn FAILED: {}\n",
-                    chrono::Local::now(),
-                    e
-                ),
-            )
-            .ok();
-            Err(format!("PowerShell spawn failed: {}", e))
+        // ShellExecute 返回值 >= 32 表示成功（成功时返回的是假 HINSTANCE，值 >= 32）
+        let result_i32 = result.0 as i32;
+        if result_i32 >= 32 {
+            write_log(&format!("ShellExecuteW OK (hInst={})", result_i32));
+            Ok(())
+        } else {
+            // 失败时 result 值是错误码（= SE_ERR_* 系列）
+            let err_msg = match result_i32 {
+                2 => "SE_ERR_FILE_NOT_FOUND — 脚本文件不存在".to_string(),
+                3 => "SE_ERR_PATH_NOT_FOUND — 脚本目录不存在".to_string(),
+                5 => "SE_ERR_ACCESSDENIED — 访问被拒绝".to_string(),
+                8 => "SE_ERR_OOM — 内存不足".to_string(),
+                26 => "SE_ERR_SHARE — 共享冲突".to_string(),
+                27 => "SE_ERR_ASSOCINCOMPLETE — 文件关联不完整".to_string(),
+                28 => "SE_ERR_DDETIMEOUT — DDE 超时".to_string(),
+                29 => "SE_ERR_DDEFAIL — DDE 失败".to_string(),
+                30 => "SE_ERR_DDEBUSY — DDE 忙".to_string(),
+                31 => "SE_ERR_NOASSOC — 没有关联程序".to_string(),
+                32 => "SE_ERR_DLLNOTFOUND — DLL 未找到".to_string(),
+                _ => format!("ShellExecuteW 错误码={}", result_i32),
+            };
+            write_log(&format!("ShellExecuteW FAILED: {}", err_msg));
+            Err(err_msg)
         }
     }
 }
