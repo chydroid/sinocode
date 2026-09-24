@@ -56,12 +56,35 @@ describe("ReasoningBlocks 思考折叠设置", () => {
     expect(container.textContent).toContain(TAIL);
   });
 
-  it("流式进行中即使超长也不折叠（设置在思考结束后才生效）", () => {
+  it("流式进行中设置同样生效：超长时只显示最新 previewLen 字符（尾部），头部不渲染", () => {
     const { container } = renderWithTheme(
       <ReasoningBlocks reasoning={LONG} isStreaming={true} reasoningPreviewLen={20} />,
     );
+    // 流式期间保留尾部（最新流出的内容）
     expect(container.textContent).toContain(TAIL);
+    // 头部被实时折叠，不在 DOM 中
+    expect(container.textContent).not.toContain(HEAD);
+    // 流式态不出现完成态的"展开此思考过程"按钮
     expect(screen.queryByLabelText("展开此思考过程")).toBeNull();
+    // 有实时折叠提示
+    expect(container.textContent).toContain("实时输出中");
+  });
+
+  it("previewLen=0（不折叠）时流式进行中超长思考也完整展开", () => {
+    const { container } = renderWithTheme(
+      <ReasoningBlocks reasoning={LONG} isStreaming={true} reasoningPreviewLen={0} />,
+    );
+    expect(container.textContent).toContain(HEAD);
+    expect(container.textContent).toContain(TAIL);
+    expect(container.textContent).not.toContain("实时输出中");
+  });
+
+  it("流式内容未超过 previewLen 时正常展开，不显示实时折叠提示", () => {
+    const { container } = renderWithTheme(
+      <ReasoningBlocks reasoning="短思考" isStreaming={true} reasoningPreviewLen={200} />,
+    );
+    expect(container.textContent).toContain("短思考");
+    expect(container.textContent).not.toContain("实时输出中");
   });
 
   it("思考长度未超过 previewLen 时不折叠，也不显示收起按钮", () => {

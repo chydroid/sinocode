@@ -209,6 +209,10 @@ export const ReasoningBlocks = memo(function ReasoningBlocks({
   const previewLen = reasoningPreviewLen ?? DEFAULT_REASONING_PREVIEW_LEN;
   // 整轮思考是否超长（决定完成态是否折叠整轮）
   const wholeLong = !noCollapse && reasoning.length > previewLen;
+  // v1.0.387：流式期间同样尊重预览字符数。实时思考可能一次输出成千上万字，
+  // 完整展开会把最新输出与任务过程挤出视口；超长时只保留最新的 previewLen 字符
+  // （尾部 = 最新流出的内容），保证用户始终看到最新思考。previewLen=0 时不限。
+  const streamingCapped = isStreaming && !noCollapse && reasoning.length > previewLen;
 
   // 整轮折叠开关：流式期间始终展开；完整思考过程结束且超长时折叠为整轮预览。
   const [collapsed, setCollapsed] = useState(false);
@@ -221,6 +225,31 @@ export const ReasoningBlocks = memo(function ReasoningBlocks({
   }, [isStreaming, wholeLong, reasoningPreviewLen]);
 
   if (blocks.length === 0) return null;
+
+  // 流式进行中且超出预览长度：只渲染最新的 previewLen 字符（尾部纯文本，
+  // 与完成态折叠预览一致），顶部渐隐提示更早的实时思考已被收起；点击暂停跟随
+  // 可滚动查看历史（完整思考在该轮结束后仍可展开）。previewLen=0 时不走此分支。
+  if (streamingCapped) {
+    const tail = stripEmptyLinkRefs(reasoning.slice(-previewLen));
+    return (
+      <div className="mb-2">
+        <div className="reasoning-block border-l-2 border-accent/40 pl-2.5 py-1 text-xs text-text-secondary bg-surface-active/40 rounded-r-md">
+          <div className="flex items-center gap-1 text-[11px] font-medium text-text-tertiary select-none uppercase tracking-wide mb-0.5">
+            <FiChevronRight className="w-3 h-3" />
+            <span>思考过程</span>
+            <span className="normal-case tracking-normal text-text-tertiary/80">
+              · 实时输出中，仅显示最新 {previewLen} 字
+            </span>
+            <span className="streaming-cursor" />
+          </div>
+          <div className="relative leading-[1.6] whitespace-pre-wrap break-words">
+            <div className="absolute inset-x-0 top-0 h-3 bg-gradient-to-b from-surface-active/90 to-transparent pointer-events-none" />
+            {tail}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   // 流式期间仅展示最近若干段：防止思考内容无限增长时全量渲染导致
   // 主线程冻结（DOM 爆炸死亡螺旋）。非流式完成态也设上限防止超长一次性渲染。
@@ -2154,6 +2183,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [toolCallDecisions, setToolCallDecisions] = useState<Map<string, "accepted" | "rejected">>(new Map());
   // 历史会话事件回放状态
   const [replay, setReplay] = useState<ReplayState | null>(null);
+  // Virtuoso 重挂载纪元：回放开始时 displayItems 被清空、稳定 _id 重新编号，
+  // 必须整体重挂载 Virtuoso，避免旧的条目测量缓存导致渲染窗口错乱
+  const [virtuosoEpoch, setVirtuosoEpoch] = useState(0);
   // 每个会话存储的原始事件流（用于回放）
   const sessionEventsRef = useRef<Map<string, AgentStreamEvent[]>>(new Map());
   // 回放定时器引用
@@ -2177,48 +2209,162 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const slashCommandsRef = useRef<{ name: string; desc: string; category: string }[] | null>(null);
   const isMountedRef = useRef(true);
   const virtuosoRef = useRef<React.ComponentRef<typeof Virtuoso> | null>(null);
-  // v1.0.366 流式滚动修复：用户滚离底部记忆 + 回到底部浮动按钮
-  // 根因：Virtuoso 的 followOutput={(isAtBottom) => isAtBottom ? "smooth" : false}
-  // 在流式输出时，内容不断追加导致 Virtuoso 内部高度重算，isAtBottom 会在
-  // true/false 之间快速抖动（容差窗口竞争条件），followOutput 偶尔重新激活，
-  // 把用户从历史阅读位置突然拉回底部——用户感觉"聊天记录无限变长，滚不动了"。
-  // 修复：一旦用户在流式期间主动滚离过底部，就永久停止 followOutput，
-  // 直到用户显式点"回到底部"或流式结束后重新运行。
+  // v1.0.387 流式自动跟随修复
+  // ─────────────────────────────────────────────────────────────────────
+  // v1.0.366 的旧逻辑：流式期间 atBottomStateChange 一旦报 false 就认定用户滚离
+  // 底部，永久停止 followOutput。但流式追加时内容高度持续增长，smooth 跟随动画
+  // 会短暂落后于增长，Virtuoso 据此算出 atBottom=false（SIZE_INCREASED）——这并非
+  // 用户操作，跟随却被误杀，表现为"流式输出看不到，每次都要点回到底部"。
+  // 新逻辑：只有【用户真实滚动输入（滚轮 / 触摸 / 键盘 / 拖滚动条）之后短时间内】
+  // 发生的离底，才判定为"用户主动查看聊天历史"并暂停跟随；程序跟随、高度重算
+  // 造成的瞬时离底一律忽略，followOutput 不中断。用户自然滚回底部即恢复跟随。
   const isUserAwayFromBottomRef = useRef(false);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
-  // v1.0.374：用户最近一次滚动时间戳，用于 10 秒无操作后自动回到底部
-  const lastUserScrollTimeRef = useRef(0);
-  const autoScrollResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // 流式结束（agent.isRunning: true→false）时重置滚离标记，为下一轮对话准备干净状态
-  useEffect(() => {
-    if (!agent.isRunning) {
-      isUserAwayFromBottomRef.current = false;
-      setShowScrollBottomBtn(false);
-      if (autoScrollResetTimerRef.current) {
-        clearTimeout(autoScrollResetTimerRef.current);
-        autoScrollResetTimerRef.current = null;
-      }
-    }
-  }, [agent.isRunning]);
-  // v1.0.374：流式期间若用户滚离底部超过 10 秒无操作，自动解除滚离标记
-  // 让 followOutput 恢复跟随，将视口平滑拉回底部，避免内容重复/卡死
-  useEffect(() => {
-    if (!agent.isRunning) return;
-    if (autoScrollResetTimerRef.current) {
-      clearTimeout(autoScrollResetTimerRef.current);
-    }
-    autoScrollResetTimerRef.current = setTimeout(() => {
-      if (isUserAwayFromBottomRef.current && !agent.isRunning) return;
-      isUserAwayFromBottomRef.current = false;
-      setShowScrollBottomBtn(false);
-    }, 10000);
-    return () => {
-      if (autoScrollResetTimerRef.current) {
-        clearTimeout(autoScrollResetTimerRef.current);
-        autoScrollResetTimerRef.current = null;
+  // 真实任务运行 或 事件流回放，都属于"内容在流式增长"，共用跟随逻辑
+  const streamActive = agent.isRunning || !!replay;
+  // v1.0.387：流式结束后短暂保持"全量挂载实测"窗口，待精确落底后再收缩回常规
+  // 虚拟化（缓冲一收缩，卸载条目立即改按估算高度占位，此时贴底定位会失准）
+  const [viewportPinnedExpanded, setViewportPinnedExpanded] = useState(false);
+  // 最近一次用户真实滚动输入的时间戳；滚动条按下中（拖拽可能超过时间窗）另行标记
+  const lastUserInteractAtRef = useRef(0);
+  const scrollerPointerDownRef = useRef(false);
+  // 实际滚动元素（scrollerRef 回调中记录），供定时钉底使用
+  const scrollerElRef = useRef<HTMLElement | null>(null);
+  // Virtuoso scrollerRef 回调：在实际滚动容器上绑定用户输入监听。
+  // 元素被 Virtuoso 替换/卸载时先解绑旧监听，避免重复绑定与 window 监听泄漏。
+  const scrollerCleanupRef = useRef<(() => void) | null>(null);
+  const bindScrollerListeners = useCallback((el: HTMLElement | Window | null) => {
+    scrollerCleanupRef.current?.();
+    scrollerCleanupRef.current = null;
+    scrollerElRef.current = null;
+    if (!el) return;
+    scrollerElRef.current = el as HTMLElement;
+    const mark = () => {
+      lastUserInteractAtRef.current = Date.now();
+    };
+    const onKey = (e: Event) => {
+      const key = (e as KeyboardEvent).key;
+      if (
+        key === "ArrowUp" || key === "ArrowDown" || key === "ArrowLeft" || key === "ArrowRight" ||
+        key === "PageUp" || key === "PageDown" || key === "Home" || key === "End" || key === " "
+      ) {
+        mark();
       }
     };
-  }, [agent.isRunning]);
+    // 滚动条点击/拖拽时 mousedown 的目标是滚动容器本身（内容区点击命中子元素）
+    const onMouseDown = (e: Event) => {
+      if (e.target === el) {
+        mark();
+        scrollerPointerDownRef.current = true;
+      }
+    };
+    const onMouseUp = () => {
+      scrollerPointerDownRef.current = false;
+    };
+    el.addEventListener("wheel", mark, { passive: true });
+    el.addEventListener("touchmove", mark, { passive: true });
+    el.addEventListener("keydown", onKey);
+    el.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("mouseup", onMouseUp);
+    scrollerCleanupRef.current = () => {
+      el.removeEventListener("wheel", mark);
+      el.removeEventListener("touchmove", mark);
+      el.removeEventListener("keydown", onKey);
+      el.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, []);
+  // 流式/回放结束时重置滚离标记，为下一轮准备干净状态
+  useEffect(() => {
+    if (streamActive) return;
+    const wasAway = isUserAwayFromBottomRef.current;
+    isUserAwayFromBottomRef.current = false;
+    setShowScrollBottomBtn(false);
+    const pin = () =>
+      virtuosoRef.current?.scrollToIndex({
+        index: "LAST",
+        align: "end",
+        behavior: "auto",
+      });
+    if (wasAway) {
+      // 用户正在翻看历史：直接收缩，不打扰其位置
+      setViewportPinnedExpanded(false);
+      return;
+    }
+    // 结束后先保持全量挂载，条目全部实测期间贴底定位精确；约 0.8s 后收缩回
+    // 常规虚拟化，再补落两次（实测尺寸缓存仍在），消除收缩产生的残余缺口。
+    const timers = [50, 250, 600].map((delay) => setTimeout(pin, delay));
+    timers.push(
+      setTimeout(() => setViewportPinnedExpanded(false), 850),
+      setTimeout(pin, 1000),
+      setTimeout(pin, 1300)
+    );
+    return () => timers.forEach(clearTimeout);
+  }, [streamActive]);
+  // v1.0.387：任务启动瞬间强制钉住底部。
+  // 背景：用户点发送后，用户气泡/运行占位先撑高列表，此刻 isRunning 可能还没变 true，
+  // followOutput 返回 false、Virtuoso 不会跟随 → 视口与底部出现小缺口；
+  // 等 isRunning 变 true 时 atBottomState 已是 false，而 Virtuoso 的 followOutput
+  // 只能在"已在底部"时维持跟随，无法从离底状态启动跟随 → 整轮流式都看不到。
+  // 用户主动发送消息（或开始回放）本身即表示关注最新输出，因此启动时无条件
+  // 清标记 + 钉底，后续交给 followOutput 与定时钉底持续跟随。
+  const streamActivePrevRef = useRef(false);
+  useEffect(() => {
+    const risingEdge = streamActive && !streamActivePrevRef.current;
+    streamActivePrevRef.current = streamActive;
+    if (!risingEdge) return;
+    isUserAwayFromBottomRef.current = false;
+    setShowScrollBottomBtn(false);
+    setViewportPinnedExpanded(true);
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    [0, 80, 250].forEach((delay) => {
+      timers.push(setTimeout(() => {
+        // 流式期间全量挂载实测（见 increaseViewportBy 说明），scrollToIndex
+        // 定位即真实底部；裸 scrollTo 会损坏 Virtuoso 窗口状态，不可用。
+        virtuosoRef.current?.scrollToIndex({
+          index: "LAST",
+          align: "end",
+          behavior: "auto",
+        });
+      }, delay));
+    });
+    return () => timers.forEach(clearTimeout);
+  }, [streamActive]); // eslint-disable-line react-hooks/exhaustive-deps
+  // v1.0.387：流式期间的定时钉底（最终保险，不依赖 Virtuoso 内部跟随状态）。
+  // Virtuoso 的 followOutput 只能在"已在底部"时维持跟随，而流式追加的高度增长、
+  // smooth 动画滞后、虚拟化条目测量等都会让内部 atBottomState 在跟随中途变 false，
+  // 一旦变 false 跟随就再也无法自行恢复（实测多种内部自愈路径均不可靠）。
+  // 因此运行期间每 150ms 主动检查：用户没有滚离（away 标记）且没有正在进行的
+  // 滚动输入手势时，离底超过 100px 就用 scrollToIndex 重新贴底。
+  // v1.0.387 方案说明（全部经真实构建 + CDP 实测筛选）：
+  //  - 裸写 el.scrollTop / handle.scrollTo：快速追加时会破坏 Virtuoso 的窗口/尺寸
+  //    内部状态（反复渲染同一个中间 index），不可用；
+  //  - scrollToIndex 是唯一不破坏窗口的手段，但未测量条目按默认高度估算，定位位置
+  //    偏小；配合 increaseViewportBy.bottom=4000 的大底部缓冲，末尾条目在离底
+  //    两屏内就已挂载并完成实测，此时 scrollToIndex 算出的目标即真实底部。
+  useEffect(() => {
+    if (!streamActive) return;
+    const canPin = () =>
+      !isUserAwayFromBottomRef.current &&
+      !scrollerPointerDownRef.current &&
+      Date.now() - lastUserInteractAtRef.current >= 300;
+    const timer = setInterval(() => {
+      const el = scrollerElRef.current;
+      if (!el || !canPin()) return;
+      const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+      // 小缺口交给 followOutput 平滑跟随；只有真正脱离底部（>100px）才介入
+      if (gap <= 100) return;
+      // 流式期间全量挂载实测（见 increaseViewportBy 说明），align:"end" 的目标
+      // 即真实底部；裸写 scrollTop / handle.scrollTo / 大 offset 实测都会破坏
+      // Virtuoso 的窗口状态（反复渲染同一个中间 index），绝不可用。
+      virtuosoRef.current?.scrollToIndex({
+        index: "LAST",
+        align: "end",
+        behavior: "auto",
+      });
+    }, 150);
+    return () => clearInterval(timer);
+  }, [streamActive]);
   // v1.0.199：上滚加载历史消息占位提示——Virtuoso 向上滚动渲染未测量的旧消息时
   // 高度未定导致视觉抖动；期间在顶部显示"正在加载历史聊天内容…"动画占位，
   // 渲染稳定（startIndex 停止减小）后短暂延时隐藏，掩盖抖动。
@@ -4451,6 +4597,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     toolCallIndexRef.current = new Map();
     processedEventCountRef.current = 0;
     agent.clearEvents();
+    // v1.0.387：displayItems 清空后 _id 会从 m0 重新编号，Virtuoso 内部按 key
+    // 缓存的条目测量/偏移是旧会话的，直接复用会导致渲染窗口错乱（反复挂载同一条
+    // 历史 index、流式思考/工具卡片不渲染）。用 epoch 强制 Virtuoso 整体重挂载，
+    // 以干净状态开始回放。
+    setVirtuosoEpoch((n) => n + 1);
     // 回放也恢复任务进度（clearEvents 会清空 taskSteps）
     restoreTaskStepsFromEvents(events);
     setReplay({ sessionId, current: 0, total: events.length, speed: 1 });
@@ -4776,26 +4927,33 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           </div>
         ) : (
           <Virtuoso
+            key={`chat-virtuoso-${virtuosoEpoch}`}
             ref={virtuosoRef}
             className="h-full"
-            // v1.0.366：流式滚动修复
-            // 旧逻辑：(isAtBottom) => isAtBottom ? "smooth" : false
-            // 问题：Virtuoso 的 isAtBottom 在流式追加时因高度重算容差窗口抖动，
-            // 偶尔短暂变 true → followOutput 重新激活 → 把用户从历史阅读位置拉回底部。
-            // 新逻辑：流式期间一旦用户滚离过底部（isUserAwayFromBottomRef=true），
-            // 就永久 stop followOutput，直到用户显式回到底部。
+            scrollerRef={bindScrollerListeners}
+            // v1.0.387：流式期间只要用户没有主动滚离底部（滚轮/触摸/键盘/滚动条），
+            // 就持续跟随最新输出。流式追加导致的高度重算、smooth 动画滞后由
+            // atBottomStateChange 侧忽略，不会再误停跟随。
             followOutput={() =>
-              agent.isRunning && !isUserAwayFromBottomRef.current ? "smooth" : false
+              streamActive && !isUserAwayFromBottomRef.current ? "auto" : false
             }
             atBottomStateChange={(isAtBottom) => {
-              if (agent.isRunning && !isAtBottom) {
-                // 流式期间用户主动滚离底部 → 标记，永久停止自动跟随
-                isUserAwayFromBottomRef.current = true;
-                setShowScrollBottomBtn(true);
-              } else if (isAtBottom) {
+              if (isAtBottom) {
                 // 用户回到底部（显式点击或自然滚回）→ 解除标记
                 isUserAwayFromBottomRef.current = false;
                 setShowScrollBottomBtn(false);
+                return;
+              }
+              if (!streamActive) return;
+              // 仅当离底发生在用户真实滚动输入后 300ms 内，或滚动条拖拽按下中，
+              // 才认定为"用户主动查看历史"并暂停跟随；程序跟随/高度增长造成的
+              // 瞬时离底忽略，避免流式输出中途跟随被误杀。
+              const recentUserInput =
+                Date.now() - lastUserInteractAtRef.current < 300 ||
+                scrollerPointerDownRef.current;
+              if (recentUserInput) {
+                isUserAwayFromBottomRef.current = true;
+                setShowScrollBottomBtn(true);
               }
             }}
             // 给 Virtuoso 一个最小条目高度估算，减少可变高度消息导致的滚动位置跳变
@@ -4809,10 +4967,17 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             // 滚动抖动：预渲染视口上/下方缓冲区的条目，让条目在被滚入视口
             // 之前就已挂载并完成高度测量，避免虚拟化"滚到边缘才临时挂载 → 测量 → 布局
             // 跳动"导致的空白/闪烁/抖动。
-            increaseViewportBy={{ top: 800, bottom: 800 }}
+            // v1.0.387：流式/回放期间给极大缓冲（等价于全量挂载）。Virtuoso 对已
+            // 卸载的条目只能按 defaultItemHeight 估算，长会话里工具卡片真实高度
+            // 远大于估算值，内部总高与真实高度持续偏差上千 px，导致一切贴底定位
+            // API 都停在距底部一大截的位置。全量挂载/实测后定位即真实底部；流式
+            // 结束自动恢复 800px 常规虚拟化（聊天条目轻量，几百个全挂载无压力）。
+            increaseViewportBy={
+              streamActive || viewportPinnedExpanded
+                ? { top: 100_000, bottom: 100_000 }
+                : { top: 800, bottom: 800 }
+            }
             rangeChanged={({ startIndex, endIndex }) => {
-              // v1.0.374：记录用户最近一次滚动时间，用于 10 秒无操作后自动回到底部
-              lastUserScrollTimeRef.current = Date.now();
               // 随滚动更新高亮圆点。
               //
               // 根因说明（此前"滚轮滚动时圆点与内容不匹配"）：
@@ -5055,22 +5220,21 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             ))}
           </div>
         )}
-        {/* v1.0.366：流式期间用户滚离底部时，显示"回到底部"浮动按钮
-            - 触发条件：流式输出中（agent.isRunning）+ 用户主动滚离底部（isUserAwayFromBottomRef=true）
+        {/* v1.0.387：流式/回放期间仅当用户主动滚离底部（滚轮/触摸/键盘/滚动条）时
+            才显示"回到底部"浮动按钮；程序跟随滞后不再误触发。
             - 点击后：回到底部 + 重置滚离标记，让 followOutput 恢复正常跟随 */}
-        {showScrollBottomBtn && agent.isRunning && (
+        {showScrollBottomBtn && streamActive && (
           <button
             type="button"
             onClick={() => {
               isUserAwayFromBottomRef.current = false;
               setShowScrollBottomBtn(false);
-              lastUserScrollTimeRef.current = Date.now();
-              if (autoScrollResetTimerRef.current) {
-                clearTimeout(autoScrollResetTimerRef.current);
-                autoScrollResetTimerRef.current = null;
-              }
-              const idx = activeSession.displayItems.length - 1;
-              virtuosoRef.current?.scrollToIndex({ index: idx, behavior: "smooth" });
+              // 流式期间全量挂载实测，scrollToIndex 定位即真实底部
+              virtuosoRef.current?.scrollToIndex({
+                index: "LAST",
+                align: "end",
+                behavior: "smooth",
+              });
             }}
             className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20
                        flex items-center gap-1.5 px-3 py-1.5 rounded-full
