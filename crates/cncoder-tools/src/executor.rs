@@ -7809,12 +7809,15 @@ async fn execute_search_files(
 /// 包含可能对系统造成严重破坏的命令模式。
 /// 注意：路径类危险命令（rm -rf / 等）在 EXACT_DANGEROUS 中精确匹配，
 /// 避免子串匹配误报（如 `rm -rf /tmp` 不应匹配 `rm -rf /`）。
+// 注意：Windows 磁盘格式化命令 `format X:` 不在此子串列表中——裸子串
+// "format " 会误伤 PowerShell 的 `-Format <值>` 参数（如 Get-Date -Format）。
+// 改由 `is_format_disk_command` 做"独立命令词 + 空格 + 参数"的精确判定，
+// Format-Table 等 cmdlet 与 -Format 参数均不命中。
 const DANGEROUS_COMMANDS: &[&str] = &[
     "rm -rf /*",
     "rm -rf ~/*",
     "rm -rf $home/",
     "del /s /q C:\\",
-    "format ",
     "shutdown",
     "reboot",
     "mkfs",
@@ -7960,6 +7963,53 @@ fn regex_var_assign(cmd: &str) -> bool {
     false
 }
 
+/// 检测 Windows 磁盘格式化命令（`format C:` / `format.com /q D:` 等）。
+///
+/// R-v1.0.386：旧实现用子串 `"format "` 匹配，会误伤 PowerShell：
+/// - `... | Format-Table`（Format-* 是格式化输出 cmdlet，不是磁盘操作）
+/// - `Get-Date -Format yyyy`（-Format 是常见 cmdlet 参数）
+///
+/// 精确判定规则（入参应已小写且归一化空白）：
+/// 1. 出现的 `format` 必须是**独立命令词**：位于行首，或前一个字符是
+///    空白/管道/分号/`&`/括号等分隔符；前一个字符为 '-' 时它是参数名，放行。
+/// 2. `format` 后可跟 `.com`（真实可执行文件名），随后**必须是空白**——
+///    即用户所说"Format 后面是空格的才是极度危险命令"；`Format-Table` 后跟
+///    连字符，不命中。
+/// 3. 空白后必须还有参数（盘符/开关，如 `C:`、`/q`），裸 `format`（仅进入
+///    交互提示）不在此硬拦。
+fn is_format_disk_command(cmd_normalized: &str) -> bool {
+    let bytes = cmd_normalized.as_bytes();
+    const NEEDLE: &[u8] = b"format";
+    let mut i = 0usize;
+    while i + NEEDLE.len() <= bytes.len() {
+        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            let prev_ok = match i {
+                0 => true,
+                _ => matches!(bytes[i - 1], b' ' | b'|' | b';' | b'&' | b'('),
+            };
+            if prev_ok {
+                let after = &bytes[i + NEEDLE.len()..];
+                // 可选的 .com 后缀
+                let skip = if after.len() >= 4 && after[..4].eq_ignore_ascii_case(b".com") {
+                    4
+                } else {
+                    0
+                };
+                // 紧接着必须是空格，且空格后还有非空白参数
+                if after.get(skip) == Some(&b' ') {
+                    let tail = &after[skip + 1..];
+                    let has_arg = tail.iter().any(|b| *b != b' ');
+                    if has_arg {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// 检查命令是否危险
 ///
 /// 通过黑名单匹配、模式匹配和正则检测危险命令。
@@ -7978,6 +8028,11 @@ pub fn is_dangerous_command(command: &str) -> bool {
 
     // SEC-BUG-001 修复：检查 rm -rf 针对系统关键目录
     if is_dangerous_root_deletion(&cmd_normalized) {
+        return true;
+    }
+
+    // R-v1.0.386：format 磁盘命令精确判定（避免误伤 Format-Table / -Format）
+    if is_format_disk_command(&cmd_normalized) {
         return true;
     }
 
@@ -20853,6 +20908,27 @@ mod tests {
         // 但 POSIX 的 $()/反引号命令替换仍必须拦截
         assert!(is_dangerous_command("echo $(rm -rf /tmp/x)"));
         assert!(is_dangerous_command("echo `ls -la /etc`"));
+        // R-v1.0.386：PowerShell Format-* cmdlet 与 -Format 参数不是磁盘格式化
+        assert!(!is_dangerous_command("Get-Process | Format-Table"));
+        assert!(!is_dangerous_command("Get-Service | Format-Table -AutoSize"));
+        assert!(!is_dangerous_command("Get-ChildItem | Format-List"));
+        assert!(!is_dangerous_command("Get-Date -Format yyyy-MM-dd"));
+        // 含 format 的标识符（rustfmt / 文件名）同样放行
+        assert!(!is_dangerous_command("cargo fmt && rustfmt main.rs"));
+    }
+
+    #[test]
+    fn test_is_dangerous_format_disk_command() {
+        // R-v1.0.386：真正的 format 磁盘命令仍必须硬拦
+        assert!(is_dangerous_command("format C:"));
+        assert!(is_dangerous_command("format /q /fs:NTFS D:"));
+        assert!(is_dangerous_command("cmd /c format e: /q"));
+        assert!(is_dangerous_command("format.com F:"));
+        // 大小写不敏感、多空白归一化
+        assert!(is_dangerous_command("FORMAT  C:"));
+        // 裸 format（无参数，仅进入交互提示）与管道后的 Format-Table 不拦
+        assert!(!is_dangerous_command("format"));
+        assert!(!is_dangerous_command("Get-Process | Format-Table"));
     }
 
     #[test]

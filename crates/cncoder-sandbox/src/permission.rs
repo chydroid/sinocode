@@ -200,7 +200,12 @@ const DANGEROUS_PATTERNS: &[&str] = &[
     "rm -rf",
     "rm -r /",
     "del /s /q",
-    "format ",
+    // 独立 token `format`（Windows 磁盘格式化命令），必须是空白分隔的独立词；
+    // 不能带尾随空格——split_whitespace 会把空格吃掉，匹配语义由
+    // `command_contains_pattern` 的精确 token 比较保证。PowerShell 的
+    // `Format-Table`/`Format-List` 是单个含连字符 token，而 '-' 在
+    // `token_matches` 中被视为标识符续接字符，故不会命中本模式。
+    "format",
     "mkfs",
     "dd if=",
     ":(){ :|:& };:",
@@ -242,6 +247,11 @@ const WINDOWS_DANGEROUS_COMMANDS: &[&str] = &[
 //     （处理 "mkfs" 匹配 "mkfs.ext4"，"sudo" 不匹配 "sudor"）
 //
 // 这样既消除误报（"sudo" 不再拦 "sudoers"），又修复绕过（多空格折叠后仍匹配）。
+//
+// R-v1.0.386：连字符 '-' 同样属于标识符续接字符——PowerShell cmdlet 一律是
+// "动词-名词" 形式（Format-Table / Get-Service …），不能把 `format-table`
+// 误判为危险命令 `format`。只有空白分隔的独立 token `format`（磁盘格式化
+// 命令，后面跟盘符参数）才命中。
 
 /// 检查命令是否包含指定模式（token 边界匹配）
 ///
@@ -276,8 +286,14 @@ fn command_contains_pattern(cmd_lower: &str, pattern: &str) -> bool {
 /// 匹配规则：
 /// 1. 精确匹配：pattern_token == cmd_token
 /// 2. 边界前缀匹配：cmd_token 以 pattern_token 开头，且 pattern_token 之后的
-///    字符为非字母数字、非下划线（处理 "mkfs" 匹配 "mkfs.ext4"，
+///    字符为非字母数字、非下划线、非连字符（处理 "mkfs" 匹配 "mkfs.ext4"，
 ///    "sudo" 不匹配 "sudor" / "sudoers"）
+///
+/// R-v1.0.386：连字符 '-' 必须算作标识符续接字符，否则 PowerShell 的
+/// "动词-名词" cmdlet 会被误判：`Format-Table` 被当成危险命令 `format`、
+/// `Get-Service` 之类包含危险词前缀的 cmdlet 同理。改为：
+/// `format-table` 是一个完整 token，不会再命中独立词 `format`；
+/// 而 `mkfs.ext4` 中的 '.' 仍是边界，原保护不受影响。
 fn token_matches(pattern_token: &str, cmd_token: &str) -> bool {
     if pattern_token == cmd_token {
         return true;
@@ -286,7 +302,7 @@ fn token_matches(pattern_token: &str, cmd_token: &str) -> bool {
     if cmd_token.starts_with(pattern_token) && pattern_token.len() < cmd_token.len() {
         let next_char = cmd_token[pattern_token.len()..].chars().next();
         if let Some(c) = next_char {
-            return !c.is_alphanumeric() && c != '_';
+            return !c.is_alphanumeric() && c != '_' && c != '-';
         }
     }
     false
@@ -1168,6 +1184,29 @@ mod tests {
     }
 
     #[test]
+    fn test_check_command_format_powershell_cmdlets_allowed() {
+        // R-v1.0.386：PowerShell 的 Format-* cmdlet 不是磁盘格式化命令
+        let pm = PermissionManager::new(test_config());
+        assert!(pm.check_command("Get-Process | Format-Table").is_allowed());
+        assert!(pm.check_command("Get-ChildItem | Format-List").is_allowed());
+        assert!(pm.check_command("Get-Date -Format yyyy-MM-dd").is_allowed());
+        assert!(pm.check_command("Get-Service | Format-Wide").is_allowed());
+        // is_destructive_command 同样不得误判
+        assert!(!pm.is_destructive_command("Get-Process | Format-Table"));
+    }
+
+    #[test]
+    fn test_check_command_real_format_still_denied() {
+        // R-v1.0.386：真正的 format 磁盘命令（独立 token + 空格 + 参数）仍必须硬拦
+        let pm = PermissionManager::new(test_config());
+        assert!(!pm.check_command("format C:").is_allowed());
+        assert!(!pm.check_command("format /q /fs:NTFS D:").is_allowed());
+        assert!(pm.is_destructive_command("format /q c:"));
+        // format.com 走 Windows 危险命令列表
+        assert!(!pm.check_command("format.com E:").is_allowed());
+    }
+
+    #[test]
     fn test_check_command_windows_dangerous() {
         let pm = PermissionManager::new(test_config());
         // Windows 危险命令应该被拒绝
@@ -1295,16 +1334,20 @@ mod tests {
         // 精确匹配
         assert!(token_matches("sudo", "sudo"));
         assert!(token_matches("rm", "rm"));
-        // 边界前缀匹配（next char 为非字母数字非下划线）
+        // 边界前缀匹配（next char 为非字母数字/下划线/连字符）
         assert!(token_matches("mkfs", "mkfs.ext4")); // next: '.'
         assert!(token_matches("format", "format.com")); // next: '.'
         assert!(token_matches("if=", "if=/dev/zero")); // next: '/'
-        assert!(token_matches("rm", "rm-1")); // next: '-'
-        // 不应匹配（next char 为字母或下划线）
+        // 不应匹配（next char 为字母/下划线/连字符）
         assert!(!token_matches("sudo", "sudoers")); // next: 'e'
         assert!(!token_matches("sudo", "sudor")); // next: 'r'
         assert!(!token_matches("mkfs", "mkfsreport")); // next: 'r'
         assert!(!token_matches("format", "format_data")); // next: '_'
+        // R-v1.0.386：连字符是 PowerShell "动词-名词" cmdlet 的标识符一部分，
+        // 不能作为词边界（否则 Format-Table 被误判为 format）
+        assert!(!token_matches("rm", "rm-1")); // next: '-'
+        assert!(!token_matches("format", "format-table")); // Format-Table
+        assert!(!token_matches("format", "format-list")); // Format-List
         // 长度不足不匹配
         assert!(!token_matches("sudo", "sud"));
         assert!(!token_matches("sudo", "su"));

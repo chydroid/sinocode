@@ -750,7 +750,17 @@ export default function FileTree() {
   // v1.0.370: 双重保险自动加载 --project-root
   // 保险 A：setup 延迟 1.5s/2.5s emit 事件，React useEffect 监听
   // 保险 B：mount 后主动 query get_pending_project_root（兜底）
+  // 启动期同一路径会有三路自动加载触发（800ms 兜底查询 / 1.5s 事件 / 2.5s 重发事件），
+  // 用 ref 做幂等去重：同一项目只真正加载并提示一次，避免连弹三条
+  // 「已加载项目」以及重复 set_config 反复重置会话。
+  const autoLoadHandledRef = useRef<string | null>(null);
   const autoLoadCliProject = async (path: string) => {
+    if (autoLoadHandledRef.current === path) {
+      console.log("[autoLoadCliProject] 该项目已处理过，跳过重复触发:", path);
+      return;
+    }
+    // 同步占位，防并发触发（兜底查询与事件时间接近）双跑
+    autoLoadHandledRef.current = path;
     console.log("[autoLoadCliProject] loading:", path);
     try {
       // 先让后端 project_root 落盘，再切换前端根路径触发文件树加载，
@@ -759,6 +769,8 @@ export default function FileTree() {
       setRootPath(path);
       toast("success", `已加载项目: ${path.split(/[/\\]/).pop() || path}`, 3000);
     } catch (err) {
+      // 加载失败时放行，允许后续事件/兜底重试
+      autoLoadHandledRef.current = null;
       console.error("[autoLoadCliProject] failed:", err);
       toast("error", `自动加载项目失败: ${err}`, 5000);
     }

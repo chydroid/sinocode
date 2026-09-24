@@ -1,3 +1,10 @@
+## [CLI/GUI 1.0.386] - 2026-09-25
+
+### Summary of changes
+
+- **修复 `Format-Table` 等 PowerShell 命令被误判为禁止的磁盘格式化命令**（用户反馈：run_command 里管道到 `Format-Table` 被判为极度危险命令）。根因有两层：①沙箱审批层的 token 边界匹配把连字符 `-` 当作词边界，于是单个 token `Format-Table` 被"边界前缀匹配"命中危险词 `format`；②执行层硬拦截用裸子串 `"format "` 匹配，还会误伤 `-Format <值>` 参数（如 `Get-Date -Format yyyy-MM-dd`）。修复：token 匹配把 `-` 视为标识符续接字符（PowerShell cmdlet 统一是"动词-名词"形式），只有空白分隔的独立词 `format` 才命中；执行层改为精确检测"独立命令词 `format`/`format.com` + 紧跟空格 + 参数（盘符/开关）"，`Format-Table`/`Format-List`/`-Format`/`rustfmt` 全部放行，`format C:`、`format /q D:`、`cmd /c format e: /q` 等真实危险命令仍硬拦。两层各新增回归测试。
+- **修复加载项目时右上角提示连续弹出三遍**：启动期同一项目有三路自动加载触发（800ms 兜底查询、1.5s 事件、2.5s 重发事件），且每次都会重跑 `set_config` 反复重置会话。现用 ref 做幂等去重，同一项目只真正加载并提示一次；加载失败时才放行让后续兜底重试。
+
 ## [CLI/GUI 1.0.385] - 2026-09-25
 
 ### Summary of changes
