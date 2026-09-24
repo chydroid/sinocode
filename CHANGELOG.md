@@ -1,3 +1,10 @@
+## [CLI/GUI 1.0.385] - 2026-09-25
+
+### Summary of changes
+
+- **致命修复：打开任何项目（选择文件夹 / 从历史项目打开）资源管理器都显示"空目录"**。根因是 GUI 后端 `set_config("project_root")` 在持有 `state.config` 的 **tokio 写锁期间**调用了 `reload_plugin_runtime`，而后者内部第一行又通过 `get_project_root` 去申请同一把锁的读锁——tokio `RwLock` 不可重入，同任务持写再读会**永久自锁**。连锁反应：①配置永远写不进去（config.toml 时间戳停在打开项目之前）；②前端随后调用的 `list_files` 需要同一把配置读锁，被无限阻塞，文件树一直是空；③窗口注册表/标题更新等后续逻辑全部走不到。前端"打开文件夹"对 `set_config` 还是 fire-and-forget，失败只进 console 不弹提示，所以表面只看到"空目录"。修复：`reload_plugin_runtime` 改为由调用方显式传入 `project_root`（死锁点直接传刚 canonicalize 的新根，其余 5 个插件启停/安装/卸载调用点先取根再传入，均不持配置锁）；前端打开文件夹与命令行 `--project-root` 自动加载两条路径都改为**先 await 配置落盘、再切换文件树根路径**，失败弹 toast 而不是静默。
+- 该自锁自 v1.0.369（项目切换后重建 PluginRuntime 的逻辑引入）起潜伏：应用启动自动恢复上次项目不走 `set_config`，所以日常无感；一旦切换到别的项目就必现。本次经 CDP 连接已安装的 v1.0.384 实机复现（切换项目的 `set_config` 调用永久挂起），修复后同路径验证秒级返回且文件列表正常。
+
 ## [CLI/GUI 1.0.384] - 2026-09-25
 
 ### Summary of changes

@@ -6122,7 +6122,9 @@ async fn set_config(
                 // 初始临时目录（%TEMP%\cncoder_second_instance），项目级插件/Skills/
                 // Subagents 全部丢失。reload_plugin_runtime 内部会从 state 读取新的
                 // project_root 并重新 PluginRuntime::new()。
-                if let Err(e) = reload_plugin_runtime(&state).await {
+                // 显式传入新根目录：此时 state.config 写锁仍在持有，
+                // 绝不能让 reload 内部再去读 state.config（tokio RwLock 自锁）。
+                if let Err(e) = reload_plugin_runtime(&state, &canonical_str).await {
                     tracing::warn!("项目根目录变更后重建 PluginRuntime 失败: {}", e);
                 }
 
@@ -7810,9 +7812,19 @@ fn plugin_config_path(project_root: &str, name: &str) -> std::path::PathBuf {
     plugin_configs_dir(project_root).join(format!("{safe_name}.json"))
 }
 
-/// 重新加载插件运行时
-async fn reload_plugin_runtime(state: &AppState) -> Result<(), String> {
-    let project_root = std::path::PathBuf::from(get_project_root(state).await);
+/// 重新加载插件运行时，重建 PluginRuntime。
+///
+/// R-v1.0.385 致命修复：`project_root` 必须由调用方显式传入，不能在本函数内
+/// `get_project_root(state).await` 去读 `state.config`——本函数会在
+/// `set_config("project_root")` 持有 `state.config` **写锁期间**被调用
+/// （见 set_config 的 project_root 分支），tokio::RwLock 不可重入，
+/// 同任务持写再读会永久自锁：表现为打开任何项目都卡死，随后 list_files
+/// 等待配置读锁被无限阻塞，资源管理器永远显示"空目录"。
+async fn reload_plugin_runtime(
+    state: &AppState,
+    project_root: &str,
+) -> Result<(), String> {
+    let project_root = std::path::PathBuf::from(project_root);
     let new_runtime = PluginRuntime::new(project_root.clone())
         .await
         .unwrap_or_else(|e| {
@@ -8059,7 +8071,8 @@ async fn toggle_plugin(
     cncoder_plugins::compat::save_disabled_plugins(&disabled)
         .await
         .map_err(|e| format!("保存禁用状态失败: {e}"))?;
-    reload_plugin_runtime(&state).await?;
+    let reload_root = get_project_root(&state).await;
+    reload_plugin_runtime(&state, &reload_root).await?;
     tracing::info!("插件 {} 已 {}", name, if enabled { "启用" } else { "禁用" });
     Ok(())
 }
@@ -8127,7 +8140,8 @@ async fn install_plugin(
             .map_err(|e| format!("{}", e))?
     };
 
-    reload_plugin_runtime(&state).await?;
+    let reload_root = get_project_root(&state).await;
+    reload_plugin_runtime(&state, &reload_root).await?;
     match entry.kind {
         cncoder_plugins::InstalledKind::Plugin => {
             tracing::info!("插件包 {} 安装完成 → {}", entry.name, entry.path.display());
@@ -8402,7 +8416,8 @@ async fn install_skill_from_marketplace(
         .install_skill(&source, &entry, &scope, Some(project_path))
         .await
         .map_err(|e| format!("{}", e))?;
-    reload_plugin_runtime(&state).await?;
+    let reload_root = get_project_root(&state).await;
+    reload_plugin_runtime(&state, &reload_root).await?;
     tracing::info!(
         "{} {} 从市场 {} 安装完成",
         match installed.kind {
@@ -8432,7 +8447,7 @@ async fn install_skill_from_git(
         .install_from_git(&git_url, &scope, Some(project_path))
         .await
         .map_err(|e| format!("{}", e))?;
-    reload_plugin_runtime(&state).await?;
+    reload_plugin_runtime(&state, &project_root).await?;
     tracing::info!("{} {} 从 Git 安装完成",
         match installed.kind { cncoder_plugins::InstalledKind::Plugin => "插件包", _ => "技能" },
         installed.name);
@@ -8456,7 +8471,7 @@ async fn uninstall_plugin(
     tokio::fs::remove_dir_all(&plugin_dir)
         .await
         .map_err(|e| format!("删除插件目录失败: {e}"))?;
-    reload_plugin_runtime(&state).await?;
+    reload_plugin_runtime(&state, &project_root).await?;
 
     tracing::info!("插件 {} 已卸载", name);
     Ok(())

@@ -714,11 +714,11 @@ export default function FileTree() {
         title: "选择项目文件夹",
       });
       if (selected && typeof selected === "string") {
+        // 必须等后端 project_root 落盘后再加载文件树：
+        // list_files 会校验路径在 project_root 内，若先触发列表加载，
+        // 可能读到旧根（路径逃逸校验失败）而显示"空目录"。
+        await invoke("set_config", { key: "project_root", value: selected });
         setRootPath(selected);
-        // 持久化到配置，重启后自动恢复
-        invoke("set_config", { key: "project_root", value: selected }).catch((e) => {
-          console.error("保存项目根目录失败:", e);
-        });
       }
     } catch (e) {
       const message = `打开文件夹失败: ${e}`;
@@ -753,8 +753,10 @@ export default function FileTree() {
   const autoLoadCliProject = async (path: string) => {
     console.log("[autoLoadCliProject] loading:", path);
     try {
-      setRootPath(path);
+      // 先让后端 project_root 落盘，再切换前端根路径触发文件树加载，
+      // 避免列表校验读到旧根而显示"空目录"。
       await invoke("set_config", { key: "project_root", value: path });
+      setRootPath(path);
       toast("success", `已加载项目: ${path.split(/[/\\]/).pop() || path}`, 3000);
     } catch (err) {
       console.error("[autoLoadCliProject] failed:", err);
