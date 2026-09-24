@@ -26,7 +26,7 @@ pub fn sanitize_tool_name(input: &str) -> String {
     }
 
     // 2. 剥离尾随反引号、引号、逗号
-    s = s.trim_end_matches(|c: char| c == '`' || c == '"' || c == '\'' || c == ',').to_string();
+    s = s.trim_end_matches(['`', '"', '\'', ',']).to_string();
 
     // 3. 剥离尾随的 ASCII 控制字符和空格
     s = s.trim_end_matches(|c: char| {
@@ -3365,17 +3365,17 @@ async fn match_tool_and_execute(
     // 省一个模型 round-trip（edit 完通常就是跑 cargo test / npm run build）。
     let result = match result {
         Ok(mut res) if res.success => {
-            if matches!(tool_name, "edit_file" | "write_file" | "apply_patch") {
-                if args.get("then_run").is_some() {
-                    if let Some(then_result) = run_then_run(args, context, executor).await {
-                        let existing = res.content.clone().unwrap_or_default();
-                        let separator = if existing.ends_with('\n') { "" } else { "\n" };
-                        let then_output = then_result.content.unwrap_or_default();
-                        res.content = Some(format!("{}{}{}", existing, separator, then_output));
-                        if !then_result.success {
-                            res.success = false;
-                            res.error = then_result.error.or(res.error);
-                        }
+            if matches!(tool_name, "edit_file" | "write_file" | "apply_patch")
+                && args.get("then_run").is_some()
+            {
+                if let Some(then_result) = run_then_run(args, context, executor).await {
+                    let existing = res.content.clone().unwrap_or_default();
+                    let separator = if existing.ends_with('\n') { "" } else { "\n" };
+                    let then_output = then_result.content.unwrap_or_default();
+                    res.content = Some(format!("{}{}{}", existing, separator, then_output));
+                    if !then_result.success {
+                        res.success = false;
+                        res.error = then_result.error.or(res.error);
                     }
                 }
             }
@@ -7800,218 +7800,6 @@ async fn execute_search_files(
     Ok(ToolExecutionResult::success("search_files", truncate_output_smart(&result, 50000)))
 }
 
-/// 执行 search_content：搜索文件内容
-///
-/// 参数: pattern (必须), path (可选), glob (可选)
-/// 递归搜索目录中的文件内容，支持简单字符串匹配。
-/// 优先使用系统安装的 ripgrep (rg)，不可用时降级为逐文件匹配。
-async fn execute_search_content(
-    args: &serde_json::Value,
-    context: &ToolContext,
-) -> ToolResult<ToolExecutionResult> {
-    let pattern = get_pattern_arg(args, "search_content")?;
-
-    let search_dir = get_optional_path_arg(args)
-        .map(|p| resolve_path(p, context))
-        .transpose()?
-        .unwrap_or_else(|| PathBuf::from(&context.working_dir));
-
-    // 优先使用 ripgrep
-    if has_ripgrep() {
-        return execute_search_content_with_ripgrep(pattern, &search_dir, args).await;
-    }
-
-    // 降级为逐文件匹配
-    execute_search_content_fallback(pattern, &search_dir, args, context).await
-}
-
-/// 使用 ripgrep 执行纯字符串搜索
-async fn execute_search_content_with_ripgrep(
-    pattern: &str,
-    search_dir: &Path,
-    args: &serde_json::Value,
-) -> ToolResult<ToolExecutionResult> {
-    let file_glob = get_optional_string_arg(args, "glob");
-
-    let mut cmd = command_no_window("rg");
-    cmd.arg("--color=never")
-       .arg("--max-count=50")
-       .arg("--max-filesize=10M")
-       .arg("--fixed-strings")
-       .arg("-e")
-       .arg(pattern);
-
-    cmd.arg("--glob")
-       .arg("!**/{.git,.svn,.hg,node_modules,vendor,target,build,dist,out,bin,obj,.venv,venv,__pycache__,dist-newstyle,.cargo,.next}/**");
-
-    if let Some(glob_pattern) = file_glob {
-        if glob_pattern != "**/*" && !glob_pattern.is_empty() {
-            cmd.arg("--glob").arg(glob_pattern);
-        }
-    }
-
-    cmd.arg(search_dir);
-
-    let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-        .await
-        .map_err(|_| ToolError::TimeoutError(format!(
-            "search_content timed out (60s) searching '{}'; try narrowing the search scope",
-            pattern
-        )))?
-        .map_err(|e| ToolError::ExecutionFailed {
-        tool: "search_content".to_string(),
-        message: format!("ripgrep execution failed: {}", e),
-    })?;
-
-    // v1.0.224：补上 exit code 2 检查。旧实现不检查退出码，rg 出错（非法 glob/
-    // 参数错误等）时 stdout 为空，会被误报成"无匹配"——假阴性误导模型。
-    let exit_code = output.status.code().unwrap_or(-1);
-    if exit_code == 2 {
-        let stderr = crate::decode_output(&output.stderr);
-        return Err(ToolError::ExecutionFailed {
-            tool: "search_content".to_string(),
-            message: format!("ripgrep error: {}", stderr.trim()),
-        });
-    }
-
-    let stdout = crate::decode_output(&output.stdout);
-    let stderr = crate::decode_output(&output.stderr);
-
-    let result = if stdout.is_empty() {
-        let warn_note = if !stderr.trim().is_empty() {
-            format!("\n[stderr] {}", stderr.trim())
-        } else {
-            String::new()
-        };
-        format!("no matches for '{}'{}", pattern, warn_note)
-    } else {
-        // v1.0.224：计数修正——报告真实总数，超过 100 条时说明截断情况
-        let all_lines: Vec<&str> = stdout.lines().collect();
-        let total = all_lines.len();
-        let shown: Vec<&str> = all_lines.iter().take(100).copied().collect();
-        if total > shown.len() {
-            format!(
-                "{} matches (showing first {}):\n{}\n... 还有 {} 条未展示，可用 glob 缩小范围或更换更精确的 pattern",
-                total, shown.len(), shown.join("\n"), total - shown.len()
-            )
-        } else {
-            format!("{} matches:\n{}", total, shown.join("\n"))
-        }
-    };
-
-    Ok(ToolExecutionResult::success("search_content", truncate_output_smart(&result, 50000)))
-}
-
-/// 降级方案：逐文件读取匹配（无 ripgrep 时使用）
-async fn execute_search_content_fallback(
-    pattern: &str,
-    search_dir: &Path,
-    args: &serde_json::Value,
-    _context: &ToolContext,
-) -> ToolResult<ToolExecutionResult> {
-    let file_glob = get_optional_string_arg(args, "glob").unwrap_or("**/*");
-
-    // 路径遍历防护：拒绝绝对路径和含 .. 的 glob 模式
-    let file_glob_normalized = file_glob.replace('\\', "/");
-    if Path::new(file_glob).is_absolute() {
-        return Err(ToolError::PermissionDenied(format!(
-            "search_content: absolute glob not allowed: {}",
-            file_glob
-        )));
-    }
-    if file_glob_normalized.split('/').any(|c| c == "..") {
-        return Err(ToolError::PermissionDenied(format!(
-            "search_content: '..' not allowed in glob: {}",
-            file_glob
-        )));
-    }
-
-    // 构建 glob 模式用于筛选文件（始终相对于 search_dir）
-    let full_glob = {
-        let dir_str = search_dir.to_string_lossy().replace('\\', "/");
-        format!("{}/{}", dir_str, file_glob)
-    };
-
-    // 获取 search_dir 的 canonicalize 路径用于结果过滤
-    let canonical_search_root = std::fs::canonicalize(search_dir).unwrap_or_else(|_| search_dir.to_path_buf());
-
-    let mut results = Vec::new();
-    let gitignore = crate::gitignore::GitignoreMatcher::load_from_project(search_dir);
-
-    match glob::glob(&full_glob) {
-        Ok(paths) => {
-            for entry in paths {
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(e) => {
-                        tracing::warn!("glob 匹配路径出错: {}", e);
-                        continue;
-                    }
-                };
-
-                // 二次校验：canonicalize 结果路径确保在 search_dir 内
-                let canonical_entry = std::fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
-                if !canonical_entry.starts_with(&canonical_search_root) {
-                    tracing::warn!(
-                        "search_content 过滤越界结果: {:?}",
-                        entry
-                    );
-                    continue;
-                }
-
-                // 只搜索文件，跳过目录
-                if !entry.is_file() {
-                    continue;
-                }
-
-                // 跳过忽略目录和 .gitignore 中的文件
-                if should_skip_path(&entry) || gitignore.is_ignored(&entry, false) {
-                    continue;
-                }
-
-                // 使用 decode_output 支持多编码（UTF-8/GBK/Shift_JIS/Big5）
-                let raw_bytes = match tokio::fs::read(&entry).await {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                };
-                // 二进制文件检测：检查前 8KB 是否包含 null 字节
-                let check_len = raw_bytes.len().min(8192);
-                if raw_bytes[..check_len].contains(&0x00) {
-                    continue;
-                }
-                let file_content = crate::decode_output(&raw_bytes);
-
-                // 逐行搜索匹配
-                for line in file_content.lines() {
-                    if line.contains(pattern) {
-                        let file_path_str = entry.to_string_lossy().to_string();
-                        results.push(format!("{}: {}", file_path_str, line));
-                    }
-                }
-            }
-        }
-        Err(e) => {
-            return Err(ToolError::ExecutionFailed {
-                tool: "search_content".to_string(),
-                message: format!("invalid glob pattern '{}': {}", file_glob, e),
-            });
-        }
-    }
-
-    let count = results.len();
-    let result = if results.is_empty() {
-        format!("no matches for '{}'", pattern)
-    } else {
-        format!(
-            "{} matches:\n{}",
-            count,
-            results.join("\n")
-        )
-    };
-
-    Ok(ToolExecutionResult::success("search_content", truncate_output_smart(&result, 50000)))
-}
-
 // =============================================================================
 // 危险命令黑名单
 // =============================================================================
@@ -9836,123 +9624,6 @@ async fn execute_run_subagents_parallel(
         "run_subagents_parallel",
         "子代理管理器未初始化，run_subagents_parallel 工具不可用。".to_string(),
     ))
-}
-
-/// 执行 git_diff：执行 git diff 命令
-///
-/// 参数: args (可选，传递给 git diff 的额外参数)
-async fn execute_git_diff(
-    args: &serde_json::Value,
-    context: &ToolContext,
-) -> ToolResult<ToolExecutionResult> {
-    // R43: 正确处理 staged 开关 + 可选额外 args（与 Schema 对齐）
-    let staged = args.get("staged").and_then(|v| v.as_bool()).unwrap_or(false);
-    let extra_args = get_optional_string_arg(args, "args").unwrap_or("");
-
-    let mut cmd = command_no_window("git");
-    cmd.arg("diff");
-    if staged {
-        cmd.arg("--staged");
-    }
-    if !extra_args.trim().is_empty() {
-        // 只读白名单：git diff 仅允许这些无副作用开关，防止 --output/-o 等把 diff
-        // 写到项目根目录之外，或 --no-index 读取任意路径。
-        const SAFE_FLAGS: [&str; 11] = [
-            "--stat",
-            "--numstat",
-            "--shortstat",
-            "--name-only",
-            "--name-status",
-            "--summary",
-            "--no-color",
-            "--color=never",
-            "--no-renames",
-            "--compact-summary",
-            "--",
-        ];
-        // R-prompt-cache: 支持 git 标准 `--` 分隔符（后续 token 视为路径，
-        // 即使以 - 开头也不被当作 flag），避免模型用 `--stat -- <path>` 时 404。
-        let mut after_double_dash = false;
-        for part in extra_args.split_whitespace() {
-            if part == "--" {
-                cmd.arg(part);
-                after_double_dash = true;
-                continue;
-            }
-            if part.starts_with('-') && !after_double_dash {
-                if !SAFE_FLAGS.contains(&part) {
-                    return Err(ToolError::InvalidArguments {
-                        tool: "git_diff".to_string(),
-                        message: format!(
-                            "不支持的 git diff 参数: {}（仅允许只读白名单: --stat/--numstat/--name-only/--name-status/--no-color/-- 等）",
-                            part
-                        ),
-                    });
-                }
-                cmd.arg(part);
-            } else {
-                // 裸路径参数：限定在项目根目录内，禁止越界读取/写入
-                let resolved = resolve_path(part, context).map_err(|_| {
-                    ToolError::InvalidArguments {
-                        tool: "git_diff".to_string(),
-                        message: format!("git_diff 路径参数必须在项目根目录内: {}", part),
-                    }
-                })?;
-                cmd.arg(resolved);
-            }
-        }
-    }
-    let output = cmd
-        .current_dir(&context.working_dir)
-        .output()
-        .await
-        .map_err(|e| ToolError::ExecutionFailed {
-            tool: "git_diff".to_string(),
-            message: format!("执行 git diff 失败: {}", e),
-        })?;
-    let stdout = crate::decode_output(&output.stdout);
-    let stderr = crate::decode_output(&output.stderr);
-    if !output.status.success() && !stderr.is_empty() {
-        Ok(ToolExecutionResult::failure(
-            "git_diff",
-            format!("git diff 错误: {}", stderr.trim()),
-        ))
-    } else {
-        let result = if stdout.is_empty() {
-            "没有差异".to_string()
-        } else {
-            truncate_output_smart(&stdout, 50000)
-        };
-        Ok(ToolExecutionResult::success("git_diff", result))
-    }
-}
-
-/// 执行 git_status：执行 git status 命令
-///
-/// 无必需参数
-async fn execute_git_status(
-    _args: &serde_json::Value,
-    context: &ToolContext,
-) -> ToolResult<ToolExecutionResult> {
-    let output = command_no_window("git")
-        .args(["status", "--porcelain"])
-        .current_dir(&context.working_dir)
-        .output()
-        .await
-        .map_err(|e| ToolError::ExecutionFailed {
-            tool: "git_status".to_string(),
-            message: format!("执行 git status 失败: {}", e),
-        })?;
-    // R9-F10: 检测 non-git 目录，避免返回误导性的空成功结果
-    if !output.status.success() {
-        let stderr = crate::decode_output(&output.stderr);
-        return Ok(ToolExecutionResult::failure(
-            "git_status",
-            format!("git status 失败（退出码 {}）: {}", output.status.code().unwrap_or(-1), stderr.trim()),
-        ));
-    }
-    let stdout = crate::decode_output(&output.stdout);
-    Ok(ToolExecutionResult::success("git_status", stdout.to_string()))
 }
 
 /// v1.0.224：按字节上限流式读取响应体，避免超大响应（下载链接/日志端点）一次性

@@ -2052,7 +2052,7 @@ impl SubagentManager {
                 fallback_from_router,
                 fallback_from_provider,
                 fallback_from_self,
-            ].into_iter().filter_map(|x| x).collect();
+            ].into_iter().flatten().collect();
 
             for fb in fallbacks {
                 if fb != model_name && !fb.is_empty() {

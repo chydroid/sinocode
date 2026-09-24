@@ -3136,7 +3136,10 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   value={config.reasoning_preview_len ?? 150}
                   onChange={(e) => {
                     const val = Number(e.target.value);
-                    updateConfig("reasoning_preview_len", String(val));
+                    // R-v1.0.384：传数字而非 String(val)——updateConfig 会自行
+                    // JSON.stringify 序列化到后端，传字符串会让本地 config 状态
+                    // 中该字段变成 string（与 AppConfig 类型及其他数字项不一致）。
+                    updateConfig("reasoning_preview_len", val);
                   }}
                   className="flex-1 h-2 bg-surface-active rounded-lg appearance-none cursor-pointer accent-accent"
                 />

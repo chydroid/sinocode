@@ -28,7 +28,7 @@ resolver = "2"
 # 下次发版只改这里一行
 # =============================================================================
 [workspace.package]
-version = "1.0.383"
+version = "1.0.384"
 edition = "2021"
 authors = ["CnCoder Team"]
 license = "Apache-2.0"
@@ -116,31 +116,9 @@ notify = { version = "6", features = ["serde"] }
 # v1.0.310: 用于 feishu_timeout 超时提醒 + ask_user 回复回写
 larksuite-oapi-sdk-rs = { version = "0.3", features = ["ws"] }
 
-# ── Tree-sitter 代码解析 ──
-tree-sitter = "0.22.6"
-tree-sitter-rust = "0.21"
-tree-sitter-python = "0.21"
-tree-sitter-javascript = "0.21"
-tree-sitter-typescript = "0.21"
-tree-sitter-go = "0.21"
-tree-sitter-java = "0.21"
-tree-sitter-c = "0.21"
-tree-sitter-cpp = "0.21"
-tree-sitter-php = "0.23"
-tree-sitter-c-sharp = "0.23"
-tree-sitter-ruby = "0.23"
-tree-sitter-swift = "0.5"
-tree-sitter-kotlin = "0.3.8"
-tree-sitter-dart = "0.0.4"
-tree-sitter-lua = "0.1"
-tree-sitter-html = "0.23"
-tree-sitter-r = "1"
-tree-sitter-scala = "0.22"
-tree-sitter-bash = "0.21"
-tree-sitter-haskell = "0.21"
-# 说明：sql/objc/zig/perl 唯一可用的 crates.io 语法分别硬性要求 tree-sitter
-# ^0.19/^0.24/^0.23/^0.26，与项目共用的核心 0.22 冲突（原生库 links 唯一），
-# 无法与本仓库 15 门语法同仓共存，故暂缓接入。
+# R-v1.0.384：tree-sitter 全家桶已随 CodeGraph 一并移除（无任何成员 crate
+# 依赖），workspace 声明与 profile 优化项同步删除，消除 "profile package spec
+# did not match any packages" 构建警告。
 
 # ── ONNX 推理运行时（本地 Embedding）──
 tract-onnx = "0.21"
@@ -190,50 +168,6 @@ opt-level = 1
 
 # ── 模糊匹配（字符级 DP，每次搜索都执行）──
 [profile.dev.package."cncoder-tools"]
-opt-level = 3
-
-# ── CodeGraph tree-sitter 解析（语法树构建，大文件开销大）──
-[profile.dev.package."tree-sitter"]
-opt-level = 3
-[profile.dev.package."tree-sitter-rust"]
-opt-level = 3
-[profile.dev.package."tree-sitter-python"]
-opt-level = 3
-[profile.dev.package."tree-sitter-javascript"]
-opt-level = 3
-[profile.dev.package."tree-sitter-typescript"]
-opt-level = 3
-[profile.dev.package."tree-sitter-go"]
-opt-level = 3
-[profile.dev.package."tree-sitter-java"]
-opt-level = 3
-[profile.dev.package."tree-sitter-c"]
-opt-level = 3
-[profile.dev.package."tree-sitter-cpp"]
-opt-level = 3
-[profile.dev.package."tree-sitter-php"]
-opt-level = 3
-[profile.dev.package."tree-sitter-c-sharp"]
-opt-level = 3
-[profile.dev.package."tree-sitter-ruby"]
-opt-level = 3
-[profile.dev.package."tree-sitter-swift"]
-opt-level = 3
-[profile.dev.package."tree-sitter-kotlin"]
-opt-level = 3
-[profile.dev.package."tree-sitter-dart"]
-opt-level = 3
-[profile.dev.package."tree-sitter-lua"]
-opt-level = 3
-[profile.dev.package."tree-sitter-html"]
-opt-level = 3
-[profile.dev.package."tree-sitter-r"]
-opt-level = 3
-[profile.dev.package."tree-sitter-scala"]
-opt-level = 3
-[profile.dev.package."tree-sitter-bash"]
-opt-level = 3
-[profile.dev.package."tree-sitter-haskell"]
 opt-level = 3
 
 # ── 正则表达式引擎（ripgrep 核心，grep/glob 工具高频使用）──
@@ -297,8 +231,6 @@ opt-level = 3
 opt-level = 3
 
 # ── 测试构建也应用相同优化 ──
-[profile.test.package."tree-sitter"]
-opt-level = 3
 [profile.test.package."regex"]
 opt-level = 3
 [profile.test.package."regex-automata"]

@@ -1514,20 +1514,23 @@ impl ReplSession {
                     // 流式心跳事件：CLI 无需处理，保持连接活跃即可
                 }
                 AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
-                    let status = if is_error { "❌ 错误" } else { "✅ 成功" };
-                    let total_chars = result.chars().count();
-                    // 仅展示结果"第一行 + 字符数统计"（首行截断到 200 字符，UTF-8 安全）
-                    let first_line: String = result
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim_end()
-                        .chars()
-                        .take(200)
-                        .collect();
-                    println!("\n\x1b[2m[{status}] {tool_name} 执行完成 (输出 {total_chars} 字符)\x1b[0m");
-                    if !first_line.is_empty() {
-                        println!("\x1b[90m  │ {}\x1b[0m", first_line);
+                    // v1.0.384：run_single 路径现在同时发 ToolCallFinished，
+                    // 失败原因统一由 Finished 分支打印一次，此处错误时不再重复输出。
+                    if !is_error {
+                        let total_chars = result.chars().count();
+                        // 仅展示结果"第一行 + 字符数统计"（首行截断到 200 字符，UTF-8 安全）
+                        let first_line: String = result
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim_end()
+                            .chars()
+                            .take(200)
+                            .collect();
+                        println!("\n\x1b[2m[✅ 成功] {tool_name} 执行完成 (输出 {total_chars} 字符)\x1b[0m");
+                        if !first_line.is_empty() {
+                            println!("\x1b[90m  │ {}\x1b[0m", first_line);
+                        }
                     }
                 }
             }

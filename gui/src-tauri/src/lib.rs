@@ -6457,7 +6457,7 @@ async fn set_config(
 /// 3) 没任何窗口打开 → spawn 新进程 --project-root PATH
 #[tauri::command]
 async fn launch_new_window(
-    state: tauri::State<'_, Arc<AppState>>,
+    _state: tauri::State<'_, Arc<AppState>>,
     project_path: String,
 ) -> Result<String, String> {
     let canonical = tokio::fs::canonicalize(&project_path)
@@ -11209,8 +11209,13 @@ Start-Sleep -Milliseconds 300
             );
 
             // spawn 子进程异步执行，不阻塞前端
+            // R-v1.0.384：必须附加 CREATE_NO_WINDOW，否则每次通知都会先闪一个
+            // PowerShell 控制台黑窗再弹 Toast（用户明确反馈）。
+            #[cfg(target_os = "windows")]
+            use std::os::windows::process::CommandExt;
             match std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+                .creation_flags(0x08000000) // CREATE_NO_WINDOW
                 .spawn()
             {
                 Ok(_) => tracing::info!(

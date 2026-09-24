@@ -1927,7 +1927,13 @@ impl AnthropicProvider {
     ) -> (Vec<serde_json::Value>, String) {
         let mut stable = Vec::new();
         let mut dynamic_parts: Vec<String> = Vec::new();
-        for m in messages.iter().filter(|m| m.role == "system") {
+        // R-v1.0.384（缓存修复）：只提取【开头连续】的 system 消息。运行过程中
+        // push 进对话历史中部的 system 提示（策略提示、中断通知等）不是稳定系统
+        // 前缀：它们逐轮出现/消失，且位置在 tools 之后、历史之间——若提升进
+        // system 字段并逐块打 ephemeral，既会按出现时机截断 tools/历史缓存，
+        // 还可能使 system 块数量超过 Anthropic 4 断点上限触发 400。中部 system
+        // 由 hoist_leading_system_messages 降级为原位 user 文本块。
+        for m in messages.iter().take_while(|m| m.role == "system") {
             let text = m.content.as_text();
             if text.is_empty() {
                 continue;
@@ -1943,6 +1949,46 @@ impl AnthropicProvider {
             }
         }
         (stable, dynamic_parts.join("\n\n"))
+    }
+
+    /// 处理已转换消息中的 system 角色：
+    /// 1. 删除【开头连续】system（已提升进 system 字段）；
+    /// 2. 历史中部/尾部的 system 是运行时提示：空文本直接丢弃（Anthropic 拒绝
+    ///    空 text block），非空的降级为原位 user 文本块（连续 user 角色在
+    ///    Anthropic 合法），保证不污染稳定 system 前缀且消息序列合法。
+    fn hoist_leading_system_messages(messages: &mut Vec<serde_json::Value>) {
+        let leading = messages
+            .iter()
+            .take_while(|m| m["role"].as_str() == Some("system"))
+            .count();
+        if leading > 0 {
+            messages.drain(0..leading);
+        }
+        // 丢弃无文本的中部 system（content 为字符串空白，或数组中无文本块）
+        messages.retain(|m| {
+            if m["role"].as_str() != Some("system") {
+                return true;
+            }
+            let text = match &m["content"] {
+                serde_json::Value::String(s) => s.as_str(),
+                serde_json::Value::Array(blocks) => {
+                    // 数组形态：拼接所有 text 块判断是否为空
+                    let joined: String = blocks
+                        .iter()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("");
+                    return !joined.trim().is_empty();
+                }
+                _ => "",
+            };
+            !text.trim().is_empty()
+        });
+        for m in messages.iter_mut() {
+            if m["role"].as_str() == Some("system") {
+                m["role"] = serde_json::Value::String("user".to_string());
+            }
+        }
     }
 
     /// 把动态系统后缀追加到最后一条 user 消息末尾，并在倒数第二条消息上放置
@@ -2154,7 +2200,8 @@ impl ModelProvider for AnthropicProvider {
         // 当轮最后一条 user 消息——否则逐轮变化的它会让 tools 断点失效。
         let (system_blocks, dynamic_text) =
             Self::build_anthropic_system_blocks(&request.messages);
-        messages.retain(|m| m["role"].as_str() != Some("system"));
+        // R-v1.0.384：仅移除头部连续 system；历史中部 system 降级为原位 user。
+        Self::hoist_leading_system_messages(&mut messages);
         Self::relocate_dynamic_system(&mut messages, &dynamic_text);
 
         // 构建 Anthropic 请求体
@@ -2349,7 +2396,8 @@ impl ModelProvider for AnthropicProvider {
         // 消息放置覆盖对话历史的第 4 断点。
         let (system_blocks, dynamic_text) =
             Self::build_anthropic_system_blocks(&request.messages);
-        messages.retain(|m| m["role"].as_str() != Some("system"));
+        // R-v1.0.384：仅移除头部连续 system；历史中部 system 降级为原位 user。
+        Self::hoist_leading_system_messages(&mut messages);
         Self::relocate_dynamic_system(&mut messages, &dynamic_text);
 
         // 构建请求体
@@ -2814,6 +2862,12 @@ impl GeminiProvider {
         // 前缀匹配，逐轮变化的 system_instruction 会使整段缓存失效。
         // 收集后并入最后一条真实 user 消息的 parts。
         let mut dynamic_parts: Vec<String> = Vec::new();
+        // R-v1.0.384（缓存修复）：system_instruction 是 Gemini 隐式前缀缓存的
+        // 一部分，只允许【开头连续】的稳定 system 进入；历史中部的运行时
+        // system 提示逐轮出现/消失，进入 system_instruction 会击穿整段缓存，
+        // 且语义上也不属于系统前缀——折叠进相邻 user turn 的 parts。
+        let mut leading_done = false;
+        let mut mid_system_pending: Vec<String> = Vec::new();
 
         for m in messages {
             match m.role.as_str() {
@@ -2823,18 +2877,32 @@ impl GeminiProvider {
                         if !text.is_empty() {
                             dynamic_parts.push(text);
                         }
-                    } else {
-                        system_parts.push(text);
+                    } else if !leading_done {
+                        if !text.is_empty() {
+                            system_parts.push(text);
+                        }
+                    } else if !text.trim().is_empty() {
+                        mid_system_pending.push(text.to_string());
                     }
                 }
                 "user" => {
-                    let parts = Self::content_to_gemini_parts(&m.content);
+                    let mut parts = Self::content_to_gemini_parts(&m.content);
+                    // 中部 system 提示前置进本条 user（保持 user/model 交替）
+                    if !mid_system_pending.is_empty() {
+                        let notice = mid_system_pending.join("\n\n");
+                        mid_system_pending.clear();
+                        let mut merged = vec![serde_json::json!({"text": notice})];
+                        merged.append(&mut parts);
+                        parts = merged;
+                    }
                     contents.push(serde_json::json!({
                         "role": "user",
                         "parts": parts,
                     }));
                 }
                 "assistant" => {
+                    // 先落盘中段 system 提示，避免 user/model 交替被破坏
+                    Self::gemini_flush_mid_notice(&mut contents, &mut mid_system_pending);
                     let mut parts = Vec::new();
                     // 提取文本内容
                     let text = m.content.as_text();
@@ -2864,6 +2932,7 @@ impl GeminiProvider {
                     }));
                 }
                 "tool" => {
+                    Self::gemini_flush_mid_notice(&mut contents, &mut mid_system_pending);
                     // Gemini 使用 functionResponse 格式
                     let tool_call_id = m.tool_call_id.clone().unwrap_or_default();
                     let response_content: serde_json::Value = serde_json::from_str(&m.content.as_text())
@@ -2880,7 +2949,14 @@ impl GeminiProvider {
                 }
                 _ => {}
             }
+            // 首个非 system 消息之后，稳定 system 前缀即告结束
+            if m.role.as_str() != "system" {
+                leading_done = true;
+            }
         }
+
+        // 尾部残留的中段 system 提示（极少见）：作为 user turn 落入对话流
+        Self::gemini_flush_mid_notice(&mut contents, &mut mid_system_pending);
 
         // 动态后缀并入最后一条真实 user 消息（tool 结果在 Gemini 中 role 为
         // "function"，不会被误选）；没有 user 消息时新增一条。
@@ -2911,6 +2987,34 @@ impl GeminiProvider {
         };
 
         (contents, system_instruction)
+    }
+
+    /// 落盘历史中部的运行时 system 提示（Gemini 路径）：
+    /// 上一条是 user 则追加 text part（保持 model 之前紧跟 user）；
+    /// 否则新增一条 user turn，避免 user/model 角色连续违规。
+    fn gemini_flush_mid_notice(
+        contents: &mut Vec<serde_json::Value>,
+        pending: &mut Vec<String>,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let notice = pending.join("\n\n");
+        pending.clear();
+        if notice.trim().is_empty() {
+            return;
+        }
+        match contents.last_mut() {
+            Some(last) if last["role"].as_str() == Some("user") => {
+                if let Some(parts) = last["parts"].as_array_mut() {
+                    parts.push(serde_json::json!({"text": notice}));
+                }
+            }
+            _ => contents.push(serde_json::json!({
+                "role": "user",
+                "parts": [{"text": notice}],
+            })),
+        }
     }
 
     /// 将 MessageContent 转换为 Gemini parts 数组
@@ -5964,6 +6068,137 @@ mod tests {
             .collect();
         assert!(texts.contains(&"hi"));
         assert!(texts.contains(&"ITER-7"), "动态后缀应并入最后一条 user 的 parts");
+    }
+
+    #[test]
+    fn test_anthropic_mid_history_system_not_hoisted_to_system_field() {
+        // R-v1.0.384：运行过程中残留在历史中部的 system 提示（策略提示等）
+        // 不得提升进 system 字段（会逐轮截断 tools/历史缓存、增加断点数量），
+        // 应原位降级为 user 文本块；头部 Tier1/Tier2 稳定块行为不变。
+        let provider = AnthropicProvider::new(ProviderConfig::anthropic("test-key"))
+            .expect("Anthropic provider 应能创建");
+        let msgs = vec![
+            ChatMessage::system("STATIC"),
+            ChatMessage::system("SEMI"),
+            ChatMessage::user("第一轮输入"),
+            ChatMessage::assistant("第一轮回复"),
+            ChatMessage::system("运行时策略提示"),
+            ChatMessage::user("第二轮输入"),
+        ];
+        let (blocks, dynamic) = AnthropicProvider::build_anthropic_system_blocks(&msgs);
+        assert_eq!(blocks.len(), 2, "仅头部连续 system 进入 system 字段");
+        assert_eq!(blocks[0]["text"], "STATIC");
+        assert_eq!(blocks[1]["text"], "SEMI");
+        assert!(dynamic.is_empty());
+        assert!(
+            !blocks.iter().any(|b| b["text"] == "运行时策略提示"),
+            "历史中部 system 不得混入稳定 system 块"
+        );
+
+        let mut converted = provider.convert_messages(&msgs);
+        AnthropicProvider::hoist_leading_system_messages(&mut converted);
+        AnthropicProvider::relocate_dynamic_system(&mut converted, &dynamic);
+
+        let roles: Vec<&str> = converted
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["user", "assistant", "user", "user"]);
+        assert_eq!(converted[0]["content"].as_str(), Some("第一轮输入"));
+        assert_eq!(converted[1]["content"].as_str(), Some("第一轮回复"));
+        // converted[2] 是倒数第二条，会被标记历史断点（字符串升级为 blocks 数组）
+        let mid_blocks = converted[2]["content"].as_array().unwrap();
+        assert_eq!(mid_blocks[0]["text"], "运行时策略提示", "中部 system 应原位降级为 user 文本");
+        assert_eq!(converted[3]["content"].as_str(), Some("第二轮输入"));
+
+        // 断点数 = 2 个 system 块 + 倒数第二条消息 1 个，共 3（绝不超过 4 上限）
+        let block_markers = blocks
+            .iter()
+            .filter(|b| b["cache_control"]["type"] == "ephemeral")
+            .count();
+        let msg_markers = converted
+            .iter()
+            .filter(|m| {
+                m["content"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .any(|b| b["cache_control"]["type"] == "ephemeral")
+                    })
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(block_markers + msg_markers, 3);
+    }
+
+    #[test]
+    fn test_anthropic_mid_empty_system_dropped() {
+        let provider = AnthropicProvider::new(ProviderConfig::anthropic("test-key")).unwrap();
+        let msgs = vec![
+            ChatMessage::system("STATIC"),
+            ChatMessage::user("a"),
+            ChatMessage::system("   "),
+            ChatMessage::user("b"),
+        ];
+        let mut converted = provider.convert_messages(&msgs);
+        AnthropicProvider::hoist_leading_system_messages(&mut converted);
+        assert_eq!(converted.len(), 2, "空白中部 system 应被丢弃");
+        assert!(converted.iter().all(|m| m["role"] != "system"));
+    }
+
+    #[test]
+    fn test_gemini_mid_history_system_folded_into_user_turn() {
+        // R-v1.0.384：历史中部 system 不进 system_instruction（Gemini 隐式
+        // 前缀缓存），折叠进相邻 user turn，且保持 user/model 交替。
+        let provider = GeminiProvider::new(ProviderConfig::gemini("test-key"))
+            .expect("Gemini provider 应能创建");
+
+        // 情形 1：中部 system 后面紧跟新一轮 user → 前置进该 user parts
+        let msgs = vec![
+            ChatMessage::system("STATIC"),
+            ChatMessage::user("q1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::system("运行时策略提示"),
+            ChatMessage::user("q2"),
+        ];
+        let (contents, si) = provider.convert_messages(&msgs);
+        let si = si.expect("应存在 system_instruction").to_string();
+        assert!(si.contains("STATIC"));
+        assert!(!si.contains("运行时策略提示"), "中部 system 不得进入 system_instruction");
+        let roles: Vec<&str> = contents
+            .iter()
+            .map(|c| c["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["user", "model", "user"]);
+        let last_parts: Vec<&str> = contents[2]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect();
+        assert_eq!(last_parts, vec!["运行时策略提示", "q2"]);
+
+        // 情形 2：中部 system 后面是 model（如工具结果后的运行时提示）→
+        // 追加进上一条 user 的 parts，不破坏交替
+        let msgs2 = vec![
+            ChatMessage::system("STATIC"),
+            ChatMessage::user("q1"),
+            ChatMessage::system("中断后提示"),
+            ChatMessage::assistant("a1"),
+        ];
+        let (contents2, _) = provider.convert_messages(&msgs2);
+        let roles2: Vec<&str> = contents2
+            .iter()
+            .map(|c| c["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles2, vec!["user", "model"], "不得新增破坏交替的 turn");
+        let parts0: Vec<&str> = contents2[0]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect();
+        assert_eq!(parts0, vec!["q1", "中断后提示"]);
     }
 
     #[test]

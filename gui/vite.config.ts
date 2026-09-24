@@ -40,7 +40,10 @@ export default defineConfig(async () => ({
     },
   },
   build: {
-    chunkSizeWarningLimit: 700,
+    // 最大 JS 产物是 monaco 的 ts.worker（约 7MB，按需加载的语言服务，
+    // 无法进一步切分）；其余业务 chunk 均远小于此。阈值设到 worker 之上
+    // 以消除无意义的体积告警（R-v1.0.384）。
+    chunkSizeWarningLimit: 7500,
     rollupOptions: {
       output: {
         manualChunks(id) {

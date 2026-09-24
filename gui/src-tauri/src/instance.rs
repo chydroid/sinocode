@@ -74,12 +74,7 @@ pub fn is_second_instance() -> bool {
     // 其他情况（PID 存活 / PID 已死 / 文件损坏 / 读不到文件）都立即 break 走对应分支。
     const RETRY_COUNT: usize = 3;
     let mut empty_retries = 0usize;
-    loop {
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c,
-            // 读不到文件（权限等）→ 直接进陈旧锁清理
-            Err(_) => break,
-        };
+    while let Ok(content) = fs::read_to_string(&path) {
         let trimmed = content.trim();
         if trimmed.is_empty() {
             // 只有空文件才 retry——给 P1 时间写完 PID

@@ -4121,6 +4121,7 @@ impl ContextManager {
     /// - `Ok(true)`: LLM 语义摘要成功生成并生效
     /// - `Ok(false)`: 未能使用 LLM（无对话/降级到规则关键词压缩），返回给调用方以便记录准确诊断
     /// - `Err(e)`: provider 调用层出错
+    ///
     /// Pi 式迭代式结构化 LLM compaction（严格参照 earendil-works/pi 的 generateSummary + completeSummarization）
     ///
     /// 与此前被 DISABLED 的版本的关键区别：
@@ -4140,7 +4141,8 @@ impl ContextManager {
         provider: &dyn ModelProvider,
         model: &str,
         directives: &str,
-        tools: Option<&[ToolDefinition]>,
+        // 保留在签名中以稳定调用方接口（压缩请求不传工具，强制纯文本输出）
+        _tools: Option<&[ToolDefinition]>,
     ) -> CoreResult<bool> {
         // ── 1. 准备工作：提取待压缩消息 + 读取已有摘要（迭代式） ──
         // 过滤掉 system / fewshot / 已有的 summary 信封（避免递归嵌套）
@@ -4430,6 +4432,10 @@ Keep each section concise. Preserve exact file paths, function names, and error 
     ///
     /// 拼装结果 = 旧 compacted_summary（若有）+ 各轮预生成摘要，受
     /// PREPARED_DIGESTS_MAX_CHARS 上限约束（超限从最旧截断）。
+    ///
+    /// 目前仅单元测试覆盖（生产压缩走 LLM 管线），gated 到 cfg(test) 以消除
+    /// 正常构建的 dead_code 警告。
+    #[cfg(test)]
     fn assemble_prepared_digest_summary(&self, messages: &[ChatMessage]) -> Option<String> {
         let non_system: Vec<&ChatMessage> = messages
             .iter()
@@ -4858,6 +4864,9 @@ async fn generate_turn_digest(
 /// - 工具结果：≤2000 字符（pi 的 TOOL_RESULT_MAX_CHARS 标准）
 /// - 关键状态消息（todo/plan/task tree）：完整保留不截断
 /// - reasoning_content：不序列化（内部思考对续行任务无信息价值，且体积巨大）
+///
+/// 目前仅单元测试使用（生产压缩管线不再直接调用），gated 到 cfg(test)。
+#[cfg(test)]
 fn serialize_conversation_for_compaction(messages: &[&ChatMessage]) -> String {
     const USER_MSG_MAX_CHARS: usize = 4_000;
     const ASSISTANT_TEXT_MAX_CHARS: usize = 2_000;

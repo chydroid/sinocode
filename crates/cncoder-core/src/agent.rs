@@ -183,23 +183,6 @@ fn complete_json_brackets(input: &str) -> String {
     result
 }
 
-/// 在专用线程中执行 CodeGraph 的**首次全量索引**（已存在 db 则静默跳过）。
-///
-/// 设计原则：索引是"首次成本"，此后由 `start_codegraph_auto_sync` 常驻后台
-/// 监听文件修改做增量同步（内容哈希，极快）。会话反复 open 不应该重复 sync，
-/// 避免每次启动都做一遍无意义的检查 I/O。
-///
-/// 同步触发时机：
-/// 1. 首次打开项目文件夹 → GUI 后台全量索引（lib.rs 的 codegraph_index_handle）
-/// 2. 文件修改保存后 → `spawn_auto_sync_watcher` 自动增量同步
-/// 3. 模型主动调用 `codegraph_sync` 工具 → 用户显式请求
-///
-/// Agent 会话启动时只确保索引"已存在"，不主动 sync——避免会话内所有会话都触发 sync。
-fn run_blocking_codegraph_index(root: &std::path::Path) -> Result<(), String> {
-    debug!("run_blocking_codegraph_index: codegraph removed");
-    Ok(())
-}
-
 // =============================================================================
 // Agent 状态定义
 // =============================================================================
@@ -346,7 +329,16 @@ const MAX_TASK_BACKOFF_SECS: u64 = 30;
 /// 当检测到文本循环或 N-gram 异常重复时，首次注入温和提示（MILD/REMIND），
 /// 第二次注入强烈提示（STRONG/REPLAN），超过此限制后终止任务。
 /// cncoder 将 Text Loop 和 N-gram 检测合并为统一的恢复流程。
+/// 空链接刷屏（empty_link）共用此预算；JS 泄漏（js_leak）自 v1.0.384 起使用
+/// 独立预算 [`JS_LEAK_MAX_RECOVERY`]，避免两类互不相关的检测互相耗尽配额误杀任务。
 const TEXT_NGRAM_MAX_RECOVERY: u32 = 2;
+
+/// JS 泄漏/占位符退化的定向恢复最大次数（v1.0.384 起独立计数）
+///
+/// v1.0.384 之前 js_leak 与 ngram/空链接共用 `text_ngram_recovery_count`，
+/// 实测合法 bug 报告被误判 3 次即耗尽共享预算并终止了已基本完成的任务
+/// （session_202609240709345400000）。独立预算后只统计真正的 JS 泄漏恢复。
+const JS_LEAK_MAX_RECOVERY: u32 = 2;
 
 /// 空链接引用刷屏退化阈值（v1.0.130 修复根因）
 ///
@@ -356,14 +348,23 @@ const TEXT_NGRAM_MAX_RECOVERY: u32 = 2;
 /// 正常正文中 `[](` 空链接出现 1~2 次属模型习惯，8 次以上基本可判定为退化。
 const EMPTY_LINK_SPAM_THRESHOLD: usize = 8;
 
-/// JS 内省泄漏/未插值占位符退化阈值（v1.0.136）
+/// JS 内省泄漏强信号阈值（v1.0.136 / v1.0.384）
 ///
-/// 国产模型（mimo 等）在工具返回值拼接、模板插值时，常把未求值的 JS 语义直接
-/// 打在正文里：`undefined`、`NaN`、`[object Object]`，或残留未替换的 `${...}`
-/// 模板占位符。这些内容既不是有效信息也会让下游（Goal Gate）在残缺正文上误判。
-/// 只要最终回复出现 1 处这种独立泄漏（≥阈值）即判定退化，触发定向恢复重新生成。
-/// 正常正文很少会出现独立的 `undefined`/`NaN`/`[object Object]` 或 `${...}`。
-const JS_LEAK_SPAM_THRESHOLD: usize = 1;
+/// 强信号：代码围栏（```）与行内反引号代码段【之外】出现未插值模板占位符
+/// `${...}` 或 `[object Object]`。这类 token 几乎不可能出现在正常分析 prose 中，
+/// 出现 1 处即判定退化，触发定向恢复重新生成。
+const JS_LEAK_STRONG_THRESHOLD: usize = 1;
+
+/// JS 内省泄漏弱信号阈值（v1.0.384 修订，原值 1）
+///
+/// 弱信号：代码外 prose 中独立成词的 `undefined`/`NaN`。v1.0.136 阈值为 1，
+/// 但实测（session_202609240709345400000，2026-09-24）模型输出的**合法 bug
+/// 分析报告**会自然讨论 undefined/NaN，例如「解构 pets 为 undefined 导致游戏
+/// 模块全挂」「amount/exp 直接拼进 SQL，非 number 时 SQL 注入或负数/NaN」，
+/// 阈值 1 导致 3 份正常报告被误判，叠加共享恢复预算后任务被错误终止。
+/// 弱信号需累计 ≥3 处才判退化（模型拼接值泄漏通常成片出现）；零星弱信号由
+/// `strip_js_leak_refs` 在内容落盘前静默剥离，不触发生成/终止。
+const JS_LEAK_WEAK_THRESHOLD: usize = 3;
 
 /// 任务总结输出规范（供空响应续写、最大迭代收尾等强制总结场景复用）
 ///
@@ -2452,8 +2453,17 @@ pub struct AgentLoopState {
     ///
     /// 当检测到模型输出 N-gram 异常重复时，注入 REMIND/REPLAN 两级提示。
     /// 超过 TEXT_NGRAM_MAX_RECOVERY 后终止任务。
+    /// ngram 与空链接刷屏（empty_link）共用此预算。
     #[serde(default)]
     pub text_ngram_recovery_count: u32,
+
+    /// JS 泄漏/占位符退化恢复次数（v1.0.384 起独立计数）
+    ///
+    /// 历史上 js_leak 复用 `text_ngram_recovery_count`，导致两类无关检测共享
+    /// 2 次配额：合法报告被 js_leak 误判 + 一次真实 ngram 恢复即可超限终止任务。
+    /// 现独立计数，上限 `JS_LEAK_MAX_RECOVERY`。
+    #[serde(default)]
+    pub js_leak_recovery_count: u32,
 
     /// R15-F4: 当前 Agent 模式（Build/Plan/Compose/Review/Debug）
     /// 用于在工具执行层强制白名单约束
@@ -2618,6 +2628,7 @@ impl Default for AgentLoopState {
             task_gate_react_count: 0,
             text_loop_recovery_count: 0,
             text_ngram_recovery_count: 0,
+            js_leak_recovery_count: 0,
             agent_mode: AgentMode::Build,
             context_limit_retries: 0,
             current_boundary_turns: 0,
@@ -3277,6 +3288,7 @@ impl AgentLoop {
             task_gate_react_count: 0,
             text_loop_recovery_count: 0,
             text_ngram_recovery_count: 0,
+            js_leak_recovery_count: 0,
             agent_mode: AgentMode::Build,
             context_limit_retries: 0,
             current_boundary_turns: 0,
@@ -3440,6 +3452,7 @@ task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+js_leak_recovery_count: self.state.js_leak_recovery_count,
             agent_mode: self.state.agent_mode,
             context_limit_retries: self.state.context_limit_retries,
             current_boundary_turns: self.state.current_boundary_turns,
@@ -3514,6 +3527,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 task_gate_react_count: saved.task_gate_react_count,
                 text_loop_recovery_count: saved.text_loop_recovery_count,
                 text_ngram_recovery_count: saved.text_ngram_recovery_count,
+                js_leak_recovery_count: saved.js_leak_recovery_count,
                 agent_mode: saved.agent_mode,
                 context_limit_retries: saved.context_limit_retries,
                 current_boundary_turns: saved.current_boundary_turns,
@@ -5014,18 +5028,21 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
         // Bug High 修复：run_single 此前缺失 persistent_memory 注入（run 方法有），
         // 导致批量任务/子代理使用 run_single 时记忆上下文丢失。
-        // 抽取为 inject_persistent_memory_if_set 辅助方法，run 和 run_single 共用。
-        // 顺序与 run 保持一致：先注入 memory system msg，再 push user msg。
-        self.inject_persistent_memory_if_set(&prompt).await;
+        // R-v1.0.384：检索结果折叠进当轮 user 消息（与 run 一致），不再注入 system。
+        let memory_context = self.retrieve_persistent_memory(&prompt).await;
+        let effective_prompt = Self::fold_retrieved_context(
+            &prompt,
+            &memory_context.into_iter().collect::<Vec<_>>(),
+        );
 
         // 将用户消息添加到对话历史
         // 若本轮携带了多模态图片，构造带图片块的 user 消息，否则使用纯文本
         {
             let images = std::mem::take(&mut self.initial_images);
             if images.is_empty() {
-                self.messages.push(ChatMessage::user(&prompt));
+                self.messages.push(ChatMessage::user(&effective_prompt));
             } else {
-                self.messages.push(ChatMessage::user_multimodal(&prompt, images));
+                self.messages.push(ChatMessage::user_multimodal(&effective_prompt, images));
             }
         }
 
@@ -5888,16 +5905,24 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.persistent_memory = Some(store);
     }
 
-    /// 持久记忆自动注入：搜索与用户查询相关的记忆，作为系统上下文 push 到 messages
+    /// 持久记忆自动检索：搜索与用户查询相关的记忆，返回待折叠进当轮 user 消息的文本
     ///
     /// Bug High 修复：此前仅在 `run` 方法中注入，`run_single`（批量任务、子代理使用）
     /// 缺失此逻辑，导致记忆上下文在非交互场景下丢失。抽取为辅助方法保证两条路径一致。
     ///
-    /// 注入顺序：在 user message 之前 push system message，让 LLM 先看到记忆上下文。
-    pub async fn inject_persistent_memory_if_set(&mut self, user_message: &str) {
-        let Some(store) = &self.persistent_memory else {
-            return;
-        };
+    /// R-v1.0.384（缓存修复）：不再作为独立 system 消息 push 到历史中。旧做法有两个
+    /// 致命问题：
+    /// 1. 首轮它位于 user 消息之前，会被 step_build_prompt 的 leading-system drain
+    ///    直接删除（模型根本看不到）；
+    /// 2. 后续轮次它残留在对话历史中部，发送层会把【所有】system 消息提升进各
+    ///    provider 的系统字段——每轮检索结果随用户查询变化且位于 tools/历史之前，
+    ///    逐轮击穿 tools 与历史前缀缓存；Anthropic 路径还会因每个 system 块都带
+    ///    cache_control 而超过 4 断点上限触发 400。
+    ///
+    /// 正确做法：检索内容是"本轮用户输入的附加上下文（RAG）"，折叠进当轮 user
+    /// 消息文本——一旦形成即字节固定，处于可滚动命中的历史缓存区。
+    pub async fn retrieve_persistent_memory(&mut self, user_message: &str) -> Option<String> {
+        let store = self.persistent_memory.as_ref()?;
         // 仅使用读锁，并在同步查询完成后立即释放，避免长时间持有写锁阻塞其他任务
         let memory_context = {
             let guard = store.read().await;
@@ -5906,17 +5931,37 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         match memory_context {
             Ok(memory_context) if !memory_context.is_empty() => {
                 info!(
-                    "持久记忆自动注入: {}",
+                    "持久记忆自动检索: {}",
                     memory_context.lines().next().unwrap_or("")
                 );
-                let memory_msg = ChatMessage::system(&memory_context);
-                self.messages.push(memory_msg);
+                Some(memory_context)
             }
-            Ok(_) => {}
+            Ok(_) => None,
             Err(e) => {
-                tracing::warn!("持久记忆注入失败: {}", e);
+                tracing::warn!("持久记忆检索失败: {}", e);
+                None
             }
         }
+    }
+
+    /// 把检索到的上下文（持久记忆）折叠进当轮用户输入文本。
+    /// 作为 user 消息的前缀块发送，不产生独立 system 消息（见 retrieve_persistent_memory）。
+    fn fold_retrieved_context(user_text: &str, contexts: &[String]) -> String {
+        let blocks: Vec<&String> = contexts.iter().filter(|c| !c.trim().is_empty()).collect();
+        if blocks.is_empty() {
+            return user_text.to_string();
+        }
+        let mut merged = String::new();
+        for (i, c) in blocks.iter().enumerate() {
+            if i > 0 {
+                merged.push_str("\n\n");
+            }
+            merged.push_str(c.trim());
+        }
+        format!(
+            "<retrieved_context>\n{}\n</retrieved_context>\n\n{}",
+            merged, user_text
+        )
     }
 
     /// 获取长期记忆管理器引用
@@ -6051,6 +6096,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// Bug C3 修复：原 `&sig[..77]` 是字节切片，遇到中文/emoji 等多字节字符
     /// 会在字符中间切断导致 panic。改为按 `chars()` 迭代器取前 `max_chars - 3`
     /// 个字符再加 "..." 后缀。
+    ///
+    /// 目前仅单元测试使用（codegraph 移除后生产代码不再调用），故 gated 到
+    /// `cfg(test)`，避免在正常构建中产生 dead_code 警告。
+    #[cfg(test)]
     fn truncate_signature_safe(sig: &str, max_chars: usize) -> String {
         if sig.chars().count() <= max_chars {
             return sig.to_string();
@@ -6073,69 +6122,6 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// - codegraph 未初始化或无数据时静默跳过
     fn generate_and_inject_repo_map(&mut self) {
         debug!("generate_and_inject_repo_map: codegraph removed");
-    }
-
-    /// 从 codegraph 检索与用户查询相关的代码符号（D2: 自动 RAG）
-    ///
-    /// 对标 Cursor 的 codebase indexing 自动检索和 Continue.dev 的 codebase provider。
-    /// 从用户消息中提取搜索关键词（标识符、技术术语），用 codegraph 的 FTS5 全文搜索
-    /// 检索相关符号，返回格式化的符号列表让 LLM 知道项目中有哪些相关代码。
-    ///
-    /// 限制：
-    /// - 最多返回 10 个匹配符号
-    /// - 总大小限制 2KB
-    /// - codegraph 未初始化或无匹配时返回 None
-    fn search_codegraph_for_context(&self, user_message: &str) -> Option<String> {
-        debug!("search_codegraph_for_context: codegraph removed");
-        None
-    }
-
-    /// 从用户消息中提取搜索关键词
-    ///
-    /// 提取策略：
-    /// 1. CamelCase 标识符（如 `parseConfig`、`AgentLoop`）
-    /// 2. snake_case 标识符（如 `parse_config`、`agent_loop`）
-    /// 3. 技术关键词（如 `auth`、`config`、`error`、`test`）
-    /// 4. 过滤常见停用词和过短词
-    fn extract_search_keywords(&self, message: &str) -> Vec<String> {
-        let mut keywords = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-
-        // 停用词和过短词过滤
-        const STOP_WORDS: &[&str] = &[
-            "the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
-            "have", "has", "had", "do", "does", "did", "will", "would", "could",
-            "should", "may", "might", "must", "can", "this", "that", "these",
-            "those", "i", "you", "he", "she", "it", "we", "they", "what", "which",
-            "who", "when", "where", "why", "how", "all", "each", "every", "some",
-            "any", "none", "not", "no", "yes", "and", "or", "but", "if", "then",
-            "else", "of", "in", "on", "at", "to", "for", "with", "by", "from",
-            "about", "into", "through", "during", "before", "after", "above",
-            "below", "up", "down", "out", "off", "over", "under",
-        ];
-
-        for word in message.split(|c: char| !c.is_alphanumeric() && c != '_') {
-            let word = word.trim_matches('_');
-            if word.len() < 3 {
-                continue;
-            }
-
-            let lower = word.to_lowercase();
-            if STOP_WORDS.contains(&lower.as_str()) {
-                continue;
-            }
-
-            // 去重
-            if seen.insert(lower.clone()) {
-                keywords.push(lower);
-            }
-
-            if keywords.len() >= 5 {
-                break;
-            }
-        }
-
-        keywords
     }
 
     /// 设置上下文记忆 Checkpoint 管理器
@@ -7725,6 +7711,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 重置 Text Loop / N-gram 恢复计数器（新对话轮次开始）
         self.state.text_loop_recovery_count = 0;
         self.state.text_ngram_recovery_count = 0;
+        // 重置 JS 泄漏恢复计数器（新对话轮次开始，v1.0.384）
+        self.state.js_leak_recovery_count = 0;
         // v1.0.322：重置上个任务的 todo 清单状态。否则旧任务的 task_step_statuses 会跨
         // 用户轮次残留，导致新任务（未使用 todo_write）仍被注入旧进度提示、Goal Gate 误报
         // 有待完成项。step_build_prompt 会同步清除历史注入的进度消息。
@@ -7789,29 +7777,24 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             );
         }
 
+        // R-v1.0.384（缓存修复）：持久记忆检索结果不再作为独立 system 消息
+        // 注入（首轮会被 leading drain 删除、后续轮次击穿历史前缀缓存），统一折叠进
+        // 当轮 user 消息文本前缀。
+        let memory_context = self.retrieve_persistent_memory(&user_message).await;
+        let retrieved: Vec<String> = memory_context.into_iter().collect();
+        let effective_message = Self::fold_retrieved_context(&expanded_message, &retrieved);
+
         // 将展开后的用户消息添加到对话历史
         // 若本轮携带了多模态图片，构造带图片块的 user 消息，否则使用纯文本
         let user_msg = {
             let images = std::mem::take(&mut self.initial_images);
             if images.is_empty() {
-                ChatMessage::user(expanded_message.clone())
+                ChatMessage::user(effective_message.clone())
             } else {
-                ChatMessage::user_multimodal(&expanded_message, images)
+                ChatMessage::user_multimodal(&effective_message, images)
             }
         };
         let user_content = user_msg.content.as_text();
-
-        // Bug High 修复：抽取 persistent_memory 注入为辅助方法，run 和 run_single 共用
-        self.inject_persistent_memory_if_set(&user_message).await;
-
-        // D2: Codegraph 相关代码自动检索（对标 Cursor 的 codebase indexing 自动 RAG）
-        // 用 FTS5 全文搜索从用户消息中提取关键词，检索相关代码符号和文件
-        // 将检索结果作为系统上下文注入，让 LLM 知道项目中有哪些相关代码
-        if let Some(code_context) = self.search_codegraph_for_context(&user_message) {
-            info!("Codegraph 上下文注入: {}", code_context.lines().next().unwrap_or(""));
-            let code_msg = ChatMessage::system(&code_context);
-            self.messages.push(code_msg);
-        }
 
         self.messages.push(user_msg);
 
@@ -9391,6 +9374,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // ② "NODE_ENV 未设置则默认 development" 导致已打包 exe 误走开发分支；③ 改完源码未重新打包就验证旧产物；
         // ④ 只看构建命令成功、没实际启动产物确认能运行。与打包无关的普通问答（如"你是谁"）不需要这些规则，
         // 每轮无条件注入会白送近 1k 输入 token，故按关键词门控。
+        // R-v1.0.384（缓存修复）：该门控随近 12 条消息内容翻转，属于逐轮变化内容，
+        // 必须放 dynamic_parts（Tier3，重定位到末条 user）；原放 semi_parts（Tier2）
+        // 时，门控一开/一关就会击穿 Tier2、tools、历史三层前缀缓存。
         let packaging_keywords = [
             "electron", "asar", "nsis", "tauri", "electron-builder", "electron-packager",
             "打包", "安装包", "可执行程序", ".exe",
@@ -9409,7 +9395,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             .chain(std::iter::once(current_input.as_str()))
             .any(|t| packaging_keywords.iter().any(|k| t.contains(k)));
         if packaging_relevant {
-            semi_parts.push(
+            dynamic_parts.push(
             "\n\n=== 桌面应用构建·打包·验证规则（当前任务涉及打包）===\n\
              1. 【入口路径以实际布局为准】加载 HTML 前先 list_directory/search_files 确认 index.html 真实位置\n\
                 （可能在 web/、src/、public/ 等子目录），用 `path.join(__dirname, '<相对路径>')` 加载；不硬编码 `app.asar/...`，不假设在项目根。\n\
@@ -9424,7 +9410,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         }
 
         // 移除上一轮注入的系统消息（系统提示词和自主循环提醒），防止重复注入
-        // 仅移除开头和结尾的系统消息，保留对话中间的持久系统消息（如记忆注入、策略提示）
+        // 仅移除开头和结尾的系统消息，保留对话中间的运行时系统消息（如策略提示）；
+        // R-v1.0.384 起持久记忆/代码检索已折叠进 user 消息，不再出现在历史中部。
         // PERF-BUG-002 修复：用 drain 替代 while remove(0)，避免 O(N²) 复杂度
         let leading_sys_count = self
             .messages
@@ -10007,6 +9994,7 @@ task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+js_leak_recovery_count: self.state.js_leak_recovery_count,
                         agent_mode: self.state.agent_mode,
                     context_limit_retries: self.state.context_limit_retries,
                     current_boundary_turns: self.state.current_boundary_turns,
@@ -10273,6 +10261,7 @@ task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+js_leak_recovery_count: self.state.js_leak_recovery_count,
                     agent_mode: self.state.agent_mode,
                     context_limit_retries: self.state.context_limit_retries,
                     current_boundary_turns: self.state.current_boundary_turns,
@@ -10346,6 +10335,7 @@ task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+js_leak_recovery_count: self.state.js_leak_recovery_count,
                 agent_mode: self.state.agent_mode,
                 context_limit_retries: self.state.context_limit_retries,
                 current_boundary_turns: self.state.current_boundary_turns,
@@ -10410,6 +10400,7 @@ task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+js_leak_recovery_count: self.state.js_leak_recovery_count,
                     agent_mode: self.state.agent_mode,
                     context_limit_retries: self.state.context_limit_retries,
                     current_boundary_turns: self.state.current_boundary_turns,
@@ -12336,8 +12327,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
             let is_js_leak = Self::detect_js_leak_spam(&content);
             if is_js_leak {
                 warn!(
-                    "检测到模型输出 JS 泄漏/未插值占位符，注入恢复提示（{} 处）",
-                    JS_LEAK_SPAM_THRESHOLD
+                    "检测到模型输出 JS 泄漏/未插值占位符（强信号≥{} 或弱信号≥{}），注入恢复提示",
+                    JS_LEAK_STRONG_THRESHOLD, JS_LEAK_WEAK_THRESHOLD
                 );
                 let _ = self
                     .event_tx
@@ -13122,20 +13113,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         re4.replace_all(&s, "\n\n").to_string()
     }
 
-    /// 剥离模型退化输出的 JS 内省泄漏与未插值模板占位符（v1.0.136 修复根因）
+    /// 剥离模型退化输出的 JS 内省泄漏与未插值模板占位符（v1.0.136 修复根因，v1.0.384 增强）
     ///
     /// 国产模型（mimo 等）在生成正文时会把 JS 运行时语义直接打出来：`undefined`、
     /// `NaN`、`[object Object]`，或残留未求值的 `${...}` 模板占位符
     /// （如「SSH 执行：undefined」秒变工具输出拼接失败的残留）。这些不是有效信息，
     /// 且会让 Goal Gate 在残缺正文上误判。这里把它们从写入历史/展示的正文中剥离。
     ///
-    /// **代码围栏感知**：只清理代码围栏（``` ``` ```）之外的正文字面量泄漏，围栏内的
-    /// `${...}`/`undefined` 等可能是合法代码片段，保持原样不误伤。只剥离独立成词的
-    /// 泄漏值（词边界），不破坏正常文本里含这些字母的单词（如 `undefined_variable`）。
-    ///
-    /// 围栏检测按 ```` ``` ```` 分隔符切分（奇偶切换里外），而非踩单个反引号——
-    /// 否则围栏内的内联代码（如 `` `${name}` ``、`` `undefined_variable` ``）也会被
-    /// 奇偶翻转误判为围栏外而被剥掉。内联单/双反引号不参与围栏判定。
+    /// **代码感知（v1.0.384）**：同时跳过代码围栏（```）与**行内反引号代码段**。
+    /// v1.0.136 只识别围栏，实测会把合法 bug 报告里的行内代码剥坏，例如
+    /// `` `pets`、`pet_types` 为 `undefined` `` 中的 undefined 被删除，报告正文
+    /// 变成残句。模型还常用反斜杠转义反引号在行内代码中嵌套 JS 模板字符串
+    /// （`` `Sequelize.literal(\`coins + ${amount}\`)` ``），`\`` 不视为代码分隔符。
+    /// 只剥离独立成词的泄漏值（词边界），不破坏正常文本里含这些字母的单词
+    /// （如 `undefined_variable`）。
     fn strip_js_leak_refs(content: &str) -> String {
         // 未求值的模板占位符 `${xxx}`（可能嵌套，保守匹配到第一个 `}`）
         let re_placeholder = regex::Regex::new(r"\$\{[^{}]*\}").unwrap();
@@ -13151,52 +13142,157 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // `[object Object]`（整体匹配）
         let re_obj = regex::Regex::new(r"\[object\s+Object\]").unwrap();
 
-        const FENCE: &str = "```";
-        let parts: Vec<&str> = content.split(FENCE).collect();
-        let mut out = String::with_capacity(content.len());
-        for (i, part) in parts.iter().enumerate() {
-            if i % 2 == 0 {
-                // 围栏外：剥离泄漏
-                let s = re_placeholder.replace_all(part, "").to_string();
-                let s = re_undefined.replace_all(&s, "").to_string();
-                let s = re_nan.replace_all(&s, "").to_string();
-                let s = re_obj.replace_all(&s, "").to_string();
-                out.push_str(&s);
-            } else {
-                // 围栏内：保留原样
-                out.push_str(part);
-            }
-            if i + 1 < parts.len() {
-                out.push_str(FENCE);
-            }
+        // 等长掩码：代码围栏/行内代码段全部变成空格，偏移量与原文一致。
+        // 只在掩码文本上定位泄漏区间，再按区间从【原文】删除，保证代码原样保留。
+        let masked = Self::mask_code_regions(content);
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for m in re_placeholder.find_iter(&masked) {
+            ranges.push((m.start(), m.end()));
         }
+        for m in re_undefined.find_iter(&masked) {
+            ranges.push((m.start(), m.end()));
+        }
+        for m in re_nan.find_iter(&masked) {
+            ranges.push((m.start(), m.end()));
+        }
+        for m in re_obj.find_iter(&masked) {
+            ranges.push((m.start(), m.end()));
+        }
+        if ranges.is_empty() {
+            return content.to_string();
+        }
+        ranges.sort_unstable();
+        let mut out = String::with_capacity(content.len());
+        let mut cursor = 0usize;
+        let mut last_end = 0usize;
+        for (start, end) in ranges {
+            // 合并重叠区间（占位符正则可能与别的匹配相交）
+            if start < last_end {
+                continue;
+            }
+            out.push_str(&content[cursor..start]);
+            cursor = end;
+            last_end = end;
+        }
+        out.push_str(&content[cursor..]);
         out
     }
 
-    /// 检测模型退化的"JS 内省泄漏/未插值占位符"（v1.0.136 修复根因）
+    /// 把代码围栏（```）与行内反引号代码段覆盖为空格，返回与原文**等长**的掩码文本。
     ///
-    /// 国产模型常把 `${...}` 模板占位符或 `undefined`/`NaN`/`[object Object]` 等
-    /// 泄漏值直接写入最终回复正文（如「SSH 执行：undefined」）。统计**代码围栏之外**
-    /// 的这些独立泄漏出现次数，达到 `JS_LEAK_SPAM_THRESHOLD` 判定为退化，触发定向恢复
-    /// 让模型重新生成，而非让残缺内容被当作最终回复展示给用户。围栏内的 `${}`/
-    /// `undefined` 视为合法代码，不参与判定。
+    /// 等长覆盖（而非删除）保证正则匹配出的字节偏移与原文一一对应，调用方可直接
+    /// 用偏移区间回到原文做删除/替换，代码内容原样保留。
+    ///
+    /// 规则：
+    /// - ```` ``` ```` 为围栏分隔符，奇偶切换里外（与历史逻辑一致），围栏内全部掩码；
+    /// - 围栏外，连续反引号（1~2 个）开启行内代码段，遇到**同等或更长**的反引号串
+    ///   闭合（CommonMark 语义）；找不到闭合符则掩码到文末（保守，兼容流截断）；
+    /// - 反斜杠转义的反引号 `\`` 是普通字符，不作为分隔符——模型常用它在行内代码里
+    ///   嵌套 JS 模板字符串（v1.0.384 修复实测误判的关键）。
+    ///
+    /// 仅以 ASCII 空格替换字节（泄漏 token 本身都是 ASCII），多字节 UTF-8 字符在
+    /// 正文区域原样保留，结果始终是合法 UTF-8。
+    fn mask_code_regions(content: &str) -> String {
+        let b = content.as_bytes();
+        let mut out = b.to_vec();
+        let len = b.len();
+        let mut i = 0usize;
+        let mut in_fence = false;
+
+        // 闭合/开启处的 3 连反引号：切换围栏状态并掩码该分隔符本身
+        macro_rules! is_fence {
+            ($pos:expr) => {
+                $pos + 2 < len && b[$pos] == b'`' && b[$pos + 1] == b'`' && b[$pos + 2] == b'`'
+            };
+        }
+
+        while i < len {
+            if is_fence!(i) {
+                let j = (i + 3..len).find(|&k| b[k] != b'`').unwrap_or(len);
+                for slot in &mut out[i..j] {
+                    *slot = b' ';
+                }
+                in_fence = !in_fence;
+                i = j;
+                continue;
+            }
+            if in_fence {
+                out[i] = b' ';
+                i += 1;
+                continue;
+            }
+            if b[i] == b'`' {
+                // 反斜杠转义的反引号：普通字符，不参与配对
+                if i > 0 && b[i - 1] == b'\\' {
+                    i += 1;
+                    continue;
+                }
+                // 开启反引号串（此处长度必为 1~2，>=3 已被围栏分支处理）
+                let run_start = i;
+                let mut j = i;
+                while j < len && b[j] == b'`' {
+                    j += 1;
+                }
+                let run_len = j - i;
+                // 向后寻找闭合串（长度 >= run_len），途中遇围栏则在围栏前截断
+                let mut k = j;
+                let mut close: Option<(usize, usize)> = None;
+                while k < len {
+                    if is_fence!(k) {
+                        break;
+                    }
+                    if b[k] == b'`' && (k == 0 || b[k - 1] != b'\\') {
+                        let mut p = k;
+                        while p < len && b[p] == b'`' {
+                            p += 1;
+                        }
+                        if p - k >= run_len {
+                            close = Some((k, p));
+                            break;
+                        }
+                        k = p;
+                        continue;
+                    }
+                    k += 1;
+                }
+                match close {
+                    Some((_cs, ce)) => {
+                        for slot in &mut out[run_start..ce] {
+                            *slot = b' ';
+                        }
+                        i = ce;
+                    }
+                    None => {
+                        // 无闭合符：把开分隔符到文末全部视为代码（兼容流截断的保守策略）
+                        for slot in &mut out[run_start..len] {
+                            *slot = b' ';
+                        }
+                        i = len;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        // 安全保证：仅用 ASCII 空格替换原字节，输出必然仍是合法 UTF-8
+        String::from_utf8(out).expect("ASCII-space 掩码不破坏 UTF-8 合法性")
+    }
+
+    /// 检测模型退化的"JS 内省泄漏/未插值占位符"（v1.0.136 修复根因，v1.0.384 修订）
+    ///
+    /// 在**代码围栏与行内反引号代码段之外**的正文里统计两类信号：
+    /// - 强信号：未插值占位符 `${...}`（按 `${` 计）、`[object Object]`，达到
+    ///   `JS_LEAK_STRONG_THRESHOLD`（1）即判定；
+    /// - 弱信号：独立成词的 `undefined`/`NaN`，累计达到 `JS_LEAK_WEAK_THRESHOLD`
+    ///   （3）才判定。弱信号阈值放宽是因为合法 bug 分析 prose 会自然提到
+    ///   undefined/NaN，v1.0.384 前阈值 1 曾误杀正常任务（详见阈值常量注释）。
     fn detect_js_leak_spam(content: &str) -> bool {
+        let plain = Self::mask_code_regions(content);
         let re_undefined = regex::Regex::new(r"\bundefined\b").unwrap();
         let re_nan = regex::Regex::new(r"\bNaN\b").unwrap();
-        let mut count = 0usize;
-        // 按 ``` ``` ``` 围栏分隔符切分（奇偶切换里外），内联反引号不参与判定
-        const FENCE: &str = "```";
-        let parts: Vec<&str> = content.split(FENCE).collect();
-        for (i, part) in parts.iter().enumerate() {
-            if i % 2 != 0 {
-                continue; // 围栏内跳过
-            }
-            count += part.matches("${").count();
-            count += re_undefined.find_iter(part).count();
-            count += re_nan.find_iter(part).count();
-            count += part.matches("[object Object]").count();
-        }
-        count >= JS_LEAK_SPAM_THRESHOLD
+        let strong = plain.matches("${").count() + plain.matches("[object Object]").count();
+        let weak = re_undefined.find_iter(&plain).count() + re_nan.find_iter(&plain).count();
+        strong >= JS_LEAK_STRONG_THRESHOLD || weak >= JS_LEAK_WEAK_THRESHOLD
     }
 
     /// 清洗会话历史中所有 assistant 消息正文的空链接伪语法与 U+FFFC（v1.0.130 修复根因）
@@ -13352,19 +13448,37 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
     /// - 超过 TEXT_NGRAM_MAX_RECOVERY（2 次）：返回 false，由调用方终止任务
     ///
     /// 同时复用此方法处理 Text Loop 检测（文本循环的恢复策略与 N-gram 相同）。
-    /// `reason` 为 `"empty_link"` 时注入空链接刷屏的定向恢复提示（v1.0.130）。
+    /// `reason` 为 `"empty_link"` 时注入空链接刷屏的定向恢复提示（v1.0.130）；
+    /// 为 `"js_leak"` 时注入 JS 泄漏定向提示（v1.0.136），且 v1.0.384 起使用
+    /// **独立的** `js_leak_recovery_count` 预算（JS_LEAK_MAX_RECOVERY），不再与
+    /// ngram/空链接共享配额，避免互不相关的检测互相耗尽预算误杀正常任务。
     /// 返回 true 表示已注入提示应继续循环，false 表示恢复次数超限需终止。
     async fn handle_text_ngram_recovery(&mut self, reason: &str) -> CoreResult<bool> {
-        if self.state.text_ngram_recovery_count >= TEXT_NGRAM_MAX_RECOVERY {
+        let is_js_leak = reason == "js_leak";
+        let current = if is_js_leak {
+            self.state.js_leak_recovery_count
+        } else {
+            self.state.text_ngram_recovery_count
+        };
+        let max = if is_js_leak {
+            JS_LEAK_MAX_RECOVERY
+        } else {
+            TEXT_NGRAM_MAX_RECOVERY
+        };
+        if current >= max {
             warn!(
-                "Text N-gram 恢复次数超限（{}/{}），终止任务",
-                self.state.text_ngram_recovery_count, TEXT_NGRAM_MAX_RECOVERY
+                "输出恢复次数超限（reason={}，{}/{}），终止任务",
+                reason, current, max
             );
             return Ok(false);
         }
 
-        self.state.text_ngram_recovery_count += 1;
-        let attempt = self.state.text_ngram_recovery_count;
+        let attempt = current + 1;
+        if is_js_leak {
+            self.state.js_leak_recovery_count = attempt;
+        } else {
+            self.state.text_ngram_recovery_count = attempt;
+        }
 
         let prompt = if reason == "empty_link" {
             // 空链接刷屏退化：定向提示（v1.0.130 修复根因）
@@ -13401,16 +13515,29 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         };
 
         warn!(
-            "注入 Text N-gram 恢复提示（第 {}/{} 次）",
-            attempt, TEXT_NGRAM_MAX_RECOVERY
+            "注入输出恢复提示（reason={}，第 {}/{} 次）",
+            reason, attempt, max
         );
 
-        let _ = self
-            .event_tx
-            .send(AgentStreamEvent::Warning(format!(
+        // v1.0.384：警告文案按 reason 区分。此前 js_leak/空链接恢复也统一显示
+        // 「[Text Loop Recovery] 检测到输出异常重复」，与真实原因不符，误导排查。
+        let warning_text = match reason {
+            "empty_link" => format!(
+                "检测到大量空链接伪语法，注入第 {} 级恢复提示",
+                attempt
+            ),
+            "js_leak" => format!(
+                "检测到模型输出泄漏的 undefined/占位符，注入第 {} 级恢复提示",
+                attempt
+            ),
+            _ => format!(
                 "[Text Loop Recovery] 检测到输出异常重复，注入第 {} 级恢复提示",
                 attempt
-            )))
+            ),
+        };
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::Warning(warning_text))
             .await;
 
         self.messages.push(ChatMessage::user(&prompt));
@@ -14250,14 +14377,28 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 处理被拒绝的工具调用，添加拒绝反馈消息
         for tc in &tool_calls {
             if self.pending_rejected_ids.contains(&tc.id) {
-                let reject_feedback = if self.get_tool_permission_policy(&tc.function.name)
-                    == PermissionPolicy::Deny
-                {
+                let is_policy_deny =
+                    self.get_tool_permission_policy(&tc.function.name) == PermissionPolicy::Deny;
+                let reject_feedback = if is_policy_deny {
                     format!("工具 '{}' 已被权限策略禁止。", tc.function.name)
                 } else {
                     format!("工具 '{}' 的执行被用户拒绝。", tc.function.name)
                 };
-                self.messages.push(ChatMessage::tool_result(&tc.id, &reject_feedback));
+                self.messages
+                    .push(ChatMessage::tool_result(&tc.id, &reject_feedback));
+                // v1.0.384：用户在权限对话框点"拒绝"时，该调用在沙箱 Ask 之前
+                // 已发出 ToolCallStarted（审批期间不发 Finished），此处必须补发，
+                // 否则前端工具卡片永久转圈。策略 Deny 在 step_decide 阶段拦截、
+                // 从未发出 Started，不补发（前端对无匹配 Finished 也安全忽略）。
+                if !is_policy_deny {
+                    self.emit_tool_finished_failed(
+                        &tc.id,
+                        &tc.function.name,
+                        reject_feedback,
+                        true,
+                    )
+                    .await;
+                }
             }
         }
 
@@ -14443,6 +14584,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     let mut layer_scheduled: std::collections::HashMap<String, String> =
                         std::collections::HashMap::new();
                     for tc in &allowed_concurrent {
+                        // v1.0.384：Started 已在本批开头统一发送，以下任何跳过分支都必须
+                        // 配对 ToolCallFinished，否则前端工具卡片永久转圈。
                         let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
                             Ok(v) => v,
                             Err(e) => {
@@ -14463,13 +14606,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                                 e,
                                                 tc.function.name
                                             );
-                                            self.messages.push(ChatMessage::tool_result(
+                                            let parse_err = format!(
+                                                "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
+                                                e
+                                            );
+                                            self.messages
+                                                .push(ChatMessage::tool_result(&tc.id, &parse_err));
+                                            self.emit_tool_finished_failed(
                                                 &tc.id,
-                                                format!(
-                                                    "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
-                                                    e
-                                                ),
-                                            ));
+                                                &tc.function.name,
+                                                parse_err,
+                                                true,
+                                            )
+                                            .await;
                                             continue;
                                         }
                                     }
@@ -14479,13 +14628,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         e,
                                         tc.function.name
                                     );
-                                    self.messages.push(ChatMessage::tool_result(
+                                    let parse_err = format!(
+                                        "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
+                                        e
+                                    );
+                                    self.messages
+                                        .push(ChatMessage::tool_result(&tc.id, &parse_err));
+                                    self.emit_tool_finished_failed(
                                         &tc.id,
-                                        format!(
-                                            "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
-                                            e
-                                        ),
-                                    ));
+                                        &tc.function.name,
+                                        parse_err,
+                                        true,
+                                    )
+                                    .await;
                                     continue;
                                 }
                             }
@@ -14498,12 +14653,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 warn!("{}", reason);
                                 self.messages
                                     .push(ChatMessage::tool_result(&tc.id, &reason));
+                                self.emit_tool_finished_failed(
+                                    &tc.id,
+                                    &tc.function.name,
+                                    reason,
+                                    true,
+                                )
+                                .await;
                             } else if let Err(denial) = self
                                 .check_sandbox_guard(&tc.function.name, &args)
                                 .await
                             {
                                 match denial {
-                                    // 权限不足但可询问 → 汇入审批对话框（拒绝/本次允许/始终允许）
+                                    // 权限不足但可询问 → 汇入审批对话框（拒绝/本次允许/始终允许）。
+                                    // 不发 Finished：等待用户决定；拒绝/全权 drain 兜底补发。
                                     SandboxDenial::Ask(reason) => {
                                         warn!(
                                             "沙箱守卫要求审批工具 '{}': {}",
@@ -14519,7 +14682,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                             tc.function.name, reason
                                         );
                                         self.messages
-                                            .push(ChatMessage::tool_result(&tc.id, reason));
+                                            .push(ChatMessage::tool_result(&tc.id, &reason));
+                                        self.emit_tool_finished_failed(
+                                            &tc.id,
+                                            &tc.function.name,
+                                            reason,
+                                            false,
+                                        )
+                                        .await;
                                     }
                                 }
                             } else {
@@ -14543,6 +14713,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         );
                                         self.messages
                                             .push(ChatMessage::tool_result(&tc.id, &dedup_msg));
+                                        self.emit_tool_finished_ok(&tc.id, &tc.function.name)
+                                            .await;
                                         continue;
                                     }
                                     if let Some(first_id) =
@@ -14560,6 +14732,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         );
                                         self.messages
                                             .push(ChatMessage::tool_result(&tc.id, &dedup_msg));
+                                        self.emit_tool_finished_ok(&tc.id, &tc.function.name)
+                                            .await;
                                         continue;
                                     }
                                     layer_scheduled.insert(dup_key, tc.id.clone());
@@ -14568,10 +14742,18 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             }
                         } else {
                             // PreToolUse hook 拒绝，添加拒绝反馈
+                            let hook_reject = "工具调用被 PreToolUse Hook 拒绝".to_string();
                             self.messages.push(ChatMessage::tool_result(
                                 &tc.id,
-                                "工具调用被 PreToolUse Hook 拒绝",
+                                &hook_reject,
                             ));
+                            self.emit_tool_finished_failed(
+                                &tc.id,
+                                &tc.function.name,
+                                hook_reject,
+                                true,
+                            )
+                            .await;
                         }
                     }
 
@@ -14945,13 +15127,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                         e,
                                         tc.function.name
                                     );
-                                    self.messages.push(ChatMessage::tool_result(
+                                    let parse_err = format!(
+                                        "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
+                                        e
+                                    );
+                                    self.messages
+                                        .push(ChatMessage::tool_result(&call_id, &parse_err));
+                                    // v1.0.384：参数解析失败也要配对 Finished，否则前端卡片永久转圈
+                                    self.emit_tool_finished_failed(
                                         &call_id,
-                                        format!(
-                                            "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
-                                            e
-                                        ),
-                                    ));
+                                        &tool_name,
+                                        parse_err,
+                                        true,
+                                    )
+                                    .await;
                                     continue;
                                 }
                             }
@@ -14961,13 +15150,20 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                                 e,
                                 tc.function.name
                             );
-                            self.messages.push(ChatMessage::tool_result(
+                            let parse_err = format!(
+                                "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
+                                e
+                            );
+                            self.messages
+                                .push(ChatMessage::tool_result(&call_id, &parse_err));
+                            // v1.0.384：参数解析失败也要配对 Finished，否则前端卡片永久转圈
+                            self.emit_tool_finished_failed(
                                 &call_id,
-                                format!(
-                                    "工具参数 JSON 解析失败且无法修复: {}。请检查参数格式后重新调用。",
-                                    e
-                                ),
-                            ));
+                                &tool_name,
+                                parse_err,
+                                true,
+                            )
+                            .await;
                             continue;
                         }
                     }
@@ -14975,10 +15171,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
 
                 // PreToolUse hook 检查
                 if !self.check_pre_tool_use(&tool_name, &args).await {
-                    self.messages.push(ChatMessage::tool_result(
+                    let hook_reject = "工具调用被 PreToolUse Hook 拒绝".to_string();
+                    self.messages
+                        .push(ChatMessage::tool_result(&call_id, &hook_reject));
+                    // v1.0.384：Hook 拒绝也要配对 Finished（可恢复：模型可换方法）
+                    self.emit_tool_finished_failed(
                         &call_id,
-                        "工具调用被 PreToolUse Hook 拒绝",
-                    ));
+                        &tool_name,
+                        hook_reject,
+                        true,
+                    )
+                    .await;
                     continue;
                 }
 
@@ -14989,6 +15192,14 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         &call_id,
                         &reason,
                     ));
+                    // v1.0.384：配置保护拦截也要配对 Finished（可恢复：模型可换目标文件）
+                    self.emit_tool_finished_failed(
+                        &call_id,
+                        &tool_name,
+                        reason.clone(),
+                        true,
+                    )
+                    .await;
                     continue;
                 }
 
@@ -14997,7 +15208,9 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 // 统一执行危险命令检测、路径越界检测、审批流程、审计日志
                 if let Err(denial) = self.check_sandbox_guard(&tool_name, &args).await {
                     match denial {
-                        // 权限不足但可询问 → 汇入审批对话框（拒绝/本次允许/始终允许）
+                        // 权限不足但可询问 → 汇入审批对话框（拒绝/本次允许/始终允许）。
+                        // 此处不发 Finished：审批通过后工具会重新执行并由执行路径发
+                        // Finished；用户拒绝或全权模式的兜底 drain 负责补发失败事件。
                         SandboxDenial::Ask(reason) => {
                             warn!("沙箱守卫要求审批工具 '{}': {}", tool_name, reason);
                             self.pending_permission_denied.push(((*tc).clone(), reason));
@@ -15005,7 +15218,15 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                         // 硬性拒绝（危险命令/路径越界等）→ 直接反馈，绝不弹窗
                         SandboxDenial::Hard(reason) => {
                             warn!("沙箱守卫拒绝工具 '{}': {}", tool_name, reason);
-                            self.messages.push(ChatMessage::tool_result(&call_id, reason));
+                            self.messages.push(ChatMessage::tool_result(&call_id, &reason));
+                            // v1.0.384：硬拒绝必须配对 Finished（致命错误保留红色警示）
+                            self.emit_tool_finished_failed(
+                                &call_id,
+                                &tool_name,
+                                reason,
+                                false,
+                            )
+                            .await;
                         }
                     }
                     continue;
@@ -15061,6 +15282,8 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                             tool_name, prev_id
                         );
                         self.messages.push(ChatMessage::tool_result(&call_id, &dedup_msg));
+                        // v1.0.384：去重跳过也要配对 Finished，避免卡片永久转圈
+                        self.emit_tool_finished_ok(&call_id, &tool_name).await;
                         continue;
                     }
                 }
@@ -15512,8 +15735,10 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                 == "full";
             if is_full_permission_mode {
                 // 全权模式：将权限拒绝工具的错误信息作为普通 tool_result 反馈给模型，
-                // 不弹出权限对话框
-                for (tc, reason) in self.pending_permission_denied.drain(..) {
+                // 不弹出权限对话框。先 drain 收集（避免可变借用与事件发送冲突）。
+                let drained_denied: Vec<(ToolCall, String)> =
+                    self.pending_permission_denied.drain(..).collect();
+                for (tc, reason) in drained_denied {
                     tracing::warn!(
                         "全权模式跳过权限对话框: tool={}, reason={}",
                         tc.function.name, reason
@@ -15524,8 +15749,17 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
                     );
                     self.messages.push(ChatMessage::tool_result(
                         &tc.id,
-                        error_feedback,
+                        &error_feedback,
                     ));
+                    // v1.0.384：沙箱 Ask 在执行前未发 Finished（等待用户决定），
+                    // 全权模式直接终结该调用，必须补发，否则卡片永久转圈。
+                    self.emit_tool_finished_failed(
+                        &tc.id,
+                        &tc.function.name,
+                        error_feedback,
+                        true,
+                    )
+                    .await;
                 }
                 self.pending_rejected_ids.clear();
                 self.handle_event(AgentEvent::ToolExecutionComplete).await?;
@@ -16097,16 +16331,19 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         // 6. 错误恢复历史（对标 MiMo-Code 的 §8 Errors section）
         let total_retries = self.state.task_retry_count
             + self.state.text_ngram_recovery_count
+            + self.state.js_leak_recovery_count
             + self.state.goal_gate_react_count
             + self.state.task_gate_react_count;
         if total_retries > 0 {
             summary.push_str("## 错误恢复历史\n");
             summary.push_str(&format!(
                 "- 任务级重试: {} 次\n- Text Loop/N-gram 恢复: {} 次\n\
+                 - JS 泄漏恢复: {} 次\n\
                  - Goal Gate 反应: {} 次\n- Task Gate 反应: {} 次\n\
                  - 连续超时: {} 次\n- 断路器状态: {:?}\n\n",
                 self.state.task_retry_count,
                 self.state.text_ngram_recovery_count,
+                self.state.js_leak_recovery_count,
                 self.state.goal_gate_react_count,
                 self.state.task_gate_react_count,
                 self.state.consecutive_timeouts,
@@ -16226,6 +16463,7 @@ text_ngram_recovery_count: self.state.text_ngram_recovery_count,
         self.state.task_gate_react_count = 0;
         self.state.text_loop_recovery_count = 0;
         self.state.text_ngram_recovery_count = 0;
+        self.state.js_leak_recovery_count = 0;
 
         // 重置连续超时计数器
         self.state.consecutive_timeouts = 0;
@@ -17989,6 +18227,11 @@ let compacted_summary_text = match self
         // ---- Phase 1：逐项守卫检查（保持原串行语义），收集待输出项与执行批 ----
         let mut pending: Vec<Pending> = Vec::with_capacity(tool_calls.len());
         let mut exec_batch: Vec<(usize, String, serde_json::Value)> = Vec::new();
+        // v1.0.384：记录已发出 ToolCallStarted 的调用索引。守卫检查全部在 Started
+        // 之前（Skip 项无 Started），因此 Phase 3 只需为这些索引配对 Finished；
+        // 连续失败 break 时也要为已 Started 但未输出的剩余调用补发。
+        let mut started_indices: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
 
         for (idx, tc) in tool_calls.iter().enumerate() {
             let tool_name = &tc.function.name;
@@ -18109,6 +18352,7 @@ let compacted_summary_text = match self
                     arguments: tc.function.arguments.clone(),
                 })
                 .await;
+            started_indices.insert(idx);
 
             pending.push(Pending::Exec {
                 tool_name: tool_name.clone(),
@@ -18321,6 +18565,29 @@ let compacted_summary_text = match self
                                 })
                                 .await;
 
+                            // v1.0.384：配对 ToolCallStarted 的完成事件（此前 run_single
+                            // 路径只发 ToolExecuted，前端工具卡片会永久转圈）。
+                            let finished_error = if exec_result.success {
+                                None
+                            } else {
+                                exec_result.error.clone().or_else(|| Some("未知错误".to_string()))
+                            };
+                            let finished_recoverable = finished_error
+                                .as_deref()
+                                .map(|m| ToolErrorClass::from_error_message(m).is_recoverable())
+                                .unwrap_or(false);
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::ToolCallFinished {
+                                    call_id: tc.id.clone(),
+                                    tool_name: tc.function.name.clone(),
+                                    success: exec_result.success,
+                                    duration_ms: tool_elapsed_ms,
+                                    error_message: finished_error,
+                                    recoverable: finished_recoverable,
+                                })
+                                .await;
+
                             self.log_entry(LogEntry::ToolResult {
                                 tool_call_id: tc.id.clone(),
                                 tool_name: tc.function.name.clone(),
@@ -18335,11 +18602,27 @@ let compacted_summary_text = match self
                                     "连续工具失败达到上限 {}，终止推理循环",
                                     MAX_CONSECUTIVE_TOOL_FAILURES
                                 );
-                                for remaining in &tool_calls[idx + 1..] {
-                                    self.messages.push(ChatMessage::tool_result(
-                                        &remaining.id,
-                                        "[工具调用未执行：因前序工具连续失败，推理循环已终止]",
-                                    ));
+                                let abort_msg =
+                                    "[工具调用未执行：因前序工具连续失败，推理循环已终止]";
+                                for (remaining_idx, remaining) in
+                                    tool_calls.iter().enumerate().skip(idx + 1)
+                                {
+                                    self.messages
+                                        .push(ChatMessage::tool_result(&remaining.id, abort_msg));
+                                    // 已发 Started 的剩余调用必须配对 Finished
+                                    if started_indices.contains(&remaining_idx) {
+                                        let _ = self
+                                            .event_tx
+                                            .send(AgentStreamEvent::ToolCallFinished {
+                                                call_id: remaining.id.clone(),
+                                                tool_name: remaining.function.name.clone(),
+                                                success: false,
+                                                duration_ms: 0,
+                                                error_message: Some(abort_msg.to_string()),
+                                                recoverable: true,
+                                            })
+                                            .await;
+                                    }
                                 }
                                 self.messages.push(ChatMessage::system(format!(
                                     "⚠️ 连续 {} 次工具调用失败，已自动停止。\
@@ -18350,6 +18633,7 @@ let compacted_summary_text = match self
                             }
                         }
                         Err(e) => {
+                            let err_reason = format!("{}", e);
                             let err_content = format!("工具执行错误: {}", e);
                             self.messages
                                 .push(ChatMessage::tool_result(&tc.id, err_content.clone()));
@@ -18360,6 +18644,20 @@ let compacted_summary_text = match self
                                     tool_name: tool_name.clone(),
                                     result: err_content.clone(),
                                     is_error: true,
+                                })
+                                .await;
+
+                            // v1.0.384：配对 ToolCallStarted 的完成事件
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::ToolCallFinished {
+                                    call_id: tc.id.clone(),
+                                    tool_name: tc.function.name.clone(),
+                                    success: false,
+                                    duration_ms: tool_elapsed_ms,
+                                    error_message: Some(err_reason.chars().take(200).collect()),
+                                    recoverable: ToolErrorClass::from_error_message(&err_reason)
+                                        .is_recoverable(),
                                 })
                                 .await;
 
@@ -18400,11 +18698,27 @@ let compacted_summary_text = match self
                                     "连续工具失败达到上限 {}，终止推理循环",
                                     MAX_CONSECUTIVE_TOOL_FAILURES
                                 );
-                                for remaining in &tool_calls[idx + 1..] {
-                                    self.messages.push(ChatMessage::tool_result(
-                                        &remaining.id,
-                                        "[工具调用未执行：因前序工具连续失败，推理循环已终止]",
-                                    ));
+                                let abort_msg =
+                                    "[工具调用未执行：因前序工具连续失败，推理循环已终止]";
+                                for (remaining_idx, remaining) in
+                                    tool_calls.iter().enumerate().skip(idx + 1)
+                                {
+                                    self.messages
+                                        .push(ChatMessage::tool_result(&remaining.id, abort_msg));
+                                    // 已发 Started 的剩余调用必须配对 Finished
+                                    if started_indices.contains(&remaining_idx) {
+                                        let _ = self
+                                            .event_tx
+                                            .send(AgentStreamEvent::ToolCallFinished {
+                                                call_id: remaining.id.clone(),
+                                                tool_name: remaining.function.name.clone(),
+                                                success: false,
+                                                duration_ms: 0,
+                                                error_message: Some(abort_msg.to_string()),
+                                                recoverable: true,
+                                            })
+                                            .await;
+                                    }
                                 }
                                 self.messages.push(ChatMessage::system(format!(
                                     "⚠️ 连续 {} 次工具调用失败，已自动停止。\
@@ -19911,6 +20225,49 @@ let compacted_summary_text = match self
         }
     }
 
+    /// 发送工具调用失败完成事件（v1.0.384：补齐所有"发了 Started 却跳过执行"
+    /// 分支的配对事件，避免前端工具卡片永久转圈）。
+    ///
+    /// 前端对无对应 Started 的 Finished 做安全忽略（按 call_id 查不到卡片即跳过，
+    /// pendingToolCalls 计数也有 Math::max(0, n-1) 钳制），因此预检查阶段（尚未
+    /// 发送 Started）的拒绝调用此方法也无副作用。
+    async fn emit_tool_finished_failed(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        error_message: impl Into<String>,
+        recoverable: bool,
+    ) {
+        let msg = error_message.into();
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::ToolCallFinished {
+                call_id: call_id.to_string(),
+                tool_name: tool_name.to_string(),
+                success: false,
+                duration_ms: 0,
+                error_message: Some(msg.chars().take(200).collect::<String>()),
+                recoverable,
+            })
+            .await;
+    }
+
+    /// 发送工具调用成功完成事件（用于同轮只读去重等"未实际执行但已有等价结果"
+    /// 的跳过分支；工具未失败，前端以中性/成功态停止转圈，不显示红色错误）。
+    async fn emit_tool_finished_ok(&self, call_id: &str, tool_name: &str) {
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::ToolCallFinished {
+                call_id: call_id.to_string(),
+                tool_name: tool_name.to_string(),
+                success: true,
+                duration_ms: 0,
+                error_message: None,
+                recoverable: false,
+            })
+            .await;
+    }
+
     /// 当断路器处于 Open 状态时，拒绝单个工具调用并记录失败反馈
     async fn reject_tool_call_circuit_open(&mut self, tc: &ToolCall) {
         warn!("断路器处于 Open 状态，拒绝执行工具: {}", tc.function.name);
@@ -19984,6 +20341,7 @@ task_retry_count: self.state.task_retry_count,
 task_gate_react_count: self.state.task_gate_react_count,
 text_loop_recovery_count: self.state.text_loop_recovery_count,
 text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+js_leak_recovery_count: self.state.js_leak_recovery_count,
             agent_mode: self.state.agent_mode,
             context_limit_retries: self.state.context_limit_retries,
             current_boundary_turns: self.state.current_boundary_turns,
@@ -22841,6 +23199,7 @@ mod tests {
     fn test_agent_loop_state_text_ngram_recovery_count_serialization() {
         let state = AgentLoopState {
             text_ngram_recovery_count: 2,
+            js_leak_recovery_count: 1,
             text_loop_recovery_count: 1,
             iteration: 3,
             ..Default::default()
@@ -22850,8 +23209,16 @@ mod tests {
         let restored: AgentLoopState = serde_json::from_str(&json).unwrap();
 
         assert_eq!(restored.text_ngram_recovery_count, 2);
+        assert_eq!(restored.js_leak_recovery_count, 1);
         assert_eq!(restored.text_loop_recovery_count, 1);
         assert_eq!(restored.iteration, 3);
+
+        // v1.0.384：旧版本状态快照没有 js_leak_recovery_count 字段，
+        // #[serde(default)] 必须保证反序列化兼容（默认 0）
+        let legacy_json = json.replace(",\"js_leak_recovery_count\":1", "");
+        let legacy: AgentLoopState = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(legacy.js_leak_recovery_count, 0);
+        assert_eq!(legacy.text_ngram_recovery_count, 2);
     }
 
     /// 测试 detect_ngram_repetition 检测异常重复
@@ -23169,26 +23536,121 @@ mod tests {
         assert!(cleaned.contains("const bar = `${name}`;"), "代码围栏内的占位符应保留");
     }
 
-    /// 测试 JS 泄漏退化检测（v1.0.136 修复根因）
+    /// v1.0.384：行内反引号代码段（含 `\`` 转义嵌套模板字符串）中的内容必须原样
+    /// 保留，只有正文裸泄漏才剥离。对实测误杀会话报告的精确回归。
+    #[test]
+    fn test_strip_js_leak_refs_preserves_inline_code() {
+        let input = concat!(
+            "根因：SQL 拼接 `Sequelize.literal(\\`coins + ${amount}\\`)` 未参数化；\n",
+            "解构 `pets`、`pet_types` 为 undefined 时模块全挂；导出文件名模板\n",
+            "`filename = 题库导出_${subject || '全部'}_${grade || '全部'}.xlsx` 也一样。\n",
+            "正文中的裸占位符 ${raw_token} 应被剥离，JWT_SECRET 缺失时为 undefined 的描述保留文字。",
+        );
+        let cleaned = AgentLoop::strip_js_leak_refs(input);
+
+        // 行内代码（含 \` 转义嵌套）中的占位符原样保留
+        assert!(
+            cleaned.contains("Sequelize.literal(\\`coins + ${amount}\\`)"),
+            "行内代码中的 ${{amount}} 不应被剥离，实际: {cleaned}"
+        );
+        assert!(
+            cleaned.contains("filename = 题库导出_${subject || '全部'}_${grade || '全部'}.xlsx"),
+            "行内代码中的多个占位符不应被剥离，实际: {cleaned}"
+        );
+        assert!(cleaned.contains("`pets`"), "普通行内代码应保留");
+        // 正文裸占位符被剥离
+        assert!(
+            !cleaned.contains("${raw_token}"),
+            "正文裸占位符应被剥离，实际: {cleaned}"
+        );
+        // 正文 prose 中独立 undefined 仍被剥离（清洗不设弱信号阈值，阈值只用于恢复判定）
+        assert!(
+            !cleaned.contains("为 undefined 时"),
+            "正文独立 undefined 应被剥离，实际: {cleaned}"
+        );
+        // 正常文字保留
+        assert!(cleaned.contains("未参数化"), "正文应保留");
+        assert!(cleaned.contains("JWT_SECRET 缺失时为 的描述保留文字。") || cleaned.contains("JWT_SECRET"),
+            "剥离 undefined 后其余正文应保留，实际: {cleaned}");
+    }
+
+    /// 测试 JS 泄漏退化检测（v1.0.384 修订：代码感知 + 强弱信号分级）
     ///
-    /// 正文（围栏外）出现 `undefined`/`NaN`/`${...}` 即判定退化，触发定向恢复；
-    /// 但代码围栏内的同形内容视为合法代码，不参与判定。
+    /// - 强信号（正文裸 `${...}`、`[object Object]`）：1 个即判定；
+    /// - 弱信号（正文独立成词 undefined/NaN）：需累计 ≥3 个才判定，
+    ///   合法 bug 分析 prose 里出现 1~2 次属于正常描述；
+    /// - 代码围栏、行内反引号段（含 `\`` 转义嵌套）中的同形内容一律不计数。
     #[test]
     fn test_detect_js_leak_spam() {
+        // 围栏内合法代码不判定
         let clean = concat!(
             "已完成伪静态配置排查。\n",
-            "```js\nconst x = undefined;\n```\n",
+            "```js\nconst x = undefined; const y = NaN; const z = `${a}`;\n```\n",
         );
         assert!(!AgentLoop::detect_js_leak_spam(clean), "围栏内泄漏不应判定");
 
-        let leaked = "mod_rewrite 模块：SSH 执行：undefined。\n请检查其余配置。";
-        assert!(AgentLoop::detect_js_leak_spam(leaked), "正文独立 undefined 应判定");
+        // 行内反引号代码（含反斜杠转义反引号嵌套模板字符串）不判定。
+        // 这是 v1.0.384 实测误杀会话的精确形态。
+        let inline_code = concat!(
+            "根因是 SQL 拼接写法 `Sequelize.literal(\\`coins + ${amount}\\`)` 未参数化，\
+             建议改为占位符；另外解构 `pets`、`pet_types` 为 undefined 时游戏模块全挂，\
+             还要防负数/NaN 入账。"
+        );
+        assert!(
+            !AgentLoop::detect_js_leak_spam(inline_code),
+            "行内代码（含 \\` 转义嵌套）中的 ${{}}/undefined/NaN 不应判定"
+        );
+        assert!(
+            inline_code.contains("${amount}"),
+            "用例本身必须包含占位符形态"
+        );
 
+        // prose 中 1~2 个弱信号：正常技术描述，不判定
+        let prose_one = "mod_rewrite 模块：SSH 执行返回 undefined，请检查其余配置。";
+        assert!(
+            !AgentLoop::detect_js_leak_spam(prose_one),
+            "正文单个 undefined 属正常描述，不应判定"
+        );
+        let prose_two = "解构为 undefined 会导致 NaN 计算，需要加默认值。";
+        assert!(
+            !AgentLoop::detect_js_leak_spam(prose_two),
+            "正文 2 个弱信号不应判定"
+        );
+
+        // prose 中 ≥3 个弱信号：判定退化
+        let prose_three = "值是 undefined，计数变 NaN，结果还是 undefined，全部异常。";
+        assert!(
+            AgentLoop::detect_js_leak_spam(prose_three),
+            "正文累计 3 个弱信号应判定"
+        );
+
+        // 强信号：正文裸占位符 1 个即判定
         let occupied = "参数=${flag}未插值";
         assert!(AgentLoop::detect_js_leak_spam(occupied), "正文占位符应判定");
+        assert!(
+            AgentLoop::detect_js_leak_spam("调试输出 [object Object] 说明序列化失败"),
+            "正文 [object Object] 应判定"
+        );
 
-        let mixed = concat!("排查失败，返回 NaN。\n", "```js\nconst m = NaN;\n```\n");
-        assert!(AgentLoop::detect_js_leak_spam(mixed), "围栏外 NaN 应判定");
+        // 围栏外 1 个 NaN + 围栏内多个 NaN：只计 1 个弱信号，不判定
+        let mixed = concat!("排查失败，返回 NaN。\n", "```js\nconst a=NaN;const b=NaN;\n```\n");
+        assert!(
+            !AgentLoop::detect_js_leak_spam(mixed),
+            "围栏外仅 1 个弱信号、围栏内不计，不应判定"
+        );
+
+        // 不含这些 token 的正常报告
+        assert!(
+            !AgentLoop::detect_js_leak_spam("已完成全部修复并运行测试通过，请查收。"),
+            "正常文本不应判定"
+        );
+        // undefined_variable 这类单词不算独立成词
+        assert!(
+            !AgentLoop::detect_js_leak_spam(
+                "undefined_variable 和 undefined_var2 以及 undefined_var3 都只是命名"
+            ),
+            "词边界内的 undefined 不应计为弱信号"
+        );
     }
 
     /// 测试流中断标记纳入截断判断（v1.0.129 修复根因）
@@ -24473,6 +24935,122 @@ mod tests {
         assert!(saw_done, "Headless 模式应直接完成，不暂停等待用户输入");
         let run_result = handle.await.unwrap();
         assert!(run_result.is_ok(), "run 应成功: {:?}", run_result.err());
+    }
+
+    /// v1.0.384：GUI 路径（agent.run 状态机）中工具调用失败时，
+    /// ToolCallStarted 之后必须配对 ToolCallFinished(success=false, recoverable=true)。
+    /// 此前若 step_execute 在 Started 之后的任一守卫/失败分支只 push tool_result
+    /// 而不发 Finished，前端工具卡片会永久转圈。
+    #[tokio::test]
+    async fn test_run_tool_call_invalid_json_pairs_finished() {
+        // read_file 是已注册工具（能通过 step_decide 的工具名校验），但参数非法。
+        // 实际管线行为：推理后 repair_json_arguments 无法修复非 JSON 串时会按设计
+        // 回退为 `{}`（cncoder_models::types::repair_json_arguments），工具随后以空参
+        // 执行并由执行器返回 InvalidArguments「缺少必需的路径参数」——
+        // 无论最终失败文案是什么，事件配对都必须成立。
+        let provider = MockQueueProvider::new(vec![
+            MockQueueProvider::tool_call_response("read_file", "not a json value"),
+            MockQueueProvider::text_response(
+                "完成\n<summary-start>\n## 任务完成\n**完成的功能**：参数错误恢复\n\
+                 **结论**：已完成\n</summary-end>",
+            ),
+        ]);
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        let handle =
+            tokio::spawn(async move { agent.run("读取一个文件".to_string()).await });
+
+        let mut started = false;
+        let mut finished: Option<(bool, bool, Option<String>)> = None;
+        let drain = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(event) = event_rx.recv().await {
+                match event {
+                    AgentStreamEvent::ToolCallStarted { call_id, .. }
+                        if call_id == "call_tool_1" =>
+                    {
+                        started = true;
+                    }
+                    AgentStreamEvent::ToolCallFinished {
+                        call_id,
+                        success,
+                        error_message,
+                        recoverable,
+                        ..
+                    } if call_id == "call_tool_1" => {
+                        finished = Some((success, recoverable, error_message));
+                    }
+                    AgentStreamEvent::Done { .. } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+
+        assert!(drain.is_ok(), "事件循环应正常结束（未超时）");
+        assert!(started, "应先收到 ToolCallStarted");
+        let (success, recoverable, error_message) =
+            finished.expect("工具执行失败后必须收到配对的 ToolCallFinished");
+        assert!(!success, "执行失败应为 success=false");
+        assert!(recoverable, "参数类失败应标记为可恢复错误");
+        assert!(
+            !error_message.unwrap_or_default().trim().is_empty(),
+            "Finished 必须携带非空失败原因（只展示一次）"
+        );
+
+        let run_result = handle.await.unwrap();
+        assert!(run_result.is_ok(), "run 应成功: {:?}", run_result.err());
+    }
+
+    /// v1.0.384：run_single 管线的 process_tool_calls 此前只发 ToolExecuted、
+    /// 不发 ToolCallFinished。验证实际执行（Exec 分支）的调用一定收到配对完成事件。
+    #[tokio::test]
+    async fn test_process_tool_calls_pairs_finished_for_exec() {
+        let mut agent = create_test_agent(MockQueueProvider::new(vec![]));
+        let mut event_rx = agent.subscribe().unwrap();
+
+        // read_file 读取必然不存在的路径：通过全部前置守卫进入 Exec，执行返回失败
+        let tc = ToolCall {
+            id: "call_pair_1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "read_file".to_string(),
+                arguments: serde_json::json!({
+                    "file_path": "__cncoder_nonexistent_pair_test_384__.txt"
+                })
+                .to_string(),
+            },
+        };
+        agent.process_tool_calls(&[tc]).await.unwrap();
+
+        // process_tool_calls 已返回，事件均已入队，收到配对 Finished 即停止
+        let mut started = false;
+        let mut finished: Option<bool> = None;
+        let drain = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = event_rx.recv().await {
+                match event {
+                    AgentStreamEvent::ToolCallStarted { call_id, .. } if call_id == "call_pair_1" => {
+                        started = true;
+                    }
+                    AgentStreamEvent::ToolCallFinished { call_id, success, .. }
+                        if call_id == "call_pair_1" =>
+                    {
+                        finished = Some(success);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(drain.is_ok(), "应在超时前收到配对事件");
+
+        assert!(started, "应收到 ToolCallStarted");
+        assert_eq!(
+            finished,
+            Some(false),
+            "读取不存在文件应收到配对的 ToolCallFinished(success=false)"
+        );
     }
 
     /// v1.0.336：真·双份总结（lead 和 body 有 ≥2 个总结性分区标题重叠 + lead 足够长）

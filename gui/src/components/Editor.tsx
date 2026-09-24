@@ -18,12 +18,14 @@ import ReferencesWidget, { type ReferenceItem } from "./ReferencesWidget";
 import type { DiagnosticItem } from "./ProblemsPanel";
 import { sortTabsForDisplay } from "../utils/editorTabs";
 
-// 懒加载工具面板组件（只有打开工具 Tab 时才加载，避免 Editor 首屏加载所有面板）
-const PluginManager = lazy(() => import("./PluginManager"));
-const MemoryPanel = lazy(() => import("./MemoryPanel"));
-const TaskTreeView = lazy(() => import("./TaskTreeView"));
-const GitPanel = lazy(() => import("./GitPanel"));
-const AgentViewPanel = lazy(() => import("./AgentViewPanel"));
+// R-v1.0.384：PluginManager/MemoryPanel/TaskTreeView/GitPanel/AgentViewPanel
+// 已被 Layout.tsx 静态导入，这里再 lazy() 不会产生独立 chunk（vite 构建告警），
+// 改为直接静态导入；仅保留真正可延迟的面板为懒加载。
+import PluginManager from "./PluginManager";
+import MemoryPanel from "./MemoryPanel";
+import TaskTreeView from "./TaskTreeView";
+import GitPanel from "./GitPanel";
+import AgentViewPanel from "./AgentViewPanel";
 const ToolBrowser = lazy(() => import("./ToolBrowser"));
 const Settings = lazy(() => import("./Settings"));
 const SessionHistory = lazy(() => import("./SessionHistory"));

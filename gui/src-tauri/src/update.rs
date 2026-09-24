@@ -525,6 +525,7 @@ pub fn generate_install_script(
 ///   1) **NSIS 的 /D 规则：必须是最后一个参数、绝不能带引号**（/D 取命令行末尾原文，
 ///      连空格也合法）。带引号时 NSIS 解析出非法 INSTDIR，静默安装直接 exit 1。
 ///   2) `start` 命令自己也有 `/D` 开关（指定启动目录），会吞掉本应传给 NSIS 的参数。
+///
 ///   实测：`/S /D="path"` → exit 1 什么都不装；`/S /D=path`（含空格也可）→ exit 0 成功。
 ///
 /// 新流程：
@@ -779,7 +780,6 @@ exit 0
 ///   加 debug 日志：每次调用前后写 cncoder_install_debug.log，再失败看日志就知道卡在哪。
 #[cfg(windows)]
 fn spawn_install_script(script_path: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -814,7 +814,7 @@ fn spawn_install_script(script_path: &Path) -> Result<(), String> {
     let script_dir_w = script_path
         .parent()
         .and_then(|p| p.to_str())
-        .map(|s| to_wide(s))
+        .map(to_wide)
         .unwrap_or_else(|| to_wide("."));
     let open_w = to_wide("open");
 

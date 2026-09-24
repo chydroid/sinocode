@@ -1951,7 +1951,11 @@ const MessageItem = memo(
     prevProps.isExpanded === nextProps.isExpanded &&
     prevProps.isRunning === nextProps.isRunning &&
     prevProps.acceptRejectState === nextProps.acceptRejectState &&
-    prevProps.askUserAnswered === nextProps.askUserAnswered
+    prevProps.askUserAnswered === nextProps.askUserAnswered &&
+    // R-v1.0.384：必须比较 reasoningPreviewLen，否则用户修改「思考折叠预览
+    // 字符数」后，已渲染消息项被 memo 拦截跳过重渲染，新值传不到 ReasoningBlocks，
+    // 表现为"设置了没有效果"。
+    prevProps.reasoningPreviewLen === nextProps.reasoningPreviewLen
 );
 
 /// 轻量级行内 Markdown 渲染：处理 **加粗**、*斜体*、`代码`，用于任务进度条步骤标签

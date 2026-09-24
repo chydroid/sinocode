@@ -1,3 +1,15 @@
+## [CLI/GUI 1.0.384] - 2026-09-25
+
+### Summary of changes
+
+- **修复任务完成通知弹出前闪现一个黑色 CLI 窗口**（用户反馈：通知总是先闪一下 PowerShell 黑窗再出现 Toast）。根因：`show_system_notification` 通过 `powershell.exe` 调 WinRT Toast 时未设置 `CREATE_NO_WINDOW` 创建标志。已加 `creation_flags(0x08000000)` 并附加 `-WindowStyle Hidden`，与项目内其他子进程调用的统一惯例一致，通知不再产生任何可见窗口。
+- **修复「思考折叠预览字符数」设置不生效**：根因不是后端字段（链路完好），而是 `ChatPanel.tsx` 中 `MessageItem = memo(...)` 的自定义比较器漏比 `reasoningPreviewLen`——拖动滑块后设置值虽更新，已渲染的消息项被 memo 拦截、新预览长度传不到 `ReasoningBlocks`。比较器补上该字段后实时生效；顺手修正设置滑块 onChange 传字符串导致本地配置字段类型与 `AppConfig`（数字）不一致的问题。
+- **再修两个影响 Prompt Cache 命中率的隐患**：
+  - **持久记忆/代码检索注入位置错误**：旧实现把检索到的相关记忆作为独立 `system` 消息注入。首轮它位于用户消息之前，会被 `step_build_prompt` 的头部 system 清理逻辑直接删除（模型根本看不到）；多轮对话中它残留在历史中部，发送层又会把【所有】system 消息提升进各 provider 的系统字段——每轮检索结果随用户查询变化且位于 tools/历史之前，逐轮击穿 tools 与历史前缀缓存，Anthropic 路径还可能因每个 system 块都带 ephemeral 而超过 4 断点上限触发 400。现改为把检索内容以 `<retrieved_context>` 前缀块折叠进当轮 user 消息（语义上它本就是本轮输入的 RAG 上下文），一旦形成即字节固定，处于可滚动命中的历史缓存区。
+  - **历史中部的运行时 system 提示污染稳定系统前缀**：策略提示/中断通知等运行时 system 此前会被 Anthropic/Gemini 发送层无差别提升进 system 字段并打上缓存断点。现三条链路统一为：只提升【开头连续】的 Tier1/Tier2/Tier3 系统消息；Anthropic 把历史中部 system 原位降级为 user 文本块（空文本丢弃，连续 user 角色合法，断点数永不超 4）；Gemini 折叠进相邻 user turn 的 parts（保持 user/model 交替，system_instruction 前缀保持字节稳定）；OpenAI 系中部 system 在线缆上合法且形成后字节稳定，维持原样。另外「桌面应用打包规则」按近 12 条消息关键词门控、会在会话中途出现/消失，已从 Tier2（半动态）移到 Tier3（动态，重定位到末条 user），门控翻转不再击穿 Tier2/tools/历史三层缓存。
+- **工程质量**：清理 CodeGraph 移除后遗留的死代码（5 个不可达工具执行函数、2 个残留桩函数、tree-sitter 全家桶 workspace 声明与 profile 优化项）；clippy 工作区零警告（含文档格式、冗余闭包等历史告警一并修复）；消除前端打包的 5 条 vite 动态/静态重复导入告警（Editor 中对已被 Layout 静态引入的面板去掉无效 lazy）与 chunk 体积告警（阈值按最大按需产物 monaco worker 调整）。唯一保留的构建提示是 Tauri 标识符 `com.cncoder.app` 的 macOS 专属咨询——该标识符在 Windows 上派生 NSIS 产品码与 `%APPDATA%` 数据目录，修改会导致已安装用户无法原地升级且配置/会话丢失，且项目不发布 macOS，故不动。
+- 测试：cncoder-models 234 全绿（新增 4 个中部 system 处理回归测试）；cncoder-core 1990 通过（唯一失败为改动前即存在的 `test_run_ask_user_pause_and_resume`，已对照干净基线确认无关）；cncoder-tools 709 通过（42 失败与干净基线完全一致，均为环境依赖的既有失败）；前端 tsc 与 ReasoningBlocks 回归测试通过。
+
 ## [CLI/GUI 1.0.383] - 2026-09-24
 
 ### Summary of changes

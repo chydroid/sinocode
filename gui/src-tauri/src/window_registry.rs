@@ -100,7 +100,7 @@ pub fn find_window_with_project(
     project_root: &str,
 ) -> (bool, Option<WindowEntry>) {
     let Some(path) = registry_path() else { return (false, None) };
-    let mut entries = load_and_clean(&path);
+    let entries = load_and_clean(&path);
     let current_pid = std::process::id();
 
     // 归一化路径（canonicalize + \\?\ 前缀剥离）
@@ -110,7 +110,7 @@ pub fn find_window_with_project(
     };
     let target = normalize(project_root);
 
-    if let Some(entry) = entries.iter().find(|e| &normalize(&e.project_root) == &target) {
+    if let Some(entry) = entries.iter().find(|e| normalize(&e.project_root) == target) {
         let is_same_process = entry.pid == current_pid;
         return (is_same_process, Some(entry.clone()));
     }
