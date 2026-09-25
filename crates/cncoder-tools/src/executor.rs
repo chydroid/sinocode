@@ -68,7 +68,7 @@ pub fn sanitize_tool_name(input: &str) -> String {
 /// 策略（与 OpenAI strict function calling 的字段剥离一致）：
 /// - 仅对 MCP 工具、仅剥离顶层；
 /// - 仅当 schema 显式 `additionalProperties: false` 且声明了 `properties` 时才处理
-///  （JSON Schema 默认允许额外属性；只在服务器明确禁止时剥离，避免误伤动态参数）；
+///   （JSON Schema 默认允许额外属性；只在服务器明确禁止时剥离，避免误伤动态参数）；
 /// - 删除 properties 中未声明的键，保留已声明参数（类型错误/缺必填仍照常报错）。
 ///
 /// 返回 Some(清洗后的对象) 表示发生了剥离；None 表示无需处理。

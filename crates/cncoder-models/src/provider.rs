@@ -5982,7 +5982,7 @@ mod tests {
         let provider = OpenAiProvider::new(ProviderConfig::openai("test-key"))
             .expect("OpenAI provider 应能创建");
 
-        let values = provider.openai_messages(&vec![
+        let values = provider.openai_messages(&[
             ChatMessage::system("STATIC"),
             dynamic_system_msg("ITER-7"),
             ChatMessage::user("任务A"),
@@ -6000,7 +6000,7 @@ mod tests {
 
         // 下一轮：历史 user 必须字节纯净（不含上一轮动态后缀），system 前缀稳定，
         // 新动态后缀只落在最新 user —— 前缀缓存可逐轮命中。
-        let next = provider.openai_messages(&vec![
+        let next = provider.openai_messages(&[
             ChatMessage::system("STATIC"),
             dynamic_system_msg("ITER-8"),
             ChatMessage::user("任务A"),
@@ -6022,7 +6022,7 @@ mod tests {
         // 自主循环续跑：末条是 tool 角色消息，OpenAI 协议下新增一条 user
         // 承载动态后缀（tool→user 合法交替），历史结构不被污染。
         let provider = OpenAiProvider::new(ProviderConfig::openai("test-key")).unwrap();
-        let values = provider.openai_messages(&vec![
+        let values = provider.openai_messages(&[
             ChatMessage::system("STATIC"),
             dynamic_system_msg("ITER-3"),
             ChatMessage::assistant_with_tools(
@@ -6049,7 +6049,7 @@ mod tests {
         let provider = GeminiProvider::new(ProviderConfig::gemini("test-key"))
             .expect("Gemini provider 应能创建");
         let (contents, system_instruction) = provider
-            .convert_messages(&vec![
+            .convert_messages(&[
                 ChatMessage::system("STATIC"),
                 dynamic_system_msg("ITER-7"),
                 ChatMessage::user("hi"),

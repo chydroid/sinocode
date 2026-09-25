@@ -376,20 +376,15 @@ const JS_LEAK_WEAK_THRESHOLD: usize = 3;
 /// 完成的功能/模块、修改/新增的文件、测试验证、遇到的问题、遗留事项与结论。
 /// 同时强调与上文保持一致但不重复堆砌，避免出现「重复提示 + 重复结论」。
 const TASK_SUMMARY_INSTRUCTION: &str = "\
-请立即用 `<summary-start>` 和 `</summary-end>` 包裹的方式输出规范 Markdown 总结：\
-正文用 `## 任务完成` 作标题，先单独一行输出 `<summary-start>`，最后单独一行输出 `</summary-end>`。\
-总结正文按以下分区结构化呈现（没有的内容可省略该分区），一行一类、分区清晰：\n\
-- **完成的功能/模块**：一行一类，列出本轮实际完成的工作\n\
-- **修改/新增的文件**：列出关键文件路径及改动要点（可从工具调用历史获取）\n\
-- **测试与验证**：说明已验证或待验证的内容\n\
-- **遇到的问题与解决**：如遇阻碍简述原因与处理方式；无则省略\n\
-- **遗留事项/后续建议**：未完成或建议下一步做的事；全部完成则省略\n\
-- **结论**：一句话概括最终状态\n\
-要求：与上文已输出的内容保持一致但不重复堆砌；列表结束后若有结束语，必须先空一行再独立成段，\
-禁止把结束语粘贴在最后一个列表项后面或紧邻的下一行。\n\
-**只输出这一份总结**：`<summary-start>` 块之外不要再写另一篇详细总结/审计记录，\
-也不要在同一条回复里先写长结论再贴一份精简总结（会造成同一份结论重复展示）。\
-需要交代的细节全部放进总结块的分区里；块前最多保留一句话引导（也可不写）。";
+请立即输出规范 Markdown 总结：单独一行 `<summary-start>` 开头，正文以 `## 任务完成` 作标题，按分区列出（无内容的分区省略）：\n\
+- **完成的功能/模块**：一行一类\n\
+- **修改/新增的文件**：路径及改动要点\n\
+- **测试与验证**：已验证的内容\n\
+- **遇到的问题与解决**：无则省略\n\
+- **遗留事项/后续建议**：全部完成则省略\n\
+- **结论**：一句话最终状态\n\
+最后单独一行 `</summary-end>`。\n\
+**只输出这一份总结**：细节全部放进分区，块外不再写另一篇总结；与上文一致但不重复堆砌；结束语另起空行成段，不贴在最后一个列表项后。";
 
 /// E2: 连续工具调用失败次数上限（Mistake Limits）
 ///
@@ -2577,9 +2572,7 @@ fn build_stop_reminder(focus_task_id: Option<&str>) -> String {
     format!(
         "<system-reminder>\n\
          上一个助手回合以停止结束。在再次停止之前，{task_hint}\n\
-         对比任务规格与最新的进度记录。如果任务尚未完成，\n\
-         请继续执行下一个具体步骤。只有当任务规格被真正满足，\n\
-         或你需要无法推断的用户输入时，才应该停止。\n\
+         对照任务规格与进度记录：未完成就继续下一步；只有规格真正满足，或需要你无法推断的用户信息时，才能停止。\n\
          </system-reminder>",
         task_hint = task_hint
     )
@@ -9268,12 +9261,12 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
             other => other,
         };
         let shell_commands_hint = match os_name {
-            "windows" => "PowerShell 语法：Get-ChildItem / Move-Item / Copy-Item / Remove-Item / Set-Content；多行脚本请写临时文件执行，不要内联 php -r/node -e",
+            "windows" => "PowerShell 语法：Get-ChildItem / Move-Item / Copy-Item / Remove-Item / Set-Content",
             _ => "POSIX 语法：ls / mv / cp / rm / grep / find",
         };
         let shell_forbidden_hint = match os_name {
-            "windows" => "禁止 bash/Unix 语法（ls / mv / cp / rm / cat / cd /d 等），否则脚本不被识别",
-            _ => "禁止在 shell 中使用 Windows 的 cmd/PowerShell 专有语法",
+            "windows" => "禁止 bash/Unix 语法（ls / mv / cp / rm / cat / cd /d 等）",
+            _ => "禁止 cmd/PowerShell 专有语法",
         };
         let project_root_str = self.project_root.to_string_lossy();
         // R29-FIX(权威环境块/防臆造路径)：环境信息是模型判断"我在哪、能在哪里读文件"的
@@ -9296,10 +9289,9 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
         let project_root_escaped = root_str.replace('\\', "/");
         semi_parts.push(format!(
             "\n\n=== 环境信息（权威，禁止臆造路径）===\n\
-             操作系统: {} | Shell: {}（run_command 用 {}；{}）\n\
+             操作系统: {} | Shell: {}（{}；{}）\n\
              项目根目录(沙箱根): {}\n\
-             文件类工具路径必须以项目根目录为基础构造；指向其他顶级目录（如非本机的 /Users/xxx、~/xxx）会被沙箱拦截。不确定路径时先 list_directory/search_files 定位。\n\
-             文件操作优先用专用工具：新建 write_file、修改 edit_file、移动 move_file、删除 delete_file。\n\
+             文件路径必须以项目根目录为基础构造，臆造其他顶级路径（/Users/xxx、~/xxx 等）会被沙箱拦截；不确定先 list_directory/search_files 定位。\n\
              当前日期: {}",
             os_display,
             shell_display,
@@ -9323,7 +9315,7 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
             None => self.model_name().to_string(),
         };
         dynamic_parts.push(format!(
-            "\n\n[[当前模型]]\n你当前运行使用的模型名称是: {}\n当用户询问\"当前使用的模型\"或\"你是什么模型\"等问题时，请如实回答该名称，不要虚构或臆造其他模型身份。",
+            "\n\n[[当前模型]]\n你当前运行使用的模型名称是: {}。被问\"当前用的什么模型/你是什么模型\"时如实回答该名称，不要虚构其他模型身份。",
             resolved_model
         ));
 
@@ -9355,14 +9347,11 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
         if packaging_relevant {
             dynamic_parts.push(
             "\n\n=== 桌面应用构建·打包·验证规则（当前任务涉及打包）===\n\
-             1. 【入口路径以实际布局为准】加载 HTML 前先 list_directory/search_files 确认 index.html 真实位置\n\
-                （可能在 web/、src/、public/ 等子目录），用 `path.join(__dirname, '<相对路径>')` 加载；不硬编码 `app.asar/...`，不假设在项目根。\n\
-             2. 【用 app.isPackaged 区分开发/生产】不要用『NODE_ENV 未设置则默认 development』——打包后的 exe 通常不设 NODE_ENV，\n\
-                会误走开发分支、加载错误入口而启动失败；esbuild/Vite 场景用 `!app.isPackaged` 或准确的环境判定。\n\
-             3. 【改源码必须重新打包】先打包后改的产物不含本次修复，验证以最新产物为准。\n\
-             4. 【验证=实际启动产物】必须实际启动最新产物并检查 stderr/日志（可加 `--enable-logging`），\n\
-                确认无 `ERR_FILE_NOT_FOUND`、`Cannot find module`、`Error while loading` 等启动错误、进程稳定存活；构建命令成功 ≠ 产物可用。\n\
-             5. 【asar 校验】可用 `npx asar list <路径>/app.asar` 核验入口文件实际路径。"
+             1. 加载 HTML 前先 list_directory/search_files 确认 index.html 真实位置（可能在 web/、src/、public/ 等子目录），用 `path.join(__dirname, '<相对路径>')` 加载；不硬编码 app.asar 路径。\n\
+             2. 用 app.isPackaged 区分开发/生产：不要假设『NODE_ENV 未设置=development』（打包 exe 通常不设 NODE_ENV）；esbuild/Vite 场景用 `!app.isPackaged`。\n\
+             3. 改源码后必须重新打包，验证以最新产物为准。\n\
+             4. 必须实际启动最新产物并检查日志（可加 --enable-logging），确认无 ERR_FILE_NOT_FOUND、Cannot find module、Error while loading 且进程稳定存活；构建成功 ≠ 产物可用。\n\
+             5. 可用 `npx asar list <路径>/app.asar` 核验入口实际路径。"
                 .to_string(),
         );
         }
@@ -24024,11 +24013,9 @@ mod tests {
 
         // 行内反引号代码（含反斜杠转义反引号嵌套模板字符串）不判定。
         // 这是 v1.0.384 实测误杀会话的精确形态。
-        let inline_code = concat!(
-            "根因是 SQL 拼接写法 `Sequelize.literal(\\`coins + ${amount}\\`)` 未参数化，\
+        let inline_code = "根因是 SQL 拼接写法 `Sequelize.literal(\\`coins + ${amount}\\`)` 未参数化，\
              建议改为占位符；另外解构 `pets`、`pet_types` 为 undefined 时游戏模块全挂，\
-             还要防负数/NaN 入账。"
-        );
+             还要防负数/NaN 入账。";
         assert!(
             !AgentLoop::detect_js_leak_spam(inline_code),
             "行内代码（含 \\` 转义嵌套）中的 ${{}}/undefined/NaN 不应判定"

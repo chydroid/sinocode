@@ -614,7 +614,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "run_command",
-                "执行 shell 命令，支持后台执行。仅用于外部程序（git、cargo、npm、pytest 等）；文件操作一律用专用工具。OS 与 shell 以「环境信息」段为准（Windows 用 pwsh）。多行脚本先 write_file 成临时文件再执行，不要内联 -r/-e。",
+                "执行 shell 命令，支持后台执行。仅用于外部程序（git、cargo、npm、pytest 等），文件操作用专用工具；OS 与 shell 以「环境信息」段为准。",
                 ToolCategory::Command,
                 RiskLevel::High,
             )
