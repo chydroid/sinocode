@@ -9447,6 +9447,7 @@ async fn install_mcp_skill(
         command: resolved_command,
         args,
         env,
+        auto_connect: true,
     };
 
     // 2. 创建并启动客户端（带 30 秒超时）
@@ -9710,6 +9711,118 @@ async fn uninstall_mcp_server(
         }))
     } else {
         Err(format!("未找到 MCP 服务器 '{}'", name))
+    }
+}
+
+/// 启用/停用已持久化的 MCP 服务器（保留配置）
+///
+/// - 启用：立即拉起子进程并注册工具（无需重启），并把 auto_connect=true 持久化，
+///   此后启动 GUI 自动连接；
+/// - 停用：立即停止客户端、注销其工具（下一轮对话工具清单/提示词中消失），
+///   持久化 auto_connect=false，此后启动不再连接。
+///
+/// 启用时若启动/握手失败，返回错误且不翻转持久化标志（保持停用态，避免
+/// 写入一个「标记启用但永远连不上」的配置）。
+#[tauri::command]
+async fn set_mcp_enabled(
+    state: tauri::State<'_, Arc<AppState>>,
+    name: String,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    let mut configs = load_mcp_configs().await;
+    let idx = configs
+        .iter()
+        .position(|c| c.name == name)
+        .ok_or_else(|| format!("未找到已持久化的 MCP 服务器 '{}'", name))?;
+
+    if enabled {
+        // 已有同名存活客户端：仅持久化标志，不重复拉起。
+        let already_connected = {
+            let clients = state.mcp_clients.lock().await;
+            let arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = clients.iter().cloned().collect();
+            drop(clients);
+            let mut found = false;
+            for client_arc in arcs {
+                let client = client_arc.lock().await;
+                if client.server_name() == name && client.is_healthy() {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+
+        if !already_connected {
+            let config = configs[idx].clone();
+            let mut client = McpClient::new(config.clone());
+            client.set_server_name(name.clone());
+            match tokio::time::timeout(std::time::Duration::from_secs(30), client.start()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    let _ = client.stop().await;
+                    return Err(format!("MCP 服务器 '{}' 启动失败: {}", name, e));
+                }
+                Err(_) => {
+                    let _ = client.stop().await;
+                    return Err(format!("MCP 服务器 '{}' 启动超时（30秒）", name));
+                }
+            }
+            let tools = match client.list_tools().await {
+                Ok(tools) => tools,
+                Err(e) => {
+                    let _ = client.stop().await;
+                    return Err(format!("MCP 服务器 '{}' list_tools 失败: {}", name, e));
+                }
+            };
+            let tool_count = tools.len();
+            state.executor.registry().register_mcp_tools(tools, &name);
+            state
+                .mcp_clients
+                .lock()
+                .await
+                .push(Arc::new(Mutex::new(client)));
+            tracing::info!("MCP 服务器 '{}' 已临时启用（{} 个工具）", name, tool_count);
+        }
+
+        configs[idx].auto_connect = true;
+        save_mcp_configs(&configs).await?;
+        Ok(serde_json::json!({
+            "success": true,
+            "message": format!("MCP 服务器 '{}' 已启用并连接", name),
+        }))
+    } else {
+        // 复用卸载的查找/停止/注销逻辑，但仅停用、保留持久化配置。
+        let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
+            let clients = state.mcp_clients.lock().await;
+            clients.iter().cloned().collect()
+        };
+        let mut found_arc: Option<cncoder_tools::mcp::SharedMcpClient> = None;
+        for client_arc in &client_arcs {
+            let guard = client_arc.lock().await;
+            if guard.server_name() == name {
+                found_arc = Some(client_arc.clone());
+                break;
+            }
+        }
+        if let Some(client_arc) = found_arc {
+            {
+                let mut clients = state.mcp_clients.lock().await;
+                clients.retain(|c| !std::sync::Arc::ptr_eq(c, &client_arc));
+            }
+            let mut client = client_arc.lock().await;
+            if let Err(e) = client.stop().await {
+                tracing::warn!("停止 MCP 客户端 '{}' 失败: {}", name, e);
+            }
+            state.executor.registry().unregister_mcp_tools(&name);
+        }
+
+        configs[idx].auto_connect = false;
+        save_mcp_configs(&configs).await?;
+        tracing::info!("MCP 服务器 '{}' 已停用（配置保留，工具不再进入提示词）", name);
+        Ok(serde_json::json!({
+            "success": true,
+            "message": format!("MCP 服务器 '{}' 已停用（配置保留）", name),
+        }))
     }
 }
 
@@ -11399,6 +11512,15 @@ Start-Sleep -Milliseconds 300
                     let executor = app_state_mcp.executor.clone();
                     let mcp_clients = app_state_mcp.mcp_clients.clone();
                     for config in configs {
+                        // 停用的 MCP 服务器不拉起子进程、不注册工具（不进入模型提示词），
+                        // 需要时由用户在设置中点「启用」即时连接。
+                        if !config.auto_connect {
+                            tracing::info!(
+                                "MCP 服务器 '{}' 已停用（auto_connect=false），跳过自动连接",
+                                config.name
+                            );
+                            continue;
+                        }
                         let mut client = McpClient::new(config.clone());
                         client.set_server_name(config.name.clone());
                         match tokio::time::timeout(
@@ -11769,6 +11891,7 @@ Start-Sleep -Milliseconds 300
             install_mcp_skill,
             reload_mcp_servers,
             uninstall_mcp_server,
+            set_mcp_enabled,
             // 检查点 / Diff / 回滚
             list_checkpoints,
             diff_with_current,

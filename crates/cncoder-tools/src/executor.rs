@@ -15470,6 +15470,7 @@ async fn execute_install_mcp(
         command: command.to_string(),
         args: Vec::new(),
         env: Default::default(),
+        auto_connect: true,
     };
     if let Some(list) = args.get("args").and_then(|v| v.as_array()) {
         cfg.args = list

@@ -264,6 +264,10 @@ interface McpServerInfo {
   env: Record<string, string>;
   status: "online" | "offline" | "unknown";
   toolCount: number;
+  // 是否为持久化配置（false 表示来自插件兼容列表，不显示停用开关）
+  persisted?: boolean;
+  // 启动时是否自动连接；停用时工具不进入提示词
+  autoConnect: boolean;
 }
 
 // Hook 条目（与后端 cncoder_plugins::Hook 对应）
@@ -991,10 +995,32 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
       if (!mountedRef.current) return;
 
-      // 3. 构建所有 MCP 服务器列表
+      // 3. 先加载持久化配置（含 env 与 auto_connect；停用的服务器不在状态列表里，
+      //    必须以配置为准构建行，否则停用后会从面板消失、无法重新启用）
+      let persistedConfigs: Array<{
+        name: string;
+        command: string;
+        args: string[];
+        env: Record<string, string>;
+        auto_connect?: boolean;
+      }> = [];
+      try {
+        persistedConfigs = await invoke<typeof persistedConfigs>("get_mcp_configs");
+      } catch (err) {
+        console.error("Failed to load MCP configs:", err);
+      }
+      if (!mountedRef.current) return;
+
+      const configMap: Record<string, Record<string, string>> = {};
+      for (const cfg of persistedConfigs) {
+        configMap[cfg.name] = cfg.env;
+      }
+      setMcpConfigs(configMap);
+
+      // 4. 构建所有 MCP 服务器列表
       const statusMap = new Map(statuses.map(s => [s.name, s]));
-      
-      // 先从插件列表获取 MCP 服务器（兼容旧格式）
+
+      // 先从插件列表获取 MCP 服务器（兼容旧格式，非持久化，不显示停用开关）
       const servers: McpServerInfo[] = mcpPlugins.map(p => {
         const name = p.name.replace("mcp:", "");
         const cmdMatch = p.description.match(/\(([^)]+)\)/);
@@ -1007,11 +1033,34 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           env: {},
           status: realStatus ? (realStatus.connected ? "online" as const : "offline" as const) : (p.enabled ? "unknown" as const : "offline" as const),
           toolCount: realStatus?.tool_count ?? 0,
+          persisted: false,
+          autoConnect: true,
         };
       });
 
-      // 再从状态列表获取已安装的 MCP 服务器（持久化 MCP 服务器）
+      // 已加入列表的服务器名（插件兼容行）
       const installedNames = new Set(servers.map(s => s.name));
+
+      // 持久化的外部 MCP 服务器（含停用态）：以配置为准，状态从实时连接映射补齐
+      for (const cfg of persistedConfigs) {
+        if (installedNames.has(cfg.name)) continue;
+        const realStatus = statusMap.get(cfg.name);
+        const autoConnect = cfg.auto_connect !== false;
+        servers.push({
+          name: cfg.name,
+          command: cfg.command,
+          args: cfg.args ?? [],
+          env: cfg.env ?? {},
+          // 停用且未连接时显示离线灰点；实时状态优先
+          status: realStatus ? (realStatus.connected ? "online" as const : "offline" as const) : (autoConnect ? "unknown" as const : "offline" as const),
+          toolCount: realStatus?.tool_count ?? 0,
+          persisted: true,
+          autoConnect,
+        });
+        installedNames.add(cfg.name);
+      }
+
+      // 已连接但既不在插件列表、也无持久化配置的服务器（兜底）
       for (const status of statuses) {
         if (!installedNames.has(status.name) && status.transport !== "builtin") {
           servers.push({
@@ -1021,6 +1070,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             env: {},
             status: status.connected ? "online" as const : "offline" as const,
             toolCount: status.tool_count,
+            persisted: false,
+            autoConnect: true,
           });
         }
       }
@@ -1036,25 +1087,9 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
         env: {},
         status: "online" as const,
         toolCount: s.tool_count,
+        autoConnect: true,
       }));
       setBuiltinMcpServers(builtinServers);
-
-      // 4. 加载持久化的 MCP 配置（含环境变量）
-      try {
-        const configs = await invoke<Array<{
-          name: string;
-          command: string;
-          args: string[];
-          env: Record<string, string>;
-        }>>("get_mcp_configs");
-        const configMap: Record<string, Record<string, string>> = {};
-        for (const cfg of configs) {
-          configMap[cfg.name] = cfg.env;
-        }
-        setMcpConfigs(configMap);
-      } catch (err) {
-        console.error("Failed to load MCP configs:", err);
-      }
     } catch (err) {
       console.error("Failed to load MCP servers:", err);
       toast("error", `加载 MCP 服务器列表失败: ${err}`);
@@ -1721,6 +1756,29 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     } catch (err) {
       console.error("Failed to reload MCP servers:", err);
       toast("error", `重新加载 MCP 服务器失败: ${err}`);
+    }
+  }, [loadMcpServers]);
+
+  // 启用/停用 MCP 服务器（停用后启动不连接、工具不进入提示词；启用即时连接）
+  const [mcpToggling, setMcpToggling] = useState<string | null>(null);
+  const toggleMcpServer = useCallback(async (name: string, enabled: boolean) => {
+    setMcpToggling(name);
+    try {
+      await invoke("set_mcp_enabled", { name, enabled });
+      await loadMcpServers();
+      toast(
+        "success",
+        enabled
+          ? `MCP 服务器 '${name}' 已启用并连接，工具已加入提示词`
+          : `MCP 服务器 '${name}' 已停用，工具不再进入提示词（配置已保留）`,
+        3500
+      );
+    } catch (err) {
+      console.error("Failed to toggle MCP server:", err);
+      toast("error", `${enabled ? "启用" : "停用"} MCP 服务器失败: ${err}`, 5000);
+      await loadMcpServers();
+    } finally {
+      setMcpToggling(null);
     }
   }, [loadMcpServers]);
 
@@ -3231,6 +3289,14 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                         <span className="text-sm text-text font-medium truncate">
                           {server.name}
                         </span>
+                        {server.persisted && !server.autoConnect && (
+                          <span
+                            className="text-xs px-1.5 py-0.5 rounded bg-surface-active text-text-tertiary font-medium"
+                            title="启动时不自动连接，工具不进入提示词"
+                          >
+                            已停用
+                          </span>
+                        )}
                         <span className="text-xs text-text-tertiary">
                           {server.command}
                         </span>
@@ -3251,11 +3317,35 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                       )}
                     </div>
 
+                    {/* 启用/停用开关（仅持久化的外部 MCP 服务器） */}
+                    {server.persisted && (
+                      <button
+                        onClick={() => toggleMcpServer(server.name, !server.autoConnect)}
+                        disabled={mcpToggling === server.name}
+                        className={`px-2 py-1 text-xs rounded flex-shrink-0 transition-colors disabled:opacity-50 ${
+                          server.autoConnect
+                            ? "bg-surface-active text-text-secondary hover:bg-surface-hover"
+                            : "bg-accent/15 text-accent hover:bg-accent/25"
+                        }`}
+                        title={
+                          server.autoConnect
+                            ? "停用：启动时不再自动连接，工具不进入提示词（配置保留，可随时重新启用）"
+                            : "启用：立即连接并注册工具，此后启动自动连接"
+                        }
+                      >
+                        {mcpToggling === server.name
+                          ? "处理中…"
+                          : server.autoConnect
+                          ? "停用"
+                          : "启用"}
+                      </button>
+                    )}
+
                     {/* 删除按钮 */}
                     <button
                       onClick={() => deleteMcpServer(server.name)}
                       className="p-1.5 text-text-tertiary hover:text-error transition-colors flex-shrink-0"
-                      title="删除服务器"
+                      title="删除服务器（同时删除配置）"
                     >
                       <FiTrash2 className="w-3.5 h-3.5" />
                     </button>

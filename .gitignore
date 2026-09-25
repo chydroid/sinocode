@@ -8,6 +8,8 @@ gui/node_modules/
 gui/dist/
 gui/.vite/
 gui/test-results/
+# Playwright MCP 运行时页面快照产物
+.playwright-mcp/
 # Tauri
 gui/src-tauri/target/
 # IDE

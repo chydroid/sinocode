@@ -1,3 +1,16 @@
+## [CLI/GUI 1.0.391] - 2026-09-25
+
+### Summary of changes
+
+- **MCP 服务器支持「启用/停用」开关：停用的服务器平时不连接、工具不进入提示词，需要时一键临时启用**（用户需求：Playwright MCP 约 24 个 `browser_*` 工具此前只要 GUI 开着就每轮对话常驻工具清单，与浏览器无关的任务也白付 token 并干扰工具选择）。
+  - `McpServerConfig` 新增 `auto_connect` 布尔字段（`#[serde(default=true)]`，旧 `mcp_servers.json` 缺该字段一律视为启用，**完全向后兼容**，现有 Tavily 等服务器行为不变）。
+  - GUI 启动加载持久化 MCP 时跳过 `auto_connect=false` 的服务器：不拉起 npx/子进程、不注册工具 → 不进 ToolRegistry、不进模型工具清单。
+  - 新增 Tauri 命令 `set_mcp_enabled(name, enabled)` 并已注册到 invoke 白名单：**启用**=立即拉起子进程（30s 超时）、list_tools 验证通过后实时注册工具并推送共享客户端，下一条消息即可调用，无需重启；启动/握手失败则返回错误且不翻转标志，不会写入"标记启用却永远连不上"的配置。**停用**=实时停止客户端、注销工具（下一轮起工具清单消失），**配置保留不删**。
+  - 设置 → MCP 面板每个持久化服务器新增「停用/启用」按钮（带处理中态与悬停说明）与「已停用」徽标；服务器列表改为以持久化配置为准构建——停用态（无实时连接、不出现在状态接口里）仍然显示，停用后不会从面板消失。
+  - CLI 同步尊重项目级 `.mcp.json` / `.cncoder/mcp.json` 中的 `auto_connect: false`（缺省 true）。
+- **`.playwright-mcp/` 加入 `.gitignore`**：该目录是 Playwright MCP 运行时自动落盘的页面快照 yml（工作产物，非源码），此前以 untracked 状态残留在工作区。
+- **工程质量**：新增 `test_mcp_server_config_auto_connect_defaults_true` 回归测试（旧 JSON 缺字段→true、显式 false→false）；`cargo test --workspace` 全绿（cncoder-tools 762 项、cncoder-core 1993 项等全套件零失败），`cargo clippy --workspace --all-targets` 零警告，前端 `tsc --noEmit` 通过。
+
 ## [CLI/GUI 1.0.390] - 2026-09-25
 
 ### Summary of changes

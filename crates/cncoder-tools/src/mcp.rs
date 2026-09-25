@@ -78,6 +78,17 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     /// 环境变量
     pub env: HashMap<String, String>,
+    /// 启动时是否自动连接。
+    ///
+    /// false = 停用：不拉起子进程、工具不注册进 ToolRegistry（不进入模型提示词），
+    /// 需要时在设置面板临时启用；true（默认，旧配置缺省即此值）= 启动自动连接。
+    #[serde(default = "default_auto_connect")]
+    pub auto_connect: bool,
+}
+
+/// 旧版 mcp_servers.json 没有 auto_connect 字段，缺省视为自动连接（向后兼容）。
+fn default_auto_connect() -> bool {
+    true
 }
 
 impl McpServerConfig {
@@ -1468,6 +1479,7 @@ impl McpClient {
                     command: command.clone(),
                     args: args.clone(),
                     env: env.clone(),
+                    auto_connect: true,
                 };
                 Ok(Self {
                     server_name: "stdio-server".to_string(),
@@ -2482,6 +2494,7 @@ mod tests {
                 env.insert("API_KEY".to_string(), "secret".to_string());
                 env
             },
+            auto_connect: false,
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -2489,12 +2502,27 @@ mod tests {
         assert!(json.contains("node"));
         assert!(json.contains("server.js"));
         assert!(json.contains("API_KEY"));
+        assert!(json.contains("\"auto_connect\":false"));
 
         let deserialized: McpServerConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.name, "test-server");
         assert_eq!(deserialized.command, "node");
         assert_eq!(deserialized.args, vec!["server.js"]);
         assert_eq!(deserialized.env.get("API_KEY").unwrap(), "secret");
+        assert!(!deserialized.auto_connect);
+    }
+
+    #[test]
+    fn test_mcp_server_config_auto_connect_defaults_true() {
+        // 旧版配置文件没有 auto_connect 字段：缺省必须视为自动连接（向后兼容）
+        let legacy = r#"{"name":"old","command":"npx","args":[],"env":{}}"#;
+        let parsed: McpServerConfig = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.auto_connect);
+
+        // 显式停用必须能被解析出来
+        let disabled = r#"{"name":"pw","command":"npx","args":[],"env":{},"auto_connect":false}"#;
+        let parsed: McpServerConfig = serde_json::from_str(disabled).unwrap();
+        assert!(!parsed.auto_connect);
     }
 
     #[test]
@@ -2504,6 +2532,7 @@ mod tests {
             command: "echo".to_string(),
             args: vec![],
             env: HashMap::new(),
+            auto_connect: true,
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -2511,6 +2540,7 @@ mod tests {
         assert_eq!(deserialized.name, "minimal");
         assert!(deserialized.args.is_empty());
         assert!(deserialized.env.is_empty());
+        assert!(deserialized.auto_connect);
     }
 
     #[test]
@@ -2579,6 +2609,7 @@ mod tests {
             command: "node".to_string(),
             args: vec!["server.js".to_string()],
             env: HashMap::new(),
+            auto_connect: true,
         };
 
         let transport = config.to_transport_config();
@@ -2622,6 +2653,7 @@ mod tests {
             command: "echo".to_string(),
             args: vec![],
             env: HashMap::new(),
+            auto_connect: true,
         };
 
         let client = McpClient::new(config);
@@ -2755,6 +2787,7 @@ mod tests {
             command: "echo".to_string(),
             args: vec![],
             env: HashMap::new(),
+            auto_connect: true,
         };
         let client = McpClient::new(config);
         // 未启动任何请求，cancel 一个不存在的 id 应返回 Err

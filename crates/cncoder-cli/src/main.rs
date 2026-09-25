@@ -812,6 +812,16 @@ impl ReplSession {
 
         if let Some(servers) = servers {
             for (name, server_config) in servers {
+                // auto_connect=false 的服务器跳过：不拉子进程、工具不进提示词，
+                // 需要时改为 true 或删除该字段（缺省即自动连接）。
+                if server_config
+                    .get("auto_connect")
+                    .and_then(|v| v.as_bool())
+                    == Some(false)
+                {
+                    tracing::info!("MCP 服务器 '{}' 已停用（auto_connect=false），跳过", name);
+                    continue;
+                }
                 match Self::create_mcp_client(name, server_config).await {
                     Some(client) => clients.push(client),
                     None => {
@@ -868,11 +878,16 @@ impl ReplSession {
                 })
                 .unwrap_or_default();
 
+            let auto_connect = config
+                .get("auto_connect")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let server_config = McpServerConfig {
                 name: name.to_string(),
                 command: command.to_string(),
                 args,
                 env,
+                auto_connect,
             };
             McpClient::new(server_config)
         };

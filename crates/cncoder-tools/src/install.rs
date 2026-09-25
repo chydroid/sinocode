@@ -640,6 +640,7 @@ mod tests {
             command: "node".into(),
             args: vec!["server.js".into()],
             env: Default::default(),
+            auto_connect: true,
         };
         // 首次添加
         let msg = install_mcp_at(&c1, &tmp).unwrap();
@@ -663,6 +664,7 @@ mod tests {
             command: "python".into(),
             args: vec!["-m", "server"].into_iter().map(String::from).collect(),
             env: Default::default(),
+            auto_connect: true,
         };
         install_mcp_at(&c2, &tmp).unwrap();
         let raw = std::fs::read_to_string(&tmp).unwrap();
