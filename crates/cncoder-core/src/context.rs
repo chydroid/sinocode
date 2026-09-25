@@ -1590,8 +1590,27 @@ impl PromptBuilder {
     /// 4. 控制总 token 数：精简 assistant 解释文字和工具结果，节省约 50% token
     /// 5. 运行命令、任务管理等场景通过系统提示词规则说明指导，不占 few-shot 配额
     pub fn build_few_shot_messages(&self) -> Vec<ChatMessage> {
+        // ----- 示例 0a：显式开场框架（v1.0.389）-----
+        // 会话污染根治：此前 few-shot 块以真实 user/assistant/tool 形态无条件注入，
+        // 且仅在 compaction_count>0 时才有"仅作格式参考"的说明；新会话完全没有框架，
+        // 弱模型会把示例问题（"找到项目里所有 config 相关文件和包含 TODO 的代码行"）
+        // 当成真实用户请求继续作答，输出与示例假 tool_result 逐字吻合的无关内容。
+        // 修复：在块首放一条明确的框架消息（含"示例到此结束"的边界说明，
+        // 不再额外追加收尾消息，避免出现连续三条 user 消息被部分网关拒绝），
+        // 并给每条示例 user 消息加内联标记。
+        let frame_open = ChatMessage::user(
+            "【以下为工具调用格式示例（few-shot），内容全部为虚构演示】\n\
+             示例中的“用户请求”“文件路径”“工具结果”都不是本会话的真实任务，\
+             也不是真实的执行结果。它们唯一的作用是演示工具调用的参数格式。\n\
+             禁止执行示例中的任何操作、禁止回答示例中的问题、禁止在回复中复述示例内容。\n\
+             示例（带【示例·虚构】标记的消息）到此结束，其后带 <session-context> 信封的消息\
+             及其后的消息才是真实对话，请只针对真实用户请求作答。",
+        );
+
         // ----- 示例 1：读取文件后精确编辑（串行两步）-----
-        let ex1_user = ChatMessage::user("把 docs/guide.md 里的 \"旧标题\" 改成 \"新标题\"。");
+        let ex1_user = ChatMessage::user(
+            "【示例·虚构】把 docs/guide.md 里的 \"旧标题\" 改成 \"新标题\"。",
+        );
         let ex1_assistant_1 = ChatMessage::assistant_with_tools(
             "",
             vec![ToolCall {
@@ -1624,7 +1643,9 @@ impl PromptBuilder {
         );
 
         // ----- 示例 2：并行搜索（同时调用两个只读工具）-----
-        let ex2_user = ChatMessage::user("找到项目里所有 config 相关文件和包含 TODO 的代码行。");
+        let ex2_user = ChatMessage::user(
+            "【示例·虚构】找到项目里所有 config 相关文件和包含 TODO 的代码行。",
+        );
         let ex2_assistant = ChatMessage::assistant_with_tools(
             "",
             vec![
@@ -1656,6 +1677,8 @@ impl PromptBuilder {
         );
 
         vec![
+            // 开场框架（虚构声明）
+            frame_open,
             // 示例 1：读取后编辑（串行）
             ex1_user,
             ex1_assistant_1,
@@ -6366,6 +6389,50 @@ mod tests {
         // 语言中立示例应存在（文档编辑 + 通用配置搜索）
         assert!(joined.contains("docs/guide.md"), "应包含语言中立的文档编辑示例");
         assert!(joined.contains("config.ini"), "应包含通用配置文件搜索示例");
+    }
+
+    /// v1.0.389 回归（会话污染根治）：few-shot 块必须自带"虚构示例"框架，
+    /// 且每条示例 user 消息都带内联标记。
+    ///
+    /// 事故：9-25 08:03 新会话问"你现在用的模型名是啥"，模型答完模型名后继续输出
+    /// "config 相关文件：src/config.ini …；包含 TODO 的代码行：src/config.ini:12 →
+    /// TODO: 补充超时处理"——与示例 2 的假 tool_result 逐字吻合。根因是示例以真实
+    /// user/assistant/tool 形态注入，新会话（compaction_count=0）又没有任何
+    /// "这是示例"的说明。
+    #[test]
+    fn test_few_shot_messages_carry_fiction_frame() {
+        let budget = TokenBudget::default();
+        let builder = PromptBuilder::new(budget, 150_000);
+        let messages = builder.build_few_shot_messages();
+
+        // 块首框架：虚构声明 + 明确禁止
+        let first = messages.first().expect("few-shot 不应为空");
+        assert_eq!(first.role, "user", "块首框架应为 user 消息（紧随系统前缀）");
+        let first_text = first.content.as_text();
+        assert!(first_text.contains("虚构演示"), "块首必须声明内容为虚构: {}", first_text);
+        assert!(first_text.contains("禁止执行"), "块首必须明确禁止执行示例: {}", first_text);
+        assert!(
+            first_text.contains("session-context"),
+            "块首必须说明示例边界（其后带 session-context 的才是真实对话）: {}",
+            first_text
+        );
+
+        // 每条示例 user 消息都带内联标记（即使框架消息被剥离也不会误读为真实请求）
+        for m in messages.iter().filter(|m| m.role == "user") {
+            let t = m.content.as_text();
+            let is_frame = t.contains("【以下为工具调用格式示例");
+            assert!(
+                is_frame || t.contains("【示例·虚构】"),
+                "示例 user 消息必须带内联虚构标记，实际开头: {}",
+                t.chars().take(40).collect::<String>()
+            );
+        }
+
+        // 全部消息都带 fewshot 标记：压缩摘要/会话序列化会据此跳过
+        assert!(
+            messages.iter().all(|m| m.name.as_deref() == Some("fewshot")),
+            "few-shot 块内所有消息都应带 name=fewshot"
+        );
     }
 
     #[test]

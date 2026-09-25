@@ -1707,6 +1707,21 @@ const MUTATING_TOOL_NAMES: &[&str] = &[
     "move_file",
 ];
 
+/// v1.0.389：退化思考流熔断阈值——累计思考字符串长度下限。
+///
+/// 实测故障（9-25 08:03 会话）：模型思考流退化成重复垃圾（单个 turn 内 1247 条
+/// "lock"/"locklock" 增量，共 1263 条 Thinking 事件）。此类流量让连接始终活跃，
+/// idle 超时与 HTTP 超时都不触发，只能等 `thinking_only_timeout`（默认 180s）兜底，
+/// 用户看到的是"答完一句就没完没了地思考"。
+const DEGENERATE_THINKING_MIN_LEN: usize = 400;
+
+/// v1.0.389：降级思考流判定——累计思考中出现过的不同字符数上限。
+/// 达到 `DEGENERATE_THINKING_MIN_LEN` 长且不同字符不超过该值，即认为已退化。
+const DEGENERATE_THINKING_MAX_DISTINCT_CHARS: usize = 6;
+
+/// v1.0.389：降级思考流判定——同一思考增量连续重复次数上限。
+const DEGENERATE_THINKING_MAX_REPEAT: usize = 60;
+
 /// 单轮迭代"实质产出"的正文最小字符数。
 ///
 /// 正文短于该值且未调用任何文件改动/任务规划工具，即视为一次"低产出轮"：
@@ -2952,6 +2967,14 @@ pub struct AgentLoop {
     /// 当前用户轮次是否已成功派发过并行子代理（派发成功即停止提醒）
     parallel_dispatched: bool,
 
+    /// 本用户轮次内是否已观测到成功的写操作（`MUTATING_TOOL_NAMES`）。
+    ///
+    /// v1.0.389：作为 auto_review 的触发门槛。此前 auto_review 对任何最终回复
+    /// （包括"你现在用的模型名是啥？"这类纯问答）都执行 3 个维度、作用域为整个
+    /// 项目的只读审查子代理，导致模型答完一句话后仍长时间空转（实测 4 分 42 秒）。
+    /// 只有本轮真正改过文件时，代码审查才有意义。
+    task_mutation_observed: bool,
+
     /// 会话创建时间（用于在系统提示词中注入稳定的日期信息）
     ///
     /// 对标 MiMo-Code 的 prompt cache 优化：使用会话创建时间而非每次推理的当前时间，
@@ -3324,6 +3347,7 @@ impl AgentLoop {
             parallel_hints_sent: 0,
             readonly_calls_without_parallel: 0,
             parallel_dispatched: false,
+            task_mutation_observed: false,
             session_created_at: chrono::Utc::now(),
             override_model: None,
             persistent_memory: None,
@@ -4995,6 +5019,9 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
 
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(prompt.clone());
+
+        // v1.0.389：重置本轮"是否发生过写操作"标记（同 run()），作为 auto_review 门槛
+        self.task_mutation_observed = false;
 
         // R28-FIX(会话/任务隔离)：清除上下文管理器跨任务残留的旧压缩摘要
         //（可能从会话恢复带入），避免 LLM 压缩降级时回退误用数小时前旧任务的摘要。
@@ -7658,6 +7685,8 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
         self.parallel_dispatched = false;
         self.parallel_hints_sent = 0;
         self.readonly_calls_without_parallel = 0;
+        // v1.0.389：重置本轮"是否发生过写操作"标记，作为 auto_review 的触发门槛
+        self.task_mutation_observed = false;
         self.parallel_hint_applicable = self.subagent_manager.is_some()
             && self.config.max_iterations > 1
             && is_broad_decomposable_task(&user_message);
@@ -9495,6 +9524,10 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
         // 示例内容由 `build_few_shot_messages` 确定性生成，字节序列每轮不变。
         // R26-FIX 关注点（压缩后模型误把 few-shot user 消息当真实任务）通过
         // 下方 dynamic_parts 中注入的指引语解决，而非移除 few-shot 本身。
+        // v1.0.389：块内自带"内容为虚构演示、禁止执行/复述"的开场框架与内联标记
+        // （见 `context.rs::build_few_shot_messages`），
+        // 修复新会话（compaction_count=0，此前无任何说明）把示例问题当真实用户请求
+        // 继续作答、输出与示例假 tool_result 逐字吻合的无关内容。
         let few_shot_messages = builder.build_few_shot_messages();
         final_messages.extend(few_shot_messages);
 
@@ -12167,8 +12200,17 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
 
             // A4: auto_review（配置开关，默认关）——任务产生最终答复前，自动触发
             // repo_map + review 子代理校验，审查小结通过 Review 事件回写。
-            if self.config.auto_review && self.subagent_manager.is_some() {
-                info!("auto_review 开启，任务完成前自动执行代码审查");
+            //
+            // v1.0.389：必须同时满足「本轮真的改过文件」且「回复非空」。
+            // 此前只判断配置开关，纯问答（如"你现在用的模型名是啥？"）也会起
+            // 3 个维度、作用域为整个项目的只读审查子代理，实测答完一句话后仍空转
+            // 4 分 42 秒才被用户中断。
+            if self.config.auto_review
+                && self.subagent_manager.is_some()
+                && self.task_mutation_observed
+                && !content.trim().is_empty()
+            {
+                info!("auto_review 开启且本轮有文件改动，任务完成前自动执行代码审查");
                 if let Err(e) = self.maybe_run_auto_review().await {
                     warn!("auto_review 执行失败: {}", e);
                 }
@@ -13415,6 +13457,33 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
             return Some("prompt_echo");
         }
         None
+    }
+
+    /// v1.0.389：判定思考流是否已退化为重复垃圾（纯函数，便于单测）。
+    ///
+    /// 仅在本次推理尚未产出任何正文（`content` 为空）时调用，因此不会干扰
+    /// 正常的长思考。命中返回可读原因，由调用方立即中断本次推理。
+    ///
+    /// - ① 累计思考长度 ≥ [`DEGENERATE_THINKING_MIN_LEN`] 且出现过的不同字符
+    ///   ≤ [`DEGENERATE_THINKING_MAX_DISTINCT_CHARS`]（实测 "lock" 刷屏）；
+    /// - ② 同一思考增量连续重复 ≥ [`DEGENERATE_THINKING_MAX_REPEAT`] 次。
+    fn detect_degenerate_thinking(
+        thinking_total_len: usize,
+        distinct_chars: usize,
+        last_delta_repeat: usize,
+    ) -> Option<String> {
+        if thinking_total_len >= DEGENERATE_THINKING_MIN_LEN
+            && distinct_chars <= DEGENERATE_THINKING_MAX_DISTINCT_CHARS
+        {
+            Some(format!(
+                "累计 {} 字符思考内容只含 {} 种不同字符",
+                thinking_total_len, distinct_chars
+            ))
+        } else if last_delta_repeat >= DEGENERATE_THINKING_MAX_REPEAT {
+            Some(format!("同一思考片段连续重复 {} 次", last_delta_repeat))
+        } else {
+            None
+        }
     }
 
     /// 删除文本中所有 `<system-reminder>...</system-reminder>` 块
@@ -15450,6 +15519,10 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
                             // 成功说明目标可达、方法有效，复位防幻觉失速计数
                             self.state.consecutive_failed_key = None;
                             self.state.consecutive_failed_count = 0;
+                            // v1.0.389：记录本轮确实产生了写操作（auto_review 门槛）
+                            if MUTATING_TOOL_NAMES.contains(&tool_name.as_str()) {
+                                self.task_mutation_observed = true;
+                            }
                             // I4：记录本轮已成功执行的只读调用（供后续同参数调用复用）
                             if self.is_readonly_tool(&tool_name) {
                                 self.turn_executed_calls
@@ -17226,6 +17299,19 @@ let compacted_summary_text = match self
         // 是否已产生任何输出（thinking/工具调用/正文），用于区分"无输出"与"空转循环"
         let mut has_any_output = false;
 
+        // ── 退化思考流熔断（v1.0.389）──
+        // 实测故障（9-25 08:03 会话）：模型思考流退化为重复垃圾——单个 turn 内
+        // 1247 条 "lock"/"locklock" 增量，共 1263 条 Thinking 事件。此时连接始终
+        // 有数据、idle 超时永不触发，只能等 thinking_only_timeout（默认 180s）兜底，
+        // 用户看到的是"回答完就没完没了地思考"。
+        // 这里对"尚未产出任何正文"的思考流做内容退化检测，命中即立刻熔断；
+        // 判定规则见 DEGENERATE_THINKING_* 常量与 detect_degenerate_thinking。
+        let mut thinking_total_len: usize = 0;
+        let mut thinking_distinct: std::collections::HashSet<char> =
+            std::collections::HashSet::new();
+        let mut last_thinking_delta: Option<String> = None;
+        let mut last_thinking_delta_repeat: usize = 0;
+
         // M6 加固：流式推理过程支持取消
         //
         // 此前 `while let Some(chunk_result) = stream.next().await` 会阻塞在 stream 上，
@@ -17370,6 +17456,22 @@ let compacted_summary_text = match self
                         if let Some(thinking_delta) = choice.delta.thinking {
                             self.last_inference_had_thinking = true;
                             has_any_output = true;
+                            // v1.0.389：退化思考流统计（熔断判定在主循环末尾统一执行）
+                            thinking_total_len += thinking_delta.chars().count();
+                            if thinking_distinct.len() <= DEGENERATE_THINKING_MAX_DISTINCT_CHARS {
+                                for ch in thinking_delta.chars() {
+                                    thinking_distinct.insert(ch);
+                                    if thinking_distinct.len() > DEGENERATE_THINKING_MAX_DISTINCT_CHARS {
+                                        break;
+                                    }
+                                }
+                            }
+                            if last_thinking_delta.as_deref() == Some(thinking_delta.as_str()) {
+                                last_thinking_delta_repeat += 1;
+                            } else {
+                                last_thinking_delta = Some(thinking_delta.clone());
+                                last_thinking_delta_repeat = 1;
+                            }
                             // 限流合并：累积到缓冲，按时间/大小阈值批量发送，
                             // 避免高频率 thinking 事件洪泛前端（冻结根因之一）
                             thinking_buffer.push_str(&thinking_delta);
@@ -17453,6 +17555,29 @@ let compacted_summary_text = match self
                                     entry.function.arguments.push_str(&args);
                                 }
                             }
+                        }
+                    }
+
+                    // v1.0.389：退化思考流熔断（判定规则见 DEGENERATE_THINKING_* 常量）。
+                    // 仅在尚未产出任何正文时生效；命中立即中断本次推理，不再等
+                    // thinking_only_timeout（默认 180s），避免长时间空转。
+                    if content.is_empty() {
+                        if let Some(reason) = Self::detect_degenerate_thinking(
+                            thinking_total_len,
+                            thinking_distinct.len(),
+                            last_thinking_delta_repeat,
+                        ) {
+                            warn!(
+                                "检测到退化的思考流（{}），立即中断本次推理，避免长时间空转",
+                                reason
+                            );
+                            if self.event_tx.try_send(AgentStreamEvent::Warning(format!(
+                                "模型思考输出已退化为重复内容（{}），已立即中断本次推理。请更换模型或简化任务后重试。",
+                                reason
+                            ))).is_err() {
+                                tracing::trace!("Warning 事件因通道满被丢弃");
+                            }
+                            break;
                         }
                     }
 
@@ -23501,6 +23626,80 @@ mod tests {
         text.push_str(&"这是一段完全正常的技术分析内容，讨论架构设计与实现方案。".repeat(30));
         assert!(!text.contains("tool_usage_guidelines"));
         assert_eq!(AgentLoop::detect_output_anomaly(&text), None);
+    }
+
+    // ── v1.0.389：退化思考流熔断（"答完就没完没了地思考"） ──
+
+    /// 复现 2026-09-25 08:03 会话事故：单个 turn 内思考流退化为 1247 条
+    /// "lock"/"locklock" 增量，连接始终活跃，只能等 180s 才兜底。
+    #[test]
+    fn test_detect_degenerate_thinking_lock_spam_real_incident() {
+        // "lock" 反复拼接：累计 1247*4 字符、不同字符仅 {'l','o','c','k'} 4 种
+        let total = 1247 * 4;
+        let distinct = "lock".chars().collect::<std::collections::HashSet<_>>().len();
+        let reason = AgentLoop::detect_degenerate_thinking(total, distinct, 1)
+            .expect("应判定为退化思考流");
+        assert!(reason.contains("只含"), "原因应说明字符种类过少: {}", reason);
+    }
+
+    #[test]
+    fn test_detect_degenerate_thinking_repeated_delta() {
+        // 同一增量连续重复过多（字符种类足够多也不该继续等）
+        let reason = AgentLoop::detect_degenerate_thinking(120, 30, DEGENERATE_THINKING_MAX_REPEAT)
+            .expect("连续重复超限应判定为退化");
+        assert!(reason.contains("连续重复"), "原因应说明重复次数: {}", reason);
+    }
+
+    #[test]
+    fn test_detect_degenerate_thinking_normal_thinking_not_flagged() {
+        // 正常人类可读的长思考（不同字符远超阈值）不应误判
+        let text = "用户问的是当前使用的模型名称。我应该直接回答模型名，不需要调用任何工具，\
+                    也不必参考示例中的配置文件搜索任务。请保持简短、准确、不要发散。";
+        let total = text.chars().count() * 20;
+        let distinct = text.chars().collect::<std::collections::HashSet<_>>().len();
+        assert!(distinct > DEGENERATE_THINKING_MAX_DISTINCT_CHARS);
+        assert_eq!(AgentLoop::detect_degenerate_thinking(total, distinct, 3), None);
+
+        // 英文正常思考同理
+        let en = "The user is asking for the current model name. I should answer directly \
+                  without calling any tools, and keep the reply short and accurate.";
+        let en_total = en.chars().count() * 20;
+        let en_distinct = en.chars().collect::<std::collections::HashSet<_>>().len();
+        assert_eq!(AgentLoop::detect_degenerate_thinking(en_total, en_distinct, 1), None);
+
+        // 长度未达下限时，即使字符种类很少也不熔断（避免长连接抖动期误杀）
+        assert_eq!(
+            AgentLoop::detect_degenerate_thinking(
+                DEGENERATE_THINKING_MIN_LEN - 1,
+                2,
+                5
+            ),
+            None
+        );
+    }
+
+    // ── v1.0.389：auto_review 触发门槛（本轮是否有写操作） ──
+
+    /// 门槛条件：`auto_review && subagent_manager.is_some() && task_mutation_observed
+    /// && !content.trim().is_empty()`（见 `step_decide`）。纯问答不再触发审查，
+    /// 已在 `test_task_mutation_observed_uses_write_tool_names` 中覆盖名单口径。
+    #[test]
+    fn test_task_mutation_observed_uses_write_tool_names() {
+        // auto_review 门槛依赖 MUTATING_TOOL_NAMES 的口径：只读工具不得置位
+        for write_tool in ["edit_file", "write_file", "delete_file", "move_file"] {
+            assert!(
+                MUTATING_TOOL_NAMES.contains(&write_tool),
+                "写工具 {} 应在名单内",
+                write_tool
+            );
+        }
+        for read_tool in ["read_file", "search_files", "list_directory", "run_command"] {
+            assert!(
+                !MUTATING_TOOL_NAMES.contains(&read_tool),
+                "只读工具 {} 不应在写工具名单内（否则纯问答会误触发审查）",
+                read_tool
+            );
+        }
     }
 
     #[test]
