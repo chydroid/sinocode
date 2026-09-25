@@ -316,6 +316,16 @@ pub fn record_usage(
 
 /// 追加一条任意约束的用量记录（含 turn 标记），供路径复用
 fn append_record(rec: &DailyUsageRecord) -> Option<AppendReceipt> {
+    // v1.0.392：测试隔离。cargo test 下只有显式把 CNCODER_HOME 指向 tempdir 的
+    // 用量核算自测才允许落盘；其他 crate/模块里跑 agent 流程产生的 mock usage
+    // （prompt=10/completion=20 等）此前会写进真实 ~/.cncoder/usage 账本，
+    // 污染仪表盘的今日/本月统计（实测当日 40 条记录中 28 条是测试 mock）。
+    // 生产构建不受 cfg(test) 影响。
+    #[cfg(test)]
+    if std::env::var("CNCODER_HOME").is_err() {
+        return None;
+    }
+
     let day = today_string();
     let dir = usage_dir();
     let path = dir.join(format!("{}.jsonl", day));

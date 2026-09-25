@@ -25,7 +25,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::token_counter::TokenCounter;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::types::{
-    ChatMessage, ChatRequest, FunctionCall, MessageContent, ToolCall, ToolDefinition,
+    ChatMessage, ChatRequest, FunctionCall, MessageContent, ToolCall, ToolDefinition, Usage,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -4109,9 +4109,18 @@ impl ContextManager {
 
         // R27-FIX: 传入真实对话消息（与此前 compact_with_llm 签名变更保持一致），
         // 确保 LLM 摘要基于实际对话而非 builder 中的系统提示词。
-        let _llm_ok = ctx
+        let (_llm_ok, llm_usage) = ctx
             .compact_with_llm(messages, provider, provider.default_model(), directives, None)
             .await?;
+        // v1.0.392：压缩调用同样计费，记入全局用量账本（此路径无 AgentLoop 归属）
+        if let Some(u) = llm_usage {
+            crate::agent::record_aux_usage(
+                "compaction-direct",
+                provider.default_model(),
+                provider.provider_type(),
+                &u,
+            );
+        }
         let compacted: Vec<ChatMessage> = ctx
             .compacted_messages()
             .into_iter()
@@ -4159,7 +4168,7 @@ impl ContextManager {
         directives: &str,
         // 保留在签名中以稳定调用方接口（压缩请求不传工具，强制纯文本输出）
         _tools: Option<&[ToolDefinition]>,
-    ) -> CoreResult<bool> {
+    ) -> CoreResult<(bool, Option<Usage>)> {
         // ── 1. 准备工作：提取待压缩消息 + 读取已有摘要（迭代式） ──
         // 过滤掉 system / fewshot / 已有的 summary 信封（避免递归嵌套）
         let to_summarize: Vec<&ChatMessage> = messages
@@ -4173,7 +4182,7 @@ impl ContextManager {
 
         if to_summarize.is_empty() {
             debug!("compact_with_llm: 无待压缩消息，跳过");
-            return Ok(false);
+            return Ok((false, None));
         }
 
         let previous_summary = self
@@ -4228,7 +4237,7 @@ impl ContextManager {
             Err(e) => {
                 warn!("compact_with_llm: LLM 调用失败，回退规则式压缩: {}", e);
                 self.compacted_summary = None;
-                return Ok(false);
+                return Ok((false, None));
             }
         };
 
@@ -4238,7 +4247,7 @@ impl ContextManager {
             None => {
                 warn!("compact_with_llm: 空响应，回退规则式压缩");
                 self.compacted_summary = None;
-                return Ok(false);
+                return Ok((false, None));
             }
         };
 
@@ -4249,7 +4258,7 @@ impl ContextManager {
                 max_tokens
             );
             self.compacted_summary = None;
-            return Ok(false);
+            return Ok((false, None));
         }
 
         // 拒绝 LLM 调用工具（Pi 检查 toolCall）
@@ -4261,7 +4270,7 @@ impl ContextManager {
             _ => {
                 warn!("compact_with_llm: 摘要响应无有效文本");
                 self.compacted_summary = None;
-                return Ok(false);
+                return Ok((false, None));
             }
         }
 
@@ -4276,7 +4285,8 @@ impl ContextManager {
         // finalize 内部会做：摘要 + 用户消息摘录 + verbatim tail 裁剪 + 重建 builder
         self.finalize_llm_compaction(messages, summary_text, is_incremental, None);
 
-        Ok(true)
+        // v1.0.392：回传本次压缩调用的真实 usage，供调用方计入任务统计/用量账本
+        Ok((true, Some(response.usage)))
     }
 
     /// 序列化对话为纯文本（Pi 的 serializeConversation 等效）
@@ -4859,6 +4869,14 @@ async fn generate_turn_digest(
         .chat(request)
         .await
         .map_err(|e| CoreError::ModelError(format!("{}", e)))?;
+    // v1.0.392：后台 turn digest 也是计费调用，记入全局用量账本
+    // （spawn 任务脱离 AgentLoop，无法回写会话统计；至少保证仪表盘不漏账）
+    crate::agent::record_aux_usage(
+        "turn-digest",
+        model,
+        provider.provider_type(),
+        &response.usage,
+    );
     Ok(response
         .choices
         .into_iter()
@@ -8167,7 +8185,7 @@ mod tests {
         messages.push(ChatMessage::user("任务：执行测试"));
         messages.push(ChatMessage::assistant("z".repeat(4_000))); // ≈1K token
 
-        let ok = ctx
+        let (ok, _usage) = ctx
             .compact_with_llm(&messages, provider.as_ref(), "test-model", "", None)
             .await
             .unwrap();
@@ -8297,7 +8315,7 @@ mod tests {
         messages.push(ChatMessage::assistant("z".repeat(4_000)));
 
         let tools = vec![tool_def("read_file"), tool_def("write_file")];
-        let ok = ctx
+        let (ok, _usage) = ctx
             .compact_with_llm(&messages, provider.as_ref(), "test-model", "", Some(&tools))
             .await
             .unwrap();
@@ -8322,7 +8340,7 @@ mod tests {
             ChatMessage::user("你好"),
             ChatMessage::assistant("你好！"),
         ];
-        let ok = ctx
+        let (ok, _usage) = ctx
             .compact_with_llm(&messages, noop_provider().as_ref(), "test-model", "", None)
             .await
             .unwrap();

@@ -1,3 +1,16 @@
+## [CLI/GUI 1.0.392] - 2026-09-25
+
+### Summary of changes
+
+- **修复任务总结「📊 本轮对话：输入 X / 输出 Y」系统性少算的问题**（用户质疑 token 统计准确性后的专项核查结论：主干口径正确，但存在 4 类确定性漏算，实测当日用量账本中多轮对话 prompt/completion 整轮为 0）。
+  - **统一账单口径**：新增 `Usage::billable_input_tokens(provider)`。Anthropic 协议下 `input_tokens` 与 `cache_read_input_tokens`/`cache_creation_input_tokens` 是**并列三块**（此前三处累加点都只加了第一块，缓存命中越多的会话少算越严重）；OpenAI/DeepSeek/通义/智谱等协议下 `prompt_tokens` **已包含**缓存命中，直接使用不得翻倍。主推理三处累加点（`run_single`、`step_decide` 的 Continue/Final 分支）统一走新记账方法 `account_inference_usage`，前端逐轮事件透出的 `prompt_tokens` 与最终 SessionStats 同口径，逐轮累加与总结覆盖值不再打架。
+  - **子代理 token 回流**：子代理（task / run_subagents_parallel）独立子进程/内联循环跑出来的全部 token 此前**完全不计入**父会话总结。`SubagentResult` 新增 `input_tokens_used`/`output_tokens_used`（`#[serde(default)]`，旧 worker JSON 完全兼容，`tokens_used` 保留为两者之和）；inline/fork 两条执行链按账单口径分别累计并透传，父 agent 收到结果后累加进任务统计（fork 路径对旧版 worker 的仅有总数无拆分字段做了不漏总量的兼容处理）。
+  - **流式无 usage 轮次估算兜底**：内置 provider 默认不发 `stream_options.include_usage`（规避国内聚合网关误导性 400），部分网关流式末块因此不回 usage，整轮 token 直接归零。现对 OpenAI 兼容协议增加**官方端点 host 白名单**（api.openai.com / api.deepseek.com / SiliconFlow / OpenRouter / Together / Fireworks / Groq / Mistral / xAI / DashScope compatible-mode / 智谱 / 火山方舟 / Moonshot 等）默认开启 include_usage 拿精确用量，既有「400 自动移除参数并重试、此后永久降级」机制对白名单同样生效；聚合网关维持不发，收不到 usage 时按「输入=上下文静态估算+工具 schema、输出=本轮产出字符/4」**只补任务统计、不写权威账本**，并打 warn 日志标明估算来源。
+  - **辅助模型调用计入**：LLM 上下文压缩（compaction）、/recap 会话回顾、Goal Gate Judge 评审、后台 turn-digest 摘要此前 usage 全部丢弃。任务内调用经 `account_aux_usage` 同时进任务统计与用量账本；脱离 AgentLoop 的后台 digest/独立压缩流程经 `record_aux_usage`（source=`aux:<kind>`）至少进全局账本，仪表盘今日/本月统计不再漏掉这些真实计费请求。`compact_with_llm` 签名改为回传 `(bool, Option<Usage>)`。
+- **估费修复**：`estimate_cost_with_cache` 增加 provider 参数——Anthropic 缓存读按 10%、缓存写按 125% 计价；OpenAI 系缓存命中已含在 prompt 全价中，此前又对 cache 字段加价 10% 构成重复计费，现该部分一律为 0。顺带修正定价表单元测试长期失效的问题：旧断言是无 `abs` 的单边比较（`cost - 期望值 < 0.001`），费用小 1000 倍时也恒为真，改为绝对误差断言。
+- **测试账本隔离**：`cargo test` 中未显式将 `CNCODER_HOME` 指向临时目录的 mock 调用（prompt=10/completion=20）此前写入真实 `~/.cncoder/usage` 账本污染仪表盘（实测当日 40 条记录中 28 条是测试 mock）。`append_record` 增加测试守卫：仅用量核算自测（已设临时 CNCODER_HOME）允许落盘，生产构建不受影响。
+- **工程质量**：新增回归测试覆盖账单口径（Anthropic 三块相加/OpenAI 不翻倍）、缓存计价 provider 差异、估算兜底 state 累加、`SubagentResult` 新旧 JSON 兼容；`ProviderType` 相关调用点消除歧义 Clone。`cargo test --workspace` 全绿（cncoder-core 1996 项、cncoder-models 235 项等全套件零失败），`cargo clippy --workspace --all-targets` 零警告，前端 `tsc --noEmit` 通过。
+
 ## [CLI/GUI 1.0.391] - 2026-09-25
 
 ### Summary of changes

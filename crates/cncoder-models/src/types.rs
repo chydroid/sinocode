@@ -733,6 +733,30 @@ impl Usage {
             self.cache_read_input_tokens = cached_tokens;
         }
     }
+
+    /// 账单口径的输入 Token 数（本次请求实际发送给模型、厂商按输入计费的全部 token）。
+    ///
+    /// 不同厂商对缓存字段的口径不同，直接累加 `prompt_tokens` 会在部分协议下漏算：
+    /// - **Anthropic 协议**：`input_tokens` 与 `cache_read_input_tokens` /
+    ///   `cache_creation_input_tokens` 是**并列三块**，总输入 = 三者之和
+    ///   （缓存读取按 ~10% 计费、缓存写入按 125% 计费，但都是本次发送的输入 token）。
+    /// - **OpenAI / DeepSeek 等协议**：`prompt_tokens` **已包含**缓存命中部分
+    ///   （`prompt_tokens_details.cached_tokens` / `prompt_cache_hit_tokens` 是其子集），
+    ///   直接使用即可，再加缓存字段会翻倍。
+    ///
+    /// 任务总结 / 用量账本统一使用本方法，保证展示值与厂商账单口径一致。
+    pub fn billable_input_tokens(&self, provider: crate::provider::ProviderType) -> u64 {
+        use crate::provider::ProviderType;
+        let base = self.prompt_tokens as u64;
+        match provider {
+            ProviderType::Anthropic => {
+                base + self.cache_read_input_tokens as u64
+                    + self.cache_creation_input_tokens as u64
+            }
+            // OpenAI/DeepSeek/Qwen/智谱/Ollama 等：prompt_tokens 已含缓存命中
+            _ => base,
+        }
+    }
 }
 
 /// 为 Usage 实现自定义 Deserialize，统一处理 OpenAI/Anthropic 的 cache 字段
@@ -1340,5 +1364,55 @@ mod tests {
         assert_eq!(tc.function.name, "list_files");
         assert_eq!(tc.function.arguments, "{\"path\": \".\"}");
         assert!(!tc.id.is_empty() && !tc.function.name.is_empty());
+    }
+
+    /// v1.0.392：账单口径输入 token 回归。
+    /// Anthropic 三块并列必须相加；OpenAI 系 prompt_tokens 已含缓存命中，不得翻倍。
+    #[test]
+    fn test_billable_input_tokens_by_provider() {
+        use crate::provider::ProviderType;
+
+        // Anthropic：input=900 + cache_read=10000 + cache_creation=500 = 11400
+        let anthropic = Usage {
+            prompt_tokens: 900,
+            completion_tokens: 300,
+            total_tokens: 1200,
+            cache_read_input_tokens: 10_000,
+            cache_creation_input_tokens: 500,
+        };
+        assert_eq!(
+            anthropic.billable_input_tokens(ProviderType::Anthropic),
+            11_400
+        );
+
+        // OpenAI：prompt_tokens=10900 已包含 cached_tokens=10000（映射在 cache_read
+        // 字段中），账单口径必须仍为 10900，不能再加缓存部分。
+        let openai = Usage {
+            prompt_tokens: 10_900,
+            completion_tokens: 300,
+            total_tokens: 11_200,
+            cache_read_input_tokens: 10_000,
+            cache_creation_input_tokens: 0,
+        };
+        assert_eq!(openai.billable_input_tokens(ProviderType::OpenAI), 10_900);
+        assert_eq!(
+            openai.billable_input_tokens(ProviderType::DeepSeek),
+            10_900
+        );
+        assert_eq!(openai.billable_input_tokens(ProviderType::Qwen), 10_900);
+
+        // 无缓存时两协议口径一致
+        let no_cache = Usage {
+            prompt_tokens: 500,
+            completion_tokens: 100,
+            total_tokens: 600,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+        };
+        assert_eq!(
+            no_cache.billable_input_tokens(ProviderType::Anthropic),
+            500
+        );
+        assert_eq!(no_cache.billable_input_tokens(ProviderType::OpenAI), 500);
     }
 }

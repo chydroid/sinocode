@@ -1619,10 +1619,35 @@ impl ModelProvider for OpenAiProvider {
             body["temperature"] = serde_json::json!(round_temperature(temperature));
         }
 
-        // 默认不发送 stream_options（国内聚合网关普遍不识别此参数，会返回误导性 400）。
-        // 仅当该 Provider 显式声明 send_stream_options=true 时才发送（用于精确 Token 统计）。
-        // 自动探测（stream_options_ok）保留：万一显式开启后被网关拒绝，会自动降级不再发送。
-        if self.stream_options_ok.load(Ordering::Relaxed) && self.config.send_stream_options {
+        // v1.0.392：默认不发送 stream_options（国内聚合网关普遍不识别此参数，会返回
+        // 误导性 400）；但对已知兼容的官方/主流端点默认开启，以拿到精确的末帧 usage，
+        // 否则这些协议下流式轮次的 token 统计整轮归零（只能靠上层粗估兜底）。
+        // 优先级：Provider 显式配置 send_stream_options > host 白名单；
+        // 自动探测（stream_options_ok）对任意来源的开启都生效，遇 400 即永久降级。
+        const STREAM_USAGE_HOST_ALLOWLIST: &[&str] = &[
+            "api.openai.com",
+            "api.deepseek.com",
+            "api.siliconflow.cn",
+            "api.siliconflow.com",
+            "openrouter.ai",
+            "api.together.xyz",
+            "api.fireworks.ai",
+            "api.groq.com",
+            "api.mistral.ai",
+            "api.x.ai",
+            "dashscope.aliyuncs.com",
+            "open.bigmodel.cn",
+            "ark.cn-beijing.volces.com",
+            "ark.volces.com",
+            "api.moonshot.cn",
+            "api.moonshot.ai",
+        ];
+        let host_allows_stream_usage = STREAM_USAGE_HOST_ALLOWLIST
+            .iter()
+            .any(|h| self.config.base_url.to_lowercase().contains(h));
+        if self.stream_options_ok.load(Ordering::Relaxed)
+            && (self.config.send_stream_options || host_allows_stream_usage)
+        {
             body["stream_options"] = serde_json::json!({"include_usage": true});
         }
 

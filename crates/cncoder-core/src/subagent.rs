@@ -344,8 +344,14 @@ pub struct SubagentResult {
     pub agent_type: SubagentType,
     /// 最终文本输出
     pub output: String,
-    /// 使用的 Token 数
+    /// 使用的 Token 总数（= 输入 + 输出，保留以兼容旧字段/IPC 消费方）
     pub tokens_used: usize,
+    /// v1.0.392：输入 Token（账单口径：Anthropic 含缓存读取/创建）
+    #[serde(default)]
+    pub input_tokens_used: usize,
+    /// v1.0.392：输出 Token
+    #[serde(default)]
+    pub output_tokens_used: usize,
     /// 执行的迭代次数
     pub iterations: usize,
     /// 是否成功完成
@@ -712,7 +718,8 @@ impl SubagentManager {
         }
 
         match result {
-            Ok((output, tokens_used, iterations)) => {
+            Ok((output, input_tokens_used, output_tokens_used, iterations)) => {
+                let tokens_used = input_tokens_used.saturating_add(output_tokens_used);
                 // v1.0.327 兜底：任何路径返回的空白输出都不得标记成功，
                 // 防止父代理收到"✅ 成功"却无任何发现（真实事故：3 个子代理空输出成功）
                 if output.trim().is_empty() {
@@ -727,6 +734,8 @@ impl SubagentManager {
                         agent_type: config.agent_type,
                         output: String::new(),
                         tokens_used,
+                        input_tokens_used,
+                        output_tokens_used,
                         iterations,
                         success: false,
                         error: Some(msg),
@@ -743,6 +752,8 @@ impl SubagentManager {
                     agent_type: config.agent_type,
                     output,
                     tokens_used,
+                    input_tokens_used,
+                    output_tokens_used,
                     iterations,
                     success: true,
                     error: None,
@@ -762,6 +773,8 @@ impl SubagentManager {
                     agent_type: config.agent_type,
                     output: String::new(),
                     tokens_used: 0,
+                    input_tokens_used: 0,
+                    output_tokens_used: 0,
                     iterations: 0,
                     success: false,
                     error: Some(e.to_string()),
@@ -896,6 +909,8 @@ impl SubagentManager {
                         agent_type: SubagentType::General,
                         output: String::new(),
                         tokens_used: 0,
+                        input_tokens_used: 0,
+                        output_tokens_used: 0,
                         iterations: 0,
                         success: false,
                         error: Some(e.to_string()),
@@ -917,6 +932,8 @@ impl SubagentManager {
                         agent_type: SubagentType::General,
                         output: String::new(),
                         tokens_used: 0,
+                        input_tokens_used: 0,
+                        output_tokens_used: 0,
                         iterations: 0,
                         success: false,
                         error: Some(format!("任务 join 失败: {}", e)),
@@ -1152,7 +1169,7 @@ impl SubagentManager {
         id: &str,
         config: &SubagentConfig,
         task: &str,
-    ) -> CoreResult<(String, usize, usize)> {
+    ) -> CoreResult<(String, usize, usize, usize)> {
         match &config.execution_mode {
             SubagentExecutionMode::Fork => {
                 info!("子代理 [{}] 使用 Fork 模式执行", id);
@@ -1175,7 +1192,7 @@ impl SubagentManager {
         id: &str,
         config: &SubagentConfig,
         task: &str,
-    ) -> CoreResult<(String, usize, usize)> {
+    ) -> CoreResult<(String, usize, usize, usize)> {
         use std::io::Write;
         use std::process::Stdio;
 
@@ -1301,9 +1318,23 @@ impl SubagentManager {
             )));
         }
 
+        // 兼容旧版 worker（未输出拆分字段）：若拆分均为 0 但总数 >0，
+        // 总量不能漏，整体计入输入（拆分粒度以同版本 worker 为准）。
+        let (input_used, output_used) = if subagent_result.input_tokens_used == 0
+            && subagent_result.output_tokens_used == 0
+            && subagent_result.tokens_used > 0
+        {
+            (subagent_result.tokens_used, 0)
+        } else {
+            (
+                subagent_result.input_tokens_used,
+                subagent_result.output_tokens_used,
+            )
+        };
         Ok((
             subagent_result.output,
-            subagent_result.tokens_used,
+            input_used,
+            output_used,
             subagent_result.iterations,
         ))
     }
@@ -1462,7 +1493,7 @@ impl SubagentManager {
         id: &str,
         config: &SubagentConfig,
         task: &str,
-    ) -> CoreResult<(String, usize, usize)> {
+    ) -> CoreResult<(String, usize, usize, usize)> {
         // 构建系统提示词
         let system_prompt = self.build_system_prompt(config);
 
@@ -1482,6 +1513,10 @@ impl SubagentManager {
         // 获取过滤后的工具定义
         let tools = self.filter_tools(config);
 
+        // v1.0.392：输入/输出分别累计，父代理任务总结才能回流子代理真实用量；
+        // total_tokens 保持为两者之和，继续服务于预算闸门。
+        let mut total_input_tokens = 0usize;
+        let mut total_output_tokens = 0usize;
         let mut total_tokens = 0usize;
         let mut iterations = 0usize;
         let mut total_cost = 0.0f64;
@@ -1649,13 +1684,23 @@ impl SubagentManager {
             let (response, had_thinking) = response;
 
             // 统计 Token 使用（使用 saturating_add 防止溢出）
-            total_tokens = total_tokens.saturating_add(response.usage.total_tokens as usize);
+            // v1.0.392：按账单口径分别累计输入（Anthropic 含缓存三块）/输出
+            let provider_type = self.provider.provider_type();
+            let billed_input =
+                response.usage.billable_input_tokens(provider_type.clone()) as usize;
+            total_input_tokens = total_input_tokens.saturating_add(billed_input);
+            total_output_tokens =
+                total_output_tokens.saturating_add(response.usage.completion_tokens as usize);
+            total_tokens = total_input_tokens.saturating_add(total_output_tokens);
 
             // 累计费用估算（对标 MiMo-Code 子代理资源追踪）
-            if let Some(cost) = crate::agent::estimate_cost(
+            if let Some(cost) = crate::agent::estimate_cost_with_cache(
                 &selected_model,
                 response.usage.prompt_tokens,
                 response.usage.completion_tokens,
+                response.usage.cache_read_input_tokens,
+                response.usage.cache_creation_input_tokens,
+                provider_type,
             ) {
                 total_cost += cost;
             }
@@ -1690,7 +1735,12 @@ impl SubagentManager {
             if tool_calls.is_empty() {
                 if !text.trim().is_empty() {
                     debug!("子代理 [{}] 返回最终回复", id);
-                    return Ok((text, total_tokens, iterations + 1));
+                    return Ok((
+                        text,
+                        total_input_tokens,
+                        total_output_tokens,
+                        iterations + 1,
+                    ));
                 }
 
                 // v1.0.327 核心守门：空内容 + 无工具调用不能当作"成功完成"。
@@ -1834,12 +1884,18 @@ impl SubagentManager {
                         max_tok = config.max_tokens,
                         out = final_output,
                     ),
-                    total_tokens,
+                    total_input_tokens,
+                    total_output_tokens,
                     iterations,
                 ));
             }
         }
-        Ok((final_output, total_tokens, iterations))
+        Ok((
+            final_output,
+            total_input_tokens,
+            total_output_tokens,
+            iterations,
+        ))
     }
 
     /// 聚合子代理对话历史中所有 assistant 的非空正文，作为"阶段性发现"保全。
@@ -2661,6 +2717,8 @@ mod tests {
             agent_type: SubagentType::Explore,
             output: "探索结果".to_string(),
             tokens_used: 100,
+            input_tokens_used: 80,
+            output_tokens_used: 20,
             iterations: 5,
             success: true,
             error: None,
@@ -2690,6 +2748,8 @@ mod tests {
             agent_type: SubagentType::General,
             output: String::new(),
             tokens_used: 50,
+            input_tokens_used: 40,
+            output_tokens_used: 10,
             iterations: 3,
             success: false,
             error: Some("执行超时".to_string()),
@@ -2700,6 +2760,13 @@ mod tests {
         let deserialized: SubagentResult = serde_json::from_str(&json).unwrap();
         assert!(!deserialized.success);
         assert_eq!(deserialized.error, Some("执行超时".to_string()));
+
+        // v1.0.392：旧版 JSON（无 input/output 拆分字段）必须能反序列化，默认 0
+        let legacy_json = r#"{"id":"old","name":"n","agent_type":"general","output":"o","tokens_used":42,"iterations":2,"success":true,"error":null,"duration_ms":1}"#;
+        let legacy: SubagentResult = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.tokens_used, 42);
+        assert_eq!(legacy.input_tokens_used, 0);
+        assert_eq!(legacy.output_tokens_used, 0);
     }
 
     // ── SubagentPermission 测试 ──

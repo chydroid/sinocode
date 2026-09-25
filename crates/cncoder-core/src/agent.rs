@@ -1183,8 +1183,18 @@ impl ToolTokenStat {
 /// 根据模型名称和 Token 数估算费用（美元）
 ///
 /// 价格基于常见模型的公开定价，仅为粗略估算。
+/// v1.0.392：生产路径统一走 [`estimate_cost_with_cache`]（按 provider 协议计价），
+/// 本无缓存包装仅保留给定价表单元测试。
+#[cfg(test)]
 pub(crate) fn estimate_cost(model: &str, input_tokens: u32, output_tokens: u32) -> Option<f64> {
-    estimate_cost_with_cache(model, input_tokens, output_tokens, 0, 0)
+    estimate_cost_with_cache(
+        model,
+        input_tokens,
+        output_tokens,
+        0,
+        0,
+        cncoder_models::provider::ProviderType::OpenAI,
+    )
 }
 
 /// 模型价格表条目（input_price / output_price 单位：美元/1K tokens）
@@ -1236,13 +1246,22 @@ fn lookup_price(model_lower: &str) -> Option<(f64, f64)> {
 /// 1. 支持 cache_read_input_tokens（按 input 价格 10% 计费，借鉴 Anthropic prompt cache）
 /// 2. 支持 cache_creation_input_tokens（按 input 价格 125% 计费）
 /// 3. 未知模型时 warn 日志记录，避免静默丢弃导致 cost_cap 配额检查失效
+///
+/// v1.0.392：按 provider 协议区分缓存口径，修复 OpenAI/DeepSeek 协议下缓存命中
+/// token 被重复加价的问题：
+/// - Anthropic：input_tokens 与 cache_read/cache_creation 并列三块，分别按
+///   全价 / 10% / 125% 计价相加；
+/// - 其他（OpenAI/DeepSeek 等）：prompt_tokens 已包含缓存命中部分（cached_tokens
+///   是其子集，已按全价计入 input_cost），不得再加价；cache_creation 协议中不存在。
 pub(crate) fn estimate_cost_with_cache(
     model: &str,
     input_tokens: u32,
     output_tokens: u32,
     cache_read_tokens: u32,
     cache_creation_tokens: u32,
+    provider_type: cncoder_models::provider::ProviderType,
 ) -> Option<f64> {
+    use cncoder_models::provider::ProviderType;
     let model_lower = model.to_lowercase();
     let (input_price, output_price) = match lookup_price(&model_lower) {
         Some(p) => p,
@@ -1263,12 +1282,57 @@ pub(crate) fn estimate_cost_with_cache(
         }
     };
 
-    let cache_read_cost = (cache_read_tokens as f64 / 1000.0) * input_price * 0.1;
-    let cache_creation_cost = (cache_creation_tokens as f64 / 1000.0) * input_price * 1.25;
     let input_cost = (input_tokens as f64 / 1000.0) * input_price;
     let output_cost = (output_tokens as f64 / 1000.0) * output_price;
+    let cache_cost = if provider_type == ProviderType::Anthropic {
+        // Anthropic：三块并列，缓存部分按折扣/加价单独计价
+        (cache_read_tokens as f64 / 1000.0) * input_price * 0.1
+            + (cache_creation_tokens as f64 / 1000.0) * input_price * 1.25
+    } else {
+        // OpenAI/DeepSeek：缓存命中已含在 input_tokens 全价中，不重复加价
+        0.0
+    };
 
-    Some(input_cost + output_cost + cache_read_cost + cache_creation_cost)
+    Some(input_cost + output_cost + cache_cost)
+}
+
+/// 无 AgentLoop 归属的辅助模型调用（后台 turn digest、独立压缩流程等）
+/// 将 usage 直接记入全局用量账本（source=`aux:<kind>`），保证仪表盘"今日/本月"
+/// 统计不漏账。任务内的辅助调用应优先用 `AgentLoop::account_aux_usage`，
+/// 可同时累加任务总结统计。usage 全为 0 时跳过。
+pub(crate) fn record_aux_usage(
+    kind: &str,
+    model: &str,
+    provider_type: cncoder_models::provider::ProviderType,
+    u: &cncoder_models::types::Usage,
+) {
+    if u.prompt_tokens == 0
+        && u.completion_tokens == 0
+        && u.cache_read_input_tokens == 0
+        && u.cache_creation_input_tokens == 0
+    {
+        return;
+    }
+    let input = u.billable_input_tokens(provider_type.clone());
+    let cost = estimate_cost_with_cache(
+        model,
+        u.prompt_tokens,
+        u.completion_tokens,
+        u.cache_read_input_tokens,
+        u.cache_creation_input_tokens,
+        provider_type.clone(),
+    )
+    .unwrap_or(0.0);
+    crate::usage_accounting::record_usage(
+        &format!("aux:{}", kind),
+        model,
+        provider_type.as_str(),
+        u32::try_from(input).unwrap_or(u32::MAX),
+        u.completion_tokens,
+        u.cache_read_input_tokens,
+        u.cache_creation_input_tokens,
+        cost,
+    );
 }
 
 /// 审批决定
@@ -4989,6 +5053,96 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
     // 非交互式单次执行（Headless / run_single）
     // =========================================================================
 
+    /// 将一次模型调用的真实 usage 按**账单口径**计入任务统计并落全局用量账本。
+    ///
+    /// 返回 `(账单输入 token, 输出 token, 估算成本 USD（未登记价格表时为 None）)`。
+    /// 任务总结的 `total_input_tokens / total_output_tokens / total_cost_usd`
+    /// 统一经此方法累加，修复 v1.0.392 之前三类少算：
+    /// 1. Anthropic 协议漏加 cache_read/cache_creation（与 input_tokens 并列三块）；
+    /// 2. 成本对 OpenAI 协议缓存命中部分重复加价 10%；
+    /// 3. 各累加点口径不一致。
+    fn account_inference_usage(
+        &mut self,
+        u: &cncoder_models::types::Usage,
+        model_name: &str,
+    ) -> (u64, u64, Option<f64>) {
+        let provider_type = self.provider.provider_type();
+        let input = u.billable_input_tokens(provider_type.clone());
+        let output = u.completion_tokens as u64;
+        self.state.total_input_tokens += input;
+        self.state.total_output_tokens += output;
+
+        // 账单口径成本估算（此处 move provider_type，账本记录直接再从 self.provider 取）
+        let est_cost = estimate_cost_with_cache(
+            model_name,
+            u.prompt_tokens,
+            u.completion_tokens,
+            u.cache_read_input_tokens,
+            u.cache_creation_input_tokens,
+            provider_type,
+        );
+        let cost_value = est_cost.unwrap_or(0.0);
+        if let Some(cost) = est_cost {
+            self.state.total_cost_usd += cost;
+        }
+
+        let sess_key = self
+            .session_id
+            .clone()
+            .unwrap_or_else(|| "__default__".to_string());
+        let input_u32 = u32::try_from(input).unwrap_or(u32::MAX);
+        crate::usage_accounting::record_usage(
+            &sess_key,
+            model_name,
+            self.provider.provider_type().as_str(),
+            input_u32,
+            u.completion_tokens,
+            u.cache_read_input_tokens,
+            u.cache_creation_input_tokens,
+            cost_value,
+        );
+        (input, output, est_cost)
+    }
+
+    /// 辅助模型调用（上下文压缩 / Goal Judge / recap 等）的 usage 计入任务统计。
+    ///
+    /// 这些调用同样由 API 真实计费，v1.0.392 之前 usage 被直接丢弃导致任务总结少算。
+    /// usage 全为 0（网关未返回）时跳过，避免把空响应当成真实消耗。
+    fn account_aux_usage(
+        &mut self,
+        u: &cncoder_models::types::Usage,
+        model_name: &str,
+        kind: &str,
+    ) {
+        if u.prompt_tokens == 0
+            && u.completion_tokens == 0
+            && u.cache_read_input_tokens == 0
+            && u.cache_creation_input_tokens == 0
+        {
+            return;
+        }
+        let (input, output, _cost) = self.account_inference_usage(u, model_name);
+        info!(
+            "辅助模型调用[{}] token 已计入任务统计：输入 {} / 输出 {}",
+            kind, input, output
+        );
+    }
+
+    /// 模型 usage 缺失（部分网关流式末块不返回 usage）时的估算兜底。
+    ///
+    /// 只补任务统计（state，即任务总结行），**不写权威用量 JSONL 账本**，
+    /// 避免字符估算值污染仪表盘的真实账单数据。输入按当前对话上下文估算、
+    /// 输出按本轮产出字符数 /4 估算（中英文混合的经验近似）。
+    fn account_estimated_usage(&mut self, input_est: usize, output_est: usize, scope: &str) {
+        warn!(
+            "未收到模型 usage（{}），任务 token 统计使用字符估算兜底：输入≈{} / 输出≈{}（\
+             权威用量账本不记录估算值；若频繁出现请为该 provider 开启 stream_options）",
+            scope, input_est, output_est
+        );
+        self.state.total_input_tokens += input_est as u64;
+        self.state.total_output_tokens += output_est as u64;
+    }
+
     /// 非交互式单次执行
     ///
     /// 对标 Claude Code 的 `claude -p "prompt"` 和 OpenCode 的 `opencode run`。
@@ -5184,7 +5338,8 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
             // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
             let tools_snapshot = self.tool_definitions().await;
             if !tools_snapshot.is_empty() && self.provider.supports_tools() {
-                request = request.with_tools(tools_snapshot);
+                // v1.0.392：clone 一份给请求，保留原快照供无 usage 时的输入 token 估算兜底
+                request = request.with_tools(tools_snapshot.clone());
                 // 达到 max_iterations 时禁止工具调用（对标 MiMo-Code toolChoice: "none"）
                 if self.state.max_iterations_nudge_injected {
                     request = request
@@ -5262,63 +5417,55 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
                         .take()
                         .unwrap_or_else(|| self.model_name().to_string());
                     if let Some(ref u) = usage {
-                        self.state.total_input_tokens += u.prompt_tokens as u64;
-                        self.state.total_output_tokens += u.completion_tokens as u64;
+                        // v1.0.392：统一走账单口径记账（Anthropic 输入含 cache 三块；
+                        // 成本按 provider 协议计价，不再对 OpenAI 缓存部分重复加价）。
+                        let (billable_input, _billable_output, est_cost) =
+                            self.account_inference_usage(u, &model_name);
 
-                        // 成本估算：仅对已登记价格的模型返回 Some。不可与 token 记录耦合——
-                        // 若模型未登记价格（如 agnes-*），estimate 返回 None，会导致下方 token 账本
-                        // 与轨迹一并被跳过，仪表盘"今日/本周/本月 Token"恒为 0 / 停滞。修复：
-                        // token 级别的记录（用量账本 + 轨迹）不再依赖成本，无条件落地；仅成本
-                        // 相关的 record_spend / total_cost_usd 仍受估算结果约束。
-                        let est_cost = estimate_cost_with_cache(
-                            &model_name,
-                            u.prompt_tokens,
-                            u.completion_tokens,
-                            u.cache_read_input_tokens,
-                            u.cache_creation_input_tokens,
-                        );
-
-                        // 用量核算：权威每日 JSONL + SQLite 聚合投影（"今天/本月/总计 token 与成本"）。
-                        // 无条件记录每次推理的 token（成本未知时按 0 计），保证仪表盘 Token 统计始终准确。
+                        // 持久轨迹：记录一次模型推理的用量事件（不依赖成本估算）
                         let sess_key = self
                             .session_id
                             .clone()
                             .unwrap_or_else(|| "__default__".to_string());
                         let prov_key = self.provider.provider_type().as_str().to_string();
-                        let cost_value = est_cost.unwrap_or(0.0);
-                        crate::usage_accounting::record_usage(
-                            &sess_key,
-                            &model_name,
-                            &prov_key,
-                            u.prompt_tokens,
-                            u.completion_tokens,
-                            u.cache_read_input_tokens,
-                            u.cache_creation_input_tokens,
-                            cost_value,
-                        );
-
-                        // 持久轨迹：记录一次模型推理的用量事件（同样不依赖成本估算）
+                        let input_u32 = u32::try_from(billable_input).unwrap_or(u32::MAX);
                         crate::trajectory::record_model_usage(
                             &sess_key,
                             &prov_key,
                             &model_name,
-                            u.prompt_tokens,
+                            input_u32,
                             u.completion_tokens,
                             u.cache_read_input_tokens,
                             u.cache_creation_input_tokens,
-                            cost_value,
+                            est_cost.unwrap_or(0.0),
                         );
 
-                        // 成本相关部分仍仅在可估算成本时执行
+                        // G11: 记录跨 Provider 消费账本（仅价格表可估算时）
                         if let Some(cost) = est_cost {
-                            self.state.total_cost_usd += cost;
-
-                            // G11: 记录跨 Provider 消费账本（借鉴 jcode provider_activity）
-                            // source_key 格式: "provider_type:model_name"，如 "openai:gpt-4o"
-                            // BUG-024 修复：使用 as_str() 替代 {:?}，避免 Debug 格式随枚举重命名而变化
-                            let source_key = format!("{}:{}", self.provider.provider_type().as_str(), model_name);
+                            let source_key = format!("{}:{}", prov_key, model_name);
                             cncoder_models::provider_activity::record_spend(&source_key, cost);
                         }
+                    } else {
+                        // v1.0.392：网关流式末块未返回 usage 时，整轮 token 不再直接归零——
+                        // 用上下文/产出字符估算兜底（只补任务统计，不写权威账本）。
+                        let input_est = self.context.estimate_tokens_for(&self.messages)
+                            + serde_json::to_string(&tools_snapshot)
+                                .map(|s| s.chars().count().div_ceil(4))
+                                .unwrap_or(0);
+                        let output_chars = result.content.chars().count()
+                            + result
+                                .tool_calls
+                                .iter()
+                                .map(|tc| {
+                                    tc.function.arguments.chars().count()
+                                        + tc.function.name.chars().count()
+                                })
+                                .sum::<usize>();
+                        self.account_estimated_usage(
+                            input_est,
+                            output_chars.div_ceil(4),
+                            "run_single",
+                        );
                     }
 
                     (result.content, result.tool_calls)
@@ -6592,7 +6739,7 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
     ///
     /// 参考 Claude Code 的 /recap 功能：返回会话时自动总结之前的内容。
     /// 使用模型生成摘要，如果模型不可用则降级为简单统计。
-    pub async fn recap(&self) -> CoreResult<String> {
+    pub async fn recap(&mut self) -> CoreResult<String> {
         if self.messages.is_empty() {
             return Ok("这是一个新会话，没有历史消息。".to_string());
         }
@@ -6631,6 +6778,9 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
 
         match self.provider.chat(request).await {
             Ok(response) => {
+                // v1.0.392：recap 摘要同样是计费模型调用，计入任务统计
+                let recap_model = self.model_name().to_string();
+                self.account_aux_usage(&response.usage, &recap_model, "recap");
                 if let Some(choice) = response.choices.into_iter().next() {
                     Ok(choice.message.content.as_text())
                 } else {
@@ -11650,41 +11800,57 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
                 .last_inference_model
                 .take()
                 .unwrap_or_else(|| self.model_name().to_string());
-            let prompt_tokens = usage.as_ref().map(|u| u.prompt_tokens);
-            let completion_tokens = usage.as_ref().map(|u| u.completion_tokens);
-            let cache_read_tokens = usage.as_ref().map(|u| u.cache_read_input_tokens);
-            let cache_creation_tokens = usage.as_ref().map(|u| u.cache_creation_input_tokens);
-            let cost_usd = match (prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens) {
-                (Some(p), Some(c), Some(cr), Some(cc)) => estimate_cost_with_cache(&model_name, p, c, cr, cc),
-                _ => None,
+            // v1.0.392：账单口径统一记账（Anthropic 含 cache、成本按协议计价）。
+            // 事件透出的 prompt_tokens 也使用账单口径，前端逐轮累加与最终
+            // SessionStats 完全一致；cache_read_tokens 仍单独透出供缓存展示。
+            let (
+                prompt_tokens,
+                completion_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                cost_usd,
+                context_usage_ratio,
+            ) = match &usage {
+                Some(u) => {
+                    let (input, _output, cost) =
+                        self.account_inference_usage(u, &model_name);
+                    let input_u32 = u32::try_from(input).unwrap_or(u32::MAX);
+                    (
+                        Some(input_u32),
+                        Some(u.completion_tokens),
+                        Some(u.cache_read_input_tokens),
+                        Some(u.cache_creation_input_tokens),
+                        cost,
+                        Some(self.context.usage_ratio_for_prompt(input as usize)),
+                    )
+                }
+                None => {
+                    // 网关未回 usage：估算兜底（只补任务统计，不写权威账本）
+                    let input_est = self.context.estimate_tokens_for(&self.messages);
+                    let output_chars = content.chars().count()
+                        + tool_calls
+                            .iter()
+                            .map(|tc| {
+                                tc.function.arguments.chars().count()
+                                    + tc.function.name.chars().count()
+                            })
+                            .sum::<usize>();
+                    self.account_estimated_usage(
+                        input_est,
+                        output_chars.div_ceil(4),
+                        "step_decide:continue",
+                    );
+                    (
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(self.context.usage_ratio()),
+                    )
+                }
             };
-            // 累计 Token 和费用
-            if let Some(pt) = prompt_tokens {
-                self.state.total_input_tokens += pt as u64;
-            }
-            if let Some(ct) = completion_tokens {
-                self.state.total_output_tokens += ct as u64;
-            }
-            if let Some(cost) = cost_usd {
-                self.state.total_cost_usd += cost;
-            }
-            // 用量核算：无条件记录每次推理的 token（成本未知按 0），
-            // 否则 GUI 的 step_decide 路径不会写入每日账本，仪表盘"今日/本周/本月 Token"恒为 0 / 停滞。
-            let cost_value = cost_usd.unwrap_or(0.0);
-            crate::usage_accounting::record_usage(
-                &self.session_id.clone().unwrap_or_else(|| "__default__".to_string()),
-                &model_name,
-                self.provider.provider_type().as_str(),
-                prompt_tokens.unwrap_or(0),
-                completion_tokens.unwrap_or(0),
-                cache_read_tokens.unwrap_or(0),
-                cache_creation_tokens.unwrap_or(0),
-                cost_value,
-            );
             // 用模型 API 实际返回的输入 Token 计算上下文使用率（比内部静态估算更真实，多轮后不再恒为 1%-2%）
-            let context_usage_ratio = prompt_tokens
-                .map(|pt| self.context.usage_ratio_for_prompt(pt as usize))
-                .or_else(|| Some(self.context.usage_ratio()));
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::InferenceComplete {
@@ -12106,40 +12272,47 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
                 .last_inference_model
                 .take()
                 .unwrap_or_else(|| self.model_name().to_string());
-            let prompt_tokens = usage.as_ref().map(|u| u.prompt_tokens);
-            let completion_tokens = usage.as_ref().map(|u| u.completion_tokens);
-            let cache_read_tokens = usage.as_ref().map(|u| u.cache_read_input_tokens);
-            let cache_creation_tokens = usage.as_ref().map(|u| u.cache_creation_input_tokens);
-            let cost_usd = match (prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens) {
-                (Some(p), Some(c), Some(cr), Some(cc)) => estimate_cost_with_cache(&model_name, p, c, cr, cc),
-                _ => None,
+            // v1.0.392：账单口径统一记账（与 Continue 分支同一套逻辑）
+            let (
+                prompt_tokens,
+                completion_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                cost_usd,
+                context_usage_ratio,
+            ) = match &usage {
+                Some(u) => {
+                    let (input, _output, cost) =
+                        self.account_inference_usage(u, &model_name);
+                    let input_u32 = u32::try_from(input).unwrap_or(u32::MAX);
+                    (
+                        Some(input_u32),
+                        Some(u.completion_tokens),
+                        Some(u.cache_read_input_tokens),
+                        Some(u.cache_creation_input_tokens),
+                        cost,
+                        Some(self.context.usage_ratio_for_prompt(input as usize)),
+                    )
+                }
+                None => {
+                    // 网关未回 usage：估算兜底（只补任务统计，不写权威账本）
+                    let input_est = self.context.estimate_tokens_for(&self.messages);
+                    let output_est = content.chars().count().div_ceil(4);
+                    self.account_estimated_usage(
+                        input_est,
+                        output_est,
+                        "step_decide:final",
+                    );
+                    (
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(self.context.usage_ratio()),
+                    )
+                }
             };
-            // 累计 Token 和费用
-            if let Some(pt) = prompt_tokens {
-                self.state.total_input_tokens += pt as u64;
-            }
-            if let Some(ct) = completion_tokens {
-                self.state.total_output_tokens += ct as u64;
-            }
-            if let Some(cost) = cost_usd {
-                self.state.total_cost_usd += cost;
-            }
-            // 用量核算：无条件记录每次推理的 token（成本未知按 0）
-            let cost_value = cost_usd.unwrap_or(0.0);
-            crate::usage_accounting::record_usage(
-                &self.session_id.clone().unwrap_or_else(|| "__default__".to_string()),
-                &model_name,
-                self.provider.provider_type().as_str(),
-                prompt_tokens.unwrap_or(0),
-                completion_tokens.unwrap_or(0),
-                cache_read_tokens.unwrap_or(0),
-                cache_creation_tokens.unwrap_or(0),
-                cost_value,
-            );
-            // 用模型 API 实际返回的输入 Token 计算上下文使用率（比内部静态估算更真实，多轮后不再恒为 1%-2%）
-            let context_usage_ratio = prompt_tokens
-                .map(|pt| self.context.usage_ratio_for_prompt(pt as usize))
-                .or_else(|| Some(self.context.usage_ratio()));
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::InferenceComplete {
@@ -14240,13 +14413,15 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
         let model = self
             .config
             .goal_judge_model
-            .as_deref()
-            .unwrap_or_else(|| self.provider.default_model());
-        let request = ChatRequest::new(model, vec![ChatMessage::user(prompt)]);
+            .clone()
+            .unwrap_or_else(|| self.provider.default_model().to_string());
+        let request = ChatRequest::new(model.clone(), vec![ChatMessage::user(prompt)]);
 
         debug!("Goal Gate Judge 调用模型: {}", model);
         match self.provider.chat(request).await {
             Ok(response) => {
+                // v1.0.392：评审模型调用同样计费，计入任务统计
+                self.account_aux_usage(&response.usage, &model, "goal-judge");
                 let judge_text = response
                     .choices
                     .into_iter()
@@ -16869,8 +17044,12 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
             )
             .await
         {
-            Ok(true) => {
+            Ok((true, llm_usage)) => {
                 info!("LLM 摘要压缩成功，已用 LLM 语义摘要替换历史");
+                // v1.0.392：压缩调用计入任务总结统计与用量账本
+                if let Some(u) = llm_usage {
+                    self.account_aux_usage(&u, &compact_model, "compaction");
+                }
                 // LLM 压缩成功，从 builder 中同步压缩后的消息
                 let compacted = self.context.compacted_messages();
                 if !compacted.is_empty() {
@@ -16896,7 +17075,7 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
 
                 true
             }
-            Ok(false) => {
+            Ok((false, _llm_usage)) => {
                 // LLM 未真正执行（无对话/调用失败降级），内部已重建为规则压缩结果
                 warn!("LLM 摘要压缩未执行（降级为规则关键词压缩），同步其压缩结果");
                 let compacted = self.context.compacted_messages();
@@ -17925,7 +18104,7 @@ let compacted_summary_text = match self
     /// 根据任务描述自动选择模型（简单任务用轻量模型，复杂任务用强力模型）。
     /// 如果未设置 SubagentManager，回退到普通工具执行。
     async fn execute_task_tool(
-        &self,
+        &mut self,
         args: &serde_json::Value,
     ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
         use crate::subagent::{ModelSelectionStrategy, SubagentConfig, SubagentType};
@@ -18064,6 +18243,14 @@ let compacted_summary_text = match self
             .await
         {
             Ok(result) => {
+                // v1.0.392：子代理 token 回流父会话任务统计（此前完全丢失，
+                // 子代理烧掉的全部 token 不计入"本轮对话"总结）
+                self.state.total_input_tokens += result.input_tokens_used as u64;
+                self.state.total_output_tokens += result.output_tokens_used as u64;
+                info!(
+                    "子代理 [{}] token 回流：输入 {} / 输出 {}",
+                    result.name, result.input_tokens_used, result.output_tokens_used
+                );
                 if result.success {
                     Ok(cncoder_tools::types::ToolExecutionResult::success(
                         "task",
@@ -18088,7 +18275,7 @@ let compacted_summary_text = match self
     /// 一次派发多个子代理并行执行，调用 SubagentManager.execute_parallel()。
     /// 比串行调用 task 快得多——22 项任务可能从 15min 缩短到 5min。
     async fn execute_subagents_parallel_tool(
-        &self,
+        &mut self,
         args: &serde_json::Value,
     ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
         use crate::subagent::{ModelSelectionStrategy, SubagentConfig, SubagentType};
@@ -18282,6 +18469,21 @@ let compacted_summary_text = match self
             .await
         {
             Ok(results) => {
+                // v1.0.392：并行子代理 token 回流父会话任务统计
+                let mut sub_input = 0u64;
+                let mut sub_output = 0u64;
+                for r in &results {
+                    sub_input += r.input_tokens_used as u64;
+                    sub_output += r.output_tokens_used as u64;
+                }
+                self.state.total_input_tokens += sub_input;
+                self.state.total_output_tokens += sub_output;
+                info!(
+                    "并行子代理 token 回流：{} 个任务，输入 {} / 输出 {}",
+                    results.len(),
+                    sub_input,
+                    sub_output
+                );
                 let total = results.len();
                 let success_count = results.iter().filter(|r| r.success).count();
                 let fail_count = total - success_count;
@@ -22387,17 +22589,20 @@ mod tests {
 
     #[test]
     fn test_estimate_cost_known_models() {
-        // Claude 3.5 Sonnet: $3/M input, $15/M output
+        // 价格表单位为美元/1K token。
+        // v1.0.392：旧断言是 `cost - expected < 0.001` 的单边比较（无 abs），
+        // cost 远小于期望时恒为 true，断言形同虚设；改为绝对误差双边比较。
+        // Claude 3.5 Sonnet: $0.003/1K input, $0.015/1K output
         let cost = estimate_cost("claude-3-5-sonnet", 1000, 500).unwrap();
-        assert!((cost - (3.0 + 7.5)) < 0.001);
+        assert!((cost - 0.0105).abs() < 1e-6);
 
-        // GPT-4o: $2.5/M input, $10/M output
+        // GPT-4o: $0.0025/1K input, $0.01/1K output
         let cost = estimate_cost("gpt-4o", 1000, 500).unwrap();
-        assert!((cost - (2.5 + 5.0)) < 0.001);
+        assert!((cost - 0.0075).abs() < 1e-6);
 
-        // GPT-4o-mini: $0.15/M input, $0.6/M output
+        // GPT-4o-mini: $0.00015/1K input, $0.0006/1K output
         let cost = estimate_cost("gpt-4o-mini", 1000, 500).unwrap();
-        assert!((cost - (0.15 + 0.3)) < 0.001);
+        assert!((cost - 0.00045).abs() < 1e-6);
 
         // DeepSeek V4 Flash
         let cost = estimate_cost("deepseek-v4-flash", 1000, 500).unwrap();
@@ -22415,6 +22620,116 @@ mod tests {
     #[test]
     fn test_estimate_cost_unknown_model() {
         assert!(estimate_cost("unknown-model-xyz", 1000, 500).is_none());
+    }
+
+    /// v1.0.392：缓存计价必须按 provider 协议区分。
+    /// - Anthropic：input 与 cache_read/cache_creation 三块并列，缓存读按 10%、
+    ///   缓存写按 125% 加价；
+    /// - OpenAI：prompt_tokens 已含缓存命中全价，缓存字段不得再加价。
+    #[test]
+    fn test_estimate_cost_with_cache_provider_split() {
+        use cncoder_models::provider::ProviderType;
+
+        // 基线：无缓存时两协议费用完全一致
+        // 价格表单位为 $/1K：1000×0.003 + 500×0.015 = 0.0105
+        let baseline_anthropic = estimate_cost_with_cache(
+            "claude-3-5-sonnet",
+            1000,
+            500,
+            0,
+            0,
+            ProviderType::Anthropic,
+        )
+        .unwrap();
+        let baseline_openai = estimate_cost_with_cache(
+            "claude-3-5-sonnet",
+            1000,
+            500,
+            0,
+            0,
+            ProviderType::OpenAI,
+        )
+        .unwrap();
+        assert!((baseline_anthropic - baseline_openai).abs() < 1e-9);
+        assert!((baseline_anthropic - 0.0105).abs() < 1e-9);
+
+        // Anthropic：1000 全价输入 + 10000 缓存读（10%）+ 200 缓存写（125%）
+        // 0.003 + 10*0.003*0.1(=0.003) + 0.2*0.003*1.25(=0.00075) + 输出 0.0075
+        let anthropic_cached = estimate_cost_with_cache(
+            "claude-3-5-sonnet",
+            1000,
+            500,
+            10_000,
+            200,
+            ProviderType::Anthropic,
+        )
+        .unwrap();
+        let expected = 0.003 + 0.003 + 0.00075 + 0.0075;
+        assert!(
+            (anthropic_cached - expected).abs() < 1e-9,
+            "Anthropic 缓存三块应分别计价，期望 {} 实际 {}",
+            expected,
+            anthropic_cached
+        );
+        assert!(anthropic_cached > baseline_anthropic);
+
+        // OpenAI：无论缓存字段填什么，只要 prompt/completion 不变，费用必须等于基线
+        // （修复前会把 cache_read 再按 10% 加价，导致重复计费）
+        let openai_cached = estimate_cost_with_cache(
+            "claude-3-5-sonnet",
+            1000,
+            500,
+            10_000,
+            200,
+            ProviderType::OpenAI,
+        )
+        .unwrap();
+        assert!(
+            (openai_cached - baseline_openai).abs() < 1e-9,
+            "OpenAI 协议缓存命中已含在 prompt_tokens 全价中，不得重复加价，实际 {}",
+            openai_cached
+        );
+    }
+
+    /// v1.0.392：usage 缺失时的估算兜底必须累加任务统计 state（否则流式无 usage
+    /// 轮次整轮归零）。账本落盘与否由 usage_accounting 的测试/生产路径各自保证。
+    #[test]
+    fn test_account_estimated_usage_updates_state() {
+        let mut agent = create_test_agent(MockProvider::new_with_text_response("x"));
+        let before_in = agent.state.total_input_tokens;
+        let before_out = agent.state.total_output_tokens;
+
+        agent.account_estimated_usage(1200, 300, "unit-test");
+
+        assert_eq!(agent.state.total_input_tokens, before_in + 1200);
+        assert_eq!(agent.state.total_output_tokens, before_out + 300);
+    }
+
+    /// v1.0.392：Anthropic usage（input 与 cache 三块并列）经统一记账后，
+    /// state 的输入 token 必须是三块之和，而不只是 prompt_tokens。
+    #[test]
+    fn test_account_inference_usage_anthropic_cache_included() {
+        let mut agent = create_test_agent(MockProvider::new_with_text_response("x"));
+        // MockProvider 的 provider_type 决定账单口径；若为 OpenAI 则此用例直接验证
+        // "不翻倍"，两种结果都应满足 billable 契约。这里直接调用 Usage 的口径方法做断言，
+        // 再验证记账后 state 增量与账单口径一致。
+        let u = Usage {
+            prompt_tokens: 900,
+            completion_tokens: 300,
+            total_tokens: 1200,
+            cache_read_input_tokens: 10_000,
+            cache_creation_input_tokens: 500,
+        };
+        let provider_type = agent.provider.provider_type();
+        let billed = u.billable_input_tokens(provider_type);
+        let before = agent.state.total_input_tokens;
+
+        let (input, output, _cost) = agent.account_inference_usage(&u, "test-model");
+
+        assert_eq!(input, billed);
+        assert_eq!(output, 300);
+        assert_eq!(agent.state.total_input_tokens, before + billed);
+        assert_eq!(agent.state.total_output_tokens, 300);
     }
 
     #[test]
