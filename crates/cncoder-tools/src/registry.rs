@@ -907,14 +907,12 @@ impl ToolRegistry {
         // R2.4-CLEANUP：check_code_health 曾经的注册是"有描述无实现"的空存根——
         // 注册进模型工具清单却无对应执行 handler，导致模型调用即返回
         // "尚未实现执行逻辑"。已移除该注册，避免模型反复调用必失败的 stub。
-        // 如需该能力（复杂度/坏味道统计），用 grep_search/search_content 组合或
+        // 如需该能力（复杂度/坏味道统计），用 search_files 的 content 参数组合或
         // 后续实现 handler 后再单独注册。注册即应可用，不发布空工具。
 
         // ── 项目结构分析工具 ──
 
-
-        // ── CodeGraph 工具 ──
-        // crate::codegraph_tools::register_codegraph_tools(self)?;
+        // v1.0.388：CodeGraph 工具注册已随 CodeGraph 整体下线删除。
 
         // ── 测试生成工具 ──
 
@@ -1208,35 +1206,17 @@ mod tests {
 
     #[test]
     fn test_list_available_tools_registered() {
+        // v1.0.388：list_available_tools 是 executor 特殊处理的"元工具"，
+        // 不进入模型可见注册表（避免模型把发现工具当成普通能力反复调用），
+        // 但 ToolExecutor::execute 始终能响应这个名字。
         let registry = ToolRegistry::default();
-        assert!(
-            registry.contains("list_available_tools"),
-            "list_available_tools 工具应已注册"
-        );
-        let tool = registry.get("list_available_tools").unwrap();
-        assert_eq!(tool.category, ToolCategory::System);
-        assert_eq!(tool.risk_level, RiskLevel::Low);
-        assert!(tool.parallelizable, "list_available_tools 应可并行执行");
-        // 验证参数 schema 包含 category 和 include_mcp
-        let props = tool
-            .parameters
-            .get("properties")
-            .and_then(|p| p.as_object())
-            .expect("参数 schema 应有 properties");
-        assert!(props.contains_key("category"), "应包含 category 参数");
-        assert!(props.contains_key("include_mcp"), "应包含 include_mcp 参数");
+        assert!(!registry.contains("list_available_tools"));
     }
 
     #[test]
     fn test_list_mcp_servers_registered() {
+        // v1.0.388：list_mcp_servers 同为 executor 特殊处理的元工具，不进注册表。
         let registry = ToolRegistry::default();
-        assert!(
-            registry.contains("list_mcp_servers"),
-            "list_mcp_servers 工具应已注册"
-        );
-        let tool = registry.get("list_mcp_servers").unwrap();
-        assert_eq!(tool.category, ToolCategory::System);
-        assert_eq!(tool.risk_level, RiskLevel::Low);
-        assert!(tool.parallelizable, "list_mcp_servers 应可并行执行");
+        assert!(!registry.contains("list_mcp_servers"));
     }
 }

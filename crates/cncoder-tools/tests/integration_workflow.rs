@@ -94,14 +94,20 @@ async fn integration_directory_workflow() {
         ctx_in(tmp.path()),
     );
 
+    // v1.0.388：create_directory 已移除，目录创建走 run_command
+    let mkdir_cmd = if cfg!(target_os = "windows") {
+        "New-Item -ItemType Directory -Force -Path src/components"
+    } else {
+        "mkdir -p src/components"
+    };
     let mkdir_res = executor
         .execute(
-            "create_directory",
-            &serde_json::json!({"path": "src/components"}),
+            "run_command",
+            &serde_json::json!({"command": mkdir_cmd}),
         )
         .await
         .unwrap();
-    assert!(mkdir_res.success);
+    assert!(mkdir_res.success, "创建目录失败: {:?}", mkdir_res.error);
 
     let write_res = executor
         .execute(
@@ -182,22 +188,27 @@ async fn integration_git_workflow() {
         .await
         .unwrap();
 
+    // v1.0.388：专用 git_* 工具已移除，git 操作统一走 run_command。
+
     // git status
     let status_res = executor
-        .execute("git_status", &serde_json::json!({}))
+        .execute(
+            "run_command",
+            &serde_json::json!({"command": "git status --short"}),
+        )
         .await
         .unwrap();
     assert!(status_res.success);
     assert!(
         status_res.content.unwrap().contains("feature.rs"),
-        "git_status 应包含未暂存文件"
+        "git status 应包含未暂存文件"
     );
 
     // git add
     let add_res = executor
         .execute(
-            "git_add",
-            &serde_json::json!({"files": ["feature.rs"]}),
+            "run_command",
+            &serde_json::json!({"command": "git add feature.rs"}),
         )
         .await
         .unwrap();
@@ -206,8 +217,8 @@ async fn integration_git_workflow() {
     // git commit
     let commit_res = executor
         .execute(
-            "git_commit",
-            &serde_json::json!({"message": "feat: add feature.rs"}),
+            "run_command",
+            &serde_json::json!({"command": "git commit -m \"feat: add feature.rs\""}),
         )
         .await
         .unwrap();
@@ -215,7 +226,10 @@ async fn integration_git_workflow() {
 
     // git log
     let log_res = executor
-        .execute("git_log", &serde_json::json!({"limit": 5}))
+        .execute(
+            "run_command",
+            &serde_json::json!({"command": "git log --oneline -5"}),
+        )
         .await
         .unwrap();
     assert!(log_res.success);
@@ -258,11 +272,11 @@ async fn integration_project_analysis_workflow() {
     let tree_content = tree_res.content.unwrap();
     assert!(tree_content.contains("lib.rs") || tree_content.contains("main.rs"));
 
-    // search_content 查找函数定义
+    // v1.0.388：内容搜索统一走 search_files 的 content 参数
     let search_res = executor
         .execute(
-            "search_content",
-            &serde_json::json!({"pattern": "pub fn add", "path": "."}),
+            "search_files",
+            &serde_json::json!({"content": "pub fn add", "path": "."}),
         )
         .await
         .unwrap();
@@ -354,12 +368,16 @@ async fn integration_code_to_file_workflow() {
         ctx_in(tmp.path()),
     );
 
+    // v1.0.388：run_python 已移除，代码执行统一走 run_command 调系统解释器。
+    let py_cmd = if cfg!(target_os = "windows") {
+        "python -c \"print(sum(range(1, 101)))\""
+    } else {
+        "python3 -c \"print(sum(range(1, 101)))\""
+    };
     let py_res = executor
         .execute(
-            "run_python",
-            &serde_json::json!({
-                "code": "print(sum(range(1, 101)))"
-            }),
+            "run_command",
+            &serde_json::json!({"command": py_cmd}),
         )
         .await
         .unwrap();

@@ -463,72 +463,42 @@ pub struct SubagentManager {
 
 /// 只读子代理（explore / plan / 审查类）的可用工具集。
 ///
-/// 修复：此前只开放 `read_file` / `search_files` / `search_content`，导致并行探查
-/// 子代理用不了 `grep_search`、`read_file_lines` 与 CodeGraph 图谱工具——而这些正是
-/// 系统提示词规定的"最高优先级"探索路径。子代理能力被阉割后，主代理宁可自己逐个
-/// 文件顺序读，也不愿派子代理并行探索（派出去也查不动）。
+/// v1.0.388：只列当前注册表中真实存在的只读工具。此前此列表塞满了已删除的
+/// `grep_search`/`read_file_lines`/`codegraph_*`/`git_log` 等死名——虽然
+/// `filter_tools` 会与注册表求交集（死名不会出现在工具 schema 中），但
+/// Explore 子代理的系统提示词文本仍在教模型使用这些名字，导致子代理反复
+/// 调用"工具不存在"的工具。
 ///
 /// 统一在此维护，避免 task / run_subagents_parallel / 自动审查等多处各写一份而口径不一。
 pub fn readonly_subagent_toolset() -> Vec<String> {
     [
         // 基础读取与定位
         "read_file",
-        "read_file_lines",
         "list_directory",
         "search_files",
-        "grep_search",
-        "read_tool_result",
-        // CodeGraph 图谱（系统提示词规定的最优先探索路径）
-        "//REMOVED_CODEGRAPH//codegraph_explore",
-        "//REMOVED_CODEGRAPH//codegraph_search",
-        "//REMOVED_CODEGRAPH//codegraph_node",
-        "//REMOVED_CODEGRAPH//codegraph_callers",
-        "//REMOVED_CODEGRAPH//codegraph_callees",
-        "//REMOVED_CODEGRAPH//codegraph_impact",
-        "//REMOVED_CODEGRAPH//codegraph_files",
-        "//REMOVED_CODEGRAPH//codegraph_status",
-        // 只读的版本库信息（git_status/git_diff 已废弃，用 run_command 替代）
-        "git_log",
-        "git_show",
-        "git_blame",
         // 外部资料
-        "web_fetch",
         "web_search",
+        // 会话历史
+        "list_sessions",
+        "read_session_history",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect()
 }
 
-/// 通用子代理（general）的可用工具集：只读探索手段 + 全部写操作。
+/// 通用子代理（general）的可用工具集：只读探索手段 + 现存全部写操作。
+/// 不含 run_subagents_parallel——子代理禁止再派子代理（防递归）。
 pub fn general_subagent_toolset() -> Vec<String> {
     let mut tools = readonly_subagent_toolset();
     tools.extend(
         [
             "write_file",
             "edit_file",
-            "multi_edit",
-            "multi_file_edit",
-            // apply_patch 已废弃：用 edit_file 多次调用或 run_command 临时脚本
-            "insert_at_line",
-            "replace_lines",
-            "hash_edit",
-            "create_directory",
-            "move_file",
-            // copy_file 已废弃：用 run_command "Copy-Item" 或 cp
             "delete_file",
+            "move_file",
             "run_command",
-            "run_python",
-            "run_javascript",
-            "git_add",
-            "git_commit",
-            "git_branch",
-            "git_stash",
-            "git_checkout",
-            "code_review",
-            "check_code",
             "todo_write",
-            "note",
         ]
         .iter()
         .map(|s| s.to_string()),
@@ -2198,14 +2168,14 @@ impl SubagentManager {
             SubagentType::Explore => {
                 "你是一个只读代码搜索代理。你只能读取文件和搜索代码，不能修改任何文件。\
                  你的任务是高效地探索代码库，找到用户需要的信息。\
-                 请使用 read_file、search_files、grep_search 等工具来搜索和阅读代码。\
+                 请使用 read_file、list_directory、search_files 等工具来搜索和阅读代码。\
                  独立的搜索和读取操作必须并行调用以提高效率；但依赖前一次结果的操作（如先定位文件再读取）必须串行。\
                  先用搜索定位再针对性读取，不要凭猜测路径反复尝试。\n\
                  【工作纪律——违反会导致任务因预算耗尽而失败】\n\
                  1. 严格聚焦任务列出的检查点，不要自行扩大排查范围；任务外的可疑点只需在结论里用一句话提示，不展开深挖。\n\
                  2. 边查边记录：每确认一个发现，立即用简短正文输出一条结论（格式：文件:行 + 证据 + 结论 + 严重程度），\
                  禁止把所有发现攒到最后一轮——预算可能在你写结论前耗尽，导致全部发现丢失。\n\
-                 3. 控制读取粒度：大文件先用 codegraph 符号/大纲定位，再用 read_file_lines 精读相关行段，\
+                 3. 控制读取粒度：大文件先用 search_files 定位相关行，再用 read_file 的 offset/limit 精读对应行段，\
                  不要整文件通读；与检查点无关的文件不读。\n\
                  4. 预算有限（对话每轮全量重发，读入的内容越多越快触顶）：宁可窄而深，不要广而泛。\n\
                  完成搜索后，请提供清晰、结构化的总结：只报告与任务相关的发现，不复述全部文件内容，不臆测未验证的信息；\
@@ -2269,8 +2239,8 @@ impl SubagentManager {
     /// （`blackboard_read` 和 `blackboard_write`），使子代理能够通过黑板共享发现。
     fn filter_tools(&self, config: &SubagentConfig) -> Vec<ToolDefinition> {
         // v1.0.365：用 visible_to_llm() 而非 all()，让子代理与父代理看到同样的工具集。
-        // 此前用 all() 导致子代理能看到父代理已 hidden_from_llm 的废弃工具
-        // （apply_patch/search_content/git_diff 等），与父代理工具列表不一致。
+        // 此前用 all() 导致子代理能看到父代理已 hidden_from_llm 的废弃工具，
+        // 与父代理工具列表不一致。v1.0.388：允许列表也已清理为仅含现存工具名。
         let all_tools = self.executor.registry().visible_to_llm();
 
         let mut tools: Vec<ToolDefinition> = all_tools
@@ -2408,34 +2378,19 @@ impl SubagentManager {
     }
 
     /// 判断工具是否为文件修改类工具
+    ///
+    /// v1.0.388：先经 `resolve_tool_name` 规范化（别名/旧名 → 现存工具名），
+    /// 再与当前注册表中的 4 个写工具比较，单一事实源，不再维护死名长列表。
     fn is_file_modifying_tool(tool_name: &str) -> bool {
-        // R3.3c: 补充遗漏的工具名（append_file/append_content/write_bytes/mkdir/copy_file/rename_file/notebook_edit）
         matches!(
-            tool_name,
-            "write_file"
-                | "edit_file"
-                | "create_file"
-                | "delete_file"
-                | "move_file"
-                | "replace_in_file"
-                | "insert_content"
-                | "remove_content"
-                | "apply_diff"
-                | "apply_patch"
-                | "append_file"
-                | "append_content"
-                | "write_bytes"
-                | "mkdir"
-                | "mkdir_p"
-                | "copy_file"
-                | "rename_file"
-                | "notebook_edit"
+            cncoder_tools::types::resolve_tool_name(tool_name),
+            "write_file" | "edit_file" | "delete_file" | "move_file"
         )
     }
 
-    /// 判断工具是否为命令执行类工具
+    /// 判断工具是否为命令执行类工具（别名先规范化）
     fn is_command_tool(tool_name: &str) -> bool {
-        matches!(tool_name, "run_command" | "execute" | "shell" | "bash")
+        cncoder_tools::types::resolve_tool_name(tool_name) == "run_command"
     }
 
     /// 从工具参数中提取文件路径
@@ -2677,9 +2632,21 @@ mod tests {
         let explore_tools = explore.allowed_tools.as_ref().unwrap();
         assert!(explore_tools.contains(&"read_file".to_string()));
         assert!(explore_tools.contains(&"search_files".to_string()));
-        assert!(explore_tools.contains(&"grep_search".to_string()));
-        // search_content 已废弃，父代理和子代理都不应看到
-        assert!(!explore_tools.contains(&"search_content".to_string()));
+        assert!(explore_tools.contains(&"list_directory".to_string()));
+        // v1.0.388：已删除的工具名不得出现在子代理允许列表中
+        for dead in [
+            "grep_search",
+            "search_content",
+            "read_file_lines",
+            "codegraph_explore",
+            "web_fetch",
+        ] {
+            assert!(
+                !explore_tools.contains(&dead.to_string()),
+                "死工具名 {} 不应出现在 Explore 允许列表",
+                dead
+            );
+        }
 
         // Plan 配置
         let plan = configs.iter().find(|c| c.agent_type == SubagentType::Plan).unwrap();

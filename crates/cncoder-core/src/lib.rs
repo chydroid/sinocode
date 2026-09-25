@@ -109,7 +109,6 @@ pub mod tool_cache;
 pub mod tool_cooldown;
 pub mod tool_intent_log;
 pub mod tool_core;
-pub mod tool_suggestion;
 pub mod trajectory;
 pub mod turn_cancel_registry;
 pub mod update_core;
@@ -279,10 +278,6 @@ pub use tool_core::{
     ToolExample, ToolMetadataBuilder, ToolOrchestrationPlan, ToolOrchestrator, ToolParamType,
     ToolPermission, ToolSearchQuery, ToolSecurityAuditor, ToolSecurityPolicy, ToolSortBy,
     ToolUsageStats, ToolValidationRule, ToolValidator, ValidationError, ValidationErrorCode,
-};
-pub use tool_suggestion::{
-    SuggestionContext, SuggestionResult, ToolCandidate, ToolSuggestionEngine,
-    global_tool_suggestion_engine,
 };
 pub use update_core::{
     DownloadProgress, GitHubAsset, GitHubRelease, UpdateCheckResult, UpdateConfig,

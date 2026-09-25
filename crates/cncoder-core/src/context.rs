@@ -158,30 +158,20 @@ const MICROCOMPACT_HARD_MAX: usize = 12_000;
 ///
 /// 借鉴 MiMo-Code prune.ts PRUNE_PROTECTED_TOOLS：
 /// 某些工具结果对后续交互至关重要，即使在压力最高时也不能裁剪。
-/// 包括：
+/// v1.0.388：列表只保留当前注册表中真实存在的工具（此前塞满了已删除的
+/// codegraph_* / file_index / dir_list / search_in_file 等死名，导致保护
+/// 实际上从未命中过真实工具）：
 /// - skill：技能加载结果（影响后续可用能力）
-/// - codegraph_search / codegraph_callers / codegraph_impact：
-///   CodeGraph 查询结果（符号签名/调用链/影响范围对后续 read_file 决策关键）
 /// - run_command：命令执行结果（退出码/最后几行日志决定是否成功）
-/// - file_index / dir_list：文件索引/目录列表（结构化结果）
+/// - list_directory：目录结构（后续定位文件的依据）
+/// - search_files：代码搜索结果（后续 read_file 决策依据）
+/// - web_search：外部资料检索结果
 const PRUNE_PROTECTED_TOOLS: &[&str] = &[
     "skill",
-    "codegraph_search",
-    "codegraph_callers",
-    "codegraph_impact",
-    "codegraph_incoming_calls",
-    "codegraph_outgoing_calls",
-    "codegraph_island",
-    "codegraph_cycle",
-    "codegraph_untested",
-    "codegraph_report",
-    "codegraph_arch_diff",
     "run_command",
-    "file_index",
-    "dir_list",
     "list_directory",
-    "search_in_files",
-    "search_in_file",
+    "search_files",
+    "web_search",
 ];
 
 /// 计算"达到常规压缩阈值"时的 token 数
@@ -2981,10 +2971,14 @@ impl ContextManager {
     ///
     /// 这些工具的输出是**结构化、LLM 依赖其精确格式做决策**的：
     /// - read_file: LLM 依赖 FILE_READ_META 里的 total_lines / status 判断文件是否完整
-    /// - file_index: LLM 依赖符号树结构
     /// - list_directory: LLM 依赖目录列表判断项目结构
-    /// - apply_patch: LLM 依赖 PATCH_RESULT 判断修改是否成功
-    /// - git diff / log / codegraph: 同理
+    /// - search_files: LLM 依赖结构化搜索结果定位文件
+    /// - edit_file/write_file: LLM 依赖修改结果块判断是否成功
+    /// - run_command 的 git diff/log 输出：同理
+    ///
+    /// 注：标记按**输出内容前缀**匹配而非工具名，故列表中保留部分历史标记
+    /// （FILE_INDEX/PATCH_RESULT/GIT_*/SYMBOL_GRAPH 等）只为兼容旧会话记录，
+    /// 当前工具不产生这些前缀时标记自然不会命中。
     ///
     /// 对这些输出做 optimize（精简 META、移除行号）或截断会让 LLM 丢失
     /// 关键决策信息，进而重复发起 read_file / 误判"文件被压缩了"。

@@ -233,10 +233,11 @@ fn test_mcp_call_timeout_value() {
 }
 
 // =============================================================================
-// Bug 5: 子代理占位返回 failure - 工具执行器层面
+// Bug 5（v1.0.388 调整）：旧 task 占位工具已移除，子代理统一为
+// run_subagents_parallel；执行器边界必须拒绝旧名并给出可操作反馈。
 // =============================================================================
 
-/// 验证 task 工具返回 failure 结果
+/// 旧 task 工具名应在执行边界被拒绝
 #[tokio::test]
 async fn test_task_placeholder_returns_failure() {
     let tmp = tempfile::tempdir().unwrap();
@@ -253,22 +254,17 @@ async fn test_task_placeholder_returns_failure() {
         )
         .await;
 
-    // 工具执行本身不应出错
-    assert!(result.is_ok(), "task 工具应返回 Ok: {:?}", result);
-
-    let r = result.unwrap();
-    // 但结果应为 failure
-    assert!(!r.success, "task 占位实现应返回 failure");
-    assert!(r.error.is_some(), "failure 结果应有错误信息");
+    assert!(result.is_err(), "task 旧工具名应被拒绝: {:?}", result);
+    let msg = format!("{}", result.unwrap_err());
+    assert!(msg.contains("工具不存在"), "应明确告知工具不存在: {}", msg);
 }
 
-/// 验证 task 工具的 agent_type 默认值
+/// 旧 task 工具名（省略 agent_type）同样应被拒绝
 #[tokio::test]
 async fn test_task_default_agent_type() {
     let tmp = tempfile::tempdir().unwrap();
     let executor = create_executor(tmp.path());
 
-    // 不指定 agent_type，应使用默认值 "general"
     let result = executor
         .execute(
             "task",
@@ -279,9 +275,11 @@ async fn test_task_default_agent_type() {
         )
         .await;
 
-    assert!(result.is_ok(), "不指定 agent_type 应使用默认值");
-    let r = result.unwrap();
-    assert!(!r.success, "占位实现应返回 failure");
+    assert!(result.is_err(), "task 旧工具名应被拒绝: {:?}", result);
+    assert!(
+        format!("{}", result.unwrap_err()).contains("工具不存在"),
+        "应明确告知工具不存在"
+    );
 }
 
 // =============================================================================
@@ -508,196 +506,45 @@ fn test_tool_execution_result_success_semantics() {
 // R2.4-FIX：臆造工具名（create_file）→ 别名映射建议
 // =============================================================================
 
-/// 验证臆造工具名能通过别名映射得到真实工具建议
+/// v1.0.388：权威别名在入口直接重写到现存工具并成功执行；
+/// 未收录的臆造名仍走"工具不存在 + 相似建议"反馈，阻断重试循环。
 #[tokio::test]
 async fn test_unknown_tool_alias_suggests_real_tool() {
     let tmp = tempfile::tempdir().unwrap();
     let executor = create_executor(tmp.path());
 
-    // create_file 是模型臆造的工具名，应被建议为 write_file
+    // create_file 是 write_file 的权威别名：入口重写后真实落盘，不再报错
     let result = executor
         .execute("create_file", &serde_json::json!({"file_path": "a.txt", "content": "x"}))
         .await;
-    assert!(result.is_err(), "create_file 不存在应报错");
-    let err = format!("{}", result.unwrap_err());
-    assert!(err.contains("工具不存在"), "应提示工具不存在: {}", err);
+    assert!(result.is_ok(), "create_file 应重写为 write_file 执行: {:?}", result);
+    assert!(result.unwrap().success);
     assert!(
-        err.contains("write_file"),
-        "应通过别名映射建议 write_file: {}",
-        err
+        std::fs::read_to_string(tmp.path().join("a.txt")).is_ok(),
+        "重写执行后文件应存在"
+    );
+
+    // list_files 是 list_directory 的权威别名：重写后成功
+    let r = executor
+        .execute("list_files", &serde_json::json!({}))
+        .await;
+    assert!(r.is_ok(), "list_files 应重写为 list_directory: {:?}", r);
+    assert!(r.unwrap().success);
+
+    // modify_file 未收录进权威别名表：必须报错并给出 edit_file 相似建议
+    let r = executor.execute("modify_file", &serde_json::json!({})).await;
+    assert!(r.is_err(), "modify_file 未收录应报错");
+    let e = format!("{}", r.unwrap_err());
+    assert!(e.contains("工具不存在"), "应提示工具不存在: {}", e);
+    assert!(
+        e.contains("edit_file"),
+        "应通过相似匹配建议 edit_file: {}",
+        e
     );
     assert!(
-        err.contains("不要臆造"),
+        e.contains("不要臆造"),
         "应提示不要臆造工具名: {}",
-        err
+        e
     );
-
-    // 其他常见臆造名也应被纠正
-    for (fake, real) in [
-        ("create_folder", "create_directory"),
-        ("modify_file", "edit_file"),
-        ("list_files", "list_directory"),
-    ] {
-        let r = executor.execute(fake, &serde_json::json!({})).await;
-        assert!(r.is_err(), "{} 不存在应报错", fake);
-        let e = format!("{}", r.unwrap_err());
-        assert!(
-            e.contains(real),
-            "{} 应被建议为 {}: {}",
-            fake,
-            real,
-            e
-        );
-    }
-}
-
-// =============================================================================
-// R2.4-FIX：GitHub list_repos 未配置 token 时提前拦截
-// =============================================================================
-
-/// 验证 list_repos 不带 owner 且未配置 token 时提前返回可操作引导
-/// （不发起注定 401 的网络请求）
-#[tokio::test]
-async fn test_github_list_repos_no_token_preemptive_guide() {
-    // 确保环境变量未设置（测试隔离：即使本机配置了也不影响此断言逻辑）
-    let had_token = std::env::var("GITHUB_TOKEN").is_ok() || std::env::var("GH_TOKEN").is_ok();
-    // 无论是否配置 token，只要请求的是公开 owner 端点，都不应被"未认证"拦截
-    // （公开端点无 token 也能访问，测试只验证引导逻辑分支不崩溃）
-    let tmp = tempfile::tempdir().unwrap();
-    let executor = create_executor(tmp.path());
-    let result = executor
-        .execute(
-            "mcp__builtin_github__list_repos",
-            &serde_json::json!({"owner": "octocat"}),
-        )
-        .await;
-    // 带 owner 走公开端点：不因"未配置 token"报错（可能因网络/限流失败，但不该是 token 引导）
-    if let Err(e) = &result {
-        let msg = format!("{}", e);
-        assert!(
-            !msg.contains("未配置 GITHUB_TOKEN"),
-            "公开端点不应报 token 引导: {}",
-            msg
-        );
-    }
-    let _ = had_token;
-}
-
-// 注：test_github_api_error_401_has_guidance 已随内置 builtin_mcp 模块一并移除
-// （github 内置 MCP 服务器已删除，github_api_error_for_test 不再存在）。
-
-// =============================================================================
-// R2.4-ENH：内置 MCP 服务器功能可用性验证
-// =============================================================================
-// 覆盖内置 memory / sqlite / github 三类服务器的代表工具，验证可用性。
-
-/// 内置 builtin_memory：remember → recall → search → list → forget 全链路
-#[tokio::test]
-async fn test_builtin_memory_crud_works() {
-    let tmp = tempfile::tempdir().unwrap();
-    let executor = create_executor(tmp.path());
-    let key = format!("test_key_{}", std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-
-    let r = executor
-        .execute("mcp__builtin_memory__remember", &serde_json::json!({
-            "key": key, "value": "hello", "tags": ["test"]
-        }))
-        .await;
-    assert!(r.is_ok(), "remember 应成功: {:?}", r.err());
-
-    let r = executor
-        .execute("mcp__builtin_memory__recall", &serde_json::json!({"key": key}))
-        .await;
-    assert!(r.is_ok(), "recall 应成功: {:?}", r.err());
-    assert!(format!("{:?}", r.unwrap()).contains("hello"), "recall 应返回存入值");
-
-    let r = executor
-        .execute("mcp__builtin_memory__search_memories", &serde_json::json!({"query": "hello"}))
-        .await;
-    assert!(r.is_ok(), "search 应成功: {:?}", r.err());
-
-    let r = executor
-        .execute("mcp__builtin_memory__list_memories", &serde_json::json!({}))
-        .await;
-    assert!(r.is_ok(), "list 应成功: {:?}", r.err());
-
-    let r = executor
-        .execute("mcp__builtin_memory__forget", &serde_json::json!({"key": key}))
-        .await;
-    assert!(r.is_ok(), "forget 应成功: {:?}", r.err());
-}
-
-/// 内置 builtin_sqlite：用 rusqlite 预建数据，走只读 query/list_tables/describe_table
-#[tokio::test]
-async fn test_builtin_sqlite_query_works() {
-    let tmp = tempfile::tempdir().unwrap();
-    let db_path = tmp.path().join("test.db");
-    let db_str = db_path.to_string_lossy().to_string();
-
-    // 预建带数据的库（sqlite 内置工具是只读的，建表必须由外部完成）
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users(name) VALUES('alice');",
-        )
-        .unwrap();
-    }
-    let _tmp = tmp;
-
-    // list_tables 验证
-    let r = executor_create_and_setup().execute(
-        "mcp__builtin_sqlite__list_tables",
-        &serde_json::json!({"database_path": db_str}),
-    ).await;
-    assert!(r.is_ok(), "list_tables 应成功: {:?}", r.err());
-    assert!(format!("{:?}", r.unwrap()).contains("users"), "应列出 users 表");
-
-    // 只读 SELECT 查询验证
-    let r = executor_create_and_setup().execute(
-        "mcp__builtin_sqlite__query",
-        &serde_json::json!({
-            "database_path": db_str,
-            "sql": "SELECT * FROM users"
-        }),
-    ).await;
-    assert!(r.is_ok(), "SELECT 应成功: {:?}", r.err());
-    assert!(format!("{:?}", r.unwrap()).contains("alice"), "查询应返回插入的数据");
-
-    // describe_table 验证
-    let r = executor_create_and_setup().execute(
-        "mcp__builtin_sqlite__describe_table",
-        &serde_json::json!({"database_path": db_str, "table_name": "users"}),
-    ).await;
-    assert!(r.is_ok(), "describe_table 应成功: {:?}", r.err());
-    assert!(format!("{:?}", r.unwrap()).contains("name"), "应包含 name 列");
-}
-
-/// 内置 builtin_github：无 owner 且未配置 token 时提前拦截并给 .env 指引
-#[tokio::test]
-async fn test_builtin_github_list_repos_preempts_when_no_token() {
-    let has_token = std::env::var("GITHUB_TOKEN").is_ok() || std::env::var("GH_TOKEN").is_ok();
-    if has_token {
-        // 本机已配置 token，拦截分支不触发，跳过（避免发起网络请求）
-        return;
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let executor = create_executor(tmp.path());
-    let r = executor
-        .execute("mcp__builtin_github__list_repos", &serde_json::json!({}))
-        .await;
-    assert!(r.is_err(), "无 token 且无 owner 时应被拦截");
-    let msg = format!("{}", r.err().unwrap());
-    assert!(msg.contains("GITHUB_TOKEN"), "应提示配置令牌: {}", msg);
-    assert!(msg.contains(".cncoder/.env"), "应提示 .env 位置: {}", msg);
-}
-
-//=enh 辅助：为每个 sqlite 用例创建独立执行器（避免 working_dir 冲突）
-fn executor_create_and_setup() -> ToolExecutor {
-    // 注意：tempdir 由调用方持有，这里用 std::env::temp_dir 下的独立目录
-    let dir = std::env::temp_dir().join(format!("cncoder_tool_test_{}", std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-    std::fs::create_dir_all(&dir).unwrap();
-    create_executor(&dir)
 }
 

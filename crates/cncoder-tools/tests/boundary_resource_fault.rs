@@ -138,7 +138,8 @@ async fn boundary_run_command_nonzero_exit() {
     );
 }
 
-/// TC-9.4: web_fetch 非法 URL 应返回参数错误
+/// TC-9.4（v1.0.388 调整）：web_fetch 已移出模型可见工具集（网页抓取统一走
+/// web_search），执行器边界必须拒绝旧调用名，不能静默执行任意 URL 抓取。
 #[tokio::test]
 async fn boundary_web_fetch_invalid_url() {
     let tmp = tempdir().unwrap();
@@ -154,16 +155,14 @@ async fn boundary_web_fetch_invalid_url() {
         )
         .await;
 
-    assert!(result.is_err(), "非法 URL 应返回错误");
-    let msg = format!("{}", result.unwrap_err());
     assert!(
-        msg.contains("URL") || msg.contains("url"),
-        "错误信息应提示 URL 无效: {}",
-        msg
+        result.is_err(),
+        "web_fetch 旧工具名必须在执行边界被拒绝"
     );
 }
 
-/// TC-9.5: web_fetch 访问 localhost 应被 SSRF 拦截
+/// TC-9.5（v1.0.388 调整）：web_fetch 已移除，localhost URL 抓取请求在执行
+/// 边界即被拒绝（SSRF 处理器单元回归见 cncoder-tools lib 内的直接用例）。
 #[tokio::test]
 async fn boundary_web_fetch_localhost_blocked() {
     let tmp = tempdir().unwrap();
@@ -179,12 +178,9 @@ async fn boundary_web_fetch_localhost_blocked() {
         )
         .await;
 
-    assert!(result.is_err(), "localhost 应被 SSRF 防护拒绝");
-    let msg = format!("{}", result.unwrap_err());
     assert!(
-        msg.contains("内网") || msg.contains("安全") || msg.contains("internal") || msg.contains("localhost"),
-        "错误信息应提示安全拦截: {}",
-        msg
+        result.is_err(),
+        "web_fetch 旧工具名必须在执行边界被拒绝"
     );
 }
 
@@ -267,7 +263,9 @@ async fn boundary_write_file_huge_content() {
     );
 }
 
-/// TC-9.8: run_python 无限循环应在超时后终止
+/// TC-9.8（v1.0.388 调整）：run_python 已移出模型可见工具集（代码执行统一走
+/// run_command，由 shell 与专用解释器命令完成），旧调用名在执行边界被快速拒绝，
+/// 不会真正启动解释器。
 #[tokio::test]
 async fn boundary_run_python_timeout() {
     let tmp = tempdir().unwrap();
@@ -290,19 +288,15 @@ async fn boundary_run_python_timeout() {
 
     assert!(
         elapsed.as_secs() < 5,
-        "应在 5 秒内因超时返回，实际 {:?}",
+        "应在 5 秒内返回，实际 {:?}",
         elapsed
     );
-    let res = result.expect("不应 panic");
-    assert!(!res.success, "超时后 run_python 应返回失败");
-    assert!(
-        res.error
-            .as_deref()
-            .unwrap_or("")
-            .contains("超时"),
-        "错误信息应包含超时: {:?}",
-        res.error
-    );
+    // run_python 被重写为 run_command，而参数中没有 command → schema 校验失败，
+    // 绝不会真正启动 Python 解释器。
+    match result {
+        Err(_) => {}
+        Ok(res) => assert!(!res.success, "旧 run_python 调用不得成功执行代码"),
+    }
 }
 
 /// TC-9.9: run_command timeout_ms = 0 不应导致无限阻塞（应使用上下文默认值）

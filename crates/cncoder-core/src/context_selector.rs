@@ -9,8 +9,8 @@
 //! 调用链（select_context 调用 score_relevance 等），但顶层入口
 //! ContextSelector::new 从未在生产路径被构造。
 //!
-//! `.trae/documents/codegraph-rust-port-plan.md` 中规划了 ContextSelector
-//! 与 CodeGraph 的集成，但尚未落地。当前仅作为设计储备保留。
+//! 早期文档曾规划 ContextSelector 与 CodeGraph 的集成；v1.0.388 起 CodeGraph
+//! 已整体下线，该规划作废。当前模块仅作为设计储备保留。
 //! 如需启用，最自然的接入点是在 agent.rs step_build_prompt 中调用
 //! ContextSelector::select_context 自动选取相关文件作为上下文。
 
@@ -50,7 +50,7 @@ pub enum CandidateType {
     ConversationMessage,
     /// 工具调用结果
     ToolResult,
-    /// CodeGraph 图谱符号（来自 codegraph_explore / codegraph_search）
+    /// 代码图谱符号（保留枚举位：CodeGraph 已下线，当前无生产方产生此类型）
     CodeGraphSymbol,
 }
 

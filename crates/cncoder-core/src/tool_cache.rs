@@ -99,17 +99,16 @@ impl Default for ToolCacheConfig {
         // 文件读取类工具：短 TTL（文件可能被修改）
         per_tool_ttl.insert("read_file".to_string(), 30);
         per_tool_ttl.insert("read".to_string(), 30);
-        // 搜索类工具：中等 TTL
+        // 搜索类工具：中等 TTL（v1.0.388：补充当前工具名 search_files）
         per_tool_ttl.insert("grep".to_string(), 60);
         per_tool_ttl.insert("glob".to_string(), 60);
+        per_tool_ttl.insert("search_files".to_string(), 60);
         per_tool_ttl.insert("search_codebase".to_string(), 60);
-        // 符号查询类工具：较长 TTL（代码结构变化慢）
-        per_tool_ttl.insert("get_symbol".to_string(), 120);
-        per_tool_ttl.insert("find_references".to_string(), 120);
-        per_tool_ttl.insert("get_definition".to_string(), 120);
-        // 代码图谱查询：较长 TTL
-        per_tool_ttl.insert("//REMOVED_CODEGRAPH//codegraph_query".to_string(), 120);
-        per_tool_ttl.insert("//REMOVED_CODEGRAPH//codegraph_search".to_string(), 120);
+        // 目录列举：短 TTL（文件可能新增/删除）
+        per_tool_ttl.insert("list_directory".to_string(), 30);
+        // v1.0.388：//REMOVED_CODEGRAPH//codegraph_* 两条死配置已删除
+        // （符号查询类工具 get_symbol/find_references/get_definition 当前也未注册，
+        // 但属外部兼容名，保留无害；codegraph 已整体下线，不再保留其 TTL 配置）。
 
         Self {
             default_ttl_secs: 60,

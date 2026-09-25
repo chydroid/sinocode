@@ -969,26 +969,48 @@ pub fn resolve_tool_name(name: &str) -> &str {
     let name = name.strip_prefix("functions.").unwrap_or(name);
 
     // 2. 别名映射：Claude Code 兼容别名 + Anthropic OAuth PascalCase 名
+    //    v1.0.388：废弃工具名的重写也统一收敛到这里（此前 executor 与 agent
+    //    各维护一份，agent 预过滤层没有重写表，导致 grep_search 等在预过滤层
+    //    就被判"工具不存在"，永远走不到 executor 的重写）。
     match name {
         // 文件系统工具
-        "Read" | "read" | "file_read" => "read_file",
-        "Write" | "write" | "file_write" => "write_file",
-        "Edit" | "edit" | "file_edit" => "edit_file",
-        "Delete" | "delete" => "delete_file",
+        "Read" | "read" | "file_read" | "read_file_lines" | "read_lines" => "read_file",
+        "Write" | "write" | "file_write" | "create_file" | "new_file" | "make_file" => {
+            "write_file"
+        }
+        "Edit" | "edit" | "file_edit" | "apply_patch" | "patch" | "multi_edit"
+        | "multi_file_edit" | "insert_at_line" | "replace_lines" | "hash_edit"
+        | "hashline_edit" => "edit_file",
+        "Delete" | "delete" | "remove_file" | "rm" => "delete_file",
+        "list_files" | "ls" => "list_directory",
+        "rename" => "move_file",
 
         // 命令执行工具
         "Bash" | "bash" | "shell" | "shell_exec" | "Command" | "command" => "run_command",
+        // 无专用工具的能力统一走 run_command
+        "run_python" | "run_javascript" | "run_js" | "run_node" => "run_command",
+        "copy_file" | "cp" | "create_directory" | "create_dir" | "create_folder" | "mkdir" => {
+            "run_command"
+        }
 
-        // 搜索工具
-        "Grep" | "grep" | "file_grep" => "search_files",
+        // 搜索工具（含已废弃的内容搜索旧名）
+        "Grep" | "grep" | "file_grep" | "grep_search" | "search_content" | "find"
+        | "search_in_files" | "search_in_file" => "search_files",
         "Glob" | "glob" => "search_files",
+        "search" => "search_files",
 
-        // 网络工具
-        "WebFetch" | "webfetch" => "web_fetch",
+        // 网络工具（web_fetch 工具已移除，统一落到 web_search）
+        "WebFetch" | "webfetch" | "web_fetch" => "web_search",
         "WebSearch" | "websearch" => "web_search",
 
-        // Git 泛称 → run_command
-        "Git" | "git" => "run_command",
+        // Git 子命令全部走 run_command（专用 git_* 工具已移除）
+        "Git" | "git" | "git_diff" | "git_status" | "git_log" | "git_show" | "git_branch"
+        | "git_add" | "git_commit" | "git_stash" | "git_checkout" | "git_blame"
+        | "git_push" | "git_pull" | "git_fetch" | "git_merge" | "git_rebase" | "git_reset"
+        | "git_tag" | "git_remote" => "run_command",
+
+        // 会话历史（旧名 → 新名）
+        "search_session_history" => "read_session_history",
 
         // 其他未识别的名称原样返回
         other => other,
@@ -1575,5 +1597,133 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<StdinInputRequest>();
         let ctx = ToolContext { stdin_request_tx: Some(tx), ..Default::default() };
         assert!(ctx.stdin_request_tx.is_some());
+    }
+
+    // ── v1.0.388：resolve_tool_name 废弃名/别名统一映射 ──
+
+    #[test]
+    fn test_resolve_tool_name_keeps_canonical_and_mcp() {
+        // 现存 13 个工具名原样返回
+        for name in [
+            "read_file",
+            "write_file",
+            "edit_file",
+            "delete_file",
+            "search_files",
+            "list_directory",
+            "run_command",
+            "web_search",
+            "todo_write",
+            "move_file",
+            "run_subagents_parallel",
+            "list_sessions",
+            "read_session_history",
+        ] {
+            assert_eq!(
+                resolve_tool_name(name),
+                name,
+                "现存工具名不应被改写: {}",
+                name
+            );
+        }
+        // MCP 动态工具名必须原样透传
+        assert_eq!(
+            resolve_tool_name("mcp__Playwright__browser_navigate"),
+            "mcp__Playwright__browser_navigate"
+        );
+    }
+
+    #[test]
+    fn test_resolve_tool_name_dead_search_tools() {
+        // 19:53 会话实锤：grep_search 在 agent 预过滤层被判"工具不存在"
+        for dead in [
+            "grep_search",
+            "search_content",
+            "search_in_files",
+            "search_in_file",
+            "find",
+            "search",
+            "Grep",
+            "Glob",
+        ] {
+            assert_eq!(resolve_tool_name(dead), "search_files", "{}", dead);
+        }
+    }
+
+    #[test]
+    fn test_resolve_tool_name_dead_edit_tools() {
+        for dead in [
+            "apply_patch",
+            "patch",
+            "multi_edit",
+            "multi_file_edit",
+            "insert_at_line",
+            "replace_lines",
+            "hash_edit",
+            "hashline_edit",
+        ] {
+            assert_eq!(resolve_tool_name(dead), "edit_file", "{}", dead);
+        }
+        assert_eq!(resolve_tool_name("Read"), "read_file");
+        assert_eq!(resolve_tool_name("read_file_lines"), "read_file");
+        assert_eq!(resolve_tool_name("create_file"), "write_file");
+        assert_eq!(resolve_tool_name("remove_file"), "delete_file");
+        assert_eq!(resolve_tool_name("list_files"), "list_directory");
+        assert_eq!(resolve_tool_name("rename"), "move_file");
+    }
+
+    #[test]
+    fn test_resolve_tool_name_aux_tools_to_command() {
+        // 无专用工具的能力统一走 run_command
+        for dead in [
+            "run_python",
+            "run_javascript",
+            "run_js",
+            "run_node",
+            "copy_file",
+            "cp",
+            "create_directory",
+            "create_dir",
+            "create_folder",
+            "mkdir",
+            "Bash",
+            "shell",
+        ] {
+            assert_eq!(resolve_tool_name(dead), "run_command", "{}", dead);
+        }
+        // 全部 git_* 子命令 → run_command
+        for dead in [
+            "git_status",
+            "git_diff",
+            "git_log",
+            "git_show",
+            "git_add",
+            "git_commit",
+            "git_branch",
+            "git_stash",
+            "git_checkout",
+            "git_blame",
+            "git_push",
+            "git_pull",
+        ] {
+            assert_eq!(resolve_tool_name(dead), "run_command", "{}", dead);
+        }
+    }
+
+    #[test]
+    fn test_resolve_tool_name_network_and_session() {
+        assert_eq!(resolve_tool_name("web_fetch"), "web_search");
+        assert_eq!(resolve_tool_name("WebFetch"), "web_search");
+        assert_eq!(
+            resolve_tool_name("search_session_history"),
+            "read_session_history"
+        );
+        // functions. 前缀剥离
+        assert_eq!(resolve_tool_name("functions.read_file"), "read_file");
+        // 未知名原样返回（交由注册表判定，不要乱猜）
+        assert_eq!(
+            resolve_tool_name("totally_made_up_tool"),
+            "totally_made_up_tool"
+        );
     }
 }

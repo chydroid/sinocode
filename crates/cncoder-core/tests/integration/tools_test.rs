@@ -127,25 +127,27 @@ async fn test_write_and_read_roundtrip() {
     assert!(content.contains("hello world"));
 }
 
-/// 测试 grep_search 收到无效正则（如 `[invalid regex`）时自动降级为字面量匹配。
-/// 自 v1.0.224 起，非法正则不再报错，而是降级为字面量搜索并标注降级提示，
-/// 与 executor.rs 单元测试 test_grep_search_invalid_regex_falls_back_to_literal 行为一致。
+/// 测试 search_files 的内容搜索收到无效正则（如 `[invalid regex`）时自动降级为字面量匹配。
+/// 自 v1.0.224 起，非法正则不再报错，而是降级为字面量搜索并标注降级提示。
+/// v1.0.388：grep_search 已删除（别名映射到 search_files），测试改用现存工具名与
+/// content 参数。
 #[tokio::test]
-async fn test_grep_search_invalid_regex() {
+async fn test_search_files_invalid_regex() {
     let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a.txt"), "[invalid regex here").unwrap();
     let executor = create_executor(tmp.path());
 
     let result = executor
         .execute(
-            "grep_search",
+            "search_files",
             &serde_json::json!({
-                "pattern": "[invalid regex",
+                "content": "[invalid regex",
                 "path": "."
             }),
         )
         .await;
 
-    // 非法正应优雅降级为字面量匹配而非报错
+    // 非法正则应优雅降级为字面量匹配而非报错
     assert!(result.is_ok(), "非法正则应降级为字面量匹配而非报错");
     let ret = result.unwrap();
     assert!(ret.success, "降级路径应返回成功: {:?}", ret.content);
@@ -154,35 +156,56 @@ async fn test_grep_search_invalid_regex() {
 }
 
 /// 测试所有内置工具已正确注册
+///
+/// v1.0.388：模型可见的内置工具收敛为 13 个（read_file/write_file/edit_file/
+/// delete_file/search_files/list_directory/run_command/web_search/todo_write/
+/// run_subagents_parallel/list_sessions/read_session_history + MCP 动态工具）。
 #[test]
 fn test_all_builtin_tools_registered() {
     let registry = ToolRegistry::default();
     let tools = registry.all();
 
-    // 验证至少有 20 个工具注册
-    assert!(
-        tools.len() >= 20,
-        "应有至少 20 个工具，实际 {}",
-        tools.len()
-    );
+    assert_eq!(tools.len(), 13, "内置工具应为 13 个，实际 {}", tools.len());
 
     // 验证关键工具存在
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-    assert!(tool_names.contains(&"read_file"), "缺少 read_file 工具");
-    assert!(
-        tool_names.contains(&"write_file"),
-        "缺少 write_file 工具"
-    );
-    assert!(tool_names.contains(&"edit_file"), "缺少 edit_file 工具");
-    assert!(
-        tool_names.contains(&"run_command"),
-        "缺少 run_command 工具"
-    );
-    assert!(
-        tool_names.contains(&"grep_search"),
-        "缺少 grep_search 工具"
-    );
-    assert!(tool_names.contains(&"todo_write"), "缺少 todo_write 工具");
+    for expected in [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "delete_file",
+        "search_files",
+        "list_directory",
+        "run_command",
+        "web_search",
+        "todo_write",
+        "run_subagents_parallel",
+        "list_sessions",
+        "read_session_history",
+    ] {
+        assert!(
+            tool_names.contains(&expected),
+            "缺少 {} 工具",
+            expected
+        );
+    }
+
+    // 已删除的工具名不得注册
+    for dead in [
+        "grep_search",
+        "read_file_lines",
+        "file_index",
+        "search_in_file",
+        "web_fetch",
+        "apply_patch",
+        "codegraph_explore",
+    ] {
+        assert!(
+            !tool_names.contains(&dead),
+            "已删除的工具 {} 不应再注册",
+            dead
+        );
+    }
 }
 
 /// 测试工具按分类查询
@@ -194,13 +217,21 @@ fn test_tools_by_category() {
     let fs_tools = registry.by_category(&ToolCategory::FileSystem);
     assert!(!fs_tools.is_empty(), "应有文件系统工具");
 
-    // Git 工具
-    let git_tools = registry.by_category(&ToolCategory::Git);
-    assert!(!git_tools.is_empty(), "应有 Git 工具");
+    // 命令工具（v1.0.388：独立 Git 工具已删除，git 操作走 run_command）
+    let cmd_tools = registry.by_category(&ToolCategory::Command);
+    assert!(!cmd_tools.is_empty(), "应有命令工具");
 
-    // 代码分析工具
-    let code_tools = registry.by_category(&ToolCategory::CodeAnalysis);
-    assert!(!code_tools.is_empty(), "应有代码分析工具");
+    // 网络工具
+    let net_tools = registry.by_category(&ToolCategory::Network);
+    assert!(!net_tools.is_empty(), "应有网络工具");
+
+    // 系统工具（子代理、会话历史）
+    let sys_tools = registry.by_category(&ToolCategory::System);
+    assert!(!sys_tools.is_empty(), "应有系统工具");
+
+    // Git / 代码分析分类在工具收敛后应为空
+    assert!(registry.by_category(&ToolCategory::Git).is_empty());
+    assert!(registry.by_category(&ToolCategory::CodeAnalysis).is_empty());
 }
 
 /// 测试工具按风险等级筛选
@@ -398,7 +429,7 @@ fn test_parallelizable_flags() {
     // 只读工具应标记为可并发
     assert!(registry.is_parallelizable("read_file"));
     assert!(registry.is_parallelizable("search_files"));
-    assert!(registry.is_parallelizable("grep_search"));
+    assert!(registry.is_parallelizable("list_directory"));
 
     // 写入工具应标记为不可并发
     assert!(!registry.is_parallelizable("write_file"));

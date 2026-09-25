@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 
 /// 工具执行意图的回收安全性
 ///
-/// - `Safe`:  只读/幂等工具（read/grep/codegraph/web_search 等），参数一致时
-///   重放无副作用，崩溃后可自动安全重放。
+/// - `Safe`:  只读/幂等工具（read_file/search_files/list_directory/web_search 等），
+///   参数一致时重放无副作用，崩溃后可自动安全重放。
 /// - `Never`: 写类工具（edit/write/structured_edit/shell 等），中断时结果未知，
 ///   不能安全重放，只能以"中断标记"收尾注入。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

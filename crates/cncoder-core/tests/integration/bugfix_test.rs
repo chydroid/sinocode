@@ -342,13 +342,14 @@ fn test_sse_event_all_variants_roundtrip() {
 }
 
 // =============================================================================
-// Bug 5: 子代理占位返回 failure
+// Bug 5（v1.0.388 更新）：task 旧名在执行器边界被拒
 // =============================================================================
-// 验证：execute_task 返回 failure 而非 success
-// 修复：task 工具的占位实现使用 ToolExecutionResult::failure() 而非 success()，
-//        避免模型误以为子代理执行成功。
+// 子代理派发是 AgentLoop 的元工具职责（step_decide 豁免 + step_execute 派发），
+// 注册表中现存工具名为 run_subagents_parallel；执行器不再保留 task 占位实现。
+// 模型若直接向执行器发起 task，必须得到"工具不存在 + 正确工具名"的硬错误，
+// 避免静默 success 或无效占位。
 
-/// 验证 task 工具在占位实现中返回 failure
+/// task 旧名在执行器边界返回"工具不存在"，并建议 run_subagents_parallel
 #[tokio::test]
 async fn test_task_tool_returns_failure() {
     let tmp = tempfile::tempdir().unwrap();
@@ -361,7 +362,6 @@ async fn test_task_tool_returns_failure() {
     };
     let executor = ToolExecutor::new(registry, context);
 
-    // 调用 task 工具（占位实现）
     let result = executor
         .execute(
             "task",
@@ -373,25 +373,17 @@ async fn test_task_tool_returns_failure() {
         )
         .await;
 
-    // 应该返回 Ok（工具执行本身没有错误），但 success 应为 false
-    assert!(result.is_ok(), "task 工具应返回 Ok: {:?}", result);
-    let r = result.unwrap();
+    assert!(result.is_err(), "task 不在注册表，执行器应返回 Err: {:?}", result);
+    let msg = format!("{}", result.unwrap_err());
+    assert!(msg.contains("工具不存在"), "应提示工具不存在: {}", msg);
     assert!(
-        !r.success,
-        "task 工具占位实现应返回 failure，而非 success"
-    );
-    assert!(
-        r.error.is_some(),
-        "task 工具占位实现应有错误信息"
-    );
-    assert!(
-        r.error.as_ref().unwrap().contains("子代理"),
-        "错误信息应提及子代理，实际: {}",
-        r.error.as_ref().unwrap()
+        msg.contains("run_subagents_parallel"),
+        "应建议现存子代理工具 run_subagents_parallel: {}",
+        msg
     );
 }
 
-/// 验证 task 工具缺少必需参数时返回错误
+/// task 旧名无论参数是否完整都在边界被拒（参数校验由现存工具 schema 负责）
 #[tokio::test]
 async fn test_task_tool_missing_required_args() {
     let tmp = tempfile::tempdir().unwrap();
@@ -404,29 +396,26 @@ async fn test_task_tool_missing_required_args() {
     };
     let executor = ToolExecutor::new(registry, context);
 
-    // 缺少 description 参数
+    // 即使参数"完整"，旧名也在工具查找阶段被拒
     let result = executor
         .execute("task", &serde_json::json!({"prompt": "test"}))
-        .await
-        .unwrap();
-    assert!(!result.success, "缺少 description 应返回失败结果");
-    assert!(
-        result.error.as_ref().unwrap().contains("参数验证失败"),
-        "错误信息应包含参数验证失败提示"
-    );
+        .await;
+    assert!(result.is_err(), "缺少参数的 task 调用同样应被拒绝");
+    let msg = format!("{}", result.unwrap_err());
+    assert!(msg.contains("工具不存在"), "应提示工具不存在: {}", msg);
 
-    // 缺少 prompt 参数
     let result = executor
         .execute(
             "task",
             &serde_json::json!({"description": "test task"}),
         )
-        .await
-        .unwrap();
-    assert!(!result.success, "缺少 prompt 应返回失败结果");
+        .await;
+    assert!(result.is_err(), "旧名 task 应被拒绝，与参数无关");
+    let msg = format!("{}", result.unwrap_err());
     assert!(
-        result.error.as_ref().unwrap().contains("参数验证失败"),
-        "错误信息应包含参数验证失败提示"
+        msg.contains("run_subagents_parallel"),
+        "错误信息应引导到 run_subagents_parallel: {}",
+        msg
     );
 }
 

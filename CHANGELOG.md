@@ -1,3 +1,17 @@
+## [CLI/GUI 1.0.388] - 2026-09-25
+
+### Summary of changes
+
+- **修复首轮（零工具调用、23 token）即吐出 `<system-reminder>你的自主循环即将耗尽, 任务完成后请说明结果</system-reminder>` 并终止的幻觉事故**。根因之一：轮次提醒在 `max_iterations=1` 且 `iteration=0` 的首轮也会注入，模型（尤其故障切换后的弱模型）把它当成系统指令直接复读收尾。现轮次提醒仅在自主循环模式（`max_iterations>1`）且非首轮（`iteration>0`）注入，首轮永远不再出现该文案。
+- **新增"输出异常检测 + 自动恢复"防线**（`detect_output_anomaly`，最多自动恢复 2 次）：①**伪造系统提醒**（fake_reminder）——输出含 `<system-reminder` 等系统标记、剥除标记块后正文不足 30 个非空白字符，判定为复读系统文案而非真实作答，拦截后注入纠正提示重新推理；②**系统提示词回显**（prompt_echo）——输出命中"你是 CnCoder"指纹、`tool_usage_guidelines`/`<skills_metadata>`/`## CodeGraph`/`Session context` 等提示词独有标记之一且全文超过 600 字符，判定模型把系统提示词整段抄回（9/22 故障切换后弱模型回显 1.5 万字符旧提示词即属此类），同样拦截恢复，不再把内部提示词泄漏给用户。新增 6 个回归测试。
+- **修复工具调用被 Schema/预过滤层拒绝导致的失败循环**：
+  - **MCP 工具被模型私自加参即整调用失败**：模型给 Playwright 等 MCP 工具附加臆想参数（如 `intent`）时，服务端 schema 若声明 `additionalProperties:false` 会直接拒绝整个调用。现执行层在调用前自动剥离 schema 未声明的顶层字段（仅在显式禁止额外属性时生效，schema 宽松的服务器不受影响），调用正常进行。新增 4 个回归测试。
+  - **废弃/别名工具名在 Agent 预过滤层被硬拒**：建立唯一权威别名表 `resolve_tool_name`（grep_search/search_content/find/search_in_file→search_files，apply_patch/multi_edit/insert_at_line→edit_file，create_file→write_file，copy_file/create_directory/run_python/run_javascript/git_*→run_command，web_fetch→web_search，search_session_history→read_session_history，及大小写/分隔符变体），入口处直接重写到现存工具并真实执行，模型无需自我纠正一轮；未收录的纯臆造名仍返回"工具不存在 + 相似工具建议 + 不要臆造"硬反馈，纠错建议表同步补齐 task→run_subagents_parallel、web_fetch→web_search 等确定性映射。
+- **彻底清除已删除的 CodeGraph 残留指令**：Agent/子代理提示词、上下文剪枝保护名单、工具意图日志/上下文选择器注释、`crates/config.toml` 中的 codegraph 配置行全部清理——模型看到的提示词与 13 个真实注册工具严格一致，不再出现"按 CodeGraph 章节操作"这类指向已删功能的指令（GUI 内部非模型可见的符号索引命名保留）。
+- **修复 ask_user 暂停-恢复机制在工具表收窄后整体失效**：ask_user、list_available_tools、list_mcp_servers 是 AgentLoop/执行器直接处理的元工具（不在 ToolRegistry），但决策层 InvalidTool 过滤只豁免了 task，注册表收窄后 ask_user 在决策阶段被判"工具不存在"，暂停等待用户输入的分支永远走不到（此即 CHANGELOG v1.0.387/v1.0.384 记载的历史遗留失败 `test_run_ask_user_pause_and_resume` 的真实根因，本次修复并转为常驻回归）。
+- **顺带修复两个被陈旧测试暴露的真实 bug**：①`move_file` 注册 schema 的权威参数名是 `target`，处理器却只认 `destination/dst`，模型按 schema 传参必然失败——现 `target`（首选）/`destination/dst/to` 均接受，`source` 侧补 `from` 别名；②`git_log` 的 git 英文报错友好转换原本只在执行器包装层对 `git_` 前缀工具名生效，直调路径拿到的是 raw git 输出，现转换下沉进处理器本身。
+- **工程质量**：注册表与模型可见工具表面收敛为 13 个内置工具（read_file/write_file/edit_file/delete_file/search_files/list_directory/run_command/web_search/todo_write/run_subagents_parallel/list_sessions/read_session_history/move_file，MCP 工具动态注册），删除已无引用的 tool_suggestion 模块及子代理提示词中的 grep_search/codegraph 字样，所有面向模型的错误文案改用现存工具名；旧工具执行函数保留为不可达兼容层。全工作区测试零失败（cncoder-core 1988、cncoder-tools lib 761 及全部集成套件、cncoder-models 234 等），clippy `--workspace --all-targets` 零警告，前端 tsc 通过。
+
 ## [CLI/GUI 1.0.387] - 2026-09-25
 
 ### Summary of changes
