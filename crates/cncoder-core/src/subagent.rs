@@ -44,6 +44,30 @@ pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 3;
 /// 最大嵌套深度（子代理派生子代理的层数）
 pub const MAX_NESTING_DEPTH: u32 = 3;
 
+/// 单个并行批次的墙钟上限（秒）。必须显著小于父会话工具阶段外层兜底
+/// `TOOL_PHASE_WALL_SECS`（1200s）：批次超时后立即返回——已完成 worker 的结果
+/// 原样保留，未完成 worker 标记超时失败，而不是让外层硬闸把整个工具阶段
+/// （含前序已完成结果）一起丢弃。取值 600s 可容纳 worker 一次 240s 推理超时，
+/// 外加一次重试与工具执行余量；配合「同轮只允许一次 fan-out 调用」约束，
+/// 单轮工具阶段子代理最多占用 600s。
+pub const SUBAGENT_BATCH_WALL_SECS: u64 = 600;
+
+/// 流式推理相邻两个 chunk 之间的最大静默间隔（秒）。
+/// 超过即判定网关半死/连接静默断开，本次推理提前失败而不是烧满 worker 总超时。
+/// 持续输出（含长思考）的推理不受此限制。
+pub const SUBAGENT_CHUNK_IDLE_SECS: u64 = 180;
+
+/// Inline worker 单个工具执行的独立墙钟（秒）。超时只判该工具失败，
+/// worker 继续下一轮迭代（不杀整个子代理）。
+pub const SUBAGENT_TOOL_TIMEOUT_SECS: u64 = 300;
+
+// 超时预算护栏（编译期断言）：批墙钟必须为外层 1200s 留出至少一倍余量，
+// 配合「同轮只允许一次 fan-out」约束，杜绝 2026-09-26 式预算倒挂。
+const _: () = assert!(SUBAGENT_BATCH_WALL_SECS > 0);
+const _: () = assert!(SUBAGENT_BATCH_WALL_SECS * 2 <= 1200);
+const _: () = assert!(SUBAGENT_CHUNK_IDLE_SECS > 0);
+const _: () = assert!(SUBAGENT_TOOL_TIMEOUT_SECS > 0);
+
 // ── 各类子代理资源预算 ──
 // v1.0.381：max_tokens 统一为**模型上下文窗口（设置项 general.context_window）的 80%**，
 // 由调用方通过 compute_subagent_token_budget() 动态计算。
@@ -395,6 +419,77 @@ struct ActiveSubagent {
     nesting_level: u32,
 }
 
+/// 活跃子代理槽位的 RAII 守卫。
+///
+/// v1.0.393：修复外层工具墙钟（`TOOL_PHASE_WALL_SECS`）丢弃 `step_execute`
+/// future 时的**槽位永久泄漏**：`JoinSet` drop 会 abort 仍在运行的 worker task，
+/// 而 tokio task 取消既不是 panic（`catch_unwind` 捕获不到）、也不会执行
+/// `execute()` 中 `catch_unwind` 之后的普通注销语句 → `active_agents` 里的
+/// Running 条目永久残留，可用槽位逐次减少直至全部后续派发报"已达到最大并行
+/// 子代理数限制"。改为 `register` 即占位、`Drop` 必移除：正常返回、报错、
+/// panic、task 被 abort 四种路径都保证回收。
+struct ActiveAgentGuard {
+    active_agents: Arc<RwLock<Vec<ActiveSubagent>>>,
+    id: String,
+}
+
+impl ActiveAgentGuard {
+    /// 注册一条 Running 记录并返回守卫；守卫 drop 时记录必被移除。
+    async fn register(
+        active_agents: Arc<RwLock<Vec<ActiveSubagent>>>,
+        agent: ActiveSubagent,
+    ) -> Self {
+        let id = agent.id.clone();
+        {
+            let mut agents = active_agents.write().await;
+            agents.push(agent);
+        }
+        Self {
+            active_agents,
+            id,
+        }
+    }
+}
+
+impl Drop for ActiveAgentGuard {
+    fn drop(&mut self) {
+        // Drop 是同步的，不能 .await tokio RwLock。所有写临界区都是毫秒级短操作，
+        // try_write 正常必中；竞态失败时降级为后台任务回收；连 runtime 都没有的
+        // 极端场景由 execute_parallel_inner 末尾的批次僵尸清理兜底。
+        let id = self.id.clone();
+        match self.active_agents.try_write() {
+            Ok(mut guard) => {
+                let before = guard.len();
+                guard.retain(|a| a.id != id);
+                if guard.len() != before {
+                    debug!("ActiveAgentGuard 同步回收子代理槽位: {}", id);
+                }
+            }
+            Err(_) => {
+                // 此分支需要把 Arc move 进后台 task，必须重新 clone，
+                // 不能复用被 try_write() 借用过的局部变量。
+                let agents = self.active_agents.clone();
+                match tokio::runtime::Handle::try_current() {
+                    Ok(handle) => {
+                        handle.spawn(async move {
+                            let mut guard = agents.write().await;
+                            guard.retain(|a| a.id != id);
+                            warn!("ActiveAgentGuard 异步回收子代理槽位: {}", id);
+                        });
+                    }
+                    Err(_) => {
+                        warn!(
+                            "ActiveAgentGuard 无法立即回收子代理槽位 {}（锁占用且无 runtime），\
+                             交由批次僵尸清理兜底",
+                            id
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 子代理信息（用于列表显示）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentInfo {
@@ -663,10 +758,12 @@ impl SubagentManager {
             id, config.name, task, config.nesting_level
         );
 
-        // 注册为活跃子代理
-        {
-            let mut agents = self.active_agents.write().await;
-            agents.push(ActiveSubagent {
+        // 注册为活跃子代理（RAII 守卫：正常返回/报错/panic/task 被 abort
+        // 四种路径都保证槽位回收，修复外层墙钟 drop future 后 Running 条目
+        // 永久泄漏导致后续派发"已达到最大并行子代理数限制"的事故）
+        let _active_guard = ActiveAgentGuard::register(
+            self.active_agents.clone(),
+            ActiveSubagent {
                 id: id.clone(),
                 name: config.name.clone(),
                 agent_type: config.agent_type.clone(),
@@ -675,12 +772,12 @@ impl SubagentManager {
                 cancellation_token: config.cancellation_token.clone(),
                 parent_id: config.parent_id.clone(),
                 nesting_level: config.nesting_level,
-            });
-        }
+            },
+        )
+        .await;
 
         // 执行子代理循环。
-        // 使用 catch_unwind 防止 run_agent_loop panic 时清理代码被跳过，
-        // 导致活跃子代理列表中永久残留 "Running" 状态的僵尸条目。
+        // catch_unwind 兜底 panic；task 取消路径由 ActiveAgentGuard 的 Drop 兜底。
         let result = AssertUnwindSafe(self.run_agent_loop(&id, &config, &task))
             .catch_unwind()
             .await
@@ -694,28 +791,8 @@ impl SubagentManager {
             })
             .and_then(|r| r);
 
-        // 计算执行时间
+        // 计算执行时间（_active_guard 在函数返回时自动回收槽位）
         let duration_ms = start_time.elapsed().as_millis() as u64;
-
-        // 无论成功还是失败，都更新状态并清理已完成的子代理
-        // 修复：如果 run_agent_loop panic 或被取消，状态不会更新，列表永远增长
-        {
-            let mut agents = self.active_agents.write().await;
-            if let Some(agent) = agents.iter_mut().find(|a| a.id == id) {
-                agent.status = if result.is_ok() {
-                    SubagentStatus::Completed
-                } else if agent.status == SubagentStatus::Cancelled
-                    || config.cancellation_token.is_cancelled()
-                {
-                    // 保留 Cancelled 状态：可能由 cancel() 方法或取消令牌触发
-                    SubagentStatus::Cancelled
-                } else {
-                    SubagentStatus::Failed
-                };
-            }
-            // 移除已完成的子代理（Completed/Failed/Cancelled）
-            agents.retain(|a| a.status == SubagentStatus::Running);
-        }
 
         match result {
             Ok((output, input_tokens_used, output_tokens_used, iterations)) => {
@@ -793,6 +870,23 @@ impl SubagentManager {
         self.execute_parallel_inner(tasks).await
     }
 
+    /// 构造一个「未产出」的失败子代理结果（join 失败/执行错误等占位用）。
+    fn make_failed_subagent(name: String, err: String) -> SubagentResult {
+        SubagentResult {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            agent_type: SubagentType::General,
+            output: String::new(),
+            tokens_used: 0,
+            input_tokens_used: 0,
+            output_tokens_used: 0,
+            iterations: 0,
+            success: false,
+            error: Some(err),
+            duration_ms: 0,
+        }
+    }
+
     /// 并行执行的内部实现（在已确定路由器的 self 上运行）
     ///
     /// 使用 tokio::task::JoinSet 并行启动多个子代理。
@@ -858,9 +952,17 @@ impl SubagentManager {
             })
             .collect();
 
+        // v1.0.393：提交顺序索引 → (id, 名称)。JoinSet 按完成顺序返回，
+        // 此前 results 也按完成顺序 push，父代理汇总文案里的「任务 #1/#2…」
+        // 会与实际任务错位；墙钟超时补位时同样需要按索引找到未完成项。
+        let task_meta: Vec<(String, String)> = tasks
+            .iter()
+            .map(|(config, _)| (config.id.clone().unwrap_or_default(), config.name.clone()))
+            .collect();
+
         info!("并行启动 {} 个子代理（可用槽位: {}）", total, available_slots);
 
-        for (config, task) in tasks {
+        for (seq, (config, task)) in tasks.into_iter().enumerate() {
             // 克隆 Arc 引用，每个子代理共享同一个 provider 和 executor
             let provider = self.provider.clone();
             // v1.0.325：路由器一并下发，保证子代理与父会话相同的鉴权/模型解析
@@ -891,61 +993,127 @@ impl SubagentManager {
                     max_concurrent,
                     current_nesting_depth,
                 };
-                manager.execute(config, task).await
+                let outcome = manager.execute(config, task).await;
+                (seq, outcome)
             });
         }
 
-        // 收集所有结果
-        let mut results = Vec::with_capacity(total);
+        // v1.0.393：批级墙钟。本批最多运行 SUBAGENT_BATCH_WALL_SECS（必须显著
+        // 小于父会话工具阶段外层兜底 TOOL_PHASE_WALL_SECS=1200s）：
+        // 2026-09-26 真实事故中模型把 4 个审查区域拆成 4 次 run_subagents_parallel
+        // 串行调用，每个 worker 撞推理超时 ~480s，第 4 批把整个工具阶段拖过 1200s
+        // 外层硬闸——future 被整体丢弃，前 3 批已完成的结果因 Phase 3 未执行全部
+        // 归零。批级墙钟触发时只中止**本批**未完成 worker，已完成 worker 的结果
+        // 原样保留，父代理至少能拿到部分产出。
+        let batch_start = std::time::Instant::now();
+        let batch_wall = std::time::Duration::from_secs(SUBAGENT_BATCH_WALL_SECS);
+        // seq → 结果；最后按 seq 升序还原提交顺序
+        let mut collected: std::collections::HashMap<usize, SubagentResult> =
+            std::collections::HashMap::with_capacity(total);
         let mut join_error_count = 0usize;
-        while let Some(join_result) = join_set.join_next().await {
-            match join_result {
-                Ok(Ok(result)) => results.push(result),
-                Ok(Err(e)) => {
-                    warn!("子代理执行出错: {}", e);
-                    results.push(SubagentResult {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        name: "unknown".to_string(),
-                        agent_type: SubagentType::General,
-                        output: String::new(),
-                        tokens_used: 0,
-                        input_tokens_used: 0,
-                        output_tokens_used: 0,
-                        iterations: 0,
-                        success: false,
-                        error: Some(e.to_string()),
-                        duration_ms: 0,
-                    });
-                }
-                Err(e) => {
-                    join_error_count += 1;
-                    error!("子代理任务 join 失败: {}", e);
-                    // 注意：不在此处清理 active_agents。
-                    // 旧实现 `agents.retain(|a| a.status == SubagentStatus::Running)`
-                    // 会保留 Running 状态的僵尸代理（panic 导致 execute() 的清理逻辑未执行），
-                    // 反而移除已完成的代理——逻辑完全反了。
-                    // 正确的清理在 while 循环结束后进行（此时所有任务已结束，
-                    // 仍标记为 Running 的必然是僵尸）。
-                    results.push(SubagentResult {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        name: "unknown".to_string(),
-                        agent_type: SubagentType::General,
-                        output: String::new(),
-                        tokens_used: 0,
-                        input_tokens_used: 0,
-                        output_tokens_used: 0,
-                        iterations: 0,
-                        success: false,
-                        error: Some(format!("任务 join 失败: {}", e)),
-                        duration_ms: 0,
-                    });
+        let mut batch_timed_out = false;
+
+        while collected.len() < total {
+            let remaining = batch_wall.saturating_sub(batch_start.elapsed());
+            if remaining.is_zero() {
+                batch_timed_out = true;
+                break;
+            }
+            match tokio::time::timeout(remaining, join_set.join_next()).await {
+                Ok(Some(join_result)) => match join_result {
+                    Ok((seq, Ok(result))) => {
+                        collected.insert(seq, result);
+                    }
+                    Ok((seq, Err(e))) => {
+                        warn!("子代理执行出错(seq={}): {}", seq, e);
+                        let name = task_meta
+                            .get(seq)
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        collected.insert(seq, Self::make_failed_subagent(name, e.to_string()));
+                    }
+                    Err(join_err) => {
+                        // panic/cancel 时 JoinHandle 不返回闭包值，无法知道 seq，
+                        // 占位到第一个空缺槽位，名称按 meta 回填。
+                        join_error_count += 1;
+                        error!("子代理任务 join 失败: {}", join_err);
+                        if let Some(seq) = (0..total).find(|i| !collected.contains_key(i)) {
+                            let name = task_meta
+                                .get(seq)
+                                .map(|(_, n)| n.clone())
+                                .unwrap_or_else(|| "unknown".to_string());
+                            collected.insert(
+                                seq,
+                                Self::make_failed_subagent(
+                                    name,
+                                    format!("任务 join 失败: {}", join_err),
+                                ),
+                            );
+                        }
+                    }
+                },
+                Ok(None) => break, // JoinSet 已排空
+                Err(_) => {
+                    batch_timed_out = true;
+                    break;
                 }
             }
         }
 
-        // 最终清理：JoinSet 已完全排空，任何仍标记为 Running 的代理都是僵尸
-        // （panic 或取消导致 execute() 内部的状态更新未执行）。
-        // R7-BUG-005 修复：只清理本批次启动的代理（batch_ids），
+        if batch_timed_out {
+            warn!(
+                "并行子代理批次墙钟 {}s 到点：已完成 {}/{}，中止其余任务并保留已完成结果",
+                SUBAGENT_BATCH_WALL_SECS,
+                collected.len(),
+                total
+            );
+            // abort 全部未完成 task 并等待取消落地（worker 的 ActiveAgentGuard
+            // 在 drop 时回收槽位，不依赖外层兜底清理）
+            join_set.shutdown().await;
+            for seq in 0..total {
+                if collected.contains_key(&seq) {
+                    continue;
+                }
+                let (id, name) = task_meta
+                    .get(seq)
+                    .cloned()
+                    .unwrap_or_else(|| (uuid::Uuid::new_v4().to_string(), "unknown".to_string()));
+                collected.insert(
+                    seq,
+                    SubagentResult {
+                        id,
+                        name,
+                        agent_type: SubagentType::General,
+                        output: String::new(),
+                        tokens_used: 0,
+                        input_tokens_used: 0,
+                        output_tokens_used: 0,
+                        iterations: 0,
+                        success: false,
+                        error: Some(format!(
+                            "子代理批次墙钟超时（{}s）：本批整体已达时间上限，该任务被中止；\
+                             同批 {} 个已完成子代理的结果已保留并随本次返回。\
+                             请缩小任务范围（只读 explore 单次聚焦一个目录/主题）后在下一轮重新派发",
+                            SUBAGENT_BATCH_WALL_SECS,
+                            collected.len()
+                        )),
+                        duration_ms: batch_start.elapsed().as_millis() as u64,
+                    },
+                );
+            }
+        }
+
+        // 按提交顺序还原结果，保证父代理汇总文案「任务 #N」与 tasks[N] 一一对应
+        let mut results: Vec<SubagentResult> = Vec::with_capacity(total);
+        for seq in 0..total {
+            if let Some(r) = collected.remove(&seq) {
+                results.push(r);
+            }
+        }
+
+        // 最终清理（纵深防御）：ActiveAgentGuard 已在 worker 退出/取消时回收槽位，
+        // 正常路径这里不会发现僵尸；仅当 guard 因运行时句柄获取失败无法回收时兜底。
+        // R7-BUG-005：只处理本批次启动的代理（batch_ids），
         // 避免误伤其他并发 execute_parallel 批次仍在运行的代理。
         {
             let mut agents = self.active_agents.write().await;
@@ -959,10 +1127,10 @@ impl SubagentManager {
                     zombie_count += 1;
                 }
             }
-            if zombie_count > 0 {
+            if zombie_count > 0 || join_error_count > 0 {
                 warn!(
-                    "清理 {} 个僵尸子代理（join 错误: {} 个，僵尸: {} 个）",
-                    zombie_count, join_error_count, zombie_count
+                    "并行批次收尾：join 错误 {} 个，兜底清理僵尸子代理 {} 个",
+                    join_error_count, zombie_count
                 );
             }
             // 移除本批次中所有非 Running 代理（Completed/Failed/Cancelled）
@@ -1410,7 +1578,24 @@ impl SubagentManager {
         let mut calls: std::collections::BTreeMap<u32, (String, String, String)> =
             std::collections::BTreeMap::new();
 
-        while let Some(chunk_result) = stream.next().await {
+        // v1.0.393：chunk-idle 超时。网关半死（连接保持但不再吐任何 chunk）时，
+        // 旧实现裸 await stream.next() 只能等外层整体超时/worker 总超时熔断；
+        // 现在任意两个 chunk 之间超过 SUBAGENT_CHUNK_IDLE_SECS 即判定流式中断，
+        // 提前失败释放预算（持续吐 chunk 的长推理不受影响）。
+        let idle_timeout =
+            std::time::Duration::from_secs(SUBAGENT_CHUNK_IDLE_SECS);
+        loop {
+            let next = tokio::time::timeout(idle_timeout, stream.next()).await;
+            let chunk_result = match next {
+                Ok(Some(chunk_result)) => chunk_result,
+                Ok(None) => break,
+                Err(_) => {
+                    return Err(cncoder_models::error::ModelError::TimeoutError(format!(
+                        "子代理流式响应中断：连续 {}s 未收到任何数据块（网关半死或网络静默断开）",
+                        SUBAGENT_CHUNK_IDLE_SECS
+                    )));
+                }
+            };
             let chunk = chunk_result?;
             if let Some(u) = chunk.usage {
                 usage = u;
@@ -1808,7 +1993,32 @@ impl SubagentManager {
                 debug!("子代理 [{}] 执行工具: {}", id, tool_name);
 
                 // 执行工具
-                let result = self.executor.execute(&tool_name, &args).await;
+                // v1.0.393：独立墙钟兜底。旧实现裸 await，工具（exec/网络类）挂死时
+                // worker 只能烧到自身 900s 总超时；超时只判该工具失败，worker 继续。
+                let result = match tokio::time::timeout(
+                    std::time::Duration::from_secs(SUBAGENT_TOOL_TIMEOUT_SECS),
+                    self.executor.execute(&tool_name, &args),
+                )
+                .await
+                {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        warn!(
+                            "子代理 [{}] 工具 '{}' 执行超过 {}s，判定该工具失败并继续后续迭代",
+                            id, tool_name, SUBAGENT_TOOL_TIMEOUT_SECS
+                        );
+                        messages.push(ChatMessage::tool_result(
+                            &call_id,
+                            format!(
+                                "工具执行超时：'{}' 在 {}s 内未返回，已中止。\
+                                 请缩小操作范围（分批读取/限定目录/拆分命令）后重试，\
+                                 不要以相同的大范围参数再次调用。",
+                                tool_name, SUBAGENT_TOOL_TIMEOUT_SECS
+                            ),
+                        ));
+                        continue;
+                    }
+                };
 
                 let result_content = match result {
                     Ok(exec_result) => {
@@ -3079,6 +3289,230 @@ mod tests {
         let manager = create_test_manager();
         let active = manager.list_active().await;
         assert!(active.is_empty());
+    }
+
+    // ── v1.0.393：ActiveAgentGuard 槽位回收回归（事故：task abort 后 Running 僵尸泄漏）──
+
+    /// chat 直接 panic 的 provider（验证 catch_unwind 路径槽位回收）
+    struct PanicProvider {
+        config: ProviderConfig,
+    }
+    impl PanicProvider {
+        fn new() -> Self {
+            Self {
+                config: ProviderConfig::openai("mock-key"),
+            }
+        }
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for PanicProvider {
+        async fn chat(&self, _request: ChatRequest) -> cncoder_models::error::ModelResult<ChatResponse> {
+            panic!("PanicProvider: 模拟 worker 推理 panic");
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    /// chat 永远不返回的 provider（验证 task 被 abort 时 guard drop 回收）
+    struct HangingProvider {
+        config: ProviderConfig,
+    }
+    impl HangingProvider {
+        fn new() -> Self {
+            Self {
+                config: ProviderConfig::openai("mock-key"),
+            }
+        }
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for HangingProvider {
+        async fn chat(&self, _request: ChatRequest) -> cncoder_models::error::ModelResult<ChatResponse> {
+            // 远超 worker 总超时地挂住；测试中由外部 abort 触发取消
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            unreachable!("HangingProvider 不应在被 abort 后返回")
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    /// 按任务文本选择性延迟的 provider（验证结果按提交顺序而非完成顺序返回）
+    struct KeywordDelayedProvider {
+        config: ProviderConfig,
+    }
+    impl KeywordDelayedProvider {
+        fn new() -> Self {
+            Self {
+                config: ProviderConfig::openai("mock-key"),
+            }
+        }
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for KeywordDelayedProvider {
+        async fn chat(&self, request: ChatRequest) -> cncoder_models::error::ModelResult<ChatResponse> {
+            let haystack: String = request
+                .messages
+                .iter()
+                .map(|m| m.content.as_text())
+                .collect();
+            if haystack.contains("SLOW_MARKER") {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+            Ok(ChatResponse {
+                id: "mock-id".to_string(),
+                model: "mock-model".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant("任务完成"),
+                    finish_reason: "stop".to_string(),
+                }],
+                usage: Usage {
+                    prompt_tokens: 10,
+                    completion_tokens: 20,
+                    total_tokens: 30,
+                    ..Default::default()
+                },
+                thinking: None,
+            })
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    #[tokio::test]
+    async fn test_active_slot_reclaimed_after_success() {
+        let manager = create_test_manager();
+        let config = SubagentConfig {
+            name: "ok".to_string(),
+            max_iterations: 3,
+            max_tokens: 5_000,
+            ..Default::default()
+        };
+        manager.execute(config, "正常任务".to_string()).await.unwrap();
+        assert!(
+            manager.list_active().await.is_empty(),
+            "正常完成后不得残留 Running 槽位"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_active_slot_reclaimed_after_panic() {
+        let provider = Arc::new(PanicProvider::new());
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let manager = SubagentManager::new(provider, executor);
+        let config = SubagentConfig {
+            name: "panic_agent".to_string(),
+            max_iterations: 3,
+            max_tokens: 5_000,
+            ..Default::default()
+        };
+        // worker 内部 panic 被 catch_unwind 兜住，execute 以 success=false 结果返回
+        let result = manager.execute(config, "panic 任务".to_string()).await;
+        let outcome = result.expect("panic 被捕获后应返回 Ok(失败结果) 而非传播 panic");
+        assert!(!outcome.success, "panic 必须判定为失败");
+        assert!(
+            outcome.error.is_some(),
+            "失败结果应携带 panic 错误信息"
+        );
+        assert!(
+            manager.list_active().await.is_empty(),
+            "panic 后 Running 槽位必须由守卫回收"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_active_slot_reclaimed_after_task_abort() {
+        // 事故原样复现：外层墙钟 drop JoinSet → worker task 被 abort（既非 panic
+        // 也不执行普通清理语句），旧实现 Running 条目永久残留。
+        let provider = Arc::new(HangingProvider::new());
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let manager = SubagentManager::new(provider, executor);
+        let active_handle = manager.active_agents.clone();
+        let config = SubagentConfig {
+            name: "hanging_agent".to_string(),
+            max_iterations: 3,
+            max_tokens: 5_000,
+            ..Default::default()
+        };
+        let join = tokio::spawn(async move {
+            manager
+                .execute(config, "挂起任务 HANG".to_string())
+                .await
+        });
+        // 等 worker 完成注册
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while active_handle.read().await.is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            active_handle.read().await.len(),
+            1,
+            "worker 应已注册一个 Running 槽位"
+        );
+        // 外层中止：abort task（等价 JoinSet drop / shutdown）
+        join.abort();
+        let _ = join.await;
+        // guard 的 Drop 必须回收槽位（给异步回收分支一点调度余量）
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !active_handle.read().await.is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            active_handle.read().await.is_empty(),
+            "task abort 后 Running 槽位必须由 ActiveAgentGuard 回收，不得泄漏"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_parallel_results_preserve_submission_order() {
+        // 慢任务放在提交顺序第 1 位：旧实现按完成顺序 push 会得到 [fast, slow]，
+        // v1.0.393 起必须按提交索引返回 [slow, fast]。
+        let provider = Arc::new(KeywordDelayedProvider::new());
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let manager = SubagentManager::new(provider, executor);
+
+        let tasks = vec![
+            (
+                SubagentConfig {
+                    name: "slow_agent".to_string(),
+                    max_iterations: 1,
+                    max_tokens: 5_000,
+                    ..Default::default()
+                },
+                "SLOW_MARKER 慢任务".to_string(),
+            ),
+            (
+                SubagentConfig {
+                    name: "fast_agent".to_string(),
+                    max_iterations: 1,
+                    max_tokens: 5_000,
+                    ..Default::default()
+                },
+                "快任务".to_string(),
+            ),
+        ];
+        let results = manager.execute_parallel(tasks).await.unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].name, "slow_agent",
+            "结果必须按提交顺序归位，实际: {:?}",
+            results.iter().map(|r| &r.name).collect::<Vec<_>>()
+        );
+        assert_eq!(results[1].name, "fast_agent");
     }
 
     #[tokio::test]

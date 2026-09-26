@@ -8561,6 +8561,9 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
                         let cancelled = self.cancellation_token.is_cancelled();
                         if cancelled {
                             warn!("Executing 阶段收到停止信号，已中止工具执行（不再等待工具自清理）");
+                            // 配对被中止工具的前端事件，避免工具卡片永久转圈
+                            self.emit_dangling_tool_finished("用户停止：工具执行被中止")
+                                .await;
                         } else {
                             warn!(
                                 "step_execute 未能在 {}s 兜底上限内返回，已强制中止工具执行（原工具 future 被丢弃、进程树由 Drop 回收）",
@@ -8573,6 +8576,14 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
                                     TOOL_PHASE_WALL_SECS
                                 )))
                                 .await;
+                            // 为 Started 但永远等不到 Finished 的工具调用补发失败事件；
+                            // 下一轮 BuildingPrompt 的 repair_unpaired_tool_calls 会补
+                            // 占位 tool_result 保证 API 合法。
+                            self.emit_dangling_tool_finished(&format!(
+                                "工具阶段超过 {}s 兜底上限，执行被强制中止",
+                                TOOL_PHASE_WALL_SECS
+                            ))
+                            .await;
                             // 当前仍卡在 Executing 且令牌未取消：交回给模型重新决策下一步，
                             // 而不是让状态机在未知扇区无限转圈。
                             self.state.state = AgentState::BuildingPrompt;
@@ -9715,6 +9726,58 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
         Ok(())
     }
 
+    /// 工具阶段被外层墙钟/取消强制中止（step_execute future 被 drop）后，
+    /// 为「已发 ToolCallStarted 但永远等不到 ToolCallFinished」的调用补发失败事件，
+    /// 避免前端工具卡片永久转圈。
+    ///
+    /// 判定依据：最后一条 assistant(tool_calls) 之后缺少对应 tool 结果消息的调用——
+    /// 它们正是被 drop 在执行中的调用（Skip 项不发 Started 但一定会写 tool_result，
+    /// 故不会误判）。仅当该 assistant 之后没有更新的 assistant 消息时才处理。
+    async fn emit_dangling_tool_finished(&self, reason: &str) {
+        let Some(last_tc_idx) = self.messages.iter().rposition(|m| {
+            m.role == "assistant"
+                && m.tool_calls.as_ref().is_some_and(|t| !t.is_empty())
+        }) else {
+            return;
+        };
+        // 之后若已有新的 assistant 消息，说明那一轮早已完成，不属于本次中止现场
+        if self.messages[last_tc_idx + 1..]
+            .iter()
+            .any(|m| m.role == "assistant")
+        {
+            return;
+        }
+        let paired: std::collections::HashSet<&str> = self.messages[last_tc_idx + 1..]
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        let dangling: Vec<(String, String)> = self.messages[last_tc_idx]
+            .tool_calls
+            .as_ref()
+            .map(|tcs| {
+                tcs.iter()
+                    .filter(|tc| !paired.contains(tc.id.as_str()))
+                    .map(|tc| (tc.id.clone(), tc.function.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (call_id, tool_name) in dangling {
+            warn!("为被中止的工具调用补发 ToolCallFinished(success=false): {}", call_id);
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::ToolCallFinished {
+                    call_id,
+                    tool_name,
+                    success: false,
+                    duration_ms: 0,
+                    error_message: Some(reason.to_string()),
+                    recoverable: true,
+                })
+                .await;
+        }
+    }
+
     /// 修复消息历史中不配对的 tool_calls
     ///
     /// 借鉴 MiMo-Code 的 toModelMessagesEffect（errored assistant 跳过）机制，
@@ -9729,6 +9792,7 @@ output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
     /// - 模型返回空工具名/空参数的 tool_calls（流中断或增量未完整）
     /// - 上下文压缩丢失了部分 tool_result 消息
     /// - 会话恢复时消息历史不完整（旧版本数据）
+    /// - 工具阶段被外层墙钟/取消强制中止，step_execute future 被 drop
     async fn repair_unpaired_tool_calls(&mut self) {
         let original_len = self.messages.len();
         let mut changed = false;
@@ -18653,6 +18717,11 @@ let compacted_summary_text = match self
         // 连续失败 break 时也要为已 Started 但未输出的剩余调用补发。
         let mut started_indices: std::collections::HashSet<usize> =
             std::collections::HashSet::new();
+        // v1.0.393：同轮 fan-out 拆单拦截。真实事故中模型一轮连发 4 次
+        // run_subagents_parallel（每次仅 1 个 explore task），零并行收益却串行
+        // 累加超时预算，撑爆工具阶段外层 1200s 墙钟后前 3 批已完成结果被整体丢弃。
+        // 只放行本轮第一个真正进入执行批次的 fan-out 调用，其余引导合并。
+        let mut fan_out_seen = false;
 
         for (idx, tc) in tool_calls.iter().enumerate() {
             let tool_name = &tc.function.name;
@@ -18734,6 +18803,25 @@ let compacted_summary_text = match self
                 continue;
             }
 
+            // v1.0.393：同轮 fan-out 拆单拦截（必须在所有既有守卫通过、
+            // 发出 ToolCallStarted 之前判定，Skip 项不产生 Started 事件）
+            if fan_out_seen
+                && (tool_name == "run_subagents_parallel" || tool_name == "task")
+            {
+                let reason = "错误：同一轮中已经发起过子代理派发（task / \
+                    run_subagents_parallel），禁止串行多次 fan-out——多个子任务必须\
+                    合并进**一次** run_subagents_parallel 调用的 tasks 数组（最多 4 个）\
+                    并行派发，串行多次调用会成倍累加超时预算并导致整批结果被外层墙钟丢弃。\
+                    本次调用已跳过；如需覆盖新区域，请等本轮子代理结果返回后再派下一批。"
+                    .to_string();
+                warn!(
+                    "同轮重复 fan-out 调用 '{}' 已拦截并引导合并（tool_call_id={}）",
+                    tool_name, tc.id
+                );
+                pending.push(Pending::Skip(reason));
+                continue;
+            }
+
             // I4 / D2 / S2：写工具重复熔断 + 只读重复阻断
             let dup_key = format!("{}::{}", tool_name, args);
             if let Some(block_msg) = self.check_write_success_fuse(tool_name, &args) {
@@ -18774,6 +18862,9 @@ let compacted_summary_text = match self
                 })
                 .await;
             started_indices.insert(idx);
+            if tool_name == "run_subagents_parallel" || tool_name == "task" {
+                fan_out_seen = true;
+            }
 
             pending.push(Pending::Exec {
                 tool_name: tool_name.clone(),
@@ -18807,12 +18898,18 @@ let compacted_summary_text = match self
             }
         }
 
+        // v1.0.393：value 携带真实墙钟耗时（执行前 Instant::now 到返回），
+        // 修复此前 Phase 3 结束后才 let start = Instant::now() 导致 duration_ms
+        // 恒为 0、会话事件与 trajectory 全部记录假耗时的埋点事故。
         let mut results_by_idx: std::collections::HashMap<
             usize,
-            Result<
-                cncoder_tools::types::ToolExecutionResult,
-                cncoder_tools::error::ToolError,
-            >,
+            (
+                Result<
+                    cncoder_tools::types::ToolExecutionResult,
+                    cncoder_tools::error::ToolError,
+                >,
+                u64,
+            ),
         > = std::collections::HashMap::with_capacity(exec_batch.len());
 
         if parallel {
@@ -18822,16 +18919,20 @@ let compacted_summary_text = match self
             let mut futs = futures::stream::FuturesUnordered::new();
             for (idx, name, args) in exec_batch.iter() {
                 futs.push(async move {
-                    (idx, s.execute_tool_with_retry(name, args).await)
+                    let started = std::time::Instant::now();
+                    let res = s.execute_tool_with_retry(name, args).await;
+                    (idx, res, started.elapsed().as_millis() as u64)
                 });
             }
-            while let Some((idx, res)) = futures::StreamExt::next(&mut futs).await {
-                results_by_idx.insert(*idx, res);
+            while let Some((idx, res, elapsed_ms)) = futures::StreamExt::next(&mut futs).await {
+                results_by_idx.insert(*idx, (res, elapsed_ms));
             }
         } else {
             for (idx, name, args) in exec_batch {
+                let started = std::time::Instant::now();
                 let res = self.execute_tool_with_retry(&name, &args).await;
-                results_by_idx.insert(idx, res);
+                results_by_idx
+                    .insert(idx, (res, started.elapsed().as_millis() as u64));
             }
         }
 
@@ -18848,11 +18949,14 @@ let compacted_summary_text = match self
                     dup_key,
                 } => {
                     let tc = &tool_calls[idx];
-                    let result = results_by_idx.remove(&idx).unwrap_or_else(|| {
-                        Err(cncoder_tools::error::ToolError::ExecutionFailed {
-                            tool: tool_name.clone(),
-                            message: "工具执行结果丢失".to_string(),
-                        })
+                    let (result, tool_elapsed_ms) = results_by_idx.remove(&idx).unwrap_or_else(|| {
+                        (
+                            Err(cncoder_tools::error::ToolError::ExecutionFailed {
+                                tool: tool_name.clone(),
+                                message: "工具执行结果丢失".to_string(),
+                            }),
+                            0,
+                        )
                     });
 
                     // 差距一：执行已有结论，标记意图为 Done（不再处于待回收状态）。
@@ -18862,9 +18966,7 @@ let compacted_summary_text = match self
                         }
                     }
 
-                    // ---- 执行结果处理（与原串行循环逐字对齐） ----
-                    let tool_start = std::time::Instant::now();
-                    let tool_elapsed_ms = tool_start.elapsed().as_millis() as u64;
+                    // ---- 执行结果处理（tool_elapsed_ms 为 Phase 2 实测墙钟） ----
                     let tool_success = result.as_ref().is_ok_and(|r| r.success);
                     if let Some(sid) = &self.session_id {
                         let tool_err = if tool_success {
@@ -25786,6 +25888,88 @@ mod tests {
             Some(false),
             "读取不存在文件应收到配对的 ToolCallFinished(success=false)"
         );
+    }
+
+    /// v1.0.393：同轮重复 fan-out 拆单拦截。
+    /// 事故中模型一轮连发 4 次 run_subagents_parallel（每次 1 个 explore），
+    /// 零并行收益却串行累加超时预算。只放行第一个，其余 Skip 并引导合并。
+    #[tokio::test]
+    async fn test_process_tool_calls_blocks_repeated_fanout() {
+        let mut agent = create_test_agent(MockQueueProvider::new(vec![]));
+        let mut event_rx = agent.subscribe().unwrap();
+
+        let fanout_tc = |id: &str, name: &str, args: serde_json::Value| ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: name.to_string(),
+                arguments: args.to_string(),
+            },
+        };
+        let calls = vec![
+            // 第一个：空 tasks，快速失败返回但会真正进入 Exec（置位 fan_out_seen）
+            fanout_tc(
+                "call_fanout_1",
+                "run_subagents_parallel",
+                serde_json::json!({ "tasks": [] }),
+            ),
+            // 第二个：必须被拦截
+            fanout_tc(
+                "call_fanout_2",
+                "run_subagents_parallel",
+                serde_json::json!({ "tasks": [] }),
+            ),
+            // 第三个：task 单代理也属于 fan-out，同样拦截
+            fanout_tc("call_fanout_3", "task", serde_json::json!({})),
+        ];
+        agent.process_tool_calls(&calls).await.unwrap();
+
+        // 统计 Started 事件
+        let mut started_ids = std::collections::HashSet::new();
+        let drain = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Ok(event) = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                event_rx.recv(),
+            )
+            .await
+            {
+                if let Some(AgentStreamEvent::ToolCallStarted { call_id, .. }) = event {
+                    started_ids.insert(call_id);
+                }
+            }
+        })
+        .await;
+        assert!(drain.is_ok());
+
+        assert!(
+            started_ids.contains("call_fanout_1"),
+            "第一个 fan-out 调用应正常进入执行，实际 Started: {:?}",
+            started_ids
+        );
+        assert!(
+            !started_ids.contains("call_fanout_2"),
+            "同轮第二个 run_subagents_parallel 不得执行"
+        );
+        assert!(
+            !started_ids.contains("call_fanout_3"),
+            "同轮 task 调用同样不得执行"
+        );
+
+        // Skip 项必须在对应索引位置输出引导文案的 tool_result（保证 API 不错位）
+        let guidance_for = |id: &str| -> Option<String> {
+            agent.messages.iter().find_map(|m| {
+                if m.role == "tool" && m.tool_call_id.as_deref() == Some(id) {
+                    Some(m.content.as_text().to_string())
+                } else {
+                    None
+                }
+            })
+        };
+        let g2 = guidance_for("call_fanout_2").expect("被拦截的调用必须有占位 tool_result");
+        let g3 = guidance_for("call_fanout_3").expect("被拦截的调用必须有占位 tool_result");
+        assert!(g2.contains("禁止串行多次 fan-out"), "实际文案: {}", g2);
+        assert!(g2.contains("run_subagents_parallel"), "实际文案: {}", g2);
+        assert!(g3.contains("禁止串行多次 fan-out"), "实际文案: {}", g3);
     }
 
     /// v1.0.336：真·双份总结（lead 和 body 有 ≥2 个总结性分区标题重叠 + lead 足够长）

@@ -1,3 +1,18 @@
+## [CLI/GUI 1.0.393] - 2026-09-26
+
+### Summary of changes
+
+- **修复子代理 fan-out 超时链事故：同轮 4 次串行派发拖垮工具阶段后，已完成子代理结果全部丢弃、活跃槽位永久泄漏，任务零产出烂尾**（会话事件取证 `session_202609260004029070000.json`：模型把一个全面检查任务拆成 4 次 `run_subagents_parallel`、每次仅 1 个 explore 子代理串行调用，第 4 批把整个工具阶段拖过 1200s 外层兜底，前 3 批已完成结果随 future 被 drop 全部归零；随后 3 次路由推理 120s 超时、600s 无正文切模型，最终会话 Error 收尾——零修复、零计划）。取证定位 6 个相互叠加的根因并逐一修复：
+  - **根因 1（超时预算倒挂）**：单个子代理 worker 总超时 900s，而父会话工具阶段外层墙钟仅 1200s，模型拆成多批串行调用必然撑爆。新增**批次级墙钟 `SUBAGENT_BATCH_WALL_SECS=600s`**（编译期断言 `×2 ≤ 1200` 守住预算护栏）：每批最多 600s 必须返回，配合同轮只允许一次 fan-out 调用，单轮工具阶段子代理最多占用 600s。
+  - **根因 2（超时丢弃全部已完成结果）**：批级墙钟到点时不再整体丢弃 future——abort 未完成 worker 后，**已完成 worker 的结果原样保留并随本次返回**，未完成任务合成明确的失败结果（提示缩小范围后重派），父代理至少能利用部分产出而非从零自查。
+  - **根因 3（active_agents 槽位永久泄漏）**：JoinSet drop/abort worker task 时任务取消既非 panic（`catch_unwind` 捕获不到）也不执行后续注销语句，Running 僵尸条目残留，可用槽位逐次减少直至后续派发全部报"已达到最大并行子代理数限制 (4)"。新增 `ActiveAgentGuard` RAII 守卫：注册即占位、Drop 必移除（同步 `try_write` 快路径 + 锁竞争时后台异步回收 + 批次末尾僵尸清理三层兜底），正常返回/报错/panic/task abort 四条路径都保证槽位回收。
+  - **根因 4（工具耗时埋点恒为假 0）**：`process_tool_calls` 在执行**结束后**才 `Instant::now()` 取耗时，`ToolCallFinished.duration_ms` 与 trajectory 统计全部恒为 0ms（会话日志里子代理 0ms、read_file 全 0/1ms 即此因，不代表工具瞬间完成）。现计时移到每个工具执行前后（并行/串行两条路径分别计时），事件与轨迹统计均为真实墙钟。
+  - **根因 5（worker 无 idle/工具独立超时）**：流式收集 `stream.next()` 裸 await，网关半死（连接不断但不吐 chunk）时只能烧满 worker 总超时。新增 **chunk-idle 超时 180s**（持续吐 chunk 的长推理不受影响，静默断流 180s 即提前失败）；inline worker 单个工具执行新增 **300s 独立墙钟**，超时只判该工具失败、worker 继续下一轮，不杀整个子代理。
+  - **根因 6（同轮重复 fan-out 不拦截）**：`process_tool_calls` 新增同轮 fan-out 拆单守卫——同一轮只放行第一个 `run_subagents_parallel`/`task` 调用，其余直接返回明确引导（必须合并进一次 `run_subagents_parallel` 的 tasks 数组、最多 4 个并行），零并行收益的串行多批派发从源头消失。
+  - **外层中止事件配对**：工具阶段被 1200s 兜底/用户停止强制中止后，为「已发 ToolCallStarted 但永远等不到 Finished」的调用补发 `ToolCallFinished(success=false)`，前端工具卡片不再永久转圈；下一轮 `repair_unpaired_tool_calls` 继续补占位 tool_result 保证 API 不报 400。
+  - **结果排序修正**：并行子代理结果此前按 JoinSet 完成顺序 push，父代理汇总文案的「任务 #1/#2…」与实际任务错位；现按提交索引归位，编号与 tasks 数组一一对应。
+- **工程质量**：新增 6 个回归测试（task abort/panic/正常完成三路径槽位回收、并行结果按提交顺序归位、同轮 fan-out 拦截 + 占位文案与索引不错位、事件配对），超时常量预算以编译期断言固化；`cargo test --workspace` 全绿（cncoder-core 2001 项等全套件零失败），`cargo clippy --workspace --all-targets` 零警告，前端 `tsc --noEmit` 通过。
+
 ## [CLI/GUI 1.0.392] - 2026-09-25
 
 ### Summary of changes
