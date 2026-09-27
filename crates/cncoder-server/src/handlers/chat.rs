@@ -6,6 +6,7 @@
 
 use crate::error::ApiError;
 use crate::handlers::models::{is_valid_model_name, validate_model_exists};
+use crate::protocol::NegotiatedJson;
 use crate::state::AppState;
 use crate::types::{ChatMessageInfo, ChatRequest, SseEvent};
 use axum::extract::{Path, State};
@@ -30,7 +31,7 @@ pub async fn chat(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<ChatRequest>,
+    NegotiatedJson(req): NegotiatedJson<ChatRequest>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     // 解析 Last-Event-ID（断线重连时客户端发送）
     let last_event_id = headers
@@ -81,7 +82,25 @@ pub async fn chat(
     messages.push(cncoder_models::types::ChatMessage::user(&req.message));
 
     // 创建流式事件 channel
-    let (tx, rx) = tokio::sync::mpsc::channel::<SseEvent>(64);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<SseEvent>(64);
+
+    // P1-3：单触点双发转发器。推理任务只向内部 tx 发送（全部既有代码路径不变），
+    // 转发器按固定顺序：① 投递 /chat 发起连接（SSE 行为与断线收敛语义不变）；
+    // ② publish 到会话事件总线 fan-out 给全部 attachments。
+    // 发起连接不在 attachment 注册表中，故不会收到重复事件。
+    let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<SseEvent>(64);
+    let fwd_router = state.event_router.clone();
+    let fwd_session = session_id.clone();
+    tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if sse_tx.send(event.clone()).await.is_err() {
+                // 发起连接断开：停止转发并 drop 内部 rx，任务侧 tx.is_closed()
+                // 随即成立，按既有逻辑收敛退出。
+                break;
+            }
+            fwd_router.publish(&fwd_session, event);
+        }
+    });
 
     // 在 spawn 前 clone tx，供 register_task 使用（tx 会被 move 到 spawn 闭包内）
     let tx_for_register = tx.clone();
@@ -491,7 +510,7 @@ pub async fn chat(
     // sender drop。register_task 持有 sender 不影响 receiver drop 时的 is_closed 行为。
     // 当 SSE 流结束（客户端断开），rx 被 drop，spawn 闭包内的 tx.is_closed() 会正确
     // 返回 true。此处的修复仅为添加注释说明，无需代码变更。
-    let receiver_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let receiver_stream = tokio_stream::wrappers::ReceiverStream::new(sse_rx);
     let stream = tokio_stream::StreamExt::map(receiver_stream, move |event| {
         // R11-DEEP-004: 修复错误吞噬。原 `unwrap_or_default()` 在序列化失败时
         // 返回空字符串，客户端收到空 data 字段的 SSE 事件，既无错误提示也无重试，

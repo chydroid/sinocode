@@ -4,6 +4,7 @@
 // 使用 Axum 的 State 共享机制，在所有 handler 之间共享应用状态。
 // =============================================================================
 
+use crate::session_router::SessionEventRouter;
 use crate::types::SseEvent;
 use cncoder_core::{CnCoderConfig, SessionStore};
 use cncoder_models::router::ModelRouter;
@@ -45,6 +46,10 @@ pub struct AppState {
     /// 各会话的保存互斥锁（session_id -> Mutex）
     /// 串行化同一会话的 save_chat_history 操作，防止并发 load-save 覆盖
     pub session_save_locks: Arc<RwLock<HashMap<String, Arc<Mutex<()>>>>>,
+    /// P1-3：多客户端会话事件路由器（SSE attachments + 环形回放缓冲）
+    /// 与 session_event_txs 职责分离：后者仅服务 /chat 发起连接的 cancel 投递，
+    /// 附件客户端的 fan-out/回放全部经此路由器。
+    pub event_router: Arc<SessionEventRouter>,
 }
 
 impl AppState {

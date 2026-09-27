@@ -13,6 +13,8 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  # 手动触发：用于跑 evals-live（真实模型冒烟，需仓库 secrets）
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -92,6 +94,39 @@ jobs:
           shared-key: test-${{ matrix.os }}
       - name: 运行测试
         run: cargo test --workspace --no-fail-fast
+
+  # ── 离线评估门禁 ──
+  evals:
+    name: Offline Evals
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: evals
+      # run_offline 任一断言失败时退出码非零，job 失败（CI 门禁语义）
+      - name: 运行离线评估任务集
+        run: cargo run -p cncoder-evals --example run_offline
+
+  # ── live 评估冒烟（仅手动触发，需配置仓库 secrets）──
+  evals-live:
+    name: Live Evals Smoke (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: evals-live
+      - name: 真实模型冒烟
+        env:
+          CNCODER_EVAL_LIVE: "1"
+          CNCODER_EVAL_API_KEY: ${{ secrets.CNCODER_EVAL_API_KEY }}
+          CNCODER_EVAL_BASE_URL: ${{ secrets.CNCODER_EVAL_BASE_URL }}
+          CNCODER_EVAL_MODEL: ${{ secrets.CNCODER_EVAL_MODEL }}
+        run: cargo run -p cncoder-evals --example live_smoke
 
   # ── 多平台构建 ──
   build:

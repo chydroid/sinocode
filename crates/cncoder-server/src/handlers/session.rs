@@ -5,17 +5,25 @@
 // =============================================================================
 
 use crate::error::ApiError;
+use crate::protocol::NegotiatedJson;
+use crate::session_router::RoutedEvent;
 use crate::state::AppState;
-use crate::types::{CreateSessionRequest, SessionDetail, SessionInfo};
-use axum::extract::{Path, State};
+use crate::types::{CreateSessionRequest, SseEvent, SessionDetail, SessionInfo};
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
+use serde::Deserialize;
+use std::convert::Infallible;
+use std::sync::Arc;
+use tokio_stream::{Stream, StreamExt};
 
 /// 创建新会话
 ///
 /// POST /api/sessions
 pub async fn create_session(
     State(state): State<AppState>,
-    Json(req): Json<CreateSessionRequest>,
+    NegotiatedJson(req): NegotiatedJson<CreateSessionRequest>,
 ) -> Result<Json<SessionInfo>, ApiError> {
     // 生成会话 ID
     let session_id = cncoder_core::generate_session_id(None);
@@ -70,6 +78,7 @@ pub async fn create_session(
         context_snapshot: None,
         iteration_count: 0,
         tool_call_decisions: std::collections::HashMap::new(),
+        rewind_undo_snapshot: None,
     };
 
     // 序列化并保存到文件
@@ -190,10 +199,212 @@ pub async fn delete_session(
     // R3b-2: 清理 session_save_locks 条目，防止内存泄漏
     state.remove_save_lock(&id).await;
 
+    // P1-3：移除会话事件总线（环形缓冲与在线 attachments 一并释放）
+    state.event_router.remove_session(&id);
+
     tracing::info!("删除会话: {}", id);
 
     Ok(Json(serde_json::json!({
         "success": true,
         "message": format!("会话 {} 已删除", id)
     })))
+}
+
+// =============================================================================
+// P1-3：多客户端 SSE attachments
+// =============================================================================
+
+/// `GET /api/sessions/:id/events` 的查询参数
+#[derive(Debug, Deserialize)]
+pub struct AttachQuery {
+    /// 客户端自定 attachment ID（缺省服务端生成 UUID）
+    #[serde(default)]
+    pub attachment_id: Option<String>,
+}
+
+/// SSE 断开时自动注销 attachment 的 RAII 守卫（随流一起 drop）
+struct AttachmentGuard {
+    router: Arc<crate::session_router::SessionEventRouter>,
+    session_id: String,
+    attachment_id: String,
+}
+
+impl Drop for AttachmentGuard {
+    fn drop(&mut self) {
+        self.router
+            .detach(&self.session_id, &self.attachment_id);
+    }
+}
+
+/// 返回 SseEvent 的 SSE 事件类型名（与 /chat 流保持一致）
+fn sse_event_type_name(event: &SseEvent) -> &'static str {
+    match event {
+        SseEvent::Token { .. } => "token",
+        SseEvent::ToolCall { .. } => "tool_call",
+        SseEvent::ToolResult { .. } => "tool_result",
+        SseEvent::Done { .. } => "done",
+        SseEvent::Error { .. } => "error",
+        SseEvent::CommandOutput { .. } => "command_output",
+    }
+}
+
+/// 构造附件事件信封 JSON：原事件扁平字段保留在顶层，仅新增 seq / attachment_id
+fn routed_event_envelope(attachment_id: &str, routed: &RoutedEvent) -> serde_json::Value {
+    let mut value = serde_json::to_value(&routed.event).unwrap_or_else(|_| {
+        serde_json::json!({"type":"error","message":"internal_serialization_failed"})
+    });
+    if let Some(object) = value.as_object_mut() {
+        object.insert("seq".to_string(), serde_json::json!(routed.seq));
+        object.insert(
+            "attachment_id".to_string(),
+            serde_json::json!(attachment_id),
+        );
+    }
+    value
+}
+
+/// 渲染附件事件信封：原事件扁平字段保留在顶层，仅新增 seq / attachment_id
+fn render_routed_event(attachment_id: &str, routed: RoutedEvent) -> Event {
+    let event_type = sse_event_type_name(&routed.event);
+    let seq = routed.seq;
+    let value = routed_event_envelope(attachment_id, &routed);
+    Event::default()
+        .event(event_type)
+        .id(seq.to_string())
+        .data(value.to_string())
+}
+
+/// 构造回放缺口提示 JSON（seq 过旧、环形缓冲无法补全）
+fn replay_unavailable_payload(
+    attachment_id: &str,
+    from_seq: u64,
+    oldest_available_seq: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "event_replay_unavailable",
+        "attachment_id": attachment_id,
+        "seq": serde_json::Value::Null,
+        "from_seq": from_seq,
+        "oldest_available_seq": oldest_available_seq,
+    })
+}
+
+/// 渲染回放缺口提示（seq 过旧、环形缓冲无法补全）
+fn render_replay_unavailable(
+    attachment_id: &str,
+    from_seq: u64,
+    oldest_available_seq: u64,
+) -> Event {
+    Event::default()
+        .event("event_replay_unavailable")
+        .data(replay_unavailable_payload(attachment_id, from_seq, oldest_available_seq).to_string())
+}
+
+/// 建立会话事件 SSE attachment（多客户端可 attach 同一会话）
+///
+/// `GET /api/sessions/:id/events?attachment_id=<可选>`，可带 `Last-Event-ID`
+/// 请求环形缓冲增量回放。会话不存在在 SSE 建立前返回 404（区别于静默空流）。
+pub async fn session_events(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<AttachQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    // 先校验会话存在（不存在 → 404），避免对无效会话静默挂空流
+    state
+        .session_store
+        .load(&session_id)
+        .await
+        .map_err(|_| ApiError::session_not_found(&session_id))?;
+
+    let last_event_id = headers
+        .get("Last-Event-ID")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let (attachment_id, rx, replay_unavailable) = state
+        .event_router
+        .attach(&session_id, query.attachment_id, last_event_id);
+
+    let guard = AttachmentGuard {
+        router: state.event_router.clone(),
+        session_id: session_id.clone(),
+        attachment_id: attachment_id.clone(),
+    };
+
+    // 回放缺口提示必须先于实时事件送达
+    let render_id = attachment_id.clone();
+    let prelude = if let Some(oldest) = replay_unavailable {
+        vec![Ok(render_replay_unavailable(
+            &render_id,
+            last_event_id,
+            oldest,
+        ))]
+    } else {
+        Vec::new()
+    };
+
+    let live = tokio_stream::wrappers::ReceiverStream::new(rx)
+        .map(move |routed| Ok::<_, Infallible>(render_routed_event(&render_id, routed)));
+    let stream = tokio_stream::iter(prelude).chain(live);
+
+    // guard 随流存活；SSE 断开（流 drop）即注销 attachment
+    let stream = stream.map(move |item| {
+        let _guard = &guard;
+        item
+    });
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// 主动摘除 attachment（幂等：重复调用/不存在均 200）
+///
+/// `DELETE /api/sessions/:id/attachments/:attachment_id`
+pub async fn detach_attachment(
+    State(state): State<AppState>,
+    Path((session_id, attachment_id)): Path<(String, String)>,
+) -> Json<serde_json::Value> {
+    let existed = state
+        .event_router
+        .detach(&session_id, &attachment_id);
+    Json(serde_json::json!({
+        "success": true,
+        "session_id": session_id,
+        "attachment_id": attachment_id,
+        "existed": existed,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_router::RoutedEvent;
+
+    /// 附件信封：原事件扁平字段保留，顶层新增 seq / attachment_id
+    #[test]
+    fn test_render_routed_event_envelope() {
+        let routed = RoutedEvent {
+            seq: 42,
+            event: SseEvent::Token {
+                content: "你好".to_string(),
+            },
+        };
+        let value = routed_event_envelope("att-1", &routed);
+        assert_eq!(value["type"], "token");
+        assert_eq!(value["content"], "你好");
+        assert_eq!(value["seq"], 42);
+        assert_eq!(value["attachment_id"], "att-1");
+    }
+
+    /// 回放缺口提示载荷字段齐全
+    #[test]
+    fn test_render_replay_unavailable_payload() {
+        let value = replay_unavailable_payload("att-2", 300, 51);
+        assert_eq!(value["type"], "event_replay_unavailable");
+        assert_eq!(value["attachment_id"], "att-2");
+        assert_eq!(value["from_seq"], 300);
+        assert_eq!(value["oldest_available_seq"], 51);
+        assert!(value["seq"].is_null());
+    }
 }

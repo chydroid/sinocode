@@ -28,6 +28,7 @@ import {
   FiServer,
   FiMinimize2,
   FiLink,
+  FiRefreshCw,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -36,6 +37,7 @@ import { AUTO_MODEL_SELECT, AUTO_MODEL_SELECT_LABEL } from "../types";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { accessibleClick } from "../utils/a11y";
+import { mergeRefreshedCatalog, type ModelCatalogEntry } from "../utils/modelCatalog";
 import {
   isTaskSummaryContent,
   isInterruptSummaryContent,
@@ -2159,6 +2161,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [providerModelsMap, setProviderModelsMap] = useState<Map<string, string[]>>(new Map());
   // 底部模型选择下拉框
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
+  // P1-1：动态模型目录刷新中标志（禁用刷新按钮、显示 spinner）
+  const [isRefreshingModels, setIsRefreshingModels] = useState(false);
   // 输入框展开状态（false=默认约5行，true=展开至约12行/400px）
   const [inputExpanded, setInputExpanded] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
@@ -3137,6 +3141,41 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     window.addEventListener("config-changed", handler);
     return () => window.removeEventListener("config-changed", handler);
   }, []);
+
+  // P1-1：强制刷新动态模型目录（调用各 provider 的 /models 端点）
+  const handleRefreshModels = useCallback(async () => {
+    if (isRefreshingModels) return;
+    setIsRefreshingModels(true);
+    try {
+      const entries = await invoke<ModelCatalogEntry[]>("refresh_model_catalog", {
+        provider: null,
+        force: true,
+      });
+      // 合并为不可变更新（纯函数，单测覆盖覆盖/保留/去重/过滤语义）
+      const merged = mergeRefreshedCatalog(
+        availableModels,
+        providerModelsMap,
+        entries,
+      );
+      setAvailableModels(merged.availableModels);
+      setProviderModelsMap(merged.providerModelsMap);
+      toast(
+        "success",
+        t("chat.model.refreshed", { count: merged.availableModels.length }),
+        3000,
+      );
+    } catch (e) {
+      console.error("刷新模型目录失败:", e);
+      toast("error", t("chat.model.refresh_failed", { err: String(e) }), 4000);
+    } finally {
+      setIsRefreshingModels(false);
+    }
+  }, [
+    isRefreshingModels,
+    availableModels,
+    providerModelsMap,
+    t,
+  ]);
 
   // 关键修复：监听项目根目录变更，自动重置会话状态
   // 当用户在 Settings 或 FileTree 中切换项目后，后端已重置 session_id 和消息历史，
@@ -5703,6 +5742,21 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   </>
                 )}
               </div>
+              {/* P1-1：动态模型目录刷新（强制调用各 provider 的 /models 端点） */}
+              <button
+                type="button"
+                onClick={handleRefreshModels}
+                disabled={availableModels.length === 0 || isRefreshingModels}
+                className="p-1 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                title={t("chat.model.refresh")}
+                aria-label={t("chat.model.refresh")}
+              >
+                {isRefreshingModels ? (
+                  <FiLoader className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FiRefreshCw className="w-3.5 h-3.5" />
+                )}
+              </button>
               {/* 提示词优化按钮：调用 LLM 重写当前输入 */}
               <button
                 type="button"

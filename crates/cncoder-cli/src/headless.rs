@@ -213,6 +213,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         &working_dir,
         checkpoint_callback,
         plugin_runtime,
+        app_config.agent.strict_tool_param_validation,
     );
 
     // 5. 获取当前模型名（优先使用用户指定的模型）
@@ -603,6 +604,7 @@ fn create_headless_executor(
     working_dir: &str,
     checkpoint_callback: Option<Arc<dyn cncoder_tools::types::CheckpointCallback>>,
     plugin_runtime: Arc<tokio::sync::RwLock<cncoder_plugins::PluginRuntime>>,
+    strict_param_validation: bool,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
     let context = ToolContext {
@@ -640,7 +642,15 @@ fn create_headless_executor(
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
     };
-    Arc::new(ToolExecutor::new(registry, context))
+    Arc::new(ToolExecutor::new_with_policy(
+        registry,
+        context,
+        if strict_param_validation {
+            cncoder_tools::validation::AdditionalPropertiesPolicy::Strict
+        } else {
+            cncoder_tools::validation::AdditionalPropertiesPolicy::Lenient
+        },
+    ))
 }
 
 /// 发射流式事件（用于 JsonStream 输出格式）

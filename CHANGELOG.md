@@ -1,3 +1,57 @@
+## [CLI/GUI 1.0.400] - 2026-09-27
+
+### Summary of changes
+
+- **P2-1：新增 cncoder-evals 离线评估 harness**（workspace 第 9 个 crate：`crates/cncoder-evals`，确定性、零网络）。
+  - **case 契约**：`EvalCase { id, description, prompt, fixture_files, turns, expect }`；`ScriptedTurn` 描述逐轮正文/工具调用/脚本化 token，工具参数支持 `${WORKDIR}` 占位符；`Expectations` 支持 Done 终态、错误终态子串（`expect_error_contains`）、工具调用精确序列、失败工具数、文件存在性/包含/全等、迭代上限、token 下限。
+  - **ScriptedProvider**：实现 `ModelProvider`（流式主路径 + 非流式回退），逐轮产出 content delta / tool_call delta / 末块 usage+finish_reason；轮次耗尽返回明确 `ModelError`（"脚本轮次耗尽…第 N 轮"），绝不 panic；错误清晰反馈给真实 AgentLoop。
+  - **真实装配**：runner 在 tempdir 写入 fixture，以 `ToolRegistry::default()` 内置文件工具（full 权限 + skip_approval）+ ScriptedProvider 驱动**真实 AgentLoop**（受限迭代数），订阅真实 `AgentStreamEvent` 流转录。
+  - **转录与重放**：`TranscriptEventKind`（InferenceStart/Token/InferenceComplete/ToolCall/ToolResult/Done/Error）从 AgentStreamEvent 投影；`Transcript` JSONL 写出/读回，指标为纯函数复算（重放一致）。
+  - **指标/报告**：成功率、推理步数、输入/输出/总 token、工具错误率、耗时；`EvalReport` JSON + Markdown 渲染；`examples/run_offline` 断言失败退出码 1（CI 门禁语义），`examples/live_smoke` 默认跳过、仅 `CNCODER_EVAL_LIVE=1` + 环境变量配置真实端点时触网。
+  - **内置任务集**：`fs-create-then-read`（建文件→读回）与 `fs-tool-failure-recovery`（读不存在文件失败→创建恢复，工具错误率 50%）；实测 3 步/520 token、3 步/450 token。
+  - **CI**：ci.yml 增加 `workflow_dispatch` 触发、`evals` 离线门禁 job（随 PR/push 运行）与 `evals-live` 手动 job（仅 workflow_dispatch，读 CNCODER_EVAL_* secrets）。
+  - **测试**：4 项 harness 契约测试（任务集全过且 5 指标齐备、JSONL 重放复算一致、断言失败明确标注不 panic、脚本耗尽明确错误不 panic），全绿；clippy `-D warnings` 零警告、fmt clean。
+
+## [CLI/GUI 1.0.399] - 2026-09-27
+
+### Summary of changes
+
+- **P2-2：遥测契约化（sink 可注入）**（cncoder-core，[telemetry.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/telemetry.rs) 单文件重构；对外便捷函数签名零改动，调用方无需适配）。
+  - **版本化对外契约**：`TELEMETRY_SCHEMA_VERSION=1` + `VersionedTelemetryEvent { schema_version, emitted_at(UTC RFC3339), payload }`，payload 沿用 `TelemetryEvent` 的内部 tagged 枚举；文档锁定演进规则——只允许新增变体/可选字段，破坏性变更必须升 schema 版本。
+  - **sink trait**：`TelemetrySink: Send + Sync`（`emit(&VersionedTelemetryEvent)` 同步非阻塞 + `buffered_count()` + 异步批量 `flush()`，后两者带默认实现）；内置 `NullSink`（默认/关闭）、`HttpTelemetrySink`（迁移原批量缓冲 + 30s 超时 endpoint POST + 空端点丢弃 + 网络/服务端错误静默丢批，锁中毒不阻塞调用方）、`CallbackSink`（宿主/插件闭包注入）、`VecSink`（内存收集，供测试与 evals 复用）。
+  - **客户端装配**：`TelemetryClient::new` 按 enabled 选择 Http/Null（默认行为不变：enabled 默认 false、匿名、静默失败）；新增 `TelemetryClient::with_sink(config, sink)` 与全局 `init_telemetry_with_sink`（与 init 相同的锁内覆盖语义，文档注明仅限启动期）；缓冲与批量/心跳阈值改从 sink 计数读取，统计摘要逻辑不变。
+  - **测试**：新增 7 个（信封 JSON 线格式锁定+往返、CallbackSink 收 schema_version=1 事件、enabled=false sink 零事件、VecSink collect/take、HttpSink 无效端点静默失败、空端点丢批、全局自定义 sink 注入）；telemetry 37 项全绿，cncoder-core clippy `-D warnings` 零警告。
+
+## [CLI/GUI 1.0.398] - 2026-09-27
+
+### Summary of changes
+
+- **P1-3：服务端严格协议握手 + 多客户端会话事件路由**（cncoder-server；Tauri GUI 不消费 HTTP API，按契约零改动）。
+  - **协议握手 v1（新 `protocol.rs`）**：`POST /api/protocol/hello`（ClientHello `deny_unknown_fields` → ServerHello 返回协议版本区间、服务端版本与 `session-events`/`models-refresh` 特性集），`CURRENT_PROTOCOL_VERSION=MIN_PROTOCOL_VERSION=1`；后续请求以 `X-Protocol-Version` 头协商——无头 legacy 客户端宽松解析正常服务，响应回 `X-Protocol-Version: 1` 与 `X-Protocol-Deprecated: missing-handshake` 仅提示；版本越界（0 或 99）统一 426 `{error:protocol_version_unsupported, supported:{min,current}}`；头值非法 400。
+  - **严格请求体（D4）**：`KnownFields` trait + `impl_known_fields!` 宏为 9 个请求 DTO（CreateSession/Chat/UpdateConfig/ExecuteTool/FileTree/WriteFile/EditFile/SwitchModel/RefreshModels）声明顶层字段表，`NegotiatedJson<T>` 提取器仅对 v1 客户端在反序列化前拒绝顶层未知字段（400 `{error:unknown_field, field}`，v1 只保证顶层严格，嵌套严格留待 v2）；legacy 路径与 axum::Json 完全等价。9 个 mutating handler 全部切换，CORS 放行/暴露协商头与 Last-Event-ID。
+  - **多客户端会话路由（新 `session_router.rs`）**：`SessionEventRouter` 按会话持有总线——每会话 256 事件环形回放缓冲、每 attachment 128 容量 mpsc；`GET /api/sessions/{id}/events?attachment_id=` 建立 SSE attachment（建立前校验会话存在，不存在 404），事件信封 `{seq, attachment_id, type, ...原扁平字段}`，`Last-Event-ID` 断线增量补发、seq 过旧先发 `event_replay_unavailable` 再推实时；慢消费者通道满即单独摘除并计数，不影响其他客户端；RAII 守卫在 SSE 断开时自动 detach，`DELETE .../attachments/{id}` 主动幂等摘除，删除会话整体回收总线。
+  - **/chat 单触点双发**：推理任务仍只写原内部通道，新增转发器固定「先发起连接（行为/断线收敛不变）→ 再 publish 总线」顺序，发起连接不入注册表故无重复事件。
+  - **测试**：新增 18 个（6 路由层：双客户端有序同 seq fan-out、增量回放、过旧缺口、慢消费者隔离、detach 幂等/删会话、自定义 ID；2 信封渲染；10 项 axum 应用测试：hello 200/426×2/未知字段、legacy 宽松+提示头、v1 未知字段 400 带字段名、v1 合法通过、请求头越界 426、attach 404、detach 幂等）；cncoder-server 31 项全绿，全 workspace clippy `-D warnings` 零警告、测试全绿。
+
+## [CLI/GUI 1.0.397] - 2026-09-27
+
+### Summary of changes
+
+- **P1-2：会话持久化品牌类型 ID + rewind 回放契约**（cncoder-core，跨 cncoder-server / cncoder-cli / cncoder-gui 构造点适配）。
+  - **品牌类型 ID（编译期防混用，线格式零变化）**：`SessionId(String)` 字段收窄为私有并补齐 `as_str`/`From<String>`/`From<&str>`/`From<SessionId> for String`/`AsRef<str>`/`Borrow<str>`/`FromStr` 转换面，`#[serde(transparent)]` 保证旧 JSON 中的裸字符串 ID 直接可读、写出仍是裸字符串；新增 `SnapshotId(Uuid)` 品牌类型（transparent，含 `as_uuid`/双向 `From<Uuid>`/`FromStr`/Copy），`SessionSnapshot.id` 由裸 `Uuid` 改型，旧快照文件中的 Uuid 字符串可无缝反序列化。server/CLI/GUI 边界的裸 String 接口未改，protocol.rs 同名类型别名保持孤岛不动。
+  - **rewind undo 快照持久化 + 回放一致性校验**：`MessageRewindSnapshot` 增加 Serialize/Deserialize 与 `is_consistent()`（可见计数不越消息总数且等于真实可见计数，system/tool 消息不计入）；`SessionData` 新增 `#[serde(default, skip_serializing_if = "Option::is_none")] rewind_undo_snapshot`（缺省即 None，旧文件天然兼容），`to_data()` 带出快照、`from_data()` 仅在一致性校验通过时恢复，损坏/篡改快照静默丢弃不阻断会话加载；GUI 三处增量保存路径改为透传既有快照，避免保存时清空 undo 状态。
+  - **回放契约测试（9 个新增）**：SessionId 线格式/转换面/Borrow 查找、SnapshotId 与裸 Uuid JSON 等价及旧格式反序列化、rewind→to_data→from_data→undo 全链路消息计数与内容一致、不一致快照恢复时丢弃、移除全部后加字段的旧版 SessionData JSON 直接可读（向后兼容硬约束）、分支父子链接/标题/消息持久化往返、快照 JSON serde 与 is_consistent 边界、快照经 SessionStore 真实落盘 load 恢复。cncoder-core 2026 项测试全绿，全 workspace clippy `-D warnings` 零警告。
+
+## [CLI/GUI 1.0.396] - 2026-09-27
+
+### Summary of changes
+
+- **P1-1 收尾：动态模型目录 TTL 缓存 + 强制刷新端点 + GUI 刷新入口**（cncoder-models / cncoder-server / cncoder-gui）。
+  - **router 动态目录（cncoder-models/router.rs）**：`ModelRouter` 新增共享 `catalog_cache: Arc<Mutex<HashMap<String, CachedCatalog>>>`（TTL 300s，常量 `MODEL_CATALOG_TTL_SECS`），`list_models_cached(provider, force_refresh)` 命中 TTL 直接返回、未命中调 `ModelProvider::list_models()` 动态拉取并与静态配置求并集（动态在前、去重补尾，D1 决策）；`UnsupportedFeature` 与网络错误均静默回退静态列表且不写缓存（下次自动重试）；`refresh_catalog(provider, force)` 用 `futures::join_all` 并发刷新全部/指定 provider，刷新在 router 廉价 Clone 的快照上执行、克隆体经 Arc 共享缓存，不持锁跨 await。新增 `is_model_known`/`is_model_known_for`（静态 ∪ 缓存的模型存在性判定，纯缓存不触网）。7 个新单测覆盖 TTL 命中不重复拉取、force 绕 TTL、失败回退+重试、不支持 provider 走静态、并集去重动态在前、Clone 共享缓存、全量/单 provider 刷新；既有 2 个 Faux handoff 测试不回归。
+  - **server 端点（cncoder-server）**：新增 `POST /api/models/refresh`（请求体 `{provider?: string, force?: bool}`，返回与 GET /api/models 同构目录；未注册 provider 返回 400 INVALID_PROVIDER）；`switch_model` 与 `validate_model_exists` 的模型存在性口径从「仅静态 available_models」改为 `is_model_known`（含 default_model 与动态缓存），刷新发现的新模型无需重启/改配置即可切换。3 个 axum 应用测试覆盖空 router 刷新 200、未注册 provider 400、校验口径变化。
+  - **GUI 入口（cncoder-gui）**：新增 Tauri 命令 `refresh_model_catalog(provider, force)`（过滤 `__cncoder_auto__`、按名排序、快照执行不阻塞 router）；聊天面板模型下拉旁新增刷新按钮（spinner/禁用态/i18n 中英双语，成功提示模型总数、失败 Toast 报错），下拉状态经纯函数 `mergeRefreshedCatalog`（utils/modelCatalog.ts）做不可变合并：刷新结果整体覆盖同名 provider 分组、缺失分组容错保留、跨 provider 去重、自动选择标记过滤、空结果不清空，附 4 个 vitest。
+  - **工程质量**：cncoder-models 与 cncoder-server 测试全绿、clippy `-D warnings` 零警告（顺带清理 failover Faux 测试模块 2 个历史警告），GUI `tsc --noEmit` 通过、vitest 306 项全绿。
+
 ## [CLI/GUI 1.0.395] - 2026-09-27
 
 ### Summary of changes
@@ -291,9 +345,12 @@
 
 - 🔄 **sanitize_tool_name 第 5 步：废弃工具名→现有工具重写**（实测 session：grep_search 被调 4 次全 ToolNotFound）
   - grep_search / search_content / grep → search_files
-  - git_diff / git_status / git_* → un_command
-  - copy_file → un_command
-  - search_session_history → ead_session_history
+  - git_diff / git_status / git_* → 
+un_command
+  - copy_file → 
+un_command
+  - search_session_history → 
+ead_session_history
 - 🛠️ **collect_partial_findings 扩展为同时收集 tool_call 结果摘要**
   - 探索型子代理 80%+ 的发现藏在 run_command/search_files/read_file 等工具结果里
   - 此前只收 assistant 正文，触顶时 tool_result 全丢 → 父代理只能拿到"最后一分钟草草写的总结"
@@ -345,7 +402,8 @@
   - 删所有 registry register 块、dispatch arm、partition/types/agent 里的字符串引用
   - 别名映射 search_content → search_files、git_status → run_command
   - 净减 **2766 行**
-- ✨ **丰富 ead_session_history**：补齐 registry 参数 schema（scope/role_filter/from_offset/count/fallback），支持只读用户指令、只读助手总结、不用指定 session_id 自动 fallback
+- ✨ **丰富 
+ead_session_history**：补齐 registry 参数 schema（scope/role_filter/from_offset/count/fallback），支持只读用户指令、只读助手总结、不用指定 session_id 自动 fallback
 - 🐛 **新增 sanitize_tool_name() 防止 ToolNotFound**：LLM 输出的 tool_call.name 常混入 HTML 标签残片（如 "git add -A\n</parameter"），execute() 入口统一清洗；6 个单元测试覆盖实测场景
 - 🧠 **系统提示词强化"先查清根因再动手"**：bug 修复强制先定位 root cause 再改代码；第一步通常是"定位根因"
 - 🧩 **修复第二窗口崩溃**：working_dir 用 %TEMP%\cncoder_second_instance 隔离；process lock retry + flush；directory walker MAX_WALK_DEPTH=128 + symlink 保护

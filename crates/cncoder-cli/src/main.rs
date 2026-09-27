@@ -3527,6 +3527,7 @@ fn create_executor(
     custom_tools: &[CustomToolConfig],
     plugin_runtime: Arc<RwLock<PluginRuntime>>,
     extension_tools: Vec<CustomToolConfig>,
+    strict_param_validation: bool,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
 
@@ -3574,7 +3575,15 @@ fn create_executor(
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
     };
-    Arc::new(ToolExecutor::new(registry, context))
+    Arc::new(ToolExecutor::new_with_policy(
+        registry,
+        context,
+        if strict_param_validation {
+            cncoder_tools::validation::AdditionalPropertiesPolicy::Strict
+        } else {
+            cncoder_tools::validation::AdditionalPropertiesPolicy::Lenient
+        },
+    ))
 }
 
 // =============================================================================
@@ -4645,6 +4654,7 @@ async fn handle_save_session(session: &ReplSession) {
                 iteration_count: 0,
 
                 tool_call_decisions: std::collections::HashMap::new(),
+                rewind_undo_snapshot: None,
             };
             match serde_json::to_string_pretty(&data) {
                 Ok(json) => {
@@ -4721,6 +4731,7 @@ async fn handle_export_session(session: &ReplSession, args: &str) {
         iteration_count: 0,
 
         tool_call_decisions: std::collections::HashMap::new(),
+        rewind_undo_snapshot: None,
     };
 
     if use_json {
@@ -6674,6 +6685,7 @@ async fn main_inner() -> anyhow::Result<()> {
         &config.custom_tools,
         plugin_runtime.clone(),
         extension_tools,
+        config.agent.strict_tool_param_validation,
     );
 
     // ── 确定当前模型名称 ──
@@ -7255,6 +7267,7 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
                     iteration_count: 0,
 
                     tool_call_decisions: std::collections::HashMap::new(),
+                    rewind_undo_snapshot: None,
                 };
                 match store.save_data(&session_data).await {
                     Ok(_) => println!("[会话已自动保存，ID: {}]", session_id),

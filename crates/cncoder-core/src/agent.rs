@@ -837,6 +837,34 @@ pub enum AgentOutput {
     Error(String),
 }
 
+/// P0-1：PrepareRequest 钩子对本轮请求的决策
+///
+/// - [`PrepareRequestDecision::Proceed`]：放行，可携带本轮请求参数改写
+///   （`modified_request`）与仅注入本轮的动态上下文（`additional_context`）；
+/// - [`PrepareRequestDecision::Denied`]：门控拒绝本轮请求（携带原因），
+///   属策略性控制流，上层据此干净终止本轮而非按故障处理。
+#[derive(Debug)]
+pub(crate) enum PrepareRequestDecision {
+    /// 放行（无改写/注入时为默认值）
+    Proceed {
+        /// 本轮请求参数改写（白名单：model/temperature/max_tokens/system）
+        modified_request: Option<serde_json::Value>,
+        /// 仅注入本轮请求末尾的动态上下文（不写入会话历史）
+        additional_context: Option<String>,
+    },
+    /// 门控拒绝
+    Denied(String),
+}
+
+impl Default for PrepareRequestDecision {
+    fn default() -> Self {
+        PrepareRequestDecision::Proceed {
+            modified_request: None,
+            additional_context: None,
+        }
+    }
+}
+
 /// Agent 流式事件
 ///
 /// 在 Agent 执行过程中，通过 mpsc channel 发送给外部消费者的事件。
@@ -1710,6 +1738,16 @@ pub struct AgentLoopConfig {
     /// None 时回退到模型元数据（router/provider 的 context_window）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window_override: Option<usize>,
+
+    /// P0-2：工具参数运行时校验是否采用严格的 additionalProperties 策略
+    ///
+    /// - false（默认）：按工具 schema 原样校验（Lenient），schema 未声明的额外
+    ///   参数允许透传，保持与既有模型/工具的兼容；
+    /// - true：schema 未显式声明 `additionalProperties` 时注入
+    ///   `additionalProperties: false`，模型传入的未声明参数会在执行前被拒绝，
+    ///   并以可恢复错误回灌模型（对齐 Pi / TypeBox 的默认严格风格）。
+    #[serde(default)]
+    pub strict_tool_param_validation: bool,
 }
 
 /// `no_content_timeout_secs` 的默认值（供 serde 属性使用）
@@ -2082,6 +2120,7 @@ impl Default for AgentLoopConfig {
             command_idle_timeout_secs: default_command_idle_timeout_secs(),
             auto_review: false,
             context_window_override: None,
+            strict_tool_param_validation: false,
         }
     }
 }
@@ -3989,11 +4028,23 @@ impl AgentLoop {
 
     /// P0-1：请求发送前触发 PrepareRequest 钩子
     ///
-    /// 在每轮 `ChatRequest` 构建完成后、实际发送前调用。
-    /// Gate 模式钩子可返回 `Some(reason)` 表示拦截本轮请求（返回 `Some` 时调用方应中止本轮推理）；
-    /// 放行或未配置时返回 `None`，不影响现有行为。
-    pub async fn trigger_prepare_request_hook(&self) -> Option<String> {
-        let hook_manager = self.state.hook_manager.as_ref()?;
+    /// Gate 模式钩子可：
+    /// 1. **拒绝**本轮请求（纯文本 `deny` 或 JSON `{"deny": ...}` /
+    ///    `{"proceed": false}`）→ 返回 [`PrepareRequestDecision::Denied`]；
+    /// 2. **改写**本轮请求（JSON `{"modified_request": {...}}`），
+    ///    白名单键 model/temperature/max_tokens/system；
+    /// 3. **注入动态上下文**（JSON `{"additional_context": "..."}`），
+    ///    只作用于本轮请求、不写入会话历史（缓存分层中属动态段）。
+    ///
+    ///    多个钩子任一拒绝即拒绝；改写取首个非空结果，上下文按序拼接。
+    pub(crate) async fn prepare_request_decision(&self) -> PrepareRequestDecision {
+        let hook_manager = match self.state.hook_manager.as_ref() {
+            Some(hm) => hm,
+            None => return PrepareRequestDecision::Proceed {
+                modified_request: None,
+                additional_context: None,
+            },
+        };
         let context = HookContext::new(HookEvent::PrepareRequest)
             .with_turn_iteration(self.state.iteration as u32)
             .with_session_id(
@@ -4007,9 +4058,106 @@ impl AgentLoop {
         };
         if let Some(denial) = Self::hook_denial_reason(&results) {
             warn!("PrepareRequest 钩子拦截本轮请求: {}", denial);
-            return Some(denial);
+            return PrepareRequestDecision::Denied(denial);
         }
-        None
+
+        let modified_request = results
+            .iter()
+            .find_map(|r| r.modified_input.clone().filter(|v| v.is_object()));
+        let contexts: Vec<String> = results
+            .iter()
+            .filter_map(|r| r.additional_context.clone())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let additional_context = if contexts.is_empty() {
+            None
+        } else {
+            Some(contexts.join("\n\n"))
+        };
+        PrepareRequestDecision::Proceed {
+            modified_request,
+            additional_context,
+        }
+    }
+
+    /// P0-1：将 PrepareRequest 钩子的请求改写白名单应用到 [`ChatRequest`]
+    ///
+    /// 仅接受类型/范围合法的字段，非法值记录 warn 后忽略（钩子输出不可信，
+    /// 不能因格式问题阻断或破坏本轮请求）。
+    fn apply_prepare_request_patch(
+        mut request: ChatRequest,
+        patch: serde_json::Value,
+    ) -> ChatRequest {
+        let Some(map) = patch.as_object() else {
+            warn!("PrepareRequest 钩子的 modified_request 不是 JSON 对象，忽略");
+            return request;
+        };
+
+        if let Some(model) = map.get("model").and_then(|v| v.as_str()).map(str::trim) {
+            if !model.is_empty() && model != request.model {
+                info!(
+                    "PrepareRequest 钩子改写本轮模型: {} -> {}",
+                    request.model, model
+                );
+                request.model = model.to_string();
+            }
+        }
+
+        if let Some(temperature) = map.get("temperature").and_then(|v| v.as_f64()) {
+            if (0.0..=2.0).contains(&temperature) {
+                request.temperature = Some(temperature as f32);
+                debug!("PrepareRequest 钩子改写 temperature={}", temperature);
+            } else {
+                warn!(
+                    "PrepareRequest 钩子 temperature={} 超出 [0,2]，忽略",
+                    temperature
+                );
+            }
+        }
+
+        if let Some(max_tokens) = map.get("max_tokens").and_then(|v| v.as_u64()) {
+            if (1..=u32::MAX as u64).contains(&max_tokens) {
+                request.max_tokens = Some(max_tokens as u32);
+                debug!("PrepareRequest 钩子改写 max_tokens={}", max_tokens);
+            } else {
+                warn!(
+                    "PrepareRequest 钩子 max_tokens={} 超出合法范围，忽略",
+                    max_tokens
+                );
+            }
+        }
+
+        if let Some(system) = map.get("system").and_then(|v| v.as_str()).map(str::trim) {
+            if !system.is_empty() {
+                request.messages.push(ChatMessage::system(format!(
+                    "<prepare-request-hook-system>\n{system}\n</prepare-request-hook-system>"
+                )));
+                debug!("PrepareRequest 钩子追加 system 片段 ({} 字符)", system.len());
+            }
+        }
+
+        request
+    }
+
+    /// P0-1：应用 PrepareRequest 放行决策（请求改写 + 动态上下文注入）
+    ///
+    /// 动态上下文以 user 消息形式仅追加到**本轮请求的消息副本末尾**，
+    /// 不写入 `self.messages`：不污染会话历史/持久化，也不改变静态缓存段。
+    fn apply_prepare_request_proceed(
+        &self,
+        mut request: ChatRequest,
+        modified_request: Option<serde_json::Value>,
+        additional_context: Option<String>,
+    ) -> ChatRequest {
+        if let Some(patch) = modified_request {
+            request = Self::apply_prepare_request_patch(request, patch);
+        }
+        if let Some(context) = additional_context {
+            request.messages.push(ChatMessage::user(format!(
+                "<prepare-request-hook-context>\n{context}\n</prepare-request-hook-context>"
+            )));
+        }
+        request
     }
 
     /// P0-1：轮次收尾时触发 FinishTurn 钩子（Observer 模式，不阻塞主流程）
@@ -4045,7 +4193,7 @@ impl AgentLoop {
 
     /// P0-1：从钩子执行结果中提取拒绝原因（纯函数，不依赖 self）
     ///
-    /// 对齐 `check_pre_tool_use` 的拒绝判定逻辑，供 `trigger_prepare_request_hook` 复用。
+    /// 对齐 `check_pre_tool_use` 的拒绝判定逻辑，供 `prepare_request_decision` 复用。
     fn hook_denial_reason(results: &[cncoder_plugins::hooks::HookResult]) -> Option<String> {
         results
             .iter()
@@ -5371,6 +5519,8 @@ impl AgentLoop {
         let mut tool_call_count = 0u64;
         let mut final_message = String::new();
         let mut success = true;
+        // P0-1：PrepareRequest 门控拒绝标记——拒绝不算"完成"，收尾不触发 FinishTurn
+        let mut prepare_gate_denied = false;
 
         // 断路器：连续"仅空工具名/空ID 且无正文"响应计数。
         // 防止模型因协议缺陷反复返回空工具调用，陷入"跳过→反馈→再返回"死循环（耗尽速率/认证配额）
@@ -5539,6 +5689,28 @@ impl AgentLoop {
                 );
                 tokio::time::sleep(rate_decision.wait_duration).await;
             }
+
+            // P0-1：请求发送前触发 PrepareRequest 钩子（与 run() 路径一致）。
+            // headless/批量/子代理路径此前完全绕过钩子，此处补齐。
+            request = match self.prepare_request_decision().await {
+                PrepareRequestDecision::Denied(reason) => {
+                    warn!("PrepareRequest 钩子拦截本轮推理（run_single）: {}", reason);
+                    let notice = format!("本轮请求已被钩子拦截：\n\n{}", reason);
+                    self.messages.push(ChatMessage::assistant(&notice));
+                    final_message = notice;
+                    prepare_gate_denied = true;
+                    success = true;
+                    break;
+                }
+                PrepareRequestDecision::Proceed {
+                    modified_request,
+                    additional_context,
+                } => self.apply_prepare_request_proceed(
+                    request,
+                    modified_request,
+                    additional_context,
+                ),
+            };
 
             // 执行推理（带超时保护）
             let inference_timeout =
@@ -5852,6 +6024,12 @@ impl AgentLoop {
                 self.config.max_iterations
             );
             success = false;
+        }
+
+        // P0-1：正常完成（非门控拒绝）时触发 FinishTurn Observer 钩子，
+        // 与 run() 主路径对齐；失败/拒绝不触发（本轮未真正完成）。
+        if success && !prepare_gate_denied {
+            self.trigger_finish_turn_hook().await;
         }
 
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -8406,6 +8584,42 @@ impl AgentLoop {
                     );
                     if let Err(e) = self.step_infer().await {
                         let msg = format!("{}", e);
+
+                        // P0-1：PrepareRequest 钩子门控拒绝是**策略性控制流**（语义等同
+                        // 用户主动终止本轮），不是推理故障：不发 ErrorOccurred、不重试、
+                        // 不进 Error 终态，以普通 Done 回复干净收尾，保证 GUI 正常结束。
+                        if let CoreError::HookGateDenied(reason) = e {
+                            warn!("本轮请求被 PrepareRequest 钩子拦截，干净终止: {}", reason);
+                            let notice = format!("本轮请求已被钩子拦截：\n\n{}", reason);
+                            // 先发中性 Warning（前端渲染为系统提示，非红色错误），
+                            // 再发 Done 正常收尾（停止 spinner），避免前端无 token
+                            // 事件时实时视图看不到拦截原因。
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Warning(notice.clone()))
+                                .await;
+                            self.messages.push(ChatMessage::assistant(&notice));
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Done {
+                                    output: AgentOutput::Text(notice.clone()),
+                                })
+                                .await;
+                            if let Some(sid) = self.session_id.as_deref() {
+                                crate::event_bus::publish_session_ended(
+                                    sid,
+                                    crate::event_bus::SessionEndReason::Cancelled,
+                                );
+                            }
+                            self.state.state = AgentState::Idle;
+                            self.state.error_message = None;
+                            self.save_context_snapshot().await;
+                            return Ok((
+                                AgentOutput::Text(notice),
+                                std::mem::take(&mut self.messages),
+                            ));
+                        }
+
                         error!("Inferring 步骤失败: {}", msg);
                         // R10-DEEP-015: 发布 ErrorOccurred 事件
                         if let Some(sid) = self.session_id.as_deref() {
@@ -10622,18 +10836,23 @@ impl AgentLoop {
         // 尝试流式推理（使用配置的超时时间）
         let inference_timeout = std::time::Duration::from_secs(self.config.inference_timeout_secs);
 
-        // P0-1：请求发送前触发 PrepareRequest 钩子（Gate 模式可拦截本轮请求）
-        if let Some(denial) = self.trigger_prepare_request_hook().await {
-            warn!("PrepareRequest 钩子拦截本轮推理: {}", denial);
-            let _ = self
-                .event_tx
-                .send(AgentStreamEvent::Error(format!(
-                    "PrepareRequest hook denied: {}",
-                    denial
-                )))
-                .await;
-            return Err(CoreError::Internal(denial));
-        }
+        // P0-1：请求发送前触发 PrepareRequest 钩子（Gate 模式）。
+        // 拒绝 → HookGateDenied（上层按策略性控制流干净终止，不重试/不报红错）；
+        // 放行 → 应用请求改写（model/temperature/max_tokens/system）与本轮动态上下文注入。
+        request = match self.prepare_request_decision().await {
+            PrepareRequestDecision::Denied(reason) => {
+                warn!("PrepareRequest 钩子拦截本轮推理: {}", reason);
+                return Err(CoreError::HookGateDenied(reason));
+            }
+            PrepareRequestDecision::Proceed {
+                modified_request,
+                additional_context,
+            } => self.apply_prepare_request_proceed(
+                request,
+                modified_request,
+                additional_context,
+            ),
+        };
 
         // M6 加固：推理入口支持取消
         //
@@ -27102,26 +27321,36 @@ mod tests {
         }
     }
 
-    /// P0-1：未设置 HookManager 时 PrepareRequest 钩子应放行（None）
+    /// P0-1：未设置 HookManager 时 PrepareRequest 钩子应放行（Proceed，无改写/注入）
     #[tokio::test]
     async fn test_p01_prepare_request_no_hook_manager() {
         let agent = create_test_agent(MockProvider::new());
-        let result = agent.trigger_prepare_request_hook().await;
+        let decision = agent.prepare_request_decision().await;
         assert!(
-            result.is_none(),
-            "未设置 HookManager 时应返回 None（不拦截）"
+            matches!(
+                decision,
+                PrepareRequestDecision::Proceed {
+                    modified_request: None,
+                    additional_context: None,
+                }
+            ),
+            "未设置 HookManager 时应直接放行且无改写/注入"
         );
     }
 
-    /// P0-1：PrepareRequest Gate 钩子放行（proceed=true）时不拦截
+    /// P0-1：PrepareRequest Gate 钩子放行（非 deny 输出）时返回 Proceed
     #[tokio::test]
     async fn test_p01_prepare_request_passing_gate() {
         let mut agent = create_test_agent(MockProvider::new());
         let mut hm = HookManager::new();
         hm.register(p01_prepare_request_hook(HookType::Command, HookMode::Gate));
         agent.set_hook_manager(Arc::new(RwLock::new(hm)));
-        let result = agent.trigger_prepare_request_hook().await;
-        assert!(result.is_none(), "放行钩子应返回 None");
+        let decision = agent.prepare_request_decision().await;
+        assert!(
+            matches!(decision, PrepareRequestDecision::Proceed { .. }),
+            "放行钩子应返回 Proceed，实际: {:?}",
+            decision
+        );
     }
 
     /// P0-1：PrepareRequest Gate 钩子拒绝（命令输出 deny）时返回拦截原因
@@ -27146,12 +27375,13 @@ mod tests {
             mode: Some(HookMode::Gate),
         });
         agent.set_hook_manager(Arc::new(RwLock::new(hm)));
-        let result = agent.trigger_prepare_request_hook().await;
-        assert!(
-            result.is_some(),
-            "echo deny 命令钩子应拦截本轮请求，实际: {:?}",
-            result
-        );
+        let decision = agent.prepare_request_decision().await;
+        match decision {
+            PrepareRequestDecision::Denied(reason) => {
+                assert!(!reason.is_empty(), "拦截原因不应为空");
+            }
+            other => panic!("echo deny 命令钩子应拦截本轮请求，实际: {:?}", other),
+        }
     }
 
     /// P0-1：FinishTurn 钩子未设置 HookManager 时应静默无副作用
@@ -27190,5 +27420,92 @@ mod tests {
         // Observer 钩子 fire-and-forget，调用不应阻塞
         agent.trigger_finish_turn_hook().await;
         // 触发后无错误即视为通过（Observer 不影响主流程）
+    }
+
+    /// P0-1：modified_request 白名单字段（model/temperature/max_tokens/system）被正确应用
+    #[test]
+    fn test_p01_apply_patch_whitelist_fields() {
+        let request = ChatRequest::new("old-model", vec![ChatMessage::user("hi")]);
+        let patch = serde_json::json!({
+            "model": "new-model",
+            "temperature": 0.7,
+            "max_tokens": 4096u32,
+            "system": "额外系统约束",
+            // 非白名单键必须忽略
+            "messages": [{"role": "user", "content": "注入!"}],
+            "unknown_field": 123,
+        });
+        let patched = AgentLoop::apply_prepare_request_patch(request, patch);
+        assert_eq!(patched.model, "new-model");
+        assert_eq!(patched.temperature, Some(0.7));
+        assert_eq!(patched.max_tokens, Some(4096));
+        // system 以追加 system 消息形式注入
+        let system_msgs: Vec<_> = patched
+            .messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .collect();
+        assert_eq!(system_msgs.len(), 1, "仅应追加一条 system 消息");
+        assert!(system_msgs[0].content.as_text().contains("额外系统约束"));
+        // 非白名单 messages 键不得改变消息序列（原 user + 新 system = 2）
+        assert_eq!(patched.messages.len(), 2);
+        assert_eq!(patched.messages[0].content.as_text(), "hi");
+    }
+
+    /// P0-1：非法/越界值一律忽略，不破坏请求；非 object patch 整体忽略
+    #[test]
+    fn test_p01_apply_patch_ignores_invalid_values() {
+        let request = ChatRequest::new("m", vec![]);
+        let patch = serde_json::json!({
+            "model": "   ",
+            "temperature": 9.9,
+            "max_tokens": 0u32,
+            "system": "   ",
+        });
+        let patched = AgentLoop::apply_prepare_request_patch(request, patch);
+        assert_eq!(patched.model, "m");
+        // ChatRequest::new 初始不设置 temperature（None），非法值不得写入
+        assert!(patched.temperature.is_none(), "越界 temperature 应忽略");
+        assert!(patched.max_tokens.is_none(), "0 max_tokens 应忽略");
+        assert!(patched.messages.is_empty(), "空白 system 不应追加消息");
+
+        // 非 object patch
+        let request2 = ChatRequest::new("m2", vec![]);
+        let patched2 = AgentLoop::apply_prepare_request_patch(request2, serde_json::json!([1, 2]));
+        assert_eq!(patched2.model, "m2");
+        assert!(patched2.messages.is_empty());
+    }
+
+    /// P0-1：additional_context 只进入本轮请求消息副本，绝不写入 self.messages 会话历史
+    #[tokio::test]
+    async fn test_p01_additional_context_not_persisted_to_history() {
+        let agent = create_test_agent(MockProvider::new());
+        // 模拟会话历史中已有一条用户消息
+        let original_len = agent.messages.len();
+        let request = ChatRequest::new("m", agent.messages.clone());
+
+        let patched = agent.apply_prepare_request_proceed(
+            request,
+            None,
+            Some("本轮临时上下文".to_string()),
+        );
+
+        // 本轮请求末尾应带注入消息
+        let last = patched.messages.last().expect("应至少有注入消息");
+        assert_eq!(last.role, "user");
+        assert!(last.content.as_text().contains("本轮临时上下文"));
+
+        // 会话历史完全不受影响（动态段不污染历史/缓存前缀）
+        assert_eq!(
+            agent.messages.len(),
+            original_len,
+            "additional_context 不得写入 self.messages"
+        );
+        for m in &agent.messages {
+            assert!(
+                !m.content.as_text().contains("本轮临时上下文"),
+                "会话历史不得出现钩子注入内容"
+            );
+        }
     }
 }

@@ -22,20 +22,26 @@ use tracing::info;
 use uuid::Uuid;
 
 // =============================================================================
-// 会话标识符
+// 品牌化标识符（P1-2，借鉴 Pi durable 的 branded-id 思路）
 // =============================================================================
 
-/// 唯一的会话 ID
+/// 唯一的会话 ID（品牌新类型）
 ///
-/// 使用 UUID v4 确保全局唯一性。
+/// 使用 UUID v4 确保全局唯一性；GUI 也可传入可读格式 `{项目名}_{时间戳}`。
+///
+/// P1-2：字段私有化（原为 `pub String`，编译期零防护，可与任意 String/其他
+/// 业务 ID 混用）。跨边界（DTO/HTTP/Tauri command）一律先转 String，进出
+/// core 只走 `From<String>/From<&str>`/`as_str()` 这一条路径。
+/// `#[serde(transparent)]` 保证线格式与裸 String 完全一致（旧数据直读）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SessionId(pub String);
+#[serde(transparent)]
+pub struct SessionId(String);
 
 impl SessionId {
     /// 生成新的会话 ID（UUID v4 格式，CLI 内部使用）
     ///
     /// GUI 端通过 `generate_session_id()` 生成可读格式 `{项目文件夹名}_{YYYYMMDDHHMMSS}`，
-    /// 直接用 SessionId(String) 构造。此处的 new() 仅用于 CLI / 内部自动生成场景。
+    /// 用 `SessionId::from_string(...)` 构造。此处的 new() 仅用于 CLI / 内部自动生成场景。
     pub fn new() -> Self {
         Self(Uuid::new_v4().to_string())
     }
@@ -44,17 +50,116 @@ impl SessionId {
     pub fn from_string(s: impl Into<String>) -> Self {
         Self(s.into())
     }
+
+    /// 借用内部字符串（用于 HashMap<_, _> 按 `&str` 查找等场景，见 Borrow<str>）
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl std::fmt::Display for SessionId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        f.write_str(&self.0)
     }
 }
 
 impl Default for SessionId {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// DTO/传输边界统一转换路径：String → 品牌 ID
+impl From<String> for SessionId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SessionId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+/// DTO/传输边界统一转换路径：品牌 ID → String
+impl From<SessionId> for String {
+    fn from(value: SessionId) -> Self {
+        value.0
+    }
+}
+
+impl AsRef<str> for SessionId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for SessionId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for SessionId {
+    // 任何字符串都是语法合法的会话 ID（可读格式无固定语法），故不会失败
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(s.to_owned()))
+    }
+}
+
+/// 会话快照 ID（品牌新类型，P1-2）
+///
+/// 包装 `Uuid`，防止与其他 Uuid/String ID 在编译期混用。
+/// `#[serde(transparent)]` 使线格式与旧版裸 Uuid 字符串 JSON 完全等价，
+/// 旧会话文件可直接反序列化。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SnapshotId(Uuid);
+
+impl SnapshotId {
+    /// 生成新的快照 ID
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    /// 取出内部 Uuid
+    pub fn as_uuid(&self) -> Uuid {
+        self.0
+    }
+}
+
+impl Default for SnapshotId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Display for SnapshotId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<Uuid> for SnapshotId {
+    fn from(value: Uuid) -> Self {
+        Self(value)
+    }
+}
+
+impl From<SnapshotId> for Uuid {
+    fn from(value: SnapshotId) -> Self {
+        value.0
+    }
+}
+
+impl std::str::FromStr for SnapshotId {
+    type Err = uuid::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(s).map(SnapshotId)
     }
 }
 
@@ -160,8 +265,8 @@ impl Default for SessionConfig {
 /// 保存某个时间点的完整会话状态，用于分支创建和撤销。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
-    /// 快照 ID
-    pub id: Uuid,
+    /// 快照 ID（P1-2：品牌新类型，线格式仍为 Uuid 字符串）
+    pub id: SnapshotId,
 
     /// 创建时间
     pub created_at: DateTime<Utc>,
@@ -231,8 +336,9 @@ pub struct Session {
 
     /// 消息级 Rewind 的 undo 快照（借鉴 jcode `RewindUndoSnapshot`）
     ///
-    /// 纯内存状态，不参与序列化。仅保留最近一次 rewind 前的完整消息列表，
-    /// 用于一步 undo。rewind 后再次 rewind 会覆盖此快照（只支持一步 undo）。
+    /// P1-2 起随 SessionData 持久化（`rewind_undo_snapshot` 字段），重开应用
+    /// 后仍可 undo；旧会话文件无该字段时恢复为 None。仅保留最近一次 rewind
+    /// 前的完整消息列表，rewind 后再次 rewind 会覆盖此快照（只支持一步 undo）。
     rewind_undo_snapshot: Option<crate::message_rewind::MessageRewindSnapshot>,
 
     /// 父会话 ID（如果是分支会话，记录源会话 ID）
@@ -387,7 +493,7 @@ impl Session {
     /// 保存当前对话消息历史，以便 undo/redo 时恢复。
     pub fn create_snapshot(&mut self) -> SessionSnapshot {
         let snapshot = SessionSnapshot {
-            id: Uuid::new_v4(),
+            id: SnapshotId::new(),
             created_at: Utc::now(),
             agent_state: self.agent_loop.state(),
             context_summary: format!(
@@ -603,7 +709,7 @@ impl Session {
         // 差距二：生成父分支结构化摘要并挂到新分支头部，作为上下文锚点。
         // 复用 context.generate_summary 的确定性摘要管线，全程无需 LLM 调用；
         // 保留全量历史以保证分支可完整续跑，摘要仅作为高层语义锚点。
-        let branch_summary = context.generate_branch_summary(&self.id.to_string(), &self.messages);
+        let branch_summary = context.generate_branch_summary(self.id.as_str(), &self.messages);
         let mut branch_messages = vec![ChatMessage::system(format!(
             "[父分支上下文摘要]\n当前分支源自会话 {name}，其先前工作的结构化摘要如下，请结合\n下方保留的完整历史继续后续任务：\n{summary}",
             name = self.id,
@@ -703,7 +809,11 @@ impl Session {
             messages: data.messages,
             snapshots: data.snapshots,
             snapshot_index,
-            rewind_undo_snapshot: None,
+            // P1-2 回放契约：恢复最近一次 rewind 的 undo 快照；
+            // 一致性校验失败（损坏/篡改）则丢弃，按无 undo 回放。
+            rewind_undo_snapshot: data
+                .rewind_undo_snapshot
+                .filter(crate::message_rewind::MessageRewindSnapshot::is_consistent),
             parent_session_id: data
                 .parent_session_id
                 .as_deref()
@@ -748,6 +858,7 @@ impl Session {
             context_snapshot: Some(self.agent_loop.create_context_snapshot()),
             iteration_count: self.agent_loop.loop_state().iteration,
             tool_call_decisions: std::collections::HashMap::new(),
+            rewind_undo_snapshot: self.rewind_undo_snapshot.clone(),
         }
     }
 }
@@ -1021,5 +1132,207 @@ mod tests {
             EffortLevel::Fast,
             "from_data() 应正确恢复 agent_loop.config"
         );
+    }
+
+    // =====================================================================
+    // P1-2：品牌类型 ID + rewind 回放契约
+    // =====================================================================
+
+    /// 构造 from_data 所需的全新运行时依赖
+    fn fresh_runtime() -> (Arc<dyn ModelProvider>, Arc<ToolExecutor>) {
+        let provider = Arc::new(MockProvider) as Arc<dyn ModelProvider>;
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        (provider, executor)
+    }
+
+    #[test]
+    fn test_p1_2_session_id_branded_type_and_wire_format() {
+        let id = SessionId::from_string("proj_20260927");
+
+        // 线格式必须仍是裸 JSON 字符串（旧数据/旧客户端直读）
+        let json = serde_json::to_string(&id).unwrap();
+        assert_eq!(json, r#""proj_20260927""#);
+        let back: SessionId = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, id);
+
+        // 统一转换路径
+        assert_eq!(id.as_str(), "proj_20260927");
+        assert_eq!(String::from(id.clone()), "proj_20260927");
+        assert_eq!(SessionId::from("proj_20260927".to_string()), id);
+        assert_eq!(SessionId::from("proj_20260927"), id);
+        assert_eq!(<SessionId as AsRef<str>>::as_ref(&id), "proj_20260927");
+        let parsed: SessionId = "proj_20260927".parse().unwrap();
+        assert_eq!(parsed, id);
+
+        // Borrow<str>：以 SessionId 为键的 HashMap 可直接用 &str 查找
+        let mut map = std::collections::HashMap::new();
+        map.insert(id.clone(), 1u32);
+        assert_eq!(map.get("proj_20260927"), Some(&1));
+    }
+
+    #[test]
+    fn test_p1_2_snapshot_id_wire_format_equals_uuid() {
+        let id = SnapshotId::new();
+
+        // transparent：线格式与内部 Uuid 字符串完全一致
+        let json = serde_json::to_string(&id).unwrap();
+        assert_eq!(json, serde_json::to_string(&id.as_uuid()).unwrap());
+        let back: SnapshotId = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, id);
+
+        // FromStr / Display 往返
+        let parsed: SnapshotId = id.to_string().parse().unwrap();
+        assert_eq!(parsed, id);
+
+        // 旧会话文件中的裸 Uuid 字符串可直接反序列化为品牌 SnapshotId
+        let uuid = Uuid::new_v4();
+        let legacy_json = serde_json::to_string(&uuid).unwrap();
+        let from_legacy: SnapshotId = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(from_legacy.as_uuid(), uuid);
+    }
+
+    #[test]
+    fn test_p1_2_rewind_undo_replay_through_data_roundtrip() {
+        let mut session = create_test_session();
+        let original = vec![
+            ChatMessage::user("问题1"),
+            ChatMessage::assistant("回答1"),
+            ChatMessage::user("问题2"),
+            ChatMessage::assistant("回答2"),
+            ChatMessage::user("问题3"),
+            ChatMessage::assistant("回答3"),
+        ];
+        session.set_messages(original.clone());
+        assert_eq!(session.rewind_target_count(), 6);
+
+        // 回滚到第 2 条可见消息
+        let result = session.rewind_to_message(2).unwrap();
+        assert_eq!(result.remaining_visible, 2);
+        assert_eq!(session.messages().len(), 2);
+        assert!(session.has_rewind_undo());
+
+        // to_data 必须带出 undo 快照
+        let data = session.to_data();
+        let saved_snapshot = data
+            .rewind_undo_snapshot
+            .as_ref()
+            .expect("to_data 必须持久化 rewind undo 快照");
+        assert_eq!(saved_snapshot.messages.len(), 6);
+        assert_eq!(saved_snapshot.visible_message_count, 6);
+
+        // 回放：from_data 后 undo 能力与运行态一致
+        let (provider, executor) = fresh_runtime();
+        let mut restored = Session::from_data(data, provider, executor);
+        assert_eq!(restored.messages().len(), 2);
+        assert!(
+            restored.has_rewind_undo(),
+            "回放后必须仍能 undo 最近一次 rewind"
+        );
+
+        let restored_visible = restored.undo_rewind().unwrap();
+        assert_eq!(restored_visible, 4, "undo 应恢复 4 条可见消息");
+        assert_eq!(restored.messages().len(), 6);
+        assert_eq!(restored.rewind_target_count(), 6);
+        assert_eq!(restored.messages()[0].role, "user");
+        assert_eq!(restored.messages()[5].role, "assistant");
+        // ChatMessage 未实现 PartialEq，按文本内容比对首尾消息
+        use cncoder_models::types::MessageContent;
+        let text_of = |m: &ChatMessage| match &m.content {
+            MessageContent::Text(s) => s.clone(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(text_of(&restored.messages()[0]), "问题1");
+        assert_eq!(text_of(&restored.messages()[5]), "回答3");
+        assert!(!restored.has_rewind_undo());
+    }
+
+    #[test]
+    fn test_p1_2_inconsistent_rewind_snapshot_dropped_on_restore() {
+        let mut session = create_test_session();
+        session.set_messages(vec![
+            ChatMessage::user("问题1"),
+            ChatMessage::assistant("回答1"),
+        ]);
+        session.rewind_to_message(1).unwrap();
+        assert!(session.has_rewind_undo());
+
+        let mut data = session.to_data();
+        // 模拟损坏/篡改：可见计数超过消息总数，且不等于真实计数
+        data.rewind_undo_snapshot
+            .as_mut()
+            .unwrap()
+            .visible_message_count = 999;
+
+        let (provider, executor) = fresh_runtime();
+        let restored = Session::from_data(data, provider, executor);
+        assert!(
+            !restored.has_rewind_undo(),
+            "不一致的 undo 快照必须在恢复时丢弃"
+        );
+    }
+
+    #[test]
+    fn test_p1_2_legacy_session_data_json_without_new_fields_loads() {
+        let mut session = create_test_session();
+        session.set_messages(vec![ChatMessage::user("旧会话消息")]);
+        let json = session.to_json().unwrap();
+
+        // 移除 snapshots 之后引入的全部字段（含 P1-2 rewind_undo_snapshot），
+        // 模拟早期版本写出的旧会话文件
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let removed_fields = [
+            "snapshots",
+            "snapshot_index",
+            "events",
+            "parent_session_id",
+            "agent_loop_state",
+            "model",
+            "interrupt_reason",
+            "context_snapshot",
+            "iteration_count",
+            "tool_call_decisions",
+            "rewind_undo_snapshot",
+        ];
+        for field in removed_fields {
+            value.as_object_mut().unwrap().remove(field);
+        }
+        let legacy_json = serde_json::to_string(&value).unwrap();
+
+        // 旧文件必须可直接反序列化（向后兼容硬约束）
+        let data: SessionData =
+            serde_json::from_str(&legacy_json).expect("旧版 SessionData JSON 必须可直接读取");
+        assert!(data.rewind_undo_snapshot.is_none());
+
+        let (provider, executor) = fresh_runtime();
+        let restored = Session::from_data(data, provider, executor);
+        assert!(!restored.has_rewind_undo());
+        assert_eq!(restored.messages().len(), 1);
+    }
+
+    #[test]
+    fn test_p1_2_branch_link_survives_data_roundtrip() {
+        let mut session = create_test_session();
+        session.set_title("原始会话".to_string());
+        session.set_messages(vec![
+            ChatMessage::user("问题"),
+            ChatMessage::assistant("回答"),
+        ]);
+
+        let branched = session.branch().unwrap();
+        assert_eq!(branched.parent_session_id(), Some(session.id()));
+
+        let data = branched.to_data();
+        assert_eq!(
+            data.parent_session_id.as_deref(),
+            Some(session.id().as_str())
+        );
+
+        let (provider, executor) = fresh_runtime();
+        let restored = Session::from_data(data, provider, executor);
+        // 父会话链接、标题、消息（分支头摘要 + 原消息）全部保持
+        assert_eq!(restored.parent_session_id(), Some(session.id()));
+        assert_eq!(restored.title(), Some("原始会话"));
+        assert_eq!(restored.messages().len(), branched.messages().len());
     }
 }

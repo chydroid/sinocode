@@ -296,3 +296,42 @@ pub struct SwitchModelRequest {
     /// 模型名称
     pub model: String,
 }
+
+/// P1-1：刷新动态模型目录请求
+///
+/// `POST /api/models/refresh`
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RefreshModelsRequest {
+    /// 只刷新指定提供商；缺省/None 表示刷新全部已注册提供商
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// 是否绕过 TTL 强制拉取 provider 端点
+    #[serde(default)]
+    pub force: bool,
+}
+
+// =============================================================================
+// P1-3：协议 v1 顶层已知字段注册表
+// =============================================================================
+// 仅对【请求】DTO 注册（响应 DTO 不加严，避免输出契约自缚）。
+// legacy 客户端始终宽松；协商为 v1 的客户端在 NegotiatedJson 提取器中据此拒绝
+// 顶层未知字段。嵌套对象的未知字段 v1 不拒绝。
+crate::impl_known_fields!(CreateSessionRequest, ["title", "root_path", "plan_mode"]);
+crate::impl_known_fields!(ChatRequest, ["message", "model"]);
+crate::impl_known_fields!(
+    UpdateConfigRequest,
+    [
+        "default_provider",
+        "default_model",
+        "context_window",
+        "project_root",
+        "network_enabled",
+        "strict_mode"
+    ]
+);
+crate::impl_known_fields!(ExecuteToolRequest, ["arguments"]);
+crate::impl_known_fields!(FileTreeRequest, ["path", "depth"]);
+crate::impl_known_fields!(WriteFileRequest, ["path", "content"]);
+crate::impl_known_fields!(EditFileRequest, ["path", "old_str", "new_str"]);
+crate::impl_known_fields!(SwitchModelRequest, ["provider", "model"]);
+crate::impl_known_fields!(RefreshModelsRequest, ["provider", "force"]);

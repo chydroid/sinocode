@@ -21,7 +21,11 @@ use cncoder_models::types::ChatMessage;
 ///
 /// 保存回滚前的完整消息列表，用于一步 undo。
 /// 仅保留最近一次 rewind 的快照（`Option<MessageRewindSnapshot>`）。
-#[derive(Debug, Clone)]
+///
+/// P1-2：实现 Serialize/Deserialize 并随 SessionData 持久化，重开应用后
+/// 仍可 undo 最近一次 rewind（回放态与运行态一致）。字段全部为普通可序列化
+/// 类型，旧会话文件中无此字段时由 `#[serde(default)]` 容错为 None。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MessageRewindSnapshot {
     /// 回滚前的完整消息列表（深拷贝）
     pub messages: Vec<ChatMessage>,
@@ -29,6 +33,19 @@ pub struct MessageRewindSnapshot {
     pub visible_message_count: usize,
     /// 快照创建时间
     pub created_at: DateTime<Utc>,
+}
+
+impl MessageRewindSnapshot {
+    /// P1-2：持久化恢复时的基本一致性校验。
+    ///
+    /// 损坏/被手工篡改的快照应被丢弃（回放为 None）而非恢复出畸形消息历史：
+    /// - 可见消息数不可能超过消息总数；
+    /// - 快照构造时 `visible_message_count` 精确等于其消息的 user/assistant
+    ///   计数（[`rewind_target_count`]），恢复后必须仍相等。
+    pub fn is_consistent(&self) -> bool {
+        self.visible_message_count <= self.messages.len()
+            && self.visible_message_count == rewind_target_count(&self.messages)
+    }
 }
 
 /// Rewind 操作结果
@@ -438,5 +455,67 @@ mod tests {
             _ => String::new(),
         };
         assert_eq!(text1, "answer 1");
+    }
+
+    /// P1-2：快照可 JSON 序列化/反序列化（持久化回放前提）
+    #[test]
+    fn test_p1_2_snapshot_serde_roundtrip() {
+        let messages = vec![
+            user_msg("question 1"),
+            assistant_msg("answer 1"),
+            tool_result("call_1", "result"),
+            user_msg("question 2"),
+        ];
+        let snapshot = MessageRewindSnapshot {
+            messages: messages.clone(),
+            visible_message_count: 3,
+            created_at: Utc::now(),
+        };
+
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let back: MessageRewindSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.messages.len(), messages.len());
+        assert_eq!(back.visible_message_count, 3);
+        assert_eq!(back.messages[0].role, "user");
+        assert_eq!(back.messages[2].role, "tool");
+    }
+
+    /// P1-2：一致性校验——正常快照通过，计数越界/不匹配被拒
+    #[test]
+    fn test_p1_2_snapshot_consistency_check() {
+        let messages = vec![user_msg("q"), assistant_msg("a")];
+
+        let ok = MessageRewindSnapshot {
+            messages: messages.clone(),
+            visible_message_count: 2,
+            created_at: Utc::now(),
+        };
+        assert!(ok.is_consistent());
+
+        let count_overflow = MessageRewindSnapshot {
+            messages: messages.clone(),
+            visible_message_count: 3,
+            created_at: Utc::now(),
+        };
+        assert!(!count_overflow.is_consistent());
+
+        let count_mismatch = MessageRewindSnapshot {
+            messages: messages.clone(),
+            visible_message_count: 1,
+            created_at: Utc::now(),
+        };
+        assert!(!count_mismatch.is_consistent());
+
+        // tool 消息不计入可见数：快照含 system/tool 时计数仍须精确
+        let with_tool = MessageRewindSnapshot {
+            messages: vec![
+                ChatMessage::system("sys"),
+                user_msg("q"),
+                tool_result("c1", "r"),
+            ],
+            visible_message_count: 1,
+            created_at: Utc::now(),
+        };
+        assert!(with_tool.is_consistent());
     }
 }

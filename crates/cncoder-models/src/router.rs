@@ -17,11 +17,31 @@ use crate::provider::ModelProvider;
 use crate::types::{ChatRequest, ChatResponse, ChatStreamChunk};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// "让AI自行选择" 模型哨兵值
 ///
 /// 当用户在聊天框选择此值时，模型路由将根据任务复杂度自动选择模型。
 pub const AUTO_MODEL_SELECT: &str = "__cncoder_auto__";
+
+/// P1-1：动态模型目录缓存 TTL（秒）。
+///
+/// TTL 内的动态拉取结果直接复用，避免每次打开模型下拉都请求 provider 端点；
+/// 用户手动刷新时以 `force_refresh=true` 绕过 TTL。
+pub const MODEL_CATALOG_TTL_SECS: u64 = 300;
+
+/// P1-1：单个 provider 的动态模型目录缓存条目
+///
+/// 仅缓存**成功拉取到的动态列表**；拉取失败不写缓存，下次调用仍会重试。
+/// 最终对外返回的是「动态列表 ∪ 静态 config.available_models」并集，并集在
+/// 读取时现算（静态配置来自 provider config，不单独缓存）。
+#[derive(Debug, Clone)]
+struct CachedCatalog {
+    /// 拉取成功的时刻
+    fetched_at: Instant,
+    /// provider 端点返回的动态模型目录
+    dynamic_models: Vec<String>,
+}
 
 /// 判断错误是否为"模型不被提供商支持"类错误
 ///
@@ -186,6 +206,12 @@ pub struct ModelRouter {
 
     /// 最近一次路由决策信息（用于通知用户模型切换）
     last_route_info: Mutex<Option<RouteInfo>>,
+
+    /// P1-1：各 provider 的动态模型目录缓存（provider 名称 → 缓存条目）
+    ///
+    /// 用 `Arc<Mutex<..>>` 包裹使 [ModelRouter::clone] 出来的路由器（子代理等）
+    /// 共享同一份缓存，避免克隆体各刷各的。
+    catalog_cache: Arc<Mutex<HashMap<String, CachedCatalog>>>,
 }
 
 impl Clone for ModelRouter {
@@ -207,6 +233,8 @@ impl Clone for ModelRouter {
         }
         cloned.set_router_config(self.config.clone());
         cloned.set_fallback_models(self.fallback_models.clone());
+        // P1-1：克隆体共享动态目录缓存（同 providers、同鉴权，缓存可安全复用）
+        cloned.catalog_cache = self.catalog_cache.clone();
         cloned
     }
 }
@@ -221,6 +249,7 @@ impl ModelRouter {
             provider_configs: HashMap::new(),
             fallback_models: Vec::new(),
             last_route_info: Mutex::new(None),
+            catalog_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -774,6 +803,172 @@ impl ModelRouter {
         self.providers
             .get(provider_name)
             .map(|p| p.config().available_models.as_slice())
+    }
+
+    /// P1-1：合并动态目录与静态配置目录
+    ///
+    /// 动态端点返回的模型在前，静态 `config.available_models` 中未被动态目录
+    /// 覆盖的模型补尾并整体去重。并集语义保证端点偶发漏报（分页/权限）时，
+    /// 用户已在配置中声明的模型不会从列表中消失。
+    fn merge_catalog(dynamic: Vec<String>, static_models: &[String]) -> Vec<String> {
+        let mut merged: Vec<String> = Vec::with_capacity(dynamic.len() + static_models.len());
+        for model in dynamic.into_iter().chain(static_models.iter().cloned()) {
+            if !merged.contains(&model) {
+                merged.push(model);
+            }
+        }
+        merged
+    }
+
+    /// P1-1：带 TTL 缓存的动态模型目录（动态 ∪ 静态，并集、去重、动态在前）
+    ///
+    /// 契约：
+    /// - provider 未注册 → 返回 `None`；
+    /// - 非强制刷新且缓存未过 TTL → 直接返回缓存并集，**不发起网络请求**；
+    /// - 缓存过期或 `force_refresh=true` → 调用 `ModelProvider::list_models()`，
+    ///   成功后写入缓存并返回并集；
+    /// - provider 不支持动态目录（`UnsupportedFeature`）或请求失败 → 回退静态
+    ///   `config().available_models`，**不把错误抛给列表 UI**，失败不写缓存
+    ///   （下次调用仍会重试）。
+    pub async fn list_models_cached(
+        &self,
+        provider_name: &str,
+        force_refresh: bool,
+    ) -> Option<Vec<String>> {
+        let provider = self.providers.get(provider_name)?;
+        let static_models = provider.config().available_models.clone();
+
+        if !force_refresh {
+            // 缓存命中检查：std::Mutex 仅在本块内短暂持有，绝不跨 .await
+            let fresh = {
+                let cache = self
+                    .catalog_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache
+                    .get(provider_name)
+                    .filter(|entry| {
+                        entry.fetched_at.elapsed()
+                            < Duration::from_secs(MODEL_CATALOG_TTL_SECS)
+                    })
+                    .map(|entry| {
+                        Self::merge_catalog(entry.dynamic_models.clone(), &static_models)
+                    })
+            };
+            if let Some(models) = fresh {
+                return Some(models);
+            }
+        }
+
+        match provider.list_models().await {
+            Ok(dynamic) => {
+                let merged = Self::merge_catalog(dynamic.clone(), &static_models);
+                {
+                    let mut cache = self
+                        .catalog_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.insert(
+                        provider_name.to_string(),
+                        CachedCatalog {
+                            fetched_at: Instant::now(),
+                            dynamic_models: dynamic,
+                        },
+                    );
+                }
+                Some(merged)
+            }
+            Err(ModelError::UnsupportedFeature(reason)) => {
+                tracing::debug!(
+                    "provider {} 不支持动态模型目录（{}），使用静态配置列表",
+                    provider_name,
+                    reason
+                );
+                Some(static_models)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "动态拉取 provider {} 模型目录失败，回退静态配置列表: {}",
+                    provider_name,
+                    err
+                );
+                Some(static_models)
+            }
+        }
+    }
+
+    /// P1-1：刷新单个（或全部）provider 的动态模型目录
+    ///
+    /// 多个 provider 并发刷新；单个 provider 失败已在
+    /// [ModelRouter::list_models_cached] 内隔离为静态回退，不影响其他 provider。
+    /// 指定的 provider 未注册时返回空 map。
+    pub async fn refresh_catalog(
+        &self,
+        provider_name: Option<&str>,
+        force: bool,
+    ) -> HashMap<String, Vec<String>> {
+        let names: Vec<String> = match provider_name {
+            Some(name) => {
+                if self.providers.contains_key(name) {
+                    vec![name.to_string()]
+                } else {
+                    return HashMap::new();
+                }
+            }
+            None => self.providers.keys().cloned().collect(),
+        };
+
+        let futures = names.iter().map(|name| async move {
+            // list_models_cached 对已注册 provider 恒返回 Some，None 仅在并发
+            // 移除 provider 时出现，直接 flatten 丢弃。
+            self.list_models_cached(name, force)
+                .await
+                .map(|models| (name.clone(), models))
+        });
+        futures::future::join_all(futures)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// P1-1：模型是否为任一已注册 provider 已知
+    ///
+    /// 判定来源 = 静态 `available_models`/`default_model`（`is_model_available`）
+    /// ∪ 动态目录缓存。供模型切换等校验使用，使刷新后新发现的模型可直接切换。
+    pub fn is_model_known(&self, model: &str) -> bool {
+        if self
+            .providers
+            .values()
+            .any(|provider| provider.is_model_available(model))
+        {
+            return true;
+        }
+        let cache = self
+            .catalog_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .values()
+            .any(|entry| entry.dynamic_models.iter().any(|m| m == model))
+    }
+
+    /// P1-1：指定 provider 是否已知某模型（静态 `default_model`/`available_models`
+    /// ∪ 该 provider 的动态目录缓存，纯缓存查询，不发起网络请求）
+    pub fn is_model_known_for(&self, provider_name: &str, model: &str) -> bool {
+        let Some(provider) = self.providers.get(provider_name) else {
+            return false;
+        };
+        if provider.is_model_available(model) {
+            return true;
+        }
+        let cache = self
+            .catalog_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .get(provider_name)
+            .is_some_and(|entry| entry.dynamic_models.iter().any(|m| m == model))
     }
 
     /// 路由并执行推理
@@ -1604,5 +1799,185 @@ mod tests {
             router.user_override(),
             Some("deepseek-v4-flash".to_string())
         );
+    }
+
+    // =========================================================================
+    // P1-1：动态模型目录刷新（TTL 缓存 / 强制刷新 / 失败回退 / Clone 共享）
+    // =========================================================================
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// P1-1 测试用：统计 list_models 调用次数、可配置动态目录/失败行为的 provider
+    struct CatalogProvider {
+        config: ProviderConfig,
+        call_count: Arc<AtomicUsize>,
+        dynamic: Vec<String>,
+        fail: bool,
+    }
+
+    impl CatalogProvider {
+        fn new(static_models: &[&str], dynamic: &[&str]) -> Self {
+            let mut config = ProviderConfig::openai("test-key");
+            config.available_models = static_models.iter().map(|s| s.to_string()).collect();
+            config.default_model = static_models.first().copied().unwrap_or_default().to_string();
+            Self {
+                config,
+                call_count: Arc::new(AtomicUsize::new(0)),
+                dynamic: dynamic.iter().map(|s| s.to_string()).collect(),
+                fail: false,
+            }
+        }
+
+        fn failing(mut self) -> Self {
+            self.fail = true;
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for CatalogProvider {
+        async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+            Err(crate::error::ModelError::ApiError("not used".into()))
+        }
+
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+
+        async fn list_models(&self) -> ModelResult<Vec<String>> {
+            self.call_count.fetch_add(1, Ordering::Relaxed);
+            if self.fail {
+                return Err(crate::error::ModelError::ApiError("boom".into()));
+            }
+            Ok(self.dynamic.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_catalog_ttl_hit_avoids_refetch() {
+        let mut router = ModelRouter::new();
+        let provider = CatalogProvider::new(&["static-a"], &["dyn-a", "dyn-b"]);
+        router.add_provider("p", Arc::new(provider), None);
+
+        // 首次调用：发起动态拉取，返回「动态 ∪ 静态」并集，动态在前
+        let first = router.list_models_cached("p", false).await.unwrap();
+        assert_eq!(first, vec!["dyn-a", "dyn-b", "static-a"]);
+        assert_eq!(
+            router.get_provider("p").unwrap().config().available_models.len(),
+            1,
+            "动态拉取不应回写污染静态 config"
+        );
+
+        // TTL 内第二次非强制调用：命中缓存，不再发起请求
+        let second = router.list_models_cached("p", false).await.unwrap();
+        assert_eq!(first, second);
+        assert!(router.is_model_known("dyn-a"), "刷新发现的动态模型应被 is_model_known 识别");
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_catalog_force_refresh_bypasses_ttl() {
+        let mut router = ModelRouter::new();
+        let provider = CatalogProvider::new(&[], &["dyn-a"]);
+        let count = provider.call_count.clone();
+        router.add_provider("p", Arc::new(provider), None);
+
+        router.list_models_cached("p", false).await.unwrap();
+        router.list_models_cached("p", false).await.unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 1, "TTL 内只应拉取一次");
+
+        router.list_models_cached("p", true).await.unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 2, "force_refresh 必须绕过 TTL");
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_catalog_fetch_error_falls_back_and_retries() {
+        let mut router = ModelRouter::new();
+        let provider = CatalogProvider::new(&["static-a"], &["dyn-a"]).failing();
+        let count = provider.call_count.clone();
+        router.add_provider("p", Arc::new(provider), None);
+
+        // 拉取失败：回退静态列表，不抛错
+        let models = router.list_models_cached("p", false).await.unwrap();
+        assert_eq!(models, vec!["static-a"]);
+
+        // 失败不写缓存：下次非强制调用仍会重新尝试拉取
+        router.list_models_cached("p", false).await.unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+
+        // 动态模型因从未成功拉取，不被识别
+        assert!(!router.is_model_known("dyn-a"));
+        assert!(router.is_model_known("static-a"));
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_catalog_unsupported_provider_uses_static() {
+        let mut router = ModelRouter::new();
+        // MockProvider 未覆盖 list_models（trait 默认返回 UnsupportedFeature）
+        router.add_provider("p", Arc::new(MockProvider::new("m1", "hi")), None);
+
+        let models = router.list_models_cached("p", false).await.unwrap();
+        // 不支持动态目录时直接返回静态 available_models（openai 默认配置）
+        assert_eq!(
+            models,
+            router.list_models("p").unwrap().to_vec()
+        );
+        assert!(router.list_models_cached("missing", false).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_catalog_union_dedup_dynamic_first() {
+        let mut router = ModelRouter::new();
+        // 动态/静态有重叠（配置污染或端点重复返回），需去重且动态在前
+        let provider = CatalogProvider::new(&["shared", "static-only"], &["dyn-only", "shared"]);
+        router.add_provider("p", Arc::new(provider), None);
+
+        let models = router.list_models_cached("p", true).await.unwrap();
+        assert_eq!(models, vec!["dyn-only", "shared", "static-only"]);
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_catalog_clone_shares_cache() {
+        let mut router = ModelRouter::new();
+        let provider = CatalogProvider::new(&["static-a"], &["dyn-a"]);
+        let count = provider.call_count.clone();
+        router.add_provider("p", Arc::new(provider), None);
+
+        router.list_models_cached("p", false).await.unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+
+        // 克隆体（子代理场景）共享缓存：TTL 内不再拉取
+        let cloned = router.clone();
+        let models = cloned.list_models_cached("p", false).await.unwrap();
+        assert_eq!(models, vec!["dyn-a", "static-a"]);
+        assert_eq!(count.load(Ordering::Relaxed), 1, "Clone 必须共享动态目录缓存");
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_refresh_catalog_all_and_single() {
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "a",
+            Arc::new(CatalogProvider::new(&["sa"], &["da1", "da2"])),
+            None,
+        );
+        router.add_provider("b", Arc::new(MockProvider::new("m1", "hi")), None);
+
+        // 全量刷新：两个 provider 都在结果中，单 provider 失败（不支持）已隔离回退
+        let all = router.refresh_catalog(None, true).await;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all.get("a").unwrap(), &vec!["da1", "da2", "sa"]);
+        assert!(all.contains_key("b"));
+
+        // 指定 provider 刷新
+        let single = router.refresh_catalog(Some("a"), false).await;
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.get("a").unwrap(), &vec!["da1", "da2", "sa"]);
+
+        // 未注册 provider → 空 map
+        assert!(router.refresh_catalog(Some("nope"), true).await.is_empty());
     }
 }

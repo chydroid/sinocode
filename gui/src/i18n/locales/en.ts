@@ -161,6 +161,9 @@ const en: TranslationDict = {
 
   // Model loading
   "chat.model.load_failed": "Failed to load model list",
+  "chat.model.refresh": "Refresh model list",
+  "chat.model.refreshed": "Model list refreshed ({count} models)",
+  "chat.model.refresh_failed": "Failed to refresh model list: {err}",
 
   // Send
   "chat.send.failed": "Failed to send message",

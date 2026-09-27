@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "cncoder-cli"
-version = "1.0.395"
+version = "1.0.400"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -974,8 +974,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "cncoder-evals"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cncoder-core",
+ "cncoder-models",
+ "cncoder-tools",
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "cncoder-gui"
-version = "1.0.395"
+version = "1.0.400"
 dependencies = [
  "axum",
  "base64 0.22.1",

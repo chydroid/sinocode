@@ -650,7 +650,7 @@ mod tests {
     // =========================================================================
 
     use crate::provider::{ModelProvider, ProviderConfig, ProviderType};
-    use crate::types::{ChatRequest, ChatResponse, ChatStreamChunk};
+    use crate::types::{ChatRequest, ChatResponse};
 
     /// P1-1 Faux Provider：可配置能力位（工具/图像/流式）与失败行为的测试 provider
     struct FauxProvider {
@@ -663,7 +663,7 @@ mod tests {
 
     impl FauxProvider {
         fn new(
-            name: &str,
+            _name: &str,
             supports_tools: bool,
             supports_images: bool,
             default_model: &str,

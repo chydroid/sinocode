@@ -380,9 +380,21 @@ pub struct HookResult {
     /// 原因（如果拒绝）
     pub reason: Option<String>,
     /// 修改后的输入（如果 Hook 修改了输入）
+    ///
+    /// P0-1 PrepareRequest：Command 钩子可通过 stdout 输出 JSON 对象
+    /// `{"modified_request": {...}}`（别名 `modified_input` / `updated_request`）
+    /// 改写本轮请求参数，支持的键：`model` / `temperature` / `max_tokens` / `system`。
     pub modified_input: Option<serde_json::Value>,
     /// Hook 输出
     pub output: Option<String>,
+    /// P0-1：本轮请求的附加动态上下文（PrepareRequest Gate 钩子）
+    ///
+    /// Command 钩子可通过 stdout 输出 JSON 对象
+    /// `{"additional_context": "..."}`（别名 `context`）提供，
+    /// 仅注入到**本轮请求**末尾（不写入会话历史、不污染静态缓存段），
+    /// 多个钩子的上下文按执行顺序拼接。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_context: Option<String>,
     /// 执行时间（毫秒）
     pub duration_ms: u64,
 }
@@ -861,6 +873,7 @@ impl HookManager {
                     reason: None,
                     modified_input: None,
                     output: None,
+                    additional_context: None,
                     duration_ms: 0,
                 };
             }
@@ -881,6 +894,7 @@ impl HookManager {
                     reason: Some(format!("上下文序列化失败: {}", e)),
                     modified_input: None,
                     output: None,
+                    additional_context: None,
                     duration_ms: start.elapsed().as_millis() as u64,
                 };
             }
@@ -893,31 +907,7 @@ impl HookManager {
         let duration_ms = start.elapsed().as_millis() as u64;
 
         match result {
-            Ok(output) => {
-                // 输出精确匹配 "deny" 则拒绝（不区分大小写）
-                let trimmed = output.trim();
-                let proceed = !trimmed.eq_ignore_ascii_case("deny");
-
-                let reason = if proceed {
-                    None
-                } else {
-                    Some(format!("Hook '{}' 返回 deny", hook.name))
-                };
-
-                debug!(
-                    "Command Hook '{}' 执行完成, proceed={}, 耗时 {}ms",
-                    hook.name, proceed, duration_ms
-                );
-
-                HookResult {
-                    hook_name: hook.name.clone(),
-                    proceed,
-                    reason,
-                    modified_input: None,
-                    output: Some(output),
-                    duration_ms,
-                }
-            }
+            Ok(output) => parse_command_hook_payload(hook.name.clone(), output, duration_ms),
             Err(e) => {
                 warn!("Command Hook '{}' 执行失败: {}", hook.name, e);
                 // 执行失败的 Hook 阻止操作
@@ -927,6 +917,7 @@ impl HookManager {
                     reason: Some(format!("Hook 执行失败: {}", e)),
                     modified_input: None,
                     output: None,
+                    additional_context: None,
                     duration_ms,
                 }
             }
@@ -946,6 +937,7 @@ impl HookManager {
                     reason: None,
                     modified_input: None,
                     output: None,
+                    additional_context: None,
                     duration_ms: 0,
                 };
             }
@@ -966,6 +958,7 @@ impl HookManager {
                     reason: Some(format!("上下文序列化失败: {}", e)),
                     modified_input: None,
                     output: None,
+                    additional_context: None,
                     duration_ms: start.elapsed().as_millis() as u64,
                 };
             }
@@ -1014,6 +1007,7 @@ impl HookManager {
             },
             modified_input: None,
             output: Some(if proceed { "YES" } else { "NO" }.to_string()),
+            additional_context: None,
             duration_ms,
         }
     }
@@ -1076,6 +1070,7 @@ impl HookManager {
             reason,
             modified_input: None,
             output: Some(response),
+            additional_context: None,
             duration_ms: 0, // 由调用方设置
         })
     }
@@ -1101,6 +1096,7 @@ impl HookManager {
                     reason: None,
                     modified_input: None,
                     output: None,
+                    additional_context: None,
                     duration_ms: 0,
                 };
             }
@@ -1123,6 +1119,7 @@ impl HookManager {
                     reason: Some(format!("上下文序列化失败: {}", e)),
                     modified_input: None,
                     output: None,
+                    additional_context: None,
                     duration_ms: start.elapsed().as_millis() as u64,
                 };
             }
@@ -1137,6 +1134,7 @@ impl HookManager {
                 reason: Some(format!("Agent Hook '{}' 处于只读模式，默认通过", hook.name)),
                 modified_input: None,
                 output: Some("READONLY_APPROVED".to_string()),
+                additional_context: None,
                 duration_ms,
             };
         }
@@ -1189,6 +1187,7 @@ impl HookManager {
             },
             modified_input: None,
             output: Some(if proceed { "YES" } else { "NO" }.to_string()),
+            additional_context: None,
             duration_ms,
         }
     }
@@ -1244,6 +1243,7 @@ impl HookManager {
             reason,
             modified_input: None,
             output: Some(response),
+            additional_context: None,
             duration_ms: 0, // 由调用方设置
         })
     }
@@ -1394,6 +1394,126 @@ impl HookManager {
 impl Default for HookManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// =============================================================================
+// Command Hook stdout 载荷解析（P0-1 扩展协议）
+// =============================================================================
+
+/// 解析 Command Hook 的 stdout，生成 [`HookResult`]
+///
+/// 兼容两种载荷形态：
+///
+/// 1. **纯文本（历史协议，默认行为不变）**：trim 后精确等于 `deny`（忽略大小写）
+///    即拒绝；其余文本仅记录到 `output`，不产生任何注入/改写。
+/// 2. **JSON 对象（P0-1 PrepareRequest 扩展协议）**：
+///    - `{"deny": "原因"}` / `{"deny": true}` / `{"proceed": false, "reason": "..."}`
+///      → 拒绝本轮请求；
+///    - `{"additional_context": "..."}`（别名 `context`）→ 本轮附加动态上下文，
+///      仅注入本轮请求，不写入会话历史；
+///    - `{"modified_request": {...}}`（别名 `modified_input` / `updated_request`）
+///      → 本轮请求参数改写（由调用方按白名单应用）。
+///
+/// JSON 解析失败（例如 `{` 开头的普通文本）时回退到纯文本协议，绝不因钩子
+/// 输出格式问题阻断主流程。
+pub(crate) fn parse_command_hook_payload(
+    hook_name: String,
+    raw_output: String,
+    duration_ms: u64,
+) -> HookResult {
+    let trimmed = raw_output.trim();
+
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            // ── 拒绝判定 ──
+            // deny: true / "<原因>" → 拒绝；deny: false → 显式放行；
+            // 无 deny 键时看 proceed: false。
+            let mut denied = false;
+            let mut reason: Option<String> = None;
+            match map.get("deny") {
+                Some(serde_json::Value::Bool(true)) => denied = true,
+                Some(serde_json::Value::Bool(false)) => {}
+                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                    denied = true;
+                    reason = Some(s.trim().to_string());
+                }
+                Some(_) => denied = true,
+                None => {
+                    if matches!(map.get("proceed"), Some(serde_json::Value::Bool(false))) {
+                        denied = true;
+                    }
+                }
+            }
+            if denied {
+                let reason = reason
+                    .or_else(|| {
+                        map.get("reason")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| format!("Hook '{}' 返回 deny", hook_name));
+                return HookResult {
+                    hook_name,
+                    proceed: false,
+                    reason: Some(reason),
+                    modified_input: None,
+                    output: Some(raw_output),
+                    additional_context: None,
+                    duration_ms,
+                };
+            }
+
+            // ── 附加动态上下文（additional_context / context）──
+            let additional_context = ["additional_context", "context"]
+                .iter()
+                .find_map(|k| map.get(*k))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            // ── 本轮请求改写（modified_request / modified_input / updated_request）──
+            let modified_input = ["modified_request", "modified_input", "updated_request"]
+                .iter()
+                .find_map(|k| map.get(*k))
+                .filter(|v| v.is_object())
+                .cloned();
+
+            return HookResult {
+                hook_name,
+                proceed: true,
+                reason: None,
+                modified_input,
+                output: Some(raw_output),
+                additional_context,
+                duration_ms,
+            };
+        }
+        // 看起来像 JSON 但解析失败 → 回退纯文本协议（warn 便于钩子作者自查）
+        tracing::warn!(
+            "Command Hook '{}' 的 stdout 形似 JSON 但解析失败，按纯文本处理",
+            hook_name
+        );
+    }
+
+    // ── 纯文本历史协议 ──
+    let proceed = !trimmed.eq_ignore_ascii_case("deny");
+    let reason = if proceed {
+        None
+    } else {
+        Some(format!("Hook '{}' 返回 deny", hook_name))
+    };
+    HookResult {
+        hook_name,
+        proceed,
+        reason,
+        modified_input: None,
+        output: Some(raw_output),
+        additional_context: None,
+        duration_ms,
     }
 }
 
@@ -1579,6 +1699,7 @@ mod tests {
                 reason: None,
                 modified_input: None,
                 output: Some("ok".to_string()),
+                additional_context: None,
                 duration_ms: 10,
             },
             HookResult {
@@ -1587,6 +1708,7 @@ mod tests {
                 reason: None,
                 modified_input: None,
                 output: Some("ok".to_string()),
+                additional_context: None,
                 duration_ms: 5,
             },
         ];
@@ -1598,6 +1720,7 @@ mod tests {
             reason: Some("不安全".to_string()),
             modified_input: None,
             output: Some("deny".to_string()),
+            additional_context: None,
             duration_ms: 10,
         }];
         assert!(!manager.should_proceed(&results_with_deny));
@@ -1613,6 +1736,7 @@ mod tests {
             reason: Some("操作不安全".to_string()),
             modified_input: None,
             output: None,
+            additional_context: None,
             duration_ms: 10,
         }];
         assert_eq!(manager.denial_reason(&results), Some("操作不安全"));
@@ -2394,8 +2518,8 @@ mod tests {
             .with_turn_stats(serde_json::json!({"tool_call_count": 3}));
         // dispatch_observer 是 fire-and-forget，不返回结果
         manager.dispatch_observer(HookEvent::FinishTurn, context.clone());
-        // 无阻塞，调用后立即返回
-        assert!(true);
+        // 无阻塞，调用后立即返回；钩子仍保持注册状态
+        assert!(manager.hook_configured(&HookEvent::FinishTurn));
     }
 
     #[tokio::test]
@@ -2438,5 +2562,97 @@ mod tests {
             mode: None,
         });
         assert!(manager.hook_configured(&HookEvent::FinishTurn));
+    }
+
+    // =======================================================================
+    // P0-1：parse_command_hook_payload 扩展协议
+    // =======================================================================
+
+    #[test]
+    fn p01_payload_plain_text_deny() {
+        let r = parse_command_hook_payload("h".into(), "DENY".into(), 1);
+        assert!(!r.proceed);
+        assert!(r.reason.is_some());
+        assert!(r.modified_input.is_none());
+        assert!(r.additional_context.is_none());
+    }
+
+    #[test]
+    fn p01_payload_plain_text_passes_without_injection() {
+        // 历史协议：普通 stdout 文本不得产生任何注入/改写（行为不变）
+        let r = parse_command_hook_payload("h".into(), "all good\n".into(), 1);
+        assert!(r.proceed);
+        assert!(r.reason.is_none());
+        assert!(r.modified_input.is_none());
+        assert!(r.additional_context.is_none());
+        assert_eq!(r.output.as_deref(), Some("all good\n"));
+    }
+
+    #[test]
+    fn p01_payload_json_deny_string_carries_reason() {
+        let r = parse_command_hook_payload(
+            "h".into(),
+            r#"{"deny": "预算不足，禁止本轮请求"}"#.into(),
+            1,
+        );
+        assert!(!r.proceed);
+        assert_eq!(r.reason.as_deref(), Some("预算不足，禁止本轮请求"));
+    }
+
+    #[test]
+    fn p01_payload_json_deny_true_and_proceed_false() {
+        let r = parse_command_hook_payload("h".into(), r#"{"deny": true}"#.into(), 1);
+        assert!(!r.proceed);
+        assert!(r.reason.is_some());
+
+        let r = parse_command_hook_payload(
+            "h".into(),
+            r#"{"proceed": false, "reason": "gate closed"}"#.into(),
+            1,
+        );
+        assert!(!r.proceed);
+        assert_eq!(r.reason.as_deref(), Some("gate closed"));
+    }
+
+    #[test]
+    fn p01_payload_json_deny_false_allows() {
+        let r = parse_command_hook_payload("h".into(), r#"{"deny": false}"#.into(), 1);
+        assert!(r.proceed);
+    }
+
+    #[test]
+    fn p01_payload_json_injects_context_and_patch() {
+        let r = parse_command_hook_payload(
+            "h".into(),
+            r#"{"additional_context": "注意：生产环境", "modified_request": {"model": "gpt-x", "temperature": 0.1}}"#.into(),
+            2,
+        );
+        assert!(r.proceed, "带注入的载荷应放行");
+        assert_eq!(r.additional_context.as_deref(), Some("注意：生产环境"));
+        let patch = r.modified_input.expect("应携带请求改写");
+        assert_eq!(patch["model"], "gpt-x");
+        assert_eq!(patch["temperature"], 0.1);
+    }
+
+    #[test]
+    fn p01_payload_json_context_alias_and_empty_filtered() {
+        let r = parse_command_hook_payload(
+            "h".into(),
+            r#"{"context": "动态提醒"}"#.into(),
+            1,
+        );
+        assert_eq!(r.additional_context.as_deref(), Some("动态提醒"));
+
+        let r = parse_command_hook_payload("h".into(), r#"{"context": "   "}"#.into(), 1);
+        assert!(r.additional_context.is_none(), "空白上下文应被过滤");
+    }
+
+    #[test]
+    fn p01_payload_malformed_json_falls_back_to_text() {
+        // { 开头但不是合法 JSON：回退纯文本协议 → 非 deny 文本放行、无注入
+        let r = parse_command_hook_payload("h".into(), "{oops}".into(), 1);
+        assert!(r.proceed);
+        assert!(r.modified_input.is_none());
+        assert!(r.additional_context.is_none());
     }
 }

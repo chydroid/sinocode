@@ -5,6 +5,7 @@
 // =============================================================================
 
 use crate::error::ApiError;
+use crate::protocol::NegotiatedJson;
 use crate::state::AppState;
 use crate::types::{ExecuteToolRequest, ExecuteToolResponse, ToolInfo};
 use axum::extract::{Path, State};
@@ -38,7 +39,7 @@ pub async fn list_tools(State(state): State<AppState>) -> Result<Json<Vec<ToolIn
 pub async fn execute_tool(
     State(state): State<AppState>,
     Path(tool_name): Path<String>,
-    Json(req): Json<ExecuteToolRequest>,
+    NegotiatedJson(req): NegotiatedJson<ExecuteToolRequest>,
 ) -> Result<Json<ExecuteToolResponse>, ApiError> {
     // 检查工具是否存在
     let tool = state

@@ -284,7 +284,7 @@ pub use selfdev::{
     FileStats, SelfDevAction, SelfDevCapability, SelfDevContext, SelfDevExecutor, SelfDevPlan,
     SelfDevPlanner, SelfDevProfile, SelfDevResult, SelfDevStep,
 };
-pub use session::{Session, SessionConfig, SessionId, SessionSnapshot, SessionStatus};
+pub use session::{Session, SessionConfig, SessionId, SessionSnapshot, SessionStatus, SnapshotId};
 pub use session_log::{LogEntry, SessionConfigSnapshot, SessionLog, ToolCallSnapshot};
 pub use session_store::{
     generate_session_id, CostAggregate, SessionData, SessionMetadata, SessionStore,

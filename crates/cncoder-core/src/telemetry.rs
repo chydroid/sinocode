@@ -9,8 +9,10 @@
 // - 严格的隐私保护（不收集代码内容、文件路径、API key）
 // =============================================================================
 
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
@@ -110,6 +112,228 @@ impl Default for TelemetryConfig {
 }
 
 // =============================================================================
+// 版本化对外契约（P2-2）
+// =============================================================================
+
+/// 遥测线格式（wire format）schema 版本。
+///
+/// 兼容规则（外部 sink/采集端依赖此契约）：
+/// - 允许的演进：新增 [`TelemetryEvent`] 变体、给现有变体新增可选字段
+///   （旧端忽略未知 tag/字段）、新增信封可选字段（须 `#[serde(default)]`）。
+/// - 破坏性变更（重命名/删除变体或字段、改 tag 策略、改信封结构）必须递增此版本号，
+///   采集端按 `schema_version` 分流。
+pub const TELEMETRY_SCHEMA_VERSION: u32 = 1;
+
+/// 版本化遥测事件信封：所有进入 [`TelemetrySink`] 的事件统一长这样。
+///
+/// 线格式示例：
+/// `{"schema_version":1,"emitted_at":"2026-09-27T10:00:00Z","payload":{"type":"feature_usage",...}}`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VersionedTelemetryEvent {
+    /// 产生该事件时的 schema 版本（见 [`TELEMETRY_SCHEMA_VERSION`]）
+    pub schema_version: u32,
+    /// 事件产生时间（UTC，RFC3339）
+    pub emitted_at: DateTime<Utc>,
+    /// 具体事件负载（内部 `type` tag 保持 snake_case）
+    pub payload: TelemetryEvent,
+}
+
+impl VersionedTelemetryEvent {
+    /// 用当前 schema 版本与当前时间包装一个事件。
+    pub fn new(payload: TelemetryEvent) -> Self {
+        Self {
+            schema_version: TELEMETRY_SCHEMA_VERSION,
+            emitted_at: Utc::now(),
+            payload,
+        }
+    }
+}
+
+/// 遥测事件落点契约（P2-2）。
+///
+/// `emit` 为同步调用：实现方必须非阻塞、自行缓冲，且任何内部错误都应静默处理
+/// （遥测永远不能影响主流程）；`flush` 负责把缓冲批量送出，默认空实现。
+/// 自定义 sink（宿主进程、插件、测试收集器）通过
+/// [`TelemetryClient::with_sink`] / [`init_telemetry_with_sink`] 注入。
+#[async_trait]
+pub trait TelemetrySink: Send + Sync {
+    /// 接收一个版本化事件。实现方需自行 clone/缓冲，不得阻塞调用线程。
+    fn emit(&self, event: &VersionedTelemetryEvent);
+
+    /// 当前滞留在 sink 内部、尚未送出的事件数（供批量阈值/刷新判定）。
+    fn buffered_count(&self) -> usize {
+        0
+    }
+
+    /// 批量送出缓冲事件。网络/服务端失败必须静默吞掉（丢弃本批），
+    /// 只有无法构造发送设施这类本地错误才返回 Err。
+    async fn flush(&self) -> anyhow::Result<()> {
+        let _ = self;
+        Ok(())
+    }
+}
+
+/// 空 sink：默认/遥测关闭时使用，丢弃一切事件。
+#[derive(Debug, Default, Clone)]
+pub struct NullSink;
+
+#[async_trait]
+impl TelemetrySink for NullSink {
+    fn emit(&self, _event: &VersionedTelemetryEvent) {}
+}
+
+/// HTTP 批量 sink：迁移自原 TelemetryClient 的缓冲 + endpoint POST + 静默失败逻辑。
+pub struct HttpTelemetrySink {
+    endpoint: String,
+    anonymous_id: String,
+    buffer: Mutex<Vec<VersionedTelemetryEvent>>,
+}
+
+impl HttpTelemetrySink {
+    /// endpoint 为空时 flush 静默清空缓冲（与历史行为一致）。
+    pub fn new(endpoint: impl Into<String>, anonymous_id: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            anonymous_id: anonymous_id.into(),
+            buffer: Mutex::new(Vec::with_capacity(50)),
+        }
+    }
+
+    fn take_buffer(&self) -> Vec<VersionedTelemetryEvent> {
+        match self.buffer.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            // 锁中毒时也不能阻塞遥测调用方：当作空批处理
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl TelemetrySink for HttpTelemetrySink {
+    fn emit(&self, event: &VersionedTelemetryEvent) {
+        if let Ok(mut guard) = self.buffer.lock() {
+            guard.push(event.clone());
+        }
+    }
+
+    fn buffered_count(&self) -> usize {
+        self.buffer.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    async fn flush(&self) -> anyhow::Result<()> {
+        let events = self.take_buffer();
+        if events.is_empty() {
+            return Ok(());
+        }
+        let event_count = events.len();
+
+        if self.endpoint.is_empty() {
+            // 没有配置端点，静默丢弃（与重构前行为一致）
+            debug!("遥测: 未配置端点，丢弃 {} 个事件", event_count);
+            return Ok(());
+        }
+
+        debug!(
+            "遥测: 正在发送 {} 个事件到 {}",
+            event_count, self.endpoint
+        );
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| anyhow::anyhow!("创建 HTTP 客户端失败: {}", e))?;
+
+        let payload = serde_json::json!({
+            "anonymous_id": self.anonymous_id,
+            "events": events,
+        });
+
+        match client.post(&self.endpoint).json(&payload).send().await {
+            Ok(response) if response.status().is_success() => {
+                debug!("遥测: 成功发送 {} 个事件", event_count);
+            }
+            Ok(response) => {
+                // 服务端错误状态：静默丢弃本批
+                debug!(
+                    "遥测: 服务器返回错误状态 {}，丢弃 {} 个事件",
+                    response.status(),
+                    event_count
+                );
+            }
+            Err(e) => {
+                // 网络错误：静默丢弃本批
+                debug!("遥测: 发送失败 ({})，丢弃 {} 个事件", e, event_count);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 回调 sink：把每个事件交给宿主提供的闭包（供 GUI/server/插件自定义处理）。
+pub struct CallbackSink {
+    callback: Box<dyn Fn(&VersionedTelemetryEvent) + Send + Sync>,
+}
+
+impl CallbackSink {
+    pub fn new<F>(callback: F) -> Self
+    where
+        F: Fn(&VersionedTelemetryEvent) + Send + Sync + 'static,
+    {
+        Self {
+            callback: Box::new(callback),
+        }
+    }
+}
+
+#[async_trait]
+impl TelemetrySink for CallbackSink {
+    fn emit(&self, event: &VersionedTelemetryEvent) {
+        (self.callback)(event);
+    }
+}
+
+/// 收集 sink：把事件留在内存 Vec 中，供测试/离线评估读取。
+#[derive(Debug, Default)]
+pub struct VecSink {
+    events: Mutex<Vec<VersionedTelemetryEvent>>,
+}
+
+impl VecSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 返回当前收集到的事件快照。
+    pub fn collected(&self) -> Vec<VersionedTelemetryEvent> {
+        self.events
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// 取出并清空已收集事件。
+    pub fn take(&self) -> Vec<VersionedTelemetryEvent> {
+        self.events
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl TelemetrySink for VecSink {
+    fn emit(&self, event: &VersionedTelemetryEvent) {
+        if let Ok(mut guard) = self.events.lock() {
+            guard.push(event.clone());
+        }
+    }
+
+    fn buffered_count(&self) -> usize {
+        self.events.lock().map(|g| g.len()).unwrap_or(0)
+    }
+}
+
+// =============================================================================
 // 统计摘要
 // =============================================================================
 
@@ -137,7 +361,7 @@ pub struct TelemetrySummary {
 /// 遥测客户端
 pub struct TelemetryClient {
     config: TelemetryConfig,
-    event_buffer: Vec<TelemetryEvent>,
+    sink: Arc<dyn TelemetrySink>,
     start_time: Instant,
     last_flush: Instant,
     total_events: u64,
@@ -152,12 +376,31 @@ pub struct TelemetryClient {
 }
 
 impl TelemetryClient {
-    /// 创建新的遥测客户端
+    /// 创建新的遥测客户端。
+    ///
+    /// enabled=true 使用 [`HttpTelemetrySink`]（endpoint 为空则 flush 时静默丢弃），
+    /// enabled=false 使用 [`NullSink`]（默认行为：事件连 sink 都不进入）。
     pub fn new(config: TelemetryConfig) -> Self {
+        let sink: Arc<dyn TelemetrySink> = if config.enabled {
+            Arc::new(HttpTelemetrySink::new(
+                config.endpoint.clone(),
+                config.anonymous_id.clone(),
+            ))
+        } else {
+            Arc::new(NullSink)
+        };
+        Self::with_sink(config, sink)
+    }
+
+    /// 用自定义 sink 创建客户端（宿主/插件/测试注入点）。
+    ///
+    /// 注意 `config.enabled=false` 时 [`Self::track`] 仍在进入 sink 前直接返回，
+    /// 自定义 sink 也收不到事件；测试注入时请把 enabled 置 true。
+    pub fn with_sink(config: TelemetryConfig, sink: Arc<dyn TelemetrySink>) -> Self {
         let now = Instant::now();
         Self {
             config,
-            event_buffer: Vec::with_capacity(50),
+            sink,
             start_time: now,
             last_flush: now,
             total_events: 0,
@@ -171,6 +414,11 @@ impl TelemetryClient {
         }
     }
 
+    /// 当前 sink 内滞留（未 flush）的事件数。
+    pub fn buffered_count(&self) -> usize {
+        self.sink.buffered_count()
+    }
+
     /// 记录事件
     pub fn track(&mut self, event: TelemetryEvent) {
         if !self.config.enabled {
@@ -178,13 +426,14 @@ impl TelemetryClient {
         }
 
         self.total_events += 1;
-        self.event_buffer.push(event);
+        let envelope = VersionedTelemetryEvent::new(event);
+        self.sink.emit(&envelope);
 
         // 如果缓冲区满了，尝试立即刷新（同步版本，标记需要刷新）
-        if self.event_buffer.len() >= self.config.batch_size {
+        if self.sink.buffered_count() >= self.config.batch_size {
             debug!(
                 "遥测: 事件缓冲区已满 ({} 条)，标记需要刷新",
-                self.event_buffer.len()
+                self.sink.buffered_count()
             );
         }
     }
@@ -304,76 +553,26 @@ impl TelemetryClient {
         if !self.config.enabled {
             return false;
         }
-        if self.event_buffer.is_empty() {
+        if self.sink.buffered_count() == 0 {
             return false;
         }
         self.last_flush.elapsed().as_secs() >= self.config.flush_interval_secs
-            || self.event_buffer.len() >= self.config.batch_size
+            || self.sink.buffered_count() >= self.config.batch_size
     }
 
-    /// 刷新缓冲区（发送事件到服务器）
+    /// 刷新缓冲区（发送事件到 sink/服务器）
     ///
-    /// 发送失败时静默丢弃事件，不阻塞用户操作。
+    /// 发送失败时静默丢弃事件，不阻塞用户操作（具体策略见 [`TelemetrySink::flush`]）。
     pub async fn flush(&mut self) -> anyhow::Result<()> {
         if !self.config.enabled {
             return Ok(());
         }
 
-        if self.event_buffer.is_empty() {
+        if self.sink.buffered_count() == 0 {
             return Ok(());
         }
 
-        if self.config.endpoint.is_empty() {
-            // 没有配置端点，静默丢弃
-            debug!("遥测: 未配置端点，丢弃 {} 个事件", self.event_buffer.len());
-            self.event_buffer.clear();
-            self.last_flush = Instant::now();
-            return Ok(());
-        }
-
-        let events = std::mem::take(&mut self.event_buffer);
-        let event_count = events.len();
-
-        debug!(
-            "遥测: 正在发送 {} 个事件到 {}",
-            event_count, self.config.endpoint
-        );
-
-        // 使用 reqwest 发送 JSON
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| anyhow::anyhow!("创建 HTTP 客户端失败: {}", e))?;
-
-        let payload = serde_json::json!({
-            "anonymous_id": self.config.anonymous_id,
-            "events": events,
-        });
-
-        match client
-            .post(&self.config.endpoint)
-            .json(&payload)
-            .send()
-            .await
-        {
-            Ok(response) => {
-                if response.status().is_success() {
-                    debug!("遥测: 成功发送 {} 个事件", event_count);
-                } else {
-                    // 发送失败，静默丢弃
-                    debug!(
-                        "遥测: 服务器返回错误状态 {}，丢弃 {} 个事件",
-                        response.status(),
-                        event_count
-                    );
-                }
-            }
-            Err(e) => {
-                // 网络错误，静默丢弃
-                debug!("遥测: 发送失败 ({})，丢弃 {} 个事件", e, event_count);
-            }
-        }
-
+        self.sink.flush().await?;
         self.last_flush = Instant::now();
         Ok(())
     }
@@ -487,6 +686,27 @@ pub fn init_telemetry(config: TelemetryConfig) {
         }
     } else {
         // 首次初始化
+        let _ = TELEMETRY_CLIENT.set(Mutex::new(client));
+    }
+}
+
+/// 用自定义 sink 初始化遥测系统（宿主注入点）。
+///
+/// 与 [`init_telemetry`] 相同的覆盖语义：全局单例一旦创建，重复调用会在锁内
+/// 原地替换客户端；建议只在进程启动期调用。注意 `config.enabled=false` 时
+/// 事件仍会在进入 sink 前被丢弃。
+pub fn init_telemetry_with_sink(config: TelemetryConfig, sink: Arc<dyn TelemetrySink>) {
+    let client = TelemetryClient::with_sink(config, sink);
+    if let Some(mutex) = TELEMETRY_CLIENT.get() {
+        match mutex.lock() {
+            Ok(mut guard) => {
+                *guard = client;
+            }
+            Err(e) => {
+                warn!("遥测: 无法获取锁进行重新初始化: {}", e);
+            }
+        }
+    } else {
         let _ = TELEMETRY_CLIENT.set(Mutex::new(client));
     }
 }
@@ -687,7 +907,7 @@ mod tests {
         client.track_model_request("test", "gpt-4", false, 100, 50, 30, true, None);
         assert_eq!(client.total_events, 0);
         assert_eq!(client.total_requests, 1); // 内部计数器始终更新
-        assert!(client.event_buffer.is_empty());
+        assert_eq!(client.buffered_count(), 0);
     }
 
     #[test]
@@ -700,7 +920,7 @@ mod tests {
         assert_eq!(client.total_input_tokens, 100);
         assert_eq!(client.total_output_tokens, 50);
         assert_eq!(client.total_errors, 0);
-        assert_eq!(client.event_buffer.len(), 1);
+        assert_eq!(client.buffered_count(), 1);
     }
 
     #[test]
@@ -718,7 +938,7 @@ mod tests {
         );
         assert_eq!(client.total_requests, 1);
         assert_eq!(client.total_errors, 1);
-        assert_eq!(client.event_buffer.len(), 1);
+        assert_eq!(client.buffered_count(), 1);
     }
 
     #[test]
@@ -728,7 +948,7 @@ mod tests {
         client.track_tool_call("write_file", 200, false);
         assert_eq!(client.total_tool_calls, 2);
         assert_eq!(client.total_events, 2);
-        assert_eq!(client.event_buffer.len(), 2);
+        assert_eq!(client.buffered_count(), 2);
     }
 
     #[test]
@@ -760,7 +980,7 @@ mod tests {
         client.track_error("FatalError", "major crash", true);
         // fatal 不应被记录（crash_reporting = false），但 non-fatal 应被记录
         assert_eq!(client.total_errors, 2); // 内部计数器始终更新
-        assert_eq!(client.event_buffer.len(), 1); // 只记录了 non-fatal
+        assert_eq!(client.buffered_count(), 1); // 只记录了 non-fatal
     }
 
     #[test]
@@ -842,11 +1062,11 @@ mod tests {
     async fn test_flush_without_endpoint() {
         let mut client = TelemetryClient::new(create_test_config());
         client.track_feature("test");
-        assert_eq!(client.event_buffer.len(), 1);
+        assert_eq!(client.buffered_count(), 1);
         let result = client.flush().await;
         assert!(result.is_ok());
         // 没有端点，事件被静默丢弃
-        assert!(client.event_buffer.is_empty());
+        assert_eq!(client.buffered_count(), 0);
     }
 
     #[tokio::test]
@@ -1045,12 +1265,143 @@ mod tests {
         config.endpoint = "http://127.0.0.1:1/telemetry".to_string(); // 无效端口
         let mut client = TelemetryClient::new(config);
         client.track_feature("test");
-        assert_eq!(client.event_buffer.len(), 1);
+        assert_eq!(client.buffered_count(), 1);
 
         // 发送到无效端点应该静默失败，不返回错误
         let result = client.flush().await;
         assert!(result.is_ok());
         // 事件被丢弃（发送失败，静默丢弃）
-        assert!(client.event_buffer.is_empty());
+        assert_eq!(client.buffered_count(), 0);
+    }
+
+    // ---- P2-2：版本化信封 + sink 契约 ----
+
+    #[test]
+    fn test_versioned_envelope_wire_format() {
+        let envelope = VersionedTelemetryEvent::new(TelemetryEvent::AppStart {
+            version: "1.0.0".to_string(),
+            os: "Windows".to_string(),
+            arch: "x86_64".to_string(),
+        });
+
+        // 锁定线格式：顶层 schema_version / emitted_at / payload，payload 带内部 tag
+        let value = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(value["schema_version"], serde_json::json!(TELEMETRY_SCHEMA_VERSION));
+        assert_eq!(value["schema_version"], serde_json::json!(1));
+        assert!(value["emitted_at"].is_string());
+        assert_eq!(value["payload"]["type"], serde_json::json!("app_start"));
+        assert_eq!(value["payload"]["version"], serde_json::json!("1.0.0"));
+        assert_eq!(value["payload"]["os"], serde_json::json!("Windows"));
+        assert_eq!(value["payload"]["arch"], serde_json::json!("x86_64"));
+
+        // 信封可往返反序列化
+        let json = serde_json::to_string(&envelope).unwrap();
+        let parsed: VersionedTelemetryEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.schema_version, TELEMETRY_SCHEMA_VERSION);
+        assert!(matches!(parsed.payload, TelemetryEvent::AppStart { .. }));
+    }
+
+    #[test]
+    fn test_callback_sink_receives_versioned_events() {
+        let received: Arc<Mutex<Vec<VersionedTelemetryEvent>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let sink = CallbackSink::new({
+            let received = received.clone();
+            move |ev| received.lock().unwrap().push(ev.clone())
+        });
+
+        let mut client = TelemetryClient::with_sink(create_test_config(), Arc::new(sink));
+        client.track_feature("code_review");
+        client.track_feature("code_review");
+
+        let events = received.lock().unwrap().clone();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.schema_version == 1));
+        assert!(matches!(
+            events[0].payload,
+            TelemetryEvent::FeatureUsage { count: 1, .. }
+        ));
+        assert!(matches!(
+            events[1].payload,
+            TelemetryEvent::FeatureUsage { count: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn test_callback_sink_disabled_receives_nothing() {
+        let received: Arc<Mutex<Vec<VersionedTelemetryEvent>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let sink = CallbackSink::new({
+            let received = received.clone();
+            move |ev| received.lock().unwrap().push(ev.clone())
+        });
+
+        let mut client =
+            TelemetryClient::with_sink(create_disabled_config(), Arc::new(sink));
+        client.track_feature("code_review");
+        client.track_error("boom", "ctx", false);
+
+        assert!(received.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_vec_sink_collect_and_take() {
+        let sink = Arc::new(VecSink::new());
+        let mut client = TelemetryClient::with_sink(create_test_config(), sink.clone());
+        client.track_feature("a");
+        client.track_feature("b");
+        assert_eq!(sink.collected().len(), 2);
+        assert_eq!(sink.buffered_count(), 2);
+
+        let taken = sink.take();
+        assert_eq!(taken.len(), 2);
+        assert_eq!(sink.buffered_count(), 0);
+        assert!(sink.collected().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_http_sink_invalid_endpoint_silently_fails() {
+        let sink = HttpTelemetrySink::new("http://127.0.0.1:1/telemetry", "anon");
+        sink.emit(&VersionedTelemetryEvent::new(TelemetryEvent::FeatureUsage {
+            feature: "x".to_string(),
+            count: 1,
+        }));
+        assert_eq!(sink.buffered_count(), 1);
+        // 无效端点：静默失败、清空缓冲、不返回错误
+        let result = sink.flush().await;
+        assert!(result.is_ok());
+        assert_eq!(sink.buffered_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_http_sink_empty_endpoint_drops_events() {
+        let sink = HttpTelemetrySink::new("", "anon");
+        sink.emit(&VersionedTelemetryEvent::new(TelemetryEvent::Heartbeat {
+            uptime_secs: 1,
+            active_sessions: 0,
+            memory_mb: 0.0,
+        }));
+        assert_eq!(sink.buffered_count(), 1);
+        sink.flush().await.unwrap();
+        assert_eq!(sink.buffered_count(), 0);
+    }
+
+    #[test]
+    fn test_global_init_with_custom_sink() {
+        let sink = Arc::new(VecSink::new());
+        init_telemetry_with_sink(create_test_config(), sink.clone());
+
+        global_track_feature("from_global");
+
+        let events = sink.collected();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].schema_version, TELEMETRY_SCHEMA_VERSION);
+        assert!(matches!(
+            events[0].payload,
+            TelemetryEvent::FeatureUsage { .. }
+        ));
+
+        // 还原全局单例，避免污染同进程其他测试
+        init_telemetry(TelemetryConfig::default());
     }
 }

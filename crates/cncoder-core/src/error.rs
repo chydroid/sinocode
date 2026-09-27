@@ -59,6 +59,13 @@ pub enum CoreError {
     /// 通用错误
     #[error("内部错误: {0}")]
     Internal(String),
+
+    /// P0-1：PrepareRequest 钩子在 Gate 模式下显式拒绝本轮请求
+    ///
+    /// 这是**策略性控制流**（语义等同用户主动终止本轮），不是系统故障：
+    /// 不可重试、不触发 provider 故障转移、不以红色错误呈现给用户。
+    #[error("请求已被钩子拦截: {0}")]
+    HookGateDenied(String),
 }
 
 impl CoreError {
@@ -156,6 +163,8 @@ impl CoreError {
             CoreError::InvalidStateTransition { .. } => ErrorCategory::Internal,
             CoreError::Internal(_) => ErrorCategory::Internal,
             CoreError::SerializationError(_) => ErrorCategory::Internal,
+            // P0-1：钩子门控拒绝归属权限拒绝类：确定性失败，不重试、不故障转移
+            CoreError::HookGateDenied(_) => ErrorCategory::PermissionDenied,
         }
     }
 }
@@ -239,6 +248,16 @@ mod tests {
         assert!(!CoreError::ContextError("上下文过长".into()).is_retryable());
         assert!(!CoreError::SessionError("会话不存在".into()).is_retryable());
         assert!(!CoreError::Internal("内部错误".into()).is_retryable());
+    }
+
+    /// P0-1：钩子门控拒绝是策略性终止——归类 PermissionDenied，不可重试
+    #[test]
+    fn test_hook_gate_denied_is_non_retryable_permission() {
+        let err = CoreError::HookGateDenied("策略不允许".into());
+        assert_eq!(err.category(), ErrorCategory::PermissionDenied);
+        assert!(!err.is_retryable(), "门控拒绝不得触发任务重试");
+        let rendered = format!("{err}");
+        assert!(rendered.contains("策略不允许"), "错误展示应携带原因: {rendered}");
     }
 
     #[test]

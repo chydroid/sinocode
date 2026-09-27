@@ -16,7 +16,7 @@
 // =============================================================================
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
@@ -77,9 +77,12 @@ impl ValidationResult {
 /// value: 已编译的 `jsonschema::JSONSchema`（以 `Arc` 共享，因 JSONSchema 不可 Clone）
 ///
 /// 使用 `std::sync::Mutex`（编译耗时极短且无 await，不需要 tokio 锁）。
-#[derive(Default)]
+/// 缓存整体再包一层 `Arc`：`SchemaValidator` 的克隆（如 executor 的
+/// `clone_isolated` / `clone_shared_with_fresh_token`）共享同一份编译缓存，
+/// 任何实例新编译的 schema 立即可被其它实例复用。
+#[derive(Default, Clone)]
 pub struct SchemaValidator {
-    cache: Mutex<HashMap<String, std::sync::Arc<jsonschema::JSONSchema>>>,
+    cache: Arc<Mutex<HashMap<String, Arc<jsonschema::JSONSchema>>>>,
     policy: AdditionalPropertiesPolicy,
 }
 
@@ -87,7 +90,7 @@ impl SchemaValidator {
     /// 创建 Lenient（默认）策略的校验器
     pub fn new() -> Self {
         Self {
-            cache: Mutex::new(HashMap::new()),
+            cache: Arc::new(Mutex::new(HashMap::new())),
             policy: AdditionalPropertiesPolicy::default(),
         }
     }
@@ -95,7 +98,7 @@ impl SchemaValidator {
     /// 创建指定策略的校验器
     pub fn with_policy(policy: AdditionalPropertiesPolicy) -> Self {
         Self {
-            cache: Mutex::new(HashMap::new()),
+            cache: Arc::new(Mutex::new(HashMap::new())),
             policy,
         }
     }
@@ -223,16 +226,6 @@ impl SchemaValidator {
             tool_name,
             lines.join("\n")
         ))
-    }
-}
-
-impl Clone for SchemaValidator {
-    fn clone(&self) -> Self {
-        // 共享同一份缓存（Mutex 内部可变），策略随之复制
-        Self {
-            cache: Mutex::new(self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone()),
-            policy: self.policy,
-        }
     }
 }
 
@@ -389,6 +382,36 @@ mod tests {
         // 不同工具独立缓存
         v.validate_params("other", &schema, &serde_json::json!({ "file_path": "a" }));
         assert_eq!(v.cache_len(), 2);
+    }
+
+    #[test]
+    fn clone_shares_compiled_cache() {
+        // 回归：手动 Clone 曾深拷贝 HashMap（注释却声称共享），
+        // 导致 clone_isolated 出来的执行器无法复用已编译 schema。
+        let v = SchemaValidator::new();
+        let schema = object_schema();
+        v.validate_params("t", &schema, &serde_json::json!({ "file_path": "a" }));
+        assert_eq!(v.cache_len(), 1);
+
+        let cloned = v.clone();
+        // 克隆后立即可见原实例的编译产物（共享同一份缓存）
+        assert_eq!(cloned.cache_len(), 1, "克隆应共享而非复制缓存");
+
+        // 经由克隆实例新编译的 schema，原实例同样可见（Arc 句柄共享）
+        cloned.validate_params(
+            "other",
+            &schema,
+            &serde_json::json!({ "file_path": "a" }),
+        );
+        assert_eq!(cloned.cache_len(), 2);
+        assert_eq!(
+            v.cache_len(),
+            2,
+            "克隆实例写入的编译结果应反映到原实例"
+        );
+        // 策略随克隆复制
+        let strict = SchemaValidator::with_policy(AdditionalPropertiesPolicy::Strict);
+        assert_eq!(strict.clone().policy(), AdditionalPropertiesPolicy::Strict);
     }
 
     #[test]

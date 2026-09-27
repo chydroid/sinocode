@@ -64,6 +64,7 @@ pub async fn build_provider_and_executor(
         &config.custom_tools,
         plugin_runtime.clone(),
         extension_tools,
+        config.agent.strict_tool_param_validation,
     );
 
     Ok(BuiltRuntime { provider, executor })
@@ -76,6 +77,7 @@ fn create_executor(
     custom_tools: &[CustomToolConfig],
     plugin_runtime: Arc<RwLock<PluginRuntime>>,
     extension_tools: Vec<CustomToolConfig>,
+    strict_param_validation: bool,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
 
@@ -119,7 +121,15 @@ fn create_executor(
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
     };
-    Arc::new(ToolExecutor::new(registry, context))
+    Arc::new(ToolExecutor::new_with_policy(
+        registry,
+        context,
+        if strict_param_validation {
+            cncoder_tools::validation::AdditionalPropertiesPolicy::Strict
+        } else {
+            cncoder_tools::validation::AdditionalPropertiesPolicy::Lenient
+        },
+    ))
 }
 
 /// 从 `~/.cncoder/config.toml` 加载配置的便捷方法。

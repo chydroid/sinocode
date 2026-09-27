@@ -544,8 +544,24 @@ fn current_time_millis() -> u64 {
 }
 
 impl ToolExecutor {
-    /// 创建新的工具执行器
+    /// 创建新的工具执行器（参数校验默认 Lenient 策略，行为与历史一致）
     pub fn new(registry: Arc<ToolRegistry>, context: ToolContext) -> Self {
+        Self::new_with_policy(
+            registry,
+            context,
+            crate::validation::AdditionalPropertiesPolicy::Lenient,
+        )
+    }
+
+    /// 创建新的工具执行器，并指定工具参数校验的 additionalProperties 策略
+    ///
+    /// P0-2：Lenient（默认）按 schema 原样校验；Strict 会在 schema 未显式声明时
+    /// 注入 `additionalProperties: false`，拒绝模型传入的未声明参数。
+    pub fn new_with_policy(
+        registry: Arc<ToolRegistry>,
+        context: ToolContext,
+        param_validation_policy: crate::validation::AdditionalPropertiesPolicy,
+    ) -> Self {
         let permission_rules = Arc::new(RwLock::new(context.permission_rules.clone()));
         Self {
             registry,
@@ -560,7 +576,8 @@ impl ToolExecutor {
             permission_rules,
             result_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             result_cache_capacity: 64,
-            schema_validator: crate::validation::SchemaValidator::new(),
+            schema_validator:
+                crate::validation::SchemaValidator::with_policy(param_validation_policy),
         }
     }
 
@@ -597,7 +614,7 @@ impl ToolExecutor {
             // 结果缓存：每个任务独立，避免缓存污染
             result_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             result_cache_capacity: self.result_cache_capacity,
-            // 校验器缓存：每个任务独立（策略随原实例复制）
+            // 校验器：克隆共享同一份编译缓存（Arc），策略随原实例复制
             schema_validator: self.schema_validator.clone(),
         }
     }
@@ -633,7 +650,7 @@ impl ToolExecutor {
             permission_rules: Arc::clone(&self.permission_rules),
             result_cache: Arc::clone(&self.result_cache),
             result_cache_capacity: self.result_cache_capacity,
-            // 校验器缓存：克隆快照（编译缓存跨推理复用，策略随原实例）
+            // 校验器：克隆共享编译缓存（跨推理复用，避免重复编译 schema），策略随原实例
             schema_validator: self.schema_validator.clone(),
         }
     }

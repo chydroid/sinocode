@@ -7,6 +7,8 @@
 
 mod error;
 mod handlers;
+mod protocol;
+mod session_router;
 mod state;
 mod types;
 
@@ -24,6 +26,7 @@ use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::registry::ToolRegistry;
 use cncoder_tools::types::ToolContext;
 use state::AppState;
+use session_router::SessionEventRouter;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -202,7 +205,15 @@ async fn main() -> anyhow::Result<()> {
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
     };
-    let executor = Arc::new(ToolExecutor::new(registry, tool_context));
+    let executor = Arc::new(ToolExecutor::new_with_policy(
+        registry,
+        tool_context,
+        if config.agent.strict_tool_param_validation {
+            cncoder_tools::validation::AdditionalPropertiesPolicy::Strict
+        } else {
+            cncoder_tools::validation::AdditionalPropertiesPolicy::Lenient
+        },
+    ));
     tracing::info!("工具执行器已初始化");
 
     // ── 初始化沙箱守卫 ──
@@ -240,6 +251,7 @@ async fn main() -> anyhow::Result<()> {
         running_tasks: Arc::new(RwLock::new(HashMap::new())),
         session_event_txs: Arc::new(RwLock::new(HashMap::new())),
         session_save_locks: Arc::new(RwLock::new(HashMap::new())),
+        event_router: Arc::new(SessionEventRouter::new()),
     };
 
     if server_api_key.is_some() {
@@ -459,6 +471,14 @@ fn create_app(state: AppState) -> Router {
         .allow_headers([
             axum::http::header::CONTENT_TYPE,
             axum::http::header::AUTHORIZATION,
+            // P1-3：协议协商头与 SSE 断线重连头
+            axum::http::HeaderName::from_static("x-protocol-version"),
+            axum::http::HeaderName::from_static("last-event-id"),
+        ])
+        // P1-3：浏览器客户端需读取协商/弃用提示响应头
+        .expose_headers([
+            protocol::PROTOCOL_HEADER.clone(),
+            protocol::PROTOCOL_DEPRECATED_HEADER.clone(),
         ]);
 
     Router::new()
@@ -504,11 +524,28 @@ fn create_app(state: AppState) -> Router {
         // 模型
         .route("/api/models", get(handlers::models::list_models))
         .route("/api/models/switch", post(handlers::models::switch_model))
+        // P1-1：动态模型目录刷新
+        .route(
+            "/api/models/refresh",
+            post(handlers::models::refresh_models),
+        )
+        // P1-3：协议握手 + 多客户端会话事件
+        .route("/api/protocol/hello", post(protocol::hello))
+        .route(
+            "/api/sessions/{id}/events",
+            get(handlers::session::session_events),
+        )
+        .route(
+            "/api/sessions/{id}/attachments/{attachment_id}",
+            delete(handlers::session::detach_attachment),
+        )
         .layer(cors)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
         ))
+        // P1-3：协议协商（legacy 宽松 / v1 严格 / 越界 426）
+        .layer(middleware::from_fn(protocol::protocol_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
         .with_state(state)
 }
@@ -590,6 +627,7 @@ mod tests {
             session_save_locks: std::sync::Arc::new(tokio::sync::RwLock::new(
                 std::collections::HashMap::new(),
             )),
+            event_router: std::sync::Arc::new(SessionEventRouter::new()),
         }
     }
 
@@ -663,5 +701,272 @@ mod tests {
         let response = app.oneshot(request).await.unwrap();
         // 如果路由正确配置，应该返回 200
         assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    /// P1-1：无已注册 provider 时刷新目录返回 200 + 空数组（不报错）
+    #[tokio::test]
+    async fn test_p1_1_refresh_models_empty_router() {
+        let app = create_app(make_test_state());
+
+        let request = Request::builder()
+            .uri("/api/models/refresh")
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body, serde_json::json!([]));
+    }
+
+    /// P1-1：刷新未注册 provider 返回 400 INVALID_PROVIDER
+    #[tokio::test]
+    async fn test_p1_1_refresh_models_unknown_provider_rejected() {
+        let app = create_app(make_test_state());
+
+        let request = Request::builder()
+            .uri("/api/models/refresh")
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"provider":"ghost"}"#))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["code"], "INVALID_PROVIDER");
+    }
+
+    /// P1-1：模型存在性校验走 is_model_known 口径（静态 available_models
+    /// 与 default_model 均算已知；旧实现只认 available_models）
+    #[tokio::test]
+    async fn test_p1_1_validate_model_exists_uses_known_set() {
+        use cncoder_models::provider::{OpenAiProvider, ProviderConfig};
+
+        let mut config = ProviderConfig::openai("test-key");
+        config.available_models = vec!["static-model".to_string()];
+        config.default_model = "default-only-model".to_string();
+        let provider = OpenAiProvider::new(config).expect("OpenAiProvider 构造");
+
+        let mut router = cncoder_models::router::ModelRouter::new();
+        router.add_provider("openai", Arc::new(provider), None);
+
+        assert!(
+            handlers::models::validate_model_exists(&router, "static-model").is_ok(),
+            "available_models 中的静态模型应通过校验"
+        );
+        assert!(
+            handlers::models::validate_model_exists(&router, "default-only-model").is_ok(),
+            "is_model_available 口径包含 default_model"
+        );
+        assert!(
+            handlers::models::validate_model_exists(&router, "unknown-model").is_err(),
+            "未知模型必须被拒"
+        );
+    }
+
+    // ==================================================================
+    // P1-3：协议握手 / 严格请求体 / 426
+    // ==================================================================
+
+    async fn read_json(response: axum::http::Response<axum::body::Body>) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn json_request(uri: &str, body: &str, headers: &[(&str, &str)]) -> Request<Body> {
+        let mut builder = Request::builder()
+            .uri(uri)
+            .method("POST")
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
+    }
+
+    /// 测试 1：hello 成功返回版本区间与特性
+    #[tokio::test]
+    async fn test_p1_3_hello_success() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/protocol/hello",
+            r#"{"client_name":"cncoder-cli","client_version":"1.0.397","protocol_version":1}"#,
+            &[],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json(response).await;
+        assert_eq!(body["protocol_version"], 1);
+        assert_eq!(body["min_protocol_version"], 1);
+        assert_eq!(body["server_version"], env!("CARGO_PKG_VERSION"));
+        let features = body["features"].as_array().unwrap();
+        assert!(features.iter().any(|f| f == "session-events"));
+        assert!(features.iter().any(|f| f == "models-refresh"));
+    }
+
+    /// 测试 1：protocol_version=99（超上限）→ 426
+    #[tokio::test]
+    async fn test_p1_3_hello_version_too_new_426() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/protocol/hello",
+            r#"{"client_name":"x","client_version":"9","protocol_version":99}"#,
+            &[],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        let body = read_json(response).await;
+        assert_eq!(body["error"], "protocol_version_unsupported");
+        assert_eq!(body["supported"]["min"], 1);
+        assert_eq!(body["supported"]["current"], 1);
+    }
+
+    /// 测试 1：protocol_version=0（低于 MIN）→ 426
+    #[tokio::test]
+    async fn test_p1_3_hello_version_too_old_426() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/protocol/hello",
+            r#"{"client_name":"ancient","client_version":"0.1","protocol_version":0}"#,
+            &[],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        let body = read_json(response).await;
+        assert_eq!(body["error"], "protocol_version_unsupported");
+        assert_eq!(body["supported"]["min"], 1);
+    }
+
+    /// hello DTO 自身 deny_unknown_fields：未知字段被拒
+    /// （axum 0.8 对 JSON 反序列化错误返回 422，语义即拒绝，不进入 handler）
+    #[tokio::test]
+    async fn test_p1_3_hello_rejects_unknown_field() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/protocol/hello",
+            r#"{"client_name":"x","client_version":"1","protocol_version":1,"surprise":true}"#,
+            &[],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert!(
+            response.status().is_client_error(),
+            "hello 未知字段必须被 4xx 拒绝，实际: {}",
+            response.status()
+        );
+    }
+
+    /// 测试 2：legacy（无握手头）请求体带未知字段 → 200（宽松），
+    /// 响应头回提示
+    #[tokio::test]
+    async fn test_p1_3_legacy_unknown_field_allowed_with_hint_headers() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/models/refresh",
+            r#"{"force":false,"bogus_extra":123}"#,
+            &[],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-protocol-deprecated")
+                .and_then(|v| v.to_str().ok()),
+            Some("missing-handshake")
+        );
+    }
+
+    /// 测试 2：v1（带头）请求体顶层未知字段 → 400 且错误体含字段名
+    #[tokio::test]
+    async fn test_p1_3_v1_unknown_field_rejected() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/models/refresh",
+            r#"{"force":false,"bogus_extra":123}"#,
+            &[("x-protocol-version", "1")],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(response).await;
+        assert_eq!(body["error"], "unknown_field");
+        assert_eq!(body["field"], "bogus_extra");
+    }
+
+    /// v1 合法请求体正常处理（严格模式不误伤已知字段）
+    #[tokio::test]
+    async fn test_p1_3_v1_known_fields_pass() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/models/refresh",
+            r#"{"force":true}"#,
+            &[("x-protocol-version", "1")],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// 后续请求头版本越界（99）→ 426 结构化错误
+    #[tokio::test]
+    async fn test_p1_3_request_header_version_out_of_range_426() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/models/refresh",
+            r#"{}"#,
+            &[("x-protocol-version", "99")],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        let body = read_json(response).await;
+        assert_eq!(body["error"], "protocol_version_unsupported");
+    }
+
+    /// 测试 6：attach 不存在的会话 → 404（SSE 建立前校验）
+    #[tokio::test]
+    async fn test_p1_3_attach_nonexistent_session_404() {
+        let app = create_app(make_test_state());
+        let request = Request::builder()
+            .uri("/api/sessions/no-such-session-p1-3/events")
+            .method("GET")
+            .header("accept", "text/event-stream")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// 测试 6：DELETE attachment 幂等（不存在也 200，existed=false）
+    #[tokio::test]
+    async fn test_p1_3_detach_attachment_idempotent() {
+        let app = create_app(make_test_state());
+        let request = Request::builder()
+            .uri("/api/sessions/any/attachments/ghost")
+            .method("DELETE")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json(response).await;
+        assert_eq!(body["success"], true);
+        assert_eq!(body["existed"], false);
     }
 }

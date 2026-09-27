@@ -264,6 +264,7 @@ impl PluginRuntime {
                     reason: result.error.clone(),
                     modified_input: None,
                     output: result.output.clone(),
+                    additional_context: None,
                     duration_ms: result.duration_ms,
                 },
             );

@@ -5,6 +5,7 @@
 // =============================================================================
 
 use crate::error::ApiError;
+use crate::protocol::NegotiatedJson;
 use crate::state::AppState;
 use crate::types::{
     EditFileRequest, FileTreeNode, FileTreeRequest, ReadFileResponse, WriteFileRequest,
@@ -190,7 +191,7 @@ pub async fn get_file_tree(
 /// POST /api/files/tree
 pub async fn get_file_tree_post(
     State(state): State<AppState>,
-    Json(req): Json<FileTreeRequest>,
+    NegotiatedJson(req): NegotiatedJson<FileTreeRequest>,
 ) -> Result<Json<FileTreeNode>, ApiError> {
     let config = state.config.read().await;
     let root_path = config
@@ -298,7 +299,7 @@ pub async fn read_file(
 /// POST /api/files/write
 pub async fn write_file(
     State(state): State<AppState>,
-    Json(req): Json<WriteFileRequest>,
+    NegotiatedJson(req): NegotiatedJson<WriteFileRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let config = state.config.read().await;
     let project_root = config
@@ -362,7 +363,7 @@ pub async fn write_file(
 /// POST /api/files/edit
 pub async fn edit_file(
     State(state): State<AppState>,
-    Json(req): Json<EditFileRequest>,
+    NegotiatedJson(req): NegotiatedJson<EditFileRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let config = state.config.read().await;
     let project_root = config

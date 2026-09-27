@@ -1087,7 +1087,15 @@ impl AppState {
         // 创建共享的 MCP 客户端列表（与 ToolExecutor/AgentLoop 共用同一 Arc）
         let mcp_clients: cncoder_tools::mcp::SharedMcpClients = Arc::new(Mutex::new(Vec::new()));
 
-        let executor = Arc::new(ToolExecutor::new(registry, tool_context));
+        let executor = Arc::new(ToolExecutor::new_with_policy(
+            registry,
+            tool_context,
+            if config.agent.strict_tool_param_validation {
+                cncoder_tools::validation::AdditionalPropertiesPolicy::Strict
+            } else {
+                cncoder_tools::validation::AdditionalPropertiesPolicy::Lenient
+            },
+        ));
         // set_mcp_clients 使用 &self（内部可变性），无需 Arc::get_mut
         executor.set_mcp_clients(mcp_clients.clone());
 
@@ -1875,6 +1883,10 @@ async fn persist_session_snapshot(
         context_snapshot: ctx_snapshot,
         iteration_count,
         tool_call_decisions,
+        // P1-2：增量保存时保留 rewind undo 快照，避免保存动作清空可撤销状态
+        rewind_undo_snapshot: existing
+            .as_ref()
+            .and_then(|d| d.rewind_undo_snapshot.clone()),
     };
     if let Err(e) = session_store.save_data(&session_data).await {
         tracing::warn!("保存会话快照失败: {}", e);
@@ -2017,6 +2029,10 @@ async fn send_message(
                 .and_then(|d| d.context_snapshot.clone()),
             iteration_count: *state.current_iteration_count.read().await,
             tool_call_decisions: state.current_tool_call_decisions.read().await.clone(),
+            // P1-2：增量保存时保留 rewind undo 快照
+            rewind_undo_snapshot: existing_data
+                .as_ref()
+                .and_then(|d| d.rewind_undo_snapshot.clone()),
         };
         if let Err(e) = state.session_store.save_data(&session_data).await {
             tracing::warn!("增量保存会话失败（用户消息阶段）: {}", e);
@@ -4849,6 +4865,62 @@ async fn list_available_models(
     Ok(all_models)
 }
 
+/// P1-1：动态模型目录条目（刷新端点返回给前端的结构）
+#[derive(Debug, Clone, serde::Serialize)]
+struct ModelCatalogEntry {
+    /// 提供商名称
+    name: String,
+    /// 提供商类型标识（openai/anthropic/...）
+    provider_type: String,
+    /// 刷新后的模型列表（动态 ∪ 静态，已过滤内部自动选择标记）
+    available_models: Vec<String>,
+}
+
+/// P1-1：刷新动态模型目录
+///
+/// 调用各 provider 的 `/models` 端点（OpenAI 兼容协议）拉取最新模型列表，
+/// 结果写入 router 的 TTL 缓存（克隆体与主 router 共享 Arc 缓存）。
+/// - `provider` 为 None 时刷新全部已注册提供商；
+/// - `force` 为 true 时绕过 TTL 强制拉取；
+/// - 单个 provider 不支持动态目录或网络失败时静默回退其静态配置列表。
+#[tauri::command]
+async fn refresh_model_catalog(
+    state: tauri::State<'_, Arc<AppState>>,
+    provider: Option<String>,
+    force: Option<bool>,
+) -> Result<Vec<ModelCatalogEntry>, String> {
+    // 在 router 快照上执行可能跨网络的刷新，避免持有读锁跨 .await；
+    // 快照与主 router 共享目录缓存（Arc<Mutex>），刷新结果对后续命令立即可见。
+    let snapshot = state.router.read().await.clone();
+    if let Some(ref name) = provider {
+        if snapshot.get_provider(name).is_none() {
+            return Err(format!("提供商 '{}' 未注册", name));
+        }
+    }
+
+    let catalog = snapshot
+        .refresh_catalog(provider.as_deref(), force.unwrap_or(false))
+        .await;
+
+    let mut entries: Vec<ModelCatalogEntry> = catalog
+        .into_iter()
+        .filter_map(|(name, models)| {
+            let provider = snapshot.get_provider(&name)?;
+            let available_models = models
+                .into_iter()
+                .filter(|m| m != AUTO_MODEL_SELECT)
+                .collect();
+            Some(ModelCatalogEntry {
+                name,
+                provider_type: provider.provider_type().as_str().to_string(),
+                available_models,
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
+}
+
 /// 判断指定模型是否支持图像输入（前端在发送图片前调用，用于给用户提示）
 #[tauri::command]
 async fn model_supports_images(
@@ -7418,6 +7490,7 @@ pub(crate) fn branch_session_data(
         context_snapshot: None,
         iteration_count: source.iteration_count,
         tool_call_decisions: source.tool_call_decisions.clone(),
+        rewind_undo_snapshot: source.rewind_undo_snapshot.clone(),
     }
 }
 
@@ -12116,6 +12189,9 @@ Start-Sleep -Milliseconds 300
                                                     .as_ref()
                                                     .map(|d| d.tool_call_decisions.clone())
                                                     .unwrap_or_default(),
+                                                rewind_undo_snapshot: existing
+                                                    .as_ref()
+                                                    .and_then(|d| d.rewind_undo_snapshot.clone()),
                                             };
                                         if let Err(e) = session_store.save_data(&session_data).await
                                         {
@@ -12211,6 +12287,7 @@ Start-Sleep -Milliseconds 300
             launch_new_window,
             get_pending_project_root,
             list_available_models,
+            refresh_model_catalog,
             list_configured_providers,
             model_supports_images,
             reorder_providers,
@@ -12457,6 +12534,7 @@ mod session_field_tests {
             context_snapshot: None,
             iteration_count: 0,
             tool_call_decisions: std::collections::HashMap::new(),
+            rewind_undo_snapshot: None,
         }
     }
 

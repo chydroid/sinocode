@@ -5,6 +5,7 @@
 // =============================================================================
 
 use crate::error::ApiError;
+use crate::protocol::NegotiatedJson;
 use crate::state::AppState;
 use crate::types::UpdateConfigRequest;
 use axum::extract::State;
@@ -51,7 +52,7 @@ fn mask_secret(_s: &str) -> String {
 /// PUT /api/config
 pub async fn update_config(
     State(state): State<AppState>,
-    Json(req): Json<UpdateConfigRequest>,
+    NegotiatedJson(req): NegotiatedJson<UpdateConfigRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // R7.3k: 将 canonicalize 和 save 移到锁外执行，避免写锁持有期间
     // 执行 async/sync IO 阻塞所有读请求

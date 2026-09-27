@@ -159,6 +159,9 @@ const zhCN = {
 
   // 模型加载
   "chat.model.load_failed": "加载模型列表失败",
+  "chat.model.refresh": "刷新模型列表",
+  "chat.model.refreshed": "模型列表已刷新（共 {count} 个）",
+  "chat.model.refresh_failed": "刷新模型列表失败：{err}",
 
   // 发送
   "chat.send.failed": "发送消息失败",

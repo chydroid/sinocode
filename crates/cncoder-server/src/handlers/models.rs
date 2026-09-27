@@ -5,8 +5,9 @@
 // =============================================================================
 
 use crate::error::ApiError;
+use crate::protocol::NegotiatedJson;
 use crate::state::AppState;
-use crate::types::{ModelInfo, SwitchModelRequest};
+use crate::types::{ModelInfo, RefreshModelsRequest, SwitchModelRequest};
 use axum::extract::State;
 use axum::Json;
 
@@ -36,12 +37,58 @@ pub async fn list_models(State(state): State<AppState>) -> Result<Json<Vec<Model
     Ok(Json(models))
 }
 
+/// P1-1：刷新动态模型目录
+///
+/// `POST /api/models/refresh`，请求体 [RefreshModelsRequest]：
+/// - `provider` 缺省时刷新全部已注册提供商；
+/// - `force=true` 绕过 TTL 强制调用 provider 的 `/models` 端点；
+/// - 单个 provider 不支持动态目录或拉取失败时回退其静态配置列表（不报错）。
+///
+/// 返回刷新后的模型目录（结构与 GET /api/models 一致，按 provider 名排序）。
+pub async fn refresh_models(
+    State(state): State<AppState>,
+    NegotiatedJson(req): NegotiatedJson<RefreshModelsRequest>,
+) -> Result<Json<Vec<ModelInfo>>, ApiError> {
+    // ModelRouter 是廉价 Clone（provider 均为 Arc），且克隆体共享动态目录缓存
+    // （Arc<Mutex>）。在快照上执行可能跨网络的刷新，避免持有 router 读锁跨
+    // .await 阻塞配置热重载的 router 重建；刷新写入的共享缓存对持锁 router 同样可见。
+    let snapshot = state.router.read().await.clone();
+    if let Some(name) = req.provider.as_deref() {
+        if snapshot.get_provider(name).is_none() {
+            return Err(ApiError::invalid_provider(format!(
+                "提供商 '{}' 未注册",
+                name
+            )));
+        }
+    }
+
+    let catalog = snapshot
+        .refresh_catalog(req.provider.as_deref(), req.force)
+        .await;
+
+    let mut models: Vec<ModelInfo> = catalog
+        .into_iter()
+        .filter_map(|(name, available_models)| {
+            let provider = snapshot.get_provider(&name)?;
+            Some(ModelInfo {
+                provider: name,
+                provider_type: provider.provider_type().as_str().to_string(),
+                default_model: provider.default_model().to_string(),
+                available_models,
+            })
+        })
+        .collect();
+    models.sort_by(|a, b| a.provider.cmp(&b.provider));
+
+    Ok(Json(models))
+}
+
 /// 切换模型
 ///
 /// POST /api/models/switch
 pub async fn switch_model(
     State(state): State<AppState>,
-    Json(req): Json<SwitchModelRequest>,
+    NegotiatedJson(req): NegotiatedJson<SwitchModelRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // 校验模型名：必须非空且仅包含允许字符
     if req.model.trim().is_empty() {
@@ -51,48 +98,28 @@ pub async fn switch_model(
         return Err(ApiError::invalid_model("模型名称包含非法字符"));
     }
 
-    // 校验模型是否在某个已注册提供商的可用列表中
+    // 校验模型是否已知：静态配置列表 ∪ P1-1 动态目录缓存。
+    // 使刷新端点发现的新模型无需重启/改配置即可切换。
     let router = state.router.read().await;
-    let mut model_exists = false;
-    let mut provider_exists = false;
-    for name in router.list_providers() {
-        if let Some(provider) = router.get_provider(name) {
-            if provider
-                .config()
-                .available_models
-                .iter()
-                .any(|m| m == &req.model)
-            {
-                model_exists = true;
-            }
-        }
-        if let Some(ref requested_provider) = req.provider {
-            if name == requested_provider {
-                provider_exists = true;
-            }
-        }
-    }
-    if !model_exists {
+    if !router.is_model_known(&req.model) {
         return Err(ApiError::invalid_model(format!(
             "模型 '{}' 不在任何已注册提供商的可用模型列表中",
             req.model
         )));
     }
-    // 如果请求指定了提供商，校验该提供商是否存在且支持该模型
+    // 如果请求指定了提供商，校验该提供商是否存在且支持该模型（同样含动态缓存）
     if let Some(ref requested_provider) = req.provider {
-        if !provider_exists {
+        if router.get_provider(requested_provider).is_none() {
             return Err(ApiError::invalid_provider(format!(
                 "提供商 '{}' 未注册",
                 requested_provider
             )));
         }
-        if let Some(models) = router.list_models(requested_provider) {
-            if !models.iter().any(|m| m == &req.model) {
-                return Err(ApiError::invalid_model(format!(
-                    "提供商 '{}' 不支持模型 '{}'",
-                    requested_provider, req.model
-                )));
-            }
+        if !router.is_model_known_for(requested_provider, &req.model) {
+            return Err(ApiError::invalid_model(format!(
+                "提供商 '{}' 不支持模型 '{}'",
+                requested_provider, req.model
+            )));
         }
     }
     drop(router);
@@ -141,24 +168,19 @@ pub(crate) fn is_valid_model_name(name: &str) -> bool {
 }
 
 /// 校验指定模型是否被任意已注册提供商支持
+///
+/// P1-1：判定范围为静态配置列表 ∪ 动态目录缓存（`is_model_known`），
+/// 与 [switch_model] 的校验口径保持一致。
 pub(crate) fn validate_model_exists(
     router: &cncoder_models::router::ModelRouter,
     model: &str,
 ) -> Result<(), ApiError> {
-    for name in router.list_providers() {
-        if let Some(provider) = router.get_provider(name) {
-            if provider
-                .config()
-                .available_models
-                .iter()
-                .any(|m| m == model)
-            {
-                return Ok(());
-            }
-        }
+    if router.is_model_known(model) {
+        Ok(())
+    } else {
+        Err(ApiError::invalid_model(format!(
+            "模型 '{}' 不在任何已注册提供商的可用模型列表中",
+            model
+        )))
     }
-    Err(ApiError::invalid_model(format!(
-        "模型 '{}' 不在任何已注册提供商的可用模型列表中",
-        model
-    )))
 }
