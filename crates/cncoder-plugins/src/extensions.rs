@@ -39,7 +39,6 @@ pub enum DynamicResourceKind {
     Glob,
 }
 
-
 /// 一条动态上下文资源
 ///
 /// 扩展通过它向主 Agent 的系统提示注入额外上下文（类似 Pi 的
@@ -72,7 +71,10 @@ impl DynamicResource {
 
     /// 把 File/Glob 的相对 source 相对 `base` 绝对化（Text 不变）
     pub fn absolutize(&mut self, base: &Path) {
-        if matches!(self.kind, DynamicResourceKind::File | DynamicResourceKind::Glob) {
+        if matches!(
+            self.kind,
+            DynamicResourceKind::File | DynamicResourceKind::Glob
+        ) {
             let p = Path::new(&self.source);
             if p.is_relative() {
                 self.source = base.join(p).to_string_lossy().into_owned();
@@ -488,7 +490,11 @@ mod tests {
                 { "id": "note", "kind": "file", "source": "note.txt" }
             ]
         });
-        std::fs::write(ext_dir.join("extension.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+        std::fs::write(
+            ext_dir.join("extension.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
         std::fs::write(ext_dir.join("note.txt"), "note-body").unwrap();
 
         let exts = load_extensions_from_dir(root.path());

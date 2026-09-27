@@ -412,11 +412,7 @@ mod tests {
         ];
         for err in &errors {
             let decision = classify_failover_error_message(err);
-            assert_eq!(
-                decision,
-                FailoverDecision::None,
-                "should not switch: {err}"
-            );
+            assert_eq!(decision, FailoverDecision::None, "should not switch: {err}");
             assert!(!decision.should_switch_provider());
         }
     }
@@ -450,8 +446,12 @@ mod tests {
     fn test_error_looks_like_credential_failure() {
         // J5-004: 测试凭据失败检测函数
         assert!(error_looks_like_credential_failure("token refresh failed"));
-        assert!(error_looks_like_credential_failure("refresh_token_invalidated"));
-        assert!(error_looks_like_credential_failure("please re-authenticate"));
+        assert!(error_looks_like_credential_failure(
+            "refresh_token_invalidated"
+        ));
+        assert!(error_looks_like_credential_failure(
+            "please re-authenticate"
+        ));
         assert!(error_looks_like_credential_failure("session has ended"));
         assert!(error_looks_like_credential_failure("authentication_error"));
         assert!(error_looks_like_credential_failure("invalid_grant"));
@@ -462,8 +462,12 @@ mod tests {
         assert!(error_looks_like_credential_failure("401 unauthorized"));
 
         // 非凭据失败
-        assert!(!error_looks_like_credential_failure("connection reset by peer"));
-        assert!(!error_looks_like_credential_failure("context length exceeded"));
+        assert!(!error_looks_like_credential_failure(
+            "connection reset by peer"
+        ));
+        assert!(!error_looks_like_credential_failure(
+            "context length exceeded"
+        ));
         assert!(!error_looks_like_credential_failure("rate limit exceeded"));
         assert!(!error_looks_like_credential_failure("model not found"));
     }
@@ -536,12 +540,8 @@ mod tests {
 
     #[test]
     fn test_provider_failover_prompt_new() {
-        let prompt = ProviderFailoverPrompt::new(
-            "openai",
-            "anthropic",
-            "429 Too Many Requests",
-            3600,
-        );
+        let prompt =
+            ProviderFailoverPrompt::new("openai", "anthropic", "429 Too Many Requests", 3600);
         assert_eq!(prompt.from_provider, "openai");
         assert_eq!(prompt.to_provider, "anthropic");
         assert_eq!(prompt.reason, "429 Too Many Requests");
@@ -552,12 +552,8 @@ mod tests {
 
     #[test]
     fn test_provider_failover_prompt_to_error_message_roundtrip() {
-        let prompt = ProviderFailoverPrompt::new(
-            "openai",
-            "deepseek",
-            "context length exceeded",
-            9000,
-        );
+        let prompt =
+            ProviderFailoverPrompt::new("openai", "deepseek", "context length exceeded", 9000);
         let msg = prompt.to_error_message();
         assert!(msg.starts_with("[provider_failover] {"));
         assert!(msg.contains("\"from_provider\":\"openai\""));
@@ -593,12 +589,8 @@ mod tests {
 
     #[test]
     fn test_provider_failover_prompt_to_user_notice() {
-        let prompt = ProviderFailoverPrompt::new(
-            "openai",
-            "anthropic",
-            "429 Too Many Requests",
-            3600,
-        );
+        let prompt =
+            ProviderFailoverPrompt::new("openai", "anthropic", "429 Too Many Requests", 3600);
         let notice = prompt.to_user_notice();
         assert!(notice.contains("openai"));
         assert!(notice.contains("anthropic"));
@@ -623,7 +615,9 @@ mod tests {
         // 前缀不匹配
         assert!(ProviderFailoverPrompt::parse_error_message("not a failover message").is_none());
         // 前缀匹配但 JSON 无效
-        assert!(ProviderFailoverPrompt::parse_error_message("[provider_failover] not json").is_none());
+        assert!(
+            ProviderFailoverPrompt::parse_error_message("[provider_failover] not json").is_none()
+        );
         // 空字符串
         assert!(ProviderFailoverPrompt::parse_error_message("").is_none());
     }

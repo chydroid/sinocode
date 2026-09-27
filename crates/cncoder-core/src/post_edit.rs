@@ -177,7 +177,15 @@ pub async fn run_lint(working_dir: &Path, _edited_file: &str) -> PostEditResult 
     debug!("运行 lint 检查，项目类型: {:?}", project_type);
 
     let (program, args) = match project_type {
-        ProjectType::Rust => ("cargo", vec!["clippy".to_string(), "--".to_string(), "-D".to_string(), "warnings".to_string()]),
+        ProjectType::Rust => (
+            "cargo",
+            vec![
+                "clippy".to_string(),
+                "--".to_string(),
+                "-D".to_string(),
+                "warnings".to_string(),
+            ],
+        ),
         ProjectType::Python => ("ruff", vec!["check".to_string(), ".".to_string()]),
         ProjectType::JavaScript => ("npx", vec!["eslint".to_string(), ".".to_string()]),
         ProjectType::Go => ("go", vec!["vet".to_string(), "./...".to_string()]),
@@ -274,12 +282,19 @@ pub async fn format_code(working_dir: &Path) -> PostEditResult {
     let (program, args) = match project_type {
         ProjectType::Rust => ("cargo", vec!["fmt".to_string()]),
         ProjectType::Python => ("ruff", vec!["format".to_string(), ".".to_string()]),
-        ProjectType::JavaScript => ("npx", vec!["prettier".to_string(), "--write".to_string(), ".".to_string()]),
+        ProjectType::JavaScript => (
+            "npx",
+            vec![
+                "prettier".to_string(),
+                "--write".to_string(),
+                ".".to_string(),
+            ],
+        ),
         ProjectType::Go => ("gofmt", vec!["-w".to_string(), ".".to_string()]),
         // R2.3c: 未知项目类型应跳过格式化，不应误报为 "lint passed"
-        ProjectType::Unknown => return PostEditResult::lint_skipped(
-            "未知项目类型，跳过格式化".to_string()
-        ),
+        ProjectType::Unknown => {
+            return PostEditResult::lint_skipped("未知项目类型，跳过格式化".to_string())
+        }
     };
 
     match run_command(program, &args, working_dir, Duration::from_secs(30)).await {
@@ -384,20 +399,12 @@ fn count_test_failures(output: &str, project_type: &ProjectType) -> usize {
                 .count()
                 .max(1)
         }
-        ProjectType::JavaScript => {
-            output
-                .lines()
-                .filter(|l| l.contains("failing") || l.contains("FAIL "))
-                .count()
-                .max(1)
-        }
-        ProjectType::Go => {
-            output
-                .lines()
-                .filter(|l| l.contains("FAIL"))
-                .count()
-                .max(1)
-        }
+        ProjectType::JavaScript => output
+            .lines()
+            .filter(|l| l.contains("failing") || l.contains("FAIL "))
+            .count()
+            .max(1),
+        ProjectType::Go => output.lines().filter(|l| l.contains("FAIL")).count().max(1),
         ProjectType::Unknown => 1,
     }
 }
@@ -422,7 +429,11 @@ pub fn format_feedback(results: &[PostEditResult]) -> Option<String> {
         // 全是跳过：中性告知，不写"发现问题/请修复"
         let mut feedback = String::from("ℹ️ 编辑后自动检查未执行（非代码错误，无需修复）：\n\n");
         for result in &skipped {
-            let noun = if result.check_type == "test" { "测试" } else { "检查" };
+            let noun = if result.check_type == "test" {
+                "测试"
+            } else {
+                "检查"
+            };
             feedback.push_str(&format!(
                 "【{}】{}已跳过：{}\n\n",
                 result.check_type,
@@ -441,7 +452,8 @@ pub fn format_feedback(results: &[PostEditResult]) -> Option<String> {
         let output_display = if result.output.len() > 2000 {
             // 使用 char_indices 找到不超过 2000 字节的最大字符边界
             // 避免在多字节 UTF-8 字符（如中文/emoji）中间切片导致 panic
-            let end = result.output
+            let end = result
+                .output
                 .char_indices()
                 .take_while(|(i, _)| *i <= 2000)
                 .last()
@@ -454,15 +466,17 @@ pub fn format_feedback(results: &[PostEditResult]) -> Option<String> {
 
         feedback.push_str(&format!(
             "【{}】{} 个错误\n```\n{}\n```\n\n",
-            result.check_type,
-            result.error_count,
-            output_display
+            result.check_type, result.error_count, output_display
         ));
     }
 
     // 夹杂的跳过项中性附注（不作为必须修复的问题）
     for result in &skipped {
-        let noun = if result.check_type == "test" { "测试" } else { "检查" };
+        let noun = if result.check_type == "test" {
+            "测试"
+        } else {
+            "检查"
+        };
         feedback.push_str(&format!(
             "【{}】{}已跳过（非错误）：{}\n\n",
             result.check_type,
@@ -538,7 +552,10 @@ mod tests {
     fn test_format_feedback_includes_skipped() {
         let results = vec![PostEditResult::test_skipped("pytest 未安装".to_string())];
         let feedback = format_feedback(&results);
-        assert!(feedback.is_some(), "skipped 必须被反馈，不能像 passed 那样被忽略");
+        assert!(
+            feedback.is_some(),
+            "skipped 必须被反馈，不能像 passed 那样被忽略"
+        );
         let msg = feedback.unwrap();
         assert!(msg.contains("跳过"), "反馈应明确标注'跳过'");
         assert!(msg.contains("pytest"));
@@ -560,9 +577,21 @@ mod tests {
             PostEditResult::test_skipped("项目类型暂无内置测试框架".to_string()),
         ];
         let msg = format_feedback(&results).unwrap();
-        assert!(msg.contains("无需修复"), "全 skip 应明确无需修复，实际: {}", msg);
-        assert!(!msg.contains("请修复"), "全 skip 不得要求修复，实际: {}", msg);
-        assert!(!msg.contains("发现问题"), "全 skip 不得称发现问题，实际: {}", msg);
+        assert!(
+            msg.contains("无需修复"),
+            "全 skip 应明确无需修复，实际: {}",
+            msg
+        );
+        assert!(
+            !msg.contains("请修复"),
+            "全 skip 不得要求修复，实际: {}",
+            msg
+        );
+        assert!(
+            !msg.contains("发现问题"),
+            "全 skip 不得称发现问题，实际: {}",
+            msg
+        );
     }
 
     /// v1.0.326：真实失败与跳过混合时仍必须要求修复（不能因去噪放松硬失败）

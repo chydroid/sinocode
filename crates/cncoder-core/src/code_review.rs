@@ -168,10 +168,7 @@ impl ReviewResult {
         output.push_str("═══════════════════════════════════════\n\n");
 
         // 统计摘要
-        output.push_str(&format!(
-            "审查文件: {} 个\n",
-            self.reviewed_files.len()
-        ));
+        output.push_str(&format!("审查文件: {} 个\n", self.reviewed_files.len()));
         output.push_str(&format!(
             "发现问题: {} 个 (🔴P0:{} 🟠P1:{} 🟡P2:{} 🔵P3:{})\n\n",
             self.findings.len(),
@@ -192,7 +189,12 @@ impl ReviewResult {
 
         // 按优先级输出
         for (priority, findings) in self.findings_by_priority() {
-            output.push_str(&format!("{} {} ({} 个)\n", priority.icon(), priority, findings.len()));
+            output.push_str(&format!(
+                "{} {} ({} 个)\n",
+                priority.icon(),
+                priority,
+                findings.len()
+            ));
             output.push_str("───────────────────────────────\n");
             for f in findings {
                 output.push_str(&format!("  📄 {}", f.file));
@@ -318,11 +320,12 @@ fn extract_json_block(text: &str) -> &str {
     if let Some(start) = text.find("```") {
         let after_start = &text[start + 3..];
         // 跳过可能的语言标识
-        let after_start = if after_start.starts_with("json\n") || after_start.starts_with("json\r\n") {
-            &after_start[4..]
-        } else {
-            after_start
-        };
+        let after_start =
+            if after_start.starts_with("json\n") || after_start.starts_with("json\r\n") {
+                &after_start[4..]
+            } else {
+                after_start
+            };
         if let Some(end) = after_start.find("```") {
             return after_start[..end].trim();
         }

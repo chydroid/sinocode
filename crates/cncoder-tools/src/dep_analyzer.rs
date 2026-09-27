@@ -342,7 +342,12 @@ impl DependencyAnalyzer {
 
         // 生成 Markdown 报告（如果配置要求）
         let markdown_report = if self.config.generate_markdown {
-            Some(generate_report(&all_deps, &project_type, &project_path, &summary))
+            Some(generate_report(
+                &all_deps,
+                &project_type,
+                &project_path,
+                &summary,
+            ))
         } else {
             None
         };
@@ -464,7 +469,9 @@ pub fn parse_cargo_toml(content: &str) -> Vec<DependencyInfo> {
         }
 
         // 解析依赖行
-        if let Some((name, version, features, optional)) = parse_cargo_dep_line(trimmed, &current_section) {
+        if let Some((name, version, features, optional)) =
+            parse_cargo_dep_line(trimmed, &current_section)
+        {
             let dep_type = match current_section.as_str() {
                 "dev-dependencies" => DependencyType::Development,
                 "build-dependencies" => DependencyType::Build,
@@ -492,14 +499,9 @@ pub fn parse_cargo_toml(content: &str) -> Vec<DependencyInfo> {
 }
 
 /// 解析 Cargo.toml 中的单个依赖行
-fn parse_cargo_dep_line(
-    line: &str,
-    section: &str,
-) -> Option<(String, String, Vec<String>, bool)> {
+fn parse_cargo_dep_line(line: &str, section: &str) -> Option<(String, String, Vec<String>, bool)> {
     // 只处理 [dependencies], [dev-dependencies], [build-dependencies]
-    if section != "dependencies"
-        && section != "dev-dependencies"
-        && section != "build-dependencies"
+    if section != "dependencies" && section != "dev-dependencies" && section != "build-dependencies"
     {
         return None;
     }
@@ -510,9 +512,8 @@ fn parse_cargo_dep_line(
     }
 
     // git 依赖格式: name = { git = "..." }（必须在通用内联格式前检查）
-    let git_re = regex::Regex::new(
-        r#"^\s*(\w[\w\-]*)\s*=\s*\{[^}]*git\s*=\s*"([^"]*)"[^}]*\}"#
-    ).unwrap();
+    let git_re =
+        regex::Regex::new(r#"^\s*(\w[\w\-]*)\s*=\s*\{[^}]*git\s*=\s*"([^"]*)"[^}]*\}"#).unwrap();
     if let Some(caps) = git_re.captures(line) {
         let name = caps.get(1).unwrap().as_str().to_string();
         let git_url = caps.get(2).unwrap().as_str().to_string();
@@ -524,9 +525,8 @@ fn parse_cargo_dep_line(
     }
 
     // 无版本号格式: name = { path = "..." }（必须在通用内联格式前检查）
-    let path_re = regex::Regex::new(
-        r#"^\s*(\w[\w\-]*)\s*=\s*\{[^}]*path\s*=\s*"([^"]*)"[^}]*\}"#
-    ).unwrap();
+    let path_re =
+        regex::Regex::new(r#"^\s*(\w[\w\-]*)\s*=\s*\{[^}]*path\s*=\s*"([^"]*)"[^}]*\}"#).unwrap();
     if let Some(caps) = path_re.captures(line) {
         let name = caps.get(1).unwrap().as_str().to_string();
         let path_val = caps.get(2).unwrap().as_str().to_string();
@@ -534,9 +534,7 @@ fn parse_cargo_dep_line(
     }
 
     // 内联表格格式: name = { version = "1.0", features = [...], optional = true }
-    let inline_re = regex::Regex::new(
-        r#"^\s*(\w[\w\-]*)\s*=\s*\{([^}]*)\}"#
-    ).unwrap();
+    let inline_re = regex::Regex::new(r#"^\s*(\w[\w\-]*)\s*=\s*\{([^}]*)\}"#).unwrap();
     if let Some(caps) = inline_re.captures(line) {
         let name = caps.get(1).unwrap().as_str().to_string();
         let body = caps.get(2).unwrap().as_str();
@@ -551,9 +549,7 @@ fn parse_cargo_dep_line(
     }
 
     // 简单格式: name = "version"
-    let simple_re = regex::Regex::new(
-        r#"^\s*(\w[\w\-]*)\s*=\s*"([^"]*)""#
-    ).unwrap();
+    let simple_re = regex::Regex::new(r#"^\s*(\w[\w\-]*)\s*=\s*"([^"]*)""#).unwrap();
     if let Some(caps) = simple_re.captures(line) {
         let name = caps.get(1).unwrap().as_str().to_string();
         let version = caps.get(2).unwrap().as_str().to_string();
@@ -694,7 +690,8 @@ fn parse_requirements_line(line: &str) -> Option<(String, String)> {
     let (line_no_env, _) = line.split_once(';').unwrap_or((line, ""));
 
     // 处理 == 格式
-    let eq_re = regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*==\s*([a-zA-Z0-9._\-*]+)").unwrap();
+    let eq_re =
+        regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*==\s*([a-zA-Z0-9._\-*]+)").unwrap();
     if let Some(caps) = eq_re.captures(line_no_env) {
         let name = caps.get(1).unwrap().as_str().to_string();
         let version = caps.get(2).unwrap().as_str().to_string();
@@ -702,7 +699,8 @@ fn parse_requirements_line(line: &str) -> Option<(String, String)> {
     }
 
     // 处理 >= 格式
-    let ge_re = regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*>=\s*([a-zA-Z0-9._\-*]+)").unwrap();
+    let ge_re =
+        regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*>=\s*([a-zA-Z0-9._\-*]+)").unwrap();
     if let Some(caps) = ge_re.captures(line_no_env) {
         let name = caps.get(1).unwrap().as_str().to_string();
         let version = caps.get(2).unwrap().as_str().to_string();
@@ -710,7 +708,8 @@ fn parse_requirements_line(line: &str) -> Option<(String, String)> {
     }
 
     // 处理 ~= 格式
-    let compat_re = regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*~=\s*([a-zA-Z0-9._\-*]+)").unwrap();
+    let compat_re =
+        regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*~=\s*([a-zA-Z0-9._\-*]+)").unwrap();
     if let Some(caps) = compat_re.captures(line_no_env) {
         let name = caps.get(1).unwrap().as_str().to_string();
         let version = caps.get(2).unwrap().as_str().to_string();
@@ -718,7 +717,8 @@ fn parse_requirements_line(line: &str) -> Option<(String, String)> {
     }
 
     // 处理 != 格式
-    let ne_re = regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*!=\s*([a-zA-Z0-9._\-*]+)").unwrap();
+    let ne_re =
+        regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*!=\s*([a-zA-Z0-9._\-*]+)").unwrap();
     if let Some(caps) = ne_re.captures(line_no_env) {
         let name = caps.get(1).unwrap().as_str().to_string();
         let version = caps.get(2).unwrap().as_str().to_string();
@@ -726,7 +726,8 @@ fn parse_requirements_line(line: &str) -> Option<(String, String)> {
     }
 
     // 处理 > 格式（非 >=）
-    let gt_re = regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*>\s*([a-zA-Z0-9._\-*]+)").unwrap();
+    let gt_re =
+        regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*>\s*([a-zA-Z0-9._\-*]+)").unwrap();
     if let Some(caps) = gt_re.captures(line_no_env) {
         let name = caps.get(1).unwrap().as_str().to_string();
         let version = caps.get(2).unwrap().as_str().to_string();
@@ -734,7 +735,8 @@ fn parse_requirements_line(line: &str) -> Option<(String, String)> {
     }
 
     // 处理 <= 格式
-    let le_re = regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*<=\s*([a-zA-Z0-9._\-*]+)").unwrap();
+    let le_re =
+        regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*<=\s*([a-zA-Z0-9._\-*]+)").unwrap();
     if let Some(caps) = le_re.captures(line_no_env) {
         let name = caps.get(1).unwrap().as_str().to_string();
         let version = caps.get(2).unwrap().as_str().to_string();
@@ -742,7 +744,8 @@ fn parse_requirements_line(line: &str) -> Option<(String, String)> {
     }
 
     // 处理 < 格式
-    let lt_re = regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*<\s*([a-zA-Z0-9._\-*]+)").unwrap();
+    let lt_re =
+        regex::Regex::new(r"^([a-zA-Z0-9][a-zA-Z0-9._\-]*)\s*<\s*([a-zA-Z0-9._\-*]+)").unwrap();
     if let Some(caps) = lt_re.captures(line_no_env) {
         let name = caps.get(1).unwrap().as_str().to_string();
         let version = caps.get(2).unwrap().as_str().to_string();
@@ -971,7 +974,10 @@ pub fn generate_report(
             let desc = dep.security_description.as_deref().unwrap_or("-");
             output.push_str(&format!(
                 "| `{}` | `{}` | {} | {} |\n",
-                dep.name, dep.current_version, dep.security_risk.as_str(), desc
+                dep.name,
+                dep.current_version,
+                dep.security_risk.as_str(),
+                desc
             ));
         }
         output.push('\n');
@@ -1027,10 +1033,7 @@ fn build_summary(
 ) -> String {
     let mut summary = String::new();
 
-    summary.push_str(&format!(
-        "- 项目类型: {}\n",
-        project_type.as_str()
-    ));
+    summary.push_str(&format!("- 项目类型: {}\n", project_type.as_str()));
     summary.push_str(&format!("- 依赖总数: {}\n", total));
     summary.push_str(&format!("  - 生产依赖: {}\n", prod));
     summary.push_str(&format!("  - 开发依赖: {}\n", dev));
@@ -1065,7 +1068,11 @@ mod tests {
     fn test_detect_project_type_rust() {
         use tempfile::TempDir;
         let dir = TempDir::new().unwrap();
-        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"test\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"test\"\n",
+        )
+        .unwrap();
         assert_eq!(detect_project_type(dir.path()), ProjectType::Rust);
     }
 
@@ -1301,9 +1308,18 @@ serde = "1.0"
 }"#;
         let deps = parse_package_json(content);
         assert_eq!(deps.len(), 3);
-        let prod: Vec<_> = deps.iter().filter(|d| d.dep_type == DependencyType::Production).collect();
-        let dev: Vec<_> = deps.iter().filter(|d| d.dep_type == DependencyType::Development).collect();
-        let peer: Vec<_> = deps.iter().filter(|d| d.dep_type == DependencyType::Peer).collect();
+        let prod: Vec<_> = deps
+            .iter()
+            .filter(|d| d.dep_type == DependencyType::Production)
+            .collect();
+        let dev: Vec<_> = deps
+            .iter()
+            .filter(|d| d.dep_type == DependencyType::Development)
+            .collect();
+        let peer: Vec<_> = deps
+            .iter()
+            .filter(|d| d.dep_type == DependencyType::Peer)
+            .collect();
         assert_eq!(prod.len(), 1);
         assert_eq!(dev.len(), 1);
         assert_eq!(peer.len(), 1);
@@ -1461,22 +1477,20 @@ require (
 
     #[test]
     fn test_generate_report_basic() {
-        let deps = vec![
-            DependencyInfo {
-                name: "serde".to_string(),
-                current_version: "1.0".to_string(),
-                latest_version: Some("1.5".to_string()),
-                dep_type: DependencyType::Production,
-                is_outdated: true,
-                has_security_risk: false,
-                security_risk: SecurityRisk::None,
-                security_description: None,
-                is_optional: false,
-                features: Vec::new(),
-                version_constraint: "1.0".to_string(),
-                source_file: Some("Cargo.toml".to_string()),
-            },
-        ];
+        let deps = vec![DependencyInfo {
+            name: "serde".to_string(),
+            current_version: "1.0".to_string(),
+            latest_version: Some("1.5".to_string()),
+            dep_type: DependencyType::Production,
+            is_outdated: true,
+            has_security_risk: false,
+            security_risk: SecurityRisk::None,
+            security_description: None,
+            is_optional: false,
+            features: Vec::new(),
+            version_constraint: "1.0".to_string(),
+            source_file: Some("Cargo.toml".to_string()),
+        }];
         let report = generate_report(&deps, &ProjectType::Rust, "/test", "summary");
         assert!(report.contains("# 项目依赖分析报告"));
         assert!(report.contains("serde"));
@@ -1486,22 +1500,20 @@ require (
 
     #[test]
     fn test_generate_report_with_security_risk() {
-        let deps = vec![
-            DependencyInfo {
-                name: "old-lib".to_string(),
-                current_version: "0.1.0".to_string(),
-                latest_version: None,
-                dep_type: DependencyType::Production,
-                is_outdated: false,
-                has_security_risk: true,
-                security_risk: SecurityRisk::High,
-                security_description: Some("CVE-2024-1234: RCE vulnerability".to_string()),
-                is_optional: false,
-                features: Vec::new(),
-                version_constraint: "0.1.0".to_string(),
-                source_file: Some("Cargo.toml".to_string()),
-            },
-        ];
+        let deps = vec![DependencyInfo {
+            name: "old-lib".to_string(),
+            current_version: "0.1.0".to_string(),
+            latest_version: None,
+            dep_type: DependencyType::Production,
+            is_outdated: false,
+            has_security_risk: true,
+            security_risk: SecurityRisk::High,
+            security_description: Some("CVE-2024-1234: RCE vulnerability".to_string()),
+            is_optional: false,
+            features: Vec::new(),
+            version_constraint: "0.1.0".to_string(),
+            source_file: Some("Cargo.toml".to_string()),
+        }];
         let report = generate_report(&deps, &ProjectType::Rust, "/test", "summary");
         assert!(report.contains("安全风险"));
         assert!(report.contains("high"));
@@ -1641,7 +1653,10 @@ criterion = "0.5"
         )
         .unwrap();
 
-        let config = DepAnalyzerConfig { ignore_dev_deps: true, ..Default::default() };
+        let config = DepAnalyzerConfig {
+            ignore_dev_deps: true,
+            ..Default::default()
+        };
         let analyzer = DependencyAnalyzer::new(config);
         let result = analyzer.analyze_project(dir.path()).unwrap();
 
@@ -1670,7 +1685,10 @@ criterion = "0.5"
         )
         .unwrap();
 
-        let config = DepAnalyzerConfig { generate_markdown: false, ..Default::default() };
+        let config = DepAnalyzerConfig {
+            generate_markdown: false,
+            ..Default::default()
+        };
         let analyzer = DependencyAnalyzer::new(config);
         let result = analyzer.analyze_project(dir.path()).unwrap();
 

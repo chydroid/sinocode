@@ -186,9 +186,8 @@ pub fn start(reason: impl Into<String>) -> bool {
         InhibitPlatform::WindowsExecutionState => {
             #[cfg(target_os = "windows")]
             {
-                let flags = win32::ES_SYSTEM_REQUIRED
-                    | win32::ES_DISPLAY_REQUIRED
-                    | win32::ES_CONTINUOUS;
+                let flags =
+                    win32::ES_SYSTEM_REQUIRED | win32::ES_DISPLAY_REQUIRED | win32::ES_CONTINUOUS;
                 if !set_execution_state(flags) {
                     return false;
                 }

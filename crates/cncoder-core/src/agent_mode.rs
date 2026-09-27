@@ -327,7 +327,11 @@ impl ModeStateMachine {
             return Ok(());
         }
         let transition = ModeTransition::new(self.current, target);
-        info!("模式切换：{} → {}", self.current.display_name(), target.display_name());
+        info!(
+            "模式切换：{} → {}",
+            self.current.display_name(),
+            target.display_name()
+        );
         self.history.push(transition);
         self.current = target;
         Ok(())
@@ -353,7 +357,11 @@ impl ModeStateMachine {
             return Ok(());
         }
         let transition = ModeTransition::new(self.current, target).with_reason(reason);
-        info!("模式切换：{} → {}", self.current.display_name(), target.display_name());
+        info!(
+            "模式切换：{} → {}",
+            self.current.display_name(),
+            target.display_name()
+        );
         self.history.push(transition);
         self.current = target;
         Ok(())
@@ -390,7 +398,14 @@ impl ModeStateMachine {
     pub fn mode_visit_counts(&self) -> std::collections::HashMap<AgentMode, usize> {
         let mut counts = std::collections::HashMap::new();
         // 初始模式也算一次
-        *counts.entry(self.history.first().map(|t| t.from).unwrap_or(AgentMode::Build)).or_insert(0) += 1;
+        *counts
+            .entry(
+                self.history
+                    .first()
+                    .map(|t| t.from)
+                    .unwrap_or(AgentMode::Build),
+            )
+            .or_insert(0) += 1;
         for t in &self.history {
             *counts.entry(t.to).or_insert(0) += 1;
         }
@@ -569,7 +584,11 @@ mod tests {
     fn test_system_prompt_contains_mode_name() {
         for mode in AgentMode::all() {
             let prompt = mode.system_prompt_segment();
-            assert!(prompt.contains("模式"), "提示词应包含'模式'，实际: {}", prompt);
+            assert!(
+                prompt.contains("模式"),
+                "提示词应包含'模式'，实际: {}",
+                prompt
+            );
         }
     }
 
@@ -685,8 +704,7 @@ mod tests {
 
     #[test]
     fn test_mode_transition_with_reason() {
-        let t = ModeTransition::new(AgentMode::Build, AgentMode::Plan)
-            .with_reason("开始规划");
+        let t = ModeTransition::new(AgentMode::Build, AgentMode::Plan).with_reason("开始规划");
         assert_eq!(t.reason.as_deref(), Some("开始规划"));
     }
 

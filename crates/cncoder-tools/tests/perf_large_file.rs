@@ -35,10 +35,7 @@ async fn perf_read_file_10k_lines() {
 
     let start = Instant::now();
     let result = executor
-        .execute(
-            "read_file",
-            &serde_json::json!({"file_path": "large.txt"}),
-        )
+        .execute("read_file", &serde_json::json!({"file_path": "large.txt"}))
         .await
         .unwrap();
     let elapsed = start.elapsed();
@@ -91,7 +88,10 @@ fn perf_html_to_markdown_large() {
     // 模拟大文档：100 个段落 + 50 个链接 + 20 个表格行
     let mut html = String::with_capacity(50_000);
     for i in 0..100 {
-        html.push_str(&format!("<p>Paragraph {} with <a href=\"#{}\">link</a></p>", i, i));
+        html.push_str(&format!(
+            "<p>Paragraph {} with <a href=\"#{}\">link</a></p>",
+            i, i
+        ));
     }
     html.push_str("<table>");
     for i in 0..20 {

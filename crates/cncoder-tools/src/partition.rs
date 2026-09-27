@@ -36,10 +36,7 @@ pub struct ToolPartition {
 ///
 /// # 返回
 /// 分区结果，包含并发组和串行组
-pub fn partition_tool_names(
-    tool_names: &[&str],
-    registry: &ToolRegistry,
-) -> ToolPartition {
+pub fn partition_tool_names(tool_names: &[&str], registry: &ToolRegistry) -> ToolPartition {
     let mut concurrent = Vec::new();
     let mut serial = Vec::new();
 
@@ -62,9 +59,7 @@ pub fn partition_tool_names(
 /// 3. 同一目标的写操作按顺序执行
 ///
 /// 返回分层结果，每层内的工具可并发执行，层间需顺序执行。
-pub fn infer_dependencies(
-    tool_calls: &[(String, serde_json::Value)],
-) -> Vec<Vec<usize>> {
+pub fn infer_dependencies(tool_calls: &[(String, serde_json::Value)]) -> Vec<Vec<usize>> {
     let n = tool_calls.len();
     let mut layers: Vec<Vec<usize>> = Vec::new();
     let mut executed: Vec<bool> = vec![false; n];
@@ -129,20 +124,22 @@ pub fn infer_dependencies(
 /// 从工具参数中提取操作目标（文件路径或命令）
 fn get_tool_target(name: &str, args: &serde_json::Value) -> Option<String> {
     match name {
-        "read_file" | "write_file" | "edit_file" | "delete_file" | "file_index" => {
-            args.get("file_path").or_else(|| args.get("path"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        }
+        "read_file" | "write_file" | "edit_file" | "delete_file" | "file_index" => args
+            .get("file_path")
+            .or_else(|| args.get("path"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
         "run_command" => {
             // 命令中引用的文件路径（简化处理）
-            args.get("command").and_then(|v| v.as_str()).map(|s| s.to_string())
-        }
-        "search_files" => {
-            args.get("directory").or_else(|| args.get("path"))
+            args.get("command")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         }
+        "search_files" => args
+            .get("directory")
+            .or_else(|| args.get("path"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
         _ => None,
     }
 }
@@ -151,9 +148,17 @@ fn get_tool_target(name: &str, args: &serde_json::Value) -> Option<String> {
 fn is_write_tool(name: &str) -> bool {
     matches!(
         name,
-        "write_file" | "edit_file" | "delete_file" | "create_directory" | "move_file"
-            | "multi_edit" | "multi_file_edit" | "syntax_aware_edit" | "hash_edit"
-            | "insert_at_line" | "replace_lines"
+        "write_file"
+            | "edit_file"
+            | "delete_file"
+            | "create_directory"
+            | "move_file"
+            | "multi_edit"
+            | "multi_file_edit"
+            | "syntax_aware_edit"
+            | "hash_edit"
+            | "insert_at_line"
+            | "replace_lines"
     )
 }
 
@@ -169,23 +174,42 @@ mod tests {
     #[test]
     fn test_partition_concurrent_and_serial() {
         let registry = ToolRegistry::new();
-        registry.register(
-            Tool::new("read_file", "读取文件", ToolCategory::FileSystem, RiskLevel::Low)
+        registry
+            .register(
+                Tool::new(
+                    "read_file",
+                    "读取文件",
+                    ToolCategory::FileSystem,
+                    RiskLevel::Low,
+                )
                 .with_parallelizable(true),
-        ).unwrap();
-        registry.register(
-            Tool::new("write_file", "写入文件", ToolCategory::FileSystem, RiskLevel::Medium)
+            )
+            .unwrap();
+        registry
+            .register(
+                Tool::new(
+                    "write_file",
+                    "写入文件",
+                    ToolCategory::FileSystem,
+                    RiskLevel::Medium,
+                )
                 .with_parallelizable(false),
-        ).unwrap();
-        registry.register(
-            Tool::new("search_files", "搜索文件", ToolCategory::FileSystem, RiskLevel::Low)
+            )
+            .unwrap();
+        registry
+            .register(
+                Tool::new(
+                    "search_files",
+                    "搜索文件",
+                    ToolCategory::FileSystem,
+                    RiskLevel::Low,
+                )
                 .with_parallelizable(true),
-        ).unwrap();
+            )
+            .unwrap();
 
-        let partition = partition_tool_names(
-            &["read_file", "write_file", "search_files"],
-            &registry,
-        );
+        let partition =
+            partition_tool_names(&["read_file", "write_file", "search_files"], &registry);
 
         assert_eq!(partition.concurrent, vec!["read_file", "search_files"]);
         assert_eq!(partition.serial, vec!["write_file"]);
@@ -194,10 +218,17 @@ mod tests {
     #[test]
     fn test_partition_all_concurrent() {
         let registry = ToolRegistry::new();
-        registry.register(
-            Tool::new("read_file", "读取文件", ToolCategory::FileSystem, RiskLevel::Low)
+        registry
+            .register(
+                Tool::new(
+                    "read_file",
+                    "读取文件",
+                    ToolCategory::FileSystem,
+                    RiskLevel::Low,
+                )
                 .with_parallelizable(true),
-        ).unwrap();
+            )
+            .unwrap();
 
         let partition = partition_tool_names(&["read_file"], &registry);
         assert_eq!(partition.concurrent, vec!["read_file"]);
@@ -207,10 +238,17 @@ mod tests {
     #[test]
     fn test_partition_all_serial() {
         let registry = ToolRegistry::new();
-        registry.register(
-            Tool::new("write_file", "写入文件", ToolCategory::FileSystem, RiskLevel::Medium)
+        registry
+            .register(
+                Tool::new(
+                    "write_file",
+                    "写入文件",
+                    ToolCategory::FileSystem,
+                    RiskLevel::Medium,
+                )
                 .with_parallelizable(false),
-        ).unwrap();
+            )
+            .unwrap();
 
         let partition = partition_tool_names(&["write_file"], &registry);
         assert!(partition.concurrent.is_empty());
@@ -240,8 +278,14 @@ mod tests {
     #[test]
     fn test_infer_dependencies_write_after_read() {
         let tool_calls = vec![
-            ("read_file".to_string(), serde_json::json!({"file_path": "test.txt"})),
-            ("edit_file".to_string(), serde_json::json!({"file_path": "test.txt", "old_str": "a", "new_str": "b"})),
+            (
+                "read_file".to_string(),
+                serde_json::json!({"file_path": "test.txt"}),
+            ),
+            (
+                "edit_file".to_string(),
+                serde_json::json!({"file_path": "test.txt", "old_str": "a", "new_str": "b"}),
+            ),
         ];
         let layers = infer_dependencies(&tool_calls);
         assert_eq!(layers.len(), 2); // 分两层
@@ -252,8 +296,14 @@ mod tests {
     #[test]
     fn test_infer_dependencies_independent_files() {
         let tool_calls = vec![
-            ("read_file".to_string(), serde_json::json!({"file_path": "a.txt"})),
-            ("read_file".to_string(), serde_json::json!({"file_path": "b.txt"})),
+            (
+                "read_file".to_string(),
+                serde_json::json!({"file_path": "a.txt"}),
+            ),
+            (
+                "read_file".to_string(),
+                serde_json::json!({"file_path": "b.txt"}),
+            ),
         ];
         let layers = infer_dependencies(&tool_calls);
         assert_eq!(layers.len(), 1); // 同一层

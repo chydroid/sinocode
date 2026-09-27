@@ -151,9 +151,8 @@ impl TemplateVars {
         // 检查 Windows 保留名
         let upper = name.to_uppercase();
         const RESERVED: &[&str] = &[
-            "CON", "PRN", "AUX", "NUL",
-            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
         ];
         if RESERVED.contains(&upper.as_str()) {
             return Err(CoreError::Internal(format!(
@@ -732,27 +731,15 @@ pub fn get_template_files(template: &TemplateType) -> Vec<TemplateFile> {
 /// 获取模板的后续建议命令
 pub fn get_post_commands(template: &TemplateType) -> Vec<String> {
     match template {
-        TemplateType::RustCli => vec![
-            "cargo build".to_string(),
-            "cargo test".to_string(),
-        ],
-        TemplateType::RustLib => vec![
-            "cargo build".to_string(),
-            "cargo test".to_string(),
-        ],
-        TemplateType::PythonPackage => vec![
-            "pip install -e .".to_string(),
-            "pytest".to_string(),
-        ],
+        TemplateType::RustCli => vec!["cargo build".to_string(), "cargo test".to_string()],
+        TemplateType::RustLib => vec!["cargo build".to_string(), "cargo test".to_string()],
+        TemplateType::PythonPackage => vec!["pip install -e .".to_string(), "pytest".to_string()],
         TemplateType::NodeApp => vec![
             "npm install".to_string(),
             "npm run build".to_string(),
             "npm test".to_string(),
         ],
-        TemplateType::GoProject => vec![
-            "go build".to_string(),
-            "go test ./...".to_string(),
-        ],
+        TemplateType::GoProject => vec!["go build".to_string(), "go test ./...".to_string()],
         TemplateType::Generic => vec![],
     }
 }
@@ -795,9 +782,8 @@ pub async fn create_scaffold(
     }
 
     // 创建项目根目录
-    std::fs::create_dir_all(&project_dir).map_err(|e| {
-        CoreError::Internal(format!("创建项目目录失败: {}", e))
-    })?;
+    std::fs::create_dir_all(&project_dir)
+        .map_err(|e| CoreError::Internal(format!("创建项目目录失败: {}", e)))?;
 
     let files = get_template_files(template);
     let mut created_files = Vec::with_capacity(files.len());
@@ -853,7 +839,10 @@ pub fn list_templates() -> Vec<(TemplateType, &'static str)> {
     vec![
         (TemplateType::RustCli, "Rust CLI 应用（含 clap 命令行解析）"),
         (TemplateType::RustLib, "Rust 库（含单元测试）"),
-        (TemplateType::PythonPackage, "Python 包（pyproject.toml + src 布局）"),
+        (
+            TemplateType::PythonPackage,
+            "Python 包（pyproject.toml + src 布局）",
+        ),
         (TemplateType::NodeApp, "Node.js / TypeScript 应用"),
         (TemplateType::GoProject, "Go 项目"),
         (TemplateType::Generic, "通用项目（仅 README + .gitignore）"),
@@ -871,7 +860,10 @@ mod tests {
     fn test_template_type_parse() {
         assert_eq!(TemplateType::parse("rust-cli"), Some(TemplateType::RustCli));
         assert_eq!(TemplateType::parse("rustcli"), Some(TemplateType::RustCli));
-        assert_eq!(TemplateType::parse("python"), Some(TemplateType::PythonPackage));
+        assert_eq!(
+            TemplateType::parse("python"),
+            Some(TemplateType::PythonPackage)
+        );
         assert_eq!(TemplateType::parse("py"), Some(TemplateType::PythonPackage));
         assert_eq!(TemplateType::parse("node"), Some(TemplateType::NodeApp));
         assert_eq!(TemplateType::parse("ts"), Some(TemplateType::NodeApp));
@@ -893,7 +885,8 @@ mod tests {
             .with_description("测试项目")
             .with_author("张三");
 
-        let rendered = vars.render("项目: {{project_name}}, 描述: {{description}}, 作者: {{author}}");
+        let rendered =
+            vars.render("项目: {{project_name}}, 描述: {{description}}, 作者: {{author}}");
         assert_eq!(rendered, "项目: my-project, 描述: 测试项目, 作者: 张三");
     }
 
@@ -991,7 +984,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_scaffold_generic() {
-        let temp_dir = std::env::temp_dir().join(format!("cncoder_test_scaffold_{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("cncoder_test_scaffold_{}", uuid::Uuid::new_v4()));
         let vars = TemplateVars::new("test-project");
 
         let result = create_scaffold(&TemplateType::Generic, &vars, &temp_dir)
@@ -1011,7 +1005,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_scaffold_rust_cli() {
-        let temp_dir = std::env::temp_dir().join(format!("cncoder_test_rust_{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("cncoder_test_rust_{}", uuid::Uuid::new_v4()));
         let vars = TemplateVars::new("my-cli").with_description("测试 CLI");
 
         let result = create_scaffold(&TemplateType::RustCli, &vars, &temp_dir)
@@ -1031,7 +1026,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_scaffold_python() {
-        let temp_dir = std::env::temp_dir().join(format!("cncoder_test_py_{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("cncoder_test_py_{}", uuid::Uuid::new_v4()));
         let vars = TemplateVars::new("my-python-pkg");
 
         let result = create_scaffold(&TemplateType::PythonPackage, &vars, &temp_dir)
@@ -1039,9 +1035,18 @@ mod tests {
             .expect("脚手架创建失败");
 
         // Python 包使用 snake_case 目录名
-        assert!(result.project_dir.join("src/my_python_pkg/__init__.py").exists());
-        assert!(result.project_dir.join("src/my_python_pkg/__main__.py").exists());
-        assert!(result.project_dir.join("tests/test_my_python_pkg.py").exists());
+        assert!(result
+            .project_dir
+            .join("src/my_python_pkg/__init__.py")
+            .exists());
+        assert!(result
+            .project_dir
+            .join("src/my_python_pkg/__main__.py")
+            .exists());
+        assert!(result
+            .project_dir
+            .join("tests/test_my_python_pkg.py")
+            .exists());
 
         // 清理
         let _ = std::fs::remove_dir_all(&result.project_dir);
@@ -1050,7 +1055,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_scaffold_dir_exists() {
-        let temp_dir = std::env::temp_dir().join(format!("cncoder_test_exists_{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("cncoder_test_exists_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(temp_dir.join("existing-project")).unwrap();
 
         let vars = TemplateVars::new("existing-project");
@@ -1064,7 +1070,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_scaffold_go() {
-        let temp_dir = std::env::temp_dir().join(format!("cncoder_test_go_{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("cncoder_test_go_{}", uuid::Uuid::new_v4()));
         let vars = TemplateVars::new("my-go-app");
 
         let result = create_scaffold(&TemplateType::GoProject, &vars, &temp_dir)

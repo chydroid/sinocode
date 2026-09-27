@@ -205,9 +205,9 @@ impl FileLock {
             .open(&lock_path)
         {
             Ok(mut file) => {
-                if let Err(e) = file.write_all(
-                    format!("{}:{}", std::process::id(), now_unix_ms()).as_bytes(),
-                ) {
+                if let Err(e) =
+                    file.write_all(format!("{}:{}", std::process::id(), now_unix_ms()).as_bytes())
+                {
                     warn!("UsageAccounting 写入锁文件 PID 失败（不影响锁持有）: {}", e);
                 }
                 Some(FileLock {
@@ -302,14 +302,7 @@ pub fn record_usage(
     cost_usd: f64,
 ) -> Option<AppendReceipt> {
     let rec = DailyUsageRecord::new(
-        source,
-        model,
-        provider,
-        prompt,
-        completion,
-        cache_hit,
-        cache_miss,
-        cost_usd,
+        source, model, provider, prompt, completion, cache_hit, cache_miss, cost_usd,
     );
     append_record(&rec)
 }
@@ -420,7 +413,11 @@ fn open_catalog() -> Option<Connection> {
     let path = projection_path();
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
-            warn!("UsageAccounting 创建投影目录失败 {}: {}", parent.display(), e);
+            warn!(
+                "UsageAccounting 创建投影目录失败 {}: {}",
+                parent.display(),
+                e
+            );
             return None;
         }
     }
@@ -641,8 +638,7 @@ pub fn totals() -> Totals {
         // FIX: provider prompt_tokens already includes cache_hit, no double-count
         // FIX: 真实输入=max(prompt, cache_hit+cache_miss)，兼容不同 provider 定义
         let true_input = r.prompt.max(r.cache_hit.saturating_add(r.cache_miss));
-        let (input, output, cost) =
-            (true_input, r.completion, r.cost_usd);
+        let (input, output, cost) = (true_input, r.completion, r.cost_usd);
         if r.day == today {
             out.today_input += input;
             out.today_output += output;
@@ -814,7 +810,16 @@ mod tests {
     #[test]
     fn test_totals_accumulates() {
         let _lock = setup_isolated_home().0;
-        record_usage("src", "deepseek-chat", "deepseek", 1000, 2000, 500, 500, 0.01);
+        record_usage(
+            "src",
+            "deepseek-chat",
+            "deepseek",
+            1000,
+            2000,
+            500,
+            500,
+            0.01,
+        );
         let t = totals();
         // FIX: 真实输入=max(prompt=1000, cache_hit+cache_miss=1000)=1000
         // 旧值 1500 是 prompt + cache_hit 的重复计算（prompt 已包含 cache）

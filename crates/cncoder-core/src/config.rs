@@ -460,15 +460,24 @@ impl CnCoderConfig {
             // R10-DEEP-006: 字段级修复，仅重置非法字段，保留合法字段
             let defaults = crate::agent::AgentLoopConfig::default();
             if config.agent.max_iterations == 0 {
-                warn!("max_iterations=0 非法，重置为默认值 {}", defaults.max_iterations);
+                warn!(
+                    "max_iterations=0 非法，重置为默认值 {}",
+                    defaults.max_iterations
+                );
                 config.agent.max_iterations = defaults.max_iterations;
             }
             if config.agent.inference_timeout_secs == 0 {
-                warn!("inference_timeout_secs=0 非法，重置为默认值 {}", defaults.inference_timeout_secs);
+                warn!(
+                    "inference_timeout_secs=0 非法，重置为默认值 {}",
+                    defaults.inference_timeout_secs
+                );
                 config.agent.inference_timeout_secs = defaults.inference_timeout_secs;
             }
             if config.agent.agent_timeout_secs == 0 {
-                warn!("agent_timeout_secs=0 非法，重置为默认值 {}", defaults.agent_timeout_secs);
+                warn!(
+                    "agent_timeout_secs=0 非法，重置为默认值 {}",
+                    defaults.agent_timeout_secs
+                );
                 config.agent.agent_timeout_secs = defaults.agent_timeout_secs;
             }
             // 重新验证，如果仍失败则整体回退
@@ -499,11 +508,11 @@ impl CnCoderConfig {
         // 检查配置文件权限（仅 Unix，保护 API Key 等敏感信息）
         check_config_permissions(path);
 
-        let content = fs::read_to_string(path)
-            .map_err(|e| ConfigError::IoError(e.to_string()))?;
+        let content = fs::read_to_string(path).map_err(|e| ConfigError::IoError(e.to_string()))?;
         let config: CnCoderConfig = toml::from_str(&content).map_err(|e| {
             // R9-F14: 配置解析失败时备份损坏文件，便于用户恢复
-            let backup = path.with_extension(format!("toml.corrupt-{}", chrono::Utc::now().timestamp()));
+            let backup =
+                path.with_extension(format!("toml.corrupt-{}", chrono::Utc::now().timestamp()));
             if let Err(backup_err) = fs::write(&backup, &content) {
                 warn!("备份损坏的配置文件失败: {}", backup_err);
             } else {
@@ -525,17 +534,15 @@ impl CnCoderConfig {
 
     /// 保存配置到用户级目录
     pub fn save_to_user_dir(&self) -> Result<(), ConfigError> {
-        let path = user_config_path().ok_or_else(|| {
-            ConfigError::IoError("无法确定用户主目录".to_string())
-        })?;
+        let path = user_config_path()
+            .ok_or_else(|| ConfigError::IoError("无法确定用户主目录".to_string()))?;
         self.save_to_file(&path)
     }
 
     /// 保存配置到项目级目录
     pub fn save_to_project_dir(&self) -> Result<(), ConfigError> {
-        let path = project_config_path().ok_or_else(|| {
-            ConfigError::IoError("无法确定当前工作目录".to_string())
-        })?;
+        let path = project_config_path()
+            .ok_or_else(|| ConfigError::IoError("无法确定当前工作目录".to_string()))?;
         self.save_to_file(&path)
     }
 
@@ -552,8 +559,8 @@ impl CnCoderConfig {
                 .map_err(|e| ConfigError::IoError(format!("创建配置目录失败: {}", e)))?;
         }
 
-        let content = toml::to_string_pretty(self)
-            .map_err(|e| ConfigError::SerializeError(e.to_string()))?;
+        let content =
+            toml::to_string_pretty(self).map_err(|e| ConfigError::SerializeError(e.to_string()))?;
 
         // 原子写入：先写入临时文件，再重命名，避免写入过程中崩溃导致配置损坏
         let temp_path = path.with_extension("toml.tmp");
@@ -573,12 +580,11 @@ impl CnCoderConfig {
         // std::fs::rename 在 Unix 上是原子操作且覆盖目标；
         // 在 Windows 上使用 MoveFileExW + MOVEFILE_REPLACE_EXISTING，也会覆盖目标。
         // 如果 rename 失败，保留临时文件以便恢复，不要删除原文件。
-        fs::rename(&temp_path, path)
-            .map_err(|e| {
-                // rename 失败时清理临时文件，但不影响原文件
-                let _ = fs::remove_file(&temp_path);
-                ConfigError::IoError(format!("重命名配置文件失败: {}", e))
-            })?;
+        fs::rename(&temp_path, path).map_err(|e| {
+            // rename 失败时清理临时文件，但不影响原文件
+            let _ = fs::remove_file(&temp_path);
+            ConfigError::IoError(format!("重命名配置文件失败: {}", e))
+        })?;
 
         info!("配置已保存到: {:?}", path);
 
@@ -778,7 +784,12 @@ impl CnCoderConfig {
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(&provider_lower))
         {
-            if let Some(env_name) = entry.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(env_name) = entry
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 // v1.0.325：env_var_current 含注册表兜底，刚配置的变量无需重启即可读到
                 if let Some(key) = Self::env_var_current(env_name) {
                     debug!("从配置的环境变量 {} 获取 {} 的 API Key", env_name, provider);
@@ -807,7 +818,10 @@ impl CnCoderConfig {
         // 2. 从配置文件查找（不推荐，有泄露风险）——仅为启动时打 debug，避免每启动刷屏
         if let Some(key) = self.api_keys.get(&provider_lower) {
             if !key.is_empty() {
-                debug!("从配置文件获取 {} 的 API Key（建议改用环境变量，更安全）", provider);
+                debug!(
+                    "从配置文件获取 {} 的 API Key（建议改用环境变量，更安全）",
+                    provider
+                );
                 return Some(key.clone());
             }
         }
@@ -824,12 +838,18 @@ impl CnCoderConfig {
     /// 被文件值回退覆盖（丢失 env 覆盖语义）。
     pub fn apply_env_overrides(&mut self) {
         if let Ok(val) = env::var(ENV_DEFAULT_PROVIDER) {
-            debug!("环境变量覆盖默认提供商: {} → {}", self.general.default_provider, val);
+            debug!(
+                "环境变量覆盖默认提供商: {} → {}",
+                self.general.default_provider, val
+            );
             self.general.default_provider = val;
         }
 
         if let Ok(val) = env::var(ENV_DEFAULT_MODEL) {
-            debug!("环境变量覆盖默认模型: {} → {}", self.general.default_model, val);
+            debug!(
+                "环境变量覆盖默认模型: {} → {}",
+                self.general.default_model, val
+            );
             self.general.default_model = val;
         }
 
@@ -840,7 +860,10 @@ impl CnCoderConfig {
                 // 后续 token 计数 / 百分比计算可能触发除零 panic 或不可预期行为。
                 // 1000 是任何现代 LLM 的最小有效窗口（连 GPT-3.5 都有 4K）。
                 if window >= 1000 {
-                    debug!("环境变量覆盖上下文窗口: {} → {}", self.general.context_window, window);
+                    debug!(
+                        "环境变量覆盖上下文窗口: {} → {}",
+                        self.general.context_window, window
+                    );
                     self.general.context_window = window;
                 } else {
                     warn!(
@@ -918,9 +941,9 @@ impl CnCoderConfig {
             for entry in &mut self.general.providers {
                 let own_model = entry.model.clone();
                 let before = entry.available_models.len();
-                entry.available_models.retain(|m| {
-                    m == &own_model || !all_default_models.contains(m)
-                });
+                entry
+                    .available_models
+                    .retain(|m| m == &own_model || !all_default_models.contains(m));
                 if entry.available_models.len() != before {
                     warn!(
                         "清理提供商 '{}' available_models 中的跨提供商模型污染（{} → {} 个模型）",
@@ -980,9 +1003,8 @@ impl CnCoderConfig {
     ///
     /// 在用户主目录创建 .cncoder/config.toml，包含默认配置和中文注释说明。
     pub fn init() -> Result<PathBuf, ConfigError> {
-        let path = user_config_path().ok_or_else(|| {
-            ConfigError::IoError("无法确定用户主目录".to_string())
-        })?;
+        let path = user_config_path()
+            .ok_or_else(|| ConfigError::IoError("无法确定用户主目录".to_string()))?;
 
         if path.exists() {
             return Err(ConfigError::IoError(format!(
@@ -1126,7 +1148,10 @@ port = 9876
                             _ => None,
                         };
                         router.add_provider(&entry.name, provider, route_config);
-                        info!("已注册提供商: {} (类型: {}, 模型: {})", entry.name, entry.provider_type, entry.model);
+                        info!(
+                            "已注册提供商: {} (类型: {}, 模型: {})",
+                            entry.name, entry.provider_type, entry.model
+                        );
                     }
                     Err(e) => {
                         warn!("注册提供商 {} 失败: {}，跳过", entry.name, e);
@@ -1141,7 +1166,9 @@ port = 9876
                 "ollama".to_string()
             } else {
                 match model_override {
-                    m if m.starts_with("claude") || m.starts_with("anthropic") => "anthropic".to_string(),
+                    m if m.starts_with("claude") || m.starts_with("anthropic") => {
+                        "anthropic".to_string()
+                    }
                     m if m.starts_with("deepseek") => "deepseek".to_string(),
                     m if m.starts_with("qwen") => "qwen".to_string(),
                     m if m.starts_with("glm") => "zhipu".to_string(),
@@ -1155,32 +1182,42 @@ port = 9876
                         .ok_or_else(|| "Anthropic API Key 未配置。请设置 ANTHROPIC_API_KEY 环境变量或在配置文件中添加。".to_string())?;
                     let mut provider_config = ProviderConfig::anthropic(&api_key);
                     provider_config.default_model = model_override.to_string();
-                    Arc::new(AnthropicProvider::new(provider_config)
-                        .map_err(|e| format!("创建 Anthropic 提供商失败: {}", e))?)
+                    Arc::new(
+                        AnthropicProvider::new(provider_config)
+                            .map_err(|e| format!("创建 Anthropic 提供商失败: {}", e))?,
+                    )
                 }
                 "deepseek" => {
                     let api_key = self.get_api_key("deepseek")
                         .ok_or_else(|| "DeepSeek API Key 未配置。请设置 DEEPSEEK_API_KEY 环境变量或在配置文件中添加。".to_string())?;
                     let mut provider_config = ProviderConfig::deepseek(&api_key);
                     provider_config.default_model = model_override.to_string();
-                    Arc::new(DeepSeekProvider::new(provider_config)
-                        .map_err(|e| format!("创建 DeepSeek 提供商失败: {}", e))?)
+                    Arc::new(
+                        DeepSeekProvider::new(provider_config)
+                            .map_err(|e| format!("创建 DeepSeek 提供商失败: {}", e))?,
+                    )
                 }
                 "qwen" => {
                     let api_key = self.get_api_key("qwen")
                         .ok_or_else(|| "通义千问 API Key 未配置。请设置 DASHSCOPE_API_KEY 环境变量或在配置文件中添加。".to_string())?;
                     let mut provider_config = ProviderConfig::qwen(&api_key);
                     provider_config.default_model = model_override.to_string();
-                    Arc::new(QwenProvider::new(provider_config)
-                        .map_err(|e| format!("创建通义千问提供商失败: {}", e))?)
+                    Arc::new(
+                        QwenProvider::new(provider_config)
+                            .map_err(|e| format!("创建通义千问提供商失败: {}", e))?,
+                    )
                 }
                 "zhipu" => {
-                    let api_key = self.get_api_key("zhipu")
-                        .ok_or_else(|| "智谱 API Key 未配置。请设置 ZHIPU_API_KEY 环境变量或在配置文件中添加。".to_string())?;
+                    let api_key = self.get_api_key("zhipu").ok_or_else(|| {
+                        "智谱 API Key 未配置。请设置 ZHIPU_API_KEY 环境变量或在配置文件中添加。"
+                            .to_string()
+                    })?;
                     let mut provider_config = ProviderConfig::zhipu(&api_key);
                     provider_config.default_model = model_override.to_string();
-                    Arc::new(ZhipuProvider::new(provider_config)
-                        .map_err(|e| format!("创建智谱提供商失败: {}", e))?)
+                    Arc::new(
+                        ZhipuProvider::new(provider_config)
+                            .map_err(|e| format!("创建智谱提供商失败: {}", e))?,
+                    )
                 }
                 "wenxin" => {
                     let api_key = self.get_api_key("wenxin")
@@ -1188,26 +1225,39 @@ port = 9876
                     let secret_key = std::env::var("WENXIN_SECRET_KEY")
                         .ok()
                         .or_else(|| self.api_keys.get("wenxin_secret").cloned())
-                        .ok_or_else(|| "文心 Secret Key 未配置。请设置 WENXIN_SECRET_KEY 环境变量。".to_string())?;
+                        .ok_or_else(|| {
+                            "文心 Secret Key 未配置。请设置 WENXIN_SECRET_KEY 环境变量。"
+                                .to_string()
+                        })?;
                     let mut provider_config = ProviderConfig::wenxin(&api_key, &secret_key);
                     provider_config.default_model = model_override.to_string();
-                    Arc::new(WenxinProvider::new(provider_config)
-                        .map_err(|e| format!("创建文心提供商失败: {}", e))?)
+                    Arc::new(
+                        WenxinProvider::new(provider_config)
+                            .map_err(|e| format!("创建文心提供商失败: {}", e))?,
+                    )
                 }
                 "ollama" => {
                     let provider_config = ProviderConfig::ollama(model_override);
-                    Arc::new(OpenAiProvider::new(provider_config)
-                        .map_err(|e| format!("创建 Ollama 提供商失败: {}", e))?)
+                    Arc::new(
+                        OpenAiProvider::new(provider_config)
+                            .map_err(|e| format!("创建 Ollama 提供商失败: {}", e))?,
+                    )
                 }
                 _ => {
                     // 默认使用 OpenAI 兼容接口
-                    let api_key = self.get_api_key(&provider_name)
+                    let api_key = self
+                        .get_api_key(&provider_name)
                         .or_else(|| self.get_api_key("openai"))
-                        .ok_or_else(|| "API Key 未配置。请设置 OPENAI_API_KEY 环境变量或在配置文件中添加。".to_string())?;
+                        .ok_or_else(|| {
+                            "API Key 未配置。请设置 OPENAI_API_KEY 环境变量或在配置文件中添加。"
+                                .to_string()
+                        })?;
                     let mut provider_config = ProviderConfig::openai(&api_key);
                     provider_config.default_model = model_override.to_string();
-                    Arc::new(OpenAiProvider::new(provider_config)
-                        .map_err(|e| format!("创建 OpenAI 提供商失败: {}", e))?)
+                    Arc::new(
+                        OpenAiProvider::new(provider_config)
+                            .map_err(|e| format!("创建 OpenAI 提供商失败: {}", e))?,
+                    )
                 }
             };
 
@@ -1247,14 +1297,23 @@ fn create_provider_from_entry(
     entry: &ProviderEntry,
 ) -> Result<Arc<dyn ModelProvider>, String> {
     // 获取 API Key：优先从 api_key_env 环境变量获取，然后从配置的 api_keys 获取
-    let api_key = entry.api_key_env.as_ref()
+    let api_key = entry
+        .api_key_env
+        .as_ref()
         .and_then(|env_var| std::env::var(env_var).ok())
         .or_else(|| config.get_api_key(&entry.name));
 
     // 获取 Secret Key（文心一言需要）
-    let secret_key = entry.secret_key_env.as_ref()
+    let secret_key = entry
+        .secret_key_env
+        .as_ref()
         .and_then(|env_var| std::env::var(env_var).ok())
-        .or_else(|| config.api_keys.get(&format!("{}_secret", entry.name)).cloned());
+        .or_else(|| {
+            config
+                .api_keys
+                .get(&format!("{}_secret", entry.name))
+                .cloned()
+        });
 
     let provider: Arc<dyn ModelProvider> = match entry.provider_type.as_str() {
         "openai" => {
@@ -1266,8 +1325,10 @@ fn create_provider_from_entry(
                 provider_config.base_url = base_url.clone();
             }
             provider_config.send_stream_options = entry.send_stream_options;
-            Arc::new(OpenAiProvider::new(provider_config)
-                .map_err(|e| format!("创建 OpenAI 提供商 {} 失败: {}", entry.name, e))?)
+            Arc::new(
+                OpenAiProvider::new(provider_config)
+                    .map_err(|e| format!("创建 OpenAI 提供商 {} 失败: {}", entry.name, e))?,
+            )
         }
         "anthropic" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
@@ -1277,8 +1338,10 @@ fn create_provider_from_entry(
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
             }
-            Arc::new(AnthropicProvider::new(provider_config)
-                .map_err(|e| format!("创建 Anthropic 提供商 {} 失败: {}", entry.name, e))?)
+            Arc::new(
+                AnthropicProvider::new(provider_config)
+                    .map_err(|e| format!("创建 Anthropic 提供商 {} 失败: {}", entry.name, e))?,
+            )
         }
         "deepseek" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
@@ -1288,8 +1351,10 @@ fn create_provider_from_entry(
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
             }
-            Arc::new(DeepSeekProvider::new(provider_config)
-                .map_err(|e| format!("创建 DeepSeek 提供商 {} 失败: {}", entry.name, e))?)
+            Arc::new(
+                DeepSeekProvider::new(provider_config)
+                    .map_err(|e| format!("创建 DeepSeek 提供商 {} 失败: {}", entry.name, e))?,
+            )
         }
         "qwen" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
@@ -1299,8 +1364,10 @@ fn create_provider_from_entry(
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
             }
-            Arc::new(QwenProvider::new(provider_config)
-                .map_err(|e| format!("创建通义千问提供商 {} 失败: {}", entry.name, e))?)
+            Arc::new(
+                QwenProvider::new(provider_config)
+                    .map_err(|e| format!("创建通义千问提供商 {} 失败: {}", entry.name, e))?,
+            )
         }
         "zhipu" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
@@ -1310,17 +1377,22 @@ fn create_provider_from_entry(
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
             }
-            Arc::new(ZhipuProvider::new(provider_config)
-                .map_err(|e| format!("创建智谱提供商 {} 失败: {}", entry.name, e))?)
+            Arc::new(
+                ZhipuProvider::new(provider_config)
+                    .map_err(|e| format!("创建智谱提供商 {} 失败: {}", entry.name, e))?,
+            )
         }
         "wenxin" => {
             let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
-            let sk = secret_key.ok_or_else(|| format!("提供商 {} 的 Secret Key 未配置", entry.name))?;
+            let sk =
+                secret_key.ok_or_else(|| format!("提供商 {} 的 Secret Key 未配置", entry.name))?;
             let mut provider_config = ProviderConfig::wenxin(&key, &sk);
             provider_config.available_models = entry.available_models.clone();
             provider_config.default_model = entry.model.clone();
-            Arc::new(WenxinProvider::new(provider_config)
-                .map_err(|e| format!("创建文心提供商 {} 失败: {}", entry.name, e))?)
+            Arc::new(
+                WenxinProvider::new(provider_config)
+                    .map_err(|e| format!("创建文心提供商 {} 失败: {}", entry.name, e))?,
+            )
         }
         "ollama" => {
             let mut provider_config = ProviderConfig::ollama(&entry.model);
@@ -1328,8 +1400,10 @@ fn create_provider_from_entry(
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
             }
-            Arc::new(OpenAiProvider::new(provider_config)
-                .map_err(|e| format!("创建 Ollama 提供商 {} 失败: {}", entry.name, e))?)
+            Arc::new(
+                OpenAiProvider::new(provider_config)
+                    .map_err(|e| format!("创建 Ollama 提供商 {} 失败: {}", entry.name, e))?,
+            )
         }
         "lmstudio" => {
             let mut provider_config = ProviderConfig::lmstudio(&entry.model);
@@ -1337,11 +1411,13 @@ fn create_provider_from_entry(
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
             }
-            Arc::new(OpenAiProvider::new(provider_config)
-                .map_err(|e| format!("创建 LM Studio 提供商 {} 失败: {}", entry.name, e))?)
+            Arc::new(
+                OpenAiProvider::new(provider_config)
+                    .map_err(|e| format!("创建 LM Studio 提供商 {} 失败: {}", entry.name, e))?,
+            )
         }
-        "mistral" | "together" | "fireworks" | "cohere" | "moonshot"
-        | "minimax" | "baichuan" | "stepfun" | "vllm" => {
+        "mistral" | "together" | "fireworks" | "cohere" | "moonshot" | "minimax" | "baichuan"
+        | "stepfun" | "vllm" => {
             // 新增提供商：使用对应构造函数 + OpenAI 兼容接口
             let key = api_key.unwrap_or_default();
             // 内层 match 的所有分支已被外层 match 的 or 模式覆盖，
@@ -1367,8 +1443,10 @@ fn create_provider_from_entry(
             if let Some(ref base_url) = entry.base_url {
                 provider_config.base_url = base_url.clone();
             }
-            Arc::new(OpenAiProvider::new(provider_config)
-                .map_err(|e| format!("创建提供商 {} 失败: {}", entry.name, e))?)
+            Arc::new(
+                OpenAiProvider::new(provider_config)
+                    .map_err(|e| format!("创建提供商 {} 失败: {}", entry.name, e))?,
+            )
         }
         _ => {
             // 其他类型默认使用 OpenAI 兼容接口
@@ -1380,8 +1458,10 @@ fn create_provider_from_entry(
                 provider_config.base_url = base_url.clone();
             }
             provider_config.send_stream_options = entry.send_stream_options;
-            Arc::new(OpenAiProvider::new(provider_config)
-                .map_err(|e| format!("创建提供商 {} 失败: {}", entry.name, e))?)
+            Arc::new(
+                OpenAiProvider::new(provider_config)
+                    .map_err(|e| format!("创建提供商 {} 失败: {}", entry.name, e))?,
+            )
         }
     };
 
@@ -1553,7 +1633,9 @@ mod tests {
         let mut config = CnCoderConfig::default();
         config.general.default_provider = "anthropic".to_string();
         config.general.default_model = "claude-4-sonnet".to_string();
-        config.api_keys.insert("openai".to_string(), "sk-test-key".to_string());
+        config
+            .api_keys
+            .insert("openai".to_string(), "sk-test-key".to_string());
         config.agent.max_iterations = 200;
         config.sandbox.strict_mode = true;
 
@@ -1579,7 +1661,9 @@ mod tests {
         let mut config = CnCoderConfig::default();
         config.general.default_provider = "deepseek".to_string();
         config.general.default_model = "deepseek-v4-flash".to_string();
-        config.api_keys.insert("deepseek".to_string(), "sk-ds-test".to_string());
+        config
+            .api_keys
+            .insert("deepseek".to_string(), "sk-ds-test".to_string());
 
         // 保存
         config.save_to_file(&config_path).unwrap();
@@ -1626,7 +1710,9 @@ mod tests {
     #[test]
     fn test_get_api_key_from_config() {
         let mut config = CnCoderConfig::default();
-        config.api_keys.insert("openai".to_string(), "sk-from-config".to_string());
+        config
+            .api_keys
+            .insert("openai".to_string(), "sk-from-config".to_string());
 
         // 清除环境变量，确保从配置文件获取
         env::remove_var("OPENAI_API_KEY");
@@ -1639,7 +1725,9 @@ mod tests {
     #[test]
     fn test_get_api_key_case_insensitive() {
         let mut config = CnCoderConfig::default();
-        config.api_keys.insert("OpenAI".to_string(), "sk-test".to_string());
+        config
+            .api_keys
+            .insert("OpenAI".to_string(), "sk-test".to_string());
 
         env::remove_var("OPENAI_API_KEY");
 
@@ -1650,7 +1738,9 @@ mod tests {
         assert_eq!(key, None);
 
         // 使用小写 key
-        config.api_keys.insert("openai".to_string(), "sk-test-lower".to_string());
+        config
+            .api_keys
+            .insert("openai".to_string(), "sk-test-lower".to_string());
         let key = config.get_api_key("OpenAI");
         assert_eq!(key, Some("sk-test-lower".to_string()));
     }
@@ -1773,17 +1863,26 @@ strict_mode = true
         assert_eq!(config.general.default_provider, "anthropic");
         assert_eq!(config.general.default_model, "claude-4-sonnet");
         assert_eq!(config.general.context_window, 100_000);
-        assert_eq!(config.general.project_root, Some("/home/user/project".to_string()));
+        assert_eq!(
+            config.general.project_root,
+            Some("/home/user/project".to_string())
+        );
 
         // 验证 providers 解析
         assert_eq!(config.general.providers.len(), 2);
         assert_eq!(config.general.providers[0].name, "openai");
         assert_eq!(config.general.providers[0].provider_type, "openai");
         assert_eq!(config.general.providers[0].model, "gpt-5");
-        assert_eq!(config.general.providers[0].api_key_env, Some("OPENAI_API_KEY".to_string()));
+        assert_eq!(
+            config.general.providers[0].api_key_env,
+            Some("OPENAI_API_KEY".to_string())
+        );
         assert_eq!(config.general.providers[1].name, "anthropic");
         assert_eq!(config.general.providers[1].provider_type, "anthropic");
-        assert_eq!(config.general.providers[1].model, "claude-sonnet-4-20250514");
+        assert_eq!(
+            config.general.providers[1].model,
+            "claude-sonnet-4-20250514"
+        );
 
         assert_eq!(config.api_keys.get("openai").unwrap(), "sk-openai-key");
         assert_eq!(config.api_keys.get("anthropic").unwrap(), "sk-ant-key");
@@ -1901,7 +2000,10 @@ base_url = "https://api.custom.com/v1"
 
         let config: CnCoderConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.general.providers.len(), 1);
-        assert_eq!(config.general.providers[0].base_url, Some("https://api.custom.com/v1".to_string()));
+        assert_eq!(
+            config.general.providers[0].base_url,
+            Some("https://api.custom.com/v1".to_string())
+        );
         assert_eq!(config.general.providers[0].api_key_env, None);
     }
 
@@ -1938,7 +2040,9 @@ base_url = "https://api.custom.com/v1"
 
         let entry = &config.general.providers[0];
         // 哨兵从 available_models 中被移除
-        assert!(!entry.available_models.contains(&AUTO_MODEL_SELECT.to_string()));
+        assert!(!entry
+            .available_models
+            .contains(&AUTO_MODEL_SELECT.to_string()));
         // 被污染的 model 回退到第一个可用模型
         assert_eq!(entry.model, "mimo-v2.5");
         assert_eq!(
@@ -1969,7 +2073,10 @@ base_url = "https://api.custom.com/v1"
         // 默认提供商 model 回退到 simple_model
         assert_eq!(config.general.providers[0].model, "mimo-v2.5");
         // 模型列表为空时，把回退后的 model 写入 available_models，保证下拉列表可见
-        assert_eq!(config.general.providers[0].available_models, vec!["mimo-v2.5".to_string()]);
+        assert_eq!(
+            config.general.providers[0].available_models,
+            vec!["mimo-v2.5".to_string()]
+        );
     }
 
     /// 测试未污染配置不会被误修改
@@ -2068,11 +2175,7 @@ base_url = "https://api.custom.com/v1"
             .iter()
             .find(|p| p.name == "deepseek")
             .unwrap();
-        assert_eq!(
-            deepseek.available_models.len(),
-            2,
-            "deepseek 列表不受影响"
-        );
+        assert_eq!(deepseek.available_models.len(), 2, "deepseek 列表不受影响");
 
         let ecloud = config
             .general

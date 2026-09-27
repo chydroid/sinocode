@@ -199,10 +199,7 @@ impl CodeValidator {
     ///
     /// 根据文件扩展名自动检测语言并执行相应验证。
     pub fn validate_file(&self, file_path: &Path) -> CoreResult<ValidationResult> {
-        let ext = file_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
+        let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
         let language = Self::detect_language(ext);
 
         let start = std::time::Instant::now();
@@ -435,10 +432,7 @@ impl CodeValidator {
 
                 if is_error || is_warning {
                     let level = msg["message"]["level"].as_str().unwrap_or("");
-                    let message = msg["message"]["message"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string();
+                    let message = msg["message"]["message"].as_str().unwrap_or("").to_string();
 
                     if let Some(spans) = msg["message"]["spans"].as_array() {
                         if let Some(span) = spans.first() {
@@ -490,7 +484,8 @@ impl CodeValidator {
         if !output.status.success() && errors.is_empty() {
             let brief = stdout
                 .lines()
-                .map(|s| s.trim()).rfind(|s| !s.is_empty())
+                .map(|s| s.trim())
+                .rfind(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "cargo check 失败（退出码非 0）".to_string());
             errors.push(CompileError {
@@ -571,10 +566,7 @@ impl CodeValidator {
         }
     }
 
-    fn tsc_check(
-        &self,
-        file_path: &Path,
-    ) -> CoreResult<(Vec<CompileError>, Vec<CompileWarning>)> {
+    fn tsc_check(&self, file_path: &Path) -> CoreResult<(Vec<CompileError>, Vec<CompileWarning>)> {
         let output = command_no_window("npx")
             .args([
                 "tsc",
@@ -605,10 +597,7 @@ impl CodeValidator {
         }
     }
 
-    fn node_check(
-        &self,
-        file_path: &Path,
-    ) -> CoreResult<(Vec<CompileError>, Vec<CompileWarning>)> {
+    fn node_check(&self, file_path: &Path) -> CoreResult<(Vec<CompileError>, Vec<CompileWarning>)> {
         let output = command_no_window("node")
             .args(["--check", &file_path.display().to_string()])
             .output();
@@ -806,11 +795,7 @@ impl CodeValidator {
 
     // ── 测试运行 ──
 
-    fn run_tests_check(
-        &self,
-        _file_path: &Path,
-        language: &str,
-    ) -> CoreResult<TestRunResult> {
+    fn run_tests_check(&self, _file_path: &Path, language: &str) -> CoreResult<TestRunResult> {
         match language {
             "rust" => self.rust_test_run(),
             "python" => self.python_test_run(),
@@ -855,10 +840,7 @@ impl CodeValidator {
                         "failed" => {
                             failed += 1;
                             let name = msg["name"].as_str().unwrap_or("").to_string();
-                            let message = msg["stdout"]
-                                .as_str()
-                                .unwrap_or("测试失败")
-                                .to_string();
+                            let message = msg["stdout"].as_str().unwrap_or("测试失败").to_string();
                             failures.push(TestFailure {
                                 name,
                                 message,
@@ -1025,14 +1007,8 @@ impl CodeValidator {
                         } else if msg["Action"].as_str() == Some("fail") {
                             total += 1;
                             failed += 1;
-                            let name = msg["Test"]
-                                .as_str()
-                                .unwrap_or("unknown")
-                                .to_string();
-                            let message = msg["Output"]
-                                .as_str()
-                                .unwrap_or("测试失败")
-                                .to_string();
+                            let name = msg["Test"].as_str().unwrap_or("unknown").to_string();
+                            let message = msg["Output"].as_str().unwrap_or("测试失败").to_string();
                             failures.push(TestFailure {
                                 name,
                                 message,
@@ -1114,11 +1090,7 @@ impl CodeValidator {
 
     // ── Lint 检查 ──
 
-    fn run_lint_check(
-        &self,
-        _file_path: &Path,
-        language: &str,
-    ) -> CoreResult<Vec<LintIssue>> {
+    fn run_lint_check(&self, _file_path: &Path, language: &str) -> CoreResult<Vec<LintIssue>> {
         match language {
             "rust" => self.rust_lint(),
             "python" => self.python_lint(),
@@ -1144,10 +1116,7 @@ impl CodeValidator {
             if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) {
                 if msg["reason"].as_str() == Some("compiler-message") {
                     let level = msg["message"]["level"].as_str().unwrap_or("");
-                    let message = msg["message"]["message"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string();
+                    let message = msg["message"]["message"].as_str().unwrap_or("").to_string();
 
                     let severity = match level {
                         "error" => LintSeverity::Error,
@@ -1190,13 +1159,12 @@ impl CodeValidator {
         match output {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                if let Ok(entries) =
-                    serde_json::from_str::<Vec<serde_json::Value>>(&stdout)
-                {
+                if let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&stdout) {
                     let issues: Vec<LintIssue> = entries
                         .iter()
                         .map(|e| {
-                            let severity = match e["fix"].as_object()
+                            let severity = match e["fix"]
+                                .as_object()
                                 .and_then(|f| f["applicability"].as_str())
                             {
                                 Some(_) => LintSeverity::Warning,
@@ -1204,10 +1172,7 @@ impl CodeValidator {
                             };
 
                             LintIssue {
-                                file: e["filename"]
-                                    .as_str()
-                                    .unwrap_or("")
-                                    .to_string(),
+                                file: e["filename"].as_str().unwrap_or("").to_string(),
                                 line: e["location"]["row"].as_u64().map(|l| l as u32),
                                 severity,
                                 message: e["message"].as_str().unwrap_or("").to_string(),
@@ -1237,9 +1202,7 @@ impl CodeValidator {
         match output {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                if let Ok(entries) =
-                    serde_json::from_str::<Vec<serde_json::Value>>(&stdout)
-                {
+                if let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&stdout) {
                     let mut issues = Vec::new();
                     for entry in &entries {
                         if let Some(messages) = entry["messages"].as_array() {
@@ -1251,16 +1214,10 @@ impl CodeValidator {
                                 };
 
                                 issues.push(LintIssue {
-                                    file: entry["filePath"]
-                                        .as_str()
-                                        .unwrap_or("")
-                                        .to_string(),
+                                    file: entry["filePath"].as_str().unwrap_or("").to_string(),
                                     line: msg["line"].as_u64().map(|l| l as u32),
                                     severity,
-                                    message: msg["message"]
-                                        .as_str()
-                                        .unwrap_or("")
-                                        .to_string(),
+                                    message: msg["message"].as_str().unwrap_or("").to_string(),
                                     rule: msg["ruleId"].as_str().map(|s| s.to_string()),
                                 });
                             }
@@ -1339,7 +1296,8 @@ mod tests {
 
     #[test]
     fn test_parse_tsc_errors() {
-        let output = "test.ts(10,5): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+        let output =
+            "test.ts(10,5): error TS2322: Type 'string' is not assignable to type 'number'.\n";
         let errors = CodeValidator::parse_tsc_errors(output);
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].file, "test.ts");

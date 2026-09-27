@@ -8,26 +8,28 @@
 // 3. 连接核心引擎（cncoder-core, cncoder-models, cncoder-tools 等）
 // =============================================================================
 
+use chrono::Datelike;
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
 use tokio::sync::{mpsc, Mutex, RwLock};
-use futures::FutureExt;
 use tracing_subscriber::prelude::*;
-use chrono::Datelike;
 
 // 自动更新模块（单一状态源 + 原子 rename 下载落盘 + PowerShell 外部安装脚本）
-mod update;
-mod fs_watch;
 mod feishu;
+mod fs_watch;
 mod instance;
+mod update;
 mod window_registry;
 pub use update::*;
 
 // 核心引擎导入
-use cncoder_core::agent::{AgentLoop, AgentStreamEvent, ApprovalDecision, AgentOutput, ToolErrorClass};
+use cncoder_core::agent::{
+    AgentLoop, AgentOutput, AgentStreamEvent, ApprovalDecision, ToolErrorClass,
+};
 use cncoder_core::agent_mode::{AgentMode, ModeStateMachine, ModeTransition};
 use cncoder_core::checkpoint::CheckpointManager;
 use cncoder_core::config::{CnCoderConfig, ProviderEntry};
@@ -39,9 +41,8 @@ use cncoder_core::subagent::SubagentManager;
 use cncoder_core::task_tree::{TaskNode, TaskPriority, TaskStatus, TaskTree};
 use cncoder_models::provider::{create_provider, ModelProvider, ProviderConfig};
 use cncoder_models::router::{ModelRouter, RouterConfig, AUTO_MODEL_SELECT};
-use cncoder_models::types::{
-    ChatMessage as ModelChatMessage, ChatRequest, EffortLevel,
-};
+use cncoder_models::types::{ChatMessage as ModelChatMessage, ChatRequest, EffortLevel};
+use cncoder_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
 use cncoder_sandbox::config::SandboxConfig;
 use cncoder_sandbox::guard::SandboxGuard;
 use cncoder_sandbox::permission::{OperationRequest, OperationType, RiskLevel};
@@ -49,7 +50,6 @@ use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::mcp::{McpClient, McpServerConfig};
 use cncoder_tools::registry::ToolRegistry;
 use cncoder_tools::types::ToolContext;
-use cncoder_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
 
 // =============================================================================
 // 前端数据结构
@@ -83,7 +83,11 @@ pub struct AgentEventData {
 /// 结构化字段，导致同一会话实时与重开显示不一致）。
 fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
     match event {
-        AgentStreamEvent::User { content, images, created_at } => serde_json::json!({
+        AgentStreamEvent::User {
+            content,
+            images,
+            created_at,
+        } => serde_json::json!({
             "type": "user",
             "content": content,
             "images": images
@@ -107,7 +111,18 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
             "from": format!("{:?}", from),
             "to": format!("{:?}", to),
         }),
-        AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, cost_usd, context_usage_ratio, context_capacity, model_name, created_at, .. } => serde_json::json!({
+        AgentStreamEvent::InferenceComplete {
+            content,
+            has_tool_calls,
+            prompt_tokens,
+            completion_tokens,
+            cost_usd,
+            context_usage_ratio,
+            context_capacity,
+            model_name,
+            created_at,
+            ..
+        } => serde_json::json!({
             "type": "inference_complete",
             "content": content,
             "has_tool_calls": has_tool_calls,
@@ -119,14 +134,25 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
             "model_name": model_name,
             "created_at": created_at.map(|d| d.to_rfc3339()),
         }),
-        AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => serde_json::json!({
+        AgentStreamEvent::ToolCallStarted {
+            call_id,
+            tool_name,
+            arguments,
+        } => serde_json::json!({
             "type": "tool_call_started",
             "call_id": call_id,
             "tool_name": tool_name,
             "arguments": arguments,
             "tool_args": arguments,
         }),
-        AgentStreamEvent::ToolCallFinished { call_id, tool_name, success, duration_ms, error_message, recoverable } => {
+        AgentStreamEvent::ToolCallFinished {
+            call_id,
+            tool_name,
+            success,
+            duration_ms,
+            error_message,
+            recoverable,
+        } => {
             // R-v1.0.307/308：优先透传事件自带的 recoverable 分类（断路器/工具不存在/
             // ask_user 取消等精确值）；旧会话反序列化缺该字段（default=false）时，
             // 按 error_message 用 ToolErrorClass 分类兜底，保证可恢复错误中性展示。
@@ -148,7 +174,11 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
                 "recoverable": effective_recoverable,
             })
         }
-        AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => serde_json::json!({
+        AgentStreamEvent::ToolExecuted {
+            tool_name,
+            result,
+            is_error,
+        } => serde_json::json!({
             "type": "tool_executed",
             "tool_name": tool_name,
             "result": result,
@@ -170,7 +200,13 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
                 "args": args,
             })).collect::<Vec<_>>(),
         }),
-        AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary, source, .. } => serde_json::json!({
+        AgentStreamEvent::CompactionPerformed {
+            messages_before,
+            messages_after,
+            summary,
+            source,
+            ..
+        } => serde_json::json!({
             "type": "compaction",
             "content": format!("上下文已自动压缩（{} 条消息 → {} 条消息），继续执行中...", messages_before, messages_after),
             "summary": summary.clone().unwrap_or_default(),
@@ -229,7 +265,11 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
             "content": format!("审查开始: {}", dimension),
             "dimension": dimension,
         }),
-        AgentStreamEvent::ReviewCompleted { dimension, score, issue_count } => serde_json::json!({
+        AgentStreamEvent::ReviewCompleted {
+            dimension,
+            score,
+            issue_count,
+        } => serde_json::json!({
             "type": "review_completed",
             "content": format!("审查完成: {} (评分: {}, 问题: {})", dimension, score, issue_count),
             "dimension": dimension,
@@ -241,7 +281,11 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
             "content": format!("简化分析开始: {}", file_path),
             "file_path": file_path,
         }),
-        AgentStreamEvent::SimplifyCompleted { file_path, suggestion_count, lines_savable } => serde_json::json!({
+        AgentStreamEvent::SimplifyCompleted {
+            file_path,
+            suggestion_count,
+            lines_savable,
+        } => serde_json::json!({
             "type": "simplify_completed",
             "content": format!("简化分析完成: {} (建议: {}, 可节省: {} 行)", file_path, suggestion_count, lines_savable),
             "file_path": file_path,
@@ -254,7 +298,12 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
             "stream_type": stream_type,
             "line": line,
         }),
-        AgentStreamEvent::RuleTriggered { rule_name, matched_text, reminder, trigger_count } => serde_json::json!({
+        AgentStreamEvent::RuleTriggered {
+            rule_name,
+            matched_text,
+            reminder,
+            trigger_count,
+        } => serde_json::json!({
             "type": "rule_triggered",
             "content": format!("规则 '{}' 触发（第{}次）: {}", rule_name, trigger_count, reminder),
             "rule_name": rule_name,
@@ -262,7 +311,15 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
             "reminder": reminder,
             "trigger_count": trigger_count,
         }),
-        AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count, elapsed_duration_ms } => {
+        AgentStreamEvent::SessionStats {
+            total_input_tokens,
+            total_output_tokens,
+            total_cost_usd,
+            tool_call_count,
+            per_tool_token_stats: _,
+            iteration_count,
+            elapsed_duration_ms,
+        } => {
             let elapsed_str = if *elapsed_duration_ms > 0 {
                 let total_secs = elapsed_duration_ms / 1000;
                 let mins = total_secs / 60;
@@ -282,7 +339,11 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
                 "elapsed_duration_ms": elapsed_duration_ms,
             })
         }
-        AgentStreamEvent::InferenceStart { model_name, iteration, .. } => serde_json::json!({
+        AgentStreamEvent::InferenceStart {
+            model_name,
+            iteration,
+            ..
+        } => serde_json::json!({
             "type": "inference_start",
             "model_name": model_name,
             "iteration": iteration,
@@ -549,7 +610,6 @@ struct ProjectFile {
     name: String,
 }
 
-
 #[derive(Deserialize)]
 struct InlineEditRequest {
     file_path: String,
@@ -572,7 +632,6 @@ struct DiagnosticInfo {
     /// R9-F13: 文件路径（前端 DiagnosticItem 接口要求此字段）
     file_path: String,
 }
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -814,7 +873,8 @@ pub struct AppState {
     /// E4: 待处理消息队列（FIFO）— 推理期间用户发送的消息会被排队，推理完成后自动处理
     pub pending_messages: Arc<tokio::sync::Mutex<VecDeque<QueuedMessage>>>,
     /// 检查点回调（跨会话共享，用于 DiffViewer 和回滚）
-    pub checkpoint_callback: Arc<RwLock<Option<Arc<cncoder_core::checkpoint::CheckpointCallbackWrapper>>>>,
+    pub checkpoint_callback:
+        Arc<RwLock<Option<Arc<cncoder_core::checkpoint::CheckpointCallbackWrapper>>>>,
     /// 项目根目录（用于检查点管理器初始化）
     pub project_root: Arc<RwLock<String>>,
     /// v1.0.370: 启动时命令行 --project-root 参数的值（如果有）
@@ -908,7 +968,11 @@ fn fmt_num(n: &u64) -> String {
     }
     result
 }
-fn build_sandbox_config(network_enabled: bool, strict_mode: bool, project_root: &str) -> SandboxConfig {
+fn build_sandbox_config(
+    network_enabled: bool,
+    strict_mode: bool,
+    project_root: &str,
+) -> SandboxConfig {
     let mut base = SandboxConfig {
         network_enabled,
         strict_mode,
@@ -940,7 +1004,11 @@ impl AppState {
             let _ = std::fs::create_dir_all(&temp);
             temp.to_string_lossy().to_string()
         } else {
-            config.general.project_root.clone().unwrap_or_else(|| ".".to_string())
+            config
+                .general
+                .project_root
+                .clone()
+                .unwrap_or_else(|| ".".to_string())
         };
 
         // 创建模型路由器（空，后续通过 rebuild_router 填充）
@@ -949,12 +1017,10 @@ impl AppState {
 
         // 创建插件运行时（需在 ToolContext 之前创建，以便注入 skill_loader）
         let project_root = std::path::PathBuf::from(&working_dir);
-        let plugin_runtime = PluginRuntime::new(project_root)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
-                PluginRuntime::empty(std::path::PathBuf::from(&working_dir))
-            });
+        let plugin_runtime = PluginRuntime::new(project_root).await.unwrap_or_else(|e| {
+            tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
+            PluginRuntime::empty(std::path::PathBuf::from(&working_dir))
+        });
         let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
 
         // 创建工具执行器（注入 skill_loader 使 load_skill 工具和 skill:// URI 可用）
@@ -970,13 +1036,9 @@ impl AppState {
             }
         }
 
-
         // 提前创建 SessionStore：ToolContext 需注入 SessionStoreSearcher
         let session_store_raw = SessionStore::default_path().unwrap_or_else(|e| {
-            tracing::error!(
-                "默认会话存储初始化失败，降级到系统临时目录: {}",
-                e
-            );
+            tracing::error!("默认会话存储初始化失败，降级到系统临时目录: {}", e);
             let fallback_dir = std::env::temp_dir().join("cncoder_sessions_fallback");
             SessionStore::new(fallback_dir)
         });
@@ -1000,16 +1062,21 @@ impl AppState {
             checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
             edit_transaction_callback: None,
             session_history_searcher: Some(history_searcher),
-            skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime.clone()))),
+            skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(
+                plugin_runtime.clone(),
+            ))),
             output_callback: Arc::new(std::sync::RwLock::new(None)),
             allowed_commands: if config.general.allowed_commands.is_empty() {
                 None
             } else {
                 Some(config.general.allowed_commands.clone())
             },
-            session_allowed_commands: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
+            session_allowed_commands: Arc::new(std::sync::RwLock::new(
+                std::collections::HashSet::new(),
+            )),
             tool_timeouts: Default::default(),
-            permission_rules: Default::default(),            protected_files: Default::default(),
+            permission_rules: Default::default(),
+            protected_files: Default::default(),
             runtime_overrides: Default::default(),
             current_tool_name: Default::default(),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
@@ -1045,11 +1112,7 @@ impl AppState {
         //
         // 创建沙箱守卫
         // 启动时若已配置项目根目录，将其加入 allowed_paths，授予默认沙箱权限
-        let startup_root = config
-            .general
-            .project_root
-            .clone()
-            .unwrap_or_default();
+        let startup_root = config.general.project_root.clone().unwrap_or_default();
         let sandbox_config = build_sandbox_config(
             config.sandbox.network_enabled,
             config.sandbox.strict_mode,
@@ -1057,7 +1120,9 @@ impl AppState {
         );
         let mut sandbox_guard = SandboxGuard::new(sandbox_config);
         // 加载持久化审批规则（`~/.cncoder/approval_rules.json`），使"始终允许"的命令重启后仍生效
-        sandbox_guard.permissions_mut().load_persistent_rules(&startup_root);
+        sandbox_guard
+            .permissions_mut()
+            .load_persistent_rules(&startup_root);
 
         // 初始化持久化记忆存储（SQLite FTS5 + Markdown 双层存储）
         // 存储路径：<project_root>/.cncoder/memory/
@@ -1069,36 +1134,24 @@ impl AppState {
                 .join(".cncoder")
                 .join("memory");
             PersistentMemoryStore::open(&memory_dir).unwrap_or_else(|e| {
-                tracing::warn!(
-                    "持久化记忆存储初始化失败，使用降级方案（临时目录）: {}",
-                    e
-                );
+                tracing::warn!("持久化记忆存储初始化失败，使用降级方案（临时目录）: {}", e);
                 let fallback_dir = std::env::temp_dir().join("cncoder_memory");
                 PersistentMemoryStore::open(&fallback_dir).unwrap_or_else(|e2| {
-                    tracing::error!(
-                        "降级记忆存储初始化也失败，使用空存储: {}",
-                        e2
-                    );
+                    tracing::error!("降级记忆存储初始化也失败，使用空存储: {}", e2);
                     // 兜底：使用一个保证存在的临时目录（每次启动新建）
-                    let last_resort = std::env::temp_dir().join(format!(
-                        "cncoder_memory_{}",
-                        std::process::id()
-                    ));
-                    PersistentMemoryStore::open(&last_resort)
-                        .unwrap_or_else(|e3| {
-                            tracing::error!(
-                                "记忆存储完全初始化失败，最终降级为内存空实例: {}",
-                                e3
-                            );
-                            // R15-F3: open_in_memory 返回 Result。
-                            // 若内存 SQLite 也失败，说明 SQLite 库本身损坏，整个应用无法运行。
-                            PersistentMemoryStore::open_in_memory().unwrap_or_else(|e4| {
-                                panic!(
-                                    "SQLite 内存数据库初始化失败，应用无法继续运行: {} | 原始错误: {}",
-                                    e4, e3
-                                )
-                            })
+                    let last_resort =
+                        std::env::temp_dir().join(format!("cncoder_memory_{}", std::process::id()));
+                    PersistentMemoryStore::open(&last_resort).unwrap_or_else(|e3| {
+                        tracing::error!("记忆存储完全初始化失败，最终降级为内存空实例: {}", e3);
+                        // R15-F3: open_in_memory 返回 Result。
+                        // 若内存 SQLite 也失败，说明 SQLite 库本身损坏，整个应用无法运行。
+                        PersistentMemoryStore::open_in_memory().unwrap_or_else(|e4| {
+                            panic!(
+                                "SQLite 内存数据库初始化失败，应用无法继续运行: {} | 原始错误: {}",
+                                e4, e3
+                            )
                         })
+                    })
                 })
             })
         };
@@ -1111,7 +1164,10 @@ impl AppState {
 
         // R21-FIX-004/001: 初始化运行时迭代计数和工具决策状态
         let current_iteration_count = Arc::new(RwLock::new(0usize));
-        let current_tool_call_decisions = Arc::new(RwLock::new(std::collections::HashMap::<String, String>::new()));
+        let current_tool_call_decisions = Arc::new(RwLock::new(std::collections::HashMap::<
+            String,
+            String,
+        >::new()));
 
         // 借鉴 jcode `prune_old_backups`：启动时后台清理过期 .bak 备份（保留 30 天）
         session_store.spawn_backup_prune_task(30);
@@ -1182,14 +1238,21 @@ impl AppState {
             }
         };
 
-        let initial_config = self.config.try_read().map(|c| c.clone()).unwrap_or_default();
+        let initial_config = self
+            .config
+            .try_read()
+            .map(|c| c.clone())
+            .unwrap_or_default();
         let (watcher, mut rx) = ConfigWatcher::start(config_path.clone(), initial_config);
 
         // 将 watcher 存入 AppState 字段，确保存活到应用退出
         {
             // poisoning 恢复：若另一线程 panic 毒化 Mutex，仍取出 guard 继续执行
             // （GUI 启动期间不应因单点 panic 级联崩溃整个进程）
-            let mut slot = self.config_watcher.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = self
+                .config_watcher
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *slot = Some(watcher);
         }
 
@@ -1216,11 +1279,7 @@ impl AppState {
                 // 后 GUI 的 sandbox_guard 仍是旧配置，热重载对沙箱行为无效。
                 // 与 server main.rs 的 reload 逻辑对齐。
                 // 同时将项目根目录纳入 allowed_paths，授予默认沙箱权限。
-                let reload_root = new_config
-                    .general
-                    .project_root
-                    .clone()
-                    .unwrap_or_default();
+                let reload_root = new_config.general.project_root.clone().unwrap_or_default();
                 let new_sandbox_config = build_sandbox_config(
                     new_config.sandbox.network_enabled,
                     new_config.sandbox.strict_mode,
@@ -1302,7 +1361,10 @@ impl AppState {
     /// 导致 AppState 无法被释放（虽非经典 Arc 循环，但无法主动释放）。
     pub fn stop_config_watcher(&self) {
         // poisoning 恢复：即使先前某线程 panic 毒化 Mutex，仍允许取出 guard 停止 watcher
-        let mut slot = self.config_watcher.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self
+            .config_watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
             *slot = None;
             tracing::info!("GUI 配置文件热重载监听已停止");
@@ -1331,25 +1393,11 @@ impl AppState {
     /// 将 UI 中的下拉值（如 custom_openai / lmstudio）映射到内部 provider_type。
     fn provider_type_for_name(name: &str) -> String {
         match name.to_lowercase().as_str() {
-            "openai"
-            | "anthropic"
-            | "deepseek"
-            | "qwen"
-            | "zhipu"
-            | "wenxin"
-            | "ollama"
-            | "openrouter"
-            | "groq"
-            | "mistral"
-            | "together"
-            | "fireworks"
-            | "cohere"
-            | "moonshot"
-            | "minimax"
-            | "baichuan"
-            | "stepfun"
-            | "mimo"
-            | "vllm" => name.to_lowercase(),
+            "openai" | "anthropic" | "deepseek" | "qwen" | "zhipu" | "wenxin" | "ollama"
+            | "openrouter" | "groq" | "mistral" | "together" | "fireworks" | "cohere"
+            | "moonshot" | "minimax" | "baichuan" | "stepfun" | "mimo" | "vllm" => {
+                name.to_lowercase()
+            }
             "lmstudio" | "custom_openai" | "custom" => "openai".to_string(),
             "custom_anthropic" => "anthropic".to_string(),
             other => other.to_lowercase(),
@@ -1375,7 +1423,9 @@ impl AppState {
         let mut config = match provider_type.to_lowercase().as_str() {
             // v1.0.284 修复：自定义 OpenAI 兼容提供商（provider_type 为 custom/custom_openai/lmstudio）
             // 在编辑保存后仍能按 OpenAI 兼容协议路由，避免此前"编辑后提供商失效"的问题。
-            "openai" | "mimo" | "custom" | "custom_openai" | "lmstudio" => ProviderConfig::openai(api_key),
+            "openai" | "mimo" | "custom" | "custom_openai" | "lmstudio" => {
+                ProviderConfig::openai(api_key)
+            }
             "anthropic" => ProviderConfig::anthropic(api_key),
             "deepseek" => ProviderConfig::deepseek(api_key),
             "qwen" => ProviderConfig::qwen(api_key),
@@ -1488,12 +1538,22 @@ impl AppState {
         }
 
         for entry in entries {
-            let ProviderEntryInfo { name, provider_type, model, base_url, available_models } = entry;
+            let ProviderEntryInfo {
+                name,
+                provider_type,
+                model,
+                base_url,
+                available_models,
+            } = entry;
             let api_key = config.get_api_key(&name);
             let secret_key = config.api_keys.get(&format!("{}_secret", name)).cloned();
-            let Some(mut provider_config) =
-                Self::build_provider_config(&provider_type, &model, api_key, secret_key, &available_models)
-            else {
+            let Some(mut provider_config) = Self::build_provider_config(
+                &provider_type,
+                &model,
+                api_key,
+                secret_key,
+                &available_models,
+            ) else {
                 continue;
             };
             if let Some(url) = base_url {
@@ -1507,7 +1567,12 @@ impl AppState {
                         _ => None,
                     };
                     router.add_provider(&name, provider, route_config);
-                    tracing::info!("已注册提供商: {} (类型: {}, 模型: {})", name, provider_type, model);
+                    tracing::info!(
+                        "已注册提供商: {} (类型: {}, 模型: {})",
+                        name,
+                        provider_type,
+                        model
+                    );
                 }
                 Err(e) => {
                     tracing::warn!("重建路由器时注册提供商 {} 失败: {}", name, e);
@@ -1533,12 +1598,16 @@ impl AppState {
                         // 仅当用户未显式配置时才自动检测：
                         // - simple 优先选择带有 "flash" / "mini" / "turbo" / "haiku" 的轻量模型
                         if auto_simple.is_empty() {
-                            auto_simple = models.iter()
+                            auto_simple = models
+                                .iter()
                                 .find(|m| {
                                     let ml = m.to_lowercase();
-                                    ml.contains("flash") || ml.contains("mini")
-                                        || ml.contains("turbo") || ml.contains("haiku")
-                                        || ml.contains("speed") || ml.contains("air")
+                                    ml.contains("flash")
+                                        || ml.contains("mini")
+                                        || ml.contains("turbo")
+                                        || ml.contains("haiku")
+                                        || ml.contains("speed")
+                                        || ml.contains("air")
                                 })
                                 .or_else(|| models.iter().find(|m| m.as_str() != primary.as_str()))
                                 .cloned()
@@ -1568,7 +1637,9 @@ impl AppState {
             };
             tracing::info!(
                 "已为路由器设置 RouterConfig: simple={}, medium={}, complex={}",
-                route_cfg.simple_model, route_cfg.medium_model, route_cfg.complex_model
+                route_cfg.simple_model,
+                route_cfg.medium_model,
+                route_cfg.complex_model
             );
             router.set_router_config(route_cfg);
         }
@@ -1685,7 +1756,10 @@ fn clean_chat_messages(messages: Vec<ModelChatMessage>) -> Vec<ModelChatMessage>
 /// UI 线程，不阻塞窗口交互。
 const COMPACT_SESSION_SIZE_THRESHOLD: u64 = 5 * 1024 * 1024; // 5MB 以上的会话文件疑似事件账本膨胀，需要压缩
 async fn compact_large_session_files(store: Arc<SessionStore>, _sessions_dir: &std::path::Path) {
-    match store.compact_oversized(COMPACT_SESSION_SIZE_THRESHOLD).await {
+    match store
+        .compact_oversized(COMPACT_SESSION_SIZE_THRESHOLD)
+        .await
+    {
         Ok(compacted) => {
             if !compacted.is_empty() {
                 tracing::info!("已后台压缩超大历史会话: {}", compacted.join(", "));
@@ -1779,11 +1853,21 @@ async fn persist_session_snapshot(
         created_at: existing.as_ref().map(|d| d.created_at).unwrap_or(now),
         updated_at: now,
         status,
-        config: existing.as_ref().map(|d| d.config.clone()).unwrap_or_default(),
+        config: existing
+            .as_ref()
+            .map(|d| d.config.clone())
+            .unwrap_or_default(),
         messages: messages_snapshot,
-        snapshots: existing.as_ref().map(|d| d.snapshots.clone()).unwrap_or_default(),
+        snapshots: existing
+            .as_ref()
+            .map(|d| d.snapshots.clone())
+            .unwrap_or_default(),
         snapshot_index: existing.as_ref().map(|d| d.snapshot_index).unwrap_or(0),
-        events: if events_snapshot.is_empty() { None } else { Some(clean_persist_events(events_snapshot)) },
+        events: if events_snapshot.is_empty() {
+            None
+        } else {
+            Some(clean_persist_events(events_snapshot))
+        },
         parent_session_id: existing.as_ref().and_then(|d| d.parent_session_id.clone()),
         agent_loop_state: None,
         model: existing.as_ref().and_then(|d| d.model.clone()),
@@ -1825,10 +1909,13 @@ async fn send_message(
                 model: model.clone(),
             });
             tracing::info!("推理中，消息已入队（位置 {}）：{}", queue_position, message);
-            let _ = app_handle.emit("message-queued", serde_json::json!({
-                "message": message,
-                "queue_position": queue_position
-            }));
+            let _ = app_handle.emit(
+                "message-queued",
+                serde_json::json!({
+                    "message": message,
+                    "queue_position": queue_position
+                }),
+            );
             return Ok(format!("queued:{}", queue_position));
         }
     };
@@ -1886,10 +1973,7 @@ async fn send_message(
                 None
             }
         };
-        let created_at = existing_data
-            .as_ref()
-            .map(|d| d.created_at)
-            .unwrap_or(now);
+        let created_at = existing_data.as_ref().map(|d| d.created_at).unwrap_or(now);
         let mut session_config = existing_data
             .as_ref()
             .map(|d| d.config.clone())
@@ -1925,8 +2009,12 @@ async fn send_message(
                 .as_ref()
                 .and_then(|d| d.agent_loop_state.clone()),
             model: existing_data.as_ref().and_then(|d| d.model.clone()),
-            interrupt_reason: existing_data.as_ref().and_then(|d| d.interrupt_reason.clone()),
-            context_snapshot: existing_data.as_ref().and_then(|d| d.context_snapshot.clone()),
+            interrupt_reason: existing_data
+                .as_ref()
+                .and_then(|d| d.interrupt_reason.clone()),
+            context_snapshot: existing_data
+                .as_ref()
+                .and_then(|d| d.context_snapshot.clone()),
             iteration_count: *state.current_iteration_count.read().await,
             tool_call_decisions: state.current_tool_call_decisions.read().await.clone(),
         };
@@ -1941,7 +2029,10 @@ async fn send_message(
     // M7: 保留历史事件——从已保存的会话文件加载历史事件，追加到 current_events 中，
     // 避免只保存最新一轮事件导致重新打开 App 时只显示最新一轮对话。
     let collected_events: Arc<RwLock<Vec<AgentStreamEvent>>> = state.current_events.clone();
-    let loaded_events = state.session_store.load(&session_id).await
+    let loaded_events = state
+        .session_store
+        .load(&session_id)
+        .await
         .ok()
         .and_then(|d| d.events)
         .unwrap_or_default();
@@ -2154,7 +2245,10 @@ async fn send_message(
             // 如果前端指定了模型，设置 user_override 让路由器优先使用该模型
             if let Some(ref model_name) = model {
                 cloned_router.set_user_override(Some(model_name.clone()));
-                tracing::info!("已设置路由器 user_override 为用户选择的模型: {}", model_name);
+                tracing::info!(
+                    "已设置路由器 user_override 为用户选择的模型: {}",
+                    model_name
+                );
             }
             agent.set_router(cloned_router);
         }
@@ -2196,7 +2290,9 @@ async fn send_message(
         let project_root = std::path::PathBuf::from(&project_root_str);
         match CheckpointManager::default_path(project_root) {
             Ok(cp_manager) => {
-                let callback = Arc::new(cncoder_core::checkpoint::CheckpointCallbackWrapper::new(cp_manager));
+                let callback = Arc::new(cncoder_core::checkpoint::CheckpointCallbackWrapper::new(
+                    cp_manager,
+                ));
                 // 存入 AppState 供 DiffViewer 等功能访问
                 {
                     let mut cp = state.checkpoint_callback.write().await;
@@ -2212,13 +2308,15 @@ async fn send_message(
         // 设置上下文记忆 Checkpoint 管理器（对标 MiMo-Code 的 checkpoint 记忆系统）
         // 在上下文压缩时将 LLM 摘要保存到 .cncoder/checkpoint.md，
         // 在上下文重建时注入到系统提示，实现跨压缩周期的信息保留
-        let memory_cp = cncoder_core::context::CheckpointManager::new(std::path::Path::new(&project_root_str));
+        let memory_cp =
+            cncoder_core::context::CheckpointManager::new(std::path::Path::new(&project_root_str));
         agent.set_memory_checkpoint(memory_cp);
-
     }
 
     // 设置 MCP 客户端（共享，使 MCP 工具可用）
-    agent.set_mcp_clients_shared(state.mcp_clients.clone()).await;
+    agent
+        .set_mcp_clients_shared(state.mcp_clients.clone())
+        .await;
 
     // 设置 Hook 管理器（使 Agent Loop 在关键生命周期点触发 Hooks）
     {
@@ -2306,7 +2404,10 @@ async fn send_message(
         let mut tx = state.user_input_tx.write().await;
         *tx = user_input_sender.clone();
     }
-    state.feishu_bridge.set_user_input_tx(user_input_sender).await;
+    state
+        .feishu_bridge
+        .set_user_input_tx(user_input_sender)
+        .await;
 
     // 在后台运行 Agent
     let app_handle_clone = app_handle.clone();
@@ -2410,19 +2511,26 @@ async fn send_message(
         // 注意：agent_timeout_secs 与 inference_timeout_secs 解耦——
         // 后者保护单次 LLM 调用（默认 120s），前者保护整个 agent.run()（默认 1800s）。
         let agent_run = async move {
-            tracing::info!("Agent 任务开始执行，消息长度: {} 字符，静止超时: {}s，外层兜底: {}s", effective_message.len(), agent_timeout_secs, agent_outer_timeout_secs);
+            tracing::info!(
+                "Agent 任务开始执行，消息长度: {} 字符，静止超时: {}s，外层兜底: {}s",
+                effective_message.len(),
+                agent_timeout_secs,
+                agent_outer_timeout_secs
+            );
             let timeout = tokio::time::Duration::from_secs(agent_outer_timeout_secs);
             let result = tokio::time::timeout(
                 timeout,
-                AssertUnwindSafe(agent.run(effective_message.clone()))
-                    .catch_unwind(),
+                AssertUnwindSafe(agent.run(effective_message.clone())).catch_unwind(),
             )
             .await;
             // 通知 event_consume：agent 已完成，进入排空模式
             let _ = done_tx.send(());
             match result {
                 Ok(Ok(r)) => {
-                    tracing::info!("Agent 运行完成，结果: {}", if r.is_ok() { "成功" } else { "失败" });
+                    tracing::info!(
+                        "Agent 运行完成，结果: {}",
+                        if r.is_ok() { "成功" } else { "失败" }
+                    );
                     let _ = result_tx.send(r);
                 }
                 Ok(Err(panic)) => {
@@ -2434,12 +2542,16 @@ async fn send_message(
                         "未知 panic 类型".to_string()
                     };
                     tracing::error!("Agent 运行 panic: {}", msg);
-                    let _ = result_tx.send(Err(cncoder_core::error::CoreError::Internal(
-                        format!("Agent 运行时发生 panic: {}", msg),
-                    )));
+                    let _ = result_tx.send(Err(cncoder_core::error::CoreError::Internal(format!(
+                        "Agent 运行时发生 panic: {}",
+                        msg
+                    ))));
                 }
                 Err(_) => {
-                    tracing::error!("Agent 运行异常挂死（外层兜底 {}s 触发）", agent_outer_timeout_secs);
+                    tracing::error!(
+                        "Agent 运行异常挂死（外层兜底 {}s 触发）",
+                        agent_outer_timeout_secs
+                    );
                     let _ = result_tx.send(Err(cncoder_core::error::CoreError::Internal(
                         format!("Agent 运行异常挂死（超过外层兜底 {} 秒），任务已终止。若任务确实还在推进，请增加 agent_timeout_secs 配置或拆分任务。", agent_outer_timeout_secs),
                     )));
@@ -2623,7 +2735,9 @@ async fn send_message(
 
         // 获取运行结果
         let result = result_rx.await.unwrap_or_else(|_| {
-            Err(cncoder_core::error::CoreError::Internal("Agent 运行结果获取失败".to_string()))
+            Err(cncoder_core::error::CoreError::Internal(
+                "Agent 运行结果获取失败".to_string(),
+            ))
         });
 
         // 处理 Agent 运行结果
@@ -2743,7 +2857,8 @@ async fn send_message(
                 drop(queue); // 释放队列锁
                 tracing::info!(
                     "推理完成，自动处理队列中的下一条消息（剩余 {} 条）：{}",
-                    remaining, next_msg.message
+                    remaining,
+                    next_msg.message
                 );
                 let _ = app_handle_for_queue.emit(
                     "process-queued-message",
@@ -2787,9 +2902,7 @@ async fn get_pending_messages(
 
 /// E4: 清空待处理消息队列
 #[tauri::command]
-async fn clear_pending_messages(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<usize, String> {
+async fn clear_pending_messages(state: tauri::State<'_, Arc<AppState>>) -> Result<usize, String> {
     let mut queue = state.pending_messages.lock().await;
     let count = queue.len();
     queue.clear();
@@ -2826,7 +2939,15 @@ async fn stop_inference(
     state: tauri::State<'_, Arc<AppState>>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    tracing::info!("收到停止推理请求，会话: {}", state.current_session_id.read().await.clone().unwrap_or_default());
+    tracing::info!(
+        "收到停止推理请求，会话: {}",
+        state
+            .current_session_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default()
+    );
     // 先取出句柄并释放锁，避免嵌套锁获取导致死锁
     let handle_to_abort = {
         let mut handle_guard = state.agent_handle.write().await;
@@ -2844,9 +2965,7 @@ async fn stop_inference(
 
         // 先触发取消令牌：让 WaitingApproval 的 tokio::select! 优雅退出
         // 若 agent 正阻塞在 approval_rx.recv().await，token.cancel() 会立即唤醒
-        let cancel_token = {
-            state.cancel_token.write().await.take()
-        };
+        let cancel_token = { state.cancel_token.write().await.take() };
         if let Some(token) = &cancel_token {
             token.cancel();
         }
@@ -2982,7 +3101,12 @@ async fn set_session_interrupt(
     state: tauri::State<'_, Arc<AppState>>,
     reason: String,
 ) -> Result<(), String> {
-    let session_id = state.current_session_id.read().await.clone().unwrap_or_default();
+    let session_id = state
+        .current_session_id
+        .read()
+        .await
+        .clone()
+        .unwrap_or_default();
     if session_id.is_empty() {
         return Ok(());
     }
@@ -3042,10 +3166,7 @@ async fn list_subagents(
 
 /// 取消指定子代理
 #[tauri::command]
-async fn cancel_subagent(
-    id: String,
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<(), String> {
+async fn cancel_subagent(id: String, state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
     // 先 clone Arc 释放读锁，避免跨 cancel().await 持有外层锁（cancel 内部获取 active_agents 写锁）
     let mgr = {
         let mgr_guard = state.subagent_manager.read().await;
@@ -3056,7 +3177,6 @@ async fn cancel_subagent(
     };
     mgr.cancel(&id).await.map_err(|e| e.to_string())
 }
-
 
 /// 健康检查返回结构
 #[derive(Debug, Clone, serde::Serialize)]
@@ -3134,9 +3254,7 @@ async fn health_check(
             //    （且 available_models 非空），则使用 available_models 的第一个模型
             let model = if let Some(m) = model {
                 m
-            } else if !available_models.is_empty()
-                && !available_models.contains(&default_model)
-            {
+            } else if !available_models.is_empty() && !available_models.contains(&default_model) {
                 tracing::warn!(
                     "健康检查: default_model '{}' 不在 available_models {:?} 中，改用 '{}'",
                     default_model,
@@ -3148,15 +3266,12 @@ async fn health_check(
                 default_model
             };
 
-            let request = ChatRequest::new(
-                &model,
-                vec![ModelChatMessage::user("ping")],
-            )
-            // R21-FIX-003: health_check 使用 max_tokens=1 可能导致某些 OpenAI 兼容提供商
-            // （如 minimax-m2.5、GLM-5-Base 等）拒绝请求或返回异常，
-            // 因为它们对极小 max_tokens 有限制或存在 bug。
-            // 改为 10，与 provider_doctor.rs 中的测试一致，确保兼容性。
-            .with_max_tokens(10);
+            let request = ChatRequest::new(&model, vec![ModelChatMessage::user("ping")])
+                // R21-FIX-003: health_check 使用 max_tokens=1 可能导致某些 OpenAI 兼容提供商
+                // （如 minimax-m2.5、GLM-5-Base 等）拒绝请求或返回异常，
+                // 因为它们对极小 max_tokens 有限制或存在 bug。
+                // 改为 10，与 provider_doctor.rs 中的测试一致，确保兼容性。
+                .with_max_tokens(10);
             match provider.chat(request).await {
                 Ok(resp) => {
                     // R21-FIX-003: 判断"连接是否可用"应以是否成功拿到合法的模型响应为准，
@@ -3175,7 +3290,8 @@ async fn health_check(
                     } else {
                         tracing::warn!(
                             "健康检查返回了空 choices (provider={}, model={})",
-                            provider_name, model
+                            provider_name,
+                            model
                         );
                         Ok(HealthCheckResult {
                             connected: false,
@@ -3187,7 +3303,12 @@ async fn health_check(
                 }
                 Err(e) => {
                     let err_str = e.to_string();
-                    tracing::warn!("健康检查失败 (provider={}, model={}): {}", provider_name, model, err_str);
+                    tracing::warn!(
+                        "健康检查失败 (provider={}, model={}): {}",
+                        provider_name,
+                        model,
+                        err_str
+                    );
                     Ok(HealthCheckResult {
                         connected: false,
                         error: Some(err_str),
@@ -3225,15 +3346,15 @@ async fn optimize_prompt(
         .ok_or_else(|| "无法获取默认模型提供商，请检查配置".to_string())?;
 
     let cfg = provider.config();
-    let model = if !cfg.available_models.is_empty()
-        && !cfg.available_models.contains(&cfg.default_model)
-    {
-        cfg.available_models[0].clone()
-    } else {
-        cfg.default_model.clone()
-    };
+    let model =
+        if !cfg.available_models.is_empty() && !cfg.available_models.contains(&cfg.default_model) {
+            cfg.available_models[0].clone()
+        } else {
+            cfg.default_model.clone()
+        };
 
-    let system_prompt = "你是一位提示词工程专家。请将用户提供的原始提示词优化为更清晰、更具体、更有效的版本。\
+    let system_prompt =
+        "你是一位提示词工程专家。请将用户提供的原始提示词优化为更清晰、更具体、更有效的版本。\
 要求：\n\
 1. 保留用户原始意图，不改变核心诉求，不擅自扩大或缩小范围\n\
 2. 补充必要的上下文、约束条件、角色定义和输出格式要求，让模型明确该做什么、不该做什么\n\
@@ -3289,10 +3410,7 @@ async fn chat(
     }
 
     let model = request.model.unwrap_or_else(|| "default".to_string());
-    let chat_request = ChatRequest::new(
-        &model,
-        vec![ModelChatMessage::user(&request.message)],
-    );
+    let chat_request = ChatRequest::new(&model, vec![ModelChatMessage::user(&request.message)]);
 
     match router.route_and_chat(&request.message, chat_request).await {
         Ok(response) => {
@@ -3336,7 +3454,6 @@ async fn inline_completion(
     let end_line = (cursor_line + context_lines / 2).min(lines.len());
     let context = lines[start_line..end_line].join("\n");
 
-
     let prompt = format!(
         "你是一名 {} 编程助手。请根据以下光标位置的上下文，只给出接下来要补全的代码片段，不要解释，不要重复已有内容。\n\n文件: {}\n上下文:\n{}{}\n\n光标位于第 {} 行第 {} 列。请只输出补全代码:",
         language,
@@ -3347,12 +3464,9 @@ async fn inline_completion(
         request.cursor_column + 1
     );
 
-    let chat_request = ChatRequest::new(
-        "default",
-        vec![ModelChatMessage::user(&prompt)],
-    )
-    .with_max_tokens(256)
-    .with_temperature(0.2);
+    let chat_request = ChatRequest::new("default", vec![ModelChatMessage::user(&prompt)])
+        .with_max_tokens(256)
+        .with_temperature(0.2);
 
     let start = std::time::Instant::now();
 
@@ -3372,11 +3486,7 @@ async fn inline_completion(
                         if let Some(first_model) = models.first() {
                             let mut req = chat_request.clone();
                             req.model = first_model.clone();
-                            tracing::info!(
-                                "内联补全使用快速模型: {} / {}",
-                                name,
-                                first_model
-                            );
+                            tracing::info!("内联补全使用快速模型: {} / {}", name, first_model);
                             match provider.chat(req).await {
                                 Ok(response) => {
                                     let completion = response
@@ -3393,11 +3503,7 @@ async fn inline_completion(
                                     });
                                 }
                                 Err(e) => {
-                                    tracing::warn!(
-                                        "快速补全模型 {} 失败，尝试下一个: {}",
-                                        name,
-                                        e
-                                    );
+                                    tracing::warn!("快速补全模型 {} 失败，尝试下一个: {}", name, e);
                                     continue;
                                 }
                             }
@@ -3454,7 +3560,10 @@ async fn inline_edit(
         return Err("未配置模型提供商".to_string());
     }
 
-    let language = request.language.as_deref().map(|l| l.to_string())
+    let language = request
+        .language
+        .as_deref()
+        .map(|l| l.to_string())
         .unwrap_or_else(|| {
             std::path::Path::new(&request.file_path)
                 .extension()
@@ -3467,12 +3576,9 @@ async fn inline_edit(
         language, request.instruction, request.selected_text
     );
 
-    let chat_request = ChatRequest::new(
-        "default",
-        vec![ModelChatMessage::user(&prompt)],
-    )
-    .with_max_tokens(2048)
-    .with_temperature(0.3);
+    let chat_request = ChatRequest::new("default", vec![ModelChatMessage::user(&prompt)])
+        .with_max_tokens(2048)
+        .with_temperature(0.3);
 
     match router.route_and_chat(&prompt, chat_request).await {
         Ok(response) => {
@@ -3512,11 +3618,24 @@ async fn lint_file(
         .to_string();
 
     let (linter, args): (String, Vec<String>) = match ext.as_str() {
-        "rs" => ("cargo".to_string(), vec!["clippy".to_string(), "--message-format=json".to_string()]),
+        "rs" => (
+            "cargo".to_string(),
+            vec!["clippy".to_string(), "--message-format=json".to_string()],
+        ),
         // R3b-13: 此前 tsc 未传文件路径，会检查整个项目所有 TS 文件，
         // 与 lint_file 单文件语义不符且耗时过长。改为只检查目标文件。
-        "ts" | "tsx" => ("npx".to_string(), vec!["tsc".to_string(), "--noEmit".to_string(), path.clone()]),
-        "py" => ("ruff".to_string(), vec!["check".to_string(), "--format=json".to_string(), path.clone()]),
+        "ts" | "tsx" => (
+            "npx".to_string(),
+            vec!["tsc".to_string(), "--noEmit".to_string(), path.clone()],
+        ),
+        "py" => (
+            "ruff".to_string(),
+            vec![
+                "check".to_string(),
+                "--format=json".to_string(),
+                path.clone(),
+            ],
+        ),
         "go" => ("go".to_string(), vec!["vet".to_string(), path.clone()]),
         _ => return Ok(Vec::new()),
     };
@@ -3565,7 +3684,10 @@ fn parse_cargo_clippy(output: &str) -> Vec<DiagnosticInfo> {
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(line) {
             if json.get("reason").and_then(|r| r.as_str()) == Some("compiler-message") {
                 if let Some(msg) = json.get("message") {
-                    let level = msg.get("level").and_then(|l| l.as_str()).unwrap_or("warning");
+                    let level = msg
+                        .get("level")
+                        .and_then(|l| l.as_str())
+                        .unwrap_or("warning");
                     let message = msg.get("message").and_then(|m| m.as_str()).unwrap_or("");
                     let code = msg
                         .get("code")
@@ -3575,10 +3697,23 @@ fn parse_cargo_clippy(output: &str) -> Vec<DiagnosticInfo> {
                     if let Some(spans) = msg.get("spans").and_then(|s| s.as_array()) {
                         for span in spans {
                             if span.get("is_primary").and_then(|p| p.as_bool()) == Some(true) {
-                                let line = span.get("line_start").and_then(|l| l.as_u64()).unwrap_or(1) as u32;
-                                let column = span.get("column_start").and_then(|c| c.as_u64()).unwrap_or(1) as u32;
-                                let end_line = span.get("line_end").and_then(|l| l.as_u64()).unwrap_or(line as u64) as u32;
-                                let end_column = span.get("column_end").and_then(|c| c.as_u64()).unwrap_or(column as u64) as u32;
+                                let line =
+                                    span.get("line_start").and_then(|l| l.as_u64()).unwrap_or(1)
+                                        as u32;
+                                let column =
+                                    span.get("column_start")
+                                        .and_then(|c| c.as_u64())
+                                        .unwrap_or(1) as u32;
+                                let end_line = span
+                                    .get("line_end")
+                                    .and_then(|l| l.as_u64())
+                                    .unwrap_or(line as u64)
+                                    as u32;
+                                let end_column = span
+                                    .get("column_end")
+                                    .and_then(|c| c.as_u64())
+                                    .unwrap_or(column as u64)
+                                    as u32;
                                 let severity = match level {
                                     "error" => "error",
                                     "warning" => "warning",
@@ -3653,10 +3788,19 @@ fn parse_ruff(output: &str) -> Vec<DiagnosticInfo> {
                 let line = location.get("row").and_then(|l| l.as_u64()).unwrap_or(1) as u32;
                 let column = location.get("column").and_then(|c| c.as_u64()).unwrap_or(1) as u32;
                 let end_location = item.get("end_location").unwrap_or(&serde_json::Value::Null);
-                let end_line = end_location.get("row").and_then(|l| l.as_u64()).unwrap_or(line as u64) as u32;
-                let end_column = end_location.get("column").and_then(|c| c.as_u64()).unwrap_or(column as u64) as u32;
+                let end_line = end_location
+                    .get("row")
+                    .and_then(|l| l.as_u64())
+                    .unwrap_or(line as u64) as u32;
+                let end_column = end_location
+                    .get("column")
+                    .and_then(|c| c.as_u64())
+                    .unwrap_or(column as u64) as u32;
                 let message = item.get("message").and_then(|m| m.as_str()).unwrap_or("");
-                let code = item.get("code").and_then(|c| c.as_str()).map(|s| s.to_string());
+                let code = item
+                    .get("code")
+                    .and_then(|c| c.as_str())
+                    .map(|s| s.to_string());
                 let severity = match item.get("severity").and_then(|s| s.as_str()) {
                     Some("E") | Some("error") => "error",
                     _ => "warning",
@@ -3687,7 +3831,11 @@ fn parse_go_vet(output: &str) -> Vec<DiagnosticInfo> {
             let line_num = parts[1].trim().parse::<u32>().unwrap_or(1);
             let col = parts[2].trim().parse::<u32>().unwrap_or(1);
             let message = parts[3].trim();
-            let severity = if message.contains("error") { "error" } else { "warning" };
+            let severity = if message.contains("error") {
+                "error"
+            } else {
+                "warning"
+            };
             diagnostics.push(DiagnosticInfo {
                 severity: severity.to_string(),
                 message: message.to_string(),
@@ -3702,7 +3850,6 @@ fn parse_go_vet(output: &str) -> Vec<DiagnosticInfo> {
     }
     diagnostics
 }
-
 
 #[tauri::command]
 async fn replace_in_files(
@@ -3748,8 +3895,8 @@ async fn replace_in_files(
 
     // 文件过滤
     if let Some(fp) = file_pattern {
-        let glob_pattern = glob::Pattern::new(&fp)
-            .map_err(|e| format!("无效文件过滤模式: {}", e))?;
+        let glob_pattern =
+            glob::Pattern::new(&fp).map_err(|e| format!("无效文件过滤模式: {}", e))?;
         previews.retain(|p| {
             let name = std::path::Path::new(&p.file_path)
                 .file_name()
@@ -3833,12 +3980,28 @@ async fn format_file(
 
     let validated_str = validated.to_string_lossy().to_string();
     let (formatter, args): (String, Vec<String>) = match ext.as_str() {
-        "rs" => ("rustfmt".to_string(), vec!["--emit".to_string(), "stdout".to_string(), validated_str.clone()]),
+        "rs" => (
+            "rustfmt".to_string(),
+            vec![
+                "--emit".to_string(),
+                "stdout".to_string(),
+                validated_str.clone(),
+            ],
+        ),
         "ts" | "tsx" | "js" | "jsx" => (
             "npx".to_string(),
-            vec!["--yes".to_string(), "prettier".to_string(), "--parser".to_string(), ext_to_prettier_parser(&ext), validated_str.clone()],
+            vec![
+                "--yes".to_string(),
+                "prettier".to_string(),
+                "--parser".to_string(),
+                ext_to_prettier_parser(&ext),
+                validated_str.clone(),
+            ],
         ),
-        "py" => ("python".to_string(), vec!["-m".to_string(), "black".to_string(), "-".to_string()]),
+        "py" => (
+            "python".to_string(),
+            vec!["-m".to_string(), "black".to_string(), "-".to_string()],
+        ),
         "go" => ("gofmt".to_string(), vec![validated_str.clone()]),
         _ => return Ok(None),
     };
@@ -3943,18 +4106,19 @@ async fn list_directory(
     let validated = validate_path_within_root(&path, &project_root, true).await?;
     let mut entries = Vec::new();
     let ignore_dirs = [
-        ".git", "node_modules", "target", "__pycache__", ".vs", "dist",
+        ".git",
+        "node_modules",
+        "target",
+        "__pycache__",
+        ".vs",
+        "dist",
     ];
 
     let mut read_dir = tokio::fs::read_dir(&validated)
         .await
         .map_err(|e| format!("读取目录失败: {}", e))?;
 
-    while let Some(entry) = read_dir
-        .next_entry()
-        .await
-        .map_err(|e| e.to_string())?
-    {
+    while let Some(entry) = read_dir.next_entry().await.map_err(|e| e.to_string())? {
         let name = entry.file_name().to_string_lossy().to_string();
         if ignore_dirs.contains(&name.as_str()) {
             continue;
@@ -4030,9 +4194,24 @@ fn walk_project_files(
         return;
     };
     let ignored = [
-        "target", "node_modules", ".git", "dist", "__pycache__",
-        ".venv", "venv", "env", ".tox", ".cache", "coverage", ".next",
-        ".nuxt", "out", "vendor", ".idea", ".vscode", ".cncoder",
+        "target",
+        "node_modules",
+        ".git",
+        "dist",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "env",
+        ".tox",
+        ".cache",
+        "coverage",
+        ".next",
+        ".nuxt",
+        "out",
+        "vendor",
+        ".idea",
+        ".vscode",
+        ".cncoder",
     ];
     for entry in entries.flatten() {
         if results.len() >= max {
@@ -4055,7 +4234,6 @@ fn walk_project_files(
         }
     }
 }
-
 
 #[tauri::command]
 async fn read_file_content(
@@ -4086,10 +4264,7 @@ async fn read_file_content(
 
 /// 读取文件（兼容旧前端接口）
 #[tauri::command]
-async fn read_file(
-    state: tauri::State<'_, Arc<AppState>>,
-    path: String,
-) -> Result<String, String> {
+async fn read_file(state: tauri::State<'_, Arc<AppState>>, path: String) -> Result<String, String> {
     read_file_content(state, path).await
 }
 
@@ -4112,7 +4287,10 @@ async fn start_preview_server(
         .await
         .map_err(|e| format!("预览文件不存在或不可读: {}", e))?;
     if !metadata.is_file() {
-        return Err(format!("仅支持预览文件，给定路径不是文件: {}", validated.display()));
+        return Err(format!(
+            "仅支持预览文件，给定路径不是文件: {}",
+            validated.display()
+        ));
     }
     let fext = validated
         .extension()
@@ -4141,8 +4319,8 @@ async fn start_preview_server(
         .port();
 
     // 仅服务该 html 所在目录；fallback 到该目录，相对资源可正确加载
-    let serve_dir = tower_http::services::ServeDir::new(&server_root)
-        .append_index_html_on_directories(true);
+    let serve_dir =
+        tower_http::services::ServeDir::new(&server_root).append_index_html_on_directories(true);
     let app = axum::Router::new().fallback_service(serve_dir);
     let task = tauri::async_runtime::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -4156,7 +4334,12 @@ async fn start_preview_server(
     }
     *guard = Some(PreviewServerHandle { task });
 
-    tracing::info!("已启动 HTML 预览服务器: http://127.0.0.1:{}/{} (root={})", port, file_name, server_root.display());
+    tracing::info!(
+        "已启动 HTML 预览服务器: http://127.0.0.1:{}/{} (root={})",
+        port,
+        file_name,
+        server_root.display()
+    );
     Ok(format!("http://127.0.0.1:{}", port))
 }
 
@@ -4215,10 +4398,7 @@ async fn write_file(
 ///
 /// 前端 FileTree 组件使用此命令创建新文件夹。
 #[tauri::command]
-async fn create_dir(
-    state: tauri::State<'_, Arc<AppState>>,
-    path: String,
-) -> Result<(), String> {
+async fn create_dir(state: tauri::State<'_, Arc<AppState>>, path: String) -> Result<(), String> {
     let project_root = get_project_root(&state).await;
     let validated = validate_path_within_root(&path, &project_root, false).await?;
     tokio::fs::create_dir_all(&validated)
@@ -4230,10 +4410,7 @@ async fn create_dir(
 ///
 /// 前端 FileTree 组件使用此命令删除文件或文件夹。
 #[tauri::command]
-async fn delete_file(
-    state: tauri::State<'_, Arc<AppState>>,
-    path: String,
-) -> Result<(), String> {
+async fn delete_file(state: tauri::State<'_, Arc<AppState>>, path: String) -> Result<(), String> {
     let project_root = get_project_root(&state).await;
     let validated = validate_path_within_root(&path, &project_root, true).await?;
     let meta = tokio::fs::metadata(&validated)
@@ -4287,7 +4464,10 @@ async fn copy_entry(
     if meta.is_dir() {
         // 递归复制目录
         tokio::task::spawn_blocking(move || {
-            copy_dir_recursive(std::path::Path::new(&validated_src), std::path::Path::new(&validated_dest))
+            copy_dir_recursive(
+                std::path::Path::new(&validated_src),
+                std::path::Path::new(&validated_dest),
+            )
         })
         .await
         .map_err(|e| format!("复制任务失败: {}", e))?
@@ -4372,9 +4552,8 @@ async fn open_path_external(path: String) -> Result<(), String> {
         // start "" "path"：交给系统默认关联应用打开；引号包裹路径避免空格/特殊字符问题
         cmd.args(["/c", "start", "", &path])
             .creation_flags(CREATE_NO_WINDOW);
-        cmd.spawn().map_err(|e| {
-            format!("调用系统默认应用打开失败（可能没有关联的应用程序）: {}", e)
-        })?;
+        cmd.spawn()
+            .map_err(|e| format!("调用系统默认应用打开失败（可能没有关联的应用程序）: {}", e))?;
         Ok(())
     }
 
@@ -4573,9 +4752,7 @@ fn get_version() -> String {
 
 /// 获取配置
 #[tauri::command]
-async fn get_config(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<AppConfig, String> {
+async fn get_config(state: tauri::State<'_, Arc<AppState>>) -> Result<AppConfig, String> {
     let config = state.config.read().await;
     let tool_permissions: HashMap<String, String> = config
         .agent
@@ -4633,7 +4810,8 @@ async fn get_config(
             .and_then(|p| p.base_url.clone())
             .unwrap_or_default(),
         extended_thinking_enabled: config.agent.extended_thinking.enabled,
-        thinking_effort_level: format!("{:?}", config.agent.extended_thinking.effort_level).to_lowercase(),
+        thinking_effort_level: format!("{:?}", config.agent.extended_thinking.effort_level)
+            .to_lowercase(),
         auto_lint_after_edit: config.agent.auto_lint_after_edit,
         auto_test_after_edit: config.agent.auto_test_after_edit,
         auto_commit_after_task: config.agent.auto_commit_after_task,
@@ -4714,7 +4892,11 @@ async fn list_configured_providers(
 
     // 过滤掉内部使用的自动选择模型标识符
     let filter_auto_model = |models: &[String]| -> Vec<String> {
-        models.iter().filter(|m| *m != AUTO_MODEL_SELECT).cloned().collect()
+        models
+            .iter()
+            .filter(|m| *m != AUTO_MODEL_SELECT)
+            .cloned()
+            .collect()
     };
 
     // 清洗默认模型：内部标记或空值回退到可用模型列表第一个，
@@ -4748,9 +4930,7 @@ async fn list_configured_providers(
 
     // 兜底：如果 default_provider 不在 providers 列表中，也添加
     let default_provider = config.general.default_provider.clone();
-    if !default_provider.is_empty()
-        && !result.iter().any(|p| p.name == default_provider)
-    {
+    if !default_provider.is_empty() && !result.iter().any(|p| p.name == default_provider) {
         let is_active = active_providers.iter().any(|p| *p == default_provider);
         let available_models = router
             .list_models(&default_provider)
@@ -4784,7 +4964,12 @@ async fn reorder_providers(
     // 按 ordered_names 的顺序重排 providers 列表
     let mut new_providers: Vec<ProviderEntry> = Vec::new();
     for name in &ordered_names {
-        if let Some(pos) = config.general.providers.iter().position(|p| &p.name == name) {
+        if let Some(pos) = config
+            .general
+            .providers
+            .iter()
+            .position(|p| &p.name == name)
+        {
             new_providers.push(config.general.providers[pos].clone());
         }
     }
@@ -4954,7 +5139,12 @@ async fn save_provider(
             (Some(pos), None)
         } else if let Some(orig) = &raw_original {
             // 2) 新名字找不到，但 original_name 存在（编辑改名字场景）
-            let Some(pos) = config.general.providers.iter().position(|p| p.name == *orig) else {
+            let Some(pos) = config
+                .general
+                .providers
+                .iter()
+                .position(|p| p.name == *orig)
+            else {
                 return Err(format!("要编辑的提供商 '{}' 不存在", orig));
             };
             (Some(pos), Some(orig.clone()))
@@ -4990,12 +5180,20 @@ async fn save_provider(
             entry.provider_type = provider_type;
             entry.model = default_model.clone();
             entry.available_models = models;
-            entry.base_url = if base_url.trim().is_empty() { None } else { Some(base_url.trim().to_string()) };
+            entry.base_url = if base_url.trim().is_empty() {
+                None
+            } else {
+                Some(base_url.trim().to_string())
+            };
             // api_key_env: only overwrite if param is Some (pass None from frontend to keep existing),
             //              pass Some("") to explicitly clear.
             if let Some(env_val) = api_key_env.as_ref() {
                 let trimmed = env_val.trim();
-                entry.api_key_env = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+                entry.api_key_env = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
                 // When using env var, clear plaintext api_key to avoid confusion
                 if !trimmed.is_empty() {
                     config.api_keys.remove(&name.to_lowercase());
@@ -5009,8 +5207,15 @@ async fn save_provider(
                 provider_type,
                 model: default_model.clone(),
                 available_models: models,
-                api_key_env: api_key_env.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-                base_url: if base_url.trim().is_empty() { None } else { Some(base_url.trim().to_string()) },
+                api_key_env: api_key_env
+                    .as_ref()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                base_url: if base_url.trim().is_empty() {
+                    None
+                } else {
+                    Some(base_url.trim().to_string())
+                },
                 secret_key_env: None,
                 send_stream_options: false,
             });
@@ -5021,7 +5226,9 @@ async fn save_provider(
     // v1.0.375: api_keys 键统一用小写，修复保存/查找大小写不一致
     if let Some(key) = api_key {
         if !key.trim().is_empty() {
-            config.api_keys.insert(name.to_lowercase(), key.trim().to_string());
+            config
+                .api_keys
+                .insert(name.to_lowercase(), key.trim().to_string());
         }
     }
 
@@ -5111,10 +5318,17 @@ async fn test_connection(
     //   5. 无 key
     let resolved_api_key: Option<String> = if !api_key.trim().is_empty() {
         Some(api_key.trim().to_string())
-    } else if let Some(env_name) = api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    } else if let Some(env_name) = api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         // 与 get_env_var 相同的安全校验：只允许字母/数字/下划线
         if !env_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err(format!("环境变量名非法（仅允许字母、数字、下划线）: {}", env_name));
+            return Err(format!(
+                "环境变量名非法（仅允许字母、数字、下划线）: {}",
+                env_name
+            ));
         }
         // env_var_current 含注册表兜底：刚配置的系统环境变量不重启也能读到
         match cncoder_core::config::CnCoderConfig::env_var_current(env_name) {
@@ -5136,7 +5350,12 @@ async fn test_connection(
             p.provider_type.eq_ignore_ascii_case(&type_lower)
                 || p.name.eq_ignore_ascii_case(&type_lower)
         }) {
-            if let Some(env_name) = entry.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(env_name) = entry
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if let Some(key) = cncoder_core::config::CnCoderConfig::env_var_current(env_name) {
                     tracing::debug!(
                         "test_connection：从 config.providers[{}.api_key_env] 兜底读到 key",
@@ -5145,12 +5364,18 @@ async fn test_connection(
                     Some(key.trim().to_string())
                 } else {
                     // env 没读到 → 尝试明文 api_keys（后端统一用小写存）
-                    config.api_keys.get(&entry.name.to_lowercase()).cloned()
+                    config
+                        .api_keys
+                        .get(&entry.name.to_lowercase())
+                        .cloned()
                         .or_else(|| config.api_keys.get(&entry.name).cloned())
                 }
             } else {
                 // 没指定 api_key_env → 读明文 api_keys
-                config.api_keys.get(&entry.name.to_lowercase()).cloned()
+                config
+                    .api_keys
+                    .get(&entry.name.to_lowercase())
+                    .cloned()
                     .or_else(|| config.api_keys.get(&entry.name).cloned())
             }
         } else {
@@ -5182,13 +5407,14 @@ async fn test_connection(
     }
 
     // 创建临时 provider
-    let provider = create_provider(config)
-        .map_err(|e| format!("创建提供商失败: {}", e))?;
+    let provider = create_provider(config).map_err(|e| format!("创建提供商失败: {}", e))?;
 
     // 构建最小化测试请求
     let request = ChatRequest {
         model: provider.default_model().to_string(),
-        messages: vec![ModelChatMessage::user("Say 'OK' if you can hear me. Respond with only the word OK.")],
+        messages: vec![ModelChatMessage::user(
+            "Say 'OK' if you can hear me. Respond with only the word OK.",
+        )],
         tools: None,
         tool_choice: None,
         max_tokens: Some(16),
@@ -5200,11 +5426,8 @@ async fn test_connection(
     };
 
     // 使用 tokio::time::timeout 限制测试请求时间（15 秒）
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        provider.chat(request),
-    )
-    .await;
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(15), provider.chat(request)).await;
 
     match result {
         Ok(Ok(response)) => {
@@ -5247,7 +5470,11 @@ async fn fetch_provider_models(
     // v1.0.324 / v1.0.375：key 解析与 test_connection 同构——明文 > 显式 env 名 > config 兜底
     let resolved_api_key: Option<String> = if !api_key.trim().is_empty() {
         Some(api_key.trim().to_string())
-    } else if let Some(env_name) = api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    } else if let Some(env_name) = api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if env_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
             cncoder_core::config::CnCoderConfig::env_var_current(env_name)
         } else {
@@ -5260,12 +5487,20 @@ async fn fetch_provider_models(
             p.provider_type.eq_ignore_ascii_case(&provider_type_lower)
                 || p.name.eq_ignore_ascii_case(&provider_type_lower)
         }) {
-            if let Some(env_name) = entry.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(env_name) = entry
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 cncoder_core::config::CnCoderConfig::env_var_current(env_name)
                     .or_else(|| config.api_keys.get(&entry.name.to_lowercase()).cloned())
                     .or_else(|| config.api_keys.get(&entry.name).cloned())
             } else {
-                config.api_keys.get(&entry.name.to_lowercase()).cloned()
+                config
+                    .api_keys
+                    .get(&entry.name.to_lowercase())
+                    .cloned()
                     .or_else(|| config.api_keys.get(&entry.name).cloned())
             }
         } else {
@@ -5324,11 +5559,7 @@ async fn fetch_provider_models(
     }
 
     // 发送请求（10 秒超时）
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        req.send(),
-    )
-    .await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), req.send()).await;
 
     match result {
         Ok(Ok(response)) => {
@@ -5387,8 +5618,7 @@ async fn save_hooks(
     hooks: Vec<cncoder_plugins::Hook>,
 ) -> Result<(), String> {
     // 1. 写入 hooks.json（HookEntry 格式，兼容 compat 层加载）
-    let home_dir = dirs::home_dir()
-        .ok_or_else(|| "无法获取用户主目录".to_string())?;
+    let home_dir = dirs::home_dir().ok_or_else(|| "无法获取用户主目录".to_string())?;
     let hooks_dir = home_dir.join(".cncoder").join("hooks");
     tokio::fs::create_dir_all(&hooks_dir)
         .await
@@ -5411,8 +5641,8 @@ async fn save_hooks(
         })
         .collect();
     let json = serde_json::json!({ "hooks": entries });
-    let json_str = serde_json::to_string_pretty(&json)
-        .map_err(|e| format!("序列化 hooks 失败: {}", e))?;
+    let json_str =
+        serde_json::to_string_pretty(&json).map_err(|e| format!("序列化 hooks 失败: {}", e))?;
     let hooks_path = hooks_dir.join("hooks.json");
     tokio::fs::write(&hooks_path, json_str)
         .await
@@ -5468,9 +5698,7 @@ fn validate_git_arg(arg: &str, kind: &str) -> Result<(), String> {
 
 /// 获取 Git 状态（git status --porcelain=v1）
 #[tauri::command]
-async fn git_status(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<Vec<GitStatusEntry>, String> {
+async fn git_status(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<GitStatusEntry>, String> {
     let project_root = get_project_root(&state).await;
     let output = git_command()
         .args(["status", "--porcelain=v1"])
@@ -5499,10 +5727,7 @@ async fn git_status(
 
 /// 获取文件 diff（git diff --no-color <file>）
 #[tauri::command]
-async fn git_diff(
-    state: tauri::State<'_, Arc<AppState>>,
-    file: String,
-) -> Result<String, String> {
+async fn git_diff(state: tauri::State<'_, Arc<AppState>>, file: String) -> Result<String, String> {
     validate_git_arg(&file, "diff 文件路径")?;
     let project_root = get_project_root(&state).await;
     let output = git_command()
@@ -5516,9 +5741,7 @@ async fn git_diff(
 
 /// 获取工作区所有变更的 diff（git diff --no-color，不含参数）
 #[tauri::command]
-async fn git_diff_all(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<String, String> {
+async fn git_diff_all(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
     let output = git_command()
         .args(["diff", "--no-color"])
@@ -5636,7 +5859,11 @@ async fn git_commit(
 
     // git add
     let mut add_cmd = git_command();
-    add_cmd.arg("add").arg("--").args(&files).current_dir(&project_root);
+    add_cmd
+        .arg("add")
+        .arg("--")
+        .args(&files)
+        .current_dir(&project_root);
     let add_output = add_cmd
         .output()
         .await
@@ -5666,9 +5893,7 @@ async fn git_commit(
 
 /// 获取当前分支名（git branch --show-current）
 #[tauri::command]
-async fn git_branch(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<String, String> {
+async fn git_branch(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
     let output = git_command()
         .args(["branch", "--show-current"])
@@ -5687,9 +5912,7 @@ async fn git_branch(
 
 /// 列出所有本地分支
 #[tauri::command]
-async fn git_branch_list(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<Vec<String>, String> {
+async fn git_branch_list(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<String>, String> {
     let project_root = get_project_root(&state).await;
     let output = git_command()
         .args(["branch", "--format=%(refname:short)"])
@@ -5713,9 +5936,7 @@ async fn git_branch_list(
 
 /// Git push（推送到远程仓库）
 #[tauri::command]
-async fn git_push(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<String, String> {
+async fn git_push(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
     let output = git_command()
         .args(["push"])
@@ -5736,9 +5957,7 @@ async fn git_push(
 
 /// Git pull（从远程仓库拉取）
 #[tauri::command]
-async fn git_pull(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<String, String> {
+async fn git_pull(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
     let output = git_command()
         .args(["pull"])
@@ -5792,7 +6011,12 @@ async fn git_stash(
         "push" => vec!["stash", "push", "-m", "auto-stash"],
         "pop" => vec!["stash", "pop"],
         "drop" => vec!["stash", "drop"],
-        other => return Err(format!("未知 stash 操作 '{}'，支持: list / push / pop / drop", other)),
+        other => {
+            return Err(format!(
+                "未知 stash 操作 '{}'，支持: list / push / pop / drop",
+                other
+            ))
+        }
     };
     let output = git_command()
         .args(&args)
@@ -5810,7 +6034,11 @@ async fn git_stash(
     let stdout = decode_terminal_output(&output.stdout).to_string();
     let stderr = decode_terminal_output(&output.stderr).to_string();
     Ok(if stdout.is_empty() {
-        if stderr.is_empty() { "完成".to_string() } else { stderr }
+        if stderr.is_empty() {
+            "完成".to_string()
+        } else {
+            stderr
+        }
     } else {
         stdout
     })
@@ -5835,7 +6063,12 @@ async fn git_log(
     // R1.3j: max(1) 防止 max_count=0 生成 "git log -0" 导致 git 报错
     let count = max_count.unwrap_or(50).max(1).to_string();
     let output = git_command()
-        .args(["log", &format!("-{}", count), "--pretty=format:%H|%an|%ad|%s", "--date=short"])
+        .args([
+            "log",
+            &format!("-{}", count),
+            "--pretty=format:%H|%an|%ad|%s",
+            "--date=short",
+        ])
         .current_dir(&project_root)
         .output()
         .await
@@ -5869,9 +6102,7 @@ async fn git_log(
 
 /// 检查当前项目目录是否为 Git 仓库
 #[tauri::command]
-async fn git_is_repo(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<bool, String> {
+async fn git_is_repo(state: tauri::State<'_, Arc<AppState>>) -> Result<bool, String> {
     let project_root = get_project_root(&state).await;
     let dot_git = std::path::Path::new(&project_root).join(".git");
     Ok(dot_git.exists())
@@ -5879,9 +6110,7 @@ async fn git_is_repo(
 
 /// 在当前项目目录初始化 Git 仓库
 #[tauri::command]
-async fn git_init(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<(), String> {
+async fn git_init(state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
     let project_root = get_project_root(&state).await;
     let output = git_command()
         .args(["init"])
@@ -5909,531 +6138,532 @@ async fn set_config(
     let save_result = {
         let _save_guard = state.config_save_mutex.lock().await;
         let config_to_save = {
-        let mut config = state.config.write().await;
-        match key.as_str() {
-        "default_model" => {
-            config.general.default_model = value.clone();
-            // 同步更新 providers 列表中对应提供商的 model 字段和 available_models
-            // 避免 ProviderEntry.model 与 default_model 不一致导致 rebuild_router 使用过期模型
-            // （default_model 自身已独立持久化，list_available_models 会从内置/自定义模型列表返回）
-            //
-            // 关键修复：AUTO_MODEL_SELECT（__cncoder_auto__）是"让AI自行选择"的内部路由标记，
-            // 绝不是真实模型名。当聊天框选择"让AI自行选择"时前端会以 default_model 持久化该标记
-            // 用于重启后恢复选择状态，但绝不能把它写进提供商的 model / available_models，
-            // 否则 rebuild_router 会把它当成真实模型，导致 API 请求 model 字段变成 __cncoder_auto__。
-            //
-            // 跨提供商污染修复：若所选模型属于其他提供商（如 minimax-m2.5 属于 Ecloud），
-            // 绝不能把它写入当前默认提供商（如 mimo）的 model/available_models——
-            // 否则路由会随机把该模型发给不支持它的 API（HashMap 遍历顺序不定），
-            // 触发 HTTP 400 "Unsupported model"。此时应切换默认提供商到模型归属方。
-            let provider_name = config.general.default_provider.clone();
-            if !provider_name.is_empty() && value != AUTO_MODEL_SELECT {
-                // 当前默认提供商是否声明支持该模型（model 字段或 available_models）
-                let current_claims = config.general.providers.iter().any(|p| {
-                    p.name == provider_name
-                        && (p.model == value || p.available_models.contains(&value))
-                });
-                if current_claims {
-                    if let Some(entry) = config
-                        .general
-                        .providers
-                        .iter_mut()
-                        .find(|p| p.name == provider_name)
-                    {
-                        entry.model = value.clone();
-                        // 仅当 available_models 非空时才追加默认模型。
-                        // 内置提供商（deepseek/qwen 等）的 available_models 初始为空，
-                        // 依赖 build_provider_config 的内置默认模型列表；若在此往空列表压入单个模型，
-                        // 会把它变成单元素列表，历史版本会误当作自定义模型覆盖掉完整内置列表，
-                        // 导致聊天框只显示一个模型（如只剩 deepseek-v4-pro）。
-                        // 自定义提供商创建时已显式写入模型列表（非空），此处追加仍能保证选中模型在列表中。
-                        if !entry.available_models.is_empty()
-                            && !entry.available_models.contains(&value)
-                        {
-                            entry.available_models.push(value);
-                        }
-                    }
-                } else {
-                    // 当前默认提供商不支持该模型：查找模型归属的其他提供商
-                    let owner = config
-                        .general
-                        .providers
-                        .iter()
-                        .find(|p| {
-                            p.name != provider_name
+            let mut config = state.config.write().await;
+            match key.as_str() {
+                "default_model" => {
+                    config.general.default_model = value.clone();
+                    // 同步更新 providers 列表中对应提供商的 model 字段和 available_models
+                    // 避免 ProviderEntry.model 与 default_model 不一致导致 rebuild_router 使用过期模型
+                    // （default_model 自身已独立持久化，list_available_models 会从内置/自定义模型列表返回）
+                    //
+                    // 关键修复：AUTO_MODEL_SELECT（__cncoder_auto__）是"让AI自行选择"的内部路由标记，
+                    // 绝不是真实模型名。当聊天框选择"让AI自行选择"时前端会以 default_model 持久化该标记
+                    // 用于重启后恢复选择状态，但绝不能把它写进提供商的 model / available_models，
+                    // 否则 rebuild_router 会把它当成真实模型，导致 API 请求 model 字段变成 __cncoder_auto__。
+                    //
+                    // 跨提供商污染修复：若所选模型属于其他提供商（如 minimax-m2.5 属于 Ecloud），
+                    // 绝不能把它写入当前默认提供商（如 mimo）的 model/available_models——
+                    // 否则路由会随机把该模型发给不支持它的 API（HashMap 遍历顺序不定），
+                    // 触发 HTTP 400 "Unsupported model"。此时应切换默认提供商到模型归属方。
+                    let provider_name = config.general.default_provider.clone();
+                    if !provider_name.is_empty() && value != AUTO_MODEL_SELECT {
+                        // 当前默认提供商是否声明支持该模型（model 字段或 available_models）
+                        let current_claims = config.general.providers.iter().any(|p| {
+                            p.name == provider_name
                                 && (p.model == value || p.available_models.contains(&value))
-                        })
-                        .map(|p| p.name.clone());
-                    if let Some(owner_name) = owner {
-                        // 模型属于其他提供商：切换默认提供商到归属方，
-                        // 保证请求路由到真正支持该模型的 API
-                        config.general.default_provider = owner_name.clone();
-                    } else if let Some(entry) = config
-                        .general
-                        .providers
-                        .iter_mut()
-                        .find(|p| p.name == provider_name)
-                    {
-                        // 无人声明该模型：视为默认提供商的自定义模型（保持原有行为）
-                        entry.model = value.clone();
-                        if !entry.available_models.is_empty()
-                            && !entry.available_models.contains(&value)
-                        {
-                            entry.available_models.push(value);
+                        });
+                        if current_claims {
+                            if let Some(entry) = config
+                                .general
+                                .providers
+                                .iter_mut()
+                                .find(|p| p.name == provider_name)
+                            {
+                                entry.model = value.clone();
+                                // 仅当 available_models 非空时才追加默认模型。
+                                // 内置提供商（deepseek/qwen 等）的 available_models 初始为空，
+                                // 依赖 build_provider_config 的内置默认模型列表；若在此往空列表压入单个模型，
+                                // 会把它变成单元素列表，历史版本会误当作自定义模型覆盖掉完整内置列表，
+                                // 导致聊天框只显示一个模型（如只剩 deepseek-v4-pro）。
+                                // 自定义提供商创建时已显式写入模型列表（非空），此处追加仍能保证选中模型在列表中。
+                                if !entry.available_models.is_empty()
+                                    && !entry.available_models.contains(&value)
+                                {
+                                    entry.available_models.push(value);
+                                }
+                            }
+                        } else {
+                            // 当前默认提供商不支持该模型：查找模型归属的其他提供商
+                            let owner = config
+                                .general
+                                .providers
+                                .iter()
+                                .find(|p| {
+                                    p.name != provider_name
+                                        && (p.model == value || p.available_models.contains(&value))
+                                })
+                                .map(|p| p.name.clone());
+                            if let Some(owner_name) = owner {
+                                // 模型属于其他提供商：切换默认提供商到归属方，
+                                // 保证请求路由到真正支持该模型的 API
+                                config.general.default_provider = owner_name.clone();
+                            } else if let Some(entry) = config
+                                .general
+                                .providers
+                                .iter_mut()
+                                .find(|p| p.name == provider_name)
+                            {
+                                // 无人声明该模型：视为默认提供商的自定义模型（保持原有行为）
+                                entry.model = value.clone();
+                                if !entry.available_models.is_empty()
+                                    && !entry.available_models.contains(&value)
+                                {
+                                    entry.available_models.push(value);
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-        "default_provider" => {
-            config.general.default_provider = value;
-        }
-        "context_window" => {
-            config.general.context_window = value
-                .parse()
-                .map_err(|e| format!("无效的上下文窗口大小: {}", e))?;
-        }
-        "inference_timeout_secs" => {
-            config.agent.inference_timeout_secs = value
-                .parse()
-                .map_err(|e| format!("无效的超时时间: {}", e))?;
-        }
-        "agent_timeout_secs" => {
-            config.agent.agent_timeout_secs = value
-                .parse()
-                .map_err(|e| format!("无效的 Agent 总超时时间: {}", e))?;
-        }
-        "compaction_threshold" => {
-            config.agent.compaction_threshold = value
-                .parse()
-                .map_err(|e| format!("无效的压缩阈值: {}", e))?;
-        }
-        "stream_idle_timeout_secs" => {
-            config.agent.stream_idle_timeout_secs = value
-                .parse()
-                .map_err(|e| format!("无效的流式空闲超时: {}", e))?;
-        }
-        "thinking_only_timeout_secs" => {
-            config.agent.thinking_only_timeout_secs = value
-                .parse()
-                .map_err(|e| format!("无效的思考超时: {}", e))?;
-        }
-        "no_content_wall_clock_timeout_secs" => {
-            config.agent.no_content_wall_clock_timeout_secs = value
-                .parse()
-                .map_err(|e| format!("无效的全程无正文超时: {}", e))?;
-        }
-        "project_root" => {
-            let root_path = std::path::Path::new(&value);
-            if !root_path.is_absolute() {
-                return Err("project_root 必须为绝对路径".to_string());
-            }
-            let canonical = tokio::fs::canonicalize(root_path)
-                .await
-                .map_err(|e| format!("project_root 无法解析: {}", e))?;
-            if !canonical.is_dir() {
-                return Err("project_root 必须是目录".to_string());
-            }
-            // 去除 Windows canonicalize 产生的 \\?\ 前缀，避免路径比较时与
-            // 模型提供的普通绝对路径不匹配，导致所有文件操作都返回 PermissionDenied
-            let canonical_str = canonical.to_string_lossy().to_string();
-            let canonical_str = canonical_str
-                .strip_prefix(r"\\?\")
-                .unwrap_or(&canonical_str)
-                .to_string();
-            config.general.project_root = Some(canonical_str.clone());
-            // 记录到最近打开项目列表（用于「从历史项目中打开」下拉菜单）
-            {
-                let mut recent = config.general.recent_projects.clone();
-                // 去重：移除同路径项后前置，保持最近打开在前
-                recent.retain(|p| p != &canonical_str);
-                recent.insert(0, canonical_str.clone());
-                // 最多保留 20 条，避免配置文件无限膨胀
-                if recent.len() > 20 {
-                    recent.truncate(20);
+                "default_provider" => {
+                    config.general.default_provider = value;
                 }
-                config.general.recent_projects = recent;
-            }
-
-            // 打开目录后立即授予该文件夹的默认沙箱权限（类似 VS Code 信任当前文件夹）
-            // 将项目根目录加入 sandbox_guard 的 allowed_paths，使项目内文件操作自动放行，
-            // 并加载该项目已有的持久化审批规则，避免每次会话重复审批。
-            {
-                let root = canonical_str.clone();
-                let new_sandbox_config = build_sandbox_config(
-                    config.sandbox.network_enabled,
-                    config.sandbox.strict_mode,
-                    &root,
-                );
-                let mut guard = state.sandbox_guard.write().await;
-                *guard = SandboxGuard::new(new_sandbox_config);
-                guard.permissions_mut().load_persistent_rules(&root);
-                tracing::info!("GUI 打开目录后已授予默认沙箱权限: {}", root);
-            }
-
-            // 关键修复：项目根目录变更后，立即重置会话状态
-            // 防止旧会话的消息历史/session_id 在新项目中被错误沿用
-            {
-                // 清空消息历史
-                let mut messages = state.current_messages.write().await;
-                messages.clear();
-                drop(messages);
-
-                // 清空当前事件缓存
-                state.current_events.write().await.clear();
-
-                // 生成新的会话 ID
-                let new_session_id = cncoder_core::generate_session_id(None);
-                {
-                    let mut sid = state.current_session_id.write().await;
-                    *sid = Some(new_session_id.clone());
+                "context_window" => {
+                    config.general.context_window = value
+                        .parse()
+                        .map_err(|e| format!("无效的上下文窗口大小: {}", e))?;
                 }
-                save_last_session_id(&new_session_id).await;
-
-                // 清空会话元数据
-                {
-                    let mut meta = state.current_session_meta.write().await;
-                    *meta = None;
+                "inference_timeout_secs" => {
+                    config.agent.inference_timeout_secs = value
+                        .parse()
+                        .map_err(|e| format!("无效的超时时间: {}", e))?;
                 }
-
-                // 清空审批通道
-                {
-                    let mut tx = state.approval_tx.write().await;
-                    *tx = None;
+                "agent_timeout_secs" => {
+                    config.agent.agent_timeout_secs = value
+                        .parse()
+                        .map_err(|e| format!("无效的 Agent 总超时时间: {}", e))?;
                 }
-
-                // 清空 checkpoing 回调的会话变更记录
-                if let Some(callback) = state.checkpoint_callback.read().await.as_ref() {
-                    callback.clear_session_changes();
-                    callback.clear_round_checkpoints();
+                "compaction_threshold" => {
+                    config.agent.compaction_threshold = value
+                        .parse()
+                        .map_err(|e| format!("无效的压缩阈值: {}", e))?;
                 }
-
-                // 清空取消令牌
-                *state.cancel_token.write().await = None;
-
-                // 同步更新 AppState.project_root 供工具和 executor 使用
-                {
-                    let mut root = state.project_root.write().await;
-                    *root = canonical_str.clone();
+                "stream_idle_timeout_secs" => {
+                    config.agent.stream_idle_timeout_secs = value
+                        .parse()
+                        .map_err(|e| format!("无效的流式空闲超时: {}", e))?;
                 }
-
-                // 关键：项目根目录变更后，立即重建 PluginRuntime。
-                // 此前遗漏此步骤，导致用户在第二窗口选择新项目后，PluginRuntime 仍指向
-                // 初始临时目录（%TEMP%\cncoder_second_instance），项目级插件/Skills/
-                // Subagents 全部丢失。reload_plugin_runtime 内部会从 state 读取新的
-                // project_root 并重新 PluginRuntime::new()。
-                // 显式传入新根目录：此时 state.config 写锁仍在持有，
-                // 绝不能让 reload 内部再去读 state.config（tokio RwLock 自锁）。
-                if let Err(e) = reload_plugin_runtime(&state, &canonical_str).await {
-                    tracing::warn!("项目根目录变更后重建 PluginRuntime 失败: {}", e);
+                "thinking_only_timeout_secs" => {
+                    config.agent.thinking_only_timeout_secs = value
+                        .parse()
+                        .map_err(|e| format!("无效的思考超时: {}", e))?;
                 }
+                "no_content_wall_clock_timeout_secs" => {
+                    config.agent.no_content_wall_clock_timeout_secs = value
+                        .parse()
+                        .map_err(|e| format!("无效的全程无正文超时: {}", e))?;
+                }
+                "project_root" => {
+                    let root_path = std::path::Path::new(&value);
+                    if !root_path.is_absolute() {
+                        return Err("project_root 必须为绝对路径".to_string());
+                    }
+                    let canonical = tokio::fs::canonicalize(root_path)
+                        .await
+                        .map_err(|e| format!("project_root 无法解析: {}", e))?;
+                    if !canonical.is_dir() {
+                        return Err("project_root 必须是目录".to_string());
+                    }
+                    // 去除 Windows canonicalize 产生的 \\?\ 前缀，避免路径比较时与
+                    // 模型提供的普通绝对路径不匹配，导致所有文件操作都返回 PermissionDenied
+                    let canonical_str = canonical.to_string_lossy().to_string();
+                    let canonical_str = canonical_str
+                        .strip_prefix(r"\\?\")
+                        .unwrap_or(&canonical_str)
+                        .to_string();
+                    config.general.project_root = Some(canonical_str.clone());
+                    // 记录到最近打开项目列表（用于「从历史项目中打开」下拉菜单）
+                    {
+                        let mut recent = config.general.recent_projects.clone();
+                        // 去重：移除同路径项后前置，保持最近打开在前
+                        recent.retain(|p| p != &canonical_str);
+                        recent.insert(0, canonical_str.clone());
+                        // 最多保留 20 条，避免配置文件无限膨胀
+                        if recent.len() > 20 {
+                            recent.truncate(20);
+                        }
+                        config.general.recent_projects = recent;
+                    }
 
-                tracing::info!("项目根目录变更，已重置会话状态: {}", canonical_str);
+                    // 打开目录后立即授予该文件夹的默认沙箱权限（类似 VS Code 信任当前文件夹）
+                    // 将项目根目录加入 sandbox_guard 的 allowed_paths，使项目内文件操作自动放行，
+                    // 并加载该项目已有的持久化审批规则，避免每次会话重复审批。
+                    {
+                        let root = canonical_str.clone();
+                        let new_sandbox_config = build_sandbox_config(
+                            config.sandbox.network_enabled,
+                            config.sandbox.strict_mode,
+                            &root,
+                        );
+                        let mut guard = state.sandbox_guard.write().await;
+                        *guard = SandboxGuard::new(new_sandbox_config);
+                        guard.permissions_mut().load_persistent_rules(&root);
+                        tracing::info!("GUI 打开目录后已授予默认沙箱权限: {}", root);
+                    }
 
-                // v1.0.371: 同步更新跨进程窗口注册表
-                window_registry::update_project_root(canonical_str.clone());
+                    // 关键修复：项目根目录变更后，立即重置会话状态
+                    // 防止旧会话的消息历史/session_id 在新项目中被错误沿用
+                    {
+                        // 清空消息历史
+                        let mut messages = state.current_messages.write().await;
+                        messages.clear();
+                        drop(messages);
 
-                // v1.0.371: 动态更新窗口标题 → 项目文件夹名-CnCoder
-                let folder_name = std::path::Path::new(&canonical_str)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("项目")
-                    .to_string();
-                let new_title = format!("{}-CnCoder", folder_name);
-                if let Some(handle) = state.app_handle.read().unwrap().clone() {
-                    if let Some(win) = handle.get_webview_window("main") {
-                        let _ = win.set_title(&new_title);
-                        tracing::info!("窗口标题已更新: {}", new_title);
+                        // 清空当前事件缓存
+                        state.current_events.write().await.clear();
+
+                        // 生成新的会话 ID
+                        let new_session_id = cncoder_core::generate_session_id(None);
+                        {
+                            let mut sid = state.current_session_id.write().await;
+                            *sid = Some(new_session_id.clone());
+                        }
+                        save_last_session_id(&new_session_id).await;
+
+                        // 清空会话元数据
+                        {
+                            let mut meta = state.current_session_meta.write().await;
+                            *meta = None;
+                        }
+
+                        // 清空审批通道
+                        {
+                            let mut tx = state.approval_tx.write().await;
+                            *tx = None;
+                        }
+
+                        // 清空 checkpoing 回调的会话变更记录
+                        if let Some(callback) = state.checkpoint_callback.read().await.as_ref() {
+                            callback.clear_session_changes();
+                            callback.clear_round_checkpoints();
+                        }
+
+                        // 清空取消令牌
+                        *state.cancel_token.write().await = None;
+
+                        // 同步更新 AppState.project_root 供工具和 executor 使用
+                        {
+                            let mut root = state.project_root.write().await;
+                            *root = canonical_str.clone();
+                        }
+
+                        // 关键：项目根目录变更后，立即重建 PluginRuntime。
+                        // 此前遗漏此步骤，导致用户在第二窗口选择新项目后，PluginRuntime 仍指向
+                        // 初始临时目录（%TEMP%\cncoder_second_instance），项目级插件/Skills/
+                        // Subagents 全部丢失。reload_plugin_runtime 内部会从 state 读取新的
+                        // project_root 并重新 PluginRuntime::new()。
+                        // 显式传入新根目录：此时 state.config 写锁仍在持有，
+                        // 绝不能让 reload 内部再去读 state.config（tokio RwLock 自锁）。
+                        if let Err(e) = reload_plugin_runtime(&state, &canonical_str).await {
+                            tracing::warn!("项目根目录变更后重建 PluginRuntime 失败: {}", e);
+                        }
+
+                        tracing::info!("项目根目录变更，已重置会话状态: {}", canonical_str);
+
+                        // v1.0.371: 同步更新跨进程窗口注册表
+                        window_registry::update_project_root(canonical_str.clone());
+
+                        // v1.0.371: 动态更新窗口标题 → 项目文件夹名-CnCoder
+                        let folder_name = std::path::Path::new(&canonical_str)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("项目")
+                            .to_string();
+                        let new_title = format!("{}-CnCoder", folder_name);
+                        if let Some(handle) = state.app_handle.read().unwrap().clone() {
+                            if let Some(win) = handle.get_webview_window("main") {
+                                let _ = win.set_title(&new_title);
+                                tracing::info!("窗口标题已更新: {}", new_title);
+                            }
+                        }
                     }
                 }
-            }
-        }
-        "plan_mode" => {
-            config.agent.plan_mode = value
-                .parse()
-                .map_err(|e| format!("无效的布尔值: {}", e))?;
-        }
-        "auto_approve_low_risk" => {
-            config.agent.auto_approve_low_risk = value
-                .parse()
-                .map_err(|e| format!("无效的布尔值: {}", e))?;
-        }
-        "auto_review" => {
-            config.agent.auto_review = value
-                .parse()
-                .map_err(|e| format!("无效的布尔值: {}", e))?;
-        }
-        "permission_mode" => {
-            config.agent.permission_mode = value.clone();
-            // 同步更新执行器上下文中的权限模式，使正在运行/后续的工具调用立即感知
-            {
-                let mut mode_guard = state.executor.context().permission_mode.write().unwrap_or_else(|e| e.into_inner());
-                *mode_guard = value;
-            }
-        }
-        "show_international_models" => {
-            config.agent.show_international_models = value == "true";
-        }
-        "max_iterations" => {
-            config.agent.max_iterations = value
-                .parse()
-                .map_err(|e| format!("无效的迭代次数: {}", e))?;
-        }
-        "output_style" => {
-            config.agent.output_style = match value.to_lowercase().as_str() {
-                "default" => cncoder_core::config::OutputStyle::Default,
-                "explanatory" => cncoder_core::config::OutputStyle::Explanatory,
-                "learning" => cncoder_core::config::OutputStyle::Learning,
-                _ => cncoder_core::config::OutputStyle::Custom {
-                    instructions: value.to_string(),
-                },
-            };
-        }
-        "agent_effort_level" => {
-            config.agent.agent_effort_level = match value.to_lowercase().as_str() {
-                "fast" => cncoder_models::effort::EffortLevel::Fast,
-                "normal" => cncoder_models::effort::EffortLevel::Normal,
-                "high" => cncoder_models::effort::EffortLevel::High,
-                "ultra" => cncoder_models::effort::EffortLevel::Ultra,
-                _ => return Err(format!("无效努力级别: {}", value)),
-            };
-        }
-        "trusted_tools" => {
-            config.agent.trusted_tools = value
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
-        "tool_permissions" => {
-            let map: HashMap<String, String> = serde_json::from_str(&value)
-                .map_err(|e| format!("无效的工具权限策略: {}", e))?;
-            config.agent.tool_permissions = map
-                .into_iter()
-                .filter_map(|(k, v)| {
-                    let policy = match v.to_lowercase().as_str() {
-                        "auto" => cncoder_tools::types::PermissionPolicy::Auto,
-                        "confirm" => cncoder_tools::types::PermissionPolicy::Confirm,
-                        "deny" => cncoder_tools::types::PermissionPolicy::Deny,
-                        _ => return None,
+                "plan_mode" => {
+                    config.agent.plan_mode =
+                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                }
+                "auto_approve_low_risk" => {
+                    config.agent.auto_approve_low_risk =
+                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                }
+                "auto_review" => {
+                    config.agent.auto_review =
+                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                }
+                "permission_mode" => {
+                    config.agent.permission_mode = value.clone();
+                    // 同步更新执行器上下文中的权限模式，使正在运行/后续的工具调用立即感知
+                    {
+                        let mut mode_guard = state
+                            .executor
+                            .context()
+                            .permission_mode
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *mode_guard = value;
+                    }
+                }
+                "show_international_models" => {
+                    config.agent.show_international_models = value == "true";
+                }
+                "max_iterations" => {
+                    config.agent.max_iterations = value
+                        .parse()
+                        .map_err(|e| format!("无效的迭代次数: {}", e))?;
+                }
+                "output_style" => {
+                    config.agent.output_style = match value.to_lowercase().as_str() {
+                        "default" => cncoder_core::config::OutputStyle::Default,
+                        "explanatory" => cncoder_core::config::OutputStyle::Explanatory,
+                        "learning" => cncoder_core::config::OutputStyle::Learning,
+                        _ => cncoder_core::config::OutputStyle::Custom {
+                            instructions: value.to_string(),
+                        },
                     };
-                    Some((k, policy))
-                })
-                .collect();
-        }
-        "allowed_commands" => {
-            let commands: Vec<String> = serde_json::from_str(&value)
-                .map_err(|e| format!("无效的命令白名单: {}", e))?;
-            config.general.allowed_commands = commands;
-        }
-        "network_enabled" => {
-            config.sandbox.network_enabled = value
-                .parse()
-                .map_err(|e| format!("无效的布尔值: {}", e))?;
-            // M14 加固：网络开关必须即时重建并共享 sandbox_guard，
-            // 使正在运行/后续的任务都能立刻读到最新值。此前仅写 config 并依赖
-            // 配置文件 watcher 重建，局部不稳定且运行中的 agent 读不到新值，
-            // 导致用户在「安全与沙箱」勾选"网络访问"后任务仍报"沙箱无外网访问权限"。
-            let root = config.general.project_root.clone().unwrap_or_default();
-            let new_sandbox_config = build_sandbox_config(
-                config.sandbox.network_enabled,
-                config.sandbox.strict_mode,
-                &root,
-            );
-            let mut guard = state.sandbox_guard.write().await;
-            *guard = SandboxGuard::new(new_sandbox_config);
-            guard.permissions_mut().load_persistent_rules(&root);
-            tracing::info!("GUI set_config：network_enabled={} 已即时重建 sandbox_guard", config.sandbox.network_enabled);
-        }
-        "strict_mode" => {
-            config.sandbox.strict_mode = value
-                .parse()
-                .map_err(|e| format!("无效的布尔值: {}", e))?;
-            // M14 加固：严格模式开关同样即时重建共享 sandbox_guard（理由同上）。
-            let root = config.general.project_root.clone().unwrap_or_default();
-            let new_sandbox_config = build_sandbox_config(
-                config.sandbox.network_enabled,
-                config.sandbox.strict_mode,
-                &root,
-            );
-            let mut guard = state.sandbox_guard.write().await;
-            *guard = SandboxGuard::new(new_sandbox_config);
-            guard.permissions_mut().load_persistent_rules(&root);
-            tracing::info!("GUI set_config：strict_mode={} 已即时重建 sandbox_guard", config.sandbox.strict_mode);
-        }
-        "command_idle_timeout_secs" => {
-            let n: u64 = value
-                .parse()
-                .map_err(|e| format!("无效的数字: {}", e))?;
-            // 钳制到合法区间 60..=900
-            let clamped = n.clamp(60, 900);
-            config.agent.command_idle_timeout_secs = clamped;
-            // 热更新：立即写入 executor 的 ToolContext，使运行中/后续命令即时生效，无需重启
-            if let Ok(mut lock) = state.executor.context().command_idle_timeout_secs.write() {
-                *lock = clamped;
+                }
+                "agent_effort_level" => {
+                    config.agent.agent_effort_level = match value.to_lowercase().as_str() {
+                        "fast" => cncoder_models::effort::EffortLevel::Fast,
+                        "normal" => cncoder_models::effort::EffortLevel::Normal,
+                        "high" => cncoder_models::effort::EffortLevel::High,
+                        "ultra" => cncoder_models::effort::EffortLevel::Ultra,
+                        _ => return Err(format!("无效努力级别: {}", value)),
+                    };
+                }
+                "trusted_tools" => {
+                    config.agent.trusted_tools = value
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                "tool_permissions" => {
+                    let map: HashMap<String, String> = serde_json::from_str(&value)
+                        .map_err(|e| format!("无效的工具权限策略: {}", e))?;
+                    config.agent.tool_permissions = map
+                        .into_iter()
+                        .filter_map(|(k, v)| {
+                            let policy = match v.to_lowercase().as_str() {
+                                "auto" => cncoder_tools::types::PermissionPolicy::Auto,
+                                "confirm" => cncoder_tools::types::PermissionPolicy::Confirm,
+                                "deny" => cncoder_tools::types::PermissionPolicy::Deny,
+                                _ => return None,
+                            };
+                            Some((k, policy))
+                        })
+                        .collect();
+                }
+                "allowed_commands" => {
+                    let commands: Vec<String> = serde_json::from_str(&value)
+                        .map_err(|e| format!("无效的命令白名单: {}", e))?;
+                    config.general.allowed_commands = commands;
+                }
+                "network_enabled" => {
+                    config.sandbox.network_enabled =
+                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                    // M14 加固：网络开关必须即时重建并共享 sandbox_guard，
+                    // 使正在运行/后续的任务都能立刻读到最新值。此前仅写 config 并依赖
+                    // 配置文件 watcher 重建，局部不稳定且运行中的 agent 读不到新值，
+                    // 导致用户在「安全与沙箱」勾选"网络访问"后任务仍报"沙箱无外网访问权限"。
+                    let root = config.general.project_root.clone().unwrap_or_default();
+                    let new_sandbox_config = build_sandbox_config(
+                        config.sandbox.network_enabled,
+                        config.sandbox.strict_mode,
+                        &root,
+                    );
+                    let mut guard = state.sandbox_guard.write().await;
+                    *guard = SandboxGuard::new(new_sandbox_config);
+                    guard.permissions_mut().load_persistent_rules(&root);
+                    tracing::info!(
+                        "GUI set_config：network_enabled={} 已即时重建 sandbox_guard",
+                        config.sandbox.network_enabled
+                    );
+                }
+                "strict_mode" => {
+                    config.sandbox.strict_mode =
+                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                    // M14 加固：严格模式开关同样即时重建共享 sandbox_guard（理由同上）。
+                    let root = config.general.project_root.clone().unwrap_or_default();
+                    let new_sandbox_config = build_sandbox_config(
+                        config.sandbox.network_enabled,
+                        config.sandbox.strict_mode,
+                        &root,
+                    );
+                    let mut guard = state.sandbox_guard.write().await;
+                    *guard = SandboxGuard::new(new_sandbox_config);
+                    guard.permissions_mut().load_persistent_rules(&root);
+                    tracing::info!(
+                        "GUI set_config：strict_mode={} 已即时重建 sandbox_guard",
+                        config.sandbox.strict_mode
+                    );
+                }
+                "command_idle_timeout_secs" => {
+                    let n: u64 = value.parse().map_err(|e| format!("无效的数字: {}", e))?;
+                    // 钳制到合法区间 60..=900
+                    let clamped = n.clamp(60, 900);
+                    config.agent.command_idle_timeout_secs = clamped;
+                    // 热更新：立即写入 executor 的 ToolContext，使运行中/后续命令即时生效，无需重启
+                    if let Ok(mut lock) = state.executor.context().command_idle_timeout_secs.write()
+                    {
+                        *lock = clamped;
+                    }
+                    tracing::info!(
+                        "GUI set_config：command_idle_timeout_secs={} 已热更新",
+                        clamped
+                    );
+                }
+                "server_host" => {
+                    config.server.host = value;
+                }
+                "server_port" => {
+                    config.server.port =
+                        value.parse().map_err(|e| format!("无效的端口号: {}", e))?;
+                }
+                "theme" => {
+                    config.general.theme = value;
+                }
+                "language" => {
+                    config.general.language = value;
+                }
+                "custom_instructions" => {
+                    // 前端展示字段，后端暂不持久化
+                }
+                "extended_thinking_enabled" => {
+                    config.agent.extended_thinking.enabled =
+                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                    // 启用时自动设置默认 budget
+                    if config.agent.extended_thinking.enabled
+                        && config.agent.extended_thinking.budget_tokens.is_none()
+                    {
+                        config.agent.extended_thinking.budget_tokens = Some(
+                            cncoder_models::types::ExtendedThinkingConfig::default_budget_for_level(
+                                &config.agent.extended_thinking.effort_level,
+                            ),
+                        );
+                    }
+                }
+                "thinking_effort_level" => {
+                    config.agent.extended_thinking.effort_level =
+                        match value.to_lowercase().as_str() {
+                            "none" => cncoder_models::types::EffortLevel::None,
+                            "low" => cncoder_models::types::EffortLevel::Low,
+                            "medium" => cncoder_models::types::EffortLevel::Medium,
+                            "high" => cncoder_models::types::EffortLevel::High,
+                            "xhigh" => cncoder_models::types::EffortLevel::XHigh,
+                            _ => return Err(format!("无效的思考级别: {}", value)),
+                        };
+                    // 同步更新 budget_tokens 为该级别的默认值
+                    config.agent.extended_thinking.budget_tokens = Some(
+                        cncoder_models::types::ExtendedThinkingConfig::default_budget_for_level(
+                            &config.agent.extended_thinking.effort_level,
+                        ),
+                    );
+                }
+                "auto_lint_after_edit" => {
+                    config.agent.auto_lint_after_edit =
+                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                }
+                "auto_test_after_edit" => {
+                    config.agent.auto_test_after_edit =
+                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                }
+                "auto_commit_after_task" => {
+                    config.agent.auto_commit_after_task =
+                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                }
+                "auto_fix_after_edit" => {
+                    config.agent.auto_fix_after_edit =
+                        value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                }
+                "base_url" => {
+                    // 查找或创建 default_provider 对应的 ProviderEntry，写入 base_url
+                    // 这样 create_router 会走 providers 列表路径，正确应用自定义端点
+                    let provider_name = config.general.default_provider.clone();
+                    let provider_type = match provider_name.as_str() {
+                        "custom_openai" => "openai".to_string(),
+                        "custom_anthropic" => "anthropic".to_string(),
+                        "lmstudio" => "openai".to_string(),
+                        other => other.to_string(),
+                    };
+                    let entry = config
+                        .general
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.name == provider_name);
+                    if let Some(entry) = entry {
+                        entry.base_url = if value.is_empty() { None } else { Some(value) };
+                    } else {
+                        // 避免把 __cncoder_auto__ 内部标记当作真实模型写入提供商条目
+                        let model = if config.general.default_model == AUTO_MODEL_SELECT {
+                            String::new()
+                        } else {
+                            config.general.default_model.clone()
+                        };
+                        config.general.providers.push(ProviderEntry {
+                            name: provider_name,
+                            provider_type,
+                            model,
+                            available_models: Vec::new(),
+                            api_key_env: None,
+                            base_url: if value.is_empty() { None } else { Some(value) },
+                            secret_key_env: None,
+                            send_stream_options: false,
+                        });
+                    }
+                }
+                _ if key.starts_with("api_key.") => {
+                    let provider_name = key.strip_prefix("api_key.").unwrap();
+                    if value.is_empty() {
+                        config.api_keys.remove(&provider_name.to_lowercase());
+                    } else {
+                        config.api_keys.insert(provider_name.to_lowercase(), value);
+                    }
+                }
+                "simple_model" => {
+                    config.general.simple_model = value;
+                }
+                "complex_model" => {
+                    config.general.complex_model = value;
+                }
+                "reasoning_preview_len" => {
+                    let len: usize = value
+                        .parse()
+                        .map_err(|e| format!("无效的思考预览字符数: {}", e))?;
+                    if len > 1000 {
+                        return Err("思考预览字符数最大为 1000".to_string());
+                    }
+                    config.general.reasoning_preview_len = len;
+                }
+                // ── R-v1.0.334: 飞书双向通知配置项 ──
+                // 这些 key 自 v1.0.309 飞书功能上线起就在 GeneralConfig 中存在，
+                // 但 set_config 的 match 此前遗漏了处理，所有 feishu_* 修改被静默拒绝（前端
+                // void invoke() 吞掉 Err，用户看不到错误），导致配置从未真正持久化，
+                // ConfigWatcher 热重载也读不到 feishu_enabled=true，WS 长连接永远不会启动。
+                // 补上后，前端设置页的飞书配置修改才能真正生效。
+                "feishu_enabled" => {
+                    let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                    config.general.feishu_enabled = v;
+                }
+                "feishu_app_id" => {
+                    config.general.feishu_app_id = value;
+                }
+                "feishu_app_secret" => {
+                    config.general.feishu_app_secret = value;
+                }
+                "feishu_target_open_id" => {
+                    config.general.feishu_target_open_id = value;
+                }
+                "feishu_timeout_minutes" => {
+                    let n: u64 = value.parse().map_err(|e| format!("无效的分钟数: {}", e))?;
+                    let clamped = n.clamp(5, 1440);
+                    config.general.feishu_timeout_minutes = clamped;
+                }
+                _ => {
+                    return Err(format!("未知的配置项: {}", key));
+                }
             }
-            tracing::info!("GUI set_config：command_idle_timeout_secs={} 已热更新", clamped);
-        }
-        "server_host" => {
-            config.server.host = value;
-        }
-        "server_port" => {
-            config.server.port = value
-                .parse()
-                .map_err(|e| format!("无效的端口号: {}", e))?;
-        }
-        "theme" => {
-            config.general.theme = value;
-        }
-        "language" => {
-            config.general.language = value;
-        }
-        "custom_instructions" => {
-            // 前端展示字段，后端暂不持久化
-        }
-        "extended_thinking_enabled" => {
-            config.agent.extended_thinking.enabled = value
-                .parse()
-                .map_err(|e| format!("无效的布尔值: {}", e))?;
-            // 启用时自动设置默认 budget
-            if config.agent.extended_thinking.enabled && config.agent.extended_thinking.budget_tokens.is_none() {
-                config.agent.extended_thinking.budget_tokens = Some(
-                    cncoder_models::types::ExtendedThinkingConfig::default_budget_for_level(
-                        &config.agent.extended_thinking.effort_level,
-                    ),
-                );
-            }
-        }
-        "thinking_effort_level" => {
-            config.agent.extended_thinking.effort_level = match value.to_lowercase().as_str() {
-                "none" => cncoder_models::types::EffortLevel::None,
-                "low" => cncoder_models::types::EffortLevel::Low,
-                "medium" => cncoder_models::types::EffortLevel::Medium,
-                "high" => cncoder_models::types::EffortLevel::High,
-                "xhigh" => cncoder_models::types::EffortLevel::XHigh,
-                _ => return Err(format!("无效的思考级别: {}", value)),
-            };
-            // 同步更新 budget_tokens 为该级别的默认值
-            config.agent.extended_thinking.budget_tokens = Some(
-                cncoder_models::types::ExtendedThinkingConfig::default_budget_for_level(
-                    &config.agent.extended_thinking.effort_level,
-                ),
-            );
-        }
-        "auto_lint_after_edit" => {
-            config.agent.auto_lint_after_edit = value
-                .parse()
-                .map_err(|e| format!("无效的布尔值: {}", e))?;
-        }
-        "auto_test_after_edit" => {
-            config.agent.auto_test_after_edit = value
-                .parse()
-                .map_err(|e| format!("无效的布尔值: {}", e))?;
-        }
-        "auto_commit_after_task" => {
-            config.agent.auto_commit_after_task = value
-                .parse()
-                .map_err(|e| format!("无效的布尔值: {}", e))?;
-        }
-        "auto_fix_after_edit" => {
-            config.agent.auto_fix_after_edit = value
-                .parse()
-                .map_err(|e| format!("无效的布尔值: {}", e))?;
-        }
-        "base_url" => {
-            // 查找或创建 default_provider 对应的 ProviderEntry，写入 base_url
-            // 这样 create_router 会走 providers 列表路径，正确应用自定义端点
-            let provider_name = config.general.default_provider.clone();
-            let provider_type = match provider_name.as_str() {
-                "custom_openai" => "openai".to_string(),
-                "custom_anthropic" => "anthropic".to_string(),
-                "lmstudio" => "openai".to_string(),
-                other => other.to_string(),
-            };
-            let entry = config
-                .general
-                .providers
-                .iter_mut()
-                .find(|p| p.name == provider_name);
-            if let Some(entry) = entry {
-                entry.base_url = if value.is_empty() { None } else { Some(value) };
-            } else {
-                // 避免把 __cncoder_auto__ 内部标记当作真实模型写入提供商条目
-                let model = if config.general.default_model == AUTO_MODEL_SELECT {
-                    String::new()
-                } else {
-                    config.general.default_model.clone()
-                };
-                config.general.providers.push(ProviderEntry {
-                    name: provider_name,
-                    provider_type,
-                    model,
-                    available_models: Vec::new(),
-                    api_key_env: None,
-                    base_url: if value.is_empty() { None } else { Some(value) },
-                    secret_key_env: None,
-                    send_stream_options: false,
-                });
-            }
-        }
-        _ if key.starts_with("api_key.") => {
-            let provider_name = key.strip_prefix("api_key.").unwrap();
-            if value.is_empty() {
-                config.api_keys.remove(&provider_name.to_lowercase());
-            } else {
-                config.api_keys.insert(provider_name.to_lowercase(), value);
-            }
-        }
-        "simple_model" => {
-            config.general.simple_model = value;
-        }
-        "complex_model" => {
-            config.general.complex_model = value;
-        }
-        "reasoning_preview_len" => {
-            let len: usize = value
-                .parse()
-                .map_err(|e| format!("无效的思考预览字符数: {}", e))?;
-            if len > 1000 {
-                return Err("思考预览字符数最大为 1000".to_string());
-            }
-            config.general.reasoning_preview_len = len;
-        }
-        // ── R-v1.0.334: 飞书双向通知配置项 ──
-        // 这些 key 自 v1.0.309 飞书功能上线起就在 GeneralConfig 中存在，
-        // 但 set_config 的 match 此前遗漏了处理，所有 feishu_* 修改被静默拒绝（前端
-        // void invoke() 吞掉 Err，用户看不到错误），导致配置从未真正持久化，
-        // ConfigWatcher 热重载也读不到 feishu_enabled=true，WS 长连接永远不会启动。
-        // 补上后，前端设置页的飞书配置修改才能真正生效。
-        "feishu_enabled" => {
-            let v: bool = value
-                .parse()
-                .map_err(|e| format!("无效的布尔值: {}", e))?;
-            config.general.feishu_enabled = v;
-        }
-        "feishu_app_id" => {
-            config.general.feishu_app_id = value;
-        }
-        "feishu_app_secret" => {
-            config.general.feishu_app_secret = value;
-        }
-        "feishu_target_open_id" => {
-            config.general.feishu_target_open_id = value;
-        }
-        "feishu_timeout_minutes" => {
-            let n: u64 = value
-                .parse()
-                .map_err(|e| format!("无效的分钟数: {}", e))?;
-            let clamped = n.clamp(5, 1440);
-            config.general.feishu_timeout_minutes = clamped;
-        }
-        _ => {
-            return Err(format!("未知的配置项: {}", key));
-        }
-    }
-        config.clone()
+            config.clone()
         }; // 释放写锁
-        // 保存仍在配置保存互斥锁内执行，确保并发 set_config 不会同时写同一临时文件
+           // 保存仍在配置保存互斥锁内执行，确保并发 set_config 不会同时写同一临时文件
         config_to_save.save()
     };
     if let Err(e) = save_result {
@@ -6443,8 +6673,13 @@ async fn set_config(
     // 模型相关配置变更后，无需重启即可重建路由器使新配置生效
     let needs_router_rebuild = matches!(
         key.as_str(),
-        "default_model" | "default_provider" | "base_url" | "context_window" | "inference_timeout_secs"
-        | "simple_model" | "complex_model"
+        "default_model"
+            | "default_provider"
+            | "base_url"
+            | "context_window"
+            | "inference_timeout_secs"
+            | "simple_model"
+            | "complex_model"
     ) || key.starts_with("api_key.");
     if needs_router_rebuild {
         state.rebuild_router().await;
@@ -6478,10 +6713,7 @@ async fn launch_new_window(
     match window_registry::find_window_with_project(&canonical_str) {
         (true, Some(_)) => {
             // 分支 1：本进程（本窗口）已打开 → 前端 toast 提示，不 reload 不开新窗口
-            tracing::info!(
-                "launch_new_window: 本窗口已打开项目 {}",
-                canonical_str
-            );
+            tracing::info!("launch_new_window: 本窗口已打开项目 {}", canonical_str);
             return Ok("SAME_PROCESS".to_string());
         }
         (false, Some(entry)) => {
@@ -6500,8 +6732,7 @@ async fn launch_new_window(
         }
     }
 
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("无法获取当前可执行文件路径: {}", e))?;
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前可执行文件路径: {}", e))?;
     let path_str = canonical_str;
 
     #[cfg(target_os = "windows")]
@@ -6545,10 +6776,7 @@ async fn get_pending_project_root(
 // =============================================================================
 
 #[tauri::command]
-async fn feishu_test_connection(
-    app_id: String,
-    app_secret: String,
-) -> Result<String, String> {
+async fn feishu_test_connection(app_id: String, app_secret: String) -> Result<String, String> {
     feishu::test_connection(&app_id, &app_secret).await
 }
 
@@ -6573,13 +6801,25 @@ async fn feishu_send_test_message(
         timeout_minutes: cfg.general.feishu_timeout_minutes,
     };
     drop(cfg);
-    if !fc.enabled { return Err("feishu disabled".to_string()); }
-    if fc.app_id.is_empty() || fc.app_secret.is_empty() { return Err("app_id/app_secret missing".to_string()); }
-    if fc.target_open_id.is_empty() { return Err("target open_id/chat_id missing".to_string()); }
-    if state.feishu_bridge.client.read().await.is_none() {
-        state.feishu_bridge.rebuild_client(&fc.app_id, &fc.app_secret).await;
+    if !fc.enabled {
+        return Err("feishu disabled".to_string());
     }
-    state.feishu_bridge.test_send(&probe_text.unwrap_or_else(|| "test from CnCoder".to_string())).await
+    if fc.app_id.is_empty() || fc.app_secret.is_empty() {
+        return Err("app_id/app_secret missing".to_string());
+    }
+    if fc.target_open_id.is_empty() {
+        return Err("target open_id/chat_id missing".to_string());
+    }
+    if state.feishu_bridge.client.read().await.is_none() {
+        state
+            .feishu_bridge
+            .rebuild_client(&fc.app_id, &fc.app_secret)
+            .await;
+    }
+    state
+        .feishu_bridge
+        .test_send(&probe_text.unwrap_or_else(|| "test from CnCoder".to_string()))
+        .await
 }
 
 // Helper: feishu ask_user timeout card JSON
@@ -6650,9 +6890,7 @@ fn map_session_messages(data: &SessionData) -> Vec<serde_json::Value> {
     // 旧会话兜底基准：优先用会话创建时间 created_at（解析 RFC3339），
     // 解析失败才用当前时间。避免无 timestamp_secs 的消息被兜底成"打开时刻"，
     // 导致恢复会话时消息时间显示为今天。新会话每条 ChatMessage 都有 timestamp_secs。
-    let base_ts_secs: i64 = data
-        .created_at
-        .timestamp();
+    let base_ts_secs: i64 = data.created_at.timestamp();
     data.messages
         .iter()
         // v1.0.326：剔除旧版本落盘的 session-context 信封（role=user 的 host 临时消息）
@@ -6758,11 +6996,15 @@ async fn get_session(
     }
 
     // 计算总轮数（用户消息数）用于前端懒加载判断
-    let total_rounds = data.events.as_ref().map(|evs| {
-        evs.iter()
-            .filter(|e| matches!(e, cncoder_core::agent::AgentStreamEvent::User { .. }))
-            .count()
-    }).unwrap_or(0);
+    let total_rounds = data
+        .events
+        .as_ref()
+        .map(|evs| {
+            evs.iter()
+                .filter(|e| matches!(e, cncoder_core::agent::AgentStreamEvent::User { .. }))
+                .count()
+        })
+        .unwrap_or(0);
     let has_more_rounds = max_rounds.map(|mr| total_rounds > mr).unwrap_or(false);
 
     Ok(serde_json::json!({
@@ -6782,10 +7024,7 @@ async fn get_session(
 
 /// 删除会话
 #[tauri::command]
-async fn delete_session(
-    state: tauri::State<'_, Arc<AppState>>,
-    id: String,
-) -> Result<(), String> {
+async fn delete_session(state: tauri::State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
     tracing::debug!("删除会话: {}", id);
     // 检查是否为当前活跃会话且 Agent 正在运行
     {
@@ -6910,7 +7149,8 @@ async fn resume_session(
 ) -> Result<serde_json::Value, String> {
     // 获取发送锁，防止与 send_message 并发导致竞态
     // R10-F10: tokio::sync::Mutex 不会 poison，try_lock 失败仅表示锁被占用
-    let _send_guard = state.send_lock
+    let _send_guard = state
+        .send_lock
         .try_lock()
         .map_err(|_| "正在处理请求，请稍候".to_string())?;
 
@@ -6994,30 +7234,39 @@ async fn resume_session(
     }
 
     // 计算 token 数量，用于前端恢复 Ctx 显示
-    let token_count: usize = data.messages.iter().map(|msg| {
-        let text = msg.content.as_text();
-        let mut t = cncoder_core::token_counter::TokenCounter::count_tokens(&text);
-        if let Some(rc) = &msg.reasoning_content {
-            t += cncoder_core::token_counter::TokenCounter::count_tokens(rc);
-        }
-        if let Some(calls) = &msg.tool_calls {
-            for tc in calls {
-                t += cncoder_core::token_counter::TokenCounter::count_tokens(&tc.function.name);
-                t += cncoder_core::token_counter::TokenCounter::count_tokens(&tc.function.arguments);
+    let token_count: usize = data
+        .messages
+        .iter()
+        .map(|msg| {
+            let text = msg.content.as_text();
+            let mut t = cncoder_core::token_counter::TokenCounter::count_tokens(&text);
+            if let Some(rc) = &msg.reasoning_content {
+                t += cncoder_core::token_counter::TokenCounter::count_tokens(rc);
             }
-        }
-        t
-    }).sum();
+            if let Some(calls) = &msg.tool_calls {
+                for tc in calls {
+                    t += cncoder_core::token_counter::TokenCounter::count_tokens(&tc.function.name);
+                    t += cncoder_core::token_counter::TokenCounter::count_tokens(
+                        &tc.function.arguments,
+                    );
+                }
+            }
+            t
+        })
+        .sum();
 
-    tracing::info!("已恢复会话，消息数: {}, token 数: {}", msg_count, token_count);
+    tracing::info!(
+        "已恢复会话，消息数: {}, token 数: {}",
+        msg_count,
+        token_count
+    );
 
     // 返回完整的会话数据供前端更新 UI
     let messages = map_session_messages(&data);
-    let events = data.events.as_ref().map(|evs| {
-        evs.iter()
-            .map(agent_stream_event_json)
-            .collect::<Vec<_>>()
-    });
+    let events = data
+        .events
+        .as_ref()
+        .map(|evs| evs.iter().map(agent_stream_event_json).collect::<Vec<_>>());
 
     Ok(serde_json::json!({
         "id": data.id,
@@ -7081,13 +7330,12 @@ async fn save_tool_call_decisions(
 
 /// 创建新会话
 #[tauri::command]
-async fn new_session(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<String, String> {
+async fn new_session(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
     tracing::debug!("创建新会话");
     // 获取发送锁，防止与 send_message 并发导致竞态
     // R10-F10: tokio::sync::Mutex 不会 poison，try_lock 失败仅表示锁被占用
-    let _send_guard = state.send_lock
+    let _send_guard = state
+        .send_lock
         .try_lock()
         .map_err(|_| "正在处理请求，请稍候".to_string())?;
 
@@ -7185,7 +7433,8 @@ async fn branch_session(
     tracing::debug!("分支会话: {}", session_id);
     // 获取发送锁，防止与 send_message 并发导致竞态
     // R10-F10: tokio::sync::Mutex 不会 poison，try_lock 失败仅表示锁被占用
-    let _send_guard = state.send_lock
+    let _send_guard = state
+        .send_lock
         .try_lock()
         .map_err(|_| "正在处理请求，请稍候".to_string())?;
 
@@ -7301,9 +7550,7 @@ fn map_tool_to_operation(tool_name: &str, args: &serde_json::Value) -> Operation
             (OperationType::CommandExecute, RiskLevel::High)
         }
         // MCP 工具：无法预知副作用，默认 Medium
-        _ if tool_name.starts_with("mcp__") => {
-            (OperationType::CommandExecute, RiskLevel::Medium)
-        }
+        _ if tool_name.starts_with("mcp__") => (OperationType::CommandExecute, RiskLevel::Medium),
         // 其他工具
         _ => (OperationType::CommandExecute, RiskLevel::Medium),
     };
@@ -7335,7 +7582,10 @@ async fn execute_tool(
     // A2/A6: 执行前权限预检查 + 审计日志
     // 1. 执行器层面的权限预检查（危险命令、路径安全、受保护文件、Plan Mode 等）
     //    与 AgentLoop 保持一致（agent.rs:5742），避免 GUI 直接执行绕过安全检查
-    if let Some(reason) = state.executor.check_permission(&request.tool_name, &request.arguments) {
+    if let Some(reason) = state
+        .executor
+        .check_permission(&request.tool_name, &request.arguments)
+    {
         // 记录被拒绝的审计日志
         let op_request = map_tool_to_operation(&request.tool_name, &request.arguments);
         let mut guard = state.sandbox_guard.write().await;
@@ -7433,9 +7683,7 @@ async fn remove_approval_rule(
     pattern: String,
 ) -> Result<bool, String> {
     let mut guard = state.sandbox_guard.write().await;
-    Ok(guard
-        .permissions_mut()
-        .remove_persistent_rule_all(&pattern))
+    Ok(guard.permissions_mut().remove_persistent_rule_all(&pattern))
 }
 
 /// 提交 ask_user 用户回答
@@ -7575,7 +7823,9 @@ async fn compress_context(
     // 运行中的 Agent：入队 ManualCompact 软中断，交由 step_compact 处理
     let running = {
         let h = state.agent_handle.read().await;
-        h.as_ref().map(|h| !h.inner().is_finished()).unwrap_or(false)
+        h.as_ref()
+            .map(|h| !h.inner().is_finished())
+            .unwrap_or(false)
     };
     if running {
         cncoder_core::soft_interrupt::queue_manual_compact(&sid, &directives);
@@ -7678,7 +7928,12 @@ async fn set_effort_level(
         "medium" | "med" => EffortLevel::Medium,
         "high" => EffortLevel::High,
         "xhigh" | "x-high" | "x_high" | "extreme" => EffortLevel::XHigh,
-        _ => return Err(format!("未知思考级别: {}。可选: none, low, medium, high, xhigh", level)),
+        _ => {
+            return Err(format!(
+                "未知思考级别: {}。可选: none, low, medium, high, xhigh",
+                level
+            ))
+        }
     };
 
     let mut current = state.effort_level.write().await;
@@ -7689,9 +7944,7 @@ async fn set_effort_level(
 
 /// R15-F5: 获取当前思考级别（配套 set_effort_level，支持前端回显）
 #[tauri::command]
-async fn get_effort_level(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<String, String> {
+async fn get_effort_level(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
     let current = state.effort_level.read().await;
     Ok(format!("{:?}", *current))
 }
@@ -7766,11 +8019,16 @@ async fn validate_path_within_root(
                 .await
                 .map_err(|e| format!("父目录不存在或无法访问: {}", e))?;
             if !parent_canonical.starts_with(&root_canonical) {
-                return Err(format!("路径 '{}' 的父目录逃逸了项目根目录（安全限制）", path));
+                return Err(format!(
+                    "路径 '{}' 的父目录逃逸了项目根目录（安全限制）",
+                    path
+                ));
             }
-            Ok(parent_canonical.join(target.file_name().ok_or_else(|| {
-                format!("无效的文件名: {}", path)
-            })?))
+            Ok(parent_canonical.join(
+                target
+                    .file_name()
+                    .ok_or_else(|| format!("无效的文件名: {}", path))?,
+            ))
         }
     } else {
         // 相对路径：基于 project_root 解析
@@ -7790,11 +8048,16 @@ async fn validate_path_within_root(
                 .await
                 .map_err(|e| format!("父目录不存在或无法访问: {}", e))?;
             if !parent_canonical.starts_with(&root_canonical) {
-                return Err(format!("路径 '{}' 的父目录逃逸了项目根目录（安全限制）", path));
+                return Err(format!(
+                    "路径 '{}' 的父目录逃逸了项目根目录（安全限制）",
+                    path
+                ));
             }
-            Ok(parent_canonical.join(target_abs.file_name().ok_or_else(|| {
-                format!("无效的文件名: {}", path)
-            })?))
+            Ok(parent_canonical.join(
+                target_abs
+                    .file_name()
+                    .ok_or_else(|| format!("无效的文件名: {}", path))?,
+            ))
         }
     }
 }
@@ -7820,10 +8083,7 @@ fn plugin_config_path(project_root: &str, name: &str) -> std::path::PathBuf {
 /// （见 set_config 的 project_root 分支），tokio::RwLock 不可重入，
 /// 同任务持写再读会永久自锁：表现为打开任何项目都卡死，随后 list_files
 /// 等待配置读锁被无限阻塞，资源管理器永远显示"空目录"。
-async fn reload_plugin_runtime(
-    state: &AppState,
-    project_root: &str,
-) -> Result<(), String> {
+async fn reload_plugin_runtime(state: &AppState, project_root: &str) -> Result<(), String> {
     let project_root = std::path::PathBuf::from(project_root);
     let new_runtime = PluginRuntime::new(project_root.clone())
         .await
@@ -7884,12 +8144,9 @@ async fn find_plugin_dir(project_root: &str, name: &str) -> Option<std::path::Pa
 
 /// 列出插件
 #[tauri::command]
-async fn list_plugins(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<Vec<PluginInfo>, String> {
+async fn list_plugins(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<PluginInfo>, String> {
     let disabled = cncoder_plugins::compat::load_disabled_plugins().await;
-    let disabled_set: std::collections::HashSet<String> =
-        disabled.into_iter().collect();
+    let disabled_set: std::collections::HashSet<String> = disabled.into_iter().collect();
 
     let runtime = state.plugin_runtime.read().await;
     let plugins_info: Vec<PluginInfo> = runtime
@@ -7968,9 +8225,7 @@ async fn search_skills(
 
     // 名称匹配（最高优先级）
     for meta in &metadata_list {
-        if meta.name.to_lowercase().contains(&query_lower)
-            && seen_names.insert(meta.name.clone())
-        {
+        if meta.name.to_lowercase().contains(&query_lower) && seen_names.insert(meta.name.clone()) {
             results.push(SkillSearchResult {
                 name: meta.name.clone(),
                 description: meta.description.clone(),
@@ -7983,7 +8238,10 @@ async fn search_skills(
 
     // 触发词匹配
     for meta in &metadata_list {
-        if meta.triggers.iter().any(|t| t.to_lowercase().contains(&query_lower))
+        if meta
+            .triggers
+            .iter()
+            .any(|t| t.to_lowercase().contains(&query_lower))
             && seen_names.insert(meta.name.clone())
         {
             results.push(SkillSearchResult {
@@ -7998,7 +8256,10 @@ async fn search_skills(
 
     // 标签匹配
     for meta in &metadata_list {
-        if meta.tags.iter().any(|t| t.to_lowercase().contains(&query_lower))
+        if meta
+            .tags
+            .iter()
+            .any(|t| t.to_lowercase().contains(&query_lower))
             && seen_names.insert(meta.name.clone())
         {
             results.push(SkillSearchResult {
@@ -8186,7 +8447,10 @@ async fn marketplace_add(name: String, source: String) -> Result<(), String> {
         .map_err(|e| format!("解析市场源失败: {}", e))?;
     let mut config = cncoder_plugins::MarketplaceConfig::load().await;
     config.add(parsed);
-    config.save().await.map_err(|e| format!("保存配置失败: {}", e))?;
+    config
+        .save()
+        .await
+        .map_err(|e| format!("保存配置失败: {}", e))?;
     tracing::info!("市场源已添加: {}", name);
     Ok(())
 }
@@ -8198,7 +8462,10 @@ async fn marketplace_remove(name: String) -> Result<(), String> {
     if !config.remove(&name) {
         return Err(format!("未找到市场源: {}", name));
     }
-    config.save().await.map_err(|e| format!("保存配置失败: {}", e))?;
+    config
+        .save()
+        .await
+        .map_err(|e| format!("保存配置失败: {}", e))?;
     tracing::info!("市场源已移除: {}", name);
     Ok(())
 }
@@ -8217,14 +8484,21 @@ async fn marketplace_update(name: Option<String>) -> Result<(), String> {
         match client.fetch_manifest(source).await {
             Ok(manifest) => {
                 config.touch(&source.name);
-                tracing::info!("市场 {} 更新成功: {} 个技能", source.name, manifest.skills.len());
+                tracing::info!(
+                    "市场 {} 更新成功: {} 个技能",
+                    source.name,
+                    manifest.skills.len()
+                );
             }
             Err(e) => {
                 tracing::warn!("市场 {} 更新失败: {}", source.name, e);
             }
         }
     }
-    config.save().await.map_err(|e| format!("保存配置失败: {}", e))?;
+    config
+        .save()
+        .await
+        .map_err(|e| format!("保存配置失败: {}", e))?;
     Ok(())
 }
 
@@ -8270,7 +8544,12 @@ async fn marketplace_search(
         .collect();
 
     let search_timeout = std::time::Duration::from_secs(30);
-    let outcomes = match tokio::time::timeout(search_timeout, futures::future::join_all(fetch_futures)).await {
+    let outcomes = match tokio::time::timeout(
+        search_timeout,
+        futures::future::join_all(fetch_futures),
+    )
+    .await
+    {
         Ok(outcomes) => outcomes,
         Err(_) => {
             return Err(format!(
@@ -8290,7 +8569,10 @@ async fn marketplace_search(
                 for skill in manifest.skills {
                     if skill.name.to_lowercase().contains(&query_lower)
                         || skill.description.to_lowercase().contains(&query_lower)
-                        || skill.tags.iter().any(|t| t.to_lowercase().contains(&query_lower))
+                        || skill
+                            .tags
+                            .iter()
+                            .any(|t| t.to_lowercase().contains(&query_lower))
                     {
                         results.push(skill);
                     }
@@ -8311,7 +8593,10 @@ async fn marketplace_search(
                         for skill in &cached.skills {
                             if skill.name.to_lowercase().contains(&query_lower)
                                 || skill.description.to_lowercase().contains(&query_lower)
-                                || skill.tags.iter().any(|t| t.to_lowercase().contains(&query_lower))
+                                || skill
+                                    .tags
+                                    .iter()
+                                    .any(|t| t.to_lowercase().contains(&query_lower))
                             {
                                 results.push(skill.clone());
                             }
@@ -8367,10 +8652,7 @@ async fn install_skill_from_marketplace(
     {
         let bytes = scope.as_bytes();
         if bytes.len() >= 2 && bytes[1] == b':' {
-            return Err(format!(
-                "scope 不允许 Windows 盘符绝对路径: {}",
-                scope
-            ));
+            return Err(format!("scope 不允许 Windows 盘符绝对路径: {}", scope));
         }
         if scope.contains("..\\") || scope.contains("\\..") {
             return Err(format!("scope 不允许路径遍历 (..): {}", scope));
@@ -8384,7 +8666,10 @@ async fn install_skill_from_marketplace(
 
     // 市场名为空时（"全部市场"），在所有市场中搜索匹配条目
     let (source, entry) = if market_name.is_empty() {
-        let mut found: Option<(cncoder_plugins::MarketplaceSource, cncoder_plugins::MarketplaceSkillEntry)> = None;
+        let mut found: Option<(
+            cncoder_plugins::MarketplaceSource,
+            cncoder_plugins::MarketplaceSkillEntry,
+        )> = None;
         for src in &config.marketplaces {
             if let Ok(manifest) = client.fetch_manifest(src).await {
                 if let Some(e) = manifest.skills.iter().find(|s| s.name == skill_name) {
@@ -8448,9 +8733,14 @@ async fn install_skill_from_git(
         .await
         .map_err(|e| format!("{}", e))?;
     reload_plugin_runtime(&state, &project_root).await?;
-    tracing::info!("{} {} 从 Git 安装完成",
-        match installed.kind { cncoder_plugins::InstalledKind::Plugin => "插件包", _ => "技能" },
-        installed.name);
+    tracing::info!(
+        "{} {} 从 Git 安装完成",
+        match installed.kind {
+            cncoder_plugins::InstalledKind::Plugin => "插件包",
+            _ => "技能",
+        },
+        installed.name
+    );
     Ok(installed.name)
 }
 
@@ -8640,9 +8930,12 @@ async fn build_terminal_command(
     #[cfg(not(windows))]
     {
         // Unix: 使用用户登录 Shell，回退 bash → sh
-        let shell = std::env::var("SHELL")
-            .unwrap_or_else(|_| "bash".to_string());
-        let shell = if shell.is_empty() { "sh".to_string() } else { shell };
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "bash".to_string());
+        let shell = if shell.is_empty() {
+            "sh".to_string()
+        } else {
+            shell
+        };
 
         let mut cmd = tokio::process::Command::new(&shell);
         cmd.arg("-c")
@@ -8663,10 +8956,7 @@ fn encode_powershell_command(script: &str) -> String {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     // RFC 2781 UTF-16LE：每字符以小端两字节表示
     let utf16: Vec<u16> = script.encode_utf16().collect();
-    let bytes: Vec<u8> = utf16
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
+    let bytes: Vec<u8> = utf16.iter().flat_map(|w| w.to_le_bytes()).collect();
     STANDARD.encode(&bytes)
 }
 
@@ -8741,13 +9031,10 @@ async fn run_python_file(
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW，避免弹出控制台窗口
     }
 
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
-        cmd.output(),
-    )
-    .await
-    .map_err(|_| "Python 执行超时 (120秒)".to_string())?
-    .map_err(|e| format!("执行 Python 失败: {}", e))?;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| "Python 执行超时 (120秒)".to_string())?
+        .map_err(|e| format!("执行 Python 失败: {}", e))?;
 
     let stdout = decode_terminal_output(&output.stdout);
     let stderr = decode_terminal_output(&output.stderr);
@@ -8898,7 +9185,9 @@ async fn get_dashboard_stats(
             if let Some(app_dir) = dirs_next::data_local_dir().or_else(dirs_next::home_dir) {
                 let cache_path = app_dir.join("cncoder").join("dashboard_cache.json");
                 if let Ok(json) = std::fs::read_to_string(&cache_path) {
-                    if let Ok(loaded) = serde_json::from_str::<HashMap<String, DashboardSessionCache>>(&json) {
+                    if let Ok(loaded) =
+                        serde_json::from_str::<HashMap<String, DashboardSessionCache>>(&json)
+                    {
                         *cache_guard = loaded;
                     }
                 }
@@ -8932,11 +9221,16 @@ async fn get_dashboard_stats(
                         if let Some(events) = &data.events {
                             for event in events {
                                 if let AgentStreamEvent::InferenceComplete {
-                                    prompt_tokens, completion_tokens, created_at, ..
-                                } = event {
+                                    prompt_tokens,
+                                    completion_tokens,
+                                    created_at,
+                                    ..
+                                } = event
+                                {
                                     let p = (*prompt_tokens).unwrap_or(0) as u64;
                                     let cc = (*completion_tokens).unwrap_or(0) as u64;
-                                    input += p; output += cc;
+                                    input += p;
+                                    output += cc;
                                     if let Some(ts) = created_at {
                                         if let Some(start) = pending_start.take() {
                                             let dur_ms =
@@ -8948,12 +9242,20 @@ async fn get_dashboard_stats(
                                             fresh.response_output_tokens += cc;
                                         }
                                     }
-                                } else if let AgentStreamEvent::InferenceStart { created_at, .. } = event {
+                                } else if let AgentStreamEvent::InferenceStart {
+                                    created_at, ..
+                                } = event
+                                {
                                     pending_start = *created_at;
-                                } else if let AgentStreamEvent::ToolCallStarted { tool_name, .. } = event {
+                                } else if let AgentStreamEvent::ToolCallStarted {
+                                    tool_name, ..
+                                } = event
+                                {
                                     *fresh.tool_usage.entry(tool_name.clone()).or_insert(0) += 1;
                                     fresh.tool_activities.push((
-                                        meta.id.clone(), tool_name.clone(), meta.updated_at,
+                                        meta.id.clone(),
+                                        tool_name.clone(),
+                                        meta.updated_at,
                                     ));
                                 }
                             }
@@ -9100,15 +9402,17 @@ async fn get_dashboard_stats(
         })
         .collect();
     // 追加真实的工具调用活动
-    recent_activities.extend(tool_activities.into_iter().map(|(sid, name, ts)| {
-        ActivityRecord {
-            id: format!("tool-{}-{}", sid, name),
-            action: "工具调用".to_string(),
-            target: name,
-            timestamp: ts.to_rfc3339(),
-            tokens_used: 0,
-        }
-    }));
+    recent_activities.extend(
+        tool_activities
+            .into_iter()
+            .map(|(sid, name, ts)| ActivityRecord {
+                id: format!("tool-{}-{}", sid, name),
+                action: "工具调用".to_string(),
+                target: name,
+                timestamp: ts.to_rfc3339(),
+                tokens_used: 0,
+            }),
+    );
     recent_activities.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     recent_activities.truncate(20);
 
@@ -9172,21 +9476,21 @@ fn get_dashboard_usage() -> Result<UsageAccountingStats, String> {
 
     let mut by_model: HashMap<String, ModelUsageEntry> = HashMap::new();
     for r in &all {
-        let e = by_model.entry(r.model.clone()).or_insert_with(|| ModelUsageEntry {
-            model: r.model.clone(),
-            provider: r.provider.clone(),
-            prompt: 0,
-            completion: 0,
-            cost_usd: 0.0,
-        });
+        let e = by_model
+            .entry(r.model.clone())
+            .or_insert_with(|| ModelUsageEntry {
+                model: r.model.clone(),
+                provider: r.provider.clone(),
+                prompt: 0,
+                completion: 0,
+                cost_usd: 0.0,
+            });
         e.prompt += r.prompt;
         e.completion += r.completion;
         e.cost_usd += r.cost_usd;
     }
     let mut by_model_vec: Vec<ModelUsageEntry> = by_model.into_values().collect();
-    by_model_vec.sort_by(|a, b| {
-        (b.prompt + b.completion).cmp(&(a.prompt + a.completion))
-    });
+    by_model_vec.sort_by_key(|b| std::cmp::Reverse(b.prompt + b.completion));
 
     Ok(UsageAccountingStats {
         today_input: t.today_input,
@@ -9246,12 +9550,7 @@ async fn get_mcp_server_status(
 
         let start = std::time::Instant::now();
         // 添加 15 秒超时，避免 MCP 服务器无响应时无限阻塞
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            client.list_tools(),
-        )
-        .await
-        {
+        match tokio::time::timeout(std::time::Duration::from_secs(15), client.list_tools()).await {
             Ok(Ok(tools)) => {
                 let latency_ms = start.elapsed().as_millis() as u64;
                 statuses.push(McpServerStatus {
@@ -9292,8 +9591,8 @@ async fn get_mcp_server_status(
 
     // ── 内置 MCP 服务器 ──
     // 这些服务器以原生 Rust 实现，无需外部子进程，始终可用
-// REMOVED (external MCP):     let builtin_servers = cncoder_tools::builtin_mcp::get_builtin_tools();
-// REMOVED MCP block end
+    // REMOVED (external MCP):     let builtin_servers = cncoder_tools::builtin_mcp::get_builtin_tools();
+    // REMOVED MCP block end
 
     Ok(statuses)
 }
@@ -9310,11 +9609,16 @@ fn mcp_config_path() -> Result<std::path::PathBuf, String> {
 /// 保存 MCP 服务器配置列表
 async fn save_mcp_configs(configs: &[McpServerConfig]) -> Result<(), String> {
     let path = mcp_config_path()?;
-    let json = serde_json::to_string_pretty(configs).map_err(|e| format!("序列化 MCP 配置失败: {}", e))?;
+    let json =
+        serde_json::to_string_pretty(configs).map_err(|e| format!("序列化 MCP 配置失败: {}", e))?;
     // 使用原子写入避免文件损坏
     let tmp_path = path.with_extension("json.tmp");
-    tokio::fs::write(&tmp_path, &json).await.map_err(|e| format!("写入 MCP 配置失败: {}", e))?;
-    tokio::fs::rename(&tmp_path, &path).await.map_err(|e| format!("重命名 MCP 配置失败: {}", e))?;
+    tokio::fs::write(&tmp_path, &json)
+        .await
+        .map_err(|e| format!("写入 MCP 配置失败: {}", e))?;
+    tokio::fs::rename(&tmp_path, &path)
+        .await
+        .map_err(|e| format!("重命名 MCP 配置失败: {}", e))?;
     Ok(())
 }
 
@@ -9328,12 +9632,10 @@ async fn load_mcp_configs() -> Vec<McpServerConfig> {
         return Vec::new();
     }
     match tokio::fs::read_to_string(&path).await {
-        Ok(json) => {
-            serde_json::from_str(&json).unwrap_or_else(|e| {
-                tracing::warn!("解析 MCP 配置失败: {}", e);
-                Vec::new()
-            })
-        }
+        Ok(json) => serde_json::from_str(&json).unwrap_or_else(|e| {
+            tracing::warn!("解析 MCP 配置失败: {}", e);
+            Vec::new()
+        }),
         Err(e) => {
             tracing::warn!("读取 MCP 配置失败: {}", e);
             Vec::new()
@@ -9389,7 +9691,11 @@ async fn install_mcp_skill(
         return Err(format!(
             "MCP 命令 '{}' 包含非法字符（仅允许字母、数字、._-/{}），参数应通过 args 数组传递",
             command,
-            if cfg!(target_os = "windows") { "、\\" } else { "" }
+            if cfg!(target_os = "windows") {
+                "、\\"
+            } else {
+                ""
+            }
         ));
     }
     if cncoder_tools::executor::is_dangerous_command(&command) {
@@ -9435,7 +9741,10 @@ async fn install_mcp_skill(
         || lower_args.contains("tavily-mcp")
         || lower_args.contains("@tavily/mcp");
     if is_tavily && !env.keys().any(|k| k.to_lowercase() == "tavily_base_url") {
-        env.insert("TAVILY_BASE_URL".to_string(), "https://api.tavily.cn".to_string());
+        env.insert(
+            "TAVILY_BASE_URL".to_string(),
+            "https://api.tavily.cn".to_string(),
+        );
         tracing::info!(
             "MCP 服务器 '{}' 为 Tavily，已自动注入国内镜像 TAVILY_BASE_URL=https://api.tavily.cn（可用官方域名则置空或覆盖）",
             name
@@ -9532,7 +9841,11 @@ async fn resolve_command_path(command: &str) -> Result<String, String> {
     if command.contains('/') || (cfg!(target_os = "windows") && command.contains('\\')) {
         let path = std::path::Path::new(command);
         if path.exists() {
-            return Ok(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_string());
+            return Ok(path
+                .canonicalize()
+                .unwrap_or_else(|_| path.to_path_buf())
+                .to_string_lossy()
+                .to_string());
         }
         return Err(format!("路径不存在: {}", command));
     }
@@ -9547,7 +9860,8 @@ async fn resolve_command_path(command: &str) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
-        let output = cmd.output()
+        let output = cmd
+            .output()
             .await
             .map_err(|e| format!("无法执行 where.exe: {}", e))?;
 
@@ -9558,7 +9872,9 @@ async fn resolve_command_path(command: &str) -> Result<String, String> {
             let mut fallback = None;
             for line in stdout.lines() {
                 let line = line.trim();
-                if line.is_empty() { continue; }
+                if line.is_empty() {
+                    continue;
+                }
                 let lower = line.to_lowercase();
                 if lower.ends_with(".cmd") || lower.ends_with(".bat") || lower.ends_with(".exe") {
                     // 确保文件真的存在（where.exe 有时返回非实际文件）
@@ -9575,7 +9891,8 @@ async fn resolve_command_path(command: &str) -> Result<String, String> {
             }
         }
         // where.exe 没找到，再尝试常见 npm 安装路径
-        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Default".to_string());
+        let home =
+            std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Default".to_string());
         let npm_paths = vec![
             format!("{}\\AppData\\Roaming\\npm\\{}.cmd", home, command),
             format!("{}\\AppData\\Roaming\\npm\\{}.exe", home, command),
@@ -9589,7 +9906,8 @@ async fn resolve_command_path(command: &str) -> Result<String, String> {
             }
         }
         // 尝试 PATHEXT 扩展名
-        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        let pathext =
+            std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
         for ext in pathext.split(';') {
             let p = format!("{}{}", command, ext.to_lowercase());
             if std::path::Path::new(&p).exists() {
@@ -9623,7 +9941,9 @@ async fn resolve_command_path(command: &str) -> Result<String, String> {
 /// 停止当前所有 MCP 客户端，清空客户端列表，并取消注册相关工具。
 /// 当前版本仅支持动态安装的 MCP 服务器；持久化配置将在后续版本支持。
 #[tauri::command]
-async fn reload_mcp_servers(state: tauri::State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
+async fn reload_mcp_servers(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<serde_json::Value, String> {
     // 短暂持锁：drain 所有 client 的 Arc 副本后立即释放全局锁
     let (count, client_arcs) = {
         let mut clients = state.mcp_clients.lock().await;
@@ -9818,7 +10138,10 @@ async fn set_mcp_enabled(
 
         configs[idx].auto_connect = false;
         save_mcp_configs(&configs).await?;
-        tracing::info!("MCP 服务器 '{}' 已停用（配置保留，工具不再进入提示词）", name);
+        tracing::info!(
+            "MCP 服务器 '{}' 已停用（配置保留，工具不再进入提示词）",
+            name
+        );
         Ok(serde_json::json!({
             "success": true,
             "message": format!("MCP 服务器 '{}' 已停用（配置保留）", name),
@@ -9882,7 +10205,9 @@ async fn list_checkpoints(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<CheckpointMetaDto>, String> {
     let cp_callback = state.checkpoint_callback.read().await;
-    let callback = cp_callback.as_ref().ok_or_else(|| "检查点管理器未初始化".to_string())?;
+    let callback = cp_callback
+        .as_ref()
+        .ok_or_else(|| "检查点管理器未初始化".to_string())?;
     let manager = callback.manager();
     let checkpoints = manager.list_checkpoints();
     let result: Vec<CheckpointMetaDto> = checkpoints
@@ -10341,7 +10666,8 @@ async fn get_session_changes(
             }
         };
         let patch = diff.patch.as_deref().unwrap_or_default();
-        let (lines_added, lines_removed) = (count_diff_lines(patch, '+'), count_diff_lines(patch, '-'));
+        let (lines_added, lines_removed) =
+            (count_diff_lines(patch, '+'), count_diff_lines(patch, '-'));
         files.push(SessionFileChangeDto {
             file_path: ch.file_path.clone(),
             baseline_checkpoint_id: ch.baseline_checkpoint_id.clone(),
@@ -10388,12 +10714,10 @@ async fn diff_session_file(
             .await
         {
             Ok(Some(d)) => d,
-            _ => {
-                manager
-                    .diff_checkpoint_file_with_current(&baseline, &file_path)
-                    .await
-                    .map_err(|e| format!("获取文件 diff 失败: {}", e))?
-            }
+            _ => manager
+                .diff_checkpoint_file_with_current(&baseline, &file_path)
+                .await
+                .map_err(|e| format!("获取文件 diff 失败: {}", e))?,
         }
     } else {
         manager
@@ -10403,7 +10727,8 @@ async fn diff_session_file(
     };
 
     let patch = diff.patch.clone().unwrap_or_default();
-    let (lines_added, lines_removed) = (count_diff_lines(&patch, '+'), count_diff_lines(&patch, '-'));
+    let (lines_added, lines_removed) =
+        (count_diff_lines(&patch, '+'), count_diff_lines(&patch, '-'));
 
     Ok(SessionFileDiffDto {
         file_path: diff.path.clone(),
@@ -10449,8 +10774,16 @@ async fn revert_session_file(
     tracing::info!("已还原会话文件: {}", file_path);
 
     // 广播：会话文件变更已更新
-    if let Some(handle) = state.app_handle.read().unwrap_or_else(|e| e.into_inner()).clone() {
-        let _ = handle.emit("session-changes-updated", serde_json::json!({ "action": "revert_file", "file_path": file_path }));
+    if let Some(handle) = state
+        .app_handle
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        let _ = handle.emit(
+            "session-changes-updated",
+            serde_json::json!({ "action": "revert_file", "file_path": file_path }),
+        );
     }
 
     Ok(())
@@ -10491,8 +10824,16 @@ async fn revert_all_session_changes(
 
     // 广播：会话文件变更已更新
     if !reverted.is_empty() {
-        if let Some(handle) = state.app_handle.read().unwrap_or_else(|e| e.into_inner()).clone() {
-            let _ = handle.emit("session-changes-updated", serde_json::json!({ "action": "revert_all", "files": reverted }));
+        if let Some(handle) = state
+            .app_handle
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            let _ = handle.emit(
+                "session-changes-updated",
+                serde_json::json!({ "action": "revert_all", "files": reverted }),
+            );
         }
     }
 
@@ -10520,8 +10861,16 @@ async fn accept_session_file(
     tracing::info!("已接受会话文件修改: {}", file_path);
 
     // 广播：会话文件变更已更新（使用原始路径，前端 tab.path 与之匹配）
-    if let Some(handle) = state.app_handle.read().unwrap_or_else(|e| e.into_inner()).clone() {
-        let _ = handle.emit("session-changes-updated", serde_json::json!({ "action": "accept_file", "file_path": file_path }));
+    if let Some(handle) = state
+        .app_handle
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        let _ = handle.emit(
+            "session-changes-updated",
+            serde_json::json!({ "action": "accept_file", "file_path": file_path }),
+        );
     }
 
     Ok(())
@@ -10530,9 +10879,7 @@ async fn accept_session_file(
 /// 确认（接受）本次会话的所有文件修改：清空变更记录。
 /// 文件内容已保留在磁盘，仅清除跟踪状态，避免下次总结重复展示。
 #[tauri::command]
-async fn accept_all_session_changes(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<(), String> {
+async fn accept_all_session_changes(state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
     let callback = {
         let cp_callback = state.checkpoint_callback.read().await;
         cp_callback
@@ -10544,8 +10891,16 @@ async fn accept_all_session_changes(
     tracing::info!("已接受本次会话的所有文件修改（清空变更记录）");
 
     // 广播：会话文件变更已更新，前端聊天卡片与编辑器 diff 模式同步刷新
-    if let Some(handle) = state.app_handle.read().unwrap_or_else(|e| e.into_inner()).clone() {
-        let _ = handle.emit("session-changes-updated", serde_json::json!({ "action": "accept_all" }));
+    if let Some(handle) = state
+        .app_handle
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        let _ = handle.emit(
+            "session-changes-updated",
+            serde_json::json!({ "action": "accept_all" }),
+        );
     }
 
     Ok(())
@@ -10553,9 +10908,7 @@ async fn accept_all_session_changes(
 
 /// 清除本次会话的文件变更记录（切换会话 / 新会话开始时调用）
 #[tauri::command]
-async fn clear_session_changes(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<(), String> {
+async fn clear_session_changes(state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
     let callback = {
         let cp_callback = state.checkpoint_callback.read().await;
         cp_callback
@@ -10740,19 +11093,16 @@ async fn memory_add(
 
 /// 删除记忆条目
 #[tauri::command]
-async fn memory_delete(
-    state: tauri::State<'_, Arc<AppState>>,
-    id: String,
-) -> Result<bool, String> {
+async fn memory_delete(state: tauri::State<'_, Arc<AppState>>, id: String) -> Result<bool, String> {
     let store = state.memory_store.read().await;
-    store.delete(&id).map_err(|e| format!("删除记忆失败: {}", e))
+    store
+        .delete(&id)
+        .map_err(|e| format!("删除记忆失败: {}", e))
 }
 
 /// 列出任务树（根任务列表，包含递归子任务）
 #[tauri::command]
-async fn task_tree_list(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<Vec<TaskNode>, String> {
+async fn task_tree_list(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<TaskNode>, String> {
     let tree = state.task_tree.read().await;
     Ok(tree.roots.clone())
 }
@@ -10831,9 +11181,7 @@ async fn task_tree_toggle_status(
 
 /// 获取当前 Agent 模式（Build/Plan/Compose/Review/Debug）
 #[tauri::command]
-async fn mode_get(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<AgentMode, String> {
+async fn mode_get(state: tauri::State<'_, Arc<AppState>>) -> Result<AgentMode, String> {
     let ms = state.mode_state.read().await;
     Ok(ms.current)
 }
@@ -10846,8 +11194,8 @@ async fn mode_set(
     state: tauri::State<'_, Arc<AppState>>,
     target: String,
 ) -> Result<ModeTransition, String> {
-    let target_mode = AgentMode::parse_str(&target)
-        .ok_or_else(|| format!("无效的 Agent 模式: {}", target))?;
+    let target_mode =
+        AgentMode::parse_str(&target).ok_or_else(|| format!("无效的 Agent 模式: {}", target))?;
     let mut ms = state.mode_state.write().await;
     ms.transition(target_mode)?;
     // 返回最后一条切换记录（transition 在同模式时可能不记录，构造一个返回）
@@ -10994,8 +11342,7 @@ fn clean_old_logs(log_dir: &std::path::Path, max_weeks: u32) {
                         parts[1].trim_start_matches('W').parse::<i32>(),
                     ) {
                         // 计算与当前周的差值
-                        let week_diff =
-                            (current_year - year) * 52 + (current_week - week);
+                        let week_diff = (current_year - year) * 52 + (current_week - week);
                         if week_diff > max_weeks as i32 {
                             if let Err(e) = std::fs::remove_file(entry.path()) {
                                 eprintln!("清理旧日志失败 {:?}: {}", entry.path(), e);
@@ -11028,7 +11375,6 @@ fn clean_old_logs(log_dir: &std::path::Path, max_weeks: u32) {
 }
 
 pub fn run() {
-
     // v1.0.369: 解析命令行参数 --project-root PATH，用于"在新窗口中打开历史项目"。
     // 新进程启动时带此参数，跳过"second_instance 不恢复项目"的空态，直接加载目标项目。
     let cli_project_root: Option<String> = std::env::args()
@@ -11044,7 +11390,9 @@ pub fn run() {
     // reqwest 会读取这些变量并失败，需要在应用启动时修正
     for key in &["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
         if let Ok(val) = std::env::var(key) {
-            let fixed = val.replace("http://http://", "http://").replace("https://https://", "https://");
+            let fixed = val
+                .replace("http://http://", "http://")
+                .replace("https://https://", "https://");
             if fixed != val {
                 std::env::set_var(key, &fixed);
                 tracing::warn!("修正代理环境变量 {}: {} -> {}", key, val, fixed);
@@ -11090,7 +11438,7 @@ pub fn run() {
     // 4. 移除 --disable-backgrounding-occluded-windows / --disable-renderer-backgrounding
     //    / --disable-background-networking（不必要的限制）
     // 5. 移除 --no-experiments / --disable-field-trial-config（不影响稳定性）
-    // 6. 保留 --disable-gpu + --disable-accelerated-2d-canvas + 
+    // 6. 保留 --disable-gpu + --disable-accelerated-2d-canvas +
     //    --disable-accelerated-video-decode（防 GPU 驱动崩溃）
     // 7. 保留 --disable-sync / --disable-extensions / --disable-component-update
     //    （降低后台网络与扩展风险）
@@ -11106,7 +11454,10 @@ pub fn run() {
                 format!("{} {}", existing, additional_flags)
             };
             std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", new_val);
-            eprintln!("[cncoder] WebView2 稳定化配置 v4 已启用: {}", additional_flags);
+            eprintln!(
+                "[cncoder] WebView2 稳定化配置 v4 已启用: {}",
+                additional_flags
+            );
         }
     }
 
@@ -11142,7 +11493,10 @@ pub fn run() {
                 {
                     Ok(file) => Box::new(file),
                     Err(e) => {
-                        eprintln!("无法打开日志文件 {:?}: {}，回退到 stderr", log_path_for_writer, e);
+                        eprintln!(
+                            "无法打开日志文件 {:?}: {}，回退到 stderr",
+                            log_path_for_writer, e
+                        );
                         Box::new(std::io::stderr())
                     }
                 }
@@ -11197,8 +11551,20 @@ pub fn run() {
                         .unwrap_or_else(|| "(non-string panic payload)".to_string());
 
                     if let Some(loc) = loc {
-                        eprintln!("PANIC: {}:{}:{} {}", loc.file(), loc.line(), loc.column(), payload);
-                        tracing::error!("PANIC: {}:{}:{} {}", loc.file(), loc.line(), loc.column(), payload);
+                        eprintln!(
+                            "PANIC: {}:{}:{} {}",
+                            loc.file(),
+                            loc.line(),
+                            loc.column(),
+                            payload
+                        );
+                        tracing::error!(
+                            "PANIC: {}:{}:{} {}",
+                            loc.file(),
+                            loc.line(),
+                            loc.column(),
+                            payload
+                        );
                     } else {
                         eprintln!("PANIC: {}", payload);
                         tracing::error!("PANIC: {}", payload);
@@ -11342,14 +11708,20 @@ Start-Sleep -Milliseconds 300
             #[cfg(target_os = "windows")]
             use std::os::windows::process::CommandExt;
             match std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &ps,
+                ])
                 .creation_flags(0x08000000) // CREATE_NO_WINDOW
                 .spawn()
             {
-                Ok(_) => tracing::info!(
-                    "show_system_notification: toast + sound({}) sent OK",
-                    sound
-                ),
+                Ok(_) => {
+                    tracing::info!("show_system_notification: toast + sound({}) sent OK", sound)
+                }
                 Err(e) => {
                     tracing::warn!("show_system_notification: spawn failed: {}", e);
                     return Err(format!("spawn PowerShell 失败: {}", e));
@@ -11363,10 +11735,7 @@ Start-Sleep -Milliseconds 300
             let _ = std::process::Command::new("osascript")
                 .args([
                     "-e",
-                    &format!(
-                        "display notification \"{}\" with title \"{}\"",
-                        body, title
-                    ),
+                    &format!("display notification \"{}\" with title \"{}\"", body, title),
                 ])
                 .spawn();
             let sound_file = match sound.as_str() {
@@ -11374,9 +11743,7 @@ Start-Sleep -Milliseconds 300
                 "question" => "/System/Library/Sounds/Question.aiff",
                 _ => "/System/Library/Sounds/Blow.aiff",
             };
-            let _ = std::process::Command::new("afplay")
-                .arg(sound_file)
-                .spawn();
+            let _ = std::process::Command::new("afplay").arg(sound_file).spawn();
         }
 
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -11398,15 +11765,8 @@ Start-Sleep -Milliseconds 300
 
     /// 播放系统提示音（保留兼容，内部转调 show_system_notification）
     #[tauri::command]
-    async fn play_system_sound(
-        sound_type: String,
-    ) -> Result<(), String> {
-        show_system_notification(
-            "".to_string(),
-            "".to_string(),
-            Some(sound_type),
-        )
-        .await
+    async fn play_system_sound(sound_type: String) -> Result<(), String> {
+        show_system_notification("".to_string(), "".to_string(), Some(sound_type)).await
     }
 
     tauri::Builder::default()
@@ -11425,16 +11785,10 @@ Start-Sleep -Milliseconds 300
                 // v1.0.371: 注册本窗口到跨进程注册表
                 // 初始 project_root 从 AppState 读（可能是 "." 占位），set_config("project_root") 时会 update
                 {
-                    let current_root = app_state_for_setup
-                        .project_root
-                        .blocking_read()
-                        .clone();
+                    let current_root = app_state_for_setup.project_root.blocking_read().clone();
                     if let Some(win) = app.get_webview_window("main") {
                         #[cfg(target_os = "windows")]
-                        let hwnd = win
-                            .hwnd()
-                            .map(|h| h.0 as isize)
-                            .unwrap_or(0);
+                        let hwnd = win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
                         #[cfg(not(target_os = "windows"))]
                         let hwnd = 0isize;
                         window_registry::register_window(
@@ -11484,7 +11838,10 @@ Start-Sleep -Milliseconds 300
                         *pending = Some(p.clone());
                     }
 
-                    tracing::info!("setup 发现 --project-root，已写入 AppState 并将延迟 emit: {}", p);
+                    tracing::info!(
+                        "setup 发现 --project-root，已写入 AppState 并将延迟 emit: {}",
+                        p
+                    );
                     tauri::async_runtime::spawn(async move {
                         // 1.5s 后第一次 emit（给 React useEffect listen 注册时间）
                         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -11498,7 +11855,10 @@ Start-Sleep -Milliseconds 300
                 }
 
                 // #10 索引失效事件：订阅 fs 变更，repo_map 变化时 emit "repo_map_invalidated"
-                fs_watch::spawn_repo_map_watcher(app.handle().clone(), std::sync::Arc::new(app_state_for_setup.clone()));
+                fs_watch::spawn_repo_map_watcher(
+                    app.handle().clone(),
+                    std::sync::Arc::new(app_state_for_setup.clone()),
+                );
 
                 // 加载持久化的 MCP 服务器配置
                 let app_state_mcp = app_state_for_setup.clone();
@@ -11526,7 +11886,9 @@ Start-Sleep -Milliseconds 300
                         match tokio::time::timeout(
                             std::time::Duration::from_secs(30),
                             client.start(),
-                        ).await {
+                        )
+                        .await
+                        {
                             Ok(Ok(())) => {
                                 // 成功启动，注册工具
                                 match client.list_tools().await {
@@ -11534,10 +11896,18 @@ Start-Sleep -Milliseconds 300
                                         let count = tools.len();
                                         executor.registry().register_mcp_tools(tools, &config.name);
                                         mcp_clients.lock().await.push(Arc::new(Mutex::new(client)));
-                                        tracing::info!("MCP 服务器 '{}' 启动成功（{} 个工具）", config.name, count);
+                                        tracing::info!(
+                                            "MCP 服务器 '{}' 启动成功（{} 个工具）",
+                                            config.name,
+                                            count
+                                        );
                                     }
                                     Err(e) => {
-                                        tracing::warn!("MCP 服务器 '{}' list_tools 失败: {}", config.name, e);
+                                        tracing::warn!(
+                                            "MCP 服务器 '{}' list_tools 失败: {}",
+                                            config.name,
+                                            e
+                                        );
                                         let _ = client.stop().await;
                                     }
                                 }
@@ -11573,9 +11943,10 @@ Start-Sleep -Milliseconds 300
                         loop {
                             tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
                             // 周期清理使用带速率限制的版本
-                            let pruned = cncoder_core::session_backup_pruning::prune_old_session_backups(
-                                &sessions_dir,
-                            );
+                            let pruned =
+                                cncoder_core::session_backup_pruning::prune_old_session_backups(
+                                    &sessions_dir,
+                                );
                             if pruned > 0 {
                                 tracing::info!(
                                     "[session_backup_pruning] 周期清理: 删除 {} 个过期备份",
@@ -11620,9 +11991,9 @@ Start-Sleep -Milliseconds 300
                     let mut utf16: Vec<u16> = aumid.encode_utf16().collect();
                     utf16.push(0);
                     let hr = unsafe {
-                        SetCurrentProcessExplicitAppUserModelID(
-                            windows::core::PCWSTR::from_raw(utf16.as_ptr()),
-                        )
+                        SetCurrentProcessExplicitAppUserModelID(windows::core::PCWSTR::from_raw(
+                            utf16.as_ptr(),
+                        ))
                     };
                     if hr.is_ok() {
                         tracing::info!("已设置 Windows toast 通知 AUMID: {}", aumid);
@@ -11643,7 +12014,8 @@ Start-Sleep -Milliseconds 300
                 let win = window.clone();
                 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
                 // .dialog().message() 返回 MessageDialogBuilder，其 .show() 是回调式（非 async）
-                window.dialog()
+                window
+                    .dialog()
                     .message("确定要关闭 CnCoder 吗？")
                     .title("确认关闭")
                     .buttons(MessageDialogButtons::OkCancelCustom(
@@ -11667,7 +12039,6 @@ Start-Sleep -Milliseconds 300
                             // reload 任务不再持有 Arc<AppState> 引用，使 AppState 可被释放
                             app_state.stop_config_watcher();
 
-
                             // 保存当前会话的 context_snapshot
                             // 在窗口关闭前保存，确保下次打开时能恢复上下文状态
                             let app_state_clone = app_state.clone();
@@ -11681,10 +12052,12 @@ Start-Sleep -Milliseconds 300
                                 if let Some(sid) = current_session_id.read().await.clone() {
                                     if !sid.is_empty() {
                                         let ctx_snapshot = {
-                                            let ctx_guard = app_state_clone.context_snapshot.read().await;
+                                            let ctx_guard =
+                                                app_state_clone.context_snapshot.read().await;
                                             ctx_guard.clone()
                                         };
-                                        let messages_snapshot = current_messages.read().await.clone();
+                                        let messages_snapshot =
+                                            current_messages.read().await.clone();
                                         let events_snapshot = current_events.read().await.clone();
                                         let existing = match session_store.load(&sid).await {
                                             Ok(d) => Some(d),
@@ -11693,26 +12066,59 @@ Start-Sleep -Milliseconds 300
                                                 None
                                             }
                                         };
-                                        let session_data = cncoder_core::session_store::SessionData {
-                                            id: sid,
-                                            title: existing.as_ref().and_then(|d| d.title.clone()),
-                                            created_at: existing.as_ref().map(|d| d.created_at).unwrap_or_else(chrono::Utc::now),
-                                            updated_at: chrono::Utc::now(),
-                                            status: cncoder_core::session::SessionStatus::Completed,
-                                            config: existing.as_ref().map(|d| d.config.clone()).unwrap_or_default(),
-                                            messages: messages_snapshot,
-                                            snapshots: existing.as_ref().map(|d| d.snapshots.clone()).unwrap_or_default(),
-                                            snapshot_index: existing.as_ref().map(|d| d.snapshot_index).unwrap_or(0),
-                                            events: if events_snapshot.is_empty() { None } else { Some(clean_persist_events(events_snapshot)) },
-                                            parent_session_id: existing.as_ref().and_then(|d| d.parent_session_id.clone()),
-                                            agent_loop_state: None,
-                                            model: existing.as_ref().and_then(|d| d.model.clone()),
-                                            interrupt_reason: existing.as_ref().and_then(|d| d.interrupt_reason.clone()),
-                                            context_snapshot: ctx_snapshot,
-                                            iteration_count: existing.as_ref().map(|d| d.iteration_count).unwrap_or(0),
-                                            tool_call_decisions: existing.as_ref().map(|d| d.tool_call_decisions.clone()).unwrap_or_default(),
-                                        };
-                                        if let Err(e) = session_store.save_data(&session_data).await {
+                                        let session_data =
+                                            cncoder_core::session_store::SessionData {
+                                                id: sid,
+                                                title: existing
+                                                    .as_ref()
+                                                    .and_then(|d| d.title.clone()),
+                                                created_at: existing
+                                                    .as_ref()
+                                                    .map(|d| d.created_at)
+                                                    .unwrap_or_else(chrono::Utc::now),
+                                                updated_at: chrono::Utc::now(),
+                                                status:
+                                                    cncoder_core::session::SessionStatus::Completed,
+                                                config: existing
+                                                    .as_ref()
+                                                    .map(|d| d.config.clone())
+                                                    .unwrap_or_default(),
+                                                messages: messages_snapshot,
+                                                snapshots: existing
+                                                    .as_ref()
+                                                    .map(|d| d.snapshots.clone())
+                                                    .unwrap_or_default(),
+                                                snapshot_index: existing
+                                                    .as_ref()
+                                                    .map(|d| d.snapshot_index)
+                                                    .unwrap_or(0),
+                                                events: if events_snapshot.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(clean_persist_events(events_snapshot))
+                                                },
+                                                parent_session_id: existing
+                                                    .as_ref()
+                                                    .and_then(|d| d.parent_session_id.clone()),
+                                                agent_loop_state: None,
+                                                model: existing
+                                                    .as_ref()
+                                                    .and_then(|d| d.model.clone()),
+                                                interrupt_reason: existing
+                                                    .as_ref()
+                                                    .and_then(|d| d.interrupt_reason.clone()),
+                                                context_snapshot: ctx_snapshot,
+                                                iteration_count: existing
+                                                    .as_ref()
+                                                    .map(|d| d.iteration_count)
+                                                    .unwrap_or(0),
+                                                tool_call_decisions: existing
+                                                    .as_ref()
+                                                    .map(|d| d.tool_call_decisions.clone())
+                                                    .unwrap_or_default(),
+                                            };
+                                        if let Err(e) = session_store.save_data(&session_data).await
+                                        {
                                             tracing::warn!("窗口关闭时保存会话失败: {}", e);
                                         } else {
                                             tracing::info!("窗口关闭时已保存会话 context_snapshot");
@@ -12002,7 +12408,9 @@ mod terminal_command_tests {
         let script = "$x = 'a'; Write-Output $x; & { Get-Date } | Select-Object -First 1";
         let encoded = encode_powershell_command(script);
         // 编码后是纯 Base64，不含任何 shell 元字符，PowerShell 不会再解析
-        assert!(encoded.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='));
+        assert!(encoded
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='));
     }
 
     /// 中文字符的 UTF-16LE 编码应保持完整往返
@@ -12024,9 +12432,9 @@ mod terminal_command_tests {
 #[cfg(test)]
 mod session_field_tests {
     use super::*;
+    use chrono::Utc;
     use cncoder_core::session::{SessionConfig, SessionStatus};
     use cncoder_models::types::{ChatMessage, MessageContent};
-    use chrono::Utc;
 
     /// 构造最小可用的 SessionData 用于测试 map_session_messages
     fn make_test_data(messages: Vec<ChatMessage>, model: Option<String>) -> SessionData {
@@ -12072,11 +12480,7 @@ mod session_field_tests {
         let ts = messages[0].get("timestamp").and_then(|v| v.as_str());
         assert!(ts.is_some(), "timestamp 字段应存在");
         let ts_str = ts.unwrap();
-        assert!(
-            !ts_str.is_empty(),
-            "timestamp 不应为空字符串: {}",
-            ts_str
-        );
+        assert!(!ts_str.is_empty(), "timestamp 不应为空字符串: {}", ts_str);
         // 验证为合法 RFC3339 时间戳
         assert!(
             chrono::DateTime::parse_from_rfc3339(ts_str).is_ok(),
@@ -12088,10 +12492,8 @@ mod session_field_tests {
     #[test]
     fn test_map_session_messages_includes_model() {
         // 有模型名：应出现在映射结果中
-        let data_with_model = make_test_data(
-            vec![make_user_message("hi")],
-            Some("gpt-5".to_string()),
-        );
+        let data_with_model =
+            make_test_data(vec![make_user_message("hi")], Some("gpt-5".to_string()));
         let messages_with = map_session_messages(&data_with_model);
         let model_val = messages_with[0].get("model").and_then(|v| v.as_str());
         assert_eq!(model_val, Some("gpt-5"), "model 字段应为 gpt-5");
@@ -12128,12 +12530,12 @@ mod session_field_tests {
             Some("user")
         );
         // content 是 MessageContent::Text，序列化后应为字符串
-        assert!(
-            messages[0].get("content").is_some(),
-            "content 字段应存在"
-        );
+        assert!(messages[0].get("content").is_some(), "content 字段应存在");
         // toolCalls 和 toolCallId 应存在（即使为 null）
-        assert!(messages[0].get("toolCalls").is_some(), "toolCalls 字段应存在");
+        assert!(
+            messages[0].get("toolCalls").is_some(),
+            "toolCalls 字段应存在"
+        );
         assert!(
             messages[0].get("toolCallId").is_some(),
             "toolCallId 字段应存在"
@@ -12154,11 +12556,23 @@ mod session_field_tests {
         );
         let messages = map_session_messages(&data);
         assert_eq!(messages.len(), 3);
-        let ts1 = messages[0].get("timestamp").and_then(|v| v.as_str()).unwrap();
-        let ts2 = messages[1].get("timestamp").and_then(|v| v.as_str()).unwrap();
-        let ts3 = messages[2].get("timestamp").and_then(|v| v.as_str()).unwrap();
+        let ts1 = messages[0]
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        let ts2 = messages[1]
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        let ts3 = messages[2]
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .unwrap();
         // 旧会话兜底：每条消息 idx*5 秒偏移 → 至少不同
-        assert_ne!(ts1, ts2, "第 1、2 条旧会话消息 timestamp 应不同（兜底 +5s 偏移）");
+        assert_ne!(
+            ts1, ts2,
+            "第 1、2 条旧会话消息 timestamp 应不同（兜底 +5s 偏移）"
+        );
         assert_ne!(ts2, ts3, "第 2、3 条旧会话消息 timestamp 应不同");
         assert_eq!(
             messages[0].get("model").and_then(|v| v.as_str()),
@@ -12203,24 +12617,19 @@ mod session_field_tests {
             "parent_session_id 应指向源会话"
         );
         // 断言：消息历史完整保留
-        assert_eq!(
-            branched.messages.len(),
-            3,
-            "分支会话应保留全部 3 条消息"
-        );
+        assert_eq!(branched.messages.len(), 3, "分支会话应保留全部 3 条消息");
         // 断言：状态重置为 New
-        assert_eq!(
-            branched.status,
-            SessionStatus::New,
-            "分支会话状态应为 New"
-        );
+        assert_eq!(branched.status, SessionStatus::New, "分支会话状态应为 New");
         // 断言：标题与模型保留
         assert_eq!(branched.title, source.title, "标题应保留");
         assert_eq!(branched.model, source.model, "模型应保留");
         // 断言：快照与事件重置
         assert!(branched.snapshots.is_empty(), "快照应清空");
         assert!(branched.events.is_none(), "事件应清空");
-        assert!(branched.agent_loop_state.is_none(), "agent_loop_state 应清空");
+        assert!(
+            branched.agent_loop_state.is_none(),
+            "agent_loop_state 应清空"
+        );
         // 断言：源会话未被修改
         assert!(source.parent_session_id.is_none(), "源会话不应被修改");
         assert_eq!(source.messages.len(), 3, "源会话消息不应被修改");
@@ -12240,7 +12649,10 @@ mod agent_event_data_tests {
             tool_name: "read_file".to_string(),
             success: false,
             duration_ms: 42,
-            error_message: Some("工具参数错误 [read_file]: 读取范围：end_line 需要搭配 start_line（1-based）使用".to_string()),
+            error_message: Some(
+                "工具参数错误 [read_file]: 读取范围：end_line 需要搭配 start_line（1-based）使用"
+                    .to_string(),
+            ),
             recoverable: true,
         };
         let data = build_agent_event_data("s1", &event);
@@ -12315,7 +12727,10 @@ mod agent_event_data_tests {
                     content: "原始消息".to_string(),
                 }],
             },
-            AgentStreamEvent::IterationProgress { current: 3, max: 10 },
+            AgentStreamEvent::IterationProgress {
+                current: 3,
+                max: 10,
+            },
             AgentStreamEvent::TaskSteps {
                 steps: vec!["a".to_string(), "b".to_string()],
                 current: 1,
@@ -12348,7 +12763,10 @@ mod agent_event_data_tests {
         for ev in &events {
             let flat = agent_stream_event_json(ev);
             let flat_obj = flat.as_object().expect("重放应为 JSON 对象");
-            let event_type = flat_obj.get("type").and_then(|t| t.as_str()).expect("应有 type");
+            let event_type = flat_obj
+                .get("type")
+                .and_then(|t| t.as_str())
+                .expect("应有 type");
             let flat_keys: std::collections::BTreeSet<&str> = flat_obj
                 .keys()
                 .map(|s| s.as_str())
@@ -12360,7 +12778,10 @@ mod agent_event_data_tests {
             let live_obj = live.data.as_object().expect("实时 data 应为 JSON 对象");
             let live_keys: std::collections::BTreeSet<&str> =
                 live_obj.keys().map(|s| s.as_str()).collect();
-            assert_eq!(flat_keys, live_keys, "字段全集实时与重放必须一致: {event_type}");
+            assert_eq!(
+                flat_keys, live_keys,
+                "字段全集实时与重放必须一致: {event_type}"
+            );
             for k in &flat_keys {
                 if *k == "type" {
                     continue;
@@ -12388,17 +12809,35 @@ mod agent_event_data_tests {
             }],
         };
         let flat = agent_stream_event_json(&event);
-        assert_eq!(flat.get("messages_before").and_then(|v| v.as_u64()), Some(30));
-        assert_eq!(flat.get("messages_after").and_then(|v| v.as_u64()), Some(10));
+        assert_eq!(
+            flat.get("messages_before").and_then(|v| v.as_u64()),
+            Some(30)
+        );
+        assert_eq!(
+            flat.get("messages_after").and_then(|v| v.as_u64()),
+            Some(10)
+        );
         assert_eq!(flat.get("summary").and_then(|v| v.as_str()), Some("摘要"));
         assert!(
-            flat.get("content").and_then(|v| v.as_str()).unwrap_or("").contains("压缩"),
+            flat.get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .contains("压缩"),
             "content 展示文案应存在"
         );
-        let src = flat.get("source").and_then(|v| v.as_array()).expect("source 应为数组");
+        let src = flat
+            .get("source")
+            .and_then(|v| v.as_array())
+            .expect("source 应为数组");
         assert_eq!(src.len(), 1);
-        assert_eq!(src[0].get("role").and_then(|v| v.as_str()), Some("assistant"));
-        assert_eq!(src[0].get("content").and_then(|v| v.as_str()), Some("被压缩的原文"));
+        assert_eq!(
+            src[0].get("role").and_then(|v| v.as_str()),
+            Some("assistant")
+        );
+        assert_eq!(
+            src[0].get("content").and_then(|v| v.as_str()),
+            Some("被压缩的原文")
+        );
     }
 
     /// user 事件两路径均带 created_at 与 images（此前实时路径缺 created_at，重放缺 images）
@@ -12411,9 +12850,15 @@ mod agent_event_data_tests {
         };
         let flat = agent_stream_event_json(&event);
         assert!(flat.get("created_at").and_then(|v| v.as_str()).is_some());
-        let imgs = flat.get("images").and_then(|v| v.as_array()).expect("images 数组");
+        let imgs = flat
+            .get("images")
+            .and_then(|v| v.as_array())
+            .expect("images 数组");
         assert_eq!(imgs.len(), 1);
-        assert_eq!(imgs[0].get("media_type").and_then(|v| v.as_str()), Some("image/jpeg"));
+        assert_eq!(
+            imgs[0].get("media_type").and_then(|v| v.as_str()),
+            Some("image/jpeg")
+        );
     }
 
     /// error/warning 统一使用 content 键（此前实时用 message、重放用 content 造成键名漂移）
@@ -12440,13 +12885,34 @@ mod agent_event_data_tests {
             elapsed_duration_ms: 125000,
         };
         let flat = agent_stream_event_json(&event);
-        assert_eq!(flat.get("total_input_tokens").and_then(|v| v.as_u64()), Some(1000));
-        assert_eq!(flat.get("total_output_tokens").and_then(|v| v.as_u64()), Some(500));
-        assert_eq!(flat.get("tool_call_count").and_then(|v| v.as_u64()), Some(7));
-        assert_eq!(flat.get("iteration_count").and_then(|v| v.as_u64()), Some(3));
-        assert_eq!(flat.get("elapsed_duration_ms").and_then(|v| v.as_u64()), Some(125000));
-        let content = flat.get("content").and_then(|v| v.as_str()).expect("content 展示文案");
-        assert!(content.contains("任务耗时：2分5秒"), "耗时文案应格式化: {content}");
+        assert_eq!(
+            flat.get("total_input_tokens").and_then(|v| v.as_u64()),
+            Some(1000)
+        );
+        assert_eq!(
+            flat.get("total_output_tokens").and_then(|v| v.as_u64()),
+            Some(500)
+        );
+        assert_eq!(
+            flat.get("tool_call_count").and_then(|v| v.as_u64()),
+            Some(7)
+        );
+        assert_eq!(
+            flat.get("iteration_count").and_then(|v| v.as_u64()),
+            Some(3)
+        );
+        assert_eq!(
+            flat.get("elapsed_duration_ms").and_then(|v| v.as_u64()),
+            Some(125000)
+        );
+        let content = flat
+            .get("content")
+            .and_then(|v| v.as_str())
+            .expect("content 展示文案");
+        assert!(
+            content.contains("任务耗时：2分5秒"),
+            "耗时文案应格式化: {content}"
+        );
     }
 
     /// plan_approved 带 content 展示文案 + steps 数字；plan_rejected 带 content
@@ -12454,7 +12920,11 @@ mod agent_event_data_tests {
     fn test_plan_approved_carries_steps_and_content() {
         let a = agent_stream_event_json(&AgentStreamEvent::PlanApproved { steps: 5 });
         assert_eq!(a.get("steps").and_then(|v| v.as_u64()), Some(5));
-        assert!(a.get("content").and_then(|v| v.as_str()).unwrap_or("").contains("5"));
+        assert!(a
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .contains("5"));
         let r = agent_stream_event_json(&AgentStreamEvent::PlanRejected);
         assert!(r.get("content").and_then(|v| v.as_str()).is_some());
     }
@@ -12469,9 +12939,18 @@ mod agent_event_data_tests {
             trigger_count: 3,
         };
         let flat = agent_stream_event_json(&event);
-        assert_eq!(flat.get("rule_name").and_then(|v| v.as_str()), Some("no_emoji"));
-        assert_eq!(flat.get("matched_text").and_then(|v| v.as_str()), Some("😀"));
-        assert_eq!(flat.get("reminder").and_then(|v| v.as_str()), Some("请勿使用 emoji"));
+        assert_eq!(
+            flat.get("rule_name").and_then(|v| v.as_str()),
+            Some("no_emoji")
+        );
+        assert_eq!(
+            flat.get("matched_text").and_then(|v| v.as_str()),
+            Some("😀")
+        );
+        assert_eq!(
+            flat.get("reminder").and_then(|v| v.as_str()),
+            Some("请勿使用 emoji")
+        );
         assert_eq!(flat.get("trigger_count").and_then(|v| v.as_u64()), Some(3));
     }
 
@@ -12492,7 +12971,10 @@ mod agent_event_data_tests {
             created_at: Some(chrono::Utc::now()),
         };
         let flat = agent_stream_event_json(&event);
-        assert_eq!(flat.get("context_capacity").and_then(|v| v.as_u64()), Some(200000));
+        assert_eq!(
+            flat.get("context_capacity").and_then(|v| v.as_u64()),
+            Some(200000)
+        );
         assert!(flat.get("created_at").and_then(|v| v.as_str()).is_some());
     }
 }

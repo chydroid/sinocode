@@ -29,7 +29,9 @@ async fn main() {
     // reqwest 会读取这些变量并失败，需要在应用启动时修正
     for key in &["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
         if let Ok(val) = std::env::var(key) {
-            let fixed = val.replace("http://http://", "http://").replace("https://https://", "https://");
+            let fixed = val
+                .replace("http://http://", "http://")
+                .replace("https://https://", "https://");
             if fixed != val {
                 std::env::set_var(key, &fixed);
                 eprintln!("[E2E] 修正代理环境变量 {}: {} -> {}", key, val, fixed);
@@ -44,7 +46,11 @@ async fn main() {
                 tracing_subscriber::EnvFilter::new("info,cncoder_core=debug,cncoder_models=debug")
             }),
         )
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_target(true))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_target(true),
+        )
         .init();
 
     println!("=== CnCoder E2E 端到端测试 ===\n");
@@ -62,7 +68,10 @@ async fn main() {
         println!("  [E2E] 强制配置 ECloud 提供商进行测试...");
         use cncoder_core::config::ProviderEntry;
         // 移除已有的 ECloud 提供商（如果有）
-        config.general.providers.retain(|p| p.name.to_lowercase() != "ecloud");
+        config
+            .general
+            .providers
+            .retain(|p| p.name.to_lowercase() != "ecloud");
         // 添加正确的 ECloud 配置
         config.general.providers.push(ProviderEntry {
             name: "ECloud".to_string(),
@@ -74,7 +83,10 @@ async fn main() {
             secret_key_env: None,
             send_stream_options: false,
         });
-        config.api_keys.insert("ecloud".to_string(), "sac_0vJZM2EcR7V8qEsBGqnxd2Vc6ppiVnbdznklXHk".to_string());
+        config.api_keys.insert(
+            "ecloud".to_string(),
+            "sac_0vJZM2EcR7V8qEsBGqnxd2Vc6ppiVnbdznklXHk".to_string(),
+        );
         config.general.default_provider = "ECloud".to_string();
         config.general.default_model = "cm-code-latest".to_string();
         // 清空 fallback_models 避免干扰测试
@@ -156,7 +168,13 @@ async fn main() {
     }
 
     for entry in &entries {
-        let EntryInfo { name, provider_type, model, base_url, available_models } = entry;
+        let EntryInfo {
+            name,
+            provider_type,
+            model,
+            base_url,
+            available_models,
+        } = entry;
         let api_key = config.get_api_key(name);
         let secret_key = config.api_keys.get(&format!("{}_secret", name)).cloned();
 
@@ -315,8 +333,8 @@ async fn main() {
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(RwLock::new(None)),
         edit_transaction_callback: None,
-            session_history_searcher: None,
-            skill_loader: None,
+        session_history_searcher: None,
+        skill_loader: None,
         output_callback: Arc::new(RwLock::new(None)),
         allowed_commands: None,
         session_allowed_commands: Arc::new(RwLock::new(std::collections::HashSet::new())),
@@ -406,11 +424,12 @@ async fn main() {
                     error_msg = msg.clone();
                 }
                 AgentStreamEvent::ToolCallStarted {
-                    call_id,
-                    tool_name,
-                    ..
+                    call_id, tool_name, ..
                 } => {
-                    println!("\n[事件] ToolCallStarted: id={}, name={}", call_id, tool_name);
+                    println!(
+                        "\n[事件] ToolCallStarted: id={}, name={}",
+                        call_id, tool_name
+                    );
                 }
                 AgentStreamEvent::ToolCallFinished {
                     call_id,

@@ -4,8 +4,8 @@
 // 本测试验证从磁盘文件加载自定义命令和 Agent 的完整链路，
 // 确保不是占位代码，每个环节都真实工作。
 
-use cncoder_plugins::commands::{CustomCommand, load_all_custom_commands};
-use cncoder_plugins::subagents::{CustomAgent, load_all_custom_agents};
+use cncoder_plugins::commands::{load_all_custom_commands, CustomCommand};
+use cncoder_plugins::subagents::{load_all_custom_agents, CustomAgent};
 
 #[test]
 fn test_scenario_load_custom_commands() {
@@ -84,7 +84,10 @@ fn test_scenario_load_custom_agents() {
     let reviewer = agents.iter().find(|a| a.name == "reviewer");
     assert!(reviewer.is_some(), "未找到 reviewer Agent");
     let reviewer = reviewer.unwrap();
-    assert_eq!(reviewer.description, "资深代码审查专家，关注代码质量与最佳实践");
+    assert_eq!(
+        reviewer.description,
+        "资深代码审查专家，关注代码质量与最佳实践"
+    );
     assert_eq!(
         reviewer.allowed_tools,
         Some(vec![
@@ -125,7 +128,10 @@ fn test_scenario_command_frontmatter_parsing() {
         return;
     }
 
-    let greet_file = scenario_dir.join(".cncoder").join("commands").join("greet.md");
+    let greet_file = scenario_dir
+        .join(".cncoder")
+        .join("commands")
+        .join("greet.md");
     assert!(greet_file.exists(), "greet.md 文件不存在");
 
     // 直接从文件加载，验证 frontmatter 解析
@@ -150,7 +156,10 @@ fn test_scenario_agent_frontmatter_parsing() {
         return;
     }
 
-    let reviewer_file = scenario_dir.join(".cncoder").join("agents").join("reviewer.md");
+    let reviewer_file = scenario_dir
+        .join(".cncoder")
+        .join("agents")
+        .join("reviewer.md");
     assert!(reviewer_file.exists(), "reviewer.md 文件不存在");
 
     // 直接从文件加载

@@ -16,10 +16,10 @@
 //   - Soft Interrupt：在 run 执行中排队，在安全点注入到当前 turn
 // =============================================================================
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use tracing::debug;
 
 /// 软中断来源（借鉴 jcode `SoftInterruptSource`）
@@ -116,9 +116,7 @@ pub fn queue_soft_interrupt(
     };
 
     let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
-    q.entry(session_id.to_string())
-        .or_default()
-        .push(interrupt);
+    q.entry(session_id.to_string()).or_default().push(interrupt);
 
     debug!(
         "SoftInterrupt 入队: session={}, urgent={}",
@@ -361,17 +359,13 @@ pub fn format_injected_message(interrupts: &[SoftInterrupt]) -> Option<String> {
 
     for (idx, interrupt) in interrupts.iter().enumerate() {
         let prefix = if interrupt.urgent { "(紧急) " } else { "" };
-        output.push_str(&format!(
-            "{}. {}{}\n",
-            idx + 1,
-            prefix,
-            interrupt.content
-        ));
+        output.push_str(&format!("{}. {}{}\n", idx + 1, prefix, interrupt.content));
     }
 
     // 兜底：提示模型在回应补充信息后，继续完成插话前尚未结束的原有任务，
     // 避免模型把插话当作新的主指令而提前结束本轮任务。
-    output.push_str("请在处理以上补充信息后，继续完成你尚未结束的原有任务，不要提前结束本轮任务。\n");
+    output
+        .push_str("请在处理以上补充信息后，继续完成你尚未结束的原有任务，不要提前结束本轮任务。\n");
 
     Some(output)
 }

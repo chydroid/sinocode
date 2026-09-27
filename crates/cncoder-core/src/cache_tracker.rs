@@ -576,14 +576,8 @@ mod tests {
 
     #[test]
     fn prefix_hashes_are_order_sensitive() {
-        let msgs1 = vec![
-            ChatMessage::system("系统"),
-            ChatMessage::user("用户"),
-        ];
-        let msgs2 = vec![
-            ChatMessage::user("用户"),
-            ChatMessage::system("系统"),
-        ];
+        let msgs1 = vec![ChatMessage::system("系统"), ChatMessage::user("用户")];
+        let msgs2 = vec![ChatMessage::user("用户"), ChatMessage::system("系统")];
         let hashes1 = prefix_hashes_for_messages(&msgs1);
         let hashes2 = prefix_hashes_for_messages(&msgs2);
         assert_ne!(hashes1, hashes2);
@@ -591,10 +585,7 @@ mod tests {
 
     #[test]
     fn prefix_hashes_accumulate() {
-        let msgs = vec![
-            ChatMessage::system("系统"),
-            ChatMessage::user("用户"),
-        ];
+        let msgs = vec![ChatMessage::system("系统"), ChatMessage::user("用户")];
         let hashes = prefix_hashes_for_messages(&msgs);
         assert_eq!(hashes.len(), 2);
         // 第二个哈希应该包含第一个的信息（累积）
@@ -621,10 +612,7 @@ mod tests {
         let mut tracker = CacheTracker::new();
 
         // 首次请求：2 条消息
-        let msgs1 = vec![
-            ChatMessage::system("系统"),
-            ChatMessage::user("问题1"),
-        ];
+        let msgs1 = vec![ChatMessage::system("系统"), ChatMessage::user("问题1")];
         assert!(tracker.record_request(&msgs1).is_none());
 
         // 第二次请求：追加一条消息（前缀不变）→ 无违背
@@ -801,7 +789,11 @@ mod tests {
             "描述 A",
             serde_json::json!({"type": "object", "properties": {"x": {"type": "string"}}}),
         );
-        let c = tool_def("c_tool", "描述 C", serde_json::json!({"type": "object", "required": ["y"]}));
+        let c = tool_def(
+            "c_tool",
+            "描述 C",
+            serde_json::json!({"type": "object", "required": ["y"]}),
+        );
 
         let fp_forward = tools_fingerprint(Some(&[a.clone(), b.clone(), c.clone()])).unwrap();
         let fp_reversed = tools_fingerprint(Some(&[c.clone(), b.clone(), a.clone()])).unwrap();
@@ -814,8 +806,16 @@ mod tests {
 
     #[test]
     fn tools_fingerprint_changes_when_schema_changes() {
-        let base = vec![tool_def("read_file", "读取", serde_json::json!({"type": "object"}))];
-        let changed_desc = vec![tool_def("read_file", "读取文件", serde_json::json!({"type": "object"}))];
+        let base = vec![tool_def(
+            "read_file",
+            "读取",
+            serde_json::json!({"type": "object"}),
+        )];
+        let changed_desc = vec![tool_def(
+            "read_file",
+            "读取文件",
+            serde_json::json!({"type": "object"}),
+        )];
         let changed_params = vec![tool_def(
             "read_file",
             "读取",
@@ -838,7 +838,11 @@ mod tests {
     fn cache_tracker_detects_tools_fingerprint_violation() {
         let mut tracker = CacheTracker::new();
         let msgs = vec![ChatMessage::system("系统")];
-        let tools1 = vec![tool_def("read_file", "读取", serde_json::json!({"type": "object"}))];
+        let tools1 = vec![tool_def(
+            "read_file",
+            "读取",
+            serde_json::json!({"type": "object"}),
+        )];
 
         // 首次：记录基准
         assert!(tracker
@@ -846,7 +850,11 @@ mod tests {
             .is_none());
 
         // 消息前缀未变，但工具 schema 变化 → 应检测到违背（工具指纹 violation）
-        let tools2 = vec![tool_def("read_file", "读取文件", serde_json::json!({"type": "object"}))];
+        let tools2 = vec![tool_def(
+            "read_file",
+            "读取文件",
+            serde_json::json!({"type": "object"}),
+        )];
         let violation = tracker.record_request_with_tools(&msgs, Some(&tools2));
         assert!(violation.is_some(), "工具 schema 变化应触发违背");
         assert!(violation.unwrap().reason.contains("工具 schema 指纹变化"));

@@ -57,7 +57,9 @@ pub async fn chat(
 
     // 获取当前配置并校验模型名
     let config = state.config.read().await;
-    let model = req.model.unwrap_or_else(|| config.general.default_model.clone());
+    let model = req
+        .model
+        .unwrap_or_else(|| config.general.default_model.clone());
     if model.trim().is_empty() {
         return Err(ApiError::invalid_model("模型名称不能为空"));
     }
@@ -73,9 +75,7 @@ pub async fn chat(
     drop(config);
 
     // 构建消息列表
-    let mut messages: Vec<cncoder_models::types::ChatMessage> = session_data
-        .messages
-        .clone();
+    let mut messages: Vec<cncoder_models::types::ChatMessage> = session_data.messages.clone();
 
     // 添加用户消息
     messages.push(cncoder_models::types::ChatMessage::user(&req.message));
@@ -103,7 +103,7 @@ pub async fn chat(
         let session_id_panic = session_id_clone.clone();
         let state_panic = state_clone.clone();
         async move {
-        let result = AssertUnwindSafe(async move {
+            let result = AssertUnwindSafe(async move {
         // 获取路由器中的提供商，clone 后立即释放读锁，避免阻塞其他推理请求
         let provider = {
             let router_guard = router.read().await;
@@ -454,33 +454,33 @@ pub async fn chat(
 
         }).catch_unwind().await;
 
-        if let Err(_panic) = result {
-            tracing::error!(
-                "推理任务 panic (session: {})",
-                session_id_panic
-            );
-            // R11-DEEP-004: 不再吞噬 panic 通知 send 错误。客户端在等 SSE 事件时
-            // 会看到流结束但不知道是异常终止。此处至少记录 warn 便于排障。
-            if let Err(e) = tx_panic
-                .send(SseEvent::Error {
-                    message: "推理任务发生内部错误".to_string(),
-                })
-                .await
-            {
-                tracing::warn!(
-                    "SSE panic 通知发送失败 (session={}): {}",
-                    session_id_panic, e
-                );
+            if let Err(_panic) = result {
+                tracing::error!("推理任务 panic (session: {})", session_id_panic);
+                // R11-DEEP-004: 不再吞噬 panic 通知 send 错误。客户端在等 SSE 事件时
+                // 会看到流结束但不知道是异常终止。此处至少记录 warn 便于排障。
+                if let Err(e) = tx_panic
+                    .send(SseEvent::Error {
+                        message: "推理任务发生内部错误".to_string(),
+                    })
+                    .await
+                {
+                    tracing::warn!(
+                        "SSE panic 通知发送失败 (session={}): {}",
+                        session_id_panic,
+                        e
+                    );
+                }
             }
-        }
 
-        // 任务完成后注销句柄和 SSE sender，允许该会话发起新推理
-        state_panic.unregister_task(&session_id_panic).await;
+            // 任务完成后注销句柄和 SSE sender，允许该会话发起新推理
+            state_panic.unregister_task(&session_id_panic).await;
         }
     });
 
     // 注册任务句柄和 SSE sender（如果该会话已有运行中任务，自动取消旧的）
-    state.register_task(&session_id, task_handle, tx_for_register).await;
+    state
+        .register_task(&session_id, task_handle, tx_for_register)
+        .await;
 
     // 将 mpsc receiver 转换为 SSE 流（带事件 ID 支持断线重连）
     //
@@ -554,11 +554,7 @@ pub async fn get_messages(
         .await
         .map_err(|_| ApiError::session_not_found(&session_id))?;
 
-    let messages: Vec<ChatMessageInfo> = data
-        .messages
-        .iter()
-        .map(ChatMessageInfo::from)
-        .collect();
+    let messages: Vec<ChatMessageInfo> = data.messages.iter().map(ChatMessageInfo::from).collect();
 
     Ok(Json(messages))
 }
@@ -692,7 +688,9 @@ async fn save_chat_history(
         Err(e) => {
             tracing::error!(
                 "加载会话数据失败，无法保存聊天历史 ({}): {} — 本轮 {} 条消息未持久化",
-                session_id, e, messages.len()
+                session_id,
+                e,
+                messages.len()
             );
         }
     }

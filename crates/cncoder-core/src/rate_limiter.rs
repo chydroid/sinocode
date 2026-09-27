@@ -120,11 +120,7 @@ fn ensure_init() {
 ///
 /// 若 provider 未配置过，按默认值创建新桶。
 /// 已配置过的 provider 不受影响（避免运行时被重置）。
-pub fn configure(
-    provider_key: &str,
-    capacity: Option<u32>,
-    refill_rate_per_sec: Option<f64>,
-) {
+pub fn configure(provider_key: &str, capacity: Option<u32>, refill_rate_per_sec: Option<f64>) {
     ensure_init();
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
@@ -394,7 +390,10 @@ mod tests {
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let start = Instant::now();
-        let result = rt.block_on(acquire_async("test_async_wait", Some(Duration::from_secs(2))));
+        let result = rt.block_on(acquire_async(
+            "test_async_wait",
+            Some(Duration::from_secs(2)),
+        ));
         let elapsed = start.elapsed();
 
         assert!(result.is_ok());
@@ -409,7 +408,10 @@ mod tests {
         acquire("test_async_rejected", None);
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(acquire_async("test_async_rejected", Some(Duration::from_millis(100))));
+        let result = rt.block_on(acquire_async(
+            "test_async_rejected",
+            Some(Duration::from_millis(100)),
+        ));
         assert!(result.is_err());
     }
 

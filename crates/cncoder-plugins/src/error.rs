@@ -25,10 +25,7 @@ pub enum PluginError {
 
     /// 插件配置无效
     #[error("插件配置无效: {message} (路径: {path:?})")]
-    InvalidConfig {
-        message: String,
-        path: PathBuf,
-    },
+    InvalidConfig { message: String, path: PathBuf },
 
     /// Skill 解析失败
     #[error("Skill 解析失败: {name} - {reason}")]

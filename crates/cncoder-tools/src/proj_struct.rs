@@ -385,12 +385,10 @@ impl ProjectStructAnalyzer {
         }
 
         // 按类型和名称排序：目录在前，文件在后，同类别按名称排序
-        child_nodes.sort_by(|a, b| {
-            match (a.node_type, b.node_type) {
-                (NodeType::Directory, NodeType::File) => std::cmp::Ordering::Less,
-                (NodeType::File, NodeType::Directory) => std::cmp::Ordering::Greater,
-                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            }
+        child_nodes.sort_by(|a, b| match (a.node_type, b.node_type) {
+            (NodeType::Directory, NodeType::File) => std::cmp::Ordering::Less,
+            (NodeType::File, NodeType::Directory) => std::cmp::Ordering::Greater,
+            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
         });
 
         root.children = child_nodes;
@@ -466,10 +464,7 @@ pub fn analyze_file_types(tree: &DirectoryTree) -> Vec<FileTypeStats> {
 }
 
 /// 递归收集文件统计信息
-fn collect_file_stats(
-    node: &FileNode,
-    map: &mut std::collections::BTreeMap<String, (usize, u64)>,
-) {
+fn collect_file_stats(node: &FileNode, map: &mut std::collections::BTreeMap<String, (usize, u64)>) {
     if node.node_type == NodeType::File {
         let ext = if node.extension.is_empty() {
             "(无扩展名)".to_string()
@@ -637,7 +632,11 @@ pub fn generate_suggestions(analysis: &StructureAnalysis) -> Vec<Suggestion> {
     }
 
     // 5. 检查是否有无扩展名文件
-    if let Some(no_ext) = analysis.file_type_stats.iter().find(|s| s.extension == "(无扩展名)") {
+    if let Some(no_ext) = analysis
+        .file_type_stats
+        .iter()
+        .find(|s| s.extension == "(无扩展名)")
+    {
         if no_ext.file_count > 5 {
             suggestions.push(Suggestion {
                 level: "warning".to_string(),
@@ -691,10 +690,7 @@ fn check_common_dirs(analysis: &StructureAnalysis, suggestions: &mut Vec<Suggest
         suggestions.push(Suggestion {
             level: "info".to_string(),
             category: "项目结构".to_string(),
-            message: format!(
-                "建议考虑添加以下标准目录: {}",
-                missing.join(", ")
-            ),
+            message: format!("建议考虑添加以下标准目录: {}", missing.join(", ")),
         });
     }
 }
@@ -769,30 +765,15 @@ pub fn generate_report(analysis: &StructureAnalysis) -> String {
 
     // 摘要
     output.push_str("## 摘要\n\n");
-    output.push_str(&format!(
-        "- 文件总数: {}\n",
-        analysis.tree.total_files
-    ));
-    output.push_str(&format!(
-        "- 目录总数: {}\n",
-        analysis.tree.total_dirs
-    ));
-    output.push_str(&format!(
-        "- 最大深度: {}\n",
-        analysis.tree.max_depth
-    ));
+    output.push_str(&format!("- 文件总数: {}\n", analysis.tree.total_files));
+    output.push_str(&format!("- 目录总数: {}\n", analysis.tree.total_dirs));
+    output.push_str(&format!("- 最大深度: {}\n", analysis.tree.max_depth));
     output.push_str(&format!(
         "- 文件类型数: {}\n",
         analysis.file_type_stats.len()
     ));
-    output.push_str(&format!(
-        "- 大型文件数: {}\n",
-        analysis.large_files.len()
-    ));
-    output.push_str(&format!(
-        "- 空目录数: {}\n\n",
-        analysis.empty_dirs.len()
-    ));
+    output.push_str(&format!("- 大型文件数: {}\n", analysis.large_files.len()));
+    output.push_str(&format!("- 空目录数: {}\n\n", analysis.empty_dirs.len()));
 
     // 目录树
     let tree_text = if analysis.tree.total_files > 0 || analysis.tree.total_dirs > 0 {
@@ -831,10 +812,7 @@ pub fn generate_report(analysis: &StructureAnalysis) -> String {
         output.push_str("| 文件路径 | 大小 |\n");
         output.push_str("|----------|------|\n");
         for file in &analysis.large_files {
-            output.push_str(&format!(
-                "| `{}` | {} |\n",
-                file.path, file.size_human
-            ));
+            output.push_str(&format!("| `{}` | {} |\n", file.path, file.size_human));
         }
         output.push('\n');
     }
@@ -1028,7 +1006,10 @@ mod tests {
             current = sub;
         }
 
-        let config = ProjectStructConfig { max_depth: 2, ..Default::default() };
+        let config = ProjectStructConfig {
+            max_depth: 2,
+            ..Default::default()
+        };
         let analyzer = ProjectStructAnalyzer::new(config);
         let tree = analyzer.build_tree(dir.path(), 0).unwrap();
 
@@ -1060,7 +1041,10 @@ mod tests {
         std::fs::write(dir.path().join("visible.txt"), "hello").unwrap();
         std::fs::write(dir.path().join(".hidden.txt"), "secret").unwrap();
 
-        let config = ProjectStructConfig { show_hidden: true, ..Default::default() };
+        let config = ProjectStructConfig {
+            show_hidden: true,
+            ..Default::default()
+        };
         let analyzer = ProjectStructAnalyzer::new(config);
         let tree = analyzer.build_tree(dir.path(), 0).unwrap();
 
@@ -1441,9 +1425,21 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("src").join("models")).unwrap();
         std::fs::create_dir_all(dir.path().join("src").join("routes")).unwrap();
         std::fs::create_dir_all(dir.path().join("tests")).unwrap();
-        std::fs::write(dir.path().join("src").join("models").join("user.rs"), "pub struct User;").unwrap();
-        std::fs::write(dir.path().join("src").join("routes").join("api.rs"), "pub fn handler() {}").unwrap();
-        std::fs::write(dir.path().join("tests").join("integration.rs"), "#[test] fn test() {}").unwrap();
+        std::fs::write(
+            dir.path().join("src").join("models").join("user.rs"),
+            "pub struct User;",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src").join("routes").join("api.rs"),
+            "pub fn handler() {}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tests").join("integration.rs"),
+            "#[test] fn test() {}",
+        )
+        .unwrap();
 
         let config = ProjectStructConfig::default();
         let analyzer = ProjectStructAnalyzer::new(config);

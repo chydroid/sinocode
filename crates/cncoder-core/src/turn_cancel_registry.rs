@@ -74,9 +74,7 @@ pub fn register_active_turn(session_id: &str, token: CancellationToken) -> Activ
 
     {
         let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-        reg.entry(session_id.to_string())
-            .or_default()
-            .push(entry);
+        reg.entry(session_id.to_string()).or_default().push(entry);
     }
 
     debug!(

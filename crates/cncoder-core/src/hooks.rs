@@ -232,10 +232,7 @@ impl HookContext {
         if let Some(ref msg) = self.user_message {
             vars.insert("CNCODER_USER_MESSAGE".to_string(), msg.clone());
         }
-        vars.insert(
-            "CNCODER_TIMESTAMP".to_string(),
-            self.timestamp.clone(),
-        );
+        vars.insert("CNCODER_TIMESTAMP".to_string(), self.timestamp.clone());
         vars
     }
 }
@@ -438,8 +435,8 @@ impl HookManager {
     pub fn load_from_config(&mut self, config_path: &std::path::Path) -> Result<usize, String> {
         let content = std::fs::read_to_string(config_path)
             .map_err(|e| format!("读取 hooks 配置失败: {}", e))?;
-        let hooks: Vec<HookDefinition> = serde_json::from_str(&content)
-            .map_err(|e| format!("解析 hooks 配置失败: {}", e))?;
+        let hooks: Vec<HookDefinition> =
+            serde_json::from_str(&content).map_err(|e| format!("解析 hooks 配置失败: {}", e))?;
         let count = hooks.len();
         self.register_all(hooks);
         info!("从配置加载了 {} 个 hooks", count);
@@ -470,9 +467,7 @@ impl HookManager {
     fn check_rate_limit(&self, hook_name: &str, min_interval_secs: Option<u64>) -> bool {
         if let Some(interval) = min_interval_secs {
             if let Some(last) = self.last_execution.get(hook_name) {
-                let elapsed = Utc::now()
-                    .signed_duration_since(*last)
-                    .num_seconds() as u64;
+                let elapsed = Utc::now().signed_duration_since(*last).num_seconds() as u64;
                 if elapsed < interval {
                     debug!(
                         "Hook {} 频率限制: 距上次执行 {}s < {}s",
@@ -502,11 +497,7 @@ impl HookManager {
     }
 
     /// 执行单个 hook
-    async fn execute_single(
-        &self,
-        hook: &HookDefinition,
-        context: &HookContext,
-    ) -> HookResult {
+    async fn execute_single(&self, hook: &HookDefinition, context: &HookContext) -> HookResult {
         let start = std::time::Instant::now();
 
         // 构建命令
@@ -598,10 +589,7 @@ impl HookManager {
                 HookResult::failure(error_msg, -1, start.elapsed().as_millis() as u64)
             }
             Err(_) => {
-                let error_msg = format!(
-                    "Hook 执行超时 ({}s): {}",
-                    hook.timeout_secs, hook.name
-                );
+                let error_msg = format!("Hook 执行超时 ({}s): {}", hook.timeout_secs, hook.name);
                 error!("{}", error_msg);
                 HookResult::failure(error_msg, -1, start.elapsed().as_millis() as u64)
             }
@@ -641,10 +629,7 @@ impl HookManager {
 
         for hook in &hooks {
             // 检查频率限制
-            let min_interval = hook
-                .condition
-                .as_ref()
-                .and_then(|c| c.min_interval_secs);
+            let min_interval = hook.condition.as_ref().and_then(|c| c.min_interval_secs);
             if !self.check_rate_limit(&hook.name, min_interval) {
                 continue;
             }
@@ -655,17 +640,12 @@ impl HookManager {
             self.update_stats(&hook.name, &result);
 
             // 更新最后执行时间
-            self.last_execution
-                .insert(hook.name.clone(), Utc::now());
+            self.last_execution.insert(hook.name.clone(), Utc::now());
 
             // 处理阻止
             if result.blocked {
                 blocked = true;
-                info!(
-                    "Hook {} 阻止了操作: {}",
-                    hook.name,
-                    result.output
-                );
+                info!("Hook {} 阻止了操作: {}", hook.name, result.output);
             }
 
             // 处理修改后的数据
@@ -761,9 +741,7 @@ pub fn create_builtin_hooks() -> Vec<HookDefinition> {
             event: HookEvent::SessionStart,
             condition: None,
             command: "echo".to_string(),
-            args: vec![
-                "CnCoder session started at $CNCODER_TIMESTAMP".to_string(),
-            ],
+            args: vec!["CnCoder session started at $CNCODER_TIMESTAMP".to_string()],
             timeout_secs: 5,
             enabled: false,
             pass_context_via_stdin: false,
@@ -850,13 +828,14 @@ mod tests {
 
     #[test]
     fn test_hook_definition_matches() {
-        let hook = HookDefinition::new("test", HookEvent::PreToolUse, "echo")
-            .with_condition(HookCondition {
+        let hook = HookDefinition::new("test", HookEvent::PreToolUse, "echo").with_condition(
+            HookCondition {
                 tool_name_pattern: Some("write*".to_string()),
                 file_pattern: None,
                 agent_mode: None,
                 min_interval_secs: None,
-            });
+            },
+        );
 
         assert!(hook.matches(HookEvent::PreToolUse, Some("write_file")));
         assert!(hook.matches(HookEvent::PreToolUse, Some("write")));

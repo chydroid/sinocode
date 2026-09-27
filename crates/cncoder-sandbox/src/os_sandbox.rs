@@ -15,9 +15,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use tracing::info;
 #[cfg(target_os = "linux")]
 use tracing::{debug, warn};
-use tracing::info;
 
 // =============================================================================
 // OS 沙箱配置
@@ -202,10 +202,7 @@ async fn execute_with_bubblewrap(
         return execute_directly(command, args, working_dir).await;
     }
 
-    let mut bwrap_args = vec![
-        "--unshare-all".to_string(),
-        "--die-with-parent".to_string(),
-    ];
+    let mut bwrap_args = vec!["--unshare-all".to_string(), "--die-with-parent".to_string()];
 
     // R7-BUG-012 修复：校验 writable_dirs / readonly_dirs / denied_dirs 路径，
     // 防止配置中包含 ".." 或相对路径逃逸导致 bwrap 挂载项目外目录。
@@ -219,9 +216,9 @@ async fn execute_with_bubblewrap(
             )));
         }
         // 规范化后与原路径比较，若不同说明含 ".." 或 "." 等相对组件
-        let canonical = p
-            .canonicalize()
-            .map_err(|e| OsSandboxError::ConfigError(format!("沙箱目录不存在或无法访问: {} ({})", dir, e)))?;
+        let canonical = p.canonicalize().map_err(|e| {
+            OsSandboxError::ConfigError(format!("沙箱目录不存在或无法访问: {} ({})", dir, e))
+        })?;
         if canonical != p {
             return Err(OsSandboxError::ConfigError(format!(
                 "沙箱目录配置包含 '..' 或 '.' 相对组件，请使用规范化绝对路径: {} -> {}",
@@ -308,7 +305,10 @@ async fn execute_with_bubblewrap(
             exit_code: output.status.code(),
             timed_out: false,
         }),
-        Ok(Err(e)) => Err(OsSandboxError::ExecutionError(format!("bwrap 执行失败: {}", e))),
+        Ok(Err(e)) => Err(OsSandboxError::ExecutionError(format!(
+            "bwrap 执行失败: {}",
+            e
+        ))),
         Err(_) => Ok(SandboxOutput {
             stdout: String::new(),
             stderr: "命令超时".to_string(),
@@ -336,10 +336,8 @@ async fn execute_with_seatbelt(
     let policy = generate_seatbelt_policy(config);
 
     // 使用 UUID 命名策略文件，避免同一进程内并发沙箱执行共享 PID 导致策略文件互相覆盖
-    let policy_file = std::env::temp_dir().join(format!(
-        "cncoder_sandbox_{}.sb",
-        uuid::Uuid::new_v4()
-    ));
+    let policy_file =
+        std::env::temp_dir().join(format!("cncoder_sandbox_{}.sb", uuid::Uuid::new_v4()));
     tokio::fs::write(&policy_file, &policy)
         .await
         .map_err(|e| OsSandboxError::ExecutionError(format!("写入策略文件失败: {}", e)))?;
@@ -377,7 +375,10 @@ async fn execute_with_seatbelt(
             exit_code: output.status.code(),
             timed_out: false,
         }),
-        Ok(Err(e)) => Err(OsSandboxError::ExecutionError(format!("sandbox-exec 执行失败: {}", e))),
+        Ok(Err(e)) => Err(OsSandboxError::ExecutionError(format!(
+            "sandbox-exec 执行失败: {}",
+            e
+        ))),
         Err(_) => Ok(SandboxOutput {
             stdout: String::new(),
             stderr: "命令超时".to_string(),
@@ -497,13 +498,10 @@ async fn execute_with_process_limits(
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_JOB_TIME,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+        JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
     info!("Windows 平台使用 Job Object 进程隔离");
 
@@ -511,10 +509,10 @@ async fn execute_with_process_limits(
     // KILL_ON_JOB_CLOSE 确保：CnCoder 进程崩溃/退出时，所有子进程一并被终止，
     // 避免出现孤儿进程持续占用资源或继续运行不可信代码。
     // 使用 SendHandle 包装以使其可跨越 await 边界（见 SendHandle 文档）。
-    let job = SendHandle(
-        unsafe { CreateJobObjectW(None, None) }
-            .map_err(|e| OsSandboxError::ExecutionError(format!("CreateJobObjectW 失败: {}", e)))?,
-    );
+    let job =
+        SendHandle(unsafe { CreateJobObjectW(None, None) }.map_err(|e| {
+            OsSandboxError::ExecutionError(format!("CreateJobObjectW 失败: {}", e))
+        })?);
 
     // 配置 Job 限制
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -752,7 +750,11 @@ mod tests {
     async fn test_execute_directly() {
         // 测试直接执行（不启用沙箱）
         let result = execute_directly(
-            if cfg!(target_os = "windows") { "cmd" } else { "echo" },
+            if cfg!(target_os = "windows") {
+                "cmd"
+            } else {
+                "echo"
+            },
             if cfg!(target_os = "windows") {
                 &["/C", "echo", "hello"]
             } else {
@@ -775,7 +777,11 @@ mod tests {
 
         let result = execute_in_sandbox(
             &config,
-            if cfg!(target_os = "windows") { "cmd" } else { "echo" },
+            if cfg!(target_os = "windows") {
+                "cmd"
+            } else {
+                "echo"
+            },
             if cfg!(target_os = "windows") {
                 &["/C", "echo", "test"]
             } else {
@@ -797,13 +803,8 @@ mod tests {
             memory_limit_mb: Some(256),
             ..Default::default()
         };
-        let result = execute_in_sandbox(
-            &config,
-            "cmd",
-            &["/C", "echo", "jobtest"],
-            Path::new("."),
-        )
-        .await;
+        let result =
+            execute_in_sandbox(&config, "cmd", &["/C", "echo", "jobtest"], Path::new(".")).await;
         assert!(result.is_ok(), "Job Object 执行失败: {:?}", result.err());
         let out = result.unwrap();
         assert!(out.stdout.contains("jobtest") || out.stderr.contains("jobtest"));

@@ -116,9 +116,7 @@ pub struct ToolValidator {
 impl ToolValidator {
     /// 创建验证器
     pub fn new(_tool_name: impl Into<String>, rules: Vec<ToolValidationRule>) -> Self {
-        Self {
-            rules,
-        }
+        Self { rules }
     }
 
     /// 验证参数
@@ -650,18 +648,14 @@ impl ToolDiscoverer {
                 }
                 // 类别过滤
                 if !query.categories.is_empty()
-                    && !query
-                        .categories
-                        .iter()
-                        .any(|c| tool.categories.contains(c))
-                    {
-                        return false;
-                    }
+                    && !query.categories.iter().any(|c| tool.categories.contains(c))
+                {
+                    return false;
+                }
                 // 标签过滤
-                if !query.tags.is_empty()
-                    && !query.tags.iter().any(|t| tool.tags.contains(t)) {
-                        return false;
-                    }
+                if !query.tags.is_empty() && !query.tags.iter().any(|t| tool.tags.contains(t)) {
+                    return false;
+                }
                 // 只读过滤
                 if let Some(read_only) = query.read_only {
                     if tool.read_only != read_only {
@@ -731,10 +725,7 @@ impl ToolDiscoverer {
 
     /// 记录工具调用
     pub fn record_call(&mut self, tool_name: &str, success: bool, execution_ms: u64) {
-        let stats = self
-            .usage_stats
-            .entry(tool_name.to_string())
-            .or_default();
+        let stats = self.usage_stats.entry(tool_name.to_string()).or_default();
         stats.call_count += 1;
         if success {
             stats.success_count += 1;
@@ -760,11 +751,7 @@ impl ToolDiscoverer {
         let mut pairs: Vec<_> = self
             .tools
             .iter()
-            .filter_map(|t| {
-                self.usage_stats
-                    .get(&t.name)
-                    .map(|s| (t, s))
-            })
+            .filter_map(|t| self.usage_stats.get(&t.name).map(|s| (t, s)))
             .collect();
         pairs.sort_by_key(|b| std::cmp::Reverse(b.1.call_count));
         pairs.truncate(top_n);
@@ -1020,10 +1007,7 @@ impl Default for ToolSecurityPolicy {
             name: "default".to_string(),
             allowed_tools: Vec::new(),
             denied_tools: Vec::new(),
-            allowed_permissions: vec![
-                ToolPermission::ReadFile,
-                ToolPermission::CodeSearch,
-            ],
+            allowed_permissions: vec![ToolPermission::ReadFile, ToolPermission::CodeSearch],
             denied_permissions: vec![
                 ToolPermission::DeleteFile,
                 ToolPermission::ProcessManagement,
@@ -1058,25 +1042,23 @@ impl ToolSecurityAuditor {
     }
 
     /// 检查工具是否允许执行
-    pub fn check_tool(&self, tool_name: &str, _tool_meta: &EnhancedToolMetadata) -> SecurityCheckResult {
+    pub fn check_tool(
+        &self,
+        tool_name: &str,
+        _tool_meta: &EnhancedToolMetadata,
+    ) -> SecurityCheckResult {
         // 检查禁止列表
         if !self.policy.denied_tools.is_empty()
             && self.policy.denied_tools.iter().any(|t| t == tool_name)
         {
-            return SecurityCheckResult::Denied(format!(
-                "工具 '{}' 在禁止列表中",
-                tool_name
-            ));
+            return SecurityCheckResult::Denied(format!("工具 '{}' 在禁止列表中", tool_name));
         }
 
         // 检查允许列表（如果配置了允许列表）
         if !self.policy.allowed_tools.is_empty()
             && !self.policy.allowed_tools.iter().any(|t| t == tool_name)
         {
-            return SecurityCheckResult::Denied(format!(
-                "工具 '{}' 不在允许列表中",
-                tool_name
-            ));
+            return SecurityCheckResult::Denied(format!("工具 '{}' 不在允许列表中", tool_name));
         }
 
         SecurityCheckResult::Allowed
@@ -1085,19 +1067,13 @@ impl ToolSecurityAuditor {
     /// 检查权限
     pub fn check_permission(&self, permission: ToolPermission) -> SecurityCheckResult {
         if self.policy.denied_permissions.contains(&permission) {
-            return SecurityCheckResult::Denied(format!(
-                "权限 '{}' 被禁止",
-                permission
-            ));
+            return SecurityCheckResult::Denied(format!("权限 '{}' 被禁止", permission));
         }
 
         if !self.policy.allowed_permissions.is_empty()
             && !self.policy.allowed_permissions.contains(&permission)
         {
-            return SecurityCheckResult::Denied(format!(
-                "权限 '{}' 不在允许列表中",
-                permission
-            ));
+            return SecurityCheckResult::Denied(format!("权限 '{}' 不在允许列表中", permission));
         }
 
         SecurityCheckResult::Allowed
@@ -1168,20 +1144,18 @@ mod tests {
 
     #[test]
     fn test_validator_basic() {
-        let rules = vec![
-            ToolValidationRule {
-                param_name: "file_path".to_string(),
-                required: true,
-                param_type: ToolParamType::String,
-                allowed_values: None,
-                pattern: None,
-                min: None,
-                max: None,
-                min_length: Some(1),
-                max_length: None,
-                error_message: None,
-            },
-        ];
+        let rules = vec![ToolValidationRule {
+            param_name: "file_path".to_string(),
+            required: true,
+            param_type: ToolParamType::String,
+            allowed_values: None,
+            pattern: None,
+            min: None,
+            max: None,
+            min_length: Some(1),
+            max_length: None,
+            error_message: None,
+        }];
 
         let validator = ToolValidator::new("test_tool", rules);
 
@@ -1345,9 +1319,7 @@ mod tests {
     #[test]
     fn test_discoverer_usage_stats() {
         let mut discoverer = ToolDiscoverer::new();
-        discoverer.register(
-            EnhancedToolMetadata::builder("test_tool", "测试工具").build(),
-        );
+        discoverer.register(EnhancedToolMetadata::builder("test_tool", "测试工具").build());
 
         discoverer.record_call("test_tool", true, 100);
         discoverer.record_call("test_tool", true, 200);
@@ -1392,15 +1364,9 @@ mod tests {
     #[test]
     fn test_execution_order_resolution() {
         let mut discoverer = ToolDiscoverer::new();
-        discoverer.register(
-            EnhancedToolMetadata::builder("tool_a", "工具A").build(),
-        );
-        discoverer.register(
-            EnhancedToolMetadata::builder("tool_b", "工具B").build(),
-        );
-        discoverer.register(
-            EnhancedToolMetadata::builder("tool_c", "工具C").build(),
-        );
+        discoverer.register(EnhancedToolMetadata::builder("tool_a", "工具A").build());
+        discoverer.register(EnhancedToolMetadata::builder("tool_b", "工具B").build());
+        discoverer.register(EnhancedToolMetadata::builder("tool_c", "工具C").build());
 
         let orchestrator = ToolOrchestrator::new(discoverer);
         let plan = ToolOrchestrationPlan {

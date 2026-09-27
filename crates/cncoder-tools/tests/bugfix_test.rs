@@ -25,8 +25,8 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(RwLock::new(None)),
         edit_transaction_callback: None,
-            session_history_searcher: None,
-            skill_loader: None,
+        session_history_searcher: None,
+        skill_loader: None,
         output_callback: Arc::new(RwLock::new(None)),
         allowed_commands: None,
         session_allowed_commands: Arc::new(RwLock::new(std::collections::HashSet::new())),
@@ -57,8 +57,8 @@ fn create_plan_mode_executor(working_dir: &std::path::Path) -> ToolExecutor {
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(RwLock::new(None)),
         edit_transaction_callback: None,
-            session_history_searcher: None,
-            skill_loader: None,
+        session_history_searcher: None,
+        skill_loader: None,
         output_callback: Arc::new(RwLock::new(None)),
         allowed_commands: None,
         session_allowed_commands: Arc::new(RwLock::new(std::collections::HashSet::new())),
@@ -137,11 +137,7 @@ fn test_command_idle_timeout_clamp() {
         let mut lock = context.command_idle_timeout_secs.write().unwrap();
         *lock = 9999;
     }
-    assert_eq!(
-        context.command_idle_timeout(),
-        900,
-        "大于 900 应钳制到 900"
-    );
+    assert_eq!(context.command_idle_timeout(), 900, "大于 900 应钳制到 900");
 
     // 合法值原样返回
     {
@@ -229,7 +225,11 @@ fn test_mcp_call_timeout_value() {
     // 与 executor.rs 中 execute_mcp_tool 的超时值保持一致
     let mcp_timeout = std::time::Duration::from_secs(60);
     assert_eq!(mcp_timeout.as_secs(), 60, "MCP 调用超时应为 60 秒");
-    assert_eq!(mcp_timeout.as_millis(), 60_000, "MCP 调用超时应为 60000 毫秒");
+    assert_eq!(
+        mcp_timeout.as_millis(),
+        60_000,
+        "MCP 调用超时应为 60000 毫秒"
+    );
 }
 
 // =============================================================================
@@ -293,19 +293,12 @@ async fn test_mcp_tool_blocked_by_plan_mode() {
     let executor = create_plan_mode_executor(tmp.path());
 
     let result = executor
-        .execute(
-            "mcp__server__tool",
-            &serde_json::json!({"arg": "value"}),
-        )
+        .execute("mcp__server__tool", &serde_json::json!({"arg": "value"}))
         .await;
 
     assert!(result.is_err(), "Plan Mode 下 MCP 工具应被阻止");
     let err = format!("{}", result.unwrap_err());
-    assert!(
-        err.contains("Plan Mode"),
-        "错误应提及 Plan Mode: {}",
-        err
-    );
+    assert!(err.contains("Plan Mode"), "错误应提及 Plan Mode: {}", err);
 }
 
 /// 验证 Plan Mode 下多个 MCP 工具名格式都被阻止
@@ -321,9 +314,7 @@ async fn test_plan_mode_blocks_various_mcp_tool_names() {
     ];
 
     for tool_name in mcp_tool_names {
-        let result = executor
-            .execute(tool_name, &serde_json::json!({}))
-            .await;
+        let result = executor.execute(tool_name, &serde_json::json!({})).await;
         assert!(
             result.is_err(),
             "Plan Mode 下 MCP 工具 '{}' 应被阻止",
@@ -343,10 +334,7 @@ async fn test_plan_mode_allows_low_risk_non_mcp_tools() {
 
     // read_file 是低风险只读工具，在 Plan Mode 下应可执行
     let result = executor
-        .execute(
-            "read_file",
-            &serde_json::json!({"file_path": "test.txt"}),
-        )
+        .execute("read_file", &serde_json::json!({"file_path": "test.txt"}))
         .await;
 
     assert!(
@@ -387,11 +375,7 @@ async fn test_edit_file_fuzzy_match_different_indentation() {
         )
         .await;
 
-    assert!(
-        result.is_ok(),
-        "模糊匹配不同缩进应成功: {:?}",
-        result
-    );
+    assert!(result.is_ok(), "模糊匹配不同缩进应成功: {:?}", result);
 
     let content = std::fs::read_to_string(&file_path).unwrap();
     assert!(content.contains("rust"), "文件应包含替换后的内容");
@@ -434,11 +418,7 @@ async fn test_edit_file_fuzzy_match_multiple_rejected() {
 
     // 两行相同内容，不同缩进
     // 精确匹配 "fn foo() {}" 出现两次，应报错
-    std::fs::write(
-        &file_path,
-        "    fn foo() {}\n    fn foo() {}",
-    )
-    .unwrap();
+    std::fs::write(&file_path, "    fn foo() {}\n    fn foo() {}").unwrap();
 
     let executor = create_executor(tmp.path());
 
@@ -515,9 +495,16 @@ async fn test_unknown_tool_alias_suggests_real_tool() {
 
     // create_file 是 write_file 的权威别名：入口重写后真实落盘，不再报错
     let result = executor
-        .execute("create_file", &serde_json::json!({"file_path": "a.txt", "content": "x"}))
+        .execute(
+            "create_file",
+            &serde_json::json!({"file_path": "a.txt", "content": "x"}),
+        )
         .await;
-    assert!(result.is_ok(), "create_file 应重写为 write_file 执行: {:?}", result);
+    assert!(
+        result.is_ok(),
+        "create_file 应重写为 write_file 执行: {:?}",
+        result
+    );
     assert!(result.unwrap().success);
     assert!(
         std::fs::read_to_string(tmp.path().join("a.txt")).is_ok(),
@@ -525,14 +512,14 @@ async fn test_unknown_tool_alias_suggests_real_tool() {
     );
 
     // list_files 是 list_directory 的权威别名：重写后成功
-    let r = executor
-        .execute("list_files", &serde_json::json!({}))
-        .await;
+    let r = executor.execute("list_files", &serde_json::json!({})).await;
     assert!(r.is_ok(), "list_files 应重写为 list_directory: {:?}", r);
     assert!(r.unwrap().success);
 
     // modify_file 未收录进权威别名表：必须报错并给出 edit_file 相似建议
-    let r = executor.execute("modify_file", &serde_json::json!({})).await;
+    let r = executor
+        .execute("modify_file", &serde_json::json!({}))
+        .await;
     assert!(r.is_err(), "modify_file 未收录应报错");
     let e = format!("{}", r.unwrap_err());
     assert!(e.contains("工具不存在"), "应提示工具不存在: {}", e);
@@ -541,10 +528,5 @@ async fn test_unknown_tool_alias_suggests_real_tool() {
         "应通过相似匹配建议 edit_file: {}",
         e
     );
-    assert!(
-        e.contains("不要臆造"),
-        "应提示不要臆造工具名: {}",
-        e
-    );
+    assert!(e.contains("不要臆造"), "应提示不要臆造工具名: {}", e);
 }
-

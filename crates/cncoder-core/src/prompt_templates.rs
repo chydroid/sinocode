@@ -36,7 +36,10 @@ pub struct PromptTemplateStore {
 
 impl PromptTemplateStore {
     pub fn new() -> Self {
-        Self { templates: HashMap::new(), order: Vec::new() }
+        Self {
+            templates: HashMap::new(),
+            order: Vec::new(),
+        }
     }
 
     /// 从目录加载所有 `*.md` 提示词模板
@@ -47,10 +50,9 @@ impl PromptTemplateStore {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().map(|e| e == "md").unwrap_or(false)
-                && self.load_from_file(&path) {
-                    count += 1;
-                }
+            if path.extension().map(|e| e == "md").unwrap_or(false) && self.load_from_file(&path) {
+                count += 1;
+            }
         }
         count
     }
@@ -89,7 +91,10 @@ impl PromptTemplateStore {
 
     /// 全部模板（保持加载顺序）
     pub fn all(&self) -> Vec<&PromptTemplate> {
-        self.order.iter().filter_map(|n| self.templates.get(n)).collect()
+        self.order
+            .iter()
+            .filter_map(|n| self.templates.get(n))
+            .collect()
     }
 
     /// 模板数量
@@ -240,7 +245,10 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
         if let Some(range) = rest.strip_prefix("@:") {
             if let Some(end) = range.find(|c: char| c.is_alphanumeric() || c == '_') {
                 // 提取数字 N
-                let num: String = range[..end].chars().take_while(|c| c.is_ascii_digit()).collect();
+                let num: String = range[..end]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
                 if let Ok(n) = num.parse::<usize>() {
                     if n >= 1 {
                         out.push_str(&args[n.saturating_sub(1)..].join(" "));
@@ -255,7 +263,11 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
         }
         if rest.starts_with('@') || rest.starts_with("ARGUMENTS ") || rest == "ARGUMENTS" {
             // 匹配 $@ 或 $ARGUMENTS
-            let argv = args.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ");
+            let argv = args
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
             out.push_str(&argv);
             if rest.starts_with('@') {
                 i += 2;
@@ -349,7 +361,10 @@ mod tests {
     #[test]
     fn test_arguments_splat_from_n() {
         let body = "${@:2}";
-        assert_eq!(substitute_args(body, &["a".into(), "b".into(), "c".into()]), "b c");
+        assert_eq!(
+            substitute_args(body, &["a".into(), "b".into(), "c".into()]),
+            "b c"
+        );
         // 越界保留空
         assert_eq!(substitute_args("${@:5}", &["a".into()]), "");
     }
@@ -371,7 +386,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p1 = dir.join("review.md");
         let mut f = std::fs::File::create(&p1).unwrap();
-        f.write_all("---\nname: review\ndescription: 复查\n---\n查 $1\n".as_bytes()).unwrap();
+        f.write_all("---\nname: review\ndescription: 复查\n---\n查 $1\n".as_bytes())
+            .unwrap();
         let p2 = dir.join("bogus.txt");
         std::fs::write(&p2, "ignored").unwrap();
 

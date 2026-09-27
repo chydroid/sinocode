@@ -109,9 +109,9 @@ impl MessageContent {
     pub fn has_image(&self) -> bool {
         match self {
             MessageContent::Text(_) => false,
-            MessageContent::Blocks(blocks) => {
-                blocks.iter().any(|b| matches!(b, ContentBlock::Image { .. }))
-            }
+            MessageContent::Blocks(blocks) => blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Image { .. })),
         }
     }
 }
@@ -354,11 +354,9 @@ impl Serialize for ChatMessage {
     {
         use serde::ser::SerializeStruct;
 
-        let has_tool_calls = self
-            .tool_calls
-            .as_ref()
-            .is_some_and(|tcs| !tcs.is_empty());
-        let should_null_content = self.role == "assistant" && has_tool_calls && self.content.is_empty();
+        let has_tool_calls = self.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty());
+        let should_null_content =
+            self.role == "assistant" && has_tool_calls && self.content.is_empty();
 
         // R30：字段数从 6 增至 7（加 timestamp_secs）；保持为 None 时不输出
         let mut state = serializer.serialize_struct("ChatMessage", 7)?;
@@ -750,8 +748,7 @@ impl Usage {
         let base = self.prompt_tokens as u64;
         match provider {
             ProviderType::Anthropic => {
-                base + self.cache_read_input_tokens as u64
-                    + self.cache_creation_input_tokens as u64
+                base + self.cache_read_input_tokens as u64 + self.cache_creation_input_tokens as u64
             }
             // OpenAI/DeepSeek/Qwen/智谱/Ollama 等：prompt_tokens 已含缓存命中
             _ => base,
@@ -945,7 +942,9 @@ impl<'de> Deserialize<'de> for ToolCallDelta {
 
         let h = Helper::deserialize(deserializer)?;
         // 顶层字段优先；若为 None 则从 function 对象提升（OpenAI 标准格式）
-        let name = h.name.or_else(|| h.function.as_ref().and_then(|f| f.name.clone()));
+        let name = h
+            .name
+            .or_else(|| h.function.as_ref().and_then(|f| f.name.clone()));
         let arguments = h
             .arguments
             .or_else(|| h.function.as_ref().and_then(|f| f.arguments.clone()));
@@ -1094,7 +1093,10 @@ impl ToolChoice {
         match self {
             ToolChoice::None => serde_json::json!("none"),
             ToolChoice::Auto => serde_json::json!("auto"),
-            ToolChoice::Specific { choice_type, function } => serde_json::json!({
+            ToolChoice::Specific {
+                choice_type,
+                function,
+            } => serde_json::json!({
                 "type": choice_type,
                 "function": function
             }),
@@ -1176,10 +1178,22 @@ mod tests {
 
     #[test]
     fn test_effort_level_budget() {
-        assert_eq!(ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::Low), 4_000);
-        assert_eq!(ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::Medium), 10_000);
-        assert_eq!(ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::High), 32_000);
-        assert_eq!(ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::XHigh), 64_000);
+        assert_eq!(
+            ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::Low),
+            4_000
+        );
+        assert_eq!(
+            ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::Medium),
+            10_000
+        );
+        assert_eq!(
+            ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::High),
+            32_000
+        );
+        assert_eq!(
+            ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::XHigh),
+            64_000
+        );
     }
 
     #[test]
@@ -1395,10 +1409,7 @@ mod tests {
             cache_creation_input_tokens: 0,
         };
         assert_eq!(openai.billable_input_tokens(ProviderType::OpenAI), 10_900);
-        assert_eq!(
-            openai.billable_input_tokens(ProviderType::DeepSeek),
-            10_900
-        );
+        assert_eq!(openai.billable_input_tokens(ProviderType::DeepSeek), 10_900);
         assert_eq!(openai.billable_input_tokens(ProviderType::Qwen), 10_900);
 
         // 无缓存时两协议口径一致
@@ -1409,10 +1420,7 @@ mod tests {
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
         };
-        assert_eq!(
-            no_cache.billable_input_tokens(ProviderType::Anthropic),
-            500
-        );
+        assert_eq!(no_cache.billable_input_tokens(ProviderType::Anthropic), 500);
         assert_eq!(no_cache.billable_input_tokens(ProviderType::OpenAI), 500);
     }
 }

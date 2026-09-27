@@ -46,7 +46,10 @@ async fn integration_file_crud_workflow() {
 
     // Read
     let read_res = executor
-        .execute("read_file", &serde_json::json!({"file_path": "workflow.txt"}))
+        .execute(
+            "read_file",
+            &serde_json::json!({"file_path": "workflow.txt"}),
+        )
         .await
         .unwrap();
     assert!(read_res.success);
@@ -68,7 +71,10 @@ async fn integration_file_crud_workflow() {
 
     // Verify update
     let read_res = executor
-        .execute("read_file", &serde_json::json!({"file_path": "workflow.txt"}))
+        .execute(
+            "read_file",
+            &serde_json::json!({"file_path": "workflow.txt"}),
+        )
         .await
         .unwrap();
     assert!(read_res.content.unwrap().contains("hello CnCoder"));
@@ -101,10 +107,7 @@ async fn integration_directory_workflow() {
         "mkdir -p src/components"
     };
     let mkdir_res = executor
-        .execute(
-            "run_command",
-            &serde_json::json!({"command": mkdir_cmd}),
-        )
+        .execute("run_command", &serde_json::json!({"command": mkdir_cmd}))
         .await
         .unwrap();
     assert!(mkdir_res.success, "创建目录失败: {:?}", mkdir_res.error);
@@ -248,8 +251,14 @@ async fn integration_project_analysis_workflow() {
     // 构建一个迷你项目
     for (path, content) in [
         ("src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }"),
-        ("src/main.rs", "fn main() { println!(\"{}\", src::add(1, 2)); }"),
-        ("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\""),
+        (
+            "src/main.rs",
+            "fn main() { println!(\"{}\", src::add(1, 2)); }",
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"",
+        ),
     ] {
         executor
             .execute(
@@ -353,7 +362,10 @@ async fn integration_error_recovery_workflow() {
 
     // 验证
     let read_res = executor
-        .execute("read_file", &serde_json::json!({"file_path": "recover.txt"}))
+        .execute(
+            "read_file",
+            &serde_json::json!({"file_path": "recover.txt"}),
+        )
         .await
         .unwrap();
     assert!(read_res.content.unwrap().contains("new content"));
@@ -375,10 +387,7 @@ async fn integration_code_to_file_workflow() {
         "python3 -c \"print(sum(range(1, 101)))\""
     };
     let py_res = executor
-        .execute(
-            "run_command",
-            &serde_json::json!({"command": py_cmd}),
-        )
+        .execute("run_command", &serde_json::json!({"command": py_cmd}))
         .await
         .unwrap();
     assert!(py_res.success, "Python 执行失败: {:?}", py_res);

@@ -130,7 +130,10 @@ impl ToolRegistry {
     /// agent 初始化 / refresh_mcp_tools 构建 ToolDefinition 列表时用这个，
     /// 确保废弃工具（search_content、git_status 等）不会暴露给模型。
     pub fn visible_to_llm(&self) -> Vec<Tool> {
-        self.all().into_iter().filter(|t| !t.hidden_from_llm).collect()
+        self.all()
+            .into_iter()
+            .filter(|t| !t.hidden_from_llm)
+            .collect()
     }
 
     /// 生成所有已注册工具的系统提示词贡献段（Pi 式 promptSnippet + promptGuidelines）
@@ -177,12 +180,7 @@ impl ToolRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(category)
-            .map(|names| {
-                names
-                    .iter()
-                    .filter_map(|n| tools.get(n).cloned())
-                    .collect()
-            })
+            .map(|names| names.iter().filter_map(|n| tools.get(n).cloned()).collect())
             .unwrap_or_default()
     }
 
@@ -230,7 +228,10 @@ impl ToolRegistry {
 
     /// 清空注册表
     pub fn clear(&self) {
-        self.tools.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.tools
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.category_index
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -243,7 +244,8 @@ impl ToolRegistry {
     /// 工具名称格式为 `mcp__{server_name}__{tool_name}`，
     /// 以便与内置工具区分，并在执行时路由到正确的 MCP 服务器。
     pub fn register_mcp_tool(&self, tool: McpTool, server_name: String) {
-        let registered_name = crate::types::sanitize_tool_name(&format!("mcp__{}__{}", server_name, tool.name));
+        let registered_name =
+            crate::types::sanitize_tool_name(&format!("mcp__{}__{}", server_name, tool.name));
         let risk = Self::infer_mcp_tool_risk(&server_name, &tool.name);
         let registered = Tool::new(
             &registered_name,
@@ -415,16 +417,12 @@ impl ToolRegistry {
             .values()
             .map(|tool| {
                 let usage_count = tool.usage_count.load(Ordering::Relaxed);
-                let last_used = tool
-                    .last_used
-                    .lock()
-                    .ok()
-                    .and_then(|guard| {
-                        guard
-                            .as_ref()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
-                    });
+                let last_used = tool.last_used.lock().ok().and_then(|guard| {
+                    guard
+                        .as_ref()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                });
                 ToolUsageStat {
                     name: tool.name.clone(),
                     usage_count,
@@ -505,14 +503,13 @@ impl ToolRegistry {
             }))
             .with_system_prompt_snippet("读取文件内容；改文件前必须先读")
             .with_usage_guidelines([
-                "大文件分段读；status=COMPLETE 表示全文已读完，勿重复整文件读取"
+                "大文件分段读；status=COMPLETE 表示全文已读完，勿重复整文件读取",
             ]),
         )?;
 
         // B1：本地保留工具结果的恢复读取（对齐 Reasonix `session_tool_result`）
         // 工具输出因过长被截断时，完整内容仍保存在本地；模型调用本工具
         // 按 tool_call_id 分页读取，避免重新调用原始工具获取完整输出。
-
 
         self.register(
             Tool::new(
@@ -580,9 +577,7 @@ impl ToolRegistry {
                 "required": []
             }))
             .with_system_prompt_snippet("删除文件；不可逆，确认路径正确再调用")
-            .with_usage_guidelines([
-                "删除前先用 search_files 确认路径无歧义"
-            ]),
+            .with_usage_guidelines(["删除前先用 search_files 确认路径无歧义"]),
         )?;
 
         self.register(
@@ -607,8 +602,6 @@ impl ToolRegistry {
                 "结果过多时加 path 限定目录，避免全仓库扫描"
             ]),
         )?;
-
-
 
         // ── 命令执行工具 ──
         self.register(
@@ -639,15 +632,7 @@ impl ToolRegistry {
 
         // ── 代码执行工具（Python / JavaScript）──
 
-
-
-
         // ── 后台命令管理工具 ──
-
-
-
-
-
 
         // ── Git 工具 ──
         // [DEPRECATED] 2026-09 渐进式废弃：
@@ -674,10 +659,7 @@ impl ToolRegistry {
             })),
         )?;
 
-
-
         // ── 本地模型探测工具 ──
-
 
         // ── 项目管理工具 ──
         self.register(
@@ -713,21 +695,15 @@ impl ToolRegistry {
         // ── 会话记忆工具 ──
         // 让模型在上下文压缩后仍能主动检索持久化会话历史，找回被压缩/摘要化的早期消息
 
-
         // ── 直接读取会话历史（比关键词搜索更可靠的回忆方式） ──
-
 
         // ── 列出最近活跃的会话 ──
 
-
         // ── 用户交互工具 ──
-
 
         // ── 子代理工具（v1.0.316 增强：详细说明 + 并行版本） ──
 
-
         // ── 并行子代理工具（v1.0.316 新增：真正的并行执行） ──
-
 
         // ── 文件系统工具（新增） ──
         self.register(
@@ -752,56 +728,15 @@ impl ToolRegistry {
             ]),
         )?;
 
-
-
-
-
-
-
-
-
-
-
         // ── Git 工具（新增） ──
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
         // ── 代码诊断工具（对标 OpenCode LSP diagnostics） ──
 
-
         // ── Docker 容器执行（对标 Codex CLI 沙箱执行） ──
-
 
         // ── 代码分析工具（新增） ──
 
-
-
-
-
-
         // ── 仓库符号地图（借鉴 Aider repo map） ──
-
 
         // ── 多文件原子编辑事务 ──
         // R2.4-CLEANUP：begin/commit/rollback/list_edit_transaction 这四个工具曾在
@@ -816,92 +751,48 @@ impl ToolRegistry {
 
         // ── 系统工具（新增） ──
 
-
         // ── 安装与环境路径工具（1.0.228） ──
         // environment_paths：权威路径文档，安装类任务必须先调用，禁止臆造路径。
 
-
         // install_skill：从本地目录或 Git 仓库安装 skill。
-
 
         // install_plugin：从本地目录或 Git 仓库安装 plugin。
 
-
         // install_mcp：把 MCP server 配置追加写入 GUI 读取的 mcp_servers.json。
-
-
-
-
-
 
         // ── 文件索引工具 ──
 
-
         // ── 文件内搜索工具（RAG 分片检索）──
-
 
         // ── 文件监听工具 ──
 
-
         // ── 文件监听工具（专用持续监听） ──
-
 
         // ── 剪贴板工具 ──
 
-
-
-
         // ── 图像读取工具（多模态支持）──
-
-
-
 
         // ── 代码审查工具（优先级 P0-P3 裁决）──
 
-
         // ── 工具发现工具 ──
-
-
-
 
         // ── Skill 加载工具 ──
 
-
         // ── 辅助工具 ──
-
-
-
-
-
-
-
-
 
         // ── 质量检查工具 ──
 
-
-
-
-
-
-
         // ── 依赖分析工具 ──
-
 
         // ── 网络工具：通用 HTTP 请求 ──
 
-
         // ── 文件系统工具：Jupyter Notebook 编辑 ──
-
 
         // ── 文件系统工具：压缩包创建/解压 ──
 
-
         // ── 文件系统工具：符号链接创建 ──
 
-
         // ── 文件系统工具：文件权限查询/修改（chmod） ──
-
 
         // ── 代码健康检查工具 ──
         // R2.4-CLEANUP：check_code_health 曾经的注册是"有描述无实现"的空存根——
@@ -916,23 +807,11 @@ impl ToolRegistry {
 
         // ── 测试生成工具 ──
 
-
         // ── API 文档生成工具 ──
-
 
         // ── Git 扩展工具 ──
 
-
-
-
-
-
-
-
-
-
         // ── 代码片段管理工具 ──
-
 
         // ── 内置 MCP 工具 ──
         // 注册内置 MCP 服务器工具（Memory、GitHub、SQLite）
@@ -940,8 +819,6 @@ impl ToolRegistry {
         // 执行时由 execute_mcp_tool 方法路由到内置处理器。
         // let builtin_servers = crate::builtin_mcp::get_builtin_tools();
         // for loop removed (external MCP)
-
-
 
         // ── 回补：功能空洞修复 ──
         // [DEPRECATED] 2026-09 渐进式废弃：
@@ -964,7 +841,7 @@ impl ToolRegistry {
                     "target": {"type": "string", "description": "目标路径"}
                 },
                 "required": ["source", "target"]
-            }))
+            })),
         )?;
 
         // [DEPRECATED] 2026-09 渐进式废弃：
@@ -1021,7 +898,7 @@ impl ToolRegistry {
                     "limit": {"type": "integer", "description": "最多返回条数", "default": 20},
                     "offset": {"type": "integer", "description": "分页偏移", "default": 0}
                 }
-            }))
+            })),
         )?;
 
         self.register(
@@ -1174,7 +1051,12 @@ mod tests {
     fn test_by_risk_level() {
         let registry = ToolRegistry::new();
         registry
-            .register(Tool::new("low", "l", ToolCategory::FileSystem, RiskLevel::Low))
+            .register(Tool::new(
+                "low",
+                "l",
+                ToolCategory::FileSystem,
+                RiskLevel::Low,
+            ))
             .unwrap();
         registry
             .register(Tool::new(

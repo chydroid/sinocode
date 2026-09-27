@@ -23,7 +23,11 @@ impl std::fmt::Display for PdfError {
             PdfError::PasswordProtected => write!(f, "PDF 文件受密码保护，无法读取"),
             PdfError::Corrupted(msg) => write!(f, "PDF 文件已损坏或格式无效: {}", msg),
             PdfError::InvalidPageRange { start, end, total } => {
-                write!(f, "页码范围无效: 第 {} 到第 {} 页，PDF 共 {} 页", start, end, total)
+                write!(
+                    f,
+                    "页码范围无效: 第 {} 到第 {} 页，PDF 共 {} 页",
+                    start, end, total
+                )
             }
             PdfError::ParseError(msg) => write!(f, "PDF 解析失败: {}", msg),
             PdfError::IoError(e) => write!(f, "IO 错误: {}", e),
@@ -79,7 +83,10 @@ pub fn read_pdf(
 
     let result_text = build_result(&text, start, end, total);
 
-    Ok(PdfExtractResult { text: result_text, total_pages: total })
+    Ok(PdfExtractResult {
+        text: result_text,
+        total_pages: total,
+    })
 }
 
 fn get_page_count_from_pdf_crate(data: &[u8]) -> Option<usize> {
@@ -89,7 +96,10 @@ fn get_page_count_from_pdf_crate(data: &[u8]) -> Option<usize> {
         let remaining = &content[pages_pos..];
         if let Some(count_pos) = remaining.find("/Count") {
             let after_count = &remaining[count_pos + 6..];
-            let num_str: String = after_count.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let num_str: String = after_count
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
             if let Ok(count) = num_str.parse::<usize>() {
                 if count > 0 {
                     return Some(count);
@@ -116,7 +126,10 @@ fn build_result(text: &str, start: u64, end: u64, total: u64) -> String {
     if start == 1 && end == total {
         result.push_str(&format!("=== PDF 全文（共 {} 页）===\n\n", total));
     } else {
-        result.push_str(&format!("=== PDF 第 {} ~ {} 页（共 {} 页）===\n\n", start, end, total));
+        result.push_str(&format!(
+            "=== PDF 第 {} ~ {} 页（共 {} 页）===\n\n",
+            start, end, total
+        ));
     }
 
     let trimmed = text.trim();
@@ -186,7 +199,11 @@ mod tests {
         assert!(result.contains("── 第 2 页 ──"), "应带页码标头: {}", result);
         assert!(result.contains("page-two"), "应包含第 2 页内容: {}", result);
         assert!(!result.contains("page-one"), "不应包含第 1 页: {}", result);
-        assert!(!result.contains("page-three"), "不应包含第 3 页: {}", result);
+        assert!(
+            !result.contains("page-three"),
+            "不应包含第 3 页: {}",
+            result
+        );
 
         // 取第 1~2 页范围
         let result2 = build_result(text, 1, 2, 3);
@@ -204,7 +221,11 @@ mod tests {
     fn test_build_result_fallback_on_page_count_mismatch() {
         let text = "only-content-no-formfeed";
         let result = build_result(text, 1, 1, 5);
-        assert!(result.contains("only-content-no-formfeed"), "应退回全文: {}", result);
+        assert!(
+            result.contains("only-content-no-formfeed"),
+            "应退回全文: {}",
+            result
+        );
         assert!(result.contains("已返回全文"), "应说明退回原因: {}", result);
     }
 }

@@ -55,15 +55,12 @@ pub enum AmbientStatus {
     Failed,
 }
 
-
 /// 调度策略
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AmbientSchedule {
     /// 固定间隔（秒）
-    Fixed {
-        interval_secs: u64,
-    },
+    Fixed { interval_secs: u64 },
     /// 指数退避（起始间隔、最大间隔、倍数）
     ExponentialBackoff {
         initial_secs: u64,
@@ -71,16 +68,12 @@ pub enum AmbientSchedule {
         multiplier: f64,
     },
     /// 事件触发（仅在收到外部事件时循环）
-    EventDriven {
-        timeout_secs: u64,
-    },
+    EventDriven { timeout_secs: u64 },
 }
 
 impl Default for AmbientSchedule {
     fn default() -> Self {
-        Self::Fixed {
-            interval_secs: 60,
-        }
+        Self::Fixed { interval_secs: 60 }
     }
 }
 
@@ -214,9 +207,7 @@ impl AmbientSession {
         // R7-BUG-009 修复：时钟回拨（NTP 校时、VM 迁移）会导致 now < started_at，
         // num_seconds() 返回负值，as u64 回绕为巨大值，提前触发终止。
         // 用 max(0) 钳制负值，保证回绕后 elapsed=0 而非巨大值。
-        let elapsed = (Utc::now() - self.config.started_at)
-            .num_seconds()
-            .max(0) as u64;
+        let elapsed = (Utc::now() - self.config.started_at).num_seconds().max(0) as u64;
         if elapsed >= self.config.safety.max_total_duration_secs {
             return false;
         }
@@ -370,10 +361,7 @@ pub fn record_cycle(
         if !session.should_continue() {
             if session.stats.consecutive_errors >= session.config.safety.max_consecutive_errors {
                 session.status = AmbientStatus::Failed;
-                warn!(
-                    "Ambient 会话因连续错误终止: {}",
-                    session_id
-                );
+                warn!("Ambient 会话因连续错误终止: {}", session_id);
             } else {
                 session.status = AmbientStatus::Completed;
                 info!(
@@ -455,9 +443,7 @@ mod tests {
         AmbientConfig {
             session_id: session_id.to_string(),
             objective: "监控构建状态".to_string(),
-            schedule: AmbientSchedule::Fixed {
-                interval_secs: 30,
-            },
+            schedule: AmbientSchedule::Fixed { interval_secs: 30 },
             safety: AmbientSafetyLimits {
                 max_cycles: 5,
                 max_tool_calls_per_cycle: 3,
@@ -484,9 +470,7 @@ mod tests {
 
     #[test]
     fn test_schedule_fixed() {
-        let s = AmbientSchedule::Fixed {
-            interval_secs: 120,
-        };
+        let s = AmbientSchedule::Fixed { interval_secs: 120 };
         assert_eq!(s.next_delay_secs(0), 120);
         assert_eq!(s.next_delay_secs(10), 120);
     }
@@ -623,7 +607,10 @@ mod tests {
         remove_session("test_global_start");
         let config = make_config("test_global_start");
         assert!(start_ambient(config));
-        assert!(!start_ambient(make_config("test_global_start")), "重复启动应失败");
+        assert!(
+            !start_ambient(make_config("test_global_start")),
+            "重复启动应失败"
+        );
 
         assert!(stop_ambient("test_global_start"));
         assert_eq!(get_status("test_global_start"), AmbientStatus::Cancelled);
@@ -656,7 +643,13 @@ mod tests {
         start_ambient(make_config("test_global_rc"));
 
         assert!(mark_cycle_start("test_global_rc"));
-        assert!(record_cycle("test_global_rc", "完成监控".to_string(), 2, 0, 0.05));
+        assert!(record_cycle(
+            "test_global_rc",
+            "完成监控".to_string(),
+            2,
+            0,
+            0.05
+        ));
 
         let session = get_session("test_global_rc").unwrap();
         assert_eq!(session.stats.cycles_completed, 1);

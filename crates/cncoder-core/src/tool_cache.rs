@@ -226,8 +226,7 @@ impl ToolResultCache {
 
     /// 检查工具是否可缓存
     pub fn is_cacheable(&self, tool_name: &str) -> bool {
-        self.config.enabled
-            && !self.config.no_cache_tools.iter().any(|t| t == tool_name)
+        self.config.enabled && !self.config.no_cache_tools.iter().any(|t| t == tool_name)
     }
 
     /// 查找缓存
@@ -407,12 +406,7 @@ impl ToolResultCache {
         let keys_to_remove: Vec<String> = self
             .entries
             .iter()
-            .filter(|(_, entry)| {
-                entry
-                    .related_files
-                    .iter()
-                    .any(|f| f == file_path)
-            })
+            .filter(|(_, entry)| entry.related_files.iter().any(|f| f == file_path))
             .map(|(k, _)| k.clone())
             .collect();
 
@@ -445,7 +439,11 @@ impl ToolResultCache {
 
         if !keys_to_remove.is_empty() {
             self.stats.invalidations += keys_to_remove.len() as u64;
-            info!("工具 {} 缓存失效: {} 个条目", tool_name, keys_to_remove.len());
+            info!(
+                "工具 {} 缓存失效: {} 个条目",
+                tool_name,
+                keys_to_remove.len()
+            );
         }
     }
 
@@ -473,7 +471,11 @@ impl ToolResultCache {
         }
         for (tool, total) in &tool_total {
             let hits = tool_hits.get(tool).copied().unwrap_or(0);
-            let rate = if *total == 0 { 0.0 } else { hits as f64 / *total as f64 };
+            let rate = if *total == 0 {
+                0.0
+            } else {
+                hits as f64 / *total as f64
+            };
             stats.per_tool_hit_rate.insert(tool.clone(), rate);
         }
 
@@ -487,14 +489,18 @@ impl ToolResultCache {
             .map_err(|e| CoreError::ContextError(format!("创建缓存目录失败: {}", e)))?;
 
         let cache_file = self.cache_dir.join("tool_cache.json");
-        let data = serde_json::to_string_pretty(&self.entries)
-            .map_err(CoreError::SerializationError)?;
+        let data =
+            serde_json::to_string_pretty(&self.entries).map_err(CoreError::SerializationError)?;
 
         tokio::fs::write(&cache_file, data)
             .await
             .map_err(|e| CoreError::ContextError(format!("写入工具缓存文件失败: {}", e)))?;
 
-        debug!("保存工具缓存: {} 个条目到 {:?}", self.entries.len(), cache_file);
+        debug!(
+            "保存工具缓存: {} 个条目到 {:?}",
+            self.entries.len(),
+            cache_file
+        );
         Ok(())
     }
 
@@ -568,7 +574,11 @@ impl ToolResultCache {
     pub async fn warmup(&mut self, common_params: &[(String, String)]) -> CoreResult<()> {
         for (tool_name, params_json) in common_params {
             // 仅标记需要预热的工具，实际预热在下次使用时触发
-            debug!("预热缓存标记: {} params={}", tool_name, &params_json[..params_json.len().min(50)]);
+            debug!(
+                "预热缓存标记: {} params={}",
+                tool_name,
+                &params_json[..params_json.len().min(50)]
+            );
         }
         Ok(())
     }
@@ -581,9 +591,7 @@ impl ToolResultCache {
 use std::sync::{LazyLock, Mutex};
 
 static GLOBAL_TOOL_CACHE: LazyLock<Mutex<ToolResultCache>> =
-    LazyLock::new(|| {
-        Mutex::new(ToolResultCache::with_defaults())
-    });
+    LazyLock::new(|| Mutex::new(ToolResultCache::with_defaults()));
 
 /// 获取全局工具缓存
 pub fn global_tool_cache() -> &'static Mutex<ToolResultCache> {
@@ -608,7 +616,14 @@ pub fn cache_insert(
     related_files: Vec<PathBuf>,
 ) {
     if let Ok(mut cache) = global_tool_cache().lock() {
-        cache.insert(tool_name, params_json, success, output, error, related_files);
+        cache.insert(
+            tool_name,
+            params_json,
+            success,
+            output,
+            error,
+            related_files,
+        );
     }
 }
 
@@ -652,10 +667,7 @@ mod tests {
     #[test]
     fn test_insert_and_lookup() {
         let dir = TempDir::new().unwrap();
-        let mut cache = ToolResultCache::new(
-            ToolCacheConfig::default(),
-            dir.path().to_path_buf(),
-        );
+        let mut cache = ToolResultCache::new(ToolCacheConfig::default(), dir.path().to_path_buf());
 
         let result = cache.insert(
             "read",
@@ -677,10 +689,7 @@ mod tests {
     #[test]
     fn test_lookup_miss() {
         let dir = TempDir::new().unwrap();
-        let mut cache = ToolResultCache::new(
-            ToolCacheConfig::default(),
-            dir.path().to_path_buf(),
-        );
+        let mut cache = ToolResultCache::new(ToolCacheConfig::default(), dir.path().to_path_buf());
 
         let cached = cache.lookup("read", r#"{"path":"/nonexistent.txt"}"#);
         assert!(cached.is_none());
@@ -689,10 +698,7 @@ mod tests {
     #[test]
     fn test_no_cache_tools() {
         let dir = TempDir::new().unwrap();
-        let mut cache = ToolResultCache::new(
-            ToolCacheConfig::default(),
-            dir.path().to_path_buf(),
-        );
+        let mut cache = ToolResultCache::new(ToolCacheConfig::default(), dir.path().to_path_buf());
 
         // write 操作不应缓存
         assert!(!cache.is_cacheable("write_file"));
@@ -703,10 +709,7 @@ mod tests {
     #[test]
     fn test_invalidate_file() {
         let dir = TempDir::new().unwrap();
-        let mut cache = ToolResultCache::new(
-            ToolCacheConfig::default(),
-            dir.path().to_path_buf(),
-        );
+        let mut cache = ToolResultCache::new(ToolCacheConfig::default(), dir.path().to_path_buf());
 
         cache.insert(
             "read",
@@ -744,10 +747,7 @@ mod tests {
     #[test]
     fn test_invalidate_tool() {
         let dir = TempDir::new().unwrap();
-        let mut cache = ToolResultCache::new(
-            ToolCacheConfig::default(),
-            dir.path().to_path_buf(),
-        );
+        let mut cache = ToolResultCache::new(ToolCacheConfig::default(), dir.path().to_path_buf());
 
         cache.insert("read", r#"{"path":"/a.txt"}"#, true, "A", None, vec![]);
         cache.insert("read", r#"{"path":"/b.txt"}"#, true, "B", None, vec![]);
@@ -766,12 +766,16 @@ mod tests {
     #[test]
     fn test_clear() {
         let dir = TempDir::new().unwrap();
-        let mut cache = ToolResultCache::new(
-            ToolCacheConfig::default(),
-            dir.path().to_path_buf(),
-        );
+        let mut cache = ToolResultCache::new(ToolCacheConfig::default(), dir.path().to_path_buf());
 
-        cache.insert("read", r#"{"path":"/test.txt"}"#, true, "content", None, vec![]);
+        cache.insert(
+            "read",
+            r#"{"path":"/test.txt"}"#,
+            true,
+            "content",
+            None,
+            vec![],
+        );
         assert!(!cache.is_empty());
 
         cache.clear();
@@ -781,12 +785,16 @@ mod tests {
     #[test]
     fn test_stats() {
         let dir = TempDir::new().unwrap();
-        let mut cache = ToolResultCache::new(
-            ToolCacheConfig::default(),
-            dir.path().to_path_buf(),
-        );
+        let mut cache = ToolResultCache::new(ToolCacheConfig::default(), dir.path().to_path_buf());
 
-        cache.insert("read", r#"{"path":"/test.txt"}"#, true, "content", None, vec![]);
+        cache.insert(
+            "read",
+            r#"{"path":"/test.txt"}"#,
+            true,
+            "content",
+            None,
+            vec![],
+        );
         cache.lookup("read", r#"{"path":"/test.txt"}"#); // 命中
         cache.lookup("read", r#"{"path":"/other.txt"}"#); // 未命中
 
@@ -804,7 +812,14 @@ mod tests {
         config.default_ttl_secs = 1; // 1秒后过期
         let mut cache = ToolResultCache::new(config, dir.path().to_path_buf());
 
-        cache.insert("read", r#"{"path":"/test.txt"}"#, true, "content", None, vec![]);
+        cache.insert(
+            "read",
+            r#"{"path":"/test.txt"}"#,
+            true,
+            "content",
+            None,
+            vec![],
+        );
         assert_eq!(cache.len(), 1, "插入后应有1个条目");
 
         // 立即查找应该命中
@@ -814,7 +829,11 @@ mod tests {
         // 等待超过1秒，应该过期
         std::thread::sleep(std::time::Duration::from_secs(2));
         let cached = cache.lookup("read", r#"{"path":"/test.txt"}"#);
-        assert!(cached.is_none(), "超过1秒后应该过期，但缓存仍然存在: len={}", cache.len());
+        assert!(
+            cached.is_none(),
+            "超过1秒后应该过期，但缓存仍然存在: len={}",
+            cache.len()
+        );
     }
 
     #[test]
@@ -840,7 +859,14 @@ mod tests {
         assert_eq!(cache.len(), 4);
 
         // 插入第 5 个，触发 LRU 淘汰
-        cache.insert("read", r#"{"path":"/file5.txt"}"#, true, "content 5", None, vec![]);
+        cache.insert(
+            "read",
+            r#"{"path":"/file5.txt"}"#,
+            true,
+            "content 5",
+            None,
+            vec![],
+        );
         assert!(cache.len() <= 4);
     }
 
@@ -851,10 +877,7 @@ mod tests {
 
         // 创建并写入缓存
         {
-            let mut cache = ToolResultCache::new(
-                ToolCacheConfig::default(),
-                cache_path.clone(),
-            );
+            let mut cache = ToolResultCache::new(ToolCacheConfig::default(), cache_path.clone());
             cache.insert(
                 "read",
                 r#"{"path":"/test.txt"}"#,
@@ -868,10 +891,7 @@ mod tests {
 
         // 重新加载
         {
-            let mut cache = ToolResultCache::new(
-                ToolCacheConfig::default(),
-                cache_path,
-            );
+            let mut cache = ToolResultCache::new(ToolCacheConfig::default(), cache_path);
             cache.load().await.unwrap();
             assert_eq!(cache.len(), 1);
 

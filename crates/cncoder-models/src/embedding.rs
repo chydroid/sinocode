@@ -120,7 +120,9 @@ impl Embedder for LocalEmbedder {
         let mut hash_to_sample_token: HashMap<u64, String> = HashMap::new();
         for token in &tokens {
             let h = hash_token(token);
-            hash_to_sample_token.entry(h).or_insert_with(|| token.clone());
+            hash_to_sample_token
+                .entry(h)
+                .or_insert_with(|| token.clone());
         }
 
         for (h, freq) in term_freq {
@@ -216,41 +218,48 @@ mod onnx_embedder {
             std::fs::create_dir_all(&cache_dir)?;
 
             // 下载模型文件（如需要）
-            let handle = tokio::runtime::Handle::try_current()
-                .map_err(|_| anyhow::anyhow!("OnnxEmbedder 初始化需要 tokio 运行时，请确保在异步上下文中调用"))?;
+            let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+                anyhow::anyhow!("OnnxEmbedder 初始化需要 tokio 运行时，请确保在异步上下文中调用")
+            })?;
             handle.block_on(Self::download_model_files(&cache_dir))?;
 
             // 加载 tokenizer
             let tokenizer_path = cache_dir.join("tokenizer.json");
             tracing::info!("加载 tokenizer: {}", tokenizer_path.display());
-            let tokenizer = tokenizers::Tokenizer::from_file(&tokenizer_path)
-                .map_err(|e| anyhow::anyhow!("加载 tokenizer 失败 ({}): {}", tokenizer_path.display(), e))?;
+            let tokenizer = tokenizers::Tokenizer::from_file(&tokenizer_path).map_err(|e| {
+                anyhow::anyhow!("加载 tokenizer 失败 ({}): {}", tokenizer_path.display(), e)
+            })?;
 
             // 加载 ONNX 模型
             let model_path = cache_dir.join("model.onnx");
             tracing::info!("加载 ONNX 模型: {}", model_path.display());
             let model = tract_onnx::onnx()
                 .model_for_path(&model_path)
-                .map_err(|e| anyhow::anyhow!("加载 ONNX 模型失败 ({}): {}", model_path.display(), e))?
+                .map_err(|e| {
+                    anyhow::anyhow!("加载 ONNX 模型失败 ({}): {}", model_path.display(), e)
+                })?
                 .into_optimized()
                 .map_err(|e| anyhow::anyhow!("优化 ONNX 模型失败: {}", e))?
                 .into_runnable()
                 .map_err(|e| anyhow::anyhow!("编译 ONNX 模型失败: {}", e))?;
 
             let dim = MINILM_DIM;
-            tracing::info!(
-                "OnnxEmbedder 初始化成功: dim={}, backend=onnx-minilm",
-                dim
-            );
+            tracing::info!("OnnxEmbedder 初始化成功: dim={}, backend=onnx-minilm", dim);
 
-            Ok(Self { model, tokenizer, dim })
+            Ok(Self {
+                model,
+                tokenizer,
+                dim,
+            })
         }
 
         /// 获取模型缓存目录路径
         pub fn model_cache_dir() -> anyhow::Result<std::path::PathBuf> {
-            let base = dirs::cache_dir()
-                .ok_or_else(|| anyhow::anyhow!("无法获取系统缓存目录"))?;
-            Ok(base.join("cncoder").join("onnx-models").join(MODEL_CACHE_DIR_NAME))
+            let base = dirs::cache_dir().ok_or_else(|| anyhow::anyhow!("无法获取系统缓存目录"))?;
+            Ok(base
+                .join("cncoder")
+                .join("onnx-models")
+                .join(MODEL_CACHE_DIR_NAME))
         }
 
         /// 下载缺失的模型文件
@@ -369,7 +378,11 @@ mod onnx_embedder {
             match self.embed_impl(text) {
                 Ok(vec) => vec,
                 Err(e) => {
-                    tracing::warn!("ONNX 推理失败: {} (输入长度: {} 字符)", e, text.chars().count());
+                    tracing::warn!(
+                        "ONNX 推理失败: {} (输入长度: {} 字符)",
+                        e,
+                        text.chars().count()
+                    );
                     // 返回零向量作为降级结果
                     vec![0.0; self.dim]
                 }
@@ -518,7 +531,11 @@ mod onnx_embedder {
                             assert_eq!(v.len(), MINILM_DIM);
                             // L2 归一化后范数应为 1
                             let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-                            assert!((norm - 1.0).abs() < 0.01, "norm should be ~1.0, got {}", norm);
+                            assert!(
+                                (norm - 1.0).abs() < 0.01,
+                                "norm should be ~1.0, got {}",
+                                norm
+                            );
                         }
                         Err(e) => {
                             eprintln!("OnnxEmbedder 加载失败 (可接受): {}", e);
@@ -556,11 +573,7 @@ mod onnx_embedder {
                             let v1 = e.embed("rust programming language");
                             let v2 = e.embed("rust programming language");
                             let sim = cosine_similarity(&v1, &v2);
-                            assert!(
-                                sim > 0.99,
-                                "相同文本应高度相似: {}",
-                                sim
-                            );
+                            assert!(sim > 0.99, "相同文本应高度相似: {}", sim);
 
                             let v3 = e.embed("cooking pasta recipe");
                             let sim_diff = cosine_similarity(&v1, &v3);
@@ -611,11 +624,7 @@ pub fn batch_cosine_similarity(query: &[f32], candidates: &[&[f32]]) -> Vec<f32>
 /// 查找最相似的 N 个候选（借鉴 jcode `find_similar`）
 ///
 /// 返回 (索引, 相似度) 元组，按相似度降序排列。
-pub fn find_similar(
-    query: &[f32],
-    candidates: &[EmbeddingVec],
-    top_n: usize,
-) -> Vec<(usize, f32)> {
+pub fn find_similar(query: &[f32], candidates: &[EmbeddingVec], top_n: usize) -> Vec<(usize, f32)> {
     let mut scored: Vec<(usize, f32)> = candidates
         .iter()
         .enumerate()
@@ -750,10 +759,7 @@ pub fn embed_cache_stats() -> (u64, u64, f64, usize) {
     } else {
         hits as f64 / total as f64
     };
-    let size = embed_cache()
-        .lock()
-        .map(|c| c.len())
-        .unwrap_or(0);
+    let size = embed_cache().lock().map(|c| c.len()).unwrap_or(0);
     (hits, misses, rate, size)
 }
 
@@ -784,10 +790,7 @@ pub fn create_best_embedder() -> Box<dyn Embedder> {
                 return Box::new(embedder);
             }
             Err(e) => {
-                tracing::warn!(
-                    "ONNX 嵌入器初始化失败，回退到 TF-IDF: {}",
-                    e
-                );
+                tracing::warn!("ONNX 嵌入器初始化失败，回退到 TF-IDF: {}", e);
             }
         }
     }
@@ -922,27 +925,22 @@ fn is_stopword(token: &str) -> bool {
 
     // 英文停用词（小写）
     const ENGLISH_STOPWORDS: &[&str] = &[
-        "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
-        "have", "has", "had", "do", "does", "did", "will", "would", "should",
-        "could", "may", "might", "must", "shall", "can", "need", "dare",
-        "ought", "used",
-        "i", "you", "he", "she", "it", "we", "they", "me", "him", "her",
-        "us", "them", "my", "your", "his", "its", "our", "their",
-        "this", "that", "these", "those", "there", "here",
-        "and", "or", "but", "if", "then", "else", "of", "in", "on", "at",
-        "to", "for", "with", "by", "from", "as", "into", "onto", "upon",
-        "about", "than", "so", "such", "not", "no", "nor",
+        "a", "an", "the", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had",
+        "do", "does", "did", "will", "would", "should", "could", "may", "might", "must", "shall",
+        "can", "need", "dare", "ought", "used", "i", "you", "he", "she", "it", "we", "they", "me",
+        "him", "her", "us", "them", "my", "your", "his", "its", "our", "their", "this", "that",
+        "these", "those", "there", "here", "and", "or", "but", "if", "then", "else", "of", "in",
+        "on", "at", "to", "for", "with", "by", "from", "as", "into", "onto", "upon", "about",
+        "than", "so", "such", "not", "no", "nor",
     ];
 
     // 中文停用词（单字 + 常见双字）
     const CHINESE_STOPWORDS: &[&str] = &[
-        "的", "了", "是", "在", "有", "和", "与", "或", "也", "都", "还", "又",
-        "就", "只", "才", "便", "而", "且", "但", "如", "若", "因", "故",
-        "我", "你", "他", "她", "它", "们", "咱", "谁", "什", "么", "哪",
-        "这", "那", "些", "个", "中", "上", "下", "里", "外", "前", "后",
-        "为", "以", "于", "把", "被", "让", "使", "给", "对", "跟", "向",
-        "一", "二", "三", "个", "可", "要", "会", "能", "着", "过", "吧",
-        "吗", "呢", "啊", "哦", "嗯",
+        "的", "了", "是", "在", "有", "和", "与", "或", "也", "都", "还", "又", "就", "只", "才",
+        "便", "而", "且", "但", "如", "若", "因", "故", "我", "你", "他", "她", "它", "们", "咱",
+        "谁", "什", "么", "哪", "这", "那", "些", "个", "中", "上", "下", "里", "外", "前", "后",
+        "为", "以", "于", "把", "被", "让", "使", "给", "对", "跟", "向", "一", "二", "三", "个",
+        "可", "要", "会", "能", "着", "过", "吧", "吗", "呢", "啊", "哦", "嗯",
     ];
 
     if ENGLISH_STOPWORDS.contains(&token) {
@@ -1128,7 +1126,11 @@ mod tests {
         assert_eq!(v.len(), EMBEDDING_DIM);
         // L2 归一化后范数应为 1（非空文本）
         let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((norm - 1.0).abs() < 0.01, "norm should be ~1.0, got {}", norm);
+        assert!(
+            (norm - 1.0).abs() < 0.01,
+            "norm should be ~1.0, got {}",
+            norm
+        );
     }
 
     #[test]
@@ -1157,7 +1159,11 @@ mod tests {
         let v1 = e.embed("the quick brown fox jumps over the lazy dog");
         let v2 = e.embed("the quick brown fox jumps over the lazy dog");
         let sim = cosine_similarity(&v1, &v2);
-        assert!(sim > 0.99, "identical texts should have ~1.0 similarity, got {}", sim);
+        assert!(
+            sim > 0.99,
+            "identical texts should have ~1.0 similarity, got {}",
+            sim
+        );
     }
 
     #[test]
@@ -1167,7 +1173,11 @@ mod tests {
         let v2 = e.embed("cooking recipe pasta italian food");
         let sim = cosine_similarity(&v1, &v2);
         // 不同主题的相似度应较低
-        assert!(sim < 0.9, "different texts should have lower similarity, got {}", sim);
+        assert!(
+            sim < 0.9,
+            "different texts should have lower similarity, got {}",
+            sim
+        );
     }
 
     #[test]
@@ -1224,10 +1234,10 @@ mod tests {
     fn test_find_similar_top_n() {
         let query = vec![1.0, 0.0];
         let candidates = vec![
-            vec![1.0, 0.0],   // sim = 1.0
-            vec![0.0, 1.0],   // sim = 0.0
-            vec![1.0, 1.0],   // sim = 0.707
-            vec![0.9, 0.1],   // sim = 0.995
+            vec![1.0, 0.0], // sim = 1.0
+            vec![0.0, 1.0], // sim = 0.0
+            vec![1.0, 1.0], // sim = 0.707
+            vec![0.9, 0.1], // sim = 0.995
         ];
         let result = find_similar(&query, &candidates, 2);
         assert_eq!(result.len(), 2);
@@ -1259,7 +1269,9 @@ mod tests {
     #[test]
     fn test_is_model_available() {
         assert!(!is_model_available(None));
-        assert!(!is_model_available(Some(std::path::Path::new("/nonexistent"))));
+        assert!(!is_model_available(Some(std::path::Path::new(
+            "/nonexistent"
+        ))));
     }
 
     #[test]
@@ -1312,7 +1324,10 @@ mod tests {
             entry.metadata.get("session") == Some(&"s1".to_string())
         });
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].0.metadata.get("session"), Some(&"s1".to_string()));
+        assert_eq!(
+            results[0].0.metadata.get("session"),
+            Some(&"s1".to_string())
+        );
     }
 
     #[test]

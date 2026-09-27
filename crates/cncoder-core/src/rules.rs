@@ -402,11 +402,7 @@ impl RuleSet {
 
     /// 获取所有标签
     pub fn all_tags(&self) -> Vec<String> {
-        let mut tags: Vec<String> = self
-            .rules
-            .iter()
-            .flat_map(|r| r.tags.clone())
-            .collect();
+        let mut tags: Vec<String> = self.rules.iter().flat_map(|r| r.tags.clone()).collect();
         tags.sort();
         tags.dedup();
         tags
@@ -570,10 +566,7 @@ impl RuleLoader {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_file() {
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("");
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                     if valid_extensions.contains(&ext) {
                         match std::fs::read_to_string(&path) {
                             Ok(content) => match parse_rule_file(&content, Some(path.clone())) {
@@ -612,7 +605,10 @@ impl RuleLoader {
                     sections
                         .filter(|s| !s.trim().is_empty())
                         .filter_map(|s| {
-                            match parse_rule_file(&format!("---\n{}\n---", s.trim()), Some(path.to_path_buf())) {
+                            match parse_rule_file(
+                                &format!("---\n{}\n---", s.trim()),
+                                Some(path.to_path_buf()),
+                            ) {
                                 Ok(rule) => Some(rule),
                                 Err(e) => {
                                     warn!("解析规则段失败: {}", e);
@@ -744,11 +740,7 @@ pub fn list_rules() -> Vec<Rule> {
 /// 按标签搜索规则
 pub fn search_rules_by_tag(tag: &str) -> Vec<Rule> {
     if let Ok(rule_set) = global_rule_set().read() {
-        rule_set
-            .by_tag(tag)
-            .into_iter()
-            .cloned()
-            .collect()
+        rule_set.by_tag(tag).into_iter().cloned().collect()
     } else {
         Vec::new()
     }
@@ -849,7 +841,11 @@ pub fn create_builtin_rules() -> Vec<Rule> {
                 required_files: Some(vec!["Cargo.toml".to_string()]),
             }),
             source_file: None,
-            tags: vec!["rust".to_string(), "best-practices".to_string(), "builtin".to_string()],
+            tags: vec![
+                "rust".to_string(),
+                "best-practices".to_string(),
+                "builtin".to_string(),
+            ],
             version: None,
         },
     ]
@@ -929,14 +925,13 @@ tags: [rust, test]
 
     #[test]
     fn test_rule_is_active_with_condition() {
-        let rule = Rule::new("test", "content")
-            .with_condition(RuleCondition {
-                file_patterns: None,
-                agent_modes: Some(vec!["compose".to_string()]),
-                languages: None,
-                keywords: None,
-                required_files: None,
-            });
+        let rule = Rule::new("test", "content").with_condition(RuleCondition {
+            file_patterns: None,
+            agent_modes: Some(vec!["compose".to_string()]),
+            languages: None,
+            keywords: None,
+            required_files: None,
+        });
 
         assert!(rule.is_active_for(None, Some("compose"), None));
         assert!(!rule.is_active_for(None, Some("plan"), None));
@@ -945,10 +940,7 @@ tags: [rust, test]
     #[test]
     fn test_rule_set_to_prompt_text() {
         let mut set = RuleSet::new();
-        set.add(
-            Rule::new("test-rule", "这是一条测试规则")
-                .with_type(RuleType::Always),
-        );
+        set.add(Rule::new("test-rule", "这是一条测试规则").with_type(RuleType::Always));
 
         let text = set.to_prompt_text(None, None, None);
         assert!(text.contains("<rules>"));
@@ -959,14 +951,13 @@ tags: [rust, test]
 
     #[test]
     fn test_rule_condition_keywords() {
-        let rule = Rule::new("test", "content")
-            .with_condition(RuleCondition {
-                file_patterns: None,
-                agent_modes: None,
-                languages: None,
-                keywords: Some(vec!["security".to_string(), "auth".to_string()]),
-                required_files: None,
-            });
+        let rule = Rule::new("test", "content").with_condition(RuleCondition {
+            file_patterns: None,
+            agent_modes: None,
+            languages: None,
+            keywords: Some(vec!["security".to_string(), "auth".to_string()]),
+            required_files: None,
+        });
 
         assert!(rule.is_active_for(Some("fix security issue"), None, None));
         assert!(rule.is_active_for(Some("add authentication"), None, None));

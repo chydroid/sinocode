@@ -166,10 +166,8 @@ mod tests {
 
         // 修改文件时间为 10 天前
         let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * 24 * 3600);
-        let _ = filetime::set_file_mtime(
-            &old_bak,
-            filetime::FileTime::from_system_time(ten_days_ago),
-        );
+        let _ =
+            filetime::set_file_mtime(&old_bak, filetime::FileTime::from_system_time(ten_days_ago));
 
         // 强制清理
         let pruned = force_prune(&dir);

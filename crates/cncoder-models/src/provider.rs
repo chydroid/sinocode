@@ -769,7 +769,12 @@ const SSE_MAX_ITEMS_PER_POLL: usize = 100;
 fn mask_url_secrets(s: &str) -> String {
     // 覆盖常见的敏感参数名
     const SENSITIVE_PARAMS: &[&str] = &[
-        "access_token", "client_secret", "client_id", "api_key", "token", "secret",
+        "access_token",
+        "client_secret",
+        "client_id",
+        "api_key",
+        "token",
+        "secret",
     ];
     let mut result = s.to_string();
     for param in SENSITIVE_PARAMS {
@@ -867,18 +872,16 @@ pub fn shared_http_client() -> &'static reqwest::Client {
     use std::sync::OnceLock;
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        build_shared_client_builder()
-            .build()
-            .unwrap_or_else(|_| {
-                // 回退客户端也必须配置超时，防止无限阻塞
-                reqwest::Client::builder()
-                    .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
-                    // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
-            // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
-            // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new())
-            })
+        build_shared_client_builder().build().unwrap_or_else(|_| {
+            // 回退客户端也必须配置超时，防止无限阻塞
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+                // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
+                // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
+                // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
     })
 }
 
@@ -888,7 +891,9 @@ pub fn shared_http_client() -> &'static reqwest::Client {
 fn build_shared_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
-        .tcp_keepalive(Some(std::time::Duration::from_secs(HTTP_TCP_KEEPALIVE_SECS)))
+        .tcp_keepalive(Some(std::time::Duration::from_secs(
+            HTTP_TCP_KEEPALIVE_SECS,
+        )))
         // 国内聚合网关（SCNet/Ecloud 等）对闲置的 HTTP/2 多路复用连接常返回 RST_STREAM，
         // 复用时 reqwest 会以 "error sending request" 失败。
         // 关闭 while_idle 的 HTTP/2 keepalive ping，强制闲置后释放连接（下次开新连接更稳）。
@@ -898,7 +903,9 @@ fn build_shared_client_builder() -> reqwest::ClientBuilder {
             HTTP2_KEEPALIVE_INTERVAL_SECS,
         )))
         .http2_keep_alive_timeout(std::time::Duration::from_secs(HTTP2_KEEPALIVE_TIMEOUT_SECS))
-        .pool_idle_timeout(Some(std::time::Duration::from_secs(HTTP_POOL_IDLE_TIMEOUT_SECS)))
+        .pool_idle_timeout(Some(std::time::Duration::from_secs(
+            HTTP_POOL_IDLE_TIMEOUT_SECS,
+        )))
         .pool_max_idle_per_host(HTTP_POOL_MAX_IDLE_PER_HOST)
         .redirect(reqwest::redirect::Policy::none())
 }
@@ -914,7 +921,9 @@ fn build_shared_client_builder() -> reqwest::ClientBuilder {
 pub fn fresh_transport_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
-        .tcp_keepalive(Some(std::time::Duration::from_secs(HTTP_TCP_KEEPALIVE_SECS)))
+        .tcp_keepalive(Some(std::time::Duration::from_secs(
+            HTTP_TCP_KEEPALIVE_SECS,
+        )))
         .http2_keep_alive_while_idle(false)
         .http2_keep_alive_interval(Some(std::time::Duration::from_secs(
             HTTP2_KEEPALIVE_INTERVAL_SECS,
@@ -982,17 +991,27 @@ async fn request_with_retry(
                 if status.is_success() {
                     return Ok(response);
                 }
-                // 429 限流或 5xx 服务器错误，重试
-                if status.as_u16() == 429 || status.is_server_error() {
+                // P0-3 精细重试：先检查 x-should-retry 头，再按状态码分类
+                let should_retry = crate::network_retry::should_retry_header(response.headers());
+                let is_transient = status.as_u16() == 429 || status.is_server_error();
+                let retryable = match should_retry {
+                    Some(true) => true,   // 服务端显式要求重试（即使是 4xx）
+                    Some(false) => false, // 服务端显式禁止重试（即使是 5xx）
+                    None => is_transient, // 无头：按默认状态码分类
+                };
+                if retryable {
                     // 优先解析 Retry-After 头
                     let server_hint = parse_retry_after(response.headers());
-                    // R9-IMPROVE-013 (MODELS-010): 使用 network_retry::retry_delay 统一退避策略，
-                    // 复用其 jitter（0.8-1.2x）和 30s 硬上限，避免 thundering herd。
-                    // 此前用纯指数退避无 jitter，多客户端同时 429 时会同步重试加剧限流。
-                    let delay = crate::network_retry::retry_delay(attempt, 1000, server_hint);
+                    // P0-3：使用 retry_delay_capped（60s 上限），对齐 Pi provider-retry
+                    let delay =
+                        crate::network_retry::retry_delay_capped(attempt, 1000, server_hint);
                     tracing::warn!(
-                        "HTTP {} (重试 {}/{}, 等待 {:?})",
-                        status, attempt, max_retries, delay
+                        "HTTP {} (重试 {}/{}, 等待 {:?}, x-should-retry={:?})",
+                        status,
+                        attempt,
+                        max_retries,
+                        delay,
+                        should_retry
                     );
                     crate::network_retry::cancellable_sleep(delay, cancel).await?;
                     last_error = Some(ModelError::ApiError(format!(
@@ -1008,10 +1027,7 @@ async fn request_with_retry(
                 let body_text = match response.text().await {
                     Ok(t) => t.chars().take(MAX_ERROR_BODY_LEN).collect::<String>(),
                     Err(e) => {
-                        tracing::warn!(
-                            "API 返回 HTTP {} 且响应体读取失败: {}",
-                            status, e
-                        );
+                        tracing::warn!("API 返回 HTTP {} 且响应体读取失败: {}", status, e);
                         String::new()
                     }
                 };
@@ -1039,12 +1055,18 @@ async fn request_with_retry(
                     if is_transient_handshake_err(&error_str) {
                         tracing::debug!(
                             "网络瞬时抖动（自动重试中）: {} (重试 {}/{}, 等待 {:?})",
-                            masked, attempt, max_retries, delay
+                            masked,
+                            attempt,
+                            max_retries,
+                            delay
                         );
                     } else {
                         tracing::warn!(
                             "请求失败: {} (重试 {}/{}, 等待 {:?})",
-                            masked, attempt, max_retries, delay
+                            masked,
+                            attempt,
+                            max_retries,
+                            delay
                         );
                     }
                     crate::network_retry::cancellable_sleep(delay, cancel).await?;
@@ -1121,9 +1143,18 @@ fn parse_http_date(s: &str) -> Option<std::time::SystemTime> {
         return None;
     }
     let month = match parts[2] {
-        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
-        "May" => 5, "Jun" => 6, "Jul" => 7, "Aug" => 8,
-        "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
         _ => return None,
     };
     let year: i32 = parts[3].parse().ok()?;
@@ -1142,21 +1173,20 @@ fn parse_http_date(s: &str) -> Option<std::time::SystemTime> {
     }
 
     // 转换为 Unix 时间戳（假设 GMT），使用 checked 算术防止极端日期溢出
-    days_from_civil(year, month, day)
-        .and_then(|days| {
-            let h_secs = (hour as i64).checked_mul(3600)?;
-            let m_secs = (minute as i64).checked_mul(60)?;
-            let secs = days
-                .checked_mul(86400)?
-                .checked_add(h_secs)?
-                .checked_add(m_secs)?
-                .checked_add(second as i64)?;
-            if secs < 0 {
-                None
-            } else {
-                Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64))
-            }
-        })
+    days_from_civil(year, month, day).and_then(|days| {
+        let h_secs = (hour as i64).checked_mul(3600)?;
+        let m_secs = (minute as i64).checked_mul(60)?;
+        let secs = days
+            .checked_mul(86400)?
+            .checked_add(h_secs)?
+            .checked_add(m_secs)?
+            .checked_add(second as i64)?;
+        if secs < 0 {
+            None
+        } else {
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64))
+        }
+    })
 }
 
 /// 公历日期转天数（自 1970-01-01 起）
@@ -1331,24 +1361,41 @@ pub trait ModelProvider: Send + Sync {
     fn is_model_available(&self, model: &str) -> bool {
         let cfg = self.config();
         let model_str = model.to_string();
-        
+
         // 如果 available_models 为空，说明用户没有配置模型列表，默认所有模型都可用
         if cfg.available_models.is_empty() {
             return true;
         }
-        
+
         // 检查模型是否在 available_models 列表中
         if cfg.available_models.contains(&model_str) {
             return true;
         }
-        
+
         // R14-FIX-003: 同时检查 default_model，将其视为始终可用
         // 因为 default_model 是该 provider 原生支持的默认模型
         if !cfg.default_model.is_empty() && cfg.default_model == model_str {
             return true;
         }
-        
+
         false
+    }
+
+    /// 动态列出该提供商当前可用的模型名称（P1-1：动态模型目录刷新）
+    ///
+    /// 默认实现返回 `UnsupportedFeature`——只有真正实现了动态目录端点的
+    /// provider（OpenAI 兼容 / Gemini / Bedrock）才覆盖此方法。
+    /// 调用方（router/failover）据此决定是否可以做运行时模型目录刷新；
+    /// 不支持的 provider 回退到静态 `config().available_models`。
+    ///
+    /// P1-1 跨 Provider handoff：失败切换到兼容 provider 后，上层可重新调用
+    /// 此方法刷新目标 provider 的真实模型目录，避免 handoff 后仍使用过期
+    /// 静态列表导致 "model_not_found"。
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        Err(ModelError::UnsupportedFeature(format!(
+            "provider {:?} 不支持动态模型目录刷新",
+            self.provider_type()
+        )))
     }
 }
 
@@ -1436,13 +1483,9 @@ impl OpenAiProvider {
             && matches!(&m.content, MessageContent::Blocks(b) if
                 b.iter().any(|blk| matches!(blk, ContentBlock::Image { .. })));
         if !has_image {
-            let has_tool_calls = m
-                .tool_calls
-                .as_ref()
-                .is_some_and(|tcs| !tcs.is_empty());
-            let should_null_content = m.role == "assistant"
-                && has_tool_calls
-                && m.content.is_empty();
+            let has_tool_calls = m.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty());
+            let should_null_content =
+                m.role == "assistant" && has_tool_calls && m.content.is_empty();
 
             let mut v = serde_json::json!({
                 "role": m.role,
@@ -1450,16 +1493,13 @@ impl OpenAiProvider {
             if should_null_content {
                 v["content"] = serde_json::Value::Null;
             } else {
-                v["content"] = serde_json::to_value(&m.content)
-                    .unwrap_or(serde_json::Value::Null);
+                v["content"] = serde_json::to_value(&m.content).unwrap_or(serde_json::Value::Null);
             }
             if m.tool_calls.is_some() {
-                v["tool_calls"] =
-                    serde_json::to_value(&m.tool_calls).unwrap();
+                v["tool_calls"] = serde_json::to_value(&m.tool_calls).unwrap();
             }
             if m.tool_call_id.is_some() {
-                v["tool_call_id"] =
-                    serde_json::Value::String(m.tool_call_id.clone().unwrap());
+                v["tool_call_id"] = serde_json::Value::String(m.tool_call_id.clone().unwrap());
             }
             if m.name.is_some() {
                 v["name"] = serde_json::Value::String(m.name.clone().unwrap());
@@ -1479,14 +1519,12 @@ impl OpenAiProvider {
                         Some(serde_json::json!({"type": "text", "text": text}))
                     }
                     ContentBlock::Image { source } => match source {
-                        ImageSource::Base64 { media_type, data } => {
-                            Some(serde_json::json!({
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": format!("data:{};base64,{}", media_type, data)
-                                }
-                            }))
-                        }
+                        ImageSource::Base64 { media_type, data } => Some(serde_json::json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{};base64,{}", media_type, data)
+                            }
+                        })),
                         ImageSource::Url { url } => Some(serde_json::json!({
                             "type": "image_url",
                             "image_url": { "url": url }
@@ -1517,7 +1555,10 @@ impl OpenAiProvider {
                 );
             }
         }
-        headers.insert("Content-Type", reqwest::header::HeaderValue::from_static("application/json"));
+        headers.insert(
+            "Content-Type",
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
 
         // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
         // 在共享配置基础上追加 default_headers
@@ -1529,7 +1570,11 @@ impl OpenAiProvider {
             .build()
             .map_err(ModelError::HttpError)?;
 
-        Ok(Self { config, client, stream_options_ok: AtomicBool::new(true) })
+        Ok(Self {
+            config,
+            client,
+            stream_options_ok: AtomicBool::new(true),
+        })
     }
 }
 
@@ -1546,7 +1591,11 @@ impl ModelProvider for OpenAiProvider {
         });
 
         // 只有当 tools 非空时才添加 tools 和 tool_choice
-        let has_tools = request.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+        let has_tools = request
+            .tools
+            .as_ref()
+            .map(|t| !t.is_empty())
+            .unwrap_or(false);
         if has_tools {
             if let Some(ref tools) = request.tools {
                 body["tools"] = serde_json::json!(tools);
@@ -1562,7 +1611,13 @@ impl ModelProvider for OpenAiProvider {
             body["temperature"] = serde_json::json!(round_temperature(temperature));
         }
 
-        tracing::debug!("OpenAI API 请求: {} ({} 条消息) URL={} base={}", request.model, request.messages.len(), url, self.config.base_url);
+        tracing::debug!(
+            "OpenAI API 请求: {} ({} 条消息) URL={} base={}",
+            request.model,
+            request.messages.len(),
+            url,
+            self.config.base_url
+        );
 
         let response = request_with_retry(
             &self.client,
@@ -1579,10 +1634,7 @@ impl ModelProvider for OpenAiProvider {
         )
         .await
         .map_err(|_| {
-            ModelError::TimeoutError(format!(
-                "响应体读取超时（{}秒）",
-                BODY_READ_TIMEOUT_SECS
-            ))
+            ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
         })?
         .map_err(ModelError::HttpError)?;
         Ok(chat_response)
@@ -1603,7 +1655,11 @@ impl ModelProvider for OpenAiProvider {
         });
 
         // 只有当 tools 非空时才添加 tools 和 tool_choice
-        let has_tools = request.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+        let has_tools = request
+            .tools
+            .as_ref()
+            .map(|t| !t.is_empty())
+            .unwrap_or(false);
         if has_tools {
             if let Some(ref tools) = request.tools {
                 body["tools"] = serde_json::json!(tools);
@@ -1651,7 +1707,12 @@ impl ModelProvider for OpenAiProvider {
             body["stream_options"] = serde_json::json!({"include_usage": true});
         }
 
-        tracing::debug!("OpenAI API 流式请求 URL={} base={} tools={}", url, self.config.base_url, has_tools);
+        tracing::debug!(
+            "OpenAI API 流式请求 URL={} base={} tools={}",
+            url,
+            self.config.base_url,
+            has_tools
+        );
 
         let response_result = tokio::time::timeout(
             std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
@@ -1755,6 +1816,66 @@ impl ModelProvider for OpenAiProvider {
     fn config(&self) -> &ProviderConfig {
         &self.config
     }
+
+    /// P1-1：OpenAI 兼容端点动态模型目录刷新
+    ///
+    /// 调用 `GET {base_url}/models`（Bearer 鉴权），解析 `data[].id`。
+    /// OpenAI / OpenRouter / Ollama(/v1) / vLLM / LM Studio 等 OpenAI 兼容
+    /// 端点均支持此标准路径。`OllamaProvider` 内部复用 `OpenAiProvider`，
+    /// 自动获得同一能力。
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        let url = format!("{}/models", self.config.base_url.trim_end_matches('/'));
+        let mut req = self.client.get(&url);
+        if let Some(api_key) = &self.config.api_key {
+            req = req.bearer_auth(api_key.clone());
+        }
+        let response = request_with_retry(&self.client, req, DEFAULT_MAX_RETRIES, None).await?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = match tokio::time::timeout(
+                std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+                response.text(),
+            )
+            .await
+            .map_err(|_| {
+                ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
+            }) {
+                Ok(Ok(text)) => text,
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => return Err(e),
+            };
+            return Err(ModelError::ApiError(format!(
+                "GET {} 返回 HTTP {}: {}",
+                url, status, body
+            )));
+        }
+
+        let json: serde_json::Value = tokio::time::timeout(
+            std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+            response.json(),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
+        })?
+        .map_err(ModelError::HttpError)?;
+
+        let models: Vec<String> = json["data"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("id").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if models.is_empty() {
+            tracing::warn!("GET {} 未返回任何模型", url);
+        }
+        Ok(models)
+    }
 }
 
 // =============================================================================
@@ -1776,9 +1897,7 @@ pub struct OpenAiSseStream {
 
 impl OpenAiSseStream {
     /// 创建新的 OpenAI SSE 流解析器
-    pub fn new(
-        stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
-    ) -> Self {
+    pub fn new(stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>) -> Self {
         Self {
             stream,
             buffer: String::new(),
@@ -1821,14 +1940,15 @@ impl Stream for OpenAiSseStream {
                             for choice in &mut chunk.choices {
                                 if let Some(ref reasoning) = choice.delta.reasoning_content {
                                     if !reasoning.is_empty() {
-                                        choice.delta.thinking = Some(match choice.delta.thinking.take() {
-                                            Some(existing) => {
-                                                let mut m = existing;
-                                                m.push_str(reasoning);
-                                                m
-                                            }
-                                            None => reasoning.clone(),
-                                        });
+                                        choice.delta.thinking =
+                                            Some(match choice.delta.thinking.take() {
+                                                Some(existing) => {
+                                                    let mut m = existing;
+                                                    m.push_str(reasoning);
+                                                    m
+                                                }
+                                                None => reasoning.clone(),
+                                            });
                                     }
                                 }
                             }
@@ -1903,8 +2023,14 @@ impl AnthropicProvider {
                 .parse()
                 .map_err(|e| ModelError::ApiError(format!("无效的 API Key 格式: {}", e)))?,
         );
-        headers.insert("anthropic-version", reqwest::header::HeaderValue::from_static("2024-10-22"));
-        headers.insert("Content-Type", reqwest::header::HeaderValue::from_static("application/json"));
+        headers.insert(
+            "anthropic-version",
+            reqwest::header::HeaderValue::from_static("2024-10-22"),
+        );
+        headers.insert(
+            "Content-Type",
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
 
         // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
         let client = build_shared_client_builder()
@@ -1947,9 +2073,7 @@ impl AnthropicProvider {
     /// 内容）不进 system 字段——它位于 tools 断点之前，留在 system 中会使
     /// tools 缓存逐轮失效，改由 [`Self::relocate_dynamic_system`] 注入当轮
     /// 最后一条 user 消息。
-    fn build_anthropic_system_blocks(
-        messages: &[ChatMessage],
-    ) -> (Vec<serde_json::Value>, String) {
+    fn build_anthropic_system_blocks(messages: &[ChatMessage]) -> (Vec<serde_json::Value>, String) {
         let mut stable = Vec::new();
         let mut dynamic_parts: Vec<String> = Vec::new();
         // R-v1.0.384（缓存修复）：只提取【开头连续】的 system 消息。运行过程中
@@ -2101,7 +2225,9 @@ impl AnthropicProvider {
                     // 检查内容是否包含多模态块（图像等）
                     let content_value = match &m.content {
                         MessageContent::Blocks(blocks) => {
-                            let has_image = blocks.iter().any(|b| matches!(b, ContentBlock::Image { .. }));
+                            let has_image = blocks
+                                .iter()
+                                .any(|b| matches!(b, ContentBlock::Image { .. }));
                             if has_image && self.supports_images() {
                                 // 转换为 OpenAI 多模态格式
                                 let parts: Vec<serde_json::Value> = blocks.iter().filter_map(|block| {
@@ -2155,8 +2281,9 @@ impl AnthropicProvider {
                         }
                         // 添加 tool_use 块
                         for tc in tool_calls {
-                            let input: serde_json::Value = serde_json::from_str(&tc.function.arguments)
-                                .unwrap_or(serde_json::Value::Null);
+                            let input: serde_json::Value =
+                                serde_json::from_str(&tc.function.arguments)
+                                    .unwrap_or(serde_json::Value::Null);
                             content_blocks.push(serde_json::json!({
                                 "type": "tool_use",
                                 "id": tc.id,
@@ -2188,7 +2315,10 @@ impl AnthropicProvider {
                     if let Some(last) = result.last_mut() {
                         if last["role"].as_str() == Some("user") && last["content"].is_array() {
                             if let Some(arr) = last["content"].as_array() {
-                                if arr.iter().any(|b| b["type"].as_str() == Some("tool_result")) {
+                                if arr
+                                    .iter()
+                                    .any(|b| b["type"].as_str() == Some("tool_result"))
+                                {
                                     if let Some(arr_mut) = last["content"].as_array_mut() {
                                         arr_mut.push(tool_result_block);
                                         continue;
@@ -2223,8 +2353,7 @@ impl ModelProvider for AnthropicProvider {
         // Tier1 静态前缀、Tier2 半动态中段各是一个 ephemeral 断点；
         // Tier3 动态后缀（cncoder_dynamic 标记）不进 system 字段，重定位到
         // 当轮最后一条 user 消息——否则逐轮变化的它会让 tools 断点失效。
-        let (system_blocks, dynamic_text) =
-            Self::build_anthropic_system_blocks(&request.messages);
+        let (system_blocks, dynamic_text) = Self::build_anthropic_system_blocks(&request.messages);
         // R-v1.0.384：仅移除头部连续 system；历史中部 system 降级为原位 user。
         Self::hoist_leading_system_messages(&mut messages);
         Self::relocate_dynamic_system(&mut messages, &dynamic_text);
@@ -2265,8 +2394,11 @@ impl ModelProvider for AnthropicProvider {
         // 如果启用了扩展思考，添加 thinking 参数
         if let Some(ref thinking_config) = request.extended_thinking {
             if thinking_config.enabled {
-                let budget = thinking_config.budget_tokens
-                    .unwrap_or_else(|| crate::types::ExtendedThinkingConfig::default_budget_for_level(&thinking_config.effort_level));
+                let budget = thinking_config.budget_tokens.unwrap_or_else(|| {
+                    crate::types::ExtendedThinkingConfig::default_budget_for_level(
+                        &thinking_config.effort_level,
+                    )
+                });
                 body["thinking"] = serde_json::json!({
                     "type": "enabled",
                     "budget_tokens": budget,
@@ -2274,7 +2406,11 @@ impl ModelProvider for AnthropicProvider {
             }
         }
 
-        tracing::debug!("Anthropic API 请求: {} ({} 条消息)", request.model, request.messages.len());
+        tracing::debug!(
+            "Anthropic API 请求: {} ({} 条消息)",
+            request.model,
+            request.messages.len()
+        );
 
         let response = request_with_retry(
             &self.client,
@@ -2292,28 +2428,23 @@ impl ModelProvider for AnthropicProvider {
         )
         .await
         .map_err(|_| {
-            ModelError::TimeoutError(format!(
-                "响应体读取超时（{}秒）",
-                BODY_READ_TIMEOUT_SECS
-            ))
+            ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
         })?
         .map_err(ModelError::HttpError)?;
 
         // 提取思考内容（如果存在 thinking 块）
-        let thinking_block = anthropic_response["content"]
-            .as_array()
-            .and_then(|arr| {
-                arr.iter().find_map(|block| {
-                    if block["type"] == "thinking" {
-                        Some(crate::types::ThinkingBlock {
-                            thinking: block["thinking"].as_str().unwrap_or("").to_string(),
-                            token_count: None,
-                        })
-                    } else {
-                        None
-                    }
-                })
-            });
+        let thinking_block = anthropic_response["content"].as_array().and_then(|arr| {
+            arr.iter().find_map(|block| {
+                if block["type"] == "thinking" {
+                    Some(crate::types::ThinkingBlock {
+                        thinking: block["thinking"].as_str().unwrap_or("").to_string(),
+                        token_count: None,
+                    })
+                } else {
+                    None
+                }
+            })
+        });
 
         let content = anthropic_response["content"]
             .as_array()
@@ -2388,10 +2519,7 @@ impl ModelProvider for AnthropicProvider {
                         + usage["output_tokens"].as_u64().unwrap_or(0),
                 ),
                 cache_read_input_tokens: token_u32(Some(&usage), "cache_read_input_tokens"),
-                cache_creation_input_tokens: token_u32(
-                    Some(&usage),
-                    "cache_creation_input_tokens",
-                ),
+                cache_creation_input_tokens: token_u32(Some(&usage), "cache_creation_input_tokens"),
             },
             thinking: thinking_block,
         })
@@ -2419,8 +2547,7 @@ impl ModelProvider for AnthropicProvider {
         // 同 chat()：Tier1/Tier2 稳定块带 ephemeral 断点；Tier3 动态后缀
         // （cncoder_dynamic 标记）重定位到最后一条 user 消息；倒数第二条
         // 消息放置覆盖对话历史的第 4 断点。
-        let (system_blocks, dynamic_text) =
-            Self::build_anthropic_system_blocks(&request.messages);
+        let (system_blocks, dynamic_text) = Self::build_anthropic_system_blocks(&request.messages);
         // R-v1.0.384：仅移除头部连续 system；历史中部 system 降级为原位 user。
         Self::hoist_leading_system_messages(&mut messages);
         Self::relocate_dynamic_system(&mut messages, &dynamic_text);
@@ -2461,8 +2588,9 @@ impl ModelProvider for AnthropicProvider {
         // 扩展思考
         if let Some(ref thinking_config) = request.extended_thinking {
             if thinking_config.enabled {
-                let budget = thinking_config.budget_tokens
-                    .unwrap_or_else(|| ExtendedThinkingConfig::default_budget_for_level(&thinking_config.effort_level));
+                let budget = thinking_config.budget_tokens.unwrap_or_else(|| {
+                    ExtendedThinkingConfig::default_budget_for_level(&thinking_config.effort_level)
+                });
                 body["thinking"] = serde_json::json!({
                     "type": "enabled",
                     "budget_tokens": budget,
@@ -2470,7 +2598,11 @@ impl ModelProvider for AnthropicProvider {
             }
         }
 
-        tracing::debug!("Anthropic 流式 API 请求: {} ({} 条消息)", request.model, request.messages.len());
+        tracing::debug!(
+            "Anthropic 流式 API 请求: {} ({} 条消息)",
+            request.model,
+            request.messages.len()
+        );
 
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
@@ -2483,10 +2615,7 @@ impl ModelProvider for AnthropicProvider {
         )
         .await
         .map_err(|_| {
-            ModelError::TimeoutError(format!(
-                "流式推理超时（{}秒）",
-                STREAM_TIMEOUT_SECS
-            ))
+            ModelError::TimeoutError(format!("流式推理超时（{}秒）", STREAM_TIMEOUT_SECS))
         })??;
 
         // 使用带行缓冲的 SSE 流解析器
@@ -2535,9 +2664,7 @@ pub struct AnthropicSseStream {
 
 impl AnthropicSseStream {
     /// 创建新的 Anthropic SSE 流解析器
-    pub fn new(
-        stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
-    ) -> Self {
+    pub fn new(stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>) -> Self {
         Self {
             stream,
             buffer: String::new(),
@@ -2551,10 +2678,19 @@ impl AnthropicSseStream {
     }
 
     /// 解析 Anthropic SSE 事件并转换为 ChatStreamChunk
-    fn parse_event(&mut self, event_type: &str, data: &str) -> Option<ModelResult<ChatStreamChunk>> {
+    fn parse_event(
+        &mut self,
+        event_type: &str,
+        data: &str,
+    ) -> Option<ModelResult<ChatStreamChunk>> {
         let parsed: serde_json::Value = match serde_json::from_str(data) {
             Ok(v) => v,
-            Err(e) => return Some(Err(ModelError::ParseError(format!("解析 Anthropic SSE 事件失败: {}", e)))),
+            Err(e) => {
+                return Some(Err(ModelError::ParseError(format!(
+                    "解析 Anthropic SSE 事件失败: {}",
+                    e
+                ))))
+            }
         };
 
         match event_type {
@@ -2564,8 +2700,7 @@ impl AnthropicSseStream {
                     self.message_id = msg["id"].as_str().unwrap_or("").to_string();
                     self.model = msg["model"].as_str().unwrap_or("").to_string();
                     // 提取 input_tokens（Anthropic 在 message_start 中提供）
-                    self.input_tokens =
-                        token_u32(Some(&msg["usage"]), "input_tokens");
+                    self.input_tokens = token_u32(Some(&msg["usage"]), "input_tokens");
                     // R9-IMPROVE-003 (MODELS-006): cache_read_input_tokens 和
                     // cache_creation_input_tokens 位于 message_start 事件的 usage 中
                     // （Anthropic SSE 规范），而非 message_delta 事件。此前在 message_delta
@@ -2584,8 +2719,14 @@ impl AnthropicSseStream {
 
                 match block_type {
                     "tool_use" => {
-                        let id = parsed["content_block"]["id"].as_str().unwrap_or("").to_string();
-                        let name = parsed["content_block"]["name"].as_str().unwrap_or("").to_string();
+                        let id = parsed["content_block"]["id"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        let name = parsed["content_block"]["name"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
                         Some(Ok(ChatStreamChunk {
                             id: self.message_id.clone(),
                             model: self.model.clone(),
@@ -2635,7 +2776,10 @@ impl AnthropicSseStream {
                         }))
                     }
                     "input_json_delta" => {
-                        let partial_json = parsed["delta"]["partial_json"].as_str().unwrap_or("").to_string();
+                        let partial_json = parsed["delta"]["partial_json"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
                         Some(Ok(ChatStreamChunk {
                             id: self.message_id.clone(),
                             model: self.model.clone(),
@@ -2658,7 +2802,10 @@ impl AnthropicSseStream {
                         }))
                     }
                     "thinking_delta" => {
-                        let thinking = parsed["delta"]["thinking"].as_str().unwrap_or("").to_string();
+                        let thinking = parsed["delta"]["thinking"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
                         Some(Ok(ChatStreamChunk {
                             id: self.message_id.clone(),
                             model: self.model.clone(),
@@ -2680,14 +2827,12 @@ impl AnthropicSseStream {
             }
             "message_delta" => {
                 // R1.3d: 流式响应同样映射 stop_reason 到 OpenAI 格式
-                let stop_reason = map_anthropic_finish_reason(
-                    parsed["delta"]["stop_reason"].as_str(),
-                );
+                let stop_reason =
+                    map_anthropic_finish_reason(parsed["delta"]["stop_reason"].as_str());
 
                 // 从 message_delta 中提取 usage 信息
                 let usage = if parsed["usage"].is_object() {
-                    let output_tokens =
-                        token_u32(Some(&parsed["usage"]), "output_tokens");
+                    let output_tokens = token_u32(Some(&parsed["usage"]), "output_tokens");
                     let input_tokens = self.input_tokens;
                     // R9-IMPROVE-003 (MODELS-006): cache_read/creation_input_tokens
                     // 在 message_delta 事件中不存在（Anthropic SSE 规范），使用从
@@ -2725,13 +2870,15 @@ impl AnthropicSseStream {
             }
             "error" => {
                 // Anthropic SSE 错误事件，提取错误信息并返回
-                let error_msg = parsed.get("error")
+                let error_msg = parsed
+                    .get("error")
                     .and_then(|e| e.get("message"))
                     .and_then(|m| m.as_str())
                     .unwrap_or("未知 SSE 错误");
                 tracing::error!("Anthropic SSE 错误事件: {}", error_msg);
                 Some(Err(ModelError::ApiError(format!(
-                    "Anthropic SSE 错误: {}", error_msg
+                    "Anthropic SSE 错误: {}",
+                    error_msg
                 ))))
             }
             _ => None,
@@ -2880,7 +3027,10 @@ impl GeminiProvider {
     /// - assistant → "model"
     /// - tool → "function"（functionResponse 格式）
     /// - system → 提取到 system_instruction 中
-    fn convert_messages(&self, messages: &[ChatMessage]) -> (Vec<serde_json::Value>, Option<serde_json::Value>) {
+    fn convert_messages(
+        &self,
+        messages: &[ChatMessage],
+    ) -> (Vec<serde_json::Value>, Option<serde_json::Value>) {
         let mut contents = Vec::new();
         let mut system_parts: Vec<String> = Vec::new();
         // Tier3 动态后缀不进 system_instruction：Gemini 隐式上下文缓存按
@@ -2937,8 +3087,9 @@ impl GeminiProvider {
                     // 提取工具调用
                     if let Some(tool_calls) = &m.tool_calls {
                         for tc in tool_calls {
-                            let args: serde_json::Value = serde_json::from_str(&tc.function.arguments)
-                                .unwrap_or(serde_json::Value::Null);
+                            let args: serde_json::Value =
+                                serde_json::from_str(&tc.function.arguments)
+                                    .unwrap_or(serde_json::Value::Null);
                             parts.push(serde_json::json!({
                                 "functionCall": {
                                     "name": tc.function.name,
@@ -2960,8 +3111,9 @@ impl GeminiProvider {
                     Self::gemini_flush_mid_notice(&mut contents, &mut mid_system_pending);
                     // Gemini 使用 functionResponse 格式
                     let tool_call_id = m.tool_call_id.clone().unwrap_or_default();
-                    let response_content: serde_json::Value = serde_json::from_str(&m.content.as_text())
-                        .unwrap_or(serde_json::Value::String(m.content.as_text()));
+                    let response_content: serde_json::Value =
+                        serde_json::from_str(&m.content.as_text())
+                            .unwrap_or(serde_json::Value::String(m.content.as_text()));
                     contents.push(serde_json::json!({
                         "role": "function",
                         "parts": [{
@@ -3017,10 +3169,7 @@ impl GeminiProvider {
     /// 落盘历史中部的运行时 system 提示（Gemini 路径）：
     /// 上一条是 user 则追加 text part（保持 model 之前紧跟 user）；
     /// 否则新增一条 user turn，避免 user/model 角色连续违规。
-    fn gemini_flush_mid_notice(
-        contents: &mut Vec<serde_json::Value>,
-        pending: &mut Vec<String>,
-    ) {
+    fn gemini_flush_mid_notice(contents: &mut Vec<serde_json::Value>, pending: &mut Vec<String>) {
         if pending.is_empty() {
             return;
         }
@@ -3052,29 +3201,21 @@ impl GeminiProvider {
                 blocks
                     .iter()
                     .filter_map(|block| match block {
-                        ContentBlock::Text { text } => {
-                            Some(serde_json::json!({"text": text}))
-                        }
-                        ContentBlock::Image { source } => {
-                            match source {
-                                ImageSource::Base64 { media_type, data } => {
-                                    Some(serde_json::json!({
-                                        "inlineData": {
-                                            "mimeType": media_type,
-                                            "data": data,
-                                        }
-                                    }))
+                        ContentBlock::Text { text } => Some(serde_json::json!({"text": text})),
+                        ContentBlock::Image { source } => match source {
+                            ImageSource::Base64 { media_type, data } => Some(serde_json::json!({
+                                "inlineData": {
+                                    "mimeType": media_type,
+                                    "data": data,
                                 }
-                                ImageSource::Url { url } => {
-                                    Some(serde_json::json!({
-                                        "fileData": {
-                                            "mimeType": "image/png",
-                                            "fileUri": url,
-                                        }
-                                    }))
+                            })),
+                            ImageSource::Url { url } => Some(serde_json::json!({
+                                "fileData": {
+                                    "mimeType": "image/png",
+                                    "fileUri": url,
                                 }
-                            }
-                        }
+                            })),
+                        },
                         ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. } => {
                             // 这些类型在 content_to_gemini_parts 中不处理（由 convert_messages 处理）
                             None
@@ -3271,10 +3412,7 @@ impl GeminiProvider {
         )
         .await
         .map_err(|_| {
-            ModelError::TimeoutError(format!(
-                "响应体读取超时（{}秒）",
-                BODY_READ_TIMEOUT_SECS
-            ))
+            ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
         })?
         .map_err(ModelError::HttpError)?;
 
@@ -3287,9 +3425,9 @@ impl GeminiProvider {
                         let supported = m["supportedGenerationMethods"]
                             .as_array()
                             .map(|methods| {
-                                methods.iter().any(|method| {
-                                    method.as_str() == Some("generateContent")
-                                })
+                                methods
+                                    .iter()
+                                    .any(|method| method.as_str() == Some("generateContent"))
                             })
                             .unwrap_or(false);
                         if supported {
@@ -3314,10 +3452,7 @@ impl GeminiProvider {
     pub async fn validate_api_key(&self) -> ModelResult<bool> {
         match self.list_models().await {
             Ok(models) => {
-                tracing::info!(
-                    "Gemini API Key 验证成功，可用模型: {}",
-                    models.join(", ")
-                );
+                tracing::info!("Gemini API Key 验证成功，可用模型: {}", models.join(", "));
                 Ok(true)
             }
             Err(e) => {
@@ -3355,10 +3490,7 @@ impl ModelProvider for GeminiProvider {
         )
         .await
         .map_err(|_| {
-            ModelError::TimeoutError(format!(
-                "响应体读取超时（{}秒）",
-                BODY_READ_TIMEOUT_SECS
-            ))
+            ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
         })?
         .map_err(ModelError::HttpError)?;
 
@@ -3391,10 +3523,7 @@ impl ModelProvider for GeminiProvider {
         )
         .await
         .map_err(|_| {
-            ModelError::TimeoutError(format!(
-                "流式推理超时（{}秒）",
-                STREAM_TIMEOUT_SECS
-            ))
+            ModelError::TimeoutError(format!("流式推理超时（{}秒）", STREAM_TIMEOUT_SECS))
         })??;
 
         let byte_stream = response.bytes_stream().boxed();
@@ -3409,6 +3538,12 @@ impl ModelProvider for GeminiProvider {
 
     fn config(&self) -> &ProviderConfig {
         &self.config
+    }
+
+    /// P1-1：桥接到 Gemini 专有 inherent `list_models`（GET {base_url}/models，过滤 generateContent 支持模型）。
+    /// 必须用 `GeminiProvider::list_models(self)` 显式指定 inherent 方法，否则会与 trait 方法同名自递归。
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        GeminiProvider::list_models(self).await
     }
 }
 
@@ -3474,9 +3609,7 @@ impl GeminiSseStream {
 
         // 检查错误
         if let Some(error) = parsed.get("error") {
-            let msg = error["message"]
-                .as_str()
-                .unwrap_or("未知 Gemini SSE 错误");
+            let msg = error["message"].as_str().unwrap_or("未知 Gemini SSE 错误");
             return Some(Err(ModelError::ApiError(format!(
                 "Gemini SSE 错误: {}",
                 msg
@@ -3518,11 +3651,8 @@ impl GeminiSseStream {
                     if *existing_name == name {
                         // 追加参数
                         let merged = format!("{}{}", existing_args, args_str);
-                        self.pending_tool_call = Some((
-                            format!("call_{}", self.tool_call_count),
-                            name,
-                            merged,
-                        ));
+                        self.pending_tool_call =
+                            Some((format!("call_{}", self.tool_call_count), name, merged));
                         // 发送增量参数
                         tool_call_chunks.push(ToolCallDelta {
                             index: self.tool_call_count,
@@ -3760,6 +3890,11 @@ impl ModelProvider for DeepSeekProvider {
         ProviderType::DeepSeek
     }
 
+    /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        self.inner.list_models().await
+    }
+
     fn config(&self) -> &ProviderConfig {
         self.inner.config()
     }
@@ -3805,6 +3940,11 @@ impl ModelProvider for QwenProvider {
         ProviderType::Qwen
     }
 
+    /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        self.inner.list_models().await
+    }
+
     fn config(&self) -> &ProviderConfig {
         self.inner.config()
     }
@@ -3848,6 +3988,11 @@ impl ModelProvider for ZhipuProvider {
 
     fn provider_type(&self) -> ProviderType {
         ProviderType::Zhipu
+    }
+
+    /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        self.inner.list_models().await
     }
 
     fn config(&self) -> &ProviderConfig {
@@ -3931,13 +4076,21 @@ impl WenxinProvider {
         }
 
         // 档 3：申请新令牌
-        let api_key = self.config.api_key.as_ref()
+        let api_key = self
+            .config
+            .api_key
+            .as_ref()
             .ok_or_else(|| ModelError::MissingApiKey("文心 API Key 未配置".to_string()))?;
-        let secret_key = self.config.secret_key.as_ref()
+        let secret_key = self
+            .config
+            .secret_key
+            .as_ref()
             .ok_or_else(|| ModelError::MissingApiKey("文心 Secret Key 未配置".to_string()))?;
 
         // 使用 reqwest 的 query 参数自动 URL 编码，避免特殊字符导致请求失败
-        let resp = self.client.post("https://aip.baidubce.com/oauth/2.0/token")
+        let resp = self
+            .client
+            .post("https://aip.baidubce.com/oauth/2.0/token")
             .query(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", api_key.as_str()),
@@ -3962,24 +4115,26 @@ impl WenxinProvider {
                 Err(e) => {
                     tracing::warn!(
                         "文心 access_token 请求失败且响应体读取失败 ({}): {}",
-                        status, e
+                        status,
+                        e
                     );
                     String::new()
                 }
             };
-            tracing::debug!(
-                "文心 access_token 请求失败 ({}): {}",
-                status, error_text
-            );
+            tracing::debug!("文心 access_token 请求失败 ({}): {}", status, error_text);
             return Err(ModelError::ApiError(format!(
-                "获取文心 access_token 失败 (HTTP {})", status
+                "获取文心 access_token 失败 (HTTP {})",
+                status
             )));
         }
 
-        let data: serde_json::Value = resp.json().await
+        let data: serde_json::Value = resp
+            .json()
+            .await
             .map_err(|e| ModelError::ParseError(e.to_string()))?;
 
-        let token = data.get("access_token")
+        let token = data
+            .get("access_token")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ModelError::ApiError("获取文心 access_token 失败".to_string()))?
             .to_string();
@@ -4015,7 +4170,10 @@ impl WenxinProvider {
             "ernie-speed-128k" => "rpc/2.0/ai_custom/v1/wenxinworkshop/chat/ernie-speed-128k",
             _ => "rpc/2.0/ai_custom/v1/wenxinworkshop/chat/completions_pro",
         };
-        format!("https://aip.baidubce.com/{}?access_token={}", endpoint, access_token)
+        format!(
+            "https://aip.baidubce.com/{}?access_token={}",
+            endpoint, access_token
+        )
     }
 
     /// 将通用 ChatMessage 转换为文心 API 格式
@@ -4078,7 +4236,11 @@ impl ModelProvider for WenxinProvider {
             body["temperature"] = serde_json::json!(round_temperature(temperature));
         }
 
-        tracing::debug!("文心一言 API 请求: {} ({} 条消息)", request.model, request.messages.len());
+        tracing::debug!(
+            "文心一言 API 请求: {} ({} 条消息)",
+            request.model,
+            request.messages.len()
+        );
 
         // 使用 request_with_retry 进行重试（对标其他 Provider，修复无重试盲区）
         let response = request_with_retry(
@@ -4099,7 +4261,8 @@ impl ModelProvider for WenxinProvider {
                 Err(e) => {
                     tracing::warn!(
                         "文心一言 API 返回错误 (HTTP {}) 且响应体读取失败: {}",
-                        status, e
+                        status,
+                        e
                     );
                     String::new()
                 }
@@ -4117,23 +4280,20 @@ impl ModelProvider for WenxinProvider {
         )
         .await
         .map_err(|_| {
-            ModelError::TimeoutError(format!(
-                "响应体读取超时（{}秒）",
-                BODY_READ_TIMEOUT_SECS
-            ))
+            ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
         })?
         .map_err(ModelError::HttpError)?;
 
         // 解析文心一言响应
-        let content = wenxin_response["result"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
+        let content = wenxin_response["result"].as_str().unwrap_or("").to_string();
 
         let usage = wenxin_response["usage"].clone();
 
         Ok(ChatResponse {
-            id: wenxin_response["id"].as_str().unwrap_or("wenxin").to_string(),
+            id: wenxin_response["id"]
+                .as_str()
+                .unwrap_or("wenxin")
+                .to_string(),
             model: request.model,
             choices: vec![Choice {
                 index: 0,
@@ -4177,7 +4337,8 @@ impl ModelProvider for WenxinProvider {
 
         tracing::debug!(
             "文心一言流式 API 请求: {} ({} 条消息)",
-            request.model, request.messages.len()
+            request.model,
+            request.messages.len()
         );
 
         let response = tokio::time::timeout(
@@ -4191,10 +4352,7 @@ impl ModelProvider for WenxinProvider {
         )
         .await
         .map_err(|_| {
-            ModelError::TimeoutError(format!(
-                "文心一言流式推理超时（{}秒）",
-                STREAM_TIMEOUT_SECS
-            ))
+            ModelError::TimeoutError(format!("文心一言流式推理超时（{}秒）", STREAM_TIMEOUT_SECS))
         })??;
 
         if !response.status().is_success() {
@@ -4206,7 +4364,8 @@ impl ModelProvider for WenxinProvider {
                 Err(e) => {
                     tracing::warn!(
                         "文心一言流式 API 返回错误 (HTTP {}) 且响应体读取失败: {}",
-                        status, e
+                        status,
+                        e
                     );
                     String::new()
                 }
@@ -4225,6 +4384,37 @@ impl ModelProvider for WenxinProvider {
 
     fn provider_type(&self) -> ProviderType {
         ProviderType::Wenxin
+    }
+
+    /// P1-1：文心一言兼容端点动态模型目录刷新（GET /models）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        let url = self.config.base_url.trim_end_matches('/').to_string();
+        let mut req = self.client.get(format!("{url}/models"));
+        if let Some(key) = &self.config.api_key {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ModelError::ApiError(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(ModelError::ApiError(format!(
+                "HTTP {} from {url}/models",
+                resp.status()
+            )));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| ModelError::ApiError(e.to_string()))?;
+        Ok(body["data"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m["id"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     fn config(&self) -> &ProviderConfig {
@@ -4296,17 +4486,10 @@ impl Stream for WenxinSseStream {
                         let data = data.trim();
                         // 文心一言无 [DONE] 标记，通过 is_end 字段判断
                         if let Ok(wenxin_chunk) = serde_json::from_str::<serde_json::Value>(data) {
-                            let result_text = wenxin_chunk["result"]
-                                .as_str()
-                                .unwrap_or("")
-                                .to_string();
-                            let is_end = wenxin_chunk["is_end"]
-                                .as_bool()
-                                .unwrap_or(false);
-                            let id = wenxin_chunk["id"]
-                                .as_str()
-                                .unwrap_or("wenxin")
-                                .to_string();
+                            let result_text =
+                                wenxin_chunk["result"].as_str().unwrap_or("").to_string();
+                            let is_end = wenxin_chunk["is_end"].as_bool().unwrap_or(false);
+                            let id = wenxin_chunk["id"].as_str().unwrap_or("wenxin").to_string();
 
                             let usage = if is_end {
                                 let u = &wenxin_chunk["usage"];
@@ -4333,7 +4516,11 @@ impl Stream for WenxinSseStream {
                                 choices: vec![StreamChoice {
                                     index: idx,
                                     delta: DeltaMessage {
-                                        content: if result_text.is_empty() { None } else { Some(result_text) },
+                                        content: if result_text.is_empty() {
+                                            None
+                                        } else {
+                                            Some(result_text)
+                                        },
                                         tool_calls: None,
                                         thinking: None,
                                         reasoning_content: None,
@@ -4429,6 +4616,11 @@ impl ModelProvider for OpenRouterProvider {
         ProviderType::OpenRouter
     }
 
+    /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        self.inner.list_models().await
+    }
+
     fn config(&self) -> &ProviderConfig {
         self.inner.config()
     }
@@ -4472,6 +4664,11 @@ impl ModelProvider for GroqProvider {
 
     fn provider_type(&self) -> ProviderType {
         ProviderType::Groq
+    }
+
+    /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        self.inner.list_models().await
     }
 
     fn config(&self) -> &ProviderConfig {
@@ -4519,6 +4716,11 @@ impl ModelProvider for OllamaProvider {
         ProviderType::Ollama
     }
 
+    /// P1-1：Ollama 兼容端点动态模型目录刷新（委托内部 OpenAiProvider 的 /v1/models）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        self.inner.list_models().await
+    }
+
     fn config(&self) -> &ProviderConfig {
         self.inner.config()
     }
@@ -4546,8 +4748,8 @@ fn sha256_hex(data: &[u8]) -> String {
 /// 计算 HMAC-SHA256 并返回原始字节
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     use hmac::Mac;
-    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key)
-        .expect("HMAC can take key of any size");
+    let mut mac =
+        hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC can take key of any size");
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
 }
@@ -4590,7 +4792,10 @@ fn sign_aws_request(
         sha256_hex(canonical_request.as_bytes())
     );
 
-    let k_date = hmac_sha256(format!("AWS4{}", secret_key).as_bytes(), date_stamp.as_bytes());
+    let k_date = hmac_sha256(
+        format!("AWS4{}", secret_key).as_bytes(),
+        date_stamp.as_bytes(),
+    );
     let k_region = hmac_sha256(&k_date, region.as_bytes());
     let k_service = hmac_sha256(&k_region, service.as_bytes());
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
@@ -4730,10 +4935,8 @@ impl BedrockProvider {
                     let tool_use_id = m.tool_call_id.clone().unwrap_or_default();
                     let content_text = m.content.as_text();
                     // 尝试解析 JSON 内容，否则作为纯文本
-                    let tool_content: serde_json::Value =
-                        serde_json::from_str(&content_text).unwrap_or(serde_json::Value::String(
-                            content_text,
-                        ));
+                    let tool_content: serde_json::Value = serde_json::from_str(&content_text)
+                        .unwrap_or(serde_json::Value::String(content_text));
                     result.push(serde_json::json!({
                         "role": "user",
                         "content": [{
@@ -4751,12 +4954,10 @@ impl BedrockProvider {
         let system = if system_parts.is_empty() {
             None
         } else {
-            Some(serde_json::json!(
-                system_parts
-                    .into_iter()
-                    .map(|s| serde_json::json!({"text": s}))
-                    .collect::<Vec<_>>()
-            ))
+            Some(serde_json::json!(system_parts
+                .into_iter()
+                .map(|s| serde_json::json!({"text": s}))
+                .collect::<Vec<_>>()))
         };
 
         (result, system)
@@ -4774,9 +4975,7 @@ impl BedrockProvider {
                     ContentBlock::Text { text } => Some(serde_json::json!({"text": text})),
                     ContentBlock::Image { source } => match source {
                         ImageSource::Base64 { media_type, data } => {
-                            let format = media_type
-                                .strip_prefix("image/")
-                                .unwrap_or("png");
+                            let format = media_type.strip_prefix("image/").unwrap_or("png");
                             Some(serde_json::json!({
                                 "image": {
                                     "format": format,
@@ -4818,10 +5017,7 @@ impl BedrockProvider {
     /// 如果 API 调用失败，回退到配置中的可用模型列表。
     pub async fn list_models(&self) -> ModelResult<Vec<String>> {
         let region = self.region();
-        let url = format!(
-            "https://bedrock.{}.amazonaws.com/foundation-models",
-            region
-        );
+        let url = format!("https://bedrock.{}.amazonaws.com/foundation-models", region);
         let uri = "/foundation-models";
         let body = b"";
         let access_key = self.config.api_key.as_deref().unwrap_or("");
@@ -4854,9 +5050,7 @@ impl BedrockProvider {
             .as_array()
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|m| {
-                        m["modelId"].as_str().map(|s| s.to_string())
-                    })
+                    .filter_map(|m| m["modelId"].as_str().map(|s| s.to_string()))
                     .collect()
             })
             .unwrap_or_default();
@@ -4874,10 +5068,7 @@ impl BedrockProvider {
     pub async fn validate_api_key(&self) -> ModelResult<bool> {
         match self.list_models().await {
             Ok(models) => {
-                tracing::info!(
-                    "AWS Bedrock 凭证验证成功，可用模型数: {}",
-                    models.len()
-                );
+                tracing::info!("AWS Bedrock 凭证验证成功，可用模型数: {}", models.len());
                 Ok(true)
             }
             Err(e) => {
@@ -4919,7 +5110,8 @@ impl ModelProvider for BedrockProvider {
         }
 
         if let Some(temperature) = request.temperature {
-            body["inferenceConfig"]["temperature"] = serde_json::json!(round_temperature(temperature));
+            body["inferenceConfig"]["temperature"] =
+                serde_json::json!(round_temperature(temperature));
         }
 
         let body_bytes =
@@ -4955,10 +5147,7 @@ impl ModelProvider for BedrockProvider {
         )
         .await
         .map_err(|_| {
-            ModelError::TimeoutError(format!(
-                "响应体读取超时（{}秒）",
-                BODY_READ_TIMEOUT_SECS
-            ))
+            ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
         })?
         .map_err(ModelError::HttpError)?;
 
@@ -4982,16 +5171,10 @@ impl ModelProvider for BedrockProvider {
                     .filter_map(|block| {
                         let tool_use = block.get("toolUse")?;
                         Some(ToolCall {
-                            id: tool_use["toolUseId"]
-                                .as_str()
-                                .unwrap_or("")
-                                .to_string(),
+                            id: tool_use["toolUseId"].as_str().unwrap_or("").to_string(),
                             call_type: "function".to_string(),
                             function: FunctionCall {
-                                name: tool_use["name"]
-                                    .as_str()
-                                    .unwrap_or("")
-                                    .to_string(),
+                                name: tool_use["name"].as_str().unwrap_or("").to_string(),
                                 arguments: serde_json::to_string(&tool_use["input"])
                                     .unwrap_or_else(|_| "{}".to_string()),
                             },
@@ -5019,9 +5202,7 @@ impl ModelProvider for BedrockProvider {
             choices: vec![Choice {
                 index: 0,
                 message: assistant_message,
-                finish_reason: map_anthropic_finish_reason(
-                    bedrock_response["stopReason"].as_str(),
-                ),
+                finish_reason: map_anthropic_finish_reason(bedrock_response["stopReason"].as_str()),
             }],
             usage: Usage {
                 prompt_tokens: token_u32(Some(&usage), "inputTokens"),
@@ -5036,6 +5217,12 @@ impl ModelProvider for BedrockProvider {
 
     fn provider_type(&self) -> ProviderType {
         ProviderType::Bedrock
+    }
+
+    /// P1-1：桥接到 Bedrock 专有 inherent `list_models`（ListFoundationModels API，SigV4 签名）。
+    /// 必须用 `BedrockProvider::list_models(self)` 显式指定 inherent 方法，否则会与 trait 方法同名自递归。
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        BedrockProvider::list_models(self).await
     }
 
     fn config(&self) -> &ProviderConfig {
@@ -5075,7 +5262,8 @@ impl ModelProvider for BedrockProvider {
         }
 
         if let Some(temperature) = request.temperature {
-            body["inferenceConfig"]["temperature"] = serde_json::json!(round_temperature(temperature));
+            body["inferenceConfig"]["temperature"] =
+                serde_json::json!(round_temperature(temperature));
         }
 
         let body_bytes =
@@ -5108,10 +5296,7 @@ impl ModelProvider for BedrockProvider {
         )
         .await
         .map_err(|_| {
-            ModelError::TimeoutError(format!(
-                "流式推理超时（{}秒）",
-                STREAM_TIMEOUT_SECS
-            ))
+            ModelError::TimeoutError(format!("流式推理超时（{}秒）", STREAM_TIMEOUT_SECS))
         })??;
 
         let byte_stream = response.bytes_stream().boxed();
@@ -5155,9 +5340,7 @@ pub struct BedrockSseStream {
 
 impl BedrockSseStream {
     /// 创建新的 Bedrock SSE 流解析器
-    pub fn new(
-        stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
-    ) -> Self {
+    pub fn new(stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>) -> Self {
         Self {
             stream,
             buffer: String::new(),
@@ -5188,19 +5371,14 @@ impl BedrockSseStream {
 
         match event_type {
             "messageStart" => {
-                self.message_id = chrono::Utc::now()
-                    .format("%Y%m%d%H%M%S%3f")
-                    .to_string();
+                self.message_id = chrono::Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
                 None
             }
             "contentBlockStart" => {
                 let index = saturating_u32(parsed["contentBlockIndex"].as_u64().unwrap_or(0));
                 // 检查是否是 toolUse 块
                 if let Some(tool_use) = parsed["start"].get("toolUse") {
-                    let id = tool_use["toolUseId"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string();
+                    let id = tool_use["toolUseId"].as_str().unwrap_or("").to_string();
                     let name = tool_use["name"].as_str().unwrap_or("").to_string();
                     Some(Ok(ChatStreamChunk {
                         id: self.message_id.clone(),
@@ -5279,9 +5457,7 @@ impl BedrockSseStream {
                 None
             }
             "messageStop" => {
-                let stop_reason = map_anthropic_finish_reason(
-                    parsed["stopReason"].as_str(),
-                );
+                let stop_reason = map_anthropic_finish_reason(parsed["stopReason"].as_str());
                 self.stop_reason = Some(stop_reason.clone());
                 Some(Ok(ChatStreamChunk {
                     id: self.message_id.clone(),
@@ -5417,39 +5593,17 @@ impl Stream for BedrockSseStream {
 /// 根据 ProviderType 自动选择合适的实现类。
 pub fn create_provider(config: ProviderConfig) -> ModelResult<Arc<dyn ModelProvider>> {
     match config.provider_type {
-        ProviderType::OpenAI | ProviderType::LMStudio => {
-            Ok(Arc::new(OpenAiProvider::new(config)?))
-        }
-        ProviderType::Anthropic => {
-            Ok(Arc::new(AnthropicProvider::new(config)?))
-        }
-        ProviderType::DeepSeek => {
-            Ok(Arc::new(DeepSeekProvider::new(config)?))
-        }
-        ProviderType::Qwen => {
-            Ok(Arc::new(QwenProvider::new(config)?))
-        }
-        ProviderType::Zhipu => {
-            Ok(Arc::new(ZhipuProvider::new(config)?))
-        }
-        ProviderType::Wenxin => {
-            Ok(Arc::new(WenxinProvider::new(config)?))
-        }
-        ProviderType::Ollama => {
-            Ok(Arc::new(OllamaProvider::new(config)?))
-        }
-        ProviderType::OpenRouter => {
-            Ok(Arc::new(OpenRouterProvider::new(config)?))
-        }
-        ProviderType::Groq => {
-            Ok(Arc::new(GroqProvider::new(config)?))
-        }
-        ProviderType::Gemini => {
-            Ok(Arc::new(GeminiProvider::new(config)?))
-        }
-        ProviderType::Bedrock => {
-            Ok(Arc::new(BedrockProvider::new(config)?))
-        }
+        ProviderType::OpenAI | ProviderType::LMStudio => Ok(Arc::new(OpenAiProvider::new(config)?)),
+        ProviderType::Anthropic => Ok(Arc::new(AnthropicProvider::new(config)?)),
+        ProviderType::DeepSeek => Ok(Arc::new(DeepSeekProvider::new(config)?)),
+        ProviderType::Qwen => Ok(Arc::new(QwenProvider::new(config)?)),
+        ProviderType::Zhipu => Ok(Arc::new(ZhipuProvider::new(config)?)),
+        ProviderType::Wenxin => Ok(Arc::new(WenxinProvider::new(config)?)),
+        ProviderType::Ollama => Ok(Arc::new(OllamaProvider::new(config)?)),
+        ProviderType::OpenRouter => Ok(Arc::new(OpenRouterProvider::new(config)?)),
+        ProviderType::Groq => Ok(Arc::new(GroqProvider::new(config)?)),
+        ProviderType::Gemini => Ok(Arc::new(GeminiProvider::new(config)?)),
+        ProviderType::Bedrock => Ok(Arc::new(BedrockProvider::new(config)?)),
         // 新增提供商均兼容 OpenAI 格式，复用 OpenAiProvider
         ProviderType::Mistral
         | ProviderType::Together
@@ -5459,9 +5613,7 @@ pub fn create_provider(config: ProviderConfig) -> ModelResult<Arc<dyn ModelProvi
         | ProviderType::MiniMax
         | ProviderType::Baichuan
         | ProviderType::StepFun
-        | ProviderType::Vllm => {
-            Ok(Arc::new(OpenAiProvider::new(config)?))
-        }
+        | ProviderType::Vllm => Ok(Arc::new(OpenAiProvider::new(config)?)),
         ProviderType::Custom(_) => {
             // 自定义类型默认使用 OpenAI 兼容接口
             Ok(Arc::new(OpenAiProvider::new(config)?))
@@ -5558,10 +5710,7 @@ pub async fn detect_ollama_capabilities(base_url: &str) -> OllamaCapabilities {
             if name.is_empty() {
                 continue;
             }
-            let size = m
-                .get("size")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            let size = m.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
             let details = m.get("details");
             let quantization_level = details
                 .and_then(|d| d.get("quantization_level"))
@@ -5622,7 +5771,8 @@ mod tests {
     #[test]
     fn test_is_transient_handshake_err_scnet_error_sending_request() {
         // 用户日志中真实出现的错误：SCNet 网关对 SCNet URL 的瞬时握手失败
-        let s = "error sending request for url (`https://api.scnet.cn/api/llm/v1/chat/completions)`";
+        let s =
+            "error sending request for url (`https://api.scnet.cn/api/llm/v1/chat/completions)`";
         assert!(
             is_transient_handshake_err(s),
             "SCNet 的 'error sending request' 必须识别为瞬时握手错误（仅 debug），不应用 WARN 惊扰用户"
@@ -5720,7 +5870,10 @@ mod tests {
             send_stream_options: bool,
         }
         let w: Wrap = serde_json::from_value(v).expect("反序列化应成功");
-        assert!(!w.send_stream_options, "缺失 send_stream_options 时应默认为 false");
+        assert!(
+            !w.send_stream_options,
+            "缺失 send_stream_options 时应默认为 false"
+        );
     }
 
     #[test]
@@ -5757,9 +5910,10 @@ mod tests {
             "data: [DONE]\n\n",
         );
         // 先验证单条 JSON 能被完整反序列化且 reasoning_content 命中
-        let first_line = r#"{"choices":[{"delta":{"role":"assistant","reasoning_content":"思考a"},"index":0}]}"#;
-        let parsed: ChatStreamChunk = serde_json::from_str(first_line)
-            .expect("单条 chunk JSON 应能反序列化");
+        let first_line =
+            r#"{"choices":[{"delta":{"role":"assistant","reasoning_content":"思考a"},"index":0}]}"#;
+        let parsed: ChatStreamChunk =
+            serde_json::from_str(first_line).expect("单条 chunk JSON 应能反序列化");
         assert!(
             parsed.choices[0].delta.reasoning_content.as_deref() == Some("思考a"),
             "reasoning_content 应被反序列化，实际={:?}",
@@ -5837,8 +5991,10 @@ mod tests {
     fn test_openai_messages_converts_image_user_message() {
         let provider = OpenAiProvider::new(ProviderConfig::openai("test-key"))
             .expect("OpenAI provider 应能创建");
-        let user_with_image =
-            ChatMessage::user_multimodal("解释一下这张图", vec![("image/png".into(), "QUJD".into())]);
+        let user_with_image = ChatMessage::user_multimodal(
+            "解释一下这张图",
+            vec![("image/png".into(), "QUJD".into())],
+        );
         let plain = ChatMessage::user("纯文本消息");
         let msgs = vec![plain, user_with_image];
 
@@ -5848,14 +6004,15 @@ mod tests {
         assert_eq!(values[0]["role"], "user");
         assert_eq!(values[0]["content"], "纯文本消息");
         // 含图片消息 content 必须是数组，且含 image_url(data url)
-        let arr = values[1]["content"].as_array().expect("含图片消息 content 应为数组");
+        let arr = values[1]["content"]
+            .as_array()
+            .expect("含图片消息 content 应为数组");
         let img = arr
             .iter()
             .find(|p| p["type"] == "image_url")
             .expect("应包含 image_url part");
         assert_eq!(
-            img["image_url"]["url"],
-            "data:image/png;base64,QUJD",
+            img["image_url"]["url"], "data:image/png;base64,QUJD",
             "图片必须序列化为 OpenAI 的 data url 格式"
         );
         assert!(values[1]["content"]
@@ -5971,7 +6128,9 @@ mod tests {
             "tool_result 块必须保留"
         );
         assert!(
-            blocks.iter().any(|b| b["type"] == "text" && b["text"] == "ITER-9"),
+            blocks
+                .iter()
+                .any(|b| b["type"] == "text" && b["text"] == "ITER-9"),
             "动态后缀应追加到 tool_result user 消息"
         );
         // 倒数第二条 assistant(tool_use) 带断点
@@ -6013,7 +6172,9 @@ mod tests {
             ChatMessage::user("任务A"),
         ]);
         // STATIC 保留为 system；动态后缀不得作为 system 消息出现
-        assert!(values.iter().any(|m| m["role"] == "system" && m["content"] == "STATIC"));
+        assert!(values
+            .iter()
+            .any(|m| m["role"] == "system" && m["content"] == "STATIC"));
         assert!(!values
             .iter()
             .any(|m| m["role"] == "system" && m["content"] == "ITER-7"));
@@ -6034,7 +6195,11 @@ mod tests {
         ]);
         assert_eq!(next[0], values[0], "system 前缀跨轮字节一致");
         assert_eq!(next[1]["role"], "user");
-        assert_eq!(next[1]["content"].as_str(), Some("任务A"), "历史 user 不被动态后缀污染");
+        assert_eq!(
+            next[1]["content"].as_str(),
+            Some("任务A"),
+            "历史 user 不被动态后缀污染"
+        );
         assert_eq!(next[2]["content"].as_str(), Some("回复A"));
         let last2 = next.last().unwrap();
         let merged2 = last2["content"].as_str().unwrap();
@@ -6073,15 +6238,19 @@ mod tests {
     fn test_gemini_dynamic_system_excluded_from_system_instruction() {
         let provider = GeminiProvider::new(ProviderConfig::gemini("test-key"))
             .expect("Gemini provider 应能创建");
-        let (contents, system_instruction) = provider
-            .convert_messages(&[
-                ChatMessage::system("STATIC"),
-                dynamic_system_msg("ITER-7"),
-                ChatMessage::user("hi"),
-            ]);
-        let si = system_instruction.expect("应存在 system_instruction").to_string();
+        let (contents, system_instruction) = provider.convert_messages(&[
+            ChatMessage::system("STATIC"),
+            dynamic_system_msg("ITER-7"),
+            ChatMessage::user("hi"),
+        ]);
+        let si = system_instruction
+            .expect("应存在 system_instruction")
+            .to_string();
         assert!(si.contains("STATIC"));
-        assert!(!si.contains("ITER-7"), "动态后缀不得进入逐轮缓存的 system_instruction");
+        assert!(
+            !si.contains("ITER-7"),
+            "动态后缀不得进入逐轮缓存的 system_instruction"
+        );
 
         let last = contents.last().unwrap();
         assert_eq!(last["role"], "user");
@@ -6092,7 +6261,10 @@ mod tests {
             .filter_map(|p| p["text"].as_str())
             .collect();
         assert!(texts.contains(&"hi"));
-        assert!(texts.contains(&"ITER-7"), "动态后缀应并入最后一条 user 的 parts");
+        assert!(
+            texts.contains(&"ITER-7"),
+            "动态后缀应并入最后一条 user 的 parts"
+        );
     }
 
     #[test]
@@ -6133,7 +6305,10 @@ mod tests {
         assert_eq!(converted[1]["content"].as_str(), Some("第一轮回复"));
         // converted[2] 是倒数第二条，会被标记历史断点（字符串升级为 blocks 数组）
         let mid_blocks = converted[2]["content"].as_array().unwrap();
-        assert_eq!(mid_blocks[0]["text"], "运行时策略提示", "中部 system 应原位降级为 user 文本");
+        assert_eq!(
+            mid_blocks[0]["text"], "运行时策略提示",
+            "中部 system 应原位降级为 user 文本"
+        );
         assert_eq!(converted[3]["content"].as_str(), Some("第二轮输入"));
 
         // 断点数 = 2 个 system 块 + 倒数第二条消息 1 个，共 3（绝不超过 4 上限）
@@ -6189,7 +6364,10 @@ mod tests {
         let (contents, si) = provider.convert_messages(&msgs);
         let si = si.expect("应存在 system_instruction").to_string();
         assert!(si.contains("STATIC"));
-        assert!(!si.contains("运行时策略提示"), "中部 system 不得进入 system_instruction");
+        assert!(
+            !si.contains("运行时策略提示"),
+            "中部 system 不得进入 system_instruction"
+        );
         let roles: Vec<&str> = contents
             .iter()
             .map(|c| c["role"].as_str().unwrap())
@@ -6243,7 +6421,10 @@ mod tests {
         assert_eq!(values.len(), 1);
         // 工具调用 message 必须保留 tool_calls 字段（不得被最小化序列化丢弃）
         assert_eq!(values[0]["role"], "assistant");
-        assert!(values[0]["tool_calls"].is_array(), "assistant 工具调用必须保留 tool_calls");
+        assert!(
+            values[0]["tool_calls"].is_array(),
+            "assistant 工具调用必须保留 tool_calls"
+        );
         assert_eq!(values[0]["tool_calls"][0]["id"], "call_1");
         // 空 content + tool_calls 时应输出 null（遵守 ChatMessage 自定义序列化规则）
         assert!(values[0]["content"].is_null(), "空 content 应序列化为 null");
@@ -6271,7 +6452,10 @@ mod tests {
         assert_eq!(config.base_url, "http://localhost:11434/v1");
         // Ollama 0.3+ 通过 OpenAI 兼容端点支持 function calling 和多模态视觉模型
         assert!(config.supports_tools, "Ollama 应支持工具调用（0.3+）");
-        assert!(config.supports_images, "Ollama 应支持图像（视觉模型如 llava）");
+        assert!(
+            config.supports_images,
+            "Ollama 应支持图像（视觉模型如 llava）"
+        );
         assert!(!config.supports_prompt_caching);
         assert!(!config.supports_extended_thinking);
     }

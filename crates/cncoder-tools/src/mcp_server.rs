@@ -50,10 +50,7 @@ impl Default for McpServerRunConfig {
                 working_dir: std::env::current_dir()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|e| {
-                        tracing::warn!(
-                            "获取当前目录失败: {}，回退到 \".\" ",
-                            e
-                        );
+                        tracing::warn!("获取当前目录失败: {}，回退到 \".\" ", e);
                         ".".to_string()
                     }),
                 plan_mode: Arc::new(RwLock::new(false)),
@@ -188,7 +185,10 @@ impl McpServer {
     /// 创建 MCP Server
     pub fn new(config: McpServerRunConfig) -> Self {
         let registry = Arc::new(ToolRegistry::default());
-        let executor = Arc::new(ToolExecutor::new(registry.clone(), config.tool_context.clone()));
+        let executor = Arc::new(ToolExecutor::new(
+            registry.clone(),
+            config.tool_context.clone(),
+        ));
         Self {
             config,
             registry,
@@ -215,7 +215,10 @@ impl McpServer {
     ///
     /// 异步读取 stdin，不会阻塞 tokio worker 线程。
     pub async fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        info!("MCP Server 启动: {} v{}", self.config.name, self.config.version);
+        info!(
+            "MCP Server 启动: {} v{}",
+            self.config.name, self.config.version
+        );
 
         let stdin = tokio::io::stdin();
         let mut stdout = tokio::io::stdout();
@@ -241,11 +244,7 @@ impl McpServer {
             let request: JsonRpcRequest = match serde_json::from_str(trimmed) {
                 Ok(r) => r,
                 Err(e) => {
-                    let resp = JsonRpcResponse::error(
-                        None,
-                        -32700,
-                        format!("Parse error: {}", e),
-                    );
+                    let resp = JsonRpcResponse::error(None, -32700, format!("Parse error: {}", e));
                     let resp_json = serde_json::to_string(&resp)?;
                     stdout.write_all(resp_json.as_bytes()).await?;
                     stdout.write_all(b"\n").await?;
@@ -298,16 +297,10 @@ impl McpServer {
             "tools/call" => self.handle_tools_call(id, &request.params).await,
 
             // ── 资源列表（当前不支持） ──
-            "resources/list" => JsonRpcResponse::success(
-                id,
-                serde_json::json!({"resources": []}),
-            ),
+            "resources/list" => JsonRpcResponse::success(id, serde_json::json!({"resources": []})),
 
             // ── 提示词列表（当前不支持） ──
-            "prompts/list" => JsonRpcResponse::success(
-                id,
-                serde_json::json!({"prompts": []}),
-            ),
+            "prompts/list" => JsonRpcResponse::success(id, serde_json::json!({"prompts": []})),
 
             // ── ping ──
             "ping" => JsonRpcResponse::success(id, serde_json::json!({})),
@@ -315,11 +308,7 @@ impl McpServer {
             // ── 未知方法 ──
             method => {
                 warn!("未知 MCP 方法: {}", method);
-                JsonRpcResponse::error(
-                    id,
-                    -32601,
-                    format!("Method not found: {}", method),
-                )
+                JsonRpcResponse::error(id, -32601, format!("Method not found: {}", method))
             }
         }
     }
@@ -391,7 +380,10 @@ impl McpServer {
             }
         };
 
-        let arguments = params.get("arguments").cloned().unwrap_or(serde_json::Value::Null);
+        let arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
 
         debug!("调用工具: {} 参数: {}", tool_name, arguments);
 
@@ -403,7 +395,9 @@ impl McpServer {
                 let text = if exec_result.success {
                     exec_result.content.unwrap_or_default()
                 } else {
-                    exec_result.error.unwrap_or_else(|| "工具执行失败".to_string())
+                    exec_result
+                        .error
+                        .unwrap_or_else(|| "工具执行失败".to_string())
                 };
 
                 let mcp_result = McpCallResult {
@@ -460,10 +454,8 @@ mod tests {
 
     #[test]
     fn test_json_rpc_response_success() {
-        let resp = JsonRpcResponse::success(
-            Some(serde_json::json!(1)),
-            serde_json::json!({"ok": true}),
-        );
+        let resp =
+            JsonRpcResponse::success(Some(serde_json::json!(1)), serde_json::json!({"ok": true}));
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"result\""));
         assert!(!json.contains("\"error\""));
@@ -547,10 +539,7 @@ mod tests {
 
         assert!(response.result.is_some());
         let result = response.result.unwrap();
-        assert_eq!(
-            result["protocolVersion"].as_str().unwrap(),
-            "2024-11-05"
-        );
+        assert_eq!(result["protocolVersion"].as_str().unwrap(), "2024-11-05");
         assert!(result["capabilities"]["tools"].is_object());
         assert!(result["serverInfo"]["name"].as_str().unwrap() == "cncoder");
     }

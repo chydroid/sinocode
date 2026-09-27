@@ -10,9 +10,7 @@ use cncoder_core::convert::tool_to_definition;
 use cncoder_models::effort::EffortLevel as AgentEffortLevel;
 use cncoder_models::provider::{ModelProvider, OpenAiProvider, ProviderConfig};
 use cncoder_models::router::ModelRouter;
-use cncoder_models::types::{
-    ChatMessage, ChatRequest, ChatStreamChunk, ToolCall, ToolDefinition,
-};
+use cncoder_models::types::{ChatMessage, ChatRequest, ChatStreamChunk, ToolCall, ToolDefinition};
 use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::registry::ToolRegistry;
 use cncoder_tools::types::ToolContext;
@@ -96,9 +94,7 @@ impl OutputFormat {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HeadlessEvent {
     /// Agent 开始推理
-    InferenceStart {
-        iteration: usize,
-    },
+    InferenceStart { iteration: usize },
     /// Agent 推理完成
     InferenceComplete {
         iteration: usize,
@@ -201,17 +197,23 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
     };
 
     // 创建插件运行时（注入 skill_loader 使 load_skill 工具可用）
-    let plugin_runtime = cncoder_plugins::PluginRuntime::new(std::path::PathBuf::from(&working_dir))
-        .await
-        .unwrap_or_else(|e| {
-            warn!("插件运行时初始化失败，使用空实例: {}", e);
-            cncoder_plugins::PluginRuntime::empty(std::path::PathBuf::from(&working_dir))
-        });
+    let plugin_runtime =
+        cncoder_plugins::PluginRuntime::new(std::path::PathBuf::from(&working_dir))
+            .await
+            .unwrap_or_else(|e| {
+                warn!("插件运行时初始化失败，使用空实例: {}", e);
+                cncoder_plugins::PluginRuntime::empty(std::path::PathBuf::from(&working_dir))
+            });
     let plugin_runtime: Arc<tokio::sync::RwLock<cncoder_plugins::PluginRuntime>> =
         Arc::new(tokio::sync::RwLock::new(plugin_runtime));
 
-    let executor =
-        create_headless_executor(plan_mode, skip_approval, &working_dir, checkpoint_callback, plugin_runtime);
+    let executor = create_headless_executor(
+        plan_mode,
+        skip_approval,
+        &working_dir,
+        checkpoint_callback,
+        plugin_runtime,
+    );
 
     // 5. 获取当前模型名（优先使用用户指定的模型）
     let current_model = if config.model.is_some() {
@@ -260,7 +262,12 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
     for i in 0..effort_max_iterations {
         iterations = i + 1;
 
-        emit_event(&HeadlessEvent::InferenceStart { iteration: iterations }, &config.output_format);
+        emit_event(
+            &HeadlessEvent::InferenceStart {
+                iteration: iterations,
+            },
+            &config.output_format,
+        );
 
         // 构建推理请求
         let mut request = ChatRequest::new(&current_model, messages.clone());
@@ -270,16 +277,15 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         request = request.with_max_tokens(effort_max_tokens);
 
         // 推理
-        let (content, tool_calls, usage) = match try_stream_inference(&router, &config.prompt, request)
-            .await
-        {
-            Ok(result) => result,
-            Err(e) => {
-                final_output = format!("推理失败: {}", e);
-                success = false;
-                break;
-            }
-        };
+        let (content, tool_calls, usage) =
+            match try_stream_inference(&router, &config.prompt, request).await {
+                Ok(result) => result,
+                Err(e) => {
+                    final_output = format!("推理失败: {}", e);
+                    success = false;
+                    break;
+                }
+            };
 
         // 添加助手消息
         let assistant_msg = if tool_calls.is_empty() {
@@ -319,23 +325,32 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                 ));
                 continue;
             }
-            
+
             // 检查内容是否包含"继续工作"的信号（如太短、只是计划描述等）
             let content_lower = content.to_lowercase();
             let is_too_short = content.chars().count() < 20;
-            
+
             // 检查是否为意图描述而非最终回复
-            let intent_signals = ["让我", "我需要", "我将", "我来", "我先", "let me", "i need to", "i will"];
+            let intent_signals = [
+                "让我",
+                "我需要",
+                "我将",
+                "我来",
+                "我先",
+                "let me",
+                "i need to",
+                "i will",
+            ];
             let has_intent = intent_signals.iter().any(|s| content_lower.starts_with(s));
-            
+
             // 如果内容太短或以意图短语开头，注入续写提示
             if is_too_short || (has_intent && iterations > 1) {
                 messages.push(ChatMessage::user(
-                    "你的回复太短或只是在描述计划。请使用工具继续执行任务，完成后再输出总结。"
+                    "你的回复太短或只是在描述计划。请使用工具继续执行任务，完成后再输出总结。",
                 ));
                 continue;
             }
-            
+
             // 正常完成
             final_output = content;
             break;
@@ -359,7 +374,11 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
             // 权限检查
             if config.permission_mode == PermissionMode::Suggest {
                 // 建议模式：不执行，只记录
-                let msg = format!("[建议] 执行工具: {}({})", tool_name, truncate_str(&tc.function.arguments, 100));
+                let msg = format!(
+                    "[建议] 执行工具: {}({})",
+                    tool_name,
+                    truncate_str(&tc.function.arguments, 100)
+                );
                 if config.output_format != OutputFormat::Quiet {
                     eprintln!("{}", msg);
                 }
@@ -371,7 +390,9 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
             }
 
             // Fast 模式下跳过非关键工具
-            if config.effort == AgentEffortLevel::Fast && skip_tools_in_fast.contains(&tool_name.as_str()) {
+            if config.effort == AgentEffortLevel::Fast
+                && skip_tools_in_fast.contains(&tool_name.as_str())
+            {
                 if config.output_format != OutputFormat::Quiet {
                     eprintln!("[工具] {} - 快速模式下跳过", tool_name);
                 }
@@ -400,9 +421,11 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                             .last()
                             .map(|(i, c)| i + c.len_utf8())
                             .unwrap_or(0);
-                        format!("{}...[输出已截断，共 {} 字符]",
+                        format!(
+                            "{}...[输出已截断，共 {} 字符]",
                             &result_content[..end],
-                            result_content.chars().count()) // R13-F15: 显示字符数而非字节数
+                            result_content.chars().count()
+                        ) // R13-F15: 显示字符数而非字节数
                     } else {
                         result_content.clone()
                     };
@@ -411,9 +434,17 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                         eprintln!(
                             "[工具] {} - {} ({}ms){}",
                             tool_name,
-                            if exec_result.success { "成功" } else { "失败" },
+                            if exec_result.success {
+                                "成功"
+                            } else {
+                                "失败"
+                            },
                             exec_result.duration_ms,
-                            if skip_review { " [快速模式: 跳过审查]" } else { "" }
+                            if skip_review {
+                                " [快速模式: 跳过审查]"
+                            } else {
+                                ""
+                            }
                         );
                     }
 
@@ -453,7 +484,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         // Ultra 模式下，工具执行后添加审查提示
         if config.effort == AgentEffortLevel::Ultra && !tool_calls.is_empty() {
             messages.push(ChatMessage::user(
-                "请审查上一步工具调用的结果，确认是否正确，如有问题请修正。"
+                "请审查上一步工具调用的结果，确认是否正确，如有问题请修正。",
             ));
         }
     }
@@ -587,7 +618,9 @@ fn create_headless_executor(
         checkpoint_callback: Arc::new(RwLock::new(checkpoint_callback)),
         edit_transaction_callback: None,
         session_history_searcher: None,
-        skill_loader: Some(Arc::new(cncoder_plugins::PluginRuntimeSkillLoader::new(plugin_runtime))),
+        skill_loader: Some(Arc::new(cncoder_plugins::PluginRuntimeSkillLoader::new(
+            plugin_runtime,
+        ))),
         output_callback: Arc::new(RwLock::new(None)),
         allowed_commands: None,
         session_allowed_commands: Arc::new(RwLock::new(std::collections::HashSet::new())),
@@ -597,7 +630,9 @@ fn create_headless_executor(
         // 和 .cncoder/settings.json 中配置的 allow/deny/ask 规则全部失效，
         // headless 模式下安全策略被静默绕过。现与 main.rs / provider_factory.rs
         // 保持一致，调用 load_permission_rules_with_settings 加载完整规则。
-        permission_rules: crate::load_permission_rules_with_settings(std::path::Path::new(working_dir)),
+        permission_rules: crate::load_permission_rules_with_settings(std::path::Path::new(
+            working_dir,
+        )),
         protected_files: Default::default(),
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
@@ -624,7 +659,10 @@ async fn try_stream_inference(
     request: ChatRequest,
 ) -> anyhow::Result<(String, Vec<ToolCall>, StreamUsage)> {
     // 尝试流式推理
-    match router.route_and_chat_stream(user_input, request.clone()).await {
+    match router
+        .route_and_chat_stream(user_input, request.clone())
+        .await
+    {
         Ok(stream) => collect_stream(stream).await,
         Err(_) => {
             // 回退到非流式
@@ -691,26 +729,27 @@ async fn collect_stream(
                     }
                     if let Some(deltas) = choice.delta.tool_calls {
                         for delta in deltas {
-                            let entry = tool_calls_map
-                                .entry(delta.index)
-                                .or_insert_with(|| ToolCall {
-                                    id: String::new(),
-                                    call_type: "function".to_string(),
-                                    function: cncoder_models::types::FunctionCall {
-                                        name: String::new(),
-                                        arguments: String::new(),
-                                    },
-                                });
+                            let entry =
+                                tool_calls_map
+                                    .entry(delta.index)
+                                    .or_insert_with(|| ToolCall {
+                                        id: String::new(),
+                                        call_type: "function".to_string(),
+                                        function: cncoder_models::types::FunctionCall {
+                                            name: String::new(),
+                                            arguments: String::new(),
+                                        },
+                                    });
                             if let Some(id) = delta.id {
-                                    if !id.is_empty() {
-                                        entry.id = id;
-                                    }
+                                if !id.is_empty() {
+                                    entry.id = id;
                                 }
-                                if let Some(name) = delta.name {
-                                    if !name.is_empty() {
-                                        entry.function.name = name;
-                                    }
+                            }
+                            if let Some(name) = delta.name {
+                                if !name.is_empty() {
+                                    entry.function.name = name;
                                 }
+                            }
                             if let Some(args) = delta.arguments {
                                 entry.function.arguments.push_str(&args);
                             }
@@ -751,11 +790,26 @@ mod tests {
 
     #[test]
     fn test_permission_mode_from_str() {
-        assert_eq!(PermissionMode::from_str("suggest"), Some(PermissionMode::Suggest));
-        assert_eq!(PermissionMode::from_str("auto-edit"), Some(PermissionMode::AutoEdit));
-        assert_eq!(PermissionMode::from_str("autoedit"), Some(PermissionMode::AutoEdit));
-        assert_eq!(PermissionMode::from_str("full-auto"), Some(PermissionMode::FullAuto));
-        assert_eq!(PermissionMode::from_str("auto"), Some(PermissionMode::FullAuto));
+        assert_eq!(
+            PermissionMode::from_str("suggest"),
+            Some(PermissionMode::Suggest)
+        );
+        assert_eq!(
+            PermissionMode::from_str("auto-edit"),
+            Some(PermissionMode::AutoEdit)
+        );
+        assert_eq!(
+            PermissionMode::from_str("autoedit"),
+            Some(PermissionMode::AutoEdit)
+        );
+        assert_eq!(
+            PermissionMode::from_str("full-auto"),
+            Some(PermissionMode::FullAuto)
+        );
+        assert_eq!(
+            PermissionMode::from_str("auto"),
+            Some(PermissionMode::FullAuto)
+        );
         assert_eq!(PermissionMode::from_str("unknown"), None);
     }
 

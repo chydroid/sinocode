@@ -409,10 +409,7 @@ mod tests {
         // 使用 recv().await 等待事件（带超时保护）
         let mut found = false;
         for _ in 0..50 {
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(100),
-                sub.recv(),
-            ).await {
+            match tokio::time::timeout(std::time::Duration::from_millis(100), sub.recv()).await {
                 Ok(Some(BusEvent::SessionStarted { session_id, .. })) if session_id == marker => {
                     found = true;
                     break;
@@ -505,7 +502,12 @@ mod tests {
             let _sub = subscribe();
             let count2 = subscriber_count();
             // 创建订阅后计数应 >= 之前
-            assert!(count2 >= count1, "创建订阅后计数应增加或不变: before={}, after={}", count1, count2);
+            assert!(
+                count2 >= count1,
+                "创建订阅后计数应增加或不变: before={}, after={}",
+                count1,
+                count2
+            );
         }
         // 函数应能正常调用
         let _count3 = subscriber_count();

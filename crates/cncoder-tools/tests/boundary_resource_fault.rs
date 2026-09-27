@@ -101,7 +101,10 @@ async fn boundary_run_command_not_found() {
     assert!(res.success, "run_command 将非零退出码封装在成功结果中");
     let content = res.content.unwrap_or_default();
     assert!(
-        content.contains("退出码") || content.contains("not recognized") || content.contains("not found") || content.contains("不是内部或外部命令"),
+        content.contains("退出码")
+            || content.contains("not recognized")
+            || content.contains("not found")
+            || content.contains("不是内部或外部命令"),
         "应报告命令未找到或退出码错误: {}",
         content
     );
@@ -131,11 +134,7 @@ async fn boundary_run_command_nonzero_exit() {
 
     assert!(result.success, "run_command 结果对象应标记为 success");
     let content = result.content.unwrap_or_default();
-    assert!(
-        content.contains("42"),
-        "应包含退出码 42: {}",
-        content
-    );
+    assert!(content.contains("42"), "应包含退出码 42: {}", content);
 }
 
 /// TC-9.4（v1.0.388 调整）：web_fetch 已移出模型可见工具集（网页抓取统一走
@@ -149,16 +148,10 @@ async fn boundary_web_fetch_invalid_url() {
     );
 
     let result = executor
-        .execute(
-            "web_fetch",
-            &serde_json::json!({"url": "not a url"}),
-        )
+        .execute("web_fetch", &serde_json::json!({"url": "not a url"}))
         .await;
 
-    assert!(
-        result.is_err(),
-        "web_fetch 旧工具名必须在执行边界被拒绝"
-    );
+    assert!(result.is_err(), "web_fetch 旧工具名必须在执行边界被拒绝");
 }
 
 /// TC-9.5（v1.0.388 调整）：web_fetch 已移除，localhost URL 抓取请求在执行
@@ -178,10 +171,7 @@ async fn boundary_web_fetch_localhost_blocked() {
         )
         .await;
 
-    assert!(
-        result.is_err(),
-        "web_fetch 旧工具名必须在执行边界被拒绝"
-    );
+    assert!(result.is_err(), "web_fetch 旧工具名必须在执行边界被拒绝");
 }
 
 /// TC-9.6: read_file 对目录路径应返回失败
@@ -286,11 +276,7 @@ async fn boundary_run_python_timeout() {
         .await;
     let elapsed = start.elapsed();
 
-    assert!(
-        elapsed.as_secs() < 5,
-        "应在 5 秒内返回，实际 {:?}",
-        elapsed
-    );
+    assert!(elapsed.as_secs() < 5, "应在 5 秒内返回，实际 {:?}", elapsed);
     // run_python 被重写为 run_command，而参数中没有 command → schema 校验失败，
     // 绝不会真正启动 Python 解释器。
     match result {
@@ -305,10 +291,7 @@ async fn boundary_run_command_zero_timeout_uses_default() {
     let tmp = tempdir().unwrap();
     let mut ctx = ctx_in(tmp.path());
     ctx.timeout_ms = 500; // 设置较短默认值以便测试快速完成
-    let executor = ToolExecutor::new(
-        Arc::new(cncoder_tools::ToolRegistry::default()),
-        ctx,
-    );
+    let executor = ToolExecutor::new(Arc::new(cncoder_tools::ToolRegistry::default()), ctx);
 
     let long_command = if cfg!(target_os = "windows") {
         "timeout /t 10 /nobreak"

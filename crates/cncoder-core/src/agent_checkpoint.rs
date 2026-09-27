@@ -23,9 +23,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
 #[cfg(test)]
 use std::path::Path;
+use std::path::PathBuf;
 use tracing::{debug, info, warn};
 
 use crate::error::{CoreError, CoreResult};
@@ -142,13 +142,13 @@ impl Default for CheckpointConfig {
 
         Self {
             auto_checkpoint_enabled: true,
-            auto_checkpoint_interval_secs: 300,  // 5 分钟
-            auto_checkpoint_interval_steps: 10,   // 每 10 步
+            auto_checkpoint_interval_secs: 300, // 5 分钟
+            auto_checkpoint_interval_steps: 10, // 每 10 步
             max_checkpoints: 50,
             max_total_size_bytes: 500 * 1024 * 1024, // 500MB
             checkpoint_dir,
             incremental_enabled: true,
-            incremental_interval: 5,  // 每 5 个全量检查点后做增量
+            incremental_interval: 5,          // 每 5 个全量检查点后做增量
             crash_recovery_interval_secs: 60, // 每 60 秒
         }
     }
@@ -297,7 +297,10 @@ impl AgentCheckpointManager {
             .await
             .map_err(|e| CoreError::ContextError(format!("创建检查点目录失败: {}", e)))?;
 
-        let file_path = self.config.checkpoint_dir.join(format!("{}.json", checkpoint.id));
+        let file_path = self
+            .config
+            .checkpoint_dir
+            .join(format!("{}.json", checkpoint.id));
         let data = serde_json::to_string(checkpoint)
             .map_err(|e| CoreError::ContextError(format!("序列化检查点失败: {}", e)))?;
 
@@ -311,7 +314,10 @@ impl AgentCheckpointManager {
 
     /// 从磁盘加载检查点
     pub async fn load_checkpoint(&self, checkpoint_id: &str) -> CoreResult<AgentCheckpoint> {
-        let file_path = self.config.checkpoint_dir.join(format!("{}.json", checkpoint_id));
+        let file_path = self
+            .config
+            .checkpoint_dir
+            .join(format!("{}.json", checkpoint_id));
 
         if !file_path.exists() {
             return Err(CoreError::ContextError(format!(
@@ -333,7 +339,10 @@ impl AgentCheckpointManager {
 
     /// 删除检查点
     pub async fn delete_checkpoint(&mut self, checkpoint_id: &str) -> CoreResult<()> {
-        let file_path = self.config.checkpoint_dir.join(format!("{}.json", checkpoint_id));
+        let file_path = self
+            .config
+            .checkpoint_dir
+            .join(format!("{}.json", checkpoint_id));
 
         if file_path.exists() {
             tokio::fs::remove_file(&file_path)
@@ -481,9 +490,11 @@ impl AgentCheckpointManager {
             .await
             .map_err(|e| CoreError::ContextError(format!("读取检查点目录失败: {}", e)))?;
 
-        while let Some(entry) = entries.next_entry().await.map_err(|e| {
-            CoreError::ContextError(format!("遍历检查点目录失败: {}", e))
-        })? {
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|e| CoreError::ContextError(format!("遍历检查点目录失败: {}", e)))?
+        {
             let path = entry.path();
             if path.extension().is_some_and(|ext| ext == "json") {
                 if let Ok(data) = tokio::fs::read_to_string(&path).await {
@@ -537,9 +548,7 @@ impl AgentCheckpointManager {
 use std::sync::{LazyLock, Mutex};
 
 static GLOBAL_CHECKPOINT_MANAGER: LazyLock<Mutex<AgentCheckpointManager>> =
-    LazyLock::new(|| {
-        Mutex::new(AgentCheckpointManager::with_defaults())
-    });
+    LazyLock::new(|| Mutex::new(AgentCheckpointManager::with_defaults()));
 
 /// 获取全局检查点管理器
 pub fn global_checkpoint_manager() -> &'static Mutex<AgentCheckpointManager> {
@@ -601,15 +610,51 @@ mod tests {
         let mut manager = AgentCheckpointManager::new(make_config(dir.path()));
 
         manager
-            .create_checkpoint("session-1", "{}", "[]", None, None, 0, 0, 0, CheckpointType::Auto, None, None)
+            .create_checkpoint(
+                "session-1",
+                "{}",
+                "[]",
+                None,
+                None,
+                0,
+                0,
+                0,
+                CheckpointType::Auto,
+                None,
+                None,
+            )
             .await
             .unwrap();
         manager
-            .create_checkpoint("session-1", "{}", "[]", None, None, 0, 0, 0, CheckpointType::Manual, Some("label"), None)
+            .create_checkpoint(
+                "session-1",
+                "{}",
+                "[]",
+                None,
+                None,
+                0,
+                0,
+                0,
+                CheckpointType::Manual,
+                Some("label"),
+                None,
+            )
             .await
             .unwrap();
         manager
-            .create_checkpoint("session-2", "{}", "[]", None, None, 0, 0, 0, CheckpointType::Auto, None, None)
+            .create_checkpoint(
+                "session-2",
+                "{}",
+                "[]",
+                None,
+                None,
+                0,
+                0,
+                0,
+                CheckpointType::Auto,
+                None,
+                None,
+            )
             .await
             .unwrap();
 
@@ -626,7 +671,19 @@ mod tests {
         let mut manager = AgentCheckpointManager::new(make_config(dir.path()));
 
         manager
-            .create_checkpoint("session-1", "{}", "[]", None, None, 0, 0, 0, CheckpointType::Auto, None, None)
+            .create_checkpoint(
+                "session-1",
+                "{}",
+                "[]",
+                None,
+                None,
+                0,
+                0,
+                0,
+                CheckpointType::Auto,
+                None,
+                None,
+            )
             .await
             .unwrap();
 
@@ -634,7 +691,19 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
         manager
-            .create_checkpoint("session-1", "{}", "[]", None, None, 0, 0, 5, CheckpointType::Auto, None, None)
+            .create_checkpoint(
+                "session-1",
+                "{}",
+                "[]",
+                None,
+                None,
+                0,
+                0,
+                5,
+                CheckpointType::Auto,
+                None,
+                None,
+            )
             .await
             .unwrap();
 
@@ -648,7 +717,19 @@ mod tests {
         let mut manager = AgentCheckpointManager::new(make_config(dir.path()));
 
         let cp = manager
-            .create_checkpoint("session-1", "{}", "[]", None, None, 0, 0, 0, CheckpointType::Auto, None, None)
+            .create_checkpoint(
+                "session-1",
+                "{}",
+                "[]",
+                None,
+                None,
+                0,
+                0,
+                0,
+                CheckpointType::Auto,
+                None,
+                None,
+            )
             .await
             .unwrap();
 
@@ -717,7 +798,19 @@ mod tests {
         {
             let mut manager = AgentCheckpointManager::new(config.clone());
             manager
-                .create_checkpoint("session-1", "{}", "[]", None, None, 0, 0, 0, CheckpointType::Auto, None, None)
+                .create_checkpoint(
+                    "session-1",
+                    "{}",
+                    "[]",
+                    None,
+                    None,
+                    0,
+                    0,
+                    0,
+                    CheckpointType::Auto,
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
         }

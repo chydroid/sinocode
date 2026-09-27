@@ -204,7 +204,11 @@ impl Outcome {
 
 impl OutcomeGrade {
     /// 根据评分和通过分数判断是否通过
-    pub fn evaluate(outcome: &Outcome, criterion_scores: Vec<CriterionScore>, revision_count: u32) -> Self {
+    pub fn evaluate(
+        outcome: &Outcome,
+        criterion_scores: Vec<CriterionScore>,
+        revision_count: u32,
+    ) -> Self {
         let score = outcome.calculate_weighted_score(&criterion_scores);
         let passed = score >= outcome.passing_score;
 

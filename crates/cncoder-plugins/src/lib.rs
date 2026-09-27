@@ -18,7 +18,7 @@ pub mod runtime;
 pub mod skills;
 pub mod subagents;
 
-pub use commands::{CustomCommand, SlashCommand, load_all_custom_commands, load_commands_from_dir};
+pub use commands::{load_all_custom_commands, load_commands_from_dir, CustomCommand, SlashCommand};
 pub use compat::{ClaudeCodePlugin, ClaudeCodeSettings, PluginCompatLayer, RuleFile};
 pub use error::{PluginError, PluginResult};
 pub use extensions::{
@@ -29,17 +29,17 @@ pub use hooks::{
     AgentHookConfig, Hook, HookContext, HookEvent, HookLlmProvider, HookManager, HookResult,
     HookType,
 };
-pub use import_config::{
-    ConfigImporter, ImportDetail, ImportResult, ImportSource, ImportStatus,
-};
+pub use import_config::{ConfigImporter, ImportDetail, ImportResult, ImportSource, ImportStatus};
 pub use marketplace::{
-    InstalledEntry, InstalledKind, MarketplaceClient, MarketplaceConfig, MarketplaceManifest,
-    MarketplaceSkillEntry, MarketplaceSource, PluginManifest, get_install_dir,
-    get_plugin_install_dir, is_plugin_package,
+    get_install_dir, get_plugin_install_dir, is_plugin_package, InstalledEntry, InstalledKind,
+    MarketplaceClient, MarketplaceConfig, MarketplaceManifest, MarketplaceSkillEntry,
+    MarketplaceSource, PluginManifest,
 };
 pub use runtime::{
     ConversationMessage, HookExecutionResult, PluginRuntime, PluginRuntimeSkillLoader,
     SkillContext, SkillExecutionResult,
 };
 pub use skills::{Skill, SkillContent, SkillMetadata};
-pub use subagents::{CustomAgent, SubagentConfig, SubagentType, load_all_custom_agents, load_agents_from_dir};
+pub use subagents::{
+    load_agents_from_dir, load_all_custom_agents, CustomAgent, SubagentConfig, SubagentType,
+};

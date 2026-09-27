@@ -50,7 +50,6 @@ pub enum RenderFormat {
     Stream,
 }
 
-
 // =============================================================================
 // 渲染策略
 // =============================================================================
@@ -68,7 +67,6 @@ pub enum RenderStrategy {
     #[default]
     Hybrid,
 }
-
 
 // =============================================================================
 // 颜色支持
@@ -89,7 +87,6 @@ pub enum ColorSupport {
     #[default]
     TrueColor,
 }
-
 
 // =============================================================================
 // 渲染上下文
@@ -249,7 +246,11 @@ pub enum ChunkType {
     /// 链接
     Link { url: Option<String> },
     /// 列表项
-    ListItem { depth: u8, ordered: bool, index: Option<usize> },
+    ListItem {
+        depth: u8,
+        ordered: bool,
+        index: Option<usize>,
+    },
     /// 引用块
     BlockQuote,
     /// 分隔线
@@ -261,7 +262,10 @@ pub enum ChunkType {
     /// Diff 块
     Diff { added: bool, removed: bool },
     /// 工具调用
-    ToolCall { name: String, status: ToolCallStatus },
+    ToolCall {
+        name: String,
+        status: ToolCallStatus,
+    },
     /// 进度条
     Progress { percent: u8 },
     /// 提示（Info/Warn/Error）
@@ -322,7 +326,9 @@ impl RenderChunk {
 
     pub fn heading(level: u8, content: impl Into<String>) -> Self {
         Self {
-            chunk_type: ChunkType::Heading { level: level.min(6) },
+            chunk_type: ChunkType::Heading {
+                level: level.min(6),
+            },
             content: content.into(),
             children: Vec::new(),
             complete: true,
@@ -484,9 +490,7 @@ impl RenderPipeline {
 
     /// 渲染纯文本为渲染块
     pub fn render_plain_text(&self, text: &str) -> Vec<RenderChunk> {
-        text.lines()
-            .map(RenderChunk::text)
-            .collect()
+        text.lines().map(RenderChunk::text).collect()
     }
 
     /// 渲染 JSON 为渲染块
@@ -525,10 +529,7 @@ impl RenderPipeline {
 
     /// 渲染进度条
     pub fn render_progress(&self, percent: u8, label: &str) -> Vec<RenderChunk> {
-        vec![
-            RenderChunk::text(label),
-            RenderChunk::progress(percent),
-        ]
+        vec![RenderChunk::text(label), RenderChunk::progress(percent)]
     }
 
     /// 渲染 Diff
@@ -637,10 +638,7 @@ impl Renderer for AnsiRenderer {
                 format!("{}{} {}{}\n", self.bold(), prefix, content, self.reset())
             }
             ChunkType::CodeBlock { language } => {
-                let lang_tag = language
-                    .as_ref()
-                    .map(|l| l.to_string())
-                    .unwrap_or_default();
+                let lang_tag = language.as_ref().map(|l| l.to_string()).unwrap_or_default();
                 format!(
                     "{}{}{}\n{}{}\n{}",
                     self.dim(),
@@ -672,9 +670,7 @@ impl Renderer for AnsiRenderer {
             ChunkType::Divider => {
                 format!("{}───{}", self.dim(), self.reset())
             }
-            ChunkType::Table { .. } | ChunkType::TableRow { .. } => {
-                content.clone()
-            }
+            ChunkType::Table { .. } | ChunkType::TableRow { .. } => content.clone(),
             ChunkType::Diff { added, removed } => {
                 if *added {
                     format!("{}+ {}{}\n", self.green(), content, self.reset())
@@ -788,9 +784,7 @@ impl RendererFactory {
     pub fn create(context: &RenderContext) -> Box<dyn Renderer> {
         match context.format {
             RenderFormat::PlainText => Box::new(PlainTextRenderer),
-            RenderFormat::Ansi => {
-                Box::new(AnsiRenderer::new(context.color_support))
-            }
+            RenderFormat::Ansi => Box::new(AnsiRenderer::new(context.color_support)),
             RenderFormat::Markdown => {
                 // Markdown 格式在终端中通常也用 ANSI 渲染
                 Box::new(AnsiRenderer::new(context.color_support))

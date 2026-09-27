@@ -37,10 +37,7 @@ pub enum LogEntry {
     },
     /// 用户消息
     #[serde(rename = "user_message")]
-    UserMessage {
-        content: String,
-        timestamp: String,
-    },
+    UserMessage { content: String, timestamp: String },
     /// 助手回复
     #[serde(rename = "assistant_message")]
     AssistantMessage {
@@ -148,8 +145,7 @@ impl SessionLog {
     pub fn open(path: &Path) -> Result<Self, String> {
         // 确保目录存在
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建日志目录失败: {}", e))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建日志目录失败: {}", e))?;
         }
 
         // 一次性打开文件，后续 append 复用此句柄
@@ -172,23 +168,24 @@ impl SessionLog {
     ///
     /// 性能：复用持久 `BufWriter<File>` 句柄，避免每条日志的 open/close 开销。
     pub fn append(&self, entry: &LogEntry) -> Result<(), String> {
-        let mut line = serde_json::to_string(entry)
-            .map_err(|e| format!("序列化日志条目失败: {}", e))?;
+        let mut line =
+            serde_json::to_string(entry).map_err(|e| format!("序列化日志条目失败: {}", e))?;
         line.push('\n');
 
         // 锁定持久写入器
-        let mut guard = self.writer.lock().map_err(|e| format!("日志锁中毒: {}", e))?;
-        let writer = guard.as_mut().ok_or_else(|| {
-            "日志写入器不可用（可能在 compact_log 期间）".to_string()
-        })?;
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|e| format!("日志锁中毒: {}", e))?;
+        let writer = guard
+            .as_mut()
+            .ok_or_else(|| "日志写入器不可用（可能在 compact_log 期间）".to_string())?;
 
         writer
             .write_all(line.as_bytes())
             .map_err(|e| format!("写入日志失败: {}", e))?;
 
-        writer
-            .flush()
-            .map_err(|e| format!("刷新日志失败: {}", e))?;
+        writer.flush().map_err(|e| format!("刷新日志失败: {}", e))?;
 
         Ok(())
     }
@@ -202,8 +199,8 @@ impl SessionLog {
             return Ok(Vec::new());
         }
 
-        let content = std::fs::read_to_string(&self.path)
-            .map_err(|e| format!("读取日志文件失败: {}", e))?;
+        let content =
+            std::fs::read_to_string(&self.path).map_err(|e| format!("读取日志文件失败: {}", e))?;
 
         let mut entries = Vec::new();
         for line in content.lines() {
@@ -257,10 +254,7 @@ impl SessionLog {
                 }
                 LogEntry::Compaction { summary, .. } => {
                     // 压缩事件作为系统消息插入
-                    messages.push(ChatMessage::system(format!(
-                        "[上下文压缩摘要] {}",
-                        summary
-                    )));
+                    messages.push(ChatMessage::system(format!("[上下文压缩摘要] {}", summary)));
                 }
                 _ => {} // SessionCreated 和 StateSnapshot 不产生消息
             }
@@ -289,11 +283,16 @@ impl SessionLog {
         // 持有写入器锁整个压缩过程，防止：
         // 1. 并发 append() 在 replay() 与 take() 之间写入新条目（数据丢失）
         // 2. 压缩失败时写入器留在 None 状态（永久不可用）
-        let mut writer_guard = self.writer.lock().map_err(|e| format!("日志锁中毒: {}", e))?;
+        let mut writer_guard = self
+            .writer
+            .lock()
+            .map_err(|e| format!("日志锁中毒: {}", e))?;
 
         // 压缩前先 flush，确保 BufWriter 中的缓冲数据已落盘
         if let Some(writer) = writer_guard.as_mut() {
-            writer.flush().map_err(|e| format!("压缩前 flush 失败: {}", e))?;
+            writer
+                .flush()
+                .map_err(|e| format!("压缩前 flush 失败: {}", e))?;
         }
 
         let entries = self.replay()?;
@@ -386,18 +385,21 @@ mod tests {
                 plan_mode: false,
                 effort_level: "medium".to_string(),
             },
-        }).unwrap();
+        })
+        .unwrap();
 
         log.append(&LogEntry::UserMessage {
             content: "你好".to_string(),
             timestamp: Utc::now().to_rfc3339(),
-        }).unwrap();
+        })
+        .unwrap();
 
         log.append(&LogEntry::AssistantMessage {
             content: "你好！".to_string(),
             tool_calls: None,
             timestamp: Utc::now().to_rfc3339(),
-        }).unwrap();
+        })
+        .unwrap();
 
         // 重放
         let entries = log.replay().unwrap();
@@ -420,7 +422,8 @@ mod tests {
         log.append(&LogEntry::UserMessage {
             content: "请帮我写代码".to_string(),
             timestamp: Utc::now().to_rfc3339(),
-        }).unwrap();
+        })
+        .unwrap();
 
         log.append(&LogEntry::AssistantMessage {
             content: "好的".to_string(),
@@ -430,7 +433,8 @@ mod tests {
                 arguments: r#"{"path": "test.rs"}"#.to_string(),
             }]),
             timestamp: Utc::now().to_rfc3339(),
-        }).unwrap();
+        })
+        .unwrap();
 
         log.append(&LogEntry::ToolResult {
             tool_call_id: "call_1".to_string(),
@@ -438,7 +442,8 @@ mod tests {
             content: "文件已创建".to_string(),
             success: true,
             timestamp: Utc::now().to_rfc3339(),
-        }).unwrap();
+        })
+        .unwrap();
 
         // 重建消息
         let messages = log.rebuild_messages().unwrap();
@@ -471,7 +476,8 @@ mod tests {
         log.append(&LogEntry::UserMessage {
             content: "正常消息".to_string(),
             timestamp: Utc::now().to_rfc3339(),
-        }).unwrap();
+        })
+        .unwrap();
 
         // 手动写入损坏的行
         use std::io::Write;
@@ -485,7 +491,8 @@ mod tests {
         log.append(&LogEntry::UserMessage {
             content: "另一条正常消息".to_string(),
             timestamp: Utc::now().to_rfc3339(),
-        }).unwrap();
+        })
+        .unwrap();
 
         // 重放应跳过损坏的行
         let entries = log.replay().unwrap();
@@ -504,7 +511,8 @@ mod tests {
             log.append(&LogEntry::UserMessage {
                 content: format!("消息 {}", i),
                 timestamp: Utc::now().to_rfc3339(),
-            }).unwrap();
+            })
+            .unwrap();
         }
 
         // 压缩

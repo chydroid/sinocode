@@ -202,7 +202,10 @@ fn maybe_adapt() {
         if new != b.current_concurrent {
             b.current_concurrent = new;
             // 并行度提升时增加一个可用许可
-            b.available_permits = b.available_permits.saturating_add(1).min(b.current_concurrent);
+            b.available_permits = b
+                .available_permits
+                .saturating_add(1)
+                .min(b.current_concurrent);
             debug!(
                 "ParallelismBudget: 成功率 {:.0}% > 90%，并行度 {} → {}",
                 success_rate * 100.0,
@@ -243,7 +246,10 @@ pub fn force_restore_max() {
     b.current_concurrent = b.max_concurrent;
     b.recent_window.clear();
     b.available_permits = b.max_concurrent;
-    info!("ParallelismBudget: 强制恢复到最大并行度 {}", b.max_concurrent);
+    info!(
+        "ParallelismBudget: 强制恢复到最大并行度 {}",
+        b.max_concurrent
+    );
 }
 
 // R9-IMPROVE-026 (PARALLELISM-BUDGET-001): 真正的 Semaphore 风格 API
@@ -316,7 +322,11 @@ pub fn available_permits() -> usize {
 pub fn batch_tool_calls<T: Clone>(calls: &[T]) -> Vec<Vec<T>> {
     let concurrent = current_concurrent();
     if concurrent == 0 || calls.is_empty() {
-        return if calls.is_empty() { vec![] } else { vec![calls.to_vec()] };
+        return if calls.is_empty() {
+            vec![]
+        } else {
+            vec![calls.to_vec()]
+        };
     }
 
     calls
@@ -451,7 +461,10 @@ mod tests {
         force_restore_max();
         let snap = snapshot();
         assert_eq!(snap.current_concurrent, 5);
-        assert_eq!(snap.recent_success_rate, 1.0, "清空窗口后成功率应回落到 1.0");
+        assert_eq!(
+            snap.recent_success_rate, 1.0,
+            "清空窗口后成功率应回落到 1.0"
+        );
         assert_eq!(snap.recent_samples, 0, "清空窗口后样本数应为 0");
     }
 
@@ -466,7 +479,10 @@ mod tests {
         }
         let snap = snapshot();
         assert_eq!(snap.recent_samples, WINDOW_SIZE);
-        assert!((snap.recent_success_rate - 1.0).abs() < 1e-9, "全成功时成功率应为 1.0");
+        assert!(
+            (snap.recent_success_rate - 1.0).abs() < 1e-9,
+            "全成功时成功率应为 1.0"
+        );
 
         // 推入 50 个失败，应弹出 50 个成功
         for _ in 0..50 {
@@ -475,7 +491,10 @@ mod tests {
         let snap = snapshot();
         assert_eq!(snap.recent_samples, WINDOW_SIZE, "窗口大小应保持不变");
         // 50 成功 + 50 失败 = 0.5 成功率
-        assert!((snap.recent_success_rate - 0.5).abs() < 1e-9, "50% 成功率期望");
+        assert!(
+            (snap.recent_success_rate - 0.5).abs() < 1e-9,
+            "50% 成功率期望"
+        );
     }
 
     #[test]
@@ -489,7 +508,10 @@ mod tests {
         let snap = snapshot();
         // 滑动窗口固定为 WINDOW_SIZE，不会超过
         assert_eq!(snap.recent_samples, WINDOW_SIZE, "窗口应保持固定大小");
-        assert!((snap.recent_success_rate - 1.0).abs() < 1e-9, "全成功时成功率应为 1.0");
+        assert!(
+            (snap.recent_success_rate - 1.0).abs() < 1e-9,
+            "全成功时成功率应为 1.0"
+        );
     }
 
     // R9-IMPROVE-026: Semaphore 风格 API 测试

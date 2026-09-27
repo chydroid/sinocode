@@ -20,11 +20,11 @@ use cncoder_models::types::{
 };
 use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::types::{RiskLevel, Tool, ToolCategory};
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use futures::FutureExt;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -99,9 +99,51 @@ const SUBAGENT_BUDGET_DENOMINATOR: usize = 5;
 /// 每个子代理拥有独立上下文，不再多个子代理挤用父代理预算；
 /// 余下 20% 留给收尾推理与工具返回，降低触顶失败概率。
 pub fn compute_subagent_token_budget(context_window: usize) -> usize {
-    context_window
-        .saturating_mul(SUBAGENT_BUDGET_NUMERATOR)
-        / SUBAGENT_BUDGET_DENOMINATOR
+    context_window.saturating_mul(SUBAGENT_BUDGET_NUMERATOR) / SUBAGENT_BUDGET_DENOMINATOR
+}
+
+/// v1.0.394：run_subagents_parallel 扁平参数容错。
+///
+/// 今晚会话实测：弱模型连续 3 次把单个子任务的 `description` / `prompt` /
+/// `agent_type` 直接放在参数顶层（漏包 `tasks` 数组），全部 InvalidArguments，
+/// 第 4 次才成功，白白消耗 4 轮上下文与工具往返。
+///
+/// 检测「顶层含非空 prompt 且无任何 tasks 类键」的形态，自动包装成单元素
+/// `tasks` 数组；无法识别时返回 None，由调用方报缺参错误。
+pub fn normalize_flat_subagent_args(args: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let obj = args.as_object()?;
+    const TASKS_KEYS: [&str; 5] = [
+        "tasks",
+        "task_list",
+        "subtasks",
+        "parameter_tasks",
+        "parameter=tasks",
+    ];
+    if TASKS_KEYS.iter().any(|k| obj.contains_key(*k)) {
+        return None;
+    }
+    let prompt = obj.get("prompt")?.as_str()?;
+    if prompt.trim().is_empty() {
+        return None;
+    }
+    let mut task = serde_json::Map::new();
+    task.insert(
+        "prompt".to_string(),
+        serde_json::Value::String(prompt.to_string()),
+    );
+    if let Some(description) = obj.get("description").and_then(|v| v.as_str()) {
+        task.insert(
+            "description".to_string(),
+            serde_json::Value::String(description.to_string()),
+        );
+    }
+    if let Some(agent_type) = obj.get("agent_type").and_then(|v| v.as_str()) {
+        task.insert(
+            "agent_type".to_string(),
+            serde_json::Value::String(agent_type.to_string()),
+        );
+    }
+    Some(vec![serde_json::Value::Object(task)])
 }
 
 /// 子代理触顶时保全"阶段性结论"的最小正文长度（字符）。
@@ -444,10 +486,7 @@ impl ActiveAgentGuard {
             let mut agents = active_agents.write().await;
             agents.push(agent);
         }
-        Self {
-            active_agents,
-            id,
-        }
+        Self { active_agents, id }
     }
 }
 
@@ -700,12 +739,14 @@ impl SubagentManager {
 
     /// 设置当前嵌套深度
     pub fn set_nesting_depth(&self, level: u32) {
-        self.current_nesting_depth.store(level, std::sync::atomic::Ordering::Relaxed);
+        self.current_nesting_depth
+            .store(level, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// 获取当前嵌套深度
     pub fn get_nesting_depth(&self) -> u32 {
-        self.current_nesting_depth.load(std::sync::atomic::Ordering::Relaxed)
+        self.current_nesting_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 设置 Fork 模式使用的 worker 可执行文件路径。
@@ -724,7 +765,11 @@ impl SubagentManager {
     /// 会检查：
     /// 1. 活跃子代理数量是否超过最大并行数
     /// 2. 嵌套深度是否超过最大限制
-    pub async fn execute(&self, config: SubagentConfig, task: String) -> CoreResult<SubagentResult> {
+    pub async fn execute(
+        &self,
+        config: SubagentConfig,
+        task: String,
+    ) -> CoreResult<SubagentResult> {
         // R7-BUG-005 修复：优先使用外部指定的 id（execute_parallel 预生成），
         // 否则内部生成。让 execute_parallel 能精准识别本批次启动的代理。
         let id = config
@@ -821,7 +866,10 @@ impl SubagentManager {
                 }
                 info!(
                     "子代理 [{}] 完成，迭代 {} 次，耗时 {}ms，输出 {} 字符",
-                    id, iterations, duration_ms, output.chars().count()
+                    id,
+                    iterations,
+                    duration_ms,
+                    output.chars().count()
                 );
                 let result = SubagentResult {
                     id: id.clone(),
@@ -860,7 +908,6 @@ impl SubagentManager {
             }
         }
     }
-
 
     /// 并行执行多个子代理（使用管理器自身路由器；新代码请用 execute_parallel_with_router）
     pub async fn execute_parallel(
@@ -960,7 +1007,10 @@ impl SubagentManager {
             .map(|(config, _)| (config.id.clone().unwrap_or_default(), config.name.clone()))
             .collect();
 
-        info!("并行启动 {} 个子代理（可用槽位: {}）", total, available_slots);
+        info!(
+            "并行启动 {} 个子代理（可用槽位: {}）",
+            total, available_slots
+        );
 
         for (seq, (config, task)) in tasks.into_iter().enumerate() {
             // 克隆 Arc 引用，每个子代理共享同一个 provider 和 executor
@@ -1120,9 +1170,7 @@ impl SubagentManager {
             let mut zombie_count = 0usize;
             for agent in agents.iter_mut() {
                 // 仅处理本批次的代理
-                if batch_ids.contains(&agent.id)
-                    && agent.status == SubagentStatus::Running
-                {
+                if batch_ids.contains(&agent.id) && agent.status == SubagentStatus::Running {
                     agent.status = SubagentStatus::Failed;
                     zombie_count += 1;
                 }
@@ -1183,14 +1231,20 @@ impl SubagentManager {
             };
 
             if let Some(parent_id) = &agent.parent_id {
-                children_map.entry(parent_id.clone()).or_default().push(node);
+                children_map
+                    .entry(parent_id.clone())
+                    .or_default()
+                    .push(node);
             } else {
                 roots.push(node);
             }
         }
 
         // 填充子节点
-        fn fill_children(node: &mut AgentTreeNode, children_map: &HashMap<String, Vec<AgentTreeNode>>) {
+        fn fill_children(
+            node: &mut AgentTreeNode,
+            children_map: &HashMap<String, Vec<AgentTreeNode>>,
+        ) {
             if let Some(children) = children_map.get(&node.id) {
                 node.children = children.clone();
                 for child in node.children.iter_mut() {
@@ -1289,7 +1343,9 @@ impl SubagentManager {
                 name: "code_reviewer".to_string(),
                 description: "优先级代码审查代理，按 P0-P3 分级输出审查发现".to_string(),
                 permission: SubagentPermission::ReadOnly,
-                system_prompt_prefix: Some(crate::code_review::CODE_REVIEW_SYSTEM_PROMPT.to_string()),
+                system_prompt_prefix: Some(
+                    crate::code_review::CODE_REVIEW_SYSTEM_PROMPT.to_string(),
+                ),
                 max_iterations: 100,
                 max_tokens: GENERAL_MAX_TOKENS_FALLBACK,
                 allowed_tools: Some(readonly_subagent_toolset()),
@@ -1309,7 +1365,11 @@ impl SubagentManager {
     ///
     /// 自动增加嵌套深度并设置父代理 ID。
     /// 当子代理需要派生出下级子代理时使用此方法。
-    pub fn create_nested_config(&self, parent_id: &str, mut config: SubagentConfig) -> CoreResult<SubagentConfig> {
+    pub fn create_nested_config(
+        &self,
+        parent_id: &str,
+        mut config: SubagentConfig,
+    ) -> CoreResult<SubagentConfig> {
         let new_level = config.nesting_level + 1;
         if new_level > MAX_NESTING_DEPTH {
             return Err(CoreError::Internal(format!(
@@ -1343,9 +1403,7 @@ impl SubagentManager {
                 info!("子代理 [{}] 使用 Fork 模式执行", id);
                 self.run_agent_loop_fork(id, config, task).await
             }
-            SubagentExecutionMode::Inline => {
-                self.run_agent_loop_inline(id, config, task).await
-            }
+            SubagentExecutionMode::Inline => self.run_agent_loop_inline(id, config, task).await,
         }
     }
 
@@ -1366,7 +1424,11 @@ impl SubagentManager {
 
         // ── 1. 序列化 SubagentConfig 到临时文件 ──
         let temp_dir = std::env::temp_dir();
-        let config_path = temp_dir.join(format!("cncoder-subagent-{}-{}.json", id, uuid::Uuid::new_v4()));
+        let config_path = temp_dir.join(format!(
+            "cncoder-subagent-{}-{}.json",
+            id,
+            uuid::Uuid::new_v4()
+        ));
         {
             let config_json = serde_json::to_vec(config)
                 .map_err(|e| CoreError::Internal(format!("序列化 SubagentConfig 失败: {}", e)))?;
@@ -1461,13 +1523,16 @@ impl SubagentManager {
             );
         }
 
-        let last_line = stdout.lines().rfind(|l| !l.trim().is_empty()).ok_or_else(|| {
-            CoreError::Internal(format!(
-                "子代理 [{}] worker stdout 为空，stderr: {}",
-                id,
-                stderr.chars().take(500).collect::<String>()
-            ))
-        })?;
+        let last_line = stdout
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .ok_or_else(|| {
+                CoreError::Internal(format!(
+                    "子代理 [{}] worker stdout 为空，stderr: {}",
+                    id,
+                    stderr.chars().take(500).collect::<String>()
+                ))
+            })?;
 
         let subagent_result: SubagentResult = serde_json::from_str(last_line).map_err(|e| {
             CoreError::Internal(format!(
@@ -1482,7 +1547,9 @@ impl SubagentManager {
             return Err(CoreError::Internal(format!(
                 "子代理 [{}] 执行失败: {}",
                 id,
-                subagent_result.error.unwrap_or_else(|| "未知错误".to_string())
+                subagent_result
+                    .error
+                    .unwrap_or_else(|| "未知错误".to_string())
             )));
         }
 
@@ -1564,7 +1631,9 @@ impl SubagentManager {
     /// 三个子代理首轮空响应即报"成功"，无任何发现/落盘）。
     async fn collect_subagent_stream(
         mut stream: Box<
-            dyn futures::Stream<Item = cncoder_models::error::ModelResult<ChatStreamChunk>> + Unpin + Send,
+            dyn futures::Stream<Item = cncoder_models::error::ModelResult<ChatStreamChunk>>
+                + Unpin
+                + Send,
         >,
         model: String,
     ) -> cncoder_models::error::ModelResult<(ChatResponse, bool)> {
@@ -1582,8 +1651,7 @@ impl SubagentManager {
         // 旧实现裸 await stream.next() 只能等外层整体超时/worker 总超时熔断；
         // 现在任意两个 chunk 之间超过 SUBAGENT_CHUNK_IDLE_SECS 即判定流式中断，
         // 提前失败释放预算（持续吐 chunk 的长推理不受影响）。
-        let idle_timeout =
-            std::time::Duration::from_secs(SUBAGENT_CHUNK_IDLE_SECS);
+        let idle_timeout = std::time::Duration::from_secs(SUBAGENT_CHUNK_IDLE_SECS);
         loop {
             let next = tokio::time::timeout(idle_timeout, stream.next()).await;
             let chunk_result = match next {
@@ -1609,7 +1677,10 @@ impl SubagentManager {
                     content.push_str(&text);
                 }
                 if delta.thinking.as_deref().is_some_and(|s| !s.is_empty())
-                    || delta.reasoning_content.as_deref().is_some_and(|s| !s.is_empty())
+                    || delta
+                        .reasoning_content
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty())
                 {
                     had_thinking = true;
                 }
@@ -1690,7 +1761,7 @@ impl SubagentManager {
             ChatMessage::system(
                 "你是被父会话调度的子代理（subagent），不是独立新会话。\
                  专注完成分配给你的具体任务，不要重复父会话已完成的步骤；\
-                 完成后简要返回结果，后续由父会话决定。"
+                 完成后简要返回结果，后续由父会话决定。",
             ),
             ChatMessage::user(task),
         ];
@@ -1738,10 +1809,7 @@ impl SubagentManager {
         loop {
             // 总执行超时检查（与 Fork 模式一致，防止长任务无限挂起）
             if run_start.elapsed().as_secs() >= total_timeout_secs {
-                warn!(
-                    "子代理 [{}] 执行超时（{}s），终止",
-                    id, total_timeout_secs
-                );
+                warn!("子代理 [{}] 执行超时（{}s），终止", id, total_timeout_secs);
                 return Err(CoreError::Internal(format!(
                     "子代理 [{}] 执行超时（{}s）",
                     id, total_timeout_secs
@@ -1750,10 +1818,7 @@ impl SubagentManager {
 
             // 检查迭代次数限制
             if iterations >= config.max_iterations {
-                warn!(
-                    "子代理 [{}] 达到最大迭代次数 {}",
-                    id, config.max_iterations
-                );
+                warn!("子代理 [{}] 达到最大迭代次数 {}", id, config.max_iterations);
                 limit_reason = Some("迭代次数上限");
                 break;
             }
@@ -1871,8 +1936,7 @@ impl SubagentManager {
             // 统计 Token 使用（使用 saturating_add 防止溢出）
             // v1.0.392：按账单口径分别累计输入（Anthropic 含缓存三块）/输出
             let provider_type = self.provider.provider_type();
-            let billed_input =
-                response.usage.billable_input_tokens(provider_type.clone()) as usize;
+            let billed_input = response.usage.billable_input_tokens(provider_type.clone()) as usize;
             total_input_tokens = total_input_tokens.saturating_add(billed_input);
             total_output_tokens =
                 total_output_tokens.saturating_add(response.usage.completion_tokens as usize);
@@ -2050,16 +2114,14 @@ impl SubagentManager {
         // 就作为"不完整结论"成功返回并醒目标注截断，让父代理能利用已有成果而不是
         // 从零重查；只有完全没有留下任何正文时才判失败。
         let partial_output = self.collect_partial_findings(&messages);
-        let final_output = partial_output
-            .clone()
-            .unwrap_or_else(|| {
-                messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == "assistant")
-                    .map(|m| m.content.as_text())
-                    .unwrap_or_default()
-            });
+        let final_output = partial_output.clone().unwrap_or_else(|| {
+            messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "assistant")
+                .map(|m| m.content.as_text())
+                .unwrap_or_default()
+        });
 
         // v1.0.327：达到迭代/token 上限但没有任何正文产出时，不能报成功——
         // 父代理会据此误以为子代理已完成审查/修复。返回明确失败，由父代理决定重试或亲自处理。
@@ -2081,8 +2143,13 @@ impl SubagentManager {
             if let Some(reason) = limit_reason {
                 warn!(
                     "子代理 [{}] 达到{reason}，保全阶段性结论（{} 字符，迭代 {}/{}，token {}/{}）",
-                    id, final_output.chars().count(), iterations, config.max_iterations,
-                    total_tokens, config.max_tokens, reason = reason,
+                    id,
+                    final_output.chars().count(),
+                    iterations,
+                    config.max_iterations,
+                    total_tokens,
+                    config.max_tokens,
+                    reason = reason,
                 );
                 return Ok((
                     format!(
@@ -2217,30 +2284,46 @@ impl SubagentManager {
     /// 子代理仅持有单一 provider，若父代理传入的模型不在该 provider 的
     /// `available_models` 列表中，API 会返回 HTTP 406 "model_not_found"。
     /// 现在统一在 `select_model` 中校验，不可用时回退到 provider 的默认模型。
-    fn select_model(&self, strategy: &ModelSelectionStrategy, task_description: &str) -> (String, String) {
+    fn select_model(
+        &self,
+        strategy: &ModelSelectionStrategy,
+        task_description: &str,
+    ) -> (String, String) {
         let (provider_name, model_name) = match strategy {
             ModelSelectionStrategy::SameAsParent => {
                 (self.default_provider.clone(), self.default_model.clone())
             }
             ModelSelectionStrategy::Fixed { model, provider } => {
-                let provider = provider.clone().unwrap_or_else(|| self.default_provider.clone());
+                let provider = provider
+                    .clone()
+                    .unwrap_or_else(|| self.default_provider.clone());
                 (provider, model.clone())
             }
-            ModelSelectionStrategy::Auto { simple_model, medium_model, complex_model } => {
+            ModelSelectionStrategy::Auto {
+                simple_model,
+                medium_model,
+                complex_model,
+            } => {
                 let complexity = self.estimate_complexity(task_description);
                 match complexity {
                     TaskComplexity::Simple => {
-                        let model = simple_model.clone().unwrap_or_else(|| self.default_model.clone());
+                        let model = simple_model
+                            .clone()
+                            .unwrap_or_else(|| self.default_model.clone());
                         info!("子代理自动选模型: 复杂度=Simple, 模型={}", model);
                         (self.default_provider.clone(), model)
                     }
                     TaskComplexity::Medium => {
-                        let model = medium_model.clone().unwrap_or_else(|| self.default_model.clone());
+                        let model = medium_model
+                            .clone()
+                            .unwrap_or_else(|| self.default_model.clone());
                         info!("子代理自动选模型: 复杂度=Medium, 模型={}", model);
                         (self.default_provider.clone(), model)
                     }
                     TaskComplexity::Complex => {
-                        let model = complex_model.clone().unwrap_or_else(|| self.default_model.clone());
+                        let model = complex_model
+                            .clone()
+                            .unwrap_or_else(|| self.default_model.clone());
                         info!("子代理自动选模型: 复杂度=Complex, 模型={}", model);
                         (self.default_provider.clone(), model)
                     }
@@ -2270,16 +2353,21 @@ impl SubagentManager {
             let fallback_from_provider = if let Some(router) = &self.router {
                 // 有路由器：通过 provider_name 在路由器里找对应 provider 的 default_model
                 if !provider_name.is_empty() {
-                    router.get_provider(&provider_name).map(|p| {
-                        p.config().default_model.clone()
-                    }).filter(|m| !m.is_empty())
+                    router
+                        .get_provider(&provider_name)
+                        .map(|p| p.config().default_model.clone())
+                        .filter(|m| !m.is_empty())
                 } else {
                     None
                 }
             } else {
                 // 无路由器：直接用固定 provider 的 default_model
                 let dm = self.provider.default_model().to_string();
-                if dm.is_empty() { None } else { Some(dm) }
+                if dm.is_empty() {
+                    None
+                } else {
+                    Some(dm)
+                }
             };
             let fallback_from_self = Some(self.default_model.clone()).filter(|m| !m.is_empty());
 
@@ -2287,7 +2375,10 @@ impl SubagentManager {
                 fallback_from_router,
                 fallback_from_provider,
                 fallback_from_self,
-            ].into_iter().flatten().collect();
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
 
             for fb in fallbacks {
                 if fb != model_name && !fb.is_empty() {
@@ -2367,14 +2458,25 @@ impl SubagentManager {
         ];
         // 任务规模信号词（命中即为复杂度强信号）
         const SCALE_KEYWORDS: &[&str] = &[
-            "所有", "整个", "全部", "跨模块", "多个模块", "全面", "彻底",
-            "all", "entire", "whole", "across modules", "multiple files",
-            "comprehensive", "throughout",
+            "所有",
+            "整个",
+            "全部",
+            "跨模块",
+            "多个模块",
+            "全面",
+            "彻底",
+            "all",
+            "entire",
+            "whole",
+            "across modules",
+            "multiple files",
+            "comprehensive",
+            "throughout",
         ];
         // 否定词（中英文），用于过滤被否定的关键词
         const NEGATION_WORDS: &[&str] = &[
-            "不", "无需", "不要", "不用", "并非", "没有", "避免",
-            "don't", "no need", "without", "not", "never", "avoid",
+            "不", "无需", "不要", "不用", "并非", "没有", "避免", "don't", "no need", "without",
+            "not", "never", "avoid",
         ];
 
         // 检测某个关键词命中是否处于否定语境（关键词前 8 字符内出现否定词）
@@ -2464,20 +2566,15 @@ impl SubagentManager {
             SubagentPermission::ReadOnly => {
                 "\n\n你只有只读权限，不能修改任何文件；任务需要改文件时说明要改什么即可，不要执行。"
             }
-            SubagentPermission::RestrictedWrite(dirs) => {
-                &format!(
-                    "\n\n你只能在以下目录修改文件：{}；其他目录只读。",
-                    dirs.join(", ")
-                )
-            }
+            SubagentPermission::RestrictedWrite(dirs) => &format!(
+                "\n\n你只能在以下目录修改文件：{}；其他目录只读。",
+                dirs.join(", ")
+            ),
             SubagentPermission::FullAccess => "",
         };
 
         // 拼接自定义前缀
-        let prefix = config
-            .system_prompt_prefix
-            .as_deref()
-            .unwrap_or("");
+        let prefix = config.system_prompt_prefix.as_deref().unwrap_or("");
 
         if prefix.is_empty() {
             format!("{}{}", type_prompt, permission_prompt)
@@ -2519,11 +2616,7 @@ impl SubagentManager {
     /// 执行黑板工具（blackboard_read / blackboard_write）
     ///
     /// 黑板工具不经过 ToolExecutor，直接操作共享黑板。
-    async fn execute_blackboard_tool(
-        &self,
-        tool_name: &str,
-        args: &serde_json::Value,
-    ) -> String {
+    async fn execute_blackboard_tool(&self, tool_name: &str, args: &serde_json::Value) -> String {
         match tool_name {
             "blackboard_read" => {
                 let key = args.get("key").and_then(|v| v.as_str());
@@ -2545,14 +2638,8 @@ impl SubagentManager {
                 }
             }
             "blackboard_write" => {
-                let key = args
-                    .get("key")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let value = args
-                    .get("value")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let value = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
                 self.blackboard.write(key, value.to_string()).await;
                 format!("已写入黑板: {}={}", key, value)
             }
@@ -2561,7 +2648,12 @@ impl SubagentManager {
     }
 
     /// 检查工具调用是否被权限允许
-    fn check_permission(&self, config: &SubagentConfig, tool_name: &str, args: &serde_json::Value) -> CoreResult<()> {
+    fn check_permission(
+        &self,
+        config: &SubagentConfig,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> CoreResult<()> {
         match &config.permission {
             SubagentPermission::ReadOnly => {
                 // 只读代理：只允许低风险工具
@@ -2588,16 +2680,21 @@ impl SubagentManager {
                         //    但实际落在 src/，可逃逸沙箱。
                         // 2. canonicalize 在文件不存在时失败回退到未规范化路径，fallback 不安全。
                         // 3. 模型生成的路径不应包含 `..`，与 executor.rs 和 permission.rs 保持一致。
-                        if path.components().any(|c| c == std::path::Component::ParentDir) {
+                        if path
+                            .components()
+                            .any(|c| c == std::path::Component::ParentDir)
+                        {
                             return Err(CoreError::ToolError(format!(
                                 "受限写入子代理拒绝包含 '..' 的路径（防止沙箱逃逸）: {}",
                                 path_str
                             )));
                         }
-                        let canonical_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        let canonical_path =
+                            std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                         let in_allowed_dir = allowed_dirs.iter().any(|dir| {
                             let dir_path = std::path::PathBuf::from(dir);
-                            let canonical_dir = std::fs::canonicalize(&dir_path).unwrap_or_else(|_| dir_path.clone());
+                            let canonical_dir = std::fs::canonicalize(&dir_path)
+                                .unwrap_or_else(|_| dir_path.clone());
                             canonical_path.starts_with(&canonical_dir)
                         });
                         if !in_allowed_dir {
@@ -2611,7 +2708,8 @@ impl SubagentManager {
                 // 命令执行类工具不允许
                 if Self::is_command_tool(tool_name) {
                     return Err(CoreError::ToolError(format!(
-                        "受限写入子代理不允许执行命令: '{}'", tool_name
+                        "受限写入子代理不允许执行命令: '{}'",
+                        tool_name
                     )));
                 }
                 // 高风险工具也不允许
@@ -2742,6 +2840,51 @@ mod tests {
     use cncoder_tools::registry::ToolRegistry;
     use cncoder_tools::types::ToolContext;
 
+    /// v1.0.394：扁平参数（顶层 description/prompt/agent_type）自动包装
+    #[test]
+    fn test_normalize_flat_subagent_args_wraps_flat() {
+        let args = serde_json::json!({
+            "description": "调研压缩逻辑",
+            "prompt": "请阅读 context.rs 并总结压缩管线",
+            "agent_type": "explore"
+        });
+        let wrapped = normalize_flat_subagent_args(&args).expect("扁平参数应被识别");
+        assert_eq!(wrapped.len(), 1);
+        let task = &wrapped[0];
+        assert_eq!(task["prompt"], "请阅读 context.rs 并总结压缩管线");
+        assert_eq!(task["description"], "调研压缩逻辑");
+        assert_eq!(task["agent_type"], "explore");
+    }
+
+    /// v1.0.394：只有 prompt 也能包装，缺省字段交给后续默认值逻辑
+    #[test]
+    fn test_normalize_flat_subagent_args_prompt_only() {
+        let args = serde_json::json!({ "prompt": "做一件事" });
+        let wrapped = normalize_flat_subagent_args(&args).expect("应识别");
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!(wrapped[0]["prompt"], "做一件事");
+        assert!(wrapped[0].get("agent_type").is_none());
+    }
+
+    /// v1.0.394：已有 tasks 键（即使形态错误）/空 prompt/非对象 均不包装
+    #[test]
+    fn test_normalize_flat_subagent_args_rejects() {
+        assert!(normalize_flat_subagent_args(&serde_json::json!({
+            "tasks": [{"prompt": "x"}]
+        }))
+        .is_none());
+        assert!(normalize_flat_subagent_args(&serde_json::json!({
+            "tasks": "not-an-array"
+        }))
+        .is_none());
+        assert!(normalize_flat_subagent_args(&serde_json::json!({
+            "prompt": "   "
+        }))
+        .is_none());
+        assert!(normalize_flat_subagent_args(&serde_json::json!(["a", "b"])).is_none());
+        assert!(normalize_flat_subagent_args(&serde_json::json!({})).is_none());
+    }
+
     /// 测试用的 Mock 模型提供商
     struct MockProvider {
         config: ProviderConfig,
@@ -2763,7 +2906,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ModelProvider for MockProvider {
-        async fn chat(&self, _request: ChatRequest) -> cncoder_models::error::ModelResult<ChatResponse> {
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+        ) -> cncoder_models::error::ModelResult<ChatResponse> {
             // 返回简单的文本回复
             Ok(ChatResponse {
                 id: "mock-id".to_string(),
@@ -2807,7 +2953,10 @@ mod tests {
         assert_eq!(SubagentType::Explore.to_string(), "explore");
         assert_eq!(SubagentType::Plan.to_string(), "plan");
         assert_eq!(SubagentType::General.to_string(), "general");
-        assert_eq!(SubagentType::Custom("review".to_string()).to_string(), "custom_review");
+        assert_eq!(
+            SubagentType::Custom("review".to_string()).to_string(),
+            "custom_review"
+        );
     }
 
     #[test]
@@ -2876,7 +3025,10 @@ mod tests {
         assert_eq!(configs.len(), 4);
 
         // Explore 配置
-        let explore = configs.iter().find(|c| c.agent_type == SubagentType::Explore).unwrap();
+        let explore = configs
+            .iter()
+            .find(|c| c.agent_type == SubagentType::Explore)
+            .unwrap();
         assert_eq!(explore.name, "explore");
         assert_eq!(explore.permission, SubagentPermission::ReadOnly);
         assert_eq!(explore.max_iterations, EXPLORE_MAX_ITERATIONS);
@@ -2902,14 +3054,20 @@ mod tests {
         }
 
         // Plan 配置
-        let plan = configs.iter().find(|c| c.agent_type == SubagentType::Plan).unwrap();
+        let plan = configs
+            .iter()
+            .find(|c| c.agent_type == SubagentType::Plan)
+            .unwrap();
         assert_eq!(plan.name, "plan");
         assert_eq!(plan.permission, SubagentPermission::ReadOnly);
         assert_eq!(plan.max_iterations, PLAN_MAX_ITERATIONS);
         assert_eq!(plan.max_tokens, PLAN_MAX_TOKENS);
 
         // General 配置
-        let general = configs.iter().find(|c| c.agent_type == SubagentType::General).unwrap();
+        let general = configs
+            .iter()
+            .find(|c| c.agent_type == SubagentType::General)
+            .unwrap();
         assert_eq!(general.name, "general");
         assert_eq!(general.permission, SubagentPermission::FullAccess);
         assert_eq!(general.max_iterations, GENERAL_MAX_ITERATIONS);
@@ -3097,10 +3255,7 @@ mod tests {
         let manager = create_test_manager();
         let config = SubagentConfig {
             agent_type: SubagentType::Explore,
-            allowed_tools: Some(vec![
-                "read_file".to_string(),
-                "search_files".to_string(),
-            ]),
+            allowed_tools: Some(vec!["read_file".to_string(), "search_files".to_string()]),
             ..Default::default()
         };
         let tools = manager.filter_tools(&config);
@@ -3138,12 +3293,20 @@ mod tests {
         let empty_args = serde_json::json!({});
 
         // 只读代理允许低风险工具
-        assert!(manager.check_permission(&config, "read_file", &empty_args).is_ok());
-        assert!(manager.check_permission(&config, "search_files", &empty_args).is_ok());
+        assert!(manager
+            .check_permission(&config, "read_file", &empty_args)
+            .is_ok());
+        assert!(manager
+            .check_permission(&config, "search_files", &empty_args)
+            .is_ok());
 
         // 只读代理不允许中风险及以上工具
-        assert!(manager.check_permission(&config, "write_file", &empty_args).is_err());
-        assert!(manager.check_permission(&config, "run_command", &empty_args).is_err());
+        assert!(manager
+            .check_permission(&config, "write_file", &empty_args)
+            .is_err());
+        assert!(manager
+            .check_permission(&config, "run_command", &empty_args)
+            .is_err());
     }
 
     #[test]
@@ -3156,16 +3319,32 @@ mod tests {
         };
 
         // 限制写入代理允许低风险工具
-        assert!(manager.check_permission(&config, "read_file", &serde_json::json!({})).is_ok());
+        assert!(manager
+            .check_permission(&config, "read_file", &serde_json::json!({}))
+            .is_ok());
 
         // 限制写入代理允许修改允许目录内的文件
-        assert!(manager.check_permission(&config, "write_file", &serde_json::json!({"file_path": "/src/main.rs"})).is_ok());
+        assert!(manager
+            .check_permission(
+                &config,
+                "write_file",
+                &serde_json::json!({"file_path": "/src/main.rs"})
+            )
+            .is_ok());
 
         // 限制写入代理不允许修改允许目录外的文件
-        assert!(manager.check_permission(&config, "write_file", &serde_json::json!({"file_path": "/etc/config.toml"})).is_err());
+        assert!(manager
+            .check_permission(
+                &config,
+                "write_file",
+                &serde_json::json!({"file_path": "/etc/config.toml"})
+            )
+            .is_err());
 
         // 限制写入代理不允许执行命令
-        assert!(manager.check_permission(&config, "run_command", &serde_json::json!({})).is_err());
+        assert!(manager
+            .check_permission(&config, "run_command", &serde_json::json!({}))
+            .is_err());
     }
 
     #[test]
@@ -3180,9 +3359,15 @@ mod tests {
         let empty_args = serde_json::json!({});
 
         // 完全权限允许所有工具
-        assert!(manager.check_permission(&config, "read_file", &empty_args).is_ok());
-        assert!(manager.check_permission(&config, "write_file", &empty_args).is_ok());
-        assert!(manager.check_permission(&config, "run_command", &empty_args).is_ok());
+        assert!(manager
+            .check_permission(&config, "read_file", &empty_args)
+            .is_ok());
+        assert!(manager
+            .check_permission(&config, "write_file", &empty_args)
+            .is_ok());
+        assert!(manager
+            .check_permission(&config, "run_command", &empty_args)
+            .is_ok());
     }
 
     // ── 工具允许列表检查测试 ──
@@ -3306,7 +3491,10 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl ModelProvider for PanicProvider {
-        async fn chat(&self, _request: ChatRequest) -> cncoder_models::error::ModelResult<ChatResponse> {
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+        ) -> cncoder_models::error::ModelResult<ChatResponse> {
             panic!("PanicProvider: 模拟 worker 推理 panic");
         }
         fn provider_type(&self) -> ProviderType {
@@ -3330,7 +3518,10 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl ModelProvider for HangingProvider {
-        async fn chat(&self, _request: ChatRequest) -> cncoder_models::error::ModelResult<ChatResponse> {
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+        ) -> cncoder_models::error::ModelResult<ChatResponse> {
             // 远超 worker 总超时地挂住；测试中由外部 abort 触发取消
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             unreachable!("HangingProvider 不应在被 abort 后返回")
@@ -3356,7 +3547,10 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl ModelProvider for KeywordDelayedProvider {
-        async fn chat(&self, request: ChatRequest) -> cncoder_models::error::ModelResult<ChatResponse> {
+        async fn chat(
+            &self,
+            request: ChatRequest,
+        ) -> cncoder_models::error::ModelResult<ChatResponse> {
             let haystack: String = request
                 .messages
                 .iter()
@@ -3399,7 +3593,10 @@ mod tests {
             max_tokens: 5_000,
             ..Default::default()
         };
-        manager.execute(config, "正常任务".to_string()).await.unwrap();
+        manager
+            .execute(config, "正常任务".to_string())
+            .await
+            .unwrap();
         assert!(
             manager.list_active().await.is_empty(),
             "正常完成后不得残留 Running 槽位"
@@ -3422,10 +3619,7 @@ mod tests {
         let result = manager.execute(config, "panic 任务".to_string()).await;
         let outcome = result.expect("panic 被捕获后应返回 Ok(失败结果) 而非传播 panic");
         assert!(!outcome.success, "panic 必须判定为失败");
-        assert!(
-            outcome.error.is_some(),
-            "失败结果应携带 panic 错误信息"
-        );
+        assert!(outcome.error.is_some(), "失败结果应携带 panic 错误信息");
         assert!(
             manager.list_active().await.is_empty(),
             "panic 后 Running 槽位必须由守卫回收"
@@ -3447,11 +3641,8 @@ mod tests {
             max_tokens: 5_000,
             ..Default::default()
         };
-        let join = tokio::spawn(async move {
-            manager
-                .execute(config, "挂起任务 HANG".to_string())
-                .await
-        });
+        let join =
+            tokio::spawn(async move { manager.execute(config, "挂起任务 HANG".to_string()).await });
         // 等 worker 完成注册
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while active_handle.read().await.is_empty() && std::time::Instant::now() < deadline {
@@ -3508,7 +3699,8 @@ mod tests {
         let results = manager.execute_parallel(tasks).await.unwrap();
         assert_eq!(results.len(), 2);
         assert_eq!(
-            results[0].name, "slow_agent",
+            results[0].name,
+            "slow_agent",
             "结果必须按提交顺序归位，实际: {:?}",
             results.iter().map(|r| &r.name).collect::<Vec<_>>()
         );
@@ -3705,7 +3897,10 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl ModelProvider for EmptyProvider {
-            async fn chat(&self, _request: ChatRequest) -> cncoder_models::error::ModelResult<ChatResponse> {
+            async fn chat(
+                &self,
+                _request: ChatRequest,
+            ) -> cncoder_models::error::ModelResult<ChatResponse> {
                 Ok(ChatResponse {
                     id: "empty-id".to_string(),
                     model: "empty-model".to_string(),
@@ -3736,7 +3931,10 @@ mod tests {
             name: "empty-test".to_string(),
             ..Default::default()
         };
-        let result = manager.execute(config, "审查并修复所有 bug".to_string()).await.unwrap();
+        let result = manager
+            .execute(config, "审查并修复所有 bug".to_string())
+            .await
+            .unwrap();
         assert!(
             !result.success,
             "连续空响应必须判失败，不能冒充成功（output={:?}）",
@@ -3744,7 +3942,11 @@ mod tests {
         );
         assert!(result.output.trim().is_empty());
         let err = result.error.unwrap_or_default();
-        assert!(err.contains("未产出"), "失败原因应说明未产出，实际: {}", err);
+        assert!(
+            err.contains("未产出"),
+            "失败原因应说明未产出，实际: {}",
+            err
+        );
     }
 
     /// v1.0.325 回归：子代理持有父会话路由器时，模型可用性校验必须以路由器为准。
@@ -3795,24 +3997,48 @@ mod tests {
     #[test]
     fn test_estimate_complexity_simple() {
         let manager = create_test_manager();
-        assert_eq!(manager.estimate_complexity("查找所有 TODO 注释"), TaskComplexity::Simple);
-        assert_eq!(manager.estimate_complexity("列出项目中的文件"), TaskComplexity::Simple);
-        assert_eq!(manager.estimate_complexity("format the code"), TaskComplexity::Simple);
+        assert_eq!(
+            manager.estimate_complexity("查找所有 TODO 注释"),
+            TaskComplexity::Simple
+        );
+        assert_eq!(
+            manager.estimate_complexity("列出项目中的文件"),
+            TaskComplexity::Simple
+        );
+        assert_eq!(
+            manager.estimate_complexity("format the code"),
+            TaskComplexity::Simple
+        );
     }
 
     #[test]
     fn test_estimate_complexity_complex() {
         let manager = create_test_manager();
-        assert_eq!(manager.estimate_complexity("重构整个认证模块"), TaskComplexity::Complex);
-        assert_eq!(manager.estimate_complexity("设计新的架构方案"), TaskComplexity::Complex);
-        assert_eq!(manager.estimate_complexity("refactor the module"), TaskComplexity::Complex);
+        assert_eq!(
+            manager.estimate_complexity("重构整个认证模块"),
+            TaskComplexity::Complex
+        );
+        assert_eq!(
+            manager.estimate_complexity("设计新的架构方案"),
+            TaskComplexity::Complex
+        );
+        assert_eq!(
+            manager.estimate_complexity("refactor the module"),
+            TaskComplexity::Complex
+        );
     }
 
     #[test]
     fn test_estimate_complexity_medium() {
         let manager = create_test_manager();
-        assert_eq!(manager.estimate_complexity("修复登录页面的按钮样式问题"), TaskComplexity::Medium);
-        assert_eq!(manager.estimate_complexity("添加一个新的 API 端点"), TaskComplexity::Medium);
+        assert_eq!(
+            manager.estimate_complexity("修复登录页面的按钮样式问题"),
+            TaskComplexity::Medium
+        );
+        assert_eq!(
+            manager.estimate_complexity("添加一个新的 API 端点"),
+            TaskComplexity::Medium
+        );
     }
 
     // R9-IMPROVE-024 (SUBAGENT-002): 新增否定语境和规模信号测试
@@ -3971,12 +4197,9 @@ mod tests {
         token.cancel();
 
         // 等待任务完成，应该已经返回 true
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            handle,
-        )
-        .await
-        .expect("任务应在取消后立即完成");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("任务应在取消后立即完成");
         assert!(result.unwrap());
     }
 
@@ -4016,10 +4239,7 @@ mod tests {
 
         // 读取指定键
         let read_result = manager
-            .execute_blackboard_tool(
-                "blackboard_read",
-                &serde_json::json!({"key": "test_key"}),
-            )
+            .execute_blackboard_tool("blackboard_read", &serde_json::json!({"key": "test_key"}))
             .await;
         assert_eq!(read_result, "test_value");
 

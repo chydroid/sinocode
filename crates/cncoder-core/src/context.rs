@@ -23,11 +23,11 @@ use crate::compaction_event::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::token_counter::TokenCounter;
+use chrono::Utc;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::types::{
     ChatMessage, ChatRequest, FunctionCall, MessageContent, ToolCall, ToolDefinition, Usage,
 };
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
@@ -138,6 +138,52 @@ pub const SUMMARY_OUTPUT_MAX_TOKENS: u32 = 8_192;
 /// 借鉴 Reasonix `recentTailBudgetRatio = 0.16`：最近的对话原样保留，
 /// 更早的折叠进摘要；预算按窗口容量 16% 计算（下限 8K、上限 30K 护栏）。
 pub const RECENT_TAIL_BUDGET_RATIO: f64 = 0.16;
+
+// =============================================================================
+// v1.0.394：压缩死循环治理常量（今晚会话 22 连压实测）
+// =============================================================================
+/// 压缩后「最近原始对话」保留段预算占 compaction_threshold 的比例。
+///
+/// v1.0.394 前按窗口容量 16%（clamp 8K-30K）计算：在 100K 阈值 / 200K 窗口下
+/// 尾部就独占 30K token，加上 32K 上限的摘要与压缩续行消息，压缩后水位直接
+/// 落在 80% LLM 再压缩触发线上——这是「每轮一压、22 连压」的结构性原因。
+/// 改为按阈值 15%（clamp 4K-12K），保证压缩后留出 ≥55% 的工作余量。
+pub const RECENT_TAIL_THRESHOLD_RATIO: f64 = 0.15;
+pub const RECENT_TAIL_MIN_TOKENS: usize = 4_000;
+pub const RECENT_TAIL_MAX_TOKENS: usize = 12_000;
+
+/// LLM 压缩摘要的输出 token 绝对上限。
+///
+/// 旧公式 `0.8 × (容量 × 20%)` 在 200K 窗口下放行 32K token，实测摘要膨胀到
+/// 9K-15K 字符（≈14K-22K token），摘要本身成了上下文里最大的一块。6000 是
+/// 结构化进展摘要的充足预算（≈4000 汉字），再大只会复述工具输出。
+pub const COMPACTION_SUMMARY_MAX_TOKENS: u32 = 6_000;
+
+/// LLM 压缩摘要的字符硬上限（tokenizer 估算偏差的兜底）。
+/// 超长时在换行边界截断，绝不把超限摘要原样放回上下文。
+pub const COMPACTION_SUMMARY_MAX_CHARS: usize = 6_000;
+
+/// 压缩后确定性达标线：占 compaction_threshold 的比例。
+///
+/// 第 4 层 LLM 再压缩触发线是阈值的 80%，压缩后必须 ≤60%，
+/// 至少留出 20% 阈值的新增内容空间，否则立即再次触发压缩。
+pub const POST_COMPACTION_TARGET_RATIO: usize = 60;
+
+/// 压缩被判定为「无效」的水位线（≥70% 阈值）。无效后关闭 LLM 压缩，
+/// 本任务后续一律走确定性裁剪，避免再花一次 LLM 调用得到同样结果。
+pub const COMPACTION_INEFFECTIVE_RATIO: usize = 70;
+
+/// 压缩冷却闸门：距上次压缩新增 token 不足阈值 20% 时，
+/// 不再发起 LLM 压缩（仅做确定性裁剪）。
+pub const COMPACTION_COOLDOWN_DELTA_RATIO: usize = 20;
+
+/// 送入 LLM 摘要前，单条历史消息的最大字符数（防单条巨型输出主导摘要）。
+pub const COMPACTION_SERIALIZE_MSG_CAP_CHARS: usize = 4_000;
+
+/// 确定性天花板裁剪：保留段关键状态消息（todo/plan 等）的有界上限。
+/// v1.0.394 前这类消息完全豁免截断，子代理报告含 `[x]`/`[ ]` 标记时
+/// 可无限驻留上下文；改为有界豁免，既保状态又封顶。
+pub const CRITICAL_STATE_MSG_CHARS: usize = 12_000;
 
 // =============================================================================
 // Phase 1: 微压缩分级策略常量（借鉴 jcode + MiMo-Code）
@@ -312,11 +358,7 @@ fn process_imports(content: &str, base_dir: &Path, depth: u32) -> String {
                     }
                 }
                 Err(e) => {
-                    tracing::debug!(
-                        "导入路径不存在或无法访问: {} : {}",
-                        resolved.display(),
-                        e
-                    );
+                    tracing::debug!("导入路径不存在或无法访问: {} : {}", resolved.display(), e);
                     result.push_str(line);
                     result.push('\n');
                     continue;
@@ -331,11 +373,7 @@ fn process_imports(content: &str, base_dir: &Path, depth: u32) -> String {
                     continue;
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        "导入文件读取失败: {} : {}",
-                        resolved.display(),
-                        e
-                    );
+                    tracing::warn!("导入文件读取失败: {} : {}", resolved.display(), e);
                     result.push_str(line);
                     result.push('\n');
                     continue;
@@ -378,7 +416,8 @@ pub fn load_project_instructions_with_cwd(project_root: &Path, cwd: &Path) -> Op
     // 1. 全局指令
     if let Some(global_path) = find_global_instructions() {
         if let Ok(content) = std::fs::read_to_string(&global_path) {
-            let processed = process_imports(&content, global_path.parent().unwrap_or(Path::new(".")), 0);
+            let processed =
+                process_imports(&content, global_path.parent().unwrap_or(Path::new(".")), 0);
             total_size += processed.len();
             parts.push(("全局".to_string(), processed));
             debug!("加载全局指令: {}", global_path.display());
@@ -493,7 +532,9 @@ pub fn generate_init_instructions(project_root: &Path) -> CoreResult<String> {
         stack_items.push("- **包管理**: npm/yarn/pnpm");
     }
     // Python
-    if project_root.join("pyproject.toml").exists() || project_root.join("requirements.txt").exists() {
+    if project_root.join("pyproject.toml").exists()
+        || project_root.join("requirements.txt").exists()
+    {
         stack_items.push("- **语言**: Python");
         stack_items.push("- **包管理**: pip/poetry");
     }
@@ -630,7 +671,6 @@ pub struct TokenBudget {
     pub used: usize,
 
     // ---- 4 层压缩管线配置 ----
-
     /// 第 1 层：每条工具结果的最大字符数（超过则截断）
     /// 对标 Claude Code 的 applyToolResultBudget
     pub max_tool_result_chars: usize,
@@ -989,8 +1029,8 @@ impl PromptBuilder {
     /// 通过检查项目根目录中的配置文件来识别语言、框架和构建工具。
     /// 结果按项目路径缓存，避免每次构建提示时重复执行 20+ 次 stat 系统调用。
     pub fn detect_project_context(project_dir: &Path) -> String {
-        use std::sync::OnceLock;
         use std::collections::HashMap;
+        use std::sync::OnceLock;
         static CACHE: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
@@ -1178,7 +1218,8 @@ impl PromptBuilder {
         let tokens = TokenCounter::count_tokens(&content);
         self.budget.used += tokens;
         // 使用占位目录名，实际调用时可扩展
-        self.directory_instructions.push((".".to_string(), content.clone()));
+        self.directory_instructions
+            .push((".".to_string(), content.clone()));
         self.messages.push(PromptMessage {
             role: "user".to_string(),
             content,
@@ -1319,27 +1360,42 @@ impl PromptBuilder {
 
         // 沙箱配置（XML 结构化标签 — 借鉴 pi-app 的确定性结构化格式，提升 prefix cache 命中率）
         if !self.sandbox_config.is_empty() {
-            parts.push(format!("<sandbox_config>\n{}\n</sandbox_config>", self.sandbox_config));
+            parts.push(format!(
+                "<sandbox_config>\n{}\n</sandbox_config>",
+                self.sandbox_config
+            ));
         }
 
         // 开发者指令
         if !self.developer_instructions.is_empty() {
-            parts.push(format!("<developer_instructions>\n{}\n</developer_instructions>", self.developer_instructions));
+            parts.push(format!(
+                "<developer_instructions>\n{}\n</developer_instructions>",
+                self.developer_instructions
+            ));
         }
 
         // 项目指令
         if !self.project_instructions.is_empty() {
-            parts.push(format!("<project_instructions>\n{}\n</project_instructions>", self.project_instructions));
+            parts.push(format!(
+                "<project_instructions>\n{}\n</project_instructions>",
+                self.project_instructions
+            ));
         }
 
         // 目录指令
         for (dir, instructions) in &self.directory_instructions {
-            parts.push(format!("<directory_instructions path=\"{}\">\n{}\n</directory_instructions>", dir, instructions));
+            parts.push(format!(
+                "<directory_instructions path=\"{}\">\n{}\n</directory_instructions>",
+                dir, instructions
+            ));
         }
 
         // Skills 元数据
         if !self.skills_metadata.is_empty() {
-            parts.push(format!("<skills_metadata>\n{}\n</skills_metadata>", self.skills_metadata));
+            parts.push(format!(
+                "<skills_metadata>\n{}\n</skills_metadata>",
+                self.skills_metadata
+            ));
         }
 
         // 活跃规则
@@ -1351,13 +1407,19 @@ impl PromptBuilder {
         if let Some(ref project_dir) = self.project_dir {
             let project_context = Self::detect_project_context(project_dir);
             if !project_context.is_empty() {
-                parts.push(format!("<project_context>\n{}\n</project_context>", project_context.trim_end()));
+                parts.push(format!(
+                    "<project_context>\n{}\n</project_context>",
+                    project_context.trim_end()
+                ));
             }
         }
 
         // 仓库符号地图（帮助 Agent 快速理解项目结构）
         if !self.repo_map_summary.is_empty() {
-            parts.push(format!("<repo_map>\n{}\n</repo_map>", self.repo_map_summary));
+            parts.push(format!(
+                "<repo_map>\n{}\n</repo_map>",
+                self.repo_map_summary
+            ));
         }
 
         parts.join("\n\n")
@@ -1420,28 +1482,43 @@ impl PromptBuilder {
         }
 
         if !self.sandbox_config.is_empty() {
-            static_parts.push(format!("<sandbox_config>\n{}\n</sandbox_config>", self.sandbox_config));
+            static_parts.push(format!(
+                "<sandbox_config>\n{}\n</sandbox_config>",
+                self.sandbox_config
+            ));
         }
 
         if !self.developer_instructions.is_empty() {
-            static_parts.push(format!("<developer_instructions>\n{}\n</developer_instructions>", self.developer_instructions));
+            static_parts.push(format!(
+                "<developer_instructions>\n{}\n</developer_instructions>",
+                self.developer_instructions
+            ));
         }
 
         if !self.project_instructions.is_empty() {
-            static_parts.push(format!("<project_instructions>\n{}\n</project_instructions>", self.project_instructions));
+            static_parts.push(format!(
+                "<project_instructions>\n{}\n</project_instructions>",
+                self.project_instructions
+            ));
         }
 
         // 项目技术栈检测：由稳定的项目文件确定性生成，进程内缓存（OnceLock HashMap）
         if let Some(ref project_dir) = self.project_dir {
             let project_context = Self::detect_project_context(project_dir);
             if !project_context.is_empty() {
-                static_parts.push(format!("<project_context>\n{}\n</project_context>", project_context.trim_end()));
+                static_parts.push(format!(
+                    "<project_context>\n{}\n</project_context>",
+                    project_context.trim_end()
+                ));
             }
         }
 
         // Skills 元数据：启动时注入，会话内稳定
         if !self.skills_metadata.is_empty() {
-            static_parts.push(format!("<skills_metadata>\n{}\n</skills_metadata>", self.skills_metadata));
+            static_parts.push(format!(
+                "<skills_metadata>\n{}\n</skills_metadata>",
+                self.skills_metadata
+            ));
         }
 
         // 工具使用指南：启动时注入，会话内稳定（Pi 式 promptSnippet + promptGuidelines 汇总）
@@ -1452,12 +1529,18 @@ impl PromptBuilder {
         // ===== Tier2 半动态中段（偶尔变化，独立缓存断点）=====
         // 仓库符号地图：仅在重新索引时变化
         if !self.repo_map_summary.is_empty() {
-            semi_parts.push(format!("<repo_map>\n{}\n</repo_map>", self.repo_map_summary));
+            semi_parts.push(format!(
+                "<repo_map>\n{}\n</repo_map>",
+                self.repo_map_summary
+            ));
         }
 
         // 目录指令：追加式增长，已探索路径段稳定
         for (dir, instructions) in &self.directory_instructions {
-            semi_parts.push(format!("<directory_instructions path=\"{}\">\n{}\n</directory_instructions>", dir, instructions));
+            semi_parts.push(format!(
+                "<directory_instructions path=\"{}\">\n{}\n</directory_instructions>",
+                dir, instructions
+            ));
         }
 
         // ===== Tier3 动态后缀（随带变化，不参与前缀缓存）=====
@@ -1552,11 +1635,17 @@ impl PromptBuilder {
 
                 // ===== Tier2 半动态中段 =====
                 if !self.repo_map_summary.is_empty() {
-                    semi_parts.push(format!("<repo_map>\n{}\n</repo_map>", self.repo_map_summary));
+                    semi_parts.push(format!(
+                        "<repo_map>\n{}\n</repo_map>",
+                        self.repo_map_summary
+                    ));
                 }
 
                 for (dir, instructions) in &self.directory_instructions {
-                    semi_parts.push(format!("<directory_instructions path=\"{}\">\n{}\n</directory_instructions>", dir, instructions));
+                    semi_parts.push(format!(
+                        "<directory_instructions path=\"{}\">\n{}\n</directory_instructions>",
+                        dir, instructions
+                    ));
                 }
 
                 // ===== Tier3 动态后缀 =====
@@ -1607,9 +1696,8 @@ impl PromptBuilder {
         );
 
         // ----- 示例 1：读取文件后精确编辑（串行两步）-----
-        let ex1_user = ChatMessage::user(
-            "【示例·虚构】把 docs/guide.md 里的 \"旧标题\" 改成 \"新标题\"。",
-        );
+        let ex1_user =
+            ChatMessage::user("【示例·虚构】把 docs/guide.md 里的 \"旧标题\" 改成 \"新标题\"。");
         let ex1_assistant_1 = ChatMessage::assistant_with_tools(
             "",
             vec![ToolCall {
@@ -1621,10 +1709,7 @@ impl PromptBuilder {
                 },
             }],
         );
-        let ex1_tool_1 = ChatMessage::tool_result(
-            "fs1",
-            "# 旧标题\n\n这是项目使用说明文档。",
-        );
+        let ex1_tool_1 = ChatMessage::tool_result("fs1", "# 旧标题\n\n这是项目使用说明文档。");
         let ex1_assistant_2 = ChatMessage::assistant_with_tools(
             "",
             vec![ToolCall {
@@ -1636,15 +1721,11 @@ impl PromptBuilder {
                 },
             }],
         );
-        let ex1_tool_2 = ChatMessage::tool_result(
-            "fs2",
-            "已替换。",
-        );
+        let ex1_tool_2 = ChatMessage::tool_result("fs2", "已替换。");
 
         // ----- 示例 2：并行搜索（同时调用两个只读工具）-----
-        let ex2_user = ChatMessage::user(
-            "【示例·虚构】找到项目里所有 config 相关文件和包含 TODO 的代码行。",
-        );
+        let ex2_user =
+            ChatMessage::user("【示例·虚构】找到项目里所有 config 相关文件和包含 TODO 的代码行。");
         let ex2_assistant = ChatMessage::assistant_with_tools(
             "",
             vec![
@@ -1666,14 +1747,8 @@ impl PromptBuilder {
                 },
             ],
         );
-        let ex2_tool_1 = ChatMessage::tool_result(
-            "fs3",
-            "src/config.ini:12: TODO: 补充超时处理",
-        );
-        let ex2_tool_2 = ChatMessage::tool_result(
-            "fs4",
-            "src/config.ini\ndocs/config.example",
-        );
+        let ex2_tool_1 = ChatMessage::tool_result("fs3", "src/config.ini:12: TODO: 补充超时处理");
+        let ex2_tool_2 = ChatMessage::tool_result("fs4", "src/config.ini\ndocs/config.example");
 
         vec![
             // 开场框架（虚构声明）
@@ -1819,6 +1894,15 @@ pub struct PipelineCompactionResult {
     pub llm_compacted: bool,
     /// 压缩后的文本摘要（用于质量验证）
     pub summary: Option<String>,
+}
+
+/// v1.0.394：确定性上下文天花板裁剪报告
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CeilingEnforceReport {
+    /// 整段丢弃的消息数
+    pub dropped_messages: usize,
+    /// 被截断/降级的消息数
+    pub truncated_messages: usize,
 }
 
 // =============================================================================
@@ -2085,10 +2169,8 @@ impl ContextManager {
         model: String,
         tools: Option<Vec<ToolDefinition>>,
     ) {
-        let non_system: Vec<&ChatMessage> = messages
-            .iter()
-            .filter(|m| m.role != "system")
-            .collect();
+        let non_system: Vec<&ChatMessage> =
+            messages.iter().filter(|m| m.role != "system").collect();
         if non_system.is_empty() {
             return;
         }
@@ -2121,8 +2203,8 @@ impl ContextManager {
         let prefix: Vec<ChatMessage> = messages.to_vec();
         let capacity = self.builder.budget().total_capacity;
         tokio::spawn(async move {
-            let result = generate_turn_digest(&prefix, provider, &model, capacity, tools.as_deref())
-                .await;
+            let result =
+                generate_turn_digest(&prefix, provider, &model, capacity, tools.as_deref()).await;
             let mut store = match store.lock() {
                 Ok(s) => s,
                 Err(_) => return,
@@ -2253,6 +2335,207 @@ impl ContextManager {
         Self::estimate_messages_tokens(messages)
     }
 
+    /// v1.0.394：确定性上下文天花板（零 LLM 调用）。
+    ///
+    /// 背景：今晚会话实测 46 分钟内 22 次 LLM 压缩，压缩后水位仍达阈值的
+    /// 79%-120%（摘要 32K 预算 + 30K 尾部 + 每压一次注入一条含完整摘要的
+    /// 续行消息），下一轮立刻再触发——压缩不仅没腾出空间，反而越压越满，
+    /// 最终 prompt 涨到 240K token 触发路由超时、会话被用户中断。
+    ///
+    /// 本函数保证「无论单条消息多大、LLM 摘要是否听话」，消息列表都能被
+    /// 确定性地压到 `ceiling_tokens` 以下，逐级加力：
+    /// 1. 工具/工具结果消息按 3000→1000→300 字符三级收缩；
+    /// 2. 移除 assistant 自产 `<summary-start>` 进度摘要块；
+    /// 3. 其余非系统非用户消息压到 1500 字符；
+    /// 4. 从最旧消息开始丢弃（保留首个用户任务目标与最后 2 条消息），
+    ///    丢弃后修复孤立 tool 消息（降级 user 占位，防 API 400）。
+    ///
+    /// 调用点：① 每次压缩后强制达标（目标=阈值 60%）；② 压缩冷却/无效
+    /// 闸门关闭时的窗口保护；③ 4 层管线第 4 层的 LLM 抑制兜底。
+    pub fn enforce_context_ceiling(
+        messages: &mut Vec<ChatMessage>,
+        ceiling_tokens: usize,
+    ) -> CeilingEnforceReport {
+        let mut report = CeilingEnforceReport::default();
+        if ceiling_tokens == 0 || Self::estimate_messages_tokens(messages) <= ceiling_tokens {
+            return report;
+        }
+
+        let is_tool_like = |m: &ChatMessage| -> bool {
+            m.role == "tool" || m.content.as_text().starts_with("[工具结果]")
+        };
+
+        // ── 第 1 级：工具结果 3000 → 1000 → 300 字符递进收缩 ──
+        for &cap in &[3_000usize, 1_000, 300] {
+            if Self::estimate_messages_tokens(messages) <= ceiling_tokens {
+                return report;
+            }
+            for m in messages.iter_mut() {
+                if !is_tool_like(m) {
+                    continue;
+                }
+                let text = m.content.as_text();
+                if text.chars().count() > cap {
+                    m.content = cncoder_models::types::MessageContent::text(
+                        Self::cap_serialized_text(&text, cap),
+                    );
+                    report.truncated_messages += 1;
+                }
+            }
+        }
+
+        if Self::estimate_messages_tokens(messages) <= ceiling_tokens {
+            return report;
+        }
+
+        // ── 第 2 级：移除 assistant 自产进度摘要块 ──
+        for m in messages.iter_mut() {
+            if m.role != "assistant" {
+                continue;
+            }
+            let text = m.content.as_text();
+            if text.contains("<summary-start>") {
+                let stripped = Self::strip_self_summary_blocks(&text);
+                if stripped != text {
+                    m.content = cncoder_models::types::MessageContent::text(stripped);
+                    report.truncated_messages += 1;
+                }
+            }
+        }
+
+        if Self::estimate_messages_tokens(messages) <= ceiling_tokens {
+            return report;
+        }
+
+        // ── 第 3 级：其余非系统非用户消息统一 1500 字符 ──
+        for m in messages.iter_mut() {
+            if m.role == "system" || m.role == "user" || is_tool_like(m) {
+                continue;
+            }
+            let text = m.content.as_text();
+            if text.chars().count() > 1_500 {
+                m.content = cncoder_models::types::MessageContent::text(Self::cap_serialized_text(
+                    &text, 1_500,
+                ));
+                report.truncated_messages += 1;
+            }
+        }
+
+        // ── 第 4 级：从最旧开始丢弃，保护任务目标与最新消息 ──
+        loop {
+            if Self::estimate_messages_tokens(messages) <= ceiling_tokens {
+                break;
+            }
+            let n = messages.len();
+            // 最后 2 条始终保留；system 不丢；前 2 条非 fewshot 用户消息（任务目标）不丢
+            let mut user_goal_seen = 0usize;
+            let mut candidate: Option<usize> = None;
+            for (i, m) in messages.iter().enumerate() {
+                if i + 2 >= n {
+                    break;
+                }
+                if m.role == "system" {
+                    continue;
+                }
+                if m.role == "user" && m.name.as_deref() != Some("fewshot") && user_goal_seen < 2 {
+                    user_goal_seen += 1;
+                    continue;
+                }
+                candidate = Some(i);
+                break;
+            }
+            let Some(idx) = candidate else { break };
+            // 配对安全：孤立的 tool 消息（位于受保护用户消息之后）不单独删除，
+            // 直接降级为 user 占位；assistant(tool_calls) 与其后续连续 tool
+            // 结果作为整组移除，避免制造 API 400 的悬空 tool 消息。
+            if messages[idx].role == "tool" {
+                let m = &mut messages[idx];
+                let content = m.content.as_text();
+                let stub: String = content.chars().take(200).collect();
+                m.role = "user".to_string();
+                m.content = cncoder_models::types::MessageContent::text(format!(
+                    "[早期工具结果（配对消息已裁剪，仅保留片段）] {}",
+                    stub
+                ));
+                m.tool_call_id = None;
+                m.tool_calls = None;
+                report.truncated_messages += 1;
+                continue;
+            }
+            let mut group_end = idx + 1;
+            if messages[idx].tool_calls.is_some() {
+                while group_end < messages.len() && messages[group_end].role == "tool" {
+                    group_end += 1;
+                }
+            }
+            messages.drain(idx..group_end);
+            report.dropped_messages += group_end - idx;
+            Self::downgrade_orphan_tool_heads(messages, &mut report);
+            if messages.is_empty() {
+                break;
+            }
+        }
+
+        // ── 第 5 级（终极兜底）：仍超天花板时，连受保护的用户目标/最后 2 条
+        // 也压到 300 字符。只在极端情况（单条用户消息本身就超过天花板）触发，
+        // 保证函数在 ceiling≥2000 token 的任何输入下都能收敛到达标线。 ──
+        if Self::estimate_messages_tokens(messages) > ceiling_tokens {
+            for m in messages.iter_mut() {
+                if m.role == "system" {
+                    continue;
+                }
+                let text = m.content.as_text();
+                if text.chars().count() > 300 {
+                    m.content = cncoder_models::types::MessageContent::text(
+                        Self::cap_serialized_text(&text, 300),
+                    );
+                    report.truncated_messages += 1;
+                }
+            }
+        }
+
+        report
+    }
+
+    /// 全序列扫描并降级所有孤立 tool 消息（前一条不是 assistant(tool_calls)
+    /// 的 tool 一律降级为 user 占位）。
+    ///
+    /// v1.0.394：旧实现只修复非系统段「开头」的孤立 tool，但第 4 级丢弃可能
+    /// 在消息中部移除 assistant，使其 tool 结果落在一条 user 消息之后——
+    /// 这种中部孤立 tool 同样触发 API 400，必须全序列校验。
+    /// 连续多条 tool 结果（并行工具调用）允许同属一个 assistant(tool_calls)。
+    fn downgrade_orphan_tool_heads(
+        messages: &mut [ChatMessage],
+        report: &mut CeilingEnforceReport,
+    ) {
+        let mut preceded_by_tool_calls = false;
+        for m in messages.iter_mut() {
+            match m.role.as_str() {
+                "assistant" => {
+                    preceded_by_tool_calls = m.tool_calls.is_some();
+                }
+                "tool" => {
+                    if !preceded_by_tool_calls {
+                        let content = m.content.as_text();
+                        let stub: String = content.chars().take(200).collect();
+                        m.role = "user".to_string();
+                        m.content = cncoder_models::types::MessageContent::text(format!(
+                            "[早期工具结果（配对消息已裁剪，仅保留片段）] {}",
+                            stub
+                        ));
+                        m.tool_call_id = None;
+                        m.tool_calls = None;
+                        report.truncated_messages += 1;
+                    }
+                    // tool 之后仍允许连续 tool（同一 assistant 的并行结果）
+                }
+                _ => {
+                    preceded_by_tool_calls = false;
+                }
+            }
+        }
+    }
+
     /// 执行上下文压缩
     ///
     /// 压缩策略（分层压缩）：
@@ -2282,7 +2565,11 @@ impl ContextManager {
         self.compaction_count += 1;
         // 规则压缩同样重建消息列表，预生成摘要水位线失效，重置
         self.reset_prepared_digests();
-        debug!("执行上下文压缩 (第 {} 次), 输入消息数: {}", self.compaction_count, messages.len());
+        debug!(
+            "执行上下文压缩 (第 {} 次), 输入消息数: {}",
+            self.compaction_count,
+            messages.len()
+        );
 
         // 1. 分离系统消息和对话消息
         let mut system_messages: Vec<ChatMessage> = Vec::new();
@@ -2390,11 +2677,7 @@ impl ContextManager {
     /// 摘要文本，供新分支挂到其头部。不修改本 ContextManager 的压缩计数或
     /// 摘要层级状态（只读）。摘要以 `<branch-summary parent="...">` 包裹，
     /// 便于分支模型清晰识别来源上下文。
-    pub fn generate_branch_summary(
-        &self,
-        parent_id: &str,
-        messages: &[ChatMessage],
-    ) -> String {
+    pub fn generate_branch_summary(&self, parent_id: &str, messages: &[ChatMessage]) -> String {
         let body = self.generate_summary(messages);
         format!(
             "<branch__summary parent=\"{}\">\n{}\n</branch__summary>",
@@ -2433,10 +2716,7 @@ impl ContextManager {
             }
 
             // 非 user_intents 部分：每 turn 只保留前 500 字符（原逻辑）
-            let non_user_part = summary
-                .split("<user_intents>")
-                .next()
-                .unwrap_or("");
+            let non_user_part = summary.split("<user_intents>").next().unwrap_or("");
             let truncated = truncate_str(non_user_part.trim(), 500);
             combined.push_str(&truncated);
             combined.push_str("\n\n---\n\n");
@@ -2468,12 +2748,12 @@ impl ContextManager {
     /// - tool 消息：提取工具名和结果摘要（截断到 200 字符）
     /// - user 消息：保留完整内容（用户指令很重要）
     fn generate_summary(&self, messages: &[ChatMessage]) -> String {
-        let mut actions: Vec<String> = Vec::new();      // 已完成操作
-        let mut decisions: Vec<String> = Vec::new();     // 关键决策
-        let mut narratives: Vec<String> = Vec::new();    // 未命中动词但重要的中文叙述碎片
+        let mut actions: Vec<String> = Vec::new(); // 已完成操作
+        let mut decisions: Vec<String> = Vec::new(); // 关键决策
+        let mut narratives: Vec<String> = Vec::new(); // 未命中动词但重要的中文叙述碎片
         let mut tool_summaries: Vec<String> = Vec::new(); // 工具调用摘要
-        let mut user_intents: Vec<String> = Vec::new();   // 用户意图
-        let mut read_files: Vec<String> = Vec::new();     // 读取的文件（借鉴 pi-app 的 file tracking）
+        let mut user_intents: Vec<String> = Vec::new(); // 用户意图
+        let mut read_files: Vec<String> = Vec::new(); // 读取的文件（借鉴 pi-app 的 file tracking）
         let mut modified_files: Vec<String> = Vec::new(); // 修改的文件
 
         for msg in messages {
@@ -2489,26 +2769,39 @@ impl ContextManager {
                     if let Some(ref tool_calls) = msg.tool_calls {
                         for tc in tool_calls {
                             let name = &tc.function.name;
-                            if let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.function.arguments) {
-                                let path = args.get("file_path")
+                            if let Ok(args) =
+                                serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                            {
+                                let path = args
+                                    .get("file_path")
                                     .or_else(|| args.get("path"))
                                     .and_then(|v| v.as_str())
                                     .map(|s| s.to_string());
                                 if let Some(p) = path {
                                     match name.as_str() {
-                                        "read_file" | "read_file_lines" | "grep_search" | "search_files" | "search_content" => {
-                                            if !read_files.contains(&p) { read_files.push(p); }
+                                        "read_file" | "read_file_lines" | "grep_search"
+                                        | "search_files" | "search_content" => {
+                                            if !read_files.contains(&p) {
+                                                read_files.push(p);
+                                            }
                                         }
                                         "write_file" | "edit_file" | "apply_patch"
-                                            if !modified_files.contains(&p) => { modified_files.push(p); }
+                                            if !modified_files.contains(&p) =>
+                                        {
+                                            modified_files.push(p);
+                                        }
                                         // v1.0.226：临时生成后删除的文件不计入文件变动列表。
                                         // 若某文件先被 write/edit，随后被 delete_file 删除，
                                         // 应从修改列表与读取列表同时剔除（它的最终状态是"不存在"）。
                                         "delete_file" | "remove_file" | "delete_files" => {
-                                            if let Some(idx) = modified_files.iter().position(|x| *x == p) {
+                                            if let Some(idx) =
+                                                modified_files.iter().position(|x| *x == p)
+                                            {
                                                 modified_files.remove(idx);
                                             }
-                                            if let Some(idx) = read_files.iter().position(|x| *x == p) {
+                                            if let Some(idx) =
+                                                read_files.iter().position(|x| *x == p)
+                                            {
                                                 read_files.remove(idx);
                                             }
                                         }
@@ -2523,7 +2816,8 @@ impl ContextManager {
                                 for prefix in &path_candidates {
                                     if let Some(pos) = arg_str.find(prefix) {
                                         let rest = &arg_str[pos + prefix.len()..];
-                                        let end = rest.find(['"', '}', ','])
+                                        let end = rest
+                                            .find(['"', '}', ','])
                                             .map(|e| e + pos + prefix.len())
                                             .unwrap_or(arg_str.len());
                                         let extracted = &arg_str[pos + prefix.len()..end];
@@ -2532,22 +2826,31 @@ impl ContextManager {
                                             match name.as_str() {
                                                 "read_file" | "read_file_lines" | "grep_search"
                                                 | "search_files" | "search_content" => {
-                                                    if !read_files.contains(&p) { read_files.push(p); }
+                                                    if !read_files.contains(&p) {
+                                                        read_files.push(p);
+                                                    }
                                                 }
                                                 "write_file" | "edit_file" | "apply_patch"
-                                                    if !modified_files.contains(&p) => {
-                                                        modified_files.push(p);
-                                                    }
+                                                    if !modified_files.contains(&p) =>
+                                                {
+                                                    modified_files.push(p);
+                                                }
                                                 // v1.0.226：同 JSON 路径分支——delete 剔除
                                                 "delete_file" | "remove_file" | "delete_files"
-                                                    if modified_files.contains(&p) || read_files.contains(&p) => {
-                                                        if let Some(idx) = modified_files.iter().position(|x| *x == p) {
-                                                            modified_files.remove(idx);
-                                                        }
-                                                        if let Some(idx) = read_files.iter().position(|x| *x == p) {
-                                                            read_files.remove(idx);
-                                                        }
+                                                    if modified_files.contains(&p)
+                                                        || read_files.contains(&p) =>
+                                                {
+                                                    if let Some(idx) =
+                                                        modified_files.iter().position(|x| *x == p)
+                                                    {
+                                                        modified_files.remove(idx);
                                                     }
+                                                    if let Some(idx) =
+                                                        read_files.iter().position(|x| *x == p)
+                                                    {
+                                                        read_files.remove(idx);
+                                                    }
+                                                }
                                                 _ => {}
                                             }
                                         }
@@ -2645,9 +2948,17 @@ impl ContextManager {
         // 空壳，丢失任务上下文（用户实测：压缩摘要为 `<compaction count="3"></compaction>`
         // 空壳导致上下文信息丢失）。兜底为确定性归总：逐条消息截断拼接，确保
         // "已压缩历史摘要"始终带有可用的实质内容。
-        let has_section = ["<actions>", "<decisions>", "<tool_calls>", "<user_intents>", "<context>", "<read-files>", "<modified-files>"]
-            .iter()
-            .any(|s| summary.contains(s));
+        let has_section = [
+            "<actions>",
+            "<decisions>",
+            "<tool_calls>",
+            "<user_intents>",
+            "<context>",
+            "<read-files>",
+            "<modified-files>",
+        ]
+        .iter()
+        .any(|s| summary.contains(s));
         if !has_section {
             let mut fallback = String::from("<compaction_fallback>\n");
             for msg in messages {
@@ -2687,7 +2998,10 @@ impl ContextManager {
                 // 简单判断存在扩展名
                 if let Some(last_dot) = trimmed.rfind('.') {
                     let ext = &trimmed[last_dot + 1..];
-                    if !ext.is_empty() && ext.chars().all(|c| c.is_alphanumeric()) && ext.len() <= 10 {
+                    if !ext.is_empty()
+                        && ext.chars().all(|c| c.is_alphanumeric())
+                        && ext.len() <= 10
+                    {
                         entities.insert(trimmed.to_string());
                     }
                 }
@@ -2740,10 +3054,7 @@ impl ContextManager {
     }
 
     /// 验证压缩质量，补充丢失的关键实体
-    pub fn verify_compaction_quality(
-        original_messages: &[ChatMessage],
-        summary: &mut String,
-    ) {
+    pub fn verify_compaction_quality(original_messages: &[ChatMessage], summary: &mut String) {
         let original_text = original_messages
             .iter()
             .map(|m| m.content.as_text())
@@ -2808,10 +3119,8 @@ impl ContextManager {
         let original_messages = messages.clone();
 
         // 第 1 层：工具结果预算
-        result.tool_result_truncated = Self::apply_tool_result_budget(
-            messages,
-            budget.max_tool_result_chars,
-        );
+        result.tool_result_truncated =
+            Self::apply_tool_result_budget(messages, budget.max_tool_result_chars);
 
         if result.tool_result_truncated > 0 {
             debug!(
@@ -2935,7 +3244,10 @@ impl ContextManager {
             // MessageContent::Blocks 里的 Image 不进 as_text()，需要单独计入
             // 如果忽略这里，多模态场景下图片 token 会被 100% 低估 → 压缩触发过晚
             if let MessageContent::Blocks(blocks) = &msg.content {
-                let image_count = blocks.iter().filter(|b| matches!(b, ContentBlock::Image { .. })).count();
+                let image_count = blocks
+                    .iter()
+                    .filter(|b| matches!(b, ContentBlock::Image { .. }))
+                    .count();
                 total += image_count * IMAGE_TOKEN_COST;
             }
 
@@ -3065,8 +3377,8 @@ impl ContextManager {
                     msg.content = MessageContent::text(format!(
                         "{}\n\n[工具输出已截断: 原始 {} 字节, 显示 {} 字节]",
                         &text[..truncate_at],
-                        original_len,        // R7-BUG-010: 统一为字节语义
-                        truncate_at          // R7-BUG-010: 统一为字节语义
+                        original_len, // R7-BUG-010: 统一为字节语义
+                        truncate_at   // R7-BUG-010: 统一为字节语义
                     ));
                     total_truncated += original_len - truncate_at;
                 }
@@ -3094,18 +3406,15 @@ impl ContextManager {
         // 优化2: 移除行号前缀（read_file 格式: "     1\tcontent"）
         let lines: Vec<&str> = result.lines().collect();
         if lines.len() > 3 {
-            let has_line_numbers = lines
-                .iter()
-                .take(5)
-                .all(|line| {
-                    let trimmed = line.trim_start();
-                    trimmed
-                        .chars()
-                        .next()
-                        .map(|c| c.is_ascii_digit())
-                        .unwrap_or(false)
-                        && line.contains('\t')
-                });
+            let has_line_numbers = lines.iter().take(5).all(|line| {
+                let trimmed = line.trim_start();
+                trimmed
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                    && line.contains('\t')
+            });
 
             if has_line_numbers {
                 let optimized: String = lines
@@ -3223,9 +3532,9 @@ impl ContextManager {
     fn pressure_trim_budget(pressure: u8) -> (usize, usize, usize) {
         match pressure {
             0 => (usize::MAX, usize::MAX, usize::MAX), // 空闲：不裁剪
-            1 => (500, 300, 200),   // 轻度
-            2 => (300, 200, 150),   // 中度
-            _ => (150, 120, 80),    // 紧急
+            1 => (500, 300, 200),                      // 轻度
+            2 => (300, 200, 150),                      // 中度
+            _ => (150, 120, 80),                       // 紧急
         }
     }
 
@@ -3241,10 +3550,15 @@ impl ContextManager {
             return 0;
         }
         let ratio = estimated_tokens as f64 / total_capacity as f64;
-        if ratio >= 0.85 { 3 }
-        else if ratio >= 0.70 { 2 }
-        else if ratio >= 0.50 { 1 }
-        else { 0 }
+        if ratio >= 0.85 {
+            3
+        } else if ratio >= 0.70 {
+            2
+        } else if ratio >= 0.50 {
+            1
+        } else {
+            0
+        }
     }
 
     /// 单行截断到 `cap` 字符（按字符边界，避免多字节 UTF-8 截断 panic）
@@ -3343,7 +3657,8 @@ impl ContextManager {
         let mut recent_msgs = Vec::new();
 
         // 先分离系统消息
-        let non_system: Vec<ChatMessage> = messages.drain(..)
+        let non_system: Vec<ChatMessage> = messages
+            .drain(..)
             .filter(|m| {
                 if m.role == "system" {
                     system_msgs.push(m.clone());
@@ -3369,9 +3684,10 @@ impl ContextManager {
                     let prev = &non_system[j];
                     if prev.role == "assistant" {
                         if let Some(ref tcs) = prev.tool_calls {
-                            if tcs.iter().any(|tc| {
-                                msg.tool_call_id.as_deref() == Some(&tc.id)
-                            }) {
+                            if tcs
+                                .iter()
+                                .any(|tc| msg.tool_call_id.as_deref() == Some(&tc.id))
+                            {
                                 // 找到了对应的 assistant，将分界点移到 assistant 之前
                                 recent_start = j;
                                 found_assistant = true;
@@ -3437,11 +3753,11 @@ impl ContextManager {
         // 收藏任务连续性关键信息，防止折叠时把用户指令与任务规划一并丢光
         //（"失忆"修复：此前折叠分支把所有 middle 消息替换为纯计数摘要，
         //  用户在上一轮给出的 P0/P1/P2 规划会被整体丢弃，导致下一轮"忘了任务"）
-        let mut first_user_text: Option<String> = None;      // 最早的根任务指令
-        let mut last_user_text: Option<String> = None;       // 最近的用户指令
+        let mut first_user_text: Option<String> = None; // 最早的根任务指令
+        let mut last_user_text: Option<String> = None; // 最近的用户指令
         let mut first_assistant_text: Option<String> = None; // 最早助手陈述（通常是方案/规划）
-        let mut last_assistant_text: Option<String> = None;  // 最近助手陈述（通常是进度/总结）
-        // 折叠时用于保留"中间轮次的发现/结论"（详见 collect_findings 的说明）
+        let mut last_assistant_text: Option<String> = None; // 最近助手陈述（通常是进度/总结）
+                                                            // 折叠时用于保留"中间轮次的发现/结论"（详见 collect_findings 的说明）
         let mut middle_findings: Vec<String> = Vec::new();
         const COLLAPSE_FINDINGS_CAP: usize = 2000; // 结论清单总字符上限
         const COLLAPSE_KEEP_TEXT_CAP: usize = 900; // 每条在折叠摘要中保留的最大字符数
@@ -3488,7 +3804,10 @@ impl ContextManager {
                     if text.len() > assistant_limit {
                         let truncate_at = content_char_boundary(&text, assistant_limit);
                         compressed_middle.push(ChatMessage {
-                            content: MessageContent::text(format!("[摘要] {}...", &text[..truncate_at])),
+                            content: MessageContent::text(format!(
+                                "[摘要] {}...",
+                                &text[..truncate_at]
+                            )),
                             ..msg
                         });
                     } else {
@@ -3509,7 +3828,7 @@ impl ContextManager {
                     }
 
                     let text = msg.content.as_text();
-                    
+
                     // 在压缩前收集原始的 FILE_READ_META 信息
                     if text.starts_with("[FILE_READ_META:") {
                         if let Some(meta_end) = text.find("]\n") {
@@ -3520,14 +3839,14 @@ impl ContextManager {
                     // 检查是否包含 FILE_READ_META 标记 - 智能保留文件读取结果
                     if text.starts_with("[FILE_READ_META:") {
                         file_read_count += 1;
-                        
+
                         if file_read_count <= MAX_FULL_FILE_READS {
                             // 前 N 个文件读取结果，根据大小决定保留策略
                             if let Some(meta_end) = text.find("]\n") {
                                 let meta_section = &text[..=meta_end + 1];
                                 let content_after_meta = &text[meta_section.len()..];
                                 let total_len = content_after_meta.len();
-                                
+
                                 // 对于 <= 100K 字符的文件，完全保留
                                 // 对于更大的文件，保留头尾各 5000 字符
                                 if total_len <= 100_000 {
@@ -3537,10 +3856,12 @@ impl ContextManager {
                                     // 大型文件，保留头尾
                                     let tail_len = std::cmp::min(5000, total_len / 4);
                                     let head_len = std::cmp::min(5000, total_len - tail_len);
-                                    let head_truncate = content_char_boundary(content_after_meta, head_len);
+                                    let head_truncate =
+                                        content_char_boundary(content_after_meta, head_len);
                                     // 尾部起始索引必须回退到字符边界，否则 slice 会落在多字节 UTF-8 字符中间 panic
-                                    let tail_start = content_after_meta.floor_char_boundary(total_len.saturating_sub(tail_len));
-                                    
+                                    let tail_start = content_after_meta
+                                        .floor_char_boundary(total_len.saturating_sub(tail_len));
+
                                     compressed_middle.push(ChatMessage {
                                         content: MessageContent::text(format!(
                                             "[工具结果已压缩] {}{}\n...[中间 {} 字符已省略]...\n{}",
@@ -3785,9 +4106,7 @@ impl ContextManager {
     /// - 文件内容：只保留函数签名和关键注释
     /// - 命令输出：只保留最后 N 行（通常包含结果）
     #[allow(clippy::ptr_arg)]
-    pub fn microcompact_messages(
-        messages: &mut Vec<ChatMessage>,
-    ) -> usize {
+    pub fn microcompact_messages(messages: &mut Vec<ChatMessage>) -> usize {
         let mut total_saved = 0;
 
         for msg in messages.iter_mut() {
@@ -3909,7 +4228,10 @@ impl ContextManager {
     /// 2. 压缩对话历史
     /// 3. 更新 builder 内部状态
     /// 4. 返回压缩后的消息列表和压缩结果
-    pub fn auto_compact(&mut self, messages: &[ChatMessage]) -> (Vec<ChatMessage>, CompactionResult) {
+    pub fn auto_compact(
+        &mut self,
+        messages: &[ChatMessage],
+    ) -> (Vec<ChatMessage>, CompactionResult) {
         let tokens_before = self.current_tokens();
         let messages_before = messages.len();
 
@@ -3938,7 +4260,8 @@ impl ContextManager {
             self.builder.messages.push(PromptMessage {
                 role: "system".to_string(),
                 content: format!(
-                    "[压缩的对话摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要重复询问已交代过的需求。）",
+                    // v1.0.394：与 LLM 压缩路径统一信封标记
+                    "[已压缩历史摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要重复询问已交代过的需求。）",
                     summary
                 ),
                 source: MessageSource::System,
@@ -3949,7 +4272,9 @@ impl ContextManager {
         // 保留最近的消息（条数对齐配置的 keep_recent_count，而非硬编码 4）
         // 修复：将 tool 消息降级为 user 消息（加 [工具结果] 前缀），
         // 因为 PromptMessage 不存储 tool_call_id，转换后会产生孤立 tool 消息
-        let recent_count = compressed.len().min(self.builder.budget().keep_recent_count);
+        let recent_count = compressed
+            .len()
+            .min(self.builder.budget().keep_recent_count);
         for msg in compressed.iter().rev().take(recent_count).rev() {
             let tokens = TokenCounter::count_tokens(&msg.content.as_text());
             self.builder.budget.used += tokens;
@@ -3979,9 +4304,8 @@ impl ContextManager {
         let tokens_after = self.current_tokens();
 
         // 计算压缩的对话轮数（非系统消息）
-        let rounds_compacted = messages_before.saturating_sub(
-            compressed.iter().filter(|m| m.role != "system").count()
-        );
+        let rounds_compacted = messages_before
+            .saturating_sub(compressed.iter().filter(|m| m.role != "system").count());
 
         let result = CompactionResult {
             tokens_before,
@@ -4110,7 +4434,13 @@ impl ContextManager {
         // R27-FIX: 传入真实对话消息（与此前 compact_with_llm 签名变更保持一致），
         // 确保 LLM 摘要基于实际对话而非 builder 中的系统提示词。
         let (_llm_ok, llm_usage) = ctx
-            .compact_with_llm(messages, provider, provider.default_model(), directives, None)
+            .compact_with_llm(
+                messages,
+                provider,
+                provider.default_model(),
+                directives,
+                None,
+            )
             .await?;
         // v1.0.392：压缩调用同样计费，记入全局用量账本（此路径无 AgentLoop 归属）
         if let Some(u) = llm_usage {
@@ -4170,13 +4500,20 @@ impl ContextManager {
         _tools: Option<&[ToolDefinition]>,
     ) -> CoreResult<(bool, Option<Usage>)> {
         // ── 1. 准备工作：提取待压缩消息 + 读取已有摘要（迭代式） ──
-        // 过滤掉 system / fewshot / 已有的 summary 信封（避免递归嵌套）
+        // 过滤掉 system / fewshot / 已有的 summary 信封（避免递归嵌套）。
+        // v1.0.394：信封统一为「[已压缩历史摘要]」，同时兼容旧版本残留的
+        // 「[会话摘要]」「[压缩的对话摘要]」前缀。
+        let is_summary_envelope = |s: &str| -> bool {
+            s.contains("已压缩历史摘要")
+                || s.starts_with("[会话摘要]")
+                || s.starts_with("[压缩的对话摘要]")
+        };
         let to_summarize: Vec<&ChatMessage> = messages
             .iter()
             .filter(|m| {
                 m.role != "system"
                     && m.name.as_deref() != Some("fewshot")
-                    && !matches!(m.content, MessageContent::Text(ref s) if s.contains("已压缩历史摘要"))
+                    && !matches!(m.content, MessageContent::Text(ref s) if is_summary_envelope(s))
             })
             .collect();
 
@@ -4203,13 +4540,22 @@ impl ContextManager {
         // ── 3. 构建 prompt ──
         // Pi 的做法：独立的 LLM 请求 —— 系统提示 + 一条 user 消息
         // user 消息 = <conversation>历史</conversation> + (若增量) <previous-summary>旧摘要</previous-summary> + 指令
-        let prompt_text = Self::build_compaction_prompt(&conversation_text, previous_summary.as_deref(), directives);
+        let prompt_text = Self::build_compaction_prompt(
+            &conversation_text,
+            previous_summary.as_deref(),
+            directives,
+        );
 
         // ── 4. 计算 token 预算（Pi 的 0.8 * reserveTokens 等效） ──
         let capacity = self.builder.budget().total_capacity;
         let reserve_tokens: u32 = (capacity as f64 * 0.20) as u32; // 20% 预留（Pi 默认 16384 ≈ 0.08 * 200K）
+                                                                   // v1.0.394：摘要输出绝对上限 6000 token。旧公式在 200K 窗口放行 32K，
+                                                                   // 实测摘要膨胀到 9K-15K 字符、压缩后水位不降反升（22 连压的推手之一）。
         let max_tokens = std::cmp::min(
-            (reserve_tokens as f64 * 0.80) as u32,
+            std::cmp::min(
+                (reserve_tokens as f64 * 0.80) as u32,
+                COMPACTION_SUMMARY_MAX_TOKENS,
+            ),
             provider.max_output_tokens(),
         );
 
@@ -4276,6 +4622,9 @@ impl ContextManager {
 
         // ── 7. 保存摘要 + 调用 finalize_llm_compaction 做收尾 ──
         let summary_text = assistant_msg.content.as_text().trim().to_string();
+        // v1.0.394：字符硬上限。max_tokens 是软约束（弱模型可能无视），
+        // 估算器与真实 tokenizer 也有偏差，超长摘要在换行边界截断兜底。
+        let summary_text = Self::cap_summary_text(summary_text, COMPACTION_SUMMARY_MAX_CHARS);
         debug!(
             "compact_with_llm: LLM 摘要成功, chars={}, is_incremental={}",
             summary_text.chars().count(),
@@ -4294,19 +4643,28 @@ impl ContextManager {
     /// 把 ChatMessage 列表序列化为 LLM 能理解的文本，避免模型
     /// 把对话当作待继续的会话（compaction 是纯总结任务）。
     /// 同时保留足够的信息：role + content + tool_calls + tool_result。
+    ///
+    /// v1.0.394：① 剥离模型自产的 `<summary-start>` 进度摘要块——它们是模型
+    /// 每轮自写的总结，确定性进度摘要已覆盖任务状态，喂给摘要器只会被逐字复述
+    /// （实测摘要随 22 连压滚到 15K 字符）；② 单条消息字符上限，防止一条巨型
+    /// 工具输出（网页/子代理报告）主导整篇摘要、撑爆 compaction 请求。
     fn serialize_conversation_to_text(messages: &[&ChatMessage]) -> String {
         let mut buf = String::new();
         for m in messages {
             buf.push_str(&match m.role.as_str() {
                 "user" => {
-                    let text = m.content.as_text();
+                    let raw = m.content.as_text();
+                    let text = Self::cap_serialized_text(&raw, COMPACTION_SERIALIZE_MSG_CAP_CHARS);
                     if text.trim().is_empty() {
                         continue;
                     }
                     format!("[USER]\n{}\n\n", text)
                 }
                 "assistant" => {
-                    let text = m.content.as_text();
+                    // 先剥自产摘要块，再做单条上限
+                    let stripped = Self::strip_self_summary_blocks(&m.content.as_text());
+                    let text =
+                        Self::cap_serialized_text(&stripped, COMPACTION_SERIALIZE_MSG_CAP_CHARS);
                     // tool_calls 也序列化进去
                     let tool_calls_text: String = if let Some(ref tcs) = m.tool_calls {
                         tcs.iter()
@@ -4327,12 +4685,19 @@ impl ContextManager {
                     format!(
                         "[ASSISTANT]\n{}{}{}\n\n",
                         text,
-                        if !tool_calls_text.is_empty() { "\n" } else { "" },
+                        if !tool_calls_text.is_empty() {
+                            "\n"
+                        } else {
+                            ""
+                        },
                         tool_calls_text
                     )
                 }
                 "tool" => {
-                    let text = m.content.as_text();
+                    let text = Self::cap_serialized_text(
+                        &m.content.as_text(),
+                        COMPACTION_SERIALIZE_MSG_CAP_CHARS,
+                    );
                     let tool_name = m.name.as_deref().unwrap_or("unknown");
                     let tool_call_id = m.tool_call_id.as_deref().unwrap_or("");
                     format!(
@@ -4342,12 +4707,81 @@ impl ContextManager {
                 }
                 "system" => continue, // system prompt 不进入 compaction summary
                 other => {
-                    let text = m.content.as_text();
+                    let text = Self::cap_serialized_text(
+                        &m.content.as_text(),
+                        COMPACTION_SERIALIZE_MSG_CAP_CHARS,
+                    );
                     format!("[{}]\n{}\n\n", other.to_uppercase(), text)
                 }
             });
         }
         buf.trim_end().to_string()
+    }
+
+    /// 剥离模型在自主循环中自产的 `<summary-start>..<summary-end>` 进度摘要块。
+    /// 无结束标签的残留块（截断/中断）同样从头移除到文末。
+    fn strip_self_summary_blocks(text: &str) -> String {
+        const START: &str = "<summary-start>";
+        const END_TAG: &str = "<summary-end>";
+        if !text.contains(START) {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find(START) {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + START.len()..];
+            match after.find(END_TAG) {
+                Some(end) => rest = &after[end + END_TAG.len()..],
+                // 无闭合标签：块后内容全部丢弃（都是摘要正文）
+                None => {
+                    rest = "";
+                    break;
+                }
+            }
+        }
+        out.push_str(rest);
+        out.trim().to_string()
+    }
+
+    /// 单条消息字符上限：保留头部 3/4 + 尾部 1/4，中间以省略标记连接。
+    fn cap_serialized_text(text: &str, max_chars: usize) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() <= max_chars {
+            return text.to_string();
+        }
+        let head: String = chars[..max_chars * 3 / 4].iter().collect();
+        let tail: String = chars[chars.len() - max_chars / 4..].iter().collect();
+        format!(
+            "{}\n[...单条消息超长，中段 {} 字符已在压缩输入阶段截断...]\n{}",
+            head,
+            chars.len() - max_chars,
+            tail
+        )
+    }
+
+    /// 摘要字符硬上限：尽量在换行（其次句末标点）边界截断。
+    fn cap_summary_text(text: String, max_chars: usize) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() <= max_chars {
+            return text;
+        }
+        let mut cut = max_chars;
+        // 在末 400 字符窗口内找最后一个换行边界（注意按「字符」计数，
+        // 不能用字节偏移——CJK 字符 3 字节会把 cut 推出 max_chars）。
+        let window_start = max_chars.saturating_sub(400);
+        let window: String = chars[window_start..max_chars].iter().collect();
+        if let Some((byte_pos, _)) = window
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| c == '\n' || c == '\r')
+        {
+            let rel_chars = window[..byte_pos].chars().count();
+            cut = window_start + rel_chars;
+        }
+        let mut out: String = chars[..cut].iter().collect();
+        out.push_str("\n\n[注：摘要达字符上限，更早的细节已截断；需要时可从文件路径重新获取。]");
+        out
     }
 
     /// 构建 compaction prompt（Pi 的 SUMMARIZATION_PROMPT / UPDATE_SUMMARIZATION_PROMPT 等效）
@@ -4389,7 +4823,13 @@ Use this EXACT format:
 - [Any data, examples, or references needed to continue]
 - [Or "(none)" if not applicable]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+Keep each section concise. Preserve exact file paths, function names, and error messages.
+
+OUTPUT BUDGET (hard requirement):
+- Write terse bullets, at most ~4000 Chinese characters total.
+- NEVER paste file contents, code blocks, logs, HTML, or verbatim tool output. Reference them by path/name and state the key fact in one short line.
+- Merge repeated actions (e.g. multiple file reads) into one bullet instead of listing each.
+- If the previous summary already contains a detail, do not repeat it verbatim; keep at most one short mention."#;
 
         let update_prompt = r#"Update the existing structured summary with new information. RULES:
 - PRESERVE all existing information from the previous summary
@@ -4426,10 +4866,19 @@ Use this EXACT format:
 ## Critical Context
 - [Preserve important context, add new if needed]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+Keep each section concise. Preserve exact file paths, function names, and error messages.
+
+OUTPUT BUDGET (hard requirement):
+- Write terse bullets, at most ~4000 Chinese characters total.
+- NEVER paste file contents, code blocks, logs, HTML, or verbatim tool output. Reference them by path/name and state the key fact in one short line.
+- Merge repeated actions (e.g. multiple file reads) into one bullet instead of listing each.
+- If the previous summary already contains a detail, do not repeat it verbatim; keep at most one short mention."#;
 
         let mut prompt = String::new();
-        prompt.push_str(&format!("<conversation>\n{}\n</conversation>\n\n", conversation_text));
+        prompt.push_str(&format!(
+            "<conversation>\n{}\n</conversation>\n\n",
+            conversation_text
+        ));
 
         if let Some(prev) = previous_summary {
             prompt.push_str(&format!(
@@ -4482,10 +4931,11 @@ Keep each section concise. Preserve exact file paths, function names, and error 
             return None;
         }
 
-        // verbatim tail 预算（P1-1：窗口 16%，与 finalize_llm_compaction 一致）
+        // verbatim tail 预算（v1.0.394：与 finalize_llm_compaction 一致，锚定阈值）
         let capacity = self.builder.budget().total_capacity;
-        let tail_budget_tokens =
-            ((capacity as f64 * RECENT_TAIL_BUDGET_RATIO) as usize).clamp(8_000, 30_000);
+        let threshold = self.builder.compaction_threshold().min(capacity);
+        let tail_budget_tokens = ((threshold as f64 * RECENT_TAIL_THRESHOLD_RATIO) as usize)
+            .clamp(RECENT_TAIL_MIN_TOKENS, RECENT_TAIL_MAX_TOKENS);
 
         // 倒序累积确定 tail 起点（近似 finalize 的选择逻辑）
         let mut accumulated = 0usize;
@@ -4532,10 +4982,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
                 .chars()
                 .skip(total - PREPARED_DIGESTS_MAX_CHARS)
                 .collect();
-            merged = format!(
-                "[更早的预生成摘要已因体积上限截断]\n{}",
-                keep
-            );
+            merged = format!("[更早的预生成摘要已因体积上限截断]\n{}", keep);
         }
         Some(merged)
     }
@@ -4629,8 +5076,12 @@ Keep each section concise. Preserve exact file paths, function names, and error 
         // 保留 keep_recent_count 作为护栏。
         // =================================================================
         let tail_budget_tokens = {
+            // v1.0.394：预算锚定 compaction_threshold（旧锚定窗口容量 16%，
+            // 100K 阈值下尾部就放 30K token，压缩后水位立刻再触 80% 再压缩线）。
             let capacity = self.builder.budget().total_capacity;
-            ((capacity as f64 * RECENT_TAIL_BUDGET_RATIO) as usize).clamp(8_000, 30_000)
+            let threshold = self.builder.compaction_threshold().min(capacity);
+            ((threshold as f64 * RECENT_TAIL_THRESHOLD_RATIO) as usize)
+                .clamp(RECENT_TAIL_MIN_TOKENS, RECENT_TAIL_MAX_TOKENS)
         };
         let recent_count_cap = self.builder.budget().keep_recent_count * 2;
 
@@ -4660,7 +5111,8 @@ Keep each section concise. Preserve exact file paths, function names, and error 
             aligned_idx -= 1;
         }
 
-        let mut recent: Vec<ChatMessage> = non_system_msgs[aligned_idx.min(non_system_msgs.len())..]
+        let mut recent: Vec<ChatMessage> = non_system_msgs
+            [aligned_idx.min(non_system_msgs.len())..]
             .iter()
             .map(|m| (*m).clone())
             .collect();
@@ -4672,15 +5124,13 @@ Keep each section concise. Preserve exact file paths, function names, and error 
             .filter(|(_, m)| m.role == "tool")
             .map(|(i, _)| i)
             .collect();
-        let recent_full_tools: std::collections::HashSet<usize> = tool_positions
-            .iter()
-            .rev()
-            .take(3)
-            .copied()
-            .collect();
+        let recent_full_tools: std::collections::HashSet<usize> =
+            tool_positions.iter().rev().take(3).copied().collect();
 
         // 保留段旧工具结果收缩：更早的大型工具结果替换为省略占位
-        const TAIL_TOOL_RESULT_SHRINK_CHARS: usize = 8_000;
+        // v1.0.394：8000→3000 字符；文案不再鼓励模型立即重新调用工具
+        // （今晚会话 registry.rs 被反复重读 6 次，正是旧文案诱导的重读空转）。
+        const TAIL_TOOL_RESULT_SHRINK_CHARS: usize = 3_000;
         for (idx, msg) in recent.iter_mut().enumerate() {
             if msg.role != "tool" {
                 continue;
@@ -4692,7 +5142,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
             if content.len() > TAIL_TOOL_RESULT_SHRINK_CHARS {
                 let tool_name = msg.name.clone().unwrap_or_else(|| "工具".to_string());
                 msg.content = MessageContent::text(format!(
-                    "[工具结果已省略: {} 字符。如需此结果请重新调用 {} 工具。]",
+                    "[早期工具结果已省略（{} 字符，工具 {}）：仅当后续确实缺少其中具体细节时才重新获取，请勿仅凭省略标记重复调用。]",
                     content.len(),
                     tool_name
                 ));
@@ -4710,24 +5160,25 @@ Keep each section concise. Preserve exact file paths, function names, and error 
             }
         }
 
-        // 保留段有界化（R39-FIX：防连续压缩循环）
+        // 保留段有界化（R39-FIX：防连续压缩循环；v1.0.394：临界状态改为有界豁免）
         const MAX_RECENT_MSG_CHARS: usize = 2_000;
-        const MAX_RECENT_TOOL_CHARS: usize = 8_000;
+        const MAX_RECENT_TOOL_CHARS: usize = 3_000;
         for (idx, msg) in recent.iter_mut().enumerate() {
             let content = msg.content.as_text();
             let is_critical_state = content.contains("任务列表已更新")
-                || (content.contains("[x]")
-                    && content.contains("[ ]")
-                    && content.contains("[~]"))
+                || (content.contains("[x]") && content.contains("[ ]") && content.contains("[~]"))
                 || content.contains("[PLAN]")
                 || content.contains("[TASK_TREE]");
-            if is_critical_state {
-                continue;
-            }
-            let limit = if content.starts_with("[工具结果]") && recent_full_tools.contains(&idx) {
-                MAX_RECENT_TOOL_CHARS
-            } else {
-                MAX_RECENT_MSG_CHARS
+            // v1.0.394：旧实现对临界状态完全豁免，子代理报告只要含 [x]/[ ]/[~]
+            // 标记即可无限驻留（实测单条数十 K token，是压缩后水位不降的主因之一）。
+            // 改为有界豁免：状态消息给 4 倍常规上限，既保结构又封顶。
+            let limit = match (
+                is_critical_state,
+                content.starts_with("[工具结果]") && recent_full_tools.contains(&idx),
+            ) {
+                (true, _) => CRITICAL_STATE_MSG_CHARS,
+                (false, true) => MAX_RECENT_TOOL_CHARS,
+                (false, false) => MAX_RECENT_MSG_CHARS,
             };
             if content.chars().count() > limit {
                 let head: String = content.chars().take(limit * 3 / 4).collect();
@@ -4738,6 +5189,30 @@ Keep each section concise. Preserve exact file paths, function names, and error 
                     head, tail
                 ));
             }
+        }
+
+        // v1.0.394：重建前做最后一道确定性达标——压缩后总水位（系统 + 摘要 +
+        // 保留段）必须 ≤ 阈值 60%。LLM 摘要不听话、单条工具结果含临界标记
+        // 等情况都由这里兜底，从结构上消灭「压完仍超阈值→立刻再压」的死循环。
+        let post_target = {
+            let capacity = self.builder.budget().total_capacity;
+            let threshold = self.builder.compaction_threshold().min(capacity);
+            threshold * POST_COMPACTION_TARGET_RATIO / 100
+        };
+        let system_est: usize = system_messages
+            .iter()
+            .map(|m| TokenCounter::count_tokens(&m.content.as_text()))
+            .sum();
+        let summary_est = TokenCounter::count_tokens(&summary);
+        let recent_ceiling = post_target
+            .saturating_sub(system_est + summary_est)
+            .max(2_000);
+        let enforce_report = Self::enforce_context_ceiling(&mut recent, recent_ceiling);
+        if enforce_report.dropped_messages > 0 || enforce_report.truncated_messages > 0 {
+            warn!(
+                "LLM 压缩收尾确定性达标：丢弃 {} 条、截断/降级 {} 条，保留段天花板 {} token",
+                enforce_report.dropped_messages, enforce_report.truncated_messages, recent_ceiling
+            );
         }
 
         let messages_len_before = messages.len();
@@ -4765,7 +5240,9 @@ Keep each section concise. Preserve exact file paths, function names, and error 
         self.builder.messages.push(PromptMessage {
             role: "system".to_string(),
             content: format!(
-                "[会话摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要因摘要在前面而认为上下文已丢失，也不要重复询问已交代过的需求。\n\n**重要指令**：上下文压缩已完成，你必须继续执行之前的任务，**禁止使用 ask_user 工具**来询问用户选择技能、确认方案等，除非遇到真正需要用户决策的阻塞性问题（如缺少必要的凭据或权限）。）",
+                // v1.0.394：与规则压缩路径统一使用「[已压缩历史摘要]」标记，
+                // 下次压缩的 to_summarize 过滤依赖该标记识别旧摘要信封。
+                "[已压缩历史摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要因摘要在前面而认为上下文已丢失，也不要重复询问已交代过的需求。\n\n**重要指令**：上下文压缩已完成，你必须继续执行之前的任务，**禁止使用 ask_user 工具**来询问用户选择技能、确认方案等，除非遇到真正需要用户决策的阻塞性问题（如缺少必要的凭据或权限）。）",
                 summary
             ),
             source: MessageSource::System,
@@ -4885,7 +5362,6 @@ async fn generate_turn_digest(
         .unwrap_or_default())
 }
 
-
 /// 压缩输入的高保真序列化（借鉴 pi `serializeConversation`）
 ///
 /// 相比旧实现（每条消息一律截断 800 字符、tool_calls 完全丢失），本函数按角色
@@ -4967,7 +5443,10 @@ fn serialize_conversation_for_compaction(messages: &[&ChatMessage]) -> String {
                 if is_critical_state(trimmed) {
                     parts.push(format!("[User]: {}", trimmed));
                 } else {
-                    parts.push(format!("[User]: {}", truncate_chars(trimmed, USER_MSG_MAX_CHARS)));
+                    parts.push(format!(
+                        "[User]: {}",
+                        truncate_chars(trimmed, USER_MSG_MAX_CHARS)
+                    ));
                 }
             }
             "assistant" => {
@@ -5035,25 +5514,66 @@ fn extract_assistant_info(content: &str) -> AssistantExtract {
 
     // 操作动词（中文）：表示已完成的动作
     let action_verbs = [
-        "读取了", "修改了", "创建了", "删除了", "添加了", "更新了", "修复了",
-        "实现了", "重构了", "移动了", "重命名了", "安装了", "卸载了",
-        "运行了", "测试了", "编译了", "部署了", "配置了", "初始化了",
-        "写入了", "查看了", "分析了", "检查了", "验证了", "搜索了",
-        "替换了", "插入", "追加",
+        "读取了",
+        "修改了",
+        "创建了",
+        "删除了",
+        "添加了",
+        "更新了",
+        "修复了",
+        "实现了",
+        "重构了",
+        "移动了",
+        "重命名了",
+        "安装了",
+        "卸载了",
+        "运行了",
+        "测试了",
+        "编译了",
+        "部署了",
+        "配置了",
+        "初始化了",
+        "写入了",
+        "查看了",
+        "分析了",
+        "检查了",
+        "验证了",
+        "搜索了",
+        "替换了",
+        "插入",
+        "追加",
     ];
 
     // 决策动词（中文）：表示选择和决定
     let decision_verbs = [
-        "选择", "决定", "采用", "使用", "优先", "推荐",
-        "Choose", "Decided", "Selected", "Opted",
+        "选择", "决定", "采用", "使用", "优先", "推荐", "Choose", "Decided", "Selected", "Opted",
     ];
 
     // 英文操作动词
     let action_verbs_en = [
-        "Read", "Modified", "Created", "Deleted", "Added", "Updated", "Fixed",
-        "Implemented", "Refactored", "Moved", "Renamed", "Installed",
-        "Ran", "Tested", "Built", "Deployed", "Configured", "Wrote",
-        "Analyzed", "Checked", "Verified", "Searched", "Replaced",
+        "Read",
+        "Modified",
+        "Created",
+        "Deleted",
+        "Added",
+        "Updated",
+        "Fixed",
+        "Implemented",
+        "Refactored",
+        "Moved",
+        "Renamed",
+        "Installed",
+        "Ran",
+        "Tested",
+        "Built",
+        "Deployed",
+        "Configured",
+        "Wrote",
+        "Analyzed",
+        "Checked",
+        "Verified",
+        "Searched",
+        "Replaced",
     ];
 
     // 按中文/英文句读分句处理（替代原按行处理）
@@ -5091,8 +5611,7 @@ fn extract_assistant_info(content: &str) -> AssistantExtract {
         // 检查是否为决策描述
         let is_decision = decision_verbs.iter().any(|v| cleaned.starts_with(v))
             || decision_verbs.iter().any(|v| {
-                cleaned.starts_with(&format!("- {}", v))
-                    || cleaned.starts_with(&format!("* {}", v))
+                cleaned.starts_with(&format!("- {}", v)) || cleaned.starts_with(&format!("* {}", v))
             });
 
         if is_action {
@@ -5372,10 +5891,7 @@ fn contains_independent_status_code(haystack: &str, code: &str) -> bool {
 ///
 /// # 返回
 /// 被剥离的图片数量
-pub fn emergency_strip_large_images(
-    messages: &mut [ChatMessage],
-    byte_budget: usize,
-) -> usize {
+pub fn emergency_strip_large_images(messages: &mut [ChatMessage], byte_budget: usize) -> usize {
     use cncoder_models::types::{ContentBlock, ImageSource, MessageContent};
 
     // 收集所有图片的总字节数（仅 Base64 计入，URL 视为 0）
@@ -5607,15 +6123,10 @@ pub fn emergency_strip_large_images_with_options(
 /// # 返回
 /// 建议的 cutoff 索引（`messages[..cutoff]` 丢弃，`messages[cutoff..]` 保留）。
 /// 返回 0 表示无法压缩（消息太少或配对失败）。
-pub fn hard_compact_with_binary_decrease(
-    messages: &[ChatMessage],
-    token_budget: usize,
-) -> usize {
+pub fn hard_compact_with_binary_decrease(messages: &[ChatMessage], token_budget: usize) -> usize {
     // 过滤掉 system 消息，只对对话消息计算
-    let conversation_messages: Vec<&ChatMessage> = messages
-        .iter()
-        .filter(|m| m.role != "system")
-        .collect();
+    let conversation_messages: Vec<&ChatMessage> =
+        messages.iter().filter(|m| m.role != "system").collect();
     let active_len = conversation_messages.len();
 
     // 边界检查
@@ -5628,10 +6139,8 @@ pub fn hard_compact_with_binary_decrease(
 
     // R16-DEEP-046: 将消息克隆移到循环外，避免每次迭代都克隆全部消息
     // （消息内容在循环中不变，只有 turns_to_keep/cutoff 变化）
-    let active_slice: Vec<ChatMessage> = conversation_messages
-        .iter()
-        .map(|m| (*m).clone())
-        .collect();
+    let active_slice: Vec<ChatMessage> =
+        conversation_messages.iter().map(|m| (*m).clone()).collect();
 
     loop {
         // 计算初步 cutoff（在 conversation_messages 索引空间）
@@ -6042,9 +6551,7 @@ impl CheckpointManager {
                 start += 1;
             }
             // 进一步跳过可能的前半个换行符或残缺字符
-            while start < content.len()
-                && content.as_bytes().get(start) == Some(&b'\n')
-            {
+            while start < content.len() && content.as_bytes().get(start) == Some(&b'\n') {
                 start += 1;
             }
             content = format!("...[早期记忆已截断]...\n{}", &content[start..]);
@@ -6087,12 +6594,8 @@ impl CheckpointManager {
                 ## 会话检查点\n{cp}\n\n\
                 ## 项目记忆\n{mem}"
             )),
-            (Some(cp), None) => Some(format!(
-                "--- 检查点记忆 ---\n## 会话检查点\n{cp}"
-            )),
-            (None, Some(mem)) => Some(format!(
-                "--- 检查点记忆 ---\n## 项目记忆\n{mem}"
-            )),
+            (Some(cp), None) => Some(format!("--- 检查点记忆 ---\n## 会话检查点\n{cp}")),
+            (None, Some(mem)) => Some(format!("--- 检查点记忆 ---\n## 项目记忆\n{mem}")),
             (None, None) => None,
         }
     }
@@ -6152,7 +6655,6 @@ impl CheckpointManager {
     }
 }
 
-
 // =============================================================================
 // 单元测试
 // =============================================================================
@@ -6169,7 +6671,8 @@ mod tests {
     /// 高保真序列化：用户消息 / tool_calls / 工具结果按差异化预算保留
     #[test]
     fn test_serialize_conversation_basic_roles() {
-        let messages = [ChatMessage::user("请帮我修复登录 bug"),
+        let messages = [
+            ChatMessage::user("请帮我修复登录 bug"),
             ChatMessage {
                 role: "assistant".to_string(),
                 content: cncoder_models::types::MessageContent::text("我先查看相关文件"),
@@ -6194,15 +6697,24 @@ mod tests {
                 name: Some("read_file".to_string()),
                 reasoning_content: None,
                 timestamp_secs: None,
-            }];
+            },
+        ];
 
         let refs: Vec<&ChatMessage> = messages.iter().collect();
         let text = serialize_conversation_for_compaction(&refs);
 
         // 用户消息保留
-        assert!(text.contains("请帮我修复登录 bug"), "用户消息应保留: {}", text);
+        assert!(
+            text.contains("请帮我修复登录 bug"),
+            "用户消息应保留: {}",
+            text
+        );
         // tool_calls 序列化为紧凑格式（v2 关键改进：旧实现完全丢失）
-        assert!(text.contains("read_file(file_path=src/auth.rs)"), "tool_calls 应序列化: {}", text);
+        assert!(
+            text.contains("read_file(file_path=src/auth.rs)"),
+            "tool_calls 应序列化: {}",
+            text
+        );
         // 工具结果保留
         assert!(text.contains("fn login() -> Result"));
         // 助手正文保留
@@ -6215,7 +6727,8 @@ mod tests {
         let long_user: String = "用".repeat(5_000);
         let long_tool: String = "x".repeat(3_000);
 
-        let messages = [ChatMessage::user(&long_user),
+        let messages = [
+            ChatMessage::user(&long_user),
             ChatMessage {
                 role: "tool".to_string(),
                 content: cncoder_models::types::MessageContent::text(long_tool),
@@ -6224,14 +6737,18 @@ mod tests {
                 name: Some("run_command".to_string()),
                 reasoning_content: None,
                 timestamp_secs: None,
-            }];
+            },
+        ];
         let refs: Vec<&ChatMessage> = messages.iter().collect();
         let text = serialize_conversation_for_compaction(&refs);
 
         // 用户消息 4000 截断标记
         assert!(text.contains("…[已截断]"), "超长用户消息应有截断标记");
         // 工具结果 2000 截断
-        assert!(!text.contains(&"x".repeat(2_100)), "超长工具结果应截断到 2000");
+        assert!(
+            !text.contains(&"x".repeat(2_100)),
+            "超长工具结果应截断到 2000"
+        );
     }
 
     /// 序列化：关键状态消息（todo/plan）完整保留不截断
@@ -6251,7 +6768,8 @@ mod tests {
     /// 序列化：few-shot 示例被跳过
     #[test]
     fn test_serialize_conversation_skips_fewshot() {
-        let messages = [ChatMessage {
+        let messages = [
+            ChatMessage {
                 role: "user".to_string(),
                 content: cncoder_models::types::MessageContent::text("fewshot 示例内容"),
                 tool_calls: None,
@@ -6260,7 +6778,8 @@ mod tests {
                 reasoning_content: None,
                 timestamp_secs: None,
             },
-            ChatMessage::user("真实用户消息")];
+            ChatMessage::user("真实用户消息"),
+        ];
         let refs: Vec<&ChatMessage> = messages.iter().collect();
         let text = serialize_conversation_for_compaction(&refs);
 
@@ -6325,12 +6844,8 @@ mod tests {
         let mut builder = PromptBuilder::new(budget, 150_000);
 
         // 按任意顺序添加
-        builder
-            .add_user_message("用户消息".to_string())
-            .unwrap();
-        builder
-            .add_system_prompt("系统指令".to_string())
-            .unwrap();
+        builder.add_user_message("用户消息".to_string()).unwrap();
+        builder.add_system_prompt("系统指令".to_string()).unwrap();
         builder
             .add_project_instructions("项目指令".to_string())
             .unwrap();
@@ -6386,7 +6901,11 @@ mod tests {
         let builder = PromptBuilder::new(budget, 150_000);
         let messages = builder.build_few_shot_messages();
         // 精简后：2 个示例（读取编辑 + 并行搜索），每个示例 4-5 条消息，共 9 条
-        assert!(messages.len() >= 6 && messages.len() <= 12, "few-shot 应包含精简后的消息（6-12 条），实际: {}", messages.len());
+        assert!(
+            messages.len() >= 6 && messages.len() <= 12,
+            "few-shot 应包含精简后的消息（6-12 条），实际: {}",
+            messages.len()
+        );
 
         let joined: String = messages
             .iter()
@@ -6395,7 +6914,15 @@ mod tests {
             .join("\n");
 
         // Rust 特定内容不应出现在 few-shot 示例中
-        for banned in ["main.rs", "lib.rs", "cargo", "println", "*.rs", "parse_config", "tokio"] {
+        for banned in [
+            "main.rs",
+            "lib.rs",
+            "cargo",
+            "println",
+            "*.rs",
+            "parse_config",
+            "tokio",
+        ] {
             assert!(
                 !joined.to_lowercase().contains(banned),
                 "few-shot 不应包含 Rust 特定内容 '{}'，否则会诱导模型默认按 Rust 项目处理",
@@ -6404,7 +6931,10 @@ mod tests {
         }
 
         // 语言中立示例应存在（文档编辑 + 通用配置搜索）
-        assert!(joined.contains("docs/guide.md"), "应包含语言中立的文档编辑示例");
+        assert!(
+            joined.contains("docs/guide.md"),
+            "应包含语言中立的文档编辑示例"
+        );
         assert!(joined.contains("config.ini"), "应包含通用配置文件搜索示例");
     }
 
@@ -6426,8 +6956,16 @@ mod tests {
         let first = messages.first().expect("few-shot 不应为空");
         assert_eq!(first.role, "user", "块首框架应为 user 消息（紧随系统前缀）");
         let first_text = first.content.as_text();
-        assert!(first_text.contains("虚构演示"), "块首必须声明内容为虚构: {}", first_text);
-        assert!(first_text.contains("禁止执行"), "块首必须明确禁止执行示例: {}", first_text);
+        assert!(
+            first_text.contains("虚构演示"),
+            "块首必须声明内容为虚构: {}",
+            first_text
+        );
+        assert!(
+            first_text.contains("禁止执行"),
+            "块首必须明确禁止执行示例: {}",
+            first_text
+        );
         assert!(
             first_text.contains("session-context"),
             "块首必须说明示例边界（其后带 session-context 的才是真实对话）: {}",
@@ -6447,7 +6985,9 @@ mod tests {
 
         // 全部消息都带 fewshot 标记：压缩摘要/会话序列化会据此跳过
         assert!(
-            messages.iter().all(|m| m.name.as_deref() == Some("fewshot")),
+            messages
+                .iter()
+                .all(|m| m.name.as_deref() == Some("fewshot")),
             "few-shot 块内所有消息都应带 name=fewshot"
         );
     }
@@ -6516,14 +7056,19 @@ mod tests {
         let result = ctx.compact(&messages);
 
         // 系统消息应该保留
-        assert!(result.iter().any(|m| m.role == "system" && m.content.as_text() == "系统指令"));
+        assert!(result
+            .iter()
+            .any(|m| m.role == "system" && m.content.as_text() == "系统指令"));
         assert_eq!(ctx.compaction_count, 1);
     }
 
     #[test]
     fn test_compact_preserves_recent_messages() {
         // 显式使用较小的 keep_recent_count，使下方 9 条消息能触发压缩
-        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
+        let budget = TokenBudget {
+            keep_recent_count: 4,
+            ..Default::default()
+        };
         let mut ctx = ContextManager::new(budget, 150_000);
 
         let messages = vec![
@@ -6543,11 +7088,17 @@ mod tests {
         let result = ctx.compact(&messages);
 
         // 最近 4 条消息应该原样保留
-        assert!(result.iter().any(|m| m.content.as_text() == "最近的用户消息"));
-        assert!(result.iter().any(|m| m.content.as_text() == "最近的助手回复"));
+        assert!(result
+            .iter()
+            .any(|m| m.content.as_text() == "最近的用户消息"));
+        assert!(result
+            .iter()
+            .any(|m| m.content.as_text() == "最近的助手回复"));
 
         // 应该有摘要消息（XML 格式）
-        assert!(result.iter().any(|m| m.content.as_text().contains("<compaction")));
+        assert!(result
+            .iter()
+            .any(|m| m.content.as_text().contains("<compaction")));
     }
 
     #[test]
@@ -6564,20 +7115,27 @@ mod tests {
         let result = ctx.compact(&messages);
 
         // 消息少，不应生成摘要
-        assert!(!result.iter().any(|m| m.content.as_text().contains("<compaction")));
+        assert!(!result
+            .iter()
+            .any(|m| m.content.as_text().contains("<compaction")));
         // 原始消息应全部保留
         assert_eq!(result.len(), 3);
     }
 
     #[test]
     fn test_compact_extracts_actions() {
-        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
+        let budget = TokenBudget {
+            keep_recent_count: 4,
+            ..Default::default()
+        };
         let mut ctx = ContextManager::new(budget, 150_000);
 
         let messages = vec![
             ChatMessage::system("系统指令"),
             ChatMessage::user("帮我读文件"),
-            ChatMessage::assistant("读取了 src/main.rs，发现入口函数\n修改了 src/lib.rs，添加了新模块"),
+            ChatMessage::assistant(
+                "读取了 src/main.rs，发现入口函数\n修改了 src/lib.rs，添加了新模块",
+            ),
             ChatMessage::user("继续"),
             ChatMessage::assistant("好的"),
             ChatMessage::user("再读一个"),
@@ -6598,7 +7156,10 @@ mod tests {
 
     #[test]
     fn test_compact_extracts_tool_summaries() {
-        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
+        let budget = TokenBudget {
+            keep_recent_count: 4,
+            ..Default::default()
+        };
         let mut ctx = ContextManager::new(budget, 150_000);
 
         let mut tool_msg = ChatMessage::tool_result("call_1", "这是工具返回的很长很长的结果内容");
@@ -6637,7 +7198,8 @@ mod tests {
 
     #[test]
     fn test_extract_assistant_info_english() {
-        let info = extract_assistant_info("Read the file\n- Modified the config\nDecided to use async");
+        let info =
+            extract_assistant_info("Read the file\n- Modified the config\nDecided to use async");
         assert!(info.actions.iter().any(|a| a.contains("Read")));
         assert!(info.actions.iter().any(|a| a.contains("Modified")));
         assert!(info.decisions.iter().any(|d| d.contains("Decided")));
@@ -6665,7 +7227,10 @@ mod tests {
     fn test_content_char_boundary_ascii() {
         // ASCII：每个字符 1 字节，boundary 等于 max_bytes
         assert_eq!(content_char_boundary("hello world", 5), 5);
-        assert_eq!(&"hello world"[..content_char_boundary("hello world", 5)], "hello");
+        assert_eq!(
+            &"hello world"[..content_char_boundary("hello world", 5)],
+            "hello"
+        );
     }
 
     #[test]
@@ -6673,7 +7238,7 @@ mod tests {
         // 中文：每个字符 3 字节，截断到 4 字节应回退到 3 字节边界（1 个字符）
         let s = "你好世界";
         assert_eq!(s.len(), 12); // 4 个中文字符 = 12 字节
-        // 截断到 4 字节 -> 回退到 3 字节（第一个字符后）
+                                 // 截断到 4 字节 -> 回退到 3 字节（第一个字符后）
         assert_eq!(content_char_boundary(s, 4), 3);
         assert_eq!(&s[..content_char_boundary(s, 4)], "你");
         // 截断到 6 字节 -> 正好在字符边界
@@ -6686,7 +7251,7 @@ mod tests {
         // Emoji：每个 emoji 4 字节
         let s = "😀😁😂";
         assert_eq!(s.len(), 12); // 3 个 emoji = 12 字节
-        // 截断到 5 字节 -> 回退到 4 字节（第一个 emoji 后）
+                                 // 截断到 5 字节 -> 回退到 4 字节（第一个 emoji 后）
         assert_eq!(content_char_boundary(s, 5), 4);
         assert_eq!(&s[..content_char_boundary(s, 5)], "😀");
     }
@@ -6704,7 +7269,7 @@ mod tests {
         assert_eq!(truncate_str_boundary("hello world", 5), "hello");
         // 中文：不切坏多字节字符
         assert_eq!(truncate_str_boundary("你好世界", 7), "你好"); // 7 -> 6
-        // 完整保留
+                                                                  // 完整保留
         assert_eq!(truncate_str_boundary("hi", 100), "hi");
     }
 
@@ -6878,10 +7443,12 @@ mod tests {
         assert!(!is_request_payload_too_large_error("rate limited"));
     }
 
-
     #[test]
     fn test_compact_summary_structure() {
-        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
+        let budget = TokenBudget {
+            keep_recent_count: 4,
+            ..Default::default()
+        };
         let mut ctx = ContextManager::new(budget, 150_000);
 
         let messages = vec![
@@ -6906,7 +7473,11 @@ mod tests {
         // 摘要应包含压缩编号
         assert!(summary.contains("count=\"1\""));
         // 摘要应包含操作和决策分类（XML 格式）
-        assert!(summary.contains("<actions>") || summary.contains("<decisions>") || summary.contains("<user_intents>"));
+        assert!(
+            summary.contains("<actions>")
+                || summary.contains("<decisions>")
+                || summary.contains("<user_intents>")
+        );
     }
 
     #[test]
@@ -6917,17 +7488,15 @@ mod tests {
         let budget = TokenBudget::default();
         let ctx = ContextManager::new(budget, 150_000);
 
-        let messages = vec![
-            ChatMessage {
-                role: "unknown".to_string(),
-                content: MessageContent::text("系统进入压缩空转，但这里有必须保留的关键上下文XYZ123"),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                reasoning_content: None,
-                timestamp_secs: None,
-            },
-        ];
+        let messages = vec![ChatMessage {
+            role: "unknown".to_string(),
+            content: MessageContent::text("系统进入压缩空转，但这里有必须保留的关键上下文XYZ123"),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            timestamp_secs: None,
+        }];
 
         let summary = ctx.generate_summary(&messages);
 
@@ -6965,13 +7534,20 @@ mod tests {
         assert!(summary.contains("</branch__summary>"), "应包含闭合标签");
         assert!(summary.contains("<user_intents>"), "应复用结构化摘要管线");
         // 不修改压缩计数：多次调用保持 count=0
-        assert!(summary.contains("count=\"0\""), "应是独立调用，计数为 0: {}", summary);
+        assert!(
+            summary.contains("count=\"0\""),
+            "应是独立调用，计数为 0: {}",
+            summary
+        );
     }
 
     #[test]
     fn test_compact_respects_keep_recent_count() {
         // 验证压缩时保留最近条数取自配置的 keep_recent_count（而非硬编码 4）
-        let budget = TokenBudget { keep_recent_count: 2, ..Default::default() };
+        let budget = TokenBudget {
+            keep_recent_count: 2,
+            ..Default::default()
+        };
         let mut ctx = ContextManager::new(budget, 150_000);
 
         let messages = vec![
@@ -6991,7 +7567,9 @@ mod tests {
         // 仅保留最近 2 条原始消息，其余压缩为摘要
         assert!(result.iter().any(|m| m.content.as_text() == "最近1"));
         assert!(result.iter().any(|m| m.content.as_text() == "最近2"));
-        assert!(result.iter().any(|m| m.content.as_text().contains("<compaction")));
+        assert!(result
+            .iter()
+            .any(|m| m.content.as_text().contains("<compaction")));
         // 更早的 o1 不应以原文形式出现（仅存在于摘要中）
         assert!(!result.iter().any(|m| m.content.as_text() == "o1"));
     }
@@ -6999,7 +7577,10 @@ mod tests {
     #[test]
     fn test_compact_boundary_hint_between_summary_and_recent() {
         // 修复2：摘要与最近原始对话之间应带「已压缩历史 / 最近对话」边界说明
-        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
+        let budget = TokenBudget {
+            keep_recent_count: 4,
+            ..Default::default()
+        };
         let mut ctx = ContextManager::new(budget, 150_000);
 
         let messages = vec![
@@ -7021,13 +7602,15 @@ mod tests {
         // 边界提示应存在于输出（标在压缩摘要系统消息上）
         assert!(result
             .iter()
-            .any(|m| m.content.as_text().contains("已压缩历史") && m.content.as_text().contains("最近原始对话")));
+            .any(|m| m.content.as_text().contains("已压缩历史")
+                && m.content.as_text().contains("最近原始对话")));
     }
 
     #[test]
     fn test_extract_assistant_info_chinese_narrative_segmentation() {
         // 修复3：中文连句（非动词开头）应被切分进 narratives，保留推理链，而非整段只留 200 字符
-        let info = extract_assistant_info("我先读取了 src/main.rs；然后修改了配置；因此决定使用 tokio");
+        let info =
+            extract_assistant_info("我先读取了 src/main.rs；然后修改了配置；因此决定使用 tokio");
         assert!(info.narratives.iter().any(|n| n.contains("src/main.rs")));
         assert!(info.narratives.iter().any(|n| n.contains("决定")));
         assert!(info.narratives.len() >= 2);
@@ -7036,7 +7619,10 @@ mod tests {
     #[test]
     fn test_compact_emits_context_block_for_chinese_narrative() {
         // 修复3：中文叙述碎片应出现在摘要的 <context> 块中
-        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
+        let budget = TokenBudget {
+            keep_recent_count: 4,
+            ..Default::default()
+        };
         let mut ctx = ContextManager::new(budget, 150_000);
 
         let messages = vec![
@@ -7104,7 +7690,10 @@ mod tests {
     #[test]
     fn test_auto_compact_result() {
         // 使用较小 keep_recent_count，使下方 9 条消息能真正触发压缩
-        let budget = TokenBudget { keep_recent_count: 4, ..Default::default() };
+        let budget = TokenBudget {
+            keep_recent_count: 4,
+            ..Default::default()
+        };
         let mut ctx = ContextManager::new(budget, 150_000);
 
         let messages = vec![
@@ -7353,9 +7942,7 @@ mod tests {
 
     #[test]
     fn test_apply_tool_result_budget_skips_short_output() {
-        let mut messages = vec![
-            ChatMessage::tool_result("call_1", "短内容"),
-        ];
+        let mut messages = vec![ChatMessage::tool_result("call_1", "短内容")];
 
         let truncated = ContextManager::apply_tool_result_budget(&mut messages, 1000);
 
@@ -7411,7 +7998,9 @@ mod tests {
 
         assert!(result);
         // 系统消息应保留
-        assert!(messages.iter().any(|m| m.role == "system" && m.content.as_text() == "系统指令"));
+        assert!(messages
+            .iter()
+            .any(|m| m.role == "system" && m.content.as_text() == "系统指令"));
         // 消息数应减少
         assert!(messages.len() < 121);
     }
@@ -7454,9 +8043,7 @@ mod tests {
 
     #[test]
     fn test_microcompact_messages_skips_short_output() {
-        let mut messages = vec![
-            ChatMessage::tool_result("call_1", "短内容"),
-        ];
+        let mut messages = vec![ChatMessage::tool_result("call_1", "短内容")];
 
         let saved = ContextManager::microcompact_messages(&mut messages);
 
@@ -7504,7 +8091,11 @@ mod tests {
         let result = ctx.compact_pipeline(&mut messages);
 
         // 至少第 1 层或第 3 层应该有效果
-        assert!(result.tool_result_truncated > 0 || result.microcompact_saved > 0 || result.snip_compacted);
+        assert!(
+            result.tool_result_truncated > 0
+                || result.microcompact_saved > 0
+                || result.snip_compacted
+        );
     }
 
     #[test]
@@ -7521,11 +8112,17 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let content = format!("{}\n[FILE_SEARCH_META: file='x', query='q', matches=60, total_lines=300]", content);
+        let content = format!(
+            "{}\n[FILE_SEARCH_META: file='x', query='q', matches=60, total_lines=300]",
+            content
+        );
 
         let result = microcompact_tool_output(&content);
 
-        assert_eq!(result, content, "带 FILE_SEARCH_META 的搜索结果必须原样保留");
+        assert_eq!(
+            result, content,
+            "带 FILE_SEARCH_META 的搜索结果必须原样保留"
+        );
     }
 
     #[test]
@@ -7562,12 +8159,18 @@ mod tests {
         // "文件被压缩" 反复按行/按匹配重读。
         let content = format!(
             "[META: test_output_current.txt, PARTIAL]\n{}",
-            (1..=600).map(|i| format!("{:>6}\tline {}", i, i)).collect::<Vec<_>>().join("\n")
+            (1..=600)
+                .map(|i| format!("{:>6}\tline {}", i, i))
+                .collect::<Vec<_>>()
+                .join("\n")
         );
 
         let result = microcompact_tool_output(&content);
 
-        assert_eq!(result, content, "optimize 后的 [META: read_file 输出必须原样保留");
+        assert_eq!(
+            result, content,
+            "optimize 后的 [META: read_file 输出必须原样保留"
+        );
     }
 
     #[test]
@@ -7627,7 +8230,11 @@ mod tests {
         msg.name = Some("read_file".to_string());
         let mut msgs = vec![msg];
         ContextManager::apply_tool_result_budget(&mut msgs, 1000); // 预算远小于内容，仍须跳过
-        assert_eq!(msgs[0].content.as_text(), content, "read_file 输出不能被预算截断");
+        assert_eq!(
+            msgs[0].content.as_text(),
+            content,
+            "read_file 输出不能被预算截断"
+        );
         // 行号必须保留（行号是 LLM 定位编辑点的重要信息，不能被 optimize 移除）
         assert!(msgs[0].content.as_text().contains("\tline 526"));
     }
@@ -7711,7 +8318,11 @@ mod tests {
         let chinese_only = vec![ChatMessage::user("请帮我创建一个 Rust 项目")];
         ctx.rebuild_usage_from_messages(&chinese_only);
         let chinese_usage = ctx.token_usage();
-        assert!(chinese_usage > 4, "中文消息 token 估算应大于 4，实际: {}", chinese_usage);
+        assert!(
+            chinese_usage > 4,
+            "中文消息 token 估算应大于 4，实际: {}",
+            chinese_usage
+        );
     }
 
     #[test]
@@ -7720,9 +8331,9 @@ mod tests {
         let mut ctx = ContextManager::new(budget, 150_000);
 
         // 先设置一些消息
-        let long_messages = vec![
-            ChatMessage::user("这是一条很长的消息，包含很多内容，用于测试 token 估算的正确性。".repeat(3)),
-        ];
+        let long_messages = vec![ChatMessage::user(
+            "这是一条很长的消息，包含很多内容，用于测试 token 估算的正确性。".repeat(3),
+        )];
         ctx.rebuild_usage_from_messages(&long_messages);
         let long_usage = ctx.token_usage();
         assert!(long_usage > 0);
@@ -7738,19 +8349,20 @@ mod tests {
 
     fn make_msg_with_base64_image(text: &str, data_len: usize) -> ChatMessage {
         let data = "x".repeat(data_len);
-        ChatMessage::user_multimodal(
-            text,
-            vec![("image/png".to_string(), data)],
-        )
+        ChatMessage::user_multimodal(text, vec![("image/png".to_string(), data)])
     }
 
     fn make_msg_with_url_image(text: &str, url: &str) -> ChatMessage {
         use cncoder_models::types::{ContentBlock, ImageSource, MessageContent};
         let mut msg = ChatMessage::user(text);
         msg.content = MessageContent::Blocks(vec![
-            ContentBlock::Text { text: text.to_string() },
+            ContentBlock::Text {
+                text: text.to_string(),
+            },
             ContentBlock::Image {
-                source: ImageSource::Url { url: url.to_string() },
+                source: ImageSource::Url {
+                    url: url.to_string(),
+                },
             },
         ]);
         msg
@@ -7856,8 +8468,7 @@ mod tests {
         ];
         // 预算 1000，需释放 6000 字节
         // preserve_latest=true：先剥离 oldest+middle(2000)，仍不达标，再剥离 latest(5000)
-        let stripped =
-            emergency_strip_large_images_with_options(&mut messages, 1000, true);
+        let stripped = emergency_strip_large_images_with_options(&mut messages, 1000, true);
         // 第一次剥离 oldest+middle=2000，不够；继续剥离 latest
         // 但 latest 是最后一条，第一遍跳过，第二遍才剥离
         // 剥离 oldest(1000) + middle(1000) = 2000 < 6000，第二遍剥离 latest(5000) → 总 7000 >= 6000
@@ -7876,8 +8487,7 @@ mod tests {
         ];
         // 预算 1500，需释放 6500 字节
         // preserve_latest=true：剥离 oldest(5000) + middle(2000) = 7000 >= 6500，无需剥离 latest
-        let stripped =
-            emergency_strip_large_images_with_options(&mut messages, 1500, true);
+        let stripped = emergency_strip_large_images_with_options(&mut messages, 1500, true);
         assert_eq!(stripped, 2);
 
         // latest 应保留
@@ -7897,8 +8507,7 @@ mod tests {
         let mut messages2 = messages1.clone();
 
         let s1 = emergency_strip_large_images(&mut messages1, 3500);
-        let s2 =
-            emergency_strip_large_images_with_options(&mut messages2, 3500, false);
+        let s2 = emergency_strip_large_images_with_options(&mut messages2, 3500, false);
         assert_eq!(s1, s2);
         assert_eq!(
             count_images_by_type(&messages1),
@@ -7909,8 +8518,7 @@ mod tests {
     #[test]
     fn test_emergency_strip_with_options_no_images() {
         let mut messages = vec![ChatMessage::user("plain text")];
-        let stripped =
-            emergency_strip_large_images_with_options(&mut messages, 1000, true);
+        let stripped = emergency_strip_large_images_with_options(&mut messages, 1000, true);
         assert_eq!(stripped, 0);
     }
 
@@ -7921,8 +8529,7 @@ mod tests {
             make_msg_with_url_image("url2", "https://example.com/b.png"),
         ];
         // URL 图片不计入预算，base64_bytes=0 <= 0，无需剥离
-        let stripped =
-            emergency_strip_large_images_with_options(&mut messages, 0, true);
+        let stripped = emergency_strip_large_images_with_options(&mut messages, 0, true);
         assert_eq!(stripped, 0);
     }
 
@@ -8145,7 +8752,8 @@ mod tests {
             async fn chat(
                 &self,
                 request: cncoder_models::types::ChatRequest,
-            ) -> cncoder_models::error::ModelResult<cncoder_models::types::ChatResponse> {
+            ) -> cncoder_models::error::ModelResult<cncoder_models::types::ChatResponse>
+            {
                 self.captured.lock().unwrap().push(request);
                 Ok(cncoder_models::types::ChatResponse {
                     id: "mock".to_string(),
@@ -8207,7 +8815,10 @@ mod tests {
         let sys_msg = &req.messages[0];
         assert_eq!(sys_msg.role, "system");
         assert!(
-            sys_msg.content.as_text().contains("conversation summarizer"),
+            sys_msg
+                .content
+                .as_text()
+                .contains("conversation summarizer"),
             "系统提示应明确是总结任务"
         );
 
@@ -8216,7 +8827,10 @@ mod tests {
         let user_text = user_msg.content.as_text();
         assert!(user_text.contains("<conversation>"), "应包含对话历史标签");
         assert!(user_text.contains("## Goal"), "Pi 式结构化格式应包含 Goal");
-        assert!(user_text.contains("## Progress"), "Pi 式结构化格式应包含 Progress");
+        assert!(
+            user_text.contains("## Progress"),
+            "Pi 式结构化格式应包含 Progress"
+        );
         assert!(
             user_text.contains("## Key Decisions"),
             "Pi 式结构化格式应包含 Key Decisions"
@@ -8275,7 +8889,8 @@ mod tests {
             async fn chat(
                 &self,
                 request: cncoder_models::types::ChatRequest,
-            ) -> cncoder_models::error::ModelResult<cncoder_models::types::ChatResponse> {
+            ) -> cncoder_models::error::ModelResult<cncoder_models::types::ChatResponse>
+            {
                 self.captured.lock().unwrap().push(request.clone());
                 Ok(cncoder_models::types::ChatResponse {
                     id: "mock".to_string(),
@@ -8346,4 +8961,133 @@ mod tests {
             .unwrap();
         assert!(!ok, "对话总量过小应跳过 LLM 摘要调用");
     }
+
+    // =========================================================================
+    // v1.0.394：压缩死循环治理回归测试
+    // =========================================================================
+
+    /// 确定性天花板：任何巨型消息组合都必须被压到天花板以下
+    #[test]
+    fn test_enforce_context_ceiling_reaches_target() {
+        let ctx = ContextManager::new(TokenBudget::default(), 200_000);
+        let big = "重".repeat(20_000);
+        let mut messages = vec![
+            ChatMessage::system("系统指令"),
+            ChatMessage::user("完成修复登录 bug 的任务"),
+            ChatMessage::assistant(big.clone()),
+            ChatMessage::tool_result("call_1", big.clone()),
+            ChatMessage::tool_result("call_2", big.clone()),
+            ChatMessage::user("最后再确认一下"),
+        ];
+        assert!(ctx.estimate_tokens_for(&messages) > 3_000);
+
+        let report = ContextManager::enforce_context_ceiling(&mut messages, 3_000);
+
+        assert!(
+            report.dropped_messages + report.truncated_messages > 0,
+            "应当发生裁剪，report={:?}",
+            report
+        );
+        assert!(
+            ctx.estimate_tokens_for(&messages) <= 3_000,
+            "裁剪后必须 ≤ 天花板，实际 {}",
+            ctx.estimate_tokens_for(&messages)
+        );
+        // 任务目标与最后一条受保护消息保留
+        assert!(messages
+            .iter()
+            .any(|m| m.content.as_text().contains("完成修复登录 bug")));
+        assert!(messages
+            .iter()
+            .any(|m| m.content.as_text().contains("最后再确认一下")));
+    }
+
+    /// 确定性天花板：丢弃配对 assistant 后，孤立 tool 消息必须被降级
+    /// （不能留下会触发 API 400 的悬空 tool 消息）
+    #[test]
+    fn test_enforce_context_ceiling_orphan_tool_downgraded() {
+        let _ctx = ContextManager::new(TokenBudget::default(), 200_000);
+        let big = "据".repeat(20_000);
+        let mut messages = vec![
+            ChatMessage::system("系统指令"),
+            ChatMessage::user("任务目标"),
+            // 裁剪起点：一个无配对 assistant 的孤立 tool（模拟历史被剪后的现场）
+            ChatMessage::tool_result("orphan_1", big.clone()),
+            ChatMessage::assistant(big.clone()),
+            ChatMessage::tool_result("call_9", big.clone()),
+            ChatMessage::user("最后的问题"),
+            ChatMessage::assistant("最后的回答"),
+        ];
+
+        let _report = ContextManager::enforce_context_ceiling(&mut messages, 2_000);
+
+        // 全序列不允许任何 role=="tool" 残留在无配对 assistant 的位置
+        // （本用例所有 assistant 均无 tool_calls，故不应有任何 tool 残留，
+        // 否则会触发 API 400 "Message has tool role..."）。
+        assert!(
+            messages.iter().all(|m| m.role != "tool"),
+            "仍存在未降级的孤立 tool 消息: {:?}",
+            messages.iter().map(|m| &m.role).collect::<Vec<_>>()
+        );
+    }
+
+    /// 摘要字符硬上限：超长摘要在换行边界截断并附加说明
+    #[test]
+    fn test_cap_summary_text_hard_limit() {
+        let input = (0..400)
+            .map(|i| format!("第 {:04} 行进展：{}\n", i, "细节描述内容".repeat(2)))
+            .collect::<String>();
+        assert!(input.chars().count() > COMPACTION_SUMMARY_MAX_CHARS);
+
+        let out = ContextManager::cap_summary_text(input, COMPACTION_SUMMARY_MAX_CHARS);
+        // 截断说明约 40 字符，允许略超 max_chars
+        assert!(
+            out.chars().count() <= COMPACTION_SUMMARY_MAX_CHARS + 60,
+            "摘要超长: {} 字符",
+            out.chars().count()
+        );
+        assert!(out.contains("摘要达字符上限"), "应附截断说明");
+        // 短摘要原样返回
+        let short = ContextManager::cap_summary_text("短摘要".to_string(), 6_000);
+        assert_eq!(short, "短摘要");
+    }
+
+    /// 模型自产 summary 块剥离：闭合与未闭合两种形态
+    #[test]
+    fn test_strip_self_summary_blocks() {
+        let closed = "正文先写点<summary-start>\n滚动总结正文\n<summary-end>结尾正文";
+        let out = ContextManager::strip_self_summary_blocks(closed);
+        assert!(!out.contains("滚动总结正文"), "块内容应剥离: {out}");
+        assert!(out.contains("正文先写点"));
+        assert!(out.contains("结尾正文"));
+
+        let unclosed = "前文<summary-start>\n没有结束标签的滚动总结……";
+        let out2 = ContextManager::strip_self_summary_blocks(unclosed);
+        assert!(
+            !out2.contains("滚动总结"),
+            "无闭合标签时块后内容应全部丢弃: {out2}"
+        );
+        assert!(out2.contains("前文"));
+
+        let none = "普通正文，没有摘要块";
+        assert_eq!(ContextManager::strip_self_summary_blocks(none), none);
+    }
+
+    /// 常量护栏：达标线必须低于第 4 层再压缩触发线（阈值 80%），
+    /// 冷却增量必须为正且小于目标余量（60%-20% 间隔），否则结构上还会连压。
+    /// 编译期断言，任何常量回归在构建时即失败。
+    const _: () = {
+        assert!(
+            POST_COMPACTION_TARGET_RATIO < 80,
+            "达标线必须低于 80% 再压缩线"
+        );
+        assert!(COMPACTION_INEFFECTIVE_RATIO >= POST_COMPACTION_TARGET_RATIO);
+        assert!(COMPACTION_COOLDOWN_DELTA_RATIO > 0);
+        assert!(
+            POST_COMPACTION_TARGET_RATIO + COMPACTION_COOLDOWN_DELTA_RATIO < 100,
+            "达标 60% + 冷却增量 20% 必须留出继续新增内容的空间"
+        );
+        assert!(COMPACTION_SUMMARY_MAX_CHARS >= 2_000);
+        assert!(COMPACTION_SUMMARY_MAX_TOKENS >= 2_000);
+    };
 }

@@ -13,10 +13,10 @@
 //   本模块提供进程级、持久化的消费追踪，支持多 provider 聚合统计。
 // =============================================================================
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use chrono::{DateTime, Utc};
 use tracing::{debug, warn};
 
 /// 跨进程文件锁的有效期（秒）。超过此时间的锁文件视为 stale（进程崩溃遗留），
@@ -53,7 +53,10 @@ impl FileLock {
                     &mut file,
                     format!("{}:{}", std::process::id(), Utc::now().timestamp()).as_bytes(),
                 ) {
-                    warn!("ProviderActivity 写入锁文件 PID 失败（不影响锁持有）: {}", e);
+                    warn!(
+                        "ProviderActivity 写入锁文件 PID 失败（不影响锁持有）: {}",
+                        e
+                    );
                 }
                 Some(FileLock {
                     path: lock_path,
@@ -156,8 +159,7 @@ fn ledger_path() -> std::path::PathBuf {
     // 测试/自定义覆盖：CNCODER_HOME 环境变量优先
     if let Ok(custom_home) = std::env::var("CNCODER_HOME") {
         if !custom_home.is_empty() {
-            return std::path::PathBuf::from(custom_home)
-                .join("provider_activity.json");
+            return std::path::PathBuf::from(custom_home).join("provider_activity.json");
         }
     }
     let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
@@ -264,12 +266,11 @@ pub fn record_use(source_key: &str) {
     ensure_loaded();
     // CONC-BUG-005 修复：Mutex 中毒恢复
     let mut store_guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let store = store_guard.as_mut().expect("STORE 应在 ensure_loaded() 后已初始化");
+    let store = store_guard
+        .as_mut()
+        .expect("STORE 应在 ensure_loaded() 后已初始化");
 
-    let entry = store
-        .entries
-        .entry(source_key.to_string())
-        .or_default();
+    let entry = store.entries.entry(source_key.to_string()).or_default();
     entry.last_used_unix_secs = Some(Utc::now().timestamp() as u64);
 
     // best-effort 持久化

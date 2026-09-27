@@ -95,11 +95,11 @@ pub fn record_token_usage(session_id: &str, total_tokens: u64, output_tokens: u6
     let mut reg = lock_registry();
     let reg = reg.as_mut().unwrap();
 
-    let metrics = reg
-        .entry(session_id.to_string())
-        .or_default();
+    let metrics = reg.entry(session_id.to_string()).or_default();
 
-    metrics.token_samples.push((now, total_tokens, output_tokens));
+    metrics
+        .token_samples
+        .push((now, total_tokens, output_tokens));
     metrics.cumulative_total_tokens += total_tokens;
     metrics.cumulative_output_tokens += output_tokens;
     metrics.last_activity = Some(now);
@@ -115,9 +115,7 @@ pub fn record_turn(session_id: &str) {
     let mut reg = lock_registry();
     let reg = reg.as_mut().unwrap();
 
-    let metrics = reg
-        .entry(session_id.to_string())
-        .or_default();
+    let metrics = reg.entry(session_id.to_string()).or_default();
 
     metrics.turns += 1;
     metrics.last_activity = Some(now);
@@ -131,9 +129,7 @@ pub fn record_activity(session_id: &str) {
     let mut reg = lock_registry();
     let reg = reg.as_mut().unwrap();
 
-    let metrics = reg
-        .entry(session_id.to_string())
-        .or_default();
+    let metrics = reg.entry(session_id.to_string()).or_default();
 
     metrics.last_activity = Some(now);
 }
@@ -151,8 +147,7 @@ pub fn snapshot(session_id: &str) -> Option<SessionMetricsSnapshot> {
     // R13-CORE-002 修复：时间清理仅在 record_token_usage 时执行。若会话在记录后长时间
     // 无新活动，snapshot 会把遗漏的（已>1小时）过期样本全部计入 recent_total_tokens，
     // 与文档所述"滑动窗口内近期"语义不符。snapshot 只统计 1 小时窗口内的样本。
-    let cutoff = now
-        .checked_sub(Duration::from_secs(3600));
+    let cutoff = now.checked_sub(Duration::from_secs(3600));
     let recent_total_tokens: u64 = metrics
         .token_samples
         .iter()
@@ -160,7 +155,9 @@ pub fn snapshot(session_id: &str) -> Option<SessionMetricsSnapshot> {
         .map(|(_, total, _)| total)
         .sum();
 
-    let last_activity_age_secs = metrics.last_activity.map(|t| now.duration_since(t).as_secs());
+    let last_activity_age_secs = metrics
+        .last_activity
+        .map(|t| now.duration_since(t).as_secs());
 
     Some(SessionMetricsSnapshot {
         recent_total_tokens,
@@ -207,20 +204,12 @@ pub fn forget_inactive(max_idle_secs: u64) -> usize {
     let reg = reg.as_mut().unwrap();
 
     let before = reg.len();
-    reg.retain(|_, metrics| {
-        metrics
-            .last_activity
-            .map(|t| t > cutoff)
-            .unwrap_or(false)
-    });
+    reg.retain(|_, metrics| metrics.last_activity.map(|t| t > cutoff).unwrap_or(false));
     let after = reg.len();
     let removed = before - after;
 
     if removed > 0 {
-        debug!(
-            "SessionMetrics: 清理了 {} 个不活跃会话的指标",
-            removed
-        );
+        debug!("SessionMetrics: 清理了 {} 个不活跃会话的指标", removed);
     }
 
     removed

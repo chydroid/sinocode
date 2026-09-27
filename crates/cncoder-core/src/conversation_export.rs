@@ -387,12 +387,11 @@ impl ConversationExporter {
                         }
                     }
                 }
-                "system"
-                    if self.config.include_system_messages => {
-                        buf.push_str("**系统**:\n\n");
-                        buf.push_str(&self.extract_text_content(&msg.content));
-                        buf.push_str("\n\n");
-                    }
+                "system" if self.config.include_system_messages => {
+                    buf.push_str("**系统**:\n\n");
+                    buf.push_str(&self.extract_text_content(&msg.content));
+                    buf.push_str("\n\n");
+                }
                 _ => {}
             }
         }
@@ -419,7 +418,10 @@ impl ConversationExporter {
         let mut buf = String::new();
 
         let title = session.title.as_deref().unwrap_or("未命名会话");
-        buf.push_str(&format!("<div class=\"session\">\n<h2>{}</h2>\n", html_escape(title)));
+        buf.push_str(&format!(
+            "<div class=\"session\">\n<h2>{}</h2>\n",
+            html_escape(title)
+        ));
 
         if self.config.include_metadata {
             buf.push_str("<div class=\"metadata\">\n");
@@ -432,7 +434,10 @@ impl ConversationExporter {
                 session.created_at.format("%Y-%m-%d %H:%M:%S")
             ));
             if let Some(ref model) = session.model {
-                buf.push_str(&format!("<p><strong>模型:</strong> {}</p>\n", html_escape(model)));
+                buf.push_str(&format!(
+                    "<p><strong>模型:</strong> {}</p>\n",
+                    html_escape(model)
+                ));
             }
             buf.push_str(&format!(
                 "<p><strong>消息数:</strong> {}</p>\n",
@@ -537,9 +542,7 @@ impl ConversationExporter {
                     .iter()
                     .map(|b| match b {
                         cncoder_models::types::ContentBlock::Text { text } => text.clone(),
-                        cncoder_models::types::ContentBlock::Image { .. } => {
-                            "[图片]".to_string()
-                        }
+                        cncoder_models::types::ContentBlock::Image { .. } => "[图片]".to_string(),
                         // R13-EXPORT-001 修复：原 `_ => None` 会把 ToolUse/ToolResult
                         // 内容块静默丢弃，导致导出文档看不到工具的调用参数与返回结果，
                         // 工具交流记录在导出中缺失。改为渲染为可读文本。
@@ -574,16 +577,14 @@ impl ConversationExporter {
             .unwrap_or_else(|| PathBuf::from("."));
 
         // 确保输出目录存在
-        std::fs::create_dir_all(&output_dir)
-            .map_err(|e| format!("创建输出目录失败: {}", e))?;
+        std::fs::create_dir_all(&output_dir).map_err(|e| format!("创建输出目录失败: {}", e))?;
 
         // 生成文件名
         let filename = self.generate_filename(session_id);
         let file_path = output_dir.join(&filename);
 
         // 写入文件
-        std::fs::write(&file_path, content)
-            .map_err(|e| format!("写入文件失败: {}", e))?;
+        std::fs::write(&file_path, content).map_err(|e| format!("写入文件失败: {}", e))?;
 
         debug!("导出文件已写入: {}", file_path.display());
         Ok(file_path)
@@ -668,10 +669,7 @@ fn regex_replace_inline(text: &str, marker: char, end_tag: &str, start_tag: &str
     let double_marker = format!("{}{}", marker, marker);
 
     while i < chars.len() {
-        if i + 1 < chars.len()
-            && chars[i] == marker
-            && chars[i + 1] == marker
-        {
+        if i + 1 < chars.len() && chars[i] == marker && chars[i + 1] == marker {
             // 跳过双标记（块级处理）
             result.push(chars[i]);
             result.push(chars[i + 1]);

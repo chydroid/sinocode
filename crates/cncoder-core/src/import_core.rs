@@ -467,8 +467,7 @@ impl Importer {
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
                     if let Some(api_key) = json.get("apiKey").and_then(|v| v.as_str()) {
                         if !api_key.is_empty() {
-                            result.api_keys_imported =
-                                result.api_keys_imported.saturating_add(1);
+                            result.api_keys_imported = result.api_keys_imported.saturating_add(1);
                         }
                     }
                 }
@@ -483,10 +482,9 @@ impl Importer {
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
                     if let Some(model) = json.get("model").and_then(|v| v.as_str()) {
                         result.models_imported = result.models_imported.saturating_add(1);
-                        result.warnings.push(format!(
-                            "已从 Claude Code 导入模型配置: {}",
-                            model
-                        ));
+                        result
+                            .warnings
+                            .push(format!("已从 Claude Code 导入模型配置: {}", model));
                     }
                 }
             }
@@ -498,7 +496,9 @@ impl Importer {
         let claude_md = dir.join("CLAUDE.md");
         if claude_md.exists() {
             result.rules_imported = result.rules_imported.saturating_add(1);
-            result.warnings.push("已发现 CLAUDE.md 规则文件，可手动导入".to_string());
+            result
+                .warnings
+                .push("已发现 CLAUDE.md 规则文件，可手动导入".to_string());
         }
 
         // 检查项目中的 CLAUDE.md
@@ -519,10 +519,9 @@ impl Importer {
                     if let Some(servers) = json.get("mcpServers") {
                         if let Some(obj) = servers.as_object() {
                             result.mcp_configs_imported = obj.len();
-                            result.warnings.push(format!(
-                                "已发现 {} 个 MCP 服务器配置",
-                                obj.len()
-                            ));
+                            result
+                                .warnings
+                                .push(format!("已发现 {} 个 MCP 服务器配置", obj.len()));
                         }
                     }
                 }
@@ -534,13 +533,17 @@ impl Importer {
         if let Ok(key) = std::env::var("GITHUB_TOKEN") {
             if !key.is_empty() {
                 result.api_keys_imported = result.api_keys_imported.saturating_add(1);
-                result.warnings.push("已从环境变量 GITHUB_TOKEN 导入 GitHub Token".to_string());
+                result
+                    .warnings
+                    .push("已从环境变量 GITHUB_TOKEN 导入 GitHub Token".to_string());
             }
         }
         if let Ok(key) = std::env::var("COPILOT_API_KEY") {
             if !key.is_empty() {
                 result.api_keys_imported = result.api_keys_imported.saturating_add(1);
-                result.warnings.push("已从环境变量 COPILOT_API_KEY 导入 Copilot API Key".to_string());
+                result
+                    .warnings
+                    .push("已从环境变量 COPILOT_API_KEY 导入 Copilot API Key".to_string());
             }
         }
     }
@@ -561,7 +564,9 @@ impl Importer {
                 // 导入 Cursor 的模型配置
                 let settings = cursor_dir.join("User").join("settings.json");
                 if settings.exists() {
-                    result.warnings.push("已发现 Cursor 配置文件，可手动导入设置".to_string());
+                    result
+                        .warnings
+                        .push("已发现 Cursor 配置文件，可手动导入设置".to_string());
                 }
             }
         }
@@ -572,10 +577,9 @@ impl Importer {
             for conf_name in &[".aider.conf.yml", ".aider.conf"] {
                 let conf_path = home.join(conf_name);
                 if conf_path.exists() {
-                    result.warnings.push(format!(
-                        "已发现 Aider 配置文件: {}",
-                        conf_path.display()
-                    ));
+                    result
+                        .warnings
+                        .push(format!("已发现 Aider 配置文件: {}", conf_path.display()));
                     result.models_imported = result.models_imported.saturating_add(1);
                 }
             }

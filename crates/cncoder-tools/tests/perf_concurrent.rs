@@ -20,7 +20,11 @@ fn ctx_in(dir: &std::path::Path) -> ToolContext {
 async fn perf_concurrent_read_file_50() {
     let tmp = tempdir().unwrap();
     for i in 0..50 {
-        std::fs::write(tmp.path().join(format!("file_{}.txt", i)), format!("content {}", i)).unwrap();
+        std::fs::write(
+            tmp.path().join(format!("file_{}.txt", i)),
+            format!("content {}", i),
+        )
+        .unwrap();
     }
 
     let registry = Arc::new(cncoder_tools::ToolRegistry::default());
@@ -47,7 +51,10 @@ async fn perf_concurrent_read_file_50() {
     }
     let elapsed = start.elapsed();
 
-    println!("50 concurrent read_file: {:?} ({} success)", elapsed, success);
+    println!(
+        "50 concurrent read_file: {:?} ({} success)",
+        elapsed, success
+    );
     assert_eq!(success, 50);
     assert!(
         elapsed.as_millis() < 2000,
@@ -89,7 +96,10 @@ async fn perf_concurrent_write_file_10() {
     }
     let elapsed = start.elapsed();
 
-    println!("10 concurrent write_file: {:?} ({} success)", elapsed, success);
+    println!(
+        "10 concurrent write_file: {:?} ({} success)",
+        elapsed, success
+    );
     assert_eq!(success, 10);
     assert!(
         elapsed.as_millis() < 2000,
@@ -105,7 +115,11 @@ async fn perf_concurrent_write_file_10() {
 async fn perf_concurrent_search_files_20() {
     let tmp = tempdir().unwrap();
     for i in 0..100 {
-        std::fs::write(tmp.path().join(format!("file_{}.rs", i)), format!("// {}", i)).unwrap();
+        std::fs::write(
+            tmp.path().join(format!("file_{}.rs", i)),
+            format!("// {}", i),
+        )
+        .unwrap();
     }
 
     let ctx = ctx_in(tmp.path());
@@ -118,10 +132,7 @@ async fn perf_concurrent_search_files_20() {
             let registry = Arc::new(cncoder_tools::ToolRegistry::default());
             let executor = ToolExecutor::new(registry, ctx);
             executor
-                .execute(
-                    "search_files",
-                    &serde_json::json!({"pattern": "**/*.rs"}),
-                )
+                .execute("search_files", &serde_json::json!({"pattern": "**/*.rs"}))
                 .await
                 .unwrap()
         }));
@@ -134,7 +145,10 @@ async fn perf_concurrent_search_files_20() {
     }
     let elapsed = start.elapsed();
 
-    println!("20 concurrent search_files (independent executors): {:?} ({} success)", elapsed, success);
+    println!(
+        "20 concurrent search_files (independent executors): {:?} ({} success)",
+        elapsed, success
+    );
     assert_eq!(success, 20);
     assert!(
         elapsed.as_millis() < 3000,

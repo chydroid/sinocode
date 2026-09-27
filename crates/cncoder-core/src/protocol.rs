@@ -145,10 +145,7 @@ pub enum ProtocolRequest {
     RefreshModels { id: MessageId },
 
     /// 设置模型
-    SetModel {
-        id: MessageId,
-        model: String,
-    },
+    SetModel { id: MessageId, model: String },
 
     /// 设置路由
     SetRoute {
@@ -157,10 +154,7 @@ pub enum ProtocolRequest {
     },
 
     /// 设置子代理模型
-    SetSubagentModel {
-        id: MessageId,
-        model: String,
-    },
+    SetSubagentModel { id: MessageId, model: String },
 
     /// 运行子代理
     RunSubagent {
@@ -170,28 +164,16 @@ pub enum ProtocolRequest {
     },
 
     /// 设置推理强度
-    SetReasoningEffort {
-        id: MessageId,
-        effort: String,
-    },
+    SetReasoningEffort { id: MessageId, effort: String },
 
     /// 设置服务层级
-    SetServiceTier {
-        id: MessageId,
-        tier: String,
-    },
+    SetServiceTier { id: MessageId, tier: String },
 
     /// 设置传输方式
-    SetTransport {
-        id: MessageId,
-        transport: String,
-    },
+    SetTransport { id: MessageId, transport: String },
 
     /// 设置高级模式
-    SetPremiumMode {
-        id: MessageId,
-        enabled: bool,
-    },
+    SetPremiumMode { id: MessageId, enabled: bool },
 
     /// 设置功能开关
     SetFeature {
@@ -201,10 +183,7 @@ pub enum ProtocolRequest {
     },
 
     /// 设置压缩模式
-    SetCompactionMode {
-        id: MessageId,
-        mode: String,
-    },
+    SetCompactionMode { id: MessageId, mode: String },
 
     /// 重命名会话
     RenameSession {
@@ -234,13 +213,9 @@ pub enum ProtocolRequest {
     },
 
     /// 订阅事件
-    Subscribe {
-        id: MessageId,
-        events: Vec<String>,
-    },
+    Subscribe { id: MessageId, events: Vec<String> },
 
     // ── Swarm / Agent 间通信 ──
-
     /// Agent 注册
     AgentRegister {
         id: MessageId,
@@ -294,22 +269,13 @@ pub enum ProtocolRequest {
     CommListChannels { id: MessageId },
 
     /// 频道成员
-    CommChannelMembers {
-        id: MessageId,
-        channel: String,
-    },
+    CommChannelMembers { id: MessageId, channel: String },
 
     /// 提议计划
-    CommProposePlan {
-        id: MessageId,
-        plan: String,
-    },
+    CommProposePlan { id: MessageId, plan: String },
 
     /// 批准计划
-    CommApprovePlan {
-        id: MessageId,
-        plan_id: String,
-    },
+    CommApprovePlan { id: MessageId, plan_id: String },
 
     /// 拒绝计划
     CommRejectPlan {
@@ -325,10 +291,7 @@ pub enum ProtocolRequest {
     },
 
     /// 展开节点
-    CommExpandNode {
-        id: MessageId,
-        node_id: String,
-    },
+    CommExpandNode { id: MessageId, node_id: String },
 
     /// 完成节点
     CommCompleteNode {
@@ -384,10 +347,7 @@ pub enum ProtocolRequest {
     },
 
     /// 提交完成报告
-    CommReport {
-        id: MessageId,
-        report: String,
-    },
+    CommReport { id: MessageId, report: String },
 
     /// 读取上下文
     CommReadContext {
@@ -425,16 +385,10 @@ pub enum ProtocolRequest {
     },
 
     /// 订阅频道
-    CommSubscribeChannel {
-        id: MessageId,
-        channel: String,
-    },
+    CommSubscribeChannel { id: MessageId, channel: String },
 
     /// 取消订阅频道
-    CommUnsubscribeChannel {
-        id: MessageId,
-        channel: String,
-    },
+    CommUnsubscribeChannel { id: MessageId, channel: String },
 
     /// 等待成员
     CommAwaitMembers {
@@ -633,9 +587,7 @@ pub enum ProtocolEvent {
     },
 
     /// 系统提醒
-    SystemReminder {
-        content: String,
-    },
+    SystemReminder { content: String },
 
     /// 批量进度
     BatchProgress {
@@ -678,19 +630,13 @@ pub enum ProtocolEvent {
     },
 
     /// 对话历史
-    History {
-        messages: Vec<HistoryMessage>,
-    },
+    History { messages: Vec<HistoryMessage> },
 
     /// 模型目录
-    ModelCatalog {
-        models: Vec<ModelInfo>,
-    },
+    ModelCatalog { models: Vec<ModelInfo> },
 
     /// 压缩历史
-    CompactedHistory {
-        messages: Vec<HistoryMessage>,
-    },
+    CompactedHistory { messages: Vec<HistoryMessage> },
 
     /// 子代理结果
     SubagentResult {
@@ -949,7 +895,10 @@ mod tests {
         assert!(encoded.ends_with('\n'));
         let decoded: ProtocolEvent = serde_json::from_str(encoded.trim()).unwrap();
         match decoded {
-            ProtocolEvent::TextDelta { content, message_id } => {
+            ProtocolEvent::TextDelta {
+                content,
+                message_id,
+            } => {
                 assert_eq!(content, "Hello");
                 assert_eq!(message_id, Some("msg_1".to_string()));
             }

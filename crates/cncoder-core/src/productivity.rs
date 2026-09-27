@@ -246,9 +246,7 @@ impl ProductivityTracker {
 
         sp.tool_calls += 1;
         sp.last_activity = Some(Instant::now());
-        *sp.tools_used
-            .entry(tool_name.to_string())
-            .or_insert(0) += 1;
+        *sp.tools_used.entry(tool_name.to_string()).or_insert(0) += 1;
 
         if let Some(stats) = self.daily_stats.get_mut(&today) {
             stats.tool_calls += 1;
@@ -326,9 +324,7 @@ impl ProductivityTracker {
             .entry(session_id.to_string())
             .or_default();
 
-        *sp.models_used
-            .entry(model.to_string())
-            .or_insert(0) += 1;
+        *sp.models_used.entry(model.to_string()).or_insert(0) += 1;
         sp.last_activity = Some(Instant::now());
     }
 
@@ -511,9 +507,8 @@ impl ProductivityTracker {
         // 确保目录存在
         if let Some(parent) = storage_path.parent() {
             if !parent.exists() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    format!("创建 productivity 数据目录失败: {}", e)
-                })?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建 productivity 数据目录失败: {}", e))?;
             }
         }
 
@@ -523,10 +518,7 @@ impl ProductivityTracker {
         std::fs::write(&storage_path, json)
             .map_err(|e| format!("写入生产力统计数据失败: {}", e))?;
 
-        debug!(
-            "ProductivityTracker: 统计数据已保存到 {:?}",
-            storage_path
-        );
+        debug!("ProductivityTracker: 统计数据已保存到 {:?}", storage_path);
         Ok(())
     }
 
@@ -539,13 +531,11 @@ impl ProductivityTracker {
             return Ok(());
         }
 
-        let json = std::fs::read_to_string(&storage_path).map_err(|e| {
-            format!("读取生产力统计数据失败: {}", e)
-        })?;
+        let json = std::fs::read_to_string(&storage_path)
+            .map_err(|e| format!("读取生产力统计数据失败: {}", e))?;
 
-        self.daily_stats = serde_json::from_str(&json).map_err(|e| {
-            format!("反序列化生产力统计数据失败: {}", e)
-        })?;
+        self.daily_stats = serde_json::from_str(&json)
+            .map_err(|e| format!("反序列化生产力统计数据失败: {}", e))?;
 
         info!(
             "ProductivityTracker: 已加载 {} 天的统计数据",
@@ -585,7 +575,10 @@ impl ProductivityTracker {
                 .collect();
             // 按 last_activity 升序（最早的在前面）
             completed.sort_by_key(|(_, t)| *t);
-            let to_remove = self.session_trackers.len().saturating_sub(MAX_SESSION_TRACKERS);
+            let to_remove = self
+                .session_trackers
+                .len()
+                .saturating_sub(MAX_SESSION_TRACKERS);
             for (id, _) in completed.iter().take(to_remove) {
                 self.session_trackers.remove(id);
             }
@@ -766,15 +759,42 @@ fn analyze_trends(daily_stats: &[ProductivityStats]) -> Vec<Trend> {
 
     #[allow(clippy::type_complexity)]
     let metrics: Vec<(&str, Box<dyn Fn(&ProductivityStats) -> f64>)> = vec![
-        ("总消息数", Box::new(|s: &ProductivityStats| s.total_messages as f64)),
-        ("总 Token 消耗", Box::new(|s: &ProductivityStats| s.total_tokens as f64)),
-        ("工具调用次数", Box::new(|s: &ProductivityStats| s.tool_calls as f64)),
-        ("文件操作次数", Box::new(|s: &ProductivityStats| s.file_operations as f64)),
-        ("代码行数变更", Box::new(|s: &ProductivityStats| s.lines_changed as f64)),
-        ("代码审查次数", Box::new(|s: &ProductivityStats| s.code_reviews as f64)),
-        ("测试执行次数", Box::new(|s: &ProductivityStats| s.tests_run as f64)),
-        ("活动时长", Box::new(|s: &ProductivityStats| s.active_minutes as f64)),
-        ("生产力得分", Box::new(|s: &ProductivityStats| s.productivity_score)),
+        (
+            "总消息数",
+            Box::new(|s: &ProductivityStats| s.total_messages as f64),
+        ),
+        (
+            "总 Token 消耗",
+            Box::new(|s: &ProductivityStats| s.total_tokens as f64),
+        ),
+        (
+            "工具调用次数",
+            Box::new(|s: &ProductivityStats| s.tool_calls as f64),
+        ),
+        (
+            "文件操作次数",
+            Box::new(|s: &ProductivityStats| s.file_operations as f64),
+        ),
+        (
+            "代码行数变更",
+            Box::new(|s: &ProductivityStats| s.lines_changed as f64),
+        ),
+        (
+            "代码审查次数",
+            Box::new(|s: &ProductivityStats| s.code_reviews as f64),
+        ),
+        (
+            "测试执行次数",
+            Box::new(|s: &ProductivityStats| s.tests_run as f64),
+        ),
+        (
+            "活动时长",
+            Box::new(|s: &ProductivityStats| s.active_minutes as f64),
+        ),
+        (
+            "生产力得分",
+            Box::new(|s: &ProductivityStats| s.productivity_score),
+        ),
     ];
 
     for (metric_name, extractor) in &metrics {
@@ -833,7 +853,8 @@ fn generate_suggestions(total: &ProductivityStats, trends: &[Trend]) -> Vec<Stri
 
     // 低生产力得分建议
     if total.productivity_score < 30.0 {
-        suggestions.push("生产力得分较低，建议增加工具使用频率，充分利用 AI 辅助能力。".to_string());
+        suggestions
+            .push("生产力得分较低，建议增加工具使用频率，充分利用 AI 辅助能力。".to_string());
     }
 
     // 代码审查过少建议
@@ -851,13 +872,16 @@ fn generate_suggestions(total: &ProductivityStats, trends: &[Trend]) -> Vec<Stri
         if trend.direction == TrendDirection::Down && trend.change_percent > 20.0 {
             match trend.metric.as_str() {
                 "总消息数" => {
-                    suggestions.push("消息数大幅下降，检查是否减少了与 AI 助手的互动。".to_string());
+                    suggestions
+                        .push("消息数大幅下降，检查是否减少了与 AI 助手的互动。".to_string());
                 }
                 "工具调用次数" => {
-                    suggestions.push("工具调用次数下降，建议更多利用自动化工具提升效率。".to_string());
+                    suggestions
+                        .push("工具调用次数下降，建议更多利用自动化工具提升效率。".to_string());
                 }
                 "生产力得分" => {
-                    suggestions.push("生产力得分下降，建议回顾工作流程，找出效率瓶颈。".to_string());
+                    suggestions
+                        .push("生产力得分下降，建议回顾工作流程，找出效率瓶颈。".to_string());
                 }
                 _ => {}
             }
@@ -872,7 +896,8 @@ fn generate_suggestions(total: &ProductivityStats, trends: &[Trend]) -> Vec<Stri
                     suggestions.push("生产力得分显著提升，继续保持！".to_string());
                 }
                 "工具调用次数" => {
-                    suggestions.push("工具调用次数增加，说明你正在充分利用 AI 辅助能力。".to_string());
+                    suggestions
+                        .push("工具调用次数增加，说明你正在充分利用 AI 辅助能力。".to_string());
                 }
                 _ => {}
             }
@@ -1045,9 +1070,9 @@ mod tests {
         let stats = ProductivityStats {
             active_minutes: 60,
             total_tokens: 60000, // 1000 tokens/min
-            tool_calls: 30, // 3 * 3 = 9
-            code_reviews: 2, // 2 * 5 = 10
-            tests_run: 3, // 3 * 2 = 6
+            tool_calls: 30,      // 3 * 3 = 9
+            code_reviews: 2,     // 2 * 5 = 10
+            tests_run: 3,        // 3 * 2 = 6
             ..Default::default()
         };
 
@@ -1061,9 +1086,9 @@ mod tests {
         let stats = ProductivityStats {
             active_minutes: 60,
             total_tokens: 600000, // 10000 tokens/min → capped at 20
-            tool_calls: 100, // 10 * 3 = 30 → capped at 15
-            code_reviews: 10, // 10 * 5 = 50 → capped at 15
-            tests_run: 10, // 10 * 2 = 20 → capped at 10
+            tool_calls: 100,      // 10 * 3 = 30 → capped at 15
+            code_reviews: 10,     // 10 * 5 = 50 → capped at 15
+            tests_run: 10,        // 10 * 2 = 20 → capped at 10
             ..Default::default()
         };
 

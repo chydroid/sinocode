@@ -36,7 +36,6 @@ pub enum ReasoningEffort {
     Max,
 }
 
-
 impl ReasoningEffort {
     /// OpenAI 原生支持的 effort 阶梯
     pub const OPENAI_LADDER: &'static [Self] = &[
@@ -131,10 +130,7 @@ impl ReasoningEffort {
     /// - DeepSeek: 无 minimal/xhigh
     /// - Anthropic Claude: 取决于模型能力
     /// - 其他: 空阶梯（不支持 reasoning_effort）
-    pub fn ladder_for(
-        provider_name: Option<&str>,
-        model_name: Option<&str>,
-    ) -> Vec<Self> {
+    pub fn ladder_for(provider_name: Option<&str>, model_name: Option<&str>) -> Vec<Self> {
         let provider = provider_name.unwrap_or_default().to_ascii_lowercase();
         let model = model_name.unwrap_or_default().to_ascii_lowercase();
 
@@ -152,13 +148,7 @@ impl ReasoningEffort {
 
         // DeepSeek: 无 minimal/xhigh
         if provider.contains("deepseek") || model.contains("deepseek") {
-            return vec![
-                Self::None,
-                Self::Low,
-                Self::Medium,
-                Self::High,
-                Self::Max,
-            ];
+            return vec![Self::None, Self::Low, Self::Medium, Self::High, Self::Max];
         }
 
         // OpenAI / OpenAI 兼容
@@ -184,11 +174,7 @@ impl ReasoningEffort {
     }
 
     /// 是否为该 provider/model 支持的合法值
-    pub fn is_supported_for(
-        self,
-        provider_name: Option<&str>,
-        model_name: Option<&str>,
-    ) -> bool {
+    pub fn is_supported_for(self, provider_name: Option<&str>, model_name: Option<&str>) -> bool {
         Self::ladder_for(provider_name, model_name).contains(&self)
     }
 }
@@ -223,9 +209,18 @@ mod tests {
 
     #[test]
     fn test_from_str_case_insensitive() {
-        assert_eq!(ReasoningEffort::from_str("HIGH"), Some(ReasoningEffort::High));
-        assert_eq!(ReasoningEffort::from_str("Medium"), Some(ReasoningEffort::Medium));
-        assert_eq!(ReasoningEffort::from_str("  none  "), Some(ReasoningEffort::None));
+        assert_eq!(
+            ReasoningEffort::from_str("HIGH"),
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            ReasoningEffort::from_str("Medium"),
+            Some(ReasoningEffort::Medium)
+        );
+        assert_eq!(
+            ReasoningEffort::from_str("  none  "),
+            Some(ReasoningEffort::None)
+        );
     }
 
     #[test]
@@ -251,7 +246,11 @@ mod tests {
             .map(|e| e.estimated_thinking_tokens())
             .collect();
         for i in 1..tokens.len() {
-            assert!(tokens[i - 1] < tokens[i], "tokens should be monotonic at index {}", i);
+            assert!(
+                tokens[i - 1] < tokens[i],
+                "tokens should be monotonic at index {}",
+                i
+            );
         }
     }
 
@@ -286,14 +285,23 @@ mod tests {
         let ladder = ReasoningEffort::ladder_for(Some("openrouter"), None);
         assert!(ladder.contains(&ReasoningEffort::Minimal));
         assert!(ladder.contains(&ReasoningEffort::Xhigh));
-        assert!(!ladder.contains(&ReasoningEffort::Max), "OpenRouter 不支持 max");
+        assert!(
+            !ladder.contains(&ReasoningEffort::Max),
+            "OpenRouter 不支持 max"
+        );
     }
 
     #[test]
     fn test_ladder_for_deepseek() {
         let ladder = ReasoningEffort::ladder_for(Some("deepseek"), None);
-        assert!(!ladder.contains(&ReasoningEffort::Minimal), "DeepSeek 无 minimal");
-        assert!(!ladder.contains(&ReasoningEffort::Xhigh), "DeepSeek 无 xhigh");
+        assert!(
+            !ladder.contains(&ReasoningEffort::Minimal),
+            "DeepSeek 无 minimal"
+        );
+        assert!(
+            !ladder.contains(&ReasoningEffort::Xhigh),
+            "DeepSeek 无 xhigh"
+        );
         assert!(ladder.contains(&ReasoningEffort::Max));
     }
 

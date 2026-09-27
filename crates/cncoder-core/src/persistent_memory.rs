@@ -137,14 +137,12 @@ impl PersistentMemoryStore {
     ///
     /// `storage_dir` 通常是 `<project_root>/.cncoder/memory`
     pub fn open(storage_dir: &Path) -> CoreResult<Self> {
-        std::fs::create_dir_all(storage_dir).map_err(|e| {
-            CoreError::Internal(format!("创建记忆存储目录失败: {}", e))
-        })?;
+        std::fs::create_dir_all(storage_dir)
+            .map_err(|e| CoreError::Internal(format!("创建记忆存储目录失败: {}", e)))?;
 
         let db_path = storage_dir.join("memory.db");
-        let conn = Connection::open(&db_path).map_err(|e| {
-            CoreError::Internal(format!("打开记忆 SQLite 失败: {}", e))
-        })?;
+        let conn = Connection::open(&db_path)
+            .map_err(|e| CoreError::Internal(format!("打开记忆 SQLite 失败: {}", e)))?;
 
         // WAL 模式
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -208,9 +206,8 @@ impl PersistentMemoryStore {
         // 确保 tasks 子目录存在
         let tasks_dir = storage_dir.join("tasks");
         if !tasks_dir.exists() {
-            std::fs::create_dir_all(&tasks_dir).map_err(|e| {
-                CoreError::Internal(format!("创建 tasks 目录失败: {}", e))
-            })?;
+            std::fs::create_dir_all(&tasks_dir)
+                .map_err(|e| CoreError::Internal(format!("创建 tasks 目录失败: {}", e)))?;
         }
 
         debug!("持久化记忆存储已就绪: {:?}", db_path);
@@ -336,7 +333,13 @@ impl PersistentMemoryStore {
     }
 
     /// 更新记忆条目
-    pub fn update(&self, id: &str, title: Option<&str>, content: Option<&str>, tags: Option<&[String]>) -> CoreResult<Option<MemoryEntry>> {
+    pub fn update(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        content: Option<&str>,
+        tags: Option<&[String]>,
+    ) -> CoreResult<Option<MemoryEntry>> {
         // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
         let conn = self.conn.lock().unwrap_or_else(|e| {
             tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
@@ -345,7 +348,15 @@ impl PersistentMemoryStore {
 
         // 先读取现有条目
         // R10-F11: 区分 QueryReturnedNoRows（合法，返回 None）与其他 SQLite 错误（应传播）
-        type ExistingRow = (String, String, String, Option<String>, String, String, String);
+        type ExistingRow = (
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+        );
         let existing: Option<ExistingRow> = match conn.query_row(
             "SELECT category, title, content, task_id, tags, created_at, updated_at FROM memories WHERE id = ?1",
             params![id],
@@ -366,7 +377,8 @@ impl PersistentMemoryStore {
             Err(e) => return Err(CoreError::Internal(format!("查询记忆条目失败: {}", e))),
         };
 
-        let Some((category_str, old_title, old_content, task_id, old_tags, created_at, _)) = existing
+        let Some((category_str, old_title, old_content, task_id, old_tags, created_at, _)) =
+            existing
         else {
             return Ok(None);
         };
@@ -376,9 +388,13 @@ impl PersistentMemoryStore {
 
         let new_title = title.map(|s| s.to_string()).unwrap_or(old_title);
         let new_content = content.map(|s| s.to_string()).unwrap_or(old_content);
-        let new_tags = tags
-            .map(|t| t.to_vec())
-            .unwrap_or_else(|| old_tags.split(',').filter(|s| !s.is_empty()).map(String::from).collect());
+        let new_tags = tags.map(|t| t.to_vec()).unwrap_or_else(|| {
+            old_tags
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        });
         let now = Utc::now();
 
         conn.execute(
@@ -422,28 +438,26 @@ impl PersistentMemoryStore {
         // PERSIST-BUG-002 修复：先查询条目信息，用于同步删除 Markdown 章节
         // 区分 "行不存在"（合法 None）与 "查询出错"（应传播错误）
         let entry_info: Option<(MemoryCategory, Option<String>)> = match conn.query_row(
-                "SELECT category, task_id FROM memories WHERE id = ?1",
-                params![id],
-                |row| {
-                    let cat_str: String = row.get(0)?;
-                    let task_id: Option<String> = row.get(1)?;
-                    let category = match cat_str.as_str() {
-                        "project" => MemoryCategory::Project,
-                        "checkpoint" => MemoryCategory::Checkpoint,
-                        "note" => MemoryCategory::Note,
-                        "task_progress" => MemoryCategory::TaskProgress,
-                        "decision" => MemoryCategory::Decision,
-                        _ => MemoryCategory::Note,
-                    };
-                    Ok((category, task_id))
-                },
-            ) {
+            "SELECT category, task_id FROM memories WHERE id = ?1",
+            params![id],
+            |row| {
+                let cat_str: String = row.get(0)?;
+                let task_id: Option<String> = row.get(1)?;
+                let category = match cat_str.as_str() {
+                    "project" => MemoryCategory::Project,
+                    "checkpoint" => MemoryCategory::Checkpoint,
+                    "note" => MemoryCategory::Note,
+                    "task_progress" => MemoryCategory::TaskProgress,
+                    "decision" => MemoryCategory::Decision,
+                    _ => MemoryCategory::Note,
+                };
+                Ok((category, task_id))
+            },
+        ) {
             Ok(info) => Some(info),
             Err(rusqlite::Error::QueryReturnedNoRows) => None,
             Err(e) => {
-                return Err(CoreError::Internal(format!(
-                    "查询记忆条目信息失败: {}", e
-                )));
+                return Err(CoreError::Internal(format!("查询记忆条目信息失败: {}", e)));
             }
         };
 
@@ -456,10 +470,7 @@ impl PersistentMemoryStore {
         if affected > 0 {
             if let Some((category, task_id)) = entry_info {
                 if let Err(e) = self.remove_entry_from_markdown(id, category, task_id) {
-                    tracing::warn!(
-                        "从 Markdown 移除条目 {} 失败（SQLite 已删除）: {}",
-                        id, e
-                    );
+                    tracing::warn!("从 Markdown 移除条目 {} 失败（SQLite 已删除）: {}", id, e);
                 }
             }
         }
@@ -510,7 +521,9 @@ impl PersistentMemoryStore {
 
         // 写回文件（与 sync_entry_to_markdown 一致的标题行）
         let title_line = match category {
-            MemoryCategory::Project => "# 项目记忆（MEMORY.md）\n\n> 持久项目知识、规则、架构决策。可手动编辑。\n",
+            MemoryCategory::Project => {
+                "# 项目记忆（MEMORY.md）\n\n> 持久项目知识、规则、架构决策。可手动编辑。\n"
+            }
             MemoryCategory::Checkpoint => "# 会话检查点\n\n> 自动维护的会话状态快照。\n",
             MemoryCategory::Note => "# 临时笔记\n\n> 临时记录区。\n",
             MemoryCategory::TaskProgress => "# 任务进度\n\n> 每个任务的进度日志。\n",
@@ -568,8 +581,8 @@ impl PersistentMemoryStore {
                 .query_map(params![fts_query, limit as i64], |row| {
                     let category_str: String = row.get(1)?;
                     let tags_str: String = row.get(5)?;
-                    let category = MemoryCategory::parse_str(&category_str)
-                        .unwrap_or(MemoryCategory::Note);
+                    let category =
+                        MemoryCategory::parse_str(&category_str).unwrap_or(MemoryCategory::Note);
                     let tags: Vec<String> = tags_str
                         .split(',')
                         .filter(|s| !s.is_empty())
@@ -622,8 +635,8 @@ impl PersistentMemoryStore {
                 .query_map(params![like_pattern, limit as i64], |row| {
                     let category_str: String = row.get(1)?;
                     let tags_str: String = row.get(5)?;
-                    let category = MemoryCategory::parse_str(&category_str)
-                        .unwrap_or(MemoryCategory::Note);
+                    let category =
+                        MemoryCategory::parse_str(&category_str).unwrap_or(MemoryCategory::Note);
                     let tags: Vec<String> = tags_str
                         .split(',')
                         .filter(|s| !s.is_empty())
@@ -653,7 +666,10 @@ impl PersistentMemoryStore {
                 let r = r.map_err(|e| CoreError::Internal(format!("LIKE 结果收集失败: {}", e)))?;
                 if seen_ids.insert(r.id.clone()) {
                     // LIKE 命中给一个较差的 rank（数值更大 = 更不相关）
-                    results.push(MemorySearchResult { entry: r, rank: 100.0 });
+                    results.push(MemorySearchResult {
+                        entry: r,
+                        rank: 100.0,
+                    });
                 }
             }
         }
@@ -694,7 +710,11 @@ impl PersistentMemoryStore {
     }
 
     /// 按类别列出记忆
-    pub fn list_by_category(&self, category: MemoryCategory, limit: usize) -> CoreResult<Vec<MemoryEntry>> {
+    pub fn list_by_category(
+        &self,
+        category: MemoryCategory,
+        limit: usize,
+    ) -> CoreResult<Vec<MemoryEntry>> {
         // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
         let conn = self.conn.lock().unwrap_or_else(|e| {
             tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
@@ -770,7 +790,8 @@ impl PersistentMemoryStore {
                 let created_at_str: String = row.get(6)?;
                 let updated_at_str: String = row.get(7)?;
                 let category_str: String = row.get(1)?;
-                let category = MemoryCategory::parse_str(&category_str).unwrap_or(MemoryCategory::TaskProgress);
+                let category = MemoryCategory::parse_str(&category_str)
+                    .unwrap_or(MemoryCategory::TaskProgress);
                 Ok(MemoryEntry {
                     id: row.get(0)?,
                     category,
@@ -904,7 +925,9 @@ impl PersistentMemoryStore {
 
         // 写回文件
         let title_line = match entry.category {
-            MemoryCategory::Project => "# 项目记忆（MEMORY.md）\n\n> 持久项目知识、规则、架构决策。可手动编辑。\n",
+            MemoryCategory::Project => {
+                "# 项目记忆（MEMORY.md）\n\n> 持久项目知识、规则、架构决策。可手动编辑。\n"
+            }
             MemoryCategory::Checkpoint => "# 会话检查点\n\n> 自动维护的会话状态快照。\n",
             MemoryCategory::Note => "# 临时笔记\n\n> 临时记录区。\n",
             MemoryCategory::TaskProgress => "# 任务进度\n\n> 每个任务的进度日志。\n",
@@ -926,12 +949,20 @@ impl PersistentMemoryStore {
     fn markdown_path_for(&self, entry: &MemoryEntry) -> CoreResult<PathBuf> {
         Ok(match entry.category {
             MemoryCategory::TaskProgress => {
-                let task_id = entry.task_id.clone().unwrap_or_else(|| "unknown".to_string());
+                let task_id = entry
+                    .task_id
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string());
                 // R11-F1: 校验 task_id 防止路径遍历（Agent/LLM 可传入恶意 task_id 如 "../../etc/passwd"）
                 Self::validate_single_component(&task_id)?;
-                self.storage_dir.join("tasks").join(&task_id).join("progress.md")
+                self.storage_dir
+                    .join("tasks")
+                    .join(&task_id)
+                    .join("progress.md")
             }
-            MemoryCategory::Project | MemoryCategory::Decision => self.storage_dir.join("MEMORY.md"),
+            MemoryCategory::Project | MemoryCategory::Decision => {
+                self.storage_dir.join("MEMORY.md")
+            }
             MemoryCategory::Checkpoint => self.storage_dir.join("checkpoint.md"),
             MemoryCategory::Note => self.storage_dir.join("notes.md"),
         })
@@ -1098,7 +1129,11 @@ impl MemoryEntry {
     }
 
     /// 创建一条新的任务进度
-    pub fn task_progress(task_id: impl Into<String>, title: impl Into<String>, content: impl Into<String>) -> Self {
+    pub fn task_progress(
+        task_id: impl Into<String>,
+        title: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
         Self {
             id: String::new(),
             category: MemoryCategory::TaskProgress,
@@ -1162,7 +1197,9 @@ mod tests {
         let (_tmp, store) = create_test_store();
         assert_eq!(store.count().unwrap(), 0);
 
-        store.add(MemoryEntry::project("测试项目", "这是一个测试项目")).unwrap();
+        store
+            .add(MemoryEntry::project("测试项目", "这是一个测试项目"))
+            .unwrap();
         assert_eq!(store.count().unwrap(), 1);
 
         store.add(MemoryEntry::note("笔记1", "临时记录")).unwrap();
@@ -1172,8 +1209,18 @@ mod tests {
     #[test]
     fn test_search_english() {
         let (_tmp, store) = create_test_store();
-        store.add(MemoryEntry::project("Rust project", "Using tokio async runtime")).unwrap();
-        store.add(MemoryEntry::note("Python note", "List comprehension is powerful")).unwrap();
+        store
+            .add(MemoryEntry::project(
+                "Rust project",
+                "Using tokio async runtime",
+            ))
+            .unwrap();
+        store
+            .add(MemoryEntry::note(
+                "Python note",
+                "List comprehension is powerful",
+            ))
+            .unwrap();
 
         let results = store.search("tokio", 10).unwrap();
         assert!(!results.is_empty());
@@ -1187,8 +1234,15 @@ mod tests {
     #[test]
     fn test_search_chinese() {
         let (_tmp, store) = create_test_store();
-        store.add(MemoryEntry::project("中文项目", "采用分层架构，使用 PostgreSQL 数据库")).unwrap();
-        store.add(MemoryEntry::note("笔记", "调试 async 死锁问题")).unwrap();
+        store
+            .add(MemoryEntry::project(
+                "中文项目",
+                "采用分层架构，使用 PostgreSQL 数据库",
+            ))
+            .unwrap();
+        store
+            .add(MemoryEntry::note("笔记", "调试 async 死锁问题"))
+            .unwrap();
 
         let results = store.search("架构", 10).unwrap();
         assert!(!results.is_empty());
@@ -1201,7 +1255,12 @@ mod tests {
     #[test]
     fn test_search_prefix() {
         let (_tmp, store) = create_test_store();
-        store.add(MemoryEntry::project("async lib", "asynchronous programming")).unwrap();
+        store
+            .add(MemoryEntry::project(
+                "async lib",
+                "asynchronous programming",
+            ))
+            .unwrap();
 
         // 前缀匹配
         let results = store.search("async", 10).unwrap();
@@ -1226,7 +1285,9 @@ mod tests {
         store.add(MemoryEntry::project("项目1", "内容1")).unwrap();
         store.add(MemoryEntry::project("项目2", "内容2")).unwrap();
         store.add(MemoryEntry::note("笔记1", "笔记内容")).unwrap();
-        store.add(MemoryEntry::decision("决策1", "决策内容")).unwrap();
+        store
+            .add(MemoryEntry::decision("决策1", "决策内容"))
+            .unwrap();
 
         let projects = store.list_by_category(MemoryCategory::Project, 10).unwrap();
         assert_eq!(projects.len(), 2);
@@ -1234,16 +1295,28 @@ mod tests {
         let notes = store.list_by_category(MemoryCategory::Note, 10).unwrap();
         assert_eq!(notes.len(), 1);
 
-        let decisions = store.list_by_category(MemoryCategory::Decision, 10).unwrap();
+        let decisions = store
+            .list_by_category(MemoryCategory::Decision, 10)
+            .unwrap();
         assert_eq!(decisions.len(), 1);
     }
 
     #[test]
     fn test_task_progress() {
         let (_tmp, store) = create_test_store();
-        store.add(MemoryEntry::task_progress("task-1", "步骤1", "开始实现功能A")).unwrap();
-        store.add(MemoryEntry::task_progress("task-1", "步骤2", "完成功能A")).unwrap();
-        store.add(MemoryEntry::task_progress("task-2", "步骤1", "开始功能B")).unwrap();
+        store
+            .add(MemoryEntry::task_progress(
+                "task-1",
+                "步骤1",
+                "开始实现功能A",
+            ))
+            .unwrap();
+        store
+            .add(MemoryEntry::task_progress("task-1", "步骤2", "完成功能A"))
+            .unwrap();
+        store
+            .add(MemoryEntry::task_progress("task-2", "步骤1", "开始功能B"))
+            .unwrap();
 
         let task1_progress = store.list_task_progress("task-1").unwrap();
         assert_eq!(task1_progress.len(), 2);
@@ -1274,7 +1347,9 @@ mod tests {
         let (_tmp, store) = create_test_store();
         let entry = store.add(MemoryEntry::project("原标题", "原内容")).unwrap();
 
-        let updated = store.update(&entry.id, Some("新标题"), Some("新内容"), None).unwrap();
+        let updated = store
+            .update(&entry.id, Some("新标题"), Some("新内容"), None)
+            .unwrap();
         assert!(updated.is_some());
         let updated = updated.unwrap();
         assert_eq!(updated.title, "新标题");
@@ -1284,7 +1359,9 @@ mod tests {
     #[test]
     fn test_update_nonexistent() {
         let (_tmp, store) = create_test_store();
-        let result = store.update("nonexistent-id", Some("title"), None, None).unwrap();
+        let result = store
+            .update("nonexistent-id", Some("title"), None, None)
+            .unwrap();
         assert!(result.is_none());
     }
 
@@ -1304,8 +1381,15 @@ mod tests {
     #[test]
     fn test_inject_context_with_match() {
         let (_tmp, store) = create_test_store();
-        store.add(MemoryEntry::project("架构", "采用分层架构，使用 PostgreSQL")).unwrap();
-        store.add(MemoryEntry::note("笔记", "调试 async 死锁")).unwrap();
+        store
+            .add(MemoryEntry::project(
+                "架构",
+                "采用分层架构，使用 PostgreSQL",
+            ))
+            .unwrap();
+        store
+            .add(MemoryEntry::note("笔记", "调试 async 死锁"))
+            .unwrap();
 
         let injection = store.inject_context("架构", 5).unwrap();
         assert!(injection.contains("[持久记忆-相关]"));
@@ -1315,7 +1399,9 @@ mod tests {
     #[test]
     fn test_inject_context_no_match_injects_nothing() {
         let (_tmp, store) = create_test_store();
-        store.add(MemoryEntry::project("项目A", "完全无关的内容")).unwrap();
+        store
+            .add(MemoryEntry::project("项目A", "完全无关的内容"))
+            .unwrap();
 
         // 查询不匹配时不注入任何内容（不再兜底注入最近项目记忆，避免旧总结污染当前任务）
         let injection = store.inject_context("xyzqqq", 5).unwrap();
@@ -1332,7 +1418,9 @@ mod tests {
     #[test]
     fn test_markdown_file_written() {
         let (tmp, store) = create_test_store();
-        store.add(MemoryEntry::project("测试项目", "测试内容")).unwrap();
+        store
+            .add(MemoryEntry::project("测试项目", "测试内容"))
+            .unwrap();
 
         let md_path = tmp.path().join("MEMORY.md");
         assert!(md_path.exists());
@@ -1344,9 +1432,15 @@ mod tests {
     #[test]
     fn test_task_progress_markdown_in_tasks_dir() {
         let (tmp, store) = create_test_store();
-        store.add(MemoryEntry::task_progress("task-abc", "步骤1", "开始实现")).unwrap();
+        store
+            .add(MemoryEntry::task_progress("task-abc", "步骤1", "开始实现"))
+            .unwrap();
 
-        let md_path = tmp.path().join("tasks").join("task-abc").join("progress.md");
+        let md_path = tmp
+            .path()
+            .join("tasks")
+            .join("task-abc")
+            .join("progress.md");
         assert!(md_path.exists());
         let content = std::fs::read_to_string(&md_path).unwrap();
         assert!(content.contains("步骤1"));
@@ -1354,7 +1448,10 @@ mod tests {
 
     #[test]
     fn test_build_fts_query() {
-        assert_eq!(PersistentMemoryStore::build_fts_query("hello world"), "hello* world*");
+        assert_eq!(
+            PersistentMemoryStore::build_fts_query("hello world"),
+            "hello* world*"
+        );
         assert_eq!(PersistentMemoryStore::build_fts_query(""), "");
         assert_eq!(PersistentMemoryStore::build_fts_query("   "), "");
         // 特殊字符被过滤
@@ -1366,7 +1463,10 @@ mod tests {
     #[test]
     fn test_truncate() {
         assert_eq!(PersistentMemoryStore::truncate("hello", 10), "hello");
-        assert_eq!(PersistentMemoryStore::truncate("hello world", 5), "hello...");
+        assert_eq!(
+            PersistentMemoryStore::truncate("hello world", 5),
+            "hello..."
+        );
         // 中文按字符计数
         let long_cn = "中".repeat(20);
         let truncated = PersistentMemoryStore::truncate(&long_cn, 10);
@@ -1393,7 +1493,9 @@ mod tests {
     #[test]
     fn test_reopen_persists_data() {
         let (tmp, store) = create_test_store();
-        store.add(MemoryEntry::project("持久化测试", "重新打开后应能检索")).unwrap();
+        store
+            .add(MemoryEntry::project("持久化测试", "重新打开后应能检索"))
+            .unwrap();
         drop(store);
 
         // 重新打开
@@ -1407,9 +1509,16 @@ mod tests {
     fn test_multiple_entries_search_ranking() {
         let (_tmp, store) = create_test_store();
         // 第一条更相关（标题和内容都包含 tokio）
-        store.add(MemoryEntry::project("Tokio runtime", "The tokio async runtime for Rust")).unwrap();
+        store
+            .add(MemoryEntry::project(
+                "Tokio runtime",
+                "The tokio async runtime for Rust",
+            ))
+            .unwrap();
         // 第二条只有内容包含
-        store.add(MemoryEntry::note("Async note", "Mentioning tokio briefly")).unwrap();
+        store
+            .add(MemoryEntry::note("Async note", "Mentioning tokio briefly"))
+            .unwrap();
 
         let results = store.search("tokio", 10).unwrap();
         assert!(!results.is_empty());

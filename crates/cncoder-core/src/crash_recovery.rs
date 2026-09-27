@@ -219,23 +219,13 @@ fn windows_is_pid_running(pid: u32) -> bool {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
     extern "system" {
-        fn OpenProcess(
-            dw_desired_access: u32,
-            b_inherit_handle: i32,
-            dw_process_id: u32,
-        ) -> isize;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
         fn CloseHandle(h_object: isize) -> i32;
         fn GetLastError() -> u32;
     }
 
     // SAFETY: OpenProcess 是线程安全的 API，传入合法参数
-    let handle = unsafe {
-        OpenProcess(
-            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-            0,
-            pid,
-        )
-    };
+    let handle = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle == 0 {
         // 调用失败，检查错误码
         // ERROR_INVALID_PARAMETER (87) 通常表示 PID 不存在
@@ -565,11 +555,7 @@ mod tests {
 
         let crashed = find_crashed_sessions();
         let found = crashed.iter().find(|c| c.session_id == sid);
-        assert!(
-            found.is_some(),
-            "应检测到崩溃会话: session={}",
-            sid
-        );
+        assert!(found.is_some(), "应检测到崩溃会话: session={}", sid);
 
         // 清理
         mark_closed(sid);
@@ -587,11 +573,7 @@ mod tests {
 
         let crashed = find_crashed_sessions();
         let found = crashed.iter().find(|c| c.session_id == sid);
-        assert!(
-            found.is_none(),
-            "存活进程不应被检测为崩溃: session={}",
-            sid
-        );
+        assert!(found.is_none(), "存活进程不应被检测为崩溃: session={}", sid);
 
         // 清理
         mark_closed(sid);
@@ -727,10 +709,7 @@ mod tests {
     fn test_active_pids_dir_env_override() {
         std::env::set_var(ENV_PIDS_DIR, "/tmp/test_cncoder_pids_override");
         let dir = active_pids_dir().unwrap();
-        assert_eq!(
-            dir,
-            PathBuf::from("/tmp/test_cncoder_pids_override")
-        );
+        assert_eq!(dir, PathBuf::from("/tmp/test_cncoder_pids_override"));
         std::env::remove_var(ENV_PIDS_DIR);
     }
 }

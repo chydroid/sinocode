@@ -19,13 +19,16 @@ pub async fn get_config(
     let config = state.config.read().await;
 
     // 返回配置时隐藏 API Key 的值
-    let mut config_value = serde_json::to_value(&*config)
-        .map_err(|e| ApiError::config_load_failed(e.to_string()))?;
+    let mut config_value =
+        serde_json::to_value(&*config).map_err(|e| ApiError::config_load_failed(e.to_string()))?;
 
     drop(config);
 
     // 掩码 api_keys 中的值
-    if let Some(api_keys) = config_value.get_mut("api_keys").and_then(|v| v.as_object_mut()) {
+    if let Some(api_keys) = config_value
+        .get_mut("api_keys")
+        .and_then(|v| v.as_object_mut())
+    {
         for (_key, value) in api_keys.iter_mut() {
             if let Some(secret) = value.as_str() {
                 *value = serde_json::Value::String(mask_secret(secret));
@@ -116,9 +119,7 @@ pub async fn update_config(
 /// 初始化配置
 ///
 /// POST /api/config/init
-pub async fn init_config(
-    State(_): State<AppState>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+pub async fn init_config(State(_): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
     // R13-DEEP-010: 移除不必要的读锁。
     // CnCoderConfig::init() 是静态方法，不读取 state.config 内容，
     // 持有读锁会在同步文件 I/O 期间阻塞所有 config 写请求（如 update_config、

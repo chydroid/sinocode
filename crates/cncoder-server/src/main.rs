@@ -10,10 +10,11 @@ mod handlers;
 mod state;
 mod types;
 
-use axum::{routing::delete, routing::get, routing::post, routing::put, Router};
-use axum::middleware::{self, Next};
 use axum::extract::Request;
+use axum::http::Method;
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::{routing::delete, routing::get, routing::post, routing::put, Router};
 use cncoder_core::{CnCoderConfig, ConfigWatcher, SessionStore};
 use cncoder_models::router::ModelRouter;
 use cncoder_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
@@ -26,7 +27,6 @@ use state::AppState;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use axum::http::Method;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
@@ -43,7 +43,10 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 ///
 /// 仅允许 localhost / 127.0.0.1 / tauri 应用源，防止恶意网站通过浏览器发起跨域请求。
 /// 使用精确的主机:端口匹配，避免 `localhost.evil.com` 或 `localhost:1420.evil.com` 等前缀绕过。
-fn is_allowed_origin(origin: &axum::http::HeaderValue, _parts: &axum::http::request::Parts) -> bool {
+fn is_allowed_origin(
+    origin: &axum::http::HeaderValue,
+    _parts: &axum::http::request::Parts,
+) -> bool {
     let s = origin.to_str().unwrap_or("");
 
     fn is_localhost_http(origin: &str) -> bool {
@@ -71,9 +74,7 @@ fn is_allowed_origin(origin: &axum::http::HeaderValue, _parts: &axum::http::requ
         valid_host && valid_port
     }
 
-    is_localhost_http(s)
-        || s == "tauri://localhost"
-        || s == "http://tauri.localhost"
+    is_localhost_http(s) || s == "tauri://localhost" || s == "http://tauri.localhost"
 }
 
 /// API 认证中间件
@@ -136,7 +137,8 @@ async fn main() -> anyhow::Result<()> {
 
     // ── 初始化模型路由器 ──
     let default_model = config.general.default_model.clone();
-    let router = config.create_router(&default_model, false)
+    let router = config
+        .create_router(&default_model, false)
         .unwrap_or_else(|e| {
             tracing::error!("创建模型路由器失败: {}，使用空路由器", e);
             ModelRouter::new()
@@ -178,15 +180,19 @@ async fn main() -> anyhow::Result<()> {
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
         edit_transaction_callback: None,
-            session_history_searcher: None,
-            skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime.clone()))),
+        session_history_searcher: None,
+        skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(
+            plugin_runtime.clone(),
+        ))),
         output_callback: Arc::new(std::sync::RwLock::new(None)),
         allowed_commands: if config.general.allowed_commands.is_empty() {
             None
         } else {
             Some(config.general.allowed_commands.clone())
         },
-        session_allowed_commands: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
+        session_allowed_commands: Arc::new(
+            std::sync::RwLock::new(std::collections::HashSet::new()),
+        ),
         tool_timeouts: Default::default(),
         permission_rules: Default::default(),
         protected_files: Default::default(),
@@ -207,7 +213,9 @@ async fn main() -> anyhow::Result<()> {
     };
     let mut sandbox_guard = SandboxGuard::new(sandbox_config);
     // 加载持久化审批规则（`~/.cncoder/approval_rules.json`），使"始终允许"的命令重启后仍生效
-    sandbox_guard.permissions_mut().load_persistent_rules(&project_root);
+    sandbox_guard
+        .permissions_mut()
+        .load_persistent_rules(&project_root);
     tracing::info!("沙箱守卫已初始化");
 
     // ── 构建应用状态 ──
@@ -252,8 +260,7 @@ async fn main() -> anyhow::Result<()> {
         match config_path {
             Some(path) => {
                 let initial_config = app_state_for_reload.config.read().await.clone();
-                let (watcher, mut rx) =
-                    ConfigWatcher::start(path.clone(), initial_config);
+                let (watcher, mut rx) = ConfigWatcher::start(path.clone(), initial_config);
                 _config_watcher = Some(watcher);
 
                 Some(tokio::spawn(async move {
@@ -277,7 +284,10 @@ async fn main() -> anyhow::Result<()> {
                                 tracing::info!("配置热重载：router 已重建");
                             }
                             Err(e) => {
-                                tracing::warn!("配置热重载：重建 router 失败: {}，保留旧 router", e);
+                                tracing::warn!(
+                                    "配置热重载：重建 router 失败: {}，保留旧 router",
+                                    e
+                                );
                             }
                         }
 
@@ -380,10 +390,7 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
                         Err(e) => {
-                            tracing::warn!(
-                                "SIGTERM handler 注册失败，仅监听 SIGINT: {}",
-                                e
-                            );
+                            tracing::warn!("SIGTERM handler 注册失败，仅监听 SIGINT: {}", e);
                             tokio::signal::ctrl_c().await.ok();
                             tracing::info!("收到 SIGINT 信号");
                         }
@@ -407,10 +414,7 @@ async fn main() -> anyhow::Result<()> {
                     if let Err(e) = tx.try_send(crate::types::SseEvent::Error {
                         message: "服务器正在关闭".to_string(),
                     }) {
-                        tracing::debug!(
-                            "关闭时发送 SSE 事件失败 (session={}): {}",
-                            sid, e
-                        );
+                        tracing::debug!("关闭时发送 SSE 事件失败 (session={}): {}", sid, e);
                     }
                 }
                 handle.abort();
@@ -445,8 +449,17 @@ fn create_app(state: AppState) -> Router {
     // 仅允许本地源（localhost/127.0.0.1/tauri），防止恶意网站通过浏览器发起跨域请求
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(is_allowed_origin))
-        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
-        .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::header::AUTHORIZATION]);
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::AUTHORIZATION,
+        ]);
 
     Router::new()
         // 健康检查和版本
@@ -454,23 +467,14 @@ fn create_app(state: AppState) -> Router {
         .route("/api/version", get(get_version))
         // 会话管理
         .route("/api/sessions", post(handlers::session::create_session))
-        .route(
-            "/api/sessions",
-            get(handlers::session::list_sessions),
-        )
-        .route(
-            "/api/sessions/{id}",
-            get(handlers::session::get_session),
-        )
+        .route("/api/sessions", get(handlers::session::list_sessions))
+        .route("/api/sessions/{id}", get(handlers::session::get_session))
         .route(
             "/api/sessions/{id}",
             delete(handlers::session::delete_session),
         )
         // 对话
-        .route(
-            "/api/sessions/{id}/chat",
-            post(handlers::chat::chat),
-        )
+        .route("/api/sessions/{id}/chat", post(handlers::chat::chat))
         .route(
             "/api/sessions/{id}/cancel",
             post(handlers::chat::cancel_chat),
@@ -482,10 +486,7 @@ fn create_app(state: AppState) -> Router {
         // 配置
         .route("/api/config", get(handlers::config::get_config))
         .route("/api/config", put(handlers::config::update_config))
-        .route(
-            "/api/config/init",
-            post(handlers::config::init_config),
-        )
+        .route("/api/config/init", post(handlers::config::init_config))
         // 工具
         .route("/api/tools", get(handlers::tools::list_tools))
         .route(
@@ -502,12 +503,12 @@ fn create_app(state: AppState) -> Router {
         .route("/api/files/edit", post(handlers::files::edit_file))
         // 模型
         .route("/api/models", get(handlers::models::list_models))
-        .route(
-            "/api/models/switch",
-            post(handlers::models::switch_model),
-        )
+        .route("/api/models/switch", post(handlers::models::switch_model))
         .layer(cors)
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
         .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
         .with_state(state)
 }
@@ -561,15 +562,14 @@ mod tests {
             current_tool_name: Default::default(),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,
-        file_fingerprints: Default::default(),
+            file_fingerprints: Default::default(),
         };
         let executor = std::sync::Arc::new(cncoder_tools::executor::ToolExecutor::new(
             registry,
             tool_context,
         ));
-        let plugin_runtime = cncoder_plugins::runtime::PluginRuntime::empty(
-            std::path::PathBuf::from("."),
-        );
+        let plugin_runtime =
+            cncoder_plugins::runtime::PluginRuntime::empty(std::path::PathBuf::from("."));
         let sandbox_config = cncoder_sandbox::config::SandboxConfig::default();
         let sandbox_guard = cncoder_sandbox::guard::SandboxGuard::new(sandbox_config);
 
@@ -581,9 +581,15 @@ mod tests {
             plugin_runtime: std::sync::Arc::new(tokio::sync::RwLock::new(plugin_runtime)),
             sandbox_guard: std::sync::Arc::new(tokio::sync::RwLock::new(sandbox_guard)),
             server_api_key: None,
-            running_tasks: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-            session_event_txs: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-            session_save_locks: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            running_tasks: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            session_event_txs: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            session_save_locks: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
         }
     }
 
@@ -610,7 +616,9 @@ mod tests {
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
 
-        let body_bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
         let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
         assert_eq!(body_str, "CnCoder Server is running");
     }
@@ -628,7 +636,9 @@ mod tests {
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
 
-        let body_bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(body["name"], "cncoder-server");
         assert_eq!(body["status"], "running");
@@ -655,4 +665,3 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::OK);
     }
 }
-

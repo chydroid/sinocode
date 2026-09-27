@@ -136,11 +136,16 @@ impl IntoResponse for ApiError {
             "SESSION_NOT_FOUND" | "FILE_NOT_FOUND" | "TOOL_NOT_FOUND" => StatusCode::NOT_FOUND,
             "BAD_REQUEST" | "CONFIG_ALREADY_EXISTS" => StatusCode::BAD_REQUEST,
             "FORBIDDEN" => StatusCode::FORBIDDEN,
-            "INTERNAL_ERROR" | "CHAT_FAILED" | "CONFIG_LOAD_FAILED" | "CONFIG_SAVE_FAILED"
-            | "SESSION_CREATE_FAILED" | "TOOL_EXECUTION_FAILED" | "FILE_READ_FAILED"
-            | "FILE_WRITE_FAILED" | "MODEL_SWITCH_FAILED" | "NO_PROVIDER" => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            "INTERNAL_ERROR"
+            | "CHAT_FAILED"
+            | "CONFIG_LOAD_FAILED"
+            | "CONFIG_SAVE_FAILED"
+            | "SESSION_CREATE_FAILED"
+            | "TOOL_EXECUTION_FAILED"
+            | "FILE_READ_FAILED"
+            | "FILE_WRITE_FAILED"
+            | "MODEL_SWITCH_FAILED"
+            | "NO_PROVIDER" => StatusCode::INTERNAL_SERVER_ERROR,
             "INVALID_MODEL" | "INVALID_PROVIDER" => StatusCode::BAD_REQUEST,
             "TIMEOUT" => StatusCode::REQUEST_TIMEOUT,
             "SESSION_ERROR" => StatusCode::INTERNAL_SERVER_ERROR,

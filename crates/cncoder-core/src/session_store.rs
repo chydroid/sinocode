@@ -8,12 +8,12 @@
 // 4. 会话的导出（Markdown / JSON）
 // =============================================================================
 
+use crate::agent::AgentLoopState;
 use crate::agent::AgentStreamEvent;
 use crate::context::ContextSnapshot;
 use crate::error::{CoreError, CoreResult};
 use crate::session::{Session, SessionConfig, SessionSnapshot, SessionStatus};
 use crate::session_store_sqlite::SqliteIndex;
-use crate::agent::AgentLoopState;
 use chrono::{DateTime, Local, Utc};
 use cncoder_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
@@ -235,10 +235,7 @@ impl SessionStore {
     fn get_write_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
         // R3b-4: 使用 unwrap_or_else(into_inner) 从 mutex poisoning 恢复，
         // 避免某个线程 panic 后所有后续操作级联 panic
-        let mut locks = self
-            .write_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut locks = self.write_locks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(arc) = locks.get(session_id) {
             arc.clone()
         } else {
@@ -256,10 +253,7 @@ impl SessionStore {
     /// 因为已删除的会话不应再有保存任务。若有在途保存任务持有旧锁，
     /// 它会在完成时自然释放 Arc，不影响新会话（新会话使用新的 session_id）。
     fn remove_write_lock(&self, session_id: &str) {
-        let mut locks = self
-            .write_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut locks = self.write_locks.lock().unwrap_or_else(|e| e.into_inner());
         locks.remove(session_id);
     }
 
@@ -267,9 +261,8 @@ impl SessionStore {
     ///
     /// 默认路径为 `~/.cncoder/sessions/`。
     pub fn default_path() -> CoreResult<Self> {
-        let home = dirs::home_dir().ok_or_else(|| {
-            CoreError::SessionError("无法确定用户主目录".to_string())
-        })?;
+        let home = dirs::home_dir()
+            .ok_or_else(|| CoreError::SessionError("无法确定用户主目录".to_string()))?;
         let storage_dir = home.join(".cncoder").join("sessions");
         Ok(Self::new(storage_dir))
     }
@@ -291,16 +284,11 @@ impl SessionStore {
     fn session_file_path(&self, id: &str) -> CoreResult<PathBuf> {
         // 不能为空
         if id.is_empty() {
-            return Err(CoreError::SessionError(
-                "会话 ID 不能为空".to_string(),
-            ));
+            return Err(CoreError::SessionError("会话 ID 不能为空".to_string()));
         }
         // 不能是 "." 或 ".."（防止路径遍历）
         if id == "." || id == ".." {
-            return Err(CoreError::SessionError(format!(
-                "无效的会话 ID: {}",
-                id
-            )));
+            return Err(CoreError::SessionError(format!("无效的会话 ID: {}", id)));
         }
         // 不能包含路径分隔符或 Windows 非法文件名字符
         let invalid_chars = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
@@ -329,11 +317,7 @@ impl SessionStore {
     /// # 参数
     /// - `session`: 会话实例
     /// - `messages`: 对话消息列表
-    pub async fn save(
-        &self,
-        session: &Session,
-        messages: &[ChatMessage],
-    ) -> CoreResult<()> {
+    pub async fn save(&self, session: &Session, messages: &[ChatMessage]) -> CoreResult<()> {
         info!("保存会话: {}", session.id());
         self.ensure_dir().await?;
 
@@ -341,9 +325,8 @@ impl SessionStore {
         // 使用传入的 messages 覆盖（可能比 session 内部的更新）
         data.messages = messages.to_vec();
 
-        let json = serde_json::to_string(&data).map_err(|e| {
-            CoreError::Internal(format!("序列化会话 {} 失败: {}", session.id(), e))
-        })?;
+        let json = serde_json::to_string(&data)
+            .map_err(|e| CoreError::Internal(format!("序列化会话 {} 失败: {}", session.id(), e)))?;
         let session_id = session.id().to_string();
         let path = self.session_file_path(&session_id)?;
 
@@ -367,10 +350,7 @@ impl SessionStore {
         // 必须在持有 HashMap 锁时检查，防止与并发的 get_write_lock 竞态。
         drop(_guard);
         {
-            let mut locks = self
-                .write_locks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut locks = self.write_locks.lock().unwrap_or_else(|e| e.into_inner());
             if Arc::strong_count(&lock) == 2 {
                 locks.remove(&session_id);
             }
@@ -400,9 +380,8 @@ impl SessionStore {
             data.clone()
         };
 
-        let json = serde_json::to_string(&data).map_err(|e| {
-            CoreError::Internal(format!("序列化会话 {} 失败: {}", data.id, e))
-        })?;
+        let json = serde_json::to_string(&data)
+            .map_err(|e| CoreError::Internal(format!("序列化会话 {} 失败: {}", data.id, e)))?;
         let session_id = data.id.clone();
         let path = self.session_file_path(&session_id)?;
 
@@ -419,10 +398,7 @@ impl SessionStore {
         // R6-BUG-001 修复：同 save()，在持有 HashMap 锁时检查 strong_count == 2
         drop(_guard);
         {
-            let mut locks = self
-                .write_locks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut locks = self.write_locks.lock().unwrap_or_else(|e| e.into_inner());
             if Arc::strong_count(&lock) == 2 {
                 locks.remove(&session_id);
             }
@@ -489,7 +465,11 @@ impl SessionStore {
             // 仅当确实剔除了事件（存在应剔除的账本事件）时才重写，避免无谓写入
             if cleaned.len() < orig_len {
                 let cleaned_len = cleaned.len();
-                data.events = if cleaned.is_empty() { None } else { Some(cleaned) };
+                data.events = if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                };
                 if let Err(e) = self.save_data(&data).await {
                     warn!("压缩会话 {} 写入失败: {}", id, e);
                 } else {
@@ -612,7 +592,10 @@ impl SessionStore {
         }
 
         if pruned > 0 {
-            info!("已清理 {} 个过期 .bak 备份文件（>{} 天）", pruned, max_age_days);
+            info!(
+                "已清理 {} 个过期 .bak 备份文件（>{} 天）",
+                pruned, max_age_days
+            );
         }
 
         Ok(pruned)
@@ -668,10 +651,7 @@ impl SessionStore {
         let path = self.session_file_path(id)?;
 
         if !path.exists() {
-            return Err(CoreError::SessionError(format!(
-                "会话文件不存在: {}",
-                id
-            )));
+            return Err(CoreError::SessionError(format!("会话文件不存在: {}", id)));
         }
 
         let content = tokio::fs::read_to_string(&path).await.map_err(|e| {
@@ -697,10 +677,7 @@ impl SessionStore {
                         Ok(bak_content) => {
                             match serde_json::from_str::<SessionData>(&bak_content) {
                                 Ok(bak_data) => {
-                                    warn!(
-                                        "从 .bak 备份恢复会话成功: {:?}",
-                                        bak_path
-                                    );
+                                    warn!("从 .bak 备份恢复会话成功: {:?}", bak_path);
                                     // best-effort：用备份覆盖损坏的主文件
                                     // R11-DEEP-006: 不再静默丢弃 copy 错误。覆盖失败时
                                     // 主文件仍为损坏状态，下次加载还会触发 .bak 恢复流程，
@@ -858,7 +835,8 @@ impl SessionStore {
                                 .get("total_cost_usd")
                                 .and_then(|v| v.as_f64())
                                 .or_else(|| {
-                                    state.get("total_cost_usd")
+                                    state
+                                        .get("total_cost_usd")
                                         .and_then(|v| v.as_str())
                                         .and_then(|s| s.parse::<f64>().ok())
                                 })
@@ -867,7 +845,8 @@ impl SessionStore {
                                 .get("total_input_tokens")
                                 .and_then(|v| v.as_u64())
                                 .or_else(|| {
-                                    state.get("total_input_tokens")
+                                    state
+                                        .get("total_input_tokens")
                                         .and_then(|v| v.as_str())
                                         .and_then(|s| s.parse::<u64>().ok())
                                 })
@@ -876,7 +855,8 @@ impl SessionStore {
                                 .get("total_output_tokens")
                                 .and_then(|v| v.as_u64())
                                 .or_else(|| {
-                                    state.get("total_output_tokens")
+                                    state
+                                        .get("total_output_tokens")
                                         .and_then(|v| v.as_str())
                                         .and_then(|s| s.parse::<u64>().ok())
                                 })
@@ -965,9 +945,7 @@ impl SessionStore {
             status,
             message_count,
             model,
-            parent_session_id: value["parent_session_id"]
-                .as_str()
-                .map(|s| s.to_string()),
+            parent_session_id: value["parent_session_id"].as_str().map(|s| s.to_string()),
         })
     }
 
@@ -991,10 +969,7 @@ impl SessionStore {
         let _guard = lock.lock().await;
 
         if !path.exists() {
-            return Err(CoreError::SessionError(format!(
-                "会话文件不存在: {}",
-                id
-            )));
+            return Err(CoreError::SessionError(format!("会话文件不存在: {}", id)));
         }
 
         tokio::fs::remove_file(&path).await?;
@@ -1057,10 +1032,7 @@ impl SessionStore {
         let mut md = String::new();
 
         // 标题
-        let title = data
-            .title
-            .as_deref()
-            .unwrap_or("未命名会话");
+        let title = data.title.as_deref().unwrap_or("未命名会话");
         md.push_str(&format!("# {}\n\n", title));
 
         // 元数据
@@ -1116,9 +1088,9 @@ impl SessionStore {
 mod tests {
     use super::*;
     use crate::session::SessionConfig;
+    use cncoder_models::error::ModelResult;
     use cncoder_models::provider::{ModelProvider, ProviderConfig, ProviderType};
     use cncoder_models::types::ChatMessage;
-    use cncoder_models::error::ModelResult;
     use cncoder_models::types::ChatRequest;
     use cncoder_tools::executor::ToolExecutor;
     use cncoder_tools::registry::ToolRegistry;
@@ -1130,10 +1102,17 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ModelProvider for MockProvider {
-        async fn chat(&self, _request: ChatRequest) -> ModelResult<cncoder_models::types::ChatResponse> {
-            Err(cncoder_models::error::ModelError::ApiError("Mock provider".to_string()))
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+        ) -> ModelResult<cncoder_models::types::ChatResponse> {
+            Err(cncoder_models::error::ModelError::ApiError(
+                "Mock provider".to_string(),
+            ))
         }
-        fn provider_type(&self) -> ProviderType { ProviderType::OpenAI }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
         fn config(&self) -> &ProviderConfig {
             static CONFIG: std::sync::OnceLock<ProviderConfig> = std::sync::OnceLock::new();
             CONFIG.get_or_init(|| ProviderConfig::openai("test-key"))
@@ -1233,11 +1212,17 @@ mod tests {
         // 保存两个会话
         let session1 = create_test_session();
         let id1 = session1.id().to_string();
-        store.save(&session1, &create_test_messages()).await.unwrap();
+        store
+            .save(&session1, &create_test_messages())
+            .await
+            .unwrap();
 
         let session2 = create_test_session();
         let id2 = session2.id().to_string();
-        store.save(&session2, &create_test_messages()).await.unwrap();
+        store
+            .save(&session2, &create_test_messages())
+            .await
+            .unwrap();
 
         // 列出所有会话
         let list = store.list().await.unwrap();
@@ -1370,18 +1355,17 @@ mod tests {
             updated_at: Utc::now(),
             status: SessionStatus::Running,
             config: SessionConfig::default(),
-            messages: vec![
-                ChatMessage::assistant_with_tools("让我读取文件", vec![
-                    cncoder_models::types::ToolCall {
-                        id: "call_1".to_string(),
-                        call_type: "function".to_string(),
-                        function: cncoder_models::types::FunctionCall {
-                            name: "read_file".to_string(),
-                            arguments: "{\"path\": \"/test.txt\"}".to_string(),
-                        },
+            messages: vec![ChatMessage::assistant_with_tools(
+                "让我读取文件",
+                vec![cncoder_models::types::ToolCall {
+                    id: "call_1".to_string(),
+                    call_type: "function".to_string(),
+                    function: cncoder_models::types::FunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: "{\"path\": \"/test.txt\"}".to_string(),
                     },
-                ]),
-            ],
+                }],
+            )],
             snapshots: Vec::new(),
             snapshot_index: 0,
             events: None,
@@ -1409,9 +1393,7 @@ mod tests {
             updated_at: Utc::now(),
             status: SessionStatus::Completed,
             config: SessionConfig::default(),
-            messages: vec![
-                ChatMessage::user("你好"),
-            ],
+            messages: vec![ChatMessage::user("你好")],
             snapshots: Vec::new(),
             snapshot_index: 0,
             events: None,
@@ -1558,10 +1540,7 @@ mod tests {
         // 合法 ID 应成功（可读式 ID，不再是 UUID）
         let valid_uuid = generate_session_id(None);
         let path = store.session_file_path(&valid_uuid).unwrap();
-        assert_eq!(
-            path,
-            dir.path().join(format!("{}.json", valid_uuid))
-        );
+        assert_eq!(path, dir.path().join(format!("{}.json", valid_uuid)));
         assert!(store.session_file_path("abc-123").is_ok());
 
         // 非法 ID 应失败（含路径分隔符 / Windows 非法文件名字符 / "."、".."）
@@ -1622,11 +1601,17 @@ mod tests {
             // 保存 2 个会话
             let session1 = create_test_session();
             let id1 = session1.id().to_string();
-            store.save(&session1, &create_test_messages()).await.unwrap();
+            store
+                .save(&session1, &create_test_messages())
+                .await
+                .unwrap();
 
             let session2 = create_test_session();
             let id2 = session2.id().to_string();
-            store.save(&session2, &create_test_messages()).await.unwrap();
+            store
+                .save(&session2, &create_test_messages())
+                .await
+                .unwrap();
 
             // 索引应有 2 条
             assert_eq!(store.index_count().unwrap_or(0), 2);
@@ -1699,16 +1684,13 @@ mod tests {
                 parent_session_id: None,
                 agent_loop_state: None,
                 model: None,
-            interrupt_reason: None,
-            context_snapshot: None,
-            iteration_count: 0,
-            tool_call_decisions: HashMap::new(),
+                interrupt_reason: None,
+                context_snapshot: None,
+                iteration_count: 0,
+                tool_call_decisions: HashMap::new(),
             };
             handles.push(tokio::spawn(async move {
-                store_clone
-                    .save_data(&data)
-                    .await
-                    .expect("并发保存失败")
+                store_clone.save_data(&data).await.expect("并发保存失败")
             }));
         }
 
@@ -1786,16 +1768,13 @@ mod tests {
                 parent_session_id: None,
                 agent_loop_state: None,
                 model: None,
-            interrupt_reason: None,
+                interrupt_reason: None,
                 context_snapshot: None,
-            iteration_count: 0,
-            tool_call_decisions: HashMap::new(),
+                iteration_count: 0,
+                tool_call_decisions: HashMap::new(),
             };
             handles.push(tokio::spawn(async move {
-                store_clone
-                    .save_data(&data)
-                    .await
-                    .expect("保存失败");
+                store_clone.save_data(&data).await.expect("保存失败");
                 session_id
             }));
         }
@@ -1874,12 +1853,9 @@ mod tests {
         tokio::fs::write(&old_bak, b"{}").await.unwrap();
 
         // 把修改时间设置为 60 天前
-        let old_time = std::time::SystemTime::now()
-            - std::time::Duration::from_secs(60 * 24 * 60 * 60);
-        let _ = filetime::set_file_mtime(
-            &old_bak,
-            filetime::FileTime::from_system_time(old_time),
-        );
+        let old_time =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 24 * 60 * 60);
+        let _ = filetime::set_file_mtime(&old_bak, filetime::FileTime::from_system_time(old_time));
 
         // 2. 创建一个"新" .bak 文件（修改时间为当前）
         let new_bak = dir.path().join("new-session.bak");
@@ -1961,7 +1937,10 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
             Some(id.to_string())
         } else {
             match self.store.list().await {
-                Ok(sessions) => sessions.into_iter().max_by_key(|s| s.updated_at).map(|s| s.id),
+                Ok(sessions) => sessions
+                    .into_iter()
+                    .max_by_key(|s| s.updated_at)
+                    .map(|s| s.id),
                 Err(_) => None,
             }
         };
@@ -2045,7 +2024,8 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
             vec![id.to_string()]
         } else {
             match self.store.list().await {
-                Ok(s) if !s.is_empty() => s.into_iter()
+                Ok(s) if !s.is_empty() => s
+                    .into_iter()
                     .take(1 + max_fallback_sessions.clamp(0, 10))
                     .map(|m| m.id)
                     .collect(),
@@ -2062,7 +2042,10 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
         for tid in attempt_ids {
             let data = match self.store.load(&tid).await {
                 Ok(d) => d,
-                Err(_) => { empty_count += 1; continue; }
+                Err(_) => {
+                    empty_count += 1;
+                    continue;
+                }
             };
 
             // 收集可展示的 (index, role, text) 条目
@@ -2072,9 +2055,13 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
                 for (idx, msg) in data.messages.iter().enumerate() {
                     let text = msg.content.as_text();
                     let trimmed = text.trim();
-                    if trimmed.is_empty() { continue; }
+                    if trimmed.is_empty() {
+                        continue;
+                    }
                     if let Some(ref rf) = role_filter_owned {
-                        if msg.role != rf.as_str() { continue; }
+                        if msg.role != rf.as_str() {
+                            continue;
+                        }
                     }
                     entries.push((idx, msg.role.clone(), text.to_string()));
                 }
@@ -2086,36 +2073,52 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
                         match ev {
                             AgentStreamEvent::User { content, .. } => {
                                 let trimmed = content.trim();
-                                if trimmed.is_empty() { continue; }
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
                                 if let Some(ref rf) = role_filter_owned {
-                                    if rf != "user" { continue; }
+                                    if rf != "user" {
+                                        continue;
+                                    }
                                 }
                                 entries.push((ev_idx, "user".to_string(), content.clone()));
                             }
                             AgentStreamEvent::InferenceComplete { content, .. } => {
                                 let trimmed = content.trim();
-                                if trimmed.is_empty() { continue; }
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
                                 if let Some(ref rf) = role_filter_owned {
-                                    if rf != "assistant" { continue; }
+                                    if rf != "assistant" {
+                                        continue;
+                                    }
                                 }
                                 entries.push((ev_idx, "assistant".to_string(), content.clone()));
                             }
-                            AgentStreamEvent::ToolExecuted { tool_name, result, .. } => {
+                            AgentStreamEvent::ToolExecuted {
+                                tool_name, result, ..
+                            } => {
                                 let trimmed = result.trim();
-                                if trimmed.is_empty() { continue; }
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
                                 if let Some(ref rf) = role_filter_owned {
-                                    if rf != "tool" { continue; }
+                                    if rf != "tool" {
+                                        continue;
+                                    }
                                 }
                                 let truncated = if result.chars().count() > 500 {
                                     let mut s: String = result.chars().take(500).collect();
                                     s.push_str("...(已截断)");
                                     s
-                                } else { result.clone() };
+                                } else {
+                                    result.clone()
+                                };
                                 entries.push((ev_idx, format!("tool[{}]", tool_name), truncated));
                             }
-                            AgentStreamEvent::CompactionPerformed { summary: Some(s), .. }
-                                if !s.trim().is_empty() =>
-                            {
+                            AgentStreamEvent::CompactionPerformed {
+                                summary: Some(s), ..
+                            } if !s.trim().is_empty() => {
                                 entries.push((ev_idx, "system[压缩摘要]".to_string(), s.clone()));
                             }
                             _ => {}
@@ -2127,9 +2130,13 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
                     for (idx, msg) in data.messages.iter().enumerate() {
                         let text = msg.content.as_text();
                         let trimmed = text.trim();
-                        if trimmed.is_empty() { continue; }
+                        if trimmed.is_empty() {
+                            continue;
+                        }
                         if let Some(ref rf) = role_filter_owned {
-                            if msg.role != rf.as_str() { continue; }
+                            if msg.role != rf.as_str() {
+                                continue;
+                            }
                         }
                         entries.push((idx, msg.role.clone(), text.to_string()));
                     }
@@ -2156,12 +2163,20 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
                 ));
 
                 for (i, (idx, role, text)) in entries[start..end].iter().enumerate() {
-                    output.push_str(&format!("--- [{}/{} role={}] (原始序号#{}) ---\n", start + i, total, role, idx));
+                    output.push_str(&format!(
+                        "--- [{}/{} role={}] (原始序号#{}) ---\n",
+                        start + i,
+                        total,
+                        role,
+                        idx
+                    ));
                     let display: String = if text.chars().count() > 3000 {
                         let mut s: String = text.chars().take(3000).collect();
                         s.push_str("\n...(已截断，如需完整内容请缩小 count)");
                         s
-                    } else { text.clone() };
+                    } else {
+                        text.clone()
+                    };
                     output.push_str(&display);
                     output.push('\n');
                 }
@@ -2169,7 +2184,8 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
                 if end < total {
                     output.push_str(&format!(
                         "\n--- 还有 {} 条未读，用 from_offset={} 继续读取 ---\n",
-                        total - end, end
+                        total - end,
+                        end
                     ));
                 }
 
@@ -2192,10 +2208,16 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
             return format!(
                 "会话 {} 没有可展示的消息{}。",
                 id,
-                role_filter_owned.as_deref().map(|r| format!("（role={}）", r)).unwrap_or_default()
+                role_filter_owned
+                    .as_deref()
+                    .map(|r| format!("（role={}）", r))
+                    .unwrap_or_default()
             );
         }
-        let filter_note = role_filter_owned.as_deref().map(|r| format!("（role_filter={} 过滤后全空）", r)).unwrap_or_default();
+        let filter_note = role_filter_owned
+            .as_deref()
+            .map(|r| format!("（role_filter={} 过滤后全空）", r))
+            .unwrap_or_default();
         format!(
             "最近 {} 个会话都没有可展示的消息{}。\n提示：可以去掉 role_filter 或者指定具体 session_id。",
             attempt_count,
@@ -2214,13 +2236,14 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
             return "没有可用的会话记录。".to_string();
         }
 
-        let mut output = format!("【最近活跃会话】共 {} 个，列出前 {} 个\n\n", sessions.len(), limit);
+        let mut output = format!(
+            "【最近活跃会话】共 {} 个，列出前 {} 个\n\n",
+            sessions.len(),
+            limit
+        );
 
         for (i, meta) in sessions.iter().take(limit).enumerate() {
-            let title = meta
-                .title
-                .as_deref()
-                .unwrap_or("（无标题）");
+            let title = meta.title.as_deref().unwrap_or("（无标题）");
             // 标题截断
             let title_display: String = if title.chars().count() > 40 {
                 let mut s: String = title.chars().take(40).collect();
@@ -2277,11 +2300,11 @@ fn collect_history_matches(
     let mut order = 0usize;
 
     let push_candidate = |seen: &mut HashSet<String>,
-                              matches: &mut Vec<(usize, String, String, String)>,
-                              order: &mut usize,
-                              source: String,
-                              cand_role: String,
-                              text: String| {
+                          matches: &mut Vec<(usize, String, String, String)>,
+                          order: &mut usize,
+                          source: String,
+                          cand_role: String,
+                          text: String| {
         let text_trim = text.trim();
         if text_trim.is_empty() {
             return;
@@ -2342,7 +2365,9 @@ fn collect_history_matches(
                         content.clone(),
                     );
                 }
-                AgentStreamEvent::CompactionPerformed { summary, source, .. } => {
+                AgentStreamEvent::CompactionPerformed {
+                    summary, source, ..
+                } => {
                     if let Some(s) = summary {
                         push_candidate(
                             &mut seen,
@@ -2483,10 +2508,7 @@ mod history_search_tests {
         // 被压缩掉的原始消息快照（CompactionPerformed.source）也应可被搜索
         let data = compressed_session_data();
         let hits = collect_history_matches(&data, &["上传目录"], None);
-        assert!(
-            !hits.is_empty(),
-            "应能从被压缩消息快照中命中『上传目录』"
-        );
+        assert!(!hits.is_empty(), "应能从被压缩消息快照中命中『上传目录』");
         let sources: Vec<&str> = hits.iter().map(|(_, s, _, _)| s.as_str()).collect();
         assert!(
             sources.iter().any(|s| s.contains("被压缩消息")),

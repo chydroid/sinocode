@@ -27,8 +27,7 @@
 /// R10-F15: 修复 LRU 淘汰逻辑。原实现用 `HashMap.keys().next()` 移除条目，
 /// 但 HashMap 无序，实际为随机替换而非 LRU。现改用 `VecDeque` 记录插入顺序，
 /// 淘汰时 `pop_front()` 移除最旧条目，实现真正的 LRU。
-static TOKEN_CACHE: std::sync::OnceLock<std::sync::Mutex<TokenCache>> =
-    std::sync::OnceLock::new();
+static TOKEN_CACHE: std::sync::OnceLock<std::sync::Mutex<TokenCache>> = std::sync::OnceLock::new();
 
 const TOKEN_CACHE_CAPACITY: usize = 256;
 
@@ -50,8 +49,7 @@ static TOKEN_CALIBRATION: std::sync::atomic::AtomicU64 =
 
 /// 获取当前校准因子
 pub fn calibration_factor() -> f64 {
-    TOKEN_CALIBRATION.load(std::sync::atomic::Ordering::Relaxed) as f64
-        / CALIBRATION_FIXED as f64
+    TOKEN_CALIBRATION.load(std::sync::atomic::Ordering::Relaxed) as f64 / CALIBRATION_FIXED as f64
 }
 
 /// 用真实 usage 校准 token 估算
@@ -74,10 +72,7 @@ pub fn observe_actual_tokens(estimated: usize, actual: usize) {
 /// 重置校准因子（测试用）
 #[cfg(test)]
 pub fn reset_calibration() {
-    TOKEN_CALIBRATION.store(
-        CALIBRATION_FIXED,
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    TOKEN_CALIBRATION.store(CALIBRATION_FIXED, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// R10-F15: token 缓存（HashMap + VecDeque 维护插入顺序）
@@ -164,9 +159,7 @@ impl TokenCounter {
 
         // B3: 查询缓存
         let key = text_hash(text);
-        let cache = TOKEN_CACHE.get_or_init(|| {
-            std::sync::Mutex::new(TokenCache::new())
-        });
+        let cache = TOKEN_CACHE.get_or_init(|| std::sync::Mutex::new(TokenCache::new()));
         if let Ok(cache) = cache.lock() {
             if let Some(count) = cache.get(&key) {
                 return apply_calibration(count);
@@ -447,11 +440,7 @@ mod tests {
     fn test_count_message_tokens() {
         let tokens = TokenCounter::count_message_tokens("user", "hello world");
         // 4 固定开销 + role token + content token
-        assert!(
-            tokens >= 7,
-            "消息计数应含固定开销, 实际: {}",
-            tokens
-        );
+        assert!(tokens >= 7, "消息计数应含固定开销, 实际: {}", tokens);
     }
 
     #[test]
@@ -462,11 +451,7 @@ mod tests {
         ];
         let tokens = TokenCounter::count_messages_tokens(&messages);
         // 每条消息至少 4 开销 + 3 尾部开销
-        assert!(
-            tokens >= 11,
-            "消息列表计数应含开销, 实际: {}",
-            tokens
-        );
+        assert!(tokens >= 11, "消息列表计数应含开销, 实际: {}", tokens);
     }
 
     #[test]
@@ -526,15 +511,13 @@ mod tests {
     #[test]
     fn test_count_tokens_array_content() {
         // content 为数组格式（多模态消息）
-        let messages = vec![
-            serde_json::json!({
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "hello"},
-                    {"type": "text", "text": "world"}
-                ]
-            }),
-        ];
+        let messages = vec![serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "hello"},
+                {"type": "text", "text": "world"}
+            ]
+        })];
         let tokens = TokenCounter::count_messages_tokens(&messages);
         assert!(tokens > 0, "数组格式 content 应正确计数");
     }

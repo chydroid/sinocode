@@ -134,8 +134,11 @@ impl MemoryManager {
             *cache = content.clone();
         }
 
-        debug!("已加载记忆: {} 条决策, {} 条架构笔记",
-            content.key_decisions.len(), content.architecture_notes.len());
+        debug!(
+            "已加载记忆: {} 条决策, {} 条架构笔记",
+            content.key_decisions.len(),
+            content.architecture_notes.len()
+        );
 
         Ok(content)
     }
@@ -507,10 +510,17 @@ mod tests {
 
         let content = MemoryManager::from_markdown(markdown);
 
-        assert_eq!(content.project_overview, Some("这是一个 Rust 项目".to_string()));
+        assert_eq!(
+            content.project_overview,
+            Some("这是一个 Rust 项目".to_string())
+        );
         assert_eq!(content.key_decisions.len(), 2);
-        assert!(content.key_decisions.contains(&"选择 tokio 异步运行时".to_string()));
-        assert!(content.key_decisions.contains(&"使用 PostgreSQL 数据库".to_string()));
+        assert!(content
+            .key_decisions
+            .contains(&"选择 tokio 异步运行时".to_string()));
+        assert!(content
+            .key_decisions
+            .contains(&"使用 PostgreSQL 数据库".to_string()));
         assert_eq!(content.code_style.len(), 1);
         assert_eq!(content.known_issues.len(), 1);
         assert_eq!(content.architecture_notes.len(), 1);
@@ -566,11 +576,20 @@ mod tests {
     async fn test_add_decision() {
         let (_temp_dir, manager) = create_test_manager();
 
-        manager.add_decision("选择 tokio".to_string()).await.unwrap();
-        manager.add_decision("使用 PostgreSQL".to_string()).await.unwrap();
+        manager
+            .add_decision("选择 tokio".to_string())
+            .await
+            .unwrap();
+        manager
+            .add_decision("使用 PostgreSQL".to_string())
+            .await
+            .unwrap();
 
         // 重复添加不应增加
-        manager.add_decision("选择 tokio".to_string()).await.unwrap();
+        manager
+            .add_decision("选择 tokio".to_string())
+            .await
+            .unwrap();
 
         let content = manager.load().await.unwrap();
         assert_eq!(content.key_decisions.len(), 2);
@@ -580,11 +599,16 @@ mod tests {
     async fn test_add_architecture_note() {
         let (_temp_dir, manager) = create_test_manager();
 
-        manager.add_architecture_note("采用分层架构".to_string()).await.unwrap();
+        manager
+            .add_architecture_note("采用分层架构".to_string())
+            .await
+            .unwrap();
 
         let content = manager.load().await.unwrap();
         assert_eq!(content.architecture_notes.len(), 1);
-        assert!(content.architecture_notes.contains(&"采用分层架构".to_string()));
+        assert!(content
+            .architecture_notes
+            .contains(&"采用分层架构".to_string()));
     }
 
     #[tokio::test]

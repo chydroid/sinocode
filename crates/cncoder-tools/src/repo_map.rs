@@ -21,13 +21,13 @@ pub enum SymbolKind {
     Function,
     Struct,
     Enum,
-    Trait,      // Rust trait / Java interface / Go interface
-    Class,      // Python/JS/TS/Java class
-    Interface,  // TS interface
-    TypeAlias,  // Rust type / Go type / TS type
+    Trait,     // Rust trait / Java interface / Go interface
+    Class,     // Python/JS/TS/Java class
+    Interface, // TS interface
+    TypeAlias, // Rust type / Go type / TS type
     Constant,
-    Module,     // Rust mod / Python import module
-    Impl,       // Rust impl block
+    Module, // Rust mod / Python import module
+    Impl,   // Rust impl block
     Other,
 }
 
@@ -113,65 +113,171 @@ pub fn detect_language(path: &Path) -> Language {
 fn symbol_patterns(lang: Language) -> Vec<(SymbolKind, &'static str)> {
     match lang {
         Language::Rust => vec![
-            (SymbolKind::Function, r"^\s*(?:pub\s+)?(?:async\s+)?(?:const\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (SymbolKind::Struct, r"^\s*(?:pub\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (SymbolKind::Enum, r"^\s*(?:pub\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (SymbolKind::Trait, r"^\s*(?:pub\s+)?trait\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (SymbolKind::TypeAlias, r"^\s*(?:pub\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (SymbolKind::Constant, r"^\s*(?:pub\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (SymbolKind::Module, r"^\s*(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (SymbolKind::Impl, r"^\s*impl(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_:]*)"),
+            (
+                SymbolKind::Function,
+                r"^\s*(?:pub\s+)?(?:async\s+)?(?:const\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                SymbolKind::Struct,
+                r"^\s*(?:pub\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                SymbolKind::Enum,
+                r"^\s*(?:pub\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                SymbolKind::Trait,
+                r"^\s*(?:pub\s+)?trait\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                SymbolKind::TypeAlias,
+                r"^\s*(?:pub\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                SymbolKind::Constant,
+                r"^\s*(?:pub\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                SymbolKind::Module,
+                r"^\s*(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                SymbolKind::Impl,
+                r"^\s*impl(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_:]*)",
+            ),
         ],
         Language::Python => vec![
-            (SymbolKind::Function, r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)"),
+            (
+                SymbolKind::Function,
+                r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
             (SymbolKind::Class, r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)"),
         ],
         Language::JavaScript => vec![
-            (SymbolKind::Function, r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-            (SymbolKind::Function, r"^\s*(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(?(?:[^)]*\)?\s*=>)"),
-            (SymbolKind::Class, r"^\s*(?:export\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
+            (
+                SymbolKind::Function,
+                r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            ),
+            (
+                SymbolKind::Function,
+                r"^\s*(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(?(?:[^)]*\)?\s*=>)",
+            ),
+            (
+                SymbolKind::Class,
+                r"^\s*(?:export\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            ),
         ],
         Language::TypeScript => vec![
-            (SymbolKind::Function, r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-            (SymbolKind::Function, r"^\s*(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(?[^)]*\)?\s*=>"),
-            (SymbolKind::Class, r"^\s*(?:export\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-            (SymbolKind::Interface, r"^\s*(?:export\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-            (SymbolKind::TypeAlias, r"^\s*(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
-            (SymbolKind::Constant, r"^\s*(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)"),
+            (
+                SymbolKind::Function,
+                r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            ),
+            (
+                SymbolKind::Function,
+                r"^\s*(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(?[^)]*\)?\s*=>",
+            ),
+            (
+                SymbolKind::Class,
+                r"^\s*(?:export\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            ),
+            (
+                SymbolKind::Interface,
+                r"^\s*(?:export\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            ),
+            (
+                SymbolKind::TypeAlias,
+                r"^\s*(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            ),
+            (
+                SymbolKind::Constant,
+                r"^\s*(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            ),
         ],
         Language::Go => vec![
-            (SymbolKind::Function, r"^\s*func\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)"),
-            (SymbolKind::Struct, r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+struct"),
-            (SymbolKind::Trait, r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+interface"),
-            (SymbolKind::TypeAlias, r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\b"),
-            (SymbolKind::Constant, r"^\s*const\s+([A-Za-z_][A-Za-z0-9_]*)"),
+            (
+                SymbolKind::Function,
+                r"^\s*func\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                SymbolKind::Struct,
+                r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+struct",
+            ),
+            (
+                SymbolKind::Trait,
+                r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+interface",
+            ),
+            (
+                SymbolKind::TypeAlias,
+                r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+            ),
+            (
+                SymbolKind::Constant,
+                r"^\s*const\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
         ],
         Language::Java => vec![
-            (SymbolKind::Function, r"^\s*(?:public|private|protected)?\s*(?:static\s+)?(?:final\s+)?(?:\w+\s+)+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
-            (SymbolKind::Class, r"^\s*(?:public\s+)?(?:final\s+)?(?:abstract\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (SymbolKind::Trait, r"^\s*(?:public\s+)?interface\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (SymbolKind::TypeAlias, r"^\s*(?:public\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)"),
+            (
+                SymbolKind::Function,
+                r"^\s*(?:public|private|protected)?\s*(?:static\s+)?(?:final\s+)?(?:\w+\s+)+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+            ),
+            (
+                SymbolKind::Class,
+                r"^\s*(?:public\s+)?(?:final\s+)?(?:abstract\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                SymbolKind::Trait,
+                r"^\s*(?:public\s+)?interface\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                SymbolKind::TypeAlias,
+                r"^\s*(?:public\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
         ],
         Language::C => vec![
-            (SymbolKind::Function, r"^\s*(?:static\s+)?(?:inline\s+)?[\w\s\*]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*\{"),
-            (SymbolKind::Struct, r"^\s*(?:typedef\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (SymbolKind::Constant, r"^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)"),
+            (
+                SymbolKind::Function,
+                r"^\s*(?:static\s+)?(?:inline\s+)?[\w\s\*]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*\{",
+            ),
+            (
+                SymbolKind::Struct,
+                r"^\s*(?:typedef\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                SymbolKind::Constant,
+                r"^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
         ],
         Language::Cpp => vec![
-            (SymbolKind::Function, r"^\s*(?:static\s+)?(?:inline\s+)?(?:virtual\s+)?[\w\s\*&:]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:const)?\s*\{"),
-            (SymbolKind::Class, r"^\s*(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)"),
-            (SymbolKind::Constant, r"^\s*(?:constexpr\s+)?const\s+\w+\s+([A-Za-z_][A-Za-z0-9_]*)"),
+            (
+                SymbolKind::Function,
+                r"^\s*(?:static\s+)?(?:inline\s+)?(?:virtual\s+)?[\w\s\*&:]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:const)?\s*\{",
+            ),
+            (
+                SymbolKind::Class,
+                r"^\s*(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
+            (
+                SymbolKind::Constant,
+                r"^\s*(?:constexpr\s+)?const\s+\w+\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
         ],
-        Language::Html => vec![
-            (SymbolKind::Function, r#"<([A-Za-z_][A-Za-z0-9_-]*)(?:\s+[^>]*)?>"#),
-        ],
+        Language::Html => vec![(
+            SymbolKind::Function,
+            r#"<([A-Za-z_][A-Za-z0-9_-]*)(?:\s+[^>]*)?>"#,
+        )],
         Language::Css => vec![
             (SymbolKind::Class, r"\.([A-Za-z_][A-Za-z0-9_-]*)\s*\{"),
             (SymbolKind::Constant, r"--([A-Za-z_][A-Za-z0-9_-]*)\s*:"),
         ],
         Language::Vue => vec![
-            (SymbolKind::Function, r"(?:^\s*|export\s+(?:default\s+)?)(?:const\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:defineComponent|defineAsyncComponent)\s*\("),
-            (SymbolKind::Function, r"^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)"),
+            (
+                SymbolKind::Function,
+                r"(?:^\s*|export\s+(?:default\s+)?)(?:const\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:defineComponent|defineAsyncComponent)\s*\(",
+            ),
+            (
+                SymbolKind::Function,
+                r"^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)",
+            ),
             (SymbolKind::Class, r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)"),
         ],
         Language::Unknown => vec![],
@@ -187,10 +293,7 @@ fn import_patterns(lang: Language) -> Vec<&'static str> {
             r"use\s+([A-Za-z_][A-Za-z0-9_:]*)",
             r"extern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)",
         ],
-        Language::Python => vec![
-            r"^\s*from\s+\S+\s+import\s+(.+)",
-            r"^\s*import\s+(.+)",
-        ],
+        Language::Python => vec![r"^\s*from\s+\S+\s+import\s+(.+)", r"^\s*import\s+(.+)"],
         Language::JavaScript | Language::TypeScript => vec![
             // import * as fs from 'fs'
             r"import\s+\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)",
@@ -202,9 +305,7 @@ fn import_patterns(lang: Language) -> Vec<&'static str> {
             r#"require\(\s*['"]([^'"]+)['"]\s*\)"#,
         ],
         Language::Go => vec![r#""([A-Za-z_][A-Za-z0-9_]*)""#],
-        Language::Java => vec![
-            r"import\s+(?:static\s+)?([A-Za-z_][A-Za-z0-9_.]*);",
-        ],
+        Language::Java => vec![r"import\s+(?:static\s+)?([A-Za-z_][A-Za-z0-9_.]*);"],
         Language::C | Language::Cpp => vec![r#"#include\s*[<"]([^>"]*)[>"]"#],
         Language::Html => vec![
             r#"<link[^>]*href\s*=\s*["']([^"']+)["']"#,
@@ -252,7 +353,9 @@ pub fn parse_file_content(content: &str, lang: Language) -> FileSymbols {
     }
 
     // 去重（同一行可能匹配多条规则）
-    result.definitions.dedup_by(|a, b| a.name == b.name && a.line == b.line);
+    result
+        .definitions
+        .dedup_by(|a, b| a.name == b.name && a.line == b.line);
 
     // 提取引用
     for pattern_str in import_patterns(lang) {
@@ -763,10 +866,7 @@ pub struct Helper;
         for i in 0..20 {
             std::fs::write(
                 root.join(format!("mod_{}.rs", i)),
-                format!(
-                    "pub fn function_{}() {{}}\npub struct Struct_{};\n",
-                    i, i
-                ),
+                format!("pub fn function_{}() {{}}\npub struct Struct_{};\n", i, i),
             )
             .unwrap();
         }
@@ -791,11 +891,7 @@ pub struct Helper;
         let root = tmp.path();
 
         // helper.rs 定义 helper_fn
-        std::fs::write(
-            root.join("helper.rs"),
-            "pub fn helper_fn() {}",
-        )
-        .unwrap();
+        std::fs::write(root.join("helper.rs"), "pub fn helper_fn() {}").unwrap();
 
         // a.rs 和 b.rs 都引用 helper_fn
         std::fs::write(
@@ -812,6 +908,10 @@ pub struct Helper;
 
         let repo_map = RepoMap::build(root);
         let score = repo_map.reference_score("helper_fn");
-        assert!(score >= 2, "helper_fn should be referenced 2+ times, got {}", score);
+        assert!(
+            score >= 2,
+            "helper_fn should be referenced 2+ times, got {}",
+            score
+        );
     }
 }

@@ -51,8 +51,16 @@ pub enum HookEvent {
     // === 对话生命周期 ===
     /// 用户提交提示词前（可修改）
     UserPromptSubmit,
+    /// P0-1：每轮 LLM 请求发送前（可改写本轮请求：消息/参数/系统提示）
+    ///
+    /// 借鉴 Pi `prepareRequest`。默认模式 Gate（插件可拦截/改写请求构建）。
+    PrepareRequest,
     /// 模型响应完成后
     Stop,
+    /// P0-1：轮次收尾（每轮完成后触发，携带轮次统计）
+    ///
+    /// 借鉴 Pi `finishTurn`。默认模式 Observer（统计收集/后处理，不阻塞）。
+    FinishTurn,
 
     // === 会话生命周期 ===
     /// 会话开始/恢复/压缩后
@@ -261,7 +269,8 @@ impl HookEvent {
             | HookEvent::UserPromptSubmit
             | HookEvent::PreCompact
             | HookEvent::PreCheckpoint
-            | HookEvent::SubagentStart => HookMode::Gate,
+            | HookEvent::SubagentStart
+            | HookEvent::PrepareRequest => HookMode::Gate,
 
             // 通知/后置类：默认 Observer
             HookEvent::PostToolUse
@@ -272,7 +281,8 @@ impl HookEvent {
             | HookEvent::Notification
             | HookEvent::SubagentStop
             | HookEvent::TaskCompleted
-            | HookEvent::PostRewind => HookMode::Observer,
+            | HookEvent::PostRewind
+            | HookEvent::FinishTurn => HookMode::Observer,
         }
     }
 }
@@ -294,6 +304,12 @@ pub struct HookContext {
     pub session_id: Option<String>,
     /// 文件路径
     pub file_path: Option<String>,
+    /// P0-1：当前轮次号（PrepareRequest / FinishTurn 事件）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_iteration: Option<u32>,
+    /// P0-1：轮次统计（FinishTurn 事件，携带本轮 token/工具调用等统计）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_stats: Option<serde_json::Value>,
 }
 
 impl HookContext {
@@ -307,7 +323,21 @@ impl HookContext {
             user_input: None,
             session_id: None,
             file_path: None,
+            turn_iteration: None,
+            turn_stats: None,
         }
+    }
+
+    /// 设置轮次号（P0-1 PrepareRequest / FinishTurn）
+    pub fn with_turn_iteration(mut self, iteration: u32) -> Self {
+        self.turn_iteration = Some(iteration);
+        self
+    }
+
+    /// 设置轮次统计（P0-1 FinishTurn）
+    pub fn with_turn_stats(mut self, stats: serde_json::Value) -> Self {
+        self.turn_stats = Some(stats);
+        self
     }
 
     /// 设置工具名
@@ -325,6 +355,12 @@ impl HookContext {
     /// 设置文件路径
     pub fn with_file_path(mut self, path: impl Into<String>) -> Self {
         self.file_path = Some(path.into());
+        self
+    }
+
+    /// 设置会话 ID
+    pub fn with_session_id(mut self, id: impl Into<String>) -> Self {
+        self.session_id = Some(id.into());
         self
     }
 
@@ -455,6 +491,8 @@ impl HookManager {
             "PostToolUse" => Some(HookEvent::PostToolUse),
             "PostToolUseFailure" => Some(HookEvent::PostToolUseFailure),
             "UserPromptSubmit" => Some(HookEvent::UserPromptSubmit),
+            "PrepareRequest" => Some(HookEvent::PrepareRequest),
+            "FinishTurn" => Some(HookEvent::FinishTurn),
             "Stop" => Some(HookEvent::Stop),
             "SessionStart" => Some(HookEvent::SessionStart),
             "SessionStop" => Some(HookEvent::SessionStop),
@@ -493,9 +531,18 @@ impl HookManager {
             other => return Err(format!("未知的 Hook 类型: {}", other)),
         };
 
-        let command = value.get("command").and_then(|v| v.as_str()).map(String::from);
-        let prompt = value.get("prompt").and_then(|v| v.as_str()).map(String::from);
-        let matcher = value.get("matcher").and_then(|v| v.as_str()).map(String::from);
+        let command = value
+            .get("command")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let prompt = value
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let matcher = value
+            .get("matcher")
+            .and_then(|v| v.as_str())
+            .map(String::from);
         let enabled = value
             .get("enabled")
             .and_then(|v| v.as_bool())
@@ -507,31 +554,30 @@ impl HookManager {
 
         // 解析 agent_config
         let agent_config = value.get("agent_config").map(|ac| AgentHookConfig {
-                max_iterations: ac
-                    .get("max_iterations")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(5) as usize,
-                system_prompt: ac
-                    .get("system_prompt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                read_only: ac
-                    .get("read_only")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true),
-            });
+            max_iterations: ac
+                .get("max_iterations")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5) as usize,
+            system_prompt: ac
+                .get("system_prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            read_only: ac
+                .get("read_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        });
 
         // 解析显式 mode 字段（借鉴 jcode HookMode）
         // 接受 "gate" / "observer" 两种值；未指定时为 None，由 effective_mode 推导
-        let mode = value
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .and_then(|s| match s.to_ascii_lowercase().as_str() {
+        let mode = value.get("mode").and_then(|v| v.as_str()).and_then(|s| {
+            match s.to_ascii_lowercase().as_str() {
                 "gate" => Some(HookMode::Gate),
                 "observer" => Some(HookMode::Observer),
                 _ => None,
-            });
+            }
+        });
 
         Ok(Hook {
             name,
@@ -551,7 +597,10 @@ impl HookManager {
 
     /// 注册 Hook
     pub fn register(&mut self, hook: Hook) {
-        info!("注册 Hook: {} (事件: {:?}, 类型: {:?})", hook.name, hook.event, hook.hook_type);
+        info!(
+            "注册 Hook: {} (事件: {:?}, 类型: {:?})",
+            hook.name, hook.event, hook.hook_type
+        );
         self.hooks.push(hook);
     }
 
@@ -567,17 +616,11 @@ impl HookManager {
     ///
     /// 递归保护（借鉴 jcode `hooks_suppressed`）：Hook 命令内若再次调用 cncoder，
     /// 通过 `CNCODER_HOOK_EVENT` 环境变量检测递归，跳过 Hook 执行避免无限循环。
-    pub async fn execute_hooks(
-        &self,
-        event: HookEvent,
-        context: &HookContext,
-    ) -> Vec<HookResult> {
+    pub async fn execute_hooks(&self, event: HookEvent, context: &HookContext) -> Vec<HookResult> {
         // 递归保护：如果当前进程是由 Hook 命令启动的子进程，
         // 则跳过 Hook 执行，避免 hook → cncoder → hook 无限递归
         if std::env::var("CNCODER_HOOK_EVENT").is_ok() {
-            debug!(
-                "检测到 CNCODER_HOOK_EVENT 环境变量，跳过 Hook 执行（递归保护）"
-            );
+            debug!("检测到 CNCODER_HOOK_EVENT 环境变量，跳过 Hook 执行（递归保护）");
             return Vec::new();
         }
 
@@ -623,7 +666,8 @@ impl HookManager {
                         Err(e) => {
                             tracing::warn!(
                                 "Hook context 序列化失败 (hook={}): {}，传空对象给 hook",
-                                hook_name, e
+                                hook_name,
+                                e
                             );
                             "{}".to_string()
                         }
@@ -677,7 +721,10 @@ impl HookManager {
 
     /// 获取拒绝原因
     pub fn denial_reason<'a>(&self, results: &'a [HookResult]) -> Option<&'a str> {
-        results.iter().find(|r| !r.proceed).and_then(|r| r.reason.as_deref())
+        results
+            .iter()
+            .find(|r| !r.proceed)
+            .and_then(|r| r.reason.as_deref())
     }
 
     /// 列出所有 Hook
@@ -712,9 +759,7 @@ impl HookManager {
         if std::env::var("CNCODER_HOOK_EVENT").is_ok() {
             return false;
         }
-        self.hooks
-            .iter()
-            .any(|h| &h.event == event && h.enabled)
+        self.hooks.iter().any(|h| &h.event == event && h.enabled)
     }
 
     /// 派发 Observer 事件（fire-and-forget，借鉴 jcode `dispatch_observer`）
@@ -745,7 +790,9 @@ impl HookManager {
         let async_hooks: Vec<Hook> = self
             .hooks
             .iter()
-            .filter(|h| h.event == event && h.enabled && h.async_run && h.hook_type == HookType::Command)
+            .filter(|h| {
+                h.event == event && h.enabled && h.async_run && h.hook_type == HookType::Command
+            })
             .cloned()
             .collect();
 
@@ -767,7 +814,8 @@ impl HookManager {
                         Err(e) => {
                             tracing::warn!(
                                 "Hook context 序列化失败 (hook={}): {}，传空对象给 hook",
-                                hook_name, e
+                                hook_name,
+                                e
                             );
                             "{}".to_string()
                         }
@@ -787,11 +835,14 @@ impl HookManager {
                     {
                         Ok(_) => tracing::debug!(
                             "observer hook '{}' 执行完成（event={}）",
-                            hook_name, event_name
+                            hook_name,
+                            event_name
                         ),
                         Err(e) => tracing::warn!(
                             "observer hook '{}' 执行失败（event={}）: {}",
-                            hook_name, event_name, e
+                            hook_name,
+                            event_name,
+                            e
                         ),
                     }
                 }
@@ -836,7 +887,9 @@ impl HookManager {
         };
 
         // 执行命令
-        let result = self.run_hook_command(&command_str, &context_str, hook.timeout.unwrap_or(30)).await;
+        let result = self
+            .run_hook_command(&command_str, &context_str, hook.timeout.unwrap_or(30))
+            .await;
         let duration_ms = start.elapsed().as_millis() as u64;
 
         match result {
@@ -1091,7 +1144,12 @@ impl HookManager {
         // 优先使用 LLM 提供者进行安全判断
         if let Some(ref provider) = self.llm_provider {
             match self
-                .execute_agent_hook_with_llm(hook, &agent_config.system_prompt, &context_str, provider)
+                .execute_agent_hook_with_llm(
+                    hook,
+                    &agent_config.system_prompt,
+                    &context_str,
+                    provider,
+                )
                 .await
             {
                 Ok(result) => {
@@ -1294,12 +1352,10 @@ impl HookManager {
                 Ok(stdout)
             }
             Ok(Err(e)) => Err(e.into()),
-            Err(_) => {
-                Err(crate::error::PluginError::Other(format!(
-                    "Hook 命令执行超时（{}秒）: {}",
-                    timeout_secs, command_str
-                )))
-            }
+            Err(_) => Err(crate::error::PluginError::Other(format!(
+                "Hook 命令执行超时（{}秒）: {}",
+                timeout_secs, command_str
+            ))),
         }
     }
 
@@ -1430,10 +1486,7 @@ mod tests {
         let deserialized: Hook = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.hook_type, HookType::Agent);
         assert!(deserialized.agent_config.is_some());
-        assert_eq!(
-            deserialized.agent_config.unwrap().max_iterations,
-            5
-        );
+        assert_eq!(deserialized.agent_config.unwrap().max_iterations, 5);
     }
 
     #[test]
@@ -1592,17 +1645,47 @@ mod tests {
 
     #[test]
     fn test_parse_event_name() {
-        assert_eq!(HookManager::parse_event_name("PreToolUse"), Some(HookEvent::PreToolUse));
-        assert_eq!(HookManager::parse_event_name("PostToolUse"), Some(HookEvent::PostToolUse));
-        assert_eq!(HookManager::parse_event_name("UserPromptSubmit"), Some(HookEvent::UserPromptSubmit));
+        assert_eq!(
+            HookManager::parse_event_name("PreToolUse"),
+            Some(HookEvent::PreToolUse)
+        );
+        assert_eq!(
+            HookManager::parse_event_name("PostToolUse"),
+            Some(HookEvent::PostToolUse)
+        );
+        assert_eq!(
+            HookManager::parse_event_name("UserPromptSubmit"),
+            Some(HookEvent::UserPromptSubmit)
+        );
         assert_eq!(HookManager::parse_event_name("Stop"), Some(HookEvent::Stop));
-        assert_eq!(HookManager::parse_event_name("SessionStart"), Some(HookEvent::SessionStart));
-        assert_eq!(HookManager::parse_event_name("SubagentStart"), Some(HookEvent::SubagentStart));
-        assert_eq!(HookManager::parse_event_name("SubagentStop"), Some(HookEvent::SubagentStop));
-        assert_eq!(HookManager::parse_event_name("TaskCompleted"), Some(HookEvent::TaskCompleted));
-        assert_eq!(HookManager::parse_event_name("PreCompact"), Some(HookEvent::PreCompact));
-        assert_eq!(HookManager::parse_event_name("PreCheckpoint"), Some(HookEvent::PreCheckpoint));
-        assert_eq!(HookManager::parse_event_name("PostRewind"), Some(HookEvent::PostRewind));
+        assert_eq!(
+            HookManager::parse_event_name("SessionStart"),
+            Some(HookEvent::SessionStart)
+        );
+        assert_eq!(
+            HookManager::parse_event_name("SubagentStart"),
+            Some(HookEvent::SubagentStart)
+        );
+        assert_eq!(
+            HookManager::parse_event_name("SubagentStop"),
+            Some(HookEvent::SubagentStop)
+        );
+        assert_eq!(
+            HookManager::parse_event_name("TaskCompleted"),
+            Some(HookEvent::TaskCompleted)
+        );
+        assert_eq!(
+            HookManager::parse_event_name("PreCompact"),
+            Some(HookEvent::PreCompact)
+        );
+        assert_eq!(
+            HookManager::parse_event_name("PreCheckpoint"),
+            Some(HookEvent::PreCheckpoint)
+        );
+        assert_eq!(
+            HookManager::parse_event_name("PostRewind"),
+            Some(HookEvent::PostRewind)
+        );
         assert_eq!(HookManager::parse_event_name("Unknown"), None);
     }
 
@@ -2101,7 +2184,10 @@ mod tests {
     fn test_event_default_mode_post_events_are_observer() {
         // 通知/后置类事件默认 Observer
         assert_eq!(HookEvent::PostToolUse.default_mode(), HookMode::Observer);
-        assert_eq!(HookEvent::PostToolUseFailure.default_mode(), HookMode::Observer);
+        assert_eq!(
+            HookEvent::PostToolUseFailure.default_mode(),
+            HookMode::Observer
+        );
         assert_eq!(HookEvent::Stop.default_mode(), HookMode::Observer);
         assert_eq!(HookEvent::SessionStart.default_mode(), HookMode::Observer);
         assert_eq!(HookEvent::SessionStop.default_mode(), HookMode::Observer);
@@ -2166,5 +2252,191 @@ mod tests {
         // 无效 mode 值应被忽略，回退到 None → 由 async_run(false) 推导为 Gate
         assert_eq!(hooks[0].mode, None);
         assert!(hooks[0].is_gate());
+    }
+    // =========================================================================
+    // P0-1：PrepareRequest / FinishTurn 事件测试
+    // =========================================================================
+
+    #[test]
+    fn test_prepare_request_event_default_mode() {
+        assert_eq!(HookEvent::PrepareRequest.default_mode(), HookMode::Gate);
+    }
+
+    #[test]
+    fn test_finish_turn_event_default_mode() {
+        assert_eq!(HookEvent::FinishTurn.default_mode(), HookMode::Observer);
+    }
+
+    #[test]
+    fn test_parse_prepare_request_event_name() {
+        assert_eq!(
+            HookManager::parse_event_name("PrepareRequest"),
+            Some(HookEvent::PrepareRequest)
+        );
+    }
+
+    #[test]
+    fn test_parse_finish_turn_event_name() {
+        assert_eq!(
+            HookManager::parse_event_name("FinishTurn"),
+            Some(HookEvent::FinishTurn)
+        );
+    }
+
+    #[test]
+    fn test_hook_context_turn_fields() {
+        let ctx = HookContext::new(HookEvent::FinishTurn)
+            .with_turn_iteration(5)
+            .with_turn_stats(serde_json::json!({
+                "iteration": 5,
+                "total_input_tokens": 100,
+                "total_output_tokens": 50,
+            }));
+        assert_eq!(ctx.turn_iteration, Some(5));
+        assert!(ctx.turn_stats.is_some());
+        let json = ctx.to_json();
+        assert_eq!(json["turn_iteration"], 5);
+        assert_eq!(json["turn_stats"]["iteration"], 5);
+    }
+
+    #[test]
+    fn test_hook_context_serde_roundtrip_with_turn_fields() {
+        let ctx = HookContext::new(HookEvent::PrepareRequest)
+            .with_turn_iteration(3)
+            .with_session_id("sess-123");
+        let json_str = serde_json::to_string(&ctx).unwrap();
+        let deserialized: HookContext = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(deserialized.turn_iteration, Some(3));
+        assert_eq!(deserialized.session_id, Some("sess-123".to_string()));
+        assert!(deserialized.turn_stats.is_none());
+    }
+
+    #[test]
+    fn test_hook_context_legacy_serde_backward_compat() {
+        // 旧版序列化（无 turn_iteration / turn_stats）应能反序列化，字段为 None
+        let legacy_json = r#"{"event":"PrepareRequest","tool_name":null,"tool_args":null,"tool_result":null,"user_input":null,"session_id":null,"file_path":null}"#;
+        let ctx: HookContext = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(ctx.turn_iteration, None);
+        assert_eq!(ctx.turn_stats, None);
+        assert_eq!(ctx.event, HookEvent::PrepareRequest);
+    }
+
+    #[tokio::test]
+    async fn test_execute_prepare_request_hook_reject() {
+        let mut manager = HookManager::new();
+        manager.register(Hook {
+            name: "budget-guard".to_string(),
+            event: HookEvent::PrepareRequest,
+            hook_type: HookType::Command,
+            command: Some("echo deny".to_string()),
+            prompt: None,
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+            timeout: None,
+            async_run: false,
+            mode: Some(HookMode::Gate),
+        });
+        let context = HookContext::new(HookEvent::PrepareRequest).with_turn_iteration(1);
+        let results = manager
+            .execute_hooks(HookEvent::PrepareRequest, &context)
+            .await;
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].proceed);
+        assert!(results[0].reason.as_deref().unwrap_or("").contains("deny"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_prepare_request_hook_pass() {
+        let mut manager = HookManager::new();
+        manager.register(Hook {
+            name: "request-pass".to_string(),
+            event: HookEvent::PrepareRequest,
+            hook_type: HookType::Command,
+            command: Some("echo ok".to_string()),
+            prompt: None,
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+            timeout: None,
+            async_run: false,
+            mode: Some(HookMode::Gate),
+        });
+        let context = HookContext::new(HookEvent::PrepareRequest).with_turn_iteration(1);
+        let results = manager
+            .execute_hooks(HookEvent::PrepareRequest, &context)
+            .await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].proceed);
+    }
+
+    #[tokio::test]
+    async fn test_finish_turn_hook_observer_does_not_block() {
+        let mut manager = HookManager::new();
+        manager.register(Hook {
+            name: "turn-stats-collector".to_string(),
+            event: HookEvent::FinishTurn,
+            hook_type: HookType::Command,
+            command: Some("echo stats".to_string()),
+            prompt: None,
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+            timeout: None,
+            async_run: true,
+            mode: Some(HookMode::Observer),
+        });
+        let context = HookContext::new(HookEvent::FinishTurn)
+            .with_turn_iteration(1)
+            .with_turn_stats(serde_json::json!({"tool_call_count": 3}));
+        // dispatch_observer 是 fire-and-forget，不返回结果
+        manager.dispatch_observer(HookEvent::FinishTurn, context.clone());
+        // 无阻塞，调用后立即返回
+        assert!(true);
+    }
+
+    #[tokio::test]
+    async fn test_hook_configured_prepare_request() {
+        let mut manager = HookManager::new();
+        assert!(!manager.hook_configured(&HookEvent::PrepareRequest));
+        manager.register(Hook {
+            name: "pr-hook".to_string(),
+            event: HookEvent::PrepareRequest,
+            hook_type: HookType::Command,
+            command: Some("echo ok".to_string()),
+            prompt: None,
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+            timeout: None,
+            async_run: false,
+            mode: None,
+        });
+        assert!(manager.hook_configured(&HookEvent::PrepareRequest));
+    }
+
+    #[tokio::test]
+    async fn test_hook_configured_finish_turn() {
+        let mut manager = HookManager::new();
+        assert!(!manager.hook_configured(&HookEvent::FinishTurn));
+        manager.register(Hook {
+            name: "ft-hook".to_string(),
+            event: HookEvent::FinishTurn,
+            hook_type: HookType::Command,
+            command: Some("echo done".to_string()),
+            prompt: None,
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+            timeout: None,
+            async_run: true,
+            mode: None,
+        });
+        assert!(manager.hook_configured(&HookEvent::FinishTurn));
     }
 }

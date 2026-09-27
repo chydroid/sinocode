@@ -40,16 +40,16 @@ async fn atomic_write_json(path: &Path, content: &str) -> CoreResult<()> {
     // 确保数据落盘后再 rename
     {
         use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| {
-            CoreError::Internal(format!("创建临时文件 {:?} 失败: {}", tmp_path, e))
-        })?;
-        file.write_all(content.as_bytes()).await.map_err(|e| {
-            CoreError::Internal(format!("写入临时文件 {:?} 失败: {}", tmp_path, e))
-        })?;
+        let mut file = tokio::fs::File::create(&tmp_path)
+            .await
+            .map_err(|e| CoreError::Internal(format!("创建临时文件 {:?} 失败: {}", tmp_path, e)))?;
+        file.write_all(content.as_bytes())
+            .await
+            .map_err(|e| CoreError::Internal(format!("写入临时文件 {:?} 失败: {}", tmp_path, e)))?;
         file.sync_all().await.map_err(|e| {
             CoreError::Internal(format!("sync 临时文件 {:?} 失败: {}", tmp_path, e))
         })?; // 关键：fsync 确保数据落盘
-        // file drop 时关闭句柄
+             // file drop 时关闭句柄
     }
 
     if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
@@ -230,18 +230,22 @@ impl CheckpointManager {
     /// - `project_root`: 项目根目录路径
     /// - `storage_dir`: 检查点存储目录路径
     /// - `max_checkpoints`: 最大检查点数量
-    pub fn new(project_root: PathBuf, storage_dir: PathBuf, max_checkpoints: usize) -> CoreResult<Self> {
+    pub fn new(
+        project_root: PathBuf,
+        storage_dir: PathBuf,
+        max_checkpoints: usize,
+    ) -> CoreResult<Self> {
         // 确保存储目录存在
-        std::fs::create_dir_all(&storage_dir).map_err(|e| {
-            CoreError::Internal(format!("创建检查点存储目录失败: {}", e))
-        })?;
+        std::fs::create_dir_all(&storage_dir)
+            .map_err(|e| CoreError::Internal(format!("创建检查点存储目录失败: {}", e)))?;
 
         // 加载已有索引
         let index = Self::load_index(&storage_dir)?;
 
         info!(
             "检查点管理器初始化完成，存储目录: {:?}，已有检查点: {}",
-            storage_dir, index.len()
+            storage_dir,
+            index.len()
         );
 
         Ok(Self {
@@ -419,10 +423,7 @@ impl CheckpointManager {
         // R17-DEEP-003: 合并 push 和 len 检查到同一次锁内，消除 TOCTOU 竞态
         // （原实现 push 后释放锁，再重新加锁检查 len，期间可能被其他线程修改）
         let should_cleanup = {
-            let mut idx = self
-                .index
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
             idx.push(meta);
             idx.len() > self.max_checkpoints
         };
@@ -434,10 +435,7 @@ impl CheckpointManager {
         }
 
         // R17-DEEP-003: 直接使用本地 description 变量，无需再次加锁获取 last
-        debug!(
-            "检查点已创建: {} ({})",
-            checkpoint_id, description
-        );
+        debug!("检查点已创建: {} ({})", checkpoint_id, description);
         Ok(checkpoint_id)
     }
 
@@ -551,7 +549,10 @@ impl CheckpointManager {
                     }
                     None => {
                         // 快照中文件不存在，如果当前文件存在则删除
-                        let full_path = match Self::validate_path_within_root(&snapshot.path, &self.project_root) {
+                        let full_path = match Self::validate_path_within_root(
+                            &snapshot.path,
+                            &self.project_root,
+                        ) {
                             Ok(p) => p,
                             Err(e) => {
                                 warn!("文件路径验证失败 {}: {}", snapshot.path, e);
@@ -617,10 +618,7 @@ impl CheckpointManager {
     /// 返回删除的检查点数量。
     pub async fn cleanup(&self) -> CoreResult<usize> {
         let to_remove: Vec<CheckpointMeta> = {
-            let mut idx = self
-                .index
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
             if idx.len() <= self.max_checkpoints {
                 return Ok(0);
             }
@@ -630,7 +628,10 @@ impl CheckpointManager {
 
         for meta in &to_remove {
             let checkpoint_path = self.storage_dir.join(format!("{}.json", meta.id));
-            if tokio::fs::try_exists(&checkpoint_path).await.unwrap_or(false) {
+            if tokio::fs::try_exists(&checkpoint_path)
+                .await
+                .unwrap_or(false)
+            {
                 if let Err(e) = tokio::fs::remove_file(&checkpoint_path).await {
                     warn!("删除检查点文件失败 {}: {}", meta.id, e);
                 }
@@ -663,11 +664,7 @@ impl CheckpointManager {
     /// 借鉴 Roo Code 的检查点 diff 功能：
     /// 加载两个检查点的文件快照，逐文件比较内容，
     /// 生成 unified diff 格式的补丁文本。
-    pub async fn diff_checkpoints(
-        &self,
-        from_id: &str,
-        to_id: &str,
-    ) -> CoreResult<CheckpointDiff> {
+    pub async fn diff_checkpoints(&self, from_id: &str, to_id: &str) -> CoreResult<CheckpointDiff> {
         let from = self.load_checkpoint(from_id).await?;
         let to = self.load_checkpoint(to_id).await?;
 
@@ -705,19 +702,34 @@ impl CheckpointManager {
                 (None, Some(_)) => {
                     // 文件新增
                     let added = to_content.lines().count();
-                    (FileDiffType::Added, Some(generate_unified_diff(path, "", to_content)), added, 0)
+                    (
+                        FileDiffType::Added,
+                        Some(generate_unified_diff(path, "", to_content)),
+                        added,
+                        0,
+                    )
                 }
                 (Some(_), None) => {
                     // 文件删除
                     let removed = from_content.lines().count();
-                    (FileDiffType::Deleted, Some(generate_unified_diff(path, from_content, "")), 0, removed)
+                    (
+                        FileDiffType::Deleted,
+                        Some(generate_unified_diff(path, from_content, "")),
+                        0,
+                        removed,
+                    )
                 }
                 (Some(f), Some(t)) => {
                     if f.hash == t.hash {
                         (FileDiffType::Unchanged, None, 0, 0)
                     } else {
                         let (a, r) = count_diff_lines(from_content, to_content);
-                        (FileDiffType::Modified, Some(generate_unified_diff(path, from_content, to_content)), a, r)
+                        (
+                            FileDiffType::Modified,
+                            Some(generate_unified_diff(path, from_content, to_content)),
+                            a,
+                            r,
+                        )
                     }
                 }
                 (None, None) => continue,
@@ -776,15 +788,34 @@ impl CheckpointManager {
 
             let (diff_type, patch, added, removed) = if !old_exists && new_exists {
                 let a = new_content.lines().count();
-                (FileDiffType::Added, Some(generate_unified_diff(&snapshot.path, "", &new_content)), a, 0)
+                (
+                    FileDiffType::Added,
+                    Some(generate_unified_diff(&snapshot.path, "", &new_content)),
+                    a,
+                    0,
+                )
             } else if old_exists && !new_exists {
                 let r = old_content.lines().count();
-                (FileDiffType::Deleted, Some(generate_unified_diff(&snapshot.path, old_content, "")), 0, r)
+                (
+                    FileDiffType::Deleted,
+                    Some(generate_unified_diff(&snapshot.path, old_content, "")),
+                    0,
+                    r,
+                )
             } else if old_content == new_content {
                 (FileDiffType::Unchanged, None, 0, 0)
             } else {
                 let (a, r) = count_diff_lines(old_content, &new_content);
-                (FileDiffType::Modified, Some(generate_unified_diff(&snapshot.path, old_content, &new_content)), a, r)
+                (
+                    FileDiffType::Modified,
+                    Some(generate_unified_diff(
+                        &snapshot.path,
+                        old_content,
+                        &new_content,
+                    )),
+                    a,
+                    r,
+                )
             };
 
             lines_added += added;
@@ -842,10 +873,12 @@ impl CheckpointManager {
             String::new()
         };
 
-        let (old_content, old_exists) =
-            self.resolve_baseline_content(checkpoint_id, file_path, &new_content).await;
+        let (old_content, old_exists) = self
+            .resolve_baseline_content(checkpoint_id, file_path, &new_content)
+            .await;
 
-        let (diff_type, patch) = Self::build_file_diff(file_path, &old_content, old_exists, &new_content);
+        let (diff_type, patch) =
+            Self::build_file_diff(file_path, &old_content, old_exists, &new_content);
 
         Ok(FileDiff {
             path: file_path.to_string(),
@@ -950,7 +983,10 @@ impl CheckpointManager {
                         Ok(Some(c)) => checkpoint_candidates.push(c),
                         Ok(None) => {}
                         Err(e) => {
-                            warn!("检查点 {} 读取 git 树文件 {} 失败: {}", checkpoint_id, file_path, e);
+                            warn!(
+                                "检查点 {} 读取 git 树文件 {} 失败: {}",
+                                checkpoint_id, file_path, e
+                            );
                         }
                     }
                 }
@@ -1073,18 +1109,19 @@ impl CheckpointManager {
             // 单文件 diff 与增删行数统计）找不到快照直接报错，"文件变动"行数全部显示 0。
             let mut file_snapshots = Vec::with_capacity(affected_files.len());
             for file_path in &affected_files {
-                let full_path = match Self::validate_path_within_root(file_path, &manager.project_root) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        warn!("文件路径验证失败 {}: {}", file_path, e);
-                        file_snapshots.push(FileSnapshot {
-                            path: file_path.clone(),
-                            content: None,
-                            hash: None,
-                        });
-                        continue;
-                    }
-                };
+                let full_path =
+                    match Self::validate_path_within_root(file_path, &manager.project_root) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            warn!("文件路径验证失败 {}: {}", file_path, e);
+                            file_snapshots.push(FileSnapshot {
+                                path: file_path.clone(),
+                                content: None,
+                                hash: None,
+                            });
+                            continue;
+                        }
+                    };
                 match Self::snapshot_file(&full_path).await {
                     Ok(s) => file_snapshots.push(FileSnapshot {
                         path: file_path.clone(),
@@ -1116,10 +1153,7 @@ impl CheckpointManager {
 
             // 更新索引（同步块内持锁，不跨 await）
             {
-                let mut idx = manager
-                    .index
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut idx = manager.index.lock().unwrap_or_else(|e| e.into_inner());
                 idx.push(meta);
             }
             if let Err(e) = manager.save_index().await {
@@ -1140,7 +1174,10 @@ impl CheckpointManager {
                 }
             }
 
-            debug!("后台检查点已创建: {} ({})", checkpoint_id_for_log, description);
+            debug!(
+                "后台检查点已创建: {} ({})",
+                checkpoint_id_for_log, description
+            );
         });
 
         checkpoint_id
@@ -1173,14 +1210,14 @@ impl CheckpointManager {
     /// 如果工作树是干净的（无变更），返回 None，调用方应回退到文件快照。
     async fn create_git_snapshot(project_root: &Path) -> CoreResult<Option<String>> {
         let mut cmd = tokio::process::Command::new("git");
-        cmd.args(["stash", "create"])
-            .current_dir(project_root);
+        cmd.args(["stash", "create"]).current_dir(project_root);
         // R8.3e: Windows 上隐藏控制台窗口
         #[cfg(target_os = "windows")]
         {
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
-        let output = cmd.output()
+        let output = cmd
+            .output()
             .await
             .map_err(|e| CoreError::Internal(format!("git stash create 执行失败: {}", e)))?;
 
@@ -1307,18 +1344,15 @@ impl CheckpointManager {
         // 仅对已存在的路径补充 canonicalize 二次校验（不存在路径无法 canonicalize）。
         if full_path.exists() {
             let canonical = std::fs::canonicalize(&full_path).map_err(|e| {
-                CoreError::Internal(format!(
-                    "无法解析符号链接 {:?}: {}",
-                    full_path, e
-                ))
+                CoreError::Internal(format!("无法解析符号链接 {:?}: {}", full_path, e))
             })?;
             // R6-BUG-009 修复：canonicalize 在 Windows 上返回 `\\?\` 前缀的扩展路径，
             // 而传入的 project_root 可能是普通路径，直接 starts_with 比较会因前缀
             // 不一致而误判为逃逸，导致所有文件操作失败。
             // 修复：对 project_root 也执行 canonicalize（若存在），用规范化后的
             // 根路径做前缀比较。project_root 不存在时回退到 lexical 比较。
-            let canonical_root = std::fs::canonicalize(project_root)
-                .unwrap_or_else(|_| project_root.to_path_buf());
+            let canonical_root =
+                std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
             if !canonical.starts_with(&canonical_root) {
                 return Err(CoreError::Internal(format!(
                     "符号链接逃逸出项目根目录: {} -> {}",
@@ -1341,9 +1375,9 @@ impl CheckpointManager {
 
     /// 计算文件 SHA-256 哈希
     async fn compute_file_hash(path: &Path) -> CoreResult<String> {
-        let content = tokio::fs::read(path).await.map_err(|e| {
-            CoreError::Internal(format!("计算文件哈希失败 {:?}: {}", path, e))
-        })?;
+        let content = tokio::fs::read(path)
+            .await
+            .map_err(|e| CoreError::Internal(format!("计算文件哈希失败 {:?}: {}", path, e)))?;
         let mut hasher = Sha256::new();
         hasher.update(&content);
         let result = hasher.finalize();
@@ -1362,9 +1396,9 @@ impl CheckpointManager {
             });
         }
 
-        let raw = tokio::fs::read(path).await.map_err(|e| {
-            CoreError::Internal(format!("读取文件快照失败 {:?}: {}", path, e))
-        })?;
+        let raw = tokio::fs::read(path)
+            .await
+            .map_err(|e| CoreError::Internal(format!("读取文件快照失败 {:?}: {}", path, e)))?;
         let content = match String::from_utf8(raw.clone()) {
             Ok(text) => text,
             Err(_) => {
@@ -1440,7 +1474,9 @@ impl CheckpointManager {
 
     /// 保存检查点到磁盘
     async fn save_checkpoint(&self, checkpoint: &Checkpoint) -> CoreResult<()> {
-        let path = self.storage_dir.join(format!("{}.json", checkpoint.meta.id));
+        let path = self
+            .storage_dir
+            .join(format!("{}.json", checkpoint.meta.id));
         let json = serde_json::to_string_pretty(checkpoint)?;
         // R9-F5: 使用原子写入（tmp + rename），防止崩溃导致半截 JSON
         atomic_write_json(&path, &json).await?;
@@ -1516,10 +1552,8 @@ impl CheckpointManager {
             Err(e) => {
                 warn!("解析检查点索引失败，将重建: {}", e);
                 // 备份损坏的 index.json 供事后分析
-                let backup = path.with_extension(format!(
-                    "json.corrupt-{}",
-                    chrono::Utc::now().timestamp()
-                ));
+                let backup =
+                    path.with_extension(format!("json.corrupt-{}", chrono::Utc::now().timestamp()));
                 let _ = std::fs::rename(&path, &backup);
                 Self::rebuild_index_from_disk(storage_dir)
             }
@@ -1868,7 +1902,8 @@ impl CheckpointCallbackWrapper {
         let project_root = self.inner.project_root();
 
         // 先规范化每条记录的 key/file_path，再以规范化路径为键做二次合并
-        let mut merged: std::collections::BTreeMap<String, SessionFileChange> = std::collections::BTreeMap::new();
+        let mut merged: std::collections::BTreeMap<String, SessionFileChange> =
+            std::collections::BTreeMap::new();
         for (k, v) in map.iter() {
             let norm = normalize_to_project_relative(k, project_root);
             let mut entry = v.clone();
@@ -2059,11 +2094,7 @@ impl CheckpointCallback for CheckpointCallbackWrapper {
     /// 借鉴 MiMo-Code 的 Checkpoint Writer 子代理：使用 `create_checkpoint_background`
     /// 在后台 tokio 任务中完成文件快照，不阻塞主代理工具执行。
     /// 检查点创建失败时仅记录警告，不阻断工具执行。
-    async fn create_checkpoint_before_write(
-        &self,
-        description: &str,
-        affected_files: Vec<String>,
-    ) {
+    async fn create_checkpoint_before_write(&self, description: &str, affected_files: Vec<String>) {
         let cp_id = self.inner.create_checkpoint_background(
             CheckpointTrigger::FileModified,
             description.to_string(),
@@ -2074,7 +2105,11 @@ impl CheckpointCallback for CheckpointCallbackWrapper {
         for f in &affected_files {
             self.record_session_change(f, &cp_id);
         }
-        debug!("写操作前已调度后台检查点: {}（{} 个文件）", cp_id, affected_files.len());
+        debug!(
+            "写操作前已调度后台检查点: {}（{} 个文件）",
+            cp_id,
+            affected_files.len()
+        );
     }
 }
 
@@ -2205,7 +2240,9 @@ mod tests {
 
         // 创建文件并加入 git index（git write-tree 需要内容在 index 中）
         let test_file = project_dir.path().join("test.txt");
-        tokio::fs::write(&test_file, "hello\nworld\n").await.unwrap();
+        tokio::fs::write(&test_file, "hello\nworld\n")
+            .await
+            .unwrap();
         let _ = std::process::Command::new("git")
             .args(["add", "test.txt"])
             .current_dir(project_dir.path())
@@ -2263,7 +2300,9 @@ mod tests {
         // 设置 user 以便 commit
         let _ = run_git(root, &["config", "user.email", "test@example.com"]).await;
         let _ = run_git(root, &["config", "user.name", "Test"]).await;
-        tokio::fs::write(root.join(file_path), "\nline0\nline1\nline2\n").await.unwrap();
+        tokio::fs::write(root.join(file_path), "\nline0\nline1\nline2\n")
+            .await
+            .unwrap();
         run_git(root, &["add", file_path]).await;
         run_git(root, &["commit", "-m", "baseline"]).await;
 
@@ -2312,13 +2351,17 @@ mod tests {
         run_git(root, &["init"]).await;
         let _ = run_git(root, &["config", "user.email", "test@example.com"]).await;
         let _ = run_git(root, &["config", "user.name", "Test"]).await;
-        tokio::fs::write(root.join(file_path), "line1\nline2\n").await.unwrap();
+        tokio::fs::write(root.join(file_path), "line1\nline2\n")
+            .await
+            .unwrap();
         run_git(root, &["add", file_path]).await;
         run_git(root, &["commit", "-m", "baseline"]).await;
 
         // 模拟竞态：磁盘已是写后内容（3 行），随后 create_checkpoint 捕获到的就是
         // 这 3 行（等同"后台快照晚于写工具抓到写后内容"）；而 HEAD 仍是 2 行基线。
-        tokio::fs::write(root.join(file_path), "line1\nline2\nline3\n").await.unwrap();
+        tokio::fs::write(root.join(file_path), "line1\nline2\nline3\n")
+            .await
+            .unwrap();
         let cp_id = manager
             .create_checkpoint(
                 crate::checkpoint::CheckpointTrigger::Manual,
@@ -2365,20 +2408,28 @@ mod tests {
         let file_path = "a.txt";
 
         // 非 git 目录下的既有文件：写前 2 行
-        tokio::fs::write(root.join(file_path), "line1\nline2\n").await.unwrap();
+        tokio::fs::write(root.join(file_path), "line1\nline2\n")
+            .await
+            .unwrap();
 
         let w = CheckpointCallbackWrapper::new(manager);
         // 模拟"写操作前"记录变更 → 同步捕获写前基线
         w.record_session_change(file_path, "cp_baseline");
 
-        let base = w
-            .session_baseline(file_path)
-            .expect("写前基线应被同步捕获");
+        let base = w.session_baseline(file_path).expect("写前基线应被同步捕获");
         assert!(base.existed, "写前文件应已存在");
-        assert_eq!(base.content.as_deref().map(|c| c.lines().count()).unwrap_or(0), 2);
+        assert_eq!(
+            base.content
+                .as_deref()
+                .map(|c| c.lines().count())
+                .unwrap_or(0),
+            2
+        );
 
         // 写工具真正执行：改到 3 行
-        tokio::fs::write(root.join(file_path), "line1\nline2\nline3\n").await.unwrap();
+        tokio::fs::write(root.join(file_path), "line1\nline2\nline3\n")
+            .await
+            .unwrap();
 
         // 用会话基线对当前磁盘 diff → 应得到 修改 +1 行
         let diff = w
@@ -2421,27 +2472,38 @@ mod tests {
         assert_eq!(new_file.baseline_checkpoint_id, "cp_new");
 
         // 模拟 App 重启：用同一存储目录重建 wrapper，应恢复上次未决记录
-        let manager2 =
-            CheckpointManager::new(project_dir.path().to_path_buf(), storage_dir.path().to_path_buf(), 50)
-                .unwrap();
+        let manager2 = CheckpointManager::new(
+            project_dir.path().to_path_buf(),
+            storage_dir.path().to_path_buf(),
+            50,
+        )
+        .unwrap();
         let w2 = CheckpointCallbackWrapper::new(manager2);
         let s2 = w2.session_changes();
         assert_eq!(s2.len(), 2, "重启后应恢复未决变更记录");
         assert!(
-            s2.iter().find(|c| c.file_path == "new.txt").unwrap().was_new,
+            s2.iter()
+                .find(|c| c.file_path == "new.txt")
+                .unwrap()
+                .was_new,
             "重启后新增标记应保持"
         );
 
         // 移除后持久化：再重启不应包含该文件
         w2.remove_session_change("exist.txt");
         drop(w2);
-        let manager3 =
-            CheckpointManager::new(project_dir.path().to_path_buf(), storage_dir.path().to_path_buf(), 50)
-                .unwrap();
+        let manager3 = CheckpointManager::new(
+            project_dir.path().to_path_buf(),
+            storage_dir.path().to_path_buf(),
+            50,
+        )
+        .unwrap();
         let w3 = CheckpointCallbackWrapper::new(manager3);
         assert_eq!(w3.session_changes().len(), 1);
         assert!(
-            w3.session_changes().iter().all(|c| c.file_path == "new.txt"),
+            w3.session_changes()
+                .iter()
+                .all(|c| c.file_path == "new.txt"),
             "移除的文件不应再被恢复"
         );
     }
@@ -2496,14 +2558,20 @@ mod tests {
 
         // 修改文件
         tokio::fs::write(&test_file, "修改后的内容").await.unwrap();
-        assert_eq!(tokio::fs::read_to_string(&test_file).await.unwrap(), "修改后的内容");
+        assert_eq!(
+            tokio::fs::read_to_string(&test_file).await.unwrap(),
+            "修改后的内容"
+        );
 
         // 回滚
         let result = manager.rewind(&checkpoint_id).await.unwrap();
 
         assert_eq!(result.checkpoint_id, checkpoint_id);
         assert!(result.restored_files.contains(&"test.txt".to_string()));
-        assert_eq!(tokio::fs::read_to_string(&test_file).await.unwrap(), "原始内容");
+        assert_eq!(
+            tokio::fs::read_to_string(&test_file).await.unwrap(),
+            "原始内容"
+        );
     }
 
     /// 测试回滚上一个检查点
@@ -2545,7 +2613,10 @@ mod tests {
         // 回滚到上一个（第二个检查点，即"版本2"）
         let result = manager.rewind_last().await.unwrap();
         assert!(result.restored_files.contains(&"test.txt".to_string()));
-        assert_eq!(tokio::fs::read_to_string(&test_file).await.unwrap(), "版本2");
+        assert_eq!(
+            tokio::fs::read_to_string(&test_file).await.unwrap(),
+            "版本2"
+        );
     }
 
     /// 测试回滚时删除新建文件
@@ -2638,7 +2709,10 @@ mod tests {
         assert_eq!(checkpoint.meta.trigger, CheckpointTrigger::Manual);
         assert_eq!(checkpoint.meta.message_count, 2);
         assert_eq!(checkpoint.file_snapshots.len(), 1);
-        assert_eq!(checkpoint.file_snapshots[0].content, Some("hello".to_string()));
+        assert_eq!(
+            checkpoint.file_snapshots[0].content,
+            Some("hello".to_string())
+        );
         assert!(checkpoint.file_snapshots[0].hash.is_some());
         assert_eq!(checkpoint.conversation_snapshot.len(), 2);
     }
@@ -2668,8 +2742,12 @@ mod tests {
         let file_path = dir.path().join("hash_test.txt");
         tokio::fs::write(&file_path, "test content").await.unwrap();
 
-        let hash1 = CheckpointManager::compute_file_hash(&file_path).await.unwrap();
-        let hash2 = CheckpointManager::compute_file_hash(&file_path).await.unwrap();
+        let hash1 = CheckpointManager::compute_file_hash(&file_path)
+            .await
+            .unwrap();
+        let hash2 = CheckpointManager::compute_file_hash(&file_path)
+            .await
+            .unwrap();
 
         // 相同文件内容应产生相同哈希
         assert_eq!(hash1, hash2);
@@ -2741,7 +2819,9 @@ mod tests {
         // 创建多个文件
         let file1 = project_dir.path().join("src/main.rs");
         let file2 = project_dir.path().join("src/lib.rs");
-        tokio::fs::create_dir_all(project_dir.path().join("src")).await.unwrap();
+        tokio::fs::create_dir_all(project_dir.path().join("src"))
+            .await
+            .unwrap();
         tokio::fs::write(&file1, "fn main() {}").await.unwrap();
         tokio::fs::write(&file2, "pub mod test;").await.unwrap();
 
@@ -2759,14 +2839,24 @@ mod tests {
             .unwrap();
 
         // 修改文件
-        tokio::fs::write(&file1, "fn main() { println!(\"hello\"); }").await.unwrap();
-        tokio::fs::write(&file2, "pub mod test;\npub mod new;").await.unwrap();
+        tokio::fs::write(&file1, "fn main() { println!(\"hello\"); }")
+            .await
+            .unwrap();
+        tokio::fs::write(&file2, "pub mod test;\npub mod new;")
+            .await
+            .unwrap();
 
         // 回滚
         let result = manager.rewind(&checkpoint_id).await.unwrap();
         assert_eq!(result.restored_files.len(), 2);
-        assert_eq!(tokio::fs::read_to_string(&file1).await.unwrap(), "fn main() {}");
-        assert_eq!(tokio::fs::read_to_string(&file2).await.unwrap(), "pub mod test;");
+        assert_eq!(
+            tokio::fs::read_to_string(&file1).await.unwrap(),
+            "fn main() {}"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&file2).await.unwrap(),
+            "pub mod test;"
+        );
     }
 
     /// 测试 default_path 创建
@@ -2787,12 +2877,8 @@ mod tests {
 
         let project_dir = TempDir::new().unwrap();
         let storage_dir = project_dir.path().join(".checkpoints");
-        let manager = CheckpointManager::new(
-            project_dir.path().to_path_buf(),
-            storage_dir,
-            10,
-        )
-        .unwrap();
+        let manager =
+            CheckpointManager::new(project_dir.path().to_path_buf(), storage_dir, 10).unwrap();
 
         // 创建第一个检查点（包含一个文件）
         let file1 = project_dir.path().join("main.rs");
@@ -2843,12 +2929,8 @@ mod tests {
 
         let project_dir = TempDir::new().unwrap();
         let storage_dir = project_dir.path().join(".checkpoints");
-        let manager = CheckpointManager::new(
-            project_dir.path().to_path_buf(),
-            storage_dir,
-            10,
-        )
-        .unwrap();
+        let manager =
+            CheckpointManager::new(project_dir.path().to_path_buf(), storage_dir, 10).unwrap();
 
         // 创建文件并检查点
         let file1 = project_dir.path().join("app.rs");

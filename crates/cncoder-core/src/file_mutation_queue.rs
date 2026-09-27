@@ -126,10 +126,7 @@ mod tests {
 
     #[test]
     fn test_normalize_path_parent() {
-        assert_eq!(
-            normalize_path(Path::new("a/b/../c")),
-            PathBuf::from("a/c")
-        );
+        assert_eq!(normalize_path(Path::new("a/b/../c")), PathBuf::from("a/c"));
         // 根级 .. 越界时保留
         assert_eq!(normalize_path(Path::new("/a/../../b")), PathBuf::from("/b"));
     }

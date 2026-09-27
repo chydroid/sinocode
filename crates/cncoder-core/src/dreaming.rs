@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-
 /// Dreaming 配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DreamingConfig {
@@ -108,13 +107,11 @@ impl DreamingEngine {
     fn load_memories(&mut self) -> Result<(), String> {
         let file = self.memory_path.join("memories.json");
         if file.exists() {
-            let content = std::fs::read_to_string(&file)
-                .map_err(|e| format!("读取记忆文件失败: {}", e))?;
+            let content =
+                std::fs::read_to_string(&file).map_err(|e| format!("读取记忆文件失败: {}", e))?;
             self.memories = serde_json::from_str(&content).unwrap_or_else(|e| {
-                let backup = file.with_extension(format!(
-                    "json.corrupt-{}",
-                    chrono::Utc::now().timestamp()
-                ));
+                let backup =
+                    file.with_extension(format!("json.corrupt-{}", chrono::Utc::now().timestamp()));
                 let backup_msg = if std::fs::rename(&file, &backup).is_ok() {
                     format!("原文件已备份至 {:?}", backup)
                 } else {
@@ -122,7 +119,9 @@ impl DreamingEngine {
                 };
                 tracing::warn!(
                     "记忆文件解析失败，使用空列表: {} (文件: {:?}, {})",
-                    e, file, backup_msg
+                    e,
+                    file,
+                    backup_msg
                 );
                 Vec::new()
             });
@@ -137,8 +136,7 @@ impl DreamingEngine {
         let file = self.memory_path.join("memories.json");
         let content = serde_json::to_string_pretty(&self.memories)
             .map_err(|e| format!("序列化记忆失败: {}", e))?;
-        std::fs::write(&file, content)
-            .map_err(|e| format!("写入记忆文件失败: {}", e))?;
+        std::fs::write(&file, content).map_err(|e| format!("写入记忆文件失败: {}", e))?;
         Ok(())
     }
 
@@ -476,7 +474,12 @@ fn extract_error_type(content: &str) -> Option<String> {
 
     // 通用模式：xxxError / xxxException / panic: / runtime error:
     let patterns = [
-        "Error:", "Exception:", "panic:", "runtime error:", "错误:", "失败:",
+        "Error:",
+        "Exception:",
+        "panic:",
+        "runtime error:",
+        "错误:",
+        "失败:",
     ];
     for pat in patterns {
         if let Some(idx) = content.find(pat) {
@@ -604,9 +607,11 @@ fn is_stopword_bigram(bigram: &str) -> bool {
     if chars.len() != 2 {
         return false;
     }
-    const STOP_CHARS: &[char] = &['的', '了', '是', '在', '有', '和', '与', '或', '也', '都',
-        '还', '又', '就', '只', '才', '而', '且', '但', '我', '你', '他', '她', '它',
-        '们', '这', '那', '一', '二', '三', '上', '下', '中', '为', '以', '于'];
+    const STOP_CHARS: &[char] = &[
+        '的', '了', '是', '在', '有', '和', '与', '或', '也', '都', '还', '又', '就', '只', '才',
+        '而', '且', '但', '我', '你', '他', '她', '它', '们', '这', '那', '一', '二', '三', '上',
+        '下', '中', '为', '以', '于',
+    ];
     STOP_CHARS.contains(&chars[0]) || STOP_CHARS.contains(&chars[1])
 }
 
@@ -649,8 +654,19 @@ fn contains_error_marker(content: &str) -> bool {
 fn contains_workflow_marker(content: &str) -> bool {
     let lower = content.to_lowercase();
     let english_markers = [
-        "firstly", "secondly", "thirdly", "next", "then", "after that",
-        "finally", "lastly", "step 1", "step 2", "1.", "2.", "3.",
+        "firstly",
+        "secondly",
+        "thirdly",
+        "next",
+        "then",
+        "after that",
+        "finally",
+        "lastly",
+        "step 1",
+        "step 2",
+        "1.",
+        "2.",
+        "3.",
     ];
     for marker in english_markers {
         if contains_word(&lower, marker) || lower.contains(marker) {
@@ -658,9 +674,22 @@ fn contains_workflow_marker(content: &str) -> bool {
         }
     }
     let chinese_markers = [
-        "然后", "接着", "随后", "下一步", "之后", "其次", "最后",
-        "首先", "第一步", "第二步", "第三步", "步骤 1", "步骤 2",
-        "1.", "2.", "3.",
+        "然后",
+        "接着",
+        "随后",
+        "下一步",
+        "之后",
+        "其次",
+        "最后",
+        "首先",
+        "第一步",
+        "第二步",
+        "第三步",
+        "步骤 1",
+        "步骤 2",
+        "1.",
+        "2.",
+        "3.",
     ];
     for marker in chinese_markers {
         if lower.contains(marker) {
@@ -673,7 +702,14 @@ fn contains_workflow_marker(content: &str) -> bool {
 /// 检测内容中是否包含决策标记
 fn contains_decision_marker(content: &str) -> bool {
     let lower = content.to_lowercase();
-    let english_markers = ["decided", "chose", "choose", "decision", "rather than", "instead of"];
+    let english_markers = [
+        "decided",
+        "chose",
+        "choose",
+        "decision",
+        "rather than",
+        "instead of",
+    ];
     for marker in english_markers {
         if contains_word(&lower, marker) || lower.contains(marker) {
             return true;
@@ -693,7 +729,9 @@ fn has_negation_context(content: &str) -> bool {
     let prefix: String = content.chars().take(30).collect();
     let lower = prefix.to_lowercase();
 
-    let english_negations = ["no ", "not ", "without", "never", "don't", "doesn't", "isn't", "wasn't"];
+    let english_negations = [
+        "no ", "not ", "without", "never", "don't", "doesn't", "isn't", "wasn't",
+    ];
     for neg in english_negations {
         if lower.contains(neg) {
             return true;
@@ -778,10 +816,7 @@ mod tests {
             "编译错误：模块未声明"
         ));
         // 中文完全不同的文本
-        assert!(!similar_content(
-            "今天天气很好",
-            "编译错误：找不到模块"
-        ));
+        assert!(!similar_content("今天天气很好", "编译错误：找不到模块"));
     }
 
     #[test]

@@ -154,9 +154,7 @@ impl ActiveCharEstimate {
             return;
         }
         self.cached_chars = self.cached_chars.saturating_add(delta);
-        self.last_message_count = self
-            .last_message_count
-            .saturating_add(message_count_delta);
+        self.last_message_count = self.last_message_count.saturating_add(message_count_delta);
         // 增量更新后，缓存仍是有效的
         self.dirty = false;
     }
@@ -175,9 +173,7 @@ impl ActiveCharEstimate {
             return;
         }
         self.cached_chars = self.cached_chars.saturating_sub(delta);
-        self.last_message_count = self
-            .last_message_count
-            .saturating_sub(message_count_delta);
+        self.last_message_count = self.last_message_count.saturating_sub(message_count_delta);
         // 扣减后缓存仍有效（仅在尾部弹出场景下成立）
         self.dirty = false;
     }
@@ -363,9 +359,9 @@ mod tests {
     fn test_multiple_messages_summed() {
         let mut est = ActiveCharEstimate::new();
         let messages = vec![
-            user_msg("abc"),       // 3
-            assistant_msg("def"),  // 3
-            user_msg("ghij"),      // 4
+            user_msg("abc"),      // 3
+            assistant_msg("def"), // 3
+            user_msg("ghij"),     // 4
         ];
         let v = est.value(&messages);
         assert_eq!(v, 10);

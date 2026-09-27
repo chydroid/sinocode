@@ -25,9 +25,9 @@
 // 接入前不应在 UI 或文档中宣称"支持跨会话 RAG 检索"。
 // =============================================================================
 
-use cncoder_models::embedding::{embed, EmbeddingEntry, EmbeddingIndex};
 #[cfg(test)]
 use chrono::Utc;
+use cncoder_models::embedding::{embed, EmbeddingEntry, EmbeddingIndex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -184,16 +184,21 @@ impl SessionSearchIndex {
         let filter = |entry: &EmbeddingEntry| -> bool {
             // 会话过滤
             if let Some(ref filter) = opts.session_filter {
-                let sid = entry.metadata.get("session_id").map(|s| s.as_str()).unwrap_or("");
+                let sid = entry
+                    .metadata
+                    .get("session_id")
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
                 if !filter.iter().any(|f| f == sid) {
                     return false;
                 }
             }
             // 工具消息过滤
             if !opts.include_tool_messages
-                && entry.metadata.get("role").map(|s| s.as_str()) == Some("tool") {
-                    return false;
-                }
+                && entry.metadata.get("role").map(|s| s.as_str()) == Some("tool")
+            {
+                return false;
+            }
             true
         };
 
@@ -229,23 +234,19 @@ impl SessionSearchIndex {
                         .unwrap_or_default(),
                     text: entry.text.clone(),
                     score,
-                    role: entry
-                        .metadata
-                        .get("role")
-                        .cloned()
-                        .unwrap_or_default(),
-                    timestamp: entry
-                        .metadata
-                        .get("timestamp")
-                        .cloned()
-                        .unwrap_or_default(),
+                    role: entry.metadata.get("role").cloned().unwrap_or_default(),
+                    timestamp: entry.metadata.get("timestamp").cloned().unwrap_or_default(),
                     context_before: None,
                 });
             }
         }
 
         // 按相似度降序排序
-        all_results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        all_results.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         all_results.truncate(opts.top_n);
         all_results
     }
@@ -259,9 +260,9 @@ impl SessionSearchIndex {
 
     /// 清除指定会话的索引
     pub fn clear_session(&mut self, session_id: &str) {
-        self.index.entries.retain(|e| {
-            e.metadata.get("session_id") != Some(&session_id.to_string())
-        });
+        self.index
+            .entries
+            .retain(|e| e.metadata.get("session_id") != Some(&session_id.to_string()));
         self.indexed_sessions.remove(session_id);
         self.total_messages = self.index.entries.len();
     }
@@ -405,9 +406,7 @@ pub fn messages_to_indexable(
 ) -> Vec<IndexableMessage> {
     messages
         .iter()
-        .filter(|(role, text, _)| {
-            !text.trim().is_empty() && role != "system"
-        })
+        .filter(|(role, text, _)| !text.trim().is_empty() && role != "system")
         .map(|(role, text, ts)| IndexableMessage {
             session_id: session_id.to_string(),
             text: summarize_for_index(text, 1000),
@@ -473,9 +472,17 @@ mod tests {
     #[test]
     fn test_search_returns_relevant() {
         let mut idx = SessionSearchIndex::new();
-        idx.add_message(make_msg("s1", "user", "how to implement binary search in rust"));
+        idx.add_message(make_msg(
+            "s1",
+            "user",
+            "how to implement binary search in rust",
+        ));
         idx.add_message(make_msg("s2", "user", "cooking italian pasta recipe"));
-        idx.add_message(make_msg("s3", "user", "rust ownership and borrowing concepts"));
+        idx.add_message(make_msg(
+            "s3",
+            "user",
+            "rust ownership and borrowing concepts",
+        ));
 
         let results = idx.search("rust programming", &SearchOptions::default());
         assert!(!results.is_empty());
@@ -650,10 +657,22 @@ mod tests {
     #[test]
     fn test_messages_to_indexable_filters() {
         let messages = vec![
-            ("system".to_string(), "system prompt".to_string(), "ts1".to_string()),
-            ("user".to_string(), "hello world".to_string(), "ts2".to_string()),
+            (
+                "system".to_string(),
+                "system prompt".to_string(),
+                "ts1".to_string(),
+            ),
+            (
+                "user".to_string(),
+                "hello world".to_string(),
+                "ts2".to_string(),
+            ),
             ("user".to_string(), "".to_string(), "ts3".to_string()), // 空消息
-            ("assistant".to_string(), "response here".to_string(), "ts4".to_string()),
+            (
+                "assistant".to_string(),
+                "response here".to_string(),
+                "ts4".to_string(),
+            ),
         ];
         let result = messages_to_indexable("s1", &messages);
         // system 和空消息应被过滤

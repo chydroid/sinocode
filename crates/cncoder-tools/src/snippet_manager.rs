@@ -101,8 +101,11 @@ impl CodeSnippet {
         if tags.is_empty() {
             return true;
         }
-        tags.iter()
-            .all(|t| self.tags.iter().any(|st| st.to_lowercase() == t.to_lowercase()))
+        tags.iter().all(|t| {
+            self.tags
+                .iter()
+                .any(|st| st.to_lowercase() == t.to_lowercase())
+        })
     }
 
     /// 检查片段是否包含任一指定标签
@@ -110,8 +113,11 @@ impl CodeSnippet {
         if tags.is_empty() {
             return true;
         }
-        tags.iter()
-            .any(|t| self.tags.iter().any(|st| st.to_lowercase() == t.to_lowercase()))
+        tags.iter().any(|t| {
+            self.tags
+                .iter()
+                .any(|st| st.to_lowercase() == t.to_lowercase())
+        })
     }
 }
 
@@ -518,11 +524,10 @@ impl SnippetManager {
     /// # 返回
     /// 导入的片段数量，或错误消息
     pub fn import_snippets(&mut self, path: &Path) -> Result<usize, String> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| format!("读取文件失败: {}", e))?;
+        let content = std::fs::read_to_string(path).map_err(|e| format!("读取文件失败: {}", e))?;
 
-        let imported: Vec<CodeSnippet> = serde_json::from_str(&content)
-            .map_err(|e| format!("JSON 解析失败: {}", e))?;
+        let imported: Vec<CodeSnippet> =
+            serde_json::from_str(&content).map_err(|e| format!("JSON 解析失败: {}", e))?;
 
         let count = imported.len();
         for snippet in imported {
@@ -562,12 +567,10 @@ impl SnippetManager {
 
         // 确保父目录存在
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建目录失败: {}", e))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
         }
 
-        std::fs::write(path, &json)
-            .map_err(|e| format!("写入文件失败: {}", e))?;
+        std::fs::write(path, &json).map_err(|e| format!("写入文件失败: {}", e))?;
 
         Ok(snippets.len())
     }
@@ -607,14 +610,13 @@ impl SnippetManager {
                 let lang_match = s.language.to_lowercase().contains(&ctx_lower)
                     || ctx_lower.contains(&s.language.to_lowercase());
                 // 匹配标签
-                let tag_match = s
-                    .tags
-                    .iter()
-                    .any(|t| ctx_lower.contains(&t.to_lowercase()));
+                let tag_match = s.tags.iter().any(|t| ctx_lower.contains(&t.to_lowercase()));
                 // 匹配标题/描述关键词
-                let title_match = s.title.to_lowercase().split_whitespace().any(|w| {
-                    w.len() > 2 && ctx_lower.contains(w)
-                });
+                let title_match = s
+                    .title
+                    .to_lowercase()
+                    .split_whitespace()
+                    .any(|w| w.len() > 2 && ctx_lower.contains(w));
                 lang_match || tag_match || title_match
             })
             .collect();
@@ -638,7 +640,10 @@ impl SnippetManager {
             if !snippet.tags.is_empty() {
                 prompt.push_str(&format!("**标签**: {}\n", snippet.tags.join(", ")));
             }
-            prompt.push_str(&format!("```{}\n{}\n```\n\n", snippet.language, snippet.code));
+            prompt.push_str(&format!(
+                "```{}\n{}\n```\n\n",
+                snippet.language, snippet.code
+            ));
         }
 
         prompt
@@ -652,7 +657,11 @@ impl SnippetManager {
     }
 
     /// 向片段集中添加片段
-    pub fn add_to_collection(&mut self, collection_name: &str, snippet_id: &str) -> Result<(), String> {
+    pub fn add_to_collection(
+        &mut self,
+        collection_name: &str,
+        snippet_id: &str,
+    ) -> Result<(), String> {
         let snippet = self
             .snippets
             .get(snippet_id)
@@ -701,8 +710,7 @@ impl SnippetManager {
             .map_err(|e| format!("JSON 序列化失败: {}", e))?;
 
         if let Some(parent) = self.config.storage_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建目录失败: {}", e))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
         }
 
         std::fs::write(&self.config.storage_path, &json)
@@ -758,11 +766,8 @@ impl SnippetManager {
 
     /// 获取所有语言
     pub fn all_languages(&self) -> Vec<String> {
-        let mut languages: Vec<String> = self
-            .snippets
-            .values()
-            .map(|s| s.language.clone())
-            .collect();
+        let mut languages: Vec<String> =
+            self.snippets.values().map(|s| s.language.clone()).collect();
         languages.sort();
         languages.dedup();
         languages
@@ -930,7 +935,10 @@ fn extract_rust_definitions(content: &str, file_path: &str) -> Vec<CodeSnippet> 
 }
 
 fn extract_rust_fn_name(line: &str) -> Option<String> {
-    let re = regex::Regex::new(r"(?:pub(?:\s*\(\s*crate\s*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)").ok()?;
+    let re = regex::Regex::new(
+        r"(?:pub(?:\s*\(\s*crate\s*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)",
+    )
+    .ok()?;
     re.captures(line)
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str().to_string())
@@ -951,7 +959,8 @@ fn extract_rust_enum_name(line: &str) -> Option<String> {
 }
 
 fn extract_rust_trait_name(line: &str) -> Option<String> {
-    let re = regex::Regex::new(r"(?:pub(?:\s*\(\s*crate\s*\))?\s+)?(?:unsafe\s+)?trait\s+(\w+)").ok()?;
+    let re =
+        regex::Regex::new(r"(?:pub(?:\s*\(\s*crate\s*\))?\s+)?(?:unsafe\s+)?trait\s+(\w+)").ok()?;
     re.captures(line)
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str().to_string())
@@ -969,8 +978,15 @@ fn extract_python_definitions(content: &str, file_path: &str) -> Vec<CodeSnippet
 
         // 收集文档字符串
         if line.starts_with("\"\"\"") || line.starts_with("'''") {
-            let quote = if line.starts_with("\"\"\"") { "\"\"\"" } else { "'''" };
-            doc_comment = line.trim_start_matches(quote).trim_end_matches(quote).to_string();
+            let quote = if line.starts_with("\"\"\"") {
+                "\"\"\""
+            } else {
+                "'''"
+            };
+            doc_comment = line
+                .trim_start_matches(quote)
+                .trim_end_matches(quote)
+                .to_string();
             i += 1;
             continue;
         }
@@ -986,7 +1002,11 @@ fn extract_python_definitions(content: &str, file_path: &str) -> Vec<CodeSnippet
                     std::mem::take(&mut doc_comment)
                 };
                 let tags = if line.contains("async def") {
-                    vec!["async".to_string(), "function".to_string(), "python".to_string()]
+                    vec![
+                        "async".to_string(),
+                        "function".to_string(),
+                        "python".to_string(),
+                    ]
                 } else {
                     vec!["function".to_string(), "python".to_string()]
                 };
@@ -1171,16 +1191,14 @@ fn extract_js_ts_definitions(content: &str, file_path: &str, language: &str) -> 
 }
 
 fn extract_js_fn_name(line: &str) -> Option<String> {
-    let re = regex::Regex::new(
-        r"(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+(\w+)"
-    )
-    .ok()?;
+    let re =
+        regex::Regex::new(r"(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+(\w+)").ok()?;
     if let Some(caps) = re.captures(line) {
         return caps.get(1).map(|m| m.as_str().to_string());
     }
     // 箭头函数赋值: const/let/var name = (...) => {...} 或 const name = async (...) => {...}
     let arrow_re = regex::Regex::new(
-        r"(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?\s*\([^)]*\)\s*=>"
+        r"(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?\s*\([^)]*\)\s*=>",
     )
     .ok()?;
     arrow_re
@@ -1547,7 +1565,11 @@ mod tests {
             "".to_string(),
             "code".to_string(),
             "rust".to_string(),
-            vec!["rust".to_string(), "async".to_string(), "network".to_string()],
+            vec![
+                "rust".to_string(),
+                "async".to_string(),
+                "network".to_string(),
+            ],
             None,
         );
         assert!(snippet.matches_all_tags(&[]));
@@ -1576,7 +1598,8 @@ mod tests {
 
     #[test]
     fn test_snippet_collection_add_remove() {
-        let mut collection = SnippetCollection::new("Favorites".to_string(), "My favorites".to_string());
+        let mut collection =
+            SnippetCollection::new("Favorites".to_string(), "My favorites".to_string());
         assert!(collection.is_empty());
         assert_eq!(collection.len(), 0);
 
@@ -2169,7 +2192,9 @@ mod tests {
 
         // 导出
         let export_path = dir.path().join("export.json");
-        let count = manager.export_snippets(&export_path, None::<fn(&CodeSnippet) -> bool>).unwrap();
+        let count = manager
+            .export_snippets(&export_path, None::<fn(&CodeSnippet) -> bool>)
+            .unwrap();
         assert_eq!(count, 2);
         assert!(export_path.exists());
 
@@ -2682,7 +2707,9 @@ type Config struct {
 
         // 导出
         let export_path = dir.path().join("export.json");
-        manager.export_snippets(&export_path, None::<fn(&CodeSnippet) -> bool>).unwrap();
+        manager
+            .export_snippets(&export_path, None::<fn(&CodeSnippet) -> bool>)
+            .unwrap();
 
         // 导入到同一个管理器（应该跳过重复）
         let imported = manager.import_snippets(&export_path).unwrap();
@@ -2722,7 +2749,9 @@ type Config struct {
             .unwrap();
 
         let export_path = dir.path().join("sub").join("nested").join("export.json");
-        let count = manager.export_snippets(&export_path, None::<fn(&CodeSnippet) -> bool>).unwrap();
+        let count = manager
+            .export_snippets(&export_path, None::<fn(&CodeSnippet) -> bool>)
+            .unwrap();
         assert_eq!(count, 1);
         assert!(export_path.exists());
     }

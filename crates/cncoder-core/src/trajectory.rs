@@ -51,13 +51,9 @@ pub enum TrajectoryEvent {
         error: String,
     },
     /// 一个 turn 结束
-    TurnComplete {
-        no_content: bool,
-    },
+    TurnComplete { no_content: bool },
     /// 一次运行/会话结束
-    RunEnd {
-        reason: String,
-    },
+    RunEnd { reason: String },
 }
 
 /// 写入磁盘的轨迹记录外壳
@@ -169,7 +165,13 @@ pub fn record(session_id: &str, event: TrajectoryEvent) {
 /// 会话 id 用于文件名，需清理不可用于路径的字符
 fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { 'x' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                'x'
+            }
+        })
         .collect()
 }
 
@@ -212,7 +214,13 @@ pub fn record_model_usage(
 }
 
 /// 便捷封装：ToolCall
-pub fn record_tool_call(session_id: &str, name: &str, duration_ms: u64, success: bool, error: &str) {
+pub fn record_tool_call(
+    session_id: &str,
+    name: &str,
+    duration_ms: u64,
+    success: bool,
+    error: &str,
+) {
     record(
         session_id,
         TrajectoryEvent::ToolCall {

@@ -172,7 +172,10 @@ pub enum ApprovalResult {
 impl ApprovalResult {
     /// 判断操作是否被允许
     pub fn is_allowed(&self) -> bool {
-        matches!(self, ApprovalResult::Approved | ApprovalResult::AutoApproved)
+        matches!(
+            self,
+            ApprovalResult::Approved | ApprovalResult::AutoApproved
+        )
     }
 }
 
@@ -402,7 +405,9 @@ pub struct PersistentApprovalRule {
 /// 具体实现由 GUI/CLI 层注入（如 GUI 弹窗审批、CLI 命令行确认），
 /// sandbox 模块本身不依赖具体 UI。
 pub type PermissionNotifier = Box<
-    dyn Fn(PermissionRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = PermissionResult> + Send>>
+    dyn Fn(
+            PermissionRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PermissionResult> + Send>>
         + Send
         + Sync,
 >;
@@ -525,7 +530,12 @@ impl PermissionManager {
     }
 
     /// 添加持久化审批规则并保存
-    pub fn add_persistent_rule(&mut self, pattern: String, operation: String, project_path: String) {
+    pub fn add_persistent_rule(
+        &mut self,
+        pattern: String,
+        operation: String,
+        project_path: String,
+    ) {
         let rule = PersistentApprovalRule {
             pattern: pattern.clone(),
             operation: operation.clone(),
@@ -772,9 +782,11 @@ impl PermissionManager {
         let base_cmd = Self::extract_base_command(command_trimmed);
 
         // 5. 检查白名单
-        let in_whitelist = self.config.allowed_commands.iter().any(|allowed| {
-            allowed.to_lowercase() == base_cmd.to_lowercase()
-        });
+        let in_whitelist = self
+            .config
+            .allowed_commands
+            .iter()
+            .any(|allowed| allowed.to_lowercase() == base_cmd.to_lowercase());
 
         if in_whitelist {
             return ApprovalResult::Approved;
@@ -867,9 +879,11 @@ impl PermissionManager {
 
         // 检查域名白名单（精确匹配或合法子域名后缀匹配，避免子串匹配被绕过）
         if !self.config.allowed_domains.is_empty() {
-            let in_allowed = self.config.allowed_domains.iter().any(|domain| {
-                target == domain || target.ends_with(&format!(".{}", domain))
-            });
+            let in_allowed = self
+                .config
+                .allowed_domains
+                .iter()
+                .any(|domain| target == domain || target.ends_with(&format!(".{}", domain)));
             if !in_allowed && self.config.strict_mode {
                 return ApprovalResult::Denied {
                     reason: format!("域名不在白名单中（严格模式）: {}", target),
@@ -946,19 +960,28 @@ impl PermissionManager {
 
     /// 检查权限是否已授予
     pub fn is_granted(&self, name: &str) -> bool {
-        self.permissions.iter()
+        self.permissions
+            .iter()
             .any(|p| p.name == name && p.granted && p.expires_at.is_none_or(|t| Utc::now() < t))
     }
 
     /// 授予临时权限（指定过期时间）
-    pub fn grant_temporary(&mut self, name: &str, description: &str, duration: std::time::Duration) {
+    pub fn grant_temporary(
+        &mut self,
+        name: &str,
+        description: &str,
+        duration: std::time::Duration,
+    ) {
         self.permissions.push(Permission {
             name: name.to_string(),
             description: description.to_string(),
             risk_level: RiskLevel::Medium,
             granted: true,
             granted_at: Some(Utc::now()),
-            expires_at: Some(Utc::now() + chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::hours(1))),
+            expires_at: Some(
+                Utc::now()
+                    + chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::hours(1)),
+            ),
         });
     }
 
@@ -998,18 +1021,15 @@ impl PermissionManager {
     /// 清理过期权限
     pub fn cleanup_expired(&mut self) {
         let now = Utc::now();
-        self.permissions.retain(|p| {
-            p.expires_at.is_none_or(|t| now < t)
-        });
+        self.permissions
+            .retain(|p| p.expires_at.is_none_or(|t| now < t));
     }
 
     /// 保留旧接口兼容性
     pub fn check_file_access(&self, path: &str) -> SandboxResult<()> {
         match self.check_file_path(path, false) {
             ApprovalResult::Approved | ApprovalResult::AutoApproved => Ok(()),
-            ApprovalResult::Denied { reason } => {
-                Err(SandboxError::FileSystemDenied(reason))
-            }
+            ApprovalResult::Denied { reason } => Err(SandboxError::FileSystemDenied(reason)),
         }
     }
 
@@ -1017,9 +1037,7 @@ impl PermissionManager {
     pub fn check_network_access(&self, domain: &str) -> SandboxResult<()> {
         match self.check_network(domain) {
             ApprovalResult::Approved | ApprovalResult::AutoApproved => Ok(()),
-            ApprovalResult::Denied { reason } => {
-                Err(SandboxError::NetworkDenied(reason))
-            }
+            ApprovalResult::Denied { reason } => Err(SandboxError::NetworkDenied(reason)),
         }
     }
 }
@@ -1043,10 +1061,22 @@ mod tests {
 
     #[test]
     fn test_action_tier_from_risk() {
-        assert_eq!(ActionTier::from_risk(&RiskLevel::Low), ActionTier::AutoAllowed);
-        assert_eq!(ActionTier::from_risk(&RiskLevel::Medium), ActionTier::RequiresPermission);
-        assert_eq!(ActionTier::from_risk(&RiskLevel::High), ActionTier::RequiresPermission);
-        assert_eq!(ActionTier::from_risk(&RiskLevel::Dangerous), ActionTier::RequiresPermission);
+        assert_eq!(
+            ActionTier::from_risk(&RiskLevel::Low),
+            ActionTier::AutoAllowed
+        );
+        assert_eq!(
+            ActionTier::from_risk(&RiskLevel::Medium),
+            ActionTier::RequiresPermission
+        );
+        assert_eq!(
+            ActionTier::from_risk(&RiskLevel::High),
+            ActionTier::RequiresPermission
+        );
+        assert_eq!(
+            ActionTier::from_risk(&RiskLevel::Dangerous),
+            ActionTier::RequiresPermission
+        );
     }
 
     #[test]
@@ -1091,11 +1121,8 @@ mod tests {
 
     #[test]
     fn test_permission_request_construction() {
-        let req = PermissionRequest::new(
-            "执行命令: ls".to_string(),
-            RiskLevel::Low,
-            "ls".to_string(),
-        );
+        let req =
+            PermissionRequest::new("执行命令: ls".to_string(), RiskLevel::Low, "ls".to_string());
         assert!(!req.id.is_empty());
         assert_eq!(req.tier, ActionTier::AutoAllowed);
         assert_eq!(req.risk_level, RiskLevel::Low);
@@ -1104,18 +1131,30 @@ mod tests {
     #[test]
     fn test_permission_result_is_allowed() {
         assert!(PermissionResult::Approved { message: None }.is_allowed());
-        assert!(PermissionResult::Approved { message: Some("ok".to_string()) }.is_allowed());
-        assert!(!PermissionResult::Denied { reason: "no".to_string() }.is_allowed());
+        assert!(PermissionResult::Approved {
+            message: Some("ok".to_string())
+        }
+        .is_allowed());
+        assert!(!PermissionResult::Denied {
+            reason: "no".to_string()
+        }
+        .is_allowed());
         assert!(!PermissionResult::Timeout.is_allowed());
     }
 
     #[test]
     fn test_permission_result_denial_reason() {
         assert_eq!(
-            PermissionResult::Denied { reason: "禁止".to_string() }.denial_reason(),
+            PermissionResult::Denied {
+                reason: "禁止".to_string()
+            }
+            .denial_reason(),
             Some("禁止")
         );
-        assert_eq!(PermissionResult::Timeout.denial_reason(), Some("审批超时，用户未响应"));
+        assert_eq!(
+            PermissionResult::Timeout.denial_reason(),
+            Some("审批超时，用户未响应")
+        );
         assert_eq!(
             PermissionResult::Approved { message: None }.denial_reason(),
             None
@@ -1126,11 +1165,8 @@ mod tests {
     async fn test_request_permission_without_notifier_denied() {
         // 未注入通知器时，request_permission 应返回 Denied
         let pm = PermissionManager::new(test_config());
-        let req = PermissionRequest::new(
-            "执行命令".to_string(),
-            RiskLevel::Medium,
-            "rm".to_string(),
-        );
+        let req =
+            PermissionRequest::new("执行命令".to_string(), RiskLevel::Medium, "rm".to_string());
         let result = pm.request_permission(req).await;
         assert!(!result.is_allowed());
         assert!(result.denial_reason().is_some());
@@ -1142,14 +1178,13 @@ mod tests {
         let mut pm = PermissionManager::new(test_config());
         pm.set_notifier(Box::new(|_req| {
             Box::pin(async {
-                PermissionResult::Approved { message: Some("测试批准".to_string()) }
+                PermissionResult::Approved {
+                    message: Some("测试批准".to_string()),
+                }
             })
         }));
-        let req = PermissionRequest::new(
-            "执行命令".to_string(),
-            RiskLevel::Medium,
-            "ls".to_string(),
-        );
+        let req =
+            PermissionRequest::new("执行命令".to_string(), RiskLevel::Medium, "ls".to_string());
         let result = pm.request_permission(req).await;
         assert!(result.is_allowed());
     }
@@ -1318,7 +1353,10 @@ mod tests {
         assert!(command_contains_pattern("rm -rf /home", "rm -rf"));
         assert!(command_contains_pattern("sudo rm -rf /", "rm -rf"));
         // 多 token 前缀匹配（最后一个 token 以 = 结尾）
-        assert!(command_contains_pattern("dd if=/dev/zero of=/dev/sda", "dd if="));
+        assert!(command_contains_pattern(
+            "dd if=/dev/zero of=/dev/sda",
+            "dd if="
+        ));
         // 多空格折叠
         assert!(command_contains_pattern("rm  -rf /home", "rm -rf"));
         assert!(command_contains_pattern("rm\t-rf /home", "rm -rf"));
@@ -1338,17 +1376,17 @@ mod tests {
         assert!(token_matches("mkfs", "mkfs.ext4")); // next: '.'
         assert!(token_matches("format", "format.com")); // next: '.'
         assert!(token_matches("if=", "if=/dev/zero")); // next: '/'
-        // 不应匹配（next char 为字母/下划线/连字符）
+                                                       // 不应匹配（next char 为字母/下划线/连字符）
         assert!(!token_matches("sudo", "sudoers")); // next: 'e'
         assert!(!token_matches("sudo", "sudor")); // next: 'r'
         assert!(!token_matches("mkfs", "mkfsreport")); // next: 'r'
         assert!(!token_matches("format", "format_data")); // next: '_'
-        // R-v1.0.386：连字符是 PowerShell "动词-名词" cmdlet 的标识符一部分，
-        // 不能作为词边界（否则 Format-Table 被误判为 format）
+                                                          // R-v1.0.386：连字符是 PowerShell "动词-名词" cmdlet 的标识符一部分，
+                                                          // 不能作为词边界（否则 Format-Table 被误判为 format）
         assert!(!token_matches("rm", "rm-1")); // next: '-'
         assert!(!token_matches("format", "format-table")); // Format-Table
         assert!(!token_matches("format", "format-list")); // Format-List
-        // 长度不足不匹配
+                                                          // 长度不足不匹配
         assert!(!token_matches("sudo", "sud"));
         assert!(!token_matches("sudo", "su"));
     }
@@ -1375,8 +1413,12 @@ mod tests {
         // 受保护路径应该被拒绝
         assert!(!pm.check_file_path(".env", false).is_allowed());
         assert!(!pm.check_file_path(".git/config", false).is_allowed());
-        assert!(!pm.check_file_path("/home/user/.ssh/id_rsa", false).is_allowed());
-        assert!(!pm.check_file_path("/home/user/.aws/credentials", true).is_allowed());
+        assert!(!pm
+            .check_file_path("/home/user/.ssh/id_rsa", false)
+            .is_allowed());
+        assert!(!pm
+            .check_file_path("/home/user/.aws/credentials", true)
+            .is_allowed());
     }
 
     /// R9-IMPROVE-030: 回归测试——目录型受保护条目（尾部带 `/`）必须正确匹配路径组件
@@ -1437,7 +1479,9 @@ mod tests {
         let pm = PermissionManager::new(test_config());
         // 包含 .. 的路径应被拒绝（路径遍历攻击）
         assert!(!pm.check_file_path("../../etc/passwd", false).is_allowed());
-        assert!(!pm.check_file_path("src/../../../etc/shadow", false).is_allowed());
+        assert!(!pm
+            .check_file_path("src/../../../etc/shadow", false)
+            .is_allowed());
         assert!(!pm.check_file_path("./../.env", true).is_allowed());
     }
 

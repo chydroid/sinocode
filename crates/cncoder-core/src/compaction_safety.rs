@@ -55,9 +55,7 @@ pub fn safe_compaction_cutoff(messages: &[ChatMessage], initial_cutoff: usize) -
         // 从 cutoff 向前扫描，找 missing_ids 对应的 ToolUse
         for i in (0..cutoff).rev() {
             if let Some(tool_calls) = &messages[i].tool_calls {
-                let has_missing_tool_use = tool_calls
-                    .iter()
-                    .any(|tc| missing_ids.contains(&tc.id));
+                let has_missing_tool_use = tool_calls.iter().any(|tc| missing_ids.contains(&tc.id));
                 if has_missing_tool_use {
                     new_cutoff = i;
                     // 检查是否所有 missing 都已找到
@@ -290,10 +288,7 @@ mod tests {
     #[test]
     fn test_zero_cutoff_no_rollback() {
         // cutoff=0: 保留所有消息，无悬空
-        let messages = vec![
-            assistant_with_tool("A", "f"),
-            tool_result("A", "r"),
-        ];
+        let messages = vec![assistant_with_tool("A", "f"), tool_result("A", "r")];
         let cutoff = safe_compaction_cutoff(&messages, 0);
         assert_eq!(cutoff, 0);
     }

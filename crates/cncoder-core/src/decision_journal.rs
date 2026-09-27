@@ -140,7 +140,14 @@ pub fn record(
     description: impl Into<String>,
     iteration: usize,
 ) {
-    record_with_context(session_id, decision, trigger, description, iteration, HashMap::new());
+    record_with_context(
+        session_id,
+        decision,
+        trigger,
+        description,
+        iteration,
+        HashMap::new(),
+    );
 }
 
 /// 记录一条决策（带上下文）
@@ -218,9 +225,7 @@ pub fn entry_count(session_id: &str) -> usize {
     let reg = lock_registry();
     let reg = reg.as_ref().unwrap();
 
-    reg.get(session_id)
-        .map(|j| j.entries.len())
-        .unwrap_or(0)
+    reg.get(session_id).map(|j| j.entries.len()).unwrap_or(0)
 }
 
 /// 按决策类型统计
@@ -390,7 +395,10 @@ mod tests {
         );
 
         let entries = get_entries(sid);
-        assert_eq!(entries[0].reason.context.get("tool_count"), Some(&"3".to_string()));
+        assert_eq!(
+            entries[0].reason.context.get("tool_count"),
+            Some(&"3".to_string())
+        );
         cleanup(sid);
     }
 
@@ -451,7 +459,13 @@ mod tests {
         cleanup(sid);
 
         init_session(sid);
-        record(sid, DecisionType::Final, "finish_reason=stop", "正常完成", 1);
+        record(
+            sid,
+            DecisionType::Final,
+            "finish_reason=stop",
+            "正常完成",
+            1,
+        );
 
         let report = summary_report(sid);
         assert!(report.contains("决策日志摘要"));

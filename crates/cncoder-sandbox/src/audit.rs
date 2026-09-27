@@ -434,9 +434,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut logger = AuditLogger::new(dir.path().to_path_buf());
 
-        logger.log(make_entry(OperationType::FileRead, "a.rs", RiskLevel::Low, ApprovalResult::Approved)).await;
-        logger.log(make_entry(OperationType::CommandExecute, "ls", RiskLevel::Low, ApprovalResult::Approved)).await;
-        logger.log(make_entry(OperationType::FileRead, "b.rs", RiskLevel::Low, ApprovalResult::Approved)).await;
+        logger
+            .log(make_entry(
+                OperationType::FileRead,
+                "a.rs",
+                RiskLevel::Low,
+                ApprovalResult::Approved,
+            ))
+            .await;
+        logger
+            .log(make_entry(
+                OperationType::CommandExecute,
+                "ls",
+                RiskLevel::Low,
+                ApprovalResult::Approved,
+            ))
+            .await;
+        logger
+            .log(make_entry(
+                OperationType::FileRead,
+                "b.rs",
+                RiskLevel::Low,
+                ApprovalResult::Approved,
+            ))
+            .await;
 
         let filter = AuditFilter {
             operation: Some(OperationType::FileRead),
@@ -451,13 +472,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut logger = AuditLogger::new(dir.path().to_path_buf());
 
-        logger.log(make_entry(OperationType::FileRead, "a.rs", RiskLevel::Low, ApprovalResult::Approved)).await;
-        logger.log(make_entry(
-            OperationType::CommandExecute,
-            "sudo rm -rf /",
-            RiskLevel::Dangerous,
-            ApprovalResult::Denied { reason: "危险".to_string() },
-        )).await;
+        logger
+            .log(make_entry(
+                OperationType::FileRead,
+                "a.rs",
+                RiskLevel::Low,
+                ApprovalResult::Approved,
+            ))
+            .await;
+        logger
+            .log(make_entry(
+                OperationType::CommandExecute,
+                "sudo rm -rf /",
+                RiskLevel::Dangerous,
+                ApprovalResult::Denied {
+                    reason: "危险".to_string(),
+                },
+            ))
+            .await;
 
         let filter = AuditFilter {
             denied_only: true,
@@ -472,9 +504,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut logger = AuditLogger::new(dir.path().to_path_buf());
 
-        logger.log(make_entry(OperationType::FileRead, "a.rs", RiskLevel::Low, ApprovalResult::Approved)).await;
-        logger.log(make_entry(OperationType::CommandExecute, "sudo ls", RiskLevel::High, ApprovalResult::Denied { reason: "sudo".to_string() })).await;
-        logger.log(make_entry(OperationType::FileDelete, "b.rs", RiskLevel::Dangerous, ApprovalResult::Denied { reason: "危险".to_string() })).await;
+        logger
+            .log(make_entry(
+                OperationType::FileRead,
+                "a.rs",
+                RiskLevel::Low,
+                ApprovalResult::Approved,
+            ))
+            .await;
+        logger
+            .log(make_entry(
+                OperationType::CommandExecute,
+                "sudo ls",
+                RiskLevel::High,
+                ApprovalResult::Denied {
+                    reason: "sudo".to_string(),
+                },
+            ))
+            .await;
+        logger
+            .log(make_entry(
+                OperationType::FileDelete,
+                "b.rs",
+                RiskLevel::Dangerous,
+                ApprovalResult::Denied {
+                    reason: "危险".to_string(),
+                },
+            ))
+            .await;
 
         let results = logger.recent_high_risk(10);
         assert_eq!(results.len(), 2);
@@ -487,13 +544,24 @@ mod tests {
 
         // 写入
         let mut logger = AuditLogger::new(path.clone());
-        logger.log(make_entry(OperationType::FileRead, "test.rs", RiskLevel::Low, ApprovalResult::Approved)).await;
-        logger.log(make_entry(
-            OperationType::CommandExecute,
-            "rm -rf /",
-            RiskLevel::Dangerous,
-            ApprovalResult::Denied { reason: "危险".to_string() },
-        )).await;
+        logger
+            .log(make_entry(
+                OperationType::FileRead,
+                "test.rs",
+                RiskLevel::Low,
+                ApprovalResult::Approved,
+            ))
+            .await;
+        logger
+            .log(make_entry(
+                OperationType::CommandExecute,
+                "rm -rf /",
+                RiskLevel::Dangerous,
+                ApprovalResult::Denied {
+                    reason: "危险".to_string(),
+                },
+            ))
+            .await;
         logger.flush().await.unwrap();
 
         // 读取
@@ -508,12 +576,14 @@ mod tests {
         let mut logger = AuditLogger::with_max_entries(dir.path().to_path_buf(), 3);
 
         for i in 0..5 {
-            logger.log(make_entry(
-                OperationType::FileRead,
-                &format!("file_{}.rs", i),
-                RiskLevel::Low,
-                ApprovalResult::Approved,
-            )).await;
+            logger
+                .log(make_entry(
+                    OperationType::FileRead,
+                    &format!("file_{}.rs", i),
+                    RiskLevel::Low,
+                    ApprovalResult::Approved,
+                ))
+                .await;
         }
 
         // 应该只保留最后 3 条

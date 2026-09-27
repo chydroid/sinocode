@@ -17,7 +17,7 @@ use crate::extensions::{
 use crate::hooks::{HookContext, HookEvent, HookManager, HookResult};
 use crate::skills::{Skill, SkillContent, SkillMetadata};
 use crate::subagents::SubagentConfig;
-use cncoder_tools::types::{CustomToolConfig, SkillLoader, SkillLoadedContent, SkillMetadataInfo};
+use cncoder_tools::types::{CustomToolConfig, SkillLoadedContent, SkillLoader, SkillMetadataInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -182,7 +182,11 @@ impl PluginRuntime {
             let settings_path = self.project_root.join(dir_name).join("settings.json");
             if settings_path.exists() {
                 if let Err(e) = hook_manager.load_from_settings(&settings_path).await {
-                    warn!("reload: 从 {} 加载 Hook 配置失败: {}", settings_path.display(), e);
+                    warn!(
+                        "reload: 从 {} 加载 Hook 配置失败: {}",
+                        settings_path.display(),
+                        e
+                    );
                 }
             }
         }
@@ -252,14 +256,17 @@ impl PluginRuntime {
         // 缓存结果（读锁已释放，安全获取写锁）
         let mut cache = self.hook_results.write().await;
         for result in &compat_results {
-            cache.insert(result.hook_name.clone(), HookResult {
-                hook_name: result.hook_name.clone(),
-                proceed: result.success,
-                reason: result.error.clone(),
-                modified_input: None,
-                output: result.output.clone(),
-                duration_ms: result.duration_ms,
-            });
+            cache.insert(
+                result.hook_name.clone(),
+                HookResult {
+                    hook_name: result.hook_name.clone(),
+                    proceed: result.success,
+                    reason: result.error.clone(),
+                    modified_input: None,
+                    output: result.output.clone(),
+                    duration_ms: result.duration_ms,
+                },
+            );
         }
 
         compat_results
@@ -280,12 +287,11 @@ impl PluginRuntime {
             if let Some(ref output) = result.output {
                 let trimmed = output.trim().to_lowercase();
                 if trimmed == "deny"
-                    || trimmed.split_whitespace().any(|word| word.starts_with("deny"))
+                    || trimmed
+                        .split_whitespace()
+                        .any(|word| word.starts_with("deny"))
                 {
-                    warn!(
-                        "Hook '{}' 返回 deny，操作被阻止",
-                        result.hook_name
-                    );
+                    warn!("Hook '{}' 返回 deny，操作被阻止", result.hook_name);
                     return false;
                 }
             }
@@ -353,12 +359,8 @@ impl PluginRuntime {
     pub fn list_skill_metadata(&self) -> Vec<&SkillMetadata> {
         // 借鉴 jcode：强制按名称排序，避免 HashMap 迭代顺序随机导致
         // 系统提示字节变化，破坏 provider 端的 KV prompt cache
-        let mut items: Vec<&SkillMetadata> = self
-            .plugin
-            .skills
-            .iter()
-            .map(|s| &s.metadata)
-            .collect();
+        let mut items: Vec<&SkillMetadata> =
+            self.plugin.skills.iter().map(|s| &s.metadata).collect();
         items.sort_by(|a, b| a.name.cmp(&b.name));
         items
     }
@@ -373,7 +375,12 @@ impl PluginRuntime {
     /// `SKILL.md` 加载，避免 `load_skill` 误报"未找到 Skill"。
     pub fn load_skill_content(&self, skill_name: &str) -> PluginResult<SkillContent> {
         // 1) 内存索引查找
-        if let Some(skill) = self.plugin.skills.iter().find(|s| s.metadata.name == skill_name) {
+        if let Some(skill) = self
+            .plugin
+            .skills
+            .iter()
+            .find(|s| s.metadata.name == skill_name)
+        {
             // 如果 file_path 为空（如测试中直接构造的 Skill），返回错误
             if skill.metadata.file_path.as_os_str().is_empty() {
                 return Err(PluginError::Other(format!(
@@ -605,7 +612,9 @@ impl PluginRuntime {
             // 执行第一个脚本
             let script_path = &skill.scripts[0];
             let full_path = self.project_root.join(script_path);
-            let output = self.run_skill_script(&full_path.to_string_lossy(), context).await?;
+            let output = self
+                .run_skill_script(&full_path.to_string_lossy(), context)
+                .await?;
             return Ok(SkillExecutionResult {
                 skill_name: skill_name.to_string(),
                 instructions: output,
@@ -616,12 +625,13 @@ impl PluginRuntime {
         }
 
         // 按需加载 SKILL.md 内容：如果 content 为空且 file_path 已记录，从文件加载
-        let skill_content = if skill.content.is_empty() && !skill.metadata.file_path.as_os_str().is_empty() {
-            let loaded = self.load_skill_content(skill_name)?;
-            loaded.body
-        } else {
-            skill.content.clone()
-        };
+        let skill_content =
+            if skill.content.is_empty() && !skill.metadata.file_path.as_os_str().is_empty() {
+                let loaded = self.load_skill_content(skill_name)?;
+                loaded.body
+            } else {
+                skill.content.clone()
+            };
 
         // 默认行为：将 SKILL.md 内容注入 Prompt
         // 构建 Skill 指令文本
@@ -645,7 +655,11 @@ impl PluginRuntime {
             .map(|p| self.project_root.join(p))
             .collect();
 
-        debug!("执行 Skill: {}, 指令长度: {} 字节", skill_name, instructions.len());
+        debug!(
+            "执行 Skill: {}, 指令长度: {} 字节",
+            skill_name,
+            instructions.len()
+        );
 
         Ok(SkillExecutionResult {
             skill_name: skill_name.to_string(),
@@ -676,7 +690,10 @@ impl PluginRuntime {
         // R8.3c: 添加 kill_on_drop 和超时保护，防止脚本 hang 导致调用方永久阻塞
         // 参照 hooks.rs 的 Hook 命令执行实现
         cmd.env("CNCODER_SKILL_CONTEXT", &context_json)
-            .env("CNCODER_PROJECT_ROOT", self.project_root.to_string_lossy().to_string())
+            .env(
+                "CNCODER_PROJECT_ROOT",
+                self.project_root.to_string_lossy().to_string(),
+            )
             .current_dir(&self.project_root)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -732,7 +749,10 @@ impl PluginRuntime {
                 summary.push_str(&format!(" [标签: {}]", skill.metadata.tags.join(", ")));
             }
             if !skill.metadata.triggers.is_empty() {
-                summary.push_str(&format!(" [触发词: {}]", skill.metadata.triggers.join(", ")));
+                summary.push_str(&format!(
+                    " [触发词: {}]",
+                    skill.metadata.triggers.join(", ")
+                ));
             }
             if skill.metadata.disable_model_invocation {
                 summary.push_str(" (需手动触发)");
@@ -762,11 +782,7 @@ impl PluginRuntime {
     /// 注意：函数内的 `return` 语句在 `#[cfg]` 条件编译块中是必需的，
     /// 因为每个平台只有一个 cfg 块会被编译，`return` 用于从函数中提前退出。
     #[allow(clippy::needless_return)]
-    pub async fn execute_command(
-        &self,
-        name: &str,
-        args: &[String],
-    ) -> PluginResult<String> {
+    pub async fn execute_command(&self, name: &str, args: &[String]) -> PluginResult<String> {
         let command = self
             .find_command(name)
             .ok_or_else(|| PluginError::Other(format!("未找到命令: /{}", name)))?;
@@ -859,10 +875,20 @@ impl PluginRuntime {
                     if a.is_empty() {
                         return "\"\"".to_string();
                     }
-                    if !a.chars().any(|c| c == ' ' || c == '\t' || c == '"'
-                        || c == '|' || c == '&' || c == ';' || c == '<' || c == '>'
-                        || c == '(' || c == ')' || c == '%' || c == '!')
-                    {
+                    if !a.chars().any(|c| {
+                        c == ' '
+                            || c == '\t'
+                            || c == '"'
+                            || c == '|'
+                            || c == '&'
+                            || c == ';'
+                            || c == '<'
+                            || c == '>'
+                            || c == '('
+                            || c == ')'
+                            || c == '%'
+                            || c == '!'
+                    }) {
                         return a.to_string();
                     }
                     // 双引号包裹，内部双引号转义为 \"
@@ -1029,8 +1055,8 @@ impl SkillLoader for PluginRuntime {
             .any(|s| s.metadata.name == skill_name)
         {
             // 调用固有方法加载 SkillContent（plugins 层类型）
-            let content = PluginRuntime::load_skill_content(self, skill_name)
-                .map_err(|e| e.to_string())?;
+            let content =
+                PluginRuntime::load_skill_content(self, skill_name).map_err(|e| e.to_string())?;
             let skill = self
                 .plugin
                 .skills
@@ -1141,10 +1167,15 @@ mod tests {
                 Skill {
                     metadata: SkillMetadata {
                         name: "security-review".to_string(),
-                        description: "Security audit and vulnerability scan 安全审计与漏洞扫描".to_string(),
+                        description: "Security audit and vulnerability scan 安全审计与漏洞扫描"
+                            .to_string(),
                         version: "1.0.0".to_string(),
                         disable_model_invocation: false,
-                        tags: vec!["security".to_string(), "安全".to_string(), "review".to_string()],
+                        tags: vec![
+                            "security".to_string(),
+                            "安全".to_string(),
+                            "review".to_string(),
+                        ],
                         author: None,
                         ..Default::default()
                     },
@@ -1318,10 +1349,7 @@ mod tests {
         // 构造一个磁盘上存在但未进入索引的 Skill，验证磁盘兜底扫描
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let skill_dir = root
-            .join(".cncoder")
-            .join("skills")
-            .join("newly-installed");
+        let skill_dir = root.join(".cncoder").join("skills").join("newly-installed");
         fs::create_dir_all(&skill_dir).unwrap();
         fs::write(
             skill_dir.join("SKILL.md"),
@@ -1386,16 +1414,14 @@ mod tests {
 
     #[test]
     fn test_should_proceed_deny_output() {
-        let results = vec![
-            HookExecutionResult {
-                hook_name: "hook1".to_string(),
-                event: HookEvent::PreToolUse,
-                success: true,
-                output: Some("deny".to_string()),
-                error: None,
-                duration_ms: 10,
-            },
-        ];
+        let results = vec![HookExecutionResult {
+            hook_name: "hook1".to_string(),
+            event: HookEvent::PreToolUse,
+            success: true,
+            output: Some("deny".to_string()),
+            error: None,
+            duration_ms: 10,
+        }];
 
         let runtime = create_test_runtime();
         assert!(!runtime.should_proceed(&results));
@@ -1403,16 +1429,14 @@ mod tests {
 
     #[test]
     fn test_should_proceed_deny_in_output() {
-        let results = vec![
-            HookExecutionResult {
-                hook_name: "hook1".to_string(),
-                event: HookEvent::PreToolUse,
-                success: true,
-                output: Some("Operation deny: not allowed".to_string()),
-                error: None,
-                duration_ms: 10,
-            },
-        ];
+        let results = vec![HookExecutionResult {
+            hook_name: "hook1".to_string(),
+            event: HookEvent::PreToolUse,
+            success: true,
+            output: Some("Operation deny: not allowed".to_string()),
+            error: None,
+            duration_ms: 10,
+        }];
 
         let runtime = create_test_runtime();
         assert!(!runtime.should_proceed(&results));
@@ -1420,16 +1444,14 @@ mod tests {
 
     #[test]
     fn test_should_proceed_failed_hook() {
-        let results = vec![
-            HookExecutionResult {
-                hook_name: "hook1".to_string(),
-                event: HookEvent::PreToolUse,
-                success: false,
-                output: None,
-                error: Some("command not found".to_string()),
-                duration_ms: 10,
-            },
-        ];
+        let results = vec![HookExecutionResult {
+            hook_name: "hook1".to_string(),
+            event: HookEvent::PreToolUse,
+            success: false,
+            output: None,
+            error: Some("command not found".to_string()),
+            duration_ms: 10,
+        }];
 
         let runtime = create_test_runtime();
         assert!(!runtime.should_proceed(&results));
@@ -1602,7 +1624,9 @@ mod tests {
         let runtime = create_test_runtime();
         let context = HookContext::new(HookEvent::SessionStart);
 
-        let results = runtime.execute_hooks(HookEvent::SessionStart, &context).await;
+        let results = runtime
+            .execute_hooks(HookEvent::SessionStart, &context)
+            .await;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].hook_name, "session-start");
     }
@@ -1612,7 +1636,9 @@ mod tests {
         let runtime = create_test_runtime();
         let context = HookContext::new(HookEvent::PostToolUse).with_tool_name("Read");
 
-        let results = runtime.execute_hooks(HookEvent::PostToolUse, &context).await;
+        let results = runtime
+            .execute_hooks(HookEvent::PostToolUse, &context)
+            .await;
         assert!(results.is_empty());
     }
 
@@ -1642,12 +1668,16 @@ mod tests {
         fs::write(
             cncoder_dir.join("commands").join("test.md"),
             "# Test Command\n测试命令。",
-        ).unwrap();
+        )
+        .unwrap();
 
         let runtime = PluginRuntime::new(root.to_path_buf()).await.unwrap();
 
         // 验证项目指令
-        assert_eq!(runtime.project_instructions(), Some("# 测试项目\n这是测试指令。"));
+        assert_eq!(
+            runtime.project_instructions(),
+            Some("# 测试项目\n这是测试指令。")
+        );
 
         // 验证 Skill
         let skill = runtime.find_matching_skill("test-skill");

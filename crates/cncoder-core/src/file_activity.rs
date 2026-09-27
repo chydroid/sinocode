@@ -169,10 +169,7 @@ impl SessionFileActivity {
         }
 
         // 更新文件统计
-        let stats = self
-            .file_stats
-            .entry(path.clone())
-            .or_default();
+        let stats = self.file_stats.entry(path.clone()).or_default();
         stats.total_accesses += 1;
         match kind {
             FileActivityKind::Read => stats.read_count += 1,
@@ -230,10 +227,7 @@ impl SessionFileActivity {
 
     /// 获取特定路径的活动记录
     pub fn records_for_path(&self, path: &str) -> Vec<&FileActivityRecord> {
-        self.records
-            .iter()
-            .filter(|r| r.path == path)
-            .collect()
+        self.records.iter().filter(|r| r.path == path).collect()
     }
 
     /// 清空
@@ -259,19 +253,12 @@ fn lock_registry() -> std::sync::MutexGuard<'static, HashMap<String, SessionFile
 /// 记录文件活动
 pub fn record(rec: FileActivityRecord) {
     let mut reg = lock_registry();
-    let activity = reg
-        .entry(rec.session_id.clone())
-        .or_default();
+    let activity = reg.entry(rec.session_id.clone()).or_default();
     activity.record(rec);
 }
 
 /// 便捷记录函数
-pub fn touch(
-    session_id: &str,
-    path: impl Into<String>,
-    kind: FileActivityKind,
-    source: &str,
-) {
+pub fn touch(session_id: &str, path: impl Into<String>, kind: FileActivityKind, source: &str) {
     let path_str = path.into();
     record(FileActivityRecord {
         session_id: session_id.to_string(),
@@ -327,7 +314,10 @@ pub fn touch_failed(
     });
     debug!(
         "FileActivity 失败: session={}, path={}, kind={}, error={}",
-        session_id, path_str, kind.as_str(), error
+        session_id,
+        path_str,
+        kind.as_str(),
+        error
     );
 }
 
@@ -368,9 +358,7 @@ pub fn recently_modified(session_id: &str, n: usize) -> Vec<String> {
 /// 获取会话的修改性操作总数
 pub fn modifying_ops_count(session_id: &str) -> u64 {
     let reg = lock_registry();
-    reg.get(session_id)
-        .map(|a| a.modifying_ops)
-        .unwrap_or(0)
+    reg.get(session_id).map(|a| a.modifying_ops).unwrap_or(0)
 }
 
 /// 获取会话访问过的所有文件路径
@@ -477,9 +465,24 @@ mod tests {
     #[test]
     fn test_session_activity_record_updates_stats() {
         let mut activity = SessionFileActivity::default();
-        activity.record(make_record("s1", "/a.rs", FileActivityKind::Read, "read_file"));
-        activity.record(make_record("s1", "/a.rs", FileActivityKind::Edit, "edit_file"));
-        activity.record(make_record("s1", "/b.rs", FileActivityKind::Write, "write_file"));
+        activity.record(make_record(
+            "s1",
+            "/a.rs",
+            FileActivityKind::Read,
+            "read_file",
+        ));
+        activity.record(make_record(
+            "s1",
+            "/a.rs",
+            FileActivityKind::Edit,
+            "edit_file",
+        ));
+        activity.record(make_record(
+            "s1",
+            "/b.rs",
+            FileActivityKind::Write,
+            "write_file",
+        ));
 
         let stats_a = activity.file_stats.get("/a.rs").unwrap();
         assert_eq!(stats_a.total_accesses, 2);
@@ -495,10 +498,20 @@ mod tests {
         let mut activity = SessionFileActivity::default();
         // /a.rs 访问 3 次
         for _ in 0..3 {
-            activity.record(make_record("s1", "/a.rs", FileActivityKind::Read, "read_file"));
+            activity.record(make_record(
+                "s1",
+                "/a.rs",
+                FileActivityKind::Read,
+                "read_file",
+            ));
         }
         // /b.rs 访问 1 次
-        activity.record(make_record("s1", "/b.rs", FileActivityKind::Read, "read_file"));
+        activity.record(make_record(
+            "s1",
+            "/b.rs",
+            FileActivityKind::Read,
+            "read_file",
+        ));
 
         let top = activity.top_files(2);
         assert_eq!(top.len(), 2);
@@ -509,9 +522,24 @@ mod tests {
     #[test]
     fn test_recently_modified() {
         let mut activity = SessionFileActivity::default();
-        activity.record(make_record("s1", "/a.rs", FileActivityKind::Read, "read_file"));
-        activity.record(make_record("s1", "/b.rs", FileActivityKind::Edit, "edit_file"));
-        activity.record(make_record("s1", "/c.rs", FileActivityKind::Write, "write_file"));
+        activity.record(make_record(
+            "s1",
+            "/a.rs",
+            FileActivityKind::Read,
+            "read_file",
+        ));
+        activity.record(make_record(
+            "s1",
+            "/b.rs",
+            FileActivityKind::Edit,
+            "edit_file",
+        ));
+        activity.record(make_record(
+            "s1",
+            "/c.rs",
+            FileActivityKind::Write,
+            "write_file",
+        ));
 
         let recent = activity.recently_modified(2);
         assert_eq!(recent.len(), 2);
@@ -524,9 +552,24 @@ mod tests {
     #[test]
     fn test_records_for_path() {
         let mut activity = SessionFileActivity::default();
-        activity.record(make_record("s1", "/a.rs", FileActivityKind::Read, "read_file"));
-        activity.record(make_record("s1", "/b.rs", FileActivityKind::Read, "read_file"));
-        activity.record(make_record("s1", "/a.rs", FileActivityKind::Edit, "edit_file"));
+        activity.record(make_record(
+            "s1",
+            "/a.rs",
+            FileActivityKind::Read,
+            "read_file",
+        ));
+        activity.record(make_record(
+            "s1",
+            "/b.rs",
+            FileActivityKind::Read,
+            "read_file",
+        ));
+        activity.record(make_record(
+            "s1",
+            "/a.rs",
+            FileActivityKind::Edit,
+            "edit_file",
+        ));
 
         let records = activity.records_for_path("/a.rs");
         assert_eq!(records.len(), 2);
@@ -535,7 +578,12 @@ mod tests {
     #[test]
     fn test_clear() {
         let mut activity = SessionFileActivity::default();
-        activity.record(make_record("s1", "/a.rs", FileActivityKind::Read, "read_file"));
+        activity.record(make_record(
+            "s1",
+            "/a.rs",
+            FileActivityKind::Read,
+            "read_file",
+        ));
         activity.clear();
         assert_eq!(activity.records.len(), 0);
         assert_eq!(activity.file_stats.len(), 0);
@@ -544,8 +592,19 @@ mod tests {
     #[test]
     fn test_global_record_and_get() {
         remove_session("test_global_fa");
-        touch("test_global_fa", "/test.rs", FileActivityKind::Read, "read_file");
-        touch_with_bytes("test_global_fa", "/test2.rs", FileActivityKind::Write, "write_file", 500);
+        touch(
+            "test_global_fa",
+            "/test.rs",
+            FileActivityKind::Read,
+            "read_file",
+        );
+        touch_with_bytes(
+            "test_global_fa",
+            "/test2.rs",
+            FileActivityKind::Write,
+            "write_file",
+            500,
+        );
 
         let activity = get_activity("test_global_fa").unwrap();
         assert_eq!(activity.records.len(), 2);
@@ -575,8 +634,18 @@ mod tests {
     #[test]
     fn test_global_recently_modified() {
         remove_session("test_rm");
-        touch("test_rm", "/read_only.rs", FileActivityKind::Read, "read_file");
-        touch("test_rm", "/modified.rs", FileActivityKind::Edit, "edit_file");
+        touch(
+            "test_rm",
+            "/read_only.rs",
+            FileActivityKind::Read,
+            "read_file",
+        );
+        touch(
+            "test_rm",
+            "/modified.rs",
+            FileActivityKind::Edit,
+            "edit_file",
+        );
 
         let recent = recently_modified("test_rm", 5);
         assert_eq!(recent.len(), 1);
@@ -598,10 +667,7 @@ mod tests {
         let activity = get_activity("test_failed").unwrap();
         assert_eq!(activity.records.len(), 1);
         assert!(!activity.records[0].success);
-        assert_eq!(
-            activity.records[0].error.as_deref(),
-            Some("file not found")
-        );
+        assert_eq!(activity.records[0].error.as_deref(), Some("file not found"));
         remove_session("test_failed");
     }
 
@@ -645,16 +711,37 @@ mod tests {
     fn test_deleted_temp_file_not_in_modified_list() {
         let mut activity = SessionFileActivity::default();
         // 创建临时脚本
-        activity.record(make_record("s1", "/tmp_gen.py", FileActivityKind::Write, "write_file"));
+        activity.record(make_record(
+            "s1",
+            "/tmp_gen.py",
+            FileActivityKind::Write,
+            "write_file",
+        ));
         // 用完后删除
-        activity.record(make_record("s1", "/tmp_gen.py", FileActivityKind::Delete, "delete_file"));
+        activity.record(make_record(
+            "s1",
+            "/tmp_gen.py",
+            FileActivityKind::Delete,
+            "delete_file",
+        ));
         // 真实改动文件保留
-        activity.record(make_record("s1", "/real.rs", FileActivityKind::Edit, "edit_file"));
+        activity.record(make_record(
+            "s1",
+            "/real.rs",
+            FileActivityKind::Edit,
+            "edit_file",
+        ));
 
         // 变动视角：临时文件不再出现在 recently_modified，真实文件仍在
         let recent = activity.recently_modified(10);
-        assert!(!recent.contains(&"/tmp_gen.py".to_string()), "临时文件不应计入修改列表");
-        assert!(recent.contains(&"/real.rs".to_string()), "真实改动文件应保留");
+        assert!(
+            !recent.contains(&"/tmp_gen.py".to_string()),
+            "临时文件不应计入修改列表"
+        );
+        assert!(
+            recent.contains(&"/real.rs".to_string()),
+            "真实改动文件应保留"
+        );
 
         // 文件统计中已剔除临时文件
         assert!(!activity.file_stats.contains_key("/tmp_gen.py"));

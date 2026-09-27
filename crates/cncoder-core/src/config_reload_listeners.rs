@@ -52,7 +52,10 @@ where
 {
     let mut listeners = listeners().lock().unwrap_or_else(|e| e.into_inner());
     listeners.push(Box::new(callback));
-    debug!("ConfigReloadListener 已注册（当前共 {} 个）", listeners.len());
+    debug!(
+        "ConfigReloadListener 已注册（当前共 {} 个）",
+        listeners.len()
+    );
 }
 
 /// 通知所有监听器配置已重载（借鉴 jcode `notify_config_reloaded`）
@@ -99,23 +102,19 @@ pub fn notify_config_reloaded() {
             // SAFETY: callback_ptr 来自持锁期间获取的有效 &Box<dyn Fn>，
             //         Vec<Box<dyn Fn>> 的 push 操作不会移动已有元素，
             //         且 Box 指针本身在 Vec 生命周期内稳定。
-            unsafe { (&*callback_ptr)(); }
+            unsafe {
+                (&*callback_ptr)();
+            }
         }));
         if result.is_err() {
-            tracing::warn!(
-                "ConfigReloadListener: 第 {} 个回调触发 panic，已隔离",
-                idx
-            );
+            tracing::warn!("ConfigReloadListener: 第 {} 个回调触发 panic，已隔离", idx);
         }
     }
 }
 
 /// 获取已注册的监听器数量（用于测试和诊断）
 pub fn listener_count() -> usize {
-    listeners()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len()
+    listeners().lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// 清除所有监听器（仅用于测试）

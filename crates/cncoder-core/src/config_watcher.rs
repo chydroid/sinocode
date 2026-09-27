@@ -120,10 +120,7 @@ impl ConfigWatcher {
                         // event_rx 已 drop（reload 任务退出，通常发生在 ConfigWatcher 被
                         // drop 时）。这种情况下记录 debug 日志便于排障，不报错。
                         if let Err(e) = event_tx.send(()) {
-                            tracing::debug!(
-                                "配置监听事件转发失败（reload 任务已退出？）: {}",
-                                e
-                            );
+                            tracing::debug!("配置监听事件转发失败（reload 任务已退出？）: {}", e);
                         }
                     }
                 }
@@ -134,10 +131,7 @@ impl ConfigWatcher {
         let mut watcher = match watcher_result {
             Ok(w) => w,
             Err(e) => {
-                warn!(
-                    "创建配置文件监听器失败: {}, 配置热重载未启用",
-                    e
-                );
+                warn!("创建配置文件监听器失败: {}, 配置热重载未启用", e);
                 // 仍然返回 watch channel（含初始配置），但不监听文件
                 return (Self { _watcher: None }, rx);
             }
@@ -258,9 +252,12 @@ impl ConfigWatcher {
             }
         });
 
-        (Self {
-            _watcher: Some(watcher),
-        }, rx)
+        (
+            Self {
+                _watcher: Some(watcher),
+            },
+            rx,
+        )
     }
 }
 
@@ -396,28 +393,21 @@ mod tests {
 
         // 等待 watcher 检测到变更（debounce 500ms + 一些余量）
         let timeout = Duration::from_secs(3);
-        let result = tokio::time::timeout(
-            timeout,
-            async {
-                loop {
-                    rx.changed().await.ok()?;
-                    let current = rx.borrow().clone();
-                    if current.general.default_model == "updated-model" {
-                        return Some(());
-                    }
+        let result = tokio::time::timeout(timeout, async {
+            loop {
+                rx.changed().await.ok()?;
+                let current = rx.borrow().clone();
+                if current.general.default_model == "updated-model" {
+                    return Some(());
                 }
-            },
-        )
+            }
+        })
         .await;
 
-        assert!(
-            result.is_ok(),
-            "应在 3 秒内检测到配置变更并广播新配置"
-        );
+        assert!(result.is_ok(), "应在 3 秒内检测到配置变更并广播新配置");
         let current = rx.borrow().clone();
         assert_eq!(
-            current.general.default_model,
-            "updated-model",
+            current.general.default_model, "updated-model",
             "广播的配置应包含新 default_model"
         );
     }
@@ -448,16 +438,9 @@ mod tests {
 
         // 应该没有收到变更通知（changed() 会一直阻塞）
         // 用 timeout 验证 1 秒内没有收到变更
-        let result = tokio::time::timeout(
-            Duration::from_millis(800),
-            rx.changed(),
-        )
-        .await;
+        let result = tokio::time::timeout(Duration::from_millis(800), rx.changed()).await;
 
-        assert!(
-            result.is_err(),
-            "相同内容不应触发广播（changed() 应超时）"
-        );
+        assert!(result.is_err(), "相同内容不应触发广播（changed() 应超时）");
     }
 
     #[tokio::test]
@@ -491,11 +474,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS + 500)).await;
 
         // changed() 应返回 Err（channel 关闭）或超时
-        let result = tokio::time::timeout(
-            Duration::from_millis(500),
-            rx.changed(),
-        )
-        .await;
+        let result = tokio::time::timeout(Duration::from_millis(500), rx.changed()).await;
 
         // 要么超时（无变更），要么 Err（channel 已关闭）
         // 两种情况都算通过：drop 后不再有有效广播
@@ -537,11 +516,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS + 500)).await;
 
         // 应该没有收到变更通知（解析失败被跳过）
-        let result = tokio::time::timeout(
-            Duration::from_millis(500),
-            rx.changed(),
-        )
-        .await;
+        let result = tokio::time::timeout(Duration::from_millis(500), rx.changed()).await;
 
         assert!(
             result.is_err(),
@@ -550,18 +525,15 @@ mod tests {
 
         // 恢复有效配置，应能正常检测
         write_config(&config_path, "recovered-model");
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            async {
-                loop {
-                    rx.changed().await.ok()?;
-                    let current = rx.borrow().clone();
-                    if current.general.default_model == "recovered-model" {
-                        return Some(());
-                    }
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                rx.changed().await.ok()?;
+                let current = rx.borrow().clone();
+                if current.general.default_model == "recovered-model" {
+                    return Some(());
                 }
-            },
-        )
+            }
+        })
         .await;
         assert!(result.is_ok(), "恢复有效配置后应能正常检测变更");
     }
@@ -599,8 +571,7 @@ mod tests {
             "前置条件：env 覆盖应已应用到 initial"
         );
 
-        let (_watcher, mut rx) =
-            ConfigWatcher::start(config_path.clone(), initial_with_env);
+        let (_watcher, mut rx) = ConfigWatcher::start(config_path.clone(), initial_with_env);
 
         // 等待 watcher 就绪
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -617,23 +588,20 @@ mod tests {
         }
 
         // 等待 watcher 检测到变更
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            async {
-                loop {
-                    rx.changed().await.ok()?;
-                    let current = rx.borrow().clone();
-                    // F5 关键断言：
-                    // (1) default_model 应保持 env 值（而非被文件值 "file-model" 覆盖）
-                    // (2) default_provider 应反映文件变更 "new-provider"
-                    if current.general.default_model == "env-overridden-model"
-                        && current.general.default_provider == "new-provider"
-                    {
-                        return Some(());
-                    }
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                rx.changed().await.ok()?;
+                let current = rx.borrow().clone();
+                // F5 关键断言：
+                // (1) default_model 应保持 env 值（而非被文件值 "file-model" 覆盖）
+                // (2) default_provider 应反映文件变更 "new-provider"
+                if current.general.default_model == "env-overridden-model"
+                    && current.general.default_provider == "new-provider"
+                {
+                    return Some(());
                 }
-            },
-        )
+            }
+        })
         .await;
 
         // 恢复 env var

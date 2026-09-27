@@ -57,9 +57,7 @@ fn lock_registry() -> std::sync::MutexGuard<'static, HashMap<String, SessionEffo
 /// 直到调用 `clear_override`。
 pub fn set_reasoning_effort(session_id: &str, effort: ReasoningEffort) {
     let mut reg = lock_registry();
-    let entry = reg
-        .entry(session_id.to_string())
-        .or_default();
+    let entry = reg.entry(session_id.to_string()).or_default();
     entry.reasoning = effort;
     entry.user_override = true;
     entry.updated_at = chrono::Utc::now().to_rfc3339();
@@ -75,9 +73,7 @@ pub fn set_reasoning_effort(session_id: &str, effort: ReasoningEffort) {
 /// reasoning 会根据映射自动调整，除非已显式覆盖。
 pub fn sync_effort_level(session_id: &str, level: EffortLevel) {
     let mut reg = lock_registry();
-    let entry = reg
-        .entry(session_id.to_string())
-        .or_default();
+    let entry = reg.entry(session_id.to_string()).or_default();
 
     entry.effort_level = level.clone();
     if !entry.user_override {
@@ -93,9 +89,7 @@ pub fn sync_effort_level(session_id: &str, level: EffortLevel) {
 /// 获取会话当前的推理努力级别
 pub fn get_reasoning_effort(session_id: &str) -> ReasoningEffort {
     let reg = lock_registry();
-    reg.get(session_id)
-        .map(|e| e.reasoning)
-        .unwrap_or_default()
+    reg.get(session_id).map(|e| e.reasoning).unwrap_or_default()
 }
 
 /// 获取会话条目（含 effort_level 和 override 状态）
@@ -176,7 +170,10 @@ mod tests {
     #[test]
     fn test_default_is_medium() {
         clear_test_session("test_default");
-        assert_eq!(get_reasoning_effort("test_default"), ReasoningEffort::Medium);
+        assert_eq!(
+            get_reasoning_effort("test_default"),
+            ReasoningEffort::Medium
+        );
     }
 
     #[test]
@@ -226,11 +223,8 @@ mod tests {
         clear_test_session("test_effective_supported");
         set_reasoning_effort("test_effective_supported", ReasoningEffort::High);
 
-        let eff = effective_reasoning_effort(
-            "test_effective_supported",
-            Some("openai"),
-            Some("gpt-5"),
-        );
+        let eff =
+            effective_reasoning_effort("test_effective_supported", Some("openai"), Some("gpt-5"));
         assert_eq!(eff, ReasoningEffort::High);
     }
 
@@ -240,11 +234,7 @@ mod tests {
         clear_test_session("test_effective_downgrade");
         set_reasoning_effort("test_effective_downgrade", ReasoningEffort::Max);
 
-        let eff = effective_reasoning_effort(
-            "test_effective_downgrade",
-            Some("openrouter"),
-            None,
-        );
+        let eff = effective_reasoning_effort("test_effective_downgrade", Some("openrouter"), None);
         // OpenRouter 不支持 Max，应降级到 Xhigh
         assert_eq!(eff, ReasoningEffort::Xhigh);
     }

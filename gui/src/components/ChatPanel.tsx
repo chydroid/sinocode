@@ -2230,6 +2230,20 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const scrollerPointerDownRef = useRef(false);
   // 实际滚动元素（scrollerRef 回调中记录），供定时钉底使用
   const scrollerElRef = useRef<HTMLElement | null>(null);
+  // 最近一次滚动位置（scrollTop）与最近一次位置变化的时间戳。
+  // 快速滚轮/触控板惯性减速可持续 0.5~1.5s 且期间不再产生 wheel 事件，
+  // 钉底定时器与 followOutput 必须据此识别"滚动尚未静止"，避免在惯性中途
+  // 强制跳底——程序化滚动与惯性竞争、叠加流式追加增高列表会损坏 Virtuoso 的
+  // 动态高度窗口状态，表现为同一气泡视觉重复、列表反向乱跳（仅快速滚动时偶发）。
+  const lastScrollTopRef = useRef(0);
+  const lastScrollMoveAtRef = useRef(0);
+  // 右侧圆点推导所需数据的 ref 镜像（scroller 监听只在挂载时绑定一次，须读 ref）
+  const userMessagePositionsRef = useRef<{ index: number; content: string; preview: string }[]>([]);
+  const activeDotRef = useRef(-1);
+  const dotComputeRafRef = useRef<number | null>(null);
+  // 由 scroll 事件驱动的"视口中心 → 当前圆点"推导函数（后文定义），
+  // 用 ref 桥接，保证 scroller 监听器调用的永远是最新闭包。
+  const computeDotFromScrollRef = useRef<(() => void) | null>(null);
   // Virtuoso scrollerRef 回调：在实际滚动容器上绑定用户输入监听。
   // 元素被 Virtuoso 替换/卸载时先解绑旧监听，避免重复绑定与 window 监听泄漏。
   const scrollerCleanupRef = useRef<(() => void) | null>(null);
@@ -2261,17 +2275,41 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     const onMouseUp = () => {
       scrollerPointerDownRef.current = false;
     };
+    // scroll 监听有两个职责（均 rAF/读 ref，不在滚动热路径里做重活）：
+    // 1) 记录最后一次 scrollTop 变化时刻，供钉底定时器/followOutput 识别惯性滚动；
+    // 2) 按视口中心实际命中的 DOM 行推导当前圆点。流式期挂载缓冲达 100k px，
+    //    Virtuoso 的 rangeChanged 在整个滚动过程中区间不变、根本不触发，圆点推导
+    //    只能改由原生 scroll 事件驱动。
+    const onScroll = () => {
+      const cur = (el as HTMLElement).scrollTop;
+      if (cur !== lastScrollTopRef.current) {
+        lastScrollTopRef.current = cur;
+        lastScrollMoveAtRef.current = Date.now();
+      }
+      if (dotComputeRafRef.current === null) {
+        dotComputeRafRef.current = requestAnimationFrame(() => {
+          dotComputeRafRef.current = null;
+          computeDotFromScrollRef.current?.();
+        });
+      }
+    };
     el.addEventListener("wheel", mark, { passive: true });
     el.addEventListener("touchmove", mark, { passive: true });
     el.addEventListener("keydown", onKey);
     el.addEventListener("mousedown", onMouseDown);
+    el.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("mouseup", onMouseUp);
     scrollerCleanupRef.current = () => {
       el.removeEventListener("wheel", mark);
       el.removeEventListener("touchmove", mark);
       el.removeEventListener("keydown", onKey);
       el.removeEventListener("mousedown", onMouseDown);
+      el.removeEventListener("scroll", onScroll);
       window.removeEventListener("mouseup", onMouseUp);
+      if (dotComputeRafRef.current !== null) {
+        cancelAnimationFrame(dotComputeRafRef.current);
+        dotComputeRafRef.current = null;
+      }
     };
   }, []);
   // 流式/回放结束时重置滚离标记，为下一轮准备干净状态
@@ -2344,10 +2382,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   //    两屏内就已挂载并完成实测，此时 scrollToIndex 算出的目标即真实底部。
   useEffect(() => {
     if (!streamActive) return;
+    // 惯性静止判定：快速滚轮/触控板松手后惯性期不再产生 wheel 事件，但 scrollTop
+    // 仍在变化（onScroll 持续刷新 lastScrollMoveAtRef）。只有位置也静止 300ms 才
+    // 允许程序化钉底，否则 scrollToIndex 会拦腰打断惯性，与流式追加竞争导致
+    // Virtuoso 渲染窗口撕裂（同一气泡视觉重复、列表乱跳）。
+    const SCROLL_SETTLE_MS = 300;
     const canPin = () =>
       !isUserAwayFromBottomRef.current &&
       !scrollerPointerDownRef.current &&
-      Date.now() - lastUserInteractAtRef.current >= 300;
+      Date.now() - lastUserInteractAtRef.current >= 300 &&
+      Date.now() - lastScrollMoveAtRef.current >= SCROLL_SETTLE_MS;
     const timer = setInterval(() => {
       const el = scrollerElRef.current;
       if (!el || !canPin()) return;
@@ -2416,6 +2460,71 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 显式设置期间，滚动推导不得覆盖用户选择；用户一旦滚离目标位置（rangeChanged
   // 推导出的圆点不再等于显式值）即视为放弃显式定位，恢复跟随滚动。
   const explicitDotRef = useRef(false);
+
+  // 视口中心 → 当前圆点（滚动驱动，补充 rangeChanged）。
+  // 流式期挂载缓冲达 100k px，Virtuoso 的 rangeChanged 在整个滚动过程中报告区间
+  // 不变、完全不触发，圆点会冻结。改由原生 scroll 事件 rAF 调度本函数：直接读取
+  // 视口中心实际命中的 user 行 DOM（itemContent 上标了 data-user-dot），
+  // 推导规则与 rangeChanged 版一致——中心带（±40% 视口高度）内优先取中心上方
+  // 最靠近中心的一轮，中心带内上方无候选时才取下方最近一轮（回滞防抖）。
+  const computeDotFromScroll = useCallback(() => {
+    const el = scrollerElRef.current;
+    const positions = userMessagePositionsRef.current;
+    if (!el || positions.length === 0) return;
+    const sr = el.getBoundingClientRect();
+    if (sr.height <= 0) return;
+    const cy = sr.top + sr.height / 2;
+    const band = sr.height * 0.4;
+    // 显式定位（圆点点击 / #msg 锚点跳转）期间：目标轮次仍位于中心带内时维持
+    // 用户选择；一旦滚出中心带即释放显式态并按当前视口重新推导（原由
+    // rangeChanged 承担，随圆点推导一并迁移到此处）。
+    if (explicitDotRef.current) {
+      const target = activeDotRef.current;
+      if (target >= 0) {
+        const targetNode = el.querySelector<HTMLElement>(`[data-user-dot="${target}"]`);
+        if (targetNode) {
+          const r = targetNode.getBoundingClientRect();
+          if (r.height > 0) {
+            const d = r.top + r.height / 2 - cy;
+            if (Math.abs(d) <= band) return;
+          }
+        }
+      }
+      explicitDotRef.current = false;
+    }
+    let above = -1;
+    let aboveBest = -Infinity;
+    let below = -1;
+    let belowBest = Infinity;
+    el.querySelectorAll<HTMLElement>("[data-user-dot]").forEach((n) => {
+      const r = n.getBoundingClientRect();
+      if (r.height === 0) return;
+      const d = r.top + r.height / 2 - cy;
+      if (Math.abs(d) > band) return;
+      const dot = Number(n.dataset.userDot);
+      if (Number.isNaN(dot)) return;
+      if (d <= 0) {
+        if (d > aboveBest) {
+          aboveBest = d;
+          above = dot;
+        }
+      } else if (d < belowBest) {
+        belowBest = d;
+        below = dot;
+      }
+    });
+    const hit = above >= 0 ? above : below;
+    if (hit >= 0 && hit !== activeDotRef.current) {
+      activeDotRef.current = hit;
+      setActiveDot(hit);
+    }
+  }, []);
+  computeDotFromScrollRef.current = computeDotFromScroll;
+  // activeDot 外部变更（点击圆点/引用跳转/新轮次默认高亮）同步到 ref，
+  // 供滚动推导去重判断。
+  useEffect(() => {
+    activeDotRef.current = activeDot;
+  }, [activeDot]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0] || {
     id: "empty",
@@ -2859,6 +2968,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     });
     return positions;
   }, [renderItems]);
+  // 镜像到 ref：scroller 原生 scroll 监听（挂载时绑定一次）靠它读最新轮次位置
+  useEffect(() => {
+    userMessagePositionsRef.current = userMessagePositions;
+  }, [userMessagePositions]);
 
   // renderItems 索引 -> 轮次序号（第 N 条用户消息对应第 N 轮，0 基准），用于回退按钮
   const roundIndexByRenderIndex = useMemo(() => {
@@ -4934,9 +5047,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             // v1.0.387：流式期间只要用户没有主动滚离底部（滚轮/触摸/键盘/滚动条），
             // 就持续跟随最新输出。流式追加导致的高度重算、smooth 动画滞后由
             // atBottomStateChange 侧忽略，不会再误停跟随。
-            followOutput={() =>
-              streamActive && !isUserAwayFromBottomRef.current ? "auto" : false
-            }
+            followOutput={() => {
+              if (!streamActive || isUserAwayFromBottomRef.current) return false;
+              // 惯性滚动未静止前不自动跟随：新 token 到达触发的 instant 跳底
+              // 同样会拦腰打断用户的快速滚动并造成渲染窗口错乱。
+              if (Date.now() - lastScrollMoveAtRef.current < 300) return false;
+              return "auto";
+            }}
             atBottomStateChange={(isAtBottom) => {
               if (isAtBottom) {
                 // 用户回到底部（显式点击或自然滚回）→ 解除标记
@@ -4977,60 +5094,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 ? { top: 100_000, bottom: 100_000 }
                 : { top: 800, bottom: 800 }
             }
-            rangeChanged={({ startIndex, endIndex }) => {
-              // 随滚动更新高亮圆点。
-              //
-              // 根因说明（此前"滚轮滚动时圆点与内容不匹配"）：
-              // 1. 旧逻辑用 rangeChanged 的 startIndex（= 视口最上边缘可见条目）+ 固定 3 条余量
-              //    推导圆点——视口可显示十几条时，最顶部条目早已被滚出视野中部，推导出的
-              //    "最近 user 消息"必然偏上一轮，圆点与用户实际所在位置错开若干条消息。
-              // 2. 无回滞（hysteresis）：user 消息处于视口边界附近来回滚一格，推导值在
-              //    相邻两个圆点间反复横跳，快速滚轮时尤为明显。
-              //
-              // 修复：以「user 消息是否位于视口水平中心 ± 回滞半径内」为判定基准——
-              // 中心带内必有且仅有一个 user 消息时立即切换到该轮；无中心带命中时保留
-              // 上一次状态（显式定位或上次命中值），不随边界抖动。
-              // v1.0.343：带内多条 user（超长过程区被折叠后中心带可能横跨两轮）时
-              // 取「最靠下且不超过中心」的 user（用户当前阅读位置），
-              // 取代旧的"最后赋值胜出"（带内靠上的一条会被靠下的一条覆盖 → 圆点往回跳）。
-              if (userMessagePositions.length === 0) {
-                setActiveDot(-1);
-                return;
-              }
-              const rangeMid = (startIndex + endIndex) / 2;
-              // 回滞半径：视口可视条目的 40%（约半个视口），快速滚动期间保证圆点
-              // 只向"已滚过"方向推进、不往回跳，且边界小幅来回不改变圆点。
-              const rangeSpan = Math.max(endIndex - startIndex, 1);
-              const HYSTERESIS = Math.max(3, Math.round(rangeSpan * 0.4));
-
-              // ① 显式定位（点击圆点 / #msg 跳转）：仅当用户滚离目标（无 user 消息落在
-              // 目标 ± HYSTERESIS 内）时才交还给滚动推导，目标仍可见时不被滚动覆盖。
-              if (explicitDotRef.current) {
-                const target = activeDot;
-                if (target >= 0 && target < userMessagePositions.length) {
-                  const within = userMessagePositions[target].index;
-                  if (Math.abs(within - rangeMid) <= HYSTERESIS) {
-                    // 目标仍在视口中心附近：维持显式值，不更新
-                    return;
-                  }
-                }
-                explicitDotRef.current = false;
-              }
-
-              // ② 中心带命中：取带内「最靠下且不超过中心」的 user 消息；
-              // 中心位于过程区内时退化为带内最靠下的一条（当前正在阅读的位置）。
-              let hit = -1;
-              userMessagePositions.forEach((p, idx) => {
-                if (Math.abs(p.index - rangeMid) <= HYSTERESIS) {
-                  if (p.index <= rangeMid) {
-                    if (hit < 0 || p.index > userMessagePositions[hit].index) hit = idx;
-                  } else if (hit < 0) {
-                    hit = idx;
-                  }
-                }
-              });
-              if (hit >= 0 && hit !== activeDot) setActiveDot(hit);
-              // ③ 无命中（中心与所有 user 消息均超出回滞带）：保持上一次圆点不变。
+            rangeChanged={({ startIndex }) => {
+              // 圆点高亮不再由本回调推导：流式期 increaseViewportBy 达 100k px，
+              // 挂载窗口远大于视口，视口内滚动时本回调根本不触发（圆点会冻结）。
+              // 已改为 scroller 原生 scroll 事件 + 视口中心 DOM 命中（见
+              // computeDotFromScroll），任何挂载缓冲下都能实时跟随。
+              // 此处仅保留"上滚渲染未测量历史条目"的占位动画。
 
               // v1.0.199：startIndex 减小 = 正在向上滚动渲染更早的历史消息
               const prev = prevStartIndexRef.current;
@@ -5056,7 +5125,17 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               // 导致总结不格式化（关 APP 重开才恢复）。现在由 finalizeFinishedTurn 兜底。
 
               return (
-                <div className="px-3 py-1.5">
+                <div
+                  className="px-3 py-1.5"
+                  // 供原生 scroll 监听按视口中心反推当前圆点（流式期
+                  // rangeChanged 不触发，见 computeDotFromScroll）
+                  data-item-index={index}
+                  data-user-dot={
+                    typedItem.type === "user"
+                      ? roundIndexByRenderIndex.get(index)
+                      : undefined
+                  }
+                >
                   <MessageItem
                     item={typedItem}
                     index={index}
@@ -5195,7 +5274,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   [30, 150, 400].forEach((d) => {
                     setTimeout(() => {
                       virtuosoRef.current?.scrollToIndex({ index: pos.index, align: "center" });
-                      if (d >= 400) explicitDotRef.current = false;
+                      if (d >= 400) {
+                        explicitDotRef.current = false;
+                        // 释放显式定位后按实际落点校准一次（程序化滚动期间
+                        // scroll 事件可能因 rAF 合并而漏掉最后一帧）
+                        computeDotFromScroll();
+                      }
                     }, d);
                   });
                 }}

@@ -80,8 +80,7 @@ impl AttemptHistory {
         // total_attempt_count 通过 saturating_add 可达到 usize::MAX，
         // 直接 `as u32` 会静默截断导致 attempt_number 回绕到小值，
         // 破坏单调递增不变式（影响 retry 决策和日志排序）。
-        record.attempt_number = u32::try_from(self.total_attempt_count)
-            .unwrap_or(u32::MAX);
+        record.attempt_number = u32::try_from(self.total_attempt_count).unwrap_or(u32::MAX);
 
         if record.success {
             self.consecutive_successes += 1;
@@ -243,19 +242,12 @@ fn lock_registry() -> std::sync::MutexGuard<'static, HashMap<String, AttemptHist
 /// 记录一次尝试
 pub fn record_attempt(session_id: &str, record: AttemptRecord) {
     let mut reg = lock_registry();
-    let history = reg
-        .entry(session_id.to_string())
-        .or_default();
+    let history = reg.entry(session_id.to_string()).or_default();
     history.record(record);
 }
 
 /// 记录一次成功的尝试（便捷函数）
-pub fn record_success(
-    session_id: &str,
-    provider: &str,
-    model: &str,
-    duration: Duration,
-) {
+pub fn record_success(session_id: &str, provider: &str, model: &str, duration: Duration) {
     record_attempt(
         session_id,
         AttemptRecord {
@@ -538,7 +530,12 @@ mod tests {
     #[test]
     fn test_global_record_and_get() {
         remove_session("test_global_record");
-        record_success("test_global_record", "openai", "gpt-5", Duration::from_millis(150));
+        record_success(
+            "test_global_record",
+            "openai",
+            "gpt-5",
+            Duration::from_millis(150),
+        );
         record_failure(
             "test_global_record",
             "openai",
@@ -560,7 +557,14 @@ mod tests {
     fn test_global_consecutive_failures() {
         remove_session("test_cf");
         for _ in 0..3 {
-            record_failure("test_cf", "openai", "gpt-5", Duration::from_millis(100), "transient", "err");
+            record_failure(
+                "test_cf",
+                "openai",
+                "gpt-5",
+                Duration::from_millis(100),
+                "transient",
+                "err",
+            );
         }
         assert_eq!(consecutive_failures("test_cf"), 3);
         assert!(should_give_up("test_cf", 3));
@@ -572,7 +576,14 @@ mod tests {
         remove_session("test_sf");
         // 5 次全失败
         for _ in 0..5 {
-            record_failure("test_sf", "openai", "gpt-5", Duration::from_millis(100), "transient", "err");
+            record_failure(
+                "test_sf",
+                "openai",
+                "gpt-5",
+                Duration::from_millis(100),
+                "transient",
+                "err",
+            );
         }
         assert!(should_failover("test_sf"));
         remove_session("test_sf");
@@ -582,7 +593,14 @@ mod tests {
     fn test_summary_report() {
         remove_session("test_report");
         record_success("test_report", "openai", "gpt-5", Duration::from_millis(100));
-        record_failure("test_report", "openai", "gpt-5", Duration::from_millis(200), "transient", "err");
+        record_failure(
+            "test_report",
+            "openai",
+            "gpt-5",
+            Duration::from_millis(200),
+            "transient",
+            "err",
+        );
 
         let report = summary_report("test_report").unwrap();
         assert!(report.contains("总计 2 次"));

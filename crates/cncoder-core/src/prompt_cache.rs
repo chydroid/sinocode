@@ -18,9 +18,9 @@ use cncoder_models::types::ChatMessage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::path::PathBuf;
 use tracing::{debug, info, warn};
 
 // =============================================================================
@@ -301,7 +301,9 @@ impl PromptCache {
         let mut total = 0usize;
         for msg in messages {
             // 每条消息约 4 token 固定开销（role + 格式标记）+ 内容 token
-            total += 4 + TokenCounter::count_tokens(&msg.role) + TokenCounter::count_tokens(&msg.content);
+            total += 4
+                + TokenCounter::count_tokens(&msg.role)
+                + TokenCounter::count_tokens(&msg.content);
         }
         total
     }
@@ -343,7 +345,11 @@ impl PromptCache {
         // 借鉴 jcode `cache_invalidation::record`：记录 LRU 淘汰事件
         record_cache_invalidation(
             "lru_evict",
-            &format!("LRU 淘汰 {} 个条目（容量上限 {}）", to_evict.len(), self.max_entries),
+            &format!(
+                "LRU 淘汰 {} 个条目（容量上限 {}）",
+                to_evict.len(),
+                self.max_entries
+            ),
         );
 
         info!("LRU 淘汰: 移除了 {} 个条目", to_evict.len());
@@ -359,8 +365,8 @@ impl PromptCache {
             .map_err(|e| CoreError::ContextError(format!("创建缓存目录失败: {}", e)))?;
 
         let cache_file = self.cache_dir.join("prompt_cache.json");
-        let data = serde_json::to_string_pretty(&self.entries)
-            .map_err(CoreError::SerializationError)?;
+        let data =
+            serde_json::to_string_pretty(&self.entries).map_err(CoreError::SerializationError)?;
 
         tokio::fs::write(&cache_file, data)
             .await
@@ -391,11 +397,10 @@ impl PromptCache {
             .await
             .map_err(|e| CoreError::ContextError(format!("读取缓存文件失败: {}", e)))?;
 
-        let entries: HashMap<String, CacheEntry> =
-            serde_json::from_str(&data).map_err(|e| {
-                warn!("缓存文件格式错误，将忽略: {}", e);
-                CoreError::SerializationError(e)
-            })?;
+        let entries: HashMap<String, CacheEntry> = serde_json::from_str(&data).map_err(|e| {
+            warn!("缓存文件格式错误，将忽略: {}", e);
+            CoreError::SerializationError(e)
+        })?;
 
         self.entries = entries;
         info!("加载缓存: {} 个条目", self.entries.len());
@@ -427,10 +432,7 @@ impl PromptCache {
 
         // 借鉴 jcode `cache_invalidation::record`：记录清空事件
         if count > 0 {
-            record_cache_invalidation(
-                "manual_clear",
-                &format!("手动清空 {} 个缓存条目", count),
-            );
+            record_cache_invalidation("manual_clear", &format!("手动清空 {} 个缓存条目", count));
         }
     }
 }

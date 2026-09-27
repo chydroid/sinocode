@@ -278,7 +278,11 @@ mod tests {
         assert_eq!(agent.description, "代码审查专家");
         assert_eq!(
             agent.allowed_tools,
-            Some(vec!["Read".to_string(), "Grep".to_string(), "Glob".to_string()])
+            Some(vec![
+                "Read".to_string(),
+                "Grep".to_string(),
+                "Glob".to_string()
+            ])
         );
         assert_eq!(agent.model, Some("claude-sonnet-4-20250514".to_string()));
         assert!(agent.system_prompt.contains("你是一位资深的代码审查专家"));
@@ -321,7 +325,11 @@ mod tests {
         write!(f1, "---\ndescription: Agent 1\n---\nSystem prompt 1").unwrap();
 
         let mut f2 = std::fs::File::create(agents_dir.join("agent2.md")).unwrap();
-        write!(f2, "---\ndescription: Agent 2\ntools: Bash\n---\nSystem prompt 2").unwrap();
+        write!(
+            f2,
+            "---\ndescription: Agent 2\ntools: Bash\n---\nSystem prompt 2"
+        )
+        .unwrap();
 
         let agents = load_agents_from_dir(&agents_dir);
         assert_eq!(agents.len(), 2);

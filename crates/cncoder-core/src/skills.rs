@@ -307,10 +307,7 @@ impl SkillManager {
 
     /// 获取启用的技能
     pub fn enabled(&self) -> Vec<&Skill> {
-        self.skills
-            .values()
-            .filter(|s| s.enabled)
-            .collect()
+        self.skills.values().filter(|s| s.enabled).collect()
     }
 
     /// 按分类获取技能
@@ -338,7 +335,9 @@ impl SkillManager {
                 s.enabled
                     && (s.name.to_lowercase().contains(&query_lower)
                         || s.description.to_lowercase().contains(&query_lower)
-                        || s.tags.iter().any(|t| t.to_lowercase().contains(&query_lower)))
+                        || s.tags
+                            .iter()
+                            .any(|t| t.to_lowercase().contains(&query_lower)))
             })
             .collect()
     }
@@ -401,7 +400,11 @@ impl SkillManager {
         activating: &mut std::collections::HashSet<String>,
     ) -> Result<(), String> {
         // 已激活则直接返回，避免重复激活（也是菱形依赖的收敛条件）
-        if self.active_skills.iter().any(|a| a.skill_name == skill_name) {
+        if self
+            .active_skills
+            .iter()
+            .any(|a| a.skill_name == skill_name)
+        {
             return Ok(());
         }
         // 环检测：技能已在当前激活调用链中 → 依赖成环
@@ -461,8 +464,7 @@ impl SkillManager {
     /// 停用技能
     pub fn deactivate(&mut self, skill_name: &str) -> bool {
         let len_before = self.active_skills.len();
-        self.active_skills
-            .retain(|a| a.skill_name != skill_name);
+        self.active_skills.retain(|a| a.skill_name != skill_name);
         let removed = len_before > self.active_skills.len();
         if removed {
             info!("技能已停用: {}", skill_name);
@@ -548,10 +550,7 @@ impl SkillManager {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_file() {
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("");
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                     if valid_extensions.contains(&ext) {
                         match std::fs::read_to_string(&path) {
                             Ok(content) => match parse_skill_file(&content, Some(path.clone())) {
@@ -601,11 +600,7 @@ impl SkillManager {
 
     /// 获取所有标签
     pub fn all_tags(&self) -> Vec<String> {
-        let mut tags: Vec<String> = self
-            .skills
-            .values()
-            .flat_map(|s| s.tags.clone())
-            .collect();
+        let mut tags: Vec<String> = self.skills.values().flat_map(|s| s.tags.clone()).collect();
         tags.sort();
         tags.dedup();
         tags
@@ -802,11 +797,7 @@ pub fn deactivate_skill(name: &str) -> bool {
 /// 获取匹配的技能
 pub fn match_skills(message: &str) -> Vec<Skill> {
     if let Ok(manager) = global_skill_manager().read() {
-        manager
-            .match_skills(message)
-            .into_iter()
-            .cloned()
-            .collect()
+        manager.match_skills(message).into_iter().cloned().collect()
     } else {
         Vec::new()
     }
@@ -824,11 +815,7 @@ pub fn active_skills_prompt() -> String {
 /// 搜索技能
 pub fn search_skills(query: &str) -> Vec<Skill> {
     if let Ok(manager) = global_skill_manager().read() {
-        manager
-            .search(query)
-            .into_iter()
-            .cloned()
-            .collect()
+        manager.search(query).into_iter().cloned().collect()
     } else {
         Vec::new()
     }
@@ -887,20 +874,18 @@ pub fn create_builtin_skills() -> Vec<Skill> {
             recommended_temperature: Some(0.3),
             disabled_tools: vec!["write_file".to_string(), "edit_file".to_string()],
             enabled_tools: vec![],
-            params: vec![
-                SkillParam {
-                    name: "focus".to_string(),
-                    description: "审查重点（security/performance/readability/all）".to_string(),
-                    default: Some("all".to_string()),
-                    required: false,
-                    options: Some(vec![
-                        "all".to_string(),
-                        "security".to_string(),
-                        "performance".to_string(),
-                        "readability".to_string(),
-                    ]),
-                },
-            ],
+            params: vec![SkillParam {
+                name: "focus".to_string(),
+                description: "审查重点（security/performance/readability/all）".to_string(),
+                default: Some("all".to_string()),
+                required: false,
+                options: Some(vec![
+                    "all".to_string(),
+                    "security".to_string(),
+                    "performance".to_string(),
+                    "readability".to_string(),
+                ]),
+            }],
             examples: vec![
                 "请审查这个文件的安全问题".to_string(),
                 "帮我 review 最近的改动".to_string(),
@@ -909,7 +894,11 @@ pub fn create_builtin_skills() -> Vec<Skill> {
             priority: 10,
             enabled: true,
             source_file: None,
-            tags: vec!["review".to_string(), "quality".to_string(), "builtin".to_string()],
+            tags: vec![
+                "review".to_string(),
+                "quality".to_string(),
+                "builtin".to_string(),
+            ],
             metadata: HashMap::new(),
             category: "quality".to_string(),
         },
@@ -961,7 +950,11 @@ pub fn create_builtin_skills() -> Vec<Skill> {
             priority: 8,
             enabled: true,
             source_file: None,
-            tags: vec!["refactor".to_string(), "quality".to_string(), "builtin".to_string()],
+            tags: vec![
+                "refactor".to_string(),
+                "quality".to_string(),
+                "builtin".to_string(),
+            ],
             metadata: HashMap::new(),
             category: "quality".to_string(),
         },
@@ -1027,7 +1020,11 @@ pub fn create_builtin_skills() -> Vec<Skill> {
             priority: 9,
             enabled: true,
             source_file: None,
-            tags: vec!["debug".to_string(), "bug".to_string(), "builtin".to_string()],
+            tags: vec![
+                "debug".to_string(),
+                "bug".to_string(),
+                "builtin".to_string(),
+            ],
             metadata: HashMap::new(),
             category: "debug".to_string(),
         },
@@ -1137,7 +1134,11 @@ pub fn create_builtin_skills() -> Vec<Skill> {
             priority: 7,
             enabled: true,
             source_file: None,
-            tags: vec!["testing".to_string(), "quality".to_string(), "builtin".to_string()],
+            tags: vec![
+                "testing".to_string(),
+                "quality".to_string(),
+                "builtin".to_string(),
+            ],
             metadata: HashMap::new(),
             category: "testing".to_string(),
         },
@@ -1214,10 +1215,8 @@ tags: [unit-test]
                 .with_trigger(SkillTrigger::Auto)
                 .with_keywords(vec!["refactor".to_string()]),
         );
-        manager.register(
-            Skill::new("manual-skill", "手动提示词")
-                .with_trigger(SkillTrigger::Manual),
-        );
+        manager
+            .register(Skill::new("manual-skill", "手动提示词").with_trigger(SkillTrigger::Manual));
 
         let matched = manager.match_skills("我发现了一个 bug");
         assert_eq!(matched.len(), 1);
@@ -1240,12 +1239,10 @@ tags: [unit-test]
 
         // 带依赖的激活
         let skill = Skill::new("main", "主提示词");
-        manager.register(
-            Skill {
-                dependencies: vec!["dep".to_string()],
-                ..skill
-            },
-        );
+        manager.register(Skill {
+            dependencies: vec!["dep".to_string()],
+            ..skill
+        });
 
         assert!(manager.activate("main", "测试", HashMap::new()).is_ok());
         assert_eq!(manager.active_count(), 2); // main + dep
@@ -1295,9 +1292,7 @@ tags: [unit-test]
         let mut skill = Skill::new("bug-hunter", "提示词").with_category("debug");
         skill.tags = vec!["debug".to_string(), "builtin".to_string()];
         manager.register(skill);
-        manager.register(
-            Skill::new("refactor", "重构提示词").with_category("quality"),
-        );
+        manager.register(Skill::new("refactor", "重构提示词").with_category("quality"));
 
         let results = manager.search("bug");
         assert_eq!(results.len(), 1);

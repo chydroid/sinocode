@@ -72,7 +72,9 @@ async fn read_root(state: &Arc<AppState>) -> Option<PathBuf> {
 fn collect_paths(root: &Path, ev: &Event) -> Option<Vec<String>> {
     let mut out = HashSet::new();
     for p in &ev.paths {
-        let Some(rel) = to_relative(root, p) else { continue };
+        let Some(rel) = to_relative(root, p) else {
+            continue;
+        };
         if is_excluded(&rel) {
             continue;
         }

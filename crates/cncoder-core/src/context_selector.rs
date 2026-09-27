@@ -390,22 +390,15 @@ fn is_cjk_char(ch: char) -> bool {
 /// 简化的停用词表
 const STOP_WORDS: &[&str] = &[
     // 英文停用词
-    "the", "a", "an", "is", "are", "was", "were", "be", "been",
-    "have", "has", "had", "do", "does", "did", "will", "would",
-    "should", "could", "may", "might", "must", "shall", "can",
-    "of", "in", "on", "at", "to", "for", "with", "by", "from",
-    "as", "into", "about", "than", "then", "so", "if", "but",
-    "and", "or", "not", "no", "yes", "this", "that", "these",
-    "those", "i", "you", "he", "she", "it", "we", "they",
-    "what", "which", "who", "when", "where", "why", "how",
-    "all", "each", "every", "both", "few", "more", "most",
-    "other", "some", "such", "only", "own", "same", "too",
-    "very", "just", "now",
-    // 中文停用词
-    "的", "了", "在", "是", "我", "有", "和", "就", "不",
-    "人", "都", "一", "一个", "上", "也", "很", "到", "说",
-    "要", "去", "你", "会", "着", "没有", "看", "好", "自",
-    "己", "这",
+    "the", "a", "an", "is", "are", "was", "were", "be", "been", "have", "has", "had", "do", "does",
+    "did", "will", "would", "should", "could", "may", "might", "must", "shall", "can", "of", "in",
+    "on", "at", "to", "for", "with", "by", "from", "as", "into", "about", "than", "then", "so",
+    "if", "but", "and", "or", "not", "no", "yes", "this", "that", "these", "those", "i", "you",
+    "he", "she", "it", "we", "they", "what", "which", "who", "when", "where", "why", "how", "all",
+    "each", "every", "both", "few", "more", "most", "other", "some", "such", "only", "own", "same",
+    "too", "very", "just", "now", // 中文停用词
+    "的", "了", "在", "是", "我", "有", "和", "就", "不", "人", "都", "一", "一个", "上", "也",
+    "很", "到", "说", "要", "去", "你", "会", "着", "没有", "看", "好", "自", "己", "这",
 ];
 
 // =============================================================================
@@ -478,26 +471,17 @@ mod tests {
 
     #[test]
     fn test_score_relevance_no_match() {
-        let score = ContextSelector::score_relevance(
-            "rust",
-            "cooking recipe food delicious",
-            "recipe.txt",
-        );
+        let score =
+            ContextSelector::score_relevance("rust", "cooking recipe food delicious", "recipe.txt");
         assert_eq!(score, 0.0, "无匹配评分应为 0.0, 实际: {}", score);
     }
 
     #[test]
     fn test_score_relevance_source_match() {
-        let text_only_score = ContextSelector::score_relevance(
-            "main",
-            "some random content here",
-            "doc.txt",
-        );
-        let source_match_score = ContextSelector::score_relevance(
-            "main",
-            "some random content here",
-            "src/main.rs",
-        );
+        let text_only_score =
+            ContextSelector::score_relevance("main", "some random content here", "doc.txt");
+        let source_match_score =
+            ContextSelector::score_relevance("main", "some random content here", "src/main.rs");
         assert!(
             source_match_score > text_only_score,
             "文件名匹配应加分: source={} > text_only={}",

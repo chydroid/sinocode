@@ -484,7 +484,7 @@ mod tests {
     #[test]
     fn test_is_crash_recovery_pid_zero() {
         let _lock = env_test_lock(); // R7-BUG-014: 序列化 CNCODER_HOME 相关测试
-        // 快照中 pid=0（旧格式）时，无法判断崩溃，返回 false
+                                     // 快照中 pid=0（旧格式）时，无法判断崩溃，返回 false
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("restart-snapshot.json");
         let snapshot = RestartSnapshot {
@@ -504,8 +504,8 @@ mod tests {
     #[test]
     fn test_is_crash_recovery_dead_pid() {
         let _lock = env_test_lock(); // R7-BUG-014: 序列化 CNCODER_HOME 相关测试
-        // 快照中 PID 是一个几乎确定不存在的 PID（如 999999）
-        // 注意：PID 复用风险存在，但 999999 在大多数系统上不会被复用
+                                     // 快照中 PID 是一个几乎确定不存在的 PID（如 999999）
+                                     // 注意：PID 复用风险存在，但 999999 在大多数系统上不会被复用
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("restart-snapshot.json");
         let snapshot = RestartSnapshot {
@@ -522,17 +522,14 @@ mod tests {
 
         std::env::set_var("CNCODER_HOME", dir.path());
         // PID 999999 不存活 → 应判定为崩溃恢复
-        assert!(
-            is_crash_recovery(),
-            "PID 999999 不存活时应判定为崩溃恢复"
-        );
+        assert!(is_crash_recovery(), "PID 999999 不存活时应判定为崩溃恢复");
         std::env::remove_var("CNCODER_HOME");
     }
 
     #[test]
     fn test_is_crash_recovery_self_pid() {
         let _lock = env_test_lock(); // R7-BUG-014: 序列化 CNCODER_HOME 相关测试
-        // 快照中 PID 等于当前进程 PID 时，不是崩溃恢复（同一进程）
+                                     // 快照中 PID 等于当前进程 PID 时，不是崩溃恢复（同一进程）
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("restart-snapshot.json");
         let snapshot = RestartSnapshot {
@@ -545,29 +542,20 @@ mod tests {
         write_snapshot_to(&path, &snapshot);
 
         std::env::set_var("CNCODER_HOME", dir.path());
-        assert!(
-            !is_crash_recovery(),
-            "PID 等于当前进程时不应判定为崩溃恢复"
-        );
+        assert!(!is_crash_recovery(), "PID 等于当前进程时不应判定为崩溃恢复");
         std::env::remove_var("CNCODER_HOME");
     }
 
     #[test]
     fn test_is_pid_alive_self() {
         // 当前进程的 PID 应该是存活的
-        assert!(
-            is_pid_alive(current_pid()),
-            "当前进程 PID 应存活"
-        );
+        assert!(is_pid_alive(current_pid()), "当前进程 PID 应存活");
     }
 
     #[test]
     fn test_is_pid_alive_dead() {
         // PID 999999 几乎确定不存在
-        assert!(
-            !is_pid_alive(999_999),
-            "PID 999999 应不存活"
-        );
+        assert!(!is_pid_alive(999_999), "PID 999999 应不存活");
     }
 
     #[test]

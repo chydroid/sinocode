@@ -51,8 +51,22 @@ pub fn fuzzy_match(pattern: &str, target: &str) -> f64 {
 
     // 小写版本用于大小写不敏感比较
     // char::to_lowercase() 对任何有效 char 至少返回一个字符，使用 expect 明确语义
-    let p_lower: Vec<char> = p.iter().map(|c| c.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符")).collect();
-    let t_lower: Vec<char> = t.iter().map(|c| c.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符")).collect();
+    let p_lower: Vec<char> = p
+        .iter()
+        .map(|c| {
+            c.to_lowercase()
+                .next()
+                .expect("char::to_lowercase 应至少返回一个字符")
+        })
+        .collect();
+    let t_lower: Vec<char> = t
+        .iter()
+        .map(|c| {
+            c.to_lowercase()
+                .next()
+                .expect("char::to_lowercase 应至少返回一个字符")
+        })
+        .collect();
 
     let neg = f64::NEG_INFINITY;
     let mut prev = vec![neg; m];
@@ -160,10 +174,7 @@ pub fn fuzzy_match_list(
         })
         .collect();
 
-    results.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
     results.truncate(max_results);
     results
@@ -185,7 +196,14 @@ pub fn match_highlights(pattern: &str, target: &str) -> Vec<(usize, usize)> {
         return Vec::new();
     }
 
-    let p_lower: Vec<char> = p.iter().map(|c| c.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符")).collect();
+    let p_lower: Vec<char> = p
+        .iter()
+        .map(|c| {
+            c.to_lowercase()
+                .next()
+                .expect("char::to_lowercase 应至少返回一个字符")
+        })
+        .collect();
 
     // 贪心查找最佳匹配位置：对每个模式字符，在目标中查找匹配位置
     let mut matched_positions: Vec<usize> = Vec::new();
@@ -195,7 +213,13 @@ pub fn match_highlights(pattern: &str, target: &str) -> Vec<(usize, usize)> {
         let mut found = false;
         // 先尝试从 search_start 开始找（优先连续匹配）
         for (idx, tc) in t_all.iter().enumerate().skip(search_start) {
-            if !tc.is_whitespace() && tc.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符") == *pc_lower {
+            if !tc.is_whitespace()
+                && tc
+                    .to_lowercase()
+                    .next()
+                    .expect("char::to_lowercase 应至少返回一个字符")
+                    == *pc_lower
+            {
                 matched_positions.push(idx);
                 search_start = idx + 1;
                 found = true;
@@ -206,7 +230,11 @@ pub fn match_highlights(pattern: &str, target: &str) -> Vec<(usize, usize)> {
         if !found {
             for (idx, tc) in t_all.iter().enumerate() {
                 if !tc.is_whitespace()
-                    && tc.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符") == *pc_lower
+                    && tc
+                        .to_lowercase()
+                        .next()
+                        .expect("char::to_lowercase 应至少返回一个字符")
+                        == *pc_lower
                     && !matched_positions.contains(&idx)
                 {
                     matched_positions.push(idx);
@@ -294,9 +322,9 @@ pub fn string_similarity(a: &str, b: &str) -> f64 {
             } else {
                 1
             };
-            curr[j] = (prev[j] + 1)           // 删除
-                .min(curr[j - 1] + 1)          // 插入
-                .min(prev[j - 1] + cost);      // 替换
+            curr[j] = (prev[j] + 1) // 删除
+                .min(curr[j - 1] + 1) // 插入
+                .min(prev[j - 1] + cost); // 替换
         }
         std::mem::swap(&mut prev, &mut curr);
     }
@@ -332,7 +360,14 @@ pub fn fzf_match(pattern: &str, target: &str) -> Option<(f64, Vec<usize>)> {
         return None;
     }
 
-    let p_lower: Vec<char> = p.iter().map(|c| c.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符")).collect();
+    let p_lower: Vec<char> = p
+        .iter()
+        .map(|c| {
+            c.to_lowercase()
+                .next()
+                .expect("char::to_lowercase 应至少返回一个字符")
+        })
+        .collect();
 
     let mut positions: Vec<usize> = Vec::new();
     let mut score = 0.0f64;
@@ -346,7 +381,12 @@ pub fn fzf_match(pattern: &str, target: &str) -> Option<(f64, Vec<usize>)> {
             if tc.is_whitespace() {
                 continue;
             }
-            if tc.to_lowercase().next().expect("char::to_lowercase 应至少返回一个字符") == *pc_lower {
+            if tc
+                .to_lowercase()
+                .next()
+                .expect("char::to_lowercase 应至少返回一个字符")
+                == *pc_lower
+            {
                 positions.push(idx);
 
                 // 基础得分：位置越靠前分越高
@@ -431,8 +471,12 @@ mod tests {
     fn test_fuzzy_match_case_exact_bonus() {
         let score_exact = fuzzy_match("Hello", "HelloWorld");
         let score_inexact = fuzzy_match("hello", "HelloWorld");
-        assert!(score_exact > score_inexact,
-            "精确大小写匹配得分应更高: exact={}, inexact={}", score_exact, score_inexact);
+        assert!(
+            score_exact > score_inexact,
+            "精确大小写匹配得分应更高: exact={}, inexact={}",
+            score_exact,
+            score_inexact
+        );
     }
 
     #[test]
@@ -471,24 +515,31 @@ mod tests {
         let score_with = fuzzy_match("hello", "hello world");
         let score_without = fuzzy_match("hello", "helloworld");
         // 忽略空白，两者得分应相近
-        assert!((score_with - score_without).abs() < 0.3,
-            "忽略空白后得分应相近: with={}, without={}", score_with, score_without);
+        assert!(
+            (score_with - score_without).abs() < 0.3,
+            "忽略空白后得分应相近: with={}, without={}",
+            score_with,
+            score_without
+        );
     }
 
     #[test]
     fn test_fuzzy_match_consecutive_bonus() {
         let score_consecutive = fuzzy_match("abc", "abc");
         let score_spread = fuzzy_match("abc", "axbyc");
-        assert!(score_consecutive > score_spread,
+        assert!(
+            score_consecutive > score_spread,
             "连续匹配得分应高于分散匹配: consecutive={}, spread={}",
-            score_consecutive, score_spread);
+            score_consecutive,
+            score_spread
+        );
     }
 
     #[test]
     fn test_fuzzy_match_word_boundary_bonus() {
         let score_boundary = fuzzy_match("fb", "foo_bar"); // f 在开头，b 在 _ 后
-        let score_mid = fuzzy_match("oo", "foo_bar");       // oo 不在边界
-        // 不能直接比较不同 pattern，但 word_boundary 有内部加分
+        let score_mid = fuzzy_match("oo", "foo_bar"); // oo 不在边界
+                                                      // 不能直接比较不同 pattern，但 word_boundary 有内部加分
         assert!(score_boundary > 0.0);
         assert!(score_mid > 0.0);
     }
@@ -591,8 +642,11 @@ mod tests {
     #[test]
     fn test_string_similarity_partial() {
         let sim = string_similarity("kitten", "sitting");
-        assert!(sim > 0.4 && sim < 0.9,
-            "kitten/sitting 相似度应中等: {}", sim);
+        assert!(
+            sim > 0.4 && sim < 0.9,
+            "kitten/sitting 相似度应中等: {}",
+            sim
+        );
     }
 
     #[test]
@@ -605,8 +659,7 @@ mod tests {
     #[test]
     fn test_string_similarity_chinese() {
         let sim = string_similarity("你好世界", "你好");
-        assert!(sim > 0.3 && sim < 1.0,
-            "中文相似度应合理: {}", sim);
+        assert!(sim > 0.3 && sim < 1.0, "中文相似度应合理: {}", sim);
     }
 
     // --- fzf_match 测试 ---
@@ -667,17 +720,15 @@ mod tests {
         let r1 = fzf_match("ab", "abc");
         let r2 = fzf_match("ab", "axb");
         assert!(r1.is_some() && r2.is_some());
-        assert!(r1.unwrap().0 > r2.unwrap().0,
-            "连续匹配得分应 > 非连续匹配");
+        assert!(r1.unwrap().0 > r2.unwrap().0, "连续匹配得分应 > 非连续匹配");
     }
 
     #[test]
     fn test_fzf_match_word_boundary() {
         // 匹配单词边界的得分更高
         let r1 = fzf_match("fb", "foo_bar"); // f 开头，b 在 _ 后
-        let r2 = fzf_match("fb", "foobar");  // 无单词边界
+        let r2 = fzf_match("fb", "foobar"); // 无单词边界
         assert!(r1.is_some() && r2.is_some());
-        assert!(r1.unwrap().0 > r2.unwrap().0,
-            "单词边界匹配得分应更高");
+        assert!(r1.unwrap().0 > r2.unwrap().0, "单词边界匹配得分应更高");
     }
 }

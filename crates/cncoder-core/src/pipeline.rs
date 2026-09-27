@@ -230,7 +230,12 @@ impl PipelinePhase {
         } else {
             upstream_artifacts
                 .iter()
-                .map(|a| format!("## {}（来自阶段: {}）\n{}", a.artifact_type, a.produced_by, a.content))
+                .map(|a| {
+                    format!(
+                        "## {}（来自阶段: {}）\n{}",
+                        a.artifact_type, a.produced_by, a.content
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n\n")
         };
@@ -624,7 +629,10 @@ mod tests {
         assert_eq!(format!("{}", ArtifactType::Requirement), "需求文档");
         assert_eq!(format!("{}", ArtifactType::Design), "设计文档");
         assert_eq!(format!("{}", ArtifactType::Code), "代码");
-        assert_eq!(format!("{}", ArtifactType::Custom("自定义".to_string())), "自定义");
+        assert_eq!(
+            format!("{}", ArtifactType::Custom("自定义".to_string())),
+            "自定义"
+        );
     }
 
     #[test]

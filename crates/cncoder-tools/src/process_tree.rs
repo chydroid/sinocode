@@ -146,7 +146,7 @@ pub fn spawn_with_process_tree(cmd: &mut Command) -> std::io::Result<ProcessTree
         cmd.creation_flags(NO_CONSOLE_FLAGS);
     }
 
-let child = cmd.spawn()?;
+    let child = cmd.spawn()?;
 
     #[cfg(target_os = "windows")]
     {
@@ -197,9 +197,7 @@ async fn run_command_unix(
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .kill_on_drop(true);
+    cmd.args(args).current_dir(cwd).kill_on_drop(true);
 
     // 先获取 pid 用于超时后杀整个进程组（wait_with_output 会消费 child，
     // 无法在超时后再调用 child.terminate_tree()）
@@ -226,7 +224,10 @@ async fn run_command_unix(
                     );
                 }
             }
-            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "命令执行超时"))
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "命令执行超时",
+            ))
         }
     }
 }
@@ -257,12 +258,12 @@ mod windows_impl {
     /// 裸指针导致默认 `!Send`，这里显式声明 `Send` 以便其跨越 await 边界。
     pub struct SendHandle(pub HANDLE);
 
-unsafe impl Send for SendHandle {}
-// HANDLE 仅用于 TerminateJobObject/CloseHandle，且 Drop 与 terminate 调用有明确的时序关系，
-// 跨线程共享句柄不会导致数据竞争。
-unsafe impl Sync for SendHandle {}
+    unsafe impl Send for SendHandle {}
+    // HANDLE 仅用于 TerminateJobObject/CloseHandle，且 Drop 与 terminate 调用有明确的时序关系，
+    // 跨线程共享句柄不会导致数据竞争。
+    unsafe impl Sync for SendHandle {}
 
-impl Drop for SendHandle {
+    impl Drop for SendHandle {
         fn drop(&mut self) {
             let _ = unsafe { CloseHandle(self.0) };
         }
@@ -272,9 +273,8 @@ impl Drop for SendHandle {
 
     impl JobObject {
         pub fn new() -> IoResult<Self> {
-            let handle = unsafe { CreateJobObjectW(None, None) }.map_err(|e| {
-                std::io::Error::other(format!("CreateJobObjectW 失败: {}", e))
-            })?;
+            let handle = unsafe { CreateJobObjectW(None, None) }
+                .map_err(|e| std::io::Error::other(format!("CreateJobObjectW 失败: {}", e)))?;
 
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -287,9 +287,7 @@ impl Drop for SendHandle {
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 )
             }
-            .map_err(|e| {
-                std::io::Error::other(format!("SetInformationJobObject 失败: {}", e))
-            })?;
+            .map_err(|e| std::io::Error::other(format!("SetInformationJobObject 失败: {}", e)))?;
 
             Ok(Self(SendHandle(handle)))
         }
@@ -302,12 +300,8 @@ impl Drop for SendHandle {
         }
 
         pub fn assign_pid(&self, pid: u32) -> IoResult<()> {
-            let handle = unsafe {
-                OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid)
-            }
-            .map_err(|e| {
-                std::io::Error::other(format!("OpenProcess 失败: {}", e))
-            })?;
+            let handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) }
+                .map_err(|e| std::io::Error::other(format!("OpenProcess 失败: {}", e)))?;
             let res = unsafe { AssignProcessToJobObject(self.0 .0, handle) };
             let _ = unsafe { CloseHandle(handle) };
             res.map_err(|e| {
@@ -350,7 +344,11 @@ impl Drop for SendHandle {
             // 启动子进程
             let mut child = cmd.spawn()?;
             let pid = child.id();
-            debug!("[run_cmd_win] spawned pid={} elapsed={:?}", pid, t0.elapsed());
+            debug!(
+                "[run_cmd_win] spawned pid={} elapsed={:?}",
+                pid,
+                t0.elapsed()
+            );
 
             // 将子进程加入 Job Object
             if let Err(e) = job.assign_pid(pid) {
@@ -361,7 +359,11 @@ impl Drop for SendHandle {
 
             // 获取用于等待的同步句柄
             let sync_handle = unsafe {
-                OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                )
             }
             .map_err(|e| {
                 std::io::Error::other(format!("OpenProcess(PROCESS_SYNCHRONIZE) 失败: {}", e))
@@ -371,7 +373,11 @@ impl Drop for SendHandle {
             let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
             debug!("[run_cmd_win] waiting timeout_ms={}", timeout_ms);
             let wait_result = unsafe { WaitForSingleObject(sync_handle, timeout_ms) };
-            debug!("[run_cmd_win] wait_result={:?} elapsed={:?}", wait_result.0, t0.elapsed());
+            debug!(
+                "[run_cmd_win] wait_result={:?} elapsed={:?}",
+                wait_result.0,
+                t0.elapsed()
+            );
 
             if wait_result == WAIT_TIMEOUT {
                 // 超时：终止整个 Job（包括孙子进程）

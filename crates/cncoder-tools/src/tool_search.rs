@@ -47,10 +47,7 @@ impl ToolSearchIndex {
             // 避免 inverted_index 重复 push 和 doc_freq 重复计数导致 BM25 评分偏差
             let unique_tokens: std::collections::HashSet<String> = tokens.into_iter().collect();
             for token in unique_tokens {
-                inverted_index
-                    .entry(token.clone())
-                    .or_default()
-                    .push(idx);
+                inverted_index.entry(token.clone()).or_default().push(idx);
                 *doc_freq.entry(token).or_default() += 1;
             }
         }
@@ -102,7 +99,9 @@ impl ToolSearchIndex {
 
         tracing::debug!(
             "搜索 '{}' 在 {} 个工具中找到 {} 个匹配",
-            query, self.doc_count, results.len()
+            query,
+            self.doc_count,
+            results.len()
         );
 
         results

@@ -166,9 +166,7 @@ pub async fn import_clinerules_from_project(project_root: &Path) -> Option<RuleF
         return None;
     }
 
-    let content = tokio::fs::read_to_string(&clinerules_path)
-        .await
-        .ok()?;
+    let content = tokio::fs::read_to_string(&clinerules_path).await.ok()?;
 
     info!("从 Cline .clinerules 导入规则");
     Some(RuleFile {
@@ -195,7 +193,10 @@ pub fn import_copilot_instructions(path: &Path) -> Option<RuleFile> {
 
     let mut rule_content = String::new();
     if let Some(ref patterns) = apply_to {
-        rule_content.push_str(&format!("# Copilot 指令 (applyTo: {})\n\n", patterns.join(", ")));
+        rule_content.push_str(&format!(
+            "# Copilot 指令 (applyTo: {})\n\n",
+            patterns.join(", ")
+        ));
     } else {
         rule_content.push_str("# Copilot 指令\n\n");
     }
@@ -237,22 +238,21 @@ fn extract_copilot_apply_to(content: &str) -> Option<Vec<String>> {
 
 /// 在项目根目录查找并导入 Copilot 指令
 pub async fn import_copilot_from_project(project_root: &Path) -> Option<RuleFile> {
-    let copilot_path = project_root
-        .join(".github")
-        .join("copilot-instructions.md");
+    let copilot_path = project_root.join(".github").join("copilot-instructions.md");
     if !copilot_path.exists() {
         debug!("Copilot 指令文件不存在");
         return None;
     }
 
-    let content = tokio::fs::read_to_string(&copilot_path)
-        .await
-        .ok()?;
+    let content = tokio::fs::read_to_string(&copilot_path).await.ok()?;
 
     let apply_to = extract_copilot_apply_to(&content);
     let mut rule_content = String::new();
     if let Some(ref patterns) = apply_to {
-        rule_content.push_str(&format!("# Copilot 指令 (applyTo: {})\n\n", patterns.join(", ")));
+        rule_content.push_str(&format!(
+            "# Copilot 指令 (applyTo: {})\n\n",
+            patterns.join(", ")
+        ));
     } else {
         rule_content.push_str("# Copilot 指令\n\n");
     }
@@ -315,11 +315,7 @@ pub async fn import_all_external_configs(project_root: &Path) -> Vec<ImportResul
 
     let total: usize = results.iter().map(|r| r.rules.len()).sum();
     if total > 0 {
-        info!(
-            "导入外部配置: {} 个来源, {} 个规则",
-            results.len(),
-            total
-        );
+        info!("导入外部配置: {} 个来源, {} 个规则", results.len(), total);
     }
 
     results
@@ -344,10 +340,7 @@ mod tests {
             fm.get("description").and_then(|v| v.as_str()),
             Some("Test rule")
         );
-        assert_eq!(
-            fm.get("alwaysApply").and_then(|v| v.as_bool()),
-            Some(true)
-        );
+        assert_eq!(fm.get("alwaysApply").and_then(|v| v.as_bool()), Some(true));
     }
 
     #[test]
@@ -552,12 +545,9 @@ mod tests {
         // Copilot
         let github_dir = dir.path().join(".github");
         tokio::fs::create_dir_all(&github_dir).await.unwrap();
-        tokio::fs::write(
-            github_dir.join("copilot-instructions.md"),
-            "Copilot rules",
-        )
-        .await
-        .unwrap();
+        tokio::fs::write(github_dir.join("copilot-instructions.md"), "Copilot rules")
+            .await
+            .unwrap();
 
         let results = import_all_external_configs(dir.path()).await;
         assert_eq!(results.len(), 3);

@@ -102,9 +102,13 @@ pub fn harden_directory(path: impl AsRef<Path>) -> HardenResult {
         for entry in entries.flatten() {
             let entry_path = entry.path();
             if entry_path.is_dir() {
-                if let HardenResult::Failed(e) = harden_directory(&entry_path) { failed.push(format!("{:?}: {}", entry_path, e)) }
+                if let HardenResult::Failed(e) = harden_directory(&entry_path) {
+                    failed.push(format!("{:?}: {}", entry_path, e))
+                }
             } else {
-                if let HardenResult::Failed(e) = harden_file_owner_only(&entry_path) { failed.push(format!("{:?}: {}", entry_path, e)) }
+                if let HardenResult::Failed(e) = harden_file_owner_only(&entry_path) {
+                    failed.push(format!("{:?}: {}", entry_path, e))
+                }
             }
         }
     }
@@ -283,7 +287,11 @@ fn harden_windows_owner_only(path: &Path) -> HardenResult {
             Err(e) => HardenResult::Failed(format!("Windows 目录访问检查失败: {}", e)),
         }
     } else {
-        match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+        {
             Ok(_) => {
                 debug!("Windows 文件可访问: {:?}", path);
                 HardenResult::Skipped
@@ -336,11 +344,7 @@ mod tests {
     fn test_harden_user_config_existing_file() {
         let path = make_temp_file("test_config.json", "{}");
         let result = harden_user_config(&path);
-        assert!(
-            result.is_ok(),
-            "硬化应成功或已安全: {:?}",
-            result
-        );
+        assert!(result.is_ok(), "硬化应成功或已安全: {:?}", result);
 
         // 第二次调用应返回 AlreadySecure 或 Hardened
         let result2 = harden_user_config(&path);

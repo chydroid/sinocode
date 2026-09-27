@@ -135,11 +135,7 @@ impl ToolIntentLog {
     }
 
     /// 写入工具级记忆（差距 C）
-    pub fn set_memo(
-        &self,
-        tool_call_id: &str,
-        memo: serde_json::Value,
-    ) -> std::io::Result<()> {
+    pub fn set_memo(&self, tool_call_id: &str, memo: serde_json::Value) -> std::io::Result<()> {
         self.with_mut(tool_call_id, |rec| {
             rec.memo = Some(memo);
             rec.updated_ms = now_ms();
@@ -191,9 +187,7 @@ impl ToolIntentLog {
         let to_remove: Vec<String> = {
             let m = self.current.lock().unwrap();
             m.iter()
-                .filter(|(_, r)| {
-                    r.status != ToolIntentStatus::Pending && r.updated_ms < cutoff
-                })
+                .filter(|(_, r)| r.status != ToolIntentStatus::Pending && r.updated_ms < cutoff)
                 .map(|(k, _)| k.clone())
                 .collect()
         };
@@ -349,10 +343,12 @@ mod tests {
     fn test_pending_classification_for_recovery() {
         let dir = tmp_dir("cls");
         let log = ToolIntentLog::open(&dir).unwrap();
-        log.record("r1", "grep", fnv1a64("x"), ReplayPolicy::Safe).unwrap();
+        log.record("r1", "grep", fnv1a64("x"), ReplayPolicy::Safe)
+            .unwrap();
         log.record("w1", "edit_file", fnv1a64("y"), ReplayPolicy::Never)
             .unwrap();
-        log.record("r2", "read_file", fnv1a64("z"), ReplayPolicy::Safe).unwrap();
+        log.record("r2", "read_file", fnv1a64("z"), ReplayPolicy::Safe)
+            .unwrap();
         log.mark_done("r1").unwrap();
 
         // 完成后不应再进入回收集合：r1(grep) 已 done，剩余 Safe 待回收的是 r2(read_file)
@@ -381,22 +377,13 @@ mod tests {
         // 未标记占用：返回写意图 id，但状态仍为 Pending
         let ids = log.close_pending_writes(false);
         assert_eq!(ids, vec!["w1"]);
-        assert_eq!(
-            log.get("w1").unwrap().status,
-            ToolIntentStatus::Pending
-        );
+        assert_eq!(log.get("w1").unwrap().status, ToolIntentStatus::Pending);
 
         // 标记占用：返回写意图 id，并将 w1 置为 Interrupted；只读 r1 保持 Pending
         let ids2 = log.close_pending_writes(true);
         assert_eq!(ids2, vec!["w1"]);
-        assert_eq!(
-            log.get("w1").unwrap().status,
-            ToolIntentStatus::Interrupted
-        );
-        assert_eq!(
-            log.get("r1").unwrap().status,
-            ToolIntentStatus::Pending
-        );
+        assert_eq!(log.get("w1").unwrap().status, ToolIntentStatus::Interrupted);
+        assert_eq!(log.get("r1").unwrap().status, ToolIntentStatus::Pending);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -410,7 +397,8 @@ mod tests {
         }
         // 新会话沿用同一 tool_call_id：保留原状态
         let log = ToolIntentLog::open(&dir).unwrap();
-        log.set_memo("c1", serde_json::json!("placeholder")).unwrap();
+        log.set_memo("c1", serde_json::json!("placeholder"))
+            .unwrap();
         assert_eq!(log.get("c1").unwrap().status, ToolIntentStatus::Pending);
         let _ = fs::remove_dir_all(&dir);
     }

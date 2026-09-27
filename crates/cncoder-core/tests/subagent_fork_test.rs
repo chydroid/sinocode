@@ -56,8 +56,7 @@ fn test_subagent_config_serde_roundtrip() {
     };
 
     let json = serde_json::to_string(&original).expect("序列化失败");
-    let deserialized: SubagentConfig =
-        serde_json::from_str(&json).expect("反序列化失败");
+    let deserialized: SubagentConfig = serde_json::from_str(&json).expect("反序列化失败");
 
     assert_eq!(deserialized.name, original.name);
     assert_eq!(deserialized.agent_type, original.agent_type);
@@ -158,11 +157,7 @@ async fn test_inline_mode_unaffected_by_worker_command() {
     let sr = result.expect("execute 不应返回 Err，应封装在 SubagentResult 中");
     assert!(!sr.success, "Inline 模式取消后 success 应为 false");
     let err_msg = sr.error.unwrap_or_default();
-    assert!(
-        err_msg.contains("取消"),
-        "错误信息应提示取消: {}",
-        err_msg
-    );
+    assert!(err_msg.contains("取消"), "错误信息应提示取消: {}", err_msg);
     assert!(
         !err_msg.contains("subagent-worker"),
         "Inline 模式不应触发 worker，错误: {}",

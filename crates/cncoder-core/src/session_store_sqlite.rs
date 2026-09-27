@@ -13,8 +13,8 @@
 // =============================================================================
 
 use crate::error::{CoreError, CoreResult};
-use crate::session_store::SessionMetadata;
 use crate::session::SessionStatus;
+use crate::session_store::SessionMetadata;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use std::path::Path;
@@ -37,14 +37,12 @@ impl SqliteIndex {
     /// 启用 WAL 模式以支持并发读取。
     pub fn open(storage_dir: &Path) -> CoreResult<Self> {
         // 确保目录存在
-        std::fs::create_dir_all(storage_dir).map_err(|e| {
-            CoreError::SessionError(format!("创建 SQLite 索引目录失败: {}", e))
-        })?;
+        std::fs::create_dir_all(storage_dir)
+            .map_err(|e| CoreError::SessionError(format!("创建 SQLite 索引目录失败: {}", e)))?;
 
         let db_path = storage_dir.join("sessions.db");
-        let conn = Connection::open(&db_path).map_err(|e| {
-            CoreError::SessionError(format!("打开 SQLite 索引失败: {}", e))
-        })?;
+        let conn = Connection::open(&db_path)
+            .map_err(|e| CoreError::SessionError(format!("打开 SQLite 索引失败: {}", e)))?;
 
         // 启用 WAL 模式（提升并发读性能）
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -109,7 +107,8 @@ impl SqliteIndex {
                 meta.created_at.to_rfc3339(),
                 meta.updated_at.to_rfc3339(),
                 // R4.3b: 改用 serde JSON 序列化（稳定协议），替代不稳定的 Debug 格式
-                serde_json::to_string(&meta.status).unwrap_or_else(|_| format!("{:?}", meta.status)),
+                serde_json::to_string(&meta.status)
+                    .unwrap_or_else(|_| format!("{:?}", meta.status)),
                 meta.model,
                 meta.message_count as i64,
                 meta.parent_session_id,
@@ -160,18 +159,22 @@ impl SqliteIndex {
                 let parent_session_id: Option<String> = row.get(7)?;
 
                 let created_at: DateTime<Utc> = DateTime::parse_from_rfc3339(&created_at_str)
-                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(
-                        2,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    ))?
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?
                     .with_timezone(&Utc);
                 let updated_at: DateTime<Utc> = DateTime::parse_from_rfc3339(&updated_at_str)
-                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(
-                        3,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    ))?
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            3,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?
                     .with_timezone(&Utc);
                 let status = parse_status(&status_str);
 
@@ -359,7 +362,8 @@ mod tests {
         // 第一次连接写入
         {
             let idx = SqliteIndex::open(dir.path()).unwrap();
-            idx.upsert(&make_meta("persist-1", Some("持久化测试"), 0)).unwrap();
+            idx.upsert(&make_meta("persist-1", Some("持久化测试"), 0))
+                .unwrap();
         }
 
         // 第二次连接应能读到
@@ -376,8 +380,14 @@ mod tests {
     fn test_parse_status_all_variants() {
         assert!(matches!(parse_status("New"), SessionStatus::New));
         assert!(matches!(parse_status("Running"), SessionStatus::Running));
-        assert!(matches!(parse_status("WaitingForUser"), SessionStatus::WaitingForUser));
-        assert!(matches!(parse_status("Completed"), SessionStatus::Completed));
+        assert!(matches!(
+            parse_status("WaitingForUser"),
+            SessionStatus::WaitingForUser
+        ));
+        assert!(matches!(
+            parse_status("Completed"),
+            SessionStatus::Completed
+        ));
         assert!(matches!(parse_status("Error"), SessionStatus::Error));
         // 未知值回退为 New
         assert!(matches!(parse_status("Garbage"), SessionStatus::New));

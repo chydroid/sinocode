@@ -38,7 +38,6 @@ pub enum ProviderHealthState {
     Dead,
 }
 
-
 /// 单个 Provider 的健康记录
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderHealthRecord {
@@ -203,9 +202,7 @@ fn cleanup_stale_providers(reg: &mut HashMap<String, ProviderHealthRecord>) {
 /// - 若处于 Dead 状态（冷却期已过才能调用），恢复为 Healthy
 pub fn record_success(provider_key: &str) {
     let mut reg = lock_registry();
-    let record = reg
-        .entry(provider_key.to_string())
-        .or_default();
+    let record = reg.entry(provider_key.to_string()).or_default();
 
     record.consecutive_failures = 0;
     record.consecutive_successes = record.consecutive_successes.saturating_add(1);
@@ -232,10 +229,7 @@ pub fn record_success(provider_key: &str) {
             record.state = ProviderHealthState::Healthy;
             record.cooldown_until_unix = 0;
             record.consecutive_successes = 0;
-            info!(
-                "Provider {} 冷却期后探测成功，恢复健康",
-                provider_key
-            );
+            info!("Provider {} 冷却期后探测成功，恢复健康", provider_key);
         }
     }
 
@@ -251,9 +245,7 @@ pub fn record_success(provider_key: &str) {
 /// - 冷却期过后自动转为 Degraded（由 should_skip_provider 计算）
 pub fn record_failure(provider_key: &str) {
     let mut reg = lock_registry();
-    let record = reg
-        .entry(provider_key.to_string())
-        .or_default();
+    let record = reg.entry(provider_key.to_string()).or_default();
 
     record.consecutive_failures = record.consecutive_failures.saturating_add(1);
     record.consecutive_successes = 0;
@@ -564,7 +556,10 @@ mod tests {
         record_failure("provider_a");
 
         assert!(should_skip_provider("provider_a"));
-        assert!(!should_skip_provider("provider_b"), "provider B 不应受 A 影响");
+        assert!(
+            !should_skip_provider("provider_b"),
+            "provider B 不应受 A 影响"
+        );
     }
 
     #[test]
@@ -655,11 +650,7 @@ mod tests {
                 reg.insert(key, record);
             }
             cleanup_stale_providers(&mut reg);
-            assert_eq!(
-                reg.len(),
-                MAX_HEALTHY_PROVIDERS - 1,
-                "未超阈值不应触发清理"
-            );
+            assert_eq!(reg.len(), MAX_HEALTHY_PROVIDERS - 1, "未超阈值不应触发清理");
         }
     }
 }

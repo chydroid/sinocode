@@ -29,16 +29,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         auto_approve_low_risk: true,
         ..Default::default()
     };
-    println!("Agent Loop 配置: 最大迭代={}, 超时={}s", 
-        agent_config.max_iterations, 
-        agent_config.inference_timeout_secs
+    println!(
+        "Agent Loop 配置: 最大迭代={}, 超时={}s",
+        agent_config.max_iterations, agent_config.inference_timeout_secs
     );
 
     // 4. 展示状态机
     use cncoder_core::agent::AgentState;
     println!("\nAgent 状态机:");
-    println!("  初始状态: {} ({})", AgentState::Idle, AgentState::Idle.is_terminal());
-    println!("  推理状态: {} (活跃: {})", AgentState::Inferring, AgentState::Inferring.is_active());
+    println!(
+        "  初始状态: {} ({})",
+        AgentState::Idle,
+        AgentState::Idle.is_terminal()
+    );
+    println!(
+        "  推理状态: {} (活跃: {})",
+        AgentState::Inferring,
+        AgentState::Inferring.is_active()
+    );
 
     Ok(())
 }

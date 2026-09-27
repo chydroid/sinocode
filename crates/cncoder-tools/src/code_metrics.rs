@@ -246,10 +246,18 @@ pub struct HealthCheckConfig {
     pub exclude_dirs: Vec<String>,
 }
 
-fn default_true() -> bool { true }
-fn default_max_fn_length() -> usize { 50 }
-fn default_max_complexity() -> usize { 15 }
-fn default_max_nesting() -> usize { 4 }
+fn default_true() -> bool {
+    true
+}
+fn default_max_fn_length() -> usize {
+    50
+}
+fn default_max_complexity() -> usize {
+    15
+}
+fn default_max_nesting() -> usize {
+    4
+}
 fn default_exclude_dirs() -> Vec<String> {
     vec![
         "node_modules".to_string(),
@@ -395,8 +403,7 @@ impl CodeMetricsAnalyzer {
         for file_path in &source_files {
             let content = std::fs::read_to_string(file_path)
                 .map_err(|e| format!("读取文件 {} 失败: {}", file_path.display(), e))?;
-            let lang = detect_language_from_path(file_path)
-                .unwrap_or(MetricsLanguage::Rust);
+            let lang = detect_language_from_path(file_path).unwrap_or(MetricsLanguage::Rust);
             let file_rel = file_path
                 .strip_prefix(path)
                 .unwrap_or(file_path)
@@ -592,7 +599,9 @@ impl CodeMetricsAnalyzer {
                                 found_open = true;
                             }
                             '}' => {
-                                if depth > 0 { depth -= 1; }
+                                if depth > 0 {
+                                    depth -= 1;
+                                }
                                 if depth == 0 && found_open {
                                     lengths.push(j - start + 1);
                                     i = j + 1;
@@ -628,10 +637,12 @@ impl CodeMetricsAnalyzer {
                 }
                 if !found_open {
                     // 单行箭头函数（无花括号）：如 `const f = (x) => x + 1`
-                    if (lang == &MetricsLanguage::JavaScript || lang == &MetricsLanguage::TypeScript)
-                        && line.contains("=>") {
-                            lengths.push(1);
-                        }
+                    if (lang == &MetricsLanguage::JavaScript
+                        || lang == &MetricsLanguage::TypeScript)
+                        && line.contains("=>")
+                    {
+                        lengths.push(1);
+                    }
                     i += 1;
                 }
             } else {
@@ -667,7 +678,9 @@ impl CodeMetricsAnalyzer {
                                 found_open = true;
                             }
                             '}' => {
-                                if depth > 0 { depth -= 1; }
+                                if depth > 0 {
+                                    depth -= 1;
+                                }
                                 if depth == 0 && found_open {
                                     end = j;
                                     break;
@@ -892,7 +905,11 @@ impl CodeMetricsAnalyzer {
             }
             exts
         } else {
-            self.config.file_extensions.iter().map(|s| s.as_str()).collect()
+            self.config
+                .file_extensions
+                .iter()
+                .map(|s| s.as_str())
+                .collect()
         };
 
         self.collect_files_recursive(path, &extensions, &mut files)
@@ -916,7 +933,9 @@ impl CodeMetricsAnalyzer {
             if path.is_dir() {
                 let dir_name = path.file_name().unwrap_or_default().to_string_lossy();
                 // 跳过隐藏目录和排除目录
-                if dir_name.starts_with('.') || self.config.exclude_dirs.contains(&dir_name.to_string()) {
+                if dir_name.starts_with('.')
+                    || self.config.exclude_dirs.contains(&dir_name.to_string())
+                {
                     continue;
                 }
                 if self.config.recursive {
@@ -1125,18 +1144,20 @@ pub fn calculate_complexity(content: &str, lang: &MetricsLanguage) -> usize {
         }
         // match 的每个分支（Rust 的 => 模式）
         if lang == &MetricsLanguage::Rust
-            && trimmed.contains("=>") && !trimmed.starts_with("//") && !trimmed.starts_with("/*") {
-                // 用正则匹配 match arm 模式
-                if arm_re.is_match(trimmed) && !trimmed.contains("->") {
-                    // 排除函数返回类型中的 -> 和闭包
-                    complexity += 1;
-                }
+            && trimmed.contains("=>")
+            && !trimmed.starts_with("//")
+            && !trimmed.starts_with("/*")
+        {
+            // 用正则匹配 match arm 模式
+            if arm_re.is_match(trimmed) && !trimmed.contains("->") {
+                // 排除函数返回类型中的 -> 和闭包
+                complexity += 1;
             }
+        }
 
         // 逻辑运算符 && 和 ||
         // 统计行内逻辑运算符数量（每个额外增加 1）
-        let logical_count = trimmed.matches("&&").count()
-            + trimmed.matches("||").count();
+        let logical_count = trimmed.matches("&&").count() + trimmed.matches("||").count();
         if logical_count > 0 {
             // 排除字符串字面量中的 &&/||
             complexity += logical_count;
@@ -1179,9 +1200,7 @@ pub fn calculate_complexity(content: &str, lang: &MetricsLanguage) -> usize {
 /// `Vec<TodoItem>` 找到的标记列表
 pub fn find_todos(content: &str, file_path: &str) -> Vec<TodoItem> {
     let mut items = Vec::new();
-    let todo_re = regex::Regex::new(
-        r"(?i)(TODO|FIXME|HACK|XXX|NOTE)\s*[:\-]?\s*(.*)"
-    ).unwrap();
+    let todo_re = regex::Regex::new(r"(?i)(TODO|FIXME|HACK|XXX|NOTE)\s*[:\-]?\s*(.*)").unwrap();
 
     for (line_num, line) in content.lines().enumerate() {
         let trimmed = line.trim();
@@ -1198,8 +1217,17 @@ pub fn find_todos(content: &str, file_path: &str) -> Vec<TodoItem> {
             .trim();
 
         if let Some(caps) = todo_re.captures(cleaned) {
-            let todo_type = caps.get(1).expect("TODO regex 保证捕获组1存在").as_str().to_uppercase();
-            let content = caps.get(2).expect("TODO regex 保证捕获组2存在").as_str().trim().to_string();
+            let todo_type = caps
+                .get(1)
+                .expect("TODO regex 保证捕获组1存在")
+                .as_str()
+                .to_uppercase();
+            let content = caps
+                .get(2)
+                .expect("TODO regex 保证捕获组2存在")
+                .as_str()
+                .trim()
+                .to_string();
             items.push(TodoItem {
                 file_path: file_path.to_string(),
                 line: line_num + 1,
@@ -1260,10 +1288,9 @@ pub fn calculate_health_score(
 
     // 嵌套深度扣分（最多 15 分）
     if complexity.max_nesting_depth > 0 {
-        let nesting_penalty = ((complexity.max_nesting_depth as f64
-            / config.max_nesting_threshold as f64)
-            * 15.0)
-            .min(15.0) as u32;
+        let nesting_penalty =
+            ((complexity.max_nesting_depth as f64 / config.max_nesting_threshold as f64) * 15.0)
+                .min(15.0) as u32;
         score = score.saturating_sub(nesting_penalty);
     }
 
@@ -1323,33 +1350,29 @@ fn generate_suggestions(
     if complexity.high_complexity_count > 0 {
         suggestions.push(format!(
             "有 {} 个函数的圈复杂度超过 {}，建议拆分为更小的函数或使用策略模式",
-            complexity.high_complexity_count,
-            config.max_complexity_threshold
+            complexity.high_complexity_count, config.max_complexity_threshold
         ));
     }
 
     if metrics.max_function_length > config.max_function_length_threshold {
         suggestions.push(format!(
             "最长函数为 {} 行，超过 {} 行阈值，建议拆分长函数",
-            metrics.max_function_length,
-            config.max_function_length_threshold
+            metrics.max_function_length, config.max_function_length_threshold
         ));
     }
 
     if complexity.max_nesting_depth > config.max_nesting_threshold {
         suggestions.push(format!(
             "最大嵌套深度为 {}，超过 {} 层阈值，建议使用提前返回（early return）减少嵌套",
-            complexity.max_nesting_depth,
-            config.max_nesting_threshold
+            complexity.max_nesting_depth, config.max_nesting_threshold
         ));
     }
 
     if metrics.total_lines > 0 {
         let comment_ratio = metrics.comment_lines as f64 / metrics.total_lines as f64;
         if comment_ratio < 0.05 {
-            suggestions.push(
-                "注释率过低（<5%），建议为核心逻辑和公共 API 添加文档注释".to_string(),
-            );
+            suggestions
+                .push("注释率过低（<5%），建议为核心逻辑和公共 API 添加文档注释".to_string());
         }
     }
 
@@ -1438,7 +1461,11 @@ pub fn generate_report(
 
     // 标题
     output.push_str("# 代码健康检查报告\n\n");
-    output.push_str(&format!("> **项目**: `{}` | **文件数**: {}\n\n", project_path, scanned_files.len()));
+    output.push_str(&format!(
+        "> **项目**: `{}` | **文件数**: {}\n\n",
+        project_path,
+        scanned_files.len()
+    ));
 
     // 总体评分
     output.push_str("## 总体评分\n\n");
@@ -1487,10 +1514,7 @@ pub fn generate_report(
     if code_metrics.total_lines > 0 {
         let comment_ratio =
             code_metrics.comment_lines as f64 / code_metrics.total_lines as f64 * 100.0;
-        output.push_str(&format!(
-            "> **注释率**: {:.1}%\n\n",
-            comment_ratio
-        ));
+        output.push_str(&format!("> **注释率**: {:.1}%\n\n", comment_ratio));
     }
 
     // 复杂度指标
@@ -2087,11 +2111,26 @@ def process():
 
     #[test]
     fn test_metrics_language_from_str() {
-        assert_eq!(MetricsLanguage::from_str("rust"), Some(MetricsLanguage::Rust));
-        assert_eq!(MetricsLanguage::from_str("RUST"), Some(MetricsLanguage::Rust));
-        assert_eq!(MetricsLanguage::from_str("js"), Some(MetricsLanguage::JavaScript));
-        assert_eq!(MetricsLanguage::from_str("ts"), Some(MetricsLanguage::TypeScript));
-        assert_eq!(MetricsLanguage::from_str("golang"), Some(MetricsLanguage::Go));
+        assert_eq!(
+            MetricsLanguage::from_str("rust"),
+            Some(MetricsLanguage::Rust)
+        );
+        assert_eq!(
+            MetricsLanguage::from_str("RUST"),
+            Some(MetricsLanguage::Rust)
+        );
+        assert_eq!(
+            MetricsLanguage::from_str("js"),
+            Some(MetricsLanguage::JavaScript)
+        );
+        assert_eq!(
+            MetricsLanguage::from_str("ts"),
+            Some(MetricsLanguage::TypeScript)
+        );
+        assert_eq!(
+            MetricsLanguage::from_str("golang"),
+            Some(MetricsLanguage::Go)
+        );
         assert_eq!(MetricsLanguage::from_str("unknown"), None);
     }
 
@@ -2162,7 +2201,11 @@ pub fn complex_fn(x: i32) -> i32 {
         assert!(result.todo_items.iter().any(|t| t.todo_type == "TODO"));
         assert!(result.todo_items.iter().any(|t| t.todo_type == "FIXME"));
         assert!(result.markdown_report.is_some());
-        assert!(result.markdown_report.as_ref().unwrap().contains("代码健康检查报告"));
+        assert!(result
+            .markdown_report
+            .as_ref()
+            .unwrap()
+            .contains("代码健康检查报告"));
     }
 
     #[test]
@@ -2277,7 +2320,10 @@ pub fn add(a: i32, b: i32) -> i32 {
         )
         .unwrap();
 
-        let config = HealthCheckConfig { check_complexity: false, ..Default::default() };
+        let config = HealthCheckConfig {
+            check_complexity: false,
+            ..Default::default()
+        };
         let analyzer = CodeMetricsAnalyzer::new(config);
         let result = analyzer.analyze_project(dir.path()).unwrap();
 
@@ -2300,7 +2346,10 @@ pub fn add(a: i32, b: i32) -> i32 {
         )
         .unwrap();
 
-        let config = HealthCheckConfig { track_todos: false, ..Default::default() };
+        let config = HealthCheckConfig {
+            track_todos: false,
+            ..Default::default()
+        };
         let analyzer = CodeMetricsAnalyzer::new(config);
         let result = analyzer.analyze_project(dir.path()).unwrap();
 
@@ -2317,7 +2366,10 @@ pub fn add(a: i32, b: i32) -> i32 {
         )
         .unwrap();
 
-        let config = HealthCheckConfig { generate_markdown: false, ..Default::default() };
+        let config = HealthCheckConfig {
+            generate_markdown: false,
+            ..Default::default()
+        };
         let analyzer = CodeMetricsAnalyzer::new(config);
         let result = analyzer.analyze_project(dir.path()).unwrap();
 

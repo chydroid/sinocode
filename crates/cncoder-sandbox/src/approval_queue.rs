@@ -96,10 +96,7 @@ impl ApprovalQueue {
             expires_at,
         };
 
-        debug!(
-            "审批请求入队: id={}, ttl={}s",
-            request_id, self.ttl_secs
-        );
+        debug!("审批请求入队: id={}, ttl={}s", request_id, self.ttl_secs);
         self.pending.insert(request_id.clone(), entry);
         PermissionResult::Queued { request_id }
     }
@@ -109,10 +106,7 @@ impl ApprovalQueue {
     /// 将请求从 pending 移到 resolved，并返回是否成功解决。
     pub fn resolve(&mut self, request_id: &str, result: PermissionResult) -> bool {
         if self.pending.remove(request_id).is_some() {
-            debug!(
-                "审批请求已解决: id={}, result={:?}",
-                request_id, result
-            );
+            debug!("审批请求已解决: id={}, result={:?}", request_id, result);
             self.resolved.insert(request_id.to_string(), result);
             true
         } else {
@@ -214,9 +208,8 @@ impl ApprovalQueue {
         }
 
         let entries: Vec<&QueueEntry> = self.pending.values().collect();
-        let data = serde_json::to_string_pretty(&entries).map_err(|e| {
-            std::io::Error::other(format!("序列化审批队列失败: {}", e))
-        })?;
+        let data = serde_json::to_string_pretty(&entries)
+            .map_err(|e| std::io::Error::other(format!("序列化审批队列失败: {}", e)))?;
 
         // 原子写入：先写临时文件再 rename
         let tmp_path = path.with_extension("json.tmp");
@@ -526,9 +519,15 @@ mod tests {
 
     #[test]
     fn test_permission_result_is_pending() {
-        assert!(PermissionResult::Queued { request_id: "x".to_string() }.is_pending());
+        assert!(PermissionResult::Queued {
+            request_id: "x".to_string()
+        }
+        .is_pending());
         assert!(!PermissionResult::Approved { message: None }.is_pending());
-        assert!(!PermissionResult::Denied { reason: "no".to_string() }.is_pending());
+        assert!(!PermissionResult::Denied {
+            reason: "no".to_string()
+        }
+        .is_pending());
         assert!(!PermissionResult::Timeout.is_pending());
     }
 
@@ -546,7 +545,10 @@ mod tests {
         assert!(pending_count() >= 1);
 
         // 解决
-        assert!(resolve(&request_id, PermissionResult::Approved { message: None }));
+        assert!(resolve(
+            &request_id,
+            PermissionResult::Approved { message: None }
+        ));
 
         // 查询
         let check_result = check(&request_id);

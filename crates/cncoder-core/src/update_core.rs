@@ -109,10 +109,7 @@ pub struct GitHubAsset {
 #[allow(clippy::large_enum_variant)]
 pub enum UpdateCheckResult {
     /// 已是最新版本
-    UpToDate {
-        current: String,
-        latest: String,
-    },
+    UpToDate { current: String, latest: String },
     /// 有新版本可用
     UpdateAvailable {
         current: String,
@@ -122,10 +119,7 @@ pub enum UpdateCheckResult {
         asset: GitHubAsset,
     },
     /// 更新已安装（就绪）
-    UpdateInstalled {
-        version: String,
-        path: PathBuf,
-    },
+    UpdateInstalled { version: String, path: PathBuf },
     /// 检查失败
     Error(String),
 }
@@ -237,10 +231,7 @@ impl UpdateManager {
     }
 
     /// 设置下载进度回调
-    pub fn set_progress_callback(
-        &mut self,
-        callback: Arc<dyn Fn(DownloadProgress) + Send + Sync>,
-    ) {
+    pub fn set_progress_callback(&mut self, callback: Arc<dyn Fn(DownloadProgress) + Send + Sync>) {
         self.progress_callback = Some(callback);
     }
 
@@ -261,10 +252,7 @@ impl UpdateManager {
         };
 
         if !response.status().is_success() {
-            return UpdateCheckResult::Error(format!(
-                "GitHub API 返回错误: {}",
-                response.status()
-            ));
+            return UpdateCheckResult::Error(format!("GitHub API 返回错误: {}", response.status()));
         }
 
         let release: GitHubRelease = match response.json().await {
@@ -350,10 +338,12 @@ impl UpdateManager {
         let dest_path = dest_dir.join(&asset.name);
 
         // 确保目标目录存在
-        std::fs::create_dir_all(dest_dir)
-            .map_err(|e| format!("创建下载目录失败: {}", e))?;
+        std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建下载目录失败: {}", e))?;
 
-        info!("开始下载更新: {} -> {:?}", asset.browser_download_url, dest_path);
+        info!(
+            "开始下载更新: {} -> {:?}",
+            asset.browser_download_url, dest_path
+        );
 
         // 发起下载请求
         let response = self
@@ -409,13 +399,17 @@ impl UpdateManager {
 
             if let Some(total) = total_size {
                 let percent = (downloaded as f64 / total as f64) * 100.0;
-                debug!("下载进度: {:.1}% ({}/{})", percent, format_bytes(downloaded), format_bytes(total));
+                debug!(
+                    "下载进度: {:.1}% ({}/{})",
+                    percent,
+                    format_bytes(downloaded),
+                    format_bytes(total)
+                );
             }
         }
 
         // 写入文件
-        std::fs::write(&dest_path, &buffer)
-            .map_err(|e| format!("写入更新文件失败: {}", e))?;
+        std::fs::write(&dest_path, &buffer).map_err(|e| format!("写入更新文件失败: {}", e))?;
 
         info!("更新文件已下载: {:?} ({} bytes)", dest_path, buffer.len());
 
@@ -423,9 +417,11 @@ impl UpdateManager {
     }
 
     /// 验证 SHA256 校验和
-    pub fn verify_checksum(file_path: &std::path::Path, expected_sha256: &str) -> Result<(), String> {
-        let bytes = std::fs::read(file_path)
-            .map_err(|e| format!("读取文件进行校验失败: {}", e))?;
+    pub fn verify_checksum(
+        file_path: &std::path::Path,
+        expected_sha256: &str,
+    ) -> Result<(), String> {
+        let bytes = std::fs::read(file_path).map_err(|e| format!("读取文件进行校验失败: {}", e))?;
 
         let actual = format!("{:x}", Sha256::digest(&bytes));
 
@@ -441,10 +437,7 @@ impl UpdateManager {
     }
 
     /// 执行完整更新流程：检查 -> 下载 -> 校验 -> 安装
-    pub async fn perform_update(
-        &self,
-        download_dir: &std::path::Path,
-    ) -> UpdateCheckResult {
+    pub async fn perform_update(&self, download_dir: &std::path::Path) -> UpdateCheckResult {
         // 1. 检查更新
         let check_result = self.check_for_updates().await;
 
@@ -490,7 +483,10 @@ impl UpdateManager {
     }
 
     /// 下载 SHA256SUMS 文件
-    async fn download_checksums(&self, asset: &GitHubAsset) -> Result<HashMap<String, String>, String> {
+    async fn download_checksums(
+        &self,
+        asset: &GitHubAsset,
+    ) -> Result<HashMap<String, String>, String> {
         let response = self
             .client
             .get(&asset.browser_download_url)
@@ -608,7 +604,11 @@ pub fn estimate_release_update_duration(
     let duration = Duration::from_secs(secs);
     UpdateEstimate {
         duration,
-        summary: format!("预计耗时 {}（文件大小 {}）", format_duration_estimate(duration), format_bytes(asset_size_bytes)),
+        summary: format!(
+            "预计耗时 {}（文件大小 {}）",
+            format_duration_estimate(duration),
+            format_bytes(asset_size_bytes)
+        ),
         should_background: duration >= BACKGROUND_UPDATE_THRESHOLD,
     }
 }
@@ -783,12 +783,30 @@ mod tests {
 
     #[test]
     fn test_format_duration_estimate() {
-        assert_eq!(format_duration_estimate(Duration::from_secs(5)), "不到 15 秒");
-        assert_eq!(format_duration_estimate(Duration::from_secs(30)), "约 30 秒");
-        assert_eq!(format_duration_estimate(Duration::from_secs(60)), "约 1 分钟");
-        assert_eq!(format_duration_estimate(Duration::from_secs(120)), "约 2-3 分钟");
-        assert_eq!(format_duration_estimate(Duration::from_secs(300)), "约 3-6 分钟");
-        assert_eq!(format_duration_estimate(Duration::from_secs(500)), "5 分钟以上");
+        assert_eq!(
+            format_duration_estimate(Duration::from_secs(5)),
+            "不到 15 秒"
+        );
+        assert_eq!(
+            format_duration_estimate(Duration::from_secs(30)),
+            "约 30 秒"
+        );
+        assert_eq!(
+            format_duration_estimate(Duration::from_secs(60)),
+            "约 1 分钟"
+        );
+        assert_eq!(
+            format_duration_estimate(Duration::from_secs(120)),
+            "约 2-3 分钟"
+        );
+        assert_eq!(
+            format_duration_estimate(Duration::from_secs(300)),
+            "约 3-6 分钟"
+        );
+        assert_eq!(
+            format_duration_estimate(Duration::from_secs(500)),
+            "5 分钟以上"
+        );
     }
 
     #[test]
@@ -831,7 +849,10 @@ mod tests {
     #[test]
     fn test_parse_sha256sums_invalid() {
         assert!(parse_sha256sums("not-a-digest  file\n").is_err());
-        assert!(parse_sha256sums("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").is_err());
+        assert!(parse_sha256sums(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+        )
+        .is_err());
     }
 
     #[test]
@@ -908,11 +929,17 @@ mod tests {
     fn test_ignore_version() {
         let mut manager = UpdateManager::new("0.1.100".to_string(), UpdateConfig::default());
         manager.ignore_version("v0.2.0");
-        assert!(manager.config.ignored_versions.contains(&"v0.2.0".to_string()));
+        assert!(manager
+            .config
+            .ignored_versions
+            .contains(&"v0.2.0".to_string()));
         manager.ignore_version("v0.2.0"); // 不重复添加
         assert_eq!(manager.config.ignored_versions.len(), 1);
 
         manager.unignore_version("v0.2.0");
-        assert!(!manager.config.ignored_versions.contains(&"v0.2.0".to_string()));
+        assert!(!manager
+            .config
+            .ignored_versions
+            .contains(&"v0.2.0".to_string()));
     }
 }

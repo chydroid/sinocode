@@ -266,12 +266,10 @@ impl PluginManifest {
         if !path.exists() {
             return Ok(None);
         }
-        let content = std::fs::read_to_string(&path).map_err(|e| {
-            PluginError::Other(format!("读取 plugin.json 失败 {:?}: {}", path, e))
-        })?;
-        let manifest: Self = serde_json::from_str(&content).map_err(|e| {
-            PluginError::Other(format!("解析 plugin.json 失败 {:?}: {}", path, e))
-        })?;
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| PluginError::Other(format!("读取 plugin.json 失败 {:?}: {}", path, e)))?;
+        let manifest: Self = serde_json::from_str(&content)
+            .map_err(|e| PluginError::Other(format!("解析 plugin.json 失败 {:?}: {}", path, e)))?;
         Ok(Some(manifest))
     }
 }
@@ -332,10 +330,7 @@ fn validate_git_url(url: &str) -> PluginResult<()> {
         )));
     }
     if url.contains("..") {
-        return Err(PluginError::Other(format!(
-            "Git URL 包含路径遍历: {}",
-            url
-        )));
+        return Err(PluginError::Other(format!("Git URL 包含路径遍历: {}", url)));
     }
     let lower = url.to_lowercase();
     if lower.starts_with("file://") {
@@ -433,7 +428,8 @@ pub struct MarketplaceConfig {
 impl MarketplaceConfig {
     /// 写入某市场的清单缓存（成功拉取后调用）
     pub fn set_manifest_cache(&mut self, market_name: &str, manifest: MarketplaceManifest) {
-        self.manifest_cache.insert(market_name.to_string(), manifest);
+        self.manifest_cache
+            .insert(market_name.to_string(), manifest);
     }
 
     /// 读取某市场的清单缓存
@@ -442,8 +438,8 @@ impl MarketplaceConfig {
     }
     /// 默认配置路径: ~/.cncoder/marketplaces.json
     pub fn default_path() -> PluginResult<PathBuf> {
-        let home = dirs::home_dir()
-            .ok_or_else(|| PluginError::Other("无法获取用户主目录".to_string()))?;
+        let home =
+            dirs::home_dir().ok_or_else(|| PluginError::Other("无法获取用户主目录".to_string()))?;
         Ok(home.join(".cncoder").join("marketplaces.json"))
     }
 
@@ -474,10 +470,7 @@ impl MarketplaceConfig {
                     );
                     let bak_path = path.with_extension("json.bak");
                     if let Err(rename_err) = std::fs::rename(&path, &bak_path) {
-                        warn!(
-                            "备份损坏的市场配置文件失败 {:?}: {}",
-                            path, rename_err
-                        );
+                        warn!("备份损坏的市场配置文件失败 {:?}: {}", path, rename_err);
                     }
                     Self::with_defaults()
                 })
@@ -564,9 +557,7 @@ impl MarketplaceConfig {
         // 2. 将旧的 claude-official（指向 anthropics/claude-plugins-official）重命名为
         //    anthropic-official，避免与新的默认源重复
         for m in &mut self.marketplaces {
-            if m.name == "claude-official"
-                && m.source == "anthropics/claude-plugins-official"
-            {
+            if m.name == "claude-official" && m.source == "anthropics/claude-plugins-official" {
                 m.name = "anthropic-official".to_string();
                 changed = true;
                 info!("迁移：将旧市场源 claude-official 重命名为 anthropic-official");
@@ -592,7 +583,10 @@ impl MarketplaceConfig {
             if !self.marketplaces.iter().any(|m| m.name == default.name) {
                 self.marketplaces.push(default);
                 changed = true;
-                info!("迁移：补充默认市场源 {}", self.marketplaces.last().unwrap().name);
+                info!(
+                    "迁移：补充默认市场源 {}",
+                    self.marketplaces.last().unwrap().name
+                );
             }
         }
 
@@ -602,11 +596,7 @@ impl MarketplaceConfig {
     /// 添加市场源
     pub fn add(&mut self, source: MarketplaceSource) {
         // 如果同名市场已存在，更新它
-        if let Some(existing) = self
-            .marketplaces
-            .iter_mut()
-            .find(|m| m.name == source.name)
-        {
+        if let Some(existing) = self.marketplaces.iter_mut().find(|m| m.name == source.name) {
             *existing = source;
         } else {
             self.marketplaces.push(source);
@@ -699,10 +689,7 @@ impl MarketplaceClient {
                         // R10-DEEP-024: 极端情况下两次构建都失败（如 TLS 后端不可用），
                         // 记 error 日志后返回默认客户端。默认客户端无超时配置，
                         // 可能在网络挂起时永久阻塞，但至少允许进程启动。
-                        tracing::error!(
-                            "默认 HTTP 客户端也构建失败（{}），网络功能可能不可用",
-                            e2
-                        );
+                        tracing::error!("默认 HTTP 客户端也构建失败（{}），网络功能可能不可用", e2);
                         reqwest::Client::new()
                     })
             });
@@ -819,10 +806,7 @@ impl MarketplaceClient {
             "gitee" => self.fetch_manifest_gitee(source).await,
             "git" => self.fetch_manifest_git(source).await,
             "local" => self.fetch_manifest_local(source).await,
-            other => Err(PluginError::Other(format!(
-                "不支持的市场源类型: {}",
-                other
-            ))),
+            other => Err(PluginError::Other(format!("不支持的市场源类型: {}", other))),
         }
     }
 
@@ -916,17 +900,10 @@ impl MarketplaceClient {
         ];
 
         // 两个候选路径：优先 .claude-plugin/marketplace.json，备选根目录 marketplace.json
-        let paths: Vec<String> = [
-            ".claude-plugin/marketplace.json",
-            "marketplace.json",
-        ]
-        .iter()
-        .flat_map(|p| {
-            mirrors
-                .iter()
-                .map(move |base| format!("{}{}", base, p))
-        })
-        .collect();
+        let paths: Vec<String> = [".claude-plugin/marketplace.json", "marketplace.json"]
+            .iter()
+            .flat_map(|p| mirrors.iter().map(move |base| format!("{}{}", base, p)))
+            .collect();
 
         info!(
             "从 GitHub 拉取市场清单（含国内 CDN fallback）：{}（共 {} 个候选地址）",
@@ -969,7 +946,14 @@ impl MarketplaceClient {
         validate_git_url(&source.url)?;
         let tmp = tempfile::tempdir()?;
         let output = git_clone_with_timeout(
-            &["clone", "--depth", "1", "--branch", &source.branch, &source.url],
+            &[
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                &source.branch,
+                &source.url,
+            ],
             tmp.path(),
         )
         .await?;
@@ -1007,7 +991,9 @@ impl MarketplaceClient {
         &self,
         source: &MarketplaceSource,
     ) -> PluginResult<MarketplaceManifest> {
-        let manifest_path = Path::new(&source.source).join(".claude-plugin").join("marketplace.json");
+        let manifest_path = Path::new(&source.source)
+            .join(".claude-plugin")
+            .join("marketplace.json");
         let path = if manifest_path.exists() {
             manifest_path
         } else {
@@ -1078,7 +1064,14 @@ impl MarketplaceClient {
             _ => {
                 let tmp = tempfile::tempdir()?;
                 let output = git_clone_with_timeout(
-                    &["clone", "--depth", "1", "--branch", &source.branch, &source.url],
+                    &[
+                        "clone",
+                        "--depth",
+                        "1",
+                        "--branch",
+                        &source.branch,
+                        &source.url,
+                    ],
                     tmp.path(),
                 )
                 .await?;
@@ -1098,8 +1091,13 @@ impl MarketplaceClient {
                     }
                 } else {
                     let candidate = tmp.path().join(&entry.path);
-                    let tmp_canonical = tmp.path().canonicalize().unwrap_or_else(|_| tmp.path().to_path_buf());
-                    let candidate_canonical = candidate.canonicalize().unwrap_or_else(|_| candidate.clone());
+                    let tmp_canonical = tmp
+                        .path()
+                        .canonicalize()
+                        .unwrap_or_else(|_| tmp.path().to_path_buf());
+                    let candidate_canonical = candidate
+                        .canonicalize()
+                        .unwrap_or_else(|_| candidate.clone());
                     if !candidate_canonical.starts_with(&tmp_canonical) {
                         return Err(PluginError::Other(format!(
                             "安全的路径遍历检测: entry.path '{}' 逃逸了临时目录",
@@ -1135,11 +1133,8 @@ impl MarketplaceClient {
         validate_git_url(git_url)?;
 
         let tmp = tempfile::tempdir()?;
-        let output = git_clone_with_timeout(
-            &["clone", "--depth", "1", git_url],
-            tmp.path(),
-        )
-        .await?;
+        let output =
+            git_clone_with_timeout(&["clone", "--depth", "1", git_url], tmp.path()).await?;
         if !output.status.success() {
             return Err(PluginError::Other(format!(
                 "git clone 失败: {}",
@@ -1314,10 +1309,7 @@ async fn copy_dir_recursive(src: &Path, dest: &Path) -> PluginResult<()> {
         let file_type = entry.file_type().await?;
         // R4.3d: 拒绝符号链接，防止恶意插件包通过 symlink 进行路径穿越读取敏感文件
         if file_type.is_symlink() {
-            tracing::warn!(
-                "跳过符号链接（潜在路径穿越风险）: {}",
-                src_path.display()
-            );
+            tracing::warn!("跳过符号链接（潜在路径穿越风险）: {}", src_path.display());
             continue;
         }
         if file_type.is_dir() {
@@ -1421,14 +1413,12 @@ fn validate_plugin_name(name: &str) -> PluginResult<()> {
     // Windows 保留设备名检查（CON, PRN, AUX, NUL, COM1-9, LPT1-9）
     // 这些名称在 Windows 上无法作为文件/目录名，会导致安装失败
     let upper = name.to_uppercase();
-    let is_reserved = matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-    ) || upper.starts_with("COM")
-        && upper.len() == 4
-        && upper.as_bytes()[3].is_ascii_digit()
-        && upper.as_bytes()[3] >= b'1'
-        && upper.as_bytes()[3] <= b'9'
+    let is_reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || upper.starts_with("COM")
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] >= b'1'
+            && upper.as_bytes()[3] <= b'9'
         || upper.starts_with("LPT")
             && upper.len() == 4
             && upper.as_bytes()[3].is_ascii_digit()
@@ -1448,7 +1438,11 @@ fn validate_plugin_name(name: &str) -> PluginResult<()> {
 ///
 /// - "user" → ~/.cncoder/skills/{name}/
 /// - "project" → {project_root}/.cncoder/skills/{name}/
-pub fn get_install_dir(scope: &str, skill_name: &str, project_root: Option<&Path>) -> PluginResult<PathBuf> {
+pub fn get_install_dir(
+    scope: &str,
+    skill_name: &str,
+    project_root: Option<&Path>,
+) -> PluginResult<PathBuf> {
     validate_plugin_name(skill_name)?;
     match scope {
         "user" => {
@@ -1457,8 +1451,8 @@ pub fn get_install_dir(scope: &str, skill_name: &str, project_root: Option<&Path
             Ok(home.join(".cncoder").join("skills").join(skill_name))
         }
         "project" => {
-            let root = project_root
-                .ok_or_else(|| PluginError::Other("项目根目录未指定".to_string()))?;
+            let root =
+                project_root.ok_or_else(|| PluginError::Other("项目根目录未指定".to_string()))?;
             Ok(root.join(".cncoder").join("skills").join(skill_name))
         }
         other => Err(PluginError::Other(format!(
@@ -1488,8 +1482,8 @@ pub fn get_plugin_install_dir(
             Ok(home.join(".cncoder").join("plugins").join(plugin_name))
         }
         "project" => {
-            let root = project_root
-                .ok_or_else(|| PluginError::Other("项目根目录未指定".to_string()))?;
+            let root =
+                project_root.ok_or_else(|| PluginError::Other("项目根目录未指定".to_string()))?;
             Ok(root.join(".cncoder").join("plugins").join(plugin_name))
         }
         other => Err(PluginError::Other(format!(
@@ -1780,8 +1774,7 @@ mod tests {
         tokio::fs::write(&config_path, &content).await.unwrap();
 
         let loaded: MarketplaceConfig =
-            serde_json::from_str(&tokio::fs::read_to_string(&config_path).await.unwrap())
-                .unwrap();
+            serde_json::from_str(&tokio::fs::read_to_string(&config_path).await.unwrap()).unwrap();
         // R16-DEEP-029: 默认市场源从 2 个变为 4 个
         assert_eq!(loaded.marketplaces.len(), 4);
     }
@@ -1847,7 +1840,10 @@ mod tests {
         std::fs::write(claude_plugin_dir.join("plugin.json"), "not a json").unwrap();
         // 应返回 Err，而不是静默返回 None
         let result = PluginManifest::load_from_dir(tmp.path());
-        assert!(result.is_err(), "损坏的 plugin.json 应返回 Err，而非静默 None");
+        assert!(
+            result.is_err(),
+            "损坏的 plugin.json 应返回 Err，而非静默 None"
+        );
     }
 
     #[test]
@@ -1879,10 +1875,7 @@ mod tests {
     fn test_get_plugin_install_dir_project() {
         let project_root = Path::new("/tmp/project");
         let dir = get_plugin_install_dir("project", "my-plugin", Some(project_root)).unwrap();
-        assert_eq!(
-            dir,
-            Path::new("/tmp/project/.cncoder/plugins/my-plugin")
-        );
+        assert_eq!(dir, Path::new("/tmp/project/.cncoder/plugins/my-plugin"));
     }
 
     #[test]

@@ -104,7 +104,9 @@ pub struct TrustPolicy {
     pub show_untrusted_warning: bool,
 }
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 impl Default for TrustPolicy {
     fn default() -> Self {
@@ -269,11 +271,7 @@ impl WorkspaceTrustManager {
     }
 
     /// 检查操作是否允许
-    pub fn check_action(
-        &self,
-        workspace_path: &Path,
-        action: &str,
-    ) -> TrustCheckResult {
+    pub fn check_action(&self, workspace_path: &Path, action: &str) -> TrustCheckResult {
         let status = self.get_trust_status(workspace_path);
 
         match status {
@@ -354,10 +352,7 @@ impl WorkspaceTrustManager {
 
     /// 获取当前策略
     pub fn get_policy(&self) -> TrustPolicy {
-        self.policy
-            .read()
-            .map(|p| p.clone())
-            .unwrap_or_default()
+        self.policy.read().map(|p| p.clone()).unwrap_or_default()
     }
 
     /// 获取所有信任记录
@@ -470,8 +465,8 @@ impl WorkspaceTrustManager {
         }
         let content = std::fs::read_to_string(&self.storage_path)
             .map_err(|e| format!("读取信任记录文件失败: {}", e))?;
-        let records: HashMap<String, TrustRecord> = serde_json::from_str(&content)
-            .map_err(|e| format!("解析信任记录失败: {}", e))?;
+        let records: HashMap<String, TrustRecord> =
+            serde_json::from_str(&content).map_err(|e| format!("解析信任记录失败: {}", e))?;
 
         if let Ok(mut r) = self.records.write() {
             *r = records;
@@ -481,8 +476,7 @@ impl WorkspaceTrustManager {
 
     fn save_records(&self) -> Result<(), String> {
         if let Some(parent) = self.storage_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建存储目录失败: {}", e))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建存储目录失败: {}", e))?;
         }
         let records = self.records.read().map_err(|e| format!("{}", e))?;
         let content = serde_json::to_string_pretty(&*records)

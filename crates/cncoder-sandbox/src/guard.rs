@@ -78,7 +78,9 @@ impl SandboxGuard {
             };
             // 是否可询问：命令操作且非破坏性 → 可询问；文件/网络等其他操作保持原硬拒语义
             let is_askable_command = matches!(request.operation, OperationType::CommandExecute)
-                && !self.permission_manager.is_destructive_command(&request.target);
+                && !self
+                    .permission_manager
+                    .is_destructive_command(&request.target);
             if is_askable_command {
                 let reason = match &check_result {
                     ApprovalResult::Denied { reason } => reason.clone(),
@@ -110,9 +112,7 @@ impl SandboxGuard {
             self.audit_logger.log(entry).await;
 
             return match check_result {
-                ApprovalResult::Denied { reason } => {
-                    Err(SandboxError::PermissionDenied(reason))
-                }
+                ApprovalResult::Denied { reason } => Err(SandboxError::PermissionDenied(reason)),
                 _ => Err(SandboxError::PermissionDenied("操作被拒绝".to_string())),
             };
         }
@@ -159,9 +159,7 @@ impl SandboxGuard {
                             let _ = message; // 审批消息仅用于回显，不影响审计记录
                             ApprovalResult::Approved
                         }
-                        PermissionResult::Denied { reason } => {
-                            ApprovalResult::Denied { reason }
-                        }
+                        PermissionResult::Denied { reason } => ApprovalResult::Denied { reason },
                         PermissionResult::Timeout => ApprovalResult::Denied {
                             reason: "审批超时，用户未响应".to_string(),
                         },
@@ -205,9 +203,7 @@ impl SandboxGuard {
             Ok(())
         } else {
             match final_result {
-                ApprovalResult::Denied { reason } => {
-                    Err(SandboxError::PermissionDenied(reason))
-                }
+                ApprovalResult::Denied { reason } => Err(SandboxError::PermissionDenied(reason)),
                 _ => Err(SandboxError::PermissionDenied("操作被拒绝".to_string())),
             }
         }
@@ -303,7 +299,10 @@ mod tests {
         );
         match guard.guard_operation(request).await {
             Err(SandboxError::PermissionDenied(_)) => {}
-            other => panic!("破坏性命令应返回 PermissionDenied（硬拒），实际: {:?}", other),
+            other => panic!(
+                "破坏性命令应返回 PermissionDenied（硬拒），实际: {:?}",
+                other
+            ),
         }
     }
 
@@ -431,9 +430,7 @@ mod tests {
     // =========================================================================
 
     /// 构造一个始终返回指定 PermissionResult 的通知器
-    fn make_notifier(
-        result: PermissionResult,
-    ) -> crate::permission::PermissionNotifier {
+    fn make_notifier(result: PermissionResult) -> crate::permission::PermissionNotifier {
         Box::new(move |_req| {
             let result = result.clone();
             Box::pin(async move { result })
@@ -490,9 +487,11 @@ mod tests {
         let mut guard = SandboxGuard::with_log_dir(test_config(), dir.path().to_path_buf());
 
         // 注入始终批准的通知器
-        guard.permissions_mut().set_notifier(make_notifier(PermissionResult::Approved {
-            message: Some("用户批准".to_string()),
-        }));
+        guard
+            .permissions_mut()
+            .set_notifier(make_notifier(PermissionResult::Approved {
+                message: Some("用户批准".to_string()),
+            }));
 
         // 非严格模式下，未知命令 check_command 返回 Approved（白名单外但非严格模式允许）
         // classify_action 会因 RiskLevel::High 返回 RequiresPermission
@@ -518,9 +517,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut guard = SandboxGuard::with_log_dir(test_config(), dir.path().to_path_buf());
 
-        guard.permissions_mut().set_notifier(make_notifier(PermissionResult::Denied {
-            reason: "用户拒绝执行".to_string(),
-        }));
+        guard
+            .permissions_mut()
+            .set_notifier(make_notifier(PermissionResult::Denied {
+                reason: "用户拒绝执行".to_string(),
+            }));
 
         let request = OperationRequest::new(
             OperationType::CommandExecute,

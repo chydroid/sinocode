@@ -181,18 +181,9 @@ impl CompactionEventTracker {
         let events = self.events.lock().unwrap_or_else(|e| e.into_inner());
 
         let total_compactions = events.len();
-        let total_tokens_saved: u64 = events
-            .iter()
-            .filter_map(|e| e.tokens_saved)
-            .sum();
-        let total_duration_ms: u64 = events
-            .iter()
-            .filter_map(|e| e.duration_ms)
-            .sum();
-        let total_messages_dropped: usize = events
-            .iter()
-            .filter_map(|e| e.messages_dropped)
-            .sum();
+        let total_tokens_saved: u64 = events.iter().filter_map(|e| e.tokens_saved).sum();
+        let total_duration_ms: u64 = events.iter().filter_map(|e| e.duration_ms).sum();
+        let total_messages_dropped: usize = events.iter().filter_map(|e| e.messages_dropped).sum();
         let last_compaction = events.last().cloned();
 
         CompactionStats {
@@ -247,8 +238,7 @@ use std::sync::OnceLock;
 static GLOBAL_TRACKERS: OnceLock<Mutex<std::collections::HashMap<String, CompactionEventTracker>>> =
     OnceLock::new();
 
-fn global_trackers(
-) -> &'static Mutex<std::collections::HashMap<String, CompactionEventTracker>> {
+fn global_trackers() -> &'static Mutex<std::collections::HashMap<String, CompactionEventTracker>> {
     GLOBAL_TRACKERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -261,28 +251,20 @@ pub fn record_global(session_id: &str, event: CompactionEvent) {
     } else {
         session_id
     };
-    let mut trackers = global_trackers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let tracker = trackers
-        .entry(sid.to_string())
-        .or_default();
+    let mut trackers = global_trackers().lock().unwrap_or_else(|e| e.into_inner());
+    let tracker = trackers.entry(sid.to_string()).or_default();
     tracker.record(event);
 }
 
 /// 获取指定会话的压缩统计快照
 pub fn stats_for(session_id: &str) -> Option<CompactionStats> {
-    let trackers = global_trackers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let trackers = global_trackers().lock().unwrap_or_else(|e| e.into_inner());
     trackers.get(session_id).map(|t| t.stats())
 }
 
 /// 获取指定会话的压缩事件历史
 pub fn history_for(session_id: &str) -> Vec<CompactionEvent> {
-    let trackers = global_trackers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let trackers = global_trackers().lock().unwrap_or_else(|e| e.into_inner());
     trackers
         .get(session_id)
         .map(|t| t.history())
@@ -291,9 +273,7 @@ pub fn history_for(session_id: &str) -> Vec<CompactionEvent> {
 
 /// 清除指定会话的压缩事件历史
 pub fn forget(session_id: &str) {
-    let mut trackers = global_trackers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut trackers = global_trackers().lock().unwrap_or_else(|e| e.into_inner());
     trackers.remove(session_id);
 }
 
@@ -397,7 +377,10 @@ mod tests {
     fn test_trigger_display() {
         assert_eq!(CompactionTrigger::ContextLimit.to_string(), "context_limit");
         assert_eq!(CompactionTrigger::Manual.to_string(), "manual");
-        assert_eq!(CompactionTrigger::PayloadTooLarge.to_string(), "payload_too_large");
+        assert_eq!(
+            CompactionTrigger::PayloadTooLarge.to_string(),
+            "payload_too_large"
+        );
         assert_eq!(CompactionTrigger::Forced.to_string(), "forced");
     }
 

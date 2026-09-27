@@ -61,8 +61,7 @@ pub fn ensure_dir(path: impl AsRef<Path>) -> Result<()> {
 /// - JSON 解析失败：返回 `Err`，带路径上下文
 pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> Result<T> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("读取文件失败: {}", path.display()))?;
+    let bytes = std::fs::read(path).with_context(|| format!("读取文件失败: {}", path.display()))?;
     let value: T = serde_json::from_slice(&bytes)
         .with_context(|| format!("解析 JSON 失败: {}", path.display()))?;
     Ok(value)
@@ -77,7 +76,11 @@ pub fn read_json_or_default<T: DeserializeOwned + Default>(path: impl AsRef<Path
     match read_json::<T>(&path) {
         Ok(v) => v,
         Err(e) => {
-            tracing::debug!("[storage] 读取 JSON 失败，使用默认值: {} - {:#}", path.as_ref().display(), e);
+            tracing::debug!(
+                "[storage] 读取 JSON 失败，使用默认值: {} - {:#}",
+                path.as_ref().display(),
+                e
+            );
             T::default()
         }
     }
@@ -98,8 +101,7 @@ pub fn write_json<T: Serialize>(path: impl AsRef<Path>, value: &T) -> Result<()>
     }
     let json = serde_json::to_vec_pretty(value)
         .with_context(|| format!("序列化 JSON 失败: {}", path.display()))?;
-    std::fs::write(path, json)
-        .with_context(|| format!("写入文件失败: {}", path.display()))?;
+    std::fs::write(path, json).with_context(|| format!("写入文件失败: {}", path.display()))?;
     Ok(())
 }
 
@@ -123,12 +125,17 @@ pub fn write_json_atomic<T: Serialize>(path: impl AsRef<Path>, value: &T) -> Res
     ));
     let json = serde_json::to_vec_pretty(value)
         .with_context(|| format!("序列化 JSON 失败: {}", path.display()))?;
-    std::fs::write(&tmp, json)
-        .with_context(|| format!("写入临时文件失败: {}", tmp.display()))?;
+    std::fs::write(&tmp, json).with_context(|| format!("写入临时文件失败: {}", tmp.display()))?;
     // rename 失败时清理临时文件，避免残留碎片
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("重命名临时文件失败: {} -> {}", tmp.display(), path.display()));
+        return Err(e).with_context(|| {
+            format!(
+                "重命名临时文件失败: {} -> {}",
+                tmp.display(),
+                path.display()
+            )
+        });
     }
     Ok(())
 }
@@ -224,11 +231,7 @@ mod tests {
         let result: Result<TestData> = read_json(&path);
         assert!(result.is_err(), "文件不存在应返回错误");
         let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("读取文件失败"),
-            "错误应包含上下文: {}",
-            err
-        );
+        assert!(err.contains("读取文件失败"), "错误应包含上下文: {}", err);
         drop(tmp);
     }
 

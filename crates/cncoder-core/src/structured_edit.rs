@@ -235,10 +235,7 @@ impl StructuredEditor {
     }
 
     /// 执行单个 SEARCH/REPLACE 编辑
-    pub fn apply_search_replace(
-        &self,
-        block: &SearchReplaceBlock,
-    ) -> EditResult {
+    pub fn apply_search_replace(&self, block: &SearchReplaceBlock) -> EditResult {
         // 读取文件
         let content = match std::fs::read_to_string(&block.file_path) {
             Ok(c) => c,
@@ -267,10 +264,7 @@ impl StructuredEditor {
                 return EditResult::failure(
                     "search_replace",
                     &block.file_path,
-                    format!(
-                        "期望 {} 次匹配，但找到 {} 次",
-                        expected, match_count
-                    ),
+                    format!("期望 {} 次匹配，但找到 {} 次", expected, match_count),
                 );
             }
         }
@@ -501,11 +495,7 @@ impl StructuredEditor {
 
         let matches = self.find_matches(&content, anchor, strategy);
         if matches.is_empty() {
-            return EditResult::failure(
-                "insert_after",
-                file_path,
-                "未找到锚点文本".to_string(),
-            );
+            return EditResult::failure("insert_after", file_path, "未找到锚点文本".to_string());
         }
 
         // 在最后一个匹配后插入
@@ -516,9 +506,7 @@ impl StructuredEditor {
             .map(|p| end + p + 1)
             .unwrap_or(content.len());
 
-        let mut new_content = String::with_capacity(
-            content.len() + content_to_insert.len() + 1,
-        );
+        let mut new_content = String::with_capacity(content.len() + content_to_insert.len() + 1);
         new_content.push_str(&content[..insert_pos]);
         new_content.push_str(content_to_insert);
         if !content_to_insert.ends_with('\n') {
@@ -549,11 +537,9 @@ impl StructuredEditor {
                     Some(new_content),
                 )
             }
-            Err(e) => EditResult::failure(
-                "insert_after",
-                file_path,
-                format!("写入文件失败: {}", e),
-            ),
+            Err(e) => {
+                EditResult::failure("insert_after", file_path, format!("写入文件失败: {}", e))
+            }
         }
     }
 
@@ -576,11 +562,7 @@ impl StructuredEditor {
     }
 
     /// 执行 ReplaceFile 操作
-    pub fn apply_replace_file(
-        &self,
-        file_path: &Path,
-        content: &str,
-    ) -> EditResult {
+    pub fn apply_replace_file(&self, file_path: &Path, content: &str) -> EditResult {
         let original = std::fs::read_to_string(file_path).ok();
 
         if self.dry_run {
@@ -606,11 +588,9 @@ impl StructuredEditor {
                     Some(content.to_string()),
                 )
             }
-            Err(e) => EditResult::failure(
-                "replace_file",
-                file_path,
-                format!("写入文件失败: {}", e),
-            ),
+            Err(e) => {
+                EditResult::failure("replace_file", file_path, format!("写入文件失败: {}", e))
+            }
         }
     }
 
@@ -646,10 +626,9 @@ impl StructuredEditor {
                 search,
                 strategy,
             } => self.apply_delete(file_path, search, *strategy),
-            EditOperation::ReplaceFile {
-                file_path,
-                content,
-            } => self.apply_replace_file(file_path, content),
+            EditOperation::ReplaceFile { file_path, content } => {
+                self.apply_replace_file(file_path, content)
+            }
         }
     }
 
@@ -834,10 +813,9 @@ pub fn parse_search_replace_blocks(text: &str) -> Vec<SearchReplaceBlock> {
         .expect("文件路径注释正则表达式硬编码，不应失败");
 
     // 模式1: SEARCH/REPLACE 块格式
-    let search_replace_pattern = regex::Regex::new(
-        r"(?s)<<<<<<< SEARCH\s*\n(.*?)\n?=======\s*\n(.*?)\n?>>>>>>> REPLACE",
-    )
-    .expect("SEARCH/REPLACE 正则表达式硬编码，不应失败");
+    let search_replace_pattern =
+        regex::Regex::new(r"(?s)<<<<<<< SEARCH\s*\n(.*?)\n?=======\s*\n(.*?)\n?>>>>>>> REPLACE")
+            .expect("SEARCH/REPLACE 正则表达式硬编码，不应失败");
 
     // Bug 修复：原实现先收集文本中「所有」路径注释行，最后用最后一个注释路径
     // current_file 套用到所有 SEARCH 块上。当 LLM 输出包含多个文件（每个文件各自
@@ -850,17 +828,14 @@ pub fn parse_search_replace_blocks(text: &str) -> Vec<SearchReplaceBlock> {
         // 找到该块起始位置之前最近的路径注释行
         let block_start = cap.get(0).map(|m| m.start()).unwrap_or(0);
         let prefix = &text[..block_start];
-        let file = file_pattern
-            .captures_iter(prefix)
-            .last()
-            .and_then(|c| {
-                let path = c[1].trim();
-                if path.contains('.') && !path.contains(' ') {
-                    Some(PathBuf::from(path))
-                } else {
-                    None
-                }
-            });
+        let file = file_pattern.captures_iter(prefix).last().and_then(|c| {
+            let path = c[1].trim();
+            if path.contains('.') && !path.contains(' ') {
+                Some(PathBuf::from(path))
+            } else {
+                None
+            }
+        });
 
         if let Some(file) = file {
             blocks.push(SearchReplaceBlock {
@@ -893,10 +868,9 @@ pub fn parse_edit_instructions(text: &str) -> Vec<EditOperation> {
     }
 
     // 解析 diff 格式
-    let diff_pattern = regex::Regex::new(
-        r"(?s)```diff\s*\n(?:---\s+(.+?)\n\+\+\+\s+(.+?)\n)?(.*?)```",
-    )
-    .expect("diff 格式正则表达式硬编码，不应失败");
+    let diff_pattern =
+        regex::Regex::new(r"(?s)```diff\s*\n(?:---\s+(.+?)\n\+\+\+\s+(.+?)\n)?(.*?)```")
+            .expect("diff 格式正则表达式硬编码，不应失败");
 
     for cap in diff_pattern.captures_iter(text) {
         let file_path = cap
@@ -1133,10 +1107,7 @@ new code
     fn test_normalize_whitespace() {
         assert_eq!(normalize_whitespace("hello   world"), "hello world");
         assert_eq!(normalize_whitespace("hello\t\tworld"), "hello world");
-        assert_eq!(
-            normalize_whitespace("hello\nworld"),
-            "hello world"
-        );
+        assert_eq!(normalize_whitespace("hello\nworld"), "hello world");
     }
 
     // ---- 多字节字符回归测试（修复前会 panic）----

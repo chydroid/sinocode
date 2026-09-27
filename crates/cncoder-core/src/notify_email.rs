@@ -12,9 +12,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::OnceLock;
-use tokio::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -572,7 +572,12 @@ impl SmtpConnection {
         if code == expected_code {
             Ok(response)
         } else {
-            Err(format!("期望状态码 {}，实际收到 {}: {}", expected_code, code, response.trim()))
+            Err(format!(
+                "期望状态码 {}，实际收到 {}: {}",
+                expected_code,
+                code,
+                response.trim()
+            ))
         }
     }
 
@@ -612,18 +617,14 @@ impl SmtpConnection {
                 if result.len() >= 5 {
                     let last_line_start = result.rfind('\n').map(|i| i + 1).unwrap_or(0);
                     if let Some(last_line) = result.get(last_line_start..) {
-                        if last_line.len() >= 4
-                            && last_line.as_bytes().get(3) == Some(&b' ')
-                        {
+                        if last_line.len() >= 4 && last_line.as_bytes().get(3) == Some(&b' ') {
                             break;
                         }
                     }
                 }
                 // 如果只有一行或不符合多行特征，也跳出
                 if !result.contains("\n-") && !result.contains("\r\n-") {
-                    if result.len() >= 5
-                        && result.as_bytes().get(3) == Some(&b'-')
-                    {
+                    if result.len() >= 5 && result.as_bytes().get(3) == Some(&b'-') {
                         // 多行响应但还没有结束，继续读取
                         continue;
                     }
@@ -638,10 +639,7 @@ impl SmtpConnection {
 
 /// 解析 SMTP 响应状态码
 fn parse_smtp_code(response: &str) -> u16 {
-    response
-        .get(0..3)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
+    response.get(0..3).and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
 /// 简单的 base64 编码（仅用于 SMTP AUTH，不引入额外依赖）
@@ -709,14 +707,21 @@ fn build_mime_message(
             .collect::<Vec<_>>()
             .join(", ")
     ));
-    msg.push_str(&format!("Subject: =?UTF-8?B?{}?=\r\n", base64_encode(subject)));
+    msg.push_str(&format!(
+        "Subject: =?UTF-8?B?{}?=\r\n",
+        base64_encode(subject)
+    ));
     msg.push_str("MIME-Version: 1.0\r\n");
     msg.push_str(&format!(
         "Content-Type: multipart/alternative; boundary=\"{}\"\r\n",
         boundary
     ));
     msg.push_str("Date: ");
-    msg.push_str(&chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S +0000").to_string());
+    msg.push_str(
+        &chrono::Utc::now()
+            .format("%a, %d %b %Y %H:%M:%S +0000")
+            .to_string(),
+    );
     msg.push_str("\r\n");
     msg.push_str("Message-ID: <");
     msg.push_str(&Uuid::new_v4().to_string());
@@ -901,10 +906,7 @@ impl EmailNotifier {
         // 所有重试均失败
         notification.status = NotificationStatus::Failed;
         self.total_failed += 1;
-        error!(
-            "邮件通知发送最终失败 [{}]: {}",
-            notification_id, last_error
-        );
+        error!("邮件通知发送最终失败 [{}]: {}", notification_id, last_error);
         Err(last_error)
     }
 
@@ -915,10 +917,7 @@ impl EmailNotifier {
         result: &str,
     ) -> Result<(), String> {
         let subject = format!("[CnCoder] 任务完成: {}", task_name);
-        let body = format!(
-            "任务「{}」已成功完成。\n\n结果:\n{}",
-            task_name, result
-        );
+        let body = format!("任务「{}」已成功完成。\n\n结果:\n{}", task_name, result);
         let notification = EmailNotification::new(
             NotificationType::TaskCompleted,
             vec![],
@@ -930,16 +929,9 @@ impl EmailNotifier {
     }
 
     /// 发送任务失败通知
-    pub async fn notify_task_failed(
-        &mut self,
-        task_name: &str,
-        error: &str,
-    ) -> Result<(), String> {
+    pub async fn notify_task_failed(&mut self, task_name: &str, error: &str) -> Result<(), String> {
         let subject = format!("[CnCoder] 任务失败: {}", task_name);
-        let body = format!(
-            "任务「{}」执行失败。\n\n错误信息:\n{}",
-            task_name, error
-        );
+        let body = format!("任务「{}」执行失败。\n\n错误信息:\n{}", task_name, error);
         let notification = EmailNotification::new(
             NotificationType::TaskFailed,
             vec![],
@@ -951,11 +943,7 @@ impl EmailNotifier {
     }
 
     /// 发送错误告警
-    pub async fn notify_error(
-        &mut self,
-        error_type: &str,
-        context: &str,
-    ) -> Result<(), String> {
+    pub async fn notify_error(&mut self, error_type: &str, context: &str) -> Result<(), String> {
         let subject = format!("[CnCoder] 错误告警: {}", error_type);
         let body = format!(
             "系统检测到错误。\n\n错误类型: {}\n上下文:\n{}",
@@ -972,15 +960,9 @@ impl EmailNotifier {
     }
 
     /// 发送 Overnight 完成通知
-    pub async fn notify_overnight_complete(
-        &mut self,
-        stats: &str,
-    ) -> Result<(), String> {
+    pub async fn notify_overnight_complete(&mut self, stats: &str) -> Result<(), String> {
         let subject = "[CnCoder] Overnight 任务完成".to_string();
-        let body = format!(
-            "Overnight 模式下的任务已完成。\n\n统计信息:\n{}",
-            stats
-        );
+        let body = format!("Overnight 模式下的任务已完成。\n\n统计信息:\n{}", stats);
         let notification = EmailNotification::new(
             NotificationType::OvernightComplete,
             vec![],
@@ -1110,7 +1092,9 @@ static EMAIL_NOTIFIER: OnceLock<Mutex<EmailNotifier>> = OnceLock::new();
 /// # Panics
 /// 如果未初始化则 panic。
 pub fn global_email_notifier() -> &'static Mutex<EmailNotifier> {
-    EMAIL_NOTIFIER.get().expect("Email 通知器未初始化，请先调用 init_email_notifier")
+    EMAIL_NOTIFIER
+        .get()
+        .expect("Email 通知器未初始化，请先调用 init_email_notifier")
 }
 
 /// 初始化全局 Email 通知器
@@ -1154,34 +1138,16 @@ mod tests {
 
     #[test]
     fn test_notification_type_display_name() {
-        assert_eq!(
-            NotificationType::TaskCompleted.display_name(),
-            "任务完成"
-        );
-        assert_eq!(
-            NotificationType::TaskFailed.display_name(),
-            "任务失败"
-        );
-        assert_eq!(
-            NotificationType::ErrorAlert.display_name(),
-            "错误告警"
-        );
+        assert_eq!(NotificationType::TaskCompleted.display_name(), "任务完成");
+        assert_eq!(NotificationType::TaskFailed.display_name(), "任务失败");
+        assert_eq!(NotificationType::ErrorAlert.display_name(), "错误告警");
         assert_eq!(
             NotificationType::OvernightComplete.display_name(),
             "Overnight 完成"
         );
-        assert_eq!(
-            NotificationType::UpdateAvailable.display_name(),
-            "更新可用"
-        );
-        assert_eq!(
-            NotificationType::DailySummary.display_name(),
-            "每日摘要"
-        );
-        assert_eq!(
-            NotificationType::Custom.display_name(),
-            "自定义通知"
-        );
+        assert_eq!(NotificationType::UpdateAvailable.display_name(), "更新可用");
+        assert_eq!(NotificationType::DailySummary.display_name(), "每日摘要");
+        assert_eq!(NotificationType::Custom.display_name(), "自定义通知");
     }
 
     #[test]
@@ -1212,12 +1178,12 @@ mod tests {
         let hist = notifier.sent_history();
         assert_eq!(hist.len(), MAX_SENT_HISTORY, "历史记录不应超过上限");
         // 最旧的应被丢弃：最新一条的主题应是最后写入的
-        assert_eq!(hist.last().unwrap().subject, format!("主题 {}", MAX_SENT_HISTORY + 99));
-        // 最古老被丢弃：第一条不应是最初写入的
         assert_eq!(
-            hist.first().unwrap().subject,
-            format!("主题 {}", 100)
+            hist.last().unwrap().subject,
+            format!("主题 {}", MAX_SENT_HISTORY + 99)
         );
+        // 最古老被丢弃：第一条不应是最初写入的
+        assert_eq!(hist.first().unwrap().subject, format!("主题 {}", 100));
     }
 
     #[test]
@@ -1278,7 +1244,10 @@ mod tests {
         );
 
         assert!(!notification.id.is_empty());
-        assert_eq!(notification.notification_type, NotificationType::TaskCompleted);
+        assert_eq!(
+            notification.notification_type,
+            NotificationType::TaskCompleted
+        );
         assert_eq!(notification.recipients.len(), 1);
         assert_eq!(notification.subject, "测试主题");
         assert_eq!(notification.body_text, "测试正文");

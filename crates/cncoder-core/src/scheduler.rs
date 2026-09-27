@@ -81,10 +81,7 @@ pub enum SchedulerEvent {
 pub fn parse_cron(expression: &str) -> Result<CronSchedule, String> {
     let parts: Vec<&str> = expression.split_whitespace().collect();
     if parts.len() != 5 {
-        return Err(format!(
-            "Cron 表达式需要5个字段，当前有{}个",
-            parts.len()
-        ));
+        return Err(format!("Cron 表达式需要5个字段，当前有{}个", parts.len()));
     }
 
     Ok(CronSchedule {
@@ -132,18 +129,14 @@ fn parse_cron_field(field: &str, min: u32, max: u32) -> Result<CronField, String
         if parts.len() != 2 {
             return Err("无效的步长表达式".to_string());
         }
-        let step: u32 = parts[1]
-            .parse()
-            .map_err(|_| "无效的步长".to_string())?;
+        let step: u32 = parts[1].parse().map_err(|_| "无效的步长".to_string())?;
         if step == 0 {
             return Err("步长不能为 0".to_string());
         }
         let start = if parts[0] == "*" {
             min
         } else {
-            let s: u32 = parts[0]
-                .parse()
-                .map_err(|_| "无效的起始值".to_string())?;
+            let s: u32 = parts[0].parse().map_err(|_| "无效的起始值".to_string())?;
             check_range(s)?;
             s
         };
@@ -160,12 +153,8 @@ fn parse_cron_field(field: &str, min: u32, max: u32) -> Result<CronField, String
         if parts.len() != 2 {
             return Err("无效的范围表达式".to_string());
         }
-        let start: u32 = parts[0]
-            .parse()
-            .map_err(|_| "无效的范围起始".to_string())?;
-        let end: u32 = parts[1]
-            .parse()
-            .map_err(|_| "无效的范围结束".to_string())?;
+        let start: u32 = parts[0].parse().map_err(|_| "无效的范围起始".to_string())?;
+        let end: u32 = parts[1].parse().map_err(|_| "无效的范围结束".to_string())?;
         check_range(start)?;
         check_range(end)?;
         if start > end {
@@ -211,7 +200,10 @@ impl CronSchedule {
     ///
     /// **BUG-040 修复**：返回 `Option`，无匹配时返回 None（原实现返回 from+7天，
     /// 调用方无法区分"7天后执行"和"7天内无匹配"）。
-    pub fn next_run_after(&self, from: &DateTime<chrono::Local>) -> Option<DateTime<chrono::Local>> {
+    pub fn next_run_after(
+        &self,
+        from: &DateTime<chrono::Local>,
+    ) -> Option<DateTime<chrono::Local>> {
         let mut check = *from;
         // 逐分钟检查。原实现固定只搜索 7 天，这会导致低频 cron 任务（如
         // "0 0 1 * *" 每月的 1 号、"0 30 15 * *" 某一天）在本次触发后若下次
@@ -266,9 +258,15 @@ pub fn parse_interval(s: &str) -> Result<Duration, String> {
     // 使用 checked_mul 防止大数乘法溢出（release 构建下回绕会导致调度时间错误）
     let secs = match unit {
         "s" => num,
-        "m" => num.checked_mul(60).ok_or_else(|| "间隔过大（溢出）".to_string())?,
-        "h" => num.checked_mul(3600).ok_or_else(|| "间隔过大（溢出）".to_string())?,
-        "d" => num.checked_mul(86400).ok_or_else(|| "间隔过大（溢出）".to_string())?,
+        "m" => num
+            .checked_mul(60)
+            .ok_or_else(|| "间隔过大（溢出）".to_string())?,
+        "h" => num
+            .checked_mul(3600)
+            .ok_or_else(|| "间隔过大（溢出）".to_string())?,
+        "d" => num
+            .checked_mul(86400)
+            .ok_or_else(|| "间隔过大（溢出）".to_string())?,
         // P7.3f: unreachable! 改为返回错误，避免未来扩展 unit 时 panic
         _ => return Err(format!("未知的间隔单位: {}（仅支持 s/m/h/d）", unit)),
     };
@@ -293,7 +291,10 @@ pub struct TaskScheduler {
 impl TaskScheduler {
     /// 创建新的任务调度器
     pub fn new() -> Self {
-        Self { tasks: Vec::new(), next_task_seq: 0 }
+        Self {
+            tasks: Vec::new(),
+            next_task_seq: 0,
+        }
     }
 
     /// 添加 cron 任务
@@ -655,12 +656,8 @@ mod tests {
     #[test]
     fn test_scheduler_add_interval_task() {
         let mut scheduler = TaskScheduler::new();
-        let id = scheduler.add_interval_task(
-            "循环审查".to_string(),
-            "5m",
-            "/review".to_string(),
-            None,
-        );
+        let id =
+            scheduler.add_interval_task("循环审查".to_string(), "5m", "/review".to_string(), None);
         assert!(id.is_ok());
         assert_eq!(scheduler.list_tasks().len(), 1);
     }
@@ -689,7 +686,9 @@ mod tests {
     fn test_cron_next_run() {
         let schedule = parse_cron("0 9 * * *").unwrap();
         let now = chrono::Local::now();
-        let next = schedule.next_run_after(&now).expect("应在 7 天内找到下次执行时间");
+        let next = schedule
+            .next_run_after(&now)
+            .expect("应在 7 天内找到下次执行时间");
         assert!(next > now);
         assert_eq!(next.hour(), 9);
         assert_eq!(next.minute(), 0);
@@ -730,7 +729,9 @@ mod tests {
         assert!(task.last_run.is_some());
         // next_run 应已更新为未来时间
         let next_run = task.next_run.as_ref().unwrap();
-        let next = DateTime::parse_from_rfc3339(next_run).unwrap().with_timezone(&Utc);
+        let next = DateTime::parse_from_rfc3339(next_run)
+            .unwrap()
+            .with_timezone(&Utc);
         assert!(next > Utc::now());
     }
 
@@ -806,9 +807,7 @@ mod tests {
 
     #[test]
     fn test_compute_next_run_once() {
-        let schedule = ScheduleMode::Once {
-            delay_seconds: 60,
-        };
+        let schedule = ScheduleMode::Once { delay_seconds: 60 };
         let now = Utc::now();
         let next = SchedulerRunner::compute_next_run(&schedule, &now);
         assert!(next.is_none()); // 一次性任务无下次执行
@@ -872,7 +871,10 @@ mod tests {
             .start_with_interval(
                 move |event| {
                     if let SchedulerEvent::TaskTriggered { command, .. } = event {
-                        triggered_clone.lock().unwrap_or_else(|e| e.into_inner()).push(command);
+                        triggered_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(command);
                     }
                 },
                 1,
@@ -885,10 +887,7 @@ mod tests {
         handle.stop().await;
 
         let triggered = triggered.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(
-            !triggered.is_empty(),
-            "应至少触发一次到期任务"
-        );
+        assert!(!triggered.is_empty(), "应至少触发一次到期任务");
         assert_eq!(triggered[0], "/due");
     }
 }

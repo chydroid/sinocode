@@ -13,9 +13,8 @@
 use std::sync::Arc;
 
 use larksuite_oapi_sdk_rs::{
-    EventDispatcher, LarkClient, RequestOption,
-    error::LarkError,
-    service::im::v1::CreateMessageReqBody,
+    error::LarkError, service::im::v1::CreateMessageReqBody, EventDispatcher, LarkClient,
+    RequestOption,
 };
 use tokio::sync::{mpsc, RwLock};
 use tracing::{error, info, warn};
@@ -97,7 +96,8 @@ impl FeishuBridge {
         if cred_changed {
             self.stop_ws().await;
             if new_cfg.enabled && !new_cfg.app_id.is_empty() && !new_cfg.app_secret.is_empty() {
-                self.rebuild_client(&new_cfg.app_id, &new_cfg.app_secret).await;
+                self.rebuild_client(&new_cfg.app_id, &new_cfg.app_secret)
+                    .await;
                 // 启动 WS 长连接（需要 Arc<Self>）
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
@@ -149,18 +149,17 @@ impl FeishuBridge {
             let g = self.client.read().await;
             g.clone()
         };
-        let client = match client {
-            Some(c) => c,
-            None => {
-                let cfg = self.config.read().await.clone();
-                self.rebuild_client(&cfg.app_id, &cfg.app_secret).await;
-                self.client
-                    .read()
-                    .await
-                    .clone()
-                    .ok_or_else(|| LarkError::Event("feishu client not ready for WS".to_string()))?
-            }
-        };
+        let client =
+            match client {
+                Some(c) => c,
+                None => {
+                    let cfg = self.config.read().await.clone();
+                    self.rebuild_client(&cfg.app_id, &cfg.app_secret).await;
+                    self.client.read().await.clone().ok_or_else(|| {
+                        LarkError::Event("feishu client not ready for WS".to_string())
+                    })?
+                }
+            };
 
         let bridge = Arc::clone(self);
 
@@ -178,7 +177,11 @@ impl FeishuBridge {
                     .and_then(|m| m.get("content"))
                     .and_then(|c| c.as_str())
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-                    .and_then(|j| j.get("text").and_then(|t| t.as_str()).map(|t| t.to_string()))
+                    .and_then(|j| {
+                        j.get("text")
+                            .and_then(|t| t.as_str())
+                            .map(|t| t.to_string())
+                    })
                     .unwrap_or_default();
 
                 // 记下发送者 open_id（设置页「一键回填接收方」用）
@@ -202,7 +205,9 @@ impl FeishuBridge {
                             info!("[feishu] forwarded to agent user_input_tx");
                         }
                     } else {
-                        info!("[feishu] user_input_tx not set, message dropped (agent not waiting)");
+                        info!(
+                            "[feishu] user_input_tx not set, message dropped (agent not waiting)"
+                        );
                     }
                 }
                 Ok(())
@@ -438,9 +443,14 @@ pub async fn test_connection(app_id: &str, app_secret: &str) -> Result<String, S
             .and_then(|v| v.as_i64())
             .map(|s| format!("，token 有效期 {s} 秒"))
             .unwrap_or_default();
-        Ok(format!("飞书凭证校验通过（App ID / App Secret 有效{expire}）"))
+        Ok(format!(
+            "飞书凭证校验通过（App ID / App Secret 有效{expire}）"
+        ))
     } else {
-        let msg = body.get("msg").and_then(|m| m.as_str()).unwrap_or("未知错误");
+        let msg = body
+            .get("msg")
+            .and_then(|m| m.as_str())
+            .unwrap_or("未知错误");
         Err(format!(
             "飞书凭证校验失败：code={code}, msg={msg}\n常见原因：App Secret 复制不全或已重置；应用未发布（需在「版本管理与发布」创建版本并通过审核）"
         ))

@@ -109,8 +109,13 @@ impl ConfidenceLevel {
         }
         // 否定/不确定表达 → Low
         const NEGATIONS: [&str; 7] = [
-            "not high", "not confident", "not certain", "not sure",
-            "no confidence", "unsure", "uncertain",
+            "not high",
+            "not confident",
+            "not certain",
+            "not sure",
+            "no confidence",
+            "unsure",
+            "uncertain",
         ];
         if NEGATIONS.iter().any(|neg| normalized.contains(neg)) {
             return Some(Self::Low);
@@ -121,7 +126,10 @@ impl ConfidenceLevel {
         if normalized.contains("med") || normalized.contains("moderate") {
             return Some(Self::Medium);
         }
-        if normalized.contains("high") || normalized.contains("certain") || normalized.contains("confident") {
+        if normalized.contains("high")
+            || normalized.contains("certain")
+            || normalized.contains("confident")
+        {
             return Some(Self::High);
         }
         // 数值解析
@@ -142,7 +150,13 @@ impl ConfidenceLevel {
         } else {
             value * 10.0
         };
-        Some(if percent < 50.0 { Self::Low } else if percent < 80.0 { Self::Medium } else { Self::High })
+        Some(if percent < 50.0 {
+            Self::Low
+        } else if percent < 80.0 {
+            Self::Medium
+        } else {
+            Self::High
+        })
     }
 
     pub fn as_str(self) -> &'static str {
@@ -158,7 +172,9 @@ impl ConfidenceLevel {
 fn extract_leading_number(s: &str) -> Option<(f64, &str, &str)> {
     let start = s.find(|c: char| c.is_ascii_digit() || c == '.')?;
     let rest = &s[start..];
-    let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(rest.len());
     let token = &rest[..end];
     let value: f64 = token.parse().ok()?;
     Some((value, token, &rest[end..]))
@@ -192,7 +208,10 @@ pub struct HandoffArtifact {
 
 impl HandoffArtifact {
     pub fn brief(findings: impl Into<String>) -> Self {
-        Self { findings: findings.into(), ..Self::default() }
+        Self {
+            findings: findings.into(),
+            ..Self::default()
+        }
     }
 
     pub fn confidence_level(&self) -> Option<ConfidenceLevel> {
@@ -210,19 +229,28 @@ impl HandoffArtifact {
             body.push_str(&format!("Evidence: {}\n", self.evidence.join("; ")));
         }
         if !self.edge_cases_considered.is_empty() {
-            body.push_str(&format!("Edge cases considered: {}\n", self.edge_cases_considered.join("; ")));
+            body.push_str(&format!(
+                "Edge cases considered: {}\n",
+                self.edge_cases_considered.join("; ")
+            ));
         }
         if let Some(validation) = &self.validation {
             body.push_str(&format!("Validation: {validation}\n"));
         }
         if !self.open_questions.is_empty() {
-            body.push_str(&format!("Open questions: {}\n", self.open_questions.join("; ")));
+            body.push_str(&format!(
+                "Open questions: {}\n",
+                self.open_questions.join("; ")
+            ));
         }
         if let Some(confidence) = &self.confidence {
             body.push_str(&format!("Confidence: {confidence}\n"));
         }
         if !self.what_i_did_not_check.is_empty() {
-            body.push_str(&format!("What was not checked: {}\n", self.what_i_did_not_check.join("; ")));
+            body.push_str(&format!(
+                "What was not checked: {}\n",
+                self.what_i_did_not_check.join("; ")
+            ));
         }
         body
     }
@@ -249,7 +277,6 @@ pub enum NodeStatus {
     /// 已跳过
     Skipped,
 }
-
 
 /// 计划节点（增强版：支持 DAG 高级特性）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,7 +369,10 @@ impl PlanNode {
 
     /// 是否为终态
     pub fn is_terminal(&self) -> bool {
-        matches!(self.status, NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Skipped)
+        matches!(
+            self.status,
+            NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Skipped
+        )
     }
 }
 
@@ -387,7 +417,10 @@ impl PlanGraph {
     }
 
     pub fn with_mode(mode: DAGMode) -> Self {
-        Self { mode, ..Self::default() }
+        Self {
+            mode,
+            ..Self::default()
+        }
     }
 
     /// 添加节点
@@ -427,14 +460,13 @@ impl PlanGraph {
 
         // 检查是否会形成环
         if self.would_create_cycle(node_id, dep_id) {
-            warn!(
-                "添加依赖 {} -> {} 会形成环，拒绝",
-                node_id, dep_id
-            );
+            warn!("添加依赖 {} -> {} 会形成环，拒绝", node_id, dep_id);
             return false;
         }
 
-        let node = self.nodes.get_mut(node_id)
+        let node = self
+            .nodes
+            .get_mut(node_id)
             .expect("add_dependency: node_id 已通过 contains_key 检查");
         if !node.dependencies.contains(&dep_id.to_string()) {
             node.dependencies.push(dep_id.to_string());
@@ -486,10 +518,7 @@ impl PlanGraph {
 
     /// 获取所有就绪节点 ID
     pub fn ready_node_ids(&self) -> Vec<String> {
-        self.ready_nodes()
-            .iter()
-            .map(|n| n.id.clone())
-            .collect()
+        self.ready_nodes().iter().map(|n| n.id.clone()).collect()
     }
 
     /// 检查节点的所有依赖是否已完成
@@ -577,10 +606,15 @@ impl PlanGraph {
     ) -> Result<(), String> {
         // 检查节点存在且状态正确
         let (_status, is_gate, _owner) = {
-            let node = self.nodes.get(node_id)
+            let node = self
+                .nodes
+                .get(node_id)
                 .ok_or_else(|| format!("节点不存在: {node_id}"))?;
             if node.status != NodeStatus::Active && node.status != NodeStatus::Ready {
-                return Err(format!("节点 '{node_id}' 状态为 {:?}，无法完成", node.status));
+                return Err(format!(
+                    "节点 '{node_id}' 状态为 {:?}，无法完成",
+                    node.status
+                ));
             }
             if node.owner.as_deref() != Some(actor) && node.owner.is_some() {
                 return Err(format!("'{actor}' 不拥有节点 '{node_id}'"));
@@ -607,7 +641,9 @@ impl PlanGraph {
         }
 
         // 更新节点
-        let node = self.nodes.get_mut(node_id)
+        let node = self
+            .nodes
+            .get_mut(node_id)
             .expect("complete_node: node_id 已通过验证");
         node.status = NodeStatus::Completed;
         node.completed_at = Some(Utc::now());
@@ -630,7 +666,9 @@ impl PlanGraph {
     ) -> Result<Vec<String>, String> {
         // 验证节点
         {
-            let node = self.nodes.get(node_id)
+            let node = self
+                .nodes
+                .get(node_id)
                 .ok_or_else(|| format!("节点不存在: {node_id}"))?;
             if node.is_gate {
                 return Err(format!("Gate 节点 '{node_id}' 不能分解"));
@@ -639,7 +677,10 @@ impl PlanGraph {
                 return Err(format!("节点 '{node_id}' 已分解"));
             }
             if node.status != NodeStatus::Active && node.status != NodeStatus::Ready {
-                return Err(format!("节点 '{node_id}' 状态为 {:?}，无法分解", node.status));
+                return Err(format!(
+                    "节点 '{node_id}' 状态为 {:?}，无法分解",
+                    node.status
+                ));
             }
             if node.owner.as_deref() != Some(actor) && node.owner.is_some() {
                 return Err(format!("'{actor}' 不拥有节点 '{node_id}'"));
@@ -706,7 +747,9 @@ impl PlanGraph {
         };
 
         // 翻转父节点为复合节点
-        let node = trial.nodes.get_mut(node_id)
+        let node = trial
+            .nodes
+            .get_mut(node_id)
             .expect("expand_node: node_id 已通过验证");
         node.expanded = true;
         node.status = NodeStatus::Pending;
@@ -738,7 +781,9 @@ impl PlanGraph {
         new_nodes: Vec<PlanNode>,
     ) -> Result<Vec<String>, String> {
         let parent = {
-            let gate = self.nodes.get(gate_id)
+            let gate = self
+                .nodes
+                .get(gate_id)
                 .ok_or_else(|| format!("节点不存在: {gate_id}"))?;
             if !gate.is_gate {
                 return Err(format!("节点 '{gate_id}' 不是 Gate"));
@@ -774,7 +819,9 @@ impl PlanGraph {
         }
 
         // 重新排队 Gate
-        let gate = trial.nodes.get_mut(gate_id)
+        let gate = trial
+            .nodes
+            .get_mut(gate_id)
             .expect("inject_from_gate: gate_id 已通过验证");
         gate.status = NodeStatus::Pending;
         gate.owner = None;
@@ -809,9 +856,13 @@ impl PlanGraph {
 
     /// 验证 Deep 模式 Gate 的审计通过
     fn validate_gate_pass(&self, gate_id: &str, artifact: &HandoffArtifact) -> Result<(), String> {
-        let gate = self.nodes.get(gate_id)
+        let gate = self
+            .nodes
+            .get(gate_id)
             .ok_or_else(|| format!("validate_gate_pass: Gate 节点不存在: {gate_id}"))?;
-        let scope: Vec<&PlanNode> = gate.dependencies.iter()
+        let scope: Vec<&PlanNode> = gate
+            .dependencies
+            .iter()
             .filter_map(|id| self.nodes.get(id))
             .filter(|n| !n.is_gate)
             .collect();
@@ -820,7 +871,8 @@ impl PlanGraph {
         }
 
         // 检查：所有审计范围内的节点必须已完成
-        let pending: Vec<&str> = scope.iter()
+        let pending: Vec<&str> = scope
+            .iter()
             .filter(|n| !n.is_done())
             .map(|n| n.id.as_str())
             .collect();
@@ -830,15 +882,15 @@ impl PlanGraph {
 
         // 检查节点 ID 是否在产物中被提及
         let mentions = |id: &str| -> bool {
-            artifact.findings.contains(id)
-                || artifact.open_questions.iter().any(|q| q.contains(id))
+            artifact.findings.contains(id) || artifact.open_questions.iter().any(|q| q.contains(id))
         };
 
         // 低置信度债务检查
-        let low_confidence: Vec<String> = scope.iter()
-            .filter(|n| n.output.as_ref()
-                .and_then(|a| a.confidence_level())
-                == Some(ConfidenceLevel::Low))
+        let low_confidence: Vec<String> = scope
+            .iter()
+            .filter(|n| {
+                n.output.as_ref().and_then(|a| a.confidence_level()) == Some(ConfidenceLevel::Low)
+            })
             .filter(|n| !mentions(&n.id))
             .map(|n| n.id.clone())
             .collect();
@@ -852,27 +904,32 @@ impl PlanGraph {
         // 小范围审计：所有节点必须被提及
         const ENUM_CAP: usize = 20;
         if scope.len() <= ENUM_CAP {
-            let uncovered: Vec<String> = scope.iter()
+            let uncovered: Vec<String> = scope
+                .iter()
                 .filter(|n| !mentions(&n.id))
                 .map(|n| n.id.clone())
                 .collect();
             if !uncovered.is_empty() {
                 return Err(format!(
-                    "Gate 必须提及审计范围内的每个节点: {}", uncovered.join(", ")
+                    "Gate 必须提及审计范围内的每个节点: {}",
+                    uncovered.join(", ")
                 ));
             }
         } else {
             // 大范围审计：非 HIGH 置信度节点必须被提及
-            let uncovered: Vec<String> = scope.iter()
-                .filter(|n| n.output.as_ref()
-                    .and_then(|a| a.confidence_level())
-                    != Some(ConfidenceLevel::High))
+            let uncovered: Vec<String> = scope
+                .iter()
+                .filter(|n| {
+                    n.output.as_ref().and_then(|a| a.confidence_level())
+                        != Some(ConfidenceLevel::High)
+                })
                 .filter(|n| !mentions(&n.id))
                 .map(|n| n.id.clone())
                 .collect();
             if !uncovered.is_empty() {
                 return Err(format!(
-                    "Gate 必须提及非 HIGH 置信度的节点: {}", uncovered.join(", ")
+                    "Gate 必须提及非 HIGH 置信度的节点: {}",
+                    uncovered.join(", ")
                 ));
             }
         }
@@ -882,11 +939,12 @@ impl PlanGraph {
 
     /// 获取低置信度已完成节点 ID 列表
     pub fn low_confidence_done_ids(&self) -> Vec<String> {
-        self.nodes.values()
+        self.nodes
+            .values()
             .filter(|n| n.is_done() && !n.is_gate)
-            .filter(|n| n.output.as_ref()
-                .and_then(|a| a.confidence_level())
-                == Some(ConfidenceLevel::Low))
+            .filter(|n| {
+                n.output.as_ref().and_then(|a| a.confidence_level()) == Some(ConfidenceLevel::Low)
+            })
             .map(|n| n.id.clone())
             .collect()
     }
@@ -904,29 +962,38 @@ impl PlanGraph {
             indegree.entry(id.as_str()).or_insert(0);
         }
         for node in self.nodes.values() {
-            let unique_deps: HashSet<&str> = node.dependencies.iter()
+            let unique_deps: HashSet<&str> = node
+                .dependencies
+                .iter()
                 .map(String::as_str)
                 .filter(|dep| known.contains(dep))
                 .collect();
             *indegree.entry(node.id.as_str()).or_insert(0) += unique_deps.len();
         }
-        let mut queue: Vec<&str> = indegree.iter()
+        let mut queue: Vec<&str> = indegree
+            .iter()
             .filter_map(|(id, deg)| (*deg == 0).then_some(*id))
             .collect();
         queue.sort_unstable();
         let mut visited = HashSet::new();
         while let Some(id) = queue.pop() {
-            if !visited.insert(id) { continue; }
+            if !visited.insert(id) {
+                continue;
+            }
             for node in self.nodes.values() {
                 if node.dependencies.iter().any(|dep| dep == id) {
                     if let Some(deg) = indegree.get_mut(node.id.as_str()) {
                         *deg = deg.saturating_sub(1);
-                        if *deg == 0 { queue.push(node.id.as_str()); }
+                        if *deg == 0 {
+                            queue.push(node.id.as_str());
+                        }
                     }
                 }
             }
         }
-        let mut leftover: Vec<String> = self.nodes.keys()
+        let mut leftover: Vec<String> = self
+            .nodes
+            .keys()
             .filter(|id| !visited.contains(id.as_str()))
             .cloned()
             .collect();
@@ -936,19 +1003,29 @@ impl PlanGraph {
 
     /// 确保 Deep 模式根 Gate 存在
     pub fn ensure_root_gate(&mut self) {
-        if !self.mode.requires_gates() { return; }
-        let root_ids: Vec<String> = self.nodes.values()
+        if !self.mode.requires_gates() {
+            return;
+        }
+        let root_ids: Vec<String> = self
+            .nodes
+            .values()
             .filter(|n| n.parent.is_none() && !n.is_gate)
             .map(|n| n.id.clone())
             .collect();
-        if root_ids.is_empty() { return; }
+        if root_ids.is_empty() {
+            return;
+        }
 
-        let existing = self.nodes.values()
+        let existing = self
+            .nodes
+            .values()
             .find(|n| n.is_gate && n.parent.is_none())
             .map(|n| n.id.clone());
 
         if let Some(gate_id) = existing {
-            let gate = self.nodes.get_mut(&gate_id)
+            let gate = self
+                .nodes
+                .get_mut(&gate_id)
                 .expect("ensure_root_gate: gate_id 来自 nodes.values() 查找，必定存在");
             for id in root_ids {
                 if !gate.dependencies.contains(&id) {
@@ -960,10 +1037,16 @@ impl PlanGraph {
                 gate.owner = None;
             }
         } else {
-            let all_code = self.nodes.values()
+            let all_code = self
+                .nodes
+                .values()
                 .filter(|n| n.parent.is_none() && !n.is_gate)
                 .all(|n| matches!(n.action, NodeAction::Implement | NodeAction::Fix));
-            let gate_kind = if all_code { NodeAction::Verify } else { NodeAction::Critique };
+            let gate_kind = if all_code {
+                NodeAction::Verify
+            } else {
+                NodeAction::Critique
+            };
             let gate_id = "plan::root_gate".to_string();
             let content = match gate_kind {
                 NodeAction::Verify => "最终计划验证：运行整个计划的验收检查。如有失败，注入修复节点。".into(),
@@ -998,9 +1081,7 @@ impl PlanGraph {
         while let Some(current) = queue.pop() {
             let mut to_block: Vec<String> = Vec::new();
             for (id, node) in &self.nodes {
-                if node.status == NodeStatus::Pending
-                    && node.dependencies.contains(&current)
-                {
+                if node.status == NodeStatus::Pending && node.dependencies.contains(&current) {
                     to_block.push(id.clone());
                 }
             }
@@ -1072,8 +1153,10 @@ impl PlanGraph {
             if node.is_gate {
                 summary.gates += 1;
             }
-            if node.is_done() && !node.is_gate
-                && node.output.as_ref().and_then(|a| a.confidence_level()) == Some(ConfidenceLevel::Low)
+            if node.is_done()
+                && !node.is_gate
+                && node.output.as_ref().and_then(|a| a.confidence_level())
+                    == Some(ConfidenceLevel::Low)
             {
                 summary.low_confidence += 1;
             }
@@ -1359,7 +1442,10 @@ mod tests {
     fn test_plan_graph_add_node() {
         let mut graph = PlanGraph::new();
         assert!(graph.add_node(make_node("n1", NodeAction::Explore)));
-        assert!(!graph.add_node(make_node("n1", NodeAction::Explore)), "重复添加应失败");
+        assert!(
+            !graph.add_node(make_node("n1", NodeAction::Explore)),
+            "重复添加应失败"
+        );
         assert_eq!(graph.nodes.len(), 1);
         assert_eq!(graph.version, 1);
     }
@@ -1383,7 +1469,12 @@ mod tests {
         graph.add_node(make_node("n2", NodeAction::Implement));
 
         assert!(graph.add_dependency("n2", "n1"));
-        assert!(graph.nodes.get("n2").unwrap().dependencies.contains(&"n1".to_string()));
+        assert!(graph
+            .nodes
+            .get("n2")
+            .unwrap()
+            .dependencies
+            .contains(&"n1".to_string()));
     }
 
     #[test]
@@ -1500,7 +1591,11 @@ mod tests {
         graph.add_node(make_node("a", NodeAction::Explore));
         graph.add_node(make_node("b", NodeAction::Implement).depends_on("a"));
         graph.add_node(make_node("c", NodeAction::Implement).depends_on("a"));
-        graph.add_node(make_node("d", NodeAction::Verify).depends_on("b").depends_on("c"));
+        graph.add_node(
+            make_node("d", NodeAction::Verify)
+                .depends_on("b")
+                .depends_on("c"),
+        );
 
         graph.initialize();
         graph.mark_active("a");
@@ -1596,8 +1691,14 @@ mod tests {
     fn test_global_add_node_and_dependency() {
         remove_plan("test_global_dep");
         create_plan("test_global_dep");
-        assert!(add_node("test_global_dep", make_node("n1", NodeAction::Explore)));
-        assert!(add_node("test_global_dep", make_node("n2", NodeAction::Implement)));
+        assert!(add_node(
+            "test_global_dep",
+            make_node("n1", NodeAction::Explore)
+        ));
+        assert!(add_node(
+            "test_global_dep",
+            make_node("n2", NodeAction::Implement)
+        ));
         assert!(add_dependency("test_global_dep", "n2", "n1"));
 
         initialize_plan("test_global_dep");
@@ -1611,11 +1712,18 @@ mod tests {
         remove_plan("test_global_mc");
         create_plan("test_global_mc");
         add_node("test_global_mc", make_node("n1", NodeAction::Explore));
-        add_node("test_global_mc", make_node("n2", NodeAction::Implement).depends_on("n1"));
+        add_node(
+            "test_global_mc",
+            make_node("n2", NodeAction::Implement).depends_on("n1"),
+        );
         add_dependency("test_global_mc", "n2", "n1");
 
         initialize_plan("test_global_mc");
-        assert!(mark_completed("test_global_mc", "n1", Some("done".to_string())));
+        assert!(mark_completed(
+            "test_global_mc",
+            "n1",
+            Some("done".to_string())
+        ));
 
         // 注意：mark_completed 需要 Active 状态，但 initialize 后 n1 是 Ready 不是 Active
         // 这里测试直接 mark_completed 在 Pending/Ready 状态会失败
@@ -1667,7 +1775,10 @@ mod tests {
         let a = graph.nodes.get("a").unwrap();
         assert!(!a.expanded, "父节点不应被翻转为复合节点");
         assert_eq!(a.status, NodeStatus::Active, "父节点状态不应被改动");
-        assert_eq!(a.dependencies.iter().filter(|d| **d == "a::child").count(), 0);
+        assert_eq!(
+            a.dependencies.iter().filter(|d| **d == "a::child").count(),
+            0
+        );
         assert_eq!(graph.version, original_version, "失败时版本号不应递增");
     }
 
@@ -1706,7 +1817,10 @@ mod tests {
         assert!(!graph.nodes.contains_key("n1"), "不应残留注入节点");
         let g = graph.nodes.get("g").unwrap();
         assert_eq!(g.status, NodeStatus::Active, "Gate 状态不应被改动");
-        assert!(!g.dependencies.contains(&"n1".to_string()), "Gate 不应新增依赖");
+        assert!(
+            !g.dependencies.contains(&"n1".to_string()),
+            "Gate 不应新增依赖"
+        );
         assert_eq!(graph.version, original_version, "失败时版本号不应递增");
     }
 }

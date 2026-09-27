@@ -27,8 +27,8 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(RwLock::new(None)),
         edit_transaction_callback: None,
-            session_history_searcher: None,
-            skill_loader: None,
+        session_history_searcher: None,
+        skill_loader: None,
         output_callback: Arc::new(RwLock::new(None)),
         allowed_commands: None,
         session_allowed_commands: Arc::new(RwLock::new(std::collections::HashSet::new())),
@@ -53,10 +53,7 @@ async fn test_read_file_with_line_numbers() {
 
     let executor = create_executor(tmp.path());
     let result = executor
-        .execute(
-            "read_file",
-            &serde_json::json!({"file_path": "test.txt"}),
-        )
+        .execute("read_file", &serde_json::json!({"file_path": "test.txt"}))
         .await
         .unwrap();
 
@@ -152,7 +149,11 @@ async fn test_search_files_invalid_regex() {
     let ret = result.unwrap();
     assert!(ret.success, "降级路径应返回成功: {:?}", ret.content);
     let content = ret.content.unwrap();
-    assert!(content.contains("字面量"), "应标注字面量降级提示: {}", content);
+    assert!(
+        content.contains("字面量"),
+        "应标注字面量降级提示: {}",
+        content
+    );
 }
 
 /// 测试所有内置工具已正确注册
@@ -183,11 +184,7 @@ fn test_all_builtin_tools_registered() {
         "list_sessions",
         "read_session_history",
     ] {
-        assert!(
-            tool_names.contains(&expected),
-            "缺少 {} 工具",
-            expected
-        );
+        assert!(tool_names.contains(&expected), "缺少 {} 工具", expected);
     }
 
     // 已删除的工具名不得注册
@@ -391,10 +388,7 @@ async fn test_run_command_basic() {
 
     // 使用跨平台的 echo 命令
     let result = executor
-        .execute(
-            "run_command",
-            &serde_json::json!({"command": "echo hello"}),
-        )
+        .execute("run_command", &serde_json::json!({"command": "echo hello"}))
         .await
         .unwrap();
 
@@ -410,10 +404,7 @@ async fn test_dangerous_command_blocked() {
     let executor = create_executor(tmp.path());
 
     let result = executor
-        .execute(
-            "run_command",
-            &serde_json::json!({"command": "rm -rf /"}),
-        )
+        .execute("run_command", &serde_json::json!({"command": "rm -rf /"}))
         .await
         .unwrap();
 

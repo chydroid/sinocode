@@ -252,12 +252,11 @@ impl PluginCompatLayer {
         }
 
         let content = tokio::fs::read_to_string(&settings_path).await?;
-        let settings: ClaudeCodeSettings = serde_json::from_str(&content).map_err(|e| {
-            PluginError::InvalidConfig {
+        let settings: ClaudeCodeSettings =
+            serde_json::from_str(&content).map_err(|e| PluginError::InvalidConfig {
                 message: format!("解析 settings.json 失败: {}", e),
                 path: settings_path.clone(),
-            }
-        })?;
+            })?;
 
         debug!("加载设置文件: {:?}", settings_path);
         Ok(Some(settings))
@@ -387,7 +386,10 @@ impl PluginCompatLayer {
                     .to_string();
 
                 if entry_path.is_file() {
-                    let ext = entry_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    let ext = entry_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("");
                     match ext {
                         "sh" | "ps1" | "py" | "js" | "ts" => {
                             scripts.push(relative);
@@ -400,7 +402,10 @@ impl PluginCompatLayer {
             }
         }
 
-        debug!("加载 Skill 元数据: {} (路径: {:?})", skill_name, metadata.file_path);
+        debug!(
+            "加载 Skill 元数据: {} (路径: {:?})",
+            skill_name, metadata.file_path
+        );
         Some(Skill {
             metadata,
             // 按需加载：初始加载时不读取正文内容，留空待按需加载
@@ -460,11 +465,10 @@ impl PluginCompatLayer {
         }
 
         let content = tokio::fs::read_to_string(&hooks_path).await?;
-        let hooks_file: HooksFile = serde_json::from_str(&content).map_err(|e| {
-            PluginError::HookParseFailed {
+        let hooks_file: HooksFile =
+            serde_json::from_str(&content).map_err(|e| PluginError::HookParseFailed {
                 reason: format!("解析 hooks.json 失败: {}", e),
-            }
-        })?;
+            })?;
 
         let mut hooks = Vec::new();
         for entry in hooks_file.hooks {
@@ -496,6 +500,8 @@ impl PluginCompatLayer {
             "PreCompact" => HookEvent::PreCompact,
             "PreCheckpoint" => HookEvent::PreCheckpoint,
             "PostRewind" => HookEvent::PostRewind,
+            "PrepareRequest" => HookEvent::PrepareRequest,
+            "FinishTurn" => HookEvent::FinishTurn,
             _ => {
                 return Err(PluginError::HookParseFailed {
                     reason: format!("未知的 Hook 事件类型: {}", entry.event),
@@ -505,7 +511,9 @@ impl PluginCompatLayer {
 
         // 兼容旧格式：command/script → 新格式 HookType::Command
         // 先计算 name，避免部分移动问题
-        let name = entry.command.as_ref()
+        let name = entry
+            .command
+            .as_ref()
             .or(entry.script.as_ref())
             .cloned()
             .unwrap_or_else(|| "unnamed".to_string());
@@ -686,12 +694,11 @@ impl PluginCompatLayer {
         let servers_path = plugin_dir.join("mcp").join("servers.json");
         if servers_path.exists() {
             let content = tokio::fs::read_to_string(&servers_path).await?;
-            let servers_file: McpServersFile = serde_json::from_str(&content).map_err(|e| {
-                PluginError::InvalidConfig {
+            let servers_file: McpServersFile =
+                serde_json::from_str(&content).map_err(|e| PluginError::InvalidConfig {
                     message: format!("解析 mcp/servers.json 失败: {}", e),
                     path: servers_path.clone(),
-                }
-            })?;
+                })?;
             debug!(
                 "从 {:?} 加载 {} 个 MCP 服务器配置",
                 servers_path,
@@ -704,12 +711,11 @@ impl PluginCompatLayer {
         let claude_mcp_path = self.project_root.join(".mcp.json");
         if claude_mcp_path.exists() {
             let content = tokio::fs::read_to_string(&claude_mcp_path).await?;
-            let servers_file: McpServersFile = serde_json::from_str(&content).map_err(|e| {
-                PluginError::InvalidConfig {
+            let servers_file: McpServersFile =
+                serde_json::from_str(&content).map_err(|e| PluginError::InvalidConfig {
                     message: format!("解析 .mcp.json 失败: {}", e),
                     path: claude_mcp_path.clone(),
-                }
-            })?;
+                })?;
             debug!(
                 "从 {:?} (Claude Code 标准格式) 加载 {} 个 MCP 服务器配置",
                 claude_mcp_path,
@@ -722,12 +728,11 @@ impl PluginCompatLayer {
         let cncoder_mcp_path = self.project_root.join(".cncoder").join("mcp.json");
         if cncoder_mcp_path.exists() {
             let content = tokio::fs::read_to_string(&cncoder_mcp_path).await?;
-            let servers_file: McpServersFile = serde_json::from_str(&content).map_err(|e| {
-                PluginError::InvalidConfig {
+            let servers_file: McpServersFile =
+                serde_json::from_str(&content).map_err(|e| PluginError::InvalidConfig {
                     message: format!("解析 .cncoder/mcp.json 失败: {}", e),
                     path: cncoder_mcp_path.clone(),
-                }
-            })?;
+                })?;
             debug!(
                 "从 {:?} 加载 {} 个 MCP 服务器配置",
                 cncoder_mcp_path,
@@ -756,7 +761,10 @@ impl PluginCompatLayer {
         if result.mcp_servers.is_empty() {
             let claude_mcp_path = self.project_root.join(".mcp.json");
             if claude_mcp_path.exists() {
-                match self.load_mcp_servers(&self.project_root.join(".claude")).await {
+                match self
+                    .load_mcp_servers(&self.project_root.join(".claude"))
+                    .await
+                {
                     Ok(servers) => {
                         if !servers.is_empty() {
                             debug!(
@@ -790,8 +798,11 @@ impl PluginCompatLayer {
         // 加载全局 Skills（~/.cncoder/skills/ 和 ~/.claude/skills/），项目级同名 Skill 覆盖全局
         let global_skills = self.load_global_skills().await?;
         if !global_skills.is_empty() {
-            let project_skill_names: std::collections::HashSet<&str> =
-                result.skills.iter().map(|s| s.metadata.name.as_str()).collect();
+            let project_skill_names: std::collections::HashSet<&str> = result
+                .skills
+                .iter()
+                .map(|s| s.metadata.name.as_str())
+                .collect();
             let mut merged = global_skills;
             merged.retain(|s| !project_skill_names.contains(s.metadata.name.as_str()));
             if !merged.is_empty() {
@@ -957,11 +968,10 @@ impl PluginCompatLayer {
 
         debug!("加载全局 Hooks: {:?}", global_hooks_path);
         let content = tokio::fs::read_to_string(&global_hooks_path).await?;
-        let hooks_file: HooksFile = serde_json::from_str(&content).map_err(|e| {
-            PluginError::HookParseFailed {
+        let hooks_file: HooksFile =
+            serde_json::from_str(&content).map_err(|e| PluginError::HookParseFailed {
                 reason: format!("解析全局 hooks.json 失败: {}", e),
-            }
-        })?;
+            })?;
 
         let mut hooks = Vec::new();
         for entry in hooks_file.hooks {
@@ -1051,19 +1061,25 @@ mod tests {
                 fs::create_dir_all(claude_dir.join("mcp")).unwrap();
 
                 // CLAUDE.md
-                fs::write(root.join("CLAUDE.md"), "# Claude Instructions\nUse Rust best practices.").unwrap();
+                fs::write(
+                    root.join("CLAUDE.md"),
+                    "# Claude Instructions\nUse Rust best practices.",
+                )
+                .unwrap();
 
                 // settings.json
                 fs::write(
                     claude_dir.join("settings.json"),
                     r#"{"model": "claude-3", "temperature": 0.7, "max_tokens": 4096}"#,
-                ).unwrap();
+                )
+                .unwrap();
 
                 // rules/rust-style.md
                 fs::write(
                     claude_dir.join("rules").join("rust-style.md"),
                     "# Rust Style\nFollow standard Rust conventions.",
-                ).unwrap();
+                )
+                .unwrap();
 
                 // skills/review/SKILL.md
                 fs::write(
@@ -1081,7 +1097,8 @@ mod tests {
                 fs::write(
                     claude_dir.join("commands").join("commit.md"),
                     "# Commit Command\nGenerate a commit message.",
-                ).unwrap();
+                )
+                .unwrap();
 
                 // mcp/servers.json
                 fs::write(
@@ -1099,19 +1116,25 @@ mod tests {
                 fs::create_dir_all(cncoder_dir.join("mcp")).unwrap();
 
                 // CNCODER.md
-                fs::write(root.join("CNCODER.md"), "# CnCoder Instructions\n中文优先。").unwrap();
+                fs::write(
+                    root.join("CNCODER.md"),
+                    "# CnCoder Instructions\n中文优先。",
+                )
+                .unwrap();
 
                 // settings.json
                 fs::write(
                     cncoder_dir.join("settings.json"),
                     r#"{"model": "cncoder-v1", "temperature": 0.5}"#,
-                ).unwrap();
+                )
+                .unwrap();
 
                 // rules/chinese-style.md
                 fs::write(
                     cncoder_dir.join("rules").join("chinese-style.md"),
                     "# 中文风格\n注释使用中文。",
-                ).unwrap();
+                )
+                .unwrap();
 
                 // skills/deploy/SKILL.md
                 fs::write(
@@ -1123,13 +1146,15 @@ mod tests {
                 fs::write(
                     cncoder_dir.join("hooks").join("hooks.json"),
                     r#"{"hooks": [{"event": "SessionStart", "command": "echo 'session start'"}]}"#,
-                ).unwrap();
+                )
+                .unwrap();
 
                 // commands/build.md
                 fs::write(
                     cncoder_dir.join("commands").join("build.md"),
                     "# Build Command\nBuild the project.",
-                ).unwrap();
+                )
+                .unwrap();
 
                 // mcp/servers.json
                 fs::write(
@@ -1154,25 +1179,29 @@ mod tests {
                 fs::write(
                     claude_dir.join("rules").join("style.md"),
                     "Claude style rule",
-                ).unwrap();
+                )
+                .unwrap();
 
                 // .cncoder/rules/chinese.md
                 fs::write(
                     cncoder_dir.join("rules").join("chinese.md"),
                     "CnCoder 中文规则",
-                ).unwrap();
+                )
+                .unwrap();
 
                 // .claude/hooks/hooks.json
                 fs::write(
                     claude_dir.join("hooks").join("hooks.json"),
                     r#"{"hooks": [{"event": "PreToolUse", "command": "echo claude-hook"}]}"#,
-                ).unwrap();
+                )
+                .unwrap();
 
                 // .cncoder/hooks/hooks.json
                 fs::write(
                     cncoder_dir.join("hooks").join("hooks.json"),
                     r#"{"hooks": [{"event": "SessionStart", "command": "echo cncoder-hook"}]}"#,
-                ).unwrap();
+                )
+                .unwrap();
             }
             "empty" => {
                 // 空目录，无任何插件文件
@@ -1191,7 +1220,10 @@ mod tests {
 
         // 验证项目指令
         assert!(plugin.project_instructions.is_some());
-        assert!(plugin.project_instructions.unwrap().contains("Claude Instructions"));
+        assert!(plugin
+            .project_instructions
+            .unwrap()
+            .contains("Claude Instructions"));
 
         // 验证设置
         assert!(plugin.settings.is_some());
@@ -1230,7 +1262,10 @@ mod tests {
 
         // 验证项目指令
         assert!(plugin.project_instructions.is_some());
-        assert!(plugin.project_instructions.unwrap().contains("CnCoder Instructions"));
+        assert!(plugin
+            .project_instructions
+            .unwrap()
+            .contains("CnCoder Instructions"));
 
         // 验证设置
         assert!(plugin.settings.is_some());
@@ -1255,12 +1290,16 @@ mod tests {
     async fn test_load_all_with_both_dirs() {
         let dir = create_test_dir("both").await;
         let home = tempfile::tempdir().unwrap();
-        let layer = PluginCompatLayer::with_home(dir.path().to_path_buf(), home.path().to_path_buf());
+        let layer =
+            PluginCompatLayer::with_home(dir.path().to_path_buf(), home.path().to_path_buf());
         let plugin = layer.load_all().await.unwrap();
 
         // CNCODER.md 优先于 CLAUDE.md
         assert!(plugin.project_instructions.is_some());
-        assert!(plugin.project_instructions.unwrap().contains("CnCoder instructions"));
+        assert!(plugin
+            .project_instructions
+            .unwrap()
+            .contains("CnCoder instructions"));
 
         // 规则应合并两个目录的
         assert_eq!(plugin.rules.len(), 2);
@@ -1273,7 +1312,8 @@ mod tests {
     async fn test_load_empty_dir() {
         let dir = create_test_dir("empty").await;
         let home = tempfile::tempdir().unwrap();
-        let layer = PluginCompatLayer::with_home(dir.path().to_path_buf(), home.path().to_path_buf());
+        let layer =
+            PluginCompatLayer::with_home(dir.path().to_path_buf(), home.path().to_path_buf());
         let plugin = layer.load_all().await.unwrap();
 
         assert!(plugin.project_instructions.is_none());
@@ -1421,8 +1461,14 @@ mod tests {
         base.merge(other);
 
         // base 优先
-        assert_eq!(base.project_instructions, Some("CnCoder instructions".to_string()));
-        assert_eq!(base.settings.as_ref().unwrap().model, Some("cncoder-v1".to_string()));
+        assert_eq!(
+            base.project_instructions,
+            Some("CnCoder instructions".to_string())
+        );
+        assert_eq!(
+            base.settings.as_ref().unwrap().model,
+            Some("cncoder-v1".to_string())
+        );
         // 规则合并
         assert_eq!(base.rules.len(), 2);
         // MCP 合并，base 优先
@@ -1459,7 +1505,8 @@ mod tests {
         .unwrap();
 
         let home = tempfile::tempdir().unwrap();
-        let layer = PluginCompatLayer::with_home(dir.path().to_path_buf(), home.path().to_path_buf());
+        let layer =
+            PluginCompatLayer::with_home(dir.path().to_path_buf(), home.path().to_path_buf());
         let plugin = layer.load_all().await.unwrap();
         assert_eq!(plugin.mcp_servers.len(), 1);
         assert!(plugin.mcp_servers.contains_key("filesystem"));

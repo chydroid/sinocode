@@ -287,7 +287,8 @@ mod tests {
     #[test]
     fn test_parse_result_in_variant() {
         // 有些错误消息用 "result in" 而非 "resulted in"
-        let err = "maximum context length is 4096 tokens, but the request would result in 8192 tokens";
+        let err =
+            "maximum context length is 4096 tokens, but the request would result in 8192 tokens";
         let info = parse_oversized_error(err).unwrap();
         assert_eq!(info.max_tokens, 4096);
         assert_eq!(info.actual_tokens, 8192);

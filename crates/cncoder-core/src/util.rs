@@ -90,8 +90,7 @@ mod tests {
 
     #[test]
     fn format_error_chain_includes_nested_causes() {
-        let err = anyhow::anyhow!("HTTP 400: invalid argument")
-            .context("provider call failed");
+        let err = anyhow::anyhow!("HTTP 400: invalid argument").context("provider call failed");
         assert_eq!(
             format_error_chain(&err),
             "provider call failed: HTTP 400: invalid argument"

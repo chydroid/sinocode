@@ -10,18 +10,45 @@
 
 /// 形容词列表（中文 + 英文，提供多样性）
 const ADJECTIVES: &[&str] = &[
-    "敏捷", "聪明", "勇敢", "睿智", "灵巧", "勤奋", "专注", "沉静",
-    "热情", "温和", "坚定", "机智", "冷静", "活泼", "谨慎", "果断",
-    "clever", "swift", "brave", "wise", "nimble", "eager", "calm", "bold",
-    "quick", "sharp", "steady", "bright", "keen", "warm", "cool", "solid",
+    "敏捷", "聪明", "勇敢", "睿智", "灵巧", "勤奋", "专注", "沉静", "热情", "温和", "坚定", "机智",
+    "冷静", "活泼", "谨慎", "果断", "clever", "swift", "brave", "wise", "nimble", "eager", "calm",
+    "bold", "quick", "sharp", "steady", "bright", "keen", "warm", "cool", "solid",
 ];
 
 /// 动物列表（中文 + 英文）
 const ANIMALS: &[&str] = &[
-    "水獭", "狐狸", "猎鹰", "海豚", "熊猫", "狼", "鹰", "猫头鹰",
-    "猎豹", "企鹅", "鲸鱼", "松鼠", "兔子", "鹿", "虎", "豹",
-    "otter", "fox", "falcon", "dolphin", "panda", "wolf", "eagle", "owl",
-    "cheetah", "penguin", "whale", "squirrel", "rabbit", "deer", "tiger", "lynx",
+    "水獭",
+    "狐狸",
+    "猎鹰",
+    "海豚",
+    "熊猫",
+    "狼",
+    "鹰",
+    "猫头鹰",
+    "猎豹",
+    "企鹅",
+    "鲸鱼",
+    "松鼠",
+    "兔子",
+    "鹿",
+    "虎",
+    "豹",
+    "otter",
+    "fox",
+    "falcon",
+    "dolphin",
+    "panda",
+    "wolf",
+    "eagle",
+    "owl",
+    "cheetah",
+    "penguin",
+    "whale",
+    "squirrel",
+    "rabbit",
+    "deer",
+    "tiger",
+    "lynx",
 ];
 
 /// 生成一个可记忆的会话名称
@@ -39,12 +66,7 @@ pub fn generate_memorable_name(seed: u64) -> String {
     // 生成 6 位 hex 后缀
     let suffix = format!("{:06x}", seed & 0xFFFFFF);
 
-    format!(
-        "{}-{}-{}",
-        ADJECTIVES[adj_idx],
-        ANIMALS[animal_idx],
-        suffix
-    )
+    format!("{}-{}-{}", ADJECTIVES[adj_idx], ANIMALS[animal_idx], suffix)
 }
 
 /// 从 session_id 生成可记忆的名称
@@ -73,10 +95,7 @@ pub fn memorable_name_from_session_id(session_id: &str) -> String {
 ///
 /// 借鉴 jcode `new_memorable_session_id_avoiding`：
 /// 如果生成的名称已存在于 `used_names` 中，递增 seed 重试。
-pub fn generate_memorable_name_avoiding(
-    session_id: &str,
-    used_names: &[String],
-) -> String {
+pub fn generate_memorable_name_avoiding(session_id: &str, used_names: &[String]) -> String {
     let base_seed = memorable_name_from_session_id(session_id);
     // 如果基础名称不冲突，直接返回
     if !used_names.iter().any(|n| n == &base_seed) {

@@ -95,7 +95,10 @@ pub enum ClientStatus {
 impl ClientStatus {
     /// 是否为活跃状态
     pub fn is_active(&self) -> bool {
-        matches!(self, ClientStatus::Connected | ClientStatus::Idle | ClientStatus::Busy)
+        matches!(
+            self,
+            ClientStatus::Connected | ClientStatus::Idle | ClientStatus::Busy
+        )
     }
 }
 
@@ -169,7 +172,10 @@ pub enum GatewaySessionStatus {
 impl GatewaySessionStatus {
     /// 是否为活跃状态
     pub fn is_active(&self) -> bool {
-        matches!(self, GatewaySessionStatus::Active | GatewaySessionStatus::Shared)
+        matches!(
+            self,
+            GatewaySessionStatus::Active | GatewaySessionStatus::Shared
+        )
     }
 }
 
@@ -466,8 +472,9 @@ impl GatewayManager {
         });
 
         // 清理该客户端的待处理消息
-        self.pending_messages
-            .retain(|msg| msg.source_client_id != client_id && msg.target_client_id.as_deref() != Some(client_id));
+        self.pending_messages.retain(|msg| {
+            msg.source_client_id != client_id && msg.target_client_id.as_deref() != Some(client_id)
+        });
 
         // 清理消息接收追踪
         for receipts in self.message_receipts.values_mut() {
@@ -743,7 +750,8 @@ impl GatewayManager {
         let mut stale_ids: Vec<String> = Vec::new();
 
         for (id, session) in &self.sessions {
-            if let Ok(last_activity) = chrono::DateTime::parse_from_rfc3339(&session.last_activity) {
+            if let Ok(last_activity) = chrono::DateTime::parse_from_rfc3339(&session.last_activity)
+            {
                 let elapsed = (now - last_activity.with_timezone(&Utc)).num_seconds();
                 if elapsed > timeout {
                     stale_ids.push(id.clone());
@@ -915,7 +923,10 @@ impl GatewayManager {
                 result.push(msg);
             } else if is_broadcast || is_session_msg {
                 // 会话/广播消息：检查是否已接收
-                let receipts = self.message_receipts.entry(msg.message_id.clone()).or_default();
+                let receipts = self
+                    .message_receipts
+                    .entry(msg.message_id.clone())
+                    .or_default();
                 if !receipts.contains(client_id) {
                     receipts.insert(client_id.to_string());
                     result.push(msg.clone());
@@ -926,7 +937,9 @@ impl GatewayManager {
                     // 会话消息：检查会话路由中的所有客户端
                     if let Some(sid) = &msg.session_id {
                         if let Some(route_clients) = self.routes.get(sid) {
-                            route_clients.iter().all(|cid| cid == &msg.source_client_id || receipts.contains(cid))
+                            route_clients
+                                .iter()
+                                .all(|cid| cid == &msg.source_client_id || receipts.contains(cid))
                         } else {
                             true
                         }
@@ -935,7 +948,9 @@ impl GatewayManager {
                     }
                 } else {
                     // 广播消息：检查所有已连接客户端（除源外）
-                    self.clients.keys().all(|cid| cid == &msg.source_client_id || receipts.contains(cid))
+                    self.clients
+                        .keys()
+                        .all(|cid| cid == &msg.source_client_id || receipts.contains(cid))
                 };
 
                 if all_received {
@@ -1179,7 +1194,11 @@ mod tests {
     #[test]
     fn test_gateway_message_new() {
         let payload = serde_json::json!({"key": "value"});
-        let msg = GatewayMessage::new("client-1".to_string(), GatewayMessageType::NewMessage, payload.clone());
+        let msg = GatewayMessage::new(
+            "client-1".to_string(),
+            GatewayMessageType::NewMessage,
+            payload.clone(),
+        );
 
         assert!(!msg.message_id.is_empty());
         assert_eq!(msg.source_client_id, "client-1");
@@ -1192,16 +1211,24 @@ mod tests {
 
     #[test]
     fn test_gateway_message_with_target() {
-        let msg = GatewayMessage::new("src".to_string(), GatewayMessageType::Heartbeat, serde_json::json!({}))
-            .with_target("target-1".to_string());
+        let msg = GatewayMessage::new(
+            "src".to_string(),
+            GatewayMessageType::Heartbeat,
+            serde_json::json!({}),
+        )
+        .with_target("target-1".to_string());
 
         assert_eq!(msg.target_client_id, Some("target-1".to_string()));
     }
 
     #[test]
     fn test_gateway_message_with_session() {
-        let msg = GatewayMessage::new("src".to_string(), GatewayMessageType::SessionStateChange, serde_json::json!({}))
-            .with_session("session-1".to_string());
+        let msg = GatewayMessage::new(
+            "src".to_string(),
+            GatewayMessageType::SessionStateChange,
+            serde_json::json!({}),
+        )
+        .with_session("session-1".to_string());
 
         assert_eq!(msg.session_id, Some("session-1".to_string()));
     }
@@ -1264,7 +1291,10 @@ mod tests {
 
         let result = manager.register_client(create_test_client("C3"));
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("已达到最大客户端连接数"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("已达到最大客户端连接数"));
     }
 
     #[test]
@@ -1332,7 +1362,9 @@ mod tests {
         let client_id = client.client_id.clone();
         manager.register_client(client).unwrap();
 
-        manager.update_client_status(&client_id, ClientStatus::Busy).unwrap();
+        manager
+            .update_client_status(&client_id, ClientStatus::Busy)
+            .unwrap();
         let fetched = manager.get_client(&client_id).unwrap();
         assert_eq!(fetched.status, ClientStatus::Busy);
     }
@@ -1386,11 +1418,17 @@ mod tests {
             ..Default::default()
         });
 
-        manager.register_client(create_test_client("Owner")).unwrap();
+        manager
+            .register_client(create_test_client("Owner"))
+            .unwrap();
         let owner_id = manager.list_clients()[0].client_id.clone();
 
-        manager.create_session(create_test_session(&owner_id)).unwrap();
-        manager.create_session(create_test_session(&owner_id)).unwrap();
+        manager
+            .create_session(create_test_session(&owner_id))
+            .unwrap();
+        manager
+            .create_session(create_test_session(&owner_id))
+            .unwrap();
 
         let result = manager.create_session(create_test_session(&owner_id));
         assert!(result.is_err());
@@ -1449,7 +1487,9 @@ mod tests {
             ..Default::default()
         });
 
-        manager.register_client(create_test_client("Owner")).unwrap();
+        manager
+            .register_client(create_test_client("Owner"))
+            .unwrap();
         manager.register_client(create_test_client("P1")).unwrap();
 
         let owner_id = manager.list_clients()[0].client_id.clone();
@@ -1459,7 +1499,12 @@ mod tests {
 
         let p1_id = {
             let clients = manager.list_clients();
-            clients.iter().find(|c| c.client_name == "P1").unwrap().client_id.clone()
+            clients
+                .iter()
+                .find(|c| c.client_name == "P1")
+                .unwrap()
+                .client_id
+                .clone()
         };
 
         let result = manager.share_session(&session_id, &p1_id);
@@ -1528,8 +1573,12 @@ mod tests {
         let owner_id = owner.client_id.clone();
         manager.register_client(owner).unwrap();
 
-        manager.create_session(create_test_session(&owner_id)).unwrap();
-        manager.create_session(create_test_session(&owner_id)).unwrap();
+        manager
+            .create_session(create_test_session(&owner_id))
+            .unwrap();
+        manager
+            .create_session(create_test_session(&owner_id))
+            .unwrap();
 
         let sessions = manager.list_sessions();
         assert_eq!(sessions.len(), 2);
@@ -1546,10 +1595,18 @@ mod tests {
         let session_id = session.session_id.clone();
         manager.create_session(session).unwrap();
 
-        let old_activity = manager.get_session(&session_id).unwrap().last_activity.clone();
+        let old_activity = manager
+            .get_session(&session_id)
+            .unwrap()
+            .last_activity
+            .clone();
         std::thread::sleep(std::time::Duration::from_millis(10));
         manager.touch_session(&session_id).unwrap();
-        let new_activity = manager.get_session(&session_id).unwrap().last_activity.clone();
+        let new_activity = manager
+            .get_session(&session_id)
+            .unwrap()
+            .last_activity
+            .clone();
         assert_ne!(new_activity, old_activity);
     }
 
@@ -1591,8 +1648,12 @@ mod tests {
         let c2_id = c2.client_id.clone();
         manager.register_client(c2).unwrap();
 
-        let msg = GatewayMessage::new(c1_id.clone(), GatewayMessageType::NewMessage, serde_json::json!({"data": "hello"}))
-            .with_target(c2_id.clone());
+        let msg = GatewayMessage::new(
+            c1_id.clone(),
+            GatewayMessageType::NewMessage,
+            serde_json::json!({"data": "hello"}),
+        )
+        .with_target(c2_id.clone());
 
         let result = manager.route_message(msg);
         assert!(result.is_ok());
@@ -1629,8 +1690,12 @@ mod tests {
         manager.create_session(session).unwrap();
         manager.share_session(&session_id, &p1_id).unwrap();
 
-        let msg = GatewayMessage::new(owner_id.clone(), GatewayMessageType::NewMessage, serde_json::json!({}))
-            .with_session(session_id);
+        let msg = GatewayMessage::new(
+            owner_id.clone(),
+            GatewayMessageType::NewMessage,
+            serde_json::json!({}),
+        )
+        .with_session(session_id);
 
         let result = manager.route_message(msg);
         assert!(result.is_ok());
@@ -1685,7 +1750,11 @@ mod tests {
         let c1_id = c1.client_id.clone();
         manager.register_client(c1).unwrap();
 
-        let result = manager.broadcast(&c1_id, GatewayMessageType::SystemNotification, serde_json::json!({}));
+        let result = manager.broadcast(
+            &c1_id,
+            GatewayMessageType::SystemNotification,
+            serde_json::json!({}),
+        );
         // 广播开启、但除源自身外无其他客户端 → 无有效接收者 → 不入队
         assert!(result.is_ok());
         assert_eq!(manager.pending_message_count(), 0);
@@ -1701,7 +1770,11 @@ mod tests {
         let c2 = create_test_client("C2");
         manager.register_client(c2).unwrap();
 
-        let result = manager.broadcast(&c1_id, GatewayMessageType::SystemNotification, serde_json::json!({"msg": "broadcast"}));
+        let result = manager.broadcast(
+            &c1_id,
+            GatewayMessageType::SystemNotification,
+            serde_json::json!({"msg": "broadcast"}),
+        );
         assert!(result.is_ok());
         assert_eq!(manager.pending_message_count(), 1);
     }
@@ -1720,7 +1793,11 @@ mod tests {
         let c2 = create_test_client("C2");
         manager.register_client(c2).unwrap();
 
-        let result = manager.broadcast(&c1_id, GatewayMessageType::SystemNotification, serde_json::json!({}));
+        let result = manager.broadcast(
+            &c1_id,
+            GatewayMessageType::SystemNotification,
+            serde_json::json!({}),
+        );
         assert!(result.is_ok());
         // R13-GW-001修正：广播禁用时无任何有效接收者，消息不应入队，
         // 否则将永久滞留队列并挤占容量。返回成功但入队数为 0。
@@ -1734,7 +1811,11 @@ mod tests {
         let target_id = target.client_id.clone();
         manager.register_client(target).unwrap();
 
-        let result = manager.send_to_client(&target_id, GatewayMessageType::SystemNotification, serde_json::json!({"msg": "hello"}));
+        let result = manager.send_to_client(
+            &target_id,
+            GatewayMessageType::SystemNotification,
+            serde_json::json!({"msg": "hello"}),
+        );
         assert!(result.is_ok());
         assert_eq!(manager.pending_message_count(), 1);
     }
@@ -1750,7 +1831,11 @@ mod tests {
         let session_id = session.session_id.clone();
         manager.create_session(session).unwrap();
 
-        let result = manager.send_to_session(&session_id, GatewayMessageType::NewMessage, serde_json::json!({}));
+        let result = manager.send_to_session(
+            &session_id,
+            GatewayMessageType::NewMessage,
+            serde_json::json!({}),
+        );
         assert!(result.is_ok());
     }
 
@@ -1766,8 +1851,12 @@ mod tests {
         manager.register_client(c2).unwrap();
 
         // 发送点对点消息
-        let msg = GatewayMessage::new(c1_id.clone(), GatewayMessageType::NewMessage, serde_json::json!({"data": "test"}))
-            .with_target(c2_id.clone());
+        let msg = GatewayMessage::new(
+            c1_id.clone(),
+            GatewayMessageType::NewMessage,
+            serde_json::json!({"data": "test"}),
+        )
+        .with_target(c2_id.clone());
         manager.route_message(msg).unwrap();
 
         // C2 轮询应该收到消息
@@ -1796,7 +1885,11 @@ mod tests {
         manager.register_client(c2).unwrap();
 
         // 广播消息
-        let msg = GatewayMessage::new(c1_id.clone(), GatewayMessageType::SystemNotification, serde_json::json!({}));
+        let msg = GatewayMessage::new(
+            c1_id.clone(),
+            GatewayMessageType::SystemNotification,
+            serde_json::json!({}),
+        );
         manager.route_message(msg).unwrap();
 
         // C2 应该收到广播
@@ -1862,7 +1955,9 @@ mod tests {
         let owner_id = owner.client_id.clone();
         manager.register_client(owner).unwrap();
 
-        manager.create_session(create_test_session(&owner_id)).unwrap();
+        manager
+            .create_session(create_test_session(&owner_id))
+            .unwrap();
 
         let stats = manager.get_stats();
         assert_eq!(stats.connected_clients, 1);
@@ -1881,8 +1976,12 @@ mod tests {
         manager.register_client(c2).unwrap();
 
         for _ in 0..5 {
-            let msg = GatewayMessage::new(c1_id.clone(), GatewayMessageType::NewMessage, serde_json::json!({}))
-                .with_target(c2_id.clone());
+            let msg = GatewayMessage::new(
+                c1_id.clone(),
+                GatewayMessageType::NewMessage,
+                serde_json::json!({}),
+            )
+            .with_target(c2_id.clone());
             manager.route_message(msg).unwrap();
         }
 

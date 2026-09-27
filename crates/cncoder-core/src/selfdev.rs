@@ -151,10 +151,7 @@ impl SelfDevProfile {
             section.push_str("lto = \"thin\"\n");
         }
         for (pkg, level) in &self.package_overrides {
-            section.push_str(&format!(
-                "\n[profile.selfdev.package.\"{}\"]\n",
-                pkg
-            ));
+            section.push_str(&format!("\n[profile.selfdev.package.\"{}\"]\n", pkg));
             section.push_str(&format!("opt-level = {}\n", level));
         }
         section
@@ -246,8 +243,8 @@ pub struct FileStats {
 impl SelfDevContext {
     /// 从当前项目检测上下文
     pub fn detect() -> Result<Self, String> {
-        let project_root = std::env::current_dir()
-            .map_err(|e| format!("无法获取当前目录: {}", e))?;
+        let project_root =
+            std::env::current_dir().map_err(|e| format!("无法获取当前目录: {}", e))?;
 
         // 检测是否为 Rust 项目
         let cargo_toml = project_root.join("Cargo.toml");
@@ -259,12 +256,12 @@ impl SelfDevContext {
         let cargo_content = std::fs::read_to_string(&cargo_toml)
             .map_err(|e| format!("读取 Cargo.toml 失败: {}", e))?;
 
-        let project_name = extract_value(&cargo_content, "name")
-            .unwrap_or_else(|| "unknown".to_string());
-        let version = extract_value(&cargo_content, "version")
-            .unwrap_or_else(|| "0.1.0".to_string());
-        let edition = extract_value(&cargo_content, "edition")
-            .unwrap_or_else(|| "2021".to_string());
+        let project_name =
+            extract_value(&cargo_content, "name").unwrap_or_else(|| "unknown".to_string());
+        let version =
+            extract_value(&cargo_content, "version").unwrap_or_else(|| "0.1.0".to_string());
+        let edition =
+            extract_value(&cargo_content, "edition").unwrap_or_else(|| "2021".to_string());
 
         // 统计文件
         let file_stats = count_files(&project_root);
@@ -303,10 +300,10 @@ impl SelfDevContext {
 fn extract_value(content: &str, key: &str) -> Option<String> {
     for line in content.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with(&format!("{} ", key))
-            || trimmed.starts_with(&format!("{}=", key))
-        {
-            let value_part = trimmed.split_once('=')?.1
+        if trimmed.starts_with(&format!("{} ", key)) || trimmed.starts_with(&format!("{}=", key)) {
+            let value_part = trimmed
+                .split_once('=')?
+                .1
                 .trim()
                 .trim_matches('"')
                 .to_string();
@@ -360,9 +357,8 @@ fn count_files_recursive(
                     }
                     // 快速估算行数
                     if let Ok(content) = std::fs::read_to_string(&path) {
-                        stats.total_lines = stats
-                            .total_lines
-                            .saturating_add(content.lines().count());
+                        stats.total_lines =
+                            stats.total_lines.saturating_add(content.lines().count());
                     }
                 }
             }
@@ -524,21 +520,16 @@ impl SelfDevPlanner {
                 title: "审查项目依赖".to_string(),
                 description: "检查过时或未使用的依赖项，优化依赖树".to_string(),
                 capability: SelfDevCapability::DependencyManagement,
-                steps: vec![
-                    SelfDevStep {
-                        id: "check-outdated".to_string(),
-                        description: "检查过时的依赖项".to_string(),
-                        files: vec!["Cargo.toml".to_string()],
-                        action: SelfDevAction::RunCommand,
-                        reversible: true,
-                        dependencies: Vec::new(),
-                        verification: Some("cargo update --dry-run".to_string()),
-                    },
-                ],
-                expected_benefits: vec![
-                    "减少编译时间".to_string(),
-                    "提升安全性".to_string(),
-                ],
+                steps: vec![SelfDevStep {
+                    id: "check-outdated".to_string(),
+                    description: "检查过时的依赖项".to_string(),
+                    files: vec!["Cargo.toml".to_string()],
+                    action: SelfDevAction::RunCommand,
+                    reversible: true,
+                    dependencies: Vec::new(),
+                    verification: Some("cargo update --dry-run".to_string()),
+                }],
+                expected_benefits: vec!["减少编译时间".to_string(), "提升安全性".to_string()],
                 risks: vec!["更新可能导致 API 不兼容".to_string()],
                 created_at: chrono::Utc::now().to_rfc3339(),
             });
@@ -563,21 +554,16 @@ impl SelfDevPlanner {
                     test_ratio * 100.0
                 ),
                 capability: SelfDevCapability::TestImprovement,
-                steps: vec![
-                    SelfDevStep {
-                        id: "identify-untested".to_string(),
-                        description: "识别缺少测试的关键模块".to_string(),
-                        files: Vec::new(),
-                        action: SelfDevAction::RunCommand,
-                        reversible: true,
-                        dependencies: Vec::new(),
-                        verification: None,
-                    },
-                ],
-                expected_benefits: vec![
-                    "提高代码质量".to_string(),
-                    "减少回归 bug".to_string(),
-                ],
+                steps: vec![SelfDevStep {
+                    id: "identify-untested".to_string(),
+                    description: "识别缺少测试的关键模块".to_string(),
+                    files: Vec::new(),
+                    action: SelfDevAction::RunCommand,
+                    reversible: true,
+                    dependencies: Vec::new(),
+                    verification: None,
+                }],
+                expected_benefits: vec!["提高代码质量".to_string(), "减少回归 bug".to_string()],
                 risks: vec!["编写测试需要时间投入".to_string()],
                 created_at: chrono::Utc::now().to_rfc3339(),
             });
@@ -668,9 +654,7 @@ impl SelfDevExecutor {
 
     fn execute_step(&self, step: &SelfDevStep) -> Result<Vec<String>, String> {
         match step.action {
-            SelfDevAction::ModifyFile => {
-                Ok(step.files.clone())
-            }
+            SelfDevAction::ModifyFile => Ok(step.files.clone()),
             SelfDevAction::CreateFile => {
                 // 创建文件（需要实际内容）
                 Ok(step.files.clone())
@@ -689,15 +673,9 @@ impl SelfDevExecutor {
                 // 命令执行由外部处理
                 Ok(Vec::new())
             }
-            SelfDevAction::UpdateConfig => {
-                Ok(step.files.clone())
-            }
-            SelfDevAction::InstallDependency => {
-                Ok(step.files.clone())
-            }
-            SelfDevAction::RunTests => {
-                Ok(Vec::new())
-            }
+            SelfDevAction::UpdateConfig => Ok(step.files.clone()),
+            SelfDevAction::InstallDependency => Ok(step.files.clone()),
+            SelfDevAction::RunTests => Ok(Vec::new()),
         }
     }
 }
@@ -759,7 +737,10 @@ name = "test-project"
 version = "0.1.0"
 edition = "2021"
 "#;
-        assert_eq!(extract_value(content, "name"), Some("test-project".to_string()));
+        assert_eq!(
+            extract_value(content, "name"),
+            Some("test-project".to_string())
+        );
         assert_eq!(extract_value(content, "version"), Some("0.1.0".to_string()));
         assert_eq!(extract_value(content, "nonexistent"), None);
     }

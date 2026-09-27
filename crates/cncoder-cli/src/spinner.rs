@@ -40,7 +40,11 @@ impl Spinner {
         let stopped_clone = stopped.clone();
         let notify_clone = notify.clone();
         let msg = message.to_string();
-        let frames: &'static [&str] = if use_unicode { SPINNER_FRAMES } else { TEXT_SPINNER };
+        let frames: &'static [&str] = if use_unicode {
+            SPINNER_FRAMES
+        } else {
+            TEXT_SPINNER
+        };
 
         tokio::spawn(async move {
             let mut frame_idx = 0;

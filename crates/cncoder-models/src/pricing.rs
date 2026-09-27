@@ -142,9 +142,7 @@ pub fn models_dev_provider_id(provider_type: &ProviderType) -> Option<&'static s
         ProviderType::Gemini => "google",
         ProviderType::Bedrock => "amazon-bedrock",
         // 本地推理无外部定价
-        ProviderType::Ollama
-        | ProviderType::LMStudio
-        | ProviderType::Vllm => return None,
+        ProviderType::Ollama | ProviderType::LMStudio | ProviderType::Vllm => return None,
         // 自定义 provider 无法预知映射
         ProviderType::Custom(_) => return None,
     })
@@ -205,10 +203,7 @@ fn ensure_cache_fresh() -> Option<Arc<PricingCache>> {
 pub fn schedule_refresh() {
     // 测试构建保持纯净，不发起网络请求
     let forced = std::env::var_os("CNCODER_FORCE_PRICING_REFRESH").is_some();
-    if !forced
-        && (cfg!(test)
-            || std::env::var_os("CNCODER_DISABLE_PRICING_REFRESH").is_some())
-    {
+    if !forced && (cfg!(test) || std::env::var_os("CNCODER_DISABLE_PRICING_REFRESH").is_some()) {
         return;
     }
     if REFRESH_IN_FLIGHT.swap(true, Ordering::SeqCst) {
@@ -278,8 +273,7 @@ async fn refresh_now() -> Result<()> {
 /// }
 /// ```
 pub(crate) fn parse_api_response(body: &str) -> Result<PricingCache> {
-    let json: serde_json::Value =
-        serde_json::from_str(body).context("响应不是合法 JSON")?;
+    let json: serde_json::Value = serde_json::from_str(body).context("响应不是合法 JSON")?;
     let top = json
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("顶层应为 provider 对象"))?;
@@ -466,10 +460,7 @@ mod tests {
             models_dev_provider_id(&ProviderType::DeepSeek),
             Some("deepseek")
         );
-        assert_eq!(
-            models_dev_provider_id(&ProviderType::Qwen),
-            Some("alibaba")
-        );
+        assert_eq!(models_dev_provider_id(&ProviderType::Qwen), Some("alibaba"));
         assert_eq!(
             models_dev_provider_id(&ProviderType::Moonshot),
             Some("moonshotai")
@@ -569,11 +560,7 @@ mod tests {
             Some(2_000_000),
         )
         .expect("应估算成本");
-        assert!(
-            (cost - 11.1).abs() < 1e-6,
-            "估算成本 {} 应接近 11.1",
-            cost
-        );
+        assert!((cost - 11.1).abs() < 1e-6, "估算成本 {} 应接近 11.1", cost);
 
         // 无 cache_read_tokens
         let cost_no_cache = estimate_cost(

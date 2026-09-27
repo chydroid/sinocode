@@ -237,7 +237,10 @@ mod tests {
 
     #[test]
     fn test_opens_after_failures() {
-        let config = CircuitBreakerConfig { failure_threshold: 3, ..Default::default() };
+        let config = CircuitBreakerConfig {
+            failure_threshold: 3,
+            ..Default::default()
+        };
         let mut cb = CircuitBreaker::new(config);
         cb.record_failure();
         cb.record_failure();
@@ -343,7 +346,10 @@ mod tests {
 
         // 序列化
         let json = serde_json::to_string(&cb).expect("CircuitBreaker 应可序列化");
-        assert!(json.contains("\"state\":\"Open\""), "序列化结果应包含 state:Open");
+        assert!(
+            json.contains("\"state\":\"Open\""),
+            "序列化结果应包含 state:Open"
+        );
 
         // 反序列化
         let restored: CircuitBreaker =
@@ -356,7 +362,11 @@ mod tests {
     #[test]
     fn test_circuit_state_serde() {
         // CircuitState 枚举应支持序列化
-        let states = vec![CircuitState::Closed, CircuitState::Open, CircuitState::HalfOpen];
+        let states = vec![
+            CircuitState::Closed,
+            CircuitState::Open,
+            CircuitState::HalfOpen,
+        ];
         let json = serde_json::to_string(&states).expect("CircuitState 应可序列化");
         let restored: Vec<CircuitState> =
             serde_json::from_str(&json).expect("CircuitState 应可反序列化");
@@ -481,12 +491,8 @@ mod tests {
         // 通过 serde_json::Value 构造异常 JSON：state=Open 但 last_failure_time=null
         let mut value = serde_json::to_value(&cb).expect("序列化失败");
         let obj = value.as_object_mut().expect("应为 JSON 对象");
-        obj.insert(
-            "last_failure_time".to_string(),
-            serde_json::Value::Null,
-        );
-        let restored: CircuitBreaker =
-            serde_json::from_value(value).expect("反序列化失败");
+        obj.insert("last_failure_time".to_string(), serde_json::Value::Null);
+        let restored: CircuitBreaker = serde_json::from_value(value).expect("反序列化失败");
         assert_eq!(restored.state(), CircuitState::Open);
         // last_failure_time 应为 None（JSON null 反序列化为 Option::None）
         assert!(restored.last_failure_time().is_none());
@@ -531,22 +537,15 @@ mod tests {
             "nanos_since_epoch": 0u32,
         });
         let obj = value.as_object_mut().expect("应为 JSON 对象");
-        obj.insert(
-            "last_failure_time".to_string(),
-            future_time,
-        );
-        let restored: CircuitBreaker =
-            serde_json::from_value(value).expect("反序列化失败");
+        obj.insert("last_failure_time".to_string(), future_time);
+        let restored: CircuitBreaker = serde_json::from_value(value).expect("反序列化失败");
         assert_eq!(restored.state(), CircuitState::Open);
         assert!(restored.last_failure_time().is_some());
 
         // F1 关键断言：调用 allow_request() 应触发 HalfOpen 探测
         let mut cb = restored;
         let allowed = cb.allow_request();
-        assert!(
-            allowed,
-            "F1: 时钟回拨应触发 HalfOpen 探测，避免卡死在 Open"
-        );
+        assert!(allowed, "F1: 时钟回拨应触发 HalfOpen 探测，避免卡死在 Open");
         assert_eq!(
             cb.state(),
             CircuitState::HalfOpen,
@@ -580,12 +579,15 @@ mod tests {
         // HalfOpen 后 half_open_calls 仍为 0。
         // 这里我们再调用一次 allow_request 走 HalfOpen 分支使计数 +1
         assert!(cb.allow_request(), "HalfOpen 第 1 次探测应允许");
-        assert_eq!(cb.half_open_calls(), 1, "HalfOpen 后 half_open_calls 应为 1");
+        assert_eq!(
+            cb.half_open_calls(),
+            1,
+            "HalfOpen 后 half_open_calls 应为 1"
+        );
 
         // 序列化 → 反序列化
         let json = serde_json::to_string(&cb).expect("序列化失败");
-        let restored: CircuitBreaker =
-            serde_json::from_str(&json).expect("反序列化失败");
+        let restored: CircuitBreaker = serde_json::from_str(&json).expect("反序列化失败");
 
         // 关键断言：HalfOpen 状态和 half_open_calls 计数保留
         assert_eq!(restored.state(), CircuitState::HalfOpen);
@@ -626,8 +628,7 @@ mod tests {
 
         // 序列化 → 反序列化
         let json = serde_json::to_string(&cb).expect("序列化失败");
-        let restored: CircuitBreaker =
-            serde_json::from_str(&json).expect("反序列化失败");
+        let restored: CircuitBreaker = serde_json::from_str(&json).expect("反序列化失败");
 
         // 关键断言：Closed 状态、failure_count、last_failure_time 均保留
         assert_eq!(restored.state(), CircuitState::Closed);

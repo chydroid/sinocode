@@ -80,22 +80,29 @@ impl CoreError {
             CoreError::ModelError(msg) => {
                 let lower = msg.to_lowercase();
                 // 认证失败
-                if lower.contains("401") || lower.contains("unauthorized")
-                    || lower.contains("invalid api key") || lower.contains("invalid x-api-key")
+                if lower.contains("401")
+                    || lower.contains("unauthorized")
+                    || lower.contains("invalid api key")
+                    || lower.contains("invalid x-api-key")
                     || lower.contains("authentication")
                 {
                     return ErrorCategory::AuthFailed;
                 }
                 // 限流
-                if lower.contains("429") || lower.contains("rate limit")
-                    || lower.contains("速率限制") || lower.contains("too many requests")
+                if lower.contains("429")
+                    || lower.contains("rate limit")
+                    || lower.contains("速率限制")
+                    || lower.contains("too many requests")
                     || lower.contains("overloaded")
                 {
                     return ErrorCategory::RateLimited;
                 }
                 // 5xx 服务器错误
-                if lower.contains("500") || lower.contains("502") || lower.contains("503")
-                    || lower.contains("504") || lower.contains("529")
+                if lower.contains("500")
+                    || lower.contains("502")
+                    || lower.contains("503")
+                    || lower.contains("504")
+                    || lower.contains("529")
                     || lower.contains("internal server error")
                     || lower.contains("bad gateway")
                     || lower.contains("service unavailable")
@@ -105,17 +112,25 @@ impl CoreError {
                 }
                 // 4xx 客户端错误（除 401/403/429 外，如 400/404/422）
                 // 这类错误重试无意义，应直接失败
-                if lower.contains("400") || lower.contains("404") || lower.contains("422")
-                    || lower.contains("not found") || lower.contains("bad request")
-                    || lower.contains("invalid request") || lower.contains("validation")
+                if lower.contains("400")
+                    || lower.contains("404")
+                    || lower.contains("422")
+                    || lower.contains("not found")
+                    || lower.contains("bad request")
+                    || lower.contains("invalid request")
+                    || lower.contains("validation")
                 {
                     return ErrorCategory::ClientError;
                 }
                 // 网络错误
-                if lower.contains("timeout") || lower.contains("超时")
-                    || lower.contains("connection") || lower.contains("eof")
-                    || lower.contains("reset") || lower.contains("broken pipe")
-                    || lower.contains("stream") || lower.contains("network")
+                if lower.contains("timeout")
+                    || lower.contains("超时")
+                    || lower.contains("connection")
+                    || lower.contains("eof")
+                    || lower.contains("reset")
+                    || lower.contains("broken pipe")
+                    || lower.contains("stream")
+                    || lower.contains("network")
                 {
                     return ErrorCategory::Transient;
                 }
@@ -126,8 +141,10 @@ impl CoreError {
             CoreError::SandboxError(_) => ErrorCategory::PermissionDenied,
             CoreError::IoError(e) => {
                 let msg = e.to_string().to_lowercase();
-                if msg.contains("connection reset") || msg.contains("broken pipe")
-                    || msg.contains("timed out") || msg.contains("temporarily unavailable")
+                if msg.contains("connection reset")
+                    || msg.contains("broken pipe")
+                    || msg.contains("timed out")
+                    || msg.contains("temporarily unavailable")
                 {
                     ErrorCategory::Transient
                 } else {
@@ -188,7 +205,9 @@ impl ErrorCategory {
     pub fn should_failover(&self) -> bool {
         matches!(
             self,
-            ErrorCategory::ProviderTimeout | ErrorCategory::ProviderError | ErrorCategory::Transient
+            ErrorCategory::ProviderTimeout
+                | ErrorCategory::ProviderError
+                | ErrorCategory::Transient
         )
     }
 }
@@ -300,5 +319,4 @@ mod tests {
         assert!(!ErrorCategory::AuthFailed.should_failover());
         assert!(!ErrorCategory::RateLimited.should_failover());
     }
-
 }

@@ -70,8 +70,17 @@ impl TaskComplexity {
 
         // 复杂任务关键词
         let complex_keywords = [
-            "架构", "设计", "重构", "重写", "迁移", "architecture",
-            "design", "refactor", "rewrite", "migrate", "overhaul",
+            "架构",
+            "设计",
+            "重构",
+            "重写",
+            "迁移",
+            "architecture",
+            "design",
+            "refactor",
+            "rewrite",
+            "migrate",
+            "overhaul",
         ];
         if complex_keywords.iter().any(|k| input_lower.contains(k)) {
             return Self::Complex;
@@ -79,8 +88,8 @@ impl TaskComplexity {
 
         // 探索任务关键词
         let exploration_keywords = [
-            "搜索", "查找", "探索", "分析", "查看", "检查",
-            "search", "find", "explore", "analyze", "check", "look",
+            "搜索", "查找", "探索", "分析", "查看", "检查", "search", "find", "explore", "analyze",
+            "check", "look",
         ];
         if exploration_keywords.iter().any(|k| input_lower.contains(k)) {
             return Self::Exploration;
@@ -101,8 +110,7 @@ impl TaskComplexity {
 // =============================================================================
 
 /// 模型路由配置
-#[derive(Debug, Clone)]
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RouterConfig {
     /// 简单任务使用的模型
     pub simple_model: String,
@@ -115,7 +123,6 @@ pub struct RouterConfig {
     /// 用户手动指定的模型（覆盖自动路由）
     pub user_override: Option<String>,
 }
-
 
 impl RouterConfig {
     /// 创建适用于 Anthropic 模型的配置
@@ -226,7 +233,8 @@ impl ModelRouter {
     pub async fn chat_stream_for_model(
         &self,
         request: ChatRequest,
-    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>> {
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
         let model = request.model.clone();
 
         // 收集声明支持该模型的提供商，跳过冷却中的
@@ -256,13 +264,16 @@ impl ModelRouter {
                         crate::provider_health::record_failure(name);
                         tracing::warn!(
                             "提供商 {} 因 {} 立即标记冷却，流式尝试下一个候选",
-                            name, err_msg
+                            name,
+                            err_msg
                         );
                     } else if decision.should_switch_provider() {
                         crate::provider_health::record_failure(name);
                         tracing::warn!(
                             "提供商 {} 拒绝模型 {}（{}），流式尝试下一个候选",
-                            name, model, err_msg
+                            name,
+                            model,
+                            err_msg
                         );
                     } else {
                         crate::provider_health::record_failure(name);
@@ -280,7 +291,8 @@ impl ModelRouter {
         // 现在遍历所有 provider 的 default_model，只要有一个不冷却就用。
         tracing::warn!(
             "模型 {} 无可用候选，default_provider={:?} 也不可用/冷却，尝试遍历全部 provider",
-            model, self.default_provider
+            model,
+            self.default_provider
         );
         for (name, provider) in &self.providers {
             if crate::provider_health::should_skip_provider(name) {
@@ -294,7 +306,9 @@ impl ModelRouter {
             fallback_request.model = fallback_model.clone();
             tracing::info!(
                 "模型 {} 无可用候选，流式回退到提供商 {} 的默认模型 {}",
-                model, name, fallback_model
+                model,
+                name,
+                fallback_model
             );
             match provider.chat_stream(fallback_request).await {
                 Ok(stream) => return Ok(stream),
@@ -368,9 +382,7 @@ impl ModelRouter {
     /// 路由器内是否有任一提供商声明支持该模型（v1.0.325：供子代理选模型时
     /// 做可用性校验，避免再用启动期固定 provider 的模型列表误判而调包模型名）
     pub fn is_model_available(&self, model: &str) -> bool {
-        self.providers
-            .values()
-            .any(|p| p.is_model_available(model))
+        self.providers.values().any(|p| p.is_model_available(model))
     }
 
     /// 默认提供商的默认模型名（找不到默认提供商时返回 None）
@@ -439,13 +451,15 @@ impl ModelRouter {
             if provider.is_model_available(model) {
                 tracing::warn!(
                     "所有支持模型 '{}' 的 provider 都在冷却期，降级使用 {}",
-                    model, name
+                    model,
+                    name
                 );
                 return Ok((name.clone(), model.to_string()));
             }
         }
         Err(crate::error::ModelError::ApiError(format!(
-            "模型 '{}' 不在任何已注册提供商的可用模型列表中", model
+            "模型 '{}' 不在任何已注册提供商的可用模型列表中",
+            model
         )))
     }
 
@@ -491,7 +505,7 @@ impl ModelRouter {
     pub fn route(&self, user_input: &str) -> ModelResult<(String, String)> {
         if self.providers.is_empty() {
             return Err(crate::error::ModelError::ApiError(
-                "尚未注册任何模型提供商，请先在设置中配置 API Key".to_string()
+                "尚未注册任何模型提供商，请先在设置中配置 API Key".to_string(),
             ));
         }
 
@@ -507,10 +521,7 @@ impl ModelRouter {
                 Err(_) => {
                     // 用户指定的模型不在任何提供商的可用列表中
                     // 回退到自动路由
-                    tracing::warn!(
-                        "用户指定的模型 '{}' 不可用，回退到自动路由",
-                        user_model
-                    );
+                    tracing::warn!("用户指定的模型 '{}' 不可用，回退到自动路由", user_model);
                     self.route_auto_select(user_input)
                 }
             }
@@ -693,10 +704,9 @@ impl ModelRouter {
         primary_model: &str,
         _fallback_model: &str,
     ) -> ModelResult<(String, String)> {
-        let provider_name = self
-            .default_provider
-            .as_ref()
-            .ok_or_else(|| crate::error::ModelError::ApiError("没有注册任何模型提供商".to_string()))?;
+        let provider_name = self.default_provider.as_ref().ok_or_else(|| {
+            crate::error::ModelError::ApiError("没有注册任何模型提供商".to_string())
+        })?;
 
         let fallback_model = self
             .providers
@@ -743,10 +753,7 @@ impl ModelRouter {
                 Ok((provider, model))
             }
             Err(_) => {
-                tracing::warn!(
-                    "默认路由模型 '{}' 不可用，回退到默认提供商",
-                    target_model
-                );
+                tracing::warn!("默认路由模型 '{}' 不可用，回退到默认提供商", target_model);
                 self.fallback_to_default_provider(complexity, target_model, target_model)
             }
         }
@@ -790,11 +797,7 @@ impl ModelRouter {
         // 设置请求中的模型为路由选择的模型
         request.model = model_name;
 
-        tracing::info!(
-            "路由推理: 提供商={}, 模型={}",
-            provider_name,
-            request.model
-        );
+        tracing::info!("路由推理: 提供商={}, 模型={}", provider_name, request.model);
 
         // 使用带回退的聊天请求（主模型失败时按回退链尝试）
         self.chat_with_fallback(request).await
@@ -842,7 +845,8 @@ impl ModelRouter {
                             crate::provider_health::record_failure(name);
                             tracing::warn!(
                                 "单一候选 {} 因 {} 立即冷却，尝试默认提供商兜底",
-                                name, err_msg
+                                name,
+                                err_msg
                             );
                         } else {
                             crate::provider_health::record_failure(name);
@@ -888,7 +892,8 @@ impl ModelRouter {
                             crate::provider_health::record_failure(name);
                             tracing::warn!(
                                 "提供商 {} 因 {} 立即标记冷却，尝试下一个候选提供商",
-                                name, err_msg
+                                name,
+                                err_msg
                             );
                         } else if decision.should_switch_provider() {
                             crate::provider_health::record_failure(name);
@@ -922,16 +927,15 @@ impl ModelRouter {
             if let Some(provider) = self.providers.get(name) {
                 // 默认提供商也检查健康状态
                 if crate::provider_health::should_skip_provider(name) {
-                    tracing::warn!(
-                        "默认提供商 {} 处于冷却期，无法回退",
-                        name
-                    );
+                    tracing::warn!("默认提供商 {} 处于冷却期，无法回退", name);
                 } else {
                     let fallback_model = provider.config().default_model.clone();
                     if fallback_model != model {
                         tracing::info!(
                             "模型 '{}' 在 provider '{}' 中不可用，回退到默认模型 '{}'",
-                            model, name, fallback_model
+                            model,
+                            name,
+                            fallback_model
                         );
                     }
                     let mut fallback_request = request;
@@ -969,7 +973,9 @@ impl ModelRouter {
                 let decision = crate::failover::classify_failover_error_message(&error_msg);
                 tracing::warn!(
                     "主模型 '{}' 请求失败，尝试回退（failover={:?}）: {}",
-                    primary_model, decision, e
+                    primary_model,
+                    decision,
+                    e
                 );
                 // 配额耗尽/认证失效等确定性故障 → 记录到 provider_health
                 if decision.should_mark_unavailable() {
@@ -1000,7 +1006,9 @@ impl ModelRouter {
                     let decision = crate::failover::classify_failover_error_message(&error_msg);
                     tracing::warn!(
                         "回退模型 '{}' 也失败（failover={:?}）: {}",
-                        fallback_model, decision, e
+                        fallback_model,
+                        decision,
+                        e
                     );
                     if decision.should_mark_unavailable() {
                         crate::provider_health::record_failure(fallback_model);
@@ -1027,10 +1035,12 @@ impl ModelRouter {
         &self,
         user_input: &str,
         mut request: ChatRequest,
-    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>> {
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
         let (provider_name, model_name) = self.route(user_input)?;
-        let provider = self.providers.get(&provider_name)
-            .ok_or_else(|| crate::error::ModelError::ApiError(format!("提供商 {} 未注册", provider_name)))?;
+        let provider = self.providers.get(&provider_name).ok_or_else(|| {
+            crate::error::ModelError::ApiError(format!("提供商 {} 未注册", provider_name))
+        })?;
 
         // 设置请求中的模型为路由选择的模型
         // 注意：clone 后保留 model_name 供后续健康检查使用
@@ -1080,9 +1090,10 @@ impl ModelRouter {
         }
 
         // 是否存在其他声明支持该模型的提供商（配置污染时用于切换重试）
-        let has_alt = self.providers.iter().any(|(n, p)| {
-            n != &provider_name && p.is_model_available(model_name.as_str())
-        });
+        let has_alt = self
+            .providers
+            .iter()
+            .any(|(n, p)| n != &provider_name && p.is_model_available(model_name.as_str()));
 
         if !has_alt {
             // 无候选替代（常态）：直接移交所有权，零克隆
@@ -1110,12 +1121,8 @@ impl ModelRouter {
                         model_name,
                         e
                     );
-                    self.chat_stream_with_model_fallback(
-                        request,
-                        &model_name,
-                        Some(&provider_name),
-                    )
-                    .await
+                    self.chat_stream_with_model_fallback(request, &model_name, Some(&provider_name))
+                        .await
                 }
             }
         }
@@ -1131,9 +1138,7 @@ impl ModelRouter {
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
         for (name, provider) in &self.providers {
-            if Some(name.as_str()) == skip_provider
-                || !provider.is_model_available(model_name)
-            {
+            if Some(name.as_str()) == skip_provider || !provider.is_model_available(model_name) {
                 continue;
             }
             if crate::provider_health::should_skip_provider(name) {
@@ -1364,7 +1369,11 @@ mod tests {
     fn test_router_list_providers() {
         let mut router = ModelRouter::new();
         router.add_provider("openai", Arc::new(MockProvider::new("gpt-5", "你好")), None);
-        router.add_provider("anthropic", Arc::new(MockProvider::new("claude-sonnet-4-20250514", "你好")), None);
+        router.add_provider(
+            "anthropic",
+            Arc::new(MockProvider::new("claude-sonnet-4-20250514", "你好")),
+            None,
+        );
 
         let providers = router.list_providers();
         assert_eq!(providers.len(), 2);
@@ -1373,7 +1382,11 @@ mod tests {
     #[test]
     fn test_route_simple_task() {
         let mut router = ModelRouter::new();
-        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5-mini", "你好")), None);
+        router.add_provider(
+            "openai",
+            Arc::new(MockProvider::new("gpt-5-mini", "你好")),
+            None,
+        );
         router.set_router_config(RouterConfig {
             simple_model: "gpt-5-mini".to_string(),
             medium_model: "gpt-5".to_string(),
@@ -1390,7 +1403,11 @@ mod tests {
     #[test]
     fn test_route_complex_task() {
         let mut router = ModelRouter::new();
-        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5.4", "你好")), None);
+        router.add_provider(
+            "openai",
+            Arc::new(MockProvider::new("gpt-5.4", "你好")),
+            None,
+        );
         router.set_router_config(RouterConfig {
             simple_model: "gpt-5-mini".to_string(),
             medium_model: "gpt-5".to_string(),
@@ -1424,7 +1441,11 @@ mod tests {
     #[tokio::test]
     async fn test_route_and_chat() {
         let mut router = ModelRouter::new();
-        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5-mini", "简单回复")), None);
+        router.add_provider(
+            "openai",
+            Arc::new(MockProvider::new("gpt-5-mini", "简单回复")),
+            None,
+        );
 
         let request = ChatRequest::new("any", vec![ChatMessage::user("hi")]);
         let response = router.route_and_chat("hi", request).await.unwrap();
@@ -1462,7 +1483,11 @@ mod tests {
     fn test_set_default_provider() {
         let mut router = ModelRouter::new();
         router.add_provider("openai", Arc::new(MockProvider::new("gpt-5", "你好")), None);
-        router.add_provider("anthropic", Arc::new(MockProvider::new("claude-sonnet-4-20250514", "你好")), None);
+        router.add_provider(
+            "anthropic",
+            Arc::new(MockProvider::new("claude-sonnet-4-20250514", "你好")),
+            None,
+        );
 
         assert_eq!(router.default_provider_name(), Some("openai"));
         router.set_default_provider("anthropic");
@@ -1476,7 +1501,10 @@ mod tests {
         // 已知模型
         assert_eq!(router.get_context_window("gpt-5"), 256_000);
         assert_eq!(router.get_context_window("gpt-5.4"), 1_000_000);
-        assert_eq!(router.get_context_window("claude-sonnet-4-20250514"), 200_000);
+        assert_eq!(
+            router.get_context_window("claude-sonnet-4-20250514"),
+            200_000
+        );
         assert_eq!(router.get_context_window("deepseek-v4-pro"), 1_000_000);
 
         // 未知模型使用默认值
@@ -1552,7 +1580,11 @@ mod tests {
     #[test]
     fn test_set_router_config_preserves_user_override() {
         let mut router = ModelRouter::new();
-        router.add_provider("deepseek", Arc::new(MockProvider::new("deepseek-v4-flash", "回复")), None);
+        router.add_provider(
+            "deepseek",
+            Arc::new(MockProvider::new("deepseek-v4-flash", "回复")),
+            None,
+        );
 
         // 先设置 user_override
         router.set_user_override(Some("deepseek-v4-flash".to_string()));
@@ -1568,6 +1600,9 @@ mod tests {
         });
 
         // user_override 应仍然存在
-        assert_eq!(router.user_override(), Some("deepseek-v4-flash".to_string()));
+        assert_eq!(
+            router.user_override(),
+            Some("deepseek-v4-flash".to_string())
+        );
     }
 }

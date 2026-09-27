@@ -24,8 +24,8 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 // =============================================================================
@@ -498,7 +498,12 @@ impl OvernightTaskCard {
     }
 
     /// 添加依赖
-    pub fn with_dependency(mut self, task_id: impl Into<String>, dep_type: TaskDependencyType, optional: bool) -> Self {
+    pub fn with_dependency(
+        mut self,
+        task_id: impl Into<String>,
+        dep_type: TaskDependencyType,
+        optional: bool,
+    ) -> Self {
         self.dependencies.push(TaskDependency {
             task_id: task_id.into(),
             dep_type,
@@ -551,9 +556,13 @@ impl OvernightTaskCard {
     }
 
     /// 检查所有硬依赖是否满足
-    pub fn hard_dependencies_satisfied(&self, completed: &HashMap<String, OvernightTaskStatus>) -> bool {
+    pub fn hard_dependencies_satisfied(
+        &self,
+        completed: &HashMap<String, OvernightTaskStatus>,
+    ) -> bool {
         for dep in &self.dependencies {
-            if dep.dep_type == TaskDependencyType::Hard || dep.dep_type == TaskDependencyType::Data {
+            if dep.dep_type == TaskDependencyType::Hard || dep.dep_type == TaskDependencyType::Data
+            {
                 match completed.get(&dep.task_id) {
                     Some(OvernightTaskStatus::Completed) => {}
                     _ => {
@@ -573,14 +582,11 @@ impl OvernightTaskCard {
             return false;
         }
         let error_lower = error_msg.to_lowercase();
-        self.retry_policy
-            .retry_on_patterns
-            .iter()
-            .any(|pattern| {
-                regex::Regex::new(pattern)
-                    .map(|re| re.is_match(&error_lower))
-                    .unwrap_or(false)
-            })
+        self.retry_policy.retry_on_patterns.iter().any(|pattern| {
+            regex::Regex::new(pattern)
+                .map(|re| re.is_match(&error_lower))
+                .unwrap_or(false)
+        })
     }
 
     /// 计算下次重试延迟
@@ -589,7 +595,10 @@ impl OvernightTaskCard {
             return Duration::from_secs(self.retry_policy.retry_delay_secs);
         }
         let delay = self.retry_policy.retry_delay_secs as f64
-            * self.retry_policy.backoff_multiplier.powi(self.retry_count as i32);
+            * self
+                .retry_policy
+                .backoff_multiplier
+                .powi(self.retry_count as i32);
         let capped = delay.min(self.retry_policy.max_backoff_secs as f64);
         Duration::from_secs(capped as u64)
     }
@@ -758,8 +767,8 @@ impl PreflightRunner {
             #[cfg(not(target_os = "windows"))]
             std::process::Command::new("git").arg("--version").output()
         }
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        .map(|o| o.status.success())
+        .unwrap_or(false);
         let check = PreflightCheck {
             name: "Git 可用".to_string(),
             category: PreflightCategory::Environment,
@@ -787,10 +796,12 @@ impl PreflightRunner {
                     cmd.output()
                 }
                 #[cfg(not(target_os = "windows"))]
-                std::process::Command::new("rustc").arg("--version").output()
+                std::process::Command::new("rustc")
+                    .arg("--version")
+                    .output()
             }
-                .map(|o| o.status.success())
-                .unwrap_or(false);
+            .map(|o| o.status.success())
+            .unwrap_or(false);
             let check = PreflightCheck {
                 name: "Rust 工具链".to_string(),
                 category: PreflightCategory::Environment,
@@ -861,27 +872,37 @@ impl PreflightRunner {
                 {
                     use std::os::windows::process::CommandExt;
                     let mut cmd = std::process::Command::new("git");
-                    cmd.args(["diff", "--quiet"]).current_dir(&self.working_dir).creation_flags(0x08000000);
+                    cmd.args(["diff", "--quiet"])
+                        .current_dir(&self.working_dir)
+                        .creation_flags(0x08000000);
                     cmd.status()
                 }
                 #[cfg(not(target_os = "windows"))]
-                std::process::Command::new("git").args(["diff", "--quiet"]).current_dir(&self.working_dir).status()
+                std::process::Command::new("git")
+                    .args(["diff", "--quiet"])
+                    .current_dir(&self.working_dir)
+                    .status()
             }
-                .map(|s| !s.success())
-                .unwrap_or(false);
+            .map(|s| !s.success())
+            .unwrap_or(false);
             let staged = {
                 #[cfg(target_os = "windows")]
                 {
                     use std::os::windows::process::CommandExt;
                     let mut cmd = std::process::Command::new("git");
-                    cmd.args(["diff", "--cached", "--quiet"]).current_dir(&self.working_dir).creation_flags(0x08000000);
+                    cmd.args(["diff", "--cached", "--quiet"])
+                        .current_dir(&self.working_dir)
+                        .creation_flags(0x08000000);
                     cmd.status()
                 }
                 #[cfg(not(target_os = "windows"))]
-                std::process::Command::new("git").args(["diff", "--cached", "--quiet"]).current_dir(&self.working_dir).status()
+                std::process::Command::new("git")
+                    .args(["diff", "--cached", "--quiet"])
+                    .current_dir(&self.working_dir)
+                    .status()
             }
-                .map(|s| !s.success())
-                .unwrap_or(false);
+            .map(|s| !s.success())
+            .unwrap_or(false);
 
             let has_changes = dirty || staged;
             checks.push(PreflightCheck {
@@ -942,9 +963,7 @@ fn disk_space(path: &PathBuf) -> Result<DiskInfo, String> {
     #[cfg(windows)]
     {
         // 在 Windows 上通过 PowerShell 获取磁盘空间信息
-        let parent = path
-            .canonicalize()
-            .unwrap_or_else(|_| path.clone());
+        let parent = path.canonicalize().unwrap_or_else(|_| path.clone());
         let drive = parent
             .to_str()
             .and_then(|s| s.chars().next())
@@ -994,8 +1013,14 @@ fn disk_space(path: &PathBuf) -> Result<DiskInfo, String> {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let lines: Vec<&str> = stdout.trim().lines().collect();
             if lines.len() >= 2 {
-                let total: f64 = lines[0].trim().parse().unwrap_or(100.0 * 1024.0 * 1024.0 * 1024.0);
-                let free: f64 = lines[1].trim().parse().unwrap_or(10.0 * 1024.0 * 1024.0 * 1024.0);
+                let total: f64 = lines[0]
+                    .trim()
+                    .parse()
+                    .unwrap_or(100.0 * 1024.0 * 1024.0 * 1024.0);
+                let free: f64 = lines[1]
+                    .trim()
+                    .parse()
+                    .unwrap_or(10.0 * 1024.0 * 1024.0 * 1024.0);
                 return Ok(DiskInfo {
                     available_gb: free / (1024.0 * 1024.0 * 1024.0),
                     total_gb: total / (1024.0 * 1024.0 * 1024.0),
@@ -1164,8 +1189,7 @@ impl TaskCoordinator {
         if self.task_cards.len() >= MAX_TASK_CARDS {
             warn!(
                 "任务卡片队列已满（{} 个），拒绝添加任务: {}",
-                MAX_TASK_CARDS,
-                card.task.id
+                MAX_TASK_CARDS, card.task.id
             );
             return false;
         }
@@ -1257,8 +1281,7 @@ impl TaskCoordinator {
     pub fn mark_failed(&mut self, task_id: &str, error: String) {
         self.completed_status
             .insert(task_id.to_string(), OvernightTaskStatus::Failed);
-        self.completed_results
-            .insert(task_id.to_string(), error);
+        self.completed_results.insert(task_id.to_string(), error);
         self.task_cards.retain(|c| c.task.id != task_id);
     }
 
@@ -1326,11 +1349,7 @@ impl TaskCoordinator {
             .iter()
             .filter(|(_, s)| **s == OvernightTaskStatus::Failed)
             .map(|(id, _)| {
-                let err = self
-                    .completed_results
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_default();
+                let err = self.completed_results.get(id).cloned().unwrap_or_default();
                 (id.clone(), err)
             })
             .take(5)
@@ -1615,7 +1634,10 @@ impl OvernightManager {
             .clone()
             .ok_or_else(|| CoreError::SessionError("未设置任务执行器".to_string()))?;
 
-        info!("Overnight 模式已启动: max_concurrent={}", config.max_concurrent_tasks);
+        info!(
+            "Overnight 模式已启动: max_concurrent={}",
+            config.max_concurrent_tasks
+        );
 
         // 在后台 task 中运行调度循环，并共享本实例的 inner 状态
         let mgr = Arc::clone(&self.inner);
@@ -1753,10 +1775,7 @@ impl OvernightManager {
         if found {
             Ok(())
         } else {
-            Err(CoreError::SessionError(format!(
-                "未找到任务: {}",
-                task_id
-            )))
+            Err(CoreError::SessionError(format!("未找到任务: {}", task_id)))
         }
     }
 
@@ -1806,10 +1825,7 @@ impl OvernightManager {
     /// 获取统计信息
     pub fn get_stats(&self) -> OvernightStats {
         let inner = self.lock_inner();
-        let uptime_secs = inner
-            .started_at
-            .map(|t| t.elapsed().as_secs())
-            .unwrap_or(0);
+        let uptime_secs = inner.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
 
         OvernightStats {
             total_submitted: inner.total_submitted,
@@ -1893,8 +1909,8 @@ impl OvernightManagerInner {
             None => return,
         };
 
-        let file_path = std::path::PathBuf::from(&results_dir)
-            .join(format!("overnight_task_{}.json", task_id));
+        let file_path =
+            std::path::PathBuf::from(&results_dir).join(format!("overnight_task_{}.json", task_id));
 
         if let Some(parent) = file_path.parent() {
             if !parent.exists() {
@@ -2096,9 +2112,7 @@ static OVERNIGHT_MANAGER: OnceLock<Mutex<OvernightManager>> = OnceLock::new();
 ///
 /// 首次调用时使用默认配置初始化。
 pub fn global_overnight_manager() -> &'static Mutex<OvernightManager> {
-    OVERNIGHT_MANAGER.get_or_init(|| {
-        Mutex::new(OvernightManager::new(OvernightConfig::default()))
-    })
+    OVERNIGHT_MANAGER.get_or_init(|| Mutex::new(OvernightManager::new(OvernightConfig::default())))
 }
 
 /// 初始化全局 Overnight 管理器
@@ -2106,9 +2120,7 @@ pub fn global_overnight_manager() -> &'static Mutex<OvernightManager> {
 /// 在使用前调用，设置自定义配置。
 pub fn init_overnight_manager(config: OvernightConfig) {
     let executor_set = config.enabled;
-    OVERNIGHT_MANAGER.get_or_init(|| {
-        Mutex::new(OvernightManager::new(config))
-    });
+    OVERNIGHT_MANAGER.get_or_init(|| Mutex::new(OvernightManager::new(config)));
     if executor_set {
         info!("全局 Overnight 管理器已初始化（配置已启用）");
     }
@@ -2563,8 +2575,11 @@ mod tests {
     #[test]
     fn test_hard_dependencies_optional() {
         let task = OvernightTask::new("可选依赖", "test", 5);
-        let card = OvernightTaskCard::from_task(task)
-            .with_dependency("dep-optional", TaskDependencyType::Hard, true);
+        let card = OvernightTaskCard::from_task(task).with_dependency(
+            "dep-optional",
+            TaskDependencyType::Hard,
+            true,
+        );
 
         // 可选依赖未满足不阻塞
         let empty = HashMap::new();
@@ -2574,8 +2589,11 @@ mod tests {
     #[test]
     fn test_soft_dependency_not_blocking() {
         let task = OvernightTask::new("软依赖", "test", 5);
-        let card = OvernightTaskCard::from_task(task)
-            .with_dependency("dep-soft", TaskDependencyType::Soft, false);
+        let card = OvernightTaskCard::from_task(task).with_dependency(
+            "dep-soft",
+            TaskDependencyType::Soft,
+            false,
+        );
 
         let empty = HashMap::new();
         assert!(card.hard_dependencies_satisfied(&empty));
@@ -2878,4 +2896,3 @@ mod tests {
         assert!(report.contains("错误信息"));
     }
 }
-

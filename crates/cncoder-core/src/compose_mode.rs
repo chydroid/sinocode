@@ -148,9 +148,11 @@ impl Spec {
     /// 转为 Markdown
     pub fn to_markdown(&self) -> String {
         let mut md = format!("# {}\n\n", self.title);
-        md.push_str(&format!("**创建**: {} | **更新**: {}\n\n", 
+        md.push_str(&format!(
+            "**创建**: {} | **更新**: {}\n\n",
             self.created_at.format("%Y-%m-%d %H:%M"),
-            self.updated_at.format("%Y-%m-%d %H:%M")));
+            self.updated_at.format("%Y-%m-%d %H:%M")
+        ));
         md.push_str("## 描述\n\n");
         md.push_str(&self.description);
         md.push_str("\n\n");
@@ -225,7 +227,9 @@ impl Spec {
         }
 
         if title.is_empty() {
-            return Err(CoreError::Internal("规格文件缺少标题（# 标题）".to_string()));
+            return Err(CoreError::Internal(
+                "规格文件缺少标题（# 标题）".to_string(),
+            ));
         }
 
         let now = Utc::now();
@@ -257,7 +261,11 @@ pub struct ComposeTask {
 
 impl ComposeTask {
     /// 创建新任务
-    pub fn new(id: impl Into<String>, title: impl Into<String>, description: impl Into<String>) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
         Self {
             id: id.into(),
             title: title.into(),
@@ -359,7 +367,9 @@ impl ComposeWorkflow {
             let path = root_dir.join(format!("{}.md", phase.as_str()));
             if path.exists() {
                 let content = std::fs::read_to_string(&path).map_err(CoreError::IoError)?;
-                workflow.artifacts.insert(*phase, PhaseArtifact::new(*phase, content));
+                workflow
+                    .artifacts
+                    .insert(*phase, PhaseArtifact::new(*phase, content));
             }
         }
 
@@ -371,7 +381,10 @@ impl ComposeWorkflow {
             workflow.completed = true;
         }
 
-        info!("加载 Compose 工作流: 当前阶段 = {:?}", workflow.current_phase);
+        info!(
+            "加载 Compose 工作流: 当前阶段 = {:?}",
+            workflow.current_phase
+        );
         Ok(workflow)
     }
 
@@ -432,12 +445,17 @@ impl ComposeWorkflow {
     }
 
     /// 保存阶段产物
-    pub fn save_artifact(&mut self, phase: ComposePhase, content: impl Into<String>) -> CoreResult<()> {
+    pub fn save_artifact(
+        &mut self,
+        phase: ComposePhase,
+        content: impl Into<String>,
+    ) -> CoreResult<()> {
         let content = content.into();
         let path = self.root_dir.join(format!("{}.md", phase.as_str()));
         std::fs::write(&path, &content).map_err(CoreError::IoError)?;
         debug!("保存阶段产物 {:?} 到 {:?}", phase, path);
-        self.artifacts.insert(phase, PhaseArtifact::new(phase, content));
+        self.artifacts
+            .insert(phase, PhaseArtifact::new(phase, content));
         Ok(())
     }
 
@@ -489,7 +507,11 @@ impl ComposeWorkflow {
                     return Some(format!(
                         "执行阶段未完成：还有 {} 个任务未完成 ({})",
                         pending.len(),
-                        pending.iter().map(|t| t.id.as_str()).collect::<Vec<_>>().join(", ")
+                        pending
+                            .iter()
+                            .map(|t| t.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 }
             }
@@ -532,7 +554,11 @@ impl ComposeWorkflow {
             self.current_phase,
             completed_tasks,
             total_tasks,
-            if self.completed { "已完成" } else { "进行中" }
+            if self.completed {
+                "已完成"
+            } else {
+                "进行中"
+            }
         )
     }
 
@@ -844,7 +870,9 @@ mod tests {
     #[test]
     fn test_workflow_save_artifact() {
         let (_tmp, mut workflow) = create_test_workflow();
-        workflow.save_artifact(ComposePhase::Review, "审查报告内容").unwrap();
+        workflow
+            .save_artifact(ComposePhase::Review, "审查报告内容")
+            .unwrap();
         let artifact = workflow.get_artifact(ComposePhase::Review);
         assert!(artifact.is_some());
         assert_eq!(artifact.unwrap().content, "审查报告内容");
@@ -875,7 +903,9 @@ mod tests {
         assert!(result.is_err());
 
         // 设置任务后可以推进
-        workflow.set_tasks(vec![ComposeTask::new("T1", "任务", "描述")]).unwrap();
+        workflow
+            .set_tasks(vec![ComposeTask::new("T1", "任务", "描述")])
+            .unwrap();
         let next = workflow.advance().unwrap();
         assert_eq!(next, Some(ComposePhase::Execute));
     }
@@ -884,7 +914,9 @@ mod tests {
     fn test_workflow_advance_from_execute() {
         let (_tmp, mut workflow) = create_test_workflow();
         workflow.set_spec(Spec::new("测试", "描述")).unwrap();
-        workflow.set_tasks(vec![ComposeTask::new("T1", "任务", "描述")]).unwrap();
+        workflow
+            .set_tasks(vec![ComposeTask::new("T1", "任务", "描述")])
+            .unwrap();
         workflow.advance().unwrap(); // Spec → Plan
         workflow.advance().unwrap(); // Plan → Execute
 
@@ -902,7 +934,9 @@ mod tests {
     fn test_workflow_advance_from_review() {
         let (_tmp, mut workflow) = create_test_workflow();
         workflow.set_spec(Spec::new("测试", "描述")).unwrap();
-        workflow.set_tasks(vec![ComposeTask::new("T1", "任务", "描述")]).unwrap();
+        workflow
+            .set_tasks(vec![ComposeTask::new("T1", "任务", "描述")])
+            .unwrap();
         workflow.advance().unwrap(); // → Plan
         workflow.advance().unwrap(); // → Execute
         workflow.complete_task("T1").unwrap();
@@ -912,7 +946,9 @@ mod tests {
         let result = workflow.advance();
         assert!(result.is_err());
 
-        workflow.save_artifact(ComposePhase::Review, "审查通过").unwrap();
+        workflow
+            .save_artifact(ComposePhase::Review, "审查通过")
+            .unwrap();
         let next = workflow.advance().unwrap();
         assert_eq!(next, Some(ComposePhase::Verify));
     }
@@ -921,7 +957,9 @@ mod tests {
     fn test_workflow_advance_from_verify() {
         let (_tmp, mut workflow) = create_test_workflow();
         workflow.set_spec(Spec::new("测试", "描述")).unwrap();
-        workflow.set_tasks(vec![ComposeTask::new("T1", "任务", "描述")]).unwrap();
+        workflow
+            .set_tasks(vec![ComposeTask::new("T1", "任务", "描述")])
+            .unwrap();
         workflow.advance().unwrap(); // → Plan
         workflow.advance().unwrap(); // → Execute
         workflow.complete_task("T1").unwrap();
@@ -932,7 +970,9 @@ mod tests {
         let result = workflow.advance();
         assert!(result.is_err());
 
-        workflow.save_artifact(ComposePhase::Verify, "验证通过").unwrap();
+        workflow
+            .save_artifact(ComposePhase::Verify, "验证通过")
+            .unwrap();
         let next = workflow.advance().unwrap();
         assert_eq!(next, Some(ComposePhase::Merge));
         assert!(workflow.is_completed());
@@ -942,7 +982,9 @@ mod tests {
     fn test_workflow_advance_after_completed() {
         let (_tmp, mut workflow) = create_test_workflow();
         workflow.set_spec(Spec::new("测试", "描述")).unwrap();
-        workflow.set_tasks(vec![ComposeTask::new("T1", "任务", "描述")]).unwrap();
+        workflow
+            .set_tasks(vec![ComposeTask::new("T1", "任务", "描述")])
+            .unwrap();
         workflow.advance().unwrap(); // → Plan
         workflow.advance().unwrap(); // → Execute
         workflow.complete_task("T1").unwrap();
@@ -964,7 +1006,9 @@ mod tests {
         assert!(summary.contains("进行中"));
 
         workflow.set_spec(Spec::new("测试", "描述")).unwrap();
-        workflow.set_tasks(vec![ComposeTask::new("T1", "任务", "描述")]).unwrap();
+        workflow
+            .set_tasks(vec![ComposeTask::new("T1", "任务", "描述")])
+            .unwrap();
         let summary = workflow.progress_summary();
         assert!(summary.contains("1/1") || summary.contains("0/1"));
     }
@@ -973,10 +1017,12 @@ mod tests {
     fn test_workflow_load() {
         let (tmp, mut workflow) = create_test_workflow();
         workflow.set_spec(Spec::new("加载测试", "描述")).unwrap();
-        workflow.set_tasks(vec![
-            ComposeTask::new("T1", "任务1", "描述1"),
-            ComposeTask::new("T2", "任务2", "描述2"),
-        ]).unwrap();
+        workflow
+            .set_tasks(vec![
+                ComposeTask::new("T1", "任务1", "描述1"),
+                ComposeTask::new("T2", "任务2", "描述2"),
+            ])
+            .unwrap();
         drop(workflow);
 
         // 重新加载
@@ -990,9 +1036,13 @@ mod tests {
     fn test_workflow_load_infers_phase() {
         let (tmp, mut workflow) = create_test_workflow();
         workflow.set_spec(Spec::new("测试", "描述")).unwrap();
-        workflow.set_tasks(vec![ComposeTask::new("T1", "任务", "描述")]).unwrap();
+        workflow
+            .set_tasks(vec![ComposeTask::new("T1", "任务", "描述")])
+            .unwrap();
         workflow.complete_task("T1").unwrap();
-        workflow.save_artifact(ComposePhase::Review, "审查报告").unwrap();
+        workflow
+            .save_artifact(ComposePhase::Review, "审查报告")
+            .unwrap();
         drop(workflow);
 
         let loaded = ComposeWorkflow::load(tmp.path()).unwrap();

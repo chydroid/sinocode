@@ -279,16 +279,16 @@ fn parse_sections(body: &str) -> Option<Sections> {
     let lengths = parse_manifest(manifest_line)?;
 
     let specs: [SectionSpec; 4] = [
-        ("## Environment\n\n", |s: &mut Sections, v| s.environment = v),
+        ("## Environment\n\n", |s: &mut Sections, v| {
+            s.environment = v
+        }),
         ("## Workspace\n\n", |s: &mut Sections, v| s.workspace = v),
-        (
-            "## Background memory\n\n",
-            |s: &mut Sections, v| s.background_memory = v,
-        ),
-        (
-            "## Skills catalog\n\n",
-            |s: &mut Sections, v| s.skills_catalog = v,
-        ),
+        ("## Background memory\n\n", |s: &mut Sections, v| {
+            s.background_memory = v
+        }),
+        ("## Skills catalog\n\n", |s: &mut Sections, v| {
+            s.skills_catalog = v
+        }),
     ];
 
     let mut sections = Sections::default();
@@ -330,7 +330,12 @@ fn parse_sections(body: &str) -> Option<Sections> {
 
 #[allow(clippy::needless_range_loop)]
 fn parse_manifest(line: &str) -> Option<[usize; 4]> {
-    let names = ["Environment", "Workspace", "Background memory", "Skills catalog"];
+    let names = [
+        "Environment",
+        "Workspace",
+        "Background memory",
+        "Skills catalog",
+    ];
     let parts: Vec<&str> = line.split("; ").collect();
     if parts.len() != 4 {
         return None;

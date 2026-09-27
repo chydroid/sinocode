@@ -48,7 +48,10 @@ fn load_and_clean(path: &Path) -> Vec<WindowEntry> {
     entries.retain(|e| cncoder_core::crash_recovery::is_pid_running(e.pid));
     if entries.len() < before {
         // 写回清理后的注册表
-        let _ = fs::write(path, serde_json::to_string_pretty(&entries).unwrap_or_default());
+        let _ = fs::write(
+            path,
+            serde_json::to_string_pretty(&entries).unwrap_or_default(),
+        );
     }
     entries
 }
@@ -59,7 +62,10 @@ fn save(path: &Path, entries: &[WindowEntry]) -> io::Result<()> {
     fs::create_dir_all(parent)?;
     // 用写临时文件 + rename 实现原子性
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(entries).unwrap_or_default())?;
+    fs::write(
+        &tmp,
+        serde_json::to_string_pretty(entries).unwrap_or_default(),
+    )?;
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -96,10 +102,10 @@ pub fn unregister_window() {
 ///   - (true, Some(entry)) → 本进程（本窗口）已打开
 ///   - (false, Some(entry)) → 另一个进程（另一个窗口）已打开，可 focus
 ///   - (_, None) → 没有任何窗口打开
-pub fn find_window_with_project(
-    project_root: &str,
-) -> (bool, Option<WindowEntry>) {
-    let Some(path) = registry_path() else { return (false, None) };
+pub fn find_window_with_project(project_root: &str) -> (bool, Option<WindowEntry>) {
+    let Some(path) = registry_path() else {
+        return (false, None);
+    };
     let entries = load_and_clean(&path);
     let current_pid = std::process::id();
 
@@ -110,7 +116,10 @@ pub fn find_window_with_project(
     };
     let target = normalize(project_root);
 
-    if let Some(entry) = entries.iter().find(|e| normalize(&e.project_root) == target) {
+    if let Some(entry) = entries
+        .iter()
+        .find(|e| normalize(&e.project_root) == target)
+    {
         let is_same_process = entry.pid == current_pid;
         return (is_same_process, Some(entry.clone()));
     }

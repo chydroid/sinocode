@@ -34,10 +34,7 @@ fn test_config_save_and_load_roundtrip() {
     let loaded = CnCoderConfig::load_from_file(&config_path).unwrap();
     assert_eq!(loaded.general.default_provider, "anthropic");
     assert_eq!(loaded.general.default_model, "claude-sonnet-4-20250514");
-    assert_eq!(
-        loaded.api_keys.get("deepseek").unwrap(),
-        "sk-ds-test"
-    );
+    assert_eq!(loaded.api_keys.get("deepseek").unwrap(), "sk-ds-test");
 }
 
 /// 测试加载无效 TOML 文件应返回解析错误
@@ -202,10 +199,7 @@ fn test_config_serialize_deserialize_consistency() {
 
     assert_eq!(deserialized.general.default_provider, "deepseek");
     assert_eq!(deserialized.general.default_model, "deepseek-v4-flash");
-    assert_eq!(
-        deserialized.api_keys.get("deepseek").unwrap(),
-        "sk-ds-test"
-    );
+    assert_eq!(deserialized.api_keys.get("deepseek").unwrap(), "sk-ds-test");
     assert_eq!(deserialized.agent.max_iterations, 100);
     assert!(deserialized.sandbox.strict_mode);
 }

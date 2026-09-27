@@ -154,10 +154,7 @@ impl EditTransactionManager {
             failure_reason: None,
         };
 
-        self.transactions
-            .lock()
-            .await
-            .insert(id.clone(), tx);
+        self.transactions.lock().await.insert(id.clone(), tx);
         Ok(id)
     }
 
@@ -250,11 +247,7 @@ impl EditTransactionManager {
     /// 标记事务失败（记录失败原因，不自动回滚）
     ///
     /// 调用方应在捕获到编辑错误后调用此方法，然后决定是否调用 `rollback`。
-    pub async fn mark_failed(
-        &self,
-        tx_id: &str,
-        reason: String,
-    ) -> CoreResult<EditTransaction> {
+    pub async fn mark_failed(&self, tx_id: &str, reason: String) -> CoreResult<EditTransaction> {
         let mut txs = self.transactions.lock().await;
         let tx = txs
             .get_mut(tx_id)
@@ -365,10 +358,7 @@ impl cncoder_tools::types::EditTransactionCallback for EditTransactionCallbackWr
             .map_err(|e| e.to_string())
     }
 
-    async fn commit_transaction(
-        &self,
-        tx_id: &str,
-    ) -> Result<TransactionInfo, String> {
+    async fn commit_transaction(&self, tx_id: &str) -> Result<TransactionInfo, String> {
         self.manager
             .commit(tx_id)
             .await
@@ -376,10 +366,7 @@ impl cncoder_tools::types::EditTransactionCallback for EditTransactionCallbackWr
             .map_err(|e| e.to_string())
     }
 
-    async fn rollback_transaction(
-        &self,
-        tx_id: &str,
-    ) -> Result<TransactionInfo, String> {
+    async fn rollback_transaction(&self, tx_id: &str) -> Result<TransactionInfo, String> {
         self.manager
             .rollback(tx_id)
             .await
@@ -388,10 +375,7 @@ impl cncoder_tools::types::EditTransactionCallback for EditTransactionCallbackWr
     }
 
     async fn get_transaction(&self, tx_id: &str) -> Option<TransactionInfo> {
-        self.manager
-            .get(tx_id)
-            .await
-            .map(|tx| Self::to_info(&tx))
+        self.manager.get(tx_id).await.map(|tx| Self::to_info(&tx))
     }
 
     async fn list_active_transactions(&self) -> Vec<TransactionInfo> {
@@ -549,10 +533,7 @@ mod tests {
         assert_eq!(tx.state, TransactionState::RolledBack);
 
         // 验证文件已恢复
-        assert_eq!(
-            tokio::fs::read_to_string(&file).await.unwrap(),
-            "原始内容"
-        );
+        assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), "原始内容");
     }
 
     #[tokio::test]
@@ -578,7 +559,10 @@ mod tests {
             .mark_failed(&tx_id, "edit_file 失败: 行号越界".to_string())
             .await
             .unwrap();
-        assert_eq!(tx.failure_reason, Some("edit_file 失败: 行号越界".to_string()));
+        assert_eq!(
+            tx.failure_reason,
+            Some("edit_file 失败: 行号越界".to_string())
+        );
         // 仍可回滚（状态仍是 Active）
         assert_eq!(tx.state, TransactionState::Active);
     }

@@ -109,10 +109,7 @@ impl GoalCondition {
 
     /// 创建一个文件存在型目标
     pub fn file_existence(description: impl Into<String>, files: Vec<String>) -> Self {
-        let criteria: Vec<String> = files
-            .iter()
-            .map(|f| format!("文件 {} 存在", f))
-            .collect();
+        let criteria: Vec<String> = files.iter().map(|f| format!("文件 {} 存在", f)).collect();
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             goal_type: GoalType::FileExistence,
@@ -210,7 +207,10 @@ impl GoalEvaluator {
 
     /// 设置目标
     pub fn set_goal(&mut self, goal: GoalCondition) {
-        info!("设置停止目标: {} (类型: {:?})", goal.description, goal.goal_type);
+        info!(
+            "设置停止目标: {} (类型: {:?})",
+            goal.description, goal.goal_type
+        );
         self.goal = Some(goal);
     }
 
@@ -233,7 +233,11 @@ impl GoalEvaluator {
     ///
     /// 基于提供的证据评估每个成功条件。
     /// 对于规则可以判断的条件直接判断；对于需要 LLM 的条件标记为"需要 LLM 评估"。
-    pub fn evaluate(&mut self, evidence: &EvaluationEvidence, current_iteration: usize) -> CoreResult<GoalEvaluationResult> {
+    pub fn evaluate(
+        &mut self,
+        evidence: &EvaluationEvidence,
+        current_iteration: usize,
+    ) -> CoreResult<GoalEvaluationResult> {
         let Some(goal) = self.goal.as_mut() else {
             return Ok(GoalEvaluationResult {
                 satisfied: false,
@@ -331,7 +335,8 @@ impl GoalEvaluator {
         }
 
         // 规则 2：编译成功/无错误
-        if lower.contains("编译") || lower.contains("无错误") || lower.contains("没有错误") {
+        if lower.contains("编译") || lower.contains("无错误") || lower.contains("没有错误")
+        {
             if let Some(ref comp) = evidence.compilation_status {
                 return CriterionEvaluation {
                     description: criterion.to_string(),
@@ -398,7 +403,11 @@ impl GoalEvaluator {
     /// 构建 LLM Judge 评估 prompt
     ///
     /// 对于规则无法判断的条件，构建一个 prompt 供独立 LLM 调用评估。
-    pub fn build_judge_prompt(&self, evidence: &EvaluationEvidence, last_result: &GoalEvaluationResult) -> Option<String> {
+    pub fn build_judge_prompt(
+        &self,
+        evidence: &EvaluationEvidence,
+        last_result: &GoalEvaluationResult,
+    ) -> Option<String> {
         let goal = self.goal.as_ref()?;
 
         let mut prompt = format!(
@@ -412,7 +421,11 @@ impl GoalEvaluator {
         for (i, criterion) in goal.success_criteria.iter().enumerate() {
             let detail = last_result.details.get(i);
             let status = if let Some(d) = detail {
-                if d.met { "✓ 已满足" } else { "✗ 未满足" }
+                if d.met {
+                    "✓ 已满足"
+                } else {
+                    "✗ 未满足"
+                }
             } else {
                 "? 未评估"
             };
@@ -424,13 +437,19 @@ impl GoalEvaluator {
 
         prompt.push_str("\n## 当前证据\n");
         if let Some(ref tool_result) = evidence.last_tool_result {
-            prompt.push_str(&format!("最近工具结果: {}\n", Self::truncate(tool_result, 500)));
+            prompt.push_str(&format!(
+                "最近工具结果: {}\n",
+                Self::truncate(tool_result, 500)
+            ));
         }
         if let Some(ref output) = evidence.last_iteration_output {
             prompt.push_str(&format!("最近迭代输出: {}\n", Self::truncate(output, 500)));
         }
         if !evidence.modified_files.is_empty() {
-            prompt.push_str(&format!("修改的文件: {}\n", evidence.modified_files.join(", ")));
+            prompt.push_str(&format!(
+                "修改的文件: {}\n",
+                evidence.modified_files.join(", ")
+            ));
         }
         if let Some(ref test) = evidence.test_result {
             prompt.push_str(&format!(
@@ -460,7 +479,7 @@ impl GoalEvaluator {
                \"confidence\": 0.0-1.0,\n\
                \"summary\": \"...\"\n\
              }\n\
-             ```"
+             ```",
         );
 
         Some(prompt)
@@ -629,10 +648,8 @@ mod tests {
 
     #[test]
     fn test_goal_custom() {
-        let goal = GoalCondition::custom(
-            "自定义目标",
-            vec!["条件A".to_string(), "条件B".to_string()],
-        );
+        let goal =
+            GoalCondition::custom("自定义目标", vec!["条件A".to_string(), "条件B".to_string()]);
         assert_eq!(goal.goal_type, GoalType::Custom);
     }
 
@@ -670,10 +687,7 @@ mod tests {
         let mut evaluator = GoalEvaluator::new();
         let goal = GoalCondition::task_completion(
             "完成任务",
-            vec![
-                "所有测试通过".to_string(),
-                "编译无错误".to_string(),
-            ],
+            vec!["所有测试通过".to_string(), "编译无错误".to_string()],
         );
         evaluator.set_goal(goal);
 
@@ -704,10 +718,7 @@ mod tests {
         let mut evaluator = GoalEvaluator::new();
         let goal = GoalCondition::task_completion(
             "完成任务",
-            vec![
-                "所有测试通过".to_string(),
-                "编译无错误".to_string(),
-            ],
+            vec!["所有测试通过".to_string(), "编译无错误".to_string()],
         );
         evaluator.set_goal(goal);
 
@@ -736,8 +747,8 @@ mod tests {
     #[test]
     fn test_evaluate_max_iterations() {
         let mut evaluator = GoalEvaluator::new();
-        let goal = GoalCondition::task_completion("test", vec!["条件".to_string()])
-            .with_max_iterations(5);
+        let goal =
+            GoalCondition::task_completion("test", vec!["条件".to_string()]).with_max_iterations(5);
         evaluator.set_goal(goal);
 
         let evidence = EvaluationEvidence::default();
@@ -753,10 +764,7 @@ mod tests {
     #[test]
     fn test_evaluate_file_existence() {
         let mut evaluator = GoalEvaluator::new();
-        let goal = GoalCondition::file_existence(
-            "创建文件",
-            vec!["src/main.rs".to_string()],
-        );
+        let goal = GoalCondition::file_existence("创建文件", vec!["src/main.rs".to_string()]);
         evaluator.set_goal(goal);
 
         // 文件未修改
@@ -794,10 +802,7 @@ mod tests {
     #[test]
     fn test_evaluate_marks_completed() {
         let mut evaluator = GoalEvaluator::new();
-        let goal = GoalCondition::task_completion(
-            "test",
-            vec!["所有测试通过".to_string()],
-        );
+        let goal = GoalCondition::task_completion("test", vec!["所有测试通过".to_string()]);
         evaluator.set_goal(goal);
 
         let evidence = EvaluationEvidence {
@@ -948,10 +953,7 @@ mod tests {
         let mut evaluator = GoalEvaluator::new();
         let goal = GoalCondition::custom(
             "自定义",
-            vec![
-                "所有测试通过".to_string(),
-                "自定义条件需要评估".to_string(),
-            ],
+            vec!["所有测试通过".to_string(), "自定义条件需要评估".to_string()],
         );
         evaluator.set_goal(goal);
 

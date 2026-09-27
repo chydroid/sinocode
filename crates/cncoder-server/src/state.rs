@@ -4,12 +4,12 @@
 // 使用 Axum 的 State 共享机制，在所有 handler 之间共享应用状态。
 // =============================================================================
 
+use crate::types::SseEvent;
 use cncoder_core::{CnCoderConfig, SessionStore};
 use cncoder_models::router::ModelRouter;
 use cncoder_plugins::runtime::PluginRuntime;
 use cncoder_sandbox::guard::SandboxGuard;
 use cncoder_tools::executor::ToolExecutor;
-use crate::types::SseEvent;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex, RwLock};
@@ -72,7 +72,7 @@ impl AppState {
             txs.insert(session_id.to_string(), event_tx);
             need
         }; // 写锁在此释放
-        // 锁外修复旧任务可能遗留的孤立 tool_calls，避免阻塞其他 handler
+           // 锁外修复旧任务可能遗留的孤立 tool_calls，避免阻塞其他 handler
         if need_repair {
             self.repair_session_messages(session_id).await;
         }
@@ -89,93 +89,94 @@ impl AppState {
             Err(e) => {
                 tracing::warn!(
                     "加载会话 {} 数据失败，跳过孤立 tool_calls 修复: {}",
-                    session_id, e
+                    session_id,
+                    e
                 );
                 return;
             }
         };
-            let mut messages = data.messages.clone();
-            let mut changed = false;
+        let mut messages = data.messages.clone();
+        let mut changed = false;
 
-            // 使用"活跃集合"模式（与 agent.rs/chat.rs 一致），避免累积 HashSet
-            // 在 tool_call_id 复用时遗漏补占位消息
-            let mut active: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut patches: Vec<(usize, cncoder_models::types::ChatMessage)> = Vec::new();
+        // 使用"活跃集合"模式（与 agent.rs/chat.rs 一致），避免累积 HashSet
+        // 在 tool_call_id 复用时遗漏补占位消息
+        let mut active: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut patches: Vec<(usize, cncoder_models::types::ChatMessage)> = Vec::new();
 
-            for (i, msg) in messages.iter().enumerate() {
-                match msg.role.as_str() {
-                    "assistant" => {
-                        // 新 assistant 前如有未响应 tool_calls，补占位
-                        if !active.is_empty() {
-                            for id in active.drain() {
-                                patches.push((
-                                    i,
-                                    cncoder_models::types::ChatMessage::tool_result(
-                                        &id,
-                                        "{\"error\": \"推理被中断，工具未执行\"}",
-                                    ),
-                                ));
-                                changed = true;
-                            }
+        for (i, msg) in messages.iter().enumerate() {
+            match msg.role.as_str() {
+                "assistant" => {
+                    // 新 assistant 前如有未响应 tool_calls，补占位
+                    if !active.is_empty() {
+                        for id in active.drain() {
+                            patches.push((
+                                i,
+                                cncoder_models::types::ChatMessage::tool_result(
+                                    &id,
+                                    "{\"error\": \"推理被中断，工具未执行\"}",
+                                ),
+                            ));
+                            changed = true;
                         }
-                        if let Some(ref tool_calls) = msg.tool_calls {
-                            if !tool_calls.is_empty() {
-                                active.clear();
-                                for tc in tool_calls {
-                                    active.insert(tc.id.clone());
-                                }
+                    }
+                    if let Some(ref tool_calls) = msg.tool_calls {
+                        if !tool_calls.is_empty() {
+                            active.clear();
+                            for tc in tool_calls {
+                                active.insert(tc.id.clone());
                             }
                         }
                     }
-                    "tool" => {
-                        let tc_id = msg.tool_call_id.as_deref().unwrap_or("");
-                        active.remove(tc_id);
-                    }
-                    _ => {
-                        if !active.is_empty() {
-                            for id in active.drain() {
-                                patches.push((
-                                    i,
-                                    cncoder_models::types::ChatMessage::tool_result(
-                                        &id,
-                                        "{\"error\": \"推理被中断，工具未执行\"}",
-                                    ),
-                                ));
-                                changed = true;
-                            }
+                }
+                "tool" => {
+                    let tc_id = msg.tool_call_id.as_deref().unwrap_or("");
+                    active.remove(tc_id);
+                }
+                _ => {
+                    if !active.is_empty() {
+                        for id in active.drain() {
+                            patches.push((
+                                i,
+                                cncoder_models::types::ChatMessage::tool_result(
+                                    &id,
+                                    "{\"error\": \"推理被中断，工具未执行\"}",
+                                ),
+                            ));
+                            changed = true;
                         }
-                        active.clear();
                     }
+                    active.clear();
                 }
             }
+        }
 
-            // 末尾未响应的 tool_calls
-            if !active.is_empty() {
-                let pos = messages.len();
-                for id in active.drain() {
-                    patches.push((
-                        pos,
-                        cncoder_models::types::ChatMessage::tool_result(
-                            &id,
-                            "{\"error\": \"推理被中断，工具未执行\"}",
-                        ),
-                    ));
-                    changed = true;
-                }
+        // 末尾未响应的 tool_calls
+        if !active.is_empty() {
+            let pos = messages.len();
+            for id in active.drain() {
+                patches.push((
+                    pos,
+                    cncoder_models::types::ChatMessage::tool_result(
+                        &id,
+                        "{\"error\": \"推理被中断，工具未执行\"}",
+                    ),
+                ));
+                changed = true;
             }
+        }
 
-            if changed {
-                for (pos, patch) in patches.into_iter().rev() {
-                    messages.insert(pos, patch);
-                }
-                data.messages = messages;
-                data.updated_at = chrono::Utc::now();
-                if let Err(e) = self.session_store.save_data(&data).await {
-                    tracing::warn!("修复会话 {} 消息失败: {}", session_id, e);
-                } else {
-                    tracing::info!("已修复会话 {} 的孤立 tool_calls", session_id);
-                }
+        if changed {
+            for (pos, patch) in patches.into_iter().rev() {
+                messages.insert(pos, patch);
             }
+            data.messages = messages;
+            data.updated_at = chrono::Utc::now();
+            if let Err(e) = self.session_store.save_data(&data).await {
+                tracing::warn!("修复会话 {} 消息失败: {}", session_id, e);
+            } else {
+                tracing::info!("已修复会话 {} 的孤立 tool_calls", session_id);
+            }
+        }
     }
 
     /// 注销推理任务句柄和 SSE sender（任务正常完成后调用）
@@ -231,7 +232,8 @@ impl AppState {
                 }) {
                     tracing::debug!(
                         "取消任务时发送 SSE 事件失败 (session={}): {}",
-                        session_id, e
+                        session_id,
+                        e
                     );
                 }
             }

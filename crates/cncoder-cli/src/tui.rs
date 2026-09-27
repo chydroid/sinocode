@@ -13,9 +13,7 @@
 use cncoder_core::config::CnCoderConfig;
 use cncoder_core::convert::tool_to_definition;
 use cncoder_models::provider::ModelProvider;
-use cncoder_models::types::{
-    ChatMessage, ChatRequest, ToolCall, ToolDefinition,
-};
+use cncoder_models::types::{ChatMessage, ChatRequest, ToolCall, ToolDefinition};
 use cncoder_tools::executor::ToolExecutor;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
@@ -63,9 +61,17 @@ enum AppEvent {
     /// 工具调用开始
     ToolCallStart { name: String, args: String },
     /// 工具调用结果
-    ToolCallResult { name: String, success: bool, content: String, duration_ms: u64 },
+    ToolCallResult {
+        name: String,
+        success: bool,
+        content: String,
+        duration_ms: u64,
+    },
     /// 非流式推理完成
-    InferenceComplete { content: String, tool_calls: Vec<ToolCall> },
+    InferenceComplete {
+        content: String,
+        tool_calls: Vec<ToolCall>,
+    },
     /// 推理错误
     InferenceError(String),
 }
@@ -267,10 +273,13 @@ impl App {
                 // is_generating 仍为 true 会导致 TUI 死锁（无法发送新消息）。
                 // 主动重置状态，让用户能继续操作。
                 if self.is_generating {
-                    tracing::error!("上一个推理任务已结束但 is_generating 未重置（可能 panic），强制重置");
+                    tracing::error!(
+                        "上一个推理任务已结束但 is_generating 未重置（可能 panic），强制重置"
+                    );
                     self.is_generating = false;
                     self.status = AppStatus::Idle;
-                    self.current_output = "[推理任务异常终止（可能 panic），已强制重置状态]".to_string();
+                    self.current_output =
+                        "[推理任务异常终止（可能 panic），已强制重置状态]".to_string();
                 } else {
                     tracing::debug!("上一个推理任务已正常结束");
                 }
@@ -368,10 +377,10 @@ impl App {
                 };
             }
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.toggle_plan_mode();
+                self.toggle_plan_mode();
             }
             KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.clear_screen();
+                self.clear_screen();
             }
             _ => {}
         }
@@ -513,7 +522,12 @@ impl App {
     fn toggle_plan_mode(&mut self) {
         self.plan_mode = !self.plan_mode;
         // 直接通过 Arc<RwLock<bool>> 写入，避免 Arc::get_mut 在引用计数 > 1 时静默失败
-        *self.executor.context().plan_mode.write().unwrap_or_else(|e| e.into_inner()) = self.plan_mode;
+        *self
+            .executor
+            .context()
+            .plan_mode
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = self.plan_mode;
     }
 
     /// 清屏
@@ -573,7 +587,10 @@ impl App {
                     tc.args_summary.push_str(&arguments);
                     // 截断显示
                     if tc.args_summary.chars().count() > 100 {
-                        tc.args_summary = format!("{}...", tc.args_summary.chars().take(97).collect::<String>());
+                        tc.args_summary = format!(
+                            "{}...",
+                            tc.args_summary.chars().take(97).collect::<String>()
+                        );
                     }
                 }
             }
@@ -661,7 +678,10 @@ impl App {
                     tc.duration_ms = duration_ms;
                 }
             }
-            AppEvent::InferenceComplete { content, tool_calls } => {
+            AppEvent::InferenceComplete {
+                content,
+                tool_calls,
+            } => {
                 self.current_thinking.clear();
                 // 非流式推理完成
                 // 流式路径（StreamDone）已组装 assistant 消息，此处会收到空的 InferenceComplete，
@@ -682,7 +702,8 @@ impl App {
                 self.current_thinking.clear();
                 self.status = AppStatus::Error;
                 self.is_generating = false;
-                self.messages.push(ChatMessage::assistant(format!("[错误] {}", err)));
+                self.messages
+                    .push(ChatMessage::assistant(format!("[错误] {}", err)));
                 self.current_output.clear();
             }
         }
@@ -762,7 +783,15 @@ async fn run_agent_loop(
             Ok(result) => result,
             Err(_) => {
                 // 流式失败，尝试非流式
-                match try_non_stream_inference(&provider, &model_name, &messages, &tools, max_output_tokens).await {
+                match try_non_stream_inference(
+                    &provider,
+                    &model_name,
+                    &messages,
+                    &tools,
+                    max_output_tokens,
+                )
+                .await
+                {
                     Ok(result) => result,
                     Err(e) => {
                         let _ = tx.send(AppEvent::InferenceError(e.to_string()));
@@ -891,16 +920,17 @@ async fn try_stream_inference(
                                 arguments: delta.arguments.clone(),
                             });
 
-                            let entry = tool_calls_map
-                                .entry(delta.index)
-                                .or_insert_with(|| ToolCall {
-                                    id: String::new(),
-                                    call_type: "function".to_string(),
-                                    function: cncoder_models::types::FunctionCall {
-                                        name: String::new(),
-                                        arguments: String::new(),
-                                    },
-                                });
+                            let entry =
+                                tool_calls_map
+                                    .entry(delta.index)
+                                    .or_insert_with(|| ToolCall {
+                                        id: String::new(),
+                                        call_type: "function".to_string(),
+                                        function: cncoder_models::types::FunctionCall {
+                                            name: String::new(),
+                                            arguments: String::new(),
+                                        },
+                                    });
 
                             if let Some(id) = delta.id {
                                 if !id.is_empty() {
@@ -960,7 +990,10 @@ async fn try_non_stream_inference(
         .next()
         .ok_or_else(|| anyhow::anyhow!("模型返回空响应"))?;
 
-    Ok((choice.message.content.as_text(), choice.message.tool_calls.unwrap_or_default()))
+    Ok((
+        choice.message.content.as_text(),
+        choice.message.tool_calls.unwrap_or_default(),
+    ))
 }
 
 // =============================================================================
@@ -991,10 +1024,10 @@ fn ui(f: &mut Frame, app: &App) {
     let left_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),  // 标题栏
-            Constraint::Min(5),     // 对话区
-            Constraint::Length(3),  // 输入框
-            Constraint::Length(1),  // 快捷键提示
+            Constraint::Length(1), // 标题栏
+            Constraint::Min(5),    // 对话区
+            Constraint::Length(3), // 输入框
+            Constraint::Length(1), // 快捷键提示
         ])
         .split(left_area);
 
@@ -1035,10 +1068,7 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::DarkGray),
         ),
         Span::raw(" │ "),
-        Span::styled(
-            &app.model_name,
-            Style::default().fg(Color::Yellow),
-        ),
+        Span::styled(&app.model_name, Style::default().fg(Color::Yellow)),
         Span::raw(" │ "),
         Span::styled(
             mode_str,
@@ -1061,11 +1091,8 @@ fn render_title_bar(f: &mut Frame, area: Rect, app: &App) {
         ),
     ]);
 
-    let paragraph = Paragraph::new(title).style(
-        Style::default()
-            .bg(Color::DarkGray)
-            .fg(Color::White),
-    );
+    let paragraph =
+        Paragraph::new(title).style(Style::default().bg(Color::DarkGray).fg(Color::White));
     f.render_widget(paragraph, area);
 }
 
@@ -1147,9 +1174,7 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
                 lines.push(Line::from(vec![
                     Span::styled(
                         " 结果 ",
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::DarkGray),
+                        Style::default().fg(Color::Black).bg(Color::DarkGray),
                     ),
                     Span::raw(" "),
                 ]));
@@ -1169,11 +1194,7 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
     for tc in &app.tool_calls {
         if tc.completed {
             let status_icon = if tc.success { "✓" } else { "✗" };
-            let status_color = if tc.success {
-                Color::Green
-            } else {
-                Color::Red
-            };
+            let status_color = if tc.success { Color::Green } else { Color::Red };
             lines.push(Line::from(vec![
                 Span::styled(
                     " [工具] ",
@@ -1182,10 +1203,7 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) {
                         .bg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!("{} ", tc.name),
-                    Style::default().fg(Color::Yellow),
-                ),
+                Span::styled(format!("{} ", tc.name), Style::default().fg(Color::Yellow)),
                 Span::styled(
                     format!("{} ", status_icon),
                     Style::default().fg(status_color),
@@ -1352,18 +1370,13 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) {
             vertical: 0,
             horizontal: 1,
         });
-        let char_index = app.input[..app.cursor_position]
-            .chars()
-            .count();
+        let char_index = app.input[..app.cursor_position].chars().count();
         // 兜底防止终端宽度为 0 时除零 panic，并统一 row/col 使用同一除数
         let width = (input_area.width as usize).max(1);
         let row = char_index / width;
         let col = char_index % width;
 
-        f.set_cursor_position((
-            input_area.x + col as u16,
-            input_area.y + row as u16,
-        ));
+        f.set_cursor_position((input_area.x + col as u16, input_area.y + row as u16));
     }
 }
 
@@ -1374,11 +1387,8 @@ fn render_shortcut_bar(f: &mut Frame, area: Rect, app: &App) {
         InputMode::Editing => " Enter/Ctrl+S:发送  Tab:面板  Ctrl+P:Plan  Ctrl+L:清屏  Ctrl+C:退出",
     };
 
-    let paragraph = Paragraph::new(shortcuts).style(
-        Style::default()
-            .fg(Color::DarkGray)
-            .bg(Color::Black),
-    );
+    let paragraph =
+        Paragraph::new(shortcuts).style(Style::default().fg(Color::DarkGray).bg(Color::Black));
     f.render_widget(paragraph, area);
 }
 
@@ -1549,8 +1559,7 @@ fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
         })
         .collect();
 
-    let paragraph = Paragraph::new(lines)
-        .wrap(Wrap { trim: false });
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     f.render_widget(paragraph, inner);
 }
 
@@ -1679,16 +1688,14 @@ mod tests {
         fn config(&self) -> &ProviderConfig {
             fake_cfg()
         }
-        async fn chat(
-            &self,
-            _request: ChatRequest,
-        ) -> ModelResult<ChatResponse> {
+        async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
             Err(ModelError::UnsupportedFeature("测试用".to_string()))
         }
         async fn chat_stream(
             &self,
             _request: ChatRequest,
-        ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>> {
+        ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+        {
             let thinking_chunk = ChatStreamChunk {
                 id: "x".into(),
                 model: "fake".into(),
@@ -1719,11 +1726,12 @@ mod tests {
                 }],
                 usage: None,
             };
-            let stream: Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send> =
-                Box::new(futures::stream::iter(vec![
-                    Ok::<_, ModelError>(thinking_chunk),
-                    Ok::<_, ModelError>(content_chunk),
-                ]));
+            let stream: Box<
+                dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send,
+            > = Box::new(futures::stream::iter(vec![
+                Ok::<_, ModelError>(thinking_chunk),
+                Ok::<_, ModelError>(content_chunk),
+            ]));
             Ok(stream)
         }
     }
@@ -1736,8 +1744,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
 
         let req = ChatRequest::new("fake-model", vec![ChatMessage::user("hi")]);
-        let (content, tool_calls) =
-            try_stream_inference(&provider, req, &tx).await.unwrap();
+        let (content, tool_calls) = try_stream_inference(&provider, req, &tx).await.unwrap();
 
         assert_eq!(content, "最终答案");
         assert!(tool_calls.is_empty());
@@ -1751,10 +1758,9 @@ mod tests {
                         saw_thinking = true;
                     }
                 }
-                AppEvent::StreamToken(t)
-                    if t == "最终答案" => {
-                        saw_token = true;
-                    }
+                AppEvent::StreamToken(t) if t == "最终答案" => {
+                    saw_token = true;
+                }
                 _ => {}
             }
         }

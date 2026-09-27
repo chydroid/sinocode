@@ -51,10 +51,7 @@ pub enum TelemetryEvent {
         success: bool,
     },
     /// 功能使用
-    FeatureUsage {
-        feature: String,
-        count: u64,
-    },
+    FeatureUsage { feature: String, count: u64 },
     /// 错误
     Error {
         error_type: String,
@@ -337,7 +334,10 @@ impl TelemetryClient {
         let events = std::mem::take(&mut self.event_buffer);
         let event_count = events.len();
 
-        debug!("遥测: 正在发送 {} 个事件到 {}", event_count, self.config.endpoint);
+        debug!(
+            "遥测: 正在发送 {} 个事件到 {}",
+            event_count, self.config.endpoint
+        );
 
         // 使用 reqwest 发送 JSON
         let client = reqwest::Client::builder()
@@ -402,8 +402,7 @@ impl TelemetryClient {
         let requests_per_minute = self.total_requests as f64 / uptime_minutes;
 
         let tokens_per_request = if self.total_requests > 0 {
-            (self.total_input_tokens + self.total_output_tokens) as f64
-                / self.total_requests as f64
+            (self.total_input_tokens + self.total_output_tokens) as f64 / self.total_requests as f64
         } else {
             0.0
         };
@@ -467,9 +466,7 @@ static TELEMETRY_CLIENT: OnceLock<Mutex<TelemetryClient>> = OnceLock::new();
 
 /// 获取全局遥测客户端
 pub fn global_telemetry() -> &'static Mutex<TelemetryClient> {
-    TELEMETRY_CLIENT.get_or_init(|| {
-        Mutex::new(TelemetryClient::new(TelemetryConfig::default()))
-    })
+    TELEMETRY_CLIENT.get_or_init(|| Mutex::new(TelemetryClient::new(TelemetryConfig::default())))
 }
 
 /// 初始化遥测系统
@@ -510,7 +507,13 @@ pub fn global_track_model_request(
     match client.lock() {
         Ok(mut guard) => {
             guard.track_model_request(
-                provider, model, stream, latency_ms, input_tokens, output_tokens, success,
+                provider,
+                model,
+                stream,
+                latency_ms,
+                input_tokens,
+                output_tokens,
+                success,
                 error_type,
             );
         }

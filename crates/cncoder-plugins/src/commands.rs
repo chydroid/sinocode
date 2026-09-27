@@ -266,7 +266,10 @@ mod tests {
         let cmd = CustomCommand::from_file(&cmd_file).unwrap();
         assert_eq!(cmd.name, "testcmd");
         assert_eq!(cmd.description, "A test command");
-        assert_eq!(cmd.allowed_tools, Some(vec!["Bash".to_string(), "Read".to_string()]));
+        assert_eq!(
+            cmd.allowed_tools,
+            Some(vec!["Bash".to_string(), "Read".to_string()])
+        );
         assert_eq!(cmd.argument_hint, Some("[file]".to_string()));
         assert!(cmd.prompt.contains("Please test $ARGUMENTS now."));
 
@@ -307,7 +310,11 @@ mod tests {
         write!(f1, "Command 1: $ARGUMENTS").unwrap();
 
         let mut f2 = std::fs::File::create(cmds_dir.join("cmd2.md")).unwrap();
-        write!(f2, "---\ndescription: Second command\n---\nCommand 2: $ARGUMENTS").unwrap();
+        write!(
+            f2,
+            "---\ndescription: Second command\n---\nCommand 2: $ARGUMENTS"
+        )
+        .unwrap();
 
         let commands = load_commands_from_dir(&cmds_dir);
         assert_eq!(commands.len(), 2);

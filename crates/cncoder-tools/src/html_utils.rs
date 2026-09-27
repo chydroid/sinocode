@@ -45,8 +45,7 @@ pub fn html_to_markdown(html: &str) -> String {
     let without_scripts = strip_html_blocks(html, &["script", "style", "noscript", "head"]);
 
     // 2. 提取 <title> 用于首行（若有）
-    let title = extract_first_match(html, &["title"])
-        .map(|t| format!("# {}\n\n", t.trim()));
+    let title = extract_first_match(html, &["title"]).map(|t| format!("# {}\n\n", t.trim()));
 
     // 3. 逐标签替换为 Markdown 等价物
     //    注意：顺序很重要，先处理块级元素
@@ -54,84 +53,124 @@ pub fn html_to_markdown(html: &str) -> String {
 
     // 代码块 <pre><code>...</code></pre>
     static PRE_CODE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let pre_code_re = PRE_CODE_RE.get_or_init(|| regex::Regex::new(r"(?is)<pre[^>]*>[\s\S]*?<code[^>]*>([\s\S]*?)</code>[\s\S]*?</pre>").unwrap());
-    s = pre_code_re.replace_all(&s, |c: &regex::Captures| {
-        format!("\n```\n{}\n```\n", decode_html_entities(&c[1]))
-    }).to_string();
+    let pre_code_re = PRE_CODE_RE.get_or_init(|| {
+        regex::Regex::new(r"(?is)<pre[^>]*>[\s\S]*?<code[^>]*>([\s\S]*?)</code>[\s\S]*?</pre>")
+            .unwrap()
+    });
+    s = pre_code_re
+        .replace_all(&s, |c: &regex::Captures| {
+            format!("\n```\n{}\n```\n", decode_html_entities(&c[1]))
+        })
+        .to_string();
     // 独立 <pre>
     static PRE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let pre_re = PRE_RE.get_or_init(|| regex::Regex::new(r"(?is)<pre[^>]*>([\s\S]*?)</pre>").unwrap());
-    s = pre_re.replace_all(&s, |c: &regex::Captures| {
-        format!("\n```\n{}\n```\n", decode_html_entities(&c[1]))
-    }).to_string();
+    let pre_re =
+        PRE_RE.get_or_init(|| regex::Regex::new(r"(?is)<pre[^>]*>([\s\S]*?)</pre>").unwrap());
+    s = pre_re
+        .replace_all(&s, |c: &regex::Captures| {
+            format!("\n```\n{}\n```\n", decode_html_entities(&c[1]))
+        })
+        .to_string();
     // 行内 <code>
     static CODE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let code_re = CODE_RE.get_or_init(|| regex::Regex::new(r"(?is)<code[^>]*>([\s\S]*?)</code>").unwrap());
-    s = code_re.replace_all(&s, |c: &regex::Captures| {
-        format!("`{}`", decode_html_entities(&c[1]))
-    }).to_string();
+    let code_re =
+        CODE_RE.get_or_init(|| regex::Regex::new(r"(?is)<code[^>]*>([\s\S]*?)</code>").unwrap());
+    s = code_re
+        .replace_all(&s, |c: &regex::Captures| {
+            format!("`{}`", decode_html_entities(&c[1]))
+        })
+        .to_string();
 
     // 标题 h1-h6
     static H_RE: [std::sync::OnceLock<regex::Regex>; 6] = [
-        std::sync::OnceLock::new(), std::sync::OnceLock::new(),
-        std::sync::OnceLock::new(), std::sync::OnceLock::new(),
-        std::sync::OnceLock::new(), std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
     ];
     for (i, (tag, prefix)) in [
-        ("h1", "# "), ("h2", "## "), ("h3", "### "),
-        ("h4", "#### "), ("h5", "##### "), ("h6", "###### "),
-    ].iter().enumerate() {
+        ("h1", "# "),
+        ("h2", "## "),
+        ("h3", "### "),
+        ("h4", "#### "),
+        ("h5", "##### "),
+        ("h6", "###### "),
+    ]
+    .iter()
+    .enumerate()
+    {
         let re = H_RE[i].get_or_init(|| {
             regex::Regex::new(&format!(r"(?is)<{}[^>]*>([\s\S]*?)</{}>", tag, tag)).unwrap()
         });
-        s = re.replace_all(&s, |c: &regex::Captures| {
-            format!("\n{}{}\n", prefix, html_to_text(&c[1]))
-        }).to_string();
+        s = re
+            .replace_all(&s, |c: &regex::Captures| {
+                format!("\n{}{}\n", prefix, html_to_text(&c[1]))
+            })
+            .to_string();
     }
 
     // 链接 <a href="...">text</a>
     static A_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let a_re = A_RE.get_or_init(|| regex::Regex::new(r#"(?is)<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)</a>"#).unwrap());
-    s = a_re.replace_all(&s, |c: &regex::Captures| {
-        let href = &c[1];
-        let text = html_to_text(&c[2]);
-        if text.is_empty() {
-            format!("[{}]({})", href, href)
-        } else {
-            format!("[{}]({})", text, href)
-        }
-    }).to_string();
+    let a_re = A_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?is)<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)</a>"#).unwrap()
+    });
+    s = a_re
+        .replace_all(&s, |c: &regex::Captures| {
+            let href = &c[1];
+            let text = html_to_text(&c[2]);
+            if text.is_empty() {
+                format!("[{}]({})", href, href)
+            } else {
+                format!("[{}]({})", text, href)
+            }
+        })
+        .to_string();
 
     // 图片 <img src="..." alt="...">
     static IMG_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let img_re = IMG_RE.get_or_init(|| regex::Regex::new(r#"(?is)<img\s+[^>]*src=["']([^"']+)["'][^>]*alt=["']([^"']*)["'][^>]*/??>"#).unwrap());
-    s = img_re.replace_all(&s, |c: &regex::Captures| {
-        format!("![{}]({})", &c[2], &c[1])
-    }).to_string();
+    let img_re = IMG_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?is)<img\s+[^>]*src=["']([^"']+)["'][^>]*alt=["']([^"']*)["'][^>]*/??>"#,
+        )
+        .unwrap()
+    });
+    s = img_re
+        .replace_all(&s, |c: &regex::Captures| format!("![{}]({})", &c[2], &c[1]))
+        .to_string();
     static IMG_RE2: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let img_re2 = IMG_RE2.get_or_init(|| regex::Regex::new(r#"(?is)<img\s+[^>]*src=["']([^"']+)["'][^>]*/??>"#).unwrap());
-    s = img_re2.replace_all(&s, |c: &regex::Captures| {
-        format!("![]({})", &c[1])
-    }).to_string();
+    let img_re2 = IMG_RE2.get_or_init(|| {
+        regex::Regex::new(r#"(?is)<img\s+[^>]*src=["']([^"']+)["'][^>]*/??>"#).unwrap()
+    });
+    s = img_re2
+        .replace_all(&s, |c: &regex::Captures| format!("![]({})", &c[1]))
+        .to_string();
 
     // 列表 <ul>/<ol> + <li>
     static LI_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let li_re = LI_RE.get_or_init(|| regex::Regex::new(r"(?is)<li[^>]*>([\s\S]*?)</li>").unwrap());
-    s = li_re.replace_all(&s, |c: &regex::Captures| {
-        format!("\n- {}", html_to_text(&c[1]).replace('\n', " "))
-    }).to_string();
+    s = li_re
+        .replace_all(&s, |c: &regex::Captures| {
+            format!("\n- {}", html_to_text(&c[1]).replace('\n', " "))
+        })
+        .to_string();
     static UL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let ul_re = UL_RE.get_or_init(|| regex::Regex::new(r"(?is)</?[uo]l[^>]*>").unwrap());
     s = ul_re.replace_all(&s, "\n").to_string();
 
     // 引用 <blockquote>
     static BQ_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let bq_re = BQ_RE.get_or_init(|| regex::Regex::new(r"(?is)<blockquote[^>]*>([\s\S]*?)</blockquote>").unwrap());
-    s = bq_re.replace_all(&s, |c: &regex::Captures| {
-        let inner = html_to_text(&c[1]);
-        let quoted: Vec<String> = inner.lines().map(|l| format!("> {}", l)).collect();
-        format!("\n{}\n", quoted.join("\n"))
-    }).to_string();
+    let bq_re = BQ_RE.get_or_init(|| {
+        regex::Regex::new(r"(?is)<blockquote[^>]*>([\s\S]*?)</blockquote>").unwrap()
+    });
+    s = bq_re
+        .replace_all(&s, |c: &regex::Captures| {
+            let inner = html_to_text(&c[1]);
+            let quoted: Vec<String> = inner.lines().map(|l| format!("> {}", l)).collect();
+            format!("\n{}\n", quoted.join("\n"))
+        })
+        .to_string();
 
     // 段落 <p> 和 <br>
     static P_CLOSE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -146,7 +185,8 @@ pub fn html_to_markdown(html: &str) -> String {
 
     // 强调 <strong>/<b> → **, <em>/<i> → *
     static STRONG_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let strong_re = STRONG_RE.get_or_init(|| regex::Regex::new(r"(?is)</?(?:strong|b)[^>]*>").unwrap());
+    let strong_re =
+        STRONG_RE.get_or_init(|| regex::Regex::new(r"(?is)</?(?:strong|b)[^>]*>").unwrap());
     s = strong_re.replace_all(&s, "**").to_string();
     static EM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let em_re = EM_RE.get_or_init(|| regex::Regex::new(r"(?is)</?(?:em|i)[^>]*>").unwrap());
@@ -202,9 +242,8 @@ pub(crate) fn strip_html_blocks(html: &str, tags: &[&str]) -> String {
         let block_re = block.get_or_init(|| {
             regex::Regex::new(&format!(r"(?is)<{}[^>]*>[\s\S]*?</{}>", tag, tag)).unwrap()
         });
-        let self_re = self_close.get_or_init(|| {
-            regex::Regex::new(&format!(r"(?is)<{}[^>]*/?>", tag)).unwrap()
-        });
+        let self_re = self_close
+            .get_or_init(|| regex::Regex::new(&format!(r"(?is)<{}[^>]*/?>", tag)).unwrap());
         Some((block_re, self_re))
     };
 
@@ -231,9 +270,7 @@ pub(crate) fn strip_html_blocks(html: &str, tags: &[&str]) -> String {
 /// 获取缓存的 title 正则（提取到循环外以避免 clippy::regex_creation_in_loops）
 fn get_title_regex() -> &'static regex::Regex {
     static TITLE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    TITLE_RE.get_or_init(|| {
-        regex::Regex::new(r"(?is)<title[^>]*>([\s\S]*?)</title>").unwrap()
-    })
+    TITLE_RE.get_or_init(|| regex::Regex::new(r"(?is)<title[^>]*>([\s\S]*?)</title>").unwrap())
 }
 
 /// 提取指定标签的首次匹配内容（去标签）

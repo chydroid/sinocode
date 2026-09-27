@@ -22,9 +22,7 @@ fn run_with_timeout(
     cmd: &mut std::process::Command,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动子进程失败: {}", e))?;
+    let mut child = cmd.spawn().map_err(|e| format!("启动子进程失败: {}", e))?;
 
     let deadline = Instant::now() + timeout;
     loop {
@@ -117,10 +115,8 @@ impl WorktreeManager {
             use std::os::windows::process::CommandExt;
             git_cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
-        let git_result = run_with_timeout(
-            &mut git_cmd,
-            Duration::from_secs(GIT_COMMAND_TIMEOUT_SECS),
-        );
+        let git_result =
+            run_with_timeout(&mut git_cmd, Duration::from_secs(GIT_COMMAND_TIMEOUT_SECS));
 
         match git_result {
             Ok(output) if output.status.success() => {
@@ -155,7 +151,11 @@ impl WorktreeManager {
 
     /// 清理指定的 worktree
     pub fn cleanup(&mut self, worktree_id: &str) -> Result<(), String> {
-        if let Some(pos) = self.active_worktrees.iter().position(|w| w.id == worktree_id) {
+        if let Some(pos) = self
+            .active_worktrees
+            .iter()
+            .position(|w| w.id == worktree_id)
+        {
             let worktree = self.active_worktrees.remove(pos);
 
             // 尝试 git worktree remove
@@ -174,10 +174,7 @@ impl WorktreeManager {
             }
             // R11-DEEP-011: 不再 `let _ =` 静默丢弃 git 输出，且添加 60 秒超时。
             // 超时或失败不影响后续的物理删除（兜底），仅记录日志便于排障。
-            match run_with_timeout(
-                &mut git_cmd,
-                Duration::from_secs(GIT_COMMAND_TIMEOUT_SECS),
-            ) {
+            match run_with_timeout(&mut git_cmd, Duration::from_secs(GIT_COMMAND_TIMEOUT_SECS)) {
                 Ok(output) if output.status.success() => {
                     tracing::debug!("git worktree remove 成功: {}", worktree.path.display());
                 }
@@ -190,10 +187,7 @@ impl WorktreeManager {
                     );
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        "git worktree remove 执行失败: {}（将继续物理删除）",
-                        e
-                    );
+                    tracing::warn!("git worktree remove 执行失败: {}（将继续物理删除）", e);
                 }
             }
 
@@ -208,15 +202,9 @@ impl WorktreeManager {
 
     /// 清理所有 worktree
     pub fn cleanup_all(&mut self) -> Vec<Result<(), String>> {
-        let ids: Vec<String> = self
-            .active_worktrees
-            .iter()
-            .map(|w| w.id.clone())
-            .collect();
+        let ids: Vec<String> = self.active_worktrees.iter().map(|w| w.id.clone()).collect();
 
-        ids.iter()
-            .map(|id| self.cleanup(id))
-            .collect()
+        ids.iter().map(|id| self.cleanup(id)).collect()
     }
 
     /// 获取 worktree 的硬拒绝规则
@@ -240,15 +228,10 @@ fn copy_project_files(src: &Path, dst: &Path) -> Result<(), String> {
     // 因此 skip_dirs 中不能使用 ".cncoder/worktrees" 这种路径形式
     let skip_dirs = [".git", "target", "node_modules", ".cncoder"];
 
-    for entry in
-        std::fs::read_dir(src).map_err(|e| format!("读取源目录失败: {}", e))?
-    {
+    for entry in std::fs::read_dir(src).map_err(|e| format!("读取源目录失败: {}", e))? {
         let entry = entry.map_err(|e| format!("读取目录条目失败: {}", e))?;
         let path = entry.path();
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
         if skip_dirs.contains(&file_name) {
             continue;
@@ -279,15 +262,10 @@ fn copy_dir_limited(src: &Path, dst: &Path, max_depth: u32) -> Result<(), String
         return Ok(());
     }
 
-    for entry in
-        std::fs::read_dir(src).map_err(|e| format!("读取目录失败: {}", e))?
-    {
+    for entry in std::fs::read_dir(src).map_err(|e| format!("读取目录失败: {}", e))? {
         let entry = entry.map_err(|e| format!("读取条目失败: {}", e))?;
         let path = entry.path();
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
         // 跳过隐藏文件和大型目录
         if file_name.starts_with('.') {

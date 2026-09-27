@@ -109,7 +109,13 @@ impl AuthTokenStore {
     fn token_path(&self, provider_id: &str) -> PathBuf {
         let provider = provider_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect::<String>();
         self.dir.join(format!("{provider}.json"))
     }
@@ -194,7 +200,9 @@ mod tests {
         let (store, _dir) = tmp_store();
         assert!(store.load("nope").is_none(), "未保存应返回 None");
 
-        store.save("kp", &OAuthToken::new("abc", None, 0, Some(1))).unwrap();
+        store
+            .save("kp", &OAuthToken::new("abc", None, 0, Some(1)))
+            .unwrap();
         assert!(store.load("kp").is_some());
 
         store.remove("kp").unwrap();

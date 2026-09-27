@@ -8,7 +8,7 @@
 //! - 响应格式约束：确保输出符合预期格式
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 /// 结构化输出模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +142,9 @@ impl StructuredOutputParser {
                             return ValidationResult {
                                 valid: true,
                                 errors: vec![format!("JSON 已自动修复: {}", e)],
-                                fixed_content: Some(serde_json::to_string_pretty(&value).unwrap_or_default()),
+                                fixed_content: Some(
+                                    serde_json::to_string_pretty(&value).unwrap_or_default(),
+                                ),
                                 extracted: Some(value),
                             };
                         }
@@ -239,7 +241,9 @@ impl StructuredOutputParser {
                 return ValidationResult {
                     valid: true,
                     errors: Vec::new(),
-                    fixed_content: Some(serde_json::to_string_pretty(&tool_calls).unwrap_or_default()),
+                    fixed_content: Some(
+                        serde_json::to_string_pretty(&tool_calls).unwrap_or_default(),
+                    ),
                     extracted: Some(tool_calls),
                 };
             }
@@ -371,9 +375,23 @@ fn fix_single_quotes(text: &str) -> String {
             if chars[i] == '\'' {
                 // 检查是否是字符串边界（前一个字符是空格、冒号、逗号、括号等）
                 let prev = if i > 0 { chars[i - 1] } else { ' ' };
-                let next = if i + 1 < chars.len() { chars[i + 1] } else { ' ' };
-                if prev.is_whitespace() || prev == ':' || prev == ',' || prev == '{' || prev == '[' || prev == '\n'
-                    || next.is_whitespace() || next == ':' || next == ',' || next == '}' || next == ']' || next == '\n'
+                let next = if i + 1 < chars.len() {
+                    chars[i + 1]
+                } else {
+                    ' '
+                };
+                if prev.is_whitespace()
+                    || prev == ':'
+                    || prev == ','
+                    || prev == '{'
+                    || prev == '['
+                    || prev == '\n'
+                    || next.is_whitespace()
+                    || next == ':'
+                    || next == ','
+                    || next == '}'
+                    || next == ']'
+                    || next == '\n'
                 {
                     result.push('"');
                 } else {
@@ -416,7 +434,9 @@ fn validate_json_schema(value: &Value, schema: &Value) -> Vec<String> {
 
                 // 检查 required 字段
                 if let Some(required) = schema.get("required").and_then(|v| v.as_array()) {
-                    let obj = value.as_object().expect("validate_json_schema: 已检查 value.is_object()");
+                    let obj = value
+                        .as_object()
+                        .expect("validate_json_schema: 已检查 value.is_object()");
                     for field in required {
                         if let Some(field_name) = field.as_str() {
                             if !obj.contains_key(field_name) {
@@ -428,7 +448,9 @@ fn validate_json_schema(value: &Value, schema: &Value) -> Vec<String> {
 
                 // 检查 properties
                 if let Some(properties) = schema.get("properties").and_then(|v| v.as_object()) {
-                    let obj = value.as_object().expect("validate_json_schema: 已检查 value.is_object()");
+                    let obj = value
+                        .as_object()
+                        .expect("validate_json_schema: 已检查 value.is_object()");
                     for (key, prop_schema) in properties {
                         if let Some(prop_value) = obj.get(key) {
                             let prop_errors = validate_json_schema(prop_value, prop_schema);
@@ -447,7 +469,9 @@ fn validate_json_schema(value: &Value, schema: &Value) -> Vec<String> {
 
                 // 检查 items schema
                 if let Some(items_schema) = schema.get("items") {
-                    let arr = value.as_array().expect("validate_json_schema: 已检查 value.is_array()");
+                    let arr = value
+                        .as_array()
+                        .expect("validate_json_schema: 已检查 value.is_array()");
                     for (i, item) in arr.iter().enumerate() {
                         let item_errors = validate_json_schema(item, items_schema);
                         for e in item_errors {
@@ -466,10 +490,9 @@ fn validate_json_schema(value: &Value, schema: &Value) -> Vec<String> {
                     errors.push(format!("期望 {} 类型", schema_type));
                 }
             }
-            "boolean"
-                if !value.is_boolean() => {
-                    errors.push("期望 boolean 类型".to_string());
-                }
+            "boolean" if !value.is_boolean() => {
+                errors.push("期望 boolean 类型".to_string());
+            }
             _ => {}
         }
     }
@@ -513,7 +536,9 @@ fn extract_tool_calls(value: &Value) -> Option<Value> {
     // 直接是工具调用数组
     if let Some(arr) = value.as_array() {
         if arr.iter().any(|item| {
-            item.get("name").is_some() || item.get("tool").is_some() || item.get("function").is_some()
+            item.get("name").is_some()
+                || item.get("tool").is_some()
+                || item.get("function").is_some()
         }) {
             return Some(value.clone());
         }
@@ -534,15 +559,18 @@ fn extract_tool_calls(value: &Value) -> Option<Value> {
 
 /// 从 XML 格式文本中提取工具调用
 fn extract_tool_calls_from_xml(text: &str) -> Option<Value> {
-    let re = regex::Regex::new(r"<tool_call>\s*<name>(.*?)</name>\s*<arguments>(.*?)</arguments>\s*</tool_call>").ok()?;
+    let re = regex::Regex::new(
+        r"<tool_call>\s*<name>(.*?)</name>\s*<arguments>(.*?)</arguments>\s*</tool_call>",
+    )
+    .ok()?;
 
     let mut calls = Vec::new();
     for cap in re.captures_iter(text) {
         let name = cap[1].trim().to_string();
         let args_str = cap[2].trim().to_string();
 
-        let arguments = serde_json::from_str::<Value>(&args_str)
-            .unwrap_or_else(|_| json!({"raw": args_str}));
+        let arguments =
+            serde_json::from_str::<Value>(&args_str).unwrap_or_else(|_| json!({"raw": args_str}));
 
         calls.push(json!({
             "name": name,
@@ -586,9 +614,9 @@ pub fn build_response_format(config: &StructuredOutputConfig) -> Option<Value> {
 pub fn build_format_instruction(config: &StructuredOutputConfig) -> Option<String> {
     match config.mode {
         StructuredOutputMode::None => None,
-        StructuredOutputMode::Json => Some(
-            "你必须以有效的 JSON 格式回复。不要在 JSON 之外添加任何其他文本。".to_string(),
-        ),
+        StructuredOutputMode::Json => {
+            Some("你必须以有效的 JSON 格式回复。不要在 JSON 之外添加任何其他文本。".to_string())
+        }
         StructuredOutputMode::JsonSchema => {
             let schema_def = match &config.json_schema {
                 Some(s) => s,
@@ -611,7 +639,8 @@ pub fn build_format_instruction(config: &StructuredOutputConfig) -> Option<Strin
             ))
         }
         StructuredOutputMode::ToolUse => Some(
-            "请以 JSON 数组格式回复，每个元素是一个工具调用对象，包含 'name' 和 'arguments' 字段。".to_string(),
+            "请以 JSON 数组格式回复，每个元素是一个工具调用对象，包含 'name' 和 'arguments' 字段。"
+                .to_string(),
         ),
     }
 }
@@ -659,7 +688,11 @@ mod tests {
         });
 
         let result = parser.parse("{\"key\": \"value\",}");
-        assert!(result.valid, "Should fix trailing comma: {:?}", result.errors);
+        assert!(
+            result.valid,
+            "Should fix trailing comma: {:?}",
+            result.errors
+        );
         assert_eq!(result.extracted.unwrap()["key"], "value");
     }
 
@@ -672,7 +705,11 @@ mod tests {
         });
 
         let result = parser.parse("{key: \"value\"}");
-        assert!(result.valid, "Should fix unquoted keys: {:?}", result.errors);
+        assert!(
+            result.valid,
+            "Should fix unquoted keys: {:?}",
+            result.errors
+        );
     }
 
     #[test]
@@ -698,7 +735,11 @@ mod tests {
         });
 
         let result = parser.parse("{\"name\": \"Alice\", \"age\": 30}");
-        assert!(result.valid, "Schema validation failed: {:?}", result.errors);
+        assert!(
+            result.valid,
+            "Schema validation failed: {:?}",
+            result.errors
+        );
     }
 
     #[test]

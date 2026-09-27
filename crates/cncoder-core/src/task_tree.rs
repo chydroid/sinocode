@@ -175,7 +175,12 @@ impl TaskNode {
     /// 已完成的任务数
     pub fn completed_count(&self) -> usize {
         let self_count = if self.status.is_done() { 1 } else { 0 };
-        self_count + self.children.iter().map(|c| c.completed_count()).sum::<usize>()
+        self_count
+            + self
+                .children
+                .iter()
+                .map(|c| c.completed_count())
+                .sum::<usize>()
     }
 
     /// 完成率（0.0 - 1.0）
@@ -269,7 +274,11 @@ impl TaskTree {
     }
 
     /// 添加子任务
-    pub fn add_subtask(&mut self, parent_id: &str, title: impl Into<String>) -> Option<&mut TaskNode> {
+    pub fn add_subtask(
+        &mut self,
+        parent_id: &str,
+        title: impl Into<String>,
+    ) -> Option<&mut TaskNode> {
         for root in &mut self.roots {
             if let Some(parent) = root.find_mut(parent_id) {
                 let child_id = parent.next_child_id();
@@ -366,7 +375,10 @@ impl TaskTree {
             count += Self::propagate_completion_recursive(child);
         }
         // 如果有子任务且全部完成，且自身未完成，自动完成
-        if !node.children.is_empty() && node.all_children_done() && node.status == TaskStatus::Pending {
+        if !node.children.is_empty()
+            && node.all_children_done()
+            && node.status == TaskStatus::Pending
+        {
             node.status = TaskStatus::Completed;
             node.updated_at = Utc::now();
             count += 1;
@@ -406,7 +418,10 @@ impl TaskTree {
             TaskStatus::Completed => "[x]",
             TaskStatus::Cancelled => "[-]",
         };
-        md.push_str(&format!("{}- {} **{}** {}\n", indent, checkbox, node.id, node.title));
+        md.push_str(&format!(
+            "{}- {} **{}** {}\n",
+            indent, checkbox, node.id, node.title
+        ));
         if !node.description.is_empty() {
             md.push_str(&format!("{}  {}\n", indent, node.description));
         }
@@ -609,7 +624,12 @@ mod tests {
 
     #[test]
     fn test_task_status_roundtrip() {
-        for status in [TaskStatus::Pending, TaskStatus::InProgress, TaskStatus::Completed, TaskStatus::Cancelled] {
+        for status in [
+            TaskStatus::Pending,
+            TaskStatus::InProgress,
+            TaskStatus::Completed,
+            TaskStatus::Cancelled,
+        ] {
             let s = status.as_str();
             let back = TaskStatus::parse_str(s).unwrap();
             assert_eq!(status, back);

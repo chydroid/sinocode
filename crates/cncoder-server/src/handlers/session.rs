@@ -154,9 +154,8 @@ pub async fn get_session(
             for tc in calls {
                 token_count +=
                     cncoder_core::token_counter::TokenCounter::count_tokens(&tc.function.name);
-                token_count += cncoder_core::token_counter::TokenCounter::count_tokens(
-                    &tc.function.arguments,
-                );
+                token_count +=
+                    cncoder_core::token_counter::TokenCounter::count_tokens(&tc.function.arguments);
             }
         }
     }

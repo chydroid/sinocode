@@ -101,7 +101,10 @@ async fn boundary_null_char_in_filename() {
             }),
         )
         .await;
-    assert!(result.is_err() || !result.unwrap().success, "空字符文件名应被拒绝");
+    assert!(
+        result.is_err() || !result.unwrap().success,
+        "空字符文件名应被拒绝"
+    );
 }
 
 /// TC-8.5: 编辑文件边界 - old_string 不存在
@@ -127,7 +130,9 @@ async fn boundary_edit_no_match() {
         .await;
     // edit_file 对未匹配的 old_string 返回 Err(ExecutionFailed)（与 read_file 一致的失败契约）；
     // 测试需同时兼容 Err 与 Ok(failure)，只要不作为成功即可。
-    if let Ok(r) = result { assert!(!r.success, "old_string 不存在时应返回失败") }
+    if let Ok(r) = result {
+        assert!(!r.success, "old_string 不存在时应返回失败")
+    }
 }
 
 /// TC-8.6: 删除不存在的文件（当前实现返回 Err；P3 改进项：可改为幂等成功）

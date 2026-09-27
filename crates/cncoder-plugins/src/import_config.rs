@@ -7,8 +7,8 @@
 // - 自动检测和转换配置格式
 // =============================================================================
 
-use crate::error::PluginResult;
 use crate::error::PluginError;
+use crate::error::PluginResult;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
@@ -145,10 +145,7 @@ const MAX_COPY_DEPTH: u32 = 50;
 
 impl ConfigImporter {
     /// 从其他工具导入配置
-    pub fn import_from(
-        source: ImportSource,
-        target_dir: &Path,
-    ) -> PluginResult<ImportResult> {
+    pub fn import_from(source: ImportSource, target_dir: &Path) -> PluginResult<ImportResult> {
         info!("开始从 {} 导入配置...", source.display_name());
         let mut result = ImportResult::new(source);
 
@@ -274,17 +271,20 @@ impl ConfigImporter {
 
         // 特殊处理：Copilot 的配置在 .github/copilot-instructions.md
         if source == ImportSource::Copilot
-            && current.join(".github").join("copilot-instructions.md").exists() {
-                return true;
-            }
+            && current
+                .join(".github")
+                .join("copilot-instructions.md")
+                .exists()
+        {
+            return true;
+        }
 
         // 特殊处理：Aider 的配置文件 .aider.conf.yml
         if source == ImportSource::Aider
-            && (current.join(".aider.conf.yml").exists()
-                || home.join(".aider.conf.yml").exists())
-            {
-                return true;
-            }
+            && (current.join(".aider.conf.yml").exists() || home.join(".aider.conf.yml").exists())
+        {
+            return true;
+        }
 
         false
     }
@@ -319,10 +319,7 @@ impl ConfigImporter {
     // =========================================================================
 
     /// 导入 API Keys
-    pub fn import_api_keys(
-        source: ImportSource,
-        target_dir: &Path,
-    ) -> PluginResult<ImportResult> {
+    pub fn import_api_keys(source: ImportSource, target_dir: &Path) -> PluginResult<ImportResult> {
         let mut result = ImportResult::new(source);
 
         let source_dirs = Self::get_source_dirs(source);
@@ -494,10 +491,7 @@ impl ConfigImporter {
     // =========================================================================
 
     /// 导入 Skills
-    pub fn import_skills(
-        source: ImportSource,
-        target_dir: &Path,
-    ) -> PluginResult<ImportResult> {
+    pub fn import_skills(source: ImportSource, target_dir: &Path) -> PluginResult<ImportResult> {
         let mut result = ImportResult::new(source);
 
         let source_dirs = Self::get_source_dirs(source);
@@ -678,19 +672,19 @@ impl ConfigImporter {
         };
 
         let target_path = target_dir.join("mcp").join("servers.json");
-        let mut target_servers: serde_json::Map<String, serde_json::Value> =
-            if target_path.exists() {
-                let existing = std::fs::read_to_string(&target_path)?;
-                let existing_val: serde_json::Value = serde_json::from_str(&existing)?;
-                existing_val
-                    .get("mcpServers")
-                    .or_else(|| existing_val.get("mcp_servers"))
-                    .and_then(|v| v.as_object())
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                serde_json::Map::new()
-            };
+        let mut target_servers: serde_json::Map<String, serde_json::Value> = if target_path.exists()
+        {
+            let existing = std::fs::read_to_string(&target_path)?;
+            let existing_val: serde_json::Value = serde_json::from_str(&existing)?;
+            existing_val
+                .get("mcpServers")
+                .or_else(|| existing_val.get("mcp_servers"))
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            serde_json::Map::new()
+        };
 
         let mut count = 0;
         for (key, value) in source_servers_map {
@@ -717,9 +711,7 @@ impl ConfigImporter {
         let content = std::fs::read_to_string(source_path)?;
         let source_val: serde_json::Value = serde_json::from_str(&content)?;
 
-        let source_servers = source_val
-            .get("mcpServers")
-            .and_then(|v| v.as_object());
+        let source_servers = source_val.get("mcpServers").and_then(|v| v.as_object());
 
         let source_servers = match source_servers {
             Some(s) => s,
@@ -727,19 +719,19 @@ impl ConfigImporter {
         };
 
         let target_path = target_dir.join("mcp").join("servers.json");
-        let mut target_servers: serde_json::Map<String, serde_json::Value> =
-            if target_path.exists() {
-                let existing = std::fs::read_to_string(&target_path)?;
-                let existing_val: serde_json::Value = serde_json::from_str(&existing)?;
-                existing_val
-                    .get("mcpServers")
-                    .or_else(|| existing_val.get("mcp_servers"))
-                    .and_then(|v| v.as_object())
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                serde_json::Map::new()
-            };
+        let mut target_servers: serde_json::Map<String, serde_json::Value> = if target_path.exists()
+        {
+            let existing = std::fs::read_to_string(&target_path)?;
+            let existing_val: serde_json::Value = serde_json::from_str(&existing)?;
+            existing_val
+                .get("mcpServers")
+                .or_else(|| existing_val.get("mcp_servers"))
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            serde_json::Map::new()
+        };
 
         let mut count = 0;
         for (key, value) in source_servers {
@@ -766,10 +758,7 @@ impl ConfigImporter {
     // =========================================================================
 
     /// 导入自定义命令
-    pub fn import_commands(
-        source: ImportSource,
-        target_dir: &Path,
-    ) -> PluginResult<ImportResult> {
+    pub fn import_commands(source: ImportSource, target_dir: &Path) -> PluginResult<ImportResult> {
         let mut result = ImportResult::new(source);
 
         let source_dirs = Self::get_source_dirs(source);
@@ -862,10 +851,7 @@ impl ConfigImporter {
     // =========================================================================
 
     /// 导入全部配置
-    pub fn import_all(
-        source: ImportSource,
-        target_dir: &Path,
-    ) -> PluginResult<Vec<ImportResult>> {
+    pub fn import_all(source: ImportSource, target_dir: &Path) -> PluginResult<Vec<ImportResult>> {
         let results = vec![
             // API Keys
             Self::import_api_keys(source, target_dir)?,
@@ -925,12 +911,10 @@ impl ConfigImporter {
     /// 导致栈溢出。
     fn copy_dir_recursive_with_depth(source: &Path, target: &Path, depth: u32) -> PluginResult<()> {
         if depth > MAX_COPY_DEPTH {
-            return Err(PluginError::Io(std::io::Error::other(
-                format!(
-                    "目录复制深度超过限制 {} (当前深度: {})，可能存在循环链接或嵌套过深",
-                    MAX_COPY_DEPTH, depth
-                ),
-            )));
+            return Err(PluginError::Io(std::io::Error::other(format!(
+                "目录复制深度超过限制 {} (当前深度: {})，可能存在循环链接或嵌套过深",
+                MAX_COPY_DEPTH, depth
+            ))));
         }
 
         std::fs::create_dir_all(target)?;
@@ -1069,11 +1053,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("source").join("skills");
         std::fs::create_dir_all(source.join("my-skill")).unwrap();
-        std::fs::write(
-            source.join("my-skill").join("SKILL.md"),
-            "content",
-        )
-        .unwrap();
+        std::fs::write(source.join("my-skill").join("SKILL.md"), "content").unwrap();
 
         // 预先创建目标 Skill
         let target = tmp.path().join("target");
@@ -1203,11 +1183,7 @@ mod tests {
 
         let target = tmp.path().join("target");
         std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(
-            target.join(".env"),
-            "ANTHROPIC_API_KEY=sk-ant-test",
-        )
-        .unwrap();
+        std::fs::write(target.join(".env"), "ANTHROPIC_API_KEY=sk-ant-test").unwrap();
 
         let count = ConfigImporter::import_env_file(&source, &target).unwrap();
         assert_eq!(count, 0); // 已存在，不重复导入

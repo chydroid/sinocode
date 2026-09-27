@@ -43,7 +43,6 @@ pub enum SwarmRole {
     Coordinator,
 }
 
-
 /// 生命周期状态（借鉴 jcode `SwarmLifecycleStatus`）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -65,7 +64,6 @@ pub enum SwarmLifecycleStatus {
     /// 已终止
     Terminated,
 }
-
 
 /// 通道索引（借鉴 jcode `ChannelIndex`）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -103,7 +101,11 @@ pub struct SwarmMember {
 }
 
 impl SwarmMember {
-    pub fn new(member_id: impl Into<String>, session_id: impl Into<String>, role: SwarmRole) -> Self {
+    pub fn new(
+        member_id: impl Into<String>,
+        session_id: impl Into<String>,
+        role: SwarmRole,
+    ) -> Self {
         Self {
             member_id: member_id.into(),
             session_id: session_id.into(),
@@ -325,10 +327,7 @@ impl SwarmState {
     /// 导致直接/广播消息无界累积引发 OOM。超限时丢弃最旧的消息。
     pub fn send_message(&mut self, msg: ChannelMessage) {
         const MAX_MESSAGES_PER_CHANNEL: usize = 500;
-        let msgs = self
-            .messages
-            .entry(msg.channel)
-            .or_default();
+        let msgs = self.messages.entry(msg.channel).or_default();
         if msgs.len() >= MAX_MESSAGES_PER_CHANNEL {
             let drop_count = msgs.len() - MAX_MESSAGES_PER_CHANNEL + 1;
             msgs.drain(0..drop_count);
@@ -353,11 +352,7 @@ impl SwarmState {
         // 用所有成员而非仅活跃成员，因为任何状态的成员都可能来接收消息；
         // 已退出成员（Failed/Terminated）的清理由其他机制处理。
         // R7-BUG-002 修复：广播消息在所有成员都接收后从队列移除，防止无界累积。
-        let all_members: std::collections::HashSet<String> = self
-            .members
-            .keys()
-            .cloned()
-            .collect();
+        let all_members: std::collections::HashSet<String> = self.members.keys().cloned().collect();
 
         for msgs in self.messages.values_mut() {
             let mut i = 0;
@@ -374,8 +369,9 @@ impl SwarmState {
                     // 从队列移除，防止无界累积
                     let sender = msg.from.clone();
                     let delivered = msg.delivered_to.clone();
-                    let all_delivered =
-                        all_members.iter().all(|m| m == &sender || delivered.contains(m));
+                    let all_delivered = all_members
+                        .iter()
+                        .all(|m| m == &sender || delivered.contains(m));
                     if all_delivered {
                         msgs.remove(i);
                     } else {
@@ -391,7 +387,10 @@ impl SwarmState {
 
     /// 获取通道中所有消息（不取出）
     pub fn peek_messages(&self, channel: &ChannelIndex) -> &[ChannelMessage] {
-        self.messages.get(channel).map(|v| v.as_slice()).unwrap_or(&[])
+        self.messages
+            .get(channel)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 
     /// 检查超时成员（无心跳超过 timeout_secs 秒）
@@ -557,7 +556,12 @@ pub fn recv_messages(swarm_id: &str, member_id: &str) -> Vec<ChannelMessage> {
 pub fn assignable_agents(swarm_id: &str) -> Vec<String> {
     let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.get(swarm_id)
-        .map(|s| s.assignable_agents().iter().map(|m| m.member_id.clone()).collect())
+        .map(|s| {
+            s.assignable_agents()
+                .iter()
+                .map(|m| m.member_id.clone())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -627,7 +631,10 @@ mod tests {
 
     #[test]
     fn test_swarm_lifecycle_default() {
-        assert_eq!(SwarmLifecycleStatus::default(), SwarmLifecycleStatus::Spawned);
+        assert_eq!(
+            SwarmLifecycleStatus::default(),
+            SwarmLifecycleStatus::Spawned
+        );
     }
 
     #[test]
@@ -682,7 +689,10 @@ mod tests {
         state.add_member(make_agent("a1"));
 
         assert!(state.mark_ready("a1"));
-        assert_eq!(state.get_member("a1").unwrap().status, SwarmLifecycleStatus::Ready);
+        assert_eq!(
+            state.get_member("a1").unwrap().status,
+            SwarmLifecycleStatus::Ready
+        );
         assert!(state.get_member("a1").unwrap().is_assignable());
     }
 
@@ -696,7 +706,10 @@ mod tests {
 
         state.mark_ready("a1");
         assert!(state.assign_task("a1", "do something".to_string()));
-        assert_eq!(state.get_member("a1").unwrap().status, SwarmLifecycleStatus::Running);
+        assert_eq!(
+            state.get_member("a1").unwrap().status,
+            SwarmLifecycleStatus::Running
+        );
         assert_eq!(
             state.get_member("a1").unwrap().assigned_task.as_deref(),
             Some("do something")
@@ -711,7 +724,10 @@ mod tests {
         state.assign_task("a1", "task".to_string());
 
         assert!(state.mark_completed("a1", Some("done".to_string())));
-        assert_eq!(state.get_member("a1").unwrap().status, SwarmLifecycleStatus::Completed);
+        assert_eq!(
+            state.get_member("a1").unwrap().status,
+            SwarmLifecycleStatus::Completed
+        );
         assert_eq!(
             state.get_member("a1").unwrap().metadata.get("result"),
             Some(&"done".to_string())
@@ -726,7 +742,10 @@ mod tests {
         state.assign_task("a1", "task".to_string());
 
         assert!(state.mark_failed("a1", Some("error".to_string())));
-        assert_eq!(state.get_member("a1").unwrap().status, SwarmLifecycleStatus::Failed);
+        assert_eq!(
+            state.get_member("a1").unwrap().status,
+            SwarmLifecycleStatus::Failed
+        );
         assert_eq!(
             state.get_member("a1").unwrap().metadata.get("error"),
             Some(&"error".to_string())
@@ -741,7 +760,10 @@ mod tests {
 
         // c1 发送直接消息给 a1
         state.send_message(ChannelMessage::direct(
-            "c1", "a1", ChannelIndex::Main, "hello a1",
+            "c1",
+            "a1",
+            ChannelIndex::Main,
+            "hello a1",
         ));
 
         // a1 接收
@@ -762,7 +784,11 @@ mod tests {
         state.add_member(make_agent("a2"));
 
         // 广播消息（to = None）
-        state.send_message(ChannelMessage::new("c1", ChannelIndex::Broadcast, "broadcast!"));
+        state.send_message(ChannelMessage::new(
+            "c1",
+            ChannelIndex::Broadcast,
+            "broadcast!",
+        ));
 
         // 两个 agent 都应收到（不包括发送者）
         let m1 = state.recv_messages("a1");
@@ -839,7 +865,11 @@ mod tests {
 
         assert!(mark_ready("test_global_life", "a1"));
         assert!(assign_task("test_global_life", "a1", "task".to_string()));
-        assert!(mark_completed("test_global_life", "a1", Some("done".to_string())));
+        assert!(mark_completed(
+            "test_global_life",
+            "a1",
+            Some("done".to_string())
+        ));
 
         remove_swarm("test_global_life");
     }

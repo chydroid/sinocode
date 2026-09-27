@@ -50,7 +50,6 @@ pub enum RuntimeStrategy {
     Adaptive,
 }
 
-
 impl RuntimeStrategy {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -472,10 +471,7 @@ impl AgentRuntime {
             let phase_key = format!("{:?}", from);
             // 取出当前阶段已耗时，并立即重置阶段起点为当前时刻
             let elapsed = {
-                let mut phase_start = self
-                    .phase_start
-                    .lock()
-                    .expect("phase_start mutex poisoned");
+                let mut phase_start = self.phase_start.lock().expect("phase_start mutex poisoned");
                 let elapsed = phase_start.elapsed().as_millis() as u64;
                 *phase_start = Instant::now();
                 elapsed
@@ -613,7 +609,8 @@ impl AgentRuntime {
 
     /// 取消运行时
     pub fn cancel(&self) {
-        self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         info!("运行时已取消");
     }
 
@@ -853,7 +850,9 @@ mod tests {
         assert_eq!(metrics.total_input_tokens, 100);
         assert_eq!(metrics.total_output_tokens, 50);
 
-        runtime.record_tool_call("read_file", "call_1", true, 100).await;
+        runtime
+            .record_tool_call("read_file", "call_1", true, 100)
+            .await;
         let metrics = runtime.metrics_snapshot().await;
         assert_eq!(metrics.total_tool_calls, 1);
         assert_eq!(metrics.successful_tool_calls, 1);

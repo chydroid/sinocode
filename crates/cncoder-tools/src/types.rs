@@ -30,11 +30,7 @@ pub trait CheckpointCallback: Send + Sync {
     /// # 参数
     /// - `description`: 检查点描述
     /// - `affected_files`: 受影响的文件路径列表
-    async fn create_checkpoint_before_write(
-        &self,
-        description: &str,
-        affected_files: Vec<String>,
-    );
+    async fn create_checkpoint_before_write(&self, description: &str, affected_files: Vec<String>);
 }
 
 // =============================================================================
@@ -389,7 +385,10 @@ impl Tool {
 
     /// 设置工具使用指南 bullet points（注入 Tier1，Pi 式 promptGuidelines）
     /// 每个工具 2-3 条精简规则，帮助模型正确调用
-    pub fn with_usage_guidelines(mut self, guidelines: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    pub fn with_usage_guidelines(
+        mut self,
+        guidelines: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
         self.usage_guidelines = guidelines.into_iter().map(Into::into).collect();
         self
     }
@@ -783,18 +782,11 @@ pub enum UndoAction {
         original_content: String,
     },
     /// 创建目录撤销：删除空目录
-    CreateDirectory {
-        path: String,
-    },
+    CreateDirectory { path: String },
     /// 移动文件撤销：将文件从 destination 移回 source
-    MoveFile {
-        source: String,
-        destination: String,
-    },
+    MoveFile { source: String, destination: String },
     /// 复制文件撤销：删除副本
-    CopyFile {
-        destination: String,
-    },
+    CopyFile { destination: String },
 }
 
 // =============================================================================
@@ -913,13 +905,22 @@ impl PermissionRules {
         let mut rules = Self::new();
         if let Some(obj) = json.as_object() {
             if let Some(allow) = obj.get("allow").and_then(|v| v.as_array()) {
-                rules.allow = allow.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+                rules.allow = allow
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
             }
             if let Some(deny) = obj.get("deny").and_then(|v| v.as_array()) {
-                rules.deny = deny.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+                rules.deny = deny
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
             }
             if let Some(ask) = obj.get("ask").and_then(|v| v.as_array()) {
-                rules.ask = ask.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+                rules.ask = ask
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
             }
         }
         rules
@@ -947,7 +948,9 @@ fn matches_tool_name(rule: &str, tool_name: &str) -> bool {
         return true;
     }
     let aliases = tool_aliases(tool_name);
-    aliases.iter().any(|a| *a == rule || a.eq_ignore_ascii_case(rule))
+    aliases
+        .iter()
+        .any(|a| *a == rule || a.eq_ignore_ascii_case(rule))
 }
 
 /// 工具名规范化（借鉴 jcode `resolve_tool_name`，JC-IDEA-005）
@@ -975,9 +978,7 @@ pub fn resolve_tool_name(name: &str) -> &str {
     match name {
         // 文件系统工具
         "Read" | "read" | "file_read" | "read_file_lines" | "read_lines" => "read_file",
-        "Write" | "write" | "file_write" | "create_file" | "new_file" | "make_file" => {
-            "write_file"
-        }
+        "Write" | "write" | "file_write" | "create_file" | "new_file" | "make_file" => "write_file",
         "Edit" | "edit" | "file_edit" | "apply_patch" | "patch" | "multi_edit"
         | "multi_file_edit" | "insert_at_line" | "replace_lines" | "hash_edit"
         | "hashline_edit" => "edit_file",
@@ -1005,9 +1006,9 @@ pub fn resolve_tool_name(name: &str) -> &str {
 
         // Git 子命令全部走 run_command（专用 git_* 工具已移除）
         "Git" | "git" | "git_diff" | "git_status" | "git_log" | "git_show" | "git_branch"
-        | "git_add" | "git_commit" | "git_stash" | "git_checkout" | "git_blame"
-        | "git_push" | "git_pull" | "git_fetch" | "git_merge" | "git_rebase" | "git_reset"
-        | "git_tag" | "git_remote" => "run_command",
+        | "git_add" | "git_commit" | "git_stash" | "git_checkout" | "git_blame" | "git_push"
+        | "git_pull" | "git_fetch" | "git_merge" | "git_rebase" | "git_reset" | "git_tag"
+        | "git_remote" => "run_command",
 
         // 会话历史（旧名 → 新名）
         "search_session_history" => "read_session_history",
@@ -1028,12 +1029,18 @@ fn tool_aliases(tool_name: &str) -> Vec<&str> {
         "insert_at_line" => aliases.extend_from_slice(&["InsertAtLine", "insertAtLine"]),
         "replace_lines" => aliases.extend_from_slice(&["ReplaceLines", "replaceLines"]),
         "multi_edit" => aliases.extend_from_slice(&["MultiEdit", "multiEdit", "multi_replace"]),
-        "multi_file_edit" => aliases.extend_from_slice(&["MultiFileEdit", "multiFileEdit", "multi_file"]),
-        "syntax_aware_edit" => aliases.extend_from_slice(&["SyntaxAwareEdit", "syntaxEdit", "refactor"]),
+        "multi_file_edit" => {
+            aliases.extend_from_slice(&["MultiFileEdit", "multiFileEdit", "multi_file"])
+        }
+        "syntax_aware_edit" => {
+            aliases.extend_from_slice(&["SyntaxAwareEdit", "syntaxEdit", "refactor"])
+        }
         "undo_edit" => aliases.extend_from_slice(&["UndoEdit", "undo"]),
         "run_command" => aliases.extend_from_slice(&["Bash", "bash", "Command", "command"]),
         "run_python" => aliases.extend_from_slice(&["RunPython", "runPython", "python"]),
-        "run_javascript" => aliases.extend_from_slice(&["RunJavascript", "runJavascript", "js", "node"]),
+        "run_javascript" => {
+            aliases.extend_from_slice(&["RunJavascript", "runJavascript", "js", "node"])
+        }
         "search_files" => aliases.extend_from_slice(&["Grep", "grep"]),
         "list_files" => aliases.extend_from_slice(&["Glob", "glob"]),
         "web_fetch" => aliases.extend_from_slice(&["WebFetch", "webfetch"]),
@@ -1041,9 +1048,14 @@ fn tool_aliases(tool_name: &str) -> Vec<&str> {
         "file_watch" => aliases.extend_from_slice(&["FileWatch", "filewatch"]),
         "watch_files" => aliases.extend_from_slice(&["WatchFiles", "watchfiles", "Watch", "watch"]),
         "list_ollama_models" => aliases.extend_from_slice(&["ListOllamaModels", "ollama_models"]),
-        "list_available_tools" => aliases.extend_from_slice(&["ListAvailableTools", "listTools", "list_tools"]),
-        "list_mcp_servers" => aliases.extend_from_slice(&["ListMcpServers", "listMcp", "mcp_servers"]),
-        "git_add" | "git_commit" | "git_blame" | "git_log" | "git_branch" | "git_show" | "git_checkout" => {
+        "list_available_tools" => {
+            aliases.extend_from_slice(&["ListAvailableTools", "listTools", "list_tools"])
+        }
+        "list_mcp_servers" => {
+            aliases.extend_from_slice(&["ListMcpServers", "listMcp", "mcp_servers"])
+        }
+        "git_add" | "git_commit" | "git_blame" | "git_log" | "git_branch" | "git_show"
+        | "git_checkout" => {
             aliases.extend_from_slice(&["Git", "git"]);
         }
         _ => {}
@@ -1054,7 +1066,10 @@ fn tool_aliases(tool_name: &str) -> Vec<&str> {
 /// 检查 specifier 是否匹配工具参数
 fn matches_specifier(specifier: &str, tool_name: &str, args: &serde_json::Value) -> bool {
     // 对于命令工具，specifier 匹配命令内容
-    if matches!(tool_name, "run_command" | "Bash" | "bash" | "Command" | "command") {
+    if matches!(
+        tool_name,
+        "run_command" | "Bash" | "bash" | "Command" | "command"
+    ) {
         if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
             return glob_match(specifier, cmd);
         }
@@ -1455,7 +1470,10 @@ mod tests {
     fn test_permission_rules_ask() {
         let mut rules = PermissionRules::new();
         rules.ask.push("Bash(git push:*)".to_string());
-        let decision = rules.check("run_command", &serde_json::json!({"command": "git push origin main"}));
+        let decision = rules.check(
+            "run_command",
+            &serde_json::json!({"command": "git push origin main"}),
+        );
         assert_eq!(decision, PermissionDecision::Ask);
         // 其他 git 命令不匹配
         let decision = rules.check("run_command", &serde_json::json!({"command": "git status"}));
@@ -1473,11 +1491,17 @@ mod tests {
         assert_eq!(decision, PermissionDecision::Deny);
 
         // .env.local 文件被拒绝
-        let decision = rules.check("write_file", &serde_json::json!({"file_path": ".env.local"}));
+        let decision = rules.check(
+            "write_file",
+            &serde_json::json!({"file_path": ".env.local"}),
+        );
         assert_eq!(decision, PermissionDecision::Deny);
 
         // 其他文件不受影响
-        let decision = rules.check("write_file", &serde_json::json!({"file_path": "src/main.rs"}));
+        let decision = rules.check(
+            "write_file",
+            &serde_json::json!({"file_path": "src/main.rs"}),
+        );
         assert_eq!(decision, PermissionDecision::Default);
     }
 
@@ -1519,7 +1543,10 @@ mod tests {
     #[test]
     fn test_tool_context_default_no_stdin_channel() {
         let ctx = ToolContext::default();
-        assert!(ctx.stdin_request_tx.is_none(), "默认 ToolContext 应无 stdin 通道");
+        assert!(
+            ctx.stdin_request_tx.is_none(),
+            "默认 ToolContext 应无 stdin 通道"
+        );
     }
 
     /// 测试 StdinInputRequest 的 oneshot channel 通信
@@ -1550,8 +1577,7 @@ mod tests {
     /// 测试 StdinInputRequest 通过 mpsc channel 转发
     #[tokio::test]
     async fn test_stdin_input_request_mpsc_forwarding() {
-        let (mpsc_tx, mut mpsc_rx) =
-            tokio::sync::mpsc::unbounded_channel::<StdinInputRequest>();
+        let (mpsc_tx, mut mpsc_rx) = tokio::sync::mpsc::unbounded_channel::<StdinInputRequest>();
 
         // 构造请求并发送到 mpsc channel
         let (response_tx, response_rx) = tokio::sync::oneshot::channel::<String>();
@@ -1569,7 +1595,10 @@ mod tests {
         assert!(!received_req.is_password);
 
         // 服务器端转发响应给工具
-        received_req.response_tx.send("response".to_string()).unwrap();
+        received_req
+            .response_tx
+            .send("response".to_string())
+            .unwrap();
         let tool_received = response_rx.await.unwrap();
         assert_eq!(tool_received, "response");
     }
@@ -1595,7 +1624,10 @@ mod tests {
     #[test]
     fn test_tool_context_with_stdin_channel() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<StdinInputRequest>();
-        let ctx = ToolContext { stdin_request_tx: Some(tx), ..Default::default() };
+        let ctx = ToolContext {
+            stdin_request_tx: Some(tx),
+            ..Default::default()
+        };
         assert!(ctx.stdin_request_tx.is_some());
     }
 

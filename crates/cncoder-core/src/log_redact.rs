@@ -113,14 +113,20 @@ mod tests {
             redact_auth_field("callback_url", "https://example.com/?code=secret"),
             "<redacted>"
         );
-        assert_eq!(redact_auth_field("authorization", "Bearer xxx"), "<redacted>");
+        assert_eq!(
+            redact_auth_field("authorization", "Bearer xxx"),
+            "<redacted>"
+        );
         assert_eq!(redact_auth_field("code_verifier", "xyz"), "<redacted>");
     }
 
     #[test]
     fn keeps_non_secret_fields() {
         assert_eq!(redact_auth_field("exit_code", "0"), "0");
-        assert_eq!(redact_auth_field("env_var", "OPENAI_API_KEY"), "OPENAI_API_KEY");
+        assert_eq!(
+            redact_auth_field("env_var", "OPENAI_API_KEY"),
+            "OPENAI_API_KEY"
+        );
         assert_eq!(redact_auth_field("input_len", "42"), "42");
         assert_eq!(redact_auth_field("provider", "openai"), "openai");
         // 注意：包含 "key" 子串的字段名也会被脱敏（如 keyboat），这是
@@ -156,10 +162,7 @@ mod tests {
             redact_url_queries("visit https://x.com/a?b=c now"),
             "visit https://x.com/a?<redacted> now"
         );
-        assert_eq!(
-            redact_url_queries("plain text no url"),
-            "plain text no url"
-        );
+        assert_eq!(redact_url_queries("plain text no url"), "plain text no url");
     }
 
     #[test]

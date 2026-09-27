@@ -196,10 +196,7 @@ impl ReflectionEngine {
 
             if r.needs_strategy_change {
                 if let Some(ref strategy) = r.suggested_strategy {
-                    text.push_str(&format!(
-                        "- **建议调整策略**: {}\n",
-                        strategy
-                    ));
+                    text.push_str(&format!("- **建议调整策略**: {}\n", strategy));
                 }
             }
             text.push('\n');
@@ -249,7 +246,11 @@ impl ReflectionEngine {
             };
 
             Reflection::failure(
-                format!("工具 {} 执行失败: {}", tool_name, output.chars().take(100).collect::<String>()),
+                format!(
+                    "工具 {} 执行失败: {}",
+                    tool_name,
+                    output.chars().take(100).collect::<String>()
+                ),
                 lessons,
                 strategy,
             )
@@ -309,7 +310,6 @@ pub enum PlanStepStatus {
     /// 已跳过
     Skipped,
 }
-
 
 /// 执行计划
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,7 +392,9 @@ impl PlanningEngine {
             .map(|(i, line)| {
                 let desc = line
                     .trim()
-                    .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')' || c == '）' || c == ' ')
+                    .trim_start_matches(|c: char| {
+                        c.is_ascii_digit() || c == '.' || c == ')' || c == '）' || c == ' '
+                    })
                     .to_string();
                 PlanStep {
                     index: i,
@@ -473,9 +475,9 @@ impl PlanningEngine {
 
     /// 获取进度
     pub fn progress(&self) -> Option<(usize, usize)> {
-        self.current_plan.as_ref().map(|plan| {
-            (plan.completed_steps, plan.total_steps)
-        })
+        self.current_plan
+            .as_ref()
+            .map(|plan| (plan.completed_steps, plan.total_steps))
     }
 
     /// 获取进度百分比
@@ -683,10 +685,7 @@ impl ErrorRecoveryEngine {
             },
             ErrorCategory::ToolError => ErrorRecovery {
                 category,
-                suggested_action: format!(
-                    "工具 {} 执行失败，可能不适合当前任务",
-                    tool_name
-                ),
+                suggested_action: format!("工具 {} 执行失败，可能不适合当前任务", tool_name),
                 should_retry: error_count < 2,
                 max_retries: 2,
                 retry_delay_ms: 1000,
@@ -728,10 +727,7 @@ impl ErrorRecoveryEngine {
 
     /// 是否超过最大错误数
     pub fn is_over_error_limit(&self) -> bool {
-        self.error_counts
-            .values()
-            .sum::<usize>()
-            >= self.max_errors
+        self.error_counts.values().sum::<usize>() >= self.max_errors
     }
 
     /// 生成错误恢复提示词
@@ -744,10 +740,7 @@ impl ErrorRecoveryEngine {
             tool_name, attempt
         ));
         text.push_str(&format!("错误: {}\n", error_message));
-        text.push_str(&format!(
-            "建议操作: {}\n",
-            recovery.suggested_action
-        ));
+        text.push_str(&format!("建议操作: {}\n", recovery.suggested_action));
 
         if recovery.should_retry {
             text.push_str(&format!(
@@ -834,7 +827,8 @@ impl ProgressTracker {
         if self.completed_steps == 0 || self.step_durations.is_empty() {
             return None;
         }
-        let avg_duration = self.step_durations.iter().sum::<u64>() / self.step_durations.len() as u64;
+        let avg_duration =
+            self.step_durations.iter().sum::<u64>() / self.step_durations.len() as u64;
         let remaining = self.total_steps.saturating_sub(self.completed_steps);
         Some(std::time::Duration::from_millis(
             avg_duration.saturating_mul(remaining as u64),
@@ -843,7 +837,9 @@ impl ProgressTracker {
 
     /// 格式化进度条
     pub fn progress_bar(&self, width: usize) -> String {
-        let filled = (self.completed_steps * width).checked_div(self.total_steps).unwrap_or(0);
+        let filled = (self.completed_steps * width)
+            .checked_div(self.total_steps)
+            .unwrap_or(0);
         let empty = width.saturating_sub(filled);
         format!(
             "[{}{}] {}/{}",
@@ -1076,11 +1072,7 @@ impl NestedAgentScheduler {
             return Vec::new();
         }
 
-        let completed_ids: Vec<&str> = self
-            .completed_tasks
-            .keys()
-            .map(|s| s.as_str())
-            .collect();
+        let completed_ids: Vec<&str> = self.completed_tasks.keys().map(|s| s.as_str()).collect();
 
         self.task_queue
             .iter()
@@ -1096,7 +1088,9 @@ impl NestedAgentScheduler {
     /// 标记任务开始执行
     pub fn start_task(&mut self, task_id: &str) -> Option<NestedAgentTask> {
         if let Some(pos) = self.task_queue.iter().position(|t| t.id == task_id) {
-            let mut task = self.task_queue.remove(pos)
+            let mut task = self
+                .task_queue
+                .remove(pos)
                 .expect("start_task: position 由 position() 返回，保证存在");
             task.status = NestedAgentTaskStatus::Running;
             self.current_running += 1;
@@ -1363,11 +1357,7 @@ impl DelegationBuilder {
     }
 
     /// 添加测试生成子代理
-    pub fn add_test_agent(
-        mut self,
-        target: impl Into<String>,
-        context: impl Into<String>,
-    ) -> Self {
+    pub fn add_test_agent(mut self, target: impl Into<String>, context: impl Into<String>) -> Self {
         let agent = NestedAgentDefinition {
             id: uuid::Uuid::new_v4().to_string(),
             name: "测试代理".to_string(),
@@ -1581,7 +1571,8 @@ impl AgentLoopImprovements {
         if !self.enable_nested_agents {
             return None;
         }
-        self.nested_agent_scheduler.as_mut().map(|scheduler| scheduler.spawn_agent(
+        self.nested_agent_scheduler.as_mut().map(|scheduler| {
+            scheduler.spawn_agent(
                 parent_id,
                 role,
                 name,
@@ -1590,7 +1581,8 @@ impl AgentLoopImprovements {
                 allowed_tools,
                 max_iterations,
                 priority,
-            ))
+            )
+        })
     }
 
     /// 创建委托任务并提交到调度器
@@ -1789,13 +1781,7 @@ mod tests {
         assert!(!improvements.reflection.should_change_strategy());
 
         // 模拟工具执行失败
-        improvements.after_tool_execution(
-            "write_file",
-            false,
-            "permission denied",
-            1,
-            3,
-        );
+        improvements.after_tool_execution("write_file", false, "permission denied", 1, 3);
 
         let prompt = improvements.to_prompt_text();
         assert!(!prompt.is_empty());
@@ -1847,14 +1833,26 @@ mod tests {
 
         // 先提交低优先级
         scheduler.spawn_agent(
-            "parent-1", "reviewer", "低优先级", "任务1", "context",
-            vec!["read_file".to_string()], 5, 3,
+            "parent-1",
+            "reviewer",
+            "低优先级",
+            "任务1",
+            "context",
+            vec!["read_file".to_string()],
+            5,
+            3,
         );
 
         // 再提交高优先级
         scheduler.spawn_agent(
-            "parent-1", "searcher", "高优先级", "任务2", "context",
-            vec!["search_code".to_string()], 5, 9,
+            "parent-1",
+            "searcher",
+            "高优先级",
+            "任务2",
+            "context",
+            vec!["search_code".to_string()],
+            5,
+            9,
         );
 
         // 高优先级应该排在前面
@@ -1870,8 +1868,14 @@ mod tests {
         let mut scheduler = NestedAgentScheduler::new(2);
 
         let task_id = scheduler.spawn_agent(
-            "parent-1", "tester", "测试代理", "测试任务", "context",
-            vec!["test".to_string()], 5, 5,
+            "parent-1",
+            "tester",
+            "测试代理",
+            "测试任务",
+            "context",
+            vec!["test".to_string()],
+            5,
+            5,
         );
 
         // 开始任务
@@ -1906,8 +1910,14 @@ mod tests {
         let mut scheduler = NestedAgentScheduler::new(2);
 
         let task_a_id = scheduler.spawn_agent(
-            "parent-1", "searcher", "搜索", "先搜索", "context",
-            vec!["search_code".to_string()], 5, 5,
+            "parent-1",
+            "searcher",
+            "搜索",
+            "先搜索",
+            "context",
+            vec!["search_code".to_string()],
+            5,
+            5,
         );
 
         // 任务B依赖任务A
@@ -1969,8 +1979,14 @@ mod tests {
         let mut scheduler = NestedAgentScheduler::new(2);
 
         let task_id = scheduler.spawn_agent(
-            "parent-1", "tester", "测试", "任务", "context",
-            vec!["test".to_string()], 5, 5,
+            "parent-1",
+            "tester",
+            "测试",
+            "任务",
+            "context",
+            vec!["test".to_string()],
+            5,
+            5,
         );
 
         assert!(scheduler.cancel_task(&task_id));

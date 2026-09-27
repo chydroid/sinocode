@@ -12,10 +12,10 @@ use crate::agent::{AgentLoop, AgentLoopConfig, AgentState};
 use crate::context::{ContextManager, TokenBudget};
 use crate::error::{CoreError, CoreResult};
 use crate::session_store::SessionData;
+use chrono::{DateTime, Utc};
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::types::ChatMessage;
 use cncoder_tools::executor::ToolExecutor;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::info;
@@ -99,7 +99,10 @@ pub enum SessionStatus {
 impl SessionStatus {
     /// 是否为活跃状态（正在处理）
     pub fn is_active(&self) -> bool {
-        matches!(self, Self::Running | Self::WaitingForUser | Self::WaitingForApproval)
+        matches!(
+            self,
+            Self::Running | Self::WaitingForUser | Self::WaitingForApproval
+        )
     }
 }
 
@@ -425,7 +428,9 @@ impl Session {
     /// - `Err(CoreError)`: 已经在最开始，无法撤销
     pub fn undo(&mut self) -> CoreResult<()> {
         if self.snapshot_index == 0 {
-            return Err(CoreError::SessionError("已经没有更早的快照可以撤销".to_string()));
+            return Err(CoreError::SessionError(
+                "已经没有更早的快照可以撤销".to_string(),
+            ));
         }
         self.snapshot_index -= 1;
         let snapshot = &self.snapshots[self.snapshot_index];
@@ -445,7 +450,9 @@ impl Session {
     /// - `Err(CoreError)`: 已经在最新，无法重做
     pub fn redo(&mut self) -> CoreResult<()> {
         if self.snapshots.is_empty() || self.snapshot_index >= self.snapshots.len() - 1 {
-            return Err(CoreError::SessionError("已经是最新的快照，无法重做".to_string()));
+            return Err(CoreError::SessionError(
+                "已经是最新的快照，无法重做".to_string(),
+            ));
         }
         self.snapshot_index += 1;
         let snapshot = &self.snapshots[self.snapshot_index];
@@ -499,9 +506,13 @@ impl Session {
     /// # 返回
     /// - `Ok(RewindResult)`: 回滚成功，包含移除消息数等信息
     /// - `Err(CoreError)`: 索引越界或其他错误
-    pub fn rewind_to_message(&mut self, message_index: usize) -> CoreResult<crate::message_rewind::RewindResult> {
-        let (truncated, result) = crate::message_rewind::rewind_to_message(&self.messages, message_index)
-            .map_err(CoreError::SessionError)?;
+    pub fn rewind_to_message(
+        &mut self,
+        message_index: usize,
+    ) -> CoreResult<crate::message_rewind::RewindResult> {
+        let (truncated, result) =
+            crate::message_rewind::rewind_to_message(&self.messages, message_index)
+                .map_err(CoreError::SessionError)?;
 
         // 保存 undo 快照（回滚前的完整消息列表）
         let visible_count = crate::message_rewind::rewind_target_count(&self.messages);
@@ -530,9 +541,10 @@ impl Session {
     /// - `Ok(restored_count)`: 恢复的消息数
     /// - `Err(CoreError)`: 没有 rewind 可撤销
     pub fn undo_rewind(&mut self) -> CoreResult<usize> {
-        let snapshot = self.rewind_undo_snapshot.take().ok_or_else(|| {
-            CoreError::SessionError("没有可撤销的消息级 rewind".to_string())
-        })?;
+        let snapshot = self
+            .rewind_undo_snapshot
+            .take()
+            .ok_or_else(|| CoreError::SessionError("没有可撤销的消息级 rewind".to_string()))?;
 
         let current_count = crate::message_rewind::rewind_target_count(&self.messages);
         let restored = snapshot.visible_message_count.saturating_sub(current_count);
@@ -728,7 +740,10 @@ impl Session {
             events: None,
             parent_session_id: self.parent_session_id.as_ref().map(|id| id.to_string()),
             agent_loop_state: Some(self.agent_loop.loop_state()),
-            model: self.agent_loop.last_inference_model().map(|s| s.to_string()),
+            model: self
+                .agent_loop
+                .last_inference_model()
+                .map(|s| s.to_string()),
             interrupt_reason: None,
             context_snapshot: Some(self.agent_loop.create_context_snapshot()),
             iteration_count: self.agent_loop.loop_state().iteration,
@@ -817,9 +832,9 @@ impl<'de> Deserialize<'de> for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cncoder_models::error::ModelResult;
     use cncoder_models::provider::{ModelProvider, ProviderConfig, ProviderType};
     use cncoder_models::types::ChatRequest;
-    use cncoder_models::error::ModelResult;
     use cncoder_tools::registry::ToolRegistry;
     use cncoder_tools::types::ToolContext;
 
@@ -828,10 +843,17 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ModelProvider for MockProvider {
-        async fn chat(&self, _request: ChatRequest) -> ModelResult<cncoder_models::types::ChatResponse> {
-            Err(cncoder_models::error::ModelError::ApiError("Mock provider".to_string()))
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+        ) -> ModelResult<cncoder_models::types::ChatResponse> {
+            Err(cncoder_models::error::ModelError::ApiError(
+                "Mock provider".to_string(),
+            ))
         }
-        fn provider_type(&self) -> ProviderType { ProviderType::OpenAI }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
         fn config(&self) -> &ProviderConfig {
             static CONFIG: std::sync::OnceLock<ProviderConfig> = std::sync::OnceLock::new();
             CONFIG.get_or_init(|| ProviderConfig::openai("test-key"))
@@ -901,7 +923,9 @@ mod tests {
         let mut session = create_test_session();
         session.set_title("原始会话".to_string());
         session.messages_mut().push(ChatMessage::user("你好"));
-        session.messages_mut().push(ChatMessage::assistant("你好！"));
+        session
+            .messages_mut()
+            .push(ChatMessage::assistant("你好！"));
 
         let original_id = session.id();
 

@@ -66,7 +66,54 @@ pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 
 /// 返回两个 Duration 中较小的那个
 fn min_duration(a: Duration, b: Duration) -> Duration {
-    if a < b { a } else { b }
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// P0-3 精细重试：带 60s 硬上限的退避延迟计算。
+///
+/// 与 `retry_delay` 的区别：`retry_delay` 的指数退避上限是 30s，
+/// 而 Pi `provider-retry.ts` 默认最大延迟为 60s。本函数将上限提升到 60s，
+/// 用于 provider 层对限流/瞬态 5xx 的退避等待。
+///
+/// # 参数
+/// - `attempt`: 当前重试次数（0 = 首次失败后）
+/// - `base_ms`: 指数退避的基准毫秒数
+/// - `server_hint`: 服务端 `Retry-After` 提示（可选）
+///
+/// # 返回
+/// 计算后的等待时长（不超过 60s）
+pub fn retry_delay_capped(attempt: u32, base_ms: u64, server_hint: Option<Duration>) -> Duration {
+    const MAX_DELAY: Duration = Duration::from_secs(60);
+    if let Some(hint) = server_hint {
+        return min_duration(hint, MAX_DELAY);
+    }
+    // 指数退避：base_ms * 2^attempt，上限 60s
+    let delay_ms = base_ms.saturating_mul(2u64.saturating_pow(attempt));
+    let capped = Duration::from_millis(delay_ms.min(60_000));
+    let jittered = jitter_duration(capped);
+    jittered.min(MAX_DELAY)
+}
+
+/// P0-3 精细重试：解析 `x-should-retry` 响应头。
+///
+/// Pi `agent/src/retry.ts` 支持 `x-should-retry` 头驱动可重试判定：
+/// - 值为 `"true"` → 该响应可重试（即使状态码是 4xx）
+/// - 值为 `"false"` → 该响应不可重试（即使是 5xx）
+/// - 头不存在 → 按默认状态码分类（429/5xx 可重试，其他 4xx 不可重试）
+///
+/// 返回 `Some(true)` / `Some(false)` / `None`。
+pub fn should_retry_header(headers: &reqwest::header::HeaderMap) -> Option<bool> {
+    let value = headers.get("x-should-retry")?;
+    let s = value.to_str().ok()?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
 }
 
 /// J5-005 借鉴 jcode `retry_delay`：根据重试次数和服务端提示计算重试延迟。
@@ -255,10 +302,7 @@ pub async fn wait_until_probably_online() -> bool {
         }
         // 检查是否超时
         if start.elapsed() >= max_wait {
-            tracing::warn!(
-                "等待网络恢复超时（{} 秒），放弃等待",
-                max_wait.as_secs()
-            );
+            tracing::warn!("等待网络恢复超时（{} 秒），放弃等待", max_wait.as_secs());
             return false;
         }
         // 抖动退避：base * (0.8..1.2 随机)，避免惊群
@@ -429,11 +473,17 @@ mod tests {
         assert!(is_transient_transport_error("broken pipe"));
         assert!(is_transient_transport_error("timed out"));
         // rustls 特有
-        assert!(is_transient_transport_error("peer closed connection without sending TLS close_notify"));
+        assert!(is_transient_transport_error(
+            "peer closed connection without sending TLS close_notify"
+        ));
         assert!(is_transient_transport_error("tls handshake eof"));
         // reqwest 包装
-        assert!(is_transient_transport_error("client error (Connect): operation timed out"));
-        assert!(is_transient_transport_error("client error (SendRequest): http2 error"));
+        assert!(is_transient_transport_error(
+            "client error (Connect): operation timed out"
+        ));
+        assert!(is_transient_transport_error(
+            "client error (SendRequest): http2 error"
+        ));
         // HTTP/2
         assert!(is_transient_transport_error("stream error received"));
         assert!(is_transient_transport_error("keep-alive timed out"));
@@ -570,5 +620,65 @@ mod tests {
         // 高 attempt 不应超过 30s
         let delay = retry_delay(20, 1000, None);
         assert!(delay <= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn retry_delay_capped_uses_server_hint() {
+        let hint = Some(Duration::from_secs(5));
+        let delay = retry_delay_capped(0, 1000, hint);
+        assert_eq!(delay, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn retry_delay_capped_caps_server_hint_at_60s() {
+        let hint = Some(Duration::from_secs(120));
+        let delay = retry_delay_capped(0, 1000, hint);
+        assert_eq!(delay, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn retry_delay_capped_exponential_backoff() {
+        // 无服务端提示时使用指数退避，上限 60s
+        let delay0 = retry_delay_capped(0, 1000, None);
+        let delay1 = retry_delay_capped(1, 1000, None);
+        let delay2 = retry_delay_capped(2, 1000, None);
+        assert!(delay0.as_millis() >= 800 && delay0.as_millis() <= 1200);
+        assert!(delay1.as_millis() >= 1600 && delay1.as_millis() <= 2400);
+        assert!(delay2.as_millis() >= 3200 && delay2.as_millis() <= 4800);
+    }
+
+    #[test]
+    fn retry_delay_capped_caps_at_60s() {
+        // 高 attempt 不应超过 60s（与 retry_delay 的 30s 上限不同）
+        let delay = retry_delay_capped(20, 1000, None);
+        assert!(delay <= Duration::from_secs(60));
+        assert!(delay >= Duration::from_secs(50)); // 60s * 0.8 jitter
+    }
+
+    #[test]
+    fn should_retry_header_parses_true() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-should-retry", "true".parse().unwrap());
+        assert_eq!(should_retry_header(&headers), Some(true));
+    }
+
+    #[test]
+    fn should_retry_header_parses_false() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-should-retry", "false".parse().unwrap());
+        assert_eq!(should_retry_header(&headers), Some(false));
+    }
+
+    #[test]
+    fn should_retry_header_absent_returns_none() {
+        let headers = reqwest::header::HeaderMap::new();
+        assert_eq!(should_retry_header(&headers), None);
+    }
+
+    #[test]
+    fn should_retry_header_invalid_value_returns_none() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-should-retry", "yes".parse().unwrap());
+        assert_eq!(should_retry_header(&headers), None);
     }
 }

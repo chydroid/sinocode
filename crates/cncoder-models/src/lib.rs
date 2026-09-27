@@ -30,13 +30,13 @@ pub mod structured_output;
 pub mod types;
 
 // 重新导出核心类型
-pub use error::ModelError;
 pub use auth::{AuthTokenStore, OAuthToken};
+pub use error::ModelError;
 pub use failover::{
     classify_failover_error_message, estimate_tokens_from_chars, should_mark_provider_unavailable,
     FailoverDecision, ProviderFailoverPrompt,
 };
-pub use pricing::{models_dev_provider_id, estimate_cost, lookup as lookup_pricing, ModelCost};
+pub use pricing::{estimate_cost, lookup as lookup_pricing, models_dev_provider_id, ModelCost};
 pub use provider::{
     create_provider, detect_ollama_capabilities, fresh_transport_client, shared_http_client,
     AnthropicProvider, BedrockProvider, DeepSeekProvider, GeminiProvider, GroqProvider,
@@ -55,9 +55,8 @@ pub use embedding::{
 
 // 重新导出结构化输出相关类型
 pub use structured_output::{
-    build_format_instruction, build_response_format, extract_json_from_text,
-    JsonSchemaDefinition, StructuredOutputConfig, StructuredOutputMode, StructuredOutputParser,
-    ValidationResult,
+    build_format_instruction, build_response_format, extract_json_from_text, JsonSchemaDefinition,
+    StructuredOutputConfig, StructuredOutputMode, StructuredOutputParser, ValidationResult,
 };
 
 // ONNX Embedder（仅在启用 onnx-embedding feature 时可用）

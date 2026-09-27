@@ -171,12 +171,7 @@ pub struct MemoryNode {
 
 impl MemoryNode {
     /// 创建新的记忆节点
-    pub fn new(
-        node_type: MemoryNodeType,
-        title: String,
-        content: String,
-        source: String,
-    ) -> Self {
+    pub fn new(node_type: MemoryNodeType, title: String, content: String, source: String) -> Self {
         let now = current_unix_secs();
         let importance = node_type.default_importance();
         Self {
@@ -368,12 +363,7 @@ impl MemoryGraph {
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .chain(
-                self.reverse_adjacency
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_default(),
-            )
+            .chain(self.reverse_adjacency.get(id).cloned().unwrap_or_default())
             .collect();
         for edge_id in &edge_ids {
             // R13-MG-001 修复：原 `self.edges.remove(edge_id)` 只从 edges 表删除，
@@ -435,7 +425,8 @@ impl MemoryGraph {
                 edge.weight,
                 edge.evidence.clone(),
             );
-            self.edges.insert(reverse_edge.id.clone(), reverse_edge.clone());
+            self.edges
+                .insert(reverse_edge.id.clone(), reverse_edge.clone());
             self.adjacency
                 .entry(reverse_edge.source_id.clone())
                 .or_default()
@@ -657,14 +648,16 @@ impl MemoryGraph {
         let mut parts = vec!["[图记忆]".to_string()];
         for node in results.iter().take(5) {
             let neighbors = self.neighbors(&node.id);
-            let neighbor_names: Vec<&str> = neighbors
-                .iter()
-                .take(3)
-                .map(|n| n.title.as_str())
-                .collect();
+            let neighbor_names: Vec<&str> =
+                neighbors.iter().take(3).map(|n| n.title.as_str()).collect();
 
             let line = if neighbor_names.is_empty() {
-                format!("- [{}] {}: {}", node.node_type.as_str(), node.title, node.content)
+                format!(
+                    "- [{}] {}: {}",
+                    node.node_type.as_str(),
+                    node.title,
+                    node.content
+                )
             } else {
                 format!(
                     "- [{}] {}: {} (相关: {})",
@@ -722,7 +715,9 @@ impl MemoryGraph {
                 crate::persistent_memory::MemoryCategory::Decision => MemoryNodeType::Decision,
                 crate::persistent_memory::MemoryCategory::Project => MemoryNodeType::Fact,
                 crate::persistent_memory::MemoryCategory::Note => MemoryNodeType::Note,
-                crate::persistent_memory::MemoryCategory::TaskProgress => MemoryNodeType::TaskContext,
+                crate::persistent_memory::MemoryCategory::TaskProgress => {
+                    MemoryNodeType::TaskContext
+                }
                 crate::persistent_memory::MemoryCategory::Checkpoint => MemoryNodeType::TaskContext,
             };
             let node = MemoryNode {
@@ -900,9 +895,20 @@ fn generate_edge_id() -> String {
 /// 从文本中检测决策记录
 fn extract_decision(text: &str) -> Option<String> {
     let decision_patterns = [
-        "决定", "选择", "采用", "使用", "确定", "选定",
-        "最终方案", "决策", "敲定", "定为",
-        "decided", "chose", "selected", "picked",
+        "决定",
+        "选择",
+        "采用",
+        "使用",
+        "确定",
+        "选定",
+        "最终方案",
+        "决策",
+        "敲定",
+        "定为",
+        "decided",
+        "chose",
+        "selected",
+        "picked",
     ];
     for pattern in &decision_patterns {
         if let Some(pos) = text.find(pattern) {
@@ -918,8 +924,15 @@ fn extract_decision(text: &str) -> Option<String> {
 /// 从文本中检测偏好设置
 fn extract_preference(text: &str) -> Option<String> {
     let preference_patterns = [
-        "偏好", "习惯", "喜欢", "倾向于", "更愿意",
-        "prefer", "preference", "like to", "tend to",
+        "偏好",
+        "习惯",
+        "喜欢",
+        "倾向于",
+        "更愿意",
+        "prefer",
+        "preference",
+        "like to",
+        "tend to",
     ];
     for pattern in &preference_patterns {
         if let Some(pos) = text.find(pattern) {
@@ -935,10 +948,25 @@ fn extract_preference(text: &str) -> Option<String> {
 /// 从文本中检测经验教训
 fn extract_lesson(text: &str) -> Option<String> {
     let lesson_patterns = [
-        "失败", "错误", "教训", "问题", "踩坑", "不要",
-        "避免", "注意", "小心", "不建议",
-        "failed", "error", "mistake", "lesson", "avoid",
-        "bug", "issue", "warning", "careful",
+        "失败",
+        "错误",
+        "教训",
+        "问题",
+        "踩坑",
+        "不要",
+        "避免",
+        "注意",
+        "小心",
+        "不建议",
+        "failed",
+        "error",
+        "mistake",
+        "lesson",
+        "avoid",
+        "bug",
+        "issue",
+        "warning",
+        "careful",
     ];
     for pattern in &lesson_patterns {
         if let Some(pos) = text.find(pattern) {
@@ -954,10 +982,24 @@ fn extract_lesson(text: &str) -> Option<String> {
 /// 从文本中检测架构知识
 fn extract_architecture(text: &str) -> Option<String> {
     let architecture_patterns = [
-        "架构", "设计", "模块", "分层", "组件",
-        "接口", "API", "依赖", "服务", "微服务",
-        "architecture", "design", "module", "component",
-        "interface", "service", "layer", "dependency",
+        "架构",
+        "设计",
+        "模块",
+        "分层",
+        "组件",
+        "接口",
+        "API",
+        "依赖",
+        "服务",
+        "微服务",
+        "architecture",
+        "design",
+        "module",
+        "component",
+        "interface",
+        "service",
+        "layer",
+        "dependency",
     ];
     for pattern in &architecture_patterns {
         if let Some(pos) = text.find(pattern) {
@@ -979,7 +1021,12 @@ mod tests {
     use super::*;
 
     fn create_test_node(title: &str, content: &str, node_type: MemoryNodeType) -> MemoryNode {
-        MemoryNode::new(node_type, title.to_string(), content.to_string(), "test".to_string())
+        MemoryNode::new(
+            node_type,
+            title.to_string(),
+            content.to_string(),
+            "test".to_string(),
+        )
     }
 
     #[test]
@@ -1030,9 +1077,21 @@ mod tests {
     #[test]
     fn test_keyword_search() {
         let mut graph = MemoryGraph::new(100, 500);
-        graph.add_node(create_test_node("Rust 编程", "使用 Rust 语言开发", MemoryNodeType::Fact));
-        graph.add_node(create_test_node("Python 脚本", "Python 自动化脚本", MemoryNodeType::Note));
-        graph.add_node(create_test_node("Rust 异步", "tokio 异步运行时", MemoryNodeType::Decision));
+        graph.add_node(create_test_node(
+            "Rust 编程",
+            "使用 Rust 语言开发",
+            MemoryNodeType::Fact,
+        ));
+        graph.add_node(create_test_node(
+            "Python 脚本",
+            "Python 自动化脚本",
+            MemoryNodeType::Note,
+        ));
+        graph.add_node(create_test_node(
+            "Rust 异步",
+            "tokio 异步运行时",
+            MemoryNodeType::Decision,
+        ));
 
         let results = graph.keyword_search("Rust", 10);
         assert_eq!(results.len(), 2);
@@ -1044,7 +1103,11 @@ mod tests {
         let mut graph = MemoryGraph::new(100, 500);
         let n1 = graph.add_node(create_test_node("根", "根节点", MemoryNodeType::Fact));
         let n2 = graph.add_node(create_test_node("子1", "子节点1", MemoryNodeType::Decision));
-        let n3 = graph.add_node(create_test_node("子2", "子节点2", MemoryNodeType::Architecture));
+        let n3 = graph.add_node(create_test_node(
+            "子2",
+            "子节点2",
+            MemoryNodeType::Architecture,
+        ));
 
         graph.relate(&n1, &n2, MemoryEdgeType::RelatedTo, 0.8, None);
         graph.relate(&n2, &n3, MemoryEdgeType::DependsOn, 0.6, None);
@@ -1068,7 +1131,11 @@ mod tests {
         // 模拟 60 天前访问
         node.last_accessed_at = current_unix_secs().saturating_sub(60 * 86400);
         let imp_decayed = node.effective_importance(30.0);
-        assert!(imp_decayed < 0.5, "60天后应衰减到 0.25 左右, 实际: {}", imp_decayed);
+        assert!(
+            imp_decayed < 0.5,
+            "60天后应衰减到 0.25 左右, 实际: {}",
+            imp_decayed
+        );
     }
 
     #[test]
@@ -1087,8 +1154,16 @@ mod tests {
     #[test]
     fn test_generate_summary() {
         let mut graph = MemoryGraph::new(100, 500);
-        let n1 = graph.add_node(create_test_node("架构决策", "采用分层架构", MemoryNodeType::Decision));
-        let n2 = graph.add_node(create_test_node("数据库选择", "使用 PostgreSQL", MemoryNodeType::Decision));
+        let n1 = graph.add_node(create_test_node(
+            "架构决策",
+            "采用分层架构",
+            MemoryNodeType::Decision,
+        ));
+        let n2 = graph.add_node(create_test_node(
+            "数据库选择",
+            "使用 PostgreSQL",
+            MemoryNodeType::Decision,
+        ));
         graph.relate(&n1, &n2, MemoryEdgeType::RelatedTo, 0.7, None);
 
         let summary = graph.generate_summary("架构", 500);
@@ -1099,9 +1174,21 @@ mod tests {
     #[test]
     fn test_retrieve_context() {
         let mut graph = MemoryGraph::new(100, 500);
-        let n1 = graph.add_node(create_test_node("Rust 项目", "使用 Rust 开发", MemoryNodeType::Fact));
-        let n2 = graph.add_node(create_test_node("tokio 运行时", "异步运行时选择", MemoryNodeType::Decision));
-        let _n3 = graph.add_node(create_test_node("无关节点", "Python 脚本", MemoryNodeType::Note));
+        let n1 = graph.add_node(create_test_node(
+            "Rust 项目",
+            "使用 Rust 开发",
+            MemoryNodeType::Fact,
+        ));
+        let n2 = graph.add_node(create_test_node(
+            "tokio 运行时",
+            "异步运行时选择",
+            MemoryNodeType::Decision,
+        ));
+        let _n3 = graph.add_node(create_test_node(
+            "无关节点",
+            "Python 脚本",
+            MemoryNodeType::Note,
+        ));
 
         graph.relate(&n1, &n2, MemoryEdgeType::DependsOn, 0.8, None);
 

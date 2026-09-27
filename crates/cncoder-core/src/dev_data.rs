@@ -237,10 +237,8 @@ impl DevDataStats {
             TimeRange::All => now - chrono::Duration::days(36500),
         };
 
-        let filtered: Vec<&InteractionRecord> = records
-            .iter()
-            .filter(|r| r.timestamp >= cutoff)
-            .collect();
+        let filtered: Vec<&InteractionRecord> =
+            records.iter().filter(|r| r.timestamp >= cutoff).collect();
 
         let total = filtered.len();
         if total == 0 {
@@ -312,12 +310,17 @@ impl DevDataStats {
         report.push_str("=== CnCoder 开发数据报告 ===\n\n");
         report.push_str(&format!("时间范围: {:?}\n", self.time_range));
         report.push_str(&format!("总交互次数: {}\n", self.total_interactions));
-        report.push_str(&format!("接受: {} ({:.1}%)\n", self.accepted, self.acceptance_rate));
+        report.push_str(&format!(
+            "接受: {} ({:.1}%)\n",
+            self.accepted, self.acceptance_rate
+        ));
         report.push_str(&format!("拒绝: {}\n", self.rejected));
         report.push_str(&format!("部分接受: {}\n", self.partially_accepted));
         report.push_str(&format!("错误: {}\n\n", self.errors));
-        report.push_str(&format!("总 Token 使用: {} (输入: {}, 输出: {})\n",
-            self.total_tokens, self.total_input_tokens, self.total_output_tokens));
+        report.push_str(&format!(
+            "总 Token 使用: {} (输入: {}, 输出: {})\n",
+            self.total_tokens, self.total_input_tokens, self.total_output_tokens
+        ));
         report.push_str(&format!("平均响应时间: {:.0}ms\n\n", self.avg_duration_ms));
 
         if !self.by_type.is_empty() {
@@ -406,7 +409,10 @@ impl DevDataCollector {
 
     /// 获取所有记录
     pub fn get_records(&self) -> Vec<InteractionRecord> {
-        self.records.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 获取记录数量
@@ -422,7 +428,10 @@ impl DevDataCollector {
 
     /// 清空记录
     pub fn clear(&self) {
-        self.records.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// 持久化到磁盘
@@ -440,7 +449,11 @@ impl DevDataCollector {
         // 确保目录存在
         // R16-DEEP-045: 不再静默丢弃目录创建失败，记录日志便于排查
         if let Err(e) = std::fs::create_dir_all(storage_dir) {
-            tracing::warn!("创建交互记录存储目录失败: {} : {}", storage_dir.display(), e);
+            tracing::warn!(
+                "创建交互记录存储目录失败: {} : {}",
+                storage_dir.display(),
+                e
+            );
             return;
         }
 
@@ -530,9 +543,18 @@ mod tests {
 
     #[test]
     fn test_interaction_type_from_str() {
-        assert_eq!(InteractionType::from_str("fix"), Some(InteractionType::CodeFix));
-        assert_eq!(InteractionType::from_str("review"), Some(InteractionType::CodeReview));
-        assert_eq!(InteractionType::from_str("tests"), Some(InteractionType::TestGeneration));
+        assert_eq!(
+            InteractionType::from_str("fix"),
+            Some(InteractionType::CodeFix)
+        );
+        assert_eq!(
+            InteractionType::from_str("review"),
+            Some(InteractionType::CodeReview)
+        );
+        assert_eq!(
+            InteractionType::from_str("tests"),
+            Some(InteractionType::TestGeneration)
+        );
         assert_eq!(InteractionType::from_str("unknown"), None);
     }
 
@@ -663,20 +685,12 @@ mod tests {
         let collector = DevDataCollector::new();
 
         collector.record(
-            InteractionRecord::new(
-                InteractionType::Chat,
-                InteractionOutcome::Accepted,
-                "gpt-4",
-            )
-            .with_tokens(100, 200),
+            InteractionRecord::new(InteractionType::Chat, InteractionOutcome::Accepted, "gpt-4")
+                .with_tokens(100, 200),
         );
         collector.record(
-            InteractionRecord::new(
-                InteractionType::Chat,
-                InteractionOutcome::Accepted,
-                "gpt-4",
-            )
-            .with_tokens(50, 150),
+            InteractionRecord::new(InteractionType::Chat, InteractionOutcome::Accepted, "gpt-4")
+                .with_tokens(50, 150),
         );
 
         let stats = collector.stats(TimeRange::All);
@@ -690,20 +704,12 @@ mod tests {
         let collector = DevDataCollector::new();
 
         collector.record(
-            InteractionRecord::new(
-                InteractionType::Chat,
-                InteractionOutcome::Accepted,
-                "gpt-4",
-            )
-            .with_duration(1000),
+            InteractionRecord::new(InteractionType::Chat, InteractionOutcome::Accepted, "gpt-4")
+                .with_duration(1000),
         );
         collector.record(
-            InteractionRecord::new(
-                InteractionType::Chat,
-                InteractionOutcome::Accepted,
-                "gpt-4",
-            )
-            .with_duration(3000),
+            InteractionRecord::new(InteractionType::Chat, InteractionOutcome::Accepted, "gpt-4")
+                .with_duration(3000),
         );
 
         let stats = collector.stats(TimeRange::All);

@@ -87,10 +87,7 @@ pub fn rewind_to_message(
     let visible_count = targets.len();
 
     if message_index == 0 {
-        return Err(format!(
-            "无效的消息编号: 0。有效范围: 1-{}",
-            visible_count
-        ));
+        return Err(format!("无效的消息编号: 0。有效范围: 1-{}", visible_count));
     }
     if message_index > visible_count {
         return Err(format!(
@@ -189,7 +186,7 @@ mod tests {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-                        timestamp_secs: None,
+            timestamp_secs: None,
         }
     }
 
@@ -201,7 +198,7 @@ mod tests {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-                        timestamp_secs: None,
+            timestamp_secs: None,
         }
     }
 
@@ -213,7 +210,7 @@ mod tests {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-                        timestamp_secs: None,
+            timestamp_secs: None,
         }
     }
 
@@ -225,7 +222,7 @@ mod tests {
             tool_call_id: Some(tool_call_id.to_string()),
             name: None,
             reasoning_content: None,
-                        timestamp_secs: None,
+            timestamp_secs: None,
         }
     }
 
@@ -237,7 +234,7 @@ mod tests {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-                        timestamp_secs: None,
+            timestamp_secs: None,
         }
     }
 

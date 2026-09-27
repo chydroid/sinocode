@@ -193,7 +193,9 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
         .map_err(|e| format!("Failed to parse releases JSON: {}", e))?;
 
     // 按 created_at 倒序，取第一个有效 release
-    let latest = releases.first().ok_or_else(|| "No releases found".to_string())?;
+    let latest = releases
+        .first()
+        .ok_or_else(|| "No releases found".to_string())?;
 
     let tag = latest["tag_name"]
         .as_str()
@@ -216,9 +218,7 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
     let is_target_pkg = |name: &str| match std::env::consts::OS {
         "windows" => name.ends_with("setup.exe") && !name.contains("CLI"),
         "macos" => name.ends_with(".dmg"),
-        "linux" => {
-            name.ends_with(".AppImage") || name.ends_with(".deb") || name.ends_with(".rpm")
-        }
+        "linux" => name.ends_with(".AppImage") || name.ends_with(".deb") || name.ends_with(".rpm"),
         _ => false,
     };
     let mut exe_url = String::new();
@@ -228,7 +228,10 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
 
     for asset in &assets {
         let name = asset["name"].as_str().unwrap_or("");
-        let dl = asset["browser_download_url"].as_str().unwrap_or("").to_string();
+        let dl = asset["browser_download_url"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
         let size = asset["size"].as_u64().unwrap_or(0);
 
         // 当前平台的 GUI 安装包（注意结尾是 -setup.exe，此前用 ends_with("_setup.exe") 永不匹配）
@@ -237,11 +240,10 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
             exe_size = size;
         }
         // CLI zip: 匹配 CnCoder_CLI_*.zip
-        if name.contains("CLI") && name.ends_with(".zip")
-            && cli_zip_url.is_empty() {
-                cli_zip_url = dl.clone();
-                cli_zip_size = size;
-            }
+        if name.contains("CLI") && name.ends_with(".zip") && cli_zip_url.is_empty() {
+            cli_zip_url = dl.clone();
+            cli_zip_size = size;
+        }
     }
 
     let update_available = is_newer(current_version, &tag);
@@ -270,8 +272,7 @@ pub async fn download_to_file(
     emit_fn: Option<impl Fn(DownloadProgress) + Send + Sync + 'static>,
 ) -> Result<PathBuf, String> {
     // 准备目录
-    std::fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("Create update dir failed: {}", e))?;
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("Create update dir failed: {}", e))?;
 
     // 从 URL 推断文件名
     let filename = url
@@ -465,8 +466,7 @@ pub fn read_failed_marker(exe_dir: &Path) -> Option<String> {
 pub fn clear_failed_marker(exe_dir: &Path) -> Result<(), String> {
     let marker = get_failed_marker_path(exe_dir);
     if marker.exists() {
-        std::fs::remove_file(&marker)
-            .map_err(|e| format!("Remove failed marker failed: {}", e))?;
+        std::fs::remove_file(&marker).map_err(|e| format!("Remove failed marker failed: {}", e))?;
     }
     Ok(())
 }
@@ -785,7 +785,11 @@ fn spawn_install_script(script_path: &Path) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     let log_path = std::env::temp_dir().join("cncoder_install_debug.log");
-    let now = || chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let now = || {
+        chrono::Local::now()
+            .format("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string()
+    };
 
     let write_log = |msg: &str| {
         let entry = format!("[{}] {}\n", now(), msg);
@@ -806,9 +810,7 @@ fn spawn_install_script(script_path: &Path) -> Result<(), String> {
     ));
 
     // 宽字符串转换：OsStr → Vec<u16> → PCWSTR（末尾补 \0）
-    let to_wide = |s: &str| -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    };
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
 
     let script_path_w = to_wide(&script_path.to_string_lossy());
     let script_dir_w = script_path
@@ -902,8 +904,7 @@ pub async fn update_download(
 ) -> Result<String, String> {
     let dest = get_update_dir();
     if !dest.exists() {
-        std::fs::create_dir_all(&dest)
-            .map_err(|e| format!("Create update dir failed: {}", e))?;
+        std::fs::create_dir_all(&dest).map_err(|e| format!("Create update dir failed: {}", e))?;
     }
 
     // 用 clone 让 emit_fn 和后续代码都能使用 AppHandle
@@ -957,11 +958,7 @@ pub async fn update_install(
     let script_ext = if cfg!(windows) { "cmd" } else { "sh" };
     let script_path = update_dir.join(format!("install_update.{}", script_ext));
     let current_pid = std::process::id();
-    generate_install_script(
-        &pending,
-        &script_path,
-        current_pid,
-    )?;
+    generate_install_script(&pending, &script_path, current_pid)?;
 
     // 3) spawn 执行引导脚本（独立/隐藏窗口进程，主进程退出后它接管安装）
     spawn_install_script(&script_path)?;
@@ -1032,7 +1029,9 @@ mod tests {
     fn sample_pending() -> UpdatePending {
         UpdatePending {
             version: "v1.0.381".to_string(),
-            exe_path: r"C:\Users\tester\AppData\Local\Temp\cncoder_update\CnCoder_1.0.381_x64-setup.exe".to_string(),
+            exe_path:
+                r"C:\Users\tester\AppData\Local\Temp\cncoder_update\CnCoder_1.0.381_x64-setup.exe"
+                    .to_string(),
             exe_size: 15_600_000,
             install_dir: r"D:\Program Files\CnCoder".to_string(),
             need_gui: true,
@@ -1082,4 +1081,3 @@ mod tests {
         assert!(!is_newer("1.0.381", "1.0.380"));
     }
 }
-

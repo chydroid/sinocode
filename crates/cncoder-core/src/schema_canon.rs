@@ -81,9 +81,7 @@ fn canonicalize_schema_value(v: Value) -> Value {
             }
             Value::Object(map)
         }
-        Value::Array(arr) => {
-            Value::Array(arr.into_iter().map(canonicalize_schema_value).collect())
-        }
+        Value::Array(arr) => Value::Array(arr.into_iter().map(canonicalize_schema_value).collect()),
         other => other,
     }
 }
@@ -137,7 +135,10 @@ fn ensure_root_object(v: &mut Value) {
         if map.get("type").and_then(|t| t.as_str()) == Some("object")
             && !map.contains_key("properties")
         {
-            map.insert("properties".to_string(), Value::Object(serde_json::Map::new()));
+            map.insert(
+                "properties".to_string(),
+                Value::Object(serde_json::Map::new()),
+            );
         }
     }
 }
@@ -216,7 +217,10 @@ mod tests {
             "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
             "dependentRequired": {"a": ["b", "c"], "b": 3}
         }));
-        assert_eq!(canon["dependentRequired"]["a"], serde_json::json!(["b", "c"]));
+        assert_eq!(
+            canon["dependentRequired"]["a"],
+            serde_json::json!(["b", "c"])
+        );
         assert!(canon["dependentRequired"].get("b").is_none());
     }
 
@@ -238,7 +242,10 @@ mod tests {
                 }
             }
         }));
-        assert_eq!(canon["properties"]["inner"]["required"], serde_json::json!(["x", "y"]));
+        assert_eq!(
+            canon["properties"]["inner"]["required"],
+            serde_json::json!(["x", "y"])
+        );
         assert_eq!(canon["$defs"]["sub"]["required"], serde_json::json!(["z"]));
     }
 
@@ -274,6 +281,9 @@ mod tests {
 
     #[test]
     fn test_plain_string_passthrough() {
-        assert_eq!(canonicalize_schema(Value::String("s".into())), Value::String("s".into()));
+        assert_eq!(
+            canonicalize_schema(Value::String("s".into())),
+            Value::String("s".into())
+        );
     }
 }

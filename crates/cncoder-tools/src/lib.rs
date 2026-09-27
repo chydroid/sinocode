@@ -9,6 +9,7 @@
 pub mod api_doc;
 pub mod batch;
 // REMOVED (external MCP): // pub mod builtin_mcp;
+pub mod code_metrics;
 pub mod dep_analyzer;
 pub mod error;
 pub mod executor;
@@ -24,34 +25,36 @@ pub mod process_tree;
 pub mod proj_struct;
 pub mod registry;
 pub mod repo_map;
-pub mod code_metrics;
 pub mod snippet_manager;
 pub mod test_gen;
 pub mod tool_result_store;
 pub mod tool_search;
 pub mod types;
 pub mod uri_resolver;
+pub mod validation;
 pub mod worktree;
 
 // 重新导出核心类型
 pub use error::ToolError;
-pub use executor::{ToolExecutor, fetch_url_for_context};
+pub use executor::{fetch_url_for_context, ToolExecutor};
 pub use mcp::{
     CachedMcpSchema, McpClient, McpHttpClient, McpSchemaCache, McpServerConfig, McpTool,
     McpTransportConfig, PromptArgument, PromptInfo, PromptMessage, PromptMessageContent,
     PromptResult, ResourceContent, ResourceInfo,
 };
 pub use mcp_server::{McpServer, McpServerRunConfig};
-pub use partition::{ToolPartition, infer_dependencies, partition_tool_names};
+pub use partition::{infer_dependencies, partition_tool_names, ToolPartition};
 pub use registry::ToolRegistry;
-pub use tool_search::{SearchableTool, ToolSearchIndex};
-pub use types::*;
-pub use repo_map::{RepoMap, RepoMapStats, Symbol, SymbolKind, FileSymbols, Language, detect_language};
-pub use worktree::{Worktree, WorktreeManager};
+pub use repo_map::{
+    detect_language, FileSymbols, Language, RepoMap, RepoMapStats, Symbol, SymbolKind,
+};
 pub use snippet_manager::{
     CodeSnippet, SnippetCollection, SnippetManager, SnippetManagerConfig, SnippetSearchQuery,
     SortOrder,
 };
+pub use tool_search::{SearchableTool, ToolSearchIndex};
+pub use types::*;
+pub use worktree::{Worktree, WorktreeManager};
 
 // =============================================================================
 // 原子文件写入
@@ -160,11 +163,7 @@ pub fn decode_with_encoding(bytes: &[u8]) -> (String, FileEncoding, bool) {
 ///
 /// - UTF-8：直接输出 UTF-8 字节（has_bom 时前置 BOM）
 /// - Legacy：按原编码重新编码，保持文件编码不变
-pub fn encode_with_encoding(
-    content: &str,
-    encoding: FileEncoding,
-    has_bom: bool,
-) -> Vec<u8> {
+pub fn encode_with_encoding(content: &str, encoding: FileEncoding, has_bom: bool) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     if has_bom {
         out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
@@ -214,9 +213,9 @@ pub async fn atomic_write_file(path: &Path, content: &[u8]) -> std::io::Result<(
 pub fn atomic_write_file_sync(path: &Path, content: &[u8]) -> std::io::Result<()> {
     use tempfile::NamedTempFile;
 
-    let parent = path
-        .parent()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "无效路径: 无父目录"))?;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "无效路径: 无父目录")
+    })?;
 
     std::fs::create_dir_all(parent)?;
 
@@ -247,7 +246,10 @@ pub fn atomic_write_file_sync(path: &Path, content: &[u8]) -> std::io::Result<()
             if err.error.kind() == std::io::ErrorKind::PermissionDenied {
                 return write_file_direct_with_retry(path, content);
             }
-            Err(std::io::Error::other(format!("原子写入 persist 失败: {}", err.error)))
+            Err(std::io::Error::other(format!(
+                "原子写入 persist 失败: {}",
+                err.error
+            )))
         }
     }
 }
@@ -270,7 +272,9 @@ fn write_file_direct_with_retry(path: &Path, content: &[u8]) -> std::io::Result<
                         last_err = Some(e);
                         // 允许 write_all 的 would_block 型瞬时锁短暂等待后重试
                         if attempt < 2 {
-                            std::thread::sleep(std::time::Duration::from_millis(40 * (attempt + 1)));
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                40 * (attempt + 1),
+                            ));
                         }
                     }
                 }
@@ -283,7 +287,9 @@ fn write_file_direct_with_retry(path: &Path, content: &[u8]) -> std::io::Result<
             }
         }
     }
-    let detail = last_err.map(|e| e.to_string()).unwrap_or_else(|| "未知".to_string());
+    let detail = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "未知".to_string());
     Err(std::io::Error::other(format!(
         "原子写入被拒(文件可能被占用或目录只读)，直接写入也未能完成: {}",
         detail
@@ -307,7 +313,10 @@ fn clear_readonly_attribute(path: &Path) {
     }
     if attrs & FILE_ATTRIBUTE_READONLY.0 != 0 {
         let _ = unsafe {
-            SetFileAttributesW(ptr, FILE_FLAGS_AND_ATTRIBUTES(attrs & !FILE_ATTRIBUTE_READONLY.0))
+            SetFileAttributesW(
+                ptr,
+                FILE_FLAGS_AND_ATTRIBUTES(attrs & !FILE_ATTRIBUTE_READONLY.0),
+            )
         };
     }
 }
@@ -377,7 +386,10 @@ mod atomic_write_tests {
     #[tokio::test]
     async fn test_atomic_write_file_overwrites_readonly_windows() {
         use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Storage::FileSystem::{GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES};
+        use windows::Win32::Storage::FileSystem::{
+            GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_READONLY,
+            FILE_FLAGS_AND_ATTRIBUTES,
+        };
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("readonly.txt");
         std::fs::write(&path, b"old").unwrap();
@@ -386,12 +398,26 @@ mod atomic_write_tests {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let ptr = windows::core::PCWSTR(wide.as_ptr());
         let attrs = unsafe { GetFileAttributesW(ptr) };
-        unsafe { SetFileAttributesW(ptr, FILE_FLAGS_AND_ATTRIBUTES(attrs | FILE_ATTRIBUTE_READONLY.0)) }.unwrap();
-        assert_ne!(unsafe { GetFileAttributesW(ptr) } & FILE_ATTRIBUTE_READONLY.0, 0, "前置条件失败：应已设为只读");
+        unsafe {
+            SetFileAttributesW(
+                ptr,
+                FILE_FLAGS_AND_ATTRIBUTES(attrs | FILE_ATTRIBUTE_READONLY.0),
+            )
+        }
+        .unwrap();
+        assert_ne!(
+            unsafe { GetFileAttributesW(ptr) } & FILE_ATTRIBUTE_READONLY.0,
+            0,
+            "前置条件失败：应已设为只读"
+        );
 
         // 覆盖写入
         atomic_write_file_sync(&path, b"new-content").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"new-content", "只读文件也应能被覆盖");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"new-content",
+            "只读文件也应能被覆盖"
+        );
 
         // 写完后不应残留只读属性（保证后续可再覆盖）
         let after = unsafe { GetFileAttributesW(ptr) };

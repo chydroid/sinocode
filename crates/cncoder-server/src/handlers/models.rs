@@ -13,9 +13,7 @@ use axum::Json;
 /// 列出可用模型
 ///
 /// GET /api/models
-pub async fn list_models(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<ModelInfo>>, ApiError> {
+pub async fn list_models(State(state): State<AppState>) -> Result<Json<Vec<ModelInfo>>, ApiError> {
     let router = state.router.read().await;
 
     let provider_names = router.list_providers();
@@ -59,7 +57,12 @@ pub async fn switch_model(
     let mut provider_exists = false;
     for name in router.list_providers() {
         if let Some(provider) = router.get_provider(name) {
-            if provider.config().available_models.iter().any(|m| m == &req.model) {
+            if provider
+                .config()
+                .available_models
+                .iter()
+                .any(|m| m == &req.model)
+            {
                 model_exists = true;
             }
         }
@@ -132,9 +135,9 @@ pub async fn switch_model(
 /// 防止通过模型名注入路径或命令。
 pub(crate) fn is_valid_model_name(name: &str) -> bool {
     !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' || c == ':' || c == '/')
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' || c == ':' || c == '/'
+        })
 }
 
 /// 校验指定模型是否被任意已注册提供商支持
@@ -144,7 +147,12 @@ pub(crate) fn validate_model_exists(
 ) -> Result<(), ApiError> {
     for name in router.list_providers() {
         if let Some(provider) = router.get_provider(name) {
-            if provider.config().available_models.iter().any(|m| m == model) {
+            if provider
+                .config()
+                .available_models
+                .iter()
+                .any(|m| m == model)
+            {
                 return Ok(());
             }
         }

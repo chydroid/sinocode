@@ -38,8 +38,14 @@ pub fn environment_paths_text(working_dir: &str) -> String {
 
     out.push_str("## 数据与配置\n");
     out.push_str(&format!("全局数据目录: {}\n", display(cn_dir.clone())));
-    out.push_str(&format!("全局配置文件: {}\n", display(cn_dir.join("config.toml"))));
-    out.push_str(&format!("项目配置文件: {}\n", display(project_cn.join("config.toml"))));
+    out.push_str(&format!(
+        "全局配置文件: {}\n",
+        display(cn_dir.join("config.toml"))
+    ));
+    out.push_str(&format!(
+        "项目配置文件: {}\n",
+        display(project_cn.join("config.toml"))
+    ));
 
     out.push_str("\n## Skill 目录（目录名=skill名，内含 SKILL.md）\n");
     out.push_str(&format!(
@@ -138,7 +144,11 @@ async fn install_from_source(
     if source.is_empty() {
         return Err("缺少必填参数 source（本地目录或 Git 仓库 URL）。".to_string());
     }
-    let scope = if scope.trim().is_empty() { "global" } else { scope.trim() };
+    let scope = if scope.trim().is_empty() {
+        "global"
+    } else {
+        scope.trim()
+    };
 
     // 定位源目录（若是 Git URL 先克隆到临时目录）
     let (src_dir, raw_dir) = if is_git_url(source) {
@@ -169,8 +179,14 @@ async fn install_from_source(
     let parent = dest_dir.parent().ok_or("无法确定安装目录父路径。")?;
 
     // 已安装则直接返回
-    if dest_dir.join("SKILL.md").exists() || (dest_dir.exists() && dest_has_components(&dest_dir, kind)) {
-        let scope_txt = if scope == "project" { "当前项目" } else { "全局" };
+    if dest_dir.join("SKILL.md").exists()
+        || (dest_dir.exists() && dest_has_components(&dest_dir, kind))
+    {
+        let scope_txt = if scope == "project" {
+            "当前项目"
+        } else {
+            "全局"
+        };
         let message = format!(
             "{} '{name}' 已安装于 {}（{scope_txt}，未重复安装）。",
             kind_display(kind),
@@ -185,8 +201,13 @@ async fn install_from_source(
 
     // 复制
     create_dir_all(parent).map_err(|e| format!("创建目录 {} 失败: {e}", display(parent)))?;
-    copy_dir_recursive(&copy_root, &dest_dir)
-        .map_err(|e| format!("复制 {} 到 {} 失败: {e}", display(&copy_root), display(&dest_dir)))?;
+    copy_dir_recursive(&copy_root, &dest_dir).map_err(|e| {
+        format!(
+            "复制 {} 到 {} 失败: {e}",
+            display(&copy_root),
+            display(&dest_dir)
+        )
+    })?;
 
     // 清理 git 临时目录
     if let Some(raw) = raw_dir {
@@ -196,7 +217,11 @@ async fn install_from_source(
     // 复核
     validate_kind_dir(&dest_dir, kind)?;
 
-    let scope_txt = if scope == "project" { "当前项目" } else { "全局" };
+    let scope_txt = if scope == "project" {
+        "当前项目"
+    } else {
+        "全局"
+    };
     let message = format!(
         "已安装 {k} '{n}' 到 {p}（{st}）。确认文件：SKILL.md 在位。",
         k = kind_display(kind),
@@ -226,9 +251,17 @@ fn validate_kind_dir(dir: &Path, kind: &str) -> Result<(), String> {
         return Ok(());
     }
     // plugin：只要包含 SKILL.md / README.md / rules 等任一组件即可
-    let has_component = ["SKILL.md", "README.md", "rules", "hooks", "commands", "agents", "mcp"]
-        .iter()
-        .any(|c| dir.join(c).exists());
+    let has_component = [
+        "SKILL.md",
+        "README.md",
+        "rules",
+        "hooks",
+        "commands",
+        "agents",
+        "mcp",
+    ]
+    .iter()
+    .any(|c| dir.join(c).exists());
     if !has_component {
         return Err(format!(
             "目录 {} 不是有效的 plugin：未找到 SKILL.md / README.md / rules / hooks / commands / agents / mcp 任一组件。",
@@ -246,9 +279,17 @@ fn dest_has_components(dir: &Path, kind: &str) -> bool {
     if kind == "skills" {
         dir.join("SKILL.md").exists() || locate_skill_root(dir).is_ok()
     } else {
-        ["SKILL.md", "README.md", "rules", "hooks", "commands", "agents", "mcp"]
-            .iter()
-            .any(|c| dir.join(c).exists())
+        [
+            "SKILL.md",
+            "README.md",
+            "rules",
+            "hooks",
+            "commands",
+            "agents",
+            "mcp",
+        ]
+        .iter()
+        .any(|c| dir.join(c).exists())
     }
 }
 
@@ -352,8 +393,7 @@ fn is_git_url(s: &str) -> bool {
 /// 用系统 git 克隆仓库到 dest（`git clone --depth 1`）。
 async fn git_clone(url: &str, dest: &Path) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("创建临时目录失败: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建临时目录失败: {e}"))?;
     }
     let mut cmd = std::process::Command::new("git");
     #[cfg(windows)]
@@ -416,7 +456,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// 优先级：根目录 ./SKILL.md → ./skills/*/SKILL.md（取第一个）。
 fn locate_skill_root(src: &Path) -> Result<(String, PathBuf), String> {
     if src.join("SKILL.md").is_file() {
-        let name = extract_skill_name(&src.join("SKILL.md")).unwrap_or_else(|| dir_name(src).unwrap());
+        let name =
+            extract_skill_name(&src.join("SKILL.md")).unwrap_or_else(|| dir_name(src).unwrap());
         return Ok((name, src.to_path_buf()));
     }
     let skills_dir = src.join("skills");
@@ -426,8 +467,8 @@ fn locate_skill_root(src: &Path) -> Result<(String, PathBuf), String> {
                 let p = entry.path();
                 if p.is_dir() {
                     if p.join("SKILL.md").is_file() {
-                        let name =
-                            extract_skill_name(&p.join("SKILL.md")).unwrap_or_else(|| dir_name(&p).unwrap());
+                        let name = extract_skill_name(&p.join("SKILL.md"))
+                            .unwrap_or_else(|| dir_name(&p).unwrap());
                         return Ok((name, p.clone()));
                     }
                     // 更深一层嵌套兼容
@@ -448,7 +489,8 @@ fn find_skill_in(dir: PathBuf) -> Option<(String, PathBuf)> {
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() && p.join("SKILL.md").is_file() {
-            let name = extract_skill_name(&p.join("SKILL.md")).unwrap_or_else(|| dir_name(&p).unwrap());
+            let name =
+                extract_skill_name(&p.join("SKILL.md")).unwrap_or_else(|| dir_name(&p).unwrap());
             return Some((name, p));
         }
     }
@@ -561,7 +603,10 @@ mod tests {
             "install_skill",
             "install_mcp",
         ] {
-            assert!(text.contains(kw), "environment_paths 输出应包含关键字 '{kw}'");
+            assert!(
+                text.contains(kw),
+                "environment_paths 输出应包含关键字 '{kw}'"
+            );
         }
     }
 
@@ -633,7 +678,8 @@ mod tests {
 
     #[tokio::test]
     async fn install_mcp_at_appends_and_dedups_on_temp_path() {
-        let tmp = std::env::temp_dir().join(format!("cncoder_test_mcp_{}.json", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("cncoder_test_mcp_{}.json", std::process::id()));
 
         let c1 = McpServerConfig {
             name: "demo".into(),

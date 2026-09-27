@@ -129,8 +129,14 @@ impl DistilledSkill {
     /// 转为 SKILL.md 格式的 Markdown
     pub fn to_markdown(&self) -> String {
         let mut md = format!("# {}\n\n", self.name);
-        md.push_str(&format!("> 自动提炼的技能（源自工作流模式 {}）\n\n", self.source_pattern_id));
-        md.push_str(&format!("**创建时间**: {}\n\n", self.created_at.format("%Y-%m-%d %H:%M")));
+        md.push_str(&format!(
+            "> 自动提炼的技能（源自工作流模式 {}）\n\n",
+            self.source_pattern_id
+        ));
+        md.push_str(&format!(
+            "**创建时间**: {}\n\n",
+            self.created_at.format("%Y-%m-%d %H:%M")
+        ));
         md.push_str("## 描述\n\n");
         md.push_str(&self.description);
         md.push_str("\n\n## 触发条件\n\n");
@@ -213,8 +219,16 @@ impl DistillEngine {
                         .push(session.session_id.clone());
 
                     // 更新时间戳
-                    let first_call_time = session.calls.first().map(|c| c.timestamp).unwrap_or_else(Utc::now);
-                    let last_call_time = session.calls.last().map(|c| c.timestamp).unwrap_or_else(Utc::now);
+                    let first_call_time = session
+                        .calls
+                        .first()
+                        .map(|c| c.timestamp)
+                        .unwrap_or_else(Utc::now);
+                    let last_call_time = session
+                        .calls
+                        .last()
+                        .map(|c| c.timestamp)
+                        .unwrap_or_else(Utc::now);
                     pattern_first_seen
                         .entry(key.clone())
                         .and_modify(|t| {
@@ -254,8 +268,14 @@ impl DistillEngine {
                     .into_iter()
                     .filter(|sid| seen.insert(sid.clone()))
                     .collect();
-                let first_seen = pattern_first_seen.get(&tool_sequence).copied().unwrap_or_else(Utc::now);
-                let last_seen = pattern_last_seen.get(&tool_sequence).copied().unwrap_or_else(Utc::now);
+                let first_seen = pattern_first_seen
+                    .get(&tool_sequence)
+                    .copied()
+                    .unwrap_or_else(Utc::now);
+                let last_seen = pattern_last_seen
+                    .get(&tool_sequence)
+                    .copied()
+                    .unwrap_or_else(Utc::now);
                 let name = Self::generate_pattern_name(&tool_sequence);
                 let description = Self::generate_description(&tool_sequence, occurrence_count);
                 WorkflowPattern {
@@ -274,7 +294,9 @@ impl DistillEngine {
         // 3. 去重：移除被更长模式完全包含的短模式
         candidates.sort_by(|a, b| {
             // 先按长度降序，再按出现次数降序
-            b.tool_sequence.len().cmp(&a.tool_sequence.len())
+            b.tool_sequence
+                .len()
+                .cmp(&a.tool_sequence.len())
                 .then_with(|| b.occurrence_count.cmp(&a.occurrence_count))
         });
 
@@ -424,10 +446,8 @@ mod tests {
     use tempfile::TempDir;
 
     fn make_sequence(session_id: &str, tools: &[&str]) -> SessionToolSequence {
-        let calls: Vec<ToolCallRecord> = tools
-            .iter()
-            .map(|t| ToolCallRecord::new(*t, ""))
-            .collect();
+        let calls: Vec<ToolCallRecord> =
+            tools.iter().map(|t| ToolCallRecord::new(*t, "")).collect();
         SessionToolSequence {
             session_id: session_id.to_string(),
             calls,
@@ -518,9 +538,10 @@ mod tests {
     #[test]
     fn test_analyze_single_session() {
         let engine = DistillEngine::with_defaults();
-        let sessions = vec![
-            make_sequence("s1", &["read_file", "edit_file", "read_file", "edit_file"]),
-        ];
+        let sessions = vec![make_sequence(
+            "s1",
+            &["read_file", "edit_file", "read_file", "edit_file"],
+        )];
 
         let patterns = engine.analyze(&sessions);
         // 同一会话内重复的模式也应该被发现
@@ -538,7 +559,9 @@ mod tests {
         let patterns = engine.analyze(&sessions);
         // 不应该同时有 [read_file, edit_file] 和 [read_file, edit_file, write_file]
         // 因为前者是后者的子序列
-        let has_two = patterns.iter().any(|p| p.tool_sequence.len() == 2 && p.tool_sequence == vec!["read_file", "edit_file"]);
+        let has_two = patterns.iter().any(|p| {
+            p.tool_sequence.len() == 2 && p.tool_sequence == vec!["read_file", "edit_file"]
+        });
         let has_three = patterns.iter().any(|p| p.tool_sequence.len() == 3);
         // 如果有三长度模式，不应有被其包含的二长度模式
         if has_three {
@@ -589,7 +612,11 @@ mod tests {
         let pattern = WorkflowPattern {
             id: "p1".to_string(),
             name: "test-workflow".to_string(),
-            tool_sequence: vec!["read_file".to_string(), "edit_file".to_string(), "write_file".to_string()],
+            tool_sequence: vec![
+                "read_file".to_string(),
+                "edit_file".to_string(),
+                "write_file".to_string(),
+            ],
             occurrence_count: 3,
             source_sessions: vec!["s1".to_string(), "s2".to_string(), "s3".to_string()],
             first_seen: Utc::now(),
@@ -697,10 +724,7 @@ mod tests {
     fn test_distill_and_save_no_patterns() {
         let tmp = TempDir::new().unwrap();
         let engine = DistillEngine::with_defaults();
-        let sessions = vec![
-            make_sequence("s1", &["a"]),
-            make_sequence("s2", &["b"]),
-        ];
+        let sessions = vec![make_sequence("s1", &["a"]), make_sequence("s2", &["b"])];
 
         let skills = engine.distill_and_save(&sessions, tmp.path()).unwrap();
         assert!(skills.is_empty());
@@ -727,7 +751,10 @@ mod tests {
 
     #[test]
     fn test_generate_pattern_name() {
-        let name = DistillEngine::generate_pattern_name(&["read_file".to_string(), "edit_file".to_string()]);
+        let name = DistillEngine::generate_pattern_name(&[
+            "read_file".to_string(),
+            "edit_file".to_string(),
+        ]);
         assert!(name.starts_with("workflow-"));
         assert!(name.contains("read"));
         assert!(name.contains("edit"));

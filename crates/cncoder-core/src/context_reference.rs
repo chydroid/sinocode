@@ -102,10 +102,8 @@ const IGNORED_DIRS: &[&str] = &[
 /// 视为源代码的文件扩展名
 const SOURCE_EXTENSIONS: &[&str] = &[
     "rs", "py", "js", "ts", "tsx", "jsx", "go", "java", "c", "cpp", "h", "hpp", "cc", "cxx", "rb",
-    "swift", "kt", "scala", "cs", "php", "m", "mm",
-    "html", "css", "scss", "less", "sass",
-    "vue", "svelte", "astro",
-    "sql", "sh", "bash", "zsh", "ps1", "bat", "cmd",
+    "swift", "kt", "scala", "cs", "php", "m", "mm", "html", "css", "scss", "less", "sass", "vue",
+    "svelte", "astro", "sql", "sh", "bash", "zsh", "ps1", "bat", "cmd",
 ];
 
 /// 符号定义关键字（多语言）
@@ -178,13 +176,10 @@ pub fn parse_references(text: &str) -> Vec<ContextReference> {
         // 移除行内代码块内容（` ... `），避免解析其中的 @
         let cleaned = strip_inline_code(line);
         for caps in re.captures_iter(&cleaned) {
-            let match_start = caps
-                .get(0)
-                .map(|m| m.start())
-                .unwrap_or(0);
+            let match_start = caps.get(0).map(|m| m.start()).unwrap_or(0);
             // @ 前的字符不能是字母数字或下划线（避免匹配邮箱、标识符中间的 @）
-            let before_ok = match_start == 0
-                || !is_ident_char(cleaned.as_bytes()[match_start - 1] as char);
+            let before_ok =
+                match_start == 0 || !is_ident_char(cleaned.as_bytes()[match_start - 1] as char);
             if !before_ok {
                 continue;
             }
@@ -318,7 +313,11 @@ async fn expand_file(reference: &ContextReference, working_dir: &str) -> Expande
 
             if truncated {
                 final_content.push_str("\n\n[引用文件过大，已截断到 ");
-                final_content.push_str(&format!("{} 行 / {} KB]", MAX_FILE_LINES, MAX_FILE_BYTES / 1024));
+                final_content.push_str(&format!(
+                    "{} 行 / {} KB]",
+                    MAX_FILE_LINES,
+                    MAX_FILE_BYTES / 1024
+                ));
             }
 
             let tokens = TokenCounter::count_tokens(&final_content);
@@ -426,11 +425,7 @@ fn expand_docs(reference: &ContextReference, working_dir: &str) -> ExpandedRefer
             if para.to_lowercase().contains(&keyword) {
                 let trimmed = para.trim();
                 if !trimmed.is_empty() {
-                    matches.push(format!(
-                        "// 文件: {}\n{}",
-                        path.display(),
-                        trimmed
-                    ));
+                    matches.push(format!("// 文件: {}\n{}", path.display(), trimmed));
                 }
             }
         }
@@ -564,7 +559,11 @@ async fn expand_folder(reference: &ContextReference, working_dir: &str) -> Expan
                 let lines: Vec<&str> = text.lines().take(MAX_PER_FILE_LINES).collect();
                 let head = lines.join("\n");
                 let truncated_note = if text.lines().count() > MAX_PER_FILE_LINES {
-                    format!("  ({} 行，已截断到 {} 行)", text.lines().count(), MAX_PER_FILE_LINES)
+                    format!(
+                        "  ({} 行，已截断到 {} 行)",
+                        text.lines().count(),
+                        MAX_PER_FILE_LINES
+                    )
                 } else {
                     String::new()
                 };
@@ -631,11 +630,10 @@ fn is_word_boundary_match(line: &str, name: &str) -> bool {
     let mut start = 0;
     while let Some(pos) = line[start..].find(name) {
         let abs_pos = start + pos;
-        let before_ok = abs_pos == 0
-            || !is_ident_char(line.as_bytes()[abs_pos - 1] as char);
+        let before_ok = abs_pos == 0 || !is_ident_char(line.as_bytes()[abs_pos - 1] as char);
         let after_pos = abs_pos + name.len();
-        let after_ok = after_pos >= line.len()
-            || !is_ident_char(line.as_bytes()[after_pos] as char);
+        let after_ok =
+            after_pos >= line.len() || !is_ident_char(line.as_bytes()[after_pos] as char);
         if before_ok && after_ok {
             return true;
         }
@@ -670,8 +668,14 @@ fn is_folder_context_file(path: &Path) -> bool {
     }
     matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("toml") | Some("json") | Some("yaml") | Some("yml")
-            | Some("ini") | Some("cfg") | Some("conf") | Some("txt")
+        Some("toml")
+            | Some("json")
+            | Some("yaml")
+            | Some("yml")
+            | Some("ini")
+            | Some("cfg")
+            | Some("conf")
+            | Some("txt")
     )
 }
 
@@ -714,11 +718,26 @@ fn collect_files(
 /// 返回 `(open_tag, close_tag)`，例如 `("<file path=\"src/main.rs\">", "</file>")`。
 fn reference_xml_tags(reference: &ContextReference) -> (String, String) {
     match reference.ref_type {
-        ReferenceType::File => (format!("  <file path=\"{}\">", reference.target), "  </file>".to_string()),
-        ReferenceType::Folder => (format!("  <folder path=\"{}\">", reference.target), "  </folder>".to_string()),
-        ReferenceType::Symbol => (format!("  <symbol name=\"{}\">", reference.target), "  </symbol>".to_string()),
-        ReferenceType::Docs => (format!("  <docs query=\"{}\">", reference.target), "  </docs>".to_string()),
-        ReferenceType::Url => (format!("  <url href=\"{}\">", reference.target), "  </url>".to_string()),
+        ReferenceType::File => (
+            format!("  <file path=\"{}\">", reference.target),
+            "  </file>".to_string(),
+        ),
+        ReferenceType::Folder => (
+            format!("  <folder path=\"{}\">", reference.target),
+            "  </folder>".to_string(),
+        ),
+        ReferenceType::Symbol => (
+            format!("  <symbol name=\"{}\">", reference.target),
+            "  </symbol>".to_string(),
+        ),
+        ReferenceType::Docs => (
+            format!("  <docs query=\"{}\">", reference.target),
+            "  </docs>".to_string(),
+        ),
+        ReferenceType::Url => (
+            format!("  <url href=\"{}\">", reference.target),
+            "  </url>".to_string(),
+        ),
     }
 }
 
@@ -823,9 +842,7 @@ mod tests {
 
     #[test]
     fn test_parse_multiple_references() {
-        let refs = parse_references(
-            "查看 @file:src/main.rs 和 @symbol:my_func 以及 @docs:auth",
-        );
+        let refs = parse_references("查看 @file:src/main.rs 和 @symbol:my_func 以及 @docs:auth");
         assert_eq!(refs.len(), 3);
         assert_eq!(refs[0].ref_type, ReferenceType::File);
         assert_eq!(refs[1].ref_type, ReferenceType::Symbol);
@@ -984,7 +1001,8 @@ mod tests {
         // 创建临时目录并写入包含符号定义的源文件
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("mod.rs");
-        let content = "// 前置注释\npub fn my_special_func(x: i32) -> i32 {\n    x + 1\n}\n// 后置注释\n";
+        let content =
+            "// 前置注释\npub fn my_special_func(x: i32) -> i32 {\n    x + 1\n}\n// 后置注释\n";
         std::fs::write(&file_path, content).unwrap();
 
         let reference = ContextReference {
@@ -1138,10 +1156,7 @@ mod tests {
         let file_path = temp_dir.path().join("hello.rs");
         std::fs::write(&file_path, "fn hello() {}\n").unwrap();
 
-        let text = format!(
-            "请查看这个文件 @file:{}",
-            file_path.to_string_lossy()
-        );
+        let text = format!("请查看这个文件 @file:{}", file_path.to_string_lossy());
         let working_dir = temp_dir.path().to_string_lossy().to_string();
         let (expanded, refs) = expand_references_in_text(&text, &working_dir).await;
 
@@ -1230,7 +1245,10 @@ mod tests {
     fn test_is_word_boundary_match() {
         assert!(is_word_boundary_match("fn my_func() {}", "my_func"));
         assert!(is_word_boundary_match("pub fn my_func() -> i32", "my_func"));
-        assert!(!is_word_boundary_match("fn my_func_extended() {}", "my_func"));
+        assert!(!is_word_boundary_match(
+            "fn my_func_extended() {}",
+            "my_func"
+        ));
         assert!(!is_word_boundary_match("fnxmy_func() {}", "my_func"));
     }
 

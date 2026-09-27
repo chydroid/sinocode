@@ -99,9 +99,7 @@ pub fn record_failure(
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
 
-    let state = reg
-        .entry(tool_name.to_string())
-        .or_default();
+    let state = reg.entry(tool_name.to_string()).or_default();
 
     state.consecutive_failures += 1;
     state.last_updated = now;
@@ -293,9 +291,7 @@ pub fn prune_stale_entries() -> usize {
         // 用 saturating_duration_since 比较而非 `now - TTL`：Windows 上 Instant 自开机计时，
         // 开机时长不足 TTL（1h）时减法会下溢 panic（短开机时间内 prune 必崩）。
         state.cooldown_until.is_some()
-            || now
-                .saturating_duration_since(state.last_updated)
-                .as_secs()
+            || now.saturating_duration_since(state.last_updated).as_secs()
                 < FAILURE_HISTORY_TTL_SECS
     });
     let removed = before - reg.len();
@@ -316,9 +312,13 @@ pub fn cooling_down_tools() -> Vec<String> {
 
     reg.iter()
         .filter_map(|(name, state)| {
-            state
-                .cooldown_until
-                .and_then(|until| if now < until { Some(name.clone()) } else { None })
+            state.cooldown_until.and_then(|until| {
+                if now < until {
+                    Some(name.clone())
+                } else {
+                    None
+                }
+            })
         })
         .collect()
 }
@@ -420,10 +420,7 @@ mod tests {
         record_failure(tool, Some(3), Some(60));
         record_failure(tool, Some(3), Some(60));
         let snap3 = record_failure(tool, Some(3), Some(60));
-        assert_eq!(
-            snap3.cooldown_count, 2,
-            "flapping 后再次失败应触发退避升级"
-        );
+        assert_eq!(snap3.cooldown_count, 2, "flapping 后再次失败应触发退避升级");
     }
 
     /// R9-IMPROVE-028: 验证非冷却中成功清零 cooldown_count（稳定运行恢复）
@@ -552,7 +549,11 @@ mod tests {
         record_failure(tool, Some(3), Some(60));
 
         let remaining = cooldown_remaining_secs(tool);
-        assert!(remaining > 0 && remaining <= 60, "remaining 应在 1-60 之间，实际: {}", remaining);
+        assert!(
+            remaining > 0 && remaining <= 60,
+            "remaining 应在 1-60 之间，实际: {}",
+            remaining
+        );
     }
 
     #[test]

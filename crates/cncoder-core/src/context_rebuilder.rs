@@ -48,9 +48,9 @@ impl Default for ContextRebuildBudget {
     fn default() -> Self {
         Self {
             total_budget: 8_000,
-            memory_ratio: 0.25,    // 25% 给记忆
+            memory_ratio: 0.25,     // 25% 给记忆
             checkpoint_ratio: 0.15, // 15% 给检查点摘要
-            recent_ratio: 0.60,    // 60% 给最近对话
+            recent_ratio: 0.60,     // 60% 给最近对话
         }
     }
 }
@@ -146,8 +146,8 @@ impl<'a> ContextRebuilder<'a> {
         let checkpoint_text = Self::truncate_to_budget(checkpoint_summary, alloc.checkpoint);
 
         // 3. 估算总 Token 数
-        let estimated_tokens = TokenCounter::count_tokens(&memory_text)
-            + TokenCounter::count_tokens(&checkpoint_text);
+        let estimated_tokens =
+            TokenCounter::count_tokens(&memory_text) + TokenCounter::count_tokens(&checkpoint_text);
 
         info!(
             "上下文重建完成: 注入 {} 条记忆, 估算 {} tokens",
@@ -380,13 +380,17 @@ mod tests {
     #[test]
     fn test_rebuild_with_matching_memory() {
         let (_tmp, store) = create_test_store();
-        store.add(crate::persistent_memory::MemoryEntry::project(
-            "架构决策",
-            "采用分层架构，使用 PostgreSQL 数据库",
-        )).unwrap();
+        store
+            .add(crate::persistent_memory::MemoryEntry::project(
+                "架构决策",
+                "采用分层架构，使用 PostgreSQL 数据库",
+            ))
+            .unwrap();
 
         let rebuilder = ContextRebuilder::new(&store);
-        let result = rebuilder.rebuild("架构", "", &ContextRebuildBudget::default()).unwrap();
+        let result = rebuilder
+            .rebuild("架构", "", &ContextRebuildBudget::default())
+            .unwrap();
 
         assert!(result.memory_count > 0);
         assert!(result.memory_injection.contains("[相关记忆]"));
@@ -400,7 +404,9 @@ mod tests {
         let rebuilder = ContextRebuilder::new(&store);
 
         let checkpoint = "上次会话完成了用户认证模块，创建了 auth.rs 文件";
-        let result = rebuilder.rebuild("继续开发", checkpoint, &ContextRebuildBudget::default()).unwrap();
+        let result = rebuilder
+            .rebuild("继续开发", checkpoint, &ContextRebuildBudget::default())
+            .unwrap();
 
         assert!(!result.checkpoint_summary.is_empty());
         assert!(result.checkpoint_summary.contains("用户认证"));
@@ -409,10 +415,16 @@ mod tests {
     #[test]
     fn test_rebuild_empty_query() {
         let (_tmp, store) = create_test_store();
-        store.add(crate::persistent_memory::MemoryEntry::project("test", "content")).unwrap();
+        store
+            .add(crate::persistent_memory::MemoryEntry::project(
+                "test", "content",
+            ))
+            .unwrap();
 
         let rebuilder = ContextRebuilder::new(&store);
-        let result = rebuilder.rebuild("", "", &ContextRebuildBudget::default()).unwrap();
+        let result = rebuilder
+            .rebuild("", "", &ContextRebuildBudget::default())
+            .unwrap();
 
         assert_eq!(result.memory_count, 0);
         assert!(result.memory_injection.is_empty());
@@ -422,14 +434,18 @@ mod tests {
     fn test_rebuild_no_matching_memory_injects_nothing() {
         let (_tmp, store) = create_test_store();
         // 只有不相关的记忆
-        store.add(crate::persistent_memory::MemoryEntry::project(
-            "无关项目",
-            "完全无关的内容 xyz",
-        )).unwrap();
+        store
+            .add(crate::persistent_memory::MemoryEntry::project(
+                "无关项目",
+                "完全无关的内容 xyz",
+            ))
+            .unwrap();
 
         let rebuilder = ContextRebuilder::new(&store);
         // 查询与记忆不匹配：不再兜底注入无关记忆，应返回空
-        let result = rebuilder.rebuild("qqqzzz", "", &ContextRebuildBudget::default()).unwrap();
+        let result = rebuilder
+            .rebuild("qqqzzz", "", &ContextRebuildBudget::default())
+            .unwrap();
 
         // 无相关匹配时不注入任何内容（避免旧总结污染当前任务）
         assert_eq!(result.memory_count, 0);
@@ -441,10 +457,12 @@ mod tests {
         let (_tmp, store) = create_test_store();
         // 添加大量记忆
         for i in 0..20 {
-            store.add(crate::persistent_memory::MemoryEntry::project(
-                format!("项目 {}", i),
-                format!("这是项目 {} 的详细描述，包含大量内容用于测试预算截断", i),
-            )).unwrap();
+            store
+                .add(crate::persistent_memory::MemoryEntry::project(
+                    format!("项目 {}", i),
+                    format!("这是项目 {} 的详细描述，包含大量内容用于测试预算截断", i),
+                ))
+                .unwrap();
         }
 
         let rebuilder = ContextRebuilder::new(&store);
@@ -566,14 +584,18 @@ mod tests {
     #[test]
     fn test_rebuild_increments_reference_count() {
         let (_tmp, store) = create_test_store();
-        let entry = store.add(crate::persistent_memory::MemoryEntry::project(
-            "测试",
-            "采用分层架构",
-        )).unwrap();
+        let entry = store
+            .add(crate::persistent_memory::MemoryEntry::project(
+                "测试",
+                "采用分层架构",
+            ))
+            .unwrap();
         assert_eq!(entry.reference_count, 0);
 
         let rebuilder = ContextRebuilder::new(&store);
-        let _ = rebuilder.rebuild("架构", "", &ContextRebuildBudget::default()).unwrap();
+        let _ = rebuilder
+            .rebuild("架构", "", &ContextRebuildBudget::default())
+            .unwrap();
 
         let projects = store.list_by_category(MemoryCategory::Project, 10).unwrap();
         assert!(projects[0].reference_count > 0);

@@ -19,8 +19,7 @@ use std::time::{Duration, Instant};
 use tracing::debug;
 
 /// 性能档位（借鉴 jcode `PerformanceTier`）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PerformanceTier {
     /// 满档：系统空闲，全部功能开启
     #[default]
@@ -30,7 +29,6 @@ pub enum PerformanceTier {
     /// 极限档：系统严重过载，仅保留核心功能
     Critical,
 }
-
 
 impl PerformanceTier {
     /// 该档位建议的最大 redraw FPS
@@ -558,7 +556,10 @@ mod tests {
             total_memory_mb: 8000,
             sampled_at: Instant::now(),
         };
-        assert_eq!(PerfPolicy::recommend_tier(&profile), PerformanceTier::Reduced);
+        assert_eq!(
+            PerfPolicy::recommend_tier(&profile),
+            PerformanceTier::Reduced
+        );
     }
 
     #[test]
@@ -570,7 +571,10 @@ mod tests {
             total_memory_mb: 8000, // ratio 0.125 < 0.20
             sampled_at: Instant::now(),
         };
-        assert_eq!(PerfPolicy::recommend_tier(&profile), PerformanceTier::Reduced);
+        assert_eq!(
+            PerfPolicy::recommend_tier(&profile),
+            PerformanceTier::Reduced
+        );
     }
 
     #[test]
@@ -582,7 +586,10 @@ mod tests {
             total_memory_mb: 8000,
             sampled_at: Instant::now(),
         };
-        assert_eq!(PerfPolicy::recommend_tier(&profile), PerformanceTier::Critical);
+        assert_eq!(
+            PerfPolicy::recommend_tier(&profile),
+            PerformanceTier::Critical
+        );
     }
 
     #[test]
@@ -594,7 +601,10 @@ mod tests {
             total_memory_mb: 8000, // ratio 0.025 < 0.05
             sampled_at: Instant::now(),
         };
-        assert_eq!(PerfPolicy::recommend_tier(&profile), PerformanceTier::Critical);
+        assert_eq!(
+            PerfPolicy::recommend_tier(&profile),
+            PerformanceTier::Critical
+        );
     }
 
     #[test]

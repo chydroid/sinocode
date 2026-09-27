@@ -97,12 +97,30 @@ pub struct MaxModeConfig {
 impl Default for MaxModeConfig {
     fn default() -> Self {
         let mut dimensions = HashMap::new();
-        dimensions.insert(ScoreDimension::Correctness, ScoreDimension::Correctness.default_weight());
-        dimensions.insert(ScoreDimension::Completeness, ScoreDimension::Completeness.default_weight());
-        dimensions.insert(ScoreDimension::CodeQuality, ScoreDimension::CodeQuality.default_weight());
-        dimensions.insert(ScoreDimension::Performance, ScoreDimension::Performance.default_weight());
-        dimensions.insert(ScoreDimension::Readability, ScoreDimension::Readability.default_weight());
-        dimensions.insert(ScoreDimension::Security, ScoreDimension::Security.default_weight());
+        dimensions.insert(
+            ScoreDimension::Correctness,
+            ScoreDimension::Correctness.default_weight(),
+        );
+        dimensions.insert(
+            ScoreDimension::Completeness,
+            ScoreDimension::Completeness.default_weight(),
+        );
+        dimensions.insert(
+            ScoreDimension::CodeQuality,
+            ScoreDimension::CodeQuality.default_weight(),
+        );
+        dimensions.insert(
+            ScoreDimension::Performance,
+            ScoreDimension::Performance.default_weight(),
+        );
+        dimensions.insert(
+            ScoreDimension::Readability,
+            ScoreDimension::Readability.default_weight(),
+        );
+        dimensions.insert(
+            ScoreDimension::Security,
+            ScoreDimension::Security.default_weight(),
+        );
         Self {
             parallel_count: 3,
             dimensions,
@@ -238,7 +256,10 @@ pub struct MaxModeResult {
 impl MaxModeResult {
     /// 获取所有尝试的内容列表
     pub fn all_contents(&self) -> Vec<&str> {
-        self.all_attempts.iter().map(|a| a.content.as_str()).collect()
+        self.all_attempts
+            .iter()
+            .map(|a| a.content.as_str())
+            .collect()
     }
 
     /// 获取备选方案（除最佳外的尝试，按得分降序）
@@ -386,7 +407,11 @@ impl MaxModeRunner {
         let mut dims: Vec<_> = req.dimensions.iter().collect();
         dims.sort_by_key(|(d, _)| d.as_str());
         for (dim, weight) in dims {
-            prompt.push_str(&format!("- {}（权重 {:.2}）：0.0-1.0\n", dim.as_str(), weight));
+            prompt.push_str(&format!(
+                "- {}（权重 {:.2}）：0.0-1.0\n",
+                dim.as_str(),
+                weight
+            ));
         }
         prompt.push_str("\n## 输出要求\n\n");
         prompt.push_str("请返回严格 JSON 格式：\n");
@@ -781,7 +806,11 @@ mod tests {
             ScoreDimension::Security,
         ];
         let total: f64 = dims.iter().map(|d| d.default_weight()).sum();
-        assert!((total - 1.0).abs() < 0.001, "权重之和应为 1.0，实际 {:.4}", total);
+        assert!(
+            (total - 1.0).abs() < 0.001,
+            "权重之和应为 1.0，实际 {:.4}",
+            total
+        );
     }
 
     #[test]
@@ -865,7 +894,10 @@ mod tests {
         attempt.set_score(ScoreDimension::Correctness, 1.5);
         assert_eq!(attempt.scores.get(&ScoreDimension::Correctness), Some(&1.0));
         attempt.set_score(ScoreDimension::Completeness, -0.5);
-        assert_eq!(attempt.scores.get(&ScoreDimension::Completeness), Some(&0.0));
+        assert_eq!(
+            attempt.scores.get(&ScoreDimension::Completeness),
+            Some(&0.0)
+        );
     }
 
     #[test]
@@ -1026,7 +1058,11 @@ mod tests {
     #[test]
     fn test_result_alternatives() {
         let runner = MaxModeRunner::with_default();
-        let attempts = vec!["短".to_string(), "完整回答".to_string(), "中等回答".to_string()];
+        let attempts = vec![
+            "短".to_string(),
+            "完整回答".to_string(),
+            "中等回答".to_string(),
+        ];
         let result = runner.evaluate_with_rules("问题", attempts);
         let alts = result.alternatives();
         assert_eq!(alts.len(), 2);
@@ -1060,7 +1096,11 @@ mod tests {
         let result = runner.evaluate("问题", attempts, |req| {
             let mut scores = HashMap::new();
             // 第二个尝试得分更高
-            let base = if req.attempt_content == "尝试2" { 0.9 } else { 0.3 };
+            let base = if req.attempt_content == "尝试2" {
+                0.9
+            } else {
+                0.3
+            };
             for d in [
                 ScoreDimension::Correctness,
                 ScoreDimension::Completeness,

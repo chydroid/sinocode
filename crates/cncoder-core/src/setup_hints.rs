@@ -50,8 +50,7 @@ pub struct SetupStep {
 }
 
 /// 设置配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SetupConfig {
     /// 是否已完成设置
     pub setup_completed: bool,
@@ -60,7 +59,6 @@ pub struct SetupConfig {
     /// 用户偏好
     pub preferences: HashMap<String, String>,
 }
-
 
 /// 设置向导
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,10 +258,8 @@ impl SetupHintManager {
                 action_label: Some("配置 API Key".to_string()),
             });
         } else {
-            let provider_list: Vec<String> = found
-                .iter()
-                .map(|(_, name)| name.to_string())
-                .collect();
+            let provider_list: Vec<String> =
+                found.iter().map(|(_, name)| name.to_string()).collect();
             hints.push(SetupHint {
                 id: "api_key_found".to_string(),
                 title: "API Key 已配置".to_string(),
@@ -288,12 +284,9 @@ impl SetupHintManager {
             #[cfg(not(target_os = "windows"))]
             std::process::Command::new("git").arg("--version").output()
         };
-        match output
-        {
+        match output {
             Ok(output) if output.status.success() => {
-                let version = String::from_utf8_lossy(&output.stdout)
-                    .trim()
-                    .to_string();
+                let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 hints.push(SetupHint {
                     id: "git_installed".to_string(),
                     title: "Git 已安装".to_string(),
@@ -329,12 +322,9 @@ impl SetupHintManager {
             #[cfg(not(target_os = "windows"))]
             std::process::Command::new("node").arg("--version").output()
         };
-        match output
-        {
+        match output {
             Ok(output) if output.status.success() => {
-                let version = String::from_utf8_lossy(&output.stdout)
-                    .trim()
-                    .to_string();
+                let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 hints.push(SetupHint {
                     id: "node_installed".to_string(),
                     title: "Node.js 已安装".to_string(),
@@ -348,7 +338,8 @@ impl SetupHintManager {
                 hints.push(SetupHint {
                     id: "node_missing".to_string(),
                     title: "Node.js 未安装".to_string(),
-                    message: "未检测到 Node.js。某些 MCP 服务器和工具需要 Node.js 运行时。".to_string(),
+                    message: "未检测到 Node.js。某些 MCP 服务器和工具需要 Node.js 运行时。"
+                        .to_string(),
                     severity: HintSeverity::Info,
                     action: Some("install_nodejs".to_string()),
                     action_label: Some("安装 Node.js".to_string()),
@@ -368,14 +359,13 @@ impl SetupHintManager {
                 cmd.output()
             }
             #[cfg(not(target_os = "windows"))]
-            std::process::Command::new("rustc").arg("--version").output()
+            std::process::Command::new("rustc")
+                .arg("--version")
+                .output()
         };
-        match output
-        {
+        match output {
             Ok(output) if output.status.success() => {
-                let version = String::from_utf8_lossy(&output.stdout)
-                    .trim()
-                    .to_string();
+                let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 hints.push(SetupHint {
                     id: "rust_installed".to_string(),
                     title: "Rust 工具链已就绪".to_string(),
@@ -395,10 +385,11 @@ impl SetupHintManager {
                         cmd.output()
                     }
                     #[cfg(not(target_os = "windows"))]
-                    std::process::Command::new("cargo").arg("--version").output()
+                    std::process::Command::new("cargo")
+                        .arg("--version")
+                        .output()
                 };
-                if let Ok(cargo_output) = cargo_output
-                {
+                if let Ok(cargo_output) = cargo_output {
                     if cargo_output.status.success() {
                         let cargo_version = String::from_utf8_lossy(&cargo_output.stdout)
                             .trim()
@@ -418,7 +409,8 @@ impl SetupHintManager {
                 hints.push(SetupHint {
                     id: "rust_missing".to_string(),
                     title: "Rust 工具链未安装".to_string(),
-                    message: "未检测到 Rust 工具链。CnCoder 本身需要 Rust 编译，建议安装 rustup。".to_string(),
+                    message: "未检测到 Rust 工具链。CnCoder 本身需要 Rust 编译，建议安装 rustup。"
+                        .to_string(),
                     severity: HintSeverity::Info,
                     action: Some("install_rust".to_string()),
                     action_label: Some("安装 Rust".to_string()),
@@ -472,14 +464,10 @@ impl SetupHintManager {
         #[cfg(not(windows))]
         {
             // Unix 系统：使用 statvfs 获取磁盘空间信息
-            let path_cstr = std::ffi::CString::new(
-                path.to_string_lossy().as_bytes(),
-            );
+            let path_cstr = std::ffi::CString::new(path.to_string_lossy().as_bytes());
             if let Ok(path_cstr) = path_cstr {
                 let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-                let ret = unsafe {
-                    libc::statvfs(path_cstr.as_ptr(), &mut stat)
-                };
+                let ret = unsafe { libc::statvfs(path_cstr.as_ptr(), &mut stat) };
                 if ret == 0 {
                     let free_bytes = stat.f_frsize as u64 * stat.f_bavail;
                     let total_bytes = stat.f_frsize as u64 * stat.f_blocks;
@@ -608,7 +596,10 @@ impl SetupHintManager {
             info!("设置向导已完成！");
         }
 
-        debug!("完成步骤: {}, 当前步骤索引: {}", step_id, wizard.current_step);
+        debug!(
+            "完成步骤: {}, 当前步骤索引: {}",
+            step_id, wizard.current_step
+        );
         Ok(())
     }
 
@@ -629,14 +620,14 @@ impl SetupHintManager {
 
         let current = &wizard.steps[wizard.current_step];
         if current.required {
-            return Err(format!(
-                "步骤 '{}' 是必选步骤，无法跳过",
-                current.title
-            ));
+            return Err(format!("步骤 '{}' 是必选步骤，无法跳过", current.title));
         }
 
         wizard.current_step += 1;
-        debug!("跳过步骤: {}, 当前步骤索引: {}", current.id, wizard.current_step);
+        debug!(
+            "跳过步骤: {}, 当前步骤索引: {}",
+            current.id, wizard.current_step
+        );
 
         // 检查是否所有步骤都已完成或跳过
         if wizard.current_step >= wizard.steps.len() {
@@ -749,8 +740,8 @@ impl SetupHintManager {
         }
         let json = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("读取配置文件失败: {}", e))?;
-        let config: SetupConfig = serde_json::from_str(&json)
-            .map_err(|e| format!("解析配置文件失败: {}", e))?;
+        let config: SetupConfig =
+            serde_json::from_str(&json).map_err(|e| format!("解析配置文件失败: {}", e))?;
         debug!("设置配置已加载: {:?}", config_path);
         Ok(config)
     }
@@ -814,10 +805,18 @@ pub fn get_setup_status_summary() -> String {
     if manager.is_setup_complete() {
         "设置已完成 ✓".to_string()
     } else if let Some(step) = manager.get_current_step() {
-        let required = if step.required { "（必选）" } else { "（可选）" };
+        let required = if step.required {
+            "（必选）"
+        } else {
+            "（可选）"
+        };
         format!(
             "设置进行中: 步骤 {}/{} - {} {}",
-            manager.wizard.as_ref().map(|w| w.current_step + 1).unwrap_or(0),
+            manager
+                .wizard
+                .as_ref()
+                .map(|w| w.current_step + 1)
+                .unwrap_or(0),
             manager.wizard.as_ref().map(|w| w.steps.len()).unwrap_or(0),
             step.title,
             required,
@@ -905,10 +904,7 @@ mod tests {
         // 跳转到最后一个步骤
         let last_idx = steps.len() - 1;
         assert!(manager.go_to_step(last_idx).is_ok());
-        assert_eq!(
-            manager.wizard.as_ref().unwrap().current_step,
-            last_idx
-        );
+        assert_eq!(manager.wizard.as_ref().unwrap().current_step, last_idx);
 
         // 跳转到无效索引
         assert!(manager.go_to_step(100).is_err());
@@ -947,8 +943,14 @@ mod tests {
         manager.set_preference("editor", "vscode");
         manager.set_preference("language", "zh-CN");
 
-        assert_eq!(manager.get_preference("editor"), Some(&"vscode".to_string()));
-        assert_eq!(manager.get_preference("language"), Some(&"zh-CN".to_string()));
+        assert_eq!(
+            manager.get_preference("editor"),
+            Some(&"vscode".to_string())
+        );
+        assert_eq!(
+            manager.get_preference("language"),
+            Some(&"zh-CN".to_string())
+        );
         assert_eq!(manager.get_preference("nonexistent"), None);
     }
 
@@ -1008,19 +1010,11 @@ mod tests {
     #[test]
     fn test_complete_all_steps() {
         let mut manager = SetupHintManager::new();
-        let step_ids: Vec<String> = manager
-            .get_steps()
-            .iter()
-            .map(|s| s.id.clone())
-            .collect();
+        let step_ids: Vec<String> = manager.get_steps().iter().map(|s| s.id.clone()).collect();
 
         for id in &step_ids {
             // 如果步骤是必选的，完成它；否则跳过
-            let step = manager
-                .get_steps()
-                .iter()
-                .find(|s| s.id == *id)
-                .cloned();
+            let step = manager.get_steps().iter().find(|s| s.id == *id).cloned();
             if let Some(step) = step {
                 if step.required {
                     manager.complete_step(id).unwrap();

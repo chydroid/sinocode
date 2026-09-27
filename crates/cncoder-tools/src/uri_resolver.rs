@@ -158,21 +158,26 @@ pub async fn try_resolve_uri(
 }
 
 /// 解析 skill://<name>
-async fn resolve_skill(name: &str, context: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
-    let loader = context.skill_loader.as_ref().ok_or_else(|| ToolError::ExecutionFailed {
-        tool: "read_file".to_string(),
-        message: "skill:// URI 需要 skill_loader 支持，但当前未配置".to_string(),
-    })?;
+async fn resolve_skill(
+    name: &str,
+    context: &ToolContext,
+) -> Result<ToolExecutionResult, ToolError> {
+    let loader = context
+        .skill_loader
+        .as_ref()
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            tool: "read_file".to_string(),
+            message: "skill:// URI 需要 skill_loader 支持，但当前未配置".to_string(),
+        })?;
 
-    let content = loader.load_skill_content(name).map_err(|e| ToolError::ExecutionFailed {
-        tool: "read_file".to_string(),
-        message: format!("加载 Skill '{}' 失败: {}", name, e),
-    })?;
+    let content = loader
+        .load_skill_content(name)
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "read_file".to_string(),
+            message: format!("加载 Skill '{}' 失败: {}", name, e),
+        })?;
 
-    let mut output = format!(
-        "# Skill: {}\n\n## 正文\n{}\n",
-        content.name, content.body
-    );
+    let mut output = format!("# Skill: {}\n\n## 正文\n{}\n", content.name, content.body);
 
     if !content.supporting_files.is_empty() {
         output.push_str("\n## 支持文件\n");
@@ -189,8 +194,12 @@ async fn resolve_skill(name: &str, context: &ToolContext) -> Result<ToolExecutio
     }
 
     let mut result = ToolExecutionResult::success("read_file", output);
-    result.metadata.insert("uri_scheme".to_string(), "skill".to_string());
-    result.metadata.insert("skill_name".to_string(), name.to_string());
+    result
+        .metadata
+        .insert("uri_scheme".to_string(), "skill".to_string());
+    result
+        .metadata
+        .insert("skill_name".to_string(), name.to_string());
     Ok(result)
 }
 
@@ -212,26 +221,42 @@ async fn resolve_rule(name: &str, context: &ToolContext) -> Result<ToolExecution
     // 或 working_dir/.claude/rules/<name>.md
     let working_dir = std::path::Path::new(&context.working_dir);
     let candidates = [
-        working_dir.join(".cncoder").join("rules").join(format!("{}.md", name)),
-        working_dir.join(".claude").join("rules").join(format!("{}.md", name)),
+        working_dir
+            .join(".cncoder")
+            .join("rules")
+            .join(format!("{}.md", name)),
+        working_dir
+            .join(".claude")
+            .join("rules")
+            .join(format!("{}.md", name)),
     ];
 
     for path in &candidates {
         if path.exists() {
-            let content = tokio::fs::read_to_string(path).await.map_err(|e| ToolError::ExecutionFailed {
-                tool: "read_file".to_string(),
-                message: format!("读取规则文件失败: {}", e),
-            })?;
+            let content =
+                tokio::fs::read_to_string(path)
+                    .await
+                    .map_err(|e| ToolError::ExecutionFailed {
+                        tool: "read_file".to_string(),
+                        message: format!("读取规则文件失败: {}", e),
+                    })?;
             let mut result = ToolExecutionResult::success("read_file", content);
-            result.metadata.insert("uri_scheme".to_string(), "rule".to_string());
-            result.metadata.insert("rule_name".to_string(), name.to_string());
+            result
+                .metadata
+                .insert("uri_scheme".to_string(), "rule".to_string());
+            result
+                .metadata
+                .insert("rule_name".to_string(), name.to_string());
             return Ok(result);
         }
     }
 
     Err(ToolError::ExecutionFailed {
         tool: "read_file".to_string(),
-        message: format!("规则 '{}' 未找到（已搜索 .cncoder/rules/ 和 .claude/rules/）", name),
+        message: format!(
+            "规则 '{}' 未找到（已搜索 .cncoder/rules/ 和 .claude/rules/）",
+            name
+        ),
     })
 }
 
@@ -241,15 +266,24 @@ async fn resolve_rule(name: &str, context: &ToolContext) -> Result<ToolExecution
 /// 例如 `agent://abc123/findings.0.path` 从结果中提取 `findings[0].path`。
 async fn resolve_agent(uri_rest: &str) -> Result<ToolExecutionResult, ToolError> {
     let (agent_id, json_path) = match uri_rest.find('/') {
-        Some(pos) => (uri_rest[..pos].to_string(), Some(uri_rest[pos + 1..].to_string())),
+        Some(pos) => (
+            uri_rest[..pos].to_string(),
+            Some(uri_rest[pos + 1..].to_string()),
+        ),
         None => (uri_rest.to_string(), None),
     };
 
     let map = agent_registry().read().await;
-    let value = map.get(&agent_id).cloned().ok_or_else(|| ToolError::ExecutionFailed {
-        tool: "read_file".to_string(),
-        message: format!("agent:// URI 引用的 agent '{}' 未找到（可能尚未完成或已清除）", agent_id),
-    })?;
+    let value = map
+        .get(&agent_id)
+        .cloned()
+        .ok_or_else(|| ToolError::ExecutionFailed {
+            tool: "read_file".to_string(),
+            message: format!(
+                "agent:// URI 引用的 agent '{}' 未找到（可能尚未完成或已清除）",
+                agent_id
+            ),
+        })?;
 
     let result_value = if let Some(ref path) = json_path {
         extract_json_path(&value, path)?
@@ -257,9 +291,12 @@ async fn resolve_agent(uri_rest: &str) -> Result<ToolExecutionResult, ToolError>
         value.clone()
     };
 
-    let content = serde_json::to_string_pretty(&result_value).unwrap_or_else(|_| result_value.to_string());
+    let content =
+        serde_json::to_string_pretty(&result_value).unwrap_or_else(|_| result_value.to_string());
     let mut result = ToolExecutionResult::success("read_file", content);
-    result.metadata.insert("uri_scheme".to_string(), "agent".to_string());
+    result
+        .metadata
+        .insert("uri_scheme".to_string(), "agent".to_string());
     result.metadata.insert("agent_id".to_string(), agent_id);
     Ok(result)
 }
@@ -267,7 +304,10 @@ async fn resolve_agent(uri_rest: &str) -> Result<ToolExecutionResult, ToolError>
 /// 从 JSON 值中按点分路径提取字段
 ///
 /// 支持 `findings.0.path` → `value["findings"][0]["path"]`
-fn extract_json_path(value: &serde_json::Value, path: &str) -> Result<serde_json::Value, ToolError> {
+fn extract_json_path(
+    value: &serde_json::Value,
+    path: &str,
+) -> Result<serde_json::Value, ToolError> {
     let mut current = value;
     for segment in path.split('.') {
         if segment.is_empty() {
@@ -279,10 +319,12 @@ fn extract_json_path(value: &serde_json::Value, path: &str) -> Result<serde_json
                 message: format!("JSON path '{}' 在索引 '{}' 处越界", path, segment),
             })?
         } else {
-            current.get(segment).ok_or_else(|| ToolError::ExecutionFailed {
-                tool: "read_file".to_string(),
-                message: format!("JSON path '{}' 在字段 '{}' 处不存在", path, segment),
-            })?
+            current
+                .get(segment)
+                .ok_or_else(|| ToolError::ExecutionFailed {
+                    tool: "read_file".to_string(),
+                    message: format!("JSON path '{}' 在字段 '{}' 处不存在", path, segment),
+                })?
         };
     }
     Ok(current.clone())
@@ -294,7 +336,10 @@ async fn resolve_pr(spec: &str, context: &ToolContext) -> Result<ToolExecutionRe
 }
 
 /// 解析 issue://<number>
-async fn resolve_issue(spec: &str, context: &ToolContext) -> Result<ToolExecutionResult, ToolError> {
+async fn resolve_issue(
+    spec: &str,
+    context: &ToolContext,
+) -> Result<ToolExecutionResult, ToolError> {
     resolve_gh_resource("issue", "issue", spec, context).await
 }
 
@@ -330,7 +375,10 @@ async fn resolve_gh_resource(
 
     // 构建 gh 命令
     let mut cmd = tokio::process::Command::new("gh");
-    cmd.arg(gh_subcommand).arg("view").arg(&number).arg("--json");
+    cmd.arg(gh_subcommand)
+        .arg("view")
+        .arg(&number)
+        .arg("--json");
     // R12-F10: 补齐 CREATE_NO_WINDOW，避免 gh 调用时闪窗
     #[cfg(target_os = "windows")]
     {
@@ -357,11 +405,7 @@ async fn resolve_gh_resource(
     cmd.stdin(std::process::Stdio::null());
 
     // R10-F12: 添加 30s 超时，防止网络异常或 gh 卡住导致 Agent 循环挂死
-    let output = match tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        cmd.output(),
-    )
-    .await
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await
     {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => {
@@ -382,7 +426,12 @@ async fn resolve_gh_resource(
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(ToolError::ExecutionFailed {
             tool: "read_file".to_string(),
-            message: format!("gh {} view {} 失败: {}", gh_subcommand, number, stderr.trim()),
+            message: format!(
+                "gh {} view {} 失败: {}",
+                gh_subcommand,
+                number,
+                stderr.trim()
+            ),
         });
     }
 
@@ -396,8 +445,12 @@ async fn resolve_gh_resource(
     };
 
     let mut result = ToolExecutionResult::success("read_file", content);
-    result.metadata.insert("uri_scheme".to_string(), scheme_name.to_string());
-    result.metadata.insert("resource_number".to_string(), number);
+    result
+        .metadata
+        .insert("uri_scheme".to_string(), scheme_name.to_string());
+    result
+        .metadata
+        .insert("resource_number".to_string(), number);
     if let Some(repo) = repo_flag {
         result.metadata.insert("repo".to_string(), repo);
     }
@@ -424,22 +477,25 @@ fn format_github_resource(kind: &str, value: &serde_json::Value) -> String {
 
     if kind == "pr" {
         if let Some(additions) = value["additions"].as_u64() {
-            output.push_str(&format!("\n**变更**: +{} / -{} ({} 文件)\n",
+            output.push_str(&format!(
+                "\n**变更**: +{} / -{} ({} 文件)\n",
                 additions,
                 value["deletions"].as_u64().unwrap_or(0),
                 value["changedFiles"].as_u64().unwrap_or(0),
             ));
         }
         if let Some(head) = value["headRefName"].as_str() {
-            output.push_str(&format!("**分支**: {} → {}\n", head, value["baseRefName"].as_str().unwrap_or("?")));
+            output.push_str(&format!(
+                "**分支**: {} → {}\n",
+                head,
+                value["baseRefName"].as_str().unwrap_or("?")
+            ));
         }
     }
 
     if let Some(labels) = value["labels"].as_array() {
         if !labels.is_empty() {
-            let label_names: Vec<&str> = labels.iter()
-                .filter_map(|l| l["name"].as_str())
-                .collect();
+            let label_names: Vec<&str> = labels.iter().filter_map(|l| l["name"].as_str()).collect();
             output.push_str(&format!("\n**标签**: {}\n", label_names.join(", ")));
         }
     }

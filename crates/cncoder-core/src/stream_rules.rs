@@ -130,7 +130,10 @@ impl StreamRuleEngine {
             match rule.compiled_pattern() {
                 Ok(re) => {
                     compiled.push((re, rule.name.clone()));
-                    rule_info.insert(rule.name.clone(), (rule.max_triggers, rule.reminder.clone()));
+                    rule_info.insert(
+                        rule.name.clone(),
+                        (rule.max_triggers, rule.reminder.clone()),
+                    );
                 }
                 Err(e) => {
                     warn!("流式规则 '{}' 正则编译失败，已跳过: {}", rule.name, e);

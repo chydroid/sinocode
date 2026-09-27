@@ -14,9 +14,7 @@ use cncoder_tools::types::RiskLevel;
 /// 列出可用工具
 ///
 /// GET /api/tools
-pub async fn list_tools(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<ToolInfo>>, ApiError> {
+pub async fn list_tools(State(state): State<AppState>) -> Result<Json<Vec<ToolInfo>>, ApiError> {
     let tools = state.executor.registry().all();
 
     let tool_infos: Vec<ToolInfo> = tools

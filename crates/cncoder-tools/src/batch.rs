@@ -205,13 +205,16 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
     /// 计算指数退避延迟（毫秒）
     fn calculate_backoff(&self, retry: u32) -> u64 {
         let strategy = &self.config.retry_strategy;
-        let base = strategy.initial_backoff_ms as f64
-            * strategy.backoff_multiplier.powi(retry as i32);
+        let base =
+            strategy.initial_backoff_ms as f64 * strategy.backoff_multiplier.powi(retry as i32);
         let capped = base.min(strategy.max_backoff_ms as f64);
 
         if strategy.jitter {
             // 使用简单哈希抖动（无需 rand crate）
-            let jitter_factor = (retry as u64).wrapping_mul(0x9e3779b9).wrapping_add(0x12345678) % 100;
+            let jitter_factor = (retry as u64)
+                .wrapping_mul(0x9e3779b9)
+                .wrapping_add(0x12345678)
+                % 100;
             let jitter_range = capped * 0.3;
             let jitter = (jitter_factor as f64 / 100.0) * jitter_range;
             (capped + jitter) as u64
@@ -221,21 +224,13 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
     }
 
     /// 使用重试策略执行单个操作
-    async fn execute_single<F, Fut>(
-        &self,
-        op: &BatchOperation<T>,
-        executor: &F,
-    ) -> BatchResult<T>
+    async fn execute_single<F, Fut>(&self, op: &BatchOperation<T>, executor: &F) -> BatchResult<T>
     where
         F: Fn(BatchOperation<T>) -> Fut + Send + Sync,
         Fut: Future<Output = Result<T, String>> + Send,
     {
         let start = Instant::now();
-        let max_retries = self
-            .config
-            .retry_strategy
-            .max_retries
-            .min(op.retry_count);
+        let max_retries = self.config.retry_strategy.max_retries.min(op.retry_count);
 
         for attempt in 0..=max_retries {
             match executor(op.clone()).await {
@@ -265,8 +260,7 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
                             backoff_ms,
                             err
                         );
-                        tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms))
-                            .await;
+                        tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)).await;
                     } else {
                         let duration_ms = start.elapsed().as_millis() as u64;
                         error!("批量操作 {} 最终失败 (重试: {}): {}", op.id, attempt, err);
@@ -312,10 +306,7 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
                     adjacency[dep_idx].push(i);
                     in_degree[i] += 1;
                 } else {
-                    warn!(
-                        "操作 {} 依赖未知操作 {}，将忽略此依赖",
-                        op.id, dep_id
-                    );
+                    warn!("操作 {} 依赖未知操作 {}，将忽略此依赖", op.id, dep_id);
                 }
             }
         }
@@ -366,18 +357,10 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
         let global_start = Instant::now();
 
         let result = match self.config.mode {
-            BatchExecutionMode::Sequential => {
-                self.execute_sequential(&executor).await
-            }
-            BatchExecutionMode::Parallel => {
-                self.execute_parallel(&executor).await
-            }
-            BatchExecutionMode::Transactional => {
-                self.execute_transactional(&executor).await
-            }
-            BatchExecutionMode::BestEffort => {
-                self.execute_best_effort(&executor).await
-            }
+            BatchExecutionMode::Sequential => self.execute_sequential(&executor).await,
+            BatchExecutionMode::Parallel => self.execute_parallel(&executor).await,
+            BatchExecutionMode::Transactional => self.execute_transactional(&executor).await,
+            BatchExecutionMode::BestEffort => self.execute_best_effort(&executor).await,
         };
 
         let global_duration = global_start.elapsed().as_millis() as u64;
@@ -392,10 +375,7 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
     }
 
     /// 顺序执行
-    async fn execute_sequential<F, Fut>(
-        &mut self,
-        executor: &F,
-    ) -> Vec<BatchResult<T>>
+    async fn execute_sequential<F, Fut>(&mut self, executor: &F) -> Vec<BatchResult<T>>
     where
         F: Fn(BatchOperation<T>) -> Fut + Send + Sync,
         Fut: Future<Output = Result<T, String>> + Send,
@@ -403,10 +383,7 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
         self.results.clear();
         let sorted_indices = Self::topological_sort(&self.operations);
 
-        info!(
-            "顺序执行 {} 个批量操作 (拓扑排序后)",
-            self.operations.len()
-        );
+        info!("顺序执行 {} 个批量操作 (拓扑排序后)", self.operations.len());
 
         for &idx in &sorted_indices {
             let op = &self.operations[idx];
@@ -421,10 +398,7 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
             self.results.push(result);
 
             if !success && self.config.stop_on_error {
-                warn!(
-                    "操作 {} 失败且 stop_on_error=true，终止后续操作",
-                    op.id
-                );
+                warn!("操作 {} 失败且 stop_on_error=true，终止后续操作", op.id);
                 // 标记剩余操作为跳过
                 for &remaining_idx in &sorted_indices[idx + 1..] {
                     let remaining_op = &self.operations[remaining_idx];
@@ -445,10 +419,7 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
     }
 
     /// 并行执行
-    async fn execute_parallel<F, Fut>(
-        &mut self,
-        executor: &F,
-    ) -> Vec<BatchResult<T>>
+    async fn execute_parallel<F, Fut>(&mut self, executor: &F) -> Vec<BatchResult<T>>
     where
         F: Fn(BatchOperation<T>) -> Fut + Send + Sync + Clone + 'static,
         Fut: Future<Output = Result<T, String>> + Send,
@@ -493,10 +464,8 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
                         Err(err) => {
                             if attempt < max_retries {
                                 let backoff_ms = 100u64 * 2u64.pow(attempt);
-                                tokio::time::sleep(tokio::time::Duration::from_millis(
-                                    backoff_ms,
-                                ))
-                                .await;
+                                tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms))
+                                    .await;
                             } else {
                                 let duration_ms = start.elapsed().as_millis() as u64;
                                 return BatchResult {
@@ -541,10 +510,7 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
         if self.config.stop_on_error {
             let first_failure = self.results.iter().position(|r| !r.success);
             if let Some(pos) = first_failure {
-                info!(
-                    "并行执行: 首个失败位于索引 {} (stop_on_error=true)",
-                    pos
-                );
+                info!("并行执行: 首个失败位于索引 {} (stop_on_error=true)", pos);
             }
         }
 
@@ -552,10 +518,7 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
     }
 
     /// 事务性执行（全部成功或全部回滚）
-    async fn execute_transactional<F, Fut>(
-        &mut self,
-        executor: &F,
-    ) -> Vec<BatchResult<T>>
+    async fn execute_transactional<F, Fut>(&mut self, executor: &F) -> Vec<BatchResult<T>>
     where
         F: Fn(BatchOperation<T>) -> Fut + Send + Sync,
         Fut: Future<Output = Result<T, String>> + Send,
@@ -598,10 +561,7 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
                     error!("回滚部分失败: {}", rollback_err);
                     // 在结果中标记回滚失败，让调用方感知
                     if let Some(last) = self.results.last_mut() {
-                        last.error = Some(format!(
-                            "操作失败且回滚部分失败: {}",
-                            rollback_err
-                        ));
+                        last.error = Some(format!("操作失败且回滚部分失败: {}", rollback_err));
                     }
                 }
             } else {
@@ -615,10 +575,7 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
     }
 
     /// 尽力执行（忽略失败，继续执行）
-    async fn execute_best_effort<F, Fut>(
-        &mut self,
-        executor: &F,
-    ) -> Vec<BatchResult<T>>
+    async fn execute_best_effort<F, Fut>(&mut self, executor: &F) -> Vec<BatchResult<T>>
     where
         F: Fn(BatchOperation<T>) -> Fut + Send + Sync,
         Fut: Future<Output = Result<T, String>> + Send,
@@ -635,7 +592,10 @@ impl<T: Clone + Serialize + DeserializeOwned + Send + 'static> BatchExecutor<T> 
 
             let result = self.execute_single(op, executor).await;
             if !result.success {
-                warn!("操作 {} 失败 (尽力模式，继续执行): {:?}", op.id, result.error);
+                warn!(
+                    "操作 {} 失败 (尽力模式，继续执行): {:?}",
+                    op.id, result.error
+                );
             }
             self.results.push(result);
         }
@@ -792,7 +752,11 @@ pub struct BatchOperationBuilder<T: Clone + Serialize + DeserializeOwned> {
 
 impl<T: Clone + Serialize + DeserializeOwned> BatchOperationBuilder<T> {
     /// 创建新的构建器
-    pub fn new(id: impl Into<String>, operation_type: BatchOpType, description: impl Into<String>) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        operation_type: BatchOpType,
+        description: impl Into<String>,
+    ) -> Self {
         Self {
             id: id.into(),
             operation_type,
@@ -872,15 +836,11 @@ mod tests {
 
     #[test]
     fn test_batch_operation_builder() {
-        let op = BatchOperationBuilder::<String>::new(
-            "op-1",
-            BatchOpType::FileWrite,
-            "写入文件",
-        )
-        .data("output.txt".to_string())
-        .timeout(60)
-        .retries(3)
-        .build();
+        let op = BatchOperationBuilder::<String>::new("op-1", BatchOpType::FileWrite, "写入文件")
+            .data("output.txt".to_string())
+            .timeout(60)
+            .retries(3)
+            .build();
 
         assert_eq!(op.id, "op-1");
         assert_eq!(op.operation_type, BatchOpType::FileWrite);
@@ -1431,9 +1391,7 @@ mod tests {
         let mut executor = BatchExecutor::<String>::new(config);
 
         let results = executor
-            .execute(|_op: BatchOperation<String>| async move {
-                Ok("never".to_string())
-            })
+            .execute(|_op: BatchOperation<String>| async move { Ok("never".to_string()) })
             .await;
 
         assert!(results.is_empty());

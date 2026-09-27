@@ -14,8 +14,7 @@ use cncoder_tools::types::Tool;
 /// intent 是模型生成的短自然语言标签，解释本次工具调用的目的，
 /// 用于 UI 紧凑展示（如显示"查找 main 函数"而非完整 grep 命令）。
 /// 保持简短：该描述会注入每一个工具的 JSON schema，冗长文本会随工具数量线性放大输入 token。
-pub const TOOL_INTENT_DESCRIPTION: &str =
-    "界面展示用的一句话调用目的（不影响执行）";
+pub const TOOL_INTENT_DESCRIPTION: &str = "界面展示用的一句话调用目的（不影响执行）";
 
 /// 在工具参数 schema 中注入 `intent` 必填字段（借鉴 jcode `ensure_intent_in_schema`）
 ///
@@ -45,14 +44,12 @@ fn ensure_intent_in_schema(mut schema: serde_json::Value) -> serde_json::Value {
         .entry("properties")
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     if let Some(properties) = properties.as_object_mut() {
-        properties
-            .entry("intent")
-            .or_insert_with(|| {
-                serde_json::json!({
-                    "type": "string",
-                    "description": TOOL_INTENT_DESCRIPTION,
-                })
-            });
+        properties.entry("intent").or_insert_with(|| {
+            serde_json::json!({
+                "type": "string",
+                "description": TOOL_INTENT_DESCRIPTION,
+            })
+        });
     } else {
         return schema;
     }
@@ -88,7 +85,12 @@ fn ensure_intent_in_schema(mut schema: serde_json::Value) -> serde_json::Value {
 /// `intent` 必填字段，用于前端紧凑展示工具调用意图。
 pub fn tool_to_definition(tool: &Tool) -> ToolDefinition {
     // 如果 parameters 为空对象（{}），补全为标准 object schema
-    let parameters = if tool.parameters.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+    let parameters = if tool
+        .parameters
+        .as_object()
+        .map(|o| o.is_empty())
+        .unwrap_or(true)
+    {
         serde_json::json!({
             "type": "object",
             "properties": {},
@@ -266,7 +268,9 @@ mod tests {
         let def = tool_to_definition(&tool);
         // 自定义描述应被保留
         assert_eq!(
-            def.function.parameters["properties"]["intent"]["description"].as_str().unwrap(),
+            def.function.parameters["properties"]["intent"]["description"]
+                .as_str()
+                .unwrap(),
             "自定义描述"
         );
     }

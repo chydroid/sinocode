@@ -41,6 +41,7 @@ cargo_build_log.txt
 clippy_output.txt
 npm_build_log.txt
 plan_doc_text.txt
+.cncoder_pi_docs*.txt
 tauri_build_log*.txt
 tauri_verbose_log.txt
 tauri_final_build.txt

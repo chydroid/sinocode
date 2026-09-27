@@ -191,9 +191,15 @@ pub struct ApiDocConfig {
     pub file_extensions: Vec<String>,
 }
 
-fn default_auto() -> String { "auto".to_string() }
-fn default_format() -> String { "markdown".to_string() }
-fn default_true() -> bool { true }
+fn default_auto() -> String {
+    "auto".to_string()
+}
+fn default_format() -> String {
+    "markdown".to_string()
+}
+fn default_true() -> bool {
+    true
+}
 
 impl Default for ApiDocConfig {
     fn default() -> Self {
@@ -262,7 +268,11 @@ impl ApiDocGenerator {
     ///
     /// # 返回
     /// `ApiDocResult` 包含 Markdown 文档和提取的符号
-    pub fn generate_docs(&self, path: &Path, language: Option<&str>) -> Result<ApiDocResult, String> {
+    pub fn generate_docs(
+        &self,
+        path: &Path,
+        language: Option<&str>,
+    ) -> Result<ApiDocResult, String> {
         let lang = self.resolve_language(path, language)?;
         let mut all_symbols: Vec<ApiSymbol> = Vec::new();
         let mut file_count = 0;
@@ -324,8 +334,12 @@ impl ApiDocGenerator {
             return DocLanguage::from_str(&self.config.language)
                 .ok_or_else(|| format!("不支持的语言: {}", self.config.language));
         }
-        detect_language_from_path(path)
-            .ok_or_else(|| format!("无法自动检测语言，请指定 language 参数。路径: {}", path.display()))
+        detect_language_from_path(path).ok_or_else(|| {
+            format!(
+                "无法自动检测语言，请指定 language 参数。路径: {}",
+                path.display()
+            )
+        })
     }
 
     /// 递归收集源文件
@@ -334,7 +348,11 @@ impl ApiDocGenerator {
         let extensions: Vec<&str> = if self.config.file_extensions.is_empty() {
             lang.extensions().to_vec()
         } else {
-            self.config.file_extensions.iter().map(|s| s.as_str()).collect()
+            self.config
+                .file_extensions
+                .iter()
+                .map(|s| s.as_str())
+                .collect()
         };
 
         self.collect_files_recursive(dir, &extensions, &mut files)
@@ -399,11 +417,17 @@ pub fn detect_language_from_path(path: &Path) -> Option<DocLanguage> {
 // =============================================================================
 
 /// 从源代码中提取 API 符号
-pub fn extract_symbols(source: &str, language: &DocLanguage, include_private: bool) -> Vec<ApiSymbol> {
+pub fn extract_symbols(
+    source: &str,
+    language: &DocLanguage,
+    include_private: bool,
+) -> Vec<ApiSymbol> {
     match language {
         DocLanguage::Rust => extract_rust_symbols(source, include_private),
         DocLanguage::Python => extract_python_symbols(source, include_private),
-        DocLanguage::JavaScript | DocLanguage::TypeScript => extract_js_ts_symbols(source, include_private),
+        DocLanguage::JavaScript | DocLanguage::TypeScript => {
+            extract_js_ts_symbols(source, include_private)
+        }
         DocLanguage::Go => extract_go_symbols(source, include_private),
     }
 }
@@ -425,23 +449,26 @@ fn extract_rust_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
         r"^\s*(pub(?:\s*\(\s*(?:crate|super|self)\s*\))?\s+)?struct\s+(\w+)\s*(?:<[^>]*>)?\s*(?:\(([^)]*)\)|(\{[^}]*\}))?"
     ).unwrap();
     let enum_re = regex::Regex::new(
-        r"^\s*(pub(?:\s*\(\s*(?:crate|super|self)\s*\))?\s+)?enum\s+(\w+)\s*(?:<[^>]*>)?"
-    ).unwrap();
+        r"^\s*(pub(?:\s*\(\s*(?:crate|super|self)\s*\))?\s+)?enum\s+(\w+)\s*(?:<[^>]*>)?",
+    )
+    .unwrap();
     let trait_re = regex::Regex::new(
         r"^\s*(pub(?:\s*\(\s*(?:crate|super|self)\s*\))?\s+)?(?:unsafe\s+)?trait\s+(\w+)\s*(?:<[^>]*>)?"
     ).unwrap();
-    let mod_re = regex::Regex::new(
-        r"^\s*(pub(?:\s*\(\s*(?:crate|super|self)\s*\))?\s+)?mod\s+(\w+)\s*;"
-    ).unwrap();
+    let mod_re =
+        regex::Regex::new(r"^\s*(pub(?:\s*\(\s*(?:crate|super|self)\s*\))?\s+)?mod\s+(\w+)\s*;")
+            .unwrap();
     let type_re = regex::Regex::new(
         r"^\s*(pub(?:\s*\(\s*(?:crate|super|self)\s*\))?\s+)?type\s+(\w+)\s*(?:<[^>]*>)?\s*=\s*(.+);"
     ).unwrap();
     let const_re = regex::Regex::new(
-        r"^\s*(pub(?:\s*\(\s*(?:crate|super|self)\s*\))?\s+)?const\s+(\w+)\s*:\s*(.+?)\s*=\s*(.+);"
-    ).unwrap();
+        r"^\s*(pub(?:\s*\(\s*(?:crate|super|self)\s*\))?\s+)?const\s+(\w+)\s*:\s*(.+?)\s*=\s*(.+);",
+    )
+    .unwrap();
     let impl_re = regex::Regex::new(
-        r"^\s*impl\s*(?:<[^>]*>)?\s*(\w+(?:\s*<[^>]*>)?)\s*(?:for\s+(\w+(?:\s*<[^>]*>)?))?"
-    ).unwrap();
+        r"^\s*impl\s*(?:<[^>]*>)?\s*(\w+(?:\s*<[^>]*>)?)\s*(?:for\s+(\w+(?:\s*<[^>]*>)?))?",
+    )
+    .unwrap();
 
     let mut i = 0;
     while i < lines.len() {
@@ -746,8 +773,9 @@ fn extract_rust_struct_fields(lines: &[&str], start_line: usize) -> Vec<ApiField
     let mut depth = 0;
     let mut in_block = false;
     let field_re = regex::Regex::new(
-        r"^\s*(pub(?:\s*\(\s*(?:crate|super|self)\s*\))?\s+)?(\w+)\s*:\s*(.+?)(?:,|\s*$)"
-    ).unwrap();
+        r"^\s*(pub(?:\s*\(\s*(?:crate|super|self)\s*\))?\s+)?(\w+)\s*:\s*(.+?)(?:,|\s*$)",
+    )
+    .unwrap();
 
     while i < lines.len() {
         let line = lines[i];
@@ -772,7 +800,9 @@ fn extract_rust_struct_fields(lines: &[&str], start_line: usize) -> Vec<ApiField
             if !trimmed.is_empty() && !trimmed.starts_with("//") && !trimmed.starts_with("/*") {
                 if let Some(caps) = field_re.captures(trimmed) {
                     let name = caps.get(2).unwrap().as_str().to_string();
-                    let type_name = caps.get(3).map(|m| m.as_str().trim().trim_end_matches(',').to_string());
+                    let type_name = caps
+                        .get(3)
+                        .map(|m| m.as_str().trim().trim_end_matches(',').to_string());
                     let visibility = caps.get(1).map(|m| m.as_str().trim().to_string());
                     fields.push(ApiField {
                         name,
@@ -798,9 +828,7 @@ fn extract_rust_enum_variants(lines: &[&str], start_line: usize, _enum_name: &st
     let mut i = start_line;
     let mut depth = 0;
     let mut in_block = false;
-    let variant_re = regex::Regex::new(
-        r"^\s*(\w+)\s*(?:\(([^)]*)\)|\{[^}]*\}|=.+)?,?"
-    ).unwrap();
+    let variant_re = regex::Regex::new(r"^\s*(\w+)\s*(?:\(([^)]*)\)|\{[^}]*\}|=.+)?,?").unwrap();
 
     while i < lines.len() {
         let line = lines[i];
@@ -852,7 +880,12 @@ fn parse_rust_params(params_str: &str) -> Vec<ApiParam> {
             let parts: Vec<&str> = p.splitn(2, ':').collect();
             let name = parts[0].trim().trim_start_matches("mut ").to_string();
             let type_name = parts.get(1).map(|t| t.trim().to_string());
-            Some(ApiParam { name, type_name, default_value: None, description: None })
+            Some(ApiParam {
+                name,
+                type_name,
+                default_value: None,
+                description: None,
+            })
         })
         .collect()
 }
@@ -866,12 +899,10 @@ fn extract_python_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol>
     let mut symbols = Vec::new();
     let lines: Vec<&str> = source.lines().collect();
 
-    let fn_re = regex::Regex::new(
-        r"^\s*(?:async\s+)?def\s+(\w+)\s*\(([^)]*)\)(?:\s*->\s*([^:]+))?\s*:"
-    ).unwrap();
-    let class_re = regex::Regex::new(
-        r"^\s*class\s+(\w+)\s*(?:\(([^)]*)\))?\s*:"
-    ).unwrap();
+    let fn_re =
+        regex::Regex::new(r"^\s*(?:async\s+)?def\s+(\w+)\s*\(([^)]*)\)(?:\s*->\s*([^:]+))?\s*:")
+            .unwrap();
+    let class_re = regex::Regex::new(r"^\s*class\s+(\w+)\s*(?:\(([^)]*)\))?\s*:").unwrap();
 
     let mut i = 0;
     while i < lines.len() {
@@ -969,7 +1000,11 @@ fn extract_python_docstring(lines: &[&str], current_line: usize) -> Option<Strin
         }
         if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
             let mut doc_lines = Vec::new();
-            let quote = if trimmed.starts_with("\"\"\"") { "\"\"\"" } else { "'''" };
+            let quote = if trimmed.starts_with("\"\"\"") {
+                "\"\"\""
+            } else {
+                "'''"
+            };
             let first = trimmed.strip_prefix(quote).unwrap_or(trimmed).trim();
             if !first.is_empty() {
                 doc_lines.push(first);
@@ -987,7 +1022,11 @@ fn extract_python_docstring(lines: &[&str], current_line: usize) -> Option<Strin
                 doc_lines.push(inner);
                 i += 1;
             }
-            return if doc_lines.is_empty() { None } else { Some(doc_lines.join("\n")) };
+            return if doc_lines.is_empty() {
+                None
+            } else {
+                Some(doc_lines.join("\n"))
+            };
         }
         break;
     }
@@ -1008,15 +1047,30 @@ fn parse_python_params(params_str: &str) -> Vec<ApiParam> {
             }
             if let Some(eq_pos) = p.find('=') {
                 let before = p[..eq_pos].trim();
-                let name = before.split(':').next().unwrap_or(before).trim().to_string();
+                let name = before
+                    .split(':')
+                    .next()
+                    .unwrap_or(before)
+                    .trim()
+                    .to_string();
                 let type_name = before.split(':').nth(1).map(|s| s.trim().to_string());
                 let default_value = Some(p[eq_pos + 1..].trim().to_string());
-                Some(ApiParam { name, type_name, default_value, description: None })
+                Some(ApiParam {
+                    name,
+                    type_name,
+                    default_value,
+                    description: None,
+                })
             } else {
                 let parts: Vec<&str> = p.splitn(2, ':').collect();
                 let name = parts[0].trim().to_string();
                 let type_name = parts.get(1).map(|t| t.trim().to_string());
-                Some(ApiParam { name, type_name, default_value: None, description: None })
+                Some(ApiParam {
+                    name,
+                    type_name,
+                    default_value: None,
+                    description: None,
+                })
             }
         })
         .collect()
@@ -1045,16 +1099,17 @@ fn extract_js_ts_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> 
     ).unwrap();
     // 接口声明 (TS): interface Foo / export interface Foo
     let interface_re = regex::Regex::new(
-        r"^\s*(?:export\s+(?:default\s+)?)?interface\s+(\w+)\s*(?:extends\s+(.+?))?\s*\{"
-    ).unwrap();
+        r"^\s*(?:export\s+(?:default\s+)?)?interface\s+(\w+)\s*(?:extends\s+(.+?))?\s*\{",
+    )
+    .unwrap();
     // 类型别名 (TS): type Foo = / export type Foo =
     let type_re = regex::Regex::new(
-        r"^\s*(?:export\s+(?:default\s+)?)?type\s+(\w+)\s*(?:<[^>]*>)?\s*=\s*(.+?);?"
-    ).unwrap();
+        r"^\s*(?:export\s+(?:default\s+)?)?type\s+(\w+)\s*(?:<[^>]*>)?\s*=\s*(.+?);?",
+    )
+    .unwrap();
     // 枚举 (TS): enum Foo / export enum Foo
-    let ts_enum_re = regex::Regex::new(
-        r"^\s*(?:export\s+(?:default\s+)?)?enum\s+(\w+)\s*\{"
-    ).unwrap();
+    let ts_enum_re =
+        regex::Regex::new(r"^\s*(?:export\s+(?:default\s+)?)?enum\s+(\w+)\s*\{").unwrap();
 
     let mut i = 0;
     while i < lines.len() {
@@ -1077,7 +1132,11 @@ fn extract_js_ts_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> 
             let params_str = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             let return_type = caps.get(3).map(|m| m.as_str().trim().to_string());
             let is_async = line.contains("async");
-            let visibility = if line.contains("export") { Some("export".to_string()) } else { None };
+            let visibility = if line.contains("export") {
+                Some("export".to_string())
+            } else {
+                None
+            };
 
             let params = parse_js_params(params_str);
             let signature = line.trim().to_string();
@@ -1111,7 +1170,11 @@ fn extract_js_ts_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> 
             let params_str = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             let return_type = caps.get(3).map(|m| m.as_str().trim().to_string());
             let is_async = line.contains("async");
-            let visibility = if line.contains("export") { Some("export".to_string()) } else { None };
+            let visibility = if line.contains("export") {
+                Some("export".to_string())
+            } else {
+                None
+            };
 
             let params = parse_js_params(params_str);
             let signature = line.trim().to_string();
@@ -1142,7 +1205,11 @@ fn extract_js_ts_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> 
                 i += 1;
                 continue;
             }
-            let visibility = if line.contains("export") { Some("export".to_string()) } else { None };
+            let visibility = if line.contains("export") {
+                Some("export".to_string())
+            } else {
+                None
+            };
 
             // 提取类字段
             let fields = extract_js_class_fields(&lines, i);
@@ -1170,7 +1237,11 @@ fn extract_js_ts_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> 
         // 接口
         if let Some(caps) = interface_re.captures(line) {
             let name = caps.get(1).unwrap().as_str().to_string();
-            let visibility = if line.contains("export") { Some("export".to_string()) } else { None };
+            let visibility = if line.contains("export") {
+                Some("export".to_string())
+            } else {
+                None
+            };
 
             let signature = line.trim().to_string();
 
@@ -1200,7 +1271,11 @@ fn extract_js_ts_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> 
                 i += 1;
                 continue;
             }
-            let visibility = if line.contains("export") { Some("export".to_string()) } else { None };
+            let visibility = if line.contains("export") {
+                Some("export".to_string())
+            } else {
+                None
+            };
 
             symbols.push(ApiSymbol {
                 name,
@@ -1224,7 +1299,11 @@ fn extract_js_ts_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> 
         // TS 枚举
         if let Some(caps) = ts_enum_re.captures(line) {
             let name = caps.get(1).unwrap().as_str().to_string();
-            let visibility = if line.contains("export") { Some("export".to_string()) } else { None };
+            let visibility = if line.contains("export") {
+                Some("export".to_string())
+            } else {
+                None
+            };
 
             let variants = extract_ts_enum_variants(&lines, i);
             let signature = line.trim().to_string();
@@ -1283,7 +1362,11 @@ fn extract_jsdoc(lines: &[&str], current_line: usize) -> Option<String> {
                             doc_lines.push(cleaned);
                         }
                     }
-                    return if doc_lines.is_empty() { None } else { Some(doc_lines.join("\n")) };
+                    return if doc_lines.is_empty() {
+                        None
+                    } else {
+                        Some(doc_lines.join("\n"))
+                    };
                 }
             }
             break;
@@ -1406,15 +1489,30 @@ fn parse_js_params(params_str: &str) -> Vec<ApiParam> {
             }
             if let Some(eq_pos) = p.find('=') {
                 let before = p[..eq_pos].trim();
-                let name = before.split(':').next().unwrap_or(before).trim().to_string();
+                let name = before
+                    .split(':')
+                    .next()
+                    .unwrap_or(before)
+                    .trim()
+                    .to_string();
                 let type_name = before.split(':').nth(1).map(|s| s.trim().to_string());
                 let default_value = Some(p[eq_pos + 1..].trim().to_string());
-                Some(ApiParam { name, type_name, default_value, description: None })
+                Some(ApiParam {
+                    name,
+                    type_name,
+                    default_value,
+                    description: None,
+                })
             } else {
                 let parts: Vec<&str> = p.splitn(2, ':').collect();
                 let name = parts[0].trim().to_string();
                 let type_name = parts.get(1).map(|t| t.trim().to_string());
-                Some(ApiParam { name, type_name, default_value: None, description: None })
+                Some(ApiParam {
+                    name,
+                    type_name,
+                    default_value: None,
+                    description: None,
+                })
             }
         })
         .collect()
@@ -1431,24 +1529,17 @@ fn extract_go_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
 
     // 函数: func Name() / func (r *Receiver) Name()
     let fn_re = regex::Regex::new(
-        r"^\s*func\s+(?:\((\w+)\s+\*?(\w+)\)\s+)?(\w+)\s*\(([^)]*)\)(?:\s*\(?([^){]*)\)?)?"
-    ).unwrap();
+        r"^\s*func\s+(?:\((\w+)\s+\*?(\w+)\)\s+)?(\w+)\s*\(([^)]*)\)(?:\s*\(?([^){]*)\)?)?",
+    )
+    .unwrap();
     // 结构体: type Name struct {
-    let struct_re = regex::Regex::new(
-        r"^\s*type\s+(\w+)\s+struct\s*\{"
-    ).unwrap();
+    let struct_re = regex::Regex::new(r"^\s*type\s+(\w+)\s+struct\s*\{").unwrap();
     // 接口: type Name interface {
-    let interface_re = regex::Regex::new(
-        r"^\s*type\s+(\w+)\s+interface\s*\{"
-    ).unwrap();
+    let interface_re = regex::Regex::new(r"^\s*type\s+(\w+)\s+interface\s*\{").unwrap();
     // 类型别名: type Name = / type Name OtherType
-    let type_re = regex::Regex::new(
-        r"^\s*type\s+(\w+)\s+(=\s*)?(.+)"
-    ).unwrap();
+    let type_re = regex::Regex::new(r"^\s*type\s+(\w+)\s+(=\s*)?(.+)").unwrap();
     // 常量: const Name = / const ( ... )
-    let const_re = regex::Regex::new(
-        r"^\s*const\s+(\w+)\s*=\s*(.+)"
-    ).unwrap();
+    let const_re = regex::Regex::new(r"^\s*const\s+(\w+)\s*=\s*(.+)").unwrap();
 
     let mut i = 0;
     while i < lines.len() {
@@ -1473,11 +1564,23 @@ fn extract_go_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
             let params_str = caps.get(4).map(|m| m.as_str()).unwrap_or("");
             let return_type = caps.get(5).map(|m| m.as_str().trim().to_string());
             let receiver = caps.get(1).map(|_| {
-                format!("({})", caps.get(0).unwrap().as_str().split(')').next().unwrap_or(""))
+                format!(
+                    "({})",
+                    caps.get(0)
+                        .unwrap()
+                        .as_str()
+                        .split(')')
+                        .next()
+                        .unwrap_or("")
+                )
             });
 
             let params = parse_go_params(params_str);
-            let visibility = if is_exported { Some("exported".to_string()) } else { None };
+            let visibility = if is_exported {
+                Some("exported".to_string())
+            } else {
+                None
+            };
             let signature = line.trim().to_string();
 
             symbols.push(ApiSymbol {
@@ -1509,7 +1612,11 @@ fn extract_go_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
             }
 
             let fields = extract_go_struct_fields(&lines, i);
-            let visibility = if is_exported { Some("exported".to_string()) } else { None };
+            let visibility = if is_exported {
+                Some("exported".to_string())
+            } else {
+                None
+            };
             let signature = line.trim().to_string();
 
             symbols.push(ApiSymbol {
@@ -1540,7 +1647,11 @@ fn extract_go_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
                 continue;
             }
 
-            let visibility = if is_exported { Some("exported".to_string()) } else { None };
+            let visibility = if is_exported {
+                Some("exported".to_string())
+            } else {
+                None
+            };
             let signature = line.trim().to_string();
 
             symbols.push(ApiSymbol {
@@ -1575,7 +1686,11 @@ fn extract_go_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
                 continue;
             }
 
-            let visibility = if is_exported { Some("exported".to_string()) } else { None };
+            let visibility = if is_exported {
+                Some("exported".to_string())
+            } else {
+                None
+            };
 
             symbols.push(ApiSymbol {
                 name,
@@ -1605,7 +1720,11 @@ fn extract_go_symbols(source: &str, include_private: bool) -> Vec<ApiSymbol> {
                 continue;
             }
 
-            let visibility = if is_exported { Some("exported".to_string()) } else { None };
+            let visibility = if is_exported {
+                Some("exported".to_string())
+            } else {
+                None
+            };
 
             symbols.push(ApiSymbol {
                 name,
@@ -1688,7 +1807,11 @@ fn extract_go_struct_fields(lines: &[&str], start_line: usize) -> Vec<ApiField> 
                     fields.push(ApiField {
                         name,
                         type_name: Some(type_name),
-                        visibility: if is_exported { Some("exported".to_string()) } else { None },
+                        visibility: if is_exported {
+                            Some("exported".to_string())
+                        } else {
+                            None
+                        },
                         description: None,
                     });
                 }
@@ -1715,10 +1838,20 @@ fn parse_go_params(params_str: &str) -> Vec<ApiParam> {
             if parts.len() == 2 {
                 let name = parts[0].trim().to_string();
                 let type_name = Some(parts[1].trim().to_string());
-                Some(ApiParam { name, type_name, default_value: None, description: None })
+                Some(ApiParam {
+                    name,
+                    type_name,
+                    default_value: None,
+                    description: None,
+                })
             } else {
                 let name = parts[0].trim().to_string();
-                Some(ApiParam { name, type_name: None, default_value: None, description: None })
+                Some(ApiParam {
+                    name,
+                    type_name: None,
+                    default_value: None,
+                    description: None,
+                })
             }
         })
         .collect()
@@ -1755,7 +1888,11 @@ pub fn format_doc(symbols: &[ApiSymbol], language: &DocLanguage, config: &ApiDoc
 
     // 标题
     output.push_str("# API 文档\n\n");
-    output.push_str(&format!("> 语言: {} | 符号总数: {}\n\n", language.as_str(), symbols.len()));
+    output.push_str(&format!(
+        "> 语言: {} | 符号总数: {}\n\n",
+        language.as_str(),
+        symbols.len()
+    ));
 
     // 目录
     if config.generate_toc && !symbols.is_empty() {
@@ -1764,10 +1901,20 @@ pub fn format_doc(symbols: &[ApiSymbol], language: &DocLanguage, config: &ApiDoc
         // 按文件分组
         let groups = group_symbols_by_file(symbols);
         for (file, syms) in &groups {
-            output.push_str(&format!("- [{}](#{}) ({})\n", file, to_anchor(file), syms.len()));
+            output.push_str(&format!(
+                "- [{}](#{}) ({})\n",
+                file,
+                to_anchor(file),
+                syms.len()
+            ));
             for sym in syms {
                 let anchor = format!("{}-{}", sym.name, sym.line);
-                output.push_str(&format!("  - [`{}`](#{}) - *{}*\n", sym.name, anchor, sym.kind.as_str()));
+                output.push_str(&format!(
+                    "  - [`{}`](#{}) - *{}*\n",
+                    sym.name,
+                    anchor,
+                    sym.kind.as_str()
+                ));
             }
         }
         output.push('\n');
@@ -1776,7 +1923,10 @@ pub fn format_doc(symbols: &[ApiSymbol], language: &DocLanguage, config: &ApiDoc
     // 按文件分组输出
     let groups = group_symbols_by_file(symbols);
     for (file, syms) in &groups {
-        let file_name = Path::new(file).file_name().unwrap_or_default().to_string_lossy();
+        let file_name = Path::new(file)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
         output.push_str(&format!("## {}\n\n", file_name));
         output.push_str(&format!("> 文件: `{}`\n\n", file));
 
@@ -1790,9 +1940,13 @@ pub fn format_doc(symbols: &[ApiSymbol], language: &DocLanguage, config: &ApiDoc
 
 /// 按文件分组符号
 fn group_symbols_by_file(symbols: &[ApiSymbol]) -> Vec<(String, Vec<&ApiSymbol>)> {
-    let mut groups: std::collections::BTreeMap<String, Vec<&ApiSymbol>> = std::collections::BTreeMap::new();
+    let mut groups: std::collections::BTreeMap<String, Vec<&ApiSymbol>> =
+        std::collections::BTreeMap::new();
     for sym in symbols {
-        let file = sym.file_path.clone().unwrap_or_else(|| "(unknown)".to_string());
+        let file = sym
+            .file_path
+            .clone()
+            .unwrap_or_else(|| "(unknown)".to_string());
         groups.entry(file).or_default().push(sym);
     }
     groups.into_iter().collect()
@@ -1816,7 +1970,11 @@ fn format_symbol_markdown(sym: &ApiSymbol, output: &mut String, config: &ApiDocC
         SymbolKind::Interface => "🔗",
         SymbolKind::Impl => "⚙️",
     };
-    output.push_str(&format!("> **类型**: {} {} ", kind_emoji, sym.kind.as_str()));
+    output.push_str(&format!(
+        "> **类型**: {} {} ",
+        kind_emoji,
+        sym.kind.as_str()
+    ));
 
     if let Some(ref vis) = sym.visibility {
         output.push_str(&format!("| **可见性**: `{}` ", vis));
@@ -1848,7 +2006,10 @@ fn format_symbol_markdown(sym: &ApiSymbol, output: &mut String, config: &ApiDocC
         for param in &sym.params {
             let type_name = param.type_name.as_deref().unwrap_or("-");
             let default = param.default_value.as_deref().unwrap_or("-");
-            output.push_str(&format!("| `{}` | `{}` | `{}` |\n", param.name, type_name, default));
+            output.push_str(&format!(
+                "| `{}` | `{}` | `{}` |\n",
+                param.name, type_name, default
+            ));
         }
         output.push('\n');
     }
@@ -1868,7 +2029,10 @@ fn format_symbol_markdown(sym: &ApiSymbol, output: &mut String, config: &ApiDocC
         for field in &sym.fields {
             let type_name = field.type_name.as_deref().unwrap_or("-");
             let vis = field.visibility.as_deref().unwrap_or("-");
-            output.push_str(&format!("| `{}` | `{}` | `{}` |\n", field.name, type_name, vis));
+            output.push_str(&format!(
+                "| `{}` | `{}` | `{}` |\n",
+                field.name, type_name, vis
+            ));
         }
         output.push('\n');
     }
@@ -1893,7 +2057,13 @@ fn format_symbol_markdown(sym: &ApiSymbol, output: &mut String, config: &ApiDocC
 /// 转换为 anchor 友好的字符串
 fn to_anchor(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect::<String>()
         .to_lowercase()
 }
@@ -2112,7 +2282,11 @@ def greet(name: str) -> str:
         assert_eq!(symbols[0].params[0].type_name, Some("str".to_string()));
         assert_eq!(symbols[0].return_type, Some("str".to_string()));
         assert!(symbols[0].docstring.is_some());
-        assert!(symbols[0].docstring.as_deref().unwrap().contains("Greet a person"));
+        assert!(symbols[0]
+            .docstring
+            .as_deref()
+            .unwrap()
+            .contains("Greet a person"));
     }
 
     #[test]
@@ -2136,7 +2310,9 @@ class User:
         self.name = name
 "#;
         let symbols = extract_python_symbols(source, false);
-        assert!(symbols.iter().any(|s| s.kind == SymbolKind::Class && s.name == "User"));
+        assert!(symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Class && s.name == "User"));
     }
 
     #[test]
@@ -2199,7 +2375,10 @@ export class Calculator {
 }
 "#;
         let symbols = extract_js_ts_symbols(source, false);
-        let class_sym = symbols.iter().find(|s| s.kind == SymbolKind::Class).unwrap();
+        let class_sym = symbols
+            .iter()
+            .find(|s| s.kind == SymbolKind::Class)
+            .unwrap();
         assert_eq!(class_sym.name, "Calculator");
         assert_eq!(class_sym.fields.len(), 1);
         assert_eq!(class_sym.fields[0].name, "value");
@@ -2262,7 +2441,11 @@ func Add(a int, b int) int {
         assert_eq!(symbols[0].params.len(), 2);
         assert_eq!(symbols[0].return_type, Some("int".to_string()));
         assert!(symbols[0].docstring.is_some());
-        assert!(symbols[0].docstring.as_deref().unwrap().contains("returns the sum"));
+        assert!(symbols[0]
+            .docstring
+            .as_deref()
+            .unwrap()
+            .contains("returns the sum"));
     }
 
     #[test]
@@ -2328,26 +2511,34 @@ func (s *Server) Start(port int) error {
 
     #[test]
     fn test_format_doc_basic() {
-        let symbols = vec![
-            ApiSymbol {
-                name: "add".to_string(),
-                kind: SymbolKind::Function,
-                signature: "pub fn add(a: i32, b: i32) -> i32".to_string(),
-                docstring: Some("Adds two numbers".to_string()),
-                visibility: Some("pub".to_string()),
-                line: 1,
-                file_path: Some("src/math.rs".to_string()),
-                params: vec![
-                    ApiParam { name: "a".to_string(), type_name: Some("i32".to_string()), default_value: None, description: None },
-                    ApiParam { name: "b".to_string(), type_name: Some("i32".to_string()), default_value: None, description: None },
-                ],
-                return_type: Some("i32".to_string()),
-                fields: Vec::new(),
-                variants: Vec::new(),
-                is_async: false,
-                parent: None,
-            },
-        ];
+        let symbols = vec![ApiSymbol {
+            name: "add".to_string(),
+            kind: SymbolKind::Function,
+            signature: "pub fn add(a: i32, b: i32) -> i32".to_string(),
+            docstring: Some("Adds two numbers".to_string()),
+            visibility: Some("pub".to_string()),
+            line: 1,
+            file_path: Some("src/math.rs".to_string()),
+            params: vec![
+                ApiParam {
+                    name: "a".to_string(),
+                    type_name: Some("i32".to_string()),
+                    default_value: None,
+                    description: None,
+                },
+                ApiParam {
+                    name: "b".to_string(),
+                    type_name: Some("i32".to_string()),
+                    default_value: None,
+                    description: None,
+                },
+            ],
+            return_type: Some("i32".to_string()),
+            fields: Vec::new(),
+            variants: Vec::new(),
+            is_async: false,
+            parent: None,
+        }];
         let config = ApiDocConfig::default();
         let markdown = format_doc(&symbols, &DocLanguage::Rust, &config);
 
@@ -2362,23 +2553,21 @@ func (s *Server) Start(port int) error {
 
     #[test]
     fn test_format_doc_with_toc() {
-        let symbols = vec![
-            ApiSymbol {
-                name: "add".to_string(),
-                kind: SymbolKind::Function,
-                signature: "fn add()".to_string(),
-                docstring: None,
-                visibility: None,
-                line: 1,
-                file_path: Some("src/lib.rs".to_string()),
-                params: Vec::new(),
-                return_type: None,
-                fields: Vec::new(),
-                variants: Vec::new(),
-                is_async: false,
-                parent: None,
-            },
-        ];
+        let symbols = vec![ApiSymbol {
+            name: "add".to_string(),
+            kind: SymbolKind::Function,
+            signature: "fn add()".to_string(),
+            docstring: None,
+            visibility: None,
+            line: 1,
+            file_path: Some("src/lib.rs".to_string()),
+            params: Vec::new(),
+            return_type: None,
+            fields: Vec::new(),
+            variants: Vec::new(),
+            is_async: false,
+            parent: None,
+        }];
         let config = ApiDocConfig::default();
         let markdown = format_doc(&symbols, &DocLanguage::Rust, &config);
         assert!(markdown.contains("## 目录"));
@@ -2387,50 +2576,59 @@ func (s *Server) Start(port int) error {
 
     #[test]
     fn test_format_doc_without_toc() {
-        let symbols = vec![
-            ApiSymbol {
-                name: "add".to_string(),
-                kind: SymbolKind::Function,
-                signature: "fn add()".to_string(),
-                docstring: None,
-                visibility: None,
-                line: 1,
-                file_path: Some("src/lib.rs".to_string()),
-                params: Vec::new(),
-                return_type: None,
-                fields: Vec::new(),
-                variants: Vec::new(),
-                is_async: false,
-                parent: None,
-            },
-        ];
-        let config = ApiDocConfig { generate_toc: false, ..Default::default() };
+        let symbols = vec![ApiSymbol {
+            name: "add".to_string(),
+            kind: SymbolKind::Function,
+            signature: "fn add()".to_string(),
+            docstring: None,
+            visibility: None,
+            line: 1,
+            file_path: Some("src/lib.rs".to_string()),
+            params: Vec::new(),
+            return_type: None,
+            fields: Vec::new(),
+            variants: Vec::new(),
+            is_async: false,
+            parent: None,
+        }];
+        let config = ApiDocConfig {
+            generate_toc: false,
+            ..Default::default()
+        };
         let markdown = format_doc(&symbols, &DocLanguage::Rust, &config);
         assert!(!markdown.contains("## 目录"));
     }
 
     #[test]
     fn test_format_doc_struct_fields() {
-        let symbols = vec![
-            ApiSymbol {
-                name: "Point".to_string(),
-                kind: SymbolKind::Struct,
-                signature: "pub struct Point".to_string(),
-                docstring: None,
-                visibility: Some("pub".to_string()),
-                line: 1,
-                file_path: Some("src/geo.rs".to_string()),
-                params: Vec::new(),
-                return_type: None,
-                fields: vec![
-                    ApiField { name: "x".to_string(), type_name: Some("f64".to_string()), visibility: Some("pub".to_string()), description: None },
-                    ApiField { name: "y".to_string(), type_name: Some("f64".to_string()), visibility: Some("pub".to_string()), description: None },
-                ],
-                variants: Vec::new(),
-                is_async: false,
-                parent: None,
-            },
-        ];
+        let symbols = vec![ApiSymbol {
+            name: "Point".to_string(),
+            kind: SymbolKind::Struct,
+            signature: "pub struct Point".to_string(),
+            docstring: None,
+            visibility: Some("pub".to_string()),
+            line: 1,
+            file_path: Some("src/geo.rs".to_string()),
+            params: Vec::new(),
+            return_type: None,
+            fields: vec![
+                ApiField {
+                    name: "x".to_string(),
+                    type_name: Some("f64".to_string()),
+                    visibility: Some("pub".to_string()),
+                    description: None,
+                },
+                ApiField {
+                    name: "y".to_string(),
+                    type_name: Some("f64".to_string()),
+                    visibility: Some("pub".to_string()),
+                    description: None,
+                },
+            ],
+            variants: Vec::new(),
+            is_async: false,
+            parent: None,
+        }];
         let config = ApiDocConfig::default();
         let markdown = format_doc(&symbols, &DocLanguage::Rust, &config);
         assert!(markdown.contains("**字段**"));
@@ -2440,23 +2638,21 @@ func (s *Server) Start(port int) error {
 
     #[test]
     fn test_format_doc_enum_variants() {
-        let symbols = vec![
-            ApiSymbol {
-                name: "Color".to_string(),
-                kind: SymbolKind::Enum,
-                signature: "pub enum Color".to_string(),
-                docstring: None,
-                visibility: Some("pub".to_string()),
-                line: 1,
-                file_path: Some("src/color.rs".to_string()),
-                params: Vec::new(),
-                return_type: None,
-                fields: Vec::new(),
-                variants: vec!["Red".to_string(), "Green".to_string(), "Blue".to_string()],
-                is_async: false,
-                parent: None,
-            },
-        ];
+        let symbols = vec![ApiSymbol {
+            name: "Color".to_string(),
+            kind: SymbolKind::Enum,
+            signature: "pub enum Color".to_string(),
+            docstring: None,
+            visibility: Some("pub".to_string()),
+            line: 1,
+            file_path: Some("src/color.rs".to_string()),
+            params: Vec::new(),
+            return_type: None,
+            fields: Vec::new(),
+            variants: vec!["Red".to_string(), "Green".to_string(), "Blue".to_string()],
+            is_async: false,
+            parent: None,
+        }];
         let config = ApiDocConfig::default();
         let markdown = format_doc(&symbols, &DocLanguage::Rust, &config);
         assert!(markdown.contains("**变体**"));
@@ -2472,7 +2668,9 @@ func (s *Server) Start(port int) error {
         use tempfile::TempDir;
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("test.rs");
-        std::fs::write(&file_path, r#"
+        std::fs::write(
+            &file_path,
+            r#"
 /// A calculator
 pub struct Calculator {
     pub value: i32,
@@ -2490,7 +2688,9 @@ impl Calculator {
         self.value
     }
 }
-"#).unwrap();
+"#,
+        )
+        .unwrap();
 
         let config = ApiDocConfig::default();
         let generator = ApiDocGenerator::new(config);
@@ -2506,18 +2706,29 @@ impl Calculator {
     fn test_generator_directory() {
         use tempfile::TempDir;
         let dir = TempDir::new().unwrap();
-        std::fs::write(dir.path().join("lib.rs"), r#"
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            r#"
 pub fn greet(name: &str) -> String {
     format!("Hello, {}", name)
 }
-"#).unwrap();
-        std::fs::write(dir.path().join("utils.rs"), r#"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("utils.rs"),
+            r#"
 pub fn add(a: i32, b: i32) -> i32 {
     a + b
 }
-"#).unwrap();
+"#,
+        )
+        .unwrap();
 
-        let config = ApiDocConfig { recursive: false, ..Default::default() };
+        let config = ApiDocConfig {
+            recursive: false,
+            ..Default::default()
+        };
         let generator = ApiDocGenerator::new(config);
         let result = generator.generate_docs(dir.path(), Some("rust")).unwrap();
 
@@ -2532,7 +2743,9 @@ pub fn add(a: i32, b: i32) -> i32 {
         use tempfile::TempDir;
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("private.rs");
-        std::fs::write(&file_path, r#"
+        std::fs::write(
+            &file_path,
+            r#"
 fn internal_helper() -> bool {
     true
 }
@@ -2540,9 +2753,14 @@ fn internal_helper() -> bool {
 pub fn public_api() -> bool {
     internal_helper()
 }
-"#).unwrap();
+"#,
+        )
+        .unwrap();
 
-        let config = ApiDocConfig { include_private: true, ..Default::default() };
+        let config = ApiDocConfig {
+            include_private: true,
+            ..Default::default()
+        };
         let generator = ApiDocGenerator::new(config);
         let result = generator.generate_docs(&file_path, Some("rust")).unwrap();
 
@@ -2556,7 +2774,9 @@ pub fn public_api() -> bool {
         use tempfile::TempDir;
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("private.rs");
-        std::fs::write(&file_path, r#"
+        std::fs::write(
+            &file_path,
+            r#"
 fn internal_helper() -> bool {
     true
 }
@@ -2564,7 +2784,9 @@ fn internal_helper() -> bool {
 pub fn public_api() -> bool {
     internal_helper()
 }
-"#).unwrap();
+"#,
+        )
+        .unwrap();
 
         let config = ApiDocConfig::default();
         let generator = ApiDocGenerator::new(config);
@@ -2580,14 +2802,21 @@ pub fn public_api() -> bool {
         use tempfile::TempDir;
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("nodoc.rs");
-        std::fs::write(&file_path, r#"
+        std::fs::write(
+            &file_path,
+            r#"
 /// This is a documented function
 pub fn documented() -> i32 {
     42
 }
-"#).unwrap();
+"#,
+        )
+        .unwrap();
 
-        let config = ApiDocConfig { include_docstrings: false, ..Default::default() };
+        let config = ApiDocConfig {
+            include_docstrings: false,
+            ..Default::default()
+        };
         let generator = ApiDocGenerator::new(config);
         let result = generator.generate_docs(&file_path, Some("rust")).unwrap();
 
@@ -2601,11 +2830,15 @@ pub fn documented() -> i32 {
         use tempfile::TempDir;
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("test.py");
-        std::fs::write(&file_path, r#"
+        std::fs::write(
+            &file_path,
+            r#"
 def hello(name: str) -> str:
     """Say hello"""
     return f"Hello, {name}"
-"#).unwrap();
+"#,
+        )
+        .unwrap();
 
         let config = ApiDocConfig::default();
         let generator = ApiDocGenerator::new(config);
@@ -2731,6 +2964,10 @@ pub struct Test {
         let symbols = extract_rust_symbols(source, false);
         assert_eq!(symbols.len(), 1);
         assert!(symbols[0].docstring.is_some());
-        assert!(symbols[0].docstring.as_deref().unwrap().contains("A test struct"));
+        assert!(symbols[0]
+            .docstring
+            .as_deref()
+            .unwrap()
+            .contains("A test struct"));
     }
 }

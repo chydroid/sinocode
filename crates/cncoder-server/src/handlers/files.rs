@@ -6,7 +6,9 @@
 
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::types::{EditFileRequest, FileTreeRequest, FileTreeNode, ReadFileResponse, WriteFileRequest};
+use crate::types::{
+    EditFileRequest, FileTreeNode, FileTreeRequest, ReadFileResponse, WriteFileRequest,
+};
 use axum::extract::{Query, State};
 use axum::Json;
 use serde::Deserialize;
@@ -146,7 +148,11 @@ pub async fn get_file_tree(
     Query(query): Query<FileTreeQuery>,
 ) -> Result<Json<FileTreeNode>, ApiError> {
     let config = state.config.read().await;
-    let project_root = config.general.project_root.clone().unwrap_or_else(|| ".".to_string());
+    let project_root = config
+        .general
+        .project_root
+        .clone()
+        .unwrap_or_else(|| ".".to_string());
     drop(config);
 
     let max_depth = query.depth.unwrap_or(3);
@@ -187,7 +193,11 @@ pub async fn get_file_tree_post(
     Json(req): Json<FileTreeRequest>,
 ) -> Result<Json<FileTreeNode>, ApiError> {
     let config = state.config.read().await;
-    let root_path = config.general.project_root.clone().unwrap_or_else(|| ".".to_string());
+    let root_path = config
+        .general
+        .project_root
+        .clone()
+        .unwrap_or_else(|| ".".to_string());
     drop(config);
 
     let max_depth = req.depth.unwrap_or(3);
@@ -200,10 +210,7 @@ pub async fn get_file_tree_post(
     }
 
     if !root_path.is_dir() {
-        return Err(ApiError::bad_request(format!(
-            "路径不是目录: {}",
-            req.path
-        )));
+        return Err(ApiError::bad_request(format!("路径不是目录: {}", req.path)));
     }
 
     let root_owned = root_path.to_path_buf();
@@ -222,7 +229,11 @@ pub async fn read_file(
     Query(query): Query<ReadFileQuery>,
 ) -> Result<Json<ReadFileResponse>, ApiError> {
     let config = state.config.read().await;
-    let project_root = config.general.project_root.clone().unwrap_or_else(|| ".".to_string());
+    let project_root = config
+        .general
+        .project_root
+        .clone()
+        .unwrap_or_else(|| ".".to_string());
     drop(config);
 
     let path = validate_path_within_root(&query.path, Path::new(&project_root)).await?;
@@ -246,9 +257,10 @@ pub async fn read_file(
     })?;
 
     // 检查是否为文件（而非目录等）
-    let metadata = file.metadata().await.map_err(|e| {
-        ApiError::file_read_failed(e.to_string())
-    })?;
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|e| ApiError::file_read_failed(e.to_string()))?;
     if !metadata.is_file() {
         return Err(ApiError::bad_request(format!(
             "路径不是文件: {}",
@@ -260,9 +272,10 @@ pub async fn read_file(
     // 如果实际读到 > MAX_READ_SIZE，说明文件过大
     let mut reader = file.take(MAX_READ_SIZE + 1);
     let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).await.map_err(|e| {
-        ApiError::file_read_failed(e.to_string())
-    })?;
+    reader
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| ApiError::file_read_failed(e.to_string()))?;
 
     if bytes.len() as u64 > MAX_READ_SIZE {
         return Err(ApiError::bad_request(format!(
@@ -271,12 +284,8 @@ pub async fn read_file(
         )));
     }
 
-    let content = String::from_utf8(bytes).map_err(|e| {
-        ApiError::bad_request(format!(
-            "文件不是有效的 UTF-8 文本: {}",
-            e
-        ))
-    })?;
+    let content = String::from_utf8(bytes)
+        .map_err(|e| ApiError::bad_request(format!("文件不是有效的 UTF-8 文本: {}", e)))?;
 
     Ok(Json(ReadFileResponse {
         path: query.path,
@@ -292,7 +301,11 @@ pub async fn write_file(
     Json(req): Json<WriteFileRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let config = state.config.read().await;
-    let project_root = config.general.project_root.clone().unwrap_or_else(|| ".".to_string());
+    let project_root = config
+        .general
+        .project_root
+        .clone()
+        .unwrap_or_else(|| ".".to_string());
     drop(config);
 
     let path = validate_path_within_root(&req.path, Path::new(&project_root)).await?;
@@ -317,24 +330,24 @@ pub async fn write_file(
     // R12-F8: 使用 tmp + rename 原子写入，防止崩溃导致半截文件
     let temp_path = path.with_extension(format!(
         "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("cncoder")
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("cncoder")
     ));
     tokio::fs::write(&temp_path, &req.content)
         .await
         .map_err(|e| ApiError::file_write_failed(e.to_string()))?;
-    tokio::fs::rename(&temp_path, &path)
-        .await
-        .map_err(|e| {
-            // rename 失败时清理临时文件
-            // R17-DEEP-009: 记录清理失败错误，避免静默丢失临时文件
-            let temp_path_clone = temp_path.clone();
-            tokio::spawn(async move {
-                if let Err(e) = tokio::fs::remove_file(&temp_path_clone).await {
-                    tracing::warn!("清理临时文件失败: {}", e);
-                }
-            });
-            ApiError::file_write_failed(e.to_string())
-        })?;
+    tokio::fs::rename(&temp_path, &path).await.map_err(|e| {
+        // rename 失败时清理临时文件
+        // R17-DEEP-009: 记录清理失败错误，避免静默丢失临时文件
+        let temp_path_clone = temp_path.clone();
+        tokio::spawn(async move {
+            if let Err(e) = tokio::fs::remove_file(&temp_path_clone).await {
+                tracing::warn!("清理临时文件失败: {}", e);
+            }
+        });
+        ApiError::file_write_failed(e.to_string())
+    })?;
 
     tracing::info!("文件已写入: {}", req.path);
 
@@ -352,7 +365,11 @@ pub async fn edit_file(
     Json(req): Json<EditFileRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let config = state.config.read().await;
-    let project_root = config.general.project_root.clone().unwrap_or_else(|| ".".to_string());
+    let project_root = config
+        .general
+        .project_root
+        .clone()
+        .unwrap_or_else(|| ".".to_string());
     drop(config);
 
     let path = validate_path_within_root(&req.path, Path::new(&project_root)).await?;
@@ -360,15 +377,13 @@ pub async fn edit_file(
     // R17-DEEP-006: 移除冗余的 exists() 检查，消除 TOCTOU 竞态
     // （exists() 与 read_to_string() 之间文件可能被删除）
     // 直接调用 read_to_string，通过错误类型判断文件是否存在
-    let content = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                ApiError::file_not_found(&req.path)
-            } else {
-                ApiError::file_read_failed(e.to_string())
-            }
-        })?;
+    let content = tokio::fs::read_to_string(&path).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ApiError::file_not_found(&req.path)
+        } else {
+            ApiError::file_read_failed(e.to_string())
+        }
+    })?;
 
     // 查找匹配
     let match_count = content.matches(&req.old_str).count();
@@ -388,20 +403,20 @@ pub async fn edit_file(
     // R12-F8: 使用 tmp + rename 原子写入，防止编辑过程中崩溃导致源文件损坏
     let temp_path = path.with_extension(format!(
         "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("cncoder")
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("cncoder")
     ));
     tokio::fs::write(&temp_path, &new_content)
         .await
         .map_err(|e| ApiError::file_write_failed(e.to_string()))?;
-    tokio::fs::rename(&temp_path, &path)
-        .await
-        .map_err(|e| {
-            let temp_path_clone = temp_path.clone();
-            tokio::spawn(async move {
-                let _ = tokio::fs::remove_file(&temp_path_clone).await;
-            });
-            ApiError::file_write_failed(e.to_string())
-        })?;
+    tokio::fs::rename(&temp_path, &path).await.map_err(|e| {
+        let temp_path_clone = temp_path.clone();
+        tokio::spawn(async move {
+            let _ = tokio::fs::remove_file(&temp_path_clone).await;
+        });
+        ApiError::file_write_failed(e.to_string())
+    })?;
 
     tracing::info!("文件已编辑: {} (替换了 1 处)", req.path);
 
@@ -412,7 +427,11 @@ pub async fn edit_file(
 }
 
 /// 递归构建文件树
-fn build_file_tree(path: &Path, max_depth: usize, current_depth: usize) -> Result<FileTreeNode, ApiError> {
+fn build_file_tree(
+    path: &Path,
+    max_depth: usize,
+    current_depth: usize,
+) -> Result<FileTreeNode, ApiError> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -452,7 +471,8 @@ fn build_file_tree(path: &Path, max_depth: usize, current_depth: usize) -> Resul
                         continue;
                     }
 
-                    if let Ok(child) = build_file_tree(&entry.path(), max_depth, current_depth + 1) {
+                    if let Ok(child) = build_file_tree(&entry.path(), max_depth, current_depth + 1)
+                    {
                         entries.push(child);
                     }
                 }

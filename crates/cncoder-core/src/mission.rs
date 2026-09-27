@@ -46,7 +46,6 @@ pub enum MissionStatus {
     Cancelled,
 }
 
-
 impl std::fmt::Display for MissionStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -131,7 +130,10 @@ pub fn create(session_id: &str, objective: impl Into<String>) -> Mission {
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let reg = reg.as_mut().unwrap();
     reg.insert(session_id.to_string(), mission.clone());
-    info!("使命已创建: session={}, objective={}", session_id, mission.objective);
+    info!(
+        "使命已创建: session={}, objective={}",
+        session_id, mission.objective
+    );
     mission
 }
 

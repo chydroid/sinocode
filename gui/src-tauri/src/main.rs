@@ -8,8 +8,7 @@ fn main() {
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_default();
-    let _ = dotenvy::from_filename_override(
-        std::path::Path::new(&home).join(".cncoder").join(".env"),
-    );
+    let _ =
+        dotenvy::from_filename_override(std::path::Path::new(&home).join(".cncoder").join(".env"));
     cncoder_gui_lib::run()
 }

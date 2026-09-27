@@ -98,7 +98,10 @@ impl SlashCommandCompleter {
 
     /// 获取所有候选命令（内置 + 自定义），已去重
     fn all_candidates(&self) -> Vec<String> {
-        let mut cmds: Vec<String> = BUILTIN_COMMANDS.iter().map(|(c, _)| c.to_string()).collect();
+        let mut cmds: Vec<String> = BUILTIN_COMMANDS
+            .iter()
+            .map(|(c, _)| c.to_string())
+            .collect();
         let custom = self.custom_commands.borrow();
         for name in custom.iter() {
             let full = format!("/{}", name);

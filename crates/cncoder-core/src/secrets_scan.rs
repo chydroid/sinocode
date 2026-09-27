@@ -137,7 +137,10 @@ fn get_patterns() -> &'static Vec<SecretPattern> {
             // AWS Secret Access Key: 40 字符的 base64
             SecretPattern {
                 secret_type: SecretType::AwsSecretAccessKey,
-                pattern: Regex::new(r#"(?i)aws_secret_access_key\s*[:=]\s*['"]?[A-Za-z0-9/+=]{40}['"]?"#).unwrap(),
+                pattern: Regex::new(
+                    r#"(?i)aws_secret_access_key\s*[:=]\s*['"]?[A-Za-z0-9/+=]{40}['"]?"#,
+                )
+                .unwrap(),
             },
             // GitHub Token: ghp_/gho_/ghu_/ghs_/ghr_ 开头
             SecretPattern {
@@ -177,33 +180,41 @@ fn get_patterns() -> &'static Vec<SecretPattern> {
             // JWT: eyJ 开头的三段式
             SecretPattern {
                 secret_type: SecretType::Jwt,
-                pattern: Regex::new(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").unwrap(),
+                pattern: Regex::new(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+                    .unwrap(),
             },
             // PEM 私钥
             SecretPattern {
                 secret_type: SecretType::PrivateKey,
-                pattern: Regex::new(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----").unwrap(),
+                pattern: Regex::new(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")
+                    .unwrap(),
             },
             // Bearer Token
             SecretPattern {
                 secret_type: SecretType::BearerToken,
-                pattern: Regex::new(r"(?i)bearer\s+[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").unwrap(),
+                pattern: Regex::new(r"(?i)bearer\s+[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+                    .unwrap(),
             },
             // 数据库连接字符串: mongodb://、postgres://、mysql:// 中包含密码
             SecretPattern {
                 secret_type: SecretType::DatabaseConnectionString,
-                pattern: Regex::new(r"(?i)(?:mongodb|postgres|mysql|redis)://[^:]+:[^@]+@").unwrap(),
+                pattern: Regex::new(r"(?i)(?:mongodb|postgres|mysql|redis)://[^:]+:[^@]+@")
+                    .unwrap(),
             },
             // === 低特定性模式（最后匹配） ===
             // 通用 API Key: api_key=, apikey=, key= 后跟引号字符串
             SecretPattern {
                 secret_type: SecretType::GenericApiKey,
-                pattern: Regex::new(r#"(?i)(?:api_key|apikey|api-key)\s*[:=]\s*['"]([A-Za-z0-9_-]{16,})['"]"#).unwrap(),
+                pattern: Regex::new(
+                    r#"(?i)(?:api_key|apikey|api-key)\s*[:=]\s*['"]([A-Za-z0-9_-]{16,})['"]"#,
+                )
+                .unwrap(),
             },
             // 硬编码密码: password=, passwd=, pwd= 后跟引号字符串
             SecretPattern {
                 secret_type: SecretType::HardcodedPassword,
-                pattern: Regex::new(r#"(?i)(?:password|passwd|pwd)\s*[:=]\s*['"]([^'"]{4,})['"]"#).unwrap(),
+                pattern: Regex::new(r#"(?i)(?:password|passwd|pwd)\s*[:=]\s*['"]([^'"]{4,})['"]"#)
+                    .unwrap(),
             },
         ]
     })
@@ -286,10 +297,7 @@ pub fn format_findings(findings: &[SecretFinding]) -> Option<String> {
     }
 
     let mut output = String::new();
-    output.push_str(&format!(
-        "⚠️  检测到 {} 个潜在密钥泄露：\n",
-        findings.len()
-    ));
+    output.push_str(&format!("⚠️  检测到 {} 个潜在密钥泄露：\n", findings.len()));
 
     for f in findings {
         output.push_str(&format!(
@@ -412,7 +420,10 @@ pub fn format_tool_args_warning(findings: &[SecretFinding]) -> Option<String> {
     }
 
     if findings.len() > 10 {
-        output.push_str(&format!("  ... 还有 {} 个发现未显示\n", findings.len() - 10));
+        output.push_str(&format!(
+            "  ... 还有 {} 个发现未显示\n",
+            findings.len() - 10
+        ));
     }
 
     output.push_str("\n建议将密钥移到环境变量中，避免通过工具参数直接传递。");
@@ -470,9 +481,12 @@ mod tests {
 
     #[test]
     fn test_scan_openai_key() {
-        let code = "const key = \"sk-1234567890abcdefghijklmnopqrstuvwxyz1234567890ABCDEFGHIJKLMNOP\"";
+        let code =
+            "const key = \"sk-1234567890abcdefghijklmnopqrstuvwxyz1234567890ABCDEFGHIJKLMNOP\"";
         let findings = scan_text(code);
-        let has_openai = findings.iter().any(|f| f.secret_type == SecretType::OpenAiApiKey);
+        let has_openai = findings
+            .iter()
+            .any(|f| f.secret_type == SecretType::OpenAiApiKey);
         assert!(has_openai, "应检测到 OpenAI API Key");
     }
 
@@ -481,7 +495,10 @@ mod tests {
         let code = "url = \"mongodb://user:password123@localhost:27017/db\"";
         let findings = scan_text(code);
         assert!(!findings.is_empty());
-        assert_eq!(findings[0].secret_type, SecretType::DatabaseConnectionString);
+        assert_eq!(
+            findings[0].secret_type,
+            SecretType::DatabaseConnectionString
+        );
     }
 
     #[test]
@@ -568,7 +585,9 @@ mod tests {
         });
         let findings = scan_tool_arguments("run_command", &args);
         assert!(!findings.is_empty(), "应检测到 AWS Access Key");
-        assert!(findings.iter().any(|f| f.secret_type == SecretType::AwsAccessKeyId));
+        assert!(findings
+            .iter()
+            .any(|f| f.secret_type == SecretType::AwsAccessKeyId));
     }
 
     #[test]
@@ -577,7 +596,9 @@ mod tests {
             "command": "git remote add origin https://ghp_1234567890abcdefghijklmnopqrstuvwxyz@github.com/user/repo.git"
         });
         let findings = scan_tool_arguments("run_command", &args);
-        assert!(findings.iter().any(|f| f.secret_type == SecretType::GithubToken));
+        assert!(findings
+            .iter()
+            .any(|f| f.secret_type == SecretType::GithubToken));
     }
 
     #[test]
@@ -586,7 +607,9 @@ mod tests {
             "content": "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA..."
         });
         let findings = scan_tool_arguments("write_file", &args);
-        assert!(findings.iter().any(|f| f.secret_type == SecretType::PrivateKey));
+        assert!(findings
+            .iter()
+            .any(|f| f.secret_type == SecretType::PrivateKey));
         assert!(findings.iter().any(|f| f.severity == Severity::Critical));
     }
 
@@ -639,7 +662,8 @@ mod tests {
     fn test_format_tool_args_warning_with_findings() {
         let findings = vec![SecretFinding {
             secret_type: SecretType::OpenAiApiKey,
-            matched_text: "sk-1234567890abcdefghijklmnopqrstuvwxyz1234567890ABCDEFGHIJKLMNOP".to_string(),
+            matched_text: "sk-1234567890abcdefghijklmnopqrstuvwxyz1234567890ABCDEFGHIJKLMNOP"
+                .to_string(),
             masked_text: "sk-1****NOP".to_string(),
             line_number: 5,
             column: 10,

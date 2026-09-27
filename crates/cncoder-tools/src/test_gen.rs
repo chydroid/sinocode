@@ -90,8 +90,12 @@ pub struct TestGenConfig {
     pub assert_style: Option<String>,
 }
 
-fn default_language() -> String { "auto".to_string() }
-fn default_framework() -> String { "auto".to_string() }
+fn default_language() -> String {
+    "auto".to_string()
+}
+fn default_framework() -> String {
+    "auto".to_string()
+}
 
 impl Default for TestGenConfig {
     fn default() -> Self {
@@ -150,7 +154,10 @@ pub fn default_framework_for_lang(language: &str) -> &'static str {
 
 /// 获取测试文件路径
 pub fn get_test_file_path(source_path: &Path, language: &str) -> PathBuf {
-    let stem = source_path.file_stem().unwrap_or_default().to_string_lossy();
+    let stem = source_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
     let parent = source_path.parent().unwrap_or(Path::new(""));
 
     match language {
@@ -158,25 +165,24 @@ pub fn get_test_file_path(source_path: &Path, language: &str) -> PathBuf {
             // Rust 测试通常内联在源文件中，但也建议独立测试文件
             parent.join(format!("{}_test.rs", stem))
         }
-        "python" => {
-            parent.join(format!("test_{}.py", stem))
-        }
+        "python" => parent.join(format!("test_{}.py", stem)),
         "javascript" | "typescript" => {
-            let ext = source_path.extension().unwrap_or_default().to_string_lossy();
+            let ext = source_path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy();
             parent.join(format!("{}.test.{}", stem, ext))
         }
-        "go" => {
-            parent.join(format!("{}_test.go", stem))
-        }
-        "java" => {
-            parent.join(format!("{}Test.java", stem))
-        }
-        "c" | "cpp" => {
-            parent.join(format!("test_{}.cpp", stem))
-        }
-        _ => {
-            parent.join(format!("test_{}", source_path.file_name().unwrap_or_default().to_string_lossy()))
-        }
+        "go" => parent.join(format!("{}_test.go", stem)),
+        "java" => parent.join(format!("{}Test.java", stem)),
+        "c" | "cpp" => parent.join(format!("test_{}.cpp", stem)),
+        _ => parent.join(format!(
+            "test_{}",
+            source_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        )),
     }
 }
 
@@ -205,7 +211,10 @@ fn extract_rust_functions(source: &str) -> Vec<FunctionSignature> {
 
     for (line_num, line) in source.lines().enumerate() {
         if let Some(caps) = re.captures(line) {
-            let name = caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
+            let name = caps
+                .get(1)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
             // 跳过测试函数本身
             if name.starts_with("test_") || name.contains("_test") {
                 continue;
@@ -252,7 +261,11 @@ fn parse_rust_params(params_str: &str) -> Vec<FunctionParam> {
             let parts: Vec<&str> = p.splitn(2, ':').collect();
             let name = parts[0].trim().trim_start_matches("mut ").to_string();
             let type_name = parts.get(1).map(|t| t.trim().to_string());
-            Some(FunctionParam { name, type_name, default_value: None })
+            Some(FunctionParam {
+                name,
+                type_name,
+                default_value: None,
+            })
         })
         .collect()
 }
@@ -261,12 +274,16 @@ fn parse_rust_params(params_str: &str) -> Vec<FunctionParam> {
 fn extract_python_functions(source: &str) -> Vec<FunctionSignature> {
     let mut functions = Vec::new();
     let re = regex::Regex::new(
-        r"(?m)^\s*(?:async\s+)?def\s+(\w+)\s*\(([^)]*)\)(?:\s*->\s*([^:]+))?\s*:"
-    ).unwrap();
+        r"(?m)^\s*(?:async\s+)?def\s+(\w+)\s*\(([^)]*)\)(?:\s*->\s*([^:]+))?\s*:",
+    )
+    .unwrap();
 
     for (line_num, line) in source.lines().enumerate() {
         if let Some(caps) = re.captures(line) {
-            let name = caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
+            let name = caps
+                .get(1)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
             if name.starts_with("test_") || name.starts_with("_") {
                 continue;
             }
@@ -308,12 +325,20 @@ fn parse_python_params(params_str: &str) -> Vec<FunctionParam> {
                 let type_name = name.split(':').nth(1).map(|s| s.trim().to_string());
                 let name = name.split(':').next().unwrap_or(name).trim().to_string();
                 let default_value = Some(p[eq_pos + 1..].trim().to_string());
-                Some(FunctionParam { name, type_name, default_value })
+                Some(FunctionParam {
+                    name,
+                    type_name,
+                    default_value,
+                })
             } else {
                 let parts: Vec<&str> = p.splitn(2, ':').collect();
                 let name = parts[0].trim().to_string();
                 let type_name = parts.get(1).map(|t| t.trim().to_string());
-                Some(FunctionParam { name, type_name, default_value: None })
+                Some(FunctionParam {
+                    name,
+                    type_name,
+                    default_value: None,
+                })
             }
         })
         .collect()
@@ -329,11 +354,16 @@ fn extract_js_functions(source: &str) -> Vec<FunctionSignature> {
 
     for (line_num, line) in source.lines().enumerate() {
         if let Some(caps) = re.captures(line) {
-            let name = caps.get(1)
+            let name = caps
+                .get(1)
                 .or_else(|| caps.get(2))
                 .map(|m| m.as_str().to_string())
                 .unwrap_or_default();
-            if name.starts_with("test") || name.starts_with("_") || name == "describe" || name == "it" {
+            if name.starts_with("test")
+                || name.starts_with("_")
+                || name == "describe"
+                || name == "it"
+            {
                 continue;
             }
             let params_str = caps.get(3).map(|m| m.as_str()).unwrap_or("");
@@ -347,7 +377,11 @@ fn extract_js_functions(source: &str) -> Vec<FunctionSignature> {
                 signature: line.trim().to_string(),
                 params,
                 return_type,
-                visibility: if line.contains("export") { Some("export".to_string()) } else { None },
+                visibility: if line.contains("export") {
+                    Some("export".to_string())
+                } else {
+                    None
+                },
                 is_async,
                 docstring: None,
                 line: line_num + 1,
@@ -374,12 +408,20 @@ fn parse_js_params(params_str: &str) -> Vec<FunctionParam> {
                 let type_name = name.split(':').nth(1).map(|s| s.trim().to_string());
                 let name = name.split(':').next().unwrap_or(name).trim().to_string();
                 let default_value = Some(p[eq_pos + 1..].trim().to_string());
-                Some(FunctionParam { name, type_name, default_value })
+                Some(FunctionParam {
+                    name,
+                    type_name,
+                    default_value,
+                })
             } else {
                 let parts: Vec<&str> = p.splitn(2, ':').collect();
                 let name = parts[0].trim().to_string();
                 let type_name = parts.get(1).map(|t| t.trim().to_string());
-                Some(FunctionParam { name, type_name, default_value: None })
+                Some(FunctionParam {
+                    name,
+                    type_name,
+                    default_value: None,
+                })
             }
         })
         .collect()
@@ -389,12 +431,16 @@ fn parse_js_params(params_str: &str) -> Vec<FunctionParam> {
 fn extract_go_functions(source: &str) -> Vec<FunctionSignature> {
     let mut functions = Vec::new();
     let re = regex::Regex::new(
-        r"(?m)^\s*func\s+(?:\((\w+)\s+\*?(\w+)\)\s+)?(\w+)\s*\(([^)]*)\)(?:\s*\(?([^){]*)\)?)?"
-    ).unwrap();
+        r"(?m)^\s*func\s+(?:\((\w+)\s+\*?(\w+)\)\s+)?(\w+)\s*\(([^)]*)\)(?:\s*\(?([^){]*)\)?)?",
+    )
+    .unwrap();
 
     for (line_num, line) in source.lines().enumerate() {
         if let Some(caps) = re.captures(line) {
-            let name = caps.get(3).map(|m| m.as_str().to_string()).unwrap_or_default();
+            let name = caps
+                .get(3)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
             if name.starts_with("Test") || name.starts_with("Benchmark") {
                 continue;
             }
@@ -439,10 +485,18 @@ fn parse_go_params(params_str: &str) -> Vec<FunctionParam> {
             if parts.len() == 2 {
                 let name = parts[0].trim().to_string();
                 let type_name = Some(parts[1].trim().to_string());
-                Some(FunctionParam { name, type_name, default_value: None })
+                Some(FunctionParam {
+                    name,
+                    type_name,
+                    default_value: None,
+                })
             } else {
                 let name = parts[0].trim().to_string();
-                Some(FunctionParam { name, type_name: None, default_value: None })
+                Some(FunctionParam {
+                    name,
+                    type_name: None,
+                    default_value: None,
+                })
             }
         })
         .collect()
@@ -457,7 +511,10 @@ fn extract_java_functions(source: &str) -> Vec<FunctionSignature> {
 
     for (line_num, line) in source.lines().enumerate() {
         if let Some(caps) = re.captures(line) {
-            let name = caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
+            let name = caps
+                .get(1)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
             if name.starts_with("test") || name.starts_with("Test") {
                 continue;
             }
@@ -502,10 +559,18 @@ fn parse_java_params(params_str: &str) -> Vec<FunctionParam> {
             if parts.len() == 2 {
                 let type_name = Some(parts[0].trim().to_string());
                 let name = parts[1].trim().to_string();
-                Some(FunctionParam { name, type_name, default_value: None })
+                Some(FunctionParam {
+                    name,
+                    type_name,
+                    default_value: None,
+                })
             } else {
                 let name = parts[0].trim().to_string();
-                Some(FunctionParam { name, type_name: None, default_value: None })
+                Some(FunctionParam {
+                    name,
+                    type_name: None,
+                    default_value: None,
+                })
             }
         })
         .collect()
@@ -539,7 +604,11 @@ pub fn generate_tests(
 }
 
 /// 生成 Rust 测试
-fn generate_rust_tests(functions: &[FunctionSignature], config: &TestGenConfig, module_name: &str) -> String {
+fn generate_rust_tests(
+    functions: &[FunctionSignature],
+    config: &TestGenConfig,
+    module_name: &str,
+) -> String {
     let mut code = String::new();
     code.push_str(&format!("// 自动生成的测试 - {}\n", module_name));
     code.push_str("// 运行: cargo test\n\n");
@@ -568,7 +637,10 @@ fn generate_rust_tests(functions: &[FunctionSignature], config: &TestGenConfig, 
 
         // 生成测试体
         if func.params.is_empty() {
-            code.push_str(&format!("        // TODO: 调用 {}() 并验证结果\n", func.name));
+            code.push_str(&format!(
+                "        // TODO: 调用 {}() 并验证结果\n",
+                func.name
+            ));
             code.push_str(&format!("        // let result = {}();\n", func.name));
         } else {
             code.push_str("        // 准备测试数据\n");
@@ -577,7 +649,11 @@ fn generate_rust_tests(functions: &[FunctionSignature], config: &TestGenConfig, 
                 code.push_str(&format!("        let {} = {};\n", param.name, default_val));
             }
             let args: Vec<String> = func.params.iter().map(|p| p.name.clone()).collect();
-            code.push_str(&format!("        // let result = {}({});\n", func.name, args.join(", ")));
+            code.push_str(&format!(
+                "        // let result = {}({});\n",
+                func.name,
+                args.join(", ")
+            ));
         }
 
         if let Some(ref ret) = func.return_type {
@@ -606,13 +682,22 @@ fn generate_rust_tests(functions: &[FunctionSignature], config: &TestGenConfig, 
 }
 
 /// 生成 Python 测试
-fn generate_python_tests(functions: &[FunctionSignature], config: &TestGenConfig, module_name: &str) -> String {
+fn generate_python_tests(
+    functions: &[FunctionSignature],
+    config: &TestGenConfig,
+    module_name: &str,
+) -> String {
     let mut code = String::new();
     code.push_str(&format!("# 自动生成的测试 - {}\n", module_name));
     code.push_str("# 运行: pytest\n\n");
     code.push_str("import pytest\n");
     if !module_name.is_empty() {
-        code.push_str(&format!("from {} import *\n\n", module_name.replace(['/', '\\'], ".").trim_end_matches(".py")));
+        code.push_str(&format!(
+            "from {} import *\n\n",
+            module_name
+                .replace(['/', '\\'], ".")
+                .trim_end_matches(".py")
+        ));
     }
 
     for func in functions {
@@ -633,7 +718,11 @@ fn generate_python_tests(functions: &[FunctionSignature], config: &TestGenConfig
                 }
             }
             let args: Vec<String> = func.params.iter().map(|p| p.name.clone()).collect();
-            code.push_str(&format!("    # result = {}({})\n", func.name, args.join(", ")));
+            code.push_str(&format!(
+                "    # result = {}({})\n",
+                func.name,
+                args.join(", ")
+            ));
         }
 
         code.push_str("    # TODO: 添加断言\n");
@@ -650,7 +739,12 @@ fn generate_python_tests(functions: &[FunctionSignature], config: &TestGenConfig
 }
 
 /// 生成 JavaScript/TypeScript 测试
-fn generate_js_tests(functions: &[FunctionSignature], config: &TestGenConfig, module_name: &str, language: &str) -> String {
+fn generate_js_tests(
+    functions: &[FunctionSignature],
+    config: &TestGenConfig,
+    module_name: &str,
+    language: &str,
+) -> String {
     let mut code = String::new();
     let _is_ts = language == "typescript";
 
@@ -659,10 +753,19 @@ fn generate_js_tests(functions: &[FunctionSignature], config: &TestGenConfig, mo
 
     if !module_name.is_empty() {
         let cleaned = module_name.replace('\\', "/");
-        let import_path = cleaned.trim_end_matches(".ts").trim_end_matches(".tsx").trim_end_matches(".js");
-        code.push_str(&format!("const {{ {} }} = require('./{}');\n\n",
-            functions.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", "),
-            import_path));
+        let import_path = cleaned
+            .trim_end_matches(".ts")
+            .trim_end_matches(".tsx")
+            .trim_end_matches(".js");
+        code.push_str(&format!(
+            "const {{ {} }} = require('./{}');\n\n",
+            functions
+                .iter()
+                .map(|f| f.name.clone())
+                .collect::<Vec<_>>()
+                .join(", "),
+            import_path
+        ));
     }
 
     for func in functions {
@@ -678,7 +781,11 @@ fn generate_js_tests(functions: &[FunctionSignature], config: &TestGenConfig, mo
                 code.push_str(&format!("    const {} = {};\n", param.name, default_val));
             }
             let args: Vec<String> = func.params.iter().map(|p| p.name.clone()).collect();
-            code.push_str(&format!("    // const result = {}({});\n", func.name, args.join(", ")));
+            code.push_str(&format!(
+                "    // const result = {}({});\n",
+                func.name,
+                args.join(", ")
+            ));
         }
 
         code.push_str("    // TODO: 添加断言\n");
@@ -697,17 +804,28 @@ fn generate_js_tests(functions: &[FunctionSignature], config: &TestGenConfig, mo
 }
 
 /// 生成 Go 测试
-fn generate_go_tests(functions: &[FunctionSignature], config: &TestGenConfig, module_name: &str) -> String {
+fn generate_go_tests(
+    functions: &[FunctionSignature],
+    config: &TestGenConfig,
+    module_name: &str,
+) -> String {
     let mut code = String::new();
     code.push_str(&format!("// 自动生成的测试 - {}\n", module_name));
     code.push_str("// 运行: go test\n\n");
 
-    let pkg = module_name.rsplit('/').next().unwrap_or(module_name).trim_end_matches(".go");
+    let pkg = module_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(module_name)
+        .trim_end_matches(".go");
     code.push_str(&format!("package {}\n\n", pkg));
     code.push_str("import \"testing\"\n\n");
 
     for func in functions {
-        code.push_str(&format!("func Test{}(t *testing.T) {{\n", capitalize_first(&func.name)));
+        code.push_str(&format!(
+            "func Test{}(t *testing.T) {{\n",
+            capitalize_first(&func.name)
+        ));
 
         if func.params.is_empty() {
             code.push_str(&format!("\t// result := {}()\n", func.name));
@@ -718,7 +836,11 @@ fn generate_go_tests(functions: &[FunctionSignature], config: &TestGenConfig, mo
                 code.push_str(&format!("\t{} := {}\n", param.name, default_val));
             }
             let args: Vec<String> = func.params.iter().map(|p| p.name.clone()).collect();
-            code.push_str(&format!("\t// result := {}({})\n", func.name, args.join(", ")));
+            code.push_str(&format!(
+                "\t// result := {}({})\n",
+                func.name,
+                args.join(", ")
+            ));
         }
 
         code.push_str("\t// TODO: 添加断言\n");
@@ -728,7 +850,10 @@ fn generate_go_tests(functions: &[FunctionSignature], config: &TestGenConfig, mo
         code.push_str("}\n\n");
 
         if config.include_edge_cases {
-            code.push_str(&format!("func Test{}EdgeCases(t *testing.T) {{\n", capitalize_first(&func.name)));
+            code.push_str(&format!(
+                "func Test{}EdgeCases(t *testing.T) {{\n",
+                capitalize_first(&func.name)
+            ));
             code.push_str("\t// TODO: 边界条件测试\n");
             code.push_str("}\n\n");
         }
@@ -737,10 +862,18 @@ fn generate_go_tests(functions: &[FunctionSignature], config: &TestGenConfig, mo
 }
 
 /// 生成 Java 测试
-fn generate_java_tests(functions: &[FunctionSignature], config: &TestGenConfig, module_name: &str) -> String {
+fn generate_java_tests(
+    functions: &[FunctionSignature],
+    config: &TestGenConfig,
+    module_name: &str,
+) -> String {
     let class_name = module_name
-        .rsplit('/').next().unwrap_or(module_name)
-        .rsplit('\\').next().unwrap_or(module_name)
+        .rsplit('/')
+        .next()
+        .unwrap_or(module_name)
+        .rsplit('\\')
+        .next()
+        .unwrap_or(module_name)
         .trim_end_matches(".java");
 
     let mut code = String::new();
@@ -752,7 +885,10 @@ fn generate_java_tests(functions: &[FunctionSignature], config: &TestGenConfig, 
 
     for func in functions {
         code.push_str("    @Test\n");
-        code.push_str(&format!("    void test{}() {{\n", capitalize_first(&func.name)));
+        code.push_str(&format!(
+            "    void test{}() {{\n",
+            capitalize_first(&func.name)
+        ));
 
         if func.params.is_empty() {
             code.push_str(&format!("        // var result = {}();\n", func.name));
@@ -760,12 +896,19 @@ fn generate_java_tests(functions: &[FunctionSignature], config: &TestGenConfig, 
             code.push_str("        // 准备测试数据\n");
             for param in &func.params {
                 let default_val = default_value_for_type(param.type_name.as_deref(), "java");
-                code.push_str(&format!("        {} {} = {};\n",
+                code.push_str(&format!(
+                    "        {} {} = {};\n",
                     param.type_name.as_deref().unwrap_or("var"),
-                    param.name, default_val));
+                    param.name,
+                    default_val
+                ));
             }
             let args: Vec<String> = func.params.iter().map(|p| p.name.clone()).collect();
-            code.push_str(&format!("        // var result = {}({});\n", func.name, args.join(", ")));
+            code.push_str(&format!(
+                "        // var result = {}({});\n",
+                func.name,
+                args.join(", ")
+            ));
         }
 
         code.push_str("        // TODO: 添加断言\n");
@@ -774,7 +917,10 @@ fn generate_java_tests(functions: &[FunctionSignature], config: &TestGenConfig, 
 
         if config.include_edge_cases {
             code.push_str("    @Test\n");
-            code.push_str(&format!("    void test{}EdgeCases() {{\n", capitalize_first(&func.name)));
+            code.push_str(&format!(
+                "    void test{}EdgeCases() {{\n",
+                capitalize_first(&func.name)
+            ));
             code.push_str("        // TODO: 边界条件测试\n");
             code.push_str("    }\n\n");
         }
@@ -816,7 +962,8 @@ fn default_value_for_type(type_name: Option<&str>, language: &str) -> String {
     let t = type_name.unwrap_or("unknown");
     match language {
         "rust" => match t {
-            "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" | "f32" | "f64" => "0".to_string(),
+            "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
+            | "f32" | "f64" => "0".to_string(),
             "bool" => "false".to_string(),
             "String" | "&str" | "&'static str" => "String::from(\"test\")".to_string(),
             "Vec" | "&[u8]" => "vec![]".to_string(),
@@ -852,7 +999,8 @@ fn default_value_for_type(type_name: Option<&str>, language: &str) -> String {
             _ => "null".to_string(),
         },
         "go" => match t {
-            "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "float32" | "float64" => "0".to_string(),
+            "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16"
+            | "uint32" | "uint64" | "float32" | "float64" => "0".to_string(),
             "bool" => "false".to_string(),
             "string" => "\"test\"".to_string(),
             "[]byte" => "[]byte{}".to_string(),
@@ -860,7 +1008,8 @@ fn default_value_for_type(type_name: Option<&str>, language: &str) -> String {
             _ => "nil".to_string(),
         },
         "java" => match t {
-            "int" | "Integer" | "long" | "Long" | "short" | "Short" | "byte" | "Byte" | "float" | "Float" | "double" | "Double" => "0".to_string(),
+            "int" | "Integer" | "long" | "Long" | "short" | "Short" | "byte" | "Byte" | "float"
+            | "Float" | "double" | "Double" => "0".to_string(),
             "boolean" | "Boolean" => "false".to_string(),
             "String" => "\"test\"".to_string(),
             "List" | "ArrayList" => "new ArrayList<>()".to_string(),
@@ -1004,21 +1153,27 @@ func (s *Server) Start(port int) error {
 
     #[test]
     fn test_generate_rust_tests() {
-        let funcs = vec![
-            FunctionSignature {
-                name: "add".to_string(),
-                signature: "pub fn add(a: i32, b: i32) -> i32".to_string(),
-                params: vec![
-                    FunctionParam { name: "a".to_string(), type_name: Some("i32".to_string()), default_value: None },
-                    FunctionParam { name: "b".to_string(), type_name: Some("i32".to_string()), default_value: None },
-                ],
-                return_type: Some("i32".to_string()),
-                visibility: Some("pub".to_string()),
-                is_async: false,
-                docstring: None,
-                line: 1,
-            },
-        ];
+        let funcs = vec![FunctionSignature {
+            name: "add".to_string(),
+            signature: "pub fn add(a: i32, b: i32) -> i32".to_string(),
+            params: vec![
+                FunctionParam {
+                    name: "a".to_string(),
+                    type_name: Some("i32".to_string()),
+                    default_value: None,
+                },
+                FunctionParam {
+                    name: "b".to_string(),
+                    type_name: Some("i32".to_string()),
+                    default_value: None,
+                },
+            ],
+            return_type: Some("i32".to_string()),
+            visibility: Some("pub".to_string()),
+            is_async: false,
+            docstring: None,
+            line: 1,
+        }];
         let config = TestGenConfig::default();
         let code = generate_tests(&funcs, "rust", &config, "math");
         assert!(code.contains("fn test_add()"));
@@ -1028,20 +1183,20 @@ func (s *Server) Start(port int) error {
 
     #[test]
     fn test_generate_python_tests() {
-        let funcs = vec![
-            FunctionSignature {
-                name: "greet".to_string(),
-                signature: "def greet(name: str) -> str:".to_string(),
-                params: vec![
-                    FunctionParam { name: "name".to_string(), type_name: Some("str".to_string()), default_value: None },
-                ],
-                return_type: Some("str".to_string()),
-                visibility: None,
-                is_async: false,
-                docstring: None,
-                line: 1,
-            },
-        ];
+        let funcs = vec![FunctionSignature {
+            name: "greet".to_string(),
+            signature: "def greet(name: str) -> str:".to_string(),
+            params: vec![FunctionParam {
+                name: "name".to_string(),
+                type_name: Some("str".to_string()),
+                default_value: None,
+            }],
+            return_type: Some("str".to_string()),
+            visibility: None,
+            is_async: false,
+            docstring: None,
+            line: 1,
+        }];
         let config = TestGenConfig::default();
         let code = generate_tests(&funcs, "python", &config, "greeter");
         assert!(code.contains("def test_greet():"));
@@ -1050,21 +1205,27 @@ func (s *Server) Start(port int) error {
 
     #[test]
     fn test_generate_go_tests() {
-        let funcs = vec![
-            FunctionSignature {
-                name: "Add".to_string(),
-                signature: "func Add(a int, b int) int".to_string(),
-                params: vec![
-                    FunctionParam { name: "a".to_string(), type_name: Some("int".to_string()), default_value: None },
-                    FunctionParam { name: "b".to_string(), type_name: Some("int".to_string()), default_value: None },
-                ],
-                return_type: Some("int".to_string()),
-                visibility: Some("exported".to_string()),
-                is_async: false,
-                docstring: None,
-                line: 1,
-            },
-        ];
+        let funcs = vec![FunctionSignature {
+            name: "Add".to_string(),
+            signature: "func Add(a int, b int) int".to_string(),
+            params: vec![
+                FunctionParam {
+                    name: "a".to_string(),
+                    type_name: Some("int".to_string()),
+                    default_value: None,
+                },
+                FunctionParam {
+                    name: "b".to_string(),
+                    type_name: Some("int".to_string()),
+                    default_value: None,
+                },
+            ],
+            return_type: Some("int".to_string()),
+            visibility: Some("exported".to_string()),
+            is_async: false,
+            docstring: None,
+            line: 1,
+        }];
         let config = TestGenConfig::default();
         let code = generate_tests(&funcs, "go", &config, "math");
         assert!(code.contains("func TestAdd(t *testing.T)"));
@@ -1102,7 +1263,8 @@ func (s *Server) Start(port int) error {
     #[test]
     fn test_incremental_generation() {
         // 测试增量模式：已有测试的函数不应再生成
-        let funcs = [FunctionSignature {
+        let funcs = [
+            FunctionSignature {
                 name: "add".to_string(),
                 signature: "fn add(a: i32, b: i32) -> i32".to_string(),
                 params: vec![],
@@ -1121,9 +1283,11 @@ func (s *Server) Start(port int) error {
                 is_async: false,
                 docstring: None,
                 line: 5,
-            }];
+            },
+        ];
         let existing = ["test_add".to_string()];
-        let new_funcs: Vec<_> = funcs.iter()
+        let new_funcs: Vec<_> = funcs
+            .iter()
             .filter(|f| !existing.contains(&format!("test_{}", f.name)))
             .collect();
         assert_eq!(new_funcs.len(), 1);

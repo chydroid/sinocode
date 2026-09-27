@@ -105,7 +105,11 @@ pub struct BatchProgress {
 
 impl BatchProgress {
     /// 创建新的批量进度
-    pub fn new(session_id: impl Into<String>, tool_call_id: impl Into<String>, total: usize) -> Self {
+    pub fn new(
+        session_id: impl Into<String>,
+        tool_call_id: impl Into<String>,
+        total: usize,
+    ) -> Self {
         Self {
             session_id: session_id.into(),
             tool_call_id: tool_call_id.into(),
@@ -130,7 +134,13 @@ impl BatchProgress {
     }
 
     /// 更新子调用状态
-    pub fn update_subcall(&mut self, index: usize, state: BatchSubcallState, output: Option<String>, error: Option<String>) {
+    pub fn update_subcall(
+        &mut self,
+        index: usize,
+        state: BatchSubcallState,
+        output: Option<String>,
+        error: Option<String>,
+    ) {
         if let Some(subcall) = self.subcalls.iter_mut().find(|s| s.index == index) {
             subcall.state = state;
             if let Some(o) = output {
@@ -155,8 +165,16 @@ impl BatchProgress {
 
     /// 重新计算统计
     fn recalculate(&mut self) {
-        self.succeeded = self.subcalls.iter().filter(|s| s.state == BatchSubcallState::Succeeded).count();
-        self.failed = self.subcalls.iter().filter(|s| s.state == BatchSubcallState::Failed).count();
+        self.succeeded = self
+            .subcalls
+            .iter()
+            .filter(|s| s.state == BatchSubcallState::Succeeded)
+            .count();
+        self.failed = self
+            .subcalls
+            .iter()
+            .filter(|s| s.state == BatchSubcallState::Failed)
+            .count();
         // R13-BATCH-1 修复：Cancelled 未计入 completed。原实现下若子调用被取消，
         // is_finished 永远无法达成（completed < total），且被取消的子调用也不再
         // 出现在 next_ready_operations 的候选里，导致整个 batch 陷入"不再推进、
@@ -172,7 +190,9 @@ impl BatchProgress {
 
     /// 格式化进度条
     pub fn progress_bar(&self, width: usize) -> String {
-        let filled = (self.completed * width).checked_div(self.total).unwrap_or(0);
+        let filled = (self.completed * width)
+            .checked_div(self.total)
+            .unwrap_or(0);
         let empty = width.saturating_sub(filled);
         format!(
             "[{}{}] {}/{} ({:.0}%)",
@@ -371,7 +391,9 @@ impl BatchExecutor {
 
     /// 获取下一个可执行的操作（考虑依赖关系）
     pub fn next_ready_operations(&self) -> Vec<&BatchOperation> {
-        let completed_indices: Vec<usize> = self.progress.subcalls
+        let completed_indices: Vec<usize> = self
+            .progress
+            .subcalls
             .iter()
             .filter(|s| s.state == BatchSubcallState::Succeeded)
             .map(|s| s.index)
@@ -382,11 +404,16 @@ impl BatchExecutor {
             .filter(|op| {
                 // 尚未完成或失败
                 let subcall = self.progress.subcalls.iter().find(|s| s.index == op.index);
-                matches!(subcall.map(|s| s.state), Some(BatchSubcallState::Running) | None)
+                matches!(
+                    subcall.map(|s| s.state),
+                    Some(BatchSubcallState::Running) | None
+                )
             })
             .filter(|op| {
                 // 所有依赖已完成
-                op.depends_on.iter().all(|dep| completed_indices.contains(dep))
+                op.depends_on
+                    .iter()
+                    .all(|dep| completed_indices.contains(dep))
             })
             .collect()
     }
@@ -553,12 +580,7 @@ mod tests {
                 depends_on: vec![0],
             },
         ];
-        let executor = BatchExecutor::new(
-            "sess_1",
-            "batch_1",
-            BatchConfig::default(),
-            operations,
-        );
+        let executor = BatchExecutor::new("sess_1", "batch_1", BatchConfig::default(), operations);
         assert_eq!(executor.operations().len(), 2);
         assert_eq!(executor.progress().total, 2);
         assert!(!executor.is_finished());
@@ -589,12 +611,7 @@ mod tests {
                 depends_on: vec![],
             },
         ];
-        let executor = BatchExecutor::new(
-            "sess_1",
-            "batch_1",
-            BatchConfig::default(),
-            operations,
-        );
+        let executor = BatchExecutor::new("sess_1", "batch_1", BatchConfig::default(), operations);
         let ready = executor.next_ready_operations();
         // 操作 0 和 2 没有依赖，应该可以执行；操作 1 依赖 0
         assert_eq!(ready.len(), 2);

@@ -119,10 +119,7 @@ async fn compat_line_ending_crlf_lf() {
     );
 
     let result = executor
-        .execute(
-            "read_file",
-            &serde_json::json!({"file_path": "crlf.txt"}),
-        )
+        .execute("read_file", &serde_json::json!({"file_path": "crlf.txt"}))
         .await
         .unwrap();
     assert!(result.success);
@@ -140,10 +137,7 @@ async fn compat_windows_command() {
     );
 
     let result = executor
-        .execute(
-            "run_command",
-            &serde_json::json!({"command": "whoami"}),
-        )
+        .execute("run_command", &serde_json::json!({"command": "whoami"}))
         .await
         .unwrap();
     assert!(result.success, "Windows whoami 失败: {:?}", result.error);

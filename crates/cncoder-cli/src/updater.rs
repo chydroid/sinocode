@@ -183,11 +183,7 @@ impl UpdateChecker {
 
                 match check_for_updates(&current_version).await {
                     Ok(Some(release)) => {
-                        tracing::info!(
-                            "发现新版本: {} -> {}",
-                            current_version,
-                            release.version
-                        );
+                        tracing::info!("发现新版本: {} -> {}", current_version, release.version);
 
                         if let Some(ref cb) = on_update_available {
                             cb(release.clone());
@@ -269,8 +265,8 @@ pub fn is_newer_version(b: &str, a: &str) -> bool {
             }
             // 比较 pre-release 标签
             match (b_pre, a_pre) {
-                (None, None) => false, // 相等
-                (None, Some(_)) => true, // b 是正式版，a 是预发布版，b > a
+                (None, None) => false,    // 相等
+                (None, Some(_)) => true,  // b 是正式版，a 是预发布版，b > a
                 (Some(_), None) => false, // b 是预发布版，a 是正式版，b < a
                 (Some(bp), Some(ap)) => {
                     // 预发布版本比较：按字母序
@@ -334,14 +330,8 @@ fn parse_semver(version: &str) -> Option<(u32, u32, u32, Option<String>)> {
 
 /// 简单的版本比较（按数字部分逐段比较）
 fn compare_versions_simple(latest: &str, current: &str) -> bool {
-    let latest_parts: Vec<u32> = latest
-        .split('.')
-        .filter_map(|s| s.parse().ok())
-        .collect();
-    let current_parts: Vec<u32> = current
-        .split('.')
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    let latest_parts: Vec<u32> = latest.split('.').filter_map(|s| s.parse().ok()).collect();
+    let current_parts: Vec<u32> = current.split('.').filter_map(|s| s.parse().ok()).collect();
 
     let max_len = latest_parts.len().max(current_parts.len());
     let mut latest_extended = latest_parts.clone();
@@ -427,18 +417,9 @@ pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<R
             if compare_versions_simple(latest_version, current_version) {
                 Ok(Some(ReleaseInfo {
                     version: latest_version.to_string(),
-                    tag: release["tag_name"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string(),
-                    url: release["html_url"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string(),
-                    notes: release["body"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string(),
+                    tag: release["tag_name"].as_str().unwrap_or("").to_string(),
+                    url: release["html_url"].as_str().unwrap_or("").to_string(),
+                    notes: release["body"].as_str().unwrap_or("").to_string(),
                     assets,
                 }))
             } else {
@@ -495,9 +476,7 @@ pub async fn check_for_updates_with_url(
                 .filter_map(|a| {
                     Some(AssetInfo {
                         name: a["name"].as_str()?.to_string(),
-                        browser_download_url: a["browser_download_url"]
-                            .as_str()?
-                            .to_string(),
+                        browser_download_url: a["browser_download_url"].as_str()?.to_string(),
                         size: a["size"].as_u64().unwrap_or(0),
                     })
                 })
@@ -508,18 +487,9 @@ pub async fn check_for_updates_with_url(
     if compare_versions_simple(latest_version, current_version) {
         Ok(Some(ReleaseInfo {
             version: latest_version.to_string(),
-            tag: release["tag_name"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
-            url: release["html_url"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
-            notes: release["body"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
+            tag: release["tag_name"].as_str().unwrap_or("").to_string(),
+            url: release["html_url"].as_str().unwrap_or("").to_string(),
+            notes: release["body"].as_str().unwrap_or("").to_string(),
             assets,
         }))
     } else {
@@ -599,11 +569,11 @@ fn find_platform_asset(release: &ReleaseInfo) -> anyhow::Result<&AssetInfo> {
         let name_lower = asset.name.to_lowercase();
         if (name_lower.ends_with(".exe") || name_lower.contains("cncoder"))
             && !name_lower.ends_with(".sha256")
-                && !name_lower.ends_with(".sha512")
-                && !name_lower.ends_with(".md5")
-            {
-                return Ok(asset);
-            }
+            && !name_lower.ends_with(".sha512")
+            && !name_lower.ends_with(".md5")
+        {
+            return Ok(asset);
+        }
     }
 
     anyhow::bail!(
@@ -672,10 +642,7 @@ async fn download_sha256_checksum(asset: &AssetInfo) -> anyhow::Result<String> {
         .timeout(Duration::from_secs(60))
         .build()?;
 
-    let resp = client
-        .get(&asset.browser_download_url)
-        .send()
-        .await?;
+    let resp = client.get(&asset.browser_download_url).send().await?;
 
     if !resp.status().is_success() {
         anyhow::bail!("下载 SHA256 校验和失败: HTTP {}", resp.status());
@@ -782,9 +749,7 @@ async fn download_asset_with_progress(
     // 仅在 206 时追加；否则一律新建/截断并从 0 开始写入。
     let is_partial = status.as_u16() == 206;
     let (mut file, mut current_bytes) = if is_partial && downloaded_bytes > 0 {
-        let f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&temp_path)?;
+        let f = std::fs::OpenOptions::new().append(true).open(&temp_path)?;
         (f, downloaded_bytes)
     } else {
         let f = std::fs::File::create(&temp_path)?;
@@ -828,7 +793,8 @@ async fn download_asset_with_progress(
         }
 
         // 每 2 秒或每 1MB 记录一次日志
-        if last_log_time.elapsed() >= Duration::from_secs(2) || bytes_since_last_log >= 1024 * 1024 {
+        if last_log_time.elapsed() >= Duration::from_secs(2) || bytes_since_last_log >= 1024 * 1024
+        {
             tracing::debug!(
                 "下载进度: {:.1}% ({}/{}) - {:.1} MB/s",
                 progress.percentage,
@@ -1072,10 +1038,7 @@ mod tests {
         );
 
         // build metadata
-        assert_eq!(
-            parse_semver("1.0.0+20130313144700"),
-            Some((1, 0, 0, None))
-        );
+        assert_eq!(parse_semver("1.0.0+20130313144700"), Some((1, 0, 0, None)));
 
         // 无效版本
         assert_eq!(parse_semver("abc"), None);
@@ -1316,10 +1279,9 @@ mod tests {
 
     #[test]
     fn test_update_checker_on_update_callback() {
-        let checker = UpdateChecker::new("1.0.0")
-            .on_update(|_release| {
-                // 回调被调用
-            });
+        let checker = UpdateChecker::new("1.0.0").on_update(|_release| {
+            // 回调被调用
+        });
         assert!(checker.on_update_available.is_some());
     }
 

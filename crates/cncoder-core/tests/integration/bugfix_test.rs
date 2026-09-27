@@ -41,10 +41,7 @@ enum SseEvent {
     Error { message: String },
     /// 命令输出流式事件（Bug 4 修复新增）
     #[serde(rename = "command_output")]
-    CommandOutput {
-        stream_type: String,
-        line: String,
-    },
+    CommandOutput { stream_type: String, line: String },
 }
 
 // =============================================================================
@@ -79,7 +76,10 @@ fn test_run_command_timeout_parameter_parsing() {
         .get("timeout_ms")
         .and_then(|v| v.as_u64())
         .unwrap_or(30_000);
-    assert_eq!(default_timeout, 30_000, "未指定 timeout_ms 时应使用默认值 30000");
+    assert_eq!(
+        default_timeout, 30_000,
+        "未指定 timeout_ms 时应使用默认值 30000"
+    );
 }
 
 /// 验证 ToolContext 中的 command_timeout_secs 字段存在且生效
@@ -264,10 +264,7 @@ fn test_sse_event_has_command_output_variant() {
         json.contains("\"type\":\"command_output\""),
         "CommandOutput 序列化后 type 应为 command_output"
     );
-    assert!(
-        json.contains("stdout"),
-        "CommandOutput 应包含 stream_type"
-    );
+    assert!(json.contains("stdout"), "CommandOutput 应包含 stream_type");
     assert!(
         json.contains("hello world"),
         "CommandOutput 应包含 line 内容"
@@ -334,10 +331,7 @@ fn test_sse_event_all_variants_roundtrip() {
         let json = serde_json::to_string(event).unwrap();
         let deserialized: SseEvent = serde_json::from_str(&json).unwrap();
         let re_json = serde_json::to_string(&deserialized).unwrap();
-        assert_eq!(
-            json, re_json,
-            "SseEvent 序列化-反序列化往返应一致"
-        );
+        assert_eq!(json, re_json, "SseEvent 序列化-反序列化往返应一致");
     }
 }
 
@@ -373,7 +367,11 @@ async fn test_task_tool_returns_failure() {
         )
         .await;
 
-    assert!(result.is_err(), "task 不在注册表，执行器应返回 Err: {:?}", result);
+    assert!(
+        result.is_err(),
+        "task 不在注册表，执行器应返回 Err: {:?}",
+        result
+    );
     let msg = format!("{}", result.unwrap_err());
     assert!(msg.contains("工具不存在"), "应提示工具不存在: {}", msg);
     assert!(
@@ -405,10 +403,7 @@ async fn test_task_tool_missing_required_args() {
     assert!(msg.contains("工具不存在"), "应提示工具不存在: {}", msg);
 
     let result = executor
-        .execute(
-            "task",
-            &serde_json::json!({"description": "test task"}),
-        )
+        .execute("task", &serde_json::json!({"description": "test task"}))
         .await;
     assert!(result.is_err(), "旧名 task 应被拒绝，与参数无关");
     let msg = format!("{}", result.unwrap_err());
@@ -441,10 +436,7 @@ async fn test_mcp_tool_blocked_in_plan_mode() {
 
     // 尝试在 Plan Mode 下执行 MCP 工具
     let result = executor
-        .execute(
-            "mcp__server__tool",
-            &serde_json::json!({"arg": "value"}),
-        )
+        .execute("mcp__server__tool", &serde_json::json!({"arg": "value"}))
         .await;
 
     assert!(result.is_err(), "Plan Mode 下 MCP 工具应被阻止");
@@ -480,10 +472,7 @@ async fn test_low_risk_tool_allowed_in_plan_mode() {
 
     // 低风险工具（如 read_file）在 Plan Mode 下应可执行
     let result = executor
-        .execute(
-            "read_file",
-            &serde_json::json!({"file_path": "test.txt"}),
-        )
+        .execute("read_file", &serde_json::json!({"file_path": "test.txt"}))
         .await;
 
     assert!(
@@ -637,10 +626,7 @@ fn test_fuzzy_mapping_performance_linear() {
     let normalized = normalize_whitespace(&original);
 
     // 规范化后应比原始短（去除了缩进）
-    assert!(
-        normalized.len() < original.len(),
-        "规范化后应比原始短"
-    );
+    assert!(normalized.len() < original.len(), "规范化后应比原始短");
 
     // 如果实现是 O(n)，这个操作应在合理时间内完成
     // 使用 Vec<char> 预收集，避免 chars().nth() 的 O(n²) 开销
@@ -685,10 +671,7 @@ fn test_fuzzy_mapping_performance_linear() {
         "Vec<char> 实现应在合理时间内完成，实际: {:?}",
         elapsed
     );
-    assert!(
-        mapping_count > 0,
-        "应产生有效的位置映射"
-    );
+    assert!(mapping_count > 0, "应产生有效的位置映射");
 }
 
 /// 验证 edit_file 的模糊匹配功能（端到端测试）
@@ -698,11 +681,7 @@ async fn test_edit_file_fuzzy_match_end_to_end() {
     let file_path = tmp.path().join("fuzzy.txt");
 
     // 写入带缩进的代码
-    std::fs::write(
-        &file_path,
-        "  fn main() {\n    println!(\"hello\");\n  }",
-    )
-    .unwrap();
+    std::fs::write(&file_path, "  fn main() {\n    println!(\"hello\");\n  }").unwrap();
 
     let registry = Arc::new(ToolRegistry::default());
     let context = ToolContext {
@@ -726,20 +705,10 @@ async fn test_edit_file_fuzzy_match_end_to_end() {
         )
         .await;
 
-    assert!(
-        result.is_ok(),
-        "模糊匹配应成功: {:?}",
-        result
-    );
+    assert!(result.is_ok(), "模糊匹配应成功: {:?}", result);
 
     // 验证文件内容已更新
     let content = std::fs::read_to_string(&file_path).unwrap();
-    assert!(
-        content.contains("world"),
-        "文件内容应包含 world"
-    );
-    assert!(
-        !content.contains("hello"),
-        "文件内容不应再包含 hello"
-    );
+    assert!(content.contains("world"), "文件内容应包含 world");
+    assert!(!content.contains("hello"), "文件内容不应再包含 hello");
 }

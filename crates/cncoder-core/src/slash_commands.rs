@@ -279,7 +279,11 @@ pub struct SlashCommandResult {
 ///
 /// 根据命令类型和参数，生成结构化的提示词。
 /// 借鉴 GitHub Copilot 的斜杠命令：每个命令有专门的提示模板。
-pub fn build_prompt(command: &SlashCommand, args: &str, code_context: Option<&str>) -> SlashCommandResult {
+pub fn build_prompt(
+    command: &SlashCommand,
+    args: &str,
+    code_context: Option<&str>,
+) -> SlashCommandResult {
     let (prompt, context_files) = match command {
         SlashCommand::Tests => build_tests_prompt(args, code_context),
         SlashCommand::Docs => build_docs_prompt(args, code_context),
@@ -301,26 +305,21 @@ pub fn build_prompt(command: &SlashCommand, args: &str, code_context: Option<&st
             "当前会话上下文已清空，可继续输入新问题。".to_string(),
             vec![],
         ),
-        SlashCommand::Save => (
-            "请立即保存当前会话状态到持久化存储。".to_string(),
-            vec![],
-        ),
+        SlashCommand::Save => ("请立即保存当前会话状态到持久化存储。".to_string(), vec![]),
         SlashCommand::Export => (
             "请将当前会话导出为 Markdown 或 JSON 格式。".to_string(),
             vec![],
         ),
         SlashCommand::Rewind => (
-            "列出所有可用检查点，或回滚到指定检查点。无参数时列出检查点，有参数时回滚。".to_string(),
+            "列出所有可用检查点，或回滚到指定检查点。无参数时列出检查点，有参数时回滚。"
+                .to_string(),
             vec![],
         ),
         SlashCommand::Undo => (
             "撤销最近一次写操作（如 edit_file、write_file、delete_file）。".to_string(),
             vec![],
         ),
-        SlashCommand::Redo => (
-            "重做最近一次被撤销的操作，恢复其效果。".to_string(),
-            vec![],
-        ),
+        SlashCommand::Redo => ("重做最近一次被撤销的操作，恢复其效果。".to_string(), vec![]),
         SlashCommand::Verify => build_verify_prompt(args),
         SlashCommand::Test => build_test_prompt(args),
         SlashCommand::Progress => build_progress_prompt(args),
@@ -329,7 +328,12 @@ pub fn build_prompt(command: &SlashCommand, args: &str, code_context: Option<&st
         SlashCommand::Compact => build_compact_prompt(args),
         SlashCommand::Init => build_init_prompt(args),
         SlashCommand::Custom(name) => (
-            format!("执行自定义命令 /{}：\n{}\n{}", name, args, code_context.unwrap_or("")),
+            format!(
+                "执行自定义命令 /{}：\n{}\n{}",
+                name,
+                args,
+                code_context.unwrap_or("")
+            ),
             vec![],
         ),
     };
@@ -646,10 +650,16 @@ fn build_mode_prompt(args: &str) -> (String, Vec<String>) {
         match args.trim() {
             "build" => "切换到 **构建模式**（默认：可读写文件、执行命令）".to_string(),
             "plan" => "切换到 **计划模式**（只读分析：不修改文件、不执行有副作用命令）".to_string(),
-            "compose" => "切换到 **组合模式**（specs-driven 工作流：Spec→Plan→Execute→Review→Verify→Merge）".to_string(),
+            "compose" => {
+                "切换到 **组合模式**（specs-driven 工作流：Spec→Plan→Execute→Review→Verify→Merge）"
+                    .to_string()
+            }
             "review" => "切换到 **审查模式**（代码审查：只读 + 生成评审报告）".to_string(),
             "debug" => "切换到 **调试模式**（系统性诊断：复现→定位→假设→验证→修复）".to_string(),
-            other => format!("未知模式 '{}'，可选：build/plan/compose/review/debug", other),
+            other => format!(
+                "未知模式 '{}'，可选：build/plan/compose/review/debug",
+                other
+            ),
         }
     };
     (prompt, vec![])
@@ -679,7 +689,10 @@ fn build_distill_prompt(args: &str) -> (String, Vec<String>) {
     let prompt = if args.is_empty() {
         "分析当前会话的工具调用序列，发现重复工作流模式并提炼为可复用技能。".to_string()
     } else {
-        format!("分析会话 {} 的工具调用序列，发现重复工作流并提炼为技能。", args)
+        format!(
+            "分析会话 {} 的工具调用序列，发现重复工作流并提炼为技能。",
+            args
+        )
     };
     (prompt, vec![])
 }
@@ -689,13 +702,19 @@ fn build_compose_prompt(args: &str) -> (String, Vec<String>) {
         "显示当前 Compose 工作流状态和当前阶段。".to_string()
     } else {
         match args.trim() {
-            "spec" => "Compose 阶段：定义规格（title, description, acceptance_criteria, constraints）".to_string(),
+            "spec" => {
+                "Compose 阶段：定义规格（title, description, acceptance_criteria, constraints）"
+                    .to_string()
+            }
             "plan" => "Compose 阶段：基于规格制定计划（拆分任务列表）".to_string(),
             "execute" => "Compose 阶段：按计划逐个执行任务".to_string(),
             "review" => "Compose 阶段：审查执行结果".to_string(),
             "verify" => "Compose 阶段：验证是否满足验收标准".to_string(),
             "merge" => "Compose 阶段：合并到主线".to_string(),
-            other => format!("未知 Compose 阶段 '{}'，可选：spec/plan/execute/review/verify/merge", other),
+            other => format!(
+                "未知 Compose 阶段 '{}'，可选：spec/plan/execute/review/verify/merge",
+                other
+            ),
         }
     };
     (prompt, vec![])
@@ -805,10 +824,7 @@ fn build_progress_prompt(_args: &str) -> (String, Vec<String>) {
             let recent = file_activity::recently_modified(sid, 5);
             let ops = file_activity::modifying_ops_count(sid);
             let mut buf = String::new();
-            buf.push_str(&format!(
-                "- 活跃会话：`{}`\n",
-                shorten(sid, 16)
-            ));
+            buf.push_str(&format!("- 活跃会话：`{}`\n", shorten(sid, 16)));
             buf.push_str(&format!("- 修改性操作总数：{}\n", ops));
             buf.push_str(&format!("- 访问过的文件数：{}\n", touched.len()));
             if !recent.is_empty() {
@@ -846,8 +862,12 @@ fn build_progress_prompt(_args: &str) -> (String, Vec<String>) {
                 format!("- 会话 `{}` 暂无决策记录\n", shorten(sid, 16))
             } else {
                 let report = decision_journal::summary_report(sid);
-                format!("- 会话 `{}` 的决策摘要（共 {} 条）：\n```\n{}\n```\n",
-                    shorten(sid, 16), count, report)
+                format!(
+                    "- 会话 `{}` 的决策摘要（共 {} 条）：\n```\n{}\n```\n",
+                    shorten(sid, 16),
+                    count,
+                    report
+                )
             }
         }
     };
@@ -1112,7 +1132,11 @@ pub fn list_commands_with_category() -> Vec<CommandInfo> {
                 SlashCommand::Mode | SlashCommand::Max => "mode",
                 SlashCommand::Clear | SlashCommand::Save | SlashCommand::Export => "utility",
                 SlashCommand::Rewind | SlashCommand::Undo | SlashCommand::Redo => "utility",
-                SlashCommand::Verify | SlashCommand::Test | SlashCommand::Progress | SlashCommand::Cost | SlashCommand::Diagnostics => "workflow",
+                SlashCommand::Verify
+                | SlashCommand::Test
+                | SlashCommand::Progress
+                | SlashCommand::Cost
+                | SlashCommand::Diagnostics => "workflow",
                 SlashCommand::Compact => "utility",
                 SlashCommand::Init => "utility",
                 SlashCommand::Custom(_) => return None,
@@ -1314,7 +1338,11 @@ mod tests {
 
     #[test]
     fn test_build_tests_prompt() {
-        let result = build_prompt(&SlashCommand::Tests, "jest", Some("function add(a, b) { return a + b; }"));
+        let result = build_prompt(
+            &SlashCommand::Tests,
+            "jest",
+            Some("function add(a, b) { return a + b; }"),
+        );
         assert!(result.prompt.contains("jest"));
         assert!(result.prompt.contains("单元测试"));
         assert!(result.prompt.contains("function add"));
@@ -1329,7 +1357,11 @@ mod tests {
 
     #[test]
     fn test_build_fix_prompt_with_error() {
-        let result = build_prompt(&SlashCommand::Fix, "panic: index out of bounds", Some("code here"));
+        let result = build_prompt(
+            &SlashCommand::Fix,
+            "panic: index out of bounds",
+            Some("code here"),
+        );
         assert!(result.prompt.contains("panic: index out of bounds"));
         assert!(result.prompt.contains("根本原因"));
     }
@@ -1705,12 +1737,12 @@ mod tests {
         // 此测试主要验证 detail/all/DETAIL 别名能进入明细分支（不被汇总分支吞掉）。
         for arg in ["detail", "DETAIL", "all", "verbose"] {
             let (prompt, _) = build_cost_prompt(arg);
-            let is_detail_branch = prompt.contains("| Provider |") || prompt.contains("暂无消费记录");
+            let is_detail_branch =
+                prompt.contains("| Provider |") || prompt.contains("暂无消费记录");
             assert!(
                 is_detail_branch,
                 "参数 `{}` 应触发明细分支，实际 prompt: {}",
-                arg,
-                prompt
+                arg, prompt
             );
             // 明细分支的两种结果都不应包含汇总模式的提示文案
             assert!(

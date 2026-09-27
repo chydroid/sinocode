@@ -189,30 +189,9 @@ const VAGUE_TERMS: &[&str] = &[
 
 /// 目标关键词
 const GOAL_KEYWORDS: &[&str] = &[
-    "实现",
-    "创建",
-    "添加",
-    "删除",
-    "修复",
-    "重构",
-    "编写",
-    "生成",
-    "部署",
-    "测试",
-    "配置",
-    "安装",
-    "build",
-    "create",
-    "add",
-    "delete",
-    "remove",
-    "fix",
-    "refactor",
-    "write",
-    "generate",
-    "deploy",
-    "test",
-    "config",
+    "实现", "创建", "添加", "删除", "修复", "重构", "编写", "生成", "部署", "测试", "配置", "安装",
+    "build", "create", "add", "delete", "remove", "fix", "refactor", "write", "generate", "deploy",
+    "test", "config",
 ];
 
 /// 技术栈关键词
@@ -274,7 +253,9 @@ pub fn analyze_clarity(prompt: &str) -> ClarityReport {
     }
 
     // 3. 检查技术栈（仅在提示词较短时才要求）
-    let has_tech = TECH_STACK_KEYWORDS.iter().any(|kw| prompt_lower.contains(kw));
+    let has_tech = TECH_STACK_KEYWORDS
+        .iter()
+        .any(|kw| prompt_lower.contains(kw));
     if !has_tech && word_count < 30 {
         issues.push(ClarityIssue {
             issue_type: IssueType::MissingTechStack,
@@ -323,11 +304,7 @@ pub fn analyze_clarity(prompt: &str) -> ClarityReport {
             .join(", ");
         issues.push(ClarityIssue {
             issue_type: IssueType::VagueTerms,
-            description: format!(
-                "{}: {}",
-                IssueType::VagueTerms.description(),
-                terms_str
-            ),
+            description: format!("{}: {}", IssueType::VagueTerms.description(), terms_str),
             suggested_question: format!(
                 "你提到了{}，请具体说明期望的改进方向和衡量标准",
                 terms_str
@@ -466,7 +443,10 @@ mod tests {
         let report = analyze_clarity(prompt);
 
         assert!(report.score >= 60);
-        assert!(matches!(report.level, ClarityLevel::Clear | ClarityLevel::Acceptable));
+        assert!(matches!(
+            report.level,
+            ClarityLevel::Clear | ClarityLevel::Acceptable
+        ));
     }
 
     #[test]
@@ -485,7 +465,10 @@ mod tests {
         let report = analyze_clarity(prompt);
 
         assert!(report.word_count < 10);
-        assert!(report.issues.iter().any(|i| i.issue_type == IssueType::TooShort));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.issue_type == IssueType::TooShort));
     }
 
     #[test]
@@ -493,7 +476,10 @@ mod tests {
         let prompt = "这是一个关于系统的内容";
         let report = analyze_clarity(prompt);
 
-        assert!(report.issues.iter().any(|i| i.issue_type == IssueType::MissingGoal));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.issue_type == IssueType::MissingGoal));
     }
 
     #[test]
@@ -501,7 +487,10 @@ mod tests {
         let prompt = "写个接口";
         let report = analyze_clarity(prompt);
 
-        assert!(report.issues.iter().any(|i| i.issue_type == IssueType::MissingTechStack));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.issue_type == IssueType::MissingTechStack));
     }
 
     #[test]
@@ -520,7 +509,10 @@ mod tests {
         let prompt = "优化性能";
         let report = analyze_clarity(prompt);
 
-        assert!(report.issues.iter().any(|i| i.issue_type == IssueType::VagueTerms));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.issue_type == IssueType::VagueTerms));
     }
 
     #[test]
@@ -551,7 +543,10 @@ mod tests {
         let prompt = "处理所有";
         let report = analyze_clarity(prompt);
 
-        assert!(report.issues.iter().any(|i| i.issue_type == IssueType::TooBroad));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.issue_type == IssueType::TooBroad));
     }
 
     #[test]
