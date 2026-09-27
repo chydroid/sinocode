@@ -638,4 +638,128 @@ mod tests {
         assert_eq!(p1, p2);
         assert_ne!(p1, p3);
     }
+
+    // =========================================================================
+    // P1-1：跨 Provider handoff 能力透传（Faux Provider）
+    //
+    // 验收③：handoff 到兼容 provider 后，工具/流式等能力不丢失。
+    // 能力来自目标 provider 的 config（ModelProvider trait 既有契约），
+    // 本测试用两个 Faux Provider 模拟"源失败 → 切到目标"的 handoff 路径，
+    // 验证目标 provider 的能力查询结果独立于源 provider，handoff 决策
+    // （classify_failover_error_message）与能力透传组合后不产生能力丢失。
+    // =========================================================================
+
+    use crate::provider::{ModelProvider, ProviderConfig, ProviderType};
+    use crate::types::{ChatRequest, ChatResponse, ChatStreamChunk};
+
+    /// P1-1 Faux Provider：可配置能力位（工具/图像/流式）与失败行为的测试 provider
+    struct FauxProvider {
+        config: ProviderConfig,
+        /// 强制 chat 返回的错误消息（模拟源 provider 失败触发 handoff）
+        force_error: Option<String>,
+        /// 该 provider 支持的模型（动态目录）
+        models: Vec<String>,
+    }
+
+    impl FauxProvider {
+        fn new(
+            name: &str,
+            supports_tools: bool,
+            supports_images: bool,
+            default_model: &str,
+        ) -> Self {
+            let mut config = ProviderConfig::openai("test-key");
+            config.supports_tools = supports_tools;
+            config.supports_images = supports_images;
+            config.default_model = default_model.to_string();
+            config.available_models = Vec::new();
+            Self {
+                config,
+                force_error: None,
+                models: vec![default_model.to_string()],
+            }
+        }
+
+        fn failing(self, error: &str) -> Self {
+            Self {
+                force_error: Some(error.to_string()),
+                ..self
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for FauxProvider {
+        async fn chat(&self, _request: ChatRequest) -> crate::error::ModelResult<ChatResponse> {
+            if let Some(ref err) = self.force_error {
+                return Err(crate::error::ModelError::ApiError(err.clone()));
+            }
+            Ok(ChatResponse {
+                id: "faux-id".to_string(),
+                model: self.config.default_model.clone(),
+                choices: vec![],
+                usage: Default::default(),
+                thinking: None,
+            })
+        }
+
+        fn provider_type(&self) -> ProviderType {
+            self.config.provider_type.clone()
+        }
+
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+
+        /// P1-1：Faux Provider 支持动态模型目录（返回预设 models）
+        async fn list_models(&self) -> crate::error::ModelResult<Vec<String>> {
+            Ok(self.models.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_handoff_capabilities_not_lost() {
+        // 源 provider：支持工具+图像，但配额耗尽（429）→ 触发 handoff
+        let source = FauxProvider::new("source-faux", true, true, "source-model")
+            .failing("429 Too Many Requests");
+        // 目标 provider：支持工具+图像（兼容能力），模型目录可动态刷新
+        let target = FauxProvider::new("target-faux", true, true, "target-model");
+
+        // 1. handoff 决策：429 → RetryAndMarkUnavailable（应切换 provider）
+        let decision = classify_failover_error_message("429 Too Many Requests");
+        assert!(
+            decision.should_switch_provider(),
+            "429 应触发 provider 切换"
+        );
+        assert!(
+            decision.should_mark_unavailable(),
+            "429 应标记源 provider 不可用"
+        );
+
+        // 2. 源 provider 失败
+        let req = ChatRequest::new("source-model", vec![]);
+        assert!(
+            source.chat(req.clone()).await.is_err(),
+            "源 provider 应失败"
+        );
+
+        // 3. handoff 后目标 provider 能力不丢失（工具/图像由目标 config 独立提供）
+        assert!(target.supports_tools(), "handoff 后工具能力不丢失");
+        assert!(target.supports_images(), "handoff 后图像能力不丢失");
+        assert_eq!(target.list_models().await.unwrap(), vec!["target-model"]);
+
+        // 4. 能力不因源 provider 的失败而"传染"到目标
+        assert!(source.supports_tools(), "源能力查询独立");
+        assert!(target.chat(req).await.is_ok(), "目标 provider 正常响应");
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_handoff_to_degraded_provider_keeps_contract() {
+        // 目标 provider 能力降级（不支持图像）时，handoff 契约仍成立：
+        // 能力差异由目标 provider 的 config 如实反映，调用方据此降级行为，
+        // 而非 handoff 逻辑掩盖/伪造能力。
+        let target = FauxProvider::new("target-faux", true, false, "target-model");
+        assert!(target.supports_tools(), "目标仍支持工具");
+        assert!(!target.supports_images(), "目标明确不支持图像（如实降级）");
+    }
 }

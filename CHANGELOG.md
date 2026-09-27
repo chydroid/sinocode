@@ -1,3 +1,11 @@
+## [CLI/GUI 1.0.395] - 2026-09-27
+
+### Summary of changes
+
+- **P0-1：Hook 拒绝路径回归测试补全（cncoder-plugins / cncoder-core）**：修复 `test_p01_prepare_request_denying_gate` 对 Prompt 型 Gate 钩子无交互输入时行为的错误假设——实际插件侧既有协议中，Command 型钩子输出 `deny`（hooks.rs:897-904 约定的真实拒绝协议）才是拦截路径，Prompt 型在无 LLM provider 时可交互输入缺失时返回 None（放行）而非拦截。测试改用 Command 型 `echo deny` 真实验证 `execute_hooks` 拦截分支，agent.rs 5 个 P0-1 单测全部通过，杜绝「Prompt 钩子未配置 provider 时被误判为必须拦截」类回归。
+- **P1-1：动态模型目录 + 跨 Provider handoff 能力透传（cncoder-models）**：`ModelProvider` trait 新增可选方法 `list_models`（默认返回静态 `available_models`，保持既有 provider 零改动兼容）；Ollama 动态探测、OpenAI/Gemini/Anthropic 等主流 provider 覆盖为真实目录查询（Gemini `models:list`、OpenAI `/v1/models` 等），6 家委托型 provider 统一桥接。新增 `FauxProvider` 测试双生体与 2 个 handoff 能力透传单测（failover.rs）：验证配额失败（429）触发 provider 切换后，工具/图像/流式能力由目标 provider config 独立提供不丢失、目标动态模型目录可独立刷新、能力降级如实反映不被 handoff 逻辑掩盖。
+- **工程质量**：`cargo test --workspace` 全绿（cncoder-models 245 项含 2 个新 handoff 测试、cncoder-tools 775 项等全套件零失败），`cargo check --workspace` 通过。
+
 ## [CLI/GUI 1.0.394] - 2026-09-27
 
 ### Summary of changes

@@ -172,22 +172,12 @@ export function useAgent() {
   // 记录上次发送时间，用于超时重置检测
   const lastSendTimeRef = useRef<number>(0);
   // R1.3i: isRunning 超时阈值对齐后端 agent_timeout_secs（默认 1800s = 30 分钟）
-  // 前端 120s 远小于后端，导致复杂长任务被静默中断
   const RUNNING_TIMEOUT_MS = 1_900_000; // 1900 秒（略大于后端 1800 秒，留出收尾时间）
   // 首事件超时：invoke 成功后如果 30 秒内未收到任何事件，说明后端可能异常
   // R1.3i: 从 15 秒延长到 30 秒，慢模型/冷启动场景首 token 可能 >15s
   const NO_EVENT_TIMEOUT_MS = 30_000; // 30 秒
-  // 事件间超时：收到事件后如果 120 秒内没有新事件，说明可能卡住了
-  // R1.3j: 从 60 秒延长到 120 秒，为上下文压缩预留足够时间
-  const INTER_EVENT_TIMEOUT_MS = 120_000; // 120 秒
   const firstEventReceivedRef = useRef<boolean>(false);
   const noEventTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastEventTimeRef = useRef<number>(0);
-  const interEventTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  // 正在执行（已发 ToolCallStarted、尚未发 ToolCallFinished）的工具数。
-  // 长工具（如几百秒的构建命令）执行期间后端不会流式发事件，若不加判断会被下方
-  // INTER_EVENT_TIMEOUT 误判为"卡住"而刷警告。工具在执行期天然无事件，属正常。
-  const pendingToolCallsRef = useRef<number>(0);
 
   // Subscribe to agent events
   useEffect(() => {
@@ -205,9 +195,6 @@ export function useAgent() {
             noEventTimerRef.current = null;
           }
         }
-
-        // 更新最后事件时间
-        lastEventTimeRef.current = Date.now();
 
         const agentEvent = event.payload;
         const streamEvent: AgentStreamEvent = {
@@ -266,11 +253,9 @@ export function useAgent() {
             push(streamEvent);
             break;
           case "tool_call_started":
-            pendingToolCallsRef.current++;
             push(streamEvent);
             break;
           case "tool_call_finished":
-            pendingToolCallsRef.current = Math.max(0, pendingToolCallsRef.current - 1);
             push(streamEvent);
             break;
           case "compaction":
@@ -482,7 +467,6 @@ export function useAgent() {
     isRunningRef.current = true;
     lastSendTimeRef.current = Date.now();
     firstEventReceivedRef.current = false;
-    lastEventTimeRef.current = Date.now();
 
     setIsRunning(true);
     setTokenCount(0);
@@ -498,44 +482,13 @@ export function useAgent() {
     setToolCallCount(0);
     // 新一轮开始：清除上一轮的中断提示
     setInterruptReason(null);
-    // 新一轮开始：重置工具执行计数（避免上一轮未配对事件残留导致误跳过"卡住"告警）
-    pendingToolCallsRef.current = 0;
 
-    // 启动事件间超时检查：每 10 秒检查一次，如果超过 INTER_EVENT_TIMEOUT_MS 没有新事件，
-    // 则发送超时警告，防止一直卡在"思考中"状态
-    if (interEventTimerRef.current) {
-      clearInterval(interEventTimerRef.current);
-    }
-    interEventTimerRef.current = setInterval(() => {
-      if (!isRunningRef.current) {
-        if (interEventTimerRef.current) {
-          clearInterval(interEventTimerRef.current);
-          interEventTimerRef.current = null;
-        }
-        return;
-      }
-      const elapsed = Date.now() - lastEventTimeRef.current;
-      if (elapsed > INTER_EVENT_TIMEOUT_MS && isRunningRef.current) {
-        // 长工具仍在执行中（如几百秒的构建命令）时，后端不会流式发事件，属正常，
-        // 不等同于卡住。此时跳过"卡住"警告，避免误刷提示；仅在无工具占用的静默期告警。
-        if (pendingToolCallsRef.current > 0) {
-          return;
-        }
-        console.warn(`事件间超时: ${elapsed}ms > ${INTER_EVENT_TIMEOUT_MS}ms`);
-        const timeoutMsg = [
-          `已 ${Math.floor(elapsed / 1000)} 秒未收到新事件，任务可能卡住了。`,
-          "可能的原因：",
-          "1. 模型 API 响应超时或失败",
-          "2. 网络连接问题",
-          "3. 后端 Agent 处理异常",
-          "",
-          "请点击停止按钮重新开始任务。",
-        ].join("\n");
-        push({ type: "warning", content: timeoutMsg, session_id: "" } as AgentStreamEvent);
-        // 重置时间，避免重复警告
-        lastEventTimeRef.current = Date.now();
-      }
-    }, 10_000);
+    // 注意：此处不再做前端"事件间超时"告警（旧逻辑每静默 120s 就向对话推送
+    // 一条"已 N 秒未收到新事件，任务可能卡住了"，并重置计时导致每 120s 重复刷）。
+    // 长推理、上下文压缩、慢模型首 token 等正常静默都会误报，干扰极大。真正的
+    // 僵死由后端兜底：流式 chunk-idle 180s、单工具 300s、agent 总超时 1800s；
+    // 前端仅保留 invoke 后 30s 首事件告警（后端事件流彻底无响应）与 1900s
+    // isRunning 硬兜底。
 
     try {
       await invoke<string>("send_message", {
@@ -568,10 +521,6 @@ export function useAgent() {
       push({ type: "error", content: String(e), session_id: "" } as AgentStreamEvent);
       isRunningRef.current = false;
       setIsRunning(false);
-      if (interEventTimerRef.current) {
-        clearInterval(interEventTimerRef.current);
-        interEventTimerRef.current = null;
-      }
     }
   }, []);
 
@@ -583,10 +532,6 @@ export function useAgent() {
       clearTimeout(noEventTimerRef.current);
       noEventTimerRef.current = null;
     }
-    if (interEventTimerRef.current) {
-      clearInterval(interEventTimerRef.current);
-      interEventTimerRef.current = null;
-    }
   }, []);
 
   const clearEvents = useCallback(() => {
@@ -597,10 +542,6 @@ export function useAgent() {
     if (noEventTimerRef.current) {
       clearTimeout(noEventTimerRef.current);
       noEventTimerRef.current = null;
-    }
-    if (interEventTimerRef.current) {
-      clearInterval(interEventTimerRef.current);
-      interEventTimerRef.current = null;
     }
     firstEventReceivedRef.current = false;
     pendingRef.current = [];
@@ -634,10 +575,6 @@ export function useAgent() {
     if (noEventTimerRef.current) {
       clearTimeout(noEventTimerRef.current);
       noEventTimerRef.current = null;
-    }
-    if (interEventTimerRef.current) {
-      clearInterval(interEventTimerRef.current);
-      interEventTimerRef.current = null;
     }
     try {
       await invoke("stop_inference");

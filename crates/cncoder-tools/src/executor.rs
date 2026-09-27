@@ -23086,7 +23086,8 @@ mod tests {
         assert_ne!(h(&r1), h(&r3), "offset 相同但 limit 不同也是不同读取");
 
         // ② 路径书写变体 + 相同区段参数 → 仍须收敛（防变体绕过能力不能丢）
-        let r1b = serde_json::json!({"file_path": ".\\src\\agent.rs", "offset": 8300, "limit": 200});
+        let r1b =
+            serde_json::json!({"file_path": ".\\src\\agent.rs", "offset": 8300, "limit": 200});
         assert_eq!(
             h(&r1),
             h(&r1b),
