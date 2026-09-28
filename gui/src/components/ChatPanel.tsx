@@ -1989,7 +1989,11 @@ const MessageItem = memo(
     // R-v1.0.384：必须比较 reasoningPreviewLen，否则用户修改「思考折叠预览
     // 字符数」后，已渲染消息项被 memo 拦截跳过重渲染，新值传不到 ReasoningBlocks，
     // 表现为"设置了没有效果"。
-    prevProps.reasoningPreviewLen === nextProps.reasoningPreviewLen
+    prevProps.reasoningPreviewLen === nextProps.reasoningPreviewLen &&
+    // v1.0.402：必须比较 processExpanded，否则点击「执行过程（N 步）」后
+    // expandedProcessIds 虽已更新，但 item/index 等其余 props 未变 → memo
+    // 拦截重渲染，折叠条永远展不开/收不起（手动展开/折叠失效）。
+    prevProps.processExpanded === nextProps.processExpanded
 );
 
 /// 轻量级行内 Markdown 渲染：处理 **加粗**、*斜体*、`代码`，用于任务进度条步骤标签

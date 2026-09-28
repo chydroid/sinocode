@@ -9640,52 +9640,35 @@ impl AgentLoop {
         //      DeepSeek/MiMo 等国内提供商只接受 system/user/assistant/tool，可能直接 400；
         //   ② total==0（本任务未使用 todo_write，含旧版本遗留）时移除残留进度消息，
         //      避免上个任务的进度污染新任务。
+        // v1.0.402（缓存修复）：旧实现把进度提示 push 成历史中的 system 消息并每轮
+        //   原位改写——todo 状态（待办/进行中/完成）几乎每轮都变，该消息位于历史中部，
+        //   其字节每轮变化会击穿其后全部历史的前缀缓存；且该消息在同次构建稍后会被
+        //   「移除尾部 system」逻辑弹出，模型实际收不到（v1.0.322 起的事实死代码）。
+        //   现改为：始终清除历史中的残留进度消息，仅把最新清单放入 dynamic_parts
+        //   （Tier3，provider 发送层重定位到当轮最后一条 user，不落在任何稳定前缀里）。
+        let mut todo_progress_hint: Option<String> = None;
         {
             let (pending, in_progress, completed, total) = self.extract_todo_write_status();
             if total > 0 {
-                let todo_hint = format!(
+                todo_progress_hint = Some(format!(
                     "【当前任务进度】\n已完成: {} | 进行中: {} | 待完成: {} | 总计: {}\n\
                      工作时记得更新 todo_write 状态，结束前确认所有待完成项都已处理。",
                     completed, in_progress, pending, total
-                );
-                // 检查是否已有 todo 状态消息（兼容历史 developer 角色注入），有则更新，无则追加
-                let mut found_existing = false;
-                for msg in self.messages.iter_mut() {
-                    if msg.role == "system" || msg.role == "developer" {
-                        let text = msg.content.as_text();
-                        if text.starts_with("【当前任务进度】") {
-                            msg.role = "system".to_string();
-                            msg.content = MessageContent::text(todo_hint.clone());
-                            found_existing = true;
-                            break;
-                        }
-                    }
-                }
-                if !found_existing {
-                    self.messages.push(ChatMessage {
-                        role: "system".to_string(),
-                        content: MessageContent::text(todo_hint),
-                        tool_calls: None,
-                        tool_call_id: None,
-                        name: None,
-                        reasoning_content: None,
-                        timestamp_secs: None,
-                    });
-                }
+                ));
                 debug!(
-                    "注入 todo 进度提示: {}/{}/{}",
+                    "todo 进度提示将随动态后缀注入: {}/{}/{}",
                     completed, in_progress, pending
                 );
-            } else {
-                // 本任务没有 todo：清除历史注入的进度消息（旧任务残留/会话恢复带入）
-                let before_len = self.messages.len();
-                self.messages.retain(|m| {
-                    !(m.role == "system" || m.role == "developer")
-                        || !m.content.as_text().starts_with("【当前任务进度】")
-                });
-                if self.messages.len() != before_len {
-                    debug!("无活动 todo，移除残留的任务进度提示消息");
-                }
+            }
+            // 无论本轮是否有活动 todo，都清除历史内残留的进度提示（旧任务/旧版本注入），
+            // 避免一条固定的过期 system 留在历史中部；最新状态由动态后缀每轮承载。
+            let before_len = self.messages.len();
+            self.messages.retain(|m| {
+                !(m.role == "system" || m.role == "developer")
+                    || !m.content.as_text().starts_with("【当前任务进度】")
+            });
+            if self.messages.len() != before_len {
+                debug!("已从历史中移除旧的 todo 进度提示消息，改由动态后缀承载");
             }
         }
 
@@ -9854,6 +9837,10 @@ impl AgentLoop {
         let mut dynamic_parts: Vec<String> = Vec::new();
         if !dynamic_base.is_empty() {
             dynamic_parts.push(dynamic_base);
+        }
+        // v1.0.402：todo 进度随动态后缀重定位到末条 user，逐轮变化不击穿稳定前缀
+        if let Some(todo_hint) = todo_progress_hint {
+            dynamic_parts.push(todo_hint);
         }
 
         // 注入输出风格指令（会话内稳定，放入半动态中段，紧邻静态前缀）

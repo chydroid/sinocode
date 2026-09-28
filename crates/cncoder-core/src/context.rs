@@ -197,6 +197,30 @@ const MICROCOMPACT_SOFT_TAIL: usize = 1_536;
 /// 硬截断上限（>12KB）：保留 `max/2` 头 + `max/4` 尾，借鉴 jcode emergency_truncated_tool_result
 const MICROCOMPACT_HARD_MAX: usize = 12_000;
 
+/// 第 1 层工具结果预算截断标记（v1.0.402：同时作为「已截断、字节冻结」的不动点标识）。
+/// 与历史版本输出格式保持一致（"[工具输出已截断: 原始 N 字节, 显示 M 字节]"），
+/// 旧会话中已存在的截断消息也会被识别并冻结，不再逐轮重截。
+const BUDGET_TRUNCATED_MARKER: &str = "[工具输出已截断: ";
+
+/// 软裁剪不动点标记片段：带此标记的消息已经是 soft_trim 的输出，再次构建必须原样返回。
+const SOFT_TRIMMED_MARKER: &str = "字符已省略，保留头尾各";
+/// 硬截断不动点标记片段：带此标记的消息已经是 hard_truncate 的输出，禁止再次进入
+/// soft/hard 压缩（旧实现下一轮因长度落入 2KB-12KB 区间会被 soft 二次裁剪，
+/// 把 ~9KB 的紧急截断结果再压到 ~3KB，且标记数字每轮变化击穿前缀缓存）。
+const HARD_TRIMMED_MARKER: &str = "字符因紧急压缩被截断";
+
+/// 计算第 1 层截断标记所需预留的字节数（用 max_result_bytes 作为切点数字的上界，
+/// 保证拼接标记后的总长度不超过预算，从而下一轮构建不再触发截断 → 幂等不动点）。
+fn budget_truncation_marker_room(original_len: usize, max_result_bytes: usize) -> usize {
+    format!(
+        "\n\n{}原始 {} 字节, 显示 {} 字节]",
+        BUDGET_TRUNCATED_MARKER,
+        original_len,
+        max_result_bytes
+    )
+    .len()
+}
+
 // =============================================================================
 // MiMo 增强：工具级保护 + tail-digest
 // =============================================================================
@@ -3361,6 +3385,16 @@ impl ContextManager {
                     continue;
                 }
 
+                // v1.0.402 缓存修复：已被本层截断过的消息必须字节冻结。旧实现
+                // 不识别自身截断标记，而截断后总长度 = 切点 + 标记长度（中文标记
+                // 上百字节）必然再次 > max_result_bytes，导致每轮构建都重新截断：
+                // 切点逐轮前移（真实内容被持续侵蚀）、标记中的字节数逐轮变化，
+                // 该历史消息字节每轮都变 → 其之后全部历史的 provider 前缀缓存
+                // （DeepSeek/Qwen/网关自动缓存）逐轮击穿。
+                if text.contains(BUDGET_TRUNCATED_MARKER) {
+                    continue;
+                }
+
                 // 关键修复：先优化工具结果格式，移除冗余的行号等格式信息
                 // read_file 输出格式: "{:>6}\t{}" 每行带行号，占大量 token
                 // 在截断前先清理这些冗余格式，有效降低 token 开销
@@ -3372,15 +3406,24 @@ impl ContextManager {
                 let text = msg.content.as_text();
                 if text.len() > max_result_bytes {
                     let original_len = text.len();
+                    // v1.0.402：先按「预算 - 标记预留」切，保证拼接标记后的总长度
+                    // 不超过预算，下一轮构建不会再次触发截断（幂等不动点）。
+                    let marker_room = budget_truncation_marker_room(original_len, max_result_bytes);
+                    let head_budget = max_result_bytes.saturating_sub(marker_room);
                     // 安全截断到字符边界（不切断 UTF-8 多字节字符）
-                    let truncate_at = content_char_boundary(text.as_str(), max_result_bytes);
-                    msg.content = MessageContent::text(format!(
-                        "{}\n\n[工具输出已截断: 原始 {} 字节, 显示 {} 字节]",
+                    let truncate_at = content_char_boundary(text.as_str(), head_budget);
+                    let truncated = format!(
+                        "{}\n\n{}原始 {} 字节, 显示 {} 字节]",
                         &text[..truncate_at],
+                        BUDGET_TRUNCATED_MARKER,
                         original_len, // R7-BUG-010: 统一为字节语义
                         truncate_at   // R7-BUG-010: 统一为字节语义
-                    ));
-                    total_truncated += original_len - truncate_at;
+                    );
+                    // 真实预算（≥30K）下截断后总长必然 ≤ 预算，下一轮不再触发截断；
+                    // 极小预算（仅单测/异常配置）下标记本身可能放不下，此时头部为空、
+                    // 仅留标记，但含 BUDGET_TRUNCATED_MARKER 仍保证下一轮字节冻结。
+                    total_truncated += original_len - truncated.len();
+                    msg.content = MessageContent::text(truncated);
                 }
             }
         }
@@ -6399,6 +6442,18 @@ fn microcompact_tool_output(content: &str) -> String {
         }
     }
 
+    // v1.0.402 缓存修复：已是 soft/hard 压缩产物的消息必须字节冻结。
+    // 旧实现两个非幂等缺陷（实测日志每轮出现"微压缩 2 字符"改写）：
+    //   ① soft_trim 的输出（~3.1KB）下一轮仍落在 2KB-12KB 区间，再次 soft_trim
+    //      时标记里的"中间 N 字符"随上一轮输出长度变化（4 位数变 2 位数），
+    //      消息字节每轮都变 → 其后全部历史的前缀缓存逐轮击穿；
+    //   ② hard_truncate 的输出（~9KB）下一轮落入 soft 区间被二次裁剪成 ~3KB，
+    //      既超出设计意图丢信息，又继续逐轮改写。
+    // 两种标记均出现在消息中部，正常工具输出不会自然包含这些中文片段。
+    if content.contains(SOFT_TRIMMED_MARKER) || content.contains(HARD_TRIMMED_MARKER) {
+        return content.to_string();
+    }
+
     let len = content.len();
 
     // 二级：短输出完全跳过
@@ -9090,4 +9145,132 @@ mod tests {
         assert!(COMPACTION_SUMMARY_MAX_CHARS >= 2_000);
         assert!(COMPACTION_SUMMARY_MAX_TOKENS >= 2_000);
     };
+
+    // =====================================================================
+    // v1.0.402：工具结果压缩的幂等不动点（前缀缓存字节稳定性）回归测试
+    //
+    // 背景：compact_pipeline 每次构建 prompt 都会对【全部】历史 tool 消息重放
+    // 第 1/3 层压缩。任何非幂等变换都会让历史中部消息字节逐轮变化，击穿其后
+    // 全部历史的 provider 自动前缀缓存（实测日志每轮"微压缩 2 字符"）。
+    // =====================================================================
+
+    /// 构造一条不含结构化 skip marker 的长工具输出（避免触发 R32 跳过保护）。
+    fn plain_tool_msg(byte_len: usize) -> ChatMessage {
+        let line = "plain command output line with stable wording abcdefghijklmnopqrstuvwxyz\n";
+        let mut text = String::new();
+        while text.len() < byte_len {
+            text.push_str(line);
+        }
+        text.truncate(content_char_boundary(&text, byte_len));
+        ChatMessage::tool_result("tc_test", &text)
+    }
+
+    /// 第 1 层预算截断：结果必须不超过预算，且重复执行字节冻结。
+    #[test]
+    fn budget_truncation_is_idempotent_fixed_point() {
+        let budget = 80_000usize;
+        let mut msg = plain_tool_msg(200_000);
+        let first_saved = ContextManager::apply_tool_result_budget(
+            std::slice::from_mut(&mut msg),
+            budget,
+        );
+        assert!(first_saved > 0, "首次应发生截断");
+        assert!(
+            msg.content.as_text().len() <= budget,
+            "截断后总长度（含标记）不得超过预算，实际 {}",
+            msg.content.as_text().len()
+        );
+        assert!(msg.content.as_text().contains("[工具输出已截断:"));
+        let frozen = msg.content.as_text().to_string();
+        for round in 0..5 {
+            let saved = ContextManager::apply_tool_result_budget(
+                std::slice::from_mut(&mut msg),
+                budget,
+            );
+            assert_eq!(saved, 0, "第 {round} 轮重复截断，压缩非幂等");
+            assert_eq!(
+                msg.content.as_text(),
+                frozen,
+                "第 {round} 轮历史消息字节发生变化，会击穿前缀缓存"
+            );
+        }
+    }
+
+    /// 旧版本（v1.0.401 及以前）产生的超预算截断消息也必须被识别并冻结。
+    #[test]
+    fn legacy_budget_marker_is_frozen() {
+        // 旧格式：切点顶到预算 + 标记导致总长度 > 预算
+        let old = format!(
+            "{} tool output body\n\n[工具输出已截断: 原始 90000 字节, 显示 80000 字节]",
+            "x".repeat(80_500)
+        );
+        assert!(old.len() > 80_000);
+        let mut msg = ChatMessage::tool_result("tc_legacy", &old);
+        let saved = ContextManager::apply_tool_result_budget(
+            std::slice::from_mut(&mut msg),
+            80_000,
+        );
+        assert_eq!(saved, 0, "旧截断消息必须原样冻结，不得二次重截");
+        assert_eq!(msg.content.as_text(), old);
+    }
+
+    /// 第 3 层软裁剪（2KB-12KB）：重复执行字节冻结（旧实现标记数字每轮变）。
+    #[test]
+    fn soft_microcompaction_is_idempotent_fixed_point() {
+        let mut msgs = vec![plain_tool_msg(6_000)];
+        let first_saved = ContextManager::microcompact_messages(&mut msgs);
+        assert!(first_saved > 0);
+        let text = msgs[0].content.as_text();
+        assert!(text.contains(SOFT_TRIMMED_MARKER));
+        assert!(text.len() < 6_000);
+        let frozen = text.to_string();
+        for round in 0..5 {
+            let saved = ContextManager::microcompact_messages(&mut msgs);
+            assert_eq!(saved, 0, "第 {round} 轮软裁剪重复改写，压缩非幂等");
+            assert_eq!(
+                msgs[0].content.as_text(),
+                frozen,
+                "第 {round} 轮软裁剪消息字节变化"
+            );
+        }
+    }
+
+    /// 第 3 层硬截断（>12KB）：输出下一轮不得落入 soft 区间被二次裁剪，
+    /// 且重复执行字节冻结（旧实现 ~9KB 会被再压成 ~3KB，信息持续流失）。
+    #[test]
+    fn hard_microcompaction_not_soft_recompressed_and_frozen() {
+        let mut msgs = vec![plain_tool_msg(30_000)];
+        let first_saved = ContextManager::microcompact_messages(&mut msgs);
+        assert!(first_saved > 0);
+        let text = msgs[0].content.as_text();
+        assert!(text.contains(HARD_TRIMMED_MARKER), "应保留硬截断标记");
+        assert!(!text.contains(SOFT_TRIMMED_MARKER), "不得被二次软裁剪");
+        // 硬截断保留 6000 头 + 3000 尾，输出应明显大于 soft 的 ~3.1KB
+        assert!(text.len() > 8_000, "硬截断结果不应被 soft 二次压缩");
+        let frozen = text.to_string();
+        for round in 0..5 {
+            let saved = ContextManager::microcompact_messages(&mut msgs);
+            assert_eq!(saved, 0, "第 {round} 轮硬截断结果被重复改写");
+            assert_eq!(msgs[0].content.as_text(), frozen);
+        }
+    }
+
+    /// 模拟 compact_pipeline 的真实顺序（预算层 → 微压缩层）连续 5 轮构建：
+    /// 大输出首轮收敛，之后整条历史字节完全冻结。
+    #[test]
+    fn pipeline_layers_reach_stable_fixed_point_across_builds() {
+        let budget = 80_000usize;
+        let mut msgs = vec![plain_tool_msg(200_000)];
+        // 第 1 轮构建
+        ContextManager::apply_tool_result_budget(&mut msgs, budget);
+        ContextManager::microcompact_messages(&mut msgs);
+        let frozen = msgs[0].content.as_text().to_string();
+        assert!(frozen.contains(HARD_TRIMMED_MARKER));
+        for round in 0..5 {
+            let b = ContextManager::apply_tool_result_budget(&mut msgs, budget);
+            let m = ContextManager::microcompact_messages(&mut msgs);
+            assert_eq!((b, m), (0, 0), "第 {round} 轮仍发生压缩改写");
+            assert_eq!(msgs[0].content.as_text(), frozen);
+        }
+    }
 }
