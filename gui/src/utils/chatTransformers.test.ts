@@ -2156,4 +2156,61 @@ describe("stampStableIds / 虚拟化稳定身份", () => {
     const sys: ChatDisplayItem = { type: "system", content: "x" };
     expect(getItemId(sys, 2)).toBe(`sys-${hashString("x")}`);
   });
+
+  it("v1.0.403 回归：task_summary 卡片搬到末尾后保留旧 _id，填入其旧下标的新项不再撞键", () => {
+    // 复现真实增量序列：上一轮结束时卡片盖着其旧下标 m2；新一轮首批事件把它
+    // splice 到末尾，新 user 项填入腾空的下标 2。修复前两者同为 m2 →
+    // Virtuoso 滚动时同一条消息无限重复、圆点定位失效。
+    const out = stampStableIds([
+      { type: "user", content: "上一轮", _id: "m0" },
+      { type: "assistant", content: "完成", timestamp: 1, _id: "m1" },
+      { type: "user", content: "新一轮任务" }, // 填入卡片腾空的下标 2
+      { type: "task_summary", id: 0, _id: "m2" }, // 从下标 2 搬到末尾、保留旧戳的卡片
+    ]);
+    const ids = out.map((it) => it._id!);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids[2]).toBe("m2"); // 留在原位置语义的新项拿到干净下标键
+    expect(ids[3]).toBe("m2#2"); // 搬家的旧卡撞号后顺延，且位置就在其新下标处
+  });
+
+  it("v1.0.403 回归：升级前已损坏的内存状态（旧项之间重复 _id）经一次盖戳即时自愈", () => {
+    const out = stampStableIds([
+      { type: "user", content: "任务", _id: "m423" },
+      { type: "task_summary", id: 0, _id: "m423" },
+    ]);
+    expect(out[0]._id).toBe("m423");
+    expect(out[1]._id).toBe("m423#2");
+  });
+
+  it("v1.0.403 回归（端到端）：多轮 appendEvents 后所有项 key 唯一，卡片始终在末尾", () => {
+    // 第一轮：纯问答（无工具调用），done 直接补 task_summary
+    const turn1 = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "第一轮问题" }),
+      makeEvent({ type: "token", content: "第一轮回答" }),
+      makeEvent({ type: "done" }),
+    ]);
+    let keys = turn1.items.map((it, i) => getItemId(it, i));
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(turn1.items[turn1.items.length - 1].type).toBe("task_summary");
+
+    // 第二轮首批事件：旧卡被搬到新 user 之后（修复前在此撞键）
+    const turn2 = appendEvents(turn1.items, null, new Map(), [
+      makeEvent({ type: "user", content: "第二轮问题" }),
+      makeEvent({ type: "token", content: "第二轮回答" }),
+      makeEvent({ type: "done" }),
+    ]);
+    keys = turn2.items.map((it, i) => getItemId(it, i));
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(turn2.items[turn2.items.length - 1].type).toBe("task_summary");
+
+    // 第三轮：确保连续多轮不累积任何撞号
+    const turn3 = appendEvents(turn2.items, null, new Map(), [
+      makeEvent({ type: "user", content: "第三轮问题" }),
+      makeEvent({ type: "token", content: "第三轮回答" }),
+      makeEvent({ type: "done" }),
+    ]);
+    keys = turn3.items.map((it, i) => getItemId(it, i));
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(turn3.items[turn3.items.length - 1].type).toBe("task_summary");
+  });
 });

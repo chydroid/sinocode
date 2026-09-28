@@ -172,12 +172,47 @@ export function getTaskSummaryId(): number {
 ///
 /// 调用时机：必须在每个转换函数的**最终出口**调用——过滤/移动完成之后，
 /// 这样下标与最终渲染顺序一致；同输入跨次重放产生的 _id 序列完全相同。
+///
+/// v1.0.403：唯一性兜底。增量追加场景下，task_summary 卡片会被「移动到末尾」
+/// 逻辑搬到新位置，但它保留着旧位置盖的 `m<i>`；新填入其旧下标的项若再盖
+/// 同一个 `m<i>`，列表内就出现两个相同 key——Virtuoso/React 对重复 key 的
+/// 协调会在滚动窗口回收复用时把同一行渲染成多个副本（表现为：任务完成后
+/// 上下滚动出现无数个用户消息气泡、圆点定位失效，重启后因一次性重放重建而
+/// 暂时恢复）。此处保证：同列表内任何两个项的 _id 绝不相同，新项与旧项
+/// 撞号时新项顺延 `#n` 后缀；若发现旧项之间已经撞号（升级前已损坏的内存
+/// 状态），也给后出现的旧项改盖带后缀的新 id，使其即时自愈、无需重启。
 export function stampStableIds(items: ChatDisplayItem[]): ChatDisplayItem[] {
+  const used = new Set<string>();
   let changed = false;
   const stamped = items.map((it, i) => {
-    if (it._id !== undefined) return it;
+    if (it._id !== undefined) {
+      if (!used.has(it._id)) {
+        used.add(it._id);
+        return it;
+      }
+      // 旧项之间已撞号：后出现者改号自愈
+      let n = 2;
+      let id = `${it._id}#${n}`;
+      while (used.has(id)) {
+        n += 1;
+        id = `${it._id}#${n}`;
+      }
+      used.add(id);
+      changed = true;
+      return { ...it, _id: id };
+    }
     changed = true;
-    return { ...it, _id: `m${i}` };
+    let id = `m${i}`;
+    if (used.has(id)) {
+      let n = 2;
+      id = `m${i}#${n}`;
+      while (used.has(id)) {
+        n += 1;
+        id = `m${i}#${n}`;
+      }
+    }
+    used.add(id);
+    return { ...it, _id: id };
   });
   return changed ? stamped : items;
 }
