@@ -89,6 +89,8 @@ interface ChatPanelProps {
   onModelChange?: (model: string) => void;
   /** 思考过程折叠预览字符数（0 表示不折叠，最大 1000） */
   reasoningPreviewLen?: number;
+  /** 任务完成后是否自动折叠本轮执行过程（仅保留任务完成总结），默认关闭 */
+  collapseCompletedProcessEnabled?: boolean;
 }
 
 /// 粘贴的图像（Base64 编码）
@@ -1862,6 +1864,7 @@ const MessageItem = memo(
                       onToggleExpand={() => {}}
                       onApproval={() => {}}
                       isRunning={false}
+                      reasoningPreviewLen={reasoningPreviewLen}
                     />
                   </div>
                 ))}
@@ -2104,7 +2107,7 @@ const TaskProgressBar = memo(function TaskProgressBar({ agent }: { agent: AgentA
   );
 });
 
-export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onModelChange, reasoningPreviewLen }: ChatPanelProps) {
+export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onModelChange, reasoningPreviewLen, collapseCompletedProcessEnabled = false }: ChatPanelProps) {
   // 思考过程折叠预览字符数：优先使用配置值，否则使用默认值
   const effectiveReasoningPreviewLen = reasoningPreviewLen ?? DEFAULT_REASONING_PREVIEW_LEN;
   const { t } = useI18n();
@@ -2871,6 +2874,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     // 新任务输入后随消息流上移），不再固定吸附在聊天框底部。
     const sa = activeSession.streamingAssistant;
     const base = activeSession.displayItems;
+    // 「折叠完成任务过程」开启时，先折叠已完成轮次；运行中的最新一轮会被
+    // 折叠函数跳过，因此流式路径也可安全复用（历史轮次保持折叠、不闪跳）。
+    const collapsedBase = collapseCompletedProcesses(
+      base,
+      agent.isRunning,
+      collapseCompletedProcessEnabled,
+    );
     if (sa && (sa.content || sa.reasoning)) {
       // 已 flush 到 displayItems → 跳过 streaming bubble
       const saContent = (sa.content || "").trim();
@@ -2885,7 +2895,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           const contentAlreadyFlushed = saContent.length > 0 && lastContent.includes(saContent.slice(0, Math.min(40, saContent.length))) && lastContent.length >= saContent.length;
           const reasoningAlreadyFlushed = saReasoning.length > 0 && lastReasoning.includes(saReasoning);
           if ((saContent && contentAlreadyFlushed) || (saReasoning && reasoningAlreadyFlushed)) {
-            return base;
+            return collapsedBase;
           }
         }
       }
@@ -2893,24 +2903,34 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         saReasoning.length > 0
           ? { type: "assistant", content: sa.content, reasoning: sa.reasoning }
           : { type: "assistant", content: sa.content };
-      return [...base, item];
+      return [...collapsedBase, item];
     }
-    // sa 为 null/空时直接走 base；已完成轮次折叠为 process_collapse
-    return collapseCompletedProcesses(base, agent.isRunning);
+    // sa 为 null/空时直接走折叠后的 base
+    return collapsedBase;
   }, [
     activeSession.displayItems,
     activeSession.streamingAssistant?.content,
     activeSession.streamingAssistant?.reasoning,
     agent.isRunning,
+    collapseCompletedProcessEnabled,
   ]);
 
   // streamingIdx 必须与 renderItems 保持一致：若 renderItems 因 flush 检测
   // 跳过了 streaming bubble（返回原 displayItems），streamingIdx 必须为 -1，
   // 否则会错误地把 task_summary / system 行当成正在流式输出。
+  // 注意：不能用「renderItems 比 displayItems 长」判断——「折叠完成任务过程」
+  // 开启时历史已完成轮次会被折叠缩短，长度比较会失效。合成气泡的充要特征：
+  // 末尾 assistant 无 timestamp 且内容/思考与 streamingAssistant 全等。
+  const streamingSA = activeSession.streamingAssistant;
+  const lastRenderItem = renderItems[renderItems.length - 1];
   const hasStreamingBubble =
-    !!activeSession.streamingAssistant &&
-    (activeSession.streamingAssistant.content || activeSession.streamingAssistant.reasoning) &&
-    renderItems.length > activeSession.displayItems.length;
+    !!streamingSA &&
+    !!(streamingSA.content || streamingSA.reasoning) &&
+    lastRenderItem?.type === "assistant" &&
+    !lastRenderItem.timestamp &&
+    lastRenderItem.content === streamingSA.content &&
+    ((lastRenderItem as { reasoning?: string }).reasoning ?? "") ===
+      (streamingSA.reasoning ?? "");
   const streamingIdx = hasStreamingBubble ? renderItems.length - 1 : -1;
 
   // v1.0.324：消息流内联文件变更卡片的支撑数据

@@ -1,3 +1,13 @@
+## [GUI 1.0.401] - 2026-09-28
+
+### Summary of changes
+
+- **Feature：设置 → 外观新增「折叠完成任务过程」开关（默认关闭）**。
+  - 开启后，每轮任务完成时自动将本轮的工具调用、阶段性 assistant 消息、压缩卡片等执行过程合并为一条「执行过程（N 步）」折叠条（默认收起、可随时展开）；**任务完成总结、task_summary 文件变更卡片、📊 统计行始终独立展示，绝不折叠**；运行中的最新一轮保持实时平铺，历史已完成轮次自动折叠；中断轮次、纯问答轮次不受影响。
+  - **结构性防误折**：v1.0.345 曾因旧切分算法在 task_summary 之后存在统计行时把总结卷进折叠区而禁用该功能。重写版以「第一个总结项位置」为切分边界，折叠区只取其之前的切片，并对「末条 assistant 漏打 isTurnFinal 标志（模型截断/流式竞态）」做兜底——只要本轮存在任意完成标志（task_summary / isTurnFinal / `<summary-start>` / `<interrupt-start>`），最后一条 assistant 必然保留在折叠区外。
+  - 配置链路：`GeneralConfig.collapse_completed_process`（serde 默认 false，旧配置文件零迁移）→ Tauri `get_config/set_config` → 前端 AppConfig → Layout → ChatPanel；ConfigWatcher 文件热重载即时生效，无需重启。
+  - **测试**：`collapseCompletedProcesses` 新增/重写 13 项单测（关闭态同引用、标准折叠、统计行回归、运行中最新轮不折、历史轮折叠+最新轮平铺、多轮全折、标志竞态兜底、仅内容标志、中断轮不折、纯问答不折、无过程项不产生空容器）；前端 314 项测试全绿，tsc 零错误，Rust `cargo check`（core + Tauri）与前端生产构建通过。
+
 ## [CLI/GUI 1.0.400] - 2026-09-27
 
 ### Summary of changes

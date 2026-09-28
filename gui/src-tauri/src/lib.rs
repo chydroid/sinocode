@@ -524,6 +524,8 @@ struct AppConfig {
     complex_model: String,
     #[serde(default)]
     reasoning_preview_len: usize,
+    #[serde(default)]
+    collapse_completed_process: bool,
 }
 
 /// 聊天请求（前端格式）
@@ -4835,6 +4837,7 @@ async fn get_config(state: tauri::State<'_, Arc<AppState>>) -> Result<AppConfig,
         simple_model: config.general.simple_model.clone(),
         complex_model: config.general.complex_model.clone(),
         reasoning_preview_len: config.general.reasoning_preview_len,
+        collapse_completed_process: config.general.collapse_completed_process,
     })
 }
 
@@ -6704,6 +6707,10 @@ async fn set_config(
                         return Err("思考预览字符数最大为 1000".to_string());
                     }
                     config.general.reasoning_preview_len = len;
+                }
+                "collapse_completed_process" => {
+                    let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                    config.general.collapse_completed_process = v;
                 }
                 // ── R-v1.0.334: 飞书双向通知配置项 ──
                 // 这些 key 自 v1.0.309 飞书功能上线起就在 GeneralConfig 中存在，

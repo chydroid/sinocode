@@ -236,6 +236,8 @@ const zhCN = {
   "settings.appearance.reasoning_preview_len": "思考折叠预览字符数",
   "settings.appearance.reasoning_preview_len_desc": "思考过程段落折叠时保留的字符数（0 表示不折叠，最大 1000），不建议设置小于 20",
   "settings.appearance.reasoning_preview_len_zero": "不折叠",
+  "settings.appearance.collapse_completed_process": "折叠完成任务过程",
+  "settings.appearance.collapse_completed_process_desc": "开启后，任务完成时自动折叠本轮的工具调用等执行过程，只保留任务完成总结（可点击折叠条随时展开查看）。默认关闭",
 
   // 主题选项
   "theme.dark": "深色",

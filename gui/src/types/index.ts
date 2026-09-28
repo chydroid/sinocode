@@ -78,6 +78,8 @@ export interface AppConfig {
   permission_mode?: string;
   show_international_models?: boolean;
   reasoning_preview_len?: number;
+  /** 任务完成后自动折叠本轮执行过程（仅保留任务完成总结），默认关闭 */
+  collapse_completed_process?: boolean;
   // R-v1.0.309: 飞书双向通知
   feishu_enabled?: boolean;
   feishu_app_id?: string;

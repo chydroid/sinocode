@@ -764,6 +764,7 @@ export default function Layout() {
             agent={agent}
             onModelChange={handleModelChange}
             reasoningPreviewLen={config?.reasoning_preview_len}
+            collapseCompletedProcessEnabled={config?.collapse_completed_process ?? false}
           />
         </div>
         {/* 覆盖层：其他右侧面板（Git / 会话历史 / 插件 / 记忆 / 任务树 / 子智能体） */}

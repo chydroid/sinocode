@@ -237,6 +237,8 @@ const en: TranslationDict = {
   "settings.appearance.reasoning_preview_len": "Reasoning Preview Length",
   "settings.appearance.reasoning_preview_len_desc": "Number of characters to keep when collapsing reasoning paragraphs (0 = no collapse, max 1000). Not recommended to set below 20",
   "settings.appearance.reasoning_preview_len_zero": "No collapse",
+  "settings.appearance.collapse_completed_process": "Collapse Completed Task Process",
+  "settings.appearance.collapse_completed_process_desc": "When enabled, tool calls and other execution steps of a finished task are automatically collapsed, keeping only the completion summary visible (click the bar to expand). Off by default",
 
   // Theme options
   "theme.dark": "Dark",

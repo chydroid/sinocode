@@ -160,6 +160,11 @@ pub struct GeneralConfig {
     #[serde(default = "default_reasoning_preview_len")]
     pub reasoning_preview_len: usize,
 
+    /// 任务完成后是否自动折叠本轮执行过程（仅保留任务完成总结）。
+    /// 默认 false：过程始终平铺；true：已完成轮次的中间过程合并为可展开的折叠区。
+    #[serde(default = "default_collapse_completed_process")]
+    pub collapse_completed_process: bool,
+
     // ── R-v1.0.309: 飞书双向通知 ──
     #[serde(default)]
     pub feishu_enabled: bool,
@@ -236,6 +241,7 @@ impl Default for GeneralConfig {
             simple_model: String::new(),
             complex_model: String::new(),
             reasoning_preview_len: default_reasoning_preview_len(),
+            collapse_completed_process: default_collapse_completed_process(),
             feishu_enabled: false,
             feishu_app_id: String::new(),
             feishu_app_secret: String::new(),
@@ -335,6 +341,10 @@ fn default_language() -> String {
 
 fn default_reasoning_preview_len() -> usize {
     150
+}
+
+fn default_collapse_completed_process() -> bool {
+    false
 }
 
 // =============================================================================

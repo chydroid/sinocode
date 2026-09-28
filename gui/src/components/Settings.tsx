@@ -82,7 +82,8 @@ type SettingKey =
   | "show_international_models"
   | "simple_model"
   | "complex_model"
-  | "reasoning_preview_len";
+  | "reasoning_preview_len"
+  | "collapse_completed_process";
 
 type TabId = "model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "hooks" | "update" | "feishu" | "environment";
 
@@ -3209,6 +3210,19 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 <span>{t("settings.appearance.reasoning_preview_len_zero")}</span>
                 <span>1000</span>
               </div>
+            </SettingField>
+
+            <SettingField
+              label={t("settings.appearance.collapse_completed_process")}
+              description={t("settings.appearance.collapse_completed_process_desc")}
+              saving={savingKey === "collapse_completed_process"}
+              saved={savedKey === "collapse_completed_process"}
+            >
+              <ToggleSwitch
+                checked={config.collapse_completed_process ?? false}
+                onChange={(v) => updateConfig("collapse_completed_process", v)}
+                label={t("settings.appearance.collapse_completed_process")}
+              />
             </SettingField>
 
             <SettingField

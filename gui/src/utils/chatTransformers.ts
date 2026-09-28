@@ -5,7 +5,11 @@
 
 import type { AgentStreamEvent } from "../hooks/useAgent";
 import type { SessionMessage } from "../types";
-import { parseCompactionSummary } from "./summary";
+import {
+  parseCompactionSummary,
+  isTaskSummaryContent,
+  isInterruptSummaryContent,
+} from "./summary";
 
 /// v1.0.280：将耗时毫秒格式化为 `，耗时：MM分SS秒`（秒零填充两位，便于读秒）。
 /// 无耗时或为 0 时返回空串，不追加任何后缀。
@@ -1617,30 +1621,108 @@ export function fallbackToolErrorText(_toolName?: string, _targetPath?: string):
 
 
 /**
- * 将已完成轮次的中间过程条目折叠为 process_collapse 项。
+ * 将已完成轮次的中间过程条目折叠为 process_collapse 项（由设置项
+ * 「折叠完成任务过程」控制，默认关闭）。
  *
- * 规则：
- * - 识别"已完成轮次"：从 user 消息开始，到 task_summary 或 isTurnFinal assistant 结束
- * - 该轮次中间的过程条目（普通 assistant / tool_call / system / iteration_progress 等）
- *   合并为一个 process_collapse 项（3 行渐隐，可展开）
- * - 总结条目（isTurnFinal 或带 <summary-start>/<interrupt-start> 标志的 assistant、
- *   task_summary）保持独立，不折叠
- * - 仅对 agent 不在运行状态时生效（运行中仍完整显示过程）
+ * 折叠规则：
+ * - 以 user 消息切分轮次；仅折叠「已完成轮次」——本轮存在 task_summary 卡片、
+ *   isTurnFinal 助手、或带 <summary-start>/<interrupt-start> 标志的助手；
+ * - 折叠区只包含「第一个总结项之前」的过程项（普通 assistant / tool_call /
+ *   system / iteration_progress / compaction_summary 等），合并为一个
+ *   process_collapse（默认收起，可手动展开）；
+ * - 总结尾部（收尾 assistant、task_summary、📊统计行等）一律独立保留；
+ * - agent 运行中时最新一轮不折叠（过程实时可见），历史已完成轮次照常折叠；
+ * - 无完成标志的纯问答 / 被中断 / 出错轮次一律不动。
+ *
+ * v1.0.345 曾因「总结被误折进折叠区」彻底禁用本功能。重写版的结构性保障：
+ * 切分点取第一个总结项的位置（tailStart），折叠区是其**之前**的切片，
+ * 因此总结项及其后的任何条目数学上不可能进入折叠区——即使模型输出截断、
+ * 流式竞态导致末条 assistant 没有 isTurnFinal 标志，只要本轮存在任意完成
+ * 标志，最后一条 assistant 也会被兜底纳入总结尾部。
  *
  * @param items 原始 renderItems
  * @param isRunning 主代理是否正在运行（运行中不折叠最新轮次）
+ * @param enabled 设置开关；false（默认）时原样返回，零行为变更
  * @returns 折叠后的 items
  */
 export function collapseCompletedProcesses(
   items: ChatDisplayItem[],
-  _isRunning: boolean,
+  isRunning: boolean,
+  enabled: boolean,
 ): ChatDisplayItem[] {
-  // v1.0.345：彻底禁用 process_collapse 折叠。
-  // 旧实现理论上只折叠中间过程、保留总结独立，但 hasCompletedMarker 依赖 isTurnFinal
-  // 标志注入，实际运行中因模型输出截断、流式竞态、延续意图误判等原因常判定失败，
-  // 导致最后一条 assistant（实际是总结）被误折进"执行过程 N 步"折叠容器，
-  // 用户完成任务后必须手动展开才能看到真正的总结，体验极差。
-  // 修复代价远高于收益（折叠逻辑本身约 120 行 + 前端状态管理 + 虚拟化适配），
-  // 直接让所有步骤平铺显示，彻底消除误折叠总结的 bug 面。
-  return items;
+  // 默认关闭：整体平铺，与 v1.0.345~本次重写前的行为完全一致
+  if (!enabled) return items;
+
+  const isSummaryItem = (it: ChatDisplayItem): boolean =>
+    it.type === "task_summary" ||
+    (it.type === "assistant" &&
+      (it.isTurnFinal === true ||
+        isTaskSummaryContent(it.content) ||
+        isInterruptSummaryContent(it.content)));
+
+  const result: ChatDisplayItem[] = [];
+  let i = 0;
+
+  while (i < items.length) {
+    const item = items[i];
+
+    // 轮次从 user 消息开始；轮次前的游离项（理论上不应出现）原样保留
+    if (item.type !== "user") {
+      result.push(item);
+      i++;
+      continue;
+    }
+
+    // 本轮范围：到下一条 user 消息或列表末尾
+    const roundStart = i;
+    let roundEnd = i + 1;
+    while (roundEnd < items.length && items[roundEnd].type !== "user") {
+      roundEnd++;
+    }
+    const roundItems = items.slice(roundStart, roundEnd);
+
+    // 收集本轮所有总结项下标
+    const summaryIdxs: number[] = [];
+    roundItems.forEach((it, idx) => {
+      if (idx > 0 && isSummaryItem(it)) summaryIdxs.push(idx);
+    });
+
+    // 兜底：只要本轮存在任意完成标志，最后一条 assistant 即收尾总结，
+    // 纳入总结尾部（防止标志漏打导致总结被折）
+    let lastAssistantIdx = -1;
+    roundItems.forEach((it, idx) => {
+      if (it.type === "assistant") lastAssistantIdx = idx;
+    });
+    if (summaryIdxs.length > 0 && lastAssistantIdx >= 0 && !summaryIdxs.includes(lastAssistantIdx)) {
+      summaryIdxs.push(lastAssistantIdx);
+    }
+
+    const isCompleted = summaryIdxs.length > 0;
+    const isLatestRound = roundEnd >= items.length;
+    const shouldCollapse = isCompleted && (!isLatestRound || !isRunning);
+
+    if (!shouldCollapse) {
+      result.push(...roundItems);
+    } else {
+      // 安全边界：折叠区 = 用户消息与第一个总结项之间的过程项。
+      // 第一个总结项及其后所有条目（收尾总结/task_summary/统计行…）整体保留。
+      const tailStart = Math.min(...summaryIdxs);
+      const processItems = roundItems.slice(1, tailStart);
+      const tailItems = roundItems.slice(tailStart);
+
+      result.push(roundItems[0]); // 用户消息始终独立
+      if (processItems.length > 0) {
+        result.push({
+          type: "process_collapse",
+          children: processItems,
+          stepCount: processItems.length,
+        });
+      }
+      result.push(...tailItems);
+    }
+
+    i = roundEnd;
+  }
+
+  return result;
 }
