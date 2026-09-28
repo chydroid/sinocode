@@ -464,30 +464,40 @@ export function displayItemsFromMessages(
 ///
 /// 会话详情同时携带 `events`（用于重建结构化对话：推理、工具卡片、总结分隔线等）
 /// 与 `messages`（后端 `map_session_messages` 已用每条消息持久化的 `timestamp_secs`
-/// 生成真实的 RFC3339 时间戳）。但 `events` 本身不携带每条消息的创建时间，
-/// `rebuildDisplayItemsFromEvents` 会用 `new Date()` 兜底成"重新打开软件的时刻"，
-/// 导致重启后历史消息时间全部变成打开时间。此函数把事件重建出的 user/assistant
-/// 显示项，按"角色 + 内容匹配"重新关联到后端消息，用持久化的原始时间戳覆盖，
-/// 使恢复会话后每条消息保持原创建时间。
+/// 生成真实的 RFC3339 时间戳）。事件携带的 created_at 是第一权威时间源；
+/// 旧事件可能缺 created_at，此时从 messages 按"角色 + 内容匹配"关联持久化时间。
 ///
-/// 匹配策略：
-/// - user 项：与 role=user 且非空内容的消息做**内容精确匹配**（真实用户输入会被逐字存储）。
-/// - assistant 项：与 role=assistant 的消息做**内容前缀/包含匹配**（事件重建可能拆分）。
-/// - 匹配不到或耗尽时：顺序取下一个未用消息，保证尽量拷回正确时间；无可用则保留原值。
+/// v1.0.404 关键修复（重启后所有消息时间变成"打开时刻"）：
+/// 1. `rebuildDisplayItemsFromEvents` 不再用 `new Date()` 兜底，缺时间即为 undefined；
+/// 2. **本函数只回填 timestamp 缺失的项，已有真实时间（事件 created_at）的项原样保留**。
+///    旧实现无条件覆盖：会话压缩后 messages 只剩摘要+少量消息，与事件重建出的完整
+///    项大量错配，顺序兜底会把真实 created_at 覆盖成会话创建时间/错配时间；
+/// 3. 匹配策略：user 内容精确匹配；assistant 前缀/包含匹配；匹配不到取同角色下一条
+///    未使用消息；仍无则保留 undefined（不显示时间），**绝不写入重开时刻**。
 export function backfillOriginalTimestamps(
   items: ChatDisplayItem[],
   messages: SessionMessage[],
-  /** 会话创建时间（get_session 的 createdAt，固定不变）。会话发生冲突压缩后，
-   *  rebuildDisplayItemsFromEvents 从事件重建出的 user/assistant 项常多于 messages
-   *  （压缩把多轮内容折叠成 summary，原始消息被移出），这些"多出来的"项无法在
-   *  messages 中匹配到时间。若放任不管，它们会保留事件重建时的 `new Date()`
-   *  （= 重新打开软件的时刻），导致每次重开时间都不同。这里为无法匹配的项回填为
-   *  「最近一条已匹配消息的时间」，否则用会话创建时间兜底，保证时间跨重开稳定。 */
+  /** 会话创建时间（get_session 的 createdAt，固定不变）。仅当同角色消息池耗尽时
+   *  作为最后兜底，保证跨重开稳定（不随打开时间变化）。 */
   fallbackTs?: string
 ): ChatDisplayItem[] {
-  /* 安全退化：无可匹配的消息，或无显示项可回填，直接返回原数组（保持引用，避免无谓重建） */
-  if (!messages || messages.length === 0 || items.length === 0) {
+  /* 安全退化：无显示项可回填，直接返回原数组（保持引用，避免无谓重建） */
+  if (items.length === 0) {
     return items;
+  }
+  // 没有可匹配消息时：唯一能做的是给缺失项一个跨重开稳定的会话创建时间，
+  // 避免它们以 undefined 形态永远无时间。
+  if (!messages || messages.length === 0) {
+    if (!fallbackTs) return items;
+    let changed = false;
+    const out = items.map((it) => {
+      if ((it.type === "user" || it.type === "assistant") && !it.timestamp) {
+        changed = true;
+        return { ...it, timestamp: fallbackTs };
+      }
+      return it;
+    });
+    return changed ? out : items;
   }
   const userMsgs = (messages || []).filter(
     (m) => m.role === "user" && m.content.trim().length > 0 && Boolean(m.timestamp)
@@ -523,31 +533,38 @@ export function backfillOriginalTimestamps(
     return -1;
   };
 
-  // 记录最近一条成功匹配（或回填）到真实时间的时间戳，供其后无法匹配的项复用，
-  // 保证这些项也不会落到 `new Date()`（重开时刻）。
+  // 记录最近一条拥有真实时间（事件 created_at 或成功匹配 messages）的时间戳，
+  // 供其后无法匹配的缺失项复用，保证它们落到固定历史时间而非重开时刻。
   let lastTs: string | undefined;
   const result: ChatDisplayItem[] = [];
 
   for (const item of items) {
+    // v1.0.404：已有真实时间（事件 created_at）的项原样保留——不覆盖、不消耗
+    // messages 匹配名额，仅更新时间锚点。旧实现无条件覆盖是本次 bug 的直接根因。
+    if ((item.type === "user" || item.type === "assistant") && item.timestamp) {
+      lastTs = item.timestamp;
+      result.push(item);
+      continue;
+    }
     if (item.type === "user") {
-      const idx =
-        matchIn(item.content, userMsgs, usedUser, true) ?? nextUnused(userMsgs, usedUser);
+      let idx = matchIn(item.content, userMsgs, usedUser, true);
+      if (idx < 0) idx = nextUnused(userMsgs, usedUser);
       if (idx >= 0) {
         usedUser.add(idx);
         lastTs = userMsgs[idx].timestamp;
         result.push({ ...item, timestamp: lastTs });
       } else {
-        result.push({ ...item, timestamp: lastTs ?? fallbackTs ?? item.timestamp });
+        result.push({ ...item, timestamp: lastTs ?? fallbackTs });
       }
     } else if (item.type === "assistant") {
-      const idx =
-        matchIn(item.content, asstMsgs, usedAsst, false) ?? nextUnused(asstMsgs, usedAsst);
+      let idx = matchIn(item.content, asstMsgs, usedAsst, false);
+      if (idx < 0) idx = nextUnused(asstMsgs, usedAsst);
       if (idx >= 0) {
         usedAsst.add(idx);
         lastTs = asstMsgs[idx].timestamp;
         result.push({ ...item, timestamp: lastTs });
       } else {
-        result.push({ ...item, timestamp: lastTs ?? fallbackTs ?? item.timestamp });
+        result.push({ ...item, timestamp: lastTs ?? fallbackTs });
       }
     } else {
       result.push(item);
@@ -602,7 +619,12 @@ export function rebuildDisplayItemsFromEvents(
   let currentBuilder: StreamingBuilder | null = null;
   // 待写入下一条助手消息的真实创建时间（来自 inference_complete 事件的 created_at，后端
   // 由持久化的 InferenceComplete.created_at 透传）。inference_complete 到来时记录，flush 时
-  // 优先使用；无该字段（旧会话事件未带时间）时回退 `new Date()`（此时再由 backfill 兜底）。
+  // 优先使用。
+  //
+  // v1.0.404：历史重放路径**不再用 `new Date()`（=重新打开软件的时刻）兜底**。
+  // 旧做法让每个缺失 created_at 的项都带上"重开时刻"，重启后历史消息时间全部变成
+  // 打开时间；现在无真实时间时保持 undefined，由 backfillOriginalTimestamps
+  // 从持久化 messages 的稳定时间戳兜底（匹配不到则不显示时间，绝不显示重开时刻）。
   let pendingAssistantTs: string | undefined = undefined;
   // 会话范围内是否执行过工具调用：用于把工具调用之后的助手消息判定为「任务完成总结」
   let sawToolCall = false;
@@ -618,7 +640,8 @@ export function rebuildDisplayItemsFromEvents(
     const hasContent = content.trim().length >= 2;
     const hasReasoning = reasoning.trim().length >= 2;
     if (hasContent || hasReasoning) {
-      const ts = pendingAssistantTs ?? new Date().toISOString();
+      // 无 created_at 时保持 undefined（v1.0.404：历史重放不得用重开时刻兜底）
+      const ts = pendingAssistantTs;
       // 已消费，重置以免后续 flush 复用陈旧时间
       pendingAssistantTs = undefined;
       items.push(flushStreamingToItem({ content, reasoning }, ts));
@@ -635,8 +658,10 @@ export function rebuildDisplayItemsFromEvents(
           type: "user",
           content: event.content || "",
           images: event.images,
-          // 优先用后端透传的真实创建时间；无（旧会话）时回退 new Date()，再由 backfill 兜底
-          timestamp: event.created_at || new Date().toISOString(),
+          // v1.0.404：只用后端透传的真实创建时间；旧事件无该字段时保持 undefined，
+          // 绝不用 new Date()（=重开时刻）兜底——缺失时间由 backfill 用持久化
+          // messages 的稳定时间补齐，补不到则不显示时间。
+          timestamp: event.created_at,
         });
         break;
       case "token":
@@ -963,7 +988,7 @@ function streamingToBuilder(s: StreamingAssistant): StreamingBuilder {
 /// timestamp 为该条助手消息的完成时间（由调用方传入，通常为 flush 时刻）
 export function flushStreamingToItem(
   streaming: StreamingAssistant,
-  timestamp: string
+  timestamp?: string
 ): Extract<ChatDisplayItem, { type: "assistant" }> {
   const { content, reasoning } = streaming;
   return reasoning.trim().length > 0

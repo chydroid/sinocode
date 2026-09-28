@@ -11,6 +11,11 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 当前 Unix 秒时间戳（v1.0.404 起：构造真实对话消息时写入，供 GUI 显示消息时间）。
+fn now_timestamp_secs() -> Option<u64> {
+    Some(chrono::Utc::now().timestamp() as u64)
+}
+
 // =============================================================================
 // 多模态内容块
 // =============================================================================
@@ -327,11 +332,15 @@ pub struct ChatMessage {
 
     /// 消息创建时间戳（Unix 秒）。
     ///
-    /// **不参与 API 请求序列化**——设为 None 时不输出（skip_serializing_if），
-    /// 构造器默认写入 None 以保持输入稳定、提升 provider 自动前缀缓存命中率。
-    /// GUI 显示时间从 session_store 的创建时间或每条消息在列表中的位置获取。
-    /// 会话持久化/反序列化时，如果 JSON 中有 timestamp_secs 字段（兼容旧会话），
-    /// 会被自动加载；新构造的消息不再写入此值。
+    /// **不参与 API 请求序列化**：OpenAI 兼容请求统一经
+    /// `OpenAiProvider::openai_one_message` 手工构造协议 JSON，该函数不输出此字段，
+    /// 因此写入真实时间**不会改变发往模型的消息字节，不影响 prompt 前缀缓存命中率**。
+    ///
+    /// v1.0.404 起：所有真实对话消息构造器（user/assistant/tool_result 等）在创建时
+    /// 写入 `Utc::now()` 秒级时间并随会话持久化；GUI 恢复历史会话时用它显示每条消息的
+    /// 真实创建时间（旧实现恒为 None，导致重启后消息时间只能回退成会话创建时间/打开时间）。
+    /// 历史会话 JSON 中无该字段时按 None 反序列化（`#[serde(default)]`），由 GUI 侧
+    /// 事件 created_at / 会话创建时间稳定兜底。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp_secs: Option<u64>,
 }
@@ -397,8 +406,8 @@ impl Default for ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-            // timestamp_secs 默认为 None——不参与 API 请求序列化，保持输入稳定以提升 provider 前缀缓存命中率。
-            // GUI 显示需要时间戳时从会话持久化层（session_store 的创建时间）获取，不从每条消息读取。
+            // Default 是空模板而非真实消息，不写创建时间；真实消息请用各构造器
+            // （它们会写入 now_timestamp_secs）。该字段从不进入 API 请求 JSON。
             timestamp_secs: None,
         }
     }
@@ -414,7 +423,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-            timestamp_secs: None,
+            timestamp_secs: now_timestamp_secs(),
         }
     }
 
@@ -427,7 +436,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-            timestamp_secs: None,
+            timestamp_secs: now_timestamp_secs(),
         }
     }
 
@@ -440,7 +449,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-            timestamp_secs: None,
+            timestamp_secs: now_timestamp_secs(),
         }
     }
 
@@ -453,7 +462,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-            timestamp_secs: None,
+            timestamp_secs: now_timestamp_secs(),
         }
     }
 
@@ -466,7 +475,7 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id.into()),
             name: None,
             reasoning_content: None,
-            timestamp_secs: None,
+            timestamp_secs: now_timestamp_secs(),
         }
     }
 
@@ -497,7 +506,7 @@ impl ChatMessage {
             tool_call_id: None,
             name: None,
             reasoning_content: None,
-            timestamp_secs: None,
+            timestamp_secs: now_timestamp_secs(),
         }
     }
 

@@ -526,6 +526,12 @@ impl ToolErrorClass {
             || lower.contains("部分操作失败")
             || lower.contains("多处匹配")
             || lower.contains("处匹配")
+            // v1.0.404：edit_file 缩进无关多匹配文案为"缩进无关匹配找到 N 处，请…"/
+            // "缩进无关匹配在文件中共找到 N 处…"，multi_edit 为"找到 N 处缩进/换行无关
+            // 匹配"——均不含连续子串"处匹配"/"多处匹配"，旧分类器漏判落到 Unknown
+            // （is_recoverable=false），模型无法自我纠正且前端错误展示升级。
+            || lower.contains("缩进无关匹配")
+            || lower.contains("处缩进")
             || lower.contains("不唯一")
             || lower.contains("multiple matches")
             || lower.contains("did not match any instances")
@@ -23555,6 +23561,28 @@ mod tests {
             ToolErrorClass::from_error_message("参数无效"),
             ToolErrorClass::InvalidArguments
         );
+    }
+
+    #[test]
+    fn test_error_classification_fuzzy_multiple_matches_is_recoverable() {
+        // v1.0.404 回归：edit_file 缩进无关多匹配的实际报错文案不含连续子串
+        // "处匹配"/"多处匹配"，旧分类器漏判落到 Unknown（recoverable=false），
+        // 模型即使按提示传了 start_line 也无法走自我纠正路径。下列文案（含旧版、
+        // 新版及 multi_edit 文案）必须全部归类为 EditConflict 且可恢复。
+        let cases = [
+            "缩进无关匹配找到 2 处，请提供更多上下文或使用 start_line 参数",
+            "缩进无关匹配找到 2 处，old_str 必须唯一匹配。\n匹配所在行: 10, 32",
+            "缩进无关匹配在文件中共找到 2 处，在指定行号 671 附近（±5 行）找到 2 处，old_str 仍不唯一。",
+            "【模糊匹配】找到 2 处缩进/换行无关匹配，请提供更长的 old_text 包含前后文。",
+        ];
+        for msg in cases {
+            let class = ToolErrorClass::from_error_message(msg);
+            assert_eq!(class, ToolErrorClass::EditConflict, "文案应归类 EditConflict: {msg}");
+            assert!(
+                class.is_recoverable(),
+                "缩进无关多匹配必须可恢复，模型可传 start_line/加长上下文自纠: {msg}"
+            );
+        }
     }
 
     #[test]

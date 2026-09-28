@@ -773,9 +773,7 @@ impl ToolExecutor {
         }
 
         // 路径安全检查（对带路径参数的文件操作工具）——即使用户已授权也必须通过
-        // 覆盖所有路径参数名：file_path/path（write_file/edit_file）、
-        // file（insert_at_line/replace_lines/multi_edit/syntax_aware_edit）、
-        // source/destination（move_file/copy_file）
+        // 覆盖所有常见路径参数名：file_path/path/file、source/destination（move_file 等）
         for key in &["file_path", "path", "file", "source", "destination"] {
             if let Some(file_path) = args.get(*key).and_then(|v| v.as_str()) {
                 if let Some(reason) = self.check_path_permission(file_path) {
@@ -2224,30 +2222,9 @@ impl ToolExecutor {
                         destination: dst.to_string(),
                     }
                 }),
-                // 行级编辑工具：保存文件原始内容，撤销时整体恢复
-                "insert_at_line" | "replace_lines" => {
-                    if let Some(fp) = args.get("file").and_then(|v| v.as_str()) {
-                        let original_content = self.read_file_for_undo(fp).await;
-                        Some(UndoAction::WriteFile {
-                            file_path: fp.to_string(),
-                            original_content,
-                        })
-                    } else {
-                        None
-                    }
-                }
-                // multi_edit / syntax_aware_edit 涉及多次或语义级修改，撤销时整体恢复原始内容
-                "multi_edit" | "syntax_aware_edit" => {
-                    if let Some(fp) = args.get("file").and_then(|v| v.as_str()) {
-                        let original_content = self.read_file_for_undo(fp).await;
-                        Some(UndoAction::WriteFile {
-                            file_path: fp.to_string(),
-                            original_content,
-                        })
-                    } else {
-                        None
-                    }
-                }
+                // v1.0.404：insert_at_line/replace_lines/multi_edit/multi_file_edit/
+                // syntax_aware_edit 的撤销分支随编辑族工具一并删除（它们从未注册、
+                // 经 resolve_tool_name 统一改写到 edit_file，撤销由 edit_file 分支处理）。
                 _ => None,
             };
 
@@ -3712,11 +3689,9 @@ async fn match_tool_and_execute_inner(
         "write_file" => execute_write_file(args, context).await,
         "edit_file" => execute_edit_file(args, context).await,
         "delete_file" => execute_delete_file(args, context).await,
-        "insert_at_line" => execute_insert_at_line(args, context).await,
-        "replace_lines" => execute_replace_lines(args, context).await,
-        "multi_edit" => execute_multi_edit(args, context).await,
-        "multi_file_edit" => execute_multi_file_edit(args, context).await,
-        "syntax_aware_edit" => execute_syntax_aware_edit(args, context).await,
+        // v1.0.404：insert_at_line / replace_lines / multi_edit / multi_file_edit /
+        // syntax_aware_edit 已下线且从未在 register_builtin_tools 注册（旧模型若发出
+        // 这些名，types::resolve_tool_name 会统一改写到 edit_file），其执行实现已删除。
         // undo_edit 在 ToolExecutor::execute 中作为特殊用例处理（需访问撤销栈）
         "search_files" => execute_search_files(args, context).await,
         "run_command" => execute_run_command(args, context, executor).await,
@@ -5957,13 +5932,136 @@ async fn execute_edit_file(
             )?;
             record_file_fingerprint(context, &full_path, &new_content);
         } else if fuzzy_count > 1 {
-            return Err(ToolError::ExecutionFailed {
-                tool: "edit_file".to_string(),
-                message: format!(
-                    "缩进无关匹配找到 {} 处，请提供更多上下文或使用 start_line 参数",
-                    fuzzy_count
-                ),
-            });
+            // v1.0.404 修复：缩进无关匹配多处命中时，之前直接报错且提示模型"使用
+            // start_line 参数"，但 fuzzy 分支根本没实现 start_line 消歧——模型按提示
+            // 重试仍是死路（最新会话实测同一片段连续 2 次失败）。这里对齐精确多匹配
+            // 分支：在 start_line ±5 行窗口内重新规范化计数，窗口内唯一命中即映射回
+            // 原文替换。normalize_whitespace 逐行独立（trim+lowercase 后用 \n 连接），
+            // 因此按整行边界切出的窗口，其规范化结果与全文件规范化结果的对应子串
+            // 逐字节一致，可直接在窗口内 find 后再叠加窗口起始偏移。
+            if let Some(start) = start_line {
+                let start = start as usize;
+                let lines: Vec<&str> = content.lines().collect();
+                let search_start = start.saturating_sub(5);
+                let search_end = (start + 5).min(lines.len());
+
+                // 计算各行起始字节偏移，避免 lines() 剥离 \r\n 行尾导致位置偏移
+                let mut line_byte_starts: Vec<usize> = vec![0];
+                for (byte_idx, b) in content.bytes().enumerate() {
+                    if b == b'\n' {
+                        line_byte_starts.push(byte_idx + 1);
+                    }
+                }
+                let range_start_byte = line_byte_starts
+                    .get(search_start)
+                    .copied()
+                    .unwrap_or(content.len());
+                let range_end_byte = line_byte_starts
+                    .get(search_end)
+                    .copied()
+                    .unwrap_or(content.len());
+                let range_content = &content[range_start_byte..range_end_byte];
+
+                // 逐行规范化的无跨行状态性质保证：窗口规范化 == 全文件规范化的对应切片
+                let normalized_range = normalize_whitespace(range_content);
+                let range_fuzzy_count = normalized_range.matches(&normalized_old).count();
+
+                if range_fuzzy_count == 1 {
+                    let range_fuzzy_pos = normalized_range.find(&normalized_old).ok_or_else(|| {
+                        ToolError::ExecutionFailed {
+                            tool: "edit_file".to_string(),
+                            message: "在指定行号附近的缩进无关匹配无法定位，文件可能已变化"
+                                .to_string(),
+                        }
+                    })?;
+                    let (rel_start, rel_end) = map_fuzzy_pos_to_original(
+                        range_content,
+                        &normalized_range,
+                        range_fuzzy_pos,
+                        &normalized_old,
+                    )
+                    .ok_or_else(|| ToolError::ExecutionFailed {
+                        tool: "edit_file".to_string(),
+                        message: "指定行号附近的缩进无关匹配位置无法映射回原始内容，请提供精确的 old_str".to_string(),
+                    })?;
+                    if rel_start > rel_end {
+                        return Err(ToolError::ExecutionFailed {
+                            tool: "edit_file".to_string(),
+                            message: "指定行号附近的缩进无关匹配映射得到无效范围，请提供精确的 old_str".to_string(),
+                        });
+                    }
+                    let original_start = range_start_byte + rel_start;
+                    let original_end = range_start_byte + rel_end;
+
+                    warn!(
+                        "缩进无关匹配 {} 处，使用 start_line={} 窗口内唯一匹配完成编辑",
+                        fuzzy_count, start
+                    );
+                    new_content = content.clone();
+                    let replace_start =
+                        clamp_to_char_boundary(&new_content, original_start, true);
+                    let replace_end =
+                        clamp_to_char_boundary(&new_content, original_end, false);
+                    if replace_start >= replace_end
+                        || !new_content.is_char_boundary(replace_start)
+                        || !new_content.is_char_boundary(replace_end)
+                    {
+                        return Err(ToolError::ExecutionFailed {
+                            tool: "edit_file".to_string(),
+                            message: format!(
+                                "缩进无关映射位置无效: start={}, end={}, content_len={}",
+                                replace_start,
+                                replace_end,
+                                new_content.len()
+                            ),
+                        });
+                    }
+                    new_content.replace_range(replace_start..replace_end, new_str);
+                    write_edit_file_with_encoding(
+                        "edit_file",
+                        &full_path,
+                        &new_content,
+                        file_encoding,
+                        has_bom,
+                        context,
+                    )?;
+                    record_file_fingerprint(context, &full_path, &new_content);
+                } else {
+                    let fuzzy_lines = collect_fuzzy_match_lines(
+                        &content,
+                        &normalized_content,
+                        &normalized_old,
+                        10,
+                    );
+                    return Err(ToolError::ExecutionFailed {
+                        tool: "edit_file".to_string(),
+                        message: format!(
+                            "缩进无关匹配在文件中共找到 {} 处，在指定行号 {} 附近（±5 行）找到 {} 处，old_str 仍不唯一。\n\
+                             全部缩进无关匹配所在行: {}\n\
+                             建议：提供更长的 old_str 包含前后文，或调整 start_line 到精确目标行，或使用 replace_all=true 替换所有匹配",
+                            fuzzy_count, start, range_fuzzy_count, fuzzy_lines
+                        ),
+                    });
+                }
+            } else {
+                // 未提供 start_line：列出全部 fuzzy 匹配所在行号，引导模型传精确行号重试
+                // （此前只报"找到 N 处"，模型只能盲猜上下文，实测引发重复失败）
+                let fuzzy_lines = collect_fuzzy_match_lines(
+                    &content,
+                    &normalized_content,
+                    &normalized_old,
+                    10,
+                );
+                return Err(ToolError::ExecutionFailed {
+                    tool: "edit_file".to_string(),
+                    message: format!(
+                        "缩进无关匹配找到 {} 处，old_str 必须唯一匹配。\n\
+                         匹配所在行: {}\n\
+                         建议：提供 start_line 参数（匹配所在行号之一）缩小范围，或提供更长的 old_str 包含前后文，或使用 replace_all=true 替换所有匹配",
+                        fuzzy_count, fuzzy_lines
+                    ),
+                });
+            }
         } else {
             // 精确和模糊匹配都失败，返回附近行内容帮助模型修正
             let mut hint = if file_was_stale {
@@ -6290,797 +6388,6 @@ pub(crate) fn read_first_hint(_context: &ToolContext, full_path: &Path) -> Strin
     )
 }
 
-/// 执行 insert_at_line：在指定行号前插入内容
-///
-/// 参数: file (必须), line (必须, 1-based, 在该行之前插入), content (必须)
-/// 文件不存在时按新文件处理；line 超出末尾时追加到文件末尾。
-async fn execute_insert_at_line(
-    args: &serde_json::Value,
-    context: &ToolContext,
-) -> ToolResult<ToolExecutionResult> {
-    let file = get_string_arg(args, "file").map_err(|_| ToolError::InvalidArguments {
-        tool: "insert_at_line".to_string(),
-        message: "缺少必需参数 file".to_string(),
-    })?;
-    let line =
-        args.get("line")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| ToolError::InvalidArguments {
-                tool: "insert_at_line".to_string(),
-                message: "缺少必需参数 line（应为整数）".to_string(),
-            })?;
-    let content = get_string_arg(args, "content").map_err(|_| ToolError::InvalidArguments {
-        tool: "insert_at_line".to_string(),
-        message: "缺少必需参数 content".to_string(),
-    })?;
-
-    // 行号校验：line 必须 >= 1
-    if line == 0 {
-        return Err(ToolError::InvalidArguments {
-            tool: "insert_at_line".to_string(),
-            message: "line 必须大于等于 1（1-based 行号）".to_string(),
-        });
-    }
-
-    let full_path = resolve_path(file, context)?;
-
-    // 读取现有内容（文件不存在时按空内容处理，即创建新文件）
-    // H2 编码对称 + M2 原子写：检测原编码，写回保持一致
-    let (original, file_encoding, has_bom) = match read_file_for_edit(&full_path).await {
-        Ok(v) => v,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            (String::new(), crate::FileEncoding::Utf8, false)
-        }
-        Err(e) => {
-            return Err(ToolError::ExecutionFailed {
-                tool: "insert_at_line".to_string(),
-                message: format!("读取文件 失败: {}", io_error_reason(&e)),
-            })
-        }
-    };
-
-    // 检测行尾风格以保留原始文件风格（\r\n 或 \n）
-    let line_ending = if original.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let had_trailing_newline = original.ends_with('\n');
-
-    let mut lines: Vec<String> = original.lines().map(|s| s.to_string()).collect();
-
-    // 计算插入位置（0-based）；line 超出末尾时追加到末尾
-    let mut insert_idx = line as usize;
-    insert_idx = insert_idx.saturating_sub(1); // 转为 0-based
-    if insert_idx > lines.len() {
-        insert_idx = lines.len();
-    }
-
-    // 将插入内容按行拆分（空字符串视为一个空行）
-    let mut insert_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-    if insert_lines.is_empty() {
-        insert_lines.push(String::new());
-    }
-    let inserted_count = insert_lines.len();
-
-    // 逐行插入
-    for (offset, l) in insert_lines.into_iter().enumerate() {
-        lines.insert(insert_idx + offset, l);
-    }
-
-    // 重新拼接，保留原始行尾风格和末尾换行符
-    let mut new_content = lines.join(line_ending);
-    if had_trailing_newline {
-        new_content.push_str(line_ending);
-    }
-
-    // M2 修复：原子写入（原 tokio::fs::write 崩溃时会把原文件截断为半截内容）
-    write_edit_file_with_encoding(
-        "insert_at_line",
-        &full_path,
-        &new_content,
-        file_encoding,
-        has_bom,
-        context,
-    )?;
-    record_file_fingerprint(context, &full_path, &new_content);
-
-    let summary = format!(
-        "文件: {}\n操作: 在第 {} 行前插入\n插入行数: {}\n当前总行数: {}",
-        full_path.display(),
-        line,
-        inserted_count,
-        lines.len()
-    );
-    Ok(ToolExecutionResult::success("insert_at_line", summary))
-}
-
-/// 执行 replace_lines：替换指定行范围的内容
-///
-/// 参数: file (必须), start_line (必须, 1-based 包含), end_line (必须, 1-based 包含), content (必须)
-/// start_line 必须 >= 1，end_line 必须 >= start_line。end_line 超出末尾时自动截断到末尾。
-async fn execute_replace_lines(
-    args: &serde_json::Value,
-    context: &ToolContext,
-) -> ToolResult<ToolExecutionResult> {
-    let file = get_string_arg(args, "file").map_err(|_| ToolError::InvalidArguments {
-        tool: "replace_lines".to_string(),
-        message: "缺少必需参数 file".to_string(),
-    })?;
-    let start_line = args
-        .get("start_line")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| ToolError::InvalidArguments {
-            tool: "replace_lines".to_string(),
-            message: "缺少必需参数 start_line（应为整数）".to_string(),
-        })?;
-    let end_line = args
-        .get("end_line")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| ToolError::InvalidArguments {
-            tool: "replace_lines".to_string(),
-            message: "缺少必需参数 end_line（应为整数）".to_string(),
-        })?;
-    let content = get_string_arg(args, "content").map_err(|_| ToolError::InvalidArguments {
-        tool: "replace_lines".to_string(),
-        message: "缺少必需参数 content".to_string(),
-    })?;
-
-    // 行号校验
-    if start_line == 0 {
-        return Err(ToolError::InvalidArguments {
-            tool: "replace_lines".to_string(),
-            message: "start_line 必须大于等于 1（1-based 行号）".to_string(),
-        });
-    }
-    if end_line < start_line {
-        return Err(ToolError::InvalidArguments {
-            tool: "replace_lines".to_string(),
-            message: format!(
-                "end_line ({}) 不能小于 start_line ({})",
-                end_line, start_line
-            ),
-        });
-    }
-
-    let full_path = resolve_path(file, context)?;
-
-    // 读取文件内容（replace_lines 要求文件已存在）
-    // H2 编码对称 + M2 原子写：检测原编码，写回保持一致
-    let (original, file_encoding, has_bom) = match read_file_for_edit(&full_path).await {
-        Ok(v) => v,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ToolError::ExecutionFailed {
-                tool: "replace_lines".to_string(),
-                message: format!(
-                    "文件 '{}' 不存在。请先用 read_file 或 list_directory 确认路径正确后再替换。",
-                    full_path.display()
-                ),
-            });
-        }
-        Err(e) => {
-            return Err(ToolError::ExecutionFailed {
-                tool: "replace_lines".to_string(),
-                message: format!("读取文件 失败: {}", io_error_reason(&e)),
-            });
-        }
-    };
-
-    // 检测行尾风格以保留原始文件风格
-    let line_ending = if original.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let had_trailing_newline = original.ends_with('\n');
-
-    let mut lines: Vec<String> = original.lines().map(|s| s.to_string()).collect();
-    let total_lines = lines.len();
-
-    // 起始行超出文件行数
-    if (start_line as usize) > total_lines {
-        return Err(ToolError::ExecutionFailed {
-            tool: "replace_lines".to_string(),
-            message: format!(
-                "start_line ({}) 超出文件总行数 ({})",
-                start_line, total_lines
-            ),
-        });
-    }
-
-    // 计算替换范围 [start_idx, end_idx)（0-based，end exclusive）
-    let start_idx = (start_line - 1) as usize;
-    // end_line 为 1-based 包含，转为 0-based exclusive；超出末尾时截断
-    let end_idx = std::cmp::min(end_line as usize, total_lines);
-    let replaced_count = end_idx - start_idx;
-
-    // 将替换内容按行拆分（空字符串视为一个空行）
-    let mut replace_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-    if replace_lines.is_empty() {
-        replace_lines.push(String::new());
-    }
-    let new_count = replace_lines.len();
-
-    // 替换指定范围
-    lines.splice(start_idx..end_idx, replace_lines);
-
-    // 重新拼接，保留原始行尾风格和末尾换行符
-    let mut new_content = lines.join(line_ending);
-    if had_trailing_newline {
-        new_content.push_str(line_ending);
-    }
-
-    // M2 修复：原子写入（原 tokio::fs::write 崩溃时会把原文件截断为半截内容）
-    write_edit_file_with_encoding(
-        "replace_lines",
-        &full_path,
-        &new_content,
-        file_encoding,
-        has_bom,
-        context,
-    )?;
-    record_file_fingerprint(context, &full_path, &new_content);
-
-    let summary = format!(
-        "文件: {}\n操作: 替换第 {}-{} 行\n替换行数: {} → {}\n当前总行数: {}",
-        full_path.display(),
-        start_line,
-        end_line,
-        replaced_count,
-        new_count,
-        lines.len()
-    );
-    Ok(ToolExecutionResult::success("replace_lines", summary))
-}
-
-/// #9 Pi 式参数自动修复：处理模型对 complex schema 的错误序列化
-///
-/// Opus 4.6 / GLM-5.1 等模型偶尔会：
-/// 1. 把整个 edits 数组 JSON.stringify 成一个字符串 → 需要 JSON.parse 解包
-/// 2. 单个 edit 对象没包成数组 → 需要自动包装成 `[obj]`
-fn prepare_edits_arg(raw: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
-    // 情况 1：edits 被 JSON.stringify 成字符串 → 尝试 JSON.parse
-    if let Some(s) = raw.as_str() {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
-            return normalize_edits_value(&parsed);
-        }
-        return None;
-    }
-    normalize_edits_value(raw)
-}
-
-fn normalize_edits_value(v: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
-    if let Some(arr) = v.as_array() {
-        Some(arr.clone())
-    } else if let Some(obj) = v.as_object() {
-        // 情况 2：单个 edit 对象没包成数组 → 自动包装
-        if obj.contains_key("old_str")
-            || obj.contains_key("oldText")
-            || obj.contains_key("old_string")
-            || obj.contains_key("old_text")
-        {
-            Some(vec![v.clone()])
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// 执行 multi_edit：对单个文件执行多次查找替换（原子性）
-///
-/// 参数:
-/// - file (必须): 要编辑的文件路径
-/// - edits (必须): 编辑操作列表，每个元素包含 old_text / new_text / occurrence (可选)
-///
-/// 原子性保证：所有编辑全部成功才写入文件；任意一个编辑失败则整体回滚（不修改文件）。
-///
-/// 实现策略：
-/// 1. 先在原始内容中计算所有编辑的目标位置（一次性定位，避免前面编辑改变后面编辑的位置）
-/// 2. 按位置从后往前应用编辑（避免前面编辑导致后面编辑位置偏移）
-/// 3. 任意编辑失败则整体回滚（文件未修改）
-async fn execute_multi_edit(
-    args: &serde_json::Value,
-    context: &ToolContext,
-) -> ToolResult<ToolExecutionResult> {
-    let edits = args
-        .get("edits")
-        .and_then(prepare_edits_arg)
-        .ok_or_else(|| ToolError::InvalidArguments {
-            tool: "multi_edit".to_string(),
-            message: "缺少必需参数 edits（应为数组）".to_string(),
-        })?;
-
-    // 空编辑列表直接报错（无意义操作）
-    if edits.is_empty() {
-        return Err(ToolError::InvalidArguments {
-            tool: "multi_edit".to_string(),
-            message: "edits 不能为空数组".to_string(),
-        });
-    }
-
-    // R43: file 改为可选——先取外层 file/file_path/path，缺失则从 edits[0] 推断。
-    // 模型经常把 multi_edit 当作 multi_file_edit 用，在 edits 每项里放路径而忘了
-    // 外层 file，强制 required 会在 schema 校验层直接 dur=0 拒绝调用。
-    // v1.0.340：edits 项内的路径同时接受 file/file_path/path 三个别名——真实事故中
-    // 模型在 edit 项里用了 "file" 键（与外层键同名），旧实现只读 file_path/path 导致
-    // "缺少文件路径参数" 误拒（同文件两处编辑被迫拆成两次 edit_file）。
-    let file = args
-        .get("file")
-        .or_else(|| args.get("file_path"))
-        .or_else(|| args.get("path"))
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            // 回退：从第一个 edit 项取 file/file_path/path
-            edits
-                .first()
-                .and_then(|e| {
-                    e.get("file")
-                        .or_else(|| e.get("file_path"))
-                        .or_else(|| e.get("path"))
-                })
-                .and_then(|v| v.as_str())
-        })
-        .ok_or_else(|| ToolError::InvalidArguments {
-            tool: "multi_edit".to_string(),
-            message:
-                "缺少文件路径参数：请提供外层 file/file_path，或在 edits 每项中提供 file/file_path"
-                    .to_string(),
-        })?;
-
-    let full_path = resolve_path(file, context)?;
-
-    // 读取文件内容（文件必须存在）
-    // H2 编码对称修复：检测原编码，写回时保持一致
-    let (original_content, file_encoding, has_bom) = match read_file_for_edit(&full_path).await {
-        Ok(v) => v,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let suggestions = find_similar_files_deep(&full_path, &context.working_dir);
-            // 无相似建议时，给出最近存在的祖先目录，让模型知道该 list 哪里
-            let anchor = deepest_existing_ancestor(&full_path)
-                .or_else(|| deepest_existing_ancestor(std::path::Path::new(&context.working_dir)))
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| context.working_dir.clone());
-            let msg = if suggestions.is_empty() {
-                format!(
-                    "文件 '{}' 不存在，且未找到相似文件。请先用 list_directory 查看 '{}' \
-                     的实际内容，或用 glob 搜索真实文件名，再编辑真实存在的文件，不要臆造路径。",
-                    full_path.display(),
-                    anchor
-                )
-            } else {
-                format!(
-                    "文件 '{}' 不存在。你是否想找:\n{}\n\
-                     若都不是，请先用 list_directory 查看 '{}' 的实际内容，\
-                     或用 glob 搜索真实文件名。",
-                    full_path.display(),
-                    suggestions.join("\n"),
-                    anchor
-                )
-            };
-
-            return Err(ToolError::ExecutionFailed {
-                tool: "multi_edit".to_string(),
-                message: msg,
-            });
-        }
-        Err(e) => {
-            return Err(ToolError::ExecutionFailed {
-                tool: "multi_edit".to_string(),
-                message: format!("读取文件 失败: {}", io_error_reason(&e)),
-            });
-        }
-    };
-
-    // ── 文件内容过期检测 ──
-    // 比对当前内容与注册表中上次 read_file/write 记录的指纹：不一致说明模型基于的
-    // 是旧内容（文件已被其他工具或外部修改）。此时 read_file_for_edit 已读到最新内容，
-    // 工具自动基于最新内容重读编辑（无需模型手动重读）；同时标记过期，用于：
-    // - 编辑成功时在结果中提示，让模型意识到旧内容已失效；
-    // - old_text 匹配失败时明确指引"先 read_file 重读最新内容"。
-    let file_was_stale = is_file_content_stale(context, &full_path, &original_content);
-    let stale_hint = if file_was_stale {
-        "检测到文件内容自上次读取后已过期（可能被其他工具或外部修改），本次已自动重读最新内容后执行编辑"
-    } else {
-        ""
-    };
-
-    // ── 阶段一：在原始内容中定位所有编辑的目标位置 ──
-    // 先计算所有位置，避免前面编辑改变后面编辑的 occurrence 定位
-    #[derive(Debug)]
-    struct PlannedEdit {
-        edit_idx: usize,
-        old_text: String,
-        new_text: String,
-        pos: usize,
-        end: usize,
-        line_no: usize,
-        occurrence: usize,
-    }
-
-    let mut planned_edits: Vec<PlannedEdit> = Vec::new();
-    // R2.4-FIX：记录是否有某处编辑走了缩进无关的模糊匹配，便于在 summary 中提示。
-    let mut used_fuzzy = false;
-
-    for (idx, edit) in edits.iter().enumerate() {
-        // old_text / old_str / old_string 别名兼容（与 edit_file、multi_file_edit 保持一致）
-        let old_text = edit
-            .get("old_text")
-            .or_else(|| edit.get("old_str"))
-            .or_else(|| edit.get("old_string"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidArguments {
-                tool: "multi_edit".to_string(),
-                message: format!(
-                    "edits[{}].old_text (或 old_str / old_string) 缺失或非字符串",
-                    idx
-                ),
-            })?;
-
-        // new_text / new_str / new_string 别名兼容
-        let new_text = edit
-            .get("new_text")
-            .or_else(|| edit.get("new_str"))
-            .or_else(|| edit.get("new_string"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidArguments {
-                tool: "multi_edit".to_string(),
-                message: format!(
-                    "edits[{}].new_text (或 new_str / new_string) 缺失或非字符串",
-                    idx
-                ),
-            })?;
-
-        if old_text.is_empty() {
-            return Err(ToolError::InvalidArguments {
-                tool: "multi_edit".to_string(),
-                message: format!("edits[{}].old_text 不能为空字符串", idx),
-            });
-        }
-
-        // L10 修复：与 edit_file 对齐，新旧文本相同属无意义编辑，直接拒绝
-        // （新文本可为空字符串表示删除，故仅拦二者完全相同的场景）
-        if old_text == new_text {
-            return Err(ToolError::InvalidArguments {
-                tool: "multi_edit".to_string(),
-                message: format!(
-                    "edits[{}].old_text 与 new_text 相同，编辑无意义。请确认要替换的内容是否正确。",
-                    idx
-                ),
-            });
-        }
-
-        let occurrence = edit.get("occurrence").and_then(|v| v.as_u64());
-
-        let (pos, occ) = if let Some(n) = occurrence {
-            // 指定 occurrence：只替换第 N 次出现（1-based）
-            if n == 0 {
-                return Err(ToolError::InvalidArguments {
-                    tool: "multi_edit".to_string(),
-                    message: format!("edits[{}].occurrence 必须 >= 1（1-based）", idx),
-                });
-            }
-            let n = n as usize;
-
-            // 计算第 N 次出现的位置
-            let mut found_pos: Option<usize> = None;
-            let mut search_from = 0usize;
-            let mut count = 0usize;
-            while let Some(p) = original_content[search_from..].find(old_text) {
-                count += 1;
-                if count == n {
-                    found_pos = Some(search_from + p);
-                    break;
-                }
-                // 跳过本次匹配，继续搜索
-                search_from = search_from + p + old_text.len();
-                if search_from >= original_content.len() {
-                    break;
-                }
-            }
-
-            match found_pos {
-                Some(p) => (p, n),
-                None => {
-                    let total = original_content.matches(old_text).count();
-                    return Err(ToolError::ExecutionFailed {
-                        tool: "multi_edit".to_string(),
-                        message: format!(
-                            "edits[{}]: 文件中只找到 {} 处 'old_text'，无法替换第 {} 次出现（原子性失败，文件未修改）",
-                            idx, total, n
-                        ),
-                    });
-                }
-            }
-        } else {
-            // 未指定 occurrence：默认替换第一处（v1.0.143「先定位后应用」策略，
-            // 与 Claude Code MultiEdit 序列化语义一致——同一 old_text 出现 N 次时
-            // 用 N 条 edits 依次替换，编辑按序生效）。
-            // v1.0.224：仅保留 0 匹配时的错误指引增强，多处匹配不再强制唯一。
-            match original_content.find(old_text) {
-                Some(p) => {
-                    // R2.4-FIX 边界：old_text 以空白开头且命中位置是"行缩进中间"
-                    // （命中点之前还有更多空白）时，精确替换会破坏该行缩进——
-                    // 如 old_text="  doWork();"（2 空格）命中 "    doWork();"（4 空格）
-                    // 行中间，替换后缩进被砍半，正是历史会话中模型反复用 edit_file
-                    // 修缩进的根因。此时视为缩进不匹配，走缩进无关的整行修正。
-                    let leading_ws = old_text.len() - old_text.trim_start().len();
-                    let line_start = original_content[..p]
-                        .rfind('\n')
-                        .map(|q| q + 1)
-                        .unwrap_or(0);
-                    let hit_offset = p - line_start;
-                    // 行实际缩进长度（行首到第一个非空白字符）
-                    let line_indent = original_content[line_start..]
-                        .bytes()
-                        .take_while(|&b| b == b' ' || b == b'\t')
-                        .count();
-                    // old_text 从缩进区中间开始（命中偏移小于行实际缩进）时，精确替换
-                    // 会把行缩进砍掉，视为缩进不匹配，走缩进无关的整行修正。
-                    let hit_in_indent = hit_offset > 0
-                        && leading_ws > 0
-                        && hit_offset < line_indent
-                        && original_content[line_start..p]
-                            .chars()
-                            .all(|c| c.is_whitespace());
-                    if hit_in_indent {
-                        // 回退到缩进无关匹配：trim 后唯一命中则整行修正，否则报错
-                        let normalized_old = normalize_whitespace(old_text);
-                        let normalized_content = normalize_whitespace(&original_content);
-                        let fuzzy_count = normalized_content.matches(&normalized_old).count();
-                        if fuzzy_count == 1 {
-                            if let Some((ostart, oend)) = map_fuzzy_pos_to_original(
-                                &original_content,
-                                &normalized_content,
-                                normalized_content.find(&normalized_old).unwrap_or(0),
-                                &normalized_old,
-                            ) {
-                                if ostart <= oend
-                                    && ostart < original_content.len()
-                                    && oend <= original_content.len()
-                                    && original_content.is_char_boundary(ostart)
-                                    && original_content.is_char_boundary(oend)
-                                {
-                                    warn!(
-                                        "multi_edit: edits[{}] old_text 是行缩进子串，改用缩进无关匹配整行修正",
-                                        idx
-                                    );
-                                    used_fuzzy = true;
-                                    planned_edits.push(PlannedEdit {
-                                        edit_idx: idx,
-                                        old_text: original_content[ostart..oend].to_string(),
-                                        // 保留文件原有缩进：去掉 new_text 自带前导空白，避免
-                                        // "原缩进 + new_text 缩进"叠加（ostart 为内容起点，不含缩进）。
-                                        new_text: new_text.trim_start().to_string(),
-                                        pos: ostart,
-                                        end: oend,
-                                        line_no: original_content[..ostart].matches('\n').count()
-                                            + 1,
-                                        occurrence: 1,
-                                    });
-                                    continue;
-                                }
-                            }
-                        }
-                        // 无法可靠整行修正：明确报错，避免破坏缩进
-                        return Err(ToolError::ExecutionFailed {
-                            tool: "multi_edit".to_string(),
-                            message: format!(
-                                "edits[{}]: old_text 的缩进与文件第 {} 行实际缩进不一致（old_text 以空白开头，但命中位置在缩进中间）。\
-                                 请不要用部分缩进子串做 old_text；请先用 read_file 查看最新内容，复制包含完整缩进的精确文本作为 old_text，\
-                                 {}\n\
-                                 第 {} 行实际内容: {:?}",
-                                idx,
-                                byte_pos_to_line(&original_content, p),
-                                if file_was_stale { format!("[过期提示] {}", stale_hint) } else { String::new() },
-                                byte_pos_to_line(&original_content, p),
-                                original_content
-                                    .lines()
-                                    .nth(byte_pos_to_line(&original_content, p).saturating_sub(1))
-                                    .unwrap_or("")
-                            ),
-                        });
-                    }
-                    (p, 1)
-                }
-                None => {
-                    // R2.4-FIX：模型基于过期内容构造 old_text 时（multi_edit 会话实测
-                    // #300：一次失败引发连续 4 次 read_file + 3 次 edit_file 的补救循环），
-                    // 仅报"未找到"会迫使模型盲目重读整个文件再盲试。这里对齐 edit_file：
-                    // 给出明确的根因诊断 + 可复制的附近行片段，让模型一次性看清真实内容。
-                    // 也尝试缩进无关的模糊匹配（normalize_whitespace 后唯一匹配可自动修正）。
-                    let mut hint = format!(
-                        "edits[{}]: 文件中未找到 'old_text'（原子性失败，文件未修改）。",
-                        idx
-                    );
-                    // 缩进/换行无关的模糊匹配：唯一命中时直接自动修正，并提示模型
-                    let normalized_old = normalize_whitespace(old_text);
-                    let normalized_content = normalize_whitespace(&original_content);
-                    let fuzzy_count = normalized_content.matches(&normalized_old).count();
-                    if fuzzy_count == 1 {
-                        // 唯一模糊匹配：映射回原始内容并自动修正
-                        if let Some((ostart, oend)) = map_fuzzy_pos_to_original(
-                            &original_content,
-                            &normalized_content,
-                            normalized_content.find(&normalized_old).unwrap_or(0),
-                            &normalized_old,
-                        ) {
-                            if ostart <= oend
-                                && ostart < original_content.len()
-                                && oend <= original_content.len()
-                                && original_content.is_char_boundary(ostart)
-                                && original_content.is_char_boundary(oend)
-                            {
-                                warn!(
-                                    "multi_edit: edits[{}] 精确匹配失败，使用缩进无关匹配自动修正",
-                                    idx
-                                );
-                                used_fuzzy = true;
-                                planned_edits.push(PlannedEdit {
-                                    edit_idx: idx,
-                                    old_text: original_content[ostart..oend].to_string(),
-                                    // 保留文件原有缩进：去掉 new_text 自带前导空白
-                                    new_text: new_text.trim_start().to_string(),
-                                    pos: ostart,
-                                    end: oend,
-                                    line_no: original_content[..ostart].matches('\n').count() + 1,
-                                    occurrence: 1,
-                                });
-                                continue;
-                            }
-                        }
-                        hint.push_str("\n【模糊匹配】找到 1 处缩进/换行无关匹配，但无法可靠映射到原文件位置，请使用精确 old_text。");
-                    } else if fuzzy_count > 1 {
-                        hint.push_str(&format!(
-                            "\n【模糊匹配】找到 {} 处缩进/换行无关匹配，请提供更长的 old_text 包含前后文。",
-                            fuzzy_count
-                        ));
-                    }
-                    hint.push_str("\n【根本原因】old_text 基于过期的文件内容——目标片段已被之前的编辑修改，或缩进/换行/大小写与当前文件不一致。");
-                    if file_was_stale {
-                        hint.push_str(&format!("\n[过期提示] {}。", stale_hint));
-                    }
-                    hint.push_str("\n【解决方案】不要重复使用相同 old_text。先用 read_file 获取最新内容，从最新内容中复制要替换的精确文本作为 old_text；文件较大时可用 search_files 的 content 参数定位行号，再用 read_file 的 offset/limit 分段读取。");
-                    hint.push_str("\n文件前 15 行（供参考）:\n");
-                    for (i, line) in original_content.lines().take(15).enumerate() {
-                        hint.push_str(&format!("{:>6}\t{}\n", i + 1, line));
-                    }
-                    return Err(ToolError::ExecutionFailed {
-                        tool: "multi_edit".to_string(),
-                        message: hint,
-                    });
-                }
-            }
-        };
-
-        // 验证位置有效性
-        if pos >= original_content.len() || !original_content.is_char_boundary(pos) {
-            return Err(ToolError::ExecutionFailed {
-                tool: "multi_edit".to_string(),
-                message: format!(
-                    "edits[{}]: 替换位置无效 pos={}, content_len={}",
-                    idx,
-                    pos,
-                    original_content.len()
-                ),
-            });
-        }
-        let end = pos + old_text.len();
-        if end > original_content.len() || !original_content.is_char_boundary(end) {
-            return Err(ToolError::ExecutionFailed {
-                tool: "multi_edit".to_string(),
-                message: format!(
-                    "edits[{}]: 替换结束位置无效 end={}, content_len={}",
-                    idx,
-                    end,
-                    original_content.len()
-                ),
-            });
-        }
-
-        let line_no = original_content[..pos].matches('\n').count() + 1;
-
-        planned_edits.push(PlannedEdit {
-            edit_idx: idx,
-            old_text: old_text.to_string(),
-            new_text: new_text.to_string(),
-            pos,
-            end,
-            line_no,
-            occurrence: occ,
-        });
-    }
-
-    // ── 阶段二：按位置从后往前应用编辑（避免位置偏移） ──
-    // 按 pos 降序排序
-    planned_edits.sort_by_key(|b| std::cmp::Reverse(b.pos));
-
-    let mut content = original_content.clone();
-    let mut applied_count: usize = 0;
-    let mut details: Vec<String> = Vec::new();
-
-    for edit in &planned_edits {
-        // 重新验证位置在当前 content 中是否仍然有效（理论上应该有效，因为从后往前应用）
-        if edit.pos >= content.len() || edit.end > content.len() {
-            return Err(ToolError::ExecutionFailed {
-                tool: "multi_edit".to_string(),
-                message: format!(
-                    "edits[{}]: 应用编辑时位置无效 pos={}, end={}, content_len={}（可能因前面的编辑导致位置变化）",
-                    edit.edit_idx, edit.pos, edit.end, content.len()
-                ),
-            });
-        }
-
-        // 验证 old_text 在目标位置是否匹配（防止重叠编辑冲突）
-        let actual_text = &content[edit.pos..edit.end];
-        if actual_text != edit.old_text {
-            return Err(ToolError::ExecutionFailed {
-                tool: "multi_edit".to_string(),
-                message: format!(
-                    "edits[{}]: 在位置 {} 处的文本与 old_text 不匹配（可能因前面的编辑导致内容变化）。\n  期望: {:?}\n  实际: {:?}",
-                    edit.edit_idx, edit.pos, edit.old_text, actual_text
-                ),
-            });
-        }
-
-        content.replace_range(edit.pos..edit.end, &edit.new_text);
-        applied_count += 1;
-        details.push(format!(
-            "  #{}: 第 {} 次出现 (行 ~{}) 替换 {} → {} 字符",
-            edit.edit_idx + 1,
-            edit.occurrence,
-            edit.line_no,
-            edit.old_text.len(),
-            edit.new_text.len()
-        ));
-    }
-
-    // ── 阶段三：写入文件 ──（H2：按原编码写回）
-    write_edit_file_with_encoding(
-        "multi_edit",
-        &full_path,
-        &content,
-        file_encoding,
-        has_bom,
-        context,
-    )?;
-    record_file_fingerprint(context, &full_path, &content);
-
-    let summary = format!(
-        "文件: {}\n操作: 成功应用 {} / {} 处编辑\n{}{}{}",
-        full_path.display(),
-        applied_count,
-        edits.len(),
-        details.join("\n"),
-        if file_was_stale {
-            format!("\n[过期提示] {}", stale_hint)
-        } else {
-            String::new()
-        },
-        if used_fuzzy {
-            "\n[模糊修正] 部分 old_text 因缩进/换行差异使用了缩进无关匹配自动修正，后续编辑请以本次结果为准。"
-        } else {
-            ""
-        }
-    );
-    Ok(ToolExecutionResult::success("multi_edit", summary))
-}
-
-/// 执行 multi_file_edit：对多个文件执行原子查找替换（事务保证）
-///
-/// 参数:
-/// - description (必需): 事务描述
-/// - edits (必需): 多文件编辑操作列表，每个元素包含 file_path / old_str / new_str
-///
-/// 原子性保证（两阶段提交）：
-/// 1. 阶段一（验证）：读取所有目标文件，在内存中应用每处替换，校验 old_str 唯一匹配。
-///    阶段一任一失败立即返回错误，所有文件保持原状（无任何 IO 写入）。
-/// 2. 阶段二（事务）：开启 EditTransaction 事务（若配置了回调），逐文件写入，
-///    全部成功则提交；任一写入失败则回滚（CheckpointManager 还原文件到事务开始前）。
-///
-/// 若 `edit_transaction_callback` 未配置，退化为非事务模式：
-/// 逐文件应用替换，任一失败时已写入的文件不会回滚（行为同多次 edit_file 串行调用）。
 /// 收集子串在文件内容中的所有匹配位置及上下文
 ///
 /// 返回格式为每个匹配一组行号和该匹配所在行前后 ±N 行上下文。
@@ -7129,831 +6436,6 @@ fn collect_match_contexts(content: &str, pattern: &str, context_lines: usize) ->
     }
 
     result
-}
-
-/// 此时阶段一仍提供"先校验全部 old_str 再开始写入"的弱原子性保证。
-///
-/// 对同一文件的多处替换：阶段一用 HashMap 聚合，按 multi_edit 风格在内存中串行应用，
-/// 避免后写入覆盖先写入的问题。
-async fn execute_multi_file_edit(
-    args: &serde_json::Value,
-    context: &ToolContext,
-) -> ToolResult<ToolExecutionResult> {
-    // description 改为可选：缺失时自动生成默认描述，避免因模型不传 description 被拒
-    let description = get_string_arg(args, "description").unwrap_or("multi_file_edit 事务");
-
-    let edits = args
-        .get("edits")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| ToolError::InvalidArguments {
-            tool: "multi_file_edit".to_string(),
-            message: "缺少必需参数 edits（应为数组）".to_string(),
-        })?;
-
-    if edits.is_empty() {
-        return Err(ToolError::InvalidArguments {
-            tool: "multi_file_edit".to_string(),
-            message: "edits 不能为空数组".to_string(),
-        });
-    }
-
-    // ── 阶段一：解析 + 校验所有 edits，按文件聚合并在内存中应用替换 ──
-    // 使用 Vec 而非 HashMap 以保持稳定顺序（基于首次出现的文件路径）
-    use std::collections::HashMap;
-    let mut file_order: Vec<String> = Vec::new();
-    let mut file_index: HashMap<String, usize> = HashMap::new();
-    // 每个文件累计的 (old_str, new_str) 列表
-    let mut file_edits: Vec<Vec<(String, String)>> = Vec::new();
-    // 每个文件对应的解析后全路径
-    let mut file_full_paths: Vec<std::path::PathBuf> = Vec::new();
-
-    for (idx, edit) in edits.iter().enumerate() {
-        // R42-FIX: edits 子项也支持 file/file_path/path、old_str/old_string、new_str/new_string 别名，
-        // 与 edit_file 保持一致；否则模型用别名时会在 schema 校验层被拒（dur=0），
-        // 导致 multi_file_edit 从未到达 executor。
-        // v1.0.340：补上 "file" 别名——multi_edit 外层路径键就叫 file，模型在两个工具间
-        // 切换时经常在 multi_file_edit 的 edit 项里也写 file（真实事故 2026-09-20）。
-        let file_path = edit
-            .get("file_path")
-            .or_else(|| edit.get("path"))
-            .or_else(|| edit.get("file"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidArguments {
-                tool: "multi_file_edit".to_string(),
-                message: format!("edits[{}].file_path (或 path/file) 缺失或非字符串", idx),
-            })?;
-        let old_str = edit
-            .get("old_str")
-            .or_else(|| edit.get("old_string"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidArguments {
-                tool: "multi_file_edit".to_string(),
-                message: format!("edits[{}].old_str (或 old_string) 缺失或非字符串", idx),
-            })?;
-        let new_str = edit
-            .get("new_str")
-            .or_else(|| edit.get("new_string"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidArguments {
-                tool: "multi_file_edit".to_string(),
-                message: format!("edits[{}].new_str (或 new_string) 缺失或非字符串", idx),
-            })?;
-        if old_str.is_empty() {
-            return Err(ToolError::InvalidArguments {
-                tool: "multi_file_edit".to_string(),
-                message: format!("edits[{}].old_str 不能为空字符串", idx),
-            });
-        }
-
-        // 按文件路径聚合（首次出现时创建条目并解析全路径）
-        let slot = if let Some(&i) = file_index.get(file_path) {
-            i
-        } else {
-            let full_path = resolve_path(file_path, context)?;
-            let i = file_order.len();
-            file_index.insert(file_path.to_string(), i);
-            file_order.push(file_path.to_string());
-            file_edits.push(Vec::new());
-            file_full_paths.push(full_path);
-            i
-        };
-        file_edits[slot].push((old_str.to_string(), new_str.to_string()));
-    }
-
-    // 对每个文件：读取 → 串行应用所有替换 → 校验每处 old_str 唯一匹配
-    // 全部成功后保存 new_content，任一失败立即返回（无 IO 写入）
-    // H2 编码对称 + M2 原子写：记录每个文件的原编码，写回时保持一致
-    let mut pending_writes: Vec<(std::path::PathBuf, String, crate::FileEncoding, bool)> =
-        Vec::with_capacity(file_order.len());
-
-    for (slot, edits_for_file) in file_edits.iter().enumerate() {
-        let full_path = &file_full_paths[slot];
-        let file_display = full_path.display().to_string();
-
-        let (mut content, file_encoding, has_bom) = match read_file_for_edit(full_path).await {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(ToolError::ExecutionFailed {
-                    tool: "multi_file_edit".to_string(),
-                    message: format!("读取文件 '{}' 失败: {}", file_display, e),
-                });
-            }
-        };
-
-        for (sub_idx, (old_str, new_str)) in edits_for_file.iter().enumerate() {
-            let match_count = content.matches(old_str.as_str()).count();
-            if match_count == 0 {
-                return Err(ToolError::ExecutionFailed {
-                    tool: "multi_file_edit".to_string(),
-                    message: format!(
-                        "文件 '{}' 第 {} 处编辑: 未找到 old_str。\n\
-                         建议：先用 search_content 或 read_file 确认当前文件实际内容，\
-                         可能文件已被其他修改更新（原子性失败，未写入任何文件）。\n\
-                         尝试匹配:\n```\n{}\n```",
-                        file_display,
-                        sub_idx + 1,
-                        old_str.chars().take(200).collect::<String>()
-                    ),
-                });
-            }
-            if match_count > 1 {
-                // 收集每个匹配的位置和上下文
-                let matches_info = collect_match_contexts(&content, old_str, 3);
-                return Err(ToolError::ExecutionFailed {
-                    tool: "multi_file_edit".to_string(),
-                    message: format!(
-                        "文件 '{}' 第 {} 处编辑: old_str 在文件中有 {} 处匹配，必须唯一匹配。\n\
-                         匹配位置:\n{}\n\
-                         建议：使用更长/更具体的 old_str（包含前后文）来唯一定位目标行，\
-                         或拆分为多次 edit_file 调用（原子性失败，未写入任何文件）",
-                        file_display,
-                        sub_idx + 1,
-                        match_count,
-                        matches_info
-                    ),
-                });
-            }
-            // 串行应用：后续替换基于前面替换的结果
-            content = content.replacen(old_str.as_str(), new_str.as_str(), 1);
-        }
-
-        pending_writes.push((full_path.clone(), content, file_encoding, has_bom));
-    }
-
-    // ── 阶段二：开启事务（若配置了回调）──
-    let tx_callback = context.edit_transaction_callback.as_ref();
-    let tx_id: Option<String> = if let Some(cb) = tx_callback {
-        let affected: Vec<String> = file_order.clone();
-        match cb.begin_transaction(description, affected).await {
-            Ok(id) => Some(id),
-            Err(e) => {
-                return Err(ToolError::ExecutionFailed {
-                    tool: "multi_file_edit".to_string(),
-                    message: format!("开启事务失败: {}", e),
-                });
-            }
-        }
-    } else {
-        None
-    };
-
-    // ── 阶段三：逐文件原子写入（保留原编码），任一失败则回滚 ──
-    for (i, (full_path, new_content, file_encoding, has_bom)) in pending_writes.iter().enumerate() {
-        // M2 修复：原子写入（原 tokio::fs::write 崩溃时会把原文件截断为半截内容）
-        let encoded = crate::encode_with_encoding(new_content, *file_encoding, *has_bom);
-        if let Err(e) = crate::atomic_write_file(full_path, &encoded).await {
-            // 写入失败：若开启了事务则回滚，并区分回滚成功/失败
-            let rollback_status = if let (Some(cb), Some(id)) = (tx_callback, tx_id.as_ref()) {
-                match cb.rollback_transaction(id).await {
-                    Ok(_) => "（已回滚到事务开始前状态）".to_string(),
-                    Err(re) => format!("（回滚失败，可能存在残留修改: {}）", re),
-                }
-            } else {
-                String::new()
-            };
-            return Err(ToolError::ExecutionFailed {
-                tool: "multi_file_edit".to_string(),
-                message: format!(
-                    "写入文件 '{}' 失败{}: {}",
-                    full_path.display(),
-                    rollback_status,
-                    e
-                ),
-            });
-        }
-        // 记录操作数（便于审计）
-        // R13-DEEP-007: 不再静默丢弃审计记录失败。
-        if let (Some(cb), Some(id)) = (tx_callback, tx_id.as_ref()) {
-            if let Err(e) = cb.record_operation(id).await {
-                tracing::warn!("multi_file_edit 审计记录失败 (tx={}): {}", id, e);
-            }
-        }
-        // 写入成功：更新文件内容指纹，避免后续 multi_edit 误报过期
-        record_file_fingerprint(context, full_path, new_content);
-        let _ = i; // 占位避免 unused 警告
-    }
-
-    // ── 阶段四：提交事务（若开启）──
-    if let (Some(cb), Some(id)) = (tx_callback, tx_id.as_ref()) {
-        if let Err(e) = cb.commit_transaction(id).await {
-            // 提交失败：尝试回滚保护
-            // R13-DEEP-007: 不再静默丢弃回滚失败，将回滚错误合并到返回消息中，
-            // 便于用户感知文件系统可能处于不一致状态。
-            let rollback_status = match cb.rollback_transaction(id).await {
-                Ok(_) => String::new(),
-                Err(rb_err) => {
-                    tracing::error!(
-                        "multi_file_edit 提交失败且回滚也失败 (tx={}): commit_err={}, rollback_err={}",
-                        id, e, rb_err
-                    );
-                    format!("；回滚也失败: {}（文件可能处于不一致状态）", rb_err)
-                }
-            };
-            return Err(ToolError::ExecutionFailed {
-                tool: "multi_file_edit".to_string(),
-                message: format!("提交事务失败: {}{}", e, rollback_status),
-            });
-        }
-    }
-
-    // 生成摘要
-    let mut details = String::new();
-    let mut total_edits = 0usize;
-    for (i, (full_path, _, _, _)) in pending_writes.iter().enumerate() {
-        let n = file_edits[i].len();
-        total_edits += n;
-        details.push_str(&format!(
-            "  #{}: {} ({} 处替换)\n",
-            i + 1,
-            full_path.display(),
-            n
-        ));
-    }
-    let tx_note = if tx_id.is_some() {
-        "（事务已提交）"
-    } else {
-        "（未启用事务回调，仅阶段一校验保护）"
-    };
-    let summary = format!(
-        "✓ 多文件原子编辑完成{}：{} 个文件、{} 处替换\n描述: {}\n{}",
-        tx_note,
-        pending_writes.len(),
-        total_edits,
-        description,
-        details
-    );
-
-    Ok(ToolExecutionResult::success("multi_file_edit", summary))
-}
-
-/// 执行 syntax_aware_edit：语法感知编辑（重命名符号、添加导入、移除未使用导入）
-///
-/// 参数:
-/// - file (必须): 文件路径
-/// - language (可选): 编程语言（自动检测如果未指定）
-/// - action (必须): rename_symbol / add_import / remove_unused
-/// - target (rename_symbol 时必需): 要操作的符号名
-/// - new_name (rename_symbol 时必需): 新名称
-/// - import_statement (add_import 时必需): 导入语句
-async fn execute_syntax_aware_edit(
-    args: &serde_json::Value,
-    context: &ToolContext,
-) -> ToolResult<ToolExecutionResult> {
-    let file = get_string_arg(args, "file").map_err(|_| ToolError::InvalidArguments {
-        tool: "syntax_aware_edit".to_string(),
-        message: "缺少必需参数 file".to_string(),
-    })?;
-
-    let action = get_string_arg(args, "action").map_err(|_| ToolError::InvalidArguments {
-        tool: "syntax_aware_edit".to_string(),
-        message: "缺少必需参数 action".to_string(),
-    })?;
-
-    let language = get_optional_string_arg(args, "language");
-
-    let full_path = resolve_path(file, context)?;
-
-    // 读取文件内容（H2 编码对称修复：检测原编码，写回时保持一致）
-    let (content, file_encoding, has_bom) = match read_file_for_edit(&full_path).await {
-        Ok(v) => v,
-        Err(e) => {
-            return Err(ToolError::ExecutionFailed {
-                tool: "syntax_aware_edit".to_string(),
-                message: format!("读取文件 失败: {}", io_error_reason(&e)),
-            });
-        }
-    };
-
-    // 自动检测语言（基于文件扩展名）
-    let detected_language = language
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| detect_language_from_path(&full_path));
-
-    // 根据动作分发
-    let (new_content, summary) = match action {
-        "rename_symbol" => {
-            let target = args.get("target").and_then(|v| v.as_str()).ok_or_else(|| {
-                ToolError::InvalidArguments {
-                    tool: "syntax_aware_edit".to_string(),
-                    message: "rename_symbol 操作需要 target 参数".to_string(),
-                }
-            })?;
-            let new_name = args
-                .get("new_name")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| ToolError::InvalidArguments {
-                    tool: "syntax_aware_edit".to_string(),
-                    message: "rename_symbol 操作需要 new_name 参数".to_string(),
-                })?;
-
-            if target.is_empty() || new_name.is_empty() {
-                return Err(ToolError::InvalidArguments {
-                    tool: "syntax_aware_edit".to_string(),
-                    message: "target 和 new_name 都不能为空字符串".to_string(),
-                });
-            }
-
-            let (new_content, count) = rename_symbol(&content, target, new_name);
-            if count == 0 {
-                return Err(ToolError::ExecutionFailed {
-                    tool: "syntax_aware_edit".to_string(),
-                    message: format!("文件中未找到符号 '{}' 的出现", target),
-                });
-            }
-            (
-                new_content,
-                format!(
-                    "重命名符号: '{}' → '{}' (语言: {})\n替换处数: {}",
-                    target, new_name, detected_language, count
-                ),
-            )
-        }
-        "add_import" => {
-            let import_statement = args
-                .get("import_statement")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| ToolError::InvalidArguments {
-                    tool: "syntax_aware_edit".to_string(),
-                    message: "add_import 操作需要 import_statement 参数".to_string(),
-                })?;
-
-            if import_statement.is_empty() {
-                return Err(ToolError::InvalidArguments {
-                    tool: "syntax_aware_edit".to_string(),
-                    message: "import_statement 不能为空字符串".to_string(),
-                });
-            }
-
-            let (new_content, insert_line) =
-                add_import(&content, import_statement, &detected_language);
-            (
-                new_content,
-                format!(
-                    "添加导入: '{}' (语言: {})\n插入位置: 第 {} 行后",
-                    import_statement, detected_language, insert_line
-                ),
-            )
-        }
-        "remove_unused" => {
-            let (new_content, removed) = remove_unused_imports(&content, &detected_language);
-            if removed.is_empty() {
-                return Ok(ToolExecutionResult::success(
-                    "syntax_aware_edit",
-                    format!("未发现可移除的未使用导入 (语言: {})", detected_language),
-                ));
-            }
-            (
-                new_content,
-                format!(
-                    "移除未使用导入 (语言: {}):\n{}",
-                    detected_language,
-                    removed
-                        .iter()
-                        .map(|(i, l)| format!("  - 行 {}: {}", i, l))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                ),
-            )
-        }
-        other => {
-            return Err(ToolError::InvalidArguments {
-                tool: "syntax_aware_edit".to_string(),
-                message: format!(
-                    "未知 action: '{}'，支持的值: rename_symbol / add_import / remove_unused",
-                    other
-                ),
-            });
-        }
-    };
-
-    // 写入文件（M2 修复：原子写入 + 保留原编码）
-    write_edit_file_with_encoding(
-        "syntax_aware_edit",
-        &full_path,
-        &new_content,
-        file_encoding,
-        has_bom,
-        context,
-    )?;
-
-    Ok(ToolExecutionResult::success("syntax_aware_edit", summary))
-}
-
-/// 根据文件扩展名推断编程语言
-fn detect_language_from_path(path: &Path) -> String {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase()
-        .as_str()
-    {
-        "rs" => "rust",
-        "py" => "python",
-        "js" | "jsx" | "mjs" | "cjs" => "javascript",
-        "ts" | "tsx" => "typescript",
-        "go" => "go",
-        "java" => "java",
-        "c" | "h" => "c",
-        "cpp" | "cc" | "cxx" | "hpp" | "hxx" => "cpp",
-        "cs" => "csharp",
-        "rb" => "ruby",
-        "php" => "php",
-        "swift" => "swift",
-        "kt" => "kotlin",
-        "scala" => "scala",
-        "sh" | "bash" => "bash",
-        _ => "unknown",
-    }
-    .to_string()
-}
-
-/// 判断字符是否为标识符字符（字母、数字、下划线）
-fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-/// 重命名符号（词边界检测，确保不替换子串）
-///
-/// M6 修复：跳过字符串字面量与注释区段——纯文本词边界替换会误改注释里的
-/// 同名文本和字符串字面量内容（如重命名 data 时把 "data" 字符串一并改掉），
-/// 对"语法感知"的工具语义是实质缺陷。此处用轻量状态机跳过：
-/// - 行注释（// 与 #）与块注释（/* */）内的出现不替换
-/// - 双引号字符串与短字符字面量（'x'、'\n'）内的出现不替换
-///   （单引号 12 字符内未闭合视为 Rust 生命周期等普通语法，不跳过）
-///
-/// 返回新内容和替换次数。
-fn rename_symbol(content: &str, target: &str, new_name: &str) -> (String, usize) {
-    let mut result = String::with_capacity(content.len());
-    let mut count = 0usize;
-    let target_chars: Vec<char> = target.chars().collect();
-    let target_len = target_chars.len();
-    let content_chars: Vec<char> = content.chars().collect();
-    let mut i = 0usize;
-
-    while i < content_chars.len() {
-        let c = content_chars[i];
-
-        // ── 行注释（// 或 #）整段跳过，不替换其中的出现 ──
-        if (c == '/' && content_chars.get(i + 1) == Some(&'/')) || c == '#' {
-            let start = i;
-            while i < content_chars.len() && content_chars[i] != '\n' {
-                i += 1;
-            }
-            for &ch in &content_chars[start..i] {
-                result.push(ch);
-            }
-            continue;
-        }
-
-        // ── 块注释（/* ... */）整段跳过 ──
-        if c == '/' && content_chars.get(i + 1) == Some(&'*') {
-            let start = i;
-            i = (i + 2).min(content_chars.len());
-            while i < content_chars.len()
-                && !(content_chars[i] == '*' && content_chars.get(i + 1) == Some(&'/'))
-            {
-                i += 1;
-            }
-            i = (i + 2).min(content_chars.len());
-            for &ch in &content_chars[start..i] {
-                result.push(ch);
-            }
-            continue;
-        }
-
-        // ── 双引号字符串字面量整段跳过（含转义）──
-        if c == '"' {
-            let start = i;
-            i += 1;
-            while i < content_chars.len() && content_chars[i] != '"' {
-                if content_chars[i] == '\\' {
-                    i += 1; // 跳过转义字符
-                }
-                i += 1;
-            }
-            if i < content_chars.len() {
-                i += 1; // 含闭合引号
-            }
-            for &ch in &content_chars[start..i] {
-                result.push(ch);
-            }
-            continue;
-        }
-
-        // ── 单引号短字符字面量（'x'、'\n'）跳过；未闭合视为普通语法（Rust 生命周期）──
-        if c == '\'' {
-            let mut j = i + 1;
-            let mut closed = false;
-            while j < content_chars.len() && j - i <= 12 {
-                if content_chars[j] == '\\' {
-                    j += 2;
-                    continue;
-                }
-                if content_chars[j] == '\'' {
-                    j += 1;
-                    closed = true;
-                    break;
-                }
-                j += 1;
-            }
-            if closed && j <= content_chars.len() {
-                for &ch in &content_chars[i..j] {
-                    result.push(ch);
-                }
-                i = j;
-                continue;
-            }
-            // 未闭合：当普通字符处理
-            result.push(c);
-            i += 1;
-            continue;
-        }
-
-        // 检查从 i 位置开始的子串是否匹配 target
-        if i + target_len <= content_chars.len() && content_chars[i..i + target_len] == target_chars
-        {
-            // 检查前一个字符是否为标识符字符（词边界）
-            let prev_is_ident = if i == 0 {
-                false
-            } else {
-                is_ident_char(content_chars[i - 1])
-            };
-            // 检查后一个字符是否为标识符字符（词边界）
-            let next_is_ident = if i + target_len == content_chars.len() {
-                false
-            } else {
-                is_ident_char(content_chars[i + target_len])
-            };
-
-            if !prev_is_ident && !next_is_ident {
-                // 词边界匹配，执行替换
-                result.push_str(new_name);
-                count += 1;
-                i += target_len;
-                continue;
-            }
-        }
-        // 不匹配，追加当前字符
-        result.push(content_chars[i]);
-        i += 1;
-    }
-
-    (result, count)
-}
-
-/// 添加导入语句
-///
-/// 检测导入区域末尾（最后一个 import/use/#include/from...import 语句的行），
-/// 在其后插入新导入。如果未找到导入区域，则插入到文件开头。
-///
-/// 返回新内容和插入位置（行号，1-based）。
-fn add_import(content: &str, import_statement: &str, language: &str) -> (String, usize) {
-    let lines: Vec<&str> = content.lines().collect();
-    let import_keywords = import_keywords_for_language(language);
-
-    // 找到最后一个导入语句所在行号
-    let mut last_import_line: Option<usize> = None;
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if import_keywords.iter().any(|kw| trimmed.starts_with(kw)) {
-            last_import_line = Some(i);
-        }
-    }
-
-    let mut new_lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-    let insert_at = match last_import_line {
-        Some(idx) => idx + 1, // 在最后一个导入行后插入
-        None => 0,            // 未找到导入区域，插入到文件开头
-    };
-
-    new_lines.insert(insert_at, import_statement.to_string());
-
-    // 重新拼接，保留原始行尾风格
-    let line_ending = if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut result = new_lines.join(line_ending);
-    // 保留末尾换行符（如果原始文件有）
-    if content.ends_with('\n') && !result.ends_with('\n') {
-        result.push_str(line_ending);
-    }
-
-    (result, insert_at + 1) // 返回 1-based 行号
-}
-
-/// 获取指定语言的导入关键字
-fn import_keywords_for_language(language: &str) -> Vec<&'static str> {
-    match language {
-        "rust" => vec!["use ", "use\t", "extern crate"],
-        "python" => vec!["import ", "from "],
-        "javascript" | "typescript" => vec!["import ", "export ", "const ", "require("],
-        "go" => vec!["import ", "import\t"],
-        "java" | "kotlin" | "scala" => vec!["import "],
-        "c" | "cpp" | "csharp" => vec!["#include", "using "],
-        _ => vec!["import ", "use ", "#include", "from "],
-    }
-}
-
-/// 移除未使用的导入（启发式：导入的符号在文件其余部分未出现）
-///
-/// 返回新内容和被移除的导入列表（每项为 (行号, 行内容)）。
-fn remove_unused_imports(content: &str, language: &str) -> (String, Vec<(usize, String)>) {
-    let lines: Vec<&str> = content.lines().collect();
-    let import_keywords = import_keywords_for_language(language);
-
-    // 收集所有导入行及其索引
-    let mut import_lines: Vec<(usize, &str)> = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if import_keywords.iter().any(|kw| trimmed.starts_with(kw)) {
-            import_lines.push((i, *line));
-        }
-    }
-
-    if import_lines.is_empty() {
-        return (content.to_string(), Vec::new());
-    }
-
-    // 构建非导入行内容（用于检测符号是否被使用）
-    let non_import_content: String = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, line)| {
-            if import_lines.iter().any(|(idx, _)| *idx == i) {
-                None
-            } else {
-                Some(*line)
-            }
-        })
-        .collect::<Vec<&str>>()
-        .join("\n");
-
-    let mut removed: Vec<(usize, String)> = Vec::new();
-    let mut keep_indices: Vec<bool> = vec![true; lines.len()];
-
-    // 检查每个导入是否被使用
-    for (idx, line) in &import_lines {
-        // 提取导入的符号名（最后一个路径组件，去掉通配符和别名）
-        let symbol = extract_imported_symbol(line, language);
-        if let Some(sym) = symbol {
-            if !sym.is_empty() && !non_import_content.contains(sym.as_str()) {
-                // 符号未被使用，标记移除
-                removed.push((*idx + 1, line.to_string()));
-                keep_indices[*idx] = false;
-            }
-        }
-    }
-
-    if removed.is_empty() {
-        return (content.to_string(), Vec::new());
-    }
-
-    // 重建文件内容（移除标记的行）
-    let new_lines: Vec<String> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, line)| {
-            if keep_indices[i] {
-                Some(line.to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    let line_ending = if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut result = new_lines.join(line_ending);
-    if content.ends_with('\n') && !result.ends_with('\n') {
-        result.push_str(line_ending);
-    }
-
-    (result, removed)
-}
-
-/// 从导入语句中提取被导入的符号名
-fn extract_imported_symbol(line: &str, language: &str) -> Option<String> {
-    let trimmed = line.trim();
-    match language {
-        "rust" => {
-            // use std::collections::HashMap;  → HashMap
-            // use std::io::{Read, Write};     → 取最后一个组件（无法精确拆分多符号，保守不处理）
-            if let Some(rest) = trimmed.strip_prefix("use ") {
-                let rest = rest.trim_end_matches(';').trim();
-                if let Some(last) = rest.split("::").last() {
-                    // 处理别名: use foo as bar
-                    if let Some((_, alias)) = last.split_once(" as ") {
-                        return Some(alias.trim().to_string());
-                    }
-                    // 跳过包含 { } 的多符号导入（无法精确判断单个符号）
-                    if last.contains('{') || last.contains('}') || last.contains('*') {
-                        return None;
-                    }
-                    return Some(last.trim().to_string());
-                }
-            }
-            None
-        }
-        "python" => {
-            // import os           → os
-            // from os import path → path
-            // from os import path as p → p
-            if let Some(rest) = trimmed.strip_prefix("from ") {
-                // from X import Y
-                if let Some((_, imported)) = rest.split_once(" import ") {
-                    let imported = imported.trim();
-                    if let Some((_, alias)) = imported.split_once(" as ") {
-                        return Some(alias.trim().to_string());
-                    }
-                    // 跳过多符号导入
-                    if imported.contains(',') || imported.contains('*') {
-                        return None;
-                    }
-                    return Some(imported.to_string());
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("import ") {
-                let rest = rest.trim();
-                if let Some((_, alias)) = rest.split_once(" as ") {
-                    return Some(alias.trim().to_string());
-                }
-                if rest.contains(',') {
-                    return None;
-                }
-                // import a.b.c → 取最后一段 c
-                let last = rest.split('.').next_back().unwrap_or(rest);
-                return Some(last.to_string());
-            }
-            None
-        }
-        "javascript" | "typescript" => {
-            // import foo from 'mod'         → foo
-            // import { foo } from 'mod'     → foo
-            // import * as foo from 'mod'    → foo
-            if let Some(rest) = trimmed.strip_prefix("import ") {
-                let rest = rest.trim_end_matches(';').trim();
-                if let Some((_, alias)) = rest.split_once(" as ") {
-                    return Some(alias.trim().to_string());
-                }
-                // 提取 default 导入或命名导入
-                if let Some((default_part, _)) = rest.split_once(" from ") {
-                    let default_part = default_part.trim();
-                    // 处理 { foo }
-                    if default_part.starts_with('{') {
-                        let inner = default_part
-                            .trim_start_matches('{')
-                            .trim_end_matches('}')
-                            .trim();
-                        if inner.contains(',') {
-                            return None;
-                        }
-                        return Some(inner.to_string());
-                    }
-                    // 跳过 * 导入
-                    if default_part.starts_with('*') {
-                        return None;
-                    }
-                    if default_part.is_empty() {
-                        return None;
-                    }
-                    return Some(default_part.to_string());
-                }
-            }
-            None
-        }
-        "go" => {
-            // import "fmt"     → fmt
-            // import . "fmt"   → fmt
-            // import f "fmt"   → f
-            if let Some(rest) = trimmed.strip_prefix("import ") {
-                let rest = rest.trim();
-                // 去掉引号
-                let rest = rest.trim_matches(|c| c == '"' || c == '\'');
-                // 取最后一段路径
-                let last = rest.split('/').next_back().unwrap_or(rest);
-                return Some(last.to_string());
-            }
-            None
-        }
-        "c" | "cpp" => {
-            // #include <stdio.h>  → stdio
-            // #include "foo.h"    → foo
-            if let Some(rest) = trimmed.strip_prefix("#include") {
-                let rest = rest.trim();
-                let rest = rest.trim_matches(|c| c == '<' || c == '>' || c == '"' || c == '\'');
-                // 去掉扩展名
-                let stem = rest.split('.').next().unwrap_or(rest);
-                return Some(stem.to_string());
-            }
-            None
-        }
-        _ => None,
-    }
 }
 
 /// 规范化空白：去除每行首尾空白，用单个换行连接
@@ -8073,6 +6555,51 @@ fn map_fuzzy_pos_to_original(
     let original_end = clamp_to_char_boundary(original, original_end, false);
 
     Some((original_start, original_end))
+}
+
+/// 收集缩进无关（规范化后）匹配在原始文件中的起始行号（1-based）。
+///
+/// 用于 fuzzy 多匹配报错时告诉模型每处匹配的具体行，便于其直接传 `start_line`
+/// 精确消歧（v1.0.404 前 fuzzy 多匹配只报数量，模型无从下手）。
+/// 最多返回 `limit` 个；不重叠 `find` 迭代与 `str::matches().count()` 口径一致。
+fn collect_fuzzy_match_lines(
+    content: &str,
+    normalized_content: &str,
+    normalized_old: &str,
+    limit: usize,
+) -> String {
+    let mut lines_found: Vec<usize> = Vec::new();
+    let mut search_from = 0usize;
+    while lines_found.len() < limit {
+        let Some(rel) = normalized_content[search_from..].find(normalized_old) else {
+            break;
+        };
+        let abs_pos = search_from + rel;
+        if let Some((orig_start, _)) =
+            map_fuzzy_pos_to_original(content, normalized_content, abs_pos, normalized_old)
+        {
+            let safe_start = orig_start.min(content.len());
+            let line_no = content[..safe_start].matches('\n').count() + 1;
+            lines_found.push(line_no);
+        }
+        // 至少前进 1 字节，空 pattern 下也不会死循环
+        search_from = abs_pos + normalized_old.len().max(1);
+        if search_from > normalized_content.len() {
+            break;
+        }
+    }
+    if lines_found.is_empty() {
+        return "（无法定位）".to_string();
+    }
+    let mut s = lines_found
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if lines_found.len() >= limit {
+        s.push_str(" ...");
+    }
+    s
 }
 
 /// 执行 delete_file：删除文件
@@ -18424,6 +16951,133 @@ mod tests {
         assert_eq!(content, "line one\nline TWO");
     }
 
+    #[tokio::test]
+    async fn test_edit_file_fuzzy_multiple_start_line_disambiguation() {
+        // v1.0.404 回归：同一片段规范化后命中 2 处（缩进 4 / 6 空格不同），模型给的
+        // old_str 是 2 空格缩进——精确匹配 0 命中、缩进无关匹配 2 处。旧实现 fuzzy
+        // 多匹配直接报错且提示"使用 start_line"，却根本没实现 start_line 消歧，模型
+        // 按提示重试仍是死路（最新会话实测同一片段连续 2 次失败）。
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("dup.rs");
+        let original = "\
+fn alpha() {
+    let x = compute();
+    println!(\"{}\", x);
+}
+// pad
+// pad
+// pad
+// pad
+// pad
+// pad
+// pad
+// pad
+fn beta() {
+      let x = compute();
+    println!(\"{}\", x);
+}
+";
+        tokio::fs::write(&file_path, original).await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // old_str 两行均为 2 空格缩进：精确 0 命中；normalize 后与 alpha(第2行)/
+        // beta(第14行) 两处内容相同。
+        let old = "  let x = compute();\n  println!(\"{}\", x);";
+
+        // 1) 不传 start_line：失败，错误必须列出两处匹配的具体行号
+        let err = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "dup.rs",
+                    "old_str": old,
+                    "new_str": "let x = compute();\n    println!(\"replaced\");"
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("缩进无关匹配找到 2 处"), "{}", err);
+        assert!(err.contains("匹配所在行: 2, 14"), "{}", err);
+
+        // 2) start_line=2：±5 行窗口只覆盖 alpha 块，仅替换 alpha，beta 原样保留
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "dup.rs",
+                    "old_str": old,
+                    "new_str": "let x = compute();\n    println!(\"replaced\");",
+                    "start_line": 2
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "alpha 窗口消歧应成功: {:?}", result.error);
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert!(
+            content.contains("    let x = compute();\n    println!(\"replaced\");"),
+            "alpha 块应被替换:\n{}",
+            content
+        );
+        assert!(
+            content.contains("      let x = compute();\n    println!(\"{}\", x);"),
+            "beta 块应保持原样:\n{}",
+            content
+        );
+
+        // 3) 恢复原文件，start_line=14：窗口只覆盖 beta 块，仅替换 beta
+        tokio::fs::write(&file_path, original).await.unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "dup.rs",
+                    "old_str": old,
+                    "new_str": "let x = compute();\n    println!(\"beta replaced\");",
+                    "start_line": 14
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "beta 窗口消歧应成功: {:?}", result.error);
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert!(
+            content.contains("      let x = compute();\n    println!(\"beta replaced\");"),
+            "beta 块应被替换:\n{}",
+            content
+        );
+        assert!(
+            content.contains("    let x = compute();\n    println!(\"{}\", x);"),
+            "alpha 块应保持原样:\n{}",
+            content
+        );
+
+        // 4) start_line 落在两块之间（窗口内 0 处）：应明确报"附近找到 0 处"。
+        // 注意必须恢复原文件——第 3 步已把 beta 块替换，否则全文件只剩 alpha 一处
+        // fuzzy 匹配，会走 fuzzy_count==1 自动替换分支而到不了窗口消歧逻辑。
+        tokio::fs::write(&file_path, original).await.unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "dup.rs",
+                    "old_str": old,
+                    "new_str": "let x = compute();\n    println!(\"miss\");",
+                    "start_line": 8
+                }),
+            )
+            .await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("附近（±5 行）找到 0 处"), "{}", err);
+    }
+
     // ── delete_file 测试 ──
 
     #[tokio::test]
@@ -20342,92 +18996,7 @@ mod tests {
         assert!(registry.get("git_blame").is_none(), "git_blame 不应再注册");
     }
 
-    // ── insert_at_line / replace_lines / undo_edit 工具测试 ──
-
-    #[tokio::test]
-    async fn test_insert_at_line_basic() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = test_context(temp_dir.path());
-        let file_path = temp_dir.path().join("basic.txt");
-        std::fs::write(&file_path, "L1\nL2\nL3").unwrap();
-
-        // 在第 2 行前插入
-        let args = serde_json::json!({"file": "basic.txt", "line": 2, "content": "INSERTED"});
-        let result = execute_insert_at_line(&args, &context).await;
-        assert!(result.is_ok(), "插入应成功: {:?}", result);
-        let content = std::fs::read_to_string(&file_path).unwrap();
-        assert_eq!(content, "L1\nINSERTED\nL2\nL3");
-    }
-
-    #[tokio::test]
-    async fn test_insert_at_line_end_of_file() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = test_context(temp_dir.path());
-        let file_path = temp_dir.path().join("end.txt");
-        std::fs::write(&file_path, "L1\nL2").unwrap();
-
-        // line 超出末尾（总行数 2，line=10）应追加到末尾
-        let args = serde_json::json!({"file": "end.txt", "line": 10, "content": "END"});
-        let result = execute_insert_at_line(&args, &context).await;
-        assert!(result.is_ok(), "插入应成功: {:?}", result);
-        let content = std::fs::read_to_string(&file_path).unwrap();
-        assert_eq!(content, "L1\nL2\nEND");
-    }
-
-    #[tokio::test]
-    async fn test_insert_at_line_invalid_line() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = test_context(temp_dir.path());
-        let file_path = temp_dir.path().join("invalid_line.txt");
-        std::fs::write(&file_path, "L1\nL2").unwrap();
-
-        // line=0 应返回参数错误
-        let args = serde_json::json!({"file": "invalid_line.txt", "line": 0, "content": "X"});
-        let result = execute_insert_at_line(&args, &context).await;
-        assert!(result.is_err(), "line=0 应返回错误");
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("line"), "错误信息应包含 line，实际: {}", err);
-
-        // 文件内容不应被修改
-        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "L1\nL2");
-    }
-
-    #[tokio::test]
-    async fn test_replace_lines_basic() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = test_context(temp_dir.path());
-        let file_path = temp_dir.path().join("replace.txt");
-        std::fs::write(&file_path, "L1\nL2\nL3\nL4").unwrap();
-
-        // 替换第 2-3 行
-        let args = serde_json::json!({"file": "replace.txt", "start_line": 2, "end_line": 3, "content": "X\nY"});
-        let result = execute_replace_lines(&args, &context).await;
-        assert!(result.is_ok(), "替换应成功: {:?}", result);
-        let content = std::fs::read_to_string(&file_path).unwrap();
-        assert_eq!(content, "L1\nX\nY\nL4");
-    }
-
-    #[tokio::test]
-    async fn test_replace_lines_invalid_range() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = test_context(temp_dir.path());
-        let file_path = temp_dir.path().join("range.txt");
-        std::fs::write(&file_path, "L1\nL2\nL3").unwrap();
-
-        // end_line < start_line 应返回错误
-        let args = serde_json::json!({"file": "range.txt", "start_line": 3, "end_line": 1, "content": "X"});
-        let result = execute_replace_lines(&args, &context).await;
-        assert!(result.is_err(), "end_line < start_line 应返回错误");
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("end_line") || err.contains("start_line"),
-            "错误信息应提及行号，实际: {}",
-            err
-        );
-
-        // 文件内容不应被修改
-        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "L1\nL2\nL3");
-    }
+    // ── undo_edit 执行器方法测试（v1.0.404：insert_at_line/replace_lines 已随编辑族下线删除）──
 
     #[tokio::test]
     async fn test_undo_edit_empty_stack() {
@@ -20972,401 +19541,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // ── multi_edit 工具测试 ──
-
-    #[tokio::test]
-    async fn test_multi_edit_basic() {
-        // 基本多次替换：两处独立替换都成功。multi_edit 默认安全模式：
-        // 未指定 occurrence 时每处只替换第一个匹配（v1.0.143「先定位后应用」策略）
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("multi.txt");
-        std::fs::write(&file_path, "foo bar\nbaz qux\nfoo again").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file": "multi.txt",
-            "edits": [
-                {"old_text": "foo", "new_text": "FOO"},
-                {"old_text": "baz", "new_text": "BAZ"}
-            ]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_ok(), "multi_edit 应成功: {:?}", result);
-        let res = result.unwrap();
-        assert!(res.success, "应返回成功: {:?}", res.error);
-        // 每处编辑替换第一个匹配：首行 foo→FOO、baz→BAZ，第三行 foo 保留
-        let new_content = std::fs::read_to_string(&file_path).unwrap();
-        assert_eq!(new_content, "FOO bar\nBAZ qux\nfoo again");
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_atomic_fail() {
-        // 第二个编辑找不到 old_text 时应整体失败，文件不被修改
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("atomic.txt");
-        let original = "hello world\nsecond line";
-        std::fs::write(&file_path, original).unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file": "atomic.txt",
-            "edits": [
-                {"old_text": "hello", "new_text": "HI"},
-                {"old_text": "not_exist", "new_text": "X"}
-            ]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_err(), "第二个编辑失败应整体返回错误");
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("not_exist") || err.contains("未找到"),
-            "错误信息应提及未找到的文本: {}",
-            err
-        );
-        // 原子性：文件未被修改
-        assert_eq!(
-            std::fs::read_to_string(&file_path).unwrap(),
-            original,
-            "原子性失败时文件不应被修改"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_occurrence() {
-        // 指定 occurrence：只替换第 N 次出现
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("occ.txt");
-        std::fs::write(&file_path, "a a a a").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file": "occ.txt",
-            "edits": [
-                {"old_text": "a", "new_text": "X", "occurrence": 2}
-            ]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_ok(), "occurrence 替换应成功: {:?}", result);
-        // 只替换第 2 次，其他保留
-        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "a X a a");
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_missing_file() {
-        // 文件不存在时应报错
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file": "no_such_file.txt",
-            "edits": [{"old_text": "a", "new_text": "b"}]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_err(), "文件不存在应返回错误");
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_empty_edits() {
-        // 空编辑列表应报错
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("empty.txt");
-        std::fs::write(&file_path, "content").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({"file": "empty.txt", "edits": []});
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_err(), "空 edits 应返回错误");
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("空"), "错误信息应提示空数组: {}", err);
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_path_in_edit_items_file_alias() {
-        // v1.0.340：外层无 file，每个 edit 项用 "file" 键给路径（真实事故调用形态），
-        // 应从 edits[0] 推断路径并成功应用同文件多处编辑，而不是报"缺少文件路径参数"。
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("same.txt");
-        std::fs::write(&file_path, "alpha beta\ngamma delta").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "edits": [
-                {"file": "same.txt", "old_string": "alpha", "new_string": "ALPHA"},
-                {"file": "same.txt", "old_string": "gamma", "new_string": "GAMMA"}
-            ]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_ok(), "edits 项内 file 键应被接受: {:?}", result);
-        assert_eq!(
-            std::fs::read_to_string(&file_path).unwrap(),
-            "ALPHA beta\nGAMMA delta"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_path_in_edit_items_path_alias() {
-        // v1.0.340：edit 项内 path 别名同样可推断路径
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("p.txt");
-        std::fs::write(&file_path, "one two").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "edits": [
-                {"path": "p.txt", "old_string": "one", "new_string": "ONE"}
-            ]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_ok(), "edits 项内 path 键应被接受: {:?}", result);
-        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "ONE two");
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_stale_auto_reread() {
-        // 文件内容过期检测：read_file 记录指纹后外部修改文件，
-        // multi_edit 应检测到过期并自动基于最新内容重读编辑，结果给出过期提示
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("stale.txt");
-        std::fs::write(&file_path, "hello world\nsecond line").unwrap();
-
-        let context = test_context(temp_dir.path());
-        // 1) read_file 记录指纹
-        let read_args = serde_json::json!({"file_path": "stale.txt"});
-        let read_res = execute_read_file(&read_args, &context).await;
-        assert!(read_res.is_ok(), "read_file 应成功: {:?}", read_res);
-
-        // 2) 模拟外部修改：文件内容已与上次读取不一致（过期）
-        std::fs::write(&file_path, "hello world\nchanged line").unwrap();
-
-        // 3) multi_edit 基于旧内容中不存在的文本编辑，应检测过期并自动重读后成功
-        let args = serde_json::json!({
-            "file": "stale.txt",
-            "edits": [
-                {"old_text": "changed line", "new_text": "EDITED"}
-            ]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_ok(), "过期时应自动重读并编辑成功: {:?}", result);
-        let summary = result.unwrap().content.unwrap_or_default();
-        assert!(
-            summary.contains("过期") && summary.contains("自动重读"),
-            "成功结果应包含过期/自动重读提示: {}",
-            summary
-        );
-        // 编辑基于最新内容生效
-        assert_eq!(
-            std::fs::read_to_string(&file_path).unwrap(),
-            "hello world\nEDITED"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_stale_not_found_hint() {
-        // 过期且 old_text 在新内容中不存在：错误信息应包含过期提示，指引先重读
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("stale2.txt");
-        std::fs::write(&file_path, "old content A").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let read_args = serde_json::json!({"file_path": "stale2.txt"});
-        let _ = execute_read_file(&read_args, &context).await;
-
-        // 外部修改
-        std::fs::write(&file_path, "new content B").unwrap();
-
-        // old_text 基于旧内容，新内容中不存在
-        let args = serde_json::json!({
-            "file": "stale2.txt",
-            "edits": [{"old_text": "old content A", "new_text": "X"}]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_err(), "old_text 找不到应失败");
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("过期") && err.contains("read_file"),
-            "错误信息应包含过期提示与重读指引: {}",
-            err
-        );
-        // 原子性：文件未被修改
-        assert_eq!(
-            std::fs::read_to_string(&file_path).unwrap(),
-            "new content B"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_fresh_no_stale_hint() {
-        // 内容未过期（read_file 后未修改）：编辑成功且结果不出现过期提示
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("fresh.txt");
-        std::fs::write(&file_path, "hello world").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let read_args = serde_json::json!({"file_path": "fresh.txt"});
-        let _ = execute_read_file(&read_args, &context).await;
-
-        let args = serde_json::json!({
-            "file": "fresh.txt",
-            "edits": [{"old_text": "hello", "new_text": "HELLO"}]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_ok(), "未过期应直接成功: {:?}", result);
-        let summary = result.unwrap().content.unwrap_or_default();
-        assert!(
-            !summary.contains("过期"),
-            "未过期时不应出现过期提示: {}",
-            summary
-        );
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_no_prior_read() {
-        // 从未 read_file（注册表无记录）：不视为过期，直接编辑
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("noprior.txt");
-        std::fs::write(&file_path, "hello world").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file": "noprior.txt",
-            "edits": [{"old_text": "hello", "new_text": "HELLO"}]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_ok(), "无记录应直接编辑: {:?}", result);
-        let summary = result.unwrap().content.unwrap_or_default();
-        assert!(!summary.contains("过期"), "无记录不应提示过期: {}", summary);
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_write_updates_fingerprint() {
-        // multi_edit 写成功后更新指纹：随后 read_file 再比对不误报过期
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("upd.txt");
-        std::fs::write(&file_path, "hello world").unwrap();
-
-        let context = test_context(temp_dir.path());
-        // 首次 read 记录指纹
-        let read_args = serde_json::json!({"file_path": "upd.txt"});
-        let _ = execute_read_file(&read_args, &context).await;
-
-        // 编辑成功
-        let args = serde_json::json!({
-            "file": "upd.txt",
-            "edits": [{"old_text": "hello", "new_text": "HELLO"}]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_ok(), "编辑应成功: {:?}", result);
-
-        // 第二次 read 记录最新指纹（内容已变为 HELLO world，与磁盘一致）
-        let _ = execute_read_file(&read_args, &context).await;
-
-        // 再编辑不应误报过期
-        let args2 = serde_json::json!({
-            "file": "upd.txt",
-            "edits": [{"old_text": "world", "new_text": "WORLD"}]
-        });
-        let result2 = execute_multi_edit(&args2, &context).await;
-        assert!(result2.is_ok(), "再次编辑不应误报过期: {:?}", result2);
-        let summary2 = result2.unwrap().content.unwrap_or_default();
-        assert!(!summary2.contains("过期"), "不应出现过期提示: {}", summary2);
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_not_found_enhanced_diagnosis() {
-        // R2.4-FIX 回归：old_text 在当前文件中不存在（模型基于过期内容编辑）时，
-        // 错误信息必须包含根因诊断 + 解决方案 + 文件参考行，而非只报"未找到"，
-        // 让模型一次性看清真实内容，避免"失败→整文件重读→再盲试"的补救循环。
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("enh.txt");
-        std::fs::write(&file_path, "line one\nline two\nline three").unwrap();
-
-        let context = test_context(temp_dir.path());
-        // old_text 在文件中不存在（模拟模型基于过期内容）
-        let args = serde_json::json!({
-            "file": "enh.txt",
-            "edits": [{"old_text": "totally missing", "new_text": "X"}]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_err(), "未找到 old_text 应失败: {:?}", result);
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("根本原因"), "应包含根因诊断: {}", err);
-        assert!(err.contains("解决方案"), "应包含解决方案: {}", err);
-        assert!(err.contains("文件前 15 行"), "应包含参考行: {}", err);
-        assert!(err.contains("line two"), "参考行应包含真实内容: {}", err);
-        // 原子性：文件未被修改
-        assert_eq!(
-            std::fs::read_to_string(&file_path).unwrap(),
-            "line one\nline two\nline three"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_indent_insensitive_auto_fix() {
-        // R2.4-FIX：old_text 与文件内容仅缩进不同（内容同构）时，
-        // multi_edit 应像 edit_file 一样用缩进无关匹配自动修正，而非直接失败。
-        // 注意：old_text 故意用 3 空格（不是文件的子串，避免精确命中行内缩进）。
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("indent.txt");
-        // 文件实际缩进：4 空格
-        std::fs::write(&file_path, "if (true) {\n    doWork();\n    nextStep();\n}").unwrap();
-
-        let context = test_context(temp_dir.path());
-        // 模型基于旧内容（3 空格缩进）构造 old_text，trim 后与文件内容同构
-        let args = serde_json::json!({
-            "file": "indent.txt",
-            "edits": [{"old_text": "   doWork();", "new_text": "   doWorkFast();"}]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_ok(), "缩进差异应自动修正并成功: {:?}", result);
-        let summary = result.unwrap().content.unwrap_or_default();
-        assert!(
-            summary.contains("缩进无关"),
-            "应提示使用缩进无关匹配: {}",
-            summary
-        );
-        assert_eq!(
-            std::fs::read_to_string(&file_path).unwrap(),
-            "if (true) {\n    doWorkFast();\n    nextStep();\n}",
-            "应基于最新内容完成编辑且不破坏其它行"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_multi_edit_partial_indent_substring_preserved() {
-        // R2.4-FIX 边界：old_text 是文件某行的"部分缩进子串"时（如 2 空格命中
-        // 4 空格行），绝不能直接精确替换破坏缩进——这正是历史会话中模型编辑后
-        // 反复用 edit_file 修缩进的根因。应识别为缩进不匹配，回退到缩进无关
-        // 整行修正（保留文件实际缩进）。
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("indsub.txt");
-        // 文件实际缩进：4 空格
-        std::fs::write(
-            &file_path,
-            "function test() {\n    doWork();\n    nextStep();\n}",
-        )
-        .unwrap();
-
-        let context = test_context(temp_dir.path());
-        // old_text 以 2 空格开头，恰好是 4 空格行的子串（命中在缩进中间）
-        let args = serde_json::json!({
-            "file": "indsub.txt",
-            "edits": [{"old_text": "  doWork();", "new_text": "  doWorkFast();"}]
-        });
-        let result = execute_multi_edit(&args, &context).await;
-        assert!(result.is_ok(), "部分缩进子串应被安全处理: {:?}", result);
-        let summary = result.unwrap().content.unwrap_or_default();
-        assert!(
-            summary.contains("缩进无关"),
-            "应回退到缩进无关匹配: {}",
-            summary
-        );
-        // 关键断言：文件缩进被保留为 4 空格，未被破坏为 2 空格
-        assert_eq!(
-            std::fs::read_to_string(&file_path).unwrap(),
-            "function test() {\n    doWorkFast();\n    nextStep();\n}",
-            "替换不应破坏行缩进"
-        );
-    }
-
     #[tokio::test]
     async fn test_edit_file_partial_indent_substring_preserved() {
         // R2.4-FIX 边界：edit_file 的 old_str 是文件某行的"部分缩进子串"（2 空格
@@ -21473,329 +19647,6 @@ mod tests {
             std::fs::read_to_string(&file_path).unwrap(),
             "HELLO brave world"
         );
-    }
-
-    // ── multi_file_edit 工具测试 ──
-
-    #[tokio::test]
-    async fn test_multi_file_edit_basic() {
-        // 两个文件，每文件一处替换，全部成功
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f1 = temp_dir.path().join("a.txt");
-        let f2 = temp_dir.path().join("b.txt");
-        std::fs::write(&f1, "alpha beta").unwrap();
-        std::fs::write(&f2, "gamma delta").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "description": "测试多文件编辑",
-            "edits": [
-                {"file_path": "a.txt", "old_str": "alpha", "new_str": "ALPHA"},
-                {"file_path": "b.txt", "old_str": "gamma", "new_str": "GAMMA"}
-            ]
-        });
-        let result = execute_multi_file_edit(&args, &context).await;
-        assert!(result.is_ok(), "multi_file_edit 应成功: {:?}", result);
-        let res = result.unwrap();
-        assert!(res.success, "应返回成功: {:?}", res.error);
-        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "ALPHA beta");
-        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "GAMMA delta");
-    }
-
-    #[tokio::test]
-    async fn test_multi_file_edit_file_alias_in_items() {
-        // v1.0.340：edit 项里用 "file" 键（而非 file_path）也应被接受
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f1 = temp_dir.path().join("a.txt");
-        let f2 = temp_dir.path().join("b.txt");
-        std::fs::write(&f1, "alpha beta").unwrap();
-        std::fs::write(&f2, "gamma delta").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "description": "file 键别名测试",
-            "edits": [
-                {"file": "a.txt", "old_string": "alpha", "new_string": "ALPHA"},
-                {"file": "b.txt", "old_string": "gamma", "new_string": "GAMMA"}
-            ]
-        });
-        let result = execute_multi_file_edit(&args, &context).await;
-        assert!(result.is_ok(), "file 别名应被接受: {:?}", result);
-        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "ALPHA beta");
-        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "GAMMA delta");
-    }
-
-    #[tokio::test]
-    async fn test_multi_file_edit_atomic_fail_no_write() {
-        // 第二个 edit 的 old_str 不存在 → 阶段一失败，两个文件都不应被修改
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f1 = temp_dir.path().join("a.txt");
-        let f2 = temp_dir.path().join("b.txt");
-        let original1 = "alpha beta";
-        let original2 = "gamma delta";
-        std::fs::write(&f1, original1).unwrap();
-        std::fs::write(&f2, original2).unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "description": "应失败的编辑",
-            "edits": [
-                {"file_path": "a.txt", "old_str": "alpha", "new_str": "ALPHA"},
-                {"file_path": "b.txt", "old_str": "not_exist", "new_str": "X"}
-            ]
-        });
-        let result = execute_multi_file_edit(&args, &context).await;
-        assert!(result.is_err(), "阶段一失败应返回错误");
-        // 原子性：阶段一失败时文件未被修改
-        assert_eq!(std::fs::read_to_string(&f1).unwrap(), original1);
-        assert_eq!(std::fs::read_to_string(&f2).unwrap(), original2);
-    }
-
-    #[tokio::test]
-    async fn test_multi_file_edit_multiple_matches_fails() {
-        // old_str 在目标文件多处匹配 → 应失败且不写入
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f1 = temp_dir.path().join("a.txt");
-        std::fs::write(&f1, "dup dup").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "description": "多匹配应失败",
-            "edits": [
-                {"file_path": "a.txt", "old_str": "dup", "new_str": "X"}
-            ]
-        });
-        let result = execute_multi_file_edit(&args, &context).await;
-        assert!(result.is_err(), "多处匹配应失败");
-        // 原子性：失败时文件不变
-        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "dup dup");
-    }
-
-    #[tokio::test]
-    async fn test_multi_file_edit_empty_edits() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({"description": "空", "edits": []});
-        let result = execute_multi_file_edit(&args, &context).await;
-        assert!(result.is_err(), "空 edits 应返回错误");
-    }
-
-    #[tokio::test]
-    async fn test_multi_file_edit_missing_description() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "edits": [{"file_path": "a.txt", "old_str": "x", "new_str": "y"}]
-        });
-        let result = execute_multi_file_edit(&args, &context).await;
-        assert!(result.is_err(), "缺少 description 应返回错误");
-    }
-
-    #[tokio::test]
-    async fn test_multi_file_edit_empty_old_str() {
-        // old_str 为空字符串应报错
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f1 = temp_dir.path().join("a.txt");
-        std::fs::write(&f1, "content").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "description": "测试",
-            "edits": [
-                {"file_path": "a.txt", "old_str": "", "new_str": "X"}
-            ]
-        });
-        let result = execute_multi_file_edit(&args, &context).await;
-        assert!(result.is_err(), "old_str 为空应返回错误");
-    }
-
-    #[tokio::test]
-    async fn test_multi_file_edit_same_file_multiple_edits() {
-        // 同一文件多处编辑：聚合后串行应用，避免后写覆盖先写
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f = temp_dir.path().join("same.txt");
-        std::fs::write(&f, "foo bar baz").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "description": "同文件多 edit",
-            "edits": [
-                {"file_path": "same.txt", "old_str": "foo", "new_str": "FOO"},
-                {"file_path": "same.txt", "old_str": "bar", "new_str": "BAR"},
-                {"file_path": "same.txt", "old_str": "baz", "new_str": "BAZ"}
-            ]
-        });
-        let result = execute_multi_file_edit(&args, &context).await;
-        assert!(result.is_ok(), "同文件多 edit 应成功: {:?}", result);
-        assert_eq!(
-            std::fs::read_to_string(&f).unwrap(),
-            "FOO BAR BAZ",
-            "同文件多处替换应叠加应用"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_multi_file_edit_mixed_files_and_same_file() {
-        // 混合：多个不同文件 + 同一文件多处编辑
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f1 = temp_dir.path().join("a.txt");
-        let f2 = temp_dir.path().join("b.txt");
-        std::fs::write(&f1, "foo bar").unwrap();
-        std::fs::write(&f2, "hello world").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "description": "混合编辑",
-            "edits": [
-                {"file_path": "a.txt", "old_str": "foo", "new_str": "FOO"},
-                {"file_path": "b.txt", "old_str": "hello", "new_str": "HI"},
-                {"file_path": "a.txt", "old_str": "bar", "new_str": "BAR"}
-            ]
-        });
-        let result = execute_multi_file_edit(&args, &context).await;
-        assert!(result.is_ok(), "混合编辑应成功: {:?}", result);
-        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "FOO BAR");
-        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "HI world");
-    }
-
-    #[tokio::test]
-    async fn test_multi_file_edit_registered() {
-        // v1.0.388：multi_file_edit 已移出模型可见注册表（多文件事务改由
-        // 多个 edit_file 调用完成；处理器保留供兼容调用）。
-        let registry = ToolRegistry::default();
-        assert!(!registry.contains("multi_file_edit"));
-    }
-
-    #[tokio::test]
-    async fn test_multi_file_edit_via_executor() {
-        // 直接调用保留的处理器（包含事务检查点逻辑）
-        let temp_dir = tempfile::tempdir().unwrap();
-        let f1 = temp_dir.path().join("x.txt");
-        std::fs::write(&f1, "old_value").unwrap();
-
-        let context = test_context(temp_dir.path());
-
-        let result = execute_multi_file_edit(
-            &serde_json::json!({
-                "description": "通过处理器执行",
-                "edits": [
-                    {"file_path": "x.txt", "old_str": "old_value", "new_str": "new_value"}
-                ]
-            }),
-            &context,
-        )
-        .await
-        .unwrap();
-        assert!(result.success, "处理器链路应成功: {:?}", result.error);
-        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "new_value");
-    }
-
-    // ── syntax_aware_edit 工具测试 ──
-
-    #[tokio::test]
-    async fn test_syntax_aware_rename() {
-        // 重命名符号：所有引用都替换为新名
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("ren.rs");
-        std::fs::write(&file_path, "fn foo() {\n    foo();\n}\n").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file": "ren.rs",
-            "action": "rename_symbol",
-            "target": "foo",
-            "new_name": "bar"
-        });
-        let result = execute_syntax_aware_edit(&args, &context).await;
-        assert!(result.is_ok(), "rename 应成功: {:?}", result);
-        let new_content = std::fs::read_to_string(&file_path).unwrap();
-        assert_eq!(new_content, "fn bar() {\n    bar();\n}\n");
-    }
-
-    #[tokio::test]
-    async fn test_syntax_aware_rename_word_boundary() {
-        // 词边界检测：重命名 foo 不应影响 foobar
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("wb.rs");
-        std::fs::write(&file_path, "let foo = 1;\nlet foobar = 2;\nfoo + foobar\n").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file": "wb.rs",
-            "action": "rename_symbol",
-            "target": "foo",
-            "new_name": "baz"
-        });
-        let result = execute_syntax_aware_edit(&args, &context).await;
-        assert!(result.is_ok(), "rename 应成功: {:?}", result);
-        let new_content = std::fs::read_to_string(&file_path).unwrap();
-        // foo → baz（2 处：定义和使用），foobar 保持不变
-        assert_eq!(new_content, "let baz = 1;\nlet foobar = 2;\nbaz + foobar\n");
-    }
-
-    #[tokio::test]
-    async fn test_syntax_aware_add_import() {
-        // 添加导入：在最后一个 use 语句后插入
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("imp.rs");
-        std::fs::write(&file_path, "use std::io;\n\nfn main() {}\n").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file": "imp.rs",
-            "action": "add_import",
-            "import_statement": "use std::collections::HashMap;"
-        });
-        let result = execute_syntax_aware_edit(&args, &context).await;
-        assert!(result.is_ok(), "add_import 应成功: {:?}", result);
-        let new_content = std::fs::read_to_string(&file_path).unwrap();
-        // 应在 use std::io; 后插入
-        assert_eq!(
-            new_content,
-            "use std::io;\nuse std::collections::HashMap;\n\nfn main() {}\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_syntax_aware_remove_unused() {
-        // 移除未使用导入：HashMap 未使用应被移除，Vec 被使用应保留
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("rm.rs");
-        std::fs::write(
-            &file_path,
-            "use std::collections::HashMap;\nuse std::vec::Vec;\n\nfn main() {\n    let v: Vec<i32> = Vec::new();\n}\n",
-        )
-        .unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({
-            "file": "rm.rs",
-            "action": "remove_unused"
-        });
-        let result = execute_syntax_aware_edit(&args, &context).await;
-        assert!(result.is_ok(), "remove_unused 应成功: {:?}", result);
-        let new_content = std::fs::read_to_string(&file_path).unwrap();
-        // HashMap 行应被移除，Vec 行应保留
-        assert!(
-            !new_content.contains("HashMap"),
-            "未使用的 HashMap 应被移除"
-        );
-        assert!(new_content.contains("Vec"), "被使用的 Vec 应保留");
-    }
-
-    #[tokio::test]
-    async fn test_syntax_aware_missing_action() {
-        // 缺少 action 参数应报错
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("noact.rs");
-        std::fs::write(&file_path, "fn main() {}\n").unwrap();
-
-        let context = test_context(temp_dir.path());
-        let args = serde_json::json!({"file": "noact.rs"});
-        let result = execute_syntax_aware_edit(&args, &context).await;
-        assert!(result.is_err(), "缺少 action 应返回错误");
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("action"), "错误信息应提及 action: {}", err);
     }
 
     // ── list_available_tools / list_mcp_servers 工具测试 ──

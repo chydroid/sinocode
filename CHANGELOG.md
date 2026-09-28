@@ -1,3 +1,25 @@
+## [GUI 1.0.404] - 2026-09-28
+
+### Summary of changes
+
+- **Bugfix：修复关闭再打开 APP 后，所有聊天记录的时间都变成"打开时候的时间"的问题**。
+  - 根因（双重）：① 历史会话重放 `rebuildDisplayItemsFromEvents` 对缺少 `created_at` 的事件一律用 `new Date()` 兜底，即"重新打开软件的时刻"；② `backfillOriginalTimestamps` **无条件**用持久化 messages 的匹配结果覆盖事件重建时间。会话经过上下文压缩后 messages 只剩"历史摘要 + 最近几轮"，与事件链重建出的完整对话大量错配，顺序兜底把早期消息（事件本身携带真实 `created_at`）的时间整体刷成会话创建时间，显示上（HH:mm）便全部塌缩成打开时刻。
+  - 修复：前端重放路径不再用当前时间兜底（user/assistant 缺真实时间时保持 `undefined`），回填函数**只补缺失项、已有事件真实 `created_at` 的项原样保留**（含对象引用，不参与 messages 匹配消耗），messages 也匹配不到时仅回落到跨重开稳定的会话创建时间，绝不写入重开时刻；顺手修正了旧代码 `matchIn(...) ?? nextUnused(...)` 中 `-1 ?? x` 永不触发顺序兜底的隐患。
+  - 后端纵深修复：`ChatMessage` 的 6 个构造器（user/system/assistant/assistant_with_tools/tool_result/user_multimodal）创建时写入真实 Unix 秒并随会话持久化，新会话消息时间直接落盘。**缓存安全**：该字段从不进入发往模型的协议 JSON（OpenAI 请求由 `openai_one_message` 手工构造，显式只含 role/content/tool_calls 等协议字段），对 prompt 前缀缓存命中率零影响。
+  - **测试**：新增/改写 5 项前端回归（压缩后 messages 错配不得覆盖事件真实时间、缺 `created_at` 旧会话才回填、重放缺时间保持 undefined、created_at 透传与跨重放一致、inference_complete 时间透传），前端 320 项全绿，tsc 零错误。
+
+- **Bugfix：彻底修复 edit_file「缩进无关匹配找到多处」工具错误的死循环**（最新会话 282 次工具调用中该错误连续出现 2 次）。
+  - 根因 1：精确匹配多命中分支早已支持 `start_line` ±5 行窗口消歧，但缩进无关（normalize_whitespace）多命中分支**直接报错、完全没实现 `start_line` 消歧**；错误提示却引导模型"使用 start_line 参数"——模型照做后仍报同样错误，是一条死路。现 fuzzy 多命中在提供 `start_line` 时复用窗口逻辑（利用规范化逐行独立、行边界切片与全文件规范化逐字节一致的性质），窗口内唯一命中即映射回原文精确替换；窗口内 0 处或仍多处时给出明确计数；未提供 `start_line` 时错误中直接列出全部匹配所在行号，模型可一次传对行号。
+  - 根因 2：错误分类器 `ToolErrorClass::from_error_message` 的 EditConflict 关键词（"多处匹配/处匹配/不唯一"）匹配不到实际文案"缩进无关匹配找到 2 处，请…"（"处"与"匹配"不连续），错误被误判为 Unknown → `recoverable=false`，模型无法走自我纠正路径、前端也按不可恢复错误升级展示。现补齐"缩进无关匹配""处缩进"等关键词，edit_file 与 multi_edit 的同类文案均正确归类为可恢复的 EditConflict。
+  - read_file 路径幻觉、edit_file 偶发漏传参数各 1 次失败经分析属模型侧偶发、工具报错行为正常，未改动。
+  - **测试**：新增 Rust 回归（fuzzy 两处命中 + start_line 分别精确命中 alpha/beta、窗口 0 处报错含行号、无 start_line 报错列出 `匹配所在行: 2, 14`；4 条实际错误文案全部归类 EditConflict 且 recoverable=true）。
+
+- **重构：清理执行器中「模型不可达」的编辑族死代码**（约 2360 行）。
+  - 背景：内置工具只有 `register_builtin_tools` 一个注册入口（注册 13 个），但执行器 `match_tool_and_execute_inner` 里还保留约 60 个从未注册的 `execute_*` 分支；非 MCP/非自定义工具在 `execute()` 主流程强制 registry 查找，未注册工具必然 ToolNotFound，这些分支生产路径永不执行。旧名经 `resolve_tool_name` 统一重写（multi_edit/insert_at_line/replace_lines/hash_edit/apply_patch 等 → edit_file），模型同样无法触达。
+  - 本版先清理边界最清晰的**编辑族 5 个工具**：multi_edit、multi_file_edit、insert_at_line、replace_lines、syntax_aware_edit——删除其执行实现（14 个函数，含 prepare/normalize_edits_arg、rename_symbol、add/remove_unused_imports 等专属辅助）、inner dispatch 分支、capture_undo_action 专属撤销 arm 及 36 个专属测试；保留 edit_file 实际依赖的交错存活辅助（normalize_whitespace、map_fuzzy_pos_to_original、collect_match_contexts 等）。
+  - 有意保留：`resolve_tool_name` 的旧名→edit_file 重定向（模型发旧名时的兼容兜底，属有用代码）；is_write_operation/extract_affected_files 等跨工具防御性分类表（纯字符串枚举、无执行逻辑，且表内另混有约 50 个其他批次下线工具名，将与 git_*/run_python/web_fetch/事务/安装类等剩余死分支在后续专项版本统一清理，避免半清理造成不一致）。
+  - **验证**：cncoder-tools 测试 777 → 741（恰好减少删除的 36 项），workspace 全量 lib 测试（core 2039 / models 252 / tools 741 / gui 28 等）全绿，零编译错误零新增警告。
+
 ## [GUI 1.0.403] - 2026-09-28
 
 ### Summary of changes

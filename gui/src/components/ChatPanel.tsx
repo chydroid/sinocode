@@ -3306,13 +3306,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       } else {
         displayItems = displayItemsFromMessages(session.messages || []);
       }
-      // v1.0.230: 回填历史消息的原始时间戳。
-      // 事件重建路径用 new Date() 兜底成"重新打开的时刻"，此处从后端 messages
-      // （持久化的 timestamp_secs 已映射为真实 RFC3339）拷回原创建时间，保证
-      // 重启后每条消息时间保持原样。两条分支都可安全套用（消息分支本就一致）。
-      // v1.0.265: 事件重建已优先使用后端透传的 created_at（真实创建时间），
-      // 本回填作为旧会话/无 created_at 事件的兜底；fallbackTs=会话创建时间，
-      // 确保即便匹配不到也能落到一个固定时间而非"重开时刻"。
+      // v1.0.404：历史消息时间回填。事件重建只透传后端 created_at 真实时间，
+      // 缺失（旧会话事件）时为 undefined；本回填仅给缺失项从持久化 messages
+      // （timestamp_secs 已映射为真实 RFC3339）补时间，已有事件真实 created_at
+      // 的项绝不覆盖（压缩后 messages 与事件项错配，旧实现无条件覆盖曾导致重启后
+      // 所有消息时间塌缩成会话创建/打开时间）；fallbackTs=会话创建时间，保证
+      // 补不到时也落到跨重开稳定的固定时间，而非"重开时刻"。两条分支均可安全套用。
       displayItems = backfillOriginalTimestamps(
         displayItems,
         session.messages || [],

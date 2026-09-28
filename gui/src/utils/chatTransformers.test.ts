@@ -391,7 +391,16 @@ describe("rebuildDisplayItemsFromEvents", () => {
     ]);
     expect(items).toHaveLength(1);
     expect(items[0]).toEqual(expect.objectContaining({ type: "user", content: "hello" }));
-    expect(typeof (items[0] as any).timestamp).toBe("string");
+    // v1.0.404：历史重放缺 created_at 时保持 undefined，绝不用 new Date()（重开时刻）兜底
+    expect((items[0] as { timestamp?: string }).timestamp).toBeUndefined();
+  });
+
+  it("user 事件透传真实 created_at，且同序列两次重放时间一致（不随重开时刻变化）", () => {
+    const realTs = "2026-09-27T10:31:47.214Z";
+    const items = rebuildDisplayItemsFromEvents([
+      { ...makeEvent({ type: "user", content: "hello" }), created_at: realTs } as AgentStreamEvent,
+    ]);
+    expect((items[0] as { timestamp?: string }).timestamp).toBe(realTs);
   });
 
   it("token 事件累积为 assistant item", () => {
@@ -401,7 +410,18 @@ describe("rebuildDisplayItemsFromEvents", () => {
     ]);
     expect(items).toHaveLength(1);
     expect(items[0]).toEqual(expect.objectContaining({ type: "assistant", content: "Hello world" }));
-    expect(typeof (items[0] as any).timestamp).toBe("string");
+    // 无 inference_complete.created_at 时保持 undefined（不得兜底重开时刻）
+    expect((items[0] as { timestamp?: string }).timestamp).toBeUndefined();
+  });
+
+  it("inference_complete.created_at 成为 assistant item 的真实时间", () => {
+    const realTs = "2026-09-27T10:32:10.001Z";
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "token", content: "answer" }),
+      { ...makeEvent({ type: "inference_complete", content: "answer" }), created_at: realTs } as AgentStreamEvent,
+    ]);
+    expect(items).toHaveLength(1);
+    expect((items[0] as { timestamp?: string }).timestamp).toBe(realTs);
   });
 
   it("tool_call_started 转换为 running tool_call item", () => {
@@ -1544,14 +1564,57 @@ describe("fallbackToolErrorText", () => {
 // ============================================================================
 
 describe("backfillOriginalTimestamps", () => {
-  it("用后端消息的真实时间戳覆盖事件重建出的 user/assistant 时间（v1.0.230 重开时间修复）", () => {
-    // 事件重建产出的显示项：时间都是 2026-07-02T20:00:00Z（假设的"打开时刻"）
+  it("事件真实 created_at 优先：messages 内容错配（压缩后）也不得覆盖（v1.0.404 重启时间修复）", () => {
+    // 模拟会话被压缩后的真实故障：事件链保留全部 12 轮（含真实 created_at），
+    // messages 只剩"摘要 + 最近几轮"。旧实现无条件用 messages 按序覆盖，把事件
+    // 真实时间刷成会话创建时间，导致重启后所有消息时间变成打开时间。
     const items: ChatDisplayItem[] = [
-      { type: "user", content: "修复登录 bug", timestamp: "2026-07-02T20:00:00Z" },
-      { type: "assistant", content: "好的，我看看", timestamp: "2026-07-02T20:00:00Z" },
-      { type: "assistant", content: "已修复登录 bug", timestamp: "2026-07-02T20:00:00Z" },
+      { type: "user", content: "第一轮问题", timestamp: "2026-07-02T10:00:00Z" },
+      { type: "assistant", content: "第一轮回答", timestamp: "2026-07-02T10:00:05Z" },
+      { type: "user", content: "第二轮问题", timestamp: "2026-07-02T10:05:00Z" },
+      { type: "assistant", content: "第二轮回答", timestamp: "2026-07-02T10:05:10Z" },
     ];
-    // 后端持久化的消息携带各自真实时间
+    // 压缩后的 messages：只有摘要 user 与最近一轮，时间也完全不同
+    const messages: SessionMessage[] = [
+      {
+        role: "user",
+        content: "[历史消息摘要: 2 条用户消息, 20 条工具结果已压缩]",
+        timestamp: "2026-07-02T09:00:00Z",
+        model: null,
+        tokensUsed: null,
+        toolCalls: null,
+      },
+      {
+        role: "user",
+        content: "第二轮问题",
+        timestamp: "2026-07-02T10:05:00Z",
+        model: null,
+        tokensUsed: null,
+        toolCalls: null,
+      },
+    ];
+
+    const out = backfillOriginalTimestamps(items, messages, "2026-07-02T09:00:00Z");
+
+    // 所有事件真实 created_at 必须原样保留（含对象引用，不重建）
+    expect(out[0]).toBe(items[0]);
+    expect((out[0] as { timestamp?: string }).timestamp).toBe("2026-07-02T10:00:00Z");
+    expect(out[1]).toBe(items[1]);
+    expect((out[1] as { timestamp?: string }).timestamp).toBe("2026-07-02T10:00:05Z");
+    expect(out[2]).toBe(items[2]);
+    expect((out[2] as { timestamp?: string }).timestamp).toBe("2026-07-02T10:05:00Z");
+    expect(out[3]).toBe(items[3]);
+    expect((out[3] as { timestamp?: string }).timestamp).toBe("2026-07-02T10:05:10Z");
+  });
+
+  it("事件缺 created_at（旧会话）时才用 messages 匹配时间回填缺失项", () => {
+    // rebuildDisplayItemsFromEvents v1.0.404 起对缺 created_at 的事件产出
+    // timestamp=undefined（不再用 new Date() 兜底）；backfill 负责从 messages 补。
+    const items: ChatDisplayItem[] = [
+      { type: "user", content: "修复登录 bug" },
+      { type: "assistant", content: "好的，我看看" },
+      { type: "assistant", content: "已修复登录 bug", timestamp: "2026-07-02T10:01:00Z" },
+    ];
     const messages: SessionMessage[] = [
       {
         role: "user",
@@ -1572,7 +1635,7 @@ describe("backfillOriginalTimestamps", () => {
       {
         role: "assistant",
         content: "已修复登录 bug",
-        timestamp: "2026-07-02T10:01:00Z",
+        timestamp: "2026-09-09T00:00:00Z",
         model: null,
         tokensUsed: null,
         toolCalls: null,
@@ -1583,6 +1646,8 @@ describe("backfillOriginalTimestamps", () => {
 
     expect((out[0] as { timestamp?: string }).timestamp).toBe("2026-07-02T10:00:00Z");
     expect((out[1] as { timestamp?: string }).timestamp).toBe("2026-07-02T10:00:05Z");
+    // 已有真实时间的项即便 messages 中有错配时间也保持不动
+    expect(out[2]).toBe(items[2]);
     expect((out[2] as { timestamp?: string }).timestamp).toBe("2026-07-02T10:01:00Z");
   });
 
@@ -1607,14 +1672,14 @@ describe("backfillOriginalTimestamps", () => {
 
   it("没有可用 user 项时保留 tool_call 等非时间项不受影响", () => {
     const items: ChatDisplayItem[] = [
-      { type: "user", content: "帮我写个脚本", timestamp: "2026-07-02T20:00:00Z" },
+      { type: "user", content: "帮我写个脚本" },
       {
         type: "tool_call",
         call_id: "c1",
         tool_name: "run_command",
         status: "success",
       },
-      { type: "assistant", content: "脚本已写好", timestamp: "2026-07-02T20:00:00Z" },
+      { type: "assistant", content: "脚本已写好" },
     ];
     const messages: SessionMessage[] = [
       {
