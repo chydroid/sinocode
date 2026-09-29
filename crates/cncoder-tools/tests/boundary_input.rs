@@ -135,7 +135,8 @@ async fn boundary_edit_no_match() {
     }
 }
 
-/// TC-8.6: 删除不存在的文件（当前实现返回 Err；P3 改进项：可改为幂等成功）
+/// TC-8.6: 删除不存在的文件（v1.0.405：delete_file 不再注册，删除走 run_command；
+/// 删除不存在的文件命令非零退出，关键验证是不 panic）
 #[tokio::test]
 async fn boundary_delete_nonexistent() {
     let tmp = tempdir().unwrap();
@@ -144,13 +145,17 @@ async fn boundary_delete_nonexistent() {
         ctx_in(tmp.path()),
     );
 
+    let del_cmd = if cfg!(target_os = "windows") {
+        "Remove-Item -Path nonexistent.txt"
+    } else {
+        "rm nonexistent.txt"
+    };
     let result = executor
         .execute(
-            "delete_file",
-            &serde_json::json!({"file_path": "nonexistent.txt"}),
+            "run_command",
+            &serde_json::json!({"command": del_cmd}),
         )
         .await;
-    // 当前行为：返回 ExecutionFailed（非幂等）；
     // 关键验证：不 panic
     assert!(result.is_ok() || result.is_err());
 }

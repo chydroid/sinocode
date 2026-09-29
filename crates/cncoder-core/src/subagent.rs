@@ -618,6 +618,7 @@ pub fn readonly_subagent_toolset() -> Vec<String> {
         "search_files",
         // 外部资料
         "web_search",
+        "web_fetch",
         // 会话历史
         "list_sessions",
         "read_session_history",
@@ -635,8 +636,6 @@ pub fn general_subagent_toolset() -> Vec<String> {
         [
             "write_file",
             "edit_file",
-            "delete_file",
-            "move_file",
             "run_command",
             "todo_write",
         ]
@@ -3038,13 +3037,14 @@ mod tests {
         assert!(explore_tools.contains(&"read_file".to_string()));
         assert!(explore_tools.contains(&"search_files".to_string()));
         assert!(explore_tools.contains(&"list_directory".to_string()));
+        // v1.0.405：web_fetch 恢复为独立工具，只读子代理可抓取网页原文
+        assert!(explore_tools.contains(&"web_fetch".to_string()));
         // v1.0.388：已删除的工具名不得出现在子代理允许列表中
         for dead in [
             "grep_search",
             "search_content",
             "read_file_lines",
             "codegraph_explore",
-            "web_fetch",
         ] {
             assert!(
                 !explore_tools.contains(&dead.to_string()),

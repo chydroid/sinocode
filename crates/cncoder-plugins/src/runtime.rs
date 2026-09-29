@@ -353,10 +353,11 @@ impl PluginRuntime {
         None
     }
 
-    /// 列出所有 Skill 的元数据（用于 Prompt 注入和 load_skill 工具）
+    /// 列出所有 Skill 的元数据（用于 Prompt 注入）
     ///
     /// 返回轻量级的元数据列表，不包含 SKILL.md 正文内容。
-    /// 模型通过此列表了解可用 Skill，并通过 `load_skill` 工具按需加载完整内容。
+    /// 模型通过此列表了解可用 Skill，并通过 read_file 的 `skill://<name>`
+    /// URI 按需加载完整内容（见 cncoder-tools 的 uri_resolver）。
     pub fn list_skill_metadata(&self) -> Vec<&SkillMetadata> {
         // 借鉴 jcode：强制按名称排序，避免 HashMap 迭代顺序随机导致
         // 系统提示字节变化，破坏 provider 端的 KV prompt cache
@@ -734,7 +735,7 @@ impl PluginRuntime {
     /// 以便模型了解可用的 Skill 并决定是否使用。
     ///
     /// 遵循 Progressive Disclosure 模式：摘要只包含元数据，
-    /// 模型如需完整内容，应调用 `load_skill` 工具按需加载。
+    /// 模型如需完整内容，应用 read_file 读取 `skill://<技能名>` URI 按需加载。
     pub fn skill_metadata_summary(&self) -> String {
         if self.plugin.skills.is_empty() {
             return "当前没有可用的 Skill。".to_string();
@@ -761,7 +762,7 @@ impl PluginRuntime {
             summary.push('\n');
         }
         summary.push_str(
-            "\n如需查看某个 Skill 的完整内容（工作流定义、检查清单等），请使用 `load_skill` 工具按需加载。",
+            "\n如需查看某个 Skill 的完整内容（工作流定义、检查清单等），请用 read_file 读取 `skill://<技能名>` 按需加载。",
         );
         summary
     }

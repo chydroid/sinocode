@@ -6,33 +6,19 @@
 //! 3. 内置核心工具集
 //! 4. MCP 客户端（Phase 1+）
 
-pub mod api_doc;
-pub mod batch;
-// REMOVED (external MCP): // pub mod builtin_mcp;
-pub mod code_metrics;
-pub mod dep_analyzer;
 pub mod error;
 pub mod executor;
-pub mod fuzzy;
 pub mod gitignore;
 pub mod html_utils;
-pub mod install;
 pub mod mcp;
 pub mod mcp_server;
 pub mod partition;
-pub mod pdf;
 pub mod process_tree;
-pub mod proj_struct;
 pub mod registry;
-pub mod repo_map;
-pub mod snippet_manager;
-pub mod test_gen;
 pub mod tool_result_store;
-pub mod tool_search;
 pub mod types;
 pub mod uri_resolver;
 pub mod validation;
-pub mod worktree;
 
 // 重新导出核心类型
 pub use error::ToolError;
@@ -45,16 +31,7 @@ pub use mcp::{
 pub use mcp_server::{McpServer, McpServerRunConfig};
 pub use partition::{infer_dependencies, partition_tool_names, ToolPartition};
 pub use registry::ToolRegistry;
-pub use repo_map::{
-    detect_language, FileSymbols, Language, RepoMap, RepoMapStats, Symbol, SymbolKind,
-};
-pub use snippet_manager::{
-    CodeSnippet, SnippetCollection, SnippetManager, SnippetManagerConfig, SnippetSearchQuery,
-    SortOrder,
-};
-pub use tool_search::{SearchableTool, ToolSearchIndex};
 pub use types::*;
-pub use worktree::{Worktree, WorktreeManager};
 
 // =============================================================================
 // 原子文件写入

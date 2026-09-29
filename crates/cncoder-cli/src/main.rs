@@ -26,6 +26,7 @@ use cncoder_core::dreaming::{DreamingConfig, DreamingEngine};
 use cncoder_core::scheduler::TaskScheduler;
 use cncoder_core::session_store::SessionStore;
 use cncoder_core::slash_commands::SlashCommand;
+use cncoder_core::subagent::SubagentManager;
 use cncoder_models::effort::EffortLevel as AgentEffortLevel;
 use cncoder_models::provider::ModelProvider;
 use cncoder_models::router::ModelRouter;
@@ -544,6 +545,13 @@ struct ReplSession {
     /// 如果创建失败，降级为简化循环。
     agent_loop: Option<AgentLoop>,
 
+    /// 子代理管理器（v1.0.405：CLI 接线）
+    /// 存在时 task / run_subagents_parallel 由 AgentLoop 拦截并真正执行；
+    /// 同时 run_subagents_parallel 已按需注册到 executor 的共享注册表。
+    /// provider 未配置时为 None，对应工具不注册（避免注册即必败）。
+    /// AgentLoop 重建（/model 切换、会话恢复）后需重新注入同一实例。
+    subagent_manager: Option<Arc<SubagentManager>>,
+
     /// 审批决定的发送端（用于向 AgentLoop 发送审批结果）
     approval_tx: Option<tokio::sync::mpsc::Sender<ApprovalDecision>>,
 
@@ -685,6 +693,21 @@ impl ReplSession {
             }
         }
 
+        // v1.0.405：AgentLoop 创建成功（provider 可用）时接线子代理——
+        // ① 按需注册 run_subagents_parallel（幂等）；② 创建 SubagentManager
+        // 并注入 AgentLoop，使 task / run_subagents_parallel 被拦截后真正执行。
+        // 注册表层为 executor 共享，后续重建的 AgentLoop 与批量任务同样可见。
+        let subagent_manager = match agent_loop.as_mut() {
+            Some(agent) => {
+                let mgr = Self::create_subagent_manager(&router, &executor);
+                if let Some(ref m) = mgr {
+                    agent.set_subagent_manager(m.clone());
+                }
+                mgr
+            }
+            None => None,
+        };
+
         // 从 AgentLoop 获取审批 channel 的发送端
         let approval_tx = agent_loop.as_mut().and_then(|al| al.approval_sender());
 
@@ -738,6 +761,7 @@ impl ReplSession {
             output_style: OutputStyle::Default,
             agent_effort_level: AgentEffortLevel::default(),
             agent_loop,
+            subagent_manager,
             approval_tx,
             project_dir,
             agent_running: Arc::new(AtomicBool::new(false)),
@@ -782,6 +806,23 @@ impl ReplSession {
         };
 
         Ok(AgentLoop::new(config, provider, executor.clone()))
+    }
+
+    /// v1.0.405：创建子代理管理器并按需注册 run_subagents_parallel。
+    ///
+    /// 必须在 provider 可用时调用：未接线时 tools crate 内只有
+    /// 「子代理管理器未初始化」的失败存根，注册即必败，故 provider
+    /// 不可用时返回 None 且不注册，模型不会收到必败工具 schema。
+    fn create_subagent_manager(
+        router: &ModelRouter,
+        executor: &Arc<ToolExecutor>,
+    ) -> Option<Arc<SubagentManager>> {
+        let provider_name = router.resolve_agent_provider_name()?;
+        let provider = router.get_provider(&provider_name)?.clone();
+        if let Err(e) = executor.registry().register_subagent_tools() {
+            tracing::warn!("子代理工具注册失败: {}", e);
+        }
+        Some(Arc::new(SubagentManager::new(provider, executor.clone())))
     }
 
     /// 加载 MCP 服务器配置并启动客户端
@@ -2090,6 +2131,10 @@ impl ReplSession {
             self.context_window,
         ) {
             Ok(mut new_agent_loop) => {
+                // v1.0.405：重建后重新注入子代理管理器（注册表层共享无需重注册）
+                if let Some(ref mgr) = self.subagent_manager {
+                    new_agent_loop.set_subagent_manager(mgr.clone());
+                }
                 self.approval_tx = new_agent_loop.approval_sender();
                 self.agent_loop = Some(new_agent_loop);
                 println!("[AgentLoop] 核心引擎已重建");
@@ -3465,6 +3510,12 @@ impl ReplSession {
         // permission_rules）和 MCP 客户端连接。
         let mut task_executor = executor.as_ref().clone_isolated();
         task_executor.context_mut().working_dir = worktree_path.to_string_lossy().to_string();
+        let task_executor = Arc::new(task_executor);
+
+        // v1.0.405：批量任务同样注入子代理管理器。clone_isolated 共享注册表，
+        // run_subagents_parallel 已由主 ReplSession 注册，此处仅绑定管理器。
+        let subagent_manager =
+            Arc::new(SubagentManager::new(provider.clone(), task_executor.clone()));
 
         // 创建 AgentLoop
         let config = AgentLoopConfig {
@@ -3475,7 +3526,8 @@ impl ReplSession {
             context_window_override: Some(context_window),
             ..AgentLoopConfig::default()
         };
-        let mut agent_loop = AgentLoop::new(config, provider, Arc::new(task_executor));
+        let mut agent_loop = AgentLoop::new(config, provider, task_executor);
+        agent_loop.set_subagent_manager(subagent_manager);
 
         // 执行单次任务
         match agent_loop.run_single(task.to_string()).await {
@@ -6784,6 +6836,10 @@ async fn main_inner() -> anyhow::Result<()> {
                                     session.context_window,
                                 ) {
                                     Ok(mut al) => {
+                                        // v1.0.405：会话恢复重建引擎后重新注入子代理管理器
+                                        if let Some(ref mgr) = session.subagent_manager {
+                                            al.set_subagent_manager(mgr.clone());
+                                        }
                                         al.set_messages(session.messages.clone());
                                         session.approval_tx = al.approval_sender();
                                         if let Some(title) = &data.title {

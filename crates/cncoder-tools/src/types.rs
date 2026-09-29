@@ -102,36 +102,19 @@ pub trait EditTransactionCallback: Send + Sync {
 
 /// 会话历史检索回调 trait
 ///
-/// 定义工具执行器从持久化会话数据中搜索历史消息的接口。
+/// 定义工具执行器从持久化会话数据中读取历史消息的接口
+/// （list_sessions / read_session_history）。
 /// 由 cncoder-core 的 SessionStore 实现，
 /// 通过依赖倒置避免 cncoder-tools 对 cncoder-core 的循环依赖。
 ///
 /// 为什么需要这个：上下文压缩后，早期消息可能被摘要/裁剪，
 /// 模型若需回忆"P0/P1/P2 完整列表"等已在压缩中丢失的细节，
-/// 可主动调用 search_session_history 工具从持久化 JSON 中检索。
+/// 可调用 read_session_history 从持久化 JSON（含压缩前 events 原文）中直接读取。
 #[async_trait::async_trait]
 pub trait SessionHistorySearcher: Send + Sync {
-    /// 在会话的持久化消息中搜索匹配关键词的片段。
-    ///
-    /// # 参数
-    /// - `query`: 搜索关键词（大小写不敏感，空格分隔多关键词时 AND 匹配）
-    /// - `max_results`: 最多返回多少条匹配
-    /// - `session_id`: 可选，指定会话 ID；None 时搜索最新活跃会话
-    /// - `role`: 可选，按 user/assistant/tool 角色过滤
-    ///
-    /// # 返回
-    /// 格式化的搜索结果文本（角色 + 消息序号 + 匹配片段），空字符串表示无匹配。
-    async fn search_history(
-        &self,
-        query: &str,
-        max_results: usize,
-        session_id: Option<&str>,
-        role: Option<&str>,
-    ) -> String;
-
     /// 按时间顺序直接读取会话历史消息（原始内容，不经关键词过滤）。
     ///
-    /// 这是比 `search_history` 更可靠的"回忆"方式——当你忘记用户最初的完整任务清单时，
+    /// 最可靠的"回忆"方式——当你忘记用户最初的完整任务清单时，
     /// 不要猜测关键词去搜，直接读取消息从头到尾浏览。
     ///
     /// # 参数
@@ -776,17 +759,6 @@ pub enum UndoAction {
         file_path: String,
         original_content: Option<String>,
     },
-    /// 删除文件撤销：用原始内容重新创建文件
-    DeleteFile {
-        file_path: String,
-        original_content: String,
-    },
-    /// 创建目录撤销：删除空目录
-    CreateDirectory { path: String },
-    /// 移动文件撤销：将文件从 destination 移回 source
-    MoveFile { source: String, destination: String },
-    /// 复制文件撤销：删除副本
-    CopyFile { destination: String },
 }
 
 // =============================================================================
@@ -982,9 +954,13 @@ pub fn resolve_tool_name(name: &str) -> &str {
         "Edit" | "edit" | "file_edit" | "apply_patch" | "patch" | "multi_edit"
         | "multi_file_edit" | "insert_at_line" | "replace_lines" | "hash_edit"
         | "hashline_edit" => "edit_file",
-        "Delete" | "delete" | "remove_file" | "rm" => "delete_file",
+        // v1.0.405：delete_file / move_file 不再注册（文件删除/移动统一走 run_command，
+        // 与 copy_file/git_* 同口径）；模型输出习惯旧名时改写到 run_command，
+        // 缺 command 参数时的报错会引导模型改出正确的 shell 命令。
+        "Delete" | "delete" | "remove_file" | "rm" | "rename" | "move"
+        | "delete_file"
+        | "move_file" => "run_command",
         "list_files" | "ls" => "list_directory",
-        "rename" => "move_file",
 
         // 命令执行工具
         "Bash" | "bash" | "shell" | "shell_exec" | "Command" | "command" => "run_command",
@@ -1000,8 +976,8 @@ pub fn resolve_tool_name(name: &str) -> &str {
         "Glob" | "glob" => "search_files",
         "search" => "search_files",
 
-        // 网络工具（web_fetch 工具已移除，统一落到 web_search）
-        "WebFetch" | "webfetch" | "web_fetch" => "web_search",
+        // 网络工具（v1.0.405：web_fetch 恢复为独立规范工具，仅做别名规范化）
+        "WebFetch" | "webfetch" => "web_fetch",
         "WebSearch" | "websearch" => "web_search",
 
         // Git 子命令全部走 run_command（专用 git_* 工具已移除）
@@ -1019,44 +995,26 @@ pub fn resolve_tool_name(name: &str) -> &str {
 }
 
 /// 获取工具名的所有可能别名
+///
+/// v1.0.405：随工具精简收窄——仅保留门禁后可达的规范工具名别名，删除以已下线
+/// 规范名（delete_file/编辑族旧名/undo_edit/run_python/file_watch/git_*
+/// 等）为键的臂：本函数仅被 matches_tool_name（权限规则匹配）调用，入参均为
+/// registry 门禁之后的规范名，那些臂永不匹配（旧名在门禁前已由 resolve_tool_name
+/// 改写，对应规则如需生效应配置改写后的规范名，如 run_command）。
 fn tool_aliases(tool_name: &str) -> Vec<&str> {
     let mut aliases = vec![tool_name];
     match tool_name {
         "read_file" => aliases.extend_from_slice(&["Read", "read"]),
         "write_file" => aliases.extend_from_slice(&["Write", "write"]),
         "edit_file" => aliases.extend_from_slice(&["Edit", "edit"]),
-        "delete_file" => aliases.extend_from_slice(&["Delete", "delete"]),
-        "insert_at_line" => aliases.extend_from_slice(&["InsertAtLine", "insertAtLine"]),
-        "replace_lines" => aliases.extend_from_slice(&["ReplaceLines", "replaceLines"]),
-        "multi_edit" => aliases.extend_from_slice(&["MultiEdit", "multiEdit", "multi_replace"]),
-        "multi_file_edit" => {
-            aliases.extend_from_slice(&["MultiFileEdit", "multiFileEdit", "multi_file"])
-        }
-        "syntax_aware_edit" => {
-            aliases.extend_from_slice(&["SyntaxAwareEdit", "syntaxEdit", "refactor"])
-        }
-        "undo_edit" => aliases.extend_from_slice(&["UndoEdit", "undo"]),
         "run_command" => aliases.extend_from_slice(&["Bash", "bash", "Command", "command"]),
-        "run_python" => aliases.extend_from_slice(&["RunPython", "runPython", "python"]),
-        "run_javascript" => {
-            aliases.extend_from_slice(&["RunJavascript", "runJavascript", "js", "node"])
-        }
         "search_files" => aliases.extend_from_slice(&["Grep", "grep"]),
-        "list_files" => aliases.extend_from_slice(&["Glob", "glob"]),
-        "web_fetch" => aliases.extend_from_slice(&["WebFetch", "webfetch"]),
         "web_search" => aliases.extend_from_slice(&["WebSearch", "websearch"]),
-        "file_watch" => aliases.extend_from_slice(&["FileWatch", "filewatch"]),
-        "watch_files" => aliases.extend_from_slice(&["WatchFiles", "watchfiles", "Watch", "watch"]),
-        "list_ollama_models" => aliases.extend_from_slice(&["ListOllamaModels", "ollama_models"]),
         "list_available_tools" => {
             aliases.extend_from_slice(&["ListAvailableTools", "listTools", "list_tools"])
         }
         "list_mcp_servers" => {
             aliases.extend_from_slice(&["ListMcpServers", "listMcp", "mcp_servers"])
-        }
-        "git_add" | "git_commit" | "git_blame" | "git_log" | "git_branch" | "git_show"
-        | "git_checkout" => {
-            aliases.extend_from_slice(&["Git", "git"]);
         }
         _ => {}
     }
@@ -1219,10 +1177,10 @@ pub struct ToolContext {
     #[serde(skip)]
     pub edit_transaction_callback: Option<Arc<dyn EditTransactionCallback>>,
 
-    /// 会话历史检索器（可选，用于 search_session_history 工具）
+    /// 会话历史检索器（可选，用于 list_sessions / read_session_history 工具）
     ///
     /// 由 cncoder-core 实现 SessionHistorySearcher trait 后注入，
-    /// 使模型在上下文压缩后仍能主动从持久化会话 JSON 中检索历史消息。
+    /// 使模型在上下文压缩后仍能主动从持久化会话 JSON 中读取历史消息。
     #[serde(skip)]
     pub session_history_searcher: Option<Arc<dyn SessionHistorySearcher>>,
 
@@ -1635,19 +1593,23 @@ mod tests {
 
     #[test]
     fn test_resolve_tool_name_keeps_canonical_and_mcp() {
-        // 现存 13 个工具名原样返回
+        // 工具名原样返回：默认工具集 13 个（9 核心 + read_tool_result +
+        // 3 个后台命令管理工具）+ 按需工具 3 个（会话 2 + 子代理 1）
         for name in [
             "read_file",
             "write_file",
             "edit_file",
-            "delete_file",
             "search_files",
             "list_directory",
             "run_command",
             "web_search",
+            "web_fetch",
             "todo_write",
-            "move_file",
             "run_subagents_parallel",
+            "read_tool_result",
+            "check_command",
+            "list_background_commands",
+            "kill_background_command",
             "list_sessions",
             "read_session_history",
         ] {
@@ -1699,9 +1661,10 @@ mod tests {
         assert_eq!(resolve_tool_name("Read"), "read_file");
         assert_eq!(resolve_tool_name("read_file_lines"), "read_file");
         assert_eq!(resolve_tool_name("create_file"), "write_file");
-        assert_eq!(resolve_tool_name("remove_file"), "delete_file");
+        // v1.0.405：delete_file/move_file 不再注册，旧名统一改写到 run_command
+        assert_eq!(resolve_tool_name("remove_file"), "run_command");
         assert_eq!(resolve_tool_name("list_files"), "list_directory");
-        assert_eq!(resolve_tool_name("rename"), "move_file");
+        assert_eq!(resolve_tool_name("rename"), "run_command");
     }
 
     #[test]
@@ -1720,6 +1683,16 @@ mod tests {
             "mkdir",
             "Bash",
             "shell",
+            // v1.0.405：文件删除/移动不再有专用工具，旧名/习惯名走 run_command
+            // v1.0.405：delete_file/move_file 已下线，与 copy_file 同口径改写到 run_command
+            "delete_file",
+            "move_file",
+            "rm",
+            "remove_file",
+            "Delete",
+            "delete",
+            "rename",
+            "move",
         ] {
             assert_eq!(resolve_tool_name(dead), "run_command", "{}", dead);
         }
@@ -1744,8 +1717,9 @@ mod tests {
 
     #[test]
     fn test_resolve_tool_name_network_and_session() {
-        assert_eq!(resolve_tool_name("web_fetch"), "web_search");
-        assert_eq!(resolve_tool_name("WebFetch"), "web_search");
+        // v1.0.405：web_fetch 恢复为独立规范工具（仅大小写别名规范化）
+        assert_eq!(resolve_tool_name("web_fetch"), "web_fetch");
+        assert_eq!(resolve_tool_name("WebFetch"), "web_fetch");
         assert_eq!(
             resolve_tool_name("search_session_history"),
             "read_session_history"

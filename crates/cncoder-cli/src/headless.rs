@@ -196,7 +196,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         }
     };
 
-    // 创建插件运行时（注入 skill_loader 使 load_skill 工具可用）
+    // 创建插件运行时（注入 skill_loader 使 read_file 的 skill:// URI 可用）
     let plugin_runtime =
         cncoder_plugins::PluginRuntime::new(std::path::PathBuf::from(&working_dir))
             .await

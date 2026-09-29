@@ -1025,8 +1025,17 @@ impl AppState {
         });
         let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
 
-        // 创建工具执行器（注入 skill_loader 使 load_skill 工具和 skill:// URI 可用）
+        // 创建工具执行器（注入 skill_loader，使 read_file 的 skill:// URI 与
+        // Skill 元数据提示可用）
         let registry = Arc::new(ToolRegistry::default());
+
+        // v1.0.405：按需注册会话历史工具。GUI 入口下方会注入
+        // SessionStoreSearcher（session_history_searcher: Some），
+        // list_sessions / read_session_history 在 GUI 中真实可用，故在此注册；
+        // CLI/server/headless 入口未接线（searcher=None，调用必败），不注册。
+        if let Err(e) = registry.register_session_tools() {
+            tracing::warn!("会话历史工具注册失败: {}", e);
+        }
 
         // 注册运行时宿主扩展声明的自定义工具（差距 F：registerTool 落地）
         let extension_tools = plugin_runtime.read().await.extension_tools();
@@ -1117,6 +1126,16 @@ impl AppState {
                 None
             }
         };
+
+        // v1.0.405：run_subagents_parallel 按需注册——仅在 SubagentManager
+        // 已创建（默认 provider 已配置）时注册。未接线时 tools crate 内只有
+        // "子代理管理器未初始化"的失败存根，注册即必败，故不注册。
+        // registry 已移入 executor，经 executor.registry() 共享访问。
+        if subagent_manager.is_some() {
+            if let Err(e) = executor.registry().register_subagent_tools() {
+                tracing::warn!("子代理工具注册失败: {}", e);
+            }
+        }
 
         // 创建会话存储
         //
@@ -1688,6 +1707,14 @@ impl AppState {
                 None
             }
         };
+        // 与启动路径保持一致：provider 可用后补注册 run_subagents_parallel
+        // （幂等，已注册时跳过），下一个会话的 AgentLoop 工具快照即包含它。
+        // 须在 new_manager 移入 AppState 之前判定。
+        if new_manager.is_some() {
+            if let Err(e) = self.executor.registry().register_subagent_tools() {
+                tracing::warn!("子代理工具注册失败: {}", e);
+            }
+        }
         {
             let mut mgr_guard = self.subagent_manager.write().await;
             *mgr_guard = new_manager;
@@ -9669,10 +9696,8 @@ async fn get_mcp_server_status(
         }
     }
 
-    // ── 内置 MCP 服务器 ──
-    // 这些服务器以原生 Rust 实现，无需外部子进程，始终可用
-    // REMOVED (external MCP):     let builtin_servers = cncoder_tools::builtin_mcp::get_builtin_tools();
-    // REMOVED MCP block end
+    // 内置 MCP 服务器已随 v1.0.405 精简整体下线（builtin_mcp.rs 已删除），
+    // MCP 能力统一通过外部 MCP server 提供，状态见上方外部 MCP 检查。
 
     Ok(statuses)
 }

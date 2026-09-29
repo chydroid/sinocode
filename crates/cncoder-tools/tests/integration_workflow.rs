@@ -80,13 +80,17 @@ async fn integration_file_crud_workflow() {
     assert!(read_res.content.unwrap().contains("hello CnCoder"));
 
     // Delete
-    let _delete_res = executor
-        .execute(
-            "delete_file",
-            &serde_json::json!({"file_path": "workflow.txt"}),
-        )
-        .await;
-    // 删除可能返回 Err 或 success=false，关键是不 panic
+    // v1.0.405：delete_file 不再注册（默认工具集 13 → 9），删除走 run_command
+    let del_cmd = if cfg!(target_os = "windows") {
+        "Remove-Item -Path workflow.txt"
+    } else {
+        "rm -f workflow.txt"
+    };
+    let del_res = executor
+        .execute("run_command", &serde_json::json!({"command": del_cmd}))
+        .await
+        .unwrap();
+    assert!(del_res.success, "删除命令失败: {:?}", del_res.error);
     let file_exists = tmp.path().join("workflow.txt").exists();
     assert!(!file_exists, "文件应被删除");
 }

@@ -510,6 +510,33 @@ impl ToolRegistry {
         // B1：本地保留工具结果的恢复读取（对齐 Reasonix `session_tool_result`）
         // 工具输出因过长被截断时，完整内容仍保存在本地；模型调用本工具
         // 按 tool_call_id 分页读取，避免重新调用原始工具获取完整输出。
+        // v1.0.405 专项：注册补齐——此前仅有执行实现而无注册，截断提示引导模型
+        // 调用的工具在工具清单里不存在（"提示可用但工具缺席"缺陷），现注册。
+        self.register(
+            Tool::new(
+                "read_tool_result",
+                "分页读取本地保留的工具完整结果。当某条工具输出被截断或压缩时，\
+                 其完整内容仍保留在本地；按 tool_call_id（来自截断提示或工具消息）\
+                 分页读取，无需重新执行原始工具。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "tool_call_id": {"type": "string", "description": "工具调用的 ID（截断提示 / [完整结果已暂存...] 提示中给出）"},
+                    "page": {"type": "integer", "description": "页码（0-based，默认 0）", "default": 0},
+                    "page_size": {"type": "integer", "description": "每页字符数（默认 4000，范围 200-20000）", "default": 4000}
+                },
+                "required": ["tool_call_id"]
+            }))
+            .with_system_prompt_snippet("工具输出被截断/压缩时，按 tool_call_id 分页恢复读取完整结果")
+            .with_usage_guidelines([
+                "仅当工具结果出现截断提示（[工具输出已被截断]/[完整结果已暂存...]/[重复工具结果已省略...]）时使用；常规结果勿推测性调用",
+                "页码超出范围会返回提示，换更小 page 或确认 tool_call_id 是否正确"
+            ]),
+        )?;
 
         self.register(
             Tool::new(
@@ -561,24 +588,19 @@ impl ToolRegistry {
             ]),
         )?;
 
-        self.register(
-            Tool::new(
-                "delete_file",
-                "删除文件。谨慎使用！",
-                ToolCategory::FileSystem,
-                RiskLevel::Dangerous,
-            )
-            .with_parallelizable(false) // 写入，需串行
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "file_path": {"type": "string", "description": "要删除的文件绝对路径"}
-                },
-                "required": []
-            }))
-            .with_system_prompt_snippet("删除文件；不可逆，确认路径正确再调用")
-            .with_usage_guidelines(["删除前先用 search_files 确认路径无歧义"]),
-        )?;
+        // ── 文件删除/移动工具（v1.0.405 精简下线）──
+        // [DEPRECATED] 2026-09-29：delete_file / move_file 不再随默认工具集注册
+        // （默认注册集 13 个；GUI 按需再 +3：会话工具 2 + 子代理工具 1；
+        // CLI 交互/批量入口按需 +1：子代理工具）。
+        // 功能由 run_command 覆盖且更强：
+        // - 删除：rm / Remove-Item（含递归删目录、glob、批量，专用 delete_file 仅能删单文件）
+        // - 移动/重命名：mv / Move-Item（自动建父目录可组合 mkdir）
+        // 安全面不降级：run_command 本就经同一权限引擎（白名单、危险命令检测、审批）；
+        // 模型习惯旧名（Delete/rm/remove_file/rename/move）由 types::resolve_tool_name
+        // 统一改写到 run_command。v1.0.405 同时删除了 execute_delete_file /
+        // execute_move_file 执行实现、inner dispatch 分支，以及 UndoAction 的
+        // DeleteFile/MoveFile/CopyFile/CreateDirectory 变体与对应 capture/undo/redo 臂
+        // （与约 60 个未注册死工具的执行体同批清理，无保留兜底）。
 
         self.register(
             Tool::new(
@@ -607,7 +629,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "run_command",
-                "执行 shell 命令，支持后台执行。仅用于外部程序（git、cargo、npm、pytest 等），文件操作用专用工具；OS 与 shell 以「环境信息」段为准。",
+                "执行 shell 命令，支持后台执行。用于外部程序（git、cargo、npm、pytest 等）；文件/目录的删除、移动、复制也用本工具（删除: rm/Remove-Item，移动: mv/Move-Item，复制: cp/Copy-Item）；文件内容编辑用 write_file/edit_file；OS 与 shell 以「环境信息」段为准。",
                 ToolCategory::Command,
                 RiskLevel::High,
             )
@@ -624,22 +646,85 @@ impl ToolRegistry {
             }))
             .with_parallelizable(false) // 可能有副作用，需串行
             .with_timeout(300)
-            .with_system_prompt_snippet("执行外部 shell 命令；专用工具无法完成时才用")
+            .with_system_prompt_snippet("执行外部 shell 命令；文件删除/移动/复制（rm/mv/cp、Remove-Item/Move-Item/Copy-Item）也走本工具")
             .with_usage_guidelines([
-                "移动 move_file、删除 delete_file、改文件 edit_file 等专用工具优先"
+                "删除/移动前先 search_files 确认路径无歧义；批量或递归操作（删目录）必须用 shell 语法，不要逐文件循环调用"
             ]),
         )?;
 
         // ── 代码执行工具（Python / JavaScript）──
 
         // ── 后台命令管理工具 ──
+        // v1.0.405 修复（断链）：run_command 的 schema 暴露 run_in_background /
+        // timeout_to_background，后台启动与超时转后台的成功提示均引导模型
+        // 「使用 check_command 工具查询状态」，但三工具此前只有 execute() 的处理分支、
+        // 从未注册——execute() 的 registry 门禁（未注册即 ToolNotFound 提前返回）
+        // 在这些分支之前，模型照做必然失败（与 read_tool_result 同类的
+        // 「提示可用但工具缺席」缺陷；v1.0.388 三工具被有意移出注册表、改由
+        // agent 内部看护器自动轮询/清理，但模型侧提示与 execute() 死分支未同步）。
+        // 现补注册，执行分支见 executor.rs execute()「6.6. 后台命令管理工具」。
+        self.register(
+            Tool::new(
+                "check_command",
+                "查询后台命令的运行状态与输出（进程 ID 来自 run_command 后台启动或超时转后台的返回提示）。",
+                ToolCategory::Command,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_timeout(30)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "后台进程 ID（run_command 返回）"}
+                },
+                "required": ["id"]
+            }))
+            .with_system_prompt_snippet("查询后台命令状态/输出：对 run_command 返回的后台进程按 id 轮询")
+            .with_usage_guidelines([
+                "仅在 run_command 以 run_in_background 启动或超时转后台后使用；进程结束后输出仍可读取一次"
+            ]),
+        )?;
+
+        self.register(
+            Tool::new(
+                "list_background_commands",
+                "列出当前所有后台命令的运行状态（进程 ID、命令、运行时长或退出码）。",
+                ToolCategory::Command,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_timeout(30)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {}
+            })),
+        )?;
+
+        self.register(
+            Tool::new(
+                "kill_background_command",
+                "终止指定的后台命令进程（仅作用于本会话 run_command 启动的后台进程）。",
+                ToolCategory::Command,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false) // 有副作用，需串行
+            .with_timeout(30)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "要终止的后台进程 ID"}
+                },
+                "required": ["id"]
+            }))
+            .with_system_prompt_snippet("主动终止本会话启动的后台命令（进程 ID 来自 run_command 返回）"),
+        )?;
 
         // ── Git 工具 ──
         // [DEPRECATED] 2026-09 渐进式废弃：
         // - search_content → 用 search_files 的 content 参数（search_files 同时做 glob 找文件 + ripgrep 搜内容）
         // - git_status / git_diff → 用 run_command: "git status" / "git diff" 更灵活
         // - copy_file → 用 run_command: Windows 用 Copy-Item，Linux/macOS 用 cp
-        // executor 保留 dispatch 逻辑，外部 MCP 调用仍可用
+        // 上述废弃工具的执行实现 / dispatch / undo 臂均已删除，旧名经 resolve_tool_name 改写。
         self.register(
             Tool::new(
                 "web_search",
@@ -657,6 +742,33 @@ impl ToolRegistry {
                 },
                 "required": []
             })),
+        )?;
+
+        // ── 网页读取 ──
+        // v1.0.405：从「静默降级为 web_search」恢复为独立工具。执行实现
+        // （SSRF 防护 + DNS 预解析固定 + 10MB 响应上限 + 取消支持）一直存活。
+        self.register(
+            Tool::new(
+                "web_fetch",
+                "抓取指定 URL 的网页正文（HTML 自动转 Markdown）。与 web_search 配合：先搜索定位，再抓取页面。",
+                ToolCategory::Network,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(true) // 只读，可并发
+            .with_timeout(30)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "目标网页 URL（仅 http/https）"},
+                    "format": {"type": "string", "enum": ["markdown", "text", "raw"], "description": "输出格式（默认 markdown；raw 返回未处理原文）", "default": "markdown"},
+                    "max_length": {"type": "integer", "description": "返回内容最大字符数", "default": 50000}
+                },
+                "required": ["url"]
+            }))
+            .with_usage_guidelines([
+                "先用 web_search 找到来源链接，再用 web_fetch 抓取原文",
+                "页面过大时调小 max_length，或改用 text 格式"
+            ]),
         )?;
 
         // ── 本地模型探测工具 ──
@@ -693,17 +805,8 @@ impl ToolRegistry {
         )?;
 
         // ── 会话记忆工具 ──
-        // 让模型在上下文压缩后仍能主动检索持久化会话历史，找回被压缩/摘要化的早期消息
-
-        // ── 直接读取会话历史（比关键词搜索更可靠的回忆方式） ──
-
-        // ── 列出最近活跃的会话 ──
-
-        // ── 用户交互工具 ──
-
-        // ── 子代理工具（v1.0.316 增强：详细说明 + 并行版本） ──
-
-        // ── 并行子代理工具（v1.0.316 新增：真正的并行执行） ──
+        // （list_sessions / read_session_history 已改按需注册，见文件末
+        // register_session_tools；以下为其余历史分区标记）
 
         // ── 文件系统工具（新增） ──
         self.register(
@@ -814,41 +917,110 @@ impl ToolRegistry {
         // ── 代码片段管理工具 ──
 
         // ── 内置 MCP 工具 ──
-        // 注册内置 MCP 服务器工具（Memory、GitHub、SQLite）
-        // 这些工具以 mcp__builtin_{server}__{tool} 格式注册，
-        // 执行时由 execute_mcp_tool 方法路由到内置处理器。
-        // let builtin_servers = crate::builtin_mcp::get_builtin_tools();
-        // for loop removed (external MCP)
+        // 内置 MCP（Memory、GitHub、SQLite）已整体下线，builtin_mcp.rs 已删除；
+        // 需要的 MCP 能力统一通过外部 MCP server（mcp_clients）提供。
 
         // ── 回补：功能空洞修复 ──
-        // [DEPRECATED] 2026-09 渐进式废弃：
-        // - search_content → 用 search_files 的 content 参数（search_files 同时做 glob 找文件 + ripgrep 搜内容）
-        // - git_status / git_diff → 用 run_command: "git status" / "git diff" 更灵活
-        // - copy_file → 用 run_command: Windows 用 Copy-Item，Linux/macOS 用 cp
-        // executor 保留 dispatch 逻辑，外部 MCP 调用仍可用
-        self.register(
+        // （此前 copy_file / git_* / search_content 等回补注册已在 v1.0.388 /
+        // v1.0.405 随工具精简移除：执行实现、dispatch 与 undo 臂均已删除，
+        // 旧名经 types::resolve_tool_name 改写到 run_command / search_files。）
+
+        // ── 并行子代理工具（v1.0.405 起按需注册，见 register_subagent_tools）──
+        // run_subagents_parallel 的执行依赖 AgentLoop 层注入的 SubagentManager
+        // （tools crate 内仅有"子代理管理器未初始化"的失败存根）。当前仅 GUI
+        // 入口在 provider 已配置时创建并注入 SubagentManager；CLI/server/headless
+        // 从未接线，随默认集注册必然导致模型"调用即必败"。故不随默认工具集
+        // 注册（"注册即应可用，不发布空工具"），改由已接线入口调用
+        // register_subagent_tools()。
+
+        // ── 会话历史工具（v1.0.405 起按需注册，见 register_session_tools）──
+        // list_sessions / read_session_history 依赖 ToolContext.session_history_searcher：
+        // CLI/server/headless 入口注入 None（调用必败），仅 GUI 入口注入
+        // SessionStoreSearcher。故不再随默认工具集注册（"注册即应可用，不发布
+        // 空工具"，对齐 R2.4-CLEANUP），改由 GUI 入口调用 register_session_tools()。
+
+        tracing::info!("已注册 {} 个内置工具", self.count());
+        Ok(())
+    }
+
+    /// 按需注册会话历史工具（v1.0.405 精简）
+    ///
+    /// list_sessions / read_session_history 依赖 ToolContext 注入的
+    /// SessionHistorySearcher（session_history_searcher）。仅当入口实际接线时
+    /// 才应调用本方法（当前为 GUI 入口）；未接线入口（CLI/server/headless）
+    /// 调用这两个工具必然返回「会话历史搜索器未初始化」，故不注册。
+    ///
+    /// 对已存在的同名工具跳过（与 register_custom_tools 的重复语义一致），
+    /// 重复调用安全。
+    pub fn register_session_tools(&self) -> ToolResult<()> {
+        fn register_or_skip(
+            registry: &ToolRegistry,
+            tool: Tool,
+        ) -> ToolResult<()> {
+            if registry.contains(&tool.name) {
+                tracing::debug!("会话工具 '{}' 已注册，跳过", tool.name);
+                return Ok(());
+            }
+            registry.register(tool)
+        }
+        // ── 会话历史持久化搜索 ──
+        register_or_skip(
+            self,
             Tool::new(
-                "move_file",
-                "移动或重命名文件/目录。自动处理父目录创建。",
-                ToolCategory::FileSystem,
-                RiskLevel::Medium,
+                "list_sessions",
+                "列出最近历史会话（id、标题、时间、消息条数），先定位会话 ID 再读历史。",
+                ToolCategory::System,
+                RiskLevel::Low,
             )
-            .with_parallelizable(false)
+            .with_parallelizable(true)
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "source": {"type": "string", "description": "源路径"},
-                    "target": {"type": "string", "description": "目标路径"}
-                },
-                "required": ["source", "target"]
+                    "limit": {"type": "integer", "description": "最多返回条数（默认 10）", "default": 10}
+                }
             })),
         )?;
 
-        // [DEPRECATED] 2026-09 渐进式废弃：
-        // - search_content → 用 search_files 的 content 参数（search_files 同时做 glob 找文件 + ripgrep 搜内容）
-        // - git_status / git_diff → 用 run_command: "git status" / "git diff" 更灵活
-        // - copy_file → 用 run_command: Windows 用 Copy-Item，Linux/macOS 用 cp
-        // executor 保留 dispatch 逻辑，外部 MCP 调用仍可用
+        register_or_skip(
+            self,
+            Tool::new(
+                "read_session_history",
+                "读取历史会话消息，支持角色过滤、范围与分页；不指定 session_id 时自动读最新活跃会话。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "会话 ID（来自 list_sessions），不填则读最新"},
+                    "scope": {"type": "string", "enum": ["messages","events","all"], "description": "messages=工作视图（可能已压缩）；events=压缩前原文；all=优先 events（默认）", "default": "all"},
+                    "role_filter": {"type": "string", "enum": ["user","assistant","tool","system"], "description": "只看某一角色"},
+                    "from_offset": {"type": "integer", "description": "起始条目（0-based）", "default": 0},
+                    "count": {"type": "integer", "description": "读取条数（默认 30，最大 100）", "default": 30},
+                    "max_fallback_sessions": {"type": "integer", "description": "不指定 session_id 时，为找到含可读消息的最近会话最多回溯几个会话（默认 3）", "default": 3}
+                }
+            }))
+        )?;
+
+        tracing::info!("已注册 2 个会话历史工具（list_sessions / read_session_history）");
+        Ok(())
+    }
+
+    /// 按需注册并行子代理工具（v1.0.405 精简）
+    ///
+    /// run_subagents_parallel 的真正执行在 agent 层的 SubagentManager
+    /// （agent.rs 拦截后分派），tools crate 内仅有"子代理管理器未初始化"
+    /// 的失败存根。仅当入口确实创建并注入了 SubagentManager 时才应调用
+    /// 本方法（当前为 GUI 入口，且要求已配置默认 provider）；CLI/server/
+    /// headless 未接线，注册即必败，故不随默认集注册。
+    ///
+    /// 对已存在的同名工具跳过，重复调用安全。
+    pub fn register_subagent_tools(&self) -> ToolResult<()> {
+        if self.contains("run_subagents_parallel") {
+            tracing::debug!("子代理工具 'run_subagents_parallel' 已注册，跳过");
+            return Ok(());
+        }
         self.register(
             Tool::new(
                 "run_subagents_parallel",
@@ -882,46 +1054,7 @@ impl ToolRegistry {
                 "任务必须独立、按区域切分，写操作各管不同文件；第一批跑完再派下一批"
             ]),
         )?;
-
-        // ── 会话历史持久化搜索 ──
-        self.register(
-            Tool::new(
-                "list_sessions",
-                "列出最近历史会话（id、标题、时间、消息条数），先定位会话 ID 再读历史。",
-                ToolCategory::System,
-                RiskLevel::Low,
-            )
-            .with_parallelizable(true)
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "limit": {"type": "integer", "description": "最多返回条数", "default": 20},
-                    "offset": {"type": "integer", "description": "分页偏移", "default": 0}
-                }
-            })),
-        )?;
-
-        self.register(
-            Tool::new(
-                "read_session_history",
-                "读取历史会话消息，支持角色过滤、范围与分页；不指定 session_id 时自动读最新活跃会话。",
-                ToolCategory::System,
-                RiskLevel::Low,
-            )
-            .with_parallelizable(true)
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "session_id": {"type": "string", "description": "会话 ID（来自 list_sessions），不填则读最新"},
-                    "scope": {"type": "string", "enum": ["messages","events","all"], "description": "messages=工作视图（可能已压缩）；events=压缩前原文；all=优先 events（默认）", "default": "all"},
-                    "role_filter": {"type": "string", "enum": ["user","assistant","tool","system"], "description": "只看某一角色"},
-                    "from_offset": {"type": "integer", "description": "起始条目（0-based）", "default": 0},
-                    "count": {"type": "integer", "description": "读取条数（默认 30，最大 100）", "default": 30}
-                }
-            }))
-        )?;
-
-        tracing::info!("已注册 {} 个内置工具", self.count());
+        tracing::info!("已注册子代理工具 run_subagents_parallel");
         Ok(())
     }
 }

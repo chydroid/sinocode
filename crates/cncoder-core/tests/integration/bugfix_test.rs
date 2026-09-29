@@ -339,15 +339,18 @@ fn test_sse_event_all_variants_roundtrip() {
 // Bug 5（v1.0.388 更新）：task 旧名在执行器边界被拒
 // =============================================================================
 // 子代理派发是 AgentLoop 的元工具职责（step_decide 豁免 + step_execute 派发），
-// 注册表中现存工具名为 run_subagents_parallel；执行器不再保留 task 占位实现。
-// 模型若直接向执行器发起 task，必须得到"工具不存在 + 正确工具名"的硬错误，
-// 避免静默 success 或无效占位。
+// 按需注册的子代理工具名为 run_subagents_parallel（v1.0.405 起仅 GUI 入口调用
+// register_subagent_tools 注册，CLI/server/headless 默认不注册）；执行器不再
+// 保留 task 占位实现。模型若直接向执行器发起 task，必须得到"工具不存在 +
+// 正确工具名"的硬错误，避免静默 success 或无效占位。
 
 /// task 旧名在执行器边界返回"工具不存在"，并建议 run_subagents_parallel
 #[tokio::test]
 async fn test_task_tool_returns_failure() {
     let tmp = tempfile::tempdir().unwrap();
     let registry = Arc::new(ToolRegistry::default());
+    // 对齐 GUI 装配：SubagentManager 接线入口会按需注册子代理工具
+    registry.register_subagent_tools().unwrap();
     let context = ToolContext {
         working_dir: tmp.path().to_string_lossy().to_string(),
         plan_mode: Arc::new(RwLock::new(false)),
@@ -386,6 +389,8 @@ async fn test_task_tool_returns_failure() {
 async fn test_task_tool_missing_required_args() {
     let tmp = tempfile::tempdir().unwrap();
     let registry = Arc::new(ToolRegistry::default());
+    // 对齐 GUI 装配：SubagentManager 接线入口会按需注册子代理工具
+    registry.register_subagent_tools().unwrap();
     let context = ToolContext {
         working_dir: tmp.path().to_string_lossy().to_string(),
         plan_mode: Arc::new(RwLock::new(false)),

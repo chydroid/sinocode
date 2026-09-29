@@ -158,9 +158,20 @@ async fn test_search_files_invalid_regex() {
 
 /// 测试所有内置工具已正确注册
 ///
-/// v1.0.388：模型可见的内置工具收敛为 13 个（read_file/write_file/edit_file/
-/// delete_file/search_files/list_directory/run_command/web_search/todo_write/
-/// run_subagents_parallel/list_sessions/read_session_history + MCP 动态工具）。
+/// v1.0.388：模型可见的内置工具收敛为 13 个；v1.0.405 第一轮精简为默认 12 个，
+/// 第二轮深度精简后：默认集 13 个 = 9 个核心工具
+/// （read_file/write_file/edit_file/search_files/list_directory/run_command/
+/// web_search/web_fetch/todo_write + read_tool_result 分页读取）
+/// + 3 个后台命令管理工具（check_command/list_background_commands/kill_background_command，
+///   修复 run_command 后台提示「工具缺席」断链）+ MCP 动态工具。
+/// web_fetch 在第二轮后期恢复为独立工具（执行实现含 SSRF 防护一直存活，
+/// 此前静默降级到 web_search 属能力倒退）；
+/// delete_file/move_file 下线（文件删除/移动走 run_command，与 copy_file 同口径）；
+/// list_sessions/read_session_history 改为按需注册（register_session_tools，
+/// 仅 GUI 入口接线 session_history_searcher 时加载，见 test_session_tools_on_demand）；
+/// run_subagents_parallel 改为按需注册（register_subagent_tools，
+/// 仅入口注入 SubagentManager 时加载——GUI 与 CLI 已接线，server/headless
+/// 手写循环无拦截层未接线，tools crate 内是"未初始化即失败"存根，注册即必败）。
 #[test]
 fn test_all_builtin_tools_registered() {
     let registry = ToolRegistry::default();
@@ -172,37 +183,90 @@ fn test_all_builtin_tools_registered() {
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     for expected in [
         "read_file",
+        "read_tool_result",
         "write_file",
         "edit_file",
-        "delete_file",
         "search_files",
         "list_directory",
         "run_command",
         "web_search",
+        "web_fetch",
         "todo_write",
-        "run_subagents_parallel",
-        "list_sessions",
-        "read_session_history",
+        // v1.0.405：后台命令管理工具补注册（run_command 后台工作流闭环）
+        "check_command",
+        "list_background_commands",
+        "kill_background_command",
     ] {
         assert!(tool_names.contains(&expected), "缺少 {} 工具", expected);
     }
 
-    // 已删除的工具名不得注册
+    // 已删除/按需加载的工具名不得出现在默认注册表
     for dead in [
         "grep_search",
         "read_file_lines",
         "file_index",
         "search_in_file",
-        "web_fetch",
         "apply_patch",
         "codegraph_explore",
+        // v1.0.405：文件删除/移动专用工具下线（走 run_command）
+        "delete_file",
+        "move_file",
+        // v1.0.405：会话历史工具改为按需注册（不在默认工具集中）
+        "list_sessions",
+        "read_session_history",
+        // v1.0.405：子代理工具改为按需注册（CLI/server/headless 未接 SubagentManager）
+        "run_subagents_parallel",
     ] {
         assert!(
             !tool_names.contains(&dead),
-            "已删除的工具 {} 不应再注册",
+            "已删除/按需加载的工具 {} 不应在默认注册表中",
             dead
         );
     }
+}
+
+/// v1.0.405：会话历史 / 子代理工具按需注册
+///
+/// 默认工具集不含 list_sessions / read_session_history（CLI/server 未接线
+/// session_history_searcher，注册即必败），也不含 run_subagents_parallel
+/// （server/headless 手写循环无 manager 拦截层；GUI 与 CLI 交互入口在
+/// SubagentManager 就绪时接线）；
+/// register_session_tools() / register_subagent_tools() 仅由实际接线入口调用，
+/// 注册后工具可用。
+#[test]
+fn test_session_tools_on_demand() {
+    let registry = ToolRegistry::default();
+    assert!(!registry.contains("list_sessions"), "默认注册表不应含 list_sessions");
+    assert!(
+        !registry.contains("read_session_history"),
+        "默认注册表不应含 read_session_history"
+    );
+    assert!(
+        !registry.contains("run_subagents_parallel"),
+        "默认注册表不应含 run_subagents_parallel"
+    );
+
+    registry.register_session_tools().unwrap();
+    assert!(registry.contains("list_sessions"));
+    assert!(registry.contains("read_session_history"));
+    assert_eq!(registry.count(), 15, "13 个默认工具 + 2 个会话历史工具");
+
+    // 幂等：重复调用不报错、不重复计数
+    registry.register_session_tools().unwrap();
+    assert_eq!(registry.count(), 15);
+
+    // 子代理工具独立按需注册（GUI/CLI 在 SubagentManager 就绪时调用）
+    registry.register_subagent_tools().unwrap();
+    assert!(registry.contains("run_subagents_parallel"));
+    assert_eq!(
+        registry.count(),
+        16,
+        "13 个默认工具 + 2 个会话历史工具 + 1 个子代理工具"
+    );
+
+    // 幂等
+    registry.register_subagent_tools().unwrap();
+    assert_eq!(registry.count(), 16);
 }
 
 /// 测试工具按分类查询

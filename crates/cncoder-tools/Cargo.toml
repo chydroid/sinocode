@@ -31,36 +31,25 @@ thiserror = { workspace = true }
 # 日志
 tracing = { workspace = true }
 
-# UUID
-uuid = { workspace = true }
-
 # 文件搜索
 glob = { workspace = true }
 
-# 正则表达式
+# 正则表达式（search_files 内容搜索 + 危险命令检测）
 regex = { workspace = true }
 
 # URL 编码（web_search 工具的查询编码）
 urlencoding = "2"
 
-# JSON Schema 验证
+# JSON Schema 验证（工具参数严格校验）
 jsonschema = "0.18"
 
-# Base64 编码（用于图像读取工具）
+# Base64 编码（多模态图片内容 ImageContent）
 base64 = "0.22"
 
-# 哈希计算（Hashline 内容哈希编辑）
+# 哈希计算（read_file with_hashes 的行级 SHA-256 短哈希）
 sha2 = { workspace = true }
 
-# 文件系统监听（file_watch / watch_files 工具）
-notify = { workspace = true }
-
-# 压缩包处理（archive 工具：zip/tar/tar_gz 创建与解压）
-zip = "2"
-tar = "0.4"
-flate2 = "1"
-
-# 时间处理（note 工具的时间戳）
+# 时间处理（MCP schema 缓存过期判定）
 chrono = { workspace = true }
 
 # 目录路径（MCP schema 缓存路径解析）
@@ -70,14 +59,10 @@ dirs = { workspace = true }
 cncoder-sandbox = { workspace = true }
 cncoder-models = { workspace = true }
 
-# PDF 解析
-pdf-extract = "0.7"
+# pdf-extract 已移除：read_pdf 工具与 pdf.rs 模块在 v1.0.405 精简中下线
 
 # 临时文件安全创建（防 symlink 攻击）
 tempfile = { workspace = true }
-
-# SQLite 数据库查询（内置 SQLite MCP 服务器）
-rusqlite = { workspace = true }
 
 # 编码检测/解码（命令输出在中文 Windows 上常为 GBK/cp936，需多编码回退避免乱码）
 encoding_rs = "0.8"
@@ -99,3 +84,5 @@ libc = "0.2"
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 pretty_assertions = { workspace = true }
+# 仅 uri_resolver 测试生成唯一 agent id 使用
+uuid = { workspace = true }

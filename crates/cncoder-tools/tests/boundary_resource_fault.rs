@@ -137,8 +137,8 @@ async fn boundary_run_command_nonzero_exit() {
     assert!(content.contains("42"), "应包含退出码 42: {}", content);
 }
 
-/// TC-9.4（v1.0.388 调整）：web_fetch 已移出模型可见工具集（网页抓取统一走
-/// web_search），执行器边界必须拒绝旧调用名，不能静默执行任意 URL 抓取。
+/// TC-9.4（v1.0.405 更新）：web_fetch 已恢复为独立注册工具，但无效 URL
+/// 必须在执行边界被拒绝（不能发起请求）。
 #[tokio::test]
 async fn boundary_web_fetch_invalid_url() {
     let tmp = tempdir().unwrap();
@@ -151,11 +151,11 @@ async fn boundary_web_fetch_invalid_url() {
         .execute("web_fetch", &serde_json::json!({"url": "not a url"}))
         .await;
 
-    assert!(result.is_err(), "web_fetch 旧工具名必须在执行边界被拒绝");
+    assert!(result.is_err(), "web_fetch 无效 URL 必须在执行边界被拒绝");
 }
 
-/// TC-9.5（v1.0.388 调整）：web_fetch 已移除，localhost URL 抓取请求在执行
-/// 边界即被拒绝（SSRF 处理器单元回归见 cncoder-tools lib 内的直接用例）。
+/// TC-9.5（v1.0.405 更新）：web_fetch 恢复后，localhost/内网 URL 抓取请求
+/// 仍须在执行边界被 SSRF 防护拒绝（处理器单元回归见 lib 内直接用例）。
 #[tokio::test]
 async fn boundary_web_fetch_localhost_blocked() {
     let tmp = tempdir().unwrap();
@@ -171,7 +171,7 @@ async fn boundary_web_fetch_localhost_blocked() {
         )
         .await;
 
-    assert!(result.is_err(), "web_fetch 旧工具名必须在执行边界被拒绝");
+    assert!(result.is_err(), "web_fetch 内网地址必须被 SSRF 防护拒绝");
 }
 
 /// TC-9.6: read_file 对目录路径应返回失败
