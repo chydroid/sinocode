@@ -102,6 +102,36 @@ function simulateTruncation(
   return { delivered, total };
 }
 
+// 额外复刻 useAgent.flush 三种 droppedEventCount 更新模式，供多批次长任务回归：
+// - absolute（正确）：setDroppedEventCount(max(0, total - maxEvents))
+// - zero（R-v1.0.308 前）：永不更新 → 后续事件丢失/冻结
+// - incremental（三角数回归）：setDroppedEventCount(d => d + max(0, total-max))
+//   把累计截断量逐批重复累加，dropped 按 1+2+3+… 爆炸 → ChatPanel 逐帧全量
+//   重复 append 最近 maxEvents 条事件（v1.0.405「满屏小圆点」根因）。
+function simulateDroppedModes(batches: number[], maxEvents: number, mode: "absolute" | "zero" | "incremental") {
+  let total = 0;
+  let dropped = 0;
+  let array: number[] = [];
+  let processed = 0;
+  const delivered: number[] = [];
+  for (const size of batches) {
+    total += size;
+    const dNow = Math.max(0, total - maxEvents);
+    if (mode === "absolute") dropped = dNow;
+    else if (mode === "incremental") dropped = dropped + dNow;
+    // mode === "zero"：dropped 恒为 0
+    for (let i = 0; i < size; i++) array.push(total - size + 1 + i);
+    if (array.length > maxEvents) array = array.slice(-maxEvents);
+    const absoluteLength = array.length + dropped;
+    if (absoluteLength > processed) {
+      const sliceStart = Math.max(0, processed - dropped);
+      delivered.push(...array.slice(sliceStart));
+      processed = absoluteLength;
+    }
+  }
+  return { delivered, total, dropped, arrayLen: array.length };
+}
+
 describe("events 数组截断计数（useAgent flush + ChatPanel slice 协作）", () => {
   it("修复后：截断后所有后续事件仍被完整处理，无任何丢失", () => {
     // 模拟长任务：分批到达，多次跨越 2000 上限
@@ -143,6 +173,21 @@ describe("events 数组截断计数（useAgent flush + ChatPanel slice 协作）
   it("未超过上限时零截断、零丢失", () => {
     const { delivered, total } = simulateTruncation([500, 700, 300], 2000, true);
     expect(delivered).toEqual(Array.from({ length: total }, (_, i) => i + 1));
+  });
+
+  it("长任务多批次（6600 事件）：绝对值模式交付零重复，增量模式三角数爆炸", () => {
+    // 复刻 v1.0.405 事故：rAF 每帧一批（约 6 条），总 6600 条
+    const batches = Array.from({ length: 1100 }, () => 6);
+    const fixed = simulateDroppedModes(batches, 2000, "absolute");
+    const buggy = simulateDroppedModes(batches, 2000, "incremental");
+    // 修复：dropped = 6600-2000，恰交付 6600 条、严格 1..6600 无重复
+    expect(fixed.dropped).toBe(4600);
+    expect(fixed.delivered).toEqual(Array.from({ length: 6600 }, (_, i) => i + 1));
+    // 旧增量式：dropped 爆炸到 176 万，切片起点恒为 0，最近 2000 条被
+    // 逐帧重复交付（百万级重复事件 → 数万重复气泡/工具卡 = 满屏小圆点）
+    expect(buggy.dropped).toBeGreaterThan(1_000_000);
+    expect(buggy.delivered.length).toBeGreaterThan(1_000_000);
+    expect(buggy.delivered.length).toBeGreaterThan(buggy.total);
   });
 });
 

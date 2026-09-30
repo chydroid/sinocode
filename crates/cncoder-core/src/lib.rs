@@ -39,7 +39,6 @@ pub mod crash_recovery;
 pub mod decision_journal;
 pub mod distill;
 pub mod dreaming;
-pub mod edit_transaction;
 pub mod error;
 pub mod event_bus;
 pub mod file_activity;
@@ -200,9 +199,6 @@ pub use distill::{
     WorkflowPattern,
 };
 pub use dreaming::{DreamMemory, DreamingConfig, DreamingEngine, PatternType};
-pub use edit_transaction::{
-    EditTransaction, EditTransactionCallbackWrapper, EditTransactionManager, TransactionState,
-};
 pub use error::CoreError;
 pub use goal_evaluator::{
     CompilationStatus, CriterionEvaluation, EvaluationEvidence, GoalCondition,

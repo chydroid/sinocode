@@ -23,7 +23,7 @@ gui/src-tauri ─┘           │
 |-------|------|----------|
 | `cncoder-core` | 核心引擎：Agent Loop、上下文管理、会话管理 | `agent`, `context`, `session`, `checkpoint`, `subagent`, `memory` |
 | `cncoder-models` | 模型抽象层：多模型统一接口与适配器 | `provider`, `router`, `effort`, `types` |
-| `cncoder-tools` | 工具系统：内置工具 + MCP 客户端 | `registry`, `executor`, `mcp`, `process_tree`, `hashline` |
+| `cncoder-tools` | 工具系统：内置工具 + MCP 客户端 | `registry`, `executor`, `mcp`, `mcp_server`, `partition`, `process_tree`, `tool_result_store` |
 | `cncoder-sandbox` | 安全沙箱：权限控制、沙箱隔离、审计日志 | `guard`, `permission`, `audit`, `os_sandbox` |
 | `cncoder-plugins` | 插件系统：Skills/Hooks/Subagents/Commands | `skills`, `hooks`, `subagents`, `marketplace`, `compat` |
 | `cncoder-cli` | CLI 终端交互界面 | — |

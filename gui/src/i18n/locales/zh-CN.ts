@@ -5,6 +5,7 @@ const zhCN = {
   "chat.placeholder": "向 AI 助手提问",
   "chat.send.hint": "Ctrl+Enter 发送消息",
   "chat.thinking": "思考中...",
+  "chat.review.running": "正在自动审查：{dimension}（第 {index} 项），完成后自动结束…",
   "chat.new_session": "新对话",
   "chat.new_session_short": "新建会话",
   "chat.restored_session": "恢复会话",

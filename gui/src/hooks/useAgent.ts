@@ -88,6 +88,12 @@ export function useAgent() {
   const [toolCallCount, setToolCallCount] = useState(0);
   // 本轮任务被中断的原因（如"用户手工中断"）；正常完成或新一轮开始时为 null
   const [interruptReason, setInterruptReason] = useState<string | null>(null);
+  // 自动审查阶段状态：最终结论输出后，后端依次执行多维度（安全性/性能/可维护性）
+  // LLM 审查，该阶段不流出任何 token/thinking，持续可达 1~3 分钟。此前界面只剩
+  // 裸"思考中..."，用户误以为任务卡死（实际结论已输出、任务在收尾）。记录当前
+  // 审查维度与序号，供 ChatPanel 显示明确的"正在自动审查"提示。
+  const [activeReview, setActiveReview] = useState<{ dimension: string; index: number } | null>(null);
+  const reviewIndexRef = useRef(0);
   const unlistenRef = useRef<UnlistenFn | null>(null);
   const pendingRef = useRef<AgentStreamEvent[]>([]);
   const rafRef = useRef<number | null>(null);
@@ -131,11 +137,16 @@ export function useAgent() {
     // 重启重放才正常。现用 eventsTotalRef 镜像精确跟踪已推送总数。
     eventsTotalRef.current += batch.length;
     const dropped = Math.max(0, eventsTotalRef.current - MAX_EVENTS);
-    if (dropped > 0) {
-      // 增量累加：每次 flush 仅贡献本次新增的截断量（绝对式 setDroppedEventCount 无法
-      // 表达「数组实际剩余长度 = 总数 - 已丢弃」的自洽关系，故用增量保证幂等累加）
-      setDroppedEventCount(d => d + dropped);
-    }
+    // droppedEventCount 的语义是「当前 events 数组相对事件总流头部丢弃的条数」，
+    // 它与数组长度满足不变式：eventsTotalRef === events.length + droppedEventCount。
+    // 因此必须用绝对值赋值。此前写成 setDroppedEventCount(d => d + dropped)，
+    // 把每次 flush 的累计截断量重复累加：事件总数超过 2000 后，存储值按
+    // 1+2+3+… 三角数爆炸（6600 事件时正确值 4600 被累加到 176 万）。ChatPanel
+    // 的切片起点 processed - dropped 因此迅速变成 0，导致最近 2000 条事件被
+    // 逐帧全量重复 append，displayItems 膨胀到数万项（满屏重复气泡/工具卡，
+    // 表现为聊天区数不清的小圆点）。绝对值赋值恒等于下方 slice(-MAX_EVENTS)
+    // 的实际截断量，不变式始终成立。
+    setDroppedEventCount(dropped);
     setEvents(prev => {
       const next = prev.concat(batch);
       if (next.length > MAX_EVENTS) {
@@ -237,6 +248,10 @@ export function useAgent() {
           iteration_count: agentEvent.data?.iteration_count,
           // R-v1.0.308: 透传任务耗时毫秒（与 content 展示文案并存，字段全集实时/重放一致）
           elapsed_duration_ms: agentEvent.data?.elapsed_duration_ms,
+          // 自动审查事件：维度名/评分/问题数（最终结论输出后的质量审查阶段）
+          dimension: agentEvent.data?.dimension,
+          score: agentEvent.data?.score,
+          issue_count: agentEvent.data?.issue_count,
         };
 
         switch (agentEvent.event_type) {
@@ -333,7 +348,20 @@ export function useAgent() {
           case "plan_approved":
           case "plan_rejected":
           case "review_started":
+            // 立即更新审查状态（不经 rAF 延迟）：审查 LLM 调用期间无任何后续事件，
+            // UI 需要马上从"思考中"切换为"正在自动审查：{dimension}"。
+            reviewIndexRef.current += 1;
+            setActiveReview({
+              dimension: streamEvent.dimension || "",
+              index: reviewIndexRef.current,
+            });
+            push(streamEvent);
+            break;
           case "review_completed":
+            // 维度串行执行：completed 到达即当前维度审查结束
+            setActiveReview(null);
+            push(streamEvent);
+            break;
           case "simplify_started":
           case "simplify_completed":
             push(streamEvent);
@@ -364,6 +392,8 @@ export function useAgent() {
             break;
           case "error":
             isRunningRef.current = false;
+            reviewIndexRef.current = 0;
+            setActiveReview(null);
             // 同步冲刷 pending 事件（含 error）：确保终止事件在 isRunning=false 触发
             // 的前端清理（ChatPanel 会清空 streamingAssistant）之前被 appendEvents 处理，
             // 否则流式累积的正文会被丢弃——任务结束实时看不到总结，重开软件才可见。
@@ -376,6 +406,8 @@ export function useAgent() {
             break;
           case "done":
             isRunningRef.current = false;
+            reviewIndexRef.current = 0;
+            setActiveReview(null);
             // 同上：done 事件必须与最后一批 token/InferenceComplete 一起在
             // streamingAssistant 被清理前冲刷，保证总结完整写入 displayItems。
             push(streamEvent);
@@ -545,6 +577,8 @@ export function useAgent() {
     }
     firstEventReceivedRef.current = false;
     pendingRef.current = [];
+    reviewIndexRef.current = 0;
+    setActiveReview(null);
     setEvents([]);
     setDroppedEventCount(0);
     eventsTotalRef.current = 0;
@@ -612,6 +646,7 @@ export function useAgent() {
     isRunning,
     interruptReason,
     setInterruptReason,
+    activeReview,
     events,
     droppedEventCount,
     tokenCount,

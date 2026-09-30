@@ -182,7 +182,6 @@ async fn main() -> anyhow::Result<()> {
         command_idle_timeout_secs: Arc::new(std::sync::RwLock::new(180)),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
-        edit_transaction_callback: None,
         session_history_searcher: None,
         skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(
             plugin_runtime.clone(),
@@ -584,7 +583,6 @@ mod tests {
             command_idle_timeout_secs: std::sync::Arc::new(std::sync::RwLock::new(180)),
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
-            edit_transaction_callback: None,
             session_history_searcher: None,
             skill_loader: None,
             output_callback: Arc::new(std::sync::RwLock::new(None)),

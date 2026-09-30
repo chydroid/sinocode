@@ -646,7 +646,7 @@ impl ReplSession {
             tools.retain(|t| {
                 !matches!(
                     t.function.name.as_str(),
-                    "web_search" | "web_fetch" | "list_ollama_models"
+                    "web_search" | "web_fetch"
                 )
             });
         }
@@ -3612,7 +3612,6 @@ fn create_executor(
         command_idle_timeout_secs: Arc::new(StdRwLock::new(180)),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(StdRwLock::new(None)),
-        edit_transaction_callback: None,
         session_history_searcher: None,
         skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime))),
         output_callback: Arc::new(StdRwLock::new(None)),

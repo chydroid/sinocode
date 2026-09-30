@@ -173,8 +173,10 @@ const ReasoningBlock = memo(
         <div className="leading-[1.6]">
           {showCursor ? (
             <>
-              <MarkdownRenderer content={block} preprocess />
-              <span className="streaming-cursor" />
+              <MarkdownRenderer content={block} preprocess streaming />
+              <span className="md-cursor-line" aria-hidden>
+                <span className="streaming-cursor" />
+              </span>
             </>
           ) : (
             <MarkdownRenderer content={block} preprocess />
@@ -438,8 +440,11 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
         <MarkdownRenderer
           content={stripSummaryMarkers(stripTaskStepMarkers(stripEmptyLinkRefs(content)))}
           preprocess
+          streaming
         />
-        <span className="streaming-cursor" />
+        <span className="md-cursor-line" aria-hidden>
+          <span className="streaming-cursor" />
+        </span>
       </div>
     );
   }
@@ -457,8 +462,11 @@ const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
             <MarkdownRenderer
               content={stripSummaryMarkers(stripTaskStepMarkers(stripEmptyLinkRefs(content)))}
               preprocess
+              streaming
             />
-            <span className="streaming-cursor" />
+            <span className="md-cursor-line" aria-hidden>
+              <span className="streaming-cursor" />
+            </span>
           </div>
         ) : isSummary && summaryParts ? (
           <>
@@ -2248,6 +2256,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 动态高度窗口状态，表现为同一气泡视觉重复、列表反向乱跳（仅快速滚动时偶发）。
   const lastScrollTopRef = useRef(0);
   const lastScrollMoveAtRef = useRef(0);
+  // followOutput 程序贴底跟随的"免疫窗口"截止时间：窗口内 Virtuoso 写入 scrollTop
+  // 产生的 scroll 事件视为程序滚动，不得刷新 lastScrollMoveAtRef。否则会形成
+  // 自我抑制环路——auto 跟随→scroll 事件刷新惯性时间戳→下一帧 300ms 判定误判为
+  // "用户惯性滚动中"而停止跟随→内容持续增长攒一大段→再一次性猛跳，表现为流式时
+  // 整区一窜一停地抖动。用户真实输入（wheel/触摸/键盘/滚动条拖拽）另有
+  // lastUserInteractAtRef 与 atBottomStateChange 双保险，不依赖此时间戳。
+  const programmaticFollowUntilRef = useRef(0);
   // 右侧圆点推导所需数据的 ref 镜像（scroller 监听只在挂载时绑定一次，须读 ref）
   const userMessagePositionsRef = useRef<{ index: number; content: string; preview: string }[]>([]);
   const activeDotRef = useRef(-1);
@@ -2295,7 +2310,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       const cur = (el as HTMLElement).scrollTop;
       if (cur !== lastScrollTopRef.current) {
         lastScrollTopRef.current = cur;
-        lastScrollMoveAtRef.current = Date.now();
+        // 程序贴底跟随产生的 scroll 事件在免疫窗口内不刷新惯性时间戳，
+        // 切断 followOutput 的自我抑制环路（见 programmaticFollowUntilRef）。
+        if (Date.now() >= programmaticFollowUntilRef.current) {
+          lastScrollMoveAtRef.current = Date.now();
+        }
       }
       if (dotComputeRafRef.current === null) {
         dotComputeRafRef.current = requestAnimationFrame(() => {
@@ -2368,6 +2387,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     const timers: ReturnType<typeof setTimeout>[] = [];
     [0, 80, 250].forEach((delay) => {
       timers.push(setTimeout(() => {
+        // 程序钉底：打开免疫窗口，其 scroll 事件不得被记为惯性滚动
+        programmaticFollowUntilRef.current = Date.now() + 150;
         // 流式期间全量挂载实测（见 increaseViewportBy 说明），scrollToIndex
         // 定位即真实底部；裸 scrollTo 会损坏 Virtuoso 窗口状态，不可用。
         virtuosoRef.current?.scrollToIndex({
@@ -2412,6 +2433,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       // 流式期间全量挂载实测（见 increaseViewportBy 说明），align:"end" 的目标
       // 即真实底部；裸写 scrollTop / handle.scrollTo / 大 offset 实测都会破坏
       // Virtuoso 的窗口状态（反复渲染同一个中间 index），绝不可用。
+      // 程序钉底同样打开免疫窗口，避免自身 scroll 事件让 canPin 白等一个周期。
+      programmaticFollowUntilRef.current = Date.now() + 150;
       virtuosoRef.current?.scrollToIndex({
         index: "LAST",
         align: "end",
@@ -3603,6 +3626,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     const timers: ReturnType<typeof setTimeout>[] = [];
     const scroll = (delay: number) => {
       timers.push(setTimeout(() => {
+        // 程序定位：打开免疫窗口，scroll 事件不被误记为用户惯性滚动
+        programmaticFollowUntilRef.current = Date.now() + 150;
         virtuosoRef.current?.scrollToIndex({ index: idx, behavior: "auto" });
       }, delay));
     };
@@ -5114,6 +5139,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               // 惯性滚动未静止前不自动跟随：新 token 到达触发的 instant 跳底
               // 同样会拦腰打断用户的快速滚动并造成渲染窗口错乱。
               if (Date.now() - lastScrollMoveAtRef.current < 300) return false;
+              // 宣告接下来的 scroll 事件是程序贴底：打开免疫窗口，阻止
+              // onScroll 把本次跟随误记为"用户/惯性滚动"而锁死后续跟随。
+              programmaticFollowUntilRef.current = Date.now() + 150;
               return "auto";
             }}
             atBottomStateChange={(isAtBottom) => {
@@ -5299,16 +5327,29 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                     </div>
                   );
                 }
-                return activeSession.isLoading &&
+                const showWaitingIndicator =
+                  activeSession.isLoading &&
                   !activeSession.streamingAssistant?.content &&
-                  !activeSession.streamingAssistant?.reasoning ? (
-                  <div className="px-3 py-2 flex items-start" role="status" aria-live="polite" aria-label={t("chat.thinking")}>
-                    <div className="bg-surface-hover rounded-lg px-3 py-2 text-sm text-text-secondary flex items-center gap-2">
-                      <span className="w-4 h-4 border-2 border-text-tertiary/30 border-t-text-secondary rounded-full animate-spin" />
-                      <span>{t("chat.thinking")}</span>
+                  !activeSession.streamingAssistant?.reasoning;
+                if (!showWaitingIndicator) return null;
+                // 最终结论已输出、后端正在做无输出流的多维度自动审查时，
+                // 明确提示"正在自动审查：{dimension}"，避免用户误以为任务卡死
+                // 在"思考中"（每维度一次 LLM 调用，期间不流出任何 token）。
+                const review = agent.activeReview;
+                const statusText = review
+                  ? t("chat.review.running", {
+                      dimension: review.dimension || "…",
+                      index: review.index,
+                    })
+                  : t("chat.thinking");
+                return (
+                  <div className="px-3 py-2 flex items-start" role="status" aria-live="polite" aria-label={statusText}>
+                    <div className={`rounded-lg px-3 py-2 text-sm flex items-center gap-2 ${review ? "bg-accent/10 text-accent" : "bg-surface-hover text-text-secondary"}`}>
+                      <span className={`w-4 h-4 border-2 rounded-full animate-spin ${review ? "border-accent/30 border-t-accent" : "border-text-tertiary/30 border-t-text-secondary"}`} />
+                      <span>{statusText}</span>
                     </div>
                   </div>
-                ) : null;
+                );
               },
             }}
           />

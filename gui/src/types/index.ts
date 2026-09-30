@@ -307,6 +307,10 @@ export interface AgentStreamEvent {
   tool_call_count?: number;
   iteration_count?: number;
   elapsed_duration_ms?: number;
+  // ReviewStarted/ReviewCompleted：任务完成后的自动质量审查维度（安全性/性能/可维护性等）
+  dimension?: string;
+  score?: number;
+  issue_count?: number;
 }
 
 // 搜索会话请求

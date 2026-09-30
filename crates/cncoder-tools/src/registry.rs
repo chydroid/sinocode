@@ -843,14 +843,13 @@ impl ToolRegistry {
 
         // ── 多文件原子编辑事务 ──
         // R2.4-CLEANUP：begin/commit/rollback/list_edit_transaction 这四个工具曾在
-        // 模型工具清单中注册，但其执行 handler 全部依赖 `context.edit_transaction_callback`，
-        // 而该回调在 CLI/GUI/server 所有入口统一为 None（从未真正接线），导致模型
-        // 调用任何一个必然返回「编辑事务回调未配置」。与已移除的 check_code_health
-        // 属同类缺陷——注册即必败的空存根。故一并移除注册，避免模型进入
-        // begin→commit/rollback 的必失败流程。
-        // 多文件原子编辑由 multi_edit 承担：其内部已实现优雅降级
-        // （edit_transaction_callback 为 None 时退化为非事务模式，仍保证原子性）。
-        // 若后续在入口真正实现 EditTransactionCallback，再单独恢复上述工具注册。
+        // 模型工具清单中注册，但其执行 handler 全部依赖
+        // `context.edit_transaction_callback`，而该回调在所有入口统一为 None
+        // （从未真正接线），调用任何一个必然返回「编辑事务回调未配置」——
+        // 注册即必败的空存根。故移除注册；v1.0.405 起整条机制
+        // （EditTransactionCallback trait / TransactionInfo / EditTransactionManager /
+        // ToolContext.edit_transaction_callback 字段）已确认无生产调用方，彻底删除。
+        // 多文件原子编辑由 write_file/edit_file + 检查点（/rewind）+ git 承担。
 
         // ── 系统工具（新增） ──
 

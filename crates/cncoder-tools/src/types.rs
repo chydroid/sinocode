@@ -34,69 +34,6 @@ pub trait CheckpointCallback: Send + Sync {
 }
 
 // =============================================================================
-// 编辑事务回调 trait
-// =============================================================================
-
-/// 编辑事务操作结果（工具层抽象，避免 cncoder-tools 对 cncoder-core 的循环依赖）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TransactionInfo {
-    /// 事务 ID
-    pub id: String,
-    /// 事务描述
-    pub description: String,
-    /// 事务状态（"active" / "committed" / "rolled_back" / "abandoned"）
-    pub state: String,
-    /// 受影响文件列表
-    pub affected_files: Vec<String>,
-    /// 已执行操作数
-    pub operations: usize,
-    /// 失败原因（如有）
-    pub failure_reason: Option<String>,
-    /// 关联检查点 ID
-    pub checkpoint_id: Option<String>,
-}
-
-/// 编辑事务回调 trait
-///
-/// 定义工具执行器操作多文件原子编辑事务的接口。
-/// 由 cncoder-core 的 EditTransactionManager 实现，
-/// 通过依赖倒置避免 cncoder-tools 对 cncoder-core 的循环依赖。
-#[async_trait::async_trait]
-pub trait EditTransactionCallback: Send + Sync {
-    /// 开始一个新的事务
-    ///
-    /// # 参数
-    /// - `description`: 事务描述
-    /// - `affected_files`: 受影响的文件路径列表
-    ///
-    /// # 返回
-    /// 新创建的事务 ID
-    async fn begin_transaction(
-        &self,
-        description: &str,
-        affected_files: Vec<String>,
-    ) -> Result<String, String>;
-
-    /// 记录事务内的一个编辑操作
-    async fn record_operation(&self, tx_id: &str) -> Result<(), String>;
-
-    /// 提交事务
-    async fn commit_transaction(&self, tx_id: &str) -> Result<TransactionInfo, String>;
-
-    /// 回滚事务
-    async fn rollback_transaction(&self, tx_id: &str) -> Result<TransactionInfo, String>;
-
-    /// 获取事务详情
-    async fn get_transaction(&self, tx_id: &str) -> Option<TransactionInfo>;
-
-    /// 列出所有活跃事务
-    async fn list_active_transactions(&self) -> Vec<TransactionInfo>;
-
-    /// 列出所有事务
-    async fn list_all_transactions(&self) -> Vec<TransactionInfo>;
-}
-
-// =============================================================================
 // 会话历史检索 trait
 // =============================================================================
 
@@ -989,6 +926,9 @@ pub fn resolve_tool_name(name: &str) -> &str {
         // 会话历史（旧名 → 新名）
         "search_session_history" => "read_session_history",
 
+        // 截断结果恢复读取（Reasonix 旧名 → 规范名）
+        "session_tool_result" => "read_tool_result",
+
         // 其他未识别的名称原样返回
         other => other,
     }
@@ -1015,6 +955,9 @@ fn tool_aliases(tool_name: &str) -> Vec<&str> {
         }
         "list_mcp_servers" => {
             aliases.extend_from_slice(&["ListMcpServers", "listMcp", "mcp_servers"])
+        }
+        "read_tool_result" => {
+            aliases.extend_from_slice(&["session_tool_result"])
         }
         _ => {}
     }
@@ -1170,13 +1113,6 @@ pub struct ToolContext {
     #[serde(skip)]
     pub checkpoint_callback: Arc<RwLock<Option<Arc<dyn CheckpointCallback>>>>,
 
-    /// 编辑事务回调（可选，用于多文件原子编辑事务）
-    ///
-    /// 由 cncoder-core 的 EditTransactionManager 实现后注入，
-    /// 使 begin/commit/rollback_edit_transaction 工具能够操作事务。
-    #[serde(skip)]
-    pub edit_transaction_callback: Option<Arc<dyn EditTransactionCallback>>,
-
     /// 会话历史检索器（可选，用于 list_sessions / read_session_history 工具）
     ///
     /// 由 cncoder-core 实现 SessionHistorySearcher trait 后注入，
@@ -1276,7 +1212,6 @@ impl Default for ToolContext {
             command_idle_timeout_secs: Arc::new(RwLock::new(180)),
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(RwLock::new(None)),
-            edit_transaction_callback: None,
             session_history_searcher: None,
             skill_loader: None,
             output_callback: Arc::new(RwLock::new(None)),
@@ -1724,6 +1659,8 @@ mod tests {
             resolve_tool_name("search_session_history"),
             "read_session_history"
         );
+        // v1.0.405：Reasonix 习惯名归一到截断恢复读取工具
+        assert_eq!(resolve_tool_name("session_tool_result"), "read_tool_result");
         // functions. 前缀剥离
         assert_eq!(resolve_tool_name("functions.read_file"), "read_file");
         // 未知名原样返回（交由注册表判定，不要乱猜）

@@ -1,5 +1,5 @@
 import { isValidElement, memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneDark, oneLight } from "react-syntax-highlighter/dist/esm/styles/prism";
@@ -189,7 +189,18 @@ export interface MarkdownRendererProps {
   enableSkillInstall?: boolean;
   /** 附加到渲染容器的外层类名 */
   className?: string;
+  /**
+   * 流式输出中：启用渲染降频（约 20fps 节拍，避免每个 token 都对全量累积文本
+   * 做一次 preprocess + remark 解析 + Prism 全量高亮导致单帧超 16ms、贴底跟随
+   * 一卡一卡）与流式排版稳定（text-wrap:auto 防整段重新断行、尾块 margin 归零
+   * 防光标尾行高度跳变）。结束当帧自动同步完整内容，无尾差。
+   */
+  streaming?: boolean;
 }
+
+/// 流式渲染节拍（ms）：20fps。人眼阅读打字机输出足够顺滑，而 parse/高亮预算
+/// 相对 60fps 降到 1/3，显著减少长输出时的主线程占用与画面抖动。
+const STREAMING_RENDER_INTERVAL_MS = 50;
 
 /// 统一 Markdown 渲染组件：GFM（表格/任务列表/删除线）+ 代码高亮 + Mermaid + 列表徽标。
 /// 聊天消息（ChatPanel）与 Markdown 文件预览（Editor FilePreview）共用，
@@ -199,15 +210,121 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   preprocess = false,
   enableSkillInstall = false,
   className = "",
+  streaming = false,
 }: MarkdownRendererProps) {
   const { isDark } = useTheme();
+
+  // 流式降频：content prop 以约 60fps 变化，最新值先存 ref，仅在节拍点同步到
+  // state 触发真正的解析渲染；非流式直接渲染 content，零延迟。
+  const latestContentRef = useRef(content);
+  latestContentRef.current = content;
+  const [renderedContent, setRenderedContent] = useState(content);
+  useEffect(() => {
+    if (!streaming) {
+      // 流式结束（或普通场景）：当帧立即同步完整内容，不留尾差
+      setRenderedContent(latestContentRef.current);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setRenderedContent(latestContentRef.current);
+    }, STREAMING_RENDER_INTERVAL_MS);
+    return () => clearTimeout(timer);
+  }, [content, streaming]);
+
+  const effectiveContent = streaming ? renderedContent : content;
   const processed = useMemo(() => {
     // 先清洗模型退化输出的空链接引用伪语法（`[](file_path:)` 等）与 U+FFFC 占位符，
     // 再对 AI 输出做格式修复（标题空格/中文序号/断行）。文件预览同样清洗，
     // 保证聊天与预览渲染一致且不产生空 <a> 占位。
-    const cleaned = stripEmptyLinkRefs(content);
+    const cleaned = stripEmptyLinkRefs(effectiveContent);
     return preprocess ? preprocessMarkdown(cleaned) : cleaned;
-  }, [content, preprocess]);
+  }, [effectiveContent, preprocess]);
+
+  // components 映射 memo 化：仅在主题/skill 开关变化时重建。流式每帧 re-render
+  // 时引用稳定，配合 MarkdownBody 的 memo 让 react-markdown 整棵子树跳过重渲染。
+  const markdownComponents = useMemo<Components>(
+    () => ({
+      code({ className, children, ...props }) {
+        const match = /language-(\w+)/.exec(className || "");
+        if (match) {
+          // mermaid 代码块：交给 MermaidDiagram 渲染为 SVG
+          if (match[1] === "mermaid") {
+            return <MermaidDiagram code={String(children).replace(/\n$/, "")} />;
+          }
+          return (
+            <SyntaxHighlighter
+              style={isDark ? oneDark : oneLight}
+              language={match[1]}
+              PreTag="div"
+              {...props}
+            >
+              {String(children).replace(/\n$/, "")}
+            </SyntaxHighlighter>
+          );
+        }
+        return (
+          <code className={className} {...props}>
+            {children}
+          </code>
+        );
+      },
+      // 带序号的多步骤渲染：有序列表显示为带编号徽标的步骤，
+      // 无序列表显示为圆点项目符。react-markdown v9 不向 li 传 ordered/index，
+      // 因此使用 CSS 计数器（md-step）自动编号，支持嵌套列表逐级重新编号。
+      ol(_props) {
+        return (
+          <ol className="md-step-list my-2.5 space-y-1 list-none pl-0">
+            {_props.children}
+          </ol>
+        );
+      },
+      ul(_props) {
+        return (
+          <ul className="md-dot-list my-2.5 space-y-1 list-none pl-0">
+            {_props.children}
+          </ul>
+        );
+      },
+      li({ children, ...props }) {
+        // GFM 任务列表项（children 首元素是 checkbox）：去掉圆点/编号徽标
+        const taskCls = isTaskListItem(children) ? " md-task-item" : "";
+        return (
+          <li className={`md-list-li${taskCls}`} {...props}>
+            {children}
+          </li>
+        );
+      },
+      // Markdown 表格：细边框 + 交替行色 + 横向滚动（宽表不撑破布局）
+      table({ children, ...props }) {
+        return (
+          <div className="overflow-x-auto">
+            <table className="md-table" {...props}>{children}</table>
+          </div>
+        );
+      },
+      // 链接：Git 仓库链接旁渲染「安装 skill」按钮（聊天场景）
+      a({ href, children, ...props }) {
+        const gitUrl = href ? extractGitRepoUrl(href) : null;
+        if (gitUrl && enableSkillInstall) {
+          return (
+            <span className="inline-flex items-center flex-wrap">
+              <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+                {children}
+                <FiExternalLink className="inline w-3 h-3 ml-0.5 opacity-60" />
+              </a>
+              <SkillInstallButton gitUrl={gitUrl} />
+            </span>
+          );
+        }
+        return (
+          <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+            {children}
+          </a>
+        );
+      },
+    }),
+    [isDark, enableSkillInstall]
+  );
 
   return (
     <div
@@ -224,12 +341,19 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
         [&_blockquote]:my-3 [&_blockquote]:leading-[1.7] [&_blockquote]:border-l-2 [&_blockquote]:border-accent/40 [&_blockquote]:pl-3 [&_blockquote]:text-text-secondary
         [&_a]:text-accent [&_a]:no-underline hover:[&_a]:underline
         [&_hr]:my-4 [&_hr]:border-border
+        ${streaming ? "md-streaming" : ""}
         ${className}
       `}
     >
       <style>{`
         /* 中文排版：text-wrap: pretty 减少孤字/孤行；CJK 保持默认按字符断行（keep-all 会因中文无空格而溢出） */
         .prose { text-wrap: pretty; overflow-wrap: break-word; }
+        /* 流式输出：pretty 会在每次文本变化时重新平衡整段断行点，已输出的前行
+           也随之水平/垂直重排，表现为整区闪烁抖动；流式期间退回 auto，结束后
+           再恢复 pretty。最后一个块的 margin-bottom 归零，尾部间距交给固定的
+           光标行，避免末块在 p/ul/pre/标题间切换时尾部高度跳变。 */
+        .prose.md-streaming { text-wrap: auto; }
+        .prose.md-streaming > :last-child { margin-bottom: 0; }
         /* 带序号多步骤：ol 重置计数器，li::before 显示编号徽标 */
         .md-step-list { counter-reset: md-step; }
         .md-step-list > .md-list-li,
@@ -282,91 +406,30 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
         /* 图片：圆角 + 边框，限制在容器内 */
         .prose img { border-radius: 0.5rem; border: 1px solid var(--border); max-width: 100%; margin: 0.5rem 0; }
       `}</style>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          code({ className, children, ...props }) {
-            const match = /language-(\w+)/.exec(className || "");
-            if (match) {
-              // mermaid 代码块：交给 MermaidDiagram 渲染为 SVG
-              if (match[1] === "mermaid") {
-                return <MermaidDiagram code={String(children).replace(/\n$/, "")} />;
-              }
-              return (
-                <SyntaxHighlighter
-                  style={isDark ? oneDark : oneLight}
-                  language={match[1]}
-                  PreTag="div"
-                  {...props}
-                >
-                  {String(children).replace(/\n$/, "")}
-                </SyntaxHighlighter>
-              );
-            }
-            return (
-              <code className={className} {...props}>
-                {children}
-              </code>
-            );
-          },
-          // 带序号的多步骤渲染：有序列表显示为带编号徽标的步骤，
-          // 无序列表显示为圆点项目符。react-markdown v9 不向 li 传 ordered/index，
-          // 因此使用 CSS 计数器（md-step）自动编号，支持嵌套列表逐级重新编号。
-          ol(_props) {
-            return (
-              <ol className="md-step-list my-2.5 space-y-1 list-none pl-0">
-                {_props.children}
-              </ol>
-            );
-          },
-          ul(_props) {
-            return (
-              <ul className="md-dot-list my-2.5 space-y-1 list-none pl-0">
-                {_props.children}
-              </ul>
-            );
-          },
-          li({ children, ...props }) {
-            // GFM 任务列表项（children 首元素为 checkbox）：去掉圆点/编号徽标
-            const taskCls = isTaskListItem(children) ? " md-task-item" : "";
-            return (
-              <li className={`md-list-li${taskCls}`} {...props}>
-                {children}
-              </li>
-            );
-          },
-          // Markdown 表格：细边框 + 交替行色 + 横向滚动（宽表不撑破布局）
-          table({ children, ...props }) {
-            return (
-              <div className="overflow-x-auto">
-                <table className="md-table" {...props}>{children}</table>
-              </div>
-            );
-          },
-          // 链接：Git 仓库链接旁渲染「安装 skill」按钮（聊天场景）
-          a({ href, children, ...props }) {
-            const gitUrl = href ? extractGitRepoUrl(href) : null;
-            if (gitUrl && enableSkillInstall) {
-              return (
-                <span className="inline-flex items-center flex-wrap">
-                  <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
-                    {children}
-                    <FiExternalLink className="inline w-3 h-3 ml-0.5 opacity-60" />
-                  </a>
-                  <SkillInstallButton gitUrl={gitUrl} />
-                </span>
-              );
-            }
-            return (
-              <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
-                {children}
-              </a>
-            );
-          },
-        }}
-      >
-        {processed}
-      </ReactMarkdown>
+      <MarkdownBody processed={processed} components={markdownComponents} />
     </div>
+  );
+});
+
+/// remark 插件数组必须是模块级稳定引用：react-markdown v9 在 useEffect 中
+/// 异步解析，依赖数组包含 remarkPlugins，内联 `[remarkGfm]` 每次渲染都是新
+/// 引用，会让流式期间每帧（~60fps）都重跑一次全量 parse。
+const REMARK_PLUGINS = [remarkGfm];
+
+/// memo 隔离的 Markdown 正文：流式时外层 MarkdownRenderer 仍随 token 每帧
+/// re-render（做 50ms 节拍判定），但 processed/components 未到节拍点时引用
+/// 不变，memo 直接跳过，react-markdown 的解析、整树 post 转换与代码块 Prism
+/// 高亮全部只在节拍点（~20fps）执行，消除单帧超 16ms 引起的跟随卡顿/抖动。
+const MarkdownBody = memo(function MarkdownBody({
+  processed,
+  components,
+}: {
+  processed: string;
+  components: Components;
+}) {
+  return (
+    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
+      {processed}
+    </ReactMarkdown>
   );
 });

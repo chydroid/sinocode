@@ -124,7 +124,9 @@ pub fn infer_dependencies(tool_calls: &[(String, serde_json::Value)]) -> Vec<Vec
 /// 从工具参数中提取操作目标（文件路径或命令）
 fn get_tool_target(name: &str, args: &serde_json::Value) -> Option<String> {
     match name {
-        "read_file" | "write_file" | "edit_file" | "delete_file" | "file_index" => args
+        // v1.0.405：随工具精简收窄——delete_file/file_index 不再注册（旧名经
+        // resolve_tool_name 改写到 run_command/search_files），分支永不匹配。
+        "read_file" | "write_file" | "edit_file" => args
             .get("file_path")
             .or_else(|| args.get("path"))
             .and_then(|v| v.as_str())
@@ -145,20 +147,14 @@ fn get_tool_target(name: &str, args: &serde_json::Value) -> Option<String> {
 }
 
 /// 判断工具是否为写操作
+///
+/// v1.0.405：随工具精简收窄——delete_file/move_file/create_directory/编辑族旧名
+/// 均已下线（旧名经 resolve_tool_name 改写到 run_command/edit_file），
+/// 门禁后能到达本判断的写工具仅 write_file/edit_file。
 fn is_write_tool(name: &str) -> bool {
     matches!(
         name,
-        "write_file"
-            | "edit_file"
-            | "delete_file"
-            | "create_directory"
-            | "move_file"
-            | "multi_edit"
-            | "multi_file_edit"
-            | "syntax_aware_edit"
-            | "hash_edit"
-            | "insert_at_line"
-            | "replace_lines"
+        "write_file" | "edit_file"
     )
 }
 

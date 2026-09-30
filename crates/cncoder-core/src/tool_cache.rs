@@ -98,17 +98,17 @@ impl Default for ToolCacheConfig {
         let mut per_tool_ttl = HashMap::new();
         // 文件读取类工具：短 TTL（文件可能被修改）
         per_tool_ttl.insert("read_file".to_string(), 30);
-        per_tool_ttl.insert("read".to_string(), 30);
         // 搜索类工具：中等 TTL（v1.0.388：补充当前工具名 search_files）
-        per_tool_ttl.insert("grep".to_string(), 60);
-        per_tool_ttl.insert("glob".to_string(), 60);
         per_tool_ttl.insert("search_files".to_string(), 60);
-        per_tool_ttl.insert("search_codebase".to_string(), 60);
+        // 截断结果恢复读取：只读本地保留存储，短 TTL 足够（内容随上下文压缩清理）
+        per_tool_ttl.insert("read_tool_result".to_string(), 30);
         // 目录列举：短 TTL（文件可能新增/删除）
         per_tool_ttl.insert("list_directory".to_string(), 30);
         // v1.0.388：//REMOVED_CODEGRAPH//codegraph_* 两条死配置已删除
         // （符号查询类工具 get_symbol/find_references/get_definition 当前也未注册，
         // 但属外部兼容名，保留无害；codegraph 已整体下线，不再保留其 TTL 配置）。
+        // v1.0.405：旧名死配置（read/grep/glob/search_codebase）已删除——缓存键为
+        // resolve_tool_name 改写后的规范名，旧名条目永不命中。
 
         Self {
             default_ttl_secs: 60,
@@ -119,14 +119,8 @@ impl Default for ToolCacheConfig {
             no_cache_tools: vec![
                 // 写操作不缓存
                 "write_file".to_string(),
-                "edit".to_string(),
-                "delete_file".to_string(),
+                "edit_file".to_string(),
                 "run_command".to_string(),
-                "execute".to_string(),
-                // 实时操作不缓存
-                "git_status".to_string(),
-                "git_diff".to_string(),
-                "git_log".to_string(),
             ],
         }
     }

@@ -7,6 +7,7 @@ const en: TranslationDict = {
   "chat.placeholder": "Ask the AI assistant",
   "chat.send.hint": "Ctrl+Enter to send",
   "chat.thinking": "Thinking...",
+  "chat.review.running": "Auto-reviewing: {dimension} ({index}). Finishing soon...",
   "chat.new_session": "New Chat",
   "chat.new_session_short": "New Session",
   "chat.restored_session": "Restored Session",

@@ -1071,7 +1071,6 @@ impl AppState {
             )),
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
-            edit_transaction_callback: None,
             session_history_searcher: Some(history_searcher),
             skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(
                 plugin_runtime.clone(),

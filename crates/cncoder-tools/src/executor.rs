@@ -3173,10 +3173,14 @@ impl ToolExecutor {
     ///
     /// 借鉴 MiMo-Code 的工具结果缓存：仅对不产生副作用且结果确定的工具启用缓存。
     /// web_fetch/web_search 不缓存（外部状态随时变化），run_command 不缓存（副作用）。
+    /// v1.0.405：名单收窄为注册表真实存在的规范名（grep/glob/list_files/file_info
+    /// 等旧名经 resolve_tool_name 改写到 search_files/list_directory 后才到达成这里，
+    /// 旧名条目永不命中属死条件）；search_files 只读幂等、缓存随写操作清除，可缓存；
+    /// read_tool_result 只读本地保留存储，可缓存。
     fn is_cacheable_read_only(tool_name: &str) -> bool {
         matches!(
             tool_name,
-            "read_file" | "grep" | "glob" | "list_files" | "file_info" | "list_directory"
+            "read_file" | "list_directory" | "search_files" | "read_tool_result"
         )
     }
 
@@ -3202,7 +3206,8 @@ impl ToolExecutor {
         result.content = Some(format!(
             "{}\n\n[工具输出已被截断: 工具 `{}` 产生了 {} 字符的输出，\
              仅保留前 {} 字符以保护会话历史和 prompt cache。\
-             建议将大输出重定向到文件后使用 read_file 工具读取目标部分。]",
+             保留部分可用 read_tool_result 工具按 tool_call_id 分页读取；\
+             需要超出保留部分的完整输出时，用 run_command 重定向大输出到文件（如 `命令 > out.log`）再用 read_file 读取。]",
             truncated,
             tool_name,
             char_count,
@@ -3404,8 +3409,13 @@ async fn execute_read_tool_result(
             return Ok(ToolExecutionResult::failure(
                 "read_tool_result",
                 format!(
-                    "未找到 tool_call_id={} 的保留结果。该结果可能已被上下文压缩清理，\
-                     或原始输出超过 1MB 保留阈值。请直接调用原始工具重新获取完整内容。",
+                    "未找到 tool_call_id={} 的保留结果。常见原因：\
+                     ① 该结果已被上下文压缩清理；\
+                     ② 保留容量超限被 FIFO 淘汰（最多 64 条 / 总 32MB，单条上限 1MB）；\
+                     ③ 原始输出超过 512KB 执行器截断阈值，超出部分从未保留。\
+                     恢复建议：命令类输出用 run_command 重定向到文件（如 `命令 > out.log`）再 read_file 分段读取；\
+                     文件读取类用 read_file 的 offset/limit 直接定位目标区段；\
+                     其余情况直接重新调用原始工具。",
                     tool_call_id
                 ),
             ));
@@ -3423,8 +3433,13 @@ async fn execute_read_tool_result(
         return Ok(ToolExecutionResult::success(
             "read_tool_result",
             format!(
-                "[read_tool_result: tool_call_id={} 共 {} 字符, 页 {} 超出范围（共 {} 页）]",
-                tool_call_id, total, page, pages
+                "[read_tool_result: tool_call_id={} 共 {} 字符, 页 {} 超出范围（共 {} 页，最大页码 {}）。请改用 0..{} 内的页码重试。",
+                tool_call_id,
+                total,
+                page,
+                pages.max(1),
+                pages.saturating_sub(1),
+                pages.saturating_sub(1)
             ),
         ));
     }
@@ -4482,6 +4497,8 @@ fn suggest_tool_names(requested: &str, candidates: &[String]) -> Vec<String> {
         // v1.0.388：子代理旧名由 AgentLoop 元工具层处理；执行器边界直接给出
         // 现存工具名，避免模型拿到无建议的"工具不存在"后盲目重试。
         ("task", "run_subagents_parallel"),
+        // 截断结果恢复读取（Reasonix 习惯名 → 规范名）
+        ("session_tool_result", "read_tool_result"),
         // web_fetch v1.0.405 已恢复为独立注册工具，不再降级到 web_search
     ];
     let needle_lower = requested.to_ascii_lowercase();
@@ -9083,12 +9100,12 @@ async fn execute_grep_with_ripgrep(
         .await
         .map_err(|_| {
             ToolError::TimeoutError(format!(
-                "grep_search timed out (60s) searching '{}'; try narrowing the search scope",
+                "search_files timed out (60s) searching '{}'; try narrowing the search scope",
                 pattern
             ))
         })?
         .map_err(|e| ToolError::ExecutionFailed {
-            tool: "grep_search".to_string(),
+            tool: "search_files".to_string(),
             message: format!("ripgrep execution failed: {}", e),
         })?;
 
@@ -9096,7 +9113,7 @@ async fn execute_grep_with_ripgrep(
     if exit_code == 2 {
         let stderr = crate::decode_output(&output.stderr);
         return Err(ToolError::ExecutionFailed {
-            tool: "grep_search".to_string(),
+            tool: "search_files".to_string(),
             message: format!("ripgrep error: {}", stderr.trim()),
         });
     }
@@ -9134,7 +9151,7 @@ async fn execute_grep_with_ripgrep(
     };
 
     Ok(ToolExecutionResult::success(
-        "grep_search",
+        "search_files",
         truncate_output_smart(&result, 50000),
     ))
 }
@@ -9166,7 +9183,7 @@ async fn execute_grep_fallback(
         .case_insensitive(case_insensitive)
         .build()
         .map_err(|e| ToolError::InvalidArguments {
-            tool: "grep_search".to_string(),
+            tool: "search_files".to_string(),
             message: format!("invalid regex '{}': {}", pattern, e),
         })?;
 
@@ -9242,7 +9259,7 @@ async fn execute_grep_fallback(
         }
         Err(e) => {
             return Err(ToolError::ExecutionFailed {
-                tool: "grep_search".to_string(),
+                tool: "search_files".to_string(),
                 message: format!("invalid glob pattern '{}': {}", file_glob, e),
             });
         }
@@ -9265,7 +9282,7 @@ async fn execute_grep_fallback(
     };
 
     Ok(ToolExecutionResult::success(
-        "grep_search",
+        "search_files",
         truncate_output_smart(&result, 50000),
     ))
 }
@@ -9754,7 +9771,6 @@ mod tests {
             command_idle_timeout_secs: Arc::new(RwLock::new(180)),
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(RwLock::new(None)),
-            edit_transaction_callback: None,
             session_history_searcher: None,
             skill_loader: None,
             output_callback: Arc::new(RwLock::new(None)),
@@ -14017,5 +14033,102 @@ fn beta() {
             "应说明行范围未命中且给出总行数: {}",
             content
         );
+    }
+
+    // ── read_tool_result 测试（v1.0.405：注册补齐 + 行为契约）──
+
+    #[tokio::test]
+    async fn test_read_tool_result_pagination() {
+        // 全局保留存储跨测试共享：用唯一 ID 避免并行测试互相干扰
+        let id = "cn-rtr-test-pagination-001";
+        crate::tool_result_store::store_result(id, "abcdefghijklmnopqrstuvwxyz0123456789");
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+
+        // 默认 4000 字符/页：36 字符内容一页读完
+        let result = executor
+            .execute(
+                "read_tool_result",
+                &serde_json::json!({"tool_call_id": id}),
+            )
+            .await
+            .unwrap();
+        let content = result.content.unwrap();
+        assert!(result.success);
+        assert!(content.contains("abcdefghijklmnopqrstuvwxyz0123456789"), "{}", content);
+
+        // 显式小页 size（200 下限）分页：第 1 页只含前 200 字符
+        let long_id = "cn-rtr-test-long-002";
+        crate::tool_result_store::store_result(long_id, &"x".repeat(500));
+        let page0 = executor
+            .execute(
+                "read_tool_result",
+                &serde_json::json!({"tool_call_id": long_id, "page": 0, "page_size": 200}),
+            )
+            .await
+            .unwrap();
+        let c0 = page0.content.unwrap();
+        assert!(c0.contains("页 0/3"), "{}", c0);
+        assert_eq!(
+            c0.chars().filter(|c| *c == 'x').count(),
+            200,
+            "第 0 页应恰好含 200 个 x: {}",
+            c0
+        );
+        let page1 = executor
+            .execute(
+                "read_tool_result",
+                &serde_json::json!({"tool_call_id": long_id, "page": 1, "page_size": 200}),
+            )
+            .await
+            .unwrap();
+        let c1 = page1.content.unwrap();
+        assert!(c1.contains("页 1/3"), "{}", c1);
+    }
+
+    #[tokio::test]
+    async fn test_read_tool_result_out_of_range_hints_valid_pages() {
+        let id = "cn-rtr-test-oob-003";
+        crate::tool_result_store::store_result(id, "12345");
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+
+        let result = executor
+            .execute(
+                "read_tool_result",
+                &serde_json::json!({"tool_call_id": id, "page": 99}),
+            )
+            .await
+            .unwrap();
+        let content = result.content.unwrap();
+        assert!(result.success, "越界应返回可纠正的成功提示而非失败");
+        assert!(content.contains("超出范围"), "{}", content);
+        assert!(content.contains("最大页码"), "{}", content);
+    }
+
+    #[tokio::test]
+    async fn test_read_tool_result_missing_id_lists_recovery_paths() {
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+
+        let result = executor
+            .execute(
+                "read_tool_result",
+                &serde_json::json!({"tool_call_id": "cn-rtr-definitely-absent-004"}),
+            )
+            .await;
+        // 未找到 → Ok(失败结果)：success=false，文案在 error 字段
+        let Ok(r) = result else {
+            panic!("未找到保留结果应返回 Ok 的失败结果（可纠正），而非 Err: {:?}", result);
+        };
+        assert!(!r.success);
+        let failure = r.error.unwrap_or_default();
+        // 未找到 → 失败结果，且给出可操作的恢复建议（而非笼统"重试"）
+        assert!(
+            failure.contains("保留容量超限") || failure.contains("上下文压缩清理"),
+            "未找到时应说明常见原因: {}",
+            failure
+        );
+        assert!(failure.contains("read_file"), "应给出重定向/分段读取恢复路径: {}", failure);
     }
 }

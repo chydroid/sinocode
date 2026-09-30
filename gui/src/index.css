@@ -416,6 +416,19 @@ body {
   border-radius: 1px;
 }
 
+/* 流式光标尾行：Markdown 渲染容器是 block，其后的光标 span 会独占一个匿名行盒。
+   用显式块级行包裹，行高继承正文（不写死，自动与 1.7/1.6 等上下文一致），
+   使流式过程中无论末块是段落/列表/代码块/标题，尾部始终只占这一个高度恒定的
+   行盒，不再因光标出现位置或块级 margin 叠加而产生纵向跳动。 */
+.md-cursor-line {
+  display: block;
+  margin: 0;
+  line-height: inherit;
+}
+.md-cursor-line .streaming-cursor {
+  margin-top: 0.1em;
+}
+
 /* 淡入动画：新消息/标签页出现 */
 @keyframes fade-in {
   from { opacity: 0; transform: translateY(4px); }

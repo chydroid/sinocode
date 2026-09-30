@@ -1,3 +1,33 @@
+## [CLI/GUI 1.0.406] - 2026-09-30
+
+### Summary of changes
+
+- **修复（GUI·严重）：长任务（单轮事件超过 2000 条）时聊天区右侧出现"数不清的小圆点"、任务结束后仍残留**。
+  - 根因：`useAgent` 事件流截断计数 `droppedEventCount` 误用增量累加 `setDroppedEventCount(d => d + dropped)`，而该值语义是"当前事件数组相对总流头部丢弃的条数"（应为绝对值 = 总事件数 − 2000 上限）。每次 rAF flush 都把累计截断量再加一遍，计数按 1+2+3+… 三角数爆炸：实测约 6600 事件时正确值 4600 被累加到 176 万（放大 384 倍）。ChatPanel 的事件切片起点 = 已处理数 − dropped，因此迅速恒为 0，最近 2000 条事件被**逐帧全量重复 append**，displayItems 从正常数百项膨胀到约 5 万项（数万个重复助手气泡/工具卡），流式期近似全量挂载即呈现为满屏密集小圆点；displayItems 只增不删，任务结束后残留依旧。该 bug 仅在单轮 >2000 事件时触发，短任务从不出现，故此前未被发现。
+  - 修复：改为绝对值赋值，恒等不变式 `事件总数 = events.length + droppedEventCount` 始终成立；同规模事件流验证显示项从 49,538 降到 220、零重复。回归用例锁定"绝对值/恒零/增量累加"三种计数模式，防止再次退化。历史会话重建路径经真实 3.8 万事件会话验证健康（709 项、零键冲突），已残留的界面异常重启或切换会话即消失，会话数据无损坏。
+
+- **修复（GUI）：任务输出最终结论后界面长时间停留在"思考中..."，疑似任务卡死**。
+  - 根因：最终结论（InferenceComplete）输出后，后端串行执行多维度自动质量审查（安全性/性能/可维护性），每次审查是一次独立 LLM 调用，期间不流出任何 token/思考内容（可达 1~3 分钟），前端此前无任何审查阶段提示，底部只剩裸"思考中..."。
+  - 修复：useAgent 新增 `activeReview` 状态（review_started 立即记录维度与序号、不经 rAF 延迟；review_completed/done/error/清空时复位），透传 dimension/score/issue_count 字段；该阶段底部状态改为明确的"正在自动审查：安全性（第 1 项），完成后自动结束…"，配色与普通思考中区分，中英文案齐备。
+
+- **修复（GUI）：流式输出时整个聊天显示区抖动、画面不稳定**。三处叠加成因分别修复：
+  - ① 渲染降频：此前 token 以约 60fps 到达，每帧都对**全部累积文本**重跑 preprocess + remark 解析 + 整树转换 + 全部代码块 Prism 全量高亮，长输出单帧远超 16ms 导致贴底跟随卡顿。MarkdownRenderer 新增 streaming 模式（50ms/约 20fps 节拍，最新文本先入 ref、节拍点才提交解析，结束当帧同步完整内容零尾差）；remark 插件改模块级常量、components 映射 useMemo 稳定引用、新增 memo 化 MarkdownBody 子树，非节拍点整棵 Markdown（含高亮）跳过重渲染。
+  - ② 排版稳定：流式期间 `text-wrap: pretty` 会在每次文本变化时重新平衡整段断行点、已输出前行随之水平/垂直重排；改为流式期 `text-wrap: auto`、末块 margin-bottom 归零（结束后恢复 pretty）；流式光标从裸 span 独占匿名行改为高度恒定的 `.md-cursor-line` 块级尾行，末块在段落/列表/代码块/标题间切换时尾部不再跳变。
+  - ③ 滚动跟随去竞争：原 scroll 监听不区分程序贴底与用户滚动，followOutput 自动跟随自身触发的 scroll 事件刷新了"惯性滚动"时间戳，下一帧 300ms 判定误停跟随 → 内容攒一大段再猛跳，形成"一窜一停"环路。新增程序滚动免疫窗口（150ms），所有程序跟随/钉底/定位写入前开窗，窗内 scroll 事件不刷新惯性判定；用户真实滚轮/触摸/键盘/拖拽仍由既有双保险识别。
+
+- **完善：read_tool_result（截断结果恢复读取）功能补全**。
+  - 1.0.405 注册补齐后，执行器侧仍停留在最小实现。本版完善行为契约与引导文案：①「未找到保留结果」失败文案从笼统提示升级为三条具体原因（压缩清理 / 64 条·32MB FIFO 淘汰 / 512KB 执行器截断阈值）+ 可操作恢复路径（run_command 重定向到文件再 read_file；read_file offset/limit 定位；重调原始工具）；②页码越界成功提示给出「共 N 页，最大页码 N-1，请改用 0..N-1 重试」，模型一次传对；③512KB 截断提示（cap_tool_output）补「保留部分可用 read_tool_result 分页读取；超出部分用 run_command 重定向到文件」双路径引导，与 agent 层「[完整结果已暂存...]」提示口径统一；④`is_cacheable_read_only` 名单收窄为注册表真实规范名（read_file/search_files/list_directory/read_tool_result，grep/glob/list_files/file_info 旧名条目经 resolve 改写后永不命中属死条件）；⑤别名链路补齐：`session_tool_result`（Reasonix 习惯名）经 `resolve_tool_name`/`tool_aliases`/`suggest_tool_names` 归一到 `read_tool_result`。
+  - **测试**：新增 3 项执行器回归（分页读 36 字符单页、500 字符 200 字符/页三页契约、越界提示含最大页码、缺失 ID 的失败文案含恢复路径）。
+
+- **清理：工具相关残留死代码与死条件彻底清除（不误伤：安全分类表与数据面历史回放表保留）**。
+  - **整链移除「多文件原子编辑事务」机制**（v1.0.405 工具下线后从未接线，确认零生产调用方后删除）：cncoder-tools 的 `EditTransactionCallback` trait + `TransactionInfo` + `ToolContext.edit_transaction_callback` 字段（含 13 处 `: None` 初始化）；cncoder-core 的 `edit_transaction.rs` 整模块（594 行：`EditTransactionManager`/`EditTransactionCallbackWrapper`/`TransactionState`，从未在任何入口实例化）；registry.rs 中「未来恢复」的过期注释同步更新。
+  - **修复 AgentMode 工具白名单旧名 bug（功能性缺陷，非纯清理）**：Plan/Compose/Review/Debug 四模式白名单仍用 `list_files`/`search`/`grep`/`glob`/`token_counter`/`run_tests`/`code_review` 等旧名与从未存在的工具名——门禁后到达的工具名是 resolve 改写后的规范名，旧名条目永不命中，导致这些模式下 `search_files`/`list_directory` 被误拦（Review 模式基本失去定位能力）。重写为现行规范名（read_file/list_directory/search_files/web_search/run_command/read_tool_result，按模式功能意图取舍），同步更新 2 项锁定旧名的测试。
+  - **search_files 内容搜索路径旧名泄漏修复**：ripgrep 双实现（`execute_grep_with_ripgrep`/`execute_grep_fallback`）的 7 处结果/错误工具名仍报 `grep_search`（1.0.388 改名时遗漏）——模型调用 search_files 时 UI 工具卡片与统计会记到不存在的工具名下。统一改为 `search_files`。
+  - **收窄死条件表**：partition.rs（`get_tool_target`/`is_write_tool` 旧名臂删除，门禁后仅 write_file/edit_file 可达写判断）；tool_cache.rs 默认 TTL/不缓存表（read/grep/glob/search_codebase/delete_file/execute/git_* 等永不命中的键删除，补 read_tool_result TTL 与 edit_file 不缓存项）；headless.rs Fast 模式跳过表（count_lines/get_file_info/symbol_search 全为死名，检查块永不触发，整段删除）；CLI `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 过滤列表清理 `list_ollama_models` 死名。
+  - **有意保留（避免误伤）**：agent.rs `build_operation_request` 沙箱风险分类表保留 delete_file/multi_edit 等防御性臂（输入虽经 resolve 改写，但安全分类器漏映射即跳过检查，保守保留无害）；file_activity/MUTATING_TOOL_NAMES 等历史回放数据面分类表不动（旧会话重放仍会遇到旧工具名）。
+  - **文档同步**：README「60+ 内置工具/Git 写操作/行级批量编辑/Repository Map」等过期特性描述更新为现行 13 核心 + 按需注册；ARCHITECTURE cncoder-tools 模块列表更新（hashline 已不存在）。
+  - **验证**：workspace `cargo check` 零警告；全量测试绿（cncoder-core 2021 / cncoder-tools 316 含 3 项新增 / gui 28 / cli 46 / server 31 等，共 13000+ 断言 0 失败）。
+
 ## [CLI/GUI 1.0.405] - 2026-09-29
 
 ### Summary of changes
@@ -3915,7 +3945,6 @@ CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExec
 - **AppState 扩展**：新增 `current_iteration_count: Arc<RwLock<usize>>` 和 `current_tool_call_decisions: Arc<RwLock<HashMap<String, String>>>` 运行时状态。
 
 - **持久化点覆盖**：所有 session 保存路径（周期保存、中断保存、Agent 完成/失败保存、分支保存、窗口关闭保存、增量保存）均已包含 iteration\_count 和 tool\_call\_decisions。
-
 
 
 

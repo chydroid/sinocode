@@ -257,9 +257,6 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
     };
     let skip_review = config.effort.skip_review();
 
-    // Fast 模式下跳过的非关键工具列表
-    let skip_tools_in_fast = ["count_lines", "get_file_info", "symbol_search"];
-
     for i in 0..effort_max_iterations {
         iterations = i + 1;
 
@@ -387,17 +384,6 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                     &tc.id,
                     format!("建议模式：跳过执行 {}", tool_name),
                 ));
-                continue;
-            }
-
-            // Fast 模式下跳过非关键工具
-            if config.effort == AgentEffortLevel::Fast
-                && skip_tools_in_fast.contains(&tool_name.as_str())
-            {
-                if config.output_format != OutputFormat::Quiet {
-                    eprintln!("[工具] {} - 快速模式下跳过", tool_name);
-                }
-                messages.push(ChatMessage::tool_result(&tc.id, "快速模式下跳过此工具"));
                 continue;
             }
 
@@ -618,7 +604,6 @@ fn create_headless_executor(
         command_idle_timeout_secs: Arc::new(RwLock::new(180)),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(RwLock::new(checkpoint_callback)),
-        edit_transaction_callback: None,
         session_history_searcher: None,
         skill_loader: Some(Arc::new(cncoder_plugins::PluginRuntimeSkillLoader::new(
             plugin_runtime,

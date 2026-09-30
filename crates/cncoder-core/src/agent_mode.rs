@@ -172,19 +172,21 @@ impl AgentMode {
     /// 模式特定的工具白名单
     ///
     /// 返回 None 表示不限制（允许所有工具），返回 Some 表示只允许列出的工具
+    ///
+    /// v1.0.405：条目更新为注册表现行规范工具名（此前混用 list_files/search/grep/glob
+    /// 等旧名与 token_counter/compose_advance 等从未存在的工具名——门禁后到达的
+    /// 工具名是 resolve_tool_name 改写后的规范名，旧名条目永不命中，导致 Plan/Review
+    /// 模式下 search_files/list_directory 被误拦）。
     pub fn tool_whitelist(&self) -> Option<HashSet<&'static str>> {
         match self {
             Self::Build => None, // 不限制
             Self::Plan => {
                 let mut set = HashSet::new();
                 set.insert("read_file");
-                set.insert("list_files");
-                set.insert("search");
-                set.insert("grep");
-                set.insert("glob");
-                set.insert("token_counter");
-                set.insert("context_selector");
-                set.insert("persistent_memory_search");
+                set.insert("list_directory");
+                set.insert("search_files");
+                set.insert("web_search");
+                set.insert("read_tool_result");
                 Some(set)
             }
             Self::Compose => {
@@ -192,21 +194,19 @@ impl AgentMode {
                 set.insert("read_file");
                 set.insert("write_file");
                 set.insert("edit_file");
-                set.insert("list_files");
-                set.insert("search");
-                set.insert("compose_advance");
-                set.insert("compose_save_artifact");
+                set.insert("list_directory");
+                set.insert("search_files");
+                set.insert("read_tool_result");
                 Some(set)
             }
             Self::Review => {
                 let mut set = HashSet::new();
                 set.insert("read_file");
-                set.insert("list_files");
-                set.insert("search");
-                set.insert("grep");
-                set.insert("glob");
-                set.insert("run_tests");
-                set.insert("code_review");
+                set.insert("list_directory");
+                set.insert("search_files");
+                set.insert("run_command");
+                set.insert("web_search");
+                set.insert("read_tool_result");
                 Some(set)
             }
             Self::Debug => {
@@ -214,10 +214,9 @@ impl AgentMode {
                 set.insert("read_file");
                 set.insert("write_file");
                 set.insert("edit_file");
-                set.insert("list_files");
-                set.insert("search");
-                set.insert("grep");
-                set.insert("run_tests");
+                set.insert("list_directory");
+                set.insert("search_files");
+                set.insert("read_tool_result");
                 set.insert("run_command");
                 Some(set)
             }
@@ -522,16 +521,18 @@ mod tests {
         let mode = AgentMode::Plan;
         let whitelist = mode.tool_whitelist().expect("Plan 应有白名单");
         assert!(whitelist.contains("read_file"));
-        assert!(whitelist.contains("search"));
+        assert!(whitelist.contains("search_files"));
+        assert!(whitelist.contains("list_directory"));
         assert!(!whitelist.contains("write_file"));
         assert!(!whitelist.contains("run_command"));
     }
 
     #[test]
-    fn test_tool_whitelist_review_contains_code_review() {
+    fn test_tool_whitelist_review_readonly_plus_command() {
         let mode = AgentMode::Review;
         let whitelist = mode.tool_whitelist().expect("Review 应有白名单");
-        assert!(whitelist.contains("code_review"));
+        assert!(whitelist.contains("search_files"));
+        assert!(whitelist.contains("run_command"));
         assert!(whitelist.contains("read_file"));
         assert!(!whitelist.contains("write_file"));
     }

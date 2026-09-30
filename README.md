@@ -4,18 +4,15 @@
 >
 > AI 开发框架，支持 GUI 与 CLI 双界面，兼容 Claude Code 插件生态与 MCP 协议。
 
-🟢 **Stable** | 当前版本 `1.0.405`
+🟢 **Stable** | 当前版本 `1.0.406`
 
 ## 主要特性
 
 - **多模型适配**：OpenAI / Anthropic / DeepSeek / 通义千问 / 智谱 / 文心 / MiMo / Ollama / LM Studio / 自定义 OpenAI & Anthropic 端点；支持国内模型开箱即用
 - **Agent Loop 状态机**：4 层上下文压缩管线、检查点/回退、超时熔断、自动重试与指数退避
-- **工具系统**：60+ 内置工具（file 操作 / git / bash / 代码执行 / 符号检索 / MCP 等）+ MCP 客户端 + BM25 工具检索
-- **Git 写操作**：`git_add` 暂存、`git_commit` 提交、`git_blame` 查看文件历史
-- **行级与批量编辑**：`insert_at_line`、`replace_lines`、`multi_edit`、`syntax_aware_edit`、`undo_edit`，支持多文件原子编辑事务
+- **工具系统**：少而精的内置工具集（文件读写编辑 / 搜索 / 命令执行 / 网络检索 / 后台命令管理 / 任务清单等 13 个核心工具，会话历史与子代理工具按需注册）+ MCP 客户端；工具结果截断可经 `read_tool_result` 分页恢复
 - **@ 引用上下文**：`@file:path` / `@symbol:name` / `@docs:keyword` / `@url:url`，进入上下文前自动展开
 - **精确 Token 计数**：词级别 BPE 模拟，ASCII 按词分组、CJK 每字符 1.5 token
-- **Repository Map**：自动扫描项目符号树（函数/类/结构体），为模型提供全局上下文
 - **安全沙箱**：域名白名单（防 SSRF）、路径防穿越、命令白名单、文件系统隔离与审计日志
 - **插件生态**：兼容 Claude Code 的 Skills / Hooks / Subagents / Slash Commands（`.claude/`、`.mcp.json`、`AGENTS.md`）
 - **子代理系统**：最多 7 个并行子代理，支持 3 层嵌套派生，每个子代理拥有独立上下文、MCP 实例和权限
