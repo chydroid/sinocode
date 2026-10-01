@@ -200,6 +200,10 @@ async fn resolve_skill(
     result
         .metadata
         .insert("skill_name".to_string(), name.to_string());
+    // 供宿主做插件按需 MCP 懒连接（技能路径 → 插件包）
+    if let Some(path) = content.file_path {
+        result.metadata.insert("skill_path".to_string(), path);
+    }
     Ok(result)
 }
 

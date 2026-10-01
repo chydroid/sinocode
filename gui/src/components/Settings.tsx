@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { UpdateSettings } from "./UpdateSettings";
+import PluginSettingsSection from "./PluginSettingsSection";
 import {
   FiX,
   FiLoader,
@@ -32,6 +33,7 @@ import {
   FiMessageCircle,
   FiSettings,
   FiGitMerge,
+  FiPackage,
 } from "react-icons/fi";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ToolInfo } from "../types";
@@ -85,7 +87,7 @@ type SettingKey =
   | "reasoning_preview_len"
   | "collapse_completed_process";
 
-type TabId = "model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "hooks" | "update" | "feishu" | "environment";
+type TabId = "model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "plugins" | "hooks" | "update" | "feishu" | "environment";
 
 interface TabDef {
   id: TabId;
@@ -99,6 +101,7 @@ const TABS: TabDef[] = [
   { id: "security", labelKey: "settings.tab.security", icon: <FiShield className="w-4 h-4" /> },
   { id: "tools", labelKey: "settings.tab.tools", icon: <FiTool className="w-4 h-4" /> },
   { id: "mcp", labelKey: "settings.tab.mcp", icon: <FiServer className="w-4 h-4" /> },
+  { id: "plugins", labelKey: "settings.tab.plugins", icon: <FiPackage className="w-4 h-4" /> },
   { id: "hooks", labelKey: "settings.tab.hooks", icon: <FiCommand className="w-4 h-4" /> },
   { id: "server", labelKey: "settings.tab.server", icon: <FiServer className="w-4 h-4" /> },
   { id: "appearance", labelKey: "settings.tab.appearance", icon: <FiEye className="w-4 h-4" /> },
@@ -3524,6 +3527,9 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             </div>
           </div>
         );
+
+      case "plugins":
+        return <PluginSettingsSection />;
 
       case "hooks":
         return (

@@ -1095,9 +1095,12 @@ pub struct McpHttpClient {
 
 /// 校验 MCP HTTP 服务器 URL
 ///
-/// 仅允许 http/https 协议，阻止 file://、ftp:// 等非 HTTP 协议；
-/// 并通过 SSRF 校验拒绝指向内网、本地回环及云元数据端点的地址。
-fn validate_mcp_url(url: &str) -> ToolResult<()> {
+/// 仅允许 http/https 协议，阻止 file://、ftp:// 等非 HTTP 协议。
+/// `allow_internal=false`（默认，面向来自外部文档/模型生成的地址）时，
+/// 还通过 SSRF 校验拒绝指向内网、本地回环及云元数据端点的地址；
+/// `allow_internal=true` 用于用户在设置中显式配置的可信服务器
+/// （如本机自建 OpenViking `http://127.0.0.1:1933/mcp`）。
+fn validate_mcp_url(url: &str, allow_internal: bool) -> ToolResult<()> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|e| ToolError::Internal(format!("MCP 服务器 URL 无效: {} ({})", url, e)))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -1109,7 +1112,7 @@ fn validate_mcp_url(url: &str) -> ToolResult<()> {
     let host = parsed
         .host_str()
         .ok_or_else(|| ToolError::Internal(format!("MCP 服务器 URL 缺少主机: {}", url)))?;
-    if crate::executor::is_internal_address(host, true) {
+    if !allow_internal && crate::executor::is_internal_address(host, true) {
         return Err(ToolError::Internal(format!(
             "MCP 服务器 URL 指向内网或元数据地址，存在 SSRF 风险: {}",
             url
@@ -1119,32 +1122,13 @@ fn validate_mcp_url(url: &str) -> ToolResult<()> {
 }
 
 impl McpHttpClient {
-    /// 创建新的 HTTP MCP 客户端
-    pub fn new(server_url: String) -> ToolResult<Self> {
-        validate_mcp_url(&server_url)?;
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| {
-                reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(60))
-                    .connect_timeout(std::time::Duration::from_secs(10))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new())
-            });
-        Ok(Self {
-            server_url,
-            headers: HashMap::new(),
-            client,
-            next_id: 1,
-            session_id: None,
-        })
-    }
-
-    /// 创建带自定义请求头的 HTTP MCP 客户端
-    pub fn with_headers(server_url: String, headers: HashMap<String, String>) -> ToolResult<Self> {
-        validate_mcp_url(&server_url)?;
+    /// 内部构造器：allow_internal=true 时放行用户显式配置的内网/回环地址
+    fn build(
+        server_url: String,
+        headers: HashMap<String, String>,
+        allow_internal: bool,
+    ) -> ToolResult<Self> {
+        validate_mcp_url(&server_url, allow_internal)?;
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -1163,6 +1147,27 @@ impl McpHttpClient {
             next_id: 1,
             session_id: None,
         })
+    }
+
+    /// 创建新的 HTTP MCP 客户端（启用 SSRF 内网拦截）
+    pub fn new(server_url: String) -> ToolResult<Self> {
+        Self::build(server_url, HashMap::new(), false)
+    }
+
+    /// 创建带自定义请求头的 HTTP MCP 客户端（启用 SSRF 内网拦截）
+    pub fn with_headers(server_url: String, headers: HashMap<String, String>) -> ToolResult<Self> {
+        Self::build(server_url, headers, false)
+    }
+
+    /// 创建用户显式配置的可信 HTTP MCP 客户端（允许 127.0.0.1/内网地址）
+    ///
+    /// 用于设置页/插件目录中由用户亲自填写的服务器（如本机自建的
+    /// OpenViking `http://127.0.0.1:1933/mcp`）。仍强制 http/https。
+    pub fn with_headers_trusted(
+        server_url: String,
+        headers: HashMap<String, String>,
+    ) -> ToolResult<Self> {
+        Self::build(server_url, headers, true)
     }
 
     /// 初始化连接
@@ -1551,8 +1556,19 @@ impl McpClient {
         }
     }
 
-    /// 根据传输配置创建 MCP 客户端
+    /// 根据传输配置创建 MCP 客户端（HTTP 启用 SSRF 内网拦截）
     pub fn from_transport_config(config: &McpTransportConfig) -> ToolResult<Self> {
+        Self::from_transport_config_with_options(config, false)
+    }
+
+    /// 根据传输配置创建 MCP 客户端。
+    ///
+    /// `trusted=true` 时 HTTP 目标允许内网/回环地址，用于用户在设置中
+    /// 显式配置的服务器（如本机自建 OpenViking）。
+    pub fn from_transport_config_with_options(
+        config: &McpTransportConfig,
+        trusted: bool,
+    ) -> ToolResult<Self> {
         match config {
             McpTransportConfig::Stdio { command, args, env } => {
                 let server_config = McpServerConfig {
@@ -1569,16 +1585,25 @@ impl McpClient {
                     last_connect_failure: None,
                 })
             }
-            McpTransportConfig::Http { url, headers } => Ok(Self {
-                server_name: "http-server".to_string(),
-                inner: McpClientInner::Http(McpHttpClient::with_headers(
-                    url.clone(),
-                    headers.clone(),
-                )?),
-                healthy: true,
-                last_connect_failure: None,
-            }),
+            McpTransportConfig::Http { url, headers } => {
+                let http_client = if trusted {
+                    McpHttpClient::with_headers_trusted(url.clone(), headers.clone())?
+                } else {
+                    McpHttpClient::with_headers(url.clone(), headers.clone())?
+                };
+                Ok(Self {
+                    server_name: "http-server".to_string(),
+                    inner: McpClientInner::Http(http_client),
+                    healthy: true,
+                    last_connect_failure: None,
+                })
+            }
         }
+    }
+
+    /// 用户显式配置的可信传输（允许 HTTP 指向 127.0.0.1/内网）
+    pub fn from_transport_config_trusted(config: &McpTransportConfig) -> ToolResult<Self> {
+        Self::from_transport_config_with_options(config, true)
     }
 
     /// 获取服务器名称
@@ -2849,9 +2874,19 @@ mod tests {
 
     #[test]
     fn test_validate_mcp_url_rejects_internal() {
-        assert!(validate_mcp_url("http://localhost:3000/mcp").is_err());
-        assert!(validate_mcp_url("http://169.254.169.254/").is_err());
-        assert!(validate_mcp_url("http://1.1.1.1/mcp").is_ok());
+        assert!(validate_mcp_url("http://localhost:3000/mcp", false).is_err());
+        assert!(validate_mcp_url("http://169.254.169.254/", false).is_err());
+        assert!(validate_mcp_url("http://1.1.1.1/mcp", false).is_ok());
+    }
+
+    #[test]
+    fn test_validate_mcp_url_trusted_allows_loopback() {
+        // 用户显式配置（如本机 OpenViking）：放行回环/内网，但仍拒绝非 HTTP 协议
+        assert!(validate_mcp_url("http://127.0.0.1:1933/mcp", true).is_ok());
+        assert!(validate_mcp_url("http://localhost:3000/mcp", true).is_ok());
+        assert!(validate_mcp_url("ftp://127.0.0.1/x", true).is_err());
+        // 默认（非可信）仍然拦截
+        assert!(validate_mcp_url("http://127.0.0.1:1933/mcp", false).is_err());
     }
 
     /// G2 回归测试：cancel_request 对不存在的 id 返回 RequestNotFound

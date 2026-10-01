@@ -133,6 +133,50 @@ struct HookEntry {
 struct McpServersFile {
     #[serde(default, alias = "mcpServers")]
     mcp_servers: HashMap<String, serde_json::Value>,
+    /// CnCoder 扩展：true 表示该包内 MCP 服务器按需加载——
+    /// 宿主启动时不连接、不注册工具，仅在该包技能被加载时懒连接。
+    #[serde(default, rename = "x-cncoder-on-demand")]
+    on_demand: bool,
+}
+
+/// 单个已安装插件包声明的 MCP 服务器集合
+#[derive(Debug, Clone)]
+pub struct PluginMcpDeclaration {
+    /// 插件包名（plugins/ 下的目录名）
+    pub pkg: String,
+    /// 是否按需加载（x-cncoder-on-demand）
+    pub on_demand: bool,
+    /// 服务器名 → 传输配置
+    pub servers: HashMap<String, cncoder_tools::mcp::McpTransportConfig>,
+}
+
+/// 把 mcp/servers.json 中单条服务器原始 JSON 解析为传输配置。
+///
+/// 支持 CnCoder 标签格式（`{"type":"stdio"|"http", ...}`）。
+pub fn parse_plugin_mcp_transport(
+    name: &str,
+    value: &serde_json::Value,
+) -> PluginResult<cncoder_tools::mcp::McpTransportConfig> {
+    serde_json::from_value::<cncoder_tools::mcp::McpTransportConfig>(value.clone()).map_err(|e| {
+        PluginError::InvalidConfig {
+            message: format!("解析插件 MCP 服务器 {} 配置失败: {}", name, e),
+            path: PathBuf::from("mcp/servers.json"),
+        }
+    })
+}
+
+/// 从技能文件路径反推所属插件包名。
+///
+/// 识别 `.../plugins/<pkg>/skills/...`（含 .cncoder / .claude 两种布局）；
+/// 不属于任何插件包的技能（如全局 ~/.cncoder/skills）返回 None。
+pub fn skill_package_of(skill_path: &Path) -> Option<String> {
+    let parts: Vec<&str> = skill_path.iter().filter_map(|c| c.to_str()).collect();
+    let pos = parts.iter().position(|c| *c == "plugins")?;
+    let pkg = *parts.get(pos + 1)?;
+    if *parts.get(pos + 2)? != "skills" {
+        return None;
+    }
+    Some(pkg.to_string())
 }
 
 /// 插件兼容层
@@ -899,6 +943,104 @@ impl PluginCompatLayer {
         Ok(plugins)
     }
 
+    /// 枚举所有已安装（且未禁用）插件包声明的 MCP 服务器。
+    ///
+    /// 扫描顺序/同名优先/禁用过滤与 [`Self::load_installed_plugins`] 完全一致，
+    /// 但只读取各包的 `mcp/servers.json`，不加载技能/Hook 等其它内容。
+    /// 没有该文件或解析失败的插件包只 warn 后跳过。
+    pub async fn load_plugin_mcp_declarations(&self) -> PluginResult<Vec<PluginMcpDeclaration>> {
+        let disabled = load_disabled_plugins().await;
+        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut declarations = Vec::new();
+
+        let project_bases = [
+            self.project_root.join(".cncoder").join("plugins"),
+            self.project_root.join(".claude").join("plugins"),
+        ];
+        let user_bases = if let Some(home) = self.home_dir() {
+            vec![
+                home.join(".cncoder").join("plugins"),
+                home.join(".claude").join("plugins"),
+            ]
+        } else {
+            Vec::new()
+        };
+
+        for base in project_bases.iter().chain(user_bases.iter()) {
+            if !base.exists() {
+                continue;
+            }
+            let mut entries = match tokio::fs::read_dir(base).await {
+                Ok(e) => e,
+                Err(e) => {
+                    warn!("读取插件包目录失败 {:?}: {}", base, e);
+                    continue;
+                }
+            };
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = match path.file_name().and_then(|n| n.to_str()) {
+                    Some(n) => n.to_string(),
+                    None => continue,
+                };
+                if disabled.contains(&name) {
+                    debug!("插件 MCP 调和：跳过已禁用的插件包 {}", name);
+                    continue;
+                }
+                if !seen_names.insert(name.clone()) {
+                    continue;
+                }
+                if !crate::marketplace::is_plugin_package(&path) {
+                    continue;
+                }
+                let servers_path = path.join("mcp").join("servers.json");
+                if !servers_path.exists() {
+                    continue;
+                }
+                let content = match tokio::fs::read_to_string(&servers_path).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        warn!("读取插件 mcp/servers.json 失败 {:?}: {}", servers_path, e);
+                        continue;
+                    }
+                };
+                let file: McpServersFile = match serde_json::from_str(&content) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        warn!("解析插件 mcp/servers.json 失败 {:?}: {}", servers_path, e);
+                        continue;
+                    }
+                };
+                let mut servers = HashMap::new();
+                for (srv_name, raw) in &file.mcp_servers {
+                    match parse_plugin_mcp_transport(srv_name, raw) {
+                        Ok(transport) => {
+                            servers.insert(srv_name.clone(), transport);
+                        }
+                        Err(e) => warn!("跳过插件 {} 的无效 MCP 服务器 {}: {}", name, srv_name, e),
+                    }
+                }
+                if !servers.is_empty() {
+                    debug!(
+                        "插件包 {} 声明 {} 个 MCP 服务器（on_demand={}）",
+                        name,
+                        servers.len(),
+                        file.on_demand
+                    );
+                    declarations.push(PluginMcpDeclaration {
+                        pkg: name,
+                        on_demand: file.on_demand,
+                        servers,
+                    });
+                }
+            }
+        }
+        Ok(declarations)
+    }
+
     /// 加载全局 Skills（~/.cncoder/skills/ 和 ~/.claude/skills/）
     ///
     /// 全局 Skills 对所有项目生效，项目级同名 Skills 会覆盖全局 Skills。
@@ -1528,5 +1670,130 @@ mod tests {
         let plugin = layer.load_cncoder_plugins().await.unwrap();
         assert_eq!(plugin.mcp_servers.len(), 1);
         assert!(plugin.mcp_servers.contains_key("database"));
+    }
+
+    /// 构造一个最小合法插件包目录（含 .claude-plugin/plugin.json）
+    fn write_plugin_package(base: &Path, pkg: &str, servers_json: Option<&str>) {
+        let pkg_dir = base.join(pkg);
+        fs::create_dir_all(pkg_dir.join(".claude-plugin")).unwrap();
+        fs::write(
+            pkg_dir.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        if let Some(content) = servers_json {
+            fs::create_dir_all(pkg_dir.join("mcp")).unwrap();
+            fs::write(pkg_dir.join("mcp").join("servers.json"), content).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_plugin_mcp_declarations_on_demand_and_http() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_plugins = home.path().join(".cncoder").join("plugins");
+        fs::create_dir_all(&user_plugins).unwrap();
+
+        // 用户级 openviking 包（按需 + http + bearer）
+        write_plugin_package(
+            &user_plugins,
+            "ov-user",
+            Some(
+                r#"{
+                    "x-cncoder-on-demand": true,
+                    "mcpServers": {
+                        "openviking": {"type":"http","url":"http://127.0.0.1:1933/mcp","headers":{"Authorization":"Bearer k"}}
+                    }
+                }"#,
+            ),
+        );
+        // 用户级普通 stdio 插件包（非按需）
+        write_plugin_package(
+            &user_plugins,
+            "db-tool",
+            Some(r#"{"mcpServers":{"db":{"type":"stdio","command":"db-mcp"}}}"#),
+        );
+        // 无 MCP 的插件包应被跳过
+        write_plugin_package(&user_plugins, "no-mcp", None);
+        // 损坏 JSON 应跳过而不报错
+        write_plugin_package(&user_plugins, "broken", Some(r#"{not json"#));
+
+        let layer =
+            PluginCompatLayer::with_home(project.path().to_path_buf(), home.path().to_path_buf());
+        let decls = layer.load_plugin_mcp_declarations().await.unwrap();
+        let by_name: HashMap<_, _> = decls.iter().map(|d| (d.pkg.clone(), d)).collect();
+
+        let ov = by_name.get("ov-user").expect("按需包被枚举");
+        assert!(ov.on_demand);
+        assert_eq!(ov.servers.len(), 1);
+        match ov.servers.get("openviking") {
+            Some(cncoder_tools::mcp::McpTransportConfig::Http { url, headers }) => {
+                assert_eq!(url, "http://127.0.0.1:1933/mcp");
+                assert_eq!(
+                    headers.get("Authorization").map(String::as_str),
+                    Some("Bearer k")
+                );
+            }
+            other => panic!("期望 Http 传输，得到 {:?}", other.map(|_| ())),
+        }
+
+        let db = by_name.get("db-tool").expect("stdio 包被枚举");
+        assert!(!db.on_demand);
+        assert!(matches!(
+            db.servers.get("db"),
+            Some(cncoder_tools::mcp::McpTransportConfig::Stdio { .. })
+        ));
+
+        assert!(!by_name.contains_key("no-mcp"));
+        assert!(!by_name.contains_key("broken"));
+    }
+
+    #[tokio::test]
+    async fn test_plugin_mcp_declarations_project_overrides_user() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let proj_plugins = project.path().join(".cncoder").join("plugins");
+        let user_plugins = home.path().join(".cncoder").join("plugins");
+        fs::create_dir_all(&proj_plugins).unwrap();
+        fs::create_dir_all(&user_plugins).unwrap();
+
+        write_plugin_package(
+            &proj_plugins,
+            "dup",
+            Some(r#"{"mcpServers":{"s":{"type":"stdio","command":"proj-cmd"}}}"#),
+        );
+        write_plugin_package(
+            &user_plugins,
+            "dup",
+            Some(r#"{"mcpServers":{"s":{"type":"http","url":"http://user/mcp"}}}"#),
+        );
+
+        let layer =
+            PluginCompatLayer::with_home(project.path().to_path_buf(), home.path().to_path_buf());
+        let decls = layer.load_plugin_mcp_declarations().await.unwrap();
+        assert_eq!(decls.len(), 1);
+        assert!(matches!(
+            decls[0].servers.get("s"),
+            Some(cncoder_tools::mcp::McpTransportConfig::Stdio { command, .. })
+                if command == "proj-cmd"
+        ));
+    }
+
+    #[test]
+    fn test_skill_package_of() {
+        let p =
+            PathBuf::from("/home/u/.cncoder/plugins/openviking/skills/openviking-memory/SKILL.md");
+        assert_eq!(skill_package_of(&p).as_deref(), Some("openviking"));
+
+        let p2 = PathBuf::from("/proj/.claude/plugins/db/skills/query/SKILL.md");
+        assert_eq!(skill_package_of(&p2).as_deref(), Some("db"));
+
+        // 全局技能不属于插件包
+        let p3 = PathBuf::from("/home/u/.cncoder/skills/global-skill/SKILL.md");
+        assert!(skill_package_of(&p3).is_none());
+
+        // plugins 下非 skills 结构
+        let p4 = PathBuf::from("/x/plugins/pkg/hooks/hooks.json");
+        assert!(skill_package_of(&p4).is_none());
     }
 }

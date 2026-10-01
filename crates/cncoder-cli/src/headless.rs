@@ -216,6 +216,23 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
         app_config.agent.strict_tool_param_validation,
     );
 
+    // headless 直接经 ToolExecutor 跑自实现循环（无 AgentLoop），按需懒连接
+    // 不参与；仅连接插件包声明的非按需 MCP 服务器并注册其 mcp__* 工具。
+    {
+        let shared: cncoder_tools::mcp::SharedMcpClients =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        executor.set_mcp_clients(shared.clone());
+        // headless 不加载用户 .mcp.json，因此用户同名集合为空（与既有行为一致）
+        let user_names = std::collections::HashSet::new();
+        let _on_demand_table = cncoder_core::on_demand_mcp::reconcile_plugin_transports(
+            std::path::Path::new(&working_dir),
+            &user_names,
+            executor.registry(),
+            &shared,
+        )
+        .await;
+    }
+
     // 5. 获取当前模型名（优先使用用户指定的模型）
     let current_model = if config.model.is_some() {
         model_name.clone()

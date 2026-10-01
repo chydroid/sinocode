@@ -643,12 +643,7 @@ impl ReplSession {
         // Claude Code 兼容环境变量
         // CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC：禁用网络类工具
         if std::env::var("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").is_ok() {
-            tools.retain(|t| {
-                !matches!(
-                    t.function.name.as_str(),
-                    "web_search" | "web_fetch"
-                )
-            });
+            tools.retain(|t| !matches!(t.function.name.as_str(), "web_search" | "web_fetch"));
         }
         // MAX_THINKING_TOKENS：设置扩展思考预算上限
         let mut extended_thinking = ExtendedThinkingConfig::default();
@@ -969,6 +964,83 @@ impl ReplSession {
                 None
             }
         }
+    }
+
+    /// 读取用户在 `.mcp.json` / `.cncoder/mcp.json` 中声明的 MCP 服务器名
+    ///
+    /// 包含 auto_connect=false 的条目：这些名字属于用户配置，插件包声明
+    /// 同名服务器时用户配置优先（不自动连接、不进按需表）。
+    fn user_mcp_server_names(&self) -> std::collections::HashSet<String> {
+        let mut names = std::collections::HashSet::new();
+        for path in [
+            self.project_dir.join(".mcp.json"),
+            self.project_dir.join(".cncoder").join("mcp.json"),
+        ] {
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) else {
+                continue;
+            };
+            if let Some(obj) = v
+                .get("mcpServers")
+                .or_else(|| v.get("mcp_servers"))
+                .and_then(|x| x.as_object())
+            {
+                names.extend(obj.keys().cloned());
+            }
+        }
+        names
+    }
+
+    /// 加载已安装插件包声明的 MCP 服务器
+    ///
+    /// - 非按需：宿主自动连接（trusted，允许 127.0.0.1），用户同名优先；
+    /// - 按需：生成懒连接表注入会话级 OnDemandMcpHub，技能加载时才连接。
+    ///
+    /// 在 `load_mcp_clients` 之后调用，与其共享同一个 SharedMcpClients。
+    async fn load_plugin_mcp(&mut self) {
+        // 取得（或创建）executor 与 agent 共享的客户端列表
+        let shared: cncoder_tools::mcp::SharedMcpClients = {
+            let handle = self.executor.mcp_clients_handle();
+            let existing = handle
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned();
+            match existing {
+                Some(c) => c,
+                None => {
+                    let c: cncoder_tools::mcp::SharedMcpClients =
+                        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+                    self.executor.set_mcp_clients(c.clone());
+                    c
+                }
+            }
+        };
+
+        let user_names = self.user_mcp_server_names();
+        let table = cncoder_core::on_demand_mcp::reconcile_plugin_transports(
+            &self.project_dir,
+            &user_names,
+            self.executor.registry(),
+            &shared,
+        )
+        .await;
+
+        let Some(al) = self.agent_loop.as_mut() else {
+            tracing::warn!("AgentLoop 未创建，插件 MCP 无法注入");
+            return;
+        };
+
+        if !table.is_empty() {
+            let hub = cncoder_core::on_demand_mcp::OnDemandMcpHub::new();
+            hub.set_table(table).await;
+            al.set_on_demand_hub(hub);
+        }
+
+        // 重新挂载共享列表，刷新 AgentLoop 的工具定义（含新连接的插件 MCP）
+        al.set_mcp_clients_shared(shared).await;
     }
 
     /// 检查 Agent 是否正在运行
@@ -3514,8 +3586,10 @@ impl ReplSession {
 
         // v1.0.405：批量任务同样注入子代理管理器。clone_isolated 共享注册表，
         // run_subagents_parallel 已由主 ReplSession 注册，此处仅绑定管理器。
-        let subagent_manager =
-            Arc::new(SubagentManager::new(provider.clone(), task_executor.clone()));
+        let subagent_manager = Arc::new(SubagentManager::new(
+            provider.clone(),
+            task_executor.clone(),
+        ));
 
         // 创建 AgentLoop
         let config = AgentLoopConfig {
@@ -6788,6 +6862,8 @@ async fn main_inner() -> anyhow::Result<()> {
 
     // ── 加载 MCP 服务器配置 ──
     session.load_mcp_clients().await;
+    // ── 加载插件包声明的 MCP（非按需自动连接 / 按需懒连接表注入） ──
+    session.load_plugin_mcp().await;
 
     // ── 恢复会话 ──
     if let Some(ref resume_arg) = cli.resume {

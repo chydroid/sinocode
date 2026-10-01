@@ -25,8 +25,8 @@ use cncoder_sandbox::guard::SandboxGuard;
 use cncoder_tools::executor::ToolExecutor;
 use cncoder_tools::registry::ToolRegistry;
 use cncoder_tools::types::ToolContext;
-use state::AppState;
 use session_router::SessionEventRouter;
+use state::AppState;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -214,6 +214,23 @@ async fn main() -> anyhow::Result<()> {
         },
     ));
     tracing::info!("工具执行器已初始化");
+
+    // ── 连接插件包声明的非按需 MCP 服务器 ──
+    // server 直接经 ToolExecutor 执行工具（无 AgentLoop），因此按需（on-demand）
+    // 插件 MCP 不参与懒连接；非按需服务器在此连接并注册，供 mcp__* 工具调用。
+    {
+        let shared: cncoder_tools::mcp::SharedMcpClients =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        executor.set_mcp_clients(shared.clone());
+        let user_names = std::collections::HashSet::new();
+        let _on_demand_table = cncoder_core::on_demand_mcp::reconcile_plugin_transports(
+            std::path::Path::new(&project_root),
+            &user_names,
+            executor.registry(),
+            &shared,
+        )
+        .await;
+    }
 
     // ── 初始化沙箱守卫 ──
     let sandbox_config = SandboxConfig {

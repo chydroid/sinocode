@@ -6,6 +6,7 @@
 //! 3. Subagents - 独立的 Agent 实例，隔离上下文
 //! 4. Slash Commands - 自定义斜杠命令
 
+pub mod catalog;
 pub mod commands;
 pub mod compat;
 pub mod config_import;
@@ -18,8 +19,15 @@ pub mod runtime;
 pub mod skills;
 pub mod subagents;
 
+pub use catalog::{
+    install_builtin as install_builtin_plugin, list_meta as list_catalog_meta, normalize_mcp_base,
+    CatalogEntry, CatalogEntryMeta, CatalogParamField,
+};
 pub use commands::{load_all_custom_commands, load_commands_from_dir, CustomCommand, SlashCommand};
-pub use compat::{ClaudeCodePlugin, ClaudeCodeSettings, PluginCompatLayer, RuleFile};
+pub use compat::{
+    skill_package_of, ClaudeCodePlugin, ClaudeCodeSettings, PluginCompatLayer,
+    PluginMcpDeclaration, RuleFile,
+};
 pub use error::{PluginError, PluginResult};
 pub use extensions::{
     load_extensions_from_dir, render_dynamic_resources, DynamicResource, DynamicResourceKind,

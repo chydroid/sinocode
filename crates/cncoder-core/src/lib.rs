@@ -57,6 +57,7 @@ pub mod memory_graph;
 pub mod message_rewind;
 pub mod mission;
 pub mod notify_email;
+pub mod on_demand_mcp;
 pub mod outcomes;
 pub mod overnight;
 pub mod oversized_compaction;

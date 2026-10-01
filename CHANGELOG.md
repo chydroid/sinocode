@@ -1,3 +1,19 @@
+## [CLI/GUI 1.0.408] - 2026-10-01
+
+### Summary of changes
+
+- **新增可扩展插件体系：设置新增「插件」Tab，OpenViking（火山引擎开源上下文数据库）作为首个官方内置插件一键安装**。
+  - 插件采用纯连接器形态：安装时把内置插件包（`.claude-plugin/plugin.json` + `mcp/servers.json` + `skills/openviking-memory/SKILL.md`）落盘到 `~/.cncoder/plugins/openviking/`，对接用户自有的远程或本地 OpenViking MCP 服务（默认 `http://127.0.0.1:1933/mcp`），内置代码不附带服务本体。
+  - **按需懒连接（on-demand）**：插件声明 `x-cncoder-on-demand: true`，安装后、相关技能被加载前不建立任何 MCP 连接、工具 schema 也不进入模型上下文（未激活零工具零连接，不增加任何请求成本）；模型执行 `load_skill` 读取插件技能后才懒连接对应服务器（30s initialize+list_tools，不可达仅告警降级，不阻断任务），`mcp__openviking__*` 工具下一轮可用；会话结束/切换会话自动注销全部按需连接。
+  - **设置体验**：官方目录卡片参数化（服务地址 + API Key），密钥以 Bearer 头保存在本地 servers.json、界面永不回显（仅显示「已保存」，留空保存保持原值）；一键安装、测试连接（10s 探活，错误信息剔除密钥）、启用/禁用、卸载齐备；另保留「高级安装」入口（本地目录 / Git URL，复用既有 install_plugin），为后续更多插件复用同一入口。
+  - **宿主调和引擎**（GUI/CLI/headless/server 共享 core 实现）：扫描用户级与项目级插件声明，自动连接新增、断开已移除的插件 MCP；用户 `.mcp.json` 同名服务器优先且永不被插件调和断开；插件 JSON 损坏只 warn 跳过。内置工具数维持 13 + GUI 按需 3 不增减。
+
+- **持久记忆增强：检索注入字符预算 + 任务完成自动沉淀（零额外 LLM 调用）**。
+  - 召回改为按预算装填（默认 1500 字符，可配 `memory.recall_budget_chars`）：按 rank 从高到低，单条装不下剩余预算时截断标注「…[截断]」，预算耗尽即停，零命中返回空串不做"最近记忆"兜底（避免跨任务串味）；引用计数只统计实际注入条目。
+  - 任务正常完成收尾时自动把现成最终回复复用为 Decision 记忆（标题取首行前 30 字、内容 ≤500 字），标题归一化（小写/折叠空白）后哈希指纹，24 小时内同指纹去重；纯闲聊轮次（本轮零工具调用）不沉淀，失败仅告警不影响任务结果；可在「设置 → 插件 → 本地持久记忆」开关（`memory.auto_capture`），界面同时展示记忆存储路径与条目数。
+
+- **验证**：workspace `cargo test` 全绿（cncoder-core 2030 等，0 失败），`cargo clippy --workspace --all-targets` 零警告，`cargo fmt` 通过，前端 tsc + vite build 通过。
+
 ## [CLI/GUI 1.0.407] - 2026-10-01
 
 ### Summary of changes

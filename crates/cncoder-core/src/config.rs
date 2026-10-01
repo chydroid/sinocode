@@ -95,6 +95,10 @@ pub struct CnCoderConfig {
     #[serde(default)]
     pub custom_tools: Vec<CustomToolConfig>,
 
+    /// 持久记忆配置（FTS5 检索预算 / 任务完成自动沉淀）
+    #[serde(default)]
+    pub memory: MemoryConfig,
+
     /// 邮件通知配置（借鉴 jcode notify_email）
     ///
     /// 配置 SMTP 服务器后，任务完成/失败/错误时自动发送邮件通知。
@@ -182,6 +186,40 @@ pub struct GeneralConfig {
 ///
 /// 当用户在聊天框选择此值时，模型路由将根据任务复杂度自动选择模型。
 pub const AUTO_MODEL_SELECT: &str = "__cncoder_auto__";
+
+/// 持久记忆配置 `[memory]`
+///
+/// - `auto_capture`：任务正常完成后，把现成任务摘要（≤500 字）自动沉淀为
+///   Decision 类记忆（写入 MEMORY.md + FTS 索引），不额外调用 LLM；
+/// - `recall_budget_chars`：每次检索注入系统提示的记忆字符预算，按 rank
+///   从高到低装填，单条超限时截断并标注「…[截断]」。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryConfig {
+    /// 任务完成自动沉淀开关（默认开启）
+    #[serde(default = "default_memory_auto_capture")]
+    pub auto_capture: bool,
+
+    /// 记忆检索注入字符预算（默认 1500）
+    #[serde(default = "default_recall_budget_chars")]
+    pub recall_budget_chars: usize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            auto_capture: default_memory_auto_capture(),
+            recall_budget_chars: default_recall_budget_chars(),
+        }
+    }
+}
+
+fn default_memory_auto_capture() -> bool {
+    true
+}
+
+fn default_recall_budget_chars() -> usize {
+    1500
+}
 
 /// 提供商配置条目
 ///

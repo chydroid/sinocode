@@ -118,6 +118,12 @@ pub struct SkillLoadedContent {
     pub supporting_files: Vec<String>,
     /// 脚本路径列表
     pub scripts: Vec<String>,
+    /// SKILL.md 的绝对路径（可选）。
+    ///
+    /// 用于按需 MCP 激活：宿主据此反推技能所属插件包
+    /// （`.../plugins/<pkg>/skills/...`）并懒连接该包声明的 MCP 服务器。
+    #[serde(default)]
+    pub file_path: Option<String>,
 }
 
 /// Skill 加载器 trait

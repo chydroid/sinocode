@@ -523,6 +523,7 @@ impl PluginRuntime {
             body: content.body,
             supporting_files,
             scripts,
+            file_path: Some(skill_md.to_string_lossy().to_string()),
         })
     }
 
@@ -1070,6 +1071,7 @@ impl SkillLoader for PluginRuntime {
                 body: content.body,
                 supporting_files: skill.supporting_files.clone(),
                 scripts: skill.scripts.clone(),
+                file_path: Some(skill.metadata.file_path.to_string_lossy().to_string()),
             });
         }
 

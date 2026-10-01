@@ -163,14 +163,14 @@ async fn test_search_files_invalid_regex() {
 /// web_search/web_fetch/todo_write + read_tool_result 分页读取）
 /// + 3 个后台命令管理工具（check_command/list_background_commands/kill_background_command，
 ///   修复 run_command 后台提示「工具缺席」断链）+ MCP 动态工具。
-/// web_fetch 在第二轮后期恢复为独立工具（执行实现含 SSRF 防护一直存活，
-/// 此前静默降级到 web_search 属能力倒退）；
-/// delete_file/move_file 下线（文件删除/移动走 run_command，与 copy_file 同口径）；
-/// list_sessions/read_session_history 改为按需注册（register_session_tools，
-/// 仅 GUI 入口接线 session_history_searcher 时加载，见 test_session_tools_on_demand）；
-/// run_subagents_parallel 改为按需注册（register_subagent_tools，
-/// 仅入口注入 SubagentManager 时加载——GUI 与 CLI 已接线，server/headless
-/// 手写循环无拦截层未接线，tools crate 内是"未初始化即失败"存根，注册即必败）。
+///   web_fetch 在第二轮后期恢复为独立工具（执行实现含 SSRF 防护一直存活，
+///   此前静默降级到 web_search 属能力倒退）；
+///   delete_file/move_file 下线（文件删除/移动走 run_command，与 copy_file 同口径）；
+///   list_sessions/read_session_history 改为按需注册（register_session_tools，
+///   仅 GUI 入口接线 session_history_searcher 时加载，见 test_session_tools_on_demand）；
+///   run_subagents_parallel 改为按需注册（register_subagent_tools，
+///   仅入口注入 SubagentManager 时加载——GUI 与 CLI 已接线，server/headless
+///   手写循环无拦截层未接线，tools crate 内是"未初始化即失败"存根，注册即必败）。
 #[test]
 fn test_all_builtin_tools_registered() {
     let registry = ToolRegistry::default();
@@ -235,7 +235,10 @@ fn test_all_builtin_tools_registered() {
 #[test]
 fn test_session_tools_on_demand() {
     let registry = ToolRegistry::default();
-    assert!(!registry.contains("list_sessions"), "默认注册表不应含 list_sessions");
+    assert!(
+        !registry.contains("list_sessions"),
+        "默认注册表不应含 list_sessions"
+    );
     assert!(
         !registry.contains("read_session_history"),
         "默认注册表不应含 read_session_history"

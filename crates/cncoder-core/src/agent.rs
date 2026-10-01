@@ -3127,6 +3127,22 @@ pub struct AgentLoop {
     persistent_memory:
         Option<Arc<tokio::sync::RwLock<crate::persistent_memory::PersistentMemoryStore>>>,
 
+    /// 插件按需 MCP 连接中枢（会话级共享，可选）
+    ///
+    /// 未注入时插件声明的 on-demand MCP 永不连接、工具 schema 也不进上下文；
+    /// 注入后，模型成功加载插件技能（read_file skill://...）即懒连接对应服务器。
+    on_demand_hub: Option<Arc<crate::on_demand_mcp::OnDemandMcpHub>>,
+
+    /// 任务完成后自动把现成任务摘要沉淀为 Decision 记忆（config memory.auto_capture）
+    memory_auto_capture: bool,
+
+    /// 持久记忆检索注入的字符预算（config memory.recall_budget_chars）
+    memory_recall_budget: usize,
+
+    /// 本轮（自上一条用户消息起）是否实际执行过工具：用于区分任务与纯闲聊，
+    /// 决定收尾时是否自动沉淀摘要。每轮用户消息开始时复位。
+    turn_had_tool_call: bool,
+
     /// 上下文记忆 Checkpoint 管理器（可选，用于上下文压缩时保存/恢复关键信息）
     ///
     /// 与 `checkpoint_callback`（文件系统检查点，用于 rewind）不同，
@@ -3499,6 +3515,10 @@ impl AgentLoop {
             session_created_at: chrono::Utc::now(),
             override_model: None,
             persistent_memory: None,
+            on_demand_hub: None,
+            memory_auto_capture: true,
+            memory_recall_budget: 1500,
+            turn_had_tool_call: false,
             memory_checkpoint: None,
             cancellation_token,
             session_id: None,
@@ -4046,10 +4066,12 @@ impl AgentLoop {
     pub(crate) async fn prepare_request_decision(&self) -> PrepareRequestDecision {
         let hook_manager = match self.state.hook_manager.as_ref() {
             Some(hm) => hm,
-            None => return PrepareRequestDecision::Proceed {
-                modified_request: None,
-                additional_context: None,
-            },
+            None => {
+                return PrepareRequestDecision::Proceed {
+                    modified_request: None,
+                    additional_context: None,
+                }
+            }
         };
         let context = HookContext::new(HookEvent::PrepareRequest)
             .with_turn_iteration(self.state.iteration as u32)
@@ -4138,7 +4160,10 @@ impl AgentLoop {
                 request.messages.push(ChatMessage::system(format!(
                     "<prepare-request-hook-system>\n{system}\n</prepare-request-hook-system>"
                 )));
-                debug!("PrepareRequest 钩子追加 system 片段 ({} 字符)", system.len());
+                debug!(
+                    "PrepareRequest 钩子追加 system 片段 ({} 字符)",
+                    system.len()
+                );
             }
         }
 
@@ -4836,6 +4861,37 @@ impl AgentLoop {
     ///
     /// 清空快照的时机：rewind、undo_rewind、会话切换、显式 mcp 管理工具调用。
     pub async fn tool_definitions(&mut self) -> Vec<ToolDefinition> {
+        // 拾取经技能懒连接注册的按需 MCP 工具：加入 self.tools 并解锁快照，
+        // 使本轮/下一轮推理的工具清单包含它们（接受一次有意识的 cache miss）。
+        if let Some(hub) = self.on_demand_hub.as_ref() {
+            let pending = hub.take_pending_defs().await;
+            if !pending.is_empty() {
+                for (server_name, mcp_tools) in pending {
+                    let prefix = format!(
+                        "mcp__{}__",
+                        cncoder_tools::types::sanitize_tool_name(&server_name)
+                    );
+                    self.tools.retain(|t| !t.function.name.starts_with(&prefix));
+                    for mcp_tool in mcp_tools {
+                        let prefixed_name = cncoder_tools::types::sanitize_tool_name(&format!(
+                            "mcp__{}__{}",
+                            server_name, mcp_tool.name
+                        ));
+                        let prefixed_tool = cncoder_tools::mcp::McpTool {
+                            name: prefixed_name,
+                            description: mcp_tool.description,
+                            input_schema: mcp_tool.input_schema,
+                        };
+                        self.tools.push(mcp_tool_to_definition(&prefixed_tool));
+                    }
+                }
+                self.deduplicate_tools_in_place();
+                self.locked_tools = None;
+                self.cache_tracker.reset();
+                info!("按需 MCP 工具已加入模型工具清单，快照已重建");
+            }
+        }
+
         // 若已锁定快照
         if let Some(ref locked) = self.locked_tools {
             // 一次性 guard 已 latch：直接返回快照，不再扫描 registry
@@ -6036,6 +6092,9 @@ impl AgentLoop {
         // 与 run() 主路径对齐；失败/拒绝不触发（本轮未真正完成）。
         if success && !prepare_gate_denied {
             self.trigger_finish_turn_hook().await;
+            // 自动沉淀现成摘要为决策记忆（无额外 LLM 调用，失败不阻断）
+            self.auto_capture_if_enabled(&final_message, tool_call_count > 0)
+                .await;
         }
 
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -6390,6 +6449,27 @@ impl AgentLoop {
         self.persistent_memory = Some(store);
     }
 
+    /// 设置持久记忆参数（宿主从 config `[memory]` 读取后注入）
+    ///
+    /// - `auto_capture`：任务正常完成后自动沉淀现成摘要为 Decision 记忆；
+    /// - `recall_budget_chars`：检索注入字符预算（夹到 100..=20000）。
+    pub fn set_memory_settings(&mut self, auto_capture: bool, recall_budget_chars: usize) {
+        self.memory_auto_capture = auto_capture;
+        self.memory_recall_budget = recall_budget_chars.clamp(100, 20_000);
+    }
+
+    /// 注入会话级插件按需 MCP 连接中枢（GUI/CLI/server 宿主在会话开始时调用）
+    pub fn set_on_demand_hub(&mut self, hub: Arc<crate::on_demand_mcp::OnDemandMcpHub>) {
+        self.on_demand_hub = Some(hub);
+    }
+
+    /// 会话结束/切换：注销并断开本会话懒连接的全部插件 MCP 服务器
+    pub async fn deactivate_on_demand_mcp(&self) {
+        if let Some(hub) = self.on_demand_hub.as_ref() {
+            hub.deactivate_all(self.executor.registry()).await;
+        }
+    }
+
     /// 持久记忆自动检索：搜索与用户查询相关的记忆，返回待折叠进当轮 user 消息的文本
     ///
     /// Bug High 修复：此前仅在 `run` 方法中注入，`run_single`（批量任务、子代理使用）
@@ -6411,7 +6491,7 @@ impl AgentLoop {
         // 仅使用读锁，并在同步查询完成后立即释放，避免长时间持有写锁阻塞其他任务
         let memory_context = {
             let guard = store.read().await;
-            guard.inject_context(user_message, 5)
+            guard.inject_context_budgeted(user_message, 5, self.memory_recall_budget)
         };
         match memory_context {
             Ok(memory_context) if !memory_context.is_empty() => {
@@ -6426,6 +6506,26 @@ impl AgentLoop {
                 tracing::warn!("持久记忆检索失败: {}", e);
                 None
             }
+        }
+    }
+
+    /// 任务正常完成收尾时的自动沉淀（config memory.auto_capture）。
+    ///
+    /// 只复用现成的最终回复摘要，绝不额外触发 LLM；失败仅 warn 不阻断收尾。
+    /// `had_tool_calls` 用于区分"真正执行了任务"与纯闲聊问答，避免把闲聊沉淀为决策。
+    async fn auto_capture_if_enabled(&self, summary: &str, had_tool_calls: bool) {
+        if !self.memory_auto_capture || !had_tool_calls {
+            return;
+        }
+        let Some(store) = self.persistent_memory.as_ref() else {
+            return;
+        };
+        let summary = summary.to_string();
+        let guard = store.read().await;
+        match guard.auto_capture_decision(&summary) {
+            Ok(true) => info!("任务摘要已自动沉淀到持久记忆"),
+            Ok(false) => {}
+            Err(e) => warn!("任务摘要自动沉淀失败（不影响任务结果）: {}", e),
         }
     }
 
@@ -7626,8 +7726,10 @@ impl AgentLoop {
             .send(AgentStreamEvent::PlanApproved { steps: steps_count })
             .await;
 
-        // 逐步执行计划
-        for step in self.planned_steps.drain(..) {
+        // 逐步执行计划（先取出队列，避免 drain 持有的可变借用与下方
+        // post_tool_on_demand_activation(&self) 冲突）
+        let planned = std::mem::take(&mut self.planned_steps);
+        for step in planned {
             let args: serde_json::Value =
                 serde_json::from_str(&step.args).unwrap_or(serde_json::Value::Null);
 
@@ -7642,7 +7744,10 @@ impl AgentLoop {
                 })
                 .await;
 
-            let result = self.executor.execute(&step.tool_name, &args).await;
+            // 计划批准路径同样经过按需插件激活后置钩子（计划步骤中的
+            // load_skill 也要能懒连接 OpenViking 类 on-demand MCP）
+            let exec_output = self.executor.execute(&step.tool_name, &args).await;
+            let result = self.post_tool_on_demand_activation(exec_output).await;
 
             match result {
                 Ok(exec_result) => {
@@ -8276,6 +8381,7 @@ impl AgentLoop {
         // R-v1.0.384（缓存修复）：持久记忆检索结果不再作为独立 system 消息
         // 注入（首轮会被 leading drain 删除、后续轮次击穿历史前缀缓存），统一折叠进
         // 当轮 user 消息文本前缀。
+        self.turn_had_tool_call = false;
         let memory_context = self.retrieve_persistent_memory(&user_message).await;
         let retrieved: Vec<String> = memory_context.into_iter().collect();
         let effective_message = Self::fold_retrieved_context(&expanded_message, &retrieved);
@@ -9096,6 +9202,10 @@ impl AgentLoop {
                     let elapsed_ms = run_start.elapsed().as_millis() as u64;
                     // 发送任务完成通知（借鉴 jcode notify_email），需在 final_text 移动前调用
                     Self::notify_task_completed(&self, &final_text, elapsed_ms).await;
+
+                    // 任务正常完成：把现成最终回复沉淀为决策记忆（无额外 LLM 调用，失败不阻断）
+                    self.auto_capture_if_enabled(&final_text, self.turn_had_tool_call)
+                        .await;
 
                     let output = AgentOutput::Text(final_text);
 
@@ -10840,11 +10950,7 @@ impl AgentLoop {
             PrepareRequestDecision::Proceed {
                 modified_request,
                 additional_context,
-            } => self.apply_prepare_request_proceed(
-                request,
-                modified_request,
-                additional_context,
-            ),
+            } => self.apply_prepare_request_proceed(request, modified_request, additional_context),
         };
 
         // M6 加固：推理入口支持取消
@@ -15456,6 +15562,9 @@ impl AgentLoop {
             return Ok(());
         }
 
+        // 记录本发生了实际工具调用（任务型轮次标记，供收尾自动沉淀决策记忆使用）
+        self.turn_had_tool_call = true;
+
         // 防御性过滤：移除空工具名/空 ID 的 tool_call 并补占位 tool_result
         //
         // 借鉴 MiMo-Code 的 InvalidTool 机制：当工具调用无效时，将错误信息
@@ -19561,7 +19670,8 @@ impl AgentLoop {
         // 重试会重复副作用，可能导致数据损坏（如 edit_file 二次应用 hunk 失败）或
         // 命令重复执行（如 git push 重复推送、apt install 重复安装）。
         if !Self::is_tool_idempotent(tool_name) {
-            return self.executor.execute(tool_name, args).await;
+            let result = self.executor.execute(tool_name, args).await;
+            return self.post_tool_on_demand_activation(result).await;
         }
 
         let mut last_result = self.executor.execute(tool_name, args).await;
@@ -19615,7 +19725,62 @@ impl AgentLoop {
             last_result = self.executor.execute(tool_name, args).await;
         }
 
-        last_result
+        self.post_tool_on_demand_activation(last_result).await
+    }
+
+    /// 工具执行后置：成功加载插件技能时懒连接该包声明的按需 MCP 服务器。
+    ///
+    /// - 未注入 hub / 非技能加载结果：原样返回。
+    /// - 连接成功：追加一行系统提示告知工具已可用（本轮工具清单尚未包含，
+    ///   下一轮推理才会拾取——`tool_definitions` 会解锁快照重建）。
+    /// - 连接失败：追加中性降级提示（不含 URL/密钥），绝不阻断任务。
+    async fn post_tool_on_demand_activation(
+        &self,
+        mut result: Result<
+            cncoder_tools::types::ToolExecutionResult,
+            cncoder_tools::error::ToolError,
+        >,
+    ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
+        let Some(hub) = self.on_demand_hub.as_ref() else {
+            return result;
+        };
+        let Ok(ref mut tool_result) = result else {
+            return result;
+        };
+        if !tool_result.success {
+            return result;
+        }
+        let Some(skill_path) = tool_result.metadata.get("skill_path").map(|v| v.as_str()) else {
+            return result;
+        };
+
+        let report = hub
+            .note_skill_loaded(skill_path, self.executor.registry())
+            .await;
+        if report.connected.is_empty() && report.failed.is_empty() {
+            return result;
+        }
+
+        let mut note = String::new();
+        for (srv, count) in &report.connected {
+            note.push_str(&format!(
+                "\n\n[系统] 已按需连接「{}」服务（{} 个工具将在下一轮可用）。本轮先基于技能内容继续；后续步骤可直接调用其 mcp__{}__* 工具。",
+                srv,
+                count,
+                cncoder_tools::types::sanitize_tool_name(srv)
+            ));
+        }
+        for srv in &report.failed {
+            note.push_str(&format!(
+                "\n\n[系统提示] 可选记忆服务「{}」当前不可达，已自动跳过、不影响当前任务；如需使用，可在「设置 → 插件」检查服务地址与 API Key。",
+                srv
+            ));
+        }
+        match tool_result.content.as_mut() {
+            Some(content) => content.push_str(&note),
+            None => tool_result.content = Some(note.trim_start().to_string()),
+        }
+        result
     }
 
     /// 多工具调用执行（借鉴 Pi lanes：同一轮多个工具并行执行，仍按索引顺序输出结果）
@@ -23577,7 +23742,11 @@ mod tests {
         ];
         for msg in cases {
             let class = ToolErrorClass::from_error_message(msg);
-            assert_eq!(class, ToolErrorClass::EditConflict, "文案应归类 EditConflict: {msg}");
+            assert_eq!(
+                class,
+                ToolErrorClass::EditConflict,
+                "文案应归类 EditConflict: {msg}"
+            );
             assert!(
                 class.is_recoverable(),
                 "缩进无关多匹配必须可恢复，模型可传 start_line/加长上下文自纠: {msg}"
@@ -27499,11 +27668,8 @@ mod tests {
         let original_len = agent.messages.len();
         let request = ChatRequest::new("m", agent.messages.clone());
 
-        let patched = agent.apply_prepare_request_proceed(
-            request,
-            None,
-            Some("本轮临时上下文".to_string()),
-        );
+        let patched =
+            agent.apply_prepare_request_proceed(request, None, Some("本轮临时上下文".to_string()));
 
         // 本轮请求末尾应带注入消息
         let last = patched.messages.last().expect("应至少有注入消息");

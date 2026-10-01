@@ -15,7 +15,7 @@
 
 use crate::error::{CoreError, CoreResult};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -846,7 +846,23 @@ impl PersistentMemoryStore {
     /// 注入到 Prompt 的记忆摘要
     ///
     /// 根据查询检索相关记忆，返回紧凑的字符串形式。
+    ///
+    /// 等价于 `inject_context_budgeted(query, max_entries, 1500)`（默认预算）。
     pub fn inject_context(&self, query: &str, max_entries: usize) -> CoreResult<String> {
+        self.inject_context_budgeted(query, max_entries, 1500)
+    }
+
+    /// 注入到 Prompt 的记忆摘要（带字符预算）
+    ///
+    /// 按 rank 从高到低装填，所有条目行合计不超过 `budget_chars` 个字符；
+    /// 单条内容装不下剩余预算时截断并标注「…[截断]」，预算耗尽即停止。
+    /// 零命中返回空字符串（不做"最近记忆"兜底，避免跨任务串味）。
+    pub fn inject_context_budgeted(
+        &self,
+        query: &str,
+        max_entries: usize,
+        budget_chars: usize,
+    ) -> CoreResult<String> {
         let results = self.search(query, max_entries)?;
         if results.is_empty() {
             // 无相关匹配时不注入任何内容。
@@ -856,17 +872,103 @@ impl PersistentMemoryStore {
             return Ok(String::new());
         }
 
+        let marker = "…[截断]";
         let mut parts = vec!["[持久记忆-相关]".to_string()];
+        let mut used: usize = parts[0].chars().count() + 1; // 含换行
+        let mut included = Vec::new();
+
         for r in results.iter().take(max_entries) {
-            parts.push(format!(
-                "- [{}] {}: {}",
-                r.entry.category.as_str(),
-                r.entry.title,
-                Self::truncate(&r.entry.content, 200)
-            ));
-            self.increment_reference(&r.entry.id)?;
+            let prefix = format!("- [{}] {}: ", r.entry.category.as_str(), r.entry.title);
+            let prefix_len = prefix.chars().count();
+            // 至少保留 24 个字符给内容（+截断标记），否则停止装填
+            let min_room = prefix_len + 24;
+            if used + min_room > budget_chars {
+                break;
+            }
+            let remaining = budget_chars.saturating_sub(used + prefix_len);
+            let full_content = r.entry.content.trim();
+            let full_len = full_content.chars().count();
+
+            let (line_content, truncated) = if full_len <= remaining {
+                (full_content.to_string(), false)
+            } else {
+                let keep = remaining.saturating_sub(marker.chars().count()).max(8);
+                let head: String = full_content.chars().take(keep).collect();
+                (format!("{}{}", head, marker), true)
+            };
+
+            let line = format!("{}{}", prefix, line_content);
+            used += line.chars().count() + 1;
+            parts.push(line);
+            included.push((r.entry.id.clone(), truncated));
+        }
+
+        // 引用计数只统计实际注入的条目
+        for (id, _) in &included {
+            self.increment_reference(id)?;
         }
         Ok(parts.join("\n"))
+    }
+
+    /// 任务正常完成后的自动沉淀入口。
+    ///
+    /// 复用调用方已生成的任务摘要（**不额外触发 LLM**），裁剪为 ≤500 字后写入
+    /// Decision 类记忆（MEMORY.md + FTS 索引）。标题取摘要首行/前 30 字，
+    /// 对标题做 normalize 后哈希作为指纹，24 小时内同指纹去重。
+    ///
+    /// 返回 `true` 表示本次确实写入；`false` 表示空摘要或命中 24h 去重。
+    pub fn auto_capture_decision(&self, summary: &str) -> CoreResult<bool> {
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Ok(false);
+        }
+
+        // 标题：首行，≤30 字
+        let first_line = summary.lines().map(str::trim).find(|l| !l.is_empty());
+        let Some(first_line) = first_line else {
+            return Ok(false);
+        };
+        let title: String = first_line.chars().take(30).collect();
+
+        // 指纹：normalize（小写/折叠空白/截 30 字）后哈希
+        let normalized: String = {
+            let collapsed = title.to_lowercase();
+            let collapsed: String = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+            collapsed.chars().take(30).collect()
+        };
+        let fp = fingerprint_hex(&normalized);
+        let fp_tag = format!("fp:{}", fp);
+
+        // 24h 去重
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
+        let cutoff = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+        let like = format!("%{}%", fp_tag);
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM memories WHERE category = 'decision' \
+                 AND tags LIKE ?1 AND created_at >= ?2 LIMIT 1",
+                params![like, cutoff],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| CoreError::Internal(format!("自动沉淀去重查询失败: {}", e)))?
+            .is_some();
+        drop(conn);
+        if exists {
+            debug!("任务摘要命中 24h 自动沉淀去重（fp={}），跳过", fp);
+            return Ok(false);
+        }
+
+        // 内容 ≤500 字（按字符截断）
+        let content: String = summary.chars().take(500).collect();
+        let entry = MemoryEntry::decision(title, content)
+            .with_tags(vec!["auto_capture".to_string(), fp_tag]);
+        self.add(entry)?;
+        info!("任务摘要已自动沉淀为决策记忆（fp={}）", fp);
+        Ok(true)
     }
 
     /// 同步单条记忆到对应的 Markdown 文件
@@ -1048,6 +1150,7 @@ impl PersistentMemoryStore {
     }
 
     /// 截断字符串（按字符计数，避免中文字节截断问题）
+    #[cfg(test)]
     fn truncate(s: &str, max_chars: usize) -> String {
         let chars: Vec<char> = s.chars().collect();
         if chars.len() <= max_chars {
@@ -1080,6 +1183,15 @@ impl PersistentMemoryStore {
     pub fn storage_dir(&self) -> &Path {
         &self.storage_dir
     }
+}
+
+/// 计算标题指纹（normalize 后的 64 位十六进制哈希），用于自动沉淀 24h 去重
+fn fingerprint_hex(s: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    s.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 impl MemoryEntry {
@@ -1524,5 +1636,92 @@ mod tests {
         assert!(!results.is_empty());
         // FTS5 rank 越小越相关，第一条应排在前面
         assert_eq!(results[0].entry.title, "Tokio runtime");
+    }
+
+    // ── inject_context_budgeted：预算截断 / 耗尽停止 / 零命中 ──
+
+    #[test]
+    fn test_inject_budgeted_zero_hit_returns_empty() {
+        let (_tmp, store) = create_test_store();
+        store
+            .add(MemoryEntry::project("架构主题", "PostgreSQL 分层设计"))
+            .unwrap();
+        // 与任何条目都不相关：返回空串（不做"最近记忆"兜底）
+        let out = store
+            .inject_context_budgeted("完全无关的查询内容zzz", 5, 1500)
+            .unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn test_inject_budgeted_truncates_with_marker() {
+        let (_tmp, store) = create_test_store();
+        store
+            .add(MemoryEntry::project("截断项目", "关键内容".repeat(100)))
+            .unwrap();
+
+        let out = store.inject_context_budgeted("截断", 5, 60).unwrap();
+        // 装不下整条 → 截断并标注 marker，且总长不超过预算
+        assert!(out.contains("…[截断]"), "输出应含截断标记: {}", out);
+        assert!(out.chars().count() <= 60);
+        assert!(out.starts_with("[持久记忆-相关]"));
+    }
+
+    #[test]
+    fn test_inject_budgeted_stops_when_budget_exhausted() {
+        let (_tmp, store) = create_test_store();
+        store
+            .add(MemoryEntry::project("首条项目", "预算主题内容第一段"))
+            .unwrap();
+        store
+            .add(MemoryEntry::project("次条项目", "预算主题内容第二段"))
+            .unwrap();
+
+        // 预算只够装首条：header(10) + 首行 + 换行后，剩余不足第二条 min_room
+        let out = store.inject_context_budgeted("预算主题", 5, 70).unwrap();
+        assert!(out.contains("首条项目"), "应包含首条: {}", out);
+        assert!(!out.contains("次条项目"), "预算耗尽应停止装填: {}", out);
+    }
+
+    // ── auto_capture_decision：写入 / 空摘要 / 24h 指纹去重 ──
+
+    #[test]
+    fn test_auto_capture_empty_summary_returns_false() {
+        let (_tmp, store) = create_test_store();
+        assert!(!store.auto_capture_decision("   ").unwrap());
+        assert!(!store.auto_capture_decision("\n\n  \n").unwrap());
+        assert_eq!(store.count().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_auto_capture_writes_decision_once() {
+        let (_tmp, store) = create_test_store();
+        let written = store
+            .auto_capture_decision("Done Task\n任务的具体结果说明")
+            .unwrap();
+        assert!(written);
+        assert_eq!(store.count().unwrap(), 1);
+
+        let decisions = store
+            .list_by_category(MemoryCategory::Decision, 10)
+            .unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert!(decisions[0].tags.iter().any(|t| t == "auto_capture"));
+        assert!(decisions[0].tags.iter().any(|t| t.starts_with("fp:")));
+    }
+
+    #[test]
+    fn test_auto_capture_dedupes_same_fingerprint_within_24h() {
+        let (_tmp, store) = create_test_store();
+        // 大小写/空白差异 normalize 后指纹相同（标题取首行）
+        assert!(store.auto_capture_decision("Done Task").unwrap());
+        assert!(!store.auto_capture_decision("  done   task  ").unwrap());
+        // 仅大小写不同同样命中
+        assert!(!store.auto_capture_decision("DONE TASK").unwrap());
+        assert_eq!(store.count().unwrap(), 1);
+
+        // 不同标题正常写入
+        assert!(store.auto_capture_decision("Another Task").unwrap());
+        assert_eq!(store.count().unwrap(), 2);
     }
 }

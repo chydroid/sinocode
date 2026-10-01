@@ -22,6 +22,7 @@ use tracing_subscriber::prelude::*;
 mod feishu;
 mod fs_watch;
 mod instance;
+mod plugin_catalog;
 mod update;
 mod window_registry;
 pub use update::*;
@@ -922,6 +923,11 @@ pub struct AppState {
     /// 当软件重新打开时读取并恢复上下文状态，确保上下文压缩信息不会丢失。
     pub context_snapshot: Arc<RwLock<Option<cncoder_core::context::ContextSnapshot>>>,
     pub feishu_bridge: Arc<feishu::FeishuBridge>,
+
+    /// 当前会话的插件按需 MCP 连接中枢（切换会话时旧 Hub 被 deactivate）
+    pub on_demand_session: plugin_catalog::OnDemandSession,
+    /// 最近一次调和得到的按需 MCP 表（包名 → 服务器）
+    pub on_demand_table: Arc<RwLock<plugin_catalog::OnDemandTable>>,
 }
 
 // =============================================================================
@@ -1239,6 +1245,8 @@ impl AppState {
             preview_server: Arc::new(tokio::sync::Mutex::new(None)),
             context_snapshot: Arc::new(RwLock::new(None)),
             feishu_bridge: Arc::new(feishu::FeishuBridge::new()),
+            on_demand_session: Arc::new(RwLock::new(None)),
+            on_demand_table: Arc::new(RwLock::new(HashMap::new())),
             dashboard_session_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
 
@@ -2320,6 +2328,10 @@ async fn send_message(
 
     // 设置持久化记忆存储（使 agent 自动注入相关记忆到上下文）
     agent.set_persistent_memory(state.memory_store.clone());
+    {
+        let cfg = state.config.read().await;
+        agent.set_memory_settings(cfg.memory.auto_capture, cfg.memory.recall_budget_chars);
+    }
 
     // 设置检查点管理器（使回滚功能可用）
     // 使用项目根目录创建 CheckpointManager，检查点持久化到磁盘
@@ -2361,6 +2373,26 @@ async fn send_message(
     agent
         .set_mcp_clients_shared(state.mcp_clients.clone())
         .await;
+
+    // 插件按需 MCP：同一会话复用 Hub（只 initialize 一次）；切换会话时
+    // 断开上一会话的懒连接并从全局注册表注销，再为新会话建空 Hub。
+    {
+        let mut guard = state.on_demand_session.write().await;
+        let hub = match guard.as_ref() {
+            Some((sid, hub)) if sid == &session_id => hub.clone(),
+            other => {
+                if let Some((_, old_hub)) = other {
+                    old_hub.deactivate_all(state.executor.registry()).await;
+                }
+                let hub = cncoder_core::on_demand_mcp::OnDemandMcpHub::new();
+                hub.set_table(state.on_demand_table.read().await.clone())
+                    .await;
+                *guard = Some((session_id.clone(), hub.clone()));
+                hub
+            }
+        };
+        agent.set_on_demand_hub(hub);
+    }
 
     // 设置 Hook 管理器（使 Agent Loop 在关键生命周期点触发 Hooks）
     {
@@ -6762,6 +6794,17 @@ async fn set_config(
                     let clamped = n.clamp(5, 1440);
                     config.general.feishu_timeout_minutes = clamped;
                 }
+                // ── [memory] 持久记忆配置 ──
+                "memory.auto_capture" => {
+                    let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;
+                    config.memory.auto_capture = v;
+                }
+                "memory.recall_budget_chars" => {
+                    let n: usize = value
+                        .parse()
+                        .map_err(|e| format!("无效的字符预算: {}", e))?;
+                    config.memory.recall_budget_chars = n.clamp(100, 20_000);
+                }
                 _ => {
                     return Err(format!("未知的配置项: {}", key));
                 }
@@ -7142,6 +7185,19 @@ async fn delete_session(state: tauri::State<'_, Arc<AppState>>, id: String) -> R
             // 清除当前会话 ID
             drop(handle_guard);
             *state.current_session_id.write().await = None;
+        }
+    }
+
+    // 若被删会话持有按需 MCP 懒连接，断开并注销其工具
+    if let Some((sid, hub)) = state.on_demand_session.read().await.as_ref() {
+        if sid == &id {
+            hub.deactivate_all(state.executor.registry()).await;
+        }
+    }
+    {
+        let mut guard = state.on_demand_session.write().await;
+        if guard.as_ref().map(|(sid, _)| sid == &id).unwrap_or(false) {
+            *guard = None;
         }
     }
 
@@ -8195,10 +8251,57 @@ async fn reload_plugin_runtime(state: &AppState, project_root: &str) -> Result<(
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("插件运行时重新加载失败，使用空实例: {}", e);
-            PluginRuntime::empty(project_root)
+            PluginRuntime::empty(project_root.clone())
         });
     *state.plugin_runtime.write().await = new_runtime;
+
+    // 插件内容变更后调和其声明的 MCP 服务器（非按需连接 / 按需表更新）
+    reconcile_plugin_mcp(state, &project_root.to_string_lossy()).await;
     Ok(())
+}
+
+/// 调和已安装插件包声明的 MCP 服务器：
+/// - 非按需：自动连接新增、断开移除（用户 MCP Tab 同名配置优先）；
+/// - 按需：更新会话 Hub 的懒连接表，并注销从表中消失的已激活服务器。
+///
+/// 失败只 warn 不阻断（插件 MCP 永远不应阻塞宿主主流程）。
+async fn reconcile_plugin_mcp(state: &AppState, project_root: &str) {
+    let user_names: std::collections::HashSet<String> = load_mcp_configs()
+        .await
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+
+    let new_table = cncoder_core::on_demand_mcp::reconcile_plugin_transports(
+        std::path::Path::new(project_root),
+        &user_names,
+        state.executor.registry(),
+        &state.mcp_clients,
+    )
+    .await;
+
+    let old_names: std::collections::HashSet<String> = state
+        .on_demand_table
+        .read()
+        .await
+        .values()
+        .flatten()
+        .map(|(n, _)| n.clone())
+        .collect();
+    let new_names: std::collections::HashSet<String> = new_table
+        .values()
+        .flatten()
+        .map(|(n, _)| n.clone())
+        .collect();
+    let removed: Vec<String> = old_names.difference(&new_names).cloned().collect();
+
+    if let Some((_, hub)) = state.on_demand_session.read().await.as_ref() {
+        for name in &removed {
+            hub.deactivate_server(name, state.executor.registry()).await;
+        }
+        hub.set_table(new_table.clone()).await;
+    }
+    *state.on_demand_table.write().await = new_table;
 }
 
 /// 查找插件目录
@@ -8871,6 +8974,102 @@ async fn uninstall_plugin(
 
     tracing::info!("插件 {} 已卸载", name);
     Ok(())
+}
+
+// =============================================================================
+// Tauri Commands - 内置插件目录（catalog）
+// =============================================================================
+
+/// 列出内置插件目录及每个条目的安装状态（密钥仅回传是否已设置，不回传值）
+#[tauri::command]
+async fn plugin_catalog_list(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<plugin_catalog::CatalogItem>, String> {
+    let project_root = get_project_root(&state).await;
+    Ok(plugin_catalog::list_catalog(&project_root).await)
+}
+
+/// 安装/改参重装内置插件（密钥留空时自动保留旧值）
+#[tauri::command]
+async fn plugin_catalog_install(
+    state: tauri::State<'_, Arc<AppState>>,
+    id: String,
+    params: std::collections::HashMap<String, String>,
+) -> Result<String, String> {
+    let dest = plugin_catalog::install(&id, params).await?;
+    let project_root = get_project_root(&state).await;
+    reload_plugin_runtime(&state, &project_root).await?;
+    tracing::info!("内置插件 {} 已安装到 {}", id, dest);
+    Ok(dest)
+}
+
+/// 卸载内置插件
+#[tauri::command]
+async fn plugin_catalog_uninstall(
+    state: tauri::State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    plugin_catalog::uninstall(&id, &project_root).await?;
+    reload_plugin_runtime(&state, &project_root).await?;
+    tracing::info!("内置插件 {} 已卸载", id);
+    Ok(())
+}
+
+/// 启用/禁用内置插件（复用 disabled_plugins.json 机制）
+#[tauri::command]
+async fn plugin_catalog_set_enabled(
+    state: tauri::State<'_, Arc<AppState>>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    plugin_catalog::set_enabled(&id, enabled).await?;
+    let project_root = get_project_root(&state).await;
+    reload_plugin_runtime(&state, &project_root).await?;
+    tracing::info!(
+        "内置插件 {} 已{}",
+        id,
+        if enabled { "启用" } else { "禁用" }
+    );
+    Ok(())
+}
+
+/// 测试 OpenViking 类 HTTP MCP 服务的连通性（10s 超时，错误不回显密钥）
+#[tauri::command]
+async fn plugin_catalog_test_connection(url: String, api_key: String) -> Result<(), String> {
+    plugin_catalog::test_connection(&url, &api_key).await
+}
+
+/// 本地持久记忆状态（供设置 → 插件 Tab 的「本地持久记忆」区展示）
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryStatsDto {
+    /// 记忆存储目录（memory.db + Markdown 落盘位置）
+    path: String,
+    /// 当前记忆条目数
+    count: usize,
+    /// 是否启用任务完成自动沉淀
+    auto_capture: bool,
+    /// 检索注入字符预算
+    recall_budget_chars: usize,
+}
+
+/// 返回本地持久记忆的存储路径、条目数与记忆配置
+#[tauri::command]
+async fn memory_stats(state: tauri::State<'_, Arc<AppState>>) -> Result<MemoryStatsDto, String> {
+    let store = state.memory_store.read().await;
+    let count = store
+        .count()
+        .map_err(|e| format!("读取记忆条目数失败: {e}"))?;
+    let path = store.storage_dir().display().to_string();
+    drop(store);
+    let cfg = state.config.read().await;
+    Ok(MemoryStatsDto {
+        path,
+        count,
+        auto_capture: cfg.memory.auto_capture,
+        recall_budget_chars: cfg.memory.recall_budget_chars,
+    })
 }
 
 /// 获取插件配置
@@ -10079,6 +10278,10 @@ async fn reload_mcp_servers(
     }
 
     tracing::info!("已重新加载 MCP 服务器，清理了 {} 个旧客户端", count);
+
+    // 全量清空后重新调和插件包声明的非按需 MCP 连接（用户配置不在本命令管辖内）
+    let project_root = get_project_root(&state).await;
+    reconcile_plugin_mcp(&state, &project_root).await;
 
     Ok(serde_json::json!({
         "success": true,
@@ -12026,6 +12229,14 @@ Start-Sleep -Milliseconds 300
                     }
                 });
 
+                // 插件包声明的 MCP 服务器调和（非按需自动连接 / 按需生成懒连接表）。
+                // 在内置 MCP 配置连接任务之后执行，确保用户同名配置优先判定准确。
+                let app_state_plugin_mcp = app_state_for_setup.clone();
+                tauri::async_runtime::spawn(async move {
+                    let project_root = app_state_plugin_mcp.project_root.read().await.clone();
+                    reconcile_plugin_mcp(&app_state_plugin_mcp, &project_root).await;
+                });
+
                 // G19: 启动会话备份清理任务（每小时一次）
                 //
                 // 注意：Tauri setup 钩子是同步闭包，不在 Tokio runtime guard 上下文中，
@@ -12382,6 +12593,13 @@ Start-Sleep -Milliseconds 300
             uninstall_plugin,
             get_plugin_config,
             update_plugin_config,
+            // 内置插件目录（catalog）
+            plugin_catalog_list,
+            plugin_catalog_install,
+            plugin_catalog_uninstall,
+            plugin_catalog_set_enabled,
+            plugin_catalog_test_connection,
+            memory_stats,
             // Skill 搜索
             search_skills,
             // 市场系统

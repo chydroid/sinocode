@@ -211,6 +211,7 @@ const zhCN = {
   "settings.tab.security": "安全与沙箱",
   "settings.tab.tools": "工具浏览器",
   "settings.tab.mcp": "MCP 服务器",
+  "settings.tab.plugins": "插件",
   "settings.tab.hooks": "Hooks",
   "settings.tab.server": "服务器",
   "settings.tab.appearance": "外观",

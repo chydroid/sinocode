@@ -155,6 +155,12 @@ strict_mode = false
 host = "127.0.0.1"
 port = 9876
 
+[memory]
+# 任务正常完成后自动把任务摘要沉淀为决策记忆（不额外调用 LLM）
+auto_capture = true
+# 每次检索注入上下文的持久记忆字符预算
+recall_budget_chars = 1500
+
 [email]
 smtp_host = ""
 smtp_port = 587
