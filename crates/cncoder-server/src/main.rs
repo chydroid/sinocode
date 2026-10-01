@@ -192,6 +192,7 @@ async fn main() -> anyhow::Result<()> {
         } else {
             Some(config.general.allowed_commands.clone())
         },
+        allowed_commands_override: Arc::new(std::sync::RwLock::new(None)),
         session_allowed_commands: Arc::new(
             std::sync::RwLock::new(std::collections::HashSet::new()),
         ),
@@ -604,6 +605,7 @@ mod tests {
             skill_loader: None,
             output_callback: Arc::new(std::sync::RwLock::new(None)),
             allowed_commands: None,
+            allowed_commands_override: Arc::new(std::sync::RwLock::new(None)),
             session_allowed_commands: std::sync::Arc::new(std::sync::RwLock::new(
                 std::collections::HashSet::new(),
             )),

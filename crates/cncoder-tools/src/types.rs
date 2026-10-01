@@ -1143,6 +1143,16 @@ pub struct ToolContext {
     #[serde(default)]
     pub allowed_commands: Option<Vec<String>>,
 
+    /// v1.0.410：命令白名单的运行时热更句柄。
+    ///
+    /// GUI 在「设置 → 安全」修改白名单并即时持久化后，写入此句柄；
+    /// 命令鉴权优先读它，`None`（默认）表示沿用启动时加载的静态
+    /// [`allowed_commands`](Self::allowed_commands)。
+    /// 因 `ToolExecutor` 常被 `Arc` 共享、普通字段无法 interior 更新，
+    /// 故用 `Arc<RwLock<_>>` 让所有 clone 出去的 context 共享同一份。
+    #[serde(skip)]
+    pub allowed_commands_override: Arc<RwLock<Option<Vec<String>>>>,
+
     /// 会话级命令放行集：用户在审批对话框选择"本次允许"后，把命令写入此集合，
     /// 使同一会话内再次出现时直接放行（跨会话由持久化规则 / allowed_commands 覆盖）。
     #[serde(skip)]
@@ -1219,6 +1229,7 @@ impl Default for ToolContext {
             skill_loader: None,
             output_callback: Arc::new(RwLock::new(None)),
             allowed_commands: None,
+            allowed_commands_override: Arc::new(RwLock::new(None)),
             session_allowed_commands: Arc::new(RwLock::new(HashSet::new())),
             tool_timeouts: HashMap::new(),
             permission_rules: PermissionRules::default(),

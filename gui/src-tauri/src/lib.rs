@@ -277,6 +277,10 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
             "score": score,
             "issue_count": issue_count,
         }),
+        AgentStreamEvent::ReviewSummary { markdown } => serde_json::json!({
+            "type": "review_summary",
+            "markdown": markdown,
+        }),
         AgentStreamEvent::SimplifyStarted { file_path } => serde_json::json!({
             "type": "simplify_started",
             "content": format!("简化分析开始: {}", file_path),
@@ -379,6 +383,40 @@ fn build_agent_event_data(session_id: &str, event: &AgentStreamEvent) -> AgentEv
         event_type,
         data: value,
     }
+}
+
+/// v1.0.410：在 GUI 层异步触发 Observer 类生命周期 hook（fire-and-forget）。
+///
+/// 用于 SessionStart/SessionStop 等发生在「两个 AgentLoop 之间」、core agent
+/// 无法自行感知的事件（如新建/切换/加载会话）。hook 命令执行不阻塞会话操作，
+/// 失败仅记录日志。
+fn spawn_lifecycle_hook(
+    app_state: &Arc<AppState>,
+    event: cncoder_plugins::hooks::HookEvent,
+    session_id: Option<String>,
+) {
+    let runtime = app_state.plugin_runtime.clone();
+    tauri::async_runtime::spawn(async move {
+        let manager = {
+            let rt = runtime.read().await;
+            rt.hook_manager().clone()
+        };
+        let mut context = cncoder_plugins::hooks::HookContext::new(event.clone());
+        context.session_id = session_id;
+        let results = {
+            let hm = manager.read().await;
+            hm.execute_hooks(event.clone(), &context).await
+        };
+        for r in &results {
+            if !r.proceed {
+                tracing::warn!(
+                    "{:?} hook proceed=false（Observer，不阻断）: {}",
+                    event,
+                    r.reason.as_deref().unwrap_or("")
+                );
+            }
+        }
+    });
 }
 
 /// 聊天消息数据（前端格式）
@@ -1092,6 +1130,7 @@ impl AppState {
             } else {
                 Some(config.general.allowed_commands.clone())
             },
+            allowed_commands_override: Arc::new(std::sync::RwLock::new(None)),
             session_allowed_commands: Arc::new(std::sync::RwLock::new(
                 std::collections::HashSet::new(),
             )),
@@ -1225,6 +1264,15 @@ impl AppState {
         // 借鉴 jcode `prune_old_backups`：启动时后台清理过期 .bak 备份（保留 30 天）
         session_store.spawn_backup_prune_task(30);
 
+        // v1.0.410 修复：状态栏思考级别必须从配置初始化。
+        // 旧实现硬编码 Medium，且每次发消息无条件 set_effort_level 覆盖 agent，
+        // 导致设置页关闭扩展思考/修改深度后下一轮被重置为 enabled+Medium。
+        let initial_effort = if config.agent.extended_thinking.enabled {
+            config.agent.extended_thinking.effort_level.clone()
+        } else {
+            EffortLevel::None
+        };
+
         let app_state = Self {
             config: Arc::new(RwLock::new(config)),
             session_store,
@@ -1241,7 +1289,7 @@ impl AppState {
             approval_tx: Arc::new(RwLock::new(None)),
             user_input_tx: Arc::new(RwLock::new(None)),
             cancel_token: Arc::new(RwLock::new(None)),
-            effort_level: Arc::new(RwLock::new(EffortLevel::Medium)),
+            effort_level: Arc::new(RwLock::new(initial_effort)),
             mcp_clients,
             lazy_mcp,
             subagent_manager: Arc::new(RwLock::new(subagent_manager)),
@@ -1366,6 +1414,25 @@ impl AppState {
                         *mode_guard = new_mode;
                         tracing::info!("GUI 配置热重载：executor.permission_mode 已同步");
                     }
+                }
+
+                // 4.1 v1.0.410：同步 allowed_commands 白名单到执行器热更句柄
+                // （外部编辑 config.toml 场景；空列表与 None 均表示不限制）
+                {
+                    let cmds = if new_config.general.allowed_commands.is_empty() {
+                        None
+                    } else {
+                        Some(new_config.general.allowed_commands.clone())
+                    };
+                    match app_state
+                        .executor
+                        .allowed_commands_override_handle()
+                        .write()
+                    {
+                        Ok(mut g) => *g = cmds,
+                        Err(e) => *e.into_inner() = cmds,
+                    }
+                    tracing::info!("GUI 配置热重载：executor.allowed_commands 已同步");
                 }
 
                 // 5. 飞书桥热重载：reload_config 此前仅在应用启动时被调
@@ -2340,8 +2407,22 @@ async fn send_message(
 
     // 设置子代理管理器（使 task/Review/Simplify 工具可用）
     {
+        // v1.0.410：努力级别真实接线——按 agent_effort_level 调整子代理并发
+        // （Fast=1 串行，Normal=3，High/Ultra=4 硬上限），随后 clone 给本轮 agent。
+        let effort_concurrency = {
+            let cfg = state.config.read().await;
+            match &cfg.agent.agent_effort_level {
+                cncoder_models::effort::EffortLevel::Fast => 1,
+                cncoder_models::effort::EffortLevel::Normal => 3,
+                cncoder_models::effort::EffortLevel::High
+                | cncoder_models::effort::EffortLevel::Ultra => 4,
+            }
+        };
+        // set_max_concurrent 取 &self（内部 AtomicUsize），读锁即可；
+        // 与后续 execute_parallel 共享同一原子，热改即时可见。
         let subagent_mgr_guard = state.subagent_manager.read().await;
-        if let Some(ref manager) = *subagent_mgr_guard {
+        if let Some(manager) = subagent_mgr_guard.as_ref() {
+            manager.set_max_concurrent(effort_concurrency);
             agent.set_subagent_manager(manager.clone());
         }
     }
@@ -6608,7 +6689,17 @@ async fn set_config(
                 "allowed_commands" => {
                     let commands: Vec<String> = serde_json::from_str(&value)
                         .map_err(|e| format!("无效的命令白名单: {}", e))?;
-                    config.general.allowed_commands = commands;
+                    config.general.allowed_commands = commands.clone();
+                    // v1.0.410：白名单热同步到执行器（旧实现仅启动时读取，需重启才生效）
+                    let effective = if commands.is_empty() { None } else { Some(commands) };
+                    match state
+                        .executor
+                        .allowed_commands_override_handle()
+                        .write()
+                    {
+                        Ok(mut g) => *g = effective,
+                        Err(e) => *e.into_inner() = effective,
+                    }
                 }
                 "network_enabled" => {
                     config.sandbox.network_enabled =
@@ -6693,6 +6784,13 @@ async fn set_config(
                             ),
                         );
                     }
+                    // v1.0.410：同步状态栏运行时级别，避免下一轮发消息被旧值覆盖
+                    let synced = if config.agent.extended_thinking.enabled {
+                        config.agent.extended_thinking.effort_level.clone()
+                    } else {
+                        cncoder_models::types::EffortLevel::None
+                    };
+                    *state.effort_level.write().await = synced;
                 }
                 "thinking_effort_level" => {
                     config.agent.extended_thinking.effort_level =
@@ -6710,6 +6808,12 @@ async fn set_config(
                             &config.agent.extended_thinking.effort_level,
                         ),
                     );
+                    // v1.0.410：显式选择具体深度即视为开启思考（None 关闭）
+                    config.agent.extended_thinking.enabled =
+                        config.agent.extended_thinking.effort_level
+                            != cncoder_models::types::EffortLevel::None;
+                    *state.effort_level.write().await =
+                        config.agent.extended_thinking.effort_level.clone();
                 }
                 "auto_lint_after_edit" => {
                     config.agent.auto_lint_after_edit =
@@ -7335,6 +7439,18 @@ async fn resume_session(
         .try_lock()
         .map_err(|_| "正在处理请求，请稍候".to_string())?;
 
+    // v1.0.410：离开当前会话 → SessionStop hook（携带旧 sid）
+    {
+        let old_sid = state.current_session_id.read().await.clone();
+        if old_sid.is_some() && old_sid.as_deref() != Some(session_id.as_str()) {
+            spawn_lifecycle_hook(
+                &state,
+                cncoder_plugins::hooks::HookEvent::SessionStop,
+                old_sid,
+            );
+        }
+    }
+
     // 取消正在运行的 Agent，防止消息历史被覆盖
     {
         let mut handle_guard = state.agent_handle.write().await;
@@ -7395,6 +7511,13 @@ async fn resume_session(
         *sid = Some(session_id.clone());
     }
     save_last_session_id(&session_id).await;
+
+    // v1.0.410：会话恢复完成 → SessionStart hook（enum 语义含"恢复"）
+    spawn_lifecycle_hook(
+        &state,
+        cncoder_plugins::hooks::HookEvent::SessionStart,
+        Some(session_id.clone()),
+    );
 
     // R9-F11: 同步会话元数据到 AppState，供前端查询模型/checkpoint/分支关系
     {
@@ -7520,6 +7643,18 @@ async fn new_session(state: tauri::State<'_, Arc<AppState>>) -> Result<String, S
         .try_lock()
         .map_err(|_| "正在处理请求，请稍候".to_string())?;
 
+    // v1.0.410：旧会话结束 → SessionStop hook（在 abort 前触发，携带旧 sid）
+    {
+        let old_sid = state.current_session_id.read().await.clone();
+        if old_sid.is_some() {
+            spawn_lifecycle_hook(
+                &state,
+                cncoder_plugins::hooks::HookEvent::SessionStop,
+                old_sid,
+            );
+        }
+    }
+
     // 取消正在运行的 Agent，防止消息历史被覆盖
     {
         let mut handle_guard = state.agent_handle.write().await;
@@ -7566,6 +7701,13 @@ async fn new_session(state: tauri::State<'_, Arc<AppState>>) -> Result<String, S
 
     // 保存为新会话 ID，确保应用重启后能恢复到此会话
     save_last_session_id(&session_id).await;
+
+    // v1.0.410：新会话已创建 → SessionStart hook
+    spawn_lifecycle_hook(
+        &state,
+        cncoder_plugins::hooks::HookEvent::SessionStart,
+        Some(session_id.clone()),
+    );
 
     tracing::info!("创建新会话: {}", session_id);
     Ok(session_id)
@@ -8120,6 +8262,21 @@ async fn set_effort_level(
 
     let mut current = state.effort_level.write().await;
     *current = effort.clone();
+    drop(current);
+
+    // v1.0.410：状态栏切换同步落盘到设置，避免重启丢失、与设置页分叉。
+    // 锁顺序 config → effort 在 set_config 中存在，故此处先释放 effort 锁再取 config。
+    {
+        let mut config = state.config.write().await;
+        config.agent.extended_thinking.effort_level = effort.clone();
+        config.agent.extended_thinking.enabled = effort != EffortLevel::None;
+        config.agent.extended_thinking.budget_tokens = Some(
+            cncoder_models::types::ExtendedThinkingConfig::default_budget_for_level(&effort),
+        );
+        if let Err(e) = config.save() {
+            tracing::warn!("状态栏思考级别持久化失败: {}", e);
+        }
+    }
 
     Ok(format!("{:?}", effort))
 }
@@ -10715,6 +10872,13 @@ async fn rewind_checkpoint(
         .await
         .map_err(|e| format!("回滚失败: {}", e))?;
 
+    // v1.0.410：回滚成功 → PostRewind hook（Observer）
+    spawn_lifecycle_hook(
+        &state,
+        cncoder_plugins::hooks::HookEvent::PostRewind,
+        state.current_session_id.read().await.clone(),
+    );
+
     Ok(RewindResultDto {
         success: true,
         checkpoint_id: result.checkpoint_id.clone(),
@@ -10841,6 +11005,13 @@ async fn rewind_to_round(
         truncate_to,
         result.restored_files.len(),
         result.deleted_files.len()
+    );
+
+    // v1.0.410：轮次回退成功 → PostRewind hook（Observer）
+    spawn_lifecycle_hook(
+        &state,
+        cncoder_plugins::hooks::HookEvent::PostRewind,
+        Some(session_id.clone()),
     );
 
     Ok(RewindRoundResultDto {
@@ -11398,6 +11569,13 @@ async fn rewind_last_checkpoint(
         effective_truncate,
         file_result.restored_files.len(),
         file_result.deleted_files.len()
+    );
+
+    // v1.0.410：回退成功 → PostRewind hook（Observer）
+    spawn_lifecycle_hook(
+        &state,
+        cncoder_plugins::hooks::HookEvent::PostRewind,
+        Some(session_id.clone()),
     );
 
     Ok(RewindRoundResultDto {
@@ -12258,10 +12436,15 @@ Start-Sleep -Milliseconds 300
                 );
 
                 // 用户 MCP 空闲回收任务：每 20s 扫描，空闲超时自动停用子进程。
-                app_state_for_setup.lazy_mcp.spawn_reaper(
-                    app_state_for_setup.executor.registry().clone(),
-                    app_state_for_setup.mcp_clients.clone(),
-                );
+                // 关键：Tauri setup 闭包内没有 Tokio reactor guard，直接 tokio::spawn
+                // 会 panic（"there is no reactor running"）导致 GUI 打开即闪退，
+                // 必须用 tauri::async_runtime::spawn 派发到 Tauri 内部 runtime。
+                let lazy_reaper = app_state_for_setup.lazy_mcp.clone();
+                let lazy_registry = app_state_for_setup.executor.registry().clone();
+                let lazy_clients = app_state_for_setup.mcp_clients.clone();
+                tauri::async_runtime::spawn(async move {
+                    lazy_reaper.reap_loop(lazy_registry, lazy_clients).await;
+                });
 
                 // 加载持久化的 MCP 服务器配置（按需模式：启动不拉起子进程）
                 let app_state_mcp = app_state_for_setup.clone();

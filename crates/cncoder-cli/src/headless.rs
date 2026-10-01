@@ -627,6 +627,7 @@ fn create_headless_executor(
         ))),
         output_callback: Arc::new(RwLock::new(None)),
         allowed_commands: None,
+        allowed_commands_override: Arc::new(RwLock::new(None)),
         session_allowed_commands: Arc::new(RwLock::new(std::collections::HashSet::new())),
         tool_timeouts: Default::default(),
         // R11-DEEP-001: 修复 headless 模式跳过权限规则加载的安全漏洞。

@@ -718,6 +718,16 @@ impl ToolExecutor {
         &mut self.context
     }
 
+    /// v1.0.410：取出命令白名单热更句柄。
+    ///
+    /// GUI 设置页修改白名单后通过该句柄写入，命令鉴权即时生效，无需重启；
+    /// 写入 `None` 可回退到启动时静态白名单。
+    pub fn allowed_commands_override_handle(
+        &self,
+    ) -> Arc<std::sync::RwLock<Option<Vec<String>>>> {
+        self.context.allowed_commands_override.clone()
+    }
+
     /// 获取权限规则的共享句柄
     ///
     /// 返回 `Arc<RwLock<PermissionRules>>`，调用方可以通过 `write()` 运行时修改权限规则，
@@ -959,6 +969,50 @@ impl ToolExecutor {
         args: &serde_json::Value,
     ) -> ToolResult<ToolExecutionResult> {
         let start = Instant::now();
+
+        // v1.0.410：旧"文件内搜索"工具名（search_in_file/grep 等）在 v1.0.405
+        // 工具精简时被 resolve_tool_name 统一改写到 search_files，但它们的
+        // `pattern`/`query` 语义是"内容正则"而非文件名 glob；改名后会被
+        // search_files 的文件名分支误当 glob（R22 回归：test_search_in_file_
+        // pattern_query_alias）。这里在改名之前把关键词平移到 content，
+        // file_path/path 仍由内容分支解析为搜索目标（文件或目录）。
+        let legacy_search_args: Option<serde_json::Value> = if matches!(
+            tool_name,
+            "search_in_file"
+                | "search_in_files"
+                | "grep_search"
+                | "file_grep"
+                | "grep"
+                | "Grep"
+                | "search_content"
+        ) && args.is_object()
+            && args.get("content").is_none()
+            && args.get("grep").is_none()
+            && args.get("search_content").is_none()
+        {
+            let keyword = args
+                .get("pattern")
+                .or_else(|| args.get("query"))
+                .or_else(|| args.get("search"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            keyword.map(|kw| {
+                let mut rewritten = args.clone();
+                if let Some(obj) = rewritten.as_object_mut() {
+                    obj.insert(
+                        "content".to_string(),
+                        serde_json::Value::String(kw.to_string()),
+                    );
+                }
+                rewritten
+            })
+        } else {
+            None
+        };
+        let args: &serde_json::Value = match &legacy_search_args {
+            Some(rewritten) => rewritten,
+            None => args,
+        };
 
         // v1.0.368: LLM 输出污染清洗——去掉工具名里混进的 HTML 标签残片、引号、控制字符等垃圾。
         // 实测会话：tool_call.name = "git add -A\n</parameter" → registry 找不到 → 返回 ToolNotFound → 模型循环重试。
@@ -4438,6 +4492,117 @@ fn should_skip_path(path: &Path) -> bool {
 // ripgrep 检测与集成（v1.0.409：主用内置 ripgrep 15.2.0，--json 结构化输出）
 // =============================================================================
 
+/// 目录级忽略名单的**唯一来源**（v1.0.410 起 rg 内容搜索 / 文件枚举 /
+/// 递归列目录 / 路径纠错共用，消除历史上 6 套互不一致的过滤规则）。
+///
+/// - rg 路径：由本名单生成单条 brace `--glob !**/{...}/**`，rg 原生
+///   .gitignore / .ignore / .rgignore 语义在此之外仍生效；
+/// - 非 rg 路径（递归列目录等）：按路径组件名精确匹配剪枝。
+const IGNORED_DIR_NAMES: &[&str] = &[
+    ".git",
+    ".svn",
+    ".hg",
+    "node_modules",
+    "vendor",
+    "target",
+    "build",
+    "dist",
+    "out",
+    "bin",
+    "obj",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist-newstyle",
+    ".cargo",
+    ".next",
+    ".nuxt",
+    ".vscode",
+    ".idea",
+    ".cache",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".terraform",
+    "coverage",
+];
+
+/// 由 [IGNORED_DIR_NAMES] 生成的 rg brace glob（进程内缓存）。
+fn rg_ignore_globs() -> &'static [String] {
+    use std::sync::OnceLock;
+    static GLOBS: OnceLock<Vec<String>> = OnceLock::new();
+    GLOBS.get_or_init(|| {
+        vec![format!(
+            "!**/{{{}}}/**",
+            IGNORED_DIR_NAMES.join(",")
+        )]
+    })
+}
+
+/// 路径组件名是否命中统一忽略名单（供非 rg 的递归遍历剪枝）。
+fn is_ignored_dir_name(name: &str) -> bool {
+    IGNORED_DIR_NAMES.contains(&name)
+}
+
+/// 用内置/系统 ripgrep 枚举文件名（`rg --files`），返回每行一个路径的文本。
+///
+/// - `pattern`：glob（如 `**/*.rs`、`*.toml`），裸 basename（`*.rs`）按
+///   gitignore 语义匹配任意层级（比旧 glob crate 的"仅根级"更符合直觉）；
+/// - `--hidden`：保留 .github/.env 等点文件（依赖垃圾目录由 [RG_IGNORE_GLOBS] 排除），
+///   .gitignore 忽略规则仍生效；
+/// - 调用方负责 canonicalize 越界校验与输出截断。
+///
+/// 返回 `Ok((stdout, stderr, exit_code))`；exit 1 = 无匹配（正常）。
+async fn ripgrep_list_files(
+    pattern: &str,
+    search_dir: &Path,
+) -> ToolResult<(String, String, i32)> {
+    let rg_program: std::ffi::OsString = resolve_bundled_ripgrep()
+        .map(|p| p.into_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("rg"));
+    let mut cmd = command_no_window(&rg_program);
+    cmd.arg("--files")
+        .arg("--color=never")
+        .arg("--hidden");
+    for g in rg_ignore_globs() {
+        cmd.arg("--glob").arg(g);
+    }
+    // 用户 glob 放在忽略名单之后：rg 后出现的 --glob 不能"复活"已被前面
+    // 排除的目录（ignore 优先级按首次匹配），保证黑名单不可被绕过。
+    //
+    // 注意：search_dir 是绝对路径时 rg 按绝对路径输出、--glob 也按完整
+    // 路径匹配，用户写的相对前缀 glob（`src/**/*.tsx`）会整体落空。
+    // 统一前置 `**/`（匹配零或多个路径段）把锚点放宽到任意层级，
+    // 裸 basename（`*.rs`）和自带 `**/` 前缀的写法保持原样。
+    let trimmed = pattern.trim_start_matches("./");
+    let user_glob = if trimmed.starts_with("**/") {
+        trimmed.to_string()
+    } else {
+        format!("**/{}", trimmed)
+    };
+    cmd.arg("--glob").arg(&user_glob);
+    cmd.arg(search_dir);
+
+    let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+        .await
+        .map_err(|_| {
+            ToolError::TimeoutError(format!(
+                "search_files timed out (60s) listing files for '{}'",
+                pattern
+            ))
+        })?
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "search_files".to_string(),
+            message: format!("ripgrep --files execution failed: {}", e),
+        })?;
+    let exit_code = output.status.code().unwrap_or(-1);
+    Ok((
+        crate::decode_output(&output.stdout),
+        crate::decode_output(&output.stderr),
+        exit_code,
+    ))
+}
+
 /// 解析 ripgrep 可执行文件路径：
 ///
 /// 优先级：
@@ -5193,15 +5358,115 @@ pub(crate) fn find_similar_files_deep(path: &Path, search_root: &str) -> Vec<Str
         normalize_path(path.parent().unwrap_or(std::path::Path::new(".")))
     };
 
-    // 深度优先遍历 search_base，收集文件名同名/相似候选
+    // v1.0.410：优先用内置 rg `--files` 一次性枚举（尊重 .gitignore + 统一
+    // 忽略名单、不跟随符号链接），替代原来 4 层手写 DFS；rg 不可用时回退 DFS。
     let mut results: Vec<String> = Vec::new();
-    // 记录已访问目录，防止符号链接回环
-    let mut visited = std::collections::HashSet::new();
-    find_similar_walk(&search_base, &stem, 0, &mut visited, &mut results);
+    let mut used_ripgrep = false;
+    if has_ripgrep() {
+        if let Some(files) = ripgrep_list_files_blocking(&search_base) {
+            used_ripgrep = true;
+            for f in files {
+                let Some(name_lower) = f.file_name().map(|s| s.to_string_lossy().to_lowercase())
+                else {
+                    continue;
+                };
+                if similar_candidate_matches(&name_lower, &stem) {
+                    let display = f.display().to_string();
+                    if !results.contains(&display) {
+                        results.push(display);
+                    }
+                }
+            }
+        }
+    }
+    if !used_ripgrep {
+        // 记录已访问目录，防止符号链接回环
+        let mut visited = std::collections::HashSet::new();
+        find_similar_walk(&search_base, &stem, 0, &mut visited, &mut results);
+    }
     // 越浅的目录优先，稳定排序后只保留前 3
     results.sort();
     results.truncate(3);
     results
+}
+
+/// read_file 路径纠错：候选文件名（已小写）是否与目标 stem 相似且扩展名有意义。
+///
+/// 规则与旧 [find_similar_walk] 完全一致（双向包含 + 扩展名白名单 + 隐藏文件
+/// 排除），抽成谓词供 rg 枚举路径与 DFS 兜底路径共用。
+fn similar_candidate_matches(file_name_lower: &str, stem: &str) -> bool {
+    if file_name_lower.starts_with('.') {
+        return false;
+    }
+    let name_stem = file_name_lower
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(file_name_lower);
+    if name_stem.is_empty() {
+        return false;
+    }
+    let stem_match = name_stem.contains(stem) || stem.contains(name_stem);
+    if !stem_match {
+        return false;
+    }
+    let ext = file_name_lower
+        .rsplit_once('.')
+        .map(|(_, e)| e)
+        .unwrap_or("");
+    matches!(
+        ext,
+        "php"
+            | "py"
+            | "js"
+            | "ts"
+            | "json"
+            | "yml"
+            | "yaml"
+            | "toml"
+            | "ini"
+            | "conf"
+            | "cfg"
+            | "env"
+            | "xml"
+            | "vue"
+            | "sql"
+            | "sh"
+            | "go"
+            | "rs"
+            | "java"
+    )
+}
+
+/// [ripgrep_list_files] 的同步版本：供 read_file 路径纠错等同步调用点使用，
+/// 返回全部文件路径；rg 缺失或执行失败返回 None 由调用方回退。
+fn ripgrep_list_files_blocking(search_base: &Path) -> Option<Vec<PathBuf>> {
+    let rg_program: PathBuf =
+        resolve_bundled_ripgrep().unwrap_or_else(|| PathBuf::from("rg"));
+    let mut cmd = std::process::Command::new(&rg_program);
+    cmd.arg("--files")
+        .arg("--color=never")
+        .arg("--hidden");
+    for g in rg_ignore_globs() {
+        cmd.arg("--glob").arg(g);
+    }
+    cmd.arg(search_base);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd.output().ok()?;
+    // exit 0 = 有结果，1 = 无结果（均正常）；其余视为失败回退
+    if !matches!(out.status.code(), Some(0) | Some(1)) {
+        return None;
+    }
+    let text = crate::decode_output(&out.stdout);
+    Some(
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(PathBuf::from)
+            .collect(),
+    )
 }
 
 /// 返回 path 最近（最深）存在的祖先目录（含 path 自身若为目录且存在）。
@@ -5250,46 +5515,8 @@ fn find_similar_walk(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_lowercase();
-        // 跳过隐藏文件（.env .gitignore .cneider 等）：其 stem 为空，
-        // 会因"任意字符串包含空串"而误匹配所有目标，污染建议列表。
-        if name.starts_with('.') {
-            continue;
-        }
-        let name_stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
-        // name_stem 为空时跳过（防御性处理，隐藏文件已在上方过滤）
-        if name_stem.is_empty() {
-            continue;
-        }
-        // 匹配规则：目标 stem 是候选 stem 的一部分，或候选 stem 是目标 stem 的一部分
-        let stem_match = name_stem.contains(stem) || stem.contains(name_stem);
-        if !stem_match {
-            continue;
-        }
-        let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-        // 仅对候选扩展名存在于白名单时纳入，减少误报
-        let interesting = matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "php"
-                | "py"
-                | "js"
-                | "ts"
-                | "json"
-                | "yml"
-                | "yaml"
-                | "toml"
-                | "ini"
-                | "conf"
-                | "cfg"
-                | "env"
-                | "xml"
-                | "vue"
-                | "sql"
-                | "sh"
-                | "go"
-                | "rs"
-                | "java"
-        );
-        if interesting {
+        // 匹配规则（双向包含 + 扩展名白名单 + 隐藏文件排除）与 rg 路径共用谓词
+        if similar_candidate_matches(&name, stem) {
             let display = entry.path().display().to_string();
             if !results.contains(&display) {
                 results.push(display);
@@ -5990,19 +6217,119 @@ async fn execute_search_files(
         )));
     }
 
-    // 构建完整的 glob 模式路径（glob crate 内部使用 / 分隔，不依赖平台）
+    // 构建完整的 glob 模式路径（glob crate 内部使用 / 分隔，不依赖平台）。
+    // 用归一化后的 pattern（反斜杠已转正斜杠），与 rg 分支保持一致。
     let full_pattern = {
         let dir_str = search_dir.to_string_lossy().replace('\\', "/");
-        format!("{}/{}", dir_str, pattern)
+        format!("{}/{}", dir_str, pattern_normalized)
     };
 
     // 获取 search_dir 的 canonicalize 路径用于结果过滤
     let canonical_search_root =
         std::fs::canonicalize(&search_dir).unwrap_or_else(|_| search_dir.clone());
 
-    // 使用 glob crate 搜索
+    // v1.0.410：文件名枚举主用内置 rg `--files`（尊重 .gitignore + 统一忽略
+    // 名单 + --hidden 保留点文件），旧 glob crate 全量遍历（不做任何忽略过滤、
+    // 大仓会扫穿 node_modules/target）仅在 rg 双失败时兜底。
+    let mut matched_files: Vec<String> = Vec::new();
+    let mut engine_note: String = String::new();
+    if has_ripgrep() {
+        match ripgrep_list_files(&pattern_normalized, &search_dir).await {
+            Ok((stdout, stderr, exit_code)) => {
+                if exit_code == 2 {
+                    return Err(ToolError::ExecutionFailed {
+                        tool: "search_files".to_string(),
+                        message: format!("ripgrep --files error: {}", stderr.trim()),
+                    });
+                }
+                for line in stdout.lines() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let path = PathBuf::from(line.trim());
+                    // 二次校验：canonicalize 结果路径，确保仍在 search_dir 内
+                    let canonical_path =
+                        std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if canonical_path.starts_with(&canonical_search_root) {
+                        matched_files.push(path.to_string_lossy().to_string());
+                    } else {
+                        tracing::warn!(
+                            "search_files 过滤越界结果: {:?} (canonical: {:?}, root: {:?})",
+                            path,
+                            canonical_path,
+                            canonical_search_root
+                        );
+                    }
+                }
+                if let Some(warn) = stderr.lines().find(|l| {
+                    let l = l.to_lowercase();
+                    l.contains("error") || l.contains("unrecognized")
+                }) {
+                    // rg 对陌生 glob 语法可能告警；不阻断结果，仅在输出末尾提示
+                    engine_note = format!("\n[rg note] {}", warn.trim());
+                }
+            }
+            Err(e) => {
+                // rg 执行异常（超时/进程失败）→ 退回 glob crate，保证可用性
+                tracing::warn!("ripgrep --files 失败，退回 glob crate: {}", e);
+                matched_files = filename_glob_fallback(
+                    &full_pattern,
+                    &canonical_search_root,
+                    &pattern_normalized,
+                )?;
+                engine_note = "\n[note] ripgrep unavailable, used built-in glob walker (no ignore filtering)".to_string();
+            }
+        }
+    } else {
+        matched_files = filename_glob_fallback(
+            &full_pattern,
+            &canonical_search_root,
+            &pattern_normalized,
+        )?;
+        engine_note = "\n[note] ripgrep unavailable, used built-in glob walker (no ignore filtering)".to_string();
+    }
+
+    let count = matched_files.len();
+    // v1.0.224：展示上限——`**/*` 类宽泛 pattern 在大项目可能命中数万文件，
+    // 全量 join 会撑爆上下文。最多展示 500 条并说明总数。
+    const MAX_SHOWN: usize = 500;
+    let result = if matched_files.is_empty() {
+        format!("no files match '{}'{}", pattern, engine_note)
+    } else if count > MAX_SHOWN {
+        format!(
+            "{} files found (showing first {}):\n{}\n... 还有 {} 个未展示，请用更精确的 pattern 缩小范围{}",
+            count,
+            MAX_SHOWN,
+            matched_files[..MAX_SHOWN].join("\n"),
+            count - MAX_SHOWN,
+            engine_note
+        )
+    } else {
+        format!(
+            "{} files found:\n{}{}",
+            count,
+            matched_files.join("\n"),
+            engine_note
+        )
+    };
+
+    Ok(ToolExecutionResult::success(
+        "search_files",
+        truncate_output_smart(&result, 50000),
+    ))
+}
+
+/// 文件名枚举的 glob crate 兜底路径（rg 不可用/执行失败时使用）。
+///
+/// 注意：glob crate 全量遍历且**不做忽略过滤**（会扫穿 node_modules/target），
+/// 仅作为无 rg 环境的保底；正常路径走 [ripgrep_list_files]。
+fn filename_glob_fallback(
+    full_pattern: &str,
+    canonical_search_root: &Path,
+    pattern_for_err: &str,
+) -> ToolResult<Vec<String>> {
     let mut matched_files = Vec::new();
-    match glob::glob(&full_pattern) {
+    match glob::glob(full_pattern) {
         Ok(paths) => {
             for entry in paths {
                 match entry {
@@ -6011,7 +6338,7 @@ async fn execute_search_files(
                         // 防止 glob 结果通过符号链接指向工作目录外
                         let canonical_path =
                             std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                        if canonical_path.starts_with(&canonical_search_root) {
+                        if canonical_path.starts_with(canonical_search_root) {
                             matched_files.push(path.to_string_lossy().to_string());
                         } else {
                             tracing::warn!(
@@ -6031,38 +6358,12 @@ async fn execute_search_files(
         Err(e) => {
             return Err(ToolError::ExecutionFailed {
                 tool: "search_files".to_string(),
-                message: format!("invalid glob pattern '{}': {}", pattern, e),
+                message: format!("invalid glob pattern '{}': {}", pattern_for_err, e),
             });
         }
     }
-
-    let count = matched_files.len();
-    // v1.0.224：展示上限——`**/*` 类宽泛 pattern 在大项目可能命中数万文件，
-    // 全量 join 会撑爆上下文。最多展示 500 条并说明总数。
-    const MAX_SHOWN: usize = 500;
-    let result = if matched_files.is_empty() {
-        format!("no files match '{}'", pattern)
-    } else if count > MAX_SHOWN {
-        format!(
-            "{} files found (showing first {}):\n{}\n... 还有 {} 个未展示，请用更精确的 pattern 缩小范围",
-            count,
-            MAX_SHOWN,
-            matched_files[..MAX_SHOWN].join("\n"),
-            count - MAX_SHOWN
-        )
-    } else {
-        format!("{} files found:\n{}", count, matched_files.join("\n"))
-    };
-
-    Ok(ToolExecutionResult::success(
-        "search_files",
-        truncate_output_smart(&result, 50000),
-    ))
+    Ok(matched_files)
 }
-
-// =============================================================================
-// 危险命令黑名单
-// =============================================================================
 
 /// 危险命令黑名单（子串匹配）
 ///
@@ -6674,10 +6975,26 @@ pub fn windows_shell_program() -> String {
 ///
 /// 注意：**破坏性命令**不在此处处理，由调用方先调用 `is_dangerous_command` 硬拦截后再进入本门。
 fn is_command_allowed(context: &ToolContext, command: &str) -> Result<(), String> {
-    // 白名单未配置 → 无限制，直接放行
-    let Some(allowed) = &context.allowed_commands else {
+    // v1.0.410：优先使用运行时热更白名单（set_config 即时生效），
+    // 句柄为 None 时回退启动时静态配置。
+    let override_allowed = match context.allowed_commands_override.read() {
+        Ok(g) => g.clone(),
+        Err(e) => e.into_inner().clone(),
+    };
+    let static_allowed = &context.allowed_commands;
+    let effective: Option<&Vec<String>> = match (&override_allowed, static_allowed) {
+        (Some(v), _) => Some(v),
+        (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+    // 白名单未配置（None）或为空列表 → 无限制，直接放行
+    // （空列表语义与启动时 allowed_commands.is_empty() → None 保持一致）
+    let Some(allowed) = effective else {
         return Ok(());
     };
+    if allowed.is_empty() {
+        return Ok(());
+    }
 
     // 会话级放行集（用户选择"本次允许"后写入）
     let session_allowed = match context.session_allowed_commands.read() {
@@ -8569,7 +8886,17 @@ fn list_directory_recursive<'a>(
                     rel: rel.clone(),
                 });
                 if recursive {
-                    list_directory_recursive(&entry.path(), &rel, depth + 1, true, items).await;
+                    // v1.0.410：递归时剪枝统一忽略名单（node_modules/target/.git 等），
+                    // 避免大仓递归列目录被依赖目录淹没；非递归单层列举不受影响。
+                    if is_ignored_dir_name(&name) {
+                        items.push(DirLine::Notice(format!(
+                            "已跳过忽略目录（依赖/构建产物）: {}",
+                            rel
+                        )));
+                    } else {
+                        list_directory_recursive(&entry.path(), &rel, depth + 1, true, items)
+                            .await;
+                    }
                 }
             } else {
                 items.push(DirLine::Item {
@@ -8638,8 +8965,9 @@ async fn execute_grep_with_ripgrep(
     }
     cmd.arg("-e").arg(pattern);
 
-    cmd.arg("--glob")
-       .arg("!**/{.git,.svn,.hg,node_modules,vendor,target,build,dist,out,bin,obj,.venv,venv,__pycache__,dist-newstyle,.cargo,.next}/**");
+    for g in rg_ignore_globs() {
+        cmd.arg("--glob").arg(g);
+    }
 
     if case_insensitive {
         cmd.arg("-i");
@@ -9372,6 +9700,7 @@ mod tests {
             skill_loader: None,
             output_callback: Arc::new(RwLock::new(None)),
             allowed_commands: None,
+            allowed_commands_override: Arc::new(RwLock::new(None)),
             session_allowed_commands: Arc::new(RwLock::new(std::collections::HashSet::new())),
             tool_timeouts: Default::default(),
             permission_rules: Default::default(),

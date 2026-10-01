@@ -1085,6 +1085,16 @@ pub enum AgentStreamEvent {
         issue_count: usize,
     },
 
+    /// 自动代码审查小结（v1.0.410：auto_review 全部维度完成后的汇总）。
+    ///
+    /// 与 Started/Completed 的逐维度状态不同，本事件承载最终 Markdown 小结，
+    /// 前端在对话流中渲染；同一份小结同时以 system 消息写入会话历史（回写），
+    /// 后续轮次模型可见。
+    ReviewSummary {
+        /// Markdown 审查小结
+        markdown: String,
+    },
+
     /// 简化分析开始
     SimplifyStarted {
         /// 目标文件路径
@@ -4764,6 +4774,42 @@ impl AgentLoop {
         }
     }
 
+    /// v1.0.410：触发 Observer 类生命周期 hook（fire-and-forget）。
+    ///
+    /// 用于 SubagentStart/SubagentStop/SessionStart/SessionStop/Stop/
+    /// TaskCompleted 等通知型事件：仅执行用户配置的命令、记录日志，
+    /// 其 proceed/reason 不影响主流程（与 PreToolUse/UserPromptSubmit 的
+    /// Gate 语义区分）。无 hook_manager / 无匹配 hook 时立即返回。
+    async fn notify_lifecycle_hook(&self, event: HookEvent, tool_name: Option<&str>) {
+        let Some(hook_manager) = self.state.hook_manager.as_ref() else {
+            return;
+        };
+        let context = HookContext {
+            event: event.clone(),
+            tool_name: tool_name.map(|s| s.to_string()),
+            tool_args: None,
+            tool_result: None,
+            user_input: None,
+            session_id: self.session_id.clone(),
+            file_path: None,
+            turn_iteration: None,
+            turn_stats: None,
+        };
+        let results = {
+            let hm = hook_manager.read().await;
+            hm.execute_hooks(event.clone(), &context).await
+        };
+        for r in &results {
+            if !r.proceed {
+                warn!(
+                    "{:?} hook 报告 proceed=false（Observer 事件，不阻断主流程）: {}",
+                    event,
+                    r.reason.as_deref().unwrap_or("")
+                );
+            }
+        }
+    }
+
     /// 设置 MCP 客户端列表
     ///
     /// 设置后，Agent Loop 可以调用 MCP 服务器提供的工具。
@@ -6952,7 +6998,11 @@ impl AgentLoop {
                     nesting_level: 0,
                 };
 
-                match manager
+                // v1.0.410：触发 SubagentStart 生命周期 hook（Observer）
+                let subagent_name = config.name.clone();
+                self.notify_lifecycle_hook(HookEvent::SubagentStart, Some(&subagent_name))
+                    .await;
+                let review_outcome = match manager
                     .execute(config, "请审查代码并报告发现的问题。".to_string())
                     .await
                 {
@@ -6969,7 +7019,11 @@ impl AgentLoop {
                             suggestions: vec![format!("审查子代理执行失败: {}", e)],
                         }
                     }
-                }
+                };
+                // v1.0.410：触发 SubagentStop 生命周期 hook（Observer）
+                self.notify_lifecycle_hook(HookEvent::SubagentStop, Some(&subagent_name))
+                    .await;
+                review_outcome
             } else {
                 // R9-IMPROVE-005 (AGENT-002): 没有子代理管理器时，此前返回 score:8 的空壳
                 // 结果，让前端显示虚假的"良好"评分，严重误导用户决策。改为返回 score:0 并
@@ -7013,22 +7067,128 @@ impl AgentLoop {
 
     /// 任务完成前自动代码审查（auto_review 配置开关，默认关）。
     ///
-    /// 借鉴 pi 的 ModeAgent/PlanCheck：任务产生最终答复前，自动触发 repo_map +
-    /// review 子代理校验，审查小结通过 ReviewStarted/ReviewCompleted 事件回写。
+    /// v1.0.410 起兑现设置描述的两个语义：
+    /// 1. **repo_map 阶段**——先用 git 工作区状态（未提交改动；若 auto_commit
+    ///    已提交则取最近一次提交）精确定位本轮变更文件，作为审查子代理作用域，
+    ///    非 git 仓库才回退全仓扫描，显著降低子代理 token 与耗时；
+    /// 2. **回写小结**——各维度结果汇总为 Markdown，经 `ReviewSummary` 事件
+    ///    在对话流展示，并以 system 消息写入会话历史（后续轮次模型可见）。
+    ///
     /// `auto_review` 关闭或未配置 SubagentManager 时不做任何事（避免额外成本）。
     async fn maybe_run_auto_review(&mut self) -> CoreResult<()> {
         if !self.config.auto_review || self.subagent_manager.is_none() {
             return Ok(());
         }
-        // 审查范围：对整个项目做定点校验（未跟踪修改文件时最稳妥）。
-        let file_paths: Option<Vec<String>> = None;
+        // v1.0.410：努力级别 Fast（快速模式）跳过详细验证，使"努力级别"设置真实影响行为
+        if self.config.agent_effort_level.skip_review() {
+            info!("agent_effort_level=fast：跳过自动代码审查");
+            return Ok(());
+        }
+
+        // ① repo_map：本轮变更文件清单
+        let changed = self.collect_changed_files_for_review().await;
+        let file_paths = if changed.is_empty() {
+            None
+        } else {
+            Some(changed.clone())
+        };
+
         let dimensions = vec![
             ReviewDimension::Security,
             ReviewDimension::Performance,
             ReviewDimension::Maintainability,
         ];
-        let _ = self.execute_review(dimensions, file_paths).await;
+        let results = self.execute_review(dimensions, file_paths).await?;
+
+        // ② 汇总 + 回写
+        if results.is_empty() {
+            return Ok(());
+        }
+        let markdown = format_review_summary(&results, &changed);
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::ReviewSummary {
+                markdown: markdown.clone(),
+            })
+            .await;
+        self.messages.push(ChatMessage::system(format!(
+            "【自动代码审查小结（auto_review，仅提示，不代表用户意见）】\n{}",
+            markdown
+        )));
+        info!(
+            "auto_review 完成：{} 个维度，小结已回写会话历史",
+            results.len()
+        );
         Ok(())
+    }
+
+    /// 收集本轮变更文件作为审查作用域（repo_map 的轻量实现）。
+    ///
+    /// 依次尝试：① `git status --porcelain` 未提交改动（含 untracked）；
+    /// ② 若为空（常见于 auto_commit 已提交），取最近一次提交
+    /// `git diff --name-only HEAD~1 HEAD`；都失败/非 git 仓库返回空 Vec
+    /// （调用方回退全仓审查）。结果去重并限制 30 个，避免 prompt 膨胀。
+    async fn collect_changed_files_for_review(&self) -> Vec<String> {
+        use tokio::process::Command;
+        #[cfg(target_os = "windows")]
+        fn setup_no_window(cmd: &mut Command) {
+            cmd.creation_flags(0x08000000);
+        }
+        #[cfg(not(target_os = "windows"))]
+        fn setup_no_window(_cmd: &mut Command) {}
+
+        async fn run_git(root: &std::path::Path, args: &[&str]) -> Option<String> {
+            let mut cmd = Command::new("git");
+            cmd.args(args)
+                .current_dir(root)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            setup_no_window(&mut cmd);
+            let out = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+                .await
+                .ok()?
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&out.stdout).to_string())
+        }
+
+        fn parse_porcelain(text: &str) -> Vec<String> {
+            text.lines()
+                .filter_map(|l| {
+                    // porcelain v1：前 2 列状态 + 空格 + 路径；rename 含 " -> "
+                    let path = l.get(3..)?.trim();
+                    let path = path.rsplit(" -> ").next().unwrap_or(path);
+                    if path.is_empty() {
+                        None
+                    } else {
+                        Some(path.to_string())
+                    }
+                })
+                .collect()
+        }
+
+        let mut files: Vec<String> = Vec::new();
+        if let Some(text) = run_git(&self.project_root, &["status", "--porcelain=v1"]).await {
+            files = parse_porcelain(&text);
+        }
+        if files.is_empty() {
+            if let Some(text) =
+                run_git(&self.project_root, &["diff", "--name-only", "HEAD~1", "HEAD"]).await
+            {
+                files = text
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+            }
+        }
+        files.sort();
+        files.dedup();
+        files.truncate(30);
+        files
     }
 
     /// 构建审查提示词
@@ -12884,6 +13044,11 @@ impl AgentLoop {
                         })
                         .await;
 
+                    // v1.0.410：需要用户审批 → Notification hook（Observer，
+                    // 可用于播放提示音/发外部通知，不参与审批准入判定）
+                    self.notify_lifecycle_hook(HookEvent::Notification, None)
+                        .await;
+
                     self.transition_to(AgentState::WaitingApproval, None);
                     return Ok(());
                 }
@@ -13106,6 +13271,14 @@ impl AgentLoop {
                     warn!("auto_review 执行失败: {}", e);
                 }
             }
+
+            // v1.0.410：补齐生命周期 hook——
+            // Stop：主代理最终响应已定稿（含 auto_review 收尾之后）；
+            // TaskCompleted：本轮任务交付完成。均为 Observer，不阻断。
+            // 仅在此"最终答复"分支触发，迭代中途的普通文本不会误触发。
+            self.notify_lifecycle_hook(HookEvent::Stop, None).await;
+            self.notify_lifecycle_hook(HookEvent::TaskCompleted, None)
+                .await;
 
             // Plan Mode：推理完成后如果有计划步骤，生成计划文件
             if self.config.plan_mode && !self.planned_steps.is_empty() {
@@ -19360,7 +19533,11 @@ impl AgentLoop {
         );
 
         // 执行子代理（v1.0.325：传入父会话路由器，保证鉴权/模型解析一致）
-        match manager
+        // v1.0.410：前后触发 SubagentStart/Stop 生命周期 hook（Observer）
+        let task_subagent_name = config.name.clone();
+        self.notify_lifecycle_hook(HookEvent::SubagentStart, Some(&task_subagent_name))
+            .await;
+        let task_outcome = match manager
             .execute_with_router(config, prompt.to_string(), self.router.clone())
             .await
         {
@@ -19374,22 +19551,22 @@ impl AgentLoop {
                     result.name, result.input_tokens_used, result.output_tokens_used
                 );
                 if result.success {
-                    Ok(cncoder_tools::types::ToolExecutionResult::success(
-                        "task",
-                        result.output,
-                    ))
+                    cncoder_tools::types::ToolExecutionResult::success("task", result.output)
                 } else {
-                    Ok(cncoder_tools::types::ToolExecutionResult::failure(
+                    cncoder_tools::types::ToolExecutionResult::failure(
                         "task",
                         result.error.unwrap_or_else(|| "子代理执行失败".to_string()),
-                    ))
+                    )
                 }
             }
-            Err(e) => Ok(cncoder_tools::types::ToolExecutionResult::failure(
+            Err(e) => cncoder_tools::types::ToolExecutionResult::failure(
                 "task",
                 format!("子代理执行错误: {}", e),
-            )),
-        }
+            ),
+        };
+        self.notify_lifecycle_hook(HookEvent::SubagentStop, Some(&task_subagent_name))
+            .await;
+        Ok(task_outcome)
     }
 
     /// 执行 run_subagents_parallel 工具（v1.0.316 新增）
@@ -19587,7 +19764,13 @@ impl AgentLoop {
         // 调用 execute_parallel 真正并行执行
         // v1.0.325：传入父会话路由器——此前子代理用启动期捕获的默认 provider，
         // 丢失 cookie 等鉴权，导致全部 401 失败。
-        match manager
+        // v1.0.410：整批前后触发 SubagentStart/Stop 生命周期 hook（Observer）
+        self.notify_lifecycle_hook(
+            HookEvent::SubagentStart,
+            Some("run_subagents_parallel"),
+        )
+        .await;
+        let parallel_outcome = match manager
             .execute_parallel_with_router(configs, self.router.clone())
             .await
         {
@@ -19673,16 +19856,22 @@ impl AgentLoop {
                     success_count, fail_count
                 ));
 
-                Ok(cncoder_tools::types::ToolExecutionResult::success(
+                cncoder_tools::types::ToolExecutionResult::success(
                     "run_subagents_parallel",
                     output,
-                ))
+                )
             }
-            Err(e) => Ok(cncoder_tools::types::ToolExecutionResult::failure(
+            Err(e) => cncoder_tools::types::ToolExecutionResult::failure(
                 "run_subagents_parallel",
                 format!("并行子代理执行错误: {}", e),
-            )),
-        }
+            ),
+        };
+        self.notify_lifecycle_hook(
+            HookEvent::SubagentStop,
+            Some("run_subagents_parallel"),
+        )
+        .await;
+        Ok(parallel_outcome)
     }
 
     /// 带重试的工具执行
@@ -22024,6 +22213,80 @@ fn truncate_str(s: &str, max_len: usize) -> String {
     } else {
         format!("{}...", s.chars().take(max_len).collect::<String>())
     }
+}
+
+/// 将各维度审查结果汇总为一段紧凑的 Markdown 小结（auto_review 回写用）。
+///
+/// - 每个维度一行评分 + 问题数；
+/// - 只展开 critical/high/medium 问题（low/info 仅计数），每维度最多 5 条，
+///   防止问题过多撑爆上下文；
+/// - `changed_files` 非空时在开头列出审查作用域。
+fn format_review_summary(results: &[ReviewResult], changed_files: &[String]) -> String {
+    let mut md = String::from("### 自动代码审查小结\n");
+    if changed_files.is_empty() {
+        md.push_str("> 作用域：未定位到本轮变更文件，已对全项目做只读审查（耗时/成本更高）\n");
+    } else {
+        md.push_str(&format!(
+            "> 作用域：本轮变更文件 {} 个（git 工作区/最近提交）\n",
+            changed_files.len()
+        ));
+    }
+
+    let mut total_real_issues = 0usize;
+    for r in results {
+        let serious = r
+            .issues
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.severity.to_lowercase().as_str(),
+                    "critical" | "high" | "medium"
+                )
+            })
+            .count();
+        total_real_issues += serious;
+        md.push_str(&format!(
+            "\n**{}**：评分 {}/10，问题 {} 个（严重/高/中 {}）\n",
+            r.dimension,
+            r.score,
+            r.issues.len(),
+            serious
+        ));
+        for issue in r
+            .issues
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.severity.to_lowercase().as_str(),
+                    "critical" | "high" | "medium"
+                )
+            })
+            .take(5)
+        {
+            let loc = match (&issue.file_path, issue.line_number) {
+                (Some(p), Some(n)) => format!("`{}:{}` ", p, n),
+                (Some(p), None) => format!("`{}` ", p),
+                _ => String::new(),
+            };
+            md.push_str(&format!(
+                "- [{}] {}{}",
+                issue.severity.to_uppercase(),
+                loc,
+                issue.description
+            ));
+            if let Some(fix) = &issue.fix_suggestion {
+                md.push_str(&format!("（建议：{}）", fix));
+            }
+            md.push('\n');
+        }
+    }
+
+    if total_real_issues == 0 {
+        md.push_str("\n未发现严重/高/中等级问题。");
+    } else {
+        md.push_str("\n请在交付前确认以上问题；如需修复可直接要求处理。");
+    }
+    md
 }
 
 /// 从子代理输出中解析审查结果

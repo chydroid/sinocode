@@ -679,6 +679,43 @@ const FileChangeRow = memo(function FileChangeRow({
   );
 });
 
+/// v1.0.410：自动代码审查小结卡片（auto_review 回写）。
+/// 默认展开——用户主动开启该功能，结论应直接可见；可折叠收起。
+const ReviewSummaryCard = memo(function ReviewSummaryCard({
+  item,
+}: {
+  item: ChatDisplayItem & { type: "review_summary" };
+}) {
+  const [open, setOpen] = useState(true);
+  return (
+    <div className="flex flex-col items-start max-w-[92%]">
+      <div className="w-full border border-accent/40 rounded bg-accent/5">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="w-full flex items-center gap-2 px-3 py-2 text-xs text-accent hover:bg-accent/10 rounded"
+          aria-expanded={open}
+        >
+          <span
+            className={`inline-block transition-transform text-[8px] ${open ? "rotate-90" : ""}`}
+            aria-hidden
+          >
+            ▶
+          </span>
+          <span className="font-medium">自动代码审查小结（交付前只读校验）</span>
+        </button>
+        {open && (
+          <div className="border-t border-accent/30 px-3 py-2">
+            <div className="text-xs text-text-secondary max-h-96 overflow-auto">
+              <MarkdownContent content={item.body} />
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
 const CompactionSummaryCard = memo(function CompactionSummaryCard({
   item,
 }: {
@@ -1835,6 +1872,10 @@ const MessageItem = memo(
       case "compaction_summary": {
         // 压缩摘要独立卡片：默认折叠，点击展开查看压缩前进展与已读/已修改文件
         return <CompactionSummaryCard item={item} />;
+      }
+      case "review_summary": {
+        // v1.0.410：自动代码审查小结卡片，默认展开
+        return <ReviewSummaryCard item={item} />;
       }
       case "process_collapse": {
         // v1.0.343：展开状态提升到 ChatPanel 层（processExpanded / onToggleProcessExpand），

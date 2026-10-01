@@ -1610,6 +1610,9 @@ impl ReplSession {
                     AgentStreamEvent::ReviewCompleted { dimension, score, issue_count } => {
                         println!("📋 审查完成: {} (评分: {}/10, 问题: {} 个)", dimension, score, issue_count);
                     }
+                    AgentStreamEvent::ReviewSummary { markdown } => {
+                        println!("\n{}\n", markdown);
+                    }
                     AgentStreamEvent::SimplifyStarted { file_path } => {
                         println!("🔧 简化分析: {} ...", file_path);
                     }
@@ -3690,6 +3693,7 @@ fn create_executor(
         skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime))),
         output_callback: Arc::new(StdRwLock::new(None)),
         allowed_commands: None,
+        allowed_commands_override: Arc::new(StdRwLock::new(None)),
         session_allowed_commands: Arc::new(StdRwLock::new(std::collections::HashSet::new())),
         tool_timeouts: Default::default(),
         permission_rules: load_permission_rules_with_settings(Path::new(project_dir)),

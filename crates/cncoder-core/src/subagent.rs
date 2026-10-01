@@ -595,8 +595,12 @@ pub struct SubagentManager {
     blackboard: Arc<SharedBlackboard>,
     /// Fork 模式 worker 可执行文件路径（None 时使用当前进程 exe）
     worker_command: Option<std::path::PathBuf>,
-    /// 最大并发子代理数
-    max_concurrent: usize,
+    /// 最大并发子代理数。
+    ///
+    /// v1.0.410：改为 `Arc<AtomicUsize>`——管理器常被 `Arc` 共享给 GUI/多轮 agent，
+    /// 普通 `usize` 无法在 `Arc<SubagentManager>` 上热改；用原子计数后
+    /// 「设置 → 努力级别」切换并发度即时生效，derive 的副本共享同一份。
+    max_concurrent: Arc<std::sync::atomic::AtomicUsize>,
     /// 当前嵌套深度
     current_nesting_depth: Arc<std::sync::atomic::AtomicU32>,
 }
@@ -660,7 +664,9 @@ impl SubagentManager {
             default_model,
             blackboard: Arc::new(SharedBlackboard::new()),
             worker_command: None,
-            max_concurrent: MAX_CONCURRENT_AGENTS,
+            max_concurrent: Arc::new(std::sync::atomic::AtomicUsize::new(
+                MAX_CONCURRENT_AGENTS,
+            )),
             current_nesting_depth: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
     }
@@ -677,9 +683,27 @@ impl SubagentManager {
     }
 
     /// 设置最大并发子代理数
-    pub fn with_max_concurrent(mut self, max: usize) -> Self {
-        self.max_concurrent = max.min(MAX_CONCURRENT_AGENTS);
+    pub fn with_max_concurrent(self, max: usize) -> Self {
+        self.max_concurrent.store(
+            max.clamp(1, MAX_CONCURRENT_AGENTS),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self
+    }
+
+    /// v1.0.410：运行时调整最大并发子代理数（供 GUI 按 agent_effort_level 热切换）。
+    /// 取 `&self`，故在 `Arc<SubagentManager>` 上可直接调用；
+    /// 仍受硬上限 [`MAX_CONCURRENT_AGENTS`] 约束，0 会被抬到 1。
+    pub fn set_max_concurrent(&self, max: usize) {
+        self.max_concurrent.store(
+            max.clamp(1, MAX_CONCURRENT_AGENTS),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// 当前最大并发子代理数
+    pub fn max_concurrent(&self) -> usize {
+        self.max_concurrent.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 派生一个共享全部运行时句柄（executor/活跃表/黑板/令牌深度）、但替换路由器的
@@ -694,7 +718,7 @@ impl SubagentManager {
             default_model: self.default_model.clone(),
             blackboard: self.blackboard.clone(),
             worker_command: self.worker_command.clone(),
-            max_concurrent: self.max_concurrent,
+            max_concurrent: self.max_concurrent.clone(),
             current_nesting_depth: self.current_nesting_depth.clone(),
         }
     }
@@ -728,7 +752,7 @@ impl SubagentManager {
     /// 检查是否可以创建新的子代理（检查并行数限制）
     pub async fn can_create_agent(&self) -> bool {
         let active = self.active_agents.read().await;
-        active.len() < self.max_concurrent
+        active.len() < self.max_concurrent()
     }
 
     /// 检查嵌套深度是否合法
@@ -779,10 +803,11 @@ impl SubagentManager {
         // 检查并行数限制
         {
             let agents = self.active_agents.read().await;
-            if agents.len() >= self.max_concurrent {
+            let max_concurrent = self.max_concurrent();
+            if agents.len() >= max_concurrent {
                 return Err(CoreError::Internal(format!(
                     "已达到最大并行子代理数限制 ({})，无法创建新的子代理 [{}]",
-                    self.max_concurrent, id
+                    max_concurrent, id
                 )));
             }
         }
@@ -957,15 +982,16 @@ impl SubagentManager {
         }
 
         // 检查并行数限制，计算可用槽位
+        let max_concurrent = self.max_concurrent();
         let available_slots = {
             let agents = self.active_agents.read().await;
-            self.max_concurrent.saturating_sub(agents.len())
+            max_concurrent.saturating_sub(agents.len())
         };
 
         if available_slots == 0 {
             return Err(CoreError::Internal(format!(
                 "已达到最大并行子代理数限制 ({})，无法创建新的子代理",
-                self.max_concurrent
+                max_concurrent
             )));
         }
 
@@ -977,7 +1003,7 @@ impl SubagentManager {
             return Err(CoreError::Internal(format!(
                 "请求 {} 个子代理但当前只有 {} 个可用槽位（并发上限 {}），\
                  请分批执行：每次最多派 {} 个，第一批跑完再派下一批。",
-                total, available_slots, self.max_concurrent, available_slots,
+                total, available_slots, max_concurrent, available_slots,
             )));
         }
 
@@ -1024,7 +1050,7 @@ impl SubagentManager {
             // 修复：传递原 manager 的 worker_command，避免并行执行时
             // 回退到 current_exe() 推导路径导致 Fork 模式启动失败
             let worker_command = self.worker_command.clone();
-            let max_concurrent = self.max_concurrent;
+            let max_concurrent = self.max_concurrent.clone();
             let current_nesting_depth = self.current_nesting_depth.clone();
 
             join_set.spawn(async move {
@@ -4314,7 +4340,7 @@ mod tests {
     fn test_with_max_concurrent_capped() {
         let manager = create_test_manager();
         let custom_manager = manager.with_max_concurrent(10);
-        assert_eq!(custom_manager.max_concurrent, 4); // 应被限制在 MAX_CONCURRENT_AGENTS 以内
+        assert_eq!(custom_manager.max_concurrent(), 4); // 应被限制在 MAX_CONCURRENT_AGENTS 以内
     }
 
     #[test]

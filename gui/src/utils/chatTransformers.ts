@@ -89,6 +89,11 @@ export type ChatDisplayItem = (
   | { type: "task_summary"; id?: number }
   | { type: "iteration_progress"; content: string; current: number; max: number }
   | {
+      // v1.0.410：自动代码审查小结卡片（auto_review 回写），body 为 Markdown
+      type: "review_summary";
+      body: string;
+    }
+  | {
       // 压缩摘要独立卡片（借鉴 pi-app TimelineSummary）：压缩前进展、已读/已改文件分层展示
       type: "compaction_summary";
       header: string;
@@ -832,6 +837,14 @@ export function rebuildDisplayItemsFromEvents(
       case "simplify_completed":
         flushAssistant();
         break;
+      case "review_summary": {
+        flushAssistant();
+        const reviewMd = (event.markdown || "").trim();
+        if (reviewMd) {
+          items.push({ type: "review_summary", body: reviewMd });
+        }
+        break;
+      }
       case "compaction":
         // 压缩摘要独立卡片：把压缩前进展以可折叠方式告知用户，
         // 避免"压缩后任务无端中断/不可见"（借鉴 pi-app TimelineSummary）
@@ -1298,6 +1311,14 @@ export function appendEvents(
       case "simplify_completed":
         flushStreaming();
         break;
+      case "review_summary": {
+        flushStreaming();
+        const reviewMd = (event.markdown || "").trim();
+        if (reviewMd) {
+          newItems.push({ type: "review_summary", body: reviewMd });
+        }
+        break;
+      }
       case "compaction":
         flushStreaming();
         pushCompactionItem(newItems, event);

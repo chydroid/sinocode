@@ -601,15 +601,18 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "description": "[文件名] glob 如 **/*.rs"},
-                    "path": {"type": "string", "description": "搜索根目录"},
-                    "content": {"type": "string", "description": "[内容] ripgrep 正则"},
-                    "case_insensitive": {"type": "boolean", "description": "内容搜索忽略大小写", "default": false}
+                    "pattern": {"type": "string", "description": "[文件名模式] glob，如 **/*.rs、*.toml、src/**/*.ts；裸 *.rs 匹配任意层级同名文件"},
+                    "path": {"type": "string", "description": "搜索根目录（默认工作目录）"},
+                    "content": {"type": "string", "description": "[内容模式] ripgrep 正则；提供时切换为内容搜索，pattern 不再必需"},
+                    "grep": {"type": "string", "description": "content 的别名（兼容）"},
+                    "file_pattern": {"type": "string", "description": "[内容模式] 只在匹配此 glob 的文件内搜索，如 **/*.rs；别名 include/glob"},
+                    "case_insensitive": {"type": "boolean", "description": "内容搜索忽略大小写（-i）", "default": false}
                 }
             }))
-            .with_system_prompt_snippet("glob 找文件 / ripgrep 搜内容；不知道改哪个文件时先定位")
+            .with_system_prompt_snippet("glob 找文件 / ripgrep 搜内容（内置 ripgrep，自动忽略 .git/node_modules/target 等并尊重 .gitignore）；不知道改哪个文件时先定位")
             .with_usage_guidelines([
-                "结果过多时加 path 限定目录，避免全仓库扫描"
+                "结果过多时加 path 限定目录、或用 file_pattern 限定文件类型，避免全仓库扫描",
+                "内容模式正则非法时会自动按字面量重试，无需自行转义"
             ]),
         )?;
 

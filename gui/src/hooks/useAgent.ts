@@ -34,6 +34,7 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     | "plan_rejected"
     | "review_started"
     | "review_completed"
+    | "review_summary"
     | "simplify_started"
     | "simplify_completed"
     | "command_output"
@@ -359,6 +360,11 @@ export function useAgent() {
             break;
           case "review_completed":
             // 维度串行执行：completed 到达即当前维度审查结束
+            setActiveReview(null);
+            push(streamEvent);
+            break;
+          case "review_summary":
+            // v1.0.410：全部维度完成后的 Markdown 小结（回写对话流）
             setActiveReview(null);
             push(streamEvent);
             break;

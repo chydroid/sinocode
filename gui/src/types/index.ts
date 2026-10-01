@@ -311,6 +311,8 @@ export interface AgentStreamEvent {
   dimension?: string;
   score?: number;
   issue_count?: number;
+  // ReviewSummary（v1.0.410）：auto_review 全部维度完成后的 Markdown 小结
+  markdown?: string;
 }
 
 // 搜索会话请求

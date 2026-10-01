@@ -315,15 +315,31 @@ impl LazyUserMcpHub {
         }
     }
 
-    /// 启动后台回收任务：每 20s 扫描，空闲超时（或进程已死亡）则自动停用。
+    /// 回收任务主循环：每 20s 扫描，空闲超时（或进程已死亡）则自动停用。
+    ///
+    /// 调用方负责用"正确的 runtime"派发本 future：
+    /// - CLI / 普通 tokio 上下文：用 [`Self::spawn_reaper`]（内部 tokio::spawn）；
+    /// - Tauri setup 同步闭包：**没有 Tokio reactor guard**，必须用
+    ///   `tauri::async_runtime::spawn(async move { hub.reap_loop(..).await })`，
+    ///   否则 `tokio::spawn` 会因 "there is no reactor running" 直接 panic
+    ///   （实测表现为 GUI 打开即闪退）。
+    pub async fn reap_loop(
+        self: Arc<Self>,
+        registry: Arc<ToolRegistry>,
+        clients: SharedMcpClients,
+    ) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            self.reap_once(&registry, &clients).await;
+        }
+    }
+
+    /// 在 Tokio runtime 内启动后台回收任务（CLI / 测试用）。
+    ///
+    /// Tauri setup 中请改用 [`Self::reap_loop`] + tauri::async_runtime::spawn。
     pub fn spawn_reaper(self: &Arc<Self>, registry: Arc<ToolRegistry>, clients: SharedMcpClients) {
         let hub = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(20)).await;
-                hub.reap_once(&registry, &clients).await;
-            }
-        });
+        tokio::spawn(hub.reap_loop(registry, clients));
     }
 
     /// 单次回收扫描（独立函数便于测试）

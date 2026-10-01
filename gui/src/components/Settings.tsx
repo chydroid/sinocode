@@ -3106,6 +3106,12 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       case "server":
         return (
           <div className="space-y-5">
+            <div className="rounded border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-text-secondary leading-relaxed">
+              此地址/端口仅对独立的 <code className="px-1 py-0.5 rounded bg-border/30">cncoder-server</code> 进程生效，
+              GUI 桌面应用本身不内置也不启动 HTTP 服务。修改后需自行运行
+              <code className="px-1 py-0.5 rounded bg-border/30 mx-1">cncoder-server</code>
+              并重启该进程，配置不会影响当前 GUI 窗口。
+            </div>
             <SettingField
               label="监听地址"
               description="服务器监听的地址"
@@ -3578,7 +3584,10 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     <li><strong className="text-accent">agent</strong> — 启动子智能体处理，适合复杂自动化任务</li>
                   </ul>
                   <p>
-                    <strong>可用事件：</strong>PreToolUse（工具调用前）、PostToolUse（工具调用后）、UserPromptSubmit（用户提交）、SessionStart/Stop（会话启停）、Stop（会话结束）、SubagentStart/Stop（子智能体启停）、TaskCompleted（任务完成）、PreCompact（压缩前）、PreCheckpoint（检查点前）、PostRewind（回滚后）、Notification（系统通知）
+                    <strong>可用事件：</strong>PreToolUse（工具调用前）、PostToolUse（工具调用后）、UserPromptSubmit（用户提交）、SessionStart/Stop（会话启停/切换）、Stop（本轮响应结束）、SubagentStart/Stop（子智能体启停）、TaskCompleted（任务完成）、PreCompact（压缩前）、PostRewind（回滚后）、Notification（等待审批等通知）
+                  </p>
+                  <p className="text-text-tertiary text-[11px]">
+                    注：PreCheckpoint（检查点前）事件当前版本暂未触发，配置后不会执行；其余事件均已在对应时机真实触发。
                   </p>
                   <p className="text-text-tertiary text-[11px]">
                     提示：切换下方的事件类型时，命令输入框会自动填充对应的 PowerShell 示例，你可以直接修改使用。
@@ -3748,7 +3757,11 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   void invoke('set_config', { key, value: String(value) });
                   setConfig((prev) => prev ? { ...prev, [key]: value } : prev);
                 }}
-                onSave={async () => { await invoke('save_config'); }}
+                onSave={async () => {
+                  // v1.0.410：字段已通过 onFieldChange → set_config 即时持久化，
+                  // 后端无 save_config 命令（旧实现点击会 reject 且未 catch）。
+                  // 这里保留接口供"发送测试消息"前 await，直接返回即可。
+                }}
               />
             </div>
           </div>

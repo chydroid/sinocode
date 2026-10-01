@@ -1,3 +1,26 @@
+## [CLI/GUI 1.0.410] - 2026-10-01
+
+### Summary of changes
+
+- **紧急修复 1.0.409 打开即闪退**。根因：409 在 Tauri setup 同步闭包里直接 `tokio::spawn` MCP 空闲回收任务，该处没有 Tokio reactor guard，启动即 panic（"there is no reactor running"）。拆分为 `LazyUserMcpHub::reap_loop`（async 循环）+ `spawn_reaper`（CLI/测试用），GUI 改为 `tauri::async_runtime::spawn`；顺带修正 `is_alive` 需要 `&mut self` 的锁写法。
+
+- **ripgrep 搜索体系化（文件名/目录/相似文件全部走 rg，统一忽略规则）**，解决 409「只有内容搜索用 rg、文件名 glob 用 glob crate 全量遍历扫穿 node_modules/target」的割裂：
+  - cncoder-tools 新增唯一忽略名单 `IGNORED_DIR_NAMES`（26 项：.git/node_modules/vendor/target/build/dist/.venv/__pycache__/.next 等），`rg --files --hidden` 配合单条 brace glob `!**/{...}/**` 统一过滤；用户 glob 在黑名单之后追加、不能复活黑名单目录。
+  - search_files 文件名分支改用 rg 枚举（60s 超时、CREATE_NO_WINDOW、保留越界 canonicalize 校验、空/超 500 条三分支输出附引擎说明），无 rg 或失败回退原 glob 逻辑；list_directory 递归遇忽略目录剪枝并给 Notice；find_similar_files_deep 从 4 层手写 DFS 改为 rg 全量枚举 + 双向包含/19 扩展名白名单谓词，DFS 路径共用同一谓词。schema 补暴露 file_pattern（别名 include/glob）与 grep 参数。实测 `*.rs` 219 个文件、target/.git 污染为 0。
+
+- **设置面板真实性审计修复**：
+  - **扩展思考开关/深度不再被状态栏覆盖**：AppState 思考级别启动时从配置初始化（旧码硬编码 Medium，且每轮发消息无条件覆盖，导致设置页关闭思考/改深度下一轮被重置）；设置页改动即时同步运行时级别，状态栏手动切换同步落盘。
+  - **努力级别（快速/标准/高级/超级）接入真实行为**：快速模式跳过自动代码审查（skip_review）；子代理并发度随级别热切换（快速 1 串行 / 标准 3 / 高级·超级 4 硬上限，SubagentManager 改 Arc&lt;AtomicUsize&gt; 支持 Arc 共享下热更新）。
+  - **命令白名单 allowed_commands 热生效**：新增执行器白名单热更句柄，设置页修改与配置文件热重载均即时同步（旧实现仅启动读取、需重启）；空列表语义统一为"不限制"。
+  - **飞书分区死按钮**：其保存调用的 `save_config` 后端命令并不存在（点击 reject 且未 catch）；字段本就经 set_config 即时持久化，已改为无操作占位。
+  - **服务器设置**：补说明——host/port 仅对独立 cncoder-server 进程生效，GUI 不内置 HTTP 服务，避免误导。
+
+- **auto_review 结果回写**：此前三维度审查真实执行但结果被 `let _ =` 丢弃。现以本轮 git 变更文件（porcelain，auto_commit 后回退最近一次提交 diff，非 git/空则全仓）为作用域，汇总为 Markdown 小结：CLI 直接打印，GUI 对话流新增「自动代码审查小结」卡片（默认展开、可折叠），并以 system 消息写入会话历史供后续轮次参考；新增 ReviewSummary 事件全链路（core/CLI/GUI 事件桥/前端转换层/渲染）。
+
+- **Hooks 生命周期事件补齐触发点**：旧版 UI 暴露 13 个事件但过半永不触发。本版新增真实触发：SubagentStart/SubagentStop（审查/任务/并行子代理前后）、SessionStart/SessionStop（新建/恢复/切换会话，GUI 经插件 runtime fire-and-forget）、Stop 与 TaskCompleted（最终响应收尾）、Notification（等待审批时）、PostRewind（三类检查点/轮次回滚成功后）；仅 PreCheckpoint（Gate 语义，需检查点创建同步点）暂未接入，已在设置页明确标注。
+
+- **验证**：cncoder-tools / cncoder-core / cncoder-gui debug 编译通过（409 闪退修复后 debug 版启动存活验证通过）；发布前完成 workspace 测试、clippy、前端 tsc + vite build。
+
 ## [CLI/GUI 1.0.409] - 2026-10-01
 
 ### Summary of changes
