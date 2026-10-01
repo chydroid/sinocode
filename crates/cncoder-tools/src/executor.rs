@@ -575,8 +575,9 @@ impl ToolExecutor {
             permission_rules,
             result_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             result_cache_capacity: 64,
-            schema_validator:
-                crate::validation::SchemaValidator::with_policy(param_validation_policy),
+            schema_validator: crate::validation::SchemaValidator::with_policy(
+                param_validation_policy,
+            ),
         }
     }
 
@@ -2151,35 +2152,34 @@ impl ToolExecutor {
     /// 随对应工具下线移除——这些工具名在 execute() 入口已被
     /// resolve_tool_name 改写到 run_command（不可逆，不入撤销栈）。
     async fn capture_undo_action(&self, tool_name: &str, args: &serde_json::Value) {
-        let action =
-            match tool_name {
-                "edit_file" => {
-                    let file_path = args.get("file_path").and_then(|v| v.as_str());
-                    let old_str = args.get("old_str").and_then(|v| v.as_str());
-                    let new_str = args.get("new_str").and_then(|v| v.as_str());
-                    match (file_path, old_str, new_str) {
-                        (Some(fp), Some(old), Some(new)) => Some(UndoAction::EditFile {
-                            file_path: fp.to_string(),
-                            old_str: old.to_string(),
-                            new_str: new.to_string(),
-                        }),
-                        _ => None,
-                    }
+        let action = match tool_name {
+            "edit_file" => {
+                let file_path = args.get("file_path").and_then(|v| v.as_str());
+                let old_str = args.get("old_str").and_then(|v| v.as_str());
+                let new_str = args.get("new_str").and_then(|v| v.as_str());
+                match (file_path, old_str, new_str) {
+                    (Some(fp), Some(old), Some(new)) => Some(UndoAction::EditFile {
+                        file_path: fp.to_string(),
+                        old_str: old.to_string(),
+                        new_str: new.to_string(),
+                    }),
+                    _ => None,
                 }
-                "write_file" => {
-                    let file_path = args.get("file_path").and_then(|v| v.as_str());
-                    if let Some(fp) = file_path {
-                        let original_content = self.read_file_for_undo(fp).await;
-                        Some(UndoAction::WriteFile {
-                            file_path: fp.to_string(),
-                            original_content,
-                        })
-                    } else {
-                        None
-                    }
+            }
+            "write_file" => {
+                let file_path = args.get("file_path").and_then(|v| v.as_str());
+                if let Some(fp) = file_path {
+                    let original_content = self.read_file_for_undo(fp).await;
+                    Some(UndoAction::WriteFile {
+                        file_path: fp.to_string(),
+                        original_content,
+                    })
+                } else {
+                    None
                 }
-                _ => None,
-            };
+            }
+            _ => None,
+        };
 
         if let Some(action) = action {
             // R12-DEEP-011: 修复嵌套锁。原实现在持有 undo_stack 锁的同时获取
@@ -3306,33 +3306,17 @@ fn format_parameters_summary(parameters: &serde_json::Value) -> String {
 // =============================================================================
 
 /// 根据工具名称分发到对应的执行函数
-///
-/// v1.0.199：git_* 工具的失败结果统一做友好化后处理——非 git 仓库等常见场景
-/// 原样透传 git 的 stderr（含整页 usage 帮助文本，数千字符白白消耗上下文），
-/// 现检测特征串转为一句明确中文提示 + 可操作建议。
-///
-/// v1.0.224：git/gh 专用工具纳入命令白名单（与 run_command 同一策略）。
 async fn match_tool_and_execute(
     tool_name: &str,
     args: &serde_json::Value,
     context: &ToolContext,
     executor: &ToolExecutor,
 ) -> ToolResult<ToolExecutionResult> {
-    // v1.0.224：git/gh 专用工具纳入命令白名单体系。用户配置 allowed_commands 后，
-    // run_command 受限的同时专用工具也必须走同一策略，防止绕过白名单
-    // （如白名单不含 git 时仍可通过 git_push 推送代码）。
-    if tool_name.starts_with("git_") {
-        check_process_whitelist(context, "git", tool_name)?;
-    } else if tool_name == "create_pull_request" {
-        check_process_whitelist(context, "gh", tool_name)?;
-    }
-
     let result = match_tool_and_execute_inner(tool_name, args, context, executor).await;
 
-    // Then-Run（SoL-Pi Action Fusion）：edit_file / write_file / apply_patch 成功后，
-    // 如果 args.then_run 提供了 follow-up 命令，自动执行并合并到同一个 observation 返回。
-    // 省一个模型 round-trip（edit 完通常就是跑 cargo test / npm run build）。
-    let result = match result {
+    // then_run：edit_file / write_file 成功后自动执行 args.then_run 中的跟进命令，
+    // 合并到同一 observation，省一个 round-trip（编辑后常需跑测试/构建）。
+    match result {
         Ok(mut res) if res.success => {
             if matches!(tool_name, "edit_file" | "write_file" | "apply_patch")
                 && args.get("then_run").is_some()
@@ -3351,42 +3335,7 @@ async fn match_tool_and_execute(
             Ok(res)
         }
         other => other,
-    };
-
-    if tool_name.starts_with("git_") {
-        if let Ok(r) = &result {
-            if !r.success {
-                if let Some(err_msg) = &r.error {
-                    if let Some(friendly) = friendly_git_error(err_msg) {
-                        return Ok(ToolExecutionResult::failure(tool_name, friendly));
-                    }
-                }
-            }
-        }
     }
-    result
-}
-
-/// 检测 git 命令 stderr 是否属于"非 git 仓库"等常见场景，返回友好中文提示。
-/// 命中则返回 Some(提示)；否则返回 None（保留原始错误）。
-fn friendly_git_error(err_output: &str) -> Option<String> {
-    let lower = err_output.to_lowercase();
-    if lower.contains("not a git repository") {
-        return Some(
-            "当前工作目录不是 Git 仓库（未找到 .git）。请用 run_command 执行 `git init` 初始化，\
-             或确认项目根目录设置正确；若只是想查看文件内容可用 read_file，定位代码用 search_files。"
-                .to_string(),
-        );
-    }
-    if lower.contains("does not have any commits yet")
-        || lower.contains("does not have any commits")
-    {
-        return Some("仓库尚无任何提交（首次 commit 前无日志/差异可查）。请用 run_command 执行 `git add` 与 `git commit`。".to_string());
-    }
-    if lower.contains("bad revision") || lower.contains("unknown revision") {
-        return Some("引用的提交/分支不存在。请用 run_command 执行 `git log` / `git branch` 确认可用的提交与分支名。".to_string());
-    }
-    None
 }
 
 /// 读取本地保留的完整工具结果（B1，对齐 Reasonix `session_tool_result`）
@@ -3895,8 +3844,6 @@ fn get_new_str_arg(args: &serde_json::Value) -> ToolResult<&str> {
             message: "缺少必需参数 new_str (或 new_string)".to_string(),
         })
 }
-
-
 
 /// pattern / query / search alias (search tools)
 ///
@@ -5247,11 +5194,9 @@ async fn execute_write_file(
     ))
 }
 
-/// 执行 edit_file：编辑文件（查找替换）
-///
-/// 参数: file_path (必须), old_str (必须), new_str (必须), start_line (可选)
-/// old_str 必须唯一匹配，否则报错
-/// 精确匹配失败时尝试缩进无关的模糊匹配
+/// edit_file：查找替换。
+/// 匹配优先级：① 逐字精确 ② 行尾容忍（LF/CRLF） ③ 整行空白容忍（区分大小写，
+/// 保留命中行原缩进）。多处命中：start_line ±5 行消歧，或 replace_all=true 全换。
 async fn execute_edit_file(
     args: &serde_json::Value,
     context: &ToolContext,
@@ -5260,9 +5205,6 @@ async fn execute_edit_file(
     let old_str = match get_old_str_arg(args) {
         Ok(v) => v,
         Err(e) => {
-            // R-v1.0.312：缺 old_str 时，若本会话从未 read_file 过该文件，则在错误中追加
-            // "先读后改"确定性指引，引导模型先 read_file 拿到真实内容再复制精确的 old_str，
-            // 避免在未读到真实内容下反复盲猜重试。
             let err = match (e, resolve_path(file_path, context)) {
                 (ToolError::InvalidArguments { tool, message }, Ok(full_path))
                     if message.starts_with("缺少必需参数 old_str")
@@ -5278,62 +5220,48 @@ async fn execute_edit_file(
             return Err(err);
         }
     };
-
-    // 检查 old_str 是否为空字符串
     if old_str.is_empty() {
         return Err(ToolError::InvalidArguments {
             tool: "edit_file".to_string(),
-            message:
-                "old_str 不能为空字符串。如果要插入内容，请使用 write_file 工具或在指定位置后插入。"
-                    .to_string(),
-        });
-    }
-
-    let new_str = get_new_str_arg(args)?;
-
-    // 借鉴 jcode edit：old_str 与 new_str 相同时拒绝无意义编辑
-    if old_str == new_str {
-        return Err(ToolError::InvalidArguments {
-            tool: "edit_file".to_string(),
-            message: "old_str 与 new_str 相同，编辑无意义。请确认要替换的内容是否正确。"
+            message: "old_str 不能为空；插入内容请用 write_file，或在 old_str 中包含锚点文本。"
                 .to_string(),
         });
     }
-
-    let start_line = get_optional_u64_arg(args, "start_line");
+    let new_str = get_new_str_arg(args)?;
+    if old_str == new_str {
+        return Err(ToolError::InvalidArguments {
+            tool: "edit_file".to_string(),
+            message: "old_str 与 new_str 相同，无需编辑。".to_string(),
+        });
+    }
+    let start_line = get_optional_u64_arg(args, "start_line").map(|n| n as usize);
+    let replace_all = args
+        .get("replace_all")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let full_path = resolve_path(file_path, context)?;
-
-    // 读取文件内容（H2 编码对称修复：检测原编码，写回时保持一致，GBK 文件"能读也能改"）
     let (content, file_encoding, has_bom) = match read_file_for_edit(&full_path).await {
         Ok(v) => v,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // 路径臆造修复：与 read_file 一致，文件不存在时给出同 basename 候选，
-            // 防止模型因路径拼写错误反复失败（如 public/exam/x.php 实际在 src/Views/front/x.php）
             let suggestions = find_similar_files_deep(&full_path, &context.working_dir);
-            // 无相似建议时，给出最近存在的祖先目录，让模型知道该 list 哪里
             let anchor = deepest_existing_ancestor(&full_path)
                 .or_else(|| deepest_existing_ancestor(std::path::Path::new(&context.working_dir)))
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| context.working_dir.clone());
             let msg = if suggestions.is_empty() {
                 format!(
-                    "文件 '{}' 不存在，且未找到相似文件。请先用 list_directory 查看 '{}' \
-                     的实际内容，或用 glob 搜索真实文件名，再编辑真实存在的文件，不要臆造路径。",
-                    full_path.display(),
-                    anchor
+                    "文件 '{}' 不存在，且未找到相似文件。请先用 list_directory 查看 '{}' 或 glob 搜索真实文件名，不要臆造路径。",
+                    full_path.display(), anchor
                 )
             } else {
                 format!(
-                    "文件 '{}' 不存在。你是否想找:\n{}\n\
-                     若都不是，请先用 list_directory 查看 '{}' 的实际内容，\
-                     或用 glob 搜索真实文件名，然后重试编辑（path 请用项目真实相对路径）。",
+                    "文件 '{}' 不存在。你是否想找:\n{}\n若都不是，请 list_directory '{}' 或 glob 搜索后重试。",
                     full_path.display(),
                     suggestions.join("\n"),
                     anchor
                 )
             };
-
             return Err(ToolError::ExecutionFailed {
                 tool: "edit_file".to_string(),
                 message: msg,
@@ -5347,545 +5275,138 @@ async fn execute_edit_file(
         }
     };
 
-    // 内容过期检测（与 multi_edit 对齐）：比对本次读取内容与上次 read/write 记录的指纹，
-    // 不一致说明模型基于旧内容编辑（文件已被其他工具或外部修改）。用于在匹配失败时明示根因。
     let file_was_stale = is_file_content_stale(context, &full_path, &content);
-    let stale_hint = if file_was_stale {
-        "检测到文件内容自上次读取后已过期（可能被其他工具或外部修改），请先 read_file 获取最新内容后再编辑"
+
+    // 文件主流换行：CRLF 占多数时按 CRLF 匹配/写回
+    let lf_total = content.bytes().filter(|b| *b == b'\n').count();
+    let crlf_count = content.matches("\r\n").count();
+    let use_crlf = crlf_count > 0 && crlf_count >= lf_total - crlf_count;
+
+    let exact = find_substring_spans(&content, old_str);
+    let eol_needle = adapt_eol(old_str, use_crlf);
+    let eol_spans = if exact.is_empty() && eol_needle != old_str {
+        find_substring_spans(&content, &eol_needle)
     } else {
-        ""
+        Vec::new()
+    };
+    let loose_spans = if exact.is_empty() && eol_spans.is_empty() {
+        find_whole_line_spans(&content, old_str)
+    } else {
+        Vec::new()
+    };
+    // mode: 0=逐字精确, 1=行尾容忍, 2=整行空白容忍
+    let (spans, mode): (Vec<EditSpan>, u8) = if !exact.is_empty() {
+        (exact, 0)
+    } else if !eol_spans.is_empty() {
+        (eol_spans, 1)
+    } else {
+        (loose_spans, 2)
     };
 
-    // 查找 old_str 的匹配次数
-    let match_count = content.matches(old_str).count();
-
-    // 是否替换所有匹配（借鉴 jcode edit 的 replace_all）
-    let replace_all = args
-        .get("replace_all")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    // 编辑后的内容（各分支赋值，供后续 diff 摘要使用）
-    let mut new_content: String;
-
-    if match_count == 1 {
-        // 精确匹配唯一，直接替换
-        // R2.4-FIX 边界：old_str 以空白开头且命中位置是"行缩进中间"时（如
-        // old_str="  doWork();" 命中 "    doWork();" 行中间），直接替换会破坏
-        // 缩进，正是模型编辑后反复用 edit_file 修缩进的根因。此时回退到
-        // 缩进无关匹配：trim 后唯一命中则整行修正，否则明确报错。
-        let p = content.find(old_str).unwrap_or(0);
-        let leading_ws = old_str.len() - old_str.trim_start().len();
-        let line_start = content[..p].rfind('\n').map(|q| q + 1).unwrap_or(0);
-        let hit_offset = p - line_start;
-        // 行实际缩进长度（行首到第一个非空白字符）
-        let line_indent = content[line_start..]
-            .bytes()
-            .take_while(|&b| b == b' ' || b == b'\t')
-            .count();
-        // old_str 从缩进区中间开始（命中偏移小于行实际缩进）时，精确替换
-        // 会把行缩进砍掉，视为缩进不匹配，走缩进无关的整行修正。
-        let hit_in_indent = hit_offset > 0
-            && leading_ws > 0
-            && hit_offset < line_indent
-            && content[line_start..p].chars().all(|c| c.is_whitespace());
-        if hit_in_indent {
-            let normalized_old = normalize_whitespace(old_str);
-            let normalized_content = normalize_whitespace(&content);
-            let fuzzy_count = normalized_content.matches(&normalized_old).count();
-            if fuzzy_count == 1 {
-                if let Some((ostart, oend)) = map_fuzzy_pos_to_original(
-                    &content,
-                    &normalized_content,
-                    normalized_content.find(&normalized_old).unwrap_or(0),
-                    &normalized_old,
-                ) {
-                    if ostart <= oend
-                        && ostart < content.len()
-                        && oend <= content.len()
-                        && content.is_char_boundary(ostart)
-                        && content.is_char_boundary(oend)
-                    {
-                        warn!("edit_file: old_str 是行缩进子串，改用缩进无关匹配整行修正");
-                        new_content = content.clone();
-                        // 保留文件原有缩进：只替换 trim 后的内容部分（ostart 为内容起点），
-                        // new_str 也去掉其前导空白，避免"原缩进 + new_str 自带缩进"叠加。
-                        new_content.replace_range(ostart..oend, new_str.trim_start());
-                        write_edit_file_with_encoding(
-                            "edit_file",
-                            &full_path,
-                            &new_content,
-                            file_encoding,
-                            has_bom,
-                            context,
-                        )?;
-                        // 编辑后上下文回显（与正常路径一致）
-                        let old_preview = truncate_str_preview(old_str, 200);
-                        let new_preview = truncate_str_preview(new_str, 200);
-                        let diff = generate_edit_diff(&content, &new_content, 30);
-                        let context_block = first_diff_pos(&content, &new_content)
-                            .map(|pos| {
-                                let start_line = byte_pos_to_line(&content, pos);
-                                let end_line =
-                                    start_line + new_str.lines().count().saturating_sub(1);
-                                let ctx =
-                                    extract_edit_context(&new_content, start_line, end_line, 3);
-                                if ctx.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("\n编辑后上下文:\n{}", ctx)
-                                }
-                            })
-                            .unwrap_or_default();
-                        let summary = format!(
-                            "文件: {}\n操作: 精确匹配失败，使用缩进无关匹配自动修正（old_str 是行缩进子串）\nold_str: {}\nnew_str: {}\n{}[模糊修正] 本次编辑因缩进不一致自动修正，后续编辑请以最新内容为准。{}",
-                            full_path.display(),
-                            old_preview,
-                            new_preview,
-                            diff,
-                            context_block
-                        );
-                        return Ok(ToolExecutionResult::success("edit_file", summary));
-                    }
-                }
-            }
-            return Err(ToolError::ExecutionFailed {
-                tool: "edit_file".to_string(),
-                message: format!(
-                    "old_str 的缩进与文件第 {} 行实际缩进不一致（old_str 以空白开头，但命中位置在缩进中间），未执行替换。\
-                     请不要用部分缩进子串做 old_str；请先用 read_file 查看最新内容，复制包含完整缩进的精确文本作为 old_str。\
-                     {}\n\
-                     第 {} 行实际内容: {:?}",
-                    byte_pos_to_line(&content, p),
-                    if file_was_stale { format!("[过期提示] {}", stale_hint) } else { String::new() },
-                    byte_pos_to_line(&content, p),
-                    content.lines().nth(byte_pos_to_line(&content, p).saturating_sub(1)).unwrap_or("")
-                ),
-            });
+    if spans.is_empty() {
+        let mut msg = format!(
+            "未找到 old_str（0 处匹配）。请先 read_file \"{}\" 获取最新内容，复制逐字一致的文本（含缩进、换行）后重试；多行片段换行符需与文件一致；也可用更长上下文或 start_line 定位。",
+            full_path.display()
+        );
+        if file_was_stale {
+            msg.push_str("\n[过期提示] 文件自上次读取后已被外部修改，旧内容已失效，请先 read_file 获取最新内容。");
         }
-        new_content = content.replacen(old_str, new_str, 1);
-        write_edit_file_with_encoding(
-            "edit_file",
-            &full_path,
-            &new_content,
-            file_encoding,
-            has_bom,
-            context,
-        )?;
-        record_file_fingerprint(context, &full_path, &new_content);
-    } else if match_count > 1 && replace_all {
-        // 多处匹配且要求全部替换（借鉴 jcode edit：replace_all 时直接全部替换）
-        new_content = content.replace(old_str, new_str);
-        write_edit_file_with_encoding(
-            "edit_file",
-            &full_path,
-            &new_content,
-            file_encoding,
-            has_bom,
-            context,
-        )?;
-        record_file_fingerprint(context, &full_path, &new_content);
-    } else if match_count > 1 {
-        // 多处精确匹配，尝试用 start_line 缩小范围
-        if let Some(start) = start_line {
-            let start = start as usize;
-            let lines: Vec<&str> = content.lines().collect();
-            let search_start = start.saturating_sub(5);
-            let search_end = (start + 5).min(lines.len());
-
-            // 计算各行起始字节偏移，避免 lines().join("\n") 剥离 \r\n 行尾导致位置偏移
-            let mut line_byte_starts: Vec<usize> = vec![0];
-            for (byte_idx, b) in content.bytes().enumerate() {
-                if b == b'\n' {
-                    line_byte_starts.push(byte_idx + 1);
-                }
-            }
-            let range_start_byte = line_byte_starts
-                .get(search_start)
-                .copied()
-                .unwrap_or(content.len());
-            let range_end_byte = line_byte_starts
-                .get(search_end)
-                .copied()
-                .unwrap_or(content.len());
-
-            // 直接在原始内容切片中搜索，保留 \r\n 行尾以正确计算字节位置
-            let range_content = &content[range_start_byte..range_end_byte];
-            let range_match_count = range_content.matches(old_str).count();
-
-            if range_match_count == 1 {
-                // 在范围内找到唯一匹配，定位到原始内容中替换
-                let range_pos =
-                    range_content
-                        .find(old_str)
-                        .ok_or_else(|| ToolError::ExecutionFailed {
-                            tool: "edit_file".to_string(),
-                            message: "在指定范围内找到匹配但无法定位，文件可能已变化".to_string(),
-                        })?;
-                let original_pos = range_start_byte + range_pos;
-
-                new_content = content.clone();
-                let start = clamp_to_char_boundary(&new_content, original_pos, true);
-                let end = clamp_to_char_boundary(&new_content, original_pos + old_str.len(), false);
-                if start >= end
-                    || !new_content.is_char_boundary(start)
-                    || !new_content.is_char_boundary(end)
-                {
-                    return Err(ToolError::ExecutionFailed {
-                        tool: "edit_file".to_string(),
-                        message: format!(
-                            "编辑位置无效: start={}, end={}, content_len={}",
-                            start,
-                            end,
-                            new_content.len()
-                        ),
-                    });
-                }
-                new_content.replace_range(start..end, new_str);
-                write_edit_file_with_encoding(
-                    "edit_file",
-                    &full_path,
-                    &new_content,
-                    file_encoding,
-                    has_bom,
-                    context,
-                )?;
-                record_file_fingerprint(context, &full_path, &new_content);
-            } else {
-                let matches_info = collect_match_contexts(&content, old_str, 2);
-                return Err(ToolError::ExecutionFailed {
-                    tool: "edit_file".to_string(),
-                    message: format!(
-                        "在文件 '{}' 中找到 {} 处匹配，在指定行号 {} 附近找到 {} 处匹配，old_str 必须唯一匹配。\n\
-                         所有匹配位置:\n{}\n\
-                         建议：提供更长的 old_str 包含前后文，或使用 replace_all=true 替换所有匹配",
-                        full_path.display(), match_count, start, range_match_count, matches_info
-                    ),
-                });
-            }
-        } else {
-            let matches_info = collect_match_contexts(&content, old_str, 2);
-            return Err(ToolError::ExecutionFailed {
-                tool: "edit_file".to_string(),
-                message: format!(
-                    "在文件 '{}' 中找到 {} 处匹配，old_str 必须唯一匹配。\n\
-                     匹配位置:\n{}\n\
-                     建议：提供 start_line 参数缩小搜索范围，或使用 replace_all=true 替换所有匹配",
-                    full_path.display(),
-                    match_count,
-                    matches_info
-                ),
-            });
+        if !has_file_been_read(context, &full_path) {
+            msg.push_str(&read_first_hint(context, &full_path));
         }
-    } else {
-        // 精确匹配失败，尝试缩进无关的模糊匹配
-        let normalized_old = normalize_whitespace(old_str);
-        let normalized_content = normalize_whitespace(&content);
-        let fuzzy_count = normalized_content.matches(&normalized_old).count();
-
-        if fuzzy_count == 1 {
-            // 找到唯一模糊匹配，定位到原始内容中替换
-            let fuzzy_pos = normalized_content.find(&normalized_old).ok_or_else(|| {
-                ToolError::ExecutionFailed {
-                    tool: "edit_file".to_string(),
-                    message: "缩进无关匹配找到但无法定位，规范化过程可能改变了匹配位置".to_string(),
-                }
-            })?;
-            // 将模糊匹配的位置映射回原始内容。映射失败时拒绝编辑，避免回退到位置 0 损坏文件。
-            let (original_start, original_end) = map_fuzzy_pos_to_original(
-                &content,
-                &normalized_content,
-                fuzzy_pos,
-                &normalized_old,
-            )
-            .ok_or_else(|| ToolError::ExecutionFailed {
-                tool: "edit_file".to_string(),
-                message: "缩进无关匹配位置无法映射回原始内容，请提供精确的 old_str".to_string(),
-            })?;
-            if original_start > original_end {
-                return Err(ToolError::ExecutionFailed {
-                    tool: "edit_file".to_string(),
-                    message: "缩进无关匹配映射得到无效的范围，请提供精确的 old_str".to_string(),
-                });
+        if let Some(sl) = start_line {
+            let win = line_window_preview(&content, sl, 5);
+            if !win.is_empty() {
+                msg.push_str(&format!("\nstart_line={} 附近内容:\n{}", sl, win));
             }
-
-            warn!("精确匹配失败，使用缩进无关匹配");
-            new_content = content.clone();
-            let start = clamp_to_char_boundary(&new_content, original_start, true);
-            let end = clamp_to_char_boundary(&new_content, original_end, false);
-            if start >= end
-                || !new_content.is_char_boundary(start)
-                || !new_content.is_char_boundary(end)
-            {
-                return Err(ToolError::ExecutionFailed {
-                    tool: "edit_file".to_string(),
-                    message: format!(
-                        "缩进无关映射位置无效: start={}, end={}, content_len={}",
-                        start,
-                        end,
-                        new_content.len()
-                    ),
-                });
-            }
-            new_content.replace_range(start..end, new_str);
-            write_edit_file_with_encoding(
-                "edit_file",
-                &full_path,
-                &new_content,
-                file_encoding,
-                has_bom,
-                context,
-            )?;
-            record_file_fingerprint(context, &full_path, &new_content);
-        } else if fuzzy_count > 1 {
-            // v1.0.404 修复：缩进无关匹配多处命中时，之前直接报错且提示模型"使用
-            // start_line 参数"，但 fuzzy 分支根本没实现 start_line 消歧——模型按提示
-            // 重试仍是死路（最新会话实测同一片段连续 2 次失败）。这里对齐精确多匹配
-            // 分支：在 start_line ±5 行窗口内重新规范化计数，窗口内唯一命中即映射回
-            // 原文替换。normalize_whitespace 逐行独立（trim+lowercase 后用 \n 连接），
-            // 因此按整行边界切出的窗口，其规范化结果与全文件规范化结果的对应子串
-            // 逐字节一致，可直接在窗口内 find 后再叠加窗口起始偏移。
-            if let Some(start) = start_line {
-                let start = start as usize;
-                let lines: Vec<&str> = content.lines().collect();
-                let search_start = start.saturating_sub(5);
-                let search_end = (start + 5).min(lines.len());
-
-                // 计算各行起始字节偏移，避免 lines() 剥离 \r\n 行尾导致位置偏移
-                let mut line_byte_starts: Vec<usize> = vec![0];
-                for (byte_idx, b) in content.bytes().enumerate() {
-                    if b == b'\n' {
-                        line_byte_starts.push(byte_idx + 1);
-                    }
-                }
-                let range_start_byte = line_byte_starts
-                    .get(search_start)
-                    .copied()
-                    .unwrap_or(content.len());
-                let range_end_byte = line_byte_starts
-                    .get(search_end)
-                    .copied()
-                    .unwrap_or(content.len());
-                let range_content = &content[range_start_byte..range_end_byte];
-
-                // 逐行规范化的无跨行状态性质保证：窗口规范化 == 全文件规范化的对应切片
-                let normalized_range = normalize_whitespace(range_content);
-                let range_fuzzy_count = normalized_range.matches(&normalized_old).count();
-
-                if range_fuzzy_count == 1 {
-                    let range_fuzzy_pos = normalized_range.find(&normalized_old).ok_or_else(|| {
-                        ToolError::ExecutionFailed {
-                            tool: "edit_file".to_string(),
-                            message: "在指定行号附近的缩进无关匹配无法定位，文件可能已变化"
-                                .to_string(),
-                        }
-                    })?;
-                    let (rel_start, rel_end) = map_fuzzy_pos_to_original(
-                        range_content,
-                        &normalized_range,
-                        range_fuzzy_pos,
-                        &normalized_old,
-                    )
-                    .ok_or_else(|| ToolError::ExecutionFailed {
-                        tool: "edit_file".to_string(),
-                        message: "指定行号附近的缩进无关匹配位置无法映射回原始内容，请提供精确的 old_str".to_string(),
-                    })?;
-                    if rel_start > rel_end {
-                        return Err(ToolError::ExecutionFailed {
-                            tool: "edit_file".to_string(),
-                            message: "指定行号附近的缩进无关匹配映射得到无效范围，请提供精确的 old_str".to_string(),
-                        });
-                    }
-                    let original_start = range_start_byte + rel_start;
-                    let original_end = range_start_byte + rel_end;
-
-                    warn!(
-                        "缩进无关匹配 {} 处，使用 start_line={} 窗口内唯一匹配完成编辑",
-                        fuzzy_count, start
-                    );
-                    new_content = content.clone();
-                    let replace_start =
-                        clamp_to_char_boundary(&new_content, original_start, true);
-                    let replace_end =
-                        clamp_to_char_boundary(&new_content, original_end, false);
-                    if replace_start >= replace_end
-                        || !new_content.is_char_boundary(replace_start)
-                        || !new_content.is_char_boundary(replace_end)
-                    {
-                        return Err(ToolError::ExecutionFailed {
-                            tool: "edit_file".to_string(),
-                            message: format!(
-                                "缩进无关映射位置无效: start={}, end={}, content_len={}",
-                                replace_start,
-                                replace_end,
-                                new_content.len()
-                            ),
-                        });
-                    }
-                    new_content.replace_range(replace_start..replace_end, new_str);
-                    write_edit_file_with_encoding(
-                        "edit_file",
-                        &full_path,
-                        &new_content,
-                        file_encoding,
-                        has_bom,
-                        context,
-                    )?;
-                    record_file_fingerprint(context, &full_path, &new_content);
-                } else {
-                    let fuzzy_lines = collect_fuzzy_match_lines(
-                        &content,
-                        &normalized_content,
-                        &normalized_old,
-                        10,
-                    );
-                    return Err(ToolError::ExecutionFailed {
-                        tool: "edit_file".to_string(),
-                        message: format!(
-                            "缩进无关匹配在文件中共找到 {} 处，在指定行号 {} 附近（±5 行）找到 {} 处，old_str 仍不唯一。\n\
-                             全部缩进无关匹配所在行: {}\n\
-                             建议：提供更长的 old_str 包含前后文，或调整 start_line 到精确目标行，或使用 replace_all=true 替换所有匹配",
-                            fuzzy_count, start, range_fuzzy_count, fuzzy_lines
-                        ),
-                    });
-                }
-            } else {
-                // 未提供 start_line：列出全部 fuzzy 匹配所在行号，引导模型传精确行号重试
-                // （此前只报"找到 N 处"，模型只能盲猜上下文，实测引发重复失败）
-                let fuzzy_lines = collect_fuzzy_match_lines(
-                    &content,
-                    &normalized_content,
-                    &normalized_old,
-                    10,
-                );
-                return Err(ToolError::ExecutionFailed {
-                    tool: "edit_file".to_string(),
-                    message: format!(
-                        "缩进无关匹配找到 {} 处，old_str 必须唯一匹配。\n\
-                         匹配所在行: {}\n\
-                         建议：提供 start_line 参数（匹配所在行号之一）缩小范围，或提供更长的 old_str 包含前后文，或使用 replace_all=true 替换所有匹配",
-                        fuzzy_count, fuzzy_lines
-                    ),
-                });
-            }
-        } else {
-            // 精确和模糊匹配都失败，返回附近行内容帮助模型修正
-            let mut hint = if file_was_stale {
-                // 文件被外部修改（fingerprint 检测到不一致）
-                format!(
-                    "未找到匹配内容（文件 '{}' 已被外部修改，旧内容指纹失效）。",
-                    full_path.display()
-                )
-            } else {
-                // 文件指纹没变 → 外部没改 → 只能是模型自己之前的编辑导致 old_str 失效
-                format!(
-                    "未找到匹配内容（文件 '{}'，且文件自上次读取后未被外部修改）。",
-                    full_path.display()
-                )
-            };
-            if file_was_stale {
-                hint.push_str("\n【根本原因】文件自上次读取后被外部修改（git checkout / 编辑器保存 / 其他工具），旧内容指纹已过期。");
-                hint.push_str(&format!("\n[过期提示] {}", stale_hint));
-            } else {
-                hint.push_str("\n【根本原因】文件未被外部修改，极可能是你之前 edit_file 成功执行后改变了文件结构，导致当前 old_str 已不存在或缩进/换行发生变化。\n");
-                hint.push_str("→ 典型场景：你先 edit 了函数 A 的结尾部分（成功），现在要 edit 函数 A 的同一个位置或紧挨着的位置——文件内容已经变了。\n");
-                hint.push_str("→ 这不是工具 bug，是多轮编辑的自然冲突。");
-            }
-            hint.push_str("\n【解决方案】\n");
-            if file_was_stale {
-                hint.push_str(&format!(
-                    "1. 先 read_file(file_path=\"{}\") 获取最新内容\n",
-                    full_path.display()
-                ));
-                hint.push_str("2. 从最新内容中复制要替换的精确文本作为 old_str\n");
-            } else {
-                hint.push_str(&format!(
-                    "1. 先 read_file(file_path=\"{}\") 获取最新内容（文件指纹没变但结构已被你之前的编辑改变）\n",
-                    full_path.display()
-                ));
-                hint.push_str("2. 重点检查你刚才 edit_file 成功修改的那个区域附近——函数签名/缩进/换行可能已经和你预期的不同\n");
-                hint.push_str("3. 从最新内容中复制要替换的精确文本作为 old_str\n");
-            }
-            hint.push_str("4. 如果文件较大，先用 search_files 的 content 参数定位，再用 read_file 的 offset/limit 查看相关行范围\n");
-            hint.push_str("5. 若知道大致位置，可用 edit_file 的 start_line 参数缩小搜索范围\n");
-            hint.push_str("\n文件前 15 行（供参考）:\n");
-            for (i, line) in content.lines().take(15).enumerate() {
-                hint.push_str(&format!("{:>6}\t{}\n", i + 1, line));
-            }
-            if let Some(start) = start_line {
-                let start = start as usize;
-                hint.push_str(&format!("\n第 {} 行附近（±5 行）:\n", start));
-                for (i, line) in content
-                    .lines()
-                    .skip(start.saturating_sub(5))
-                    .take(11)
-                    .enumerate()
-                {
-                    hint.push_str(&format!(
-                        "{:>6}\t{}\n",
-                        start.saturating_sub(5) + i + 1,
-                        line
-                    ));
-                }
-            }
-            // R-v1.0.312：精确/模糊均未命中。若本会话从未 read_file 过该文件，追加"先读后改"
-            // 确定性指引，引导模型先 read_file 拿到真实内容再复制精确的 old_str。
-            if !has_file_been_read(context, &full_path) {
-                hint.push_str(&read_first_hint(context, &full_path));
-            }
-            return Err(ToolError::ExecutionFailed {
-                tool: "edit_file".to_string(),
-                message: hint,
-            });
         }
+        return Err(ToolError::ExecutionFailed {
+            tool: "edit_file".to_string(),
+            message: msg,
+        });
     }
 
-    // 生成变更摘要，帮助模型确认修改是否正确（借鉴 jcode edit 的带行号 diff）
-    let old_preview = truncate_str_preview(old_str, 200);
-    let new_preview = truncate_str_preview(new_str, 200);
-    let diff = generate_edit_diff(&content, &new_content, 30);
-    // 实际替换次数：replace_all 时为全部匹配数，否则 1
-    let replaced_count = if replace_all && match_count > 1 {
-        match_count
+    let chosen: Vec<&EditSpan> = if spans.len() == 1 {
+        vec![&spans[0]]
+    } else if replace_all {
+        spans.iter().collect()
     } else {
-        1
-    };
-    // 编辑后上下文回显（借鉴 jcode edit 的 extract_context）：通过新旧内容首个
-    // 差异位置定位编辑行，展示附近行，帮助模型确认编辑结果并基于最新内容连续编辑
-    let context_block = first_diff_pos(&content, &new_content)
-        .map(|pos| {
-            let start_line = byte_pos_to_line(&content, pos);
-            let end_line = start_line + new_str.lines().count().saturating_sub(1);
-            let ctx = extract_edit_context(&new_content, start_line, end_line, 3);
-            if ctx.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "\n\n--- 编辑后上下文 (第 {} 行附近) ---\n{}",
-                    start_line, ctx
-                )
-            }
-        })
-        .unwrap_or_default();
-    let summary = format!(
-        "文件: {}\n替换: {} 处\n原始: {} 字符 → 替换: {} 字符\n\n--- 变更 diff ---\n{}\n\n--- 原始内容 ---\n{}\n--- 替换内容 ---\n{}{}",
-        full_path.display(),
-        replaced_count,
-        old_str.len(),
-        new_str.len(),
-        diff,
-        old_preview,
-        new_preview,
-        context_block
-    );
-    // 内容过期时，本次已自动重读磁盘最新内容后再编辑；在成功结果中明确告知，
-    // 让模型意识到其先前读取的内容已失效（与 multi_edit 行为完全一致）。
-    let summary = if file_was_stale {
-        format!("{}\n\n[过期提示] {}", summary, stale_hint)
-    } else {
-        summary
+        let lines = format_span_lines(&spans, 10);
+        let Some(sl) = start_line else {
+            return Err(ToolError::InvalidArguments {
+                tool: "edit_file".to_string(),
+                message: format!(
+                    "old_str 匹配 {} 处（行: {}）不唯一。请用更长的上下文、传 start_line=<行号> 消歧，或 replace_all=true 全部替换。",
+                    spans.len(),
+                    lines
+                ),
+            });
+        };
+        let win: Vec<&EditSpan> = spans.iter().filter(|s| s.line.abs_diff(sl) <= 5).collect();
+        if win.len() != 1 {
+            return Err(ToolError::InvalidArguments {
+                tool: "edit_file".to_string(),
+                message: format!(
+                    "old_str 全文件匹配 {} 处，start_line={} 附近（±5 行）找到 {} 处。匹配所在行: {}",
+                    spans.len(),
+                    sl,
+                    win.len(),
+                    lines
+                ),
+            });
+        }
+        win
     };
 
+    let mut new_content = String::with_capacity(content.len() + new_str.len());
+    let mut cursor = 0usize;
+    for sp in &chosen {
+        new_content.push_str(&content[cursor..sp.start]);
+        let repl = if mode == 2 {
+            build_line_tolerant_replacement(&content, sp, new_str)
+        } else {
+            new_str.to_string()
+        };
+        new_content.push_str(&adapt_eol(&repl, use_crlf));
+        cursor = sp.end;
+    }
+    new_content.push_str(&content[cursor..]);
+
+    write_edit_file_with_encoding(
+        "edit_file",
+        &full_path,
+        &new_content,
+        file_encoding,
+        has_bom,
+        context,
+    )?;
+
+    let diff = generate_edit_diff(&content, &new_content, 30);
+    let mut summary = format!(
+        "文件: {}\n替换: {} 处\n\n--- 变更 diff ---\n{}",
+        full_path.display(),
+        chosen.len(),
+        diff
+    );
+    if mode == 1 {
+        summary.push_str("\n[容错匹配] 已自动兼容换行符差异（LF/CRLF）。");
+    } else if mode == 2 {
+        summary.push_str("\n[容错匹配] 已忽略整行首尾空白并保留原缩进完成替换，请以本结果为准。");
+    }
+    if let Some(pos) = first_diff_pos(&content, &new_content) {
+        let start_ln = byte_pos_to_line(&content, pos);
+        let end_ln = start_ln + new_str.lines().count().saturating_sub(1);
+        let context_block = extract_edit_context(&new_content, start_ln, end_ln, 3);
+        if !context_block.is_empty() {
+            summary.push_str(&format!(
+                "\n--- 编辑后上下文 (第 {} 行) ---\n{}",
+                start_ln, context_block
+            ));
+        }
+    }
+    if file_was_stale {
+        summary.push_str("\n[过期提示] 文件此前已被外部修改，本次基于磁盘最新内容编辑。");
+    }
     Ok(ToolExecutionResult::success("edit_file", summary))
 }
 
@@ -6094,71 +5615,155 @@ pub(crate) fn read_first_hint(_context: &ToolContext, full_path: &Path) -> Strin
     )
 }
 
-/// 收集子串在文件内容中的所有匹配位置及上下文
-///
-/// 返回格式为每个匹配一组行号和该匹配所在行前后 ±N 行上下文。
-/// 帮助 LLM 在 old_str 不唯一时快速定位所有匹配点，自行选择更长的唯一匹配串。
-fn collect_match_contexts(content: &str, pattern: &str, context_lines: usize) -> String {
-    let mut result = String::new();
-    let lines: Vec<&str> = content.lines().collect();
-    let mut match_starts = Vec::new();
-    let mut search_from = 0;
+/// edit_file 匹配区间（字节偏移，均为有效字符边界）
+#[derive(Debug, Clone, Copy)]
+struct EditSpan {
+    start: usize,
+    end: usize,
+    line: usize,
+}
 
-    while let Some(pos) = content[search_from..].find(pattern) {
-        let abs_pos = search_from + pos;
-        match_starts.push(abs_pos);
-        search_from = abs_pos + pattern.len();
-        if search_from >= content.len() {
+/// 逐字子串匹配（非重叠）
+fn find_substring_spans(content: &str, needle: &str) -> Vec<EditSpan> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = content[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let line = content[..start].matches('\n').count() + 1;
+        spans.push(EditSpan { start, end, line });
+        from = end;
+    }
+    spans
+}
+
+/// 整行匹配：按行比较（每行仅忽略首尾空白，区分大小写），命中整行区间。
+/// 不重叠滑窗；行尾 \r 随 \n 天然剥离。
+fn find_whole_line_spans(content: &str, old_str: &str) -> Vec<EditSpan> {
+    let old_lines: Vec<&str> = old_str.lines().collect();
+    if old_lines.is_empty() {
+        return Vec::new();
+    }
+    // (行文本, 行首字节, 行尾字节（不含 EOL）)
+    let mut lines: Vec<(&str, usize, usize)> = Vec::new();
+    let mut seg_start = 0usize;
+    for (i, &b) in content.as_bytes().iter().enumerate() {
+        if b == b'\n' {
+            let mut end = i;
+            if end > seg_start && content.as_bytes()[end - 1] == b'\r' {
+                end -= 1;
+            }
+            lines.push((&content[seg_start..end], seg_start, end));
+            seg_start = i + 1;
+        }
+    }
+    if seg_start < content.len() {
+        lines.push((&content[seg_start..], seg_start, content.len()));
+    }
+    let n = old_lines.len();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i + n <= lines.len() {
+        let hit = lines[i..i + n]
+            .iter()
+            .zip(&old_lines)
+            .all(|(a, b)| a.0.trim() == b.trim());
+        if hit {
+            spans.push(EditSpan {
+                start: lines[i].1,
+                end: lines[i + n - 1].2,
+                line: i + 1,
+            });
+            i += n;
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+/// 整行空白容忍命中后的替换文本：逐行套用命中块各行的原缩进（替换行多于
+/// 命中行时，多余行沿用最后一行缩进）；new_str 为空表示整块删除。
+fn build_line_tolerant_replacement(content: &str, sp: &EditSpan, new_str: &str) -> String {
+    if new_str.is_empty() {
+        return String::new();
+    }
+    let indents: Vec<String> = content[sp.start..sp.end]
+        .lines()
+        .map(|l| l.chars().take_while(|c| matches!(c, ' ' | '\t')).collect())
+        .collect();
+    let norm = new_str.replace("\r\n", "\n");
+    let mut parts: Vec<&str> = norm.split('\n').collect();
+    let trailing_eol = parts.last().copied() == Some("");
+    if trailing_eol {
+        parts.pop();
+    }
+    let rebuilt: Vec<String> = parts
+        .iter()
+        .enumerate()
+        .map(|(j, l)| {
+            let indent = indents
+                .get(j)
+                .or_else(|| indents.last())
+                .cloned()
+                .unwrap_or_default();
+            format!("{}{}", indent, l.trim_start())
+        })
+        .collect();
+    let mut s = rebuilt.join("\n");
+    if trailing_eol {
+        s.push('\n');
+    }
+    s
+}
+
+/// 将文本换行归一/转换为目标 EOL（先把 CRLF 归一为 LF 再转换，幂等）
+fn adapt_eol(s: &str, crlf: bool) -> String {
+    let lf = s.replace("\r\n", "\n");
+    if crlf {
+        lf.replace('\n', "\r\n")
+    } else {
+        lf
+    }
+}
+
+/// 多匹配报错：列出命中行号
+fn format_span_lines(spans: &[EditSpan], limit: usize) -> String {
+    let mut s = spans
+        .iter()
+        .take(limit)
+        .map(|sp| sp.line.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if spans.len() > limit {
+        s.push_str(" ...");
+    }
+    s
+}
+
+/// start_line 附近内容预览（带行号）
+fn line_window_preview(content: &str, center: usize, radius: usize) -> String {
+    let start = center.saturating_sub(radius).max(1);
+    let end = center + radius;
+    let mut out = String::new();
+    for (i, line) in content.lines().enumerate() {
+        let ln = i + 1;
+        if ln < start {
+            continue;
+        }
+        if ln > end {
             break;
         }
+        out.push_str(&format!("{}: {}\n", ln, line));
     }
-
-    for (idx, &pos) in match_starts.iter().enumerate() {
-        // 将 byte 位置转为行号
-        let byte_to_line = |byte_pos: usize| -> usize {
-            content[..byte_pos].chars().filter(|&c| c == '\n').count() + 1
-        };
-        let line_no = byte_to_line(pos);
-        result.push_str(&format!("  匹配 #{} (行 {}):\n", idx + 1, line_no));
-
-        // 输出上下文行
-        let start_line = line_no.saturating_sub(1).saturating_sub(context_lines);
-        let end_line = std::cmp::min(line_no.saturating_sub(1) + context_lines + 1, lines.len());
-        for (li, line) in lines[start_line..end_line].iter().enumerate() {
-            let cur_line_no = start_line + li + 1;
-            let marker = if cur_line_no == line_no { ">>" } else { "  " };
-            // 截断过长行
-            let display = if line.chars().count() > 120 {
-                format!(
-                    "{}...(行过长，已截断)",
-                    line.chars().take(120).collect::<String>()
-                )
-            } else {
-                line.to_string()
-            };
-            result.push_str(&format!("  {} L{}: {}\n", marker, cur_line_no, display));
-        }
-        result.push_str("  -----\n");
-    }
-
-    result
+    out
 }
 
-/// 规范化空白：去除每行首尾空白，用单个换行连接
-/// 同时将 ASCII 统一为小写，使 edit_file 的模糊匹配在大小写上不敏感——
-/// 模型提供的 old_str 与文件实际内容可能因大小写差异（如 `adminPower` vs `adminpower`）失配。
-/// CRLF/\r\n 由 `lines()` 天然归一（去掉行尾 `\r`），无需额外处理。
-fn normalize_whitespace(s: &str) -> String {
-    s.lines()
-        .map(|line| line.trim().to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// 将字节位置钳制到最近的有效字符边界
-///
-/// `prefer_start=true` 时向后找边界（用于范围起始，确保包含完整字符）；
-/// `prefer_start=false` 时向前找边界（用于范围结束，确保包含完整字符）。
+/// 将字节位置钳制到最近的有效字符边界。
+/// prefer_start=true 向后找（范围起始）；false 向前找（范围结束）。
 fn clamp_to_char_boundary(s: &str, pos: usize, prefer_start: bool) -> usize {
     if pos >= s.len() {
         return s.len();
@@ -6166,148 +5771,18 @@ fn clamp_to_char_boundary(s: &str, pos: usize, prefer_start: bool) -> usize {
     if s.is_char_boundary(pos) {
         return pos;
     }
+    let mut p = pos;
     if prefer_start {
-        let mut p = pos;
         while p > 0 && !s.is_char_boundary(p) {
             p -= 1;
         }
-        p
     } else {
-        let mut p = pos;
         while p < s.len() && !s.is_char_boundary(p) {
             p += 1;
         }
-        p
     }
+    p
 }
-
-/// 将模糊匹配的位置映射回原始内容
-///
-/// 通过逐字符映射，将规范化内容中的字节位置转换为原始内容中的字节位置。
-/// 注意：fuzzy_pos 和返回值均为字节位置（用于 str::find / replace_range），
-/// 不是字符索引，避免非 ASCII 内容下字节/字符位置混用导致越界。
-///
-/// 修复：当原始内容有中间空白（非行首/行尾被 trim 的空白）时，
-/// 映射器必须同步推进原始和规范化两个迭代器，否则会产生映射间隙，
-/// 导致 fuzzy_end 查找跳过到错误的映射条目，返回非字符边界的字节位置。
-fn map_fuzzy_pos_to_original(
-    original: &str,
-    normalized: &str,
-    fuzzy_pos: usize,
-    normalized_old: &str,
-) -> Option<(usize, usize)> {
-    // 构建规范化字节位置 -> 原始字节位置 的映射
-    let mut norm_to_orig: Vec<(usize, usize)> = Vec::new();
-    let mut orig_iter = original.char_indices().peekable();
-    let mut norm_iter = normalized.char_indices().peekable();
-
-    while let (Some(&(orig_byte, orig_ch)), Some(&(norm_byte, norm_ch))) =
-        (orig_iter.peek(), norm_iter.peek())
-    {
-        if orig_ch == '\n' {
-            if norm_ch == '\n' {
-                norm_to_orig.push((norm_byte, orig_byte));
-                orig_iter.next();
-                norm_iter.next();
-            } else {
-                orig_iter.next();
-            }
-        } else if orig_ch.is_whitespace() {
-            if norm_ch.is_whitespace() && norm_ch != '\n' {
-                // 中间空白：原始和规范化都有，必须同步推进
-                orig_iter.next();
-                norm_iter.next();
-            } else {
-                // 行首/行尾空白：仅原始有，被 trim 掉了
-                orig_iter.next();
-            }
-        } else if orig_ch.eq_ignore_ascii_case(&norm_ch) {
-            norm_to_orig.push((norm_byte, orig_byte));
-            orig_iter.next();
-            norm_iter.next();
-        } else {
-            norm_iter.next();
-        }
-    }
-
-    // 找到 fuzzy_pos（规范化字节位置）对应的原始字节位置。
-    let fuzzy_pos = clamp_to_char_boundary(normalized, fuzzy_pos, true);
-
-    let original_start = norm_to_orig
-        .iter()
-        .find(|&&(ni, _)| ni == fuzzy_pos)
-        .map(|&(_, oi)| oi)
-        .or_else(|| {
-            norm_to_orig
-                .iter()
-                .rev()
-                .find(|&&(ni, _)| ni < fuzzy_pos)
-                .map(|&(_, oi)| oi)
-        })?;
-
-    // clamp original_start 到有效字符边界
-    let original_start = clamp_to_char_boundary(original, original_start, true);
-
-    let fuzzy_end = fuzzy_pos + normalized_old.len();
-    let fuzzy_end = clamp_to_char_boundary(normalized, fuzzy_end, false);
-
-    let original_end = norm_to_orig
-        .iter()
-        .find(|&&(ni, _)| ni >= fuzzy_end)
-        .map(|&(_, oi)| oi)
-        .unwrap_or_else(|| original.len());
-
-    // clamp original_end 到有效字符边界
-    let original_end = clamp_to_char_boundary(original, original_end, false);
-
-    Some((original_start, original_end))
-}
-
-/// 收集缩进无关（规范化后）匹配在原始文件中的起始行号（1-based）。
-///
-/// 用于 fuzzy 多匹配报错时告诉模型每处匹配的具体行，便于其直接传 `start_line`
-/// 精确消歧（v1.0.404 前 fuzzy 多匹配只报数量，模型无从下手）。
-/// 最多返回 `limit` 个；不重叠 `find` 迭代与 `str::matches().count()` 口径一致。
-fn collect_fuzzy_match_lines(
-    content: &str,
-    normalized_content: &str,
-    normalized_old: &str,
-    limit: usize,
-) -> String {
-    let mut lines_found: Vec<usize> = Vec::new();
-    let mut search_from = 0usize;
-    while lines_found.len() < limit {
-        let Some(rel) = normalized_content[search_from..].find(normalized_old) else {
-            break;
-        };
-        let abs_pos = search_from + rel;
-        if let Some((orig_start, _)) =
-            map_fuzzy_pos_to_original(content, normalized_content, abs_pos, normalized_old)
-        {
-            let safe_start = orig_start.min(content.len());
-            let line_no = content[..safe_start].matches('\n').count() + 1;
-            lines_found.push(line_no);
-        }
-        // 至少前进 1 字节，空 pattern 下也不会死循环
-        search_from = abs_pos + normalized_old.len().max(1);
-        if search_from > normalized_content.len() {
-            break;
-        }
-    }
-    if lines_found.is_empty() {
-        return "（无法定位）".to_string();
-    }
-    let mut s = lines_found
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    if lines_found.len() >= limit {
-        s.push_str(" ...");
-    }
-    s
-}
-
 
 /// 执行 search_files：按 glob 模式搜索文件
 ///
@@ -6888,30 +6363,6 @@ fn contains_inline_code_execution(cmd: &str) -> bool {
     has_bare_call(cmd, BARE, true)
 }
 
-/// v1.0.224：检查专用工具依赖的外部程序（git/gh 等）是否在命令白名单中。
-/// 白名单未配置（None）时不限制；配置后支持精确名（"git"）与前缀通配（"git*"）。
-/// 用于让 git_* / create_pull_request 等专用工具与 run_command 走同一策略。
-fn check_process_whitelist(
-    context: &ToolContext,
-    program: &str,
-    tool_name: &str,
-) -> ToolResult<()> {
-    let Some(allowed) = &context.allowed_commands else {
-        return Ok(());
-    };
-    let matched = allowed.iter().any(|p| {
-        p == program || (p.ends_with('*') && program.starts_with(p.trim_end_matches('*')))
-    });
-    if matched {
-        Ok(())
-    } else {
-        Err(ToolError::PermissionDenied(format!(
-            "{}: 命令 '{}' 不在白名单中（专用 git/gh 工具与 run_command 受同一白名单约束）。允许的命令: {:?}",
-            tool_name, program, allowed
-        )))
-    }
-}
-
 /// 将复合命令按链式操作符（&&、||、;、|）拆分为子命令列表。
 /// 用于白名单校验时对每个子命令分别检查，防止 `ls && rm -rf /` 类绕过。
 /// 引号感知：跳过单引号和双引号内的操作符，避免误拆 `echo "a && b"` 类命令。
@@ -6988,21 +6439,9 @@ fn split_command_chain(command: &str) -> Vec<String> {
     result
 }
 
-/// 执行 run_command：执行 shell 命令
-///
-/// 参数: command (必须), cwd (可选), timeout_ms (可选), stream (可选，默认 true)
-///
-/// 当 OS 级沙箱启用时，使用沙箱执行命令以实现 OS 级隔离；
-/// 否则使用常规的 shell 命令执行。
-///
 /// run_command 使用的 shell 与固定前缀参数。
-///
-/// Windows 使用 PowerShell：v1.0.228 之前误用 `cmd /C`，但系统提示词《环境信息》
-/// （v1.0.225/227）一直告知模型"Windows + PowerShell"，导致模型照指南发出
-/// `Get-ChildItem / Remove-Item` 等 PowerShell 命令时被 cmd.exe 拒绝，报
-/// "'X' 不是内部或外部命令"，形成反复失败（见 2026-09-06 安装 i-have-adhd 会话）。
-/// v1.0.326 起优先使用 PowerShell 7（pwsh），回退系统自带 Windows PowerShell 5.1。
-/// POSIX 沿用 `sh -c`。
+/// Windows 用 PowerShell（优先 pwsh 7，回退 5.1），与系统提示词声明的环境一致；
+/// POSIX 用 `sh -c`。
 fn run_command_shell() -> (String, Vec<String>) {
     if cfg!(target_os = "windows") {
         (
@@ -7021,18 +6460,10 @@ fn run_command_shell() -> (String, Vec<String>) {
     }
 }
 
-/// 探测 Windows 上可用的最佳 PowerShell 可执行程序（v1.0.326）。
-///
-/// **必须优先 pwsh 7+，不能直接用系统自带的 powershell（5.1）**，真实事故
-/// （2026-09-17 csip-php 会话，连续 3 次失败）：Windows PowerShell 5.1 把
-/// 含内嵌双引号的参数传给原生命令时会错误剥离引号，模型最常用的
-/// `php -r 'echo "x";'`、`node -e '...'`、`python -c '...'` 内联脚本模式
-/// 在 5.1 下必然报 PHP Parse error / node 语法错误；pwsh 7 的
-/// `$PSNativeCommandArgumentPassing` 正确处理引号，同样命令一次成功。
-/// 此外 5.1 按 ANSI/GBK 处理脚本编码，中文输出易乱码。
-///
-/// 探测顺序：PATH 中的 pwsh.exe → 常见安装路径（含绿色目录）→ 回退 powershell。
-/// 结果进程级缓存，只探测一次。
+/// 探测 Windows 上可用的 PowerShell：必须优先 pwsh 7+。
+/// 5.1 会错误剥离原生命令的内嵌双引号（php -r / node -e / python -c 内联脚本必败），
+/// 且按 ANSI/GBK 处理脚本编码导致中文乱码；pwsh 7 引号与 UTF-8 处理均正确。
+/// 探测顺序：PATH 的 pwsh.exe → 常见安装路径（含绿色目录）→ 回退 powershell；结果缓存。
 #[cfg(windows)]
 pub fn windows_shell_program() -> String {
     use std::sync::OnceLock;
@@ -7803,15 +7234,6 @@ async fn execute_run_command_streaming(
 // 代码执行工具（run_python / run_javascript）
 // =============================================================================
 
-
-
-
-
-
-
-
-
-
 /// 执行 run_subagents_parallel（v1.0.316 新增）
 ///
 /// 占位实现：实际执行由 cncoder-core 的 AgentLoop 拦截，
@@ -8522,43 +7944,6 @@ async fn execute_web_fetch(
     ))
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-/// Unix 权限位转换为符号表示（如 rwxr-xr-x）
-#[cfg(unix)]
-fn mode_to_symbolic(mode: u32) -> String {
-    let mut s = String::with_capacity(9);
-    let bits = [
-        (0o400, 'r'),
-        (0o200, 'w'),
-        (0o100, 'x'),
-        (0o040, 'r'),
-        (0o020, 'w'),
-        (0o010, 'x'),
-        (0o004, 'r'),
-        (0o002, 'w'),
-        (0o001, 'x'),
-    ];
-    for (bit, ch) in bits.iter() {
-        s.push(if (mode & bit) != 0 { *ch } else { '-' });
-    }
-    s
-}
-
-
 /// web_fetch 工具的共享 HTTP 客户端（连接池复用）
 ///
 /// 进程内单例：避免每次 web_fetch 请求都创建新 reqwest::Client 导致
@@ -8832,7 +8217,6 @@ pub(crate) async fn resolve_and_check_ssrf(
     safe_ip.ok_or_else(|| format!("DNS 未返回有效 IP: {}", host))
 }
 
-
 // =============================================================================
 // 新增工具执行函数
 // =============================================================================
@@ -8844,10 +8228,7 @@ async fn execute_list_directory(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    // v1.0.327：path 缺省时回退到项目工作目录（根），而非硬失败。
-    // 真实事故（2026-09-18 08:36）：模型首轮发出 {"intent":"...","recursive":false}
-    // 漏传 path，工具直接报「缺少必需的路径参数」，浪费一轮迭代。模型此时的意图
-    // 几乎总是"先看项目根目录有什么"，回退根目录既安全又符合预期。
+    // path 缺省回退项目根目录
     let dir_path = match get_optional_path_arg(args) {
         Some(p) if !p.trim().is_empty() => p.to_string(),
         _ => context.working_dir.clone(),
@@ -8860,7 +8241,6 @@ async fn execute_list_directory(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    // 检查路径是否为目录
     let metadata =
         tokio::fs::metadata(&full_path)
             .await
@@ -8876,36 +8256,79 @@ async fn execute_list_directory(
         });
     }
 
-    let mut entries = Vec::new();
-    // R3.3g: 传入初始深度 0，递归内部会限制最大深度防止符号链接环/过深目录导致栈溢出
-    list_directory_recursive(&full_path, recursive, 0, &mut entries).await?;
+    let mut items: Vec<DirLine> = Vec::new();
+    list_directory_recursive(&full_path, "", 0, recursive, &mut items).await;
 
-    // v1.0.225：条目数上限——递归列出整个大项目（如 1.2 万项）会让结果体积
-    // 巨大、白白占满上下文（实测一次 list_directory 产出数千 token，且后续每轮
-    // 迭代都会重新携带该结果）。仅展示前 MAX_ENTRIES 条 + 明确省略提示，引导模型
-    // 用 search_files 定向搜索具体文件。
+    // 条目数上限：递归大项目可达上万项，只留前 MAX_ENTRIES 条并提示定向搜索
     const MAX_ENTRIES: usize = 1500;
-    let total = entries.len();
+    let total = items
+        .iter()
+        .filter(|l| matches!(l, DirLine::Item { .. }))
+        .count();
     let truncated = total > MAX_ENTRIES;
+    let notices: Vec<&str> = items
+        .iter()
+        .filter_map(|l| match l {
+            DirLine::Notice(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut entries: Vec<&DirLine> = items
+        .iter()
+        .filter(|l| matches!(l, DirLine::Item { .. }))
+        .collect();
+    // 目录在前、再按相对路径排序
+    entries.sort_by(|a, b| match (a, b) {
+        (
+            DirLine::Item {
+                is_dir: da,
+                rel: ra,
+                ..
+            },
+            DirLine::Item {
+                is_dir: db,
+                rel: rb,
+                ..
+            },
+        ) => db.cmp(da).then_with(|| ra.cmp(rb)),
+        _ => std::cmp::Ordering::Equal,
+    });
     if truncated {
         entries.truncate(MAX_ENTRIES);
     }
 
     let result = if total == 0 {
-        format!("目录 '{}' 为空", full_path.display())
+        let mut s = format!("目录 '{}' 为空", full_path.display());
+        for n in &notices {
+            s.push_str(&format!("\n[SKIP] {}", n));
+        }
+        s
     } else {
         let mut s = format!("目录 '{}' 内容 ({} 项):\n", full_path.display(), total);
-        s.push_str(&entries.join("\n"));
+        for line in &entries {
+            if let DirLine::Item { depth, is_dir, rel } = line {
+                let tag = if *is_dir { "[DIR] " } else { "[FILE]" };
+                if recursive {
+                    s.push_str(&format!("{}{} {}\n", "  ".repeat(*depth), tag, rel));
+                } else {
+                    let name = rel.rsplit('/').next().unwrap_or(rel);
+                    s.push_str(&format!("{} {}\n", tag, name));
+                }
+            }
+        }
+        for n in &notices {
+            s.push_str(&format!("[SKIP] {}\n", n));
+        }
         if truncated {
             s.push_str(&format!(
-                "\n...(共 {} 项，仅展示前 {} 项；如需定位具体文件，请用 search_files 按 pattern/content 关键词定向搜索)",
+                "...(共 {} 项，仅展示前 {} 项；定位具体文件请用 search_files 按 pattern/content 定向搜索)\n",
                 total, MAX_ENTRIES
             ));
         }
         s
     };
 
-    // 缺省 path 时明确告知模型本次列的是项目根目录，避免它误以为列的是目标目录
+    // 缺省 path 时注明列的是项目根目录
     let prefix = if get_optional_path_arg(args)
         .map(|p| p.trim().is_empty())
         .unwrap_or(true)
@@ -8919,116 +8342,99 @@ async fn execute_list_directory(
     };
 
     Ok(ToolExecutionResult::success(
-        // 目录名通常较短，8000 字符足够约 1200 条目，避免大目录结果占满上下文
         "list_directory",
         truncate_output_smart(&format!("{prefix}{result}"), 8000),
     ))
 }
 
-/// 递归列出目录内容的辅助函数
-///
-/// 使用 Box::pin 处理递归 async fn，需要 Send 以支持 tokio::spawn
-/// R3.3g: 增加 depth 参数，限制最大递归深度防止符号链接环/过深目录导致栈溢出
+/// list_directory 收集的行：条目（深度/是否目录/相对根目录路径）或读取告警
+enum DirLine {
+    Item {
+        depth: usize,
+        is_dir: bool,
+        rel: String,
+    },
+    Notice(String),
+}
+
+/// 列出目录内容；recursive=true 时递归（最大深度 32，防符号链接环/超深目录）。
+/// 单个子目录读取失败只记 Notice，不中断整体列表。
 fn list_directory_recursive<'a>(
     dir: &'a Path,
-    recursive: bool,
+    rel_prefix: &'a str,
     depth: usize,
-    entries: &'a mut Vec<String>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult<()>> + Send + 'a>> {
+    recursive: bool,
+    items: &'a mut Vec<DirLine>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-        // R3.3g: 最大递归深度 32，防止符号链接环或恶意超深目录导致栈溢出
         const MAX_DEPTH: usize = 32;
         if depth >= MAX_DEPTH {
-            entries.push(format!(
-                "[SKIP] 已达最大递归深度 {}，跳过: {}",
+            items.push(DirLine::Notice(format!(
+                "已达最大递归深度 {}，跳过: {}",
                 MAX_DEPTH,
                 dir.display()
-            ));
-            return Ok(());
+            )));
+            return;
         }
 
-        // 加固：目录读取失败不再中断整个列表（尤其是递归扫描时，个别子目录
-        // 因权限/损坏导致整个 list_directory 失败会让工具"经常失败"）。
-        // 改为记录 [SKIP] 提示后继续，把错误信息保留给上层判断。
         let mut read_dir = match tokio::fs::read_dir(dir).await {
             Ok(rd) => rd,
             Err(e) => {
-                entries.push(format!("[SKIP] 无法读取目录: {}", io_error_reason(&e)));
-                return Ok(());
+                items.push(DirLine::Notice(format!(
+                    "无法读取目录 {}: {}",
+                    dir.display(),
+                    io_error_reason(&e)
+                )));
+                return;
             }
         };
 
         loop {
-            let next = match read_dir.next_entry().await {
-                Ok(Some(e)) => Some(e),
-                Ok(None) => None,
+            let entry = match read_dir.next_entry().await {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
                 Err(e) => {
-                    entries.push(format!("[SKIP] 读取目录条目失败: {}", e));
+                    items.push(DirLine::Notice(format!("读取目录条目失败: {}", e)));
                     break;
                 }
             };
-            let Some(entry) = next else { break };
 
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            // 单项类型获取失败时不中断，记录提示后继续下一个
-            let file_type = match entry.file_type().await {
-                Ok(t) => t,
+            let name = entry.file_name().to_string_lossy().to_string();
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{}/{}", rel_prefix, name)
+            };
+            let is_dir = match entry.file_type().await {
+                Ok(t) => t.is_dir(),
                 Err(e) => {
-                    entries.push(format!("[SKIP] 无法获取文件类型 '{}': {}", file_name, e));
+                    items.push(DirLine::Notice(format!(
+                        "无法获取文件类型 '{}': {}",
+                        rel, e
+                    )));
                     continue;
                 }
             };
 
-            if file_type.is_dir() {
-                entries.push(format!("[DIR]  {}", file_name));
+            if is_dir {
+                items.push(DirLine::Item {
+                    depth,
+                    is_dir: true,
+                    rel: rel.clone(),
+                });
                 if recursive {
-                    // 子目录读取失败由递归内部降级为 [SKIP]，不影响整体结果
-                    let _ = list_directory_recursive(&entry.path(), true, depth + 1, entries).await;
+                    list_directory_recursive(&entry.path(), &rel, depth + 1, true, items).await;
                 }
             } else {
-                entries.push(format!("[FILE] {}", file_name));
+                items.push(DirLine::Item {
+                    depth,
+                    is_dir: false,
+                    rel,
+                });
             }
         }
-
-        // 排序：目录在前，文件在后
-        entries.sort_by(|a, b| {
-            let a_is_dir = a.starts_with("[DIR]");
-            let b_is_dir = b.starts_with("[DIR]");
-            match (a_is_dir, b_is_dir) {
-                (true, false) => std::cmp::Ordering::Less,
-                (false, true) => std::cmp::Ordering::Greater,
-                _ => a.cmp(b),
-            }
-        });
-
-        Ok(())
     })
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 // =============================================================================
 // #11 Grep 单行 500 字符截断（Pi 式，防 minified JS 场景输出爆炸）
@@ -9043,7 +8449,6 @@ fn truncate_grep_line(line: &str) -> String {
         format!("{}... [truncated]", truncated)
     }
 }
-
 
 /// 使用 ripgrep 执行正则搜索
 async fn execute_grep_with_ripgrep(
@@ -9287,27 +8692,9 @@ async fn execute_grep_fallback(
     ))
 }
 
-
-
-
 // =============================================================================
 // 多文件原子编辑事务
 // =============================================================================
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /// 执行 read_session_history：按时间顺序直接读取会话历史消息
 async fn execute_read_session_history(
@@ -9438,38 +8825,15 @@ async fn execute_todo_write(
     Ok(ToolExecutionResult::success("todo_write", output))
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 // =============================================================================
 // 辅助工具执行函数（note / output_style / release_notes / version）
 // =============================================================================
-
-
-
-
 
 // =============================================================================
 // 质量检查工具（lint / format / check_dependencies）
 // =============================================================================
 // 注意：cncoder-tools 不能依赖 cncoder-core（cncoder-core 已依赖 cncoder-tools），
 // 因此这里实现轻量版的项目类型检测，逻辑与 cncoder-core::post_edit 一致。
-
-
-
-
-
-
 
 // =============================================================================
 // F1: @url 引用上下文获取（公开 API，供 cncoder-core 调用）
@@ -10043,7 +9407,6 @@ mod tests {
         // 但 context 覆盖为 10
     }
 
-
     // ── write_file 测试 ──
 
     #[tokio::test]
@@ -10150,10 +9513,11 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // ── edit_file 大小写不敏感 + 缩进无关模糊匹配 ──
+    // ── edit_file 容错：大小写敏感（防误替换）+ 整行空白容忍 ──
 
     #[tokio::test]
-    async fn test_edit_file_fuzzy_case_insensitive() {
+    async fn test_edit_file_case_mismatch_not_matched() {
+        // 大小写不同不得静默替换（旧 fuzzy 小写化可能误改标识符）
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("admin.php");
         tokio::fs::write(
@@ -10166,8 +9530,6 @@ mod tests {
         let registry = Arc::new(ToolRegistry::default());
         let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
 
-        // 模型提供的 old_str 与文件实际大小写不同（adminPower vs adminpower），
-        // 精确匹配失败，应通过大小写不敏感的模糊匹配成功替换。
         let result = executor
             .execute(
                 "edit_file",
@@ -10177,21 +9539,47 @@ mod tests {
                     "new_str": "Session::set('adminPower', $admin['adminpower']);"
                 }),
             )
+            .await;
+
+        assert!(result.is_err(), "大小写不一致必须报错而不是替换");
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert_eq!(content, "Session::set('adminPower', $admin['adminpower']);");
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_whole_line_whitespace_tolerant() {
+        // old_str 缩进与文件不同（非逐字子串）：整行空白容忍命中，保留文件原缩进
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("w.rs");
+        tokio::fs::write(&file_path, "fn f() {\n    do_work();\n    done();\n}\n")
+            .await
+            .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "w.rs",
+                    "old_str": "  do_work();\n  done();",
+                    "new_str": "do_work();\ndone2();"
+                }),
+            )
             .await
             .unwrap();
 
         assert!(result.success);
         let content = tokio::fs::read_to_string(&file_path).await.unwrap();
-        assert_eq!(content, "Session::set('adminPower', $admin['adminpower']);");
+        assert_eq!(content, "fn f() {\n    do_work();\n    done2();\n}\n");
     }
 
     #[tokio::test]
     async fn test_edit_file_fuzzy_crlf() {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("win.txt");
-        // Windows CRLF 行尾：old_str（LF 分隔）与实际内容（CRLF）在换行符上不同，
-        // 精确子串匹配失败，应通过归一化换行（lines() 去掉 \r）后的模糊匹配成功。
-        // 注意：模糊多行替换会把被替换块的 CRLF 归一为 LF（两级 lines()/join 的既有行为）。
+        // old_str（LF）与文件（CRLF）换行不同：行尾容忍匹配，写回保留 CRLF
         tokio::fs::write(&file_path, "line one\r\nline two")
             .await
             .unwrap();
@@ -10213,15 +9601,13 @@ mod tests {
 
         assert!(result.success);
         let content = tokio::fs::read_to_string(&file_path).await.unwrap();
-        assert_eq!(content, "line one\nline TWO");
+        assert_eq!(content, "line one\r\nline TWO");
     }
 
     #[tokio::test]
     async fn test_edit_file_fuzzy_multiple_start_line_disambiguation() {
-        // v1.0.404 回归：同一片段规范化后命中 2 处（缩进 4 / 6 空格不同），模型给的
-        // old_str 是 2 空格缩进——精确匹配 0 命中、缩进无关匹配 2 处。旧实现 fuzzy
-        // 多匹配直接报错且提示"使用 start_line"，却根本没实现 start_line 消歧，模型
-        // 按提示重试仍是死路（最新会话实测同一片段连续 2 次失败）。
+        // 同一片段整行空白容忍命中 2 处（缩进 4 / 6 空格不同），old_str 为 2 空格缩进：
+        // 精确 0 命中、整行匹配 2 处，须靠 start_line ±5 行窗口消歧。
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("dup.rs");
         let original = "\
@@ -10264,8 +9650,8 @@ fn beta() {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("缩进无关匹配找到 2 处"), "{}", err);
-        assert!(err.contains("匹配所在行: 2, 14"), "{}", err);
+        assert!(err.contains("匹配 2 处"), "{}", err);
+        assert!(err.contains("2, 14"), "{}", err);
 
         // 2) start_line=2：±5 行窗口只覆盖 alpha 块，仅替换 alpha，beta 原样保留
         let result = executor
@@ -10322,9 +9708,8 @@ fn beta() {
             content
         );
 
-        // 4) start_line 落在两块之间（窗口内 0 处）：应明确报"附近找到 0 处"。
-        // 注意必须恢复原文件——第 3 步已把 beta 块替换，否则全文件只剩 alpha 一处
-        // fuzzy 匹配，会走 fuzzy_count==1 自动替换分支而到不了窗口消歧逻辑。
+        // 4) start_line 落在两块之间（窗口内 0 处）：明确报"附近找到 0 处"。
+        // 先恢复原文件：第 3 步已替换 beta，否则只剩一处匹配会直接自动替换。
         tokio::fs::write(&file_path, original).await.unwrap();
         let registry = Arc::new(ToolRegistry::default());
         let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
@@ -10344,7 +9729,6 @@ fn beta() {
     }
 
     // ── delete_file 测试 ──
-
 
     // ── search_files 测试 ──
 
@@ -10377,8 +9761,6 @@ fn beta() {
     }
 
     // ── analyze_project_structure 测试 ──
-
-
 
     // ── run_command cwd 回退测试 ──
 
@@ -10473,7 +9855,6 @@ fn beta() {
         assert!(content.contains("c.txt"));
         assert!(!content.contains("b.txt"));
     }
-
 
     /// v1.0.224：git 命令纳入命令白名单——配置白名单但不含 git 时
     /// `git status`（经 run_command）应被拒绝；含 git* 通配时放行；未配置白名单时不限制。
@@ -11170,10 +10551,7 @@ fn beta() {
 
         // kill：schema 合法、进程不存在，应走到处理分支并返回「不存在」失败
         let kill = executor
-            .execute(
-                "kill_background_command",
-                &serde_json::json!({"id": 99999}),
-            )
+            .execute("kill_background_command", &serde_json::json!({"id": 99999}))
             .await
             .expect("kill_background_command 已注册，应通过 registry 门禁");
         assert!(!kill.success);
@@ -11886,27 +11264,13 @@ fn beta() {
         assert!(registry.get("list_ollama_models").is_none());
     }
 
-
-
     // ── git_add 测试 ──
-
-
-
 
     // ── git_commit 测试 ──
 
-
-
     // ── git_blame 测试 ──
 
-
-
-
-
     // ── git blame porcelain 解析测试 ──
-
-
-
 
     // ── git 专用工具已移出注册表（v1.0.388：git 一律走 run_command）──
 
@@ -11933,13 +11297,7 @@ fn beta() {
 
     // ── file_watch 工具测试 ──
 
-
-
-
     // ── watch_files 工具测试 ──
-
-
-
 
     #[tokio::test]
     async fn test_watch_files_registered() {
@@ -11952,20 +11310,9 @@ fn beta() {
         );
     }
 
-
     // ── file_watch / watch_files 辅助函数测试 ──
 
-
-
-
-
-
-
     // ── run_python 测试 ──
-
-
-
-
 
     #[test]
     fn test_run_python_registered() {
@@ -11974,9 +11321,7 @@ fn beta() {
         assert!(!registry.contains("run_python"));
     }
 
-
     // ── run_javascript 测试 ──
-
 
     #[test]
     fn test_run_javascript_registered() {
@@ -11985,19 +11330,12 @@ fn beta() {
         assert!(!registry.contains("run_javascript"));
     }
 
-
     // ── 解释器检测测试 ──
-
-
-
-
-
-
 
     #[tokio::test]
     async fn test_edit_file_partial_indent_substring_preserved() {
-        // R2.4-FIX 边界：edit_file 的 old_str 是文件某行的"部分缩进子串"（2 空格
-        // 命中 4 空格行）时，不能直接替换破坏缩进，应回退到缩进无关整行修正。
+        // old_str 是某行"部分缩进子串"（2 空格命中 4 空格行，new_str 同样带 2 空格）：
+        // 逐字替换落在行内偏移上，前导 2 空格保留，缩进不被破坏。
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("eindsub.txt");
         std::fs::write(&file_path, "function t() {\n    work();\n}").unwrap();
@@ -12010,8 +11348,6 @@ fn beta() {
         });
         let result = execute_edit_file(&args, &context).await;
         assert!(result.is_ok(), "缩进子串应被安全处理: {:?}", result);
-        let summary = result.unwrap().content.unwrap_or_default();
-        assert!(summary.contains("缩进"), "应提示缩进相关修正: {}", summary);
         assert_eq!(
             std::fs::read_to_string(&file_path).unwrap(),
             "function t() {\n    fast();\n}",
@@ -12341,46 +11677,15 @@ fn beta() {
         );
     }
 
-
-
     // ── validate_git_ref 安全函数单元测试 ──
-
-
-
-
-
-
 
     // ── git_push / docker_run / check_code 参数解析测试 ──
 
-
-
-
-
     // ── http_request 测试 ──
-
-
-
-
-
-
-
-
-
-
 
     // ── archive 工具测试 ──
 
-
-
-
-
-
     // ── file_permissions 工具测试 ──
-
-
-
-
 
     #[cfg(unix)]
     #[tokio::test]
@@ -12405,9 +11710,6 @@ fn beta() {
     }
 
     // ── symlink 工具测试 ──
-
-
-
 
     #[cfg(unix)]
     #[tokio::test]
@@ -13091,7 +12393,6 @@ fn beta() {
         );
     }
 
-
     /// F2 加固回归测试：execute() 主入口统一取消检查
     ///
     /// 验证任意工具（这里用 read_file 作为非长任务工具代表）在调用前
@@ -13469,10 +12770,6 @@ fn beta() {
         );
     }
 
-
-
-
-
     /// v1.0.327：list_directory 缺省 path（模型漏传）必须回退项目工作目录并成功，
     /// 而非硬报「缺少必需的路径参数」（2026-09-18 08:36 真实失败）。
     #[tokio::test]
@@ -13505,7 +12802,36 @@ fn beta() {
         assert!(r2.is_ok(), "空白 path 也应回退工作目录");
     }
 
+    #[tokio::test]
+    async fn test_list_directory_recursive_relative_paths() {
+        // 递归输出必须带相对路径与缩进，不能只给 basename（同名文件会无法区分）
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp_dir.path().join("src/a")).unwrap();
+        std::fs::write(temp_dir.path().join("src/main.rs"), b"x").unwrap();
+        std::fs::write(temp_dir.path().join("src/a/lib.rs"), b"x").unwrap();
+        std::fs::write(temp_dir.path().join("top.txt"), b"x").unwrap();
 
+        let context = test_context(temp_dir.path());
+        let args = serde_json::json!({"recursive": true});
+        let out = execute_list_directory(&args, &context)
+            .await
+            .expect("递归列出不应报错")
+            .content
+            .unwrap();
+
+        assert!(out.contains("[DIR]  src"), "顶层目录: {}", out);
+        assert!(
+            out.contains("[FILE] src/main.rs"),
+            "嵌套文件须显示相对路径: {}",
+            out
+        );
+        assert!(
+            out.contains("[FILE] src/a/lib.rs"),
+            "深层嵌套文件须显示相对路径: {}",
+            out
+        );
+        assert!(out.contains("[FILE] top.txt"), "顶层文件: {}", out);
+    }
 
     /// read_file 文件不存在时给出相似文件建议
     #[tokio::test]
@@ -13541,7 +12867,11 @@ fn beta() {
         let result = execute_edit_file(&args, &context).await;
         assert!(result.is_err(), "old_str 与 new_str 相同应被拒绝");
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("无意义"), "错误信息应说明无意义编辑: {}", err);
+        assert!(
+            err.contains("相同"),
+            "错误信息应说明相同内容无需编辑: {}",
+            err
+        );
         // 文件内容不应被修改
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "hello world");
     }
@@ -13703,68 +13033,6 @@ fn beta() {
         assert_eq!(clamp_to_char_boundary(s, 10, false), 12);
     }
 
-    // ── map_fuzzy_pos_to_original 多字节字符测试 ──
-
-    #[test]
-    fn test_map_fuzzy_pos_to_original_chinese() {
-        let original = "    /** 删除 */\n    /** 分页 */";
-        let normalized = "/** 删除 */\n/** 分页 */";
-        let normalized_old = "/** 删除 */";
-
-        // fuzzy_pos = 0 (匹配在规范化内容开头)
-        let (start, end) =
-            map_fuzzy_pos_to_original(original, normalized, 0, normalized_old).unwrap();
-
-        // start 应该指向原始内容中第一个 '/' 的位置 (字节 4，跳过 4 个空格)
-        assert_eq!(start, 4, "start 应指向原始内容中 '/' 的位置");
-        // "/** 删除 */" = 13 字节 (4 ASCII + 2 中文×3 + 3 ASCII)，从字节 4 开始，结束于字节 17 ('\n' 处)
-        assert_eq!(end, 17, "end 应指向匹配结束后的边界 (字节 17，'\\n' 处)");
-
-        // 验证边界合法性
-        assert!(original.is_char_boundary(start));
-        assert!(original.is_char_boundary(end));
-    }
-
-    #[test]
-    fn test_map_fuzzy_pos_to_original_chinese_indented() {
-        // 测试带缩进的中文内容模糊匹配
-        let original = "line1\n    /** 删除 */\nline3";
-        let normalized = "line1\n/** 删除 */\nline3";
-        let normalized_old = "/** 删除 */";
-
-        // 在规范化内容中找到 "/** 删除 */" 的位置
-        // "line1\n" = 6 字节，然后 "/** 删除 */" = 13 字节
-        let fuzzy_pos = 6; // 在 '\n' 之后
-        let (start, end) =
-            map_fuzzy_pos_to_original(original, normalized, fuzzy_pos, normalized_old).unwrap();
-
-        // 原始内容中 "line1\n" = 6 字节，然后 4 个空格 (字节 6-9)，然后 "/** 删除 */" 从字节 10 开始
-        assert_eq!(start, 10, "start 应指向字节 10 (跳过 line1\\n + 4 个空格)");
-        // "/** 删除 */" = 13 字节，结束于字节 10+13=23 ('\n' 处)
-        assert_eq!(end, 23, "end 应指向字节 23 ('\\n' 处)");
-
-        // 验证边界合法性
-        assert!(original.is_char_boundary(start));
-        assert!(original.is_char_boundary(end));
-    }
-
-    #[test]
-    fn test_map_fuzzy_pos_to_original_end_not_at_boundary() {
-        // 模拟原始内容末尾有中文，且 end 计算可能落在字符中间的场景
-        let original = "prefix删除suffix";
-        let normalized = "prefix删除suffix";
-        let normalized_old = "prefix";
-
-        // 匹配 "prefix" (6 字节)
-        let (start, end) =
-            map_fuzzy_pos_to_original(original, normalized, 0, normalized_old).unwrap();
-
-        assert_eq!(start, 0);
-        assert_eq!(end, 6); // "prefix" 长度
-        assert!(original.is_char_boundary(start));
-        assert!(original.is_char_boundary(end));
-    }
-
     // ── edit_file 多字节字符集成测试 ──
 
     #[tokio::test]
@@ -13809,7 +13077,8 @@ fn beta() {
     async fn test_edit_file_chinese_fuzzy_match() {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("chinese.txt");
-        // 原始内容用 4 空格缩进，old_str 用 2 空格缩进 (触发模糊匹配)
+        // old_str（2 空格缩进）是 4 空格缩进行内的逐字子串，new_str 同样带
+        // 2 空格：行内偏移替换后前导 2 空格保留，缩进不变
         tokio::fs::write(&file_path, "    /** 删除 */\n    /** 分页 */")
             .await
             .unwrap();
@@ -13830,7 +13099,7 @@ fn beta() {
             .await
             .unwrap();
 
-        assert!(result.success, "模糊匹配应成功: {:?}", result);
+        assert!(result.success, "行内子串替换应成功: {:?}", result);
 
         let content = tokio::fs::read_to_string(&file_path).await.unwrap();
         assert!(
@@ -13918,7 +13187,6 @@ fn beta() {
         );
     }
 
-
     #[test]
     fn test_php_r_not_dangerous() {
         // 诊断 php -r 被误杀的根因：测试 PHP 常见函数名是否会命中正则
@@ -14001,10 +13269,6 @@ fn beta() {
 
     // ── v1.0.224：move_file / copy_file 覆盖保护测试（M3 修复）──
 
-
-
-
-
     /// v1.0.224：read_file offset 越界 → 成功返回明确的空结果（TC-8.7 语义）
     #[tokio::test]
     async fn test_read_file_offset_beyond_returns_empty_success() {
@@ -14043,19 +13307,21 @@ fn beta() {
         let id = "cn-rtr-test-pagination-001";
         crate::tool_result_store::store_result(id, "abcdefghijklmnopqrstuvwxyz0123456789");
         let registry = Arc::new(ToolRegistry::default());
-        let executor = ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+        let executor =
+            ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
 
         // 默认 4000 字符/页：36 字符内容一页读完
         let result = executor
-            .execute(
-                "read_tool_result",
-                &serde_json::json!({"tool_call_id": id}),
-            )
+            .execute("read_tool_result", &serde_json::json!({"tool_call_id": id}))
             .await
             .unwrap();
         let content = result.content.unwrap();
         assert!(result.success);
-        assert!(content.contains("abcdefghijklmnopqrstuvwxyz0123456789"), "{}", content);
+        assert!(
+            content.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{}",
+            content
+        );
 
         // 显式小页 size（200 下限）分页：第 1 页只含前 200 字符
         let long_id = "cn-rtr-test-long-002";
@@ -14091,7 +13357,8 @@ fn beta() {
         let id = "cn-rtr-test-oob-003";
         crate::tool_result_store::store_result(id, "12345");
         let registry = Arc::new(ToolRegistry::default());
-        let executor = ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+        let executor =
+            ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
 
         let result = executor
             .execute(
@@ -14109,7 +13376,8 @@ fn beta() {
     #[tokio::test]
     async fn test_read_tool_result_missing_id_lists_recovery_paths() {
         let registry = Arc::new(ToolRegistry::default());
-        let executor = ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+        let executor =
+            ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
 
         let result = executor
             .execute(
@@ -14119,7 +13387,10 @@ fn beta() {
             .await;
         // 未找到 → Ok(失败结果)：success=false，文案在 error 字段
         let Ok(r) = result else {
-            panic!("未找到保留结果应返回 Ok 的失败结果（可纠正），而非 Err: {:?}", result);
+            panic!(
+                "未找到保留结果应返回 Ok 的失败结果（可纠正），而非 Err: {:?}",
+                result
+            );
         };
         assert!(!r.success);
         let failure = r.error.unwrap_or_default();
@@ -14129,6 +13400,10 @@ fn beta() {
             "未找到时应说明常见原因: {}",
             failure
         );
-        assert!(failure.contains("read_file"), "应给出重定向/分段读取恢复路径: {}", failure);
+        assert!(
+            failure.contains("read_file"),
+            "应给出重定向/分段读取恢复路径: {}",
+            failure
+        );
     }
 }

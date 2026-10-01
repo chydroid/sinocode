@@ -588,19 +588,7 @@ impl ToolRegistry {
             ]),
         )?;
 
-        // ── 文件删除/移动工具（v1.0.405 精简下线）──
-        // [DEPRECATED] 2026-09-29：delete_file / move_file 不再随默认工具集注册
-        // （默认注册集 13 个；GUI 按需再 +3：会话工具 2 + 子代理工具 1；
-        // CLI 交互/批量入口按需 +1：子代理工具）。
-        // 功能由 run_command 覆盖且更强：
-        // - 删除：rm / Remove-Item（含递归删目录、glob、批量，专用 delete_file 仅能删单文件）
-        // - 移动/重命名：mv / Move-Item（自动建父目录可组合 mkdir）
-        // 安全面不降级：run_command 本就经同一权限引擎（白名单、危险命令检测、审批）；
-        // 模型习惯旧名（Delete/rm/remove_file/rename/move）由 types::resolve_tool_name
-        // 统一改写到 run_command。v1.0.405 同时删除了 execute_delete_file /
-        // execute_move_file 执行实现、inner dispatch 分支，以及 UndoAction 的
-        // DeleteFile/MoveFile/CopyFile/CreateDirectory 变体与对应 capture/undo/redo 臂
-        // （与约 60 个未注册死工具的执行体同批清理，无保留兜底）。
+        // 删除/移动/复制不设专用工具：run_command（rm/mv/cp、Remove-Item/Move-Item/Copy-Item）覆盖
 
         self.register(
             Tool::new(
@@ -652,17 +640,7 @@ impl ToolRegistry {
             ]),
         )?;
 
-        // ── 代码执行工具（Python / JavaScript）──
-
         // ── 后台命令管理工具 ──
-        // v1.0.405 修复（断链）：run_command 的 schema 暴露 run_in_background /
-        // timeout_to_background，后台启动与超时转后台的成功提示均引导模型
-        // 「使用 check_command 工具查询状态」，但三工具此前只有 execute() 的处理分支、
-        // 从未注册——execute() 的 registry 门禁（未注册即 ToolNotFound 提前返回）
-        // 在这些分支之前，模型照做必然失败（与 read_tool_result 同类的
-        // 「提示可用但工具缺席」缺陷；v1.0.388 三工具被有意移出注册表、改由
-        // agent 内部看护器自动轮询/清理，但模型侧提示与 execute() 死分支未同步）。
-        // 现补注册，执行分支见 executor.rs execute()「6.6. 后台命令管理工具」。
         self.register(
             Tool::new(
                 "check_command",
@@ -716,15 +694,11 @@ impl ToolRegistry {
                 },
                 "required": ["id"]
             }))
-            .with_system_prompt_snippet("主动终止本会话启动的后台命令（进程 ID 来自 run_command 返回）"),
+            .with_system_prompt_snippet(
+                "主动终止本会话启动的后台命令（进程 ID 来自 run_command 返回）",
+            ),
         )?;
 
-        // ── Git 工具 ──
-        // [DEPRECATED] 2026-09 渐进式废弃：
-        // - search_content → 用 search_files 的 content 参数（search_files 同时做 glob 找文件 + ripgrep 搜内容）
-        // - git_status / git_diff → 用 run_command: "git status" / "git diff" 更灵活
-        // - copy_file → 用 run_command: Windows 用 Copy-Item，Linux/macOS 用 cp
-        // 上述废弃工具的执行实现 / dispatch / undo 臂均已删除，旧名经 resolve_tool_name 改写。
         self.register(
             Tool::new(
                 "web_search",
@@ -744,9 +718,6 @@ impl ToolRegistry {
             })),
         )?;
 
-        // ── 网页读取 ──
-        // v1.0.405：从「静默降级为 web_search」恢复为独立工具。执行实现
-        // （SSRF 防护 + DNS 预解析固定 + 10MB 响应上限 + 取消支持）一直存活。
         self.register(
             Tool::new(
                 "web_fetch",
@@ -771,9 +742,6 @@ impl ToolRegistry {
             ]),
         )?;
 
-        // ── 本地模型探测工具 ──
-
-        // ── 项目管理工具 ──
         self.register(
             Tool::new(
                 "todo_write",
@@ -804,11 +772,6 @@ impl ToolRegistry {
             })),
         )?;
 
-        // ── 会话记忆工具 ──
-        // （list_sessions / read_session_history 已改按需注册，见文件末
-        // register_session_tools；以下为其余历史分区标记）
-
-        // ── 文件系统工具（新增） ──
         self.register(
             Tool::new(
                 "list_directory",
@@ -816,7 +779,7 @@ impl ToolRegistry {
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
-            .with_parallelizable(true) // 只读，可并发
+            .with_parallelizable(true)
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -831,112 +794,10 @@ impl ToolRegistry {
             ]),
         )?;
 
-        // ── Git 工具（新增） ──
-
-        // ── 代码诊断工具（对标 OpenCode LSP diagnostics） ──
-
-        // ── Docker 容器执行（对标 Codex CLI 沙箱执行） ──
-
-        // ── 代码分析工具（新增） ──
-
-        // ── 仓库符号地图（借鉴 Aider repo map） ──
-
-        // ── 多文件原子编辑事务 ──
-        // R2.4-CLEANUP：begin/commit/rollback/list_edit_transaction 这四个工具曾在
-        // 模型工具清单中注册，但其执行 handler 全部依赖
-        // `context.edit_transaction_callback`，而该回调在所有入口统一为 None
-        // （从未真正接线），调用任何一个必然返回「编辑事务回调未配置」——
-        // 注册即必败的空存根。故移除注册；v1.0.405 起整条机制
-        // （EditTransactionCallback trait / TransactionInfo / EditTransactionManager /
-        // ToolContext.edit_transaction_callback 字段）已确认无生产调用方，彻底删除。
-        // 多文件原子编辑由 write_file/edit_file + 检查点（/rewind）+ git 承担。
-
-        // ── 系统工具（新增） ──
-
-        // ── 安装与环境路径工具（1.0.228） ──
-        // environment_paths：权威路径文档，安装类任务必须先调用，禁止臆造路径。
-
-        // install_skill：从本地目录或 Git 仓库安装 skill。
-
-        // install_plugin：从本地目录或 Git 仓库安装 plugin。
-
-        // install_mcp：把 MCP server 配置追加写入 GUI 读取的 mcp_servers.json。
-
-        // ── 文件索引工具 ──
-
-        // ── 文件内搜索工具（RAG 分片检索）──
-
-        // ── 文件监听工具 ──
-
-        // ── 文件监听工具（专用持续监听） ──
-
-        // ── 剪贴板工具 ──
-
-        // ── 图像读取工具（多模态支持）──
-
-        // ── 代码审查工具（优先级 P0-P3 裁决）──
-
-        // ── 工具发现工具 ──
-
-        // ── Skill 加载工具 ──
-
-        // ── 辅助工具 ──
-
-        // ── 质量检查工具 ──
-
-        // ── 依赖分析工具 ──
-
-        // ── 网络工具：通用 HTTP 请求 ──
-
-        // ── 文件系统工具：Jupyter Notebook 编辑 ──
-
-        // ── 文件系统工具：压缩包创建/解压 ──
-
-        // ── 文件系统工具：符号链接创建 ──
-
-        // ── 文件系统工具：文件权限查询/修改（chmod） ──
-
-        // ── 代码健康检查工具 ──
-        // R2.4-CLEANUP：check_code_health 曾经的注册是"有描述无实现"的空存根——
-        // 注册进模型工具清单却无对应执行 handler，导致模型调用即返回
-        // "尚未实现执行逻辑"。已移除该注册，避免模型反复调用必失败的 stub。
-        // 如需该能力（复杂度/坏味道统计），用 search_files 的 content 参数组合或
-        // 后续实现 handler 后再单独注册。注册即应可用，不发布空工具。
-
-        // ── 项目结构分析工具 ──
-
-        // v1.0.388：CodeGraph 工具注册已随 CodeGraph 整体下线删除。
-
-        // ── 测试生成工具 ──
-
-        // ── API 文档生成工具 ──
-
-        // ── Git 扩展工具 ──
-
-        // ── 代码片段管理工具 ──
-
-        // ── 内置 MCP 工具 ──
-        // 内置 MCP（Memory、GitHub、SQLite）已整体下线，builtin_mcp.rs 已删除；
-        // 需要的 MCP 能力统一通过外部 MCP server（mcp_clients）提供。
-
-        // ── 回补：功能空洞修复 ──
-        // （此前 copy_file / git_* / search_content 等回补注册已在 v1.0.388 /
-        // v1.0.405 随工具精简移除：执行实现、dispatch 与 undo 臂均已删除，
-        // 旧名经 types::resolve_tool_name 改写到 run_command / search_files。）
-
-        // ── 并行子代理工具（v1.0.405 起按需注册，见 register_subagent_tools）──
-        // run_subagents_parallel 的执行依赖 AgentLoop 层注入的 SubagentManager
-        // （tools crate 内仅有"子代理管理器未初始化"的失败存根）。当前仅 GUI
-        // 入口在 provider 已配置时创建并注入 SubagentManager；CLI/server/headless
-        // 从未接线，随默认集注册必然导致模型"调用即必败"。故不随默认工具集
-        // 注册（"注册即应可用，不发布空工具"），改由已接线入口调用
-        // register_subagent_tools()。
-
-        // ── 会话历史工具（v1.0.405 起按需注册，见 register_session_tools）──
-        // list_sessions / read_session_history 依赖 ToolContext.session_history_searcher：
-        // CLI/server/headless 入口注入 None（调用必败），仅 GUI 入口注入
-        // SessionStoreSearcher。故不再随默认工具集注册（"注册即应可用，不发布
-        // 空工具"，对齐 R2.4-CLEANUP），改由 GUI 入口调用 register_session_tools()。
+        // 会话工具（list_sessions / read_session_history）与子代理工具
+        // （run_subagents_parallel）按需注册：依赖仅 GUI 入口注入的回调/管理器，
+        // CLI/server 未接线，注册即必败。见 register_session_tools /
+        // register_subagent_tools。
 
         tracing::info!("已注册 {} 个内置工具", self.count());
         Ok(())
@@ -952,10 +813,7 @@ impl ToolRegistry {
     /// 对已存在的同名工具跳过（与 register_custom_tools 的重复语义一致），
     /// 重复调用安全。
     pub fn register_session_tools(&self) -> ToolResult<()> {
-        fn register_or_skip(
-            registry: &ToolRegistry,
-            tool: Tool,
-        ) -> ToolResult<()> {
+        fn register_or_skip(registry: &ToolRegistry, tool: Tool) -> ToolResult<()> {
             if registry.contains(&tool.name) {
                 tracing::debug!("会话工具 '{}' 已注册，跳过", tool.name);
                 return Ok(());

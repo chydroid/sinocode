@@ -894,8 +894,7 @@ pub fn resolve_tool_name(name: &str) -> &str {
         // v1.0.405：delete_file / move_file 不再注册（文件删除/移动统一走 run_command，
         // 与 copy_file/git_* 同口径）；模型输出习惯旧名时改写到 run_command，
         // 缺 command 参数时的报错会引导模型改出正确的 shell 命令。
-        "Delete" | "delete" | "remove_file" | "rm" | "rename" | "move"
-        | "delete_file"
+        "Delete" | "delete" | "remove_file" | "rm" | "rename" | "move" | "delete_file"
         | "move_file" => "run_command",
         "list_files" | "ls" => "list_directory",
 
@@ -956,9 +955,7 @@ fn tool_aliases(tool_name: &str) -> Vec<&str> {
         "list_mcp_servers" => {
             aliases.extend_from_slice(&["ListMcpServers", "listMcp", "mcp_servers"])
         }
-        "read_tool_result" => {
-            aliases.extend_from_slice(&["session_tool_result"])
-        }
+        "read_tool_result" => aliases.extend_from_slice(&["session_tool_result"]),
         _ => {}
     }
     aliases

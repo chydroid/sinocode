@@ -152,10 +152,7 @@ fn get_tool_target(name: &str, args: &serde_json::Value) -> Option<String> {
 /// 均已下线（旧名经 resolve_tool_name 改写到 run_command/edit_file），
 /// 门禁后能到达本判断的写工具仅 write_file/edit_file。
 fn is_write_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "write_file" | "edit_file"
-    )
+    matches!(name, "write_file" | "edit_file")
 }
 
 // =============================================================================

@@ -398,17 +398,9 @@ mod tests {
         assert_eq!(cloned.cache_len(), 1, "克隆应共享而非复制缓存");
 
         // 经由克隆实例新编译的 schema，原实例同样可见（Arc 句柄共享）
-        cloned.validate_params(
-            "other",
-            &schema,
-            &serde_json::json!({ "file_path": "a" }),
-        );
+        cloned.validate_params("other", &schema, &serde_json::json!({ "file_path": "a" }));
         assert_eq!(cloned.cache_len(), 2);
-        assert_eq!(
-            v.cache_len(),
-            2,
-            "克隆实例写入的编译结果应反映到原实例"
-        );
+        assert_eq!(v.cache_len(), 2, "克隆实例写入的编译结果应反映到原实例");
         // 策略随克隆复制
         let strict = SchemaValidator::with_policy(AdditionalPropertiesPolicy::Strict);
         assert_eq!(strict.clone().policy(), AdditionalPropertiesPolicy::Strict);

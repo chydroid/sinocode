@@ -151,10 +151,7 @@ async fn boundary_delete_nonexistent() {
         "rm nonexistent.txt"
     };
     let result = executor
-        .execute(
-            "run_command",
-            &serde_json::json!({"command": del_cmd}),
-        )
+        .execute("run_command", &serde_json::json!({"command": del_cmd}))
         .await;
     // 关键验证：不 panic
     assert!(result.is_ok() || result.is_err());

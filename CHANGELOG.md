@@ -1,3 +1,17 @@
+## [CLI/GUI 1.0.407] - 2026-10-01
+
+### Summary of changes
+
+- **重写 edit_file 匹配引擎，根除"old_str 明明正确却替换失败/误替换"（tools 执行器，净减约 870 行）**。
+  - 根因：旧实现有两套重复的模糊匹配路径（精确分支内嵌缩进子串特殊处理 + 失败分支完整 fuzzy 逻辑），核心靠 `normalize_whitespace`（trim + 强制 ASCII 小写）和 `map_fuzzy_pos_to_original` 字节位置回射。回射器在中文等多字节字符、行内空白差异下会给出非字符边界或错位的区间，导致命中失败或替换位置错误；小写化的"大小写不敏感模糊匹配"还可能静默改错标识符（如 `adminPower` 命中 `adminpower`）；多行 fuzzy 替换会把文件 CRLF 悄悄归一为 LF。
+  - 新实现为单一确定性流程的三级匹配：①逐字精确子串 → ②行尾容忍（按文件主流 EOL 匹配，写回保留原 LF/CRLF）→ ③整行空白容忍（按行比较、区分大小写，替换时逐行保留命中块原缩进）。多处命中用 `start_line` ±5 行窗口消歧或 `replace_all`，未命中错误压缩为可操作短文（含 start_line 附近内容预览），保留 `[过期提示]`、相似文件建议、读后改引导。参数别名（path/file_path/file、old_str/old_string 等）、原子写入、GBK/BOM 编码往返、指纹过期检测全部保留。
+  - 测试契约更新：大小写不一致改为必须报错（防误替换）；CRLF 文件多行编辑后保持 CRLF；新增整行空白容忍（保留缩进）、窗口消歧、多字节安全等回归。
+
+- **修复 list_directory 递归输出缺陷**：递归模式下嵌套条目此前只输出 basename（同名文件无法区分、模型拼不出真实路径），且每层递归都对全局结果重复排序。改为输出相对根目录路径 + 深度缩进、顶层一次排序（目录优先），新增递归相对路径回归测试。
+
+- **清理死代码与面向人的历史叙述（不影响任何在线工具）**：删除 git_*/create_pull_request 专用工具下线后永不可达的白名单分支与 `friendly_git_error`/`check_process_whitelist`、无调用方的 `mode_to_symbolic`、旧 fuzzy 三件套（normalize_whitespace/map_fuzzy_pos_to_original/collect_fuzzy_match_lines）及对应单测；registry.rs 删除空分区标记与大段 DEPRECATED 注释；顺手经 rustfmt 归一全 crate 格式。默认 13 个 + GUI 按需 3 个工具逐一盘点，确认无闲置工具。
+  - **验证**：workspace `cargo check` 零警告；全量测试绿（cncoder-tools 315、cncoder-core 2021 等，0 失败）。
+
 ## [CLI/GUI 1.0.406] - 2026-09-30
 
 ### Summary of changes
