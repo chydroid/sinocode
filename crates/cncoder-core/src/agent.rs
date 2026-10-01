@@ -5214,6 +5214,43 @@ impl AgentLoop {
                 }
             }
 
+            // 用户按需 MCP（LazyUserMcpHub 受管、当前空闲未连接）：
+            // 应用启动时不拉起进程，工具定义从磁盘 schema 缓存暴露给模型；
+            // 模型实际调用 mcp__{server}__{tool} 时由执行器冷启动服务器。
+            // 已活跃的服务器已由上方实时循环注册，按 active_mcp_servers 去重跳过。
+            if let Some(lazy_hub) = self.executor.lazy_user_mcp_hub() {
+                let lazy_snapshot = lazy_hub.cached_tools_snapshot(&schema_cache).await;
+                for (raw_name, sanitized_name, cached_tools) in lazy_snapshot {
+                    if active_mcp_servers.contains(&sanitized_name) || cached_tools.is_empty() {
+                        continue;
+                    }
+                    self.executor.registry().unregister_mcp_tools(&raw_name);
+                    let prefix = format!("mcp__{}__", sanitized_name);
+                    self.tools.retain(|t| !t.function.name.starts_with(&prefix));
+                    self.executor
+                        .registry()
+                        .register_mcp_tools(cached_tools.clone(), &raw_name);
+                    for mcp_tool in &cached_tools {
+                        let prefixed_name = cncoder_tools::types::sanitize_tool_name(&format!(
+                            "mcp__{}__{}",
+                            raw_name, mcp_tool.name
+                        ));
+                        let prefixed_tool = cncoder_tools::mcp::McpTool {
+                            name: prefixed_name,
+                            description: mcp_tool.description.clone(),
+                            input_schema: mcp_tool.input_schema.clone(),
+                        };
+                        self.tools.push(mcp_tool_to_definition(&prefixed_tool));
+                    }
+                    active_mcp_servers.insert(sanitized_name);
+                    debug!(
+                        "按需 MCP 服务器 '{}' 空闲中，已从磁盘缓存暴露 {} 个工具（首次调用冷启动）",
+                        raw_name,
+                        cached_tools.len()
+                    );
+                }
+            }
+
             // 若缓存有变更，保存到磁盘
             if cache_dirty {
                 schema_cache.save();

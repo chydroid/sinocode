@@ -272,6 +272,8 @@ interface McpServerInfo {
   persisted?: boolean;
   // 启动时是否自动连接；停用时工具不进入提示词
   autoConnect: boolean;
+  // 是否为用户按需 MCP（启用但空闲时无子进程，模型首次调用时冷启动）
+  onDemand?: boolean;
 }
 
 // Hook 条目（与后端 cncoder_plugins::Hook 对应）
@@ -980,6 +982,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
         tool_count: number;
         transport: string;
         latency_ms: number | null;
+        on_demand?: boolean;
       }> = [];
       try {
         statuses = await invoke<Array<{
@@ -988,6 +991,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           tool_count: number;
           transport: string;
           latency_ms: number | null;
+          on_demand?: boolean;
         }>>("get_mcp_server_status");
       } catch (err) {
         console.error("Failed to get MCP server status:", err);
@@ -1060,6 +1064,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           toolCount: realStatus?.tool_count ?? 0,
           persisted: true,
           autoConnect,
+          onDemand: realStatus?.on_demand ?? false,
         });
         installedNames.add(cfg.name);
       }
@@ -1076,6 +1081,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             toolCount: status.tool_count,
             persisted: false,
             autoConnect: true,
+            onDemand: status.on_demand ?? false,
           });
         }
       }
@@ -3288,13 +3294,19 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     className="flex items-center gap-3 p-3 rounded border border-border bg-surface-secondary"
                   >
                     {/* 状态指示器 */}
-                    <div className="flex-shrink-0" title={server.status === "online" ? "在线" : server.status === "offline" ? "离线" : "未知"}>
+                    <div className="flex-shrink-0" title={
+                      server.status === "online"
+                        ? (server.onDemand ? "按需·运行中（空闲后自动停用）" : "在线")
+                        : server.status === "offline"
+                        ? (server.onDemand && server.autoConnect ? "按需·空闲：模型调用工具时冷启动" : "离线")
+                        : "未知"
+                    }>
                       <FiCircle
                         className={`w-3 h-3 ${
                           server.status === "online"
                             ? "text-success fill-success"
                             : server.status === "offline"
-                            ? "text-text-tertiary"
+                            ? (server.onDemand && server.autoConnect ? "text-accent" : "text-text-tertiary")
                             : "text-warning"
                         }`}
                       />
@@ -3306,10 +3318,26 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                         <span className="text-sm text-text font-medium truncate">
                           {server.name}
                         </span>
+                        {server.onDemand && server.autoConnect && server.status === "online" && (
+                          <span
+                            className="text-xs px-1.5 py-0.5 rounded bg-success/20 text-success font-medium"
+                            title="按需模式：本次工具调用冷启动，空闲 5 分钟后自动停用"
+                          >
+                            按需·运行中
+                          </span>
+                        )}
+                        {server.onDemand && server.autoConnect && server.status !== "online" && (
+                          <span
+                            className="text-xs px-1.5 py-0.5 rounded bg-accent/15 text-accent font-medium"
+                            title="按需模式：启动不拉起进程，模型首次调用其工具时冷启动，空闲 5 分钟自动停用"
+                          >
+                            按需·空闲
+                          </span>
+                        )}
                         {server.persisted && !server.autoConnect && (
                           <span
                             className="text-xs px-1.5 py-0.5 rounded bg-surface-active text-text-tertiary font-medium"
-                            title="启动时不自动连接，工具不进入提示词"
+                            title="不进入模型工具清单；重新启用后按需冷启动"
                           >
                             已停用
                           </span>
@@ -3346,8 +3374,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                         }`}
                         title={
                           server.autoConnect
-                            ? "停用：启动时不再自动连接，工具不进入提示词（配置保留，可随时重新启用）"
-                            : "启用：立即连接并注册工具，此后启动自动连接"
+                            ? "停用：工具不再进入模型清单（配置保留，可随时重新启用）"
+                            : "启用：验证连接并预热工具缓存，之后按需冷启动、空闲自动停用"
                         }
                       >
                         {mcpToggling === server.name

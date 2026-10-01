@@ -818,6 +818,8 @@ struct McpServerStatus {
     latency_ms: Option<u64>,
     /// 健康状态（watchdog 标记，false 表示最近健康检查失败）
     healthy: bool,
+    /// 是否为用户按需 MCP（启用但空闲时 connected=false）
+    on_demand: bool,
 }
 
 // =============================================================================
@@ -867,6 +869,9 @@ pub struct AppState {
     /// MCP 客户端列表（共享，与 ToolExecutor/AgentLoop 共用同一 Arc）
     /// 每个 McpClient 独立包装在 Arc<Mutex<>> 中，支持细粒度并发
     pub mcp_clients: cncoder_tools::mcp::SharedMcpClients,
+    /// 用户 MCP 按需连接中枢：启用的 MCP 启动不拉起，首次工具调用冷启动，
+    /// 空闲超时（默认 300s，CNCODER_MCP_IDLE_TIMEOUT_SECS 可覆盖）自动停用
+    pub lazy_mcp: Arc<cncoder_tools::lazy_user_mcp::LazyUserMcpHub>,
     /// 子代理管理器（用于 task 工具、Review/Simplify 等子代理功能）
     pub subagent_manager: Arc<RwLock<Option<Arc<SubagentManager>>>>,
     /// Skill 搜索缓存（query → (timestamp, results)），TTL 5 分钟
@@ -1115,6 +1120,20 @@ impl AppState {
         // set_mcp_clients 使用 &self（内部可变性），无需 Arc::get_mut
         executor.set_mcp_clients(mcp_clients.clone());
 
+        // 用户 MCP 按需中枢：启动不连接，首次调用冷启动，空闲自动停用。
+        // 超时默认 300s，可用环境变量 CNCODER_MCP_IDLE_TIMEOUT_SECS 覆盖（60..=3600）。
+        let idle_timeout = std::env::var("CNCODER_MCP_IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(std::time::Duration::from_secs)
+            .unwrap_or_else(|| std::time::Duration::from_secs(300));
+        let idle_timeout = idle_timeout.clamp(
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(3600),
+        );
+        let lazy_mcp = cncoder_tools::lazy_user_mcp::LazyUserMcpHub::new(idle_timeout);
+        executor.set_lazy_user_mcp_hub(lazy_mcp.clone());
+
         // 创建子代理管理器（需要 provider 和 executor）
         // 如果没有配置 provider，则 subagent_manager 为 None，task 工具将不可用
         let subagent_manager: Option<Arc<SubagentManager>> = {
@@ -1224,6 +1243,7 @@ impl AppState {
             cancel_token: Arc::new(RwLock::new(None)),
             effort_level: Arc::new(RwLock::new(EffortLevel::Medium)),
             mcp_clients,
+            lazy_mcp,
             subagent_manager: Arc::new(RwLock::new(subagent_manager)),
             skill_search_cache: Arc::new(RwLock::new(HashMap::new())),
             send_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -9833,12 +9853,23 @@ async fn get_mcp_server_status(
     };
     // 全局锁已释放，逐个 lock 调用 list_tools（不阻塞其他 MCP 操作）
 
+    // 按需 MCP 状态快照：active=true 表示子进程运行中（必然也在 client 列表里）
+    let lazy_statuses = state.lazy_mcp.statuses().await;
+    let mut reported_lazy = std::collections::HashSet::new();
+
     let mut statuses = Vec::new();
     for client_arc in client_arcs {
         let mut client = client_arc.lock().await;
         let transport = client.transport_type().to_string();
         let name = client.server_name().to_string();
         let healthy = client.is_healthy();
+        // 该实时连接是否属于用户按需 MCP（插件 MCP 为 false）
+        let on_demand = lazy_statuses
+            .iter()
+            .any(|s| s.sanitized_name == cncoder_tools::types::sanitize_tool_name(&name));
+        if on_demand {
+            reported_lazy.insert(cncoder_tools::types::sanitize_tool_name(&name));
+        }
 
         // 不健康服务器跳过 list_tools 调用，避免 30s 超时
         if !healthy {
@@ -9849,6 +9880,7 @@ async fn get_mcp_server_status(
                 transport,
                 latency_ms: None,
                 healthy: false,
+                on_demand,
             });
             continue;
         }
@@ -9865,6 +9897,7 @@ async fn get_mcp_server_status(
                     transport,
                     latency_ms: Some(latency_ms),
                     healthy: true,
+                    on_demand,
                 });
             }
             Ok(Err(e)) => {
@@ -9877,6 +9910,7 @@ async fn get_mcp_server_status(
                     transport,
                     latency_ms: None,
                     healthy: false,
+                    on_demand,
                 });
             }
             Err(_) => {
@@ -9889,10 +9923,32 @@ async fn get_mcp_server_status(
                     transport,
                     latency_ms: None,
                     healthy: false,
+                    on_demand,
                 });
             }
         }
     }
+
+    // 按需但当前空闲（未冷启动）的已启用服务器：显示「按需·空闲」，
+    // 工具数取磁盘 schema 缓存（无缓存则 0，首轮对话后出现）。
+    let schema_cache = cncoder_tools::mcp::McpSchemaCache::load();
+    for lazy in &lazy_statuses {
+        if lazy.active || reported_lazy.contains(&lazy.sanitized_name) {
+            continue;
+        }
+        let tool_count = schema_cache.get(&lazy.name).map(|t| t.len()).unwrap_or(0);
+        statuses.push(McpServerStatus {
+            name: lazy.name.clone(),
+            connected: false,
+            tool_count,
+            transport: "stdio".to_string(),
+            latency_ms: None,
+            healthy: true,
+            on_demand: true,
+        });
+    }
+
+    statuses.sort_by(|a, b| a.name.cmp(&b.name));
 
     // 内置 MCP 服务器已随 v1.0.405 精简整体下线（builtin_mcp.rs 已删除），
     // MCP 能力统一通过外部 MCP server 提供，状态见上方外部 MCP 检查。
@@ -10095,25 +10151,30 @@ async fn install_mcp_skill(
 
     let tool_count = tools.len();
 
-    // 4. 注册工具到工具注册表
+    // 4. 写入磁盘 schema 缓存（按需模式：模型从缓存看到工具，首次调用冷启动）
     {
-        let registry = state.executor.registry();
-        registry.register_mcp_tools(tools, &name);
+        let mut cache = cncoder_tools::mcp::McpSchemaCache::load();
+        cache.set(&name, tools);
+        cache.save();
     }
 
-    // 5. 将客户端添加到 MCP 客户端列表（共享，与 ToolExecutor/AgentLoop 共用）
-    {
-        let mut clients = state.mcp_clients.lock().await;
-        clients.push(Arc::new(Mutex::new(client)));
-    }
+    // 5. 验证完成立即停止子进程——非常驻连接（空闲/未使用零进程）
+    let _ = client.stop().await;
 
     // 5.5 持久化 MCP 服务器配置
     if let Err(e) = add_mcp_config(config).await {
         tracing::warn!("保存 MCP 配置失败: {}", e);
     }
 
+    // 5.6 同步按需中枢：新服务器进入空闲受管态
+    let all = load_mcp_configs().await;
+    state
+        .lazy_mcp
+        .set_configs(all, state.executor.registry(), &state.mcp_clients)
+        .await;
+
     tracing::info!(
-        "MCP 服务器 '{}' 安装成功，注册了 {} 个工具",
+        "MCP 服务器 '{}' 安装成功（按需模式，{} 个工具，验证后已停止）",
         name,
         tool_count
     );
@@ -10122,7 +10183,7 @@ async fn install_mcp_skill(
         "success": true,
         "server_name": name,
         "tool_count": tool_count,
-        "message": format!("MCP 服务器 '{}' 安装成功，注册了 {} 个工具", name, tool_count),
+        "message": format!("MCP 服务器 '{}' 安装成功（按需模式，{} 个工具，调用时启动）", name, tool_count),
     }))
 }
 
@@ -10277,6 +10338,18 @@ async fn reload_mcp_servers(
         }
     }
 
+    // 按需 MCP 条目可能正持有被 drain 的客户端：全部重置回空闲态后，
+    // 依据持久化配置重建受管表（不拉起进程，等待冷启动）。
+    state
+        .lazy_mcp
+        .deactivate_all(state.executor.registry(), &state.mcp_clients)
+        .await;
+    let configs = load_mcp_configs().await;
+    state
+        .lazy_mcp
+        .set_configs(configs, state.executor.registry(), &state.mcp_clients)
+        .await;
+
     tracing::info!("已重新加载 MCP 服务器，清理了 {} 个旧客户端", count);
 
     // 全量清空后重新调和插件包声明的非按需 MCP 连接（用户配置不在本命令管辖内）
@@ -10331,22 +10404,47 @@ async fn uninstall_mcp_server(
         if let Err(e) = remove_mcp_config(&name).await {
             tracing::warn!("删除 MCP 配置失败: {}", e);
         }
+        // 同步按需中枢（删除项若处于空闲/活跃态则一并清理）
+        let all = load_mcp_configs().await;
+        state
+            .lazy_mcp
+            .set_configs(all, state.executor.registry(), &state.mcp_clients)
+            .await;
         tracing::info!("已卸载 MCP 服务器: {}", name);
         Ok(serde_json::json!({
             "success": true,
             "message": format!("已卸载 MCP 服务器 '{}'", name),
         }))
     } else {
-        Err(format!("未找到 MCP 服务器 '{}'", name))
+        // 没有存活客户端：可能处于按需空闲态。若持久化配置仍在则删除并同步中枢。
+        let still_exists = load_mcp_configs().await.iter().any(|c| c.name == name);
+        if still_exists {
+            if let Err(e) = remove_mcp_config(&name).await {
+                tracing::warn!("删除 MCP 配置失败: {}", e);
+            }
+            let all = load_mcp_configs().await;
+            state
+                .lazy_mcp
+                .set_configs(all, state.executor.registry(), &state.mcp_clients)
+                .await;
+            tracing::info!("已卸载（按需空闲态）MCP 服务器: {}", name);
+            Ok(serde_json::json!({
+                "success": true,
+                "message": format!("已卸载 MCP 服务器 '{}'", name),
+            }))
+        } else {
+            Err(format!("未找到 MCP 服务器 '{}'", name))
+        }
     }
 }
 
-/// 启用/停用已持久化的 MCP 服务器（保留配置）
+/// 启用/停用已持久化的 MCP 服务器（保留配置，按需模式）
 ///
-/// - 启用：立即拉起子进程并注册工具（无需重启），并把 auto_connect=true 持久化，
-///   此后启动 GUI 自动连接；
-/// - 停用：立即停止客户端、注销其工具（下一轮对话工具清单/提示词中消失），
-///   持久化 auto_connect=false，此后启动不再连接。
+/// - 启用：一次性拉起做 start + list_tools 连通性验证并预热磁盘 schema 缓存，
+///   随后**立即停止**——不常驻连接；模型首次调用其 mcp__ 工具时冷启动，
+///   空闲超时自动停用。auto_connect=true 持久化。
+/// - 停用：若正在运行（冷启动活跃期）立即停止并注销，从按需中枢移除，
+///   持久化 auto_connect=false，工具不再进入模型清单。
 ///
 /// 启用时若启动/握手失败，返回错误且不翻转持久化标志（保持停用态，避免
 /// 写入一个「标记启用但永远连不上」的配置）。
@@ -10363,23 +10461,14 @@ async fn set_mcp_enabled(
         .ok_or_else(|| format!("未找到已持久化的 MCP 服务器 '{}'", name))?;
 
     if enabled {
-        // 已有同名存活客户端：仅持久化标志，不重复拉起。
-        let already_connected = {
-            let clients = state.mcp_clients.lock().await;
-            let arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = clients.iter().cloned().collect();
-            drop(clients);
-            let mut found = false;
-            for client_arc in arcs {
-                let client = client_arc.lock().await;
-                if client.server_name() == name && client.is_healthy() {
-                    found = true;
-                    break;
-                }
-            }
-            found
+        // 已在按需中枢（可能正运行也可能空闲）：仅持久化标志，不重复验证。
+        let already_enabled = {
+            let key = cncoder_tools::types::sanitize_tool_name(&name);
+            state.lazy_mcp.contains(&key).await
         };
 
-        if !already_connected {
+        if !already_enabled {
+            // 一次性连通性验证 + schema 预热，验证完立即停止（非常驻）。
             let config = configs[idx].clone();
             let mut client = McpClient::new(config.clone());
             client.set_server_name(name.clone());
@@ -10394,57 +10483,58 @@ async fn set_mcp_enabled(
                     return Err(format!("MCP 服务器 '{}' 启动超时（30秒）", name));
                 }
             }
-            let tools = match client.list_tools().await {
-                Ok(tools) => tools,
-                Err(e) => {
-                    let _ = client.stop().await;
-                    return Err(format!("MCP 服务器 '{}' list_tools 失败: {}", name, e));
-                }
-            };
+            let tools =
+                match tokio::time::timeout(std::time::Duration::from_secs(30), client.list_tools())
+                    .await
+                {
+                    Ok(Ok(tools)) => tools,
+                    Ok(Err(e)) => {
+                        let _ = client.stop().await;
+                        return Err(format!("MCP 服务器 '{}' list_tools 失败: {}", name, e));
+                    }
+                    Err(_) => {
+                        let _ = client.stop().await;
+                        return Err(format!("MCP 服务器 '{}' list_tools 超时（30秒）", name));
+                    }
+                };
             let tool_count = tools.len();
-            state.executor.registry().register_mcp_tools(tools, &name);
-            state
-                .mcp_clients
-                .lock()
-                .await
-                .push(Arc::new(Mutex::new(client)));
-            tracing::info!("MCP 服务器 '{}' 已临时启用（{} 个工具）", name, tool_count);
+            let mut cache = cncoder_tools::mcp::McpSchemaCache::load();
+            cache.set(&name, tools);
+            cache.save();
+            // 预热完成立即停止：按需模式不保持连接
+            let _ = client.stop().await;
+            tracing::info!(
+                "MCP 服务器 '{}' 启用验证成功（{} 个工具），已预热缓存并停止（等待首次调用冷启动）",
+                name,
+                tool_count
+            );
         }
 
         configs[idx].auto_connect = true;
         save_mcp_configs(&configs).await?;
+        let all = load_mcp_configs().await;
+        state
+            .lazy_mcp
+            .set_configs(all, state.executor.registry(), &state.mcp_clients)
+            .await;
         Ok(serde_json::json!({
             "success": true,
-            "message": format!("MCP 服务器 '{}' 已启用并连接", name),
+            "message": format!("MCP 服务器 '{}' 已启用（按需模式：调用时启动，空闲自动停用）", name),
         }))
     } else {
-        // 复用卸载的查找/停止/注销逻辑，但仅停用、保留持久化配置。
-        let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
-            let clients = state.mcp_clients.lock().await;
-            clients.iter().cloned().collect()
-        };
-        let mut found_arc: Option<cncoder_tools::mcp::SharedMcpClient> = None;
-        for client_arc in &client_arcs {
-            let guard = client_arc.lock().await;
-            if guard.server_name() == name {
-                found_arc = Some(client_arc.clone());
-                break;
-            }
-        }
-        if let Some(client_arc) = found_arc {
-            {
-                let mut clients = state.mcp_clients.lock().await;
-                clients.retain(|c| !std::sync::Arc::ptr_eq(c, &client_arc));
-            }
-            let mut client = client_arc.lock().await;
-            if let Err(e) = client.stop().await {
-                tracing::warn!("停止 MCP 客户端 '{}' 失败: {}", name, e);
-            }
-            state.executor.registry().unregister_mcp_tools(&name);
-        }
+        // 经按需中枢统一停用：若冷启动处于运行态则停止子进程并注销工具
+        state
+            .lazy_mcp
+            .deactivate(&name, state.executor.registry(), &state.mcp_clients)
+            .await;
 
         configs[idx].auto_connect = false;
         save_mcp_configs(&configs).await?;
+        let all = load_mcp_configs().await;
+        state
+            .lazy_mcp
+            .set_configs(all, state.executor.registry(), &state.mcp_clients)
+            .await;
         tracing::info!(
             "MCP 服务器 '{}' 已停用（配置保留，工具不再进入提示词）",
             name
@@ -12167,65 +12257,94 @@ Start-Sleep -Milliseconds 300
                     std::sync::Arc::new(app_state_for_setup.clone()),
                 );
 
-                // 加载持久化的 MCP 服务器配置
+                // 用户 MCP 空闲回收任务：每 20s 扫描，空闲超时自动停用子进程。
+                app_state_for_setup.lazy_mcp.spawn_reaper(
+                    app_state_for_setup.executor.registry().clone(),
+                    app_state_for_setup.mcp_clients.clone(),
+                );
+
+                // 加载持久化的 MCP 服务器配置（按需模式：启动不拉起子进程）
                 let app_state_mcp = app_state_for_setup.clone();
                 tauri::async_runtime::spawn(async move {
                     let configs = load_mcp_configs().await;
-                    if configs.is_empty() {
-                        return;
-                    }
-                    tracing::info!("正在加载 {} 个持久化的 MCP 服务器", configs.len());
-                    // 加载工具注册表需要先获取 executor，再修改
-                    let executor = app_state_mcp.executor.clone();
-                    let mcp_clients = app_state_mcp.mcp_clients.clone();
-                    for config in configs {
-                        // 停用的 MCP 服务器不拉起子进程、不注册工具（不进入模型提示词），
-                        // 需要时由用户在设置中点「启用」即时连接。
-                        if !config.auto_connect {
-                            tracing::info!(
-                                "MCP 服务器 '{}' 已停用（auto_connect=false），跳过自动连接",
-                                config.name
-                            );
+                    tracing::info!(
+                        "加载 {} 个持久化 MCP 服务器配置（按需模式：启用项不启动，首次调用冷启动）",
+                        configs.len()
+                    );
+                    // 全量同步到按需中枢（停用项不入表；已删除项若运行中会被停止）
+                    app_state_mcp
+                        .lazy_mcp
+                        .set_configs(
+                            configs.clone(),
+                            app_state_mcp.executor.registry(),
+                            &app_state_mcp.mcp_clients,
+                        )
+                        .await;
+
+                    // 缓存预热：启用但本地无新鲜 schema 缓存的服务器，一次性
+                    // 拉起 → list_tools → 写缓存 → 立即停止，让首轮对话就能看到工具。
+                    // 预热失败只 warn（服务器未运行时模型看不到其工具，不阻断启动）。
+                    for config in configs.into_iter().filter(|c| c.auto_connect) {
+                        let cache = cncoder_tools::mcp::McpSchemaCache::load();
+                        if cache.get(&config.name).is_some() {
                             continue;
                         }
+                        tracing::info!("按需 MCP '{}' 无 schema 缓存，后台预热中…", config.name);
                         let mut client = McpClient::new(config.clone());
                         client.set_server_name(config.name.clone());
-                        match tokio::time::timeout(
+                        let warmed = match tokio::time::timeout(
                             std::time::Duration::from_secs(30),
                             client.start(),
                         )
                         .await
                         {
                             Ok(Ok(())) => {
-                                // 成功启动，注册工具
-                                match client.list_tools().await {
-                                    Ok(tools) => {
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(30),
+                                    client.list_tools(),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(tools)) => {
                                         let count = tools.len();
-                                        executor.registry().register_mcp_tools(tools, &config.name);
-                                        mcp_clients.lock().await.push(Arc::new(Mutex::new(client)));
+                                        let mut cache = cncoder_tools::mcp::McpSchemaCache::load();
+                                        cache.set(&config.name, tools);
+                                        cache.save();
                                         tracing::info!(
-                                            "MCP 服务器 '{}' 启动成功（{} 个工具）",
+                                            "按需 MCP '{}' schema 预热完成（{} 个工具），已停止",
                                             config.name,
                                             count
                                         );
+                                        true
                                     }
-                                    Err(e) => {
+                                    Ok(Err(e)) => {
                                         tracing::warn!(
-                                            "MCP 服务器 '{}' list_tools 失败: {}",
+                                            "按需 MCP '{}' 预热 list_tools 失败: {}",
                                             config.name,
                                             e
                                         );
-                                        let _ = client.stop().await;
+                                        false
+                                    }
+                                    Err(_) => {
+                                        tracing::warn!(
+                                            "按需 MCP '{}' 预热 list_tools 超时",
+                                            config.name
+                                        );
+                                        false
                                     }
                                 }
                             }
                             Ok(Err(e)) => {
-                                tracing::warn!("MCP 服务器 '{}' 启动失败: {}", config.name, e);
+                                tracing::warn!("按需 MCP '{}' 预热启动失败: {}", config.name, e);
+                                false
                             }
                             Err(_) => {
-                                tracing::warn!("MCP 服务器 '{}' 启动超时", config.name);
+                                tracing::warn!("按需 MCP '{}' 预热启动超时", config.name);
+                                false
                             }
-                        }
+                        };
+                        let _ = warmed;
+                        let _ = client.stop().await;
                     }
                 });
 
@@ -12455,7 +12574,14 @@ Start-Sleep -Milliseconds 300
                             // 清理 MCP 子进程，防止孤儿进程持续占用资源
                             // R16-DEEP-035: 用 tauri::async_runtime::spawn 代替 tokio::spawn，
                             // 窗口关闭回调不在 Tokio runtime guard 上下文中，tokio::spawn 会 panic
+                            let lazy_mcp_for_close = app_state.lazy_mcp.clone();
+                            let registry_for_close = app_state.executor.registry().clone();
                             tauri::async_runtime::spawn(async move {
+                                // 先统一停用按需 MCP（含从共享列表摘除/注销/停止）
+                                lazy_mcp_for_close
+                                    .deactivate_all(&registry_for_close, &mcp_clients)
+                                    .await;
+                                // 再兜底停止其余客户端（插件 MCP 等非按需连接）
                                 let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
                                     let clients = mcp_clients.lock().await;
                                     clients.iter().cloned().collect()
@@ -12465,7 +12591,7 @@ Start-Sleep -Milliseconds 300
                                         let _ = guard.stop().await;
                                     }
                                 }
-                                tracing::info!("窗口关闭时已清理 MCP 子进程");
+                                tracing::info!("窗口关闭时已清理 MCP 子进程（含按需 MCP）");
                             });
 
                             // 短暂延迟让 MCP 清理任务启动，避免窗口立即销毁导致 tokio runtime 提前关闭

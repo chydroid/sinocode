@@ -1,3 +1,18 @@
+## [CLI/GUI 1.0.409] - 2026-10-01
+
+### Summary of changes
+
+- **用户 MCP 全面按需化：冷启动 + 空闲自动停用，启用不再常驻 npx/node 子进程**。
+  - 新增应用级 `LazyUserMcpHub`（cncoder-tools）：设置中「启用」的用户 stdio MCP（如 Tavily Search、Playwright）启动时**不再拉起进程**，工具定义从磁盘 schema 缓存（`~/.cncoder/mcp-schema-cache.json`）直接暴露给模型；模型首次调用 `mcp__{server}__{tool}` 时由执行器冷启动对应服务器（start+list_tools 30s 超时、40s 调用预算，错误信息剔除 Bearer 密钥，失败不 latch 可重试），后台回收任务每 20s 扫描，空闲 300s（可用 `CNCODER_MCP_IDLE_TIMEOUT_SECS` 调整，clamp 60..3600）或进程死亡自动停止注销，下次调用再次冷启动；应用关闭统一 `deactivate_all` 兜底，杜绝孤儿进程。
+  - 启动/安装/启用时做一次性 schema 预热（拉起→list_tools→写缓存→立即停止），保证首轮对话就能看到工具；停用、卸载、reload、配置增删均与按需中枢全量同步。设置面板 MCP 行新增「按需·空闲 / 按需·运行中 / 已停用」徽标与蓝色空闲状态点，`get_mcp_server_status` 合并实时连接与空闲条目（工具数取磁盘缓存）。
+  - 顺带修复 MCP 分发按 `server_name` 精确匹配的历史缺陷：客户端保存原始名（如 "Tavily Search"）而 mcp__ 前缀里是规范化名（`Tavily_Search`），含空格/特殊字符的服务器此前实时分发永远命中不了；快/慢两条匹配路径统一改为规范化后比较。
+
+- **搜索主用内置 ripgrep 15.2.0 并升级 `--json` 结构化输出**（对齐 Claude Code/Codex 内置 rg 的确定性检索路线）。
+  - 安装包随附官方 15.2.0 `rg.exe`：Tauri NSIS 打入 `resources/bin/`，CLI zip 在 `cncoder.exe` 同级 `bin/` 布局；解析优先级 `CNCODER_RG_PATH` 环境变量 → exe 同级 `bin/rg` → 向上 4 级祖先 `resources/bin/rg`（同时覆盖安装态与开发态仓库根）→ PATH 系统 rg 兜底。
+  - search_files 改用 `rg --json` 流解析（path/line_number/lines.text 与 error 消息），输出仍归一为 `相对路径:行号:内容`，规避路径含冒号、二进制文件等文本模式歧义；既有 `--max-count=50`、10M 文件大小、忽略 glob、非法正则自动降级字面量、100 行/50000 字符截断全部保留。
+
+- **验证**：workspace `cargo test` 全绿（cncoder-tools 含新增 6 个按需中枢单测，0 失败），`cargo clippy -p cncoder-tools/cncoder-core/cncoder-gui --all-targets` 零警告，前端 tsc + vite build 通过；真实 `rg 15.2.0 --json` 命中解析已实测。
+
 ## [CLI/GUI 1.0.408] - 2026-10-01
 
 ### Summary of changes

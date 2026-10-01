@@ -10,6 +10,7 @@ pub mod error;
 pub mod executor;
 pub mod gitignore;
 pub mod html_utils;
+pub mod lazy_user_mcp;
 pub mod mcp;
 pub mod mcp_server;
 pub mod partition;

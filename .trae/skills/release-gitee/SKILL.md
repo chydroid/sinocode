@@ -67,7 +67,10 @@ $zipDir = "E:\develop\cncoder"
 $zipName = "CnCoder_CLI_1.0.XXX_x64.zip"
 $tmp = New-Item -ItemType Directory -Path "$zipDir\cli_pkg_tmp" -Force
 Copy-Item "target\release\cncoder.exe" "$tmp\cncoder.exe"
-Compress-Archive -Path "$tmp\cncoder.exe" -DestinationPath "$zipDir\$zipName" -Force
+# v1.0.409: 随包内置 ripgrep 15.2.0（解析器优先用同级 bin\rg.exe）
+New-Item -ItemType Directory -Path "$tmp\bin" -Force | Out-Null
+Copy-Item "resources\bin\rg.exe" "$tmp\bin\rg.exe"
+Compress-Archive -Path "$tmp\cncoder.exe","$tmp\bin" -DestinationPath "$zipDir\$zipName" -Force
 Remove-Item $tmp -Recurse -Force
 ```
 

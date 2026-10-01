@@ -316,6 +316,10 @@ pub struct ToolExecutor {
     /// 且引用计数 > 1，也能通过 `write()` 更新，避免 `Arc::get_mut` 静默失败。
     mcp_clients: Arc<RwLock<Option<crate::mcp::SharedMcpClients>>>,
 
+    /// 用户 MCP 按需连接中枢（可选）：设置后，受管服务器的工具调用在无存活
+    /// 连接时触发冷启动，空闲超时后由中枢自动停用
+    lazy_user_mcp: Arc<RwLock<Option<Arc<crate::lazy_user_mcp::LazyUserMcpHub>>>>,
+
     /// 撤销栈（共享，跨 Clone 实例）
     undo_stack: Arc<Mutex<Vec<UndoAction>>>,
 
@@ -566,6 +570,7 @@ impl ToolExecutor {
             registry,
             context,
             mcp_clients: Arc::new(RwLock::new(None)),
+            lazy_user_mcp: Arc::new(RwLock::new(None)),
             undo_stack: Arc::new(Mutex::new(Vec::new())),
             redo_stack: Arc::new(Mutex::new(Vec::new())),
             background_processes: Arc::new(Mutex::new(HashMap::new())),
@@ -602,6 +607,8 @@ impl ToolExecutor {
             context: self.context.clone(),
             // MCP 客户端：跨任务共享（避免每个批量任务重建连接）
             mcp_clients: Arc::clone(&self.mcp_clients),
+            // 用户按需 MCP 中枢：同样跨任务共享
+            lazy_user_mcp: Arc::clone(&self.lazy_user_mcp),
             // 可变状态：全部重置为空
             undo_stack: Arc::new(Mutex::new(Vec::new())),
             redo_stack: Arc::new(Mutex::new(Vec::new())),
@@ -641,6 +648,7 @@ impl ToolExecutor {
             registry: Arc::clone(&self.registry),
             context: fresh_context,
             mcp_clients: Arc::clone(&self.mcp_clients),
+            lazy_user_mcp: Arc::clone(&self.lazy_user_mcp),
             undo_stack: Arc::clone(&self.undo_stack),
             redo_stack: Arc::clone(&self.redo_stack),
             background_processes: Arc::clone(&self.background_processes),
@@ -736,6 +744,25 @@ impl ToolExecutor {
     /// 无论 ToolExecutor 的 Arc 引用计数多少都能正常工作。
     pub fn mcp_clients_handle(&self) -> Arc<RwLock<Option<crate::mcp::SharedMcpClients>>> {
         Arc::clone(&self.mcp_clients)
+    }
+
+    /// 设置用户 MCP 按需连接中枢
+    ///
+    /// 设置后，执行 `mcp__{server}__{tool}` 时若共享列表中无对应连接且该服务器
+    /// 由中枢受管，执行器会先触发冷启动，再走标准分发；空闲停用由中枢回收。
+    pub fn set_lazy_user_mcp_hub(&self, hub: Arc<crate::lazy_user_mcp::LazyUserMcpHub>) {
+        *self
+            .lazy_user_mcp
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hub);
+    }
+
+    /// 获取用户按需 MCP 中枢（未设置时 None，如 CLI/headless 路径）
+    pub fn lazy_user_mcp_hub(&self) -> Option<Arc<crate::lazy_user_mcp::LazyUserMcpHub>> {
+        self.lazy_user_mcp
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 预检查工具是否会因权限被拒绝（不实际执行工具）
@@ -1670,6 +1697,65 @@ impl ToolExecutor {
                 "execute_mcp_tool: 获取 mcp_clients 锁，工具名='{}'，服务器='{}'",
                 tool_name, server_name
             );
+
+            // 用户按需 MCP：该服务器由 LazyUserMcpHub 受管但共享列表中尚无存活
+            // 连接（应用启动不连接 / 空闲已被自动停用）时，先冷启动再分发。
+            // 冷启动失败直接把错误返回给模型（不 latch，下次调用会重试）。
+            let lazy_hub = self.lazy_user_mcp_hub();
+            if let Some(hub) = lazy_hub {
+                if hub.contains(server_name).await {
+                    let already_live = {
+                        let snapshot: Vec<SharedMcpClient> =
+                            clients_arc.lock().await.iter().cloned().collect();
+                        snapshot.iter().any(|c| {
+                            c.try_lock()
+                                // 共享列表中的 client 存原始名（如 "Tavily Search"），
+                                // server_name 是 mcp__ 前缀里的规范化名，需规范化后比较。
+                                .map(|g| {
+                                    crate::types::sanitize_tool_name(g.server_name()) == server_name
+                                })
+                                .unwrap_or(false)
+                        })
+                    };
+                    if !already_live {
+                        let activated = tokio::time::timeout(
+                            std::time::Duration::from_secs(40),
+                            hub.ensure_active(server_name, &self.registry, clients_arc),
+                        )
+                        .await;
+                        match activated {
+                            Ok(Ok(())) => {
+                                tracing::info!(
+                                    "按需 MCP '{}' 已为工具调用 '{}' 冷启动",
+                                    server_name,
+                                    tool_name
+                                );
+                            }
+                            Ok(Err(e)) => {
+                                return Err(ToolError::ExecutionFailed {
+                                    tool: tool_name.to_string(),
+                                    message: format!(
+                                        "按需 MCP 服务器 '{}' 冷启动失败: {}",
+                                        server_name, e
+                                    ),
+                                });
+                            }
+                            Err(_) => {
+                                return Err(ToolError::ExecutionFailed {
+                                    tool: tool_name.to_string(),
+                                    message: format!(
+                                        "按需 MCP 服务器 '{}' 冷启动超时（40s）",
+                                        server_name
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    // 无论冷启动还是复用：刷新最近使用时间，空闲回收计时重新开始
+                    hub.touch(server_name).await;
+                }
+            }
+
             // 先 clone 所有 client Arc 副本并释放全局锁，避免持全局锁等待 per-client 锁
             let target_arc = {
                 let client_arcs: Vec<SharedMcpClient> = {
@@ -1687,7 +1773,9 @@ impl ToolExecutor {
                 for client_arc in client_arcs.iter() {
                     match client_arc.try_lock() {
                         Ok(guard) => {
-                            if guard.server_name() == server_name {
+                            // client 存原始名（可能含空格），与 mcp__ 前缀里的规范化名比较
+                            if crate::types::sanitize_tool_name(guard.server_name()) == server_name
+                            {
                                 found = Some(client_arc.clone());
                                 break;
                             }
@@ -1717,7 +1805,7 @@ impl ToolExecutor {
                                 continue;
                             }
                         };
-                        if guard.server_name() == server_name {
+                        if crate::types::sanitize_tool_name(guard.server_name()) == server_name {
                             found = Some(client_arc.clone());
                             break;
                         }
@@ -4347,27 +4435,85 @@ fn should_skip_path(path: &Path) -> bool {
 }
 
 // =============================================================================
-// ripgrep 检测与集成
+// ripgrep 检测与集成（v1.0.409：主用内置 ripgrep 15.2.0，--json 结构化输出）
 // =============================================================================
 
-/// 检查系统是否安装了 ripgrep
+/// 解析 ripgrep 可执行文件路径：
 ///
-/// 优先使用系统安装的 rg 进行搜索，性能远超逐文件读取匹配。
+/// 优先级：
+/// 1. 环境变量 `CNCODER_RG_PATH` 显式覆盖；
+/// 2. 可执行文件同级 `bin/rg[.exe]`（CLI zip 布局：cncoder.exe + bin/rg.exe）；
+/// 3. 可执行文件向上 4 级祖先目录内的 `resources/bin/rg[.exe]`
+///    （Tauri 安装布局：安装目录/resources/bin/rg.exe；开发布局：仓库/resources/bin）；
+/// 4. PATH 中的系统 `rg`（has_ripgrep 另行探测版本可用性）。
+///
+/// 结果缓存；找不到内置二进制时返回 None，调用方退回 PATH 查找。
+fn resolve_bundled_ripgrep() -> Option<PathBuf> {
+    use std::sync::OnceLock;
+    static RESOLVED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    RESOLVED
+        .get_or_init(|| {
+            let exe_name = if cfg!(windows) { "rg.exe" } else { "rg" };
+
+            // 1. 环境变量覆盖
+            if let Ok(p) = std::env::var("CNCODER_RG_PATH") {
+                let pb = PathBuf::from(p);
+                if pb.is_file() {
+                    return Some(pb);
+                }
+            }
+
+            let exe = std::env::current_exe().ok()?;
+            let exe_dir = exe.parent()?;
+
+            // 2. 同级 bin/（CLI zip：cncoder.exe 与 bin/ 并列）
+            let sibling = exe_dir.join("bin").join(exe_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+
+            // 3. 向上查找 resources/bin/（Tauri 安装目录 & 开发态仓库根）
+            let mut ancestor: Option<&Path> = Some(exe_dir);
+            for _ in 0..4 {
+                let dir = ancestor?;
+                let candidate = dir.join("resources").join("bin").join(exe_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                ancestor = dir.parent();
+            }
+            None
+        })
+        .clone()
+}
+
+/// 检查 ripgrep 是否可用（内置 15.2.0 优先，PATH 中的系统 rg 兜底）
+///
+/// 优先使用内置/系统安装的 rg 进行搜索，性能远超逐文件读取匹配。
 fn has_ripgrep() -> bool {
     use std::sync::OnceLock;
     static RIPGREP_AVAILABLE: OnceLock<bool> = OnceLock::new();
     *RIPGREP_AVAILABLE.get_or_init(|| {
-        let mut cmd = std::process::Command::new("rg");
-        cmd.arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        // R12-F10: 补齐 CREATE_NO_WINDOW，避免首次探测时闪窗
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
+        let probe = |program: &Path| -> bool {
+            let mut cmd = std::process::Command::new(program);
+            cmd.arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            // R12-F10: 补齐 CREATE_NO_WINDOW，避免首次探测时闪窗
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            cmd.status().map(|s| s.success()).unwrap_or(false)
+        };
+        // 内置二进制存在即认为可用（发布包随附 15.2.0）
+        if let Some(bundled) = resolve_bundled_ripgrep() {
+            if probe(&bundled) {
+                return true;
+            }
         }
-        cmd.status().map(|s| s.success()).unwrap_or(false)
+        probe(Path::new("rg"))
     })
 }
 
@@ -8476,8 +8622,15 @@ async fn execute_grep_with_ripgrep(
         ),
     };
 
-    let mut cmd = command_no_window("rg");
+    // v1.0.409：主用内置 ripgrep 15.2.0（resources/bin/rg.exe），PATH rg 兜底；
+    // --json 结构化输出：确定性解析 path/line/text，规避路径含冒号、二进制等歧义，
+    // 与 Claude Code/Codex 内置 rg 的用法对齐。
+    let rg_program: std::ffi::OsString = resolve_bundled_ripgrep()
+        .map(|p| p.into_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("rg"));
+    let mut cmd = command_no_window(&rg_program);
     cmd.arg("--color=never")
+        .arg("--json")
         .arg("--max-count=50")
         .arg("--max-filesize=10M");
     if use_fixed_strings {
@@ -8515,8 +8668,8 @@ async fn execute_grep_with_ripgrep(
         })?;
 
     let exit_code = output.status.code().unwrap_or(-1);
+    let stderr = crate::decode_output(&output.stderr);
     if exit_code == 2 {
-        let stderr = crate::decode_output(&output.stderr);
         return Err(ToolError::ExecutionFailed {
             tool: "search_files".to_string(),
             message: format!("ripgrep error: {}", stderr.trim()),
@@ -8524,23 +8677,73 @@ async fn execute_grep_with_ripgrep(
     }
 
     let stdout = crate::decode_output(&output.stdout);
-    let stderr = crate::decode_output(&output.stderr);
 
-    let result = if stdout.is_empty() {
-        // v1.0.224：exit 1 = 无匹配（正常）；若同时有 stderr 告警（如个别目录无权限），
+    // 解析 --json 流（每行一个 JSON 消息），只取 type="match" 的命中。
+    // 输出格式与旧文本模式保持一致：`相对路径:行号:内容`。
+    let mut rendered: Vec<String> = Vec::new();
+    let mut json_errors: Vec<String> = Vec::new();
+    for raw_line in stdout.lines() {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(raw_line) else {
+            continue;
+        };
+        let Some(kind) = event.get("type").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        match kind {
+            "match" => {
+                let path_text = event
+                    .pointer("/data/path/text")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                let line_no = event.pointer("/data/line_number").and_then(|n| n.as_u64());
+                let hit_text = event
+                    .pointer("/data/lines/text")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .trim_end_matches(['\n', '\r']);
+                // 路径相对搜索目录展示（正斜杠归一），失败则用原始路径
+                let rel = Path::new(path_text)
+                    .strip_prefix(search_dir)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| path_text.replace('\\', "/"));
+                let rel = rel.trim_start_matches('/');
+                let line = match line_no {
+                    Some(n) => format!("{}:{}:{}", rel, n, hit_text),
+                    None => format!("{}:{}", rel, hit_text),
+                };
+                rendered.push(line);
+            }
+            "error" => {
+                if let Some(msg) = event.pointer("/data/message/text").and_then(|t| t.as_str()) {
+                    if !msg.trim().is_empty() {
+                        json_errors.push(msg.trim().to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let total = rendered.len();
+    let result = if total == 0 {
+        // v1.0.224：exit 1 = 无匹配（正常）；若同时有告警（个别目录无权限等），
         // 附带说明避免模型误以为全部目录都已搜索。
-        let warn_note = if !stderr.trim().is_empty() {
-            format!("\n[stderr] {}", stderr.trim())
-        } else {
+        let mut notes: Vec<String> = Vec::new();
+        if !stderr.trim().is_empty() {
+            notes.push(format!("[stderr] {}", stderr.trim()));
+        }
+        for e in json_errors.iter().take(5) {
+            notes.push(format!("[rg] {}", e));
+        }
+        let warn_note = if notes.is_empty() {
             String::new()
+        } else {
+            format!("\n{}", notes.join("\n"))
         };
         format!("{}no matches for '{}'{}", regex_note, pattern, warn_note)
     } else {
-        // v1.0.224：计数修正——旧实现把"展示的行数"当"匹配总数"，超过 100 条时误导。
-        let all_lines: Vec<&str> = stdout.lines().collect();
-        let total = all_lines.len();
         // #11 行级截断（minified JS 行可能上万字符）
-        let shown: Vec<String> = all_lines
+        let shown: Vec<String> = rendered
             .iter()
             .take(100)
             .map(|l| truncate_grep_line(l))
@@ -8935,6 +9138,36 @@ mod tests {
     use super::*;
     use crate::registry::ToolRegistry;
     use tempfile::TempDir;
+
+    // ── 内置 ripgrep 解析（v1.0.409）──────────────────────────────────────────
+
+    #[test]
+    fn bundled_ripgrep_resolves_in_repo_tree() {
+        // 显式覆盖时不做仓库布局断言
+        if std::env::var("CNCODER_RG_PATH").is_ok() {
+            return;
+        }
+        let exe_name = if cfg!(windows) { "rg.exe" } else { "rg" };
+        // CARGO_MANIFEST_DIR = crates/cncoder-tools，仓库根在两级之上
+        let known = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("resources")
+            .join("bin")
+            .join(exe_name);
+        if !known.exists() {
+            // 未随仓库携带二进制的环境（如稀疏检出）跳过
+            return;
+        }
+        let resolved = resolve_bundled_ripgrep().expect("仓库 resources/bin 下存在内置 rg，必须解析成功");
+        assert!(
+            resolved.ends_with(Path::new("resources").join("bin").join(exe_name)),
+            "解析路径应落在 resources/bin/{}：实际 {:?}",
+            exe_name,
+            resolved
+        );
+        assert!(has_ripgrep(), "内置 rg 存在时 has_ripgrep 必须为 true");
+    }
 
     // ── sanitize_tool_name 单元测试（v1.0.368 新增）───────────────────────────
 
