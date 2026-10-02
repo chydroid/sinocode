@@ -99,6 +99,45 @@ Pi 是 TypeScript monorepo（13 个包，约 18 万行 TS），CnCoder 是 Rust 
 
 > **待确认**：这两个 Pi 借鉴模块是否本应接线？如果是，则"接线"可能比"删除"更有价值。需在改造前确认设计意图。
 
+### 2.4 实施阶段分诊结论（v1.0.416）
+
+10 个零引用模块按「是否有活的等价实现」分为三类：
+
+| 类别 | 模块 | 处置 |
+|---|---|---|
+| **A. 确属重复**（存在存活且在用的等价实现） | `prompt_templates`(409) 重复 `plugins/commands.rs`；`config_import`(560) 重复 `plugins/import_config.rs`(1246) | ✅ **已删除**（v1.0.416，净减 969 行） |
+| **B. 真实能力但从未接线**（类型零外部引用，无等价实现） | `plan_dag`(1827)、`telemetry`(1408)、`productivity`(1275)、`setup_hints`(1059)、`active_char_estimate`(399)、`secret_input`(378)、`log_redact`(197) | ⏳ **待用户决策**：接线还是删除 |
+| **C. 有价值但接线有风险** | `file_mutation_queue`(212) | ⏳ 见 §2.5 |
+
+**能力落差留档**：`prompt_templates` 支持位置参数 `$1`/`$@`/`${@:N}`，存活的 `commands.rs` 只支持 `$ARGUMENTS`。
+若将来需要位置参数，应**加到 commands.rs（活的）**，而非复活平行死模块。
+
+### 2.5 `file_mutation_queue` 深查：隐患是真的，但不能简单接线
+
+**并行子代理确实会并发写同一文件**，已核实：
+
+- `MAX_CONCURRENT_AGENTS = 4`（`subagent.rs:37`）
+- 真实并发：`JoinSet`（`subagent.rs:1012`）
+- `general` 子代理工具集**含 `write_file` / `edit_file` / `run_command`**（`subagent.rs:639-651`）
+- **无 worktree / 目录隔离**
+
+但现有机制已覆盖大部分风险：
+
+| 风险 | 现状 |
+|---|---|
+| 半写 / 文件损坏 | ✅ 已防。所有编辑工具走**原子写**（tmp + `sync_all` + rename） |
+| `edit_file` 并发改同区域 | ✅ 会**响亮报错**（`old_str` 锚点找不到 → `EditConflict` 可恢复错误） |
+| `edit_file` 并发改不同区域 | ✅ 实际安全（执行时新鲜读取，`:5626`） |
+| **`edit_file` 的 read→write 窗口** | ⚠️ **真实存在**：两子代理几乎同时读同一文件，A 写完后 B 用旧内容计算再写，A 的改动被**静默覆盖** |
+| `write_file` 并发覆盖 | ⚠️ 语义冲突，**加锁也解决不了**（是"最后写者赢"，不是数据撕裂） |
+| `run_command` | ⚠️ 路径无界，无法按文件加锁 |
+
+**结论**：该模块**不是重复代码**，也确实对应一个真实窗口（`edit_file` 的 read→write）。
+但接线到执行器热路径有**重入死锁风险**（若某工具内部再次调用受锁保护的工具，
+tokio `Mutex` 不可重入 → 死锁），且需要为每个工具抽取路径参数。
+
+**建议**：接线需要专门设计（见 §11 备注），不宜顺手做。
+
 ---
 
 ## 3. 架构级差距：`agent.rs` 巨型文件与串行/并行双路径
