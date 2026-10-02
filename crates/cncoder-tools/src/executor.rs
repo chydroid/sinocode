@@ -4112,6 +4112,50 @@ pub(crate) fn safe_truncate(s: &str, max_bytes: usize) -> &str {
     &s[..boundary]
 }
 
+/// v1.0.420：取不超过 `max_bytes` 的最长**整行**前缀。
+///
+/// `safe_truncate` 只保证 UTF-8 字符边界，**不保证行边界**——它会切出半行。
+/// 半行 JSON / 半行代码会让模型据此产出语法错误（对标 Pi `truncate.ts`
+/// 明确要求 "Never returns partial lines"）。
+///
+/// 先用 `safe_truncate` 拿到字符安全的窗口，再回退到该窗口内最后一个换行符之后；
+/// 若连第一行都放不下则返回空串——宁可少给，也不给半行。
+pub(crate) fn head_at_line_boundary(s: &str, max_bytes: usize) -> &str {
+    let head = safe_truncate(s, max_bytes);
+    if head.len() >= s.len() {
+        return s;
+    }
+    match head.rfind('\n') {
+        Some(i) => &head[..i + 1],
+        None => "",
+    }
+}
+
+/// v1.0.420：取从 `from` 之后的下一个**行首**到字符串末尾。
+///
+/// 用于截断尾部——若不吸附到行首，尾部的第一行会是从中间截断的半行。
+pub(crate) fn tail_from_line_boundary(s: &str, from: usize) -> &str {
+    let mut i = from.min(s.len());
+    // 先对齐到字符边界
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    if i >= s.len() {
+        return "";
+    }
+    // 判定 i 是否已是**行首**：行首 = 串首，或紧跟换行符之后。
+    // 注意不能用「s[i] != '\n'」当作「在行中间」——换行符之后的第一个字符
+    // 本身就是行首（其值当然不是 '\n'）。
+    let at_line_start = i == 0 || s.as_bytes()[i - 1] == b'\n';
+    if !at_line_start {
+        match s[i..].find('\n') {
+            Some(p) => i += p + 1,
+            None => return "", // 剩余部分没有完整行
+        }
+    }
+    &s[i..]
+}
+
 // =============================================================================
 // #3 Pi 式工具输出截断：双维度默认值（行数 2000 + 字节 50KB）
 // =============================================================================
@@ -4302,15 +4346,13 @@ pub fn truncate_output_smart(content: &str, max_bytes: usize) -> String {
     let head_size = (max_bytes as f64 * 0.6) as usize;
     let tail_size = max_bytes.saturating_sub(head_size);
 
-    let head = safe_truncate(content, head_size);
+    // v1.0.420：头尾都吸附到**行边界**。此前头用 `safe_truncate`、尾用裸字符
+    // 边界对齐，两者都会切出半行；半行 JSON / 半行代码会诱导模型产出语法错误。
+    let head = head_at_line_boundary(content, head_size);
 
-    // 尾部：从末尾向前取 tail_size 字节，找到有效 UTF-8 边界
+    // 尾部：从末尾向前取 tail_size 字节，再吸附到行首
     let tail_start = content.len().saturating_sub(tail_size);
-    let mut tail_boundary = tail_start;
-    while tail_boundary < content.len() && !content.is_char_boundary(tail_boundary) {
-        tail_boundary += 1;
-    }
-    let tail = &content[tail_boundary..];
+    let tail = tail_from_line_boundary(content, tail_start);
 
     format!(
         "{}\n...[truncated {} bytes, full output available via read_tool_result]...\n{}",
@@ -11414,6 +11456,80 @@ fn beta() {
         let content = "short content";
         let result = truncate_output_smart(content, 100);
         assert_eq!(result, content);
+    }
+
+    // ── v1.0.420：行边界安全（对标 Pi truncate.ts "Never returns partial lines"）──
+
+    /// 截断输出的**头尾**都必须是原文的完整行。
+    ///
+    /// 这是本次修复的核心属性：此前头用 `safe_truncate`（只保证 UTF-8 字符边界）、
+    /// 尾用裸字符边界对齐，两者都会切出半行。半行 JSON / 半行代码会让模型
+    /// 据此产出语法错误——属于「工具输出污染模型输出」的隐性故障。
+    #[test]
+    fn test_truncate_output_smart_never_returns_partial_lines() {
+        // 每行 20 字节、共 200 行；max_bytes 刻意选在行中间
+        let lines: Vec<String> = (0..200)
+            .map(|i| format!("{:0>4}-abcdefghijklmnop", i))
+            .collect();
+        let content = lines.join("\n");
+
+        for max_bytes in [37usize, 61, 100, 250, 900] {
+            let out = truncate_output_smart(&content, max_bytes);
+            if out == content {
+                continue; // 未触发截断
+            }
+            // 去掉中间的截断说明行，剩下的头/尾每一行都必须能在原文中找到
+            let mut segs = out.splitn(3, "\n...[truncated");
+            let head = segs.next().unwrap();
+            let rest = segs.next().unwrap_or("");
+            let tail = rest.split_once("]...\n").map(|(_, t)| t).unwrap_or("");
+
+            for line in head.lines().filter(|l| !l.is_empty()) {
+                assert!(
+                    lines.iter().any(|l| l == line),
+                    "头部出现了原文不存在的半行 {:?}（max_bytes={}）",
+                    line,
+                    max_bytes
+                );
+            }
+            for line in tail.lines().filter(|l| !l.is_empty()) {
+                assert!(
+                    lines.iter().any(|l| l == line),
+                    "尾部出现了原文不存在的半行 {:?}（max_bytes={}）",
+                    line,
+                    max_bytes
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_truncate_output_smart_first_line_too_long_yields_no_partial() {
+        // 第一行就超过 head_size：此前会切出半行，现在应给空串而不是半行
+        let long_first = "x".repeat(500);
+        let content = format!("{}\nsecond line\nthird line", long_first);
+        let out = truncate_output_smart(&content, 100);
+        assert!(
+            !out.contains(&"x".repeat(50)),
+            "不得输出第一行的半截内容"
+        );
+        assert!(out.contains("truncated"), "仍应给出截断说明");
+    }
+
+    #[test]
+    fn test_head_and_tail_at_line_boundary_helpers() {
+        let s = "aaaa\nbbbb\ncccc\ndddd";
+        // 预算恰好切在 "bbbb" 中间 → 只能取到 "aaaa\n"
+        assert_eq!(head_at_line_boundary(s, 6), "aaaa\n");
+        // 预算足够 → 原样返回
+        assert_eq!(head_at_line_boundary(s, 100), s);
+        // 首行就超预算 → 空串而非半行
+        assert_eq!(head_at_line_boundary(s, 2), "");
+
+        // from 落在 "cccc" 中间 → 吸附到 "dddd" 那一行
+        assert_eq!(tail_from_line_boundary(s, 11), "dddd");
+        // from 已是行首 → 原样
+        assert_eq!(tail_from_line_boundary(s, 10), "cccc\ndddd");
     }
 
     // ── E1: 错误行优先截断测试 ──
