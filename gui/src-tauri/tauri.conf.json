@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicegui/nicegui/refs/heads/main/tauri/tauri.conf.schema.json",
   "productName": "CnCoder",
-  "version": "1.0.420",
+  "version": "1.0.421",
   "identifier": "com.cncoder.app",
   "build": {
     "beforeDevCommand": "npm run dev",

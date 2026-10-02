@@ -2942,6 +2942,16 @@ impl ToolExecutor {
                                 {
                                     truncate_at += 1;
                                 }
+                                // v1.0.421：再对齐到**行首**。此前只对齐字符边界，
+                                // 缓冲区可能以半行开头——流式输出被后续 read_tool_result
+                                // 读回时，模型会看到一行缺头的代码（与 v1.0.420 修的
+                                // 静态截断是同一类缺陷，只是发生在流式路径）。
+                                if truncate_at < guard.len() {
+                                    match guard[truncate_at..].find('\n') {
+                                        Some(p) => truncate_at += p + 1,
+                                        None => truncate_at = guard.len(),
+                                    }
+                                }
                                 if truncate_at < guard.len() {
                                     let _ = guard.drain(..truncate_at);
                                     guard.insert_str(0, "...[output truncated]...\n");
@@ -2974,6 +2984,13 @@ impl ToolExecutor {
                                     && !guard.is_char_boundary(truncate_at)
                                 {
                                     truncate_at += 1;
+                                }
+                                // v1.0.421：再对齐到行首（同上，避免半行开头）
+                                if truncate_at < guard.len() {
+                                    match guard[truncate_at..].find('\n') {
+                                        Some(p) => truncate_at += p + 1,
+                                        None => truncate_at = guard.len(),
+                                    }
                                 }
                                 if truncate_at < guard.len() {
                                     let _ = guard.drain(..truncate_at);
@@ -3017,6 +3034,13 @@ impl ToolExecutor {
             let mut truncate_at = buf.len().saturating_sub(TARGET_SIZE);
             while truncate_at < buf.len() && !buf.is_char_boundary(truncate_at) {
                 truncate_at += 1;
+            }
+            // v1.0.421：再对齐到行首（同上，避免半行开头）
+            if truncate_at < buf.len() {
+                match buf[truncate_at..].find('\n') {
+                    Some(p) => truncate_at += p + 1,
+                    None => truncate_at = buf.len(),
+                }
             }
             if truncate_at < buf.len() {
                 let _ = buf.drain(..truncate_at);
@@ -4162,6 +4186,18 @@ pub(crate) fn tail_from_line_boundary(s: &str, from: usize) -> &str {
 /// Pi 式工具输出截断双维度默认值
 pub const TRUNCATE_DEFAULT_MAX_LINES: usize = 2000;
 pub const TRUNCATE_DEFAULT_MAX_BYTES: usize = 50 * 1024; // 50KB
+
+/// v1.0.421：**工具输出正文的唯一上限**。
+///
+/// 此前散落的阈值跨 `30 ~ 120_000`（4000 倍），语义上同属"工具输出该留多少"
+/// 却被切成十余档；其中 `search_files` 的两处（120KB / 80KB）甚至**超过本常量
+/// 2.4 倍 / 1.6 倍**——输出先膨胀到 120KB，才轮到 `guard_context_overflow`
+/// 的 50KB 硬上限收口，中间白白构造并丢弃大块缓冲。
+///
+/// 现统一到本常量：**任何工具在交给模型前，正文都不应超过 50KB**。
+/// 下层更细的分档（错误行优先、诊断片段、后台流式 900KB 缓冲）是**不同性质**的
+/// 裁剪——前者控制"给模型看多少"，后者控制"进程内缓冲多大"，不应混为一谈。
+pub const TRUNCATE_BODY_BYTES: usize = TRUNCATE_DEFAULT_MAX_BYTES;
 
 /// 双维度截断结果元数据
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9496,7 +9532,7 @@ async fn execute_read_session_history(
 
     Ok(ToolExecutionResult::success(
         "read_session_history",
-        truncate_output_smart(&results, 120_000),
+        truncate_output_smart(&results, TRUNCATE_BODY_BYTES),
     ))
 }
 
@@ -9521,7 +9557,7 @@ async fn execute_list_sessions(
 
     Ok(ToolExecutionResult::success(
         "list_sessions",
-        truncate_output_smart(&results, 80_000),
+        truncate_output_smart(&results, TRUNCATE_BODY_BYTES),
     ))
 }
 
@@ -11459,6 +11495,57 @@ fn beta() {
     }
 
     // ── v1.0.420：行边界安全（对标 Pi truncate.ts "Never returns partial lines"）──
+
+    /// v1.0.421：后台流式缓冲的截断同样不得以半行开头。
+    ///
+    /// 与 v1.0.420 修的静态截断是同一类缺陷，只是发生在流式路径：
+    /// `append_bg_line` 与两个 stdout 读取任务原先只把截断点对齐到**字符边界**，
+    /// 于是缓冲区首行可能是被从中间切断的半行。该缓冲内容会经 `read_tool_result`
+    /// 回读给模型，缺头的代码会诱导模型产出语法错误。
+    #[test]
+    fn test_append_bg_line_truncates_at_line_boundary() {
+        let mut buf = String::new();
+        let line = format!("{}\n", "L".repeat(39));
+        while buf.len() <= 1_048_576 {
+            buf.push_str(&line);
+        }
+        let total_lines = buf.lines().count();
+
+        let mut appended = 0usize;
+        while buf.len() > 1_048_576 && appended < 10 {
+            crate::executor::ToolExecutor::append_bg_line(
+                &mut buf,
+                "next line that pushes it over the cap",
+            );
+            appended += 1;
+        }
+
+        const MARKER: &str = "...[output truncated]...\n";
+        assert!(
+            buf.starts_with(MARKER),
+            "截断后应以标记开头，实际: {:?}",
+            &buf[..buf.len().min(40)]
+        );
+        // 标记之后必须是一个**完整行**（每行都是 39 个 L + 换行）
+        let first_rest = buf[MARKER.len()..].lines().next().unwrap_or("");
+        assert!(
+            first_rest.starts_with('L'),
+            "标记之后必须是以 L 开头的完整行，不能是半行，实际: {:?}",
+            first_rest
+        );
+        assert!(
+            buf.lines().count() < total_lines,
+            "截断应丢弃了头部若干行"
+        );
+    }
+
+    #[test]
+    fn test_truncate_body_bytes_matches_hard_cap() {
+        // v1.0.421：工具输出正文上限必须与 50KB 硬上限一致，
+        // 不得再出现 120KB / 80KB 这类超限值（先膨胀再收口，白白浪费）
+        assert_eq!(TRUNCATE_BODY_BYTES, 50 * 1024);
+        assert_eq!(TRUNCATE_BODY_BYTES, TRUNCATE_DEFAULT_MAX_BYTES);
+    }
 
     /// 截断输出的**头尾**都必须是原文的完整行。
     ///
