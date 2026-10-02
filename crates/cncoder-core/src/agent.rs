@@ -16160,6 +16160,42 @@ impl AgentLoop {
             // 分离当前层的工具调用为并发组和串行组：
             // - 并发组：注册的可并行工具（非 task），可通过 execute_concurrent 并发执行
             // - 串行组：task 工具、未注册（MCP）工具、以及非并行工具（写入/git 等需串行）
+            //
+            // v1.0.417：以下 4 项能力**只存在于串行侧**，经核实属于「并发侧不可达」，
+            // 不是漏补。请勿在并发路径补它们，否则会引入对不可达分支的无效代码。
+            // 依据（逐项核实于 cncoder-tools 注册表与 executor）：
+            //
+            // 1. create_checkpoint（D3 写操作前自动检查点）
+            //    触发条件是 `Self::is_file_write_tool(&tool_name)`。该名单覆盖
+            //    write_file / edit_file / delete_file / move_file / apply_patch /
+            //    multi_edit / syntax_aware_edit 等，而注册表中真实存在的写工具
+            //    （write_file、edit_file）标记均为 `parallelizable(false)`
+            //    （registry.rs「写入，需串行」）；delete_file / move_file /
+            //    create_file / apply_patch 等自 v1.0.405 起已从注册表移除
+            //    （统一别名到 run_command / write_file / edit_file）。
+            //    结论：并发组按构造成员上不可能含写工具，checkpoint 无触发可能。
+            //    ⚠️ 若将来把写工具标记为 parallelizable=true，必须同时把 checkpoint
+            //    补到并发路径，否则 /rewind 会在并发轮次下静默失去回滚点。
+            //
+            // 2. task_mutation_observed（auto_review 门槛）
+            //    触发条件是 `MUTATING_TOOL_NAMES.contains(tool_name)`，名单为
+            //    edit_file / write_file / delete_file / move_file —— 与 (1) 同一批
+            //    写工具，同样全部 parallelizable=false 或已移除，不可达。
+            //
+            // 3. maybe_spawn_background_watch（后台进程看护）
+            //    触发条件是 `exec_result.background_id.is_some()`。全仓唯一写
+            //    background_id 的位置是 executor 对 **run_command** 的
+            //    `ReadOutcome::ConvertedToBackground` 分支；而 run_command 标记为
+            //    `parallelizable(false)`（「可能有副作用，需串行」），恒在串行组。
+            //    结论：并发工具永不返回 background_id，看护逻辑不可达。
+            //
+            // 4. is_anchor_reread_tool（失败时自动回读锚点文件）
+            //    触发条件是失败工具属于锚点定位型编辑工具（edit_file / multi_edit /
+            //    apply_patch / hash_edit / insert_at_line / replace_lines 等），
+            //    与 (1) 同一批写工具，不可达。
+            //
+            // 已核实可达并已补齐的是 publish_tool_started / publish_tool_completed
+            // （见并发路径内 G7 注释）——它们不依赖工具是否写文件，故并发组必然命中。
             let mut concurrent_calls: Vec<&ToolCall> = Vec::new();
             let mut serial_calls: Vec<&ToolCall> = Vec::new();
             for &idx in layer {
@@ -16391,6 +16427,22 @@ impl AgentLoop {
                         continue;
                     }
 
+                    // G7: 发布工具开始事件到 Event Bus（借鉴 jcode bus）
+                    // v1.0.417 补齐：此前本调用只存在于串行路径（见 serial_calls 分支），
+                    // 并发轮次下 EventBus 收不到任何 ToolStarted，订阅方（GUI 日志面板 /
+                    // 消费统计看板）会漏掉整批并发工具。
+                    // 位置选在 filtered_concurrent 之后而非批首：串行路径的 publish 位于
+                    // 「全部守卫通过之后、执行之前」（见串行分支），因此被参数解析 /
+                    // PreToolUse / 沙箱守卫拦下的调用不应发布 Started。放在此处可保证
+                    // 「发布的 Started 集合 == 实际执行的调用集合」，与串行路径语义一致，
+                    // 且不会出现有 Started 无 Completed 的悬空事件。
+                    // R9-BUG-003: 仅在 session_id 存在时发布。
+                    if let Some(sid) = self.session_id.as_deref() {
+                        for (tc, _) in &filtered_concurrent {
+                            crate::event_bus::publish_tool_started(sid, &tc.id, &tc.function.name);
+                        }
+                    }
+
                     let concurrent_args: Vec<(String, serde_json::Value)> = filtered_concurrent
                         .iter()
                         .map(|(_, args)| args.clone())
@@ -16497,6 +16549,24 @@ impl AgentLoop {
                                         },
                                     })
                                     .await;
+
+                                // G7: 发布工具完成事件到 Event Bus（借鉴 jcode bus）
+                                // v1.0.417 补齐：与上面的 publish_tool_started 对称，
+                                // 此前只存在于串行路径，并发轮次下 EventBus 只有 Started
+                                // 概念而无 Completed，订阅方无法判断成功/失败与耗时。
+                                // 注意：只在本 Ok 分支发布，与串行路径完全一致——串行侧的
+                                // Err 分支同样不发布 completed（工具抛异常 ≠ 工具完成）。
+                                // 因此 Err 时 EventBus 上会出现「有 Started 无 Completed」，
+                                // 这是两侧一致的既定语义，不要在并发侧单独补 Err 发布。
+                                if let Some(sid) = self.session_id.as_deref() {
+                                    crate::event_bus::publish_tool_completed(
+                                        sid,
+                                        &tc.id,
+                                        &tool_name,
+                                        exec_result.success,
+                                        exec_result.duration_ms,
+                                    );
+                                }
 
                                 // 记录失败方案（仅不可恢复错误才记录，避免策略误导）
                                 if !exec_result.success {
@@ -23371,6 +23441,223 @@ mod tests {
         let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
         let config = AgentLoopConfig::default();
         AgentLoop::new(config, Arc::new(provider), executor)
+    }
+
+    /// 构造一条含**多个** tool_call 的助手响应。
+    ///
+    /// v1.0.417：用于把一轮推理驱动到 `step_execute` 的**并发**路径。
+    /// 单 tool_call 的 `tool_call_response` 只能触发串行分支（`execute_concurrent`
+    /// 对单个调用直接走 `execute`，事件发布路径与串行分支不同），无法覆盖
+    /// 「并发批次下的 EventBus 发布」这一本次补齐的目标。
+    fn multi_tool_call_response(calls: &[(&str, &str)]) -> ChatResponse {
+        let tool_calls: Vec<ToolCall> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, args))| ToolCall {
+                id: format!("call_multi_{}", i),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: name.to_string(),
+                    arguments: args.to_string(),
+                },
+            })
+            .collect();
+        ChatResponse {
+            id: "mock-id".to_string(),
+            model: "mock-model".to_string(),
+            choices: vec![Choice {
+                index: 0,
+                message: ChatMessage::assistant_with_tools("", tool_calls),
+                finish_reason: "tool_calls".to_string(),
+            }],
+            usage: Usage {
+                prompt_tokens: 10,
+                completion_tokens: 20,
+                total_tokens: 30,
+                ..Default::default()
+            },
+            thinking: None,
+        }
+    }
+
+    // =======================================================================
+    // v1.0.417：step_execute 串/并行双路径补齐回归测试
+    // =======================================================================
+
+    /// v1.0.417 回归：**并发轮次下 EventBus 必须收到 ToolStarted / ToolCompleted**。
+    ///
+    /// 此前 `publish_tool_started` / `publish_tool_completed` 只存在于串行分支，
+    /// 并发批次完全不发布——事件总线基础设施已在（event_bus.rs 注明 9 个 publish
+    /// 便捷函数"已全面接入"），但并发工具占实际执行量的绝大多数，订阅方会漏掉
+    /// 绝大部分工具事件。本用例用两个 `read_file`（parallelizable=true，落在同一
+    /// 层）驱动到并发路径，断言两个 call_id 都各自成对出现 Started + Completed。
+    ///
+    /// 关键：两个 read_file 都指向**真实存在**的文件，使其走 Ok 分支
+    /// （文件不存在时执行器返回 Err，Err 分支按设计不发布 Completed——
+    /// 该行为与串行路径一致，见并发路径内的注释说明）。
+    #[tokio::test]
+    async fn test_concurrent_turn_publishes_tool_started_and_completed() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.txt"), "alpha").unwrap();
+        std::fs::write(temp.path().join("b.txt"), "beta").unwrap();
+
+        let provider = MockQueueProvider::new(vec![
+            multi_tool_call_response(&[
+                ("read_file", r#"{"file_path":"a.txt"}"#),
+                ("read_file", r#"{"file_path":"b.txt"}"#),
+            ]),
+            MockQueueProvider::text_response(
+                "完成\n<summary-start>\n## 任务完成\n**完成的功能**：并发事件发布\n\
+                 **结论**：已完成\n</summary-end>",
+            ),
+        ]);
+        // 工作目录指向临时目录，使 read_file 的相对路径能解析到真实文件。
+        let registry = Arc::new(ToolRegistry::default());
+        let ctx = ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let executor = Arc::new(ToolExecutor::new(registry, ctx));
+        let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+        // EventBus 是进程级全局广播，用唯一 session_id 过滤并行测试的干扰事件。
+        let session = format!("concurrent_bus_test_{}", std::process::id());
+        agent.set_session_id(session.clone());
+        let mut event_rx = agent.subscribe().unwrap();
+
+        // 订阅必须早于事件发布（并发路径在 step_execute 内同步发布）。
+        let mut bus = crate::event_bus::subscribe();
+        while bus.try_recv().is_some() {}
+
+        let handle = tokio::spawn(async move { agent.run("读取两个文件".to_string()).await });
+        let drain = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(event) = event_rx.recv().await {
+                if let AgentStreamEvent::Done { .. } = event {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(drain.is_ok(), "事件循环应正常结束（未超时）");
+        assert!(handle.await.unwrap().is_ok(), "run 应成功");
+
+        // 收集本 session 的 Started / Completed
+        let mut started: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut completed: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        while let Some(ev) = bus.try_recv() {
+            match ev {
+                crate::event_bus::BusEvent::ToolStarted {
+                    session_id,
+                    tool_call_id,
+                    ..
+                } if session_id == session => {
+                    started.insert(tool_call_id);
+                }
+                crate::event_bus::BusEvent::ToolCompleted {
+                    session_id,
+                    tool_call_id,
+                    success,
+                    ..
+                } if session_id == session => {
+                    completed.insert(tool_call_id, success);
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            started.len(),
+            2,
+            "并发批次中两个工具都应向 EventBus 发布 ToolStarted，实际: {:?}",
+            started
+        );
+        assert_eq!(
+            completed.len(),
+            2,
+            "并发批次中两个工具都应向 EventBus 发布 ToolCompleted，实际: {:?}",
+            completed
+        );
+        // Started 与 Completed 必须严格成对（无悬空 Started）
+        for id in &started {
+            assert!(
+                completed.contains_key(id),
+                "tool_call_id={} 有 ToolStarted 但无 ToolCompleted（事件悬空）",
+                id
+            );
+            // 两个 read_file 均指向真实存在的文件，success 必须为 true，
+            // 确保本用例确实验证了 Ok 分支（Err 分支按设计不发布 Completed）。
+            assert!(
+                completed[id],
+                "tool_call_id={} 的 ToolCompleted 应报告成功（read_file 读取真实文件）",
+                id
+            );
+        }
+    }
+
+    /// v1.0.417 回归：**并发组的成员不变量**。
+    ///
+    /// 本次补齐的判定依赖一个前提——注册表中真实存在的文件写工具全部
+    /// `parallelizable(false)`，因此永不进入并发组；若该前提被破坏，
+    /// checkpoint / task_mutation_observed / 锚点回读 / 后台看护 这 4 项能力
+    /// 就会在并发轮次下静默失效（这正是 v1.0.417 在 `step_execute` 内注释警告的
+    /// 升级条件）。此用例把该前提固化为可执行断言，防止后续维护者把写工具
+    /// 误标为可并发（或误以为漏补）而无人察觉。
+    #[test]
+    fn test_write_tools_are_never_parallelizable() {
+        let registry = ToolRegistry::default();
+
+        // 注册表中真实存在的写工具必须全部标记为需串行。
+        for name in ["write_file", "edit_file"] {
+            assert!(
+                registry.contains(name),
+                "写工具 {} 应存在于注册表（若被移除请同步更新本用例与 step_execute 注释）",
+                name
+            );
+            assert!(
+                !registry.is_parallelizable(name),
+                "写工具 {} 绝不能标记为 parallelizable=true：会进入并发组，\
+                 使 D3 检查点 / auto_review 门槛 / 锚点回读 / 后台看护 4 项能力静默失效",
+                name
+            );
+        }
+
+        // 其余 is_file_write_tool 名单成员自 v1.0.405 起已从注册表移除，
+        // 未注册工具按 registry.is_parallelizable 的定义返回 false，同样不可并发。
+        for name in [
+            "create_file",
+            "delete_file",
+            "remove_file",
+            "rename_file",
+            "move_file",
+            "copy_file",
+            "hash_edit",
+            "hashline_edit",
+            "patch",
+            "apply_patch",
+            "insert_at_line",
+            "replace_lines",
+            "multi_edit",
+            "syntax_aware_edit",
+        ] {
+            assert!(
+                !registry.is_parallelizable(name),
+                "已移除的写工具 {} 不应被标记为可并发",
+                name
+            );
+        }
+
+        // run_command 是唯一会产生 background_id 的工具（executor 的
+        // ReadOutcome::ConvertedToBackground 分支），必须恒为串行，否则
+        // maybe_spawn_background_watch 会成为并发侧的可达分支。
+        assert!(
+            registry.contains("run_command"),
+            "run_command 应存在于注册表"
+        );
+        assert!(
+            !registry.is_parallelizable("run_command"),
+            "run_command 绝不能标记为 parallelizable=true：它是唯一产生 background_id \
+             的工具，并发化会让后台看护逻辑在并发路径上漏跑"
+        );
     }
 
     // =======================================================================

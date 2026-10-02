@@ -1,3 +1,36 @@
+## [CLI/GUI 1.0.417] - 2026-10-02
+
+### Summary of changes
+
+- **补齐 `step_execute` 串/并行双路径的不对称：并发轮次下 EventBus 此前完全收不到工具事件**。这是 P0 计划（`docs/plan-step-execute-dual-path.md`）的 Phase A（只补漏、不做结构合并）。计划列出 6 项「仅存在于串行侧」的能力，逐项核实后判定为 **1 项应补 + 4 项并发侧不可达 + 1 项本就有**（`parallelism_budget` 两侧皆备），本版完成其中的补齐与留证。
+
+  **已补：`publish_tool_started` / `publish_tool_completed`（G7 事件总线）**
+  - 此前这两个发布调用只存在于串行分支（`agent.rs` serial_calls）。并发批次一条都不发——而并发工具占实际执行量的绝大多数（`read_file` / `search_files` / `web_search` / `todo_write` / `list_directory` / 全部 MCP 工具均为 `parallelizable(true)`）。后果是静默的：EventBus 基础设施早已铺好（`event_bus.rs` 注明 9 个 publish 便捷函数"已全面接入"），但订阅方（GUI 日志面板、消费统计看板）会漏掉绝大部分工具事件，且不报任何错。
+  - 改动位置：Started 放在 `filtered_concurrent` 构造完成**之后**（与串行路径「全部守卫通过后才发布」的语义对齐，保证「发布的 Started 集合 == 实际执行的调用集合」，不产生悬空事件）；Completed 放在并发 Ok 分支的 `ToolCallFinished` 之后。
+  - Err 分支**不**发布 Completed——串行侧同样不发布（工具抛异常 ≠ 工具完成），两侧语义保持一致，不在并发侧单独发明新语义。
+
+  **判定为「并发侧不可达」并已在代码内留注释说明（4 项，请勿重复补）**：
+  | 能力 | 不可达原因 |
+  |---|---|
+  | `create_checkpoint`（D3 写操作前检查点） | 触发条件是 `is_file_write_tool`，而注册表中真实存在的写工具（`write_file` / `edit_file`）标记均为 `parallelizable(false)`；`delete_file` / `move_file` / `apply_patch` 等自 v1.0.405 起已从注册表移除 |
+  | `task_mutation_observed`（auto_review 门槛） | 触发条件是 `MUTATING_TOOL_NAMES`（`edit_file` / `write_file` / `delete_file` / `move_file`），与上同一批写工具 |
+  | `maybe_spawn_background_watch`（后台看护） | 全仓唯一写 `background_id` 的位置是 executor 对 **`run_command`** 的 `ReadOutcome::ConvertedToBackground` 分支，而 `run_command` 标记为 `parallelizable(false)` |
+  | `is_anchor_reread_tool`（失败时回读锚点文件） | 触发条件是锚点定位型编辑工具，与上同一批写工具 |
+
+  ⚠️ **升级条件已写进注释**：若将来把写工具（或 `run_command`）标记为 `parallelizable(true)`，必须同时把这 4 项补到并发路径，否则 `/rewind` 会在并发轮次下静默失去回滚点、auto_review 门槛失效、后台进程失管。
+
+  **关于 `create_checkpoint` 的额外核查**（计划要求格外谨慎）：已读 `checkpoint.rs` 确认 `create_checkpoint_background` **非幂等**（每次调用生成新 UUID + git 快照 + per-file 快照 + 写 index + 可能触发 `cleanup()` 淘汰旧检查点），在并发批次中重复创建会加速检查点淘汰、改变落盘行为。鉴于其触发条件在并发侧本就不可达，**本版不动它**——既避免引入上述风险，也避免写无人可达的分支。
+
+- **新增 2 个回归测试**：
+  - `test_concurrent_turn_publishes_tool_started_and_completed`：用两个真实存在的临时文件驱动 `read_file` × 2 走并发路径，断言 EventBus 收到 2 组 Started + Completed 且**严格成对**（无悬空 Started）、`success == true`（确保确实验证 Ok 分支）。**已做反向验证**：临时移除两处生产调用后该用例立即失败，证明它真实覆盖并发路径而非空转。
+  - `test_write_tools_are_never_parallelizable`：把上表 4 项判定的依赖前提**固化为可执行断言**——注册表中真实存在的写工具与 `run_command` 必须保持 `parallelizable(false)`。这让「写工具并发化」这一破坏前提的改动会在测试阶段即暴露，而不是几个月后以「/rewind 失效」的形式被用户发现。
+
+- **未做（Phase B 结构合并）**：`step_execute` 的串/并行两条路径仍各自维护后处理逻辑。本轮严格限定为「补齐不对称」，未做任何结构合并、未改动 `process_tool_calls`（它已是目标形态：22 行纯调度分叉 + 单一共享后处理管线）、未触碰 `run()` 与压缩/上下文管理模块。剩余重复是否值得处理，待 Phase A 收口后另行评估。
+
+- **基线核对（v1.0.416 → v1.0.417）**：全量 `cargo test -p cncoder-core -p cncoder-tools --no-fail-fast` 与基线**逐条比对无新增失败**。既有问题清单（v1.0.415 起即存在，非本版引入）：`agent::tests::test_p01_prepare_request_passing_gate` 失败；doctest 5 项失败（`context_reference.rs:155` / `log_redact.rs:27` / `util.rs:15` / `agent.rs:87` / `types.rs:759`，均为 rustc spawn `Os code 231`）；`executor::tests::test_run_command_background` 全量并行下时序敏感、单独运行通过。
+- **工程环境**：沿用仓库 `ci.yml:22` 约定，本地验证全程 `CARGO_INCREMENTAL=0`（否则会遇增量缓存锁文件 `拒绝访问 (os error 5)` → 对象文件残缺 → 链接期数百个 `LNK2019`，与代码正确性无关）。
+- **验证**：`cargo clippy -p cncoder-core --all-targets` 零警告；`pwsh scripts/sync-version.ps1` 同步 4 处版本号至 1.0.417。
+
 ## [CLI/GUI 1.0.416] - 2026-10-02
 
 ### Summary of changes
