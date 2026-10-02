@@ -4711,7 +4711,12 @@ fn levenshtein(a: &str, b: &str) -> usize {
 ///
 /// 从候选工具名中找出与 `requested` 编辑距离最近的若干个，阈值按名称长度缩放。
 /// 返回最多 3 个建议（按距离升序）。
-fn suggest_tool_names(requested: &str, candidates: &[String]) -> Vec<String> {
+///
+/// v1.0.415：改为 `pub`，供 `cncoder-core` 的 InvalidTool 前置拦截路径复用。
+/// 此前本函数只挂在执行器内部的 registry 未命中分支（`execute` 的两处
+/// `ok_or_else`），而 Agent 循环的 InvalidTool 兜底会在更早的位置拦截未注册
+/// 工具并直接回全量清单，导致模型拿不到定向纠错建议、只能盲目重试臆造名。
+pub fn suggest_tool_names(requested: &str, candidates: &[String]) -> Vec<String> {
     // R2.4-FIX：显式别名映射——模型常"想当然"臆造其他 AI 编程助手的工具名，
     // 其与真实工具名的编辑距离可能超过模糊匹配阈值（如 create_file→write_file），
     // 导致无建议、模型只能盲目重试。这里给出确定性的别名→真实工具映射，
@@ -4797,7 +4802,11 @@ fn suggest_tool_names(requested: &str, candidates: &[String]) -> Vec<String> {
 }
 
 /// 构建 "did you mean" 提示后缀，无建议时返回空字符串
-fn format_tool_suggestion(requested: &str, candidates: &[String]) -> String {
+///
+/// v1.0.415：改为 `pub`，供 `cncoder-core` 的 InvalidTool 前置拦截路径复用。
+/// 语义与执行器内部两处 `ok_or_else` 保持一致，保证同一次误用在两条路径上
+/// 给模型的纠错建议完全相同（不因拦截层不同而给出不一致的引导）。
+pub fn format_tool_suggestion(requested: &str, candidates: &[String]) -> String {
     let suggestions = suggest_tool_names(requested, candidates);
     if suggestions.is_empty() {
         String::new()

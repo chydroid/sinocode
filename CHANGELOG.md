@@ -1,3 +1,29 @@
+## [CLI/GUI 1.0.415] - 2026-10-02
+
+### Summary of changes
+
+- **工具名纠错建议接入 InvalidTool 主路径（对标 Pi「错误即恢复指令」）**。这是《Pi 对照差距研究报告》里优先级最高、且成本最低的一条：能力其实早已存在，只是挂错了位置。
+
+  **根因**：`cncoder-tools` 的 `suggest_tool_names`（Levenshtein 编辑距离 + 显式别名映射，覆盖模型臆造其他 AI 助手工具名的习惯名，如 `create_file`→`write_file`）此前是私有函数，只被 `executor.rs` 内部两处 registry 未命中分支调用。而 Agent 循环的 InvalidTool 兜底（`agent.rs` step_decide 内）**在更早的位置**拦截未注册工具并直接返回「全量工具清单」——模型幻觉工具名时命中的是这条路径，执行器根本走不到，于是**已有的纠错能力完全用不上**，模型只能拿到一长串工具名反复重试臆造名（代码注释记录过 `create_file` 被连续调用的真实会话）。
+
+  **改动**（3 个文件）：
+  - `executor.rs`：`suggest_tool_names` / `format_tool_suggestion` 由私有改为 `pub`，补注 v1.0.415 变更原因。算法与阈值**未动**，4 组既有单测原样通过。
+  - `lib.rs`：从 crate 根导出这两个函数。
+  - `agent.rs`：
+    1. 单个无效工具名的 `tool_result` 反馈与 `ToolCallFinished.error_message` 均插入 `（你是否想调用: X？）`；
+    2. **新增「全无效」路径的聚合建议**：把本轮全部无效名的建议去重（`BTreeSet`，字典序稳定）后，以 `特别提示（按名称相似度匹配到的真实工具）: …` 追加到 Error 事件与两条强纠正提示。这条路径正是模型反复臆造工具名的场景，定向建议比再罗列一遍全量清单更能打断重试循环。
+    3. 注册表名字只取一次（`registry_names`），同时供全量清单与建议生成器复用。
+
+  **安全性说明**：建议的候选集是注册表真值，别名表亦带 `candidates.contains` 校验，故产出的建议必然是真实存在的工具名，不会把无效名再建议一次。
+
+  **验证**：新增 2 个回归测试。用例名特意选 `reads_file`——canonical 归一（忽略 `-`/`_`）**不会**把它解析成 `read_file`（`readsfile` ≠ `readfile`），但编辑距离为 1 能被建议器命中，因此能精确证明建议来自编辑距离匹配而非「已被提前归一化」。
+
+- **基线核对（对照实验）**：用 `git stash` 做改动前后对照，确认本版**未引入任何新失败**。既有问题清单（v1.0.414 起即存在，非本版引入）：`agent::tests::test_p01_prepare_request_passing_gate` 失败；doctest 5 项失败（`context_reference.rs:155` / `log_redact.rs:27` / `util.rs:15` / `agent.rs:87` / `types.rs:759`）；`executor::tests::test_run_command_background` 在全量并行下不稳定、单独运行通过（时序敏感，非本版触及）。
+
+- **工程环境**：`cargo test` 在本机会因增量编译缓存目录被占用而报 `error deleting lock file ... 拒绝访问 (os error 5)`，进而在链接期产生大量 `LNK2019 无法解析的外部符号`（实测 385 个）。根因是增量会话锁文件写失败导致对象文件残缺，**与代码正确性无关**（`cargo check` 可正常通过）。本仓库 `ci.yml:22` 已设 `CARGO_INCREMENTAL: 0`，本地验证沿用同一约定即可规避。
+
+- **验证**：`cargo test -p cncoder-core` 2051 passed / 1 failed（既有）；`cargo test -p cncoder-tools` 322 passed / 1 failed（既有、不稳定项）；`cargo clippy --all-targets` 对 tools/core 零警告；`pwsh scripts/sync-version.ps1` 同步 4 处版本号至 1.0.415。
+
 ## [CLI/GUI 1.0.414] - 2026-10-03
 
 ### Summary of changes

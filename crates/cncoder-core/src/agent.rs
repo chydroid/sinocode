@@ -12913,7 +12913,11 @@ impl AgentLoop {
             // 现在给每个无效工具调用补发 ToolCallStarted + ToolCallFinished(success=false)，
             // 让 UI 能正确渲染"工具不存在"卡片并与 Agent 内部状态对齐。
             let mut valid_tool_calls = Vec::new();
-            let names_list = self.executor.registry().names().join(", ");
+            // v1.0.415：注册表名字只取一次，既拼全量清单又供纠错建议生成器复用。
+            let registry_names = self.executor.registry().names();
+            let names_list = registry_names.join(", ");
+            // v1.0.415：收集本轮全部无效工具名，供"全无效"强纠正路径聚合建议。
+            let mut invalid_names: Vec<String> = Vec::new();
             for tc in tool_calls {
                 // 元工具虽不在 ToolRegistry，但由 AgentLoop / ToolExecutor 直接处理：
                 // - task：子代理派发（step_execute 特殊分支）
@@ -12935,6 +12939,21 @@ impl AgentLoop {
                     // 工具不存在，生成 InvalidTool 风格的反馈 + UI 事件
                     warn!("工具 '{}' 不存在，生成 InvalidTool 反馈", tc.function.name);
 
+                    // v1.0.415：复用执行器同源的纠错建议生成器（Levenshtein 编辑距离
+                    // + 显式别名映射，executor.rs::format_tool_suggestion）。
+                    //
+                    // 此前本路径只回「全量工具清单」，模型拿不到任何定向线索，只能
+                    // 反复重试臆造的工具名（代码注释记录过 create_file 被连续调用的
+                    // 真实会话）。而纠错能力其实早已存在，只是挂在执行器内部的
+                    // registry 未命中分支上，而本前置拦截更早命中、执行器根本走不到。
+                    //
+                    // 对标 Pi prelude-source.ts:127-131 的分级策略：先给最接近的候选，
+                    // 没有候选时才退化为完整清单。两处路径现在共用同一生成器，
+                    // 保证同一次误用给出的引导完全一致。
+                    let suggestion =
+                        cncoder_tools::format_tool_suggestion(&tc.function.name, &registry_names);
+                    invalid_names.push(tc.function.name.clone());
+
                     // BUG-FIX: 补发 UI 事件（ToolCallStarted/Finished）
                     let _ = self
                         .event_tx
@@ -12951,21 +12970,44 @@ impl AgentLoop {
                             tool_name: tc.function.name.clone(),
                             success: false,
                             duration_ms: 0,
-                            error_message: Some(format!("工具不存在: {}", tc.function.name)),
+                            error_message: Some(format!(
+                                "工具不存在: {}{}",
+                                tc.function.name, suggestion
+                            )),
                             // InvalidTool 属可恢复错误（模型可自查工具列表纠正）
                             recoverable: true,
                         })
                         .await;
 
                     let feedback = format!(
-                        "工具 '{}' 不存在。请只使用本轮工具清单（tools 定义）中提供的工具名，\
+                        "工具 '{}' 不存在。{}请只使用本轮工具清单（tools 定义）中提供的工具名，\
                          检查拼写后重试；可用工具包括: {}",
-                        tc.function.name, names_list
+                        tc.function.name, suggestion, names_list
                     );
                     self.messages
                         .push(ChatMessage::tool_result(&tc.id, &feedback));
                 }
             }
+
+            // v1.0.415：把本轮全部无效名的纠错建议聚合成一行（去重 + 字典序稳定序），
+            // 附到"全无效"强纠正提示里。这条路径正是模型反复臆造工具名的场景，
+            // 定向建议比再罗列一遍全量清单更能打断"反复重试同一个错名"的循环。
+            // suggest_tool_names 的候选集是注册表真值，别名表也带 `candidates.contains`
+            // 校验，故产出的建议必然是真实存在的工具名，不会把无效名再建议一次。
+            let aggregated_suggestion: String = {
+                let set: std::collections::BTreeSet<String> = invalid_names
+                    .iter()
+                    .flat_map(|n| cncoder_tools::suggest_tool_names(n, &registry_names))
+                    .collect();
+                if set.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\n特别提示（按名称相似度匹配到的真实工具）: {}",
+                        set.into_iter().collect::<Vec<_>>().join("、")
+                    )
+                }
+            };
 
             if valid_tool_calls.is_empty() {
                 // 所有工具调用都无效，给模型注入强纠正提示 + UI 错误事件
@@ -12976,13 +13018,15 @@ impl AgentLoop {
                 );
 
                 // 发送 Error 事件通知 UI
-                let _ = self
-                    .event_tx
-                    .send(AgentStreamEvent::Error(format!(
-                        "所有工具调用均无效（第 {} 次）：模型返回的工具名均未在注册表中找到。可用工具包括: {}",
-                        self.state.all_invalid_tool_runs, names_list
-                    )))
-                    .await;
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Error(format!(
+                            "所有工具调用均无效（第 {} 次）：模型返回的工具名均未在注册表中找到。{}{}",
+                            self.state.all_invalid_tool_runs,
+                            names_list,
+                            aggregated_suggestion
+                        )))
+                        .await;
 
                 if self.state.all_invalid_tool_runs >= 3 {
                     // 连续 3 次全无效 → 发 Warning 让 UI 显示，然后直接 return
@@ -13008,8 +13052,8 @@ impl AgentLoop {
                          可用工具列表（请从中精确选择工具名）: {}\n\
                          下次回复时，你必须使用上面列表中的实际工具名调用工具；\n\
                          若确实不需要调用任何工具，请直接用中文文字回答用户，不要虚构工具名。\n\
-                         再次强调：你只有上面列出的工具可用，没有其他工具。",
-                        tool_list
+                         再次强调：你只有上面列出的工具可用，没有其他工具。{}",
+                        tool_list, aggregated_suggestion
                     )));
                     self.transition_to(AgentState::BuildingPrompt, None);
                     return Ok(());
@@ -13021,8 +13065,8 @@ impl AgentLoop {
                      可用工具列表（请从中选择）: {}\n\
                      请务必使用上面列表中实际存在的工具名重新发起调用；\n\
                      若不需要调用任何工具，请直接用文字回答用户。\n\
-                     连续 {} 次全无效后将强制终止任务。",
-                    names_list, self.state.all_invalid_tool_runs
+                     连续 {} 次全无效后将强制终止任务。{}",
+                    names_list, self.state.all_invalid_tool_runs, aggregated_suggestion
                 )));
                 self.transition_to(AgentState::BuildingPrompt, None);
                 return Ok(());
@@ -27904,6 +27948,117 @@ mod tests {
         assert!(
             !error_message.unwrap_or_default().trim().is_empty(),
             "Finished 必须携带非空失败原因（只展示一次）"
+        );
+
+        let run_result = handle.await.unwrap();
+        assert!(run_result.is_ok(), "run 应成功: {:?}", run_result.err());
+    }
+
+    /// v1.0.415 回归：InvalidTool 前置拦截路径必须给出**定向**纠错建议。
+    ///
+    /// 此前该路径只回「全量工具清单」，模型拿不到「你是不是想用 read_file」这类
+    /// 线索，只能反复重试臆造的工具名（代码注释记录过 create_file 被连续调用的
+    /// 真实会话）。纠错能力其实早已存在于执行器内部（Levenshtein + 别名映射），
+    /// 但被这条更早的前置拦截挡住，执行器根本走不到。
+    ///
+    /// 用例名选 `reads_file`：canonical 归一（忽略 `-`/`_`）**不会**把它解析成
+    /// read_file（`readsfile` ≠ `readfile`），但编辑距离为 1，能被建议器命中——
+    /// 因此该用例能精确证明「建议来自编辑距离匹配」而非「已被提前归一化」。
+    #[tokio::test]
+    async fn test_invalid_tool_feedback_includes_did_you_mean() {
+        let provider = MockQueueProvider::new(vec![
+            MockQueueProvider::tool_call_response("reads_file", "{}"),
+            MockQueueProvider::text_response(
+                "完成\n<summary-start>\n## 任务完成\n**完成的功能**：工具名纠错建议\n\
+                 **结论**：已完成\n</summary-end>",
+            ),
+        ]);
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        let handle = tokio::spawn(async move { agent.run("读取一个文件".to_string()).await });
+
+        let mut finished_msg: Option<String> = None;
+        let drain = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(event) = event_rx.recv().await {
+                match event {
+                    AgentStreamEvent::ToolCallFinished {
+                        call_id,
+                        success: false,
+                        error_message: Some(msg),
+                        ..
+                    } if call_id == "call_tool_1" => {
+                        finished_msg = Some(msg);
+                    }
+                    AgentStreamEvent::Done { .. } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+
+        assert!(drain.is_ok(), "事件循环应正常结束（未超时）");
+        let msg = finished_msg.expect("未注册工具必须补发 ToolCallFinished（UI 卡片不卡死）");
+        assert!(
+            msg.contains("工具不存在"),
+            "失败原因应说明工具不存在，实际: {}",
+            msg
+        );
+        assert!(
+            msg.contains("你是否想调用") && msg.contains("read_file"),
+            "InvalidTool 反馈必须带定向纠错建议并指向真实工具 read_file，实际: {}",
+            msg
+        );
+
+        let run_result = handle.await.unwrap();
+        assert!(run_result.is_ok(), "run 应成功: {:?}", run_result.err());
+    }
+
+    /// v1.0.415 回归：全部工具调用均无效时，强纠正提示要**聚合**本轮所有无效名的
+    /// 纠错建议（去重、字典序），而不只是再罗列一遍全量清单。
+    ///
+    /// 这条路径正是模型「反复臆造工具名」的场景，定向建议比重复全量清单更能
+    /// 打断重试循环。断言打在「特别提示」这个专有前缀上，避免与全量清单里的
+    /// read_file 混淆而变成假阳性。
+    #[tokio::test]
+    async fn test_all_invalid_tool_aggregates_did_you_mean() {
+        // 第一个响应给出无效工具名（全无效路径），第二个用于让 run 正常收尾。
+        // 全无效属于可恢复错误：注入强纠正后回到 BuildingPrompt 继续下一轮，
+        // 因此这里必须再备一个响应，否则 provider 队列耗尽会抛出无关错误。
+        let provider = MockQueueProvider::new(vec![
+            MockQueueProvider::tool_call_response("reads_file", "{}"),
+            MockQueueProvider::text_response(
+                "完成\n<summary-start>\n## 任务完成\n**完成的功能**：工具名纠错建议\n\
+                 **结论**：已完成\n</summary-end>",
+            ),
+        ]);
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        let handle = tokio::spawn(async move { agent.run("读取一个文件".to_string()).await });
+
+        let mut error_msg: Option<String> = None;
+        let drain = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(event) = event_rx.recv().await {
+                match event {
+                    // 只认目标事件：run 期间可能还有其它 Error（如 provider 队列耗尽），
+                    // 无差别捕获会让最后一个 Error 覆盖掉前面那条，断言变成假阴性。
+                    AgentStreamEvent::Error(msg) if msg.contains("所有工具调用均无效") => {
+                        error_msg = Some(msg);
+                    }
+                    AgentStreamEvent::Done { .. } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+
+        assert!(drain.is_ok(), "事件循环应正常结束（未超时）");
+        let msg = error_msg.expect("全无效时应发出 Error 事件通知 UI");
+        assert!(
+            msg.contains("特别提示（按名称相似度匹配到的真实工具）: read_file"),
+            "全无效强纠正应聚合定向建议并指向 read_file，实际: {}",
+            msg
         );
 
         let run_result = handle.await.unwrap();
