@@ -2263,7 +2263,7 @@ async fn send_message(
     let config = state.config.read().await;
     let mut agent_config = config.agent.clone();
     // v1.0.381：把设置中的「上下文窗口」(general.context_window) 传给 Agent，
-    // 派发子代理时每个子代理的 token 预算 = 该值的 80%。
+    // v1.0.412：派发子代理时每个子代理的 token 预算 = 该值的 90%（原 80%）。
     agent_config.context_window_override = Some(config.general.context_window);
     // 整个 agent.run() 的外层兜底总超时（绝对墙钟，仅防灾难性挂死）。
     // agent_timeout_secs（默认 1800s）语义已改为内部「产出感知」滚动超时：

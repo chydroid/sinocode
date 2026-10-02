@@ -1836,6 +1836,7 @@ impl SubagentManager {
         // v1.0.412：触顶前"收尾提醒"只注入一次。会话实证子代理在最后几轮仍在
         // 发起新工具调用，触顶后只交回过程流水；临近上限时强制模型停止探索、
         // 立即按交付物合同输出结构化结论，即使随后触顶也能留下可交接的成果。
+        // v1.0.413：触发条件补充运行时长维度（距 worker 总超时 ≤120s）。
         let mut finalize_nudge_sent = false;
 
         // Agent Loop 主循环
@@ -1863,21 +1864,30 @@ impl SubagentManager {
                 break;
             }
 
-            // v1.0.412：临近迭代上限（剩 ≤3 轮）或 Token 预算（≥85%）时，
-            // 注入一次强收尾提醒，然后让本轮推理继续——模型在最后窗口内输出结论。
+            // v1.0.412：临近迭代上限（剩 ≤3 轮）、Token 预算（≥85%）或运行时长
+            // （距总超时 ≤120s）时，注入一次强收尾提醒，然后让本轮推理继续——
+            // 模型在最后窗口内输出结论，避免超时/触顶时只留下探索过程。
             if !finalize_nudge_sent {
                 let near_iter_limit =
                     iterations + 3 >= config.max_iterations;
                 let near_token_limit = config.max_tokens > 0
                     && total_tokens as f64 >= config.max_tokens as f64 * 0.85;
-                if near_iter_limit || near_token_limit {
+                let elapsed_secs = run_start.elapsed().as_secs();
+                let near_time_limit = elapsed_secs + 120 >= total_timeout_secs;
+                if near_iter_limit || near_token_limit || near_time_limit {
                     finalize_nudge_sent = true;
                     warn!(
-                        "子代理 [{}] 临近资源上限（迭代 {}/{}，Token {}/{}），注入收尾提醒",
-                        id, iterations, config.max_iterations, total_tokens, config.max_tokens
+                        "子代理 [{}] 临近资源上限（迭代 {}/{}，Token {}/{}，已运行 {}s/{}s），注入收尾提醒",
+                        id,
+                        iterations,
+                        config.max_iterations,
+                        total_tokens,
+                        config.max_tokens,
+                        elapsed_secs,
+                        total_timeout_secs
                     );
                     messages.push(ChatMessage::user(
-                        "【收尾提醒】你已接近本次任务的迭代/Token 上限。请立即停止发起新的探索性工具调用，\
+                        "【收尾提醒】你已接近本次任务的迭代/Token/时长上限。请立即停止发起新的探索性工具调用，\
                          基于已掌握的证据，按任务要求的「交付物合同」输出最终结构化结论清单；\
                          未能确认或未覆盖的事项必须显式列入「未覆盖/需跟进」，不要输出探索过程流水账。",
                     ));

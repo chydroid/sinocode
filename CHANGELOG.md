@@ -1,3 +1,17 @@
+## [CLI/GUI 1.0.413] - 2026-10-02
+
+### Summary of changes
+
+- **安全修复：堵上 412 引入的危险命令检测绕过面**（发布后自查发现）。412 为修复 PowerShell 探查命令误拦，新增 `measure-object`/`>$null` 等 PS 识别特征，使 POSIX 命令替换（`$()`）启发式对 PowerShell 风格命令降火；但构造 `echo $(rm -rf /) 2>$null` 这类"夹带 PS 重定向伪装的 POSIX 破坏命令"时会被整体降火放行。现新增引号/转义感知的 `$(...)` 段提取（正确处理 `$(( ))` 算术展开、嵌套与单双引号），即使整条被识别为 PowerShell，也会对每个子表达式段递归做全套危险判定——段内出现 `rm -rf /`、`curl|sh`、`mkfs`、`dd if=` 等在任何语言中都非良性的命令仍硬拦截；良性 PS 子表达式（`$(hostname)`、`$((git remote 2>$null | Measure-Object).Lines)`、单引号字面量）经测试确认不误杀。
+
+- **交接强化补全到串行 task 路径**。412 的「交付物合同」只在 run_subagents_parallel 任务中追加，单任务 `task` 子代理缺失；现抽取公共函数 `subagent_handoff_contract`，两条派发路径一致追加（explore/general 结构化结论格式、plan 可执行步骤清单格式，调用方已自带合同时不重复）。
+
+- **收尾提醒增加运行时长维度**。子代理除临近迭代上限（剩 3 轮）、Token 预算 85% 外，距 worker 总超时不足 120s 时也会注入一次收尾提醒，覆盖"迭代/Token 未触顶但长时间挂在工具调用上、最终被总超时杀掉"的场景；日志同步输出已运行时长/上限。
+
+- **文案一致性**：GUI 侧上下文窗口设置注释仍写"子代理预算=80%"，更正为 90%。
+
+- **验证**：cncoder-core 库测 2031 项全过、cncoder-tools 194 项全过（含新增 4 条伪装绕过/良性混合回归用例）、clippy、前端 tsc + vite build。
+
 ## [CLI/GUI 1.0.412] - 2026-10-02
 
 ### Summary of changes
