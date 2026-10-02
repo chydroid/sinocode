@@ -99,15 +99,34 @@ Pi 是 TypeScript monorepo（13 个包，约 18 万行 TS），CnCoder 是 Rust 
 
 > **待确认**：这两个 Pi 借鉴模块是否本应接线？如果是，则"接线"可能比"删除"更有价值。需在改造前确认设计意图。
 
-### 2.4 实施阶段分诊结论（v1.0.416）
+### 2.4 实施阶段分诊结论（v1.0.416 / v1.0.418 已完成）
 
-10 个零引用模块按「是否有活的等价实现」分为三类：
+10 个零引用模块按「是否有活的等价实现」分为三类，**已全部处置完毕**：
 
-| 类别 | 模块 | 处置 |
+| 类别 | 模块 | 处置结果 |
 |---|---|---|
-| **A. 确属重复**（存在存活且在用的等价实现） | `prompt_templates`(409) 重复 `plugins/commands.rs`；`config_import`(560) 重复 `plugins/import_config.rs`(1246) | ✅ **已删除**（v1.0.416，净减 969 行） |
-| **B. 真实能力但从未接线**（类型零外部引用，无等价实现） | `plan_dag`(1827)、`telemetry`(1408)、`productivity`(1275)、`setup_hints`(1059)、`active_char_estimate`(399)、`secret_input`(378)、`log_redact`(197) | ⏳ **待用户决策**：接线还是删除 |
-| **C. 有价值但接线有风险** | `file_mutation_queue`(212) | ⏳ 见 §2.5 |
+| **A. 确属重复**（有存活且在用的等价实现） | `prompt_templates`(409) 重复 `plugins/commands.rs`；`config_import`(560) 重复 `plugins/import_config.rs`(1246) | ✅ **已删**（v1.0.416，969 行） |
+| **B. 真实能力但从未接线**（类型零外部引用） | `plan_dag`(1827)、`telemetry`(1408)、`productivity`(1275)、`setup_hints`(1059)、`active_char_estimate`(399)、`secret_input`(378) | ✅ **已删**（v1.0.418，6,340 行）——依据见下表 |
+| **B'. 有用且项目缺少** | `log_redact`(197) | ✅ **已接线**（v1.0.418）：新增 `RedactingWriter` 在日志落盘前抹掉 URL 整段 query；同时修掉其 `redact_url_queries` 只对「整词 URL」生效的真实缺陷 |
+| **C. 有价值但接线有风险** | `file_mutation_queue`(212) | ⏳ 见 §2.5，需专门设计 |
+
+**死代码总量：10 个 / 7,724 行 → 1 个 / 212 行。**
+
+B 类的删除依据（逐个核实，非凭印象）：
+
+| 模块 | 删除依据 |
+|---|---|
+| `plan_dag` | **文件头谎称**"已通过 Agent 工具链注册为 `plan_dag_*` 系列工具"，实测注册表 **0 匹配**；能力被已落盘 + 已有 GUI 组件的 `task_tree` 与 `todo_write` 覆盖；其注册表是纯内存进程内全局变量（`:1240`），进程退出即丢 |
+| `telemetry` | 默认 `enabled: false` 且**全仓无任何读取方**（config / CLI / GUI 均无开关）；外发数据属产品与合规决策；数据能力被本地落盘的 `trajectory.rs` 覆盖且无隐私风险 |
+| `productivity` | 与活着的 `usage_accounting.rs`（JSONL 权威账本 + 跨进程文件锁 + SQLite 投影）及 GUI Dashboard **约 70% 重叠**，且重叠字段全部是活实现更权威；接线会造出第二套 token 统计 + 第二个 5 分钟后台定时器（双进程并发写） |
+| `setup_hints` | 向导部分与 GUI Settings 重复；`detect_api_key` 只查 7 个硬编码环境变量，与 `config.rs:818-874` 的真实 5 级解析链不符，接线会对用配置文件设 key 的用户**误报** |
+| `active_char_estimate` | 项目度量上下文用 token 不用字符（`failover.rs:289` 即把 chars 转 token）；`token_counter.rs` 33 处在用且有 LRU + EMA 校准；接线只增 `mark_dirty` 同步负担，零新功能 |
+| `secret_input` | CLI **无交互式密钥输入路径**（密钥来自环境变量/配置文件），GUI 已用 `type="password"` 掩码；且其手写 `unsafe` 清零只能覆盖最后一次分配，测试实际未验证清零 |
+
+**留档（未来可重写）**：`setup_hints` 的 `detect_disk_space`（Windows `GetDiskFreeSpaceExW` FFI）与
+`detect_git`（正确使用 `CREATE_NO_WINDOW`）实现扎实，若将来做 `cncoder doctor` 命令值得重写；
+`productivity` 的 `code_reviews`/`tests_run`/`lines_changed` 若要，应加到已在记录 tool_call 的
+`trajectory.rs`，而非复活平行模块。
 
 **能力落差留档**：`prompt_templates` 支持位置参数 `$1`/`$@`/`${@:N}`，存活的 `commands.rs` 只支持 `$ARGUMENTS`。
 若将来需要位置参数，应**加到 commands.rs（活的）**，而非复活平行死模块。
