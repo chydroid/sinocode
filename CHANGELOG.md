@@ -1,3 +1,21 @@
+## [CLI/GUI 1.0.414] - 2026-10-03
+
+### Summary of changes
+
+- **对标 Pi（coding-agent）核心压缩/截断链路的四项增强**。细细研读参考项目 Pi 最新主线后，识别出四个真实差距并落地，均带回归测试：
+
+  - **上下文溢出识别升级（S1）**：新增 `overflow_detect` 模块，用 30+ 条精确模式（含 Cerebras 无 body 溢出、中文标记、静默溢出、length 零输出）替代旧的零散字符串匹配，并以 NON_OVERFLOW 先置排除限流（"audio input too long, maximum 10 minutes"、"maximum monthly quota" 等良性表述不再误判）；裸 "too long" 必须与 context/window/prompt 共现才算溢出。
+
+  - **压缩水位改用真实 usage 锚定（S2）**：旧实现对全量消息做词法估算（对中文/工具 JSON 偏差大），现以最近一轮推理返回的真实 input/completion token 为锚点（扣除当时 few-shot/system 注入开销、检查时按当前头部加回），后续增量只词法累加；前缀重建、压缩、截断、rewind、set_messages 等 6 类事件自动失效锚点回退词法路径。压缩时机判定随之切到锚定估算，从根上减少"误判超限连环压缩"与"真超限却未压缩"。
+
+  - **输出截断轮的工具调用全部失败化（S3）**：finish_reason 为 length/max_tokens/max_output_tokens/stream_interrupted 时，同批 tool_calls 的参数可能不完整。旧实现仍会照常执行（可能拿着半截 JSON 落盘）。现该批工具一律不执行、逐个补配对的失败 tool 结果并中文反馈模型"本批全部未执行、勿假设任何调用生效、重发完整参数"，保留 assistant 消息不破坏协议，也不计入连续失败；stop_sequence（命中配置停止串）属正常结束，不触发。
+
+  - **压缩摘要程序化累积文件清单（S4）**：对标 Pi `file-operations`——压缩时从工具调用程序化提取 read_file / write_file / edit_file（含别名，run_command/grep/glob/MCP 不臆测）路径，与旧摘要内嵌 `<read-files>` / `<modified-files>` 清单合并去重排序（改过的文件不重复出现在读清单），由程序统一追加到摘要末尾；模型若模仿输出标签会被剥离，杜绝幻觉文件名。清单跨压缩持久累积，每类上限 200 条。
+
+- **两项小增强（S5）**：① edit_file 工具指南对标 Pi 改为三条——old_str 逐字精确（缩进/空白/换行）、唯一前提下尽量短、多匹配必须 start_line/replace_all 不依赖命中第一个；② 工具输出新增与上下文压力无关的**行级硬上限**（对标 Pi truncate.ts：2000 行 / 50KB UTF-8，双限先到先得，只在整行边界截断；首行自身超限时在 UTF-8 字符边界切断并标注），在 guard_context_overflow 入口无条件生效。
+
+- **验证**：workspace 全量测试、clippy（tools/core/gui）、前端 tsc + vite build。
+
 ## [CLI/GUI 1.0.413] - 2026-10-02
 
 ### Summary of changes

@@ -20,6 +20,7 @@ pub mod embedding;
 pub mod error;
 pub mod failover;
 pub mod network_retry;
+pub mod overflow_detect;
 pub mod pricing;
 pub mod provider;
 pub mod provider_activity;

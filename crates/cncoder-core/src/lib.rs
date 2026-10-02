@@ -42,6 +42,7 @@ pub mod dreaming;
 pub mod error;
 pub mod event_bus;
 pub mod file_activity;
+pub mod file_manifest;
 pub mod gateway;
 pub mod hooks;
 // 借鉴 Pi（tool/file-mutation-queue + harness/prompt-templates）新增模块

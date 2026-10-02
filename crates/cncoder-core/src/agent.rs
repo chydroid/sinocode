@@ -2653,6 +2653,15 @@ pub struct AgentLoopState {
     /// 已执行过的 plan-boundary compaction 次数（区分 first vs subsequent）
     #[serde(default)]
     pub plan_boundary_compaction_count: usize,
+
+    /// v1.0.414：上下文 token 估算的真实 usage 锚点（对标 Pi estimate.ts）。
+    ///
+    /// 进程内瞬态：成功推理后以 API 上报 usage 锚定前缀，压缩阈值判定改为
+    /// 「锚点 total_tokens + 尾部增量」；压缩/rewind 等前缀变更后置 None，
+    /// 指纹失配时估算函数自动回退全量词法路径。不持久化（会话恢复后首轮
+    /// 无锚点，走全量估算，下一次成功推理即重新建立）。
+    #[serde(skip)]
+    pub token_anchor: Option<crate::token_counter::ContextTokenAnchor>,
 }
 
 impl fmt::Display for AgentLoopState {
@@ -2781,6 +2790,7 @@ impl Default for AgentLoopState {
             pending_boundary: None,
             last_todos_json: None,
             plan_boundary_compaction_count: 0,
+            token_anchor: None,
         }
     }
 }
@@ -3472,6 +3482,7 @@ impl AgentLoop {
                 pending_boundary: None,
                 last_todos_json: None,
                 plan_boundary_compaction_count: 0,
+                token_anchor: None,
             },
             config,
             provider,
@@ -3643,6 +3654,7 @@ impl AgentLoop {
             plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
             compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
             compaction_no_reduction: self.state.compaction_no_reduction,
+            token_anchor: self.state.token_anchor.clone(),
         }
     }
 
@@ -3719,6 +3731,9 @@ impl AgentLoop {
             plan_boundary_compaction_count: saved.plan_boundary_compaction_count,
             compaction_tolerance_remaining: saved.compaction_tolerance_remaining,
             compaction_no_reduction: saved.compaction_no_reduction,
+            // v1.0.414：锚点为进程内瞬态（#[serde(skip)]），恢复后首轮无锚点，
+            // 走全量词法估算，下一次成功推理即重新建立
+            token_anchor: None,
         };
         info!(
             "已恢复 Agent Loop 状态: 迭代={}, 连续超时={}, 状态={:?}",
@@ -3765,6 +3780,8 @@ impl AgentLoop {
     /// 使 AgentLoop 拥有完整的上下文，避免降级为简化循环。
     pub fn set_messages(&mut self, messages: Vec<ChatMessage>) {
         self.messages = messages;
+        // v1.0.414：会话恢复整体替换历史，旧 usage 锚点不再可信
+        self.invalidate_token_anchor();
     }
 
     /// 获取上下文管理器引用
@@ -6051,6 +6068,10 @@ impl AgentLoop {
                 ChatMessage::assistant_with_tools(&history_content, tool_calls.clone())
             };
             self.messages.push(assistant_msg);
+            // v1.0.414：以本轮真实 API usage 建立上下文 token 锚点
+            if let Some(anchor) = self.last_usage_token_anchor() {
+                self.state.token_anchor = Some(anchor);
+            }
 
             // 追加助手消息日志
             self.log_entry(LogEntry::AssistantMessage {
@@ -8217,6 +8238,8 @@ impl AgentLoop {
             self.state.consecutive_tool_failures = 0;
             self.state.consecutive_compactions = 0;
             self.state.circuit_breaker.reset();
+            // v1.0.414：rewind 整体恢复或截断了历史，usage 锚点一并失效
+            self.invalidate_token_anchor();
             info!("回滚后已重置瞬态计数器（doom_loop/circuit_breaker/failed_approaches 等）");
 
             Ok(result)
@@ -10017,12 +10040,16 @@ impl AgentLoop {
         // 默认只在 todo_write 标记 step 完成（pending_boundary 存在）时才触发 compaction。
         // 唯一例外是 window_protection：context 接近硬上限（剩 16K token 预留）时强制触发。
         {
-            let estimated = self.context.estimate_tokens_for(&self.messages);
+            // v1.0.414：压缩水位改用「真实 usage 锚点 + 尾部增量」估算
+            // （对标 Pi estimate.ts），无锚点/锚点失配时自动回退全量词法；
+            // 与 needs_compaction_for_messages 的阈值口径一致（> threshold），
+            // 此处直接复用同一 estimated，避免两种估算同轮打架。
+            let estimated = self.current_context_token_estimate();
             let threshold = self.context.builder().compaction_threshold();
             const WINDOW_RESERVE_TOKENS: usize = 16_384; // 与 Pi DEFAULT_COMPACTION_ECONOMICS.windowReserveTokens 对齐
             let window_protection = estimated >= threshold.saturating_sub(WINDOW_RESERVE_TOKENS);
 
-            if self.context.needs_compaction_for_messages(&self.messages) {
+            if estimated > threshold {
                 let boundary_ok = self.state.pending_boundary.is_some();
                 let should_compact = boundary_ok || window_protection;
 
@@ -10090,6 +10117,9 @@ impl AgentLoop {
             || pipeline_result.snip_compacted
             || pipeline_result.microcompact_saved > 0
         {
+            // v1.0.414：管线就地截断/裁剪/微压缩改变了锚点描述的前缀，
+            // 失效锚点回退全量估算（指纹虽可能仍命中，但内容已缩水）。
+            self.invalidate_token_anchor();
             info!(
                 "4 层压缩管线: 截断 {} 字符, 裁剪={}, 微压缩 {} 字符",
                 pipeline_result.tool_result_truncated,
@@ -10959,6 +10989,7 @@ impl AgentLoop {
                                 .state
                                 .compaction_tolerance_remaining,
                             compaction_no_reduction: self.state.compaction_no_reduction,
+                            token_anchor: self.state.token_anchor.clone(),
                         };
                         return Ok(());
                     }
@@ -11060,6 +11091,10 @@ impl AgentLoop {
                     }
                     self.last_inference_usage = usage;
                     self.last_finish_reason = finish_reason;
+                    // v1.0.414：以本轮真实 API usage 建立上下文 token 锚点
+                    if let Some(anchor) = self.last_usage_token_anchor() {
+                        self.state.token_anchor = Some(anchor);
+                    }
 
                     self.handle_event(AgentEvent::InferenceComplete).await?;
                     Ok(())
@@ -11250,6 +11285,7 @@ impl AgentLoop {
                         plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
                         compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
                         compaction_no_reduction: self.state.compaction_no_reduction,
+                        token_anchor: self.state.token_anchor.clone(),
                     };
                     return Err(CoreError::ModelError(err_msg));
                 }
@@ -11328,6 +11364,7 @@ impl AgentLoop {
                     plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
                     compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
                     compaction_no_reduction: self.state.compaction_no_reduction,
+                    token_anchor: self.state.token_anchor.clone(),
                 };
                 return Ok(());
             }
@@ -11398,6 +11435,7 @@ impl AgentLoop {
                         plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
                         compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
                         compaction_no_reduction: self.state.compaction_no_reduction,
+                        token_anchor: self.state.token_anchor.clone(),
                     };
                     return Ok(());
                 }
@@ -11491,6 +11529,10 @@ impl AgentLoop {
                 }
                 self.last_inference_usage = usage;
                 self.last_finish_reason = finish_reason;
+                // v1.0.414：以本轮真实 API usage 建立上下文 token 锚点
+                if let Some(anchor) = self.last_usage_token_anchor() {
+                    self.state.token_anchor = Some(anchor);
+                }
 
                 // 推理完成，推进到决策状态
                 self.handle_event(AgentEvent::InferenceComplete).await?;
@@ -12180,46 +12222,97 @@ impl AgentLoop {
             || lower.starts_with("o4")
     }
 
-    /// 检测错误信息是否为上下文超限错误（借鉴 jcode turn_loops.rs 的 try_auto_compact_after_context_limit）
+    /// 检测错误信息是否为上下文超限错误
     ///
-    /// 不同 provider 对上下文超限的表述不同，覆盖常见的错误消息模式：
-    /// - OpenAI: "maximum context length", "context_length_exceeded"
-    /// - Anthropic: "context window", "too long"
-    /// - 通义千问: "context length", "token limit"
-    /// - 文心一言: "上下文长度", "token 超限"
+    /// v1.0.414：委托 `cncoder_models::overflow_detect`（对标 Pi overflow.ts）：
+    /// - 精确正则覆盖 30+ 种 provider 模式（Anthropic/OpenAI/Google/xAI/Groq/
+    ///   OpenRouter/Together/llama.cpp/Copilot/MiniMax/Kimi/Mistral/z.ai/DS4/
+    ///   Qwen/Ollama/Cerebras + 中文标记）；
+    /// - 限流类文案（rate limit / too many requests / throttling）即使含
+    ///   "too many tokens" 字样也排除，不再误触 compact-and-retry；
+    /// - 裸 "too long" 收窄为必须共现 token/context/prompt/input 等语义词，
+    ///   "audio too long" / "waited too long" 不再误判。
+    ///
+    /// 静默 overflow（成功响应但 usage 超窗）与 MiMo length 零输出的检测在
+    /// 推理收尾处用 `overflow_detect::is_context_overflow` 综合判定。
     fn is_context_limit_error(err_str: &str) -> bool {
-        let lower = err_str.to_ascii_lowercase();
-        const MARKERS: &[&str] = &[
-            "maximum context length",
-            "context_length_exceeded",
-            "context length exceeded",
-            "context window",
-            "context_window",
-            "context limit",
-            "context_limit",
-            "token limit",
-            "token_limit",
-            "exceeds the maximum",
-            "exceed the maximum context",
-            "over the context",
-            "上下文长度",
-            "上下文超限",
-            "上下文长度超过",
-            "超出上下文",
-            "token 超限",
-            "超出上限",
-            "内容过长",
-            "输入过长",
-            "request too large",
-            "payload too large",
-            "input too long",
-            "exceeded the context",
-            "exceeded the token",
-            "reduce the length",
-            "too many tokens",
-            "too long",
-        ];
-        MARKERS.iter().any(|m| lower.contains(m))
+        cncoder_models::overflow_detect::is_context_overflow_message(err_str)
+    }
+
+    /// v1.0.414：计算消息列表头部「每轮装配注入段」的词法 token——
+    /// 与 BuildingPrompt 的装配/剥离规则严格镜像：开头连续 system
+    /// （静态/半动态/动态三段）→ 连续 name=fewshot 示例 → 至多一条
+    /// session-context envelope（user）。其余消息视为真实对话历史。
+    fn injected_prefix_tokens(messages: &[ChatMessage]) -> usize {
+        let mut total = 0usize;
+        let mut i = 0usize;
+        while i < messages.len() && messages[i].role == "system" {
+            total += crate::token_counter::count_chat_message_tokens(&messages[i]);
+            i += 1;
+        }
+        while i < messages.len() && messages[i].name.as_deref() == Some("fewshot") {
+            total += crate::token_counter::count_chat_message_tokens(&messages[i]);
+            i += 1;
+        }
+        if i < messages.len() {
+            let is_envelope = match &messages[i].content {
+                cncoder_models::types::MessageContent::Text(s) => {
+                    crate::session_context::is_content(s)
+                }
+                _ => false,
+            };
+            if is_envelope {
+                total += crate::token_counter::count_chat_message_tokens(&messages[i]);
+            }
+        }
+        total
+    }
+
+    /// v1.0.414：以本轮真实 API usage 为刚入列（messages 末尾）的 assistant
+    /// 消息构建上下文 token 锚点（对标 Pi `estimate.ts` 的 estimateContextTokens）。
+    ///
+    /// 两条推理路径（流式 infer_stream / 非流式 step_infer）的 usage 就绪
+    /// 时机不同，统一在「assistant 入列之后」调用：本方法同时读末尾消息与
+    /// `last_inference_usage`，末尾非 assistant 或 usage 缺失/全零时返回 None。
+    /// 输入取账单口径（`billable_input_tokens`：Anthropic 含缓存读+创建，
+    /// 其余 provider 的 prompt_tokens 已含缓存命中），加 completion_tokens，
+    /// 再扣除建立时刻头部注入段（此时 messages 为装配后形态）。
+    fn last_usage_token_anchor(&self) -> Option<crate::token_counter::ContextTokenAnchor> {
+        let usage = self.last_inference_usage.as_ref()?;
+        let msg = self.messages.last()?;
+        if msg.role != "assistant" {
+            return None;
+        }
+        let input = usage.billable_input_tokens(self.provider.provider_type());
+        if input == 0 && usage.completion_tokens == 0 {
+            return None;
+        }
+        let overhead = Self::injected_prefix_tokens(&self.messages);
+        Some(crate::token_counter::ContextTokenAnchor::new(
+            msg,
+            usage,
+            input,
+            overhead,
+        ))
+    }
+
+    /// v1.0.414：当前上下文 token 估算——锚点优先（真实 usage + 尾部增量），
+    /// 锚点失配/缺失时由 `estimate_context_tokens` 自动回退全量词法路径。
+    fn current_context_token_estimate(&self) -> usize {
+        let overhead = Self::injected_prefix_tokens(&self.messages);
+        crate::token_counter::estimate_context_tokens(
+            &self.messages,
+            self.state.token_anchor.as_ref(),
+            overhead,
+        )
+    }
+
+    /// v1.0.414：前缀发生结构性变更（压缩成功 / message_rewind / 历史重建）
+    /// 后失效 token 锚点；指纹失配本身是第二道保险，这里宁错杀。
+    fn invalidate_token_anchor(&mut self) {
+        if self.state.token_anchor.is_some() {
+            self.state.token_anchor = None;
+        }
     }
 
     /// 工具名规范化（对标 MiMo-Code 的 ToolCompat.resolveName）
@@ -12429,6 +12522,51 @@ impl AgentLoop {
         let mut tool_calls = self.last_inference_tool_calls.take().unwrap_or_default();
         let mut content = self.last_inference_content.take().unwrap_or_default();
         let finish_reason = self.last_finish_reason.take();
+
+        // ── v1.0.414（对标 Pi failToolCallsFromTruncatedMessage）──────────────
+        // finish_reason=length 截断时，流式工具参数经 best-effort JSON salvage
+        // 后可能「能解析却静默缺参」，同批调用无论看似是否完整一律不得执行：
+        // 保留 assistant.tool_calls，为每个调用补配对的失败 tool 结果，直接回
+        // BuildingPrompt 让模型以更少/更小的调用重发。stop_sequence 不在此列
+        // （命中配置的停止串是协议内正常结束，参数未被长度切断）。
+        if !tool_calls.is_empty()
+            && cncoder_models::overflow_detect::is_output_truncated_stop(finish_reason.as_deref())
+        {
+            let total = tool_calls.len();
+            warn!(
+                "输出在长度上限处被截断（finish_reason={:?}），同批 {} 个工具调用全部失败化、均不执行",
+                finish_reason, total
+            );
+            let snapshot: Vec<(String, String)> = tool_calls
+                .iter()
+                .map(|tc| (tc.id.clone(), tc.function.name.clone()))
+                .collect();
+            for (id, name) in &snapshot {
+                self.emit_tool_finished_failed(
+                    id,
+                    name,
+                    format!("响应在输出长度上限处被截断，参数可能不完整，工具 {name} 未执行"),
+                    true,
+                )
+                .await;
+                let feedback = format!(
+                    "【系统提示】工具调用 \"{name}\" 未执行：上一轮响应命中输出长度上限（finish_reason=length），\
+同批共 {total} 个调用的参数都可能被截断（即使 JSON 看起来完整也可能静默缺参），因此本批全部未执行，\
+请勿假设任何调用已经生效。请重新发起：① 一次只发最关键的调用、减少同批数量；\
+② 大段内容先用 write_file 落盘而不是塞进参数；③ 确保参数完整后再提交。"
+                );
+                self.messages.push(ChatMessage::tool_result(id, &feedback));
+                self.log_entry(LogEntry::ToolResult {
+                    tool_call_id: id.clone(),
+                    tool_name: name.clone(),
+                    content: feedback.clone(),
+                    success: false,
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                });
+            }
+            self.transition_to(AgentState::BuildingPrompt, None);
+            return Ok(());
+        }
 
         // ── 过滤截断响应中的无效工具调用（借鉴 jcode filter_truncated_tool_calls）──
         // finish_reason=max_tokens 时，模型可能产生 null/空参数的损坏工具调用。
@@ -17402,6 +17540,8 @@ impl AgentLoop {
 
         // 执行 4 层压缩管线的前 3 层（规则压缩，无 LLM）
         let result = self.context.compact_pipeline(&mut self.messages);
+        // v1.0.414：紧急压缩就地改写前缀，token usage 锚点立即失效
+        self.invalidate_token_anchor();
         // v1.0.318：智能保留——只清 tool_call_id 已从 messages 消失的，防止截断消息引用悬空
         // live id 来源有两类：① tool 结果消息的 tool_call_id；② assistant 工具调用消息
         // tool_calls 内的 id。压缩若只保留其一，另一引用仍指向存储结果，不能误清。
@@ -18159,6 +18299,8 @@ impl AgentLoop {
                 .collect();
             self.messages = system_msgs;
             self.messages.extend(recent_msgs);
+            // v1.0.414：强制截断重建了前缀，token usage 锚点失效
+            self.invalidate_token_anchor();
 
             // 强制截断后处理孤立的 tool 消息：
             // 最近 2 条可能包含 tool_result 但对应的 assistant(tool_calls) 已被截断，
@@ -18352,6 +18494,9 @@ impl AgentLoop {
             self.messages = compressed;
             saved_to_memory = compaction_result.saved_to_memory;
         }
+
+        // v1.0.414：LLM 摘要 / 规则压缩 / 降级路径均已重建消息前缀，锚点统一失效
+        self.invalidate_token_anchor();
 
         let messages_after = self.messages.len();
 
@@ -22275,6 +22420,7 @@ impl AgentLoop {
             pending_boundary: self.state.pending_boundary,
             last_todos_json: self.state.last_todos_json.clone(),
             plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
+            token_anchor: self.state.token_anchor.clone(),
         };
         self.last_system_build = None;
         self.last_tier1_hash = 0;
@@ -26894,6 +27040,132 @@ mod tests {
         ));
         assert!(AgentLoop::is_context_limit_error("Context_Window too long"));
         assert!(AgentLoop::is_context_limit_error("TOKEN LIMIT reached"));
+    }
+
+    /// v1.0.414：injected_prefix_tokens 必须与 BuildingPrompt 的装配/剥离
+    /// 规则镜像（开头连续 system → 连续 name=fewshot → 至多一条信封）。
+    #[test]
+    fn test_injected_prefix_tokens_mirrors_assembly() {
+        let sys = ChatMessage::system("系统提示词");
+        let mut fs = ChatMessage::user("few-shot 演示");
+        fs.name = Some("fewshot".to_string());
+        let envelope_text = crate::session_context::build(crate::session_context::Sections {
+            environment: "os".to_string(),
+            workspace: "ws".to_string(),
+            background_memory: String::new(),
+            skills_catalog: String::new(),
+        })
+        .content;
+        let envelope = ChatMessage::user(&envelope_text);
+        let real_user = ChatMessage::user("真实任务正文");
+
+        let c = |m: &ChatMessage| crate::token_counter::count_chat_message_tokens(m);
+
+        // 装配形态：system + fewshot + envelope 全部计入
+        let assembled = vec![sys.clone(), fs.clone(), envelope.clone(), real_user.clone()];
+        assert_eq!(
+            AgentLoop::injected_prefix_tokens(&assembled),
+            c(&sys) + c(&fs) + c(&envelope)
+        );
+
+        // 压缩检查时刻：few-shot 已剥离，system/envelope 仍在
+        let at_check = vec![sys.clone(), envelope.clone(), real_user.clone()];
+        assert_eq!(
+            AgentLoop::injected_prefix_tokens(&at_check),
+            c(&sys) + c(&envelope)
+        );
+
+        // 全部剥离后：纯历史，注入开销为 0（真实历史首条是 user）
+        assert_eq!(
+            AgentLoop::injected_prefix_tokens(std::slice::from_ref(&real_user)),
+            0
+        );
+        // 无信封：system 后直接历史
+        assert_eq!(
+            AgentLoop::injected_prefix_tokens(&[sys.clone(), real_user.clone()]),
+            c(&sys)
+        );
+        // 空列表
+        assert_eq!(AgentLoop::injected_prefix_tokens(&[]), 0);
+    }
+
+    /// v1.0.414（对标 Pi failToolCallsFromTruncatedMessage）：finish_reason=length
+    /// 时同批工具调用必须整批失败化——0 执行、每个 id 都有配对失败 tool 结果、
+    /// 状态回 BuildingPrompt；即使参数 JSON 看似完整也不例外。
+    #[tokio::test]
+    async fn test_length_truncated_batch_all_failed_not_executed() {
+        let provider = MockProvider::new_with_text_response("unused");
+        let mut agent = create_test_agent(provider);
+
+        let tool_calls = vec![
+            ToolCall {
+                id: "call_t1".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    // 故意用写工具 + 看似完整的参数：若错误执行会落盘，
+                    // 测试通过即证明分支在执行之前就已 return
+                    name: "write_file".to_string(),
+                    arguments: r#"{"path":"__s3_should_not_exist__.txt","content":"完整参数"}"#
+                        .to_string(),
+                },
+            },
+            ToolCall {
+                id: "call_t2".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "read_file".to_string(),
+                    arguments: r#"{"path":"Cargo.toml"}"#.to_string(),
+                },
+            },
+            ToolCall {
+                id: "call_t3".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "list_files".to_string(),
+                    arguments: r#"{"dir":"."}"#.to_string(),
+                },
+            },
+        ];
+
+        // 模拟 infer 阶段已完成：assistant（带 tool_calls）入列、决策缓存就绪
+        agent
+            .messages
+            .push(ChatMessage::assistant_with_tools("", tool_calls.clone()));
+        agent.last_inference_tool_calls = Some(tool_calls);
+        agent.last_inference_content = Some(String::new());
+        agent.last_finish_reason = Some("length".to_string());
+
+        let before_messages = agent.messages.len();
+        agent.step_decide().await.expect("step_decide 应正常返回");
+
+        // ① 状态回到 BuildingPrompt（重新推理，而非 Executing）
+        assert_eq!(
+            agent.state.state,
+            AgentState::BuildingPrompt,
+            "length 截断批失败化后应回 BuildingPrompt"
+        );
+        // ② 恰好追加 3 条配对 tool 结果，assistant 消息保留
+        assert_eq!(agent.messages.len(), before_messages + 3);
+        let result_ids: Vec<String> = agent
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.tool_call_id.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(result_ids, vec!["call_t1", "call_t2", "call_t3"]);
+        // ③ 文案明确「全部未执行」且指引重发
+        let joined = agent
+            .messages
+            .iter()
+            .map(|m| m.content.as_text().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("全部未执行"), "失败文案须声明本批未执行");
+        assert!(joined.contains("write_file"), "文案应点名工具");
+        // ④ 决策缓存已被 take（不会有任何调用流入执行器）
+        assert!(agent.last_inference_tool_calls.is_none());
+        // ⑤ 失败化不递增执行失败计数（调用根本没执行，模型重发即可）
+        assert_eq!(agent.state.consecutive_tool_failures, 0);
     }
 
     /// 测试 context_limit_retries 字段初始化为 0

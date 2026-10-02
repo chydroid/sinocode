@@ -321,6 +321,140 @@ impl TokenCounter {
 }
 
 // =============================================================================
+// 上下文 Token 估算的「真实 usage 锚定」（v1.0.414，对标 Pi estimate.ts）
+// =============================================================================
+//
+// 全量词法模拟每轮重算整段上下文，且误差依赖单一全局校准因子；压缩/裁剪后
+// 因子对新前缀并不敏感。Pi 的做法：以最近一次成功响应中 API 上报的真实
+// usage 为锚点（前缀零误差），仅对锚点之后新增的消息做词法增量估算——
+// 精度等价于 API 口径，成本从 O(全量) 降到 O(尾部)。
+//
+// 在 CnCoder 中的一致性保证：
+// - 4 层管线对 `self.messages` 就地裁剪后才发请求（agent.rs BuildingPrompt），
+//   usage 描述的发送集与后续 self.messages 的前缀一致，assistant/工具结果
+//   仅追加在尾部；
+// - 锚点用「assistant 消息指纹 + rposition 定位」校验，不依赖消息下标：
+//   压缩/rewind/历史重建后指纹找不到 → 自动回退全量估算；
+// - fewshot 等只随请求发送、不留在 self.messages 的附加段会造成恒定小幅
+//   高估（方向安全：压缩只会略提前，绝无漏触发）；
+// - 任何显式前缀变更（压缩成功、message_rewind）应主动调用失效，指纹为
+//   第二道保险。
+
+/// 锚点 assistant 消息的轻量指纹
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageFingerprint {
+    /// 正文 UTF-8 字节数
+    content_bytes: usize,
+    /// 携带的工具调用数
+    tool_call_count: usize,
+}
+
+impl MessageFingerprint {
+    /// 为一条 assistant 消息生成指纹
+    pub fn of(msg: &cncoder_models::types::ChatMessage) -> Self {
+        Self {
+            content_bytes: msg.content.as_text().len(),
+            tool_call_count: msg.tool_calls.as_ref().map(|v| v.len()).unwrap_or(0),
+        }
+    }
+}
+
+/// 上下文 token 锚点：最近一次成功推理的真实 API usage
+#[derive(Debug, Clone)]
+pub struct ContextTokenAnchor {
+    /// 产生该 usage 的 assistant 消息指纹
+    pub assistant: MessageFingerprint,
+    /// 纯对话历史口径的真实 token（输入含缓存读/写 + 本次输出，再扣除
+    /// 建立时刻头部注入段 system/few-shot/envelope 的词法估算）。
+    ///
+    /// 为什么要扣注入段：BuildingPrompt 每轮把系统提示/few-shot/运行态信封
+    /// 装配进 self.messages 头部后发送，下一轮压缩检查在「few-shot 已剥离、
+    /// system/envelope 尚未剥离」的中间态进行；锚点只锚定跨轮稳定的对话
+    /// 历史，注入段在估算时按检查时刻的实际头部另行加回，避免 few-shot
+    /// 恒定高估或动态系统段新旧版本串味。
+    pub history_total_tokens: usize,
+}
+
+impl ContextTokenAnchor {
+    /// 从 assistant 消息与真实 usage 构建锚点。
+    ///
+    /// - `input_tokens_incl_cache` 取 `Usage::billable_input_tokens(provider)`：
+    ///   OpenAI 系 prompt_tokens 已含缓存命中；Anthropic 需另加 cache_read
+    ///   与 cache_creation；
+    /// - `injected_overhead_tokens` 为建立时刻头部注入段（system/few-shot/
+    ///   envelope）的词法估算，由调用方按装配规则计算后传入。
+    pub fn new(
+        assistant_msg: &cncoder_models::types::ChatMessage,
+        usage: &cncoder_models::types::Usage,
+        input_tokens_incl_cache: u64,
+        injected_overhead_tokens: usize,
+    ) -> Self {
+        let raw_total = input_tokens_incl_cache as usize + usage.completion_tokens as usize;
+        Self {
+            assistant: MessageFingerprint::of(assistant_msg),
+            history_total_tokens: raw_total.saturating_sub(injected_overhead_tokens),
+        }
+    }
+}
+
+/// 单条 ChatMessage 的词法 token 估算（含 role 固定开销、工具调用参数、思考）
+///
+/// 与 `count_messages_tokens(serde_json::Value)` 同口径，但直接消费强类型
+/// 消息，免去 JSON 构造；工具调用按 name+arguments 原文估算（参数 JSON
+/// 是输入的一部分），reasoning_content 历史重发时会计入，保守不遗漏。
+pub fn count_chat_message_tokens(msg: &cncoder_models::types::ChatMessage) -> usize {
+    // 4 token 固定开销（role + 信封）
+    let mut tokens = 4usize
+        + TokenCounter::count_tokens(&msg.role)
+        + TokenCounter::count_tokens(&msg.content.as_text());
+    if let Some(tcs) = &msg.tool_calls {
+        for tc in tcs {
+            tokens += 4
+                + TokenCounter::count_tokens(&tc.function.name)
+                + TokenCounter::count_tokens(&tc.function.arguments);
+        }
+    }
+    if let Some(reasoning) = &msg.reasoning_content {
+        tokens += TokenCounter::count_tokens(reasoning);
+    }
+    if let Some(name) = &msg.name {
+        tokens += TokenCounter::count_tokens(name);
+    }
+    if let Some(id) = &msg.tool_call_id {
+        tokens += TokenCounter::count_tokens(id);
+    }
+    tokens
+}
+
+/// 估算当前上下文 token：优先「真实 usage 锚点 + 尾部增量」，锚点失效则回退全量。
+///
+/// - 锚点命中（最后一条指纹匹配的 assistant 位于 idx）：
+///   `history_total_tokens + Σ(estimate(msg[idx+1..])) + current_injected_tokens`；
+///   其中 `current_injected_tokens` 是检查时刻仍留在消息头部的注入段
+///   （system/envelope，few-shot 已被剥离时自然为不含 few-shot 的值）；
+/// - 找不到指纹（压缩/rewind/重建后）或无锚点：全量词法估算 + 3 token
+///   尾部开销（全量求和本身已含头部注入段，不再另加）。
+pub fn estimate_context_tokens(
+    messages: &[cncoder_models::types::ChatMessage],
+    anchor: Option<&ContextTokenAnchor>,
+    current_injected_tokens: usize,
+) -> usize {
+    if let Some(a) = anchor {
+        if let Some(idx) = messages
+            .iter()
+            .rposition(|m| m.role == "assistant" && MessageFingerprint::of(m) == a.assistant)
+        {
+            let trailing: usize = messages[idx + 1..]
+                .iter()
+                .map(count_chat_message_tokens)
+                .sum();
+            return a.history_total_tokens + trailing + current_injected_tokens;
+        }
+    }
+    messages.iter().map(count_chat_message_tokens).sum::<usize>() + 3
+}
+
+// =============================================================================
 // 辅助函数
 // =============================================================================
 
@@ -561,5 +695,128 @@ mod tests {
             "response",
         );
         assert!(cost.is_none(), "本地 provider 应返回 None");
+    }
+
+    // ── v1.0.414 真实 usage 锚定估算（对标 Pi estimate.ts）──────────────
+
+    use cncoder_models::types::{ChatMessage, Usage};
+
+    fn usage(prompt: u32, completion: u32) -> Usage {
+        Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_anchor_hit_real_usage_plus_trailing() {
+        // 上一轮发送集：user + assistant；API 上报输入 1000 / 输出 200
+        let assistant_msg = ChatMessage::assistant("好的，我来处理");
+        let anchor = ContextTokenAnchor::new(&assistant_msg, &usage(1000, 200), 1000, 0);
+        assert_eq!(anchor.history_total_tokens, 1200);
+
+        // assistant 刚入列、尚无工具结果：估算应等于真实 API total
+        let messages = vec![ChatMessage::user("帮我读一下 README"), assistant_msg.clone()];
+        assert_eq!(estimate_context_tokens(&messages, Some(&anchor), 0), 1200);
+
+        // 尾部追加工具结果：仅增量走词法估算
+        let mut with_tool = messages.clone();
+        let tool_msg = ChatMessage::tool_result("call_1", "命令执行完成，输出 128 行");
+        with_tool.push(tool_msg.clone());
+        assert_eq!(
+            estimate_context_tokens(&with_tool, Some(&anchor), 0),
+            1200 + count_chat_message_tokens(&tool_msg)
+        );
+    }
+
+    #[test]
+    fn test_anchor_injected_overhead_deducted_then_readded() {
+        // 建立时刻为装配形态：system + fewshot×2 + envelope + 真实历史 + assistant
+        let sys = ChatMessage::system("你是 CnCoder，系统提示词（约几百 token）");
+        let mut fs1 = ChatMessage::user("few-shot 示例一：演示如何调用 read_file");
+        fs1.name = Some("fewshot".to_string());
+        let mut fs2 = ChatMessage::user("few-shot 示例二：演示如何调用 edit");
+        fs2.name = Some("fewshot".to_string());
+        let envelope = ChatMessage::user("【session-context】操作系统: Windows，工作区: e:/demo");
+        let task = ChatMessage::user("真实任务：修复登录 bug");
+        let assistant_msg = ChatMessage::assistant("已修复并验证");
+
+        // 建立时扣减的注入开销 = system + 2×fewshot + envelope（装配形态）
+        let overhead_build: usize = [&sys, &fs1, &fs2, &envelope]
+            .iter()
+            .map(|m| count_chat_message_tokens(m))
+            .sum();
+        let anchor = ContextTokenAnchor::new(&assistant_msg, &usage(2000, 100), 2000, overhead_build);
+
+        // 压缩检查时刻：few-shot 已被剥离，system/envelope 尚未 drain
+        let at_check = vec![
+            sys.clone(),
+            envelope.clone(),
+            task.clone(),
+            assistant_msg.clone(),
+        ];
+        let overhead_check = count_chat_message_tokens(&sys) + count_chat_message_tokens(&envelope);
+        let estimated = estimate_context_tokens(&at_check, Some(&anchor), overhead_check);
+
+        // 恒等式：真实 total(2100) − 已剥离 few-shot；不依赖词法器具体数值
+        let fewshot_tokens =
+            count_chat_message_tokens(&fs1) + count_chat_message_tokens(&fs2);
+        assert_eq!(estimated, 2100 - fewshot_tokens);
+        // 且不会把 few-shot 恒定高估进检查口径
+        assert!(estimated < 2100);
+    }
+
+    #[test]
+    fn test_anchor_invalid_after_prefix_rebuild_falls_back() {
+        // 旧锚点指纹属于压缩前的 assistant
+        let old_assistant = ChatMessage::assistant("压缩前的旧回复，指纹已经消失");
+        let anchor =
+            ContextTokenAnchor::new(&old_assistant, &usage(9000, 500), 9000, 0);
+
+        // 压缩后消息整体重建，指纹失配 → 回退全量词法
+        let rebuilt = vec![
+            ChatMessage::user("【对话摘要】此前讨论了一二三四五"),
+            ChatMessage::assistant("继续未竟任务"),
+        ];
+        let lexical = rebuilt.iter().map(count_chat_message_tokens).sum::<usize>() + 3;
+        assert_eq!(
+            estimate_context_tokens(&rebuilt, Some(&anchor), 999),
+            lexical,
+            "指纹失配必须回退全量，且忽略调用方传入的注入开销"
+        );
+    }
+
+    #[test]
+    fn test_no_anchor_full_lexical_path() {
+        let messages = vec![
+            ChatMessage::system("system prompt"),
+            ChatMessage::user("hello"),
+            ChatMessage::assistant("hi"),
+        ];
+        let lexical = messages.iter().map(count_chat_message_tokens).sum::<usize>() + 3;
+        // 首轮无 usage → 无锚点；注入开销参数不参与全量路径
+        assert_eq!(estimate_context_tokens(&messages, None, 999), lexical);
+    }
+
+    #[test]
+    fn test_anchor_finds_last_matching_assistant() {
+        // 存在两个指纹相同（同文本）的 assistant 时，锚定最后一个，
+        // 其前同文本 assistant 属于被锚定前缀的一部分，不重复计数
+        let shared = "完全相同的回复文本";
+        let anchor = ContextTokenAnchor::new(
+            &ChatMessage::assistant(shared),
+            &usage(3000, 80),
+            3000,
+            0,
+        );
+        let messages = vec![
+            ChatMessage::user("u1"),
+            ChatMessage::assistant(shared),
+            ChatMessage::tool_result("c1", "r1"),
+            ChatMessage::assistant(shared),
+        ];
+        // idx=3（最后匹配），无 trailing → 恰好真实 total
+        assert_eq!(estimate_context_tokens(&messages, Some(&anchor), 0), 3080);
     }
 }

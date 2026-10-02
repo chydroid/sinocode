@@ -565,7 +565,7 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "文件绝对路径"},
-                    "old_str": {"type": "string", "description": "旧内容（逐字匹配，含缩进空白）"},
+                    "old_str": {"type": "string", "description": "旧内容（逐字精确匹配，含缩进空白与换行；在文件中必须唯一）"},
                     "new_str": {"type": "string", "description": "新内容"},
                     "start_line": {"type": "integer", "description": "1-based 行号，多匹配时缩小范围"},
                     "replace_all": {"type": "boolean", "description": "替换所有匹配（默认 false）"},
@@ -574,8 +574,11 @@ impl ToolRegistry {
                 // required 置空：缺失参数时由 executor 给出清晰错误
                 "required": []
             }))
+            // v1.0.414 S5：对标 Pi edit 指南（精确/最小唯一/对原文件匹配）
             .with_usage_guidelines([
-                "一次只替换一处；多匹配用 start_line 或 replace_all；多个改动分多次调用"
+                "old_str 必须与文件内容逐字一致（缩进、空白、换行都算），匹配失败先重新 read_file 核对，不要猜空白",
+                "old_str 在保证文件内唯一的前提下尽量短，只含要改的最小片段加少量上下文，禁止把大段未改区域包进来",
+                "一次只替换一处；同一片段有多处匹配时必须用 start_line 限定或 replace_all，不要依赖命中第一个；多个不相邻改动分多次调用，每次 old_str 都要独立唯一"
             ]),
         )?;
 

@@ -2638,7 +2638,18 @@ impl ContextManager {
         let recent = &conversation_messages[split_point..];
 
         // 3. 对中间消息生成结构化摘要
-        let summary = self.generate_summary(to_compress);
+        // v1.0.414 S4：规则压缩同样程序化累积文件清单——解析旧摘要内嵌清单
+        // （跨压缩不丢）+ 提取本轮待压缩消息，追加到规则摘要末尾。
+        let file_manifest = {
+            let mut m = crate::file_manifest::FileManifest::parse_embedded(
+                self.compacted_summary.as_deref().unwrap_or(""),
+            );
+            let refs: Vec<&ChatMessage> = to_compress.iter().collect();
+            m.merge(crate::file_manifest::extract_from_messages(&refs));
+            m
+        };
+        let mut summary = self.generate_summary(to_compress);
+        summary.push_str(&file_manifest.render());
         self.compacted_summary = Some(summary.clone());
 
         // 多层级压缩：将 turn 摘要加入分层树
@@ -4571,6 +4582,13 @@ impl ContextManager {
             .filter(|s| !s.trim().is_empty());
         let is_incremental = previous_summary.is_some();
 
+        // v1.0.414 S4：文件清单（对标 Pi compaction file-operations）。
+        // 从待压缩消息程序化提取本轮 read_file / write_file / edit_file 路径，
+        // 与旧摘要内嵌清单合并，实现跨压缩累积；清单不交给模型生成。
+        let mut file_manifest =
+            crate::file_manifest::FileManifest::parse_embedded(previous_summary.as_deref().unwrap_or(""));
+        file_manifest.merge(crate::file_manifest::extract_from_messages(&to_summarize));
+
         debug!(
             "compact_with_llm: LLM 摘要启动, messages={}, is_incremental={}",
             to_summarize.len(),
@@ -4664,14 +4682,23 @@ impl ContextManager {
         }
 
         // ── 7. 保存摘要 + 调用 finalize_llm_compaction 做收尾 ──
-        let summary_text = assistant_msg.content.as_text().trim().to_string();
-        // v1.0.394：字符硬上限。max_tokens 是软约束（弱模型可能无视），
-        // 估算器与真实 tokenizer 也有偏差，超长摘要在换行边界截断兜底。
-        let summary_text = Self::cap_summary_text(summary_text, COMPACTION_SUMMARY_MAX_CHARS);
+        // v1.0.414 S4：先剥离模型模仿输出的 <read-files>/<modified-files>
+        // 段（权威清单由程序追加），再为清单预留字符预算后做硬上限截断。
+        let raw_summary = assistant_msg.content.as_text().trim().to_string();
+        let manifest_suffix = file_manifest.render();
+        let body_budget = COMPACTION_SUMMARY_MAX_CHARS
+            .saturating_sub(manifest_suffix.chars().count() + 2);
+        let mut summary_text = Self::cap_summary_text(
+            crate::file_manifest::FileManifest::strip_embedded(&raw_summary),
+            body_budget,
+        );
+        summary_text.push_str(&manifest_suffix);
         debug!(
-            "compact_with_llm: LLM 摘要成功, chars={}, is_incremental={}",
+            "compact_with_llm: LLM 摘要成功, chars={}, is_incremental={}, manifest(read={}, modified={})",
             summary_text.chars().count(),
-            is_incremental
+            is_incremental,
+            file_manifest.read.len(),
+            file_manifest.modified.len(),
         );
 
         // finalize 内部会做：摘要 + 用户消息摘录 + verbatim tail 裁剪 + 重建 builder
@@ -5774,6 +5801,81 @@ pub fn cap_tool_output_for_history(tool_name: &str, output: &str) -> String {
     )
 }
 
+/// v1.0.414 S5：单条工具输出的行级 / 字节级硬上限（对标 Pi `truncate.ts`
+/// DEFAULT_MAX_LINES=2000 / DEFAULT_MAX_BYTES=50KB）。
+///
+/// 与上下文占比无关，**任何**工具输出先过这道双限（先到先得）：
+/// - 最多 2000 行；
+/// - UTF-8 字节最多 50KB；
+/// - 只在整行边界截断，永不返回半行。
+///
+/// 极端兜底：若首行自身就超过 50KB（minified JS / 超长单行 JSON），
+/// 在 UTF-8 字符边界内截断该行（不返回空，保留诊断信息）。
+pub const TOOL_OUTPUT_HARD_MAX_LINES: usize = 2000;
+pub const TOOL_OUTPUT_HARD_MAX_BYTES: usize = 50 * 1024;
+
+/// 行级硬上限截断（keep head）。未超限时原样返回；超限返回截断正文 + 英文说明段。
+pub fn hard_cap_tool_output(output: &str) -> String {
+    let total_bytes = output.len();
+    let mut lines: Vec<&str> = output.split('\n').collect();
+    // 与 Pi splitLinesForCounting 一致：结尾换行产生的空串不计入行数
+    if output.ends_with('\n') {
+        lines.pop();
+    }
+    let total_lines = lines.len();
+
+    if total_lines <= TOOL_OUTPUT_HARD_MAX_LINES && total_bytes <= TOOL_OUTPUT_HARD_MAX_BYTES {
+        return output.to_string();
+    }
+
+    // 逐行收集完整行：行数 / 字节双限，先到先得
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used_bytes = 0usize;
+    for (i, line) in lines.iter().enumerate() {
+        if i >= TOOL_OUTPUT_HARD_MAX_LINES {
+            break;
+        }
+        let line_bytes = line.len() + if i > 0 { 1 } else { 0 }; // +1 = '\n'
+        if used_bytes + line_bytes > TOOL_OUTPUT_HARD_MAX_BYTES {
+            break;
+        }
+        kept.push(line);
+        used_bytes += line_bytes;
+    }
+
+    // 极端：第一行自身就超 50KB → 在 UTF-8 字符边界截断该行（不留空）
+    let mut inline_cut = false;
+    if kept.is_empty() {
+        let line = lines[0];
+        let mut cut = TOOL_OUTPUT_HARD_MAX_BYTES.min(line.len());
+        while cut > 0 && !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        kept.push(&line[..cut]);
+        inline_cut = true;
+    }
+
+    let content = kept.join("\n");
+    let cut_note = if inline_cut {
+        " (first line exceeded byte limit; cut at a UTF-8 character boundary)"
+    } else {
+        ""
+    };
+    format!(
+        "{}\n\n⚠️ OUTPUT HARD-LIMIT TRUNCATED{}: total {} lines / {} bytes; \
+         kept first {} lines / {} bytes (hard limits: {} lines, {} KB) to protect context. \
+         Narrow the query or read specific ranges (offset/limit, pagination).",
+        content,
+        cut_note,
+        total_lines,
+        total_bytes,
+        if inline_cut { 1 } else { kept.len() },
+        content.len(),
+        TOOL_OUTPUT_HARD_MAX_LINES,
+        TOOL_OUTPUT_HARD_MAX_BYTES / 1024,
+    )
+}
+
 /// 上下文溢出保护：执行期对单条工具输出做预算控制（借鉴 jcode `guard_context_overflow`）
 ///
 /// 在工具执行返回后立即检查：当前已用 token + 输出预估 token 是否会超过
@@ -5799,6 +5901,11 @@ pub fn guard_context_overflow(
     current_tokens: usize,
     token_budget: usize,
 ) -> String {
+    // v1.0.414 S5：无论动态阈值是否命中，先执行 2000 行 / 50KB 行级硬上限
+    //（对标 Pi truncate.ts），shadow 为截断后的 String 供后续逻辑复用。
+    let hard_capped = hard_cap_tool_output(output);
+    let output: &str = &hard_capped;
+
     let output_tokens = approx_tokens_from_chars(output.chars().count());
     let projected = current_tokens.saturating_add(output_tokens);
     let threshold_tokens = ((token_budget as f64) * CONTEXT_GUARD_THRESHOLD) as usize;
@@ -7463,6 +7570,87 @@ mod tests {
         assert_eq!(safe_compaction_cutoff(&messages, 4), 3);
     }
 
+    // v1.0.414 S5：工具输出行级硬上限（对标 Pi truncate.ts）
+    #[test]
+    fn test_hard_cap_tool_output_passthrough_when_within_limits() {
+        let small = "line1\nline2\n";
+        assert_eq!(hard_cap_tool_output(small), small);
+
+        let exactly_lines: String = (0..TOOL_OUTPUT_HARD_MAX_LINES)
+            .map(|i| format!("L{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(hard_cap_tool_output(&exactly_lines), exactly_lines);
+    }
+
+    #[test]
+    fn test_hard_cap_tool_output_line_limit_keeps_whole_lines() {
+        let raw: String = (0..3000)
+            .map(|i| format!("line-{i:04}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = hard_cap_tool_output(&raw);
+
+        assert!(result.contains("OUTPUT HARD-LIMIT TRUNCATED"));
+        assert!(result.contains("total 3000 lines"));
+        // 正文部分（截断标记前）必须恰好 2000 行且全部完整
+        let body = result.split("\n\n⚠️").next().unwrap();
+        let body_lines: Vec<&str> = body.split('\n').collect();
+        assert_eq!(body_lines.len(), TOOL_OUTPUT_HARD_MAX_LINES);
+        assert_eq!(body_lines.first(), Some(&"line-0000"));
+        assert_eq!(body_lines.last(), Some(&"line-1999"));
+        // 不得出现半截行
+        assert!(body_lines.iter().all(|l| l.len() == 9));
+    }
+
+    #[test]
+    fn test_hard_cap_tool_output_byte_limit_hits_first() {
+        // 每行 40 ASCII 字节（5 位序号 + 35 个 x）+ 换行；
+        // 2000 行 ≈ 82KB > 50KB → 字节限先到
+        let raw: String = (0..2000)
+            .map(|i| format!("{i:05}{}", "x".repeat(35)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = hard_cap_tool_output(&raw);
+        assert!(result.contains("OUTPUT HARD-LIMIT TRUNCATED"));
+
+        let body = result.split("\n\n⚠️").next().unwrap();
+        let body_lines = body.split('\n').count();
+        assert!(body_lines < TOOL_OUTPUT_HARD_MAX_LINES, "字节限应先于行限触发");
+        // 整行边界：正文每行仍是完整的 40 字节
+        assert!(body.lines().all(|l| l.len() == 40));
+        // 正文（不含标记）不超过 50KB
+        assert!(body.len() <= TOOL_OUTPUT_HARD_MAX_BYTES);
+    }
+
+    #[test]
+    fn test_hard_cap_tool_output_first_giant_line_cjk_boundary() {
+        // 首行 60KB（20000 个中文，每字 3 字节 = 60000 字节）
+        let giant = "中".repeat(20_000);
+        let result = hard_cap_tool_output(&giant);
+        assert!(result.contains("character boundary"));
+
+        let body = result.split("\n\n⚠️").next().unwrap();
+        assert!(body.len() <= TOOL_OUTPUT_HARD_MAX_BYTES);
+        // 切在 UTF-8 字符边界 → 内容必须仍全部是完整的「中」字
+        assert!(body.chars().all(|c| c == '中'));
+        assert!(body.is_char_boundary(body.len()));
+        assert!(body.len().is_multiple_of(3));
+    }
+
+    #[test]
+    fn test_guard_context_overflow_applies_hard_cap_even_without_pressure() {
+        // 预算充裕（动态阈值绝不命中），但输出 3000 行 → 仍须硬截断
+        let raw: String = (0..3000).map(|i| format!("row{i}")).collect::<Vec<_>>().join("\n");
+        let result = guard_context_overflow("read_file", &raw, 0, 10_000_000);
+        assert!(
+            result.contains("OUTPUT HARD-LIMIT TRUNCATED"),
+            "无上下文压力时行级硬上限也必须生效"
+        );
+        let body = result.split("\n\n⚠️").next().unwrap();
+        assert_eq!(body.split('\n').count(), TOOL_OUTPUT_HARD_MAX_LINES);
+    }
+
     #[test]
     fn test_emergency_truncate_tool_result_preserves_head_tail() {
         let content = "HEAD".to_string() + &"x".repeat(200) + "TAIL";
@@ -8998,6 +9186,113 @@ mod tests {
         assert!(
             req.tools.is_none(),
             "Pi 式摘要请求不应携带工具 schema（即使传入了 tools 参数也忽略）"
+        );
+    }
+
+    /// v1.0.414 S4：文件清单程序化追加 + 跨压缩累积（对标 Pi file-operations）
+    #[tokio::test]
+    async fn test_compact_with_llm_file_manifest_accumulates() {
+        use cncoder_models::types::{Choice, FunctionCall, ToolCall, Usage};
+
+        struct StubProvider;
+
+        #[async_trait::async_trait]
+        impl cncoder_models::provider::ModelProvider for StubProvider {
+            async fn chat(
+                &self,
+                _request: cncoder_models::types::ChatRequest,
+            ) -> cncoder_models::error::ModelResult<cncoder_models::types::ChatResponse>
+            {
+                // 模型故意模仿输出清单标签（幻觉文件），宿主必须剥离并替换为权威清单
+                Ok(cncoder_models::types::ChatResponse {
+                    id: "mock".to_string(),
+                    model: "mock".to_string(),
+                    choices: vec![Choice {
+                        index: 0,
+                        message: ChatMessage::assistant(
+                            "## Goal\n测试\n\n<modified-files>\n幻觉文件.txt\n</modified-files>",
+                        ),
+                        finish_reason: "stop".to_string(),
+                    }],
+                    usage: Usage::default(),
+                    thinking: None,
+                })
+            }
+            fn provider_type(&self) -> cncoder_models::provider::ProviderType {
+                cncoder_models::provider::ProviderType::OpenAI
+            }
+            fn config(&self) -> &cncoder_models::provider::ProviderConfig {
+                static CONFIG: std::sync::OnceLock<cncoder_models::provider::ProviderConfig> =
+                    std::sync::OnceLock::new();
+                CONFIG.get_or_init(|| cncoder_models::provider::ProviderConfig::openai("k"))
+            }
+        }
+
+        fn call(id: &str, name: &str, args: &str) -> ToolCall {
+            ToolCall {
+                id: id.to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: name.to_string(),
+                    arguments: args.to_string(),
+                },
+            }
+        }
+
+        let provider = std::sync::Arc::new(StubProvider);
+        let mut ctx = ContextManager::new(TokenBudget::default(), 150_000);
+        ctx.set_task_goal("文件清单任务");
+
+        // ── 第一次压缩：读过 a.rs ──
+        let messages1 = vec![
+            ChatMessage::user("任务：读取 a.rs"),
+            ChatMessage::assistant_with_tools(
+                "",
+                vec![call("c1", "read_file", r#"{"path":"src/a.rs"}"#)],
+            ),
+            ChatMessage::tool_result("c1", "文件内容"),
+            ChatMessage::assistant("z".repeat(4_000)),
+        ];
+        let (ok, _) = ctx
+            .compact_with_llm(&messages1, provider.as_ref(), "test-model", "", None)
+            .await
+            .unwrap();
+        assert!(ok, "第一次压缩应成功");
+
+        let summary1 = ctx.compacted_summary().expect("摘要应落库").to_string();
+        assert!(
+            summary1.contains("<read-files>\nsrc/a.rs\n</read-files>"),
+            "应程序化追加真实读取清单，实际：{summary1}"
+        );
+        assert!(
+            !summary1.contains("幻觉文件"),
+            "模型模仿输出的标签段必须被剥离，实际：{summary1}"
+        );
+
+        // ── 第二次压缩（增量）：编辑 b.rs；旧摘要的 a.rs 必须累积保留 ──
+        let messages2 = vec![
+            ChatMessage::user("继续：编辑 b.rs"),
+            ChatMessage::assistant_with_tools(
+                "",
+                vec![call("c2", "edit_file", r#"{"file_path":"src/b.rs"}"#)],
+            ),
+            ChatMessage::tool_result("c2", "已修改"),
+            ChatMessage::assistant("z".repeat(4_000)),
+        ];
+        let (ok2, _) = ctx
+            .compact_with_llm(&messages2, provider.as_ref(), "test-model", "", None)
+            .await
+            .unwrap();
+        assert!(ok2, "第二次压缩应成功");
+
+        let summary2 = ctx.compacted_summary().expect("摘要应落库");
+        assert!(
+            summary2.contains("<read-files>\nsrc/a.rs\n</read-files>"),
+            "跨压缩后旧清单 a.rs 必须保留，实际：{summary2}"
+        );
+        assert!(
+            summary2.contains("<modified-files>\nsrc/b.rs\n</modified-files>"),
+            "本轮修改的 b.rs 必须进修改清单，实际：{summary2}"
         );
     }
 
