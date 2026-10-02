@@ -1,3 +1,22 @@
+## [CLI/GUI 1.0.411] - 2026-10-02
+
+### Summary of changes
+
+- **修复启用飞书桥接的用户启动即闪退**。与 1.0.409 闪退同根：GUI 启动时飞书自动初始化在 Tauri setup 同步闭包内直接 `tokio::spawn`，该上下文无 Tokio reactor guard，命中 `feishu_enabled && app_id && app_secret` 条件即 panic（"there is no reactor running"）。改为 `tauri::async_runtime::spawn`；config watcher 回调中的飞书 reload 已在 async task 体内、有 runtime 上下文，无需改动。
+
+- **首轮系统提示精简（纯去重，行为规则一条不删）**。针对"一句寒暄首轮输入 8000+ tokens"的量化排查：工具 JSON schema、工具使用指南、系统提示词三处存在大量同规则重复（如 edit_file 的 old_str 规则写了三遍、run_command 用途写了两遍、子代理数量/类型写了四遍）。本次按"参数事实只留 schema、操作策略只留系统提示词、snippet/guidelines 不重复"归位，并压缩 16 个工具的冗长描述。同口径实测（16 个 GUI 实际注册工具）：
+
+  | 静态组成 | 改前 | 改后 | 节省 |
+  |---|---|---|---|
+  | 工具 definitions（name+desc+schema） | 9,077 字节 | 8,309 字节 | -768（8.5%） |
+  | 工具使用指南段 | 2,375 字节 | 1,805 字节 | -570（24%） |
+  | DEFAULT_SYSTEM_PROMPT | 3,707 字节 | 3,502 字节 | -205（5.5%） |
+  | **合计** | 15,159 字节 | 13,616 字节 | **-1,543 字节（约 450 tokens）** |
+
+  工具参数名、类型、默认值、别名与全部行为约束均未变；few-shot 示例（防弱模型工具调用格式错误）本次未动。该部分属 Tier1 静态前缀，仅影响下一版本首次缓存。
+
+- **验证**：workspace 全量测试、clippy、前端 tsc + vite build；GUI debug 构建通过。
+
 ## [CLI/GUI 1.0.410] - 2026-10-01
 
 ### Summary of changes

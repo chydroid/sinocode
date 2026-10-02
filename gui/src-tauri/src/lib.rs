@@ -12216,7 +12216,9 @@ pub fn run() {
             timeout_minutes: cfg.general.feishu_timeout_minutes,
         };
         if fc.enabled && !fc.app_id.is_empty() && !fc.app_secret.is_empty() {
-            tokio::spawn(async move {
+            // v1.0.410：此处仍在 Tauri setup 同步闭包内，裸 tokio::spawn 没有
+            // reactor guard 会 panic（与 1.0.409 闪退同根；飞书启用用户必现）。
+            tauri::async_runtime::spawn(async move {
                 bridge.reload_config(fc).await;
                 tracing::info!("[feishu] auto-init on app start");
             });
