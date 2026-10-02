@@ -1,0 +1,388 @@
+# Pi 对照差距研究报告（2026-10-02）
+
+> 对照对象：`E:\develop\cncoder-ref\pi` @ `7fbbd5f4a`（2026-10-01 22:10，Pi v1.0.0 发布周期）
+> 本项目：CnCoder @ `aca4a37`（**v1.0.414**）
+> 方法：逐个模块读源码 + 全仓引用扫描，区分「真差距 / 伪差距 / 不适用」
+> 状态：**纯研究结论，未修改任何代码**
+>
+> **基线说明（重要）**：本研究起始于 v1.0.413，期间另一会话于 15:33 提交了 v1.0.414
+> （`aca4a37`，对标 Pi 压缩链路四项增强）。本报告所有结论**已按 v1.0.414 重新校验**，
+> 并在 §0.2 列出该版本的覆盖范围——下列差距均为 v1.0.414 **之后仍然存在**的。
+
+---
+
+## 0. 方法论与结论摘要
+
+Pi 是 TypeScript monorepo（13 个包，约 18 万行 TS），CnCoder 是 Rust workspace + Tauri GUI（8 个 crate，约 21 万行 Rust）。**两者不是同类竞品，不能"抄代码"，只能"取设计"**。
+
+本研究**否定了 5 个看起来像差距的假设**，也**发现了 1 个此前未被识别的系统性模式**。最重要的三条结论：
+
+| # | 结论 | 性质 |
+|---|---|---|
+| A | CnCoder 存在 **10 个零引用模块、合计 7,724 行死代码**，其中两个明确标注"借鉴 Pi"——移植了但没接线 | **系统性模式，此前未识别** |
+| B | `agent.rs` 单文件 28,343 行、单个 `impl` 块 19,092 行；串行/并行工具路径是两份手工同步的代码，**已导致 4 个同一根因的 bug** | **架构级，最高维护风险** |
+| C | CnCoder 已有 `did you mean` 纠错机制，但**主拦截路径绕过了它**——模型实际拿到的是全量清单 | **具体、低风险、高收益** |
+
+### 0.2 v1.0.414 已消化（不在本报告差距清单内）
+
+研究期间提交的 v1.0.414（`aca4a37`）已落地以下项，**本报告不再重复提出**：
+
+| 已落地 | 证据 |
+|---|---|
+| overflow 精确检测模块（30+ provider 模式 + 限流排除 + 静默/length 零输出） | `overflow_detect.rs`（新增） |
+| 压缩水位改用真实 usage 锚定估算 + 6 类前缀变更事件失效回退 | `token_counter.rs`、`agent.rs:12308 invalidate_token_anchor` |
+| length 截断轮：同批工具调用全部失败化，不执行 | — |
+| 压缩摘要 read-files/modified-files 程序化跨压缩累积 | `file_manifest.rs`（新增，已接线） |
+| edit_file 三条指南（逐字精确 / 最小唯一 / 多匹配必限定） | — |
+| 工具输出 2000 行 / 50KB 行级硬上限（整行边界 / UTF-8 安全） | `context.rs:5814-5818`、`:5818 hard_cap_tool_output` |
+
+**这张表说明对照工作是有节奏、有产出的**——本报告的价值在于指出**这张表之外**的部分。
+
+---
+
+## 1. 反向结论：被证伪的假设（避免无效改造）
+
+研究的第一价值是**排除**。以下 5 项经核查**不是差距**，不应列入改造清单：
+
+| 假设 | 实际情况 | 证据 |
+|---|---|---|
+| CnCoder 缺少工具输出双限（2000 行/50KB） | **完全等价**，且首行超限处理更优（在 UTF-8 边界内保留诊断信息，Pi 返回空） | `context.rs:5814-5818`、`:5846-5856`（注释明写"对标 Pi truncate.ts"） |
+| CnCoder 缺少上下文溢出的 provider 模式覆盖 | **已全量吸收**，连 Pi 的 `NON_OVERFLOW_PATTERNS`（Bedrock 限流误判排除）都在 | `overflow_detect.rs:80-180` vs `pi/packages/ai/src/utils/overflow.ts` |
+| CnCoder 缺少重试/熔断/退避 | **CnCoder 明显更强**：三级退避 + jitter + 三态熔断 + 工具冷却 + 模型降级切换；Pi 引擎级重试为零 | `agent.rs:609/18131-18185`、`circuit_breaker.rs:60-209`；Pi `agent-loop.ts:245-256` 遇错即停 |
+| CnCoder 缺少卡死/退化检测 | **CnCoder 明显更强**：5 层卡死守卫 + 4 类模型退化检测（各自独立恢复预算） | `agent.rs:8758-8910`、`:330-371`；Pi 无对应物 |
+| CnCoder 缺少崩溃恢复 | **已有等价能力**，且设计更清晰（显式区分"可安全重放/结果未知不可重放"） | `crash_recovery.rs:54-118`、`tool_intent_log.rs:27-135` |
+
+**另有 3 项属"架构不适用"，应排除**：
+
+- Pi `bc2d8dc1c`（OpenAI grammar tool call 的 `ctc_*` id 修复）—— codemode 语法工具特有，CnCoder 无此功能
+- Pi `TaskScheduler` 并发任务调度 —— CnCoder 的 `scheduler.rs` 是 cron 定时器，两者不是同一层东西（范畴错误）
+- Pi `proxy.ts` SSE 代理 —— CnCoder 不走代理架构
+
+---
+
+## 2. 系统性发现：7,724 行死代码，含"移植未接线"的 Pi 借鉴模块
+
+### 2.1 扫描结果
+
+全工作区口径（`crates/` + `gui/src-tauri/src/`），排除 `pub mod X;` 声明行后统计外部引用数：
+
+| 行数 | 模块 | 备注 |
+|---:|---|---|
+| 1,827 | `cncoder-core/plan_dag.rs` | |
+| 1,408 | `cncoder-core/telemetry.rs` | |
+| 1,275 | `cncoder-core/productivity.rs` | |
+| 1,059 | `cncoder-core/setup_hints.rs` | |
+| 560 | `cncoder-plugins/config_import.rs` | |
+| 409 | `cncoder-core/prompt_templates.rs` | **注释标注"借鉴 Pi harness/prompt-templates"** |
+| 399 | `cncoder-core/active_char_estimate.rs` | |
+| 378 | `cncoder-core/secret_input.rs` | |
+| 212 | `cncoder-core/file_mutation_queue.rs` | **注释标注"借鉴 Pi tools/file-mutation-queue.ts"** |
+| 197 | `cncoder-core/log_redact.rs` | |
+| **7,724** | **合计 10 个模块** | |
+
+`cncoder-tools` 无死模块（该 crate 纪律良好）。
+
+### 2.2 为什么这是"模式"而非疏忽
+
+两个模块**明确写着借鉴 Pi**，且实现完整（`file_mutation_queue.rs` 有 `FileMutationQueue` 结构、`lock()`、`with_file_lock()`、`normalize_path()`；`prompt_templates.rs` 14KB），**但全仓零调用点**。
+
+这说明流程里缺一个环节：**移植 → 接线 → 验证接线**。只完成了前两步。同类风险还有：
+
+- `context_selector.rs` 自述为"死岛模块"（R10-DEEP-016）
+- `context.rs` 里 `should_auto_compact()` 注释最详尽、参数最像主开关，**但无任何生产调用方**；真实逻辑在 `agent.rs:10052-10090`。这是**维护陷阱**：读代码的人会得出错误结论
+
+### 2.3 影响判定
+
+- **运行时**：无影响（死代码不执行）
+- **维护**：中等——7,724 行需要持续通过 clippy/编译，且会误导读者
+- **认知**：高——`file_mutation_queue` 的存在会让人误以为"文件写冲突已受保护"，实际未启用
+
+> **待确认**：这两个 Pi 借鉴模块是否本应接线？如果是，则"接线"可能比"删除"更有价值。需在改造前确认设计意图。
+
+---
+
+## 3. 架构级差距：`agent.rs` 巨型文件与串行/并行双路径
+
+### 3.1 规模事实
+
+| 指标 | 数值 |
+|---|---|
+| `agent.rs` 总行数 | **28,343** |
+| 单个 `impl AgentLoop` 块 | **19,092 行**（`:3338`–`:22429`），占全文件 67% |
+| 块内方法数 | 263（93 个 `pub`） |
+| `match` 语句 | 163 |
+| `AgentLoop` / `State` / `Config` 字段数 | 74 / 48 / 38 |
+| 测试代码 | 5,554 行、222 个 `#[test]` |
+| `context.rs` | 9,571 行 |
+
+最大方法：`step_execute` **1,663 行**、`run` 1,458 行、`step_decide` 1,281 行、`step_build_prompt` 628 行。
+
+### 3.2 这是真差距，且有实证
+
+**证据一：串行/并行双路径已产生 4 个同根因 bug。** 代码里留下四组对偶注释：
+
+- `agent.rs:16512` — *"并行工具路径遗漏 E3 审计（与串行路径 7586 行一致）"*
+- `agent.rs:16535` — *"并发工具路径遗漏 file_activity 记录（与串行路径 9251 对称）"*
+- `agent.rs:16544` — *"并发工具路径遗漏软中断注入（与串行路径 9257 对称）"*
+- `agent.rs:16550` — *"并行工具路径遗漏 E2 limit 检查（与串行路径 7592 行一致）"*
+
+每次都补上，但**根因（两份手工同步的代码）没变**。第 5、6 个同类 bug 必然还会出现。
+
+**证据二：`run()` 开头手工重置 12 个跨轮次计数器**（`agent.rs:8516-8554`）。漏一行就是"上轮状态污染本轮"，长会话下极难定位。Pi 的对应循环全部可变状态只有 5 个局部变量（`agent-loop.ts:171-176`），出作用域即销毁。
+
+**证据三：状态机存在两套不一致的入口。** `transition_to`（`:22268`）的文档声称"确保只允许合法的状态转换"，实际只有赋值；`handle_event`（`:22128-22240`）另有一张约 110 行的完整转换表；而 `step_*` 系列直接写 `self.state.state` 绕过前者。测试 `test_invalid_transition`（`:23713`）的注释坦承了这一点。**精心维护的转换表对真实控制流几乎无约束力。**
+
+### 3.3 Pi 的对照做法
+
+Pi 的 `executeToolCallsSequential` / `executeToolCallsParallel`（`agent-loop.ts:530-660`）**共 130 行**，两者共享三段：
+- `prepareToolCall`（`:707`）— 守卫
+- `executePreparedToolCall`（`:820`）— 执行
+- `finalizeExecutedToolCall`（`:853`）— 后处理
+
+**差异被压缩到只有"怎么调度"一个维度**。这正是消除"漏改一条路径"的结构性答案。
+
+### 3.4 最小切口建议
+
+不必重写整个 `agent.rs`。**只重构 `process_tool_calls`（`:20244-20810`，564 行）**，抽出共享后处理管线，两种调度策略只负责调度。边界清晰、可独立验证、一次性消除风险 A 的 4 个已知 bug 和未来所有同类 bug。
+
+---
+
+## 4. 数据一致性差距：无会话级原子提交层
+
+### 4.1 CnCoder 现状：四条写入路径无共同事务边界
+
+```
+self.messages.push(...)        (内存)
+self.event_tx.send(ToolCallFinished)  (UI —— 用户已看到"成功")
+self.log_entry(...)            (落盘；失败仅 warn)
+session_store::save_data()     (整份 SessionData 覆盖写)
+```
+
+**顺序是反的**：UI 事件先发，落盘在后（`agent.rs:16522-16531` 对比 `:22316`）。若此刻崩溃：
+
+> 用户看到工具成功执行 → 磁盘无记录 → 重放时模型重新执行该工具 → **写类工具产生重复副作用**
+
+更严重的是 `log_entry` 是**同步函数**（`agent.rs:6941`），持 `Mutex<BufWriter<File>>`（`session_log.rs:181-190`）——**同步阻塞文件 I/O 直接跑在 async 执行器上**，工具密集轮次每轮 flush。
+
+### 4.2 Pi 的四步结算
+
+`session.ts:419-442` 严格有序，且第 3 步带 `withoutAbortSignal(context)`：
+
+```
+1. change(tx)            → 失败即回滚并抛错
+2. tx.settleSuccess()    → 装配原子批
+3. storage.commit(writes, withoutAbortSignal(ctx))  ← 唯一持久化点，逃逸取消
+4. tx.adopt(seq)         → 纯指针交换，无 I/O
+5. #publish(...)         → 最后才通知 listeners
+```
+
+加三态失败策略：`StorageRejected`（保证无副作用）可继续；其他错误 → session poisoned（后续操作全部报错，要求 reopen）。**内存与磁盘分家时选择整体失败，而不是继续错下去。**
+
+### 4.3 关键澄清（避免过度解读）
+
+CnCoder 的**单文件原子性做得很好**：`session_store.rs:501-540` 的 `atomic_write` 用同目录 tmp + 唯一后缀 + `sync_all()` + `.bak` + rename，还修过两个具体 bug。
+
+**真差距只在**：多条写入路径无共同事务边界 + 先 emit 后落盘 + 同步 I/O 阻塞执行器。
+
+---
+
+## 5. 具体缺陷：`did you mean` 机制存在于错误路径上
+
+这是本次研究中最"可惜"的一条——**能力已具备，但主路径绕过了它**。
+
+### 5.1 CnCoder 有完整实现
+
+`executor.rs:4714` `suggest_tool_names()`：Levenshtein 编辑距离 + **显式别名映射**（处理模型臆造其他 AI 助手的工具名，如 `create_file`→`write_file`），返回最多 3 个建议。`executor.rs:4800` `format_tool_suggestion()` 输出 `（你是否想调用: X？）`。带 4 组单测（`:9664-9706`）。
+
+### 5.2 但它只挂在执行器路径上
+
+`format_tool_suggestion` 的调用点只有两处，**都在 executor 内部**：
+- `executor.rs:1140`（风险检查阶段的 registry 未命中）
+- `executor.rs:1324`（执行阶段的 registry 未命中）
+
+### 5.3 而模型实际命中的是 agent.rs 的前置拦截
+
+`agent.rs:12908-12967`：`is_tool_registered` 为 false 的工具，**在执行器之前**就被拦截，
+反馈文本（`agent.rs:12960-12964`，v1.0.414 后**逐字未变**）：
+
+```
+工具 'xxx' 不存在。请只使用本轮工具清单（tools 定义）中提供的工具名，检查拼写后重试；
+可用工具包括: <全部工具名逗号拼接>
+```
+
+**只给全量清单，不复用已有的定向建议。**
+
+### 5.4 Pi 的对照做法
+
+Pi 的 `guard()` 用 Proxy 拦截不存在的成员访问，错误消息包含（`prelude-source.ts:127-131`）：
+
+```js
+message += " Did you mean " + close.slice(0, 5).join(", ") + "?";
+else if (names.length <= 20) message += " Available: " + names.join(", ") + ".";
+if (hint) message += " " + hint;
+```
+
+匹配算法是**归一双向包含**（`comparable(name).includes(wanted) || wanted.includes(comparable(name))`）——先找归一化后的精确匹配，再退化为子串包含，**最后才退化为全量列出（且仅当候选 ≤20 个时）**。
+
+### 5.5 为什么这个差距值得修
+
+Pi 的设计原则是**"错误消息即恢复指令"**：错误不描述"发生了什么"，而是描述"下一步怎么做"。CnCoder 有工具（Levenshtein + 别名映射，甚至比 Pi 的编辑器距离还多一层别名表），只是没接到主路径。
+
+**收益**：减少模型"臆造工具名 → 盲目重试"的循环轮次（代码注释里已记录真实会话中 `create_file` 被连续调用的案例）。
+**成本**：低——函数已存在且有测试，只需在 `agent.rs` 的反馈文本里拼接。
+
+> **待确认**：需先验证 agent.rs 前置拦截与 executor 路径的实际可达性关系，确认改动确实生效且不引入重复提示。
+
+---
+
+## 6. 能力缺口：MCP OAuth 完全缺失
+
+这是 Pi **最新改动**（Oct 1 连续 4 个提交）集中的地方，也是 CnCoder 的确定性能力缺口。
+
+### 6.1 Pi 侧（最新）
+
+| 提交 | 内容 |
+|---|---|
+| `5806068c2` | MCP OAuth 凭证按"服务器名 + URL"存储（同 URL 不同账号可分别登录） |
+| `e529a82c9` | step-up 授权保留已授予的 scope（修复反复重新登录） |
+| `8ce69e9d2` | 空/`null` 可选 OAuth 字段视为缺失（修复 `Invalid scope`） |
+| `d850edee9` | 新增 `oauth.authServerMetadataUrl` + 校验 RFC 9207 `iss` |
+| `a4715ec9b` | **在 CI 跑官方 MCP 客户端一致性测试套件** |
+
+实现规模：`packages/coding-agent/src/extensions/mcp/oauth.ts` 461 行，MCP 扩展全目录 3,914 行。
+
+### 6.2 CnCoder 侧
+
+- `McpServerConfig`（`mcp.rs:72`）只有 `name` / `command` / `args` / `env` / `auto_connect` —— **无任何认证字段**
+- HTTP transport（`mcp.rs:55-63`）只支持**静态 headers**（`HashMap<String,String>`）
+- 全仓 grep `mcp.*oauth` → **零结果**
+- 但 `cncoder-models/src/auth.rs` 有 OAuth —— **证明项目有 OAuth 工程能力，只是没用到 MCP**
+
+### 6.3 影响判定
+
+- **不是** stdio-only（`mcp.rs` 有完整的 HTTP+SSE transport，含 `handle_sse_response`）
+- **真缺口**：任何用 OAuth 的远程 MCP 服务器（Linear、Sentry、GitHub 等）**无法接入**，用户只能手工获取并粘贴长期 token——安全性差、会过期
+
+### 6.4 优先级判断
+
+**这是能力缺口，不是一个"补强点"。** 实施成本高（OAuth 2.1 + PKCE + 动态客户端注册 + token 刷新 + 浏览器回调）。建议**先确认是否有真实用户需求**，再决定是否投入。
+
+---
+
+## 7. 架构债务：执行器层截断散落约 20 处
+
+CnCoder **有**统一双限（`context.rs:5814-5818`），但架构是三层串联，**第一层已把结构破坏**：
+
+```
+executor.rs 逐工具截断（~20 处，阈值 30 ~ 120,000）
+    ↓
+guard_context_overflow → hard_cap_tool_output（2000 行 / 50KB）  ← 统一兜底
+    ↓
+cap_tool_output_for_history（512KB）
+```
+
+三层语义不一致：
+
+| 类别 | 位置 | 语义 | 与 Pi 对比 |
+|---|---|---|---|
+| A | `truncate_output_smart`（`:4227`，**26 处出现 / ~25 个调用点**） | 60% 头 + 40% 尾，**按字节切，必切半行** | Pi 明确"绝不返回半行" |
+| B | `truncate_at` + `drain`（`truncate_at` 出现 18 次） | **丢头留尾**，方向与 A 相反 | Pi 是纯 head 保留 |
+| C | `truncate_output_smart_v2`（`:4075`，**仅 1 个调用点**） | 唯一实现 Pi 式双限 | 注释自承"便于渐进迁移"，迁移 stalled |
+
+> **注意**：v1.0.414 补的"2000 行 / 50KB 行级硬上限"属于**后置兜底层**（`guard_context_overflow`），
+> 与本节讨论的**前置执行器层**不冲突——兜底只能约束长度，**无法恢复被前置截断破坏的行结构**。
+
+**阈值离散度 4,000 倍**：`30 / 100 / 200 / 250 / 300 / 8000 / 10000 / 25000 / 50000 / 80_000 / 120_000`，其中 `120_000`（`:9384`）与 `80_000`（`:9409`）**是硬限的 2.4× / 1.6×**——输出要先膨胀到 120KB 才轮到兜底收口，此时行结构已不可恢复。
+
+**核心矛盾**：兜底只能约束**长度**，无法恢复被前置截断破坏的**结构**。
+
+---
+
+## 8. 上下文压缩：CnCoder 更强的地方 + 真实弱点
+
+**必须先纠正：CnCoder 的压缩体系整体强于 Pi**，以下为其独有且 Pi 没有的机制：
+
+- 4 级加力确定性天花板（`context.rs:2362-2470`，零 LLM 兜底）
+- 压缩死循环治理（水位 60% 达标线 / 70% 无效线 / 20% 冷却闸门 / 零删减标志）
+- 截断幂等不动点（`BUDGET_TRUNCATED_MARKER` 等标记，识别旧输出不再重截）
+- **四重任务锚定**（最早用户指令永不截断、前 2 条 user 不丢、最早助手陈述保留、提示词强制注入目标）
+- `@file/@symbol/@url` 外部引用（`context_reference.rs` 1,373 行，Pi 侧无对应物）
+- 前缀缓存对齐信封（`session_context.rs`，SHA-256 digest + Section 稳定序）
+
+**真实弱点 4 项**：
+
+| # | 弱点 | 证据 | 严重度 |
+|---|---|---|---|
+| 1 | **无后台压缩档**。Pi 在 `blocking - 32768` 就启动后台压缩且不抢控制权；CnCoder 唯一触发点要求「超阈值 **且**（有 pending_boundary **或** 已进入最后 16K）」，不调 `todo_write` 的会话完全依赖 16K 缓冲 | `agent.rs:10052-10090` vs Pi `generation.ts:317-319` | 高 |
+| 2 | **`oversized_compaction` 只诊断不恢复**。`suggested_keep_recent` 解析出来了、警告发了，然后**丢掉**，全仓无消费者；且单位是"消息条数"而非 token | `agent.rs:11552-11564`、`oversized_compaction.rs:38/117-134` | 高 |
+| 3 | **`safe_compaction_cutoff` 双实现**（`compaction_safety.rs:41` 与 `context.rs:6353`），修一个不惠及另一个；且回退策略**无上界**——一次孤儿 tool result 可能把 cut 点推很远，实际保留超预算 | `compaction_safety.rs:41-107` | 中 |
+| 4 | **压缩阈值三个权威源**，其中 `should_auto_compact` + `auto_compact_threshold` 是死代码（注释最详尽，最易误导） | `context.rs:3119-3133`、`:2099` | 中（维护陷阱） |
+
+**Pi 在一个场景严格更优**：工具结果配对失败时，Pi **合成**一个 `isError:true` 的占位结果（`context.ts:153-163`），上下文长度恒定可控；CnCoder 选择"向前回退 cut 点直到配对"或"放弃压缩"——**预算约束被配对约束单方面覆盖**。
+
+---
+
+## 9. 其他差距（简表）
+
+| # | 差距 | Pi | CnCoder | 证据 |
+|---|---|---|---|---|
+| 1 | **输出提交节流** | `Progress`：`max(100ms, bytes/100KiB/s)`，在途至多一个，变更合并 | 无。每个 token 一次 `send().await`，channel 1024；GUI 卡顿会**反压 agent 推理** | Pi `output.ts:217-288`；Cn `agent.rs:3368` |
+| 2 | **`log_entry` 同步 I/O** | 全异步且在线内串行 | 同步阻塞文件 I/O 跑在 async 上 | `agent.rs:6941` + `session_log.rs:181-190` |
+| 3 | **子代理 abort 级联** | 所有权树，abort 自底向上，子任务先完成清理 | `cancel_session` 扁平取消**所有**活跃 turn | Pi `scheduler.ts:1253-1263`；Cn `turn_cancel_registry.rs:92` |
+| 4 | **followUp 队列** | 外层循环专门处理"agent 停止时到达的消息" | 只有 steering（迭代边界），无 follow-up | Pi `agent-loop.ts:301-308` |
+| 5 | **轮次间扩展钩子** | `prepareNextTurn` 独立钩子（压缩挂载于此），返回 context/model/thinkingLevel | 无；压缩内联在 `step_decide` 里 | Pi `agent-loop.ts:186-200` |
+| 6 | **MCP 工具名注册期去歧义** | 清洗后重名者**加 8 位 hash 后缀**（Codex 同款），并在注册时拒绝仅 `-`/`_` 之差的服务器名 | 调用期四级匹配（更细），但注册期不去歧义 | Pi `mcp/tools.ts:80-92`；Cn `agent.rs:12326-12370`、`types.rs:1270` |
+| 7 | **定期调度** | task graph 视图、per-conversation agent、extensions | 无对应物 | `durable/harness/task-graph.ts` |
+
+**第 6 条值得展开**：两者策略根本不同。Pi 在**注册期**主动消除歧义（两个工具清洗后同名 → 都加 hash，模型永远看到唯一名）。CnCoder 在**调用期**被动猜测（`resolve_tool_name` 四级匹配，未找到返回原名）。若两个 MCP 工具仅差 `-`/`_`，CnCoder 的 canonical 匹配会**静默返回先匹配的那个**——有调错工具的风险。
+
+---
+
+## 10. 工程质量对比
+
+| 维度 | Pi | CnCoder |
+|---|---|---|
+| 测试 | vitest；**存储后端一致性测试套件**（`storage-conformance.ts` 保证 JSONL/SQLite 行为一致）；CI 跑官方 MCP 客户端一致性套件 | **3,132 个测试**（core 2,117 / tools 386 / models 270 / plugins 194 / sandbox 84 / cli 46 / server 31 / evals 4） |
+| CI | GitHub Actions | **完整**：fmt / clippy `-D warnings` / rustsec audit / MSRV / test（2 OS）/ evals 门禁 / build（3 OS）/ GUI build |
+| 依赖卫生 | — | `proptest` 在 Cargo.toml 声明但**零使用** |
+| 文档 | 结构化 CHANGELOG + 设计文档 | CHANGELOG 极详尽（含根因/字节数表格/验证清单）；`BUG_REPORT.md` 6 轮系统审查 |
+
+**判定：CnCoder 的工程质量在多数维度不落后，甚至更强**（CI 完整度、测试数量、CHANGELOG 详尽度）。Pi 唯一明显领先的是**一致性测试套件模式**——用同一套抽象测试同时约束多个存储后端，这值得学但优先级不高（CnCoder 只有一种存储后端）。
+
+**最大工程风险**仍是 §3（巨型文件 + 双路径）与 §2（7,724 行死代码反映的"移植不接线"流程缺口）。
+
+---
+
+## 11. 优先级建议（未执行，待确认）
+
+> 以下均为 **v1.0.414 之后仍然存在**的项。v1.0.414 已消化的 6 项见 §0.2，不在其中。
+
+按「到达用户价值 ÷ (实施成本 × 回归风险)」排序：
+
+| 优先级 | 项 | 理由 | 回归风险 |
+|---|---|---|---|
+| **P0** | 接线 `did you mean` 到主拦截路径（§5） | 能力已有、函数有测试；直接减少模型盲目重试轮次 | 低（仅改文案） |
+| **P0** | 重构 `process_tool_calls` 消除串并行双路径（§3） | 4 个已发生 bug 的同一根因；边界清晰；可独立验证 | 中（需充分回归） |
+| **P1** | `log_entry` 改异步 + 引入最小提交层（§4） | 消除"UI 显示成功但磁盘无记录 → 重放重复执行写工具" | 中 |
+| **P1** | 收敛执行器截断到唯一入口（§7） | 消除 12 档阈值与 3 种方向语义；半行截断会诱导模型产出语法错误 | 中（需逐点核对） |
+| **P1** | 接通 `oversized_compaction.suggested_keep_recent`，单位改 token（§8） | 计算了不用；超限时本该更激进 | 低 |
+| **P2** | 加后台压缩档（§8） | 复用现有 Plan-Boundary 机制 | 中 |
+| **P2** | 输出提交节流（§9-1） | 防 GUI 反压推理；有真实事故记录 | 低 |
+| **P2** | 合并 `safe_compaction_cutoff` 双实现（§8） | 纯机械合并，零行为变化 | 低 |
+| **P3** | 死代码处置：确认 `file_mutation_queue` / `prompt_templates` 设计意图后接线或删除（§2） | 需先确认意图 | 低 |
+| **P3** | 清理压缩阈值死代码 `should_auto_compact`（§8-4） | 维护陷阱 | 低 |
+| **P4** | MCP OAuth（§6） | 能力缺口，但成本高，需先确认需求 | 高 |
+
+---
+
+## 12. 改造前的三条前置提醒
+
+1. **压缩阈值是事故驱动的**。注释里密布「v1.0.297 修复」「22 连压实测」等记录。任何"清理"前，先建当前阈值与历史事故的对应关系，否则容易 reintroduce 已修过的 bug。
+
+2. **`agent.rs` 的改动必须小步 + 全量回归**。19,092 行的 `impl` 块意味着局部改动的影响面难以静态推断。建议每次只动一个方法，并跑全量测试。
+
+3. **区分"移植"与"接线"**。§2 揭示的流程缺口意味着：不能只看"模块是否存在"就判定能力已具备。评估任何能力前，**必须确认它有生产调用点**。
+
+---
+
+*本报告基于源码静态分析，未修改任何代码。所有结论均附 file:line 证据，可逐条复核。*
