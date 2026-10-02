@@ -6498,6 +6498,16 @@ fn looks_like_powershell(cmd: &str) -> bool {
         || c.contains("-foreach")
         || c.contains(".count)")
         || c.contains("]::") // [System.IO.File]::ReadAllBytes 等 .NET 静态调用
+        // v1.0.412：会话实测误杀——PowerShell 探查命令
+        // `... "(count=$((git remote 2>$null | Measure-Object -Line).Lines))" ...`
+        // 含 POSIX 样子的 $(( )) 与 $()，但 `2>$null` 与 Measure-Object 是
+        // PowerShell 独有惯用法（POSIX 重定向目标不会是 $null 变量），
+        // 不识别就会被"POSIX 命令替换"启发式硬拦。
+        || c.contains("measure-object")
+        || c.contains("group-object")
+        || c.contains("compare-object")
+        || c.contains(">$null") // 2>$null / 6>$null 等（无空格形态）
+        || c.contains("> $null") // `> $null`（含空格形态，归一化保留单空格）
         || c.contains("write-host")
         || c.contains("write-output")
         || c.contains("get-content")
@@ -12170,6 +12180,15 @@ fn beta() {
         // 必须识别为 PowerShell 而非误判为 POSIX 命令替换危险命令。
         assert!(!is_dangerous_command(
             "$p = 'public/assets/css/admin.css'; $raw = [System.IO.File]::ReadAllBytes($p); Write-Host \"BOM: $($raw[0] -eq 0xEF -and $raw[1] -eq 0xBB -and $raw[2] -eq 0xBF)\"; $lines = [System.IO.File]::ReadAllLines($p)"
+        ));
+        // v1.0.412：会话实测误杀（2026-10-02 08:53 后唯一硬失败）——
+        // git 只读探查命令含 POSIX 样子的 $(( ))，但 2>$null + Measure-Object
+        // 是 PowerShell 独有惯用法，必须识别为 PS 并放行，而不是按命令替换拦截。
+        assert!(!is_dangerous_command(
+            "\"--- remotes ---\"; git remote -v 2>&1; \"(count=$((git remote 2>$null | Measure-Object -Line).Lines))\"; \"--- upstream ---\"; git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>&1"
+        ));
+        assert!(!is_dangerous_command(
+            "(Get-Process | Measure-Object).Count; $x = 1 2>$null"
         ));
         // 但 POSIX 的 $()/反引号命令替换仍必须拦截
         assert!(is_dangerous_command("echo $(rm -rf /tmp/x)"));

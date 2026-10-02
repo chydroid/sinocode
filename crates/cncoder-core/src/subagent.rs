@@ -45,12 +45,14 @@ pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 3;
 pub const MAX_NESTING_DEPTH: u32 = 3;
 
 /// 单个并行批次的墙钟上限（秒）。必须显著小于父会话工具阶段外层兜底
-/// `TOOL_PHASE_WALL_SECS`（1200s）：批次超时后立即返回——已完成 worker 的结果
+/// `TOOL_PHASE_WALL_SECS`（1800s）：批次超时后立即返回——已完成 worker 的结果
 /// 原样保留，未完成 worker 标记超时失败，而不是让外层硬闸把整个工具阶段
-/// （含前序已完成结果）一起丢弃。取值 600s 可容纳 worker 一次 240s 推理超时，
-/// 外加一次重试与工具执行余量；配合「同轮只允许一次 fan-out 调用」约束，
-/// 单轮工具阶段子代理最多占用 600s。
-pub const SUBAGENT_BATCH_WALL_SECS: u64 = 600;
+/// （含前序已完成结果）一起丢弃。v1.0.412：配合迭代上限 150 轮 / 预算 90%，
+/// 从 600s 放宽到 1200s——复杂全项目审计/重构实测单批需要 10 分钟以上，
+/// 旧值会在迭代与 token 远未触顶时先被墙钟截断（阶段成果虽保全，但任务要重派）。
+/// 配合「同轮只允许一次 fan-out 调用」约束，单轮工具阶段子代理最多占用 1200s，
+/// 为外层 1800s 留出 600s 同轮其它工具余量。
+pub const SUBAGENT_BATCH_WALL_SECS: u64 = 1200;
 
 /// 流式推理相邻两个 chunk 之间的最大静默间隔（秒）。
 /// 超过即判定网关半死/连接静默断开，本次推理提前失败而不是烧满 worker 总超时。
@@ -61,43 +63,43 @@ pub const SUBAGENT_CHUNK_IDLE_SECS: u64 = 180;
 /// worker 继续下一轮迭代（不杀整个子代理）。
 pub const SUBAGENT_TOOL_TIMEOUT_SECS: u64 = 300;
 
-// 超时预算护栏（编译期断言）：批墙钟必须为外层 1200s 留出至少一倍余量，
+// 超时预算护栏（编译期断言）：批墙钟必须为外层 1800s 留出至少 600s 余量，
 // 配合「同轮只允许一次 fan-out」约束，杜绝 2026-09-26 式预算倒挂。
 const _: () = assert!(SUBAGENT_BATCH_WALL_SECS > 0);
-const _: () = assert!(SUBAGENT_BATCH_WALL_SECS * 2 <= 1200);
+const _: () = assert!(SUBAGENT_BATCH_WALL_SECS + 600 <= 1800);
 const _: () = assert!(SUBAGENT_CHUNK_IDLE_SECS > 0);
 const _: () = assert!(SUBAGENT_TOOL_TIMEOUT_SECS > 0);
 
 // ── 各类子代理资源预算 ──
-// v1.0.381：max_tokens 统一为**模型上下文窗口（设置项 general.context_window）的 80%**，
+// v1.0.412：max_tokens 提升为**模型上下文窗口（设置项 general.context_window）的 90%**，
 // 由调用方通过 compute_subagent_token_budget() 动态计算。
-// 剩余 20% 作为余量，容纳最后一轮推理、工具返回与最终总结，避免触顶截断。
-// 以下常量仅作为兜底值（context_window 拿不到时用），取默认窗口 200K 的 80%。
-// 迭代上限统一 100 轮。
-pub const EXPLORE_MAX_ITERATIONS: usize = 100;
-pub const EXPLORE_MAX_TOKENS_FALLBACK: usize = 160_000;
-pub const PLAN_MAX_ITERATIONS: usize = 100;
-pub const PLAN_MAX_TOKENS_FALLBACK: usize = 160_000;
-pub const GENERAL_MAX_ITERATIONS: usize = 100;
-pub const GENERAL_MAX_TOKENS_FALLBACK: usize = 160_000;
+// 剩余 10% 作为余量，容纳最后一轮推理、工具返回与最终总结，避免触顶截断。
+// 以下常量仅作为兜底值（context_window 拿不到时用），取默认窗口 200K 的 90%。
+// v1.0.412：迭代上限统一 150 轮（原 100 轮，复杂审计类任务实证不够用）。
+pub const EXPLORE_MAX_ITERATIONS: usize = 150;
+pub const EXPLORE_MAX_TOKENS_FALLBACK: usize = 180_000;
+pub const PLAN_MAX_ITERATIONS: usize = 150;
+pub const PLAN_MAX_TOKENS_FALLBACK: usize = 180_000;
+pub const GENERAL_MAX_ITERATIONS: usize = 150;
+pub const GENERAL_MAX_TOKENS_FALLBACK: usize = 180_000;
 
 // 保持旧常量名作为 deprecated alias，让旧代码不会立刻编译挂（agent.rs 里还有多处硬引用）
 pub const EXPLORE_MAX_TOKENS: usize = EXPLORE_MAX_TOKENS_FALLBACK;
 pub const PLAN_MAX_TOKENS: usize = PLAN_MAX_TOKENS_FALLBACK;
 pub const GENERAL_MAX_TOKENS: usize = GENERAL_MAX_TOKENS_FALLBACK;
 
-/// 子代理 token 预算占模型上下文窗口的比例（80%）。
-/// 用整数 4/5 计算，避免浮点与取整歧义。
-const SUBAGENT_BUDGET_NUMERATOR: usize = 4;
-const SUBAGENT_BUDGET_DENOMINATOR: usize = 5;
+/// 子代理 token 预算占模型上下文窗口的比例（90%）。
+/// 用整数 9/10 计算，避免浮点与取整歧义。
+const SUBAGENT_BUDGET_NUMERATOR: usize = 9;
+const SUBAGENT_BUDGET_DENOMINATOR: usize = 10;
 
 /// 根据模型上下文窗口动态计算单个子代理的 token 预算。
 ///
-/// 公式：budget = context_window × 4 / 5（即上下文窗口的 **80%**）
+/// 公式：budget = context_window × 9 / 10（即上下文窗口的 **90%**）
 ///
-/// 例如：200K → 160K；256K → 204.8K；500K → 400K；1M → 800K。
+/// 例如：200K → 180K；256K → 230.4K；500K → 450K；1M → 900K。
 /// 每个子代理拥有独立上下文，不再多个子代理挤用父代理预算；
-/// 余下 20% 留给收尾推理与工具返回，降低触顶失败概率。
+/// 余下 10% 留给收尾推理与工具返回，降低触顶失败概率。
 pub fn compute_subagent_token_budget(context_window: usize) -> usize {
     context_window.saturating_mul(SUBAGENT_BUDGET_NUMERATOR) / SUBAGENT_BUDGET_DENOMINATOR
 }
@@ -1371,7 +1373,7 @@ impl SubagentManager {
                 system_prompt_prefix: Some(
                     crate::code_review::CODE_REVIEW_SYSTEM_PROMPT.to_string(),
                 ),
-                max_iterations: 100,
+                max_iterations: GENERAL_MAX_ITERATIONS,
                 max_tokens: GENERAL_MAX_TOKENS_FALLBACK,
                 allowed_tools: Some(readonly_subagent_toolset()),
                 model_selection: ModelSelectionStrategy::default(),
@@ -1816,12 +1818,13 @@ impl SubagentManager {
 
         // ── 超时保护（Inline 模式此前无任何超时，模型无限思考会导致
         //    父代理阻塞在 manager.execute()，前端冻结、窗口控制失效）──
-        // 总执行超时：优先使用 config.timeout_secs，为 0 时使用默认 900 秒（15 分钟，
-        // v1.0.345 从 600s 放宽，配合 60 轮迭代 + 240K token 的新预算）。
+        // 总执行超时：优先使用 config.timeout_secs，为 0 时使用默认 1500 秒（25 分钟，
+        // v1.0.412 从 900s 放宽，配合 150 轮迭代 + 90% 上下文预算；略大于批墙钟
+        // 1200s，使批次墙钟先生效——批墙钟触发可保留同批已完成 worker 的结果）。
         let total_timeout_secs = if config.timeout_secs > 0 {
             config.timeout_secs
         } else {
-            900
+            1500
         };
         let run_start = std::time::Instant::now();
         // 单次推理超时：非流式 chat() 无法区分"思考中"与"已卡死"，
@@ -1829,6 +1832,11 @@ impl SubagentManager {
         // v1.0.345：从 180s 放宽到 240s（4 分钟），reasoning 模型长思考常超 3 分钟。
         const INFERENCE_TIMEOUT_SECS: u64 = 240;
         let inference_timeout = std::time::Duration::from_secs(INFERENCE_TIMEOUT_SECS);
+
+        // v1.0.412：触顶前"收尾提醒"只注入一次。会话实证子代理在最后几轮仍在
+        // 发起新工具调用，触顶后只交回过程流水；临近上限时强制模型停止探索、
+        // 立即按交付物合同输出结构化结论，即使随后触顶也能留下可交接的成果。
+        let mut finalize_nudge_sent = false;
 
         // Agent Loop 主循环
         loop {
@@ -1853,6 +1861,27 @@ impl SubagentManager {
                 warn!("子代理 [{}] 达到 Token 预算限制 {}", id, config.max_tokens);
                 limit_reason = Some("Token 预算上限");
                 break;
+            }
+
+            // v1.0.412：临近迭代上限（剩 ≤3 轮）或 Token 预算（≥85%）时，
+            // 注入一次强收尾提醒，然后让本轮推理继续——模型在最后窗口内输出结论。
+            if !finalize_nudge_sent {
+                let near_iter_limit =
+                    iterations + 3 >= config.max_iterations;
+                let near_token_limit = config.max_tokens > 0
+                    && total_tokens as f64 >= config.max_tokens as f64 * 0.85;
+                if near_iter_limit || near_token_limit {
+                    finalize_nudge_sent = true;
+                    warn!(
+                        "子代理 [{}] 临近资源上限（迭代 {}/{}，Token {}/{}），注入收尾提醒",
+                        id, iterations, config.max_iterations, total_tokens, config.max_tokens
+                    );
+                    messages.push(ChatMessage::user(
+                        "【收尾提醒】你已接近本次任务的迭代/Token 上限。请立即停止发起新的探索性工具调用，\
+                         基于已掌握的证据，按任务要求的「交付物合同」输出最终结构化结论清单；\
+                         未能确认或未覆盖的事项必须显式列入「未覆盖/需跟进」，不要输出探索过程流水账。",
+                    ));
+                }
             }
 
             // 检查费用上限（对标 MiMo-Code 子代理资源隔离）
@@ -4302,13 +4331,13 @@ mod tests {
     }
 
     #[test]
-    fn test_token_budget_is_80_percent_of_context_window() {
-        // v1.0.381：每个子代理预算 = 设置中上下文窗口的 80%
-        assert_eq!(compute_subagent_token_budget(200_000), 160_000);
-        assert_eq!(compute_subagent_token_budget(256_000), 204_800);
-        assert_eq!(compute_subagent_token_budget(500_000), 400_000);
-        assert_eq!(compute_subagent_token_budget(1_000_000), 800_000);
-        assert_eq!(compute_subagent_token_budget(128_000), 102_400);
+    fn test_token_budget_is_90_percent_of_context_window() {
+        // v1.0.412：每个子代理预算 = 设置中上下文窗口的 90%（v1.0.381 时为 80%）
+        assert_eq!(compute_subagent_token_budget(200_000), 180_000);
+        assert_eq!(compute_subagent_token_budget(256_000), 230_400);
+        assert_eq!(compute_subagent_token_budget(500_000), 450_000);
+        assert_eq!(compute_subagent_token_budget(1_000_000), 900_000);
+        assert_eq!(compute_subagent_token_budget(128_000), 115_200);
         // 零窗口兜底为 0（实际配置层有 MIN_CONTEXT_WINDOW=1000 校验）
         assert_eq!(compute_subagent_token_budget(0), 0);
     }

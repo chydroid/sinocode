@@ -592,7 +592,7 @@ struct ReplSession {
     no_save: bool,
 
     /// 设置中的模型上下文窗口（token，general.context_window），
-    /// 子代理 token 预算取其 80%
+    /// 子代理 token 预算取其 90%
     context_window: usize,
 
     /// 详细输出模式（--verbose 标志）
@@ -795,7 +795,7 @@ impl ReplSession {
             max_iterations,
             plan_mode,
             auto_approve_low_risk: true,
-            // v1.0.381：子代理预算 = 设置中上下文窗口的 80%
+            // v1.0.412：子代理预算 = 设置中上下文窗口的 90%
             context_window_override: Some(context_window),
             ..AgentLoopConfig::default()
         };
@@ -3599,7 +3599,7 @@ impl ReplSession {
             max_iterations,
             plan_mode,
             auto_approve_low_risk: true,
-            // v1.0.381：子代理预算 = 设置中上下文窗口的 80%
+            // v1.0.412：子代理预算 = 设置中上下文窗口的 90%
             context_window_override: Some(context_window),
             ..AgentLoopConfig::default()
         };

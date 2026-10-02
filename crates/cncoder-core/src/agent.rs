@@ -1749,7 +1749,7 @@ pub struct AgentLoopConfig {
     // （CodeGraph 整体下线）。旧 config.toml 中残留的这两个键会被 serde 默认忽略。
     /// 用户在设置中配置的模型上下文窗口（token 数，general.context_window）。
     ///
-    /// 派发子代理时以此值的 **80%** 作为每个子代理的 token 预算
+    /// 派发子代理时以此值的 **90%** 作为每个子代理的 token 预算
     /// （见 `subagent::compute_subagent_token_budget`）；
     /// None 时回退到模型元数据（router/provider 的 context_window）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9262,7 +9262,9 @@ impl AgentLoop {
                     //   ② 前台上限 → 工具执行超过上限即强制中止返回，防止无限卡死。
                     // 被 drop 的 run_command future 会由 ProcessTreeChild::drop 回收整棵进程树；
                     // 已转入后台的命令仍留在 executor 后台表由看护轮询继续管理，不受影响。
-                    const TOOL_PHASE_WALL_SECS: u64 = 1200; // 20 分钟上限，远超任何合法长任务
+                    const TOOL_PHASE_WALL_SECS: u64 = 1800; // 30 分钟上限，远超任何合法长任务
+                                                              // v1.0.412：从 1200s 放宽——子代理单批墙钟 1200s（150 轮 / 90% 预算），
+                                                              // 需为同批留出余量；编译期护栏见 subagent.rs。
                                                             // step_err/step_aborted 是独立于 self 的局部变量，可在 select 分支内赋值
                                                             // （工具 future 持 &mut self，分支内不得触碰 self）。
                     let mut step_err: Option<crate::error::CoreError> = None;
@@ -19382,7 +19384,7 @@ impl AgentLoop {
     ///
     /// 优先级：设置项「上下文窗口」general.context_window（context_window_override）
     /// → 路由器内模型元数据 → provider 元数据。
-    /// 子代理 token 预算取该值的 80%（见 `subagent::compute_subagent_token_budget`）。
+    /// 子代理 token 预算取该值的 90%（见 `subagent::compute_subagent_token_budget`）。
     fn resolve_subagent_context_window(&self, resolved_model: &str) -> usize {
         self.config
             .context_window_override
@@ -19404,6 +19406,9 @@ impl AgentLoop {
         args: &serde_json::Value,
     ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
         use crate::subagent::{ModelSelectionStrategy, SubagentConfig, SubagentType};
+
+        // v1.0.412：拦截类工具不经执行器，ToolCallFinished duration_ms 恒为 0，入口计时回填。
+        let task_tool_started = std::time::Instant::now();
 
         // 如果没有设置子代理管理器，回退到普通工具执行
         let manager = match self.subagent_manager {
@@ -19448,7 +19453,7 @@ impl AgentLoop {
         } else {
             parent_model // 无 router 时保持原状
         };
-        // v1.0.381：子代理预算 = 设置中上下文窗口的 80%。
+        // v1.0.412：子代理预算 = 设置中上下文窗口的 90%。
         // 必须在 auto_model_selection 之前计算：其 complex_model 会 move 掉 resolved_model。
         let context_window = self.resolve_subagent_context_window(&resolved_model);
         let subagent_token_budget = crate::subagent::compute_subagent_token_budget(context_window);
@@ -19566,7 +19571,7 @@ impl AgentLoop {
         };
         self.notify_lifecycle_hook(HookEvent::SubagentStop, Some(&task_subagent_name))
             .await;
-        Ok(task_outcome)
+        Ok(task_outcome.with_duration(task_tool_started.elapsed().as_millis() as u64))
     }
 
     /// 执行 run_subagents_parallel 工具（v1.0.316 新增）
@@ -19578,6 +19583,10 @@ impl AgentLoop {
         args: &serde_json::Value,
     ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
         use crate::subagent::{ModelSelectionStrategy, SubagentConfig, SubagentType};
+
+        // v1.0.412：拦截类工具不经执行器，ToolCallFinished 的 duration_ms 恒为 0
+        // （会话实证整批子代理耗时显示 0ms），在本函数入口自行计时并回填。
+        let tool_started = std::time::Instant::now();
 
         // 获取子代理管理器
         let manager = match self.subagent_manager {
@@ -19654,7 +19663,7 @@ impl AgentLoop {
             parent_model // 无 router 时保持原状
         };
 
-        // v1.0.381：每个子代理的 token 预算 = 设置中「上下文窗口」的 80%
+        // v1.0.412：每个子代理的 token 预算 = 设置中「上下文窗口」的 90%
         // （resolve_subagent_context_window 优先取设置项 general.context_window，
         // 再回退路由器/provider 的模型元数据）。
         // 每个子代理拥有独立上下文，不再多个子代理挤用父代理预算。
@@ -19679,7 +19688,7 @@ impl AgentLoop {
                 .and_then(|v| v.as_str())
                 .unwrap_or(&format!("并行子任务 #{}", idx + 1))
                 .to_string();
-            let prompt = task
+            let mut prompt = task
                 .get("prompt")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -19694,6 +19703,26 @@ impl AgentLoop {
                     tool: "run_subagents_parallel".to_string(),
                     message: format!("tasks[{}] 缺少必需参数 prompt", idx),
                 });
+            }
+
+            // v1.0.412：会话实证（2026-10-02 novel_reader 审计）子代理撞 token 上限时
+            // 只交回探索过程流水账，父代理拿不到可消费的结论。在任务 prompt 末尾追加
+            // 统一的「交付物合同」：结论先行、逐条带文件:行证据、边查边记、显式标注未完成。
+            // 措辞按类型微调，保持简短（~150 字，避免稀释主任务）。
+            let handoff_contract = if agent_type_str == "plan" {
+                "\n\n【交付物合同（必须遵守）】最终回复只给可执行计划，禁止探索流水账，\
+                 按此结构：1) 步骤清单：`序号 | 改动点(文件:行/新建) | 做法 | 依赖/风险`；\
+                 2) 已确认的关键约束（带来源 文件:行）；3) 未决项与需要主代理决策的问题。\
+                 边确认边按格式记录，不要攒到最后一轮。"
+            } else {
+                "\n\n【交付物合同（必须遵守）】最终回复必须结论先行，禁止探索过程流水账，\
+                 按此结构：1) 结论清单，每条一行：`文件:行 | 问题/改动 | 证据(关键代码或命令输出) \
+                 | 严重度 | 状态(已确认/已修复/存疑/无法确认)`；2) 已做改动与验证结果（如有）；\
+                 3) 未覆盖、被阻断或需要主代理跟进的事项（必须显式列出，不得隐瞒）。\
+                 边确认边按此格式记录，不要攒到最后一轮；即使中途触顶，已记录的结论也能完整交接。"
+            };
+            if !prompt.contains("交付物合同") {
+                prompt.push_str(handoff_contract);
             }
 
             let config = match agent_type_str {
@@ -19761,6 +19790,11 @@ impl AgentLoop {
             task_count
         );
 
+        // v1.0.412：configs 即将 move 进并行执行，提前抽出任务描述供结果交接时
+        // 与任务序号一一对应（execute_parallel 保证结果按提交顺序还原）。
+        let task_descriptions: Vec<String> =
+            configs.iter().map(|(c, _)| c.description.clone()).collect();
+
         // 调用 execute_parallel 真正并行执行
         // v1.0.325：传入父会话路由器——此前子代理用启动期捕获的默认 provider，
         // 丢失 cookie 等鉴权，导致全部 401 失败。
@@ -19776,6 +19810,8 @@ impl AgentLoop {
         {
             Ok(results) => {
                 // v1.0.392：并行子代理 token 回流父会话任务统计
+                // v1.0.412：除回流 state 外，在交接文本中逐任务列出 token 明细与合计，
+                // 让主代理（和用户）能直接看到每个子代理的真实消耗与触顶距离。
                 let mut sub_input = 0u64;
                 let mut sub_output = 0u64;
                 for r in &results {
@@ -19805,13 +19841,26 @@ impl AgentLoop {
                     } else {
                         "❌ 失败"
                     };
+                    // v1.0.412：任务描述随结果回交（results 与派发顺序同序），
+                    // 父代理可把每条结论与派发时的任务一一对应，不再只看到 explore-1 这类代号。
+                    let description = task_descriptions
+                        .get(idx)
+                        .map(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("（无描述）");
+                    let task_tokens =
+                        result.input_tokens_used + result.output_tokens_used;
                     output.push_str(&format!(
-                        "--- 任务 #{}: {} ---\n状态: {}\n迭代: {} 轮，耗时: {}ms\n",
+                        "--- 任务 #{}: {} ---\n任务: {}\n状态: {}\n迭代: {} 轮，耗时: {:.1}s\nToken: 输入 {} / 输出 {} / 合计 {}\n",
                         idx + 1,
                         result.name,
+                        description,
                         status,
                         result.iterations,
-                        result.duration_ms
+                        result.duration_ms as f64 / 1000.0,
+                        result.input_tokens_used,
+                        result.output_tokens_used,
+                        task_tokens
                     ));
                     // v1.0.325：失败必须给出具体原因（此前只有"失败"二字，
                     // 模型与用户都无法判断是鉴权/超时/参数问题）
@@ -19830,6 +19879,7 @@ impl AgentLoop {
                     // 子代理完整输出 = Part A assistant 正文 + Part B 工具结果摘要
                     // 中间的冗长过程（重复搜索/空轮次）不重要，头（问题+上下文）尾（结论+建议）才是父代理最需要的
                     // 上限 16000（7 任务 × 16000 ≈ 112K，父代理 200K context 仍有 44% 余量）
+                    // v1.0.412：截断时明示可用 read_tool_result 取回该 tool_call 完整结果
                     const SUBAGENT_OUTPUT_MAX_CHARS: usize = 16_000;
                     let text = if result.output.chars().count() > SUBAGENT_OUTPUT_MAX_CHARS {
                         let total = result.output.chars().count();
@@ -19839,7 +19889,8 @@ impl AgentLoop {
                         let tail_start = total.saturating_sub(tail_chars);
                         let tail: String = result.output.chars().skip(tail_start).collect();
                         format!(
-                            "{}\n\n...（中间 {} 字符的冗长过程已省略）...\n\n{}",
+                            "{}\n\n...（中间 {} 字符的冗长探索过程已省略；头尾的问题上下文与最终结论完整保留；\
+                             若结论不足以支撑决策，请缩小该任务范围后重派子代理补查）...\n\n{}",
                             head,
                             total - head_chars - tail_chars,
                             tail
@@ -19851,20 +19902,30 @@ impl AgentLoop {
                     output.push('\n');
                 }
 
+                let total_duration_s = results.iter().map(|r| r.duration_ms).max().unwrap_or(0) as f64 / 1000.0;
                 output.push_str(&format!(
-                    "\n【汇总】✅ {} 成功，❌ {} 失败\n",
-                    success_count, fail_count
+                    "\n【汇总】✅ {} 成功，❌ {} 失败；子代理合计 Token：输入 {} / 输出 {} / 共 {}；并行墙钟 {:.1}s\n\
+                     【交接要求】请逐条核对任务结论：失败或标注「不完整/触顶」的任务必须亲自补查或缩小范围重派，\
+                     不得把未完成项当作已完成向用户汇报。\n",
+                    success_count,
+                    fail_count,
+                    sub_input,
+                    sub_output,
+                    sub_input + sub_output,
+                    total_duration_s
                 ));
 
                 cncoder_tools::types::ToolExecutionResult::success(
                     "run_subagents_parallel",
                     output,
                 )
+                .with_duration(tool_started.elapsed().as_millis() as u64)
             }
             Err(e) => cncoder_tools::types::ToolExecutionResult::failure(
                 "run_subagents_parallel",
                 format!("并行子代理执行错误: {}", e),
-            ),
+            )
+            .with_duration(tool_started.elapsed().as_millis() as u64),
         };
         self.notify_lifecycle_hook(
             HookEvent::SubagentStop,
