@@ -10,7 +10,6 @@
 //!   - 基础 Prompt 构建管线
 //!   - 会话结构定义
 
-pub mod active_char_estimate;
 pub mod agent;
 pub mod agent_checkpoint;
 pub mod agent_loop_improvements;
@@ -66,11 +65,9 @@ pub mod parallelism_budget;
 pub mod perf;
 pub mod persistent_memory;
 pub mod pipeline;
-pub mod plan_dag;
 pub mod post_edit;
 pub mod power_inhibit;
 pub mod process_title;
-pub mod productivity;
 pub mod prompt_cache;
 pub mod protocol;
 pub mod rate_limiter;
@@ -80,7 +77,6 @@ pub mod rules;
 pub mod scaffold;
 pub mod scheduler;
 pub mod schema_canon;
-pub mod secret_input;
 pub mod secrets_scan;
 pub mod selfdev;
 pub mod session;
@@ -92,7 +88,6 @@ pub mod session_metrics;
 pub mod session_search;
 pub mod session_store;
 mod session_store_sqlite;
-pub mod setup_hints;
 pub mod skills;
 pub mod slash_commands;
 pub mod soft_interrupt;
@@ -103,7 +98,6 @@ pub mod structured_edit;
 pub mod subagent;
 pub mod swarm;
 pub mod task_tree;
-pub mod telemetry;
 pub mod token_counter;
 pub mod tool_cache;
 pub mod tool_cooldown;

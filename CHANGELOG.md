@@ -1,3 +1,71 @@
+## [CLI/GUI 1.0.418] - 2026-10-02
+
+### Summary of changes
+
+本版含两块内容：**安全修复**（真实密钥泄露）与**死代码治理收尾**。
+
+- **🔴 安全修复：Gemini API Key 会随错误 URL 落进日志文件**。
+
+  `mask_url_secrets` 的敏感参数名清单里有 `api_key` 却**没有 `key`**，而 Gemini 恰好把
+  Key 拼在 query 上（`{base}/models/{m}:streamGenerateContent?alt=sse&key={api_key}`）。
+  该 URL 经 `reqwest` 错误的 `Display` 进入 `tracing::warn!` → 落盘到
+  `~/.cncoder/logs/`。Gemini 是 GUI 设置里推荐的 provider，此路径命中率高。
+  另：`mask_url_secrets` 此前**没有任何测试**。
+
+  修复：清单补 `key`（匹配用字面 `key=`，会一并命中 `monkey=` 这类极少出现的名字——
+  宁可过度脱敏，不冒漏密钥风险）。新增 3 个测试，首个用 Gemini 真实 URL 形态断言。
+
+- **日志层统一脱敏（把 `log_redact` 从死代码接线为活防线）**。
+
+  `mask_url_secrets` 只在 provider 的**错误构造点**被调用，且依赖"已知参数名"清单——
+  任何新增 provider、或把 URL 塞进 `tracing::info!("{:?}")` 的地方都会绕过它。
+  现新增 `RedactingWriter` 包在 `LogWriter` 之外，**落盘前**抹掉 URL 的整段 query。
+  它不依赖参数名清单，能兜住清单里没有、以后也不会加进去的参数。
+
+  两个设计要点：
+  1. **按 flush 边界而非 write 边界脱敏**。tracing 的 fmt layer 每事件写完即 flush，
+     按 flush 冲刷能拿到完整行；若按 write 处理，缓冲区恰好从 URL 中间切断就会漏掉
+     密钥（切在 `?` 之前则完全失效），强行处理还会切坏跨块的多字节 UTF-8。
+     设 64KB 缓冲上限防异常情况下无限增长。
+  2. **不调用 `sanitize_log_value`**——它会把内容截断到 160 字符，那是给结构化字段值
+     设计的，用在日志行上会毁掉诊断信息。只取其中的 URL 脱敏能力。
+
+  **顺带修掉 `redact_url_queries` 的一个真实缺陷**（接线后由回归测试暴露）：
+  原实现按空格分词、只对**整词**以 `http://`/`https://` 开头的 token 生效。
+  但实际日志里 URL 极少是独立一词——`url=https://…`、`("https://…")` 等粘连形态
+  **完全失效**。已重写为整串扫描 scheme 位置，query 终点遇空白或 `" ' ) , }` 即止。
+  终止符刻意**不含 `>`**：脱敏标记本身就是 `?<redacted>`，把 `>` 当终止符会让第二次
+  处理同一串时留下孤立 `>`，破坏幂等性（日志写入器每次 flush 都调用，必须幂等）。
+
+- **删除 6 个零引用死模块，净减 6,340 行**。承接 v1.0.416 的分诊，按「有用且缺少→接线 /
+  有用但已有更好替代→留更好的 / 没用→删除」原则处置：
+
+  | 删除 | 行数 | 理由 |
+  |---|---:|---|
+  | `plan_dag.rs` | 1,826 | **文件头谎称**"已通过 Agent 工具链注册为 `plan_dag_*` 系列工具"，实际注册表 0 匹配；能力被已落盘 + 已有 GUI 组件的 `task_tree` + `todo_write` 覆盖；注册表是纯内存进程内全局变量，进程退出即丢 |
+  | `telemetry.rs` | 1,407 | 默认关闭且全仓**无任何读取方**（config/CLI/GUI 均无开关）；外发数据属产品/合规决策；数据能力被本地落盘的 `trajectory.rs` 覆盖且无隐私风险 |
+  | `productivity.rs` | 1,274 | 与活着的 `usage_accounting.rs`（JSONL 权威账本 + 跨进程锁 + SQLite 投影）及 GUI Dashboard **约 70% 重叠**，重叠字段全部是活实现更权威；接线会造出第二套 token 统计 + 第二个 5 分钟后台定时器 |
+  | `setup_hints.rs` | 1,058 | 向导部分与 GUI Settings 重复；`detect_api_key` 只查 7 个硬编码环境变量，与 `config.rs:818-874` 的真实 5 级解析链不符，接线会对用配置文件设 key 的用户**误报** |
+  | `active_char_estimate.rs` | 398 | 项目度量上下文用 token 不用字符（`failover.rs:289` 即把 chars 转 token）；`token_counter.rs` 33 处在用且有 LRU + EMA 校准；接线只增 `mark_dirty` 同步负担 |
+  | `secret_input.rs` | 377 | CLI **无交互式密钥输入路径**（密钥来自环境变量/配置文件），GUI 已用 `type="password"` 掩码；且其手写 `unsafe` 清零只能覆盖最后一次分配，测试实际未验证清零 |
+
+  死代码总量：10 个 / 7,724 行 → **2 个 / 409 行**（`file_mutation_queue` 待专门设计、
+  `log_redact` 本版已接线为活防线）。
+
+  **留档**：`setup_hints` 里的 `detect_disk_space`（Windows `GetDiskFreeSpaceExW` FFI）
+  与 `detect_git`（正确使用 `CREATE_NO_WINDOW`）实现扎实，若将来做 `cncoder doctor`
+  命令值得重写。`productivity` 的 `code_reviews`/`tests_run`/`lines_changed` 若要，
+  应加到已在记录 tool_call 的 `trajectory.rs`。
+
+- **验证**：core lib 1925 passed / 1 failed、cli 50 passed / 0 failed、
+  tools 322 passed / 1 failed、models 新增 3 个脱敏测试全过；
+  `cargo clippy --all-targets` 四个 crate 零警告。
+
+  既有失败（非本版引入）：`agent::tests::test_p01_prepare_request_passing_gate`；
+  `executor::tests::test_run_command_background`（全量并行下时序敏感、单独跑通过）；
+  doctest 若干——根因为 `Failed to spawn "rustc.exe": Os { code: 231, "所有的管道范例都在使用中" }`，
+  即 Windows 句柄耗尽导致 spawn 失败，**纯环境问题**，失败条数随系统负载波动。
+
 ## [CLI/GUI 1.0.417] - 2026-10-02
 
 ### Summary of changes

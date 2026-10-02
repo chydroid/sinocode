@@ -775,6 +775,16 @@ fn mask_url_secrets(s: &str) -> String {
         "api_key",
         "token",
         "secret",
+        // v1.0.418 安全修复：Google Gemini 把 API Key 拼在 query 上
+        // （`{base}/models/{m}:streamGenerateContent?alt=sse&key={api_key}`，
+        // 见本文件 Gemini 请求构造处），而此前名单里只有 `api_key` 没有 `key`，
+        // 导致 reqwest 错误 Display 里的完整 URL 把真实 Key 原样带进
+        // `tracing::warn!` → 落盘到 ~/.cncoder/logs/。Gemini 是 GUI 设置里
+        // 推荐的 provider，这条路径命中率高。
+        //
+        // 匹配用的是字面 `param=`，所以 `key=` 也会命中 `monkey=` 这类
+        // 极少出现的 query 名。宁可过度脱敏（安全方向），不冒漏密钥的风险。
+        "key",
     ];
     let mut result = s.to_string();
     for param in SENSITIVE_PARAMS {
@@ -6516,5 +6526,55 @@ mod tests {
         let caps = super::detect_ollama_capabilities("http://127.0.0.1:59999").await;
         assert!(!caps.available);
         assert!(caps.models.is_empty());
+    }
+
+    // =================================================================
+    // v1.0.418：mask_url_secrets 此前无任何测试，且参数表缺 `key`，
+    // 导致 Gemini 的真实 API Key 会随错误 URL 落盘。以下为封堵回归。
+    // =================================================================
+
+    #[test]
+    fn test_mask_url_secrets_redacts_gemini_key_param() {
+        // Gemini 真实 URL 形态：Key 拼在 query 上，参数名是 `key` 不是 `api_key`
+        let url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:\
+                   streamGenerateContent?alt=sse&key=AIzaSyREAL-KEY-SHOULD-NOT-LEAK";
+        let masked = super::mask_url_secrets(url);
+        assert!(
+            !masked.contains("AIzaSyREAL-KEY-SHOULD-NOT-LEAK"),
+            "Gemini 的 key= 参数值必须被脱敏，实际: {}",
+            masked
+        );
+        assert!(
+            masked.contains("key=<redacted>"),
+            "应保留参数名以便定位，实际: {}",
+            masked
+        );
+        // 非敏感参数应保留，否则错误信息失去诊断价值
+        assert!(masked.contains("alt=sse"), "非敏感参数不应被抹除，实际: {}", masked);
+    }
+
+    #[test]
+    fn test_mask_url_secrets_redacts_wenxin_and_openai_params() {
+        // 文心一言：access_token / client_secret
+        let wenxin = "https://example.com/api?access_token=AT-123&client_secret=CS-456&grant_type=client";
+        let masked = super::mask_url_secrets(wenxin);
+        assert!(!masked.contains("AT-123"), "access_token 应被脱敏: {}", masked);
+        assert!(!masked.contains("CS-456"), "client_secret 应被脱敏: {}", masked);
+        assert!(masked.contains("grant_type=client"), "非敏感参数应保留: {}", masked);
+
+        // OpenAI 风格：api_key
+        let openai = "https://api.openai.com/v1/chat/completions?api_key=sk-LEAK";
+        assert!(!super::mask_url_secrets(openai).contains("sk-LEAK"));
+    }
+
+    #[test]
+    fn test_mask_url_secrets_handles_multiple_and_trailing_params() {
+        // 同一参数出现两次 + 敏感参数在末尾（无 & 跟随）
+        let s = "https://h/x?token=T1&other=1&token=T2&key=K3";
+        let masked = super::mask_url_secrets(s);
+        assert!(!masked.contains("T1"), "第一个 token 应被脱敏: {}", masked);
+        assert!(!masked.contains("T2"), "第二个 token 应被脱敏: {}", masked);
+        assert!(!masked.contains("K3"), "末尾 key 应被脱敏: {}", masked);
+        assert!(masked.contains("other=1"), "非敏感参数应保留: {}", masked);
     }
 }

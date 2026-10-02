@@ -68,25 +68,76 @@ pub fn sanitize_log_value(value: &str) -> String {
 
 /// 脱敏 URL 查询参数。
 ///
-/// 借鉴 jcode `redact_url_queries`：按空格分词，识别 `http://` / `https://`
-/// 开头且包含 `?` 的 URL，将 `?` 后的查询串整体替换为 `?<redacted>`。
+/// **把 URL 的整段 query 抹成 `?<redacted>`**，不依赖参数名清单，因此能兜住
+/// 清单里没有、以后也不会加进去的敏感参数。这正是 `mask_url_secrets` 的短板——
+/// 它只认 `api_key`/`token` 等固定名单，Gemini 的 `key=` 曾因此把真实 API Key
+/// 落进日志。代价是丢弃该 URL 的全部 query 参数（错误信息的可读性会下降）。
 ///
-/// 注意：这是粗粒度脱敏，会丢弃所有查询参数。若需保留非敏感参数，
-/// 请使用 `cncoder_models::provider::mask_url_secrets`（目前为私有，
-/// 后续可考虑统一导出）。
+/// v1.0.418 修正实现：原实现按空格分词、只对**整词**以 `http://`/`https://`
+/// 开头的 token 生效。但实际日志里 URL 极少是独立一词——常见形态是
+/// `url=https://…`、`failed: https://…`、`("https://…")`，前缀粘着别的字符时
+/// 原实现**完全失效**（接线到日志层时由回归测试暴露）。
+///
+/// 现改为在整串中扫描 scheme 出现位置；query 终点遇空白或常见包裹字符
+/// （`"` `'` `)` `,` `}`）即止，以免把紧随的标点也吃掉。
+///
+/// **终止符里刻意不含 `>`**：脱敏标记本身就是 `?<redacted>`，若把 `>` 当终止符，
+/// 第二次处理同一串时会停在 `<redacted` 之后、留下一个孤立的 `>`，
+/// 导致脱敏不幂等（日志写入器每次 flush 都会调用，必须幂等）。
 pub fn redact_url_queries(value: &str) -> String {
-    value
-        .split(' ')
-        .map(|word| {
-            if (word.starts_with("http://") || word.starts_with("https://")) && word.contains('?') {
-                let (base, _) = word.split_once('?').unwrap_or((word, ""));
-                format!("{}?<redacted>", base)
-            } else {
-                word.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    /// query 段的终止字符：空白或常见包裹/分隔符。
+    /// 多脱敏是安全方向，少脱敏才是风险；但吃掉标点会影响可读性。
+    fn is_query_end(c: char) -> bool {
+        c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | '}')
+    }
+
+    let mut out = String::with_capacity(value.len());
+    let mut cursor = 0usize;
+
+    while cursor < value.len() {
+        let rest = &value[cursor..];
+        // "https://" 不包含 "http://"（"http" 之后是 's' 而非 ':'），
+        // 故比较两者位置即可，无需额外处理重叠。
+        let (scheme_len, found) = match (rest.find("https://"), rest.find("http://")) {
+            (Some(p), Some(q)) if q < p => (7usize, Some(q)),
+            (Some(p), _) => (8usize, Some(p)),
+            (None, Some(q)) => (7usize, Some(q)),
+            (None, None) => (0, None),
+        };
+        let Some(pos) = found else {
+            out.push_str(rest);
+            break;
+        };
+
+        out.push_str(&rest[..pos]);
+        let url_start = cursor + pos;
+        let after_scheme = url_start + scheme_len;
+
+        let after = &value[after_scheme..];
+        let Some(q_rel) = after.find('?') else {
+            // 该 URL 没有 query，原样输出剩余全部
+            out.push_str(&value[url_start..]);
+            break;
+        };
+        // 若 '?' 之前已出现终止字符，说明这个 '?' 属于别的 token，不属于本 URL
+        if after[..q_rel].chars().any(is_query_end) {
+            out.push_str(&value[url_start..after_scheme]);
+            cursor = after_scheme;
+            continue;
+        }
+
+        let q_start = after_scheme + q_rel;
+        let q_end = value[q_start..]
+            .find(is_query_end)
+            .map(|p| q_start + p)
+            .unwrap_or(value.len());
+
+        out.push_str(&value[url_start..q_start]);
+        out.push_str("?<redacted>");
+        cursor = q_end;
+    }
+
+    out
 }
 
 /// 字符边界安全的截断（内部辅助函数）。
@@ -186,11 +237,90 @@ mod tests {
             "requested_model",
             "route_provider",
         ] {
-            assert_eq!(
-                redact_auth_field(name, "value"),
-                "value",
-                "diagnostic field `{name}` should not be redacted",
+        assert_eq!(
+            redact_auth_field(name, "value"),
+            "value",
+            "diagnostic field `{name}` should not be redacted",
+        );
+        }
+    }
+
+    // =================================================================
+    // v1.0.418：redact_url_queries 重写后的回归
+    // =================================================================
+
+    #[test]
+    fn redacts_url_glued_to_other_text() {
+        // 原实现只处理"整词以 scheme 开头"，以下三种真实日志形态全部漏脱敏。
+        // 这是接线到日志层时由 CLI 侧回归测试暴露出来的实际缺陷。
+        for input in [
+            "url=https://api.example.com/v1/models?key=SECRET",
+            "request to https://api.example.com/v1?key=SECRET failed",
+            r#"called ("https://api.example.com/v1?key=SECRET")"#,
+        ] {
+            let out = redact_url_queries(input);
+            assert!(
+                !out.contains("SECRET"),
+                "粘连形态必须脱敏，否则真实 Key 会落盘。input={} out={}",
+                input,
+                out
+            );
+            assert!(
+                out.contains("?<redacted>"),
+                "应保留 scheme 与路径，input={} out={}",
+                input,
+                out
             );
         }
+    }
+
+    #[test]
+    fn preserves_url_without_query() {
+        for input in [
+            "see https://example.com/docs for details",
+            "http://localhost:8080/health",
+        ] {
+            assert_eq!(redact_url_queries(input), input, "无 query 的 URL 不应改动");
+        }
+    }
+
+    #[test]
+    fn redacts_up_to_delimiter_not_beyond() {
+        // query 终点应在空白/包裹符处停住，不能把后面的正文或标点一起吃掉
+        assert_eq!(
+            redact_url_queries("GET https://h.io/v1?a=1&b=2 done"),
+            "GET https://h.io/v1?<redacted> done"
+        );
+        assert_eq!(
+            redact_url_queries(r#"("https://h.io/v1?a=1")"#),
+            r#"("https://h.io/v1?<redacted>")"#
+        );
+    }
+
+    #[test]
+    fn handles_multiple_urls_in_one_line() {
+        let out = redact_url_queries("a https://a.io/x?k=1 b https://b.io/y?k=2 c");
+        assert!(!out.contains("k=1"), "第一个 URL 应脱敏: {}", out);
+        assert!(!out.contains("k=2"), "第二个 URL 应脱敏: {}", out);
+        assert!(out.contains("a https://a.io/x?<redacted> b "), "实际: {}", out);
+        assert!(out.ends_with(" c"), "尾部正文应保留: {}", out);
+    }
+
+    #[test]
+    fn leaves_question_mark_of_unrelated_token_alone() {
+        // "http://" 后面没有 '?' 时不应把更后面的 '?' 误当成本 URL 的 query
+        let input = "http://host/path then what? yes";
+        assert_eq!(redact_url_queries(input), input);
+    }
+
+    #[test]
+    fn preserves_multibyte_and_is_idempotent() {
+        let input = "前缀中文 https://h.io/v1?token=秘密 后缀中文";
+        let once = redact_url_queries(input);
+        assert!(!once.contains("秘密"), "query 应被脱敏: {}", once);
+        assert!(once.contains("前缀中文"), "前缀中文应保留: {}", once);
+        assert!(once.contains("后缀中文"), "后缀中文应保留: {}", once);
+        let twice = redact_url_queries(&once);
+        assert_eq!(once, twice, "脱敏应幂等");
     }
 }

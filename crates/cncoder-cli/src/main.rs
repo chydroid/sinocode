@@ -6469,12 +6469,15 @@ async fn main_inner() -> anyhow::Result<()> {
         fmt::layer()
             .with_target(true)
             .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(LogWriter::new(
+            // v1.0.418：包一层 RedactingWriter，落盘前抹掉 URL 的整段 query。
+            // 放在 LogWriter 之内、外层之外——这样脱敏发生在轮转检查之后、
+            // 真正落盘之前，两者互不干扰。
+            .with_writer(std::sync::Mutex::new(RedactingWriter::new(LogWriter::new(
                 f,
                 log_path.clone(),
                 MAX_LOG_SIZE,
                 MAX_LOG_ROTATIONS,
-            )))
+            ))))
     });
 
     let env_filter =
@@ -8760,6 +8763,73 @@ impl std::io::Write for LogWriter {
     }
 }
 
+// =============================================================================
+// v1.0.418：日志落盘前的 URL query 脱敏
+// =============================================================================
+// 背景：`cncoder_models::provider::mask_url_secrets` 只在 provider 的**错误构造点**
+// 调用，且依赖一份"已知敏感参数名"清单。任何新增 provider、或把 URL 塞进
+// `tracing::info!("{:?}", …)` 的地方，都会绕过它。Gemini 的 `key=` 参数此前
+// 就因此把真实 API Key 落进了 ~/.cncoder/logs/。
+//
+// 做法：在**日志写入层**统一抹掉 URL 的整段 query。`redact_url_queries` 不依赖
+// 参数名清单，所以能兜住清单里没有、以后也不会加进去的所有敏感参数。
+//
+// 只做 URL 脱敏，**不**调用 `log_redact::sanitize_log_value`——它会把内容截断到
+// 160 字符，那是给结构化字段值设计的，用在日志行上会毁掉诊断信息。
+//
+// 为什么按 flush 边界而不是 write 边界处理：tracing 的 fmt layer 在每个事件
+// 写完后调用 flush，按 flush 冲刷能拿到**完整行**。若按 write 处理，缓冲区
+// 恰好从 URL 中间切断时就会漏掉密钥（切在 `?` 之前则完全失效），
+// 强行处理还会切坏跨块的多字节 UTF-8 字符。
+
+/// 单次 flush 前最多缓冲的字节数。超过则强制冲刷，避免异常情况下无限增长。
+const REDACT_BUFFER_MAX: usize = 64 * 1024;
+
+/// 包装任意 writer，在冲刷前对完整行做 URL query 脱敏。
+struct RedactingWriter<W> {
+    inner: W,
+    buf: Vec<u8>,
+}
+
+impl<W: std::io::Write> RedactingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            buf: Vec::new(),
+        }
+    }
+
+    /// 对缓冲内容逐行脱敏后写入内层，并清空缓冲。
+    fn flush_sanitized(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        // 非 UTF-8 用有损转换兜底：日志不应因为一个坏字节而整体丢失
+        let text = String::from_utf8_lossy(&self.buf);
+        let redacted: String = text
+            .split_inclusive('\n')
+            .map(cncoder_core::log_redact::redact_url_queries)
+            .collect();
+        self.buf.clear();
+        self.inner.write_all(redacted.as_bytes())
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for RedactingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        if self.buf.len() >= REDACT_BUFFER_MAX {
+            self.flush_sanitized()?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_sanitized()?;
+        self.inner.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8768,8 +8838,7 @@ mod tests {
     fn is_valid_iso_date_accepts_valid_dates() {
         assert!(is_valid_iso_date("2026-07-24"));
         assert!(is_valid_iso_date("2000-01-01"));
-        assert!(is_valid_iso_date("9999-12-31"));
-    }
+        assert!(is_valid_iso_date("9999-12-31"));    }
 
     #[test]
     fn is_valid_iso_date_rejects_invalid_formats() {
@@ -8828,5 +8897,105 @@ mod tests {
         assert!(subdir.is_dir(), "子目录应保留");
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    // =================================================================
+    // v1.0.418：RedactingWriter 日志落盘脱敏
+    // =================================================================
+
+    // 测试里要用 write_all/flush；main.rs 顶部未 `use std::io::Write`
+    // （生产代码一律走全限定路径），故在此显式引入。
+    use std::io::Write as _;
+
+    /// 收集写入内容的测试用 writer。
+    #[derive(Default)]
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn drained(shared: &SharedBuf) -> String {
+        String::from_utf8(shared.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn redacting_writer_strips_url_query_on_flush() {
+        let shared = SharedBuf::default();
+        let mut w = RedactingWriter::new(SharedBuf(shared.0.clone()));
+        w.write_all(
+            b"2026-10-02 request failed: https://generativelanguage.googleapis.com/v1?alt=sse&key=AIzaSyREAL\n",
+        )
+        .unwrap();
+        w.flush().unwrap();
+
+        let out = drained(&shared);
+        assert!(
+            !out.contains("AIzaSyREAL"),
+            "Gemini key 不得原样落盘，实际: {}",
+            out
+        );
+        assert!(
+            out.contains("?<redacted>"),
+            "应替换为整段 query 脱敏标记，实际: {}",
+            out
+        );
+        assert!(out.contains("2026-10-02 request failed:"), "前缀应保留: {}", out);
+    }
+
+    #[test]
+    fn redacting_writer_handles_split_writes_across_line_boundary() {
+        // 这是「按 flush 而非按 write 脱敏」的核心理由：
+        // URL 被切成两次 write，若按 write 处理就会漏掉密钥。
+        let shared = SharedBuf::default();
+        let mut w = RedactingWriter::new(SharedBuf(shared.0.clone()));
+        w.write_all(b"url=https://api.example.com/v1/models?key=SPLIT-").unwrap();
+        w.write_all(b"SECRET-TAIL rest\n").unwrap();
+        w.flush().unwrap();
+
+        let out = drained(&shared);
+        assert!(
+            !out.contains("SPLIT-") && !out.contains("SECRET-TAIL"),
+            "跨 write 切开的 URL 仍必须被脱敏，实际: {}",
+            out
+        );
+        assert!(out.contains("rest"), "URL 之后的正文应保留: {}", out);
+    }
+
+    #[test]
+    fn redacting_writer_preserves_multi_line_and_non_url_text() {
+        let shared = SharedBuf::default();
+        let mut w = RedactingWriter::new(SharedBuf(shared.0.clone()));
+        let msg = "line1 plain text 中文日志\nline2 no url here\nline3 https://h/x?a=1&b=2\n";
+        w.write_all(msg.as_bytes()).unwrap();
+        w.flush().unwrap();
+
+        let out = drained(&shared);
+        assert!(out.contains("line1 plain text 中文日志"), "中文与普通文本应保留: {}", out);
+        assert!(out.contains("line2 no url here"), "多行应逐行保留: {}", out);
+        assert!(!out.contains("a=1&b=2"), "URL query 应被脱敏: {}", out);
+        // 行数不应变化
+        assert_eq!(out.lines().count(), 3, "行数不应改变: {}", out);
+    }
+
+    #[test]
+    fn redacting_writer_keeps_url_without_query_intact() {
+        let shared = SharedBuf::default();
+        let mut w = RedactingWriter::new(SharedBuf(shared.0.clone()));
+        w.write_all(b"see https://example.com/docs for details\n").unwrap();
+        w.flush().unwrap();
+
+        let out = drained(&shared);
+        assert_eq!(
+            out.trim_end(),
+            "see https://example.com/docs for details",
+            "无 query 的 URL 不应被改动"
+        );
     }
 }
