@@ -72,7 +72,6 @@ pub mod power_inhibit;
 pub mod process_title;
 pub mod productivity;
 pub mod prompt_cache;
-pub mod prompt_templates;
 pub mod protocol;
 pub mod rate_limiter;
 pub mod render_core;

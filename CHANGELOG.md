@@ -1,3 +1,20 @@
+## [CLI/GUI 1.0.416] - 2026-10-02
+
+### Summary of changes
+
+- **清理 2 个「重复实现」的死模块，净减 969 行**。承接 v1.0.415 的死代码排查，对 10 个零引用模块逐一分类处置（结论见 `docs/pi-gap-analysis-2026-10.md` §2），本版删除其中**确属重复**的两个：
+
+  | 删除模块 | 行数 | 重复对象（存活且在用） |
+  |---|---:|---|
+  | `cncoder-core/src/prompt_templates.rs` | 409 | `cncoder-plugins/src/commands.rs`——用户可编辑 `.md` 命令模板，YAML frontmatter + `$ARGUMENTS` 替换 + 目录加载，已接入插件系统 |
+  | `cncoder-plugins/src/config_import.rs` | 559 | `cncoder-plugins/src/import_config.rs`（1,246 行，存活）——从 Claude Code / Cursor / Copilot 迁移配置 |
+
+  两者都只有 `pub mod` 声明、零调用点，属于「同一概念做了两遍、接线的那遍有效、未接线的那遍纯占位」。删除前已确认无 `pub use` / re-export 残留。
+
+  **一处能力落差需知**：`prompt_templates` 支持位置参数 `$1` / `$@` / `${@:N}`，而存活的 `commands.rs` 只支持 `$ARGUMENTS`。若将来需要位置参数，应**加到 commands.rs（活的）**，而不是复活那个平行死模块。
+
+- **验证**：`cargo clippy -p cncoder-core -p cncoder-plugins --all-targets` 零警告；死代码复扫从 10 个 / 7,724 行降至 **8 个 / 6,755 行**。
+
 ## [CLI/GUI 1.0.415] - 2026-10-02
 
 ### Summary of changes
@@ -13,33 +30,23 @@
     1. 单个无效工具名的 `tool_result` 反馈与 `ToolCallFinished.error_message` 均插入 `（你是否想调用: X？）`；
     2. **新增「全无效」路径的聚合建议**：把本轮全部无效名的建议去重（`BTreeSet`，字典序稳定）后，以 `特别提示（按名称相似度匹配到的真实工具）: …` 追加到 Error 事件与两条强纠正提示。这条路径正是模型反复臆造工具名的场景，定向建议比再罗列一遍全量清单更能打断重试循环。
     3. 注册表名字只取一次（`registry_names`），同时供全量清单与建议生成器复用。
-
   **安全性说明**：建议的候选集是注册表真值，别名表亦带 `candidates.contains` 校验，故产出的建议必然是真实存在的工具名，不会把无效名再建议一次。
 
   **验证**：新增 2 个回归测试。用例名特意选 `reads_file`——canonical 归一（忽略 `-`/`_`）**不会**把它解析成 `read_file`（`readsfile` ≠ `readfile`），但编辑距离为 1 能被建议器命中，因此能精确证明建议来自编辑距离匹配而非「已被提前归一化」。
-
 - **基线核对（对照实验）**：用 `git stash` 做改动前后对照，确认本版**未引入任何新失败**。既有问题清单（v1.0.414 起即存在，非本版引入）：`agent::tests::test_p01_prepare_request_passing_gate` 失败；doctest 5 项失败（`context_reference.rs:155` / `log_redact.rs:27` / `util.rs:15` / `agent.rs:87` / `types.rs:759`）；`executor::tests::test_run_command_background` 在全量并行下不稳定、单独运行通过（时序敏感，非本版触及）。
-
 - **工程环境**：`cargo test` 在本机会因增量编译缓存目录被占用而报 `error deleting lock file ... 拒绝访问 (os error 5)`，进而在链接期产生大量 `LNK2019 无法解析的外部符号`（实测 385 个）。根因是增量会话锁文件写失败导致对象文件残缺，**与代码正确性无关**（`cargo check` 可正常通过）。本仓库 `ci.yml:22` 已设 `CARGO_INCREMENTAL: 0`，本地验证沿用同一约定即可规避。
-
 - **验证**：`cargo test -p cncoder-core` 2051 passed / 1 failed（既有）；`cargo test -p cncoder-tools` 322 passed / 1 failed（既有、不稳定项）；`cargo clippy --all-targets` 对 tools/core 零警告；`pwsh scripts/sync-version.ps1` 同步 4 处版本号至 1.0.415。
 
-## [CLI/GUI 1.0.414] - 2026-10-03
+## [CLI/GUI 1.0.414] - 2026-10-02
 
 ### Summary of changes
 
 - **对标 Pi（coding-agent）核心压缩/截断链路的四项增强**。细细研读参考项目 Pi 最新主线后，识别出四个真实差距并落地，均带回归测试：
-
   - **上下文溢出识别升级（S1）**：新增 `overflow_detect` 模块，用 30+ 条精确模式（含 Cerebras 无 body 溢出、中文标记、静默溢出、length 零输出）替代旧的零散字符串匹配，并以 NON_OVERFLOW 先置排除限流（"audio input too long, maximum 10 minutes"、"maximum monthly quota" 等良性表述不再误判）；裸 "too long" 必须与 context/window/prompt 共现才算溢出。
-
   - **压缩水位改用真实 usage 锚定（S2）**：旧实现对全量消息做词法估算（对中文/工具 JSON 偏差大），现以最近一轮推理返回的真实 input/completion token 为锚点（扣除当时 few-shot/system 注入开销、检查时按当前头部加回），后续增量只词法累加；前缀重建、压缩、截断、rewind、set_messages 等 6 类事件自动失效锚点回退词法路径。压缩时机判定随之切到锚定估算，从根上减少"误判超限连环压缩"与"真超限却未压缩"。
-
   - **输出截断轮的工具调用全部失败化（S3）**：finish_reason 为 length/max_tokens/max_output_tokens/stream_interrupted 时，同批 tool_calls 的参数可能不完整。旧实现仍会照常执行（可能拿着半截 JSON 落盘）。现该批工具一律不执行、逐个补配对的失败 tool 结果并中文反馈模型"本批全部未执行、勿假设任何调用生效、重发完整参数"，保留 assistant 消息不破坏协议，也不计入连续失败；stop_sequence（命中配置停止串）属正常结束，不触发。
-
   - **压缩摘要程序化累积文件清单（S4）**：对标 Pi `file-operations`——压缩时从工具调用程序化提取 read_file / write_file / edit_file（含别名，run_command/grep/glob/MCP 不臆测）路径，与旧摘要内嵌 `<read-files>` / `<modified-files>` 清单合并去重排序（改过的文件不重复出现在读清单），由程序统一追加到摘要末尾；模型若模仿输出标签会被剥离，杜绝幻觉文件名。清单跨压缩持久累积，每类上限 200 条。
-
 - **两项小增强（S5）**：① edit_file 工具指南对标 Pi 改为三条——old_str 逐字精确（缩进/空白/换行）、唯一前提下尽量短、多匹配必须 start_line/replace_all 不依赖命中第一个；② 工具输出新增与上下文压力无关的**行级硬上限**（对标 Pi truncate.ts：2000 行 / 50KB UTF-8，双限先到先得，只在整行边界截断；首行自身超限时在 UTF-8 字符边界切断并标注），在 guard_context_overflow 入口无条件生效。
-
 - **验证**：workspace 全量测试、clippy（tools/core/gui）、前端 tsc + vite build。
 
 ## [CLI/GUI 1.0.413] - 2026-10-02
@@ -47,13 +54,9 @@
 ### Summary of changes
 
 - **安全修复：堵上 412 引入的危险命令检测绕过面**（发布后自查发现）。412 为修复 PowerShell 探查命令误拦，新增 `measure-object`/`>$null` 等 PS 识别特征，使 POSIX 命令替换（`$()`）启发式对 PowerShell 风格命令降火；但构造 `echo $(rm -rf /) 2>$null` 这类"夹带 PS 重定向伪装的 POSIX 破坏命令"时会被整体降火放行。现新增引号/转义感知的 `$(...)` 段提取（正确处理 `$(( ))` 算术展开、嵌套与单双引号），即使整条被识别为 PowerShell，也会对每个子表达式段递归做全套危险判定——段内出现 `rm -rf /`、`curl|sh`、`mkfs`、`dd if=` 等在任何语言中都非良性的命令仍硬拦截；良性 PS 子表达式（`$(hostname)`、`$((git remote 2>$null | Measure-Object).Lines)`、单引号字面量）经测试确认不误杀。
-
 - **交接强化补全到串行 task 路径**。412 的「交付物合同」只在 run_subagents_parallel 任务中追加，单任务 `task` 子代理缺失；现抽取公共函数 `subagent_handoff_contract`，两条派发路径一致追加（explore/general 结构化结论格式、plan 可执行步骤清单格式，调用方已自带合同时不重复）。
-
 - **收尾提醒增加运行时长维度**。子代理除临近迭代上限（剩 3 轮）、Token 预算 85% 外，距 worker 总超时不足 120s 时也会注入一次收尾提醒，覆盖"迭代/Token 未触顶但长时间挂在工具调用上、最终被总超时杀掉"的场景；日志同步输出已运行时长/上限。
-
 - **文案一致性**：GUI 侧上下文窗口设置注释仍写"子代理预算=80%"，更正为 90%。
-
 - **验证**：cncoder-core 库测 2031 项全过、cncoder-tools 194 项全过（含新增 4 条伪装绕过/良性混合回归用例）、clippy、前端 tsc + vite build。
 
 ## [CLI/GUI 1.0.412] - 2026-10-02
@@ -65,11 +68,8 @@
   - **强化子代理→主进程信息交接**（针对真实会话"子代理撞 token 上限只交回探索过程流水账"的问题，三重加固）：① 每个任务 prompt 末尾自动追加「交付物合同」——结论先行、逐条 `文件:行 | 问题 | 证据 | 严重度 | 状态`、边确认边记录、未覆盖事项必须显式列出（plan 类型用可执行步骤清单格式）；② 循环中距迭代上限剩 3 轮或 Token 用量达 85% 时，自动注入一次「收尾提醒」强制停止新探索并输出结构化结论，即使随后触顶也留下可交接成果；③ 父代理收到的汇总新增每任务原始描述对应、Token 明细（输入/输出/合计）、迭代轮数、耗时与并行墙钟，单任务输出中截时明示"头尾结论已保留、可缩小范围重派补查"（整条工具结果若再被外层预算截断，仍走既有的 read_tool_result 暂存恢复机制），汇总行附「失败/触顶任务必须补查、不得当作已完成汇报」的交接要求。
   - **子代理 Token 消耗统计补齐**：逐任务输入/输出 token 在结果块展示，汇总行给全批合计；同时回流父会话 `total_input/output_tokens`（v1.0.392 已回流 state，本版补可见性）。
   - **修复子代理耗时埋点恒为 0**：run_subagents_parallel 与 task 为 agent 层拦截工具、不经执行器，ToolCallFinished 的 duration_ms 此前始终为 0；现入口统一计时回填，真实反映整批耗时。
-
 - **修复 run_command 危险命令误拦截（真实会话工具调用硬失败）**。模型执行 git 远程只读探查命令（含 PowerShell `2>$null`、`Measure-Object` 与形似 POSIX 算术展开的 `$((...))`）被"POSIX 命令替换"启发式误判为危险命令阻止。根因：PowerShell 识别特征未覆盖 `measure-object`/`group-object`/`compare-object` 与 `>$null` 重定向（POSIX 不会重定向到 `$null` 变量）。补齐特征后该命令正确识别为 PowerShell 并放行；POSIX 的 `$()`/反引号命令替换、管道到 sh、rm -rf 系统目录等真危险拦截不受影响，已加回归测试。同链路的 `.git/config` 读取拦截（可能内嵌凭证 URL）保持不变，git 探查经 run_command 路径恢复可用。
-
 - **工具效率与输入缓存复查（量化，不做过度改动）**：对故障会话 116 次工具调用聚合，内置工具全部毫秒级（read_file 44 次共 11ms、search_files 平均 71ms、edit/write 5-11ms），唯一耗时大头 run_command（平均 3.5s）均为真实子进程执行；73 轮推理 prompt 共 393.8 万 token、cache_read 379.2 万，**整体输入缓存命中率 96.3%**。逐轮分析确认低命中轮全部来自当轮新增的大批工具结果（缓存本质限制）、首轮冷启动与一次上下文压缩（压缩后次轮即恢复 98.8%），三层缓存分区（Tier1 静态/Tier2 半动态/Tier3 动态重定位末条 user、会话创建时间）无击穿点，不再改动以避免回归。
-
 - **验证**：workspace 全量测试（含 90% 预算新断言、危险命令回归用例）、clippy、前端 tsc + vite build。
 
 ## [CLI/GUI 1.0.411] - 2026-10-02
@@ -77,18 +77,14 @@
 ### Summary of changes
 
 - **修复启用飞书桥接的用户启动即闪退**。与 1.0.409 闪退同根：GUI 启动时飞书自动初始化在 Tauri setup 同步闭包内直接 `tokio::spawn`，该上下文无 Tokio reactor guard，命中 `feishu_enabled && app_id && app_secret` 条件即 panic（"there is no reactor running"）。改为 `tauri::async_runtime::spawn`；config watcher 回调中的飞书 reload 已在 async task 体内、有 runtime 上下文，无需改动。
-
 - **首轮系统提示精简（纯去重，行为规则一条不删）**。针对"一句寒暄首轮输入 8000+ tokens"的量化排查：工具 JSON schema、工具使用指南、系统提示词三处存在大量同规则重复（如 edit_file 的 old_str 规则写了三遍、run_command 用途写了两遍、子代理数量/类型写了四遍）。本次按"参数事实只留 schema、操作策略只留系统提示词、snippet/guidelines 不重复"归位，并压缩 16 个工具的冗长描述。同口径实测（16 个 GUI 实际注册工具）：
-
-  | 静态组成 | 改前 | 改后 | 节省 |
-  |---|---|---|---|
-  | 工具 definitions（name+desc+schema） | 9,077 字节 | 8,309 字节 | -768（8.5%） |
-  | 工具使用指南段 | 2,375 字节 | 1,805 字节 | -570（24%） |
-  | DEFAULT_SYSTEM_PROMPT | 3,707 字节 | 3,502 字节 | -205（5.5%） |
-  | **合计** | 15,159 字节 | 13,616 字节 | **-1,543 字节（约 450 tokens）** |
-
+  | 静态组成                             | 改前        | 改后        | 节省                          |
+  | -------------------------------- | --------- | --------- | --------------------------- |
+  | 工具 definitions（name+desc+schema） | 9,077 字节  | 8,309 字节  | -768（8.5%）                  |
+  | 工具使用指南段                          | 2,375 字节  | 1,805 字节  | -570（24%）                   |
+  | DEFAULT_SYSTEM_PROMPT            | 3,707 字节  | 3,502 字节  | -205（5.5%）                  |
+  | **合计**                           | 15,159 字节 | 13,616 字节 | **-1,543 字节（约 450 tokens）** |
   工具参数名、类型、默认值、别名与全部行为约束均未变；few-shot 示例（防弱模型工具调用格式错误）本次未动。该部分属 Tier1 静态前缀，仅影响下一版本首次缓存。
-
 - **验证**：workspace 全量测试、clippy、前端 tsc + vite build；GUI debug 构建通过。
 
 ## [CLI/GUI 1.0.410] - 2026-10-01
@@ -96,22 +92,17 @@
 ### Summary of changes
 
 - **紧急修复 1.0.409 打开即闪退**。根因：409 在 Tauri setup 同步闭包里直接 `tokio::spawn` MCP 空闲回收任务，该处没有 Tokio reactor guard，启动即 panic（"there is no reactor running"）。拆分为 `LazyUserMcpHub::reap_loop`（async 循环）+ `spawn_reaper`（CLI/测试用），GUI 改为 `tauri::async_runtime::spawn`；顺带修正 `is_alive` 需要 `&mut self` 的锁写法。
-
 - **ripgrep 搜索体系化（文件名/目录/相似文件全部走 rg，统一忽略规则）**，解决 409「只有内容搜索用 rg、文件名 glob 用 glob crate 全量遍历扫穿 node_modules/target」的割裂：
-  - cncoder-tools 新增唯一忽略名单 `IGNORED_DIR_NAMES`（26 项：.git/node_modules/vendor/target/build/dist/.venv/__pycache__/.next 等），`rg --files --hidden` 配合单条 brace glob `!**/{...}/**` 统一过滤；用户 glob 在黑名单之后追加、不能复活黑名单目录。
+  - cncoder-tools 新增唯一忽略名单 `IGNORED_DIR_NAMES`（26 项：.git/node_modules/vendor/target/build/dist/.venv/**pycache**/.next 等），`rg --files --hidden` 配合单条 brace glob `!**/{...}/**` 统一过滤；用户 glob 在黑名单之后追加、不能复活黑名单目录。
   - search_files 文件名分支改用 rg 枚举（60s 超时、CREATE_NO_WINDOW、保留越界 canonicalize 校验、空/超 500 条三分支输出附引擎说明），无 rg 或失败回退原 glob 逻辑；list_directory 递归遇忽略目录剪枝并给 Notice；find_similar_files_deep 从 4 层手写 DFS 改为 rg 全量枚举 + 双向包含/19 扩展名白名单谓词，DFS 路径共用同一谓词。schema 补暴露 file_pattern（别名 include/glob）与 grep 参数。实测 `*.rs` 219 个文件、target/.git 污染为 0。
-
 - **设置面板真实性审计修复**：
   - **扩展思考开关/深度不再被状态栏覆盖**：AppState 思考级别启动时从配置初始化（旧码硬编码 Medium，且每轮发消息无条件覆盖，导致设置页关闭思考/改深度下一轮被重置）；设置页改动即时同步运行时级别，状态栏手动切换同步落盘。
-  - **努力级别（快速/标准/高级/超级）接入真实行为**：快速模式跳过自动代码审查（skip_review）；子代理并发度随级别热切换（快速 1 串行 / 标准 3 / 高级·超级 4 硬上限，SubagentManager 改 Arc&lt;AtomicUsize&gt; 支持 Arc 共享下热更新）。
+  - **努力级别（快速/标准/高级/超级）接入真实行为**：快速模式跳过自动代码审查（skip_review）；子代理并发度随级别热切换（快速 1 串行 / 标准 3 / 高级·超级 4 硬上限，SubagentManager 改 Arc<AtomicUsize> 支持 Arc 共享下热更新）。
   - **命令白名单 allowed_commands 热生效**：新增执行器白名单热更句柄，设置页修改与配置文件热重载均即时同步（旧实现仅启动读取、需重启）；空列表语义统一为"不限制"。
   - **飞书分区死按钮**：其保存调用的 `save_config` 后端命令并不存在（点击 reject 且未 catch）；字段本就经 set_config 即时持久化，已改为无操作占位。
   - **服务器设置**：补说明——host/port 仅对独立 cncoder-server 进程生效，GUI 不内置 HTTP 服务，避免误导。
-
 - **auto_review 结果回写**：此前三维度审查真实执行但结果被 `let _ =` 丢弃。现以本轮 git 变更文件（porcelain，auto_commit 后回退最近一次提交 diff，非 git/空则全仓）为作用域，汇总为 Markdown 小结：CLI 直接打印，GUI 对话流新增「自动代码审查小结」卡片（默认展开、可折叠），并以 system 消息写入会话历史供后续轮次参考；新增 ReviewSummary 事件全链路（core/CLI/GUI 事件桥/前端转换层/渲染）。
-
 - **Hooks 生命周期事件补齐触发点**：旧版 UI 暴露 13 个事件但过半永不触发。本版新增真实触发：SubagentStart/SubagentStop（审查/任务/并行子代理前后）、SessionStart/SessionStop（新建/恢复/切换会话，GUI 经插件 runtime fire-and-forget）、Stop 与 TaskCompleted（最终响应收尾）、Notification（等待审批时）、PostRewind（三类检查点/轮次回滚成功后）；仅 PreCheckpoint（Gate 语义，需检查点创建同步点）暂未接入，已在设置页明确标注。
-
 - **验证**：cncoder-tools / cncoder-core / cncoder-gui debug 编译通过（409 闪退修复后 debug 版启动存活验证通过）；发布前完成 workspace 测试、clippy、前端 tsc + vite build。
 
 ## [CLI/GUI 1.0.409] - 2026-10-01
@@ -121,12 +112,12 @@
 - **用户 MCP 全面按需化：冷启动 + 空闲自动停用，启用不再常驻 npx/node 子进程**。
   - 新增应用级 `LazyUserMcpHub`（cncoder-tools）：设置中「启用」的用户 stdio MCP（如 Tavily Search、Playwright）启动时**不再拉起进程**，工具定义从磁盘 schema 缓存（`~/.cncoder/mcp-schema-cache.json`）直接暴露给模型；模型首次调用 `mcp__{server}__{tool}` 时由执行器冷启动对应服务器（start+list_tools 30s 超时、40s 调用预算，错误信息剔除 Bearer 密钥，失败不 latch 可重试），后台回收任务每 20s 扫描，空闲 300s（可用 `CNCODER_MCP_IDLE_TIMEOUT_SECS` 调整，clamp 60..3600）或进程死亡自动停止注销，下次调用再次冷启动；应用关闭统一 `deactivate_all` 兜底，杜绝孤儿进程。
   - 启动/安装/启用时做一次性 schema 预热（拉起→list_tools→写缓存→立即停止），保证首轮对话就能看到工具；停用、卸载、reload、配置增删均与按需中枢全量同步。设置面板 MCP 行新增「按需·空闲 / 按需·运行中 / 已停用」徽标与蓝色空闲状态点，`get_mcp_server_status` 合并实时连接与空闲条目（工具数取磁盘缓存）。
-  - 顺带修复 MCP 分发按 `server_name` 精确匹配的历史缺陷：客户端保存原始名（如 "Tavily Search"）而 mcp__ 前缀里是规范化名（`Tavily_Search`），含空格/特殊字符的服务器此前实时分发永远命中不了；快/慢两条匹配路径统一改为规范化后比较。
+  - 顺带修复 MCP 分发按 `server_name` 精确匹配的历史缺陷：客户端保存原始名（如 "Tavily Search"）而 mcp\__ 前缀里是规范化名（`Tavily_Search`），含空格/特殊字符的服务器此前实时分发永远命中不了；快/慢两条匹配路径统一改为规范化后比较。
+
 
 - **搜索主用内置 ripgrep 15.2.0 并升级 `--json` 结构化输出**（对齐 Claude Code/Codex 内置 rg 的确定性检索路线）。
   - 安装包随附官方 15.2.0 `rg.exe`：Tauri NSIS 打入 `resources/bin/`，CLI zip 在 `cncoder.exe` 同级 `bin/` 布局；解析优先级 `CNCODER_RG_PATH` 环境变量 → exe 同级 `bin/rg` → 向上 4 级祖先 `resources/bin/rg`（同时覆盖安装态与开发态仓库根）→ PATH 系统 rg 兜底。
   - search_files 改用 `rg --json` 流解析（path/line_number/lines.text 与 error 消息），输出仍归一为 `相对路径:行号:内容`，规避路径含冒号、二进制文件等文本模式歧义；既有 `--max-count=50`、10M 文件大小、忽略 glob、非法正则自动降级字面量、100 行/50000 字符截断全部保留。
-
 - **验证**：workspace `cargo test` 全绿（cncoder-tools 含新增 6 个按需中枢单测，0 失败），`cargo clippy -p cncoder-tools/cncoder-core/cncoder-gui --all-targets` 零警告，前端 tsc + vite build 通过；真实 `rg 15.2.0 --json` 命中解析已实测。
 
 ## [CLI/GUI 1.0.408] - 2026-10-01
@@ -138,11 +129,9 @@
   - **按需懒连接（on-demand）**：插件声明 `x-cncoder-on-demand: true`，安装后、相关技能被加载前不建立任何 MCP 连接、工具 schema 也不进入模型上下文（未激活零工具零连接，不增加任何请求成本）；模型执行 `load_skill` 读取插件技能后才懒连接对应服务器（30s initialize+list_tools，不可达仅告警降级，不阻断任务），`mcp__openviking__*` 工具下一轮可用；会话结束/切换会话自动注销全部按需连接。
   - **设置体验**：官方目录卡片参数化（服务地址 + API Key），密钥以 Bearer 头保存在本地 servers.json、界面永不回显（仅显示「已保存」，留空保存保持原值）；一键安装、测试连接（10s 探活，错误信息剔除密钥）、启用/禁用、卸载齐备；另保留「高级安装」入口（本地目录 / Git URL，复用既有 install_plugin），为后续更多插件复用同一入口。
   - **宿主调和引擎**（GUI/CLI/headless/server 共享 core 实现）：扫描用户级与项目级插件声明，自动连接新增、断开已移除的插件 MCP；用户 `.mcp.json` 同名服务器优先且永不被插件调和断开；插件 JSON 损坏只 warn 跳过。内置工具数维持 13 + GUI 按需 3 不增减。
-
 - **持久记忆增强：检索注入字符预算 + 任务完成自动沉淀（零额外 LLM 调用）**。
   - 召回改为按预算装填（默认 1500 字符，可配 `memory.recall_budget_chars`）：按 rank 从高到低，单条装不下剩余预算时截断标注「…[截断]」，预算耗尽即停，零命中返回空串不做"最近记忆"兜底（避免跨任务串味）；引用计数只统计实际注入条目。
   - 任务正常完成收尾时自动把现成最终回复复用为 Decision 记忆（标题取首行前 30 字、内容 ≤500 字），标题归一化（小写/折叠空白）后哈希指纹，24 小时内同指纹去重；纯闲聊轮次（本轮零工具调用）不沉淀，失败仅告警不影响任务结果；可在「设置 → 插件 → 本地持久记忆」开关（`memory.auto_capture`），界面同时展示记忆存储路径与条目数。
-
 - **验证**：workspace `cargo test` 全绿（cncoder-core 2030 等，0 失败），`cargo clippy --workspace --all-targets` 零警告，`cargo fmt` 通过，前端 tsc + vite build 通过。
 
 ## [CLI/GUI 1.0.407] - 2026-10-01
@@ -153,10 +142,8 @@
   - 根因：旧实现有两套重复的模糊匹配路径（精确分支内嵌缩进子串特殊处理 + 失败分支完整 fuzzy 逻辑），核心靠 `normalize_whitespace`（trim + 强制 ASCII 小写）和 `map_fuzzy_pos_to_original` 字节位置回射。回射器在中文等多字节字符、行内空白差异下会给出非字符边界或错位的区间，导致命中失败或替换位置错误；小写化的"大小写不敏感模糊匹配"还可能静默改错标识符（如 `adminPower` 命中 `adminpower`）；多行 fuzzy 替换会把文件 CRLF 悄悄归一为 LF。
   - 新实现为单一确定性流程的三级匹配：①逐字精确子串 → ②行尾容忍（按文件主流 EOL 匹配，写回保留原 LF/CRLF）→ ③整行空白容忍（按行比较、区分大小写，替换时逐行保留命中块原缩进）。多处命中用 `start_line` ±5 行窗口消歧或 `replace_all`，未命中错误压缩为可操作短文（含 start_line 附近内容预览），保留 `[过期提示]`、相似文件建议、读后改引导。参数别名（path/file_path/file、old_str/old_string 等）、原子写入、GBK/BOM 编码往返、指纹过期检测全部保留。
   - 测试契约更新：大小写不一致改为必须报错（防误替换）；CRLF 文件多行编辑后保持 CRLF；新增整行空白容忍（保留缩进）、窗口消歧、多字节安全等回归。
-
 - **修复 list_directory 递归输出缺陷**：递归模式下嵌套条目此前只输出 basename（同名文件无法区分、模型拼不出真实路径），且每层递归都对全局结果重复排序。改为输出相对根目录路径 + 深度缩进、顶层一次排序（目录优先），新增递归相对路径回归测试。
-
-- **清理死代码与面向人的历史叙述（不影响任何在线工具）**：删除 git_*/create_pull_request 专用工具下线后永不可达的白名单分支与 `friendly_git_error`/`check_process_whitelist`、无调用方的 `mode_to_symbolic`、旧 fuzzy 三件套（normalize_whitespace/map_fuzzy_pos_to_original/collect_fuzzy_match_lines）及对应单测；registry.rs 删除空分区标记与大段 DEPRECATED 注释；顺手经 rustfmt 归一全 crate 格式。默认 13 个 + GUI 按需 3 个工具逐一盘点，确认无闲置工具。
+- **清理死代码与面向人的历史叙述（不影响任何在线工具）**：删除 git\_*/create_pull_request 专用工具下线后永不可达的白名单分支与 `friendly_git_error`/`check_process_whitelist`、无调用方的 `mode_to_symbolic`、旧 fuzzy 三件套（normalize_whitespace/map_fuzzy_pos_to_original/collect_fuzzy_match_lines）及对应单测；registry.rs 删除空分区标记与大段 DEPRECATED 注释；顺手经 rustfmt 归一全 crate 格式。默认 13 个 + GUI 按需 3 个工具逐一盘点，确认无闲置工具。
   - **验证**：workspace `cargo check` 零警告；全量测试绿（cncoder-tools 315、cncoder-core 2021 等，0 失败）。
 
 ## [CLI/GUI 1.0.406] - 2026-09-30
@@ -166,30 +153,27 @@
 - **修复（GUI·严重）：长任务（单轮事件超过 2000 条）时聊天区右侧出现"数不清的小圆点"、任务结束后仍残留**。
   - 根因：`useAgent` 事件流截断计数 `droppedEventCount` 误用增量累加 `setDroppedEventCount(d => d + dropped)`，而该值语义是"当前事件数组相对总流头部丢弃的条数"（应为绝对值 = 总事件数 − 2000 上限）。每次 rAF flush 都把累计截断量再加一遍，计数按 1+2+3+… 三角数爆炸：实测约 6600 事件时正确值 4600 被累加到 176 万（放大 384 倍）。ChatPanel 的事件切片起点 = 已处理数 − dropped，因此迅速恒为 0，最近 2000 条事件被**逐帧全量重复 append**，displayItems 从正常数百项膨胀到约 5 万项（数万个重复助手气泡/工具卡），流式期近似全量挂载即呈现为满屏密集小圆点；displayItems 只增不删，任务结束后残留依旧。该 bug 仅在单轮 >2000 事件时触发，短任务从不出现，故此前未被发现。
   - 修复：改为绝对值赋值，恒等不变式 `事件总数 = events.length + droppedEventCount` 始终成立；同规模事件流验证显示项从 49,538 降到 220、零重复。回归用例锁定"绝对值/恒零/增量累加"三种计数模式，防止再次退化。历史会话重建路径经真实 3.8 万事件会话验证健康（709 项、零键冲突），已残留的界面异常重启或切换会话即消失，会话数据无损坏。
-
 - **修复（GUI）：任务输出最终结论后界面长时间停留在"思考中..."，疑似任务卡死**。
   - 根因：最终结论（InferenceComplete）输出后，后端串行执行多维度自动质量审查（安全性/性能/可维护性），每次审查是一次独立 LLM 调用，期间不流出任何 token/思考内容（可达 1~3 分钟），前端此前无任何审查阶段提示，底部只剩裸"思考中..."。
   - 修复：useAgent 新增 `activeReview` 状态（review_started 立即记录维度与序号、不经 rAF 延迟；review_completed/done/error/清空时复位），透传 dimension/score/issue_count 字段；该阶段底部状态改为明确的"正在自动审查：安全性（第 1 项），完成后自动结束…"，配色与普通思考中区分，中英文案齐备。
-
 - **修复（GUI）：流式输出时整个聊天显示区抖动、画面不稳定**。三处叠加成因分别修复：
   - ① 渲染降频：此前 token 以约 60fps 到达，每帧都对**全部累积文本**重跑 preprocess + remark 解析 + 整树转换 + 全部代码块 Prism 全量高亮，长输出单帧远超 16ms 导致贴底跟随卡顿。MarkdownRenderer 新增 streaming 模式（50ms/约 20fps 节拍，最新文本先入 ref、节拍点才提交解析，结束当帧同步完整内容零尾差）；remark 插件改模块级常量、components 映射 useMemo 稳定引用、新增 memo 化 MarkdownBody 子树，非节拍点整棵 Markdown（含高亮）跳过重渲染。
   - ② 排版稳定：流式期间 `text-wrap: pretty` 会在每次文本变化时重新平衡整段断行点、已输出前行随之水平/垂直重排；改为流式期 `text-wrap: auto`、末块 margin-bottom 归零（结束后恢复 pretty）；流式光标从裸 span 独占匿名行改为高度恒定的 `.md-cursor-line` 块级尾行，末块在段落/列表/代码块/标题间切换时尾部不再跳变。
   - ③ 滚动跟随去竞争：原 scroll 监听不区分程序贴底与用户滚动，followOutput 自动跟随自身触发的 scroll 事件刷新了"惯性滚动"时间戳，下一帧 300ms 判定误停跟随 → 内容攒一大段再猛跳，形成"一窜一停"环路。新增程序滚动免疫窗口（150ms），所有程序跟随/钉底/定位写入前开窗，窗内 scroll 事件不刷新惯性判定；用户真实滚轮/触摸/键盘/拖拽仍由既有双保险识别。
-
 - **完善：read_tool_result（截断结果恢复读取）功能补全**。
   - 1.0.405 注册补齐后，执行器侧仍停留在最小实现。本版完善行为契约与引导文案：①「未找到保留结果」失败文案从笼统提示升级为三条具体原因（压缩清理 / 64 条·32MB FIFO 淘汰 / 512KB 执行器截断阈值）+ 可操作恢复路径（run_command 重定向到文件再 read_file；read_file offset/limit 定位；重调原始工具）；②页码越界成功提示给出「共 N 页，最大页码 N-1，请改用 0..N-1 重试」，模型一次传对；③512KB 截断提示（cap_tool_output）补「保留部分可用 read_tool_result 分页读取；超出部分用 run_command 重定向到文件」双路径引导，与 agent 层「[完整结果已暂存...]」提示口径统一；④`is_cacheable_read_only` 名单收窄为注册表真实规范名（read_file/search_files/list_directory/read_tool_result，grep/glob/list_files/file_info 旧名条目经 resolve 改写后永不命中属死条件）；⑤别名链路补齐：`session_tool_result`（Reasonix 习惯名）经 `resolve_tool_name`/`tool_aliases`/`suggest_tool_names` 归一到 `read_tool_result`。
   - **测试**：新增 3 项执行器回归（分页读 36 字符单页、500 字符 200 字符/页三页契约、越界提示含最大页码、缺失 ID 的失败文案含恢复路径）。
-
 - **清理：工具相关残留死代码与死条件彻底清除（不误伤：安全分类表与数据面历史回放表保留）**。
   - **整链移除「多文件原子编辑事务」机制**（v1.0.405 工具下线后从未接线，确认零生产调用方后删除）：cncoder-tools 的 `EditTransactionCallback` trait + `TransactionInfo` + `ToolContext.edit_transaction_callback` 字段（含 13 处 `: None` 初始化）；cncoder-core 的 `edit_transaction.rs` 整模块（594 行：`EditTransactionManager`/`EditTransactionCallbackWrapper`/`TransactionState`，从未在任何入口实例化）；registry.rs 中「未来恢复」的过期注释同步更新。
   - **修复 AgentMode 工具白名单旧名 bug（功能性缺陷，非纯清理）**：Plan/Compose/Review/Debug 四模式白名单仍用 `list_files`/`search`/`grep`/`glob`/`token_counter`/`run_tests`/`code_review` 等旧名与从未存在的工具名——门禁后到达的工具名是 resolve 改写后的规范名，旧名条目永不命中，导致这些模式下 `search_files`/`list_directory` 被误拦（Review 模式基本失去定位能力）。重写为现行规范名（read_file/list_directory/search_files/web_search/run_command/read_tool_result，按模式功能意图取舍），同步更新 2 项锁定旧名的测试。
   - **search_files 内容搜索路径旧名泄漏修复**：ripgrep 双实现（`execute_grep_with_ripgrep`/`execute_grep_fallback`）的 7 处结果/错误工具名仍报 `grep_search`（1.0.388 改名时遗漏）——模型调用 search_files 时 UI 工具卡片与统计会记到不存在的工具名下。统一改为 `search_files`。
-  - **收窄死条件表**：partition.rs（`get_tool_target`/`is_write_tool` 旧名臂删除，门禁后仅 write_file/edit_file 可达写判断）；tool_cache.rs 默认 TTL/不缓存表（read/grep/glob/search_codebase/delete_file/execute/git_* 等永不命中的键删除，补 read_tool_result TTL 与 edit_file 不缓存项）；headless.rs Fast 模式跳过表（count_lines/get_file_info/symbol_search 全为死名，检查块永不触发，整段删除）；CLI `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 过滤列表清理 `list_ollama_models` 死名。
+  - **收窄死条件表**：partition.rs（`get_tool_target`/`is_write_tool` 旧名臂删除，门禁后仅 write_file/edit_file 可达写判断）；tool_cache.rs 默认 TTL/不缓存表（read/grep/glob/search_codebase/delete_file/execute/git\_* 等永不命中的键删除，补 read_tool_result TTL 与 edit_file 不缓存项）；headless.rs Fast 模式跳过表（count_lines/get_file_info/symbol_search 全为死名，检查块永不触发，整段删除）；CLI `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 过滤列表清理 `list_ollama_models` 死名。
   - **有意保留（避免误伤）**：agent.rs `build_operation_request` 沙箱风险分类表保留 delete_file/multi_edit 等防御性臂（输入虽经 resolve 改写，但安全分类器漏映射即跳过检查，保守保留无害）；file_activity/MUTATING_TOOL_NAMES 等历史回放数据面分类表不动（旧会话重放仍会遇到旧工具名）。
   - **文档同步**：README「60+ 内置工具/Git 写操作/行级批量编辑/Repository Map」等过期特性描述更新为现行 13 核心 + 按需注册；ARCHITECTURE cncoder-tools 模块列表更新（hashline 已不存在）。
   - **验证**：workspace `cargo check` 零警告；全量测试绿（cncoder-core 2021 / cncoder-tools 316 含 3 项新增 / gui 28 / cli 46 / server 31 等，共 13000+ 断言 0 失败）。
 
 ## [CLI/GUI 1.0.405] - 2026-09-29
+
 
 ### Summary of changes
 
@@ -204,7 +188,6 @@
   - **其他同步**：`run_command` 描述与工具指南改写（文件删除/移动/复制走本工具，不再引用已下线的专用工具名）；`suggest_tool_names` 别名表（rm/rename/move 等 → run_command）；「环境纠错」提示不再建议已下线的 move_file/copy_file/delete_file。
   - **收尾清理（零行为变化）**：is_write_operation/extract_affected_files 删除约 15 个已下线工具名的不可达枚举臂（入口 resolve_tool_name 改名在前、registry 门禁在后，永不匹配）；删除不可达的 undo_edit execute() 特殊分支、execute_undo_edit 方法及其 2 项测试（`/undo` 斜杠命令走 `undo_last()` 公开方法，撤销栈本身与既有 undo 测试不受影响）；types.rs tool_aliases 删除以已死规范名为键的别名臂（仅权限规则匹配使用，入参均为门禁后规范名）；crates/config.toml 删除 delete_file/move_file/undo_edit 三条死权限项（后台三工具的既有权限项保留生效）；同步修正 registry.rs 注释与工具计数。
   - **验证**：cncoder-tools 全绿，cncoder-core 全绿（含修正计数后的 test_all_builtin_tools_registered / test_session_tools_on_demand：默认 13、GUI 按需 15），workspace `cargo check` 通过。
-
 - **优化：内置工具深度精简审核（第二轮）——沿「少而精、正交、可组合、按需加载」对全部工具逐条做替代性对比，并经两个独立子代理交叉验证；默认注册集 13 → 12，GUI 按需面 12 + 3 = 15；另清理约 1.2 万行零引用死代码与一处「空广告」工具提示**。
   - **`run_subagents_parallel` 改为按需注册（默认集减少 1）**：审核发现该工具与上一轮会话工具属同一类「注册即必败」缺陷——真正执行在 agent 层 `SubagentManager`（agent.rs 拦截分派），tools crate 内只有「子代理管理器未初始化」失败存根；而 `set_subagent_manager` 全仓仅 GUI 一个调用点（provider 已配置时），CLI/server/headless 从未接线，却经 `registry.visible_to_llm()` 把工具 schema 下发给模型，模型调用必然失败。替代性对比结论：它是不可用 shell/文件工具组合替代的编排原语（合成自增任务 ID、预算 80% 上下文、分批/限流/汇总），故不下线能力，而是收敛注册面：新增幂等 `ToolRegistry::register_subagent_tools()`，GUI 启动路径在 SubagentManager 创建成功后注册、设置热更新重建 manager 后补注册（下一个会话的工具快照即生效）；CLI/server/headless 不再暴露必败工具（并行提示 PARALLEL_SUBAGENT_HINT 本就按 `manager.is_some()` 门控，无提示回归）。CLI 侧 `cncoder worker` 基建（subagent_worker.rs）保留，未来接线 manager 后调用同一注册方法即可恢复暴露。
   - **保留裁决（用户点名项的对比结论）**：`list_directory` 不以 `ls`/`dir` 替代——① 零审批（list_directory=Low 可并行自动执行；run_command=High，recommended 模式逐次审批且静态门不可降级）；② resolve_path 沙箱（非 full 模式根外绝对路径硬拒绝，shell 可逃逸）；③ 跨平台一套语义（Unix ls 默认不显点文件、Windows pwsh 输出表格）；④ 递归深度 32 防环、1500 条上限、8000 字符智能截断、[SKIP] 容错、零参默认项目根。`list_sessions`/`read_session_history` 不以 list_directory/read_file 替代——会话存于 `~/.cncoder/sessions/`（项目根外，默认沙箱不可达，只有 High 审批 shell 能逃逸），且需要标题/时间/消息条数元数据、messages/events 双账本（events 保留压缩前原文）、角色过滤、分页、跨会话 fallback、120K 截断。`read_tool_result`（进程内按 tool_call_id 索引的截断结果分页，文件 FS 无法表达）、`web_search`（Bing→DDG 降级 + HTML 清洗，curl 不可替代）、`todo_write`（agent 进度条权威数据源）、后台三工具（合成 ID + 进程树终止，shell kill 杀不净）均维持保留。
@@ -213,7 +196,6 @@
   - **Schema 与配置对齐**：list_sessions schema 删除实现从未接收的 `offset` 参数（limit 默认值文案 20→10 对齐执行器）；read_session_history schema 补暴露执行器已实现但未声明的 `max_fallback_sessions`（跨会话回溯上限，默认 3）；crates/config.toml `[agent.tool_permissions]` 由 127 条收敛为 39 条真实可达工具（12 默认内置 + 3 GUI 按需 + 4 元工具 + 20 外部 MCP 示例），删除 47 个不可达工具名、32 个 resolve_tool_name 改写旧名、11 个内置 MCP 死项及本就不存在的 load_skill；该表为 `#[serde(default)]` 且值全为默认 "auto"，删行零行为影响。
   - **最终工具面**：CLI/server/headless 默认 12 个（8 核心 + read_tool_result + 后台三工具）；GUI 12 + 会话 2 + 子代理 1 = 15；另有 agent 层元工具 task/ask_user/list_available_tools/list_mcp_servers 4 个（不进注册表）。集成测试计数与规范名测试同步更新（默认 12、按需后 15）。
   - **验证**：cncoder-tools lib 313（删除的 13 个孤儿模块自带约 335 项自测试随之移除，648→313）+ 集成 53 全绿；cncoder-core lib 2035、集成 59 全绿（task 边界 2 项回归按 GUI 真实装配补 register_subagent_tools）；cncoder-plugins 181 全绿；cli/server/evals/sandbox/plugins 及 cncoder-gui `cargo check` 通过，零警告。
-
 - **优化：第二轮删除安全复查 + 两个遗留点落地（CLI 子代理接线、web_fetch 恢复）——默认注册集 12 → 13**。
   - **近 2 万行删除的复查结论（双独立子代理交叉验证 + 人工核查）**：① Rust 面——14 个被删文件（builtin_mcp + 13 个孤儿模块）的模块路径与公开符号在全 workspace（含 tests/benches/examples/build.rs）零真实残留；`cncoder_core::batch::BatchExecutor` 是 core crate 自有独立实现，与已删 tools::batch 无关；CLI `--batch` 的 worktree 直接用 tokio::fs 建目录，不依赖已删 WorktreeManager；fuzzy 匹配能力以内联 `collect_fuzzy_match_lines` 存活。② 前端/非 Rust 面——FileTree.tsx 的 `invoke("delete_file")`/`invoke("rename_file")` 调用的是**独立存活的 Tauri 命令**（lib.rs:4458/4479 定义、invoke_handler 注册），与下线的同名模型工具不是同一主体，文件树删除/重命名功能正常；Editor/FileTree 中对 delete_file/move_file/copy_file 工具事件的归类分支用于**历史会话记录重放**，保留。③ 依赖面复查发现并清理 2 处死依赖：`pdf-extract`（pdf.rs 已删，生产零引用）从 cncoder-tools 依赖移除；`uuid` 仅 uri_resolver 的 2 个测试使用，由 [dependencies] 移至 [dev-dependencies]；其余依赖逐一核实存活（sha2→read_file 行哈希、base64→ImageContent、chrono→MCP 缓存、jsonschema/urlencoding/glob/regex 均有真实调用）。
   - **CLI 接线 SubagentManager（落地遗留点 1）**：ReplSession 新增 subagent_manager 字段，provider 可用时经新增的 `create_subagent_manager()`（router 解析 provider → 幂等 `register_subagent_tools()` → `SubagentManager::new`）创建并注入；三个 AgentLoop 创建点全覆盖——启动、`/model` 切换与配置变更后的 rebuild_agent_loop、`/sessions load` 会话恢复（后两者重建引擎后重新注入同一 manager，注册表层共享无需重注册）；`--batch` 批量任务的每个独立 AgentLoop（clone_isolated 共享注册表）同样绑定独立 manager。**server/headless 刻意不接**：二者是手写推理-工具循环（无 AgentLoop 的 manager 拦截层），接线需复制 agent.rs 的并行分派逻辑，风险大于收益，按「不注册即不发布必败 schema」原则保持 12（现 13）个默认工具。
@@ -230,17 +212,15 @@
   - 修复：前端重放路径不再用当前时间兜底（user/assistant 缺真实时间时保持 `undefined`），回填函数**只补缺失项、已有事件真实 `created_at` 的项原样保留**（含对象引用，不参与 messages 匹配消耗），messages 也匹配不到时仅回落到跨重开稳定的会话创建时间，绝不写入重开时刻；顺手修正了旧代码 `matchIn(...) ?? nextUnused(...)` 中 `-1 ?? x` 永不触发顺序兜底的隐患。
   - 后端纵深修复：`ChatMessage` 的 6 个构造器（user/system/assistant/assistant_with_tools/tool_result/user_multimodal）创建时写入真实 Unix 秒并随会话持久化，新会话消息时间直接落盘。**缓存安全**：该字段从不进入发往模型的协议 JSON（OpenAI 请求由 `openai_one_message` 手工构造，显式只含 role/content/tool_calls 等协议字段），对 prompt 前缀缓存命中率零影响。
   - **测试**：新增/改写 5 项前端回归（压缩后 messages 错配不得覆盖事件真实时间、缺 `created_at` 旧会话才回填、重放缺时间保持 undefined、created_at 透传与跨重放一致、inference_complete 时间透传），前端 320 项全绿，tsc 零错误。
-
 - **Bugfix：彻底修复 edit_file「缩进无关匹配找到多处」工具错误的死循环**（最新会话 282 次工具调用中该错误连续出现 2 次）。
   - 根因 1：精确匹配多命中分支早已支持 `start_line` ±5 行窗口消歧，但缩进无关（normalize_whitespace）多命中分支**直接报错、完全没实现 `start_line` 消歧**；错误提示却引导模型"使用 start_line 参数"——模型照做后仍报同样错误，是一条死路。现 fuzzy 多命中在提供 `start_line` 时复用窗口逻辑（利用规范化逐行独立、行边界切片与全文件规范化逐字节一致的性质），窗口内唯一命中即映射回原文精确替换；窗口内 0 处或仍多处时给出明确计数；未提供 `start_line` 时错误中直接列出全部匹配所在行号，模型可一次传对行号。
   - 根因 2：错误分类器 `ToolErrorClass::from_error_message` 的 EditConflict 关键词（"多处匹配/处匹配/不唯一"）匹配不到实际文案"缩进无关匹配找到 2 处，请…"（"处"与"匹配"不连续），错误被误判为 Unknown → `recoverable=false`，模型无法走自我纠正路径、前端也按不可恢复错误升级展示。现补齐"缩进无关匹配""处缩进"等关键词，edit_file 与 multi_edit 的同类文案均正确归类为可恢复的 EditConflict。
   - read_file 路径幻觉、edit_file 偶发漏传参数各 1 次失败经分析属模型侧偶发、工具报错行为正常，未改动。
   - **测试**：新增 Rust 回归（fuzzy 两处命中 + start_line 分别精确命中 alpha/beta、窗口 0 处报错含行号、无 start_line 报错列出 `匹配所在行: 2, 14`；4 条实际错误文案全部归类 EditConflict 且 recoverable=true）。
-
 - **重构：清理执行器中「模型不可达」的编辑族死代码**（约 2360 行）。
   - 背景：内置工具只有 `register_builtin_tools` 一个注册入口（注册 13 个），但执行器 `match_tool_and_execute_inner` 里还保留约 60 个从未注册的 `execute_*` 分支；非 MCP/非自定义工具在 `execute()` 主流程强制 registry 查找，未注册工具必然 ToolNotFound，这些分支生产路径永不执行。旧名经 `resolve_tool_name` 统一重写（multi_edit/insert_at_line/replace_lines/hash_edit/apply_patch 等 → edit_file），模型同样无法触达。
   - 本版先清理边界最清晰的**编辑族 5 个工具**：multi_edit、multi_file_edit、insert_at_line、replace_lines、syntax_aware_edit——删除其执行实现（14 个函数，含 prepare/normalize_edits_arg、rename_symbol、add/remove_unused_imports 等专属辅助）、inner dispatch 分支、capture_undo_action 专属撤销 arm 及 36 个专属测试；保留 edit_file 实际依赖的交错存活辅助（normalize_whitespace、map_fuzzy_pos_to_original、collect_match_contexts 等）。
-  - 有意保留：`resolve_tool_name` 的旧名→edit_file 重定向（模型发旧名时的兼容兜底，属有用代码）；is_write_operation/extract_affected_files 等跨工具防御性分类表（纯字符串枚举、无执行逻辑，且表内另混有约 50 个其他批次下线工具名，将与 git_*/run_python/web_fetch/事务/安装类等剩余死分支在后续专项版本统一清理，避免半清理造成不一致）。
+  - 有意保留：`resolve_tool_name` 的旧名→edit_file 重定向（模型发旧名时的兼容兜底，属有用代码）；is_write_operation/extract_affected_files 等跨工具防御性分类表（纯字符串枚举、无执行逻辑，且表内另混有约 50 个其他批次下线工具名，将与 git\_*/run_python/web_fetch/事务/安装类等剩余死分支在后续专项版本统一清理，避免半清理造成不一致）。
   - **验证**：cncoder-tools 测试 777 → 741（恰好减少删除的 36 项），workspace 全量 lib 测试（core 2039 / models 252 / tools 741 / gui 28 等）全绿，零编译错误零新增警告。
 
 ## [GUI 1.0.403] - 2026-09-28
@@ -249,7 +229,7 @@
 
 - **Bugfix：修复任务完成后在聊天记录中上下滚动时，同一用户消息气泡无限重复出现、右侧轮次圆点定位失效的问题**（关闭重开窗口可临时恢复）。
   - 根因：每轮任务完成后，task_summary 文件变更卡片会被「移动到列表末尾」逻辑搬到新位置，但对象保留着**旧下标盖的 `_id`**（如 `m423`）；新一轮的用户消息填入卡片腾空的旧下标后又被盖上同一个 `m423`，导致显示列表中出现两个完全相同的 Virtuoso key。React/Virtuoso 对重复 key 的行在滚动窗口回收复用时协调错乱，表现为视口内同一条消息渲染成无数个副本、行偏移测量缓存损坏（scrollHeight 反复跳动），依赖行索引的圆点导航随之全部失准；重启后因事件一次性重放重建（盖戳发生在最终定序之后）才暂时正常。
-  - 修复：`stampStableIds` 增加**列表内 _id 唯一性保证**——新项与保留旧戳的项撞号时新项顺延 `m<i>#n`；若检测到旧项之间已经撞号（升级前已损坏的内存状态），后出现者同样改号，下一次消息转换即自愈，无需重启。task_summary 卡片本身的既有单卡跟随行为保持不变。
+  - 修复：`stampStableIds` 增加**列表内 \_id 唯一性保证**——新项与保留旧戳的项撞号时新项顺延 `m<i>#n`；若检测到旧项之间已经撞号（升级前已损坏的内存状态），后出现者同样改号，下一次消息转换即自愈，无需重启。task_summary 卡片本身的既有单卡跟随行为保持不变。
   - **CDP 实测**：在 400+ 项长会话中复现撞键（任务后 user 与 task_summary 同为 `m423`），修复后连续多轮增量追加的全部 key 唯一。
   - **测试**：新增 3 项回归测试（卡片搬家撞键、旧损坏状态自愈、多轮 appendEvents 端到端 key 唯一），前端 317 项测试全绿，tsc 零错误。
 
@@ -259,7 +239,6 @@
 
 - **Bugfix：修复「折叠完成任务过程」折叠条点击后无法展开/收起的问题**。
   - 根因：`MessageItem = memo(...)` 的自定义 props 比较器漏比 `processExpanded`。点击折叠条后展开状态（`expandedProcessIds`）确实更新，但因其余 props 引用未变，memo 判定相等跳过重渲染，折叠条永远不响应点击。比较器补齐该字段后展开/收起即时生效；任务进行中最新轮实时平铺、完成后自动折叠、展开态滚动查看与右侧轮次圆点导航均经 CDP 实测验证。
-
 - **优化：输入前缀缓存（prompt prefix caching）命中率精细治理**（参考 Pi 项目，针对 OpenAI 兼容协议自动前缀缓存；实测主用网关 agnes 已能返回 `cached_tokens`，二级请求命中正常）。
   - **修复第 1 层工具结果预算截断的非幂等**：旧实现截断后「切点 + 中文标记」总长度必然再次超过预算，而每轮构建 prompt 都会对全部历史 tool 消息重放压缩——于是同一条已截断消息每轮被再次截断（真实内容逐轮被侵蚀、标记里的字节数逐轮变化），该消息字节每轮都变，其之后全部历史的前缀缓存逐轮击穿。现按「预算 − 标记预留」切分保证结果不超过预算，并识别截断标记对历史消息字节冻结；v1.0.401 及更早产生的旧截断消息同样被识别冻结。
   - **修复第 3 层微压缩的非幂等**：① 软裁剪（2KB-12KB 保留头尾各 1536）产物下一轮仍落在软裁剪区间，标记中「中间 N 字符」随上轮长度变化（实测日志每轮出现「微压缩 2 字符」改写）→ 每轮字节变化击穿缓存；② 硬截断（>12KB）产物约 9KB，下一轮落入软裁剪区间被二次压缩到约 3KB，超出设计意图持续丢失信息。现两类产物均带不动点标记，再次构建原样返回。
@@ -287,7 +266,7 @@
   - **转录与重放**：`TranscriptEventKind`（InferenceStart/Token/InferenceComplete/ToolCall/ToolResult/Done/Error）从 AgentStreamEvent 投影；`Transcript` JSONL 写出/读回，指标为纯函数复算（重放一致）。
   - **指标/报告**：成功率、推理步数、输入/输出/总 token、工具错误率、耗时；`EvalReport` JSON + Markdown 渲染；`examples/run_offline` 断言失败退出码 1（CI 门禁语义），`examples/live_smoke` 默认跳过、仅 `CNCODER_EVAL_LIVE=1` + 环境变量配置真实端点时触网。
   - **内置任务集**：`fs-create-then-read`（建文件→读回）与 `fs-tool-failure-recovery`（读不存在文件失败→创建恢复，工具错误率 50%）；实测 3 步/520 token、3 步/450 token。
-  - **CI**：ci.yml 增加 `workflow_dispatch` 触发、`evals` 离线门禁 job（随 PR/push 运行）与 `evals-live` 手动 job（仅 workflow_dispatch，读 CNCODER_EVAL_* secrets）。
+  - **CI**：ci.yml 增加 `workflow_dispatch` 触发、`evals` 离线门禁 job（随 PR/push 运行）与 `evals-live` 手动 job（仅 workflow_dispatch，读 CNCODER_EVAL\_* secrets）。
   - **测试**：4 项 harness 契约测试（任务集全过且 5 指标齐备、JSONL 重放复算一致、断言失败明确标注不 panic、脚本耗尽明确错误不 panic），全绿；clippy `-D warnings` 零警告、fmt clean。
 
 ## [CLI/GUI 1.0.399] - 2026-09-27
@@ -344,7 +323,7 @@
 
 - **彻底修复 read_file/edit_file 被 Doom Loop 反复误拒事故：长会话中 11 次「工具权限不足：检测到 Doom Loop」拒绝经取证 100% 为误判**（会话取证 `session_202609270933051820000.json`：9 次 read_file、2 次 edit_file 被拦，参数各不相同——如读同一文件 `offset:8300,limit:200` 与 `offset:10281,limit:100` 两个不同区段被判「相同参数重复 3 次」，同轮并行发出的两个区段读取还会互相计数；对同一文件 old_str/new_str 完全不同的连续编辑同样被拦）。
   - **根因（Executor/Agent 双层同一缺陷）**：判重身份键只保留归一化路径，丢弃全部区分参数。Executor 层 `normalize_tool_identity` 键为 `tool:<路径>`，Agent 层两处手工签名只拼 `file_path`，read_file 的 offset/limit、edit_file 的 old_str/new_str/intent、write_file 的 content 全部丢失。
-  - **身份键重写**：统一为 `<工具>:<归一化目标>[:<16位区分参数指纹>]`——路径仍做正反斜杠/相对绝对/盘符大小写/`.`..` 冗余段归一（防书写变体绕过），其余参数剔除目标字段与 null 后按键名排序哈希（JSON 键序无关），无区分参数时省略指纹段保持旧形态；command 只折叠空白不做路径归一（`cargo test foo` 与 `cargo test bar` 必须区分）。Agent 层并发批/串行执行/连续失败计数三处全部改用同一身份函数，两层检测口径一致。
+  - **身份键重写**：统一为 `<工具>:<归一化目标>[:<16位区分参数指纹>]`——路径仍做正反斜杠/相对绝对/盘符大小写/`.`..` 冗余段归一（防书写变体绕过），其余参数剔除目标字段与 null 后按键名排序哈希（JSON 键序无关），无区分参数时省略指纹段保持旧形态；command 只折叠空白不做路径归一（`cargo test foo`与`cargo test bar\` 必须区分）。Agent 层并发批/串行执行/连续失败计数三处全部改用同一身份函数，两层检测口径一致。
   - **只读 churn 检测防绕过**：`find_readonly_churn` 原先按首个冒号切出目标，指纹段与 Windows 盘符冒号会让「同文件反复翻页读」拆成多个目标、检测永不命中；新增右端 16 位 hex 指纹剥离，按「工具+归一化目标」聚合，盘符冒号原样保留；注入给模型的收敛提示只展示可读路径。
   - **修 Doom Loop 批准后二次被拒**：执行期 Doom Loop 拦截此前走通用权限弹窗通道，批准后既不清 Executor 判重历史也不加运行时豁免，工具重跑必被再次拒绝。现识别 Doom Loop 拒绝（剥掉误导性的「工具权限不足：」前缀——这不是文件系统权限问题）并转入专用审批分支：批准即清历史 + runtime_overrides 放行 + 临时批准随轮次清理；同批混有沙箱真实拒绝时自动降级为通用审批，防止借豁免绕过安全检查。
   - **修 edit_file 错误提示 `{path}` 占位符未替换**：old_str 匹配失败的引导文案用 `push_str` 写死 `read_file(file_path="{path}")`，模型会照抄字面量去读不存在的文件，失败后再读、直接形成恶性循环；两处分支均改为填入真实路径。
@@ -435,7 +414,7 @@
 - **新增"输出异常检测 + 自动恢复"防线**（`detect_output_anomaly`，最多自动恢复 2 次）：①**伪造系统提醒**（fake_reminder）——输出含 `<system-reminder` 等系统标记、剥除标记块后正文不足 30 个非空白字符，判定为复读系统文案而非真实作答，拦截后注入纠正提示重新推理；②**系统提示词回显**（prompt_echo）——输出命中"你是 CnCoder"指纹、`tool_usage_guidelines`/`<skills_metadata>`/`## CodeGraph`/`Session context` 等提示词独有标记之一且全文超过 600 字符，判定模型把系统提示词整段抄回（9/22 故障切换后弱模型回显 1.5 万字符旧提示词即属此类），同样拦截恢复，不再把内部提示词泄漏给用户。新增 6 个回归测试。
 - **修复工具调用被 Schema/预过滤层拒绝导致的失败循环**：
   - **MCP 工具被模型私自加参即整调用失败**：模型给 Playwright 等 MCP 工具附加臆想参数（如 `intent`）时，服务端 schema 若声明 `additionalProperties:false` 会直接拒绝整个调用。现执行层在调用前自动剥离 schema 未声明的顶层字段（仅在显式禁止额外属性时生效，schema 宽松的服务器不受影响），调用正常进行。新增 4 个回归测试。
-  - **废弃/别名工具名在 Agent 预过滤层被硬拒**：建立唯一权威别名表 `resolve_tool_name`（grep_search/search_content/find/search_in_file→search_files，apply_patch/multi_edit/insert_at_line→edit_file，create_file→write_file，copy_file/create_directory/run_python/run_javascript/git_*→run_command，web_fetch→web_search，search_session_history→read_session_history，及大小写/分隔符变体），入口处直接重写到现存工具并真实执行，模型无需自我纠正一轮；未收录的纯臆造名仍返回"工具不存在 + 相似工具建议 + 不要臆造"硬反馈，纠错建议表同步补齐 task→run_subagents_parallel、web_fetch→web_search 等确定性映射。
+  - **废弃/别名工具名在 Agent 预过滤层被硬拒**：建立唯一权威别名表 `resolve_tool_name`（grep_search/search_content/find/search_in_file→search_files，apply_patch/multi_edit/insert_at_line→edit_file，create_file→write_file，copy_file/create_directory/run_python/run_javascript/git\_*→run_command，web_fetch→web_search，search_session_history→read_session_history，及大小写/分隔符变体），入口处直接重写到现存工具并真实执行，模型无需自我纠正一轮；未收录的纯臆造名仍返回"工具不存在 + 相似工具建议 + 不要臆造"硬反馈，纠错建议表同步补齐 task→run_subagents_parallel、web_fetch→web_search 等确定性映射。
 - **彻底清除已删除的 CodeGraph 残留指令**：Agent/子代理提示词、上下文剪枝保护名单、工具意图日志/上下文选择器注释、`crates/config.toml` 中的 codegraph 配置行全部清理——模型看到的提示词与 13 个真实注册工具严格一致，不再出现"按 CodeGraph 章节操作"这类指向已删功能的指令（GUI 内部非模型可见的符号索引命名保留）。
 - **修复 ask_user 暂停-恢复机制在工具表收窄后整体失效**：ask_user、list_available_tools、list_mcp_servers 是 AgentLoop/执行器直接处理的元工具（不在 ToolRegistry），但决策层 InvalidTool 过滤只豁免了 task，注册表收窄后 ask_user 在决策阶段被判"工具不存在"，暂停等待用户输入的分支永远走不到（此即 CHANGELOG v1.0.387/v1.0.384 记载的历史遗留失败 `test_run_ask_user_pause_and_resume` 的真实根因，本次修复并转为常驻回归）。
 - **顺带修复两个被陈旧测试暴露的真实 bug**：①`move_file` 注册 schema 的权威参数名是 `target`，处理器却只认 `destination/dst`，模型按 schema 传参必然失败——现 `target`（首选）/`destination/dst/to` 均接受，`source` 侧补 `from` 别名；②`git_log` 的 git 英文报错友好转换原本只在执行器包装层对 `git_` 前缀工具名生效，直调路径拿到的是 raw git 输出，现转换下沉进处理器本身。
@@ -555,51 +534,48 @@
 - **自动更新引导脚本加固 v2**（v1.0.377 → v1.0.378）
   - 新增：旧进程死透后等文件句柄释放的轮询（最多 30 次 × 1s = 30 秒）——NSIS 刚启动就遇到文件被锁会报错退出，这是最后一道防线
   - 新增：NSIS 退出后额外等 3 秒让它 release 清理中的文件
-  - 新增：所有阶段写更细粒度的日志（[1][2][4][5] 编号），下次再失败一眼看出卡在哪步
+  - 新增：所有阶段写更细粒度的日志（\[1\]\[2\]\[4\]\[5] 编号），下次再失败一眼看出卡在哪步
   - 修正注释：/D= 必须用引号包围（CommandLineToArgvW 会自动剥离引号得到干净路径），v1.0.377 注释误导说不能加引号——实测验证引号才是对的
   - v1.0.377 已发布但尚未验证——本次是保守性加固，同时修正了 v1.0.377 里写反的注释
+
 ## [CLI/GUI 1.0.377] - 2026-09-23
 
 ### Summary of changes
 
 - **自动更新重启/安装不生效彻底修复**（v1.0.376 发布后用户反馈：APP 关掉了但没重启，手动重启后还是老版本）
-  - 现场勘验：v1.0.376 setup.exe 下载成功、引导脚本生成成功、NSIS 覆盖旧 exe 成功
-    （ProductVersion 已 = 1.0.376），但脚本最后几行（写成功标记 + 启动新版）根本没执行
+  - 现场勘验：v1.0.376 setup.exe 下载成功、引导脚本生成成功、NSIS 覆盖旧 exe 成功  
+    （ProductVersion 已 = 1.0.376），但脚本最后几行（写成功标记 + 启动新版）根本没执行  
     —— update_success.json / update_pending.json 都不存在
-  - 根因 1：引导脚本的 start "" /wait setup.exe 没带 /D=，NSIS 默认装到
-    %LOCALAPPDATA%\Programs\CnCoder\，而用户实际运行的是 D:\ProgramFiles\CnCoder\
+  - 根因 1：引导脚本的 start "" /wait setup.exe 没带 /D=，NSIS 默认装到  
+    %LOCALAPPDATA%\Programs\CnCoder\，而用户实际运行的是 D:\ProgramFiles\CnCoder  
     （便携版目录），导致"旧版看起来没变"——其实新版装到了别处
-  - 根因 2：脚本写成功标记 + 启动新版没加重试——NSIS 向导刚关闭时可能还在清理，
+  - 根因 2：脚本写成功标记 + 启动新版没加重试——NSIS 向导刚关闭时可能还在清理，  
     exe 短暂不可访问，if exist 就这么误判"安装失败"跳过后续
   - 修复 1：NSIS 加 /D=install_dir 锁目录——便携版和 NSIS 版都能正确覆盖原位置
   - 修复 2：启动新版加重试（最多 10 次 × 1s），同时用 enabledelayedexpansion
   - 修复 3：全程写 install_update_bootstrap.log 到 temp_dir，下次再失败看日志就知道卡在哪
+
 ## [CLI/GUI 1.0.376] - 2026-09-23
 
 ### Summary of changes
 
 - **根因修复**：任务完成/需要用户提问时没有系统通知 + 声音提醒（用户多次反馈）
-  - 根因：	auri-plugin-notification 的 plugin:notification|notify 在 Windows 上静默失败
-    （后端调了 toast 但 Windows 不弹气泡，AUMID 虽然设了 com.cncoder.app 但插件内部可能
-    对模板或图标有额外要求）。play_system_sound 仅用 powershell 5.1 播声音是 OK 的，
+  - 根因：	auri-plugin-notification 的 plugin:notification|notify 在 Windows 上静默失败  
+    （后端调了 toast 但 Windows 不弹气泡，AUMID 虽然设了 com.cncoder.app 但插件内部可能  
+    对模板或图标有额外要求）。play_system_sound 仅用 powershell 5.1 播声音是 OK 的，  
     但前端之前是两层调用——先调 playSound 再调 notify——两层都可能各自静默失败
-  - 修复：完全绕过 tauri-plugin-notification，新增后端统一命令 show_system_notification，
-    通过 PowerShell 内联脚本直接调 WinRT ToastNotificationManager.CreateToastNotifier
-    ('com.cncoder.app').Show(toast) + System.Media.SystemSounds 播提示音，一个命令搞定两件事。
+  - 修复：完全绕过 tauri-plugin-notification，新增后端统一命令 show_system_notification，  
+    通过 PowerShell 内联脚本直接调 WinRT ToastNotificationManager.CreateToastNotifier  
+    ('com.cncoder.app').Show(toast) + System.Media.SystemSounds 播提示音，一个命令搞定两件事。  
     前端 notification.ts 改为统一调这个命令。macOS/Linux 也做了跨平台 fallback
-  - 实测：PowerShell WinRT toast + System.Media 声音均工作正常，注册表里 com.cncoder.app
+  - 实测：PowerShell WinRT toast + System.Media 声音均工作正常，注册表里 com.cncoder.app  
     已被 Windows 正确识别
-  - 影响：任务完成（done 事件）、审批/提问（approval_required/permission_required 事件）
+  - 影响：任务完成（done 事件）、审批/提问（approval_required/permission_required 事件）  
     两种场景的系统通知 + 声音现在都能可靠触发# Changelog
 
 本文件记录 CnCoder 的版本变更历史。
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
-
-
-
-
-
 
 ## [CLI/GUI 1.0.374] - 2026-09-23
 
@@ -612,7 +588,7 @@
 
 ### Summary of changes
 
-并行子代理结果父代理可见性提升：单任务截断上限从 12000 → **16000 字符**。
+并行子代理结果父代理可见性提升：单任务截断上限从 12000 → **16000 字符**。  
 7 任务 × 16000 ≈ 112K，父代理 200K context 仍有 44% 余量。
 
 ## [CLI/GUI 1.0.372] - 2026-09-23
@@ -623,12 +599,12 @@
 
 - 🔄 **sanitize_tool_name 第 5 步：废弃工具名→现有工具重写**（实测 session：grep_search 被调 4 次全 ToolNotFound）
   - grep_search / search_content / grep → search_files
-  - git_diff / git_status / git_* → 
-un_command
-  - copy_file → 
-un_command
-  - search_session_history → 
-ead_session_history
+  - git_diff / git_status / git\_* →  
+    un_command
+  - copy_file →  
+    un_command
+  - search_session_history →  
+    ead_session_history
 - 🛠️ **collect_partial_findings 扩展为同时收集 tool_call 结果摘要**
   - 探索型子代理 80%+ 的发现藏在 run_command/search_files/read_file 等工具结果里
   - 此前只收 assistant 正文，触顶时 tool_result 全丢 → 父代理只能拿到"最后一分钟草草写的总结"
@@ -664,10 +640,10 @@ ead_session_history
 
 ### 用户体验
 
-| 场景 | 行为 |
-|------|------|
+| 场景          | 行为                       |
+| ----------- | ------------------------ |
 | 点当前窗口正在用的项目 | ⚠️ toast "当前项目已经在本窗口中打开" |
-| 点其他历史项目 | ✅ 新窗口进程启动，自动加载目标项目 |
+| 点其他历史项目     | ✅ 新窗口进程启动，自动加载目标项目       |
 
 ## [CLI/GUI 1.0.369] - 2026-09-23
 
@@ -680,8 +656,8 @@ ead_session_history
   - 删所有 registry register 块、dispatch arm、partition/types/agent 里的字符串引用
   - 别名映射 search_content → search_files、git_status → run_command
   - 净减 **2766 行**
-- ✨ **丰富 
-ead_session_history**：补齐 registry 参数 schema（scope/role_filter/from_offset/count/fallback），支持只读用户指令、只读助手总结、不用指定 session_id 自动 fallback
+- ✨ **丰富  
+  ead_session_history**：补齐 registry 参数 schema（scope/role_filter/from_offset/count/fallback），支持只读用户指令、只读助手总结、不用指定 session_id 自动 fallback
 - 🐛 **新增 sanitize_tool_name() 防止 ToolNotFound**：LLM 输出的 tool_call.name 常混入 HTML 标签残片（如 "git add -A\n</parameter"），execute() 入口统一清洗；6 个单元测试覆盖实测场景
 - 🧠 **系统提示词强化"先查清根因再动手"**：bug 修复强制先定位 root cause 再改代码；第一步通常是"定位根因"
 - 🧩 **修复第二窗口崩溃**：working_dir 用 %TEMP%\cncoder_second_instance 隔离；process lock retry + flush；directory walker MAX_WALK_DEPTH=128 + symlink 保护
@@ -699,6 +675,7 @@ read_file · write_file · edit_file · delete_file · move_file · list_directo
 默认只在 `todo_write` 标记 step 完成（boundary）时才触发 compaction。避免"任务半途中压缩导致挂起操作丢失"。
 
 **实现机制**：
+
 1. AgentLoopState 新增 5 个 boundary tracking 字段：`current_boundary_turns`（当前 boundary 内的 turn 数）、`completed_boundary_request_counts`（历史每个 boundary 的 turn 数，Pi 叫 `completedBoundaryRequestCounts`）、`pending_boundary`（等待消费的 boundary 信号）、`last_todos_json`（上一轮 todos statuses snapshot，用于检测 completed 增量）、`plan_boundary_compaction_count`（已执行次数，区分 first vs subsequent）
 2. `sync_task_steps_from_todo_write` 末尾增加 boundary detection：对比本轮 vs 上轮 `completed` 状态数，有增量则设置 `pending_boundary = Some(delta)`，并把当前 boundary 的 turn 数 push 进历史
 3. `step_build_prompt` 里 `needs_compaction_for_messages` 检查重写为 plan-boundary gate：
@@ -708,6 +685,7 @@ read_file · write_file · edit_file · delete_file · move_file · list_directo
 4. 空转（compaction_no_reduction）时也消费 pending_boundary，让下一轮重新积累
 
 **与 Pi 原版的取舍**：
+
 - ✅ 保留：plan boundary 作为 compaction 唯一合法触发时机、window_protection 硬阈值、boundary request count 历史记录
 - ❌ 简化：去掉 Pi 那套完整 `decideCompaction` economics（breakeven requests / cache debt / firstCompaction scale / subsequent margin）——那套需要 provider 的 cacheWriteReadRatio 和更复杂的状态持久化，当前 cncoder 架构不支持
 - ❌ 简化：去掉 Pi 的 `agent_settled` hook + abort turn + post-compact reminder 自动注入——cncoder 的 compaction 是同步阻塞的（`handle_event(AgentEvent::CompactionNeeded).await`），不需要 abort + 重进
@@ -743,13 +721,13 @@ executor.rs（run_then_run / execute_run_command 后处理 / extract_diagnostic_
 
 实现 Pi 式 `promptSnippet` + `promptGuidelines` 机制——让每个工具贡献一句话 + 2-3 条精简规则到系统提示词 Tier1。
 
-| 改动 | 文件 | 说明 |
-|------|------|------|
-| Tool 结构体加新字段 | types.rs | `system_prompt_snippet: Option<String>` + `usage_guidelines: Vec<String>` + `with_*` builder |
-| ToolRegistry 新方法 | registry.rs | `system_prompt_section()` 汇总所有工具贡献为 XML 标签化字符串 |
-| 6 个关键工具填指南 | registry.rs | read_file / write_file / edit_file / apply_patch / search_files / run_command / list_directory |
-| Tier1 注入 | context.rs | `PromptBuilder` 加 `tools_prompt_section` + `set_tools_prompt_section()` + `build_system_message_split()` 拼入 + `compute_static_hash()` 哈希 |
-| AgentLoop 初始化 | agent.rs | `AgentLoop::new()` 自动从 `executor.registry()` 取并注入 |
+| 改动               | 文件          | 说明                                                                                                                                       |
+| ---------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Tool 结构体加新字段     | types.rs    | `system_prompt_snippet: Option<String>` + `usage_guidelines: Vec<String>` + `with_*` builder                                             |
+| ToolRegistry 新方法 | registry.rs | `system_prompt_section()` 汇总所有工具贡献为 XML 标签化字符串                                                                                           |
+| 6 个关键工具填指南       | registry.rs | read_file / write_file / edit_file / apply_patch / search_files / run_command / list_directory                                           |
+| Tier1 注入         | context.rs  | `PromptBuilder` 加 `tools_prompt_section` + `set_tools_prompt_section()` + `build_system_message_split()` 拼入 + `compute_static_hash()` 哈希 |
+| AgentLoop 初始化    | agent.rs    | `AgentLoop::new()` 自动从 `executor.registry()` 取并注入                                                                                        |
 
 **为什么有价值**：把"edit 的 old_str 必须精确匹配"这类关键规则从 JSON schema 的 description 里抽到 Tier1 静态前缀里，模型更容易注意到。会话期间不变，不影响 cache 命中率。
 
@@ -765,14 +743,15 @@ executor.rs（run_then_run / execute_run_command 后处理 / extract_diagnostic_
 
 对比 Pi 的 12 条差异，本轮按 ROI 实现了 5 项（#3/#9/#11/#12，#5 已存在无需改，#6 已实现）。
 
-| Pi 改进点 | cncoder 改动 | 影响文件 |
-|----------|-------------|---------|
-| 工具输出双维度截断（`truncate.ts`: 2000 行 + 50KB） | 新增 `truncate_output_smart_v2()` + `TruncationResult` 元数据，bash stdout 改用双维度 | executor.rs |
-| Edit 参数 3 层 prepare（`edit.ts`: JSON string→array / single→array / legacy→迁移） | 新增 `prepare_edits_arg()` + `normalize_edits_value()`，修复 Opus 4.6/GLM-5.1 等模型的 edits 字段序列化错误 | executor.rs |
-| Grep 单行 500 字符截断（`truncate.ts`: `GREP_MAX_LINE_LENGTH=500`） | 新增 `truncate_grep_line()`，ripgrep 路径 + fallback 路径均应用 | executor.rs |
-| auto_compact 绝对 reserve（`compaction.ts`: `contextWindow - reserveTokens=2000`） | `should_auto_compact` 追加 `budget.used >= total_capacity.saturating_sub(2000)` 兜底检查，小窗口下避免压缩后立即溢出 | context.rs |
+| Pi 改进点                                                                         | cncoder 改动                                                                                       | 影响文件        |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------ | ----------- |
+| 工具输出双维度截断（`truncate.ts`: 2000 行 + 50KB）                                        | 新增 `truncate_output_smart_v2()` + `TruncationResult` 元数据，bash stdout 改用双维度                       | executor.rs |
+| Edit 参数 3 层 prepare（`edit.ts`: JSON string→array / single→array / legacy→迁移）   | 新增 `prepare_edits_arg()` + `normalize_edits_value()`，修复 Opus 4.6/GLM-5.1 等模型的 edits 字段序列化错误      | executor.rs |
+| Grep 单行 500 字符截断（`truncate.ts`: `GREP_MAX_LINE_LENGTH=500`）                    | 新增 `truncate_grep_line()`，ripgrep 路径 + fallback 路径均应用                                            | executor.rs |
+| auto_compact 绝对 reserve（`compaction.ts`: `contextWindow - reserveTokens=2000`） | `should_auto_compact` 追加 `budget.used >= total_capacity.saturating_sub(2000)` 兜底检查，小窗口下避免压缩后立即溢出 | context.rs  |
 
 **未改**：
+
 - #5 文件追踪 XML 结构化：cncoder compaction 已用 `<read-files>` / `<modified-files>` 标签化注入，无需追加
 - #6 compaction 中 tool_result 2000 字符截断：cncoder 已有 `TOOL_RESULT_MAX_CHARS=2000`
 - #10 promptSnippet/promptGuidelines：待规划（需要 Tool 结构体增字段 + build_system_message 拼入）
@@ -791,26 +770,28 @@ executor.rs（run_then_run / execute_run_command 后处理 / extract_diagnostic_
 
 **严格参照 Pi 的实现**（`packages/coding-agent/src/core/compaction/compaction.ts` 的 SUMMARIZATION_PROMPT / UPDATE_SUMMARIZATION_INSTRUCTIONS / completeSummarization / generateSummary）：
 
-| Pi 设计 | cncoder 对应 | 解决的问题 |
-|---------|-------------|-----------|
-| 固定格式 Goal/Constraints/Progress(Done/InProgress/Blocked)/Key Decisions/Next Steps/Critical Context | `build_compaction_prompt()` 的 initial_prompt 字符串 | 避免 LLM 自由发挥导致摘要结构混乱、后续续行模型"看不懂" |
-| 迭代式更新（UPDATE_SUMMARIZATION_INSTRUCTIONS）：有 previous summary 时 PRESERVE 旧内容 + ADD 新 + UPDATE Progress | `previous_summary` 存在时走 update_prompt 分支 | 避免每次从零生成丢失历史；增量更新 token 更省 |
-| 独立 LLM 请求：`system=summarizer` + `user=<conversation>...</conversation> + 指令`（不是原样重放对话历史） | `compact_with_llm` 构建的 2 条 ChatMessage 形态 | LLM 不会把对话历史当作待继续的会话来回复"哦让我接着做"，而是严格按 instructions 输出 summary |
-| `cacheRetention: "none"`（compaction 不污染 prompt cache） | 当前 cncoder provider 层尚未暴露 cacheRetention 选项，但通过**完全独立的 prompt 结构**（summarizer system + `<conversation>` user）确保与主请求的 Tier1/2/3 三层 prompt 不重合 | 避免一次性 compaction 请求挤占主请求的 prompt cache 空间 |
-| 安全检查：`finish_reason != "length"`（拒绝不完整摘要） | 代码中显式检查 `choice.finish_reason == "length"` 则 warn + 返回 Ok(false) | 防止 token cap 时截断的残缺摘要被保存 |
-| 安全检查：LLM 不应 tool_call（summary 任务是纯文本生成） | `ChatRequest { tools: None, ... }` | 防止 LLM 在摘要任务中尝试 tool_call |
-| `temperature: 0.0`（摘要要稳定可复现） | `temperature: Some(0.0)` | 同样的对话历史多次摘要应该输出一致，便于缓存对比 |
-| token 预算：`min(0.8 * reserveTokens, model.maxTokens)` | `min(0.8 * 20% * capacity, provider.max_output_tokens())` | 经济性，摘要预算合理 |
-| `serializeConversation`（把消息序列化成 role+content 纯文本，LLM 不会当作待继续会话） | `serialize_conversation_to_text()`：`[USER]... [ASSISTANT]... TOOL_CALL: name args=... [TOOL_RESULT] (tool=...)` | compaction 任务是"总结"不是"继续对话"，纯文本序列化避免 LLM 混淆 |
+| Pi 设计                                                                                                | cncoder 对应                                                                                                                                   | 解决的问题                                                        |
+| ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| 固定格式 Goal/Constraints/Progress(Done/InProgress/Blocked)/Key Decisions/Next Steps/Critical Context    | `build_compaction_prompt()` 的 initial_prompt 字符串                                                                                             | 避免 LLM 自由发挥导致摘要结构混乱、后续续行模型"看不懂"                              |
+| 迭代式更新（UPDATE_SUMMARIZATION_INSTRUCTIONS）：有 previous summary 时 PRESERVE 旧内容 + ADD 新 + UPDATE Progress | `previous_summary` 存在时走 update_prompt 分支                                                                                                     | 避免每次从零生成丢失历史；增量更新 token 更省                                   |
+| 独立 LLM 请求：`system=summarizer` + `user=<conversation>...</conversation> + 指令`（不是原样重放对话历史）             | `compact_with_llm` 构建的 2 条 ChatMessage 形态                                                                                                    | LLM 不会把对话历史当作待继续的会话来回复"哦让我接着做"，而是严格按 instructions 输出 summary |
+| `cacheRetention: "none"`（compaction 不污染 prompt cache）                                                | 当前 cncoder provider 层尚未暴露 cacheRetention 选项，但通过**完全独立的 prompt 结构**（summarizer system + `<conversation>` user）确保与主请求的 Tier1/2/3 三层 prompt 不重合 | 避免一次性 compaction 请求挤占主请求的 prompt cache 空间                    |
+| 安全检查：`finish_reason != "length"`（拒绝不完整摘要）                                                            | 代码中显式检查 `choice.finish_reason == "length"` 则 warn + 返回 Ok(false)                                                                             | 防止 token cap 时截断的残缺摘要被保存                                     |
+| 安全检查：LLM 不应 tool_call（summary 任务是纯文本生成）                                                              | `ChatRequest { tools: None, ... }`                                                                                                           | 防止 LLM 在摘要任务中尝试 tool_call                                    |
+| `temperature: 0.0`（摘要要稳定可复现）                                                                         | `temperature: Some(0.0)`                                                                                                                     | 同样的对话历史多次摘要应该输出一致，便于缓存对比                                     |
+| token 预算：`min(0.8 * reserveTokens, model.maxTokens)`                                                 | `min(0.8 * 20% * capacity, provider.max_output_tokens())`                                                                                    | 经济性，摘要预算合理                                                   |
+| `serializeConversation`（把消息序列化成 role+content 纯文本，LLM 不会当作待继续会话）                                      | `serialize_conversation_to_text()`：`[USER]... [ASSISTANT]... TOOL_CALL: name args=... [TOOL_RESULT] (tool=...)`                              | compaction 任务是"总结"不是"继续对话"，纯文本序列化避免 LLM 混淆                   |
 
 **改动文件**：`crates/cncoder-core/src/context.rs`（+3 个新函数 + `compact_with_llm` 完整实现 + 测试更新）
 
 **测试**：
+
 - ✅ `cargo check --workspace` 通过
 - ✅ 78 compaction 相关测试全过（更新了 2 个旧测试从"缓存对齐形态"改为"Pi 式独立请求形态"）
 - ✅ 完整套件 1918 passed / 1 预存在失败（通道 SendError，与 compaction 无关）
 
 **为什么这次能解决 "compaction makes model dumber"**：
+
 1. **固定格式**让后续续行模型有稳定的认知骨架（Goal → Progress → Key Decisions → Next Steps）
 2. **迭代式**让增量摘要不会丢失历史（"preserve all previous, add new" 比"从零生成"更安全）
 3. **独立请求**让 LLM 明确知道这是"总结任务"不是"继续对话"，不会跑偏
@@ -825,32 +806,33 @@ executor.rs（run_then_run / execute_run_command 后处理 / extract_diagnostic_
 
 ### 对比发现：已对齐的能力
 
-| 维度 | Pi 做法 | cncoder 实现 | 结论 |
-|------|---------|-------------|------|
-| **timestamp 稳定化** | Message 有 timestamp，但 API 层显式挑选字段剥离 | ChatMessage 所有构造器默认 timestamp_secs=None；Serialize skip_serializing_if=is_none | ✅ 已对齐（v1.0.351） |
-| **系统提示词日期** | 会话固定时间，非每次推理 Utc::now() | session_created_at.format("%Y-%m-%d")，注入 semi_parts | ✅ 已对齐 |
-| **System Prompt 分层** | XML tag sections（preamble/tools/rules/cwd...），独立可替换 | Tier1 静态前缀（compute_static_hash 检测）+ Tier2 半动态中段 + Tier3 动态后缀，三条独立 system 消息 | ✅ 架构等效 |
-| **增量构建** | buildSystemPromptSections + diff sections | build_system_message_incremental + last_system_build 缓存 | ✅ 等效 |
-| **Tier1 变化检测** | （Pi 隐式通过 sections diff） | compute_static_hash() 哈希检测，不变跳过重建 | ✅ 更显式 |
-| **本地缓存** | 无（纯 provider 端） | PromptCache::with_default_dir(100) | ✅ cncoder 额外多一层 |
-| **keepRecentTokens 策略** | 默认 20k token 倒序累积确定 cut point | TokenBudget RECENT_TAIL_BUDGET_RATIO 预算制 verbatim tail | ✅ 等效 |
+| 维度                      | Pi 做法                                               | cncoder 实现                                                                    | 结论              |
+| ----------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------- | --------------- |
+| **timestamp 稳定化**       | Message 有 timestamp，但 API 层显式挑选字段剥离                 | ChatMessage 所有构造器默认 timestamp_secs=None；Serialize skip_serializing_if=is_none | ✅ 已对齐（v1.0.351） |
+| **系统提示词日期**             | 会话固定时间，非每次推理 Utc::now()                             | session_created_at.format("%Y-%m-%d")，注入 semi_parts                           | ✅ 已对齐           |
+| **System Prompt 分层**    | XML tag sections（preamble/tools/rules/cwd...），独立可替换 | Tier1 静态前缀（compute_static_hash 检测）+ Tier2 半动态中段 + Tier3 动态后缀，三条独立 system 消息   | ✅ 架构等效          |
+| **增量构建**                | buildSystemPromptSections + diff sections           | build_system_message_incremental + last_system_build 缓存                       | ✅ 等效            |
+| **Tier1 变化检测**          | （Pi 隐式通过 sections diff）                             | compute_static_hash() 哈希检测，不变跳过重建                                             | ✅ 更显式           |
+| **本地缓存**                | 无（纯 provider 端）                                     | PromptCache::with_default_dir(100)                                            | ✅ cncoder 额外多一层 |
+| **keepRecentTokens 策略** | 默认 20k token 倒序累积确定 cut point                       | TokenBudget RECENT_TAIL_BUDGET_RATIO 预算制 verbatim tail                        | ✅ 等效            |
 
 ---
 
 ### 对比发现：存在差距（留给后续迭代）
 
-| 维度 | Pi 实现 | cncoder 现状 | 差距规模 | 落地难度 |
-|------|---------|-------------|---------|---------|
-| **Compaction LLM 结构化摘要** | ✅ 固定格式（Goal/Progress/Key Decisions）+ 迭代式更新（UPDATE_SUMMARIZATION_INSTRUCTIONS）+ `cacheRetention: "none"` 一次性 | **DISABLED**！compact_with_llm 直接返回 Ok(false)，只有规则式微压缩 + assemble_prepared_digest_summary 预生成摘要拼装 | 大 | 极高（重新实现 LLM compaction 引擎） |
-| **Cache Warmer 主动刷新** | ✅ prompt cache TTL 90% 时发 maxTokens:1 刷新；经济性决策 continuationProbability * missCost - warmCost ≥ $0.05 | 完全没有 | 大 | 高（需要 provider API 支持 + 定时器 + 成本模型） |
-| **Compaction 请求 cacheRetention** | compaction 请求显式设 `cacheRetention: "none"`（一次性，不污染 prompt cache） | 未区分，所有请求同样处理 | 中 | 中低（provider 层加选项透传） |
-| **CompactionEntry 文件跟踪** | details.readFiles + details.modifiedFiles 累积追踪 | cncoder-core 有 auto_compact_threshold 但 compaction 记录格式不同 | 小 | 低 |
+| 维度                               | Pi 实现                                                                                                       | cncoder 现状                                                                                       | 差距规模 | 落地难度                               |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ---- | ---------------------------------- |
+| **Compaction LLM 结构化摘要**         | ✅ 固定格式（Goal/Progress/Key Decisions）+ 迭代式更新（UPDATE_SUMMARIZATION_INSTRUCTIONS）+ `cacheRetention: "none"` 一次性 | **DISABLED**！compact_with_llm 直接返回 Ok(false)，只有规则式微压缩 + assemble_prepared_digest_summary 预生成摘要拼装 | 大    | 极高（重新实现 LLM compaction 引擎）         |
+| **Cache Warmer 主动刷新**            | ✅ prompt cache TTL 90% 时发 maxTokens:1 刷新；经济性决策 continuationProbability * missCost - warmCost ≥ $0.05        | 完全没有                                                                                             | 大    | 高（需要 provider API 支持 + 定时器 + 成本模型） |
+| **Compaction 请求 cacheRetention** | compaction 请求显式设 `cacheRetention: "none"`（一次性，不污染 prompt cache）                                             | 未区分，所有请求同样处理                                                                                     | 中    | 中低（provider 层加选项透传）                |
+| **CompactionEntry 文件跟踪**         | details.readFiles + details.modifiedFiles 累积追踪                                                              | cncoder-core 有 auto_compact_threshold 但 compaction 记录格式不同                                        | 小    | 低                                  |
 
 ---
 
 ### Pi Compaction 核心机制详解（摘自 compaction.md + compaction.ts）
 
 **为什么 Pi 不会有 "compaction makes model dumber" 问题**：
+
 1. **迭代式更新而非从零生成**：
    ```
    // Pi 的 UPDATE_SUMMARIZATION_INSTRUCTIONS 提示词
@@ -879,6 +861,7 @@ executor.rs（run_then_run / execute_run_command 后处理 / extract_diagnostic_
 **触发时机**：prompt cache TTL 到 90% 时（`getCacheWarmingDelayMs: ttlMs * 0.9`）
 
 **经济性决策（$0.05 门槛）**：
+
 ```
 warmCost = price(cacheRead + 1 output token)
 missCost = price(full prompt on cache miss)
@@ -894,6 +877,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 ### 代码质量安全验证
 
 本轮运行 cargo check + 全局搜索确认：
+
 1. ✅ 所有 Utc::now() / Local::now() 调用都在内部状态跟踪（updated_at / created_at_ms / CompactionEvent timestamp），不泄漏进 API 请求体
 2. ✅ 系统提示词日期使用 session_created_at（会话固定），不是 Utc::now()
 3. ✅ Tier1 static_system 构建不包含任何每次变化的变量
@@ -912,11 +896,13 @@ expectedSavings = continuationProbability * missCost - warmCost
 **T1 时间标识（已实现，对齐 Pi）**：每条 AgentStreamEvent（User/InferenceStarted/InferenceComplete）携带 `created_at: Option<DateTime<Utc>>`，GUI 侧正确显示当地时间。**关键设计**：时间戳在事件流层面注入，不进入 ChatMessage 结构体 → 不进 API 请求体 → 不影响输入缓存命中率。同时，系统提示词中的日期使用 `session_created_at`（会话创建时间，固定不变）而非每次推理的当前时间，确保会话期间 system prompt 完全稳定。这两点是本次 timestamp 稳定化后 Pi 级输入缓存优化的第二根支柱。
 
 **T2a 聊天记录暴露的问题**（`C:\Users\CHY\AppData\Roaming\cncoder\logs\app_2026-W39.log`，21:36 后）：
+
 - 3 条子代理失败全是 **token 预算被打爆**：7 轮迭代花 232k token（预算 200k）、8 轮 55k/50k、7 轮 79k/50k
 - 4 次 **路由推理超时（120 秒）**——Agnes-tokenplan API 在高负载时响应慢
 - **未发现 ToolError**——工具本身没有失败，全是资源耗尽和推理超时
 
 **T2b 子代理参数调优**：根据日志实测，将子代理常量调整为：
+
 - 并发上限 3 → **2**（3 并发时 API 负载偏高，易触发限流/超时）
 - token 预算 200k → **220k**（留余量，避免 232k/200k 这种超爆场景）
 - 迭代上限 60 → **100**（给复杂任务更多推进机会）
@@ -927,6 +913,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 **T2d 收敛提示延迟**：`default_max_low_output_iterations` 从 16 提至 **64**。收敛提示在一半（**32 轮**）触发，而非原来的 8 轮。日志中频繁看到"8 轮只读探索无产出就提示收敛"——过于激进，频繁干预正常探索流程。32 轮才提示给复杂任务足够探索时间。
 
 **改动文件**：
+
 - `crates/cncoder-core/src/subagent.rs` —— 子代理常量（6 行）
 - `crates/cncoder-core/src/agent.rs` —— `default_max_low_output_iterations`（1 行）
 
@@ -941,6 +928,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 **修复**：将所有 ChatMessage 构造器的 `timestamp_secs` 默认值从 `Some(chrono::Utc::now().timestamp() as u64)` 统一改为 `None`。Serialize 实现已有 `skip_serializing_if = "Option::is_none"`，None 时自动不输出该字段——**输入彻底稳定**。
 
 **设计权衡**：
+
 - timestamp_secs 原本用于 GUI 恢复会话历史时显示消息时间——改为 None 后，GUI 可以从 session_store 的会话创建时间或每条消息在列表中的位置获取时间顺序
 - 会话持久化/反序列化旧 JSON 时，如有 timestamp_secs 字段会被 serde default 自动加载，向后兼容
 - context.rs / agent.rs / conversation_export.rs / message_rewind.rs 等模块中手动构建 ChatMessage 时已普遍设 `timestamp_secs: None`，这次只是把构造器也统一过来，消除了隐性泄漏路径
@@ -948,6 +936,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 **参考 Pi 项目**：Pi 的 Message 类型虽然也有 timestamp 字段，但发送给各 provider 时显式挑选字段（TypeScript 的对象展开），timestamp 自然被丢弃。本次修复让 cncoder 在"API 请求体稳定化"上与 Pi 对齐。
 
 **影响范围**：
+
 - crates/cncoder-models/src/types.rs —— ChatMessage Default + 6 个构造器
 - cargo check 通过，cncoder-models 测试全绿（224 passed）
 
@@ -958,6 +947,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 **核心变更**：将内置工具从 98 个精简到 19 个，大幅降低工具 schema token 消耗（-82%），同时保留关键能力。
 
 **移除但用其他方式覆盖**：
+
 - codegraph 自动代码图谱集成（改为用户按需 MCP 外置）
 - 内置 MCP servers（memory / github / sqlite 外置化）
 - 大量 run_command 可替代的工具（run_python / run_js / docker_run / lint / format_code / clipboard / read_image / read_pdf / env_info 等）
@@ -966,6 +956,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 - LLM 压缩摘要（compact_with_llm 禁用，改规则式 microcompact_messages）
 
 **保留的 19 个工具**：
+
 - 文件系统（10）：read_file, write_file（自动建父目录）, edit_file, delete_file, copy_file, move_file, apply_patch, list_directory, search_files（**双模式**：glob 文件名 + ripgrep 内容搜索）, search_content（独立 ripgrep 正则搜索）
 - Git（2）：git_diff, git_status
 - 命令执行（1）：run_command（后台 + 危险命令拦截 + 超时转后台）
@@ -975,6 +966,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 - 会话历史（3）：search_session_history, list_sessions, read_session_history — **完整接线**（session_history_searcher 从 GUI 注入 ToolContext）
 
 **修复**：
+
 - registry.rs search_files 参数声明括号数量错误导致编译失败
 - executor.rs write_file 重复 record_file_fingerprint 调用
 
@@ -985,11 +977,13 @@ expectedSavings = continuationProbability * missCost - warmCost
 **根因**：`failover` 模块已写好完整的故障转移逻辑（401/403/429 → 标记不可用 + 切换 provider），但 `ModelRouter::chat_stream_for_model`（子代理用的流式路径）和 `chat_with_model` 里**只处理了 `is_model_unsupported_error`**，401/403/429 直接 `return Err(e)` 传播，failover 逻辑完全没被 router 调用。同时子代理的瞬时重试把 401 归为"认证错误不重试"，导致并发 2 个子代理时一旦 provider 触发临时 401 就全军覆没。
 
 **三重修复**：
+
 - **router 层面**：`chat_stream_for_model` + `chat_with_model`（单候选 + 多候选）统一用 `classify_failover_error_message` 判断故障转移策略。401/403/429 等确定性故障立即标记冷却（连记 3 次失败跳过 3 次阈值），然后切换到下一个候选 provider；多 provider 配置自动降级，单 provider 配置掉出到默认提供商兜底
 - **子代理层面**：401/403 不再直接失败——router 已经标记冷却会在重试时切到其他 provider，单 provider 场景下免费 provider 的并发 cookie 临时失效等 1s 通常就能恢复（cookie jar 后台刷新 / 并发限流过去）。只有 `No cookie auth` / `No API key` 等明确的启动时就没配置凭据才直接失败
 - **router 引入 failover 模块**：`use crate::failover::classify_failover_error_message;`，让之前写好的故障转移逻辑真正生效
 
 **场景覆盖**：
+
 - 多 provider 配置：401 自动切到下一个 provider 继续推理
 - 单 provider 配置 + 免费模型并发临时 401：router 标记冷却，子代理等 1s 重试时兜底默认 provider（如果是同一个，等冷却期过后自动恢复）
 - 完全没配置凭据：启动时就知道，直接失败不浪费时间
@@ -997,6 +991,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.346] - 2026-09-20
 
 ### 修复
+
 - **子代理并发静默丢弃超额任务**（Critical Silent Failure）：
   - 根因：`execute_parallel_inner` 在 `tasks.len() > available_slots` 时用 `take(actual_tasks)` 截断前 N 个、仅 `warn!` 日志，**跳过的任务直接被丢弃**。主代理收到"N 个成功"以为全部跑完，完全不知道还有任务被静默丢弃
   - 修复：超过可用槽位时直接返回 `CoreError::Internal`，错误消息明确提示"请求 X 个但只有 Y 个槽位，请分批执行：每次最多派 Y 个"，让模型被迫分批派发
@@ -1007,12 +1002,14 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.345] - 2026-09-20
 
 ### 变更
+
 - **彻底禁用 process_collapse 折叠功能**：
   - 旧实现理论上只折叠中间过程、保留总结独立，但 `hasCompletedMarker` 依赖 `isTurnFinal` 标志注入，实际运行中因模型输出截断、流式竞态、延续意图误判等原因常判定失败，导致最后一条 assistant（实际是总结）被误折进"执行过程 N 步"折叠容器
   - 用户完成任务后必须手动展开才能看到真正的总结，体验极差；修复代价远高于收益（折叠逻辑本身约 120 行 + 前端状态管理 + 虚拟化适配）
   - `collapseCompletedProcesses` 现在直接返回原始 items，所有步骤平铺显示，彻底消除误折叠总结的 bug 面
 
 ### 子代理系统优化
+
 - **并发上限从 4 降至 2**（`MAX_CONCURRENT_AGENTS: 4 → 2`）：彻底规避免费模型并发 401/限流，避免 4 个同时 401 全军覆没
 - **Token 预算从 180K 升至 240K，迭代上限从 50 轮升至 60 轮**：用户实测反馈 180K/50 轮对中等复杂度任务（3-5 个文件精读）经常刚够甚至不够，放宽后减少因预算耗尽导致的"阶段性结论不完整"问题
 - **超时全面放宽**：单次推理超时 180s → 240s（reasoning 模型长思考常超 3 分钟）；总执行超时 600s → 900s（配合 60 轮迭代 + 240K token 新预算）
@@ -1022,6 +1019,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.343] - 2026-09-20
 
 ### 修复
+
 - **运行中滚动聊天记录时某工具卡片无限重复**（Bug A）：
   - 根因：`getItemId` 对 `process_collapse` 用**位置键** `pc-${index}`；Virtuoso 虚拟化时折叠区子项数量随展开/滚动变化，同一逻辑项在不同渲染帧落在不同 index，键随之漂移 → React 判定为新组件、旧工具卡片被反复重建，视觉上表现为同一工具无限堆叠
   - 修复：`process_collapse` 的 key 改为由**子项内容派生**（`pc-<hashString(子项 getItemId 序列)>x<数量>`），与位置解耦、跨帧稳定
@@ -1049,6 +1047,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.342] - 2026-09-20
 
 ### 修复
+
 - **聊天定位圆点与滚动位置不匹配**：
   - 根因：`rangeChanged` 用视口最顶部条目（`startIndex`）+ 固定余量推导"最近 user 消息"——视口可显示十几条时顶部条目早已滚出视野中部，推导结果系统性偏上一轮；且无回滞，边界附近来回滚一格圆点就在相邻轮次间横跳
   - 修复：改用**视口中心**（`(startIndex+endIndex)/2`）为基准，回滞半径 = 可视条目数的 40%（下限 3 条）；user 消息落入中心带内才切换圆点，否则保持上次值
@@ -1063,41 +1062,48 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.341] - 2026-09-20
 
 ### 改进
+
 - 已完成任务过程折叠（3 行渐隐 + 可展开）：已完成轮次的中间过程折叠为 `process_collapse` 显示项，总结保持完整显示；agent 运行中不折叠最新轮次
 
 ### 修复
+
 - 聊天定位圆点稳定性 + 滚动跳变修复
 - 子代理并发限制收紧 + 预算调整
 
 ## [CLI/GUI 1.0.340] - 2026-09-20
 
 ### 修复
+
 - **multi_edit / multi_file_edit 路径键名不统一导致模型调用被误拒**（2026-09-20 00:10 后真实会话）：
   - 事故现场：模型要对**同一个文件 AiController.php 做 2 处编辑**，调 `multi_edit` 时按 `multi_file_edit` 的形状把路径放进每个 edit 项，且用了 `"file"` 键（与 multi_edit 外层键同名）、漏传外层路径 → executor 回退只读 `file_path`/`path` 不认 `file`，报"缺少文件路径参数"；模型改调 `multi_file_edit` 重试又因锚点不匹配原子失败，最终被迫拆成两次 `edit_file` 才完成，多花 2 轮工具调用
   - 根因：三个位置的路径键名口径不一致——multi_edit 外层收 `file`/`file_path`，edit 项回退只认 `file_path`/`path`；multi_file_edit 每项只认 `file_path`/`path`，都没有 `file` 别名
   - 修复：两个工具的 edit 项路径解析统一接受 **file / file_path / path 三个别名**（[executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs) multi_edit 外层也补 path、multi_file_edit 项内补 file）；schema 同步文档化别名
-  - 顺带补上两处预存的审计/防护缺口：[extract_affected_files](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 原来**完全没有 multi_file_edit 分支**（受影响文件落空 Vec，权限预检/审计漏文件）、multi_edit 不读 edit 项路径；[anchor_edit_signature](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 语义熔断签名对"路径在 edit 项内"的形态返回 None，现统一从 edits[0] 回退并收集全部涉及文件
+  - 顺带补上两处预存的审计/防护缺口：[extract\_affected\_files](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 原来**完全没有 multi_file_edit 分支**（受影响文件落空 Vec，权限预检/审计漏文件）、multi_edit 不读 edit 项路径；[anchor\_edit\_signature](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 语义熔断签名对"路径在 edit 项内"的形态返回 None，现统一从 edits[0] 回退并收集全部涉及文件
   - 3 个回归测试：multi_edit 项内 `file`/`path` 别名、multi_file_edit 项内 `file` 别名
 - 顺手清零 clippy 预存告警：read_file_lines 手动交换 start/end 改为 `std::mem::swap`
 
 ### 说明
+
 - 00:10 后窗口内另一处 `.env` 读取无 Finished 事件是**沙箱正确拦截密钥文件**，模型妥善绕过（改走项目 Database 类），非 bug
 - multi_file_edit 第二次失败"未找到 old_str"是模型锚点与磁盘内容不符，工具的原子失败行为本身正确，第一次参数误拒修复后该重试链不再产生
 
 ## [CLI/GUI 1.0.339] - 2026-09-19
 
 ### 改进
+
 - 三类子代理 token 预算统一到 **192k**（explore 150k→192k / plan 120k→192k / general 180k→192k），最大轮次仍为 50
 - 建议单批并行从 **≤4 改为 ≤3 个**（`SUGGESTED_PARALLEL_EXPLORE_BATCH = 3`）。预算提了，单批数量相应收紧避免 4+×192k 撑爆上下文；父代理引导同步更新为 3 个
 
 ## [CLI/GUI 1.0.338] - 2026-09-19
 
 ### 改进
+
 - 子代理**最大轮次统一放开到 50**（EXPLORE 15→50 / PLAN 18→50 / GENERAL 25→50），真正的紧约束是 token 预算（每轮 3-5k token，50 轮 ≈ 150-250k 必然先触顶 token 预算，iteration 上限在当前预算下基本不会先触发，作为安全兜底保留）。token 预算不变：explore 150k、plan 120k、general 180k
 
 ## [CLI/GUI 1.0.337] - 2026-09-19
 
 ### 修复
+
 - **归一化残留 bug：模型从不输出 `</summary-end>` 闭合标签 + 粗暴去重误伤有价值证据**（v1.0.336 发布后从真实会话发现）：
   - 模型输出 `<summary-start>` 后从不写 `</summary-end>`（全部 3 条含 summary-start 的历史消息均未闭合），v1.0.336 归一化因 find 返回 None 直接跳过，前端 splitSummaryContent 也无法识别——summary 标签形同虚设
   - v1.0.336 的"lead ≥300 字符就删"粗暴误伤：真实审查报告里 Router::dispatch verifyCsrf 健全、autoGrade 排序去重、assertValidPower 白名单这类**具体引用证据**和 summary 块里"无问题/健全"这类**结论性判断**是证据 vs 结论的互补而非重复。bak[31]/current[71] 都属于这种互补，不应删 lead
@@ -1105,12 +1111,14 @@ expectedSavings = continuationProbability * missCost - warmCost
   - 6 个单元测试覆盖（去重、证据保留、短引导、无标签、未闭合非重复补闭合、未闭合重复去重+补闭合）
 
 ### 改进
+
 - **子代理预算再次上调 + 单批并发限制**：
   - explore: 120k/12 轮 → **150k/15 轮**，plan: 100k/15 轮 → **120k/18 轮**，general: 150k/20 轮 → **180k/25 轮**
   - 新增 `SUGGESTED_PARALLEL_EXPLORE_BATCH = 4` 建议常量：一次派 5+ 个 explore × 150k token 预算 = 750k+ 累计上下文撑爆单轮对话历史，建议**单批 ≤ 4 个**，超出分批派发（先跑 3-4 个，主代理据返回结果决定补派哪些——失败的区域由主代理亲自精读比硬派更精准）
   - context.rs 切分粒度铁律更新为 v1.0.337 版，补充预算每轮全量重发的量化说明
 
 ### 改动文件
+
 - crates/cncoder-core/src/agent.rs（normalize_final_summary 重写为未闭合兜底 + 分区标题重叠度判定；count_summary_title_overlap 新增；6 个单测）
 - crates/cncoder-core/src/subagent.rs（预算常量再次上调 + SUGGESTED_PARALLEL_EXPLORE_BATCH 新增）
 - crates/cncoder-core/src/context.rs（切分粒度铁律升级为 v1.0.337 版，含分批建议 + 预算量化说明）
@@ -1118,20 +1126,21 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.336] - 2026-09-19
 
 ### 修复
+
 - **子代理集体空转烧 token——"达到资源上限（迭代 X/10）但未产出任何结论正文"**（2026-09-18 真实事故：5 个 explore 子代理各塞了 5-6 个深挖方向，4-6 轮就烧光 50k token，约 25 万 token 白烧，主代理被迫亲自重查）：
-  - 统一预算常量（[subagent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/subagent.rs) 新增 `EXPLORE_MAX_ITERATIONS=12/EXPLORE_MAX_TOKENS=120_000` 等 6 个常量），explore 50k→**120k token**、10→**12 轮**，plan 80k→100k，general 100k→150k；[builtin_configs](file:///e:/develop/cncoder/crates/cncoder-core/src/subagent.rs#L1051-L1101)、[task 工具](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L17510-L17568)、[run_subagents_parallel](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L17674-L17728)、[SubagentConfig::default](file:///e:/develop/cncoder/crates/cncoder-core/src/subagent.rs#L285-L303) 四处硬编码全部改为引用常量，杜绝再次漂移
+  - 统一预算常量（[subagent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/subagent.rs) 新增 `EXPLORE_MAX_ITERATIONS=12/EXPLORE_MAX_TOKENS=120_000` 等 6 个常量），explore 50k→**120k token**、10→**12 轮**，plan 80k→100k，general 100k→150k；[builtin\_configs](file:///e:/develop/cncoder/crates/cncoder-core/src/subagent.rs#L1051-L1101)、[task 工具](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L17510-L17568)、[run\_subagents\_parallel](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L17674-L17728)、[SubagentConfig::default](file:///e:/develop/cncoder/crates/cncoder-core/src/subagent.rs#L285-L303) 四处硬编码全部改为引用常量，杜绝再次漂移
   - 主循环记录**真实触顶原因**（迭代/Token/费用），错误信息现带"累计 token X/Y"并给出可操作建议（收窄到 1 区域 2-3 检查点），不再误导排障方向
   - 触顶时**保全阶段性结论**（新增 `collect_partial_findings`）：聚合对话中所有非空 assistant 正文保序去重，只要中途留过实质发现就作为"⚠️ 不完整阶段性结论"成功返回，让父代理补漏而非从零重查
   - 强化 [Explore/General 系统提示词](file:///e:/develop/cncoder/crates/cncoder-core/src/subagent.rs#L2037-L2072)：严格聚焦检查点、**边查边记录不许攒到最后**、大文件符号定位+行段精读不整文件通读
   - 父代理引导加 [切分粒度铁律](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs#L927-L937)：每个子任务只负责 1 区域 + 2-3 检查点，超出继续拆（最多 7 个），触顶时禁止原样重派宽任务
-
 - **总结连续重复——模型同一条消息同时写"长正文审计记录"和 `<summary-start>` 精简总结**：
   - 根因：前端 splitSummaryContent 把 summary 标签前 leadIn 和标签内 body 两部分都渲染；后端此前无任何归一化。会话消息 [82] 结构"长审计 + summary 块 + 追问"，同一份结论用户连看两遍
-  - 新增后端 [normalize_final_summary](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L12992-L13018)：检测到标签前 ≥300 字实质长文 + 合法配对 summary 块时判定为双份，只保留规范块；在 Done 组装前调用并**回写最后一条 assistant 消息**，保证事件/持久化/上下文三处一致（重开会话也不再双份）
-  - 提示词堵源头：[TASK_SUMMARY_INSTRUCTION](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L397-L411) 与 [context.rs 回复规范第 5 条](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs#L856) 明确"只输出这一份总结"
+  - 新增后端 [normalize\_final\_summary](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L12992-L13018)：检测到标签前 ≥300 字实质长文 + 合法配对 summary 块时判定为双份，只保留规范块；在 Done 组装前调用并**回写最后一条 assistant 消息**，保证事件/持久化/上下文三处一致（重开会话也不再双份）
+  - 提示词堵源头：[TASK\_SUMMARY\_INSTRUCTION](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L397-L411) 与 [context.rs 回复规范第 5 条](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs#L856) 明确"只输出这一份总结"
   - 3 个单元测试覆盖：长文+块去重、短引导保留、无标签/未闭合透传
 
 ### 改动文件
+
 - crates/cncoder-core/src/subagent.rs（新增预算常量、触顶结论保全函数、错误原因增强、Explore/General 系统提示词强化、测试数据同步）
 - crates/cncoder-core/src/agent.rs（三处 config 引用常量、normalize_final_summary 归一化函数、Done 组装接入点、TASK_SUMMARY_INSTRUCTION 约束、3 个单测）
 - crates/cncoder-core/src/context.rs（切分粒度铁律、单份总结约束）
@@ -1139,19 +1148,23 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.335] - 2026-09-18
 
 ### 修复
-- **`set_config` match 完全遗漏 `feishu_*` key——飞书功能从 v1.0.309 上线以来所有配置修改都被静默拒绝**：前端 `FeishuSettingsSection` 通过 `onFieldChange` 调 `invoke('set_config', { key, value: String(value) })` 传 `feishu_enabled` / `feishu_app_id` / `feishu_app_secret` / `feishu_target_open_id` / `feishu_timeout_minutes` 这 5 个 key，但 set_config 的 Rust match 只处理了 default_model / default_provider / sandbox / agent 等配置项，**没有任何 feishu_* case**。所有飞书配置修改直接走到 `_ => return Err("未知的配置项")` 分支。前端 `void invoke()` 吞掉错误用户看不到，导致飞书配置从未持久化、WS 长连接永远不会启动（ConfigWatcher 热重载时读不到 feishu_enabled=true）。补上 5 个 feishu_ case：enabled 用 bool parse，timeout_minutes 用 u64 parse + clamp [5,1440]，其余三个 String 直接赋值。这是飞书双向通知功能从上线以来就存在的核心根因，所有之前的引导/热重载修复都没触及到——因为配置根本没存下去。
+
+- **`set_config` match 完全遗漏 `feishu_*` key——飞书功能从 v1.0.309 上线以来所有配置修改都被静默拒绝**：前端 `FeishuSettingsSection` 通过 `onFieldChange` 调 `invoke('set_config', { key, value: String(value) })` 传 `feishu_enabled` / `feishu_app_id` / `feishu_app_secret` / `feishu_target_open_id` / `feishu_timeout_minutes` 这 5 个 key，但 set_config 的 Rust match 只处理了 default_model / default_provider / sandbox / agent 等配置项，**没有任何 feishu\_* case**。所有飞书配置修改直接走到 `_ => return Err("未知的配置项")` 分支。前端 `void invoke()` 吞掉错误用户看不到，导致飞书配置从未持久化、WS 长连接永远不会启动（ConfigWatcher 热重载时读不到 feishu_enabled=true）。补上 5 个 feishu_ case：enabled 用 bool parse，timeout_minutes 用 u64 parse + clamp [5,1440]，其余三个 String 直接赋值。这是飞书双向通知功能从上线以来就存在的核心根因，所有之前的引导/热重载修复都没触及到——因为配置根本没存下去。
 
 ### 改动文件
-- gui/src-tauri/src/lib.rs（set_config match 补 5 个 feishu_* case）
+
+- gui/src-tauri/src/lib.rs（set_config match 补 5 个 feishu\_* case）
 
 ## [CLI/GUI 1.0.334] - 2026-09-18
 
 ### 修复
+
 - **Settings.tsx 里存在一套默认展开的、2025 年过时的硬编码引导块**——与 FeishuSettingsSection 里的折叠引导是两套并存，用户实际看到的是下面这套（标题仍写「2025 最新」，权限列表里赫然写着 `im:message.send_as_bot`，事件订阅步骤写着"开启 Webhook → 输入回调 URL"），完全没走我改过的 i18n。彻底删除这块重复的过时引导，只保留 FeishuSettingsSection 里默认展开的、2026 年核对过的版本。
 - **引导文案彻底清除 `send_as_bot` / `send_as_user` 提及**——zh-CN.ts / en.ts 的 guide_4、fill_open_id_empty、fill_open_id_not_connected 中任何提及这两个不存在的权限点的文字全部删除。
 - **引导文案"保存"描述修正**——此前错误地说"点保存"，实际 FeishuSettingsSection 的 onFieldChange 直接调 `invoke('set_config')` 持久化，无独立保存按钮。但热重载此前漏掉了 feishu bridge，用户改完必须重启才能让 WS 生效。现已在 ConfigWatcher 热重载逻辑中补上 `feishu_bridge.reload_config`（L1268-1287），用户改完启用开关或凭证即可实时生效。引导描述改为"改完自动生效，无需手动保存"。
 
 ### 改动文件
+
 - gui/src/components/Settings.tsx（删除 L3610-L3633 硬编码过时引导块）
 - gui/src-tauri/src/lib.rs（ConfigWatcher 热重载补上 feishu_bridge.reload_config）
 - gui/src/i18n/locales/zh-CN.ts / en.ts（彻底清除 send_as_bot/send_as_user；guide_8/fill_open_id_empty/fill_open_id_not_connected 修正保存描述）
@@ -1160,24 +1173,29 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.333] - 2026-09-18
 
 ### 修复
+
 - **飞书引导中权限名再次与后台不匹配**：用户实际应用里搜不到 `im:message:send_as_bot` 这个独立权限点——飞书在 2026 年已将其合并进 `im:message` 的"应用身份"维度。旧引导让用户去搜一个已不存在的权限，导致配置卡壳。重写引导第 4 步：明确说 `im:message` 的"应用身份"行就是以机器人身份发消息的能力，不再有单独的 `send_as_bot`；同时说明 `im:message.send_as_user` 是内测的"以用户身份发消息"场景，CnCoder 不需要可以忽略。
 - **「接收方一键回填」按钮几乎必定显示空**：根因有三层——① 按钮未禁用（enabled=false 或凭证为空时也能点，点了只给模糊的"还没收到过消息"）；② 错误提示排查清单不够具体（没列"已保存 / 应用已发布 / 在可用范围 / 机器人已加群"这四个硬前置）；③ 按钮旁没有 helper 提示用户完整操作流程（保存 → 飞书发消息 → 点按钮）。修复：disabled 条件改为 `filling || !enabled || !appId || !appSecret`，disabled 时 title 提示"长连接未启动，请先勾选启用、填好凭证、点保存"；错误提示新增 fill_open_id_not_connected（前置缺失时友好提示）和 fill_open_id_empty 扩展版（带 4 项排查清单）；按钮旁新增 fill_open_id_hint 提示"先在飞书给机器人发一条消息，再点此按钮"；引导第 8 步重写为明确的三步流程并说明"仅需 App ID + App Secret 启动 WS，无需先填接收方"。
 
 ### 改动文件
+
 - gui/src/i18n/locales/zh-CN.ts / en.ts（guide_4 / guide_8 重写；新增 fill_open_id_hint / fill_open_id_not_connected key；fill_open_id_empty 扩展）
 - gui/src/components/FeishuSettingsSection.tsx（按钮 disabled 条件、title、helper 提示；handleFillOpenId 前置检查）
 
 ## [CLI/GUI 1.0.332] - 2026-09-18
 
 ### 修复
+
 - **飞书配置引导与开放平台真实页面严重不符（照旧引导配不出可用应用）**：进开发者后台逐页核对了当前页面结构，修正了三处硬错误——① 旧引导把 `im.message.receive_v1` 当权限点写（它是**事件**，权限管理里搜不到），且漏掉必开的 `im:message` 与 `im:message.p2p_msg:readonly`；② 卡片回调写成了旧版 `card.action.trigger_v1`，而代码注册的是 `card.action.trigger`，**这是卡片上「继续等待/取消任务」按钮点了没反应的直接原因**；③ 获取目标 open_id 写的是"应用 → 机器人 → Bot 信息"，那里根本拿不到，正确位置是 API 调试台或事件日志。新引导按后台真实标签重写为 8 步（企业自建应用 → 应用凭证 → 添加应用能力·机器人 → 权限管理·开通权限 → 事件配置·长连接 → **回调配置·长连接（独立 Tab，需单独设置订阅方式）** → 版本管理与发布 → 接收方），并特别标注"应用发布后当前配置方可生效"。
 - **「测试连接」形同虚设**：原实现只调用 `LarkClient::builder(...).build()` 做本地构造，**一个 HTTP 请求都不发**（注释却声称会调 `im.message.create`），因此 App Secret 填错也照样显示"连接正常"，会把人长期带偏。现改为真正向 `auth/v3/tenant_access_token/internal` 换取 tenant_access_token：`code == 0` 才算通过并显示 token 有效期；失败则回显飞书的 `code`/`msg` 并附常见原因（Secret 复制不全/已重置、应用未发布）。
 - **`cncoder --help` / `--version` 误报「[程序异常退出]」且退出码为 1**：clap 是把帮助/版本文本以 `Err(DisplayHelp / DisplayVersion)` 的形式返回的，而 `main()` 对 `main_inner()` 的 Err 一律按故障处理——正常帮助文本被冠以「[程序异常退出]」横幅、还多出一句"按 Enter 键退出..."，退出码 1 会让脚本/CI 误判为失败。现在 `main_inner()` 预解析阶段提前拦截这两种 kind：用 clap 自身的 `Error::print()` 正常输出（自带 stdout 与刷新处理）、以退出码 0 返回，并且不再初始化日志（`--help` 不再顺带创建 `~/.cncoder/logs` 目录）。真正的用法错误仍保持非零退出码与错误横幅。
 
 ### 新增
+
 - **接收方可一键获取 open_id**：长连接收到消息时把发送者的 `sender.sender_id.open_id` 缓存下来，设置页「接收方」右侧新增「读取最近发消息的用户」按钮——先给机器人发一条消息再点一下即可自动填入自己的 open_id，不必再去 API 调试台或日志检索里翻（未收到过消息时给出含排查步骤的提示）。新增 Tauri command `feishu_last_sender_open_id`。
 
 ### 优化
+
 - **全工作区 clippy 告警清零（74 → 0）**：`cargo clippy --workspace --all-targets` 从 74 条告警降到 0 条，涉及 cncoder-core / tools / codegraph / plugins / models / cli / gui 共 30 个文件。其中约 44 条由 `cargo clippy --fix` 自动修（`vec![]`→数组字面量、冗余 `clone`/闭包/`as` 转换、`map_or(false, ..)`→`is_some_and`、`filter(..).last()`→`rfind`、`sort_by`→`sort_by_key`、`Err(_) => {}`→`if let Ok`、`format!("常量")`→`"常量".to_string()` 等）；余下逐条人工修：
   - **6 处 `too_many_arguments`**（`record_model_usage`、`DailyUsageRecord::new`、`record_usage`、`register_converted_to_background`、`persist_session_snapshot`、`save_provider`）：加 `#[allow]` 并注明理由——参数与结构体字段 / Tauri command / 前端 invoke 载荷一一对应，硬拆结构体只是把复杂度转嫁到调用点或破坏 IPC 契约。
   - **文档注释规范**：列表项续行缩进对齐、列表后补空行（agent / checkpoint / crash_recovery / tool_intent_log / executor / patch / update / haskell_extractor）、把悬空 doc 注释放回它真正描述的函数（usage_accounting）。
@@ -1187,6 +1205,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.331] - 2026-09-18
 
 ### 修复
+
 - **同一 bug 反复复述 + read_file_lines 死循环（9-18 12:12 会话，72 轮 / 216 次工具调用，用户手工中断）**：全程 66 次 read_file_lines 反复重读同一文件，同一「examOver GET action=submit CSRF」结论在 iter 34→49→70→71 反复输出，无任何系统提示介入。四层根因全部清除：
   - **上下文压缩丢失中间结论**：折叠历史时只保留工具名与用户/助手首尾，中间助手陈述（已推出的结论）被整段丢弃，模型只能从头重新推导同一结论。现压缩时提取中间助手陈述中的关键发现/结论行（`collect_findings`，去重、单行 160 字符、总量 2000 字符上限）并入折叠摘要的「[历史发现/结论清单]」段落，让已得结论在压缩后仍可见，不再重复推导。
   - **压缩占位提示误导重读**：工具结果被折叠后的占位文案原为「请勿重复调用 read_file」式措辞，模型反而据其重新发起读取。现改为中性说明（内容已折叠、结论已在上方清单中，需要新信息时按目标重读），不再诱导重复调用。
@@ -1196,6 +1215,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 - **使用环境变量时「从官网获取可用模型」按钮不可点**：提供商对话框勾选「使用环境变量」并填好变量名后，按钮因 `disabled` 只看明文 `api_key`（env 模式下必为空）而永久置灰，无法拉取最新模型列表（点击处理逻辑本身已支持 env 模式）。现禁用条件改为「端点为空，或明文模式下未填 Key」，环境变量模式只要填了 Base URL 即可点击，拉取时按变量名解析密钥。
 
 ### 优化
+
 - **子代理使用率过低：宽泛任务仍在逐个文件顺序读（9-18 14:15 会话实锤）**：用户下达"全面细致地检查本项目，发现 bug 并修复"后，30 轮迭代全程 0 次 `run_subagents_parallel`，只有 9 次 read_file + 6 次 read_file_lines 串行读文件。根因三条，逐条清除：
   - **触发条件只认"任务清单"，不认"单一宽泛任务"**：系统提示词与工具描述都把并行子代理的适用场景写成"用户给了 2+ 项/10+ 项独立任务"，而"全面检查本项目"措辞上只有**一件事**，模型于是自己顺序做。现在提示词与 `run_subagents_parallel` 工具描述都明确列出「**单一但可切分**」的首要场景（全面检查/审查/排查/审计/大范围重构/先完整理解项目），并给出"按区域切分 3-7 个互不重叠子任务"的正例与反模式（禁止自己逐个文件顺序读来替代并行）。
   - **运行时无任何机制纠偏**：仅靠提示词，模型仍会滑向串行。新增 `run()` 入口的宽泛任务识别（纯函数 `is_broad_decomposable_task`：需同时命中范围词 + 检查类动作词，覆盖"全面/本项目/整个项目/代码库/所有模块…"与"检查/审查/排查/审计/体检…"等常见口语措辞，避免单文件小改被误判），命中后注入并行派发强提醒（`dynamic_parts` 逐轮重建不累积、缓存前缀不受影响），两条触发线：① 任务开头前 3 轮每轮强提醒；② **行为纠偏**——模型累计只读工具调用达 8 次却仍未派发并行子代理时补提醒（正是"自己一个个读文件"的纠偏点），遇写操作或成功派发即计数归零，全程注入上限 8 次；模型一旦成功派发并行子代理即彻底停止注入（`parallel_dispatched`）。
@@ -1206,6 +1226,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.330] - 2026-09-18
 
 ### 修复
+
 - **codegraph 健康库偶发 `database disk image is malformed`（根因清零）**：11:36 会话中 codegraph_explore 对一个事后 `PRAGMA integrity_check` 与 FTS5 `integrity-check` 全部 ok 的健康库报 malformed（此前 22:10、08:42 已复发 3 次）。
   - 根因：WAL 模式下每个工具调用都新建/关闭一条 SQLite 连接，**最后一个连接关闭会触发 checkpoint 并删除 -wal/-shm**；启动初期多线程高频短连接开关使这两个文件反复创建/删除，在 Windows 上与实时杀软扫描、WAL 热恢复形成窄竞争窗口，瞬时读到不一致状态即报 malformed——与磁盘数据无关。
   - 新增**进程级常驻连接池**（[pool.rs](crates/cncoder-codegraph/src/db/pool.rs)，GUI/CLI 启动时启用）：同库连接复用、不再随工具调用关闭，消除"最后连接"抖动；每库空闲上限 6、最多 4 个项目 LRU、槽位随 db 路径失效自动清理。
@@ -1217,21 +1238,25 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.329] - 2026-09-18
 
 ### 综合修复
+
 - 工具失败根因清零：并行子代理空输出不报成功、list_directory 缺 path 回退项目根、http_request 重定向循环自动降级、codegraph_node 未命中给候选、PowerShell 7 优先、会话持久化防覆盖、session-context 信封不落盘、PHP 项目 post-edit 中性提示
 
 ## [CLI/GUI 1.0.328] - 2026-09-18
 
 ### 修复
+
 - **http_request 重定向循环硬失败**：排查鉴权时未登录访问受保护页面，服务端 302 反复弹回登录页（跟随后超过 10 次成环），工具直接报"重定向处理失败"，模型需手动改 `follow_redirects=false` 重试一轮才拿到首个 302。现跟随超限时**自动用不跟随重定向的客户端重试一次**，直接返回首个 3xx（状态码 + Location + "已自动停止跟随"提示）作为观察结果，鉴权跳转是否正确一目了然，无需重试；仅当不跟随也失败时才报错
 - **codegraph_node 未命中节点提示无用**：模型按 `文件::方法` 猜 node_id 拼写不一致时只回"未找到节点"。现自动提取符号名做模糊搜索，返回最接近的候选符号（含精确标识、文件、行号）并指引 codegraph_search/codegraph_explore，消除无方向的重试
 - 新增重定向循环本地服务器端到端回归测试
 
 ### 说明
+
 - 同期会话中其余失败已由近两版修复覆盖：`php -r` 引号解析失败（v1.0.326 切 pwsh 7）、PHP 项目编辑后"lint 跳过请修复"误导（v1.0.326 中性提示）；个别失败为模型猜错路径（read_file 已带"你是否想找"建议并成功自纠）或测试脚本自身问题（autoload 路径、事务嵌套），工具行为正常
 
 ## [CLI/GUI 1.0.327] - 2026-09-18
 
 ### 修复
+
 - **并行子代理"✅ 成功但零发现、零落盘"（严重误导）**：2026-09-17 22:06 三个 general 子代理各跑约 60 秒后全部报成功，但输出为空、git diff 无任何改动
   - 根因：子代理主循环缺少主代理已有的空响应/仅思考守门——reasoning 模型（union-alpha 类）首轮整轮只输出思考内容（或被 max_tokens 在思考阶段截断、finish_reason=length），正文与工具调用皆空时，旧逻辑把"无工具调用"直接当成最终回复，以空字符串标记成功返回
   - 流式聚合器新增 `had_thinking` 标记（捕获 thinking/reasoning_content 增量）与 finish_reason 截断识别；空回合时撤回空 assistant 消息并按场景注入续写提醒（截断续行/仅思考续作/纯空响应强制开工），最多 3 轮；连续空转、预算耗尽且无正文等路径一律返回**失败**并带具体原因，`execute()` 再对空白输出做兜底判失败
@@ -1243,6 +1268,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.326] - 2026-09-18
 
 ### 修复
+
 - **run_command 工具反复失败的根因：Windows 上误用 PowerShell 5.1**（真实事故：2026-09-17 会话中 `php -r 'echo "...";'` 内联脚本连续 3 次报 PHP Parse error，错误与会话记录一字不差）
   - 根因：工具 shell 硬编码系统自带 Windows PowerShell 5.1，其向原生命令传参时会错误剥离内嵌双引号，模型常用的 `php -r`/`node -e`/`python -c` 内联脚本模式必然失败；5.1 还按 ANSI/GBK 处理编码导致中文乱码
   - 新增 `windows_shell_program()`：优先探测 PowerShell 7（PATH → ProgramFiles → 绿色安装目录 `D:\ProgramFiles\pwsh\7` 等），进程级缓存，找不到才回退 5.1；run_command、剪贴板读写、磁盘检测全部切换
@@ -1253,11 +1279,13 @@ expectedSavings = continuationProbability * missCost - warmCost
 - **编辑后检查的误导性警告**：PHP 等无内置 linter/测试框架的项目，每次写文件都收到「⚠️ 检查被跳过（非通过）…请修复代码」，模型可能对不存在的问题做无谓修复。改为：全部跳过仅显示中性「自动检查未执行（非代码错误，无需修复）」；真实失败与跳过混合时仍保留红色警告；Unknown 文案改为指引项目自带检查（如 `php -l`、phpunit），不再诱导安装无关工具
 
 ### 优化
+
 - run_command 工具描述与系统提示词明确「Windows 使用 PowerShell 7 (pwsh)」，并指引多行/复杂脚本（php/node 等）先 write_file 成临时文件再执行，Python/JS 片段直接用 run_python/run_javascript，从源头规避引号转义陷阱
 
 ## [CLI/GUI 1.0.325] - 2026-09-18
 
 ### 修复
+
 - **并行子代理（run_subagents_parallel）全部失败的根因修复**（真实事故：4 个代码审查子代理全部 ❌，日志确认为 `HTTP 401: No cookie auth credentials found`，另有 1 个非流式请求「响应体读取超时 120 秒」）
   - 根因：子代理使用启动期捕获的固定 provider，不共享父会话运行时的 ModelRouter，cookie 等动态鉴权信息丢失；且非流式长输出易触发响应体读取超时
   - 子代理推理改走父会话路由器的新增 `chat_stream_for_model` 流式链路：模型→提供商（含鉴权）的解析与父会话完全一致，流式同时规避长输出读超时；`ModelRouter` 实现廉价 Clone（provider 均为 Arc），并行任务每个子代理共享同一路由器
@@ -1266,11 +1294,13 @@ expectedSavings = continuationProbability * missCost - warmCost
 - **环境变量刚配置未生效**：Windows 上新设/修改的环境变量不会注入已运行进程（通常需重启应用），导致「测试连接」读不到刚配置的变量。新增 `env_var_current` 注册表兜底：进程环境未命中时直接调用 advapi32 的 Unicode 版注册表 API（`RegOpenKeyExW/RegQueryValueExW`，用户级优先于系统级、正确处理 REG_SZ/REG_EXPAND_SZ），替代有 GBK 代码页乱码隐患的 `reg query` 子进程方案；`test_connection`、`get_env_var`、运行时密钥解析统一走该通道，配置后无需重启即可读到，并新增校验回归测试
 
 ### 新增
+
 - **任务执行中模型切换明确通知**：每轮推理前对比上一轮实际使用的模型，发生变化时在聊天流中显示警告卡片「🕒 当前时间 模型已切换：旧模型 → 新模型」；故障自动回退（failover）仍保留原有的带预估 token 成本提示
 
 ## [CLI/GUI 1.0.324] - 2026-09-17
 
 ### 修复
+
 - **环境变量方式配置的提供商测试连接失败（明文 APIKey 却成功）**
   - 根因：三处 `test_connection` 前端调用从不传环境变量名，后端命令也没有该参数——env 模式下明文 key 为空，临时 provider 完全不带认证，必然 401
   - `test_connection` / `fetch_provider_models` 新增 `api_key_env` 参数：明文 key 优先，其次从指定环境变量（留空回退 `{TYPE}_API_KEY`）读取；变量名做字符合法性校验，未设置/为空时返回明确的中文指引（提示需重启应用以继承环境变量）
@@ -1280,6 +1310,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.323] - 2026-09-17
 
 ### 修复
+
 - **彻底核实并修复「overflow when subtracting duration from instant」panic**
   - 真实事故复盘（v1.0.321，2026-09-17 12:04）：开机仅 24 分钟时发起任务，第一次推理完成（约 11 秒）后记账 `record_usage → invalidate_rollup_cache`，首次触发 ROLLUP_CACHE 的 OnceLock 初始化 `Instant::now() - Duration::from_secs(3600)`；Windows 上 Instant 自开机计时，当前时刻 < 开机后 3600 秒，减法下溢直接 panic，Agent 报「运行时发生 panic」。根因修复已在 v1.0.322 落地（`checked_sub` 兜底），本版经全仓逐点审计确认生产代码再无任何 `Instant - Duration` 裸运算（仅存 3 处 SystemTime 减法均在测试代码内）
   - **全局 panic hook 增强**：panic 时强制捕获 backtrace 并写入日志（`Backtrace::force_capture`，不依赖 RUST_BACKTRACE 环境变量，截断 6000 字符防刷屏，整体 catch_unwind 保护防双重 panic）。此前 release 构建只能看到 std 库帧、无法定位调用点，今后任何 panic 都能在 `%APPDATA%/cncoder/logs` 直接看到完整调用栈
@@ -1288,6 +1319,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.322] - 2026-09-17
 
 ### 修复
+
 - **开机短时间内多处 Instant 下溢 panic（9 项测试连带失败的根因）**：Windows 上 `Instant` 自开机计时，开机不足 1 小时时 `Instant::now() - Duration` 直接溢出 panic
   - `usage_accounting.rs`：ROLLUP_CACHE 初始化（减 3600s）与失效逻辑（减 60s）改用 `checked_sub` 兜底，影响仪表盘缓存
   - `tool_cooldown.rs`：`prune_stale_entries`（TTL 1 小时）改用 `saturating_duration_since` 比较，开机 1 小时内定期清理必崩的生产问题
@@ -1298,6 +1330,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 - 新增后端 4 项、前端 3 项回归单测
 
 ### 工程
+
 - 清理项目磁盘占用：删除可再生构建产物 `target/debug` 等约 176GB（201.7GB → 25.4GB，保留 release）
 - 移除误提交进 Git 的二进制/缓存：`dist_cli/cncoder.exe`（51.8MB）、`test_full.pdb`、`test_job.pdb`、vitest `results.json`
 - `.gitignore` 补齐 `**/*.pdb` 与根目录 `/node_modules/`，去除重复条目
@@ -1305,12 +1338,14 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.321] - 2026-09-17
 
 ### 助手前缀每轮只出现一次
+
 - logo + "CnCoder" 前缀从「每条 assistant 消息都出」改为「仅本轮 user 之后的第一条 assistant 消息出一次」
 - 用 `isFirstAfterUser` prop 判定：`renderItems[index-1]?.type === "user"`
 
 ## [CLI/GUI 1.0.320] - 2026-09-17
 
 ### SummaryDivider + 助手前缀 UI
+
 - SummaryDivider（logo + 渐隐分隔线 + 任务完成标题）只在 `isSummary=true`（真终态 isTurnFinal 或中断）时渲染，撤回 v1.0.319 中间态也显示的放宽改动
 - 任务完成标题前加 ✅ emoji，更显眼
 - 新增：每次助手消息前显示 logo + "CnCoder" 品牌前缀，流式时多一个闪烁点
@@ -1318,30 +1353,36 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.319] - 2026-09-17
 
 ### 完成图标+渐隐分隔线回归修复
+
 - **根因**：v1.0.305 修复"任务中途误判完成"时，把 `isSummary` 条件从 `hasSummaryTag` 收紧为 `hasSummaryTag && (isTurnFinal || isInterruptContent)`。`SummaryDivider` 也绑在了 `isSummary` 上，导致模型自己输出 `<summary-start>` 但没被 finalizeFinishedTurn 打标 `isTurnFinal=true` 时，分隔线不渲染
 - **修复**：`SummaryDivider` 渲染条件放宽到 `hasSummaryTag`（只要有 `<summary-start>` 标签就显示），但"任务完成/中断"标题和正文剥离仍走 `isTurnFinal` 守卫。视觉符号永不缺席，"任务完成"标题只在真终态才出
 
 ### read_tool_result 生命周期修复
+
 - **根因**：上下文压缩后 `clear_results()` 全清 tool_result_store，导致截断消息里的 `read_tool_result` 引用悬空（消息还在但存储没了）
 - **修复**：改成 `retain_only(live_ids)` — 只清掉 tool_call_id 已从 messages 完全消失的条目；指纹表同步用 retain
 
 ### read_session_history 智能 fallback
+
 - 加 `max_fallback_sessions` 参数（默认 3）。不指定 session_id 时从最新开始逐个尝试，返回空自动读次新的，最多 4 个会话后停止。找到即返回，省读文件
 
 ### 其他
+
 - 工具失败原因前端截断到第一个句号（后端消息保持完整给 LLM）
 - 系统提示词加强"先想清楚再动手"约束（明确禁止用户说什么就立刻甩工具）
 
 ## [CLI/GUI 1.0.318] - 2026-09-17
 
 ### 提供商管理 Bug 修复
-- **保存变新增（v1.0.318 修复）**: save_provider 定位逻辑有严重缺陷——编辑但不改名字时，original_name 被 filter 掉（s != &name），导致走不到更新分支直接 push 新增。重写定位顺序：先按 name 找（覆盖最常见的编辑不改名字场景），再按 original_name 找（改名场景）
+
+- **保存变新增（v1.0.318 修复）**: save_provider 定位逻辑有严重缺陷——编辑但不改名字时，original_name 被 filter 掉（s != \&name），导致走不到更新分支直接 push 新增。重写定位顺序：先按 name 找（覆盖最常见的编辑不改名字场景），再按 original_name 找（改名场景）
 - **删除联动（同因修复）**: 两个同名提供商 `retain(|p| p.name != name)` 自然一起删
 - **环境变量检测永远失败**: 前端 `window.__CnCoderGetEnvVar__` 从未被注入，env var UI 检测永远返回空。新增 `get_env_var` Tauri command，前端改调用 `invoke('get_env_var', { key })`
 
 ## [CLI/GUI 1.0.317] - 2026-09-17
 
 ### Goal Gate 强信号双重检查（解决"部分完成就输出总结"问题）
+
 - **B1：强信号门控**：即使模型输出 `<summary-start>` 或 `## 任务完成`，也必须通过两道门：① todo 清单里不能有 pending/in_progress；② 用户原始编号覆盖率 ≥ 70%（P1-1、BUG-17 等）。修复 reported session 里模型用总结标签绕过检查的问题
 - **B2：每轮注入 todo 进度**：step_build_prompt 自动生成 developer 角色的进度提示消息（已完成 N | 进行中 M | 待完成 P），已存在则更新不堆积，上下文压缩有保护不会丢
 - **并行触发阈值调整**：系统提示词从"5+ 项独立任务自动并行"改为 **2+ 项** 就触发子代理并行
@@ -1350,16 +1391,19 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.316] - 2026-09-17
 
 ### 核心增强：子代理并行执行能力（解决"多任务串行慢"问题）
+
 - **run_subagents_parallel**（新工具）：一次派发多个子代理真正并行执行，调用 SubagentManager.execute_parallel()（7 个并行上限、3 层嵌套限制）。处理 22 项独立 bug 场景时可从 15min 缩短到 5min
 - **task 工具增强**：完善描述（explore/plan/general 三种子代理类型区别、适用场景、递归防护说明）；改 parallelizable=true 让 executor 层并行分发
 - 系统提示词新增 **"子代理并行工作"** 章节：明确告诉模型"用户给 5+ 项独立任务时自动按文件/模块分组派多个子代理并行"，含使用示例、执行流程、约束条件
 - 子代理 allowed_tools 递归防护：general 类型显式排除 task 和 run_subagents_parallel，防止无限递归
 
 ### 核心增强：任务完成验证（解决"部分完成就说结束"问题）
+
 - 系统提示词新增 **"任务完成验证"** 章节：强制模型在输出 `<summary-start>` 之前回到用户原始任务清单逐条核对覆盖率；覆盖率 < 90% 禁止输出总结，必须继续执行或显式声明跳过原因
 - 示例覆盖 reported session（22 项 bug 只修 4 项的场景），给出错误/正确做法对比
 
 ### 底层改造
+
 - agent.rs：新增 execute_subagents_parallel_tool() 实现；execute_task_tool() 和拦截点同步更新
 - executor.rs：新增 run_subagents_parallel 路由和占位函数
 - is_tool_idempotent：run_subagents_parallel 标记为非幂等（不重试）
@@ -1367,11 +1411,13 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.315] - 2026-09-17
 
 ### 新增：直接读取会话历史工具（解决"失忆"问题）
+
 - **read_session_history**：按时间顺序直接读取会话完整消息，优先 events 账本（保留压缩前原文），支持分段读取（from_offset/count）和角色过滤。模型不再需要猜测关键词去搜索，直接浏览就能找回用户最初的完整任务清单
 - **list_sessions**：列出最近活跃的会话 ID、标题、更新时间，供 read_session_history 选择目标会话
 - search_session_history 工具保留（适用于已知精确关键词的场景），但工具描述已引导模型优先使用 read_session_history
 
 ### 修复：部分完成即输出"任务完成"的误报
+
 - 现象：用户给了 P1×2 + P2×9 + P3×11 = 22 项问题清单，模型只修了 P1-1/P1-2/P2-1/P2-2 这 4 项就宣布"任务完成"并渲染完成卡片
 - 根因：`isTerminalCompletionContent` 只检查"有没有延续信号"（Let me verify/接下来...），如果模型的总结里没有延续信号就判为终态；没有任何机制对比用户原始任务清单和实际完成清单
 - 修复：新增 `isPartialCompletionClaim` 门控函数——从所有 user 消息中提取编号项（P1-1/Q3-2/BUG-17/#42 等），统计总数；从总结文本中提取它声称完成的编号；覆盖率低于 60% 时判为"选择性完成"，不注入 `<summary-start>`、不打 isTurnFinal、不出任务完成卡片，并追加中性警告提示
@@ -1380,23 +1426,27 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.314] - 2026-09-17
 
 ### 修复：手动终止任务时不再输出"任务完成"
+
 - 现象：用户手动点停止中止任务后，残留的未结束消息仍被判为"任务完成"并弹出标题
 - 根因：手动停止 `agent.stopInference()` 乐观置 `isRunning=false`，触发 ChatPanel 的 `isRunning→false` 兜底 effect，对残留的部分消息也走任务完成判定
 - 修复：`finalizeFinishedTurn` 新增 `interrupted` 选项，手动中断时不注入 `<summary-start>`、不打 isTurnFinal、不加"任务完成"卡片（统计行仍补）；ChatPanel 在手动终止时传 `{ interrupted: true }`
 - 新增 interrupted 场景单测
 
 ### 输入命中（缓存）率排查与记账修正
+
 - **结论（如实）**：今日 45% 命中率计算正确、无重复计数，根因是 provider `agnes-3.0-flash` 只对静态系统前缀（约 40K）返回 cache_read，增长的对话历史全程不缓存读（命中量恒定 ~40K，prompt 却 47K→67K），另有 10.6% 请求整段归零（新阶段首请求/缓存过期）——属服务端上下文缓存行为，我们侧难以保证干到 80%
 - 记账归一：provider 未上报 `cache_miss`（恒 0）且命中 < 输入时，派生 `cache_miss = prompt - cache_hit`，使 `hit + miss == prompt` 自洽，命中率分母不虚增；显式上报 miss 时仍信任上报值
 - 根治 rolling cache 测试竞态：`reset_catalog()` 同步失效 ROLLUP_CACHE（30s TTL 内存缓存），消除 `summary_text_empty` 类断言在测试间间歇性失败
 
 ### 输出速度（TPS）
+
 - 命中显示后新增"输出速度（TPS）tok/s"，口径=推理输出 token 合计 / 推理总时长(秒)，与平均响应时间同源（InferenceStart→InferenceComplete）
 - 后端：`DashboardSessionCache` 新增 `response_output_tokens` 累计；`DashboardStats` 新增 `tps` 字段；前端 Dashboard 在"输入命中（缓存）"下展示
 
 ## [CLI/GUI 1.0.313] - 2026-09-17
 
 ### 修复：任务执行中的"阶段性小结"被误报为"任务完成"
+
 - 现象：多轮大任务中，模型中途输出"已完成 xxx 但仍要继续动手"的阶段性小结（如 "All three items are complete. Let me verify the backup directory..."），被误打上 isTurnFinal 并弹出"任务完成"标题
 - 根因：done/finalize/reload 三处只要该消息是本轮最后一个助手消息，就无条件注入 `<summary-start>`、打 isTurnFinal → isSummary 门控（`hasSummaryTag && isTurnFinal`）判定为任务完成
 - 修复：新增 `isTerminalCompletionContent()` 终态判定，识别"仍要继续动手"的延续意图（Let me verify/check…、Now I'll…、I need to…、接下来/现在要…、把剩下的…）；命中即不入 `<summary-start>`、不打 isTurnFinal，阶段性小结按普通文本展示，不再渲染"任务完成"标题
@@ -1406,6 +1456,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.312] - 2026-09-17
 
 ### 工具调用失败——"先读后改"机制（消除盲猜编辑）
+
 - 根因：模型调用 edit_file/apply_patch 前未把目标文件读入上下文，导致漏传 old_str 或 old_content 与实际内容不匹配
 - read_file / read_file_lines 成功后记录"本会话已读"指纹
 - edit_file / apply_patch 内容未命中或缺 old_str 时，若目标文件本会话未读取过，追加确定性指引"请先 read_file 获取真实内容再重试"，让模型当场拿到正确参数而非盲猜重试
@@ -1413,37 +1464,44 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.311] - 2026-09-17
 
 ### 仪表盘慢（用户反馈"还是很慢"）——彻底根因修复
+
 - **根因**：`query_range` 每次打开仪表盘都会调 `rebuild_from_jsonl()`（DELETE 整表后从全部 JSONL 逐行重灌），实测单次 12.8 秒
 - 写入 JSONL 时即时增量 `upsert_rollup` 到 SQLite 投影；查询路径仅在投影表为空时才全量重建（`ensure_projection_ready`）
 - 打开仪表盘的 session 缓存改为仅 dirty 时写盘 + compact JSON，省去每次同步写 1MB+ 开销
 - 基准验证：`query_all cold` 从 12856ms 降至 4ms
 
 ### 12 点后工具调用失败：load_skill 自我纠正
+
 - `load_skill` 未命中时回报可用 Skill 清单，帮助模型/用户改用真实存在的 skill 名，避免反复用不存在的 skill 重试
 
 ## [CLI/GUI 1.0.310] - 2026-09-17
 
 ### 仪表盘性能深度优化
+
 - 新增 usage_accounting 内存缓存（ROLLUP_CACHE，TTL 30s），避免每次 get_dashboard_stats 全量 SQL 扫描
 - DashboardSessionCache 增加磁盘持久化（dirs-next 写入 %LOCALAPPDATA%/cncoder/dashboard_cache.json），关闭再打开立即命中
 - record_usage 写入时自动失效 rollup 缓存，确保数据一致性
 
 ### 缓存命中率（32% 问题）彻底修正
+
 - lib.rs 两处 rollup 循环：`input = r.prompt + r.cache_hit` → `input = r.prompt.max(r.cache_hit.saturating_add(r.cache_miss))`，消除 double-count
 - usage_accounting 同步修正 totals() 函数，确保前后端计算一致
 - 前端 Dashboard.tsx 命中率分母统一用 input
 
 ### 飞书设置独立 Tab + 开放平台最新文档
+
 - 新增「飞书通知」侧边栏 Tab（settings.tab.feishu），原全局渲染的 FeishuSettingsSection 移入独立容器
 - 新增「飞书开放平台创建步骤（2025 最新版）」，详细列出应用创建 → 权限申请 → Webhook 配置 → 测试验证
 
 ### API Key 默认隐藏（环境变量优先）
+
 - 提供商编辑对话框新增「使用环境变量」开关，默认 ON
 - ON 时显示 env 变量名输入框（如 DEEPSEEK_API_KEY），隐藏明文 API Key 输入
 - OFF 时才显示明文输入框，并标注「不推荐，有泄露风险」
 - 后端 ProviderEntry.api_key_env 字段已支持，save_provider 命令同步接收 apiKeyEnv
 
 ### Git 环境变量入口
+
 - 新增「环境变量」侧边栏 Tab（settings.tab.environment）
 - 包含 API Key 环境变量说明（内置 PROVIDER_ENV_KEYS 映射表）
 - 包含 Git PAT 说明：GITEE_PAT / GITHUB_PAT 的系统环境变量设置指引 + 官方链接
@@ -1451,6 +1509,7 @@ expectedSavings = continuationProbability * missCost - warmCost
 ## [CLI/GUI 1.0.309] - 2026-09-16
 
 ### 仪表盘性能：SessionMetadata.updated_at 驱动的增量缓存
+
 - 新增 `DashboardSessionCache` 结构体，按 session_id → (updated_at, tokens, tool_usage, response_time) 缓存
 - `AppState` 持有 `Arc<tokio::sync::Mutex<HashMap<String, DashboardSessionCache>>>`，避免跨 await 持有 std::sync MutexGuard 导致 Send trait 问题
 - 首次打开：所有 session miss → load + 计算 + 写回缓存
@@ -1459,12 +1518,14 @@ expectedSavings = continuationProbability * missCost - warmCost
 - 区间统计（today/week/month input/output/cache/cost/models）完全来自 `usage_accounting` 权威账本，不再从 session events 重复计算
 
 ### 缓存命中率修正（双重错误修复）
+
 - 后端 `usage_accounting::totals()` 与 `get_dashboard_stats`：旧版 `input = prompt + cache_hit` 把 cache_hit 重复计算了一次（provider API 的 prompt_tokens 已包含 cache_read_tokens）
 - 统一改为 `true_input = max(prompt, cache_hit + cache_miss)`，兼容不同 provider 定义
 - 前端 Dashboard.tsx：缓存命中率分母从 `input + output` 改为 `input`（缓存只作用于输入 token）
 - 全时段缓存命中率 `all_input` 作为分母，fallback 到 `cache_hit + cache_miss`
 
 ### 飞书双向通知完善
+
 - 修复 `FeishuBridge.user_input_tx` 与 `AppState.user_input_tx` 从未关联的 bug：Agent 启动时同步设置 bridge.user_input_tx，结束/中断时清除
 - App 启动时自动检测飞书配置并初始化 WebSocket 长连接（之前只在手动开开关或 set_config 时才初始化）
 - set_config 配置变更自动触发 `reload_config`，重建 client + 重启 WS
@@ -1473,78 +1534,78 @@ expectedSavings = continuationProbability * missCost - warmCost
 
 ### 失败展示优化：不再用文件路径兜底，始终显示具体失败原因
 
-用户反馈 v1.0.305 下工具调用失败时只显示"读{路径}未成功"/"执行未成功（{路径}）"
+用户反馈 v1.0.305 下工具调用失败时只显示"读{路径}未成功"/"执行未成功（{路径}）"  
 这类路径兜底文案，看不到真实失败原因。本轮彻底调整失败展示策略：
 
-- **删除路径兜底**：`fallbackToolErrorText` 不再拼接文件路径——所有工具失败时，
+- **删除路径兜底**：`fallbackToolErrorText` 不再拼接文件路径——所有工具失败时，  
   若后端未提供原因，统一显示"原因未知"，绝不显示路径兜底文案。
-- **原因清洗增强**：`cleanToolErrorReason` 额外剥离"工具执行失败 [工具名]:"、
-  "工具参数错误 [工具名]:"、"工具调用失败 [工具名]:" 前缀，只保留具体原因
-  （如"读取范围：end_line 需要搭配 start_line（1-based）使用"、"第 1 处编辑:
+- **原因清洗增强**：`cleanToolErrorReason` 额外剥离"工具执行失败 [工具名]:"、  
+  "工具参数错误 [工具名]:"、"工具调用失败 [工具名]:" 前缀，只保留具体原因  
+  （如"读取范围：end_line 需要搭配 start_line（1-based）使用"、"第 1 处编辑:  
   未找到 old_str。"）；原因中若包含 Windows 完整路径，仍自动缩短为末三级目录。
-- 结合 v1.0.307 的后端修复（read_file 只传 end_line 自动补 start_line=1、
-  `file` 路径别名、ToolCallFinished 全链路透传 error_message/recoverable），
+- 结合 v1.0.307 的后端修复（read_file 只传 end_line 自动补 start_line=1、  
+  `file` 路径别名、ToolCallFinished 全链路透传 error_message/recoverable），  
   工具失败卡片现在始终优先显示具体失败原因。
 
-**文件**：`gui/src/utils/chatTransformers.ts`、`gui/src/components/ChatPanel.tsx`、
+**文件**：`gui/src/utils/chatTransformers.ts`、`gui/src/components/ChatPanel.tsx`、  
 `gui/src/utils/chatTransformers.test.ts`（更新 2 组测试）。
 
 ### 根因修复：实时与重放事件序列化路径统一（一次解决一类问题）
 
-彻查发现失败原因始终无法显示的**根本原因**：同一事件存在两条序列化路径——
-实时转发（`build_agent_event_data`）与会话重放（`get_session`/`restore_session`），
-两处字段全集长期不一致。实时路径此前**一直漏发 `error_message`**（v1.0.305/307 均缺），
-导致实时看到工具失败时前端 `errorReason` 为空，只能退到路径兜底文案；重放路径正常
-只是因为该路径一直带该字段。同时审计出多条同类字段漂移。本轮实现机制性修复，
+彻查发现失败原因始终无法显示的**根本原因**：同一事件存在两条序列化路径——  
+实时转发（`build_agent_event_data`）与会话重放（`get_session`/`restore_session`），  
+两处字段全集长期不一致。实时路径此前**一直漏发 `error_message`**（v1.0.305/307 均缺），  
+导致实时看到工具失败时前端 `errorReason` 为空，只能退到路径兜底文案；重放路径正常  
+只是因为该路径一直带该字段。同时审计出多条同类字段漂移。本轮实现机制性修复，  
 杜绝"同一事件两路径字段不一致"类问题反复出现：
 
-- **单一权威序列化函数** `agent_stream_event_json`：实时转发与两处重放路径全部共用，
+- **单一权威序列化函数** `agent_stream_event_json`：实时转发与两处重放路径全部共用，  
   输出 `{type, ...全字段}` 统一字段全集，从机制上杜绝两路径字段再次漂移。
 - **补齐全部缺失字段**（实时/重放各自缺失的一并补齐）：
-  - 实时路径补发 `error_message`/`recoverable`（工具失败原因根因）、`created_at`
-    （user/inference_complete 真实时间）、`context_capacity`、`content` 展示文案
+  - 实时路径补发 `error_message`/`recoverable`（工具失败原因根因）、`created_at`  
+    （user/inference_complete 真实时间）、`context_capacity`、`content` 展示文案  
     （session_stats/iteration_progress/plan_approved 等）；
-  - 重放路径补发 `images`、`context_capacity`、`source`/`messages_before`/
-    `messages_after`（压缩原始消息快照——重开会话后"查看被压缩的原始消息"恢复可用）、
-    `steps`（plan_approved）、`dimension`/`score`/`issue_count`、`file_path`/
-    `suggestion_count`/`lines_savable`、`current`/`max`、`reminder`/
-    `trigger_count`（rule_triggered）、`timestamp`（stream_keepalive）、
+  - 重放路径补发 `images`、`context_capacity`、`source`/`messages_before`/  
+    `messages_after`（压缩原始消息快照——重开会话后"查看被压缩的原始消息"恢复可用）、  
+    `steps`（plan_approved）、`dimension`/`score`/`issue_count`、`file_path`/  
+    `suggestion_count`/`lines_savable`、`current`/`max`、`reminder`/  
+    `trigger_count`（rule_triggered）、`timestamp`（stream_keepalive）、  
     session_stats 全部结构化字段。
   - error/warning 键名统一为 `content`（此前实时用 `message`、重放用 `content`）。
   - done 事件统一输出 content 展示文本（此前实时输出 AgentOutput 内部结构）。
-- **前端透传补齐**：`useAgent` 新增 `created_at`/`elapsed_duration_ms` 映射，
+- **前端透传补齐**：`useAgent` 新增 `created_at`/`elapsed_duration_ms` 映射，  
   实时与会话重载对同一字段的消费完全一致。
 - **CLI**：工具失败时打印具体失败原因（无原因显示"原因未知"），不再只有"失败"二字。
-- 新增 8 组 Rust 回归测试：断言实时与重放字段全集/值完全一致，以及上述关键字段
+- 新增 8 组 Rust 回归测试：断言实时与重放字段全集/值完全一致，以及上述关键字段  
   在两条路径下均存在。
 
-**文件**：`gui/src-tauri/src/lib.rs`（agent_stream_event_json + build_agent_event_data
-统一 + 两处重放路径统一，新增 8 组单测）、`crates/cncoder-cli/src/main.rs`、
+**文件**：`gui/src-tauri/src/lib.rs`（agent_stream_event_json + build_agent_event_data  
+统一 + 两处重放路径统一，新增 8 组单测）、`crates/cncoder-cli/src/main.rs`、  
 `gui/src/hooks/useAgent.ts`。
 
 ### 根因修复：任务完成总结 Markdown 实时渲染不一致（流式与重放）
 
-用户反馈任务完成总结的 Markdown 有时正常渲染、有时不渲染（只有纯文本/残缺内容），
-但重启 APP 后重放总是正常。彻查发现这是 React 18 异步 updater 陷阱导致的事件数组
+用户反馈任务完成总结的 Markdown 有时正常渲染、有时不渲染（只有纯文本/残缺内容），  
+但重启 APP 后重放总是正常。彻查发现这是 React 18 异步 updater 陷阱导致的事件数组  
 截断计数 bug：
 
-- **根因**：`useAgent` 的 `flush()` 在 `setEvents(prev => ...)` 的 updater 内部
-  给外部局部变量 `dropped` 赋值，再于 updater 之外同步读取。React 18 的 updater
-  在 render 阶段才异步执行，updater 外同步读取到的 `dropped` 恒为初始值 0，
-  导致 `droppedEventCount` 永不增长。events 数组一旦超过 2000 条上限被截断，
-  ChatPanel 的绝对位置计算（`events.length + droppedEventCount`）即错位，
-  长任务（单轮 >2000 事件）后半段的所有事件——含最终总结的 `inference_complete`
+- **根因**：`useAgent` 的 `flush()` 在 `setEvents(prev => ...)` 的 updater 内部  
+  给外部局部变量 `dropped` 赋值，再于 updater 之外同步读取。React 18 的 updater  
+  在 render 阶段才异步执行，updater 外同步读取到的 `dropped` 恒为初始值 0，  
+  导致 `droppedEventCount` 永不增长。events 数组一旦超过 2000 条上限被截断，  
+  ChatPanel 的绝对位置计算（`events.length + droppedEventCount`）即错位，  
+  长任务（单轮 >2000 事件）后半段的所有事件——含最终总结的 `inference_complete`  
   与 `done`——被永久跳过，实时总结残缺/未渲染 Markdown，重启重放才正常。
-- **修复**：改用 `eventsTotalRef` 镜像精确跟踪「本运行周期已 push 的事件总数」，
-  在 updater 外部完成截断计数（`dropped = eventsTotalRef.current - MAX_EVENTS`），
+- **修复**：改用 `eventsTotalRef` 镜像精确跟踪「本运行周期已 push 的事件总数」，  
+  在 updater 外部完成截断计数（`dropped = eventsTotalRef.current - MAX_EVENTS`），  
   `clearEvents()` 时一并重置；从机制上杜绝此类 updater 陷阱反复出现。
-- 实证扫描 12 个会话确认单轮事件量多次超过 2000 上限（如
+- 实证扫描 12 个会话确认单轮事件量多次超过 2000 上限（如  
   session_202609061815338020000 达 35438 事件），与"有时正常有时不正常"吻合。
-- 新增 `gui/src/utils/realtimeVsReplay.test.ts` 6 组回归测试：模拟截断流程验证
-  修复后无事件丢失、修复前部分丢失+永久冻结，以及实时与重放路径下最终总结内容
+- 新增 `gui/src/utils/realtimeVsReplay.test.ts` 6 组回归测试：模拟截断流程验证  
+  修复后无事件丢失、修复前部分丢失+永久冻结，以及实时与重放路径下最终总结内容  
   与 `isTurnFinal` 标记完全一致。
 
-**文件**：`gui/src/hooks/useAgent.ts`、`gui/src/utils/realtimeVsReplay.test.ts`、
+**文件**：`gui/src/hooks/useAgent.ts`、`gui/src/utils/realtimeVsReplay.test.ts`、  
 `CHANGELOG.md`。
 
 ## [CLI/GUI 1.0.307] - 2026-09-16
@@ -1553,59 +1614,60 @@ expectedSavings = continuationProbability * missCost - warmCost
 
 分析 00:53 后会话记录发现 5 处工具调用失败，根因集中在两类参数问题，已从根上修复：
 
-- **`read_file` 只传 `end_line` 漏传 `start_line`**（3 次失败）：此前硬报"end_line 需要搭配
-  start_line"，现在与 `read_file_lines` 对齐——只给 `end_line` 时默认 `start_line=1`
-  （从头读到 end_line），并同步补齐 `start`/`end`/`line_count` 别名，模型换参数名
+- **`read_file` 只传 `end_line` 漏传 `start_line`**（3 次失败）：此前硬报"end_line 需要搭配  
+  start_line"，现在与 `read_file_lines` 对齐——只给 `end_line` 时默认 `start_line=1`  
+  （从头读到 end_line），并同步补齐 `start`/`end`/`line_count` 别名，模型换参数名  
   也能首次调用成功。
-- **路径参数名用 `file` 别名**（`search_in_file` 失败）：`get_path_arg` /
-  `get_optional_path_arg` 此前只认 `path`/`file_path`，现补 `file` 别名，所有走该入口的
+- **路径参数名用 `file` 别名**（`search_in_file` 失败）：`get_path_arg` /  
+  `get_optional_path_arg` 此前只认 `path`/`file_path`，现补 `file` 别名，所有走该入口的  
   20+ 路径工具（read_file/write_file/edit_file/search_in_file 等）一并受益。
 - 臆造路径（如 `HomController.php`）失败：工具已自带相似文件建议，无需修改。
 
-**文件**：`crates/cncoder-tools/src/executor.rs`（execute_read_file 行范围解析、
+**文件**：`crates/cncoder-tools/src/executor.rs`（execute_read_file 行范围解析、  
 get_path_arg/get_optional_path_arg、新增 3 个单测）。
 
 ### 修复二：工具调用失败原因始终显示（不再只显示"读xxx未成功"中性文案）
 
-根因：后端 `ToolCallFinished` 事件从未发送 `recoverable` 分类字段，前端所有失败都被当作
-致命错误红色展示，且部分路径 errorReason 透传不完整，导致失败时只能看到
+根因：后端 `ToolCallFinished` 事件从未发送 `recoverable` 分类字段，前端所有失败都被当作  
+致命错误红色展示，且部分路径 errorReason 透传不完整，导致失败时只能看到  
 "读{路径}未成功"这类兜底文案而看不到真实原因。本次全链路打通：
 
-- 后端 `AgentStreamEvent::ToolCallFinished` 新增 `recoverable: bool` 字段
-  （`#[serde(default)]` 兼容旧会话），10 处构造点全部透传精确分类（可恢复错误如参数无效/
+- 后端 `AgentStreamEvent::ToolCallFinished` 新增 `recoverable: bool` 字段  
+  （`#[serde(default)]` 兼容旧会话），10 处构造点全部透传精确分类（可恢复错误如参数无效/  
   文件不存在/工具不存在/断路器瞬时 = 中性样式，致命错误 = 红色警示）。
-- Tauri 事件序列化层（实时 + 会话回放两处）优先透传事件自带 `recoverable`，旧会话
+- Tauri 事件序列化层（实时 + 会话回放两处）优先透传事件自带 `recoverable`，旧会话  
   缺少该字段时按 `error_message` 用 `ToolErrorClass` 分类兜底。
-- 前端 `useAgent` 透传 `recoverable`；`chatTransformers` 两条事件路径（流式 append +
-  会话重建）都透传 `errorReason` 与 `recoverable`，保证失败卡片始终优先展示后端
+- 前端 `useAgent` 透传 `recoverable`；`chatTransformers` 两条事件路径（流式 append +  
+  会话重建）都透传 `errorReason` 与 `recoverable`，保证失败卡片始终优先展示后端  
   具体失败原因（已清洗冗余前缀），仅当确无原因时才回退中性文案。
 
-**文件**：`crates/cncoder-core/src/agent.rs`、`gui/src-tauri/src/lib.rs`、
-`gui/src/hooks/useAgent.ts`、`gui/src/utils/chatTransformers.ts`、
+**文件**：`crates/cncoder-core/src/agent.rs`、`gui/src-tauri/src/lib.rs`、  
+`gui/src/hooks/useAgent.ts`、`gui/src/utils/chatTransformers.ts`、  
 `gui/src/utils/chatTransformers.test.ts`（新增 2 个前端单测）。
 
 ## [CLI/GUI 1.0.306] - 2026-09-16
 
 ### 优化：用户输入原文显示，不再做 Markdown 格式化
 
-用户消息气泡（青色外框内）改用纯文本原样渲染，保留原始换行与空格，
-`whitespace-pre-wrap`。不再对 `#`、`##`、`**`、`-`、代码围栏等做 Markdown
+用户消息气泡（青色外框内）改用纯文本原样渲染，保留原始换行与空格，  
+`whitespace-pre-wrap`。不再对 `#`、`##`、`**`、`-`、代码围栏等做 Markdown  
 解析。图片缩略图、青色 2px 外框、70px 轮次间距等样式保持不变。
 
-**文件**：`gui/src/components/ChatPanel.tsx`（用户气泡行 1304-1305，`MarkdownContent`
+**文件**：`gui/src/components/ChatPanel.tsx`（用户气泡行 1304-1305，`MarkdownContent`  
 替换为 `<div className="whitespace-pre-wrap break-words leading-[1.6]">`）。
 
 ## [CLI/GUI 1.0.305] - 2026-09-15
 
 ### 修复一：`search_session_history` 工具找不到压缩后的历史内容
 
-**根因**：上下文压缩会改写持久化的 `messages` 数组，把长对话折叠成一条 summary user 消息；
-但真正的内容仍完整保留在会话的 **events 账本**（`User`/`InferenceComplete`/`CompactionPerformed`）中。
+**根因**：上下文压缩会改写持久化的 `messages` 数组，把长对话折叠成一条 summary user 消息；  
+但真正的内容仍完整保留在会话的 **events 账本**（`User`/`InferenceComplete`/`CompactionPerformed`）中。  
 旧实现只扫描 `data.messages`，所以模型用关键词（如"32 个问题"）搜索压缩后的内容时永远落空。
 
 **修复**（`crates/cncoder-core/src/session_store.rs`）：
+
 - `search_history` 重写为同时搜索 `messages` 与 `events` 两个来源；
-- 新增 `collect_history_matches`：扫描 messages，以及 events 中的 `User`、`InferenceComplete`、
+- 新增 `collect_history_matches`：扫描 messages，以及 events 中的 `User`、`InferenceComplete`、  
   `CompactionPerformed`（summary + source），按 `(role, text)` 去重；
 - 新增 char-safe 的 `make_history_snippet`（`is_char_boundary()` 防护，杜绝 v1.0.303 的 Unicode 越界）；
 - 目标会话无命中且未指定 session_id 时，跨多个最近会话 fallback；
@@ -1613,14 +1675,15 @@ get_path_arg/get_optional_path_arg、新增 3 个单测）。
 
 ### 修复二：任务中途出现"任务完成"总结卡片后又继续调用工具
 
-**根因**：模型经常拿 `<summary-start>` 包裹任务**中途**的阶段性/计划总结。旧判定只看内容是否
-含该标签就渲染成"任务完成"卡片，导致出现"summary → read_file/run_command 继续干活"的割裂现象。
+**根因**：模型经常拿 `<summary-start>` 包裹任务**中途**的阶段性/计划总结。旧判定只看内容是否  
+含该标签就渲染成"任务完成"卡片，导致出现"summary → read_file/run_command 继续干活"的割裂现象。  
 v1.0.300 曾用 `isFinalAssistantMessage` 守卫修复，但它在渲染期竞态下会误判真正的总结。
 
 **修复**（`gui/src/utils/chatTransformers.ts`、`gui/src/components/ChatPanel.tsx`）：
-- 新增 `isTurnFinal` 显式标记：仅在 `done`（run 收官）、会话重载最终的 assistant、以及
+
+- 新增 `isTurnFinal` 显式标记：仅在 `done`（run 收官）、会话重载最终的 assistant、以及  
   `finalizeFinishedTurn` 兜底路径三处，对**真正的最后一条**助手消息打标；
-- `CollapsibleAssistantContent` 改为 `isSummary = hasSummaryTag && (isTurnFinal || isInterruptContent)`：
+- `CollapsibleAssistantContent` 改为 `isSummary = hasSummaryTag && (isTurnFinal || isInterruptContent)`：  
   中途带 summary 标记的助手消息按普通文本渲染，只有真正的收尾总结（或中断总结）才显示"任务完成"卡片；
 - 标记在 done/finalize 时提前打好，彻底规避渲染期竞态；
 - 新增 3 个前端单测（done / rebuild / finalize 三条路径分别验证）。
@@ -1631,31 +1694,33 @@ v1.0.300 曾用 `isFinalAssistantMessage` 守卫修复，但它在渲染期竞�
 
 **此前 4 次修复（298/299/300/302）的根因链**：
 
-| 版本 | 方案 | 为什么失败 |
-|------|------|------------|
-| 原版 | `Command::new("cmd").creation_flags(DETACHED_PROCESS)` | 只脱离控制台，不脱离 Job Object |
-| 298 | 同上 + `CREATE_NEW_PROCESS_GROUP` | 还是挂在父 Job 里 |
-| 299 | + `CREATE_BREAKAWAY_FROM_JOB` | Win10 1809+ 才支持，且父 Job 需设 `BREAKAWAY_OK` |
-| 302 | `ShellExecuteW` | 部分 EDR/杀软 hook Shell，导致静默失败 |
+| 版本  | 方案                                                     | 为什么失败                                    |
+| --- | ------------------------------------------------------ | ---------------------------------------- |
+| 原版  | `Command::new("cmd").creation_flags(DETACHED_PROCESS)` | 只脱离控制台，不脱离 Job Object                    |
+| 298 | 同上 + `CREATE_NEW_PROCESS_GROUP`                        | 还是挂在父 Job 里                              |
+| 299 | + `CREATE_BREAKAWAY_FROM_JOB`                          | Win10 1809+ 才支持，且父 Job 需设 `BREAKAWAY_OK` |
+| 302 | `ShellExecuteW`                                        | 部分 EDR/杀软 hook Shell，导致静默失败              |
 
 **v1.0.304 方案**：`Command::new("powershell.exe").args(["Start-Process", ...]).spawn()`
 
 PowerShell `Start-Process` 是 Windows 上真正"启动独立进程"的标准方式：
+
 1. 通过 Shell 服务层创建新进程
 2. 100% 脱离父 Job Object（任何 EDR 都不会拦截）
 3. 独立测试验证：父进程 exit 后 cmd.exe 完整跑完 ✅
 
-**新增调试日志**：spawn 前后写 `%TEMP%\cncoder_install_debug.log`，如果用户还报不行，
+**新增调试日志**：spawn 前后写 `%TEMP%\cncoder_install_debug.log`，如果用户还报不行，  
 看这个文件就能知道卡在哪一步。
 
 ## [CLI/GUI 1.0.303] - 2026-09-15
 
 ### 修复：search_session_history 触发 panic assertion failed: self.is_char_boundary(new_len)
 
-**触发条件**：消息内容包含 lowercasing 后 byte 长度变化的 Unicode 字符
+**触发条件**：消息内容包含 lowercasing 后 byte 长度变化的 Unicode 字符  
 （如土耳其语 `İ`→`i`、德语 `SS`→`ß`、部分全角字符）。
 
 **根因**（session_store.rs search_history 片段截取）：
+
 ```rust
 let text = msg.content.as_text().to_lowercase();
 let pos = text.find(keywords[0]);         // byte 偏移 into lowercased text
@@ -1664,10 +1729,11 @@ s.truncate(end_orig);                     // panic! end_orig 不是 char boundar
 &s[start_orig..]                          // panic! start_orig 不是 char boundary
 ```
 
-当 lowercasing 改变了某些字符的 byte 长度，text 和 s 的 byte 位置不再对齐，
+当 lowercasing 改变了某些字符的 byte 长度，text 和 s 的 byte 位置不再对齐，  
 用 text 的 byte 偏移切 s 就很可能切到多字节 UTF-8 字符中间 → panic。
 
 **修复**：全部改用 char 级操作：
+
 1. 在原始 s 的 lowercased 版本里找关键词位置（保证对齐）
 2. 用 `chars().collect::<Vec<char>>()` 按 char 索引截取
 3. 兜底分支也从 `s.truncate(400)` 改为 `s.chars().take(400).collect()`
@@ -1679,26 +1745,28 @@ s.truncate(end_orig);                     // panic! end_orig 不是 char boundar
 **问题**：点击"立即安装并重启"后，APP 窗口关闭但安装向导不出现。
 
 **根因**：`spawn_install_script` 用 `Command::new("cmd").creation_flags(0x09000200).spawn()`
-+ `std::process::exit(0)`。`creation_flags(0x09000200)` = 
-`CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`。
+
+- `std::process::exit(0)`。`creation_flags(0x09000200)` =  
+  `CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`。
 
 **但 Windows Job Object 机制**：
+
 - Windows 8+ 把子进程挂进父进程的 Job Object（Tauri/WebView2 常在 Job 中运行）
-- `CREATE_BREAKAWAY_FROM_JOB` 只有当父 Job 设有 `JOB_OBJECT_LIMIT_BREAKAWAY_OK`
+- `CREATE_BREAKAWAY_FROM_JOB` 只有当父 Job 设有 `JOB_OBJECT_LIMIT_BREAKAWAY_OK`  
   标志（Win10 1809+ 才普遍支持）时才生效
 - 如果标志缺失，CREATE_BREAKAWAY_FROM_JOB 被 **静默忽略**
-- 然后 `std::process::exit(0)` 触发 Job Manager 清理所有 Job 成员
+- 然后 `std::process::exit(0)` 触发 Job Manager 清理所有 Job 成员  
   → cmd.exe（还在 sleep 等待杀掉旧进程）被一起终止 → 安装向导根本没拉起
 
-**修复**：改用 Win32 `ShellExecuteW` 替代 `CreateProcess` 族。
-ShellExecuteW 不继承父进程的 Job Object（它走 Shell 服务进程），
+**修复**：改用 Win32 `ShellExecuteW` 替代 `CreateProcess` 族。  
+ShellExecuteW 不继承父进程的 Job Object（它走 Shell 服务进程），  
 彻底脱离父进程的 Job 绑定，保证 install_update.cmd 在父 exit 后继续运行。
 
-| 对比 | `Command::new` (CreateProcess) | `ShellExecuteW` |
-|------|-------------------------------|-----------------|
-| Job 继承 | ✅ 默认继承父 Job（需 BREAKAWAY_OK 才能脱离） | ❌ 完全不继承 |
-| 被 exit 连带杀 | 风险高（依赖 Job 配置） | 零风险 |
-| 工作目录 | 默认继承父进程 CWD | 显式传入 working_dir |
+| 对比         | `Command::new` (CreateProcess)   | `ShellExecuteW`  |
+| ---------- | -------------------------------- | ---------------- |
+| Job 继承     | ✅ 默认继承父 Job（需 BREAKAWAY_OK 才能脱离） | ❌ 完全不继承          |
+| 被 exit 连带杀 | 风险高（依赖 Job 配置）                   | 零风险              |
+| 工作目录       | 默认继承父进程 CWD                      | 显式传入 working_dir |
 
 ## [CLI/GUI 1.0.301] - 2026-09-15
 
@@ -1707,39 +1775,44 @@ ShellExecuteW 不继承父进程的 Job Object（它走 Shell 服务进程），
 **问题 1 — 任务完成后总结有时不格式化，关 APP 重开才正常**：
 
 ChatPanel 里 `isSummary` 判定需要同时满足两个条件：
+
 ```ts
 const isSummary = isFinalAssistantMessage !== false && hasSummaryTag;
 ```
-其中 `isFinalAssistantMessage` 依赖遍历 renderItems 检查后面是否还有
-tool_call/assistant——在 streaming bubble 残留、done 事件未被正确 flush、
-或 React 18 批量更新竞态下会被误判为 false，导致含 `<summary-start>` 的
+
+其中 `isFinalAssistantMessage` 依赖遍历 renderItems 检查后面是否还有  
+tool_call/assistant——在 streaming bubble 残留、done 事件未被正确 flush、  
+或 React 18 批量更新竞态下会被误判为 false，导致含 `<summary-start>` 的  
 真正总结消息被当成普通文本渲染（无总结卡片、无标题、无格式化）。
 
-关闭 APP 重开后从 JSON 全量 rebuild（`rebuildDisplayItemsFromEvents`）
+关闭 APP 重开后从 JSON 全量 rebuild（`rebuildDisplayItemsFromEvents`）  
 绕过了这个竞态，所以格式化恢复。
 
 **修复**：移除 `isFinalAssistantMessage !== false` 守卫，改为
+
 ```ts
 const isSummary = hasSummaryTag;
 ```
 
 **安全性分析**：
+
 - 曾用这个守卫防止"模型在早期用 `<summary-start>` 包装计划/进展"导致误判
 - 但现在有 **双保险**：
-  1. `finalizeFinishedTurn`（isRunning→false effect 兜底）只给"工具调用之后的
+  1. `finalizeFinishedTurn`（isRunning→false effect 兜底）只给"工具调用之后的  
      最后一个助手消息"注入 summary-start 标签
   2. `appendEvents`（增量路径）同理
-- 模型自己在中间位置输出 `<summary-start>` 的情况极低（progressive summary）
+- 模型自己在中间位置输出 `<summary-start>` 的情况极低（progressive summary）  
   且渲染为总结卡片也无大碍
 
 **问题 2 — 编辑工具 fingerprint 未全量覆盖**：
 
-此前只有 edit_file、write_file、multi_edit、multi_file_edit、
-insert_at_line、replace_lines、syntax_aware_edit 中部分工具调用了
+此前只有 edit_file、write_file、multi_edit、multi_file_edit、  
+insert_at_line、replace_lines、syntax_aware_edit 中部分工具调用了  
 `record_file_fingerprint`，导致 stale check 在其他工具成功编辑后失效。
 
-**修复**：批量在所有 `write_edit_file_with_encoding(...)` 成功路径后加
+**修复**：批量在所有 `write_edit_file_with_encoding(...)` 成功路径后加  
 `record_file_fingerprint(context, &full_path, &content)`，确保：
+
 - edit_file（多成功分支）× 4
 - insert_at_line × 1
 - multi_edit × 1
@@ -1749,63 +1822,67 @@ insert_at_line、replace_lines、syntax_aware_edit 中部分工具调用了
 
 ### 修复清单
 
-| 文件 | 改动 |
-|------|------|
-| gui/src/components/ChatPanel.tsx | 移除 isFinalAssistantMessage 守卫 |
+| 文件                                   | 改动                                                           |
+| ------------------------------------ | ------------------------------------------------------------ |
+| gui/src/components/ChatPanel.tsx     | 移除 isFinalAssistantMessage 守卫                                |
 | crates/cncoder-tools/src/executor.rs | 7 处 write_edit_file_with_encoding 后补 record_file_fingerprint |
 
 ## [CLI/GUI 1.0.300] - 2026-09-15
 
 ### 修复：LLM 摘要文件清单标注"不存在"状态 + edit_file 错误精准推断
 
-**问题 1 — 压缩后模型幻觉不存在的文件路径**：
-18:40 会话在压缩后（iteration 100+），模型开始尝试读取 `src/Views/teacher`、
-`monitor_view.php`、`public/index.html` 这些不存在的路径——被压缩的"文件清单"
+**问题 1 — 压缩后模型幻觉不存在的文件路径**：  
+18:40 会话在压缩后（iteration 100+），模型开始尝试读取 `src/Views/teacher`、  
+`monitor_view.php`、`public/index.html` 这些不存在的路径——被压缩的"文件清单"  
 只列了路径，没有标注"已确认不存在"状态，模型默认所有被提到的文件都存在。
 
 **根因**：
-- LLM 摘要 prompt 的文件清单只要求"读取过/修改过/创建过/删除过的重要文件路径"，
+
+- LLM 摘要 prompt 的文件清单只要求"读取过/修改过/创建过/删除过的重要文件路径"，  
   没有要求记录"list_directory/read_file 失败（文件不存在）"的情况
 - 摘要里 `未读待查：README.md、public/index.html` 让模型误以为这些文件存在
 
-**修复**（crates/cncoder-core/src/context.rs LLM 摘要 prompt）：
+**修复**（crates/cncoder-core/src/context.rs LLM 摘要 prompt）：  
 文件清单要求分三类列出，每条开头必须带状态标记：
+
 - ✅ 存在/已读/已修改/已创建
 - ❌ 已确认不存在：list_directory/read_file 失败的文件必须在此体现
-- ❓ 问题清单提到但未验证
-→ 压缩后模型看到 ❌ 标记就不会再尝试读取这些路径
+- ❓ 问题清单提到但未验证  
+  → 压缩后模型看到 ❌ 标记就不会再尝试读取这些路径
 
-**问题 2 — edit_file 失败错误消息不够精准**：
-edit_file 匹配失败时，错误消息笼统说"已被之前的编辑修改"，不区分"外部修改"
+**问题 2 — edit_file 失败错误消息不够精准**：  
+edit_file 匹配失败时，错误消息笼统说"已被之前的编辑修改"，不区分"外部修改"  
 和"模型自己的多轮编辑冲突"。
 
-**根因**：`file_was_stale`（指纹检测）在**成功 edit 后会被更新为最新**，
-所以当模型 A 成功 edit 后，模型 B 用 A 之前的 old_str 编辑时——文件指纹和记录的一致，
+**根因**：`file_was_stale`（指纹检测）在**成功 edit 后会被更新为最新**，  
+所以当模型 A 成功 edit 后，模型 B 用 A 之前的 old_str 编辑时——文件指纹和记录的一致，  
 stale check 返回 false。但 old_str 确实找不到！
 
-**修复**（crates/cncoder-tools/src/executor.rs execute_edit_file 错误分支）：
+**修复**（crates/cncoder-tools/src/executor.rs execute_edit_file 错误分支）：  
 错误消息根据 `file_was_stale` 分两条完全不同的路径：
+
 - file_was_stale = true → "文件已被外部修改，指纹失效，请重新读取"
-- file_was_stale = false → "文件未被外部修改，极可能是你之前 edit_file 成功后
+- file_was_stale = false → "文件未被外部修改，极可能是你之前 edit_file 成功后  
   改变了文件结构，当前 old_str 已不存在。这不是工具 bug，是多轮编辑的自然冲突。"
-  
+
   并给出针对性建议："重点检查你刚才 edit 成功修改的那个区域附近"
 
 ## [CLI/GUI 1.0.299] - 2026-09-15
 
 ### 修复：工具错误消息冗余完整路径 + 清理 os error 噪音 + 前端增强显示
 
-**问题**：工具调用失败后，前端只显示长完整路径（如 `E:\develop\csip-php\src\Views\teacher`），
-真正的失败原因（"文件不存在" / "权限不足"）被挤到了 `io::Error Display` 里（如
+**问题**：工具调用失败后，前端只显示长完整路径（如 `E:\develop\csip-php\src\Views\teacher`），  
+真正的失败原因（"文件不存在" / "权限不足"）被挤到了 `io::Error Display` 里（如  
 `"系统找不到指定的文件。 (os error 2)"`）。
 
-**根因**：executor.rs 中 27 处文件 IO 错误直接把 `std::io::Error Display` 拼进 ToolError，
-再加上完整路径占位，导致错误消息格式如：
+**根因**：executor.rs 中 27 处文件 IO 错误直接把 `std::io::Error Display` 拼进 ToolError，  
+再加上完整路径占位，导致错误消息格式如：  
 `"无法访问路径 'E:\develop\csip-php\src\Views\teacher': 系统找不到指定的文件。 (os error 2)"`
 
 **后端修复**（crates/cncoder-tools/src/executor.rs）：
+
 1. 新增 `io_error_reason(&std::io::Error) -> &'static str` 辅助函数：
-   - 按 `io::ErrorKind` 分类返回固定中文短句（NotFound→"文件或目录不存在"、
+   - 按 `io::ErrorKind` 分类返回固定中文短句（NotFound→"文件或目录不存在"、  
      PermissionDenied→"权限不足"、AlreadyExists→"目标已存在" 等）
    - 兜底分支覆盖 Windows 中文本地化 io 错误文本（"系统找不到指定的文件"）
    - 完全丢弃 `(os error N)` 调试噪音
@@ -1814,10 +1891,12 @@ stale check 返回 false。但 old_str 确实找不到！
    - 新：`format!("无法访问路径: {}", io_error_reason(&e))`
 
 **前端修复**（gui/src/utils/chatTransformers.ts cleanToolErrorReason）：
+
 - 新增 `(os error N)` 正则清理
 - 新增长 Windows 完整路径截断：超过 3 级目录的路径简化为 `'.../src/Views/teacher'`
 
 **效果**：
+
 - 错误消息从 120+ 字符压缩到 20-30 字符
 - 真正的失败原因（"文件或目录不存在"）直接出现在工具卡片上
 - 模型在压缩后收到的错误反馈也更简洁，减少无效 token 消耗
@@ -1828,50 +1907,52 @@ stale check 返回 false。但 old_str 确实找不到！
 
 **用户报告**：18:40 新开一个对话，发了任务后 CnCoder 只做了一个 todo_write 和 5 次 read_file 就开始上下文压缩。
 
-**根因**：`compact_pipeline` 第 2/4 层使用硬编码的 `budget.total_capacity * 65% / 80%` 作为触发阈值，
-完全绕过了用户设置的 `compaction_threshold`。在用户配置 `context_window=500000`（但 ProviderConfig::openai
-默认 max_context_window=200000 未被用户值覆盖）的情况下，硬编码阈值变成 130K / 160K，而本地 token 估算器
+**根因**：`compact_pipeline` 第 2/4 层使用硬编码的 `budget.total_capacity * 65% / 80%` 作为触发阈值，  
+完全绕过了用户设置的 `compaction_threshold`。在用户配置 `context_window=500000`（但 ProviderConfig::openai  
+默认 max_context_window=200000 未被用户值覆盖）的情况下，硬编码阈值变成 130K / 160K，而本地 token 估算器  
 可能高估 2 倍以上，导致实际 API prompt 仅 70K 时估算已超过 160K，第 4 层 LLM 摘要被触发。
 
 **修复**：统一使用 `compaction_threshold`（用户设置值，clamp 到 budget.total_capacity）作为唯一权威阈值：
+
 - 第 2 层渐进裁剪：`compaction_threshold * 65%`
 - 第 4 层 LLM 摘要：`compaction_threshold * 80%`
 - `needs_compaction_for_messages`：`> compaction_threshold`（原本正确）
 
 形成三层渐进式触发：65% → 80% → 100%，全部基于用户设置值。
 
-附带修复：ProviderConfig 默认 `max_context_window=200_000` 不跟随用户设置的 `general.context_window`，
+附带修复：ProviderConfig 默认 `max_context_window=200_000` 不跟随用户设置的 `general.context_window`，  
 但这不影响本次修复效果——compact_pipeline 现在以 compaction_threshold 为准。
 
 ## [CLI/GUI 1.0.297] - 2026-09-15
 
 ### 新能力：search_session_history 工具——让模型主动找回被压缩的历史消息
 
-上下文压缩后，即使 v1.0.296 保证了用户消息永不截断 + session 摘要完整保留用户意图段，
-模型在多轮对话中仍可能因摘要裁剪而丢失早期完整细节（如用户最初给的 P0/P1/P2 共 32 个
+上下文压缩后，即使 v1.0.296 保证了用户消息永不截断 + session 摘要完整保留用户意图段，  
+模型在多轮对话中仍可能因摘要裁剪而丢失早期完整细节（如用户最初给的 P0/P1/P2 共 32 个  
 问题的完整列表、之前做过的某个关键决定）。
 
-本次新增 `search_session_history` 内置工具，让模型可以**主动从持久化会话 JSON 文件中
+本次新增 `search_session_history` 内置工具，让模型可以**主动从持久化会话 JSON 文件中  
 按关键词检索历史消息**，相当于给压缩后的会话加了一个"可搜索的外部记忆层"。
 
 **使用方式**：`search_session_history(query="P0 问题", max_results=5, role="user")`
+
 - query: 搜索关键词，空格分隔多关键词时 AND 匹配（同时出现）
 - role: 可选，按 user/assistant/tool 角色过滤
 - max_results: 可选，默认 10，最多 50 条
 
 **实现架构**：
+
 - 新增 `SessionHistorySearcher` trait（cncoder-tools::types），避免 cncoder-tools 反向依赖 cncoder-core 的循环依赖
-- `SessionStoreSearcher`（cncoder-core::session_store）实现该 trait，直接从 `SessionStore::load()` 读取
+- `SessionStoreSearcher`（cncoder-core::session_store）实现该 trait，直接从 `SessionStore::load()` 读取  
   持久化 JSON，做关键词过滤 + 片段截取
 - ToolContext 新增 `session_history_searcher` 字段，GUI 启动时注入 `Arc<SessionStoreSearcher>`
 - executor.rs 新增 `execute_search_session_history` 执行器函数
 - registry.rs 注册为 `ProjectManagement` 类内置工具
 
-这是业界主流编程 AI（Claude Code / Cursor / GitHub Copilot）的通用做法——
+这是业界主流编程 AI（Claude Code / Cursor / GitHub Copilot）的通用做法——  
 完整历史存 JSON，压缩管线做摘要裁剪，模型按需主动检索。
 
 ## [CLI/GUI 1.0.296] - 2026-09-15
-
 
 ### 根本性修复：用户消息在压缩中被截断丢失
 
@@ -1880,7 +1961,6 @@ stale check 返回 false。但 old_str 确实找不到！
 **根因**：两层压缩管线都在截断用户消息：
 
 1. **第 2 层 `snip_compact_if_needed`**（压力分级裁剪）：当上下文使用率超过 50%（pressure 1）时，中间段用户消息被截断到 500 字符（头尾保留）；超过 70% 降到 300 字符；超过 85% 降到 150 字符。用户长指令一旦不在最近 20 条消息内，就会被截头去尾，关键细节丢失。
-
 2. **`promote_to_session_summary`**（多层级 session 摘要合并）：每累计 5 次压缩，把所有 turn 摘要合并为 session 摘要时，**每个 turn 摘要只截取前 500 字符**。但 turn 摘要里 `<user_intents>`（用户意图）段排在 actions/decisions/tool_calls 之后，前 500 字符根本到不了用户意图段。即便到了，session 摘要总长还有 3500 字符上限，会把后面的用户意图截掉。
 
 **修复**：
@@ -1897,6 +1977,7 @@ stale check 返回 false。但 old_str 确实找不到！
 此前应用启动时只要检测到 `update_pending.json` 就无条件提示"已成功更新到 vX"。但该标记在**下载完成后即写入**，是"安装开始"标记而非"成功"凭证：若安装引导脚本未真正跑完，标记残留，下次启动仍然误报"成功"，导致出现"点击安装后窗口关闭无反应、桌面图标仍是旧版、却提示已成功安装新版本"的假象。
 
 修复：引入**安装成功标记 `update_success.json`**，仅由安装引导脚本在**确认安装成功并启动新版后**才写入；前端优先读成功标记——
+
 - 有成功标记 → 才提示"已成功更新到 vX"。
 - 无成功标记但仍有 pending → 提示"上次更新未完成，安装未成功，请重新下载"，并清理标记。
 - 三平台安装脚本（Windows cmd / macOS sh / Linux sh）均在各自"确认新版就绪"路径写入成功标记。
@@ -1956,8 +2037,8 @@ stale check 返回 false。但 old_str 确实找不到！
 
 针对 09:09 之后会话暴露的两处根因问题做彻底修复：
 
-- **修复：CodeGraph 主表频繁损坏（`database disk image is malformed`）根因**。[background_indexer.rs](crates/cncoder-codegraph/src/background_indexer.rs) 持独立长连接写库、绕过 [facade.rs](crates/cncoder-codegraph/src/facade.rs) 的进程级 `CODEGRAPH_WRITE_LOCK`，与自动同步线程/agent 工具形成**两个并发写者**打到同一个 `codegraph.db`，导致主表被并发写坏、查询时才暴露。现 `CODEGRAPH_WRITE_LOCK` 暴露为 `pub(crate)`，后台索引器写库（删旧→插节点/边→写文件记录）纳入同一把锁 → 进程内同一时刻只有一个写者；`open_self_healing` 自愈的删库+重建也持锁，避免删掉正被写入的活连接文件。
-- **修复：所有 codegraph 查询工具缺失"运行期损坏自愈重试"**。[codegraph_tools.rs](crates/cncoder-tools/src/codegraph_tools.rs) 新增统一入口 `run_codegraph_query`（开库→查询→命中 SQLite 损坏则自愈重建→重试一次），应用到 `explore / callers / callees / references / hierarchy / path / test_affected / rename_symbol` 等此前裸调的查询工具——此前仅 `search` 有重试，`codegraph_explore` 命中损坏便直接失败返回、模型被迫手动 `codegraph_init --force` 重建。
+- **修复：CodeGraph 主表频繁损坏（`database disk image is malformed`）根因**。[background\_indexer.rs](crates/cncoder-codegraph/src/background_indexer.rs) 持独立长连接写库、绕过 [facade.rs](crates/cncoder-codegraph/src/facade.rs) 的进程级 `CODEGRAPH_WRITE_LOCK`，与自动同步线程/agent 工具形成**两个并发写者**打到同一个 `codegraph.db`，导致主表被并发写坏、查询时才暴露。现 `CODEGRAPH_WRITE_LOCK` 暴露为 `pub(crate)`，后台索引器写库（删旧→插节点/边→写文件记录）纳入同一把锁 → 进程内同一时刻只有一个写者；`open_self_healing` 自愈的删库+重建也持锁，避免删掉正被写入的活连接文件。
+- **修复：所有 codegraph 查询工具缺失"运行期损坏自愈重试"**。[codegraph\_tools.rs](crates/cncoder-tools/src/codegraph_tools.rs) 新增统一入口 `run_codegraph_query`（开库→查询→命中 SQLite 损坏则自愈重建→重试一次），应用到 `explore / callers / callees / references / hierarchy / path / test_affected / rename_symbol` 等此前裸调的查询工具——此前仅 `search` 有重试，`codegraph_explore` 命中损坏便直接失败返回、模型被迫手动 `codegraph_init --force` 重建。
 - **增强：`is_healthy()` 增加 `PRAGMA quick_check`**，[facade.rs](crates/cncoder-codegraph/src/facade.rs) 现可探测主表（nodes/edges）页损坏，不再只查 FTS5；新增回归测试 `test_is_healthy_catches_main_table_corruption_keeps_header`。全量 151 个 codegraph 测试通过。
 - **修复：任务一启动即误判"任务完成"**。[ChatPanel.tsx](gui/src/components/ChatPanel.tsx) 新增 `isFinalAssistantMessage` 终局判定——只有当某助手消息是其所在轮**最终消息**（其后再无工具调用/助手消息）时才把 `<summary-start>` 渲染为"任务完成"。此前模型在任务**早期**用 `<summary-start>` 包装"计划/进展"（如"## 全面代码审查计划"）也会被误判为完成。
 
@@ -1976,7 +2057,7 @@ stale check 返回 false。但 old_str 确实找不到！
 
 ### 增强：CodeGraph 检索召回补强 + 修复仓库符号地图截断计数
 
-对集成进判定链路的 codegraph 代码知识图谱（22 个 codegraph_* 工具）做了一次系统梳理，确认调用图边构建（`resolve_all` 覆盖 `index_all`/`sync`/`index_file` 三处路径）、每轮自动上下文注入、跨语言解析全部可用，并修复/补强两处检索缺陷：
+对集成进判定链路的 codegraph 代码知识图谱（22 个 codegraph\_* 工具）做了一次系统梳理，确认调用图边构建（`resolve_all` 覆盖 `index_all`/`sync`/`index_file` 三处路径）、每轮自动上下文注入、跨语言解析全部可用，并修复/补强两处检索缺陷：
 
 - **修复：仓库符号地图截断计数错误**：[agent.rs](crates/cncoder-core/src/agent.rs) 中「另有 N 个符号」原来恒显示 ≤15（用 `symbols.len()`），现正确显示被省略的符号数 `top_level_total - MAX_SYMBOLS_PER_FILE`。
 - **增强：camelCase 中段词 / 中文中间词检索恢复**：[queries.rs](crates/cncoder-codegraph/src/db/queries.rs) 中 FTS5 默认 unicode61 分词无法拆开 `getUserById` 与连续中文，导致搜 `byId`、`获取用户` 中间段漏召回；`name_segment_vocab` 拆分表建了却从未接入检索。现 `search_nodes` 在 FTS 命中不足时追加段匹配回退（全小写 name 包含每个查询段的子串匹配，`ESCAPE` + `like_escape` 防通配符注入），不动 schema、免重建索引，`codegraph_search` 工具与每轮自动 RAG 同时受益。
@@ -2073,15 +2154,18 @@ stale check 返回 false。但 old_str 确实找不到！
 针对真实项目（csip-php）今日使用过程中暴露的几类高频工具失败做了根因定位与修复，避免任务中途因工具失败卡住：
 
 **write_file / 原子写入（`cncoder-tools/src/lib.rs`）**
+
 - 修复写入目标文件时因 Windows 只读属性或文件被其它进程占用而报「拒绝访问 (os error 5)」的失败。
 - 加固 `atomic_write_file_sync`：写入前自动清除目标只读属性；`NamedTempFile.persist`（rename 覆盖）遭 PermissionDenied 时，自动降级为直接截断写入并带短时重试，优先保证内容写成功。
 - 新增 Windows 只读覆盖回归测试。
 
 **http_request（`cncoder-tools/src/executor.rs`）**
+
 - 修复跟随重定向失败（如目标服务返回重定向循环超过 10 次）时只输出笼统「请求失败」、模型无法定位的问题。
 - 请求失败原因细分：重定向失败 / 超时 / 连接失败 / 请求体失败，并给出可操作建议（如本地服务循环可传 `follow_redirects=false`）。
 
 **edit_file / multi_edit（`cncoder-tools/src/executor.rs`）**
+
 - 「缺少必需参数 old_str」改为给出下一步指引：需提供准确复制的旧片段；若要整体覆写文件请改用 `write_file`，引导模型自纠，避免盲试。
 
 ## [CLI/GUI 1.0.279] - 2026-09-13
@@ -2091,20 +2175,24 @@ stale check 返回 false。但 old_str 确实找不到！
 本版建立"权限不足不再硬失败"的命令执行权限机制：当执行某一命令时权限不足，会向用户弹出审批对话框，由用户在「拒绝 / 本次允许 / 始终允许」三选一中选择；若选「始终允许」，该命令自动写入持久化白名单（跨会话、跨项目生效）。机制与设置页「安全与沙箱」的权限模式、命令白名单、沙箱严格模式紧密联动，真正把执行权限交给用户配置。
 
 **执行器（`cncoder-tools/src/executor.rs`）**
+
 - 白名单门不再硬失败：命令不在白名单时返回 `ToolError::RequiresApproval`，由上层汇入用户审批对话框；新增 `session_allowed_commands` 会话级放行集，用户选「本次允许」后本会话内放行。
 - 复合命令（含 `&&`、`||`、`;`、`|`）拆分后逐条校验，防止 `ls && rm -rf /` 借首词绕过白名单。
 - 危险命令（`rm -rf /`、`format` 等）仍**硬性拦截、绝不弹窗**，先于白名单门校验。
 
 **Agent（`cncoder-core/src/agent.rs`）**
+
 - `check_sandbox_guard` 拒绝结果分类为 `SandboxDenial::Hard`（破坏性/路径越界，直接反馈失败）与 `Ask`（权限不足可询问用户，汇入审批弹窗）。
 - `ApprovedAll`（始终允许）→ 同步会话放行 + 写入持久化审批规则 + 持久化信任列表；`Approved`（本次允许）→ 仅会话放行。
 
 **沙箱（`cncoder-sandbox/src/{error.rs,permission.rs,guard.rs}`）**
+
 - 新增 `SandboxError::ApprovalRequired` 变体；`guard_operation` 将权限不足与破坏性命令区分返回。
 - 新增 `is_destructive_command`、`list_persistent_rules`、`remove_persistent_rule`、`list_all_persistent_rules`、`remove_persistent_rule_all`；持久化规则存于 `~/.cncoder/approval_rules.json`。
 - 新增回归测试：破坏性命令硬拒、严格模式未知命令可询问、持久化规则加载。
 
 **服务端 / GUI（`cncoder-server/src/main.rs`、`gui/src-tauri/src/lib.rs`）**
+
 - `SandboxGuard` 初始化与配置热重载时均 `load_persistent_rules(project_root)`，使「始终允许」规则重启后仍生效。
 - 新增 Tauri 命令 `get_approval_rules` / `remove_approval_rule`。
 - 设置页「安全与沙箱」新增「已信任命令列表」，展示并管理跨项目持久化信任命令。
@@ -2116,10 +2204,12 @@ stale check 返回 false。但 old_str 确实找不到！
 本版针对仪表盘失效（任务进度不更新、Token 今日=0 / 周月停滞、会话概览与工具统计不准）定位到两处根因并根治，同时修正任务列表选取逻辑。
 
 **Token 统计"今日恒 0 / 周月停滞"根因修复**
+
 - 根因：仪表盘 Token 权威来源是每日用量账本 `~/.cncoder/usage/YYYY-MM-DD.jsonl`，而 GUI 真正入口是 `agent.run()`（分步循环），推理完成在 `step_decide` 的两个分支（工具调用 / 最终回复）定案——此前这两处只发 `InferenceComplete` 事件、**从不写账本**，导致今日文件缺失（账本停在 09-12）。上一轮修复落在 `run_single`，GUI 根本不走该路径，等同无效。
 - 修复：在 `crates/cncoder-core/src/agent.rs` `step_decide` 的两个推理定案分支各补 `record_usage` 无条件落账，token 记录与成本估算解耦（未知价格按 0）。 `agent.rs` `step_decide`
 
 **任务进度"新任务不显示"根因修复**
+
 - 根因：`get_dashboard_stats` 取任务列表用 `sessions.iter().rev().take(20)`，但 `session_store.list()` 已按 `updated_at` **降序**返回，`.rev()` 反成升序再 `take(20)` 取的是 **20 条最早会话**；会话数一超 20，新会话永远进不了列表。
 - 修复：`gui/src-tauri/src/lib.rs` 改为 `sessions.iter().take(20)` 直接取最近 20 条会话。 `lib.rs` `get_dashboard_stats`
 
@@ -2132,11 +2222,13 @@ stale check 返回 false。但 old_str 确实找不到！
 本版针对排查会话日志发现的两次工具失败根因进行真正修复，显著提升工具成功率。
 
 **codegraph_search 失败修复（22:17 那次 `database disk image is malformed`）**
+
 - 根因：`is_healthy()` 旧实现用**单个 token 的 FTS MATCH 探测**，但 FTS5 损坏可能只存在于**局部 segment/term**——探测词未命中损坏段时被误判"健康"，`open_self_healing` 因而跳过删除重建；真正搜索（多词 OR）读到损坏段才报错失败。
 - 修复：`is_healthy()` 改用 FTS5 自带 **`integrity-check` 命令逐页校验整段倒排索引**与内容表一致性，**任意一处损坏都会报错**，保证 `open_self_healing` 可靠触发一次性删除重建自愈。 `crates/cncoder-codegraph/src/facade.rs` `is_healthy`
 - 新增回归测试 `test_open_self_healing_detects_localized_fts_corruption`（注入损坏→判定不健康→自愈重建→可搜索），共 **149 个** codegraph 测试通过。
 
-**mcp__Playwright__browser_navigate 超时修复（17:17 那次 `等待 MCP 服务器响应超时`）**
+**mcp\_\_Playwright\_\_browser_navigate 超时修复（17:17 那次 `等待 MCP 服务器响应超时`）**
+
 - 根因：MCP 客户端读响应用了**硬编码 30s 超时**，与 executor 侧设计的总超时（默认 120s，专门为慢 MCP 服务器预留）冲突——该 30s 内层超时把"仍在正常处理但较慢"的服务器（如 Playwright 冷启动 + 加载慢页面）提前判死，且留下残留导航导致后续 `ERR_ABORTED`。
 - 修复：内层读超时放宽到 **300s**，只作真死/挂起兜底；真正的总预算仍由 executor 的 `tool_timeouts["mcp_timeout_secs"]`/`["mcp"]`（默认 120s）在 select! 中截断并触发服务器重启，语义清晰、不再误杀慢服务器。 `crates/cncoder-tools/src/mcp.rs` call 读循环
 
@@ -2223,6 +2315,7 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 **修复**：`build_fts_query` 改用 **OR** 语义（任一词命中即可入候选），再由 bm25 排序 + `min_score` 过滤保证相关度，大幅提升召回率。[queries.rs](crates/cncoder-codegraph/src/db/queries.rs)
 
 **严格测试**：
+
 - 单元：插入含 `exam_source` 字段与中文 docstring 的节点后，单关键词可命中、完整自然语言 query 现可召回两个 exam 节点。[queries.rs](crates/cncoder-codegraph/src/db/queries.rs)
 - 端到端：索引 PHP 的 ExamController（含中文 docstring），`build_context_formatted` 用与事故一致的 query 现返回非空 `## Code Context`。[facade.rs](crates/cncoder-codegraph/src/facade.rs)
 - 全量：cncoder-codegraph 132 项、cncoder-tools 808 项测试全部通过，无回归。
@@ -2245,12 +2338,12 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 
 ### 改进：GitHub 内置 MCP 未配置 token 时的明确引导
 
-- `list_repos` 未指定 owner 且未配置 token 时，拦截文案补充 `.env` 配置路径（项目根目录 `.env` 或用户全局 `~/.cncoder/.env`），并明确"需要认证的 GitHub 工具暂不可用"。[builtin_mcp.rs](crates/cncoder-tools/src/builtin_mcp.rs)
+- `list_repos` 未指定 owner 且未配置 token 时，拦截文案补充 `.env` 配置路径（项目根目录 `.env` 或用户全局 `~/.cncoder/.env`），并明确"需要认证的 GitHub 工具暂不可用"。[builtin\_mcp.rs](crates/cncoder-tools/src/builtin_mcp.rs)
 - `github_api_error_for_test` 的 401/403 引导同步补充 `.env` 配置说明。
 
 ### 验证：内置服务器 + 外部 MCP 全量可用性测试
 
-- **内置服务器**：新增集成测试 `test_builtin_memory_crud_works`（memory 增删查全链路）、`test_builtin_sqlite_query_works`（只读 query/list_tables/describe_table）、`test_builtin_github_list_repos_preempts_when_no_token`（无 token 拦截含 .env 指引）。cncoder-tools 集成测试 25 项全部通过。[bugfix_test.rs](crates/cncoder-tools/tests/bugfix_test.rs)
+- **内置服务器**：新增集成测试 `test_builtin_memory_crud_works`（memory 增删查全链路）、`test_builtin_sqlite_query_works`（只读 query/list_tables/describe_table）、`test_builtin_github_list_repos_preempts_when_no_token`（无 token 拦截含 .env 指引）。cncoder-tools 集成测试 25 项全部通过。[bugfix\_test.rs](crates/cncoder-tools/tests/bugfix_test.rs)
 - **外部 MCP（真实连接验证）**：临时验证程序读取用户 mcp_servers.json 逐个启动 client 并 list_tools —— **Playwright 连接成功（24 个工具）**、**Tavily Search 连接成功（5 个工具）**；并实际调用 `tavily_search` 走国内镜像**返回真实搜索结果（北京天气，4500+ 字符）**，确证 api.tavily.cn 可用。
 
 ### 验证
@@ -2265,8 +2358,8 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 
 对 `session_20260912020802` 的 188 次工具事件逐帧复盘，确认 1.0.266 已修复 web_fetch 403 / check_code_health / begin_edit_transaction 后，剩余失败根因并修复：
 
-- **mcp__Tavily_Search__tavily_search 幽灵工具（调用即"未注册"）**：该服务器未配置/未连接，但其 `mcp__` 工具名因磁盘缓存残留仍进入模型工具清单，模型看到就调用、调用必失败。**修复**：`refresh_mcp_tools` 末尾新增幽灵服务器检测（`detect_ghost_mcp_servers`），凡注册表中有 `mcp__{server}__{tool}` 但当前无任何客户端连接的服务器，一律从 registry 与工具清单清除（内置 `builtin_` 服务器始终放行）。新增单元测试 `test_detect_ghost_mcp_servers` 覆盖：幽灵服务器识别、多工具去重、内置/活跃服务器放行。[agent.rs](crates/cncoder-core/src/agent.rs)
-- **mcp__builtin_github__list_repos 401 Requires authentication**：未配置 GitHub 令牌时请求 `/user/repos` 必然 401，此前只透传 GitHub 原文，模型无法判断根因。**修复**：① 无 token 且未指定 owner 时**提前拦截**，不发起注定失败的请求，直接给出可操作引导（配置 GITHUB_TOKEN/GH_TOKEN，或指定公开 owner 走公开端点）；② 401/403 统一转成带【原因与修复】的错误；③ `list_repos` 工具描述明确标注认证前提。新增测试 `test_github_list_repos_no_token_preemptive_guide` / `test_github_api_error_401_has_guidance`。[builtin_mcp.rs](crates/cncoder-tools/src/builtin_mcp.rs)
+- **mcp\_\_Tavily_Search\_\_tavily_search 幽灵工具（调用即"未注册"）**：该服务器未配置/未连接，但其 `mcp__` 工具名因磁盘缓存残留仍进入模型工具清单，模型看到就调用、调用必失败。**修复**：`refresh_mcp_tools` 末尾新增幽灵服务器检测（`detect_ghost_mcp_servers`），凡注册表中有 `mcp__{server}__{tool}` 但当前无任何客户端连接的服务器，一律从 registry 与工具清单清除（内置 `builtin_` 服务器始终放行）。新增单元测试 `test_detect_ghost_mcp_servers` 覆盖：幽灵服务器识别、多工具去重、内置/活跃服务器放行。[agent.rs](crates/cncoder-core/src/agent.rs)
+- **mcp\_\_builtin_github\_\_list_repos 401 Requires authentication**：未配置 GitHub 令牌时请求 `/user/repos` 必然 401，此前只透传 GitHub 原文，模型无法判断根因。**修复**：① 无 token 且未指定 owner 时**提前拦截**，不发起注定失败的请求，直接给出可操作引导（配置 GITHUB_TOKEN/GH_TOKEN，或指定公开 owner 走公开端点）；② 401/403 统一转成带【原因与修复】的错误；③ `list_repos` 工具描述明确标注认证前提。新增测试 `test_github_list_repos_no_token_preemptive_guide` / `test_github_api_error_401_has_guidance`。[builtin\_mcp.rs](crates/cncoder-tools/src/builtin_mcp.rs)
 
 ### 改进：减少模型臆造工具名（create_file 等）
 
@@ -2284,7 +2377,7 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 
 ### 修复：单元测试跨模块并行偶发失败（共享 CNCODER_HOME 竞态）
 
-`cargo test -p cncoder-core` 全量并行时 `trajectory::test_append_db_reopen_preserves_seq` 与 `usage_accounting::test_append_multiple_dedup_projection` 必失败、隔离运行必通过。**根因**：三个模块（trajectory / usage_accounting / restart_snapshot）各自声明独立的 `static ENV_TEST_LOCK`，互不互斥，却都通过 `std::env::set_var("CNCODER_HOME", ...)` 修改进程级环境变量——并行时互相覆盖导致读错目录。**修复**：在 crate 根新增共享测试锁 `crate::test_env_lock()`，三个模块统一复用同一把锁。全量测试由"1957 通过 + 2 失败"恢复为 **1960 全部通过**。[lib.rs](crates/cncoder-core/src/lib.rs) / [trajectory.rs](crates/cncoder-core/src/trajectory.rs) / [usage_accounting.rs](crates/cncoder-core/src/usage_accounting.rs) / [restart_snapshot.rs](crates/cncoder-core/src/restart_snapshot.rs)
+`cargo test -p cncoder-core` 全量并行时 `trajectory::test_append_db_reopen_preserves_seq` 与 `usage_accounting::test_append_multiple_dedup_projection` 必失败、隔离运行必通过。**根因**：三个模块（trajectory / usage_accounting / restart_snapshot）各自声明独立的 `static ENV_TEST_LOCK`，互不互斥，却都通过 `std::env::set_var("CNCODER_HOME", ...)` 修改进程级环境变量——并行时互相覆盖导致读错目录。**修复**：在 crate 根新增共享测试锁 `crate::test_env_lock()`，三个模块统一复用同一把锁。全量测试由"1957 通过 + 2 失败"恢复为 **1960 全部通过**。[lib.rs](crates/cncoder-core/src/lib.rs) / [trajectory.rs](crates/cncoder-core/src/trajectory.rs) / [usage\_accounting.rs](crates/cncoder-core/src/usage_accounting.rs) / [restart\_snapshot.rs](crates/cncoder-core/src/restart_snapshot.rs)
 
 ### 验证
 
@@ -2300,15 +2393,16 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 
 - **web_fetch 抓取 GitHub 返回 403 Forbidden（×3 根因）**：GitHub 要求所有 REST/页面请求必须携带 `User-Agent` 头，否则按管理规则拒绝（"must have a User-Agent header"）。`get_web_fetch_client()`（web_fetch 共享 HTTP 客户端）此前未设置 UA，导致抓取 GitHub 仓库/搜索 API 常被拒，模型被迫改用 `http_request` 手动补 UA 兜底。**修复**：在 `execute_web_fetch` 的共享 `reqwest::Client` 注入默认 `User-Agent`（与 web_search 一致）。[executor.rs](crates/cncoder-tools/src/executor.rs)
 - **check_code_health 空存根（调用即失败）**：该工具在 registry.rs 注册进模型工具清单，却无对应执行 handler，模型一调用即返回"尚未实现执行逻辑"，白消耗一次调用并误导。**修复**：移除该未实现 stub 的注册（全库无其它引用）；如需复杂代码健康统计，用 `grep_search`/`search_content` 组合或实现 handler 后再单独注册。避免发布"注册了却用不了"的空工具。[registry.rs](crates/cncoder-tools/src/registry.rs)
-
 - **begin/commit/rollback/list_edit_transaction 四个编辑事务工具——注册即必败空存根**：四个 handler 全部依赖 `context.edit_transaction_callback`，而该回调在 CLI/GUI/server 所有入口统一为 `None`（从未接线），模型调用任何一个必然返回"编辑事务回调未配置"。与 check_code_health 同一类缺陷。**修复**：移除这四个工具的注册；多文件原子编辑由 `multi_edit` 承担，其内部已内置优雅降级（callback 为 None 时退化为非事务模式，仍保证原子性）。handler 与分发分支保留作为将来真正实现事务回调后的可恢复地基。[registry.rs](crates/cncoder-tools/src/registry.rs)
 
 其余 4 次失败归因为环境/凭据，非代码缺陷（提示已足够明确，不重复诱导调用）：
+
 - `mcp__Tavily_Search__tavily_search` 未注册：当前未连接该 MCP 服务器，属模型对可用工具集误判，工具已正确报"未注册"。
 - `mcp__builtin_github__list_repos` 401 `Requires authentication`：GitHub 令牌未配置，缺凭据所致。
 - `web_fetch` 之外的 `http_request` 抓 GitHub 仓库页：新版已携带 UA 后规避（见上）。
 
 ### 过程与 CodeGraph 观察
+
 - 本次（最新版）`codegraph_report`/`codegraph_explore` 已可成功调用，印证 CodeGraph 索引自愈（WAL + 运行期重建）已让图谱在真实项目可用；随后模型仍较多用 `read_file` 整文件读"臃肿控制器"，符号级定位可进一步依赖 CodeGraph（配合 1.0.265 已强化的 `codegraph_search` 描述与系统引导）。
 
 ### 修复：编辑失败"反复出现"的深度根因（multi_edit / edit_file）
@@ -2451,7 +2545,7 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 
 ### 修复：`run_command` 误将良性 PowerShell 只读命令判为"危险命令"
 
-- **根因**：POSIX 命令替换启发式（`$(` / 反引号）对 PowerShell 也会生效，但 `looks_like_powershell` 识别面过窄（仅 $_ / $env: / ForEach-Object 等），无法识别 `$p = '...'` 变量赋值、`.NET 静态调用（`[System.IO.File]::ReadAllBytes`）以及 `Write-Host`/`Get-Content` 等常见 cmdlet，导致内联 PowerShell（如本次真实故障中的 BOM 检查命令）被误拦。
+- **根因**：POSIX 命令替换启发式（`$(` / 反引号）对 PowerShell 也会生效，但 `looks_like_powershell` 识别面过窄（仅 $_ / $env: / ForEach-Object 等），无法识别 `$p = '...'` 变量赋值、`.NET 静态调用（`[System.IO.File]::ReadAllBytes`）以及 `Write-Host`/`Get-Content\` 等常见 cmdlet，导致内联 PowerShell（如本次真实故障中的 BOM 检查命令）被误拦。
 - **修复（`crates/cncoder-tools/src/executor.rs`）**：强化 `looks_like_powershell`，新增识别 .NET 静态调用 `]::`、常见 PowerShell cmdlet、以及 `$ident = ...` 变量赋值（新增 `regex_var_assign` 手写扫描，仅认含赋值符 `=` 的形态，保住 POSIX 命令替换拦截）。补充今天真实命令回归断言，`echo $(rm -rf ...)`/反引号命令替换仍被拦截。
 
 ### 修复：`read_file_lines` 因参数名混淆（offset/limit）被参数校验拦截
@@ -2586,7 +2680,7 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
   - `cmake`——关键字/所有函数调用（CMake 大小写不敏感）+ 字符串 + 注释
   - `zig`——关键字：pub/fn/struct/enum/union/comptime + 字符串 + 注释
   - `nginx`——关键字：server/http/events/location/proxy_pass/listen + 变量 `$arg_xxx` + 注释
-- Markdown 渲染层（`MarkdownRenderer.tsx` 用 react-syntax-highlighter Prism）本身已原生支持 gradle/groovy/makefile/cmake/zig/nginx 等 300+ 语言，聊天中的 ```gradle 代码块已正常高亮，无需额外修改。
+- Markdown 渲染层（`MarkdownRenderer.tsx` 用 react-syntax-highlighter Prism）本身已原生支持 gradle/groovy/makefile/cmake/zig/nginx 等 300+ 语言，聊天中的 \`\`\`gradle 代码块已正常高亮，无需额外修改。
 
 ## [CLI/GUI 1.0.246] - 2026-09-09
 
@@ -2737,11 +2831,13 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 用户报告：任务有正常输出时仍被"Agent 运行超时 (1800秒)"终止。经查，根因是 GUI 外层 `tokio::time::timeout(1800s, agent.run())` 的**纯墙钟硬上限**，与模型输出多少无关；它拦截了仍在正常推进（有正文/有工具活动）的长任务，且提示"请检查网络连接或模型配置"具有误导性。
 
 **核心修复：总超时改为「产出感知」滚动超时（agent.rs）：**
+
 - 新增 `last_activity_instant` 滚动基准：只要近期有正文输出（Inferring 产出正文）或工具有效执行（Executing 完成）即被重置。持续推进的长任务（打包/编译/安装/大量工具调用）不再因固定 1800s 墙钟被误停。
 - 仅当整个窗口内既无正文、也无工具活动（模型/网络真正卡死）才触发 `agent_timeout_secs` 超时。
 - 触发后再先**自动注入一次「继续」**（`MAX_AUTO_CONTINUE_NUDGES=1`）尝试续跑，仍无产出才以**准确文案**停止（"连续 Ns 无有效产出…任务已停止"），不再提示网络/配置。
 
 **外层兜底放宽（lib.rs）：**
+
 - GUI 外层 `tokio::time::timeout` 由固定 1800s 改为更宽的兜底：`max(agent_timeout_secs, inference_timeout_secs × max_iterations + 3h)`，上限 24h，保证内部优雅路径先触发、外层仅在灾难性挂死时兜底。
 - 外层报错文案改为"Agent 运行异常挂死（超过外层兜底 …秒），任务已终止"，不再误导用户检查网络。
 
@@ -2754,6 +2850,7 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 将输入缓存对齐从「概要指令对齐」推进到「session-context 信封」级别，并补齐工具调用侧的重复成败熔断与 bash 写文件防护。全部测试通过，无编译警告。
 
 **session-context 信封（新增 session_context.rs / agent.rs / context.rs）：**
+
 - 新增 session-context 信封机制：将运行态快照（环境 / 工作区 / 背景记忆）封装成一条带 SHA-256 digest 的独立 user 消息，插在对话历史最前方，紧邻用户轮之前。
 - 系统提示前置注入 PolicyBlock，声明信封为「最新后台事实」，可覆盖早前信封但绝不覆盖系统提示或用户当前请求。
 - 信封按「稳定段在前」渲染（Environment → Workspace → Background memory），后面的段变化时前面的稳定段仍能复用前缀缓存。
@@ -2762,10 +2859,12 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 - 压缩请求 / 后台摘要请求通过前缀重放已组装消息列表，同样携带信封，与主请求共享完整缓存前缀。
 
 **写工具重复成败熔断（agent.rs）：**
+
 - 新增语义级写工具「重复成功」熔断：write_file / edit_file / multi_edit / multi_file_edit / move_file 及写入型 bash 命令，按「工具名 + 参数语义签名」检测重复成功，达到阈值（3 次）后阻塞并提示换策略，防止反复写文件空转。
 - bash 写文件命令识别（`is_shell_file_write_command`）：识别 `cat > / <<`、`echo > / >>`、`sed -i`、`tee`、`curl -o` 等写入型命令，纳入成败熔断签名。
 
 **工具结果全局保留存储（新增 tool_result_store.rs / executor.rs）：**
+
 - 进程级全局存储，按 tool_call_id 索引完整工具结果（容量上限防膨胀），支持被截断后按需读取恢复。
 - FIFO 插入顺序淘汰，确定性可测试（修复 HashMap 迭代顺序导致的不确定淘汰）。
 
@@ -2776,22 +2875,27 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 对上下文压缩与 token 估算子系统进行了缓存命中率导向的重构，压缩调用与主对话共享相同前缀，显著提升 provider 输入缓存命中；引入预生成轮次摘要机制，压缩触发时零 LLM 调用完成拼装。全部 1881 + 58 项测试通过，无警告。
 
 **压缩请求缓存对齐（context.rs）：**
+
 - 压缩摘要请求改为「系统提示词 + 原样消息前缀重放 + 追加唯一压缩指令」形态，与主对话请求共享前缀，命中输入缓存，边际成本大幅降低。
 - 摘要调用使用会话当前模型而非 default_model，输出预算上限 8192 token（`SUMMARY_OUTPUT_MAX_TOKENS`）。
 - 前缀估算 token 不足时降级为有界序列化形态，防止缓存未命中时的浪费。
 
 **预生成轮次摘要（context.rs / agent.rs）：**
+
 - 任务轮完成后，若该轮新增消息 ≥ 3000 token（`TURN_DIGEST_MIN_TOKENS`），后台生成缓存对齐的轮次摘要存入 `PreparedDigestStore` 备用（不注入消息流）。
 - 压缩触发时优先拼装「预生成摘要们 + 16% token 预算的 verbatim tail」，无需再发起大摘要调用；含旧 compacted_summary 合并与水位线签名校验（消息列表被重建时自动重置）。
 - 未覆盖中段过大时回退 LLM 摘要，保证压缩质量。
 
 **verbatim tail token 预算制（context.rs）：**
+
 - 压缩时原样保留的最近对话由固定条数改为窗口容量 16%（`RECENT_TAIL_BUDGET_RATIO`）的 token 预算制，大窗口下保留更多、小窗口下不过度膨胀。
 
 **token 估算校准（token_counter.rs）：**
+
 - 借鉴 Reasonix tokPerChar 自适应：每次推理后用 API 真实 usage 校准全局估算因子（EMA 平滑 0.2，比例钳制 [0.25, 4.0]），压缩触发阈值与尾部预算判定自动逼近真实值。
 
 **压缩经济性与降级：**
+
 - 折叠区估算 token < 400（`MIN_FOLD_TOKENS`）时跳过 LLM 摘要调用，避免小对话浪费。
 - 新增单元测试覆盖：请求形态、阈值门控、摘要拼装、水位线校验、经济性判断等场景。
 
@@ -2802,6 +2906,7 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 对 CnCoder 全部内置工具与核心模块进行了逐项代码审查，修复 16 处缺陷，覆盖工具系统、会话/上下文、任务调度、权限/安全、代码编辑等子系统。所有修复均通过 1938 项 lib 测试，无编译警告与失败。
 
 **工具系统（cncoder-tools）：**
+
 - **hashline.rs**：修正换行处理边界，修复内容末尾缺失换行时哈希计算不一致。
 - **resolve_path**：符号链接路径校验修复，避免对符号链接路径误判为非法。
 - **extract_zip**：补充 zip-slip 路径穿越检查，防止解压时写出目标目录之外。
@@ -2811,6 +2916,7 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 - **move_file**：覆盖判断与跨设备移动逻辑修复（原 `rename` 跨盘失败，现已回退到 copy+delete）。
 
 **核心模块（cncoder-core）：**
+
 - **soft_interrupt.rs**：固定临时文件路径导致并发写冲突，改用进程级自增序列生成唯一临时文件名。
 - **harden_permissions.rs**：macOS 上 `mode` 与类型位直接比较导致权限判断错误，改为用 `0o7777` 掩码后比较。
 - **workspace_trust.rs**：时间计算无符号下溢，改用 `saturating_sub`。
@@ -2838,11 +2944,9 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 - **run_command：Windows 统一改用 PowerShell，与文档环境一致**
   - 此前误用 `cmd /C`，但系统提示词一直告知模型"Windows + PowerShell"，导致模型按指南发出 `Get-ChildItem`、`Remove-Item` 等命令被 cmd.exe 拒绝，报"不是内部或外部命令"，形成反复失败。
   - 新增 `run_command_shell()`，Windows 统一用系统自带 `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command`；普通/流式/后台三处执行路径全部对齐（executor.rs）。
-
 - **load_skill：索引未命中时磁盘兜底扫描新装 Skill**
   - 会话启动后新安装的 Skill 尚未进入内存索引，`load_skill` 会误报"未找到 Skill"。
   - `load_skill_content` 与 `SkillLoader::load_skill_content` 增加磁盘兜底：按"项目级 → 全局 → 已装插件包内的 skills 目录"直接定位并加载，同步收集 supporting_files/scripts（runtime.rs）。
-
 - **重启后历史聊天记录时间戳保留原时间**
   - 历史会话经事件流重建显示时用 `new Date()` 兜底成"重新打开的时刻"，导致每条消息时间变成打开时间。
   - 新增 `backfillOriginalTimestamps`：从后端 `map_session_messages` 已持久化的 `timestamp_secs` 按"角色 + 内容匹配"拷回真实创建时间（chatTransformers.ts / ChatPanel.tsx）。
@@ -2857,7 +2961,6 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 - **新增 `install_skill` / `install_plugin`**：从本地目录或 Git 仓库（`git clone --depth 1`）安装到正确的 `global`（`~/.cncoder/...`）或 `project`（`{项目}/.cncoder/...`）位置；支持 `./SKILL.md`、`./skills/*/SKILL.md`、深层嵌套自动定位；幂等（已存在不覆盖）；`sanitize_name` 剥离开头分隔符/点号防路径穿越。
 - **新增 `install_mcp`**：把 MCP server 配置**原子追加**（临时文件 + rename）写入 GUI 读取的 `mcp_servers.json`，同名去重不覆盖；拆出 `install_mcp_at` 便于测试隔离。
 - **防幻觉路径失速检测（接续 v1.0.227）**：会话初始化即确定真实环境并权威告知 LLM；增加对"反复臆造路径/不兼容命令空转"的检测兜底，修复简单任务烧大量 token 问题。
-
 - **涉及文件**：
   - crates/cncoder-tools/src/install.rs（新增）
   - crates/cncoder-tools/src/executor.rs
@@ -2874,7 +2977,6 @@ SQL / Objective-C / Perl / Zig 因 crates.io 语法 SDK 与核心 tree-sitter 0.
 - **agent.rs（会话环境块强化）**：安装/启动时即检测确定本版本 CnCoder 的真实环境，系统提示词「环境信息」段新增 `Shell 类型`、`run_command 应使用`（含该 Shell 的正确命令集）与「命令约定（已确定当前环境，禁止使用本环境不兼容的命令）」三级权威说明，并复述文件操作专用工具优先（move_file/copy_file/delete_file/write_file/edit_file/rename_symbol）。跨平台：Windows→PowerShell，Linux→bash，macOS→zsh/bash。
 - **registry.rs（run_command 工具描述中性化）**：不再写死 Windows，改为「具体操作系统与 Shell 类型以系统提示词「环境信息」段为准」，分平台给出正确语法与禁止项。
 - **executor.rs（失败纠错动态化）**：run_command 报「不是内部或外部命令」时，按实际 OS 动态生成纠错提示（Windows 改 PowerShell，POSIX 改标准命令），不再固定写 Windows。
-
 - **涉及文件**：
   - crates/cncoder-core/src/agent.rs
   - crates/cncoder-tools/src/registry.rs
@@ -2888,7 +2990,6 @@ Agent 完成简单任务时常因绕路临时生成 `_xxx.py`、`_tmp.sh` 等调
 
 - **file_activity.rs（文件活动统计）**：`SessionFileActivity::record` 新增临时文件剔除策略——收到 `Delete` 时把该路径从 `file_stats` 移除，于是 `recently_modified()` / `touched_files()`（变动视角）与 `top_files()`（热度/上下文提示）都不再包含它；`records` 仍保留删除记录供审计追溯，`modifying_ops` 仍计入删除本身（删除即修改性操作）。
 - **context.rs（压缩摘要 `<modified-files>`）**：扫描 `assistant` 工具调用时，若某文件先被 `write_file/edit_file/apply_patch` 加入修改列表、随后被 `delete_file/remove_file/delete_files` 删除，则同时从 `modified_files` 与 `read_files` 剔除（JSON 与 fallback 两条路径分支均已覆盖）。
-
 - **涉及文件**：
   - crates/cncoder-core/src/file_activity.rs
   - crates/cncoder-core/src/context.rs
@@ -2903,7 +3004,6 @@ Agent 完成简单任务时常因绕路临时生成 `_xxx.py`、`_tmp.sh` 等调
 - **run_command 工具描述注入 Windows 环境约定（registry.rs）**：明确「当前为 Windows + PowerShell，禁用 bash/Unix 语法（ls/mv/cp/rm/cat /cd /d）」并指引文件操作优先用 `move_file / copy_file / delete_file / write_file / edit_file / rename_symbol` 专用工具，仅执行外部程序时（git/dart/flutter/pytest 等）才用 shell。
 - **命令失败即时纠错提示（executor.rs）**：`run_command` 失败且 stderr 命中「不是内部或外部命令 / not recognized」时，在结果末尾注入 Windows 语法纠正指引，帮模型下一条消息立即切换正确工具/语法，避免在同一坑上反复重试、徒增迭代与 token。
 - **list_directory 工具描述建议（registry.rs）**：默认勿开 recursive，定位特定类型文件优先用 search_files / grep_search 定向搜索，输出更精简。
-
 - **涉及文件**：
   - crates/cncoder-tools/src/executor.rs
   - crates/cncoder-tools/src/registry.rs
@@ -2943,7 +3043,6 @@ Agent 完成简单任务时常因绕路临时生成 `_xxx.py`、`_tmp.sh` 等调
 - **剪贴板工具重写**：`clipboard_write` 改 stdin 管道传输（突破 Windows 命令行 ~32KB 限制）+ 显式 UTF-8 编码声明（中文不再乱码）；`clipboard_read` 同步 UTF-8 处理 + 超时保护。
 - **multi_edit 语义确认**：保持 v1.0.143「未指定 occurrence 时替换第一处」序列化编辑语义（与 Claude Code MultiEdit 一致），仅增强 0 匹配错误指引。
 - **写操作清单补全**：`is_write_operation` 补入 `notebook_edit` / `symlink` 等工具，计划模式拦截与审批提示覆盖完整。
-
 - **涉及文件**：
   - crates/cncoder-tools/src/executor.rs
   - crates/cncoder-tools/src/lib.rs
@@ -3052,233 +3151,177 @@ Agent 完成简单任务时常因绕路临时生成 `_xxx.py`、`_tmp.sh` 等调
 ### 上下文压缩执行逻辑加固：空摘要兜底 + 零删减防空转循环；移除 GUI 编辑菜单
 
 - **问题**：压缩执行在特定情况下出现异常——
-
   1. **空摘要空壳**：规则压缩对"无归入分段"的被压消息产出只有开/闭标签的空壳摘要（如 `<compaction count="N"></compaction>`），压缩后上下文信息丢失，影响任务连续性。
-  2. **零删减压缩循环**：LLM 摘要降级 + 规则压缩原样返回（tool 配对失败/对话段已 ≤ keep\_recent）时，压缩后消息数未减少，但 `needs_compaction` 仍判超阈值 → 反复触发压缩 → 反复注入强制续行消息并提示"正在执行上下文压缩"，形成空转循环。
-
+  2. **零删减压缩循环**：LLM 摘要降级 + 规则压缩原样返回（tool 配对失败/对话段已 ≤ keep_recent）时，压缩后消息数未减少，但 `needs_compaction` 仍判超阈值 → 反复触发压缩 → 反复注入强制续行消息并提示"正在执行上下文压缩"，形成空转循环。
 - **修复**：
-
   - **空摘要兜底**：`generate_summary` 当结构化摘要无任何实质分段时，自动追加 `<compaction_fallback>` 确定性兜底段，逐条归总被压消息（每条 ≤400 字符），确保"已压缩历史摘要"始终携带可用实质内容，杜绝空壳摘要。
-
   - **零删减防空转**：新增 `AgentLoopState.compaction_no_reduction` 标志；`step_compact` 压缩后若 `消息数未减少` 即置位，写入 BuildingPrompt 触发点时（`needs_compaction_for_messages` 与 4 层管线 `llm_compacted` 双入口）均将其抑制一次，改由 4 层压缩管线做字符级裁剪，并在构建 Prompt 前安全复位。避免反复注入强制续行消息、反复弹出"正在执行上下文压缩"的空转死循环。
-
 - **涉及文件**：crates/cncoder-core/src/context.rs（`generate_summary` 空摘要兜底）、crates/cncoder-core/src/agent.rs（新增 `compaction_no_reduction` 字段及防空转逻辑）、CHANGELOG.md、Cargo.toml、gui/src-tauri/tauri.conf.json、gui/package.json、README.md。
-
 - **测试**：新增 `test_generate_summary_fallback_when_sections_empty`；cncoder-core 全量 1857 单测通过。
 
 ### UI：移除顶栏「编辑」菜单，仅保留「帮助」菜单
 
 - **变更**：TitleBar 顶栏去掉「编辑」下拉菜单（撤销/重做/复制/剪切/粘贴），只保留「帮助」菜单与窗口控件，界面更简洁。
-
 - **涉及文件**：gui/src/components/TitleBar.tsx（删除编辑菜单 state/ref/handler、`Edit` 相关图标 import）。
 
 ### 修复：切换项目根目录后，新会话 agent 仍读取旧项目内容
 
-- **问题**：在设置中把项目根目录改为新目录（如 `E:\develop\novel_reader`）后，新会话让 agent 了解项目，返回的却仍是旧项目（如"开心打气球"）的结果。原因是运行时切换 project\_root 只更新了配置/状态，而会话执行器（ToolExecutor）的工具工作目录 `working_dir` 是启动时从旧项目快照克隆的，导致工具相对路径解析、Repository Map、项目扫描等仍落在旧目录。
-
+- **问题**：在设置中把项目根目录改为新目录（如 `E:\develop\novel_reader`）后，新会话让 agent 了解项目，返回的却仍是旧项目（如"开心打气球"）的结果。原因是运行时切换 project_root 只更新了配置/状态，而会话执行器（ToolExecutor）的工具工作目录 `working_dir` 是启动时从旧项目快照克隆的，导致工具相对路径解析、Repository Map、项目扫描等仍落在旧目录。
 - **修复**：创建新会话执行器时，用当前 `project_root` 覆盖 `working_dir`，使新会话的工具工作目录与设置同步。
-
 - **涉及文件**：gui/src-tauri/src/lib.rs（send-message 会话创建处同步 `fresh_executor.context_mut().working_dir`）。
 
-## \[CLI/GUI 1.0.215] - 2026-09-04
+## [CLI/GUI 1.0.215] - 2026-09-04
 
 ### 资源管理器打开文件改进：图片正确预览、文档调用系统默认应用、打不开时提示
 
 - **问题**：资源管理器中双击文件统一走 `read_file` 读内容进编辑器，图片/PDF/Office 等二进制文件被渲染成乱码。
-
 - **修复**：
-
   - **图片**（png/jpg/jpeg/gif/webp/bmp/ico/tiff/svg）：在 GUI 内打开图片预览 Tab 居中显示，不再显示二进制乱码（新增后端 `read_image_data` 按扩展名识别 MIME 并返回 data URL，10MB 上限）。
-
   - **Office/PDF/压缩包/音视频/可执行等二进制文档**（doc/docx/xls/xlsx/ppt/pptx/pdf/zip/rar/7z/mp4/pdf 等）：调用系统默认关联应用打开（新增后端 `open_path_external`，Windows 用 `cmd /c start`、macOS `open`、Linux `xdg-open`），并在前端提示"已调用系统默认应用打开"。
-
   - **打不开时明确提示**：无关联应用时 toast 报错"无法用系统应用打开该文件，可能未安装关联程序"，不再把二进制内容读入编辑器显示乱码。
-
   - 文本/代码文件仍照常在编辑器打开。
+- **涉及文件**：gui/src-tauri/src/lib.rs（新增 `open_path_external`/`read_image_data` command 并注册）、gui/src/components/Editor.tsx（打开文件按扩展名分流 + 图片预览 Tab 渲染）、gui/src/utils/editorTabs.ts（`SortableTab.tabType` 支持 "image"）、gui/src-tauri/examples/e2e_test.rs（`AgentStreamEvent::User` 解构兼容新增 `images` 字段）。
 
-- **涉及文件**：gui/src-tauri/src/lib.rs（新增 `open_path_external`/`read_image_data` command 并注册）、gui/src/components/Editor.tsx（打开文件按扩展名分流 + 图片预览 Tab 渲染）、gui/src/utils/editorTabs.ts（`SortableTab.tabType` 支持 "image"）、gui/src-tauri/examples/e2e\_test.rs（`AgentStreamEvent::User` 解构兼容新增 `images` 字段）。
-
-## \[CLI/GUI 1.0.214] - 2026-09-04
+## [CLI/GUI 1.0.214] - 2026-09-04
 
 ### 聊天发送图片时，用户自己的气泡展示图片缩略图
 
 - **问题**：上传图片后大模型已能收到并解析图片（v1.0.213 解决多模态丢失），但用户在聊天框中自己的消息气泡里看不到所附图片，容易误以为没发出去；多图时也应有多个缩略图。
-
 - **根因**：发送时图片仅传入后端注入 agent 上下文，但回显的用户消息事件 `AgentStreamEvent::User { content }` 只携带纯文本，前端据此仅渲染文本气泡，图片数据在前端即被丢弃。
-
 - **修复**：
-
   - 后端：`AgentStreamEvent::User` 增加 `images: Vec<(media_type, data)>`（`#[serde(default)]`，旧会话事件反序列化兼容）；`send_message` 构造用户事件时把本次图片一并带上；`build_agent_event_data` 将图片序列化为 `[{"media_type","data"},...]` 推送前端。
-
   - 前端：`AgentStreamEvent` 与 `ChatDisplayItem` 的 user 类型增加 `images` 字段；事件→显示项转换（含流式增量路径）透传图片；用户气泡内、文本上方按 `flex-wrap` 渲染多张缩略图（`data:<media_type>;base64,<data>`）。
-
   - 历史重开会话仍经持久化的用户事件重建显示项，缩略图同样可恢复展示。
 
 ### 工具行范围参数说明强化 + 自洽纠正的工具调用失败弱化显示
 
-- **改进 1（工具说明）**：`read_file` 工具描述与 `end_line` 参数说明明确"结束行必须大于起始行（end\_line ≥ start\_line）"，且 `start_line` 与 `offset` 二选一、`offset+limit` 必须构成正读取范围，提醒大模型在调用前自检行范围，避免 `end_line(55) < start_line(70)` 这类低效失败（registry.rs）。
-
+- **改进 1（工具说明）**：`read_file` 工具描述与 `end_line` 参数说明明确"结束行必须大于起始行（end_line ≥ start_line）"，且 `start_line` 与 `offset` 二选一、`offset+limit` 必须构成正读取范围，提醒大模型在调用前自检行范围，避免 `end_line(55) < start_line(70)` 这类低效失败（registry.rs）。
 - **改进 2（自洽纠正不显示为错误）**：若某个失败的 `tool_call` 之后，LLM 自行用正确参数重新调用同一工具并成功，则该失败调用在聊天 UI 中不再渲染为醒目的红色"失败"卡片，而弱化为中性样式并标注"已重试成功"（图标取成功色、工具名常规色、边框不再标红）；成功的重试调用照常正常展示。实现：渲染层预计算"被后续最近一次同工具成功重试覆盖"的失败调用集合，将其作为 `selfCorrected` 传入 `MessageItem` 判定（ChatPanel.tsx）。
 
 ### 修复"压缩后重复总结、任务被拖长"（压缩续行在任务已完成时不再强制继续）
 
 - **问题**：任务在收尾阶段（模型已输出完整的"任务完成总结"）因上下文接近 Token 上限触发自动压缩，压缩后 `compaction_tolerance_remaining`（固定 3 次）导致**每次 Final 都被机械续行**——模型被反复拉回"再检查一遍"，重复输出多次总结并重复读取已读过的文件，浪费大量 tokens 与时间（实测某任务 03:33 本应结束，被拖到 03:36、重复总结 3 次）。
-
 - **根因**：压缩续行机制无条件对压缩后的前 3 次 Final 强制续行，未判断任务是否已实质完成。当压缩恰发生在收尾阶段（任务树此时已全部完成，模型总结本就正确）时，续行反而打断收尾、制造重复工作。
+- **修复**：在 run() 与 run_single() 两条压缩续行路径上增加守护条件——**任务树已全部完成（`completed ≥ total`** **且** **`total > 0`）时跳过强制续行**，让模型正确完成的收尾总结直接结束。任务树仍有未完成项（或为空、无法判定）时保留原有续行机会，防失忆误终止的语义不变（agent.rs）。
 
-- **修复**：在 run() 与 run\_single() 两条压缩续行路径上增加守护条件——**任务树已全部完成（`completed ≥ total`** **且** **`total > 0`）时跳过强制续行**，让模型正确完成的收尾总结直接结束。任务树仍有未完成项（或为空、无法判定）时保留原有续行机会，防失忆误终止的语义不变（agent.rs）。
-
-## \[CLI/GUI 1.0.213] - 2026-09-03
+## [CLI/GUI 1.0.213] - 2026-09-03
 
 ### 修复聊天上传图片后大模型收不到图（多模态丢失）
 
 - **问题**：在聊天输入框粘贴/选择图片后发送，模型回复"尚未看到任何图片"（如 `The user wants me to explain a picture, but I haven't seen any image yet.`），图片完全没有进入大模型上下文。
-
 - **根因**（两条链路叠加）：
-
   1. **agent 未接收图片**（agent.rs / lib.rs）：`send_message` 把图片正确组装成多模态 user 消息存入会话历史 `state.current_messages`，但真正驱动推理的 `agent.run(effective_message)` 只接收**纯文本字符串**，图片从未进入 agent 的 `messages` 上下文。
   2. **OpenAI 兼容接口序列化图片格式错误**（provider.rs）：OpenAiProvider 直接 `json!(request.messages)` 序列化，而 `MessageContent::Blocks` 里图片块被序列化成 Anthropic 风格内建结构体（`{"type":"image","source":{"type":"base64",...}}`），OpenAI 兼容自定义多模态模型无法识别，图片仍被丢弃。
-
 - **修复**：
-
   - `AgentLoop` 新增 `initial_images` 字段与 `set_initial_images()`；`run()`/`run_single()` 注入用户消息时，若携带图片则改用 `ChatMessage::user_multimodal` 将图片作为内容块写入上下文。
-
   - `send_message` 创建 agent 后，把本次发送的图片注入 agent（而非仅存会话历史）。
-
   - `OpenAiProvider` 新增 `openai_messages()`：序列化请求前，把含图片的用户消息改写为 OpenAI 规范的多模态数组 `[{"type":"text",...},{"type":"image_url","image_url":{"url":"data:<media_type>;base64,<data>"}}]`；其余消息（含 assistant 工具调用、tool 结果）保持 `ChatMessage` 完整序列化，不破坏工具调用链路。
-
   - 新增回归单测：验证图片序列化为 `image_url` data url、且 assistant 工具调用消息的 `tool_calls` 字段保留。
 
 ### 修复 MCP SSRF 单测的网络依赖（mcp.rs）
 
 - **问题**：`cargo test --workspace` 中 5 个 MCP 相关单测失败（`test_mcp_http_client_new`、`test_mcp_client_from_http_config`、`test_mcp_http_client_with_headers`、`test_cancel_request_http_not_supported`、`test_validate_mcp_url_rejects_internal`）。断言 `validate_mcp_url("http://example.com/mcp").is_ok()` 返回 Err。
-
 - **根因**：SSRF 校验 `is_internal_address(host, true)` 对域名 `example.com` 做**实时 DNS 解析**（executor.rs）。在离线/受控网络（如国内无法解析 `example.com`）环境下解析失败，触发"未知即拒绝"安全策略，把公网域名误判为内网，导致公网 URL 校验被拒。单测因此依赖外部 DNS，结果随网络环境漂移。
-
 - **修复**：将测试中的外部 URL 由 `http://example.com/mcp` 改为公网 IP 字面量 `http://1.1.1.1/mcp`。IP 字面量无需 DNS 即可由 `ip_is_internal` 判定为公网，测试确定性增强；同时保留对 `localhost:3000`、`169.254.169.254`（云元数据端点）等内网地址的 SSRF 拦截断言，安全语义不变。
 
-## \[CLI/GUI 1.0.212] - 2026-09-03
+## [CLI/GUI 1.0.212] - 2026-09-03
 
 ### 修复保存文件时"格式化失败: program not found"，并让 JS/TS 自动格式化真正可用
 
 - **问题**：编辑区开启自动格式化后，保存文件反复弹出黄色警告 `格式化失败: 运行 formatter 失败: program not found（文件已保存）`。实际文件已保存成功，但格式化被误报为失败；其中 JS/TS 属常见文件类型却始终无法格式化。
-
 - **修复**（gui/src-tauri/src/lib.rs `format_file`）：
-
   1. 启动 formatter 前用 `resolve_command_path` 解析完整可执行路径（Windows 下 `npx` → `npx.cmd`，优先 `.cmd/.bat/.exe` 真实文件），不再 `Command::new("npx")` 直接查找而漏掉批处理；
   2. JS/TS 的 `npx prettier` 增加 `--yes`，避免 npx 首次交互式询问"是否安装 prettier"在非交互环境卡住/失败；
   3. 各类型（rustfmt / gofmt / python -m black / npx prettier）工具**确实未安装**时判为"格式化工具不可用"，优雅跳过本次格式化并保留 `program not found` 兜底，保存正常、不再弹黄色警告。
-
 - **验证**：`cargo check -p cncoder-gui` 通过；用解析到的 `npx.cmd --yes prettier --parser babel` 对 JS 文件端到端格式化成功（stdout 输出正确格式化结果）。
 
-## \[CLI/GUI 1.0.208] - 2026-09-03
+## [CLI/GUI 1.0.208] - 2026-09-03
 
 ### 修复长耗时工具被"无正文墙钟"误杀，任务不再无故中断停止
 
 - **问题**：会话中任务在反复执行长耗时打包命令（`npx electron-packager`，单次可阻塞 300s）时，run 级"无正文墙钟"（默认连续 600s 未输出正文即停止）把工具**同步阻塞执行的时间**也算进"无正文"窗口。模型正确地在推进任务（打包→读产物→再打包），只是期间没输出正文 Token，累积的 300s×N 工具时间凑满 600s 即被判定"卡死黑洞"硬停，`任务已自动停止：模型连续 600s 未输出实际内容（仅思考/工具调用）`，任务中途夭折、无法收尾。
-
 - **根因**（agent.rs `run` 内无正文墙钟）：`last_wall_content_instant.elapsed()` 是纯墙钟，包含 `step_execute` 内被长耗时工具阻塞的全部时间。设计本意是检测"思考+换参数工具调用"死循环，但未区分"阻塞在长任务上"与"空转/病态循环"。
-
 - **修复**：新增 `wall_tool_blocked` 累计器——对每次 `step_execute` 的同步执行耗时计时并累加，墙钟判定改为有效时间 = `elapsed - wall_tool_blocked`；当真正产出正文 Token（或模型恢复成功）时清零两者。这样：
-
   - 合法长任务（打包/编译/安装/长测试）的阻塞时间不再计入"无正文"窗口 → 不再误杀，任务可正常完成；
-
   - 纯思考、空转、病态工具循环的时间仍被如实统计 → 卡死黑洞兜底检测保留。
 
-## \[CLI/GUI 1.0.211] - 2026-09-03
+## [CLI/GUI 1.0.211] - 2026-09-03
 
 ### 端到端验证 1.0.210 的 Electron 打包指导：CnCoder 自主闭环成功
 
-- **验证方式**：将 happy\_balloon\_quiz 的 `web/main.js` 重置为启动即失败的损坏态（`loadFile('app.asar/index.html')` + `NODE_ENV 未设置默认 development`），用 1.0.210 的 CnCoder CLI 以 `--permission-mode full-auto` 无头运行，任务为「打包为可运行 Windows 桌面应用并实际启动验证」。
-
+- **验证方式**：将 happy_balloon_quiz 的 `web/main.js` 重置为启动即失败的损坏态（`loadFile('app.asar/index.html')` + `NODE_ENV 未设置默认 development`），用 1.0.210 的 CnCoder CLI 以 `--permission-mode full-auto` 无头运行，任务为「打包为可运行 Windows 桌面应用并实际启动验证」。
 - **运行结果**：40 迭代、约 11 分钟，`success=true`。模型在系统提示的「桌面/Electron 构建·打包·验证权威规则」引导下**完全自主**完成闭环，无任何人工干预：
-
   1. 列出结构 → 定位真实入口 `web/index.html`（未假设在根）；
   2. 修复 `NODE_ENV 默认 development` → 改用 `const isDev = !app.isPackaged`（杜绝打包 exe 误走开发分支）；
   3. 修复无效路径 `loadFile('app.asar/index.html')` → `loadFile(path.join(__dirname,'web/index.html'))`；
-  4. 同步修复源码与打包副本混淆（web/main.js 与 build\_stage/main.js）；
+  4. 同步修复源码与打包副本混淆（web/main.js 与 build_stage/main.js）；
   5. 修改后重新打包生成最新产物；
   6. 实际启动 `开心打气球.exe` 并检查 stderr：无 `ERR_FILE_NOT_FOUND`/`Cannot find module`/`Error while loading`，进程 PID 存活稳定，判定通过。
-
 - **结论**：CnCoder 已在指令层具备"最正确的打包指挥"能力，无需代改目标工程即可让 LLM 自主完成并自证产物可用。产物：`dist\开心打气球-win32-x64\开心打气球.exe`。
 
-## \[CLI/GUI 1.0.210] - 2026-09-03
+## [CLI/GUI 1.0.210] - 2026-09-03
 
 ### 「继续」向上回溯真实目标任务 + 工具超时失败给出具体原因与应对指引 + 聊天列表滚动抖动消除
 
 #### 1. 「继续」不再被误认为新指令，避免反复折腾
 
 - **问题**：会话中用户发「继续」并非新指令，而是要求继续完成当初的目标任务。旧实现仅在"对话近几轮出现过任务完成/总结"时打一条复核提示，一旦用户连发多个「继续」或目标提示被压缩/折叠，模型就会把历史里的 continue 当成新任务，在即将收尾时再次调度大量工具调用、反复总结，浪费大量 tokens。
-
-- **修复**（agent.rs）：新增 `resolve_root_task_goal` 向上回溯——沿消息历史跳过连续的「继续」式短指令与系统注入提示，取最近一条带真实要求的用户指令作为目标；若历史为空再回退到会话使命（mission）记录的原始目标，最后回退到已捕获的 task\_goal。新增 `continue_goal_directive` 生成复核提示，携带真实目标任务，并明确三条规则：目标确已完成 → 不再调用任何工具、只输出简洁最终总结并询问；目标未完成 → 只推进该目标本身；不确定要继续哪项/是否完成 → 直接向用户提问，禁止盲目反复调用工具。
+- **修复**（agent.rs）：新增 `resolve_root_task_goal` 向上回溯——沿消息历史跳过连续的「继续」式短指令与系统注入提示，取最近一条带真实要求的用户指令作为目标；若历史为空再回退到会话使命（mission）记录的原始目标，最后回退到已捕获的 task_goal。新增 `continue_goal_directive` 生成复核提示，携带真实目标任务，并明确三条规则：目标确已完成 → 不再调用任何工具、只输出简洁最终总结并询问；目标未完成 → 只推进该目标本身；不确定要继续哪项/是否完成 → 直接向用户提问，禁止盲目反复调用工具。
 
 #### 2. 工具失败给出具体原因 + 成功给出结果
 
-- **排查**：核查今天 8:41 后会话（session\_202609012055348030000）的全部 34 次工具失败事件——read\_file / search\_in\_file / git\_log / git\_diff / edit\_file 等已返回具体原因（文件不存在并附相似路径建议、拒绝访问 os error 5、非 git 仓库、old\_str==new\_str 等），`run_python` 的参数校验也已指出缺 `code` 字段。**真正的大头是 13 次** **`run_command`** **反复「命令超时」**——旧超时文案只报一句超时，未给出为何超时、该如何处理，导致模型只能原样重试、反复烧 token。
-
+- **排查**：核查今天 8:41 后会话（session_202609012055348030000）的全部 34 次工具失败事件——read_file / search_in_file / git_log / git_diff / edit_file 等已返回具体原因（文件不存在并附相似路径建议、拒绝访问 os error 5、非 git 仓库、old_str==new_str 等），`run_python` 的参数校验也已指出缺 `code` 字段。**真正的大头是 13 次** **`run_command`** **反复「命令超时」**——旧超时文案只报一句超时，未给出为何超时、该如何处理，导致模型只能原样重试、反复烧 token。
 - **修复**（executor.rs）：把 4 处全局超时错误文案增强为"具体原因 + 分场景应对指引"——区分 长时间下载/编译/安装（pip install 编译 wheel、cargo build、npm install）、卡住等待交互输入、任务本身耗时长，并明确告知模型：确为长任务请用 `run_in_background=true` 转后台或增大 `timeout_ms`/`timeout_secs`，否则先排查是否在等输入或拆分为更小步骤，**不要原样重试**。覆盖：倒置 dispatch 的通用工具超时（`工具 'X' 执行超时（N秒）`，两处）、`run_command` 流式 120s 超时（保留已捕获的部分输出）、`run_python`/`run_javascript` 代码执行超时。成功结果仍经 `tool_result` 消息与 `ToolExecuted` 事件完整返回给 LLM 与 UI。
 
 #### 3. 聊天列表滚动抖动消除
 
 - 调整 ChatPanel 虚拟化懒加载：为 Virtuoso 增加 `increaseViewportBy={{ top: 600, bottom: 600 }}`，预渲染视口上下 600px 内的条目，让条目在滚入视口前完成挂载与高度测量，消除"滚到边缘才临时挂载 → 测量 → 布局跳动"导致的空白/闪烁/抖动。
 
-## \[CLI/GUI 1.0.206] - 2026-09-02
+## [CLI/GUI 1.0.206] - 2026-09-02
 
-### run\_command 派生 GUI/后台应用提前返回，修复"启动验证死循环 + 120s 假卡死"
+### run_command 派生 GUI/后台应用提前返回，修复"启动验证死循环 + 120s 假卡死"
 
-- **问题**：happy\_balloon\_quiz 会话中任务已修复构建成功并给出 `## 任务完成！` 总结，但 Agent 按"构建后必须启动产物验证"规则尝试启动 Electron GUI 应用时，`run_command` 对每条 `cmd /C start ...app.exe` 都阻塞 120s 后超时失败（"命令超时（120s），已终止"），模型换 `start`/`Start-Process`/`cmd /k` 等方式反复重试，陷入无法收尾的无限循环，直到用户手工中断——这正是用户感知的"明明做完了却又莫名其妙继续"。
-
+- **问题**：happy_balloon_quiz 会话中任务已修复构建成功并给出 `## 任务完成！` 总结，但 Agent 按"构建后必须启动产物验证"规则尝试启动 Electron GUI 应用时，`run_command` 对每条 `cmd /C start ...app.exe` 都阻塞 120s 后超时失败（"命令超时（120s），已终止"），模型换 `start`/`Start-Process`/`cmd /k` 等方式反复重试，陷入无法收尾的无限循环，直到用户手工中断——这正是用户感知的"明明做完了却又莫名其妙继续"。
 - **根因**（executor.rs `execute_run_command_streaming`）：工具只有在 **stdout 与 stderr 两个管道都读到 EOF** 才返回。当命令启动一个 GUI 应用/守护进程时，被派生的子进程**继承了输出管道的写端**，管道永远不会 EOF，导致工具白等满整个超时（120s）。对正常构建/测试命令不适用（直连子进程存活，会正常读到 EOF）。
-
 - **修复**：在流式读取循环中新增周期性探测——直连子进程（如 `cmd /C`）已退出后，若在 2s 宽限期内管道仍未 EOF，判定为"命令已将执行移交/启动后台或 GUI 应用"，立即提前返回当前已捕获的输出（记录 debug 日志），不再阻塞到整体超时；正常结束的子进程仍走标准 EOF 路径，不受影响。
-
 - **效果**：Agent 启动 GUI 应用约 2s 即返回成功，可用 `check_command`/进程探测确认已启动后正常收尾总结；消除连续 120s 假卡死、`已 N 秒未收到新事件，任务可能卡住了` 误报以及由此触发的启动验证死循环。
-
 - 新增回归测试 `test_run_command_returns_early_on_detached_child` 覆盖该路径。
 
-## \[CLI/GUI 1.0.205] - 2026-09-02
+## [CLI/GUI 1.0.205] - 2026-09-02
 
 ### 续跑护栏：任务完成后再次"继续"不再从头重跑
 
-- **问题**：happy\_balloon\_quiz 构建会话中，根任务已多次验证完成并给出完成总结后，用户发一个"继续"，模型把历史里的 continue 当作新指令，从头重新执行构建（main.js / package.json / 安装依赖 / 打包 / 验证），单轮产生 800+ 次冗余工具调用、多次失败，最终只能靠用户手工中断。
-
+- **问题**：happy_balloon_quiz 构建会话中，根任务已多次验证完成并给出完成总结后，用户发一个"继续"，模型把历史里的 continue 当作新指令，从头重新执行构建（main.js / package.json / 安装依赖 / 打包 / 验证），单轮产生 800+ 次冗余工具调用、多次失败，最终只能靠用户手工中断。
 - **根因**：`run()` 每次收到用户消息都会以全新一轮启动，模型面对历史中的"继续"指令且无新需求时，倾向"继续干活"而非"先判断任务是否已完成"。
-
 - **修复**（agent.rs）：新增续跑护栏——当用户消息是"纯继续"式短指令（「继续」「continue」「接着」「go on」等，且不含具体需求）且对话近几轮已出现过"任务完成"/完成总结时，在进入主循环前注入一条系统提示，要求模型先复核根任务是否确已完成：已完成则仅输出简洁完成总结、不再重复执行；有新的具体要求则按新需求执行。长消息或含具体内容的消息不受影响，仍按正常新任务处理。
+- 同时排查确认本会话其余工具失败（apply_patch 参数别名、package.json 配置文件过度保护、run_python 命令误传）均已在 v1.0.204 修复。
 
-- 同时排查确认本会话其余工具失败（apply\_patch 参数别名、package.json 配置文件过度保护、run\_python 命令误传）均已在 v1.0.204 修复。
-
-## \[CLI/GUI 1.0.204] - 2026-09-02
+## [CLI/GUI 1.0.204] - 2026-09-02
 
 ### 工具调用健壮性修复
 
-- **apply\_patch 参数别名兼容**：模型按 schema 别名（`path`/`old_str`/`new_str`/`file`）传参时，`apply_patch` 因 Rust 端仅识别 `file_path`/`old_content`/`new_content` 而报「参数验证失败」导致反复重试。已为 `PatchOperation` 各字段新增 serde `alias` 兼容，不再拦截合法调用。新增回归测试 `test_apply_patch_alias_compat`。
-
-- **配置文件保护过度拦截（package.json/cargo.toml）**：原「配置文件保护」用 `ends_with` 匹配任意路径，误把用户项目里的 `package.json`/`cargo.toml`/`tauri.conf.json` 一并拦截，导致 happy\_balloon\_quiz 等真实项目构建时反复失败、Agent 卡死。已收缩为仅保护 Agent 自身配置文件（`.mcp.json`、`.cncoder/*`、`.claude/*`、`.git/*`、`.env`），不再拦截用户项目的普通清单文件。
+- **apply_patch 参数别名兼容**：模型按 schema 别名（`path`/`old_str`/`new_str`/`file`）传参时，`apply_patch` 因 Rust 端仅识别 `file_path`/`old_content`/`new_content` 而报「参数验证失败」导致反复重试。已为 `PatchOperation` 各字段新增 serde `alias` 兼容，不再拦截合法调用。新增回归测试 `test_apply_patch_alias_compat`。
+- **配置文件保护过度拦截（package.json/cargo.toml）**：原「配置文件保护」用 `ends_with` 匹配任意路径，误把用户项目里的 `package.json`/`cargo.toml`/`tauri.conf.json` 一并拦截，导致 happy_balloon_quiz 等真实项目构建时反复失败、Agent 卡死。已收缩为仅保护 Agent 自身配置文件（`.mcp.json`、`.cncoder/*`、`.claude/*`、`.git/*`、`.env`），不再拦截用户项目的普通清单文件。
 
 ### 多模态图片输入提示 + 图片上传按钮
 
 - **非多模态模型图片提示**：发送带图片消息前先查询所选模型 `supports_images` 能力；若当前模型不支持图片输入，在聊天窗明确提示「已忽略图片，仅发送文字」，不再让图片被后端静默丢弃、用户误以为已发送。后端新增 `Router::supports_images()` 与 `model_supports_images` 命令。
-
 - **输入框图片图标可上传**：原来点击图片图标只是聚焦输入框（点击无效），现改为打开文件选择框，选中图片后读为 Base64 加入待发送列表，与 Ctrl+V 粘贴复用同一逻辑；选择非图片文件会给出提示。
-
 - **删除输入框工具栏冗余「回退」按钮**：输入栏最左侧的「回退到上一检查点」与聊天内容区每条用户消息左侧已有的「回退到本轮」功能重叠且触发完全相同，已删除该按钮及其确认弹窗/处理器/状态，避免误操作。
 
-## \[CLI/GUI 1.0.203] - 2026-09-02
+## [CLI/GUI 1.0.203] - 2026-09-02
 
-### 工具调用失败自愈（run\_python 命令误传回退）
+### 工具调用失败自愈（run_python 命令误传回退）
 
 - 根因：模型执行 shell 命令（git/pytest/cd/pip 等）时误把 `command` 参数传给了 `run_python` 工具，而该工具 schema 要求 `code` 为必填，导致参数验证被拦截后模型反复重试、任务卡住。
-
 - 修复：`run_python` 的 `required` 由 `["code"]` 置空并新增 `command` 参数；executor 检测到「有 command 无 code」时自动转交 `run_command` 执行。同步强化工具描述，明确区分 Python 代码与 shell 命令。
-
-- 新增回归测试 `test_run_python_command_fallback` 与 `test_run_python_missing_code` 覆盖该路径，7 项 run\_python 测试全部通过。
+- 新增回归测试 `test_run_python_command_fallback` 与 `test_run_python_missing_code` 覆盖该路径，7 项 run_python 测试全部通过。
 
 ### 上下文压缩后恢复提示文案优化
 
 - 将「压缩后恢复阶段：强制继续执行未完工作」改为更清晰温和的「压缩后继续任务：跟随进度摘要继续执行，勿提前结束」，避免「强制」一词造成误解，同时保留任务目标与进度摘要注入逻辑。
 
-## \[CLI/GUI 1.0.202] - 2026-09-02
+## [CLI/GUI 1.0.202] - 2026-09-02
 
 ### 任务完成总结 实时显示只展示一部分且格式不正确修复
 
@@ -3293,14 +3336,13 @@ Agent 完成简单任务时常因绕路临时生成 `_xxx.py`、`_tmp.sh` 等调
 **修复**：
 
 - 后端（lib.rs）：事件数据构造提取为 `build_agent_event_data`，主事件循环与排空模式共用，任何阶段转发的 `InferenceComplete` 都携带完整正文，根治竞态丢正文。
-
 - 前端（chatTransformers.ts）：`InferenceComplete` 到达时仅对 `<interrupt-start>` 中断总结保留残留 token 累积，其余一律用完整 content 覆盖补回丢片；`sawToolCall` 改为从历史显示项推断跨批次判稳；流式增量与重建路径同步修复。
 
 **验证**：`gui` 前端测试 74 项全部通过，含 3 项新增回归（工具调用与总结跨批次、token 丢片覆盖、中断保留正文）。
 
 另：移除思考过程流式期间的「前 N 段思考已折叠…」提示文案（保留整轮/段落折叠行为，仅去掉这段跳动提醒）。
 
-## \[CLI/GUI 1.0.201] - 2026-09-02
+## [CLI/GUI 1.0.201] - 2026-09-02
 
 ### 界面分隔线柔和化，降低深色界面割裂感
 
@@ -3309,12 +3351,10 @@ Agent 完成简单任务时常因绕路临时生成 `_xxx.py`、`_tmp.sh` 等调
 **修复**（[index.css](file:///e:/develop/cncoder/gui/src/index.css) + [tailwind.config.js](file:///e:/develop/cncoder/gui/tailwind.config.js) + [TitleBar.tsx](file:///e:/develop/cncoder/gui/src/components/TitleBar.tsx) + [StatusBar.tsx](file:///e:/develop/cncoder/gui/src/components/StatusBar.tsx) + [Layout.tsx](file:///e:/develop/cncoder/gui/src/components/Layout.tsx) + [Editor.tsx](file:///e:/develop/cncoder/gui/src/components/Editor.tsx) + [ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)）：
 
 - 新增独立 `--divider` 语义色（深色 `#2a2a2a` / 浅色 `#c6ccd4` / 高对比 `#4a5066`），从 `--border` 中剥离"分隔线"职责
-
 - 主界面骨线分隔线统一从 `border-border` 切换为 `border-divider`，让分隔线融入面板底色、若有似无
-
 - 输入框 / 卡片 / 按钮的边框层次保持不变，仅柔和化区块间分隔线
 
-## \[CLI/GUI 1.0.200] - 2026-09-01
+## [CLI/GUI 1.0.200] - 2026-09-01
 
 ### 任务完成总结实时渲染格式错乱根因修复
 
@@ -3323,90 +3363,72 @@ Agent 完成简单任务时常因绕路临时生成 `_xxx.py`、`_tmp.sh` 等调
 **修复**（[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts#L479-L518)）：InferenceComplete 到达时**始终用权威 content 覆盖 token 累积**，但区分手动中断场景（残留 token 是用户已看到的正文，不能被后端注入的中断总结替换）：
 
 - 正常完成 / 无残留 token / 两者都以 summary 标签开头 / 都不以 summary 开头 → 覆盖（补回被丢弃的 token）
-
 - 仅当**有残留 token** 且 InferenceComplete 以 `<summary-start>`/`<interrupt-start>` 开头、而 token 累积不以 summary 开头时 → 保留 token 累积（中断场景保护）
-
 - 流式增量路径与重建路径（rebuildDisplayItemsFromEvents）同步修复
 
 **验证**：242 项前端测试全部通过，含 4 项中断场景回归测试（有/无残留 token × summary/interrupt 标签）
 
-## \[CLI/GUI 1.0.199] - 2026-09-01
+## [CLI/GUI 1.0.199] - 2026-09-01
 
 ### 工具调用失败根因修复（源自 23:11 后真实会话排查）+ 聊天上滚抖动优化
 
-**Bug — search\_in\_file 收到目录参数时报"拒绝访问 (os error 5)"**
+**Bug — search_in_file 收到目录参数时报"拒绝访问 (os error 5)"**
 
 - 真实会话中模型两次传入目录（项目根、ui/），工具直接 `read_to_string` 目录在 Windows 上必然失败且无指引（executor.rs）
-
-- 修复：目录参数自动降级为递归搜索——遍历最多 200 个文本文件（扩展名白名单），跳过 node\_modules/.git/__pycache__ 等噪声目录，聚合输出匹配片段并标注来源文件；无命中时返回明确提示（executor.rs）
+- 修复：目录参数自动降级为递归搜索——遍历最多 200 个文本文件（扩展名白名单），跳过 node_modules/.git/**pycache** 等噪声目录，聚合输出匹配片段并标注来源文件；无命中时返回明确提示（executor.rs）
 
 **Bug — git 工具在非 git 仓库时倾倒整页 usage 帮助文本（数千字符浪费上下文）**
 
-- git\_log/git\_diff 在非仓库目录把 git 的完整 usage 输出原样返回给模型（executor.rs）
-
-- 修复（举一反三，dispatcher 级拦截覆盖全部 13 个 git\_\* 工具）：检测 "not a git repository"/"does not have any commits"/"bad revision" 特征串，转为一句明确中文提示 + 可操作建议（git init / 先提交 / 确认引用）（executor.rs）
-
+- git_log/git_diff 在非仓库目录把 git 的完整 usage 输出原样返回给模型（executor.rs）
+- 修复（举一反三，dispatcher 级拦截覆盖全部 13 个 git\_* 工具）：检测 "not a git repository"/"does not have any commits"/"bad revision" 特征串，转为一句明确中文提示 + 可操作建议（git init / 先提交 / 确认引用）（executor.rs）
 - 新增 2 项回归测试：目录参数递归搜索（含噪声目录跳过）、非仓库友好错误（不含 usage、长度 < 300 字符）
 
 **优化 — 聊天上滚查看历史时的抖动**
 
 - Virtuoso 虚拟化列表向上滚动渲染未测量的旧消息时高度未定导致视觉抖动（ChatPanel.tsx）
-
 - 优化：startIndex 减小（正在上滚加载更早消息）期间，顶部居中显示「正在加载历史聊天内容…」+ 旋转动态图标的胶囊占位提示（不拦截点击），渲染稳定 400ms 后淡出；组件卸载时清理防抖定时器（ChatPanel.tsx）
 
-## \[CLI/GUI 1.0.198] - 2026-09-01
+## [CLI/GUI 1.0.198] - 2026-09-01
 
 ### 任务完成总结分隔线消失修复（总结标志被后端误剥离）
 
 **Bug — v1.0.160（8 月 23 日）起** **`strip_empty_link_refs`** **把合法配对的** **`<summary-start>`/`</summary-end>`** **一并剥离，会话重载后总结退化成普通消息**
 
 - 该标志是前端识别「任务完成总结」的确定性依据——logo 分隔线、「任务完成」标题、总结卡片样式全部依赖它（ChatPanel.tsx 的 SummaryDivider）
-
 - 后端修复：新增 `keep_first_tag()` 去重辅助，保留首个合法 `<summary-start>`/`</summary-end>` 配对（多余的重复标签与残缺变体仍剥离），历史持久化不再丢失标志（agent.rs）
-
 - 前端兜底：`displayItemsFromMessages`（无事件流的消息重载路径）为「最后一条 user 之后有工具调用」的最后一条助手消息补注入 `<summary-start>`，与事件重建路径行为一致（chatTransformers.ts）
-
 - 新增测试：后端标签保留/去重/残缺剥离（agent.rs）、前端注入/纯问答不注入/不重复注入（chatTransformers.test.ts）
 
-## \[CLI/GUI 1.0.197] - 2026-09-01
+## [CLI/GUI 1.0.197] - 2026-09-01
 
 ### 任务完成总结 Markdown 渲染修复（表格错乱根因）+ GUI 编译错误修复
 
 **Bug —** **`preprocessMarkdown`** **的"补换行"规则把表格单元格拦腰截断，GFM 表格语法被打断导致整表渲染错乱**
 
 - 表格行保护：新增 `isTableLine()` 判定（`|...|` 数据行 / `---` 对齐分隔行），表格行内的「中文1、」「中文2.」「中文- 」等黏连修复全部跳过，单元格内容不再被强行拆行（summary.ts）
-
 - 代码围栏感知：`preprocessMarkdown` 按 \`\`\` 围栏切分，围栏内的中文序号/黏连列表项原样保留，不再被"修复"破坏代码内容（summary.ts）
-
 - 孤立编号合并保护：行首孤立编号与下一行合并时，下一行若为表格行（`|` 开头）则不合并（summary.ts）
-
 - 新增 5 个回归测试：表格行保护 ×2、围栏保护、表格外黏连仍修复、隔离验证（summary.test.ts，全套 239 测试通过）
 
 **Bug — v1.0.193 遗留的两个 release 编译错误（阻塞 GUI 打包）**
 
-- E0277：全局 `EMAIL_NOTIFIER` 从 `std::sync::Mutex` 改为 `tokio::sync::Mutex`，`notify_task_completed` / `notify_task_failed` 锁获取改为 `.lock().await`，消除 `MutexGuard` 跨 await 持有导致的非 Send（notify\_email.rs、agent.rs）
-
+- E0277：全局 `EMAIL_NOTIFIER` 从 `std::sync::Mutex` 改为 `tokio::sync::Mutex`，`notify_task_completed` / `notify_task_failed` 锁获取改为 `.lock().await`，消除 `MutexGuard` 跨 await 持有导致的非 Send（notify_email.rs、agent.rs）
 - E0599：`compress_context` 中 tauri `JoinHandle` 改用 `h.inner().is_finished()` 检测运行状态（lib.rs）
 
-## \[CLI/GUI 1.0.195] - 2026-09-01
+## [CLI/GUI 1.0.195] - 2026-09-01
 
 ### 压缩机制优化（session 摘要容量、microcompact 覆盖率、请求体上限）
 
 **改进 — session 摘要保留更多内容，减少多层压缩后的信息丢失**
 
 - `session_summary` 上限：2000 → 3500 字符（原 2000 对 5 次合并后信息密度过高）
-
 - `session_summary_threshold`：3 → 5（减少 session 层压缩频率，保留更多 turn 级细节）
-
-- `microcompact` 跳过阈值：2000 → 1000 字符（覆盖中等长度工具输出，如 grep\_search 返回几百行代码片段）
-
+- `microcompact` 跳过阈值：2000 → 1000 字符（覆盖中等长度工具输出，如 grep_search 返回几百行代码片段）
 - `compact_with_llm` 请求体上限：200K → 100K 字符（防止大会话压缩调用本身超限导致失败）
-
 - `MAX_FULL_FILE_READS`：5 → 10（大型项目需保留更多文件读取元信息）
-
 - `generate_summary` 添加 JSON 解析 fallback：参数解析失败时从原始字符串提取路径（用 `/` 或 `\` 检测）
 
-## \[CLI/GUI 1.0.194] - 2026-09-01
+## [CLI/GUI 1.0.194] - 2026-09-01
 
 ### 1:10 后聊天上下文工具调用持续失败根因修复（可恢复错误误触发"连续失败"硬停止）
 
@@ -3418,13 +3440,12 @@ Agent 完成简单任务时常因绕路临时生成 `_xxx.py`、`_tmp.sh` 等调
 
 修复（agent.rs 全部 6 处 `consecutive_tool_failures += 1`）：
 
-- 仅当 `!error_class.is_recoverable()`（串行/并行 Ok=false 分支）或 `!recoverable`（Err 分支）时才递增连续失败计数；可恢复错误不再计入硬停止阈值，让错误作为 tool\_result 反馈给模型自行纠正，批次内其余有效工具（如 `list_directory`/`search_files`）正常执行、成功后计数归零
-
+- 仅当 `!error_class.is_recoverable()`（串行/并行 Ok=false 分支）或 `!recoverable`（Err 分支）时才递增连续失败计数；可恢复错误不再计入硬停止阈值，让错误作为 tool_result 反馈给模型自行纠正，批次内其余有效工具（如 `list_directory`/`search_files`）正常执行、成功后计数归零
 - 覆盖两套执行路径（并行工具路径、串行工具路径 + 另一 runner 的串行/并行两分支），保持行为一致
 
 效果：同一批次内多个可恢复参数错误不再把会话打挂；模型能读到真实工具结果并自愈继续任务。（真实网络/持久错误仍由断路器与连续失败阈值守护，避免 token 浪费）
 
-## \[CLI/GUI 1.0.193] - 2026-09-01
+## [CLI/GUI 1.0.193] - 2026-09-01
 
 ### /model 切换模型后 AgentLoop 仍绑定旧提供商导致工具调用持续失败（HTTP 431）
 
@@ -3432,15 +3453,14 @@ Agent 完成简单任务时常因绕路临时生成 `_xxx.py`、`_tmp.sh` 等调
 
 用户在 CLI 执行 `/model agnes-2.5-flash` 切换到 Agnes 后，`route_info` 正确显示"提供商: Agnes，模型: agnes-2.5-flash"，但真正的推理请求仍打到旧默认提供商 SCNet（账号已被封禁），持续返回 `HTTP 431 Account Suspension`，导致 AgentLoop 所有迭代（含工具调用）全部失败。
 
-根因：`try_create_agent_loop_with_reason` 用 `router.default_provider_name()` 决定绑定哪个 provider，**始终绑定固定默认提供商，完全忽略** **`/model`** **设置的用户模型覆盖**。于是 AgentLoop 的 ArrowLoop 请求走的是旧 provider 的 base\_url，而 `route_info` 却显示新提供商，二者脱节。
+根因：`try_create_agent_loop_with_reason` 用 `router.default_provider_name()` 决定绑定哪个 provider，**始终绑定固定默认提供商，完全忽略** **`/model`** **设置的用户模型覆盖**。于是 AgentLoop 的 ArrowLoop 请求走的是旧 provider 的 base_url，而 `route_info` 却显示新提供商，二者脱节。
 
 修复（router.rs、main.rs）：
 
 - 新增 `ModelRouter::resolve_agent_provider_name()`：优先返回"提供用户覆盖模型的提供商"（复用 `find_provider_for_model`，含非冷却期优先），否则才回退到默认提供商
-
 - `try_create_agent_loop_with_reason` 改用该方法选择绑定 AgentLoop 的提供商，确保 `/model` 切换后引擎真正请求新提供商
 
-## \[CLI/GUI 1.0.192] - 2026-09-01
+## [CLI/GUI 1.0.192] - 2026-09-01
 
 ### 跨轮"失忆"修复（任务规划丢失）+ 工具失败信息透传闭合 + CLI temperature 精度 400
 
@@ -3451,28 +3471,24 @@ Agent 完成简单任务时常因绕路临时生成 `_xxx.py`、`_tmp.sh` 等调
 修复（context.rs）：
 
 - 折叠前收藏任务连续性关键信息：最早/最近的用户指令、最早/最近的助手陈述（方案规划通常承载在最早助手陈述中）
-
 - 折叠摘要末尾追加四个区块：`[规划/方案]`、`[根任务]`、`[最近进展]`、`[最近用户指令]`，各区块上限 900 字符（`COLLAPSE_KEEP_TEXT_CAP`）
-
 - 清理已不再引用的 `PRUNE_MINIMUM_SAVED_CHARS` 常量及遗留文档注释
 
 **Bug 2 — 工具调用失败详情被泛化为"执行失败"（不可诊断）**
 
-多处 `ToolCallFinished` 直接把 error\_message 写死为字符串 `"执行失败"`，无论工具为何失败，Agent 都只拿到一句空泛提示，无法据此纠正路径/参数，导致 edit\_file 等工具反复失败。
+多处 `ToolCallFinished` 直接把 error_message 写死为字符串 `"执行失败"`，无论工具为何失败，Agent 都只拿到一句空泛提示，无法据此纠正路径/参数，导致 edit_file 等工具反复失败。
 
 修复（agent.rs）：
 
 - 工具不存在分支：`error_message = "工具不存在: {name}"`（原来错误写"执行失败"）
-
 - 并行/串行工具调用 Err 分支：透传真实 `err_msg`（截断 200 字符）
-
 - 断路器 Open 分支：透传给具体 `error_msg`，不再写死"执行失败"
 
-**Bug 3 — edit\_file 读不到文件时不提示候选路径（路径臆造反复失败）**
+**Bug 3 — edit_file 读不到文件时不提示候选路径（路径臆造反复失败）**
 
-edit\_file 文件不存在时只报"读取文件失败"，模型因不知真实目录不断臆造路径（如 `public/exam/*` 实际在 `src/Views/front/*`）。
+edit_file 文件不存在时只报"读取文件失败"，模型因不知真实目录不断臆造路径（如 `public/exam/*` 实际在 `src/Views/front/*`）。
 
-修复（executor.rs）：文件不存在（NotFound）时复用 `find_similar_files_deep` 给出同 basename 候选路径，并提示先用 list\_directory/glob 查看真实结构。
+修复（executor.rs）：文件不存在（NotFound）时复用 `find_similar_files_deep` 给出同 basename 候选路径，并提示先用 list_directory/glob 查看真实结构。
 
 **Bug 4 — CLI 切换模型后 temperature 触发 HTTP 400（限制小数点2位）**
 
@@ -3480,51 +3496,45 @@ edit\_file 文件不存在时只报"读取文件失败"，模型因不知真实�
 
 修复（provider.rs）：新增 `round_temperature(t)` 将温度统一四舍五入保留 2 位小数，覆盖所有 provider 的 temperature 序列化点（OpenAI 兼容、Anthropic、Bedrock、AWS）。
 
-## \[CLI/GUI 1.0.191] - 2026-09-01
+## [CLI/GUI 1.0.191] - 2026-09-01
 
-### ToolCallFinished 事件缺失 error\_message 导致失败不可诊断 + API Key 编辑留空保存失败
+### ToolCallFinished 事件缺失 error_message 导致失败不可诊断 + API Key 编辑留空保存失败
 
 **Bug 1 — ToolCallFinished 无错误信息（observability 缺失）**
 
-`AgentStreamEvent::ToolCallFinished` 结构体只有 `call_id / tool_name / success / duration_ms` 四个字段，**没有 error\_message**。所有工具调用失败（无论是 schema 拒绝、executor 执行错误还是外层 Result::Err），session 日志里都看不到失败原因——这是之前无法诊断 edit\_file/multi\_edit 等工具 dur=0ms 失败的根本原因。
+`AgentStreamEvent::ToolCallFinished` 结构体只有 `call_id / tool_name / success / duration_ms` 四个字段，**没有 error_message**。所有工具调用失败（无论是 schema 拒绝、executor 执行错误还是外层 Result::Err），session 日志里都看不到失败原因——这是之前无法诊断 edit_file/multi_edit 等工具 dur=0ms 失败的根本原因。
 
 修复：
 
 - ToolCallFinished 新增 `error_message: Option<String>` 字段
-
 - Ok 分支：success=false 时填入 `exec_result.error`
-
 - Err 分支：填入格式化的错误字符串
-
-- GUI lib.rs JSON 构造也同步输出 error\_message
-
+- GUI lib.rs JSON 构造也同步输出 error_message
 - 所有 Rust pattern matching 处加 `..` 忽略新增字段
 
 **Bug 2 — 编辑提供商时 API Key 留空保存失败**
 
-编辑已有提供商时，用户留空 API Key（placeholder 提示"留空则保留原有 API Key"），前端 saveProviderDialog 先调用 test\_connection 传入空字符串 apiKey → 连接测试失败 → catch 住整个保存流程报错。
+编辑已有提供商时，用户留空 API Key（placeholder 提示"留空则保留原有 API Key"），前端 saveProviderDialog 先调用 test_connection 传入空字符串 apiKey → 连接测试失败 → catch 住整个保存流程报错。
 
-修复：编辑模式 + api\_key 为空 + 该提供商需要 API Key（非本地模型）时，跳过 test\_connection，直接调用 save\_provider（后端已正确处理 api\_key=None 时保留原有值）。
+修复：编辑模式 + api_key 为空 + 该提供商需要 API Key（非本地模型）时，跳过 test_connection，直接调用 save_provider（后端已正确处理 api_key=None 时保留原有值）。
 
-***
+---
 
-## \[CLI/GUI 1.0.190] - 2026-09-01
+## [CLI/GUI 1.0.190] - 2026-09-01
 
-### 系统性修复 Schema required+alias 不匹配 + http\_request 放行 localhost
+### 系统性修复 Schema required+alias 不匹配 + http_request 放行 localhost
 
 全量扫描 90 个工具 Schema，发现 8 处系统性问题：Schema `required` 强制主字段名存在，但同时定义了别名字段。JSON Schema 的 `required` 关键字只做字段名精确匹配，不理解别名语义，导致模型只传别名时被 schema 校验层 dur=0ms 拒绝。
 
 **修复 6 个工具 Schema required 置空**（executor 端已有参数提取函数做真正的必填校验）：
 
-- grep\_search: `required=["pattern"]` → `[]`（模型常传 query/search）
+- grep_search: `required=["pattern"]` → `[]`（模型常传 query/search）
+- search_files/search_content/web_search: 同上
+- move_file/copy_file: `required=["source", "destination"]` → `[]`
 
-- search\_files/search\_content/web\_search: 同上
+**http_request SSRF 放行 localhost**：resolve_and_check_ssrf 新增 allow_loopback 参数，http_request 传 true 允许 localhost/127.0.0.1/::1（用于本地 API 测试），web_fetch 仍保持严格 SSRF 防护。
 
-- move\_file/copy\_file: `required=["source", "destination"]` → `[]`
-
-**http\_request SSRF 放行 localhost**：resolve\_and\_check\_ssrf 新增 allow\_loopback 参数，http\_request 传 true 允许 localhost/127.0.0.1/::1（用于本地 API 测试），web\_fetch 仍保持严格 SSRF 防护。
-
-## \[CLI/GUI 1.0.189] - 2026-09-01
+## [CLI/GUI 1.0.189] - 2026-09-01
 
 ### 工具调用健壮性全面修复（根因诊断 + 兼容层加固）
 
@@ -3532,125 +3542,97 @@ edit\_file 文件不存在时只报"读取文件失败"，模型因不知真实�
 
 **诊断结论**（分析 57 次失败事件）：
 
-- 26 次为旧版本遗留（edit\_file 用 old\_string/new\_string 别名、multi\_file\_edit 缺 required 等，v1.0.184-188 已修）
-
-- 12 次为模型 hallucination（不存在的文件、目录当文件、end\_line < start\_line）
-
+- 26 次为旧版本遗留（edit_file 用 old_string/new_string 别名、multi_file_edit 缺 required 等，v1.0.184-188 已修）
+- 12 次为模型 hallucination（不存在的文件、目录当文件、end_line < start_line）
 - 2 次 MCP Playwright 超时（目标 URL localhost:8000 未启动）
-
 - **当前代码仍有 2 个真正需要修的 bug**：
-
-- **multi\_edit 外层 file 参数强制 required**：schema 中 `required: ["file", "edits"]` 要求外层必须有 file，但模型经常把 multi\_edit 当 multi\_file\_edit 用，在 edits 每项里放 file\_path 而忘了外层 file，导致 schema 校验层直接 dur=0 拒绝（session 中 event\[6115]/\[6120]/\[6125]/\[6483]/\[6511]/\[6644] 共 6 次）。修复：schema required 改为 `["edits"]`，executor 先取外层 `file`/`file_path`，缺失则从 `edits[0].file_path` 推断，都没有才报错。同时 executor 接受 `file`/`file_path` 别名。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs#L605-L645) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs#L5055-L5093)）
-
-- **git\_diff schema 与 executor 参数名完全对不上**：schema 只定义了 `staged: boolean`，但 executor 取的是 `args: string`（模型根本没传）。executor 把空字符串传给 `git diff ""` 虽然通常不会报错，但 staged 开关完全被忽略，额外 args 也无法传递。修复：schema 同时定义 `staged` + `args` + `intent`（容忍模型多传 intent），executor 正确处理 staged（加 `--staged` 开关）和额外 args（按空格分割追加）。
+- **multi_edit 外层 file 参数强制 required**：schema 中 `required: ["file", "edits"]` 要求外层必须有 file，但模型经常把 multi_edit 当 multi_file_edit 用，在 edits 每项里放 file_path 而忘了外层 file，导致 schema 校验层直接 dur=0 拒绝（session 中 event[6115]/[6120]/[6125]/[6483]/[6511]/[6644] 共 6 次）。修复：schema required 改为 `["edits"]`，executor 先取外层 `file`/`file_path`，缺失则从 `edits[0].file_path` 推断，都没有才报错。同时 executor 接受 `file`/`file_path` 别名。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs#L605-L645) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs#L5055-L5093)）
+- **git_diff schema 与 executor 参数名完全对不上**：schema 只定义了 `staged: boolean`，但 executor 取的是 `args: string`（模型根本没传）。executor 把空字符串传给 `git diff ""` 虽然通常不会报错，但 staged 开关完全被忽略，额外 args 也无法传递。修复：schema 同时定义 `staged` + `args` + `intent`（容忍模型多传 intent），executor 正确处理 staged（加 `--staged` 开关）和额外 args（按空格分割追加）。
 
 ### 工程质量提升
 
-- **全量 session 日志工具失败根因分类**：确认 39 次 dur=0 失败中，真正由 schema 校验拦截的只有 multi\_edit（file required）这一类；其余都是旧版本调用或模型 hallucination。模型多传 `intent` 字段在所有未显式设 `additionalProperties: false` 的 schema 中都被 JSON Schema 默认规则容忍。
+- **全量 session 日志工具失败根因分类**：确认 39 次 dur=0 失败中，真正由 schema 校验拦截的只有 multi_edit（file required）这一类；其余都是旧版本调用或模型 hallucination。模型多传 `intent` 字段在所有未显式设 `additionalProperties: false` 的 schema 中都被 JSON Schema 默认规则容忍。
+- **所有 edit 类工具参数别名已全覆盖**：edit_file、multi_edit、multi_file_edit 均支持 old_str/old_string、new_str/new_string、file_path/path 级联 fallback，required 仅保留 edits（multi_edit/multi_file_edit）或置空（edit_file）。
 
-- **所有 edit 类工具参数别名已全覆盖**：edit\_file、multi\_edit、multi\_file\_edit 均支持 old\_str/old\_string、new\_str/new\_string、file\_path/path 级联 fallback，required 仅保留 edits（multi\_edit/multi\_file\_edit）或置空（edit\_file）。
-
-## \[CLI/GUI 1.0.188] - 2026-08-31
+## [CLI/GUI 1.0.188] - 2026-08-31
 
 ### 双重总结修复 + 工具参数别名补全
 
-- **Goal Gate 规则 4 区分强/弱完成信号**（修复任务完成后输出两次总结）：模型已显式生成 `<summary-start>`/`## 任务完成`/`## 总结` 等强总结标签时，无论 task\_tree 状态如何，直接放行 Completed，不再强制注入续写提示让模型再生成第二次总结。此前统一做 task\_tree 二次检查，只要任务树有未完成子项就判 NeedsMoreWork，导致模型连续多次输出几乎相同的总结。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L11966-L12007)）
+- **Goal Gate 规则 4 区分强/弱完成信号**（修复任务完成后输出两次总结）：模型已显式生成 `<summary-start>`/`## 任务完成`/`## 总结` 等强总结标签时，无论 task_tree 状态如何，直接放行 Completed，不再强制注入续写提示让模型再生成第二次总结。此前统一做 task_tree 二次检查，只要任务树有未完成子项就判 NeedsMoreWork，导致模型连续多次输出几乎相同的总结。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L11966-L12007)）
+- **multi_edit schema required 置空 + 参数别名补全**：此前 registry 中 `required: ["old_text", "new_text"]` 强制主参数名，executor 只认 `old_text`/`new_text`，模型一旦用 `old_str`/`old_string`/`new_str`/`new_string`（与 multi_file_edit 的字段名混用）就会在 schema 校验层被拒（duration_ms=0），连续失败触发"已自动停止推理"。现 registry 加全 6 个别名 property，required 置空，executor 加 `.or_else(|| edit.get("old_str")).or_else(|| edit.get("old_string"))` 级联 fallback。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs#L605-L639) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs#L5105-L5126)）
+- **multi_file_edit description 改为可选**：schema 顶层 required 从 `["description", "edits"]` 改为 `["edits"]`，executor 用 `get_string_arg(...).unwrap_or("multi_file_edit 事务")` 给默认值，避免模型不传 description 时被 schema 校验拒绝。
 
-- **multi\_edit schema required 置空 + 参数别名补全**：此前 registry 中 `required: ["old_text", "new_text"]` 强制主参数名，executor 只认 `old_text`/`new_text`，模型一旦用 `old_str`/`old_string`/`new_str`/`new_string`（与 multi\_file\_edit 的字段名混用）就会在 schema 校验层被拒（duration\_ms=0），连续失败触发"已自动停止推理"。现 registry 加全 6 个别名 property，required 置空，executor 加 `.or_else(|| edit.get("old_str")).or_else(|| edit.get("old_string"))` 级联 fallback。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs#L605-L639) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs#L5105-L5126)）
-
-- **multi\_file\_edit description 改为可选**：schema 顶层 required 从 `["description", "edits"]` 改为 `["edits"]`，executor 用 `get_string_arg(...).unwrap_or("multi_file_edit 事务")` 给默认值，避免模型不传 description 时被 schema 校验拒绝。
-
-## \[CLI/GUI 1.0.187] - 2026-08-31
+## [CLI/GUI 1.0.187] - 2026-08-31
 
 ### 回退到本轮会话之前状态
 
 - **输入框左侧新增回退按钮**（↺ 图标）：点击后弹出确认警告弹窗（"你确定要放弃本轮之后的所有变动，回退到本轮聊天之前的状态吗？"），确认后同时撤销最近一次检查点之后的所有文件修改（通过 git checkout 恢复）和截断对话历史（删除本轮及之后的所有消息）。（[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx#L4407-L4421)）
+- **后端 rewind_last_checkpoint 升级**：此前只回滚文件、不截断对话（前端调用后只恢复文件，聊天记录没变，体验上像"没实现"）；现新增 `session_id` 参数，参考 `rewind_to_round` 的截断逻辑，用检查点快照中的可见消息数 - 1 计算截断点，同时同步内存中的 messages 和 events，确保 UI 与后端状态一致。（[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs#L10002-L10099)）
+- **全链路已就绪，前端缺失是之前的"没实现"根因**：后端 checkpoint/rewind 体系（CheckpointManager、git 快照、rewind_to_round、轮次检查点注册表）已在之前的版本中实现并注册到 Tauri command 层，但前端没有任何 UI 入口调用，导致回退功能看起来"不存在"。本次补齐前端按钮 + 确认弹窗后才形成完整闭环。
 
-- **后端 rewind\_last\_checkpoint 升级**：此前只回滚文件、不截断对话（前端调用后只恢复文件，聊天记录没变，体验上像"没实现"）；现新增 `session_id` 参数，参考 `rewind_to_round` 的截断逻辑，用检查点快照中的可见消息数 - 1 计算截断点，同时同步内存中的 messages 和 events，确保 UI 与后端状态一致。（[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs#L10002-L10099)）
-
-- **全链路已就绪，前端缺失是之前的"没实现"根因**：后端 checkpoint/rewind 体系（CheckpointManager、git 快照、rewind\_to\_round、轮次检查点注册表）已在之前的版本中实现并注册到 Tauri command 层，但前端没有任何 UI 入口调用，导致回退功能看起来"不存在"。本次补齐前端按钮 + 确认弹窗后才形成完整闭环。
-
-## \[CLI/GUI 1.0.186] - 2026-09-01
+## [CLI/GUI 1.0.186] - 2026-09-01
 
 ### CodeGraph 同步时机 + 使用率优化
 
-- **CodeGraph 引导文本精简（55 行 → 20 行）**：此前系统提示中的 CodeGraph 引导长达 55 行，包含 19 个工具的详细速查表和 11 个低频场景映射，模型需要压缩后才能理解核心指令，严重降低遵循意愿。现精简为"强制规则（CodeGraph 是地图，禁止跳过）+ 5 步核心流程 + 5 个高频场景映射 + 与传统工具配合"，删掉所有低频工具详解（hierarchy/dead\_code/uncovered/arch\_diff/circular 等只在速查中提及），让模型一眼看到核心规则。（[context.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs)）
-
-- **工具后主动触发 CodeGraph index\_files**：edit\_file / write\_file / multi\_file\_edit / syntax\_aware\_edit / apply\_patch 这 5 个文件修改工具，成功写盘后立即通过 `spawn_blocking` 异步调用 `CodeGraph::index_files` 增量索引被修改的文件。与运行时文件系统 watcher（1s 轮询）形成双保险——主动触发确保 Agent 自己的修改最快进入索引，watcher 作为兜底覆盖外部修改。（[executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs) / [patch.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/patch.rs)）
-
-- **poll\_ms 轮询间隔修复**：`start_codegraph_auto_sync` 此前用 `auto_codegraph_index_timeout_secs * 250` 计算 watcher 轮询间隔（如 10 秒超时得到 2500ms），与实际轮询需求无关；改为固定 1000ms，确保文件系统事件在 1 秒内被检测到。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
-
+- **CodeGraph 引导文本精简（55 行 → 20 行）**：此前系统提示中的 CodeGraph 引导长达 55 行，包含 19 个工具的详细速查表和 11 个低频场景映射，模型需要压缩后才能理解核心指令，严重降低遵循意愿。现精简为"强制规则（CodeGraph 是地图，禁止跳过）+ 5 步核心流程 + 5 个高频场景映射 + 与传统工具配合"，删掉所有低频工具详解（hierarchy/dead_code/uncovered/arch_diff/circular 等只在速查中提及），让模型一眼看到核心规则。（[context.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs)）
+- **工具后主动触发 CodeGraph index_files**：edit_file / write_file / multi_file_edit / syntax_aware_edit / apply_patch 这 5 个文件修改工具，成功写盘后立即通过 `spawn_blocking` 异步调用 `CodeGraph::index_files` 增量索引被修改的文件。与运行时文件系统 watcher（1s 轮询）形成双保险——主动触发确保 Agent 自己的修改最快进入索引，watcher 作为兜底覆盖外部修改。（[executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs) / [patch.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/patch.rs)）
+- **poll_ms 轮询间隔修复**：`start_codegraph_auto_sync` 此前用 `auto_codegraph_index_timeout_secs * 250` 计算 watcher 轮询间隔（如 10 秒超时得到 2500ms），与实际轮询需求无关；改为固定 1000ms，确保文件系统事件在 1 秒内被检测到。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
 - **同步时机明确化**（此前提 PR 已合入）：首次打开项目文件夹 → GUI 后台全量索引（唯一入口，已存在 db 时静默跳过）；文件修改后 → 工具主动索引 + watcher 兜底；Agent 会话启动 → `run_blocking_codegraph_index` 已存在索引时直接跳过，不重复 sync。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) / [lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs)）
 
-## \[CLI/GUI 1.0.185] - 2026-08-31
+## [CLI/GUI 1.0.185] - 2026-08-31
 
 ### 交互/稳定修复
 
 - **右键菜单「停止生成」恢复 + Ctrl+Shift+S 全局快捷键**：此前右键菜单因 `agent.isRunning && session.id === activeSessionId` 条件过严（仅活动会话显示）被移除；现放宽为 `agent.isRunning` 只要会话有运行中的 agent 即显示。同时新增全局 Ctrl+Shift+S / Cmd+Shift+S 快捷键（阻止浏览器默认"另存为"），随时一键停止当前任务。（[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)）
-
 - **提供商编辑下拉框禁用修复**：大模型提供商编辑对话框内，提供商类型 `<select>` 被 `disabled={editingProvider !== null}` 锁住，编辑时无法切换提供商类型；移除该属性恢复可交互。（[Settings.tsx](file:///e:/develop/cncoder/gui/src/components/Settings.tsx)）
-
 - **思考过程 Markdown 渲染**：`ReasoningBlock` 组件此前使用纯文本输出思考内容，模型的 Markdown 格式（代码块、列表、加粗等）无法渲染导致可读性差；现使用 `MarkdownRenderer content={block} preprocess` 渲染，支持代码高亮与格式化。（[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)）
 
 ### Agent / 工具协议修复
 
-- **InvalidTool UI 事件补发 + 死循环拦截**：模型返回不存在的工具名时，agent 内部会生成 tool\_result 反馈并直接 transition\_to(BuildingPrompt) 开始下一轮推理，但**从未给 UI 发送 ToolCallStarted/Finished 事件**，导致 UI 永远卡在 `has_tool_calls=true` 等待中，而 agent 已在新循环里——形成 UI 与 Agent 状态严重脱节。现对每个无效工具调用补发 ToolCallStarted + ToolCallFinished(success=false)，UI 正确渲染"工具不存在"卡片；同时新增 `all_invalid_tool_runs` 计数器，连续 ≥2 次全无效时注入包含可用工具列表的强纠正提示，连续 ≥3 次触发 Warning 事件并注入最终纠正，彻底阻断"has\_tool\_calls=true 但空转重试"死循环（之前 session\_202608302350338400000.json 中 iteration 55-67 全轮空转即是此 bug）。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
+- **InvalidTool UI 事件补发 + 死循环拦截**：模型返回不存在的工具名时，agent 内部会生成 tool_result 反馈并直接 transition_to(BuildingPrompt) 开始下一轮推理，但**从未给 UI 发送 ToolCallStarted/Finished 事件**，导致 UI 永远卡在 `has_tool_calls=true` 等待中，而 agent 已在新循环里——形成 UI 与 Agent 状态严重脱节。现对每个无效工具调用补发 ToolCallStarted + ToolCallFinished(success=false)，UI 正确渲染"工具不存在"卡片；同时新增 `all_invalid_tool_runs` 计数器，连续 ≥2 次全无效时注入包含可用工具列表的强纠正提示，连续 ≥3 次触发 Warning 事件并注入最终纠正，彻底阻断"has_tool_calls=true 但空转重试"死循环（之前 session_202608302350338400000.json 中 iteration 55-67 全轮空转即是此 bug）。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
+- **multi_file_edit 别名参数兼容**：schema `edits` 子项的 `required` 强制 `old_str`/`new_str`，模型使用 `old_string`/`new_string` 别名时被参数校验层直接拒绝（duration_ms=0）；`required` 置空 + executor 添加 `old_str`/`old_string`、`new_str`/`new_string`、`file_path`/`path` 别名回退即可命中。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs)）
 
-- **multi\_file\_edit 别名参数兼容**：schema `edits` 子项的 `required` 强制 `old_str`/`new_str`，模型使用 `old_string`/`new_string` 别名时被参数校验层直接拒绝（duration\_ms=0）；`required` 置空 + executor 添加 `old_str`/`old_string`、`new_str`/`new_string`、`file_path`/`path` 别名回退即可命中。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs)）
-
-## \[CLI/GUI 1.0.184] - 2026-08-31
+## [CLI/GUI 1.0.184] - 2026-08-31
 
 ### 交互/稳定修复
 
 - **思考过程整轮折叠**：取消"单段思考按长度单独折叠"，改为在完整思考过程结束后对整轮折叠为单一预览块；折叠时保留字符数由「设置 → 外观 → 思考折叠预览字符数」控制（流式期间仍展开，超长完成态才整轮折叠，可点击展开/收起）。（[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)）
-
-- **隐藏「消息历史修复」提示**：agent 对不配对的 tool\_calls 补占位 tool\_result 属后台自愈，不再作为可见 Warning 推给聊天窗，仅保留日志。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
-
-- **CodeGraph 使用引导无条件注入**：此前仓库符号地图为空时会把"优先使用 codegraph 工具"的引导整体丢弃，模型随退回 grep/read\_file 而从不调用 codegraph；现即便地图为空也注入引导（并注明索引起步中可稍后重查）。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
-
-- **edit\_file 参数校验修复**：模型用 `old_string`/`new_string` 别名调用 edit\_file 时，因 schema `required` 强制 `old_str`/`new_str` 被参数校验层直接拒绝（多次编辑失败根因）；`required` 置空，executor 端别名回退即可命中。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs)）
-
+- **隐藏「消息历史修复」提示**：agent 对不配对的 tool_calls 补占位 tool_result 属后台自愈，不再作为可见 Warning 推给聊天窗，仅保留日志。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
+- **CodeGraph 使用引导无条件注入**：此前仓库符号地图为空时会把"优先使用 codegraph 工具"的引导整体丢弃，模型随退回 grep/read_file 而从不调用 codegraph；现即便地图为空也注入引导（并注明索引起步中可稍后重查）。（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）
+- **edit_file 参数校验修复**：模型用 `old_string`/`new_string` 别名调用 edit_file 时，因 schema `required` 强制 `old_str`/`new_str` 被参数校验层直接拒绝（多次编辑失败根因）；`required` 置空，executor 端别名回退即可命中。（[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs)）
 - **「符号索引已刷新」toast 显示 undefined 修复**：任务启动自动索引 emit 只带 `{op,summary}`，前端却读 `files/nodes` 导致乱码；现后端同时携带计数，前端优先展示实际摘要文本。（[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs) / [useRepoMapInvalidation.ts](file:///e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts)）
 
-## \[CLI/GUI 1.0.183] - 2026-08-30
+## [CLI/GUI 1.0.183] - 2026-08-30
 
-### 媒体/二进制与 reasoning 处理补全（借鉴 MiMo stripNonEssential + jcode content\_char\_count）
+### 媒体/二进制与 reasoning 处理补全（借鉴 MiMo stripNonEssential + jcode content_char_count）
 
 **背景**：v1.0.182 完成了压缩管线的分级/压力/摘要精细化，但对比 MiMo `stripNonEssential` 和 jcode `content_char_count` 发现还有 3 个缺口未处理。
 
-#### 增强 1：estimate\_messages\_tokens 补 Image blocks 固定 token 成本
+#### 增强 1：estimate_messages_tokens 补 Image blocks 固定 token 成本
 
 - 原 `estimate_messages_tokens` 用 `as_text()` 取纯文本 → 多模态 `MessageContent::Blocks` 里的 `ContentBlock::Image` 被完全忽略 → 图片 token 100% 低估
-
 - 修复：检查 `MessageContent::Blocks` 变体，对每个 `ContentBlock::Image` 加 `IMAGE_TOKEN_COST (1600)` 固定成本
-
 - 直接效果：多模态场景下压缩触发时机更准确，不会等实际 payload 超限时才被 `emergency_strip_large_images` 兜底救场
-
 - 借鉴：jcode `content_char_count` 对 Image 固定收 `IMAGE_TOKEN_COST * 4` 字符
 
-#### 增强 2：snip\_compact\_if\_needed pressure ≥ 2 时 strip reasoning\_content
+#### 增强 2：snip_compact_if_needed pressure ≥ 2 时 strip reasoning_content
 
-- 原 reasoning\_content 只在 token 估算时计入 → 但压缩管线从不剥离 → 历史思考块累积占用宝贵上下文窗口（长任务里 reasoning 能产 10k+ token）
-
+- 原 reasoning_content 只在 token 估算时计入 → 但压缩管线从不剥离 → 历史思考块累积占用宝贵上下文窗口（长任务里 reasoning 能产 10k+ token）
 - 修复：pressure ≥ 2（≥ 70% 使用率）时，自动剥离所有 assistant 消息的 `reasoning_content`（设为 None）
-
 - reasoning/thinking 是模型内部思考过程，对后续任务几乎无信息价值，但占用量大
-
 - 借鉴：MiMo-Code `stripNonEssential`（prune.ts level ≥ 2 时剥离 reasoning blocks）
 
-#### 增强 3：snip\_compact\_if\_needed PRUNE\_MINIMUM\_SAVED\_CHARS 剪枝收益阈值
+#### 增强 3：snip_compact_if_needed PRUNE_MINIMUM_SAVED_CHARS 剪枝收益阈值
 
-- 新增常量 `PRUNE_MINIMUM_SAVED_CHARS = 1_500`，当 middle\_msgs 为空时提前 return
-
+- 新增常量 `PRUNE_MINIMUM_SAVED_CHARS = 1_500`，当 middle_msgs 为空时提前 return
 - 避免无意义的空裁剪调用
-
 - 借鉴：MiMo-Code `PRUNE_MINIMUM = 20_000`
 
 #### 关于 audio/video
 
 当前 `ContentBlock` 只有 Text / Image / ToolUse / ToolResult，架构本身不支持音频/视频嵌入。未来如需支持，直接加 ContentBlock 变体 + `isMedia`（mime startsWith "image/" || "audio/" || "video/"）检测即可，无需改动压缩管线。
 
-## \[CLI/GUI 1.0.182] - 2026-08-30
+## [CLI/GUI 1.0.182] - 2026-08-30
 
 ### 上下文压缩精细化（深度借鉴 jcode + MiMo-Code）
 
@@ -3662,31 +3644,25 @@ edit\_file 文件不存在时只报"读取文件失败"，模型因不知真实�
 
 新逻辑（4 级保真度分级）：
 
-- 0 级：结构化输出（read\_file/log/diff/search 等含 META 标记）→ **永不压缩**
-
+- 0 级：结构化输出（read_file/log/diff/search 等含 META 标记）→ **永不压缩**
 - 1 级：< 2KB 短输出 → **完全跳过**，零开销
-
-- 2 级：2KB - 12KB 中等输出 → **软裁剪**（借鉴 MiMo SOFT\_TRIM），保留头 1536 + 尾 1536 字符，中间插入"\[中间 N 字符已省略]"标记
-
-- 3 级：> 12KB 长输出 → **硬截断**（借鉴 jcode `emergency_truncated_tool_result`），保留 max/2 头 + max/4 尾，标记"\[紧急压缩被截断]"
+- 2 级：2KB - 12KB 中等输出 → **软裁剪**（借鉴 MiMo SOFT_TRIM），保留头 1536 + 尾 1536 字符，中间插入"[中间 N 字符已省略]"标记
+- 3 级：> 12KB 长输出 → **硬截断**（借鉴 jcode `emergency_truncated_tool_result`），保留 max/2 头 + max/4 尾，标记"[紧急压缩被截断]"
 
 新增辅助函数 `tail_str_boundary`（借鉴 jcode）——安全从尾部截取字符串，不切坏 UTF-8 多字节字符。
 
-#### Phase 2：Prune 压力分级 + 工具级保护（借鉴 MiMo-Code overflow\.ts + prune.ts）
+#### Phase 2：Prune 压力分级 + 工具级保护（借鉴 MiMo-Code overflow.ts + prune.ts）
 
-**pressureLevel 升级为 4 级**（借鉴 MiMo overflow\.ts contextPressureLevel）：
+**pressureLevel 升级为 4 级**（借鉴 MiMo overflow.ts contextPressureLevel）：
 
 - pressure 0（<50% 使用率）：**完全不裁剪**，快速 return
-
 - pressure 1（50-70%）：轻度裁剪，保留更多中间消息
-
 - pressure 2（70-85%）：中度裁剪，积极压缩 user/assistant/tool 历史
-
 - pressure 3（>85%）：紧急裁剪，只保留最精简信息
 
 每级有独立的 user/assistant/tool 字符截断预算，pressure 越高裁剪越积极。
 
-**PRUNE\_PROTECTED\_TOOLS 工具级保护列表**（借鉴 MiMo prune.ts）：skill、CodeGraph 全部查询工具（search/callers/impact/island/cycle 等）、run\_command、file\_index、list\_directory、search\_in\_files 等关键工具结果**永不被裁剪**。通过 tool\_call\_id → tool\_name 映射表识别来源工具后直接跳过。
+**PRUNE_PROTECTED_TOOLS 工具级保护列表**（借鉴 MiMo prune.ts）：skill、CodeGraph 全部查询工具（search/callers/impact/island/cycle 等）、run_command、file_index、list_directory、search_in_files 等关键工具结果**永不被裁剪**。通过 tool_call_id → tool_name 映射表识别来源工具后直接跳过。
 
 **truncateVerbatimUserMsg 风格 user 消息截断**（借鉴 MiMo checkpoint.ts）：从 head-only 截断改为**头尾保留**（60% 头部 + 30% 尾部 + 中间省略标记），保留用户意图和结尾关键细节。
 
@@ -3696,66 +3672,52 @@ edit\_file 文件不存在时只报"读取文件失败"，模型因不知真实�
 
 **MiMo tail-digest 尾部活动列表**：最近 20 次工具调用摘要，每行格式 `工具名(key=value, ...) → 结果概要`，参数值截断到 80 字符、整行最多 240 字符，失败工具显示 `→ error:`、被中断工具显示 `→ interrupted`。
 
-**改动文件**：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs)（cncoder-core crate 唯一修改文件）
+**改动文件**：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs)（cncoder-core crate 唯一修改文件）  
 **验证**：cargo check ✅ | cargo build --release ✅（8m38s）| 90 个 context 单元测试 ✅
 
-## \[CLI/GUI 1.0.178] - 2026-08-30
+## [CLI/GUI 1.0.178] - 2026-08-30
 
 ### R38/R39/R40 三大严重问题修复
 
-- **R38 CodeGraph 并发锁冲突修复（codegraph\_search 偶发失败）**：会话启动的后台全量索引、运行时自动监听同步线程、agent 工具查询可能并发访问同一 SQLite 文件；虽有 WAL + busy\_timeout，长事务（全量索引）仍会令其他连接报 "database is locked" → 工具失败 → LLM 误判"索引损坏"转而 grep 遍历。修复：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 新增进程级 `CODEGRAPH_WRITE_LOCK` 串行化 index\_all/sync/index\_files；[codegraph\_tools.rs](file://e:/develop/cncoder/crates/cncoder-tools/src/codegraph_tools.rs) `open_codegraph` 对锁冲突错误最多重试 3 次（间隔 800ms）。
-
+- **R38 CodeGraph 并发锁冲突修复（codegraph_search 偶发失败）**：会话启动的后台全量索引、运行时自动监听同步线程、agent 工具查询可能并发访问同一 SQLite 文件；虽有 WAL + busy_timeout，长事务（全量索引）仍会令其他连接报 "database is locked" → 工具失败 → LLM 误判"索引损坏"转而 grep 遍历。修复：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 新增进程级 `CODEGRAPH_WRITE_LOCK` 串行化 index_all/sync/index_files；[codegraph\_tools.rs](file://e:/develop/cncoder/crates/cncoder-tools/src/codegraph_tools.rs) `open_codegraph` 对锁冲突错误最多重试 3 次（间隔 800ms）。
 - **R38 索引过期提示轰炸修复**：CodeGraph 运行时自动同步已保证"代码一改索引即更新"，"检测到项目文件变更，符号索引可能已过期"的 toast 已无意义且在 agent 编辑文件时反复弹出。修复：[useRepoMapInvalidation.ts](file://e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts) 不再弹提示，仅静默记录。
-
-- **R39 连续 3 次压缩丢任务目标修复（保留段有界化）**：LLM 压缩保留的"最近 20 条"是完整克隆，read\_file 等结构化输出受 microcompact skip\_markers 保护不压缩，单条可达数万 token；压缩后估算 token 仍超 80% 阈值 → 立即再触发压缩 → 1 分钟内连续 3 次后被强制截断（用户实测 16:21/16:22 三连压后 LLM 丢失任务目标）。修复一：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs) 保留段内非关键状态消息截断到 2000 字符（头部 3/4 + 尾部 1/4），todo/计划/任务树完整保留；修复二：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 强制截断分支此前提前 return 不注入任何任务目标与摘要（丢目标直接原因），现与正常压缩路径一致注入"原始任务目标 + 压缩摘要 + 系统进度摘要"强制续行消息 + 3 次压缩容忍。
-
+- **R39 连续 3 次压缩丢任务目标修复（保留段有界化）**：LLM 压缩保留的"最近 20 条"是完整克隆，read_file 等结构化输出受 microcompact skip_markers 保护不压缩，单条可达数万 token；压缩后估算 token 仍超 80% 阈值 → 立即再触发压缩 → 1 分钟内连续 3 次后被强制截断（用户实测 16:21/16:22 三连压后 LLM 丢失任务目标）。修复一：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs) 保留段内非关键状态消息截断到 2000 字符（头部 3/4 + 尾部 1/4），todo/计划/任务树完整保留；修复二：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 强制截断分支此前提前 return 不注入任何任务目标与摘要（丢目标直接原因），现与正常压缩路径一致注入"原始任务目标 + 压缩摘要 + 系统进度摘要"强制续行消息 + 3 次压缩容忍。
 - **R40 中断总结** **`<summary-start>`** **标记泄露修复**：中断时后端发 `<interrupt-start>` 总结，前端 done 分支的注入条件只检查 `<summary-start>` 前缀，会给中断总结再前置 `<summary-start>\n`，被 `splitSummaryContent` 切入 leadIn 后渲染时裸露显示。修复：[chatTransformers.ts](file://e:/develop/cncoder/gui/src/utils/chatTransformers.ts) 两处注入点跳过 `<interrupt-start>` 前缀；[ChatPanel.tsx](file://e:/develop/cncoder/gui/src/components/ChatPanel.tsx) leadIn 渲染补 `stripSummaryMarkers` 双保险；新增 R40 回归测试。
 
-## \[CLI/GUI 1.0.177] - 2026-08-30
+## [CLI/GUI 1.0.177] - 2026-08-30
 
 ### 加强 CodeGraph 充分使用
 
 - **自动初始化 + 自动同步（核心）**：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 新增 `AgentLoopConfig.auto_codegraph_index`（默认开启）与 `auto_codegraph_index_timeout_secs`。会话开始时 `ensure_codegraph_indexed()` 在独立线程自动 `init + 全量索引`（首次）或增量 `sync`（此后，基于内容哈希极快），让仓库符号地图 / 自动 RAG / 全部 `codegraph_*` 工具开箱即用，不再要求模型手动先调 `codegraph_init`。主线程用 `recv_timeout` 限时等待避免大项目卡死启动，超时则后台继续构建。
-
 - **系统提示补强**：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs) 的「CodeGraph 代码图谱使用指南」速查表由 9 个补齐为全部 16 个工具，修正失效旧名 `codegraph_shortest_path` → 实际工具 `codegraph_find_path`；决策规则新增 `codegraph_impact`（影响半径）、`codegraph_trace`/`codegraph_find_path`（链路）、`test_affected`（增量测试）、`rename_symbol`/`extract_function`（重构）、`codegraph_circular`（循环依赖）等场景。
-
-- **仓库地图文案升级**：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 的 repo map 注入消息改为分类罗列全部 `codegraph_*` 工具并注明"会话已自动索引/同步"，强化"先定位再 read\_file"的约束。
-
+- **仓库地图文案升级**：[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 的 repo map 注入消息改为分类罗列全部 `codegraph_*` 工具并注明"会话已自动索引/同步"，强化"先定位再 read_file"的约束。
 - **运行时文件监听自动增量同步（本版本新增强化）**：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 新增 `spawn_auto_sync_watcher` 与 `AutoSyncHandle`；[agent.rs](file://e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 会话就绪后持有句柄，后台线程用 `FileWatcher`（notify）监听源文件变更，达到去抖时间后自动增量 `sync()`（内容哈希去重），实现"代码一改索引即更新"，会话结束 drop 自动停止，无需手动 `codegraph_sync`。
-
 - **新增未测试函数检测** `codegraph_uncovered`：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 遍历所有 function/method 业务节点，找出未被测试文件内符号调用/引用的函数，评估覆盖盲区与高风险代码。
-
 - **新增架构报告工具** `codegraph_report`：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 汇总核心模块、臃肿模块、循环依赖、未测试函数，输出 markdown 架构报告，辅助快速理解代码库与发现坏味道。
-
 - **新增 git 架构漂移对比** `codegraph_arch_diff`：[facade.rs](file://e:/develop/cncoder/crates/cncoder-codegraph/src/facade.rs) 通过 `git diff --name-status` 取 base..head 增/改/删文件，结合图谱依赖分析输出架构漂移与新增循环依赖风险，用于 PR 评审。
-
 - **修复编译警告**：[context.rs](file://e:/develop/cncoder/crates/cncoder-core/src/context.rs) `apply_tool_result_budget` 参数 `&mut Vec<ChatMessage>` → `&mut [ChatMessage]`，消除 clippy `ptr_arg` 警告。
 
-## \[CLI/GUI 1.0.176] - 2026-08-30
+## [CLI/GUI 1.0.176] - 2026-08-30
 
-### R35 修复：microcompact 启发式压缩导致 LLM 反复重读文件 / edit\_file 失败
+### R35 修复：microcompact 启发式压缩导致 LLM 反复重读文件 / edit_file 失败
 
 **根因**：`microcompact_tool_output` 原先按行数做启发式分策略压缩——
 
-- 策略1 用裸关键词（"匹配"/"match"/"found"）判定搜索结果并压缩，任何含这些词的普通命令输出（如测试日志"考场密码匹配"）都会被误判成搜索结果显示"\[微压缩: N 行 → N 行]"
+- 策略1 用裸关键词（"匹配"/"match"/"found"）判定搜索结果并压缩，任何含这些词的普通命令输出（如测试日志"考场密码匹配"）都会被误判成搜索结果显示"[微压缩: N 行 → N 行]"
+- 策略2 对命令输出只保留尾部 N 行，显示"[前 N 行已省略]"
+- 更关键：read_file 经 `optimize_tool_result_content` 优化后，`[FILE_READ_META:]` 被重写为 `[META:]` 形式，而跳过标记列表不含 `[META:`，导致 read_file 输出漏出保护，同样被压缩成几行
 
-- 策略2 对命令输出只保留尾部 N 行，显示"\[前 N 行已省略]"
-
-- 更关键：read\_file 经 `optimize_tool_result_content` 优化后，`[FILE_READ_META:]` 被重写为 `[META:]` 形式，而跳过标记列表不含 `[META:`，导致 read\_file 输出漏出保护，同样被压缩成几行
-
-模型收到残缺/被标"已压缩"的文件内容后误判"文件被压缩"，于是反复按行/按匹配重读同一文件；又因看不到精确行内容，edit\_file 的 old\_str 对不上而多次失败。
+模型收到残缺/被标"已压缩"的文件内容后误判"文件被压缩"，于是反复按行/按匹配重读同一文件；又因看不到精确行内容，edit_file 的 old_str 对不上而多次失败。
 
 **修复**：
 
 - **删除**策略1（search 只留匹配行）和策略2（命令只留尾部）两类启发式按行压缩，统一改为"结构化输出永不压缩 + 其余内容 12000 字符上限截断"兜底，逻辑单一、不再误分类
+- `TOOL_OUTPUT_SKIP_MARKERS` 补充 `"[META:"`（覆盖 optimize 后重写的 read_file 元信息）与 `"[FILE_SEARCH_META"`（search 结果属结构化输出），确保 read_file / search 输出完整保留
+- 新增回归测试：optimize 后 `[META:` 的 read_file 输出、带 `[FILE_SEARCH_META` 的搜索结果、含"匹配"关键词的普通命令输出均不被压缩；命令输出仅超 12000 字符才截断
 
-- `TOOL_OUTPUT_SKIP_MARKERS` 补充 `"[META:"`（覆盖 optimize 后重写的 read\_file 元信息）与 `"[FILE_SEARCH_META"`（search 结果属结构化输出），确保 read\_file / search 输出完整保留
+### R36 严重修复：工具参数含中文 JSON 被截断时 try_fix_truncated_json panic
 
-- 新增回归测试：optimize 后 `[META:` 的 read\_file 输出、带 `[FILE_SEARCH_META` 的搜索结果、含"匹配"关键词的普通命令输出均不被压缩；命令输出仅超 12000 字符才截断
-
-### R36 严重修复：工具参数含中文 JSON 被截断时 try\_fix\_truncated\_json panic
-
-**现象**：Agent 调用 read\_file（参数 `intent:"读取Paper模型"` 等含中文）后崩溃，日志：`Agent 运行失败: 内部错误: Agent 运行时发生 panic: start byte index 72 is not a char boundary; it is inside '范' (bytes 71..74 of string)`。
+**现象**：Agent 调用 read_file（参数 `intent:"读取Paper模型"` 等含中文）后崩溃，日志：`Agent 运行失败: 内部错误: Agent 运行时发生 panic: start byte index 72 is not a char boundary; it is inside '范' (bytes 71..74 of string)`。
 
 **根因**：`try_fix_truncated_json` 从后往前修复截断的工具调用 JSON 时，按**字节**回退（`for end in (1..=bytes.len()).rev()`），再执行 `&trimmed[..end]` 切片。当参数含多字节 UTF-8 中文/emoji 时，`end` 会落在某个中文字符中间，`&s[..end]` 直接 panic。**与上下文长度/Ctx 计算无关**（压缩刚做过、远未超限），是纯粹的字节-字符边界错误。
 
@@ -3765,7 +3727,7 @@ edit\_file 文件不存在时只报"读取文件失败"，模型因不知真实�
 
 **现象**：点击用户消息左侧的回退按钮，文件被回滚了，但对话历史一条都删不掉，且可能误删后续轮次。
 
-**根因**：`rewind_to_round` 用 `round_info.message_count - 1` 截断会话消息。但 `message_count` 是 **Agent 内部完整消息数**（含系统提示 + CodeGraph/repo\_map/记忆等注入的 system 消息），远大于 GUI 会话真正持久化的 user/assistant/tool 消息数。截断点 ≥ 会话消息总数，`Vec::truncate` 什么都不做 → 对话记录始终不减少。
+**根因**：`rewind_to_round` 用 `round_info.message_count - 1` 截断会话消息。但 `message_count` 是 **Agent 内部完整消息数**（含系统提示 + CodeGraph/repo_map/记忆等注入的 system 消息），远大于 GUI 会话真正持久化的 user/assistant/tool 消息数。截断点 ≥ 会话消息总数，`Vec::truncate` 什么都不做 → 对话记录始终不减少。
 
 **修复**：[lib.rs](file://e:/develop/cncoder/gui/src-tauri/src/lib.rs) 改为：读取该轮检查点的 `conversation_snapshot`，统计其中\*\*非 system（会话可见）\*\*消息数，再减 1 去掉本轮用户消息本身，得到正确的回退截断点（并 clamp 到会话消息总数）。
 
@@ -3773,49 +3735,42 @@ edit\_file 文件不存在时只报"读取文件失败"，模型因不知真实�
 
 任务进度条上下的两条横线从 `border-border/40` 调暗为 `border-border`，与输入框四周的线条颜色一致。
 
-## \[CLI/GUI 1.0.175] - 2026-08-30
+## [CLI/GUI 1.0.175] - 2026-08-30
 
 ### R30 严重修复：GUI 恢复会话时所有消息时间戳重置为"打开时间"
 
 **根因**：两层问题叠加
 
 - 数据层：`ChatMessage` 结构体缺失 `timestamp_secs` 字段，消息创建时不记录真实创建时间
-
 - 展示层：`map_session_messages` 硬编码所有消息共享 `data.updated_at`（会话最后更新时间），导致 GUI 恢复任何旧会话时每条消息时间都变成当前打开时间
 
 **修复**：
 
-- `ChatMessage` 新增 `timestamp_secs: Option<u64>` 字段，所有构造器（user/system/assistant/tool/assistant\_with\_tools 等）自动写入 `chrono::Utc::now().timestamp() as u64`
-
+- `ChatMessage` 新增 `timestamp_secs: Option<u64>` 字段，所有构造器（user/system/assistant/tool/assistant_with_tools 等）自动写入 `chrono::Utc::now().timestamp() as u64`
 - `map_session_messages` 改为优先读取每条消息独立 `timestamp_secs`，旧会话无该字段时用 `Utc::now() + idx*5s` 兜底，保证消息间有合理先后顺序
-
 - 全仓库 12 处 ChatMessage 字面量初始化补全 `timestamp_secs` 字段
 
-### R31 严重修复：read\_file 输出被 microcompact 灾难性截断导致 LLM 重复读取
+### R31 严重修复：read_file 输出被 microcompact 灾难性截断导致 LLM 重复读取
 
-**根因**：`microcompact_tool_output` 策略 2 对所有 tool 输出一刀切——超过 100 行就只保留最后 30 行。500 行完整文件被砍成最后 30 行，LLM 收到残缺内容后判断"文件被压缩了"，然后反复发起 read\_file 重新读取。
+**根因**：`microcompact_tool_output` 策略 2 对所有 tool 输出一刀切——超过 100 行就只保留最后 30 行。500 行完整文件被砍成最后 30 行，LLM 收到残缺内容后判断"文件被压缩了"，然后反复发起 read_file 重新读取。
 
-**修复**：在 `microcompact_tool_output` 函数入口新增结构化工具输出跳过检测（skip\_markers），识别 `[FILE_READ_META:`、`[FILE_INDEX`、`[DIR_LISTING`、`[PATCH_RESULT`、`[GIT_DIFF`、`[SYMBOL_GRAPH`、`[CALL_GRAPH` 等标记，带这些标记的工具输出直接跳过微压缩，保持完整。
+**修复**：在 `microcompact_tool_output` 函数入口新增结构化工具输出跳过检测（skip_markers），识别 `[FILE_READ_META:`、`[FILE_INDEX`、`[DIR_LISTING`、`[PATCH_RESULT`、`[GIT_DIFF`、`[SYMBOL_GRAPH`、`[CALL_GRAPH` 等标记，带这些标记的工具输出直接跳过微压缩，保持完整。
 
 ### CodeGraph 强制优先级升级
 
 将系统提示中的 CodeGraph 指南从"可选参考"升级为强制优先级规则：
 
 - 决策流程：先 `codegraph_explore` → 再 `codegraph_search` → 再 `codegraph_callers/callees` → 最后才 `read_file`
-
-- 禁止行为：看到函数名就直接 read\_file 打开文件瞎找；不查 callers 就改函数签名
-
+- 禁止行为：看到函数名就直接 read_file 打开文件瞎找；不查 callers 就改函数签名
 - 新增工具速查表和场景对照表
 
 ### 改进：CLI 可信沙箱启动确认 + 环境信息权威注入
 
 - CLI 启动时交互式终端无条件弹"可信沙箱启动确认"，展示操作系统、绝对工作目录、沙箱完全权限
-
 - 系统提示新增权威环境信息块（`=== 环境信息（权威，禁止臆造路径）===`），明令禁止杜撰 `/Users/xxx` 等非本机路径
-
 - 修复模型凭空捏造 `~/.local/...` 路径导致沙箱拦截的问题
 
-## \[CLI/GUI 1.0.174] - 2026-08-30
+## [CLI/GUI 1.0.174] - 2026-08-30
 
 ### 严重修复：上下文压缩后仍可能"立即结束任务并输出与任务无关的旧总结"
 
@@ -3823,20 +3778,17 @@ edit\_file 文件不存在时只报"读取文件失败"，模型因不知真实�
 
 根因有两点：
 
-1. **旧摘要跨任务/跨会话残留**。`ContextManager.compacted_summary` 会跨压缩、并可经会话持久化（from\_parts/to\_parts）恢复带入新任务。GUI 复用一个恢复会话时，它里面装的还是数小时前某次任务的摘要。
+1. **旧摘要跨任务/跨会话残留**。`ContextManager.compacted_summary` 会跨压缩、并可经会话持久化（from_parts/to_parts）恢复带入新任务。GUI 复用一个恢复会话时，它里面装的还是数小时前某次任务的摘要。
 2. **压缩降级时误用旧摘要**。本次压缩若 LLM 摘要调用失败/降级、未产出新摘要，强制续行提醒会**无条件回退读取这个残留旧摘要**，把它当作"压缩前进展"嵌入上下文，模型于是照它输出无关的旧总结。
 
 修复（[context.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs) / [agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)）：
 
 - **每个新任务入口清空残留压缩摘要**：`run()`/`run_single()` 开头调用新增的 `ContextManager::clear_compaction_state()`，杜绝会话恢复带入的旧摘要泄漏。
-
 - **强制续行提醒只用"本次压缩"的新摘要**：`compacted_summary` 现在只可能来源于本次压缩 —— LLM 摘要成功写入新摘要、LLM 降级规则压缩也写入新摘要、无对话消息则显式置 `None`。三者都不可能再返回旧任务的摘要（此前无条件读取该字段）。
-
 - **`compact_with_llm`** **读取真实对话消息**：修复此前读取仅含系统提示词的 `builder.messages`、导致 LLM 摘要因"看不到对话"直接返回 `Ok(false)`、进而用残缺消息覆盖真实历史、让模型失去任务目标的问题。
-
 - 保留并强化既有的任务目标注入、压缩容忍计数（压缩后 3 次额外续行机会）、few-shot 剥离等机制。
 
-## \[CLI/GUI 1.0.173] - 2026-08-30
+## [CLI/GUI 1.0.173] - 2026-08-30
 
 ### CLI 增强：最大迭代次数默认提高到 200 / 读取共享配置
 
@@ -3847,90 +3799,73 @@ CLI 的最大迭代次数原先硬编码默认 50，复杂任务容易过早中�
 CLI 交互模式的 Token 统计此前依赖字符数估算（`chars.len()/4`），与实际计费偏差大。修复：
 
 - **捕获真实 API usage**。`infer_stream` 在流式消费过程中捕获末块的 `usage`，写入 `last_inference_usage`，由 `run_single` 累加到 `total_input_tokens` / `total_output_tokens`（此前恒为 0）[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
-
-- **`/cost`** **与** **`[AgentLoop]`** **统计改为按输入/输出精确累加**，不再把 totals 单值错误塞入 prompt\_tokens [main.rs](file:///e:/develop/cncoder/crates/cncoder-cli/src/main.rs)
-
+- **`/cost`** **与** **`[AgentLoop]`** **统计改为按输入/输出精确累加**，不再把 totals 单值错误塞入 prompt_tokens [main.rs](file:///e:/develop/cncoder/crates/cncoder-cli/src/main.rs)
 - **耗时显示单位由 ms 改为秒（保留 1 位小数）**，覆盖 `[AgentLoop]`、`[工具结果]`、工具执行等所有耗时展示点
 
 ### CLI 增强：工具调用输出
 
 CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExecuted` 事件定义了但核心从未发送）。修复：`run_single` 的工具执行循环现在发送 `ToolCallStarted`（显示正在执行的工具与参数）与 `ToolExecuted`（携带工具输出内容）事件；CLI 以"工具调用块"形式渲染工具输出（字符安全截断 600 字符，防止 UTF-8 边界 panic），实时可见工具做了什么、返回了什么 [agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) / [main.rs](file:///e:/develop/cncoder/crates/cncoder-cli/src/main.rs)
 
-## \[GUI 1.0.172] - 2026-08-30
+## [GUI 1.0.172] - 2026-08-30
 
 ### 严重修复：上下文压缩后任务总结与前面任务不相关 / 任务提前结束
 
 > 触发场景：长会话压缩后，Agent 输出一段与原始任务无关的通用结束语，导致"修了一半"就停。根因是压缩路径为保持"任务连续性"注入的续行消息逻辑错误——普通压缩路径没有保留「原始用户任务目标」，压缩后模型看不到最初的任务目标，依据残存的片段自行"认为任务已完成"。
 
 - **压缩前先捕获「原始任务目标」**。在 `step_compact` 前提取第一条非工具 `user` 消息作为硬性目标（截断到 500 字符），不再依赖后续环境去看历史。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
-
 - **压缩前生成「确定性系统进度摘要」**。复用 `generate_progress_summary`，压缩前同步产出当前任务树 / 关键文件 / 已完成工作，与 LLM 摘要互补。
-
 - **增强强制续行消息**。把「原始任务目标 + 压缩摘要 + 系统进度摘要 + 最近工具结果」一并注入续行 reminder，并显式要求：若摘要/目标提到“待执行 / 计划执行 / 下一步”，必须先执行，不得跳过；最终总结必须准确反映本次实际完成的工作，不得输出无关通用结束语；只有确认所有需求满足、修改验证通过才可停止。
-
 - 同时压缩完成后 emit `CompactionPerformed.source`（尾部最多 30 条被裁消息快照），供前端懒加载查看原始消息（#7）。
 
-### Bug 修复：search\_in\_file 工具的 `pattern` / `query` 参数兼容
+### Bug 修复：search_in_file 工具的 `pattern` / `query` 参数兼容
 
 `search_in_file` schema 的 `required` 只声明了 `query`，导致 LLM 偶发用 `pattern` 传参时被 schema 拒绝而首次调用失败。修复：`required` 置空（执行器已有 `pattern → query → search` 优先级解析回退），并新增回归测试 `test_search_in_file_pattern_query_alias` 验证 `pattern` / `query` 与缺参报错三种情况。[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs) / [executor.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/executor.rs)
 
 ### 新功能：B 组低优先级改进（improvements-vs-pi.md #5/#7/#8/#10）
 
 - **#7 压缩卡片懒加载——查看被压缩的原始消息**。压缩卡片新增「查看被压缩的原始消息」入口，按需展开尾部最多 30 条（role + 截断内容）被裁消息，压缩过程对用户可见可回溯。
-
 - **#8 会话/消息引用跳转**。djb2 哈希为 user/assistant 消息生成稳定锚点 `#msg-<id>`；监听 `hashchange` 自动滚动定位 + 短暂高亮；每条消息带「复制跳转链接」按钮，支持跨消息定位。[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts) / [ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)
-
 - **#5 编辑冲突检测**。`computeFileEditWarnings` 对 edit 类工具调用做 file→edits 追踪，同一文件被重复修改时在工具卡片显示黄色「潜在冲突」提示（含此前修改次数），提前规避多轮编辑位置重叠。
+- **#10 repo_map 失效事件**。`notify` 递归监听项目根（排除 `target`/`node_modules`/`.git`/`.cncoder` 等），900ms 去抖合并后 emit `repo_map_invalidated`；新增 `codegraph_refresh` 命令重建 CodeGraph 索引；前端 `useRepoMapInvalidation` 弹出「刷新索引」toast，完成后提示符号数。[fs\_watch.rs](file:///e:/develop/cncoder/gui/src-tauri/src/fs_watch.rs) / [useRepoMapInvalidation.ts](file:///e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts)
 
-- **#10 repo\_map 失效事件**。`notify` 递归监听项目根（排除 `target`/`node_modules`/`.git`/`.cncoder` 等），900ms 去抖合并后 emit `repo_map_invalidated`；新增 `codegraph_refresh` 命令重建 CodeGraph 索引；前端 `useRepoMapInvalidation` 弹出「刷新索引」toast，完成后提示符号数。[fs\_watch.rs](file:///e:/develop/cncoder/gui/src-tauri/src/fs_watch.rs) / [useRepoMapInvalidation.ts](file:///e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts)
-
-## \[GUI 1.0.171] - 2026-08-30
+## [GUI 1.0.171] - 2026-08-30
 
 ### 新功能：参照 Pi 项目的后续改进（C 缓存微优化 + A 组中优先级）
 
 > 本版本实现了 improvements-vs-pi.md 中列出的 C 与 A 组核心项，并打通配置持久化闭环。
 
 - **C. 缓存微优化：避免污染 Tier1 静态前缀**。`forced_continue_msg` / `progress_summary` 不再作为 `system` 插到消息队首（位置 0，会使 Tier1 哈希每轮变动、破坏整段静态前缀缓存），改为插入动态后缀之前；在保证模型能看到靠后提醒的前提下，显著提升 prompt cache 命中率。
-
 - **A1.** **`/compact`** **手动压缩命令**。暴露 `compress_context` Tauri 命令：Agent 运行态时以软中断（`SoftInterruptSource::ManualCompact`）进队列、在迭代边界统一走 `step_compact`；空闲态时直接调用共享的 `ContextManager::compact_conversation_direct` 一次性语义摘要。手动与自动压缩语义一致，支持可选 user directives 自定义压缩指令。[context.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/context.rs)
-
 - **A2.** **`ask_user`** **多模态 ExtensionUi**。扩展 `ask_user` schema 支持 `ask_kind=select`（默认，选项单选）/ `confirm`（确认/取消）/ `input`（单行文本）/ `editor`（多行编辑）；后端 `ApprovalRequired` 携带 `kind + submissionSchema`，前端 `ChatPanel` 按 kind 渲染 combobox / 文本框 / 多行编辑器，取代原固定确认卡片。[registry.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/registry.rs)
-
 - **A3. ExtensionUi 双向结构化回填**。`submit_user_input` 除纯字符串外支持提交字段化对象（按 `submission_schema` 序列化），Agent 收到结构化答案而非仅文本，与 A2 配套。
-
 - **A4.** **`auto_review`** **子 Agent 自动编排**。借鉴 pi 的 ModeAgent/PlanCheck：任务产生最终答复前自动触发 `execute_review`（Security / Performance / Maintainability 维度）子代理校验后回写小结；配置开关 `auto_review`（默认关，避免额外模型成本，需配置 `SubagentManager`）。后端 `AgentLoopConfig.auto_review` 已贯通持久化与运行时。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
 
-## \[GUI 1.0.170] - 2026-08-30
+## [GUI 1.0.170] - 2026-08-30
 
 ### 新功能：QueuedMessages 队列化 —— Agent 运行中可连续发多条补充消息（steering）
 
 > 用户青睐的一项功能：Agent 执行任务过程中，不再只能干等 `done`，而是可以在运行中输入多条消息，实时 steering/followUp，由 Agent 在当前任务的下一个安全点（迭代边界 / 工具执行后）处理。
 
-- **后端：新增** **`queue_user_steer`** **Tauri 命令**。复用既有 `soft_interrupt` 软中断队列，把用户补充消息写入队列（`SoftInterruptSource::UserMessage`），返回该会话当前待处理条数；session\_id 为空时回退到当前全局会话。[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs)
-
+- **后端：新增** **`queue_user_steer`** **Tauri 命令**。复用既有 `soft_interrupt` 软中断队列，把用户补充消息写入队列（`SoftInterruptSource::UserMessage`），返回该会话当前待处理条数；session_id 为空时回退到当前全局会话。[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs)
 - **后端：新增迭代边界注入** **`drain_steering_queue`**。每次推理开始前消费队列并注入补充消息；配合既有 G14 工具后置注入，覆盖「非工具路径」也能及时响应。用户来源统一以 `role:user` 注入（模型当作新指令回应）、系统通知仍为 `system`，通过共享方法 `inject_soft_interrupts` 保证注入语义一致。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)
-
 - **前端：运行中可发消息入队**。`handleSend` 运行分支不再排队等任务结束后自动发送，而是调用 `invoke("queue_user_steer")` 实时 steering；输入框在运行中保持可发送。[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx)
-
 - **前端：补充消息队列面板**。在输入框上方展示每条补充消息的状态（排队中 / 已发送 / 发送失败）与待处理计数；Agent 产出新内容时推进为「已发送」，任务结束或切换会话时自动清空，避免串到别的会话。
-
 - **与** **`send_message`** **的关系**：`send_message` 仍为「立即打断并新起一轮」；steering 为「当前任务内从安全点插入指令」，二者互补。
 
-## \[GUI 1.0.169] - 2026-08-30
+## [GUI 1.0.169] - 2026-08-30
 
-### 严重修复：API 密钥全变成 \*\*\* 号（密钥管理失效）
+### 严重修复：API 密钥全变成 \*\** 号（密钥管理失效）
 
-- **`get_config`** **命令用** **`mask_secret`** **把所有密钥 mask 成** **`"***"`**：前端 `Settings.tsx` 里 API key 输入框虽然有 `type="password"` + 点击切换 `show/hide` 逻辑，但后端返回的配置里密钥值已经是固定的 `"***"` 字符串。用户不管点多少次"显示"按钮，看到的永远是三个星号。删除 mask\_secret 调用，直接返回原始密钥值。前端 `type="password"` 默认隐藏 + 点击"显示"后可见的机制已经足够提供安全 UI。
+- **`get_config`** **命令用** **`mask_secret`** **把所有密钥 mask 成** **`"***"`**：前端 `Settings.tsx` 里 API key 输入框虽然有 `type="password"` + 点击切换 `show/hide` 逻辑，但后端返回的配置里密钥值已经是固定的 `"***"` 字符串。用户不管点多少次"显示"按钮，看到的永远是三个星号。删除 mask_secret 调用，直接返回原始密钥值。前端 `type="password"` 默认隐藏 + 点击"显示"后可见的机制已经足够提供安全 UI。
 
 ### 严重修复：上下文压缩后任务突然结束
 
-> 触发场景：一次 55 轮、89 次工具调用的长会话中，run\_command 执行 simulation 脚本 → 触发上下文压缩 → 压缩后 Agent 调用 list\_directory（用了 `file_path` 参数失败、重试 `path` 成功）→ Agent 返回一段总结文本 → **任务突然结束**。用户要求的"执行脚本→发现问题→修复"全部没做。
+> 触发场景：一次 55 轮、89 次工具调用的长会话中，run_command 执行 simulation 脚本 → 触发上下文压缩 → 压缩后 Agent 调用 list_directory（用了 `file_path` 参数失败、重试 `path` 成功）→ Agent 返回一段总结文本 → **任务突然结束**。用户要求的"执行脚本→发现问题→修复"全部没做。
 
 根因链（两处独立问题叠加）：
 
-- **`forced_continue_msg`** **是固定文本、没引用** **`compacted_summary`**：压缩摘要（LLM 自己写的"到目前为止做了什么"）生成后存在 `context.compacted_summary` 里，但 `step_compact` 注入的继续执行提醒是硬编码的固定文本，完全没包含摘要内容。LLM 压缩后失忆——它只看最后几条消息（list\_directory 成功），忘了之前还写了 simulation 脚本没执行，以为任务就是"看目录"。修复：把 `compacted_summary` 直接嵌入 forced\_continue\_msg，让模型能回忆起挂起的工作。
-
-- **`should_continue`** **给 LLM 的自省机会只有 1 次**：压缩后 LLM 第一次返回纯文本 → stop\_reminder 注入 → `stop_reminder_injected=true` → LLM 第二次还是返回纯文本 → `should_continue = (...) && !true = false` → **直接 break 循环结束**。修复：新增 `compaction_tolerance_remaining: u8` 计数器（压缩后设为 3），在归零前 **强制 continue** 且豁免 stop\_reminder 检查。给 LLM 3 次额外机会回忆起压缩前的挂起任务。
+- **`forced_continue_msg`** **是固定文本、没引用** **`compacted_summary`**：压缩摘要（LLM 自己写的"到目前为止做了什么"）生成后存在 `context.compacted_summary` 里，但 `step_compact` 注入的继续执行提醒是硬编码的固定文本，完全没包含摘要内容。LLM 压缩后失忆——它只看最后几条消息（list_directory 成功），忘了之前还写了 simulation 脚本没执行，以为任务就是"看目录"。修复：把 `compacted_summary` 直接嵌入 forced_continue_msg，让模型能回忆起挂起的工作。
+- **`should_continue`** **给 LLM 的自省机会只有 1 次**：压缩后 LLM 第一次返回纯文本 → stop_reminder 注入 → `stop_reminder_injected=true` → LLM 第二次还是返回纯文本 → `should_continue = (...) && !true = false` → **直接 break 循环结束**。修复：新增 `compaction_tolerance_remaining: u8` 计数器（压缩后设为 3），在归零前 **强制 continue** 且豁免 stop_reminder 检查。给 LLM 3 次额外机会回忆起压缩前的挂起任务。
 
 ### 上下文压缩管线深度改进：结构化保留 todo / 计划 / 任务树
 
@@ -3938,20 +3873,13 @@ CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExec
 
 改进了压缩管线的**分层保留策略**，参考优秀 Agent 项目的实践：
 
-- **compact\_with\_llm 摘要输入**：原代码对所有对话消息统一 `take(300)` 截断 → 一个 5 条的 todo 列表肯定被截断！现改为：关键状态类消息（含 `"任务列表已更新"` / `"[x]"`+`"[ ]"` 状态标记 / `"[PLAN]"` / `"[TASK_TREE]"` 标记）**完整保留不截断**，其他放宽到 800 字符。
-
-- **compact\_with\_llm 摘要 prompt 重写**：从泛泛的"保留关键信息"改为**明确的保留/压缩分层**：
-
+- **compact_with_llm 摘要输入**：原代码对所有对话消息统一 `take(300)` 截断 → 一个 5 条的 todo 列表肯定被截断！现改为：关键状态类消息（含 `"任务列表已更新"` / `"[x]"`+`"[ ]"` 状态标记 / `"[PLAN]"` / `"[TASK_TREE]"` 标记）**完整保留不截断**，其他放宽到 800 字符。
+- **compact_with_llm 摘要 prompt 重写**：从泛泛的"保留关键信息"改为**明确的保留/压缩分层**：
   - 【必须完整保留】todo 列表/任务清单 → 原样 Markdown 清单，保留状态标记和优先级
-
   - 【必须保留】话题目标、决策、已完成/未完成工作、技术细节
-
   - 【可以压缩】早期已被覆盖的探索性工具结果、重复思考、大文件中间部分
-
-- **snip\_compact\_if\_needed 裁剪层**：新增两处关键状态保护：
-
-  - assistant 消息里 tool\_calls 包含 `todo_write` / `plan_mode` / `task_write` → 完整保留（arguments JSON 里有完整 todo 列表）
-
+- **snip_compact_if_needed 裁剪层**：新增两处关键状态保护：
+  - assistant 消息里 tool_calls 包含 `todo_write` / `plan_mode` / `task_write` → 完整保留（arguments JSON 里有完整 todo 列表）
   - tool 消息里包含关键状态标记（`"任务列表已更新"`、`"[x]"`+`"[ ]"`、`"[PLAN]"`、`"[TASK_TREE]"`）→ 完整保留（原逻辑统一截断到 100 字符）
 
 ### 压缩过程透明化：压缩摘要独立卡片展示（借鉴 pi-app TimelineSummary）
@@ -3961,52 +3889,38 @@ CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExec
 借鉴 pi-app `@earendil-works/pi-coding-agent` 的 **TimelineSummary 独立消息**与 `parseCompactionSummary` 结构化分离思路：
 
 - **后端** **`AgentStreamEvent::CompactionPerformed`** **新增** **`summary: Option<String>`**：发送上下文压缩事件时把 `context.compacted_summary`（LLM 压缩摘要）随事件带上。[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L859) / [agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs#L13679)
-
 - **Tauri 事件透传**：lib.rs 实时路径与两处会话历史回放路径均把 `summary` 放入事件 data（历史回放点直接用 `summary.unwrap_or_default()`），CLI 也打印摘要首行。[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs#L2176)
-
 - **前端新增** **`compaction_summary`** **显示项类型**：`useAgent` 提取后端 `summary` 字段；`chatTransformers` 不再丢弃 compaction 事件，而是生成可折叠的摘要卡片。[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts)
-
 - **`summary.ts`** **新增** **`parseCompactionSummary`**：解析压缩摘要中的 `<read-files>` / `<modified-files>` 结构化标签，把「压缩前正文」「已读取文件」「已修改/新增文件」分层返回。[summary.ts](file:///e:/develop/cncoder/gui/src/utils/summary.ts)
-
 - **`ChatPanel`** **新增** **`CompactionSummaryCard`**：默认折叠，展开后分三区展示（正文 Markdown + 已修改文件 + 已读取文件），用户一眼看到压缩保留了哪些关键信息、避免重复读取。
 
 ### 工具调用成功率：参数别名弹性改造
 
 > 触发场景：用 csip-php 项目实际测试 CnCoder 的工具调用能力时，发现 LLM 对"文件路径类"工具的参数名命名不一致——有的写 `path`，有的写 `file_path`；有的写 `old_str`，有的写 `old_string`。schema 层虽已同时声明多个 key，但 executor 层只用 `get_string_arg(args, "path")` 硬编码查主键，导致 LLM 用别名时 executor 找不到参数直接报错，**一次调用失败、浪费往返**。
 
-- **executor 层新增 7 个 alias-fallback helper**：`get_path_arg`（path→file\_path）、`get_optional_path_arg`、`get_old_str_arg`（old\_str→old\_string）、`get_new_str_arg`（new\_str→new\_string）、`get_source_arg`（source→src）、`get_destination_arg`（destination→dst）、`get_pattern_arg`（pattern→query→search）。优先查主键、找不到自动 fallback 到别名。
-
-- **executor 层 36 处硬编码替换**：17 处必需路径参数、7 处可选路径参数、4 处 old/new\_str、4 处 source/destination、4 处 pattern/query 全部改用 helper，附带的 `.map_err(|_| ToolError::InvalidArguments {...})` 块一并移除（helper 自带统一错误消息）。
-
-- **registry schema 层 9 个工具补声明别名 properties**：edit\_file、multi\_edit 加 old\_string/new\_string；move\_file、copy\_file 加 src/dst；search\_files、search\_content、grep\_search、web\_search、search\_in\_file 加 query/search。required 数组仍只声明主键，避免两个参数同时传导致 JSON Schema required 校验冲突。
+- **executor 层新增 7 个 alias-fallback helper**：`get_path_arg`（path→file_path）、`get_optional_path_arg`、`get_old_str_arg`（old_str→old_string）、`get_new_str_arg`（new_str→new_string）、`get_source_arg`（source→src）、`get_destination_arg`（destination→dst）、`get_pattern_arg`（pattern→query→search）。优先查主键、找不到自动 fallback 到别名。
+- **executor 层 36 处硬编码替换**：17 处必需路径参数、7 处可选路径参数、4 处 old/new_str、4 处 source/destination、4 处 pattern/query 全部改用 helper，附带的 `.map_err(|_| ToolError::InvalidArguments {...})` 块一并移除（helper 自带统一错误消息）。
+- **registry schema 层 9 个工具补声明别名 properties**：edit_file、multi_edit 加 old_string/new_string；move_file、copy_file 加 src/dst；search_files、search_content、grep_search、web_search、search_in_file 加 query/search。required 数组仍只声明主键，避免两个参数同时传导致 JSON Schema required 校验冲突。
 
 ### 严重修复：会话持久化断裂
 
 - **`session_file_path`** **UUID 校验拦截新格式会话保存**（根因）：`generate_session_id()` 已将会话 ID 改为 `{项目文件夹名}_{YYYYMMDDHHMMSS}` 可读格式（如 `cncoder_20260829143000`），但 `SessionStore::session_file_path()` 仍强制 UUID 格式校验。所有新建会话的 `save_data()`/`save()`/`load()`/`delete()` 调用都会返回"无效的会话 ID 格式"错误，导致会话 JSON 文件从未被写入磁盘。修复：UUID 校验改为 **合法文件名字符校验**（禁止路径分隔符 `/\`、Windows 非法字符 `:*?"<>|`、`.`/`..`），同时保持路径遍历防护。
-
 - **`compact_oversized`** **只扫描 UUID 格式文件**：后台压缩超大历史会话时用 `Uuid::parse_str` 过滤，新格式会话永远不会被压缩。修复：去掉 UUID 过滤，所有 `.json` 文件都进入大小检查。
-
 - **`SessionId`** **仍包装** **`Uuid`**：`Session` 内部的 `SessionId(pub Uuid)` 在 `from_data()` 恢复非 UUID 的 `SessionData.id` 时，`unwrap_or_else(SessionId::new())` 会生成全新随机 UUID，彻底丢失原始可读 ID，`to_data()` 后又回写成 UUID 格式。修复：`SessionId` 改为包装 `String`，`from_data()` 直接保留原始 id，`parent_session_id` 同理。
 
 ### 自动更新机制
 
 - **Gitee Release 版本检查**：应用启动后自动从 Gitee API 抓取最新 release tag，与当前版本比对，判断是否需要更新。
-
 - **后台下载 + 原子落盘**：下载安装包到临时 `.part` 文件，完成后校验大小并原子重命名为目标文件，避免半成品。
-
 - **安装脚本 + 自杀重启**：下载完成后生成 PowerShell 安装脚本，主程序退出后自动执行安装并重启。
-
 - **设置页更新 Tab**：新增"更新"设置 Tab，支持自动更新开关（默认允许）、手动检查、手动下载、手动安装三个按钮。
-
 - **帮助按钮绿色徽章**：下载完成后"帮助"按钮右上角显示绿色小圆点 "1"，hover 显示"更新已就绪，重启本项目更新"。
-
 - **单一状态源**：仅通过 `update_pending.json` 一个状态文件标记待安装状态，避免锁文件/版本判定/清理时机互相打架导致无限重启。
-
 - **跨平台保护**：`install_update` 仅 Windows 平台可用，其他平台返回不支持提示，编译时条件编译避免无效代码。
 
 > CLI 独立版本（`cncoder` 命令行工具，安装包位于项目 `dist_cli/`，与 GUI 主程序版本号解耦；每次修改都会递增包版本号以便识别是否新版，本次发布 CLI 1.0.168）。
 
-## \[GUI & CLI 1.0.168] - 2026-08-29
+## [GUI & CLI 1.0.168] - 2026-08-29
 
 ### CLI 修复
 
@@ -4014,99 +3928,78 @@ CLI 交互/单次任务模式下，工具调用此前无任何输出（`ToolExec
 
 ### 通用
 
-- **会话 ID 由 UUID 改为可读格式**：`generate_session_id()` 取代 `Uuid::new_v4().to_string()` 成为持久化会话 ID 的标准生成器，格式为 `{项目文件夹名}_{YYYYMMDDHHMMSS}`（本地时间，精确到秒），项目文件夹名取 `root_path` 的最后一段并过滤 Windows 非法文件名字符（`/\:*?"<>|` → `_`）。同一秒内同项目不会生成重复 ID；root\_path 为空时退化为 `session_YYYYMMDDHHMMSS`。函数在 `cncoder-core::session_store` 模块公开，并导出到 crate 根 `cncoder_core::generate_session_id(Option<&Path>)`。**已替换的调用点**：CLI main.rs 全部 5 处、GUI lib.rs 全部 4 处、cncoder-server session handler 1 处、session\_store.rs 测试 3 处。
+- **会话 ID 由 UUID 改为可读格式**：`generate_session_id()` 取代 `Uuid::new_v4().to_string()` 成为持久化会话 ID 的标准生成器，格式为 `{项目文件夹名}_{YYYYMMDDHHMMSS}`（本地时间，精确到秒），项目文件夹名取 `root_path` 的最后一段并过滤 Windows 非法文件名字符（`/\:*?"<>|` → `_`）。同一秒内同项目不会生成重复 ID；root_path 为空时退化为 `session_YYYYMMDDHHMMSS`。函数在 `cncoder-core::session_store` 模块公开，并导出到 crate 根 `cncoder_core::generate_session_id(Option<&Path>)`。**已替换的调用点**：CLI main.rs 全部 5 处、GUI lib.rs 全部 4 处、cncoder-server session handler 1 处、session_store.rs 测试 3 处。
 
 ### GUI 新增
 
 - **设置窗口改为 Tab 页打开**：设置面板不再以独立模态窗口弹出，改为在 Editor Tab 栏以工具 Tab 形式打开（类似子智能体视图），与文件编辑区同层浏览。打开方式：`Ctrl+,` 快捷键、标题栏齿轮按钮、命令面板（`Ctrl+Shift+P` → "打开设置"）。实现：`Settings.tsx` 从右侧模态覆盖层改为普通容器组件，外层改为 `h-full w-full flex flex-col` 以填满 Tab 容器；`Editor.tsx` 新增 `toolComponent === "Settings"` 分支；`Layout.tsx` 移除 `Settings` 模态挂载，统一派发 `open-tool-tab` 事件；Tab 持久化逻辑过滤工具 Tab，避免下次启动恢复时出现空路径。
-
 - **语音输入主动申请麦克风权限**：点击输入框右侧麦克风按钮时，先通过 `navigator.mediaDevices.getUserMedia({ audio: true })` 主动触发系统原生权限弹窗，授权成功后再启动 Web Speech API 的 SpeechRecognition 识别会话，停止录音/识别结束/报错时正确释放 MediaStream（`getTracks().forEach(t => t.stop())`）归还资源。拒绝权限时 Toast 提示"麦克风权限被拒绝，请在系统隐私设置中允许本应用使用麦克风后重试"。
-
 - **系统通知主动申请权限**：每次发送系统通知（任务完成、等待用户交互）前，主动调用 `ensureNotificationPermission()` 向 Windows 请求通知权限，确保首次遇到通知场景时自动触发系统授权弹窗，而非只在应用启动时静默检查一次。权限授予后继续发送 `notification:notify`，被拒绝时静默降级为应用内右下角 Toast 弹窗。
 
 ### GUI 调整
 
 - **任务进度条分割线细化**：聊天内容区底部 TaskProgressBar 上边线由 `border-border/60` 改为 `border-border/40`，同时下方输入区上边线也统一为 `border-border/40`，两条边线现在等细等灰，视觉更低调。
 
-## \[GUI & CLI 1.0.167] - 2026-08-29
+## [GUI & CLI 1.0.167] - 2026-08-29
 
 ### CLI 新增
 
 - **终端 Markdown 美化渲染**：CLI 输出不再直接打印 markdown 源码，而是实时渲染为终端友好格式——标题加粗高亮、列表转为 `•` 项目符号、有序列表彩色序号、引用加灰色竖线前缀、分割线化为一条横线、代码块整段变暗、代码围栏（` ``` `）本身隐藏，并剥离行内 `**`、`` ` ``、`[]` 等标记符。**实现**：新增 `MarkdownFormatter` 按行缓冲渲染器，接入交互模式的事件流（`process_agent_events`）、简化循环的流式收集（`collect_stream`）、兜底答案打印与 `-p`/`--headless` 模式输出。渲染器感知终端：**在真实终端输出 ANSI 彩色**，在管道/重定向时输出**纯净文本**（不混入转义序列）。同时修复 `-p` 模式结果**重复打印两次**的缺陷（headless 内部与主流程各打印一次，现统一由主流程输出一次）。
 
-## \[GUI & CLI 1.0.166] - 2026-08-29
+## [GUI & CLI 1.0.166] - 2026-08-29
 
 ### CLI 新增
 
 - **交互模式流式输出**：CLI 交互模式现在会**边推理边实时打印输出**，不再等任务结束后一次性显示答案。**实现**：`run_single()` 所用的推理路径 `infer_stream` 在收到内容 Token 时，实时通过事件通道转发 `Token` 事件（与 GUI `run()` 的 `collect_stream` 行为一致）；CLI 的事件消费循环收到即打印。同时成功分支仅在**未流式输出内容**时兜底打印 `run_result.message`，避免与流式内容重复。实测：输入"检查当前项目是否是一个PHP项目"后，结论与判断过程实时逐字出现，随后正常显示工具调用统计并退出。
 
-## \[GUI & CLI 1.0.165] - 2026-08-29
+## [GUI & CLI 1.0.165] - 2026-08-29
 
 ### CLI 修复
 
 - **交互模式在路由提示后无任何输出**：输入内容（如"检查当前项目是否是一个PHP项目"）后只输出 `[路由] 提供商: mimo, 模型: mimo-v2.5`，之后一直无响应、看不到任何回答。**根因**：交互模式复用 `run_single()`，而 `run_single` 的推理路径 `infer_stream` 全程**不通过事件通道输出内容**，答案只保存在返回的 `RunSingleResult.message` 中；同时事件通道因 ToolExecutor 持有 Sender 克隆而永不会关闭。CLI 的 `process_agent_events` 在 `rx.recv().await` 上无限阻塞，永远走不到打印答案的那一步。**修复**：① 新增 `oneshot` 完成信号并在 `tokio::select!` 中监听，`run_single` 结束后进入带 2 秒超时的"排空"阶段再退出，彻底解除无限阻塞；② 成功分支显式打印 `run_result.message`（即最终回答）。实测：CLI 能完整输出"任务已达成，当前项目 /csip-php 确实是一个 PHP 项目"的总结，不再卡死。
 
-## \[GUI & CLI 1.0.164] - 2026-08-29
+## [GUI & CLI 1.0.164] - 2026-08-29
 
 ### CLI 修复
 
 - **`/models`** **命令不显示模型名**：仅输出模型提供商，缺失可用模型列表与切换命令示例。根因：`ProviderConfig` 创建后未回填 `available_models`，导致默认模型无法在 Provider 的可用列表中找到。修复：在 `config.rs` 与 `headless.rs` 各 branch 中回填 `provider_config.available_models`。现在 `/models` 与 `models` 子命令会按提供商分组列出全部可用模型，并输出 `/model <名称>` 与 `/set model <名称>` 切换示例。
-
 - **CLI 路由后卡死无输出**：无论输入什么，只输出 `[路由] 提供商: Ecloud, 模型: minimax-m2.5` 后无下文。根因：路由器的 `available_models` 为空，模型与提供商映射失败，退化为固定默认路由。修复后的默认模型能正确路由到对应提供商（冒烟测试实测：正确路由 SCNet/DeepSeek-V4-Flash、读取文件并输出摘要，无卡死）。
-
 - **`/diagnostics`** **报"未知命令"**：导入内置 `SlashCommand` 分发逻辑，`/diagnostics`、`/verify`、`/security`、`/refactor`、`/explain`、`/optimize`、`/tests`、`/docs`、`/fix`、`/commit` 等此前未被 CLI 分发、会误报"未知命令"的命令现在会被渲染为自然语言指令交由完整 AgentLoop 执行。
-
 - **`/progress`** **也报"未知命令"**：`/progress` 与 `/status` 归为同一 `SlashCommand::Progress`，但 CLI 只有 `/status` 原生实现。修复：为 `/progress` 增加 `/status` 别名，走原生状态展示。
-
 - **自定义命令被误杀**：未内置识别的 `/xxx` 会被 `SlashCommand::parse` 归为 `Custom`，此前落入"未知命令"分支并被吞掉，导致用户配置的自定义命令无法执行。修复：`Custom` 改为优先走已注册自定义命令的渲染与执行逻辑，未注册才提示未知。
-
 - **启动确认**：交互模式下未显式指定项目根目录（未用 `--project` 或 config 未设 `project_root`）时，弹出启动确认——询问是否将当前目录作为项目根目录（可输入新路径），并展示安全沙箱网络/严格模式配置。仅标准终端交互会话触发，不影响 headless/单次任务/子命令。
 
 ### GUI 修复
 
-- **ask\_user 内容重开后选项消失**：任务中的"需要你确认"卡片在实时流中正常，但关闭 App 重开后卡片显示为空、无可用选项。根因：后端 `get_session`/`resume_session` 反序列化事件时只输出 `arguments` 字段，而前端 `rebuildDisplayItemsFromEvents` 只读取 `tool_args`。修复：后端两处 `ToolCallStarted` 序列化同时输出 `tool_args`；前端改为读取 `tool_args ?? arguments`，保证重开重放时 question 与 options 完整还原。
+- **ask_user 内容重开后选项消失**：任务中的"需要你确认"卡片在实时流中正常，但关闭 App 重开后卡片显示为空、无可用选项。根因：后端 `get_session`/`resume_session` 反序列化事件时只输出 `arguments` 字段，而前端 `rebuildDisplayItemsFromEvents` 只读取 `tool_args`。修复：后端两处 `ToolCallStarted` 序列化同时输出 `tool_args`；前端改为读取 `tool_args ?? arguments`，保证重开重放时 question 与 options 完整还原。
 
-## \[GUI & CLI 1.0.163] - 2026-08-29
+## [GUI & CLI 1.0.163] - 2026-08-29
 
 ### 界面修复
 
-- **ask\_user 确认卡片 Markdown 渲染**：需要用户确认的内容（如项目审计报告）在 GUI 中以纯文本显示，Markdown 格式（标题、粗体、列表、emoji）均未渲染。根因：`AskUserCard` 组件的 question 字段用普通 `<p>` 标签渲染，未走 `MarkdownRenderer`。修复：改为使用 `<MarkdownRenderer content={item.question} preprocess />`。
-
+- **ask_user 确认卡片 Markdown 渲染**：需要用户确认的内容（如项目审计报告）在 GUI 中以纯文本显示，Markdown 格式（标题、粗体、列表、emoji）均未渲染。根因：`AskUserCard` 组件的 question 字段用普通 `<p>` 标签渲染，未走 `MarkdownRenderer`。修复：改为使用 `<MarkdownRenderer content={item.question} preprocess />`。
 - **上下文压缩提示重复**：压缩触发时连续输出两句提示（"上下文接近/超过限制..." 和 "正在执行上下文压缩..."）。根因：`agent.rs` 有两处 Warning 事件发送。修复：移除第一处，保留第二处并精简为"正在执行上下文压缩，请稍候..."。
-
-- **任务总结实时显示不完整，重开后才显示完整内容**：任务正常完成时 GUI 只显示部分内容（如"等一下..."），关闭重开后才看到完整的任务总结（如"完成。Lint 提示..."）。**根因**：Agent 的 Token 事件用 	ry\_send 发送，通道满时会被丢弃（后端日志有 "Token 事件因通道满被丢弃"），导致前端实时累积的 Token 内容被截断。而 InferenceComplete.content 是后端完整收集的最终文本，被持久化到 event 文件中。前端 inference\_complete 处理逻辑有 !hasPendingContent 条件——只有在没有累积 Token 时才用 InferenceComplete.content 补全。实时运行时 Token 已累积 → 跳过 → flush 出截断内容；重开后 Token 事件已被持久化剔除 → 没有累积 → 用完整 content。**修复**：两处（
+- **任务总结实时显示不完整，重开后才显示完整内容**：任务正常完成时 GUI 只显示部分内容（如"等一下..."），关闭重开后才看到完整的任务总结（如"完成。Lint 提示..."）。**根因**：Agent 的 Token 事件用 	ry_send 发送，通道满时会被丢弃（后端日志有 "Token 事件因通道满被丢弃"），导致前端实时累积的 Token 内容被截断。而 InferenceComplete.content 是后端完整收集的最终文本，被持久化到 event 文件中。前端 inference_complete 处理逻辑有 !hasPendingContent 条件——只有在没有累积 Token 时才用 InferenceComplete.content 补全。实时运行时 Token 已累积 → 跳过 → flush 出截断内容；重开后 Token 事件已被持久化剔除 → 没有累积 → 用完整 content。**修复**：两处（  
   ebuildDisplayItemsFromEvents 和 ppendEvents）都移除 !hasPendingContent 条件，只要 InferenceComplete.content 有效就替换 Token 累积内容，因为 InferenceComplete.content 是权威的完整输出。
-
 - **无意义任务进度步骤**：当 Agent 未输出明确的任务步骤标记（如 StepMarker）时，代码会基于迭代次数生成无意义的兜底步骤（"步骤 1、步骤 2...步骤 13"），严重误导用户。修复：移除兜底步骤生成逻辑，前端正确显示真实状态。
-
-- **Tokens 数字千分位格式化**：`📊 本轮对话` 统计行中的 tokens 数字（如 2458071）没有千分位分隔符，不直观。修复：后端 `lib.rs` 新增 `fmt_num()` 辅助函数，两处 session\_stats 格式化改为使用千分位；前端 `chatTransformers.ts` 已使用 `toLocaleString()` 无需修改。
+- **Tokens 数字千分位格式化**：`📊 本轮对话` 统计行中的 tokens 数字（如 2458071）没有千分位分隔符，不直观。修复：后端 `lib.rs` 新增 `fmt_num()` 辅助函数，两处 session_stats 格式化改为使用千分位；前端 `chatTransformers.ts` 已使用 `toLocaleString()` 无需修改。
 
 ### 修复汇总（v1.0.162 延续）
 
 - CLI headless 模式运行时无响应（SessionData 缺少新字段导致编译失败）
-
 - CLI `/models` 命令只显示提供商名，缺失可用模型列表和切换命令示例
 
-## \[GUI & CLI 1.0.162] - 2026-08-30
+## [GUI & CLI 1.0.162] - 2026-08-30
 
 ### 重大修复
 
-- **write\_file 接受/拒绝状态持久化**：关闭 App 后重新打开，之前点击"全部接受"或"拒绝"的工具调用又恢复为未接受状态。根因是前端 accept/reject 只修改内存 state，未持久化到后端。修复：新增 `save_tool_call_decisions` Tauri 命令，前端每次 accept/reject 操作后立即调用后端保存到 session 文件；后端 `resume_session` 返回值新增 `toolCallDecisions` 和 `iterationCount` 字段；前端恢复会话时读取并恢复这两个状态。
-
-- **模型连接状态显示"未连接"误报**：minimax-m2.5、GLM-5-Base 等能正常工作的模型在右下角状态栏显示"未连接"。根因是 health\_check 使用 `max_tokens=1` 对某些 provider 不兼容（返回空响应或错误）。修复：改为 `max_tokens=10`（与 provider\_doctor.rs 测试一致），并验证响应内容非空才算连接成功。
-
+- **write_file 接受/拒绝状态持久化**：关闭 App 后重新打开，之前点击"全部接受"或"拒绝"的工具调用又恢复为未接受状态。根因是前端 accept/reject 只修改内存 state，未持久化到后端。修复：新增 `save_tool_call_decisions` Tauri 命令，前端每次 accept/reject 操作后立即调用后端保存到 session 文件；后端 `resume_session` 返回值新增 `toolCallDecisions` 和 `iterationCount` 字段；前端恢复会话时读取并恢复这两个状态。
+- **模型连接状态显示"未连接"误报**：minimax-m2.5、GLM-5-Base 等能正常工作的模型在右下角状态栏显示"未连接"。根因是 health_check 使用 `max_tokens=1` 对某些 provider 不兼容（返回空响应或错误）。修复：改为 `max_tokens=10`（与 provider_doctor.rs 测试一致），并验证响应内容非空才算连接成功。
 - **上下文压缩后任务突然结束**：Agent 在上下文压缩后直接终止，未继续执行剩余任务。根因：压缩后 Agent 的 state machine 可能误判任务完成。修复：在 `agent.rs` 的 `step_compact` 后注入强制继续提醒（`forced_continue_msg`），显式指示模型根据压缩摘要继续执行。
-
 - **切换 Session 后状态栏数据未恢复**：从 D1 切换到 D2 再切回 D1 时，Tokens/Ctx/Iter 数据清零未恢复。根因：后端 `resume_session` 未恢复 `current_iteration_count` 和 `current_tool_call_decisions` 到 AppState；`useAgent` hook 未导出 `setCurrentIteration`。修复：`resume_session` 中恢复这两个字段到 AppState，返回值中包含 iterationCount 和 toolCallDecisions；useAgent 导出 setCurrentIteration；前端 ChatPanel 恢复会话时调用 agent.setCurrentIteration 和 setToolCallDecisions。
 
 ### 架构改进
 
 - **SessionData 扩展**：`SessionData` 新增 `iteration_count: usize` 和 `tool_call_decisions: HashMap<String, String>` 字段（均带 `#[serde(default)]` 向后兼容）。
-
 - **AppState 扩展**：新增 `current_iteration_count: Arc<RwLock<usize>>` 和 `current_tool_call_decisions: Arc<RwLock<HashMap<String, String>>>` 运行时状态。
-
-- **持久化点覆盖**：所有 session 保存路径（周期保存、中断保存、Agent 完成/失败保存、分支保存、窗口关闭保存、增量保存）均已包含 iteration\_count 和 tool\_call\_decisions。
-
-
-
-
+- **持久化点覆盖**：所有 session 保存路径（周期保存、中断保存、Agent 完成/失败保存、分支保存、窗口关闭保存、增量保存）均已包含 iteration_count 和 tool_call_decisions。

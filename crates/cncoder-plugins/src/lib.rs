@@ -9,7 +9,6 @@
 pub mod catalog;
 pub mod commands;
 pub mod compat;
-pub mod config_import;
 pub mod error;
 pub mod extensions;
 pub mod hooks;
