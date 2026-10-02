@@ -8,6 +8,7 @@
 
 pub mod error;
 pub mod executor;
+pub mod file_mutation_queue;
 pub mod gitignore;
 pub mod html_utils;
 pub mod lazy_user_mcp;

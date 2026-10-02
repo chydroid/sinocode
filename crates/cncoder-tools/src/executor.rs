@@ -348,6 +348,30 @@ pub struct ToolExecutor {
     /// 使得 `/permissions` 斜杠命令可以在运行时修改规则而无需重建 executor。
     permission_rules: Arc<RwLock<PermissionRules>>,
 
+    /// 写工具的**按文件**串行队列（借鉴 Pi `tools/file-mutation-queue.ts`）
+    ///
+    /// v1.0.419 接线。存在理由（此前本模块是死代码）：
+    /// `run_subagents_parallel` 会用 `JoinSet` 真正并发跑多个子代理
+    /// （`subagent.rs` `MAX_CONCURRENT_AGENTS = 4`），而**所有子代理共享同一个
+    /// `Arc<ToolExecutor>`**。`general` 子代理工具集含 `write_file`/`edit_file`，
+    /// 且没有 worktree 目录隔离——于是「两个子代理同时改同一个文件」是**今天就
+    /// 存在的真实并发写**，而 `parallelizable = false` 只管单轮内的工具循环，
+    /// 管不到跨子代理。
+    ///
+    /// 语义（**不是**"让同一文件并行写"，恰恰相反）：
+    /// - 同一文件 → 串行。`edit_file` 的读-改-写在单次工具调用内完成
+    ///   （新鲜读取 → 替换 → 原子写），整段持锁，因此不会发生
+    ///   「A 读→B 读→A 写→B 写」的**静默丢更新**。
+    /// - 不同文件 → **互不阻塞**，完整保留并发度。
+    ///
+    /// 未来若要把写工具标记为可并发（`parallelizable(true)`），
+    /// 本队列即是其安全前提，且已按文件隔离，无需再改。
+    ///
+    /// 死锁安全性：`execute_write_file` / `execute_edit_file` 的签名里**没有**
+    /// executor 参数，无法重入 `execute()`；`run_command` 虽持有 executor，
+    /// 但 `extract_affected_files` 对它返回空（路径无法静态确定），故不会取锁。
+    file_queue: Arc<crate::file_mutation_queue::FileMutationQueue>,
+
     /// 只读幂等工具的结果缓存（tool_name:args_hash → result）
     ///
     /// 借鉴 MiMo-Code 的工具结果缓存：对 read_file/grep/glob 等只读工具
@@ -578,6 +602,7 @@ impl ToolExecutor {
             recent_calls: Arc::new(Mutex::new(VecDeque::with_capacity(12))),
             doom_loop_threshold: 3,
             permission_rules,
+            file_queue: Arc::new(crate::file_mutation_queue::FileMutationQueue::new()),
             result_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             result_cache_capacity: 64,
             schema_validator: crate::validation::SchemaValidator::with_policy(
@@ -607,6 +632,9 @@ impl ToolExecutor {
             context: self.context.clone(),
             // MCP 客户端：跨任务共享（避免每个批量任务重建连接）
             mcp_clients: Arc::clone(&self.mcp_clients),
+            // v1.0.419：写锁队列**必须共享**而非新建——它是互斥机制，
+            // 复制一份就会让同一文件出现两把互不相干的锁，互斥直接失效。
+            file_queue: Arc::clone(&self.file_queue),
             // 用户按需 MCP 中枢：同样跨任务共享
             lazy_user_mcp: Arc::clone(&self.lazy_user_mcp),
             // 可变状态：全部重置为空
@@ -649,6 +677,9 @@ impl ToolExecutor {
             context: fresh_context,
             mcp_clients: Arc::clone(&self.mcp_clients),
             lazy_user_mcp: Arc::clone(&self.lazy_user_mcp),
+            // v1.0.419：同 clone_isolated —— 写锁队列必须共享而非新建，
+            // 复制一份会让同一文件出现两把互不相干的锁，互斥失效。
+            file_queue: Arc::clone(&self.file_queue),
             undo_stack: Arc::clone(&self.undo_stack),
             redo_stack: Arc::clone(&self.redo_stack),
             background_processes: Arc::clone(&self.background_processes),
@@ -3384,6 +3415,34 @@ impl ToolExecutor {
             _ => Vec::new(),
         }
     }
+
+    /// v1.0.419：为本次调用的受影响文件按序取写锁，返回的守卫需持有到调用结束。
+    ///
+    /// 返回 `Vec` 而非单个守卫，是为将来某个工具一次影响多个文件时仍能保持
+    /// **死锁安全**：多把锁按**规范化路径字典序**获取，任何两个并发调用不可能
+    /// 以相反顺序持锁（经典 AB-BA 死锁）。当前可达的写工具只影响 1 个文件，
+    /// 排序不产生额外开销。
+    ///
+    /// 非写工具或路径无法静态确定（如 `run_command`）时返回空 `Vec`，
+    /// 调用方无锁可持，行为与本版之前完全一致。
+    pub async fn lock_affected_files(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Vec<crate::file_mutation_queue::FileLockGuard> {
+        let mut paths = Self::extract_affected_files(tool_name, args);
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        // 规范化后去重 + 字典序，保证无重复锁与一致获取顺序
+        paths.sort();
+        paths.dedup();
+        let mut guards = Vec::with_capacity(paths.len());
+        for p in paths {
+            guards.push(self.file_queue.lock_path(std::path::Path::new(&p)).await);
+        }
+        guards
+    }
 }
 
 /// 将 ToolCategory 转换为字符串表示
@@ -3562,6 +3621,11 @@ async fn match_tool_and_execute_inner(
     context: &ToolContext,
     executor: &ToolExecutor,
 ) -> ToolResult<ToolExecutionResult> {
+    // v1.0.419：写工具按文件串行。同一文件的写-改-写整段互斥（防跨子代理
+    // 静默丢更新），不同文件互不阻塞。语义与设计见 `ToolExecutor::file_queue`
+    // 字段注释。放在分发之前，保证覆盖所有到达写实现的路径。
+    let _file_guards = executor.lock_affected_files(tool_name, args).await;
+
     match tool_name {
         // 只保留「注册表中真实存在的工具」+ 保留的兜底实现对应的分支。
         // v1.0.405 专项：未注册家族的约 60 个死分支已清理（执行实现一并删除，

@@ -1,3 +1,59 @@
+## [CLI/GUI 1.0.419] - 2026-10-02
+
+### Summary of changes
+
+- **写工具按文件串行（把 `file_mutation_queue` 从死代码接线为活防线）**。至此全仓零引用模块清零。
+
+  **为什么现在需要它**：`parallelizable = false` 只管**单轮内**的工具循环，管不到跨子代理。
+  而 `run_subagents_parallel` 用 `JoinSet` 真正并发跑多个子代理
+  （`MAX_CONCURRENT_AGENTS = 4`），**所有子代理共享同一个 `Arc<ToolExecutor>`**，
+  `general` 子代理工具集含 `write_file`/`edit_file`，且**无 worktree 目录隔离**——
+  于是「两个子代理同时改同一个文件」是**今天就存在的真实并发写**。
+
+  **语义（不是"让同一文件并行写"，恰恰相反）**：
+  - 同一文件 → **串行**。`edit_file` 的读-改-写在单次工具调用内完成
+    （新鲜读取 → 替换 → 原子写），整段持锁，因此不会出现
+    「A 读 → B 读 → A 写 → B 写」的**静默丢更新**。
+  - 不同文件 → **互不阻塞**，完整保留并发度。
+
+  原子写（tmp + `sync_all` + rename）此前已能防"文件写坏"，但**防不了丢更新**——
+  两个子代理各自基于旧内容计算，后写者覆盖先写者，且不报错。
+
+  **改动**：
+  1. 模块从 `cncoder-core` 迁至 `cncoder-tools`——它要守在工具执行路径上，
+     而依赖方向是 core → tools，tools 不能反向依赖 core。模块本身只依赖
+     std + tokio，迁移无副作用。
+  2. `ToolExecutor` 新增 `file_queue: Arc<FileMutationQueue>`，
+     `new_with_policy` / `clone_isolated` / `clone_shared_with_fresh_token` 三处构造
+     **一律共享同一实例**（`Arc::clone`）。这一点是正确性前提：
+     **可以被复制的锁就不是锁**——新建独立队列会让同一文件出现两把互不相干的锁，
+     互斥直接失效。
+  3. 新增 `lock_affected_files()`，在 `match_tool_and_execute_inner` 分发前取锁。
+     复用既有的 `extract_affected_files()`（`:3378`，v1.0.405 起就只对
+     `write_file`/`edit_file` 返回路径，对 `run_command` 返回空）。
+     多路径按**字典序**获取以避免 AB-BA 死锁（当前可达写工具只影响 1 个文件，
+     排序无额外开销）。
+
+  **死锁安全性已核实**：`execute_write_file` / `execute_edit_file` 的签名里**没有**
+  executor 参数，无法重入 `execute()`；`run_command` 虽持有 executor，但
+  `extract_affected_files` 对它返回空，故不取锁。
+
+  **测试**（模块 9 个，全过）：同文件 4 个并发读-改-写，读到的前置值必须是
+  0/1/2/3 且互不相同（若交错必然出现重复值 → 丢更新）；不同文件并发峰值必须为 2；
+  等价路径拼写（`a/./b.txt` 与 `a/c/../b.txt`）必须是同一把锁——该用例用
+  `tokio::time::timeout` 判定，因为 tokio Mutex 不可重入，直接 await 第二次
+  会把测试挂死。
+
+- **验证**：tools 331 passed / 1 failed、core 1919 passed / 1 failed
+  （均为既有失败：`test_run_command_background` 全量并行下时序敏感、
+  `test_p01_prepare_request_passing_gate`）；`cargo clippy --all-targets` 零警告。
+
+  测试数账目：core 1925→1919（`file_mutation_queue` 原有 6 个测试随模块迁走）、
+  tools 322→331（新增 9 个）。
+
+- **全仓零引用模块清零**：本版之后，原 10 个 / 7,724 行死代码已全部处置
+  （8 个删除、`log_redact` 与 `file_mutation_queue` 接线为活防线）。
+
 ## [CLI/GUI 1.0.418] - 2026-10-02
 
 ### Summary of changes
