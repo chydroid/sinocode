@@ -69,3 +69,5 @@ CnCoder_CLI_*.zip
 /node_modules/
 # 已移至 nouse/ 的无用文件归档
 nouse/
+.trae/
+.workbuddy/
