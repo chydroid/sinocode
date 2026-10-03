@@ -104,7 +104,6 @@ pub mod tool_core;
 pub mod tool_intent_log;
 pub mod trajectory;
 pub mod turn_cancel_registry;
-pub mod update_core;
 pub mod usage_accounting;
 pub mod util;
 pub mod workspace_trust;
@@ -304,12 +303,13 @@ pub use tool_core::{
     ToolPermission, ToolSearchQuery, ToolSecurityAuditor, ToolSecurityPolicy, ToolSortBy,
     ToolUsageStats, ToolValidationRule, ToolValidator, ValidationError, ValidationErrorCode,
 };
-pub use update_core::{
-    estimate_release_update_duration, format_bytes, format_download_progress_bar,
-    format_duration_estimate, get_asset_name, parse_sha256sums, version_is_newer, DownloadProgress,
-    GitHubAsset, GitHubRelease, UpdateCheckResult, UpdateConfig, UpdateEstimate, UpdateManager,
-    UpdateSource, UpdateStatus, BACKGROUND_UPDATE_THRESHOLD,
-};
+// R13-DEAD-004: 移除 update_core 再导出（945 行死子系统）。
+// 零引用验证：`UpdateManager`/`GitHubAsset`/`GitHubRelease`/`UpdateEstimate` 全仓 0 引用；
+// `UpdateCheckResult` 的 4 处引用全部位于 `gui/src-tauri/src/update.rs`（其自带独立定义）；
+// `selfdev.rs:440` 的 `UpdateConfig` 是 `SelfDevAction` 的**枚举变体**，与本 struct 只是同名；
+// `cncoder-server` 的 `UpdateConfigRequest` 亦为独立类型。
+// 实际生效的更新实现是 `cncoder-cli/src/updater.rs`（由 `main.rs:6650/6664` 调用），
+// GUI 侧另有 `gui/src-tauri/src/update.rs`，二者均不依赖本模块。
 
 pub use workspace_trust::{
     global_trust_manager, init_workspace_trust_manager, TrustCheckResult, TrustPolicy, TrustRecord,

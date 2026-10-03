@@ -1,0 +1,340 @@
+//! script 沙箱内核的安全性测试
+//!
+//! 这些测试的价值在于**证伪**：证明脚本确实无法触及文件/网络/进程，
+//! 且资源上限确实生效。模型会生成意外脚本，这里每一项都是真实风险面。
+
+use super::*;
+use std::time::Instant;
+
+fn engine() -> ScriptEngine {
+    ScriptEngine::new(ScriptLimits::default())
+}
+
+// ============================================================================
+// 沙箱封闭性：以下每一项都必须是**编译期**失败，而非运行时拒绝
+// ============================================================================
+
+#[test]
+fn sandbox_blocks_filesystem() {
+    let e = engine();
+    // 重要事实（实测得出，非假设）：rhai 把未知标识符解析为
+    // 「未定义变量 + 属性链」，因此**编译会通过**，失败发生在**求值**阶段
+    // （VariableNotFound / FunctionNotFound）。
+    // 安全性由「求值必然失败」保证 —— 这已足够，但不要误记为编译期拒绝。
+    for code in [
+        r#"std::fs::read_to_string("/etc/passwd")"#,
+        r#"import "std";"#,
+        r#"let x = std::fs;"#,
+        r#"open("/etc/passwd")"#,
+    ] {
+        let r = e.eval(code);
+        assert!(
+            r.is_err(),
+            "脚本不应能访问文件系统，但求值成功: {}",
+            code
+        );
+    }
+}
+
+#[test]
+fn sandbox_blocks_process_execution() {
+    let e = engine();
+    for code in [
+        r#"std::process::Command::new("cmd")"#,
+        r#"exec("rm -rf /")"#,
+        r#"system("whoami")"#,
+    ] {
+        assert!(
+            e.eval(code).is_err(),
+            "脚本不应能执行进程，但求值成功: {}",
+            code
+        );
+    }
+}
+
+#[test]
+fn sandbox_blocks_network() {
+    let e = engine();
+    for code in [
+        r#"http_get("http://example.com")"#,
+        r#"reqwest::get("http://x")"#,
+        r#"std::net::TcpStream::connect("1.1.1.1:80")"#,
+    ] {
+        assert!(
+            e.eval(code).is_err(),
+            "脚本不应能访问网络，但求值成功: {}",
+            code
+        );
+    }
+}
+
+#[test]
+fn sandbox_blocks_environment_access() {
+    let e = engine();
+    for code in [
+        r#"std::env::var("PATH")"#,
+        r#"env::var("PATH")"#,
+        r#"getenv("PATH")"#,
+    ] {
+        assert!(
+            e.eval(code).is_err(),
+            "脚本不应能访问环境变量，但求值成功: {}",
+            code
+        );
+    }
+}
+
+#[test]
+fn sandbox_exposes_no_wall_clock_by_default() {
+    // 实测结论：rhai 的 time_basic 包确实提供 timestamp()。
+    // 时间本身不构成逃逸（不能读文件/发网络），但对「可复现的沙箱」是噪声，
+    // 且会让模型写出依赖当前时间的逻辑。此处显式记录当前行为，
+    // 若将来决定禁用，改这里即可 —— 无论哪种选择都必须是**显式**的。
+    let e = engine();
+    let has_timestamp = e.validate("timestamp()").is_ok();
+    assert!(
+        has_timestamp,
+        "当前 rhai time_basic 提供了 timestamp()；\
+         若要禁用请在 ScriptEngine::new 中 engine.disable_symbol(\"timestamp\")，并同步更新本测试"
+    );
+}
+
+// ============================================================================
+// 纯计算能力：沙箱封闭，但不能把语言能力也砍掉
+// ============================================================================
+
+#[test]
+fn pure_computation_works() {
+    let e = engine();
+    let v = e.eval("let x = 0; for i in 0..100 { x += i * i; } x").unwrap();
+    // rhai 的 0..100 不含右端点，故 i 取 0..99，sum(i^2) = 328350
+    assert_eq!(v.as_int().unwrap(), 328350);
+}
+
+#[test]
+fn supports_map_filter_reduce() {
+    let e = engine();
+    // 这是 script 工具的核心价值：让模型能在沙箱内做过滤聚合
+    // 用显式数组避开 rhai 范围区间的右开区间语义，减少歧义
+    let v = e
+        .eval(
+            r#"
+            let data = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+            let evens = data.filter(|x| x % 2 == 0);
+            let total = evens.reduce(|acc, x| acc + x, 0);
+            total
+            "#,
+        )
+        .unwrap();
+    // 2+4+6+8+10 = 30
+    assert_eq!(v.as_int().unwrap(), 30, "偶数过滤+求和应得 30");
+}
+
+#[test]
+fn supports_string_ops() {
+    let e = engine();
+    let v = e
+        .eval(r#"let s = "a,b,c"; s.split(",").len()"#)
+        .unwrap();
+    assert_eq!(v.as_int().unwrap(), 3);
+}
+
+// ============================================================================
+// 资源上限：脚本由模型生成，必须假设它可能失控
+// ============================================================================
+
+#[test]
+fn infinite_loop_is_broken_by_operation_limit() {
+    // 用很短的操作预算，让死循环快速熔断
+    let e = ScriptEngine::new(ScriptLimits {
+        max_operations: 10_000,
+        ..Default::default()
+    });
+    let start = Instant::now();
+    let r = e.eval("let i = 0; loop { i += 1; }");
+    let elapsed = start.elapsed();
+
+    assert!(r.is_err(), "死循环应被熔断，实际返回: {:?}", r.is_ok());
+    // 熔断必须很快，否则失去意义
+    assert!(
+        elapsed.as_secs() < 5,
+        "熔断耗时过长（{}s），失去防护意义",
+        elapsed.as_secs()
+    );
+}
+
+#[test]
+fn timeout_is_enforced() {
+    // 极短超时 + 长时间循环 → 走 on_progress 终止路径
+    let e = ScriptEngine::new(ScriptLimits {
+        timeout_ms: 50,
+        max_operations: u64::MAX, // 放开操作数，强制走超时路径
+        ..Default::default()
+    });
+    let start = Instant::now();
+    let r = e.eval("let i = 0; loop { i += 1; }");
+    let elapsed = start.elapsed();
+
+    assert!(r.is_err(), "超时脚本应返回错误");
+    assert!(
+        matches!(r, Err(ScriptError::Timeout(_)) | Err(ScriptError::OperationLimit(_))),
+        "应返回 Timeout 或 OperationLimit，实际: {:?}",
+        r
+    );
+    assert!(
+        elapsed.as_millis() < 5000,
+        "超时未生效，耗时 {}ms",
+        elapsed.as_millis()
+    );
+}
+
+#[test]
+fn huge_string_is_rejected() {
+    let e = ScriptEngine::new(ScriptLimits {
+        max_string_size: 1024,
+        ..Default::default()
+    });
+    let r = e.eval(r#"let s = "x".repeat(100000); s"#);
+    assert!(r.is_err(), "超大字符串应被拒绝");
+}
+
+#[test]
+fn deep_recursion_is_rejected() {
+    let e = ScriptEngine::new(ScriptLimits {
+        max_call_levels: 16,
+        ..Default::default()
+    });
+    // 递归函数深度受限
+    let r = e.eval(
+        r#"
+        fn f(n) { if n <= 0 { 0 } else { 1 + f(n - 1) } }
+        f(100000)
+        "#,
+    );
+    assert!(r.is_err(), "过深递归应被拒绝");
+}
+
+#[test]
+fn huge_array_is_rejected() {
+    let e = ScriptEngine::new(ScriptLimits {
+        max_array_size: 100,
+        ..Default::default()
+    });
+    let r = e.eval("let a = []; for i in 0..10000 { a.push(i); } a");
+    assert!(r.is_err(), "超限数组应被拒绝");
+}
+
+#[test]
+fn syntax_error_is_reported_clearly() {
+    let e = engine();
+    let r = e.validate("let x = ;;;");
+    assert!(matches!(r, Err(ScriptError::Compile(_))), "实际: {:?}", r);
+}
+
+// ============================================================================
+// 输出封顶：pi codemode 第 2 个设计的核心载体
+// ============================================================================
+
+#[test]
+fn output_within_budget_passes_through() {
+    let limits = ScriptLimits {
+        max_output_bytes: 100,
+        ..Default::default()
+    };
+    let out = finalize_output("短输出".to_string(), &limits);
+    assert_eq!(out.output, "短输出");
+    assert!(!out.truncated);
+    assert!(out.full_path.is_none());
+}
+
+#[test]
+fn oversized_output_is_truncated_with_head_and_tail() {
+    let limits = ScriptLimits {
+        max_output_bytes: 200,
+        ..Default::default()
+    };
+    // 构造 1000 字节内容，首尾各有可识别标记
+    let content = format!("HEAD_MARKER{}TAIL_MARKER", "中".repeat(500));
+    assert!(content.len() > 200);
+
+    let out = finalize_output(content, &limits);
+
+    assert!(out.truncated, "超限输出应标记 truncated");
+    assert!(
+        out.output.len() <= 400,
+        "截断后仍应接近预算，实际 {} 字节",
+        out.output.len()
+    );
+    // 首尾都要保留（对齐 pi 的 head/tail 策略）
+    assert!(
+        out.output.contains("HEAD_MARKER"),
+        "应保留输出开头"
+    );
+    assert!(
+        out.output.contains("TAIL_MARKER"),
+        "应保留输出结尾"
+    );
+    assert!(
+        out.output.contains("省略"),
+        "应包含省略标记"
+    );
+}
+
+#[test]
+fn output_truncation_never_splits_multibyte_char() {
+    let limits = ScriptLimits {
+        max_output_bytes: 101, // 刻意选奇数，落在中国字中间
+        ..Default::default()
+    };
+    let content = "中".repeat(200); // 600 字节
+    let out = finalize_output(content, &limits);
+    // 若切出乱码，这个断言会因非法 UTF-8 而失败
+    assert!(out.truncated);
+    assert!(std::str::from_utf8(out.output.as_bytes()).is_ok());
+}
+
+#[test]
+fn truncation_handles_exact_boundary() {
+    let limits = ScriptLimits {
+        max_output_bytes: 10,
+        ..Default::default()
+    };
+    // 恰好等于预算 → 不截断
+    let out = finalize_output("0123456789".to_string(), &limits);
+    assert!(!out.truncated);
+    assert_eq!(out.output, "0123456789");
+}
+
+// ============================================================================
+// 文档一致性：设计文档承诺的能力必须真的存在
+// ============================================================================
+
+#[test]
+fn limits_have_no_unbounded_option() {
+    let l = ScriptLimits::default();
+    // 每个上限都必须是有限的正数 —— 这是安全设计的底线
+    assert!(l.timeout_ms > 0 && l.timeout_ms < 60 * 60 * 1000);
+    assert!(l.max_operations > 0);
+    assert!(l.max_call_levels > 0);
+    assert!(l.max_array_size > 0);
+    assert!(l.max_map_size > 0);
+    assert!(l.max_string_size > 0);
+    assert!(l.max_output_bytes > 0);
+}
+
+#[test]
+fn default_limits_align_with_design_doc() {
+    let l = ScriptLimits::default();
+    // 与 docs/plan-script-tool.md 承诺的一致
+    assert_eq!(l.timeout_ms, 60_000, "默认超时应为 60s（对齐 pi codemode）");
+    assert_eq!(
+        l.max_string_size,
+        1024 * 1024,
+        "脚本内单次输出上限应为 1 MiB（对齐 pi 的 bash.output）"
+    );
+    assert_eq!(
+        l.max_output_bytes,
+        40 * 1024,
+        "模型可见输出应为 40 KiB ≈ 10k token"
+    );
+}

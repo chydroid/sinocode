@@ -1,0 +1,399 @@
+//! `tools.call` 桥接层测试
+//!
+//! 重点验证三件事：
+//! 1. **两阶段控制流真的工作** —— 首轮登记、次轮读结果
+//! 2. **`tools.call` 无副作用** —— 它只登记，不执行任何工具
+//! 3. **工具名白名单** —— 隐藏工具与不存在的工具都必须被拒
+
+use std::sync::Arc;
+
+use rhai::Scope;
+
+use super::bridge::{
+    is_tool_allowed, register_api, set_const, to_outcome_raw, OutputSink, ScriptTools,
+};
+use crate::script::engine::{ScriptEngine, ScriptError, ScriptLimits};
+use crate::executor::ToolExecutor;
+use crate::registry::ToolRegistry;
+use crate::types::{Tool, ToolCategory, ToolContext, RiskLevel};
+
+fn make_executor() -> Arc<ToolExecutor> {
+    let registry = Arc::new(ToolRegistry::new());
+    registry
+        .register(Tool::new(
+            "read_file",
+            "读取文件",
+            ToolCategory::FileSystem,
+            RiskLevel::Low,
+        ))
+        .expect("register read_file");
+    registry
+        .register(Tool::new(
+            "run_command",
+            "执行命令",
+            ToolCategory::Command,
+            RiskLevel::High,
+        ))
+        .expect("register run_command");
+
+    // 隐藏工具：模型看不到，脚本也不该能看到
+    let mut hidden = Tool::new(
+        "legacy_tool",
+        "已废弃工具",
+        ToolCategory::Custom("test".to_string()),
+        RiskLevel::Low,
+    );
+    hidden.hidden_from_llm = true;
+    registry.register(hidden).expect("register hidden tool");
+
+    Arc::new(ToolExecutor::new(registry, ToolContext::default()))
+}
+
+/// 构造「引擎 + 桥接 + 输出槽」
+///
+/// 保留 `ScriptEngine` 而非取出内部 `rhai::Engine`：前者的
+/// `compile` / `eval_with_scope` 是配套的一对，避免「在 A 处注册、
+/// 在 B 处求值」导致 API 找不到。
+fn engine_with_bridge() -> (ScriptEngine, ScriptTools, OutputSink) {
+    let limits = ScriptLimits::default();
+    let mut se = ScriptEngine::new(limits.clone());
+    register_api(se.engine_mut(), &limits);
+    (se, ScriptTools::new(), OutputSink::new())
+}
+
+/// 构造注入了 tools / sink 的 scope
+fn scope_with<'a>(tools: &ScriptTools, sink: &OutputSink) -> Scope<'a> {
+    let mut scope = Scope::new();
+    set_const(&mut scope, "tools", tools.clone());
+    set_const(&mut scope, "sink", sink.clone());
+    scope
+}
+
+/// 编译并求值为整数
+fn run_int(engine: &ScriptEngine, scope: &mut Scope<'_>, code: &str) -> Result<i64, ScriptError> {
+    let v = run_raw(engine, scope, code)?;
+    Ok(v.as_int().unwrap_or_default())
+}
+
+/// 编译并求值为原始 Dynamic
+fn run_raw(
+    engine: &ScriptEngine,
+    scope: &mut Scope<'_>,
+    code: &str,
+) -> Result<rhai::Dynamic, ScriptError> {
+    let ast = engine.compile(code)?;
+    engine.eval_with_scope(scope, &ast)
+}
+
+// ============================================================================
+// 两阶段控制流
+// ============================================================================
+
+#[test]
+fn call_records_without_executing() {
+    let (engine, tools, sink) = engine_with_bridge();
+    let mut scope = scope_with(&tools, &sink);
+
+    let v = run_int(&engine, &mut scope, r#"tools.invoke("read_file", "{}")"#).unwrap();
+
+    // 返回序号 0，且调用已被登记（但未执行）
+    assert_eq!(v, 0);
+    let calls = tools.take_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "read_file");
+}
+
+#[test]
+fn multiple_calls_get_sequential_indices() {
+    let (engine, tools, sink) = engine_with_bridge();
+    let mut scope = scope_with(&tools, &sink);
+
+    let code = r#"
+        let a = tools.invoke("read_file", "{\"path\":\"a.txt\"}");
+        let b = tools.invoke("read_file", "{\"path\":\"b.txt\"}");
+        let c = tools.invoke("run_command", "{\"command\":\"ls\"}");
+        a + b + c
+    "#;
+    let v = run_int(&engine, &mut scope, code).unwrap();
+
+    assert_eq!(v, 3, "序号应为 0/1/2");
+    let calls = tools.take_calls();
+    assert_eq!(calls.len(), 3);
+    // 参数必须被正确解析
+    assert_eq!(calls[0].args["path"], "a.txt");
+    assert_eq!(calls[2].args["command"], "ls");
+}
+
+#[test]
+fn results_readable_only_after_host_fills_them() {
+    let (engine, tools, sink) = engine_with_bridge();
+
+    // 第一轮：结果未就绪（results 为空）时**返回空串而不是报错**。
+    //
+    // 两阶段会对同一段脚本求值两次；若此刻报错，脚本在第一轮就中断，
+    // 永远走不到第二轮。因此「未就绪」必须是软失败。
+    let mut scope1 = scope_with(&tools, &sink);
+    let v = run_raw(&engine, &mut scope1, r#"tools.result(0)"#)
+        .expect("结果未就绪时不得报错，否则第一轮就中断了");
+    assert_eq!(
+        v.into_string().unwrap_or_default(),
+        "",
+        "第一轮读未就绪的结果应得空串"
+    );
+
+    // 宿主填入结果后，第二轮可读
+    tools.set_results(vec![(true, "文件内容".to_string())]);
+    let mut scope2 = scope_with(&tools, &sink);
+    let v = run_raw(&engine, &mut scope2, r#"tools.result(0)"#).unwrap();
+    assert_eq!(v.into_string().unwrap_or_default(), "文件内容");
+}
+
+/// 回归：`take_calls` 必须是 drain 语义，不能是 clone。
+///
+/// 两阶段对**同一段脚本**求值两次，第二轮的 `tools.invoke` 会再次登记。
+/// 若 `take_calls` 只 clone 不清空，第二轮序号会整体后移
+/// （第一轮占 0，第二轮拿到 1），于是 `tools.result(1)` 越界。
+/// 该缺陷曾导致 script 工具**全部**两阶段用例失败。
+#[test]
+fn take_calls_drains_so_second_pass_indices_restart_at_zero() {
+    let (engine, tools, sink) = engine_with_bridge();
+
+    // 第一轮：登记 1 次
+    let mut scope1 = scope_with(&tools, &sink);
+    let _ = run_raw(
+        &engine,
+        &mut scope1,
+        r#"let i = tools.invoke("read_file", "{}"); i"#,
+    )
+    .unwrap();
+    assert_eq!(tools.take_calls().len(), 1);
+
+    // 关键断言：取走后登记区必须为空
+    assert_eq!(
+        tools.count_public(),
+        0,
+        "take_calls 后登记区应被清空，否则第二轮序号会后移"
+    );
+
+    // 第二轮：同一段脚本再次 invoke，序号必须重新从 0 开始
+    let mut scope2 = scope_with(&tools, &sink);
+    let v = run_raw(
+        &engine,
+        &mut scope2,
+        r#"let i = tools.invoke("read_file", "{}"); i"#,
+    )
+    .unwrap();
+    assert_eq!(
+        v.as_int().unwrap(),
+        0,
+        "第二轮 invoke 应重新编号为 0"
+    );
+}
+
+#[test]
+fn ok_reflects_success_flag() {
+    let (engine, tools, sink) = engine_with_bridge();
+    tools.set_results(vec![(true, "ok".into()), (false, "boom".into())]);
+
+    let mut scope = scope_with(&tools, &sink);
+    let code = r#"
+        let a = if tools.ok(0) { 1 } else { 0 };
+        let b = if tools.ok(1) { 1 } else { 0 };
+        a * 10 + b
+    "#;
+    let v = run_int(&engine, &mut scope, code).unwrap();
+    assert_eq!(v, 10, "第一个成功(1)、第二个失败(0) → 1*10+0");
+}
+
+#[test]
+fn out_of_range_result_is_rejected() {
+    let (engine, tools, sink) = engine_with_bridge();
+    tools.set_results(vec![(true, "only".into())]);
+
+    let mut scope = scope_with(&tools, &sink);
+    let err = run_raw(&engine, &mut scope, r#"tools.result(5)"#)
+        .expect_err("越界索引必须报错");
+    assert!(err.to_string().contains("索引越界"), "实际: {}", err);
+}
+
+#[test]
+fn count_reflects_recorded_calls() {
+    let (engine, tools, sink) = engine_with_bridge();
+    let mut scope = scope_with(&tools, &sink);
+    let code = r#"
+        tools.invoke("read_file", "{}");
+        tools.invoke("read_file", "{}");
+        tools.count()
+    "#;
+    let v = run_int(&engine, &mut scope, code).unwrap();
+    assert_eq!(v, 2);
+}
+
+// ============================================================================
+// text() 输出收集
+// ============================================================================
+
+#[test]
+fn text_appends_to_sink() {
+    let (engine, tools, sink) = engine_with_bridge();
+    let mut scope = scope_with(&tools, &sink);
+
+    // rhai 要求显式写接收者（实测结论，见 register_output_api 文档）
+    let code = r#"
+        sink.text("第一行");
+        sink.text_line("第二行");
+        sink.text(42);
+    "#;
+    let _ = run_raw(&engine, &mut scope, code).unwrap();
+
+    assert_eq!(sink.snapshot(), "第一行第二行\n42");
+}
+
+#[test]
+fn text_line_appends_newline() {
+    let (engine, tools, sink) = engine_with_bridge();
+    let mut scope = scope_with(&tools, &sink);
+    let _ = run_raw(&engine, &mut scope, r#"sink.text_line("a"); sink.text_line("b");"#).unwrap();
+    assert_eq!(sink.snapshot(), "a\nb\n");
+}
+
+// ============================================================================
+// 参数校验
+// ============================================================================
+
+#[test]
+fn invalid_json_args_is_rejected_at_script_time() {
+    let (engine, tools, sink) = engine_with_bridge();
+    let mut scope = scope_with(&tools, &sink);
+
+    let err = run_raw(&engine, &mut scope, r#"tools.invoke("read_file", "not json")"#)
+        .expect_err("非法 JSON 参数必须在脚本内就报错");
+    assert!(err.to_string().contains("合法 JSON"), "实际: {}", err);
+    // 失败的登记不应留下痕迹
+    assert!(tools.take_calls().is_empty());
+}
+
+// ============================================================================
+// 工具白名单：脚本不得看到隐藏工具与不存在的工具
+// ============================================================================
+
+#[test]
+fn allowed_tool_passes_whitelist() {
+    let ex = make_executor();
+    assert!(is_tool_allowed(&ex, "read_file"));
+    assert!(is_tool_allowed(&ex, "run_command"));
+}
+
+#[test]
+fn hidden_tool_is_rejected_by_whitelist() {
+    let ex = make_executor();
+    assert!(
+        !is_tool_allowed(&ex, "legacy_tool"),
+        "hidden_from_llm 的工具不得被脚本调用 —— 那会绕过「模型看不到」的设计"
+    );
+}
+
+#[test]
+fn nonexistent_tool_is_rejected() {
+    let ex = make_executor();
+    assert!(
+        !is_tool_allowed(&ex, "no_such_tool"),
+        "不存在的工具必须被拒（否则可探测内部工具名）"
+    );
+    assert!(!is_tool_allowed(&ex, ""));
+}
+
+// ============================================================================
+// 输出截断
+// ============================================================================
+
+#[test]
+fn tool_output_truncation_preserves_chinese_boundary() {
+    let limits = ScriptLimits {
+        max_string_size: 101, // 奇数，落在中国字中间
+        ..Default::default()
+    };
+    let raw = "中".repeat(200);
+    let out = to_outcome_raw(&raw, &limits);
+    assert!(out.truncated);
+    // 关键：不能切出非法 UTF-8
+    assert!(std::str::from_utf8(out.full.as_bytes()).is_ok());
+    assert!(out.full.contains("已截断"));
+}
+
+#[test]
+fn tool_output_within_limit_passes_through() {
+    let limits = ScriptLimits::default();
+    let out = to_outcome_raw("短输出", &limits);
+    assert_eq!(out.full, "短输出");
+    assert!(!out.truncated);
+}
+
+#[test]
+fn empty_tool_output_is_handled() {
+    let limits = ScriptLimits::default();
+    let out = to_outcome_raw("", &limits);
+    assert_eq!(out.full, "");
+    assert!(!out.truncated);
+}
+
+// ============================================================================
+// 端到端：完整两阶段流程（script 工具的核心价值场景）
+// ============================================================================
+
+#[test]
+fn full_two_phase_flow_with_filtering() {
+    let (engine, tools, sink) = engine_with_bridge();
+
+    // ── 第一轮：登记 3 次调用 ──
+    let mut scope1 = scope_with(&tools, &sink);
+    let code1 = r#"
+        tools.invoke("read_file", "{\"path\":\"a\"}");
+        tools.invoke("read_file", "{\"path\":\"b\"}");
+        tools.invoke("read_file", "{\"path\":\"c\"}");
+    "#;
+    let _ = run_raw(&engine, &mut scope1, code1).unwrap();
+    assert_eq!(tools.take_calls().len(), 3);
+
+    // ── 宿主执行工具，回填结果 ──
+    tools.set_results(vec![
+        (true, "重要：错误率上升".to_string()),
+        (true, "次要：格式调整".to_string()),
+        (true, "重要：性能退化".to_string()),
+    ]);
+
+    // ── 第二轮：脚本内过滤，只输出关心的 ──
+    let mut scope2 = scope_with(&tools, &sink);
+    let code2 = r#"
+        let n = tools.result_count();
+        for i in 0..n {
+            let t = tools.result(i);
+            if t.contains("重要") {
+                sink.text_line(t);
+            }
+        }
+    "#;
+    let _ = run_raw(&engine, &mut scope2, code2).unwrap();
+
+    let out = sink.snapshot();
+    assert!(out.contains("错误率上升"), "实际: {}", out);
+    assert!(out.contains("性能退化"), "实际: {}", out);
+    assert!(
+        !out.contains("次要"),
+        "被过滤的内容不应出现在输出中，实际: {}",
+        out
+    );
+}
+
+#[test]
+fn script_without_tool_calls_needs_only_one_pass() {
+    // 纯计算脚本不应报错（宿主可只跑一轮）
+    let (engine, tools, sink) = engine_with_bridge();
+    let mut scope = scope_with(&tools, &sink);
+
+    let _ = run_raw(&engine, &mut scope, r#"let s = 0; for i in 0..10 { s += i; } sink.text(s);"#)
+        .unwrap();
+
+    assert_eq!(sink.snapshot(), "45");
+    assert!(tools.take_calls().is_empty(), "纯计算不应登记任何调用");
+}

@@ -1,0 +1,519 @@
+# script 工具设计方案（移植 pi codemode 思想）
+
+> 状态：**设计已定稿，可执行**
+> 参照：`E:\develop\cncoder-ref\pi\packages\codemode`（1689 行 TS）
+> 原则：让 CnCoder 更优秀，而非更花哨
+
+---
+
+## 一、为什么要做（问题陈述）
+
+### 1.1 现状痛点（有代码证据）
+
+本项目已有单条输出的**事后**封顶：
+
+- `agent.rs:16187` `guard_context_overflow` —— 执行期单条输出预算控制
+- `agent.rs:16195` `cap_tool_output_for_history` —— 512KB 硬上限兜底
+
+但这两个都是**事后截断**：模型先看到 50KB `grep` 结果，然后被告知"已截断"，真正的信息在截断处丢失。
+
+pi codemode 的第 2 个设计恰恰解决这一点：
+
+> 脚本内 `bash.output` 拿到 **1 MiB**，而模型只看到 **2000 行/50KB**。
+> **过滤/聚合发生在沙箱内，模型只接收结果。**
+
+### 1.2 三个可量化的目标
+
+| 指标 | 现状 | 目标 |
+|---|---|---|
+| N 次工具调用的模型可见 token | 累加，O(N × 输出大小) | **O(1)**：脚本内聚合，模型只见摘要 |
+| 模型需自行处理的大输出 | 全部 | 0（在沙箱内过滤） |
+| 多工具并发 | 模型需发 N 轮 tool_call | 脚本内 `Promise.all` 等价物，一轮 |
+
+---
+
+## 二、为什么不移植 pi codemode（架构前提不匹配）
+
+pi codemode 依赖三个我们**没有**的前提：
+
+| pi 的前提 | 我们的情况 | 结论 |
+|---|---|---|
+| `quickjs-wasi` 沙箱（无 Node/无 fs/无网络） | 无 JS 运行时；GUI 是 Tauri+Node | 引入第二套运行时 = 净负担 |
+| `tools.<name>()` 动态注入 JS 对象 | 工具是 Rust `Tool` 结构 + `dispatch` match | 需重造一层绑定 |
+| TS 工具生态 | Rust | 不匹配 |
+
+**但它的三个思想可以直接移植**：
+
+1. **输出预算内联声明**（3000 token，MCP 连接时不变）→ 避免上下文抖动
+2. **沙箱内过滤，只让摘要见模型** → 核心价值
+3. **`store`/`load` 跨调用持久化，仅成功时提交** → 分支隔离天然正确
+
+---
+
+## 三、架构决策：求值器选型（最关键的一步）
+
+### 3.1 三种候选
+
+| 方案 | 隔离强度 | 引入依赖 | 表达式能力 | 决策 |
+|---|---|---|---|---|
+| A. `rhai` 脚本引擎 | 语言级沙箱（无 I/O，除非显式注入） | 1 crate，~2MB | 完整语言（闭包/循环/集合） | ✅ **选定** |
+| B. `quickjs-wasi` | 最强 | 大 + WASM 运行时 | 完整 JS | ❌ 与 Rust 工具系统割裂 |
+| C. 自研表达式求值器 | 依赖 0 | 无 | 弱（无循环/无闭包） | ❌ 能力不足，模型会退化 |
+
+### 3.2 选定 A：`rhai` 的理由
+
+1. **专为嵌入式脚本设计**：本身就是给 Rust 宿主用的，无 I/O、无网络、无文件系统的默认封闭世界
+2. **与 pi 的 QuickJS 定位完全对应**：pi 用 QuickJS 得到"只能调注入工具"，rhai 得到同样的性质
+3. **纯 Rust，无新增运行时**，不与 Tauri/Node 生态冲突
+4. **可精确裁剪能力**：通过 `Engine::register_fn` 白名单制暴露 API，不注册即不可达
+5. **体积可控**：默认 feature 下约 2MB，可 `no_std` 进一步裁剪
+
+**关键安全性质**：rhai 默认**没有** I/O。要让脚本调工具，必须**显式**把 `ToolExecutor` 包装后注入 —— 这与 pi 注入 `tools.*` 的做法一致，安全性由"注入什么"决定，而非"沙箱能不能逃逸"。
+
+---
+
+## 四、详细设计
+
+### 4.1 工具签名
+
+```json
+{
+  "name": "script",
+  "description": "执行一段受限脚本，可并行调用其他工具并在脚本内过滤结果，只把摘要返回给模型。适合：需要调用同一工具多次、批量处理、或对大输出做筛选聚合的场景。",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "code": {
+        "type": "string",
+        "description": "rhai 脚本源码。可用全局：tools.call(name, args) / text(v) / store(k,v) / load(k)"
+      },
+      "timeout_ms": { "type": "integer", "description": "硬超时，默认 60000" },
+      "max_output_tokens": { "type": "integer", "description": "输出预算，默认 10000" }
+    },
+    "required": ["code"]
+  },
+  "category": "Custom",
+  "risk_level": "High",          // 因为能调其他工具，风险等同被调工具
+  "parallelizable": false,       // 脚本内已能并发，无需外层并发
+  "requires_approval": true
+}
+```
+
+### 4.2 注入的全局 API（rhai 白名单）
+
+```
+tools.call(name: &str, args: Document) -> Dynamic   // 唯一出口，等价 pi 的 tools.xxx()
+text(value: Dynamic)                                // 追加输出项
+store(key: &str, value: Dynamic)                    // 跨调用存储
+load(key: &str) -> Dynamic
+ALL_TOOLS() -> Array                                // 元数据，不含可调用引用
+```
+
+**不暴露**：文件系统、网络、进程、环境变量、时间、随机数。
+
+### 4.3 关键设计：全量结果 vs 模型可见结果
+
+这是移植 codemode 思想的核心。对每个工具调用保留两份：
+
+```rust
+struct CallOutcome {
+    /// 完整结果（脚本内可见，上限 1 MiB）
+    full: String,
+    /// 是否因超限被截断
+    truncated: bool,
+    /// 完整结果落盘路径（超限时）
+    full_path: Option<PathBuf>,
+}
+```
+
+`tools.call` 返回 `full`（脚本可继续处理）；**只有脚本最终 `text()`/返回值的内容**经过 `max_output_tokens` 封顶后进入模型上下文。
+
+> 这正是 pi 的 `bash.output` 1MiB / 模型 50KB 语义。
+
+### 4.4 安全边界
+
+| 威胁 | 防护 |
+|---|---|
+| 脚本调高危工具 | `tools.call` 内部走**与模型直调完全相同**的权限/审批链（`registry.permission_policy` + `requires_approval`） |
+| 脚本死循环 | `timeout_ms` 硬超时（经 `on_progress` 实现）+ rhai 指令数上限（`set_max_operations`） |
+| 脚本内存爆炸 | `set_max_array_size` / `set_max_string_size` / `set_max_map_size` |
+| 脚本调用栈过深 | `set_max_call_levels` |
+| 输出撑爆上下文 | `max_output_tokens` 封顶 + 超限全文落盘仅回路径 |
+| 副作用工具被意外并发 | 沿用现有 `file_mutation_queue` 串行化机制 |
+
+### 4.5 `store` 的分支正确性
+
+借鉴 pi：`store` 的值随会话事件流持久化，**仅在脚本成功时提交**。这样：
+- 脚本失败 → 写入丢弃，不污染后续
+- 会话分支 → 各分支只见自己路径上写入的值
+
+本项目已有 `session_log` 事件流可挂载，无需新存储层。
+
+---
+
+## 五、实施计划（分 4 阶段，每阶段独立可验证）
+
+### Phase 1：求值器内核（无工具注入）
+
+**新增** `crates/cncoder-tools/src/script/`：
+- `mod.rs` — `ScriptEngine` 封装、配置
+- `eval.rs` — rhai 引擎构建 + 资源上限
+- `output.rs` — `CallOutcome` + 输出封顶/落盘
+
+**先只支持** `text()` / 纯计算（无 `tools.call`），验证：
+- 沙箱确实封闭（尝试 `import`/fs/网络 → 编译期即失败）
+- 超时生效（死循环脚本被截断）
+- 资源上限生效
+
+> 这一步不碰任何现有工具，零回归风险。
+
+### Phase 2：接入 `tools.call`
+
+- 在 `executor.rs` 的 dispatch `match` 加 `"script" => execute_script(...)`
+- 实现 `tools.call` → 回调 `ToolExecutor::execute`（复用现有 dispatch，不新建旁路）
+- 补齐权限/审批链
+
+**关键**：`tools.call` 必须走**同一个** `execute` 入口，否则会绕过权限检查——这是安全底线。
+
+### Phase 3：并发与 store
+
+- 脚本内批量调用：rhai 引擎本身是同步的，用 `spawn_blocking` + 内部 tokio handle 驱动
+  （**注意**：不能让 rhai 直接 `.await`，需在 `spawn_blocking` 内用 `block_on` 或改用同步收集）
+- `store`/`load` 挂到 session 事件流
+
+### Phase 4：输出预算与系统提示词接入
+
+- 工具描述写入系统提示词（`system_prompt_snippet` / `usage_guidelines` 字段已存在）
+- 与 `guard_context_overflow` 协同：script 输出同样走封顶
+
+---
+
+## 六、风险与缓解
+
+| 风险 | 缓解 |
+|---|---|
+| rhai 引入新依赖，供应链风险 | 单一 crate，锁定版本，评估后写 ADR |
+| rhai 同步模型与 tokio 冲突 | `spawn_blocking` 隔离，绝不在 async 上下文直接跑 |
+| 沙箱逃逸 | rhai 默认无 I/O；注入面用白名单；`tools.call` 复用权限链 |
+| 性能开销 | 引擎复用（rhai `Engine` 可 `Arc` 共享），仅在脚本执行时 evaluate |
+| 模型滥用（无谓写脚本） | 工具描述明确"简单场景直接调工具"；`risk_level: High` + 需审批 |
+
+---
+
+## 七、验收标准
+
+1. 死循环脚本在 `timeout_ms` 内被终止，进程不崩
+2. 尝试 `std::fs`/`System`/网络 → **求值必然失败**（`VariableNotFound`/`FunctionNotFound`）
+   > 实测修正：rhai 把未知标识符解析为「未定义变量 + 属性链」，`std::fs::read_to_string(...)`
+   > 这类写法**编译会通过**，失败发生在求值阶段。安全性由「求值必然失败」保证 ——
+   > 这已足够，但**不要误记为编译期拒绝**。（`engine_tests.rs` 已按真实行为写测试）
+3. `tools.call` 高危工具 → 触发与直调相同的审批流程
+4. 1 MiB 工具输出在脚本内可完整读取，模型只见到封顶后的摘要
+5. 全量 Rust 测试无回归（当前基线 1910 passed / 1 环境失败）
+6. `cargo check` 零警告
+
+---
+
+## 八、与 pi codemode 的对照
+
+| 维度 | pi codemode | 本方案 |
+|---|---|---|
+| 沙箱 | QuickJS-WASM | rhai（语言级封闭） |
+| 依赖 | `quickjs-wasi` | `rhai` |
+| 工具绑定 | 动态注入 JS 对象 | 白名单注入 `tools.call` |
+| 输出双份语义 | 1MiB / 50KB | ✅ 同样 |
+| 跨调用存储 | `store`/`load` + 成功提交 | ✅ 同样（挂 session 事件流） |
+| 内联预算声明 | `--options` 首行注释 | JSON 参数（更适合本项目结构化入参） |
+| 并发模型调用 | `Promise.all` | `spawn_blocking` + tokio handle |
+
+**结论：思想完整移植，实现栈按 Rust 生态重构。**
+
+---
+
+## 九、Phase 1 实施记录（已完成，实测修正 3 处）
+
+### 已交付
+
+- `crates/cncoder-tools/src/script/engine.rs` — 沙箱内核
+- `crates/cncoder-tools/src/script/engine_tests.rs` — **20 个测试全绿**
+- `crates/cncoder-tools/src/script/mod.rs` — 模块入口
+- 依赖：`rhai = { version = "1.26.1", default-features = false, features = ["std"] }`
+  （刻意关闭默认 feature，最小化攻击面；`std` 只是标准库互操作，**不含**文件/网络）
+
+### 实测修正的 3 处「想当然」（重要）
+
+1. **rhai 1.x 没有超时 API**。原设计写「`timeout_ms` 硬超时」时假设存在
+   `set_max_time` —— 实际不存在。正规途径是 `Engine::on_progress` 回调：
+   返回 `Some(token)` 立即终止脚本。已按此实现，并让 `ScriptError::Timeout`
+   与 `ScriptError::OperationLimit` 可区分。
+
+2. **封闭性是「求值失败」而非「编译期拒绝」**。实测 `std::fs::read_to_string(...)`
+   **编译通过**——rhai 解析为「未定义变量 + 属性链」，报错发生在求值阶段。
+   安全性依然成立（`VariableNotFound`），但设计文档的表述必须更正，
+   否则后人会对安全强度产生错误预期。
+
+3. **rhai 自带 `timestamp()`**（来自 `time_basic` 包）。它不构成逃逸，
+   但会诱导模型写出依赖当前时间的逻辑。已加测试显式记录当前行为，
+   未来若要禁用，改动点明确。
+
+### 顺带记录（避免后人踩坑）
+
+- rhai 的 `set_max_call_levels` / `set_max_array_size` / `set_max_map_size` /
+  `set_max_string_size` 全部收 `usize`，**只有** `set_max_operations` 收 `u64`。
+- `eval_ast_with_scope` 在 1.x 只收 2 个参数（无超时参数）。
+- rhai 的 `0..100` 是**右开**区间。
+- 数组 `reduce` 的初值需显式给类型（`0` 而非隐式 `()`）。
+
+### Phase 1 验证结论
+
+- 死循环被 `max_operations` 熔断，耗时 < 5s
+- 超时经 `on_progress` 生效
+- 文件/进程/网络/环境变量四类访问**全部求值失败**
+- 输出封顶保留首尾、**不切碎多字节字符**（中文实测）
+- 零回归：未触碰任何现有工具路径
+
+### 下一步（Phase 2）
+
+接入 `tools.call` → 回调 `ToolExecutor::execute`。
+**安全底线**：必须走同一个 `execute` 入口，不得新建旁路，否则成为权限绕过通道。
+
+
+---
+
+## 十、Phase 2 实施记录（桥接层已完成）
+
+### 交付
+
+- `crates/cncoder-tools/src/script/bridge.rs`
+- `crates/cncoder-tools/src/script/bridge_tests.rs`
+- script 模块共 **37 测试全绿**（engine 20 + bridge 17）
+
+### 关键设计：反向控制流（避开 sync/async 桥接）
+
+rhai 是**同步**引擎，`ToolExecutor::execute` 是 `async fn`。
+
+**直觉做法（错误）**：在 rhai 回调里 `block_on`。
+这会**死锁** —— `block_on` 阻塞当前线程，而 `execute` 需要 tokio worker 推进。
+即便改用 `Handle::block_on` 能跑通，也会让脚本同步占用 worker、浪费并发槽。
+
+**本方案**：
+
+| 阶段 | 动作 |
+|---|---|
+| 第一轮求值 | `tools.invoke(name, args_json)` **只登记、返回序号**，不执行任何工具 |
+| 宿主 | 按登记顺序 `await` 真实工具（可并发） |
+| 第二轮求值 | `tools.result(i)` 读结果，产出最终输出 |
+
+语义等价 pi 的 `Promise.all`（都是「先描述、后执行」），但完全避开同步/异步互操作。
+
+**附带收益**：所有 `invoke` 均无副作用，故不存在「脚本中途部分执行」的中间态 ——
+失败可回滚，副作用语义清晰。
+
+### 脚本 API（实测确定，勿轻易改动）
+
+```rhai
+let i = tools.invoke("read_file", "{"path":"a.txt"}");  // 登记，返回序号
+// ... 第一轮结束 ...
+let t = tools.result(i);        // 第二轮才可读
+if tools.ok(i) { sink.text_line(t); }   // 输出必须写 sink.
+```
+
+> **实测坑 1**：rhai **不会**自动把 scope 常量当接收者。
+> 注册「首参为该类型」的函数后，脚本必须写 `sink.text(...)`；
+> 写裸 `text(...)` 报 `Function not found`。
+> （曾错误假设「同名常量会自动注入首参」，由穷举探针证伪。）
+
+> **实测坑 2**：`call` 是 rhai **保留语法关键字**，不能作方法名
+> （报 `Data type incorrect: string (expecting Fn)`）。故用 `invoke`。
+
+> **实测坑 3**：`register_fn` 要求 `SendSync + 'static`，**闭包不能捕获外部状态**；
+> 而 `Variant` 被 `private::Sealed` 封闭，**无法手工实现** `CustomType`。
+> → 状态必须用「`Arc<Mutex<..>>` + scope 常量注入」；args 因此走 **JSON 字符串**
+> （`serde_json` 是既有依赖，无需启用 rhai 的 serde feature）。
+
+### 安全设计要点
+
+`is_tool_allowed` 双重校验，两条都必要：
+
+1. **存在性** —— 否则模型可探测未文档化的内部工具名
+2. **`hidden_from_llm`** —— 隐藏工具是「保留兼容但模型看不到」，
+   脚本能看到它们就等于绕过了该设计（如已废弃的 `search_content`/`git_status`）
+
+已有测试覆盖这三点。
+
+### 下一步（Phase 3）
+
+写宿主函数 `execute_script`，串起「两阶段求值 + 白名单校验 + 输出封顶 + 超时」，
+并接入 `executor.rs` 的 dispatch。
+
+**安全底线不变**：`tools.invoke` 必须回调**同一个** `ToolExecutor::execute` 入口，
+不得新建旁路 —— 否则就成了权限绕过通道。
+
+---
+
+## 十一、Phase 3 实施记录（宿主函数 + 接入 dispatch）—— 已完成
+
+### 交付
+
+- `crates/cncoder-tools/src/script/host.rs` — `execute_script` + `build_tool` + `run_pass`
+- `crates/cncoder-tools/src/script/host_tests.rs` — 端到端测试
+- `executor.rs` — 三处 `Box::pin`（类型递归所需）+ `"script"` dispatch 分支
+- `registry.rs` — `register_builtin_tools` 末尾注册 `script`
+- **script 模块 61 测试全绿**
+
+### 卡了两轮的 STATUS_STACK_OVERFLOW：根因**不在** script
+
+上一轮遗留的「`single_tool_call_round_trip` 稳定爆栈」看似是 script 的栈问题，
+实测证明是**项目里一个独立的既有缺陷**，只是被两阶段流程第一个踩到。
+
+**结论：`script` 工具本身完全无辜。**
+
+> 爆栈的真正位置：`executor.rs::resolve_path` 对 `working_dir = "."` 递归调用自己。
+> 这与 rhai 无关，与两阶段无关，与 `Box::pin` 无关，任何走 `read_file` 的
+> **绝对**路径都会触发 —— 直接 `ex.execute("read_file", ...)` 一样崩。
+
+### 定位过程（方法论价值最高的部分）
+
+| 步骤 | 实测结果 | 排除了什么 |
+|---|---|---|
+| 测 `execute_inner` 的 `size_of` | **3,664 字节**（0.0035 MiB） | ❌「future 状态机太大撑爆 2MiB 栈」 |
+| 自建 **64MiB** 线程 | **仍然溢出** | ❌「栈不够大」 |
+| 入口递归深度计数 | `depth=1`，只进入 1 次 | ❌「execute ↔ script 无限互调」 |
+| 栈水位逐点打点（落盘） | 最后一个点是 `read_file:get_path_arg后` | 把范围缩到 `try_resolve_uri` / `resolve_path` |
+| 在 `resolve_path` 入口计数 | `depth=1..9` **路径完全相同** | ✅ 定位无限自递归 |
+| 抽出成 40 行独立复现程序 | 复现成功 | 排除「与本项目代码纠缠」 |
+
+**崩溃链条**（`working_dir` 退化为空时）：
+
+```text
+working_dir = "."                    ← ToolContext::default() 的默认值
+  → normalize_path(".")              ← 过滤掉 CurDir 分量
+  → root = ""                        ← 空路径
+  → path_lexically_within(abs, "")   ← 空真：root_comps 为空，zip 循环零次执行 → true
+  → abs.strip_prefix("")             ← 成功，且结果仍是「同一个绝对路径」（无组件可剥）
+  → resolve_path(&same_abs_path)     ← 自递归，参数逐次完全相同
+  → 永不终止 → 爆栈 → 整个进程死
+```
+
+**为什么 `working_dir` 会是 `"."`**（这是生产可达路径，不是测试造出来的问题）：
+
+- `ToolContext::default()` 的 `working_dir` 就是 `"."`；
+- `gui/src-tauri/src/lib.rs:1062`：`project_root` 未配置时
+  `unwrap_or_else(|| ".".to_string())` —— **首启状态**即可触发。
+
+### 修复（R13-DEEP-004）
+
+1. **主修复**：`resolve_path` 的自递归加终止条件 —— strip 后若仍是绝对路径
+   则直接报错。空 root 场景下「放行绝对路径」本来就是安全问题。
+2. **文档化**：`path_lexically_within` 的空真行为**刻意保留**（不是 bug）。
+   我一开始顺手把它改成「空 root 返 false」，结果自己的测试
+   `test_resolve_path_with_dot_working_dir_allows_relative_path` 挂了 ——
+   那会误伤「未配置项目根时用相对路径」这一首启正常路径。
+   **教训：安全收紧必须先确认不会打断合法路径。**
+
+3 个新回归测试钉死行为（修前会爆栈杀进程，修后快速返回 `Err`）。
+
+### 崩溃掩盖下暴露的两个 script 真 bug
+
+爆栈一修，两阶段流程立刻暴露出两个**独立缺陷**（此前根本没跑到那一步）：
+
+1. **`take_calls` 是 clone 而非 drain**（`bridge.rs`）
+   两轮对**同一段脚本**求值两次，第二轮的 `tools.invoke` 会追加到第一轮之后：
+
+   ```text
+   第一轮：invoke → 序号 0              → 宿主执行 → results.len()=1
+   第二轮：invoke → 序号 1（错！应为 0）→ tools.result(1) 越界（共 1 个）
+   ```
+
+   症状：`tools.result(1) 索引越界（共 1 个结果）`，**所有**两阶段用例同时失败。
+   修法：`std::mem::take`（drain 语义，与 `take_` 命名相符）。
+
+2. **两轮共用一个 `OutputSink`**，输出被追加两次
+   第一轮 `results` 未就绪，其输出是「假的」（`tools.ok` 恒 false、
+   `tools.result` 恒空串）。实测 `ok_reflects_tool_success` 得到
+   `"FAILEDFUSED"`。修法：两轮各用独立 sink，只把**第二轮**输出交给模型。
+
+> 这两个 bug 说明：**爆栈会掩盖下游所有缺陷**。修好崩溃后必须重跑全量，
+> 否则会把「不崩了」误当「对了」。
+
+### 三个必须知道的架构约束（现状复核）
+
+1. **rhai 的 `Engine`/`Dynamic` 不是 `Send`**（内部用 `Rc` + 裸指针缓存）
+   → 同步求值必须整段进 `spawn_blocking`；每轮新建 `Engine`。
+   ✅ 本轮复核：这条**独立成立**，与爆栈无关。
+2. **`execute` 存在类型递归** → 三个递归点必须 `Box::pin`。
+   ✅ 保留，但**注释已更正**：boxing 是**类型递归的硬性要求**（不 boxing 编译不过），
+   **不是**修栈溢出用的。别再把它当爆栈修复。
+3. **`ToolExecutor::execute` 不使用调用方传入的 `context`**，而用 `self.context`
+   （`executor.rs:1595`）。故 script 宿主拿到的 `context` 对被调工具无效 ——
+   测试夹具必须把 `working_dir` 设到 `ToolExecutor::new` 的第二个参数上。
+
+### 引入 rhai 的意外连带损伤：破坏既有测试编译（R13-DEP-001）
+
+**这不是理论风险，是实测踩到并已修复的。**
+
+引入 `rhai` 后，`cncoder-core` 的既有测试**编译失败**：
+
+```text
+error[E0277]: cannot add `&std::string::String` to `std::string::String`
+   --> crates/cncoder-core/src/context.rs:7656
+    |
+7656 |  let content = "HEAD".to_string() + &"x".repeat(200) + "TAIL";
+```
+
+**传导链**：`cncoder-core` → 依赖 `cncoder-tools` → 本轮给 `cncoder-tools`
+加了 `rhai` → `rhai` 依赖 `smartstring`，并在其公共 API 中
+`impl<Mode> Add<SmartString<Mode>> for String` →
+该 impl 参与了 `Add` 的候选解析，使 `String + &String` 不再匹配。
+
+**验证方式**：新建**只依赖 `rhai`** 的最小 crate，一行代码即复现 E0277；
+去掉 `rhai` 则编译通过。因果关系确定，非猜测。
+
+> 教训：`git show HEAD:Cargo.lock | grep smartstring` 为空（原本不存在该 crate）
+> —— 传递依赖会在**你没碰过的文件**里引发语法级破坏。
+> 只测自己改的 crate 是不够的，必须全工作区验证。
+
+**修复**：3 处改为显式取 `&str`（`.as_str()`），只影响测试数据构造：
+
+| 文件 | 行 |
+|---|---|
+| `cncoder-core/src/context.rs` | 7656 |
+| `cncoder-core/src/agent.rs` | 28531 / 28536 / 28538 / 28599 / 28605 |
+
+> 注意：一处表达式里往往有**多个** `+ &"...".repeat(8)` 续行，
+> 改第一行不够，会依次暴露下一行报错。
+
+### 环境噪音（务必先排除再下结论）
+
+本轮遇到多次 `the compiler unexpectedly panicked`（ICE），先后发生在
+`cncoder-models` / `cncoder-plugins` / `cncoder-sandbox` / `cncoder-tools`，
+报 `no entry found for key`（rmeta encoder）。
+这是**已知的 rustc/增量缓存缺陷**，与代码无关：
+`cargo test -p cncoder-tools --lib` 同期可正常跑完 397 个测试。
+
+> **不要把 ICE 当成自己引入的回归**，也不要因此放弃验证 ——
+> 换个 crate / 换 `cargo check` / 重跑通常能拿到结果。
+
+### 方法论教训（值得固化）
+
+1. **「计数器没打印」不能作为证据。** Rust 测试框架捕获 stdout，进程被爆栈
+   直接杀死时缓冲全丢。上一轮据此断言「函数体都没进去」，是**假线索** ——
+   用 `write + flush` 落盘后立刻看到真相。**任何用打印做插桩的排障，都必须落盘。**
+2. **加大栈 / 加大线程都无效时，不要继续猜「栈」，去量 `size_of`。**
+   3,664 字节这个数字一次性否定了「状态机太大」这个看起来最可信的假设。
+3. **能抽出 40 行独立复现程序时，务必抽。** 它把「14,000 行执行器里的
+   诡异爆栈」变成「20 行就能看到 depth 无限增长」。
+4. **修安全问题时，自己的测试要先跑。** 我的「顺手收紧」被自己的回归测试打脸。
+5. **新增传递依赖后，必须编译全工作区。** 见上面 R13-DEP-001。
+
+
+### 遗留 / 下一步（Phase 4）
+
+- `MAX_SCRIPT_NESTING = 0` 目前靠白名单层拒绝 `script` 自调用，尚未引入
+  真正的 `Arc<AtomicU32>` 深度计数。
+- `store` / `load` 跨调用持久化（设计 §4.5）未实现。
+- 脚本内批量调用当前是**顺序**执行；可并发化（`run_pending_calls` 改
+  `join_all`），但需先确认 `file_mutation_queue` 串行化的交互。
+- 工具描述与 `system_prompt_snippet` 已填（`build_tool`），
+  尚需在 agent 侧确认是否真的注入到模型上下文。
+

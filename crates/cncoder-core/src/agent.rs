@@ -28527,12 +28527,15 @@ mod tests {
     #[test]
     fn test_normalize_final_summary_dedupes_true_duplicate() {
         // 构造足够长（>300）且标题完全重叠的重复场景
+        // R13-DEP-001：`&...repeat(8)` 改用 `as_str()`。
+        // 引入 rhai 后其依赖的 smartstring 会参与 `Add` 的候选解析，
+        // 使 `String + &String` 不再匹配（曾报 E0277）。
         let lead = "## 任务完成\n\n### 已完成的功能\n".to_string()
-            + &"本轮修复了 A 和 B 两个模块，并对 C 模块做了加固。".repeat(8)
+            + "本轮修复了 A 和 B 两个模块，并对 C 模块做了加固。".repeat(8).as_str()
             + "\n\n### 修改的文件\n"
-            + &"修改了 file1.rs、file2.rs、file3.rs 三个核心文件。".repeat(8)
+            + "修改了 file1.rs、file2.rs、file3.rs 三个核心文件。".repeat(8).as_str()
             + "\n\n### 测试验证\n"
-            + &"通过了 20 个单元测试，回归验证全部通过。".repeat(8);
+            + "通过了 20 个单元测试，回归验证全部通过。".repeat(8).as_str();
         let body = "## 任务完成\n\n### 已完成的功能\n- 修复了 A 和 B\n\n### 修改的文件\n- 修改了 file1 和 file2\n\n### 测试验证\n- 通过了单元测试";
         let input = format!(
             "{}\n\n<summary-start>\n{}\n</summary-end>\n还要继续吗？",
@@ -28595,10 +28598,11 @@ mod tests {
     /// v1.0.336：未闭合 summary-start + 真重复（长 lead + 重叠标题）→ 去重+补闭合
     #[test]
     fn test_normalize_final_summary_unclosed_with_dup() {
+        // R13-DEP-001：同上，`&String` 改 `&str`
         let lead = "## 任务完成\n\n### 已修复\n".to_string()
-            + &"本轮修复了 A 和 B 两个严重的 bug，并对 C 模块做了加固。".repeat(8)
+            + "本轮修复了 A 和 B 两个严重的 bug，并对 C 模块做了加固。".repeat(8).as_str()
             + "\n\n### 遗留\n"
-            + &"还有 C、D 两个次要问题留待后续处理。".repeat(8);
+            + "还有 C、D 两个次要问题留待后续处理。".repeat(8).as_str();
         let body = "## 任务完成\n\n### 已修复\n- A\n- B\n\n### 遗留\n- C";
         let input = format!("{}\n\n<summary-start>\n{}", lead, body); // 无闭合
         let out = AgentLoop::normalize_final_summary(&input);

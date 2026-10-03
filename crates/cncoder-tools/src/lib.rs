@@ -17,6 +17,7 @@ pub mod mcp_server;
 pub mod partition;
 pub mod process_tree;
 pub mod registry;
+pub mod script;
 pub mod tool_result_store;
 pub mod types;
 pub mod uri_resolver;

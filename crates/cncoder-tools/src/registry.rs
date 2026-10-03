@@ -906,6 +906,15 @@ impl ToolRegistry {
             ]),
         )?;
         tracing::info!("已注册子代理工具 run_subagents_parallel");
+
+        // ── script 工具（R13-P3）──
+        //
+        // 受限脚本执行器：让模型在沙箱内批量调用工具并过滤输出，
+        // 只把摘要交给模型（移植自 pi codemode 的核心思想）。
+        // 定义见 script::host::build_tool。
+        self.register(crate::script::host::build_tool())?;
+        tracing::info!("已注册 script 工具");
+
         Ok(())
     }
 }

@@ -7653,7 +7653,11 @@ mod tests {
 
     #[test]
     fn test_emergency_truncate_tool_result_preserves_head_tail() {
-        let content = "HEAD".to_string() + &"x".repeat(200) + "TAIL";
+        // R13-DEP-001：`&"x".repeat(200)` 改用 `as_str()`。
+        // 引入 rhai 后其依赖的 smartstring 会参与 `Add` 的候选解析，
+        // 使 `String + &String` 不再匹配（曾报 E0277）。
+        // 显式取 `&str` 可同时匹配 std 的 `impl Add<&str> for String`。
+        let content = "HEAD".to_string() + "x".repeat(200).as_str() + "TAIL";
         let result = emergency_truncate_tool_result(&content, 100);
         assert!(result.starts_with("HEAD"));
         assert!(result.ends_with("TAIL"));
