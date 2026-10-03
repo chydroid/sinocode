@@ -160,11 +160,28 @@ fn custom_limits_are_applied() {
     let args = ScriptArgs::from_json(&json!({
         "code": "sink.text(1);",
         "timeout_ms": 1234,
-        "max_output_tokens": 5,
+        "max_output_tokens": 5000,
     }))
     .unwrap();
     assert_eq!(args.limits.timeout_ms, 1234);
-    assert_eq!(args.limits.max_output_bytes, 20, "5 token × 4 = 20 字节");
+    // R13-DEP-002：预算过小会被钳到 MIN_OUTPUT_BUDGET_BYTES(256)，
+    // 因为更小的值放不下「省略 N 字节」标记，finalize_output 只能退化截断。
+    // 故此处用 5000 token（= 20000 字节，位于钳制区间之上）验证正常换算。
+    assert_eq!(args.limits.max_output_bytes, 20000, "5000 token × 4 = 20000 字节");
+}
+
+/// R13-DEP-002：过小的输出预算被钳到下界，而非原样透传。
+#[test]
+fn tiny_output_budget_is_clamped_to_floor() {
+    let args = ScriptArgs::from_json(&json!({
+        "code": "sink.text(1);",
+        "max_output_tokens": 1,   // → 4 字节，远小于标记长度
+    }))
+    .unwrap();
+    assert_eq!(
+        args.limits.max_output_bytes, 256,
+        "极小预算应被钳到 256 字节（下界）"
+    );
 }
 
 #[test]
@@ -446,4 +463,129 @@ fn build_tool_has_usage_guidelines() {
 #[test]
 fn system_prompt_snippet_present() {
     assert!(build_tool().system_prompt_snippet.is_some());
+}
+
+// ============================================================================
+// 回归：模型可控参数不得导致 panic / 失控（R13-DEP-002 / R13-DEP-003）
+// ============================================================================
+
+/// R13-DEP-002：`max_output_tokens` 与 `timeout_ms` 由模型自由填写，
+/// 旧实现 `t * 4` 会溢出 panic，且预算过小会让 finalize_output 下溢 panic。
+/// 此处覆盖边界值：0 / 1 / 极小 / 极大 / u64::MAX。
+#[test]
+fn hostile_output_and_timeout_args_do_not_panic() {
+    for tokens in [0u64, 1, 2, 63, 64, u64::MAX / 4, u64::MAX] {
+        for tmo in [0u64, 1, 99, 100, u64::MAX] {
+            let args = json!({
+                "code": "sink.text(\"x\");",
+                "max_output_tokens": tokens,
+                "timeout_ms": tmo,
+            });
+            // 关键：解析不得 panic
+            let parsed = ScriptArgs::from_json(&args);
+            assert!(
+                parsed.is_ok(),
+                "tokens={} tmo={} 解析应成功",
+                tokens,
+                tmo
+            );
+            let p = parsed.unwrap();
+            // 预算须落在合理区间（既不为 0，也不大到荒谬）
+            assert!(
+                p.limits.max_output_bytes >= 256,
+                "tokens={} 预算被钳到过小: {}",
+                tokens,
+                p.limits.max_output_bytes
+            );
+            assert!(
+                p.limits.timeout_ms >= 100 && p.limits.timeout_ms <= 600_000,
+                "tmo={} 超时被钳到越界值: {}",
+                tmo,
+                p.limits.timeout_ms
+            );
+        }
+    }
+}
+
+/// R13-DEP-002 端到端：极小输出预算必须「安全降级」而非崩溃。
+#[tokio::test(flavor = "multi_thread")]
+async fn tiny_output_budget_degrades_instead_of_crashing() {
+    // 触发截断路径（输出远大于预算）。用 rhai 确实支持的循环拼接，
+    // 不用 String::repeat（rhai 未注册该方法，会报 Function not found）。
+    let code = r#"
+        let s = "";
+        for i in 0..200 { s += "0123456789abcdefghij"; }
+        sink.text(s);
+    "#;
+    let r = run_with(code, json!({ "max_output_tokens": 1 })).await;
+    // 允许「成功但被截断」或「返回 failure」，但绝不能 panic / 整进程崩
+    match r {
+        Ok(res) => {
+            assert!(res.success, "应成功返回（截断后）: {:?}", res.error);
+            assert!(
+                res.content.as_ref().map(|c| c.len()).unwrap_or(0) < 4096,
+                "输出应被压到预算附近"
+            );
+        }
+        Err(e) => panic!("不应返回 Err: {}", e),
+    }
+}
+
+/// R13-DEP-003：看门狗存在性验证（超时后必须返回错误而非无限等待）。
+///
+/// 构造一个「必然超时」的脚本：极短 timeout_ms + 较大的循环量。
+/// 看门狗预算 = timeout + 1s，故应在 2s 内得到结果（成功或超时错误），
+/// 关键是**不挂死**。
+#[tokio::test(flavor = "multi_thread")]
+async fn watchdog_prevents_indefinite_block() {
+    use std::time::Instant;
+    let code = r#"
+        let s = 0;
+        for i in 0..100000000 { s += i; }
+        sink.text(s);
+    "#;
+    let start = Instant::now();
+    let r = run_with(code, json!({ "timeout_ms": 100 })).await;
+    let elapsed = start.elapsed();
+
+    // 无论成功还是失败都必须在有限时间内返回
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "script 未被看门狗中止，耗时 {:?} —— 存在挂死风险",
+        elapsed
+    );
+    let _ = r;
+}
+
+// ============================================================================
+// R13-DEP-004：script 必须真的注册进默认注册表
+// ============================================================================
+
+/// 回归：`script` 曾被误注册到 `register_subagent_tools`（依赖 GUI 注入、
+/// CLI/server 永不调用），导致**代码已写、测试全绿、实际从未注册**。
+/// `cncoder_tools tools` 只显示 13 个工具，却无人察觉。
+///
+/// 本测试锁定「默认注册表里必须有 script」。
+#[test]
+fn script_tool_is_registered_in_default_registry() {
+    let r = crate::registry::ToolRegistry::default();
+    assert!(
+        r.contains("script"),
+        "script 工具必须在默认注册表中；实际工具数 = {}，列表 = {:?}",
+        r.names().len(),
+        r.names()
+    );
+}
+
+/// 配套：确认 script 定义本身可用（避免"注册了但定义残缺"）。
+#[test]
+fn script_tool_definition_is_complete() {
+    let t = build_tool();
+    assert_eq!(t.name, "script");
+    assert!(
+        t.parameters["properties"]["code"].is_object(),
+        "schema 必须含 code 参数"
+    );
+    assert!(!t.hidden_from_llm, "script 应对模型可见");
+    assert!(t.requires_approval, "能调其他工具，必须需审批");
 }

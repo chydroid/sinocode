@@ -794,6 +794,16 @@ impl ToolRegistry {
         // CLI/server 未接线，注册即必败。见 register_session_tools /
         // register_subagent_tools。
 
+        // ── script 工具（R13-P3）──
+        //
+        // 受限脚本执行器：让模型在沙箱内批量调用工具并过滤输出，
+        // 只把摘要交给模型（移植自 pi codemode 的核心思想）。
+        // 定义见 script::host::build_tool。
+        //
+        // 必须注册在**本函数内**：只有这里是无条件执行的路径
+        // （register_subagent_tools 依赖 GUI 注入，CLI/server 不会调用）。
+        self.register(crate::script::host::build_tool())?;
+
         tracing::info!("已注册 {} 个内置工具", self.count());
         Ok(())
     }
@@ -907,13 +917,9 @@ impl ToolRegistry {
         )?;
         tracing::info!("已注册子代理工具 run_subagents_parallel");
 
-        // ── script 工具（R13-P3）──
-        //
-        // 受限脚本执行器：让模型在沙箱内批量调用工具并过滤输出，
-        // 只把摘要交给模型（移植自 pi codemode 的核心思想）。
-        // 定义见 script::host::build_tool。
-        self.register(crate::script::host::build_tool())?;
-        tracing::info!("已注册 script 工具");
+        // 注：script 工具**不在此处**注册 —— 本函数依赖 GUI 注入的子代理管理器，
+        // CLI/server 不会调用它。script 属无条件内置工具，
+        // 注册点在 register_builtin_tools（见该函数末尾）。
 
         Ok(())
     }
@@ -922,9 +928,21 @@ impl ToolRegistry {
 impl Default for ToolRegistry {
     fn default() -> Self {
         let registry = Self::new();
-        // 注册内置工具（初始化时不应有冲突，但记录错误以防万一）
+        // 注册内置工具。
+        //
+        // R13-DEP-004：此处**不可**只 warn 后继续。
+        // 原因：`register_builtin_tools` 用 `?` 串联，任一工具注册失败即**提前返回**，
+        // 其后所有工具（含 script）全部静默缺失；而唯一的信号只是一条 warn 日志。
+        // 本项目曾因此让 `script` 工具「代码已写、测试全绿、实际从未注册」，
+        // 且 `cncoder_tools tools` 只显示 13 个工具却无人察觉。
+        //
+        // 故这里改为 error!：注册表不完整是**编程错误**，必须显式可见。
         if let Err(e) = registry.register_builtin_tools() {
-            tracing::warn!("内置工具注册失败: {}", e);
+            tracing::error!(
+                "内置工具注册失败（已注册 {} 个，其余工具全部不可用）: {}",
+                registry.count(),
+                e
+            );
         }
         registry
     }

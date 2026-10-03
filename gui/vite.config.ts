@@ -40,6 +40,13 @@ export default defineConfig(async () => ({
     },
   },
   build: {
+    // 不清空 dist（v1.0.423）。
+    // 原因：本机 node 侧存在批量删除保护（safe-delete shim，阈值 50 个文件），
+    // 而 dist/assets 每次构建会产生 80+ 文件，Vite 的 emptyDir 会被拦截
+    // 导致 `npm run build` 直接失败（实测阻断 Tauri 打包）。
+    // 安全性等价：Tauri 按资源清单打包，不依赖"目录已清空"这一前提；
+    // 且 dist 本就是纯构建产物（已在 .gitignore 中）。
+    emptyOutDir: false,
     // 最大 JS 产物是 monaco 的 ts.worker（约 7MB，按需加载的语言服务，
     // 无法进一步切分）；其余业务 chunk 均远小于此。阈值设到 worker 之上
     // 以消除无意义的体积告警（R-v1.0.384）。

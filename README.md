@@ -4,18 +4,19 @@
 >
 > AI 开发框架，支持 GUI 与 CLI 双界面，兼容 Claude Code 插件生态与 MCP 协议。
 
-🟢 **Stable** | 当前版本 `1.0.422`
+🟢 **Stable** | 当前版本 `1.0.423`
 
 ## 主要特性
 
 - **多模型适配**：OpenAI / Anthropic / DeepSeek / 通义千问 / 智谱 / 文心 / MiMo / Ollama / LM Studio / 自定义 OpenAI & Anthropic 端点；支持国内模型开箱即用
-- **Agent Loop 状态机**：4 层上下文压缩管线、检查点/回退、超时熔断、自动重试与指数退避
-- **工具系统**：少而精的内置工具集（文件读写编辑 / 搜索 / 命令执行 / 网络检索 / 后台命令管理 / 任务清单等 13 个核心工具，会话历史与子代理工具按需注册）+ MCP 客户端；工具结果截断可经 `read_tool_result` 分页恢复
+- **Agent Loop 状态机**：分层上下文压缩、检查点/回退、超时熔断、自动重试与指数退避；工具完成后的检查/审计/封顶统一走单一共享实现（`finalize_tool_call`），串行与并行路径不再有两套逻辑
+- **`script` 沙箱脚本**：在受限沙箱内**批量调用其他工具并自行过滤结果**，只有摘要进入模型上下文——N 次调用的模型可见 token 从 O(N × 输出大小) 降为 O(1)，大输出不再先灌满上下文再被截断
+- **工具系统**：14 个内置工具（文件读写编辑 / 双模式搜索 / 命令执行 / 后台命令管理 / 网络检索 / 结果分页恢复 / 任务清单 / 沙箱脚本），会话历史与子代理工具按需注册；`cncoder tools` 可列出实时清单
 - **@ 引用上下文**：`@file:path` / `@symbol:name` / `@docs:keyword` / `@url:url`，进入上下文前自动展开
 - **精确 Token 计数**：词级别 BPE 模拟，ASCII 按词分组、CJK 每字符 1.5 token
-- **安全沙箱**：域名白名单（防 SSRF）、路径防穿越、命令白名单、文件系统隔离与审计日志
+- **安全沙箱**：域名白名单（防 SSRF）、路径防穿越、命令白名单、文件系统隔离与审计日志；**沙箱工具调用回调与模型直调完全相同的权限/审批入口**，不存在旁路
 - **插件生态**：兼容 Claude Code 的 Skills / Hooks / Subagents / Slash Commands（`.claude/`、`.mcp.json`、`AGENTS.md`）
-- **子代理系统**：最多 7 个并行子代理，支持 3 层嵌套派生，每个子代理拥有独立上下文、MCP 实例和权限
+- **子代理系统**：支持多批并行与 3 层嵌套派生，每个子代理拥有独立上下文、MCP 实例和权限
 - **MCP 健康检查**：调用 MCP 工具前自动检查服务器可用性，避免无效调用
 - **原子批量编辑**：`multi_edit` 重构，支持先定位后应用的安全编辑策略
 - **GUI 消息队列**：发送队列支持排队消息，停止功能独立至标签右键菜单
@@ -24,6 +25,47 @@
 - **CLI**：TUI 全屏交互、Headless 模式（CI/CD）、MCP Server 模式、rustyline Tab 补全
 - **GUI 桌面应用**：Tauri + React + Monaco Editor，含文件树、Diff 审查、终端、内联补全、会话历史
 - **Dreaming 引擎**：空闲时从会话中自动提取长期记忆
+
+### 内置工具一览
+
+`script` 之外的主要工具（完整实时清单见 `cncoder tools`）：
+
+| 类别 | 工具 |
+|------|------|
+| 文件系统 | `read_file`（大文件可分段读）、`write_file`、`edit_file`、`search_files`（文件名 glob / 内容 ripgrep 双模式）、`list_directory` |
+| 命令执行 | `run_command`（支持后台运行与超时转后台）、`check_command`、`list_background_commands`、`kill_background_command` |
+| 网络 | `web_search`、`web_fetch` |
+| 结果恢复 | `read_tool_result`（按 `tool_call_id` 分页读取被截断/压缩前的完整结果） |
+| 项目管理 | `todo_write` |
+| 沙箱脚本 | `script` |
+
+> 工具结果超长时会被封顶（512KB 硬上限），但完整原文仍保留在本地，
+> 可用 `read_tool_result` 分页取回，不必重跑原工具。
+
+### `script` 沙箱脚本用法
+
+```rhai
+// 批量读取多个文件，只把摘要交给模型
+let a = tools.invoke("read_file", "{\"path\":\"a.txt\"}");
+let b = tools.invoke("read_file", "{\"path\":\"b.txt\"}");
+
+// 第二轮才可读结果（脚本跑两轮：先登记，后取结果）
+if tools.result(a).contains("重要") {
+    sink.text_line(tools.result(a));
+}
+```
+
+要点：
+
+- `tools.invoke(name, args_json)` **只登记、不执行**，返回序号；真实结果在
+  第二轮用 `tools.result(i)` 读，`tools.ok(i)` 判断成功与否。
+- 输出必须写 `sink.text(...)` / `sink.text_line(...)`（**必须带 `sink.` 前缀**）。
+- 沙箱内**没有**文件系统、网络、进程、环境变量、时间、随机数——能力全部来自
+  显式注入的白名单函数。
+- `tools.invoke` 回调的是**与模型直调完全相同的执行入口**，权限与审批链完整生效。
+- 脚本**不能递归调用自身**（会导致资源上限失效）。
+- 受超时、操作数、调用栈深度、数组/字符串大小与输出预算多重限制。
+
 
 ## 快速开始
 
@@ -91,7 +133,7 @@ cd gui && npx tsc --noEmit
 | `version` | 版本信息 |
 | `completions <shell>` | 生成 Shell 补全脚本 |
 
-交互模式支持 35+ 内置斜杠命令（`/help` 查看），并兼容 `.claude/commands/*.md` 自定义命令。
+交互模式支持 40+ 内置斜杠命令（`/help` 查看完整列表），并兼容 `.claude/commands/*.md` 自定义命令。
 
 ## 兼容性
 
@@ -102,6 +144,7 @@ cd gui && npx tsc --noEmit
 ## 文档
 
 - [变更历史](CHANGELOG.md) — 各版本更新记录
+- [script 工具设计方案](docs/plan-script-tool.md) — 设计取舍、两阶段反向控制流、踩坑与归因更正记录
 
 ## 许可证
 

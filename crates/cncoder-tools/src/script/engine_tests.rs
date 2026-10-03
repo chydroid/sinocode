@@ -338,3 +338,43 @@ fn default_limits_align_with_design_doc() {
         "模型可见输出应为 40 KiB ≈ 10k token"
     );
 }
+
+// ============================================================================
+// 回归：finalize_output 的整数下溢（模型可直接触发的 panic）
+// ============================================================================
+
+/// `max_output_bytes` 很小时（模型传 `max_output_tokens: 1` → 4 字节），
+/// 旧实现 `max_output_bytes - head_budget - 32` 会 **usize 下溢** → panic（debug 下溢出即崩）。
+/// 修前必 panic，修后应安全降级。
+#[test]
+fn finalize_output_tiny_budget_does_not_underflow() {
+    for budget in [0usize, 1, 4, 8, 31, 32, 33, 64] {
+        let limits = ScriptLimits {
+            max_output_bytes: budget,
+            ..Default::default()
+        };
+        let text = "0123456789abcdefghij".repeat(10); // 远大于任何 budget
+        let out = finalize_output(text, &limits);
+        // 不 panic 即核心修复。这里只断言「不超过一个宽松上界」——
+        // 预算 33 时标记本身（32B）就占满，实际输出 92 字节属预期。
+        assert!(
+            out.output.len() <= budget + 64,
+            "budget={} 输出应被压到预算附近，实际 {} 字节",
+            budget,
+            out.output.len()
+        );
+    }
+}
+
+/// 单字符 / 多字节边界：预算小于标记长度时也不能切出乱码。
+#[test]
+fn finalize_output_multibyte_with_tiny_budget_stays_valid_utf8() {
+    let limits = ScriptLimits {
+        max_output_bytes: 4,
+        ..Default::default()
+    };
+    let text = "中文内容".repeat(50);
+    let out = finalize_output(text, &limits);
+    // 输出是 String，构造成功即证明未 panic、未切出非法边界
+    assert!(out.truncated || out.output.len() <= 4);
+}

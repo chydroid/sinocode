@@ -18,7 +18,7 @@
 //!   会让脚本能自己套自己，绕过所有资源上限。故显式拒绝。
 //! - 工具名走 [`is_tool_allowed`] 白名单（拒绝隐藏工具与不存在的工具）。
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rhai::Scope;
 use serde_json::Value;
@@ -40,6 +40,18 @@ pub const SCRIPT_TOOL_NAME: &str = "script";
 /// 本项目在**白名单层**直接拒绝该名字（见 [`execute_script`]），
 /// 此常量仅作文档锚点与将来的深度计数预留。
 const MAX_SCRIPT_NESTING: usize = 0;
+
+/// `max_output_tokens` 换算后字节预算的**下界**（R13-DEP-002）
+///
+/// 低于此值时 `finalize_output` 放不下"省略 N 字节"标记，只能退化为纯截断，
+/// 失去 head/tail 语义。256 字节足够容纳标记并保留两端各若干字符。
+const MIN_OUTPUT_BUDGET_BYTES: usize = 256;
+
+/// `timeout_ms` 下界：过小（如 0）会让 deadline 立即到期，脚本必然被杀
+const MIN_TIMEOUT_MS: u64 = 100;
+
+/// `timeout_ms` 上界：防止模型传入极大值导致脚本几乎无法被中断
+const MAX_TIMEOUT_MS: u64 = 600_000;
 
 /// `script` 工具参数
 #[derive(Debug, Clone)]
@@ -67,17 +79,28 @@ impl ScriptArgs {
             })?
             .to_string();
 
-        let timeout_ms = args
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(ScriptLimits::default().timeout_ms);
-
         // 输出预算按 token → 字节换算（约 4 字节/token，中文偏保守）
+        //
+        // R13-DEP-002：模型可自由传该值，故两道防护缺一不可：
+        // 1. `checked_mul`：debug 下 `t * 4` 溢出即 panic（release 绕成天文数字）；
+        // 2. 下界钳制：预算过小会让 finalize_output 无法表达"省略"语义
+        //    （已在 engine.rs 侧做安全降级，这里再钳一道以保证语义正常）。
         let max_output_bytes = args
             .get("max_output_tokens")
             .and_then(Value::as_u64)
-            .map(|t| (t * 4) as usize)
+            .and_then(|t| t.checked_mul(4))
+            .map(|b| b as usize)
+            .map(|b| b.clamp(MIN_OUTPUT_BUDGET_BYTES, usize::MAX))
             .unwrap_or(ScriptLimits::default().max_output_bytes);
+
+        // 超时同理：0 会让 deadline 立即到期，脚本必然被杀；
+        // 过大的值则让脚本近乎无法被中断，故设上界。
+        let timeout_ms = args
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .filter(|t| *t >= MIN_TIMEOUT_MS)
+            .unwrap_or(ScriptLimits::default().timeout_ms)
+            .min(MAX_TIMEOUT_MS);
 
         let mut limits = ScriptLimits::with_timeout_ms(timeout_ms);
         limits.max_output_bytes = max_output_bytes;
@@ -231,13 +254,30 @@ async fn execute_script_inner(
 /// 不再是「修爆栈」。
 ///
 /// 返回：`Ok(Ok(()))` 成功 / `Ok(Err(msg))` 编译或运行错误 / `Err(_)` 线程 panic。
+///
+/// # R13-DEP-003：外层看门狗（防止 blocking 线程被永久占住）
+///
+/// rhai 自身的熔断（`on_progress` + `max_operations`）只覆盖**求值阶段**。
+/// 但本函数末尾的 `join()` 是**无期限阻塞等待**：若线程卡在求值之外的地方
+/// （如 runtime 构建异常、future 死锁），`spawn_blocking` 的线程会被**永久占住**。
+/// tokio blocking 池默认上限 512 个线程 —— 反复调用 script 即可耗尽，
+/// 之后所有 `spawn_blocking`（含其他工具）都会排队卡死。
+///
+/// 故在 `await` 侧加一层看门狗：超时即返回错误，**不**等待 join 完成。
+/// 残余的线程可能仍会跑完并自行退出（它不持有任何需要回收的资源，
+/// 全部产出都已写进 `tools` / `sink` 这两个 `Arc` 槽）。
 async fn run_pass(
     code: String,
     limits: ScriptLimits,
     tools: ScriptTools,
     sink: OutputSink,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    // 看门狗预算 = 脚本自身预算 + 编译/启动余量，再加 1s 宽限。
+    // 只比脚本 deadline 稍长，故不会误杀正常脚本（正常脚本会先自行结束）。
+    let timeout_ms = limits.timeout_ms;
+    let watchdog = Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(1));
+
+    let fut = tokio::task::spawn_blocking(move || {
         // 16MiB：rhai 深递归/超限时优先爆这条专用线程的栈
         std::thread::Builder::new()
             .name("cncoder-script".to_string())
@@ -272,11 +312,20 @@ async fn run_pass(
             .map_err(|e| format!("创建脚本线程失败: {}", e))?
             .join()
             .map_err(|_| "脚本线程 panic".to_string())?
-    })
-    .await
-    // spawn_blocking 返回 Result<T, JoinError>，其中 T 是线程闭包的返回值：
-    // Ok(Ok(())) = 成功，Ok(Err(msg)) = 编译/运行错误，Err = 线程 panic。
-    .map_err(|e| format!("脚本执行线程异常: {}", e))?
+    });
+
+    // R13-DEP-003：看门狗 —— 不无限期等待 join()，避免占死 blocking 线程。
+    match tokio::time::timeout(watchdog, fut).await {
+        Ok(res) => {
+            // spawn_blocking 返回 Result<T, JoinError>，其中 T 是线程闭包的返回值：
+            // Ok(Ok(())) = 成功，Ok(Err(msg)) = 编译/运行错误，Err = 线程 panic。
+            res.map_err(|e| format!("脚本执行线程异常: {}", e))?
+        }
+        Err(_) => Err(format!(
+            "脚本执行超时（上限 {}ms），已中止等待",
+            timeout_ms
+        )),
+    }
 }
 
 /// 按登记顺序执行工具调用

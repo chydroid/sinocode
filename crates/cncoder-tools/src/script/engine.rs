@@ -268,6 +268,24 @@ const TIMEOUT_TOKEN: &str = "__cncoder_script_timeout__";
 /// 把脚本返回值/输出转换为进入模型上下文的文本，并施加输出预算
 ///
 /// 对齐 pi 的语义：超长时保留首尾，中间以省略标记替代，并落盘完整内容。
+///
+/// # R13-DEP-002：预算过小不得 panic（**模型可直接触发**）
+///
+/// 模型可自由传 `max_output_tokens`（`host.rs::from_json` 直接 `t * 4`），
+/// 于是 `max_output_bytes` 可以任意小——`max_output_tokens: 1` → 4 字节。
+/// 旧实现的三处减法在预算小于标记长度时全部会 **usize 下溢**：
+///
+/// ```text
+/// engine.rs:284  max_output_bytes - head_budget - 32   ← 下溢
+/// engine.rs:289  text.len() - tail_budget              ← 下溢
+/// engine.rs:294  text.len() - head_end - (...)         ← 下溢
+/// ```
+///
+/// debug 构建下溢即 panic（`attempt to subtract with overflow`），
+/// release 下会绕成天文数字并触发切片越界 panic —— 两种都是**进程崩溃**。
+///
+/// 修法：预算小到放不下标记时**退化为纯截断**（不做 head/tail 拼接），
+/// 语义仍然正确（有损但安全），且全程使用饱和运算。
 pub fn finalize_output(text: String, limits: &ScriptLimits) -> ScriptOutcome {
     let mut outcome = ScriptOutcome {
         elapsed_ms: 0,
@@ -279,19 +297,46 @@ pub fn finalize_output(text: String, limits: &ScriptLimits) -> ScriptOutcome {
         return outcome;
     }
 
+    // 标记本身的字节数（含两侧换行）
+    const MARKER_OVERHEAD: usize = 32;
+
+    // 预算连标记都放不下 → 退化为纯截断，避免任何减法下溢
+    if limits.max_output_bytes <= MARKER_OVERHEAD {
+        let end = floor_char_boundary(&text, limits.max_output_bytes);
+        outcome.truncated = true;
+        outcome.output = text[..end].to_string();
+        return outcome;
+    }
+
     // 超限：保留首尾各一半，中间以标记替代（对齐 pi 的 head/tail 保留策略）
+    // 用 saturating_sub：此处 max_output_bytes > 32，但 head_budget 仍需防下溢
     let head_budget = limits.max_output_bytes / 2;
-    let tail_budget = limits.max_output_bytes - head_budget - 32; // 32 字节留给标记
+    let tail_budget = limits
+        .max_output_bytes
+        .saturating_sub(head_budget)
+        .saturating_sub(MARKER_OVERHEAD);
 
     let mut out = String::with_capacity(limits.max_output_bytes);
     // 回退到字符边界，避免切出乱码
     let head_end = floor_char_boundary(&text, head_budget);
-    let tail_start = ceil_char_boundary(&text, text.len() - tail_budget);
+    // tail_budget 可能为 0（预算刚过 32），此时 tail_start == text.len()
+    let tail_start = ceil_char_boundary(&text, text.len().saturating_sub(tail_budget));
+
+    // head/tail 不得交叠，否则会重复输出同一段内容
+    if head_end > tail_start {
+        outcome.truncated = true;
+        outcome.output = text[..floor_char_boundary(&text, limits.max_output_bytes)].to_string();
+        return outcome;
+    }
 
     out.push_str(&text[..head_end]);
+    let omitted = text
+        .len()
+        .saturating_sub(head_end)
+        .saturating_sub(text.len().saturating_sub(tail_start));
     out.push_str(&format!(
         "\n\n… [省略 {} 字节；完整内容可用 read_tool_result 读取] …\n\n",
-        text.len() - head_end - (text.len() - tail_start)
+        omitted
     ));
     out.push_str(&text[tail_start..]);
 

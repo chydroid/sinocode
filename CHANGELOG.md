@@ -1,3 +1,109 @@
+## [CLI/GUI 1.0.423] - 2026-10-03
+
+### Summary of changes
+
+- **新增 `script` 工具：让模型在沙箱内批量调工具、过滤结果，只把摘要交给模型**
+  （移植 pi `codemode` 的**思想**，实现栈按 Rust 重构，不移植 QuickJS）。
+
+  **解决的问题**：本项目原先只有「事后」封顶（`guard_context_overflow` /
+  `cap_tool_output_for_history`）——模型先看到 50KB `grep` 结果，再被告知"已截断"，
+  真正的信息在截断处丢失。`script` 把过滤/聚合放进**沙箱内**，模型只接收结果：
+
+  | 指标 | 现状 | 本版之后 |
+  |---|---|---|
+  | N 次工具调用的模型可见 token | 累加，O(N × 输出大小) | **O(1)**，脚本内聚合 |
+  | 模型需自行处理的大输出 | 全部 | 0（沙箱内过滤） |
+  | 多工具并发 | 模型发 N 轮 tool_call | 一轮 |
+
+  **安全模型不依赖"沙箱能拦住什么"，而依赖"我们注入了什么"** —— rhai 默认无
+  文件/网络/进程/环境变量，能力全靠白名单注入。`tools.invoke` 回调**同一个**
+  `ToolExecutor::execute` 入口（不新建旁路），故权限/审批链完整生效。
+
+  工具描述已写入 schema / `system_prompt_snippet` / `usage_guidelines`。
+
+### 复查本轮代码时发现并修复的缺陷
+
+发布前的自查又挖出 4 个问题，其中 **R13-DEP-004 性质最严重**。
+
+- **R13-DEP-004：`script` 工具从未真正注册（静默失败）**
+  上一版的注册代码被误插入 `register_subagent_tools`（依赖 GUI 注入，CLI/server
+  永不调用）而非 `register_builtin_tools`。后果是**代码已写、67 个测试全绿，
+  但 `cncoder tools` 只显示 13 个工具，模型根本看不到 `script`**。
+
+  之所以无人发现：`ToolRegistry::default()` 对注册失败只打一条 `warn!`，
+  而 `register_builtin_tools` 用 `?` 串联，任一失败即**提前返回**，其后所有工具
+  全部静默缺失。已把该日志升级为 `error!` 并在消息里带上已注册数量，
+  同时补上「默认注册表必须含 script」的回归测试。
+
+- **R13-DEP-002：模型可控参数导致 panic（进程崩溃）**
+  - `max_output_tokens: 1` → 预算 4 字节 → `finalize_output` 内
+    `max_output_bytes - head_budget - 32` **usize 下溢** → debug 下 panic、
+    release 下切片越界 panic。实测复现：`attempt to subtract with overflow`。
+    修法：预算放不下标记时退化为纯截断，全程饱和运算。
+  - `t * 4` 未做溢出检查：debug 下大 `t` 直接 panic。改用 `checked_mul`。
+  - 补下界/上界钳制（预算 ≥256B，超时 100ms–600s），防 0 值等边界输入。
+- **R13-DEP-003：`script` 可能永久占死 tokio blocking 线程**
+  rhai 的熔断只覆盖求值阶段，而 `run_pass` 末尾的 `join()` 是**无期限阻塞**。
+  blocking 池默认上限 512，反复调用即可耗尽，之后所有 `spawn_blocking`
+  （含其他工具）都会排队卡死。已在 `await` 侧加看门狗（脚本预算 +1s 宽限），
+  超时即返回错误，不等 join。
+
+  上述三项均由**先写失败测试再修**的方式确认，共新增 8 个回归测试。
+
+- **R13-DEEP-004：修复 `resolve_path` 无限自递归（进程级崩溃，根因不在 script）**
+  排查上一轮 `script` 测试爆栈时发现，**真凶与 script 无关**：
+  `working_dir` 退化为空（`"."` 经 `normalize_path` 得空 root）时，
+  `path_lexically_within(abs, "")` 空真返回 `true` → `abs.strip_prefix("")`
+  **原样返回同一绝对路径** → `resolve_path` 带着完全相同的参数递归调用自己 →
+  永不终止 → 爆栈，**整个进程崩溃**。
+
+  **生产可达**：`gui/src-tauri/src/lib.rs` 在 `project_root` 未配置（首启）时
+  回退为 `"."`。任何走 `read_file` 绝对路径的调用都会触发。
+
+  修复：递归前断言「strip 后不再是绝对路径」，否则明确报错。
+  **注意**：`path_lexically_within` 的空真行为**刻意保留**——改为 `false`
+  会误伤「未配置项目根时使用相对路径」这一首启正常路径（有回归测试为证）。
+
+  3 个回归测试钉死行为（修前爆栈杀进程，修后快速返回 `Err`）。
+
+- **修复两个被爆栈掩盖的 `script` 缺陷**（爆栈会掩盖下游所有问题，
+  修好崩溃后必须重跑全量，否则会把"不崩了"误当"对了"）：
+  - `take_calls` 是 `clone` 而非 `drain` → 两轮求值时第二轮 `invoke` 序号
+    整体后移，`tools.result(N)` 越界，**所有**两阶段用例失败。改 `std::mem::take`。
+  - 两轮共用一个 `OutputSink` → 输出被追加两次。第一轮 `results` 未就绪，
+    其输出本就是假的。改两轮各用独立 sink。
+
+- **R13-DEP-001：修复引入 `rhai` 带来的连带编译失败**
+  `rhai` → `smartstring` 的 `impl Add<SmartString> for String` 参与 `Add` 候选解析，
+  使既有测试中的 `String + &String` 不再匹配（E0277）。3 处改用 `.as_str()`。
+  **教训**：新增传递依赖后必须编译**全工作区**，
+  只测自己改的 crate 不足以发现这类破坏。
+
+- **移除 `crates/cncoder-core/src/update_core.rs`**（945 行死子系统）。
+  零引用验证后删除：`UpdateManager` / `GitHubAsset` / `GitHubRelease` /
+  `UpdateEstimate` 全仓 0 引用；`selfdev.rs` 的 `UpdateConfig` 是**枚举变体**，
+  与本 struct 只是同名不同物；`UpdateCheckResult` 的引用全在 `gui/src-tauri`
+  （其自带独立定义）。实际生效的更新实现是 `cncoder-cli/src/updater.rs`。
+
+### 归因更正（避免后人重蹈）
+
+`executor.rs` 三处 `Box::pin` 的注释曾写"修栈溢出"。**该归因是错的**，
+实测：`execute_inner` future 仅 **3,664 字节**；换 **64MiB 线程仍溢出**；
+入口深度计数为 **1**。boxing 的真实理由是**类型递归的硬性要求**
+（不 boxing 编译不过），与栈无关。注释已同步更正。
+
+### 排障方法论（两条反直觉教训）
+
+1. **「计数器没打印」不能作为证据** —— Rust 测试框架捕获 stdout，
+   进程被爆栈直接杀死时缓冲全丢。改用 `write + flush` **落盘**后立刻看到真相。
+2. **加大栈无效时去量 `size_of`** —— 3,664 字节这个数字一次性否定了
+   "状态机太大撑爆栈"这个看起来最可信的假设。
+3. **「测试全绿」不等于「功能可用」** —— R13-DEP-004 中 67 个测试全绿，
+   而工具从未注册。**交付前必须从产品入口（CLI/GUI）外部验证一次**，
+   单元测试只覆盖你直接调用的东西。
+
+---
+
 ## [CLI/GUI 1.0.422] - 2026-10-03
 
 ### Summary of changes
