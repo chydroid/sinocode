@@ -1,3 +1,77 @@
+## [CLI/GUI 1.0.422] - 2026-10-03
+
+### Summary of changes
+
+- **Phase B：消除 `step_execute` 内串/并行双路径的后处理重复**。承接 v1.0.417（Phase A 补漏），
+  本版不再"补漏"，而是改结构——让工具完成后的每项检查**只有一处实现**。
+
+  **1) 实测不对称清单（动手前逐项核对，未假设两侧已一致）**。按"每处不同先判断它在该场景下
+  是否正确"的原则处置，结果分三类：
+
+  | 不对称项 | 处置 |
+  |---|---|
+  | E2 连续失败计数 / E2 limit 检查 | **合并**（历史上被并行侧漏修 3 次 + 2 次） |
+  | E3 token 审计 | **合并**（历史上被漏修 2 次） |
+  | file_activity 记录、软中断注入 | **合并**（历史上各漏修 1 次） |
+  | ToolCallFinished / ToolExecuted 事件配对 | **合并** |
+  | 失败方案记录（failed_approaches） | **合并** |
+  | B2 指纹去重 + store_tool_result | **合并** |
+  | 断路器计数、防幻觉失速计数、循环检测签名 | **合并** |
+  | **上下文封顶（guard_context_overflow / cap_tool_output_for_history / 截断恢复提示）** | **合并**——此前**只存在于串行侧**。并发组恰是 `read_file` / `grep` / `web_fetch` 这类大输出工具的归宿，不封顶等于并发轮次缺失预算保护 |
+  | **连续失败上限的措辞与事件** | **统一到串行侧口径**（仓库内 4 处用它、2 处用另一套），并停止向事件流额外发 `Error`——同一条件此前两侧给前端两种不同呈现 |
+  | 锚点回读 / 后台看护 / auto_review 门槛 / 写操作前检查点 | **判定为"仅单侧需要"**，加注释写明理由与升级条件 |
+  | `parallelism_budget::record_tool_result` | **判定为"仅并发侧需要"**（串行路径不参与并行度自适应，属调度职责而非后处理），留并发分支并加注释 |
+
+  **2) 新增共享实现 `AgentLoop::finalize_tool_call`**（`step_execute` 的 Phase 3），
+  两个分支退化为只负责"怎么调度"的薄封装——与本项目既有的 `process_tool_calls`
+  （Phase 1 守卫 / Phase 2 纯调度 / Phase 3 单一共享后处理）形态对齐，对标 Pi 的
+  `executeToolCallsSequential` / `executeToolCallsParallel` + 共享 `finalizeExecutedToolCall`。
+  方法内**不含任何"串行/并行"分支**：原先只存在于串行侧的判定条件全部改由**工具身份
+  或工具自身产物**驱动（`is_anchor_reread_tool` / `is_file_edit_tool` /
+  `MUTATING_TOOL_NAMES` / `background_id.is_some()`），因此它们对并发组成员恒为假。
+  这**不是把不可达代码硬塞进并发侧**——实现份数由 1 变 1（串行侧那份整体平移进共享
+  方法），可达性未变，并发路径未新增任何分支。该不变量仍由
+  `test_write_tools_are_never_parallelizable` 固化为可执行断言。
+
+  **3) 行数**：**`step_execute` 由 1,733 行降至 955 行（−778，−44.9%）**。
+
+  **4) 处置结果显式化**：新增 `FinalizeOutcome`（`Continue` / `PermissionDeferred` /
+  `LimitReached`），把原先散落在两个分支里的 `break` / `continue` 决策收敛为返回值。
+  其中 `PermissionDeferred` 最易被误当 `Continue`——它**不产出 tool_result**，
+  误判会让审批流丢配对的 tool_result（API 400 的直接来源），故单独立义并加测试锁定。
+
+- **测试**（新增 4 个）：
+  - `test_finalize_tool_call_is_identical_for_both_paths`：**本轮核心属性**。对同一工具
+    调用以"并发组"与"串行组"各驱动一次共享后处理（两次调用的所有工具身份类判定取值
+    完全相同），逐项比对 12 类可观测状态（tool_result、E2 计数、防幻觉失速键与计数、
+    循环检测签名、I4 已执行记录、B2 指纹表、失败方案、auto_review 门槛、E3 token 审计、
+    断路器状态、file_activity）。这把"两类路径产出一致"从注释承诺变成可执行断言。
+  - `test_both_paths_cap_oversized_tool_output`：锁定并发侧补齐上下文封顶
+  - `test_finalize_permission_denial_defers_without_tool_result`：权限拒绝不得写 tool_result
+  - `test_finalize_recoverable_error_continues_with_tool_result`：与上一条严格区分
+
+  上述等价性测试用**不同 session_id** 驱动两个 agent——`file_activity` 是进程级全局
+  注册表，同 session 会让两侧快照互相污染、断言退化为恒真；并额外断言该记录非空，
+  确保比对的不是两个空集。
+
+- **验证**：`cargo test -p cncoder-core --lib` **1923 passed; 1 failed**，
+  唯一失败为 `test_p01_prepare_request_passing_gate`——与 v1.0.421 基线
+  （1919 passed; 1 failed）**同一个既有失败**（`os error 231` Windows 管道句柄耗尽，
+  纯环境问题，v1.0.415 起即存在），非本轮引入。本轮净增 4 个测试全部通过。
+  计划中点名的四个事件配对测试
+  （`test_run_tool_call_invalid_json_pairs_finished`、
+  `test_process_tool_calls_pairs_finished_for_exec`、
+  `test_concurrent_turn_publishes_tool_started_and_completed`、
+  `test_write_tools_are_never_parallelizable`）全部通过。
+  `cargo clippy -p cncoder-core --all-targets` 零警告。
+
+- **护栏遵守**：未改 `process_tool_calls`；未改 `context.rs` / `compaction_*.rs` /
+  `oversized_compaction.rs` / `token_counter.rs`（仅**调用**既有封顶函数，未改其实现）；
+  未改 `run()`；未改 `is_parallelizable` 判定口径；未放宽/收紧任何 `parallelizable`
+  标记；未把 Phase A 判定不可达的能力硬塞进并发侧；未全仓 `cargo fmt`
+  （仅格式化本轮改动区域——基线 `agent.rs` 本身有 9 处既有未格式化区域，
+  本轮前后数量一致，未借机改动无关代码）。
+
 ## [CLI/GUI 1.0.421] - 2026-10-02
 
 ### Summary of changes

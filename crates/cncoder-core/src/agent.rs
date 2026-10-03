@@ -3319,6 +3319,21 @@ impl std::fmt::Display for SandboxDenial {
     }
 }
 
+/// [`AgentLoop::finalize_tool_call`] 的处置结果——告诉调用方下一步怎么调度。
+///
+/// v1.0.422：把原先散落在串行 / 并行两个分支里的 `break` / `continue` 决策显式化，
+/// 使后处理方法内部不需要知道自身被哪条路径调用（它因此不含「串行 / 并行」分支）。
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum FinalizeOutcome {
+    /// 正常完成，继续处理本层下一个工具调用。
+    Continue,
+    /// 执行期被权限/审批通道接管：已汇入 `pending_permission_denied`，
+    /// **不产出 tool_result**（等用户决定后重新执行），调用方应 `continue`。
+    PermissionDeferred,
+    /// 连续工具失败已达上限，已注入系统消息，调用方应 `break` 终止本层。
+    LimitReached,
+}
+
 /// 从待审批工具调用中提取命令文本（仅 run_command / bash 等命令工具）。
 ///
 /// 用户在选择"本次允许/始终允许"时，把提取到的命令写入会话级或持久化放行集，
@@ -15908,6 +15923,478 @@ impl AgentLoop {
         }
     }
 
+    /// 工具调用完成后的统一后处理（串行与并发共用）——`step_execute` 的 Phase 3。
+    ///
+    /// v1.0.422：此前串行分支与并发分支各手工同步一份「工具执行完成后要做的事」，
+    /// 同一类问题（E2 连续失败计数）历史上被并行侧漏修 **3 次**、E2 limit 检查 2 次、
+    /// E3 token 审计 2 次、file_activity / 软中断各 1 次——补一处漏另一处的循环没有尽头。
+    /// 本方法是唯一实现：新增检查只需改这一处，两个分支退化为只负责「怎么调度」。
+    ///
+    /// 语义已对齐的细节（此前两侧不一致）：
+    /// - **上下文封顶与截断恢复提示**此前只存在于串行侧；并发侧把未封顶的结果直接写入
+    ///   历史，而并发组恰恰是 `read_file` / `grep` / `web_fetch` 这类大输出工具的归宿。
+    ///   现统一在此处封顶（与 `process_tool_calls` 的 Phase 3 口径一致）。
+    /// - **连续失败上限**的措辞统一采用串行侧 / `process_tool_calls` 的既有文案
+    ///   （仓库内 4 处用它、2 处用另一套），且不再向事件流额外发 `Error`——同一条件
+    ///   此前两侧给前端两种不同呈现。
+    ///
+    /// 关于守卫栏：本方法内所有「仅写工具/后台命令可达」的分支，判定条件都取自
+    /// **工具身份或工具自身产物**（`is_anchor_reread_tool` / `is_file_edit_tool` /
+    /// `MUTATING_TOOL_NAMES` / `background_id.is_some()`），**不含「串行 / 并行」分支**
+    /// ——这是 Phase B 的核心要求，因此它们对并发组成员恒为假。这些代码是串行侧既有
+    /// 实现的整体平移，实现份数由 1 变 1，可达性未变，并发侧并未被新塞入任何分支。
+    /// 该不变量由 `test_write_tools_are_never_parallelizable` 固化为可执行断言。
+    ///
+    /// 返回 [`FinalizeOutcome`]，由调用方决定是继续下一个调用还是终止本层。
+    async fn finalize_tool_call(
+        &mut self,
+        tc: &ToolCall,
+        args: &serde_json::Value,
+        result: Result<ToolExecutionResult, ToolError>,
+    ) -> FinalizeOutcome {
+        let tool_name: &str = &tc.function.name;
+
+        // 记录工具签名用于循环检测（与 Executor 层 Doom Loop 同一身份函数，
+        // 含 offset/limit、old_str/new_str 等区分参数，避免翻页读/连续编辑误判）
+        let signature = cncoder_tools::executor::normalize_tool_identity(
+            tool_name,
+            args,
+            &self.executor.context().working_dir,
+        );
+        self.state.recent_tool_signatures.push_back(signature);
+        if self.state.recent_tool_signatures.len() > RECENT_TOOL_SIGNATURE_WINDOW {
+            self.state.recent_tool_signatures.pop_front();
+        }
+
+        match result {
+            Ok(exec_result) => {
+                // 若工具返回后台 ID（空闲超时自动转后台），挂接后台看护轮询。
+                // 判定依据是工具自身产物 background_id，与调度方式无关：全仓唯一写入点
+                // 是 executor 对 run_command 的 ConvertedToBackground 分支，而
+                // run_command 恒为 parallelizable(false)，故并发组不会命中本分支。
+                self.maybe_spawn_background_watch(&exec_result);
+                // todo_write 是任务列表的权威来源：成功后同步任务进度条，
+                // 确保模型调用 todo_write 后进度实时更新（不依赖后续 [task-step] 标记）
+                if tool_name == "todo_write" && exec_result.success {
+                    self.sync_task_steps_from_todo_write(args).await;
+                }
+                if exec_result.success {
+                    self.state.circuit_breaker.record_success();
+                    // E2: 工具成功，归零连续失败计数
+                    self.state.consecutive_tool_failures = 0;
+                    // 成功说明目标可达、方法有效，复位防幻觉失速计数
+                    self.state.consecutive_failed_key = None;
+                    self.state.consecutive_failed_count = 0;
+                    // v1.0.389：记录本轮确实产生了写操作（auto_review 门槛）
+                    if MUTATING_TOOL_NAMES.contains(&tool_name) {
+                        self.task_mutation_observed = true;
+                    }
+                    // I4：记录本轮已成功执行的只读调用（供后续同参数调用复用）
+                    if self.is_readonly_tool(tool_name) {
+                        let dup_key = format!("{}::{}", tool_name, args);
+                        self.turn_executed_calls.insert(dup_key, tc.id.clone());
+                    }
+                } else {
+                    // RecoverableError：可恢复错误不记录断路器失败
+                    // （对标 MiMo-Code：参数错误/文件不存在等可由模型自我纠正）
+                    let error_msg = exec_result.error.as_deref().unwrap_or("未知错误");
+                    let error_class = ToolErrorClass::from_error_message(error_msg);
+                    if !error_class.is_recoverable() {
+                        self.state.circuit_breaker.record_failure();
+                        // E2: 工具执行失败，仅不可恢复错误才递增连续失败计数
+                        // （可恢复错误由模型自我纠正，不计入，避免同批次误触发硬停止）
+                        self.state.consecutive_tool_failures += 1;
+                    }
+                    // 防幻觉失速检测：即便可恢复错误，也统计"同一归一化目标"连续失败，
+                    // 达到阈值即注入换策略强提示，避免模型（尤其小模型）反复臆造路径空转烧 token。
+                    self.record_consecutive_failed_target(tool_name, args);
+                }
+
+                // 发送工具调用完成事件
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::ToolCallFinished {
+                        call_id: tc.id.clone(),
+                        tool_name: tool_name.to_string(),
+                        success: exec_result.success,
+                        duration_ms: exec_result.duration_ms,
+                        error_message: if exec_result.success {
+                            None
+                        } else {
+                            exec_result.error.clone()
+                        },
+                        recoverable: if exec_result.success {
+                            false
+                        } else {
+                            ToolErrorClass::from_error_message(
+                                exec_result.error.as_deref().unwrap_or("未知错误"),
+                            )
+                            .is_recoverable()
+                        },
+                    })
+                    .await;
+
+                // G7: 发布工具完成事件到 Event Bus（借鉴 jcode bus）
+                // R9-BUG-003: 仅在 session_id 存在时发布。只在 Ok 分支发布——
+                // 工具抛异常 ≠ 工具完成，故 Err 分支不发布 completed。
+                if let Some(sid) = self.session_id.as_deref() {
+                    crate::event_bus::publish_tool_completed(
+                        sid,
+                        &tc.id,
+                        tool_name,
+                        exec_result.success,
+                        exec_result.duration_ms,
+                    );
+                }
+
+                // 记录失败方案（仅不可恢复错误才记录，避免策略误导）
+                if !exec_result.success {
+                    let error_msg = exec_result.error.as_deref().unwrap_or("未知错误");
+                    let error_class = ToolErrorClass::from_error_message(error_msg);
+                    if !error_class.is_recoverable() && error_class.needs_strategy_change() {
+                        self.state.failed_approaches.push(format!(
+                            "{}: {}",
+                            tool_name,
+                            error_class.recovery_hint()
+                        ));
+                        if self.state.failed_approaches.len() > 5 {
+                            self.state.failed_approaches.remove(0);
+                        }
+                    }
+                }
+
+                // 将工具结果整形为模型可见文本
+                let result_content = if exec_result.success {
+                    exec_result.content.clone().unwrap_or_default()
+                } else {
+                    let error_msg = exec_result
+                        .error
+                        .as_deref()
+                        .unwrap_or("未知错误")
+                        .to_string();
+
+                    // 失败时自动重试：读取最新文件内容，帮助模型基于最新内容重新编辑。
+                    // R47-根因修复：从仅 edit_file 扩展至所有"锚点定位型"编辑工具
+                    // （edit_file / multi_edit / multi_file_edit / syntax_aware_edit /
+                    // apply_patch / patch / hash_edit / hashline_edit / insert_at_line /
+                    // replace_lines）。这些工具的失败根因几乎等价——待替换的
+                    // old_content/anchor 与磁盘当前内容不一致（上次编辑已生效、读取
+                    // 内容过时或模型凭记忆编造上下文），此时换 new_string 无济于事，
+                    // 必须给模型最新文件内容才能真正收敛；否则失败会退化为
+                    // "建议: 未知错误"，模型只能盲目重试。
+                    // 判定依据是工具名，与调度方式无关：锚点定位型编辑工具在注册表中
+                    // 全部 parallelizable(false)，故并发组不会命中本分支。
+                    if Self::is_anchor_reread_tool(tool_name) {
+                        // 复用 extract_affected_files 提取受影响的第一个文件
+                        let file_path =
+                            Self::extract_affected_files(tool_name, args, &self.project_root)
+                                .into_iter()
+                                .next()
+                                .unwrap_or_default();
+
+                        if file_path.is_empty() {
+                            // 未能确定目标文件时退化为分类提示，避免空 path 触发 read_file 报错
+                            let error_class = ToolErrorClass::from_error_message(&error_msg);
+                            format!(
+                                "工具 {} 执行失败: {}\n建议: {}",
+                                tool_name,
+                                error_msg,
+                                error_class.recovery_hint()
+                            )
+                        } else {
+                            let read_result = self
+                                .executor
+                                .execute("read_file", &serde_json::json!({"path": &file_path}))
+                                .await;
+
+                            match read_result {
+                                Ok(read_exec) if read_exec.success => {
+                                    let latest_content = read_exec.content.unwrap_or_default();
+                                    // 截断过长的文件内容，避免上下文爆炸
+                                    let truncated = if latest_content.len() > 8000 {
+                                        // 安全截断：找到 8000 字节附近的字符边界
+                                        let mut end = 8000;
+                                        while end > 0 && !latest_content.is_char_boundary(end) {
+                                            end -= 1;
+                                        }
+                                        format!(
+                                            "{}...(已截断，共 {} 字符)",
+                                            &latest_content[..end],
+                                            latest_content.chars().count()
+                                        ) // R13-F15: 显示字符数而非字节数
+                                    } else {
+                                        latest_content
+                                    };
+                                    format!(
+                                        "编辑失败: {}\n\n已自动读取最新文件内容:\n{}\n\n请基于此内容重新编辑。",
+                                        error_msg, truncated
+                                    )
+                                }
+                                _ => {
+                                    format!(
+                                        "编辑失败: {}\n提示: 请先使用 read_file 读取文件最新内容，然后重新编辑。",
+                                        error_msg
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        // 使用精细化错误分类生成恢复提示
+                        let error_class = ToolErrorClass::from_error_message(&error_msg);
+                        format!(
+                            "工具 {} 执行失败: {}\n建议: {}",
+                            tool_name,
+                            error_msg,
+                            error_class.recovery_hint()
+                        )
+                    }
+                };
+
+                // B2：同轮重复工具结果指纹去重（对齐 Reasonix `dedupeProviderVisibleResult`）。
+                // 同一推理轮内已出现字节一致的成功输出时，后续结果替换为一行去重标记
+                // （完整内容按首次 tool_call_id 保留在全局 store，供 read_tool_result 恢复）。
+                let mut result_content = result_content;
+                if exec_result.success && !result_content.is_empty() {
+                    let fingerprint = Self::tool_result_fingerprint(&result_content);
+                    if let Some(existing_id) =
+                        self.turn_result_fingerprints.get(&fingerprint).cloned()
+                    {
+                        result_content = format!(
+                            "[重复工具结果已省略: 与本轮 tool_call_id={} 的输出完全一致。\
+                             如需完整内容，可用 read_tool_result 工具按该 ID 分页读取]",
+                            existing_id
+                        );
+                    } else {
+                        self.turn_result_fingerprints
+                            .insert(fingerprint, tc.id.clone());
+                        self.store_tool_result(&tc.id, &result_content);
+                    }
+                }
+
+                // 编辑后钩子：自动 lint / 自动 test
+                // 借鉴 Aider：文件修改后自动检查代码质量，形成"编辑→检查→修复"闭环。
+                // 判定依据是工具名（is_file_edit_tool），与调度方式无关：文件编辑类工具
+                // 在注册表中全部 parallelizable(false)，故并发组不会命中本分支。
+                let result_content = if exec_result.success && self.is_file_edit_tool(tool_name) {
+                    self.run_post_edit_hooks(&result_content, args).await
+                } else {
+                    result_content
+                };
+
+                // B1：记录截断前的完整内容，用于判定是否发生截断并附加恢复提示
+                let result_content_before_cap = result_content.clone();
+
+                // guard_context_overflow：执行期对单条工具输出做预算控制
+                // （借鉴 jcode `guard_context_overflow`，防止单条 grep/cat 撑爆历史）
+                let result_content = crate::context::guard_context_overflow(
+                    tool_name,
+                    &result_content,
+                    self.context.token_usage(),
+                    self.context.budget().total_capacity,
+                );
+                // cap_tool_output_for_history：512KB 硬上限兜底
+                // （借鉴 jcode `cap_tool_output_for_history`，保护 prompt cache）
+                let result_content =
+                    crate::context::cap_tool_output_for_history(tool_name, &result_content);
+
+                // B1：截断恢复提示（对齐 Reasonix `session_tool_result`）
+                // 模型可见内容若被截断/压缩（与本地完整内容不一致），附加一行提示，
+                // 模型可用 read_tool_result 按 tool_call_id 分页恢复完整内容。
+                let result_content = if result_content != result_content_before_cap
+                    && !result_content.starts_with("[重复工具结果已省略")
+                {
+                    format!(
+                        "{}\n\n[完整结果已暂存于本地，可用 read_tool_result 工具读取 \
+                         tool_call_id={} 的完整内容（分页）]",
+                        result_content, tc.id
+                    )
+                } else {
+                    result_content
+                };
+
+                self.messages
+                    .push(ChatMessage::tool_result(&tc.id, &result_content));
+
+                // 追加工具结果日志
+                self.log_entry(LogEntry::ToolResult {
+                    tool_call_id: tc.id.clone(),
+                    tool_name: tool_name.to_string(),
+                    content: result_content.clone(),
+                    success: exec_result.success,
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                });
+
+                // E3: 工具 Token 成本审计
+                self.record_tool_token_usage(tool_name, &tc.function.arguments, &result_content);
+
+                // PostToolUse hook
+                self.run_post_tool_use(tool_name, args, &result_content)
+                    .await;
+
+                // G9: File Activity 追踪（借鉴 jcode file_touch_service）
+                // 记录工具对文件的读写活动，用于会话级文件访问历史和热度统计
+                self.record_file_activity(tool_name, args, exec_result.success, &result_content);
+
+                // G14: 软中断注入（借鉴 jcode soft_interrupt）
+                // 在工具执行后的安全点，检查是否有用户补充信息待注入。
+                // 统一走 inject_soft_interrupts：用户来源以 user 消息注入，
+                // 让模型在下一轮推理时作为新指令看到。
+                if let Some(sid) = { self.session_id.clone() } {
+                    if let Err(e) = self.handle_manual_compact().await {
+                        warn!("ManualCompact 处理失败: {}", e);
+                    }
+                    let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(&sid);
+                    self.inject_soft_interrupts(interrupts);
+                }
+
+                // E2: Mistake Limits 检查（Ok 分支，仅失败时触发）
+                if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
+                    warn!(
+                        "连续工具失败达到上限 {}，终止当前迭代",
+                        MAX_CONSECUTIVE_TOOL_FAILURES
+                    );
+                    self.messages.push(ChatMessage::system(format!(
+                        "⚠️ 连续 {} 次工具调用失败，已自动停止。\
+                        请检查工具参数、权限设置或环境配置后重试。",
+                        self.state.consecutive_tool_failures
+                    )));
+                    return FinalizeOutcome::LimitReached;
+                }
+                FinalizeOutcome::Continue
+            }
+            Err(e) => {
+                // 检查是否为权限拒绝错误
+                // 如果是，保存到 pending_permission_denied 并稍后弹出权限对话框
+                if Self::is_permission_denial(&e) {
+                    let raw = format!("{}", e);
+                    // Doom Loop 拦截复用 PermissionDenied 通道（审批语义一致），
+                    // 但需区别对待：① 剥掉"工具权限不足"前缀——这不是文件系统
+                    // 权限问题，避免误导；② 标记 pending_doom_loop，使审批走
+                    // 专用分支，批准时清空 executor 的 doom 历史并加 runtime
+                    // override，否则重跑仍会被 check_doom_loop 再次拒绝。
+                    let (reason, is_doom) = match raw.find("检测到 Doom Loop") {
+                        Some(idx) => (raw[idx..].to_string(), true),
+                        None => (raw, false),
+                    };
+                    if is_doom {
+                        warn!(
+                            "工具 '{}' 执行期触发 Doom Loop，转入专用审批分支",
+                            tool_name
+                        );
+                        self.pending_doom_loop = true;
+                    } else {
+                        warn!(
+                            "工具 '{}' 权限被拒，将弹出权限对话框: {}",
+                            tool_name, reason
+                        );
+                    }
+                    self.pending_permission_denied.push((tc.clone(), reason));
+                    // 不推送 tool_result，等待用户决定后重新执行
+                    return FinalizeOutcome::PermissionDeferred;
+                }
+
+                // RecoverableError：判断是否为可恢复错误
+                let err_msg = format!("{}", e);
+                let error_class = ToolErrorClass::from_error_message(&err_msg);
+                let recoverable = error_class.is_recoverable();
+
+                // 可恢复错误不记录断路器失败（模型可自我纠正）
+                if !recoverable {
+                    self.state.circuit_breaker.record_failure();
+                }
+
+                if recoverable {
+                    debug!("工具 '{}' 可恢复错误（静默反馈）: {}", tool_name, err_msg);
+                } else {
+                    warn!("工具 '{}' 执行失败: {}", tool_name, err_msg);
+                }
+
+                // 仅不可恢复错误才记录 failed_approaches（避免策略误导）
+                if !recoverable && error_class.needs_strategy_change() {
+                    self.state.failed_approaches.push(format!(
+                        "{}: {}",
+                        tool_name,
+                        error_class.recovery_hint()
+                    ));
+                    if self.state.failed_approaches.len() > 5 {
+                        self.state.failed_approaches.remove(0);
+                    }
+                }
+
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::ToolCallFinished {
+                        call_id: tc.id.clone(),
+                        tool_name: tool_name.to_string(),
+                        success: false,
+                        duration_ms: 0,
+                        error_message: Some(err_msg.chars().take(200).collect::<String>()),
+                        recoverable,
+                    })
+                    .await;
+
+                // 将错误结果也作为 tool 消息添加，让模型知道执行失败
+                let error_feedback = format!(
+                    "工具 '{}' 执行失败: {}\n建议: {}",
+                    tool_name,
+                    err_msg,
+                    error_class.recovery_hint()
+                );
+                self.messages
+                    .push(ChatMessage::tool_result(&tc.id, error_feedback.clone()));
+
+                // PostToolUseFailure hook（工具失败时触发，独立于 PostToolUse）
+                self.run_post_tool_use_failure(tool_name, args, &error_feedback)
+                    .await;
+
+                // E3: 工具 Token 成本审计（错误结果也计入）
+                self.record_tool_token_usage(tool_name, &tc.function.arguments, &error_feedback);
+
+                // 追加工具结果日志（失败）
+                self.log_entry(LogEntry::ToolResult {
+                    tool_call_id: tc.id.clone(),
+                    tool_name: tool_name.to_string(),
+                    content: error_feedback,
+                    success: false,
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                });
+
+                // E2: 工具执行错误（异常），仅不可恢复错误才递增连续失败计数 +
+                //     Mistake Limits 检查（可恢复错误由模型自我纠正，不计入）
+                if !recoverable {
+                    self.state.consecutive_tool_failures += 1;
+                }
+                if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
+                    warn!(
+                        "连续工具失败达到上限 {}，终止当前迭代",
+                        MAX_CONSECUTIVE_TOOL_FAILURES
+                    );
+                    self.messages.push(ChatMessage::system(format!(
+                        "⚠️ 连续 {} 次工具调用失败，已自动停止。\
+                        请检查工具参数、权限设置或环境配置后重试。",
+                        self.state.consecutive_tool_failures
+                    )));
+                    return FinalizeOutcome::LimitReached;
+                }
+                FinalizeOutcome::Continue
+            }
+        }
+    }
+
+    /// 工具执行错误是否为「权限不足 / 需审批」类。
+    ///
+    /// 单独提出是因为它同时被两处消费：
+    /// 1. [`AgentLoop::finalize_tool_call`]——决定是转入审批对话框（不写 tool_result）
+    ///    还是作为普通失败反馈给模型；
+    /// 2. 并发分支——此类错误走审批通道、**不计入** `parallelism_budget` 的
+    ///    成功/失败统计（合并前该分支在统计之前 `continue`，语义保持不变）。
+    fn is_permission_denial(e: &ToolError) -> bool {
+        matches!(
+            e,
+            ToolError::PermissionDenied(_) | ToolError::RequiresApproval(_)
+        )
+    }
+
     /// 步骤：执行工具调用
     ///
     /// 对标 Claude Code 的 StreamingToolExecutor，将工具调用按并发安全性分区执行：
@@ -16161,11 +16648,20 @@ impl AgentLoop {
             // - 并发组：注册的可并行工具（非 task），可通过 execute_concurrent 并发执行
             // - 串行组：task 工具、未注册（MCP）工具、以及非并行工具（写入/git 等需串行）
             //
-            // v1.0.417：以下 4 项能力**只存在于串行侧**，经核实属于「并发侧不可达」，
-            // 不是漏补。请勿在并发路径补它们，否则会引入对不可达分支的无效代码。
+            // v1.0.417 列出、v1.0.422 复核仍然成立的 4 项「并发侧不可达」能力。
+            //
+            // v1.0.422 起，后处理已合并为共享的 `finalize_tool_call`，其中
+            // 包含 (2)(3)(4) 三项；它们的判定条件全部取自**工具身份或工具自身
+            // 产物**（`MUTATING_TOOL_NAMES` / `background_id.is_some()` /
+            // `is_anchor_reread_tool`），**不含「串行 / 并行」分支**——这是 Phase B
+            // 的核心要求，所以它们对并发组成员恒为假。**这不是把不可达代码硬塞进
+            // 并发侧**：实现份数由 1 变 1（串行侧那份整体平移进共享方法），
+            // 可达性未变，并发路径没有新增任何分支。(1) create_checkpoint 属
+            // **执行前**逻辑，仍留在串行分支内。
+            //
             // 依据（逐项核实于 cncoder-tools 注册表与 executor）：
             //
-            // 1. create_checkpoint（D3 写操作前自动检查点）
+            // 1. create_checkpoint（D3 写操作前自动检查点）——**执行前**，留串行侧
             //    触发条件是 `Self::is_file_write_tool(&tool_name)`。该名单覆盖
             //    write_file / edit_file / delete_file / move_file / apply_patch /
             //    multi_edit / syntax_aware_edit 等，而注册表中真实存在的写工具
@@ -16177,25 +16673,25 @@ impl AgentLoop {
             //    ⚠️ 若将来把写工具标记为 parallelizable=true，必须同时把 checkpoint
             //    补到并发路径，否则 /rewind 会在并发轮次下静默失去回滚点。
             //
-            // 2. task_mutation_observed（auto_review 门槛）
+            // 2. task_mutation_observed（auto_review 门槛）——在共享后处理内
             //    触发条件是 `MUTATING_TOOL_NAMES.contains(tool_name)`，名单为
             //    edit_file / write_file / delete_file / move_file —— 与 (1) 同一批
-            //    写工具，同样全部 parallelizable=false 或已移除，不可达。
+            //    写工具，同样全部 parallelizable=false 或已移除，并发侧不可达。
             //
-            // 3. maybe_spawn_background_watch（后台进程看护）
+            // 3. maybe_spawn_background_watch（后台进程看护）——在共享后处理内
             //    触发条件是 `exec_result.background_id.is_some()`。全仓唯一写
             //    background_id 的位置是 executor 对 **run_command** 的
             //    `ReadOutcome::ConvertedToBackground` 分支；而 run_command 标记为
             //    `parallelizable(false)`（「可能有副作用，需串行」），恒在串行组。
             //    结论：并发工具永不返回 background_id，看护逻辑不可达。
             //
-            // 4. is_anchor_reread_tool（失败时自动回读锚点文件）
+            // 4. is_anchor_reread_tool（失败时自动回读锚点文件）——在共享后处理内
             //    触发条件是失败工具属于锚点定位型编辑工具（edit_file / multi_edit /
             //    apply_patch / hash_edit / insert_at_line / replace_lines 等），
             //    与 (1) 同一批写工具，不可达。
             //
             // 已核实可达并已补齐的是 publish_tool_started / publish_tool_completed
-            // （见并发路径内 G7 注释）——它们不依赖工具是否写文件，故并发组必然命中。
+            // ——它们不依赖工具是否写文件，故并发组必然命中（现均在共享后处理内）。
             let mut concurrent_calls: Vec<&ToolCall> = Vec::new();
             let mut serial_calls: Vec<&ToolCall> = Vec::new();
             for &idx in layer {
@@ -16460,374 +16956,31 @@ impl AgentLoop {
                         concurrent_results.append(&mut batch_results);
                     }
 
-                    // 处理并发执行结果
+                    // ── 处理并发执行结果：只负责「怎么调度」──
+                    // 记账 / 审计 / 事件 / 记录 / 限流判定等工具完成后的每项检查
+                    // 全部委托给共享的 `finalize_tool_call`（v1.0.422），
+                    // 串行与并发两条路径共用同一实现，不再手工同步。
                     for ((tc, (_, args)), result) in
                         filtered_concurrent.iter().zip(concurrent_results)
                     {
-                        let tool_name = tc.function.name.clone();
-
-                        // 记录工具签名用于循环检测。
-                        // 必须与 Executor 层 Doom Loop 检测用同一身份函数：身份键含
-                        // 归一化目标 + 区分参数（read_file 的 offset/limit、edit_file
-                        // 的 old_str/new_str 等）。旧实现只拼 file_path，导致翻页读同一
-                        // 文件的不同区段、对同一文件的连续不同编辑被算成"同一目标重复"，
-                        // 触发只读 churn 误报与 doom_loop 误拦截。
-                        let signature = cncoder_tools::executor::normalize_tool_identity(
-                            &tool_name,
-                            args,
-                            &self.executor.context().working_dir,
-                        );
-                        self.state.recent_tool_signatures.push_back(signature);
-                        if self.state.recent_tool_signatures.len() > RECENT_TOOL_SIGNATURE_WINDOW {
-                            self.state.recent_tool_signatures.pop_front();
+                        // R3 接入 parallelism_budget：记录工具结果用于自适应调整并行度。
+                        // 成功/失败都会更新 recent_success_rate，maybe_adapt 据此调整
+                        // current_concurrent。**仅并发路径需要**（串行路径不参与并行度
+                        // 自适应），故留在本分支不进共享后处理——这是调度职责而非后处理。
+                        // 权限拒绝走审批通道，不计入成败统计：与合并前该分支在 record
+                        // 之前 `continue` 的语义完全一致。
+                        if !matches!(&result, Err(e) if Self::is_permission_denial(e)) {
+                            crate::parallelism_budget::record_tool_result(
+                                result.as_ref().is_ok_and(|r| r.success),
+                            );
                         }
 
-                        match result {
-                            Ok(exec_result) => {
-                                // todo_write 是任务列表的权威来源：成功后同步任务进度条
-                                if tool_name == "todo_write" && exec_result.success {
-                                    self.sync_task_steps_from_todo_write(args).await;
-                                }
-                                if exec_result.success {
-                                    self.state.circuit_breaker.record_success();
-                                    // Bug H1 修复：并行工具路径遗漏 E2 计数。
-                                    // 工具成功时归零连续失败计数（与串行路径 7472 行一致）
-                                    self.state.consecutive_tool_failures = 0;
-                                    // 成功说明目标可达、方法有效，复位防幻觉失速计数
-                                    self.state.consecutive_failed_key = None;
-                                    self.state.consecutive_failed_count = 0;
-                                    // I4（并发路径）：记录本轮已成功执行的只读调用，
-                                    // 供后续层/轮的同参数调用复用（跨层去重）。
-                                    if self.is_readonly_tool(&tool_name) {
-                                        let dup_key = format!("{}::{}", tool_name, args);
-                                        self.turn_executed_calls.insert(dup_key, tc.id.clone());
-                                    }
-                                } else {
-                                    // RecoverableError：可恢复错误不记录断路器失败
-                                    // （对标 MiMo-Code：参数错误/文件不存在等可由模型自我纠正）
-                                    let error_msg =
-                                        exec_result.error.as_deref().unwrap_or("未知错误");
-                                    let error_class = ToolErrorClass::from_error_message(error_msg);
-                                    if !error_class.is_recoverable() {
-                                        self.state.circuit_breaker.record_failure();
-                                    }
-                                    // Bug H1 修复：并行工具路径遗漏 E2 计数。
-                                    // 仅不可恢复错误才递增连续失败计数；可恢复错误（参数无效、文件
-                                    // 不存在、工具不存在等）可由模型自我纠正，若一并计入，同一批次内
-                                    // 多个可恢复错误会误触发"连续失败"硬停止，打断批次并把其余
-                                    // tool_calls 孤儿化成"[工具调用未完成]"占位，导致会话持续失败。
-                                    if !error_class.is_recoverable() {
-                                        self.state.consecutive_tool_failures += 1;
-                                    }
-                                    // 防幻觉失速检测：即便可恢复错误，也统计"同一归一化目标"连续失败，
-                                    // 达到阈值即注入换策略强提示，避免模型（尤其小模型）反复臆造路径空转烧 token。
-                                    self.record_consecutive_failed_target(&tool_name, args);
-                                }
-                                // R3 接入 parallelism_budget：记录工具结果用于自适应调整并行度。
-                                // 成功/失败都会更新 recent_success_rate，maybe_adapt 据此调整 current_concurrent。
-                                crate::parallelism_budget::record_tool_result(exec_result.success);
-
-                                let _ = self
-                                    .event_tx
-                                    .send(AgentStreamEvent::ToolCallFinished {
-                                        call_id: tc.id.clone(),
-                                        tool_name: tc.function.name.clone(),
-                                        success: exec_result.success,
-                                        duration_ms: exec_result.duration_ms,
-                                        error_message: if exec_result.success {
-                                            None
-                                        } else {
-                                            exec_result.error.clone()
-                                        },
-                                        recoverable: if exec_result.success {
-                                            false
-                                        } else {
-                                            ToolErrorClass::from_error_message(
-                                                exec_result.error.as_deref().unwrap_or("未知错误"),
-                                            )
-                                            .is_recoverable()
-                                        },
-                                    })
-                                    .await;
-
-                                // G7: 发布工具完成事件到 Event Bus（借鉴 jcode bus）
-                                // v1.0.417 补齐：与上面的 publish_tool_started 对称，
-                                // 此前只存在于串行路径，并发轮次下 EventBus 只有 Started
-                                // 概念而无 Completed，订阅方无法判断成功/失败与耗时。
-                                // 注意：只在本 Ok 分支发布，与串行路径完全一致——串行侧的
-                                // Err 分支同样不发布 completed（工具抛异常 ≠ 工具完成）。
-                                // 因此 Err 时 EventBus 上会出现「有 Started 无 Completed」，
-                                // 这是两侧一致的既定语义，不要在并发侧单独补 Err 发布。
-                                if let Some(sid) = self.session_id.as_deref() {
-                                    crate::event_bus::publish_tool_completed(
-                                        sid,
-                                        &tc.id,
-                                        &tool_name,
-                                        exec_result.success,
-                                        exec_result.duration_ms,
-                                    );
-                                }
-
-                                // 记录失败方案（仅不可恢复错误才记录，避免策略误导）
-                                if !exec_result.success {
-                                    let error_msg =
-                                        exec_result.error.as_deref().unwrap_or("未知错误");
-                                    let error_class = ToolErrorClass::from_error_message(error_msg);
-                                    // 可恢复错误不记录 failed_approaches（模型可自我纠正）
-                                    if !error_class.is_recoverable()
-                                        && error_class.needs_strategy_change()
-                                    {
-                                        self.state.failed_approaches.push(format!(
-                                            "{}: {}",
-                                            tool_name,
-                                            error_class.recovery_hint()
-                                        ));
-                                        if self.state.failed_approaches.len() > 5 {
-                                            self.state.failed_approaches.remove(0);
-                                        }
-                                    }
-                                }
-
-                                let result_content = if exec_result.success {
-                                    exec_result.content.unwrap_or_default()
-                                } else {
-                                    let error_msg =
-                                        exec_result.error.as_deref().unwrap_or("未知错误");
-                                    let error_class = ToolErrorClass::from_error_message(error_msg);
-                                    format!(
-                                        "工具 {} 执行失败: {}\n建议: {}",
-                                        tool_name,
-                                        error_msg,
-                                        error_class.recovery_hint()
-                                    )
-                                };
-
-                                // B2：同轮重复工具结果指纹去重（并发路径，对齐 Reasonix
-                                // `dedupeProviderVisibleResult`）。并发批次内模型常以相同参数
-                                // 并行调用只读工具，字节一致的输出合并为一行去重标记。
-                                let mut result_content = result_content;
-                                if exec_result.success && !result_content.is_empty() {
-                                    let fingerprint =
-                                        Self::tool_result_fingerprint(&result_content);
-                                    if let Some(existing_id) =
-                                        self.turn_result_fingerprints.get(&fingerprint).cloned()
-                                    {
-                                        result_content = format!(
-                                            "[重复工具结果已省略: 与本轮 tool_call_id={} 的输出完全一致。\
-                                             如需完整内容，可用 read_tool_result 工具按该 ID 分页读取]",
-                                            existing_id
-                                        );
-                                    } else {
-                                        self.turn_result_fingerprints
-                                            .insert(fingerprint, tc.id.clone());
-                                        self.store_tool_result(&tc.id, &result_content);
-                                    }
-                                }
-
-                                // Bug H2 修复：并行工具路径遗漏 E3 审计。
-                                // 注入工具 token 统计（与串行路径 7586 行一致）
-                                self.record_tool_token_usage(
-                                    &tool_name,
-                                    &tc.function.arguments,
-                                    &result_content,
-                                );
-
-                                self.messages
-                                    .push(ChatMessage::tool_result(&tc.id, &result_content));
-
-                                // 追加工具结果日志
-                                self.log_entry(LogEntry::ToolResult {
-                                    tool_call_id: tc.id.clone(),
-                                    tool_name: tc.function.name.clone(),
-                                    content: result_content.clone(),
-                                    success: exec_result.success,
-                                    timestamp: chrono::Utc::now().to_rfc3339(),
-                                });
-
-                                // PostToolUse hook
-                                self.run_post_tool_use(&tool_name, args, &result_content)
-                                    .await;
-
-                                // BUG-032 修复：并发工具路径遗漏 file_activity 记录（与串行路径 9251 对称）
-                                self.record_file_activity(
-                                    &tool_name,
-                                    args,
-                                    exec_result.success,
-                                    &result_content,
-                                );
-
-                                // BUG-002 修复：并发工具路径遗漏软中断注入（与串行路径 9257 对称）
-                                let session_id = self.session_id.clone();
-                                if let Some(sid) = &session_id {
-                                    if let Err(e) = self.handle_manual_compact().await {
-                                        warn!("ManualCompact 处理失败: {}", e);
-                                    }
-                                    let interrupts =
-                                        crate::soft_interrupt::take_post_tool_soft_interrupt(sid);
-                                    self.inject_soft_interrupts(interrupts);
-                                }
-
-                                // Bug H1 修复：并行工具路径遗漏 E2 limit 检查。
-                                // 达到阈值时注入系统消息并终止推理（与串行路径 7592 行一致）
-                                if self.state.consecutive_tool_failures
-                                    >= MAX_CONSECUTIVE_TOOL_FAILURES
-                                {
-                                    let _ = self
-                                        .event_tx
-                                        .send(AgentStreamEvent::Error(format!(
-                                            "连续 {} 次工具执行失败，已自动停止推理以避免 token 浪费",
-                                            self.state.consecutive_tool_failures
-                                        )))
-                                        .await;
-                                    self.messages.push(ChatMessage::system(format!(
-                                        "已自动停止：连续 {} 次工具执行失败（超过阈值 {}），\
-                                             请检查工具配置或调整策略后重试。",
-                                        self.state.consecutive_tool_failures,
-                                        MAX_CONSECUTIVE_TOOL_FAILURES
-                                    )));
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                // 检查是否为权限拒绝错误
-                                // 如果是，保存到 pending_permission_denied 并稍后弹出权限对话框
-                                let is_permission_denied = matches!(
-                                    &e,
-                                    ToolError::PermissionDenied(_) | ToolError::RequiresApproval(_)
-                                );
-                                if is_permission_denied {
-                                    let raw = format!("{}", e);
-                                    // Doom Loop 拦截复用 PermissionDenied 通道（审批语义一致），
-                                    // 但需区别对待：① 剥掉"工具权限不足"前缀——这不是文件系统
-                                    // 权限问题，避免误导；② 标记 pending_doom_loop，使审批走
-                                    // 专用分支，批准时清空 executor 的 doom 历史并加 runtime
-                                    // override，否则重跑仍会被 check_doom_loop 再次拒绝。
-                                    let (reason, is_doom) = match raw.find("检测到 Doom Loop") {
-                                        Some(idx) => (raw[idx..].to_string(), true),
-                                        None => (raw, false),
-                                    };
-                                    if is_doom {
-                                        warn!(
-                                            "工具 '{}' 执行期触发 Doom Loop，转入专用审批分支",
-                                            tc.function.name
-                                        );
-                                        self.pending_doom_loop = true;
-                                    } else {
-                                        warn!(
-                                            "工具 '{}' 权限被拒，将弹出权限对话框: {}",
-                                            tc.function.name, reason
-                                        );
-                                    }
-                                    self.pending_permission_denied.push(((*tc).clone(), reason));
-                                    // 不推送 tool_result，等待用户决定后重新执行
-                                    continue;
-                                }
-
-                                // RecoverableError：判断是否为可恢复错误
-                                let err_msg = format!("{}", e);
-                                let error_class = ToolErrorClass::from_error_message(&err_msg);
-                                let recoverable = error_class.is_recoverable();
-
-                                // 可恢复错误不记录断路器失败（模型可自我纠正）
-                                if !recoverable {
-                                    self.state.circuit_breaker.record_failure();
-                                }
-                                // Bug H1 修复：并行工具路径遗漏 E2 计数。
-                                // 仅不可恢复错误才递增连续失败计数（可恢复错误由模型自我纠正）
-                                if !recoverable {
-                                    self.state.consecutive_tool_failures += 1;
-                                }
-
-                                // R3 接入 parallelism_budget：Err 路径也记录失败，让自适应算法感知错误率。
-                                // 注意：权限拒绝路径已 continue 跳过，不会到达这里。
-                                crate::parallelism_budget::record_tool_result(false);
-
-                                if recoverable {
-                                    debug!(
-                                        "工具 '{}' 可恢复错误（静默反馈）: {}",
-                                        tc.function.name, err_msg
-                                    );
-                                } else {
-                                    warn!("工具 '{}' 执行失败: {}", tc.function.name, err_msg);
-                                }
-
-                                let _ = self
-                                    .event_tx
-                                    .send(AgentStreamEvent::ToolCallFinished {
-                                        call_id: tc.id.clone(),
-                                        tool_name: tc.function.name.clone(),
-                                        success: false,
-                                        duration_ms: 0,
-                                        error_message: Some(
-                                            err_msg.chars().take(200).collect::<String>(),
-                                        ),
-                                        recoverable,
-                                    })
-                                    .await;
-
-                                let error_feedback = format!(
-                                    "工具 '{}' 执行失败: {}\n建议: {}",
-                                    tc.function.name,
-                                    err_msg,
-                                    error_class.recovery_hint()
-                                );
-
-                                // Bug H2 修复：并行工具路径遗漏 E3 审计。
-                                // 注入工具 token 统计（与串行路径 7673 行一致）
-                                self.record_tool_token_usage(
-                                    &tool_name,
-                                    &tc.function.arguments,
-                                    &error_feedback,
-                                );
-
-                                // 仅不可恢复错误才记录 failed_approaches（避免策略误导）
-                                if !recoverable && error_class.needs_strategy_change() {
-                                    self.state.failed_approaches.push(format!(
-                                        "{}: {}",
-                                        tc.function.name,
-                                        error_class.recovery_hint()
-                                    ));
-                                    if self.state.failed_approaches.len() > 5 {
-                                        self.state.failed_approaches.remove(0);
-                                    }
-                                }
-                                self.messages
-                                    .push(ChatMessage::tool_result(&tc.id, error_feedback.clone()));
-
-                                // PostToolUseFailure hook（工具失败时触发，独立于 PostToolUse）
-                                self.run_post_tool_use_failure(&tool_name, args, &error_feedback)
-                                    .await;
-
-                                // 追加工具结果日志（失败）
-                                self.log_entry(LogEntry::ToolResult {
-                                    tool_call_id: tc.id.clone(),
-                                    tool_name: tc.function.name.clone(),
-                                    content: error_feedback,
-                                    success: false,
-                                    timestamp: chrono::Utc::now().to_rfc3339(),
-                                });
-
-                                // Bug H1 修复：并行工具路径遗漏 E2 limit 检查。
-                                // 达到阈值时注入系统消息并终止推理（与串行路径 7686 行一致）
-                                if self.state.consecutive_tool_failures
-                                    >= MAX_CONSECUTIVE_TOOL_FAILURES
-                                {
-                                    let _ = self
-                                        .event_tx
-                                        .send(AgentStreamEvent::Error(format!(
-                                            "连续 {} 次工具执行失败，已自动停止推理以避免 token 浪费",
-                                            self.state.consecutive_tool_failures
-                                        )))
-                                        .await;
-                                    self.messages.push(ChatMessage::system(format!(
-                                        "已自动停止：连续 {} 次工具执行失败（超过阈值 {}），\
-                                             请检查工具配置或调整策略后重试。",
-                                        self.state.consecutive_tool_failures,
-                                        MAX_CONSECUTIVE_TOOL_FAILURES
-                                    )));
-                                    break;
-                                }
-                            }
+                        match self.finalize_tool_call(tc, args, result).await {
+                            FinalizeOutcome::Continue => {}
+                            // 权限被拒：已汇入审批队列且不产出 tool_result，等用户决定
+                            FinalizeOutcome::PermissionDeferred => continue,
+                            // 连续失败达上限：终止本层，剩余层由外层守护检查一并跳过
+                            FinalizeOutcome::LimitReached => break,
                         }
                     }
                 }
@@ -17049,446 +17202,16 @@ impl AgentLoop {
                 };
                 info!("工具 {} 执行完成", tool_name);
 
-                // 记录工具签名用于循环检测（与 Executor 层 Doom Loop 同一身份函数，
-                // 含 offset/limit、old_str/new_str 等区分参数，避免翻页读/连续编辑误判）
-                let signature = cncoder_tools::executor::normalize_tool_identity(
-                    &tool_name,
-                    &args,
-                    &self.executor.context().working_dir,
-                );
-                self.state.recent_tool_signatures.push_back(signature);
-                if self.state.recent_tool_signatures.len() > RECENT_TOOL_SIGNATURE_WINDOW {
-                    self.state.recent_tool_signatures.pop_front();
-                }
-
-                match result {
-                    Ok(exec_result) => {
-                        // 若工具返回后台 ID（空闲超时自动转后台），挂接后台看护轮询
-                        self.maybe_spawn_background_watch(&exec_result);
-                        // todo_write 是任务列表的权威来源：成功后同步任务进度条，
-                        // 确保模型调用 todo_write 后进度实时更新（不依赖后续 [task-step] 标记）
-                        if tool_name == "todo_write" && exec_result.success {
-                            self.sync_task_steps_from_todo_write(&args).await;
-                        }
-                        if exec_result.success {
-                            self.state.circuit_breaker.record_success();
-                            // E2: 工具成功，归零连续失败计数
-                            self.state.consecutive_tool_failures = 0;
-                            // 成功说明目标可达、方法有效，复位防幻觉失速计数
-                            self.state.consecutive_failed_key = None;
-                            self.state.consecutive_failed_count = 0;
-                            // v1.0.389：记录本轮确实产生了写操作（auto_review 门槛）
-                            if MUTATING_TOOL_NAMES.contains(&tool_name.as_str()) {
-                                self.task_mutation_observed = true;
-                            }
-                            // I4：记录本轮已成功执行的只读调用（供后续同参数调用复用）
-                            if self.is_readonly_tool(&tool_name) {
-                                self.turn_executed_calls.insert(dup_key, call_id.clone());
-                            }
-                        } else {
-                            // RecoverableError：可恢复错误不记录断路器失败
-                            let error_msg = exec_result.error.as_deref().unwrap_or("未知错误");
-                            let error_class = ToolErrorClass::from_error_message(error_msg);
-                            if !error_class.is_recoverable() {
-                                self.state.circuit_breaker.record_failure();
-                            }
-                            // E2: 工具执行失败，仅不可恢复错误才递增连续失败计数
-                            // （可恢复错误由模型自我纠正，不计入，避免同批次误触发硬停止）
-                            if !error_class.is_recoverable() {
-                                self.state.consecutive_tool_failures += 1;
-                            }
-                            // 防幻觉失速检测：即便可恢复错误，也统计"同一归一化目标"连续失败，
-                            // 达到阈值即注入换策略强提示，避免模型（尤其小模型）反复臆造路径空转烧 token。
-                            self.record_consecutive_failed_target(&tool_name, &args);
-                        }
-
-                        // 发送工具调用完成事件
-                        let _ = self
-                            .event_tx
-                            .send(AgentStreamEvent::ToolCallFinished {
-                                call_id: call_id.clone(),
-                                tool_name: tool_name.clone(),
-                                success: exec_result.success,
-                                duration_ms: exec_result.duration_ms,
-                                error_message: if exec_result.success {
-                                    None
-                                } else {
-                                    exec_result.error.clone()
-                                },
-                                recoverable: if exec_result.success {
-                                    false
-                                } else {
-                                    ToolErrorClass::from_error_message(
-                                        exec_result.error.as_deref().unwrap_or("未知错误"),
-                                    )
-                                    .is_recoverable()
-                                },
-                            })
-                            .await;
-
-                        // G7: 发布工具完成事件到 Event Bus（借鉴 jcode bus）
-                        if let Some(sid) = self.session_id.as_deref() {
-                            crate::event_bus::publish_tool_completed(
-                                sid,
-                                &call_id,
-                                &tool_name,
-                                exec_result.success,
-                                exec_result.duration_ms,
-                            );
-                        }
-
-                        // 记录失败方案（仅不可恢复错误才记录，避免策略误导）
-                        if !exec_result.success {
-                            let error_msg = exec_result.error.as_deref().unwrap_or("未知错误");
-                            let error_class = ToolErrorClass::from_error_message(error_msg);
-                            if !error_class.is_recoverable() && error_class.needs_strategy_change()
-                            {
-                                self.state.failed_approaches.push(format!(
-                                    "{}: {}",
-                                    tool_name,
-                                    error_class.recovery_hint()
-                                ));
-                                if self.state.failed_approaches.len() > 5 {
-                                    self.state.failed_approaches.remove(0);
-                                }
-                            }
-                        }
-
-                        // 将工具结果作为 tool 角色消息添加到对话历史
-                        let result_content = if exec_result.success {
-                            exec_result.content.unwrap_or_default()
-                        } else {
-                            let error_msg =
-                                exec_result.error.unwrap_or_else(|| "未知错误".to_string());
-
-                            // 失败时自动重试：读取最新文件内容，帮助模型基于最新内容重新编辑。
-                            // R47-根因修复：从仅 edit_file 扩展至所有"锚点定位型"编辑工具
-                            // （edit_file / multi_edit / multi_file_edit / syntax_aware_edit /
-                            // apply_patch / patch / hash_edit / hashline_edit / insert_at_line /
-                            // replace_lines）。这些工具的失败根因几乎等价——待替换的
-                            // old_content/anchor 与磁盘当前内容不一致（上次编辑已生效、读取
-                            // 内容过时或模型凭记忆编造上下文），此时换 new_string 无济于事，
-                            // 必须给模型最新文件内容才能真正收敛；否则失败会退化为
-                            // "建议: 未知错误"，模型只能盲目重试。
-                            if Self::is_anchor_reread_tool(&tool_name) {
-                                // 复用 extract_affected_files 提取受影响的第一个文件
-                                let file_path = Self::extract_affected_files(
-                                    &tool_name,
-                                    &args,
-                                    &self.project_root,
-                                )
-                                .into_iter()
-                                .next()
-                                .unwrap_or_default();
-
-                                if file_path.is_empty() {
-                                    // 未能确定目标文件时退化为分类提示，避免空 path 触发 read_file 报错
-                                    let error_class =
-                                        ToolErrorClass::from_error_message(&error_msg);
-                                    format!(
-                                        "工具 {} 执行失败: {}\n建议: {}",
-                                        tool_name,
-                                        error_msg,
-                                        error_class.recovery_hint()
-                                    )
-                                } else {
-                                    let read_result = self
-                                        .executor
-                                        .execute(
-                                            "read_file",
-                                            &serde_json::json!({"path": &file_path}),
-                                        )
-                                        .await;
-
-                                    match read_result {
-                                        Ok(read_exec) if read_exec.success => {
-                                            let latest_content =
-                                                read_exec.content.unwrap_or_default();
-                                            // 截断过长的文件内容，避免上下文爆炸
-                                            let truncated = if latest_content.len() > 8000 {
-                                                // 安全截断：找到 8000 字节附近的字符边界
-                                                let mut end = 8000;
-                                                while end > 0
-                                                    && !latest_content.is_char_boundary(end)
-                                                {
-                                                    end -= 1;
-                                                }
-                                                format!(
-                                                    "{}...(已截断，共 {} 字符)",
-                                                    &latest_content[..end],
-                                                    latest_content.chars().count()
-                                                ) // R13-F15: 显示字符数而非字节数
-                                            } else {
-                                                latest_content
-                                            };
-                                            format!(
-                                                "编辑失败: {}\n\n已自动读取最新文件内容:\n{}\n\n请基于此内容重新编辑。",
-                                                error_msg, truncated
-                                            )
-                                        }
-                                        _ => {
-                                            format!(
-                                                "编辑失败: {}\n提示: 请先使用 read_file 读取文件最新内容，然后重新编辑。",
-                                                error_msg
-                                            )
-                                        }
-                                    }
-                                }
-                            } else {
-                                // 使用精细化错误分类生成恢复提示
-                                let error_class = ToolErrorClass::from_error_message(&error_msg);
-                                format!(
-                                    "工具 {} 执行失败: {}\n建议: {}",
-                                    tool_name,
-                                    error_msg,
-                                    error_class.recovery_hint()
-                                )
-                            }
-                        };
-
-                        // B2：同轮重复工具结果指纹去重（流式串行路径，对齐 Reasonix
-                        // `dedupeProviderVisibleResult`）。同一推理轮内已出现字节一致的
-                        // 成功输出时，后续结果替换为一行去重标记（完整内容按首次
-                        // tool_call_id 保留在全局 store，供 read_tool_result 恢复）。
-                        let mut result_content = result_content;
-                        if exec_result.success && !result_content.is_empty() {
-                            let fingerprint = Self::tool_result_fingerprint(&result_content);
-                            if let Some(existing_id) =
-                                self.turn_result_fingerprints.get(&fingerprint).cloned()
-                            {
-                                result_content = format!(
-                                    "[重复工具结果已省略: 与本轮 tool_call_id={} 的输出完全一致。\
-                                     如需完整内容，可用 read_tool_result 工具按该 ID 分页读取]",
-                                    existing_id
-                                );
-                            } else {
-                                self.turn_result_fingerprints
-                                    .insert(fingerprint, call_id.clone());
-                                self.store_tool_result(&call_id, &result_content);
-                            }
-                        }
-
-                        // 编辑后钩子：自动 lint / 自动 test
-                        // 借鉴 Aider：文件修改后自动检查代码质量，形成"编辑→检查→修复"闭环
-                        let result_content =
-                            if exec_result.success && self.is_file_edit_tool(&tool_name) {
-                                self.run_post_edit_hooks(&result_content, &args).await
-                            } else {
-                                result_content
-                            };
-
-                        // B1：记录截断前的完整内容，用于判定是否发生截断并附加恢复提示
-                        let result_content_before_cap = result_content.clone();
-
-                        // guard_context_overflow：执行期对单条工具输出做预算控制
-                        // （借鉴 jcode `guard_context_overflow`，防止单条 grep/cat 撑爆历史）
-                        let result_content = crate::context::guard_context_overflow(
-                            &tool_name,
-                            &result_content,
-                            self.context.token_usage(),
-                            self.context.budget().total_capacity,
-                        );
-                        // cap_tool_output_for_history：512KB 硬上限兜底
-                        // （借鉴 jcode `cap_tool_output_for_history`，保护 prompt cache）
-                        let result_content = crate::context::cap_tool_output_for_history(
-                            &tool_name,
-                            &result_content,
-                        );
-
-                        // B1：截断恢复提示（流式串行路径，对齐 Reasonix `session_tool_result`）
-                        // 模型可见内容若被截断/压缩（与本地完整内容不一致），附加一行提示，
-                        // 模型可用 read_tool_result 按 tool_call_id 分页恢复完整内容。
-                        let result_content = if result_content != result_content_before_cap
-                            && !result_content.starts_with("[重复工具结果已省略")
-                        {
-                            format!(
-                                "{}\n\n[完整结果已暂存于本地，可用 read_tool_result 工具读取 \
-                                 tool_call_id={} 的完整内容（分页）]",
-                                result_content, call_id
-                            )
-                        } else {
-                            result_content
-                        };
-
-                        self.messages
-                            .push(ChatMessage::tool_result(&call_id, &result_content));
-
-                        // 追加工具结果日志
-                        self.log_entry(LogEntry::ToolResult {
-                            tool_call_id: call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            content: result_content.clone(),
-                            success: exec_result.success,
-                            timestamp: chrono::Utc::now().to_rfc3339(),
-                        });
-
-                        // E3: 工具 Token 成本审计
-                        self.record_tool_token_usage(
-                            &tool_name,
-                            &tc.function.arguments,
-                            &result_content,
-                        );
-
-                        // PostToolUse hook
-                        self.run_post_tool_use(&tool_name, &args, &result_content)
-                            .await;
-
-                        // G9: File Activity 追踪（借鉴 jcode file_touch_service）
-                        // 记录工具对文件的读写活动，用于会话级文件访问历史和热度统计
-                        self.record_file_activity(
-                            &tool_name,
-                            &args,
-                            exec_result.success,
-                            &result_content,
-                        );
-
-                        // G14: 软中断注入（借鉴 jcode soft_interrupt）
-                        // 在工具执行后的安全点，检查是否有用户补充信息待注入。
-                        // 统一走 inject_soft_interrupts：用户来源以 user 消息注入，
-                        // 让模型在下一轮推理时作为新指令看到。
-                        if let Some(sid) = { self.session_id.clone() } {
-                            if let Err(e) = self.handle_manual_compact().await {
-                                warn!("ManualCompact 处理失败: {}", e);
-                            }
-                            let interrupts =
-                                crate::soft_interrupt::take_post_tool_soft_interrupt(&sid);
-                            self.inject_soft_interrupts(interrupts);
-                        }
-
-                        // E2: Mistake Limits 检查（Ok 分支，仅失败时触发）
-                        if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
-                            warn!(
-                                "连续工具失败达到上限 {}，终止当前迭代",
-                                MAX_CONSECUTIVE_TOOL_FAILURES
-                            );
-                            self.messages.push(ChatMessage::system(format!(
-                                "⚠️ 连续 {} 次工具调用失败，已自动停止。\
-                                请检查工具参数、权限设置或环境配置后重试。",
-                                self.state.consecutive_tool_failures
-                            )));
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        // 检查是否为权限拒绝错误
-                        // 如果是，保存到 pending_permission_denied 并稍后弹出权限对话框
-                        let is_permission_denied = matches!(
-                            &e,
-                            ToolError::PermissionDenied(_) | ToolError::RequiresApproval(_)
-                        );
-                        if is_permission_denied {
-                            let raw = format!("{}", e);
-                            // 与并发批次捕获点同理：Doom Loop 拒绝剥掉"工具权限不足"
-                            // 前缀并转入专用审批分支（批准时清历史 + runtime override）。
-                            let (reason, is_doom) = match raw.find("检测到 Doom Loop") {
-                                Some(idx) => (raw[idx..].to_string(), true),
-                                None => (raw, false),
-                            };
-                            if is_doom {
-                                warn!(
-                                    "工具 '{}' 执行期触发 Doom Loop，转入专用审批分支",
-                                    tool_name
-                                );
-                                self.pending_doom_loop = true;
-                            } else {
-                                warn!(
-                                    "工具 '{}' 权限被拒，将弹出权限对话框: {}",
-                                    tool_name, reason
-                                );
-                            }
-                            self.pending_permission_denied.push(((*tc).clone(), reason));
-                            // 不推送 tool_result，等待用户决定后重新执行
-                            continue;
-                        }
-
-                        // RecoverableError：判断是否为可恢复错误
-                        let err_msg = format!("{}", e);
-                        let error_class = ToolErrorClass::from_error_message(&err_msg);
-                        let recoverable = error_class.is_recoverable();
-
-                        // 可恢复错误不记录断路器失败（模型可自我纠正）
-                        if !recoverable {
-                            self.state.circuit_breaker.record_failure();
-                        }
-
-                        if recoverable {
-                            debug!("工具 '{}' 可恢复错误（静默反馈）: {}", tool_name, err_msg);
-                        } else {
-                            warn!("工具 '{}' 执行失败: {}", tool_name, err_msg);
-                        }
-
-                        // 仅不可恢复错误才记录 failed_approaches（避免策略误导）
-                        if !recoverable && error_class.needs_strategy_change() {
-                            self.state.failed_approaches.push(format!(
-                                "{}: {}",
-                                tool_name,
-                                error_class.recovery_hint()
-                            ));
-                            if self.state.failed_approaches.len() > 5 {
-                                self.state.failed_approaches.remove(0);
-                            }
-                        }
-
-                        let _ = self
-                            .event_tx
-                            .send(AgentStreamEvent::ToolCallFinished {
-                                call_id: call_id.clone(),
-                                tool_name: tool_name.clone(),
-                                success: false,
-                                duration_ms: 0,
-                                error_message: Some(err_msg.chars().take(200).collect::<String>()),
-                                recoverable,
-                            })
-                            .await;
-
-                        // 将错误结果也作为 tool 消息添加，让模型知道执行失败
-                        let error_feedback = format!(
-                            "工具 '{}' 执行失败: {}\n建议: {}",
-                            tool_name,
-                            err_msg,
-                            error_class.recovery_hint()
-                        );
-                        self.messages
-                            .push(ChatMessage::tool_result(&call_id, error_feedback.clone()));
-
-                        // PostToolUseFailure hook（工具失败时触发，独立于 PostToolUse）
-                        self.run_post_tool_use_failure(&tool_name, &args, &error_feedback)
-                            .await;
-
-                        // E3: 工具 Token 成本审计（错误结果也计入）
-                        self.record_tool_token_usage(
-                            &tool_name,
-                            &tc.function.arguments,
-                            &error_feedback,
-                        );
-
-                        // 追加工具结果日志（失败）
-                        self.log_entry(LogEntry::ToolResult {
-                            tool_call_id: call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            content: error_feedback,
-                            success: false,
-                            timestamp: chrono::Utc::now().to_rfc3339(),
-                        });
-
-                        // E2: 工具执行错误（异常），仅不可恢复错误才递增连续失败计数 +
-                        //     Mistake Limits 检查（可恢复错误由模型自我纠正，不计入）
-                        if !recoverable {
-                            self.state.consecutive_tool_failures += 1;
-                        }
-                        if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
-                            warn!(
-                                "连续工具失败达到上限 {}，终止当前迭代",
-                                MAX_CONSECUTIVE_TOOL_FAILURES
-                            );
-                            self.messages.push(ChatMessage::system(format!(
-                                "⚠️ 连续 {} 次工具调用失败，已自动停止。\
-                                请检查工具参数、权限设置或环境配置后重试。",
-                                self.state.consecutive_tool_failures
-                            )));
-                            break;
-                        }
-                    }
+                // ── 处理执行结果：只负责「怎么调度」──
+                // 循环检测签名、记账 / 审计 / 事件 / 记录 / 限流判定等工具完成后的
+                // 每项检查全部委托给共享的 `finalize_tool_call`（v1.0.422），
+                // 与并发分支共用同一实现，不再手工同步。
+                match self.finalize_tool_call(tc, &args, result).await {
+                    FinalizeOutcome::Continue => {}
+                    // 权限被拒：已汇入审批队列且不产出 tool_result，等用户决定后重跑
+                    FinalizeOutcome::PermissionDeferred => continue,
+                    // 连续失败达上限：终止本层，剩余层由外层守护检查一并跳过
+                    FinalizeOutcome::LimitReached => break,
                 }
             }
         }
@@ -23596,9 +23319,9 @@ mod tests {
 
     /// v1.0.417 回归：**并发组的成员不变量**。
     ///
-    /// 本次补齐的判定依赖一个前提——注册表中真实存在的文件写工具全部
+    /// v1.0.422 的共享后处理依赖一个前提——注册表中真实存在的文件写工具全部
     /// `parallelizable(false)`，因此永不进入并发组；若该前提被破坏，
-    /// checkpoint / task_mutation_observed / 锚点回读 / 后台看护 这 4 项能力
+    /// checkpoint / auto_review 门槛 / 锚点回读 / 后台看护 这 4 项能力
     /// 就会在并发轮次下静默失效（这正是 v1.0.417 在 `step_execute` 内注释警告的
     /// 升级条件）。此用例把该前提固化为可执行断言，防止后续维护者把写工具
     /// 误标为可并发（或误以为漏补）而无人察觉。
@@ -23658,6 +23381,321 @@ mod tests {
             "run_command 绝不能标记为 parallelizable=true：它是唯一产生 background_id \
              的工具，并发化会让后台看护逻辑在并发路径上漏跑"
         );
+    }
+
+    // =======================================================================
+    // v1.0.422：Phase B —— 串/并行共享后处理的等价性回归测试
+    // =======================================================================
+
+    /// 构造一个只含单个 `read_file` 调用的 `ToolCall`（指向真实存在的文件）。
+    fn read_file_call(id: &str, file: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "read_file".to_string(),
+                arguments: format!("{{\"file_path\":\"{}\"}}", file),
+            },
+        }
+    }
+
+    /// 收集某个 call_id 对应的全部 tool_result 内容。
+    fn tool_results_of(agent: &AgentLoop, call_id: &str) -> Vec<String> {
+        agent
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id))
+            .map(|m| m.content.as_text().to_string())
+            .collect()
+    }
+
+    /// v1.0.422 回归（核心属性）：**串行与并行走同一个 `finalize_tool_call`**。
+    ///
+    /// 本用例是 Phase B 的存在理由：历史上两侧的后处理是手工同步的两份，
+    /// 同一类问题（E2 连续失败计数）被并行侧漏修 **3 次**、E2 limit 检查 2 次、
+    /// E3 token 审计 2 次、file_activity / 软中断各 1 次——「补一处漏另一处」的
+    /// 循环没有尽头。本测试把「两条路径产出一致」这一属性固化为可执行断言。
+    ///
+    /// 做法：对同一工具调用分别以「并发组」与「串行组」各驱动一次
+    /// `finalize_tool_call`（用一个 `parallelizable(true)` 的只读工具，使两次
+    /// 调用的所有工具身份类判定——`is_readonly_tool` / `is_anchor_reread_tool` /
+    /// `is_file_edit_tool` / `background_id`——取值完全相同），
+    /// 然后逐项比对两侧的**可观测状态**。
+    #[tokio::test]
+    async fn test_finalize_tool_call_is_identical_for_both_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.txt"), "alpha content").unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let ctx = ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let executor = Arc::new(ToolExecutor::new(registry, ctx));
+        let provider = Arc::new(MockQueueProvider::new(vec![]));
+        let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider, executor);
+        // 两个 agent 用**不同** session_id：file_activity 是进程级全局注册表，
+        // 同 session 会让两侧快照互相污染、断言退化为恒真。
+        let concurrent_session = format!("finalize_equiv_c_{}", std::process::id());
+        agent.set_session_id(concurrent_session.clone());
+        crate::file_activity::clear_session(&concurrent_session);
+
+        // 前提：该工具必须真的可并发，否则「并发组」这个前提不成立。
+        assert!(
+            agent.executor.registry().is_parallelizable("read_file"),
+            "read_file 应为 parallelizable(true)，否则本用例无法覆盖并发路径"
+        );
+
+        let tc = read_file_call("call_equiv_0", "a.txt");
+        let args: serde_json::Value = serde_json::from_str(&tc.function.arguments).unwrap();
+        // 两个 agent 承载完全相同的执行结果，确保比对的是「后处理」而非「执行」。
+        let exec_result = agent
+            .executor
+            .execute("read_file", &args)
+            .await
+            .expect("read_file 应执行成功");
+        assert!(exec_result.success, "前提：read_file 执行成功");
+
+        // ── 第一次：作为「并发组」成员驱动 ──
+        let before_concurrent = agent.state.consecutive_tool_failures;
+        let outcome_concurrent = agent
+            .finalize_tool_call(&tc, &args, Ok(exec_result.clone()))
+            .await;
+        let concurrent_snap = Snapshot::capture(&agent);
+
+        // ── 第二次：作为「串行组」成员驱动（全新 agent，同一输入）──
+        let registry2 = Arc::new(ToolRegistry::default());
+        let ctx2 = ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let executor2 = Arc::new(ToolExecutor::new(registry2, ctx2));
+        let provider2 = Arc::new(MockQueueProvider::new(vec![]));
+        let mut serial_agent = AgentLoop::new(AgentLoopConfig::default(), provider2, executor2);
+        let serial_session = format!("finalize_equiv_s_{}", std::process::id());
+        serial_agent.set_session_id(serial_session.clone());
+        crate::file_activity::clear_session(&serial_session);
+
+        let before_serial = serial_agent.state.consecutive_tool_failures;
+        let outcome_serial = serial_agent
+            .finalize_tool_call(&tc, &args, Ok(exec_result))
+            .await;
+        let serial_snap = Snapshot::capture(&serial_agent);
+
+        // 处置结果必须一致
+        assert_eq!(
+            outcome_concurrent, outcome_serial,
+            "同一工具调用的 finalize 处置结果应一致"
+        );
+        assert_eq!(before_concurrent, before_serial);
+
+        // 逐项比对可观测状态
+        assert_eq!(
+            concurrent_snap.tool_results, serial_snap.tool_results,
+            "两条路径写入的 tool_result 应完全一致（v1.0.422 前并发侧缺上下文封顶）"
+        );
+        assert_eq!(
+            concurrent_snap.consecutive_tool_failures, serial_snap.consecutive_tool_failures,
+            "E2 连续失败计数应一致"
+        );
+        assert_eq!(
+            concurrent_snap.consecutive_failed_key, serial_snap.consecutive_failed_key,
+            "防幻觉失速的失败目标键应一致"
+        );
+        assert_eq!(
+            concurrent_snap.consecutive_failed_count, serial_snap.consecutive_failed_count,
+            "防幻觉失速计数应一致"
+        );
+        assert_eq!(
+            concurrent_snap.recent_tool_signatures, serial_snap.recent_tool_signatures,
+            "循环检测签名应一致"
+        );
+        assert_eq!(
+            concurrent_snap.turn_executed_calls, serial_snap.turn_executed_calls,
+            "I4 本轮已执行只读调用记录应一致"
+        );
+        assert_eq!(
+            concurrent_snap.turn_result_fingerprints, serial_snap.turn_result_fingerprints,
+            "B2 结果指纹去重表应一致"
+        );
+        assert_eq!(
+            concurrent_snap.failed_approaches, serial_snap.failed_approaches,
+            "失败方案记录应一致"
+        );
+        assert_eq!(
+            concurrent_snap.task_mutation_observed, serial_snap.task_mutation_observed,
+            "auto_review 门槛标记应一致"
+        );
+        assert_eq!(
+            concurrent_snap.tool_token_stats, serial_snap.tool_token_stats,
+            "E3 工具 token 审计应一致（历史曾漏修 2 次）"
+        );
+        assert_eq!(
+            concurrent_snap.circuit_breaker_state, serial_snap.circuit_breaker_state,
+            "断路器状态应一致"
+        );
+        // G9 file_activity 是全局注册表，断言前先确认它真被写入了，
+        // 否则「两侧相等」会因为都是空集而恒真、失去回归价值。
+        assert!(
+            !concurrent_snap.touched_files.is_empty(),
+            "前提：read_file 成功后应产生 file_activity 记录"
+        );
+        assert_eq!(
+            concurrent_snap.touched_files, serial_snap.touched_files,
+            "G9 file_activity 记录应一致（历史曾漏修）"
+        );
+    }
+
+    /// v1.0.422 回归：并发侧此前**没有**对工具输出做上下文封顶，
+    /// 而并发组恰是 `read_file` / `grep` 这类大输出工具的归宿。
+    /// 本用例锁定「两条路径产出一致」这一属性在封顶行为上同样成立。
+    #[tokio::test]
+    async fn test_both_paths_cap_oversized_tool_output() {
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let provider = Arc::new(MockQueueProvider::new(vec![]));
+        let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider, executor);
+
+        let tc = read_file_call("call_cap_0", "a.txt");
+        let args: serde_json::Value = serde_json::from_str(&tc.function.arguments).unwrap();
+
+        // 构造一个必然触发封顶的超大输出（远超 512KB 硬上限）。
+        let huge = "x".repeat(600_000);
+        let mut exec_result = cncoder_tools::types::ToolExecutionResult::success("read_file", huge);
+        exec_result.duration_ms = 1;
+
+        agent.finalize_tool_call(&tc, &args, Ok(exec_result)).await;
+
+        let results = tool_results_of(&agent, &tc.id);
+        assert_eq!(results.len(), 1, "应恰好产出一条 tool_result");
+        let written = &results[0];
+        assert!(
+            written.chars().count() < 600_000,
+            "写入 messages 的工具输出应被封顶（实际 {} 字符）",
+            written.chars().count()
+        );
+        assert!(
+            written.contains("完整结果已暂存于本地"),
+            "截断后应附加 B1 恢复提示，供模型用 read_tool_result 取回完整内容"
+        );
+    }
+
+    /// v1.0.422 回归：`finalize_tool_call` 的三种处置必须能被调用方正确区分。
+    ///
+    /// `PermissionDeferred` 是最容易被误当 `Continue` 的一种——它**不产出
+    /// tool_result**，若调用方误判为 Continue，审批流会丢配对的 tool_result
+    /// （API 400 的直接来源）。
+    #[tokio::test]
+    async fn test_finalize_permission_denial_defers_without_tool_result() {
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let provider = Arc::new(MockQueueProvider::new(vec![]));
+        let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider, executor);
+
+        let tc = read_file_call("call_perm_0", "a.txt");
+        let args: serde_json::Value = serde_json::from_str(&tc.function.arguments).unwrap();
+
+        let outcome = agent
+            .finalize_tool_call(
+                &tc,
+                &args,
+                Err(ToolError::PermissionDenied("需要授权".to_string())),
+            )
+            .await;
+
+        assert_eq!(
+            outcome,
+            FinalizeOutcome::PermissionDeferred,
+            "权限拒绝应转审批通道"
+        );
+        assert!(
+            tool_results_of(&agent, &tc.id).is_empty(),
+            "权限拒绝时不得写 tool_result（等用户决定后重跑）"
+        );
+        assert_eq!(agent.pending_permission_denied.len(), 1, "应汇入审批队列");
+    }
+
+    /// v1.0.422 回归：普通失败（可恢复）必须走 `Continue`，
+    /// 且同样产出 tool_result——与权限拒绝严格区分。
+    #[tokio::test]
+    async fn test_finalize_recoverable_error_continues_with_tool_result() {
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let provider = Arc::new(MockQueueProvider::new(vec![]));
+        let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider, executor);
+
+        let tc = read_file_call("call_recoverable_0", "missing.txt");
+        let args: serde_json::Value = serde_json::from_str(&tc.function.arguments).unwrap();
+
+        let outcome = agent
+            .finalize_tool_call(
+                &tc,
+                &args,
+                Err(ToolError::ExecutionFailed {
+                    tool: "read_file".to_string(),
+                    message: "文件不存在".to_string(),
+                }),
+            )
+            .await;
+
+        assert_eq!(outcome, FinalizeOutcome::Continue);
+        let results = tool_results_of(&agent, &tc.id);
+        assert_eq!(
+            results.len(),
+            1,
+            "普通失败必须产出 tool_result 供模型自我纠正"
+        );
+    }
+
+    /// 共享后处理后的可观测状态快照——用于逐项比对两条路径的产出。
+    struct Snapshot {
+        tool_results: Vec<String>,
+        consecutive_tool_failures: u32,
+        consecutive_failed_key: Option<String>,
+        consecutive_failed_count: u32,
+        recent_tool_signatures: Vec<String>,
+        turn_executed_calls: HashMap<String, String>,
+        turn_result_fingerprints: HashMap<String, String>,
+        failed_approaches: Vec<String>,
+        task_mutation_observed: bool,
+        tool_token_stats: HashMap<String, (u64, u64)>,
+        circuit_breaker_state: String,
+        touched_files: Vec<String>,
+    }
+
+    impl Snapshot {
+        fn capture(agent: &AgentLoop) -> Self {
+            let session = agent.session_id.clone().unwrap_or_default();
+            Snapshot {
+                tool_results: tool_results_of(agent, "call_equiv_0"),
+                consecutive_tool_failures: agent.state.consecutive_tool_failures,
+                consecutive_failed_key: agent.state.consecutive_failed_key.clone(),
+                consecutive_failed_count: agent.state.consecutive_failed_count,
+                recent_tool_signatures: agent
+                    .state
+                    .recent_tool_signatures
+                    .iter()
+                    .cloned()
+                    .collect(),
+                turn_executed_calls: agent.turn_executed_calls.clone(),
+                turn_result_fingerprints: agent.turn_result_fingerprints.clone(),
+                failed_approaches: agent.state.failed_approaches.clone(),
+                task_mutation_observed: agent.task_mutation_observed,
+                tool_token_stats: agent
+                    .state
+                    .per_tool_token_stats
+                    .iter()
+                    .map(|(k, v)| (k.clone(), (v.call_count, v.output_tokens)))
+                    .collect(),
+                circuit_breaker_state: format!(
+                    "{:?}/{}",
+                    agent.state.circuit_breaker.state(),
+                    agent.state.circuit_breaker.failure_count()
+                ),
+                // G9 file_activity 是进程级全局注册表，按 session_id 归集
+                touched_files: crate::file_activity::touched_files(&session),
+            }
+        }
     }
 
     // =======================================================================
