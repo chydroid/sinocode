@@ -48,6 +48,16 @@ serde_json = "1"
 serde_yaml = "0.9"
 toml = "0.8"
 
+# v1.0.423：为 indexmap 1.x 显式打开 `std` feature。
+#
+# 背景见 gui/src-tauri/Cargo.toml 的 [build-dependencies] 段（那里才是关键位置）。
+# 根因：schemars 0.8.x 以 `default-features = false` 引 indexmap，
+# 而 indexmap 的 `has_std` cfg 由 `std` feature 决定；无 std 时
+# `IndexMap<K, V, S>` 的 S 无默认值，schemars 的 `IndexMap<K, V>` 即编译失败。
+# feature 统一后（无论从 dependencies 还是 build-dependencies 声明），
+# 整个依赖图中该版本 indexmap 都会带上 std。
+indexmap = { version = "1.9", features = ["std"] }
+
 # ── 命令行解析 ──
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"

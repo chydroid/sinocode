@@ -85,6 +85,39 @@
   与本 struct 只是同名不同物；`UpdateCheckResult` 的引用全在 `gui/src-tauri`
   （其自带独立定义）。实际生效的更新实现是 `cncoder-cli/src/updater.rs`。
 
+### 修复 GUI/NSIS 构建失败（v1.0.415–422 均无安装包）
+
+`npx tauri build` 一直失败，本版修复：
+
+```text
+error[E0107]: struct takes 3 generic arguments but 2 were supplied
+  --> schemars-0.8.22/src/lib.rs:12   `indexmap::IndexMap<K, V>`
+```
+
+**根因链**（逐层验证，非猜测）：
+
+1. `tauri-build`（**build-dependency**）→ `schemars 0.8.x`，并开启 `preserve_order`；
+2. `preserve_order` 使 schemars 的 `Map<K,V>` 从 `BTreeMap` 换成 `indexmap::IndexMap<K,V>`；
+3. `serde_with` 以 `default-features = false` 引 schemars，schemars 又以
+   `default-features = false` 引 indexmap；
+4. `indexmap` 的 `has_std` cfg **由 `std` feature 决定**（见其 build.rs）：
+   - 有 std → `IndexMap<K, V, S = RandomState>` ← S 有默认值，2 泛型可用
+   - 无 std → `IndexMap<K, V, S>` ← S 无默认值，必须给 3 个
+5. schemars 只给 2 个泛型 → E0107。
+
+**关键点（很容易搞错）**：`[build-dependencies]` 与 `[dependencies]`
+的 feature 解析**相互独立**。把 `indexmap` 加在 `[dependencies]` 下时，
+`cargo tree` 会显示 `std` 已启用，但**完全无效**——因为 schemars 是经
+`tauri-build` 这个 build-dependency 引入的。必须声明在 `[build-dependencies]` 侧。
+
+**验证方式**：先在干净缓存（清掉 7.2GB）上确认「加在 dependencies 仍然失败」，
+改到 build-dependencies 后，构建耗时由 **~60 秒失败变为 17 分钟成功**，
+产出 `CnCoder_1.0.423_x64-setup.exe`。
+
+> 另修复：`scripts/build.ps1` 与 `scripts/clean-build-cache.ps1` 缺 UTF-8 BOM，
+> 在中文 Windows 上被按 GBK 解码，注释里的中文吃掉右括号导致 **PowerShell 解析报错**，
+> 这两个构建脚本实际不可用。已补 BOM（`sync-version.ps1` 本就带 BOM）。
+
 ### 归因更正（避免后人重蹈）
 
 `executor.rs` 三处 `Box::pin` 的注释曾写"修栈溢出"。**该归因是错的**，

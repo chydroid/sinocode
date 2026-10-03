@@ -1,0 +1,38 @@
+fix(build): 修复 GUI/NSIS 构建失败（schemars E0107）+ 构建脚本补 UTF-8 BOM
+
+## NSIS 构建失败（v1.0.415–422 均无安装包）
+
+    error[E0107]: struct takes 3 generic arguments but 2 were supplied
+      --> schemars-0.8.22/src/lib.rs:12   `indexmap::IndexMap<K, V>`
+
+根因链：
+
+1. tauri-build（build-dependency）→ schemars 0.8.x，开 preserve_order
+2. preserve_order 使 schemars 的 Map<K,V> 从 BTreeMap 换成 indexmap::IndexMap<K,V>
+3. serde_with 以 default-features=false 引 schemars，schemars 再以
+   default-features=false 引 indexmap
+4. indexmap 的 has_std cfg 由 std feature 决定（见其 build.rs）：
+   有 std → IndexMap<K, V, S = RandomState>（S 有默认值，2 泛型可用）
+   无 std → IndexMap<K, V, S>（S 无默认值，必须给 3 个）
+5. schemars 只给 2 个泛型 → E0107
+
+**关键**：build-dependencies 与 dependencies 的 feature 解析相互独立。
+把 indexmap 加在 [dependencies] 下时，cargo tree 显示 std 已启用、
+但完全无效 —— schemars 是经 tauri-build 这个 build-dependency 引入的。
+必须声明在 [build-dependencies] 段。
+
+判据：构建耗时从 ~60 秒失败变为 10-17 分钟成功，产出
+target/release/bundle/nsis/CnCoder_1.0.423_x64-setup.exe。
+
+## 构建脚本缺 UTF-8 BOM（两个脚本实际不可用）
+
+scripts/build.ps1 与 scripts/clean-build-cache.ps1 无 BOM，
+在中文 Windows 上按 GBK 解码，注释里的中文吃掉右括号，导致脚本解析报错。
+sync-version.ps1 本就带 BOM。已补 BOM。
+
+## 产物
+
+- CnCoder_1.0.423_x64-setup.exe（NSIS）
+- CnCoder_CLI_1.0.423_x64.zip（含 bin/rg.exe）
+
+历史产物与本地 tag v1.0.409-414 均完整保留。

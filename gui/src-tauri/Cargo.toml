@@ -51,6 +51,20 @@ windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Com"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# v1.0.423：必须加在 [build-dependencies]，加在 [dependencies] 无效。
+#
+# 故障链：tauri-build（build-dependency）→ schemars 0.8.x（开 preserve_order）
+#   → `preserve_order` 使 schemars 的 `Map<K,V>` 改用 `indexmap::IndexMap<K,V>`
+#   → serde_with 以 default-features=false 引 schemars，schemars 再以
+#     default-features=false 引 indexmap
+#   → indexmap 的 `has_std` cfg 由 `std` feature 决定（见其 build.rs）：
+#       有 std → `IndexMap<K, V, S = RandomState>`（S 有默认值，2 泛型可用）
+#       无 std → `IndexMap<K, V, S>`（S 无默认值，必须给 3 个）
+#   → schemars 只给 2 个泛型 → error[E0107]
+#
+# 关键：build-dependencies 与 dependencies 的 feature 解析相互独立，
+# 所以 `std` 必须声明在 tauri-build 这一侧（下方）才生效。
+indexmap = { workspace = true }
 
 [[example]]
 name = "e2e_test"
