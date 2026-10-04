@@ -96,6 +96,48 @@ def upload_asset(release_id: str, path: str, name: str) -> None:
     print(f"  完成 {name}", flush=True)
 
 
+def release_body() -> str:
+    """Release 说明（CHANGELOG 的精简版 + 关键修复）。"""
+    return f"""## v{VERSION}
+
+### 新增：`script` 沙箱脚本工具
+
+让模型在沙箱内**批量调用其他工具并自行过滤结果**，只有摘要进入模型上下文。
+
+| 指标 | 之前 | 现在 |
+|---|---|---|
+| N 次工具调用的模型可见 token | 累加，O(N x 输出大小) | **O(1)**，脚本内聚合 |
+| 模型需自行处理的大输出 | 全部 | 0（沙箱内过滤） |
+| 多工具并发 | N 轮 tool_call | 一轮 |
+
+安全模型**不依赖"沙箱能拦住什么"，而依赖"我们注入了什么"**：rhai 默认无
+文件/网络/进程/环境变量，能力全靠白名单注入；`tools.invoke` 回调的是
+**与模型直调完全相同的执行入口**，权限与审批链完整生效。
+
+### 修复
+
+- **R13-DEP-004**：`script` 工具此前**从未真正注册**（注册代码误置于仅 GUI
+  调用的函数内），且注册失败只 warn 不报错，导致模型看不到该工具。
+- **R13-DEEP-004**：`resolve_path` 在 `working_dir` 退化为空（首启未配置项目根）
+  时**无限自递归**，任何 `read_file` 绝对路径调用都会使进程爆栈。
+- **R13-DEP-002**：模型可控的 `max_output_tokens` 可致整数下溢 panic；
+  `t * 4` 未查溢出。已加饱和运算与上下界钳制。
+- **R13-DEP-003**：`script` 可能永久占死 tokio blocking 线程（`join()` 无期限
+  阻塞），已加看门狗。
+- **GUI/NSIS 构建失败**（v1.0.415-422 均无安装包）：`schemars` 0.8.x 经
+  `tauri-build`（build-dependency）以 `default-features=false` 引 `indexmap`，
+  使其落到 S 无默认值的 no_std 分支 → E0107。已在 `[build-dependencies]`
+  侧显式打开 `indexmap` 的 `std` feature。
+- **构建脚本缺 UTF-8 BOM**：`build.ps1` / `clean-build-cache.ps1` 在中文
+  Windows 上被按 GBK 解码导致解析报错，两个脚本实际不可用。
+
+### 说明
+
+`resolve_path` 修复与 `script` 工具的关联是**间接**的：爆栈被两阶段流程第一个
+踩到，但与 rhai、两轮求值、`Box::pin` 均无关。
+"""
+
+
 def main() -> None:
     # ── 1. 远程 remote ──
     remotes = subprocess.run(["git", "remote"], capture_output=True, text=True).stdout.split()
@@ -105,18 +147,46 @@ def main() -> None:
     else:
         subprocess.run(["git", "remote", "set-url", "origin", REMOTE], check=True)
 
-    # ── 2. 检查远程是否已存在同名 tag/release（禁止重复发布）──
-    existing_tags = [t["name"] for t in api("GET", "/tags?per_page=100")]
-    if TAG in existing_tags:
-        sys.exit(f"远程已存在 tag {TAG} —— 按规则禁止用已发布版本号再次发布")
-    print(f"远程 tag 检查通过（{TAG} 不存在）", flush=True)
+    # ── 2. 检查该 tag 是否已有 release（禁止重复发布）──
+    #
+    # 注意：**只检查 release，不检查 tag**。
+    # 最初这里同时检查 tag，导致「刚为本版本推完 tag 就无法发版」——
+    # 而 skill 的正常流程正是 Step 4 先 push tag、Step 6 再建 release。
+    # 真正需要拦的是「这个版本号已经发过版」，判据是 release 列表。
+    existing_tags = {t["name"] for t in api("GET", "/tags?per_page=100")}
+    if TAG not in existing_tags:
+        print(f"警告：远程尚无 tag {TAG}，请确认是否已 push", flush=True)
+    else:
+        print(f"远程 tag {TAG} 已就绪", flush=True)
+
+    existing_releases = api("GET", "/releases?per_page=100")
+    for r in existing_releases:
+        if r.get("tag_name") == TAG:
+            sys.exit(f"远程已存在 {TAG} 的 release（id={r['id']}）——禁止重复发布")
+    print("远程 release 检查通过（可发布）", flush=True)
 
     # ── 3. 清理本次构建的临时目录 ──
     for junk in ("cli_pkg_tmp",):
         if os.path.isdir(junk):
             subprocess.run(["cmd", "/c", "rmdir", "/s", "/q", junk], check=False)
 
-    print("完成。请在调用方执行 git push 与后续步骤。", flush=True)
+    # ── 4. 创建 release（Skill Step 6）──
+    rel = api("POST", "/releases", {
+        "tag_name": TAG,
+        "name": "CnCoder " + TAG,
+        "body": release_body(),
+        "target_commitish": "master",
+        "draft": False,
+        "prerelease": False,
+    })
+    rid = str(rel["id"])
+    print(f"Release RID={rid}", flush=True)
+
+    # ── 5. 上传附件（Skill Step 7）──
+    for path, name in ASSETS:
+        upload_asset(rid, path, name)
+
+    print("=== 发布完成 ===", flush=True)
 
 
 if __name__ == "__main__":

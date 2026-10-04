@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Gitee 免交互推送脚本（master + tag）。
+
+实测踩坑（本脚本存在的原因）：
+1. 本机全局配了 Git Credential Manager（GCM），直接 `git push` 会弹凭据窗口；
+2. 即使设了 GIT_ASKPASS + GIT_TERMINAL_PROMPT=0，git 仍可能调用 **system 级**
+   credential helper（本机是 git-credential-helper-selector），该调用**无窗口
+   但会无限期挂起** —— 实测 push 卡住 1 小时 12 分、进程 CPU 增量为 0，只能强杀。
+3. 故改为：把令牌放进 `http.extraHeader`（仅存在于进程命令行，不落盘），
+   并用 `-c credential.helper=`（空值）清空 helper 列表。
+
+安全约束：
+- 令牌只从环境变量 GITEE_PAT 读取，**不写入 .git/config**
+- remote URL 始终保持干净的 https://gitee.com/...
+- 临时文件用完即删
+
+用法：
+    python push-gitee.py            # 推 master + tag v1.0.423
+    python push-gitee.py --no-tags  # 只推 master
+"""
+import base64
+import os
+import subprocess
+import sys
+
+REMOTE = "https://gitee.com/chydroid/cncoder.git"
+TAG = "v1.0.423"
+
+
+def run(args, **kw):
+    r = subprocess.run(args, capture_output=True, text=True, **kw)
+    if r.returncode != 0:
+        # 打印时脱敏
+        safe = ["***" if "extraHeader" in a else a for a in args]
+        print("FAILED:", " ".join(safe))
+        print(r.stdout)
+        print(r.stderr)
+        sys.exit(r.returncode)
+    return r
+
+
+def main():
+    token = os.environ.get("GITEE_PAT", "").strip()
+    if not token:
+        sys.exit("环境变量 GITEE_PAT 未设置")
+
+    remotes = subprocess.run(
+        ["git", "remote"], capture_output=True, text=True
+    ).stdout.split()
+    if "origin" not in remotes:
+        run(["git", "remote", "add", "origin", REMOTE])
+    else:
+        run(["git", "remote", "set-url", "origin", REMOTE])
+
+    auth = "Authorization: Basic " + base64.b64encode(
+        f"chydroid:{token}".encode()
+    ).decode()
+
+    # credential.helper= 传空值 → 清空 helper 列表，git 不再问任何人
+    base = [
+        "git",
+        "-c", "credential.helper=",
+        "-c", f"http.extraHeader={auth}",
+        "-c", "core.askPass=",
+    ]
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    env["GCM_MODALPROMPT"] = "0"
+
+    print("=== push master ===", flush=True)
+    run(base + ["push", "origin", "master"], env=env)
+    print("=== push tag %s ===" % TAG, flush=True)
+    if "--no-tags" not in sys.argv:
+        run(base + ["push", "origin", TAG], env=env)
+    print("=== 推送完成 ===", flush=True)
+
+
+if __name__ == "__main__":
+    main()
