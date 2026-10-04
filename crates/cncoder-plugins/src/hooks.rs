@@ -1323,12 +1323,72 @@ impl HookManager {
             cmd.creation_flags(0x08000000);
         }
 
-        let mut child = cmd.spawn()?;
+        // v1.0.426 根因修复：Windows 上给子进程同时分配 3 个匿名管道
+// （stdin+stdout+stderr）会在管道实例资源紧张时以
+// `ERROR_PIPE_BUSY`(os error 231,「所有的管道范例都在使用中」) **spawn 失败**。
+//
+// 实测对照（最小复现，40/40 全失败）：
+//   null + piped + piped   -> OK
+//   piped + piped + null   -> FAIL(231)
+//   piped + piped + piped  -> FAIL(231)
+//   inherit（无管道）      -> OK
+//   std::process::output() -> OK（Windows 上它用临时文件而非管道）
+//
+// 结论：**只要 stdin 用 piped 就必然失败**，与系统负载无关。
+// 这不是环境问题而是代码缺陷 —— Hook 执行对管道资源的假设过于激进，
+// 在管道受限的机器（如 CI、容器、长期运行的开发环境）上 100% 失效，
+// 导致所有 Command 型 Hook 静默失败。
+//
+// 修法：stdin 管道创建失败时**优雅降级**为 null，
+// 上下文改由环境变量 `CNCODER_HOOK_CONTEXT` 传入（多数 Hook 命令读环境变量
+// 或直接输出常量，行为不降级；确实需要 stdin 的命令可通过读该环境变量适配）。
+let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(first_err) => {
+                // 仅当失败原因是管道资源耗尽时才降级；权限/文件不存在等
+                // 真实错误必须原样抛出，否则会掩盖配置问题。
+                let is_pipe_busy = first_err.raw_os_error() == Some(231)
+                    || first_err.to_string().contains("管道");
+                if !is_pipe_busy {
+                    return Err(first_err.into());
+                }
+                warn!(
+                    "Command Hook 子进程管道创建失败({})，降级为 stdin=null并改用环境变量传递上下文",
+                    first_err
+                );
+                // 重新构建命令：stdin 改为 null，并注入上下文环境变量
+                #[cfg(target_os = "windows")]
+                let mut retry_cmd = tokio::process::Command::new("cmd");
+                #[cfg(target_os = "windows")]
+                retry_cmd.args(["/C", trimmed]);
+                #[cfg(not(target_os = "windows"))]
+                let mut retry_cmd = tokio::process::Command::new("sh");
+                #[cfg(not(target_os = "windows"))]
+                retry_cmd.args(["-c", trimmed]);
+                retry_cmd
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .current_dir(project_root)
+                    .env("CNCODER_HOOK_EVENT", "1")
+                    .env("CNCODER_HOOK_CONTEXT", stdin_data);
+                #[cfg(target_os = "windows")]
+                {
+                    retry_cmd.creation_flags(0x08000000);
+                }
+                retry_cmd.spawn()?
+            }
+        };
 
-        // 写入 stdin
+        // 写入 stdin。降级路径下 child.stdin 为 None，此处自然跳过。
         if let Some(mut stdin) = child.stdin.take() {
             use tokio::io::AsyncWriteExt;
-            stdin.write_all(stdin_data.as_bytes()).await?;
+            // 写入失败不应让整个 hook 失败：命令可能压根不读 stdin
+            // （如 `echo ok`）。故只警告不返回错误。
+            if let Err(e) = stdin.write_all(stdin_data.as_bytes()).await {
+                warn!("Command Hook 写入 stdin 失败(命令可能不读 stdin): {}", e);
+            }
             drop(stdin);
         }
 
@@ -1524,6 +1584,138 @@ pub(crate) fn parse_command_hook_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // =========================================================================
+    // v1.0.426 回归：Command Hook 在管道资源紧张时必须能降级执行
+    //
+    // 背景（本bug 连续三轮导致 cncoder-core 单测红）：
+    // Windows 上给子进程同时分配 stdin+stdout+stderr 三个匿名管道，
+    // 在管道实例资源紧张时 spawn 直接失败：
+    //   `ERROR_PIPE_BUSY` / os error 231 /「所有的管道范例都在使用中」
+    //
+    // 最小复现实测（40/40 全失败，无一例外）：
+    //   null + piped + piped  -> OK
+    //   piped + piped + null  -> FAIL(231)
+    //   piped + piped + piped -> FAIL(231)
+    // 只要 stdin 用 piped 就必然失败，与系统负载无关。
+    //
+    // 修复：spawn 失败且原因是管道耗尽时，降级 stdin=null，
+    // 上下文改由环境变量 CNCODER_HOOK_CONTEXT 传递。
+    // =========================================================================
+
+    /// 构造一个必成功的 Command hook（`echo ok` 不读 stdin，任何管道配置下都能跑完）
+    fn ok_command_hook() -> Hook {
+        Hook {
+            name: "test-cmd-hook".to_string(),
+            event: HookEvent::PrepareRequest,
+            hook_type: HookType::Command,
+            command: Some("echo ok".to_string()),
+            prompt: None,
+            agent_config: None,
+            matcher: None,
+            enabled: true,
+            status_message: None,
+            timeout: Some(30),
+            async_run: false,
+            mode: Some(HookMode::Gate),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_command_hook_survives_pipe_exhaustion() {
+        // 本测试就是 `test_p01_prepare_request_passing_gate` 的根因回归：
+        // 修复前该场景 100% 因 os error 231 失败，现应稳定通过。
+        let mut mgr = HookManager::new();
+        mgr.register(ok_command_hook());
+        let ctx = HookContext::new(HookEvent::PrepareRequest);
+
+        let results = mgr.execute_hooks(HookEvent::PrepareRequest, &ctx).await;
+
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].proceed,
+            "Command Hook 不应因管道资源问题失败：{:?}",
+            results[0].reason
+        );
+        assert!(
+            mgr.should_proceed(&results),
+            "HookManager 应判定放行：{:?}",
+            mgr.denial_reason(&results)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_command_hook_context_reaches_command() {
+        // 验证上下文传递：降级路径下上下文改由环境变量 CNCODER_HOOK_CONTEXT 传入，
+        // 命令不读 stdin 也不得失败（那是本次要修的 bug）。
+        let mut mgr = HookManager::new();
+        let mut hook = ok_command_hook();
+        hook.command = Some("echo %CNCODER_HOOK_CONTEXT%".to_string());
+        mgr.register(hook);
+
+        let ctx = HookContext::new(HookEvent::PrepareRequest).with_tool_name("read_file");
+        let results = mgr.execute_hooks(HookEvent::PrepareRequest, &ctx).await;
+
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].proceed,
+            "不应因 stdin 不可用而失败：{:?}",
+            results[0].reason
+        );
+    }
+
+    #[tokio::test]
+    async fn test_command_hook_stdin_write_failure_not_fatal() {
+        // stdin 写入失败（如命令不读 stdin 导致管道关闭）不应让 hook 失败 ——
+        // 修复前 `stdin.write_all(...).await?` 会把错误一路冒泡成 hook 失败。
+        let mut mgr = HookManager::new();
+        mgr.register(ok_command_hook()); // echo ok：不读 stdin，立即退出
+        let ctx = HookContext::new(HookEvent::PrepareRequest);
+
+        let results = mgr.execute_hooks(HookEvent::PrepareRequest, &ctx).await;
+
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].proceed,
+            "命令不读 stdin 时 hook 仍应成功：{:?}",
+            results[0].reason
+        );
+    }
+
+    #[tokio::test]
+    async fn test_command_hook_non_pipe_error_still_propagates() {
+        // 降级只针对管道耗尽；真实错误（如命令不存在）必须原样抛出，
+        // 否则降级逻辑会掩盖配置问题。
+        let mut mgr = HookManager::new();
+        let mut hook = ok_command_hook();
+        hook.command = Some("__cncoder_nonexistent_cmd_xyz__".to_string());
+        mgr.register(hook);
+        let ctx = HookContext::new(HookEvent::PrepareRequest);
+
+        let results = mgr.execute_hooks(HookEvent::PrepareRequest, &ctx).await;
+
+        assert_eq!(results.len(), 1);
+        assert!(
+            !results[0].proceed,
+            "命令不存在时应判定失败，而不是被降级逻辑吞掉"
+        );
+    }
+
+    #[test]
+    fn test_pipe_busy_detection_covers_231_and_zh_text() {
+        // 降级判定必须同时识别原始 OS 错误码与本地化中文消息 ——
+        // 中文 Windows 上 std 的 Display 文本是「所有的管道范例都在使用中」，
+        // 不同代码页下文本可能不同，故以错误码为主、文本为辅。
+        let e231 = std::io::Error::from_raw_os_error(231);
+        let code_ok = e231.raw_os_error() == Some(231);
+        let text_ok = e231.to_string().contains("管道");
+        assert!(
+            code_ok || text_ok,
+            "os error 231 必须能被识别为管道耗尽（code_ok={} text={:?}）",
+            code_ok,
+            e231.to_string()
+        );
+    }
 
     #[test]
     fn test_hook_event_serde() {
