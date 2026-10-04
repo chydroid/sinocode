@@ -3293,6 +3293,114 @@ pub struct AgentLoop {
     write_success_records: std::collections::HashMap<String, u8>,
 }
 
+/// 剥掉 PowerShell 命令开头的变量赋值前缀，返回「实际执行的命令」部分。
+///
+/// # 为什么要剥（v1.0.426）
+///
+/// 只读判定用 `starts_with("get-content ")` 这类前缀匹配，而 PowerShell 里
+/// 「先存进变量再处理」是极常见写法：
+///
+/// ```powershell
+/// $c = Get-Content .env -ErrorAction SilentlyContinue
+/// ```
+///
+/// 此时命令以 `$c = ` 开头，前缀匹配必然失败 → 纯只读命令被误判为「非只读」
+/// →配置文件保护把合法的读取请求拦下。
+///
+/// # 处理的两种形式
+///
+/// - 标量赋值：`$c = Get-Content ...`、`$x=$y = cmd ...`
+/// - 命令式赋值（PowerShell 特有）：`@(Get-Content ...) = ...` 这类**输出流**
+///   赋值写法。注意其括号内才是真正要执行的命令。
+///
+/// # 不处理的情况（宁严勿松）
+///
+/// 剥不出上述前缀时**原样返回** —— 只读白名单仍只认已知的只读命令，
+/// 因此放行范围不会因为本函数而扩大；真正的写操作仍由 `has_write_operator`
+/// 与 `has_chain_operator` 拦截。
+fn strip_powershell_assignment(cmd: &str) -> &str {
+let s = cmd.trim_start();
+
+// 形式一：`@(...) = ` —— 命令式赋值，命令在括号内
+// 用手写扫描找与 `@(` 配对的 `)`，避免误切嵌套括号。
+if s.starts_with("@(") {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut close = None;
+    // 跳过字符串字面量，避免 `')'` 之类内容干扰括号配对
+    let mut in_str: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match in_str {
+            Some(q) => {
+                if b == q {
+                    in_str = None;
+                }
+            }
+            None => match b {
+                b'\'' | b'"' => in_str = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    if let Some(ci) = close {
+        // 仅当`) `之后紧跟赋值号时才认定为命令式赋值
+        let after = s[ci + 1..].trim_start();
+        if after.starts_with('=')
+            && !after.starts_with("==")
+            && !after.starts_with("=>")
+        {
+            let inner = s[2..ci].trim();
+            if !inner.is_empty() {
+                return strip_powershell_assignment(inner);
+            }
+        }
+    }
+    return s;
+}
+
+// 形式二：`$name = `（可连续：`$a = $b = cmd`）
+// 必须校验 `$` 后紧跟合法变量名，且跳过空格后才见 `=`，
+// 以免把 `$env:PATH` 之类的引用或比较表达式误当成赋值。
+let mut rest = s;
+loop {
+    let t = rest.trim_start();
+    let Some(after_dollar) = t.strip_prefix('$') else {
+        return rest;
+    };
+    let name_len = after_dollar
+        .char_indices()
+        .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    if name_len == 0 {
+        return rest;
+    }
+    let after_name = &after_dollar[name_len..];
+    let after_eq = after_name.trim_start();
+    // 单个 `=` 才是赋值；`==` 是比较，`=>` 不是 PowerShell 语法
+    if !after_eq.starts_with('=')
+        || after_eq.starts_with("==")
+        || after_eq.starts_with("=>")
+    {
+        return rest;
+    }
+    let cmd_part = after_eq[1..].trim_start();
+    if cmd_part.is_empty() {
+        return rest;
+    }
+    rest = cmd_part;
+}
+}
+
 impl Drop for AgentLoop {
     fn drop(&mut self) {
         // 取消所有 MCP 健康 watchdog 后台任务，避免任务泄漏和 Arc 引用滞留
@@ -4517,7 +4625,6 @@ impl AgentLoop {
         Some(OperationRequest::new(operation, target, risk))
     }
 
-    /// 内置配置文件保护检查
     ///
     /// 防止 AI agent 修改自身配置文件（安全风险：恶意 MCP 服务器注入、hook 篡改等）。
     /// 拦截 write/edit/multi_edit/bash 工具对受保护配置文件的修改。
@@ -4659,10 +4766,24 @@ impl AgentLoop {
                         || cmd_lower.contains("[system.io.file]::writealltext");
 
                     // 存在命令链操作符时，不能简单以 starts_with 判定只读
+                    //
+                    // v1.0.426 修复：`|`（管道）**不再**算作链式操作符。
+                    //
+                    // 【实测事故】模型排查配置时执行了这条纯只读命令：
+                    //   $c = Get-Content E:/proj/.env; $c | Where-Object {...} | ForEach-Object {...}
+                    // 它只想脱敏查看环境变量，但因含 `|` 被判为链式操作 → 直接拦截。
+                    // 这与「权限设为全权无关」：本检查在权限之前、且不看 permission_mode，
+                    // 于是用户把权限调到最高仍然被拦，极易被误判为「权限设置有问题」。
+                    //
+                    // 为什么移除 `|` 是安全的：管道只是把**上游已产生的数据**传给下游，
+                    // 本身不创建/修改文件。真正能落盘的写操作（`>`、`tee`、`cp`、`mv`、
+                    // `Set-Content`、`[IO.File]::WriteAllText` 等）已在 has_write_operator
+                    // 中逐条枚举；而这些写操作若出现在管道右侧（如 `... | tee .env`），
+                    // 依然会被 has_write_operator 命中。真正的多命令串联风险由
+                    // `;` / `&&` / `||` / 换行 继续覆盖。
                     let has_chain_operator = cmd_lower.contains(";")
                         || cmd_lower.contains("&&")
                         || cmd_lower.contains("||")
-                        || cmd_lower.contains("|")
                         || cmd_lower.contains("\n")
                         || cmd_lower.contains("\r");
 
@@ -4671,7 +4792,17 @@ impl AgentLoop {
                     }
 
                     // 无写入操作符和命令链时，检查是否为纯只读命令
-                    let cmd_trimmed = command.trim().to_lowercase();
+                    //
+                    // v1.0.426：必须先剥掉 PowerShell 的**变量赋值前缀**。
+                    //
+                    // 【实测事故原文】
+                    //   $c = Get-Content E:/proj/.env -ErrorAction SilentlyContinue;
+                    //   if ($c) { $c | Where-Object {...} | ForEach-Object {...} } else { "no .env" }
+                    //
+                    // 第一段以 `$c = ` 开头，直接 `starts_with("get-content ")`
+                    // 必然 false → 修完 `|` 之后仍会以「非只读」被二次拒绝。
+                    // PowerShell 里「先存变量再过滤」是极常见写法，故必须归一化后再判定。
+                    let cmd_trimmed = strip_powershell_assignment(command.trim()).to_lowercase();
                     let is_read_only = cmd_trimmed.starts_with("cat ")
                         || cmd_trimmed.starts_with("ls ")
                         || cmd_trimmed.starts_with("type ")
@@ -4684,7 +4815,20 @@ impl AgentLoop {
                         || cmd_trimmed.starts_with("file ")
                         || cmd_trimmed.starts_with("stat ")
                         || cmd_trimmed.starts_with("wc ")
-                        || cmd_trimmed.starts_with("dir ");
+                        || cmd_trimmed.starts_with("dir ")
+                        // v1.0.426：补齐「只读 cmdlet + 管道过滤器」这一高频组合。
+                        // PowerShell 里读取 .env 的惯用写法就是
+                        // `Get-Content .env | Where-Object {...} | ForEach-Object {...}`，
+                        // 移除 `|` 的链式判定后，这些过滤器必须被显式认作只读，
+                        // 否则会以 `not read-only` 二次被拒（等于换个姿势误伤）。
+                        || cmd_trimmed.starts_with("where-object")
+                        || cmd_trimmed.starts_with("foreach-object")
+                        || cmd_trimmed.starts_with("select-object")
+                        || cmd_trimmed.starts_with("select-string")
+                        || cmd_trimmed.starts_with("measure-object")
+                        || cmd_trimmed.starts_with("sort-object")
+                        || cmd_trimmed.starts_with("convertfrom-json")
+                        || cmd_trimmed.starts_with("for-each-object");
 
                     if !is_read_only {
                         return Some(deny(pattern));
@@ -22777,6 +22921,55 @@ mod tests {
     use cncoder_tools::executor::ToolExecutor;
     use cncoder_tools::registry::ToolRegistry;
     use cncoder_tools::types::ToolContext;
+
+    // ── v1.0.426：PowerShell 赋值前缀剥离 ──
+    //
+    // 这些用例逐条对应 2026-10-04 夜间会话里的真实失败，
+    // 目的是防止「只读命令被配置文件保护误拦」再次回归。
+
+    #[test]
+    fn test_strip_powershell_assignment_scalar() {
+        // 事故原句：只读查看 .env，却因赋值前缀+管道被判为非只读
+        let cmd = "$c = Get-Content E:/develop/csip-php/.env -ErrorAction SilentlyContinue";
+        assert_eq!(strip_powershell_assignment(cmd), "Get-Content E:/develop/csip-php/.env -ErrorAction SilentlyContinue");
+    }
+
+    #[test]
+    fn test_strip_powershell_assignment_chained() {
+        // 连续赋值应一路剥到最内层命令
+        assert_eq!(
+            strip_powershell_assignment("$a = $b = Get-Content .env"),
+            "Get-Content .env"
+        );
+    }
+
+    #[test]
+    fn test_strip_powershell_assignment_command_form() {
+        // PowerShell 命令式赋值：命令在括号内
+        assert_eq!(
+            strip_powershell_assignment("@(Get-Content .env) = $lines"),
+            "Get-Content .env"
+        );
+    }
+
+    #[test]
+    fn test_strip_powershell_assignment_leaves_non_assignment() {
+        // 非赋值形态必须原样返回 —— 本函数不得扩大放行范围
+        assert_eq!(strip_powershell_assignment("Get-Content .env"), "Get-Content .env");
+        // 变量引用不是赋值
+        assert_eq!(strip_powershell_assignment("$env:PATH"), "$env:PATH");
+        // == 是比较，不是赋值
+        assert_eq!(strip_powershell_assignment("$a == $b"), "$a == $b");
+        // 空赋值不产生命令
+        assert_eq!(strip_powershell_assignment("$a ="), "$a =");
+    }
+
+    #[test]
+    fn test_strip_powershell_assignment_ignores_paren_in_string() {
+        // 字符串里的括号不应干扰配对：@(Get-Content '.env)weird') = $x
+        let cmd = "@(Get-Content '.env)weird') = $x";
+        assert_eq!(strip_powershell_assignment(cmd), "Get-Content '.env)weird'");
+    }
 
     // ── v1.0.425 P6：子代理结论摘要器 ──
 

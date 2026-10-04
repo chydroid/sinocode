@@ -23,9 +23,7 @@ use std::time::{Duration, Instant};
 use rhai::Scope;
 use serde_json::Value;
 
-use super::bridge::{
-    is_tool_allowed, register_api, set_const, to_outcome, OutputSink, ScriptTools,
-};
+use super::bridge::{is_tool_allowed, register_api, set_const, OutputSink, ScriptTools};
 use super::engine::{finalize_output, ScriptEngine, ScriptLimits};
 use crate::error::{ToolError, ToolResult};
 use crate::executor::ToolExecutor;
@@ -594,15 +592,18 @@ async fn run_pending_calls(
                             .iter()
                             .map(|(idx, call)| {
                                 let call_budget = remaining(deadline);
-                                let fut = Box::pin(executor.execute(&call.name, &call.args));
+                                // v1.0.426：走 `execute_for_script` 而非 `execute`，
+                                // 让脚本拿到**未截断**的完整结果（Pi 式双额度）。
+                                // 走的仍是同一个 execute_inner —— 权限/审批链完全不变，
+                                // 只是结果里额外带回一份完整版本供脚本过滤。
+                                let fut = Box::pin(executor.execute_for_script(&call.name, &call.args));
                                 let name = call.name.clone();
                                 async move {
                                     let outcome =
                                         match tokio::time::timeout(call_budget, fut).await {
                                             Ok(Ok(res)) => {
-                                                let o =
-                                                    to_outcome(&res, &ScriptLimits::default());
-                                                CallResult::Done(res.success, o.full)
+                                                let o = to_outcome_for_script(&res);
+                                                CallResult::Done(res.success, o)
                                             }
                                             Ok(Err(e)) => {
                                                 // 工具级错误（如参数非法/权限拒绝）不应中断
@@ -643,11 +644,12 @@ async fn run_pending_calls(
             }
             Segment::Serial((idx, call)) => {
                 let call_budget = remaining(deadline);
-                let fut = Box::pin(executor.execute(&call.name, &call.args));
+                // 同上：脚本路径走双额度通道
+                let fut = Box::pin(executor.execute_for_script(&call.name, &call.args));
                 match tokio::time::timeout(call_budget, fut).await {
                     Ok(Ok(res)) => {
-                        let o = to_outcome(&res, &ScriptLimits::default());
-                        slots[idx] = Some((res.success, o.full));
+                        let o = to_outcome_for_script(&res);
+                        slots[idx] = Some((res.success, o));
                     }
                     Ok(Err(e)) => {
                         slots[idx] = Some((false, format!("工具执行失败: {}", e)));
@@ -726,6 +728,50 @@ struct PendingBatch {
     results: Vec<(bool, String)>,
     /// 是否因总预算耗尽而未能执行全部调用
     exhausted: bool,
+}
+
+/// 取脚本应看到的工具结果文本（Pi 式双额度的脚本侧）
+///
+/// # 为什么不能直接用 `result.content`
+///
+/// 各工具在构造 `ToolExecutionResult` 时已按**模型额度**把内容截断
+/// （`TRUNCATE_DEFAULT_MAX_BYTES` = 50KB / 2000 行）。脚本若直接读
+/// `content`，拿到的就是模型看到的那份 —— 「沙箱内过滤」从此没有任何
+/// token收益，只是把同一段截断数据换个格式再吐一遍。
+///
+/// # 优先级
+///
+/// 将工具执行结果转换为交给脚本的文本。
+///
+/// # 双额度模型（v1.0.426）
+///
+/// 本函数读取的 `result.content` 已经是**脚本可见额度**（1 MiB）下的产物：
+/// [`crate::executor::execute_for_script`] 通过 task-local 标记，
+/// 让共享截断原语把上限从模型额度（50KB）提升到脚本额度。
+///
+/// 因此「沙箱内过滤、只让摘要见模型」才真正成立 —— 脚本在最多 1 MiB 的
+/// 原始数据上做聚合/过滤，模型只拿到脚本返回的那几十字节结论。
+///
+/// # 为什么这样做就够了
+///
+/// 曾经这里实现过一条「按内容指纹回查完整结果」的备用路径，但它是死的：
+/// agent 层写入落盘存储的正是 `ToolExecutionResult.content` 本身，
+/// 按自己的指纹反查永远只能查到自己。真正的瓶颈在**截断发生的位置**，
+/// 而不在落盘环节 —— 放宽那里，本函数无需任何特殊处理即可受益。
+///
+/// # 上限
+///
+/// 脚本侧仍受 [`ScriptLimits::max_string_size`]（默认 1 MiB，对齐 Pi 的
+/// bash 1MiB）约束 —— 完整不等于无限，rhai 字符串上限是硬边界。
+fn to_outcome_for_script(result: &ToolExecutionResult) -> String {
+    match (&result.content, &result.error) {
+        (Some(c), _) => {
+            let limited = super::bridge::to_outcome_raw(c, &ScriptLimits::default());
+            limited.full
+        }
+        (None, Some(e)) => e.clone(),
+        (None, None) => String::new(),
+    }
 }
 
 /// 构造 `script` 工具定义（供注册到 registry）

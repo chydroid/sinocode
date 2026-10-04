@@ -8297,8 +8297,34 @@ async fn get_effort_level(state: tauri::State<'_, Arc<AppState>>) -> Result<Stri
 // 插件管理辅助函数
 // =============================================================================
 
-/// 获取当前项目根目录
+/// 获取当前项目根目录（**项目切换的权威来源**）
+///
+/// # 为什么读 `state.project_root` 而不是 `config.general.project_root`
+///
+/// 此前本函数读 `config.general.project_root`，但那**不是**权威值：
+///
+/// - `state.project_root` 在 `set_config("project_root")`（切项目）与
+///   `init_second_instance`（启动）两处写入，是 executor / agent 实际使用的工作目录；
+/// - `config.general.project_root` 只在 `set_config("project_root")` 里写，
+///   且是**持久化**字段 —— 它记着「上一次成功打开的项目」。
+///
+/// 二者会分叉的典型场景（v1.0.426 实测）：
+/// 用户切到 `E:\develop\csip-php` 干活，会话正常；但 `config.general.project_root`
+/// 仍停留在 `E:\develop\daka`。此时 Editor 收到工具的
+/// `tool_call_finished` 事件后调 `read_file` 回读改动内容做diff 预览，
+/// 却拿 `daka` 当根去校验 `csip-php` 下的文件 → 必然报
+/// 「路径逃逸了项目根目录（安全限制）」。
+///
+/// 该报错**与权限无关**（用户即便把权限设为「全权」也照样出现），
+/// 因为它压根不是权限判定，而是「用错了根目录」的安全校验。
+///
+/// 现在统一以 `state.project_root` 为准：它才是工具真正能访问的根。
 async fn get_project_root(state: &AppState) -> String {
+    let root = state.project_root.read().await.clone();
+    // 空/占位值（未打开项目）时退回 config，最后兜底 "." 保持既有语义
+    if !root.is_empty() && root != "." && root != "./" {
+        return root;
+    }
     state
         .config
         .read()

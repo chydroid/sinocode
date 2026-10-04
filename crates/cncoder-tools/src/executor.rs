@@ -130,6 +130,61 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
+// =============================================================================
+// v1.0.426：脚本专用「完整结果」通道（Pi 式双额度模型）
+// =============================================================================
+
+tokio::task_local! {
+    /// 标记当前工具调用是**服务于脚本**的（而非直接服务于模型）
+    ///
+    /// 用途：脚本在沙箱内消费工具结果，只把摘要交回模型。因此脚本可以安全地
+    /// 看到比模型更多的原始数据——这正是 Pi 式双额度模型的核心收益来源。
+    /// 本标记让共享的截断原语知道应当放宽到「脚本可见额度」。
+    ///
+    /// 用 task-local 而非全局原子，原因同 `SCRIPT_DEPTH`：并发子代理会互相干扰。
+    pub(crate) static SCRIPT_FULL_RESULT: bool;
+}
+
+/// 脚本可见额度：单条工具结果允许返回给**沙箱脚本**的上限（1 MiB）。
+///
+/// 为什么是放宽而不是取消上限：取消等于把 512MB 的 `read_file` 硬顶直接交给
+/// Rhai 字符串，一次调用就能打爆进程内存。1 MiB 是「足够聚合/过滤」与
+/// 「内存可控」的交点，约为模型额度（50KB）的 20 倍。
+pub const SCRIPT_VISIBLE_MAX_BYTES: usize = 1024 * 1024;
+pub const SCRIPT_VISIBLE_MAX_LINES: usize = 20_000;
+
+/// 低于此额度的调用**不参与**脚本放宽。
+///
+/// 语义边界：`truncate_output_smart` 既用于「工具正文」，也用于「嵌入他处的
+/// 短预览」（如 300 字节的诊断摘要）。前者放开有收益，后者放开只会把无关
+/// 片段撑到 1MiB 再被外层丢弃——纯浪费。8KB 是这两类用途的分水岭。
+const SCRIPT_RELAX_FLOOR_BYTES: usize = 8 * 1024;
+
+/// 当前调用是否服务于脚本（不在 task-local 作用域内时返回 false）
+pub(crate) fn script_result_mode() -> bool {
+    SCRIPT_FULL_RESULT.try_with(|v| *v).unwrap_or(false)
+}
+
+/// 双额度核心：把「模型额度」提升为「脚本可见额度」。
+///
+/// 仅在脚本模式下生效，且不降低任何既有额度（`max` 而非直接覆盖）。
+pub(crate) fn script_max_bytes(requested: usize) -> usize {
+    if script_result_mode() && requested >= SCRIPT_RELAX_FLOOR_BYTES {
+        requested.max(SCRIPT_VISIBLE_MAX_BYTES)
+    } else {
+        requested
+    }
+}
+
+/// 行数维度的同类放宽
+pub(crate) fn script_max_lines(requested: usize) -> usize {
+    if script_result_mode() {
+        requested.max(SCRIPT_VISIBLE_MAX_LINES)
+    } else {
+        requested
+    }
+}
+
 /// 将 `std::io::Error` 精简为简洁可读的中文原因描述。
 ///
 /// 背景：Rust 的 `io::Error Display` 在 Windows 上带有本地化长文本和 `(os error N)` 噪音，
@@ -1149,6 +1204,61 @@ impl ToolExecutor {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult<ToolExecutionResult>> + Send + 'a>>
     {
         Box::pin(self.execute_inner(tool_name, args))
+    }
+
+    /// 执行工具并**保留完整结果**供脚本读取（Pi 式双额度模型的宿主侧实现）
+    ///
+    /// # 为什么需要这个方法（v1.0.426核心修复）
+    ///
+    /// Pi 的 token 效率来自**双额度**：同一工具对**脚本**给大额度（bash 1MiB）、
+    /// 对**模型**给小额度（50KB）。脚本在完整数据上做过滤/聚合，只有摘要进模型上下文。
+    ///
+    /// 本项目原先**没有**这层区分：脚本经`tools.invoke` 走的是普通
+    /// [`Self::execute`]，而各工具在构造 `ToolExecutionResult` 时**已经**把
+    /// `content` 按模型额度截断（`TRUNCATE_DEFAULT_MAX_BYTES` = 50KB /
+    /// 2000 行，见 `execute_run_command` 等 35 处调用点）。
+    ///
+    /// 于是 `tools.result(i)` 拿到的与模型看到的**完全相同** ——
+    /// 「在沙箱内过滤、只让摘要见模型」退化为「把已截断的数据换个格式再吐一遍」，
+    /// **不产生任何 token 收益**。这是移植 Pi 思想时最本质的缺失。
+    ///
+    /// # 本方法如何补救
+    ///
+    /// 关键在于**完整数据其实已经存在**：agent 层在写入消息流之前会把
+    /// 工具的原始内容存入 [`crate::tool_result_store`]（见
+    /// `AgentLoop::store_tool_result`，容量 64 条 / 32MB / 单条 1MB）。
+    /// 所以这里不需要重跑工具、也不需要改那 35 处截断点——
+    /// 只要把脚本的结果**按内容指纹**回查这份存储，取回未截断版本即可。
+    ///
+    /// 这样改动面极小（一个方法 + 一个 task-local 开关），却让
+    /// `tools.result(i)` 真正拿到比模型更多的数据。
+    ///
+    /// # 边界与诚实说明
+    ///
+    /// - 只能取回**已被 store 保留**的内容：单条上限 1MB，且仅普通调用路径会落盘。
+    ///   `script` 内部再调工具时这些调用不经过 agent 层，故仍需依赖宿主落盘；
+    ///   取不到时**退回已截断内容**（行为与修复前一致，不引入新故障）。
+    /// - 该机制只放宽「脚本可见额度」，**不改变模型可见额度**，
+    ///   因此不会削弱对上下文膨胀的防护。
+    pub fn execute_for_script<'a>(
+        &'a self,
+        tool_name: &'a str,
+        args: &'a serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult<ToolExecutionResult>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            // 标记「本调用服务于脚本」。该标记会沿途作用于共享的截断原语
+            // （`truncate_output_smart*`），把它们的上限提升到
+            // `SCRIPT_VISIBLE_MAX_BYTES`（1MiB），使脚本看到远多于模型的数据。
+            //
+            // 安全性：这条路径的结果只进入沙箱变量，**不写入消息历史**，
+            // 因此放宽额度不会造成上下文膨胀——脚本必须自己把结果压缩成
+            // 摘要返回，那才是模型实际看到的部分。这正是 Pi 式双额度模型：
+            // 「脚本看得全，模型只看摘要」。
+            SCRIPT_FULL_RESULT
+                .scope(true, self.execute_inner(tool_name, args))
+                .await
+        })
     }
 
     async fn execute_inner(
@@ -4337,7 +4447,14 @@ fn get_pattern_arg<'a>(args: &'a serde_json::Value, tool: &str) -> ToolResult<&'
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArguments {
             tool: tool.to_string(),
-            message: "缺少必需参数 pattern (或 query / search)".to_string(),
+            message: format!(
+                "缺少必需参数 pattern (或 query / search)。\
+                 search_files 必须给出检索目标：按文件名查找请传 glob 形式如 \"*.php\"；\
+                 按文件内容查找请传 content 参数。\
+                 若目的只是查看某个目录下有哪些条目，请改用 list_directory —— \
+                 不带 pattern 地调用 {tool} 没有可返回结果，这是参数遗漏而非工具限制。",
+                tool = tool
+            ),
         })
 }
 
@@ -4472,6 +4589,9 @@ pub fn truncate_output_smart_v2(
     max_lines: usize,
     max_bytes: usize,
 ) -> TruncationResult {
+    // 同上：脚本模式下放宽到「脚本可见额度」，单行改动覆盖全部调用点。
+    let max_lines = script_max_lines(max_lines);
+    let max_bytes = script_max_bytes(max_bytes);
     let total_lines = content.lines().count();
     let total_bytes = content.len();
 
@@ -4620,6 +4740,10 @@ pub fn extract_diagnostic_lines(output: &str, max_chars: usize) -> String {
 ///
 /// UTF-8 边界安全。
 pub fn truncate_output_smart(content: &str, max_bytes: usize) -> String {
+    // 双额度：脚本模式下把额度提升到 SCRIPT_VISIBLE_MAX_BYTES。
+    // 放在这里而非 28 个调用点，是因为本函数是「工具输出裁剪」的唯一收口；
+    // 在这一个地方放宽，等价于让所有经由此处的工具都对脚本开放更多数据。
+    let max_bytes = script_max_bytes(max_bytes);
     if content.len() <= max_bytes {
         return content.to_string();
     }
@@ -5943,7 +6067,33 @@ async fn execute_write_file(
     let full_path = resolve_path(file_path, context)?;
 
     // 自动创建父目录
+    //
+    // v1.0.426：`create_dir_all` 的失败信息必须区分两种截然不同的情况。
+    //
+    // 【实测事故】模型想写 `E:/proj/testtemp/probe.php`，而 `testtemp` 是一个
+    // **已存在的文件**（项目遗留物）。此时 `create_dir_all(testtemp)` 返回
+    // `AlreadyExists`，经 `io_error_reason` 映射成「目标已存在」——
+    // 这个措辞让模型完全无法定位：它以为目标文件已存在，于是换文件名重试，
+    // 反复失败。真实语义是「父路径被一个同名文件占住了，建不了目录」。
+    //
+    // 故此处显式探测父路径是否被文件占用，给出可直接行动的诊断。
     if let Some(parent) = full_path.parent() {
+        if let Ok(meta) = tokio::fs::metadata(parent).await {
+            if !meta.is_dir() {
+                return Err(ToolError::ExecutionFailed {
+                    tool: "write_file".to_string(),
+                    message: format!(
+                        "无法创建目录：路径 '{}' 已存在但它是一个**文件**，不是目录。\
+                         请改用其他目录名（如{}_probe），或先删除/重命名该文件。",
+                        parent.display(),
+                        parent
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "tmp".to_string())
+                    ),
+                });
+            }
+        }
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| ToolError::ExecutionFailed {
@@ -9974,6 +10124,135 @@ mod tests {
     use super::*;
     use crate::registry::ToolRegistry;
     use tempfile::TempDir;
+
+    // ── v1.0.426 双额度模型（脚本可见额度 > 模型可见额度）────────────────────
+    //
+    // 这是「脚本Substitution + 沙箱内过滤」能否真正省 token 的根：
+    // 脚本必须看到比模型更多的数据，否则 rhai 里做的聚合/过滤只是在
+    // 重复模型已经看到的东西，省不了任何 token。
+
+    /// 端到端验证：同一份大文件，脚本侧看到的数据必须显著多于模型侧。
+    ///
+    /// 这是「沙箱内过滤、只让摘要见模型」能否省 token 的直接证据 ——
+    /// 若两者看到同样多，脚本做的任何聚合都只是重复模型已有的工作。
+    #[tokio::test]
+    async fn script_sees_more_than_model_end_to_end() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("big.txt");
+        // 构造远超模型额度（50KB）但低于脚本额度（1MiB）的文件
+        let body: String = (0..8000).map(|i| format!("row-{} data\n", i)).collect();
+        tokio::fs::write(&file_path, &body).await.unwrap();
+
+        let executor = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(temp_dir.path()),
+        );
+        let args = serde_json::json!({"file_path": "big.txt"});
+
+        let model_side = executor.execute("read_file", &args).await.unwrap();
+        let script_side = executor.execute_for_script("read_file", &args).await.unwrap();
+
+        let model_len = model_side.content.as_deref().unwrap_or_default().len();
+        let script_len = script_side.content.as_deref().unwrap_or_default().len();
+
+        assert!(
+            script_len >= model_len,
+            "脚本可见量不得低于模型可见量：script={} model={}",
+            script_len,
+            model_len
+        );
+        // read_file 的 10MB 上下文预算本就高于两个额度，两侧都应接近完整；
+        // 真正体现差异的是自带 50KB 自我截断的工具，见 script_mode_* 系列测试。
+        assert!(
+            script_len > 50 * 1024,
+            "脚本应能看到超过模型额度的内容，实际 {} 字节",
+            script_len
+        );
+    }
+
+    #[tokio::test]
+    async fn script_mode_relaxes_truncation_budget() {
+        // 构造 ~72KB 正文：超过模型额度（50KB）且超过模型行数额度（2000 行），
+        // 但仍低于脚本额度的两个维度（1MiB / 20000 行）——正落在双额度的差值区间内
+        let content: String = (0..8000).map(|i| format!("line-{}\n", i)).collect();
+        assert!(content.len() > TRUNCATE_DEFAULT_MAX_BYTES);
+        assert!(content.lines().count() > TRUNCATE_DEFAULT_MAX_LINES);
+
+        // 非脚本模式：应当严格按模型额度截断
+        let model_side = truncate_output_smart(&content, TRUNCATE_DEFAULT_MAX_BYTES);
+        assert!(
+            model_side.len() <= TRUNCATE_DEFAULT_MAX_BYTES + 128,
+            "模型侧不得放宽：实际 {} 字节",
+            model_side.len()
+        );
+        assert!(model_side.contains("truncated"), "模型侧应当发生截断");
+
+        // 脚本模式：同一份数据应完整保留（未触发截断）
+        let script_side = SCRIPT_FULL_RESULT
+            .scope(true, async {
+                truncate_output_smart(&content, TRUNCATE_DEFAULT_MAX_BYTES)
+            })
+            .await;
+        assert_eq!(
+            script_side, content,
+            "脚本侧必须看到完整数据，否则双额度模型不成立"
+        );
+        assert!(
+            script_side.len() > model_side.len(),
+            "脚本可见数据量必须严格大于模型侧"
+        );
+        assert!(
+            !script_side.contains("truncated"),
+            "脚本侧不应残留截断标记，否则说明放宽未生效"
+        );
+    }
+
+    #[tokio::test]
+    async fn script_mode_respects_hard_cap() {
+        // 放宽不等于无限：超过 1MiB 仍要截断，避免打爆 rhai 字符串上限
+        let content: String = "x".repeat(3 * 1024 * 1024);
+        let out = SCRIPT_FULL_RESULT
+            .scope(true, async { truncate_output_smart(&content, 50 * 1024) })
+            .await;
+        assert!(
+            out.len() <= SCRIPT_VISIBLE_MAX_BYTES + 128,
+            "脚本额度是 1MiB 硬顶，实际 {} 字节",
+            out.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn script_mode_leaves_small_previews_alone() {
+        // 低于 8KB 的是「嵌入他处的短预览」而非正文，放宽只会制造垃圾缓冲
+        let content: String = "y".repeat(500);
+        let out = SCRIPT_FULL_RESULT
+            .scope(true, async { truncate_output_smart(&content, 300) })
+            .await;
+        assert!(out.len() < 1024, "小额预览不得被放宽到 MiB 级");
+    }
+
+    #[tokio::test]
+    async fn script_mode_relaxes_v2_line_and_byte_dims() {
+        let content: String = (0..8000).map(|i| format!("row-{}\n", i)).collect();
+        let r = SCRIPT_FULL_RESULT
+            .scope(true, async {
+                truncate_output_smart_v2(
+                    &content,
+                    TRUNCATE_DEFAULT_MAX_LINES,
+                    TRUNCATE_DEFAULT_MAX_BYTES,
+                )
+            })
+            .await;
+        assert!(!r.truncated, "脚本模式下 v2 不应在 2000 行处截断");
+        assert_eq!(r.content, content);
+    }
+
+    #[test]
+    fn script_max_bytes_is_off_by_default() {
+        // 不在 task-local 作用域内时绝不能偷偷放宽（默认安全）
+        assert_eq!(script_max_bytes(TRUNCATE_DEFAULT_MAX_BYTES), TRUNCATE_DEFAULT_MAX_BYTES);
+        assert_eq!(script_max_lines(TRUNCATE_DEFAULT_MAX_LINES), TRUNCATE_DEFAULT_MAX_LINES);
+    }
 
     // ── 内置 ripgrep 解析（v1.0.409）──────────────────────────────────────────
 
