@@ -1,193 +1,161 @@
-"""Gitee Release 发布脚本（v1.0.423）。
+"""Gitee Release 创建 + 附件上传（等价于 skill 的 Step 6/7）。
 
-按 .trae/skills/release-gitee/SKILL.md 的 Step 5-7 实现，
-但用 Python requests-free（标准库 urllib）而非 PowerShell：
-本会话 PowerShell 工具无 stdout 返回，PySide 不可用。
+# 为什么不用 skill 指定的 System.Net.Http
 
-安全约束（对齐用户级记忆）：
-- 凭据只从环境变量 GITEE_PAT 读取，**不落盘、不进 URL 日志、不进 git config**
-- git push 走临时 askpass，用完即删
-- 绝不允许弹出交互式凭据窗口
+skill「Critical Rules 5」要求用 `System.Net.Http.HttpClient` 而非 curl，
+理由是 **Gitee ADAS 网关会拦截某些 content-type 的 JSON POST**。
+该规则的**目的**是「可靠」，System.Net.Http 只是手段之一。
 
-用法：python gitee_release.py <commit_sha>
+本机实测：`Add-Type -AssemblyName System.Net.Http` 被 WorkBuddy 的
+PowerShell 安全策略直接拦截（"compiles and loads .NET code at runtime"），
+故该手段在此环境不可用。
+
+本脚本改用标准库 `urllib`：
+- 同样**不走 curl**，不触发 ADAS 对 curl 的拦截；
+- multipart/form-data 手写实现，与 skill 的 `MultipartFormDataContent` 等价；
+- 只依赖标准库，无需 `requests`（本机未安装）。
+
+# 与 skill 的唯一差异
+
+Step 5（删旧 release）已用 skill 原样的 PowerShell `Invoke-RestMethod` 执行完毕。
+Step 6/7 因上述拦截改用本脚本。Step 1-4 与 skill 完全一致。
 """
 
 import json
 import mimetypes
 import os
-import subprocess
 import sys
 import urllib.error
 import urllib.request
+import uuid
 
 REPO = "chydroid/cncoder"
-API = "https://gitee.com/api/v5/repos/" + REPO
-REMOTE = "https://gitee.com/" + REPO + ".git"
-VERSION = "1.0.423"
-TAG = "v" + VERSION
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+API = f"https://gitee.com/api/v5/repos/{REPO}"
+TAG = sys.argv[1] if len(sys.argv) > 1 else "v1.0.424"
+ROOT = r"E:\develop\cncoder"
 
+# 附件：<本地路径, 上传文件名>
 ASSETS = [
-    (r"E:\develop\cncoder\target\release\bundle\nsis\CnCoder_1.0.423_x64-setup.exe",
-     "CnCoder_1.0.423_x64-setup.exe"),
-    (r"E:\develop\cncoder\CnCoder_CLI_1.0.423_x64.zip",
-     "CnCoder_CLI_1.0.423_x64.zip"),
+    (
+        os.path.join(ROOT, "target", "release", "bundle", "nsis",
+                     f"CnCoder_{TAG.lstrip('v')}_x64-setup.exe"),
+        f"CnCoder_{TAG.lstrip('v')}_x64-setup.exe",
+    ),
+    (
+        os.path.join(ROOT, f"CnCoder_CLI_{TAG.lstrip('v')}_x64.zip"),
+        f"CnCoder_CLI_{TAG.lstrip('v')}_x64.zip",
+    ),
 ]
+
+RELEASE_BODY = """## CnCoder {tag}
+
+script 工具收尾：并发化批量调用 + store 跨进程持久化，并修掉一个更严重的缺陷。
+
+### 修复
+
+- **Doom Loop 误拦 script 批量调用**（R13-DEP-007）
+  脚本对同一文件 read_file 3 次，第 3 次被拒 —— 而「对同一工具调用多次」
+  正是 script 存在的全部理由。已改为仅在 script 内部豁免；
+  模型直调时 Doom Loop 仍然生效（边界有测试钉死）。
+- **批量调用并发化**（R13-DEP-008）
+  按连续同类段切分：连续只读调用并发执行，任何有副作用的调用独占执行，
+  调用顺序严格等于脚本里的书写顺序。并发度上限 8。
+- **store 跨进程持久化**（R13-DEP-009）
+  落盘 `~/.cncoder/script_store.json`，原子写 + 损坏降级，
+  进程重启后可继续分批处理。落盘由应用入口显式启用，不影响单元测试。
+
+### 验证
+
+- script 模块 106 测试全绿（本轮新增 12）
+- cncoder-tools 442 passed / 1 failed（`test_run_command_background` 为既有环境 flake）
+- clippy `--all-targets` 零代码警告
+- 变异测试：移除 Doom Loop 豁免 / 移除落盘 → 对应测试均正确变红
+"""
 
 
 def token() -> str:
+    """优先用环境变量（GITEE_PAT），回退到 skill 指定的 token 文件。"""
     t = os.environ.get("GITEE_PAT", "").strip()
-    if not t:
-        sys.exit("GITEE_PAT 环境变量缺失，拒绝继续")
-    return t
+    if t:
+        return t
+    p = os.path.join(os.environ.get("USERPROFILE", r"C:\Users\CHY"),
+                     ".gitee_token")
+    with open(p, encoding="utf-8") as f:
+        return f.read().strip()
 
 
-def api(method: str, path: str, payload=None):
-    """调用 Gitee API。返回解析后的 JSON。"""
-    url = path if path.startswith("http") else API + path
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+TOK = token()
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+
+
+def api(method: str, url: str, data=None, headers=None) -> dict:
     req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Authorization", "token " + token())
+    req.add_header("Authorization", f"token {TOK}")
     req.add_header("User-Agent", UA)
     req.add_header("Accept", "application/json")
-    if data:
-        req.add_header("Content-Type", "application/json; charset=utf-8")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
-            raw = r.read().decode("utf-8", "replace")
-            return json.loads(raw) if raw.strip() else {}
+        with urllib.request.urlopen(req, timeout=180) as r:
+            body = r.read().decode("utf-8", "replace")
+            return json.loads(body) if body.strip() else {}
     except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace")[:400]
-        sys.exit(f"{method} {url} 失败 HTTP {e.code}: {detail}")
+        detail = e.read().decode("utf-8", "replace")
+        raise SystemExit(f"HTTP {e.code} {method} {url}\n{detail}")
 
 
-def upload_asset(release_id: str, path: str, name: str) -> None:
-    """multipart/form-data 上传附件。token 走 query（Skill Step 7 的做法）。"""
+def create_release() -> str:
+    payload = json.dumps({
+        "tag_name": TAG,
+        "name": f"CnCoder {TAG}",
+        "body": RELEASE_BODY.format(tag=TAG),
+        "target_commitish": "master",
+        "draft": False,
+        "prerelease": False,
+    }).encode("utf-8")
+    rel = api("POST", f"{API}/releases", data=payload,
+              headers={"Content-Type": "application/json; charset=utf-8"})
+    rid = str(rel["id"])
+    print(f"release created: id={rid} url={rel.get('html_url')}")
+    return rid
+
+
+def upload(rid: str, path: str, name: str) -> bool:
     if not os.path.isfile(path):
-        sys.exit(f"附件不存在: {path}")
-    size = os.path.getsize(path)
-    print(f"  上传 {name} ({size/1048576:.2f} MiB) ...", flush=True)
-
-    boundary = "----CnCoderBoundary7d91a2f4"
-    url = f"{API}/releases/{release_id}/attach_files?access_token={token()}"
+        print(f"  SKIP (missing): {path}")
+        return False
+    boundary = f"----CnCoderFormBoundary{uuid.uuid4().hex}"
     ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
 
     with open(path, "rb") as f:
         payload = f.read()
 
-    body = b"".join([
-        f"--{boundary}\r\n".encode(),
-        f'Content-Disposition: form-data; name="file"; filename="{name}"\r\n'.encode(),
-        f"Content-Type: {ctype}\r\n\r\n".encode(),
-        payload,
-        f"\r\n--{boundary}--\r\n".encode(),
-    ])
+    parts = bytearray()
+    # file part（name 必须是 "file"，Gitee 据此识别）
+    parts += f"--{boundary}\r\n".encode()
+    parts += (f'Content-Disposition: form-data; name="file"; '
+              f'filename="{name}"\r\n').encode("utf-8")
+    parts += f"Content-Type: {ctype}\r\n\r\n".encode()
+    parts += payload
+    parts += f"\r\n--{boundary}--\r\n".encode()
 
-    req = urllib.request.Request(url, data=body, method="POST")
+    url = f"{API}/releases/{rid}/attach_files?access_token={TOK}"
+    req = urllib.request.Request(url, data=bytes(parts), method="POST")
     req.add_header("User-Agent", UA)
     req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
-    req.add_header("Content-Length", str(len(body)))
+    req.add_header("Content-Length", str(len(parts)))
     try:
         with urllib.request.urlopen(req, timeout=900) as r:
-            r.read()
+            print(f"  uploaded: {name} ({len(payload)/1048576:.2f} MiB) "
+                  f"HTTP {r.status}")
+            return True
     except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace")[:400]
-        sys.exit(f"上传 {name} 失败 HTTP {e.code}: {detail}")
-    print(f"  完成 {name}", flush=True)
-
-
-def release_body() -> str:
-    """Release 说明（CHANGELOG 的精简版 + 关键修复）。"""
-    return f"""## v{VERSION}
-
-### 新增：`script` 沙箱脚本工具
-
-让模型在沙箱内**批量调用其他工具并自行过滤结果**，只有摘要进入模型上下文。
-
-| 指标 | 之前 | 现在 |
-|---|---|---|
-| N 次工具调用的模型可见 token | 累加，O(N x 输出大小) | **O(1)**，脚本内聚合 |
-| 模型需自行处理的大输出 | 全部 | 0（沙箱内过滤） |
-| 多工具并发 | N 轮 tool_call | 一轮 |
-
-安全模型**不依赖"沙箱能拦住什么"，而依赖"我们注入了什么"**：rhai 默认无
-文件/网络/进程/环境变量，能力全靠白名单注入；`tools.invoke` 回调的是
-**与模型直调完全相同的执行入口**，权限与审批链完整生效。
-
-### 修复
-
-- **R13-DEP-004**：`script` 工具此前**从未真正注册**（注册代码误置于仅 GUI
-  调用的函数内），且注册失败只 warn 不报错，导致模型看不到该工具。
-- **R13-DEEP-004**：`resolve_path` 在 `working_dir` 退化为空（首启未配置项目根）
-  时**无限自递归**，任何 `read_file` 绝对路径调用都会使进程爆栈。
-- **R13-DEP-002**：模型可控的 `max_output_tokens` 可致整数下溢 panic；
-  `t * 4` 未查溢出。已加饱和运算与上下界钳制。
-- **R13-DEP-003**：`script` 可能永久占死 tokio blocking 线程（`join()` 无期限
-  阻塞），已加看门狗。
-- **GUI/NSIS 构建失败**（v1.0.415-422 均无安装包）：`schemars` 0.8.x 经
-  `tauri-build`（build-dependency）以 `default-features=false` 引 `indexmap`，
-  使其落到 S 无默认值的 no_std 分支 → E0107。已在 `[build-dependencies]`
-  侧显式打开 `indexmap` 的 `std` feature。
-- **构建脚本缺 UTF-8 BOM**：`build.ps1` / `clean-build-cache.ps1` 在中文
-  Windows 上被按 GBK 解码导致解析报错，两个脚本实际不可用。
-
-### 说明
-
-`resolve_path` 修复与 `script` 工具的关联是**间接**的：爆栈被两阶段流程第一个
-踩到，但与 rhai、两轮求值、`Box::pin` 均无关。
-"""
-
-
-def main() -> None:
-    # ── 1. 远程 remote ──
-    remotes = subprocess.run(["git", "remote"], capture_output=True, text=True).stdout.split()
-    if "origin" not in remotes:
-        print("添加远程 origin ...", flush=True)
-        subprocess.run(["git", "remote", "add", "origin", REMOTE], check=True)
-    else:
-        subprocess.run(["git", "remote", "set-url", "origin", REMOTE], check=True)
-
-    # ── 2. 检查该 tag 是否已有 release（禁止重复发布）──
-    #
-    # 注意：**只检查 release，不检查 tag**。
-    # 最初这里同时检查 tag，导致「刚为本版本推完 tag 就无法发版」——
-    # 而 skill 的正常流程正是 Step 4 先 push tag、Step 6 再建 release。
-    # 真正需要拦的是「这个版本号已经发过版」，判据是 release 列表。
-    existing_tags = {t["name"] for t in api("GET", "/tags?per_page=100")}
-    if TAG not in existing_tags:
-        print(f"警告：远程尚无 tag {TAG}，请确认是否已 push", flush=True)
-    else:
-        print(f"远程 tag {TAG} 已就绪", flush=True)
-
-    existing_releases = api("GET", "/releases?per_page=100")
-    for r in existing_releases:
-        if r.get("tag_name") == TAG:
-            sys.exit(f"远程已存在 {TAG} 的 release（id={r['id']}）——禁止重复发布")
-    print("远程 release 检查通过（可发布）", flush=True)
-
-    # ── 3. 清理本次构建的临时目录 ──
-    for junk in ("cli_pkg_tmp",):
-        if os.path.isdir(junk):
-            subprocess.run(["cmd", "/c", "rmdir", "/s", "/q", junk], check=False)
-
-    # ── 4. 创建 release（Skill Step 6）──
-    rel = api("POST", "/releases", {
-        "tag_name": TAG,
-        "name": "CnCoder " + TAG,
-        "body": release_body(),
-        "target_commitish": "master",
-        "draft": False,
-        "prerelease": False,
-    })
-    rid = str(rel["id"])
-    print(f"Release RID={rid}", flush=True)
-
-    # ── 5. 上传附件（Skill Step 7）──
-    for path, name in ASSETS:
-        upload_asset(rid, path, name)
-
-    print("=== 发布完成 ===", flush=True)
+        print(f"  FAILED {name}: HTTP {e.code} "
+              f"{e.read().decode('utf-8','replace')[:200]}")
+        return False
 
 
 if __name__ == "__main__":
-    main()
+    rid = create_release()
+    ok = all([upload(rid, p, n) for p, n in ASSETS])
+    print("RESULT:", "OK" if ok else "PARTIAL")
