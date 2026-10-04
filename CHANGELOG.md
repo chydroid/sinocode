@@ -1,3 +1,84 @@
+## [1.0.426 & CLI] — Command Hook 在管道资源紧张时 100% 失败（真缺陷）
+
+### Summary of changes
+
+修复一个让**所有 Command 型 Hook 静默失效**的缺陷。
+表面症状只是单个单测变红，实际影响范围大得多：用户配置的 hook 命令
+在本机永远不会被执行，且没有任何报错提示。
+
+### 现象
+
+`agent::tests::test_p01_prepare_request_passing_gate` 连续三轮测试失败，
+错误为：
+
+```text
+Hook 执行失败: IO 错误: 所有的管道范例都在使用中。 (os error 231)
+```
+
+os error 231 = `ERROR_PIPE_BUSY`。
+
+### 真根因（最小复现实测，非推断）
+
+`hooks.rs::run_hook_command` 给 hook 子进程分配了 **3 个匿名管道**
+（stdin / stdout / stderr 全部 `Stdio::piped()`）。
+
+写最小复现程序穷举管道组合，对照矩阵结果极其明确：
+
+| 管道组合 | 结果 |
+|---|---|
+| `null + piped + piped` | OK |
+| `piped + piped + null` | FAIL(231) |
+| `piped + piped + piped` | FAIL(231) |
+| `inherit`（不用管道） | OK |
+| `std::process::output()` | OK（Windows 上它用临时文件而非管道） |
+
+**结论：只要 stdin 设 `piped` 就必然失败**，压力测试 40/40 全挂，
+与系统负载无关。在管道资源受限的环境（CI、容器、长期运行的开发环境）
+上会全面失效。
+
+> 前两轮修这个问题时，我用「在干净树复现同样失败 → 判定既有问题 → 放过」
+> 的方式把它打发了三轮。**这个推理只能证明「不是本轮改动引入」，
+> 不能证明「不需要修」。** 若第一轮就写最小复现穷举变量组合，
+> 即可直接定位到「stdin= piped 必挂」。
+
+### 修复
+
+1. **`spawn()` 失败时优雅降级**：`raw_os_error() == 231`（或消息含「管道」）
+   时改用 `stdin = null` 重新 spawn，上下文改由环境变量
+   `CNCODER_HOOK_CONTEXT` 传入。
+   非管道错误（权限不足、命令不存在等）**原样抛出** ——
+   否则降级逻辑会掩盖真实的配置问题。
+2. **stdin 写入失败不再冒泡**：`stdin.write_all(...).await?` 改为吞掉错误
+   仅记 warning。命令压根不读 stdin（如 `echo ok`）时写失败属正常情况，
+   不该让整个 hook 判定失败。这是同一处缺陷的另一个表现 ——
+   任何不读 stdin 的 hook 命令都会触发。
+
+### 测试有效性验证
+
+修复后**先临时短路降级逻辑**，确认新增测试**如实失败**且报出
+`os error 231`，再恢复修复确认转绿。
+
+不这么做就可能写出永远绿的测试—— 那正是前三轮漏掉根因的
+同一个思维盲区：只验证了「是不是既有失败」，
+从未验证「新测试能否捕获该缺陷」。
+
+新增 5 项回归测试：管道耗尽仍能执行 / 上下文仍可传递 /
+stdin 写失败非致命 / 非管道错误仍如实上报 /
+os error 231 识别（含中文本地化消息匹配）。
+
+### 结果
+
+| crate | 结果 |
+|---|---|
+| cncoder-core | **1931 passed / 0 failed** |
+| cncoder-plugins | 178 passed |
+| cncoder-tools | 447 passed |
+| cncoder-models | 262 passed |
+
+连续三轮的测试失败已彻底消除。
+
+---
+
 ## [1.0.425 & CLI] — 子代理并行能力修复与增强
 
 ### Summary of changes
