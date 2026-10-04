@@ -7,7 +7,24 @@ import os
 import zipfile
 
 ROOT = r"E:\develop\cncoder"
-VER = "1.0.423"
+# 版本号从 Cargo.toml 的 [workspace.package] 读取，**不要硬编码**。
+# 硬编码的后果：本轮 VER 仍是 1.0.423，而实际构建的是 1.0.424 ——
+# 产物文件名与内容不符，且要等到发版才可能发现。
+def _read_version() -> str:
+    cargo = os.path.join(ROOT, "Cargo.toml")
+    in_ws = False
+    with open(cargo, encoding="utf-8") as f:
+        for line in f:
+            t = line.strip()
+            if t.startswith("["):
+                in_ws = t == "[workspace.package]"
+                continue
+            if in_ws and t.startswith("version"):
+                return t.split("=", 1)[1].strip().strip('"').strip("'")
+    raise RuntimeError("未能在 Cargo.toml 的 [workspace.package] 找到 version")
+
+
+VER = _read_version()
 TMP = os.path.join(ROOT, "cli_pkg_tmp")
 ZIP = os.path.join(ROOT, f"CnCoder_CLI_{VER}_x64.zip")
 
