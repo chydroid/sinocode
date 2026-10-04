@@ -694,7 +694,7 @@ impl ReplSession {
         // 注册表层为 executor 共享，后续重建的 AgentLoop 与批量任务同样可见。
         let subagent_manager = match agent_loop.as_mut() {
             Some(agent) => {
-                let mgr = Self::create_subagent_manager(&router, &executor);
+                let mgr = Self::create_subagent_manager(&router, &executor, Some(agent.agent_effort_level().clone()));
                 if let Some(ref m) = mgr {
                     agent.set_subagent_manager(m.clone());
                 }
@@ -811,13 +811,43 @@ impl ReplSession {
     fn create_subagent_manager(
         router: &ModelRouter,
         executor: &Arc<ToolExecutor>,
+        effort: Option<cncoder_models::effort::EffortLevel>,
     ) -> Option<Arc<SubagentManager>> {
         let provider_name = router.resolve_agent_provider_name()?;
         let provider = router.get_provider(&provider_name)?.clone();
         if let Err(e) = executor.registry().register_subagent_tools() {
             tracing::warn!("子代理工具注册失败: {}", e);
         }
-        Some(Arc::new(SubagentManager::new(provider, executor.clone())))
+        let mut manager = SubagentManager::new(provider, executor.clone());
+
+        // v1.0.425：创建时即按 effort 解析并发度，而不是等用户切档位才生效
+        if let Some(level) = effort {
+            // EffortLevel 不实现 Copy：解析与日志各用一次，故先 clone 给解析函数
+            let resolved = cncoder_core::subagent::resolve_parallel_concurrency(
+                level.clone(),
+                Some(cncoder_core::perf::current_tier()),
+            );
+            manager.set_max_concurrent(resolved);
+            tracing::info!("子代理并发度（按努力档位 {:?}）: {}", level, resolved);
+        }
+
+        // v1.0.425 P2：批内进度回调。并行批次可能跑数分钟，此前全程零反馈，
+        // 用户无法区分"在跑"与"卡死"，也无法知道哪个区域已完成。
+        // 这里逐个子代理完成即打印一行，让等待变成可感知的进度。
+        manager.set_progress_callback(Some(Arc::new(|ev| {
+            let mark = if ev.success { "✓" } else { "✗" };
+            tracing::info!(
+                "[并行子代理] {}/{} {} {} 完成（{} 轮/ {}ms）",
+                ev.completed,
+                ev.total,
+                ev.name,
+                mark,
+                ev.result.iterations,
+                ev.duration_ms
+            );
+        })));
+
+        Some(Arc::new(manager))
     }
 
     /// 加载 MCP 服务器配置并启动客户端

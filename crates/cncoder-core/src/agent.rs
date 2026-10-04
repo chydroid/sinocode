@@ -1894,7 +1894,8 @@ const PARALLEL_HINT_MAX: u8 = 8;
 /// 只出现在 `step_build_prompt` 的 dynamic_parts 中，逐轮重建不累积；
 /// 模型成功派发并行子代理后立即停止注入。
 const PARALLEL_SUBAGENT_HINT: &str = "【并行派发提醒】这是可切分的宽泛任务：按目录/模块/关注点切成互不重叠区域，\
-一次调用 run_subagents_parallel 并行派发（默认 3、上限 4、超出分批；只读用 explore，边查边改用 general），\
+一次调用 run_subagents_parallel 并行派发（建议 3；单批上限等于当前并发度，默认 4、随推理档位可至 8/12，超出须分批；\
+只读用 explore，边查边改用 general），\
 再由你汇总、补漏、统一验证。禁止自己逐个文件顺序读全项目。";
 
 /// 判断本轮是否需要向提示词注入"并行派发提醒"（纯函数，便于单元测试）。
@@ -5494,6 +5495,20 @@ impl AgentLoop {
         // 注意：需在 level 被 move 到 config 之前 clone。
         if let Some(sid) = &self.session_id {
             crate::session_effort::sync_effort_level(sid, level.clone());
+        }
+        // v1.0.425：同步子代理并发度。文档注释承诺"影响子代理并发数"，
+        // 但v1.0.425 之前实际未接线——`EffortLevel::max_parallel_subagents()`
+        // 从未被调用，并发度被 `.clamp(1, 4)` 钉死，切档位毫无效果。
+        // 现在按 effort × 实时性能档位重算（系统吃力时自动降级）。
+        if let Some(manager) = self.subagent_manager.as_ref() {
+            let tier = crate::perf::current_tier();
+            let resolved =
+                crate::subagent::resolve_parallel_concurrency(level.clone(), Some(tier));
+            manager.set_max_concurrent(resolved);
+            info!(
+                "子代理并发度随努力级别调整为: {}（当前性能档位 {:?}）",
+                resolved, tier
+            );
         }
         self.config.agent_effort_level = level;
     }
@@ -19642,8 +19657,16 @@ impl AgentLoop {
         };
 
         let task_count = tasks_arr.len();
-        // v1.0.345：从硬编码 7 改为与 SubagentManager.MAX_CONCURRENT_AGENTS 对齐
-        let max_tasks = crate::subagent::MAX_CONCURRENT_AGENTS;
+        // v1.0.345：从硬编码 7 改为与 SubagentManager 并发上限对齐。
+        // v1.0.425：进一步改为取**实际并发度**（`with_max_concurrent(8)` 后即为 8），
+        // 而非兜底天花板 12 —— 否则 High 档下模型合法地派 6~8 个会被无理由拒绝，
+        // 动态并发策略形同虚设。天花板仅在 with_max_concurrent 之后兜底。
+        let max_tasks = self
+            .subagent_manager
+            .as_ref()
+            .map(|m| m.max_concurrent())
+            .unwrap_or(crate::subagent::SUGGESTED_PARALLEL_EXPLORE_BATCH)
+            .min(crate::subagent::MAX_CONCURRENT_AGENTS);
         if task_count > max_tasks {
             return Err(cncoder_tools::error::ToolError::InvalidArguments {
                 tool: "run_subagents_parallel".to_string(),
@@ -19831,8 +19854,11 @@ impl AgentLoop {
                 let fail_count = total - success_count;
                 // 合并所有子代理的结果（标题如实反映成败，避免全失败时仍显示"全部已完成"）
                 let mut output = format!(
-                    "【并行子代理执行结果】共 {} 个任务：✅ {} 成功，❌ {} 失败\n\n",
-                    total, success_count, fail_count
+                    "{}\n【并行子代理执行结果】共 {} 个任务：✅ {} 成功，❌ {} 失败\n\n",
+                    crate::context::SUBAGENT_BATCH_MARKER,
+                    total,
+                    success_count,
+                    fail_count
                 );
 
                 for (idx, result) in results.iter().enumerate() {
@@ -19878,21 +19904,39 @@ impl AgentLoop {
                     // v1.0.372: 输出截断策略从"硬砍末尾"改为"中间砍"（保留头尾）
                     // 子代理完整输出 = Part A assistant 正文 + Part B 工具结果摘要
                     // 中间的冗长过程（重复搜索/空轮次）不重要，头（问题+上下文）尾（结论+建议）才是父代理最需要的
-                    // 上限 16000（7 任务 × 16000 ≈ 112K，父代理 200K context 仍有 44% 余量）
-                    // v1.0.412：截断时明示可用 read_tool_result 取回该 tool_call 完整结果
-                    const SUBAGENT_OUTPUT_MAX_CHARS: usize = 16_000;
-                    let text = if result.output.chars().count() > SUBAGENT_OUTPUT_MAX_CHARS {
-                        let total = result.output.chars().count();
-                        let head_chars = SUBAGENT_OUTPUT_MAX_CHARS * 2 / 3; // 头部 2/3
-                        let tail_chars = SUBAGENT_OUTPUT_MAX_CHARS / 3; // 尾部 1/3
+                    //
+                    // v1.0.425（P1）：**按任务数自适应分配总预算**，取代固定 16000/任务。
+                    // 旧语义下上限 = 16000 × 任务数，8 个任务即 128K 字符，
+                    // 必然撞上 `max_tool_result_chars`（30K~80K）被上层紧急压缩
+                    // ——会话实证 2026-10-04 12:09 的事故正是 4 任务 × 16000
+                    // 拼出 33K 后被砍掉 29006 字符。
+                    //
+                    // 新语义：批内所有任务**共享**一个总预算（并发越高，单任务配额越小，
+                    // 但每条结论的「头+尾」都必保），宁可单任务短，也不整体丢中间。
+                    // 完整内容始终留在会话的 tool结果 store 里，可经 read_tool_result
+                    // 按 tool_call_id 分页取回，因此这里的压缩不构成信息丢失。
+                    const SUBAGENT_BATCH_TOTAL_MAX_CHARS: usize = 24_000;
+                    // 单任务下限：再挤也不能低于此值，否则结论无处安放
+                    const SUBAGENT_PER_TASK_FLOOR: usize = 2_000;
+                    let per_task_max = std::cmp::max(
+                        SUBAGENT_BATCH_TOTAL_MAX_CHARS / total.max(1),
+                        SUBAGENT_PER_TASK_FLOOR,
+                    );
+                    let text = if result.output.chars().count() > per_task_max {
+                        let total_chars = result.output.chars().count();
+                        // 结论型输出通常「结论在前」，头部给 3/5；若结论在尾部，
+                        // read_tool_result 可按 ID 取回完整内容。
+                        let head_chars = per_task_max * 3 / 5;
+                        let tail_chars = per_task_max - head_chars;
                         let head: String = result.output.chars().take(head_chars).collect();
-                        let tail_start = total.saturating_sub(tail_chars);
+                        let tail_start = total_chars.saturating_sub(tail_chars);
                         let tail: String = result.output.chars().skip(tail_start).collect();
                         format!(
                             "{}\n\n...（中间 {} 字符的冗长探索过程已省略；头尾的问题上下文与最终结论完整保留；\
-                             若结论不足以支撑决策，请缩小该任务范围后重派子代理补查）...\n\n{}",
+                             若结论不足以支撑决策，可用 read_tool_result 按本批次 tool_call_id 取回该子代理完整输出，\
+                             或缩小该任务范围后重派子代理补查）...\n\n{}",
                             head,
-                            total - head_chars - tail_chars,
+                            total_chars - head_chars - tail_chars,
                             tail
                         )
                     } else {
@@ -20181,7 +20225,8 @@ impl AgentLoop {
             if fan_out_seen && (tool_name == "run_subagents_parallel" || tool_name == "task") {
                 let reason = "错误：同一轮中已经发起过子代理派发（task / \
                     run_subagents_parallel），禁止串行多次 fan-out——多个子任务必须\
-                    合并进**一次** run_subagents_parallel 调用的 tasks 数组（最多 4 个）\
+                    合并进**一次** run_subagents_parallel 调用的 tasks 数组（单批上限 = 当前并发度，\
+                    默认 4、随推理档位可至 8/12）\
                     并行派发，串行多次调用会成倍累加超时预算并导致整批结果被外层墙钟丢弃。\
                     本次调用已跳过；如需覆盖新区域，请等本轮子代理结果返回后再派下一批。"
                     .to_string();

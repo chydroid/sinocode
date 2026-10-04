@@ -202,6 +202,13 @@ const MICROCOMPACT_HARD_MAX: usize = 12_000;
 /// 旧会话中已存在的截断消息也会被识别并冻结，不再逐轮重截。
 const BUDGET_TRUNCATED_MARKER: &str = "[工具输出已截断: ";
 
+/// 并行子代理批次聚合结果的结构化标记（v1.0.425）。
+///
+/// 既是 `agent.rs` 生成聚合输出的固定前缀，也是 `context.rs` 保护名单的识别依据，
+/// 两处共用同一常量以避免"生成端改了名字、保护端还认旧标记"的静默失效
+/// （与 v1.0.412 记下的「HISTORY_GIT_MARKER 双份定义漂移」同类教训一致）。
+pub const SUBAGENT_BATCH_MARKER: &str = "[SUBAGENT_BATCH]";
+
 /// 软裁剪不动点标记片段：带此标记的消息已经是 soft_trim 的输出，再次构建必须原样返回。
 const SOFT_TRIMMED_MARKER: &str = "字符已省略，保留头尾各";
 /// 硬截断不动点标记片段：带此标记的消息已经是 hard_truncate 的输出，禁止再次进入
@@ -3367,6 +3374,17 @@ impl ContextManager {
         "[GIT_LOG",
         "[SYMBOL_GRAPH",
         "[CALL_GRAPH",
+        // v1.0.425：并行子代理聚合结果（run_subagents_parallel）
+        // 会话实证 2026-10-04 12:09：4 个 explore 子代理全部成功、合计 188 万 token，
+        // 拼出的 output 约 33K 字符，因超 MICROCOMPACT_HARD_MAX(12000) 触发
+        // hard_truncate_tool_output 保留 头 max/2 + 尾 max/4，中间 29006 字符被丢——
+        // 丢掉的正好是 explore-2/3/4 的全部结论。头部声明"4 个任务 4 成功"、
+        // 尾部【汇总】也是 4 成功，主体却只剩 explore-1，形成自相矛盾的输出。
+        // 根因是本名单覆盖了全部"结构化单次输出"工具，唯独漏了"结构化聚合输出"，
+        // 使子代理的高成本产出被当作普通命令输出按字节裁剪，投入产出严重倒挂。
+        // 聚合结果本身已由 agent.rs 的 SUBAGENT_OUTPUT_MAX_CHARS 做分任务截断，
+        // 上层只需按真实预算（max_tool_result_chars = 30K~80K）兜底，无需在此压缩。
+        SUBAGENT_BATCH_MARKER,
     ];
 
     /// R32 检查工具输出是否应该跳过所有优化/截断
@@ -8446,6 +8464,107 @@ mod tests {
             .join("\n");
         let result = microcompact_tool_output(&content);
         assert_eq!(result, content, "150 行命令输出应原样保留");
+    }
+
+    /// 构造一条并行子代理聚合结果，模拟 v1.0.425 会话实证（2026-10-04 12:09）：
+    /// 4 个 explore 子代理全部成功，拼出的 output 约 33K 字符。
+    fn subagent_batch_result() -> String {
+        let mut s = format!(
+            "{}\n【并行子代理执行结果】共 4 个任务：✅ 4 成功，❌ 0 失败\n\n",
+            SUBAGENT_BATCH_MARKER
+        );
+        for idx in 1..=4 {
+            // 每个子代理产出约 8K 字符的结论清单
+            let body: String = (0..220)
+                .map(|i| {
+                    format!(
+                        "- src/module_{}/service.rs:{} | 问题描述 {} | 证据 {} | 严重度: 中等\n",
+                        idx,
+                        i + 1,
+                        i,
+                        i
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("");
+            s.push_str(&format!(
+                "--- 任务 #{}: explore-{} ---\n任务: 审查模块 {}\n状态: ✅ 成功\n{}",
+                idx, idx, idx, body
+            ));
+        }
+        s.push_str("\n【汇总】✅ 4 成功，❌ 0 失败；子代理合计 Token：输入 1844523 / 输出 37745 / 共 1882268\n");
+        s
+    }
+
+    #[test]
+    fn test_subagent_batch_output_survives_microcompact() {
+        // v1.0.425 回归（会话实证 2026-10-04 12:09）：
+        // 子代理聚合结果此前未被保护，会超 12KB 触发 hard_truncate，
+        // 中间 29006 字符被丢 → explore-2/3/4 结论整段消失。
+        let content = subagent_batch_result();
+        assert!(
+            content.len() > MICROCOMPACT_HARD_MAX,
+            "样本必须超硬截断阈值，否则测不到问题（实际 {} 字节）",
+            content.len()
+        );
+
+        let result = microcompact_tool_output(&content);
+
+        assert_eq!(
+            result, content,
+            "子代理聚合结果必须原样保留，不得被紧急压缩"
+        );
+        assert!(
+            !result.contains(HARD_TRIMMED_MARKER),
+            "绝不能出现「紧急压缩被截断」标记"
+        );
+    }
+
+    #[test]
+    fn test_subagent_batch_keeps_all_task_sections() {
+        // v1.0.425 回归：四个任务分段必须全部可见（事故中只剩 explore-1）
+        let content = subagent_batch_result();
+        let result = microcompact_tool_output(&content);
+        for idx in 1..=4 {
+            assert!(
+                result.contains(&format!("--- 任务 #{}: explore-{} ---", idx, idx)),
+                "任务 #{} 的结论段落丢失了",
+                idx
+            );
+        }
+    }
+
+    #[test]
+    fn test_subagent_batch_output_survives_tool_budget() {
+        // v1.0.425 回归：apply_tool_result_budget 同样必须跳过子代理聚合结果，
+        // 否则会在优化阶段被砍（事故现场用的是32K 级预算，此处用极小预算固化语义）
+        let content = subagent_batch_result();
+        let mut msg = ChatMessage::tool_result("call_sub", content.clone());
+        msg.name = Some("run_subagents_parallel".to_string());
+        let mut msgs = vec![msg];
+
+        let truncated =
+            ContextManager::apply_tool_result_budget(&mut msgs, 1000);
+
+        assert_eq!(truncated, 0, "子代理聚合结果不应计入截断量");
+        assert_eq!(
+            msgs[0].content.as_text(),
+            content,
+            "子代理聚合结果必须原样保留"
+        );
+    }
+
+    #[test]
+    fn test_subagent_batch_marker_matches_generator_constant() {
+        // v1.0.425：保护端与生成端共用同一常量，防止只改一处导致静默失效
+        assert!(SUBAGENT_BATCH_MARKER.starts_with('['));
+        assert!(SUBAGENT_BATCH_MARKER.contains("SUBAGENT_BATCH"));
+        assert!(
+            ContextManager::should_skip_tool_output_processing(
+                &format!("{}xxx", SUBAGENT_BATCH_MARKER)
+            ),
+            "带标记的聚合结果必须命中保护名单"
+        );
     }
 
     /// 构造一条 read_file 的完整结果：FILE_READ_META + 全部带行号内容

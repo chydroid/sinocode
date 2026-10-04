@@ -33,13 +33,72 @@ use tracing::{debug, error, info, warn};
 // 常量与限制
 // =============================================================================
 
-/// 最大并发子代理数（v1.0.366：从 2 提至 4，动态 token 预算后每个子代理能独立拉满 context_window）
-pub const MAX_CONCURRENT_AGENTS: usize = 4;
+/// 并发子代理的**绝对天花板**（硬兜底，仅在配置缺失/异常时生效）。
+///
+/// v1.0.425 前的语义：这是**唯一**上限，`set_max_concurrent` 被
+/// `.clamp(1, MAX_CONCURRENT_AGENTS)` 硬夹在此值内，导致
+/// `EffortLevel::max_parallel_subagents()`（Fast1/Normal5/High10/Ultra100）与
+/// `PerformanceTier::max_parallel_subagents(base)`（Full/Reduced/Critical 降级）
+/// 这两套早已写好的策略函数从未被消费——设计上想好了弹性并发，接线时只留了常量。
+///
+/// v1.0.425 起改为**兜底上限**：实际并发度由 `resolve_parallel_concurrency`
+/// 按 effort 等级 × 性能档位动态计算，本常量只防止配置把并发拉到失控区间
+/// （12 个并发 × 每个180K token 预算 = 216 万 token 在飞，且每个都是独立
+/// 完整上下文，会话墙钟与 provider 限流双重压力）。
+pub const MAX_CONCURRENT_AGENTS: usize = 12;
 
 /// 父代理派发 run_subagents_parallel 时**默认/建议的单批子代理数**。
-/// 硬上限 MAX_CONCURRENT_AGENTS=4（任务确有必要时最多派 4 个），
+/// 硬上限由 `resolve_parallel_concurrency` 决定（≤ MAX_CONCURRENT_AGENTS）。
 /// 但平时默认派 3 个：在并行收益与上下文/成本开销之间取得平衡。
 pub const SUGGESTED_PARALLEL_EXPLORE_BATCH: usize = 3;
+
+/// 按 effort 等级给出并发基线（v1.0.425）。
+///
+/// 与 `EffortLevel::max_parallel_subagents()` 的区别：原函数 Ultra 返回 100，
+/// 那是对标 Claude Code Dynamic Workflows 的**理论**值，直接用于生产会瞬间打爆
+/// provider 限流与本机内存（每个 worker 是独立完整上下文）。这里取一份
+/// 可实际运行的保守档位，并统一收敛到 MAX_CONCURRENT_AGENTS 以内。
+pub fn base_parallel_by_effort(level: cncoder_models::effort::EffortLevel) -> usize {
+    use cncoder_models::effort::EffortLevel;
+    match level {
+        // 快速：串行，明确不给并行留空间
+        EffortLevel::Fast => 1,
+        // 标准：4 个（与 v1.0.366~424 的实际上限一致，保证既有行为不回退）
+        EffortLevel::Normal => 4,
+        // 高级：8 个 —— 用户期望的「扩到 8」在此档位生效
+        EffortLevel::High => 8,
+        // 超级：12 个（触及兜底天花板）
+        EffortLevel::Ultra => MAX_CONCURRENT_AGENTS,
+    }
+}
+
+/// 按 effort 等级 × 性能档位解析实际并发度（v1.0.425 接线）。
+///
+/// 这是 `EffortLevel::max_parallel_subagents()` 与
+/// `PerformanceTier::max_parallel_subagents(base)` 两套策略的**接线点**——
+/// v1.0.425 之前它们从未被 `SubagentManager` 消费，是死代码。
+///
+/// 语义：`final = perf_tier(effort_base)`，其中
+/// - `effort_base` = [`base_parallel_by_effort`]（Fast1 / Normal4 / High8 / Ultra12）
+/// - `perf_tier`  = Full 原样、Reduced 折半、Critical 强制 1
+///
+/// 兜底一律再经 `.clamp(1, MAX_CONCURRENT_AGENTS)`，防止异常配置把并发拉到失控区间。
+///
+/// # 为什么需要降级
+/// 8~12 个并发 worker 各自持有独立完整上下文，机器负载与 provider 限流都会
+/// 恶化。`PerformanceTier` 探测到系统吃力时主动收缩并发，宁可多跑两批，
+/// 也不要让每批都因限流超时。
+pub fn resolve_parallel_concurrency(
+    effort: cncoder_models::effort::EffortLevel,
+    tier: Option<crate::perf::PerformanceTier>,
+) -> usize {
+    let base = base_parallel_by_effort(effort);
+    let tiered = match tier {
+        Some(t) => t.max_parallel_subagents(base),
+        None => base,
+    };
+    tiered.clamp(1, MAX_CONCURRENT_AGENTS)
+}
 
 /// 最大嵌套深度（子代理派生子代理的层数）
 pub const MAX_NESTING_DEPTH: u32 = 3;
@@ -404,31 +463,62 @@ impl Default for SubagentConfig {
 /// 子代理执行结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentResult {
-    /// 子代理 ID
-    pub id: String,
-    /// 子代理名称
-    pub name: String,
-    /// 子代理类型
-    pub agent_type: SubagentType,
-    /// 最终文本输出
-    pub output: String,
-    /// 使用的 Token 总数（= 输入 + 输出，保留以兼容旧字段/IPC 消费方）
-    pub tokens_used: usize,
-    /// v1.0.392：输入 Token（账单口径：Anthropic 含缓存读取/创建）
-    #[serde(default)]
-    pub input_tokens_used: usize,
-    /// v1.0.392：输出 Token
-    #[serde(default)]
-    pub output_tokens_used: usize,
-    /// 执行的迭代次数
-    pub iterations: usize,
-    /// 是否成功完成
-    pub success: bool,
-    /// 错误信息（如果有）
-    pub error: Option<String>,
-    /// 执行时间（毫秒）
-    pub duration_ms: u64,
+/// 子代理 ID
+pub id: String,
+/// 子代理名称
+pub name: String,
+/// 子代理类型
+pub agent_type: SubagentType,
+/// 最终文本输出
+pub output: String,
+/// 使用的 Token 总数（= 输入 + 输出，保留以兼容旧字段/IPC 消费方）
+pub tokens_used: usize,
+/// v1.0.392：输入 Token（账单口径：Anthropic 含缓存读取/创建）
+#[serde(default)]
+pub input_tokens_used: usize,
+/// v1.0.392：输出 Token
+#[serde(default)]
+pub output_tokens_used: usize,
+/// 执行的迭代次数
+pub iterations: usize,
+/// 是否成功完成
+pub success: bool,
+/// 错误信息（如果有）
+pub error: Option<String>,
+/// 执行时间（毫秒）
+pub duration_ms: u64,
 }
+
+/// 并行批次内的进度事件（v1.0.425 P2）。
+///
+/// # 为什么要它
+/// `execute_parallel` 必须等全批收齐才向父AgentLoop 返回（LLM 协议的
+/// tool_result 只能是一条消息，无法把一条结果拆成多条先发）。此前批内
+/// **完全没有任何事件外泄**：4 个子代理跑 277 秒，GUI/CLI 全程零反馈，
+/// 用户无法区分"正在跑"和"卡死"，也无法知道哪个区域已完成。
+///
+/// 本事件不改协议、不提前给模型结果，只让**观察者**能实时看到
+/// 「谁先完成了」，把等待变成可感知的进度。
+#[derive(Debug, Clone)]
+pub struct SubagentProgressEvent {
+/// 该子代理在批次中的提交序号（0 起）
+pub seq: usize,
+/// 子代理名称（如 `explore-2`）
+pub name: String,
+/// 是否成功
+pub success: bool,
+/// 本个子代理自身耗时（毫秒）
+pub duration_ms: u64,
+/// 截至此刻全批已完成数
+pub completed: usize,
+/// 全批总数
+pub total: usize,
+/// 完整结果（供提前消费；注意模型侧仍等批末统一返回）
+pub result: SubagentResult,
+}
+
+/// 批次内进度回调类型。
+pub type SubagentProgressCallback = Arc<dyn Fn(SubagentProgressEvent) + Send + Sync>;
 
 // =============================================================================
 // 子代理状态
@@ -577,7 +667,9 @@ pub struct AgentTreeNode {
 /// 支持单个执行和并行执行，每个子代理拥有独立的对话历史。
 ///
 /// 资源限制：
-/// - 最大并行数：MAX_CONCURRENT_AGENTS (4，平时默认派 3 个)
+/// - 最大并行数：由 [`resolve_parallel_concurrency`] 按 effort × 性能档位
+///   动态决定（Fast1 / Normal4 / High8 / Ultra12），兜底天花板
+///   [`MAX_CONCURRENT_AGENTS`]
 /// - 最大嵌套深度：MAX_NESTING_DEPTH (3层)
 pub struct SubagentManager {
     /// 模型提供商（无路由器时的兜底）
@@ -605,6 +697,9 @@ pub struct SubagentManager {
     max_concurrent: Arc<std::sync::atomic::AtomicUsize>,
     /// 当前嵌套深度
     current_nesting_depth: Arc<std::sync::atomic::AtomicU32>,
+    /// v1.0.425 P2：并行批次内的进度回调（每个子代理完成即触发）。
+    /// `None` 时零开销（仅一次 `Option` 判断），不影响既有路径性能。
+    progress_callback: Option<SubagentProgressCallback>,
 }
 
 /// 只读子代理（explore / plan / 审查类）的可用工具集。
@@ -666,10 +761,14 @@ impl SubagentManager {
             default_model,
             blackboard: Arc::new(SharedBlackboard::new()),
             worker_command: None,
+            // v1.0.425：默认取 EffortLevel::Normal 的基线（= 4），与v1.0.424
+            // 的实际上限一致 —— 避免在未显式设置 effort 时就放大到天花板。
+            // 真正的动态值由 `apply_effort_policy` / `set_agent_effort_level` 写入。
             max_concurrent: Arc::new(std::sync::atomic::AtomicUsize::new(
-                MAX_CONCURRENT_AGENTS,
+                base_parallel_by_effort(cncoder_models::effort::EffortLevel::default()),
             )),
             current_nesting_depth: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            progress_callback: None,
         }
     }
 
@@ -695,12 +794,29 @@ impl SubagentManager {
 
     /// v1.0.410：运行时调整最大并发子代理数（供 GUI 按 agent_effort_level 热切换）。
     /// 取 `&self`，故在 `Arc<SubagentManager>` 上可直接调用；
-    /// 仍受硬上限 [`MAX_CONCURRENT_AGENTS`] 约束，0 会被抬到 1。
+    /// 仍受兜底天花板 [`MAX_CONCURRENT_AGENTS`] 约束，0 会被抬到 1。
     pub fn set_max_concurrent(&self, max: usize) {
         self.max_concurrent.store(
             max.clamp(1, MAX_CONCURRENT_AGENTS),
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// v1.0.425：按 effort 等级 × 性能档位设定并发度（接线入口）。
+    ///
+    /// 此前 GUI 改`agent_effort_level` 后并发度毫无变化——因为
+    /// `EffortLevel::max_parallel_subagents()` 从未被调用过，实际值被
+    /// `.clamp(1, 4)` 钉死在 4。现在这条链路真正生效：切到「高级」并发度变8，
+    /// 「超级」变 12，系统吃力时自动降级。
+    pub fn apply_effort_policy(
+        &self,
+        effort: cncoder_models::effort::EffortLevel,
+        tier: Option<crate::perf::PerformanceTier>,
+    ) -> usize {
+        let resolved = resolve_parallel_concurrency(effort, tier);
+        self.max_concurrent
+            .store(resolved, std::sync::atomic::Ordering::Relaxed);
+        resolved
     }
 
     /// 当前最大并发子代理数
@@ -722,7 +838,40 @@ impl SubagentManager {
             worker_command: self.worker_command.clone(),
             max_concurrent: self.max_concurrent.clone(),
             current_nesting_depth: self.current_nesting_depth.clone(),
+            progress_callback: self.progress_callback.clone(),
         }
+    }
+
+    /// v1.0.425 P2：安装批次进度回调（每个子代理完成即触发）。
+    ///
+    /// 用于把「N 个子代理跑几分钟」的静默等待变成可感知进度：
+    /// 先完成的子代理立刻上报，GUI/CLI 无需等全批结束即可展示。
+    /// 传 `None` 恢复静默（零开销）。
+    pub fn set_progress_callback(&mut self, cb: Option<SubagentProgressCallback>) {
+        self.progress_callback = cb;
+    }
+
+    /// 内部：派发一次批次进度事件（`cb` 为 `None` 时零开销直接返回）。
+    ///
+    /// `completed` 由调用方传入：收集循环在 insert **之前**触发，
+    /// 故传 `collected.len() + 1` 即「含本次在内的已完成数」。
+    fn emit_progress(
+        cb: Option<&SubagentProgressCallback>,
+        seq: usize,
+        result: &SubagentResult,
+        total: usize,
+        completed: usize,
+    ) {
+        let Some(cb) = cb else { return };
+        cb(SubagentProgressEvent {
+            seq,
+            name: result.name.clone(),
+            success: result.success,
+            duration_ms: result.duration_ms,
+            completed: completed.min(total),
+            total,
+            result: result.clone(),
+        });
     }
 
     /// 带子代理使用的模型路由器执行单个任务（推荐；鉴权与父会话一致）
@@ -1054,6 +1203,11 @@ impl SubagentManager {
             let worker_command = self.worker_command.clone();
             let max_concurrent = self.max_concurrent.clone();
             let current_nesting_depth = self.current_nesting_depth.clone();
+            // v1.0.425 P2：worker 内部派生的 manager **不继承**批次进度回调。
+            // 回调属于「父会话这一批」这一层；若下传，子代理内部再派子代理
+            // （虽被 MAX_NESTING_DEPTH 与工具白名单双重挡住）会重复上报同一批，
+            // 让观察者收到层级错乱的进度。此处显式置 None。
+            let progress_callback = None;
 
             join_set.spawn(async move {
                 // 在每个 tokio task 中创建独立的 SubagentManager
@@ -1069,6 +1223,7 @@ impl SubagentManager {
                     worker_command,
                     max_concurrent,
                     current_nesting_depth,
+                    progress_callback,
                 };
                 let outcome = manager.execute(config, task).await;
                 (seq, outcome)
@@ -1099,6 +1254,14 @@ impl SubagentManager {
             match tokio::time::timeout(remaining, join_set.join_next()).await {
                 Ok(Some(join_result)) => match join_result {
                     Ok((seq, Ok(result))) => {
+                        // v1.0.425 P2：完成即上报，不等全批收齐
+                        Self::emit_progress(
+                            self.progress_callback.as_ref(),
+                            seq,
+                            &result,
+                            total,
+                            collected.len() + 1,
+                        );
                         collected.insert(seq, result);
                     }
                     Ok((seq, Err(e))) => {
@@ -1107,7 +1270,15 @@ impl SubagentManager {
                             .get(seq)
                             .map(|(_, n)| n.clone())
                             .unwrap_or_else(|| "unknown".to_string());
-                        collected.insert(seq, Self::make_failed_subagent(name, e.to_string()));
+                        let failed = Self::make_failed_subagent(name, e.to_string());
+                        Self::emit_progress(
+                            self.progress_callback.as_ref(),
+                            seq,
+                            &failed,
+                            total,
+                            collected.len() + 1,
+                        );
+                        collected.insert(seq, failed);
                     }
                     Err(join_err) => {
                         // panic/cancel 时 JoinHandle 不返回闭包值，无法知道 seq，
@@ -1119,13 +1290,18 @@ impl SubagentManager {
                                 .get(seq)
                                 .map(|(_, n)| n.clone())
                                 .unwrap_or_else(|| "unknown".to_string());
-                            collected.insert(
-                                seq,
-                                Self::make_failed_subagent(
-                                    name,
-                                    format!("任务 join 失败: {}", join_err),
-                                ),
+                            let failed = Self::make_failed_subagent(
+                                name,
+                                format!("任务 join 失败: {}", join_err),
                             );
+                            Self::emit_progress(
+                                self.progress_callback.as_ref(),
+                                seq,
+                                &failed,
+                                total,
+                                collected.len() + 1,
+                            );
+                            collected.insert(seq, failed);
                         }
                     }
                 },
@@ -4328,16 +4504,167 @@ mod tests {
     // ── 并行限制测试 ──
 
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn test_max_concurrent_constant() {
-        assert_eq!(MAX_CONCURRENT_AGENTS, 4); // v1.0.367: 并发上限从 2 提升到 4
+        // v1.0.425：并发天花板从 4 提到 12（兜底上限，不再是唯一上限）。
+        // 实际并发度由 resolve_parallel_concurrency 按 effort × 性能档位计算。
+        assert_eq!(MAX_CONCURRENT_AGENTS, 12);
+    }
+
+    #[test]
+    fn test_base_parallel_by_effort_scales_with_effort() {
+        // v1.0.425：用户期望的「扩到 8」在 High 档位生效。
+        use cncoder_models::effort::EffortLevel;
+        assert_eq!(base_parallel_by_effort(EffortLevel::Fast), 1);
+        assert_eq!(base_parallel_by_effort(EffortLevel::Normal), 4); // 与旧实际上限一致，不回退
+        assert_eq!(base_parallel_by_effort(EffortLevel::High), 8);
+        assert_eq!(base_parallel_by_effort(EffortLevel::Ultra), MAX_CONCURRENT_AGENTS);
+        // 单调不减
+        assert!(base_parallel_by_effort(EffortLevel::Fast) < base_parallel_by_effort(EffortLevel::Normal));
+        assert!(base_parallel_by_effort(EffortLevel::Normal) < base_parallel_by_effort(EffortLevel::High));
+        assert!(base_parallel_by_effort(EffortLevel::High) <= base_parallel_by_effort(EffortLevel::Ultra));
+    }
+
+    #[test]
+    fn test_resolve_parallel_concurrency_applies_perf_tier() {
+        // v1.0.425：性能档位降级链真正接上（此前 max_parallel_subagents 是死代码）
+        use cncoder_models::effort::EffortLevel;
+        use crate::perf::PerformanceTier;
+
+        // 无档位信息 → 用 effort 基线
+        assert_eq!(resolve_parallel_concurrency(EffortLevel::Normal, None), 4);
+        assert_eq!(resolve_parallel_concurrency(EffortLevel::High, None), 8);
+
+        // Full 档原样透传
+        assert_eq!(
+            resolve_parallel_concurrency(EffortLevel::High, Some(PerformanceTier::Full)),
+            8
+        );
+        // Reduced 折半
+        assert_eq!(
+            resolve_parallel_concurrency(EffortLevel::High, Some(PerformanceTier::Reduced)),
+            4
+        );
+        // Critical 强制 1
+        assert_eq!(
+            resolve_parallel_concurrency(EffortLevel::High, Some(PerformanceTier::Critical)),
+            1
+        );
+        // Ultra 即使在 Reduced 下也不低于 1，且绝不超过天花板
+        for tier in [None, Some(PerformanceTier::Full), Some(PerformanceTier::Reduced), Some(PerformanceTier::Critical)] {
+            let v = resolve_parallel_concurrency(EffortLevel::Ultra, tier);
+            assert!((1..=MAX_CONCURRENT_AGENTS).contains(&v), "Ultra 档越界: {}", v);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_apply_effort_policy_updates_manager() {
+        // v1.0.425：apply_effort_policy 是接线入口，切换 effort 后并发度必须真的变
+        let manager = create_test_manager();
+        use cncoder_models::effort::EffortLevel;
+        use crate::perf::PerformanceTier;
+
+        let high = manager.apply_effort_policy(EffortLevel::High, Some(PerformanceTier::Full));
+        assert_eq!(high, 8);
+        assert_eq!(manager.max_concurrent(), 8);
+
+        // 降级应即时反映到 manager
+        let critical = manager.apply_effort_policy(EffortLevel::High, Some(PerformanceTier::Critical));
+        assert_eq!(critical, 1);
+        assert_eq!(manager.max_concurrent(), 1);
+    }
+
+    #[test]
+    fn test_with_max_concurrent_capped_at_ceiling() {
+        // with_max_concurrent 消耗 self，故每次都新建 manager
+        let capped = create_test_manager().with_max_concurrent(999);
+        assert_eq!(capped.max_concurrent(), MAX_CONCURRENT_AGENTS); // 抬到天花板而非 4
+        let floored = create_test_manager().with_max_concurrent(0);
+        assert_eq!(floored.max_concurrent(), 1); // 0 抬到 1
+    }
+
+    #[tokio::test]
+    async fn test_progress_callback_fires_per_completed_subagent() {
+        // v1.0.425 P2：批内每个子代理完成即上报，不等全批收齐
+        let manager = create_test_manager();
+        let events: Arc<std::sync::Mutex<Vec<SubagentProgressEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let mut m = manager;
+        m.set_progress_callback(Some(Arc::new(move |e: SubagentProgressEvent| {
+            sink.lock().unwrap().push(e);
+        })));
+
+        // 手工构造 3 个结果，验证 emit_progress 的计数与去重
+        let make = |name: &str| SubagentResult {
+            id: format!("id-{}", name),
+            name: name.to_string(),
+            agent_type: SubagentType::Explore,
+            output: format!("{} 的结论", name),
+            tokens_used: 100,
+            input_tokens_used: 60,
+            output_tokens_used: 40,
+            iterations: 5,
+            success: true,
+            error: None,
+            duration_ms: 1234,
+        };
+        // 模拟收集循环：每次在 insert 前以 collected.len()+1 上报
+        let mut collected: Vec<usize> = Vec::new();
+        for (seq, name) in ["explore-1", "explore-2", "explore-3"].iter().enumerate() {
+            let r = make(name);
+            SubagentManager::emit_progress(
+                m.progress_callback.as_ref(),
+                seq,
+                &r,
+                3,
+                collected.len() + 1,
+            );
+            collected.push(seq);
+        }
+
+        let evs = events.lock().unwrap();
+        assert_eq!(evs.len(), 3, "每个子代理完成都应上报一次");
+        assert_eq!(evs[0].name, "explore-1");
+        assert_eq!(evs[2].name, "explore-3");
+        // 完成数单调递增且不超过总数
+        let counts: Vec<usize> = evs.iter().map(|e| e.completed).collect();
+        assert_eq!(counts, vec![1, 2, 3]);
+        for e in evs.iter() {
+            assert_eq!(e.total, 3);
+            assert!(e.success);
+            assert_eq!(e.duration_ms, 1234);
+            assert!(!e.result.output.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_emit_progress_is_noop_without_callback() {
+        // 未安装回调时必须零开销直接返回，且不 panic
+        let result = SubagentResult {
+            id: "id".to_string(),
+            name: "explore-1".to_string(),
+            agent_type: SubagentType::Explore,
+            output: "x".to_string(),
+            tokens_used: 0,
+            input_tokens_used: 0,
+            output_tokens_used: 0,
+            iterations: 1,
+            success: true,
+            error: None,
+            duration_ms: 1,
+        };
+        SubagentManager::emit_progress(None, 0, &result, 4, 1); // 不应panic
     }
 
     #[test]
     #[allow(clippy::assertions_on_constants)]
     fn test_suggested_batch_default_is_three() {
-        // v1.0.381：平时默认派 3 个，硬上限仍为 4
+        // v1.0.381：平时默认派 3 个；v1.0.425 天花板放宽后仍保留该建议值
         assert_eq!(SUGGESTED_PARALLEL_EXPLORE_BATCH, 3);
-        assert!(SUGGESTED_PARALLEL_EXPLORE_BATCH < MAX_CONCURRENT_AGENTS);
+        assert!(SUGGESTED_PARALLEL_EXPLORE_BATCH < base_parallel_by_effort(
+            cncoder_models::effort::EffortLevel::High
+        ));
     }
 
     #[test]
@@ -4373,13 +4700,6 @@ mod tests {
         // 3 层及以上不可以
         assert!(!manager.can_nest(3));
         assert!(!manager.can_nest(4));
-    }
-
-    #[test]
-    fn test_with_max_concurrent_capped() {
-        let manager = create_test_manager();
-        let custom_manager = manager.with_max_concurrent(10);
-        assert_eq!(custom_manager.max_concurrent(), 4); // 应被限制在 MAX_CONCURRENT_AGENTS 以内
     }
 
     #[test]
