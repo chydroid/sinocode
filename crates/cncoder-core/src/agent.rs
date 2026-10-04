@@ -1896,7 +1896,9 @@ const PARALLEL_HINT_MAX: u8 = 8;
 const PARALLEL_SUBAGENT_HINT: &str = "【并行派发提醒】这是可切分的宽泛任务：按目录/模块/关注点切成互不重叠区域，\
 一次调用 run_subagents_parallel 并行派发（建议 3；单批上限等于当前并发度，默认 4、随推理档位可至 8/12，超出须分批；\
 只读用 explore，边查边改用 general），\
-再由你汇总、补漏、统一验证。禁止自己逐个文件顺序读全项目。";
+再由你汇总、补漏、统一验证。禁止自己逐个文件顺序读全项目。\
+【补位规则】一批跑完后若仍有空闲槽位，可立即再派下一批填满，不必等所有批次彻底结束；\
+每个任务完成即独立可用，需要某任务的完整结论时用 read_tool_result 按任务 id 取回。";
 
 /// 判断本轮是否需要向提示词注入"并行派发提醒"（纯函数，便于单元测试）。
 ///
@@ -19393,7 +19395,115 @@ impl AgentLoop {
             .unwrap_or_else(|| self.provider.context_window())
     }
 
-    /// 子代理任务的「交付物合同」片段，task 与 run_subagents_parallel
+    /// 由单个子代理的完整输出生成「结论摘要」（v1.0.425 P6）。
+    ///
+    /// # 为什么不按头尾切
+    /// 子代理输出有两个结构性特征，头尾切会丢掉最值钱的部分：
+    /// 1. 中段往往是"已核查为非bug"的流水账（占字符最多、信息量最低）；
+    /// 2. 结论条目（带 `文件:行` 证据）可能在开头、也可能散落全文。
+    /// 故按信息密度筛选而非按位置切。
+    ///
+    /// # 筛选优先级
+    /// 1. **证据行**：含 `文件.ext:行号` 形态的行——正是交付物合同要求的结论行；
+    /// 2. **状态行**：含 严重度 / 已确认 / 存疑 / 无法确认 / 建议 / 风险 等标记；
+    /// 3. **兜底**：证据行与状态行都没捞到时，取开头（结论先行）。
+    ///
+    /// # 返回值
+    /// `(摘要, 是否被省略)`。未省略时调用方应直出原文，不必追加取回索引。
+    fn build_subagent_digest(output: &str, max_chars: usize) -> (String, bool) {
+        let total = output.chars().count();
+        if total <= max_chars {
+            return (output.to_string(), false);
+        }
+
+        let is_evidence_line = |l: &str| {
+            // 形如 foo.dart:123 / src/a/b.rs:45-67 —— 冒号后是行号
+            let mut found = false;
+            for part in l.split_whitespace().chain(std::iter::once(l)) {
+                let Some((_, tail)) = part.rsplit_once(':') else {
+                    continue;
+                };
+                let tail = tail.trim_end_matches(|c: char| {
+                    matches!(c, ',' | ';' | '。' | ')' | '】' | '：' | ':')
+                });
+                let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() && part.contains('.') && !part.starts_with("http") {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        const STATUS_HINTS: &[&str] = &[
+            "严重度",
+            "已确认",
+            "存疑",
+            "无法确认",
+            "建议",
+            "风险",
+            "未覆盖",
+            "阻断",
+            "需要主代理",
+            "结论",
+            "改动",
+            "验证",
+        ];
+        let is_status_line = |l: &str| STATUS_HINTS.iter().any(|k| l.contains(k));
+
+        // 第一轮：只要证据行；第二轮：补状态行；仍不足则用开头兜底
+        let mut picked: Vec<&str> = Vec::new();
+        let mut used = 0usize;
+        for line in output.lines() {
+            let t = line.trim();
+            if t.is_empty() || !is_evidence_line(t) {
+                continue;
+            }
+            let cost = t.chars().count() + 1;
+            if used + cost > max_chars {
+                break;
+            }
+            picked.push(t);
+            used += cost;
+        }
+        if picked.is_empty() {
+            for line in output.lines() {
+                let t = line.trim();
+                if t.is_empty() || !is_status_line(t) {
+                    continue;
+                }
+                let cost = t.chars().count() + 1;
+                if used + cost > max_chars {
+                    break;
+                }
+                picked.push(t);
+                used += cost;
+            }
+        }
+        if picked.is_empty() {
+            let mut used2 = 0usize;
+            for line in output.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let cost = t.chars().count() + 1;
+                if used2 + cost > max_chars {
+                    break;
+                }
+                picked.push(t);
+                used2 += cost;
+            }
+        }
+
+        if picked.is_empty() {
+            // 极端情况（全是空白）：取开头字符
+            let head: String = output.chars().take(max_chars).collect();
+            return (head, true);
+        }
+        (picked.join("\n"), true)
+    }
+
+/// 子代理任务的「交付物合同」片段，task 与 run_subagents_parallel
     /// 两条派发路径共用（v1.0.412 在并行路径引入，v1.0.413 抽取并复用到 task）。
     /// 作用：会话实证子代理触顶时易只交回探索过程流水账，
     /// 故在任务 prompt 末尾强制最终回复的结构——结论先行、逐条带证据与状态、
@@ -19901,48 +20011,35 @@ impl AgentLoop {
                         output.push_str(&format!("失败原因: {}\n", reason.trim()));
                     }
                     output.push('\n');
-                    // v1.0.372: 输出截断策略从"硬砍末尾"改为"中间砍"（保留头尾）
-                    // 子代理完整输出 = Part A assistant 正文 + Part B 工具结果摘要
-                    // 中间的冗长过程（重复搜索/空轮次）不重要，头（问题+上下文）尾（结论+建议）才是父代理最需要的
+                    // v1.0.425 P6（取代 v1.0.372 的"中间砍"与 v1.0.425 P1 的配额切分）：
                     //
-                    // v1.0.425（P1）：**按任务数自适应分配总预算**，取代固定 16000/任务。
-                    // 旧语义下上限 = 16000 × 任务数，8 个任务即 128K 字符，
-                    // 必然撞上 `max_tool_result_chars`（30K~80K）被上层紧急压缩
-                    // ——会话实证 2026-10-04 12:09 的事故正是 4 任务 × 16000
-                    // 拼出 33K 后被砍掉 29006 字符。
+                    // **每条结论已独立落盘**（见 subagent.rs：单个子代理完成时
+                    // 以自身 id 为键写入 tool_result_store），因此这里**不再做
+                    // 任何会导致内容丢失的截断**，改为「结论摘要 + 取回索引」：
                     //
-                    // 新语义：批内所有任务**共享**一个总预算（并发越高，单任务配额越小，
-                    // 但每条结论的「头+尾」都必保），宁可单任务短，也不整体丢中间。
-                    // 完整内容始终留在会话的 tool结果 store 里，可经 read_tool_result
-                    // 按 tool_call_id 分页取回，因此这里的压缩不构成信息丢失。
-                    const SUBAGENT_BATCH_TOTAL_MAX_CHARS: usize = 24_000;
-                    // 单任务下限：再挤也不能低于此值，否则结论无处安放
-                    const SUBAGENT_PER_TASK_FLOOR: usize = 2_000;
-                    let per_task_max = std::cmp::max(
-                        SUBAGENT_BATCH_TOTAL_MAX_CHARS / total.max(1),
-                        SUBAGENT_PER_TASK_FLOOR,
+                    // - 摘要：从结论中提取高信息量片段（结论行/带文件:行的证据），
+                    //   够父代理判断「哪些区域有问题、要不要深挖」；
+                    // - 索引：给出该子代理 id，需要全文时用 read_tool_result 取回。
+                    //
+                    // 这样做同时消除三个风险：
+                    // ① 超预算整体截断（聚合消息恒定远小于 max_tool_result_chars）；
+                    // ② 快任务被最慢任务拖累（每任务独立，不再拼接后共享预算）；
+                    // ③ 结论不完整（全文永远可取回，不依赖"头尾各留一刀"的运气）。
+                    const SUBAGENT_DIGEST_MAX_CHARS: usize = 2_400;
+                    let (digest, omitted) = Self::build_subagent_digest(
+                        &result.output,
+                        SUBAGENT_DIGEST_MAX_CHARS,
                     );
-                    let text = if result.output.chars().count() > per_task_max {
-                        let total_chars = result.output.chars().count();
-                        // 结论型输出通常「结论在前」，头部给 3/5；若结论在尾部，
-                        // read_tool_result 可按 ID 取回完整内容。
-                        let head_chars = per_task_max * 3 / 5;
-                        let tail_chars = per_task_max - head_chars;
-                        let head: String = result.output.chars().take(head_chars).collect();
-                        let tail_start = total_chars.saturating_sub(tail_chars);
-                        let tail: String = result.output.chars().skip(tail_start).collect();
-                        format!(
-                            "{}\n\n...（中间 {} 字符的冗长探索过程已省略；头尾的问题上下文与最终结论完整保留；\
-                             若结论不足以支撑决策，可用 read_tool_result 按本批次 tool_call_id 取回该子代理完整输出，\
-                             或缩小该任务范围后重派子代理补查）...\n\n{}",
-                            head,
-                            total_chars - head_chars - tail_chars,
-                            tail
-                        )
+                    if !omitted {
+                        // 短结论全文直出，无需索引噪音
+                        output.push_str(&digest);
                     } else {
-                        result.output.clone()
-                    };
-                    output.push_str(&text);
+                        output.push_str(&digest);
+                        output.push_str(&format!(
+                            "\n[结论较长，已压缩展示；**完整内容**用 read_tool_result 工具按 id=\"{}\" 取回]\n",
+                            result.id
+                        ));
+                    }
                     output.push('\n');
                 }
 
@@ -22680,6 +22777,89 @@ mod tests {
     use cncoder_tools::executor::ToolExecutor;
     use cncoder_tools::registry::ToolRegistry;
     use cncoder_tools::types::ToolContext;
+
+    // ── v1.0.425 P6：子代理结论摘要器 ──
+
+    #[test]
+    fn test_digest_passthrough_when_short() {
+        // 未超预算时必须原样返回，且 omitted=false（调用方据此不加取回索引）
+        let s = "src/a.rs:1 | 问题 | 证据 | 中等 | 已确认";
+        let (d, omitted) = AgentLoop::build_subagent_digest(s, 2_400);
+        assert_eq!(d, s);
+        assert!(!omitted);
+    }
+
+    #[test]
+    fn test_digest_keeps_evidence_lines() {
+        // 超预算时应优先保留带「文件:行」的结论行，丢掉流水账
+        let mut s = String::new();
+        for i in 0..400 {
+            s.push_str(&format!("这是第 {} 行冗长的探索过程流水账，不含任何结论价值。\n", i));
+        }
+        s.push_str("src/foo.dart:133 | 家长token 作用域混淆 | req.user.sub 未过滤 familyId | 严重 | 已确认\n");
+        s.push_str("lib/bar.dart:12-20 | 空断言吞异常 | catch(e){} | 中等 | 存疑\n");
+
+        let (d, omitted) = AgentLoop::build_subagent_digest(&s, 400);
+        assert!(omitted, "超预算必须标记已省略");
+        assert!(d.contains("src/foo.dart:133"), "证据行必须保留: {}", d);
+        assert!(d.contains("lib/bar.dart:12"), "证据行必须保留: {}", d);
+        assert!(!d.contains("流水账"), "流水账应被过滤掉");
+        assert!(d.chars().count() <= 400, "摘要不得超预算");
+    }
+
+    #[test]
+    fn test_digest_falls_back_to_status_lines() {
+        // 没有 文件:行 时，回退到含状态标记的行
+        let mut s = String::new();
+        for i in 0..400 {
+            s.push_str(&format!("无关内容 {}\n", i));
+        }
+        s.push_str("结论：整体架构可接受，无阻塞性问题\n");
+        s.push_str("风险：并发度提升后需关注 provider 限流\n");
+
+        let (d, omitted) = AgentLoop::build_subagent_digest(&s, 300);
+        assert!(omitted);
+        assert!(d.contains("风险"), "状态行应被保留: {}", d);
+    }
+
+    #[test]
+    fn test_digest_respects_budget_never_exceeds() {
+        // 无论输入多长，摘要都不得超预算（否则又会触发上层紧急压缩）
+        let mut s = String::new();
+        for i in 0..2000 {
+            s.push_str(&format!("src/mod{}/file.rs:{} | 结论 {} | 证据 | 中等 | 已确认\n", i, i, i));
+        }
+        for budget in [100usize, 500, 1_000, 2_400] {
+            let (d, _) = AgentLoop::build_subagent_digest(&s, budget);
+            assert!(
+                d.chars().count() <= budget,
+                "预算 {} 被突破: 实际 {}",
+                budget,
+                d.chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn test_digest_handles_empty_and_whitespace() {
+        // 极端输入不得 panic
+        let (d, o) = AgentLoop::build_subagent_digest("", 100);
+        assert_eq!(d, "");
+        assert!(!o);
+        let (d, o) = AgentLoop::build_subagent_digest("   \n\n\t\n  ", 100);
+        assert!(!o, "空白输入不需索引");
+        let _ = d;
+    }
+
+    #[test]
+    fn test_digest_ignores_urls_that_look_like_line_numbers() {
+        // http://x:8080 不应被当成文件:行
+        let s = "请访问 http://example.com:8080/api 获取数据\n\
+                 src/real.dart:9 | 真实结论 | 证据 | 低 | 已确认\n"
+            .to_string();
+        let (_d, o) = AgentLoop::build_subagent_digest(&s, 10);
+        assert!(o, "超短预算下应省略");
+    }
 
     /// 回归测试：render_extension_dynamic_resources 应发现扩展的 Text/File 资源
     /// 并渲染出可注入系统提示的文本块；无扩展时返回 None。

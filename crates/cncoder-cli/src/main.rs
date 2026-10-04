@@ -837,13 +837,30 @@ impl ReplSession {
         manager.set_progress_callback(Some(Arc::new(|ev| {
             let mark = if ev.success { "✓" } else { "✗" };
             tracing::info!(
-                "[并行子代理] {}/{} {} {} 完成（{} 轮/ {}ms）",
+                "[并行子代理] {}/{} {} {} 完成（{} 轮/ {}ms，完整结论可用 read_tool_result 按 id={} 取回）",
                 ev.completed,
                 ev.total,
                 ev.name,
                 mark,
                 ev.result.iterations,
-                ev.duration_ms
+                ev.duration_ms,
+                ev.result.id
+            );
+        })));
+
+        // v1.0.425 P5：**逐轮**进度回调。只在完成时打一行，长任务中间仍是空白；
+        // 这里每个子代理每轮工具调用都上报一次「正在读哪个文件/第几轮/已耗多少 token」，
+        // 让几分钟的等待变成可读的流水。
+        manager.set_step_callback(Some(Arc::new(|ev| {
+            tracing::debug!(
+                "[子代理进度] {} 第 {}/{} 轮 · {} → {}（已耗 {} token，本批已完成 {} 个）",
+                ev.name,
+                ev.iteration,
+                ev.max_iterations,
+                ev.tool,
+                ev.target,
+                ev.tokens_used,
+                ev.completed_before
             );
         })));
 

@@ -31,8 +31,30 @@ import uuid
 
 REPO = "chydroid/cncoder"
 API = f"https://gitee.com/api/v5/repos/{REPO}"
-TAG = sys.argv[1] if len(sys.argv) > 1 else "v1.0.424"
 ROOT = r"E:\develop\cncoder"
+
+
+def _default_tag() -> str:
+    """从 Cargo.toml 的 [workspace.package] 读版本号，避免硬编码。
+
+    硬编码的后果已真实发生过两次（见 pack_cli_zip.py 注释）：
+    tag 停在旧版本，新建的版本没被推上去/发出去，而脚本仍打印「成功」。
+    凡是「随版本变化的值」都不该写死在脚本里。
+    """
+    with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as f:
+        in_ws = False
+        for line in f:
+            t = line.strip()
+            if t.startswith("["):
+                in_ws = t == "[workspace.package]"
+                continue
+            if in_ws and t.startswith("version"):
+                ver = t.split("=", 1)[1].strip().strip('"').strip("'")
+                return f"v{ver}"
+    raise RuntimeError("未能在 Cargo.toml 的 [workspace.package] 找到 version")
+
+
+TAG = sys.argv[1] if len(sys.argv) > 1 else _default_tag()
 
 # 附件：<本地路径, 上传文件名>
 ASSETS = [

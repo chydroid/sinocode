@@ -460,6 +460,70 @@ impl Default for SubagentConfig {
 // 子代理执行结果
 // =============================================================================
 
+/// 子代理运行中的单步进度（v1.0.425 P5）。
+    ///
+    /// 与 [`SubagentProgressEvent`]（任务**完成**）区别：这是**进行中**的
+    /// 事件，每轮工具调用触发一次，用于长时间等待中展示"它在干什么"。
+    #[derive(Debug, Clone)]
+    pub struct SubagentStepEvent {
+/// 子代理 id（同时是 read_tool_result 的取回键）
+pub id: String,
+/// 子代理名称
+pub name: String,
+/// 当前已迭代轮次（1 起）
+pub iteration: usize,
+/// 迭代上限
+pub max_iterations: usize,
+/// 本轮执行的工具名
+pub tool: String,
+/// 该工具的关键参数摘要（如 read_file 的文件路径）
+pub target: String,
+/// 已消耗 token（输入+输出累计）
+pub tokens_used: usize,
+/// 本批中该子代理的完成次序（0 起，未完成时为当前已完成数）
+pub completed_before: usize,
+}
+
+/// 运行中进度回调类型。
+pub type SubagentStepCallback = Arc<dyn Fn(SubagentStepEvent) + Send + Sync>;
+
+/// 从工具参数里提取「正在操作的对象」，让进度日志可读。
+///
+/// 只取最有信息量的一个参数：read_file/search_files 的路径、
+/// run_command 的命令、edit_file/write_file 的文件。
+/// 找不到时截断原始参数，避免无信息。
+pub fn extract_tool_target(args: &serde_json::Value) -> String {
+    const PATH_KEYS: &[&str] = &[
+        "file_path",
+        "path",
+        "file",
+        "pattern",
+        "query",
+        "command",
+        "url",
+        "dir_path",
+        "directory",
+    ];
+    for k in PATH_KEYS {
+        if let Some(v) = args.get(*k).and_then(|v| v.as_str()) {
+            if !v.is_empty() {
+                let t = v.trim();
+                return if t.chars().count() > 80 {
+                    format!("{}…", t.chars().take(80).collect::<String>())
+                } else {
+                    t.to_string()
+                };
+            }
+        }
+    }
+    let s = args.to_string();
+    if s.chars().count() > 80 {
+        format!("{}…", s.chars().take(80).collect::<String>())
+    } else {
+        s
+    }
+}
+
 /// 子代理执行结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentResult {
@@ -700,6 +764,13 @@ pub struct SubagentManager {
     /// v1.0.425 P2：并行批次内的进度回调（每个子代理完成即触发）。
     /// `None` 时零开销（仅一次 `Option` 判断），不影响既有路径性能。
     progress_callback: Option<SubagentProgressCallback>,
+    /// v1.0.425 P5：批内**运行中**进度回调（每轮工具调用触发）。
+    /// 与 `progress_callback` 配套：一个报"正在做什么"，一个报"做完了"。
+    step_callback: Option<SubagentStepCallback>,
+    /// v1.0.425 P5：本批已完成任务数（共享计数器）。
+    /// worker 内每轮上报进度时读取它，得出「同批已有几个任务完成」。
+    /// 放在 manager 而非函数参数，是为了避免改动 `execute()` 的公开签名。
+    batch_completed: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// 只读子代理（explore / plan / 审查类）的可用工具集。
@@ -769,6 +840,8 @@ impl SubagentManager {
             )),
             current_nesting_depth: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             progress_callback: None,
+            step_callback: None,
+            batch_completed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -839,7 +912,18 @@ impl SubagentManager {
             max_concurrent: self.max_concurrent.clone(),
             current_nesting_depth: self.current_nesting_depth.clone(),
             progress_callback: self.progress_callback.clone(),
+            step_callback: self.step_callback.clone(),
+            batch_completed: self.batch_completed.clone(),
         }
+    }
+
+    /// v1.0.425 P5：安装批内**运行中**进度回调（每轮工具调用触发）。
+    ///
+    /// 与 [`set_progress_callback`]（完成事件）配套：
+    /// 长任务等待期间可实时看到「读哪个文件 / 第几轮 / 已耗多少 token」，
+    /// 而不必对着静止的界面猜它是否卡死。传`None` 恢复静默（零开销）。
+    pub fn set_step_callback(&mut self, cb: Option<SubagentStepCallback>) {
+        self.step_callback = cb;
     }
 
     /// v1.0.425 P2：安装批次进度回调（每个子代理完成即触发）。
@@ -872,6 +956,42 @@ impl SubagentManager {
             total,
             result: result.clone(),
         });
+    }
+
+    /// 批次内有任务完成时递增共享计数（供 P5 进度事件读取「同批已完成数」）。
+    fn bump_batch_completed(&self) {
+        self.batch_completed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 按当前性能档位**收缩**并发度（v1.0.425 P3）。
+    ///
+    /// 只降不升：档位恢复后下一批自然会升回去（由 resolve 的完整重算负责）。
+    /// 之所以不整体重算，是因为 manager 只存了「当前并发数」而没有记
+    /// 「它是哪个 effort 算出来的」——擅自重算可能覆盖用户档位的意图。
+    /// 因此这里采用保守策略：档位为 Reduced/Critical 时把并发度
+    /// 限制到该档位允许的上限；Full 时不动。
+    ///
+    /// 返回是否发生了收缩。
+    fn refresh_concurrency_from_perf_tier(&self) -> bool {
+        let tier = crate::perf::current_tier();
+        let current = self.max_concurrent();
+        let capped = match tier {
+            crate::perf::PerformanceTier::Full => current,
+            crate::perf::PerformanceTier::Reduced => current.min(4),
+            crate::perf::PerformanceTier::Critical => 1,
+        };
+        if capped < current {
+            self.max_concurrent
+                .store(capped, std::sync::atomic::Ordering::Relaxed);
+            warn!(
+                "性能档位 {:?}：子代理并发度自动收缩 {} → {}",
+                tier, current, capped
+            );
+            true
+        } else {
+            false
+        }
     }
 
     /// 带子代理使用的模型路由器执行单个任务（推荐；鉴权与父会话一致）
@@ -1059,6 +1179,21 @@ impl SubagentManager {
                     error: None,
                     duration_ms,
                 };
+                // v1.0.425 P6：单个子代理的完整结论**独立落盘**，
+                // 以子代理自身 id 为键（UUID，与父层 tool_call_id 不冲突）。
+                //
+                // 解决「整批拼成一条大消息 → 超预算被整体砍」：
+                // 聚合消息此后只承载摘要与取回索引，每条结论都可通过
+                // `read_tool_result(<子代理 id>)` 单独取回，永不丢失。
+                //
+                // 落盘早于uri 注册，保证即便注册失败结论也已保住。
+                cncoder_tools::tool_result_store::store_result(&id, &result.output);
+                // v1.0.425 P6 复查修复：**必须登记保护**。
+                // 上下文重建时 retain_only 只保留消息里出现过的 tool_call_id，
+                // 而本条以子代理 UUID 为键、永不在其中 → 会被静默删除，
+                // read_tool_result 返回 None，主代理会误以为结论不存在而重派重查
+                // （已落盘的 token 产出凭空蒸发且无任何报错）。
+                cncoder_tools::tool_result_store::protect_ids(&[id.clone()]);
                 // 注册到 URI 解析器，支持 agent://<id> 读取
                 if let Ok(json_val) = serde_json::to_value(&result) {
                     cncoder_tools::uri_resolver::register_agent_result_async(&id, json_val).await;
@@ -1132,6 +1267,14 @@ impl SubagentManager {
             }
         }
 
+        // v1.0.425 P3：批次开始时按**当前**性能档位刷新并发度。
+        //
+        // 为什么每批都要刷：性能档位由定时器（`perf::update_profile`）驱动变化，
+        // 若只在用户切 effort 时算一次，运行中机器变慢也不会收缩并发——
+        // 8~12 路并发会继续顶着压力跑，正是最需要降级的时候。
+        // 每批重算成本极低（读一个原子 + 一次档位查询）。
+        self.refresh_concurrency_from_perf_tier();
+
         // 检查并行数限制，计算可用槽位
         let max_concurrent = self.max_concurrent();
         let available_slots = {
@@ -1149,6 +1292,10 @@ impl SubagentManager {
         // v1.0.345 修复：请求任务数必须 ≤ 可用槽位，否则直接返回错误让主代理分批，
         // 不再静默丢弃超额任务。此前 `take(actual_tasks)` 截断会导致模型以为 5 个都派出去了，
         // 实际只跑了 2 个、其余 3 个无任何报错被丢弃——典型的 silent failure。
+        //
+        // v1.0.425 P4：此处按**实际空闲槽位**判定（而非固定 4/8/12），
+        // 因此 Ultra 档天然支持动态补位——同一批次跑完后立即再派，
+        // 只要还有空槽就会接受，无需等待全部清空。
         let total = tasks.len();
         if total > available_slots {
             return Err(CoreError::Internal(format!(
@@ -1203,11 +1350,20 @@ impl SubagentManager {
             let worker_command = self.worker_command.clone();
             let max_concurrent = self.max_concurrent.clone();
             let current_nesting_depth = self.current_nesting_depth.clone();
-            // v1.0.425 P2：worker 内部派生的 manager **不继承**批次进度回调。
-            // 回调属于「父会话这一批」这一层；若下传，子代理内部再派子代理
-            // （虽被 MAX_NESTING_DEPTH 与工具白名单双重挡住）会重复上报同一批，
-            // 让观察者收到层级错乱的进度。此处显式置 None。
-            let progress_callback = None;
+            // v1.0.425 P2/P5：**下传**父层回调，让每个 worker 实时上报自己的
+            // 完成事件（on_progress）与逐轮进度（on_step）。
+            //
+            // 注意与「防重复上报」的取舍：worker 内部的 manager 若再派子代理，
+            // 会继承同一回调导致层级错乱。但 `readonly_subagent_toolset()` /
+            // `general_subagent_toolset()` **都不含 run_subagents_parallel**，
+            // 且 MAX_NESTING_DEPTH=3 已阻断深层嵌套，worker 实际无法再派子代理，
+            // 故下传是安全的——若将来放开该限制，须在此重新改为 None。
+            let progress_callback = self.progress_callback.clone();
+            let step_callback = self.step_callback.clone();
+            // P5：共享计数器必须在**循环外**克隆一次——直接写 `self.batch_completed.clone()`
+            // 会让 `self` 的引用逃出`tokio::spawn` 要求的 `'static` 边界
+            // （error[E0521]: borrowed data escapes outside of method）
+            let batch_completed = self.batch_completed.clone();
 
             join_set.spawn(async move {
                 // 在每个 tokio task 中创建独立的 SubagentManager
@@ -1224,6 +1380,9 @@ impl SubagentManager {
                     max_concurrent,
                     current_nesting_depth,
                     progress_callback,
+                    step_callback,
+                    // P5：共享同一计数器，worker 上报的"已完成数"才是全批口径
+                    batch_completed,
                 };
                 let outcome = manager.execute(config, task).await;
                 (seq, outcome)
@@ -1244,6 +1403,9 @@ impl SubagentManager {
             std::collections::HashMap::with_capacity(total);
         let mut join_error_count = 0usize;
         let mut batch_timed_out = false;
+        // v1.0.425 P5：批次起点重置已完成计数（新批次复用同一 manager 时必须清零）
+        self.batch_completed
+            .store(0, std::sync::atomic::Ordering::Relaxed);
 
         while collected.len() < total {
             let remaining = batch_wall.saturating_sub(batch_start.elapsed());
@@ -1255,6 +1417,8 @@ impl SubagentManager {
                 Ok(Some(join_result)) => match join_result {
                     Ok((seq, Ok(result))) => {
                         // v1.0.425 P2：完成即上报，不等全批收齐
+                        // P5：先推进共享计数，再派发事件（计数口径全批统一）
+                        self.bump_batch_completed();
                         Self::emit_progress(
                             self.progress_callback.as_ref(),
                             seq,
@@ -1271,6 +1435,7 @@ impl SubagentManager {
                             .map(|(_, n)| n.clone())
                             .unwrap_or_else(|| "unknown".to_string());
                         let failed = Self::make_failed_subagent(name, e.to_string());
+                        self.bump_batch_completed();
                         Self::emit_progress(
                             self.progress_callback.as_ref(),
                             seq,
@@ -1294,6 +1459,7 @@ impl SubagentManager {
                                 name,
                                 format!("任务 join 失败: {}", join_err),
                             );
+                            self.bump_batch_completed();
                             Self::emit_progress(
                                 self.progress_callback.as_ref(),
                                 seq,
@@ -2295,6 +2461,26 @@ impl SubagentManager {
                 self.check_tool_allowed(config, &tool_name)?;
 
                 debug!("子代理 [{}] 执行工具: {}", id, tool_name);
+
+                // v1.0.425 P5：执行前上报本轮进度（正在做什么）。
+                // 取工具参数里的「对象」作为 target：文件路径 / 命令 / 模式，
+                // 让观察者看到的是可读进度而非一个工具名。
+                if let Some(cb) = self.step_callback.as_ref() {
+                    cb(SubagentStepEvent {
+                        id: id.to_string(),
+                        name: config.name.clone(),
+                        iteration: iterations + 1,
+                        max_iterations: config.max_iterations,
+                        target: extract_tool_target(&args),
+                        tool: tool_name.clone(),
+                        tokens_used: total_tokens,
+                        // worker 与父层共享同一计数器（manager 字段），
+                        // 故此处读 self 即可拿到全批口径
+                        completed_before: self
+                            .batch_completed
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    });
+                }
 
                 // 执行工具
                 // v1.0.393：独立墙钟兜底。旧实现裸 await，工具（exec/网络类）挂死时
@@ -4655,6 +4841,124 @@ mod tests {
             duration_ms: 1,
         };
         SubagentManager::emit_progress(None, 0, &result, 4, 1); // 不应panic
+    }
+
+    // ── v1.0.425 P5：逐轮进度上报 ──
+
+    // v1.0.425 P3 回归：性能降级必须在**每批次**生效
+    #[test]
+    fn test_perf_tier_shrinks_concurrency_at_batch_start() {
+        use crate::perf::PerformanceTier;
+
+        // Full 档不收缩
+        crate::perf::set_tier(PerformanceTier::Full);
+        let m = create_test_manager().with_max_concurrent(12);
+        assert!(!m.refresh_concurrency_from_perf_tier(), "Full 档不应收缩");
+        assert_eq!(m.max_concurrent(), 12);
+
+        // Reduced 档把 12 收到 4
+        crate::perf::set_tier(PerformanceTier::Reduced);
+        let m = create_test_manager().with_max_concurrent(12);
+        assert!(m.refresh_concurrency_from_perf_tier(), "Reduced 档应收缩");
+        assert_eq!(m.max_concurrent(), 4);
+
+        // Critical 档强制 1
+        crate::perf::set_tier(PerformanceTier::Critical);
+        let m = create_test_manager().with_max_concurrent(12);
+        assert!(m.refresh_concurrency_from_perf_tier(), "Critical 档应收缩");
+        assert_eq!(m.max_concurrent(), 1);
+
+        // 已是 1 时不再收缩（幂等，避免无谓写）
+        assert!(!m.refresh_concurrency_from_perf_tier(), "已是最小值不应重复收缩");
+
+        // 恢复 Full 后不主动上调（只降不升，由下一次 effort 解析负责）
+        crate::perf::set_tier(PerformanceTier::Full);
+        assert!(!m.refresh_concurrency_from_perf_tier(), "Full 档不应上调");
+        assert_eq!(m.max_concurrent(), 1, "不应擅自上调，交回 effort 解析");
+
+        crate::perf::set_tier(PerformanceTier::Full);
+    }
+
+    #[test]
+    fn test_extract_tool_target_prefers_readable_object() {
+        // read_file 的路径应被优先提取，产出可读进度
+        let args = serde_json::json!({"file_path": "lib/services/backup.dart", "start": 10});
+        assert_eq!(extract_tool_target(&args), "lib/services/backup.dart");
+
+        // run_command 的命令
+        let args = serde_json::json!({"command": "flutter test"});
+        assert_eq!(extract_tool_target(&args), "flutter test");
+
+        // search_files 的 pattern
+        let args = serde_json::json!({"pattern": "SubagentManager"});
+        assert_eq!(extract_tool_target(&args), "SubagentManager");
+    }
+
+    #[test]
+    fn test_extract_tool_target_truncates_and_falls_back() {
+        // 超长目标必须截断，避免刷屏
+        let long = "x".repeat(500);
+        let args = serde_json::json!({"file_path": long});
+        let t = extract_tool_target(&args);
+        assert!(t.chars().count() <= 81, "超长目标应截断: {}", t.chars().count());
+        assert!(t.ends_with('…'));
+
+        // 无可识别参数时回退到参数原文（而非空串）
+        let args = serde_json::json!({"some_unknown": 42});
+        let t = extract_tool_target(&args);
+        assert!(!t.is_empty(), "无匹配参数时不得返回空串");
+    }
+
+    #[tokio::test]
+    async fn test_step_callback_and_batch_counter() {
+        // P5：step 回调可安装；batch_completed 随完成事件推进，且新批次重置
+        let mut manager = create_test_manager();
+        let steps: Arc<std::sync::Mutex<Vec<SubagentStepEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = steps.clone();
+        manager.set_step_callback(Some(Arc::new(move |e: SubagentStepEvent| {
+            sink.lock().unwrap().push(e);
+        })));
+        // 计数共享：派生副本与父层同源
+        let derived = manager.derive_with_router(None);
+        assert_eq!(
+            manager.batch_completed.load(std::sync::atomic::Ordering::Relaxed),
+            derived.batch_completed.load(std::sync::atomic::Ordering::Relaxed)
+        );
+
+        manager.bump_batch_completed();
+        manager.bump_batch_completed();
+        assert_eq!(
+            manager.batch_completed.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        // 派生副本读到的是同一份
+        assert_eq!(
+            derived.batch_completed.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+    }
+
+    #[test]
+    fn test_step_callback_carries_detailed_fields() {
+        // 逐轮事件必须带齐「谁/第几轮/上限/在做什么/已耗 token/同批已完成」
+        let ev = SubagentStepEvent {
+            id: "abc".to_string(),
+            name: "explore-2".to_string(),
+            iteration: 7,
+            max_iterations: 150,
+            tool: "read_file".to_string(),
+            target: "lib/foo.dart".to_string(),
+            tokens_used: 12_345,
+            completed_before: 1,
+        };
+        assert_eq!(ev.iteration, 7);
+        assert_eq!(ev.max_iterations, 150);
+        assert_eq!(ev.target, "lib/foo.dart");
+        assert_eq!(ev.tokens_used, 12_345);
+        assert_eq!(ev.completed_before, 1);
+        // 该 id 同时是 read_tool_result 的取回键
+        assert_eq!(ev.id, "abc");
     }
 
     #[test]
