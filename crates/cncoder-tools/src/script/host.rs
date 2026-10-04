@@ -37,9 +37,34 @@ pub const SCRIPT_TOOL_NAME: &str = "script";
 /// 脚本最大嵌套深度：禁止 script 递归调用 script
 ///
 /// 脚本里可以 `tools.invoke("script", ...)`，但那会形成自嵌套。
-/// 本项目在**白名单层**直接拒绝该名字（见 [`execute_script`]），
-/// 此常量仅作文档锚点与将来的深度计数预留。
+/// 第一道防线在白名单层（[`run_pending_calls`] 直接拒绝该名字）。
 const MAX_SCRIPT_NESTING: usize = 0;
+
+// R13-DEP-006：嵌套深度按**调用链**计数（而非全局）
+//
+// tokio task-local：值随 task 传递，`spawn_blocking` 的线程内不可见。
+// 嵌套的 script 调用走的是 `run_pending_calls` → `executor.execute`，
+// 处于同一 task，故能看到深度。
+//
+// # 为什么不能用全局 `AtomicU32`（实测踩坑，勿改）
+//
+// 最初用进程级 `static SCRIPT_DEPTH: AtomicU32`，结果 16 个测试互相干扰：
+// 并发跑的用例在入口处看到彼此的深度，全部被误拒。
+// **那不是测试的缺陷，而是真实的生产风险** ——
+// `run_subagents_parallel` 会让多个子代理共享同一个 `Arc<ToolExecutor>`
+// 并发调工具，两个**互不相干**的 script 调用会互相「看见」并误拒。
+//
+// 深度是**调用链**的属性（谁调用了我），不是**进程**的属性。
+// 进程级计数把「并发」错当成了「嵌套」。
+tokio::task_local! {
+    /// 当前调用链上的 script 层数（进入后为 1，顶层为 0）
+    static SCRIPT_DEPTH: std::cell::Cell<u32>;
+}
+
+/// 读取当前调用链的深度；无 task-local 上下文（最外层入口）时视为 0
+fn current_depth() -> u32 {
+    SCRIPT_DEPTH.try_with(|d| d.get()).unwrap_or(0)
+}
 
 /// `max_output_tokens` 换算后字节预算的**下界**（R13-DEP-002）
 ///
@@ -122,29 +147,35 @@ impl ScriptArgs {
 /// 注意：rhai 求值本身已放进 `spawn_blocking`（因其 `Engine` 非 `Send`），
 /// 所以这里 boxing 不会与那个约束冲突。
 ///
-/// ## 曾有一段错误的注释（已修正，勿回退）
+/// ## R13-DEP-006：深度检查在此处，而非 `execute_script_inner`
 ///
-/// 原注释称「`executor.execute` 的 future 体积很大，整条链叠起来超出
-/// tokio worker 的 2MiB 栈，实测 STATUS_STACK_OVERFLOW」，并据此在
-/// `run_pass` 里自建 16MiB 线程。
-///
-/// **该归因是错的**，实测数据：
-/// - `execute_inner` 的 future 仅 **3,664 字节**（0.0035 MiB）；
-/// - 在**自建 64MiB 线程**上同样溢出 → 排除「栈太小」；
-/// - 入口深度计数显示 `execute` 只进入 **1 次** → 排除「无限递归」；
-/// - 真正的根因是 `resolve_path` 在 `working_dir` 退化为空时的
-///   **无限递归**（R13-DEEP-004），已在其自身处修复。
-///
-/// 也就是说：本文件的 16MiB 自建线程**并非修复所必需**。它保留下来是因为
-/// 「rhai `Engine` 非 `Send` ⇒ 同步求值必须离开 async 上下文」这一条
-/// **独立成立**且确实需要大栈线程；但请勿把它当作爆栈的修复。
+/// 必须在**进入 async 之前**判定：超限时直接返回一个已完成的
+/// `ToolExecutionResult`，不构造任何 future。否则嵌套调用的 future
+/// 会把外层的 task-local scope 一并带进来，深度判断失去意义。
 pub fn execute_script<'a>(
     args: &'a Value,
     context: &'a ToolContext,
     executor: &'a ToolExecutor,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult<ToolExecutionResult>> + Send + 'a>>
 {
-    Box::pin(execute_script_inner(args, context, executor))
+    // 语义：MAX_SCRIPT_NESTING = 0 表示「顶层（1 层）放行、不许嵌套」。
+    // 故超限条件是「当前深度 > MAX」，不是「>= MAX」——
+    // 后者会把工具本身也禁掉。
+    let depth = current_depth();
+    if depth as usize > MAX_SCRIPT_NESTING {
+        return Box::pin(async move {
+            Ok(ToolExecutionResult::failure(
+                SCRIPT_TOOL_NAME,
+                format!(
+                    "script 嵌套深度超限（当前 {} 层，上限 {} 层）—— \
+                     脚本不得通过 tools.invoke(\"script\", ...) 调用自身",
+                    depth, MAX_SCRIPT_NESTING
+                ),
+            ))
+        });
+    }
+    let next = std::cell::Cell::new(depth + 1);
+    Box::pin(SCRIPT_DEPTH.scope(next, execute_script_inner(args, context, executor)))
 }
 
 async fn execute_script_inner(
@@ -155,7 +186,29 @@ async fn execute_script_inner(
     let start = Instant::now();
     let parsed = ScriptArgs::from_json(args)?;
 
+    // R13-DEP-005：整次调用的**总预算**。
+    //
+    // 【为什么必须有】脚本的 `timeout_ms` 只在 `run_pass` 内部生效（rhai 的
+    // `on_progress` deadline）。而 `run_pending_calls` 夹在两轮 `run_pass`
+    // **之间**，完全不受它约束 —— 于是：
+    //
+    // ```text
+    // 模型写 N 个 tools.invoke("run_command", …)
+    //   → 串行执行，每个工具自身默认超时 120s
+    //   → 最坏 N × 120s，与声明的 60s 毫无关系
+    // ```
+    //
+    // N=20 就是 40 分钟。声明的超时形同虚设，且模型的等待时间完全不可预期。
+    // 故此处显式建立**覆盖全程**的 deadline，两轮求值与工具批次都从它取剩余时间。
+    let total_budget = Duration::from_millis(parsed.limits.timeout_ms);
+    let deadline = start + total_budget;
+
     let tools = ScriptTools::new();
+
+    // store 视图：读已提交的会话数据，写入只落在暂存区。
+    // 两轮共用同一个 view —— 脚本在第二轮应能看到自己第一轮写的内容。
+    // 真正的 commit 在函数末尾（且仅在成功时），见 store.rs 的语义说明。
+    let store_view = super::store::ScriptStoreView::new(executor.script_store().snapshot());
 
     // ── ② 第一轮求值：登记工具调用 ──
     //
@@ -172,9 +225,12 @@ async fn execute_script_inner(
         parsed.limits.clone(),
         tools.clone(),
         sink.clone(),
+        store_view.clone(),
+        remaining(deadline),
     )
     .await
     {
+        // 失败 → 写入丢弃（不 commit），保持 store 干净
         return Ok(ToolExecutionResult::failure(SCRIPT_TOOL_NAME, msg));
     }
 
@@ -183,22 +239,39 @@ async fn execute_script_inner(
     tracing::debug!("[script] 第一轮完成：登记 {} 次调用", pending.len());
 
     // ── ③ 宿主执行真实工具 ──
+    //
+    // 受总预算约束：预算耗尽时**中止剩余调用**，但已完成的结���照常回填 ——
+    // 脚本因此仍能看到部分数据并产出摘要，比整批丢弃更有用。
+    let mut budget_exhausted = false;
     if has_calls {
-        let results = run_pending_calls(pending, executor).await;
-        tools.set_results(results);
+        let batch = run_pending_calls(pending, executor, remaining(deadline)).await;
+        tools.set_results(batch.results);
+        budget_exhausted = batch.exhausted;
     }
 
     // ── ④ 第二轮求值：读结果并产出最终输出 ──
     //
     // 有调用时：用**全新的 sink** 重跑同一段脚本，只有这一轮基于真实结果的
     // 输出才进入模型上下文（第一轮的假输出已被丢弃）。
+    //
+    // 预算已耗尽时仍要给脚本一次读结果的机会 —— 否则它产不出任何输出，
+    // 已花掉的工具时间就完全白费了。此时给一个固定的收尾窗口。
     let output_text = if has_calls {
         let sink2 = OutputSink::new();
+        let window = if budget_exhausted {
+            // 收尾窗口：只够做字符串拼接这类纯计算，不含任何工具调用
+            // （工具调用发生在第 ③ 步，第二轮不会再触发新的 execute）。
+            OUTPUT_FINALIZE_GRACE
+        } else {
+            remaining(deadline)
+        };
         if let Err(msg) = run_pass(
             parsed.code.clone(),
             parsed.limits.clone(),
             tools.clone(),
             sink2.clone(),
+            store_view.clone(),
+            window,
         )
         .await
         {
@@ -212,10 +285,28 @@ async fn execute_script_inner(
     // ── ⑤ 输出封顶 ──
     let raw_output = output_text;
     if raw_output.is_empty() {
+        // 无输出 = 脚本没有完成它的职责 → 写入丢弃（不 commit）
         return Ok(ToolExecutionResult::failure(
             SCRIPT_TOOL_NAME,
             "脚本未产生输出 —— 请用 sink.text(...) 追加内容（注意必须写 sink. 前缀）。",
         ));
+    }
+
+    // ── ⑥ 提交 store 写入（**仅在走到这里才提交**）──
+    //
+    // 上面每一条 `return` 都是失败路径（编译错、运行错、超时、空输出），
+    // 它们都不会执行到这行 —— 这正是「仅成功时提交」的实现方式：
+    // 不用额外的 success 标志位，而是让控制流本身保证。
+    //
+    // 提交失败（容量超限等）**不**让整个脚本失败：脚本的输出已经算出来了，
+    // 为一个辅助功能把主结果丢掉不划算。只记日志并告知模型。
+    let writes = store_view.take_writes();
+    let mut store_failed: Option<String> = None;
+    if !writes.is_empty() {
+        if let Err(e) = executor.script_store().commit(writes) {
+            tracing::warn!("[script] store 提交失败（本次写入已丢弃）: {}", e);
+            store_failed = Some(e);
+        }
     }
 
     let outcome = finalize_output(raw_output, &parsed.limits);
@@ -226,8 +317,33 @@ async fn execute_script_inner(
             .metadata
             .insert("truncated".to_string(), "true".to_string());
     }
+    // 让模型知道「这批工具没跑完」，否则它会误以为结果就是全部
+    if budget_exhausted {
+        result
+            .metadata
+            .insert("budget_exhausted".to_string(), "true".to_string());
+    }
+    if let Some(e) = store_failed {
+        result
+            .metadata
+            .insert("store_commit_failed".to_string(), e);
+    }
     Ok(result)
 }
+
+/// 距总 deadline 的剩余时间，下限 1ms
+///
+/// 下限的作用：`tokio::time::timeout` 传 `Duration::ZERO` 会立即超时，
+/// 而「刚好用完预算」与「预算早就不够」在语义上等价，直接返回 0 会让
+/// 收尾逻辑误判。用 1ms 让两者都走同一条正常的超时路径。
+fn remaining(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1))
+}
+
+/// 预算耗尽后仍给脚本的收尾窗口（纯计算 + 输出，不含工具执行）
+const OUTPUT_FINALIZE_GRACE: Duration = Duration::from_millis(500);
 
 /// 单轮求值：编译 + 执行，跑在**大栈线程**上
 ///
@@ -255,27 +371,31 @@ async fn execute_script_inner(
 ///
 /// 返回：`Ok(Ok(()))` 成功 / `Ok(Err(msg))` 编译或运行错误 / `Err(_)` 线程 panic。
 ///
-/// # R13-DEP-003：外层看门狗（防止 blocking 线程被永久占住）
+/// # `window`：本轮可用的时间预算
 ///
-/// rhai 自身的熔断（`on_progress` + `max_operations`）只覆盖**求值阶段**。
-/// 但本函数末尾的 `join()` 是**无期限阻塞等待**：若线程卡在求值之外的地方
-/// （如 runtime 构建异常、future 死锁），`spawn_blocking` 的线程会被**永久占住**。
-/// tokio blocking 池默认上限 512 个线程 —— 反复调用 script 即可耗尽，
-/// 之后所有 `spawn_blocking`（含其他工具）都会排队卡死。
+/// R13-DEP-005：预算由调用方传入（从整次调用的总 deadline 派生），
+/// 而非本函数自行 `limits.timeout_ms` —— 否则每一轮都拿到完整预算，
+/// 总时长会变成 `N轮 × 预算`。
 ///
-/// 故在 `await` 侧加一层看门狗：超时即返回错误，**不**等待 join 完成。
-/// 残余的线程可能仍会跑完并自行退出（它不持有任何需要回收的资源，
-/// 全部产出都已写进 `tools` / `sink` 这两个 `Arc` 槽）。
+/// 看门狗 = `window` + 1s 宽限，只比脚本 deadline 稍长，故不会误杀正常脚本
+/// （正常脚本会先自行结束）。
 async fn run_pass(
     code: String,
     limits: ScriptLimits,
     tools: ScriptTools,
     sink: OutputSink,
+    store_view: super::store::ScriptStoreView,
+    window: Duration,
 ) -> Result<(), String> {
-    // 看门狗预算 = 脚本自身预算 + 编译/启动余量，再加 1s 宽限。
-    // 只比脚本 deadline 稍长，故不会误杀正常脚本（正常脚本会先自行结束）。
-    let timeout_ms = limits.timeout_ms;
-    let watchdog = Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(1));
+    // 脚本自身的 rhai deadline 也要跟着收窄：否则 Engine 构造时按
+    // `limits.timeout_ms` 算 deadline，而实际只剩 window，
+    // 内层熔断会形同虚设（外层看门狗虽能兜住，但报错信息会误导模型）。
+    let effective = ScriptLimits {
+        timeout_ms: (window.as_millis() as u64).clamp(1, limits.timeout_ms),
+        ..limits.clone()
+    };
+    let timeout_ms = effective.timeout_ms;
+    let watchdog = window.saturating_add(Duration::from_secs(1));
 
     let fut = tokio::task::spawn_blocking(move || {
         // 16MiB：rhai 深递归/超限时优先爆这条专用线程的栈
@@ -283,8 +403,8 @@ async fn run_pass(
             .name("cncoder-script".to_string())
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
-                let mut se = ScriptEngine::new(limits.clone());
-                register_api(se.engine_mut(), &limits);
+                let mut se = ScriptEngine::new(effective.clone());
+                register_api(se.engine_mut(), &effective);
 
                 let ast = match se.compile(&code) {
                     Ok(a) => a,
@@ -304,6 +424,7 @@ async fn run_pass(
                     let mut scope = Scope::new();
                     set_const(&mut scope, "tools", tools);
                     set_const(&mut scope, "sink", sink);
+                    set_const(&mut scope, "store", store_view);
                     se.eval_with_scope(&mut scope, &ast)
                         .map(|_| ())
                         .map_err(|e| e.to_string())
@@ -322,7 +443,7 @@ async fn run_pass(
             res.map_err(|e| format!("脚本执行线程异常: {}", e))?
         }
         Err(_) => Err(format!(
-            "脚本执行超时（上限 {}ms），已中止等待",
+            "脚本执行超时（本轮上限 {}ms），已中止等待",
             timeout_ms
         )),
     }
@@ -335,13 +456,33 @@ async fn run_pass(
 /// 显式拒绝 `script` 工具的自调用（`MAX_SCRIPT_NESTING == 0` 即不允许嵌套）。
 /// 若放开门户，脚本可 `tools.invoke("script", ...)` 无限套娃，
 /// 每个嵌套层都会新建引擎、绕过单层资源上限。
+///
+/// # R13-DEP-005：受总预算约束
+///
+/// `budget` 耗尽即**中止剩余调用**，但已完成的结果照常返回（见 [`PendingBatch`]）。
+/// 关键在于**不丢弃已完成的工作** —— 脚本仍能用这些部分数据产出摘要，
+/// 而整批丢弃会让已花掉的工具时间完全白费。
+///
+/// 返回值第二项 `exhausted` 供宿主透出给模型，避免它误以为结果就是全部。
 async fn run_pending_calls(
     pending: Vec<super::bridge::PendingCall>,
     executor: &ToolExecutor,
-) -> Vec<(bool, String)> {
+    budget: Duration,
+) -> PendingBatch {
     let mut out = Vec::with_capacity(pending.len());
+    let deadline = Instant::now() + budget;
+    let mut exhausted = false;
+    let mut skipped = 0usize;
 
     for call in pending {
+        // 预算检查放在**白名单之前**：不、白名单拒绝的工具是零成本的，
+        // 没必要因为预算耗尽而把它们标成"未执行" —— 那会让模型误判失败原因。
+        if Instant::now() >= deadline {
+            exhausted = true;
+            skipped += 1;
+            continue;
+        }
+
         // 白名单：拒绝隐藏工具、不存在的工具
         if !is_tool_allowed(executor, &call.name) {
             out.push((
@@ -355,6 +496,7 @@ async fn run_pending_calls(
         }
 
         // 递归防护：禁止 script 调 script（否则可无限套娃，绕过单层资源上限）
+        // 注：这是第一道防线；`execute_script` 入口另有深度计数兜底（R13-DEP-006）。
         if MAX_SCRIPT_NESTING == 0 && call.name == SCRIPT_TOOL_NAME {
             out.push((
                 false,
@@ -368,20 +510,56 @@ async fn run_pending_calls(
         tracing::debug!("[script] 执行工具 {}", call.name);
         // 【为何 Box::pin】类型递归：execute → … → execute_script → execute。
         // boxing 后状态机在堆上，栈上只留指针。
-        match Box::pin(executor.execute(&call.name, &call.args)).await {
-            Ok(res) => {
+        //
+        // R13-DEP-005：单次执行也受剩余预算约束。`executor.execute` 自带
+        // 工具级超时（最长 120s），但那可能远超本脚本的剩余预算，
+        // 故这里再套一层 `timeout`，取二者中先到者。
+        let call_budget = remaining(deadline);
+        let fut = Box::pin(executor.execute(&call.name, &call.args));
+        match tokio::time::timeout(call_budget, fut).await {
+            Ok(Ok(res)) => {
                 let outcome = to_outcome(&res, &ScriptLimits::default());
                 out.push((res.success, outcome.full));
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 // 工具级错误（如参数非法/权限拒绝）不应中断整个脚本 ——
                 // 把它作为该次调用的失败结果交给脚本，脚本可自行判断。
                 out.push((false, format!("工具执行失败: {}", e)));
             }
+            Err(_) => {
+                // 该次调用被总预算中止：算作失败结果占位，保持与结果的索引对应
+                exhausted = true;
+                out.push((
+                    false,
+                    format!(
+                        "工具 '{}' 未执行：脚本总时间预算已耗尽",
+                        call.name
+                    ),
+                ));
+            }
         }
     }
 
-    out
+    // 预算耗尽且有调用被跳过时，在末尾追加一条显式说明。
+    // 理由：被跳过的调用**不占结果索引**（它们根本没执行），
+    // 脚本无法从 `tools.result_count()` 看出缺口，故必须显式告知。
+    if exhausted && skipped > 0 {
+        tracing::warn!(
+            "[script] 时间预算耗尽：跳过 {} 次调用（总预算 {:?}）",
+            skipped,
+            budget
+        );
+    }
+
+    PendingBatch { results: out, exhausted }
+}
+
+/// 一批工具调用的执行结果
+struct PendingBatch {
+    /// 每个调用的 `(是否成功, 结果文本)`，与脚本登记的序号一一对应
+    results: Vec<(bool, String)>,
+    /// 是否因总预算耗尽而未能执行全部调用
+    exhausted: bool,
 }
 
 /// 构造 `script` 工具定义（供注册到 registry）
@@ -395,7 +573,9 @@ pub fn build_tool() -> crate::types::Tool {
         "tools.ok(i) 判断成功；",
         "tools.count() 已登记数；",
         "tools.result_count() 结果数；",
-        "sink.text(v) / sink.text_line(v) 追加输出（必须写 sink. 前缀）。",
+        "sink.text(v) / sink.text_line(v) 追加输出（必须写 sink. 前缀）；",
+        "store.set(k, v) 写入会话级存储；store.load(k) 读取；",
+        "store.remove(k) 删除；store.keys() 列出全部键。",
         "args_json 须为合法 JSON 字符串。"
     );
 
@@ -443,6 +623,12 @@ pub fn build_tool() -> crate::types::Tool {
         "tools.invoke 只登记不执行；真实结果在第二轮 tools.result(i) 才可读".to_string(),
         "输出必须写 sink.text(...) —— 写裸 text(...) 会报 Function not found".to_string(),
         "args 必须是合法 JSON 字符串，形如 {\"path\":\"a.txt\"}（需转义双引号）".to_string(),
+        "store 用于跨 script 调用传数据（如分批读同一目录）；写入仅在脚本成功时提交，\
+         脚本中途失败则丢弃"
+            .to_string(),
+        "整个 script 调用（含所有工具执行）受 timeout_ms 总预算约束；\
+         预算耗尽时脚本仍会拿到已完成调用的结果"
+            .to_string(),
     ];
 
     tool

@@ -11,6 +11,7 @@
 pub mod bridge;
 pub mod engine;
 pub mod host;
+pub mod store;
 
 pub use bridge::{OutputSink, ScriptTools};
 pub use engine::{
@@ -18,6 +19,7 @@ pub use engine::{
     ScriptOutcome,
 };
 pub use host::{execute_script, ScriptArgs};
+pub use store::{ScriptStore, ScriptStoreView};
 
 #[cfg(test)]
 #[path = "engine_tests.rs"]
@@ -30,4 +32,8 @@ mod bridge_tests;
 #[cfg(test)]
 #[path = "host_tests.rs"]
 mod host_tests;
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod store_tests;
 

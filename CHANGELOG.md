@@ -1,3 +1,108 @@
+## [Unreleased] — script 工具收尾
+
+### Summary of changes
+
+- **script 工具 Phase 4：补齐时间预算、`store` 跨调用持久化、递归深度计数。**
+  核对遗留项时发现一个比原遗留更要紧的真漏洞，故先修它。
+
+### R13-DEP-005：整次调用的总时间预算（**真漏洞：声明与实际不符**）
+
+`script` 声明的 `timeout_ms`（默认 60s）**只覆盖脚本求值**。
+`run_pending_calls` 夹在两轮求值**之间**，完全不受它约束：
+
+```text
+模型写 N 个 tools.invoke("run_command", …)
+  → 串行执行，每个工具自身默认超时 120s
+  → 最坏 N × 120s；N=20 即 40 分钟
+```
+
+即「声明 60s、实际 40 分钟」，且模型等待时间完全不可预期。
+
+修法：入口建立**覆盖全程**的 deadline，两轮求值与工具批次都从它取剩余时间。
+- `run_pass(…, window)`：预算由调用方传入，否则每轮都拿满、总时长变成 `N轮 × 预算`；
+  同时收窄 `ScriptEngine` 的 rhai deadline，避免内层熔断形同虚设。
+- `run_pending_calls(…, budget)`：逐个调用前检查 deadline，
+  单次执行再套一层 `timeout`（`execute` 自带 120s 工具超时，可能远超剩余预算）。
+- **超时语义 = 中止但保留成果**：已完成结果照常回填，脚本仍能产出摘要；
+  预算耗尽时给 500ms 收尾窗口。被跳过的调用不占结果索引，
+  故用 metadata `budget_exhausted` 告知模型，避免它误以为看到的就是全部。
+
+### R13-DEP-006：递归深度按**调用链**计数
+
+原先只靠白名单层一个 `call.name == "script"` 判断，是**单点防护**。
+一旦被绕过，递归防护整体失效 —— 而失效后果是**资源上限被逐层突破**
+（每层新建 Engine、各有一套预算，层数无界）。
+
+关键决策：**用 `tokio::task_local!` 而非全局 `AtomicU32`**。
+最初实现为进程级原子计数器，跑测试时 **16 个用例集体失败**（互相看见深度）。
+那不是测试缺陷，而是真实生产风险 —— `run_subagents_parallel` 让多个子代理
+共享同一 `Arc<ToolExecutor>` 并发调工具，互不相干的调用会互相误拒。
+**深度是「调用链」的属性，不是「进程」的属性**；进程级计数把「并发」错当成「嵌套」。
+
+深度判定放在 `execute_script`（构造 future **之前**），超限直接返回已完成结果。
+阈值条件是 `depth > MAX_SCRIPT_NESTING` 而非 `>=`（常量 0 = 不允许嵌套，
+顶层 depth=0 必须放行）。
+
+### `store` / `load` 跨调用持久化
+
+新增 `script/store.rs`，语义对齐 pi `codemode` 的 **storeWrites 差量提交**：
+
+```text
+ScriptStore（会话级，挂在 ToolExecutor 上，跨调用共享）
+  ↑ 仅在脚本成功时提交
+ScriptStoreView（单次调用内的暂存区，脚本内可见）
+```
+
+「仅成功时提交」的实现方式：**不用 success 标志位，让控制流本身保证** ——
+每条提前 `return`（编译错、运行错、超时、空输出）都是失败路径，
+commit 语句排在它们之后，天然不可达。
+
+挂在 `ToolExecutor` 的哪个构造点是个真实决策：`clone_isolated` 会**重置所有可变状态**
+以隔离批量任务，但 store 是**脚本之间传数据的通道**，隔离它等于让 `store`
+只在单任务内有效、与工具描述承诺的「跨调用持久化」不符。故三个构造点分别处理
+（`new` 新建、`clone_isolated` 与 `clone_shared_with_fresh_token` 均共享）。
+
+值用 JSON 字符串而非 `Dynamic`：延续既有理由（rhai `Variant` 被 `private::Sealed` 封闭；
+`Dynamic` 非 `Send`，无法跨 `spawn_blocking` 边界），也便于审计。
+容量上限对齐 pi（单值 256 KiB / 总量 1 MiB），另加键数（256）与键长上限。
+
+### 遗留项核对：工具描述**确实**已注入
+
+原遗留写「尚需在 agent 侧确认是否真的注入到模型上下文」。**已确认**：
+
+```
+ToolRegistry::system_prompt_section()          registry.rs:144
+  ← executor.registry().system_prompt_section() agent.rs:3373
+  ← context.builder_mut().set_tools_prompt_section(...)
+```
+
+### 验证
+
+- `script` 模块 **94 测试全绿**（新增 20 个）
+- `cncoder-tools` lib **430 passed / 1 failed**
+  （`test_run_command_background` 为既有环境 flake，基线同样失败）
+- `cncoder-tools` + `cncoder-core` clippy（`--all-targets`）**零代码警告**
+
+### ⚠️ 三次「测试无效」事故（本轮最值得记录的部分）
+
+本轮新增测试里有**三个曾经无效却都显示全绿**，是不同类型的失效：
+
+| # | 无效原因 | 如何发现 |
+|---|---|---|
+| 1 | **被测约束没机会被突破**：预算测试用 4 个 `read_file`（毫秒级），**临时移除总预算后仍通过** | 变异测试（把修复改坏，看用例是否变红） |
+| 2 | **空断言**：深度测试在 task-local 作用域外读值恒为 0，`assert_eq!(0,0)` 永远真 | 重读断言时意识到作用域 |
+| 3 | **测试根本没被编译**：`#[tokio::test]` 属性被一次 Python 块替换吞掉，编译器警告 `never used`，但总数看着正常 | 跑 `-- --list` 拿编译器权威清单 |
+
+另修正一处**并发不稳定断言**：预算测试原断言墙钟 `elapsed < 2.5s`，
+但全量并发跑时实测 8.8s（单跑仅 1.3s）—— 墙钟断言在并发环境下必然随机变红。
+改为断言确定性信号（`budget_exhausted` 标记 + 结果数 < 3），
+并用变异测试确认仍能捕获回归。
+
+> **全绿本身不说明任何问题。** 写完修复后必须做变异测试：
+> 临时把修复改坏，确认对应用例真的变红。
+
+---
+
 ## [CLI/GUI 1.0.423] - 2026-10-03
 
 ### Summary of changes

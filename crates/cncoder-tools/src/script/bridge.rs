@@ -230,6 +230,13 @@ impl Default for OutputSink {
 /// 注册的函数**全部无副作用**（`tools.call` 只登记，不执行工具），
 /// 因此不存在「脚本中途部分执行」的中间态 —— 要么全部登记后由宿主执行，
 /// 要么宿主不执行。这让失败可回滚，也让副作用语义清晰。
+///
+/// # 为什么没有 `store_view` 参数
+///
+/// 脚本里 `store` 是**注入 scope 的常量**（`ScriptStoreView` 实例），
+/// rhai 的方法解析在调用时从 scope 取它 —— 注册期不需要持有实例。
+/// 真正需要保证的是「写入只落暂存区」，那由 `ScriptStoreView` 自身
+/// 的实现与宿主的提交时机共同保证（见 `store.rs`）。
 pub fn register_api(engine: &mut Engine, _limits: &ScriptLimits) {
     // ── tools.invoke(name, args_json) -> i64：登记调用，返回序号 ──
     //
@@ -257,6 +264,70 @@ pub fn register_api(engine: &mut Engine, _limits: &ScriptLimits) {
 
     // 让 rhai 认识桥接类型（`tools.xxx()` 方法解析需要）
     engine.register_type::<ScriptTools>();
+
+    // ── store / load：跨调用共享数据（仅成功时提交）──
+    register_store_api(engine);
+}
+
+/// 注册 store API（`store.set` / `store.load` / `store.remove` / `store.keys`）
+///
+/// 单独成函数而非内联在 `register_api`，是为了让「写入需宿主提交」
+/// 这一关键语义在代码结构上就可见。
+///
+/// # 为什么没有 `view` 参数
+///
+/// 注册的是**方法**（首参为 `&mut ScriptStoreView`），rhai 会在调用时
+/// 从 scope 里取那个常量实例 —— 注册期不需要也不该持有它。
+/// 持有反而会诱使实现「在注册期就写点东西进 store」，那正是要禁止的。
+pub fn register_store_api(engine: &mut Engine) {
+    // ── store.set(key, value) ──
+    //
+    // 【实测坑】方法名不能叫 `store` —— 与注入的常量名 `store` 冲突，
+    // rhai 解析 `store.set(...)` 时会去找自由函数而报 "Function not found"。
+    // 故用 `set`。
+    //
+    // 值用 `Dynamic` 而非字符串：这样脚本可以直接写
+    // `store.set("k", [1, 2, 3])`，由宿主侧序列化成 JSON 存储
+    // （`store::dynamic_to_json` 负责，无法序列化的类型会得到明确报错）。
+    engine.register_fn(
+        "set",
+        |view: &mut super::store::ScriptStoreView, key: &str, value: Dynamic| {
+            let json = super::store::dynamic_to_json(&value)?;
+            view.store(key, Some(json))
+        },
+    );
+
+    // ── store.remove(key)：等价于 pi 的 store(key, undefined) ──
+    engine.register_fn("remove", |view: &mut super::store::ScriptStoreView, key: &str| {
+        view.store(key, None)
+    });
+
+    // ── store.load(key) -> Dynamic：键不存在时返回 ()（rhai 的 unit）──
+    //
+    // 返回 `Dynamic` 而非 String：脚本可直接对结果取字段/索引，
+    // 无需自己 parse。缺失键返回 unit，脚本可用 `== ()` 判断。
+    engine.register_fn("load", |view: &mut super::store::ScriptStoreView, key: &str| {
+        match view.load(key) {
+            Some(json) => super::store::json_to_dynamic(&json),
+            None => Ok(Dynamic::from(())),
+        }
+    });
+
+    // ── store.keys() -> Array：列出所有键（便于脚本自省）──
+    engine.register_fn(
+        "keys",
+        |view: &mut super::store::ScriptStoreView| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
+            let mut keys: Vec<Dynamic> = view
+                .load_keys()
+                .into_iter()
+                .map(Dynamic::from)
+                .collect();
+            keys.sort_by_key(|a| a.to_string());
+            Ok(Dynamic::from_array(keys))
+        },
+    );
+
+    engine.register_type::<super::store::ScriptStoreView>();
 }
 
 /// 注册输出 API（`text` / `text_line`）

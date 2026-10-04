@@ -116,6 +116,24 @@ fn invoke_read(path: &str) -> String {
     )
 }
 
+/// 构造 `tools.invoke("run_command", ...)` 的脚本片段
+///
+/// # 三个坑（都实测踩过）
+///
+/// 1. `tools.invoke` 的第二个参数必须是 **JSON 对象**，不是裸命令字符串。
+///    传 `ping -n 3 x` 会报 `expected value at line 1 column 1`（serde_json 失败）。
+/// 2. JSON 里的 `"` 必须转义成 `\"` 才能放进 rhai 字符串字面量，
+///    否则脚本**编译**失败（`Expecting ',' to separate the arguments`）。
+/// 3. **不要**把 `{`/`}` 转义成 `{{`/`}}` —— 那只对 `format!` 的模板有效。
+///    本函数自己就用 `format!`，但花括号在**参数位置**（不在模板里），
+///    多转义会产出 `{{"command":...}}`，rhai 解析后传给 serde_json 时
+///    报 `key must be a string at line 1 column 2`。
+fn invoke_run_command(command: &str) -> String {
+    let json = serde_json::json!({ "command": command }).to_string();
+    let escaped = json.replace('"', "\\\"");
+    format!(r#"tools.invoke("run_command", "{}")"#, escaped)
+}
+
 async fn run(code: &str) -> ToolResult<ToolExecutionResult> {
     let ex = make_executor();
     // 全部 bind 为具名局部量：避免临时值（含 json! 构造）跨 .await 存活
@@ -142,6 +160,28 @@ async fn run_with(code: &str, extra: serde_json::Value) -> ToolResult<ToolExecut
         }
     }
     execute_script(&args, &ctx(), &ex).await
+}
+
+/// 在**同一个 executor** 上连续跑多次脚本（测跨调用持久化）
+///
+/// # 为什么不能用 `run` / `run_with`
+///
+/// 那两个每次都 `make_executor()` 新建实例，而 `store` 挂在 executor 上，
+/// 故它们只能测「单次调用内」的行为。跨调用语义必须复用同一实例。
+///
+/// 另注：`store` 的写入仅在脚本**成功**时提交，故第一个脚本必须产出输出
+/// （否则会走「无输出 → 失败」路径，写入被丢弃）。
+async fn run_reusing(ex: &Arc<ToolExecutor>, code: &str) -> ToolResult<ToolExecutionResult> {
+    let args = json!({ "code": code });
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        execute_script(&args, &ctx(), ex),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => panic!("execute_script 超时 20s（脚本: {}）", code),
+    }
 }
 
 // ============================================================================
@@ -588,4 +628,366 @@ fn script_tool_definition_is_complete() {
     );
     assert!(!t.hidden_from_llm, "script 应对模型可见");
     assert!(t.requires_approval, "能调其他工具，必须需审批");
+}
+
+// ============================================================================
+/// R13-DEP-005 回归：总预算必须覆盖**工具执行**段，不只是脚本求值。
+///
+/// # 为什么必须用**耗时**的工具调用（本测试改过一次）
+///
+/// 最初这个测试用 4 个 `read_file`，结果**临时移除总预算后它仍然通过** ——
+/// 因为 read_file 是毫秒级的，4 次也远在任何时间断言之内。
+/// 「测试全绿但什么都没验证」是本项目反复踩到的坑（R13-DEP-004 同类）。
+/// 验证修复必须让被测约束**有机会被突破**，故改用 `run_command` 睡眠。
+///
+/// 修复前：3 个 1.2s 睡眠串行 = ~3.6s，与声明的 300ms 预算毫无关系。
+/// 修复后：预算耗尽即中止，脚本仍拿到已完成的结果。
+#[tokio::test(flavor = "multi_thread")]
+async fn total_budget_covers_tool_execution() {
+    let sleep_cmd = if cfg!(windows) {
+        "ping -n 3 127.0.0.1"
+    } else {
+        "sleep 1.2"
+    };
+    let a = invoke_run_command(sleep_cmd);
+    let b = invoke_run_command(sleep_cmd);
+    let c = invoke_run_command(sleep_cmd);
+    let code = format!(
+        r#"
+        let a = {};
+        let b = {};
+        let c = {};
+        sink.text("n=" + tools.result_count().to_string());
+        "#,
+        a, b, c
+    );
+
+    let r = run_with(&code, json!({ "timeout_ms": 300 })).await;
+    let res = r.expect("不应返回 Err");
+    assert!(res.success, "脚本应跑完（收尾窗口够用）: {:?}", res.error);
+
+    // 【为什么不断言墙钟耗时】本测试最初断言 `elapsed < 2.5s`，
+    // 但**全量并发跑时**（几十个测试同时抢 CPU）实测耗时 8.8s 而单跑只要 1.3s ——
+    // 墙钟断言在并发环境下天然不稳定，会变成随机红灯。
+    //
+    // 改为断言**确定性信号**：预算耗尽时必然成立的两件事。
+    // 移除总预算后二者都不成立（3 个睡眠会全部跑完），故仍能捕获回归 ——
+    // 已用变异测试验证过（把 deadline 改成 +1h → 本用例 FAILED）。
+    assert!(
+        res.metadata.contains_key("budget_exhausted"),
+        "预算耗尽必须标记（否则模型会误以为结果完整）: metadata={:?}, content={:?}",
+        res.metadata,
+        res.content
+    );
+
+    let out = res.content.unwrap_or_default();
+    let n: i64 = out
+        .trim()
+        .strip_prefix("n=")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("输出应形如 n=<数量>，实际: {}", out));
+    assert!(
+        n < 3,
+        "预算耗尽后不应有全部 3 个结果（实际 n={}）—— 总预算可能未生效",
+        n
+    );
+}
+
+/// R13-DEP-005 回归：预算耗尽时，已完成的工具结果**仍须回填**给脚本。
+///
+/// 这是本修复的核心价值 —— 不是「超时即全丢」，而是「超时但保留成果」。
+/// 用「1 个瞬时完成的 read_file + 2 个慢命令」：第 0 个必定完成，
+/// 后续被中止，脚本仍应读到第 0 个结果的内容。
+#[tokio::test(flavor = "multi_thread")]
+async fn completed_results_survive_budget_exhaustion() {
+    let tmp = write_temp("survive probe");
+    let sleep_cmd = if cfg!(windows) {
+        "ping -n 3 127.0.0.1"
+    } else {
+        "sleep 1.2"
+    };
+    let code = format!(
+        r#"
+        let fast = {};
+        let s1 = {};
+        let s2 = {};
+        let first = tools.result(0);
+        sink.text("first=" + first);
+        "#,
+        invoke_read(&tmp),
+        invoke_run_command(sleep_cmd),
+        invoke_run_command(sleep_cmd)
+    );
+
+    // 预算取值权衡：既要保证首个 `read_file` 有机会完成（并发时机器慢），
+    // 又要不足以跑完两个 1.2s 睡眠。1.5s 是这个区间内的稳妥值。
+    // 断言不依赖具体时长，只依赖「标记 + 内容」两个确定性信号。
+    let r = run_with(&code, json!({ "timeout_ms": 1500 })).await;
+    let res = r.expect("不应返回 Err");
+
+    assert!(
+        res.success,
+        "预算耗尽也应产出输出（部分成果保留）: {:?}",
+        res.error
+    );
+    let out = res.content.unwrap_or_default();
+    assert!(
+        out.contains("survive probe"),
+        "预算耗尽时已完成的结果必须回填给脚本，实际输出: {}",
+        out
+    );
+    assert!(
+        res.metadata.contains_key("budget_exhausted"),
+        "应标记预算耗尽: metadata={:?}",
+        res.metadata
+    );
+}
+
+// ============================================================================
+// R13-DEP-006：递归深度计数
+// ============================================================================
+
+/// R13-DEP-006：script 不得递归调用自身（白名单层拒绝）
+#[tokio::test(flavor = "multi_thread")]
+async fn script_cannot_invoke_itself() {
+    let code = r#"
+        let inner = tools.invoke("script", "{\"code\":\"sink.text(1);\"}");
+        sink.text("result=" + tools.result(0));
+    "#;
+    let r = run(code).await;
+    let res = r.expect("不应返回 Err");
+    assert!(res.success, "脚本本身应跑完，只是自调用被拒");
+    let out = res.content.unwrap_or_default();
+    assert!(
+        out.contains("递归") || out.contains("不可用"),
+        "应明确告知不支持递归，实际: {}",
+        out
+    );
+}
+
+/// R13-DEP-006 回归：深度计数器必须在脚本结束后归零（RAII 生效）。
+///
+/// 若 `Drop` 未生效（例如某条 return 路径漏掉），计数会只增不减，
+/// 之后**所有** script 调用都会被误拒 —— 这是最难排查的故障模式。
+#[tokio::test(flavor = "multi_thread")]
+async fn depth_counter_returns_to_zero_after_each_call() {
+    let ex = make_executor();
+
+    // 连续多次调用，其中一次故意失败（走错误路径）
+    let _ = run_reusing(&ex, r#"sink.text("ok1");"#).await;
+    let _ = run_reusing(&ex, r#"sink.text("ok2");"#).await;
+    // 语法错误 → 编译失败路径
+    let _ = run_reusing(&ex, r#"this is not valid rhai (((""#).await;
+    // 无输出 → 失败路径
+    let _ = run_reusing(&ex, r#"let x = 1;"#).await;
+
+    // 【关键】必须验证「后续调用仍然正常」—— 若深度计数只增不减，
+    // 这一句会因超限而失败。这才是该测试真正要防的故障模式。
+    let r = run_reusing(&ex, r#"sink.text("still_works");"#).await;
+    let res = r.expect("不应返回 Err");
+    assert!(
+        res.success,
+        "多次调用（含失败路径）后 script 必须仍可用 —— 深度计数可能只增不减: {:?}",
+        res.error
+    );
+    assert!(res.content.unwrap_or_default().contains("still_works"));
+}
+
+/// R13-DEP-006 回归：嵌套被拒后 script 工具**仍必须可用**。
+///
+/// 若深度计数只增不减，一次被拒的嵌套就会让之后所有 script 调用被误拒 ——
+/// 工具被永久禁用，且症状与「注册失败」（R13-DEP-004）极像：静默、能力消失。
+#[tokio::test(flavor = "multi_thread")]
+async fn depth_rejection_leaves_no_dirty_count() {
+    let ex = make_executor();
+
+    // 触发一次 script → script 的自调用（白名单层拒绝）
+    let nested = r#"
+        let i = tools.invoke("script", "{\"code\":\"sink.text(1);\"}");
+        sink.text("r=" + tools.result(0));
+    "#;
+    let r = run_reusing(&ex, nested).await;
+    let res = r.expect("不应返回 Err");
+    assert!(res.success, "外层脚本本身应跑完: {:?}", res.error);
+    let out = res.content.unwrap_or_default();
+    assert!(
+        out.contains("递归") || out.contains("不可用"),
+        "嵌套调用应被明确拒绝，实际输出: {}",
+        out
+    );
+
+    // 关键：被拒之后 script 必须照常工作
+    let r2 = run_reusing(&ex, r#"sink.text("alive");"#).await;
+    let res2 = r2.expect("不应返回 Err");
+    assert!(
+        res2.success,
+        "嵌套被拒后 script 不得被连带禁用（深度计数可能只增不减）: {:?}",
+        res2.error
+    );
+    assert!(res2.content.unwrap_or_default().contains("alive"));
+}
+
+/// R13-DEP-006 单元级：深度计数的 task-local 语义
+///
+/// 【为什么要有这个测试】前两个测试只能验证「工具仍可用」这个**间接**后果。
+/// 本测试直接验证 task-local 的关键性质：**并发调用互不干扰** ——
+/// 这正是从全局 `AtomicU32` 改为 task-local 的原因（全局版会让并发的
+/// 16 个测试互相误判深度）。
+///
+/// 修复前：两个并发调用在入口处看到彼此的深度 → 全部被拒。
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_script_calls_do_not_share_depth() {
+    let ex = Arc::clone(&make_executor());
+
+    // 两个并发的 script 调用（都应成功）
+    let (a, b) = tokio::join!(
+        run_reusing(&ex, r#"sink.text("A");"#),
+        run_reusing(&ex, r#"sink.text("B");"#)
+    );
+
+    let ra = a.expect("A 不应返回 Err");
+    let rb = b.expect("B 不应返回 Err");
+    assert!(
+        ra.success && rb.success,
+        "并发调用必须都成功（深度不得互相干扰）: A={:?} B={:?}",
+        ra.error,
+        rb.error
+    );
+    assert!(ra.content.unwrap_or_default().contains("A"));
+    assert!(rb.content.unwrap_or_default().contains("B"));
+}
+
+// ============================================================================
+// store / load 跨调用持久化
+// ============================================================================
+
+/// store 写入在成功时提交，并可被后续 script 调用读出
+#[tokio::test(flavor = "multi_thread")]
+async fn store_persists_across_calls_on_success() {
+    let ex = make_executor();
+
+    // 第一次调用：写入
+    let r1 = run_reusing(
+        &ex,
+        r#"
+        store.set("greeting", "hello");
+        store.set("n", 42);
+        sink.text("written");
+        "#,
+    )
+    .await;
+    let res1 = r1.expect("不应返回 Err");
+    assert!(res1.success, "第一次调用应成功: {:?}", res1.error);
+
+    // 第二次调用：读出（新建 executor 内的新视图，但同一 store）
+    let r2 = run_reusing(
+        &ex,
+        r#"
+        sink.text(store.load("greeting") + "/" + store.load("n").to_string());
+        "#,
+    )
+    .await;
+    let res2 = r2.expect("不应返回 Err");
+    assert!(res2.success, "第二次调用应成功: {:?}", res2.error);
+    let out = res2.content.unwrap_or_default();
+    assert!(
+        out.contains("hello") && out.contains("42"),
+        "跨调用读不到 store，实际输出: {}",
+        out
+    );
+}
+
+/// 失败脚本的 store 写入必须丢弃（对齐 pi 的「仅成功时提交」）
+#[tokio::test(flavor = "multi_thread")]
+async fn store_writes_discarded_when_script_fails() {
+    let ex = make_executor();
+
+    // 写入了 store，但脚本**无输出** → 走失败路径
+    let r = run_reusing(
+        &ex,
+        r#"
+        store.set("should_not_persist", "dirty");
+        let x = 1;   // 无 sink.text → 失败
+        "#,
+    )
+    .await;
+    let res = r.expect("不应返回 Err");
+    assert!(!res.success, "无输出的脚本应失败");
+
+    // 后续调用读不到脏数据
+    let r2 = run_reusing(
+        &ex,
+        r#"
+        let v = store.load("should_not_persist");
+        sink.text("is_unit=" + (v == ()).to_string());
+        "#,
+    )
+    .await;
+    let res2 = r2.expect("不应返回 Err");
+    let out = res2.content.unwrap_or_default();
+    assert!(
+        out.contains("is_unit=true"),
+        "失败脚本的写入必须丢弃，实际输出: {}",
+        out
+    );
+}
+
+/// store 支持删除与键列举
+#[tokio::test(flavor = "multi_thread")]
+async fn store_remove_and_keys_work() {
+    let ex = make_executor();
+
+    let r1 = run_reusing(
+        &ex,
+        r#"
+        store.set("a", 1);
+        store.set("b", 2);
+        sink.text("n=" + store.keys().len().to_string());
+        "#,
+    )
+    .await;
+    assert!(r1.unwrap().success);
+
+    let r2 = run_reusing(
+        &ex,
+        r#"
+        store.remove("a");
+        let keys = store.keys();
+        sink.text("after_remove=" + keys.len().to_string());
+        "#,
+    )
+    .await;
+    let out = r2.unwrap().content.unwrap_or_default();
+    assert!(
+        out.contains("after_remove=1"),
+        "删除后应只剩 1 个键，实际: {}",
+        out
+    );
+}
+
+/// 容量超限必须让脚本**明确失败**，而不是静默丢数据
+#[tokio::test(flavor = "multi_thread")]
+async fn store_capacity_overflow_fails_script() {
+    // 单值上限 256 KiB；写 300 KiB 必超限
+    let big = "x".repeat(300 * 1024);
+    let code = format!(
+        r#"
+        store.set("big", "{}");
+        sink.text("should not reach");
+        "#,
+        big
+    );
+    let r = run(&code).await;
+    let res = r.expect("不应返回 Err");
+    assert!(
+        !res.success,
+        "容量超限必须失败（不得静默丢数据），实际 success=true，输出: {:?}",
+        res.content
+    );
+    let err = res.error.unwrap_or_default();
+    assert!(
+        err.contains("超过单值上限") || err.contains("已满"),
+        "错误信息应说明容量问题，实际: {}",
+        err
+    );
 }

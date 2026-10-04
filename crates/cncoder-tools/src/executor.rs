@@ -390,6 +390,17 @@ pub struct ToolExecutor {
     /// 共享同一份编译缓存（内部 Mutex，Clone 时克隆缓存快照）。
     /// 默认 Lenient 策略：不改变现有工具行为。
     schema_validator: crate::validation::SchemaValidator,
+
+    /// `script` 工具的会话级 `store`（跨 script 调用共享）
+    ///
+    /// 设计见 `script/store.rs`。**必须跨 Clone 共享**，理由与 `undo_stack` 同：
+    /// 它是会话数据而非单次执行状态 —— 子代理 / 每次推理新建的 executor
+    /// 都应看到同一份 store，否则 `store` 的「跨调用持久化」承诺形同虚设。
+    ///
+    /// 注意与 `clone_isolated` 的区别：那个方法刻意**重置**所有可变状态
+    /// （撤销栈、Doom Loop 计数、结果缓存）以隔离批量任务；
+    /// 但 store 是**脚本之间传数据的通道**，隔离它等于让 store 完全无用。
+    script_store: Arc<crate::script::store::ScriptStore>,
 }
 
 /// 计算参数的简单哈希（用于 Doom Loop 检测的快速比较）
@@ -608,6 +619,8 @@ impl ToolExecutor {
             schema_validator: crate::validation::SchemaValidator::with_policy(
                 param_validation_policy,
             ),
+            // script 的 store 是会话级数据：全新 executor 从空开始
+            script_store: Arc::new(crate::script::store::ScriptStore::new()),
         }
     }
 
@@ -651,6 +664,14 @@ impl ToolExecutor {
             result_cache_capacity: self.result_cache_capacity,
             // 校验器：克隆共享同一份编译缓存（Arc），策略随原实例复制
             schema_validator: self.schema_validator.clone(),
+            // script store：**共享而非重置**。
+            //
+            // 上面「可变状态全部重置」的理由是隔离批量任务间的干扰
+            // （撤销栈互相污染、Doom Loop 计数串味）。store 不属于这一类：
+            // 它是**脚本之间传数据的通道**，模型的意图就是「这次 script 写、
+            // 下次 script 读」。若在批量任务里重置，store 就只在单个任务内有效，
+            // 与工具描述承诺的「跨调用持久化」不符。
+            script_store: Arc::clone(&self.script_store),
         }
     }
 
@@ -691,6 +712,8 @@ impl ToolExecutor {
             result_cache_capacity: self.result_cache_capacity,
             // 校验器：克隆共享编译缓存（跨推理复用，避免重复编译 schema），策略随原实例
             schema_validator: self.schema_validator.clone(),
+            // script store：会话级数据，跨推理共享（否则每次推理都要重写一遍）
+            script_store: Arc::clone(&self.script_store),
         }
     }
 
@@ -770,6 +793,13 @@ impl ToolExecutor {
     /// 获取工具注册表
     pub fn registry(&self) -> &Arc<ToolRegistry> {
         &self.registry
+    }
+
+    /// 获取 `script` 工具的会话级 store
+    ///
+    /// 供 `script::host` 在脚本成功后提交写入。跨 Clone 共享（见字段注释）。
+    pub fn script_store(&self) -> &Arc<crate::script::store::ScriptStore> {
+        &self.script_store
     }
 
     /// 设置 MCP 客户端列表

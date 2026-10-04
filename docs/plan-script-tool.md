@@ -507,13 +507,172 @@ error[E0277]: cannot add `&std::string::String` to `std::string::String`
 5. **新增传递依赖后，必须编译全工作区。** 见上面 R13-DEP-001。
 
 
-### 遗留 / 下一步（Phase 4）
+### Phase 4 实施记录（第十轮，2026-10-04）
 
-- `MAX_SCRIPT_NESTING = 0` 目前靠白名单层拒绝 `script` 自调用，尚未引入
-  真正的 `Arc<AtomicU32>` 深度计数。
-- `store` / `load` 跨调用持久化（设计 §4.5）未实现。
-- 脚本内批量调用当前是**顺序**执行；可并发化（`run_pending_calls` 改
-  `join_all`），但需先确认 `file_mutation_queue` 串行化的交互。
-- 工具描述与 `system_prompt_snippet` 已填（`build_tool`），
-  尚需在 agent 侧确认是否真的注入到模型上下文。
+本轮收掉四项遗留。核对时**发现一个比原遗留更要紧的真漏洞**，故顺序调整为先修它。
+
+#### R13-DEP-005：整次调用的总时间预算（**真漏洞，声明与实际不符**）
+
+**现象**：`script` 声明 `timeout_ms`（默认 60s），但该预算**只覆盖脚本求值**。
+`run_pending_calls` 夹在两轮 `run_pass` **之间**，完全不受它约束：
+
+```text
+模型写 N 个 tools.invoke("run_command", …)
+  → 串行执行，每个工具自身默认超时 120s
+  → 最坏 N × 120s；N=20 即 40 分钟
+```
+
+即「声明 60s、实际 40 分钟」，且模型等待时间完全不可预期。
+
+**修法**：在 `execute_script_inner` 入口建立**覆盖全程**的 deadline，
+两轮求值与工具批次都从它取剩余时间：
+
+- `run_pass(…, window)` —— 预算由调用方传入，不再各自 `limits.timeout_ms`，
+  否则每轮都拿满预算、总时长变成 `N轮 × 预算`。
+  同时把 `ScriptEngine` 的 rhai deadline 一并收窄，避免内层熔断形同虚设。
+- `run_pending_calls(…, budget)` —— 逐个调用前检查 deadline，
+  单次执行再套一层 `tokio::time::timeout`（`executor.execute` 自带 120s 工具超时，
+  但那可能远超剩余预算）。
+- **超时语义 = 中止但保留成果**：已完成的结果照常回填，脚本仍能产出摘要；
+  预算耗尽时给 500ms 收尾窗口做纯计算与输出。
+  被跳过的调用**不占结果索引**，故额外用 metadata `budget_exhausted` 告知模型，
+  避免它误以为看到的就是全部。
+
+**一个反直觉的坑**：`Duration::ZERO` 传给 `tokio::time::timeout` 会立即超时，
+而「刚好用完预算」与「预算早就不够」语义等价。故 `remaining()` 取下限 1ms，
+让两者走同一条正常超时路径。
+
+#### R13-DEP-006：真正的递归深度计数
+
+原状态：`MAX_SCRIPT_NESTING = 0` 只靠白名单层一个 `call.name == "script"` 判断，
+是**单点防护**。一旦被绕过（放宽白名单、或再出现一次 R13-DEP-004 那类
+「代码写对了但插错函数」），递归防护整体失效 —— 而失效的后果是
+**资源上限被逐层突破**（每层新建 Engine、各有一套预算，层数无界）。
+
+修法：按**调用链**计数，超限即拒。
+
+**#### 关键决策：为什么是 task-local 而不是全局 `AtomicU32`**
+
+最初实现为进程级 `static SCRIPT_DEPTH: AtomicU32`（入口 +1、`Drop` -1）。
+跑测试时 **16 个用例集体失败**，错误全是「嵌套深度超限（当前 1 层）」。
+
+**这不是测试的缺陷，而是真实的生产风险**：`run_subagents_parallel`
+让多个子代理共享同一个 `Arc<ToolExecutor>` 并发调工具，
+两个**互不相干**的 script 调用会互相「看见」深度并被误拒。
+
+> **深度是「调用链」的属性（谁调用了我），不是「进程」的属性。**
+> 进程级计数把「并发」错当成了「嵌套」。
+
+改用 `tokio::task_local!`：值随 task 传递。嵌套的 script 调用走
+`run_pending_calls` → `executor.execute`，处于同一 task，故能看到深度；
+而并发的顶层调用各在各的 task，互不干扰。
+
+配套要点：
+
+1. **深度判定必须在 `execute_script`（构造 future 之前）**，
+   不能放进 `execute_script_inner`。否则嵌套调用的 future 会把外层的
+   task-local scope 一并带进来，深度判断失去意义。
+   超限时直接返回一个**已完成**的 `ToolExecutionResult`，不构造任何 future。
+2. **超限条件是 `depth > MAX_SCRIPT_NESTING` 而非 `>=`**。
+   常量 0 的含义是「不允许嵌套」，即顶层（depth=0）必须放行；
+   用 `>=` 会把工具本身也禁掉。
+3. **不需要 `Drop` 守卫**——task-local 的作用域由 `scope()` 的 future
+   生命周期自然界定，不存在「某条 return 路径漏掉减一」的问题。
+   （原基于 `AtomicU32` 的 RAII 方案已随之删除。）
+
+**一个差点漏掉的问题**：改用 task-local 后，原先两个「深度计数归零」
+测试变成了**空测试** —— 它们在测试函数作用域外读深度，恒为 0，
+`assert_eq!(0, 0)` 永远通过。这类「测试全绿但什么都没验证」最危险。
+已重写为验证**真实后果**：「多次调用（含失败路径）后 script 仍可用」
+与「并发调用互不干扰」，并删掉零调用者的 `pub fn current_script_depth`。
+
+#### `store` / `load` 跨调用持久化（设计 §4.5）
+
+新增 `script/store.rs`。语义对齐 pi `packages/codemode` 的 **storeWrites 差量提交**：
+
+```text
+ScriptStore（会话级，挂在 ToolExecutor 上，跨调用共享）
+  ↑ 仅在脚本成功时提交
+ScriptStoreView（单次调用内的暂存区，脚本内可见）
+```
+
+**「仅成功时提交」的实现方式**：不用 success 标志位，而是**让控制流本身保证** ——
+`execute_script_inner` 里每条提前 `return` 都是失败路径（编译错、运行错、
+超时、空输出），commit 语句排在它们之后，天然不可达。
+
+**挂在 `ToolExecutor` 的哪个构造点**是个真实决策。该类有三个克隆方法，
+语义各不相同：
+
+| 方法 | 语义 | store 应如何 |
+|---|---|---|
+| `new` / `new_with_policy` | 全新实例 | 新建空 store |
+| `clone_isolated` | **重置所有可变状态**以隔离批量任务 | **仍共享** |
+| `clone_shared_with_fresh_token` | 共享全部 Arc，仅换 cancellation token | 共享 |
+
+`clone_isolated` 会重置 `undo_stack` / `recent_calls` / `result_cache`，
+理由是「防止批量任务互相污染」。但 store 不属于这一类 ——
+它是**脚本之间传数据的通道**，模型的意图就是「这次写、下次读」。
+隔离它等于让 store 只在单个任务内有效，与工具描述承诺的「跨调用持久化」不符。
+故三个构造点分别处理，并在字段注释里写明理由。
+
+**值用 JSON 字符串而非 `Dynamic`**：延续 `bridge.rs` 的既有理由 ——
+rhai 的 `Variant` 被 `private::Sealed` 封闭；且 `Dynamic` 非 `Send`，
+无法跨 `spawn_blocking` 的线程边界。存 JSON 文本也让持久化数据本身可审计。
+
+**API 命名**：`store.set(k, v)` 而非 `store(k, v)` ——
+方法名与注入的常量名 `store` 冲突时，rhai 会去找自由函数并报
+"Function not found"（与 `tools.call` → `tools.invoke` 同一类坑）。
+`load` 缺失键返回 unit（`()`），脚本可用 `v == ()` 判断。
+
+容量上限对齐 pi（`MAX_STORE_VALUE_CHARS` / `MAX_STORE_TOTAL_CHARS`），
+另加键数与键长上限（pi 没有，但键数无界会让 HashMap 无限增长）。
+
+#### 遗留项核对：工具描述**确实**已注入
+
+原遗留写「尚需在 agent 侧确认是否真的注入到模型上下文」。**已确认**：
+
+```
+ToolRegistry::system_prompt_section()          registry.rs:144
+  ← executor.registry().system_prompt_section() agent.rs:3373
+  ← context.builder_mut().set_tools_prompt_section(...)
+```
+
+`Tool::new` 默认 `hidden_from_llm = false`，`system_prompt_section()`
+按 `!hidden_from_llm` 过滤，故 `script` 会被纳入。
+
+> 这条看似可以跳过，但 R13-DEP-004（`script` 压根没注册）恰好也是
+> 「测试全绿 + 字段填了」的形态。**交付前必须从产品入口外部验证**，
+> 不能靠「字段填了就等于生效」推断。
+
+### 仍未做（明确留待后续）
+
+- 脚本内批量调用仍是**顺序**执行；并发化（`join_all`）需先确认
+  `file_mutation_queue` 与「同一文件串行 / 不同文件并行」语义的交互，
+  以及并发下 `results` 索引顺序的保证方式。
+- `store` 目前按**进程内会话**共享，未落盘。跨进程/重启的持久化
+  需要挂到 `session_log` 事件流（设计 §4.5 原案），本轮未做。
+
+### ⚠️ 本轮的三次「测试无效」事故（比任何修复都值得记录）
+
+本轮新增的测试里有**三个曾经是无效的**，却都显示「全绿」。
+它们是不同类型的失效，逐一记录：
+
+| # | 无效原因 | 症状 | 如何发现 |
+|---|---|---|---|
+| 1 | **被测约束没机会被突破** | 预算测试用 4 个 `read_file`（毫秒级），**临时移除总预算后仍然通过** | 主动做「移除修复 → 看测试是否失败」的变异测试 |
+| 2 | **空断言** | 深度计数测试在 task-local 作用域外读值恒为 0，`assert_eq!(0,0)` 永远真 | 意识到「task-local 在函数外不可见」后重读断言 |
+| 3 | **测试根本没被编译** | `completed_results_survive_budget_exhaustion` 的 `#[tokio::test]` 属性在一次 Python 块替换中被吞，编译器警告 `never used`，但测试总数看着「正常」 | 跑 `-- --list` 让编译器给出权威清单 |
+
+**共同教训**：
+
+1. **变异测试是唯一可靠的验证手段。** 写完修复后，临时把修复改坏
+   （本轮用了三种改法：恒超限 / 加 1 小时预算 / 换掉 store 提交），
+   确认对应用例**真的变红**。全绿本身不说明任何问题。
+2. **不要用文本替换改测试文件。** 本轮用 Python 按行号切块重写，
+   吞掉了一个 `#[tokio::test]` 属性而毫无察觉。改测试优先用 Edit 工具
+   （带上下文匹配），或改完立刻 `-- --list` 核对数量。
+3. **rhai 字符串字面量里的 JSON 有三个坑**（都在 `invoke_run_command`
+   的文档注释里固化了）：必须是 JSON 对象而非裸字符串、`"` 要转义、
+   `{`/`}` **不要**转义（`format!` 的转义只对模板有效）。
+   本轮在这上面绕了三轮才对。
 
