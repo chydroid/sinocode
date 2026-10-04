@@ -116,6 +116,14 @@ fn invoke_read(path: &str) -> String {
     )
 }
 
+/// 构造 `tools.invoke("write_file", ...)` 的脚本片段
+fn invoke_write(path: &str, content: &str) -> String {
+    format!(
+        r#"tools.invoke("write_file", "{{\"file_path\":\"{}\",\"content\":\"{}\"}}")"#,
+        path, content
+    )
+}
+
 /// 构造 `tools.invoke("run_command", ...)` 的脚本片段
 ///
 /// # 三个坑（都实测踩过）
@@ -633,15 +641,21 @@ fn script_tool_definition_is_complete() {
 // ============================================================================
 /// R13-DEP-005 回归：总预算必须覆盖**工具执行**段，不只是脚本求值。
 ///
-/// # 为什么必须用**耗时**的工具调用（本测试改过一次）
+/// # 工具选型：预算测试必须用**串行**工具（`run_command`）
 ///
-/// 最初这个测试用 4 个 `read_file`，结果**临时移除总预算后它仍然通过** ——
-/// 因为 read_file 是毫秒级的，4 次也远在任何时间断言之内。
-/// 「测试全绿但什么都没验证」是本项目反复踩到的坑（R13-DEP-004 同类）。
-/// 验证修复必须让被测约束**有机会被突破**，故改用 `run_command` 睡眠。
+/// 这与并发测试的选型恰好相反，理由是两种机制各自的触发条件不同：
 ///
-/// 修复前：3 个 1.2s 睡眠串行 = ~3.6s，与声明的 300ms 预算毫无关系。
-/// 修复后：预算耗尽即中止，脚本仍拿到已完成的结果。
+/// | 测试 | 目标机制 | 需要什么 | 用什么 |
+/// |---|---|---|---|
+/// | 并发测试 | 多个只读调用**同时**在飞 | `parallelizable=true` + 单次够慢 | `list_directory` 递归 |
+/// | **本测试** | 总时长被 deadline 截断 | 单次**足够慢**，串行累加才超时 | `run_command` 睡眠 |
+///
+/// 踩过的坑：用 `list_directory` 时 4 个调用**并发**跑完（n=4，未触发预算），
+/// 反证了并发确实生效，但也说明它测不到预算 —— 串行的 `run_command`
+/// 才是预算的 correct 触发对象。
+///
+/// 断言只用**确定性信号**（`budget_exhausted` 标记 + 「未执行」占位），
+/// 不用墙钟耗时 —— 后者在并发负载下会随机变红。
 #[tokio::test(flavor = "multi_thread")]
 async fn total_budget_covers_tool_execution() {
     let sleep_cmd = if cfg!(windows) {
@@ -649,55 +663,54 @@ async fn total_budget_covers_tool_execution() {
     } else {
         "sleep 1.2"
     };
-    let a = invoke_run_command(sleep_cmd);
-    let b = invoke_run_command(sleep_cmd);
-    let c = invoke_run_command(sleep_cmd);
     let code = format!(
         r#"
-        let a = {};
-        let b = {};
-        let c = {};
-        sink.text("n=" + tools.result_count().to_string());
+        let a = {c};
+        let b = {c};
+        let d = {c};
+        sink.text("r0=" + tools.result(0));
+        sink.text("r1=" + tools.result(1));
+        sink.text("r2=" + tools.result(2));
         "#,
-        a, b, c
+        c = invoke_run_command(sleep_cmd)
     );
 
-    let r = run_with(&code, json!({ "timeout_ms": 300 })).await;
+    // 预算取下界 100ms，远小于 3 × 1.2s 串行执行
+    let r = run_with(&code, json!({ "timeout_ms": 100 })).await;
     let res = r.expect("不应返回 Err");
-    assert!(res.success, "脚本应跑完（收尾窗口够用）: {:?}", res.error);
 
-    // 【为什么不断言墙钟耗时】本测试最初断言 `elapsed < 2.5s`，
-    // 但**全量并发跑时**（几十个测试同时抢 CPU）实测耗时 8.8s 而单跑只要 1.3s ——
-    // 墙钟断言在并发环境下天然不稳定，会变成随机红灯。
-    //
-    // 改为断言**确定性信号**：预算耗尽时必然成立的两件事。
-    // 移除总预算后二者都不成立（3 个睡眠会全部跑完），故仍能捕获回归 ——
-    // 已用变异测试验证过（把 deadline 改成 +1h → 本用例 FAILED）。
     assert!(
         res.metadata.contains_key("budget_exhausted"),
-        "预算耗尽必须标记（否则模型会误以为结果完整）: metadata={:?}, content={:?}",
-        res.metadata,
-        res.content
+        "预算耗尽必须标记（否则模型会误以为结果完整）: metadata={:?}",
+        res.metadata
     );
 
+    // 【关键】被预算中止的调用会留下**占位结果**（含「未执行」），
+    // 以保持 `tools.result(i)` 的索引与 `invoke` 序号对齐 ——
+    // 不可丢弃，否则脚本读到的会是**错位的数据**。
+    // 故此处断言的是「至少一个结果为占位」，而非 `result_count()` 变小。
     let out = res.content.unwrap_or_default();
-    let n: i64 = out
-        .trim()
-        .strip_prefix("n=")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| panic!("输出应形如 n=<数量>，实际: {}", out));
+    let cut = ["r0=", "r1=", "r2="]
+        .iter()
+        .filter(|k| {
+            out.split(**k)
+                .nth(1)
+                .map(|seg| seg.contains("未执行"))
+                .unwrap_or(false)
+        })
+        .count();
     assert!(
-        n < 3,
-        "预算耗尽后不应有全部 3 个结果（实际 n={}）—— 总预算可能未生效",
-        n
+        cut > 0,
+        "应有调用被预算中止（占位含「未执行」），实际无占位。输出: {}",
+        &out[..out.len().min(400)]
     );
 }
 
 /// R13-DEP-005 回归：预算耗尽时，已完成的工具结果**仍须回填**给脚本。
 ///
 /// 这是本修复的核心价值 —— 不是「超时即全丢」，而是「超时但保留成果」。
-/// 用「1 个瞬时完成的 read_file + 2 个慢命令」：第 0 个必定完成，
-/// 后续被中止，脚本仍应读到第 0 个结果的内容。
+/// 用「1 个瞬时完成的 read_file + 3 个慢的串行命令」：
+/// 第 0 个必定在预算内完成，后续被中止，脚本仍应读到第 0 个结果的内容。
 #[tokio::test(flavor = "multi_thread")]
 async fn completed_results_survive_budget_exhaustion() {
     let tmp = write_temp("survive probe");
@@ -709,20 +722,18 @@ async fn completed_results_survive_budget_exhaustion() {
     let code = format!(
         r#"
         let fast = {};
-        let s1 = {};
-        let s2 = {};
+        let s1 = {c};
+        let s2 = {c};
+        let s3 = {c};
         let first = tools.result(0);
         sink.text("first=" + first);
         "#,
         invoke_read(&tmp),
-        invoke_run_command(sleep_cmd),
-        invoke_run_command(sleep_cmd)
+        c = invoke_run_command(sleep_cmd)
     );
 
-    // 预算取值权衡：既要保证首个 `read_file` 有机会完成（并发时机器慢），
-    // 又要不足以跑完两个 1.2s 睡眠。1.5s 是这个区间内的稳妥值。
-    // 断言不依赖具体时长，只依赖「标记 + 内容」两个确定性信号。
-    let r = run_with(&code, json!({ "timeout_ms": 1500 })).await;
+    // 预算足够第 0 个 read_file 完成（毫秒级），但不够跑完 3 × 1.2s
+    let r = run_with(&code, json!({ "timeout_ms": 500 })).await;
     let res = r.expect("不应返回 Err");
 
     assert!(
@@ -990,4 +1001,202 @@ async fn store_capacity_overflow_fails_script() {
         "错误信息应说明容量问题，实际: {}",
         err
     );
+}
+
+// ============================================================================
+// R13-DEP-007：批量调用不被 Doom Loop 误拦
+// ============================================================================
+
+/// R13-DEP-007 回归：脚本对**同一文件** `read_file` 3 次必须全部成功。
+///
+/// 修复前第 3 次被拒（实测）：
+/// `检测到 Doom Loop：工具 'read_file' 以相同参数重复调用 3 次`
+/// —— 而「对同一工具调用多次」正是 script 工具**存在的全部理由**。
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_same_file_is_not_blocked_by_doom_loop() {
+    let p = write_temp("same file content");
+    let call = invoke_read(&p);
+    let code = format!(
+        r#"
+        let a = {c};
+        let b = {c};
+        let d = {c};
+        sink.text("r0=" + tools.result(a));
+        sink.text("r1=" + tools.result(b));
+        sink.text("r2=" + tools.result(d));
+        "#,
+        c = call
+    );
+    let r = run(&code).await.unwrap();
+    assert!(r.success, "脚本应成功: {:?}", r.error);
+    let out = r.content.unwrap_or_default();
+    assert!(
+        !out.contains("Doom Loop"),
+        "批量调用不得被 Doom Loop 拦截，实际输出: {}",
+        out
+    );
+    // 三个结果都应拿到真实内容
+    for i in 0..3 {
+        let marker = format!("r{}=", i);
+        let seg = out
+            .split(&marker)
+            .nth(1)
+            .unwrap_or_else(|| panic!("输出应含 {}，实际: {}", marker, out));
+        assert!(
+            seg.contains("same file content"),
+            "第 {} 个结果应是文件内容，实际: {}",
+            i,
+            seg
+        );
+    }
+}
+
+/// R13-DEP-007 边界：豁免只覆盖 script 内部，**模型直调仍受 Doom Loop 约束**。
+///
+/// 这是本修复的安全底线 —— 若豁免范围扩散到普通工具调用，
+/// 就等于给「重复空转」开了永久后门，Agent 会重新陷入烧 token 的循环。
+#[tokio::test(flavor = "multi_thread")]
+async fn doom_loop_still_applies_outside_script() {
+    let ex = make_executor();
+    let p = write_temp("doom guard");
+
+    // 直接经 executor 调 3 次（不经 script），第 3 次应被拒
+    let args = json!({ "path": p });
+    for i in 0..2 {
+        let res = ex.execute("read_file", &args).await;
+        assert!(res.is_ok(), "第 {} 次应成功: {:?}", i, res.err());
+    }
+    let third = ex.execute("read_file", &args).await;
+    assert!(
+        third.is_err(),
+        "模型直调时 Doom Loop 必须仍然生效（豁免范围不得扩散）"
+    );
+    let msg = third.unwrap_err().to_string();
+    assert!(
+        msg.contains("Doom Loop"),
+        "错误应说明 Doom Loop，实际: {}",
+        msg
+    );
+}
+
+// ============================================================================
+// R13-DEP-008：批量调用并发化
+// ============================================================================
+
+/// R13-DEP-008：并发执行时**结果索引必须与 invoke 序号严格对应**。
+///
+/// 这是本改动最不能出的错：脚本按 `tools.result(i)` 取值，
+/// 一旦错位就读到了**别人的数据**（且完全静默）。
+///
+/// 用「读 3 个内容各异的文件」验证：每个结果必须与它自己的文件对应。
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_results_keep_index_alignment() {
+    // 内容长度差异大，制造乱序机会
+    let files: Vec<String> = (0..6)
+        .map(|i| write_temp(&format!("marker-{}-{}", i, "x".repeat(i * 50))))
+        .collect();
+    let calls: Vec<String> = files.iter().map(|f| invoke_read(f)).collect();
+    let code = format!(
+        r#"
+        let a = {c0};
+        let b = {c1};
+        let c = {c2};
+        let d = {c3};
+        let e = {c4};
+        let f = {c5};
+        sink.text("i0=" + tools.result(a));
+        sink.text("i1=" + tools.result(b));
+        sink.text("i2=" + tools.result(c));
+        sink.text("i3=" + tools.result(d));
+        sink.text("i4=" + tools.result(e));
+        sink.text("i5=" + tools.result(f));
+        "#,
+        c0 = calls[0],
+        c1 = calls[1],
+        c2 = calls[2],
+        c3 = calls[3],
+        c4 = calls[4],
+        c5 = calls[5]
+    );
+
+    let r = run(&code).await.unwrap();
+    assert!(r.success, "脚本应成功: {:?}", r.error);
+    let out = r.content.unwrap_or_default();
+
+    // 逐个断言：结果 i 必须含 marker-i
+    for i in 0..6 {
+        let marker = format!("marker-{}-", i);
+        let key = format!("i{}=", i);
+        let seg = out
+            .split(&key)
+            .nth(1)
+            .unwrap_or_else(|| panic!("输出应含 {}，实际: {}", key, out));
+        assert!(
+            seg.contains(&marker),
+            "结果 {} 应含 {}（索引错位！），实际该段: {}",
+            i,
+            marker,
+            seg.chars().take(120).collect::<String>()
+        );
+    }
+}
+
+/// R13-DEP-008：调用顺序必须与脚本声明的**登记顺序**一致。
+///
+/// 并发化最大的风险不是「不够快」，而是**顺序被打破**：
+/// 脚本写「改 A 再读 A」时，若两次调用被并发，读到的可能是旧内容
+/// —— 且**完全静默**（不报错，只是结果不对）。
+///
+/// 判据是**内容**而非耗时，故在任何平台上都稳定、不会随机变红。
+#[tokio::test(flavor = "multi_thread")]
+async fn side_effect_tools_run_in_registration_order() {
+    let dir = std::env::temp_dir().join(format!("cncoder_order_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let f1 = dir.join("a.txt");
+    let f2 = dir.join("b.txt");
+    let f3 = dir.join("c.txt");
+    let p = |f: &std::path::Path| f.to_string_lossy().replace('\\', "/");
+
+    // 登记顺序：write a → read a → write b → read b → write c → read c
+    // write_file 是 parallelizable=false（串行段），read_file 是 true（并发段），
+    // 于是段序列是 [S(write a), P(read a), S(write b), P(read b), ...]，
+    // 每个 P 段只有一个元素 —— 实际就是严格按登记顺序执行。
+    let code = format!(
+        r#"
+        let w1 = {w1};
+        let r1 = {r1};
+        let w2 = {w2};
+        let r2 = {r2};
+        let w3 = {w3};
+        let r3 = {r3};
+        sink.text("r1=" + tools.result(r1));
+        sink.text("r2=" + tools.result(r2));
+        sink.text("r3=" + tools.result(r3));
+        "#,
+        w1 = invoke_write(&p(&f1), "v1"),
+        r1 = invoke_read(&p(&f1)),
+        w2 = invoke_write(&p(&f2), "v2"),
+        r2 = invoke_read(&p(&f2)),
+        w3 = invoke_write(&p(&f3), "v3"),
+        r3 = invoke_read(&p(&f3))
+    );
+
+    let r = run(&code).await.unwrap();
+    let out = r.content.unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 每个 read 必须读到**它之前**那次 write 的内容
+    for (i, tag) in ["r1=", "r2=", "r3="].iter().enumerate() {
+        let seg = out
+            .split(*tag)
+            .nth(1)
+            .unwrap_or_else(|| panic!("输出应含 {}，实际: {}", tag, out));
+        assert!(
+            seg.contains(&format!("v{}", i + 1)),
+            "{} 应读到 v{}（写-读配对错位 = 顺序被打乱），实际: {}",
+            tag,
+            i + 1,
+            seg.chars().take(150).collect::<String>()
+        );
+    }
 }

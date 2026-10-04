@@ -24,12 +24,50 @@
 //! **不是 `Send`**，无法跨 `spawn_blocking` 的线程边界。
 //! 统一存 JSON 字符串，读取时 `parse` 回 `Dynamic`，
 //! 既绕开两个限制，也让持久化数据本身是可审计的文本。
+//!
+//! # 落盘（R13-DEP-009）
+//!
+//! 进程内共享只覆盖「同一会话内」。进程重启后 store 全丢，
+//! 而模型的用法（分批读一批大目录）天然跨轮次 —— 落盘是必需的。
+//!
+//! 落盘位置沿用项目既有约定 `~/.cncoder/`（`cncoder-core` 的会话数据也在
+//! `~/.cncoder/sessions/`）。**不依赖 `cncoder-core`** —— 依赖方向必须
+//! 保持 core → tools，反过来会引入循环。
+//!
+//! 三个必须做对的点：
+//!
+//! 1. **原子写**：先写 `<path>.tmp` 再 `rename`。直接覆盖的话，
+//!    写到一半崩溃会留下截断文件，下次启动 store 直接废掉。
+//! 2. **损坏降级**：解析失败时**退回空 store 并告警**，绝不让
+//!    一个坏文件导致整个应用启动失败。
+//! 3. **可注入路径**：不写死路径，而是存一个 `Option<PathBuf>`，
+//!    测试可指向临时目录。`None` 即纯内存模式（当前默认）。
 
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rhai::Dynamic;
 use serde_json::Value;
+
+/// 落盘文件名（位于 `~/.cncoder/` 下）
+const STORE_FILE_NAME: &str = "script_store.json";
+
+/// 落盘格式版本
+///
+/// 不匹配时按空处理（而非尝试迁移）—— store 里存的是**脚本的中间产物**
+/// （临时文件清单、批次游标之类），过期内容重新生成即可，
+/// 不值得为它写迁移代码。
+const STORE_FORMAT_VERSION: u32 = 1;
+
+/// `~/.cncoder/` 目录
+///
+/// 用 `dirs::home_dir` 而非读配置：`cncoder-tools` 里已有先例
+/// （`mcp.rs:2244`），且不引入对 `cncoder-core` / `cncoder-config` 的依赖。
+fn cncoder_home() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".cncoder"))
+}
 
 /// 单个值的上限（字节），对齐 pi 的 `MAX_STORE_VALUE_CHARS`
 pub const MAX_STORE_VALUE_BYTES: usize = 256 * 1024;
@@ -44,17 +82,133 @@ pub const MAX_STORE_KEYS: usize = 256;
 pub const MAX_STORE_KEY_BYTES: usize = 256;
 
 /// 会话级存储：跨 script 调用共享，**仅在脚本成功时**被写入
+///
+/// R13-DEP-009：`persist_path` 为 `Some` 时，每次 `commit` 成功后落盘；
+/// 构造时自动从该路径加载。`None` 即纯内存模式。
 #[derive(Debug, Default)]
 pub struct ScriptStore {
     inner: Mutex<HashMap<String, String>>,
+    /// 落盘路径；`None` = 纯内存
+    persist_path: Option<PathBuf>,
 }
 
 impl ScriptStore {
-    /// 创建空存储
+    /// 创建纯内存 store（不落盘）
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            persist_path: None,
         }
+    }
+
+    /// 创建持久化 store，从 `path` 加载已有数据
+    ///
+    /// 加载失败（文件不存在 / 损坏 / 无权限）都**不**返回错误，
+    /// 而是退回空 store 并打 `warn!` —— 一个坏文件不该让应用起不来。
+    pub fn with_persistence(path: PathBuf) -> Self {
+        let loaded = Self::load_from(&path).unwrap_or_default();
+        if !loaded.is_empty() {
+            tracing::info!(
+                "[script] 已从 {} 恢复 store（{} 项）",
+                path.display(),
+                loaded.len()
+            );
+        }
+        Self {
+            inner: Mutex::new(loaded),
+            persist_path: Some(path),
+        }
+    }
+
+    /// 创建持久化 store，路径取默认约定 `~/.cncoder/script_store.json`
+    ///
+    /// 取不到 home 目录时自动降级为纯内存（不 panic、不影响功能）。
+    pub fn with_default_persistence() -> Self {
+        match cncoder_home() {
+            Some(home) => Self::with_persistence(home.join(STORE_FILE_NAME)),
+            None => {
+                tracing::warn!("[script] 无法定位 home 目录，store 降级为内存模式");
+                Self::new()
+            }
+        }
+    }
+
+    /// 从磁盘读取并解析
+    ///
+    /// 失败返回 `Err`（含原因），由调用方决定降级策略 —— 这里不吞错误，
+    /// 便于测试断言。
+    fn load_from(path: &Path) -> Result<HashMap<String, String>, String> {
+        if !path.exists() {
+            return Ok(HashMap::new());
+        }
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("读取 {} 失败: {}", path.display(), e))?;
+        if text.trim().is_empty() {
+            return Ok(HashMap::new());
+        }
+        // 落盘格式：{"version":1,"entries":{"k":"<json string>"}}
+        #[derive(serde::Deserialize)]
+        struct Persisted {
+            version: u32,
+            entries: HashMap<String, String>,
+        }
+        let parsed: Persisted = serde_json::from_str(&text)
+            .map_err(|e| format!("解析 {} 失败: {}", path.display(), e))?;
+        if parsed.version != STORE_FORMAT_VERSION {
+            tracing::warn!(
+                "[script] store 文件版本不符（{} != {}），按空处理",
+                parsed.version,
+                STORE_FORMAT_VERSION
+            );
+            return Ok(HashMap::new());
+        }
+        // 加载时也过一次容量校验：文件可能是手工改大的
+        check_capacity(&parsed.entries).map_err(|e| {
+            tracing::warn!("[script] 落盘 store 超容量，按空处理: {}", e);
+            format!("容量超限: {}", e)
+        })?;
+        Ok(parsed.entries)
+    }
+
+    /// 原子写入磁盘
+    ///
+    /// 先写 `.tmp` 再 `rename` —— 崩溃时要么是旧的完整文件，
+    /// 要么是新的完整文件，不存在「截断的中间态」。
+    fn save_to(path: &Path, entries: &HashMap<String, String>) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建 {} 失败: {}", parent.display(), e))?;
+        }
+        let payload = serde_json::json!({
+            "version": STORE_FORMAT_VERSION,
+            "entries": entries,
+        });
+        let text = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("序列化 store 失败: {}", e))?;
+
+        let tmp = path.with_extension("json.tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)
+                .map_err(|e| format!("创建临时文件 {} 失败: {}", tmp.display(), e))?;
+            f.write_all(text.as_bytes())
+                .map_err(|e| format!("写入 {} 失败: {}", tmp.display(), e))?;
+            // 显式 flush + sync：只 write 到用户态缓冲的话，
+            // 进程崩溃时数据可能还在内核缓冲里，rename 后就是一个空文件
+            f.flush()
+                .map_err(|e| format!("flush {} 失败: {}", tmp.display(), e))?;
+            f.sync_all()
+                .map_err(|e| format!("sync {} 失败: {}", tmp.display(), e))?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            // rename 失败时清掉临时文件，避免留下垃圾
+            let _ = std::fs::remove_file(&tmp);
+            format!("重命名到 {} 失败: {}", path.display(), e)
+        })
+    }
+
+    /// 落盘路径（`None` = 纯内存模式）
+    pub fn persist_path(&self) -> Option<&Path> {
+        self.persist_path.as_deref()
     }
 
     /// 提交一批写入（`None` 键表示删除，对齐 pi 的 `store(key, undefined)`）
@@ -80,6 +234,17 @@ impl ScriptStore {
         }
 
         check_capacity(&next)?;
+
+        // R13-DEP-009：**先落盘，再更新内存**。
+        //
+        // 顺序很重要：若先改内存再落盘，而落盘失败（磁盘满 / 只读文件系统），
+        // 就会出现「本次调用读得到、下次启动读不到」的不一致 ——
+        // 比「本次写入直接失败」更难排查。落盘失败即视为提交失败，
+        // 内存保持原样，脚本会收到明确的错误（host.rs 侧只记 warn 不中断输出）。
+        if let Some(path) = &self.persist_path {
+            Self::save_to(path, &next)?;
+        }
+
         *g = next;
         Ok(())
     }

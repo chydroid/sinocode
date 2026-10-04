@@ -449,7 +449,7 @@ async fn run_pass(
     }
 }
 
-/// 按登记顺序执行工具调用
+/// 并发执行一批工具调用，结果与登记序号**严格一一对应**
 ///
 /// # 递归防护
 ///
@@ -457,11 +457,30 @@ async fn run_pass(
 /// 若放开门户，脚本可 `tools.invoke("script", ...)` 无限套娃，
 /// 每个嵌套层都会新建引擎、绕过单层资源上限。
 ///
-/// # R13-DEP-005：受总预算约束
+/// # R13-DEP-008：并发化
 ///
-/// `budget` 耗尽即**中止剩余调用**，但已完成的结果照常返回（见 [`PendingBatch`]）。
-/// 关键在于**不丢弃已完成的工作** —— 脚本仍能用这些部分数据产出摘要，
-/// 而整批丢弃会让已花掉的工具时间完全白费。
+/// 原为顺序执行，而 script 的核心价值恰恰是「批量」——
+/// 顺序执行让 N 次调用的耗时线性累加，抵消了工具本可并行带来的收益。
+///
+/// ## 为什么并发是安全的（逐条核实，不是假设）
+///
+/// 1. **同文件写仍串行**：`lock_affected_files` 在**每个 `execute` 内部**
+///    取锁（`executor.rs` `match_tool_and_execute_inner`），且多把锁按
+///    **规范化路径字典序**获取 → 经典 AB-BA 死锁不可能发生。
+///    这套机制本就是为「并行子代理共享同一 executor」设计的，
+///    script 并发只是它的又一个调用方。
+/// 2. **结果索引不乱序**：`join_all` 保序返回，与 `invoke` 登记顺序严格对齐。
+///    这是硬要求 —— 脚本按 `tools.result(i)` 取值，乱序即数据错乱。
+/// 3. **共享状态均已用锁保护**：`result_cache` / `recent_calls` /
+///    `file_queue` / `permission_rules` 全是 `Arc<Mutex<..>>` 或 `Arc<RwLock<..>>`。
+/// 4. **总预算仍能中止**：每个 future 各自套 `timeout(剩余预算)`，
+///    并发不改变「总时长受 deadline 约束」这一事实。
+///
+/// ## 并发度上限
+///
+/// 不做无界并发 —— 模型可能写 500 个 `invoke`，那会瞬间占满连接池与文件句柄。
+/// `MAX_CONCURRENT_CALLS` 限制同时在飞的数量，超出的分批等待。
+/// 分批用 `buffer_unordered` 的替代：`chunks` + 逐批 `join_all`。
 ///
 /// 返回值第二项 `exhausted` 供宿主透出给模型，避免它误以为结果就是全部。
 async fn run_pending_calls(
@@ -469,14 +488,33 @@ async fn run_pending_calls(
     executor: &ToolExecutor,
     budget: Duration,
 ) -> PendingBatch {
-    let mut out = Vec::with_capacity(pending.len());
     let deadline = Instant::now() + budget;
+    let total = pending.len();
+
+    // ── 第 1 阶段：同步判定（零成本，不占并发槽）──
+    //
+    // 白名单拒绝、递归防护、预算已耗尽 —— 这三类都不需要真正执行工具，
+    // 且判定是纯 CPU 的。先做完可以让后续只为「真的要跑」的调用占并发槽。
+    //
+    // 预分配的 `slots` 与 `pending` **等长且同序**，故并发写入不会错位。
+    let mut slots: Vec<Option<(bool, String)>> = vec![None; total];
+    // R13-DEP-008：按**连续同类段**切分，段内并发、段间保持登记顺序。
+    //
+    // 【为什么不按 parallelizable 分成两堆】曾那样做过，实测**破坏了顺序**：
+    // 脚本写 `write a → read a → write b → read b` 时，分堆会让 2 个 read
+    // 全部先跑（并发段）、再跑 2 个 write（串行段）—— 顺序整个颠倒，
+    // `read a` 读到的是旧内容，且**完全静默**（没有报错，只是结果不对）。
+    //
+    // 正确语义是「保持脚本声明的先后」：
+    // - 连续的只读调用 → 合成一段并发（它们互不干扰，安全）
+    // - 任何有副作用的调用 → 自成一段，串行，且**不能被跨越**
+    let mut segments: Vec<Segment> = Vec::new();
     let mut exhausted = false;
     let mut skipped = 0usize;
 
-    for call in pending {
-        // 预算检查放在**白名单之前**：不、白名单拒绝的工具是零成本的，
-        // 没必要因为预算耗尽而把它们标成"未执行" —— 那会让模型误判失败原因。
+    for (idx, call) in pending.into_iter().enumerate() {
+        // 预算检查放在白名单之前：白名单拒绝是零成本的，
+        // 不必因预算耗尽而把它标成「未执行」—— 那会让模型误判失败原因。
         if Instant::now() >= deadline {
             exhausted = true;
             skipped += 1;
@@ -485,7 +523,7 @@ async fn run_pending_calls(
 
         // 白名单：拒绝隐藏工具、不存在的工具
         if !is_tool_allowed(executor, &call.name) {
-            out.push((
+            slots[idx] = Some((
                 false,
                 format!(
                     "工具 '{}' 不可用（不存在，或未对模型公开）",
@@ -498,51 +536,154 @@ async fn run_pending_calls(
         // 递归防护：禁止 script 调 script（否则可无限套娃，绕过单层资源上限）
         // 注：这是第一道防线；`execute_script` 入口另有深度计数兜底（R13-DEP-006）。
         if MAX_SCRIPT_NESTING == 0 && call.name == SCRIPT_TOOL_NAME {
-            out.push((
+            slots[idx] = Some((
                 false,
                 "script 工具不支持递归调用自身（会导致资源上限失效）".to_string(),
             ));
             continue;
         }
 
-        // ★ 安全底线：走与模型直调**完全相同**的 execute 入口 ★
-        // 这确保权限检查、审批流、文件串行队列等全部生效。
-        tracing::debug!("[script] 执行工具 {}", call.name);
-        // 【为何 Box::pin】类型递归：execute → … → execute_script → execute。
-        // boxing 后状态机在堆上，栈上只留指针。
+        // R13-DEP-008：**按 `parallelizable` 分流**。
         //
-        // R13-DEP-005：单次执行也受剩余预算约束。`executor.execute` 自带
-        // 工具级超时（最长 120s），但那可能远超本脚本的剩余预算，
-        // 故这里再套一层 `timeout`，取二者中先到者。
-        let call_budget = remaining(deadline);
-        let fut = Box::pin(executor.execute(&call.name, &call.args));
-        match tokio::time::timeout(call_budget, fut).await {
-            Ok(Ok(res)) => {
-                let outcome = to_outcome(&res, &ScriptLimits::default());
-                out.push((res.success, outcome.full));
+        // 只读工具（`parallelizable = true`）走并发；可能有副作用的
+        // （`run_command` / `write_file` / `edit_file` 等）保持串行。
+        //
+        // 【为什么不一律并发】最初实现是「全部并发」，实测让
+        // `parallelizable = false` 的命令也并发跑了 ——
+        // 那等于**绕过工具自己声明的约束**：`run_command` 标成 false
+        // 的理由就是「可能有副作用，需串行」（用户的 cd、环境变量、
+        // 端口占用都假定命令一个个来）。
+        //
+        // 项目既有代码（`execute_batch`）按同一标记分流，保持一致。
+        // 未知工具默认不可并发（安全优先，同 `execute_batch`）。
+        let parallelizable = executor
+            .registry()
+            .get(&call.name)
+            .map(|t| t.parallelizable)
+            .unwrap_or(false);
+
+        if parallelizable {
+            // 并发调用：接到上一段只读段（若也是只读段），否则另起一段
+            match segments.last_mut() {
+                Some(Segment::Parallel(v)) => v.push((idx, call)),
+                _ => segments.push(Segment::Parallel(vec![(idx, call)])),
             }
-            Ok(Err(e)) => {
-                // 工具级错误（如参数非法/权限拒绝）不应中断整个脚本 ——
-                // 把它作为该次调用的失败结果交给脚本，脚本可自行判断。
-                out.push((false, format!("工具执行失败: {}", e)));
+        } else {
+            // 副作用调用：自成一段，保证它与前后调用的先后关系
+            segments.push(Segment::Serial((idx, call)));
+        }
+    }
+
+    // ── 第 2 阶段：逐段执行（段内并发 / 段间顺序）──
+    //
+    // R13-DEP-007：并发段包在 `in_script_batch` 作用域内 ——
+    // 脚本里的重复调用是**模型显式编排**，不属于 Doom Loop（无进展空转）。
+    // 详见 `executor::in_script_batch` 上方的论证。
+    //
+    // 预算耗尽时**停止开新段**，但已完成段的结果保留（槽位已填）。
+    'segments: for segment in segments {
+        if Instant::now() >= deadline {
+            exhausted = true;
+            break 'segments;
+        }
+        match segment {
+            Segment::Parallel(calls) => {
+                crate::executor::in_script_batch_scope(async {
+                    for chunk in calls.chunks(MAX_CONCURRENT_CALLS) {
+                        let futures: Vec<_> = chunk
+                            .iter()
+                            .map(|(idx, call)| {
+                                let call_budget = remaining(deadline);
+                                let fut = Box::pin(executor.execute(&call.name, &call.args));
+                                let name = call.name.clone();
+                                async move {
+                                    let outcome =
+                                        match tokio::time::timeout(call_budget, fut).await {
+                                            Ok(Ok(res)) => {
+                                                let o =
+                                                    to_outcome(&res, &ScriptLimits::default());
+                                                CallResult::Done(res.success, o.full)
+                                            }
+                                            Ok(Err(e)) => {
+                                                // 工具级错误（如参数非法/权限拒绝）不应中断
+                                                // 整个脚本 —— 交给脚本自行判断。
+                                                CallResult::Done(
+                                                    false,
+                                                    format!("工具执行失败: {}", e),
+                                                )
+                                            }
+                                            // R13-DEP-005：被总预算中止。**必须用独立变体**，
+                                            // 不能拿「空文本 + 失败」当哨兵 —— 工具本身失败时
+                                            // 文本也可能为空，两者会混淆。
+                                            Err(_) => CallResult::BudgetCut,
+                                        };
+                                    (*idx, name, outcome)
+                                }
+                            })
+                            .collect();
+                        let results = futures::future::join_all(futures).await;
+                        for (idx, name, outcome) in results {
+                            match outcome {
+                                CallResult::Done(ok, text) => slots[idx] = Some((ok, text)),
+                                CallResult::BudgetCut => {
+                                    exhausted = true;
+                                    slots[idx] = Some((
+                                        false,
+                                        format!(
+                                            "工具 '{}' 未执行：脚本总时间预算已耗尽",
+                                            name
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                })
+                .await;
             }
-            Err(_) => {
-                // 该次调用被总预算中止：算作失败结果占位，保持与结果的索引对应
+            Segment::Serial((idx, call)) => {
+                let call_budget = remaining(deadline);
+                let fut = Box::pin(executor.execute(&call.name, &call.args));
+                match tokio::time::timeout(call_budget, fut).await {
+                    Ok(Ok(res)) => {
+                        let o = to_outcome(&res, &ScriptLimits::default());
+                        slots[idx] = Some((res.success, o.full));
+                    }
+                    Ok(Err(e)) => {
+                        slots[idx] = Some((false, format!("工具执行失败: {}", e)));
+                    }
+                    Err(_) => {
+                        exhausted = true;
+                        slots[idx] = Some((
+                            false,
+                            format!("工具 '{}' 未执行：脚本总时间预算已耗尽", call.name),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 补齐未执行的槽位（预算在第 1 阶段就已耗尽的调用）
+    //
+    // 理由：这些调用**根本没有执行**，但它们仍占据一个序号，
+    // 必须留下占位结果，否则 `tools.result(i)` 的索引会整体前移，
+    // 脚本读到的将是**错位的数据**（这是本模块最不能出的错）。
+    // 另用 metadata `budget_exhausted` 告知模型，使其不误以为结果完整。
+    let mut out = Vec::with_capacity(total);
+    for slot in slots {
+        match slot {
+            Some(v) => out.push(v),
+            None => {
                 exhausted = true;
                 out.push((
                     false,
-                    format!(
-                        "工具 '{}' 未执行：脚本总时间预算已耗尽",
-                        call.name
-                    ),
+                    "该调用未执行：脚本总时间预算已耗尽".to_string(),
                 ));
             }
         }
     }
 
-    // 预算耗尽且有调用被跳过时，在末尾追加一条显式说明。
-    // 理由：被跳过的调用**不占结果索引**（它们根本没执行），
-    // 脚本无法从 `tools.result_count()` 看出缺口，故必须显式告知。
     if exhausted && skipped > 0 {
         tracing::warn!(
             "[script] 时间预算耗尽：跳过 {} 次调用（总预算 {:?}）",
@@ -553,6 +694,31 @@ async fn run_pending_calls(
 
     PendingBatch { results: out, exhausted }
 }
+
+/// 执行段：连续的同类调用合成一段
+///
+/// 这是并发化与**顺序正确性**的平衡点：
+/// - `Parallel`：连续只读调用，互不干扰 → 可并发
+/// - `Serial`：**单个**有副作用的调用 → 独占一段，保证与前后调用的先后
+enum Segment {
+    Parallel(Vec<(usize, super::bridge::PendingCall)>),
+    Serial((usize, super::bridge::PendingCall)),
+}
+
+/// 单个工具调用的并发执行结果
+enum CallResult {
+    /// 已完成（`ok` 为工具自身成功与否，`text` 为脚本可见的结果文本）
+    Done(bool, String),
+    /// 被总预算中止（与「工具失败」必须区分）
+    BudgetCut,
+}
+
+/// 同时在飞的工具调用数上限
+///
+/// 不做无界并发：模型可能写几百个 `invoke`，那会瞬间占满连接池与文件句柄。
+/// 8 是权衡值 —— 足以让 I/O 密集调用（read_file/web_fetch）充分并行，
+/// 又不会对子进程与网络造成突发压力。
+const MAX_CONCURRENT_CALLS: usize = 8;
 
 /// 一批工具调用的执行结果
 struct PendingBatch {

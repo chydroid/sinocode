@@ -1147,7 +1147,7 @@ impl AppState {
         // 创建共享的 MCP 客户端列表（与 ToolExecutor/AgentLoop 共用同一 Arc）
         let mcp_clients: cncoder_tools::mcp::SharedMcpClients = Arc::new(Mutex::new(Vec::new()));
 
-        let executor = Arc::new(ToolExecutor::new_with_policy(
+        let mut executor = ToolExecutor::new_with_policy(
             registry,
             tool_context,
             if config.agent.strict_tool_param_validation {
@@ -1155,7 +1155,12 @@ impl AppState {
             } else {
                 cncoder_tools::validation::AdditionalPropertiesPolicy::Lenient
             },
-        ));
+        );
+        // R13-DEP-009：应用入口显式开启 script store 的跨进程持久化。
+        // 库层 `ToolExecutor::new` 有 100+ 调用点（含全部单元测试），
+        // 默认落盘会污染开发者真实数据，故必须由应用层决定。
+        executor.enable_script_store_persistence();
+        let executor = Arc::new(executor);
         // set_mcp_clients 使用 &self（内部可变性），无需 Arc::get_mut
         executor.set_mcp_clients(mcp_clients.clone());
 

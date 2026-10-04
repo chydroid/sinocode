@@ -403,6 +403,73 @@ pub struct ToolExecutor {
     script_store: Arc<crate::script::store::ScriptStore>,
 }
 
+// ============================================================================
+// R13-DEP-007：script 批量调用的 Doom Loop 豁免
+// ============================================================================
+//
+// 标记当前 task 是否处于「script 工具的批量调用子树」内。
+//
+// 用 task-local 而非全局状态，两个理由与 script 深度计数相同：
+// 并发的顶层调用各在各的 task，互不干扰；而嵌套调用在同一 task，能被覆盖。
+tokio::task_local! {
+    static IN_SCRIPT_BATCH: std::cell::Cell<bool>;
+}
+
+/// 标记作用域内的工具调用来自 script 批量执行
+pub async fn in_script_batch_scope<F, T>(f: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    IN_SCRIPT_BATCH.scope(std::cell::Cell::new(true), f).await
+}
+
+/// 当前是否处于 script 批量调用作用域内
+pub fn in_script_batch() -> bool {
+    IN_SCRIPT_BATCH.try_with(|c| c.get()).unwrap_or(false)
+}
+
+// R13-DEP-007：为什么 script 的批量调用必须豁免 Doom Loop 检测
+// =============================================================================
+//
+// **实测症状**（v1.0.423 探针）：脚本里对**同一个文件** `read_file` 3 次，
+// 第 3 次被拒：
+//
+// ```text
+// 工具执行失败: 工具权限不足: 检测到 Doom Loop：
+// 工具 'read_file' 以相同参数重复调用 3 次
+// ```
+//
+// 而「对同一工具调用多次」正是 `script` 工具**存在的全部理由** ——
+// 工具描述第一句就是「可多次调用其他工具并在脚本内过滤结果」。
+// 故这个行为不是误报，是**把工具的核心功能堵死**。
+//
+// **为什么两者语义相反**
+//
+// | | Doom Loop 检测的目标 | script 批量调用 |
+// |---|---|---|
+// | 行为来源 | Agent 反复选同一个工具、参数也不变 | 模型**显式**在脚本里编排 N 次 |
+// | 是否有进展 | 无 —— 拿到的结果完全相同 | 有 —— 每次结果汇入 `tools.result(i)` 供筛选聚合 |
+// | 应当阻止吗 | 是（它在烧 token 空转） | 否（这正是本工具的用途） |
+//
+// Doom Loop 的存在前提是「Agent 没意识到该换个做法」；
+// 脚本里写 `for` 循环调 10 次 `read_file` 是**深思熟虑**的结果，
+// 不需要「提醒它换个方法」。
+//
+// **为什么 task-local 而不是给 API 加豁免参数**
+//
+// 加参数会让「跳过 doom_loop」成为一个**可被外部调用的开关**，
+// 一旦泄露到别的路径就成了真实的绕过通道。task-local 则天然限定在
+// `in_script_batch(...)` 这个作用域内 —— 只有 script 模块能设置它，
+// 且设置范围仅限该子树。作用域退出即自动失效。
+//
+// **这不是安全绕过**。豁免的只有「重复调用计数」这一项，
+// 权限规则、审批流、Plan Mode、路径沙箱、命令白名单、
+// 文件串行队列（`file_mutation_queue`）**全部照走**。
+//
+// **安全性另有兜底**：脚本自身有 `max_operations`（默认 100 万指令）、
+// 硬超时、以及覆盖全程的总预算（R13-DEP-005），
+// 写不出「无限重复调用」——即便写得出，也会在预算内被中止。
+
 /// 计算参数的简单哈希（用于 Doom Loop 检测的快速比较）
 fn args_hash(args: &serde_json::Value) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -619,7 +686,14 @@ impl ToolExecutor {
             schema_validator: crate::validation::SchemaValidator::with_policy(
                 param_validation_policy,
             ),
-            // script 的 store 是会话级数据：全新 executor 从空开始
+            // R13-DEP-009：store 默认**纯内存**（不落盘）。
+            //
+            // 【为什么不默认落盘】落盘意味着写用户主目录，而 `ToolExecutor::new`
+            // 被**测试**（143 处构造点）与**库使用者**共用。若默认落盘：
+            // - 跑一次 `cargo test` 就会污染开发者真实的 store；
+            // - 每个临时 executor 都会读写同一个全局文件，互相覆盖。
+            // 落盘是**应用层**的决策，不该由库的构造函数替用户做。
+            // 应用入口用 `enable_script_store_persistence()` 显式开启。
             script_store: Arc::new(crate::script::store::ScriptStore::new()),
         }
     }
@@ -800,6 +874,27 @@ impl ToolExecutor {
     /// 供 `script::host` 在脚本成功后提交写入。跨 Clone 共享（见字段注释）。
     pub fn script_store(&self) -> &Arc<crate::script::store::ScriptStore> {
         &self.script_store
+    }
+
+    /// 启用 `script` store 的**跨进程持久化**（R13-DEP-009）
+    ///
+    /// 开启后 store 落盘到 `~/.cncoder/script_store.json`，
+    /// 进程重启后仍可继续「分批处理」这类跨轮次的用法。
+    ///
+    /// # 为什么必须显式调用
+    ///
+    /// 落盘 = 写用户主目录。`ToolExecutor::new` 有 100+ 处调用点
+    /// （含全部单元测试），若默认开启，跑一次 `cargo test` 就会污染
+    /// 开发者真实的 store，且多个临时 executor 会互相覆盖同一文件。
+    /// **持久化是应用层的决策，不该由库的构造函数替用户做。**
+    ///
+    /// 应由应用入口（CLI / GUI 启动处）调用一次。
+    ///
+    /// 取不到 home 目录时内部降级为内存模式并打 `warn!`，不 panic。
+    pub fn enable_script_store_persistence(&mut self) {
+        self.script_store = Arc::new(
+            crate::script::store::ScriptStore::with_default_persistence(),
+        );
     }
 
     /// 设置 MCP 客户端列表
@@ -1133,21 +1228,26 @@ impl ToolExecutor {
                 *ct = Some(tool_name.to_string());
             }
 
-            // 0.5. 运行时用户授权检查：用户在权限对话框中选择"允许"或"加入白名单"后，
-            // 该工具名被加入 runtime_overrides 集合，跳过 Plan Mode、权限规则等检查
-            let is_user_approved = self
-                .context
-                .runtime_overrides
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(tool_name);
+    // 0.5. 运行时用户授权检查：用户在权限对话框中选择"允许"或"加入白名单"后，
+    // 该工具名被加入 runtime_overrides 集合，跳过 Plan Mode、权限规则等检查
+    let is_user_approved = self
+        .context
+        .runtime_overrides
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(tool_name);
 
-            // 0. Doom Loop 检测（借鉴 MiMo-Code/OpenCode）
-            // 当相同工具以相同参数重复调用达到阈值时，拒绝执行，防止死循环
-            // 注意：此检查在 runtime_overrides 之后，用户已批准的工具跳过 doom_loop 检查
-            // （避免 Agent 层 doom_loop 批准后 Executor 层再次拒绝导致无限权限对话框循环）
-            if !is_user_approved {
-                if let Some(count) = self.check_doom_loop(tool_name, args).await {
+    // 0. Doom Loop 检测（借鉴 MiMo-Code/OpenCode）
+    // 当相同工具以相同参数重复调用达到阈值时，拒绝执行，防止死循环
+    // 注意：此检查在 runtime_overrides 之后，用户已批准的工具跳过 doom_loop 检查
+    // （避免 Agent 层 doom_loop 批准后 Executor 层再次拒绝导致无限权限对话框循环）
+    //
+    // R13-DEP-007：script 工具的批量调用**豁免**本检查。
+    // 见 [`in_script_batch`] 的完整论证。一句话：Doom Loop 防的是
+    // 「Agent 无进展空转」，而脚本内的重复调用是**模型显式编排的**，
+    // 二者语义相反。
+    if !is_user_approved && !in_script_batch() {
+        if let Some(count) = self.check_doom_loop(tool_name, args).await {
                     warn!(
                         "Doom Loop 检测触发：工具 '{}' 以相同参数重复调用 {} 次，拒绝执行",
                         tool_name, count

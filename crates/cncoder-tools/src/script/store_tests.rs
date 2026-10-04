@@ -7,6 +7,9 @@
 
 use std::collections::HashMap;
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use rhai::Dynamic;
 
 use super::store::{
@@ -276,4 +279,162 @@ fn load_keys_reflects_writes_and_deletes() {
     let mut keys2 = view.load_keys();
     keys2.sort();
     assert_eq!(keys2, vec!["b", "c"], "删除的键不应再出现");
+}
+
+// ============================================================================
+// R13-DEP-009：跨进程持久化（落盘）
+// ============================================================================
+
+/// 临时目录（测试结束自动清理）
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "cncoder_store_{}_{}_{}",
+            tag,
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&p).expect("create temp dir");
+        Self(p)
+    }
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+static SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// 提交的数据应落盘，新 store 从同一路径能恢复（模拟进程重启）
+#[test]
+fn committed_data_survives_restart() {
+    let dir = TempDir::new("restart");
+    let path = dir.file("store.json");
+
+    // 第一个「进程」
+    {
+        let s = ScriptStore::with_persistence(path.clone());
+        s.commit(HashMap::from([
+            ("name".to_string(), Some("\"cncoder\"".to_string())),
+            ("count".to_string(), Some("42".to_string())),
+        ]))
+        .unwrap();
+        assert!(path.exists(), "提交后文件应存在");
+    }
+
+    // 第二个「进程」：全新实例从磁盘加载
+    let s2 = ScriptStore::with_persistence(path.clone());
+    assert_eq!(s2.len(), 2, "重启后应恢复 2 个键");
+    let view = ScriptStoreView::new(s2.snapshot());
+    assert_eq!(view.load("name").as_deref(), Some("\"cncoder\""));
+    assert_eq!(view.load("count").as_deref(), Some("42"));
+}
+
+/// 删除也应落盘
+#[test]
+fn deletion_persists() {
+    let dir = TempDir::new("del");
+    let path = dir.file("store.json");
+    {
+        let s = ScriptStore::with_persistence(path.clone());
+        s.commit(HashMap::from([
+            ("a".to_string(), Some("1".to_string())),
+            ("b".to_string(), Some("2".to_string())),
+        ]))
+        .unwrap();
+        s.commit(HashMap::from([("a".to_string(), None)])).unwrap();
+    }
+    let s2 = ScriptStore::with_persistence(path);
+    assert_eq!(s2.len(), 1, "重启后 a 应已被删除");
+    assert!(!s2.snapshot().contains_key("a"));
+}
+
+/// 文件不存在时返回空 store（首次运行）
+#[test]
+fn missing_file_yields_empty_store() {
+    let dir = TempDir::new("missing");
+    let s = ScriptStore::with_persistence(dir.file("nope.json"));
+    assert!(s.is_empty(), "文件不存在应得到空 store");
+}
+
+/// 损坏文件必须降级为空，**不能让应用启动失败**
+#[test]
+fn corrupt_file_degrades_to_empty() {
+    let dir = TempDir::new("corrupt");
+    let path = dir.file("store.json");
+    std::fs::write(&path, b"{ this is not valid json").unwrap();
+
+    let s = ScriptStore::with_persistence(path);
+    assert!(
+        s.is_empty(),
+        "损坏文件应降级为空 store，而不是让构造失败"
+    );
+}
+
+/// 版本号不匹配时按空处理（不尝试迁移）
+#[test]
+fn version_mismatch_degrades_to_empty() {
+    let dir = TempDir::new("ver");
+    let path = dir.file("store.json");
+    std::fs::write(&path, br#"{"version":999,"entries":{"a":"1"}}"#).unwrap();
+
+    let s = ScriptStore::with_persistence(path);
+    assert!(s.is_empty(), "版本不符应按空处理");
+}
+
+/// 落盘格式应是可读的 JSON（含 version + entries）
+#[test]
+fn on_disk_format_is_readable_json() {
+    let dir = TempDir::new("fmt");
+    let path = dir.file("store.json");
+    {
+        let s = ScriptStore::with_persistence(path.clone());
+        s.commit(HashMap::from([("k".to_string(), Some("\"v\"".to_string()))]))
+            .unwrap();
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).expect("应是合法 JSON");
+    assert_eq!(v["version"], 1);
+    assert_eq!(v["entries"]["k"], "\"v\"");
+    // 不应留下临时文件
+    assert!(
+        !dir.file("store.json.tmp").exists(),
+        "rename 成功后不应残留 .tmp"
+    );
+}
+
+/// 纯内存模式（`new`）不落盘任何文件
+#[test]
+fn in_memory_mode_writes_nothing() {
+    let s = ScriptStore::new();
+    s.commit(HashMap::from([("a".to_string(), Some("1".to_string()))]))
+        .unwrap();
+    assert!(s.persist_path().is_none(), "new() 应无落盘路径");
+}
+
+/// 加载时超容量的文件应被拒（防止手工改大的文件占内存）
+#[test]
+fn oversized_loaded_file_is_rejected() {
+    let dir = TempDir::new("big");
+    let path = dir.file("store.json");
+    let big = "x".repeat(MAX_STORE_VALUE_BYTES + 10);
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "entries": {"big": big},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let s = ScriptStore::with_persistence(path);
+    assert!(s.is_empty(), "超容量文件应被拒（降级为空）");
 }

@@ -3704,7 +3704,10 @@ fn create_executor(
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
     };
-    Arc::new(ToolExecutor::new_with_policy(
+    // R13-DEP-009：应用入口显式开启 script store 的跨进程持久化。
+    // 必须由应用层决定 —— 库层的 `ToolExecutor::new` 有 100+ 调用点
+    // （含全部单元测试），默认落盘会污染开发者真实数据。
+    let mut executor = ToolExecutor::new_with_policy(
         registry,
         context,
         if strict_param_validation {
@@ -3712,7 +3715,9 @@ fn create_executor(
         } else {
             cncoder_tools::validation::AdditionalPropertiesPolicy::Lenient
         },
-    ))
+    );
+    executor.enable_script_store_persistence();
+    Arc::new(executor)
 }
 
 // =============================================================================

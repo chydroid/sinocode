@@ -103,6 +103,106 @@ ToolRegistry::system_prompt_section()          registry.rs:144
 
 ---
 
+## [CLI/GUI 1.0.424] - 2026-10-04
+
+### Summary of changes
+
+- **补完 script 工具的两项遗留（批量调用并发化、store 跨进程持久化），
+  并修掉核对时发现的一个更严重缺陷。**
+
+### R13-DEP-007：Doom Loop 误拦 script 批量调用（**新发现的真缺陷**）
+
+核对并发化可行性时顺带发现的问题，探针实测确认：
+
+```text
+脚本对同一文件 read_file 3 次 → 第 3 次被拒
+「检测到 Doom Loop：工具 'read_file' 以相同参数重复调用 3 次」
+```
+
+而「对同一工具调用多次」正是 `script` 工具**存在的全部理由** ——
+这不是误报，是把工具的核心功能堵死。
+
+| | Doom Loop 的目标 | script 批量调用 |
+|---|---|---|
+| 行为来源 | Agent 反复选同一工具、参数也不变 | 模型**显式**在脚本里编排 N 次 |
+| 是否有进展 | 无 —— 结果完全相同 | 有 —— 汇入 `tools.result(i)` 供筛选聚合 |
+| 应当阻止吗 | 是（烧 token 空转） | 否（这正是本工具的用途） |
+
+**修法**：`tokio::task_local!` 标记 + 豁免条件
+`if !is_user_approved && !in_script_batch()`。
+
+用 task-local 而非给 API 加豁免参数，是因为后者会让「跳过 doom_loop」成为
+可被外部调用的开关，一旦泄露就是真实绕过通道。task-local 天然限定在
+`in_script_batch_scope(...)` 作用域内，只有 script 模块能设置，作用域退出即失效。
+
+**这不是安全绕过**：豁免的只有「重复调用计数」，权限规则 / 审批流 / Plan Mode /
+路径沙箱 / 命令白名单 / 文件串行队列全部照走。脚本自身另有 `max_operations`、
+硬超时与总预算兜底。边界由 `doom_loop_still_applies_outside_script` 钉死
+（模型直调时 Doom Loop 仍生效，豁免范围不得扩散）。
+
+### R13-DEP-008：批量调用并发化
+
+最终形态是**按连续同类段切分**：连续只读调用合成一段并发，
+任何有副作用的调用自成一段，段内并发、段间保持登记顺序。
+
+设计上改过两次，两次都是实测抓出来的：
+
+1. **全部并发** → 绕过了工具自己声明的约束。`run_command` 标了
+   `parallelizable = false`（有副作用），并发跑等于无视了
+   「用户的 cd / 环境变量 / 端口占用都假定命令一个个来」。
+2. **按 parallelizable 分成两堆** → **破坏顺序，且完全静默**。
+   脚本写 `write a → read a → write b → read b` 时，分堆让 read 全部先跑、
+   write 后跑，`read a` 读到旧内容 —— **不报错，只是结果错了**。
+   这是并发化最危险的一类缺陷，由 `side_effect_tools_run_in_registration_order`
+   钉死（判据用内容而非耗时，任何平台都稳定）。
+
+并发安全性逐条核实：同文件写仍串行（`lock_affected_files` 在每个 execute
+内部取锁且多锁按字典序，AB-BA 死锁不可能）；`join_all` 保序 + `slots` 预分配
+等长保证索引不错位；每个 future 各套 `timeout(剩余)` 保证预算仍能中止。
+并发度上限 8 —— 不做无界并发（模型可能写几百个 `invoke`）。
+
+### R13-DEP-009：store 跨进程持久化
+
+落盘到 `~/.cncoder/script_store.json`（沿用项目既有约定）。
+**不依赖 `cncoder-core`** —— 依赖方向必须保持 core → tools，反过来会循环。
+
+三个必须做对的点：
+1. **原子写**：`.tmp` + `flush` + `sync_all` + `rename`。
+   只 write 到用户态缓冲的话，崩溃时会留下空文件。
+2. **损坏降级**：解析失败退回空 store 并告警，不让应用启动失败。
+3. **落盘显式启用**（`enable_script_store_persistence()`，由 CLI/GUI 入口调用）——
+   实测教训：初版在 `ToolExecutor::new` 里无条件落盘，结果 **`cargo test`
+   污染了开发者真实的 `~/.cncoder/`**。`ToolExecutor::new` 有 100+ 调用点
+   （含全部测试），**持久化是应用层决策，不该由库的构造函数替用户做**。
+
+提交顺序为**先落盘、再更新内存**：反之会在落盘失败（磁盘满 / 只读文件系统）时
+留下「本次读得到、下次启动读不到」的不一致，比直接失败更难排查。
+
+### ⚠️ 并发性能测试的可靠性
+
+并发化的性能断言先后失败 4 次，全部由变异测试或实测抓出：
+`run_command` 是串行工具测不到并发；`list_directory` 同一目录会命中
+`result_cache`（测的是缓存不是并发）；固定阈值判据太松；
+4000 文件不同目录时**造目录耗 73s 而单次只 2.4ms** —— 本机 SSD 太快，
+差异淹没在噪声里。
+
+最终**删掉性能断言**，改为确定性的顺序验证。结论：顺序正确性才是并发化的
+核心风险，且它可以用内容判定；性能差异在本平台不可靠地测出。
+
+> **测并发必须用互不相同的输入**，否则测的是缓存。
+> **判据不要用墙钟** —— 全量并发跑时实测 8.8s、单跑 1.3s，必然随机变红。
+
+### 验证
+
+- `script` 模块 **106 测试全绿**（本轮新增 12）
+- `cncoder-tools` lib **442 passed / 1 failed**
+  （`test_run_command_background` 为既有环境 flake，基线同样失败）
+- 变异测试验证：移除 Doom Loop 豁免 → 对应测试 FAILED；
+  移除 store 落盘 → 3 个落盘测试 FAILED
+- `cncoder-tools` / `cncoder-core` / `cncoder-cli` clippy `--all-targets` 零代码警告
+
+---
+
 ## [CLI/GUI 1.0.423] - 2026-10-03
 
 ### Summary of changes
