@@ -764,14 +764,11 @@ struct PendingBatch {
 /// 脚本侧仍受 [`ScriptLimits::max_string_size`]（默认 1 MiB，对齐 Pi 的
 /// bash 1MiB）约束 —— 完整不等于无限，rhai 字符串上限是硬边界。
 fn to_outcome_for_script(result: &ToolExecutionResult) -> String {
-    match (&result.content, &result.error) {
-        (Some(c), _) => {
-            let limited = super::bridge::to_outcome_raw(c, &ScriptLimits::default());
-            limited.full
-        }
-        (None, Some(e)) => e.clone(),
-        (None, None) => String::new(),
-    }
+    // 直接复用宿主的既有转换：`content`/`error` 二选一 + 1MiB 上限。
+    // 不自己拼装这两条分支，是为了避免与 `to_outcome` 行为 divergent
+    // （例如 error 分支漏掉大小上限）。本函数存在的意义在于——它是脚本
+    // 侧读取额度的**唯一**收口，双额度的调整只需要改这里。
+    super::bridge::to_outcome(result, &ScriptLimits::default()).full
 }
 
 /// 构造 `script` 工具定义（供注册到 registry）

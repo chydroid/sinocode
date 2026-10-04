@@ -1,0 +1,36 @@
+fix: 修复误报的安全限制、4 类工具失败根因，落地 script 双额度；发布 v1.0.427
+
+本轮包含第二轮自查发现的 5 个自身缺陷的修正，其中一条是真实可利用的安全回归。
+
+1. GUI 红色弹窗（不是权限问题）
+   - get_project_root 改读 AppState.project_root（权威值），此前读的是
+     config.general.project_root（仅在 set_config 更新且持久化），二者分裂导致
+     切换项目后按旧根目录校验，误报「路径逃逸了项目根目录」。
+   - Editor 中 diff 预览的回读失败降级为 console.warn，不再刷红色 toast。
+
+2. 配置文件保护：把「链式即拒」换成逐语句只读判定
+   - 旧逻辑见到 ; / | / 换行即整条拒绝，把 PowerShell 最常见写法一并拒掉。
+   - 改为 command_is_read_only 逐语句判定，两道独立防线兜底：
+     has_shell_write_operator 关键字扫描 + 间接执行黑名单。
+   - 修正自行引入的安全回归：写列表原只认 "tee "（bash 风格），
+     PowerShell 的 Tee-Object 漏匹配，导致
+     `Get-Content .env | Tee-Object -FilePath .env` 被判只读放行。
+     已补齐 tee-object / export-csv / rename-item / [IO.File]::AppendAllText 等。
+
+3. 工具失败根因修复
+   - write_file：父路径被同名文件占用时给出可行动诊断，不再直译 AlreadyExists。
+   - search_files 缺 pattern：错误明确引导到 list_directory。
+   - edit_file 0 处匹配：核查后被判定为非缺陷（模型持过期内容），不改动。
+
+4. script 双额度真正落地
+   - 在截断收口 truncate_output_smart / _v2 处按 task-local 放宽：
+     脚本可见 1MiB / 模型可见 50KB（脚本输出仍限 40KiB），短预览 <8KB 不参与。
+   - 一处改动覆盖 28 个调用点。删除此前无效的内容指纹反查方案。
+
+5. 修正反复数轮的单测失败
+   - test_run_command_background 根因：本机 PowerShell 冷启动 630~690ms，
+     测试仅 sleep(800ms) 后单次断言。改为轮询至结束并带超时上限。
+
+测试：core 1945 passed / 0 failed；tools 453 passed / 0 failed；
+GUI cargo check 零告警；前端 tsc --noEmit exit 0。
+变异验证：禁用额度放宽 / 恢复管道即拒 → 对应 4 条测试均正确变红，回滚后全绿。

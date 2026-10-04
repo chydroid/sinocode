@@ -71,27 +71,43 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-script 工具收尾：并发化批量调用 + store 跨进程持久化，并修掉一个更严重的缺陷。
+误报的安全限制、4 类工具调用失败的根因修复，以及 script 双额度模型真正落地。
 
 ### 修复
 
-- **Doom Loop 误拦 script 批量调用**（R13-DEP-007）
-  脚本对同一文件 read_file 3 次，第 3 次被拒 —— 而「对同一工具调用多次」
-  正是 script 存在的全部理由。已改为仅在 script 内部豁免；
-  模型直调时 Doom Loop 仍然生效（边界有测试钉死）。
-- **批量调用并发化**（R13-DEP-008）
-  按连续同类段切分：连续只读调用并发执行，任何有副作用的调用独占执行，
-  调用顺序严格等于脚本里的书写顺序。并发度上限 8。
-- **store 跨进程持久化**（R13-DEP-009）
-  落盘 `~/.cncoder/script_store.json`，原子写 + 损坏降级，
-  进程重启后可继续分批处理。落盘由应用入口显式启用，不影响单元测试。
+- **红色弹窗「路径逃逸了项目根目录」**
+  此前把权限设为「全权」也照样出现 —— 因为它压根不是权限判定。
+  真根因是项目根有两个真相源：`AppState.project_root`（权威，切项目时更新）
+  与 `config.general.project_root`（持久化，只在 set_config 时更新），
+  而 `read_file` 偏偏读后者。已统一到权威字段；
+  Editor 中 diff 预览的回读失败也降级为 console 警告，不再刷红条。
+- **`write_file`「创建目录失败:目标已存在」**
+  父路径被同名**文件**占用时，`create_dir_all` 的 `AlreadyExists` 被直译，
+  模型看不懂而反复改文件名重试。已改为可行动诊断。
+- **PowerShell 只读命令读 `.env` 被误拦**
+  三条叠加原因：`|` 被列为链式操作符；命令以 `$c = ` 赋值前缀开头导致
+  `starts_with("get-content ")` 永不命中；且命令含 `;`，仅放开管道仍会被拒。
+  已将「链式即拒」改为逐语句只读判定，并用两道独立防线兜底
+  （写操作关键字扫描 + 间接执行黑名单）。
+- **script 双额度真正落地**
+  工具结果在返回前已自我截断到 50KB，脚本与模型看到同一份数据，
+  「沙箱内过滤」失去意义。现改为在截断收口处按 task-local 放宽：
+  脚本可见 1 MiB / 模型可见 50KB，一处改动覆盖 28 个调用点。
+
+### 安全性
+
+放宽配置文件保护的放行范围时修正了一个自行引入的回归：写操作列表原先只认
+`tee `（bash 风格），而 PowerShell 是 `Tee-Object`，漏识别会让
+`Get-Content .env | Tee-Object -FilePath .env` 被判只读放行。
+已补齐 `tee-object` / `export-csv` / `rename-item` / `[IO.File]::AppendAllText` 等，
+全部以 PoC 测试钉死。
 
 ### 验证
 
-- script 模块 106 测试全绿（本轮新增 12）
-- cncoder-tools 442 passed / 1 failed（`test_run_command_background` 为既有环境 flake）
-- clippy `--all-targets` 零代码警告
-- 变异测试：移除 Doom Loop 豁免 / 移除落盘 → 对应测试均正确变红
+- `cncoder-core`：1945 passed / 0 failed
+- `cncoder-tools`：453 passed / 0 failed（含本轮修好的后台进程用例）
+- `cncoder-gui` `cargo check` 零告警；前端 `tsc --noEmit` exit 0
+- 变异验证：恢复 `|` 为链式操作符 / 移除脚本额度放宽 → 对应测试均正确变红
 """
 
 

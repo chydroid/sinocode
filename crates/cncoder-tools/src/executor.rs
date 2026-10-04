@@ -1213,10 +1213,9 @@ impl ToolExecutor {
     /// Pi 的 token 效率来自**双额度**：同一工具对**脚本**给大额度（bash 1MiB）、
     /// 对**模型**给小额度（50KB）。脚本在完整数据上做过滤/聚合，只有摘要进模型上下文。
     ///
-    /// 本项目原先**没有**这层区分：脚本经`tools.invoke` 走的是普通
-    /// [`Self::execute`]，而各工具在构造 `ToolExecutionResult` 时**已经**把
-    /// `content` 按模型额度截断（`TRUNCATE_DEFAULT_MAX_BYTES` = 50KB /
-    /// 2000 行，见 `execute_run_command` 等 35 处调用点）。
+    /// 本项目原先**没有**这层区分：脚本经 `tools.invoke` 走的是普通
+    /// [`Self::execute`]，而不少工具在构造 `ToolExecutionResult` 时**已经**把
+    /// `content` 按模型额度截断（`TRUNCATE_DEFAULT_MAX_BYTES` = 50KB / 2000 行）。
     ///
     /// 于是 `tools.result(i)` 拿到的与模型看到的**完全相同** ——
     /// 「在沙箱内过滤、只让摘要见模型」退化为「把已截断的数据换个格式再吐一遍」，
@@ -1224,22 +1223,25 @@ impl ToolExecutor {
     ///
     /// # 本方法如何补救
     ///
-    /// 关键在于**完整数据其实已经存在**：agent 层在写入消息流之前会把
-    /// 工具的原始内容存入 [`crate::tool_result_store`]（见
-    /// `AgentLoop::store_tool_result`，容量 64 条 / 32MB / 单条 1MB）。
-    /// 所以这里不需要重跑工具、也不需要改那 35 处截断点——
-    /// 只要把脚本的结果**按内容指纹**回查这份存储，取回未截断版本即可。
+    /// 在 `SCRIPT_FULL_RESULT` 这个 task-local 作用域内执行工具。共享的截断
+    /// 原语（`truncate_output_smart` / `_v2`）会读到该标记，把上限提升到
+    /// `SCRIPT_VISIBLE_MAX_BYTES`（1MiB），于是脚本能看到远超模型的数据。
     ///
-    /// 这样改动面极小（一个方法 + 一个 task-local 开关），却让
-    /// `tools.result(i)` 真正拿到比模型更多的数据。
+    /// 改动面因此极小：不需要触碰那 28 处调用点，也不需要事后反查任何存储。
+    ///
+    /// # 为什么不是在别的地方补救
+    ///
+    /// 曾尝试「事后补票」：给 `tool_result_store` 加内容指纹，再用**截断后**的
+    /// 内容去反查完整版本。这条路是**死的** —— agent 层写进 store 的正是
+    /// `ToolExecutionResult.content` 本身，按自己的指纹反查永远只能查到自己。
+    /// 教训：瓶颈在**截断发生的位置**，而不在落盘环节，事后无法弥补。
     ///
     /// # 边界与诚实说明
     ///
-    /// - 只能取回**已被 store 保留**的内容：单条上限 1MB，且仅普通调用路径会落盘。
-    ///   `script` 内部再调工具时这些调用不经过 agent 层，故仍需依赖宿主落盘；
-    ///   取不到时**退回已截断内容**（行为与修复前一致，不引入新故障）。
-    /// - 该机制只放宽「脚本可见额度」，**不改变模型可见额度**，
-    ///   因此不会削弱对上下文膨胀的防护。
+    /// - 只放宽「脚本可见额度」，**模型可见额度不变**，因此不会削弱上下文膨胀防护。
+    /// - 并非所有工具都会受益：凡不经 [`truncate_output_smart*`] 裁剪的工具，
+    ///   各自的额度不受本标记影响（例如 `read_file` 用的是
+    ///   `context.max_file_read_size`，默认 10MB，本就远高于模型额度）。
     pub fn execute_for_script<'a>(
         &'a self,
         tool_name: &'a str,
@@ -10193,9 +10195,13 @@ mod tests {
                 truncate_output_smart(&content, TRUNCATE_DEFAULT_MAX_BYTES)
             })
             .await;
-        assert_eq!(
-            script_side, content,
-            "脚本侧必须看到完整数据，否则双额度模型不成立"
+        // 用 assert! 而非 assert_eq!：后者失败时会把整份 72KB 正文打进 stderr，
+        // 令真正有用的那一行判据被淹没。
+        assert!(
+            script_side == content,
+            "脚本侧必须看到完整数据，否则双额度模型不成立（脚本侧 {} 字节 / 原文 {} 字节）",
+            script_side.len(),
+            content.len()
         );
         assert!(
             script_side.len() > model_side.len(),
@@ -11851,11 +11857,29 @@ fn beta() {
         );
 
         // 等待命令完成并让后台读取任务消费管道
-        tokio::time::sleep(tokio::time::Duration::from_millis(800)).await;
-
-        // 检查进程状态
-        // v1.0.388：check_command 工具已移出注册表，后台进程查询改走 executor 方法。
-        let info = executor.check_background_process(id).await.unwrap();
+        //
+        // v1.0.426：改为**轮询等待**而非固定 sleep。
+        //
+        // 【反复失败的真正根因】本环境的 shell 是 PowerShell，其冷启动实测
+        // **630~690ms**（本机 5 次采样），而此处原本只睡 800ms ——
+        // 留给 shell 的余量不足 120ms。一旦并行跑测试带来CPU 争用，
+        // `echo` 尚未退出，try_wait() 返回 None，断言必然失败。
+        //
+        // 这不是产品缺陷（进程确实还在跑），而是测试的等待策略不成立：
+        // 固定时长等待本质是在赌机器速度。改为轮询至完成、带超时上限，
+        // 与机器快慢无关，测试才真正确定。
+        let mut polled_info = None;
+        for _ in 0..100 {
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+            let info = executor.check_background_process(id).await.unwrap();
+            if !info.running {
+                polled_info = Some(info);
+                break;
+            }
+        }
+        let info = polled_info.unwrap_or_else(|| {
+            panic!("等待后台进程结束超时（10s）：echo 理应在 shell 启动后迅速退出")
+        });
         assert!(!info.running, "期望进程已结束，实际仍在运行");
         // 验证 stdout 被捕获（关键：修复前这里永远为空）
         assert!(

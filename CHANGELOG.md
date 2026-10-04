@@ -1,3 +1,83 @@
+## [1.0.427] — 误报的安全限制、4 类工具失败，以及 script 双额度真正落地
+
+### Summary of changes
+
+三项互不相关但有共同点的修复：表面症状（右上角红弹窗、工具调用失败、script 工具省不了 token）
+最初都被归因到错误的地方，逐个查到真根因后才动手。
+
+### 1. 红色弹窗「路径逃逸了项目根目录」——与权限无关
+
+用户把权限设为「全权」后弹窗依旧出现，因此怀疑是权限配置问题。真实原因是
+**两个项目根真相源分裂**：
+
+| 字段 | 更新时机 | 实际使用者 |
+|---|---|---|
+| `AppState.project_root` | 每次切项目 | executor / agent（**权威值**） |
+| `config.general.project_root` | 仅 `set_config`，且持久化 | 偏偏是 `read_file` 在读 |
+
+证据：`config.toml` 记着 `project_root='E:/develop/daka'`，而报错文件在
+`E:/develop/csip-php/`。校验压根没走到权限判定那一步。
+
+修复：`get_project_root` 改读权威字段；同时把 Editor 中「回读改动内容做 diff 预览」
+的失败从 `toast("error")` 降级为 `console.warn` —— 那只是预览体验，文件本身早已写盘成功。
+
+### 2. 夜间会话 225 次工具调用逐条归因
+
+| 失败 | 真根因 | 处理 |
+|---|---|---|
+| `write_file`「创建目录失败:目标已存在」 | 父路径 `testtemp` 是**文件**，`create_dir_all` 的 `AlreadyExists` 被直译，模型看不懂于是反复改文件名重试 | 显式探测父路径是否被文件占用，给出可行动诊断 |
+| 只读命令读 `.env` 被拦 | ① `\|` 被列为链式操作符；② 命令以 `$c = ` 赋值前缀开头，`starts_with("get-content ")` 永不命中；③ **命令含 `;`，仅修管道仍会被拒** | 见下方加固说明 |
+| `search_files` 缺 `pattern` | 模型真实意图是列目录 | 错误改为明确引导到 `list_directory` |
+| `edit_file` 0 处匹配 | **非缺陷**：目标文件早已被改写成另一种形式，模型持过期内容编辑 | 不改动。三层匹配（精确→行尾容忍→整行空白容忍）已覆盖缩进差异 |
+
+#### 配置文件保护的加固：把「链式即拒」换成逐语句只读判定
+
+旧逻辑见到 `;` / `|` 就整条拒绝，代价是把 PowerShell 最常见写法一并拒掉。
+改为 `command_is_read_only` 逐语句判定，并由**两道独立防线**兜底：
+
+1. `has_shell_write_operator` 关键字扫描（覆盖整个命令串，含管道右侧）；
+2. 间接执行黑名单（`python` / `node` / `iex` / `curl` 等）。
+
+这里修正了一个自己引入的安全回归：写操作列表原先只认 `tee `（带空格，bash 风格），
+而 PowerShell 是 `Tee-Object`（连字符）—— 若不补 `tee-object`，命令
+`Get-Content .env | Tee-Object -FilePath .env` 会以 `get-content` 开头被判只读而放行。
+现已补齐 `tee-object` / `export-csv` / `rename-item` / `[IO.File]::AppendAllText` 等，并用 5 条 PoC 测试钉死。
+
+### 3. script 双额度：先走错路，再回到正解
+
+**错误尝试**：给 `tool_result_store` 加「内容指纹 → 完整结果」反查。这是死路 ——
+agent 层写入 store 的正是 `ToolExecutionResult.content` 本身，
+按自己的指纹反查永远只能查到自己。已完全拆除。
+
+**正解**：瓶颈在**截断发生的位置**，不在落盘环节。
+`truncate_output_smart` / `_v2` 是 28 个调用点唯一的收口，
+在这两个函数里按 task-local 标记放宽额度即可，一处改动覆盖全部工具。
+
+额度模型（对齐 Pi）：
+
+| 视角 | 额度 |
+|---|---|
+| 模型可见 | 50KB / 脚本输出 40KiB |
+| 脚本可见 | 1 MiB（短预览 <8KB 不参与放宽） |
+
+补充认知：`max_file_read_size` 默认已是 10MB，`read_file` 本就没被砍；
+真正让「脚本与模型看到同一份」的是**自我截断到 50KB** 的工具。
+
+### 4. 修正一个反复数轮的单测失败
+
+`test_run_command_background` 连续多轮失败，此前被当作「既有失败」结案。
+本次做最小复现建模并实测定时任务：本机 PowerShell 冷启动 **630~690ms**，
+而测试只睡 800ms 后单次断言 —— 余量不足 120ms，任何 CPU 争用都会超时。
+产品逻辑没错（进程确实没退出），错的是「固定时长等待」这一策略本身。
+改为轮询至结束并带超时上限，测试不再依赖机器速度。
+
+### 验证
+
+- `cncoder-core`：1945 passed / 0 failed
+- `cncoder-tools`：453 passed / 0 failed（含本轮修复的后台进程用例）
+- `cncoder-gui`：`cargo check` 零错误零告警
+- 前端 `tsc --noEmit`：exit 0
+
 ## [1.0.426 & CLI] — Command Hook 在管道资源紧张时 100% 失败（真缺陷）
 
 ### Summary of changes
