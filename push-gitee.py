@@ -24,7 +24,23 @@ import subprocess
 import sys
 
 REMOTE = "https://gitee.com/chydroid/cncoder.git"
-TAG = "v1.0.423"
+# tag 取本地最新的版本 tag，**不要硬编码**。
+# 硬编码的后果：本轮仍推 v1.0.423，导致新建的 v1.0.424 没被推上去
+# —— 本地有、远端没有，且推送脚本报「成功」，很容易漏掉。
+def _latest_tag() -> str:
+    # 用脚本自身所在目录作 cwd，保证从任意位置调用都取到本仓库的 tag
+    repo = os.path.dirname(os.path.abspath(__file__))
+    out = subprocess.run(
+        ["git", "tag", "--list", "v*", "--sort=-v:refname"],
+        capture_output=True, text=True, cwd=repo,
+    )
+    tags = [t.strip() for t in out.stdout.splitlines() if t.strip()]
+    if not tags:
+        raise RuntimeError("本地没有任何 v* tag")
+    return tags[0]
+
+
+TAG = _latest_tag()
 
 
 def run(args, **kw):
