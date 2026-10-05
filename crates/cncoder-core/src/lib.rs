@@ -98,7 +98,6 @@ pub mod subagent;
 pub mod swarm;
 pub mod task_tree;
 pub mod token_counter;
-pub mod tool_cache;
 pub mod tool_cooldown;
 pub mod tool_core;
 pub mod tool_intent_log;
@@ -293,10 +292,6 @@ pub use subagent::{
 };
 pub use task_tree::{TaskNode, TaskPriority, TaskStatus, TaskTree};
 pub use token_counter::TokenCounter;
-pub use tool_cache::{
-    cache_insert, cache_invalidate_file, cache_lookup, global_tool_cache, CacheEntryMeta,
-    CachedToolResult, ToolCacheConfig, ToolCacheStats, ToolResultCache,
-};
 pub use tool_core::{
     EnhancedToolMetadata, OrchestrationStep, SecurityCheckResult, ToolCategory, ToolDiscoverer,
     ToolExample, ToolMetadataBuilder, ToolOrchestrationPlan, ToolOrchestrator, ToolParamType,

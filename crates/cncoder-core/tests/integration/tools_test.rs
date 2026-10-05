@@ -172,12 +172,18 @@ async fn test_search_files_invalid_regex() {
 ///   run_subagents_parallel 改为按需注册（register_subagent_tools，
 ///   仅入口注入 SubagentManager 时加载——GUI 与 CLI 已接线，server/headless
 ///   手写循环无拦截层未接线，tools crate 内是"未初始化即失败"存根，注册即必败）。
+///
+/// v1.0.431：默认集现为 **14 个**（上述 13 个 + script）。script 注册在
+/// register_builtin_tools 末尾（registry.rs `build_tool()`），此前多轮回归
+/// 集成测试的期望值停在 13 未同步，导致本测试长期悬红——守门点本身没错，
+/// 是口径过期。下方 expected 清单已把 script 纳入，防止它重演
+/// 「代码已写、测试却绿、实际从未注册」那次事故。
 #[test]
 fn test_all_builtin_tools_registered() {
     let registry = ToolRegistry::default();
     let tools = registry.all();
 
-    assert_eq!(tools.len(), 13, "内置工具应为 13 个，实际 {}", tools.len());
+    assert_eq!(tools.len(), 14, "内置工具应为 14 个，实际 {}", tools.len());
 
     // 验证关键工具存在
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
@@ -196,6 +202,10 @@ fn test_all_builtin_tools_registered() {
         "check_command",
         "list_background_commands",
         "kill_background_command",
+        // v1.0.431：script 须在默认注册表中。它历史上出过一次「代码已写、
+        // 测试全绿、实际从未注册」，故此处显式守门（见 register_builtin_tools
+        // 末尾 build_tool() 的注册点）。
+        "script",
     ] {
         assert!(tool_names.contains(&expected), "缺少 {} 工具", expected);
     }
@@ -252,24 +262,24 @@ fn test_session_tools_on_demand() {
     registry.register_session_tools().unwrap();
     assert!(registry.contains("list_sessions"));
     assert!(registry.contains("read_session_history"));
-    assert_eq!(registry.count(), 15, "13 个默认工具 + 2 个会话历史工具");
+    assert_eq!(registry.count(), 16, "14 个默认工具 + 2 个会话历史工具");
 
     // 幂等：重复调用不报错、不重复计数
     registry.register_session_tools().unwrap();
-    assert_eq!(registry.count(), 15);
+    assert_eq!(registry.count(), 16);
 
     // 子代理工具独立按需注册（GUI/CLI 在 SubagentManager 就绪时调用）
     registry.register_subagent_tools().unwrap();
     assert!(registry.contains("run_subagents_parallel"));
     assert_eq!(
         registry.count(),
-        16,
-        "13 个默认工具 + 2 个会话历史工具 + 1 个子代理工具"
+        17,
+        "14 个默认工具 + 2 个会话历史工具 + 1 个子代理工具"
     );
 
     // 幂等
     registry.register_subagent_tools().unwrap();
-    assert_eq!(registry.count(), 16);
+    assert_eq!(registry.count(), 17);
 }
 
 /// 测试工具按分类查询

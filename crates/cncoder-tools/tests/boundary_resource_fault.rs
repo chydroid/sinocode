@@ -244,11 +244,29 @@ async fn boundary_write_file_huge_content() {
         read_content.contains(&line_prefix),
         "读取内容应包含原始长行片段"
     );
-    // 5MB 内容超过 cap_tool_output 的 512KB 限制，输出会被截断。
-    // 验证截断提示存在（证明大输出被正确处理，不会 OOM）
+    // 5MB / 1000 行的内容，读一页只取到 1-130 行（约 256KB），**远低于**
+    // cap_tool_output 的 512KB 阈值，所以走的是**分页截断**、不是 512KB 封顶：
+    // 截断信号是 `[FILE_READ_META ... PARTIAL_TRUNCATED]` 与结尾的
+    // `[PAGING next_offset=N]`，而不是「工具输出已被截断」。
+    //
+    // 【v1.0.431】此处原断言 `contains("工具输出已被截断")` 长期悬红：read_file
+    // 一页本就有 ~256KB 上限，那条文案永远出现不了 —— 期望与实现口径脱节，
+    // 而 red test 被习惯性忽略，反而掩盖了真问题。
+    //
+    // 这里守的是「大文件不会整份灌进会话」：一页输出必须带分页/截断提示，
+    // 且总长不超过 512KB（与 executor::MAX_TOOL_OUTPUT_CHARS 对齐；该常量当前
+    // 私有，此处复刻同一数值）。512KB 封顶本身由 executor 的缓存/封顶一致测试守门。
+    let cap_chars: usize = 512 * 1024;
+    let char_count = read_content.chars().count();
     assert!(
-        read_content.contains("工具输出已被截断"),
-        "超过 512KB 的读取结果应包含截断提示: {}",
+        char_count <= cap_chars,
+        "一页输出应被限制在 {} 字符以内，实际 {} 字符",
+        cap_chars,
+        char_count
+    );
+    assert!(
+        read_content.contains("PARTIAL_TRUNCATED") || read_content.contains("PAGING"),
+        "大文件一页输出应带分页/截断提示: {}",
         &read_content[..read_content.len().min(200)]
     );
 }

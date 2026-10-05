@@ -1,4 +1,70 @@
+## [Unreleased] — 死代码清理：删除 tool_cache.rs + 修复 2 条长期悬红测试
+
+### Summary of changes
+
+1.0.430 收尾时遗留的 `tool_cache.rs`（cncoder-core，911 行，带 TTL / LRU /
+持久化 / 14 个内部测试，但**生产路径零调用**）经用户确认后删除。
+删除过程顺带揪出并修复了 **2 条长期悬红的集成测试** —— 它们红着没人管，
+恰好是「红测试被习惯性忽略会掩盖真问题」的现成案例。
+
+### 1. tool_cache.rs 确认为真死代码后删除
+
+按「确保真正无用」的标准走了四步验证：
+
+1. **符号级盘点**：9 个导出项（`cache_insert` / `cache_lookup` /
+   `cache_invalidate_file` / `global_tool_cache` / `CachedToolResult` /
+   `CacheEntryMeta` / `ToolCacheConfig` / `ToolCacheStats` / `ToolResultCache`）
+   在全仓 `.rs` 中只出现在自身与 `lib.rs` 的 `pub use` 重导出——
+   executor.rs 里的 `CachedToolResult` 是同名**本地私有 struct**，无关。
+2. **非 Rust 侧排查**：TS/VUE/PS1/PY/JSON 无引用（`gitee_release.py` 里的
+   提及是 v1.0.430 发布说明的历史文案，保留不动）。
+3. **副作用排查**：唯一的"全局"是惰性 `LazyLock<Mutex<...>>`，
+   调用时才构造，无启动副作用、无后台线程、无静态注册——删除不改变任何行为。
+4. **编译器权威判定**：只摘掉 `lib.rs` 的 `pub mod` + `pub use` 两处声明
+   （文件保留），`cargo check --workspace --all-targets`（含 GUI / CLI /
+   server / evals 及全部测试目标）**零 error 零 warning** ——
+   全 workspace 没有任何一处引用它。随后正式删除
+   （lib.rs 450→445 行），删除后全量回归通过。
+
+### 2. 悬红测试修复（2 条，均为期望过期、非产品缺陷）
+
+- **`tools_test::test_all_builtin_tools_registered` / `test_session_tools_on_demand`**
+  （core integration）：断言默认工具集 13 / 15 个，实际 14 / 16 ——
+  差的一个是 `script`（R13-P3，注册在 `register_builtin_tools` 末尾
+  `build_tool()`）。测试期望停在 v1.0.405 的 13 个口径，`script` 接入后
+  没同步，一直红着。已更新为 14 / 16 / 17，并把 `script` 纳入
+  expected 清单**显式守门**（它历史上出过「代码已写、测试全绿、
+  实际从未注册」），变异验证：摘掉 script 注册 → 守门立刻红。
+- **`boundary_resource_fault::boundary_write_file_huge_content`**
+  （tools）：断言 5MB 文件的读取输出含「工具输出已被截断」。实测一页输出
+  261,727 字符（≈256KB）< 512KB 阈值，`cap_tool_output` 本就不该触发；
+  实际截断由**分页层**完成（`[FILE_READ_META ... PARTIAL_TRUNCATED]` +
+  `[PAGING next_offset=130]`）。断言已改为守真实语义：一页输出 ≤ 512KB
+  且必须带分页/截断提示。变异验证：把期望上限压到 10 万字符 → 立刻红。
+
+### 3. 本机环境问题（与代码无关，如实记录）
+
+- `cargo test --doc`（core）4 个 doctest 全部
+  `Failed to spawn rustc.exe: os error 231（所有的管道范例都在使用中）`——
+  4/4 死在 spawn 系统调用、无一个进入编译阶段，cargo 自身 spawn rustc
+  数百次成功；与本轮改动无关（doctest 内容与 tool_cache 无关）。
+- rustc 1.96.0 在增量模式下确定性 ICE：
+  `rmeta/encoder.rs:2448 no entry found for key`
+  （`-C debug-assertions=on` 变体触发）。`CARGO_INCREMENTAL=0` 可绕过，
+  怀疑与杀软实时扫描锁 .rmeta 有关，待工具链升级后复验。
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo check --workspace --all-targets`（删除前，仅摘声明） | 0 error / 0 warning |
+| core+tools 全量测试（完整口径，含 integration / boundary / doctest 以外全部 target） | 1932 + 59 + 5 + 494 + 9 + 10 + 20 + 6 + 8 全绿，0 fail |
+| 变异验证 ×2（script 守门 / 分页长度守门） | 均正确变红 |
+| doctest | 4 个因环境 spawn 失败（见上），非代码问题 |
+
 ## [1.0.430] — 稳定性期三项检查：缓存修复、工具可靠性、19 条新测试
+
+
 
 ### Summary of changes
 
