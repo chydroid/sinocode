@@ -71,58 +71,41 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-死代码清理 + 两支长期悬红测试的复位。本轮**不新增功能**，是上一轮「稳定性期检查」的
-收尾：上轮判出 `tool_cache.rs` 是死代码但没动文件，本轮把它真正删掉；顺带修好两条
-红着没人管的测试。
+两处体验修复。
 
-### 1. tool_cache.rs：从「判定是死代码」到「真正删掉」
+### 1. `edit_file` 连续失败终于有救了：报错会告诉你「最接近位置 + 差异行」
 
-上一轮已确认它是死代码（911 行，带 TTL / LRU / 持久化 / 14 个测试，
-生产路径零调用），但当时只做了判定。本轮补全删除前的四项验证：
+此前 `edit_file` 找不到 `old_str` 时只回一句「未找到 old_str（0 处匹配）」。
+真凶不是工具坏了 —— 3 档匹配（逐字 / EOL 容错 / 整行 trim 容错）确实都是 0 命中，
+而是**上下文压缩后模型重建的 `old_str` 逐字失真**（比如把 `    } finally {` 写成
+`} finally {`、把 `} catch (e, stackTrace) {` 写成 `} catch (e) {`），
+而旧报错既不给**文件真实行号**，也不说**哪一行不一致**，模型只能盲试重试，
+最后撞上「相同参数重复调用」保护。
 
-1. **符号盘点**：9 个导出项在全仓 `.rs` 只出现在自身与 `lib.rs` 的 `pub use`
-   （`executor.rs` 里同名的 `CachedToolResult` 是它自己的私有 struct，无关）
-2. **非 Rust 侧**：TS / VUE / PS1 / PY / JSON 零引用
-3. **副作用**：唯一的「全局」是惰性 `LazyLock`，无启动副作用、无后台线程、
-   无静态注册 —— 删除不改变任何行为
-4. **编译器权威判定**：只摘 `lib.rs` 的 `pub mod` + `pub use` 两处声明（文件保留），
-   `cargo check --workspace --all-targets`（含 GUI / CLI / server / evals
-   及全部测试目标）**零 error 零 warning**
+现用锚点偏移投票定位文件里**最接近的位置**，报错直接给出：
 
-### 2. 两支长期悬红测试（期望过期，非产品缺陷）
+- **最接近位置**：文件第 X–Y 行 + 带行号预览（一眼看清真实缩进/内容）
+- **不一致行**：最多 5 组 `old_str 第 j 行 … ≠ 文件第 i 行 …`
 
-- **`tools_test`**：断言默认工具集 13 / 15 个，实际 14 / 16 —— 多的是 `script` 工具
-  （注册在 `register_builtin_tools` 末尾，非字面量所以常规 grep 会漏）。
-  `script` 接入默认集后测试口径没跟上，从那时起一直红着。已更新为 14 / 16 / 17，
-  并把 `script` 纳入 expected **显式守门**（它历史上出过「代码已写、测试全绿、
-  实际从未注册」），变异验证：摘掉 script 注册 → 立刻红。
-- **`boundary_write_file_huge_content`**：断言 5MB 文件的读取输出含
-  「工具输出已被截断」。实测一页 261,727 字符（≈256KB）< 512KB 阈值，
-  `cap_tool_output` 本就不该触发 —— 断言的是一个**永不可达的文案**。
-  实际截断由分页层完成（`PARTIAL_TRUNCATED` + `PAGING`）。断言改为守真实语义
-  （一页 ≤ 512KB 且必须带分页 / 截断提示），变异验证：上限压到 10 万字符 → 立刻红。
+模型照着改一次就能成功，不再空转。零锚点命中时不编造。
 
-### 3. 两类「假故障」：不是环境限制，是增量编译缓存
+### 2. 并行子代理运行过程可见（不再只有一张「运行中...」）
 
-> 上一轮初判为「本机环境固有问题、如实记录未修」。复盘时换个绕法重跑，**结论被推翻**。
+`run_subagents_parallel` 此前整批结束前不发任何事件，界面上就是一张静态卡片。本版：
 
-- **doctest 4 个全挂**：`Failed to spawn rustc.exe: os error 231`
-  （所有的管道范例都在使用中），4/4 死在 spawn 系统调用，看着像资源耗尽。
-  改用 `CARGO_INCREMENTAL=0` 重跑 → **`4 passed / 0 failed`**。
-- **rustc ICE**（`rmeta/encoder.rs:2448 no entry found for key`，且在不同 crate 间
-  「游走」）同源：脏增量缓存（残留进程 / 杀软持 `.rmeta` 锁，伴随 `os error 5`）。
-  `CARGO_INCREMENTAL=0` 完全绕开。
-
-排查顺序建议固定为：`CARGO_INCREMENTAL=0` → 不行再清 `target/debug/incremental`。
-本轮发布走 `--release` 且构建前清 `release/incremental`，不受影响。
+- 卡片标题实时显示 `并行子代理进度 3/8`；
+- 展开后列出**已完成**的子代理（含结论首行）与**当前动作**（哪个子代理在调什么工具）；
+- 进度挂在卡片内部，不新增消息、不改对话结构；事件只喂界面不进模型上下文、不落盘；
+- CLI 侧同步打印 `✅ 子代理 X 完成 3/8`，`--verbose` 额外打印每轮动作。
 
 ### 验证
 
 | 项 | 结果 |
 | --- | --- |
-| `cargo check --workspace --all-targets`（删除前，仅摘声明） | 0 error / 0 warning |
-| core + tools 全量测试（完整口径，含 integration / boundary / doctest） | **2550 passed / 0 failed** |
-| 变异验证 ×2（script 守门 / 分页长度守门） | 均正确变红 |
+| `cargo test --workspace --all-targets` | 全绿 / 0 failed |
+| `npx tsc --noEmit` | 0 error |
+| `npx vitest run`（GUI） | 22 文件 327 用例全绿 |
+| 变异验证（提示函数 / 前端挂载条件各改坏） | 均正确变红 |
 """
 
 

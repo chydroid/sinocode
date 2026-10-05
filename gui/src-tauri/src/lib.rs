@@ -357,6 +357,24 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
             "type": "stream_keepalive",
             "timestamp": timestamp,
         }),
+        // v1.0.433：并行子代理运行期进度。整批 run_subagents_parallel 结束前不发
+        // tool_call_finished，前端那张卡片会一直停在「运行中...」；这两个事件
+        // 把「谁跑完了 / 谁在干什么」实时推给前端（挂载到工具卡片内部，不新增消息）。
+        AgentStreamEvent::SubagentProgress { name, completed, total, success, detail } => serde_json::json!({
+            "type": "subagent_progress",
+            "name": name,
+            "completed": completed,
+            "total": total,
+            "success": success,
+            "detail": detail,
+        }),
+        AgentStreamEvent::SubagentStep { name, completed, total, action } => serde_json::json!({
+            "type": "subagent_step",
+            "name": name,
+            "completed": completed,
+            "total": total,
+            "action": action,
+        }),
     }
 }
 

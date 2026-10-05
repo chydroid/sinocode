@@ -354,8 +354,21 @@ pub fn current_reason() -> Option<String> {
 mod tests {
     use super::*;
 
+    /// 这几个测试共享进程级全局 `GUARD`，并行执行会互相踩踏：
+    /// 例如 `test_restart_replaces_old` 在断言前被别的测试 `start()` 替换了
+    /// 守卫 reason（或中途被 `stop()` 清空），就会随机变红。
+    /// 另 `test_disable_via_env` 还会改进程级环境变量。
+    /// 用一个测试内互斥锁把整个模块串行化。
+    fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn test_detect_platform() {
+        let _serial = serial_guard();
         // 仅验证不 panic，返回值依赖运行环境
         let platform = detect_platform();
         debug!("检测到平台: {:?}", platform);
@@ -363,6 +376,7 @@ mod tests {
 
     #[test]
     fn test_start_stop_round_trip() {
+        let _serial = serial_guard();
         // 启动-停止循环，验证状态正确
         // 注意：在 CI 环境中 systemd-inhibit/caffeinate 可能不存在，此时 start 返回 false
         let started = start("test_round_trip".to_string());
@@ -379,6 +393,7 @@ mod tests {
 
     #[test]
     fn test_disable_via_env() {
+        let _serial = serial_guard();
         // 设置环境变量禁用
         std::env::set_var("CNCODER_DISABLE_POWER_INHIBIT", "1");
         let started = start("test_disabled".to_string());
@@ -388,6 +403,7 @@ mod tests {
 
     #[test]
     fn test_refresh_when_inactive() {
+        let _serial = serial_guard();
         // 无活跃守卫时 refresh 应为 no-op
         stop(); // 确保无活跃守卫
         refresh_if_needed(); // 不应 panic
@@ -395,6 +411,7 @@ mod tests {
 
     #[test]
     fn test_restart_replaces_old() {
+        let _serial = serial_guard();
         // 再次启动应替换旧守卫
         let _ = start("first".to_string());
         let _ = start("second".to_string());

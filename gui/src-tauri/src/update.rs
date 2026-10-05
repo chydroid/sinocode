@@ -126,6 +126,58 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
     false
 }
 
+/// 从 release 列表中挑出**版本号最高**的那个。
+///
+/// ## 为什么不能直接用 `releases.first()`
+///
+/// Gitee `GET /releases` 返回的顺序**不是**创建时间倒序。实测
+/// `chydroid/cncoder`：
+///
+/// ```text
+/// [0] v1.0.430  created_at=2026-10-05T15:32:30   ← 更早，却排在第 0 位
+/// [1] v1.0.431  created_at=2026-10-05T20:40:22   ← 更新，却排在第 1 位
+/// ```
+///
+/// 即「旧版在前、新版在后」。此前 `check_update` 直接取 `first()`，拿到的
+/// 永远是列表里**最旧**的 release：
+///
+/// - 用户已装 v1.0.430 时，`is_newer("1.0.430", "v1.0.430")` 为 false
+///   → 检查更新**永远提示「已是最新」**，v1.0.431 形同虚设（本例故障）。
+/// - 落后两个以上版本的同理，还可能"倒退"到比当前更旧的 release。
+///
+/// 因此这里不依赖接口排序，自行比较版本号取最大者。
+pub fn pick_latest_release(releases: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    let mut best: Option<&serde_json::Value> = None;
+    for r in releases {
+        let tag = r["tag_name"].as_str().unwrap_or("");
+        // 取不到 tag_name（或明显是 "latest" 之类非版本号的占位 tag）的跳过
+        if tag.trim_start_matches('v').split('.').count() < 2 {
+            continue;
+        }
+        let is_better = match best {
+            None => true,
+            Some(b) => is_newer(b["tag_name"].as_str().unwrap_or(""), tag),
+        };
+        if is_better {
+            best = Some(r);
+        }
+    }
+    best
+}
+
+/// 更新决策（纯函数，供 `check_update` 复用且便于单测）。
+///
+/// 返回 `(最新 tag, 是否有更新)`；列表里没有可识别版本号的 release 时返回 `None`。
+pub fn decide_update<'a>(
+    current_version: &str,
+    releases: &'a [serde_json::Value],
+) -> Option<(&'a serde_json::Value, String, bool)> {
+    let latest = pick_latest_release(releases)?;
+    let tag = latest["tag_name"].as_str()?.to_string();
+    let update_available = is_newer(current_version, &tag);
+    Some((latest, tag, update_available))
+}
+
 // =============================================================================
 // 路径帮助
 // =============================================================================
@@ -161,12 +213,12 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
     let token = std::env::var("GITEE_TOKEN").unwrap_or_default();
     let url = if token.is_empty() {
         format!(
-            "https://gitee.com/api/v5/repos/{}/{}/releases?per_page=5",
+            "https://gitee.com/api/v5/repos/{}/{}/releases?per_page=20",
             GITEE_OWNER, GITEE_REPO
         )
     } else {
         format!(
-            "https://gitee.com/api/v5/repos/{}/{}/releases?access_token={}&per_page=5",
+            "https://gitee.com/api/v5/repos/{}/{}/releases?access_token={}&per_page=20",
             GITEE_OWNER, GITEE_REPO, token
         )
     };
@@ -192,15 +244,11 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
         .await
         .map_err(|e| format!("Failed to parse releases JSON: {}", e))?;
 
-    // 按 created_at 倒序，取第一个有效 release
-    let latest = releases
-        .first()
-        .ok_or_else(|| "No releases found".to_string())?;
-
-    let tag = latest["tag_name"]
-        .as_str()
-        .ok_or_else(|| "Missing tag_name".to_string())?
-        .to_string();
+    // 取版本号最高的 release，并判断它是否比当前版本新。
+    // 注意：Gitee /releases 列表并非按创建时间倒序（旧版在前，见 pick_latest_release 注释），
+    // 直接取 first() 会永远拿到最旧的版本 → 更新检查形同虚设。
+    let (latest, tag, update_available) = decide_update(current_version, &releases)
+        .ok_or_else(|| "No valid releases found".to_string())?;
 
     let release_url = latest["html_url"]
         .as_str()
@@ -245,8 +293,6 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
             cli_zip_size = size;
         }
     }
-
-    let update_available = is_newer(current_version, &tag);
 
     Ok(UpdateCheckResult {
         current_version: current_version.to_string(),
@@ -1079,5 +1125,82 @@ mod tests {
         assert!(is_newer("1.0.379", "1.0.381"));
         assert!(!is_newer("1.0.380", "1.0.380"));
         assert!(!is_newer("1.0.381", "1.0.380"));
+    }
+
+    #[test]
+    fn test_pick_latest_release_ignores_gitee_order() {
+        // 复现 Gitee /releases 的真实返回顺序：旧版在前、新版在后
+        // （v1.0.430 @15:32:30 排在 v1.0.431 @20:40:22 前面）
+        let releases: Vec<serde_json::Value> = vec![
+            serde_json::json!({"tag_name": "v1.0.430", "created_at": "2026-10-05T15:32:30+08:00"}),
+            serde_json::json!({"tag_name": "v1.0.431", "created_at": "2026-10-05T20:40:22+08:00"}),
+        ];
+        let latest = pick_latest_release(&releases).expect("应有 release");
+        assert_eq!(
+            latest["tag_name"].as_str().unwrap(),
+            "v1.0.431",
+            "Gitee 把旧版排在前，也必须选到版本号最高的 v1.0.431"
+        );
+
+        // 乱序 + 三版本：必须稳定选到最大号
+        let mixed: Vec<serde_json::Value> = vec![
+            serde_json::json!({"tag_name": "v1.0.429"}),
+            serde_json::json!({"tag_name": "v1.0.431"}),
+            serde_json::json!({"tag_name": "v1.0.430"}),
+        ];
+        assert_eq!(
+            pick_latest_release(&mixed).unwrap()["tag_name"].as_str().unwrap(),
+            "v1.0.431"
+        );
+
+        // 非版本号的占位 tag 必须被跳过，不能把 "latest" 当版本号
+        let with_placeholder: Vec<serde_json::Value> = vec![
+            serde_json::json!({"tag_name": "latest"}),
+            serde_json::json!({"tag_name": "v1.0.432"}),
+        ];
+        assert_eq!(
+            pick_latest_release(&with_placeholder)
+                .unwrap()["tag_name"]
+                .as_str()
+                .unwrap(),
+            "v1.0.432"
+        );
+
+        // 空列表
+        assert!(pick_latest_release(&[]).is_none());
+    }
+
+    #[test]
+    fn test_decide_update_on_gitee_order() {
+        // 端到端守门：v1.0.430 用户（installed 430）在 Gitee 返回 [430, 431] 的顺序下，
+        // 必须得到 latest=v1.0.431 + update_available=true。
+        // 修复前取 first() → latest=v1.0.430 + update_available=false → 永远提示「已是最新」。
+        let releases: Vec<serde_json::Value> = vec![
+            serde_json::json!({"tag_name": "v1.0.430", "assets": []}),
+            serde_json::json!({
+                "tag_name": "v1.0.431",
+                "html_url": "https://gitee.com/chydroid/cncoder/releases/tag/v1.0.431",
+                "body": "## CnCoder v1.0.431",
+                "assets": [{
+                    "name": "CnCoder_1.0.431_x64-setup.exe",
+                    "browser_download_url": "https://gitee.com/att/0",
+                    "size": 20_773_183u64
+                }]
+            }),
+        ];
+
+        let (_latest, tag, available) = decide_update("1.0.430", &releases).expect("应有有效 release");
+        assert_eq!(tag, "v1.0.431");
+        assert!(available, "v1.0.430 用户必须能看到 v1.0.431 的更新");
+
+        // 已是最新版 → 不提示
+        let (_l, tag2, available2) = decide_update("1.0.431", &releases).unwrap();
+        assert_eq!(tag2, "v1.0.431");
+        assert!(!available2);
+
+        // 落后两版 → 依然只提示最新那版（不能"倒退"到中间的 430）
+        let (_l, tag3, available3) = decide_update("1.0.429", &releases).unwrap();
+        assert_eq!(tag3, "v1.0.431");
+        assert!(available3);
     }
 }

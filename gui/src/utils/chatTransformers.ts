@@ -35,6 +35,15 @@ export type ToolCallDisplayItem = {
   recoverable?: boolean;
   /** 卡片进入 running 状态的时间戳（毫秒），用于前端超时兜底 */
   startedAt?: number;
+  /** v1.0.433：run_subagents_parallel 期间子代理的运行期进度。
+   *  entries 记录每个跑完的子代理（成败 + 一句话摘要），
+   *  action 记录当前还在跑的子代理在做什么（每轮工具调用刷新）。 */
+  subagentProgress?: {
+    entries: Array<{ name: string; success: boolean; detail: string }>;
+    completed: number;
+    total: number;
+    action?: { name: string; action: string };
+  };
 };
 
 export type AskUserKind = "select" | "confirm" | "input" | "editor";
@@ -1076,6 +1085,55 @@ export function appendEvents(
         if (!currentBuilder) currentBuilder = { contentParts: [], reasoningParts: [] };
         currentBuilder.reasoningParts.push(event.content || "");
         break;
+      // v1.0.433：并行子代理运行期进度。后端在整批 run_subagents_parallel 结束前
+      // 不发 tool_call_finished，GUI 侧那张卡片会长时间停在「运行中...」。
+      // 这里把 subagent_progress（某子代理完成）/ subagent_step（某子代理当前动作）
+      // 直接挂载到「run_subagents_parallel」这张仍为 running 的卡片内部，不新增显示项。
+      case "subagent_progress":
+      case "subagent_step": {
+        const subName = event.subagent_name || "";
+        if (!subName) break;
+        const subCompleted = event.subagent_completed;
+        const subTotal = event.subagent_total;
+        const subDetail = event.subagent_detail || "";
+        const subAction = event.subagent_action || "";
+        for (let i = newItems.length - 1; i >= 0; i--) {
+          const it = newItems[i];
+          if (
+            it.type !== "tool_call" ||
+            it.tool_name !== "run_subagents_parallel" ||
+            it.status !== "running"
+          ) {
+            continue;
+          }
+          const prev = (it as ToolCallDisplayItem).subagentProgress;
+          // 「已完成」按子代理名去重（后到的覆盖先到的），避免同一子代理重复上报时列表膨胀；
+          // step 事件只更新当前动作，不往已完成里塞条目。
+          const prevEntries = prev?.entries ?? [];
+          const entries =
+            event.type === "subagent_progress"
+              ? [
+                  ...prevEntries.filter((e) => e.name !== subName),
+                  { name: subName, success: event.subagent_success !== false, detail: subDetail },
+                ].slice(-30)
+              : prevEntries;
+          const completed =
+            typeof subCompleted === "number" ? subCompleted : (prev?.completed ?? 0);
+          const total =
+            typeof subTotal === "number" ? subTotal : (prev?.total ?? (entries.length || 1));
+          newItems[i] = {
+            ...it,
+            subagentProgress: {
+              entries,
+              completed,
+              total,
+              action: subAction ? { name: subName, action: subAction } : prev?.action,
+            },
+          };
+          break;
+        }
+        break;
+      }
       case "tool_call_started": {
         flushStreaming();
         sawToolCall = true;

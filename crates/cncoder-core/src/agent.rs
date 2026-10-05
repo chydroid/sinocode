@@ -1152,6 +1152,43 @@ pub enum AgentStreamEvent {
         elapsed_duration_ms: u64,
     },
 
+    /// 子代理并行批次的**完成**进度（v1.0.433）
+    ///
+    /// `run_subagents_parallel` 整批常跑数分钟，此前前端在这段时间里只有一个
+    /// 「运行中...」的静态卡片，用户看不到任何进展（2026-10-05 会话实证）。
+    /// 子代理每完成一个，后端经 `SubagentManager::progress_callback` 推一条本事件，
+    /// 前端即可实时渲染「3/6 已完成」与每个子代理的成败，不必等全批结束。
+    ///
+    /// 只报进度、不报结论：模型侧仍等批末统一拿到合并结果，本事件不进上下文。
+    SubagentProgress {
+        /// 子代理名（如 `explore-2`）
+        name: String,
+        /// 截至此刻本批已完成数（含本次）
+        completed: usize,
+        /// 本批任务总数
+        total: usize,
+        /// 本个子代理是否成功
+        success: bool,
+        /// 一句话摘要（成功取结论首行 / 失败取错误原因），供前端直接展示
+        detail: String,
+    },
+
+    /// 子代理并行批次的**步骤**进度（v1.0.433）
+    ///
+    /// 与 `SubagentProgress` 的区别：这条在子代理**运行期间**、每轮工具调用后上报，
+    /// 回答"它现在在干什么"；前者只在子代理结束后上报一次。
+    /// 前端据此显示「explore-2：正在 read_file …」这类逐轮进展。
+    SubagentStep {
+        /// 子代理名（如 `explore-2`）
+        name: String,
+        /// 截至此刻全批已完成数（供前端算整体进度）
+        completed: usize,
+        /// 本批任务总数
+        total: usize,
+        /// 该子代理当前在做的动作描述（如 `read_file xxx.rs`）
+        action: String,
+    },
+
     /// 流式心跳事件（借鉴 jcode `StreamKeepalive`）
     ///
     /// 在流式推理期间定期发送，让客户端知道连接仍然活跃（即使模型尚未输出新 token）。
@@ -1177,6 +1214,12 @@ impl AgentStreamEvent {
     /// 反序列化耗时数分钟、UI 假死。剔除它们后，其余事件（用户消息、InferenceComplete 完整
     /// 正文、Thinking 推理、工具调用、任务总结、计划/审查/简化、会话统计、任务步骤等）原样
     /// 保留，体积保持在合理范围，且对话仍结构完整、可读。
+    /// 该事件是否值得持久化到会话文件。
+    ///
+    /// `SubagentProgress` / `SubagentStep` 属于运行期账本：
+    /// 重开会话后 UI 会由 ToolCallFinished 的聚合结果重建，进度事件只是过程噪音
+    /// （且量随「子代理数 × 迭代数」放大），纳入会白白撑大会话 JSON。
+    /// 故与 `Token` / `CommandOutput` 一并剔除，仅服务实时展示。
     pub fn should_persist(&self) -> bool {
         !matches!(
             self,
@@ -1185,6 +1228,8 @@ impl AgentStreamEvent {
                 | AgentStreamEvent::CommandOutput { .. }
                 | AgentStreamEvent::RuleTriggered { .. }
                 | AgentStreamEvent::StreamKeepalive { .. }
+                | AgentStreamEvent::SubagentProgress { .. }
+                | AgentStreamEvent::SubagentStep { .. }
         )
     }
 }
@@ -20159,13 +20204,83 @@ impl AgentLoop {
         // 调用 execute_parallel 真正并行执行
         // v1.0.325：传入父会话路由器——此前子代理用启动期捕获的默认 provider，
         // 丢失 cookie 等鉴权，导致全部 401 失败。
+        // v1.0.433：把子代理的运行期进展接进事件流。
+        //
+        // 此前 `run_subagents_parallel` 在整批结束前不发任何事件，前端只剩一张
+        // 「运行中...」的静态卡片。这里挂两个回调：
+        // - progress：子代理**跑完**时上报（name/成败/全批完成数）
+        // - step：子代理**每轮**上报它在做什么（回答"现在卡在哪"）
+        // 两者都只喂前端，不进模型上下文（should_persist=false），零成本回流。
+        // manager 是 Arc（共享给 GUI/多轮 agent），无法直接取 &mut。
+        // 先 clone 出一个独占 Arc：`Arc::get_mut` 拿 &mut 装上回调，再用它执行——
+        // `derive_with_router` 是深拷贝（会把回调一并复制过去），故回调必然生效，
+        // 且父 manager 的回调状态不受影响（v1.0.433）。
+        let mut owned_manager = Arc::clone(manager);
+        {
+            use crate::subagent::{SubagentProgressCallback, SubagentStepCallback};
+            let tx = self.event_tx.clone();
+            let tx_step = tx.clone();
+            // 理论上刚 clone 出来 refcount 必为 1；真拿不到 &mut 也不能中断执行，
+            // 只是这批进度事件不会上报（其余逻辑与结果照旧）。
+            if let Some(owned) = Arc::get_mut(&mut owned_manager) {
+            owned.set_progress_callback(Some(Arc::new(move |e: crate::subagent::SubagentProgressEvent| {
+                let detail = if e.success {
+                    let head = e.result.output.trim().lines().next().unwrap_or("").trim();
+                    if head.is_empty() {
+                        format!("完成（{} 次迭代，{} token）", e.result.iterations, e.result.output_tokens_used)
+                    } else {
+                        // 结论可能很长，前端只展示首行，这里先截 120 字避免事件膨胀
+                        let head = head.chars().take(120).collect::<String>();
+                        format!("{}（{} 次迭代）", head, e.result.iterations)
+                    }
+                } else {
+                    format!(
+                        "失败：{}",
+                        e.result
+                            .output
+                            .trim()
+                            .lines()
+                            .next()
+                            .unwrap_or("未知原因")
+                            .chars()
+                            .take(120)
+                            .collect::<String>()
+                    )
+                };
+                let _ = tx.try_send(AgentStreamEvent::SubagentProgress {
+                    name: e.name,
+                    completed: e.completed,
+                    total: e.total,
+                    success: e.success,
+                    detail,
+                });
+            }) as SubagentProgressCallback));
+            let total_for_step = task_count;
+            owned.set_step_callback(Some(Arc::new(move |e: crate::subagent::SubagentStepEvent| {
+                let action = if e.target.is_empty() {
+                    e.tool.clone()
+                } else {
+                    format!("{} {}", e.tool, e.target)
+                };
+                let _ = tx_step.try_send(AgentStreamEvent::SubagentStep {
+                    name: e.name,
+                    completed: e.completed_before,
+                    total: total_for_step,
+                    action,
+                });
+            }) as SubagentStepCallback));
+            } else {
+                warn!("子代理管理器被其它持有者共享，本次并行批次的进度事件未接线（不影响执行）");
+            }
+        }
+
         // v1.0.410：整批前后触发 SubagentStart/Stop 生命周期 hook（Observer）
         self.notify_lifecycle_hook(
             HookEvent::SubagentStart,
             Some("run_subagents_parallel"),
         )
         .await;
-        let parallel_outcome = match manager
+        let parallel_outcome = match owned_manager
             .execute_parallel_with_router(configs, self.router.clone())
             .await
         {

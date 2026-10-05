@@ -1691,6 +1691,12 @@ const MessageItem = memo(
                 <FiCpu className={`w-3 h-3 ${item.status === "error" ? (selfCorrected ? "text-success" : softRecoverable ? "text-text-tertiary" : "text-error") : item.status === "success" ? "text-success" : item.status === "interrupted" ? "text-text-tertiary" : "text-warning"}`} />
                 <span className={`font-mono ${item.status === "error" ? (selfCorrected || softRecoverable ? "text-text-secondary" : "text-error") : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
                 {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
+                {/* v1.0.433：并行子代理跑完一个就报一个数，别再只剩一句「运行中...」 */}
+                {item.status === "running" && item.subagentProgress && item.subagentProgress.total > 0 && (
+                  <span className="text-accent subtle-pulse">
+                    {t("chat.tool.subagent_progress")} {item.subagentProgress.completed}/{item.subagentProgress.total}
+                  </span>
+                )}
                 {item.status === "success" && <span className="text-success">{t("chat.tool.success")}</span>}
                 {item.status === "error" &&
                   !selfCorrected &&
@@ -1719,6 +1725,38 @@ const MessageItem = memo(
                 <div className={`px-3 py-1.5 text-xs border-t whitespace-pre-wrap break-words ${softRecoverable ? "border-border text-text-secondary" : "border-error/20 text-error/90"}`}>
                   <span className="font-medium mr-1">{t("chat.tool.error_reason")}</span>
                   {displayReason}
+                </div>
+              )}
+              {/* v1.0.433：子代理运行期明细——「谁在干什么 / 谁跑完了 / 谁失败了」 */}
+              {item.status === "running" && item.subagentProgress && (
+                <div className="px-3 py-1.5 border-t border-border text-xs space-y-0.5">
+                  {item.subagentProgress.action && item.subagentProgress.action.action && (
+                    <div className="text-text-tertiary truncate flex items-center gap-1">
+                      <FiLoader className="w-3 h-3 shrink-0 animate-spin" />
+                      <span>{item.subagentProgress.action.name}</span>
+                      <span className="truncate">{item.subagentProgress.action.action}</span>
+                    </div>
+                  )}
+                  {item.subagentProgress.entries.length > 0 && (
+                    <div className="space-y-0.5">
+                      <div className="text-text-tertiary">{t("chat.tool.subagent_done")}：</div>
+                      {item.subagentProgress.entries.map((e, i) => (
+                        <div key={`${e.name}-${i}`} className="flex items-start gap-1 min-w-0">
+                          {e.success ? (
+                            <FiCheck className="w-3 h-3 shrink-0 mt-0.5 text-success" />
+                          ) : (
+                            <FiX className="w-3 h-3 shrink-0 mt-0.5 text-error" />
+                          )}
+                          <span className={e.success ? "text-text-secondary" : "text-error/90"}>
+                            {e.name}
+                          </span>
+                          {e.detail && (
+                            <span className="text-text-tertiary truncate min-w-0">{e.detail}</span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
               {isExpanded && (

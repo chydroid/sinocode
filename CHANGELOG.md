@@ -1,3 +1,125 @@
+## [1.0.433] — 2026-10-05
+
+### 1. `edit_file` 反复失败：报错只说「0 处匹配」，模型无从自查
+
+用户反馈在 v1.0.431 上某个任务里 `edit_file` 连续 7 次全失败，最后被
+「相同参数重复调用 3 次」的 Doom Loop 拦截。**工具本身没坏**——匹配的 3 档
+（逐字精确 / EOL 容错 / 整行 trim 容错）确实都命中 0 处，真正的问题在报错信息。
+
+#### 根因：上下文压缩后模型重建的 `old_str` 逐字失真，旧报错不含定位线索
+
+真实事故文件 `frontend/lib/screens/register_screen.dart`：第 70 行是
+`    } finally {`（带缩进），第 53 行是 `    } catch (e, stackTrace) {`。
+压缩上下文后模型重建的 `old_str` 变成 `} finally {`（丢缩进）和 `} catch (e)`（漏
+`stackTrace`），首行就对不上 → 三档全落空。旧错误只输出一句
+「未找到 old_str（0 处匹配）」，模型既不知道**文件里真实的行号与内容**，也不知道
+自己写的哪一行不一致，只能盲试重试 → 撞 Doom Loop。
+
+#### 修复：`nearest_mismatch_hint`——用锚点偏移投票定位「最接近位置」并列出差异行
+
+1. 对每对「`old_str` 第 j 行 ≡ 文件第 i 行（trim 后相等）」给偏移 `d = i + shift - j`
+   投票，取票最多的 `d` 反推窗口起点（朴素滑窗会偏 1 行，锚点投票稳定命中）；
+2. 输出**真实文件行号 + 带行号预览**（≤20 行，超出提示省略）；
+3. 输出**不一致行对照**（最多 5 组：`old_str 第 j 行 … ≠ 文件第 i 行 …`），
+   例如明确告诉模型「7 行 trim 后逐字一致，但你写的是 `} finally {`，文件里是
+   `    } finally {`」；
+4. 零锚点命中时**不编造**，直接返回空（不加噪音）。
+
+模型拿到真实行号与差异，一次即可自查修正，不必盲试。
+
+#### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| 新增 `crates/cncoder-tools/tests/edit_mismatch_diagnosis.rs` | 5 passed（复刻 CRLF Dart 事故 / 单行差异 / 完全无关 / 零锚点不编造 / 边界输入） |
+| 变异验证（提示函数退回空串） | `reports_nearest_and_diff`、`single_line_diff` 正确变红，还原后 5 passed |
+
+### 2. 并行子代理运行过程不可见：整批结束前不发任何事件
+
+`run_subagents_parallel` 此前只在批次开始/结束各发一次事件，GUI 上就是一张长时间
+「运行中...」的静态卡片。后端其实早有 `progress_callback` / `step_callback`（仅测试用、
+未接线），本版把它们接进事件流：
+
+- 新增 `SubagentProgress`（某子代理跑完：成败 + 全批完成数 + 结论首行 120 字）
+  与 `SubagentStep`（某子代理每轮：当前动作如 `read_file main.go`）两个轻事件；
+- 两者 `should_persist() == false`，只喂前端、不进模型上下文、不落盘，零成本回流；
+- 前端 `ToolCallDisplayItem` 新增 `subagentProgress`，进度**挂在工具卡片内部**
+  （不新增消息、不改对话结构）：标题`并行子代理进度 3/8`，展开后列「已完成」条目
+  （按子代理名去重、最多 30 条）与当前动作（子代理名 + 工具）；
+- CLI 同步输出「✅ 子代理 X 完成 3/8 — …」，`--verbose` 下额外打印每轮动作；
+- 三个宿主（core / cli / gui）都补了穷尽匹配，编译 0 error 0 warning。
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo test --workspace --all-targets` | 全绿（含 5 条 edit_file 诊断新用例、494 条 core 用例） |
+| `npx tsc --noEmit` | 0 error |
+| `npx vitest run`（GUI） | 22 文件 / 327 用例全绿（含 3 条子代理进度挂载新用例） |
+| 变异验证（前端挂载条件改坏工具名） | 2 红，还原后全绿 |
+
+## [1.0.432] — 2026-10-05
+
+### 修复「检查更新永远查不到新版」：release 选版本取错
+
+用户反馈「设置 → 更新 → 检查更新」查不到 v1.0.431。排查结论：**与 release
+名字无关**（release 名 `CnCoder v1.0.431`、tag `v1.0.431` 都正确），
+而是更新检查**取错了 release**。
+
+#### 1. 根因：Gitee `/releases` 不是按创建时间倒序，`first()` 取到的是最旧的
+
+实测 `GET /releases/chydroid/cncoder/releases?per_page=5`：
+
+```text
+[0] v1.0.430  created_at=2026-10-05T15:32:30   ← 更早，却排在第 0 位
+[1] v1.0.431  created_at=2026-10-05T20:40:22   ← 更新，却排在第 1 位
+```
+
+即「旧版在前、新版在后」。而 `check_update` 里写的是 `releases.first()`，
+拿到的永远是列表里**最旧的** release：用户装了 v1.0.430 时，
+`is_newer("1.0.430", "v1.0.430")` 为 `false` → **永远提示「已是最新」**。
+这也解释了为什么 v1.0.430 那次"看起来能更新"（当时 `first()` 恰好是更新的
+版本），到 431 就露馅了。
+
+修复：新增 `pick_latest_release()`（自己比较版本号取最大者，不依赖接口排序），
+并抽出纯函数 `decide_update()` 便于单测；`per_page` 5 → 20，避免历史 release
+变多时最新版掉出窗口。
+
+#### 2. CLI 的更新检查从未工作过：更新源指向 GitHub，而 release 在 Gitee
+
+`crates/cncoder-cli/src/updater.rs` 的 `check_for_updates` 查的是
+`api.github.com/repos/cncoder-community/cncoder/releases/latest` —— 该仓库
+`releases/latest` 恒返回 **404**，而该函数遇到非 2xx 直接 `Ok(None)`（静默），
+所以 `cncoder --check-update` / `--auto-update` 一直是死的。
+现改为查 Gitee（可选读 `GITEE_TOKEN`，与 GUI 侧同一仓库）。
+
+#### 3. 顺带修掉 CLI 侧 `compare_versions_simple` 的 `v` 前缀解析错位
+
+不 trim 前导 `v` 时，tag `v1.0.430` 按 `.` 切分后首段 `v1` 解析失败被丢弃，
+变成 `[0, 430]`（丢掉 major=1），与 `v1.0.431` → `[0, 431]` 比较必然错位，
+实测 `compare_versions_simple("v1.0.430", "v1.0.431")` 返回 **false**。
+函数内已补 `trim_start_matches('v')`。
+
+#### 4. 修掉一处 flaky 测试：`power_inhibit::tests::test_restart_replaces_old`
+
+5 个 power_inhibit 测试共享进程级全局 `GUARD` 且并行执行，
+`test_restart_replaces_old` 会在断言前被别的测试替换掉守卫 reason、或中途
+被 `stop()` 清空 → 随机变红。已加模块内互斥锁串行化（含
+`test_disable_via_env` 改进程级环境变量的干扰）。
+
+#### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo test -p cncoder-gui --lib update::` | 4 passed / 0 failed（含新 2 条） |
+| `cargo test -p cncoder-cli --bins updater::` | 20 passed / 0 failed（含新 1 条） |
+| `cargo test -p cncoder-core -p cncoder-tools` ×2 | 全绿、两次稳定（flaky 已根除） |
+| `cargo check -p cncoder-cli --all-targets` | 0 error / 0 warning |
+| 变异验证 ×2（GUI / CLI 各退回 `first()`） | 均正确变红 |
+
+新增守门测试：`test_pick_latest_release_ignores_gitee_order`、
+`test_decide_update_on_gitee_order`（复现 Gitee 真实返回顺序）。
+
 ## [1.0.431] — 2026-10-05
 
 ### 死代码清理：删除 tool_cache.rs + 修复 2 条长期悬红测试

@@ -42,6 +42,9 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     | "session_stats"
     | "stream_keepalive"
     | "task_steps"
+    // v1.0.433：并行子代理运行期进度（progress 报完成、step 报当前动作）
+    | "subagent_progress"
+    | "subagent_step"
     | "error"
     | "warning"
     | "done";
@@ -170,7 +173,10 @@ export function useAgent() {
     const contentTypes: AgentStreamEvent["type"][] = [
       "user", "token", "thinking", "system", "command_output", 
       "compaction", "iteration_progress", "state_changed", 
-      "inference_complete", "error", "warning"
+      "inference_complete", "error", "warning",
+      // v1.0.433：子代理进度/步骤事件无 content，但必须放行——它们在
+      // contentTypes 之外的分支，放行后才会进 pendingRef 待 flush。
+      "subagent_progress", "subagent_step",
     ];
     if (contentTypes.includes(ev.type) && !(ev.content || "").trim()) {
       return;
@@ -253,6 +259,13 @@ export function useAgent() {
           dimension: agentEvent.data?.dimension,
           score: agentEvent.data?.score,
           issue_count: agentEvent.data?.issue_count,
+          // v1.0.433：并行子代理运行期进度（progress 报完成、step 报当前动作）
+          subagent_name: agentEvent.data?.name,
+          subagent_completed: agentEvent.data?.completed,
+          subagent_total: agentEvent.data?.total,
+          subagent_success: agentEvent.data?.success,
+          subagent_detail: agentEvent.data?.detail,
+          subagent_action: agentEvent.data?.action,
         };
 
         switch (agentEvent.event_type) {
@@ -269,6 +282,11 @@ export function useAgent() {
             push(streamEvent);
             break;
           case "tool_call_started":
+            push(streamEvent);
+            break;
+          // v1.0.433：子代理进度/步骤只更新卡片内部状态，不新增显示项
+          case "subagent_progress":
+          case "subagent_step":
             push(streamEvent);
             break;
           case "tool_call_finished":

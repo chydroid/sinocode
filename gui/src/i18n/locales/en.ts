@@ -56,6 +56,8 @@ const en: TranslationDict = {
 
   // Tool calls
   "chat.tool.running": "Running...",
+  "chat.tool.subagent_progress": "Parallel subagents",
+  "chat.tool.subagent_done": "Done",
   "chat.tool.success": "Done",
   "chat.tool.error": "Failed",
   "chat.tool.error_reason": "Failure reason: ",

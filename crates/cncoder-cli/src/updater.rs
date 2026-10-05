@@ -329,9 +329,22 @@ fn parse_semver(version: &str) -> Option<(u32, u32, u32, Option<String>)> {
 }
 
 /// 简单的版本比较（按数字部分逐段比较）
+///
+/// 注意：`latest` / `current` 可能是形如 `v1.0.430` 的 tag，必须先去掉前导 `v` 再按
+/// `.` 切分解析 —— 否则首段 `v1` 会因解析失败被 `filter_map` 丢弃，`v1.0.430`
+/// 被当成 `[0, 430]`（丢掉 major=1）而 `1.0.430` 是 `[1, 0, 430]`，两者比较会错位
+/// （实测 `compare_versions_simple("v1.0.430", "v1.0.431")` 返回 **false**）。
 fn compare_versions_simple(latest: &str, current: &str) -> bool {
-    let latest_parts: Vec<u32> = latest.split('.').filter_map(|s| s.parse().ok()).collect();
-    let current_parts: Vec<u32> = current.split('.').filter_map(|s| s.parse().ok()).collect();
+    let latest_parts: Vec<u32> = latest
+        .trim_start_matches('v')
+        .split('.')
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    let current_parts: Vec<u32> = current
+        .trim_start_matches('v')
+        .split('.')
+        .filter_map(|s| s.parse().ok())
+        .collect();
 
     let max_len = latest_parts.len().max(current_parts.len());
     let mut latest_extended = latest_parts.clone();
@@ -362,10 +375,34 @@ fn compare_versions_simple(latest: &str, current: &str) -> bool {
 
 /// 检查更新
 ///
-/// 从 GitHub API 获取最新 release，与当前版本比较。
+/// 从 **Gitee** API 获取最新 release，与当前版本比较。
 /// 如果有新版本返回 Some(ReleaseInfo)，否则返回 None。
+///
+/// ## 为什么不是 GitHub
+///
+/// 更新源仓库（与 GUI 侧 `gui/src-tauri/src/update.rs` 保持一致）
+const GITEE_OWNER: &str = "chydroid";
+const GITEE_REPO: &str = "cncoder";
+
+/// 我们的 release 只发在 Gitee（`chydroid/cncoder`）。此处曾指向
+/// `api.github.com/repos/cncoder-community/cncoder/releases/latest`，
+/// 该仓库 `releases/latest` 恒返回 404，而本函数遇到非 2xx 直接
+/// `Ok(None)`（静默）→ CLI 的 `--check-update` / `--auto-update`
+/// 从未真正工作过。改回 Gitee。
 pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<ReleaseInfo>> {
-    let url = "https://api.github.com/repos/cncoder-community/cncoder/releases/latest";
+    // access_token 可选，公开仓库不加也能查（但有限速）
+    let token = std::env::var("GITEE_TOKEN").unwrap_or_default();
+    let url = if token.is_empty() {
+        format!(
+            "https://gitee.com/api/v5/repos/{}/{}/releases?per_page=20",
+            GITEE_OWNER, GITEE_REPO
+        )
+    } else {
+        format!(
+            "https://gitee.com/api/v5/repos/{}/{}/releases?access_token={}&per_page=20",
+            GITEE_OWNER, GITEE_REPO, token
+        )
+    };
     let client = reqwest::Client::builder()
         .user_agent("cncoder")
         .timeout(std::time::Duration::from_secs(30))
@@ -379,12 +416,18 @@ pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<R
                 return Ok(None);
             }
 
-            let release: serde_json::Value = match resp.json().await {
+            let releases: Vec<serde_json::Value> = match resp.json().await {
                 Ok(v) => v,
                 Err(e) => {
-                    tracing::debug!("更新检查: GitHub API 响应 JSON 解析失败: {}", e);
+                    tracing::debug!("更新检查: Gitee API 响应 JSON 解析失败: {}", e);
                     return Ok(None);
                 }
+            };
+
+            // Gitee /releases 不是按创建时间倒序（实测 v1.0.430 排在 v1.0.431 前面），
+            // 因此不取 first()，改为自己挑版本号最高的那个。
+            let Some(release) = pick_latest_release(&releases) else {
+                return Ok(None);
             };
 
             let latest_version = release["tag_name"]
@@ -431,6 +474,34 @@ pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<R
             Ok(None)
         }
     }
+}
+
+/// 从 release 列表中挑出**版本号最高**的那个（纯函数，便于单测）。
+///
+/// Gitee `GET /releases` 返回顺序是「旧版在前、新版在后」，直接取 `first()`
+/// 会拿到最旧的 release —— 见 `check_for_updates` 注释。这里不依赖接口排序。
+fn pick_latest_release(releases: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    let mut best: Option<&serde_json::Value> = None;
+    for r in releases {
+        let tag = r["tag_name"].as_str().unwrap_or("");
+        // 非版本号占位 tag（如 "latest"）跳过
+        if tag.trim_start_matches('v').split('.').count() < 2 {
+            continue;
+        }
+        // 注意参数顺序：compare_versions_simple(latest, current) 判断前者是否更新，
+        // 这里要判断「新 tag 比当前 best 更新」，所以 (tag, best_tag)。
+        let is_better = match best {
+            None => true,
+            Some(b) => compare_versions_simple(
+                tag,
+                b["tag_name"].as_str().unwrap_or(""),
+            ),
+        };
+        if is_better {
+            best = Some(r);
+        }
+    }
+    best
 }
 
 /// 检查更新（使用自定义 URL）
@@ -1249,6 +1320,48 @@ mod tests {
 
         // 验证失败
         assert!(verify_sha256_file(&file_path, "deadbeef").is_err());
+    }
+
+    #[test]
+    fn test_pick_latest_release_ignores_gitee_order() {
+        // 复现 Gitee /releases 的真实顺序：v1.0.430 排在 v1.0.431 前面
+        let releases: Vec<serde_json::Value> = vec![
+            serde_json::json!({"tag_name": "v1.0.430", "created_at": "2026-10-05T15:32:30+08:00"}),
+            serde_json::json!({"tag_name": "v1.0.431", "created_at": "2026-10-05T20:40:22+08:00"}),
+        ];
+        let latest = pick_latest_release(&releases).expect("应有 release");
+        assert_eq!(latest["tag_name"].as_str().unwrap(), "v1.0.431");
+
+        // 乱序 + 三版本
+        let mixed: Vec<serde_json::Value> = vec![
+            serde_json::json!({"tag_name": "v1.0.429"}),
+            serde_json::json!({"tag_name": "v1.0.431"}),
+            serde_json::json!({"tag_name": "v1.0.430"}),
+        ];
+        assert_eq!(
+            pick_latest_release(&mixed).unwrap()["tag_name"].as_str().unwrap(),
+            "v1.0.431"
+        );
+
+        // compare_versions_simple 必须能吃带 "v" 前缀的 tag
+        // （回归：修前 v1.0.430 vs v1.0.431 会返回 false，因为 "v1" 被丢弃）
+        assert!(compare_versions_simple("v1.0.431", "v1.0.430"));
+        assert!(!compare_versions_simple("v1.0.430", "v1.0.431"));
+        assert!(compare_versions_simple("1.0.431", "1.0.430"));
+
+        // 占位 tag 跳过；空列表
+        let with_placeholder: Vec<serde_json::Value> = vec![
+            serde_json::json!({"tag_name": "latest"}),
+            serde_json::json!({"tag_name": "v1.0.432"}),
+        ];
+        assert_eq!(
+            pick_latest_release(&with_placeholder)
+                .unwrap()["tag_name"]
+                .as_str()
+                .unwrap(),
+            "v1.0.432"
+        );
+        assert!(pick_latest_release(&[]).is_none());
     }
 
     #[test]

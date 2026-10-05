@@ -6841,6 +6841,12 @@ async fn execute_edit_file(
                 msg.push_str(&format!("\nstart_line={} 附近内容:\n{}", sl, win));
             }
         }
+        // v1.0.433：补「最接近位置 + 差异行」诊断。旧版只说 0 匹配，模型无从自查，
+        // 会反复用错 old_str 重试直到被 Doom Loop 拦截（2026-10-05 真实事故）。
+        let hint = nearest_mismatch_hint(&content, old_str);
+        if !hint.is_empty() {
+            msg.push_str(&hint);
+        }
         return Err(ToolError::ExecutionFailed {
             tool: "edit_file".to_string(),
             message: msg,
@@ -7527,6 +7533,152 @@ fn adapt_eol(s: &str, crlf: bool) -> String {
     } else {
         lf
     }
+}
+
+/// 0 匹配时的「最接近位置 + 差异行」诊断（v1.0.433）
+///
+/// # 为什么必须有（2026-10-05 真实事故）
+///
+/// 会话实证：上下文压缩（Compaction）之后，模型重建的 `old_str` 会出现个别行
+/// 失真——常见形态是**首行丢缩进**（`} finally {` 而非 `    } finally {`）
+/// 或**括号/参数被改写**（`catch (e)` 而非 `catch (e, stackTrace)`）。
+/// 此时精确匹配、EOL 容错、整行容错三档全部落空，旧提示只有一句
+/// 「未找到 old_str（0 处匹配）」，模型既不知道文件真实长相、也不知道自己
+/// 哪一行抄错，于是同参数重试 6 次直到被 Doom Loop 拦截，任务卡死。
+///
+/// 本函数做一次「行级 trim 滑窗」：
+/// 1. 在文件里找与 `old_str` 行集合**最像**的连续窗口（按 trim 后相等的行数打分）；
+/// 2. 回报该窗口的真实行号区间与真实内容（带行号）；
+/// 3. 逐行比出第一个不一致，明确写出「old_str 第 j 行 ≠ 文件第 i 行」。
+///
+/// 模型据此一次就能自查修正，不必再盲试。只提示、不自动替换——位置有歧义时
+/// 宁可失败，也不做静默的猜测性修改。
+fn nearest_mismatch_hint(content: &str, old_str: &str) -> String {
+    let old_lines: Vec<&str> = old_str.lines().collect();
+    let file_lines: Vec<&str> = content.lines().collect();
+    if old_lines.is_empty() {
+        return String::new();
+    }
+    let n = old_lines.len();
+
+    // 文件比 old_str 还短（或仅由空行构成）：无处可比对，退化为首行锚点预览
+    if file_lines.len() < n || content.trim().is_empty() {
+        return String::new();
+    }
+
+    // 锚点投票（而非朴素滑窗）：对每一对「old 第 j 行 ≡ 文件第 i 行（trim 后相等）」
+    // 给偏移 d = i - j 投一票，得票最多的 d 即整体最贴合的对齐方式。
+    // 朴素滑窗在 old_str 首行就失真时会被带偏（实测事故里窗口起点错 1 行），
+    // 投票法按"全段联合最优"对齐，能把窗口钉在真正那一段上。
+    let shift = n;
+    let len = shift + file_lines.len() + 1;
+    let mut votes = vec![0usize; len];
+    let mut anchor: Vec<(usize, usize)> = vec![(0usize, 0usize); len];
+    for (j, ol) in old_lines.iter().enumerate() {
+        let ot = ol.trim();
+        if ot.is_empty() {
+            continue;
+        }
+        for (i, fl) in file_lines.iter().enumerate() {
+            if fl.trim() != ot {
+                continue;
+            }
+            let d = i + shift - j;
+            if d < len {
+                votes[d] += 1;
+                if anchor[d] == (0, 0) {
+                    anchor[d] = (i, j);
+                }
+            }
+        }
+    }
+    let mut best_d = 0usize;
+    let mut best_score = 0usize;
+    for d in 0..len {
+        if votes[d] > best_score {
+            best_score = votes[d];
+            best_d = d;
+        }
+    }
+    let (anchor_i, anchor_j) = anchor[best_d];
+    let best_i = anchor_i.saturating_sub(anchor_j);
+
+    // 打分门槛：连 trim 后都没一行对得上，说明完全不是同一段——
+    // 退回用 old_str 首个非空行当锚点，只给附近内容，避免误导。
+    let anchor_hit = if best_score == 0 {
+        old_lines
+            .iter()
+            .filter_map(|l| {
+                let t = l.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    file_lines
+                        .iter()
+                        .position(|fl| fl.trim() == t)
+                        .map(|p| (l, p))
+                }
+            })
+            .min_by_key(|(_, p)| *p)
+            .map(|(l, p)| (l.to_string(), p))
+    } else {
+        None
+    };
+
+    if best_score == 0 {
+        let (needle, pos) = match anchor_hit {
+            Some(v) => v,
+            None => return String::new(),
+        };
+        let radius = 5usize;
+        let start = pos.saturating_sub(radius);
+        let end = (pos + radius).min(file_lines.len().saturating_sub(1));
+        let mut out = format!(
+            "\n【最接近位置】old_str 中没有一行与文件逐字（trim 后）相等，文件第 {} 行最像该片段：\n",
+            pos + 1
+        );
+        out.push_str(&format!("  old_str 起首行为: {:?}\n", needle.trim()));
+        for k in start..=end {
+            let _ = &needle;
+            out.push_str(&format!("  {}: {}\n", k + 1, file_lines[k]));
+        }
+        return out;
+    }
+
+    let mut out = format!(
+        "\n【最接近位置】文件第 {}–{} 行（old_str 有 {}/{} 行 trim 后逐字一致）：\n",
+        best_i + 1,
+        best_i + n,
+        best_score,
+        n
+    );
+    // 真实内容预览（最多 20 行，避免刷屏）
+    let preview_len = n.min(20);
+    for j in 0..preview_len {
+        out.push_str(&format!("  {}: {}\n", best_i + j + 1, file_lines[best_i + j]));
+    }
+    if n > preview_len {
+        out.push_str(&format!("  ...（还有 {} 行未展示）\n", n - preview_len));
+    }
+    // 差异行：最多列 5 个
+    let diffs: Vec<(usize, &str, &str)> = (0..n)
+        .filter(|&j| file_lines[best_i + j].trim() != old_lines[j].trim())
+        .take(5)
+        .map(|j| (j + 1, old_lines[j], file_lines[best_i + j]))
+        .collect();
+    if !diffs.is_empty() {
+        out.push_str("【不一致行】对照修正后重试：\n");
+        for (oj, model_line, file_line) in diffs {
+            out.push_str(&format!(
+                "  old_str 第 {} 行 {:?}\n     ≠ 文件第 {} 行 {:?}\n",
+                oj,
+                model_line.trim(),
+                best_i + oj,
+                file_line.trim()
+            ));
+        }
+    }
+    out
 }
 
 /// 多匹配报错：列出命中行号

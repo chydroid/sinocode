@@ -313,6 +313,15 @@ export interface AgentStreamEvent {
   issue_count?: number;
   // ReviewSummary（v1.0.410）：auto_review 全部维度完成后的 Markdown 小结
   markdown?: string;
+  // SubagentProgress / SubagentStep（v1.0.433）：并行子代理的运行期进度，
+  // 让 run_subagents_parallel 在整批结束前也能看到「谁跑完了 / 谁在干什么」，
+  // 而不是一直挂着一张「运行中...」的静态卡片。
+  subagent_name?: string;
+  subagent_completed?: number;
+  subagent_total?: number;
+  subagent_success?: boolean;
+  subagent_detail?: string;
+  subagent_action?: string;
 }
 
 // 搜索会话请求

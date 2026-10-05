@@ -54,6 +54,8 @@ const zhCN = {
 
   // 工具调用
   "chat.tool.running": "运行中...",
+  "chat.tool.subagent_progress": "并行子代理进度",
+  "chat.tool.subagent_done": "已完成",
   "chat.tool.success": "完成",
   "chat.tool.error": "失败",
   "chat.tool.error_reason": "失败原因：",

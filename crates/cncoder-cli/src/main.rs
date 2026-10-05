@@ -1713,6 +1713,26 @@ impl ReplSession {
                     AgentStreamEvent::StreamKeepalive { .. } => {
                         // 流式心跳事件：CLI 无需处理，保持连接活跃即可
                     }
+                    // v1.0.433：并行子代理（run_subagents_parallel）整批结束前不发 ToolCallFinished，
+                    // 否则 CLI 上会出现长时间只有一行「工具调用」的空白。这里把运行期进度也打出来。
+                    AgentStreamEvent::SubagentProgress { name, completed, total, success, detail } => {
+                        let mark = if success { "✅" } else { "❌" };
+                        let tail = if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {}", truncate_str(&detail, 120))
+                        };
+                        println!("\x1b[2m{} 子代理 {} 完成 {}/{}{}\x1b[0m", mark, name, completed, total, tail);
+                    }
+                    AgentStreamEvent::SubagentStep { name, completed, total, action } => {
+                        // 步骤事件频率较高（每子代理每轮一次），仅在 verbose 下展示
+                        if self.verbose {
+                            println!(
+                                "\x1b[2m[子代理] {} 正在执行: {}/{} {}\x1b[0m",
+                                name, completed, total, truncate_str(&action, 120)
+                            );
+                        }
+                    }
                     AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
                         // v1.0.384：run_single 路径现在同时发 ToolCallFinished，
                         // 失败原因统一由 Finished 分支打印一次，此处错误时不再重复输出。

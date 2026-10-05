@@ -2279,3 +2279,102 @@ describe("stampStableIds / 虚拟化稳定身份", () => {
     expect(turn3.items[turn3.items.length - 1].type).toBe("task_summary");
   });
 });
+
+// ============================================================================
+// v1.0.433 并行子代理运行期进度挂载
+// ============================================================================
+
+const makeSubEvent = (
+  type: "subagent_progress" | "subagent_step",
+  p: {
+    name: string;
+    completed?: number;
+    total?: number;
+    success?: boolean;
+    detail?: string;
+    action?: string;
+  }
+): AgentStreamEvent =>
+  ({
+    type,
+    subagent_name: p.name,
+    subagent_completed: p.completed,
+    subagent_total: p.total,
+    subagent_success: p.success,
+    subagent_detail: p.detail,
+    subagent_action: p.action,
+  }) as AgentStreamEvent;
+
+describe("v1.0.433 子代理进度挂载到运行中的 run_subagents_parallel 卡片", () => {
+  it("step 记动作、progress 记完成，且不新增显示项", () => {
+    const toolIdx = new Map<string, number>();
+    const turn = appendEvents([], null, toolIdx, [
+      makeEvent({ type: "user", content: "并行调研" }),
+      makeEvent({ type: "tool_call_started", tool_name: "run_subagents_parallel", call_id: "c1" }),
+    ]);
+    const out = appendEvents(turn.items, null, toolIdx, [
+      makeSubEvent("subagent_step", { name: "调研A", action: "read_file main.go", total: 3 }),
+      makeSubEvent("subagent_progress", {
+        name: "调研A",
+        completed: 1,
+        total: 3,
+        success: true,
+        detail: "完成 main.go",
+      }),
+      makeSubEvent("subagent_step", { name: "调研B", action: "grep TODO", total: 3 }),
+    ]);
+
+    // 不新增显示项：仍是 user + 一张工具卡片
+    expect(out.items.length).toBe(2);
+    const card: any = out.items[1];
+    expect(card.type).toBe("tool_call");
+    expect(card.status).toBe("running");
+    const prog = card.subagentProgress;
+    expect(prog).toBeTruthy();
+    expect(prog.total).toBe(3);
+    expect(prog.completed).toBe(1);
+    // 只有 1 次 progress（A）；step 不进已完成列表
+    expect(prog.entries.length).toBe(1);
+    expect(prog.entries[0]).toMatchObject({ name: "调研A", success: true, detail: "完成 main.go" });
+    expect(prog.action).toMatchObject({ name: "调研B", action: "grep TODO" });
+  });
+
+  it("progress 事件补齐 completed；超过 30 条时只保留最近 30 条", () => {
+    const toolIdx = new Map<string, number>();
+    const turn = appendEvents([], null, toolIdx, [
+      makeEvent({ type: "tool_call_started", tool_name: "run_subagents_parallel", call_id: "c1" }),
+    ]);
+    const events: AgentStreamEvent[] = [];
+    for (let i = 0; i < 40; i++) {
+      events.push(
+        makeSubEvent("subagent_progress", {
+          name: "子代理" + i,
+          completed: i + 1,
+          total: 40,
+          success: i % 2 === 0,
+          detail: "第" + (i + 1) + "个完成",
+        })
+      );
+    }
+    const out = appendEvents(turn.items, null, toolIdx, events);
+    const card: any = out.items[0];
+    const prog = card.subagentProgress;
+    expect(prog.completed).toBe(40);
+    expect(prog.total).toBe(40);
+    expect(prog.entries.length).toBe(30);
+    // 保留最近的
+    expect(prog.entries[prog.entries.length - 1].name).toBe("子代理39");
+  });
+
+  it("事件未携带子代理名时不做任何挂载（不误伤其它卡片）", () => {
+    const toolIdx = new Map<string, number>();
+    const turn = appendEvents([], null, toolIdx, [
+      makeEvent({ type: "tool_call_started", tool_name: "read_file", call_id: "r1" }),
+    ]);
+    const out = appendEvents(turn.items, null, toolIdx, [
+      makeSubEvent("subagent_progress", { name: "", total: 2 }),
+    ]);
+    const card: any = out.items[0];
+    expect(card.subagentProgress).toBeUndefined();
+  });
+});
