@@ -36,6 +36,9 @@ use super::engine::{CallOutcome, ScriptError, ScriptLimits};
 use crate::executor::ToolExecutor;
 use crate::types::ToolExecutionResult;
 
+/// 桥接函数统一返回类型
+type ToolBridgeResult<T> = Result<T, Box<rhai::EvalAltResult>>;
+
 /// 一次已登记的工具调用
 #[derive(Debug, Clone)]
 pub struct PendingCall {
@@ -52,10 +55,30 @@ pub struct PendingCall {
 /// 把状态放进 `Arc` 再包成类型实例注入 scope，是 rhai 的标准做法。
 #[derive(Debug, Clone)]
 pub struct ScriptTools {
-    /// 已登记的调用（宿主在首轮结束后读取）
+    /// 已登记但**尚未执行**的调用（宿主每趟结束后 drain）
     calls: Arc<std::sync::Mutex<Vec<PendingCall>>>,
-    /// 真实结果（第二轮注入后脚本可读），每项为 `(是否成功, 结果文本)`
+    /// 已登记过的**全部**调用（含已执行的），用于给每个调用一个稳定序号
+    ///
+    /// v1.0.428 引入：多趟求值下脚本会被反复重放，`all_calls` 让
+    /// 「第 i 次调用」在整段生命周期中始终指向同一个工具调用，
+    /// 结果向量与它严格同序对齐。
+    all_calls: Arc<std::sync::Mutex<Vec<PendingCall>>>,
+    /// `(工具名, 规范化参数)` → 稳定序号，用于**同参去重**
+    ///
+    /// # 为什么必须去重（这是多趟求值能否成立的前提）
+    ///
+    /// 多趟求值会把**同一段脚本**反复重放 —— 上一趟写过的 `tools.invoke`
+    /// 下一趟会再执行一次。若照单全收，脚本里那句
+    /// `let a = tools.invoke("read_file", ...)` 会被登记两次 → 工具重复执行、
+    /// 序号错位、且永远有新调用导致停机条件不成立。
+    ///
+    /// 去重后：重放时的相同调用直接返回**原序号**（幂等、零额外开销），
+    /// 只有真正的新调用（如翻到下一页）才会推进。
+    call_index: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    /// 真实结果（**累积追加**，与 `all_calls` 同序对齐）
     results: Arc<std::sync::Mutex<Vec<(bool, String)>>>,
+    /// 自动分页读取的调用链：文件路径 → 已登记的页序号序列
+    paging_chains: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<usize>>>>,
 }
 
 impl ScriptTools {
@@ -63,12 +86,30 @@ impl ScriptTools {
     pub fn new() -> Self {
         Self {
             calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            all_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            call_index: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             results: Arc::new(std::sync::Mutex::new(Vec::new())),
+            paging_chains: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
         }
     }
 
-    /// 登记一次调用，返回其序号
-    fn record(&self, name: &str, args_json: &str) -> Result<i64, Box<rhai::EvalAltResult>> {
+    /// 锁中毒时的统一报错
+    fn lock_err<T>(what: &str) -> ToolBridgeResult<T> {
+        Err(Box::new(rhai::EvalAltResult::ErrorRuntime(
+            format!("tools 内部锁已中毒（{}）", what).into(),
+            rhai::Position::NONE,
+        )))
+    }
+
+    /// 登记一次调用，返回其**稳定序号**
+    ///
+    /// 【同参去重】`(工具名, 规范化参数)` 已登记过则直接返回原序号，
+    /// 不再登记第二次 —— 详见字段 `call_index` 的说明。
+    fn record(&self, name: &str, args_json: &str) -> ToolBridgeResult<i64> {
         // 参数必须是合法 JSON —— 在**脚本内**即时报错，
         // 好过把解析失败推迟到宿主侧（那时模型已拿不到上下文）
         let args: Value = serde_json::from_str(args_json).map_err(|e| {
@@ -78,36 +119,68 @@ impl ScriptTools {
             ))
         })?;
 
-        let mut g = self.calls.lock().map_err(|_| {
+        // 用**序列化回写**的结果做键：这样 `{"a":1,"b":2}` 与
+        // `{"b":2,"a":1}` 不会被当成两个不同调用（JSON 对象的键顺序无关语义）。
+        let canonical = serde_json::to_string(&args).unwrap_or_else(|_| args_json.to_string());
+        let key = format!("{}\u{1f}{}", name, canonical);
+
+        if let Ok(idx) = self.call_index.lock() {
+            // 优化路径：先无锁读一次，绝大多数重复调用在这里就返回了
+            if let Some(&i) = idx.get(&key) {
+                return Ok(i as i64);
+            }
+        }
+
+        let mut pending = self.calls.lock().map_err(|_| {
             Box::new(rhai::EvalAltResult::ErrorRuntime(
                 "tools 内部锁已中毒".into(),
                 rhai::Position::NONE,
             ))
         })?;
-        g.push(PendingCall {
+        let mut all = match self.all_calls.lock() {
+            Ok(g) => g,
+            Err(_) => return Self::lock_err("all_calls"),
+        };
+        let mut index = match self.call_index.lock() {
+            Ok(g) => g,
+            Err(_) => return Self::lock_err("call_index"),
+        };
+
+        // 二次确认：拿到写锁后可能有并发写入已登记同一个 key
+        //
+        // 【不可删】这不是冗余检查：无锁那次读与本次加锁之间存在窗口，
+        // 并发登记同一参数时会把重复调用放进 `pending`。
+        // 后果不是"多执行一次"那么简单 —— 多趟循环的停机条件是
+        // 「本趟无新调用」，而重放每趟都会产生新调用，于是**永不停机**。
+        if let Some(&i) = index.get(&key) {
+            return Ok(i as i64);
+        }
+
+        let call = PendingCall {
             name: name.to_string(),
             args,
-        });
-        Ok((g.len() - 1) as i64)
+        };
+        pending.push(call.clone());
+        all.push(call);
+        let idx = all.len() - 1;
+        index.insert(key, idx);
+        Ok(idx as i64)
     }
 
-    /// 取出已登记的调用，**并清空登记区**（drain 语义）
+    /// 取出**本趟新登记**的调用，并清空登记区（drain 语义）
     ///
-    /// # 【必须 drain 而非 clone，勿改】
+    /// # 【必须 drain，勿改】
     ///
-    /// 两阶段会对**同一段脚本**求值两次，故第二轮里 `tools.invoke` 会
-    /// **再次执行**。若此处只 clone 不清空，第二轮的 `invoke` 会把新调用
-    /// 追加到第一轮之后，于是第二轮拿到的序号整体后移：
+    /// 每趟结束后宿主执行这里取到的批次；不 drain 就会把同一批反复执行。
     ///
-    /// ```text
-    /// 第一轮：invoke → 序号 0                    → 宿主执行 → results.len()=1
-    /// 第二轮：invoke → 序号 1（错！应为 0）→ tools.result(1) 越界（共 1 个）
-    /// ```
+    /// # 与 1.0.427 之前的区别
     ///
-    /// 实测症状：`tools.result(1) 索引越界（共 1 个结果）`，
-    /// 且**所有**多调用/两阶段用例同时失败。
+    /// 过去 drain 的隐含作用之一是「让第二轮的 `invoke` 从 0 重新编号」，
+    /// 从而与 `results` 对齐。v1.0.428 起这个功能改由 [`ScriptTools::record`]
+    /// 的**同参去重 + 稳定序号**承担 —— 去重保证重放时不产生新调用，
+    /// 稳定序号保证对齐，二者叠加后 drain 只剩「取出本趟新调用」这一件事。
     ///
-    /// 清空后第二轮的 `invoke` 从 0 重新编号，与 `results` 一一对应。
+    /// 返回值**为空**是宿主判定「可以收尾」的**唯一**信号。
     pub fn take_calls(&self) -> Vec<PendingCall> {
         self.calls
             .lock()
@@ -115,11 +188,152 @@ impl ScriptTools {
             .unwrap_or_default()
     }
 
-    /// 写入结果（宿主在真实执行后调用）
+    /// **追加**执行结果（宿主在某趟插入到下一趟之间调用）
+    ///
+    /// # 为什么是追加而不是覆盖
+    ///
+    /// v1.0.428 引入多趟求值：第 k 趟关心的是**前 k-1 趟的全部结果**。
+    /// 覆盖会让脚本在第 3 趟看不到第 1 趟的结果，数据依赖的分页就不成立。
+    ///
+    /// 追加顺序必须与 [`Self::take_calls`] 取出的批次顺序一致 ——
+    /// `run_pending_calls` 保证按序返回，故 `results` 与 `all_calls` 始终同序。
     pub fn set_results(&self, items: Vec<(bool, String)>) {
         if let Ok(mut g) = self.results.lock() {
-            *g = items;
+            g.extend(items);
         }
+    }
+
+    /// 读取第 i 个结果；该结果尚未就绪时返回 `None`
+    ///
+    /// 与脚本侧 [`Self::result`] 的区别：这里**不软失败**，
+    /// 宿主侧的自动分页逻辑需要区分「还没结果」和「结果就是空串」。
+    fn result_at(&self, i: usize) -> Option<String> {
+        self.results
+            .lock()
+            .ok()
+            .and_then(|g| g.get(i).map(|(_, text)| text.clone()))
+    }
+
+    /// **自动分页读取整份文件**：脚本层负责翻页，模型无需感知
+    ///
+    /// # 这就是「让脚本层自动做」的具体形态
+    ///
+    /// 另一种做法是往 `read_file` 的工具描述里写「大文件请用 offset/limit 分片」，
+    /// 那等于把分页负担转嫁给模型：它要记得还有下一页、要算 offset、要决定何时停。
+    /// 而现在契约是：**脚本想要整份文件，就调一次 `read_all`，其余交给宿主**。
+    ///
+    /// # 跨趟推进机制
+    ///
+    /// 每趟最多登记**一页**：
+    ///
+    /// ```text
+    /// 第 1 趟：results 空 → 登记第 1 页 → 返回空文本
+    /// 第 2 趟：拿到第 1 页 → 仍有后续 → 登记第 2 页 → 返回第 1 页内容
+    /// 第 3 趟：拿到第 1、2 页 → ……
+    /// 第 k 趟：最后一页没有后续 → 不再登记 → 宿主判定收尾，输出累计全文
+    /// ```
+    ///
+    /// 「不再登记新调用」正是 [`super::host`] 结束多趟循环的判据。
+    ///
+    /// # 返回 map
+    ///
+    /// - `text`：已取到的正文（已剥离 `[FILE_READ_META]` / `[PAGING]` 等机器行）
+    /// - `pages`：已取页数
+    /// - `complete`：是否已读到文件末尾
+    fn read_all(&self, path: &str, max_pages: i64) -> ToolBridgeResult<Dynamic> {
+        let max_pages = max_pages.max(1).min(READ_ALL_MAX_PAGES as i64) as usize;
+        // 与 read_file 的默认页行数保持一致：两处必须是同一个数，
+        // 否则 next_offset 与实际页大小错位，会出现重复行或跳行。
+        let page_limit = crate::executor::READ_PAGE_MAX_LINES;
+
+        // ── 步骤 1：判断是否需要登记下一页 ──
+        //
+        // 刻意**先放锁再登记**：`record` 会去拿另外几把锁，
+        // 持有 chains 锁去调它会引入锁顺序依赖（将来有人反向持有时即死锁）。
+        let next_offset: Option<i64> = {
+            let chains = match self.paging_chains.lock() {
+                Ok(g) => g,
+                Err(_) => return Self::lock_err("paging_chains"),
+            };
+            match chains.get(path) {
+                None => Some(0),          // 尚未开始：登记首页
+                Some(chain) if chain.is_empty() => Some(0),
+                Some(chain) if chain.len() >= max_pages => None, // 已达页数上限
+                Some(chain) => match chain.last().and_then(|&i| self.result_at(i)) {
+                    Some(text) if paging_has_more(&text) => {
+                        let n = paging_next_offset(&text);
+                        if n >= 0 {
+                            Some(n)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+            }
+        };
+
+        if let Some(offset) = next_offset {
+            let args =
+                serde_json::json!({ "file_path": path, "offset": offset, "limit": page_limit });
+            let idx = self.record("read_file", &args.to_string())? as usize;
+            let mut chains = match self.paging_chains.lock() {
+                Ok(g) => g,
+                Err(_) => return Self::lock_err("paging_chains"),
+            };
+            let chain = chains.entry(path.to_string()).or_default();
+            if !chain.contains(&idx) {
+                chain.push(idx);
+            }
+        }
+
+        // ── 步骤 2：累计已就绪的页 ──
+        let chain = {
+            let chains = match self.paging_chains.lock() {
+                Ok(g) => g,
+                Err(_) => return Self::lock_err("paging_chains"),
+            };
+            chains.get(path).cloned().unwrap_or_default()
+        };
+
+        let mut text = String::new();
+        let mut pages = 0usize;
+        let mut all_ready = true;
+        let mut last_ok = true;
+
+        for (n, idx) in chain.iter().enumerate() {
+            match self.result_at(*idx) {
+                Some(t) => {
+                    text.push_str(&strip_paging_lines(&t));
+                    pages = n + 1;
+                }
+                None => all_ready = false,
+            }
+        }
+
+        let complete = if all_ready && !chain.is_empty() {
+            match self.result_at(*chain.last().unwrap()) {
+                Some(t) => !paging_has_more(&t),
+                None => false,
+            }
+        } else {
+            false
+        };
+        if let Some(&last) = chain.last() {
+            last_ok = self
+                .results
+                .lock()
+                .ok()
+                .and_then(|g| g.get(last).map(|(ok, _)| *ok))
+                .unwrap_or(true);
+        }
+
+        let mut map = rhai::Map::new();
+        map.insert("text".into(), Dynamic::from(text));
+        map.insert("pages".into(), Dynamic::from(pages as i64));
+        map.insert("complete".into(), Dynamic::from(complete));
+        map.insert("ok".into(), Dynamic::from(last_ok));
+        Ok(Dynamic::from(map))
     }
 
     /// 脚本内读取第 i 个结果
@@ -190,6 +404,61 @@ impl ScriptTools {
     }
 }
 
+/// `read_all` 允许的**最大页数**硬上限
+///
+/// 多趟求值每趟至少一次工具调用，页数是线性成本。上限存在的意义是：
+/// 模型写错脚本（比如在循环里无限 `read_all`）时不至于耗尽时间预算。
+const READ_ALL_MAX_PAGES: usize = 32;
+
+/// 从 read_file 结果中取出 `[PAGING ...]` 段文本；没有则 `None`
+fn paging_segment(text: &str) -> Option<&str> {
+    let start = text.find("[PAGING ")?;
+    let rest = &text[start..];
+    let end = rest.find(']')?;
+    Some(&rest[..end])
+}
+
+/// 文本里是否标记了「还有更多内容」
+fn paging_has_more(text: &str) -> bool {
+    paging_segment(text)
+        .map(|seg| seg.contains("has_more=true"))
+        .unwrap_or(false)
+}
+
+/// 下一页的起始 offset（0-based）；没有则 `-1`
+///
+/// `-1` 而非 0：0 是合法 offset（文件开头），用 0 表示「没有」无法区分。
+fn paging_next_offset(text: &str) -> i64 {
+    let digits: String = match text.find("next_offset=") {
+        Some(p) => text[p + "next_offset=".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect(),
+        None => return -1,
+    };
+    digits.parse::<i64>().unwrap_or(-1)
+}
+
+/// 剥离机器可读的元信息行，只留正文
+///
+/// 自动分页会把 N 页拼起来，若不剥离，正文里会混入 N 份
+/// `[FILE_READ_META]` / `[PAGING]` —— 那既占 token 又干扰阅读。
+fn strip_paging_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("[FILE_READ_META:")
+            || t.starts_with("[PAGING ")
+            || t.starts_with("[提示]")
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 impl Default for ScriptTools {
     fn default() -> Self {
         Self::new()
@@ -258,6 +527,19 @@ pub fn register_api(engine: &mut Engine, _limits: &ScriptLimits) {
 
     // ── tools.result_count() -> i64：结果数 ──
     engine.register_fn("result_count", |tools: &mut ScriptTools| tools.result_count());
+
+    // ── tools.read_all(path, max_pages) -> map：自动分页读完整份文件 ──
+    //
+    // v1.0.428：把「大文件要分页」这件事从模型手里挪到脚本层。
+    // 脚本不必算 offset、不必判断是否读完 —— 见 ScriptTools::read_all。
+    engine.register_fn(
+        "read_all",
+        |tools: &mut ScriptTools, path: &str, max_pages: i64| tools.read_all(path, max_pages),
+    );
+
+    // ── 分页信号的解析辅助（供手写翻页循环的脚本用）──
+    engine.register_fn("page_has_more", |text: &str| paging_has_more(text));
+    engine.register_fn("page_next", |text: &str| paging_next_offset(text));
 
     // ── text / text_line：追加输出（详见 register_output_api 的实测说明）──
     register_output_api(engine);

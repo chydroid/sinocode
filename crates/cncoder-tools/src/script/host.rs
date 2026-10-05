@@ -76,6 +76,20 @@ const MIN_TIMEOUT_MS: u64 = 100;
 /// `timeout_ms` 上界：防止模型传入极大值导致脚本几乎无法被中断
 const MAX_TIMEOUT_MS: u64 = 600_000;
 
+/// 求值趟数上限（多趟循环的硬兜底）
+///
+/// # 取值依据
+///
+/// 一趟 = 一次脚本重放 + 一批工具执行。正常脚本停得很快：
+/// 固定数量的调用在第 2 趟就收尾（`invoke` 去重后不再产生新调用）。
+/// 只有**数据依赖**的循环才需要更多趟 —— 典型是自动分页读大文件，
+/// 而 [`super::bridge::READ_ALL_MAX_PAGES`] 已经把页数封顶，
+/// 故这里给足余量即可，不需要很大。
+///
+/// 之所以必须设上限：趟数失控会让 `script` 变成一个隐藏的长任务，
+/// 模型表面上只调了一次工具，实际在外面跑很久。
+const MAX_PASSES: usize = 12;
+
 /// `script` 工具参数
 #[derive(Debug, Clone)]
 pub struct ScriptArgs {
@@ -208,77 +222,91 @@ async fn execute_script_inner(
     // 真正的 commit 在函数末尾（且仅在成功时），见 store.rs 的语义说明。
     let store_view = super::store::ScriptStoreView::new(executor.script_store().snapshot());
 
-    // ── ② 第一轮求值：登记工具调用 ──
+    // ── ② 多趟求值：登记 → 执行 → 回填 → 再求值，直到不再产生新调用 ──
     //
-    // 【关键】第一轮用**独立的 sink**，其输出**必须丢弃**。
-    // 第一轮 `results` 尚未就绪（`tools.result` 一律返回空串、`tools.ok` 一律 false），
-    // 此刻产出的任何输出都是「假的」。若与第二轮共用一个 sink，模型会看到
-    // 同一段内容出现两次（实测 `ok_reflects_tool_success` 得到 "FAILEDFAILED"）。
+    // # 为什么必须有「多趟」而不是固定两趟
     //
-    // 无工具调用时，两轮完全等价（无结果可读），故直接沿用第一轮输出即可，
-    // 不必再跑第二遍 —— 也就不存在「重复输出」的问题。
-    let sink = OutputSink::new();
-    if let Err(msg) = run_pass(
-        parsed.code.clone(),
-        parsed.limits.clone(),
-        tools.clone(),
-        sink.clone(),
-        store_view.clone(),
-        remaining(deadline),
-    )
-    .await
-    {
-        // 失败 → 写入丢弃（不 commit），保持 store 干净
-        return Ok(ToolExecutionResult::failure(SCRIPT_TOOL_NAME, msg));
-    }
-
-    let pending = tools.take_calls();
-    let has_calls = !pending.is_empty();
-    tracing::debug!("[script] 第一轮完成：登记 {} 次调用", pending.len());
-
-    // ── ③ 宿主执行真实工具 ──
+    // 固定两趟下，第 2 趟只能读第 1 趟登记的结果，**不可能**根据结果再决定
+    // 下一次调用 —— 而「读完第 1 页再决定读第 2 页」恰恰是大文件处理的全部
+    // 工作量所在。于是分页只能塞进 read_file 的工具描述里，让模型一页一页
+    // 手动请求（每次往返都要把结果搬进上下文）。
     //
-    // 受总预算约束：预算耗尽时**中止剩余调用**，但已完成的结���照常回填 ——
-    // 脚本因此仍能看到部分数据并产出摘要，比整批丢弃更有用。
+    // 多趟之后，脚本自己就能把这件事做完：模型只调用一次 script，
+    // 脚本在沙箱里翻完所有页，只把摘要交回来。
+    //
+    // # 停机条件（三者任一）
+    //
+    // 1. 本趟**没有登记任何新调用** —— 唯一的正常收尾信号。
+    //    得益于 `ScriptTools::record` 的同参去重，脚本被重放时重复执行同一句
+    //    `tools.invoke` 不会产出新调用；只有真正的新调用才推进下一趟。
+    // 2. 达到 [`MAX_PASSES`] —— 兜底，防止脚本自我循环。
+    // 3. 预算耗尽（deadline 或批次被截断）—— 已取得的结果仍然会被用起来。
+    //
+    // # 为什么要每次都用**新的 sink**
+    //
+    // 每趟都是对同一段脚本的完整重放，若共用 sink，同一段内容会被重复追加。
+    // 用「最后一趟的输出」即可：那趟读过所有已回填的结果，内容最完整。
     let mut budget_exhausted = false;
-    if has_calls {
-        let batch = run_pending_calls(pending, executor, remaining(deadline)).await;
-        tools.set_results(batch.results);
-        budget_exhausted = batch.exhausted;
-    }
+    let mut passes = 0usize;
+    let mut round_capped = false;
+    let output_text: String;
 
-    // ── ④ 第二轮求值：读结果并产出最终输出 ──
-    //
-    // 有调用时：用**全新的 sink** 重跑同一段脚本，只有这一轮基于真实结果的
-    // 输出才进入模型上下文（第一轮的假输出已被丢弃）。
-    //
-    // 预算已耗尽时仍要给脚本一次读结果的机会 —— 否则它产不出任何输出，
-    // 已花掉的工具时间就完全白费了。此时给一个固定的收尾窗口。
-    let output_text = if has_calls {
-        let sink2 = OutputSink::new();
+    loop {
+        let pass_sink = OutputSink::new();
         let window = if budget_exhausted {
-            // 收尾窗口：只够做字符串拼接这类纯计算，不含任何工具调用
-            // （工具调用发生在第 ③ 步，第二轮不会再触发新的 execute）。
             OUTPUT_FINALIZE_GRACE
         } else {
             remaining(deadline)
         };
+
         if let Err(msg) = run_pass(
             parsed.code.clone(),
             parsed.limits.clone(),
             tools.clone(),
-            sink2.clone(),
+            pass_sink.clone(),
             store_view.clone(),
             window,
         )
         .await
         {
+            // 失败 → 写入丢弃（不 commit），保持 store 干净
             return Ok(ToolExecutionResult::failure(SCRIPT_TOOL_NAME, msg));
         }
-        sink2.snapshot()
-    } else {
-        sink.snapshot()
-    };
+
+        let pending = tools.take_calls();
+        if pending.is_empty() {
+            // 正常收尾：本趟没有新调用
+            output_text = pass_sink.snapshot();
+            break;
+        }
+        tracing::debug!("[script] 第 {} 趟登记 {} 次调用", passes + 1, pending.len());
+
+        // 兜底 2：趟数上限。注意即使到达上限，也已经跑完了一趟求值，
+        // 本趟输出是「基于现有结果的、能拿到的最好结果」，比报错更有用。
+        if passes >= MAX_PASSES {
+            round_capped = true;
+            output_text = pass_sink.snapshot();
+            break;
+        }
+        passes += 1;
+
+        // 兜底 3：预算已耗尽却还在申请新调用 —— 不再执行工具，
+        // 直接用本趟输出收尾（脚本会看到空结果，自行降级）。
+        if budget_exhausted {
+            output_text = pass_sink.snapshot();
+            break;
+        }
+
+        // ── 宿主执行真实工具 ──
+        //
+        // 受总预算约束：预算耗尽时**中止剩余调用**，但已完成的结果照常回填 ——
+        // 脚本因此仍能看到部分数据并产出摘要，比整批丢弃更有用。
+        let batch = run_pending_calls(pending, executor, remaining(deadline)).await;
+        tools.set_results(batch.results);
+        if batch.exhausted {
+            budget_exhausted = true;
+        }
+    }
 
     // ── ⑤ 输出封顶 ──
     let raw_output = output_text;
@@ -320,6 +348,14 @@ async fn execute_script_inner(
         result
             .metadata
             .insert("budget_exhausted".to_string(), "true".to_string());
+    }
+    if round_capped {
+        // 达到趟数上限：结果可能不完整（例如 ScriptTools::read_all 还没翻完所有页）。
+        // 必须显式告知 —— 模型若以为已经读到文件末尾，会基于残缺数据下结论。
+        result.metadata.insert(
+            "round_capped".to_string(),
+            format!("达到 {} 趟上限，脚本可能未跑完（结果可能不完整）", MAX_PASSES),
+        );
     }
     if let Some(e) = store_failed {
         result
@@ -777,22 +813,27 @@ pub fn build_tool() -> crate::types::Tool {
 
     let code_desc = concat!(
         "rhai 脚本源码。可用 API：",
+        "tools.read_all(path, max_pages) 自动分页读完整份文件，返回 {text, pages, complete, ok}（推荐）；",
+        "tools.page_has_more(text) / tools.page_next(text) 解析 read_file 的分页信号（手写翻页循环时用）；",
         "tools.invoke(name, args_json) 登记调用并返回序号；",
-        "tools.result(i) 读结果（第二轮才可读）；",
+        "tools.result(i) 读结果（需等宿主执行完该轮，循环会自动推进）；",
         "tools.ok(i) 判断成功；",
         "tools.count() 已登记数；",
         "tools.result_count() 结果数；",
         "sink.text(v) / sink.text_line(v) 追加输出（必须写 sink. 前缀）；",
         "store.set(k, v) 写入会话级存储；store.load(k) 读取；",
         "store.remove(k) 删除；store.keys() 列出全部键。",
-        "args_json 须为合法 JSON 字符串。"
+        "args_json 须为合法 JSON 字符串。",
+        "相同 (工具名, 参数) 的 invoke 会自动去重，只执行一次；",
+        "脚本可反复重放求值：某一轮读到结果后若登记了新调用，会继续下一轮，直到没有新调用为止。"
     );
 
     let tool = Tool::new(
         SCRIPT_TOOL_NAME,
         concat!(
             "执行一段受限脚本，可多次调用其他工具并在脚本内过滤结果，只把摘要返回给模型。",
-            "适合：需要调用同一工具多次、批量处理、或对大输出做筛选聚合的场景。",
+            "适合：需要调用同一工具多次、批量处理、对大输出做筛选聚合，",
+            "或需要读完整份大文件（用 tools.read_all 自动翻页）而不想把全文搬进上下文的场景。",
             "简单场景直接调工具即可，不必用脚本。"
         ),
         ToolCategory::Custom("script".to_string()),
@@ -829,13 +870,16 @@ pub fn build_tool() -> crate::types::Tool {
     );
 
     tool.usage_guidelines = vec![
-        "tools.invoke 只登记不执行；真实结果在第二轮 tools.result(i) 才可读".to_string(),
+        "tools.invoke 只登记不执行；结果需等该轮工具执行完才可读 —— 脚本会自动进入下一轮，无需模型干预".to_string(),
+        "要读完整份大文件用 tools.read_all(path, max_pages)：宿主自动翻页，只把拼好的正文交给脚本，\
+         不必自己算 offset，也不必把全文读进模型上下文"
+            .to_string(),
         "输出必须写 sink.text(...) —— 写裸 text(...) 会报 Function not found".to_string(),
         "args 必须是合法 JSON 字符串，形如 {\"path\":\"a.txt\"}（需转义双引号）".to_string(),
         "store 用于跨 script 调用传数据（如分批读同一目录）；写入仅在脚本成功时提交，\
          脚本中途失败则丢弃"
             .to_string(),
-        "整个 script 调用（含所有工具执行）受 timeout_ms 总预算约束；\
+        "整个 script 调用（含所有工具执行与所有轮次）受 timeout_ms 总预算约束；\
          预算耗尽时脚本仍会拿到已完成调用的结果"
             .to_string(),
     ];

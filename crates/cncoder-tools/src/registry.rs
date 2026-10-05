@@ -485,7 +485,9 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "read_file",
-                "读取文件内容。大文件（>200 行）用 offset/limit 分段读。",
+                "读取文件内容。默认只读一页（2000 行 / 256KB），\
+                 若文件更长会在结果末尾给出 next_offset 续读位置。\
+                 只想看文件某几处时先用 search_files 定位行号再取范围，更省。",
                 ToolCategory::FileSystem,
                 RiskLevel::Low,
             )
@@ -496,13 +498,18 @@ impl ToolRegistry {
                 "properties": {
                     "file_path": {"type": "string", "description": "文件绝对路径"},
                     "offset": {"type": "integer", "description": "起始行号（0-based）"},
-                    "limit": {"type": "integer", "description": "读取行数"},
+                    "limit": {"type": "integer", "description": "读取行数（不给则按默认一页 2000 行）"},
                     "with_hashes": {"type": "boolean", "description": "是否输出每行内容哈希"}
                 },
                 "required": []
             }))
             .with_system_prompt_snippet("读取文件内容；改文件前必须先读")
-            .with_usage_guidelines(["大文件先定位再用 offset/limit 分段读"]),
+            .with_usage_guidelines([
+                "结果末尾若出现 [PAGING next_offset=N ...] 说明文件还没读完，用 offset=N 继续读",
+                "需要把整份大文件都读进来时，改用 script 的 tools.read_all(path, max_pages)：\
+                 脚本层自动翻页并只交摘要给模型，比逐页读省得多",
+                "大文件里查特定内容时，先用 search_files 的 content 参数定位行号，再按行范围读",
+            ]),
         )?;
 
         // B1：本地保留工具结果的恢复读取（对齐 Reasonix `session_tool_result`）

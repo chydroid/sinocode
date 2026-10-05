@@ -8438,6 +8438,50 @@ mod tests {
         );
     }
 
+    /// v1.0.428：分页续读信号必须活过 optimize（跨 crate 契约）
+    ///
+    /// `read_file` 现在会在结果末尾给出 `[PAGING next_offset=N ...]`，
+    /// 告诉模型「文件还没读完，下一页从 N 开始」。这条信息一旦在
+    /// 上下文优化环节被抹掉，模型就会把一页当成全文 —— 分页机制等于不存在，
+    /// 而且是**静默**失效：所有工具都「成功」，只是模型不再往下读。
+    ///
+    /// 故显式钉死：`FILE_READ_META` 会被压缩成 `[META: ...]`（省 token），
+    /// 但 PAGING 段必须原样保留。
+    #[test]
+    fn test_read_file_paging_signal_survives_optimize() {
+        let body: String = (1..=300)
+            .map(|i| format!("{:>6}\tcontent line {}", i, i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = format!(
+            "[FILE_READ_META: file='big.rs', total_lines=>5000, read_range=1-300, status=PARTIAL]\n{}\n\
+             [PAGING next_offset=300 next_start_line=301 has_more=true] 文件未读完：已显示第 1-300 行。\n\
+             继续读取请用 read_file(offset=300, limit=2000)。",
+            body
+        );
+
+        // 直接调 optimize：microcompact 对 read_file 输出会整段跳过，
+        // 走它测不到「元信息被压缩、PAGING 段保留」这个组合。
+        let result = ContextManager::optimize_tool_result_content(&content);
+
+        assert!(
+            result.contains("next_offset=300"),
+            "分页续读信号必须保留（否则模型以为读完了），实际输出尾部: {}",
+            &result[result.len().saturating_sub(200)..]
+        );
+        assert!(
+            result.contains("has_more=true"),
+            "has_more 标记必须保留，实际输出尾部: {}",
+            &result[result.len().saturating_sub(200)..]
+        );
+        // 元信息头仍按原规则压缩（这部分省 token 是既有行为）
+        assert!(
+            result.contains("[META: big.rs, PARTIAL]"),
+            "FILE_READ_META 仍应被压缩为 [META: ...]，实际: {}",
+            &result[..result.len().min(120)]
+        );
+    }
+
     #[test]
     fn test_microcompact_tool_output_long_command_char_limit() {
         // Phase 1 新版分级策略：>12000 字符走硬截断（max/2 头 + max/4 尾），

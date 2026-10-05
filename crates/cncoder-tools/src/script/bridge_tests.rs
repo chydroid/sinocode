@@ -216,13 +216,95 @@ fn out_of_range_result_is_rejected() {
     assert!(err.to_string().contains("索引越界"), "实际: {}", err);
 }
 
+// ============================================================================
+// count()：已登记调用数
+// ============================================================================
+
 #[test]
 fn count_reflects_recorded_calls() {
     let (engine, tools, sink) = engine_with_bridge();
     let mut scope = scope_with(&tools, &sink);
+    // 注意：两个 invoke 的**参数必须不同**。
+    // v1.0.428 起 `(工具名, 参数)` 相同的调用会被去重（返回同一序号、只登记一次），
+    // 所以「两次同参数的 invoke 应记 2 次」这条旧预期已经不成立（见下个测试）。
+    let code = r#"
+        tools.invoke("read_file", "{\"file_path\":\"a.txt\"}");
+        tools.invoke("read_file", "{\"file_path\":\"b.txt\"}");
+        tools.count()
+    "#;
+    let v = run_int(&engine, &mut scope, code).unwrap();
+    assert_eq!(v, 2);
+}
+
+// ============================================================================
+// v1.0.428：同参去重 —— 多趟求值能成立的前提
+// ============================================================================
+
+/// 重放同一句 `tools.invoke` 时必须返回**同一个序号**且**不产生第二次调用**
+///
+/// # 为什么这条性质致命
+///
+/// 多趟求值会把同一段脚本反复重放。若去重失效，重放时那句 `invoke` 会再次登记
+/// 一个新调用 —— 于是 `take_calls()` 永不为空，宿主的多趟循环**没有停机条件**，
+/// 工具被重复执行、结果序号不断后移。这是「脚本层自动分页」能否成立的根。
+#[test]
+fn identical_invokes_are_deduplicated() {
+    let (engine, tools, sink) = engine_with_bridge();
+    let mut scope = scope_with(&tools, &sink);
+    let code = r#"
+        let a = tools.invoke("read_file", "{\"file_path\":\"same.txt\"}");
+        let b = tools.invoke("read_file", "{\"file_path\":\"same.txt\"}");
+        [a, b, tools.count()]
+    "#;
+    let v = run_raw(&engine, &mut scope, code).expect("不应报错");
+    let arr = v
+        .clone()
+        .try_cast::<rhai::Array>()
+        .unwrap_or_else(|| panic!("返回应为数组，实际: {:?}", v));
+
+    let a = arr[0].clone().try_cast::<i64>().expect("第 1 项应为整数");
+    let b = arr[1].clone().try_cast::<i64>().expect("第 2 项应为整数");
+    let cnt = arr[2].clone().try_cast::<i64>().expect("第 3 项应为整数");
+
+    assert_eq!(a, b, "同参数 invoke 必须返回同一序号");
+    assert_eq!(cnt, 1, "同参数 invoke 只能登记一次，实际 {}", cnt);
+}
+
+/// JSON 对象的**键顺序不同**仍应视为同一个调用
+///
+/// `{"a":1,"b":2}` 与 `{"b":2,"a":1}` 在 JSON 语义上等价；
+/// 若不规范化就当两个调用，模型稍微换个书写顺序就会触发重复执行。
+#[test]
+fn dedup_ignores_json_key_order() {
+    let (engine, tools, sink) = engine_with_bridge();
+    let mut scope = scope_with(&tools, &sink);
+    let code = r#"
+        let a = tools.invoke("read_file", "{\"p\":\"x\",\"n\":1}");
+        let b = tools.invoke("read_file", "{\"n\":1,\"p\":\"x\"}");
+        [a, b, tools.count()]
+    "#;
+    let v = run_raw(&engine, &mut scope, code).expect("不应报错");
+    let arr = v.clone().try_cast::<rhai::Array>().expect("返回应为数组");
+    assert_eq!(
+        arr[0].clone().try_cast::<i64>().unwrap(),
+        arr[1].clone().try_cast::<i64>().unwrap(),
+        "键顺序不同不影响同一调用判定"
+    );
+    assert_eq!(
+        arr[2].clone().try_cast::<i64>().unwrap(),
+        1,
+        "键顺序不同时仍只登记一次"
+    );
+}
+
+/// 不同工具名即使参数相同，也必须是两个不同的调用
+#[test]
+fn different_tool_names_are_not_deduplicated() {
+    let (engine, tools, sink) = engine_with_bridge();
+    let mut scope = scope_with(&tools, &sink);
     let code = r#"
         tools.invoke("read_file", "{}");
-        tools.invoke("read_file", "{}");
+        tools.invoke("list_directory", "{}");
         tools.count()
     "#;
     let v = run_int(&engine, &mut scope, code).unwrap();

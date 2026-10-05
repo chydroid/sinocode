@@ -3620,12 +3620,24 @@ impl ToolExecutor {
     /// 对涉及文件路径的只读工具（read_file/file_info/list_directory 等），
     /// 将文件/目录的 mtime 纳入缓存键，确保文件在外部被修改后缓存自动失效（智能失效）。
     /// 无文件路径参数的工具（grep/glob）使用工具名+参数哈希。
+    ///
+    /// # v1.0.428：键必须区分**额度模式**
+    ///
+    /// 同一份「工具名 + 参数」在两种模式下的**输出并不相同**：
+    /// 模型模式按小页额度截断，脚本模式按大页额度。共用一个键的后果是
+    /// 先跑过模型侧后，脚本调用会**命中模型侧那份小结果** —— 双额度形同虚设，
+    /// 且这类错误极隐蔽：功能都「正常」，只是脚本拿到的数据比预期少。
+    ///
+    /// 故把模式并入键。代价是最多多占一份缓存条目，可以接受。
     fn compute_cache_key(tool_name: &str, args: &serde_json::Value) -> String {
         let path = args
             .get("file_path")
             .or_else(|| args.get("path"))
             .or_else(|| args.get("dir"))
             .and_then(|v| v.as_str());
+
+        // 额度模式后缀：空串（模型侧）与 "@s"（脚本侧）互不命中
+        let mode = if script_result_mode() { "@s" } else { "" };
 
         if let Some(path) = path {
             let mtime = std::fs::metadata(path)
@@ -3634,9 +3646,9 @@ impl ToolExecutor {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_nanos())
                 .unwrap_or(0u128);
-            format!("{}:{}:{}", tool_name, args_hash(args), mtime)
+            format!("{}:{}{}:{}", tool_name, args_hash(args), mode, mtime)
         } else {
-            format!("{}:{}", tool_name, args_hash(args))
+            format!("{}:{}{}", tool_name, args_hash(args), mode)
         }
     }
 
@@ -5481,14 +5493,25 @@ async fn execute_read_file(
         let lim = limit_arg.map(|l| l as usize);
         (start, lim)
     } else {
-        (0, None)
+        // v1.0.428 修复：**只给 limit** 时此前落到这里并返回 `(0, None)`，
+        // 把 limit 整个丢掉了 —— 模型说「读 200 行」，实际拿到的是整个文件。
+        //
+        // 这个分支原先判断为「均未给 → 整读」，但 `limit` 本身就是一个范围
+        // 约束，不该被当作「未给」。它尤其伤 token：大文件上模型主动限行
+        // 是最省钱的读法，却被静默忽略。
+        //
+        // 变异验证：把下一行改回 `(0, None)`，
+        // `read_file_signals_more_even_when_limit_given` 必定变红。
+        (0, limit_arg.map(|l| l as usize))
     };
     let with_hashes = get_optional_bool_arg(args, "with_hashes").unwrap_or(false);
     let has_range = offset > 0 || limit.is_some();
 
-    // ── 大小预检（防 OOM）：分片读取允许大文件，整读超限直接引导分片 ──
+    // ── 大小预检（防 OOM）+ 体积分流 ──
     // 文件不存在时跳过预检，由下方 read 的 NotFound 分支给出相似文件建议
+    let mut file_len: Option<u64> = None;
     if let Ok(meta) = tokio::fs::metadata(&full_path).await {
+        file_len = Some(meta.len());
         let hard_cap_bytes: u64 = 512 * 1024 * 1024;
         if meta.len() > hard_cap_bytes {
             return Err(ToolError::ExecutionFailed {
@@ -5506,10 +5529,13 @@ async fn execute_read_file(
             && context.max_file_read_size > 0
             && meta.len() > context.max_file_read_size as u64 * 8
         {
+            // 注：此处的提示措辞在有了流式读取后已略微过时 —— 现在并非
+            // 「内存装不下」，而是「一次读完没意义」。但拒绝仍然成立：
+            // 80MB 的文本交给模型逐页翻是不现实的，应先搜索定位。
             return Err(ToolError::ExecutionFailed {
                 tool: "read_file".to_string(),
                 message: format!(
-                    "文件 '{}' 大小约 {} MB，远超单次读取预算 {} MB。请先用 search_files 的 content 参数检索关键词定位行，\
+                    "文件 '{}' 大小约 {} MB，远超有效阅读预算 {} MB。请先用 search_files 的 content 参数检索关键词定位行，\
                      再用 read_file 的 offset/limit 参数按行范围分片读取。",
                     full_path.display(),
                     meta.len() / (1024 * 1024),
@@ -5518,6 +5544,45 @@ async fn execute_read_file(
             });
         }
     }
+
+    // ── 大文件：流式分页路径 ──
+    //
+    // 阈值以上不把整个文件读进内存。旧路径要做四件事：
+    // `fs::read`(Vec<u8>) → `decode_output`(String) → `lines().collect()`(Vec<&str>)
+    // → 格式化 `join`(String)，瞬时内存峰值约 4～5 倍文件体积。
+    // 而实际只需要其中一小段 —— 这是纯粹的浪费。
+    //
+    // 刻意**保留**阈值以下走全量路径：全量路径能给出精确的 total_lines，
+    // 并为 `record_file_fingerprint` 提供完整内容（供写工具检测「读后被改」）。
+    // 为了省内存牺牲这两种正确性，得不偿失。
+    if let Some(len) = file_len {
+        if len > READ_STREAM_THRESHOLD_BYTES {
+            detect_binary_head(&full_path, len).await?;
+
+            let (page_lines, page_bytes) =
+                read_page_budget(limit, context.max_file_read_size);
+            let page =
+                read_file_page_streaming(&full_path, offset, page_lines, page_bytes).await?;
+            let refs: Vec<&str> = page.lines.iter().map(|s| s.as_str()).collect();
+            return Ok(ToolExecutionResult::success(
+                "read_file",
+                finish_read_file(
+                    &full_path,
+                    &refs,
+                    offset + 1,
+                    page.has_more,
+                    page.known_lines,
+                    !page.has_more, // 已读到 EOF 时总行数才是精确的
+                    page.hit_byte_cap,
+                    with_hashes,
+                    // 流式路径没有全文，只能以「窗口全空且已到 EOF」近似
+                    refs.iter().all(|l| l.trim().is_empty()) && !page.has_more,
+                ),
+            ));
+        }
+    }
+
+    // 以下是 <= threshold 的全量路径（行为与 1.0.427 及之前保持一致）
 
     // R4.3k: 二进制文件检测，避免 read_to_string 遇到非 UTF-8 直接失败
     let raw_bytes = match tokio::fs::read(&full_path).await {
@@ -5579,173 +5644,95 @@ async fn execute_read_file(
     // 截断只作用于实际输出。旧实现先截断再切片，offset 续读永远只能拿到同一截
     // 前缀，第二次读取返回空并误报为"(空文件)"，模型可能据此覆盖写入损坏文件。
     let full_content = crate::decode_output(&raw_bytes);
-    let total_lines = full_content.lines().count();
 
     // 注：offset 越界（超出总行数）时走下方正常切片路径，切片为空后由
     // 空结果提示分支返回"(请求的行范围 ... 未产生输出，文件共 N 行)"，
     // 语义为"成功 + 明确空结果"（TC-8.7 锁定），模型一次即知已到文件末尾。
 
     // ── 计算实际输出内容 ──
-    // 有行范围时：基于【完整内容】切片（不受预算截断影响，offset 续读真正可用）；
-    // 无范围时：先截断再格式化行号（避免大文件格式化时内存翻倍）。
-    let (result_content, was_truncated, shown_lines) = if has_range {
-        let lines: Vec<&str> = full_content.lines().collect();
-        let start = offset.min(lines.len());
-        let end = match limit {
-            // R13-F2: 使用 saturating_add 防止 limit 极大值导致整数溢出 panic
-            Some(l) => start.saturating_add(l).min(lines.len()),
-            None => lines.len(),
-        };
-        // 带行号输出（超长行截断，借鉴 jcode read 的 MAX_LINE_LEN）
-        let mut formatted = if with_hashes {
-            lines[start..end]
-                .iter()
-                .enumerate()
-                .map(|(i, line)| {
-                    let hash = hash_line(line);
-                    format!(
-                        "{:>6}\t#{} | {}",
-                        start + i + 1,
-                        hash,
-                        format_read_line(line)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            lines[start..end]
-                .iter()
-                .enumerate()
-                .map(|(i, line)| format!("{:>6}\t{}", start + i + 1, format_read_line(line)))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        // 只给 offset 不给 limit 时切片可能很大：对输出应用字节预算
-        let mut truncated = false;
-        if context.max_file_read_size > 0 && formatted.len() > context.max_file_read_size {
-            formatted = safe_truncate(&formatted, context.max_file_read_size).to_string();
-            truncated = true;
-        }
-        // 实际展示的行数（截断后按输出行数计，未截断则为切片行数）
-        let shown = if truncated {
-            formatted.lines().count()
-        } else {
-            end - start
-        };
-        (formatted, truncated, shown)
+    //
+    // 统一采用「**一页窗口 + 后续标记**」模型：不管有没有给范围，
+    // 先确定本页窗口，再判断窗口之后是否还有内容 —— 后者是续读信号的唯一来源。
+    let all_lines: Vec<&str> = full_content.lines().collect();
+
+    // 字节预算：显式给了 limit 时尊重模型的意图（沿用 max_file_read_size），
+    // 未给 limit 时收紧到「一页」（脚本模式仍是同一套判据，只是页更大）。
+    let (page_lines_cap, byte_budget) = read_page_budget(limit, context.max_file_read_size);
+
+    let is_markdown = full_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+        .unwrap_or(false);
+
+    // Markdown 的 section-aware 读取：按章节分配预算，保留文档骨架。
+    // 仅在「未指定行范围」时生效 —— 给了范围说明模型知道要读哪几行，不应被改写。
+    let md_content: Option<String> = if !has_range
+        && limit.is_none()
+        && byte_budget > 0
+        && full_content.len() > byte_budget
+        && is_markdown
+    {
+        Some(read_budgeted_section_aware(&full_content, byte_budget))
     } else {
-        // 先截断到最大大小，避免大文件格式化行号时内存爆炸
-        // 对于 Markdown 文件，使用 section-aware 截断（保留结构骨架 + 按章节填充预算）
-        let (content, truncated) =
-            if context.max_file_read_size > 0 && full_content.len() > context.max_file_read_size {
-                // Markdown 文件使用 section-aware 读取
-                let is_markdown = full_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
-                    .unwrap_or(false);
-                if is_markdown {
-                    (
-                        read_budgeted_section_aware(&full_content, context.max_file_read_size),
-                        true,
-                    )
-                } else {
-                    (
-                        safe_truncate(&full_content, context.max_file_read_size).to_string(),
-                        true,
-                    )
-                }
+        None
+    };
+
+    let (window, has_more, byte_truncated) = match &md_content {
+        Some(c) => {
+            let all: Vec<&str> = c.lines().collect();
+            // 骨架视图刻意覆盖全文各处，线性续读没有意义，故不给 next_offset
+            (all, false, true)
+        }
+        None => {
+            let start = if has_range {
+                offset.min(all_lines.len())
             } else {
-                (full_content.clone(), false)
+                0
             };
-        let formatted = if with_hashes {
-            content
-                .lines()
-                .enumerate()
-                .map(|(i, line)| {
-                    let hash = hash_line(line);
-                    format!("{:>6}\t#{} | {}", i + 1, hash, format_read_line(line))
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            content
-                .lines()
-                .enumerate()
-                .map(|(i, line)| format!("{:>6}\t{}", i + 1, format_read_line(line)))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        (formatted, truncated, content.lines().count())
-    };
+            // 未给 limit 时按默认页取，而不是一路读到文件末尾 ——
+            // 这正是「不要把文件整个搬进上下文」原则的直接体现。
+            let page_lines = page_lines_cap;
+            let mut end = start.saturating_add(page_lines).min(all_lines.len());
+            let mut more = end < all_lines.len();
+            let mut btr = false;
 
-    // 空结果提示（借鉴 jcode read 的 "(empty file)"）：
-    // 仅真实空文件显示"(空文件)"；行范围为空时说明原因，不再误导模型
-    let result_content = if result_content.trim().is_empty() {
-        if full_content.trim().is_empty() {
-            "(空文件)".to_string()
-        } else {
-            format!(
-                "(请求的行范围 {}-{} 未产生输出，文件共 {} 行)",
-                offset + 1,
-                offset + shown_lines,
-                total_lines
-            )
+            // 行数与字节数**双限**（参考要点 2）：
+            // 只限行数挡不住一行几 MB 的 JSONL；只限字节数则会把一行的中间切断。
+            // 按行回退天然保护 UTF-8 多字节边界。
+            if byte_budget > 0 {
+                let mut acc = 0usize;
+                let mut keep = 0usize;
+                for (i, l) in all_lines[start..end].iter().enumerate() {
+                    let cost = format_read_line(l).len() + 8; // +8：行号与制表符开销
+                    // keep>0 才允许中断：保证至少输出一行，不会因单行超限返回空
+                    if acc + cost > byte_budget && keep > 0 {
+                        btr = true;
+                        break;
+                    }
+                    acc += cost;
+                    keep = i + 1;
+                }
+                if keep < (end - start) {
+                    end = start + keep;
+                    more = true;
+                }
+            }
+            (all_lines[start..end].to_vec(), more, btr)
         }
-    } else {
-        result_content
     };
 
-    // 计算元信息：total_lines 始终基于完整内容（截断不再污染对文件规模的认知）
-    let read_start_line = offset + 1; // 转换为 1-based
-    let read_end_line = (offset + shown_lines).min(total_lines);
-    let is_full_read = offset == 0 && limit.is_none() && !was_truncated;
-    let status = if is_full_read {
-        "COMPLETE"
-    } else if was_truncated {
-        "PARTIAL_TRUNCATED"
-    } else {
-        "PARTIAL"
-    };
-
-    // 在结果开头添加结构化元信息标记，格式: [FILE_READ_META: ...]
-    // 即使内容被压缩截断到 200 字符，此标记仍能保留，防止 LLM 重复读取同一文件
-    let file_name = full_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unknown");
-    let meta_header = format!(
-        "[FILE_READ_META: file='{}', total_lines={}, read_range={}-{}, status={}]\n",
-        file_name, total_lines, read_start_line, read_end_line, status
+    let result_content = finish_read_file(
+        &full_path,
+        &window,
+        if has_range { offset + 1 } else { 1 },
+        has_more,
+        all_lines.len(),
+        true, // 全量路径下总行数总是精确的
+        byte_truncated,
+        with_hashes,
+        full_content.trim().is_empty(),
     );
-
-    let result_content = format!("{}{}", meta_header, result_content);
-
-    // 如果之前截断过，追加截断提示和 offset 读取提示
-    // 借鉴 jcode read：给出精确的续读 offset（基于实际展示行数），避免模型反复猜测
-    let result_content = if was_truncated {
-        format!(
-            "{}\n[file too large, truncated to ~{} bytes ({} lines shown). Use read_file offset={} to read more]",
-            result_content, context.max_file_read_size, shown_lines, shown_lines
-        )
-    } else {
-        result_content
-    };
-
-    // 根据文件大小给出不同的分片检索建议（v1.0.388：全部改用现存工具名）
-    let result_content = if total_lines > 3000 {
-        format!(
-            "{}\n[分片检索建议] 文件共 {} 行，较大。建议：\n  1. search_files 的 content 参数：按关键词检索相关代码位置\n  2. read_file 的 offset/limit 参数：按行号范围读取特定部分\n  3. list_directory：了解同目录相关文件",
-            result_content, total_lines
-        )
-    } else if total_lines > 800 {
-        format!(
-            "{}\n[提示] 文件共 {} 行，建议先用 search_files 的 content 参数定位，再用 read_file 的 offset/limit 读取具体行范围。",
-            result_content, total_lines
-        )
-    } else {
-        result_content
-    };
 
     // 读取成功：记录完整内容指纹，供 multi_edit 等写工具检测文件内容是否过期
     // （指纹基于解码后的完整内容，与 read_file_for_edit 返回的内容口径一致）
@@ -5754,9 +5741,337 @@ async fn execute_read_file(
     Ok(ToolExecutionResult::success("read_file", result_content))
 }
 
+/// read_file 的统一收尾：格式化行号 + 元信息头 + **分页续读信号**
+///
+/// # 为什么必须有续读信号（参考要点 3）
+///
+/// 旧实现只在「字节预算耗尽」时提示 `Use read_file offset=N`，于是出现一个隐蔽陷阱：
+/// 模型传了 `limit=200`、文件有 1000 行时，**没有任何提示**说下面还有内容，
+/// 模型会理所当然地以为文件只有 200 行。
+///
+/// 更糟的是那条提示里的 `offset` 用的是「本次显示行数」而非「累计位置」——
+/// 从第 100 行续读时它会让你重新从第 0 行开始（这里已修正为真实偏移）。
+///
+/// 现在的行为是：**只要还有没读到的内容，就一定给出 next_offset**。
+///
+/// # 机器可解析性
+///
+/// `[PAGING next_offset=N next_start_line=M has_more=true]` 这一段是给
+/// **脚本层**用的（见 script 侧的 `page_next` / `page_has_more`），
+/// 让脚本能自动续读完整个文件，而不需要模型一页一页手动请求。
+#[allow(clippy::too_many_arguments)]
+fn finish_read_file(
+    full_path: &Path,
+    lines: &[&str],
+    first_line: usize,      // 1-based
+    has_more: bool,
+    total_lines: usize,     // 精确值或下界
+    total_is_exact: bool,
+    byte_truncated: bool,
+    with_hashes: bool,
+    file_is_blank: bool,    // 整个文件是否只有空白
+) -> String {
+    let shown_lines = lines.len();
+
+    // ── 正文：带行号 ──
+    let body = if with_hashes {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                format!(
+                    "{:>6}\t#{} | {}",
+                    first_line + i,
+                    hash_line(line),
+                    format_read_line(line)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| format!("{:>6}\t{}", first_line + i, format_read_line(line)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // ── 空结果提示 ──
+    //
+    // `file_is_blank` 单独传入而不是靠 `total_lines == 0` 推断：
+    // 全文只有一个空行的文件（如 " \n"）也算「只有空白」，
+    // 那是 1 行而不是 0 行，靠行数推断会把旧行为从 "(空文件)" 变成一行空白。
+    let body = if body.trim().is_empty() {
+        if file_is_blank && !has_more {
+            "(空文件)".to_string()
+        } else {
+            format!(
+                "(请求的行范围 {}-{} 未产生输出，文件共 {} 行)",
+                first_line,
+                first_line + shown_lines,
+                total_lines
+            )
+        }
+    } else {
+        body
+    };
+
+    // ── 元信息头 ──
+    //
+    // 即使正文被压缩，此标记也应当保留（防止模型重复读同一文件）。
+    // `total_lines` 无法确定时写作 `N+`，读作「至少 N 行」——
+    // 大文件的精确行数需要全量扫描，而参考要点 5 明确建议不要每次都算。
+    let file_name = full_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown");
+    let total_display = if total_is_exact {
+        format!("{}", total_lines)
+    } else {
+        format!("{}+", total_lines)
+    };
+    let read_end_line = (first_line + shown_lines).saturating_sub(1);
+    let status = if !has_more && !byte_truncated {
+        "COMPLETE"
+    } else if byte_truncated {
+        "PARTIAL_TRUNCATED"
+    } else {
+        "PARTIAL"
+    };
+    let mut out = format!(
+        "[FILE_READ_META: file='{}', total_lines={}, read_range={}-{}, status={}]\n{}\n",
+        file_name, total_display, first_line, read_end_line, status, body
+    );
+
+    // ── 分页续读信号（关键）──
+    if has_more {
+        let next_offset = (first_line - 1) + shown_lines; // 0-based 下一页起点
+        let next_start_line = next_offset + 1;
+        out.push_str(&format!(
+            "[PAGING next_offset={} next_start_line={} has_more=true] 文件未读完：已显示第 {}-{} 行。\
+             继续读取请用 read_file(offset={}, limit={})。\n",
+            next_offset,
+            next_start_line,
+            first_line,
+            read_end_line,
+            next_offset,
+            READ_PAGE_MAX_LINES
+        ));
+        // 参考要点 4：大文件不要从第 1 行硬读，优先搜索定位
+        out.push_str(&format!(
+            "[提示] 文件较大且只需查特定内容时，建议先用 search_files 的 content 参数定位行号，\
+             再用 offset/limit 读取该处，避免逐页翻。\n"
+        ));
+    }
+
+    out
+}
+
 /// 读取文件时单行最大长度（借鉴 jcode read 的 MAX_LINE_LEN=2000）。
 /// 超过该长度的行截断显示，避免单行超长内容撑爆上下文。
 pub(crate) const MAX_READ_LINE_LEN: usize = 2000;
+
+// ── 大文件分页读取参数（v1.0.428）──
+//
+// 背景：`max_file_read_size` 默认 **10MB**，那是**内存安全**上限，不是
+// 上下文预算。一个 5000 行的源码文件约 150KB ≈ 4 万 token，而模型真正
+// 需要的往往只是其中一小段。
+//
+// 原则是：**不要把文件整个搬进上下文，而是按需取一小段**。
+// 故这里给出「一页」的默认边界，行数和字节数同时限制（二者先到者生效）。
+
+/// 计算本次读取的**页额度**（行数上限、字节上限）
+///
+/// - 显式给了 `limit`：尊重模型的意图，但字节仍不超过 `max_file_read_size`；
+/// - 未给 `limit`：按「一页」取 —— **脚本模式拿大页，模型模式拿小页**。
+///
+/// 脚本拿大页是双额度的自然延伸：它在沙箱里多读一些，过滤聚合后只把摘要
+/// 交给模型。若脚本与模型共享同一个页额度，它就只是在重复模型已有的工作。
+fn read_page_budget(explicit_limit: Option<usize>, max_file_read_size: usize) -> (usize, usize) {
+    let script = script_result_mode();
+    let (default_lines, default_bytes) = if script {
+        (SCRIPT_READ_PAGE_MAX_LINES, SCRIPT_READ_PAGE_MAX_BYTES)
+    } else {
+        (READ_PAGE_MAX_LINES, READ_PAGE_MAX_BYTES)
+    };
+    match explicit_limit {
+        Some(l) => (l.max(1), max_file_read_size.max(1)),
+        None => (
+            default_lines,
+            default_bytes.min(max_file_read_size).max(1),
+        ),
+    }
+}
+
+/// 单次 read_file 的**默认行数上限**（未显式给 limit 时生效）
+pub(crate) const READ_PAGE_MAX_LINES: usize = 2000;
+
+/// 单次 read_file 的**默认字节上限**（未显式给 limit 时生效）
+///
+/// 取值理由：约 64k token，单次读取仍足以覆盖绝大多数源文件全貌
+/// （2000 行 × 每行平均 80 字节 ≈ 160KB，故 256KB 通常先由行数触发）。
+pub(crate) const READ_PAGE_MAX_BYTES: usize = 256 * 1024;
+
+/// **脚本模式**下的单页行数上限
+///
+/// 双额度模型的自然延伸：模型一次只看一小页，脚本则可以在沙箱里多取一些，
+/// 在内部过滤聚合后再把摘要交出来。少了这一层，脚本每次都受限于模型额度，
+/// 「沙箱内过滤」就退化为「把模型本来就看到的内容换个格式」——省不了 token。
+pub(crate) const SCRIPT_READ_PAGE_MAX_LINES: usize = 20_000;
+
+/// **脚本模式**下的单页字节上限（对齐 rhai 字符串的 1MiB 硬边界）
+pub(crate) const SCRIPT_READ_PAGE_MAX_BYTES: usize = 1024 * 1024;
+
+/// 超过该体积的文件改用**流式**读取路径
+///
+/// 流式路径不把整个文件读进内存：跳过 offset 之前的内容只数换行、
+/// 窗口内的行才解码。低于此阈值的文件走原有全量路径 ——
+/// 全量路径能拿到精确的 `total_lines` 与完整文件指纹（`record_file_fingerprint`
+/// 依赖完整内容做「读后是否被改」检测），这些能力不应为省内存而牺牲。
+const READ_STREAM_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 流式分页读取的窗口结果
+struct ReadPage {
+    /// 窗口内的行（已解码，不含换行符）
+    lines: Vec<String>,
+    /// 窗口之后文件中**是否还有**更多行
+    has_more: bool,
+    /// 已知的行数下界；`has_more` 为真时小于真实总行数
+    known_lines: usize,
+    /// 是否因触到字节上限而停止（区别于行数上限/EOF）
+    hit_byte_cap: bool,
+}
+
+/// 流式分页读取：**不把整个文件读进内存**
+///
+/// # 为什么按 `\n` 切行来跳过是安全的
+///
+/// 支持的编码里，任何多字节序列的**后续字节都不可能是 0x0A**：
+/// - UTF-8 续字节 0x80..0xBF
+/// - GBK 低位字节 0x40..0xFE（不含 0x7F）
+/// - Shift_JIS 第二字节 0x40..0x7E / 0x80..0xFC
+/// - Big5 第二字节 0x40..0x7E / 0xA1..0xFE
+///
+/// 故按 0x0A 切分永远不会把字符切坏，切片末尾一定是完整的字符边界。
+/// 这也保证了「按窗口解码」与「按整个文件解码」结果一致。
+///
+/// # 三阶段
+///
+/// 1. **跳过**：把 `start_line` 之前的内容读完并丢弃，只累计换行数，不解码。
+/// 2. **采集**：把窗口内的行以**整行**为单位追加进 `slab`（字节上限在追加完整行之后才检查）。
+/// 3. **探测**：再尝试读一行——读得到说明还有后续。
+///
+/// # 关于「整行追加」
+///
+/// 字节上限的检查放在**追加完一整行之后**，因此 slab 的结尾永远是行边界。
+/// 代价是最多超出 `max_bytes` 一个行的长度，换来的是「不会输出半行乱码」。
+async fn read_file_page_streaming(
+    path: &std::path::Path,
+    start_line: usize,
+    max_lines: usize,
+    max_bytes: usize,
+) -> ToolResult<ReadPage> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let file = tokio::fs::File::open(path).await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "read_file".to_string(),
+        message: format!("打开 文件 失败: {}", io_error_reason(&e)),
+    })?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(8 * 1024);
+
+    // ── 阶段 1：跳到起始行 ──
+    // 只数换行，不保留内容 —— 这是省内存的关键：O(1) 内存而非 O(file)。
+    let mut skipped: usize = 0;
+    while skipped < start_line {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf).await.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "read_file".to_string(),
+                message: format!("读取 文件 失败: {}", io_error_reason(&e)),
+            }
+        })?;
+        if n == 0 {
+            // 提前到达 EOF：请求的行范围在文件末尾之后，交给上层按空结果处理
+            break;
+        }
+        skipped += 1;
+    }
+
+    // ── 阶段 2：采集窗口 ──
+    let mut slab: Vec<u8> = Vec::with_capacity(max_bytes.min(1024 * 1024) + 1024);
+    let mut collected: usize = 0;
+    let mut hit_byte_cap = false;
+    loop {
+        if collected >= max_lines {
+            break;
+        }
+        if slab.len() >= max_bytes {
+            hit_byte_cap = true;
+            break;
+        }
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf).await.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "read_file".to_string(),
+                message: format!("读取 文件 失败: {}", io_error_reason(&e)),
+            }
+        })?;
+        if n == 0 {
+            break;
+        }
+        slab.extend_from_slice(&line_buf);
+        collected += 1;
+    }
+
+    // ── 阶段 3：确认是否还有后续 ──
+    let mut has_more = hit_byte_cap || collected >= max_lines;
+    if has_more {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf).await.unwrap_or(0);
+        has_more = n > 0;
+    }
+
+    let text = crate::decode_output(&slab);
+    let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+
+    // 已知行数下界：已跳过的 + 已采集的 + （若还有）至少一行的余量
+    let known_lines = skipped + lines.len() + usize::from(has_more);
+
+    Ok(ReadPage {
+        lines,
+        has_more,
+        known_lines,
+        hit_byte_cap,
+    })
+}
+
+/// 流式路径的二进制预检（读前若干 KB，含 `\x00` 即判为二进制）
+///
+/// 参考实现要点 7：二进制不要当文本塞给模型，只回报 size 即可。
+async fn detect_binary_head(path: &std::path::Path, file_len: u64) -> ToolResult<()> {
+    use tokio::io::AsyncReadExt;
+
+    let mut f = tokio::fs::File::open(path).await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "read_file".to_string(),
+        message: format!("打开 文件 失败: {}", io_error_reason(&e)),
+    })?;
+    let mut head = vec![0u8; 8192];
+    let n = f.read(&mut head).await.unwrap_or(0);
+    if head[..n].contains(&0x00) {
+        return Err(ToolError::ExecutionFailed {
+            tool: "read_file".to_string(),
+            message: format!(
+                "文件 '{}' 是二进制文件（包含 null 字节），大小 {} 字节，无法作为文本读取。\
+                 如需内容请用专用工具解析，不要当作文本读取。",
+                path.display(),
+                file_len
+            ),
+        });
+    }
+    Ok(())
+}
 
 /// 格式化读取输出中的单行：超长行截断并追加省略标记
 pub(crate) fn format_read_line(line: &str) -> String {
@@ -10170,6 +10485,240 @@ mod tests {
             "脚本应能看到超过模型额度的内容，实际 {} 字节",
             script_len
         );
+    }
+
+    // =========================================================================
+    // v1.0.428：大文件分页读取
+    // =========================================================================
+
+    /// 超过一页时，必须给出可解析的续读信号，且 next_offset 是**真实累计位置**
+    ///
+    /// # 这条测试在防什么
+    ///
+    /// 旧实现只在「字节预算耗尽」时提示续读，且提示里的 offset 用的是
+    /// 「本次显示行数」而非「累计位置」—— 从第 100 行续读时它会让模型
+    /// 重新从第 0 行开始，于是模型反复读同一段，永远读不到后面的内容。
+    #[tokio::test]
+    async fn read_file_pages_and_reports_true_next_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("long.txt");
+        // 5000 行，远超默认页 2000 行
+        let body: String = (0..5000).map(|i| format!("line-{}\n", i)).collect();
+        std::fs::write(&p, &body).unwrap();
+
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+
+        // 第 1 页
+        let r1 = ex
+            .execute("read_file", &serde_json::json!({"file_path": "long.txt"}))
+            .await
+            .unwrap();
+        let c1 = r1.content.unwrap_or_default();
+        assert!(
+            c1.contains("[PAGING next_offset=2000 "),
+            "第 1 页应给出 next_offset=2000，实际输出:\n{}",
+            &c1[..c1.len().min(400)]
+        );
+        assert!(c1.contains("has_more=true"), "必须声明还有后续");
+        assert!(c1.contains("status=PARTIAL"), "不能自称读完了");
+
+        // 第 2 页：offset 必须接着 2000，且能真正拿到新内容
+        let r2 = ex
+            .execute("read_file", &serde_json::json!({"file_path":"long.txt", "offset": 2000}))
+            .await
+            .unwrap();
+        let c2 = r2.content.unwrap_or_default();
+        assert!(
+            c2.contains("line-2000"),
+            "第 2 页首行应为 line-2000，实际:\n{}",
+            &c2[..c2.len().min(200)]
+        );
+        // 读到第 4000 行后，仍应有后续
+        assert!(c2.contains("[PAGING next_offset=4000 "), "第 2 页应给出 4000");
+
+        // 最后一页：必须明确表示读完了
+        let r3 = ex
+            .execute("read_file", &serde_json::json!({"file_path":"long.txt", "offset": 4000}))
+            .await
+            .unwrap();
+        let c3 = r3.content.unwrap_or_default();
+        assert!(
+            !c3.contains("has_more=true"),
+            "最后一页不得再声称有后续:\n{}",
+            &c3[..c3.len().min(200)]
+        );
+        assert!(c3.contains("status=COMPLETE"), "最后一页应为 COMPLETE");
+        assert!(c3.contains("line-4999"), "末行内容应可见");
+    }
+
+    /// 空文件与「只有空行」的文件，行为与分页改造前一致
+    ///
+    /// # 这条锁的是什么
+    ///
+    /// 分页改造把正文切成窗口后，「文件是否只有空白」不能再靠行数推断 ——
+    /// `" \n"` 是 1 行而非 0 行。改为显式的 `file_is_blank` 参数传递，
+    /// 以保住既有语义。任何把它换回行数推断的改动都会让本测试变红。
+    ///
+    /// 注意：只含空白的文件（`" \n"` / `"   "`）**本来就**显示为「第 1 行」
+    /// 而不是 `(空文件)` —— 格式化后的 `"     1\t "` 去掉首尾空白后是 `"1"`，
+    /// 非空。这是分页改造前就有的行为，本轮**没有**改变它；
+    /// 结构上它确实有 1 行，说成「1 行空白」比说「空文件」更准确。
+    #[tokio::test]
+    async fn read_file_blank_files_keep_prior_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+
+        // 真正的空文件（0 行）→ (空文件)
+        std::fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let c = ex
+            .execute("read_file", &serde_json::json!({"file_path": "empty.txt"}))
+            .await
+            .unwrap()
+            .content
+            .unwrap_or_default();
+        assert!(
+            c.contains("(空文件)"),
+            "空文件应报 (空文件)，实际: {}",
+            &c[..c.len().min(120)]
+        );
+
+        // 只有空白的文件：有 1 行，如实显示为第 1 行（与改造前一致）
+        for (name, content) in [("nl.txt", "\n"), ("spaces.txt", "   ")] {
+            std::fs::write(dir.path().join(name), content).unwrap();
+            let c = ex
+                .execute("read_file", &serde_json::json!({"file_path": name}))
+                .await
+                .unwrap()
+                .content
+                .unwrap_or_default();
+            assert!(
+                c.contains("total_lines=1") && !c.contains("(空文件)"),
+                "{} 应报 1 行而非空文件，实际: {}",
+                name,
+                &c[..c.len().min(120)]
+            );
+        }
+    }
+
+    /// 给了 limit 但没读完时，同样**必须**给续读信号
+    ///
+    /// 这是旧实现最隐蔽的漏洞：模型传 `limit=200` 读一个 1000 行的文件，
+    /// 旧代码什么都不提示，模型就以为文件只有 200 行。
+    #[tokio::test]
+    async fn read_file_signals_more_even_when_limit_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.txt");
+        std::fs::write(&p, (0..1000).map(|i| format!("r{}\n", i)).collect::<String>()).unwrap();
+
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        let r = ex
+            .execute("read_file", &serde_json::json!({"file_path":"m.txt", "limit": 200}))
+            .await
+            .unwrap();
+        let c = r.content.unwrap_or_default();
+        assert!(
+            c.contains("[PAGING next_offset=200 "),
+            "传了 limit 也必须告知还有内容，实际:\n{}",
+            &c[..c.len().min(400)]
+        );
+    }
+
+    /// 脚本模式必须拿到**比模型更多的数据**，且不能被模型侧缓存污染
+    ///
+    /// 后半段是 v1.0.428 修掉的真实缺陷：缓存键原先只用 (工具名, 参数)，
+    /// 两种额度模式共用一个键，于是「先跑模型侧、再跑脚本」时脚本会命中
+    /// 模型那份小结果 —— 双额度静默失效。
+    #[tokio::test]
+    async fn script_reads_more_than_model_and_cache_is_mode_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("big2.txt");
+        let body: String = (0..8000).map(|i| format!("row-{} data\n", i)).collect();
+        std::fs::write(&p, &body).unwrap();
+
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        let args = serde_json::json!({"file_path": "big2.txt"});
+
+        // 顺序刻意为「先模型、后脚本」—— 正是会触发缓存串味的顺序
+        let m = ex.execute("read_file", &args).await.unwrap();
+        let s = ex.execute_for_script("read_file", &args).await.unwrap();
+        let mlen = m.content.as_deref().unwrap_or_default().len();
+        let slen = s.content.as_deref().unwrap_or_default().len();
+
+        assert!(
+            mlen < slen,
+            "模型侧应只见一页({})，脚本侧应见更多({})",
+            mlen,
+            slen
+        );
+        // 脚本侧应能拿到远超模型一页的内容
+        assert!(
+            slen > mlen * 2,
+            "脚本侧应显著多于模型侧：model={} script={}",
+            mlen,
+            slen
+        );
+    }
+
+    /// 大文件走流式路径：结果内容与全量路径语义一致
+    #[tokio::test]
+    async fn streaming_path_matches_full_path_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("huge.txt");
+        // 超过流式阈值（8MB），且行数远超默认页
+        // 用「长行」而不是「海量行」把体积顶到阈值以上：
+        // 200k 短行只有 1.6MB，测不到流式分支；写测试不该靠堆行数。
+        let filler = "x".repeat(96);
+        let mut body = String::with_capacity(9 * 1024 * 1024);
+        for i in 0..100_000u64 {
+            body.push_str(&format!("l{} {}\n", i, filler));
+        }
+        std::fs::write(&p, &body).unwrap();
+        assert!(std::fs::metadata(&p).unwrap().len() > 8 * 1024 * 1024);
+
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        // 不给范围 → 应给出第一页 + 续读信号
+        let r = ex
+            .execute("read_file", &serde_json::json!({"file_path":"huge.txt"}))
+            .await
+            .unwrap();
+        let c = r.content.unwrap_or_default();
+        assert!(c.contains("[PAGING next_offset=2000 "), "流式路径也要有分页信号");
+        assert!(
+            c.contains("l0 x"),
+            "首行应可见，实际头部: {}",
+            &c[..c.len().min(160)]
+        );
+        // 大文件下 total_lines 是下界（不全文扫描换精确值）
+        assert!(
+            c.contains("total_lines=2001+"),
+            "大文件不应全文扫描算精确行数，应给下界，实际头部: {}",
+            &c[..c.len().min(120)]
+        );
+
+        // 二进制文件必须被识别，不得当文本塞给模型
+        let bin = dir.path().join("a.bin");
+        std::fs::write(&bin, [0u8, 1, 2, 3, 0, 255]).unwrap();
+        let e = ex
+            .execute("read_file", &serde_json::json!({"file_path":"a.bin"}))
+            .await
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("二进制"), "应识别为二进制，实际: {}", msg);
     }
 
     #[tokio::test]

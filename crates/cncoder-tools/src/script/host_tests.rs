@@ -504,8 +504,20 @@ fn build_tool_has_usage_guidelines() {
     let tool = build_tool();
     assert!(!tool.usage_guidelines.is_empty());
     let joined = tool.usage_guidelines.join(" | ");
-    assert!(joined.contains("第二轮"), "应说明两阶段语义");
+    // v1.0.428：两阶段已升级为「多趟」，措辞随之改变 ——
+    // 关键信息是「结果不是立刻可读，但脚本会自动继续」，而不是「只有第二轮」。
+    assert!(
+        joined.contains("该轮工具执行完") && joined.contains("下一轮"),
+        "应说明结果就绪时机与自动续轮语义，实际: {}",
+        joined
+    );
     assert!(joined.contains("sink.text"), "应说明输出写法");
+    // 自动分页是本轮的核心能力，必须在描述里可被发现
+    assert!(
+        joined.contains("read_all"),
+        "应说明 tools.read_all 可自动翻页读完整文件，实际: {}",
+        joined
+    );
 }
 
 #[test]
@@ -658,21 +670,32 @@ fn script_tool_definition_is_complete() {
 /// 不用墙钟耗时 —— 后者在并发负载下会随机变红。
 #[tokio::test(flavor = "multi_thread")]
 async fn total_budget_covers_tool_execution() {
+    // windows 用 `&`，unix 用 `;`：两者都是「顺序执行，不管前者结果」
+    let seq_op = if cfg!(windows) { " & " } else { "; " };
     let sleep_cmd = if cfg!(windows) {
         "ping -n 3 127.0.0.1"
     } else {
         "sleep 1.2"
     };
+    // 三次调用必须**互不相同**（v1.0.428 起同参数 `invoke` 会被去重，
+    // 写三遍同一条命令将只得到一次调用，也就测不到「串行累加超时」）。
+    // 故给每条命令追加一个仅用于区分参数的尾随 echo —— 不改变被测性质
+    // （每条仍各跑约 3 次 ping 间隔 / 1.2 秒），只是让三者参数不同。
+    let call0 = invoke_run_command(sleep_cmd);
+    let call1 = invoke_run_command(&format!("{}{}echo 1", sleep_cmd, seq_op));
+    let call2 = invoke_run_command(&format!("{}{}echo 2", sleep_cmd, seq_op));
     let code = format!(
         r#"
-        let a = {c};
-        let b = {c};
-        let d = {c};
+        let a = {c0};
+        let b = {c1};
+        let d = {c2};
         sink.text("r0=" + tools.result(0));
         sink.text("r1=" + tools.result(1));
         sink.text("r2=" + tools.result(2));
         "#,
-        c = invoke_run_command(sleep_cmd)
+        c0 = call0,
+        c1 = call1,
+        c2 = call2
     );
 
     // 预算取下界 100ms，远小于 3 × 1.2s 串行执行
@@ -1199,4 +1222,164 @@ async fn side_effect_tools_run_in_registration_order() {
             seg.chars().take(150).collect::<String>()
         );
     }
+}
+
+// ============================================================================
+// v1.0.428：自动分页读完整份大文件
+// ============================================================================
+
+/// `tools.read_all` 应自动把大文件翻完，且**脚本只写了一次调用**
+///
+/// # 这条测试钉住的契约
+///
+/// 「让脚本层自动做分页」的全部价值在于：模型**不需要**知道有分页这回事。
+/// 如果实现退化成「脚本自己写循环调 invoke + 算 offset」，那么换个模型、
+/// 或者模型忘了写循环，分页就失效了 —— 责任被转移回模型，不叫自动化。
+///
+/// 脚本代码里只有一句 `tools.read_all(path, 8)`，没有任何 offset 计算、
+/// 没有任何循环 —— 翻页全部由宿主在多趟之间完成。
+#[tokio::test]
+async fn read_all_paginates_automatically_across_passes() {
+    // 5000 行 > 脚本页额度 2000 行，必须翻 3 页才读完
+    let content: String = (0..5000).map(|i| format!("ALPHA-{}\n", i)).collect();
+    let p = write_temp(&content);
+
+    // 注意 max_output_tokens 要给足：5000 行拼起来约 100KB，
+    // 默认 10000 token（40KB）会把**中间**截掉 —— 那是输出封顶的正常行为，
+    // 与分页是否正确无关。此处放大预算只为让断言能看到全部三页。
+    let code = format!(
+        r#"
+        let r = tools.read_all("{}", 10);
+        sink.text("pages=" + r.pages);
+        sink.text_line("complete=" + r.complete);
+        sink.text(r.text);
+        "#,
+        p
+    );
+
+    let res = run_with(&code, json!({ "max_output_tokens": 60000 }))
+        .await
+        .unwrap();
+    let out = res.content.unwrap_or_default();
+
+    assert!(
+        out.contains("complete=true"),
+        "宿主应把文件读完，实际输出尾部: {}",
+        &out[out.len().saturating_sub(300)..]
+    );
+    // 首尾内容都要在，证明 3 页被正确拼接（顺序错乱会缺中间或重复）
+    assert!(out.contains("ALPHA-0"), "应含首行");
+    assert!(out.contains("ALPHA-4999"), "应含末行");
+    assert!(out.contains("ALPHA-2000"), "应含第 2001 行（第二页起点）");
+    assert!(out.contains("ALPHA-3999"), "应含第三页内容");
+
+    // 页数标记应为 3（5000 行 / 2000 行）
+    assert!(
+        out.contains("pages=3"),
+        "应恰好翻 3 页，实际输出: {}",
+        &out[..out.len().min(200)]
+    );
+
+    // 机器可读元信息必须被剥离，否则拼出来的正文里会混进 3 份 FILE_READ_META
+    assert!(
+        !out.contains("[FILE_READ_META:"),
+        "拼接结果不应残留 FILE_READ_META"
+    );
+    assert!(!out.contains("[PAGING "), "拼接结果不应残留 PAGING 行");
+}
+
+/// 达到 `max_pages` 上限时应停手，并如实报告未读完
+///
+/// 与上一条互为对照：自动分页**必须有上界**，否则模型一次 `read_all`
+/// 就能把宿主变成一个不受控的长任务。
+#[tokio::test]
+async fn read_all_stops_at_max_pages_and_reports_incomplete() {
+    let content: String = (0..5000).map(|i| format!("BETA-{}\n", i)).collect();
+    let p = write_temp(&content);
+
+    // 只允许翻 1 页 → 必然读不完
+    let code = format!(
+        r#"
+        let r = tools.read_all("{}", 1);
+        sink.text("complete=" + r.complete);
+        sink.text("pages=" + r.pages);
+        sink.text(r.text);
+        "#,
+        p
+    );
+
+    let res = run(&code).await.unwrap();
+    let out = res.content.unwrap_or_default();
+
+    assert!(
+        out.contains("complete=false"),
+        "只翻 1 页不可能读完，必须如实报告，实际: {}",
+        &out[..out.len().min(200)]
+    );
+    assert!(out.contains("pages=1"), "应恰好取 1 页");
+    assert!(out.contains("BETA-0"), "首页内容应在");
+    assert!(!out.contains("BETA-4999"), "不该出现末行（超上限即停手）");
+}
+
+/// 小文件应**一页读完**，不多余地多跑趟
+///
+/// 防的是另一个方向的退化：为了翻页而翻页。
+#[tokio::test]
+async fn read_all_single_page_for_small_file() {
+    let p = write_temp("SMALL-ONLY-LINE\n");
+    let code = format!(
+        r#"
+        let r = tools.read_all("{}", 5);
+        sink.text("complete=" + r.complete);
+        sink.text("pages=" + r.pages);
+        sink.text(r.text);
+        "#,
+        p
+    );
+    let res = run(&code).await.unwrap();
+    let out = res.content.unwrap_or_default();
+    assert!(out.contains("complete=true"), "小文件应一次读完");
+    assert!(out.contains("pages=1"), "小文件应只取 1 页");
+    assert!(out.contains("SMALL-ONLY-LINE"), "内容应可见");
+}
+
+/// `read_all` 产出的正文必须能被脚本用于聚合 —— 这才是省 token 的落点
+///
+/// 前几条测「读全了」，这条测「读全之后能算出模型真正要的那一个数字」。
+#[tokio::test]
+async fn read_all_content_is_usable_for_in_sandbox_aggregation() {
+    // 1000 行「噪音 + 目标行」，目标行只出现 1 次
+    let mut content = String::new();
+    for i in 0..1000 {
+        if i == 777 {
+            content.push_str("NEEDLE-777\n");
+        } else {
+            content.push_str(&format!("noise-{}\n", i));
+        }
+    }
+    let p = write_temp(&content);
+
+    let code = format!(
+        r#"
+        let r = tools.read_all("{}", 5);
+        // 只把命中行交给模型，而不是整份文件
+        if r.text.contains("NEEDLE-777") {{
+            sink.text("hit: NEEDLE-777");
+        }} else {{
+            sink.text("miss");
+        }}
+        "#,
+        p
+    );
+    let res = run(&code).await.unwrap();
+    let out = res.content.unwrap_or_default();
+    assert!(
+        out.contains("hit: NEEDLE-777"),
+        "脚本应在沙箱内定位到目标行，实际: {}",
+        &out[..out.len().min(300)]
+    );
+    assert!(
+        !out.contains("noise-500"),
+        "模型侧不该看到与结论无关的中间内容"
+    );
 }
