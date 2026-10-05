@@ -168,11 +168,21 @@ fn take_calls_drains_so_second_pass_indices_restart_at_zero() {
     .unwrap();
     assert_eq!(tools.take_calls().len(), 1);
 
-    // 关键断言：取走后登记区必须为空
+    // 关键断言：取走后**本趟待执行区**必须为空。
+    //
+    // 【v1.0.429】不能�� `count_public()` 来断言 —— 它按修复后的语义
+    // 返回**累计**已登记数（读 `all_calls`），而 `all_calls` 是**故意不清空**的：
+    // 它给每个调用提供跨趟稳定的序号，是「同参去重 + 结果累积」的基础。
+    // 「本趟待执行数」的正确观察入口是 `take_calls()` 的返回长度。
+    assert!(
+        tools.take_calls().is_empty(),
+        "take_calls 后本趟待执行区应被清空，否则宿主会重复执行同一批调用"
+    );
+    // 累计数仍为 1（不清空是**设计意图**，不是泄漏）
     assert_eq!(
         tools.count_public(),
-        0,
-        "take_calls 后登记区应被清空，否则第二轮序号会后移"
+        1,
+        "all_calls 跨趟累积不应清空 —— 它是稳定序号的依据"
     );
 
     // 第二轮：同一段脚本再次 invoke，序号必须重新从 0 开始

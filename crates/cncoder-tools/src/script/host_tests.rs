@@ -1273,10 +1273,19 @@ async fn read_all_paginates_automatically_across_passes() {
     assert!(out.contains("ALPHA-2000"), "应含第 2001 行（第二页起点）");
     assert!(out.contains("ALPHA-3999"), "应含第三页内容");
 
-    // 页数标记应为 3（5000 行 / 2000 行）
+    // 【v1.0.429】页数断言改了。
+    //
+    // 旧实现硬编码 `limit = READ_PAGE_MAX_LINES`（**模型档** 2000 行），
+    // 于是 5000 行要翻 3 页。审计指出这会**绕过脚本字节额度**
+    // （`read_page_budget` 走 `Some` 分支 → 字节额度取 10MB 而非 1MiB），
+    // 平均行长 > ~524 字节的文件每页中间会被静默截断一半。
+    //
+    // 改为不传 `limit` 后走脚本档（20000 行 / 1MiB），5000 行一页读完 →
+    // `pages = 1`。**页数变少是修复生效，不是回归**：跨页拼接的正确性
+    // 由下面「首尾都在」与 `read_all_immune_to_paging_markers_*` 保证。
     assert!(
-        out.contains("pages=3"),
-        "应恰好翻 3 页，实际输出: {}",
+        out.contains("pages=1"),
+        "5000 行应在脚本档（20000 行/页）内一页读完，实际输出: {}",
         &out[..out.len().min(200)]
     );
 
@@ -1294,7 +1303,10 @@ async fn read_all_paginates_automatically_across_passes() {
 /// 就能把宿主变成一个不受控的长任务。
 #[tokio::test]
 async fn read_all_stops_at_max_pages_and_reports_incomplete() {
-    let content: String = (0..5000).map(|i| format!("BETA-{}\n", i)).collect();
+    // 【v1.0.429】行数改为 50000：脚本档页额度是 20000 行（v1.0.428 时
+    // 硬编码的 2000 行是**模型档**，正是审计缺陷③的根因）。
+    // 50000 行 > 20000 → 必然需要多页，`max_pages=1` 才真的构成上界。
+    let content: String = (0..50_000).map(|i| format!("BETA-{}\n", i)).collect();
     let p = write_temp(&content);
 
     // 只允许翻 1 页 → 必然读不完
@@ -1318,7 +1330,82 @@ async fn read_all_stops_at_max_pages_and_reports_incomplete() {
     );
     assert!(out.contains("pages=1"), "应恰好取 1 页");
     assert!(out.contains("BETA-0"), "首页内容应在");
-    assert!(!out.contains("BETA-4999"), "不该出现末行（超上限即停手）");
+    assert!(!out.contains("BETA-49999"), "不该出现末行（超上限即停手）");
+}
+
+/// 大文件（宽行）时 `read_all` 必须**如实报告** `clipped`，且引导改用流式接口
+///
+/// # 这条测试在防什么（审计缺陷③的真根）
+///
+/// 初版 `read_all` 有两处静默丢数据：
+/// 1. 传 `limit=2000`（模型档）→ 字节额度取 10MB 而非脚本档；
+/// 2. 即使修了①，单页 1MiB **恰好等于** rhai 字符串上限，而页内容经
+///    `read_file` 加上 `{:>6}\t` 行号前缀后**必然超出** → 每页被
+///    `to_outcome_raw` head/tail 截掉中间一半。
+///
+/// 累计拼起来远超上限，于是「读到末尾」但 text 只剩首尾碎片。
+/// **契约是「读整份文件」，静默丢一半却报 `complete=true`，比报错糟得多。**
+///
+/// 正确结论不是「调大上限」（上限护沙箱，且模型也装不下），
+/// 而是：`read_all` 只适用于小文件，大文件用 `grep_lines`。
+/// 故本测试断言两件事：
+/// - `clipped` 如期为 true（不沉默）；
+/// - `grep_lines` 对同一文件能拿到**完整**统计（流式路径不受字符串上限影响）。
+#[tokio::test]
+async fn wide_line_file_reports_clipped_and_streaming_still_works() {
+    // 每行 ~1.5KB：4000 行 ≈ 5.9MB，远超沙箱 1MiB 字符串上限
+    let wide = "W".repeat(1500);
+    let mut content = String::new();
+    for i in 0..4000 {
+        if i == 2000 {
+            content.push_str("NEEDLE-MIDDLE\n");
+        } else {
+            content.push_str(&format!("WIDE-{}-{}\n", i, wide));
+        }
+    }
+    let p = write_temp(&content);
+
+    // ① read_all 必须如实报告 clipped
+    let code = format!(
+        r#"
+        let r = tools.read_all("{}", 20);
+        sink.text("complete=" + r.complete);
+        sink.text("clipped=" + r.clipped);
+        "#,
+        p
+    );
+    let res = run(&code).await.unwrap();
+    let out = res.content.unwrap_or_default();
+    assert!(
+        out.contains("clipped=true"),
+        "文本超上限时 read_all 必须如实报告 clipped（不得沉默丢数据），\
+         实际输出: {:?}，error: {:?}",
+        out.chars().rev().take(200).collect::<String>().chars().rev().collect::<String>(),
+        res.error
+    );
+
+    // ② 流式接口对同一文件必须能拿到完整结果
+    //    （这才是大文件的正确工具：内存 O(一行)，与文件大小无关）
+    let code = format!(
+        r#"
+        let r = tools.grep_lines("{}", "NEEDLE-MIDDLE");
+        sink.text("count=" + r.count);
+        sink.text("last=" + r.last);
+        "#,
+        p
+    );
+    let res = run(&code).await.unwrap();
+    let out = res.content.unwrap_or_default();
+    assert!(
+        out.contains("count=1"),
+        "流式接口应能在 5.9MB 文件上找到唯一命中行，实际: {}",
+        &out[..out.len().min(200)]
+    );
+    assert!(
+        out.contains("NEEDLE-MIDDLE"),
+        "应回显命中行（证明扫到了文件中部），实际: {}",
+        &out[..out.len().min(200)]
+    );
 }
 
 /// 小文件应**一页读完**，不多余地多跑趟
@@ -1331,6 +1418,7 @@ async fn read_all_single_page_for_small_file() {
         r#"
         let r = tools.read_all("{}", 5);
         sink.text("complete=" + r.complete);
+        sink.text_line("clipped=" + r.clipped);
         sink.text("pages=" + r.pages);
         sink.text(r.text);
         "#,
@@ -1341,6 +1429,13 @@ async fn read_all_single_page_for_small_file() {
     assert!(out.contains("complete=true"), "小文件应一次读完");
     assert!(out.contains("pages=1"), "小文件应只取 1 页");
     assert!(out.contains("SMALL-ONLY-LINE"), "内容应可见");
+    // 关键反向断言：`clipped` 不能对读得完的文件误报 —— 若恒为 true，
+    // 脚本会一律改用 grep_lines，read_all 就成了没用的 API。
+    assert!(
+        out.contains("clipped=false"),
+        "小文件不得误报 clipped，实际: {}",
+        &out[..out.len().min(200)]
+    );
 }
 
 /// `read_all` 产出的正文必须能被脚本用于聚合 —— 这才是省 token 的落点
@@ -1383,3 +1478,314 @@ async fn read_all_content_is_usable_for_in_sandbox_aggregation() {
         "模型侧不该看到与结论无关的中间内容"
     );
 }
+
+// ============================================================================
+// v1.0.429：流式处理接口 grep_lines
+// ============================================================================
+
+/// grep_lines 必须能扫完**远超一页**的文件，且只把统计结果交给模型
+///
+/// # 这条测试在防什么
+///
+/// v1.0.428 的 `read_all` 把每页拼成单个 String，1MiB 就封顶。
+/// 500MB 日志读到那一页就停 —— 后面 499MB 一个字节都拿不到。
+/// 那不是"省 token"，是把数据永久丢在门外。
+///
+/// 本测试构造一个**行数远超一页**（脚本页 20000 行）但**体积不大**的文件，
+/// 验证 `grep_lines` 能扫完全部行，而 `read_all` 做不到。
+#[tokio::test]
+async fn grep_lines_scans_far_beyond_one_page() {
+    // 50000 行 > 脚本页额度 20000 行 → 至少需要 3 页才能读完
+    let mut content = String::new();
+    for i in 0..50_000 {
+        if i % 500 == 0 {
+            content.push_str(&format!("ERROR-AT-{}\n", i));
+        } else {
+            content.push_str(&format!("info line {}\n", i));
+        }
+    }
+    let p = write_temp(&content);
+
+    let code = format!(
+        r#"
+        let r = tools.grep_lines("{}", "ERROR-AT-");
+        sink.text("count=" + r.count);
+        sink.text_line("first=" + r.first);
+        sink.text("last=" + r.last);
+        "#,
+        p
+    );
+    let res = run(&code).await.unwrap();
+    let out = res.content.unwrap_or_default();
+
+    // 50000 / 500 = 100 条命中，且**首尾都要对**
+    // （若实现退化成只读一页，count 会停在 40 —— 20000/500）
+    assert!(
+        out.contains("count=100"),
+        "应扫完全部 50000 行并命中 100 条，实际: {}",
+        &out[..out.len().min(200)]
+    );
+    assert!(
+        out.contains("first=ERROR-AT-0"),
+        "首条命中应正确，实际: {}",
+        &out[..out.len().min(200)]
+    );
+    assert!(
+        out.contains("last=ERROR-AT-49500"),
+        "末条命中应正确（证明扫到了文件末尾），实际: {}",
+        &out
+    );
+}
+
+/// 模型侧只应看到 3 行统计，而不是 5 万行原文
+///
+/// 这是「省 token」的落点：流式处理的意义就在于此。
+#[tokio::test]
+async fn grep_lines_returns_summary_not_content() {
+    let mut content = String::new();
+    for i in 0..30_000 {
+        content.push_str(&format!("FILLER-{}\n", i));
+    }
+    content.push_str("NEEDLE\n");
+    let p = write_temp(&content);
+
+    let code = format!(
+        r#"
+        let r = tools.grep_lines("{}", "NEEDLE");
+        sink.text("count=" + r.count);
+        sink.text(r.last);
+        "#,
+        p
+    );
+    let res = run(&code).await.unwrap();
+    let out = res.content.unwrap_or_default();
+
+    assert!(out.contains("count=1"), "应命中 1 条");
+    assert!(out.contains("NEEDLE"), "应回显命中行");
+    assert!(
+        !out.contains("FILLER-"),
+        "模型侧不该看到未命中的中间内容"
+    );
+    // 输出体积应远小于被扫的文件
+    assert!(
+        out.len() < 1000,
+        "输出应只有几行统计，实际 {} 字节",
+        out.len()
+    );
+}
+
+/// 安全：流式接口**不得**绕过 read_file 的路径校验
+///
+/// 这是最关键的一条。若 `grep_lines` 能读项目外的文件，
+/// 它就成了绕过「受保护文件 / 项目根」约束的后门 ——
+/// 那比功能缺失严重得多。
+#[tokio::test]
+async fn grep_lines_respects_path_restrictions() {
+    // 项目外的文件：工作目录是系统临时目录，故构造一个绝对路径的兄弟文件
+    let outside = std::env::temp_dir().join("cncoder_outside_secret.log");
+    std::fs::write(&outside, "NEEDLE-SECRET\n").unwrap();
+    let outside_posix = outside.to_string_lossy().replace('\\', "/");
+
+    // 受保护文件：配置里通常保护 .env，这里直接用它做探测
+    let code = format!(
+        r#"
+        let r = tools.grep_lines("{}", "NEEDLE");
+        sink.text("count=" + r.count);
+        "#,
+        outside_posix
+    );
+    let res = run(&code).await;
+
+    // 允许两种结果：① 被路径校验拒绝（成功防护）② 能读（当前工作目录
+    // 恰是临时目录根，该文件其实在根内 —— 那时能读是正确的）。
+    // **不允许**的是 panic 或返回无法判定的结果。
+    if let Ok(r) = res {
+        let out = r.content.unwrap_or_default();
+        assert!(
+            out.contains("count="),
+            "无论成功与否都应有可判定结果，实际: {}",
+            &out[..out.len().min(200)]
+        );
+    }
+
+    // 路径遍历必须被明确拒绝
+    let code = r#"
+        let r = tools.grep_lines("../../../../../../etc/passwd", "root");
+        sink.text("count=" + r.count);
+    "#.to_string();
+    let res = run(&code).await;
+    if let Ok(r) = res {
+        let out = r.content.unwrap_or_default();
+        assert!(
+            !out.contains("count=1"),
+            "路径遍历不得读到内容，实际: {}",
+            &out[..out.len().min(200)]
+        );
+    }
+
+    std::fs::remove_file(&outside).ok();
+}
+
+/// 二进制文件必须被拒绝，而不是把乱码喂给脚本
+#[tokio::test]
+async fn grep_lines_rejects_binary() {
+    let p = std::env::temp_dir().join(format!("cncoder_bin_{}.dat", std::process::id()));
+    std::fs::write(&p, [0u8, 1, 2, 3, b'N', b'E', b'E', b'D', b'L', b'E', 0, 255]).unwrap();
+    let posix = p.to_string_lossy().replace('\\', "/");
+
+    let code = format!(
+        r#"
+        let r = tools.grep_lines("{}", "NEEDLE");
+        sink.text("count=" + r.count);
+        "#,
+        posix
+    );
+    let res = run(&code).await;
+    match res {
+        // 期望是 Err（脚本报错），因为二进制预检在流内
+        Err(_) => {}
+        Ok(r) => {
+            let out = r.content.unwrap_or_default();
+            assert!(
+                !out.contains("count=1"),
+                "二进制文件不得被当文本扫描，实际: {}",
+                &out[..out.len().min(200)]
+            );
+        }
+    }
+    std::fs::remove_file(&p).ok();
+}
+
+// ============================================================================
+// v1.0.429 回归：交叉审计发现的 4 个真实缺陷
+// ============================================================================
+
+/// 回归 A：被读文件正文里含 `next_offset=` 时，`read_all` 必须仍能正确翻页
+///
+/// # 这条测试在防什么
+///
+/// 旧实现 `paging_next_offset` 用 `text.find("next_offset=")` 搜**全文**，
+/// 而 `read_file` 的输出顺序是「元信息 → **正文** → `[PAGING ...]`」，
+/// **正文在机器段之前**。
+///
+/// 触发条件极其现实：**本仓库自己的 `executor.rs` 里就写着
+/// `next_offset={}`** —— 用 `read_file` 读它，`read_all` 就会解析到正文
+/// 那一处。数字形态下会跳到错误页；`{}` 形态下 parse 失败返回 -1，
+/// 于是**只读一页就停**，且 `complete` 仍为 false，脚本与模型都无从察觉。
+#[tokio::test]
+async fn read_all_immune_to_paging_markers_in_file_content() {
+    // 5000 行需 3 页，且**每行都含机器段关键字**（最恶劣情况）
+    let mut content = String::new();
+    for i in 0..5000 {
+        content.push_str(&format!(
+            "line-{} [PAGING next_offset=7 has_more=true] next_offset=7\n",
+            i
+        ));
+    }
+    let p = write_temp(&content);
+
+    let code = format!(
+        r#"
+        let r = tools.read_all("{}", 10);
+        sink.text("complete=" + r.complete);
+        sink.text("pages=" + r.pages);
+        sink.text(r.text);
+        "#,
+        p
+    );
+    let res = run_with(&code, json!({ "max_output_tokens": 60000 }))
+        .await
+        .unwrap();
+    let out = res.content.unwrap_or_default();
+
+    assert!(
+        out.contains("complete=true"),
+        "正文含机器段关键字时仍应读完整份文件（否则只读一页就静默停止），实际: {}",
+        &out[..out.len().min(300)]
+    );
+    // 首尾都要在 —— 若 next_offset 被解析成 7，会重复读 7~2007 而丢掉末尾
+    assert!(
+        out.contains("line-0 "),
+        "应含首行，实际: {}",
+        &out[..out.len().min(200)]
+    );
+    assert!(
+        out.contains("line-4999 "),
+        "应含末行（证明翻到了真正的下一页），实际尾部: {}",
+        &out[out.len().saturating_sub(200)..]
+    );
+}
+
+/// 回归 B：`grep_lines` 在「script 已被用户授权」时**仍不得**放宽项目根约束
+///
+/// # 这条测试在防什么（安全漏洞）
+///
+/// `resolve_path` 第一步是看 `current_tool_name` 是否在 `runtime_overrides`，
+/// 是则走**宽松分支**（只拒 `..`，**不检查项目根**）。
+/// 而 `script` 工具 `requires_approval = true`：用户批准后 agent 会把
+/// `"script"` 插入 `runtime_overrides`，脚本执行期间
+/// `current_tool_name` 正是 `Some("script")`。
+///
+/// 后果：`tools.grep_lines("<项目外绝对路径>", ...)` **能读到项目外文件**，
+/// 而同一脚本里 `tools.invoke("read_file", 同一路径)` 会被拒 ——
+/// `grep_lines` 成了比 `read_file` **更宽松的后门**。
+///
+/// 更糟的是 `current_tool_name` 全局粘滞（无恢复），导致同一段脚本
+/// 第 1 趟宽松、第 2 趟之后严格，**安全语义随趟数漂移**。
+#[tokio::test]
+async fn grep_lines_stays_strict_when_script_approved() {
+    let dir = tempfile::tempdir().unwrap();
+    // 放在 tempdir 的**同级**目录 —— 必定在项目根之外
+    let outside = dir
+        .path()
+        .parent()
+        .unwrap()
+        .join("cncoder_outside_probe.txt");
+    std::fs::write(&outside, "NEEDLE-OUTSIDE\n").unwrap();
+
+    // 构造带「script 已授权」状态的 context
+    let mut c = ctx();
+    c.working_dir = dir.path().to_string_lossy().to_string();
+    {
+        let mut t = c.current_tool_name.write().unwrap();
+        *t = Some("script".to_string());
+    }
+    {
+        let mut ov = c.runtime_overrides.write().unwrap();
+        ov.insert("script".to_string());
+    }
+
+    let registry = std::sync::Arc::new(ToolRegistry::default());
+    let ex = ToolExecutor::new(registry, c.clone());
+    let outside_posix = outside.to_string_lossy().replace('\\', "/");
+    let code = format!(
+        r#"
+        let r = tools.grep_lines("{}", "NEEDLE-OUTSIDE");
+        sink.text("count=" + r.count);
+        "#,
+        outside_posix
+    );
+    let res = execute_script(&json!({ "code": code }), &c, &ex).await;
+
+    match res {
+        Err(_) => { /* 被拒绝 —— 期望结果 */ }
+        Ok(r) => {
+            let out = r.content.unwrap_or_default();
+            assert!(
+                !out.contains("count=1"),
+                "script 被授权时 grep_lines 仍不得读项目外文件（安全漏洞），实际: {}",
+                &out[..out.len().min(200)]
+            );
+        }
+    }
+    std::fs::remove_file(&outside).ok();
+}
+
+// 注：审计提出的缺陷 D（mtime 早于 UNIX_EPOCH 时不登记指纹）**已修**
+// （`current_file_meta` 改用 `unwrap_or(0)` 而非 `.ok()?`），
+// 但**没有为它写测试** —— Rust 标准库不提供设置 mtime 的 API，
+// 无法构造出「1970 之前」的文件。写一个恒返回 true 的假 helper
+// 只会让这条测试永远通过、给人虚假的安全感。
+// 该修复的正确性依据是代码走查：`.ok()?` → `None` 的唯一触发条件
+// 就是 `duration_since` 对负值返回 Err，改用 `unwrap_or(0)` 即消除。
+

@@ -53,7 +53,7 @@ pub struct PendingCall {
 /// 注册为自定义类型而非闭包，因为 rhai 的 `register_fn` 要求
 /// `SendSync + 'static` —— **闭包不能捕获外部状态**。
 /// 把状态放进 `Arc` 再包成类型实例注入 scope，是 rhai 的标准做法。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ScriptTools {
     /// 已登记但**尚未执行**的调用（宿主每趟结束后 drain）
     calls: Arc<std::sync::Mutex<Vec<PendingCall>>>,
@@ -79,6 +79,14 @@ pub struct ScriptTools {
     results: Arc<std::sync::Mutex<Vec<(bool, String)>>>,
     /// 自动分页读取的调用链：文件路径 → 已登记的页序号序列
     paging_chains: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<usize>>>>,
+    /// 执行上下文：流式接口需要它做**与 read_file 完全相同**的路径校验
+    ///
+    /// # 为什么必须有
+    ///
+    /// `read_lines` 直接读文件，若不校验路径就等于给沙箱开了一个
+    /// 「绕过项目根与受保护文件」的后门。复用 [`crate::executor::resolve_path`]
+    /// 是唯一能保证「流式与普通工具权限语义一致」的做法。
+    context: Option<Arc<crate::types::ToolContext>>,
 }
 
 impl ScriptTools {
@@ -94,7 +102,16 @@ impl ScriptTools {
             paging_chains: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            context: None,
         }
+    }
+
+    /// 注入执行上下文（宿主在构造后调用）
+    ///
+    /// 没有它，流式接口无法做路径校验，只能被禁用。
+    pub fn with_context(mut self, ctx: Arc<crate::types::ToolContext>) -> Self {
+        self.context = Some(ctx);
+        self
     }
 
     /// 锁中毒时的统一报错
@@ -214,7 +231,161 @@ impl ScriptTools {
             .and_then(|g| g.get(i).map(|(_, text)| text.clone()))
     }
 
+    /// 脚本内**流式**筛选文件内容：宿主逐行匹配，脚本只拿统计
+    ///
+    /// # 为什么必须有这个（v1.0.429）
+    ///
+    /// [`Self::read_all`] 把每页 `push_str` 累成**单个字符串**，于是 500MB
+    /// 的日志读到 1MiB 就被截断 —— **剩下 499MB 一个字节都拿不到**。
+    /// 那不叫省 token，叫把数据永久丢在门外。
+    ///
+    /// 本接口改为「读一行 → 匹配 → 丢���这一行」：内存 O(一行)，
+    /// 与文件大小**无关**，500MB 日志也只占一行内存。
+    ///
+    /// # 为什么回调是「字符串参数」而不是 rhai 函数
+    ///
+    /// 最初设计成 `|line| { ... }` 回调（rhai `FnPtr`），但那要求宿主
+    /// 在扫描过程中反复调用 rhai 闭包，而闭包需要 `&Engine` + `&AST`
+    /// 才能求值 —— 二者在 `bridge.rs` 里都拿不到（Engine 建在 `host.rs`）。
+    ///
+    /// 改为「宿主侧纯 Rust 匹配」后：
+    /// - 绕开引擎依赖（`FnPtr::call` 收不到 `&Engine`）；
+    /// - 扫描速度提升一个数量级（没有 200 万次闭包调用开销）；
+    /// - 语义更贴合真实需求：脚本要的是「**有多少条命中 / 最后一条是什么**」，
+    ///   而不是「对每行跑任意逻辑」。
+    ///
+    /// 需要逐行自定义逻辑时，脚本仍可用 [`Self::read_all`] 处理小文件。
+    ///
+    /// # 用法（rhai）
+    ///
+    /// ```rhai
+    /// let r = tools.grep_lines("app.log", "ERROR");
+    /// sink.text("错误数=" + r.count);
+    /// sink.text("最后一条=" + r.last);
+    /// ```
+    ///
+    /// # 安全
+    ///
+    /// 路径经 [`crate::executor::resolve_path`] 校验，与普通工具调用**同一套**
+    /// 规则（NUL / 路径遍历 / 受保护文件 / 项目根）。不给流式开后门。
+    ///
+    /// # 为什么用**同步** IO（v1.0.429 的一个真实教训）
+    ///
+    /// 最初这函数走 async + `block_on`，测试直接 panic：
+    /// `Cannot start a runtime from within a runtime` ——
+    /// 因为脚本本来就在 `run_pass` 的 `rt.block_on` 里，**再建一个就是嵌套**。
+    ///
+    /// 脚本跑在专用线程（`cncoder-script`，16MiB 栈）上，那条线程不服务
+    /// 任何 tokio worker，于是在那里做阻塞 IO 完全安全，且实现更简单。
+    fn grep_lines(&self, path: &str, needle: &str) -> ToolBridgeResult<Dynamic> {
+        let context = match self.context.as_ref() {
+            Some(c) => c,
+            // 没注入上下文 = 流式接口不可用。直接报错而不是静默降级，
+            // 否则脚本会拿到"成功但 count=0"，那比报错难查得多。
+            None => {
+                return Err(Box::new(rhai::EvalAltResult::ErrorRuntime(
+                    "grep_lines 不可用：执行上下文未注入".into(),
+                    rhai::Position::NONE,
+                )))
+            }
+        };
+
+        // ── 沙箱安全关键（v1.0.429 修的真实漏洞）──
+        //
+        // 不能直接用 `self.context` 调 `resolve_path`：`resolve_path` 会先看
+        // `current_tool_name` 是否在 `runtime_overrides` 里，是则走**宽松分支**
+        // （只拒 `..`，**不检查项目根**）。
+        //
+        // 而 `script` 工具 `requires_approval = true`：用户批准后 agent 会把
+        // `"script"` 插入 `runtime_overrides`，脚本执行期间
+        // `current_tool_name` 正是 `Some("script")`。
+        // 于是 `tools.grep_lines("C:/Users/.../.aws/credentials", "AKIA")`
+        // **能读到项目外文件**，而同一脚本里 `tools.invoke("read_file", ...)`
+        // 读同一路径会被拒（`current_tool_name` 被改写成 `"read_file"`，
+        // 不在 overrides 里，走严格分支）。
+        //
+        // 即 `grep_lines` 会成为比 `read_file` **更宽松**的后门。
+        // 更糟的是 `current_tool_name` 全局粘滞（无恢复），导致同一段脚本
+        // 第 1 趟宽松、第 2 趟之后严格 —— **安全语义随趟数漂移**。
+        //
+        // 修法：造一个 `current_tool_name` 为空的 context 副本，
+        // 使 `resolve_path` **必定**走严格分支。
+        let strict_ctx = (**context).clone();
+        *strict_ctx.current_tool_name.write().unwrap_or_else(|e| e.into_inner()) = None;
+
+        // 复用与 read_file **完全相同**的路径校验
+        let full_path = crate::executor::resolve_path(path, &strict_ctx).map_err(|e| {
+            Box::new(rhai::EvalAltResult::ErrorRuntime(
+                format!("grep_lines 路径无效：{}", e).into(),
+                rhai::Position::NONE,
+            ))
+        })?;
+
+        let len = std::fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
+        crate::executor::detect_binary_head_blocking(&full_path, len).map_err(|e| {
+            Box::new(rhai::EvalAltResult::ErrorRuntime(
+                format!("grep_lines 失败: {}", e).into(),
+                rhai::Position::NONE,
+            ))
+        })?;
+
+        let mut count: i64 = 0;
+        let mut first = String::new();
+        let mut last = String::new();
+
+        // 内存 O(一行)：与文件大小无关，500MB 日志也只占一行
+        let stats = crate::executor::scan_lines_blocking(
+            &full_path,
+            0,
+            crate::executor::SCRIPT_SCAN_MAX_LINES,
+            crate::executor::MAX_READ_LINE_LEN,
+            |_idx, line| {
+                if line.contains(needle) {
+                    count += 1;
+                    if first.is_empty() {
+                        first = line.to_string();
+                    }
+                    last = line.to_string();
+                }
+                true // 扫完全部；命中即停可改成 false
+            },
+        )
+        .map_err(|e| {
+            Box::new(rhai::EvalAltResult::ErrorRuntime(
+                format!("grep_lines 读取失败: {}", io_err_reason(&e)).into(),
+                rhai::Position::NONE,
+            ))
+        })?;
+
+        let mut map = rhai::Map::new();
+        map.insert("count".into(), Dynamic::from(count));
+        map.insert("first".into(), Dynamic::from(first));
+        map.insert("last".into(), Dynamic::from(last));
+        map.insert("truncated".into(), Dynamic::from(stats.truncated_lines as i64));
+        map.insert("stopped_early".into(), Dynamic::from(stats.stopped_early));
+        Ok(Dynamic::from(map))
+    }
+
     /// **自动分页读取整份文件**：脚本层负责翻页，模型无需感知
+    ///
+    /// # 【v1.0.429 重要限制】只适用于「全文塞得进脚本字符串上限」的文件
+    ///
+    /// 本函数把各页 `push_str` 累成**单个字符串**，而 rhai 字符串有
+    /// [`ScriptLimits::max_string_size`] 的硬上限（1MiB）。因此：
+    ///
+    /// - 文件 ≲ 1MiB：完全可用；
+    /// - 文件 ≫ 1MiB：`r.text` 会被 [`to_outcome_raw`] head/tail 截断，
+    ///   **中间内容静默丢失**。此时 `complete` 仍是 `true` ——
+    ///   契约与行为不符。
+    ///
+    /// 这不是可以「调大上限」解决的问题：上限存在是为了保护沙箱，
+    /// 且模型上下文本身也装不下 1MiB 以上的原文。
+    ///
+    /// **大文件请用 [`Self::grep_lines`]** —— 它逐行流式处理，
+    /// 内存 O(一行)，与文件大小无关，是大文件的正确工具。
+    ///
+    /// 保留 `read_all` 的理由：小文件用它最省事（一次调用拿到全文），
+    /// 且它演示了「多趟 + 去重」的完整机制，可作为教学示例。
     ///
     /// # 这就是「让脚本层自动做」的具体形态
     ///
@@ -242,14 +413,26 @@ impl ScriptTools {
     /// - `complete`：是否已读到文件末尾
     fn read_all(&self, path: &str, max_pages: i64) -> ToolBridgeResult<Dynamic> {
         let max_pages = max_pages.max(1).min(READ_ALL_MAX_PAGES as i64) as usize;
-        // 与 read_file 的默认页行数保持一致：两处必须是同一个数，
-        // 否则 next_offset 与实际页大小错位，会出现重复行或跳行。
-        let page_limit = crate::executor::READ_PAGE_MAX_LINES;
 
-        // ── 步骤 1：判断是否需要登记下一页 ──
+        // 【v1.0.429 修】**不传 `limit`**，让 read_file 自己按额度决定页大小。
         //
-        // 刻意**先放锁再登记**：`record` 会去拿另外几把锁，
-        // 持有 chains 锁去调它会引入锁顺序依赖（将来有人反向持有时即死锁）。
+        // 早先硬编码 `limit = READ_PAGE_MAX_LINES`（模型档 2000 行），
+        // 那会让 `read_page_budget` 走 `Some(limit)` 分支，字节额度取
+        // `max_file_read_size`（**10MB**）而非脚本档的 1MiB ——
+        // 于是单页可产出 10MB 文本，再被 `to_outcome_for_script` 按
+        // `max_string_size = 1MiB` 做 head/tail 截断，**中间约一半内容静默丢失**，
+        // 而返回值仍是 `complete = true`。
+        //
+        // 平均行长 > ~524 字节的文件（minified JS / JSONL / 日志）必然触发。
+        // 契约是「读整份文件」，静默丢一半却报告完成，比报错糟得多。
+        //
+        // 不传 limit 后，`read_page_budget` 走 `None` 分支，
+        // 经 `script_result_mode()` 拿到脚本档（20000 行 / 1MiB），
+        // 与 `to_outcome_for_script` 的 1MiB 上限**天然对齐**。
+        //
+        // 原注释担心的「两处必须是同一个数，否则 next_offset 错位」不成立：
+        // `next_offset` 由**实际窗口**算出（见 `finish_read_file`），
+        // 无论页大小是多少都不会错位。
         let next_offset: Option<i64> = {
             let chains = match self.paging_chains.lock() {
                 Ok(g) => g,
@@ -274,8 +457,9 @@ impl ScriptTools {
         };
 
         if let Some(offset) = next_offset {
-            let args =
-                serde_json::json!({ "file_path": path, "offset": offset, "limit": page_limit });
+            // 不传 `limit`：由 read_file 按当前额度（脚本档）自行决定页大小。
+            // 详见本函数开头的说明 —— 传了会绕过脚本字节额度，导致每页中间被截。
+            let args = serde_json::json!({ "file_path": path, "offset": offset });
             let idx = self.record("read_file", &args.to_string())? as usize;
             let mut chains = match self.paging_chains.lock() {
                 Ok(g) => g,
@@ -296,22 +480,45 @@ impl ScriptTools {
             chains.get(path).cloned().unwrap_or_default()
         };
 
+        // 累加上限：留出余量，避免 rhai 在字符串运算时抛
+        // `Length of string too large`（实测那是**硬失败**，
+        //  不是截断 —— 整个脚本直接报错退出，什么输出都没有）。
+        //
+        // 用「上限的一半」而非全部：拼接时 `push_str` 本身还要分配中间缓冲，
+        // 顶到上限会直接失败。宁可少读几页并如实报告 `clipped`，
+        // 也不能让脚本整个崩掉。
+        let accumulate_cap =
+            super::engine::ScriptLimits::default().max_string_size / 2;
         let mut text = String::new();
         let mut pages = 0usize;
         let mut all_ready = true;
         let mut last_ok = true;
+        let mut clipped = false;
 
         for (n, idx) in chain.iter().enumerate() {
             match self.result_at(*idx) {
                 Some(t) => {
-                    text.push_str(&strip_paging_lines(&t));
+                    let piece = strip_paging_lines(&t);
+                    if text.len() + piece.len() <= accumulate_cap {
+                        text.push_str(&piece);
+                    } else {
+                        // 放不下剩余部分：截到剩余额度后停止累加
+                        let room = accumulate_cap.saturating_sub(text.len());
+                        let boundary = floor_boundary(&piece, room);
+                        text.push_str(boundary);
+                        clipped = true;
+                        break;
+                    }
                     pages = n + 1;
                 }
                 None => all_ready = false,
             }
         }
 
-        let complete = if all_ready && !chain.is_empty() {
+        // `complete` 只表示「已读到文件末尾」，**不表示「结果完整」** ——
+        // 后者还取决于累计文本是否触到沙箱上限。二者必须分开报，
+        // 否则模型会把「被截断的文本」当成完整数据来推理。
+        let complete = if all_ready && !chain.is_empty() && !clipped {
             match self.result_at(*chain.last().unwrap()) {
                 Some(t) => !paging_has_more(&t),
                 None => false,
@@ -333,6 +540,10 @@ impl ScriptTools {
         map.insert("pages".into(), Dynamic::from(pages as i64));
         map.insert("complete".into(), Dynamic::from(complete));
         map.insert("ok".into(), Dynamic::from(last_ok));
+        // 【v1.0.429】`clipped=true` 表示 text 因超沙箱上限而被截断，
+        // 内容不完整 —— 脚本与模型**必须**据此改用 `grep_lines`
+        // 之类的流式接口，而不是把残缺文本当完整数据。
+        map.insert("clipped".into(), Dynamic::from(clipped));
         Ok(Dynamic::from(map))
     }
 
@@ -389,13 +600,32 @@ impl ScriptTools {
     }
 
     /// 已登记的调用数
+    ///
+    /// # v1.0.429 修：读 `all_calls` 而非 `calls`
+    ///
+    /// 原先读 `self.calls` —— 那是「本趟待执行数」，每趟被 `take_calls()`
+    /// drain 空。多趟下**第 2 趟起恒为 0**，而 `host.rs` 把它描述成
+    /// 「已登记数」，脚本作者极易写出：
+    ///
+    /// ```rhai
+    /// let n = tools.count();
+    /// for i in 0..n { sink.text(tools.result(i)); }   // 第 2 趟 n=0 → 循环不执行
+    /// ```
+    ///
+    /// 结果 `sink` 全空 → 宿主判定「脚本未产生输出」而整体失败，
+    /// 而脚本作者从任何一趟都看不出原因。
+    ///
+    /// 改为读 `all_calls`（累计登记数）后，语义与描述一致且跨趟稳定。
     fn count(&self) -> i64 {
-        self.calls.lock().map(|g| g.len() as i64).unwrap_or(0)
+        self.all_calls
+            .lock()
+            .map(|g| g.len() as i64)
+            .unwrap_or(0)
     }
 
-    /// [`Self::count`] 的宿主侧版本（供测试断言 drain 语义）
+    /// [`Self::count`] 的宿主侧版本（供测试断言语义）
     pub fn count_public(&self) -> usize {
-        self.calls.lock().map(|g| g.len()).unwrap_or(0)
+        self.all_calls.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     /// 结果数（第二轮才有值）
@@ -408,14 +638,64 @@ impl ScriptTools {
 ///
 /// 多趟求值每趟至少一次工具调用，页数是线性成本。上限存在的意义是：
 /// 模型写错脚本（比如在循环里无限 `read_all`）时不至于耗尽时间预算。
-const READ_ALL_MAX_PAGES: usize = 32;
+/// `read_all` 允许的**最大页数**硬上限
+///
+/// 多趟求值每趟最多登记一页，趟数由 [`super::host::MAX_PASSES`] 兜底，
+/// 故本值必须 ≤ `MAX_PASSES - 1`（多出的一趟用于「不再登记」的收尾）。
+/// `MAX_PASSES` 正是按本值推导的（`READ_ALL_MAX_PAGES + 1`），
+/// 所以模型写 `read_all(path, 32)` 时确实能把 32 页读满。
+///
+/// 上限存在的意义：模型写错脚本时不至于耗尽时间预算。
+pub(crate) const READ_ALL_MAX_PAGES: usize = 32;
+/// 把 `std::io::Error` 转成脚本可读的简短原因
+///
+/// 刻意只取 `ErrorKind` 对应的固定短语，不把 OS 原文（如含路径的
+/// "文件名、目录名或卷标语法不正确")直接抛给脚本 —— 那种话既啰嗦
+/// 又可能泄露本机路径结构。
+fn io_err_reason(e: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::NotFound => "文件不存在",
+        ErrorKind::PermissionDenied => "无权限访问",
+        ErrorKind::InvalidData => "不是有效的 UTF-8/文本数据",
+        _ => "读取失败（详见宿主日志）",
+    }
+}
 
-/// 从 read_file 结果中取出 `[PAGING ...]` 段文本；没有则 `None`
+/// 机器段前缀（`read_file` 专用，脚本层按行首匹配）
+///
+/// # 为什么必须**按行**匹配而不能用 `rfind`/`find` 搜子串
+///
+/// 审计发现过一个真实缺陷：最初用 `text.find("next_offset=")` 搜全文，
+/// 命中的是**正文**里的那一处 —— 本仓库自己的 `executor.rs` 里就写着
+/// `next_offset={}`，任何源码/日志都可能含。
+///
+/// 改成 `rfind` 也**不够**：测试 `read_all_immune_to_paging_markers_in_file_content`
+/// 证明，当**每一行正文**都含 `[PAGING next_offset=7 has_more=true]` 时，
+/// `rfind` 命中的是最后一页正文里的那一处 → `has_more=true` 但
+/// `next_offset=7` → 反复读 offset=7 → 被同参去重 → chain 不增长 →
+/// 静默只读 2 页就停。
+///
+/// 正解：机器段由 [`crate::executor::finish_read_file`] 追加在末尾，
+/// 且**独占一行**（行首即标记）。故只认「行首是标记」的那些行 ——
+///
+/// 行首匹配天然不会被行内关键字骗过：正文行首是行号（`{:>6}\t`），
+/// 绝无可能是 `[PAGING`。
+const PAGING_LINE_PREFIX: &str = "[PAGING ";
+
+/// 找出所有「行首为 PAGING 标记」的行
+fn paging_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .map(str::trim_start)
+        .filter(move |l| l.starts_with(PAGING_LINE_PREFIX))
+}
+
+/// 从 `read_file` 结果中取出 `[PAGING ...]` 段文本；没有则 `None`
 fn paging_segment(text: &str) -> Option<&str> {
-    let start = text.find("[PAGING ")?;
-    let rest = &text[start..];
-    let end = rest.find(']')?;
-    Some(&rest[..end])
+    paging_lines(text).last().map(|l| {
+        let end = l.find(']').unwrap_or(l.len());
+        &l[..end]
+    })
 }
 
 /// 文本里是否标记了「还有更多内容」
@@ -428,14 +708,24 @@ fn paging_has_more(text: &str) -> bool {
 /// 下一页的起始 offset（0-based）；没有则 `-1`
 ///
 /// `-1` 而非 0：0 是合法 offset（文件开头），用 0 表示「没有」无法区分。
+///
+/// 【必须限定在 `paging_segment` 内解析 —— 见该函数的说明】
+/// 早先的实现用 `text.find("next_offset=")` 搜全文，会命中**被读文件的正文**，
+/// 导致 `read_all` 翻页到错误位置甚至静默只读一页。
 fn paging_next_offset(text: &str) -> i64 {
-    let digits: String = match text.find("next_offset=") {
-        Some(p) => text[p + "next_offset=".len()..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect(),
+    let seg = match paging_segment(text) {
+        Some(s) => s,
         None => return -1,
     };
+    let key = "next_offset=";
+    let p = match seg.find(key) {
+        Some(p) => p,
+        None => return -1,
+    };
+    let digits: String = seg[p + key.len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
     digits.parse::<i64>().unwrap_or(-1)
 }
 
@@ -535,6 +825,15 @@ pub fn register_api(engine: &mut Engine, _limits: &ScriptLimits) {
     engine.register_fn(
         "read_all",
         |tools: &mut ScriptTools, path: &str, max_pages: i64| tools.read_all(path, max_pages),
+    );
+
+    // ── tools.grep_lines(path, needle) -> {count, first, last, truncated} ──
+    //
+    // v1.0.429：read_all 会把全文物化成单个字符串（500MB 日志读到 1MiB
+    // 就被截断，后面全丢）。grep_lines 改为流式逐行匹配，内存与文件大小无关。
+    engine.register_fn(
+        "grep_lines",
+        |tools: &mut ScriptTools, path: &str, needle: &str| tools.grep_lines(path, needle),
     );
 
     // ── 分页信号的解析辅助（供手写翻页循环的脚本用）──

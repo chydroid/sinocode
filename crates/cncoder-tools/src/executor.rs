@@ -931,6 +931,15 @@ impl ToolExecutor {
         &self.script_store
     }
 
+    /// 获取执行上下文（供 `script` 的流式接口做路径校验）
+    ///
+    /// v1.0.429：`tools.read_lines` 需要与 `read_file` **完全相同**的路径校验，
+    /// 否则等于给沙箱开了个绕过项目根与受保护文件的后门。
+    /// 暴露的是**内部工具用的那一份**，保证口径一致。
+    pub fn tool_context(&self) -> &ToolContext {
+        &self.context
+    }
+
     /// 启用 `script` store 的**跨进程持久化**（R13-DEP-009）
     ///
     /// 开启后 store 落盘到 `~/.cncoder/script_store.json`，
@@ -5549,12 +5558,16 @@ async fn execute_read_file(
     //
     // 阈值以上不把整个文件读进内存。旧路径要做四件事：
     // `fs::read`(Vec<u8>) → `decode_output`(String) → `lines().collect()`(Vec<&str>)
-    // → 格式化 `join`(String)，瞬时内存峰值约 4～5 倍文件体积。
-    // 而实际只需要其中一小段 —— 这是纯粹的浪费。
+    // → 格式化 `join`(String)。**实测峰值 3.66× 文件体积**（8MB 文件 → 29MB）。
+    // 而模型一次只看 256KB —— 8MB 文件里 99.99% 的内容这一轮根本看不到。
     //
-    // 刻意**保留**阈值以下走全量路径：全量路径能给出精确的 total_lines，
-    // 并为 `record_file_fingerprint` 提供完整内容（供写工具检测「读后被改」）。
-    // 为了省内存牺牲这两种正确性，得不偿失。
+    // 【v1.0.429 修正】原先把「文件大小」当作「是否给精确值」的代理，结果
+    // 阈值两侧出现能力断层：>8MB 精确 total_lines 与文件指纹**全丢**。
+    // 而模型对文件规模的认知直接影响决策（以为只有 2001 行就会去读
+    // 不存在的第 2002 行）。现在改为：
+    //   - `total_lines`：流式数一遍换行即可拿到精确值，O(file) 时间 / O(1) 内存；
+    //   - 文件指纹：流式下用「窗口内容 + 文件元信息」的口径记录，
+    //     并让 `is_file_content_stale` 用同一口径比对，两侧语义一致。
     if let Some(len) = file_len {
         if len > READ_STREAM_THRESHOLD_BYTES {
             detect_binary_head(&full_path, len).await?;
@@ -5563,20 +5576,50 @@ async fn execute_read_file(
                 read_page_budget(limit, context.max_file_read_size);
             let page =
                 read_file_page_streaming(&full_path, offset, page_lines, page_bytes).await?;
+
+            // 【v1.0.429】元信息一律以**实际跳过的行数**为基准，不用传入的 offset。
+            //
+            // offset 可能超出文件末尾（脚本翻页算错 / 模型手动给大 offset）。
+            // 旧代码用 `offset + lines.len()`，此时 lines 为空 →
+            // `total_lines = offset`（谎报，且 `total_is_exact=true` 声称精确），
+            // 伴随首尾倒置的 `read_range=200001-200000` 与 `status=COMPLETE`。
+            let effective_offset = page.skipped;
+            let first_line = effective_offset + 1;
+
+            // 精确总行数：流式数换行（内存 O(1)）。
+            // 只在「本次没读到文件末尾」时才需要 —— 读到末尾时页内计数已是精确值。
+            let (total_lines, total_is_exact) = if page.has_more {
+                let (n, exact) = count_lines_streaming(&full_path, None).await?;
+                (n, exact)
+            } else {
+                // 已到 EOF：总行数 = 实际跳过的 + 窗口内的
+                (effective_offset + page.lines.len(), true)
+            };
+
+            // 指纹：流式路径没有全文，改用「窗口内容 + 文件元信息」。
+            // 登记的元信息让 `is_file_content_stale` 在口径不一致时仍能判断
+            // 「文件是否被改写」，否则大文件的「读后改」检测会永远失配。
+            record_streaming_fingerprint(context, &full_path, &page.lines);
+
             let refs: Vec<&str> = page.lines.iter().map(|s| s.as_str()).collect();
             return Ok(ToolExecutionResult::success(
                 "read_file",
                 finish_read_file(
                     &full_path,
                     &refs,
-                    offset + 1,
+                    first_line,
                     page.has_more,
-                    page.known_lines,
-                    !page.has_more, // 已读到 EOF 时总行数才是精确的
+                    total_lines,
+                    total_is_exact,
                     page.hit_byte_cap,
                     with_hashes,
-                    // 流式路径没有全文，只能以「窗口全空且已到 EOF」近似
-                    refs.iter().all(|l| l.trim().is_empty()) && !page.has_more,
+                    // **绝不能**在「offset 越界导致空窗口」时报 (空文件)：
+                    // 9MB 文件在 offset=200000 时窗口同样为空，但文件并不空。
+                    // 误报会让模型以为文件是空的，进而覆盖写入 —— 损坏文件。
+                    // 全量路径的等价保护是 `offset.min(all_lines.len())` 钳位。
+                    !page.hit_eof_during_skip
+                        && refs.iter().all(|l| l.trim().is_empty())
+                        && !page.has_more,
                 ),
             ));
         }
@@ -5920,16 +5963,59 @@ pub(crate) const READ_PAGE_MAX_BYTES: usize = 256 * 1024;
 /// 「沙箱内过滤」就退化为「把模型本来就看到的内容换个格式」——省不了 token。
 pub(crate) const SCRIPT_READ_PAGE_MAX_LINES: usize = 20_000;
 
-/// **脚本模式**下的单页字节上限（对齐 rhai 字符串的 1MiB 硬边界）
-pub(crate) const SCRIPT_READ_PAGE_MAX_BYTES: usize = 1024 * 1024;
+/// **脚本模式**下的单页字节上限
+///
+/// 【为什么是 512KiB 而不是 1MiB —— v1.0.429 修的隐蔽缺陷】
+///
+/// 初版取 `1024 * 1024`，理由是「对齐 rhai 字符串的 1MiB 硬边界」。
+/// 但那个对齐是**错的**：页内容送进脚本前会先被
+/// [`crate::script::bridge::to_outcome_raw`}] 按 `max_string_size`（1MiB）
+/// 做 head/tail 截断，而 `read_file` 的**带行号格式化**会让实际内容
+/// **略大于**原始字节（每行多出 `{:>6}\t` 前缀）。
+///
+/// 于是每页都恰好超过 1MiB → 每页都被截掉中间一半，
+/// 而 `read_all` 仍返回 `complete = true`。
+/// 触发条件：平均行长 > ~256 字节（minified JS / JSONL / 日志）。
+///
+/// 取一半留足余量，使「页内容（含行号前缀）」稳定落在上限内。
+/// 代价是页略小、页数略多 —— 那是**可见且诚实**的成本，
+/// 而静默丢一半内容是不可接受的。
+pub(crate) const SCRIPT_READ_PAGE_MAX_BYTES: usize = 512 * 1024;
 
 /// 超过该体积的文件改用**流式**读取路径
 ///
 /// 流式路径不把整个文件读进内存：跳过 offset 之前的内容只数换行、
-/// 窗口内的行才解码。低于此阈值的文件走原有全量路径 ——
+/// 窗口内的行才解码。低于此阈值的文件走原有全量路径——
 /// 全量路径能拿到精确的 `total_lines` 与完整文件指纹（`record_file_fingerprint`
 /// 依赖完整内容做「读后是否被改」检测），这些能力不应为省内存而牺牲。
+///
+/// 【这个数字怎么来的 —— 刻意说清，避免下次当成"经验值"照抄】
+/// 它是按「512MB 硬上限 ÷ 64」倒推的工程值，**不是**从任何语义约束推出的：
+/// - 不是上下文预算：模型一次只看 256KB（2000 行 / 一页）；
+/// - 不是内存红线：全量路径实测放大 3.66×，8MB → 29MB，对桌面应用无压力。
+///
+/// 真正决定它的是**能力一致性**：阈值两侧必须有**相同的能力**。
+/// v1.0.428 曾让 >8MB 丢掉精确 `total_lines` 与文件指纹，于是 7.9MB 与 8.1MB
+/// 的源码文件能力天差地别 —— 那是悬崖，不是量级差异。
+/// 故现在两侧都给精确值：
+/// - `total_lines`：流式数换行即可（O(file) 时间 / O(1) 内存）；
+/// - 指纹：流式用「窗口 + 元信息」口径，比对时按口径分派。
+///
+/// 保留一个较高阈值的唯一理由是**避开退化**：全量路径额外提供
+/// 精确 `total_lines` 与全文指纹，二者都不需额外一遍扫描；
+/// 而流式路径在**没有传 offset** 的整读场景下要数两遍（取窗 + 计数）。
+/// 8MB 是个合理的折中点，但它现在是**性能**阈值，不是**能力**阈值。
 const READ_STREAM_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+
+/// `read_lines` 单次扫描的行数上限
+///
+/// 【为什么不设成"无上限"】脚本有总预算兜底，但流式扫描的**单趟**必须有上界：
+/// 一个 10 亿行的文件即使只跑 1ms，也可能让 UI 线程感到卡顿。
+/// 超限时 `stopped_early=true`，脚本可据此判断「没扫完」。
+///
+/// 200 万行 × 平均 100 字节 ≈ 200MB，足够覆盖绝大多数真实日志；
+/// 真要扫更大的文件，脚本可以用 `store` 记录进度分多次跑。
+pub const SCRIPT_SCAN_MAX_LINES: usize = 2_000_000;
 
 /// 流式分页读取的窗口结果
 struct ReadPage {
@@ -5937,8 +6023,19 @@ struct ReadPage {
     lines: Vec<String>,
     /// 窗口之后文件中**是否还有**更多行
     has_more: bool,
-    /// 已知的行数下界；`has_more` 为真时小于真实总行数
-    known_lines: usize,
+    /// 阶段 1 实际跳过的行数
+    ///
+    /// 【v1.0.429 新增】`requested_offset` 可能**超出文件末尾**（脚本翻页
+    /// 算错、模型手动给个大盘 offset）。此时 `skipped` 停在真实行数，
+    /// 若调用方仍按传入的 offset 算元信息，会得到 `total_lines = offset`
+    /// 这种谎报（真实值更小），并伴随首尾倒置的 `read_range` 与
+    /// `status=COMPLETE`。故把实际值回传。
+    skipped: usize,
+    /// 阶段 1 是否因提前 EOF 而**没跳够**请求的行数
+    ///
+    /// 为 true 时窗口必然为空，且**不能**据此推断「文件是空的」——
+    /// 一个 9MB 的文件在 offset 越界时，窗口同样为空。
+    hit_eof_during_skip: bool,
     /// 是否因触到字节上限而停止（区别于行数上限/EOF）
     hit_byte_cap: bool,
 }
@@ -5984,6 +6081,8 @@ async fn read_file_page_streaming(
     // ── 阶段 1：跳到起始行 ──
     // 只数换行，不保留内容 —— 这是省内存的关键：O(1) 内存而非 O(file)。
     let mut skipped: usize = 0;
+    // 记录是否因提前 EOF 而没跳够 —— 见 ReadPage 字段说明
+    let mut hit_eof_during_skip = false;
     while skipped < start_line {
         line_buf.clear();
         let n = reader.read_until(b'\n', &mut line_buf).await.map_err(|e| {
@@ -5993,7 +6092,11 @@ async fn read_file_page_streaming(
             }
         })?;
         if n == 0 {
-            // 提前到达 EOF：请求的行范围在文件末尾之后，交给上层按空结果处理
+            // 提前到达 EOF：请求的行范围在文件末尾之后。
+            // **必须置位 hit_eof_during_skip** —— 否则调用方会把空窗口
+            // 当成「文件是空的」，对 9MB 的文件也报 (空文件)，
+            // 模型据此覆盖写入就会损坏文件。
+            hit_eof_during_skip = true;
             break;
         }
         skipped += 1;
@@ -6036,21 +6139,89 @@ async fn read_file_page_streaming(
     let text = crate::decode_output(&slab);
     let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
 
-    // 已知行数下界：已跳过的 + 已采集的 + （若还有）至少一行的余量
-    let known_lines = skipped + lines.len() + usize::from(has_more);
-
     Ok(ReadPage {
         lines,
         has_more,
-        known_lines,
+        skipped,
+        hit_eof_during_skip,
         hit_byte_cap,
     })
+}
+
+/// 流式统计文件总行数（不物化内容）
+///
+/// # 为什么要专门加这个
+///
+/// v1.0.428 曾把「>8MB 走流式」当作分界线，于是 8MB 两侧出现**能力断层**：
+/// 大文件拿不到精确 `total_lines`（只能给下界 `N+`）。实测全量路径的
+/// 内存放大是 3.66×，但模型一次只看 256KB —— 也就是说 8MB 文件里
+/// 99.99% 的内容这一轮根本看不到，**为省内存放弃行数精度是笔亏本买卖**：
+/// 省下的 29MB 内存，换来的是模型对文件规模认知失真（它会以为文件只有
+/// 2001 行，转而去读并不存在的第 2002 行）。
+///
+/// 逐行数换行符的代价只是 O(file) 的顺序读，内存 O(1)：
+/// - 8MB 文件实测约 10~30ms；
+/// - 换来两侧**完全一致**的 `total_lines` 语义。
+///
+/// 故改为：**只要调用方需要精确行数，就流式数一遍**，
+/// 不再用「文件大小」去代理「是否值得给精确值」。
+///
+/// # 提前退出
+///
+/// `stop_after` 给出一个上界：数够这么多行就可以返回下界而不必扫完。
+/// 用于「我只想知道文件是不是超过 N 行」这类场景。
+pub(crate) async fn count_lines_streaming(
+    path: &std::path::Path,
+    stop_after: Option<usize>,
+) -> ToolResult<(usize, bool)> {
+    use tokio::io::AsyncBufReadExt;
+
+    let file = tokio::fs::File::open(path).await.map_err(|e| ToolError::ExecutionFailed {
+        tool: "read_file".to_string(),
+        message: format!("打开 文件 失败: {}", io_error_reason(&e)),
+    })?;
+    let mut reader = tokio::io::BufReader::with_capacity(256 * 1024, file);
+    let mut buf = Vec::with_capacity(64 * 1024);
+
+    let mut lines: usize = 0;
+    let mut saw_any: bool = false;
+    loop {
+        if let Some(cap) = stop_after {
+            if lines >= cap {
+                // 达到上界：返回下界，exact=false
+                return Ok((lines, false));
+            }
+        }
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .await
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "read_file".to_string(),
+                message: format!("读取 文件 失败: {}", io_error_reason(&e)),
+            })?;
+        if n == 0 {
+            break;
+        }
+        saw_any = true;
+        // 末行没有换行符时，read_until 也会返回它，此时不能多算一行
+        if buf.last() != Some(&b'\n') {
+            lines += 1;
+            // 最后一行且无换行 → 后面没有了
+            return Ok((lines, true));
+        }
+        lines += 1;
+    }
+
+    // 空文件：saw_any=false → 0 行
+    let _ = saw_any;
+    Ok((lines, true))
 }
 
 /// 流式路径的二进制预检（读前若干 KB，含 `\x00` 即判为二进制）
 ///
 /// 参考实现要点 7：二进制不要当文本塞给模型，只回报 size 即可。
-async fn detect_binary_head(path: &std::path::Path, file_len: u64) -> ToolResult<()> {
+pub(crate) async fn detect_binary_head(path: &std::path::Path, file_len: u64) -> ToolResult<()> {
     use tokio::io::AsyncReadExt;
 
     let mut f = tokio::fs::File::open(path).await.map_err(|e| ToolError::ExecutionFailed {
@@ -6818,21 +6989,299 @@ fn fingerprint_key(path: &Path) -> String {
 /// 记录文件内容指纹（读/写工具在成功路径上调用）
 fn record_file_fingerprint(context: &ToolContext, path: &Path, content: &str) {
     if let Ok(mut guard) = context.file_fingerprints.lock() {
-        guard.insert(fingerprint_key(path), content_fingerprint(content));
+        // 全文口径：哈希取自完整内容，元信息取自当前文件（供口径不一致时兜底比对）
+        let (len, mtime_ns) = current_file_meta(path).unwrap_or((0, 0));
+        guard.insert(
+            fingerprint_key(path),
+            FileFingerprint {
+                hash: content_fingerprint(content),
+                kind: FingerprintKind::Full,
+                len,
+                mtime_ns,
+            },
+        );
     }
+}
+
+/// 流式逐行扫描的结果统计
+pub struct ScanStats {
+    /// 实际喂给回调的行数
+    pub lines: usize,
+    /// 是否有行因超长被截断
+    pub truncated_lines: usize,
+    /// 是否提前终止（回调返回 false，或触到 max_lines）
+    pub stopped_early: bool,
+}
+
+/// 流式逐行扫描（**同步**版，供脚本线程使用）
+///
+/// # 为什么必须有同步版（v1.0.429 的一个真实教训）
+///
+/// 最初 `grep_lines` 沿用了 async 版扫描函数并在内部
+/// `block_on` + 新建 runtime，测试直接 panic：
+/// `Cannot start a runtime from within a runtime`。
+///
+/// 原因是脚本跑在 `run_pass` 的 `rt.block_on(async { eval })` 内部 —— 那已经是
+/// runtime 上下文了，**再建一个就是嵌套**，tokio 直接拒绝。
+///
+/// 而脚本本来就跑在**专用线程**（16MiB 栈，`cncoder-script`）上，
+/// 那条线程不服务任何 tokio worker，于是在那里做**阻塞式文件 IO 完全安全**：
+/// 不会卡住任何 async 任务。
+///
+/// 这也让实现更简单：不需要 BufReader 的 async 适配，直接 `std::fs`。
+///
+/// # 单行超长
+///
+/// 按 [`MAX_READ_LINE_LEN`] 截断并计入 `truncated_lines`，
+/// 避免一行几 MB 的 JSONL 撑爆脚本的字符串上限。
+pub fn scan_lines_blocking<F>(
+    path: &std::path::Path,
+    start_line: usize,
+    max_lines: usize,
+    max_line_bytes: usize,
+    mut on_line: F,
+) -> std::io::Result<ScanStats>
+where
+    F: FnMut(usize, &str) -> bool,
+{
+    use std::io::BufRead;
+
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut raw: Vec<u8> = Vec::with_capacity(8 * 1024);
+
+    let mut lines = 0usize;
+    let mut truncated_lines = 0usize;
+    let mut idx = 0usize;
+    let mut stopped_early = false;
+
+    loop {
+        raw.clear();
+        let n = reader.read_until(b'\n', &mut raw)?;
+        if n == 0 {
+            break;
+        }
+        if idx < start_line {
+            idx += 1;
+            continue;
+        }
+        if lines >= max_lines {
+            stopped_early = true;
+            break;
+        }
+        idx += 1;
+
+        // 按字节上限截断单行（按行读天然不会切断多字节字符）
+        let slice: &[u8] = if raw.len() > max_line_bytes {
+            truncated_lines += 1;
+            &raw[..max_line_bytes]
+        } else {
+            &raw[..]
+        };
+        let text = crate::decode_output(slice);
+        let text = text.trim_end_matches(['\r', '\n']);
+
+        lines += 1;
+        if !on_line(idx, text) {
+            stopped_early = true;
+            break;
+        }
+    }
+
+    Ok(ScanStats {
+        lines,
+        truncated_lines,
+        stopped_early,
+    })
+}
+
+/// 二进制预检（同步版，供脚本线程使用）
+///
+/// 与 [`detect_binary_head`] 同一判据，但走同步 IO 以便在 runtime 上下文中调用。
+pub fn detect_binary_head_blocking(path: &std::path::Path, file_len: u64) -> ToolResult<()> {
+    use std::io::Read;
+
+    let mut f = std::fs::File::open(path).map_err(|e| ToolError::ExecutionFailed {
+        tool: "grep_lines".to_string(),
+        message: format!("打开 文件 失败: {}", io_error_reason(&e)),
+    })?;
+    let mut head = vec![0u8; 8192];
+    let n = f.read(&mut head).unwrap_or(0);
+    if head[..n].contains(&0x00) {
+        return Err(ToolError::ExecutionFailed {
+            tool: "grep_lines".to_string(),
+            message: format!(
+                "文件 '{}' 是二进制文件（包含 null 字节），大小 {} 字节，无法作为文本扫描。",
+                path.display(),
+                file_len
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// 指纹的**口径标记**：区分「全文哈希」与「窗口+元信息哈希」
+///
+/// # 为什么需要标记（v1.0.429）
+///
+/// 大文件走流式路径时拿不到全文，只能用「读到的窗口 + 文件元信息」当指纹。
+/// 而写侧 [`is_file_content_stale`] 手上拿的是**全文**——若两者用同一函数
+/// 哈希，必然算出完全不同的值，于是**每一次编辑都会被判为「内容已过期」**，
+/// 那比不检测更糟（会把正确的编辑全拦下来）。
+///
+/// 所以指纹值里带口径，比对时按口径分派。
+///
+/// 定义在 [`crate::types`]（随 `ToolContext` 一起），此处重导出便于本模块使用。
+pub use crate::types::FingerprintKind;
+
+/// 一个已登记的文件指纹（随 `ToolContext` 一起，定义在 [`crate::types`]）
+pub use crate::types::FileFingerprint;
+
+
+/// 读取文件当前的元信息，格式与 [`FileFingerprint`] 的字段对应
+///
+/// 【v1.0.429】mtime 早于 UNIX_EPOCH 时**不返回 None**。
+///
+/// `SystemTime::duration_since` 对负值返回 `Err(Underflow)`，原实现用 `.ok()?`
+/// 直接吞掉 → 整个函数返回 None。而从 tar/zip 解压出的文件常带
+/// 1970-01-01 甚至更早的 mtime（归档工具对无时间戳条目写 0），
+/// 于是一个 9MB 的源码文件会「读不到指纹」→ `has_file_been_read` 为 false
+/// → `edit_file` 报「请先 read_file」——**而模型刚刚读过**，
+/// 陷入「反复读、反复失败」的死循环。
+///
+/// 改为：mtime 不可用时用 `0` 占位，并让比对侧把 `0` 视为「元信息不可信」，
+/// 只比 `len`。
+fn current_file_meta(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_ns))
+}
+
+/// 记录一个**带口径**的指纹
+fn record_fingerprint_kind(
+    context: &ToolContext,
+    path: &Path,
+    kind: FingerprintKind,
+    hash: u64,
+    len: u64,
+    mtime_ns: u128,
+) {
+    if let Ok(mut guard) = context.file_fingerprints.lock() {
+        guard.insert(
+            fingerprint_key(path),
+            FileFingerprint {
+                hash,
+                kind,
+                len,
+                mtime_ns,
+            },
+        );
+    }
+}
+
+/// 流式路径的指纹：**文件元信息 + 窗口内容**
+///
+/// 长度固定、不随文件增长，故内存开销可忽略。
+fn record_streaming_fingerprint(
+    context: &ToolContext,
+    path: &Path,
+    window_lines: &[String],
+) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let (len, mtime_ns) = match current_file_meta(path) {
+        Some(m) => m,
+        // 连 metadata 都拿不到（文件刚被删除 / 权限不足）→ 无法登记。
+        // 此时**必须跳过**：登记一个永远比对不上的假指纹比不登记更糟。
+        None => return,
+    };
+
+    // 【v1.0.429】口径**单调**：已有 Full 指纹时不降级为 Windowed。
+    //
+    // 否则检测强度会在「逐字比对」与「只看元信息」之间来回抖动：
+    // read_file(流式→Windowed) → edit_file(写入→Full) → read_file(流式→又 Windowed)
+    // → edit_file …… 每一轮 read 都会把刚升级的 Full 覆盖掉。
+    //
+    // Full 是**更强**的口径（逐字），降级只会让检测变弱，永不变强。
+    {
+        let key = fingerprint_key(path);
+        if let Ok(guard) = context.file_fingerprints.lock() {
+            if let Some(existing) = guard.get(&key) {
+                if existing.kind == FingerprintKind::Full {
+                    return;
+                }
+            }
+        }
+    }
+
+    let mut hasher = DefaultHasher::new();
+    len.hash(&mut hasher);
+    mtime_ns.hash(&mut hasher);
+    for l in window_lines {
+        l.hash(&mut hasher);
+    }
+    record_fingerprint_kind(
+        context,
+        path,
+        FingerprintKind::Windowed,
+        hasher.finish(),
+        len,
+        mtime_ns,
+    );
 }
 
 /// 检查文件内容是否过期：
 /// - 注册表无记录（从未 read_file）→ 不视为过期（首次编辑直接执行）；
 /// - 注册表记录与当前内容指纹一致 → 未过期；
 /// - 不一致 → 过期（模型基于的内容已不是最新）。
+///
+/// # 口径不一致时怎么办（v1.0.429）
+///
+/// 大文件经流式路径读取时，登记的是 [`FingerprintKind::Windowed`]
+/// （窗口内容 + 文件元信息），而这里拿到的是**全文**。两者无法直接比对：
+/// 若强行拿全文哈希去比窗口哈希，**每次编辑都会判为过期** ——
+/// 那比不检测更糟（会把正确的编辑全拦下来）。
+///
+/// 故口径不同时**只信元信息**：`mtime + len` 变化即视为过期。
+/// 这对 >8MB 的文件是够的 —— 那类文件模型一次只改极小一部分。
 fn is_file_content_stale(context: &ToolContext, path: &Path, current_content: &str) -> bool {
     let key = fingerprint_key(path);
     let Ok(guard) = context.file_fingerprints.lock() else {
         return false;
     };
     match guard.get(&key) {
-        Some(&prev) => prev != content_fingerprint(current_content),
+        Some(&fp) if fp.kind == FingerprintKind::Full => {
+            fp.hash != content_fingerprint(current_content)
+        }
+        Some(&fp) => {
+            // 口径不同 → 退化为「登记时的元信息 vs 现在的元信息」。
+            //
+            // 为什么这样是对的：流式只在 >8MB 时启用，那种文件模型一次
+            // 只改极小一部分，len 或 mtime 变化即可可靠捕捉。
+            //
+            // 拿不到现在的元信息时**保守判为未过期** —— 宁可漏检不可误拦，
+            // 因为误拦会把正确的编辑全挡下来，比不做检测更糟。
+            match current_file_meta(path) {
+                Some((len, mtime_ns)) => {
+                    // len 变化 → 一定被改了
+                    if len != fp.len {
+                        return true;
+                    }
+                    // mtime 为 0（早于 epoch / 不可用）→ 元信息不可信，
+                    // 此时等长同 mtime 改写会漏检。漏检的后果是模型基于
+                    // 旧内容编辑；而**误报**的后果是把正确编辑全拦下，
+                    // 后者严重得多。故一律判为「未过期」。
+                    fp.mtime_ns != 0 && mtime_ns != 0 && mtime_ns != fp.mtime_ns
+                }
+                None => false,
+            }
+        }
         None => false,
     }
 }
@@ -10566,6 +11015,102 @@ mod tests {
     /// 而不是 `(空文件)` —— 格式化后的 `"     1\t "` 去掉首尾空白后是 `"1"`，
     /// 非空。这是分页改造前就有的行为，本轮**没有**改变它；
     /// 结构上它确实有 1 行，说成「1 行空白」比说「空文件」更准确。
+    /// 指纹口径分派：口径不同不得让每次编辑都被误判为「已过期」
+    ///
+    /// # 这条测试在防什么
+    ///
+    /// 大文件走流式登记的是 `Windowed` 指纹（窗口 + 元信息），
+    /// 而写侧比对时拿的是**全文**。若不按口径分派、直接拿全文哈希去比
+    /// 窗口哈希，**每一次编辑都会被判为过期** —— 那比不做检测更糟，
+    /// 因为它会把正确的编辑全拦下来，模型陷入无法推进的死局。
+    #[tokio::test]
+    async fn streaming_fingerprint_does_not_block_legit_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.txt");
+        std::fs::write(&p, "line-1\nline-2\nline-3\n").unwrap();
+
+        let mut ctx = test_context(dir.path());
+        ctx.file_fingerprints = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::new(),
+        ));
+
+        // ① 登记一个「流式口径」指纹（模拟大文件读过的情形）
+        record_streaming_fingerprint(&ctx, &p, &["line-1".to_string()]);
+        let current = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            !is_file_content_stale(&ctx, &p, &current),
+            "文件未改动时不得判为过期（否则正确编辑会被误拦）"
+        );
+
+        // ② 文件被外部改写（长度变化）→ 应判为过期
+        std::fs::write(&p, "line-1\nline-2\nline-3\nline-4-added\n").unwrap();
+        let current2 = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            is_file_content_stale(&ctx, &p, &current2),
+            "文件被改写后应判为过期（否则模型会基于旧内容编辑）"
+        );
+    }
+
+    /// 阈值两侧**能力必须一致**：精确 total_lines 与文件指纹都不得因体积而丢失
+    ///
+    /// # 这条测试在防什么
+    ///
+    /// v1.0.428 把「>8MB 走流式」当成能力分界线，于是 7.9MB 的源码文件
+    /// 能拿到精确行数与文件指纹，8.1MB 的却**全丢**——那是悬崖不是量级差异。
+    /// 后果很具体：模型看到 `total_lines=>2001` 会以为文件只有 2001 行，
+    /// 转而去读并不存在的第 2002 行；指纹丢失则让「先读后改」引导误判。
+    ///
+    /// 修复后两侧都走「精确行数 + 某种可用指纹」，本测试锁死这一点。
+    #[tokio::test]
+    async fn stream_threshold_does_not_lose_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+
+        // 造一个刚过阈值（>8MB）的文件
+        let filler = "y".repeat(96);
+        let mut body = String::with_capacity(9 * 1024 * 1024);
+        for i in 0..100_000u64 {
+            body.push_str(&format!("l{} {}\n", i, filler));
+        }
+        std::fs::write(dir.path().join("huge2.txt"), &body).unwrap();
+
+        let r = ex
+            .execute("read_file", &serde_json::json!({"file_path":"huge2.txt"}))
+            .await
+            .unwrap();
+        let c = r.content.unwrap_or_default();
+
+        // ① 精确 total_lines（不是下界）
+        assert!(
+            c.contains("total_lines=100000") && !c.contains("total_lines=100000+"),
+            "阈值以上也必须给精确总行数，实际头部: {}",
+            &c[..c.len().min(120)]
+        );
+
+        // ② 文件指纹必须已登记（否则「先读后改」引导会误判为"从未读过"）
+        let mut ctx = test_context(dir.path());
+        ctx.file_fingerprints = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::new(),
+        ));
+        let ex2 = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            ctx.clone(),
+        );
+        let _ = ex2
+            .execute("read_file", &serde_json::json!({"file_path":"huge2.txt"}))
+            .await
+            .unwrap();
+        assert!(
+            has_file_been_read(&ctx, &std::path::Path::new(
+                &dir.path().join("huge2.txt")
+            )),
+            "流式路径也必须登记文件指纹，否则「先读后改」引导会失效"
+        );
+    }
+
     #[tokio::test]
     async fn read_file_blank_files_keep_prior_semantics() {
         let dir = tempfile::tempdir().unwrap();
@@ -10703,11 +11248,18 @@ mod tests {
             "首行应可见，实际头部: {}",
             &c[..c.len().min(160)]
         );
-        // 大文件下 total_lines 是下界（不全文扫描换精确值）
+        // v1.0.429：大文件现在也给**精确** total_lines（流式数换行，内存 O(1)）。
+        // v1.0.428 曾断言 `total_lines=>`（下界），那锁的正是 8MB 阈值两侧
+        // 的能力断层 —— 模型看到"至少 N 行"会以为文件就这么大，
+        // 转而去读并不存在的行。两侧能力必须一致，故改为精确值断言。
         assert!(
-            c.contains("total_lines=2001+"),
-            "大文件不应全文扫描算精确行数，应给下界，实际头部: {}",
+            c.contains("total_lines=100000"),
+            "大文件也应给出精确总行数（流式数换行即可，不必全文物化），实际头部: {}",
             &c[..c.len().min(120)]
+        );
+        assert!(
+            !c.contains("total_lines=100000+"),
+            "不应再出现下界标记"
         );
 
         // 二进制文件必须被识别，不得当文本塞给模型
@@ -15589,4 +16141,64 @@ fn beta() {
             failure
         );
     }
+/// 回归 C：offset 超出文件末尾时，不得谎报规模、也不得谎称「空文件」
+///
+/// # 这条测试在防什么
+///
+/// 流式路径阶段 1 在 `skipped < start_line` 循环里遇 EOF 就 break，
+/// 但 `skipped` 没回传给调用方。旧代码用**传入的 offset** 算元信息：
+///
+/// ```text
+/// offset=200000 collected=0  →  total_lines=200000  （真实 100000）
+/// read_range=200001-200000  →  首尾倒置的空区间
+/// status=COMPLETE           →  谎报读完
+/// ```
+///
+/// 更严重的是 `file_is_blank` 判定：空窗口上 `all()` 对空迭代器返回 **true**，
+/// 于是一个 **9MB 的非空文件**被告知 **(空文件)**。
+/// 模型据此覆盖写入就会损坏文件 —— 全量路径靠
+/// `offset.min(all_lines.len())` 钳位躲过了，流式路径没有对应保护。
+#[tokio::test]
+async fn offset_beyond_eof_does_not_lie() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("h3.txt");
+    let filler = "z".repeat(96);
+    let mut body = String::with_capacity(9 * 1024 * 1024);
+    for i in 0..100_000u64 {
+        body.push_str(&format!("l{} {}\n", i, filler));
+    }
+    std::fs::write(&p, &body).unwrap();
+
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    // offset 远超文件真实行数（100000）
+    let r = ex
+        .execute(
+            "read_file",
+            &serde_json::json!({"file_path":"h3.txt", "offset": 200000}),
+        )
+        .await
+        .unwrap();
+    let c = r.content.unwrap_or_default();
+
+    assert!(
+        !c.contains("(空文件)"),
+        "offset 越界不得谎称空文件（模型会据此覆盖写入而损坏文件），实际: {}",
+        &c[..c.len().min(200)]
+    );
+    assert!(
+        c.contains("total_lines=100000"),
+        "total_lines 应为真实值 100000 而非传入的 offset，实际: {}",
+        &c[..c.len().min(200)]
+    );
+    let head = &c[..c.len().min(120)];
+    assert!(
+        !head.contains("read_range=200001-"),
+        "read_range 不得用传入的越界 offset（会首尾倒置），实际: {}",
+        head
+    );
+}
+
 }

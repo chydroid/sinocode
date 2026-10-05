@@ -82,13 +82,19 @@ const MAX_TIMEOUT_MS: u64 = 600_000;
 ///
 /// 一趟 = 一次脚本重放 + 一批工具执行。正常脚本停得很快：
 /// 固定数量的调用在第 2 趟就收尾（`invoke` 去重后不再产生新调用）。
-/// 只有**数据依赖**的循环才需要更多趟 —— 典型是自动分页读大文件，
-/// 而 [`super::bridge::READ_ALL_MAX_PAGES`] 已经把页数封顶，
-/// 故这里给足余量即可，不需要很大。
 ///
-/// 之所以必须设上限：趟数失控会让 `script` 变成一个隐藏的长任务，
+/// 只有**数据依赖**的循环才需要更多趟 —— 典型是 [`super::bridge`] 里
+/// `read_all` 的自动分页，它每趟只登记**一页**。
+///
+/// 【v1.0.429 修】原先此值为 12，而 `READ_ALL_MAX_PAGES` 是 32 ——
+/// **上限彼此不可达**：`read_all(path, 32)` 在 20 页文件上永远读不完，
+/// 而 `READ_ALL_MAX_PAGES` 是个够不到的死常量（且宿主注释当时还写着
+/// 「READ_ALL_MAX_PAGES 已把页数封顶，故这里给足余量即可」，与代码相反）。
+/// 故本值必须 ≥ `READ_ALL_MAX_PAGES + 1`（多出的 1 趟用于「不再登记」的收尾）。
+///
+/// 之所以仍要设上限：趟数失控会让 `script` 变成一个隐藏的长任务，
 /// 模型表面上只调了一次工具，实际在外面跑很久。
-const MAX_PASSES: usize = 12;
+const MAX_PASSES: usize = super::bridge::READ_ALL_MAX_PAGES + 1;
 
 /// `script` 工具参数
 #[derive(Debug, Clone)]
@@ -215,7 +221,13 @@ async fn execute_script_inner(
     let total_budget = Duration::from_millis(parsed.limits.timeout_ms);
     let deadline = start + total_budget;
 
-    let tools = ScriptTools::new();
+    // v1.0.429：注入执行上下文，使 `tools.read_lines` 能复用
+    // 与 read_file 完全相同的路径校验（NUL / 路径遍历 / 受保护文件 / 项目根）。
+    // 用 `executor.context` 而非本函数的 `_context` 参数：
+    // 脚本内调用的工具走的是 executor 那一份，必须与它们口径一致。
+    let tools = ScriptTools::new().with_context(std::sync::Arc::new(
+        executor.tool_context().clone(),
+    ));
 
     // store 视图：读已提交的会话数据，写入只落在暂存区。
     // 两轮共用同一个 view —— 脚本在第二轮应能看到自己第一轮写的内容。
@@ -813,12 +825,14 @@ pub fn build_tool() -> crate::types::Tool {
 
     let code_desc = concat!(
         "rhai 脚本源码。可用 API：",
-        "tools.read_all(path, max_pages) 自动分页读完整份文件，返回 {text, pages, complete, ok}（推荐）；",
+        "tools.grep_lines(path, needle) 流式扫描大文件，返回 {count, first, last, truncated}（**大文件首选**，内存与文件大小无关）；",
+        "tools.read_all(path, max_pages) 分页读全文，返回 {text, pages, complete, ok, clipped}（**仅小文件**；",
+        "  clipped=true 表示 text 因超沙箱上限被截断，中间内容已丢失，须改用 grep_lines）；",
         "tools.page_has_more(text) / tools.page_next(text) 解析 read_file 的分页信号（手写翻页循环时用）；",
         "tools.invoke(name, args_json) 登记调用并返回序号；",
         "tools.result(i) 读结果（需等宿主执行完该轮，循环会自动推进）；",
         "tools.ok(i) 判断成功；",
-        "tools.count() 已登记数；",
+        "tools.count() 累计已登记数；",
         "tools.result_count() 结果数；",
         "sink.text(v) / sink.text_line(v) 追加输出（必须写 sink. 前缀）；",
         "store.set(k, v) 写入会话级存储；store.load(k) 读取；",
@@ -833,7 +847,7 @@ pub fn build_tool() -> crate::types::Tool {
         concat!(
             "执行一段受限脚本，可多次调用其他工具并在脚本内过滤结果，只把摘要返回给模型。",
             "适合：需要调用同一工具多次、批量处理、对大输出做筛选聚合，",
-            "或需要读完整份大文件（用 tools.read_all 自动翻页）而不想把全文搬进上下文的场景。",
+            "或需要在沙箱内统计/检索大文件（用 tools.grep_lines 流式扫描，不把全文搬进上下文）。",
             "简单场景直接调工具即可，不必用脚本。"
         ),
         ToolCategory::Custom("script".to_string()),
@@ -871,8 +885,8 @@ pub fn build_tool() -> crate::types::Tool {
 
     tool.usage_guidelines = vec![
         "tools.invoke 只登记不执行；结果需等该轮工具执行完才可读 —— 脚本会自动进入下一轮，无需模型干预".to_string(),
-        "要读完整份大文件用 tools.read_all(path, max_pages)：宿主自动翻页，只把拼好的正文交给脚本，\
-         不必自己算 offset，也不必把全文读进模型上下文"
+        "统计/检索大文件用 tools.grep_lines(path, needle)：流式扫描，内存与文件大小无关，\
+         适合日志排查、统计命中数、定位首末条；只有确实需要全文时才用 read_all"
             .to_string(),
         "输出必须写 sink.text(...) —— 写裸 text(...) 会报 Function not found".to_string(),
         "args 必须是合法 JSON 字符串，形如 {\"path\":\"a.txt\"}（需转义双引号）".to_string(),

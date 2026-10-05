@@ -1,3 +1,195 @@
+## [1.0.429] — 消除 8MB 阈值的能力断层，并补上流式处理接口
+
+### Summary of changes
+
+上一版把「>8MB 走流式」当成了一条能力分界线，事后被证明是错的。
+本版消除那条断层，并补上真正能处理超大文件的接口：**流式扫描**。
+
+### 1. 8MB 阈值是倒推的工程值，不是推导出来的
+
+原先的 `READ_STREAM_THRESHOLD_BYTES = 8MB` 由「512MB 硬上限 ÷ 64」反推，
+**不对应任何真实约束**：
+
+- 不是上下文预算：模型一次只看 256KB（2000 行 / 一页）；
+- 不是内存红线：实测全量路径内存放大 **3.66×**，8MB 文件 → 29MB，
+  对桌面应用毫无压力。
+
+真正的问题是它把**文件大小**当成了**是否给精确值**的代理，于是阈值两侧
+能力断层：
+
+| | ≤8MB | >8MB（v1.0.428） |
+|---|---|---|
+| 精确 `total_lines` | 有 | **无**（只给下界 `N+`） |
+| 文件指纹 | 有 | **无** |
+| 精确 `next_offset` | 有 | 无 |
+
+7.9MB 与 8.1MB 的源码文件能力天差地别——**这是悬崖，不是量级差异**。
+后果很具体：模型看到 `total_lines=>2001` 会以为文件只有 2001 行，
+转而去读并不存在的第 2002 行。
+
+### 2. 两侧能力现已一致
+
+- **精确 `total_lines`**：流式数一遍换行即可（O(file) 时间 / O(1) 内存），
+  不再需要全文物化；
+- **文件指纹**：流式下改用「窗口内容 + 文件元信息」口径登记，
+  比对时**按口径分派**。
+
+### 3. 指纹口径：一个不写清就会出大问题的坑
+
+两侧口径不同，若直接拿全文哈希去比窗口哈希，**每一次编辑都会被判为
+「内容已过期」**——那比不做检测更糟，因为它会把正确的编辑全拦下来，
+模型陷入无法推进的死局。
+
+故 `FileFingerprint` 带上口径标记（`Full` / `Windowed`）与登记时的
+`(len, mtime)`：口径不同则只比元信息。已用 PoC 测试钉死
+（文件未改 → 不判过期；被改写 → 判过期）。
+
+### 4. 新增 `tools.grep_lines(path, needle)`：流式处理接口
+
+`read_all` 把每页 `push_str` 累成**单个字符串**，于是 500MB 的日志读到
+1MiB 就被截断——**剩下 499MB 一个字节都拿不到**。那不叫省 token，
+叫把数据永久丢在门外。
+
+`grep_lines` 改为「读一行 → 匹配 → 丢弃这一行」：
+
+- 内存 O(一行)，与文件大小**无关**；
+- 返回 `{count, first, last, truncated}`，模型只看到统计结论；
+- 路径经 `resolve_path` 校验，与 `read_file` **同一套**权限规则。
+
+### 5. 一个必须记住的架构事实
+
+`grep_lines` 最初用 async + `block_on`，测试直接 panic：
+`Cannot start a runtime from within a runtime`。
+原因是脚本本来就跑在 `run_pass` 的 `rt.block_on` 内，**再建一个就是嵌套**。
+
+脚本跑在专用线程（`cncoder-script`，16MiB 栈）上，那条线程不服务任何
+tokio worker，故同步 `std::fs` 阻塞 IO 完全安全，且实现更简单。
+
+### 6. 发布前的交叉审计：又查出 6 个真实缺陷
+
+自查之后又派了两个独立 agent 做**只读交叉审计**（不给它们改代码的权限，
+只要求"必须有代码依据"）。查出的问题里有一条是**安全漏洞**。
+
+#### ① 安全：`grep_lines` 成了比 `read_file` 更宽松的后门
+
+`resolve_path` 第一步就看 `current_tool_name` 是否在 `runtime_overrides`，
+是则走**宽松分支**（只拒 `..`，**不检查项目根**）。而 `script` 工具
+`requires_approval = true` —— 用户批准后 agent 会把 `"script"` 插入
+`runtime_overrides`，脚本执行期间 `current_tool_name` 正是 `Some("script")`。
+
+于是 `tools.grep_lines("<项目外绝对路径>", ...)` **能读到项目外文件**，
+而同一脚本里 `tools.invoke("read_file", 同一路径)` 会被拒
+（`current_tool_name` 被改写成 `"read_file"`，不在 overrides 里）。
+
+更糟的是 `current_tool_name` 全局粘滞（无恢复），导致同一段脚本
+**第 1 趟宽松、第 2 趟之后严格** —— 安全语义随趟数漂移。
+
+修法：`grep_lines` 造一个 `current_tool_name` 为空的 context 副本，
+令 `resolve_path` **必定**走严格分支。
+
+#### ② `paging_next_offset` 会解析到被读文件的正文里
+
+旧实现用 `text.find("next_offset=")` 搜**全文**，而 `read_file` 的输出是
+「元信息 → **正文** → `[PAGING ...]`」—— 正文在机器段之前。
+
+触发条件极其现实：**本仓库自己的 `executor.rs` 里就写着 `next_offset={}`**。
+用它 `read_all` 就会命中正文那一处：数字形态跳到错误页；
+`{}` 形态 parse 失败返回 -1，于是**只读一页就停**，
+且 `complete` 仍为 `false`，脚本与模型都无从察觉。
+
+修法：改为**按行匹配行首**的标记行。**第一版改成 `rfind` 仍不够** ——
+测试证明当每行正文都含 `[PAGING ...]` 时，`rfind` 命中的仍是正文那一处；
+只有「行首匹配」才天然不被行内关键字骗过（正文行首是行号）。
+
+#### ③ `read_all` 在大文件上会静默丢数据 —— **最深的一条，修了两轮才干净**
+
+第一版修法（去掉 `limit`）**只解决了一半**。实测发现更深的问题：
+
+1. 单页 1MiB **恰好等于** rhai 字符串上限，而页内容经 `read_file` 加上
+   `{:>6}\t` 行号前缀后**必然超出** → 每页被 `to_outcome_raw` head/tail
+   截掉中间一半；
+2. 累计拼起来远超上限后，rhai 在字符串运算时抛
+   `Length of string too large` —— 这是**硬失败**而非截断，
+   整个脚本直接退出，模型什么都拿不到。
+
+**架构性结论**：`read_all` 把全量拼成单字符串，而字符串有 1MiB 硬上限
+——**这条路对大文件本身就是错的**。而「调大上限」不可行：上限护沙箱，
+且模型上下文本身也装不下 1MiB 以上原文。
+
+最终方案：
+- 累加时**主动截断**到上限的一半（留 `push_str` 的缓冲余量），
+  而非等 rhai 抛错；
+- 返回新增 **`clipped`** 字段，如实报告 `text` 是否被截断，
+  且 `complete` 在截断时强制为 `false`；
+- **明确职责边界**：小文件用 `read_all`，大文件用 `grep_lines`
+  （流式，内存 O(一行)，与文件大小无关）；
+- 工具描述同步写清两者分工与 `clipped` 语义。
+
+#### ④ `MAX_PASSES = 12` < `READ_ALL_MAX_PAGES = 32`：上限彼此不可达
+
+`read_all` 每趟只登记一页，故实际最多读 12 页，`READ_ALL_MAX_PAGES = 32`
+是够不到的死常量。宿主注释当时还写着「READ_ALL_MAX_PAGES 已把页数封顶」，
+**与代码事实相反**。修法：`MAX_PASSES = READ_ALL_MAX_PAGES + 1`。
+
+#### ⑤ `count()` 读的是「本趟待执行数」，多趟下第 2 趟起恒为 0
+
+`calls` 每趟被 `take_calls()` drain 空，而 `host.rs` 把它描述成「已登记数」。
+模型很自然会写 `for i in 0..tools.count()` —— 第 2 趟 `n=0` → 循环不执行
+→ `sink` 全空 → 宿主判定「脚本未产生输出」而整体失败，
+脚本作者从任何一趟都看不出原因。修法：改读 `all_calls`（累计）。
+
+#### ⑥ offset 越界时谎报规模，且把 9MB 文件说成「空文件」
+
+流式路径阶段 1 遇 EOF 就 break，但 `skipped` 没回传，调用方仍用**传入的
+offset** 算元信息：`offset=200000 collected=0` → `total_lines=200000`
+（真实 100000）+ 首尾倒置的 `read_range` + `status=COMPLETE`。
+更严重的是 `file_is_blank`：空窗口上 `all()` 对空迭代器返回 **true**，
+于是一个 9MB 非空文件被告知 **(空文件)** —— 模型据此覆盖写入就损坏文件。
+全量路径靠 `offset.min(all_lines.len())` 钳位躲过了，流式路径没有对应保护。
+
+修法：`ReadPage` 携带实际 `skipped` 与 `hit_eof_during_skip`，
+越界时**绝不**报「空文件」。
+
+#### ② 的修复过程（我错了两次，值得记）
+
+- 第 1 版改 `rfind` → 测试打回：每行正文都含标记时，
+  `rfind` 命中的仍是正文那一处；
+- 第 2 版改**按行匹配行首** → 通过。正解是：正文行首是行号（`{:>6}\t`），
+  绝无可能是 `[PAGING`。
+
+**教训**：改完必须跑测试。我一度以为 `rfind` 就够了。
+
+#### 审计还确认了「没问题」的部分（同样有价值）
+
+- 锁顺序 / AB-BA 死锁：不存在（三把锁的唯一嵌套点在 `record`）
+- `count_lines_streaming` 与 `lines().count()` 在**所有边界**（空文件 /
+  末行无换行 / 单个 `\n` / `a\n\n` / `a\nb`）逐个验证一致
+- `resolve_path` 的逃逸覆盖完整：NUL、`..`、符号链接（含目标不存在的
+  上溯）、Windows 大小写、UNC 与 verbatim 前缀
+- `run_pending_calls` 保序且对未执行项填占位，故预算耗尽时不错位
+- 指纹口径分派方向正确（不会「每次编辑都判过期」）
+
+### 7. 一条**没有**写测试的修复（如实说明）
+
+审计指出 `current_file_meta` 在 mtime 早于 UNIX_EPOCH 时返回 `None`
+（`duration_since` 对负值返回 Err），导致从 tar/zip 解压出的文件不登记指纹，
+模型刚读完却收到「请先 read_file」的误导提示，进而陷入
+「反复读、反复失败」的死循环。
+
+**已修**（改用 `unwrap_or(0)`），但**没写测试** —— Rust 标准库不提供
+设置 mtime 的 API，无法构造「1970 之前」的文件。写一个恒返回 true 的
+假 helper 只会让测试永远通过、给人虚假的安全感。正确性依据是代码走查：
+`.ok()?` → `None` 的唯一触发条件就是负值，改用 `unwrap_or(0)` 即消除。
+
+### Verification
+
+- `cncoder-core` 1946 passed / 0 failed
+- `cncoder-tools` 475 passed / 0 failed（本轮新增 11）
+- **变异验证**：把 `paging_segment` 退回「全文搜子串」→ 对应测试正确变红，
+  证明它有牙（这正是审计指出的原始缺陷）
+- 实测内存放大：全量 3.66× vs 流式 0.08×（8MB 文件，省 43.8 倍）
+- GUI cargo check 零告警；前端 `tsc --noEmit` exit 0
+
 ## [1.0.428] — 大文件读取改为分页，且分页由脚本层自动完成
 
 ### Summary of changes

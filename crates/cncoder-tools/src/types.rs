@@ -1209,7 +1209,39 @@ pub struct ToolContext {
     ///
     /// 采用 `Arc<Mutex<HashMap>>` 使所有持有 ToolContext 克隆的执行器共享同一份状态。
     #[serde(skip)]
-    pub file_fingerprints: Arc<Mutex<HashMap<String, u64>>>,
+    pub file_fingerprints: Arc<Mutex<HashMap<String, FileFingerprint>>>,
+}
+
+/// 指纹的**口径标记**：区分「全文哈希」与「窗口+元信息哈希」
+///
+/// # 为什么需要它（v1.0.429）
+///
+/// 大文件（>8MB）走流式读取时拿不到全文，只能用「读到的窗口 + 文件元信息」
+/// 当指纹。而写侧做「读后被改」检测时手上拿的是**全文**。
+///
+/// 若两者用同一函数哈希，必然算出完全不同的值，于是**每一次编辑都会被
+/// 判为「内容已过期」**——那比不做检测更糟，因为它会把正确的编辑全拦下来。
+///
+/// 故指纹里带口径标记，比对时按口径分派。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FingerprintKind {
+    /// 全文哈希：小文件路径，能拿到完整内容
+    Full,
+    /// 窗口内容 + 文件元信息：流式路径，只能看到一页
+    Windowed,
+}
+
+/// 一个已登记的文件指纹
+#[derive(Debug, Clone, Copy)]
+pub struct FileFingerprint {
+    /// 哈希值（含义由 [`FingerprintKind`] 决定）
+    pub hash: u64,
+    /// 哈希口径
+    pub kind: FingerprintKind,
+    /// 登记时的文件长度（字节）——口径不一致时用于兜底比对
+    pub len: u64,
+    /// 登记时的 mtime（纳秒时间戳）——口径不一致时用于兜底比对
+    pub mtime_ns: u128,
 }
 
 impl Default for ToolContext {
