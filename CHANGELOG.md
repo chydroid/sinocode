@@ -1,3 +1,100 @@
+## [1.0.430] — 稳定性期三项检查：缓存修复、工具可靠性、19 条新测试
+
+### Summary of changes
+
+功能进入稳定期，本轮不再加功能，而是**回头检查**。三项检查各找出真实缺陷，
+其中缓存那一项藏着两个生产级 bug —— 而它们能长期存在的原因很朴素：
+**`result_cache` 从来没有任何测试**。
+
+### 1. 输入缓存：先摸清有几套实现
+
+盘点后发现「缓存」在本项目指 **6+ 个不同实现**：`result_cache`（工具结果）、
+`prompt_cache.rs`（前缀缓存）、`cache_tracker.rs`（前缀哈希违背检测）、
+`tool_result_store`、`tool_cache.rs`、`TokenCache`、`McpSchemaCache`、
+`embed_cache`、`PricingCache` 等。
+
+顺带发现 `tool_cache.rs`（911 行，带 TTL / LRU / 持久化 / 14 个测试）
+在生产路径上**零调用点** —— 是一整套已实现但从未接线的模块。
+
+**教训**：先盘点再动手，否则很容易只改了用户没在意的那个。
+
+### 2. result_cache 修三个缺陷（此前零测试覆盖）
+
+零测试不只是「覆盖率低」，而是**根本不可观测** —— 没有任何接口能看它。
+
+#### ① 缓存永不失效（严重）
+
+mtime 用 `std::fs::metadata(path)`，按**进程当前目录**解析；而 `read_file`
+内部用的是 `context.working_dir`。进程 cwd 从不与后者同步，于是相对路径
+在 cwd 下不存在 → mtime 恒为 0 → 键恒定 → **文件被改了也不失效**。
+
+后果是「越用越错」：命中率反而接近 100%，返回的全是陈旧内容。
+
+修法：先按工具的解析基准 `resolve_path` 解析成绝对路径再取 mtime；
+**取不到就不缓存**（返回 `None` 跳过），宁可少命中也不返回陈旧数据。
+绝不 `unwrap_or(0)` —— 那等于「永远不失效」。
+
+#### ② 缓存命中绕过 512KB 输出封顶
+
+原顺序是「先写缓存 → 后 `cap_tool_output`」，而命中时直接 `return`
+**跳过封顶**。于是同一份超 512KB 的输出：首读被封顶、二读（命中）原样返回
+—— **大输出可以靠缓存绕过封顶**。
+
+修法：改为「先封顶 → 再写缓存」，命中与未命中两条路径口径一致。
+
+#### ③ 只读 MCP 工具清空整个缓存
+
+判定是 `if is_mcp_tool || is_write_operation(...)`，于是**任何** MCP 工具
+（含只读的 `builtin_memory` / `builtin_sqlite` / `builtin_github`）
+执行前都 `clear_result_cache()` —— 把所有 `read_file` / `search_files`
+的缓存作废。这些工具**没有文件副作用**，纯属自伤命中率。
+
+修法：只对**确实有副作用**的 MCP 工具清缓存。
+
+### 3. 内置工具：修一个 schema 与实现不一致
+
+`todo_write` 的 schema 要求 `items.required: ["content"]` 且**未声明**
+`description` 字段；而执行代码明确兼容 `description`（注释写「模型输出可能
+用任意一种」），agent 层也有测试真的在用 `description`。
+
+**结果是那段兼容代码永远走不到** —— 模型用 `description` 会被 schema 先拦下。
+修法：schema 补上 `description` 别名并放宽 `required`（执行层有
+`未命名任务` 兜底，不会因缺字段崩溃）。
+
+同时补齐了此前**工具层零覆盖**的工具测试：`todo_write`（参数校验分层、
+双字段兼容、空数组）、`kill_background_command`（不存在 ID / 缺参 /
+4 种畸形输入不得 panic）、`check_command` 与 `list_background_commands`
+（无后台任务时的行为）。
+
+### 4. 一次误判，如实记录
+
+我断言 `args_hash` 用 `args.to_string()` 不做键序归一化，会导致
+「语义相同的参数算出不同哈希 → 缓存大量漏命中」。
+
+**实测后确认推断错误**：本项目未启用 serde_json 的 `preserve_order`，
+`serde_json::Map` 就是 `BTreeMap`（键自动排序），`to_string()` 本来就规范。
+
+已回滚那项「修复」（它解决的是不存在的问题），但保留注释记录这个
+**易复发的脆弱依赖**：一旦有人为别的目的打开 `preserve_order`，
+键序问题会立刻出现且**无任何报错」，只表现为「缓存好像不太命中」。
+
+**教训**：关于数据结构默认行为的推断，先读依赖的实际 feature 声明，别靠常识。
+
+### 5. 变异验证
+
+| 变异 | 结果 |
+|---|---|
+| 键序归一化 → 退回 `to_string` | 测试**仍全绿**（印证本来就没问题） |
+| mtime 基准目录 → 退回进程 cwd | `cache_invalidates_when_file_modified` 变红 |
+| 封顶顺序 → 退回「先写缓存后封顶」 | **4 条**变红 |
+
+### Verification
+
+- `cncoder-core` 1946 passed / 0 failed
+- `cncoder-tools` 494 passed / 0 failed（本轮新增 19）
+- 三处变异验证：两处正确变红、一处正确保持绿（并解释了为何）
+- GUI cargo check 零告警；前端 `tsc --noEmit` exit 0
+
 ## [1.0.429] — 消除 8MB 阈值的能力断层，并补上流式处理接口
 
 ### Summary of changes

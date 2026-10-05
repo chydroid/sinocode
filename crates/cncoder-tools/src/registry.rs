@@ -761,11 +761,11 @@ impl ToolRegistry {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "content": {"type": "string", "description": "任务"},
+                                "content": {"type": "string", "description": "任务描述（推荐）"},
+                                "description": {"type": "string", "description": "任务描述（content 的别名，模型常混用）"},
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "状态"},
                                 "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "优先级"}
-                            },
-                            "required": ["content"]
+                            }
                         }
                     },
                     "merge": {"type": "boolean", "description": "合并到现有列表（默认 false=全量替换）"}

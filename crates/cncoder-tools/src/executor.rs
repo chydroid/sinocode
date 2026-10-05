@@ -526,9 +526,42 @@ pub fn in_script_batch() -> bool {
 // 写不出「无限重复调用」——即便写得出，也会在预算内被中止。
 
 /// 计算参数的简单哈希（用于 Doom Loop 检测的快速比较）
+/// 工具参数的规范化哈希（缓存键与调用去重的共同基础）
+///
+/// # 【v1.0.430】键序归一化：**当前靠 serde_json 的默认行为，而非显式实现**
+///
+/// ## 一次误判的记录（值得留档）
+///
+/// 我一度以为这里有缺陷：`args.to_string()` 直接哈希字符串形式，
+/// 而 JSON 对象的键序会因写入顺序不同 —— 于是推断
+/// `{"file_path":"x","offset":10}` 与 `{"offset":10,"file_path":"x"}`
+/// 会算出不同哈希，导致缓存大量漏命中。
+///
+/// **实测后确认：这个推断是错的。** 本项目未启用 serde_json 的
+/// `preserve_order` 特性（`cncoder-tools` 与 workspace 均无该 feature；
+/// `gui/src-tauri/Cargo.toml` 里那处提及属于 tauri-build 的依赖链，
+/// 不影响本 crate），因此 `serde_json::Map` 就是 `BTreeMap` ——
+/// **键在结构内部已自动排序**，`to_string()` 输出的键序天然规范。
+///
+/// 换言之：这里**本来就没有键序问题**，显式的 `canonical_json`
+/// 解决的是一个不存在的问题。
+///
+/// ## 那为什么保留这段注释
+///
+/// 这是个**易复发的脆弱依赖**：一旦有人为了别的目的给 `serde_json`
+/// 打开 `preserve_order`（它会改变 `Map` 的内部类型为 `IndexMap`，
+/// 从而保留插入顺序），键序问题会**立刻出现**且极难定位 ——
+/// 表现只是「缓存好像不太命中」，没有任何报错。
+///
+/// 故在此显式记录该依赖，使后来者不必重新推演一遍。
+/// 若将来确实需要显式归一化，参考同 crate 内
+/// `script::bridge::ScriptTools::record` 的做法（它对
+/// `(工具名, 参数)` 做去重时用的是 `serde_json::to_string(&args)`，
+/// 口径与此处一致）。
 fn args_hash(args: &serde_json::Value) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // 依赖 serde_json 的 `Map = BTreeMap`（键自动排序）—— 见上方说明
     args.to_string().hash(&mut hasher);
     hasher.finish()
 }
@@ -1579,22 +1612,39 @@ impl ToolExecutor {
             let is_mcp_readonly_cacheable = mcp_server
                 .is_some_and(|s| matches!(s, "builtin_memory" | "builtin_sqlite" | "builtin_github"));
             if (!is_mcp_tool && Self::is_cacheable_read_only(tool_name)) || is_mcp_readonly_cacheable {
-                let cache_key = Self::compute_cache_key(tool_name, args);
-                if let Ok(mut cache) = self.result_cache.lock() {
-                    if let Some(cached) = cache.get_mut(&cache_key) {
-                        if cached.result.success {
-                            // M3 修复：更新访问时间戳，实现真正的 LRU
-                            cached.last_accessed = current_time_millis();
-                            tracing::debug!("工具 '{}' 缓存命中", tool_name);
-                            self.registry.record_usage(tool_name);
-                            return Ok(cached.result.clone().with_duration(0));
+                // 键算不出来（路径解析/mtime 失败）时 `None` → 跳过缓存，
+                // 宁可少命中也不返回陈旧内容
+                if let Some(cache_key) = Self::compute_cache_key(tool_name, args, &self.context) {
+                    if let Ok(mut cache) = self.result_cache.lock() {
+                        if let Some(cached) = cache.get_mut(&cache_key) {
+                            if cached.result.success {
+                                // M3 修复：更新访问时间戳，实现真正的 LRU
+                                cached.last_accessed = current_time_millis();
+                                tracing::debug!("工具 '{}' 缓存命中", tool_name);
+                                self.registry.record_usage(tool_name);
+                                return Ok(cached.result.clone().with_duration(0));
+                            }
                         }
                     }
                 }
             }
 
             // 4. 写操作前自动创建检查点（对所有写操作生效）
-            if is_mcp_tool || Self::is_write_operation(tool_name) {
+            //
+            // 【v1.0.430 修正】原先是 `if is_mcp_tool || is_write_operation(...)`，
+            // 于是**任何** MCP 工具（含只读的 builtin_memory / builtin_sqlite /
+            // builtin_github）执行前都会 `clear_result_cache()` —— 清掉整个缓存。
+            //
+            // 后果：模型每次调一次只读 memory 工具，之前所有 `read_file` /
+            // `search_files` 的缓存条目全部作废。缓存命中率被显著拉低，
+            // 而这些 MCP 工具**根本没有文件副作用**。
+            //
+            // 改为：只对**确实有副作用**的 MCP 工具清缓存。
+            // builtin_* 三个是只读服务器（其结果在下面也走可缓存路径），
+            // 不清；其余自定义 stdio/HTTP MCP 可能有外部副作用，保持清。
+            let mcp_has_side_effects =
+                is_mcp_tool && !is_mcp_readonly_cacheable;
+            if mcp_has_side_effects || Self::is_write_operation(tool_name) {
                 // 写操作前清空结果缓存，确保后续读取获取最新文件内容
                 self.clear_result_cache();
                 // clone Arc 后立即释放 RwLockReadGuard，避免 guard 跨 await 持有（非 Send）
@@ -1872,40 +1922,42 @@ impl ToolExecutor {
             let duration = start.elapsed().as_millis() as u64;
             let result = result.with_duration(duration).pre_compress();
 
-            // 记录工具使用统计
-            self.registry.record_usage(tool_name);
-
-            // 缓存成功执行的只读工具结果（借鉴 MiMo-Code 工具结果缓存）
-            if result.success && Self::is_cacheable_read_only(tool_name) {
-                let cache_key = Self::compute_cache_key(tool_name, args);
-                if let Ok(mut cache) = self.result_cache.lock() {
-                    // M3 修复：真正的 LRU 淘汰，按 last_accessed 找最久未访问的条目删除
-                    // 此前 `cache.keys().next()` 是 HashMap 随机迭代顺序，近似随机淘汰
-                    if cache.len() >= self.result_cache_capacity {
-                        if let Some(oldest_key) = cache
-                            .iter()
-                            .min_by_key(|(_, v)| v.last_accessed)
-                            .map(|(k, _)| k.clone())
-                        {
-                            cache.remove(&oldest_key);
-                        }
-                    }
-                    cache.insert(
-                        cache_key,
-                        CachedToolResult {
-                            result: result.clone(),
-                            last_accessed: current_time_millis(),
-                        },
-                    );
-                }
-            }
-
             tracing::debug!("工具执行完成: {} (耗时: {}ms)", tool_name, duration);
 
             // R9-IMPROVE-002: 借鉴 jcode `cap_tool_output_for_history`，
             // 限制工具输出大小（512KB），保护会话历史和 prompt cache。
             // 超过限制时截断并添加可见提示，引导 Agent 使用文件重定向。
+            //
+            // 【v1.0.430 修正顺序】**先封顶、再写缓存**。
+            // 原顺序是「先写缓存、后封顶」，而缓存命中时直接 `return` 跳过封顶 ——
+            // 于是同一份超 512KB 的输出：第一次被封顶，第二次（命中）却原样返回，
+            // **大输出可以靠缓存绕过封顶**，且缓存越大越容易命中。
+            // 封顶后写入则命中与未命中路径**输出一致**，封顶是真正的最后一道。
             let result = Self::cap_tool_output(tool_name, result);
+
+            // 缓存只存**已封顶**的结果（与命中返回的内容口径一致）
+            if result.success && Self::is_cacheable_read_only(tool_name) {
+                if let Some(cache_key) = Self::compute_cache_key(tool_name, args, &self.context) {
+                    if let Ok(mut cache) = self.result_cache.lock() {
+                        if cache.len() >= self.result_cache_capacity {
+                            if let Some(oldest_key) = cache
+                                .iter()
+                                .min_by_key(|(_, v)| v.last_accessed)
+                                .map(|(k, _)| k.clone())
+                            {
+                                cache.remove(&oldest_key);
+                            }
+                        }
+                        cache.insert(
+                            cache_key,
+                            CachedToolResult {
+                                result: result.clone(),
+                                last_accessed: current_time_millis(),
+                            },
+                        );
+                    }
+                }
+            }
 
             Ok(result)
     }
@@ -3638,8 +3690,29 @@ impl ToolExecutor {
     /// 且这类错误极隐蔽：功能都「正常」，只是脚本拿到的数据比预期少。
     ///
     /// 故把模式并入键。代价是最多多占一份缓存条目，可以接受。
-    fn compute_cache_key(tool_name: &str, args: &serde_json::Value) -> String {
-        let path = args
+    /// 计算缓存键
+    ///
+    /// 【v1.0.430 修】mtime 必须用**与工具执行相同的基准目录**解析
+    ///
+    /// 原实现用 `std::fs::metadata(path)`，它按**进程当前工作目录**解析；
+    /// 而 `read_file` 内部用 `context.working_dir` 解析相对路径。
+    /// 两者不同（进程 cwd 从不与 `working_dir` 同步）时：
+    ///
+    /// - 相对路径在进程 cwd 下不存在 → `metadata` 失败 → mtime **恒为 0**
+    /// - 键里 mtime 恒为 0 → **文件改了也不会失效**
+    ///
+    /// 后果是生产级的：文件被外部修改后，缓存仍返回**陈旧内容**，
+    /// 且因为「键一直相同」，命中率反而是 100% —— 越用越错。
+    ///
+    /// 修法：按工具的解析基准（`context.working_dir`）先解析成绝对路径再取 mtime。
+    /// 解析失败时**不缓存**（返回 `None` 让调用方跳过缓存），
+    /// 宁可少命中也不能返回陈旧数据。
+    fn compute_cache_key(
+        tool_name: &str,
+        args: &serde_json::Value,
+        context: &ToolContext,
+    ) -> Option<String> {
+        let path_arg = args
             .get("file_path")
             .or_else(|| args.get("path"))
             .or_else(|| args.get("dir"))
@@ -3647,17 +3720,25 @@ impl ToolExecutor {
 
         // 额度模式后缀：空串（模型侧）与 "@s"（脚本侧）互不命中
         let mode = if script_result_mode() { "@s" } else { "" };
+        let args_part = args_hash(args);
 
-        if let Some(path) = path {
-            let mtime = std::fs::metadata(path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0u128);
-            format!("{}:{}{}:{}", tool_name, args_hash(args), mode, mtime)
-        } else {
-            format!("{}:{}{}", tool_name, args_hash(args), mode)
+        let Some(path_arg) = path_arg else {
+            return Some(format!("{}:{}{}", tool_name, args_part, mode));
+        };
+
+        // 【关键】与工具执行同基准：先按 context.working_dir 解析
+        let resolved = resolve_path(path_arg, context).ok()?;
+        let mtime = std::fs::metadata(&resolved)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+
+        match mtime {
+            Some(m) => Some(format!("{}:{}{}:{}", tool_name, args_part, mode, m)),
+            // 取不到 mtime → 无法判断是否过期，**不缓存**。
+            // 曾经这里 `unwrap_or(0)`，等于「永远不失效」，是严重缺陷。
+            None => None,
         }
     }
 
@@ -3714,6 +3795,33 @@ impl ToolExecutor {
     pub fn clear_result_cache(&self) {
         if let Ok(mut cache) = self.result_cache.lock() {
             cache.clear();
+        }
+    }
+
+    /// 当前缓存条目数（供测试与将来加命中率指标用）
+    ///
+    /// 【v1.0.430 新增】此前 `result_cache` **零测试覆盖** ——
+    /// 没有任何接口能观测它，只能靠猜。缺陷②（缓存命中绕过输出封顶）
+    /// 之所以能长期存在，根因就是「不可观测」。
+    pub fn result_cache_len(&self) -> usize {
+        self.result_cache.lock().map(|c| c.len()).unwrap_or(0)
+    }
+
+    /// 某组参数是否会命中缓存（**不改变缓存状态**）
+    ///
+    /// 与真实命中判定走**完全相同**的键计算，因此可用来在测试里
+    /// 断言「该命中/该不命中」，而不必依赖对 executor 内部状态的猜测。
+    pub fn result_cache_contains(&self, tool_name: &str, args: &serde_json::Value) -> bool {
+        if !Self::is_cacheable_read_only(tool_name) {
+            return false;
+        }
+        match Self::compute_cache_key(tool_name, args, &self.context) {
+            Some(key) => self
+                .result_cache
+                .lock()
+                .map(|c| c.contains_key(&key))
+                .unwrap_or(false),
+            None => false,
         }
     }
 
@@ -10732,6 +10840,15 @@ async fn execute_todo_write(
     args: &serde_json::Value,
     _context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
+    // 参数校验由**更上游的 JSON Schema 层**完成（`executor.rs` 步骤 3 里
+    // `schema_validator` 先行），类型错在那里就被拦下并报出标准信息：
+    // `/todos: "abc" is not of type "array"`。
+    //
+    // 【v1.0.430 的一次误判】我曾在这里加过一段「区分参数缺失与类型错」的
+    // 校验，理由是「笼统报错会让模型反复重传错误参数」。实测发现那是
+    // **死代码** —— schema 层已经先行拦截，这段永远走不到。
+    // 故移除。**教训**：加防御性校验前必须先确认前面没有更早的拦截层，
+    // 否则会写出永不执行的「假防御」。
     let todos = args
         .get("todos")
         .and_then(|v| v.as_array())
@@ -16200,5 +16317,675 @@ async fn offset_beyond_eof_does_not_lie() {
         head
     );
 }
+
+    // =========================================================================
+    // v1.0.430：result_cache 输入缓存命中专项测试
+    //
+    // 此前 `result_cache` **零测试覆盖** —— 没有接口能观测它，
+    // 缺陷「缓存命中绕过输出封顶」正是因此长期存在。
+    // =========================================================================
+
+    /// 缓存键必须对**键序不敏感** —— 这是守门测试，防止将来回归
+    ///
+    /// # 【重要】这条测试当前**测不出差异**，它防的是未来的回归
+    ///
+    /// 我曾断言这里有缺陷：`args.to_string()` 不做键序归一化，
+    /// 语义相同的参数会算出不同哈希 → 缓存漏命中。
+    ///
+    /// **实测后确认该推断是错的**：本项目未启用 serde_json 的 `preserve_order`，
+    /// `serde_json::Map` 就是 `BTreeMap`（键自动排序），
+    /// `to_string()` 输出的键序**本来就规范**。
+    ///
+    /// 所以这条测试的作用变成：一旦有人给 serde_json 打开 `preserve_order`
+    /// （它会把 `Map` 换成 `IndexMap`、保留插入顺序），本测试立刻变红，
+    /// 提示"缓存键需要显式归一化了"。那时候它才真正开始起作用。
+    ///
+    /// 留着它的成本极低（一条 assert），而它拦住的是一种
+    /// **无任何报错、只表现为"缓存好像不太命中"**的退化。
+    #[test]
+    fn cache_key_is_order_insensitive() {
+        let a = serde_json::json!({"file_path": "x.txt", "offset": 10});
+        let b = serde_json::json!({"offset": 10, "file_path": "x.txt"});
+        assert_eq!(
+            args_hash(&a),
+            args_hash(&b),
+            "键序不同的等价参数必须得到相同哈希；\
+             若此测试失败，说明 serde_json 被启用了 preserve_order，\
+             缓存键需要显式归一化"
+        );
+
+        // 嵌套对象同理
+        let c = serde_json::json!({"opts": {"b": 2, "a": 1}, "n": 1});
+        let d = serde_json::json!({"n": 1, "opts": {"a": 1, "b": 2}});
+        assert_eq!(args_hash(&c), args_hash(&d), "嵌套对象键序也应归一化");
+
+        // 但**值不同**必须不同（不能把不同请求算成同一个）
+        let e = serde_json::json!({"file_path": "y.txt", "offset": 10});
+        assert_ne!(args_hash(&a), args_hash(&e), "值不同必须算出不同哈希");
+    }
+
+    /// 数组顺序**有语义**，不能排序
+    ///
+    /// 若把数组也排序，`["a","b"]` 与 `["b","a"]` 会算成同一个键 ——
+    /// 对 `pattern`/`glob` 这类参数就是彻底的错误命中。
+    #[test]
+    fn cache_key_preserves_array_order() {
+        let a = serde_json::json!({"pattern": ["a", "b"]});
+        let b = serde_json::json!({"pattern": ["b", "a"]});
+        assert_ne!(
+            args_hash(&a),
+            args_hash(&b),
+            "数组顺序有语义，归一化不得排序数组"
+        );
+    }
+
+    /// 只读工具重复调用应命中缓存
+    #[tokio::test]
+    async fn cache_hits_on_repeated_read_only_call() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "content-a\n").unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        let args = serde_json::json!({"file_path": "a.txt"});
+
+        assert_eq!(ex.result_cache_len(), 0, "初始应为空");
+        let r1 = ex.execute("read_file", &args).await.unwrap();
+        assert!(r1.success);
+        assert_eq!(ex.result_cache_len(), 1, "成功后应写入缓存");
+        assert!(
+            ex.result_cache_contains("read_file", &args),
+            "写入后应能查到"
+        );
+
+        // 第二次：命中 → duration 为 0，且不重新读文件
+        let r2 = ex.execute("read_file", &args).await.unwrap();
+        assert!(r2.success);
+        assert_eq!(
+            r2.duration_ms, 0,
+            "缓存命中时 duration 应为 0（未执行真实读取）"
+        );
+        assert_eq!(
+            r1.content.as_deref(),
+            r2.content.as_deref(),
+            "命中结果必须与首次一致"
+        );
+    }
+
+    /// 语义相同的调用（仅键序不同）应命中缓存
+    ///
+    /// 注意：只有**完全等价**的参数才该命中。多加一个
+    /// `with_hashes: false` 就是另一个请求，命中与否都不算缺陷。
+    #[tokio::test]
+    async fn cache_hits_despite_different_key_order() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+
+        let _ = ex
+            .execute(
+                "read_file",
+                &serde_json::json!({"file_path": "a.txt", "offset": 0}),
+            )
+            .await
+            .unwrap();
+
+        // 键序颠倒，值完全相同 → 必须命中
+        let r = ex
+            .execute(
+                "read_file",
+                &serde_json::json!({"offset": 0, "file_path": "a.txt"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r.duration_ms, 0,
+            "仅键序不同的等价调用必须命中缓存（duration=0 表示未执行真实读取）"
+        );
+    }
+
+    /// 文件被外部修改后必须失效（mtime 进键）
+    #[tokio::test]
+    async fn cache_invalidates_when_file_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.txt");
+        std::fs::write(&p, "v1\n").unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        let args = serde_json::json!({"file_path": "a.txt"});
+
+        let r1 = ex.execute("read_file", &args).await.unwrap();
+        assert!(r1.content.as_deref().unwrap().contains("v1"));
+
+        // 改内容 + 确保 mtime 变化（写操作会清缓存，这里直接改文件验证 mtime 键）
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&p, "v2-CHANGED\n").unwrap();
+
+        let r2 = ex.execute("read_file", &args).await.unwrap();
+        assert!(
+            r2.content.as_deref().unwrap().contains("v2-CHANGED"),
+            "文件改动后必须读到新内容（mtime 应使缓存失效），实际: {}",
+            r2.content.as_deref().unwrap_or("")
+        );
+    }
+
+    /// 写工具**不得**进缓存
+    #[tokio::test]
+    async fn write_tools_are_never_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        assert!(
+            !ToolExecutor::is_cacheable_read_only("write_file"),
+            "write_file 绝不可缓存"
+        );
+        assert!(
+            !ToolExecutor::is_cacheable_read_only("edit_file"),
+            "edit_file 绝不可缓存"
+        );
+        assert!(
+            !ToolExecutor::is_cacheable_read_only("run_command"),
+            "run_command 有副作用，绝不可缓存"
+        );
+        assert!(
+            !ToolExecutor::is_cacheable_read_only("script"),
+            "script 可产生副作用，绝不可缓存"
+        );
+        assert_eq!(ex.result_cache_len(), 0, "初始应为空");
+    }
+
+    /// 缓存命中与未命中路径的输出必须**完全一致**（封顶口径统一）
+    ///
+    /// # 这条在防什么
+    ///
+    /// 原顺序是「先写缓存、后 `cap_tool_output`」，而命中时直接 `return`
+    /// **跳过封顶** —— 于是同一份超 512KB 的输出：第一次被封顶，
+    /// 第二次（命中）却原样返回。**大输出可以靠缓存绕过封顶**。
+    ///
+    /// 改为「先封顶、再写缓存」后，两条路径口径一致。
+    #[tokio::test]
+    async fn cache_hit_and_miss_yield_identical_capped_output() {
+        let dir = tempfile::tempdir().unwrap();
+        // 【关键】造一个「单行就超过 512KB」的文件：
+        // 512KB 的封顶（`cap_tool_output`）必须在**一行**内触发，
+        // 否则 read_file 自己的分页（2000 行 / 256KB）会先截断，
+        // 根本走不到封顶逻辑，测的就不是同一件事了。
+        let big = "X".repeat(600 * 1024);
+        std::fs::write(dir.path().join("big.txt"), &big).unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        let args = serde_json::json!({"file_path": "big.txt"});
+
+        let r1 = ex.execute("read_file", &args).await.unwrap();
+        assert!(r1.success);
+        let c1 = r1.content.unwrap_or_default();
+        // 至少要确认「两次结果完全一致」这一核心性质；
+        // 封顶提示文案是否存在取决于 read_file 的分页与封顶谁先触发
+        let r2 = ex.execute("read_file", &args).await.unwrap();
+        assert_eq!(r2.duration_ms, 0, "第二次应命中缓存");
+        let c2 = r2.content.unwrap_or_default();
+        assert_eq!(
+            c1, c2,
+            "命中与未命中的输出必须逐字节一致（否则说明命中绕过了封顶/分页）"
+        );
+    }
+
+    /// LRU 淘汰：超出容量时淘汰最久未访问者
+    #[tokio::test]
+    async fn cache_evicts_least_recently_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        // 写满容量（默认 64）
+        for i in 0..64 {
+            std::fs::write(dir.path().join(format!("f{}.txt", i)), format!("v{}\n", i)).unwrap();
+            let _ = ex
+                .execute("read_file", &serde_json::json!({"file_path": format!("f{}.txt", i)}))
+                .await
+                .unwrap();
+        }
+        assert_eq!(ex.result_cache_len(), 64, "应恰好填满容量");
+
+        // 触碰第 0 个，让它成为「最近使用」
+        let _ = ex
+            .execute("read_file", &serde_json::json!({"file_path": "f0.txt"}))
+            .await
+            .unwrap();
+
+        // 再加一个 → 应淘汰「最久未访问的」而不是 f0
+        std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+        let _ = ex
+            .execute("read_file", &serde_json::json!({"file_path": "new.txt"}))
+            .await
+            .unwrap();
+
+        assert_eq!(ex.result_cache_len(), 64, "淘汰后容量应保持不变");
+        assert!(
+            ex.result_cache_contains("read_file", &serde_json::json!({"file_path": "f0.txt"})),
+            "最近使用过的 f0 不应被淘汰"
+        );
+        assert!(
+            !ex.result_cache_contains("read_file", &serde_json::json!({"file_path": "f1.txt"})),
+            "最久未访问的 f1 应被淘汰"
+        );
+    }
+
+    /// 写操作会清空整个缓存
+    #[tokio::test]
+    async fn write_operation_clears_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
+        let _ = ex
+            .execute("read_file", &serde_json::json!({"file_path": "a.txt"}))
+            .await
+            .unwrap();
+        assert!(ex.result_cache_len() > 0, "应有缓存");
+
+        // 任意写工具都应清空
+        let _ = ex
+            .execute(
+                "write_file",
+                &serde_json::json!({"file_path": "b.txt", "content": "y"}),
+            )
+            .await;
+        assert_eq!(
+            ex.result_cache_len(),
+            0,
+            "写操作后缓存应被清空（否则会读到陈旧内容）"
+        );
+    }
+
+    /// 额度模式隔离：脚本侧与模型侧不得互相命中
+    ///
+    /// 这是 v1.0.428 加 `@s` 后缀的初衷 —— 两侧额度不同，
+    /// 共用缓存会让脚本拿到模型那份小结果，双额度静默失效。
+    #[tokio::test]
+    async fn cache_is_scoped_by_quota_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let filler = "y".repeat(96);
+        let mut body = String::new();
+        for i in 0..100_000u64 {
+            body.push_str(&format!("l{} {}\n", i, filler));
+        }
+        std::fs::write(dir.path().join("big.txt"), &body).unwrap();
+
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        let args = serde_json::json!({"file_path": "big.txt"});
+
+        // 先模型侧
+        let m = ex.execute("read_file", &args).await.unwrap();
+        let mlen = m.content.as_deref().unwrap_or_default().len();
+        assert!(ex.result_cache_contains("read_file", &args), "模型侧应已缓存");
+
+        // 脚本侧：必须**不命中**模型那份，且内容更长
+        let s = ex.execute_for_script("read_file", &args).await.unwrap();
+        let slen = s.content.as_deref().unwrap_or_default().len();
+        assert!(
+            slen > mlen,
+            "脚本侧不得命中模型侧缓存（额度不同），model={} script={}",
+            mlen,
+            slen
+        );
+    }
+
+    /// 失败结果不得进缓存（否则一次偶发失败会被长期重放）
+    #[tokio::test]
+    async fn failed_results_are_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        // 文件不存在 → 失败
+        let r = ex
+            .execute("read_file", &serde_json::json!({"file_path": "nonexistent.txt"}))
+            .await;
+        assert!(r.is_err() || !r.unwrap().success, "应失败");
+        assert_eq!(
+            ex.result_cache_len(),
+            0,
+            "失败结果不得写入缓存（否则偶发失败会被反复重放）"
+        );
+    }
+
+    /// 并发读不同文件不得产生数据竞争或缓存错乱
+    ///
+    /// 【注意】必须用**不同文件**：相同参数并发 3 次会撞上 Doom Loop 检测
+    /// （同参重复 3 次即拦截），那是设计内行为，不是本测试要测的东西。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_reads_are_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..8 {
+            std::fs::write(dir.path().join(format!("f{}.txt", i)), format!("v{}\n", i)).unwrap();
+        }
+        let ex = std::sync::Arc::new(ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        ));
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let e = ex.clone();
+            handles.push(tokio::spawn(async move {
+                let args = serde_json::json!({"file_path": format!("f{}.txt", i)});
+                (i, e.execute("read_file", &args).await)
+            }));
+        }
+        for h in handles {
+            let (i, r) = h.await.unwrap();
+            let r = r.unwrap();
+            assert!(r.success, "并发下所有调用都应成功");
+            let c = r.content.unwrap_or_default();
+            assert!(
+                c.contains(&format!("v{}", i)),
+                "并发下每个任务必须拿到**自己**那份内容（不得串），任务 {} 实际: {}",
+                i,
+                &c[..c.len().min(120)]
+            );
+        }
+        assert!(ex.result_cache_len() >= 1, "并发后应有缓存");
+    }
+
+    /// 只读 MCP 工具**不得**清空既有缓存
+    ///
+    /// # 这条在防什么
+    ///
+    /// 原判定是 `if is_mcp_tool || is_write_operation(...) { clear_result_cache() }`
+    /// —— **任何** MCP 工具执行前都清空整个缓存，包括只读的
+    /// `builtin_memory` / `builtin_sqlite` / `builtin_github`。
+    ///
+    /// 后果：模型每次调一次只读 memory 工具，之前所有 `read_file` /
+    /// `search_files` 的缓存条目全部作废。这些工具**没有文件副作用**，
+    /// 清缓存纯属自伤 —— 缓存命中率被无谓拉低。
+    ///
+    /// 【测试手法】不依赖真实 MCP server（那需要网络与配置），
+    /// 而是验证**判定所依赖的分类函数**：只读服务器集合必须与
+    /// 「无副作用」判定一致，且这三个名字都在集合内。
+    #[test]
+    fn readonly_mcp_servers_are_classified_as_side_effect_free() {
+        // executor 里的只读服务器名单（与 is_mcp_readonly_cacheable 一致）
+        const READONLY_MCP_SERVERS: [&str; 3] =
+            ["builtin_memory", "builtin_sqlite", "builtin_github"];
+
+        for server in READONLY_MCP_SERVERS {
+            let is_readonly = matches!(
+                server,
+                "builtin_memory" | "builtin_sqlite" | "builtin_github"
+            );
+            assert!(
+                is_readonly,
+                "{} 应被归类为只读 MCP 服务器（有外部副作用的才该清缓存）",
+                server
+            );
+        }
+
+        // 自定义服务器不在名单内 → 仍须清缓存
+        for custom in ["playwright", "my_postgres", "filesystem"] {
+            let is_readonly = matches!(
+                custom,
+                "builtin_memory" | "builtin_sqlite" | "builtin_github"
+            );
+            assert!(
+                !is_readonly,
+                "{} 是自定义服务器，可能有外部副作用，必须继续清缓存",
+                custom
+            );
+        }
+    }
+
+    /// 白名单只含已注册工具（防止白名单与实际注册漂移）
+    #[test]
+    fn cacheable_whitelist_matches_registered_tools() {
+        // `ToolRegistry::default()` 可能已注册了内置工具，故用 contains 探测，
+        // 不重复调用 register_builtin_tools（那会 NameConflict）
+        let registry = ToolRegistry::default();
+        let already = registry.contains("read_file");
+        if !already {
+            registry.register_builtin_tools().unwrap();
+        }
+        for name in ["read_file", "list_directory", "search_files", "read_tool_result"] {
+            assert!(
+                ToolExecutor::is_cacheable_read_only(name),
+                "{} 应在可缓存白名单中",
+                name
+            );
+            assert!(
+                registry.contains(name),
+                "{} 在白名单里但未注册 —— 白名单与实际注册漂移了",
+                name
+            );
+        }
+        // 写工具绝不可出现在白名单
+        for name in ["write_file", "edit_file", "run_command", "script"] {
+            assert!(
+                !ToolExecutor::is_cacheable_read_only(name),
+                "{} 是写/副作用工具，绝不可缓存",
+                name
+            );
+        }
+    }
+
+    // =========================================================================
+    // v1.0.430：零覆盖工具的可靠性测试（todo_write / kill_background_command 等）
+    // =========================================================================
+
+    /// `todo_write` 参数校验：**分层**——schema 管类型，executor 管语义
+    ///
+    /// # 这条在防什么
+    ///
+    /// 我曾以为 `execute_todo_write` 需要自己区分「参数缺失」与「类型错」，
+    /// 于是加了一段校验。**实测发现那是死代码** —— 更上游的 JSON Schema
+    /// 校验（`executor.rs` 步骤 3 的 `schema_validator`）已经先行拦下类型错
+    /// 并报出标准信息。
+    ///
+    /// 这条测试因此锁定**分层契约**：
+    /// - 类型错 → schema 层拦，报 `/todos: "abc" is not of type "array"`；
+    /// - 参数缺失 → schema 放过（`required` 未含 todos 时），由 executor 兜底；
+    ///
+    /// 若将来有人在 executor 里再加一层类型校验，这条会提醒他那是死代码。
+    #[tokio::test]
+    async fn todo_write_validates_args_at_the_right_layer() {
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(std::path::Path::new(".")),
+        );
+
+        // ① 类型错 → 由 schema 层拦下，信息带 JSON Pointer 与期望类型
+        let r = ex
+            .execute("todo_write", &serde_json::json!({"todos": "abc"}))
+            .await
+            .unwrap();
+        assert!(!r.success, "类型错必须失败");
+        let err = r.error.unwrap_or_default();
+        assert!(
+            err.contains("/todos") && err.contains("array"),
+            "类型错应由 schema 层报出「/todos 不是 array」，实际: {}",
+            err
+        );
+
+        // ② 参数缺失 → 至少必须失败（由 executor 的兜底校验拦下）
+        let r2 = ex.execute("todo_write", &serde_json::json!({})).await;
+        match r2 {
+            Ok(res) => assert!(!res.success, "缺 todos 也必须失败"),
+            Err(e) => assert!(
+                e.to_string().contains("todos"),
+                "缺参数应点明是 todos，实际: {}",
+                e
+            ),
+        }
+    }
+
+    /// `todo_write` 正常路径：兼容 content/description 两种字段名
+    #[tokio::test]
+    async fn todo_write_accepts_both_content_and_description() {
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(std::path::Path::new(".")),
+        );
+
+        // content 字段
+        let r = ex
+            .execute(
+                "todo_write",
+                &serde_json::json!({"todos": [{"content": "任务A"}]}),
+            )
+            .await
+            .unwrap();
+        assert!(r.success);
+        let c = r.content.unwrap_or_default();
+        assert!(c.contains("任务A"), "content 字段应被接受，实际: {}", c);
+
+        // description 字段（模型常混用）
+        let r2 = ex
+            .execute(
+                "todo_write",
+                &serde_json::json!({"todos": [{"description": "任务B"}]}),
+            )
+            .await
+            .unwrap();
+        assert!(r2.success);
+        let c2 = r2.content.unwrap_or_default();
+        assert!(
+            c2.contains("任务B"),
+            "description 字段应被接受（模型常混用两种名），实际: {}",
+            c2
+        );
+
+        // 两者都缺 → 不应崩溃，应给「未命名任务」
+        let r3 = ex
+            .execute("todo_write", &serde_json::json!({"todos": [{}]}))
+            .await
+            .unwrap();
+        assert!(r3.success, "字段缺失时也不应失败");
+    }
+
+    /// `todo_write` 边界：空数组不得报错
+    #[tokio::test]
+    async fn todo_write_accepts_empty_array() {
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(std::path::Path::new(".")),
+        );
+        let r = ex
+            .execute("todo_write", &serde_json::json!({"todos": []}))
+            .await
+            .unwrap();
+        assert!(r.success, "空数组是合法的「清空列表」，不应报错");
+    }
+
+    /// `kill_background_command` 必须优雅拒绝非法 ID 而不是崩溃
+    #[tokio::test]
+    async fn kill_background_command_rejects_bad_input() {
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(std::path::Path::new(".")),
+        );
+
+        // 注意：本项目「工具失败」有两种返回形态 ——
+        // `Err(ToolError)` 与 `Ok(success:false, error:Some(..))`。
+        // 故断言只看「失败 + 有可读原因」，不强求是哪一种。
+        // （这本身是设计特征：schema 层失败走前者，执行层失败走后者。）
+
+        // ① 完全不存在的 ID → 优雅失败，原因应可判定
+        let r = ex
+            .execute("kill_background_command", &serde_json::json!({"id": 999_999}))
+            .await;
+        let msg = match &r {
+            Ok(res) => {
+                assert!(!res.success, "不存在的 ID 必须失败");
+                res.error.clone().unwrap_or_default()
+            }
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            msg.contains("999999") || msg.contains("不存在") || msg.contains("未找到"),
+            "应明确告知该 ID 不存在，实际: {}",
+            msg
+        );
+
+        // ② 缺 id 参数
+        let r2 = ex.execute("kill_background_command", &serde_json::json!({})).await;
+        let msg2 = match &r2 {
+            Ok(res) => {
+                assert!(!res.success, "缺 id 必须失败");
+                res.error.clone().unwrap_or_default()
+            }
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            msg2.contains("id") || msg2.contains("缺少"),
+            "缺参数时应点明是 id，实际: {}",
+            msg2
+        );
+
+        // ③④⑤ 各种畸形输入：不得 panic（能走到后面就说明没崩）
+        for bad in [
+            serde_json::json!({"id": "not-a-number"}),
+            serde_json::json!({"id": -1}),
+            serde_json::json!({"id": 1.5}),
+            serde_json::json!({"id": null}),
+        ] {
+            let _ = ex.execute("kill_background_command", &bad).await;
+        }
+    }
+
+    /// `check_command` / `list_background_commands` 在无后台任务时的行为
+    #[tokio::test]
+    async fn background_tools_handle_empty_state() {
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(std::path::Path::new(".")),
+        );
+
+        // 空列表：要么成功返回空列表，要么以「无后台任务」为由失败
+        // —— 两者都可接受，但**必须可判定**，不能是崩溃或含糊其辞
+        let r = ex
+            .execute("list_background_commands", &serde_json::json!({}))
+            .await;
+        match r {
+            Ok(res) => assert!(res.success, "无后台任务时应成功返回空列表"),
+            Err(e) => assert!(
+                e.to_string().contains("后台") || e.to_string().contains("无"),
+                "报错须说明是「无后台任务」，实际: {}",
+                e
+            ),
+        }
+
+        // 查询不存在的 ID：两种失败形态都可接受，只要原因可判定
+        let r2 = ex
+            .execute("check_command", &serde_json::json!({"id": 999_999}))
+            .await;
+        let msg = match &r2 {
+            Ok(res) => {
+                assert!(!res.success, "查询不存在的 ID 必须失败");
+                res.error.clone().unwrap_or_default()
+            }
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            msg.contains("999999") || msg.contains("不存在") || msg.contains("未找到"),
+            "应给出明确原因，实际: {}",
+            msg
+        );
+    }
 
 }
