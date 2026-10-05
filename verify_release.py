@@ -1,16 +1,41 @@
 """第 9 步核对：实际下载附件并与本地文件逐字节比对。
 
-沉淀教训：不能相信 API 返回的 size 字段，必须实际下载字节数核对。
+沉淀教训：
+1. 不能相信 API 返回的 size 字段，必须实际下载字节数核对。
+2. **不要在此处硬编码版本号** —— 那是第 4 类「随版本变化的值」，
+   写死过一次就必然在下一版失配。统一从根 Cargo.toml（单一版本源）读取，
+   并允许 argv[1] 覆盖。
 """
 import hashlib
+import io
 import os
+import re
 import sys
 import urllib.request
 
 TOK = os.environ.get("GITEE_PAT", "").strip()
 API = "https://gitee.com/api/v5/repos/chydroid/cncoder"
-TAG = "v1.0.427"
 ROOT = r"E:\develop\cncoder"
+
+
+def default_tag() -> str:
+    """从根 Cargo.toml 的 [workspace.package] version 推导 tag。
+
+    只认**根** Cargo.toml：cli/gui 的 version 是 workspace 继承来的，
+    读子 crate 会得到误导性的结果。
+    """
+    text = io.open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8").read()
+    m = re.search(r"^\[workspace\.package\](.*?)^\[", text, re.S | re.M)
+    if not m:
+        raise SystemExit("无法在根 Cargo.toml 中定位 [workspace.package]")
+    v = re.search(r'^version\s*=\s*"([^"]+)"', m.group(1), re.M)
+    if not v:
+        raise SystemExit("根 Cargo.toml 的 [workspace.package] 缺少 version")
+    return "v" + v.group(1)
+
+
+TAG = sys.argv[1] if len(sys.argv) > 1 else default_tag()
+print(f"校验目标 tag: {TAG}（来源: {'argv' if len(sys.argv) > 1 else 'Cargo.toml'}）")
 
 
 def api(url):
