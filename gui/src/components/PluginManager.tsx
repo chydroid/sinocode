@@ -21,7 +21,7 @@ import { usePlugins } from "../hooks/usePlugins";
 import { ConfirmDialog } from "./ConfirmDialog";
 import type { FrontendPluginInfo, MarketplaceSkillEntry, MarketplaceSource } from "../hooks/usePlugins";
 import { accessibleClick } from "../utils/a11y";
-import { toastApi } from "./Toast";
+import { toastApi, TOAST_DURATION } from "./Toast";
 
 interface PluginManagerProps {
   onClose: () => void;
@@ -185,7 +185,10 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
   // 反馈自动消失
   useEffect(() => {
     if (feedback) {
-      const timer = setTimeout(() => setFeedback(null), 3000);
+      // v1.0.429：3000 → 4500（与 Toast 的 +50% 保持一致）。
+      // 这条反馈也承载错误提示（type !== "success" 时显示告警图标），
+      // 时长若不跟着调，屏幕上两种提示的消失时间会不一致。
+      const timer = setTimeout(() => setFeedback(null), 4500);
       return () => clearTimeout(timer);
     }
   }, [feedback]);
@@ -341,15 +344,15 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
       if (errMsg.includes("超时") || errMsg.includes("timeout") || errMsg.includes("无法连接")) {
         toastApi.network(
           "市场源拉取超时，国内访问 GitHub 可能不稳定。建议添加 Gitee 镜像源或配置代理",
-          8000,
+          TOAST_DURATION.persistent,
         );
       } else if (errMsg.includes("404")) {
         toastApi.network(
           "市场清单文件不存在（404），请确认市场源仓库地址正确",
-          6000,
+          TOAST_DURATION.extended,
         );
       } else {
-        toastApi.network(`市场源拉取失败：${errMsg}`, 8000);
+        toastApi.network(`市场源拉取失败：${errMsg}`, TOAST_DURATION.persistent);
       }
       setSearchResults([]);
     } finally {

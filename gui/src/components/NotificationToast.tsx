@@ -32,8 +32,15 @@ export function NotificationToast() {
 
     setNotifications((prev) => [...prev, item]);
 
-    // 自动移除：任务完成通知 8 秒，其他 5 秒
-    const timeout = type === "task_complete" ? 8000 : 5000;
+    // 自动移除：任务完成通知 12 秒（8s × 1.5），其他 7.5 秒（5s × 1.5）
+    //
+    // v1.0.429：与 Toast 的 +50% 调整保持一致。
+    // 【为什么不用 TOAST_DURATION 常量】本组件是**通知**而非 toast，
+    // 生命周期与视觉都不同（右下角、有标题、可持续多条）；
+    // 强行共用一套档位会让「两条提示该有多久」耦在一起，反而难调。
+    // 但**调整幅度**必须同步，否则同一屏里两种提示消失时间不一致，
+    // 用户会以为其中一种更重要。
+    const timeout = type === "task_complete" ? 12000 : 7500;
     setTimeout(() => {
       setNotifications((prev) => prev.filter((n) => n.id !== id));
     }, timeout);

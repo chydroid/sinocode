@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { render, screen, act } from "@testing-library/react";
-import { ToastContainer, toast } from "./Toast";
+import { ToastContainer, toast, toastApi, TOAST_DURATION } from "./Toast";
 
 describe("Toast", () => {
   beforeEach(() => {
@@ -101,5 +101,56 @@ describe("Toast", () => {
       vi.advanceTimersByTime(1500); // 总计 5500ms > 5000ms
     });
     expect(screen.queryByText("长存活消息")).not.toBeInTheDocument();
+  });
+
+  // ── v1.0.429：默认时长整体 +50% ──
+  //
+  // 用户反馈「错误提示看不清就消失」。这条测试的价值不在于「4500 对不对」，
+  // 而在于**锁死档位之间的相对关系**：错误类必须比信息类留得久，
+  // 需要用户去处理的必须比默认错误更久。将来若有人把某个数字改回去，
+  // 这里会立刻变红。
+  it("默认时长整体上调：各档位关系固定", () => {
+    // 分档语义：brief < normal < action < extended < persistent
+    expect(TOAST_DURATION.brief).toBeLessThan(TOAST_DURATION.normal);
+    expect(TOAST_DURATION.normal).toBeLessThan(TOAST_DURATION.action);
+    expect(TOAST_DURATION.action).toBeLessThan(TOAST_DURATION.extended);
+    expect(TOAST_DURATION.extended).toBeLessThan(TOAST_DURATION.persistent);
+
+    // 相对 1.0.428 的原值（3000/4000/5000/6000/8000）恰好 +50%
+    expect(TOAST_DURATION.brief).toBe(4500);
+    expect(TOAST_DURATION.normal).toBe(6000);
+    expect(TOAST_DURATION.action).toBe(7500);
+    expect(TOAST_DURATION.extended).toBe(9000);
+    expect(TOAST_DURATION.persistent).toBe(12000);
+  });
+
+  it("错误提示未显式传 duration 时用 normal 档（6000ms），而非旧值 4000ms", () => {
+    render(<ToastContainer />);
+    act(() => {
+      toastApi.error("出错了");
+    });
+    // 旧默认 4000ms 时，此刻（4500ms）消息应已消失
+    act(() => {
+      vi.advanceTimersByTime(TOAST_DURATION.brief);
+    });
+    expect(screen.getByText("出错了")).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(TOAST_DURATION.normal - TOAST_DURATION.brief);
+    });
+    expect(screen.queryByText("出错了")).not.toBeInTheDocument();
+  });
+
+  it("信息类用 brief 档，比错误类先消失", () => {
+    render(<ToastContainer />);
+    act(() => {
+      toastApi.success("已保存");
+      toastApi.error("出错了");
+    });
+    act(() => {
+      vi.advanceTimersByTime(TOAST_DURATION.brief + 1);
+    });
+    expect(screen.queryByText("已保存")).not.toBeInTheDocument();
+    expect(screen.getByText("出错了")).toBeInTheDocument();
   });
 });

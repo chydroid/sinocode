@@ -71,11 +71,42 @@ const CATEGORY_ICONS: Partial<Record<ToastCategory, React.ReactNode>> = {
 
 let addToastFn: ((toast: Omit<ToastItem, 'id'>) => void) | null = null;
 
+// ── 停留时长（v1.0.429）──
+//
+// 用户反馈「错误提示显示时间太短，看不清就消失」，故在原值基础上**统一 +50%**。
+//
+// # 为什么要集中成常量而不是就地改数字
+//
+// 时长原先散落在本文件 11 处 + 5 个调用点（GitPanel / PluginManager / DiffViewer），
+// 各自写着 3000 / 4000 / 5000 / 6000 / 8000。逐个 +50% 看着能解决问题，
+// 但下次再调就得再翻一遍全部调用点，且很容易漏掉其中一处 ——
+// 这正是「随版本变化的值」最常见的失配方式。
+//
+// 集中后：「整体时长」只有这一处定义；调用点按**语义**选档位
+// （而不是随手写个数），档位含义也写在注释里。
+// 注意：**不要加 `as const`**。
+// 加了会把各档位推断成字面量类型（`4500` 而非 `number`），
+// 于是 `toastApi.error(msg, 3000)` 这类显式传时长的调用点全部报
+// "Argument of type '3000' is not assignable to parameter of type '4500'"。
+// 这里要的是「可复用的数值」，不是「编译期常量」。
+export const TOAST_DURATION = {
+  /** 成功/信息等无需留意的提示：3000 → 4500 */
+  brief: 4500,
+  /** 警告/错误类，默认档：4000 → 6000 */
+  normal: 6000,
+  /** 网络/配置/Git 等需要用户去处理的：5000 → 7500 */
+  action: 7500,
+  /** 需要用户读完一整句长提示：6000 → 9000 */
+  extended: 9000,
+  /** 超长错误（如市场源拉取失败）：8000 → 12000 */
+  persistent: 12000,
+};
+
 /// 通用 toast 函数（保持向后兼容）
 export function toast(
   type: ToastType,
   message: string,
-  duration = 3000,
+  duration = TOAST_DURATION.brief,
   category: ToastCategory = 'default',
 ) {
   if (addToastFn) {
@@ -88,7 +119,7 @@ export function toastWithAction(
   type: ToastType,
   message: string,
   action: ToastAction,
-  duration = 5000,
+  duration = TOAST_DURATION.action,
   category: ToastCategory = 'default',
 ) {
   if (addToastFn) {
@@ -99,32 +130,32 @@ export function toastWithAction(
 // ── 便捷语义化 API ──
 // 这些函数封装常见场景，让调用方更易使用，并自动归类 category
 export const toastApi = {
-  success: (msg: string, duration = 3000) =>
+  success: (msg: string, duration = TOAST_DURATION.brief) =>
     toast('success', msg, duration, 'default'),
-  info: (msg: string, duration = 3000) =>
+  info: (msg: string, duration = TOAST_DURATION.brief) =>
     toast('info', msg, duration, 'default'),
-  warning: (msg: string, duration = 4000) =>
+  warning: (msg: string, duration = TOAST_DURATION.normal) =>
     toast('warning', msg, duration, 'default'),
-  error: (msg: string, duration = 4000) =>
+  error: (msg: string, duration = TOAST_DURATION.normal) =>
     toast('error', msg, duration, 'default'),
   /// 网络错误（连接失败、超时、拉取远程清单失败等）
-  network: (msg: string, duration = 5000) =>
+  network: (msg: string, duration = TOAST_DURATION.action) =>
     toast('error', msg, duration, 'network'),
   /// 配置缺失或无效（如未配置 API Key、未初始化某模块）
-  config: (msg: string, duration = 5000) =>
+  config: (msg: string, duration = TOAST_DURATION.action) =>
     toast('warning', msg, duration, 'config'),
   /// Git 相关错误（非 Git 仓库、Git 未安装、分支不存在等）
-  git: (msg: string, duration = 5000) =>
+  git: (msg: string, duration = TOAST_DURATION.action) =>
     toast('warning', msg, duration, 'git'),
   /// 检查点系统错误（管理器未初始化、加载检查点失败等）
-  checkpoint: (msg: string, duration = 4000) =>
+  checkpoint: (msg: string, duration = TOAST_DURATION.normal) =>
     toast('error', msg, duration, 'checkpoint'),
   /// 带操作按钮的提示
   withAction: (
     type: ToastType,
     msg: string,
     action: ToastAction,
-    duration = 5000,
+    duration = TOAST_DURATION.action,
     category: ToastCategory = 'default',
   ) => toastWithAction(type, msg, action, duration, category),
 };
@@ -156,7 +187,7 @@ export const ToastContainer: React.FC = () => {
       const timerId = setTimeout(() => {
         setToasts(prev => prev.filter(t => t.id !== id));
         timerIdsRef.current.delete(timerId);
-      }, toastData.duration || 3000);
+      }, toastData.duration || TOAST_DURATION.brief);
       timerIdsRef.current.add(timerId);
     };
 

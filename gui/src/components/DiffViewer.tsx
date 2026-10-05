@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { toast, toastApi } from './Toast';
+import { toast, toastApi, TOAST_DURATION } from './Toast';
 import { ConfirmDialog } from './ConfirmDialog';
 import { useI18n } from '../i18n';
 
@@ -122,12 +122,12 @@ const CheckpointMode: React.FC = () => {
       if (errMsg.includes('未初始化') || errMsg.includes('not initialized')) {
         toastApi.checkpoint(
           '检查点系统尚未就绪，请先在聊天中发送一条消息以创建会话',
-          5000,
+          TOAST_DURATION.extended,
         );
       } else if (errMsg.includes('network') || errMsg.includes('timeout') || errMsg.includes('超时')) {
-        toastApi.network('加载检查点列表失败：网络异常，请检查连接后重试', 5000);
+        toastApi.network('加载检查点列表失败：网络异常，请检查连接后重试', TOAST_DURATION.action);
       } else {
-        toastApi.checkpoint(`加载检查点列表失败：${errMsg}`, 5000);
+        toastApi.checkpoint(`加载检查点列表失败：${errMsg}`, TOAST_DURATION.action);
       }
     } finally {
       if (isMountedRef.current) {

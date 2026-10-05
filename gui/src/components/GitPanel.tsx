@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { toast, toastApi } from "./Toast";
+import { toast, toastApi, TOAST_DURATION } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { accessibleClick } from "../utils/a11y";
 import {
@@ -105,11 +105,11 @@ export default function GitPanel({ onClose }: GitPanelProps) {
       ) {
         const errMsg = String(branchResult.reason);
         if (errMsg.includes("No such file or directory") || errMsg.includes("系统找不到指定的文件") || errMsg.includes("not found") || errMsg.includes("无法找到")) {
-          toastApi.git("未检测到 Git，请安装 Git 后重启应用", 6000);
+          toastApi.git("未检测到 Git，请安装 Git 后重启应用", TOAST_DURATION.extended);
         } else if (errMsg.includes("timeout") || errMsg.includes("超时")) {
-          toastApi.git("Git 操作超时，请检查仓库大小或网络连接", 5000);
+          toastApi.git("Git 操作超时，请检查仓库大小或网络连接", TOAST_DURATION.action);
         } else {
-          toastApi.git(`Git 状态加载失败：${errMsg}`, 5000);
+          toastApi.git(`Git 状态加载失败：${errMsg}`, TOAST_DURATION.action);
         }
       }
     } finally {
