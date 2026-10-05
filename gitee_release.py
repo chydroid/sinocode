@@ -144,7 +144,9 @@ def create_release() -> str:
     payload = json.dumps({
         "tag_name": TAG,
         "name": f"CnCoder {TAG}",
-        "body": RELEASE_BODY.format(tag=TAG),
+        # 用 replace 而非 str.format：正文常带代码示例（`} finally {` 这种），
+        # str.format 会因为单个 `{` / `}` 直接抛 ValueError（v1.0.433 实测）。
+        "body": RELEASE_BODY.replace("{tag}", TAG),
         "target_commitish": "master",
         "draft": False,
         "prerelease": False,
