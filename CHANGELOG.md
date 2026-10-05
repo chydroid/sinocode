@@ -1,4 +1,6 @@
-## [Unreleased] — 死代码清理：删除 tool_cache.rs + 修复 2 条长期悬红测试
+## [1.0.431] — 2026-10-05
+
+### 死代码清理：删除 tool_cache.rs + 修复 2 条长期悬红测试
 
 ### Summary of changes
 
@@ -42,16 +44,29 @@
   `[PAGING next_offset=130]`）。断言已改为守真实语义：一页输出 ≤ 512KB
   且必须带分页/截断提示。变异验证：把期望上限压到 10 万字符 → 立刻红。
 
-### 3. 本机环境问题（与代码无关，如实记录）
+### 3. 增量编译缓存诱发的两类假故障（**已定位根因，均非环境问题**）
 
-- `cargo test --doc`（core）4 个 doctest 全部
-  `Failed to spawn rustc.exe: os error 231（所有的管道范例都在使用中）`——
-  4/4 死在 spawn 系统调用、无一个进入编译阶段，cargo 自身 spawn rustc
-  数百次成功；与本轮改动无关（doctest 内容与 tool_cache 无关）。
-- rustc 1.96.0 在增量模式下确定性 ICE：
-  `rmeta/encoder.rs:2448 no entry found for key`
-  （`-C debug-assertions=on` 变体触发）。`CARGO_INCREMENTAL=0` 可绕过，
-  怀疑与杀软实时扫描锁 .rmeta 有关，待工具链升级后复验。
+> 初判为"本机环境固有问题、与代码无关"，复盘时换个绕法重跑，**结论被推翻**：
+> 两类现象同源——都是**增量编译缓存被污染/锁住**后的下游症状。
+
+- **doctest 4 个失败 → 实为增量缓存诱发**。
+  原现象：`cargo test -p cncoder-core --doc` 4 个 doctest 全部
+  `Failed to spawn rustc.exe: os error 231（所有的管道范例都在使用中）`，
+  4/4 死在 spawn 系统调用、无一个进入编译阶段，看上去像环境资源耗尽。
+  改用 `CARGO_INCREMENTAL=0 cargo test -p cncoder-core --doc` 重跑 →
+  **`test result: ok. 4 passed; 0 failed`**。
+  即：不是环境、不是代码，是 rustdoc 复用被污染的增量缓存后 spawn 子进程异常；
+  关掉增量即完全消失。已排除 doctest 内容依赖 `tool_cache`（全仓零引用）。
+- **rustc ICE → 同为增量缓存问题**。
+  `rmeta/encoder.rs:2448 no entry found for key`，且在不同 crate 间
+  「游走」（models → plugins → …），典型的被中断编译留下的脏缓存
+  （伴随 `os error 5 拒绝访问`：杀软/残留进程持 `.rmeta` 锁）。
+  `CARGO_INCREMENTAL=0` 完全绕开，或在被中断后清理
+  `target/debug/incremental` 即可。
+
+**结论**：这两条都**不是「环境限制、无法修复」**，而是有确定绕法的缓存问题。
+排查顺序建议固定为：`CARGO_INCREMENTAL=0` → 不行再清 `target/debug/incremental`。
+本轮 `build.ps1` 走 `--release` 且发布前清 `release/incremental`，不受影响。
 
 ### 验证
 
@@ -60,7 +75,7 @@
 | `cargo check --workspace --all-targets`（删除前，仅摘声明） | 0 error / 0 warning |
 | core+tools 全量测试（完整口径，含 integration / boundary / doctest 以外全部 target） | 1932 + 59 + 5 + 494 + 9 + 10 + 20 + 6 + 8 全绿，0 fail |
 | 变异验证 ×2（script 守门 / 分页长度守门） | 均正确变红 |
-| doctest | 4 个因环境 spawn 失败（见上），非代码问题 |
+| `CARGO_INCREMENTAL=0 cargo test -p cncoder-core --doc` | **4 passed / 0 failed** |
 
 ## [1.0.430] — 稳定性期三项检查：缓存修复、工具可靠性、19 条新测试
 

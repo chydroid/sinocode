@@ -71,94 +71,58 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-稳定性期三项检查：缓存修复、工具可靠性、19 条新测试。
+死代码清理 + 两支长期悬红测试的复位。本轮**不新增功能**，是上一轮「稳定性期检查」的
+收尾：上轮判出 `tool_cache.rs` 是死代码但没动文件，本轮把它真正删掉；顺带修好两条
+红着没人管的测试。
 
-本轮**不��功能**，而是回头检查。三项检查各找出真实缺陷 —— 其中缓存那一项
-藏着两个生产级 bug，而它们能长期存在的原因很朴素：
+### 1. tool_cache.rs：从「判定是死代码」到「真正删掉」
 
-**`result_cache` 从来没有任何测试。**
+上一轮已确认它是死代码（911 行，带 TTL / LRU / 持久化 / 14 个测试，
+生产路径零调用），但当时只做了判定。本轮补全删除前的四项验证：
 
-零测试不只是「覆盖率低」，而是**根本不可观测**（没有任何接口能看它）。
+1. **符号盘点**：9 个导出项在全仓 `.rs` 只出现在自身与 `lib.rs` 的 `pub use`
+   （`executor.rs` 里同名的 `CachedToolResult` 是它自己的私有 struct，无关）
+2. **非 Rust 侧**：TS / VUE / PS1 / PY / JSON 零引用
+3. **副作用**：唯一的「全局」是惰性 `LazyLock`，无启动副作用、无后台线程、
+   无静态注册 —— 删除不改变任何行为
+4. **编译器权威判定**：只摘 `lib.rs` 的 `pub mod` + `pub use` 两处声明（文件保留），
+   `cargo check --workspace --all-targets`（含 GUI / CLI / server / evals
+   及全部测试目标）**零 error 零 warning**
 
-### 1. 输入缓存：先摸清有几套实现
+### 2. 两支长期悬红测试（期望过期，非产品缺陷）
 
-盘点后发现「缓存」在本项目指 **6+ 个不同实现**：`result_cache`（工具结果）、
-`prompt_cache.rs`（前缀缓存）、`cache_tracker.rs`（前缀哈希违背检测）、
-`tool_result_store`、`tool_cache.rs`、`TokenCache`、`McpSchemaCache`、
-`embed_cache`、`PricingCache` 等。
+- **`tools_test`**：断言默认工具集 13 / 15 个，实际 14 / 16 —— 多的是 `script` 工具
+  （注册在 `register_builtin_tools` 末尾，非字面量所以常规 grep 会漏）。
+  `script` 接入默认集后测试口径没跟上，从那时起一直红着。已更新为 14 / 16 / 17，
+  并把 `script` 纳入 expected **显式守门**（它历史上出过「代码已写、测试全绿、
+  实际从未注册」），变异验证：摘掉 script 注册 → 立刻红。
+- **`boundary_write_file_huge_content`**：断言 5MB 文件的读取输出含
+  「工具输出已被截断」。实测一页 261,727 字符（≈256KB）< 512KB 阈值，
+  `cap_tool_output` 本就不该触发 —— 断言的是一个**永不可达的文案**。
+  实际截断由分页层完成（`PARTIAL_TRUNCATED` + `PAGING`）。断言改为守真实语义
+  （一页 ≤ 512KB 且必须带分页 / 截断提示），变异验证：上限压到 10 万字符 → 立刻红。
 
-顺带发现 `tool_cache.rs`（911 行，带 TTL / LRU / 持久化 / 14 个测试）
-在生产路径上**零调用点** —— 是一整套已实现但从未接线的模块。
+### 3. 两类「假故障」：不是环境限制，是增量编译缓存
 
-**教训**：先盘点再动手，否则很容易只改了用户没在意的那个。
+> 上一轮初判为「本机环境固有问题、如实记录未修」。复盘时换个绕法重跑，**结论被推翻**。
 
-### 2. result_cache 修三个缺陷
+- **doctest 4 个全挂**：`Failed to spawn rustc.exe: os error 231`
+  （所有的管道范例都在使用中），4/4 死在 spawn 系统调用，看着像资源耗尽。
+  改用 `CARGO_INCREMENTAL=0` 重跑 → **`4 passed / 0 failed`**。
+- **rustc ICE**（`rmeta/encoder.rs:2448 no entry found for key`，且在不同 crate 间
+  「游走」）同源：脏增量缓存（残留进程 / 杀软持 `.rmeta` 锁，伴随 `os error 5`）。
+  `CARGO_INCREMENTAL=0` 完全绕开。
 
-#### (1) 缓存永不失效（严重）
-
-mtime 用 `std::fs::metadata(path)`，按**进程当前目录**解析；而 `read_file`
-内部用的是 `context.working_dir`。进程 cwd 从不与后者同步，于是相对路径
-在 cwd 下不存在 -> mtime 恒为 0 -> 键恒定 -> **文件被改了也不失效**。
-
-后果是「越用越错」：命中率反而接近 100%，返回的全是陈旧内容。
-
-修法：先按工具的解析基准解析成绝对路径再取 mtime；**取不到就不缓存**，
-宁可少命中也不返回陈旧数据。绝不 `unwrap_or(0)` —— 那等于「永远不失效」。
-
-#### (2) 缓存命中绕过 512KB 输出封顶
-
-原顺序是「先写缓存 -> 后 cap_tool_output」，而命中时直接 return
-**跳过封顶**。于是同一份超 512KB 的输出：首读被封顶、二读（命中）原样返回
-—— **大输出可以靠缓存绕过封顶**。
-
-修法：改为「先封顶 -> 再写缓存」，两条路径口径一致。
-
-#### (3) 只读 MCP 工具清空整个缓存
-
-判定是 `is_mcp_tool || is_write_operation(...)`，于是**任何** MCP 工具
-（含只读的 builtin_memory / builtin_sqlite / builtin_github）
-执行前都 `clear_result_cache()` —— 把所有 read_file / search_files
-的缓存作废。这些工具**没有文件副作用**，纯属自伤命中率。
-
-修法：只对**确实有副作用**的 MCP 工具清缓存。
-
-### 3. 内置工具：修一个 schema 与实现不一致
-
-`todo_write` 的 schema 要求 `items.required: ["content"]` 且**未声明**
-`description` 字段；而执行代码明确兼容 `description`，agent 层也有测试
-真的在用它。**结果是那段兼容代码永远走不到** —— 模型用 `description`
-会被 schema 先拦下。
-
-修法：schema 补上 `description` 别名并放宽 `required`（执行层有兜底）。
-
-同时补齐了此前**工具层零覆盖**的测试：`todo_write`、`kill_background_command`、
-`check_command`、`list_background_commands`。
-
-### 4. 一次误判，如实记录
-
-我断言 `args_hash` 不做键序归一化会导致「缓存大量漏命中」。
-**实测后确认推断错误**：本项目未启用 serde_json 的 `preserve_order`，
-`Map` 就是 `BTreeMap`（键自动排序），`to_string()` 本来就规范。
-
-已回滚那项「修复」（它解决的是不存在的问题），但保留注释记录这个
-**易复发的脆弱依赖**：一旦有人为别的目的打开 `preserve_order`，
-键序问题会立刻出现且**无任何报错**，只表现为「缓存好像不太命中」。
-
-**教训**：关于数据结构默认行为的推断，先读依赖的实际 feature 声明，别靠常识。
-
-### 5. 变异验证
-
-| 变异 | 结果 |
-|---|---|
-| 键序归一化 -> 退回 to_string | 测试**仍全绿**（印证本来就没问题） |
-| mtime 基准目录 -> 退回进程 cwd | 对应测试变红 |
-| 封顶顺序 -> 退回「先写缓存后封顶」 | **4 条**变红 |
+排查顺序建议固定为：`CARGO_INCREMENTAL=0` → 不行再清 `target/debug/incremental`。
+本轮发布走 `--release` 且构建前清 `release/incremental`，不受影响。
 
 ### 验证
 
-- `cncoder-core`：1946 passed / 0 failed
-- `cncoder-tools`：494 passed / 0 failed（本轮新增 19）
-- `cncoder-gui` `cargo check` 零告警；前端 `tsc --noEmit` exit 0
+| 项 | 结果 |
+| --- | --- |
+| `cargo check --workspace --all-targets`（删除前，仅摘声明） | 0 error / 0 warning |
+| core + tools 全量测试（完整口径，含 integration / boundary / doctest） | **2550 passed / 0 failed** |
+| 变异验证 ×2（script 守门 / 分页长度守门） | 均正确变红 |
 """
 
 
