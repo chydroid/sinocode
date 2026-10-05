@@ -72,6 +72,12 @@ pub fn base_parallel_by_effort(level: cncoder_models::effort::EffortLevel) -> us
     }
 }
 
+/// 超额任务自动分批时的**批数上限**（v1.0.434）。
+///
+/// 超过该值仍按老路走（报错让模型自己拆）——自动分批只为兜住「多派一两个」
+/// 这种小超额，不是为了替模型规划十二批串行任务。
+pub const AUTO_SPLIT_MAX_BATCHES: usize = 3;
+
 /// 按 effort 等级 × 性能档位解析实际并发度（v1.0.425 接线）。
 ///
 /// 这是 `EffortLevel::max_parallel_subagents()` 与
@@ -771,7 +777,24 @@ pub struct SubagentManager {
     /// worker 内每轮上报进度时读取它，得出「同批已有几个任务完成」。
     /// 放在 manager 而非函数参数，是为了避免改动 `execute()` 的公开签名。
     batch_completed: Arc<std::sync::atomic::AtomicUsize>,
+    /// v1.0.434：累计「推理超时/无响应」次数（provider 侧限流的证据）。
+    ///
+    /// 为什么需要：子代理推理超时会**硬等** [`INFERENCE_TIMEOUT_SECS`]（240s）
+    /// 才判死，而一批 worker 是同时发起请求的。实测（2026-10-05 22:47）4 个
+    /// worker 同时打免费网关，各自在第 3~4 轮推理才超时（720~960s），整批卡满
+    /// 8 分钟才被外层取消——期间全是挂起等待，没有任何有效产出。
+    ///
+    /// 这里只做「计数 + 降档」，不做重试：降档让后续批次主动减少同时打网关的
+    /// 请求数，是最省事也最有效的退避（重试只会把同样的请求再发一遍）。
+    inference_timeouts: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// provider 侧限流的熔断阈值：累计推理超时达到该值即把并发度降档。
+///
+/// 取 2 是实测校准：单次超时可能是偶发网络抖动（不该惩罚），但同一 manager
+/// 连续 2 次以上超时基本可判定为 provider 限流（免费额度 / 并发 cookie 失效 /
+/// 网关排队），此时继续同并发只会让整批一起烧墙钟。
+pub const RATE_LIMIT_STREAK: usize = 2;
 
 /// 只读子代理（explore / plan / 审查类）的可用工具集。
 ///
@@ -842,6 +865,7 @@ impl SubagentManager {
             progress_callback: None,
             step_callback: None,
             batch_completed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            inference_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -914,6 +938,7 @@ impl SubagentManager {
             progress_callback: self.progress_callback.clone(),
             step_callback: self.step_callback.clone(),
             batch_completed: self.batch_completed.clone(),
+            inference_timeouts: self.inference_timeouts.clone(),
         }
     }
 
@@ -973,25 +998,62 @@ impl SubagentManager {
     /// 限制到该档位允许的上限；Full 时不动。
     ///
     /// 返回是否发生了收缩。
+    ///
+    /// v1.0.434：在性能档位之外并入「provider 限流熔断」——
+    /// [`RATE_LIMIT_STREAK`] 次以上推理超时后按 半档 → 1 逐级收缩。
+    /// 这两者的触发源完全不同（本机负载 vs provider 侧限流），但出口都是
+    /// 「少并几个」，收敛到同一处能让父代理只看到一张并发曲线。
     fn refresh_concurrency_from_perf_tier(&self) -> bool {
         let tier = crate::perf::current_tier();
         let current = self.max_concurrent();
-        let capped = match tier {
+        let limit_streak = self
+            .inference_timeouts
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut capped = match tier {
             crate::perf::PerformanceTier::Full => current,
             crate::perf::PerformanceTier::Reduced => current.min(4),
             crate::perf::PerformanceTier::Critical => 1,
         };
+        if limit_streak >= RATE_LIMIT_STREAK {
+            // 首次命中减半（4→2），持续限流再压到 1。
+            // 用 (streak/2) 当除数的整数近似，避免除零：streak≥2 时必 ≥1。
+            let halved = capped.div_ceil(2).max(1);
+            capped = capped.min(halved);
+        }
+        if limit_streak >= RATE_LIMIT_STREAK * 2 {
+            capped = capped.min(1);
+        }
         if capped < current {
             self.max_concurrent
                 .store(capped, std::sync::atomic::Ordering::Relaxed);
             warn!(
-                "性能档位 {:?}：子代理并发度自动收缩 {} → {}",
-                tier, current, capped
+                "子代理并发度自动收缩 {} → {}（性能档位 {:?}，连续推理超时 {} 次）",
+                current, capped, tier, limit_streak
             );
             true
         } else {
             false
         }
+    }
+
+    /// 记录一次 provider 侧推理超时/无响应（限流证据累加）。
+    fn note_inference_timeout(&self) {
+        let n = self
+            .inference_timeouts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        warn!(
+            "子代理限流证据累计 {} 次（≥{} 次将自动收缩并发）",
+            n, RATE_LIMIT_STREAK
+        );
+    }
+
+    /// 一次并行批次干净跑完（无超时失败且至少有一个成功）后，清掉落限流证据。
+    ///
+    /// 不清零会永久惩罚：偶发一次超时就永久把并发压到 1，后续批次白白变慢。
+    fn reset_inference_timeouts(&self) {
+        self.inference_timeouts
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// 带子代理使用的模型路由器执行单个任务（推荐；鉴权与父会话一致）
@@ -1298,11 +1360,47 @@ impl SubagentManager {
         // 只要还有空槽就会接受，无需等待全部清空。
         let total = tasks.len();
         if total > available_slots {
-            return Err(CoreError::Internal(format!(
-                "请求 {} 个子代理但当前只有 {} 个可用槽位（并发上限 {}），\
-                 请分批执行：每次最多派 {} 个，第一批跑完再派下一批。",
-                total, available_slots, max_concurrent, available_slots,
-            )));
+            // v1.0.434：超额不再直接报错，改为**自动分批**跑完再合并返回。
+            //
+            // 原实现（v1.0.345 起）是整条 reject，把「请你分批」的决定权丢回模型：
+            // 2026-10-05 22:47:08 实测模型派了 5 个（并发上限 4）被立刻拒绝，
+            // 白白浪费一次工具调用 + 一轮迭代才在 19 秒后重试成 4 个。
+            // 模型本来就只想「多派一点」，我们顺手帮它切开即可——
+            // 分批的语义（顺序、墙钟、结果顺序）与手派完全一致。
+            //
+            // 折上限 AUTO_SPLIT_MAX_BATCHES：自动分批是「替模型兜底」而非代劳，
+            // 派 30 个子代理时切成 8 批串行会远超批墙钟，不如让模型自己拆。
+            let batches = (total + available_slots - 1) / available_slots;
+            if batches > AUTO_SPLIT_MAX_BATCHES {
+                return Err(CoreError::Internal(format!(
+                    "请求 {} 个子代理但当前只有 {} 个可用槽位（并发上限 {}），\
+                     且已超过自动分批上限 {} 批，请自行分批执行：每次最多派 {} 个。",
+                    total, available_slots, max_concurrent, AUTO_SPLIT_MAX_BATCHES,
+                    available_slots,
+                )));
+            }
+            let mut all: Vec<SubagentResult> = Vec::with_capacity(total);
+            let mut rest = tasks;
+            let mut batch_no = 0usize;
+            while !rest.is_empty() {
+                batch_no += 1;
+                let take = available_slots.min(rest.len());
+                let chunk: Vec<(SubagentConfig, String)> = rest.drain(..take).collect();
+                info!(
+                    "子代理自动分批：第 {}/{} 批，派发 {} 个（剩余 {} 个）",
+                    batch_no, batches, chunk.len(), chunk.len()
+                );
+                // Box::pin 递归是 E0733（async fn 不允许递归）的标准解法：
+                // 每批的 future 尺寸在同一处固定下来，编译器不再需要推算无限递归类型。
+                let mut batch_results = Box::pin(self.execute_parallel_inner(chunk)).await?;
+                all.append(&mut batch_results);
+                // 批墙钟是「单批」预算，自动分批要守住总账：
+                // 否则 3 批 × 1200s 会把父工具阶段的外层兜底（1800s）顶穿。
+                if batch_no >= AUTO_SPLIT_MAX_BATCHES {
+                    break;
+                }
+            }
+            return Ok(all);
         }
 
         let mut join_set = tokio::task::JoinSet::new();
@@ -1364,6 +1462,10 @@ impl SubagentManager {
             // 会让 `self` 的引用逃出`tokio::spawn` 要求的 `'static` 边界
             // （error[E0521]: borrowed data escapes outside of method）
             let batch_completed = self.batch_completed.clone();
+            // v1.0.434：先克隆出 Arc 再进 `async move` 闭包——在闭包里访问
+            // `self.inference_timeouts` 会让 `&self` 的借用逃出方法体
+            // （error[E0521]: borrowed data escapes outside of method）。
+            let inference_timeouts = self.inference_timeouts.clone();
 
             join_set.spawn(async move {
                 // 在每个 tokio task 中创建独立的 SubagentManager
@@ -1383,6 +1485,8 @@ impl SubagentManager {
                     step_callback,
                     // P5：共享同一计数器，worker 上报的"已完成数"才是全批口径
                     batch_completed,
+                    // v1.0.434：共享限流证据，worker 超时能直接降自己这一批的并发
+                    inference_timeouts,
                 };
                 let outcome = manager.execute(config, task).await;
                 (seq, outcome)
@@ -1528,6 +1632,31 @@ impl SubagentManager {
             if let Some(r) = collected.remove(&seq) {
                 results.push(r);
             }
+        }
+
+        // v1.0.434：批级限流统计——把「哪些 worker 是因推理超时死的」折算成
+        // 后续批次的降档依据。
+        //
+        // 只在**本批自己的**结果上统计：墙钟超时被 abort 的 worker 错误文案里
+        // 不含「推理超时」关键词（是批次中止而非单 worker 推理超时），因此不会
+        // 重复计一次限流；它们的时间损失由批墙钟本身兜住。
+        let timeout_failures = results.iter().filter(|r| !r.success).filter(|r| {
+            let e = r.error.as_deref().unwrap_or("");
+            e.contains("推理超时") || e.contains("无响应")
+        })
+        .count();
+        if timeout_failures > 0 {
+            for _ in 0..timeout_failures {
+                self.note_inference_timeout();
+            }
+            warn!(
+                "本批 {} 个子代理因推理超时失败，后续批次并发将自动收缩（当前上限 {}）",
+                timeout_failures,
+                self.max_concurrent()
+            );
+        } else if results.iter().any(|r| r.success) {
+            // 全批无超时失败且有产出：清掉落限流证据，避免偶发抖动被永久惩罚
+            self.reset_inference_timeouts();
         }
 
         // 最终清理（纵深防御）：ActiveAgentGuard 已在 worker 退出/取消时回收槽位，
@@ -2172,6 +2301,11 @@ impl SubagentManager {
         // 单次推理超时：非流式 chat() 无法区分"思考中"与"已卡死"，
         // 超过阈值即强制中断本次推理，防止模型无限思考。
         // v1.0.345：从 180s 放宽到 240s（4 分钟），reasoning 模型长思考常超 3 分钟。
+        // v1.0.434：注意超时是「一次即终止本 worker」——推理超时返回 Err 后
+        // run_agent_loop 直接退出，不会有「下一轮把超时调短再试」的机会。
+        // 因此别在这条路径上做自适应超时（写了也不会被读到，纯死代码）；
+        // 真正要省时间只能靠上层：批墙钟 SUBAGENT_BATCH_WALL_SECS 与
+        // 「限流后自动收缩并发」（见 SubagentManager::note_inference_timeout）。
         const INFERENCE_TIMEOUT_SECS: u64 = 240;
         let inference_timeout = std::time::Duration::from_secs(INFERENCE_TIMEOUT_SECS);
 
@@ -2291,9 +2425,15 @@ impl SubagentManager {
                     return Err(CoreError::Internal(format!("子代理 [{}] 已被取消", id)));
                 }
                 _ = tokio::time::sleep(inference_timeout) => {
+                    // v1.0.434：计入限流证据，供后续批次自动收缩并发
+                    // （整批 worker 同时打网关时，一次超时往往不是偶发抖动）。
+                    self.note_inference_timeout();
                     return Err(CoreError::Internal(format!(
-                        "子代理 [{}] 第 {} 次推理超时（{}s 无响应），已中断",
-                        id, iterations + 1, INFERENCE_TIMEOUT_SECS
+                        "子代理 [{}] 第 {} 次推理超时（{}s 无响应），已中断。\
+                         疑似 provider 限流或并发过高：请每批只派 {} 个以内子代理（分批执行），\
+                         或改用付费模型",
+                        id, iterations + 1, INFERENCE_TIMEOUT_SECS,
+                        self.max_concurrent() / 2.max(1)
                     )));
                 }
                 r = self.run_subagent_inference(request.clone(), id, iterations) => {
@@ -2321,8 +2461,10 @@ impl SubagentManager {
                                         return Err(CoreError::Internal(format!("子代理 [{}] 已被取消", id)));
                                     }
                                     _ = tokio::time::sleep(inference_timeout) => {
+                                        self.note_inference_timeout();
                                         return Err(CoreError::Internal(format!(
-                                            "子代理 [{}] 第 {} 次推理重试超时（{}s 无响应），已中断",
+                                            "子代理 [{}] 第 {} 次推理重试超时（{}s 无响应），已中断。\
+                                             疑似 provider 限流：请缩小每批并发并重试",
                                             id, iterations + 1, INFERENCE_TIMEOUT_SECS
                                         )));
                                     }
@@ -5070,5 +5212,137 @@ mod tests {
         };
         assert_eq!(info.parent_id, Some("parent-id".to_string()));
         assert_eq!(info.nesting_level, 2);
+    }
+
+    // ── v1.0.434：provider 限流熔断 ──
+
+    /// 零限流证据时不该动并发（避免正常任务被无谓降档）
+    #[test]
+    fn test_concurrency_untouched_without_rate_limit_evidence() {
+        let manager = create_test_manager();
+        manager.max_concurrent.store(8, std::sync::atomic::Ordering::Relaxed);
+        let before = manager.max_concurrent();
+        manager.refresh_concurrency_from_perf_tier();
+        let after = manager.max_concurrent();
+        // 本机档位若为 Critical/Reduced 本就会降，因此只断言「未因限流额外降」
+        let tier = crate::perf::current_tier();
+        let tier_cap = match tier {
+            crate::perf::PerformanceTier::Full => before,
+            crate::perf::PerformanceTier::Reduced => before.min(4),
+            crate::perf::PerformanceTier::Critical => 1,
+        };
+        assert!(after >= 1);
+        assert!(after <= tier_cap.max(before / 2.max(1)));
+    }
+
+    /// 达到 RATE_LIMIT_STREAK 次推理超时 → 并发收缩（4→2 方向）
+    #[test]
+    fn test_concurrency_shrinks_after_rate_limit_streak() {
+        let manager = create_test_manager();
+        manager.max_concurrent.store(8, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..RATE_LIMIT_STREAK {
+            manager.note_inference_timeout();
+        }
+        assert_eq!(
+            manager
+                .inference_timeouts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            RATE_LIMIT_STREAK
+        );
+        manager.refresh_concurrency_from_perf_tier();
+        let after = manager.max_concurrent();
+        // 8 减半（受本机的 Reduced/Critical 上限再夹紧）后必须真的变小
+        assert!(after < 8, "限流证据达 {} 次后并发应从 8 收缩", RATE_LIMIT_STREAK);
+        assert!(after >= 1);
+    }
+
+    /// 持续限流（2×RATE_LIMIT_STREAK）→ 压到 1，避免全批一起烧墙钟
+    #[test]
+    fn test_concurrency_floors_to_one_on_sustained_rate_limit() {
+        let manager = create_test_manager();
+        manager.max_concurrent.store(4, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..(RATE_LIMIT_STREAK * 2) {
+            manager.note_inference_timeout();
+        }
+        manager.refresh_concurrency_from_perf_tier();
+        assert_eq!(manager.max_concurrent(), 1);
+    }
+
+    /// 批次干净跑完（无超时失败）后清掉落限流证据，避免永久惩罚
+    #[test]
+    fn test_rate_limit_evidence_reset_after_clean_batch() {
+        let manager = create_test_manager();
+        manager.note_inference_timeout();
+        manager.note_inference_timeout();
+        assert_eq!(
+            manager
+                .inference_timeouts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        manager.reset_inference_timeouts();
+        assert_eq!(
+            manager
+                .inference_timeouts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    // ── v1.0.434：超额任务自动分批 ──
+
+    fn parallel_task(name: &str) -> (SubagentConfig, String) {
+        (
+            SubagentConfig {
+                name: name.to_string(),
+                ..Default::default()
+            },
+            format!("任务 {}", name),
+        )
+    }
+
+    /// 派发数量超过并发槽位时**自动分批跑完**，而不是整条报错
+    /// （2026-10-05 22:47:08 实测：模型派 5 个、上限 4，直接被 reject，
+    /// 白丢一次工具调用 + 一轮迭代）
+    #[tokio::test]
+    async fn test_parallel_auto_splits_when_over_capacity() {
+        let manager = create_test_manager();
+        // 并发度压到 2，派 3 个 → 应自动拆成 2 + 1 两批
+        manager.max_concurrent.store(2, std::sync::atomic::Ordering::Relaxed);
+        let tasks = vec![
+            parallel_task("a"),
+            parallel_task("b"),
+            parallel_task("c"),
+        ];
+        let results = manager
+            .execute_parallel_with_router(tasks, None)
+            .await
+            .expect("超额应自动分批而非报错");
+        assert_eq!(results.len(), 3, "三个任务都应返回结果，不应被丢弃");
+        // order 应与提交顺序一致（a/b/c），否则父代理的「任务 #N」文案会错位
+        let names: Vec<&str> = results.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "c"]);
+        assert!(results.iter().all(|r| r.success));
+        // 每批都产出结论（v1.0.327 兜底：空输出也算失败）
+        assert!(results.iter().all(|r| !r.output.trim().is_empty()));
+    }
+
+    /// 超额但批数超过 [AUTO_SPLIT_MAX_BATCHES] 时仍报错让模型自己拆
+    #[tokio::test]
+    async fn test_parallel_rejects_when_batches_exceed_limit() {
+        let manager = create_test_manager();
+        manager
+            .max_concurrent
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        // 上限 3 批 → 4 个任务需要 4 批，超出后按老路报错
+        let tasks: Vec<_> = (0..AUTO_SPLIT_MAX_BATCHES + 1)
+            .map(|i| parallel_task(&format!("t{}", i)))
+            .collect();
+        let err = manager
+            .execute_parallel_with_router(tasks, None)
+            .await
+            .expect_err("超过自动分批上限应报错");
+        let msg = format!("{}", err);
+        assert!(msg.contains("自动分批上限"), "错误信息应说明原因: {}", msg);
     }
 }

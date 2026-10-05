@@ -1939,7 +1939,8 @@ const PARALLEL_HINT_MAX: u8 = 8;
 /// 只出现在 `step_build_prompt` 的 dynamic_parts 中，逐轮重建不累积；
 /// 模型成功派发并行子代理后立即停止注入。
 const PARALLEL_SUBAGENT_HINT: &str = "【并行派发提醒】这是可切分的宽泛任务：按目录/模块/关注点切成互不重叠区域，\
-一次调用 run_subagents_parallel 并行派发（建议 3；单批上限等于当前并发度，默认 4、随推理档位可至 8/12，超出须分批；\
+一次调用 run_subagents_parallel 并行派发（建议 3；单批上限等于当前并发度，默认 4、随推理档位可至 8/12，\
+超出会自动分批跑完，不必自己拆成多次调用；\
 只读用 explore，边查边改用 general），\
 再由你汇总、补漏、统一验证。禁止自己逐个文件顺序读全项目。\
 【补位规则】一批跑完后若仍有空闲槽位，可立即再派下一批填满，不必等所有批次彻底结束；\
@@ -19984,6 +19985,36 @@ impl AgentLoop {
         Ok(task_outcome.with_duration(task_tool_started.elapsed().as_millis() as u64))
     }
 
+    /// v1.0.434：预检任务数需要几批（纯函数，便于守门测试）。
+    ///
+    /// 返回 `Ok(批数)` 表示放行（超额时由子代理层自动分批）；
+    /// 返回 `Err(说明)` 表示必须拒绝——只有两种真理由：
+    /// 1) 可用槽位为 0（并发全占满，派了也只会立刻撞"已达上限"）；
+    /// 2) 需要批数 > [`AUTO_SPLIT_MAX_BATCHES`]（自动分批会串行太久，交回模型自己拆）。
+    fn plan_subagent_batches(
+        task_count: usize,
+        max_concurrent: usize,
+        available_slots: usize,
+    ) -> Result<usize, String> {
+        if available_slots == 0 {
+            return Err(format!(
+                "当前无可用并发槽位（并发上限 {}），无法发起 {} 个子代理。请等当前子代理结束后再执行。",
+                max_concurrent, task_count
+            ));
+        }
+        let batches = (task_count + available_slots - 1) / available_slots;
+        if batches > crate::subagent::AUTO_SPLIT_MAX_BATCHES {
+            return Err(format!(
+                "tasks 数组最多支持 {} 个（当前并发上限 {}、可用槽位 {}）。当前 {} 个需至少 {} 批，\
+                 已超过自动分批上限 {} 批，请分批执行：每次最多派 {} 个，第一批跑完再派下一批。",
+                available_slots * crate::subagent::AUTO_SPLIT_MAX_BATCHES,
+                max_concurrent, available_slots, task_count, batches,
+                crate::subagent::AUTO_SPLIT_MAX_BATCHES, available_slots,
+            ));
+        }
+        Ok(batches)
+    }
+
     /// 执行 run_subagents_parallel 工具（v1.0.316 新增）
     ///
     /// 一次派发多个子代理并行执行，调用 SubagentManager.execute_parallel()。
@@ -20044,20 +20075,37 @@ impl AgentLoop {
         // v1.0.425：进一步改为取**实际并发度**（`with_max_concurrent(8)` 后即为 8），
         // 而非兜底天花板 12 —— 否则 High 档下模型合法地派 6~8 个会被无理由拒绝，
         // 动态并发策略形同虚设。天花板仅在 with_max_concurrent 之后兜底。
+        //
+        // v1.0.434：超额**不再秒拒**。
+        // 原实现是 `task_count > max_tasks` 直接 InvalidArguments，把「请你分批」的
+        // 决定权丢回模型；2026-10-05 22:47:08 实测模型派 5 个（并发上限 4）被 19 秒内
+        // 秒拒，白丢一次工具调用 + 一轮迭代。既然子代理层（execute_parallel_inner）
+        // 已支持超额自动分批（AUTO_SPLIT_MAX_BATCHES），这里只保留**真正的**兜底：
+        // 槽位全满 / 批数超限才拒绝，其余放行让子代理层分批跑完。
         let max_tasks = self
             .subagent_manager
             .as_ref()
             .map(|m| m.max_concurrent())
             .unwrap_or(crate::subagent::SUGGESTED_PARALLEL_EXPLORE_BATCH)
             .min(crate::subagent::MAX_CONCURRENT_AGENTS);
-        if task_count > max_tasks {
-            return Err(cncoder_tools::error::ToolError::InvalidArguments {
-                tool: "run_subagents_parallel".to_string(),
-                message: format!(
-                    "tasks 数组最多支持 {} 个（当前并发上限），当前 {} 个。请分批执行：每次最多派 {} 个，第一批跑完再派下一批。",
-                    max_tasks, task_count, max_tasks,
-                ),
-            });
+        let available_slots = match self.subagent_manager.as_ref() {
+            Some(m) => max_tasks.saturating_sub(m.active_count().await),
+            None => max_tasks,
+        };
+        let planned_batches = match Self::plan_subagent_batches(task_count, max_tasks, available_slots) {
+            Ok(b) => b,
+            Err(reason) => {
+                return Err(cncoder_tools::error::ToolError::InvalidArguments {
+                    tool: "run_subagents_parallel".to_string(),
+                    message: reason,
+                })
+            }
+        };
+        if task_count > available_slots {
+            info!(
+                "子代理: 请求 {} 个任务、可用槽位 {}，由子代理层自动分 {} 批执行",
+                task_count, available_slots, planned_batches
+            );
         }
 
         // Auto 模型选择（继承父代理当前模型，但先校验可用性）
@@ -20666,7 +20714,7 @@ impl AgentLoop {
                 let reason = "错误：同一轮中已经发起过子代理派发（task / \
                     run_subagents_parallel），禁止串行多次 fan-out——多个子任务必须\
                     合并进**一次** run_subagents_parallel 调用的 tasks 数组（单批上限 = 当前并发度，\
-                    默认 4、随推理档位可至 8/12）\
+                    默认 4、随推理档位可至 8/12，超出会自动分批，无需手工拆开）\
                     并行派发，串行多次调用会成倍累加超时预算并导致整批结果被外层墙钟丢弃。\
                     本次调用已跳过；如需覆盖新区域，请等本轮子代理结果返回后再派下一批。"
                     .to_string();
@@ -29573,5 +29621,38 @@ mod tests {
                 "会话历史不得出现钩子注入内容"
             );
         }
+    }
+
+    // ── v1.0.434：run_subagents_parallel 任务数预检 ──
+    //
+    // 对应 2026-10-05 22:47:08 事故：模型派 5 个（并发上限 4）被 InvalidArguments
+    // 秒拒，白丢一次工具调用 + 一轮迭代。修复后「超额」必须放行给子代理层自动分批，
+    // 只有**真**不可行（槽位全满 / 批数超上限）才拒绝。
+
+    #[test]
+    fn parallel_precheck_rejects_when_no_slots() {
+        let err = AgentLoop::plan_subagent_batches(4, 4, 0).unwrap_err();
+        assert!(err.contains("无可用并发槽位"), "实际: {}", err);
+    }
+
+    #[test]
+    fn parallel_precheck_passes_within_capacity() {
+        // 事故现场：并发上限 4、派 4 个 —— 放行
+        assert_eq!(AgentLoop::plan_subagent_batches(4, 4, 4).unwrap(), 1);
+        // 正好填满
+        assert_eq!(AgentLoop::plan_subagent_batches(4, 4, 5).unwrap(), 1);
+    }
+
+    #[test]
+    fn parallel_precheck_allows_auto_split_but_not_indefinitely() {
+        // 超额 → 放行（自动分批兜住），批数按当前槽位算
+        assert_eq!(AgentLoop::plan_subagent_batches(5, 4, 4).unwrap(), 2);
+        assert_eq!(AgentLoop::plan_subagent_batches(8, 4, 4).unwrap(), 2);
+        assert_eq!(AgentLoop::plan_subagent_batches(12, 4, 4).unwrap(), 3);
+
+        // 超过自动分批上限 → 拒绝，且必须给出可执行的分批建议
+        let err = AgentLoop::plan_subagent_batches(20, 4, 4).unwrap_err();
+        assert!(err.contains("自动分批上限"), "实际: {}", err);
+        assert!(err.contains("每次最多派 4 个"), "错误里要给出分批建议: {}", err);
     }
 }

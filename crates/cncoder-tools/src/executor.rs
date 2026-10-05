@@ -1693,7 +1693,19 @@ impl ToolExecutor {
             tracing::debug!("执行工具: {}", tool_name);
 
             // 6.5. 自定义工具走自定义命令执行路径
-            if matches!(tool.category, ToolCategory::Custom(_)) {
+            //
+            // v1.0.434：判据补上 `custom_command.is_some()`。
+            // 仅凭 `Custom(_)` 分类就分流是**危险**的 —— `script` 曾注册成
+            // `ToolCategory::Custom("script")`，于是每次调用都落进本分支、
+            // 取不到 command、0ms 秒失败「未配置 command」（22:58:50 现场），
+            // 自引入起从未真正执行过。
+            //
+            // 为什么加上这个条件不会误伤真正的自定义工具：配置里的自定义工具
+            // 一律经 `register_custom_tools` 注册并 `with_custom_command(..)`，
+            // `custom_command` 恒为 `Some`（空串由 execute_custom_tool 单独报错）。
+            // 因此「Custom 分类 + 没有 command」**只可能是**内置工具被误标，
+            // 必须放行给下面的内置分发，而不是死在这里。
+            if matches!(tool.category, ToolCategory::Custom(_)) && tool.custom_command.is_some() {
                 let tool_name_owned = tool_name.to_string();
                 let args_owned = args.clone();
                 let tool_def = tool.clone();
@@ -1727,6 +1739,17 @@ impl ToolExecutor {
                 self.registry.record_usage(tool_name);
                 tracing::debug!("自定义工具执行完成: {} (耗时: {}ms)", tool_name, duration);
                 return Ok(result);
+            }
+
+            // 6.5-bis v1.0.434：「Custom 分类但没有 command」= 内置工具被误标分类。
+            // 这里**不能**报错（否则就是 22:58:50 那次 `script` 永久失效的复现），
+            // 只能留下诊断线索后继续走下面的内置分发。
+            if matches!(tool.category, ToolCategory::Custom(_)) && tool.custom_command.is_none() {
+                tracing::warn!(
+                    "工具 '{}' 注册为 Custom 分类但没有 custom_command，疑似内置工具的分类被填错；\
+                     已放行给内置分发，请修正注册处的 ToolCategory",
+                    tool_name
+                );
             }
 
             // 6.5. 后台命令执行拦截：run_command 的 run_in_background 参数

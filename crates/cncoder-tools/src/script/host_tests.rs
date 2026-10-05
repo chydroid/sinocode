@@ -526,6 +526,59 @@ fn system_prompt_snippet_present() {
 }
 
 // ============================================================================
+// v1.0.434 回归：script 不得被「自定义工具」分支吃掉
+// ============================================================================
+//
+// 2026-10-05 22:58:50 现场：模型调用 `script`，0ms 秒失败
+// 「自定义工具 'script' 未配置 command」。
+//
+// 根因：`build_tool` 把分类填成了 `ToolCategory::Custom("script")`，
+// 而执行器的自定义工具分支只认 `Custom(_)` 分类、随后必然取 `custom_command`
+// —— 内置工具没有这个字段，于是工具自引入起从未真正执行过。
+//
+// 两条用例分别锁住「根因」与「端到端后果」，防止任何一侧回退。
+
+#[test]
+fn script_tool_is_not_registered_as_custom_category() {
+    let tool = build_tool();
+    assert!(
+        !matches!(tool.category, ToolCategory::Custom(_)),
+        "script 是内置工具，绝不能注册为 Custom 分类 —— \
+         那会被执行器的自定义工具分支拦截并报「未配置 command」（v1.0.434 事故）。\
+         实际分类: {:?}",
+        tool.category
+    );
+    assert!(
+        tool.custom_command.is_none(),
+        "内置 script 不应带 custom_command，实际: {:?}",
+        tool.custom_command
+    );
+}
+
+/// 端到端：经真实 executor 分发执行 `script`，不得再出现「未配置 command」。
+#[tokio::test(flavor = "multi_thread")]
+async fn script_dispatches_to_builtin_host_not_custom_branch() {
+    let ex = make_executor();
+    let r = ex
+        .execute("script", &json!({ "code": "sink.text(\"ok\");" }))
+        .await
+        .expect("script 应能执行，不应被自定义工具分支秒拒");
+
+    let err = r.error.clone().unwrap_or_default();
+    assert!(
+        !err.contains("未配置 command"),
+        "script 不得落到自定义工具分支（v1.0.434 事故），实际错误: {}",
+        err
+    );
+    assert!(r.success, "脚本应执行成功，实际错误: {}", err);
+    assert!(
+        r.content.as_deref().unwrap_or_default().contains("ok"),
+        "应拿到脚本 sink 输出，实际: {:?}",
+        r.content
+    );
+}
+
+// ============================================================================
 // 回归：模型可控参数不得导致 panic / 失控（R13-DEP-002 / R13-DEP-003）
 // ============================================================================
 

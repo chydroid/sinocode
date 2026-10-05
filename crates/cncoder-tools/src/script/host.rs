@@ -850,7 +850,19 @@ pub fn build_tool() -> crate::types::Tool {
             "或需要在沙箱内统计/检索大文件（用 tools.grep_lines 流式扫描，不把全文搬进上下文）。",
             "简单场景直接调工具即可，不必用脚本。"
         ),
-        ToolCategory::Custom("script".to_string()),
+        // v1.0.434 致命 bug 修复：这里**绝不能**用 `ToolCategory::Custom(..)`。
+        //
+        // `Custom(_)` 是执行器里「自定义工具」分支的判据（executor.rs 的工具分发：
+        // `matches!(tool.category, ToolCategory::Custom(_))` → execute_custom_tool），
+        // 而 execute_custom_tool 的第一件事就是取 `custom_command` —— 内置工具没有它，
+        // 于是**每次调用都 0ms 秒失败**「自定义工具 'script' 未配置 command」。
+        // 实测 2026-10-05 22:58:50 现场即如此：`script` 自 9082b57 引入起从未真正跑通过。
+        //
+        // 真正的自定义工具（config 里的 `[[tools.custom]]`）由
+        // `register_custom_tools` 注册，必然带 `custom_command`；
+        // `script` 的执行逻辑在内置分发里（`"script" => host::execute_script`），
+        // 语义上是执行类工具，故归类 `Command`。
+        ToolCategory::Command,
         RiskLevel::High,
     );
 
