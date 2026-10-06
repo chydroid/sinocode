@@ -63,6 +63,8 @@ const makeEvent = (partial: Partial<AgentStreamEvent> & { type: string }): Agent
     tool_call_count: partial.tool_call_count,
     iteration_count: partial.iteration_count,
     elapsed_duration_ms: partial.elapsed_duration_ms,
+    // v1.0.436：透传 duration_ms，否则测试无法验证「已用 Ns」的冻结值
+    duration_ms: partial.duration_ms,
   }) as AgentStreamEvent;
 
 // ============================================================================
@@ -1485,6 +1487,86 @@ describe("appendEvents", () => {
     expect(result[2]).toBe(finished); // 已完成：不变
   });
 
+  // ── v1.0.436 P0 回归：长耗时子代理不得被 150s 阈值误判为「已中断」 ──
+  //
+  // 真实事故（2026-10-06 会话）：run_subagents_parallel 实际耗时
+  // 336783ms / 400735ms，后端 ToolCallFinished success=true（子代理全部跑完），
+  // 但前端 150s 兜底先把卡片标成「已中断」——用户看到的是全部中断且无原因。
+  it("markStaleRunningTools：run_subagents_parallel 超 150s 仍在运行时不误判为中断", () => {
+    const running400s: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "sub-1",
+      tool_name: "run_subagents_parallel",
+      status: "running",
+      startedAt: Date.now() - 400_000, // 实测 400s，仍在正常执行
+    };
+
+    const result = markStaleRunningTools([running400s], 150_000);
+
+    expect(result[0].status).toBe("running");
+    // 引用不变 → 不触发无谓重渲染
+    expect(result[0]).toBe(running400s);
+  });
+
+  it("markStaleRunningTools：单任务 task 子代理同样豁免短阈值", () => {
+    const running200s: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "task-1",
+      tool_name: "task",
+      status: "running",
+      startedAt: Date.now() - 200_000,
+    };
+    const result = markStaleRunningTools([running200s], 150_000);
+    expect(result[0].status).toBe("running");
+  });
+
+  it("markStaleRunningTools：子代理超过 1500s 硬上限才判定中断（兜底仍生效）", () => {
+    const absurd: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "sub-2",
+      tool_name: "run_subagents_parallel",
+      status: "running",
+      startedAt: Date.now() - 1_600_000, // 超过 1500s 硬上限
+    };
+    const result = markStaleRunningTools([absurd], 150_000);
+    expect(result[0].status).toBe("interrupted");
+  });
+
+  it("markStaleRunningTools：普通短工具的 150s 阈值行为不变（不回归）", () => {
+    const staleNormal: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "n-1",
+      tool_name: "read_file",
+      status: "running",
+      startedAt: Date.now() - 200_000,
+    };
+    const result = markStaleRunningTools([staleNormal], 150_000);
+    expect(result[0].status).toBe("interrupted");
+  });
+
+  // ── v1.0.436：工具完成时回填 durationMs，供「已用 Ns」冻结 ──
+  it("tool_call_finished 回填 durationMs（供耗时秒数冻结）", () => {
+    const events: AgentStreamEvent[] = [
+      {
+        type: "tool_call_started",
+        call_id: "c1",
+        tool_name: "run_subagents_parallel",
+      } as AgentStreamEvent,
+      {
+        type: "tool_call_finished",
+        call_id: "c1",
+        tool_name: "run_subagents_parallel",
+        success: true,
+        duration_ms: 400735,
+      } as AgentStreamEvent,
+    ];
+    const items = rebuildDisplayItemsFromEvents(events);
+    const tool = items.find((i) => i.type === "tool_call") as any;
+    expect(tool).toBeDefined();
+    expect(tool.status).toBe("success");
+    expect(tool.durationMs).toBe(400735);
+  });
+
   it("markStaleRunningTools：无超时卡片时不返回新数组（避免无谓重渲染）", () => {
     const items: ChatDisplayItem[] = [
       { type: "user", content: "hi" },
@@ -2376,5 +2458,133 @@ describe("v1.0.433 子代理进度挂载到运行中的 run_subagents_parallel �
     ]);
     const card: any = out.items[0];
     expect(card.subagentProgress).toBeUndefined();
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // v1.0.436 端到端回归：完整复现用户报告的四个问题
+  // ══════════════════════════════════════════════════════════════════════
+
+  it("【问题一】子代理派出后逐步显示进展：3 个代理跑 400s 期间卡片始终 running 且有进度", () => {
+    // 复现真实事件序列：派发 3 个 → 陆续完成 → 整批结束
+    const toolIdx = new Map<string, number>();
+    let turn = appendEvents([], null, toolIdx, [
+      makeEvent({
+        type: "tool_call_started",
+        tool_name: "run_subagents_parallel",
+        call_id: "sub-batch",
+      }),
+    ]);
+
+    // 整批尚未结束：卡片必须仍是 running（不能被判为 interrupted）
+    expect(turn.items[0].type).toBe("tool_call");
+    expect((turn.items[0] as any).status).toBe("running");
+
+    // 代理 1 完成
+    turn = appendEvents(turn.items, null, toolIdx, [
+      makeSubEvent("subagent_progress", {
+        name: "explore-1", completed: 1, total: 3, success: true,
+        detail: "后端路由已排查（5 次迭代）",
+      }),
+    ]);
+    let card: any = turn.items[0];
+    expect(card.status).toBe("running");
+    expect(card.subagentProgress.completed).toBe(1);
+    expect(card.subagentProgress.total).toBe(3);
+    expect(card.subagentProgress.entries).toHaveLength(1);
+
+    // 代理 2 失败（带原因）—— 用户最需要看到的就是这条
+    turn = appendEvents(turn.items, null, toolIdx, [
+      makeSubEvent("subagent_progress", {
+        name: "explore-2", completed: 2, total: 3, success: false,
+        detail: "失败：第 3 次推理超时（240s 无响应），已中断。疑似 provider 限流",
+      }),
+    ]);
+    card = turn.items[0];
+    expect(card.subagentProgress.completed).toBe(2);
+    const failed = card.subagentProgress.entries.find((e: any) => e.name === "explore-2");
+    expect(failed).toBeDefined();
+    expect(failed.success).toBe(false);
+    // 失败原因必须完整保留，供 UI 直接展示
+    expect(failed.detail).toContain("推理超时");
+    expect(failed.detail).toContain("限流");
+
+    // 代理 3 完成 → 整批结束
+    turn = appendEvents(turn.items, null, toolIdx, [
+      makeSubEvent("subagent_progress", {
+        name: "explore-3", completed: 3, total: 3, success: true, detail: "前端已排查",
+      }),
+      makeEvent({
+        type: "tool_call_finished",
+        tool_name: "run_subagents_parallel",
+        call_id: "sub-batch",
+        success: true,
+        duration_ms: 400735,
+      }),
+    ]);
+    card = turn.items[0];
+    expect(card.status).toBe("success");
+    expect(card.subagentProgress.entries).toHaveLength(3);
+
+    // 【问题三】关键：工具结束后子代理明细**不得消失**（含失败原因），
+    // 且耗时按真实 duration_ms 冻结
+    expect(card.subagentProgress).toBeDefined();
+    expect(card.subagentProgress.entries).toHaveLength(3);
+    expect(card.durationMs).toBe(400735);
+    const stillThere = card.subagentProgress.entries.find((e: any) => e.name === "explore-2");
+    expect(stillThere?.success).toBe(false);
+    expect(stillThere?.detail).toContain("推理超时");
+  });
+
+  it("【问题三】400s 的 run_subagents_parallel 不被 150s 阈值误判为已中断", () => {
+    // 直接构造一张「已跑 400s、仍在运行」的卡片（后端 ToolCallFinished 实测 400735ms）
+    const running400s: any = {
+      type: "tool_call",
+      call_id: "sub-1",
+      tool_name: "run_subagents_parallel",
+      status: "running",
+      startedAt: Date.now() - 400_000,
+    };
+    // 模拟 ChatPanel 每 10s 一次的兜底扫描
+    const afterScan = markStaleRunningTools([running400s], 150_000);
+    expect(afterScan[0].status).toBe("running");
+    // 引用不变 → 不产生无谓重渲染
+    expect(afterScan[0]).toBe(running400s);
+  });
+
+  it("【问题二】工具开始时间被记录，供秒表按秒递增（startedAt 存在）", () => {
+    const toolIdx = new Map<string, number>();
+    const before = Date.now();
+    const turn = appendEvents([], null, toolIdx, [
+      makeEvent({
+        type: "tool_call_started",
+        tool_name: "run_subagents_parallel",
+        call_id: "sub-1",
+      }),
+    ]);
+    const card: any = turn.items[0];
+    expect(typeof card.startedAt).toBe("number");
+    expect(card.startedAt).toBeGreaterThanOrEqual(before);
+    expect(card.startedAt).toBeLessThanOrEqual(Date.now());
+  });
+
+  it("【问题四】思考事件（reasoning）不被丢弃，计入助手消息的推理区", () => {
+    // 复现「模型把内容放 reasoning_content」的场景：thinking 事件流式到达
+    const turn = appendEvents([], null, new Map<string, number>(), [
+      makeEvent({ type: "thinking", content: "先读后端路由文件，再核对 schema" }),
+    ]);
+    expect(turn.streaming?.reasoning).toContain("先读后端路由文件");
+    expect(turn.streaming?.content ?? "").toBe("");
+  });
+
+  it("【问题四】思考 + 正文并存时两者都保留", () => {
+    const toolIdx = new Map<string, number>();
+    let turn = appendEvents([], null, toolIdx, [
+      makeEvent({ type: "thinking", content: "分析中…" }),
+    ]);
+    turn = appendEvents(turn.items, turn.streaming, toolIdx, [
+      makeEvent({ type: "token", content: "最终结论：已修复 3 处。" }),
+    ]);
+    expect(turn.streaming?.reasoning).toContain("分析中");
+    expect(turn.streaming?.content).toContain("已修复 3 处");
   });
 });

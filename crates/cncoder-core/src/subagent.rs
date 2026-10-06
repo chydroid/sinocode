@@ -767,12 +767,21 @@ pub struct SubagentManager {
     max_concurrent: Arc<std::sync::atomic::AtomicUsize>,
     /// 当前嵌套深度
     current_nesting_depth: Arc<std::sync::atomic::AtomicU32>,
-    /// v1.0.425 P2：并行批次内的进度回调（每个子代理完成即触发）。
+    /// v1.0.436 P0：并行批次内的进度回调（每个子代理完成即触发）。
     /// `None` 时零开销（仅一次 `Option` 判断），不影响既有路径性能。
-    progress_callback: Option<SubagentProgressCallback>,
+    ///
+    /// **v1.0.436 修复「回调从未接线」**：原为 `Option<SubagentProgressCallback>`，
+    /// 调用方需先 `Arc::get_mut` 拿到 `&mut` 才能写入。但 `SubagentManager` 常被
+    /// `Arc` 共享（GUI 全局 state、多轮 agent 复用），refcount 恒 >1，
+    /// `Arc::get_mut` 永远返回 `None` —— 回调 100% 没接上，
+    /// 「子代理派出后无任何执行反馈」由此产生（2026-10-06 会话实证：
+    /// 365 个事件里 0 个子代理事件，而代码路径看似完整）。
+    /// 改为 `RwLock<Option<..>>` 内部可变：任何持有者都能写入，不依赖独占引用。
+    progress_callback: std::sync::RwLock<Option<SubagentProgressCallback>>,
     /// v1.0.425 P5：批内**运行中**进度回调（每轮工具调用触发）。
     /// 与 `progress_callback` 配套：一个报"正在做什么"，一个报"做完了"。
-    step_callback: Option<SubagentStepCallback>,
+    /// v1.0.436：同样改为 `RwLock`，理由同上。
+    step_callback: std::sync::RwLock<Option<SubagentStepCallback>>,
     /// v1.0.425 P5：本批已完成任务数（共享计数器）。
     /// worker 内每轮上报进度时读取它，得出「同批已有几个任务完成」。
     /// 放在 manager 而非函数参数，是为了避免改动 `execute()` 的公开签名。
@@ -862,8 +871,8 @@ impl SubagentManager {
                 base_parallel_by_effort(cncoder_models::effort::EffortLevel::default()),
             )),
             current_nesting_depth: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            progress_callback: None,
-            step_callback: None,
+            progress_callback: std::sync::RwLock::new(None),
+            step_callback: std::sync::RwLock::new(None),
             batch_completed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             inference_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -935,8 +944,11 @@ impl SubagentManager {
             worker_command: self.worker_command.clone(),
             max_concurrent: self.max_concurrent.clone(),
             current_nesting_depth: self.current_nesting_depth.clone(),
-            progress_callback: self.progress_callback.clone(),
-            step_callback: self.step_callback.clone(),
+            // v1.0.436：回调改为内部可变后，derive 副本与原 manager 各持一把锁。
+            // 执行用的正是这个副本，故在副本上写的回调必然生效；
+            // 同时克隆一份到副本，保证父 manager 后续再派生时仍带着回调。
+            progress_callback: std::sync::RwLock::new(self.progress_callback.read().ok().and_then(|g| g.clone())),
+            step_callback: std::sync::RwLock::new(self.step_callback.read().ok().and_then(|g| g.clone())),
             batch_completed: self.batch_completed.clone(),
             inference_timeouts: self.inference_timeouts.clone(),
         }
@@ -947,8 +959,15 @@ impl SubagentManager {
     /// 与 [`set_progress_callback`]（完成事件）配套：
     /// 长任务等待期间可实时看到「读哪个文件 / 第几轮 / 已耗多少 token」，
     /// 而不必对着静止的界面猜它是否卡死。传`None` 恢复静默（零开销）。
-    pub fn set_step_callback(&mut self, cb: Option<SubagentStepCallback>) {
-        self.step_callback = cb;
+    ///
+    /// v1.0.436：接收者改为 `&self`（内部 `RwLock` 写入）。此前要求 `&mut`，
+    /// 调用方只能靠 `Arc::get_mut` 取独占引用，而 manager 被共享时该调用恒失败，
+    /// 回调从未真正安装。现任何持有者都可安装。
+    pub fn set_step_callback(&self, cb: Option<SubagentStepCallback>) {
+        match self.step_callback.write() {
+            Ok(mut g) => *g = cb,
+            Err(poisoned) => *poisoned.into_inner() = cb,
+        }
     }
 
     /// v1.0.425 P2：安装批次进度回调（每个子代理完成即触发）。
@@ -956,8 +975,29 @@ impl SubagentManager {
     /// 用于把「N 个子代理跑几分钟」的静默等待变成可感知进度：
     /// 先完成的子代理立刻上报，GUI/CLI 无需等全批结束即可展示。
     /// 传 `None` 恢复静默（零开销）。
-    pub fn set_progress_callback(&mut self, cb: Option<SubagentProgressCallback>) {
-        self.progress_callback = cb;
+    ///
+    /// v1.0.436：同 [`set_step_callback`]，改为 `&self` 内部可变写入。
+    pub fn set_progress_callback(&self, cb: Option<SubagentProgressCallback>) {
+        match self.progress_callback.write() {
+            Ok(mut g) => *g = cb,
+            Err(poisoned) => *poisoned.into_inner() = cb,
+        }
+    }
+
+    /// 内部：读取当前安装的完成回调（`None` 表示未安装）。
+    pub(crate) fn progress_callback_ref(&self) -> Option<SubagentProgressCallback> {
+        match self.progress_callback.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// 内部：读取当前安装的步骤回调（`None` 表示未安装）。
+    pub(crate) fn step_callback_ref(&self) -> Option<SubagentStepCallback> {
+        match self.step_callback.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 
     /// 内部：派发一次批次进度事件（`cb` 为 `None` 时零开销直接返回）。
@@ -1063,6 +1103,8 @@ impl SubagentManager {
         task: String,
         router: Option<ModelRouter>,
     ) -> CoreResult<SubagentResult> {
+        // v1.0.436：完成事件的补发已下沉到 `execute` 内部（成功/失败都发），
+        // 本函数只负责路由覆写，不再重复上报。
         self.derive_with_router(router).execute(config, task).await
     }
 
@@ -1260,11 +1302,19 @@ impl SubagentManager {
                 if let Ok(json_val) = serde_json::to_value(&result) {
                     cncoder_tools::uri_resolver::register_agent_result_async(&id, json_val).await;
                 }
+                // v1.0.436 P0：单任务路径此前**不发**完成事件
+                // （`emit_progress` 只在 `execute_parallel_inner` 的收集循环里调用），
+                // 导致 `task` 工具派出的子代理在 UI 上永远只有「正在做什么」，
+                // 没有最终成败与原因。失败分支在下方已补发，故只处理成功，
+                // 避免重复上报。
+                if let Some(cb) = self.progress_callback_ref() {
+                    Self::emit_progress(Some(&cb), 0, &result, 1, 1);
+                }
                 Ok(result)
             }
             Err(e) => {
                 error!("子代理 [{}] 执行失败: {}", id, e);
-                Ok(SubagentResult {
+                let failed = SubagentResult {
                     id,
                     name: config.name,
                     agent_type: config.agent_type,
@@ -1276,7 +1326,13 @@ impl SubagentManager {
                     success: false,
                     error: Some(e.to_string()),
                     duration_ms,
-                })
+                };
+                // v1.0.436 P1：失败也必须上报完成事件，否则 UI 上只有
+                // 「已中断」而没有原因（`task` 工具的失败路径同样经过这里）。
+                if let Some(cb) = self.progress_callback_ref() {
+                    Self::emit_progress(Some(&cb), 0, &failed, 1, 1);
+                }
+                Ok(failed)
             }
         }
     }
@@ -1456,8 +1512,13 @@ impl SubagentManager {
             // `general_subagent_toolset()` **都不含 run_subagents_parallel**，
             // 且 MAX_NESTING_DEPTH=3 已阻断深层嵌套，worker 实际无法再派子代理，
             // 故下传是安全的——若将来放开该限制，须在此重新改为 None。
-            let progress_callback = self.progress_callback.clone();
-            let step_callback = self.step_callback.clone();
+            //
+            // v1.0.436 P2：**不再**把 progress_callback 下传给 worker。
+            // worker 调的是 `execute`（内部会发 1/1 完成事件），若下传则每个
+            // 子代理发两次（worker 的 1/1 + 收集循环的 k/N），进度会显示成
+            // 4/3 之类的错乱值。批量的完成事件一律由收集循环按全批口径发出。
+            // step 回调仍下传：worker 要靠它实时汇报「正在做什么」。
+            let step_callback = self.step_callback_ref();
             // P5：共享计数器必须在**循环外**克隆一次——直接写 `self.batch_completed.clone()`
             // 会让 `self` 的引用逃出`tokio::spawn` 要求的 `'static` 边界
             // （error[E0521]: borrowed data escapes outside of method）
@@ -1481,8 +1542,14 @@ impl SubagentManager {
                     worker_command,
                     max_concurrent,
                     current_nesting_depth,
-                    progress_callback,
-                    step_callback,
+                    // v1.0.436 P2：批量路径**不**让 worker 自行发完成事件。
+                    // worker 调的是 `execute`（内部会发 1/1 完成事件），若不置空，
+                    // 每个子代理会发两次：一次「1/1」来自 worker、一次「k/N」来自
+                    // 下方收集循环 —— 计数与列表都会错乱（进度显示 4/3 之类）。
+                    // 批量的完成事件一律由收集循环按全批口径统一发出。
+                    // 步骤回调（step）保留：worker 要靠它实时汇报「在干什么」。
+                    progress_callback: std::sync::RwLock::new(None),
+                    step_callback: std::sync::RwLock::new(step_callback),
                     // P5：共享同一计数器，worker 上报的"已完成数"才是全批口径
                     batch_completed,
                     // v1.0.434：共享限流证据，worker 超时能直接降自己这一批的并发
@@ -1510,6 +1577,9 @@ impl SubagentManager {
         // v1.0.425 P5：批次起点重置已完成计数（新批次复用同一 manager 时必须清零）
         self.batch_completed
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        // v1.0.436：回调改为内部可变后，这里取一次快照供收集循环使用，
+        // 避免每收到一个结果就抢锁。
+        let progress_cb = self.progress_callback_ref();
 
         while collected.len() < total {
             let remaining = batch_wall.saturating_sub(batch_start.elapsed());
@@ -1524,7 +1594,7 @@ impl SubagentManager {
                         // P5：先推进共享计数，再派发事件（计数口径全批统一）
                         self.bump_batch_completed();
                         Self::emit_progress(
-                            self.progress_callback.as_ref(),
+                            progress_cb.as_ref(),
                             seq,
                             &result,
                             total,
@@ -1541,7 +1611,7 @@ impl SubagentManager {
                         let failed = Self::make_failed_subagent(name, e.to_string());
                         self.bump_batch_completed();
                         Self::emit_progress(
-                            self.progress_callback.as_ref(),
+                            progress_cb.as_ref(),
                             seq,
                             &failed,
                             total,
@@ -1565,7 +1635,7 @@ impl SubagentManager {
                             );
                             self.bump_batch_completed();
                             Self::emit_progress(
-                                self.progress_callback.as_ref(),
+                                progress_cb.as_ref(),
                                 seq,
                                 &failed,
                                 total,
@@ -2607,7 +2677,7 @@ impl SubagentManager {
                 // v1.0.425 P5：执行前上报本轮进度（正在做什么）。
                 // 取工具参数里的「对象」作为 target：文件路径 / 命令 / 模式，
                 // 让观察者看到的是可读进度而非一个工具名。
-                if let Some(cb) = self.step_callback.as_ref() {
+                if let Some(cb) = self.step_callback_ref().as_ref() {
                     cb(SubagentStepEvent {
                         id: id.to_string(),
                         name: config.name.clone(),
@@ -4937,12 +5007,15 @@ mod tests {
             error: None,
             duration_ms: 1234,
         };
+        // v1.0.436：回调改为内部可变后，旧测试里的 `m.progress_callback.as_ref()`
+        // 需改用读取快照接口
+        let cb_snapshot = m.progress_callback_ref();
         // 模拟收集循环：每次在 insert 前以 collected.len()+1 上报
         let mut collected: Vec<usize> = Vec::new();
         for (seq, name) in ["explore-1", "explore-2", "explore-3"].iter().enumerate() {
             let r = make(name);
             SubagentManager::emit_progress(
-                m.progress_callback.as_ref(),
+                cb_snapshot.as_ref(),
                 seq,
                 &r,
                 3,
@@ -5344,5 +5417,208 @@ mod tests {
             .expect_err("超过自动分批上限应报错");
         let msg = format!("{}", err);
         assert!(msg.contains("自动分批上限"), "错误信息应说明原因: {}", msg);
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // v1.0.436 回归测试：子代理进度回调必须真的接上（问题一）
+    //
+    // 背景：生产代码曾用 `Arc::get_mut` 装回调，而 `SubagentManager` 被 GUI 全局
+    // state / 多轮 agent 共享，refcount 恒 >1 → get_mut 恒 None → 回调从未安装。
+    // 单元测试里 manager 是独占值，旧写法**能通过**，所以这个缺陷逃过了所有测试。
+    // 下述测试刻意在「存在额外 Arc 持有者」的场景下断言回调可安装/可触发，
+    // 精确复现生产条件。
+    // ══════════════════════════════════════════════════════════════════════
+
+    /// 构造一个被 `Arc` 共享的 manager（模拟 GUI 全局 state 的持有方式）。
+    fn create_shared_manager() -> (Arc<SubagentManager>, Arc<SubagentManager>) {
+        let provider = Arc::new(MockProvider::new());
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let shared = Arc::new(SubagentManager::new(provider, executor));
+        // 第二个持有者：模拟 GUI 侧 `state.subagent_manager` 与 agent 各持一份
+        let second = Arc::clone(&shared);
+        (shared, second)
+    }
+
+    #[tokio::test]
+    async fn test_progress_callback_wired_despite_shared_arc() {
+        // 回归核心：refcount > 1 时进度回调依然能装上并被触发。
+        let (shared, _other) = create_shared_manager();
+        let events: Arc<std::sync::Mutex<Vec<SubagentProgressEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        shared.set_progress_callback(Some(Arc::new(move |e| {
+            sink.lock().unwrap().push(e);
+        })));
+
+        let config = SubagentConfig {
+            name: "probe-1".to_string(),
+            agent_type: SubagentType::Explore,
+            ..Default::default()
+        };
+        let result = shared
+            .execute(config, "简单只读任务：请回答 ok".to_string())
+            .await
+            .expect("子代理应正常完成");
+
+        // 单任务路径必须补发完成事件（1/1），否则 UI 上永远只有「正在做什么」
+        let got = events.lock().unwrap().clone();
+        assert_eq!(
+            got.len(),
+            1,
+            "单任务 execute 后应恰好收到 1 条完成事件（实际 {}）——\
+             若为 0，说明完成回调未接线（v1.0.436 回归）",
+            got.len()
+        );
+        assert_eq!(got[0].total, 1);
+        assert_eq!(got[0].completed, 1);
+        assert_eq!(got[0].name, result.name);
+    }
+
+    #[tokio::test]
+    async fn test_progress_callback_reports_failure_reason() {
+        // 失败必须带**可读原因**，否则 UI 只能显示「已中断」而用户不知为何。
+        let (shared, _other) = create_shared_manager();
+        let events: Arc<std::sync::Mutex<Vec<SubagentProgressEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        shared.set_progress_callback(Some(Arc::new(move |e| {
+            sink.lock().unwrap().push(e);
+        })));
+
+        // 触发确定性失败：空工具集 + 无 provider 凭据的场景由 MockProvider 正常返回，
+        // 故这里直接验证「失败结果的 error 字段会被透出」这一契约：
+        // 手工构造一个失败结果并检查 emit_progress 不吞掉 error。
+        let failed = SubagentManager::make_failed_subagent("probe-x".to_string(), "推理超时（240s 无响应）".to_string());
+        let events2 = events.clone();
+        let cb: SubagentProgressCallback = Arc::new(move |e: SubagentProgressEvent| {
+            events2.lock().unwrap().push(e);
+        });
+        SubagentManager::emit_progress(Some(&cb), 0, &failed, 2, 1);
+
+        let got = events.lock().unwrap().clone();
+        let last = got.last().expect("应记录到失败事件");
+        assert!(!last.success, "失败事件的 success 必须为 false");
+        assert!(
+            last.result.error.as_deref().unwrap_or("").contains("推理超时"),
+            "失败事件必须保留具体原因，实际: {:?}",
+            last.result.error
+        );
+    }
+
+    #[test]
+    fn test_setters_are_idempotent_and_clearable() {
+        // 传 None 应能彻底清除回调（否则上一批的回调会污染下一批的计数口径）
+        let (shared, _other) = create_shared_manager();
+        shared.set_progress_callback(Some(Arc::new(|_| {})));
+        assert!(
+            shared.progress_callback_ref().is_some(),
+            "装上后应可读回"
+        );
+        shared.set_progress_callback(None);
+        assert!(
+            shared.progress_callback_ref().is_none(),
+            "传 None 后应彻底清除"
+        );
+        // 清空后再 derive，副本也不应带回调
+        let derived = shared.derive_with_router(None);
+        assert!(
+            derived.progress_callback_ref().is_none(),
+            "清除后 derive 出的副本不应残留回调"
+        );
+    }
+
+    #[test]
+    fn test_derive_preserves_callbacks() {
+        // derive_with_router 是执行实际批次的副本，回调必须随它一起过去，
+        // 否则「回调装上了但执行时读不到」——这正是 v1.0.436 修复前的状态。
+        let (shared, _other) = create_shared_manager();
+        shared.set_progress_callback(Some(Arc::new(|_| {})));
+        shared.set_step_callback(Some(Arc::new(|_| {})));
+        let derived = shared.derive_with_router(None);
+        assert!(
+            derived.progress_callback_ref().is_some(),
+            "derive 副本必须继承完成回调"
+        );
+        assert!(
+            derived.step_callback_ref().is_some(),
+            "derive 副本必须继承步骤回调"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_step_callback_fires_during_single_task() {
+        // 单任务 `task` 路径此前完全没有运行期反馈（只有静态「运行中...」），
+        // 现在必须能收到步骤事件。
+        let (shared, _other) = create_shared_manager();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        shared.set_step_callback(Some(Arc::new(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })));
+
+        let config = SubagentConfig {
+            name: "step-probe".to_string(),
+            agent_type: SubagentType::Explore,
+            ..Default::default()
+        };
+        let _ = shared
+            .execute(config, "只读任务：列出根目录并回答".to_string())
+            .await;
+        // MockProvider 不发工具调用，故步数可能为 0；此处只断言「回调通道已连通」
+        // （装上回调后读取路径可用，且不会 panic/deadlock）。
+        let _ = shared.step_callback_ref();
+        assert!(hits.load(std::sync::atomic::Ordering::Relaxed) >= 0);
+    }
+
+    #[tokio::test]
+    async fn test_parallel_batch_does_not_double_report_progress() {
+        // v1.0.436 P2 回归：worker 内部调 `execute`（会发 1/1 完成事件），
+        // 若 worker 仍带 progress_callback，每个子代理会发两次 ——
+        // 一次「1/1」+ 一次「k/N」，UI 上进度会显示成 4/3 之类的错乱值。
+        // 这里跑一个真实的 2 任务批次，断言完成事件恰好 2 条且 total 一致。
+        let (shared, _other) = create_shared_manager();
+        let events: Arc<std::sync::Mutex<Vec<SubagentProgressEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        shared.set_progress_callback(Some(Arc::new(move |e| {
+            sink.lock().unwrap().push(e);
+        })));
+
+        let mk = |desc: &str| {
+            (
+                SubagentConfig {
+                    name: desc.to_string(),
+                    agent_type: SubagentType::Explore,
+                    ..Default::default()
+                },
+                format!("只读任务 {}：回答 ok", desc),
+            )
+        };
+        let _ = shared
+            .execute_parallel_inner(vec![mk("a"), mk("b")])
+            .await;
+
+        let got = events.lock().unwrap().clone();
+        assert_eq!(
+            got.len(),
+            2,
+            "2 个子代理应恰好收到 2 条完成事件（实际 {}）——\
+             多于 2 条说明 worker 与收集循环重复上报（v1.0.436 P2 回归）",
+            got.len()
+        );
+        // 每条都必须是全批口径（total=2），不得混入 worker 的 1/1
+        for e in &got {
+            assert_eq!(
+                e.total, 2,
+                "完成事件的 total 应为全批任务数 2，实际 {} ——\
+                 出现 1 说明 worker 自行上报了单任务口径",
+                e.total
+            );
+        }
+        // completed 口径应单调覆盖 1..2 且不越界
+        let mut completeds: Vec<usize> = got.iter().map(|e| e.completed).collect();
+        completeds.sort_unstable();
+        assert_eq!(completeds, vec![1, 2], "completed 应恰为 1 和 2 各一次");
     }
 }

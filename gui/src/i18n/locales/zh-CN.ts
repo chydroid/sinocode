@@ -56,6 +56,10 @@ const zhCN = {
   "chat.tool.running": "运行中...",
   "chat.tool.subagent_progress": "并行子代理进度",
   "chat.tool.subagent_done": "已完成",
+  // v1.0.436：批次结束后的执行明细标题（运行中显示「已完成」）
+  "chat.tool.subagent_summary": "子代理执行明细",
+  // v1.0.436：长耗时工具的实时秒数，如「运行中... 42s」
+  "chat.tool.elapsed": "已用",
   "chat.tool.success": "完成",
   "chat.tool.error": "失败",
   "chat.tool.error_reason": "失败原因：",

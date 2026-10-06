@@ -35,6 +35,9 @@ export type ToolCallDisplayItem = {
   recoverable?: boolean;
   /** 卡片进入 running 状态的时间戳（毫秒），用于前端超时兜底 */
   startedAt?: number;
+  /** v1.0.436：后端 ToolCallFinished.duration_ms 回填的工具真实耗时（毫秒）。
+   *  工具结束后用它冻结「已用 Ns」，比前端定时器误差更可信。 */
+  durationMs?: number;
   /** v1.0.433：run_subagents_parallel 期间子代理的运行期进度。
    *  entries 记录每个跑完的子代理（成败 + 一句话摘要），
    *  action 记录当前还在跑的子代理在做什么（每轮工具调用刷新）。 */
@@ -601,6 +604,22 @@ function markRunningToolsInterrupted(items: ChatDisplayItem[]): void {
 /// 前端超时兜底：将运行时长超过 maxAgeMs 的 running 工具卡片标记为 interrupted。
 /// 后端工具调用可能因事件丢失/执行挂起而永不发送 tool_call_finished，导致卡片永久"运行中"。
 /// 无变化时返回原数组引用，避免触发不必要的重渲染。
+/**
+ * 判定某工具是否为「天然长耗时」工具。
+ *
+ * v1.0.436 P0 修复背景：此前所有 running 工具统一按 150s 判超时，而
+ * `run_subagents_parallel` 整批实测耗时 336s / 400s（日志 ToolCallFinished
+ * duration_ms=336783 / 400735），远超阈值 → 子代理**仍在正常执行**却被前端
+ * 抢先标成「已中断」，用户看到的是全部中断、且无任何原因。
+ * 这类工具必须给足时间（后端批级墙钟 1200s + 收尾余量）。
+ */
+function isLongRunningTool(toolName: string): boolean {
+  return toolName === "run_subagents_parallel" || toolName === "task";
+}
+
+/** 长耗时工具的超时阈值：后端批级墙钟 1200s，留 300s 收尾余量。 */
+const LONG_RUNNING_TOOL_MAX_AGE_MS = 1_500_000;
+
 export function markStaleRunningTools(
   items: ChatDisplayItem[],
   maxAgeMs: number
@@ -614,6 +633,10 @@ export function markStaleRunningTools(
       it.startedAt !== undefined &&
       now - it.startedAt > maxAgeMs
     ) {
+      // v1.0.436：子代理类工具用独立阈值；未超时则保持 running，绝不误判。
+      if (isLongRunningTool(it.tool_name) && now - it.startedAt <= LONG_RUNNING_TOOL_MAX_AGE_MS) {
+        return it;
+      }
       changed = true;
       return { ...it, status: "interrupted" as const };
     }
@@ -728,6 +751,43 @@ export function rebuildDisplayItemsFromEvents(
         }
         break;
       }
+
+      // v1.0.436 P1：子代理完成事件在**重放路径**也必须被消费。
+      // 后端自 v1.0.436 起会持久化 SubagentProgress（每子代理一条、量级很小），
+      // 若重放路径不处理，重开会话后「哪几个失败、原因是什么」又会消失，
+      // 用户依旧只看到一句笼统结论。step 事件仍不落盘，故此处只处理 progress。
+      case "subagent_progress": {
+        const subName = event.subagent_name || "";
+        if (!subName) break;
+        // 挂到最近一张 run_subagents_parallel 卡片（不论是否仍 running：
+        // 重放时 progress 与 tool_call_finished 顺序可能交错）
+        for (let i = items.length - 1; i >= 0; i--) {
+          const it = items[i];
+          if (it.type !== "tool_call" || it.tool_name !== "run_subagents_parallel") {
+            continue;
+          }
+          const prev = (it as ToolCallDisplayItem).subagentProgress;
+          const prevEntries = prev?.entries ?? [];
+          const entries = [
+            ...prevEntries.filter((e) => e.name !== subName),
+            { name: subName, success: event.subagent_success !== false, detail: event.subagent_detail || "" },
+          ];
+          const total =
+            typeof event.subagent_total === "number"
+              ? event.subagent_total
+              : (prev?.total ?? entries.length);
+          const completed =
+            typeof event.subagent_completed === "number"
+              ? event.subagent_completed
+              : entries.length;
+          items[i] = {
+            ...it,
+            subagentProgress: { entries, completed, total, action: prev?.action },
+          } as ToolCallDisplayItem;
+          break;
+        }
+        break;
+      }
       case "tool_call_finished": {
         flushAssistant();
         const callId = event.call_id || "";
@@ -768,6 +828,9 @@ export function rebuildDisplayItemsFromEvents(
             // 失败时透传后端失败原因；成功时清空
             errorReason: event.success ? undefined : (event.error_message || "").trim() || undefined,
             recoverable: event.success ? undefined : (event.recoverable === true),
+            // v1.0.436：重放路径同步回填真实耗时（与实时路径 appendEvents 对齐），
+            // 否则重开会话后工具卡片丢失「已用 Ns」。
+            durationMs: typeof event.duration_ms === "number" ? event.duration_ms : undefined,
           };
         }
         break;
@@ -1204,6 +1267,8 @@ export function appendEvents(
             status: event.success ? "success" : "error",
             errorReason: event.success ? undefined : (event.error_message || "").trim() || undefined,
             recoverable: event.success ? undefined : (event.recoverable === true),
+            // v1.0.436：回填真实耗时，让「已用 Ns」在工具结束后按权威值冻结
+            durationMs: typeof event.duration_ms === "number" ? event.duration_ms : undefined,
           } as ToolCallDisplayItem;
         } else {
           for (let i = newItems.length - 1; i >= 0; i--) {
@@ -1218,6 +1283,8 @@ export function appendEvents(
                 status: event.success ? "success" : "error",
                 errorReason: event.success ? undefined : (event.error_message || "").trim() || undefined,
                 recoverable: event.success ? undefined : (event.recoverable === true),
+                // v1.0.436：回填真实耗时
+                durationMs: typeof event.duration_ms === "number" ? event.duration_ms : undefined,
               };
               break;
             }

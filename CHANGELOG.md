@@ -1,3 +1,95 @@
+## [1.0.436] — 2026-10-06
+
+### 子代理执行反馈缺失 / 秒数 / 误判中断 / 思考输出不可见（四项修复）
+
+会话取证：`~/.cncoder/sessions/session_202610061650436880000.json`（16:50 之后的最新一轮）
+共 365 个事件，其中**子代理相关事件为 0**；同轮 `app_2026-W41.log` 记录了子代理
+推理超时与取消，但用户侧只看到「已中断」。
+
+#### 问题一：子代理进度回调从未接线（隐性失效）
+
+`SubagentProgress` / `SubagentStep` 两个事件在 v1.0.433 就已实现
+（`agent.rs` 接线 → `subagent.rs` 派发 → Tauri 转发 → GUI 渲染），
+但**实际从未产生过一条事件**。根因在接线方式：
+
+```rust
+// v1.0.433 旧代码
+let mut owned_manager = Arc::clone(manager);
+if let Some(owned) = Arc::get_mut(&mut owned_manager) {   // ← 恒为 None
+    owned.set_progress_callback(...);
+} else {
+    warn!("子代理管理器被其它持有者共享，本次并行批次的进度事件未接线");
+}
+```
+
+`Arc::get_mut` 仅在引用计数为 1 时返回 `Some`。而 GUI 在
+`lib.rs:2449` 把 manager 存进全局 `state.subagent_manager` 并 `clone()`，
+refcount 恒 > 1 ⇒ **`get_mut` 永远失败，回调永远装不上**。
+这正是「之前提过要求、代码里也写了、但功能没实现」的原因。
+该 `warn!` 是唯一线索，但日志级别为 ERROR，被静默丢弃。
+
+修复：setter 改为 `&self` + 内部 `RwLock<Option<..>>`，任何持有者都能安装回调。
+另补两处此前遗漏：
+
+- `task` 单任务路径原先**完全没有**任何运行期反馈 → 同样接上两个回调；
+- `execute_with_router` / `execute` 原先**不发完成事件**（`emit_progress` 只在
+  批量收集循环里调用）→ 下沉到 `execute` 内部，成功/失败都发 1/1 事件。
+
+批量路径 worker 内的 manager 显式置 `progress_callback: None`，
+避免 worker 的 1/1 与收集循环的 k/N 双发（否则进度显示为 4/3 之类）。
+
+#### 问题二：长耗时工具无耗时显示
+
+新增 `useElapsedSeconds` hook：running 期间每秒递增，工具结束后按后端
+`duration_ms` 冻结。`durationMs` 在实时（`appendEvents`）与重放
+（`rebuildDisplayItemsFromEvents`）两条路径都回填。
+hook 调用置于 `MessageItem` **组件顶层** —— 工具 JSX 位于条件分支内，
+写在里面会违反 Hooks 规则。
+
+#### 问题三：子代理被误判为「已中断」（根因与用户描述不同）
+
+`ChatPanel.tsx` 有个兜底：`STALE_TOOL_MAX_AGE_MS = 150_000`，超 150s 即把
+running 卡片标为 `interrupted`。而 `run_subagents_parallel` 实测耗时
+**336783ms / 400735ms**，后端 `ToolCallFinished.success = true`（子代理全部跑完）。
+即：**子代理并没有失败，是前端等不及自己判了死刑**，且因
+`item.status === "running"` 才渲染明细，批次一结束明细就消失，
+用户既看不到原因，也分不清是全部中断还是部分中断。
+
+修复：
+
+- 长耗时工具（`run_subagents_parallel` / `task`）豁免 150s 阈值，
+  独立上限 1500s（后端批级墙钟 1200s + 收尾余量），普通工具行为不变；
+- 子代理明细改为「只要有内容就展示」，工具完成后作为执行明细保留，
+  并显式标注「N 成功 / M 失败」；
+- `SubagentProgress` 改为**持久化**（每子代理一条、量级很小），
+  重开会话后成败与原因不再消失；`SubagentStep` 仍不落盘（高频噪音）；
+- 补齐重放路径对 `subagent_progress` 的消费；
+- 失败 `detail` 改为优先透出 `SubagentResult.error` 全文首段
+  （此前只取 `output` 首行，而失败时 `output` 为空 → 恒显示「未知原因」）。
+
+#### 问题四：几乎没有思考输出
+
+同一会话 71 次推理中 **56 次** `InferenceComplete.content` 为空，
+而 `completion_tokens` 高达 677~1466 —— 模型确实输出了大量内容。
+根因：`agent.rs` 流式循环只读 `choice.delta.thinking`，而 DeepSeek 系模型
+（`dots3-note-prev` / `space-bunny-alpha`，经 Ecloud 等聚合平台）的推理走
+`delta.reasoning_content`（原始 `reasoning` 字段由 serde `alias` 并入），
+两者是**并列**字段，于是这类模型的思考被整体丢弃。
+
+修复：新增 `extract_stream_thinking()` 同时读取两个来源
+（`thinking` 优先，缺失时回落 `reasoning_content`）。
+
+#### 测试
+
+Rust 侧新增 10 个测试（96 个 subagent 测试全通过；1956 个 core 测试零回归），
+前端新增 12 个（337 个全通过），其中 4 个为端到端场景复现：
+子代理 3 个跑 400s 的完整事件流、400s 不被误判、思考不丢失、思考+正文并存。
+新增测试均刻意在「存在额外 Arc 持有者」或「真实 336~400s 耗时」等
+**生产条件下**构造——旧写法在独占 manager 的单元测试里是能通过的，
+这正是原缺陷逃过全部测试的原因。
+
+---
+
 ## [1.0.435] — 2026-10-06
 
 ### 1.任务「莫名其妙停止」：模型用文本吐工具调用，框架四个兜底解析器全部漏接

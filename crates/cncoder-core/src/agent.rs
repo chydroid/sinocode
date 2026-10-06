@@ -1216,10 +1216,14 @@ impl AgentStreamEvent {
     /// 保留，体积保持在合理范围，且对话仍结构完整、可读。
     /// 该事件是否值得持久化到会话文件。
     ///
-    /// `SubagentProgress` / `SubagentStep` 属于运行期账本：
-    /// 重开会话后 UI 会由 ToolCallFinished 的聚合结果重建，进度事件只是过程噪音
-    /// （且量随「子代理数 × 迭代数」放大），纳入会白白撑大会话 JSON。
-    /// 故与 `Token` / `CommandOutput` 一并剔除，仅服务实时展示。
+    /// `SubagentStep` 属于运行期高频账本：每子代理每轮工具调用一条，量随
+    /// 「子代理数 × 迭代数」放大，纳入会白白撑大会话 JSON，故不落盘
+    /// （仅服务实时展示）。
+    ///
+    /// v1.0.436 P1：`SubagentProgress` 改为**持久化**。它是每子代理一条的
+    /// 完成汇总，量级很小（一次派 6 个 = 6 条），却承载了用户最需要的信息
+    /// ——「哪几个失败、失败原因是什么」。此前与 Step 一并剔除，导致重开会话后
+    /// 子代理成败明细彻底消失，用户只能看到一句笼统结论。
     pub fn should_persist(&self) -> bool {
         !matches!(
             self,
@@ -1228,7 +1232,6 @@ impl AgentStreamEvent {
                 | AgentStreamEvent::CommandOutput { .. }
                 | AgentStreamEvent::RuleTriggered { .. }
                 | AgentStreamEvent::StreamKeepalive { .. }
-                | AgentStreamEvent::SubagentProgress { .. }
                 | AgentStreamEvent::SubagentStep { .. }
         )
     }
@@ -1814,6 +1817,26 @@ pub struct AgentLoopConfig {
 /// `no_content_timeout_secs` 的默认值（供 serde 属性使用）
 fn default_no_content_timeout_secs() -> u64 {
     180
+}
+
+/// v1.0.436 P1：从流式增量中提取思考内容（**两个并列来源**）。
+///
+/// 背景（2026-10-06 会话实证）：71 次推理中 56 次 `InferenceComplete.content`
+/// 为空，而 `completion_tokens` 高达 677~1466 —— 模型明明输出了大量内容，
+/// UI 却几乎看不到任何思考。根因是本函数原先只读 `delta.thinking`，
+/// 而 DeepSeek 系模型（dots3-note-prev / space-bunny-alpha，经 Ecloud 等
+/// 聚合平台）的推理内容走 `delta.reasoning_content`
+/// （原始 JSON 的 `reasoning` 字段由 serde `alias` 并入），两者是**并列**字段，
+/// 于是这类模型的思考被整体丢弃。
+///
+/// 优先级：`thinking` 优先（扩展思考模式的规范字段），缺失时回落
+/// `reasoning_content`。两者皆无则返回 `None`（该增量不含思考）。
+fn extract_stream_thinking(delta: &cncoder_models::types::DeltaMessage) -> Option<String> {
+    match (delta.thinking.as_ref(), delta.reasoning_content.as_ref()) {
+        (Some(t), _) => Some(t.clone()),
+        (None, Some(r)) => Some(r.clone()),
+        (None, None) => None,
+    }
 }
 
 /// `max_consecutive_no_content_iterations` 的默认值（供 serde 属性使用）
@@ -19443,7 +19466,11 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                         }
 
                         // 处理思考增量（扩展思考模式）
-                        if let Some(thinking_delta) = choice.delta.thinking {
+                        //
+                        // v1.0.436 P1：见 `extract_stream_thinking`——
+                        // 同时读 thinking 与 reasoning_content 两个并列来源。
+                        let thinking_delta = extract_stream_thinking(&choice.delta);
+                        if let Some(thinking_delta) = thinking_delta {
                             self.last_inference_had_thinking = true;
                             has_any_output = true;
                             // v1.0.389：退化思考流统计（熔断判定在主循环末尾统一执行）
@@ -20211,6 +20238,73 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         let task_subagent_name = config.name.clone();
         self.notify_lifecycle_hook(HookEvent::SubagentStart, Some(&task_subagent_name))
             .await;
+        // v1.0.436 P0：单任务 `task` 此前完全没有运行期反馈（用户只有一张静态
+        // 「运行中...」卡片）。复用同一套 SubagentStep/SubagentProgress 事件，
+        // 让单代理与并行批次在 UI 上表现一致。
+        // 注意：这里装的是**临时**回调（1/1 批次），执行完由下方清除，
+        // 避免污染后续并行批次的计数口径。
+        {
+            use crate::subagent::{SubagentProgressCallback, SubagentStepCallback};
+            let tx_step_task = self.event_tx.clone();
+            let tx_task = self.event_tx.clone();
+            let name_task = task_subagent_name.clone();
+            let name_task_step = name_task.clone();
+            manager.set_step_callback(Some(Arc::new(move |e: crate::subagent::SubagentStepEvent| {
+                let action = if e.target.is_empty() {
+                    e.tool.clone()
+                } else {
+                    format!("{} {}", e.tool, e.target)
+                };
+                let _ = tx_step_task.try_send(AgentStreamEvent::SubagentStep {
+                    name: name_task_step.clone(),
+                    completed: 0,
+                    total: 1,
+                    action,
+                });
+            }) as SubagentStepCallback));
+            manager.set_progress_callback(Some(Arc::new(move |e: crate::subagent::SubagentProgressEvent| {
+                // 只关心本次这个子代理的完成事件
+                if e.name != name_task {
+                    return;
+                }
+                let detail = if e.success {
+                    let head = e.result.output.trim().lines().next().unwrap_or("").trim();
+                    if head.is_empty() {
+                        format!("完成（{} 次迭代）", e.result.iterations)
+                    } else {
+                        format!(
+                            "{}（{} 次迭代）",
+                            head.chars().take(120).collect::<String>(),
+                            e.result.iterations
+                        )
+                    }
+                } else {
+                    let raw = e
+                        .result
+                        .error
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let reason = if raw.is_empty() {
+                        e.result.output.trim().lines().next().unwrap_or("未知原因").to_string()
+                    } else {
+                        raw
+                    };
+                    format!(
+                        "失败：{}",
+                        reason.replace(&e.result.id, "该子代理").chars().take(200).collect::<String>()
+                    )
+                };
+                let _ = tx_task.try_send(AgentStreamEvent::SubagentProgress {
+                    name: name_task.clone(),
+                    completed: 1,
+                    total: 1,
+                    success: e.success,
+                    detail,
+                });
+            }) as SubagentProgressCallback));
+        }
         let task_outcome = match manager
             .execute_with_router(config, prompt.to_string(), self.router.clone())
             .await
@@ -20517,19 +20611,19 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         // - progress：子代理**跑完**时上报（name/成败/全批完成数）
         // - step：子代理**每轮**上报它在做什么（回答"现在卡在哪"）
         // 两者都只喂前端，不进模型上下文（should_persist=false），零成本回流。
-        // manager 是 Arc（共享给 GUI/多轮 agent），无法直接取 &mut。
-        // 先 clone 出一个独占 Arc：`Arc::get_mut` 拿 &mut 装上回调，再用它执行——
-        // `derive_with_router` 是深拷贝（会把回调一并复制过去），故回调必然生效，
-        // 且父 manager 的回调状态不受影响（v1.0.433）。
-        let mut owned_manager = Arc::clone(manager);
+        //
+        // v1.0.436 P0 修复：此前用 `Arc::get_mut` 拿 `&mut` 装回调，而
+        // `SubagentManager` 被 GUI 全局 state / 多轮 agent 共享，refcount 恒 >1，
+        // `get_mut` **永远返回 None** —— 回调从未接上，「子代理派出后毫无反馈」
+        // （2026-10-06 会话实证：365 事件 0 子代理事件）。
+        // 现 setter 改为 `&self` 内部可变（RwLock），直接装即可，无需独占引用。
+        // `derive_with_router` 是深拷贝且会复制回调，故执行用的副本同样带回调。
         {
             use crate::subagent::{SubagentProgressCallback, SubagentStepCallback};
             let tx = self.event_tx.clone();
             let tx_step = tx.clone();
-            // 理论上刚 clone 出来 refcount 必为 1；真拿不到 &mut 也不能中断执行，
-            // 只是这批进度事件不会上报（其余逻辑与结果照旧）。
-            if let Some(owned) = Arc::get_mut(&mut owned_manager) {
-            owned.set_progress_callback(Some(Arc::new(move |e: crate::subagent::SubagentProgressEvent| {
+            let total_for_step = task_count;
+            manager.set_progress_callback(Some(Arc::new(move |e: crate::subagent::SubagentProgressEvent| {
                 let detail = if e.success {
                     let head = e.result.output.trim().lines().next().unwrap_or("").trim();
                     if head.is_empty() {
@@ -20540,18 +20634,29 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                         format!("{}（{} 次迭代）", head, e.result.iterations)
                     }
                 } else {
-                    format!(
-                        "失败：{}",
-                        e.result
-                            .output
-                            .trim()
-                            .lines()
-                            .next()
-                            .unwrap_or("未知原因")
-                            .chars()
-                            .take(120)
-                            .collect::<String>()
-                    )
+                    // v1.0.436 P1：失败必须带**可执行**的原因。前端此前只显示
+                    // 「已中断」，用户既不知道是哪个子代理，也不知道为何失败。
+                    // 这里把 error 全文首段透出（截 200 字），让「限流/超时/取消」
+                    // 这三类根因在 UI 上直接可读。
+                    let raw = e
+                        .result
+                        .error
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let reason = if raw.is_empty() {
+                        e.result.output.trim().lines().next().unwrap_or("未知原因").to_string()
+                    } else {
+                        raw
+                    };
+                    // 去掉内部 uuid 前缀噪声，让原因更易读
+                    let reason = reason
+                        .replace(&e.result.id, "该子代理")
+                        .chars()
+                        .take(200)
+                        .collect::<String>();
+                    format!("失败：{}", reason)
                 };
                 let _ = tx.try_send(AgentStreamEvent::SubagentProgress {
                     name: e.name,
@@ -20561,8 +20666,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                     detail,
                 });
             }) as SubagentProgressCallback));
-            let total_for_step = task_count;
-            owned.set_step_callback(Some(Arc::new(move |e: crate::subagent::SubagentStepEvent| {
+            manager.set_step_callback(Some(Arc::new(move |e: crate::subagent::SubagentStepEvent| {
                 let action = if e.target.is_empty() {
                     e.tool.clone()
                 } else {
@@ -20575,9 +20679,6 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                     action,
                 });
             }) as SubagentStepCallback));
-            } else {
-                warn!("子代理管理器被其它持有者共享，本次并行批次的进度事件未接线（不影响执行）");
-            }
         }
 
         // v1.0.410：整批前后触发 SubagentStart/Stop 生命周期 hook（Observer）
@@ -20586,7 +20687,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             Some("run_subagents_parallel"),
         )
         .await;
-        let parallel_outcome = match owned_manager
+        let parallel_outcome = match manager
             .execute_parallel_with_router(configs, self.router.clone())
             .await
         {
@@ -30045,6 +30146,88 @@ mod tests {
         assert_eq!(recovered, 0);
         assert!(tool_calls.is_empty());
         assert_eq!(content, "任务已完成。我修复了3 个编译错误，并补充了单元测试。");
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // v1.0.436 P1 回归：思考内容必须能从 reasoning_content 兜底取出
+    //
+    // 这是「输出看起来只有工具调用而很少有思考输出」的直接根因：
+    // DeepSeek 系模型（dots3-note-prev / space-bunny-alpha，经 Ecloud 聚合）
+    // 把推理放在 delta.reasoning_content，而旧代码只读 delta.thinking，
+    // 导致这类模型的思考 100% 被丢弃（2026-10-06 会话：71 次推理中 56 次
+    // content 为空，completion_tokens 却高达 677~1466）。
+    // ══════════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn test_extract_thinking_falls_back_to_reasoning_content() {
+        use cncoder_models::types::DeltaMessage;
+
+        // 场景 1：只有 reasoning_content（DeepSeek/Ecloud 的实际形态）——修复前会丢
+        let d = DeltaMessage {
+            content: Some(String::new()),
+            tool_calls: None,
+            thinking: None,
+            reasoning_content: Some("先读后端路由文件，再核对 schema".to_string()),
+        };
+        assert_eq!(
+            extract_stream_thinking(&d).as_deref(),
+            Some("先读后端路由文件，再核对 schema"),
+            "仅有 reasoning_content 时必须能取出思考（v1.0.436 回归）"
+        );
+    }
+
+    #[test]
+    fn test_extract_thinking_prefers_thinking_field() {
+        use cncoder_models::types::DeltaMessage;
+
+        // 场景 2：两者都有时以 thinking 为准（扩展思考模式的规范字段优先）
+        let d = DeltaMessage {
+            content: Some(String::new()),
+            tool_calls: None,
+            thinking: Some("规范思考".to_string()),
+            reasoning_content: Some("别名思考".to_string()),
+        };
+        assert_eq!(
+            extract_stream_thinking(&d).as_deref(),
+            Some("规范思考"),
+            "两者并存时应优先取 thinking"
+        );
+    }
+
+    #[test]
+    fn test_extract_thinking_returns_none_when_absent() {
+        use cncoder_models::types::DeltaMessage;
+
+        // 场景 3：纯正文增量不含思考 —— 必须返回 None，不得凭空造出空串
+        let d = DeltaMessage {
+            content: Some("最终答案".to_string()),
+            tool_calls: None,
+            thinking: None,
+            reasoning_content: None,
+        };
+        assert!(
+            extract_stream_thinking(&d).is_none(),
+            "无思考内容时应返回 None"
+        );
+    }
+
+    #[test]
+    fn test_extract_thinking_handles_empty_reasoning_content() {
+        use cncoder_models::types::DeltaMessage;
+
+        // 场景 4：reasoning_content 为空串 —— 原样返回空串（不判为 None），
+        // 与 thinking 字段的既有语义保持一致，避免改变熔断统计口径。
+        let d = DeltaMessage {
+            content: Some(String::new()),
+            tool_calls: None,
+            thinking: None,
+            reasoning_content: Some(String::new()),
+        };
+        assert_eq!(
+            extract_stream_thinking(&d),
+            Some(String::new()),
+            "空串应原样透传，保持与 thinking 一致的语义"
+        );
     }
 }
 

@@ -66,6 +66,7 @@ import {
   fallbackToolErrorText,
   collapseCompletedProcesses,
   stampStableIds,
+  type ToolCallDisplayItem,
 } from "../utils/chatTransformers";
 import {
   generateMockReasoningEvents,
@@ -1505,9 +1506,62 @@ const AskUserCard = memo(function AskUserCard({
   );
 });
 
+/**
+ * v1.0.436：为「运行中」的工具卡片提供每秒递增的已用秒数。
+ *
+ * 需求：长耗时工具（`run_subagents_parallel` 实测 336~400s、`run_command` 编译类）
+ * 在运行期间必须能看到「已用 Ns」且每秒变化，工具成功/失败后**冻结**不再跳动。
+ *
+ * 实现要点：
+ * - 仅在 `active === true` 时才启动 1s 定时器，停止后不残留（避免长会话里几十个
+ *   定时器常驻）；冻结值靠 `frozenRef` 保留，定时器清理前把最后一秒写回。
+ * - 全局共用一个「秒级心跳」更省资源，但会让所有卡片无差别重渲染；这里按需
+ *   启停，定时器数量最多等于同时运行的工具数（通常 1~2 个），成本可忽略。
+ * - 冻结时以工具真实的 `duration_ms` 为准（若可得），比定时器误差更可信。
+ */
+function useElapsedSeconds(
+  startedAt: number | undefined,
+  active: boolean,
+  frozenMs?: number
+): number | undefined {
+  const [secs, setSecs] = useState<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (startedAt === undefined) {
+      setSecs(undefined);
+      return;
+    }
+    // 冻结态：工具已结束，用真实耗时（毫秒）折算秒，展示后不再变化
+    if (!active) {
+      setSecs(frozenMs !== undefined ? Math.max(0, Math.round(frozenMs / 1000)) : undefined);
+      return;
+    }
+    const tick = () => {
+      setSecs(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    };
+    tick(); // 立即显示 0s，避免首帧空白
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt, active, frozenMs]);
+
+  return secs;
+}
+
 const MessageItem = memo(
   ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false, summarySlot, processExpanded = false, onToggleProcessExpand }: MessageItemProps) => {
     const { t } = useI18n();
+    // v1.0.436：工具卡片的「已用 Ns」。**必须在组件顶层调用**——
+    // 工具卡片的 JSX 位于 `if (item.type === "tool_call")` 分支内，
+    // 把 hook 写进那里会违反 Hooks 规则（渲染顺序随 item 类型变化而错乱，
+    // 直接导致运行时报错/状态错位）。这里无条件调用，再由 hook 内部按
+    // startedAt 是否存在来决定是否启用。
+    const isToolItem = item.type === "tool_call";
+    const toolIsRunning = isToolItem && item.status === "running";
+    const elapsedSecs = useElapsedSeconds(
+      isToolItem ? (item as ToolCallDisplayItem).startedAt : undefined,
+      toolIsRunning,
+      isToolItem ? (item as ToolCallDisplayItem).durationMs : undefined
+    );
     // 复制指向本条消息的 `#msg-<id>` 链接（供跨消息引用与定位跳转）
     const handleCopyLink = () => {
       if (!msgAnchorId) return;
@@ -1691,6 +1745,16 @@ const MessageItem = memo(
                 <FiCpu className={`w-3 h-3 ${item.status === "error" ? (selfCorrected ? "text-success" : softRecoverable ? "text-text-tertiary" : "text-error") : item.status === "success" ? "text-success" : item.status === "interrupted" ? "text-text-tertiary" : "text-warning"}`} />
                 <span className={`font-mono ${item.status === "error" ? (selfCorrected || softRecoverable ? "text-text-secondary" : "text-error") : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
                 {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
+                {/* v1.0.436：长耗时工具在「运行中...」后跟每秒递增的秒数；
+                    工具成功/失败后按真实 duration_ms 冻结，不再变化。 */}
+                {elapsedSecs !== undefined && (
+                  <span
+                    className={toolIsRunning ? "text-text-tertiary font-mono tabular-nums" : "text-text-tertiary font-mono tabular-nums"}
+                    title={t("chat.tool.elapsed")}
+                  >
+                    {elapsedSecs}s
+                  </span>
+                )}
                 {/* v1.0.433：并行子代理跑完一个就报一个数，别再只剩一句「运行中...」 */}
                 {item.status === "running" && item.subagentProgress && item.subagentProgress.total > 0 && (
                   <span className="text-accent subtle-pulse">
@@ -1727,10 +1791,14 @@ const MessageItem = memo(
                   {displayReason}
                 </div>
               )}
-              {/* v1.0.433：子代理运行期明细——「谁在干什么 / 谁跑完了 / 谁失败了」 */}
-              {item.status === "running" && item.subagentProgress && (
+              {/* v1.0.436 P1：子代理运行期明细。
+                  此前仅在 `status === "running"` 时渲染，导致批次一结束（无论成败）
+                  这块明细立刻消失 —— 用户恰恰在这时最需要知道「哪个失败了、为什么」，
+                  只能看到一句笼统的「已中断」。现改为只要有子代理明细就展示，
+                  工具完成后作为「执行明细」保留在卡片里。 */}
+              {item.subagentProgress && (item.subagentProgress.action?.action || item.subagentProgress.entries.length > 0) && (
                 <div className="px-3 py-1.5 border-t border-border text-xs space-y-0.5">
-                  {item.subagentProgress.action && item.subagentProgress.action.action && (
+                  {item.status === "running" && item.subagentProgress.action && item.subagentProgress.action.action && (
                     <div className="text-text-tertiary truncate flex items-center gap-1">
                       <FiLoader className="w-3 h-3 shrink-0 animate-spin" />
                       <span>{item.subagentProgress.action.name}</span>
@@ -1739,7 +1807,17 @@ const MessageItem = memo(
                   )}
                   {item.subagentProgress.entries.length > 0 && (
                     <div className="space-y-0.5">
-                      <div className="text-text-tertiary">{t("chat.tool.subagent_done")}：</div>
+                      <div className="text-text-tertiary">
+                        {item.status === "running" ? t("chat.tool.subagent_done") : t("chat.tool.subagent_summary")}：
+                        {/* v1.0.436：明确「成功几个 / 失败几个」，不再让用户自己数 */}
+                        {(() => {
+                          const ok = item.subagentProgress!.entries.filter((e) => e.success).length;
+                          const bad = item.subagentProgress!.entries.length - ok;
+                          if (bad === 0) return ` ${ok} 成功`;
+                          if (ok === 0) return ` ${bad} 失败`;
+                          return ` ${ok} 成功 / ${bad} 失败`;
+                        })()}
+                      </div>
                       {item.subagentProgress.entries.map((e, i) => (
                         <div key={`${e.name}-${i}`} className="flex items-start gap-1 min-w-0">
                           {e.success ? (
@@ -1751,7 +1829,7 @@ const MessageItem = memo(
                             {e.name}
                           </span>
                           {e.detail && (
-                            <span className="text-text-tertiary truncate min-w-0">{e.detail}</span>
+                            <span className="text-text-tertiary truncate min-w-0" title={e.detail}>{e.detail}</span>
                           )}
                         </div>
                       ))}

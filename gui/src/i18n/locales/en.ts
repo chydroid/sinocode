@@ -58,6 +58,10 @@ const en: TranslationDict = {
   "chat.tool.running": "Running...",
   "chat.tool.subagent_progress": "Parallel subagents",
   "chat.tool.subagent_done": "Done",
+  // v1.0.436: post-batch detail header (running state shows "Done")
+  "chat.tool.subagent_summary": "Subagent details",
+  // v1.0.436: live elapsed seconds for long-running tools, e.g. "Running... 42s"
+  "chat.tool.elapsed": "elapsed",
   "chat.tool.success": "Done",
   "chat.tool.error": "Failed",
   "chat.tool.error_reason": "Failure reason: ",
