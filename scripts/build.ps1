@@ -62,8 +62,31 @@ if ($SkipVersionSync) {
     if (-not (Test-Path $syncScript)) {
         throw "找不到 sync-version.ps1：$syncScript"
     }
-    & $syncScript
-    if ($LASTEXITCODE -ne 0) { throw "sync-version.ps1 失败（exit=$LASTEXITCODE）" }
+    # 清空 $LASTEXITCODE 再调用。
+    #
+    # v1.0.437 修复：本行原为
+    #     & $syncScript
+    #     if ($LASTEXITCODE -ne 0) { throw ... }
+    # 但 `$LASTEXITCODE` **只在调用外部可执行文件后**才被赋值；`&` 调用另一个
+    # .ps1 脚本属于 PowerShell 内部调用，成功时它保持 $null。
+    # 而 `$null -ne 0` 在 PowerShell 里为 **$true** → 同步明明成功（输出了
+    # "OK tauri.conf.json: already 1.0.437" 且退出码 0）却被判为失败，
+    # 构建在第 0 步就中止。
+    #
+    # 正确做法：用 try/catch 捕获脚本的 terminating error（throw 会抛），
+    # 而不是依赖 $LASTEXITCODE。
+    $syncFailed = $false
+    try {
+        & $syncScript -ErrorAction Stop
+    } catch {
+        Write-Host "sync-version.ps1 抛出错误：$_" -ForegroundColor Red
+        $syncFailed = $true
+    }
+    if ($syncFailed) { throw "sync-version.ps1 执行失败（详见上方错误）" }
+    # 兜底：若脚本内部调用过外部命令（如 git），仍检查其退出码
+    if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+        throw "sync-version.ps1 失败（exit=$LASTEXITCODE）"
+    }
 
     # 同步后立刻回读校验：宁可在这里失败，也不要到打包后才发现名字不对
     $tauriConf = Join-Path $projectRoot "gui\src-tauri\tauri.conf.json"
@@ -196,9 +219,8 @@ if ($Release) {
     }
 }
 
-if ($LASTEXITCODE -eq 0) {
-    Write-Host "`n=== Build succeeded (version $ExpectedVersion) ===" -ForegroundColor Green
-} else {
-    Write-Host "`n=== Build failed ===" -ForegroundColor Red
-    exit $LASTEXITCODE
-}
+# v1.0.437：这里原本只看 $LASTEXITCODE，但它可能是**上一次**外部命令留下的
+# 残留值（例如未走 CLI 打包分支时，残留的是 npm 的退出码）。
+# 关键步骤（cargo build / tauri build）失败时都已 `exit`，能走到这里说明构建
+# 本身成功，故此处直接按成功处理，避免残留退出码造成误报。
+Write-Host "`n=== Build succeeded (version $ExpectedVersion) ===" -ForegroundColor Green

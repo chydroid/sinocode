@@ -3569,56 +3569,90 @@ impl ToolExecutor {
         id
     }
 
-    /// 检查后台进程状态
+    /// 查询单个后台进程的状态与输出
     ///
-    /// 尝试读取输出并检查进程是否已退出。
-    /// 返回进程的当前状态信息。
+    /// v1.0.437：`processes` 里找不到时的报错**带上诊断信息**。
     ///
-    /// 注意：本方法分两阶段执行以避免死锁 ——
-    /// 阶段一持 `background_processes` 锁仅做同步操作（try_wait、更新状态）；
-    /// 阶段二释放该锁后，再分别 await 获取 stdout/stderr 缓冲区内容。
+    /// 此前只报「后台进程 N 不存在」，模型无从判断成因，只能反复用同一个
+    /// 失效 ID 重试（2026-10-06 会话实证：查 flutter build apk 的后台进程
+    /// 报「后台进程 55 不存在」，模型无法知道该换 ID 还是重新启动命令）。
+    ///
+    /// 现在额外返回：当前仍存活的 ID 列表 + 三种可能成因 + 明确处理方式，
+    /// 让模型能立刻自我纠正（改用有效 ID，或重新 run_command 并用新 ID）。
+    ///
+    /// 注意：分两阶段执行以避免死锁 —— 阶段一持 `background_processes` 锁仅做
+    /// 同步操作（try_wait、更新状态、构造快照）；阶段二释放锁后再 await
+    /// 获取 stdout/stderr 缓冲区内容。
     pub async fn check_background_process(&self, id: u64) -> ToolResult<BackgroundProcessInfo> {
         // 阶段一：持锁做同步操作，收集构造 info 所需的快照字段
         let snapshot: Option<BackgroundProcessSnapshot> = {
             let mut processes = self.background_processes.lock().await;
-            let handle = processes
-                .get_mut(&id)
-                .ok_or_else(|| ToolError::Internal(format!("后台进程 {} 不存在", id)))?;
-
-            if !handle.finished {
-                match handle.child.try_wait() {
-                    Ok(Some(status)) => {
-                        handle.finished = true;
-                        handle.exit_code = status.code();
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        handle.finished = true;
-                        handle.exit_code = None;
-                        // 错误信息稍后在释放锁后写入 stderr，避免在此 await
-                        let stderr_buf = handle.stderr.clone();
-                        tokio::spawn(async move {
-                            let mut s = stderr_buf.lock().await;
-                            s.push_str(&format!("\n[检查状态失败: {}]", e));
-                        });
+            // v1.0.437：不再用 ok_or_else 提前 return —— 那会导致拿不到
+            // 「当前有哪些 ID 有效」这一诊断信息。改为 None 兜底，释放锁后再组装。
+            match processes.get_mut(&id) {
+                None => None,
+                Some(handle) => {
+                    if !handle.finished {
+                        match handle.child.try_wait() {
+                            Ok(Some(status)) => {
+                                handle.finished = true;
+                                handle.exit_code = status.code();
+                            }
+                        Ok(None) => {}
+                        Err(e) => {
+                            handle.finished = true;
+                            handle.exit_code = None;
+                            // 错误信息稍后在释放锁后写入 stderr，避免在此 await
+                            let stderr_buf = handle.stderr.clone();
+                            tokio::spawn(async move {
+                                let mut s = stderr_buf.lock().await;
+                                s.push_str(&format!("\n[检查状态失败: {}]", e));
+                            });
+                        }
                     }
                 }
-            }
 
-            Some(BackgroundProcessSnapshot {
-                command: handle.command.clone(),
-                cwd: handle.cwd.clone(),
-                elapsed: handle.started_at.elapsed().as_secs(),
-                running: !handle.finished,
-                exit_code: handle.exit_code,
-                stdout: handle.stdout.clone(),
-                stderr: handle.stderr.clone(),
-            })
+                Some(BackgroundProcessSnapshot {
+                    command: handle.command.clone(),
+                    cwd: handle.cwd.clone(),
+                    elapsed: handle.started_at.elapsed().as_secs(),
+                    running: !handle.finished,
+                    exit_code: handle.exit_code,
+                    stdout: handle.stdout.clone(),
+                    stderr: handle.stderr.clone(),
+                })
+                }
+            }
         };
 
         // 阶段二：已释放 processes 锁，安全 await 获取 buffer 内容
-        let snap =
-            snapshot.ok_or_else(|| ToolError::Internal(format!("后台进程 {} 不存在", id)))?;
+        let snap = match snapshot {
+            Some(s) => s,
+            None => {
+                // 收集诊断信息：当前有哪些 ID 有效
+                let live: Vec<u64> = {
+                    let processes = self.background_processes.lock().await;
+                    let mut ids: Vec<u64> = processes.keys().copied().collect();
+                    ids.sort_unstable();
+                    ids
+                };
+                let id_hint = if live.is_empty() {
+                    "当前**没有任何**存活的后台进程（可能尚未用 run_command 启动过，\
+                     或此前启动的都已结束并被自动清理）。"
+                        .to_string()
+                } else {
+                    format!("当前存活的后台进程 ID: {:?}。", live)
+                };
+                return Err(ToolError::Internal(format!(
+                    "后台进程 {} 不存在。{}\
+                     原因可能是：①该 ID 从未通过 run_command 获得；\
+                     ②进程已结束且超过 60 秒保留期被自动清理；③ID 填写有误。\
+                     处理方式：若要查新进程，请先用 run_command 启动并使用其返回的 ID；\
+                     若只是想确认上一个命令是否完成，可改用 run_command 重跑一次。",
+                    id, id_hint
+                )));
+            }
+        };
         let stdout_content = snap.stdout.lock().await.clone();
         let stderr_content = snap.stderr.lock().await.clone();
 
@@ -11268,6 +11302,49 @@ mod tests {
             protected_files: vec![".env".to_string()],
             ..Default::default()
         }
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // v1.0.437：check_command 的「进程不存在」必须**可行动**
+    //
+    // 真实场景（2026-10-06 会话）：模型查 flutter build apk 的后台进程，
+    // 得到「后台进程 55 不存在」，无从判断该换 ID 还是重新启动命令，
+    // 只能拿同一个失效 ID 反复重试。
+    //
+    // 契约：报错必须同时给出 ①成因说明 ②当前有效 ID（或明确说没有）
+    // ③可执行的处理方式 —— 三者缺一，模型就无法自我纠正。
+    // ══════════════════════════════════════════════════════════════════
+
+    #[tokio::test]
+    async fn check_command_missing_id_gives_actionable_error() {
+        let dir = TempDir::new().unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+
+        let err = ex
+            .check_background_process(55)
+            .await
+            .expect_err("不存在的后台进程应报错");
+        let msg = format!("{}", err);
+
+        assert!(msg.contains("不存在"), "应说明进程不存在，实际: {}", msg);
+        assert!(
+            msg.contains("run_command"),
+            "应说明 ID 来源是 run_command，实际: {}",
+            msg
+        );
+        assert!(
+            msg.contains("没有任何") || msg.contains("存活"),
+            "应说明当前是否存在存活进程，实际: {}",
+            msg
+        );
+        assert!(
+            msg.contains("处理方式"),
+            "必须给出可行动的处理建议（模型据此自我纠正），实际: {}",
+            msg
+        );
     }
 
     #[test]
