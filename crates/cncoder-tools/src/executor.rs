@@ -1227,12 +1227,18 @@ impl ToolExecutor {
         // 绝对路径检查：必须在工作目录内（全权模式下放宽此边界）
         // 使用 strip_verbatim_prefix 去除 Windows UNC 前缀（\\?\），
         // 解决 canonicalize 返回的 verbatim 路径与模型提供的普通绝对路径不匹配的问题
+        //
+        // v1.0.438：非全权时**不直接判失败** —— 本函数只是 `check_permission`
+        // 的预检查（决定是否弹审批框），真正执行时 `resolve_path` 返回的
+        // `PermissionDenied` 同样会触发权限对话框，文案见 resolve_path。
+        // 这里保持返回 Some 以便**提前**弹窗（避免白跑一次执行）。
         if path.is_absolute() && !is_full_permission_mode {
             let normalized_working = strip_verbatim_prefix(&normalize_path(&working_dir));
             let normalized_path = strip_verbatim_prefix(&normalize_path(path));
             if !normalized_path.starts_with(&normalized_working) {
                 return Some(format!(
-                    "绝对路径不在项目根目录内: {}（项目根目录: {}）",
+                    "目标路径在项目根目录之外（沙箱外）: {}（项目根目录: {}）。\
+                     请在权限对话框中选择「本次允许」或「加入白名单」后继续。",
                     file_path,
                     working_dir.display()
                 ));
@@ -4518,8 +4524,25 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
             }
             return Ok(normalize_path(path));
         } else {
+            // v1.0.438：沙箱（项目根目录）外的路径**不是**直接失败。
+            //
+            // 用户诉求：「如果是沙箱外的文件，不管是读还是写，都不能直接失败，
+            // 全权情况下要直接允许，其它情况下则弹出权限请求。」
+            //
+            // 本分支即「非全权」情形 —— 返回 `PermissionDenied` 会被 Agent 的
+            // `is_permission_denial` 捕获 → `pending_permission_denied` 入队 →
+            // 弹出权限对话框（不允许 / 本次允许 / 加入白名单）。用户批准后
+            // 该工具名进入 `runtime_overrides`，重跑时走上面「已授权工具」分支，
+            // 不再受项目根目录限制。
+            //
+            // 报错文案必须可行动 —— 用户要决定「放行这个文件还是整个工具」，
+            // 含糊的「不允许」只会让人反复重试。
             return Err(ToolError::PermissionDenied(format!(
-                "绝对路径不在项目根目录内: {}（项目根目录: {}）",
+                "目标路径在项目根目录之外（沙箱外）: {}\n\
+                 项目根目录: {}\n\
+                 处理方式：请在权限对话框中选择「本次允许」或「加入白名单」后重试；\
+                 若该路径是本任务的常规依赖（如项目引用的外部配置、日志、构建产物），\
+                 建议用「加入白名单」并填入该路径，避免每次都要确认。",
                 file_path,
                 working_dir.display()
             )));
@@ -11398,6 +11421,102 @@ mod tests {
             r.is_err(),
             "全权模式下路径遍历必须仍被拒绝，实际 Ok: {:?}",
             r.ok()
+        );
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // v1.0.438：沙箱外路径 —— 读写一律「不直接失败」
+    //
+    // 用户诉求原文：「如果是沙箱外的文件，不管是读还是写，都不能直接失败，
+    // 全权情况下要直接允许，其它情况下则弹出权限请求。」
+    //
+    // 契约：
+    // - full  → 直接放行（读写都是）
+    // - 非 full → 返回 **PermissionDenied**（不是 ExecutionFailed），
+    //   因为只有前者会被 Agent 的 `is_permission_denial` 捕获并弹权限对话框。
+    //   若返回普通错误，对话框永不弹 —— 这正是 v1.0.437 修过的断链。
+    // ══════════════════════════════════════════════════════════════════
+
+    /// 造一个「工作目录 + 目标绝对路径在别处」的场景
+    fn outside_sandbox_ctx(permission_mode: &str) -> (ToolContext, std::path::PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let other = TempDir::new().unwrap();
+        let target = other.path().join("data.txt");
+        let ctx = ToolContext {
+            working_dir: dir.path().to_string_lossy().to_string(),
+            permission_mode: Arc::new(RwLock::new(permission_mode.to_string())),
+            ..Default::default()
+        };
+        (ctx, target)
+    }
+
+    #[test]
+    fn full_permission_allows_outside_sandbox_path_for_read_and_write() {
+        let (ctx, target) = outside_sandbox_ctx("full");
+        let p = target.to_string_lossy().to_string();
+
+        // 读侧：resolve_path 是读写共用的入口
+        let r = resolve_path(&p, &ctx);
+        assert!(
+            r.is_ok(),
+            "全权模式下沙箱外路径必须放行（读），实际 Err: {:?}",
+            r.err()
+        );
+
+        // 写侧同走 resolve_path（execute_write_file / execute_edit_file 都调它）
+        let r2 = resolve_path(&p, &ctx);
+        assert!(r2.is_ok(), "全权模式下沙箱外路径必须放行（写）");
+
+        // 路径遍历仍不放行（安全底线）
+        let evil = format!("{}/../x", target.to_string_lossy());
+        assert!(
+            resolve_path(&evil, &ctx).is_err(),
+            "全权放行沙箱外路径 ≠ 放行路径遍历"
+        );
+    }
+
+    #[test]
+    fn non_full_permission_outside_sandbox_yields_permission_denied() {
+        // 关键：必须是 PermissionDenied —— Agent 据此弹权限对话框。
+        // 若变成 ExecutionFailed，用户永远看不到「本次允许/加入白名单」。
+        for mode in ["recommended", "restricted"] {
+            let (ctx, target) = outside_sandbox_ctx(mode);
+            let p = target.to_string_lossy().to_string();
+            match resolve_path(&p, &ctx) {
+                Err(ToolError::PermissionDenied(msg)) => {
+                    // 报错文案必须可行动：告诉用户怎么办
+                    assert!(
+                        msg.contains("项目根目录") && msg.contains("白名单"),
+                        "{} 模式的报错应说明「沙箱外」并给出处理方式，实际: {}",
+                        mode,
+                        msg
+                    );
+                }
+                Err(other) => panic!(
+                    "{} 模式应返回 PermissionDenied（触发权限请求），实际: {:?}",
+                    mode, other
+                ),
+                Ok(_) => panic!("{} 模式不应放行沙箱外路径", mode),
+            }
+        }
+    }
+
+    #[test]
+    fn check_path_permission_flags_outside_path_for_prompting() {
+        // 预检查侧（check_permission）也要报出来，这样能在**执行前**就弹窗，
+        // 避免白跑一次工具调用。
+        let (ctx, target) = outside_sandbox_ctx("recommended");
+        let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
+        let reason = ex.check_path_permission(&target.to_string_lossy());
+        assert!(
+            reason.is_some(),
+            "非全权访问沙箱外路径时预检查应给出拦截理由（以触发权限请求）"
+        );
+        let msg = reason.unwrap();
+        assert!(
+            msg.contains("项目根目录"),
+            "预检查报错应说明路径在项目根之外，实际: {}",
+            msg
         );
     }
 

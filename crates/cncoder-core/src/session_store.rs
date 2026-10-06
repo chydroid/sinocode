@@ -67,6 +67,38 @@ pub fn generate_session_id(root_path: Option<&Path>) -> String {
 // 会话元数据
 // =============================================================================
 
+/// v1.0.438：规范化项目根目录，供会话按项目隔离比对。
+///
+/// 为什么要专门规范化：项目路径在会话写入与查询两侧可能写法不同
+/// （`E:\proj` vs `e:/proj/` vs 相对路径），若直接字符串比较，同一项目的
+/// 会话会「查不到自己」。这里统一为「绝对路径 + 正斜杠 + 无尾分隔符 +
+/// Windows 下转小写」，使比较稳定。
+///
+/// 磁盘上较 Windows 大小写不敏感，故小写归一可避免 `E:\Proj` 与
+/// `e:\proj` 被当成两个项目。
+pub fn normalize_project_root(path: &str) -> String {
+    let p = path.trim();
+    if p.is_empty() {
+        return String::new();
+    }
+    let abs = if Path::new(p).is_absolute() {
+        PathBuf::from(p)
+    } else {
+        std::env::current_dir()
+            .unwrap_or_default()
+            .join(p)
+    };
+    let mut s = abs.to_string_lossy().replace('\\', "/");
+    // 去掉尾部多余分隔符（根目录 "/" 与盘符 "C:/" 除外）
+    while s.len() > 1 && s.ends_with('/') && !s.ends_with(":/") {
+        s.pop();
+    }
+    if cfg!(windows) {
+        s = s.to_lowercase();
+    }
+    s
+}
+
 /// 会话元数据（用于列表显示，不包含完整对话历史）
 ///
 /// 在列出所有会话时使用，避免加载每个会话的完整对话记录，
@@ -90,6 +122,16 @@ pub struct SessionMetadata {
     /// 父会话 ID（如果是分支会话）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    /// v1.0.438：会话所属项目根目录（规范化后的绝对路径）。
+    ///
+    /// 为什么需要：GUI 的「对话历史」下拉此前列出**全部**项目��会话 ——
+    /// 在 A 项目工作却能看到 B 项目的对话，违反直觉且可能误开。
+    /// 隔离判据必须是「本会话在哪个项目下产生」，而非「当前打开了什么」。
+    ///
+    /// 兼容：`None` 表示旧会话（无项目标识）。`list_by_project` 对 `None` 的
+    /// 处理是**不返回**（见该函数注释），避免旧会话在任意项目下泄露。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
 }
 
 /// 跨会话费用与 Token 用量聚合结果
@@ -143,6 +185,12 @@ pub struct SessionData {
     /// 父会话 ID（如果是分支会话，记录源会话 ID）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    /// v1.0.438：会话所属项目根目录（规范化的绝对路径）。
+    ///
+    /// GUI「对话历史」下拉据此按项目隔离 —— 只列出**在当前项目下产生**的会话。
+    /// 旧会话为 `None`，不归属任何项目（见 `SessionStore::list_by_project`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
     /// Agent Loop 运行时状态（用于会话恢复后保持连续超时计数等状态）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_loop_state: Option<AgentLoopState>,
@@ -641,6 +689,8 @@ impl SessionStore {
                 model: data.model.clone().unwrap_or_else(|| "unknown".to_string()),
                 message_count: data.messages.len(),
                 parent_session_id: data.parent_session_id.clone(),
+                // v1.0.438：项目隔离判据（从会话数据透传）
+                project_root: data.project_root.clone(),
             };
             if let Err(e) = idx.upsert(&metadata) {
                 warn!("更新 SQLite 会话索引失败（不影响保存）: {}", e);
@@ -722,10 +772,61 @@ impl SessionStore {
         }
     }
 
+    /// v1.0.438：按项目根目录列出会话（GUI 对话历史下拉专用）。
+    ///
+    /// 隔离语义严格对应用户诉求：
+    /// - 打开 A 项目 → 只返回**在 A 项目下产生**的会话；
+    /// - 新窗口 / 未打开项目 / 该项目下从未产生过对话 → 返回空列表；
+    /// - 旧会话（无项目标识）不返回 —— 无法确认归属，在任意项目下展示都是噪声。
+    ///
+    /// `project_root` 为空（未打开项目）时直接返回空，不查库。
+    pub async fn list_by_project(
+        &self,
+        project_root: &str,
+    ) -> CoreResult<Vec<SessionMetadata>> {
+        let normalized = normalize_project_root(project_root);
+        if normalized.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_dir().await?;
+
+        if let Some(ref idx) = self.sqlite_index {
+            match idx.list_by_project(&normalized) {
+                Ok(list) => {
+                    debug!(
+                        "项目 {} 下有 {} 条会话（SQLite 索引）",
+                        normalized,
+                        list.len()
+                    );
+                    return Ok(list);
+                }
+                Err(e) => {
+                    warn!("按项目查询 SQLite 索引失败，回退到 JSON 扫描: {}", e);
+                }
+            }
+        }
+
+        // 回退：扫描 JSON 文件并按 project_root 过滤。
+        // 性能不如索引，但保证索引缺失/损坏时功能仍可用。
+        let all = self.list_from_json().await?;
+        Ok(all
+            .into_iter()
+            .filter(|m| {
+                m.project_root
+                    .as_deref()
+                    .map(|p| normalize_project_root(p) == normalized)
+                    .unwrap_or(false)
+            })
+            .collect())
+    }
+
     /// 列出所有会话元数据
     ///
     /// 优先查询 SQLite 索引（O(1) 单文件读取，远快于扫描目录）。
     /// 若索引为空或不可用，回退到扫描 JSON 文件并重建索引。
+    ///
+    /// v1.0.438：**跨项目**。GUI 的对话历史列表不应使用本方法 ——
+    /// 那会把其它项目的会话也列出来。用 [`list_by_project`](Self::list_by_project)。
     pub async fn list(&self) -> CoreResult<Vec<SessionMetadata>> {
         self.ensure_dir().await?;
 
@@ -954,6 +1055,8 @@ impl SessionStore {
             message_count,
             model,
             parent_session_id: value["parent_session_id"].as_str().map(|s| s.to_string()),
+            // v1.0.438：从 JSON 回读项目标识（旧会话无此字段 → None）
+            project_root: value["project_root"].as_str().map(|s| s.to_string()),
         })
     }
 
@@ -1315,6 +1418,7 @@ mod tests {
             iteration_count: 0,
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: None,
+            project_root: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -1349,6 +1453,7 @@ mod tests {
             iteration_count: 0,
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: None,
+            project_root: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -1387,6 +1492,7 @@ mod tests {
             iteration_count: 0,
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: None,
+            project_root: None,
         };
 
         let md = SessionStore::export_markdown(&data);
@@ -1416,6 +1522,7 @@ mod tests {
             iteration_count: 0,
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: None,
+            project_root: None,
         };
 
         let json = SessionStore::export_json(&data).unwrap();
@@ -1452,6 +1559,7 @@ mod tests {
             iteration_count: 0,
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: None,
+            project_root: None,
         };
 
         let json = serde_json::to_string(&data).unwrap();
@@ -1489,6 +1597,7 @@ mod tests {
             iteration_count: 0,
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: None,
+            project_root: None,
         };
 
         let json = serde_json::to_string(&data).unwrap();
@@ -1703,6 +1812,7 @@ mod tests {
                 iteration_count: 0,
                 tool_call_decisions: HashMap::new(),
                 rewind_undo_snapshot: None,
+                project_root: None,
             };
             handles.push(tokio::spawn(async move {
                 store_clone.save_data(&data).await.expect("并发保存失败")
@@ -1788,6 +1898,7 @@ mod tests {
                 iteration_count: 0,
                 tool_call_decisions: HashMap::new(),
                 rewind_undo_snapshot: None,
+                project_root: None,
             };
             handles.push(tokio::spawn(async move {
                 store_clone.save_data(&data).await.expect("保存失败");
@@ -1834,6 +1945,7 @@ mod tests {
             iteration_count: 0,
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: None,
+            project_root: None,
         };
 
         // 第一次保存（无 .bak 生成，因为文件不存在）
@@ -2246,6 +2358,7 @@ mod history_search_tests {
             iteration_count: 0,
             tool_call_decisions: HashMap::new(),
             rewind_undo_snapshot: Some(snapshot),
+            project_root: None,
         };
 
         store.save_data(&data).await.unwrap();

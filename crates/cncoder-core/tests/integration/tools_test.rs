@@ -35,6 +35,9 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         tool_timeouts: Default::default(),
         permission_rules: Default::default(),
         protected_files: Default::default(),
+        // v1.0.437：路径白名单与调用方工具白名单
+        path_allowlist: Default::default(),
+        caller_tool_allowlist: Default::default(),
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),

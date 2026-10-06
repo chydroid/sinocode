@@ -79,6 +79,7 @@ pub async fn create_session(
         iteration_count: 0,
         tool_call_decisions: std::collections::HashMap::new(),
         rewind_undo_snapshot: None,
+        project_root: None,
     };
 
     // 序列化并保存到文件

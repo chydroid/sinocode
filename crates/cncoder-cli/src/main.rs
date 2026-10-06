@@ -4860,6 +4860,7 @@ async fn handle_save_session(session: &ReplSession) {
 
                 tool_call_decisions: std::collections::HashMap::new(),
                 rewind_undo_snapshot: None,
+                project_root: None,
             };
             match serde_json::to_string_pretty(&data) {
                 Ok(json) => {
@@ -4937,6 +4938,7 @@ async fn handle_export_session(session: &ReplSession, args: &str) {
 
         tool_call_decisions: std::collections::HashMap::new(),
         rewind_undo_snapshot: None,
+        project_root: None,
     };
 
     if use_json {
@@ -7482,6 +7484,7 @@ async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
 
                     tool_call_decisions: std::collections::HashMap::new(),
                     rewind_undo_snapshot: None,
+                    project_root: None,
                 };
                 match store.save_data(&session_data).await {
                     Ok(_) => println!("[会话已自动保存，ID: {}]", session_id),

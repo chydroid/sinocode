@@ -1963,6 +1963,9 @@ async fn persist_session_snapshot(
     iteration_count: usize,
     tool_call_decisions: std::collections::HashMap<String, String>,
     save_guard: Option<&RunSaveGuard>,
+    // v1.0.438：当前项目根（规范化后），写入 SessionData 供对话历史按项目隔离。
+    // 由调用方从 state 读取后传入 —— 本函数刻意不持有 state 以免扩大依赖面。
+    project_root: Option<String>,
 ) {
     // 与本轮运行的其它保存点互斥；无守卫的外部保存点（中断/切会话）不参与互斥
     let _guard_lock = if let Some(g) = save_guard {
@@ -2037,6 +2040,12 @@ async fn persist_session_snapshot(
         rewind_undo_snapshot: existing
             .as_ref()
             .and_then(|d| d.rewind_undo_snapshot.clone()),
+        // v1.0.438：已有会话沿用其原项目（会话不应因切换项目而「搬家」）；
+        // 新会话写入当前项目。
+        project_root: existing
+            .as_ref()
+            .and_then(|d| d.project_root.clone())
+            .or(project_root),
     };
     if let Err(e) = session_store.save_data(&session_data).await {
         tracing::warn!("保存会话快照失败: {}", e);
@@ -2144,6 +2153,18 @@ async fn send_message(
         // 之前的代码完全保留旧会话的 config，导致项目切换后会话仍指向旧项目目录
         let global_root = state.config.read().await.general.project_root.clone();
         session_config.root_path = global_root;
+        // v1.0.438：当前项目（规范化后），供下方 SessionData 记录归属。
+        // 必须在闭包外算好 —— `or_else` 闭包里不能 await。
+        let current_project_root = {
+            let norm = cncoder_core::session_store::normalize_project_root(
+                &get_project_root(state.as_ref()).await,
+            );
+            if norm.is_empty() {
+                None
+            } else {
+                Some(norm)
+            }
+        };
         let session_data = cncoder_core::session_store::SessionData {
             id: session_id.clone(),
             title: existing_data
@@ -2183,6 +2204,12 @@ async fn send_message(
             rewind_undo_snapshot: existing_data
                 .as_ref()
                 .and_then(|d| d.rewind_undo_snapshot.clone()),
+            // v1.0.438：已有会话沿用原项目，新会话记录当前项目。
+            // 注意：`or_else` 闭包里不能 `await`，故先在闭包外算好。
+            project_root: existing_data
+                .as_ref()
+                .and_then(|d| d.project_root.clone())
+                .or(current_project_root),
         };
         if let Err(e) = state.session_store.save_data(&session_data).await {
             tracing::warn!("增量保存会话失败（用户消息阶段）: {}", e);
@@ -2689,6 +2716,16 @@ async fn send_message(
     // R21-FIX-004/001: 克隆运行时状态 Arc，供 async move 内部访问（避免 move state）
     let spawn_iteration_count = state.current_iteration_count.clone();
     let spawn_tool_call_decisions = state.current_tool_call_decisions.clone();
+    // v1.0.438：闭包外先取好项目根（async move 内部已不能再借用 state），
+    // 供三处保存会话时记录项目归属，实现对话历史按项目隔离。
+    // 直接存规范化结果 —— 同一 async 块内多处使用同一个 String 会被反复 move，
+    // 预先算好只算一次，各处 clone 即可。
+    let spawn_project_root = {
+        let n = cncoder_core::session_store::normalize_project_root(
+            &get_project_root(&state).await,
+        );
+        if n.is_empty() { None } else { Some(n) }
+    };
 
     let handle = tauri::async_runtime::spawn(async move {
         let session_id = session_id_clone.clone();
@@ -2780,6 +2817,9 @@ async fn send_message(
         // R21-FIX-004/001: 为 event_consume 闭包 clone 一份（避免 move 原始变量供后续代码使用）
         let ec_iteration_count = spawn_iteration_count.clone();
         let ec_tool_call_decisions = spawn_tool_call_decisions.clone();
+        // v1.0.438：`event_consume` 是 async move 闭包，会把捕获的变量 move 走。
+        // 闭包内（周期快照保存）用这一份克隆，闭包外的完成/错误保存仍用原变量。
+        let ec_project_root = spawn_project_root.clone();
         let event_consume = async move {
             if let Some(mut rx) = event_rx {
                 let mut done_rx = done_rx;
@@ -2824,6 +2864,8 @@ async fn send_message(
                                 iter,
                                 decisions,
                                 Some(&tick_save_guard),
+                                // v1.0.438：记录项目归属，供对话历史隔离
+                                ec_project_root.clone(),
                             ).await;
                         }
                         // 正常接收事件
@@ -3014,6 +3056,8 @@ async fn send_message(
                     iter,
                     decisions,
                     Some(&save_guard),
+                    // v1.0.438：记录项目归属，供对话历史隔离
+                    spawn_project_root.clone(),
                 )
                 .await;
             }
@@ -3041,11 +3085,12 @@ async fn send_message(
                     iter,
                     decisions,
                     Some(&save_guard),
+                    // v1.0.438：记录项目归属，供对话历史隔离
+                    spawn_project_root.clone(),
                 )
                 .await;
             }
         }
-
         // Agent 句柄由下一次 send_message 或 stop_inference 清理
 
         // Bug M3 修复：推理正常完成（Ok 或 Err）后清理 cancel_token，
@@ -3235,6 +3280,10 @@ async fn stop_inference(
                 iter,
                 decisions,
                 None,
+                // v1.0.438：记录项目归属，供对话历史隔离
+                Some(cncoder_core::session_store::normalize_project_root(
+                    &get_project_root(&state).await,
+                ))
             )
             .await;
         }
@@ -7125,11 +7174,28 @@ fn feishu_timeout_card_json(call_id: &str, prompt: &str) -> String {
 async fn list_sessions(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<SessionMetadataFront>, String> {
-    let metadata_list = state
-        .session_store
-        .list()
-        .await
-        .map_err(|e| e.to_string())?;
+    // v1.0.438：**按项目隔离**的对话历史。
+    //
+    // 用户诉求：打开 A 项目时，右上角回放按钮下方的「对话历史」下拉
+    // 只应显示**在 A 项目内工作**时产生的会话；新窗口 / 未打开项目 /
+    // 该项目下从未产生过对话 → 列表为空。
+    //
+    // 此前用 `list()` 返回**全部**项目下的会话 —— 在 A 项目里能看到 B 项目的
+    // 对话，既违反直觉，也可能误开别的项目的会话。
+    let project_root = {
+        let guard = state.project_root.read().await;
+        cncoder_core::session_store::normalize_project_root(&guard)
+    };
+    let metadata_list = if project_root.is_empty() {
+        // 未打开项目（或项目根未确定）→ 不返回任何会话
+        Vec::new()
+    } else {
+        state
+            .session_store
+            .list_by_project(&project_root)
+            .await
+            .map_err(|e| e.to_string())?
+    };
 
     Ok(metadata_list
         .iter()
@@ -7742,6 +7808,8 @@ pub(crate) fn branch_session_data(
         iteration_count: source.iteration_count,
         tool_call_decisions: source.tool_call_decisions.clone(),
         rewind_undo_snapshot: source.rewind_undo_snapshot.clone(),
+        // v1.0.438：分支会话继承源会话的项目归属（分支必在同一项目下产生）
+        project_root: source.project_root.clone(),
     }
 }
 
@@ -8220,6 +8288,10 @@ async fn compress_context(
         *state.current_iteration_count.read().await,
         state.current_tool_call_decisions.read().await.clone(),
         None,
+        // v1.0.438：记录项目归属，供对话历史隔离
+        Some(cncoder_core::session_store::normalize_project_root(
+            &get_project_root(&state).await,
+        )),
     )
     .await;
 
@@ -8452,7 +8524,7 @@ fn plugin_config_path(project_root: &str, name: &str) -> std::path::PathBuf {
 /// 重新加载插件运行时，重建 PluginRuntime。
 ///
 /// R-v1.0.385 致命修复：`project_root` 必须由调用方显式传入，不能在本函数内
-/// `get_project_root(state).await` 去读 `state.config`——本函数会在
+/// `get_project_root(&*state).await` 去读 `state.config`——本函数会在
 /// `set_config("project_root")` 持有 `state.config` **写锁期间**被调用
 /// （见 set_config 的 project_root 分支），tokio::RwLock 不可重入，
 /// 同任务持写再读会永久自锁：表现为打开任何项目都卡死，随后 list_files
@@ -12720,6 +12792,16 @@ Start-Sleep -Milliseconds 300
                                                 None
                                             }
                                         };
+                                        // v1.0.438：项目根在闭包外取好（`or_else` 内不能 await）。
+                                        // 用 app_state_clone —— 直接用 app_state 会把整个
+                                        // Arc 移进闭包，导致后续 app_state 的使用全部报错。
+                                        let close_project_root = {
+                                            let n =
+                                                cncoder_core::session_store::normalize_project_root(
+                                                    app_state_clone.project_root.read().await.as_str(),
+                                                );
+                                            if n.is_empty() { None } else { Some(n) }
+                                        };
                                         let session_data =
                                             cncoder_core::session_store::SessionData {
                                                 id: sid,
@@ -12773,6 +12855,14 @@ Start-Sleep -Milliseconds 300
                                                 rewind_undo_snapshot: existing
                                                     .as_ref()
                                                     .and_then(|d| d.rewind_undo_snapshot.clone()),
+                                                // v1.0.438：已有会话沿用原项目；
+                                                // 新会话记录当前项目（窗口关闭时保存）。
+                                                // 注意 `or_else` 闭包里不能 await，
+                                                // 故项目根在闭包外先取好。
+                                                project_root: existing
+                                                    .as_ref()
+                                                    .and_then(|d| d.project_root.clone())
+                                                    .or(close_project_root),
                                             };
                                         if let Err(e) = session_store.save_data(&session_data).await
                                         {

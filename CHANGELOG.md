@@ -1,3 +1,95 @@
+## [1.0.438] — 2026-10-06
+
+### 沙箱外文件读写授权 + 对话历史按项目隔离
+
+#### 一、沙箱外文件：读写一律不直接失败
+
+用户诉求：「如果是沙箱外的文件，不管是读还是写，都不能直接失败，全权情况下要直接
+允许，其它情况下则弹出权限请求。」
+
+先确认了一件事：`write_file`（executor.rs:6813）与 `edit_file`（:6912）**都调同一个
+`resolve_path`**，所以读写共用一道关卡 —— 改一处即同时覆盖读写，无需分别处理。
+
+| 权限模式 | 沙箱外路径（读或写） |
+| --- | --- |
+| `full` | 直接放行（v1.0.437 已有） |
+| 其它 | 返回 `PermissionDenied` → 弹权限对话框（本次） |
+
+关键在于**返回哪种错误**：`PermissionDenied` 会被 Agent 的 `is_permission_denial`
+捕获 → `pending_permission_denied` 入队 → 弹窗（不允许 / 本次允许 / 加入白名单）；
+若返回普通 `ExecutionFailed`，对话框永远不弹（这正是 v1.0.437 修过的断链）。
+用户批准后工具名进 `runtime_overrides`，重跑时走「已授权工具」分支，不再受限。
+
+报错文案也重写为可行动形式：说明这是「沙箱外」而非「不允许」，并指引
+「常规依赖建议用加入白名单并填入该路径，避免每次都要确认」。
+
+另：`check_path_permission`（执行前预检查）同步给出可行动提示，让弹窗**提前**发生，
+不白跑一次工具调用。
+
+安全底线未动：路径遍历（`..`）与受保护文件检查在 full 下同样不放行。
+
+#### 二、对话历史按项目隔离
+
+用户诉求：「打开 A 项目时只加载 CnCoder 在 A 项目内工作时的聊天记录」——
+指右上角回放按钮下方「对话历史」下拉；「新窗口 / 未打开项目 / 该项目下无对话」
+则列表为空。
+
+**根因：会话体系里根本没有「项目」这个概念。** `SessionMetadata` /
+`SessionData` 均无项目字段，`sessions` 表也没有该列，GUI 的 `list_sessions`
+直接调 `list()` 返回**全部**项目下的会话。
+
+实现（自底向上）：
+
+1. **数据层**：`SessionData` / `SessionMetadata` 新增 `project_root`（规范化的
+   绝对路径）；`Session::new` 从执行器的 `working_dir` 取值，分支会话继承父会话。
+2. **存储层**：`sessions` 表新增 `project_root` 列 + `idx_sessions_project` 索引；
+   新增 `list_by_project()` 查询。
+3. **迁移**：旧库（无该列）用 `PRAGMA table_info` 探测 + `ALTER TABLE` 补列。
+   ⚠ **建表 → 迁移 → 建索引的顺序不可调换**：`CREATE TABLE IF NOT EXISTS` 在
+   已存在的旧库上不会执行，随后的 `CREATE INDEX ON sessions(project_root)` 会
+   引用不存在的列 → 整个 `execute_batch` 失败 → `open()` 返回 Err →
+   **升级用户的应用启动即崩**。此缺陷由回归测试
+   `migration_adds_project_root_column_to_legacy_db` 精确复现并已修复。
+4. **规范化**：`normalize_project_root()` 统一「绝对路径 + 正斜杠 + 无尾分隔符 +
+   Windows 转小写」，避免 `E:\proj` 与 `e:/proj/` 被当成两个项目。
+5. **GUI**：`list_sessions` 改走 `list_by_project`；5 处会话落盘点
+   （`persist_session_snapshot` 的调用方、增量保存、窗口关闭保存、分支）均写入
+   项目标识。已有会话沿用其原项目（会话不应因切换项目而「搬家」）。
+
+**隔离语义**：旧会话（无项目标识）**不出现在任何项目的历史里** —— 无法确认归属，
+在任意项目展示都是噪声。分支会话继承父会话归属。
+
+#### 三、附带修复：构建产物不再进回收站
+
+用户反馈「每次构建都会在回收站增加很多文件」。取证 E 盘回收站一度 21 GB /
+15,595 文件（本账户 5.9 GB 全是 `.o` / `.rlib` / `.temp-archive`）。
+
+**根因不在项目脚本** —— `build.ps1` / `clean-build-cache.ps1` 都正确调用了
+`lib/Permanently.ps1`（`[System.IO.Directory]::Delete`，绕过回收站）。
+真凶是**直接执行 `cargo clean -p <crate>`**：cargo 自身的删除同样会被 Windows
+Shell 判为「可恢复删除」而进回收站（本项目历史坑：6 天堆了 262 GB / 52 万条）。
+
+新增 `scripts/CargoCleanPermanently.ps1`：效果等同 `cargo clean`，但走 .NET API
+不经回收站，支持 `-Package` / `-Keep`。
+
+#### 测试
+
+core 1962 + tools 515 + GUI 337 全通过；新增 12 个测试。
+
+其中迁移测试的价值最高 —— 它抓到的是「升级用户应用启动即崩」的真实缺陷。
+沙箱外路径的 3 个测试刻意断言错误**类型**必须是 `PermissionDenied`
+（而非笼统的「是错误就行」），因为类型决定了对话框会不会弹。
+
+#### 顺带记录：沙箱内无法验证删除行为
+
+在 WorkBuddy 沙箱中用 PowerShell 删文件会**静默失败**（报成功但文件仍在、
+磁盘 0 MB 释放）。曾据此误判 `Permanently.ps1` 有 bug，实测才发现是沙箱拦截。
+更需注意的是：用 `Remove-Item` 做删除实验时，那 500 MB 测试数据**进了回收站**，
+需手工清除。⇒ 沙箱内做删除类实验要格外小心；验证「是否真释放」需对比
+`shutil.disk_usage` 前后差值，且样本 ≥100 MB（<10 MB 会被文件系统缓存干扰）。
+
+---
+
 ## [1.0.437] — 2026-10-06
 
 ### script 工具可用性、.env 访问、权限请求路径白名单

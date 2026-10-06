@@ -343,6 +343,12 @@ pub struct Session {
 
     /// 父会话 ID（如果是分支会话，记录源会话 ID）
     parent_session_id: Option<SessionId>,
+
+    /// v1.0.438：会话所属项目根目录（规范化的绝对路径）。
+    ///
+    /// GUI「对话历史」下拉据此按项目隔离 —— 只列当前项目下产生的会话。
+    /// 由 `SessionStore` 在保存时按当前工作目录写入；旧会话为 `None`。
+    project_root: Option<String>,
 }
 
 impl Session {
@@ -364,6 +370,18 @@ impl Session {
         let now = Utc::now();
         let id = SessionId::new();
 
+        // v1.0.438：先取出工作目录（executor 随后会被 move 进 AgentLoop）。
+        // 记录本会话所属项目，供 GUI 对话历史按项目隔离。
+        let project_root = {
+            let wd = executor.context().working_dir.clone();
+            let norm = crate::session_store::normalize_project_root(&wd);
+            if norm.is_empty() {
+                None
+            } else {
+                Some(norm)
+            }
+        };
+
         info!("创建新会话: {}", id.to_string());
 
         Self {
@@ -383,6 +401,9 @@ impl Session {
             snapshot_index: 0,
             rewind_undo_snapshot: None,
             parent_session_id: None,
+            // v1.0.438：会话所属项目（空 = 未打开项目的新窗口 → None，
+            // 此类会话不会出现在任何项目的历史列表里）
+            project_root,
         }
     }
 
@@ -732,7 +753,14 @@ impl Session {
             snapshot_index: 0,
             rewind_undo_snapshot: None,
             parent_session_id: Some(self.id.clone()),
+            // v1.0.438：分支会话继承父会话的项目归属（分支必然在同一项目下产生）
+            project_root: self.project_root.clone(),
         })
+    }
+
+    /// v1.0.438：获取会话所属项目根目录
+    pub fn project_root(&self) -> Option<&str> {
+        self.project_root.as_deref()
     }
 
     /// 获取父会话 ID（如果是分支会话）
@@ -818,6 +846,8 @@ impl Session {
                 .parent_session_id
                 .as_deref()
                 .map(SessionId::from_string),
+            // v1.0.438：恢复项目归属（旧会话为 None）
+            project_root: data.project_root,
         }
     }
 
@@ -849,6 +879,8 @@ impl Session {
             snapshot_index: self.snapshot_index,
             events: None,
             parent_session_id: self.parent_session_id.as_ref().map(|id| id.to_string()),
+            // v1.0.438：持久化项目归属，供对话历史按项目隔离
+            project_root: self.project_root.clone(),
             agent_loop_state: Some(self.agent_loop.loop_state()),
             model: self
                 .agent_loop
