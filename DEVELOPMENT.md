@@ -39,8 +39,42 @@ CnCoder 对代码质量有严格要求，任何提交合入前都应满足以下
 
 ### 发布规范
 
-- 版本号遵循 SemVer，发布前必须同步更新各 Cargo.toml、package.json、tauri.conf.json、README 与 CHANGELOG
-- 每次发布默认构建 EXE 安装包（`CnCoder_<version>_x64-setup.exe`），并创建 git tag 与 Gitee Release（见 `scripts/publish_gitee.ps1`）
+- 版本号遵循 SemVer。**唯一版本源是根 `Cargo.toml` 的 `[workspace.package].version`**，其余（各 crate、`tauri.conf.json`、`package.json`、README）一律由 `scripts/sync-version.ps1` 同步，不要手改
+- 每次发布默认构建 EXE 安装包（`CnCoder_<version>_x64-setup.exe`），并创建 git tag 与 Gitee Release
+
+#### 构建命令
+
+| 命令 | 用途 | 耗时 |
+|------|------|------|
+| `.\scripts\build.ps1` | 日常开发：版本同步 + `cargo build --release` | 视增量，10m~40m |
+| `.\scripts\build.ps1 -WithNsis` | 发版：额外打 NSIS 安装包 | +13~16m |
+| `.\scripts\build.ps1 -Release` | 发版全流程：NSIS + CLI zip | +13~16m |
+
+> NSIS 必须在 `gui\` 目录下构建。脚本已处理，手工执行时注意：
+> 在仓库根跑 tauri 会 panic `Couldn't recognize the current folder as a Tauri project`。
+
+#### 两条内置防线（v1.0.435 起）
+
+`build.ps1` 会自动完成版本同步与产物校验，**不要手工跳过**——它们针对的是两类「静默产出错误产物」的故障：
+
+1. **构建前同步 + 回读校验**：`tauri.conf.json` 版本落后于 `Cargo.toml` 时，Tauri **不会报错**，照常编译新代码，却让 makensis 按旧版本号命名产物，并静默覆盖同名旧包（实测：编译 1.0.435 的代码，产出 `CnCoder_1.0.434_x64-setup.exe`）。脚本会先同步、再回读 `tauri.conf.json` 确认一致，不一致直接中止。
+2. **打包后校验产物名**：比对 `CnCoder_<Cargo.toml版本>_x64-setup.exe` 是否存在，不一致即失败并列出实际产出。
+
+> 换句话说：只要走 `build.ps1 -WithNsis`，就不可能再发出名实不符的包。
+> 确需跳过同步时用 `-SkipVersionSync`，但要自己承担风险。
+
+#### 发版顺序（易错，务必按序）
+
+1. 改根 `Cargo.toml` 的 `[workspace.package].version`
+2. 更新 `CHANGELOG.md`
+3. `.\scripts\build.ps1 -Release`（自动同步版本号 + NSIS + CLI zip）
+4. **提交并推送全部改动**（含版本号同步产生的改动）
+5. 创建 Gitee Release 并上传附件
+6. 推 tag——**必须在第4 步之后**。Gitee 创建 release 时会自动按当时的 master 打 tag；若此时还有未推送的提交，tag 会落后于实际发布内容
+7. 用 `verify_release.py` 实际下载附件逐字节核对 sha256（唯一可信验收）
+
+> 第 6 步的坑已真实发生过：`push tag` 报 `already exists`，远端 tag 由第 5 步自动创建且落后 2 个提交，需 `git push --force origin refs/tags/<tag>:refs/tags/<tag>` 修正。
+
 - MSI 版本仅在明确需要时构建
 
 ## 开发路线图

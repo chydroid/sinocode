@@ -1,10 +1,23 @@
 ﻿# =============================================================================
 # CnCoder 构建脚本
-# 构建前检查 target/ 目录大小，超过阈值自动清理
+#
+# 用法：
+#   .\scripts\build.ps1                    # 日常：版本同步 + cargo build --release
+#   .\scripts\build.ps1 -WithNsis# 发版：额外打 NSIS 安装包
+#   .\scripts\build.ps1 -Release           # 发版全流程：NSIS + CLI zip
+#   .\scripts\build.ps1 -SkipVersionSync   # 明确跳过版本同步（不建议）
+#
+# 内置两道防线（v1.0.435 起，均针对「静默产出错误产物」）：
+#   1. 构建前自动 sync-version.ps1，并回读 tauri.conf.json 校验一致性；
+#   2. 打NSIS 后校验产物文件名里的版本号 == Cargo.toml 的版本号，不符即失败。
+#   背景：tauri.conf.json 版本落后时 Tauri 不报错，会按旧版本号命名并覆盖旧包。
 # =============================================================================
 
 param(
-    [switch]$SkipClean  # 跳过自动清理
+    [switch]$SkipClean,  # 跳过自动清理
+    [switch]$SkipVersionSync,  # 跳过版本号同步（仅在明确知道自己在做什么时用）
+    [switch]$WithNsis,   # 额外打 NSIS 安装包（发版用，约 13~16 分钟）
+    [switch]$Release    # 发版全流程：NSIS + CLI zip
 )
 
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Definition
@@ -14,6 +27,53 @@ $projectRoot = Split-Path -Parent $projectRoot
 # ⚠ 历史坑见 lib\Permanently.ps1 头部注释：Remove-Item 会把 target/ 搬进
 #   回收站，磁盘已用不降 —— 曾 6 天堆出 262 GB 回收站垃圾。
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Definition) "lib\Permanently.ps1")
+
+# =============================================================================
+# 第0 步：版本号同步（v1.0.435 起内置）
+#
+# 为什么必须在这一步、且必须自动做：
+#   tauri.conf.json 的 version 落后于根 Cargo.toml 时，Tauri **不会报错**，
+#   照样编译出新代码，却让 makensis 按旧版本号命名产物
+#   （实测：编译 1.0.435 的代码，产出 CnCoder_1.0.434_x64-setup.exe），
+#   并静默覆盖同名旧包 —— 名实不符的包发出去，用户拿到的是错的版本。
+#   历史教训见 .workbuddy/memory/2026-10-04.md（当时漏跑 sync-version，
+#   后面全错）与 2026-10-06（v1.0.435 发版时踩中，已造成本地旧包报废）。
+#
+# 单一版本源：根 Cargo.toml [workspace.package].version
+# =============================================================================
+
+function Get-SingleSourceVersion {
+    $cargoPath = Join-Path $projectRoot "Cargo.toml"
+    $txt = [System.IO.File]::ReadAllText($cargoPath, [System.Text.Encoding]::UTF8)
+    $m = [regex]::Match($txt, '(?s)\[workspace\.package\](.*?)(?=\n\[|\z)')
+    if (-not $m.Success) { throw "根 Cargo.toml 缺少 [workspace.package]" }
+    $v = [regex]::Match($m.Groups[1].Value, 'version\s*=\s*"([^"]+)"')
+    if (-not $v.Success) { throw "[workspace.package] 缺少 version 字段" }
+    return $v.Groups[1].Value
+}
+
+$ExpectedVersion = Get-SingleSourceVersion
+
+if ($SkipVersionSync) {
+    Write-Host "=== [0/2] 版本同步已按要求跳过（当前期望版本 $ExpectedVersion）===" -ForegroundColor Yellow
+} else {
+    Write-Host "=== [0/2] 同步版本号（单一源: Cargo.toml = $ExpectedVersion）===" -ForegroundColor Cyan
+    $syncScript = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Definition) "sync-version.ps1"
+    if (-not (Test-Path $syncScript)) {
+        throw "找不到 sync-version.ps1：$syncScript"
+    }
+    & $syncScript
+    if ($LASTEXITCODE -ne 0) { throw "sync-version.ps1 失败（exit=$LASTEXITCODE）" }
+
+    # 同步后立刻回读校验：宁可在这里失败，也不要到打包后才发现名字不对
+    $tauriConf = Join-Path $projectRoot "gui\src-tauri\tauri.conf.json"
+    $confTxt = [System.IO.File]::ReadAllText($tauriConf, [System.Text.Encoding]::UTF8)
+    $confVer = [regex]::Match($confTxt, '"version"\s*:\s*"([^"]+)"').Groups[1].Value
+    if ($confVer -ne $ExpectedVersion) {
+        throw "版本同步后仍不一致：tauri.conf.json=$confVer, Cargo.toml=$ExpectedVersion。已中止构建（否则会产出名实不符的安装包）。"
+    }
+    Write-Host "  OK   tauri.conf.json 已对齐 $ExpectedVersion" -ForegroundColor Green
+}
 
 # =============================================================================
 # 构建前检查：target/ 超过 10GB 时自动清理 debug 产物（永久删除，真释放）
@@ -61,12 +121,83 @@ if (-not $SkipClean -and (Test-Path $targetDir)) {
 #   2) 该变量是会话级全局的，会连带把 dev/test 的增量编译也关掉（dev 默认开），
 #      后果是改一行代码要重编译整个 crate，日常迭代明显变慢 —— 属于影响构建。
 # =============================================================================
-Write-Host "=== Starting release build ===" -ForegroundColor Cyan
+Write-Host "`n=== [1/2] cargo build --release ===" -ForegroundColor Cyan
 Set-Location $projectRoot
 cargo build --release
 
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "`n=== Build failed (cargo build --release) ===" -ForegroundColor Red
+    exit $LASTEXITCODE
+}
+
+# =============================================================================
+# NSIS 打包（-WithNsis，或 -Release 全流程）
+#
+# 为什么默认不打：NSIS 全流程在 Windows 上实测 13~16 分钟，而日常开发只需
+# cargo build --release。发版时才用 -WithNsis（或 -Release）走完整流程。
+#
+# 必须在 gui\ 目录下执行 npm run tauri build：
+#   在仓库根执行会 panic「Couldn't recognize the current folder as a Tauri project」
+#   （历史教训见 .workbuddy/memory/2026-10-04.md 第 5 条）。
+# =============================================================================
+if ($WithNsis -or $Release) {
+    Write-Host "`n=== [2/2] Tauri NSIS 打包 ===" -ForegroundColor Cyan
+    Push-Location (Join-Path $projectRoot "gui")
+    try {
+        npm run tauri build
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "`n=== Build failed (tauri build) ===" -ForegroundColor Red
+            exit $LASTEXITCODE
+        }
+    } finally {
+        Pop-Location
+    }
+
+    # ---- 产物版本号校验（v1.0.435 新增）----------------------------------
+    # 兜底防线。版本不同步时 Tauri 不报错、照常编译新代码，只是把包按旧版本号
+    # 命名，且静默覆盖同名旧包。这里显式比对「期望版本」与「实际产出的文件名」，
+    # 不一致立刻失败 —— 宁可在打包后 1 秒内失败，也不要发出名实不符的包。
+    $setupPath = Join-Path $projectRoot "target\release\bundle\nsis\CnCoder_${ExpectedVersion}_x64-setup.exe"
+    if (-not (Test-Path $setupPath)) {
+        Write-Host "`n!!! 产物校验失败：未找到预期文件" -ForegroundColor Red
+        Write-Host "    期望: $setupPath" -ForegroundColor Red
+        $nsisDir = Join-Path $projectRoot "target\release\bundle\nsis"
+        if (Test-Path $nsisDir) {
+            Write-Host "    实际产出（注意版本号是否与 $ExpectedVersion 一致）:" -ForegroundColor Red
+            Get-ChildItem $nsisDir -Filter "*_x64-setup.exe" |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object -First 5 Name, LastWriteTime, Length |
+                Format-Table -AutoSize | Out-String | Write-Host
+        }
+        Write-Host "    版本号不同步会让包被命名成旧版本号并覆盖旧包，务必检查 gui\src-tauri\tauri.conf.json" -ForegroundColor Red
+        exit 1
+    }
+    $setup = Get-Item $setupPath
+    Write-Host "  OK   产物版本号一致: $($setup.Name) ($([math]::Round($setup.Length/1MB,2)) MiB)" -ForegroundColor Green
+} else {
+    Write-Host "`n=== [2/2] 跳过 NSIS 打包（发版请加 -WithNsis）===" -ForegroundColor DarkGray
+}
+
+if ($Release) {
+    # ---- CLI zip 打包 -----------------------------------------------------
+    # 放在 NSIS 之后：CLI 依赖 target/release/cncoder.exe，与 GUI 是独立 crate，
+    # 不会互相覆盖，但排在后面可确保二者都基于同一份源码构建。
+    Write-Host "`n=== [附加] 打包 CLI zip ===" -ForegroundColor Cyan
+    Set-Location $projectRoot
+    $packScript = Join-Path $projectRoot "pack_cli_zip.py"
+    if (Test-Path $packScript) {
+        python $packScript
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "`n=== CLI 打包失败 ===" -ForegroundColor Red
+            exit $LASTEXITCODE
+        }
+    } else {
+        Write-Host "  跳过：找不到 pack_cli_zip.py" -ForegroundColor Yellow
+    }
+}
+
 if ($LASTEXITCODE -eq 0) {
-    Write-Host "`n=== Build succeeded ===" -ForegroundColor Green
+    Write-Host "`n=== Build succeeded (version $ExpectedVersion) ===" -ForegroundColor Green
 } else {
     Write-Host "`n=== Build failed ===" -ForegroundColor Red
     exit $LASTEXITCODE
