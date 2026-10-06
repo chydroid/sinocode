@@ -10,6 +10,11 @@ param(
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $projectRoot = Split-Path -Parent $projectRoot
 
+# 载入永久删除工具（绕回收站直接释放磁盘空间）
+# ⚠ 历史坑见 lib\Permanently.ps1 头部注释：Remove-Item 会把 target/ 搬进
+#   回收站，磁盘已用不降 —— 曾 6 天堆出 262 GB 回收站垃圾。
+. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Definition) "lib\Permanently.ps1")
+
 if ($Aggressive) {
     Write-Host "=== Aggressive Clean: removing entire target/ ===" -ForegroundColor Red
     Set-Location $projectRoot
@@ -21,12 +26,11 @@ if ($Aggressive) {
 Write-Host "=== Cleaning build cache ===" -ForegroundColor Cyan
 
 # 1. 清理 debug 构建产物（增量编译缓存 + 依赖 + .pdb）
+#    ⚠ 永久删除，不放回收站（回收站里已堆了 262 GB 构建产物）
 $debugDir = Join-Path $projectRoot "target/debug"
 if (Test-Path $debugDir) {
-    $size = (Get-ChildItem -Path $debugDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
-    $sizeGB = [math]::Round($size / 1GB, 2)
-    Write-Host "Cleaning target/debug/ ($sizeGB GB)..." -ForegroundColor Yellow
-    Remove-Item -Path $debugDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "Cleaning target/debug/..." -ForegroundColor Yellow
+    Remove-DirPermanently -Path $debugDir | Out-Null
     Write-Host "  Done" -ForegroundColor Green
 }
 
@@ -37,7 +41,7 @@ if (Test-Path $releaseDir) {
     $releaseDeps = Join-Path $releaseDir "deps"
     if (Test-Path $releaseDeps) {
         Write-Host "Cleaning release/deps/*.pdb..." -ForegroundColor Yellow
-        Get-ChildItem -Path $releaseDeps -Filter "*.pdb" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        Remove-FilesPermanently -Dir $releaseDeps -Filter "*.pdb" | Out-Null
         Write-Host "  Done" -ForegroundColor Green
     }
 
@@ -45,7 +49,7 @@ if (Test-Path $releaseDir) {
     $releaseIncremental = Join-Path $releaseDir "incremental"
     if (Test-Path $releaseIncremental) {
         Write-Host "Cleaning release/incremental/..." -ForegroundColor Yellow
-        Remove-Item -Path $releaseIncremental -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-DirPermanently -Path $releaseIncremental | Out-Null
         Write-Host "  Done" -ForegroundColor Green
     }
 
@@ -53,7 +57,7 @@ if (Test-Path $releaseDir) {
     $releaseBuild = Join-Path $releaseDir "build"
     if (Test-Path $releaseBuild) {
         Write-Host "Cleaning release/build/..." -ForegroundColor Yellow
-        Remove-Item -Path $releaseBuild -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-DirPermanently -Path $releaseBuild | Out-Null
         Write-Host "  Done" -ForegroundColor Green
     }
 }
@@ -62,14 +66,14 @@ if (Test-Path $releaseDir) {
 $viteCache = Join-Path $projectRoot "gui/node_modules/.vite"
 if (Test-Path $viteCache) {
     Write-Host "Cleaning Vite cache..." -ForegroundColor Yellow
-    Remove-Item -Path $viteCache -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-DirPermanently -Path $viteCache | Out-Null
     Write-Host "  Done" -ForegroundColor Green
 }
 
 $guiDist = Join-Path $projectRoot "gui/dist"
 if (Test-Path $guiDist) {
     Write-Host "Cleaning gui/dist/..." -ForegroundColor Yellow
-    Remove-Item -Path $guiDist -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-DirPermanently -Path $guiDist | Out-Null
     Write-Host "  Done" -ForegroundColor Green
 }
 
