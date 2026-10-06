@@ -99,6 +99,41 @@ if ($SkipVersionSync) {
 }
 
 # =============================================================================
+# 回收站守护（v1.0.439）
+#
+# 背景：构建产物一旦被「删除」却进了回收站，磁盘空间一点不降，只是把垃圾
+#   搬了个地方。历史实测：6 天内累计向 E:\$RECYCLE.BIN 写入 262.63 GB /
+#   523,675 条，E 盘照样 91% 满；单笔删 8 万个文件耗时 4 小时（要给每个文件
+#   写 $I 元数据 + 移动）。
+#
+# 本脚本内的删除全部走 lib\Permanently.ps1（.NET 删除，不经回收站），
+# 但**构建链上的第三方程序（cargo 自身清理旧产物、npm/vite、NSIS）不受我们
+# 控制**，且实测某些环境（如在受管沙箱里执行）会把任意删除重定向到回收站。
+# 因此在构建前后各采样一次回收站条目数，增量超阈值就明确报警 ——
+# 让「静默搬垃圾」变成「看得见的告警」。
+#
+# 只统计顶层条目（每删除一项 = 1 个 $I 元数据 + 1 个 $R 载荷，均在顶层），
+# 避免在数万条目的目录上做递归遍历拖慢构建。
+# =============================================================================
+function Get-RecycleBinEntries {
+    param([string]$RootPath)
+    try {
+        $drive = (Split-Path -Qualifier $RootPath).TrimEnd(':')
+        $rb = Join-Path "$drive`:\" '$RECYCLE.BIN'
+        if (-not (Test-Path -LiteralPath $rb)) { return 0 }
+        $n = 0
+        Get-ChildItem -LiteralPath $rb -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $n += [System.IO.Directory]::GetFileSystemEntries($_.FullName).Length
+        }
+        return $n
+    } catch {
+        return -1   # -1 = 无法采样（权限/路径问题），后续跳过比对
+    }
+}
+
+$rbBefore = Get-RecycleBinEntries -RootPath $projectRoot
+
+# =============================================================================
 # 构建前检查：target/ 超过 10GB 时自动清理 debug 产物（永久删除，真释放）
 # =============================================================================
 $targetDir = Join-Path $projectRoot "target"
@@ -216,6 +251,31 @@ if ($Release) {
         }
     } else {
         Write-Host "  跳过：找不到 pack_cli_zip.py" -ForegroundColor Yellow
+    }
+}
+
+# =============================================================================
+# 回收站守护：比对构建前后的条目数
+#
+# 构建成功但回收站显著增长 = 有产物被「搬」而不是「删」。此时磁盘并未释放，
+# 必须提示用户清空回收站，否则会像 2026-10-06 那样悄悄堆到 262 GB。
+# 阈值取 200 条：一次正常构建自身的噪声远小于此，而 200 条已足以说明
+# 有一批文件被送进了回收站。
+# =============================================================================
+$rbAfter = Get-RecycleBinEntries -RootPath $projectRoot
+if ($rbBefore -ge 0 -and $rbAfter -ge 0) {
+    $rbDelta = $rbAfter - $rbBefore
+    if ($rbDelta -gt 200) {
+        Write-Host "`n=== 警告：本次构建向回收站写入了约 $rbDelta 条 ===" -ForegroundColor Yellow
+        Write-Host "    构建脚本自身的清理走的是永久删除（lib\Permanently.ps1），" -ForegroundColor Yellow
+        Write-Host "    增量来自构建链上的第三方程序（cargo / npm / NSIS），或本次构建" -ForegroundColor Yellow
+        Write-Host "    是在会把删除重定向到回收站的受管环境中执行的。" -ForegroundColor Yellow
+        Write-Host "    磁盘空间并未释放 —— 请在资源管理器里清空回收站，" -ForegroundColor Yellow
+        Write-Host "    或用 scripts\Clear-RecycleBin.ps1 永久清空。" -ForegroundColor Yellow
+    } elseif ($rbDelta -gt 0) {
+        Write-Host "  回收站条目 +$rbDelta（轻微，可忽略）" -ForegroundColor DarkGray
+    } else {
+        Write-Host "  OK   回收站无新增（产物均为永久删除）" -ForegroundColor Green
     }
 }
 

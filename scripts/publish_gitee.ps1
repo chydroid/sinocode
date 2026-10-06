@@ -76,7 +76,8 @@ function Invoke-GiteeJson {
     }
     return @{ Success = $false; Status = $code; Body = $respBody; Attempt = $MaxAttempt }
   } finally {
-    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    # v1.0.439：永久删除，不进回收站
+    try { [System.IO.File]::Delete($tmp) } catch { }
   }
 }
 

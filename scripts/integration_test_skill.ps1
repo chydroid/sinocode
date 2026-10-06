@@ -54,7 +54,8 @@ Test-Command -Name cargo -Purpose "Build CnCoder"
 # ---------------------------------------------------------------------------
 Write-Step "Preparing temporary project directory: $ProjectDir"
 if (Test-Path $ProjectDir) {
-    Remove-Item -Recurse -Force $ProjectDir
+    # v1.0.439：永久删除，不进回收站（见 lib\Permanently.ps1 头部历史坑）
+    if (Test-Path -LiteralPath $ProjectDir) { [System.IO.Directory]::Delete($ProjectDir, $true) }
 }
 New-Item -ItemType Directory -Path $ProjectDir | Out-Null
 New-Item -ItemType Directory -Path "$ProjectDir\.cncoder" | Out-Null
@@ -213,6 +214,7 @@ Write-Host "    Installed skills: $($installed -join ', ')" -ForegroundColor Dar
 # 7. Cleanup
 # ---------------------------------------------------------------------------
 Write-Step "Cleaning up temporary project..."
-Remove-Item -Recurse -Force $ProjectDir
+# v1.0.439：永久删除，不进回收站
+if (Test-Path -LiteralPath $ProjectDir) { [System.IO.Directory]::Delete($ProjectDir, $true) }
 
 Write-Host "`nAll integration tests passed!" -ForegroundColor Green

@@ -321,6 +321,8 @@ type OutputBuffer = Arc<Mutex<String>>;
 ///
 /// 避免在持有 `background_processes` 锁时 await 获取 stdout/stderr 锁导致死锁。
 struct BackgroundProcessSnapshot {
+    /// OS 进程 ID（v1.0.439）
+    pid: Option<u32>,
     command: String,
     cwd: String,
     elapsed: u64,
@@ -332,10 +334,30 @@ struct BackgroundProcessSnapshot {
 
 /// 后台进程句柄
 ///
+/// 后台命令启动结果（v1.0.439）
+///
+/// 原先只返回内部 ID，模型因此两件事都做不到：
+///   1. 拿不到 OS PID → 无法用 `taskkill /PID n /T`（Windows）或
+///      `kill -TERM -n`（Unix，进程已 setsid 自成会话，pgid == pid）终止；
+///   2. 拿不到输出 → 输出只在内存缓冲里，且超 1MB 会丢掉开头。
+/// 现在把 ID / PID / 日志路径一并给出，「查状态」和「终止」都能用操作系统
+/// 自带命令完成，故 `check_command` / `list_background_commands` /
+/// `kill_background_command` 三个内置工具不再必要（v1.0.439 移除）。
+pub struct BackgroundLaunch {
+    /// 内部递增 ID
+    pub id: u64,
+    /// OS 进程 ID（用于 taskkill / kill）
+    pub pid: Option<u32>,
+    /// 输出日志文件（位于 .cncoder/background/，已被 gitignore）
+    pub log_path: Option<PathBuf>,
+}
+
 /// 存储后台运行的子进程及其输出缓冲区。
 struct BackgroundProcessHandle {
     /// 子进程（使用 ProcessTreeChild 以进程树隔离，确保 drop 时回收孙子进程）
     child: ProcessTreeChild,
+    /// OS 进程 ID（v1.0.439：供终止与状态查询使用）
+    pid: Option<u32>,
     /// 命令字符串
     command: String,
     /// 工作目录
@@ -1869,13 +1891,10 @@ impl ToolExecutor {
                     };
 
                     match self.spawn_background_process(command, &cwd).await {
-                        Ok(id) => {
+                        Ok(launch) => {
                             let duration = start.elapsed().as_millis() as u64;
                             self.registry.record_usage(tool_name);
-                            let msg = format!(
-                                "后台命令已启动 (ID: {})\n命令: {}\n目录: {}\n使用 check_command 工具查询状态。",
-                                id, command, cwd.display()
-                            );
+                            let msg = format_background_launch(&launch, command, &cwd);
                             return Ok(ToolExecutionResult::success("run_command", msg)
                                 .with_duration(duration));
                         }
@@ -1900,101 +1919,6 @@ impl ToolExecutor {
             }
 
             // 6.6. 后台命令管理工具
-            if tool_name == "check_command" {
-                let id = match args.get("id").and_then(|v| v.as_u64()) {
-                    Some(id) => id,
-                    None => {
-                        return Ok(ToolExecutionResult::failure(
-                            "check_command",
-                            "缺少必需参数 id",
-                        ));
-                    }
-                };
-                let duration = start.elapsed().as_millis() as u64;
-                self.registry.record_usage(tool_name);
-                match self.check_background_process(id).await {
-                    Ok(info) => {
-                        let status = if info.running {
-                            format!("运行中（已运行 {}s）", info.started_at)
-                        } else {
-                            format!("已结束（退出码: {:?}）", info.exit_code)
-                        };
-                        let mut msg = format!(
-                            "后台命令 #{}\n命令: {}\n状态: {}\n目录: {}",
-                            info.id, info.command, status, info.cwd
-                        );
-                        if !info.stdout.is_empty() {
-                            msg.push_str(&format!("\n--- stdout ---\n{}", info.stdout));
-                        }
-                        if !info.stderr.is_empty() {
-                            msg.push_str(&format!("\n--- stderr ---\n{}", info.stderr));
-                        }
-                        return Ok(
-                            ToolExecutionResult::success("check_command", msg).with_duration(duration)
-                        );
-                    }
-                    Err(e) => {
-                        return Ok(
-                            ToolExecutionResult::failure("check_command", format!("{}", e))
-                                .with_duration(duration),
-                        );
-                    }
-                }
-            }
-
-            if tool_name == "list_background_commands" {
-                let processes = self.list_background_processes().await;
-                let duration = start.elapsed().as_millis() as u64;
-                self.registry.record_usage(tool_name);
-                if processes.is_empty() {
-                    return Ok(ToolExecutionResult::success(
-                        "list_background_commands",
-                        "没有后台进程",
-                    )
-                    .with_duration(duration));
-                }
-                let mut msg = format!("后台进程列表 (共 {} 个):\n", processes.len());
-                for p in &processes {
-                    let status = if p.running {
-                        format!("运行中（{}s）", p.started_at)
-                    } else {
-                        format!("已结束（退出码: {:?}）", p.exit_code)
-                    };
-                    msg.push_str(&format!("  #{}: {} [{}]\n", p.id, p.command, status));
-                }
-                return Ok(
-                    ToolExecutionResult::success("list_background_commands", msg)
-                        .with_duration(duration),
-                );
-            }
-
-            if tool_name == "kill_background_command" {
-                let id = match args.get("id").and_then(|v| v.as_u64()) {
-                    Some(id) => id,
-                    None => {
-                        return Ok(ToolExecutionResult::failure(
-                            "kill_background_command",
-                            "缺少必需参数 id",
-                        ));
-                    }
-                };
-                let duration = start.elapsed().as_millis() as u64;
-                self.registry.record_usage(tool_name);
-                match self.kill_background_process(id).await {
-                    Ok(msg) => {
-                        return Ok(ToolExecutionResult::success("kill_background_command", msg)
-                            .with_duration(duration));
-                    }
-                    Err(e) => {
-                        return Ok(ToolExecutionResult::failure(
-                            "kill_background_command",
-                            format!("{}", e),
-                        )
-                        .with_duration(duration));
-                    }
-                }
-            }
-
             // 7. 分发执行工具（使用工具级超时包装执行）
             let tool_name_owned = tool_name.to_string();
             let args_owned = args.clone();
@@ -3207,7 +3131,7 @@ impl ToolExecutor {
 
         // 启动为后台进程
         let bg_id = match self.spawn_background_process(command, &cwd).await {
-            Ok(id) => id,
+            Ok(launch) => launch.id,
             Err(e) => {
                 return Ok(ToolExecutionResult::failure(
                     "run_command",
@@ -3255,16 +3179,45 @@ impl ToolExecutor {
                     Err(_) => String::new(),
                 };
 
+                // v1.0.439：这句原先写「使用 check_command 工具…或
+                // kill_background_command 终止」，而这两个工具已移除 ——
+                // 属于引导模型去调不存在工具的断链提示。改为直接给出 PID 与
+                // 日志路径，让模型用系统命令 / read_file 完成同样的事。
+                let bg_pid = self
+                    .check_background_process(bg_id)
+                    .await
+                    .ok()
+                    .and_then(|i| i.pid);
+                let bg_log = self.background_log_path(bg_id);
+                let howto = match (bg_pid, bg_log) {
+                    (Some(pid), Some(log)) => format!(
+                        "\nPID: {}\n输出日志: {}\n\
+                         查看进度: read_file 读日志（实时追加）\n\
+                         查看存活: tasklist /FI \"PID eq {}\"（Windows）或 ps -p {}（Unix）\n\
+                         终止进程: taskkill /PID {} /T（Windows）或 kill -TERM -{}（Unix）",
+                        pid,
+                        log.display(),
+                        pid,
+                        pid,
+                        pid,
+                        pid
+                    ),
+                    (Some(pid), None) => format!(
+                        "\nPID: {}\n终止进程: taskkill /PID {} /T（Windows）或 kill -TERM -{}（Unix）",
+                        pid, pid, pid
+                    ),
+                    _ => String::new(),
+                };
                 let msg = format!(
                     "命令超时（{:?}），已自动转为后台执行\n\
                      后台进程 ID: {}\n\
                      命令: {}\n\
-                     目录: {}\n\
-                     使用 check_command 工具查询后续输出，或 kill_background_command 终止。\n\n{}",
+                     目录: {}{}\n\n{}",
                     effective_timeout,
                     bg_id,
                     command,
                     cwd.display(),
+                    howto,
                     partial_output
                 );
                 return Ok(ToolExecutionResult::success("run_command", msg));
@@ -3327,7 +3280,17 @@ impl ToolExecutor {
     /// 启动后会派生异步任务持续读取 stdout/stderr 管道到共享缓冲区，
     /// 避免管道缓冲区写满导致子进程死锁。
     /// 返回后台进程 ID，可用于后续查询状态。
-    pub async fn spawn_background_process(&self, command: &str, cwd: &Path) -> ToolResult<u64> {
+    pub async fn spawn_background_process(
+        &self,
+        command: &str,
+        cwd: &Path,
+    ) -> ToolResult<BackgroundLaunch> {
+        // v1.0.439：原先「顺带回收已结束进程」是 list_background_commands 工具的
+        // 副作用，工具移除后必须在这里补上，否则后台进程表会一直累积已退出的
+        // 条目（持有 Child 句柄与输出缓冲）。每次启动新后台命令时回收一次即可，
+        // 后台命令本身低频，开销可忽略。
+        let _ = self.list_background_processes().await;
+
         let (shell, shell_args) = run_command_shell();
 
         let mut child_cmd = command_no_window(&shell);
@@ -3350,12 +3313,31 @@ impl ToolExecutor {
                 message: format!("启动后台命令失败: {}", e),
             })?;
 
+        // v1.0.439：先把 ID / PID / 日志路径定下来，再启动读取任务。
+        // 输出同时落盘到 .cncoder/background/bg-<id>.log —— 该目录已被 gitignore，
+        // 不会污染工作区；模型用 read_file 即可查看，且不受内存缓冲 1MB 截断
+        // 丢开头的影响。
+        let pid = child.id();
+        let id = self
+            .background_process_counter
+            .fetch_add(1, Ordering::Relaxed);
+        let log_path = self.background_log_path(id);
+        let log_file: Option<Arc<Mutex<std::fs::File>>> = log_path.as_ref().and_then(|p| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .ok()
+                .map(|f| Arc::new(Mutex::new(f)))
+        });
+
         // 取出管道句柄，启动后台读取任务
         let stdout_buf = Arc::new(Mutex::new(String::new()));
         let stderr_buf = Arc::new(Mutex::new(String::new()));
 
         if let Some(stdout) = child.stdout() {
             let buf = stdout_buf.clone();
+            let log = log_file.clone();
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(stdout);
                 let mut line = String::new();
@@ -3364,6 +3346,13 @@ impl ToolExecutor {
                     match reader.read_line(&mut line).await {
                         Ok(0) => break, // EOF
                         Ok(_) => {
+                            // v1.0.439：同步落盘（忽略失败，落盘只是增强手段）
+                            if let Some(lf) = &log {
+                                use std::io::Write;
+                                let mut f = lf.lock().await;
+                                let _ = f.write_all(line.as_bytes());
+                                let _ = f.flush();
+                            }
                             let mut guard = buf.lock().await;
                             guard.push_str(&line);
                             // 限制缓冲区大小，防止无限增长（最多 1MB）
@@ -3405,6 +3394,7 @@ impl ToolExecutor {
 
         if let Some(stderr) = child.stderr() {
             let buf = stderr_buf.clone();
+            let log = log_file.clone();
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(stderr);
                 let mut line = String::new();
@@ -3413,6 +3403,13 @@ impl ToolExecutor {
                     match reader.read_line(&mut line).await {
                         Ok(0) => break,
                         Ok(_) => {
+                            // v1.0.439：同步落盘
+                            if let Some(lf) = &log {
+                                use std::io::Write;
+                                let mut f = lf.lock().await;
+                                let _ = f.write_all(line.as_bytes());
+                                let _ = f.flush();
+                            }
                             let mut guard = buf.lock().await;
                             guard.push_str(&line);
                             if guard.len() > 1_048_576 {
@@ -3443,11 +3440,9 @@ impl ToolExecutor {
             });
         }
 
-        let id = self
-            .background_process_counter
-            .fetch_add(1, Ordering::Relaxed);
         let handle = BackgroundProcessHandle {
             child,
+            pid,
             command: command.to_string(),
             cwd: cwd.to_string_lossy().to_string(),
             started_at: Instant::now(),
@@ -3458,7 +3453,24 @@ impl ToolExecutor {
         };
 
         self.background_processes.lock().await.insert(id, handle);
-        Ok(id)
+        Ok(BackgroundLaunch {
+            id,
+            pid,
+            log_path,
+        })
+    }
+
+    /// 后台命令日志文件路径（v1.0.439）
+    ///
+    /// 放在 `.cncoder/background/`：该目录已被 .gitignore 忽略，不会污染工作区，
+    /// 同时位于项目根之内，使 `read_file` 无需越权即可读取。
+    /// 建目录失败时返回 None（退化为仅内存缓冲，不阻断启动）。
+    fn background_log_path(&self, id: u64) -> Option<PathBuf> {
+        let dir = PathBuf::from(&self.context.working_dir)
+            .join(".cncoder")
+            .join("background");
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir.join(format!("bg-{}.log", id)))
     }
 
     /// 向后台命令输出缓冲区追加一行，超上限时截断（保留最新输出）。
@@ -3504,7 +3516,13 @@ impl ToolExecutor {
         stderr_reader: tokio::io::BufReader<tokio::process::ChildStderr>,
         stdout_content: String,
         stderr_content: String,
-    ) -> u64 {
+    ) -> BackgroundLaunch {
+        // v1.0.439：与 spawn_background_process 一致，记录 OS PID 并落盘输出。
+        // 超时转后台的路径同样要能用 taskkill / kill 终止、用 read_file 看输出。
+        let pid = child.id();
+        // 先留一份副本供日志补写（下面两者会被 move 进 Arc 缓冲区）
+        let stdout_seed = stdout_content.clone();
+        let stderr_seed = stderr_content.clone();
         let stdout_buf: OutputBuffer = Arc::new(Mutex::new(stdout_content));
         let stderr_buf: OutputBuffer = Arc::new(Mutex::new(stderr_content));
 
@@ -3563,6 +3581,7 @@ impl ToolExecutor {
             .fetch_add(1, Ordering::Relaxed);
         let handle = BackgroundProcessHandle {
             child,
+            pid,
             command,
             cwd,
             started_at: Instant::now(),
@@ -3572,7 +3591,17 @@ impl ToolExecutor {
             exit_code: None,
         };
         self.background_processes.lock().await.insert(id, handle);
-        id
+        let log_path = self.background_log_path(id);
+        // 已捕获的部分输出先补写进日志，避免模型读到不完整的开头
+        if let Some(lp) = &log_path {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(lp) {
+                let _ = f.write_all(stdout_seed.as_bytes());
+                let _ = f.write_all(stderr_seed.as_bytes());
+                let _ = f.flush();
+            }
+        }
+        BackgroundLaunch { id, pid, log_path }
     }
 
     /// 查询单个后台进程的状态与输出
@@ -3619,6 +3648,7 @@ impl ToolExecutor {
                 }
 
                 Some(BackgroundProcessSnapshot {
+                    pid: handle.pid,
                     command: handle.command.clone(),
                     cwd: handle.cwd.clone(),
                     elapsed: handle.started_at.elapsed().as_secs(),
@@ -3664,6 +3694,7 @@ impl ToolExecutor {
 
         Ok(BackgroundProcessInfo {
             id,
+            pid: snap.pid,
             command: snap.command,
             cwd: snap.cwd,
             started_at: snap.elapsed,
@@ -3715,6 +3746,7 @@ impl ToolExecutor {
                         snaps.push((
                             id,
                             BackgroundProcessSnapshot {
+                                pid: handle.pid,
                                 command: handle.command.clone(),
                                 cwd: handle.cwd.clone(),
                                 elapsed: handle.started_at.elapsed().as_secs(),
@@ -3742,6 +3774,7 @@ impl ToolExecutor {
             let stderr_content = snap.stderr.lock().await.clone();
             result.push(BackgroundProcessInfo {
                 id,
+                pid: snap.pid,
                 command: snap.command,
                 cwd: snap.cwd,
                 started_at: snap.elapsed,
@@ -8723,6 +8756,61 @@ fn split_command_chain(command: &str) -> Vec<String> {
 /// run_command 使用的 shell 与固定前缀参数。
 /// Windows 用 PowerShell（优先 pwsh 7，回退 5.1），与系统提示词声明的环境一致；
 /// POSIX 用 `sh -c`。
+/// 格式化后台命令启动回执（v1.0.439）
+///
+/// 三个内置工具（check_command / list_background_commands /
+/// kill_background_command）移除后，模型靠这条回执里的信息用操作系统自带
+/// 命令完成同样的事，因此每一项都必须给全：
+///
+/// - **PID**：`taskkill /PID <pid> /T`（Windows，/T 杀整树）或
+///   `kill -TERM -<pid>`（Unix，进程已 setsid 自成会话，pgid == pid）。
+///   两者都能终止整棵进程树，与原先的 `terminate_tree()` 等价。
+/// - **日志路径**：输出实时落盘，用 `read_file` 查看即可，不受 1MB 缓冲截断影响。
+/// - **存活判断**：`tasklist /FI "PID eq <pid>"`（Windows）或 `ps -p <pid>`（Unix）。
+fn format_background_launch(
+    launch: &BackgroundLaunch,
+    command: &str,
+    cwd: &std::path::Path,
+) -> String {
+    let pid_part = match launch.pid {
+        Some(p) => format!(", PID: {}", p),
+        None => String::new(),
+    };
+    let mut msg = format!(
+        "后台命令已启动 (ID: {}{})\n命令: {}\n目录: {}",
+        launch.id,
+        pid_part,
+        command,
+        cwd.display()
+    );
+
+    match (&launch.pid, &launch.log_path) {
+        (Some(pid), Some(log)) => {
+            msg.push_str(&format!(
+                "\n输出日志: {}\n查看进度: read_file 读上面的日志文件（实时追加，不受截断影响）\n\
+                 查看存活: tasklist /FI \"PID eq {}\"（Windows）或 ps -p {}（Unix）\n\
+                 终止进程: taskkill /PID {} /T（Windows）或 kill -TERM -{}（Unix，负号表示整组）",
+                log.display(),
+                pid,
+                pid,
+                pid,
+                pid
+            ));
+        }
+        (Some(pid), None) => {
+            msg.push_str(&format!(
+                "\n（日志文件创建失败，输出仅在内存中）\n\
+                 终止进程: taskkill /PID {} /T（Windows）或 kill -TERM -{}（Unix）",
+                pid, pid
+            ));
+        }
+        (None, _) => {
+            msg.push_str("\n（无法获取 PID，无法用系统命令终止）");
+        }
+    }
+    msg
+}
+
 fn run_command_shell() -> (String, Vec<String>) {
     if cfg!(target_os = "windows") {
         (
@@ -9185,7 +9273,7 @@ async fn execute_run_command_streaming(
             stdout_content: String,
             stderr_content: String,
         },
-        ConvertedToBackground(u64, &'static str),
+        ConvertedToBackground(BackgroundLaunch, &'static str),
     }
 
     // 启动进程并纳入进程树隔离（在 fn 层用 `?` 处理启动错误）
@@ -9434,16 +9522,20 @@ async fn execute_run_command_streaming(
                 "命令被用户取消（已终止进程树）",
             ));
         }
-        ReadOutcome::ConvertedToBackground(bg_id, reason) => {
+        ReadOutcome::ConvertedToBackground(launch, reason) => {
+            // v1.0.439：原先提示「可用 check_command 工具查询进度」，而该工具
+            // 已移除 —— 属于引导模型去调不存在工具的断链提示。
+            // 改为直接给出 PID 与日志路径，让模型用系统命令/read_file 完成。
             let mut res = ToolExecutionResult::success(
                 "run_command",
                 format!(
-                    "{}\n已自动转入后台执行。\n后台 ID: {}\n命令: {}\n\
-                     可用 check_command 工具（id={}）查询最新进度；若后续长时间无进展，会被自动看护并终止。",
-                    reason, bg_id, command, bg_id
+                    "{}\n已自动转入后台执行。\n{}\n\
+                     若后续长时间无进展，会被自动看护并终止。",
+                    reason,
+                    format_background_launch(&launch, command, cwd)
                 ),
             );
-            res.background_id = Some(bg_id);
+            res.background_id = Some(launch.id);
             return Ok(res);
         }
         ReadOutcome::TimedOut {
@@ -13577,10 +13669,12 @@ fn beta() {
         );
 
         // 提取进程 ID
+        // v1.0.439：回执格式改为「后台命令已启动 (ID: 1, PID: 24664)」，
+        // 逗号前才是内部 ID，逗号后是新暴露的 OS PID —— 按逗号截断，别把 PID 也吃进来。
         let id_str = content
             .split("ID: ")
             .nth(1)
-            .and_then(|s| s.split(')').next())
+            .and_then(|s| s.split(',').next())
             .unwrap_or("0");
         let id: u64 = id_str.trim().parse().unwrap_or(0);
         assert!(
@@ -13742,41 +13836,85 @@ fn beta() {
         assert!(list.is_empty(), "新执行器不应有后台进程，实际: {:?}", list);
     }
 
-    /// v1.0.405 回归：后台命令管理三工具必须经 execute() 完整门禁可达。
+    /// v1.0.439：后台命令三工具已移除，改为「OS 命令替代」，本测试锁死替代前提。
     ///
-    /// v1.0.388 后三工具被移出注册表，而 execute() 的 registry 门禁（未注册即
-    /// Err(ToolNotFound) 提前返回）在处理分支之前，模型调用必然失败；但
-    /// run_command 后台启动/超时转后台的成功提示持续引导调用 check_command，
-    /// 形成「提示可用但工具缺席」断链。本测试锁死注册不得再丢失。
+    /// 判据（用户原则）：操作系统自带命令能方便替代的能力，就不占内置工具位。
+    /// 原先 check_command / list_background_commands / kill_background_command
+    /// 做了三件事，用系统命令都能做 —— 前提是启动回执把两样东西给全：
+    ///
+    ///   1. **OS PID** —— 没有它就无从 `taskkill /PID n /T`（Windows）或
+    ///      `kill -TERM -n`（Unix，进程已 setsid 自成会话，pgid == pid），
+    ///      也无从 `tasklist` / `ps` 查存活。这是原先唯一的真实缺口。
+    ///   2. **日志路径** —— 输出原先只在内存缓冲，OS 命令读不到；且超 1MB 会
+    ///      丢掉开头。落盘后 `read_file` 可读，顺带修掉截断丢开头的缺陷。
+    ///
+    /// 两者缺一，移除三工具就会真的降低能力。故此处逐项断言。
     #[tokio::test]
-    async fn test_background_tools_reachable_via_execute() {
+    async fn test_background_launch_exposes_pid_and_log() {
         let temp_dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ToolRegistry::default());
         let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
 
-        // list：无后台进程时成功返回（未注册时这里会是 Err(ToolNotFound)）
-        let list = executor
-            .execute("list_background_commands", &serde_json::json!({}))
-            .await
-            .expect("list_background_commands 已注册，应通过 registry 门禁");
-        assert!(list.success, "{:?}", list.error);
+        // ── 1. 三工具确已移除（未注册 → execute 返回 Err，而非 Ok(failure)）──
+        for name in [
+            "check_command",
+            "list_background_commands",
+            "kill_background_command",
+        ] {
+            let r = executor.execute(name, &serde_json::json!({})).await;
+            assert!(
+                r.is_err(),
+                "{} 应已移除（未注册），实际返回 Ok: {:?}",
+                name,
+                r.as_ref().map(|x| x.success)
+            );
+        }
 
-        // check：缺 id 也应是处理分支/参数校验给出的失败结果（Ok），而非 ToolNotFound（Err）
-        let check = executor
-            .execute("check_command", &serde_json::json!({}))
+        // ── 2. 后台启动回执必须给出 PID ──
+        let result = executor
+            .execute(
+                "run_command",
+                &serde_json::json!({
+                    "command": "echo bgprobe-xyz",
+                    "run_in_background": true
+                }),
+            )
             .await
-            .expect("check_command 已注册，应通过 registry 门禁");
-        assert!(!check.success);
-
-        // kill：schema 合法、进程不存在，应走到处理分支并返回「不存在」失败
-        let kill = executor
-            .execute("kill_background_command", &serde_json::json!({"id": 99999}))
-            .await
-            .expect("kill_background_command 已注册，应通过 registry 门禁");
-        assert!(!kill.success);
+            .expect("run_command 后台启动应成功");
+        assert!(result.success, "后台启动应成功: {:?}", result.error);
+        let content = result.content.unwrap_or_default();
         assert!(
-            kill.error.unwrap_or_default().contains("不存在"),
-            "未知进程 id 应提示不存在"
+            content.contains("PID:"),
+            "回执必须给出 OS PID（否则模型无法用 taskkill/kill 终止），实际: {}",
+            content
+        );
+
+        // ── 3. 日志必须真实落盘且含命令输出 ──
+        // 不加这条，模型 read_file 会读到空文件/不存在的文件 ——
+        // 「能替代」只是纸面上的。
+        let log_path = content
+            .split("输出日志: ")
+            .nth(1)
+            .and_then(|s| s.split('\n').next())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        assert!(!log_path.is_empty(), "回执应给出日志路径，实际: {}", content);
+
+        let mut found = false;
+        for _ in 0..40 {
+            if let Ok(text) = std::fs::read_to_string(&log_path) {
+                if text.contains("bgprobe-xyz") {
+                    found = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            found,
+            "后台输出应落盘到 {} 且含 'bgprobe-xyz'（模型靠 read_file 看进度）",
+            log_path
         );
     }
 
@@ -17408,28 +17546,24 @@ async fn offset_beyond_eof_does_not_lie() {
         assert!(r.success, "空数组是合法的「清空列表」，不应报错");
     }
 
-    /// `kill_background_command` 必须优雅拒绝非法 ID 而不是崩溃
+    /// 后台进程管理**内部接口**必须优雅拒绝非法 ID 而不是崩溃（v1.0.439）
+    ///
+    /// 三个后台命令工具已移除，但 `check/kill_background_process` 与
+    /// `list_background_processes` 仍作为内部 API 存在 —— cncoder-core 的
+    /// 后台看门狗（`agent.rs`）以及本文件内的回收逻辑都在用。
+    /// 「非法 ID 不得 panic、原因必须可判定」这条不变，故测试保留，
+    /// 只是改从内部接口进入。
     #[tokio::test]
-    async fn kill_background_command_rejects_bad_input() {
+    async fn background_process_apis_reject_bad_input() {
         let ex = ToolExecutor::new(
             std::sync::Arc::new(ToolRegistry::default()),
             test_context(std::path::Path::new(".")),
         );
 
-        // 注意：本项目「工具失败」有两种返回形态 ——
-        // `Err(ToolError)` 与 `Ok(success:false, error:Some(..))`。
-        // 故断言只看「失败 + 有可读原因」，不强求是哪一种。
-        // （这本身是设计特征：schema 层失败走前者，执行层失败走后者。）
-
         // ① 完全不存在的 ID → 优雅失败，原因应可判定
-        let r = ex
-            .execute("kill_background_command", &serde_json::json!({"id": 999_999}))
-            .await;
+        let r = ex.kill_background_process(999_999).await;
         let msg = match &r {
-            Ok(res) => {
-                assert!(!res.success, "不存在的 ID 必须失败");
-                res.error.clone().unwrap_or_default()
-            }
+            Ok(s) => panic!("不存在的 ID 必须失败，实际返回 Ok: {}", s),
             Err(e) => e.to_string(),
         };
         assert!(
@@ -17438,70 +17572,25 @@ async fn offset_beyond_eof_does_not_lie() {
             msg
         );
 
-        // ② 缺 id 参数
-        let r2 = ex.execute("kill_background_command", &serde_json::json!({})).await;
+        // ② 查询不存在的 ID：同样必须给出可判定的原因
+        let r2 = ex.check_background_process(999_999).await;
         let msg2 = match &r2 {
-            Ok(res) => {
-                assert!(!res.success, "缺 id 必须失败");
-                res.error.clone().unwrap_or_default()
-            }
+            Ok(info) => panic!("查询不存在的 ID 必须失败，实际返回: {:?}", info.id),
             Err(e) => e.to_string(),
         };
         assert!(
-            msg2.contains("id") || msg2.contains("缺少"),
-            "缺参数时应点明是 id，实际: {}",
+            msg2.contains("999999") || msg2.contains("不存在") || msg2.contains("未找到"),
+            "应给出明确原因，实际: {}",
             msg2
         );
 
-        // ③④⑤ 各种畸形输入：不得 panic（能走到后面就说明没崩）
-        for bad in [
-            serde_json::json!({"id": "not-a-number"}),
-            serde_json::json!({"id": -1}),
-            serde_json::json!({"id": 1.5}),
-            serde_json::json!({"id": null}),
-        ] {
-            let _ = ex.execute("kill_background_command", &bad).await;
-        }
-    }
+        // ③ 空列表：不得 panic，返回空即可
+        let list = ex.list_background_processes().await;
+        assert!(list.is_empty(), "新执行器不应有后台进程，实际: {:?}", list);
 
-    /// `check_command` / `list_background_commands` 在无后台任务时的行为
-    #[tokio::test]
-    async fn background_tools_handle_empty_state() {
-        let ex = ToolExecutor::new(
-            std::sync::Arc::new(ToolRegistry::default()),
-            test_context(std::path::Path::new(".")),
-        );
-
-        // 空列表：要么成功返回空列表，要么以「无后台任务」为由失败
-        // —— 两者都可接受，但**必须可判定**，不能是崩溃或含糊其辞
-        let r = ex
-            .execute("list_background_commands", &serde_json::json!({}))
-            .await;
-        match r {
-            Ok(res) => assert!(res.success, "无后台任务时应成功返回空列表"),
-            Err(e) => assert!(
-                e.to_string().contains("后台") || e.to_string().contains("无"),
-                "报错须说明是「无后台任务」，实际: {}",
-                e
-            ),
-        }
-
-        // 查询不存在的 ID：两种失败形态都可接受，只要原因可判定
-        let r2 = ex
-            .execute("check_command", &serde_json::json!({"id": 999_999}))
-            .await;
-        let msg = match &r2 {
-            Ok(res) => {
-                assert!(!res.success, "查询不存在的 ID 必须失败");
-                res.error.clone().unwrap_or_default()
-            }
-            Err(e) => e.to_string(),
-        };
-        assert!(
-            msg.contains("999999") || msg.contains("不存在") || msg.contains("未找到"),
-            "应给出明确原因，实际: {}",
-            msg
-        );
+        // ④ 极端 ID（u64 上界）不得 panic
+        let _ = ex.kill_background_process(u64::MAX).await;
+        let _ = ex.check_background_process(u64::MAX).await;
     }
 
 }

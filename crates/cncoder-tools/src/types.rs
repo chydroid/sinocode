@@ -715,6 +715,9 @@ pub enum UndoAction {
 pub struct BackgroundProcessInfo {
     /// 进程 ID（内部递增 ID）
     pub id: u64,
+    /// OS 进程 ID（v1.0.439：可用 taskkill / kill 终止，或用 tasklist / ps 查存活）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
     /// 执行的命令
     pub command: String,
     /// 工作目录
@@ -1760,8 +1763,8 @@ mod tests {
 
     #[test]
     fn test_resolve_tool_name_keeps_canonical_and_mcp() {
-        // 工具名原样返回：默认工具集 13 个（9 核心 + read_tool_result +
-        // 3 个后台命令管理工具）+ 按需工具 3 个（会话 2 + 子代理 1）
+        // 工具名原样返回：v1.0.439 起为 11 个核心 + 按需 3 个（会话 2 + 子代理 1）。
+        // 后台命令三工具已移除（改用 OS 命令），故不在本清单内。
         for name in [
             "read_file",
             "write_file",
@@ -1774,9 +1777,6 @@ mod tests {
             "todo_write",
             "run_subagents_parallel",
             "read_tool_result",
-            "check_command",
-            "list_background_commands",
-            "kill_background_command",
             "list_sessions",
             "read_session_history",
         ] {

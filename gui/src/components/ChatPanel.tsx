@@ -1518,7 +1518,16 @@ const AskUserCard = memo(function AskUserCard({
  * - 全局共用一个「秒级心跳」更省资源，但会让所有卡片无差别重渲染；这里按需
  *   启停，定时器数量最多等于同时运行的工具数（通常 1~2 个），成本可忽略。
  * - 冻结时以工具真实的 `duration_ms` 为准（若可得），比定时器误差更可信。
+ *
+ * v1.0.439：改为**只有超过 3 秒还没完成**才显示用时。
+ *   3 秒内完成的工具占绝大多数（读文件、列目录、grep…），给它们都挂一个
+ *   「已用 Ns」是纯噪音：既占横向空间，又让眼睛在快速滚动的对话里不断被数字
+ *   勾住。真正需要计时的是那种卡住、让人怀疑是不是死了的调用。
+ *   实现上未达阈值前**不写 state**，因此短耗时工具连每秒重渲染都不会触发 ——
+ *   省掉的是渲染开销，而不只是视觉噪音。
  */
+const ELAPSED_VISIBLE_THRESHOLD_SEC = 3;
+
 function useElapsedSeconds(
   startedAt: number | undefined,
   active: boolean,
@@ -1536,15 +1545,20 @@ function useElapsedSeconds(
       setSecs(frozenMs !== undefined ? Math.max(0, Math.round(frozenMs / 1000)) : undefined);
       return;
     }
+    // v1.0.439：未达阈值前不写入 state —— 短耗时工具因此完全不会触发重渲染
     const tick = () => {
-      setSecs(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+      const s = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+      if (s >= ELAPSED_VISIBLE_THRESHOLD_SEC) {
+        setSecs(s);
+      }
     };
-    tick(); // 立即显示 0s，避免首帧空白
+    tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
   }, [startedAt, active, frozenMs]);
 
-  return secs;
+  // v1.0.439：未达阈值一律不显示（含冻结态的短耗时工具）
+  return secs !== undefined && secs >= ELAPSED_VISIBLE_THRESHOLD_SEC ? secs : undefined;
 }
 
 /**

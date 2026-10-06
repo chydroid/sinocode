@@ -646,64 +646,6 @@ impl ToolRegistry {
         // ── 后台命令管理工具 ──
         self.register(
             Tool::new(
-                "check_command",
-                "查询后台命令的运行状态与输出。",
-                ToolCategory::Command,
-                RiskLevel::Low,
-            )
-            .with_parallelizable(true) // 只读，可并发
-            .with_timeout(30)
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer", "description": "后台进程 ID（run_command 返回）"}
-                },
-                "required": ["id"]
-            }))
-            .with_system_prompt_snippet("查询后台命令状态/输出：对 run_command 返回的后台进程按 id 轮询")
-            .with_usage_guidelines([
-                "仅在 run_command 以 run_in_background 启动或超时转后台后使用；进程结束后输出仍可读取一次"
-            ]),
-        )?;
-
-        self.register(
-            Tool::new(
-                "list_background_commands",
-                "列出当前所有后台命令的运行状态（进程 ID、命令、运行时长或退出码）。",
-                ToolCategory::Command,
-                RiskLevel::Low,
-            )
-            .with_parallelizable(true) // 只读，可并发
-            .with_timeout(30)
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {}
-            })),
-        )?;
-
-        self.register(
-            Tool::new(
-                "kill_background_command",
-                "终止指定的后台命令进程。",
-                ToolCategory::Command,
-                RiskLevel::Medium,
-            )
-            .with_parallelizable(false) // 有副作用，需串行
-            .with_timeout(30)
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "id": {"type": "integer", "description": "要终止的后台进程 ID"}
-                },
-                "required": ["id"]
-            }))
-            .with_system_prompt_snippet(
-                "主动终止本会话启动的后台命令（进程 ID 来自 run_command 返回）",
-            ),
-        )?;
-
-        self.register(
-            Tool::new(
                 "web_search",
                 "搜索互联网内容。国内自动优先 Bing，失败降级 DuckDuckGo。",
                 ToolCategory::Network,
@@ -962,6 +904,134 @@ impl Default for ToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 取注册表中对 LLM 可见的工具名（排序后），便于与人肉清单比对。
+    fn visible_names(registry: &ToolRegistry) -> Vec<String> {
+        let mut names: Vec<String> = registry
+            .visible_to_llm()
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// v1.0.439：内置工具清单护栏（核心集，无条件注册）。
+    ///
+    /// 背景：工具数量历史上从 14 → 99 → 13 → 17，**每次变动都没有显式确认**，
+    /// 用户察觉时已经「莫名多出好几个」。99 个那会儿模型挑工具本身就是负担；
+    /// 反过来，v1.0.405 精简时又把 `delete_file`/`move_file` 一并砍掉，
+    /// 至今没有替代 —— 属于「无声的能力缺口」。
+    ///
+    /// 内置工具分三层，这里钉死的是最外层（所有入口都会有）：
+    ///   核心集 11 个（本测试）
+    ///   + 会话集 2 个（register_session_tools，仅 GUI）
+    ///   + 子代理 1 个（register_subagent_tools，仅 GUI 且已注入管理器）
+    ///   = GUI 全开 14 个，CLI/headless 11 个。
+    ///
+    /// v1.0.439：移除 check_command / list_background_commands /
+    /// kill_background_command —— 后台命令启动回执已给出 OS PID 与日志路径，
+    /// 「查状态 / 终止」用 taskkill、ps、read_file 即可，不必占三个工具位。
+    ///
+    /// 目的不是禁止增删，而是禁止**悄悄**增删：任何人改动数量都会让测试变红，
+    /// 逼他打开这个文件想清楚「为什么」，再同步更新清单与 CHANGELOG。
+    #[test]
+    fn core_builtin_tool_inventory_is_frozen() {
+        let registry = ToolRegistry::new();
+        registry.register_builtin_tools().expect("注册内置工具失败");
+
+        let names = visible_names(&registry);
+        let expected = vec![
+            "edit_file",
+            "list_directory",
+            "read_file",
+            "read_tool_result",
+            "run_command",
+            "script",
+            "search_files",
+            "todo_write",
+            "web_fetch",
+            "web_search",
+            "write_file",
+        ];
+
+        assert_eq!(
+            names, expected,
+            "核心内置工具清单发生变化（当前 {} 个，期望 {} 个）。\n\
+             若为有意增删：同步更新本清单并在 CHANGELOG 写明理由。\n\
+             若无意：查 register_builtin_tools 是否有工具被误注册/误删除。\n\
+             当前实际: {:?}",
+            names.len(),
+            expected.len(),
+            names
+        );
+    }
+
+    /// v1.0.439：GUI 全开时的完整清单（核心 11 + 会话 2 + 子代理 1 = 14）。
+    ///
+    /// 这层单独钉死，是因为「按需注册」的工具最容易悄悄变化 ——
+    /// 改 GUI 接线时顺手多注册一个，CLI 侧完全无感。
+    #[test]
+    fn gui_full_tool_inventory_is_frozen() {
+        let registry = ToolRegistry::new();
+        registry.register_builtin_tools().expect("注册内置工具失败");
+        registry
+            .register_session_tools()
+            .expect("注册会话工具失败");
+        registry
+            .register_subagent_tools()
+            .expect("注册子代理工具失败");
+
+        let names = visible_names(&registry);
+        let expected = vec![
+            "edit_file",
+            "list_directory",
+            "list_sessions",
+            "read_file",
+            "read_session_history",
+            "read_tool_result",
+            "run_command",
+            "run_subagents_parallel",
+            "script",
+            "search_files",
+            "todo_write",
+            "web_fetch",
+            "web_search",
+            "write_file",
+        ];
+
+        assert_eq!(
+            names, expected,
+            "GUI 全开清单发生变化（当前 {} 个，期望 {} 个）。\n\
+             注意按需注册层（register_session_tools / register_subagent_tools）\n\
+             的增删在 CLI 侧不会暴露，务必同步更新本清单与 CHANGELOG。\n\
+             当前实际: {:?}",
+            names.len(),
+            expected.len(),
+            names
+        );
+    }
+
+    /// v1.0.439：会话工具不得进核心集。
+    ///
+    /// list_sessions / read_session_history 依赖 GUI 注入的
+    /// SessionHistorySearcher，CLI 未接线时调用必然报「搜索器未初始化」。
+    /// 若有人图省事把它们挪进 register_builtin_tools，CLI 上就会多出两个
+    /// 注定失败的工具 —— 模型会去调，然后拿到错误。这里显式拦住。
+    #[test]
+    fn session_tools_stay_out_of_core_set() {
+        let registry = ToolRegistry::new();
+        registry.register_builtin_tools().expect("注册内置工具失败");
+        let names = visible_names(&registry);
+        assert!(
+            !names.contains(&"list_sessions".to_string()),
+            "list_sessions 必须按需注册，不能进核心集（CLI 未接线，注册即必败）"
+        );
+        assert!(
+            !names.contains(&"read_session_history".to_string()),
+            "read_session_history 必须按需注册，不能进核心集（CLI 未接线，注册即必败）"
+        );
+    }
 
     #[test]
     fn test_infer_mcp_tool_risk_heuristic() {

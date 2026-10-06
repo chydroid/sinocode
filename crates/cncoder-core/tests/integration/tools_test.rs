@@ -176,7 +176,13 @@ async fn test_search_files_invalid_regex() {
 ///   仅入口注入 SubagentManager 时加载——GUI 与 CLI 已接线，server/headless
 ///   手写循环无拦截层未接线，tools crate 内是"未初始化即失败"存根，注册即必败）。
 ///
-/// v1.0.431：默认集现为 **14 个**（上述 13 个 + script）。script 注册在
+/// v1.0.439：移除 check_command / list_background_commands / kill_background_command
+///   三个后台命令管理工具，默认集降为 **11 个**。判据：操作系统自带命令能方便
+///   替代的能力不占工具位 —— 后台启动回执现已给出 OS PID（可 taskkill / kill）
+///   与日志路径（可 read_file 查进度），原先唯一的真实缺口（拿不到 PID、读不到
+///   内存中的输出）已补上，三工具因此不再必要。
+///
+/// v1.0.431：默认集曾为 **14 个**（上述 13 个 + script）。script 注册在
 /// register_builtin_tools 末尾（registry.rs `build_tool()`），此前多轮回归
 /// 集成测试的期望值停在 13 未同步，导致本测试长期悬红——守门点本身没错，
 /// 是口径过期。下方 expected 清单已把 script 纳入，防止它重演
@@ -186,7 +192,7 @@ fn test_all_builtin_tools_registered() {
     let registry = ToolRegistry::default();
     let tools = registry.all();
 
-    assert_eq!(tools.len(), 14, "内置工具应为 14 个，实际 {}", tools.len());
+    assert_eq!(tools.len(), 11, "内置工具应为 11 个，实际 {}", tools.len());
 
     // 验证关键工具存在
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
@@ -202,9 +208,6 @@ fn test_all_builtin_tools_registered() {
         "web_fetch",
         "todo_write",
         // v1.0.405：后台命令管理工具补注册（run_command 后台工作流闭环）
-        "check_command",
-        "list_background_commands",
-        "kill_background_command",
         // v1.0.431：script 须在默认注册表中。它历史上出过一次「代码已写、
         // 测试全绿、实际从未注册」，故此处显式守门（见 register_builtin_tools
         // 末尾 build_tool() 的注册点）。
@@ -265,24 +268,24 @@ fn test_session_tools_on_demand() {
     registry.register_session_tools().unwrap();
     assert!(registry.contains("list_sessions"));
     assert!(registry.contains("read_session_history"));
-    assert_eq!(registry.count(), 16, "14 个默认工具 + 2 个会话历史工具");
+    assert_eq!(registry.count(), 13, "11 个默认工具 + 2 个会话历史工具");
 
     // 幂等：重复调用不报错、不重复计数
     registry.register_session_tools().unwrap();
-    assert_eq!(registry.count(), 16);
+    assert_eq!(registry.count(), 13);
 
     // 子代理工具独立按需注册（GUI/CLI 在 SubagentManager 就绪时调用）
     registry.register_subagent_tools().unwrap();
     assert!(registry.contains("run_subagents_parallel"));
     assert_eq!(
         registry.count(),
-        17,
-        "14 个默认工具 + 2 个会话历史工具 + 1 个子代理工具"
+        14,
+        "11 个默认工具 + 2 个会话历史工具 + 1 个子代理工具"
     );
 
     // 幂等
     registry.register_subagent_tools().unwrap();
-    assert_eq!(registry.count(), 17);
+    assert_eq!(registry.count(), 14);
 }
 
 /// 测试工具按分类查询

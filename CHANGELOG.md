@@ -1,3 +1,95 @@
+## [1.0.439] — 2026-10-07
+
+### 工具卡片计时降噪 + 构建产物回收站守护
+
+#### 一、只有超过 3 秒还未完成的工具调用才显示用时
+
+此前每个工具卡片都会挂一个「已用 Ns」。但 3 秒内完成的调用占绝大多数
+（读文件、列目录、grep…），给它们都标数字是纯噪音：占横向空间，且让眼睛在
+快速滚动的对话里不断被数字勾住。真正需要计时的是那种卡住、让人怀疑是不是
+死了的调用。
+
+实现上不只是「显示时过滤」：未达阈值前根本不写 state（`ChatPanel.tsx` 的
+`useElapsedSeconds`），因此短耗时工具完全不会触发每秒重渲染 —— 省掉的是
+渲染开销，而不只是视觉噪音。冻结态同理，真实耗时不足 3 秒的一律不显示。
+
+#### 二、内置工具精简：17 → 14（核心 11 + 按需 3）
+
+判据（用户原则）：**操作系统自带命令能方便替代的能力，就不占内置工具位。**
+
+据此移除 3 个后台命令管理工具 —— `check_command` / `list_background_commands` /
+`kill_background_command`。它们原先能做而系统命令做不到的只有两件事，
+本次已把缺口补齐，故不再必要：
+
+| 原工具做的事 | 原先为什么必须内置 | v1.0.439 怎么解决 |
+| --- | --- | --- |
+| 查后台输出 | 输出只在内存缓冲，OS 读不到 | 输出同时落盘到 `.cncoder/background/bg-<id>.log`（该目录已被 gitignore），用 read_file 读 |
+| 终止后台进程 | 拿不到 OS PID | 回执直接给出 PID；进程启动已 setsid 自成会话（pgid == pid），Unix 用 `kill -TERM -<pid>` 整组终止，Windows 用 `taskkill /PID <pid> /T` |
+| 列全部后台命令 | 只有内部有登记表 | 启动时已知 PID，用 tasklist / ps 即可，无需专门工具 |
+
+顺带修掉两个真实缺陷：
+
+1. **后台输出超 1MB 会丢掉开头**（内存缓冲截断，只保留最新部分）。落盘后不再受限。
+2. **两处提示指向不存在的工具** —— run_command 超时转后台的回执写着
+   「使用 check_command 工具查询后续输出，或 kill_background_command 终止」。
+   这类断链提示会引导模型反复调用一个不存在的工具（与 v1.0.437 修的是同一类问题）。
+   已改为直接给出 PID 与日志路径。
+
+另补一处：`list_background_commands` 原本**顺带**承担了「回收已结束进程」的职责，
+移除后若不补，后台进程表会一直累积已退出的条目（持有 Child 句柄与输出缓冲）。
+已在每次启动新后台命令时回收一次。
+
+内部接口 `check_background_process` / `kill_background_process` /
+`list_background_processes` 保留 —— cncoder-core 的后台看门狗（agent.rs）
+仍在使用，「非法 ID 不得 panic、原因必须可判定」的测试也改为从内部接口进入。
+
+**清单（v1.0.439 起）**
+
+```
+核心集 11（无条件注册，GUI / CLI / headless 都有）
+  read_file  write_file  edit_file  search_files  list_directory
+  run_command  read_tool_result  web_search  web_fetch  todo_write  script
+
+会话集 2（register_session_tools，仅 GUI 注入了 SessionHistorySearcher）
+  list_sessions  read_session_history
+
+子代理 1（register_subagent_tools，仅 GUI 且已注入 SubagentManager）
+  run_subagents_parallel
+```
+
+`write_file` 自 v0.1.0-alpha 起就在，从未新增、也从未与 `edit_file` 合并 ——
+两者语义不同（整文件覆写 vs 按唯一锚点做局部替换），主流编码 Agent 均分开保留。
+（`delete_file` / `move_file` 则是 v1.0.405 精简时**直接删除**的，不是合并进
+write_file；按同一原则本次不恢复，删改走 run_command。）
+
+数量演变：14（v0.1.0）→ 99（2026-09-11 失控）→ 13（v1.0.405 精简）→ 17 → **14（现在）**。
+
+**新增清单护栏测试**（registry.rs）：把核心集 11 与 GUI 全开 14 分别钉死，
+并断言会话工具不得进核心集（CLI 未接线，注册即必败）。目的不是禁止增删，
+而是禁止**悄悄**增删 —— 历史上每次数量变化都没有显式确认，用户察觉时已经
+「莫名多出好几个」。今后任何人改动数量都会让测试变红，必须先同步清单与理由。
+
+#### 三、构建产物不再静默搬进回收站
+
+构建脚本内的删除本来就走 `lib\Permanently.ps1`（.NET 删除，不经回收站）。
+但构建链上的第三方程序（cargo 自身清理旧产物、npm/vite、NSIS）不受我们控制，
+实测某些受管环境会把**任意**删除重定向到回收站 —— 此时磁盘一点没释放，
+只是把垃圾搬了个地方（历史实测 6 天累计 262.63 GB / 523,675 条）。
+
+因此加了两道措施：
+
+1. `build.ps1` 在构建前后各采样一次回收站条目数，增量超 200 条即明确告警，
+   提示用户真去清空 —— 把「静默搬垃圾」变成「看得见的告警」。只统计顶层
+   条目（每删除一项 = 1 个 `$I` + 1 个 `$R`），不在数万条目上递归。
+2. 新增 `scripts/Clear-RecycleBin.ps1`：用 .NET 直接删除 `$I`/`$R` 条目，
+   真释放磁盘簇。支持 `-Drive E` 指定盘符、默认 dry-run、`-AllUsers` 才动
+   其他账户的条目。自带 `Clear-RecycleBin` cmdlet 会弹确认框且无法只清单盘。
+
+顺带清掉了 `integration_test_skill.ps1` / `publish_gitee.ps1` 里残留的
+`Remove-Item`（虽然不在主构建路径上，但同样是「搬进回收站」的隐患）。
+
+---
+
 ## [1.0.438] — 2026-10-06
 
 ### 沙箱外文件读写授权 + 对话历史按项目隔离
