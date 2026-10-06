@@ -1842,3 +1842,50 @@ async fn grep_lines_stays_strict_when_script_approved() {
 // 该修复的正确性依据是代码走查：`.ok()?` → `None` 的唯一触发条件
 // 就是 `duration_since` 对负值返回 Err，改用 `unwrap_or(0)` 即消除。
 
+
+// ============================================================================
+// v1.0.437：script 在**真实生产注册表**下的端到端验证
+// ============================================================================
+
+/// `ToolRegistry::default()` 本身即生产路径（已内置注册全部工具）。
+/// 本用例锁死一个此前无人验证过的结论：在这条真实路径上，`script`
+/// 既能被模型发现（schema 可见），也能真正执行成功。
+///
+/// 为什么必须加这条：原 `script_dispatches_to_builtin_host_not_custom_branch`
+/// 用的也是 default 注册表，但它只断言「错误信息不含『未配置 command』」——
+/// 一旦 `script` 根本没注册，`ToolNotFound` 同样满足该断言，测试会假通过。
+/// 换言之，那条测试无法区分「执行成功」与「压根没注册」。
+#[tokio::test(flavor = "multi_thread")]
+async fn script_is_discoverable_and_runnable_in_production_registry() {
+    let registry = Arc::new(ToolRegistry::default());
+    let names = registry.names();
+    assert!(
+        names.iter().any(|n| n == "script"),
+        "生产注册表里必须有 script，否则模型看不到该能力"
+    );
+    // schema 必须对模型可见（hidden_from_llm 的工具模型拿不到）
+    let tool = registry.get("script").expect("script 应已注册");
+    assert!(
+        !tool.hidden_from_llm,
+        "script 不得对模型隐藏，否则等于没有该工具"
+    );
+    // 分类必须是 Command 而非 Custom：Custom 会落进自定义工具分支，
+    // 取不到 custom_command 而 0ms 秒失败「未配置 command」（1.0.434 事故）
+    assert!(
+        !matches!(tool.category, ToolCategory::Custom(_)),
+        "script 归类不得为 Custom（那是自定义工具分支的判据），实际: {:?}",
+        tool.category
+    );
+    // 执行必须真正成功，而不只是「没落到自定义分支」
+    let ex = Arc::new(ToolExecutor::new(registry, ctx()));
+    let r = ex
+        .execute("script", &json!({ "code": "sink.text(\"real-ok\");" }))
+        .await
+        .expect("生产路径下 script 应能执行");
+    assert!(r.success, "生产路径下 script 执行失败: {:?}", r.error);
+    assert!(
+        r.content.as_deref().unwrap_or_default().contains("real-ok"),
+        "应拿到脚本输出，实际: {:?}",
+        r.content
+    );
+}

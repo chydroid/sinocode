@@ -826,6 +826,16 @@ pub fn readonly_subagent_toolset() -> Vec<String> {
         // 会话历史
         "list_sessions",
         "read_session_history",
+        // v1.0.437：受限脚本执行器。
+        //
+        // 为什么只读代理也需要它：`tools.grep_lines` 能在沙箱内流式扫描大文件
+        // 只回摘要，是子代理做「扫遍整个目录树找线索」这类任务最省上下文的手段 ——
+        // 而这恰恰是子代理（而非主代理）的主要工作形态。
+        // 此前只读工具集里没有它，导致子代理面对大文件只能整篇 read_file 搬进上下文。
+        //
+        // 安全边界不变：script 内部调用仍走同一套 `is_tool_allowed` 白名单
+        // 与权限检查（host.rs 的 execute_script），且禁止递归调用自身。
+        "script",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -2671,6 +2681,37 @@ impl SubagentManager {
 
                 // 工具过滤：检查是否在允许列表中
                 self.check_tool_allowed(config, &tool_name)?;
+
+                // v1.0.437 安全：执行 `script` 前把本子代理的工具白名单写入共享
+                // ToolContext，使脚本内部的 `tools.invoke(name, ...)` 也受同一
+                // 白名单约束。
+                //
+                // 为什么必须做：脚本内部调用原先只查全局注册表 + hidden_from_llm，
+                // **不查** config.allowed_tools —— 只读（explore）子代理能借
+                // `tools.invoke("write_file", ...)` 越权写入，绕过子代理隔离。
+                // 这是权限提升漏洞，不是「顺手收紧」。
+                if tool_name == cncoder_tools::script::host::SCRIPT_TOOL_NAME {
+                    // 允许列表 + 黑板工具（黑板是子代理专有、不受 allowed_tools 限制）
+                    let mut effective = config.allowed_tools.clone().unwrap_or_default();
+                    effective.push("blackboard_read".to_string());
+                    effective.push("blackboard_write".to_string());
+                    if effective.is_empty() {
+                        // allowed_tools = None 意为「不限制」，此时传 None 保持原语义
+                        *self
+                            .executor
+                            .context()
+                            .caller_tool_allowlist
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                    } else {
+                        *self
+                            .executor
+                            .context()
+                            .caller_tool_allowlist
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(effective);
+                    }
+                }
 
                 debug!("子代理 [{}] 执行工具: {}", id, tool_name);
 

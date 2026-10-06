@@ -1459,6 +1459,17 @@ pub enum ApprovalDecision {
     Approved,
     /// 批准本次及后续同类操作（不再弹出审批提示）
     ApprovedAll,
+    /// v1.0.437：批准并把**指定路径模式**加入白名单。
+    ///
+    /// 为什么需要独立变体：既有的 `ApprovedAll` 粒度是**工具名**——
+    /// 用户点「加入白名单」放行 `read_file` 后，该工具触及的所有路径都开绿灯。
+    /// 但用户真正想表达的往往是「就放行这个文件/这个目录」。
+    /// 本变体携带用户确认过的路径模式（`E:/proj/.env`、`E:/proj/**`），
+    /// 由执行器做路径级匹配，授权范围与用户意图一致。
+    ApprovedWithPath {
+        /// 用户确认的路径模式（可含 `**`）
+        path_pattern: String,
+    },
     /// 拒绝执行
     Rejected {
         /// 拒绝原因
@@ -3665,6 +3676,27 @@ enum FinalizeOutcome {
     LimitReached,
 }
 
+/// v1.0.437：判断一条权限拒绝原因是否属于「必须由用户授权、模型无法自救」。
+///
+/// 背景：全权（full）权限模式下，Agent 原本对**所有**权限拒绝一律静默处理成
+/// 普通错误反馈给模型（不弹窗）。这对沙箱策略类拒绝是对的 —— 用户已授权一切，
+/// 再问没有意义。但对**操作系统层面**的拒绝访问（文件 ACL、UAC 提升过的文件、
+/// 其他用户拥有的目录）是错的：模型无论重试还是换工具都不可能成功，
+/// 唯一出路是用户在系统层面给权限，或把该路径加入白名单。
+///
+/// 判据取自执行器 `file_io_error` 生成的固定文案（见该函数注释）——
+/// 用结构化前缀而非模糊关键词匹配，避免把「路径不在允许范围内」这类
+/// 沙箱策略拒绝误判成需用户授权。
+fn requires_user_grant(reason: &str) -> bool {
+    // 执行器在检测到 OS 拒绝访问时统一带上此前缀
+    const OS_DENIED_MARKER: &str = "权限不足（系统拒绝访问）";
+    if reason.contains(OS_DENIED_MARKER) {
+        return true;
+    }
+    // 兜底：覆盖沙箱/路径解析层直接产出的原生英文/中文拒绝文案
+    reason.contains("拒绝访问") || reason.contains("Access is denied")
+}
+
 /// 从待审批工具调用中提取命令文本（仅 run_command / bash 等命令工具）。
 ///
 /// 用户在选择"本次允许/始终允许"时，把提取到的命令写入会话级或持久化放行集，
@@ -4852,6 +4884,24 @@ impl AgentLoop {
     ///
     /// 返回 `Some(reason)` 表示操作被拦截，`None` 表示允许。
     fn check_config_protection(&self, tool_name: &str, args: &serde_json::Value) -> Option<String> {
+        // v1.0.437：完全访问（full）模式下放开受保护配置检查。
+        //
+        // 用户诉求原文：「在完全访问的情况下，不要限制对 .env 文件的访问，
+        // 不然会经常导致读取失败」。全权是用户已显式表达「我信任这个环境」的授权，
+        // 此时继续拦截只会制造摩擦（模型反复重试、瞎猜配置）。
+        //
+        // 保留项：`.git/*` 与 Agent 自身配置（`.mcp.json` / `settings.json`）**仍然保护**
+        // —— 那不是「项目的 .env」，而是 Agent 自身的运行配置与版本库元数据，
+        // 误写的代价与 .env 完全不同，不在本次放开范围内。
+        let full_permission = self
+            .executor
+            .context()
+            .permission_mode
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_str()
+            == "full";
+
         /// 受保护的模式（仅保护 Agent 自身配置，不拦截用户项目内的普通清单文件）
         const PROTECTED_PATTERNS: &[&str] = &[
             ".mcp.json",
@@ -4866,6 +4916,10 @@ impl AgentLoop {
             ".env.local",
         ];
 
+        /// v1.0.437：全权模式下额外放行的项目配置文件。
+        /// 仅限项目自身的 .env 系列，不含 Agent 配置与 .git 元数据。
+        const FULL_MODE_ALLOWED: &[&str] = &[".env", ".env.local"];
+
         /// 检查路径是否匹配受保护模式
         fn is_protected(path: &str) -> bool {
             if path.is_empty() {
@@ -4876,6 +4930,23 @@ impl AgentLoop {
             PROTECTED_PATTERNS
                 .iter()
                 .any(|p| lower.ends_with(&p.to_lowercase()))
+        }
+
+        /// v1.0.437：全权模式下的放行判定 —— 命中 FULL_MODE_ALLOWED 则不拦。
+        /// 语义是「本项目配置文件在完全访问下可写」，与 is_protected 配对使用。
+        fn allowed_in_full_mode(path: &str) -> bool {
+            let lower = path.replace('\\', "/").to_lowercase();
+            FULL_MODE_ALLOWED
+                .iter()
+                .any(|p| lower.ends_with(&p.to_lowercase()))
+        }
+
+        /// 统一入口：全权模式先看放行名单，再走通用保护判定
+        fn should_block(path: &str, full_permission: bool) -> bool {
+            if full_permission && allowed_in_full_mode(path) {
+                return false;
+            }
+            is_protected(path)
         }
 
         /// 构建拦截消息
@@ -4891,7 +4962,7 @@ impl AgentLoop {
             // 工具使用 file_path 参数
             "write_file" | "edit_file" | "delete_file" => {
                 let file_path = args.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
-                if is_protected(file_path) {
+                if should_block(file_path, full_permission) {
                     return Some(deny(file_path));
                 }
                 None
@@ -4899,7 +4970,7 @@ impl AgentLoop {
             // 工具使用 file 参数
             "multi_edit" | "insert_at_line" | "replace_lines" | "syntax_aware_edit" => {
                 let file = args.get("file").and_then(|v| v.as_str()).unwrap_or("");
-                if is_protected(file) {
+                if should_block(file, full_permission) {
                     return Some(deny(file));
                 }
                 None
@@ -4909,7 +4980,7 @@ impl AgentLoop {
                 if let Some(ops) = args.get("operations").and_then(|v| v.as_array()) {
                     for op in ops {
                         let fp = op.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
-                        if is_protected(fp) {
+                        if should_block(fp, full_permission) {
                             return Some(deny(fp));
                         }
                     }
@@ -4921,7 +4992,7 @@ impl AgentLoop {
                 if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
                     for op in edits {
                         let fp = op.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
-                        if is_protected(fp) {
+                        if should_block(fp, full_permission) {
                             return Some(deny(fp));
                         }
                     }
@@ -4935,10 +5006,10 @@ impl AgentLoop {
                     .get("destination")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                if is_protected(source) {
+                if should_block(source, full_permission) {
                     return Some(deny(source));
                 }
-                if is_protected(dest) {
+                if should_block(dest, full_permission) {
                     return Some(deny(dest));
                 }
                 None
@@ -5683,6 +5754,64 @@ impl AgentLoop {
 
     /// 保存信任工具列表到磁盘
     ///
+    /// v1.0.437：把路径白名单持久化到 `.cncoder/path_allowlist.json`。
+    ///
+    /// 与 `trusted_tools.json` 分开存储：前者是**用户逐条确认的路径模式**
+    /// （可能含敏感路径，不宜混进工具信任列表），后者是工具名。
+    /// 分开的好处是用户能分别查看与撤销。
+    async fn save_path_allowlist(&self) -> CoreResult<()> {
+        let trusted_dir = self.project_root.join(".cncoder");
+        if let Err(e) = tokio::fs::create_dir_all(&trusted_dir).await {
+            warn!("创建 .cncoder 目录失败: {}", e);
+            return Err(CoreError::IoError(e));
+        }
+        let patterns = {
+            let ctx = self.executor.context();
+            match ctx.path_allowlist.read() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            }
+        };
+        let path = trusted_dir.join("path_allowlist.json");
+        let data = serde_json::to_string_pretty(&patterns)
+            .map_err(|e| CoreError::SerializationError(e))?;
+        tokio::fs::write(&path, data)
+            .await
+            .map_err(|e| CoreError::IoError(e))?;
+        debug!("路径白名单已保存到 {:?}（{} 条）", path, patterns.len());
+        Ok(())
+    }
+
+    /// v1.0.437：启动时加载路径白名单。
+    pub async fn load_path_allowlist(&mut self) {
+        let path = self
+            .project_root
+            .join(".cncoder")
+            .join("path_allowlist.json");
+        if !path.exists() {
+            return;
+        }
+        let data = match tokio::fs::read_to_string(&path).await {
+            Ok(d) => d,
+            Err(e) => {
+                warn!("读取路径白名单失败: {}", e);
+                return;
+            }
+        };
+        let patterns: Vec<String> = match serde_json::from_str(&data) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("解析路径白名单失败（已忽略）: {}", e);
+                return;
+            }
+        };
+        let ctx = self.executor.context();
+        for p in &patterns {
+            ctx.allow_path(p);
+        }
+        info!("已加载路径白名单 {} 条", patterns.len());
+    }
+
     /// 将当前信任的工具名称列表持久化到 `.cncoder/trusted_tools.json`，
     /// 下次启动时可通过 `load_trusted_tools` 恢复。
     async fn save_trusted_tools(&self) -> CoreResult<()> {
@@ -9905,7 +10034,11 @@ impl AgentLoop {
 
                         match decision {
                             Some(ApprovalDecision::Approved)
-                            | Some(ApprovalDecision::ApprovedAll) => {
+                            | Some(ApprovalDecision::ApprovedAll)
+                            // v1.0.437：doom_loop 场景下「加入白名单某路径」同样
+                            // 表达「允许继续」，走同一批准分支即可
+                            // （路径白名单本身已在 WaitingApproval 分支写入）。
+                            | Some(ApprovalDecision::ApprovedWithPath { .. }) => {
                                 info!("用户批准 doom_loop 继续，清空循环状态");
                                 // 清空 Agent 层循环检测状态
                                 self.state.recent_tool_signatures.clear();
@@ -10142,6 +10275,60 @@ impl AgentLoop {
                                                     .write()
                                                     .unwrap_or_else(|e| e.into_inner())
                                                     .insert(cmd);
+                                            }
+                                        }
+                                    }
+                                    self.pending_permission_denied.clear();
+                                    self.handle_event(AgentEvent::UserApproved).await?;
+                                }
+                                Some(ApprovalDecision::ApprovedWithPath { path_pattern }) => {
+                                    // v1.0.437：把用户确认过的**路径模式**加入白名单。
+                                    //
+                                    // 与 `ApprovedAll` 的关键差异：**不**把工具名加入
+                                    // trusted_tools / runtime_overrides —— 那会把该工具
+                                    // 触及的所有路径一并放行，远超用户确认的范围。
+                                    // 这里只放行用户点名的那个路径（或目录）。
+                                    info!("用户批准并将路径加入白名单: {}", path_pattern);
+                                    let pattern = path_pattern.trim();
+                                    if pattern.is_empty() {
+                                        warn!("路径白名单模式为空，回退为本次允许");
+                                        // 空模式等价于 Approved：仅本次放行
+                                        let overrides =
+                                            self.executor.context().runtime_overrides.clone();
+                                        {
+                                            let mut w =
+                                                overrides.write().unwrap_or_else(|e| e.into_inner());
+                                            for tc in &self.pending_tool_calls {
+                                                let name = tc.function.name.clone();
+                                                w.insert(name.clone());
+                                                self.temp_approved_tools.insert(name);
+                                            }
+                                        }
+                                    } else {
+                                        self.executor.context().allow_path(pattern);
+                                        // 持久化到项目 .cncoder/，跨会话生效
+                                        if let Err(e) = self.save_path_allowlist().await {
+                                            warn!("保存路径白名单失败: {}", e);
+                                        }
+                                    }
+                                    // 命令类工具额外按既有机制放行命令本身
+                                    {
+                                        let mut cmds: Vec<String> = Vec::new();
+                                        for tc in &self.pending_tool_calls {
+                                            if let Some(cmd) = extract_pending_command(tc) {
+                                                cmds.push(cmd);
+                                            }
+                                        }
+                                        if !cmds.is_empty() {
+                                            let sac = self
+                                                .executor
+                                                .context()
+                                                .session_allowed_commands
+                                                .clone();
+                                            let mut w =
+                                                sac.write().unwrap_or_else(|e| e.into_inner());
+                                            for c in cmds {
+                                                w.insert(c);
                                             }
                                         }
                                     }
@@ -17800,7 +17987,6 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         // ── 权限拒绝检查 ──
         // 如果在执行过程中有工具因权限被拒（未被 step_decide 预检查捕获的），
         // 弹出权限对话框让用户选择（拒绝/加入白名单/允许），而非直接反馈错误给模型。
-        // 全权模式下跳过对话框，将权限拒绝视为普通错误反馈给模型。
         if !self.pending_permission_denied.is_empty() {
             let is_full_permission_mode = self
                 .executor
@@ -17810,9 +17996,26 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 .unwrap_or_else(|e| e.into_inner())
                 .as_str()
                 == "full";
-            if is_full_permission_mode {
-                // 全权模式：将权限拒绝工具的错误信息作为普通 tool_result 反馈给模型，
-                // 不弹出权限对话框。先 drain 收集（避免可变借用与事件发送冲突）。
+
+            // v1.0.437：全权模式下**操作系统层面**的权限不足仍要弹对话框。
+            //
+            // 为什么不能一律静默：全权只解除了「沙箱策略」的限制，解不开
+            // **文件系统 ACL**（受保护目录、UAC 提升过的文件、其他用户拥有的文件）。
+            // 那种情况下模型无论重试还是换工具都不可能成功 —— 唯一出路是
+            // 让用户在系统层面给权限，或把该路径加入白名单。
+            //
+            // 判据：执行器把这类错误标记了 `is_os_denied` 语义（见下方
+            // `requires_user_grant`）。纯沙箱策略拒绝（受保护文件、路径越界）
+            // 在全权下已无意义（v1.0.437 已放开 .env），继续静默即可。
+            let os_denied: Vec<(ToolCall, String)> = self
+                .pending_permission_denied
+                .iter()
+                .filter(|(_, reason)| requires_user_grant(reason))
+                .map(|(tc, r)| (tc.clone(), r.clone()))
+                .collect();
+
+            if is_full_permission_mode && os_denied.is_empty() {
+                // 全权模式且无「需用户授权」项：按普通错误反馈，不打扰用户。
                 let drained_denied: Vec<(ToolCall, String)> =
                     self.pending_permission_denied.drain(..).collect();
                 for (tc, reason) in drained_denied {
@@ -17835,6 +18038,17 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 self.pending_rejected_ids.clear();
                 self.handle_event(AgentEvent::ToolExecutionComplete).await?;
                 return Ok(());
+            }
+            if is_full_permission_mode {
+                // v1.0.437：全权模式但存在「操作系统拒绝访问」——
+                // 用户已授权沙箱层面的一切，仍需要一次系统级授权。
+                // 只把这类留进 pending_permission_denied 走弹窗，
+                // 其余（沙箱策略类）就地终结，避免弹窗里混入无需决策的条目。
+                info!(
+                    "全权模式下检测到系统级权限不足（{} 项），仍发起权限请求",
+                    os_denied.len()
+                );
+                self.pending_permission_denied = os_denied;
             }
             let permission_infos: Vec<(String, String, String)> = self
                 .pending_permission_denied
@@ -30228,6 +30442,52 @@ mod tests {
             Some(String::new()),
             "空串应原样透传，保持与 thinking 一致的语义"
         );
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // v1.0.437 回归：全权模式下「系统级拒绝访问」必须仍发起权限请求
+    //
+    // 用户诉求：「读文件如果遇到权限不足，不能是读取失败，应立即发起权限请求」。
+    // 全权（full）只解除了沙箱策略限制，解不开文件系统 ACL —— 那种情况下
+    // 模型无论重试还是换工具都不可能成功，唯一出路是用户授权。
+    // 判据函数若误判，就会退回「静默当普通错误」的老行为。
+    // ══════════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn os_denied_reason_requires_user_grant() {
+        // 执行器 file_io_error 生成的固定文案
+        let reason = "读取文件 E:/secret/a.txt 失败：权限不足（系统拒绝访问）。\
+                      请在权限对话框中选择「允许」或「加入白名单」后重试；\
+                      若确认是系统级 ACL 限制，需在操作系统层面授予当前用户访问权限。";
+        assert!(
+            requires_user_grant(reason),
+            "系统级拒绝访问必须触发权限请求（v1.0.437）"
+        );
+    }
+
+    #[test]
+    fn sandbox_policy_denial_does_not_require_user_grant() {
+        // 沙箱策略类拒绝：全权下已无意义（.env 已放开），继续静默，
+        // 避免给用户弹一堆无需决策的窗
+        for reason in [
+            "访问受保护文件被拒绝: .env",
+            "绝对路径不在项目根目录内: D:/x.txt",
+            "路径遍历不允许: ../secret",
+            "路径遍历不允许: subdir/../../outside.txt",
+        ] {
+            assert!(
+                !requires_user_grant(reason),
+                "沙箱策略类拒绝不应触发权限请求（会造成骚扰），实际: {}",
+                reason
+            );
+        }
+    }
+
+    #[test]
+    fn english_denial_wording_is_recognized() {
+        // 兜底判据：覆盖未归类到 PermissionDenied 的本地化文案
+        assert!(requires_user_grant("打开文件失败: Access is denied"));
+        assert!(requires_user_grant("打开文件失败: 拒绝访问"));
     }
 }
 

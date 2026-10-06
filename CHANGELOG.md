@@ -1,3 +1,104 @@
+## [1.0.437] — 2026-10-06
+
+### script 工具可用性、.env 访问、权限请求路径白名单
+
+#### 一、script 工具：诊断结论是「已修好，但测试是假通过」
+
+用户报告 script 失败。取证 `session_202610052101348290000.json`（10-05 22:58）
+找到唯一一次失败：
+
+```
+自定义工具 'script' 未配置 command
+```
+
+根因是 `build_tool` 把分类填成了 `ToolCategory::Custom("script")`，而执行器的
+自定义工具分支只认 `Custom(_)` 分类、随后必然取 `custom_command` —— 内置工具
+没有它，于是**每次调用都 0ms 秒失败**。该缺陷自 `9082b57` 引入起就存在，
+即「script 从未真正执行过」。v1.0.434 已修分类并加了回归测试。
+
+但本轮追查发现两个**新问题**：
+
+1. **原有测试是假通过**。`script_dispatches_to_builtin_host_not_custom_branch`
+   只断言「错误信息不含『未配置 command』」—— 而「工具根本没注册」返回的
+   `ToolNotFound` 同样满足该断言，测试照样绿。本次补
+   `script_is_discoverable_and_runnable_in_production_registry`，
+   在**生产注册表**上断言「已注册 + schema 可见 + 分类非 Custom + 执行成功」，
+   才真正锁住这条链路。
+
+2. **子代理无法使用 script**。`readonly_subagent_toolset()` 不含它，而
+   `tools.grep_lines` 沙箱内流式扫描大文件恰恰是子代理最需要的省上下文手段
+   （此前子代理面对大文件只能整篇 read_file 搬进上下文）。已加入只读工具集。
+
+由此引出并修复一个**权限提升漏洞**：`is_tool_allowed` 原先只查全局注册表 +
+`hidden_from_llm`，**不查**子代理的 `allowed_tools`。一旦把 script 放进只读
+子代理的工具集，它就能 `tools.invoke("write_file", ...)` 越权写入，绕过子代理
+隔离。修复：新增 `ToolContext.caller_tool_allowlist`，子代理执行 script 前写入
+自身工具集，`is_tool_allowed` 改为「全局可见 **且** 在调用方白名单内」两道判据。
+
+> 关于「为什么不给 script 合并进 run_command」：两者本质不同。`run_command`
+> 起子进程跑 shell，省不了上下文；`script` 在沙箱内编排其他工具
+> （`tools.invoke` / `tools.grep_lines` / `sink.text`），省的是 token ——
+> 大文件在脚本内扫描，只把摘要回给模型。这个能力无法由 run_command 承载。
+
+#### 二、完全访问模式下放开 .env
+
+`.env` 在默认 `protected_files` 里，读取会被「访问受保护文件被拒绝」拦掉。
+用户反馈「完全访问下不要限制对 .env 的访问，不然会经常导致读取失败」——
+排查配置、核对环境变量是极常见的只读操作，被拦后模型只能反复重试或瞎猜。
+
+原先受保护文件检查散落**三处**复制粘贴（`executor.rs` 的
+`check_path_permission` 与 `resolve_path` 两个分支）。本次统一抽成
+`is_protected_file_hit(permission_mode_full, protected_files, relative)`：
+
+- `permission_mode == "full"` → 放行；
+- `recommended` / `restricted` → **保持拦截**（安全策略的一部分，不动）；
+- 路径遍历（`..`）与绝对路径越界是另一套检查，**全权下也不放开**。
+
+`check_config_protection` 侧的写保护同步处理，但只放行 `.env` / `.env.local`：
+`.git/*` 与 Agent 自身配置（`.mcp.json` / `settings.json`）**仍然保护** ——
+那不是项目的 .env，误写代价完全不同。
+
+#### 三、权限不足立即发起权限请求（原实现根本不会弹窗）
+
+用户诉求：「读文件遇到权限不足，不能是读取失败，应立即发起权限请求」。追查发现
+两个断链：
+
+1. **OS 级权限不足根本没被归类**。所有文件 IO 错误一律走 `ToolError::ExecutionFailed`，
+   而权限对话框只由 `ToolError::PermissionDenied` 触发 —— 所以对话框**永远不会弹**。
+   修复：新增 `is_permission_denied_io` + `file_io_error`，read_file / write_file /
+   edit_file 的 IO 错误在权限不足时改返回 `PermissionDenied`。
+   判据用「kind == PermissionDenied **或** 文本含拒绝访问/Access is denied」，
+   覆盖 Windows 上未被正确归类的本地化文案。
+
+2. **全权模式下对所有拒绝都静默**。Agent 原本在 full 模式下一律不弹窗。
+   但 full 只解除了**沙箱策略**，解不开**文件系统 ACL** —— 那种情况下模型无论
+   重试还是换工具都不可能成功。修复：新增 `requires_user_grant` 判据，仅当
+   拒绝原因属于 OS 级（带固定 marker）时才在 full 模式下仍弹窗；
+   沙箱策略类继续静默，避免弹一堆无需决策的窗。
+
+#### 四、白名单按路径授权（替代按工具名）
+
+原「加入白名单」的实现粒度是**工具名** —— 放行 `read_file` 等于对该工具触及的
+**所有**路径开绿灯，远超用户意图。用户明确要求专门处理。
+
+- 新增 `ToolContext.path_allowlist` 与 `ApprovalDecision::ApprovedWithPath`；
+- 匹配语义：完全相等 / `目录/**` 前缀 / `*.env` 后缀 / `**` 全放行；
+- **边界安全**：无通配符时按路径分隔符边界比较，`E:/proj` 不得放行
+  `E:/project-x/.env`。误放行比不放行危险得多。
+- GUI 新增 `PermissionApprovalCard`：「加入白名单」展开路径输入框并预填从
+  工具参数解析出的目标路径；留空确认则退回旧的工具名白名单（保留原行为）。
+- 持久化到 `.cncoder/path_allowlist.json`，与 `trusted_tools.json` 分开存放，
+  便于用户分别查看与撤销。
+
+#### 测试
+
+core 1959 + tools 511 全通过，新增 22 个（Rust 15 / 前端 7）。
+其中子代理隔离的 3 个测试**刻意用生产注册表**（`ToolRegistry::default()`），
+而非测试自建的空注册表 —— 否则「工具不存在」同样会让断言通过，测不出白名单
+是否真的生效。
+
+---
+
 ## [1.0.436] — 2026-10-06
 
 ### 子代理执行反馈缺失 / 秒数 / 误判中断 / 思考输出不可见（四项修复）

@@ -641,9 +641,21 @@ export function useAgent() {
     }
   }, []);
 
-  const submitApproval = useCallback(async (approved: boolean, reason?: string, approveAll?: boolean) => {
+  const submitApproval = useCallback(async (
+    approved: boolean,
+    reason?: string,
+    approveAll?: boolean,
+    pathPattern?: string
+  ) => {
     try {
-      await invoke("submit_approval", { approved, reason: reason || null, approveAll: approveAll || null });
+      await invoke("submit_approval", {
+        approved,
+        reason: reason || null,
+        approveAll: approveAll || null,
+        // v1.0.437：路径白名单模式。传入后按路径粒度授权，
+        // 而非「整个工具名」放行（后者会连带放开该工具触及的所有路径）。
+        pathPattern: pathPattern || null,
+      });
     } catch (e) {
       console.error("提交审批失败:", e);
       toast("error", `提交审批失败: ${e}`);

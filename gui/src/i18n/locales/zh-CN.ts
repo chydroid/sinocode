@@ -133,6 +133,11 @@ const zhCN = {
   "chat.approval.title": "需要审批的操作：",
   "chat.approval.approve": "允许",
   "chat.approval.whitelist": "加入白名单",
+  // v1.0.437：白名单改为按路径模式授权
+  "chat.approval.path_pattern_label": "授权范围（留空则对该工具永久放行）",
+  "chat.approval.path_pattern_hint": "支持：具体文件（E:/proj/.env）、目录通配（E:/proj/** 放行整个目录）、后缀匹配（*.env）。按分隔符边界匹配，不会误放行 E:/project-x。",
+  "chat.approval.confirm_whitelist": "确认加入白名单",
+  "chat.approval.cancel": "取消",
   "chat.approval.reject": "拒绝",
   "chat.approval.not_running": "Agent 未运行，无法审批",
   "chat.approval.not_running_reject": "Agent 未运行，无法拒绝",

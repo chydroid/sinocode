@@ -72,6 +72,9 @@ impl Default for McpServerRunConfig {
                 permission_rules: Default::default(),
                 protected_files: Default::default(),
                 runtime_overrides: Default::default(),
+                // v1.0.437：MCP server 入口不提供交互式授权，留空
+                path_allowlist: Default::default(),
+                caller_tool_allowlist: Default::default(),
                 current_tool_name: Default::default(),
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 stdin_request_tx: None,

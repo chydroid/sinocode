@@ -1156,6 +1156,10 @@ impl AppState {
             permission_rules: Default::default(),
             protected_files: Default::default(),
             runtime_overrides: Default::default(),
+            // v1.0.437：路径白名单（用户逐条确认，默认空）
+            path_allowlist: Default::default(),
+            // v1.0.437：调用方工具白名单（子代理隔离用，默认不限制）
+            caller_tool_allowlist: Default::default(),
             current_tool_name: Default::default(),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,
@@ -7951,6 +7955,7 @@ async fn submit_approval(
     approved: bool,
     reason: Option<String>,
     approve_all: Option<bool>,
+    path_pattern: Option<String>,
 ) -> Result<(), String> {
     // 用读锁 clone Sender，立即释放锁，避免持锁跨 await 阻塞 stop_inference/send_message
     // clone 而非 take：保留 Sender 在 state 中，使同一会话内的后续审批仍可使用
@@ -7960,7 +7965,15 @@ async fn submit_approval(
     };
     if let Some(tx) = tx {
         let decision = if approved {
-            if approve_all.unwrap_or(false) {
+            // v1.0.437：优先使用用户确认的路径模式（粒度更准）。
+            // 用户在弹窗里输入了具体路径 → 只放行该路径，而非整个工具。
+            if let Some(p) = path_pattern
+                .as_ref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                ApprovalDecision::ApprovedWithPath { path_pattern: p }
+            } else if approve_all.unwrap_or(false) {
                 ApprovalDecision::ApprovedAll
             } else {
                 ApprovalDecision::Approved

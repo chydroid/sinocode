@@ -396,6 +396,81 @@ fn nonexistent_tool_is_rejected() {
 }
 
 // ============================================================================
+// v1.0.437：子代理隔离（权限提升修复）
+//
+// 背景：`is_tool_allowed` 原先只查「全局注册表 + hidden_from_llm」，
+// **不查**子代理的 allowed_tools。只读（explore）子代理能借
+// `tools.invoke("write_file", ...)` 越权写入 —— 绕过子代理隔离，
+// 属于权限提升漏洞。
+//
+// 现改为两道判据：全局可见 **且** 在 caller_tool_allowlist 内（若设置）。
+// ============================================================================
+
+#[test]
+fn caller_allowlist_blocks_tools_outside_subagent_scope() {
+    // 用生产注册表（ToolRegistry::default() 已内置全部内置工具），
+    // 确保 write_file 等工具**确实存在于注册表** —— 否则「被拒」可能只是
+    // 因为工具不存在，测不出白名单是否真的生效。
+    let registry = Arc::new(ToolRegistry::default());
+    assert!(
+        registry.get("write_file").is_some(),
+        "前提：write_file 应在生产注册表中"
+    );
+    let ex = Arc::new(ToolExecutor::new(registry, Default::default()));
+
+    // 模拟 explore 子代理：只给只读工具
+    *ex.context().caller_tool_allowlist.write().unwrap() = Some(vec![
+        "read_file".to_string(),
+        "search_files".to_string(),
+    ]);
+
+    assert!(
+        is_tool_allowed(&ex, "read_file"),
+        "白名单内的只读工具应放行"
+    );
+    assert!(
+        !is_tool_allowed(&ex, "write_file"),
+        "只读子代理不得借 script 调 write_file（v1.0.437 权限提升修复）"
+    );
+    assert!(
+        !is_tool_allowed(&ex, "run_command"),
+        "只读子代理不得借 script 调 run_command"
+    );
+    assert!(
+        !is_tool_allowed(&ex, "edit_file"),
+        "只读子代理不得借 script 调 edit_file"
+    );
+}
+
+#[test]
+fn caller_allowlist_none_means_unrestricted() {
+    // 主代理场景：caller_tool_allowlist = None → 仅按全局注册表判定，
+    // 不因本次改动而被误伤。
+    // 注意本文件的 make_executor 只注册了 read_file / run_command / legacy_tool，
+    // 故断言用这两个真实存在的工具。
+    let ex = make_executor();
+    assert!(ex.context().caller_tool_allowlist.read().unwrap().is_none());
+    assert!(is_tool_allowed(&ex, "read_file"));
+    assert!(
+        is_tool_allowed(&ex, "run_command"),
+        "caller_tool_allowlist=None 时不应额外收窄（原语义：主代理可用全部工具）"
+    );
+}
+
+#[test]
+fn caller_allowlist_still_respects_hidden_tools() {
+    // 双道判据是「与」关系：即便在调用方白名单里，hidden 工具仍必须被拒
+    let ex = make_executor();
+    *ex.context().caller_tool_allowlist.write().unwrap() =
+        Some(vec!["legacy_tool".to_string(), "read_file".to_string()]);
+    assert!(
+        !is_tool_allowed(&ex, "legacy_tool"),
+        "调用方白名单不能把 hidden 工具「洗白」"
+    );
+    assert!(is_tool_allowed(&ex, "read_file"));
+}
+
+// ============================================================================
 // 输出截断
 // ============================================================================
 

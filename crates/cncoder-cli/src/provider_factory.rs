@@ -116,6 +116,10 @@ fn create_executor(
         permission_rules: load_permission_rules_with_settings(Path::new(project_dir)),
         protected_files: Default::default(),
         runtime_overrides: Default::default(),
+        // v1.0.437：调用方工具白名单（子代理隔离用，默认不限制）
+        caller_tool_allowlist: Default::default(),
+        // v1.0.437：路径白名单（用户逐条确认，默认空）
+        path_allowlist: Default::default(),
         current_tool_name: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,

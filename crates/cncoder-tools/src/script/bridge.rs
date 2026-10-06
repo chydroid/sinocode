@@ -1010,12 +1010,37 @@ fn ceil_boundary(s: &str, idx: usize) -> &str {
 /// 1. **存在性** —— 否则模型可探测未文档化的内部工具名；
 /// 2. **`hidden_from_llm`** —— 隐藏工具是「保留兼容但模型看不到」，
 ///    脚本能看到它们就等于绕过了该设计（如已废弃的 `search_content`/`git_status`）。
+/// 判断脚本是否允许调用某个工具。
+///
+/// v1.0.437 安全修复：原实现只查「全局注册表 + 未对模型隐藏」，
+/// 因此**子代理的收窄工具集形同虚设** —— explore（只读）子代理能借
+/// `tools.invoke("write_file", ...)` 越权写入，等于绕过子代理隔离。
+///
+/// 现改为两道判据（须同时满足）：
+/// 1. 全局注册表里存在，且未对模型隐藏（原有语义）；
+/// 2. 若 `context.caller_tool_allowlist` 有值（子代理场景），该工具必须在其中。
+///
+/// 第 2 条对主代理不生效（`None`）——主代理本就该看到全部工具。
 pub fn is_tool_allowed(executor: &ToolExecutor, name: &str) -> bool {
-    executor
+    if executor
         .registry()
         .get(name)
         .map(|t| !t.hidden_from_llm)
         .unwrap_or(false)
+    {
+        // v1.0.437：叠加调用方白名单（子代理隔离的关键）
+        let ctx = executor.context();
+        let allow = match ctx.caller_tool_allowlist.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        match allow {
+            None => true,
+            Some(list) => list.iter().any(|t| t == name),
+        }
+    } else {
+        false
+    }
 }
 
 /// Dynamic → String（字符串原样取，其他类型用 Display）

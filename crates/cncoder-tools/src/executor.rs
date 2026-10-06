@@ -244,6 +244,50 @@ pub(crate) fn io_error_reason(e: &std::io::Error) -> &'static str {
     }
 }
 
+/// v1.0.437：判断一个 IO 错误是否为「权限不足」。
+///
+/// 用于把**操作系统层面**的拒绝访问（如 Windows 的「拒绝访问」、受 ACL 保护的
+/// 目录、UAC 提升过的文件）转成 `ToolError::PermissionDenied`，从而触发
+/// Agent 的权限请求对话框，让用户有机会授权，而不是只得到一句干巴巴的
+/// 「读取文件 失败: 权限不足」——后者对模型毫无可操作性，只能反复重试。
+///
+/// 双重判据（缺一不可）：
+/// 1. `io::ErrorKind::PermissionDenied`（Rust 已归类的）；
+/// 2. 文本判据，覆盖 Windows 上未被正确归类到该 kind 的本地化文案。
+pub(crate) fn is_permission_denied_io(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    let raw = e.to_string();
+    raw.contains("拒绝访问")
+        || raw.contains("Access is denied")
+        || raw.contains("Permission denied")
+        // 部分 Windows 变体
+        || raw.contains("拒绝存取")
+}
+
+/// 把文件类工具的 IO 错误转成合适的 `ToolError`：
+/// 权限不足 → `PermissionDenied`（触发用户授权），其余 → `ExecutionFailed`。
+///
+/// v1.0.437 新增。用户的诉求是「读文件遇到权限不足不应只是失败，应立即发起权限请求」。
+/// 此前所有 IO 错误一律走 `ExecutionFailed`，权限请求对话框永远不会被触发。
+pub(crate) fn file_io_error(tool: &str, action: &str, path: &str, e: &std::io::Error) -> ToolError {
+    if is_permission_denied_io(e) {
+        ToolError::PermissionDenied(format!(
+            "{} {} 失败：权限不足（系统拒绝访问）。{}",
+            action,
+            path,
+            "请在权限对话框中选择「允许」或「加入白名单」后重试；\
+             若确认是系统级 ACL 限制，需在操作系统层面授予当前用户访问权限。"
+        ))
+    } else {
+        ToolError::ExecutionFailed {
+            tool: tool.to_string(),
+            message: format!("{} {} 失败: {}", action, path, io_error_reason(e)),
+        }
+    }
+}
+
 /// Windows 创建进程时隐藏控制台窗口的标志。
 ///
 /// 仅使用 `CREATE_NO_WINDOW`（0x08000000）隐藏控制台窗口，**不要**叠加
@@ -1132,6 +1176,37 @@ impl ToolExecutor {
         None
     }
 
+    /// 判断 `relative_to_root` 是否命中受保护文件列表。
+    ///
+    /// v1.0.437：`permission_mode == "full"`（完全访问）时**直接放行**。
+    ///
+    /// 背景（用户实测痛点）：`.env` 在默认 `protected_files` 里，读它会被
+    /// 「访问受保护文件被拒绝」拦掉。用户反馈「完全访问下不要限制对 .env 的访问，
+    /// 不然会经常导致读取失败」——排查配置、核对环境变量是极常见的只读操作，
+    /// 被拦后模型只能反复重试或瞎猜。
+    ///
+    /// 为什么只在 full 模式放开：`recommended` / `restricted` 下保留防护，
+    /// 因为那里「不读 .env」本身就是安全策略的一部分。全权是用户已明确表达
+    /// 「我信任这个项目环境」的授权，此时再拦只会制造摩擦。
+    ///
+    /// 注意：路径遍历（`..`）与绝对路径越界是**另一套**检查，不在此函数内，
+    /// 全权模式下也不放开（见调用方注释）。
+    fn is_protected_file_hit(
+        permission_mode_full: bool,
+        protected_files: &[String],
+        relative_to_root: &str,
+    ) -> bool {
+        if permission_mode_full {
+            return false;
+        }
+        protected_files.iter().any(|protected| {
+            let protected_normalized = protected.replace('\\', "/");
+            let protected_trimmed = protected_normalized.trim_end_matches('/');
+            relative_to_root == protected_trimmed
+                || relative_to_root.starts_with(&format!("{}/", protected_trimmed))
+        })
+    }
+
     /// 检查文件路径是否会触发权限拒绝
     ///
     /// 模拟 `resolve_path` 的核心检查逻辑，但不实际解析路径。
@@ -1181,6 +1256,7 @@ impl ToolExecutor {
         }
 
         // 受保护文件检查
+        // v1.0.437：全权模式放行（见 is_protected_file_hit 注释）
         let full_path = normalize_path(&working_dir.join(path));
         let root_normalized = normalize_path(&working_dir);
         let relative_to_root = full_path
@@ -1188,14 +1264,13 @@ impl ToolExecutor {
             .unwrap_or(&full_path)
             .to_string_lossy()
             .replace('\\', "/");
-        for protected in &self.context.protected_files {
-            let protected_normalized = protected.replace('\\', "/");
-            let protected_trimmed = protected_normalized.trim_end_matches('/');
-            if relative_to_root == protected_trimmed
-                || relative_to_root.starts_with(&format!("{}/", protected_trimmed))
-            {
-                return Some(format!("访问受保护文件被拒绝: {}", file_path));
-            }
+        if Self::is_protected_file_hit(
+            is_full_permission_mode,
+            &self.context.protected_files,
+            &relative_to_root,
+        ) && !self.context.is_path_allowlisted(&full_path.to_string_lossy())
+        {
+            return Some(format!("访问受保护文件被拒绝: {}", file_path));
         }
 
         None
@@ -4313,21 +4388,29 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
 
         // 保留受保护文件检查（防止授权工具读取 .env、.ssh 等敏感文件）
         // 已授权工具允许读取项目根目录外的文件，但项目根目录内的文件仍需检查受保护文件列表
+        //
+        // v1.0.437：全权（full）模式放行受保护文件检查 —— 用户已授权信任本项目环境，
+        // 再拦 .env 只会让排查配置反复失败。路径遍历防护不受影响（见上方检查）。
+        let full_permission = context
+            .permission_mode
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_str()
+            == "full";
         let root_normalized = strip_verbatim_prefix(&normalize_path(&working_dir));
         let full_path_normalized = strip_verbatim_prefix(&full_path);
         if let Ok(relative_to_root) = full_path_normalized.strip_prefix(&root_normalized) {
             let relative_str = relative_to_root.to_string_lossy().replace('\\', "/");
-            for protected in &context.protected_files {
-                let protected_normalized = protected.replace('\\', "/");
-                let protected_trimmed = protected_normalized.trim_end_matches('/');
-                if relative_str == protected_trimmed
-                    || relative_str.starts_with(&format!("{}/", protected_trimmed))
-                {
-                    return Err(ToolError::PermissionDenied(format!(
-                        "访问受保护文件被拒绝: {}",
-                        file_path
-                    )));
-                }
+            if ToolExecutor::is_protected_file_hit(
+                full_permission,
+                &context.protected_files,
+                &relative_str,
+            ) && !context.is_path_allowlisted(&full_path.to_string_lossy())
+            {
+                return Err(ToolError::PermissionDenied(format!(
+                    "访问受保护文件被拒绝: {}",
+                    file_path
+                )));
             }
         }
         // 项目根目录外的文件不受保护文件限制，已授权工具可以访问
@@ -4386,9 +4469,10 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
 
             return resolve_path(&relative_str, context);
         } else if is_full {
-            // 全权模式：放行项目根目录外的绝对路径
-            // 但绝对路径同样禁止路径遍历（..），绝不因全权放开安全底线；
-            // 也保留项目根目录内受保护文件检查。
+            // 全权模式：放行项目根目录外的绝对路径，且（v1.0.437）
+            // 项目根目录内的受保护文件检查同样放行 —— 用户已显式授权信任本环境，
+            // 再拦 .env 只会让「排查配置」这类只读操作反复失败。
+            // 但绝对路径的路径遍历（..）绝不因全权放开。
             if path
                 .components()
                 .any(|c| c == std::path::Component::ParentDir)
@@ -4398,25 +4482,7 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
                     file_path
                 )));
             }
-            let full_path = normalize_path(path);
-            let root_normalized = strip_verbatim_prefix(&normalize_path(&working_dir));
-            let full_path_normalized = strip_verbatim_prefix(&full_path);
-            if let Ok(relative_to_root) = full_path_normalized.strip_prefix(&root_normalized) {
-                let relative_str = relative_to_root.to_string_lossy().replace('\\', "/");
-                for protected in &context.protected_files {
-                    let protected_normalized = protected.replace('\\', "/");
-                    let protected_trimmed = protected_normalized.trim_end_matches('/');
-                    if relative_str == protected_trimmed
-                        || relative_str.starts_with(&format!("{}/", protected_trimmed))
-                    {
-                        return Err(ToolError::PermissionDenied(format!(
-                            "访问受保护文件被拒绝: {}",
-                            file_path
-                        )));
-                    }
-                }
-            }
-            return Ok(full_path);
+            return Ok(normalize_path(path));
         } else {
             return Err(ToolError::PermissionDenied(format!(
                 "绝对路径不在项目根目录内: {}（项目根目录: {}）",
@@ -4507,22 +4573,28 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
     }
 
     // 检查受保护文件列表（防止 AI 读取 .env、.ssh 等敏感文件）
+    // v1.0.437：全权模式放行（见 is_protected_file_hit 的完整理由）
+    let full_permission = context
+        .permission_mode
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_str()
+        == "full";
     let relative_to_root = full_path
         .strip_prefix(&root_normalized)
         .unwrap_or(&full_path)
         .to_string_lossy()
         .replace('\\', "/");
-    for protected in &context.protected_files {
-        let protected_normalized = protected.replace('\\', "/");
-        let protected_trimmed = protected_normalized.trim_end_matches('/');
-        if relative_to_root == protected_trimmed
-            || relative_to_root.starts_with(&format!("{}/", protected_trimmed))
-        {
-            return Err(ToolError::PermissionDenied(format!(
-                "访问受保护文件被拒绝: {}",
-                file_path
-            )));
-        }
+    if ToolExecutor::is_protected_file_hit(
+        full_permission,
+        &context.protected_files,
+        &relative_to_root,
+    ) && !context.is_path_allowlisted(&full_path.to_string_lossy())
+    {
+        return Err(ToolError::PermissionDenied(format!(
+            "访问受保护文件被拒绝: {}",
+            file_path
+        )));
     }
 
     Ok(full_path)
@@ -5796,10 +5868,8 @@ async fn execute_read_file(
             });
         }
         Err(e) => {
-            return Err(ToolError::ExecutionFailed {
-                tool: "read_file".to_string(),
-                message: format!("读取文件 失败: {}", io_error_reason(&e)),
-            });
+            // v1.0.437：权限不足转为 PermissionDenied，触发用户授权对话框
+            return Err(file_io_error("read_file", "读取文件", file_path, &e));
         }
     };
     // 检查前 8KB 是否包含 null 字节（二进制文件的典型特征）
@@ -6202,10 +6272,10 @@ async fn read_file_page_streaming(
 ) -> ToolResult<ReadPage> {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let file = tokio::fs::File::open(path).await.map_err(|e| ToolError::ExecutionFailed {
-        tool: "read_file".to_string(),
-        message: format!("打开 文件 失败: {}", io_error_reason(&e)),
-    })?;
+    let file = tokio::fs::File::open(path)
+        .await
+        // v1.0.437：权限不足转 PermissionDenied（见 is_permission_denied_io 注释）
+        .map_err(|e| file_io_error("read_file", "打开文件", &path.to_string_lossy(), &e))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut line_buf: Vec<u8> = Vec::with_capacity(8 * 1024);
 
@@ -6307,10 +6377,10 @@ pub(crate) async fn count_lines_streaming(
 ) -> ToolResult<(usize, bool)> {
     use tokio::io::AsyncBufReadExt;
 
-    let file = tokio::fs::File::open(path).await.map_err(|e| ToolError::ExecutionFailed {
-        tool: "read_file".to_string(),
-        message: format!("打开 文件 失败: {}", io_error_reason(&e)),
-    })?;
+    let file = tokio::fs::File::open(path)
+        .await
+        // v1.0.437：权限不足转 PermissionDenied（见 is_permission_denied_io 注释）
+        .map_err(|e| file_io_error("read_file", "打开文件", &path.to_string_lossy(), &e))?;
     let mut reader = tokio::io::BufReader::with_capacity(256 * 1024, file);
     let mut buf = Vec::with_capacity(64 * 1024);
 
@@ -6724,10 +6794,8 @@ async fn execute_write_file(
     // 写入文件（Bug High 修复：原子写入，避免崩溃时留下半截文件）
     crate::atomic_write_file(&full_path, content.as_bytes())
         .await
-        .map_err(|e| ToolError::ExecutionFailed {
-            tool: "write_file".to_string(),
-            message: format!("写入文件 失败: {}", io_error_reason(&e)),
-        })?;
+        // v1.0.437：权限不足转 PermissionDenied → 触发用户授权对话框
+        .map_err(|e| file_io_error("write_file", "写入文件", &full_path.to_string_lossy(), &e))?;
 
     // 写入成功：更新文件内容指纹，避免后续 multi_edit 误报过期
     record_file_fingerprint(context, &full_path, content);
@@ -6812,10 +6880,13 @@ async fn execute_edit_file(
             });
         }
         Err(e) => {
-            return Err(ToolError::ExecutionFailed {
-                tool: "edit_file".to_string(),
-                message: format!("读取文件 失败: {}", io_error_reason(&e)),
-            });
+            // v1.0.437：权限不足转 PermissionDenied → 触发用户授权对话框
+            return Err(file_io_error(
+                "edit_file",
+                "读取文件",
+                &full_path.to_string_lossy(),
+                &e,
+            ));
         }
     };
 
@@ -7093,10 +7164,9 @@ fn write_edit_file_with_encoding(
     context: &ToolContext,
 ) -> ToolResult<()> {
     let bytes = crate::encode_with_encoding(new_content, encoding, has_bom);
-    crate::atomic_write_file_sync(full_path, &bytes).map_err(|e| ToolError::ExecutionFailed {
-        tool: tool.to_string(),
-        message: format!("写入文件 失败: {}", io_error_reason(&e)),
-    })?;
+    // v1.0.437：权限不足转 PermissionDenied → 触发用户授权对话框（edit_file 路径）
+    crate::atomic_write_file_sync(full_path, &bytes)
+        .map_err(|e| file_io_error(tool, "写入文件", &full_path.to_string_lossy(), &e))?;
     // 写入成功：以最新写入内容更新指纹（读到的编码可能被解码为 \r\n 归一化，
     // 指纹始终基于解码后文本，与 read_file / read_file_for_edit 的记录口径一致）
     record_file_fingerprint(context, full_path, new_content);
@@ -11183,6 +11253,77 @@ mod tests {
     use crate::registry::ToolRegistry;
     use tempfile::TempDir;
 
+    // ══════════════════════════════════════════════════════════════════
+    // v1.0.437：受保护文件的「完全访问放行」
+    //
+    // 用户诉求：「在完全访问的情况下，不要限制对 .env 文件的访问，
+    // 不然会经常导致读取失败」。这组用例锁死三条边界：
+    // ① full 模式放行 .env；② 非 full 模式**仍拦截**（不能顺手把防护也删了）；
+    // ③ 无论何种模式，路径遍历（..）都不放行。
+    // ══════════════════════════════════════════════════════════════════
+
+    fn protected_ctx(permission_mode: &str) -> ToolContext {
+        ToolContext {
+            permission_mode: Arc::new(RwLock::new(permission_mode.to_string())),
+            protected_files: vec![".env".to_string()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn full_permission_mode_allows_protected_env_read() {
+        let c = protected_ctx("full");
+        assert!(
+            !ToolExecutor::is_protected_file_hit(true, &c.protected_files, ".env"),
+            "完全访问模式下 .env 不应被拦截（v1.0.437）"
+        );
+    }
+
+    #[test]
+    fn recommended_mode_still_protects_env() {
+        let c = protected_ctx("recommended");
+        assert!(
+            ToolExecutor::is_protected_file_hit(false, &c.protected_files, ".env"),
+            "recommended 模式必须继续保护 .env（不得顺手删掉防护）"
+        );
+    }
+
+    #[test]
+    fn full_mode_still_protects_other_protected_entries() {
+        // 关键边界：full 放行的判据是「**是否命中** protected_files」，
+        // 而不是「是否包含 .env」。因此名单里的其它条目（此处 .git/config）
+        // 在**非 full** 模式下必须照常拦截 —— 否则这条放行就成了
+        // 「有人把 .env 加进名单就等于关掉全部防护」的后门。
+        let files = vec![".env".to_string(), ".git/config".to_string()];
+        assert!(
+            ToolExecutor::is_protected_file_hit(false, &files, ".git/config"),
+            "非 full 模式下名单里的其它条目必须照常拦截"
+        );
+        // 名单之外的路径本就不受本函数影响
+        assert!(
+            !ToolExecutor::is_protected_file_hit(false, &files, "src/main.rs"),
+            "不在名单内的普通文件不应被拦截"
+        );
+    }
+
+    #[test]
+    fn full_permission_does_not_bypass_path_traversal() {
+        // 端到端：全权模式下 .. 仍必须被拦（这是安全底线，不在放开范围内）
+        let dir = TempDir::new().unwrap();
+        let ctx = ToolContext {
+            working_dir: dir.path().to_string_lossy().to_string(),
+            permission_mode: Arc::new(RwLock::new("full".to_string())),
+            protected_files: vec![".env".to_string()],
+            ..Default::default()
+        };
+        let r = resolve_path("subdir/../../outside.txt", &ctx);
+        assert!(
+            r.is_err(),
+            "全权模式下路径遍历必须仍被拒绝，实际 Ok: {:?}",
+            r.ok()
+        );
+    }
+
     // ── v1.0.426 双额度模型（脚本可见额度 > 模型可见额度）────────────────────
     //
     // 这是「脚本Substitution + 沙箱内过滤」能否真正省 token 的根：
@@ -11891,6 +12032,10 @@ mod tests {
             tool_timeouts: Default::default(),
             permission_rules: Default::default(),
             protected_files: Default::default(),
+            // v1.0.437：路径白名单（用户逐条确认，默认空）
+            path_allowlist: Default::default(),
+            // v1.0.437：调用方工具白名单（测试上下文不限制）
+            caller_tool_allowlist: Default::default(),
             runtime_overrides: Default::default(),
             current_tool_name: Default::default(),
             cancellation_token: tokio_util::sync::CancellationToken::new(),

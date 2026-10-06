@@ -135,6 +135,11 @@ const en: TranslationDict = {
   "chat.approval.title": "Operations requiring approval:",
   "chat.approval.approve": "Allow",
   "chat.approval.whitelist": "Whitelist",
+  // v1.0.437: whitelist is now path-pattern scoped
+  "chat.approval.path_pattern_label": "Scope (leave empty to allow this tool permanently)",
+  "chat.approval.path_pattern_hint": "Supports: exact file (E:/proj/.env), directory glob (E:/proj/** allows the whole tree), suffix match (*.env). Matches on path-separator boundaries, so E:/project-x is not affected.",
+  "chat.approval.confirm_whitelist": "Add to whitelist",
+  "chat.approval.cancel": "Cancel",
   "chat.approval.reject": "Reject",
   "chat.approval.not_running": "Agent not running, cannot approve",
   "chat.approval.not_running_reject": "Agent not running, cannot reject",

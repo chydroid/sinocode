@@ -1175,6 +1175,31 @@ pub struct ToolContext {
     #[serde(skip)]
     pub runtime_overrides: Arc<RwLock<HashSet<String>>>,
 
+    /// v1.0.437：路径白名单（用户在权限对话框选「加入白名单」时按路径模式授权）。
+    ///
+    /// 为什么需要独立于 `runtime_overrides`：`runtime_overrides` 是**工具名**粒度，
+    /// 「允许 read_file」等于对该工具触及的**所有**路径开绿灯 —— 粒度太粗，
+    /// 用户想放行 `E:/proj/.env` 却连带放行了全盘读取。
+    /// 路径白名单把授权范围收窄到用户明确确认的模式（如 `E:/proj/.env`、`E:/proj/**`）。
+    ///
+    /// 匹配语义（见 `matches_path_pattern`）：
+    /// - 完全相等（忽略大小写与分隔符差异）
+    /// - `**` 结尾的目录前缀匹配（`E:/proj/**` 放行该目录下全部内容）
+    /// - 无通配符时按路径分隔符边界匹配，避免 `E:/proj` 误伤 `E:/project-x`
+    #[serde(skip)]
+    pub path_allowlist: Arc<RwLock<Vec<String>>>,
+
+    /// v1.0.437：**调用方**的工具白名单（`None` = 不额外限制）。
+    ///
+    /// 用途：子代理的可用工具集是收窄的（如 explore 只有 read_file / search_files），
+    /// 但 `script` 工具内部的 `tools.invoke(name, args)` 原先只查全局注册表，
+    /// 导致只读子代理能借 `script` 调 `write_file` —— **权限提升漏洞**。
+    ///
+    /// 子代理执行前会把自己的工具集写入此字段；`is_tool_allowed` 改为
+    /// 「全局注册表可见 **且** 在本白名单内」，从而封住该越权路径。
+    #[serde(skip)]
+    pub caller_tool_allowlist: Arc<RwLock<Option<Vec<String>>>>,
+
     /// 当前正在执行的工具名（在 execute() 入口设置，供 resolve_path 等
     /// 内部函数检查"当前工具是否被用户授权"，避免非空集合全局绕过的安全隐患）
     #[serde(skip)]
@@ -1273,6 +1298,8 @@ impl Default for ToolContext {
                 ".aws/".to_string(),
             ],
             runtime_overrides: Arc::new(RwLock::new(HashSet::new())),
+            path_allowlist: Arc::new(RwLock::new(Vec::new())),
+            caller_tool_allowlist: Arc::new(RwLock::new(None)),
             current_tool_name: Arc::new(RwLock::new(None)),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,
@@ -1282,6 +1309,73 @@ impl Default for ToolContext {
 }
 
 impl ToolContext {
+    /// v1.0.437：把路径规约为可比形式（统一分隔符、去尾部分隔符、转小写）。
+    fn normalize_allow_path(p: &str) -> String {
+        p.replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase()
+    }
+
+    /// v1.0.437：判断路径白名单模式是否命中给定路径。
+    ///
+    /// 支持三种写法（由窄到宽）：
+    /// - `E:/proj/.env` —— 完全匹配
+    /// - `E:/proj/secrets/**` —— 目录前缀匹配，放行该目录下全部内容
+    /// - `**` —— 放行一切（用户在弹窗里显式输入，表示「这个我不管了」）
+    ///
+    /// 边界安全：不含通配符时必须**按分隔符边界**比较，
+    /// 否则白名单里的 `E:/proj` 会误放行 `E:/project-x/.env` ——
+    /// 这类误放行比不放行危险得多。
+    pub fn is_path_allowlisted(&self, path: &str) -> bool {
+        let target = Self::normalize_allow_path(path);
+        if target.is_empty() {
+            return false;
+        }
+        let list = match self.path_allowlist.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        list.iter().any(|pat| {
+            let pat_n = Self::normalize_allow_path(pat);
+            if pat_n.is_empty() {
+                return false;
+            }
+            if pat_n == "**" {
+                return true;
+            }
+            if let Some(prefix) = pat_n.strip_suffix("/**") {
+                // 目录前缀：命中该目录本身或其任意后代
+                return target == prefix || target.starts_with(&format!("{}/", prefix));
+            }
+            if pat_n.contains('*') {
+                // 其它通配（如 *.env）退化为简单前缀/后缀匹配
+                if let Some(suffix) = pat_n.strip_prefix('*') {
+                    return target.ends_with(suffix);
+                }
+                if let Some(prefix) = pat_n.strip_suffix('*') {
+                    return target.starts_with(prefix);
+                }
+                return false;
+            }
+            // 无通配符：精确相等，或位于同名目录下（分隔符边界）
+            target == pat_n || target.starts_with(&format!("{}/", pat_n))
+        })
+    }
+
+    /// v1.0.437：把路径模式加入白名单（去重、忽略空白）。
+    pub fn allow_path(&self, pattern: &str) {
+        let p = pattern.trim();
+        if p.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.path_allowlist.write() {
+            let norm = Self::normalize_allow_path(p);
+            if !g.iter().any(|e| Self::normalize_allow_path(e) == norm) {
+                g.push(p.to_string());
+            }
+        }
+    }
+
     /// 读取命令空闲超时（秒），越界值就地钳制到合法区间 60..=900。
     /// 锁毒化时回退默认 180。
     pub fn command_idle_timeout(&self) -> u64 {
@@ -1319,8 +1413,100 @@ pub fn sanitize_tool_name(name: &str) -> String {
 mod tests {
     use super::*;
 
+    // ══════════════════════════════════════════════════════════════════
+    // v1.0.437：路径白名单匹配（授权粒度从「工具名」细化到「路径」）
+    //
+    // 这组用例锁死一条安全底线：无通配符的白名单条目**不得**误伤同前缀的
+    // 兄弟路径（`E:/proj` 不能放行 `E:/project-x/.env`）。误放行比不放行
+    // 危险得多 —— 那等于在用户不知情的情况下扩大了授权范围。
+    // ══════════════════════════════════════════════════════════════════
+
+    fn ctx_with(patterns: &[&str]) -> ToolContext {
+        let c = ToolContext::default();
+        for p in patterns {
+            c.allow_path(p);
+        }
+        c
+    }
+
     #[test]
-    fn test_tool_creation() {
+    fn path_allowlist_exact_file_match() {
+        let c = ctx_with(&["E:/proj/.env"]);
+        assert!(c.is_path_allowlisted("E:/proj/.env"));
+        assert!(c.is_path_allowlisted("e:/proj/.env"), "应忽略大小写差异");
+        assert!(
+            c.is_path_allowlisted("E:\\proj\\.env"),
+            "应把反斜杠视作分隔符归一"
+        );
+    }
+
+    #[test]
+    fn path_allowlist_respects_separator_boundary() {
+        // 关键安全用例：同前缀兄弟目录不得被误放行
+        let c = ctx_with(&["E:/proj"]);
+        assert!(c.is_path_allowlisted("E:/proj/.env"));
+        assert!(c.is_path_allowlisted("E:/proj/src/main.rs"));
+        assert!(
+            !c.is_path_allowlisted("E:/project-x/.env"),
+            "E:/proj 不得放行 E:/project-x（分隔符边界）"
+        );
+        assert!(
+            !c.is_path_allowlisted("E:/proj-secrets/a.env"),
+            "E:/proj 不得放行 E:/proj-secrets（分隔符边界）"
+        );
+    }
+
+    #[test]
+    fn path_allowlist_directory_glob() {
+        let c = ctx_with(&["E:/proj/**"]);
+        assert!(c.is_path_allowlisted("E:/proj/.env"));
+        assert!(c.is_path_allowlisted("E:/proj/a/b/c.rs"));
+        assert!(
+            !c.is_path_allowlisted("E:/other/.env"),
+            "目录通配不得溢出到其它目录"
+        );
+    }
+
+    #[test]
+    fn path_allowlist_suffix_wildcard() {
+        let c = ctx_with(&["*.env"]);
+        assert!(c.is_path_allowlisted("E:/proj/.env"));
+        assert!(c.is_path_allowlisted("D:/a/b/.env"));
+        assert!(!c.is_path_allowlisted("E:/proj/.env.local"));
+    }
+
+    #[test]
+    fn path_allowlist_double_star_means_all() {
+        let c = ctx_with(&["**"]);
+        assert!(c.is_path_allowlisted("E:/anything/.env"));
+        assert!(c.is_path_allowlisted("C:/Windows/system32/x.dll"));
+    }
+
+    #[test]
+    fn path_allowlist_empty_never_matches() {
+        let c = ToolContext::default();
+        assert!(!c.is_path_allowlisted("E:/proj/.env"));
+        assert!(!c.is_path_allowlisted(""));
+    }
+
+    #[test]
+    fn path_allowlist_ignores_blank_and_dedupes() {
+        let c = ToolContext::default();
+        c.allow_path("   "); // 空白应被忽略
+        c.allow_path("E:/proj/.env");
+        c.allow_path("E:/proj/.env"); // 重复
+        c.allow_path("E:\\proj\\.env"); // 归一后重复
+        let g = c.path_allowlist.read().unwrap();
+        assert_eq!(
+            g.len(),
+            1,
+            "去重后应只剩 1 条（重复与归一后重复都被合并），实际 {:?}",
+            *g
+        );
+    }
+
+    #[test]
+    fn tool_creation() {
         let tool = Tool::new(
             "file_read",
             "读取文件内容",
