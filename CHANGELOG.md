@@ -1,3 +1,87 @@
+## [1.0.435] — 2026-10-06
+
+### 1.任务「莫名其妙停止」：模型用文本吐工具调用，框架四个兜底解析器全部漏接
+
+用户反馈在 CnCoder GUI 里跑「全面细致地检查本项目」的任务时，任务在中途无声停止：
+界面停在一条助手消息上，没有报错、没有提示，也没有继续推进。
+
+#### 现场取证
+
+查 `~/.cncoder/sessions/session_202610052101348290000.json`（模型 `stealth/space-bunny-alpha`），
+最后一段事件流：
+
+```
+User > InferenceStart > InferenceComplete > ToolCallStarted > ToolCallFinished
+ > IterationProgress > InferenceStart > InferenceComplete > SessionStats > Done
+```
+
+最后一轮**没有 `ToolCallStarted`** —— 工具压根没被调用，但循环直接 `Done` 了。
+`SessionStats.tool_call_count` 只有 1（仅 `read_file`），`Done.output` 里却塞着
+一整段工具调用文本：
+
+```
+<function_calls>
+<invoke name="run_subagents_parallel">
+<parameter name="intent">并行检查前后端关键文件…</parameter>
+<parameter=tasks>[{"description": …}, …]</parameter>
+</function>
+</tool_call>
+```
+
+注意这个形状是**畸形且未闭合**的：`<function_calls>` 有开标签无闭标签，
+`<invoke>` 用 `</function>` 误闭合，参数还混用了 `<parameter=tasks>` 无引号写法。
+
+#### 根因：解析器要求精确闭标签 + 失败静默 + 兜底判据够不着
+
+失效链逐环都在 `agent.rs` 里核对过：
+
+| # | 位置 | 失效点 |
+| --- | --- | --- |
+| 1 | `12885` | `recover_text_wrapped_tool_call` 被调用，意图是救回文本形式的工具调用 |
+| 2 | `11997`/`12052`/`12111`/`12198` | 四个子解析器各自只认 `to=functions.`、`<tool_call>`、DSML、`<minimax:tool_call>`。其中 `parse_minimax_generic_format` 的 `let end_pos = text.find(end_marker)?`（原12203 行）是硬失败——缺 `</minimax:tool_call>` 就整函数 `None`，连它内部现成的 `<invoke name=` 正则（12218 行）都执行不到 |
+| 3 | `11982` | `recovered.is_empty()` → **静默 `return 0`，一行日志都没有**。这是「莫名其妙」的直接来源：既没恢复，也没留痕 |
+| 4 | `12495` | 仅剩的兜底 `looks_like_task_intent` 也够不着：内容 2030 字符 > 500 上限（14557 行），且开头是 `<` 不是「让我/I will」（14590 行） |
+| 5 | `12509` | 落到 `StepClassification::Final` → `Done`，整段 XML 被当最终回复收尾 |
+
+对照确认：`run_subagents_parallel` 工具**注册正常**（`registry.rs:888`，
+GUI 入口 `librs:1220` 接线，执行路由 `agent.rs:17479`），只是从未被调用到。
+
+横向扫全部历史会话的 310 次 `Done` 事件，只有这一例命中 —— 属孤立边缘 case，
+但后果是任务链静默崩塌且零可观测性，故按协议层缺陷修复。
+
+#### 修复：三层防线
+
+1. **新增宽松泛型解析器** `parse_invoke_anchor_format`：不再依赖专用外层标记，
+   改以 `<invoke name="X">` 为锚点。闭标签按`</invoke>` → `</function_calls>`
+   → `</function>` → 下一个 `<invoke` 起点 → 文本末尾依次容错；参数同时接受
+   `<parameter name="x">` 与 `<parameter=x>` 两种写法。
+   > 实现细节：`parameter` 取值的正则必须加 `(?s)`。参数值常跨多行（JSON 数组、
+   > 代码片段），Rust `regex` 的 `.` 默认不匹配换行，漏掉会静默解析出零参数
+   > ——这个坑在本次开发中真实踩到过。
+
+2. **解析失败不再静默**：原 `return 0` 前补`has_unparsed_tool_call_markers`
+   诊断，命中工具标记却解析不出调用时打 `warn!` 并记录原文前缀，便于事后定位
+   模型侧的协议漂移。
+
+3. **分类器加安全网** `looks_like_tool_call_anchor`：即使兜底解析再度失手，
+   只要正文里有高置信度工具调用锚点且 `tool_calls` 为空，就判`TextToolCall`
+   走重试（已有 3 次上限 + Warning 事件），而不是把 XML 当最终回复收尾。
+   > 该判据参与控制流，误报会白白触发重试并弹出误导性Warning。因此要求
+   > 「带参数或闭标签」才算数——模型在讲解 XML 语法时通常只提一句开标签
+   > （如"示例写着 `<invoke name="tool">`"），不应被判为要调工具。
+
+#### 验证
+
+新增 5 个回归测试，其中 `repro_malformed_function_calls_is_now_recovered`
+直接内嵌真实事故样本（从会话文件原样提取）：
+
+- 畸形 `<function_calls>` 被正确恢复为 `run_subagents_parallel`，
+  `intent` 解析为字符串、`tasks` 解析为 4 元素数组，正文无残留标签
+- 规范闭合形态、同一块内多个 `invoke` 均能正确解析且不互相吞并
+- 普通中文回复不被改写；讲解/复盘 XML 的散文不被误判为工具调用
+
+`cargo test -p cncoder-core --lib` 全量通过。
+
 ## [1.0.434] — 2026-10-05
 
 ### 1. 并行子代理「已中断」：不是免费模型随机抽风，是工具对限流零自适应

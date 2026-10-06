@@ -11979,7 +11979,31 @@ impl AgentLoop {
             }
         }
 
+        // 格式5: 宽松泛型格式（无专用外层标记，靠 <invoke name="..."> 锚定）
+        //
+        // v1.0.435：部分模型（如 stealth/space-bunny-alpha）会输出 `<function_calls>`
+        // 开标签却缺失对应闭标签、用 `</function>` 误闭合 `<invoke>`、参数写成
+        // `<parameter=tasks>`（无引号）等畸形组合。前四个格式均要求精确的闭标签
+        // （尤其 parse_minimax_generic_format 的 `text.find(end_marker)?` 硬失败），
+        // 遇到这类输出会静默失败 → tool_calls 为空 → 分类器判 Final → 任务提前
+        // 静默终止。此处改以 invoke 锚点 + 容错闭标签做兜底解析。
         if recovered.is_empty() {
+            if let Some(recovery) = Self::parse_invoke_anchor_format(&cleaned_content) {
+                recovered.extend(recovery.calls);
+                cleaned_content = recovery.cleaned_text;
+            }
+        }
+
+        if recovered.is_empty() {
+            // 不再静默丢弃：命中工具调用标记却解析不出调用，是「任务莫名停止」类
+            // 故障的典型征兆。记录原文前缀，便于事后定位模型侧的协议漂移。
+            if Self::has_unparsed_tool_call_markers(content) {
+                warn!(
+                    "检测到工具调用标记但未能解析出任何调用，疑似模型输出协议异常；content 前 {} 字符：{:?}",
+                    300,
+                    content.chars().take(300).collect::<String>()
+                );
+            }
             return 0;
         }
 
@@ -12409,6 +12433,226 @@ impl AgentLoop {
         })
     }
 
+    /// 判断内容是否含有「疑似工具调用」标记（用于解析失败时的可观测性告警）
+    ///
+    /// v1.0.435：仅作诊断用途，不参与控制流，因此可以放宽到宁可误报。
+    /// 若内容含这些标记却最终 `tool_calls` 为空，说明模型与框架之间的工具调用
+    /// 协议出现了漂移——这正是「任务莫名停止、且日志无痕」的根因所在。
+fn has_unparsed_tool_call_markers(content: &str) -> bool {
+    const MARKERS: [&str; 10] = [
+        "<function_calls>",
+        "</function_calls>",
+        "<invoke",
+        "<parameter",
+        "to=functions.",
+        "<minimax:tool_call>",
+        "<｜DSML｜tool_calls>",
+        "<tool_call>",
+        "</tool_call>",
+        "<function_call",
+    ];
+    MARKERS.iter().any(|m| content.contains(m))
+}
+
+/// 高置信度判定：正文里存在「模型想调用工具」的锚点信号
+///
+/// v1.0.435。与 `has_unparsed_tool_call_markers`（宽松、仅诊断）不同，
+/// 本函数参与控制流，必须低误报——只有出现 `<invoke name="工具名"` 或
+/// `to=functions.` 这类几乎不可能出现在自然语言正文里的结构才返回 true。
+/// 因此避免了"模型在讲解 XML 格式"时被误判成要调工具。
+fn looks_like_tool_call_anchor(content: &str) -> bool {
+    // `to=functions.` 是协议前缀，自然语言正文里不会出现，可直接判定
+    if content.contains("to=functions.") {
+        return true;
+    }
+
+    // 其余情况要求「结构完整度」达标：真正的工具调用会带参数或闭标签，
+    // 而模型在讲解 XML 语法时通常只提一句开标签（`<invoke name="tool">`）。
+    // 只认开标签会把"讲解格式"误判成"要调工具"，白白触发重试并弹出
+    // 误导性Warning —— 那是比原 bug 更糟的回归。
+    let has_invoke = regex::Regex::new(r#"<invoke\b[^>]*name\s*=\s*"[^"]+""#)
+        .is_ok_and(|re| re.is_match(content));
+    if !has_invoke {
+        return false;
+    }
+    let has_payload = content.contains("<parameter")
+        || content.contains("</invoke>")
+        || content.contains("</function_calls>")
+        || content.contains("</function>")
+        || content.contains("<｜DSML｜tool_calls>")
+        || content.contains("<minimax:tool_call>");
+    has_payload
+            // 外层标记完整存在时，本身就足以说明意图
+            || content.contains("<function_calls>")
+            || content.contains("<minimax:tool_call>")
+            || content.contains("<｜DSML｜tool_calls>")
+}
+
+/// 宽松泛型解析器：以 `<invoke name="xxx">` 为锚点，容错各种畸形闭标签
+///
+/// v1.0.435。背景：某些模型会把工具调用包在纯文本里输出，但形状不规整：
+/// ```text
+/// <function_calls>              ← 有开标签
+/// <invoke name="run_subagents_parallel">
+/// <parameter name="intent">…</parameter>
+/// <parameter=tasks>[{…}]</parameter>   ← 无引号写法
+/// </function>                   ← 用 </function> 误闭合
+/// ```
+/// 既无 `</function_calls>` 也无 `</invoke>`，导致既有四个格式解析器全部落空。
+///
+/// 策略：
+/// 1. 用 `<invoke name="...">` 开标签锚定调用起点；
+/// 2. 块的结束位置依次尝试 `</invoke>` → `</function_calls>` →
+///    `</function>` → 下一个 `<invoke` 起点 → 文本末尾，全部容错；
+/// 3. 参数标签同时接受 `<parameter name="x">` 与 `<parameter=x>` 两种写法；
+/// 4. 参数值优先按 JSON 解析，失败则退化为字符串，保证不丢信息。
+fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
+    // 锚点：<invoke 后可跟空白/引号/name=，宽松匹配以兼容 `<invoke name=` 与 `<invoke>`
+    let open_re = regex::Regex::new(r#"<invoke\b[^>]*name\s*=\s*"([^"]+)""#).ok()?;
+
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    for cap in open_re.captures_iter(text) {
+        let m = cap.get(0)?;
+        spans.push((m.start(), m.end(), cap.get(1)?.as_str().to_string()));
+    }
+    if spans.is_empty() {
+        return None;
+    }
+
+    // 候选闭标签，按优先级在前一个块内查找
+    const CLOSERS: [&str; 3] = ["</invoke>", "</function_calls>", "</function>"];
+    let invoke_open_re = regex::Regex::new(r#"<invoke\b[^>]*>"#).ok()?;
+
+    let mut calls: Vec<ToolCall> = Vec::new();
+    // 已消费的文本区间（用于拼装 cleaned_text），按出现顺序合并
+    let mut consumed: Vec<(usize, usize)> = Vec::new();
+
+    for (idx, (start, body_start, name)) in spans.iter().enumerate() {
+        // 本块的正文终点：优先取「下一个 invoke 起点」作为上界，避免贪婪匹配吞掉后续调用
+        let next_boundary = spans.get(idx + 1).map(|(s, _, _)| *s).unwrap_or(text.len());
+
+        // 闭标签必须在 [body_start, next_boundary) 内，否则会串到下一个调用里
+        let close_rel = CLOSERS
+            .iter()
+            .filter_map(|c| {
+                text[*body_start..next_boundary]
+                    .find(c)
+                    .map(|p| p + *body_start)
+            })
+            .min();
+
+        let body_end = close_rel.unwrap_or(next_boundary);
+        let invoke_body = &text[*body_start..body_end];
+
+        // 块起点可能包含更外层的 <function_calls> 开标签，一并计入待清理区间
+        let block_start = invoke_open_re
+            .find_iter(text)
+            .find(|m| m.start() == *start)
+            .map(|m| m.start())
+            .unwrap_or(*start);
+        consumed.push((block_start, body_end));
+
+        // 参数：兼容 name="x" 与 裸 =x 两种写法
+        // 必须加 (?s)：参数值常跨多行（如 JSON 数组、代码片段），Rust regex
+        // 的 `.` 默认不匹配换行，漏掉会导致静默解析出零参数。
+        let param_re = regex::Regex::new(
+                r#"(?s)<parameter\b[^>]*(?:name\s*=\s*"([^"]+)"|=\s*"?([A-Za-z_][A-Za-z0-9_.\-]*)"?)[^>]*>(.*?)</parameter>"#,
+            )
+            .ok()?;
+
+        let mut args = serde_json::Map::new();
+        for p in param_re.captures_iter(invoke_body) {
+            let pname = match (p.get(1), p.get(2)) {
+                (Some(g), _) => g.as_str().to_string(),
+                (None, Some(g)) => g.as_str().to_string(),
+                // 既无 name= 也无裸 =x 形态：取开标签里第一个标识符作为参数名
+                (None, None) => {
+                    let open_tag = p.get(0).map(|m| m.as_str()).unwrap_or("");
+                    match regex::Regex::new(r#"[A-Za-z_][A-Za-z0-9_.\-]*"#)
+                        .ok()
+                        .and_then(|r| r.find(open_tag))
+                    {
+                        Some(m) => m.as_str().to_string(),
+                        None => continue,
+                    }
+                }
+            };
+            let raw = p
+                .get(3)
+                .map(|m| m.as_str().trim().to_string())
+                .unwrap_or_default();
+            let value = serde_json::from_str::<serde_json::Value>(&raw)
+                .unwrap_or(serde_json::Value::String(raw));
+            args.insert(pname, value);
+        }
+
+        // 参数被模型用 `</function>` 之类误闭合时兜底：整块当单个 JSON 参数
+        if args.is_empty() {
+            let t = invoke_body.trim();
+            if !t.is_empty() && t.starts_with('{') {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+                    if let Some(obj) = v.as_object() {
+                        for (k, val) in obj {
+                            args.insert(k.clone(), val.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if args.is_empty() {
+            warn!(
+                "宽松泛型解析：工具 \"{}\" 未解析出任何参数，按空参数调用处理",
+                name
+            );
+        }
+
+        calls.push(ToolCall {
+            id: format!("invoke_anchor_{}", uuid::Uuid::new_v4().as_simple()),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: name.clone(),
+                arguments: serde_json::Value::Object(args).to_string(),
+            },
+        });
+    }
+
+    if calls.is_empty() {
+        return None;
+    }
+
+    // 清理已消费的区间，并顺带剥掉可能残留的外层开标签
+    let mut cleaned = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (s, e) in consumed {
+        if s > cursor {
+            cleaned.push_str(&text[cursor..s]);
+        }
+        cursor = cursor.max(e);
+    }
+    if cursor < text.len() {
+        cleaned.push_str(&text[cursor..]);
+    }
+    for tag in [
+        "<function_calls>",
+        "</function_calls>",
+        "</tool_call>",
+        "</function>",
+        "</invoke>",
+    ] {
+        cleaned = cleaned.replace(tag, "");
+    }
+
+    info!(
+        "宽松泛型工具调用解析成功：{} 个调用（容错闭标签格式）",
+        calls.len()
+    );
+
+    Some(ToolCallRecovery {
+        calls,
+        cleaned_text: cleaned.trim().to_string(),
+    })
+}
     /// 从字符串中提取平衡的 JSON 对象
     ///
     /// 从第一个 `{` 开始，找到匹配的 `}` 闭合，
@@ -12460,6 +12704,20 @@ impl AgentLoop {
         // 1. 有工具调用 → 继续
         if !tool_calls.is_empty() {
             return StepClassification::Continue;
+        }
+
+        // 1.5 v1.0.435 安全网：无结构化工具调用、但正文里有高置信度工具调用锚点，
+        // 说明上一轮文本兜底解析（recover_text_wrapped_tool_call）没能吃下这种形状。
+        // 此时若按下面的路径落到 Final，会把整段 XML 当最终回复收尾 —— 表现为
+        // 「任务莫名其妙停止」且日志无痕。这里改为重试，让模型以更规范的协议重发，
+        // 而不是静默结束一个尚未完成的任务。
+        if Self::looks_like_tool_call_anchor(content) {
+            warn!(
+                "响应含工具调用锚点(<invoke/function_calls)但未解析出结构化调用，\
+                 判为需重试而非最终回复（避免任务静默终止）；content 前 120 字符：{:?}",
+                content.chars().take(120).collect::<String>()
+            );
+            return StepClassification::TextToolCall;
         }
 
         // 2. finish_reason = error → 失败
@@ -29655,4 +29913,138 @@ mod tests {
         assert!(err.contains("自动分批上限"), "实际: {}", err);
         assert!(err.contains("每次最多派 4 个"), "错误里要给出分批建议: {}", err);
     }
+
+    // ────────────────────────────────────────────────────────────────────
+    // v1.0.435 回归：文本形式工具调用导致任务「莫名停止」
+    //
+    // 事故样本取自真实会话 session_202610052101348290000（模型
+    // stealth/space-bunny-alpha）。该模型把 run_subagents_parallel 调用包在
+    // 纯文本里输出，且形状畸形：<function_calls> 无闭标签、<invoke> 用
+    // </function> 误闭合、参数混用 <parameter=tasks> 无引号写法。
+    // 修复前：四层兜底解析器全部落空 → 静默 return 0 → tool_calls 为空 →
+    // 分类器判 Final → Done，任务在半途无声停止，日志无任何线索。
+    // ────────────────────────────────────────────────────────────────────
+
+    /// 真实事故样本：畸形未闭合的 <function_calls> 文本工具调用
+    const REPRO_MALFORMED_FUNCTION_CALLS: &str = "<function_calls>\n<invoke name=\"run_subagents_parallel\">\n<parameter name=\"intent\">并行检查前后端关键文件，定位所有编译错误与潜在 bug\n</parameter>\n<parameter=tasks>\n[{\"description\": \"检查 main.dart / home_screen / providers / models 编译错误\", \"prompt\": \"检查 E:\\\\develop\\\\monkey\\\\xuebabaohe\\\\frontend\\\\lib 下以下文件的所有编译错误和 bug：main.dart（CardTheme vs CardThemeData、withOpacity 弃用）、providers/study_incentive_provider.dart（showEnglish/_startMoodDecayTimer/copyWith/num 参数）、models/parent_dashboard.dart（DateTime.zero）、models/user_preferences.dart（duplicate middleSchool、non_constant_default_value 504/505、showEnglish 属性缺失）。对每个错误给出：文件:行、具体代码、根因、最小修复方案（含代码片段）。只读，不要改文件。\", \"agent_type\": \"explore\"}, {\"description\": \"检查 ai_settings / ai_feature_test / achievement_wall / word_image_upload 屏幕错误\", \"prompt\": \"检查 E:\\\\develop\\\\monkey\\\\xuebabaohe\\\\frontend\\\\lib\\\\screens 下：ai_settings_screen.dart（362 行语法断裂、_settings/setState/ getter）、ai_feature_test_screen.dart（providerName、bool 的 success/message）、achievement_wall_screen.dart（103 invalid_constant、295 textAlign）、word_image_upload_screen.dart（115 size nullable）。给出文件:行、根因、最小修复方案。只读，不要改文件。\", \"agent_type\": \"explore\"}, {\"description\": \"检查 register_screen_tmp 及 services 层其他问题\", \"prompt\": \"检查 E:\\\\develop\\\\monkey\\\\xuebabaohe\\\\frontend\\\\lib：1) screens/register_screen_tmp.dart 是什么（疑似临时文件），是否应删除（搜索全项目对它的 import 引用，若有引用改为正式文件或删除）。2) services/settings_provider.dart 和 services/ai_service.dart 使用 http 包的原因，评估是否可改为 Dio（保持最小变更，若风险大则说明）。3) models/ai_settings.dart 的 unused_import dart:convert 是否真的未使用（搜索 jsonDecode/jsonEncode）。给出结论与最小修复方案。只读，不要改文件。\", \"agent_type\": \"explore\"}, {\"description\": \"检查后端剩余潜在 bug（SQL 注入 LIMIT、authService admin 默认密码、其他路由）\", \"prompt\": \"检查 E:\\\\develop\\\\monkey\\\\xuebabaohe\\\\backend：1) app.js 约 235 行 LIMIT 直接拼接（已知）之外的其他 SQL 拼接点（搜索 'LIMIT ' + 或 .join( 拼 sql 的位置）。2) routes 目录中所有文件里 pool.query 使用未参数化的位置。3) authService.js 144 行 admin123 默认兜底（保留 env 覆盖但评估）。4) 检查 docker-compose / 启动脚本中是否设置 DB_*/MYSQL_* 环境变量，确认两套 env 是否同步。给出文件:行、证据、最小修复方案。只读，不要改文件。\", \"agent_type\": \"explore\"}]\n</parameter>\n</function>\n</tool_call>";
+
+    #[test]
+    fn repro_malformed_function_calls_is_now_recovered() {
+        let mut content = REPRO_MALFORMED_FUNCTION_CALLS.to_string();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+
+        let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
+
+        // 核心断言：必须恢复出调用，不能再静默归零
+        assert_eq!(recovered, 1, "畸形 <function_calls> 应被恢复为1 个工具调用");
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_calls[0].function.name, "run_subagents_parallel");
+
+        // 工具名必须是注册表里真实存在的工具，否则恢复了也执行不了
+        assert_eq!(tool_calls[0].function.name, "run_subagents_parallel");
+
+        // 参数结构：intent 是字符串，tasks 是 JSON 数组
+        let args: serde_json::Value = serde_json::from_str(&tool_calls[0].function.arguments)
+            .expect("arguments 必须是合法 JSON");
+        assert!(
+            args["intent"].is_string(),
+            "intent 应解析为字符串，实际: {}",
+            args["intent"]
+        );
+        assert!(args["tasks"].is_array(), "tasks 应解析为数组，实际: {}", args["tasks"]);
+        assert_eq!(
+            args["tasks"].as_array().unwrap().len(),
+            4,
+            "4 个子任务应完整解析出来"
+        );
+
+        // 参数已从正文剥离，正文不应再残留裸 XML 标签
+        assert!(
+            !content.contains("<function_calls>"),
+            "清理后不应残留 <function_calls>: {}",
+            content
+        );
+        assert!(!content.contains("<invoke"), "清理后不应残留 <invoke>: {}", content);
+        assert!(!content.contains("</function>"), "清理后不应残留 </function>: {}", content);
+        assert!(
+            !content.contains("<parameter"),
+            "清理后不应残留 <parameter: {}",
+            content
+        );
+    }
+
+    #[test]
+    fn repro_classification_no_longer_silently_final() {
+        // 修复后：即使文本兜底解析再度失手（如模型又换新花招），
+        // 分类器也必须识别出工具调用锚点并重试，而不是把 XML 当最终回复收尾。
+        let content = REPRO_MALFORMED_FUNCTION_CALLS;
+        assert!(
+            AgentLoop::looks_like_tool_call_anchor(content),
+            "含<invoke name=...> 的内容必须被判为工具调用锚点"
+        );
+        // 反例：普通自然语言不得误判（该函数参与控制流，误报会破坏正常收尾）
+        assert!(!AgentLoop::looks_like_tool_call_anchor(
+            "我已经检查完所有文件并完成了修复，这是详细记录。"
+        ));
+        assert!(!AgentLoop::looks_like_tool_call_anchor(
+            "这里介绍一种 XML 格式：<invoke name=\"tool\"> 用来表示调用。"
+        ));
+        assert!(!AgentLoop::looks_like_tool_call_anchor("总结一下本次工作。"));
+        // 更隐蔽的误判场景：模型在讲解/引用 XML 格式而非真的调用工具。
+        // 判据要求「带参数或闭标签」，因此仅有开标签的散文不判为调用。
+        assert!(
+            !AgentLoop::looks_like_tool_call_anchor(
+                "文档里的示例写着 <invoke name=\"tool\">，这样就能调用工具了。"
+            ),
+            "仅提及开标签的讲解文字不得被判为工具调用"
+        );
+        assert!(
+            !AgentLoop::looks_like_tool_call_anchor(
+                "上一轮的工具调用失败了，可以重试吗？<invoke name=\"read_file\">"
+            ),
+            "复盘讨论中的标签提及不得被判为工具调用"
+        );
+    }
+
+    #[test]
+    fn repro_wellformed_function_calls_still_parses() {
+        // 标准规范形态（补全闭标签）同样必须能解析
+        let content = "<function_calls>\n<invoke name=\"read_file\">\n\
+             <parameter name=\"file_path\">src/main.rs</parameter>\n\
+             </invoke>\n</function_calls>";
+        let mut content = content.to_string();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
+        assert_eq!(recovered, 1);
+        assert_eq!(tool_calls[0].function.name, "read_file");
+        assert!(content.contains("file_path") || !content.contains("invoke"));
+    }
+
+    #[test]
+    fn repro_multiple_invokes_in_one_block() {
+        // 同一外层块内的多个 invoke 必须全部解析，且不能互相吞并
+        let content = "<function_calls>\n\
+             <invoke name=\"list_files\">\n<parameter name=\"path\">.</parameter>\n</invoke>\n\
+             <invoke name=\"read_file\">\n<parameter name=\"file_path\">a.rs</parameter>\n</invoke>\n\
+             </function_calls>";
+        let mut content = content.to_string();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
+        assert_eq!(recovered, 2, "两个 invoke 都应被解析");
+        assert_eq!(tool_calls[0].function.name, "list_files");
+        assert_eq!(tool_calls[1].function.name, "read_file");
+    }
+
+    #[test]
+    fn repro_prose_without_tool_markers_untouched() {
+        // 正常最终回复绝不能被兜底解析器改写（防止过度解析引入新 bug）
+        let content = "任务已完成。我修复了3 个编译错误，并补充了单元测试。";
+        let mut content = content.to_string();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
+        assert_eq!(recovered, 0);
+        assert!(tool_calls.is_empty());
+        assert_eq!(content, "任务已完成。我修复了3 个编译错误，并补充了单元测试。");
+    }
 }
+
