@@ -11,7 +11,7 @@ use crate::error::{ToolError, ToolResult};
 use crate::mcp::McpTool;
 use crate::types::{CustomToolConfig, RiskLevel, Tool, ToolCategory, ToolUsageStat};
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,7 +24,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// 从而允许通过 `Arc<ToolRegistry>` 共享并动态注册/注销工具。
 pub struct ToolRegistry {
     /// 工具映射表（名称 → 工具定义）
+    ///
+    /// 只含「活跃工具」：这些工具会出现在给模型的 ToolDefinition 列表里，
+    /// 其 schema 每轮都占输入 token。
     tools: RwLock<HashMap<String, Tool>>,
+
+    /// 延迟工具池（名称 → 工具定义）
+    ///
+    /// v1.0.440：低频能力的停靠区。池内工具**不进模型可见清单**，
+    /// 因此其 schema 不占每轮输入 token；模型按名字调用时由 executor
+    /// 用 [`Self::take_deferred`] 当场装载进 `tools` 并立即执行。
+    deferred: RwLock<HashMap<String, Tool>>,
+
+    /// 延迟工具装载代数计数器
+    ///
+    /// 每次有延迟工具被装载就 +1。agent 侧每轮比对本计数器，
+    /// 变化即知工具清单已变，需要同步 `self.tools` 并解锁快照
+    /// （接受一次有意识的 prompt-cache miss）。
+    deferred_generation: AtomicU64,
 
     /// 分类索引（分类 → 工具名称列表）
     category_index: RwLock<HashMap<ToolCategory, Vec<String>>>,
@@ -35,8 +52,127 @@ impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: RwLock::new(HashMap::new()),
+            deferred: RwLock::new(HashMap::new()),
+            deferred_generation: AtomicU64::new(0),
             category_index: RwLock::new(HashMap::new()),
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 延迟工具（v1.0.440）
+    // -------------------------------------------------------------------------
+
+    /// 注册延迟工具
+    ///
+    /// 延迟工具停在独立池里，不进模型可见清单 —— 目的就是让它的 schema
+    /// 不要每轮都占输入 token。`register()` 遇到 `deferred: true` 的工具
+    /// 会自动路由到这里，两者等价。
+    pub fn register_deferred(&self, mut tool: Tool) -> ToolResult<()> {
+        tool.deferred = true;
+        if self.deferred.read().unwrap_or_else(|e| e.into_inner()).contains_key(&tool.name)
+            || self.contains(&tool.name)
+        {
+            return Err(ToolError::NameConflict(format!(
+                "工具 '{}' 已经注册",
+                tool.name
+            )));
+        }
+        let name = tool.name.clone();
+        self.deferred
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.clone(), tool);
+        tracing::debug!("注册延迟工具: {}", name);
+        Ok(())
+    }
+
+    /// 装载延迟工具：从延迟池移入活跃工具表
+    ///
+    /// 返回装载后的工具定义（重复装载返回 `None`，表示已在活跃表中）。
+    /// 装载成功后 `deferred_generation` +1，agent 侧据此同步工具清单。
+    pub fn take_deferred(&self, name: &str) -> Option<Tool> {
+        // 已在活跃表 → 无需装载
+        if self.contains(name) {
+            return None;
+        }
+        let tool = {
+            let mut deferred = self.deferred.write().unwrap_or_else(|e| e.into_inner());
+            deferred.remove(name)?
+        };
+        let name = tool.name.clone();
+        let category = tool.category.clone();
+
+        // 移入活跃表（不再带 deferred 标记）
+        let mut activated = tool;
+        activated.deferred = false;
+        self.tools
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.clone(), activated.clone());
+        self.category_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(category)
+            .or_default()
+            .push(name.clone());
+
+        self.deferred_generation.fetch_add(1, Ordering::SeqCst);
+        tracing::info!("延迟工具 '{}' 已装载，进入模型工具清单", name);
+        Some(activated)
+    }
+
+    /// 工具当前是否停在延迟池里
+    pub fn is_deferred(&self, name: &str) -> bool {
+        self.deferred
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(name)
+    }
+
+    /// 延迟工具装载代数（agent 侧用于判断工具清单是否变化）
+    pub fn deferred_generation(&self) -> u64 {
+        self.deferred_generation.load(Ordering::SeqCst)
+    }
+
+    /// 延迟工具索引（名称 → 一句话用途），按名称排序，字节序列确定
+    ///
+    /// 供系统提示词 Tier1 生成「可扩展工具」清单：给模型的只是名字和用途，
+    /// 不含 schema；需要时直接按名字调用即可（首次调用会自动装载）。
+    pub fn deferred_catalog(&self) -> Vec<(String, String)> {
+        let deferred = self.deferred.read().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<(String, String)> = deferred
+            .values()
+            .map(|t| {
+                let hint = t
+                    .system_prompt_snippet
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| first_sentence(&t.description));
+                (t.name.clone(), hint)
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    /// 生成「可扩展（延迟）工具」索引段，注入 Tier1
+    ///
+    /// 无延迟工具时返回空字符串。
+    pub fn deferred_tools_section(&self) -> String {
+        let rows = self.deferred_catalog();
+        if rows.is_empty() {
+            return String::new();
+        }
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|(name, hint)| format!("- {}: {}", name, hint))
+            .collect();
+        format!(
+            "<deferred_tools>\n\
+             以下工具默认不加载完整说明以节省上下文；需要时**直接按名字调用**即可，\
+             首次调用会自动装载并立即执行，之后照常可用：\n{}\n</deferred_tools>",
+            lines.join("\n")
+        )
     }
 
     /// 注册工具
@@ -47,6 +183,10 @@ impl ToolRegistry {
     /// # 错误
     /// - `ToolError::NameConflict`: 工具名称已存在
     pub fn register(&self, tool: Tool) -> ToolResult<()> {
+        // v1.0.440：延迟工具不进活跃表，停入延迟池（schema 不占每轮输入 token）
+        if tool.deferred {
+            return self.register_deferred(tool);
+        }
         let mut tools = self.tools.write().unwrap_or_else(|e| e.into_inner());
         if tools.contains_key(&tool.name) {
             return Err(ToolError::NameConflict(format!(
@@ -74,6 +214,19 @@ impl ToolRegistry {
 
     /// 注销工具
     pub fn unregister(&self, name: &str) -> ToolResult<Tool> {
+        // 延迟池里也找一遍，注销对两种注册方式一视同仁。
+        // 延迟工具没进分类索引，无需清理索引，直接返回即可。
+        if let Some(tool) = self
+            .deferred
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name)
+        {
+            self.deferred_generation.fetch_add(1, Ordering::SeqCst);
+            tracing::debug!("注销延迟工具: {}", name);
+            return Ok(tool);
+        }
+
         let tool = {
             let mut tools = self.tools.write().unwrap_or_else(|e| e.into_inner());
             tools
@@ -98,8 +251,24 @@ impl ToolRegistry {
     /// 获取工具定义
     ///
     /// 返回工具的克隆（因为内部使用 `RwLock`，引用无法跨锁返回）。
+    ///
+    /// v1.0.440：查不到时**回退到延迟池**。延迟工具是真实存在的内置工具，
+    /// 只是暂不进模型可见清单；让 `get()` 也能看见它们，agent 层的权限策略
+    /// 查询、工具名校验等既有逻辑就不必逐一改造成"两处都查"，也不会因为
+    /// 查不到而把延迟工具误判成"未注册/需确认/不存在"。
+    ///
+    /// 注意：本方法只影响"能不能查到定义"，不影响"是否暴露给模型" ——
+    /// 后者由 [`Self::all`] / [`Self::visible_to_llm`] 决定，它们只看活跃表。
     pub fn get(&self, name: &str) -> Option<Tool> {
-        self.tools
+        if let Some(tool) = self
+            .tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+        {
+            return Some(tool.clone());
+        }
+        self.deferred
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
@@ -141,8 +310,19 @@ impl ToolRegistry {
     /// 格式：XML 标签化，注入 Tier1 静态前缀，会话期间不变
     /// 仅对有 system_prompt_snippet 或 usage_guidelines 的工具生成条目
     /// 无贡献时返回空字符串
+    ///
+    /// v1.0.440（缓存修复）：**按工具名排序后再拼接**。
+    /// 原先直接遍历 `self.all()` —— 底层是 `HashMap`，迭代顺序不确定，
+    /// 同一份工具集在不同进程/不同会话里会拼出**字节序不同的 Tier1**。
+    /// Tier1 是 provider 前缀缓存最前面的那一块，它一变，后面 system/tools/
+    /// 历史三段缓存整体失效（DeepSeek 等自动前缀缓存按最长公共前缀匹配）。
+    /// 排序后同一版本的 CnCoder 在任何机器上产出的 Tier1 字节完全一致。
+    ///
+    /// 延迟工具不在此段输出（否则其指南就又回到每轮上下文里了）；
+    /// 它们的指南在**装载那一刻**由 executor 随工具结果一次性告知模型。
     pub fn system_prompt_section(&self) -> String {
-        let tools = self.all();
+        let mut tools = self.all();
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
         let mut entries: Vec<String> = Vec::new();
 
         for tool in &tools {
@@ -174,14 +354,17 @@ impl ToolRegistry {
     /// 按分类获取工具
     ///
     /// 返回匹配分类的工具克隆列表。
+    /// 同时覆盖活跃表与延迟池（延迟工具虽然不进模型清单，但**已注册**，
+    /// 按分类查询时应能被找到——`cncoder tools` 这类管理命令需要它）。
     pub fn by_category(&self, category: &ToolCategory) -> Vec<Tool> {
         let tools = self.tools.read().unwrap_or_else(|e| e.into_inner());
-        self.category_index
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(category)
-            .map(|names| names.iter().filter_map(|n| tools.get(n).cloned()).collect())
-            .unwrap_or_default()
+        let deferred = self.deferred.read().unwrap_or_else(|e| e.into_inner());
+        tools
+            .values()
+            .chain(deferred.values())
+            .filter(|t| &t.category == category)
+            .cloned()
+            .collect()
     }
 
     /// 按风险等级筛选工具
@@ -226,12 +409,17 @@ impl ToolRegistry {
             .collect()
     }
 
-    /// 清空注册表
+    /// 清空注册表（含延迟池）
     pub fn clear(&self) {
         self.tools
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.deferred
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.deferred_generation.fetch_add(1, Ordering::SeqCst);
         self.category_index
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -515,6 +703,8 @@ impl ToolRegistry {
         // B1：本地保留工具结果的恢复读取（对齐 Reasonix `session_tool_result`）
         // v1.0.405 专项：注册补齐——此前仅有执行实现而无注册，截断提示引导模型
         // 调用的工具在工具清单里不存在（"提示可用但工具缺席"缺陷），现注册。
+        // v1.0.440：改延迟工具 —— 只在结果真被截断时才用得到，却要每轮带 319+130
+        // token 的 schema。截断提示里已写明工具名，模型照名调用即自动装载。
         self.register(
             Tool::new(
                 "read_tool_result",
@@ -532,10 +722,12 @@ impl ToolRegistry {
                 },
                 "required": ["tool_call_id"]
             }))
+            .with_system_prompt_snippet("工具输出被截断时，按 tool_call_id 分页取回完整结果")
             .with_usage_guidelines([
                 "仅当结果出现截断提示（[工具输出已被截断]/[完整结果已暂存...]/[重复工具结果已省略...]）时用，常规结果勿推测性调用",
                 "页码超范围会返回提示，减小 page 或核对 tool_call_id"
-            ]),
+            ])
+            .with_deferred(),
         )?;
 
         self.register(
@@ -643,7 +835,9 @@ impl ToolRegistry {
             ]),
         )?;
 
-        // ── 后台命令管理工具 ──
+        // ── 网络工具（v1.0.440：延迟加载）──
+        // 绝大多数会话完全不联网，却要每轮带上 180 / 311 token 的 schema。
+        // 改为延迟：模型需要联网时按名字调用，自动装载后照常使用。
         self.register(
             Tool::new(
                 "web_search",
@@ -660,7 +854,9 @@ impl ToolRegistry {
                     "num": {"type": "integer", "description": "结果数量", "default": 5}
                 },
                 "required": []
-            })),
+            }))
+            .with_system_prompt_snippet("搜索互联网（需要查最新资料/文档时用）")
+            .with_deferred(),
         )?;
 
         self.register(
@@ -681,10 +877,12 @@ impl ToolRegistry {
                 },
                 "required": ["url"]
             }))
+            .with_system_prompt_snippet("抓取指定 URL 的网页正文（配合 web_search 用）")
             .with_usage_guidelines([
                 "先用 web_search 找到来源链接，再用 web_fetch 抓取原文",
                 "页面过大时调小 max_length，或改用 text 格式"
-            ]),
+            ])
+            .with_deferred(),
         )?;
 
         self.register(
@@ -738,10 +936,13 @@ impl ToolRegistry {
             ]),
         )?;
 
-        // 会话工具（list_sessions / read_session_history）与子代理工具
-        // （run_subagents_parallel）按需注册：依赖仅 GUI 入口注入的回调/管理器，
-        // CLI/server 未接线，注册即必败。见 register_session_tools /
-        // register_subagent_tools。
+        // v1.0.440：以下全部为「延迟工具」—— 低频、但一旦需要就不可或缺。
+        // 它们注册进延迟池，不进模型可见清单，schema 不占每轮输入 token。
+        //
+        // 之所以现在能无条件注册（不再分「核心 / 仅 GUI」两套路径），
+        // 正是因为延迟池不占上下文：即使某个入口没接线（如 CLI 未注入
+        // session_history_searcher），最坏情况也只是**调用时**报错，
+        // 而不是平白让模型每轮多背几百 token 的必败工具 schema。
 
         // ── script 工具（R13-P3）──
         //
@@ -749,26 +950,39 @@ impl ToolRegistry {
         // 只把摘要交给模型（移植自 pi codemode 的核心思想）。
         // 定义见 script::host::build_tool。
         //
-        // 必须注册在**本函数内**：只有这里是无条件执行的路径
-        // （register_subagent_tools 依赖 GUI 注入，CLI/server 不会调用）。
-        self.register(crate::script::host::build_tool())?;
+        // 它是全部工具里最占地方的一个（schema 1079 + 指南 434 ≈ 1513 token），
+        // 却只在「批量调用 / 过滤大输出」时才用得上 —— 延迟加载的首选对象。
+        self.register(crate::script::host::build_tool().with_deferred())?;
 
-        tracing::info!("已注册 {} 个内置工具", self.count());
+        // 会话历史工具：无条件注册为延迟工具（此前仅 GUI 注册，CLI 完全没有）。
+        // 见 register_session_tools —— 该方法保留仅为兼容既有调用方。
+        self.register_session_tools()?;
+        // 子代理工具：无条件注册为延迟工具（CLI 与 GUI 都已接线）。
+        self.register_subagent_tools()?;
+
+        tracing::info!(
+            "已注册 {} 个内置工具（其中 {} 个为延迟工具，不占每轮上下文）",
+            self.count(),
+            self.deferred_catalog().len()
+        );
         Ok(())
     }
 
-    /// 按需注册会话历史工具（v1.0.405 精简）
+    /// 注册会话历史工具（v1.0.440 改为延迟工具，无条件注册）
     ///
-    /// list_sessions / read_session_history 依赖 ToolContext 注入的
-    /// SessionHistorySearcher（session_history_searcher）。仅当入口实际接线时
-    /// 才应调用本方法（当前为 GUI 入口）；未接线入口（CLI/server/headless）
-    /// 调用这两个工具必然返回「会话历史搜索器未初始化」，故不注册。
+    /// 历史沿革：v1.0.405 曾把这两个工具做成「按需注册 —— 只有 GUI 能注册」，
+    /// 理由是它们依赖 ToolContext 注入的 SessionHistorySearcher，未接线的入口
+    /// （CLI/server/headless）"注册即必败"。这个理由在**工具每轮都占上下文**
+    /// 的前提下成立，但代价是 CLI 用户永远没有会话历史工具。
     ///
-    /// 对已存在的同名工具跳过（与 register_custom_tools 的重复语义一致），
-    /// 重复调用安全。
+    /// v1.0.440：既然改成了延迟工具（不占上下文），"注册即必败"的顾虑就不存在
+    /// 了 —— 未接线入口最坏只是**调用时**报错，不影响其它任何东西。
+    /// 于是这里可以无条件注册，CLI 与 GUI 一视同仁（CLI 的 searcher 也已接线）。
+    ///
+    /// 对已存在的同名工具跳过（活跃表或延迟池任一命中即跳过），重复调用安全。
     pub fn register_session_tools(&self) -> ToolResult<()> {
         fn register_or_skip(registry: &ToolRegistry, tool: Tool) -> ToolResult<()> {
-            if registry.contains(&tool.name) {
+            if registry.contains(&tool.name) || registry.is_deferred(&tool.name) {
                 tracing::debug!("会话工具 '{}' 已注册，跳过", tool.name);
                 return Ok(());
             }
@@ -789,7 +1003,9 @@ impl ToolRegistry {
                 "properties": {
                     "limit": {"type": "integer", "description": "最多返回条数（默认 10）", "default": 10}
                 }
-            })),
+            }))
+            .with_system_prompt_snippet("列出历史会话（要回看以前某次对话时用）")
+            .with_deferred(),
         )?;
 
         register_or_skip(
@@ -812,23 +1028,28 @@ impl ToolRegistry {
                     "max_fallback_sessions": {"type": "integer", "description": "不指定 session_id 时最多回溯几个会话（默认 3）", "default": 3}
                 }
             }))
+            .with_system_prompt_snippet("读取某个历史会话的消息（配合 list_sessions 用）")
+            .with_deferred(),
         )?;
 
-        tracing::info!("已注册 2 个会话历史工具（list_sessions / read_session_history）");
+        tracing::debug!("会话历史工具（list_sessions / read_session_history）已在延迟池就位");
         Ok(())
     }
 
-    /// 按需注册并行子代理工具（v1.0.405 精简）
+    /// 注册并行子代理工具（v1.0.440 改为延迟工具，无条件注册）
     ///
     /// run_subagents_parallel 的真正执行在 agent 层的 SubagentManager
     /// （agent.rs 拦截后分派），tools crate 内仅有"子代理管理器未初始化"
-    /// 的失败存根。仅当入口确实创建并注入了 SubagentManager 时才应调用
-    /// 本方法（当前为 GUI 入口，且要求已配置默认 provider）；CLI/server/
-    /// headless 未接线，注册即必败，故不随默认集注册。
+    /// 的失败存根。
+    ///
+    /// ⚠️ 更正一处长期错误注释：旧注释称"CLI/server/headless 未接线"，
+    /// 实际 `cncoder-cli/src/main.rs` 的 `create_subagent_manager()` 一直在
+    /// 调用本方法，CLI 用户从来都有这个工具；真正没接线的是 server/headless。
+    /// v1.0.440 起无条件注册为延迟工具，不再分入口。
     ///
     /// 对已存在的同名工具跳过，重复调用安全。
     pub fn register_subagent_tools(&self) -> ToolResult<()> {
-        if self.contains("run_subagents_parallel") {
+        if self.contains("run_subagents_parallel") || self.is_deferred("run_subagents_parallel") {
             tracing::debug!("子代理工具 'run_subagents_parallel' 已注册，跳过");
             return Ok(());
         }
@@ -860,9 +1081,11 @@ impl ToolRegistry {
                 },
                 "required": ["tasks"]
             }))
+            .with_system_prompt_snippet("并行派发多个独立子代理（宽泛可切分任务用）")
             .with_usage_guidelines([
                 "任务互不重叠、按区域切分，写操作各管不同文件；第一批跑完再派下一批"
-            ]),
+            ])
+            .with_deferred(),
         )?;
         tracing::info!("已注册子代理工具 run_subagents_parallel");
 
@@ -871,6 +1094,25 @@ impl ToolRegistry {
         // 注册点在 register_builtin_tools（见该函数末尾）。
 
         Ok(())
+    }
+}
+
+/// 取描述文本的第一句（按中英文句号/换行切），用于延迟工具索引
+///
+/// 延迟工具若没有显式写 `system_prompt_snippet`，就用描述首句当索引文案，
+/// 避免把整段描述塞进每轮上下文（那就失去延迟加载的意义了）。
+fn first_sentence(text: &str) -> String {
+    // 注意：`find` 返回字节下标，一定落在字符边界上，切片安全；
+    // 但回退值 `text.len().min(40)` 未必是边界，故统一走 chars() 取前 40 字。
+    let cut = text.find(|c| c == '。' || c == '\n' || c == '.' || c == '；');
+    let s = match cut {
+        Some(i) => text[..i].trim().to_string(),
+        None => text.chars().take(40).collect::<String>(),
+    };
+    if s.is_empty() {
+        text.chars().take(40).collect()
+    } else {
+        s
     }
 }
 
@@ -916,22 +1158,31 @@ mod tests {
         names
     }
 
-    /// v1.0.439：内置工具清单护栏（核心集，无条件注册）。
+    /// 取延迟池中的工具名（排序后）。
+    fn deferred_names_sorted(registry: &ToolRegistry) -> Vec<String> {
+        let mut names: Vec<String> = registry
+            .deferred_catalog()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// v1.0.440：模型可见的**核心工具清单**护栏（每轮都占输入 token 的那一份）。
     ///
-    /// 背景：工具数量历史上从 14 → 99 → 13 → 17，**每次变动都没有显式确认**，
+    /// 背景：工具数量历史上从 14 → 99 → 13 → 17 → 14，**每次变动都没有显式确认**，
     /// 用户察觉时已经「莫名多出好几个」。99 个那会儿模型挑工具本身就是负担；
     /// 反过来，v1.0.405 精简时又把 `delete_file`/`move_file` 一并砍掉，
     /// 至今没有替代 —— 属于「无声的能力缺口」。
     ///
-    /// 内置工具分三层，这里钉死的是最外层（所有入口都会有）：
-    ///   核心集 11 个（本测试）
-    ///   + 会话集 2 个（register_session_tools，仅 GUI）
-    ///   + 子代理 1 个（register_subagent_tools，仅 GUI 且已注入管理器）
-    ///   = GUI 全开 14 个，CLI/headless 11 个。
-    ///
     /// v1.0.439：移除 check_command / list_background_commands /
     /// kill_background_command —— 后台命令启动回执已给出 OS PID 与日志路径，
     /// 「查状态 / 终止」用 taskkill、ps、read_file 即可，不必占三个工具位。
+    ///
+    /// v1.0.440：把 7 个低频工具移入延迟池（见
+    /// [`deferred_tool_inventory_is_frozen`]）。核心集从 14 降到 7，
+    /// 每轮输入从约 9300 token 降到约 6000 —— 工具定义与指南原本占了七成。
     ///
     /// 目的不是禁止增删，而是禁止**悄悄**增删：任何人改动数量都会让测试变红，
     /// 逼他打开这个文件想清楚「为什么」，再同步更新清单与 CHANGELOG。
@@ -945,13 +1196,9 @@ mod tests {
             "edit_file",
             "list_directory",
             "read_file",
-            "read_tool_result",
             "run_command",
-            "script",
             "search_files",
             "todo_write",
-            "web_fetch",
-            "web_search",
             "write_file",
         ];
 
@@ -959,7 +1206,8 @@ mod tests {
             names, expected,
             "核心内置工具清单发生变化（当前 {} 个，期望 {} 个）。\n\
              若为有意增删：同步更新本清单并在 CHANGELOG 写明理由。\n\
-             若无意：查 register_builtin_tools 是否有工具被误注册/误删除。\n\
+             若无意：查 register_builtin_tools 是否有工具被误注册/误删除，\n\
+             或某个工具被误加上 .with_deferred()。\n\
              当前实际: {:?}",
             names.len(),
             expected.len(),
@@ -967,44 +1215,35 @@ mod tests {
         );
     }
 
-    /// v1.0.439：GUI 全开时的完整清单（核心 11 + 会话 2 + 子代理 1 = 14）。
+    /// v1.0.440：延迟工具清单护栏。
     ///
-    /// 这层单独钉死，是因为「按需注册」的工具最容易悄悄变化 ——
-    /// 改 GUI 接线时顺手多注册一个，CLI 侧完全无感。
+    /// 这些工具注册在延迟池：不进模型可见清单，schema 不占每轮输入 token，
+    /// 系统提示词里只留一行「名字 + 用途」索引；模型按名字调用时自动装载。
+    ///
+    /// 判定标准（新增工具时应照此自查）：
+    /// - 高频必用（read/write/edit/search/list/run/todo）→ 核心集
+    /// - 低频但必要（script 批量处理、联网、历史会话、子代理、截断恢复）→ 延迟池
+    /// - OS 命令能方便替代（rm/mv/cp/git）→ 根本不做工具
     #[test]
-    fn gui_full_tool_inventory_is_frozen() {
+    fn deferred_tool_inventory_is_frozen() {
         let registry = ToolRegistry::new();
         registry.register_builtin_tools().expect("注册内置工具失败");
-        registry
-            .register_session_tools()
-            .expect("注册会话工具失败");
-        registry
-            .register_subagent_tools()
-            .expect("注册子代理工具失败");
 
-        let names = visible_names(&registry);
+        let names = deferred_names_sorted(&registry);
         let expected = vec![
-            "edit_file",
-            "list_directory",
             "list_sessions",
-            "read_file",
             "read_session_history",
             "read_tool_result",
-            "run_command",
             "run_subagents_parallel",
             "script",
-            "search_files",
-            "todo_write",
             "web_fetch",
             "web_search",
-            "write_file",
         ];
 
         assert_eq!(
             names, expected,
-            "GUI 全开清单发生变化（当前 {} 个，期望 {} 个）。\n\
-             注意按需注册层（register_session_tools / register_subagent_tools）\n\
-             的增删在 CLI 侧不会暴露，务必同步更新本清单与 CHANGELOG。\n\
+            "延迟工具清单发生变化（当前 {} 个，期望 {} 个）。\n\
+             增删延迟工具会直接改变每轮输入 token，务必同步更新本清单与 CHANGELOG。\n\
              当前实际: {:?}",
             names.len(),
             expected.len(),
@@ -1012,25 +1251,120 @@ mod tests {
         );
     }
 
-    /// v1.0.439：会话工具不得进核心集。
+    /// v1.0.440：延迟工具必须能被装载，装载后进入模型可见清单且不再延迟。
     ///
-    /// list_sessions / read_session_history 依赖 GUI 注入的
-    /// SessionHistorySearcher，CLI 未接线时调用必然报「搜索器未初始化」。
-    /// 若有人图省事把它们挪进 register_builtin_tools，CLI 上就会多出两个
-    /// 注定失败的工具 —— 模型会去调，然后拿到错误。这里显式拦住。
+    /// 这是整套延迟机制的契约测试：只进不出（装载不回来）的池子等于
+    /// 把工具永久藏起来，模型调用会一直拿到「工具不存在」。
     #[test]
-    fn session_tools_stay_out_of_core_set() {
+    fn deferred_tool_loads_into_active_set() {
         let registry = ToolRegistry::new();
         registry.register_builtin_tools().expect("注册内置工具失败");
-        let names = visible_names(&registry);
-        assert!(
-            !names.contains(&"list_sessions".to_string()),
-            "list_sessions 必须按需注册，不能进核心集（CLI 未接线，注册即必败）"
+
+        // 装载前：不可见、在延迟池
+        assert!(registry.is_deferred("script"));
+        assert!(!registry.contains("script"));
+        assert!(!visible_names(&registry).contains(&"script".to_string()));
+        let gen0 = registry.deferred_generation();
+
+        // 装载
+        let loaded = registry.take_deferred("script").expect("script 应在延迟池");
+        assert!(!loaded.deferred, "装载后应清掉 deferred 标记");
+        assert!(registry.contains("script"));
+        assert!(!registry.is_deferred("script"));
+        assert!(visible_names(&registry).contains(&"script".to_string()));
+        assert_eq!(
+            registry.deferred_generation(),
+            gen0 + 1,
+            "装载必须推进 deferred_generation，否则 agent 侧无法察觉工具清单变化"
         );
-        assert!(
-            !names.contains(&"read_session_history".to_string()),
-            "read_session_history 必须按需注册，不能进核心集（CLI 未接线，注册即必败）"
+
+        // 重复装载是幂等的（返回 None，不再推进代数）
+        assert!(registry.take_deferred("script").is_none());
+        assert_eq!(registry.deferred_generation(), gen0 + 1);
+    }
+
+    /// v1.0.440：Tier1 工具指南段必须字节级确定（缓存命中前提）。
+    ///
+    /// 旧实现直接遍历 `HashMap`，同一份工具集在不同进程里拼出的 Tier1
+    /// 字节序不同 —— Tier1 是前缀缓存最前面那块，它一变后面全失效。
+    /// 这里用「两个独立注册表产出完全相同字符串」来钉死这个性质。
+    #[test]
+    fn system_prompt_section_is_byte_stable() {
+        let a = ToolRegistry::new();
+        a.register_builtin_tools().unwrap();
+        let b = ToolRegistry::new();
+        b.register_builtin_tools().unwrap();
+
+        assert_eq!(
+            a.system_prompt_section(),
+            b.system_prompt_section(),
+            "两次构建的 Tier1 工具指南段必须完全一致（否则跨会话前缀缓存必失效）"
         );
+    }
+
+    /// v1.0.440：延迟工具索引段同样必须字节级确定。
+    #[test]
+    fn deferred_tools_section_is_byte_stable_and_compact() {
+        let a = ToolRegistry::new();
+        a.register_builtin_tools().unwrap();
+        let b = ToolRegistry::new();
+        b.register_builtin_tools().unwrap();
+        assert_eq!(a.deferred_tools_section(), b.deferred_tools_section());
+
+        let section = a.deferred_tools_section();
+        assert!(section.starts_with("<deferred_tools>"));
+        // 索引只需给出名字 + 一句话，不得把完整 schema/指南塞进来
+        for name in [
+            "script",
+            "web_search",
+            "web_fetch",
+            "run_subagents_parallel",
+            "list_sessions",
+            "read_session_history",
+            "read_tool_result",
+        ] {
+            assert!(
+                section.contains(&format!("- {}:", name)),
+                "延迟索引缺少 {} 的条目",
+                name
+            );
+        }
+        // 索引只留"什么时候用"，不得把 script 的完整 rhai API 清单搬进来
+        // （那只比完整 schema 短一点，等于白做延迟加载）
+        for api in [
+            "tools.grep_lines",
+            "tools.read_all",
+            "tools.page_next",
+            "store.set",
+            "max_output_tokens",
+        ] {
+            assert!(
+                !section.contains(api),
+                "延迟索引里不应出现 script 的完整 API 说明（出现 {}，等于没省）",
+                api
+            );
+        }
+    }
+
+    /// v1.0.440：会话/子代理工具在**所有**入口都在延迟池里就位（不再只属于 GUI）。
+    #[test]
+    fn session_and_subagent_tools_available_everywhere() {
+        let registry = ToolRegistry::new();
+        registry.register_builtin_tools().expect("注册内置工具失败");
+        for name in [
+            "list_sessions",
+            "read_session_history",
+            "run_subagents_parallel",
+        ] {
+            assert!(
+                registry.is_deferred(name),
+                "{} 应在延迟池就位（CLI 与 GUI 一视同仁），当前不在",
+                name
+            );
+        }
+        // 且再次调用旧的两个入口方法不会报错（兼容既有调用方）
+        registry.register_session_tools().unwrap();
+        registry.register_subagent_tools().unwrap();
     }
 
     #[test]
@@ -1171,7 +1505,10 @@ mod tests {
         assert!(registry.count() > 0);
         assert!(registry.contains("read_file"));
         assert!(registry.contains("run_command"));
-        assert!(registry.contains("web_search"));
+        // v1.0.440：web_search 是延迟工具，在延迟池而非活跃表。
+        // 用 get()（会回退查延迟池）校验"工具确实存在"，而不是 contains()。
+        assert!(registry.is_deferred("web_search"));
+        assert!(registry.get("web_search").is_some());
     }
 
     #[test]

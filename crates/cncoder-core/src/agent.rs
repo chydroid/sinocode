@@ -3357,6 +3357,17 @@ pub struct AgentLoop {
     /// 上一次构建时的 Tier1 哈希，用于快速判断是否需要重建
     last_tier1_hash: u64,
 
+    /// v1.0.440：上一次观测到的「延迟工具装载代数」
+    ///
+    /// 延迟工具（script / web_search / web_fetch / 会话历史 / 子代理 / 截断恢复）
+    /// 平时不进模型可见清单，模型首次按名字调用时由 executor 当场装载进注册表。
+    /// 装载会让 `registry.deferred_generation()` +1；本字段与之比对即可察觉
+    /// 「工具清单变了」，进而把新工具补进 `self.tools` 并解锁快照。
+    ///
+    /// 这与 `mcp_late_register_resolved` 是同一类问题的两种来源，处理方式一致：
+    /// 接受一次有意识的 prompt-cache miss，然后重新 latch 住不再变动。
+    last_deferred_generation: u64,
+
     /// 语义级写工具重复失败熔断记录（D2，对齐 Reasonix `repeat_failure_guard`）
     ///
     /// key = 语义签名 `"{tool_name}\u{0}{path}\u{0}{old_strings}"`。区别于已有的
@@ -3732,8 +3743,20 @@ impl AgentLoop {
 
         // 注入工具使用指南（Pi 式 promptSnippet + promptGuidelines 汇总）
         // Tier1 静态前缀的一部分，会话期间不变
+        //
+        // v1.0.440：同时拼上「延迟工具索引」。低频工具（script / 联网 / 会话历史 /
+        // 子代理 / 截断恢复）的 schema 不再每轮携带，只在索引里留「名字 + 一句话用途」；
+        // 模型需要时按名字直接调用，executor 当场装载并立即执行。
+        // 索引本身字节确定，与指南段一起构成稳定的 Tier1 缓存前缀。
         {
-            let tools_section = executor.registry().system_prompt_section();
+            let mut tools_section = executor.registry().system_prompt_section();
+            let deferred_section = executor.registry().deferred_tools_section();
+            if !deferred_section.is_empty() {
+                if !tools_section.is_empty() {
+                    tools_section.push_str("\n\n");
+                }
+                tools_section.push_str(&deferred_section);
+            }
             if !tools_section.is_empty() {
                 context
                     .builder_mut()
@@ -3931,6 +3954,7 @@ impl AgentLoop {
             context_snapshot_store: None,
             last_system_build: None,
             last_tier1_hash: 0,
+            last_deferred_generation: 0,
             turn_result_fingerprints: std::collections::HashMap::new(),
             turn_executed_calls: std::collections::HashMap::new(),
             write_failure_records: std::collections::HashMap::new(),
@@ -5485,6 +5509,57 @@ impl AgentLoop {
         if tool_name == "mcp" {
             self.unlock_tools();
         }
+    }
+
+    /// v1.0.440：同步「延迟工具装载」带来的工具清单变化
+    ///
+    /// 延迟工具（script / web_search / web_fetch / 会话历史 / 子代理 / 截断恢复）
+    /// 平时停在 registry 的延迟池里，不进模型可见清单；模型首次按名字调用时
+    /// executor 当场把它装载进 registry 并立即执行。此时 **registry 变了，但
+    /// `self.tools` 没变** —— 若不处理，下一轮模型仍然看不到该工具的 schema，
+    /// 每次想用都得"盲调"。
+    ///
+    /// 本方法比对 `deferred_generation`：
+    /// - 未变：直接返回（零开销，常规路径）
+    /// - 已变：把 registry 中新增的可见工具补进 `self.tools`，重新排序去重，
+    ///   然后 `unlock_tools()` 使下一轮重建快照并重置 cache_tracker。
+    ///
+    /// 缓存影响：装载必然改变 tools 前缀，这一轮的 prompt cache 一定会 miss
+    /// —— 这是**有意识且只发生一次**的代价，与 MCP 工具晚注册同款处理。
+    /// 装载完成后清单重新 latch 住，后续轮次恢复稳定命中。
+    pub fn sync_deferred_tools(&mut self) {
+        let gen = self.executor.registry().deferred_generation();
+        if gen == self.last_deferred_generation {
+            return;
+        }
+        self.last_deferred_generation = gen;
+
+        // 把 registry 中已可见、但 self.tools 里还没有的工具补进来。
+        // visible_to_llm() 不含延迟池，所以这里只会补到"已装载"的那些。
+        let registry_tools = self.executor.registry().visible_to_llm();
+        let mut added: Vec<String> = Vec::new();
+        for tool in registry_tools {
+            if !self
+                .tools
+                .iter()
+                .any(|t| t.function.name == tool.name)
+            {
+                self.tools.push(crate::convert::tool_to_definition(&tool));
+                added.push(tool.name);
+            }
+        }
+        if added.is_empty() {
+            return;
+        }
+
+        // 排序归一化：保证工具 schema 字节序列确定（跨会话缓存命中的前提）
+        self.deduplicate_tools_in_place();
+        // 工具清单变了 → 解锁快照 + 重置 cache_tracker
+        self.unlock_tools();
+        info!(
+            "延迟工具已装载并进入模型清单: {:?}（本次 prompt cache 将 miss 一次，之后恢复稳定）",
+            added
+        );
     }
 
     /// 检测"幽灵 MCP 服务器"：注册表中有其 `mcp__{server}__{tool}` 工具，
@@ -17952,7 +18027,13 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                         self.readonly_calls_without_parallel = 0;
                     }
                     parallel_result
-                } else if self.executor.registry().get(&tool_name).is_some() {
+                } else if self.executor.registry().get(&tool_name).is_some()
+                    // v1.0.440：延迟工具此刻还在延迟池里（registry.get 查不到），
+                    // 但它是真实存在的内置工具 —— 必须走标准路径，让 executor 在
+                    // execute_inner 里当场装载并执行。漏掉这个分支的话，模型调用
+                    // script/web_search 等会被误判成 MCP 工具而"未找到"。
+                    || self.executor.registry().is_deferred(&tool_name)
+                {
                     // 标准工具：带自动重试（瞬时错误自动恢复）
                     self.execute_tool_with_retry(&tool_name, &args).await
                 } else {
@@ -18104,6 +18185,12 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         for tc in &tool_calls {
             self.unlock_tools_if_needed(&tc.function.name);
         }
+
+        // v1.0.440：延迟工具自动装载后的清单同步。
+        // 本轮若有延迟工具被首次调用（executor 当场装载），registry 变了而
+        // self.tools 还没变 —— 在这里补进去并解锁快照，下一轮模型就能看到
+        // 该工具的完整 schema，不用每次"盲调"。
+        self.sync_deferred_tools();
 
         // R16-DEEP-041: 清理临时批准的工具，防止一次性批准变成永久批准。
         // 从 runtime_overrides 中移除 temp_approved_tools 中的工具，

@@ -219,6 +219,19 @@ pub struct Tool {
     /// 典型场景：search_content → search_files、git_status → run_command 等。
     #[serde(default)]
     pub hidden_from_llm: bool,
+
+    /// 是否为「延迟工具」（v1.0.440）。
+    ///
+    /// 延迟工具注册在独立的延迟池里，**不进模型可见清单**，因此其 schema
+    /// （name + description + parameters）不占每轮输入 token。系统提示词里
+    /// 只保留一行「名称 + 一句话用途」的索引；模型直接按名字调用时，
+    /// executor 会**当场装载**并立即执行（不额外多一轮），装载后该工具
+    /// 进入常规清单，后续轮次正常携带完整 schema。
+    ///
+    /// 适用对象：低频但一旦需要就不可或缺的能力（script / web_search /
+    /// web_fetch / run_subagents_parallel / 会话历史工具）。
+    #[serde(default)]
+    pub deferred: bool,
 }
 
 /// 默认工具超时时间（秒）
@@ -252,12 +265,22 @@ impl Tool {
             system_prompt_snippet: None,
             usage_guidelines: Vec::new(),
             hidden_from_llm: false,
+            deferred: false,
         }
     }
 
     /// 对 LLM 隐藏此工具（渐进式废弃场景：executor 保留兼容但 LLM 看不到）
     pub fn with_hidden_from_llm(mut self) -> Self {
         self.hidden_from_llm = true;
+        self
+    }
+
+    /// 标记为「延迟工具」（v1.0.440）
+    ///
+    /// 延迟工具不进模型可见清单（schema 不占输入 token），只在系统提示词
+    /// 里留一行索引；模型按名字调用时由 executor 当场装载并执行。
+    pub fn with_deferred(mut self) -> Self {
+        self.deferred = true;
         self
     }
 

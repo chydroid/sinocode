@@ -1581,13 +1581,39 @@ impl ToolExecutor {
                 return Ok(result.with_duration(duration));
             }
 
+            // v1.0.440：首次装载的延迟工具，其使用指南随本次结果一并交给模型
+            // （声明在块外，供末尾 Ok(result) 处使用）
+            let mut deferred_hint = String::new();
+
             // 3. 风险等级检查（对所有工具生效）
             if !is_mcp_tool {
+                // v1.0.440：延迟工具自动装载。
+                //
+                // 延迟工具停在 registry 的延迟池里，不进模型可见清单（schema 不占
+                // 每轮输入 token），只有在系统提示词的 `<deferred_tools>` 索引里
+                // 露一个名字 + 一句话用途。模型按名字直接调用时，这里把它从延迟池
+                // 装载进活跃表，**当场继续执行** —— 不额外多花一轮往返。
+                //
+                // 装载会推进 registry 的 deferred_generation，agent 侧下一轮据此
+                // 同步工具清单并解锁快照（接受一次有意识的 prompt-cache miss，
+                // 与 MCP 工具晚注册同一套处理）。之后该工具照常带完整 schema。
+                let loaded_deferred = if self.registry.is_deferred(tool_name) {
+                    self.registry.take_deferred(tool_name)
+                } else {
+                    None
+                };
+
                 let tool = self
                     .registry
                     .get(tool_name)
                     .ok_or_else(|| {
-                        let suggestion = format_tool_suggestion(tool_name, &self.registry.names());
+                        // v1.0.440：模型若调了一个**确实存在过**但当前不在任何池里
+                        // 的名字，把可装载的延迟工具也列进建议里，避免它反复重试。
+                        let mut candidates = self.registry.names();
+                        candidates.extend(
+                            self.registry.deferred_catalog().into_iter().map(|(n, _)| n),
+                        );
+                        let suggestion = format_tool_suggestion(tool_name, &candidates);
                         // R2.4-FIX：未找到工具时除了纠错建议，还明确告知"工具不存在，
                         // 请使用工具清单中的名称"，避免模型把失败误解为参数问题而反复重试
                         // 同一臆造名（实测会话：create_file 连续被调用）。
@@ -1596,6 +1622,15 @@ impl ToolExecutor {
                             tool_name, suggestion
                         ))
                     })?;
+
+                // 首次装载的延迟工具：把它的使用指南随本次结果一并交给模型。
+                // 指南原本在 Tier1（每轮都在），延迟后不在了；装载这一刻补上，
+                // 模型下一次调用就有完整说明，不会因为没见过规则而反复写错
+                // （典型：script 必须 sink.text(...) 输出）。
+                deferred_hint = loaded_deferred
+                    .as_ref()
+                    .map(|t| Self::format_deferred_load_notice(t))
+                    .unwrap_or_default();
 
                 // 3.1 权限规则检查（对标 Claude Code 的 allow/deny/ask 系统）
                 // 用户已运行时授权的工具跳过此检查；全权模式下将 Ask 视为 Allow，
@@ -1987,7 +2022,55 @@ impl ToolExecutor {
                 }
             }
 
+            // v1.0.440：首次装载的延迟工具 —— 把它的使用指南附在本次结果末尾。
+            // 指南原本每轮都在 Tier1 里，延迟后不在了；装载这一刻补一次，
+            // 后续轮次该工具已在清单里，模型能直接看到 schema，无需再补。
+            let result = if deferred_hint.is_empty() {
+                result
+            } else {
+                Self::attach_deferred_notice(result, &deferred_hint)
+            };
+
             Ok(result)
+    }
+
+    /// 生成「延迟工具已装载」的一次性说明（随本次工具结果交给模型）
+    ///
+    /// 内容 = 工具名 + 完整描述 + 该工具的使用指南（若有）。
+    /// 只在本轮出现一次，不进 Tier1，因此不会长期占用上下文。
+    fn format_deferred_load_notice(tool: &crate::types::Tool) -> String {
+        let mut s = String::new();
+        s.push_str(&format!(
+            "\n\n[工具 {} 已装载] 完整参数说明：{}\n",
+            tool.name, tool.description
+        ));
+        if !tool.usage_guidelines.is_empty() {
+            s.push_str("使用要点：\n");
+            for g in &tool.usage_guidelines {
+                s.push_str(&format!("- {}\n", g));
+            }
+        }
+        s
+    }
+
+    /// 把装载说明追加到工具结果内容上（失败结果则追加到错误信息上）
+    fn attach_deferred_notice(
+        result: ToolExecutionResult,
+        notice: &str,
+    ) -> ToolExecutionResult {
+        let mut result = result;
+        if result.success {
+            match result.content.take() {
+                Some(c) => result.content = Some(format!("{}{}", c, notice)),
+                None => result.content = Some(notice.trim_start().to_string()),
+            }
+        } else {
+            match result.error.take() {
+                Some(e) => result.error = Some(format!("{}{}", e, notice)),
+                None => result.error = Some(notice.trim_start().to_string()),
+            }
+        }
+        result
     }
 
     /// 批量执行工具（并行）
@@ -17423,7 +17506,7 @@ async fn offset_beyond_eof_does_not_lie() {
                 name
             );
             assert!(
-                registry.contains(name),
+                registry.get(name).is_some(),
                 "{} 在白名单里但未注册 —— 白名单与实际注册漂移了",
                 name
             );

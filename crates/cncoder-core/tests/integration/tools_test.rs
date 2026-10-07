@@ -176,26 +176,47 @@ async fn test_search_files_invalid_regex() {
 ///   仅入口注入 SubagentManager 时加载——GUI 与 CLI 已接线，server/headless
 ///   手写循环无拦截层未接线，tools crate 内是"未初始化即失败"存根，注册即必败）。
 ///
-/// v1.0.439：移除 check_command / list_background_commands / kill_background_command
-///   三个后台命令管理工具，默认集降为 **11 个**。判据：操作系统自带命令能方便
-///   替代的能力不占工具位 —— 后台启动回执现已给出 OS PID（可 taskkill / kill）
-///   与日志路径（可 read_file 查进度），原先唯一的真实缺口（拿不到 PID、读不到
-///   内存中的输出）已补上，三工具因此不再必要。
+/// v1.0.440：内置工具分两层 —— 7 个核心（每轮携带 schema）+ 7 个延迟（按需加载）。
 ///
-/// v1.0.431：默认集曾为 **14 个**（上述 13 个 + script）。script 注册在
-/// register_builtin_tools 末尾（registry.rs `build_tool()`），此前多轮回归
-/// 集成测试的期望值停在 13 未同步，导致本测试长期悬红——守门点本身没错，
-/// 是口径过期。下方 expected 清单已把 script 纳入，防止它重演
-/// 「代码已写、测试却绿、实际从未注册」那次事故。
+/// 历史：v1.0.431 默认集 14 个（含 script）；v1.0.439 移除 check_command /
+/// list_background_commands / kill_background_command 三个后台命令管理工具 → 11 个；
+/// v1.0.440 再把 7 个低频工具移入延迟池（不占每轮输入 token），活跃核心集降为 7。
+///
+/// 判定点：
+/// - 活跃核心集 = 7（count 不含延迟池）
+/// - 延迟池 = 7
+/// - 关键工具（无论活跃还是延迟）都已注册，可用 registry.get 取到
+/// - 真正删除过的工具名（grep_search / delete_file / check_command …）任何池都不在
 #[test]
 fn test_all_builtin_tools_registered() {
     let registry = ToolRegistry::default();
-    let tools = registry.all();
 
-    assert_eq!(tools.len(), 11, "内置工具应为 11 个，实际 {}", tools.len());
+    // 活跃核心集 7 个
+    assert_eq!(
+        registry.count(),
+        7,
+        "活跃核心工具应为 7 个，实际 {}",
+        registry.count()
+    );
+    // 延迟池 7 个
+    assert_eq!(
+        registry.deferred_catalog().len(),
+        7,
+        "延迟工具应为 7 个，实际 {}",
+        registry.deferred_catalog().len()
+    );
 
-    // 验证关键工具存在
-    let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+    // 合并已注册集合（活跃 + 延迟），用于存在性校验
+    let mut registered: Vec<String> = registry
+        .all()
+        .iter()
+        .map(|t| t.name.clone())
+        .chain(registry.deferred_catalog().into_iter().map(|(n, _)| n))
+        .collect();
+    registered.sort();
+    registered.dedup();
+
+    // 验证关键工具存在（无论活跃还是延迟）
     for expected in [
         "read_file",
         "read_tool_result",
@@ -207,16 +228,20 @@ fn test_all_builtin_tools_registered() {
         "web_search",
         "web_fetch",
         "todo_write",
-        // v1.0.405：后台命令管理工具补注册（run_command 后台工作流闭环）
-        // v1.0.431：script 须在默认注册表中。它历史上出过一次「代码已写、
-        // 测试全绿、实际从未注册」，故此处显式守门（见 register_builtin_tools
-        // 末尾 build_tool() 的注册点）。
         "script",
+        "list_sessions",
+        "read_session_history",
+        "run_subagents_parallel",
     ] {
-        assert!(tool_names.contains(&expected), "缺少 {} 工具", expected);
+        assert!(
+            registered.iter().any(|n| n == expected),
+            "缺少 {} 工具（已注册集合: {:?}）",
+            expected,
+            registered
+        );
     }
 
-    // 已删除/按需加载的工具名不得出现在默认注册表
+    // 已删除的工具名不得出现在任何注册池（registry.get 同时查活跃与延迟）
     for dead in [
         "grep_search",
         "read_file_lines",
@@ -227,65 +252,82 @@ fn test_all_builtin_tools_registered() {
         // v1.0.405：文件删除/移动专用工具下线（走 run_command）
         "delete_file",
         "move_file",
-        // v1.0.405：会话历史工具改为按需注册（不在默认工具集中）
-        "list_sessions",
-        "read_session_history",
-        // v1.0.405：子代理工具改为按需注册（CLI/server/headless 未接 SubagentManager）
-        "run_subagents_parallel",
+        // v1.0.439：后台命令管理工具移除（OS 命令替代）
+        "check_command",
+        "list_background_commands",
+        "kill_background_command",
     ] {
         assert!(
-            !tool_names.contains(&dead),
-            "已删除/按需加载的工具 {} 不应在默认注册表中",
+            registry.get(dead).is_none(),
+            "已删除的工具 {} 不应再注册（任何池）",
             dead
         );
     }
 }
 
-/// v1.0.405：会话历史 / 子代理工具按需注册
+/// v1.0.440：会话历史 / 子代理工具改为「延迟工具」
 ///
-/// 默认工具集不含 list_sessions / read_session_history（CLI/server 未接线
-/// session_history_searcher，注册即必败），也不含 run_subagents_parallel
-/// （server/headless 手写循环无 manager 拦截层；GUI 与 CLI 交互入口在
-/// SubagentManager 就绪时接线）；
-/// register_session_tools() / register_subagent_tools() 仅由实际接线入口调用，
-/// 注册后工具可用。
+/// 历史做法：这两个工具仅由 GUI 的 register_session_tools /
+/// register_subagent_tools 注册（CLI/server 未接线，注册即必败），CLI 用户
+/// 完全没有它们。v1.0.440 把它们移入「延迟池」—— 注册不再占每轮输入 token，
+/// 调用时才装载，因此**所有入口无条件注册**成为可能（CLI 也顺手接上
+/// session_history_searcher）。register_session_tools / register_subagent_tools
+/// 保留为兼容方法，重复调用是幂等 no-op。
+///
+/// 判定点：
+/// - 默认注册表里它们**已注册为延迟工具**（is_deferred = true），但不进活跃表
+///   （contains = false）、不进模型可见清单（节省每轮 token）。
+/// - register_* 重复调用不报错、不重复。
+/// - take_deferred 能把它们装载进活跃表并推进 deferred_generation。
 #[test]
 fn test_session_tools_on_demand() {
     let registry = ToolRegistry::default();
+
+    // 默认即注册为延迟工具
+    assert!(registry.is_deferred("list_sessions"), "list_sessions 应默认注册为延迟工具");
     assert!(
-        !registry.contains("list_sessions"),
-        "默认注册表不应含 list_sessions"
+        registry.is_deferred("read_session_history"),
+        "read_session_history 应默认注册为延迟工具"
     );
     assert!(
-        !registry.contains("read_session_history"),
-        "默认注册表不应含 read_session_history"
-    );
-    assert!(
-        !registry.contains("run_subagents_parallel"),
-        "默认注册表不应含 run_subagents_parallel"
+        registry.is_deferred("run_subagents_parallel"),
+        "run_subagents_parallel 应默认注册为延迟工具"
     );
 
-    registry.register_session_tools().unwrap();
-    assert!(registry.contains("list_sessions"));
-    assert!(registry.contains("read_session_history"));
-    assert_eq!(registry.count(), 13, "11 个默认工具 + 2 个会话历史工具");
+    // 不在活跃表、不在模型可见清单
+    assert!(!registry.contains("list_sessions"), "延迟工具不应在活跃表");
+    let visible: Vec<String> = registry
+        .visible_to_llm()
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert!(
+        !visible.contains(&"list_sessions".to_string()),
+        "延迟工具不应进模型可见清单"
+    );
+
+    // 活跃表仍是 7 个核心工具（count 不含延迟池）
+    assert_eq!(registry.count(), 7, "活跃表应为 7 个核心工具");
 
     // 幂等：重复调用不报错、不重复计数
     registry.register_session_tools().unwrap();
-    assert_eq!(registry.count(), 13);
-
-    // 子代理工具独立按需注册（GUI/CLI 在 SubagentManager 就绪时调用）
     registry.register_subagent_tools().unwrap();
-    assert!(registry.contains("run_subagents_parallel"));
-    assert_eq!(
-        registry.count(),
-        14,
-        "11 个默认工具 + 2 个会话历史工具 + 1 个子代理工具"
-    );
+    assert_eq!(registry.count(), 7);
+    assert!(registry.is_deferred("list_sessions"));
 
-    // 幂等
-    registry.register_subagent_tools().unwrap();
-    assert_eq!(registry.count(), 14);
+    // 装载：延迟工具可被 take_deferred 移入活跃表
+    let gen0 = registry.deferred_generation();
+    let loaded = registry
+        .take_deferred("list_sessions")
+        .expect("list_sessions 应在延迟池");
+    assert!(!loaded.deferred, "装载后应清掉 deferred 标记");
+    assert!(registry.contains("list_sessions"), "装载后应进入活跃表");
+    assert!(!registry.is_deferred("list_sessions"));
+    assert_eq!(registry.deferred_generation(), gen0 + 1, "装载应推进代数");
+
+    // 重复装载幂等
+    assert!(registry.take_deferred("list_sessions").is_none());
+    assert_eq!(registry.deferred_generation(), gen0 + 1);
 }
 
 /// 测试工具按分类查询

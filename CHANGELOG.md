@@ -1,3 +1,84 @@
+## [1.0.440] — 2026-10-07
+
+### 按需加载工具 + 输入缓存命中加固
+
+上一版「你好」就要 ~9300 token，实测约七成是工具 schema + 使用指南。本轮
+把低频工具改成**按需加载（延迟工具）**，并修掉一处会让前缀缓存整段失效的隐患。
+
+#### 一、延迟工具机制：7 个低频工具不再每轮占输入
+
+判据（用户原则）：**高频必用 → 核心集；低频但必要 → 延迟池；OS 命令能方便
+替代 → 根本不做工具。**
+
+核心集（每轮带完整 schema，7 个）：`read_file` `write_file` `edit_file`
+`search_files` `list_directory` `run_command` `todo_write`
+
+延迟池（仅在系统提示词 `<deferred_tools>` 索引留一行「名字 + 一句话用途」，
+模型按名字调用时由执行器**当场装载并立即执行**，不额外多一轮，之后照常可用，
+7 个）：`script` `web_search` `web_fetch` `read_tool_result`
+`list_sessions` `read_session_history` `run_subagents_parallel`
+
+收益：每轮输入 token 从 ~9300 降到 ~6000，对话越长省得越多；需要联网 / 跑
+脚本 / 翻历史会话时能力一个不少。
+
+实现要点：
+- 注册表新增独立「延迟池」，`with_deferred()` 标记的工具停在这里，不进
+  `visible_to_llm()`，故不进模型工具清单与每轮 context。
+- 执行器 `execute_inner` 识别延迟工具名 → `take_deferred()` 当场移入活跃表
+  并执行；装载那一刻把该工具的完整说明随本次结果一次性补发给模型（之后
+  该工具已在清单里，无需再补）。
+- 装载推进 `registry.deferred_generation`，agent 侧 `sync_deferred_tools()`
+  据此把新工具补进 `self.tools` 并解锁快照 —— 接受**一次有意识**的
+  prompt-cache miss（与 MCP 工具晚注册同套处理），之后清单重新稳定。
+
+#### 二、回答用户三个疑问
+
+1. **子代理只能 GUI 用？** 否。CLI 的 `main.rs` / `provider_factory.rs` 早已
+   调用 `register_subagent_tools()`，registry.rs 里「CLI 未接线」的注释是
+   **历史遗留错误**，已改正。
+2. **会话集只有 GUI 用？** 是的，且不合理。CLI / server / headless 三处
+   `session_history_searcher` 原先全是 `None`，导致那两个工具在 CLI 上
+   **根本不存在**。v1.0.440 给 CLI 接上 `SessionStoreSearcher`（存储初始化
+   失败降级到临时目录），两个入口一视同仁。headless 仍保持 `None`（自动化
+   场景不需要交互式翻历史，保持轻量）。
+3. **不常用工具能否按需加载？** 能，且是本轮最大收益点（见上）。
+
+#### 三、输入缓存命中加固
+
+发现并修复一处会让前缀缓存整段失效的隐患：
+
+- `system_prompt_section()` 原先直接遍历 `HashMap` 拼接工具指南，迭代顺序
+  不确定 → 同一份工具集在不同进程/会话里拼出**字节序不同的 Tier1**。Tier1 是
+  前缀缓存最前面那块，它一变，后面 system / tools / 历史三段缓存整体失效。
+  改为**按工具名排序**后再拼接，任何机器上产出的 Tier1 字节完全一致。
+- 延迟工具索引段同样要求字节级确定（按名排序），并有 `system_prompt_section_is_byte_stable`
+  / `deferred_tools_section_is_byte_stable_and_compact` 两个测试钉死。
+
+#### 四、护栏测试同步更新
+
+`core_builtin_tool_inventory_is_frozen`（核心 7）与 `deferred_tool_inventory_is_frozen`
+（延迟 7）分别钉死两套清单；`deferred_tool_loads_into_active_set` 锁死「装载
+契约」（只进不出 = 把工具永久藏起来，模型会一直拿到『工具不存在』）。
+
+数量演变：14（v0.1.0）→ 99（2026-09-11 失控）→ 13（v1.0.405）→ 17 → 14
+（v1.0.439）→ **核心 7 + 延迟 7 = 14（现在，但每轮只背 7 个）**。
+
+#### 五、修复：命令被中断后「已用 Ns」不再消失
+
+长耗时工具执行期间卡片显示「已用 Ns」且每秒递增；但被**中断**（用户点停、
+或前端超时兜底把残留 running 卡片标成 `interrupted`）后，时间会消失，只剩一句
+「已中断」—— 用户恰恰在这时最想知道「到底跑了多久」。
+
+根因：`interrupted` 卡片没有后端回填的 `duration_ms`（`tool_call_finished` 只在
+成功/失败时才带），而 `ChatPanel.tsx` 的 `useElapsedSeconds` 在「非运行」态若拿
+不到真实耗时就退回 `undefined`，时间守卫随即把它藏掉。
+
+修复：冻结态若无真实 `duration_ms`，**保留运行期定时器最后一拍已显示的秒数**
+（定时器已随状态切换清除，该值自然静止、不再增长），让「已用 Ns」继续可见且
+不再跳动。成功/失败仍优先用真实耗时，行为一致。
+
+---
+
 ## [1.0.439] — 2026-10-07
 
 ### 工具卡片计时降噪 + 构建产物回收站守护

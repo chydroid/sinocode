@@ -4,14 +4,14 @@
 >
 > AI 开发框架，支持 GUI 与 CLI 双界面，兼容 Claude Code 插件生态与 MCP 协议。
 
-🟢 **Stable** | 当前版本 `1.0.439`
+🟢 **Stable** | 当前版本 `1.0.440`
 
 ## 主要特性
 
 - **多模型适配**：OpenAI / Anthropic / DeepSeek / 通义千问 / 智谱 / 文心 / MiMo / Ollama / LM Studio / 自定义 OpenAI & Anthropic 端点；支持国内模型开箱即用
 - **Agent Loop 状态机**：分层上下文压缩、检查点/回退、超时熔断、自动重试与指数退避；工具完成后的检查/审计/封顶统一走单一共享实现（`finalize_tool_call`），串行与并行路径不再有两套逻辑
 - **`script` 沙箱脚本**：在受限沙箱内**批量调用其他工具并自行过滤结果**，只有摘要进入模型上下文——N 次调用的模型可见 token 从 O(N × 输出大小) 降为 O(1)，大输出不再先灌满上下文再被截断
-- **工具系统**：11 个内置工具（文件读写编辑 / 双模式搜索 / 命令执行 / 网络检索 / 结果分页恢复 / 任务清单 / 沙箱脚本），会话历史与子代理工具按需注册；`cncoder tools` 可列出实时清单
+- **工具系统**：7 个核心内置工具（文件读写编辑 / 双模式搜索 / 命令执行 / 任务清单）每轮都携带完整 schema；另有 7 个**低频按需加载**工具（`script` / `web_search` / `web_fetch` / `read_tool_result` / 会话历史 / 子代理）—— 平时只在系统提示词留一行索引，模型按名字调用时当场装载，不占每轮输入 token；`cncoder tools` 可列出实时清单
 - **@ 引用上下文**：`@file:path` / `@symbol:name` / `@docs:keyword` / `@url:url`，进入上下文前自动展开
 - **精确 Token 计数**：词级别 BPE 模拟，ASCII 按词分组、CJK 每字符 1.5 token
 - **安全沙箱**：域名白名单（防 SSRF）、路径防穿越、命令白名单、文件系统隔离与审计日志；**沙箱工具调用回调与模型直调完全相同的权限/审批入口**，不存在旁路
@@ -32,12 +32,15 @@
 
 | 类别 | 工具 |
 |------|------|
-| 文件系统 | `read_file`（大文件可分段读）、`write_file`、`edit_file`、`search_files`（文件名 glob / 内容 ripgrep 双模式）、`list_directory` |
-| 命令执行 | `run_command`（支持后台运行与超时转后台；后台命令回执会给出 OS PID 与输出日志路径，查进度用 `read_file` 读日志，终止用 `taskkill` / `kill`） |
-| 网络 | `web_search`、`web_fetch` |
-| 结果恢复 | `read_tool_result`（按 `tool_call_id` 分页读取被截断/压缩前的完整结果） |
-| 项目管理 | `todo_write` |
-| 沙箱脚本 | `script` |
+| 文件系统（核心） | `read_file`（大文件可分段读）、`write_file`、`edit_file`、`search_files`（文件名 glob / 内容 ripgrep 双模式）、`list_directory` |
+| 命令执行（核心） | `run_command`（支持后台运行与超时转后台；后台命令回执会给出 OS PID 与输出日志路径，查进度用 `read_file` 读日志，终止用 `taskkill` / `kill`） |
+| 项目管理（核心） | `todo_write` |
+| 网络（按需加载） | `web_search`、`web_fetch` |
+| 结果恢复（按需加载） | `read_tool_result`（按 `tool_call_id` 分页读取被截断/压缩前的完整结果） |
+| 沙箱脚本（按需加载） | `script` |
+| 会话 / 子代理（按需加载） | `list_sessions`、`read_session_history`、`run_subagents_parallel` |
+
+> 标注「按需加载」的工具默认不携带完整 schema，仅在系统提示词的 `<deferred_tools>` 索引里留一行说明；模型直接按名字调用时由执行器当场装载并立即执行，之后照常可用。这样每轮输入 token 从约 9300 降到约 6000。
 
 > 工具结果超长时会被封顶（512KB 硬上限），但完整原文仍保留在本地，
 > 可用 `read_tool_result` 分页取回，不必重跑原工具。

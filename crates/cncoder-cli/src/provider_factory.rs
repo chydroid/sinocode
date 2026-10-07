@@ -81,6 +81,16 @@ fn create_executor(
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
 
+    // v1.0.440：与主入口一致，接线会话历史检索器（list_sessions /
+    // read_session_history 现已改为延迟工具，不占每轮上下文，故可无条件接线）
+    let session_store = Arc::new(
+        cncoder_core::session_store::SessionStore::default_path().unwrap_or_else(|e| {
+            tracing::warn!("默认会话存储初始化失败，降级到系统临时目录: {}", e);
+            let fallback_dir = std::env::temp_dir().join("cncoder_sessions_fallback");
+            cncoder_core::session_store::SessionStore::new(fallback_dir)
+        }),
+    );
+
     // 注册配置文件中的自定义工具 + 运行时宿主扩展工具（差距 F）
     // 注：ext_tools 由调用方在 async 上下文中经 read().await 取出后传入。
     let mut all_tools = custom_tools.to_vec();
@@ -106,7 +116,9 @@ fn create_executor(
         command_idle_timeout_secs: Arc::new(StdRwLock::new(180)),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(StdRwLock::new(None)),
-        session_history_searcher: None,
+        session_history_searcher: Some(Arc::new(
+            cncoder_core::session_store::SessionStoreSearcher::new(session_store),
+        )),
         skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime))),
         output_callback: Arc::new(StdRwLock::new(None)),
         allowed_commands: None,

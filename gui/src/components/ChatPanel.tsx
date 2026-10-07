@@ -1510,7 +1510,8 @@ const AskUserCard = memo(function AskUserCard({
  * v1.0.436：为「运行中」的工具卡片提供每秒递增的已用秒数。
  *
  * 需求：长耗时工具（`run_subagents_parallel` 实测 336~400s、`run_command` 编译类）
- * 在运行期间必须能看到「已用 Ns」且每秒变化，工具成功/失败后**冻结**不再跳动。
+ * 在运行期间必须能看到「已用 Ns」且每秒变化，工具成功/失败/被**中断**后**冻结**
+ * 不再跳动（被中断时不丢耗时：无真实 durationMs 时保留运行期最后一拍的秒数）。
  *
  * 实现要点：
  * - 仅在 `active === true` 时才启动 1s 定时器，停止后不残留（避免长会话里几十个
@@ -1540,9 +1541,18 @@ function useElapsedSeconds(
       setSecs(undefined);
       return;
     }
-    // 冻结态：工具已结束，用真实耗时（毫秒）折算秒，展示后不再变化
+    // 冻结态：工具已结束（成功 / 失败 / 中断）。
+    // - 优先用后端回填的真实耗时（durationMs）折算秒；
+    // - 若未带真实耗时（典型如被「中断」：后端不发 finished、不回填 duration_ms，
+    //   前端只在残留 running 卡片上打 interrupted 标记），则**保留运行期定时器
+    //   最后一拍的已显示秒数** —— 让「已用 Ns」继续可见且不再跳动，
+    //   而不是退回 undefined 导致长耗时命令被中断后只剩一句「已中断」、看不到耗时。
+    //   定时器在下方不会重启，故该值自然冻结、不再增长。
     if (!active) {
-      setSecs(frozenMs !== undefined ? Math.max(0, Math.round(frozenMs / 1000)) : undefined);
+      if (frozenMs !== undefined) {
+        setSecs(Math.max(0, Math.round(frozenMs / 1000)));
+      }
+      // frozenMs 缺失时不做任何改写：secs 保留运行期最后一拍的值（prev），冻结展示。
       return;
     }
     // v1.0.439：未达阈值前不写入 state —— 短耗时工具因此完全不会触发重渲染

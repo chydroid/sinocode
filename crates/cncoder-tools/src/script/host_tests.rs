@@ -679,15 +679,25 @@ async fn watchdog_prevents_indefinite_block() {
 /// `cncoder_tools tools` 只显示 13 个工具，却无人察觉。
 ///
 /// 本测试锁定「默认注册表里必须有 script」。
+///
+/// v1.0.440：script 改为**延迟工具** —— 它在延迟池里（可装载、可执行），
+/// 但不在活跃表（不进模型可见清单，schema 不占每轮输入 token）。
+/// 断言相应改为「必须在延迟池」+「装载后必须可见」，比原来更严格：
+/// 原来只查 `contains()`，无法区分"活跃"与"被藏起来了"。
 #[test]
 fn script_tool_is_registered_in_default_registry() {
     let r = crate::registry::ToolRegistry::default();
     assert!(
-        r.contains("script"),
-        "script 工具必须在默认注册表中；实际工具数 = {}，列表 = {:?}",
+        r.is_deferred("script"),
+        "script 工具必须在默认注册表的延迟池中；实际活跃工具数 = {}，列表 = {:?}",
         r.names().len(),
         r.names()
     );
+    // 必须能被装载 —— 否则等于永久藏起来，模型永远调不到
+    let loaded = r.take_deferred("script").expect("script 应可从延迟池装载");
+    assert_eq!(loaded.name, "script");
+    assert!(r.contains("script"), "装载后 script 必须进入活跃表");
+    assert!(!loaded.deferred, "装载后应清掉 deferred 标记");
 }
 
 /// 配套：确认 script 定义本身可用（避免"注册了但定义残缺"）。
@@ -1858,10 +1868,11 @@ async fn grep_lines_stays_strict_when_script_approved() {
 #[tokio::test(flavor = "multi_thread")]
 async fn script_is_discoverable_and_runnable_in_production_registry() {
     let registry = Arc::new(ToolRegistry::default());
-    let names = registry.names();
+    // v1.0.440：script 是延迟工具 —— 它在延迟池里，靠名字调用时自动装载。
+    // 这里锁死「延迟池里找得到」（等价于"模型能调到"），而不是"活跃表里有"。
     assert!(
-        names.iter().any(|n| n == "script"),
-        "生产注册表里必须有 script，否则模型看不到该能力"
+        registry.is_deferred("script"),
+        "生产注册表的延迟池里必须有 script，否则模型永远调不到该能力"
     );
     // schema 必须对模型可见（hidden_from_llm 的工具模型拿不到）
     let tool = registry.get("script").expect("script 应已注册");

@@ -818,7 +818,7 @@ impl ReplSession {
         if let Err(e) = executor.registry().register_subagent_tools() {
             tracing::warn!("子代理工具注册失败: {}", e);
         }
-        let mut manager = SubagentManager::new(provider, executor.clone());
+        let manager = SubagentManager::new(provider, executor.clone());
 
         // v1.0.425：创建时即按 effort 解析并发度，而不是等用户切档位才生效
         if let Some(level) = effort {
@@ -3745,6 +3745,24 @@ fn create_executor(
         }
     }
 
+    // v1.0.440：接线会话历史检索器。
+    //
+    // 此前 CLI 与 GUI 不一致：GUI 注入了 `SessionStoreSearcher`，CLI 一直是
+    // `None`。而 `list_sessions` / `read_session_history` 只在这两者注入时才
+    // 能真正工作 —— 也就是说 CLI 用户从来没有这两个工具（registry 里干脆
+    // 不注册，理由正是"未接线，注册即必败"）。
+    //
+    // v1.0.440 把这两个工具改成延迟工具（不占每轮上下文），"注册即必败"的
+    // 顾虑消失，于是这里可以顺手把 CLI 的 searcher 也接上，两个入口一视同仁。
+    //
+    // 会话存储初始化失败时降级到临时目录（与 GUI 一致），不因存储不可用而
+    // 拖垮整个 CLI 启动。
+    let session_store = Arc::new(SessionStore::default_path().unwrap_or_else(|e| {
+        eprintln!("[警告] 默认会话存储初始化失败，降级到系统临时目录: {}", e);
+        let fallback_dir = std::env::temp_dir().join("cncoder_sessions_fallback");
+        SessionStore::new(fallback_dir)
+    }));
+
     let context = ToolContext {
         working_dir: project_dir.to_string(),
         plan_mode: Arc::new(StdRwLock::new(plan_mode)),
@@ -3756,7 +3774,7 @@ fn create_executor(
         command_idle_timeout_secs: Arc::new(StdRwLock::new(180)),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(StdRwLock::new(None)),
-        session_history_searcher: None,
+        session_history_searcher: Some(Arc::new(cncoder_core::session_store::SessionStoreSearcher::new(session_store))),
         skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime))),
         output_callback: Arc::new(StdRwLock::new(None)),
         allowed_commands: None,
