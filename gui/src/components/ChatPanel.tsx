@@ -29,6 +29,7 @@ import {
   FiMinimize2,
   FiLink,
   FiRefreshCw,
+  FiMenu,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -2743,9 +2744,18 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [pendingMessages, setPendingMessages] = useState<{ text: string; images: PastedImage[] }[]>([]);
   void pendingMessages;
   const pendingMessagesRef = useRef<{ text: string; images: PastedImage[] }[]>([]);
-  // QueuedMessages: Agent 运行中发送的补充消息（steering）状态列表
-  // status: pending=排队中(已入后端队列，等待 Agent 消费) / received=已发送给 Agent / failed=发送失败
-  type SteerItem = { id: string; text: string; sentAtEventCount: number; status: "pending" | "received" | "failed" };
+  // QueuedMessages: Agent 运行中发送的"指令排队"状态列表（前端为唯一可信源）。
+  // 设计：运行中发送的消息默认进入队列（status=pending），等待当前任务结束后按序自动发送；
+  // 用户可随时「插话」把某条立即注入运行中的 Agent（status=received，已交付软中断队列），
+  // 或「撤回」把某条退回输入框重新编辑（从队列移除）。
+  // status: pending=排队中(等待任务结束自动发送) / sending=正在自动发送 / received=已交付(插话已注入) / failed=发送失败
+  type SteerItem = {
+    id: string;
+    text: string;
+    images?: { media_type: string; data: string }[];
+    sentAtEventCount: number;
+    status: "pending" | "sending" | "received" | "failed";
+  };
   const [steerItems, setSteerItems] = useState<SteerItem[]>([]);
   const steerItemsRef = useRef<SteerItem[]>([]);
   const updateSteerItems = (next: SteerItem[]) => {
@@ -2753,6 +2763,18 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     setSteerItems(next);
   };
   const clearSteerItems = () => updateSteerItems([]);
+  // 已通过「插话」交付给软中断队列的指令文本（归一化），用于在 process-queued-message
+  // 兜底重发时去重，避免重复发送（极少见的「插话恰在任务收尾才到达、运行期未被消费」场景）。
+  const deliveredInterjectTextsRef = useRef<Set<string>>(new Set());
+  // Agent 是否正在运行（镜像，供异步 flush 轮询使用）
+  const agentRunningRef = useRef(false);
+  useEffect(() => {
+    agentRunningRef.current = agent.isRunning;
+  }, [agent.isRunning]);
+  // 自动发送队列的串行锁，防止 isRunning 多次翻转触发重入
+  const flushLockRef = useRef(false);
+  // HTML5 拖拽排序：记录被拖动项的索引
+  const dragIndexRef = useRef<number | null>(null);
   // 跟踪最新的 loadSession 请求，防止快速切换会话时旧请求的 resume_session 后端调用
   // 覆盖新请求的结果（竞态条件：A 先发起、后完成，但 B 已是当前会话）。
   const latestLoadSessionIdRef = useRef<string | null>(null);
@@ -2927,6 +2949,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           // message/images/model，直接调用 agent.sendMessage。
           const msg = e.payload?.message;
           if (msg) {
+            // 去重：若该指令已通过「插话」交付给软中断队列（运行期已被消费或正在消费），
+            // 则此处 E4 兜底重发属于重复，跳过，避免同一条指令被发送两次。
+            if (deliveredInterjectTextsRef.current.has(msg.trim())) {
+              return;
+            }
             const images = e.payload?.images ?? null;
             const model = e.payload?.model ?? undefined;
             agent.sendMessage(msg, model, images ?? []).catch(async (err) => {
@@ -4060,38 +4087,18 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     runningSessionIdRef.current = null;
   }, [agent.isRunning, activeSessionId]);
 
-  // QueuedMessages: 补充消息(steering)状态推进
-  // - 运行期间，一旦 Agent 在该补充消息之后产出新内容/工具调用，视为已消费 → pending→received。
-  // - 任务结束（isRunning 变 false 或会话切换）时清空补充消息列表。
+  // QueuedMessages: 指令队列生命周期管理
+  // - 关键修复：不再依据 Agent 运行期事件"是否已推进"来把 pending 误判为 received
+  //   （Agent 一直在产出事件 → 任何 pending 都会被误标"已发送"，但实际从未真正发送，
+  //   造成"显示已发送却无对话、LLM 无响应"的假象）。
+  // - status 现在只由真实动作驱动：插话成功→received；自动发送中→sending；
+  //   发送失败→failed；任务结束自动发送队列→pending 被逐条发送后移除。
+  // - 仅在「切换会话」时清空队列，避免串到其他会话。
   useEffect(() => {
-    const list = steerItemsRef.current;
-    const anyPending = list.some((s) => s.status === "pending");
-    if (!agent.isRunning) {
-      if (list.length > 0) clearSteerItems();
-      return;
-    }
-    if (!anyPending) return;
-    const last = agent.events[agent.events.length - 1];
-    const nonProgress = new Set([
-      "warning",
-      "error",
-      "state_changed",
-      "session_stats",
-      "stream_keepalive",
-      "done",
-      "user",
-      "inference_start",
-    ]);
-    const progressed = last && !nonProgress.has(last.type);
-    if (progressed) {
-      const next = list.map((s) =>
-        s.status === "pending" && agent.events.length > s.sentAtEventCount
-          ? { ...s, status: "received" as const }
-          : s
-      );
-      if (next.some((s, i) => s.status !== list[i].status)) updateSteerItems(next);
-    }
-  }, [agent.events, agent.isRunning, activeSessionId]);
+    if (steerItemsRef.current.length > 0) clearSteerItems();
+    deliveredInterjectTextsRef.current.clear();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSessionId]);
 
   // 前端超时兜底：定期将运行时长超过阈值的 running 工具卡片标记为 interrupted，
   // 杜绝「MCP 工具调用事件丢失/后端无 tool_call_finished」导致的永久"运行中"。
@@ -4310,29 +4317,32 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       return;
     }
 
-    // 如果 Agent 正在运行，将本条消息作为「补充消息」(steering) 排入运行时消息队列，
-    // 由 Agent 在当前任务的下一个安全点消费并回应 —— 支持连续发送多条消息。
+    // 如果 Agent 正在运行：本条消息默认进入「指令排队」队列（status=pending），
+    // 等待当前任务结束后按序自动发送（默认行为，无需按钮）。
+    // 用户可在队列条上随时「插话」(立即注入运行中的 Agent) 或「撤回」(退回输入框重新编辑)。
+    // 注意：此处只入前端队列、不立即发给后端，避免被运行期事件误判为"已发送"。
     if (agent.isRunning) {
       const steerId = `steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const sentAt = agent.events.length;
       updateSteerItems([
         ...steerItemsRef.current,
-        { id: steerId, text: trimmed, sentAtEventCount: sentAt, status: "pending" },
+        {
+          id: steerId,
+          text: trimmed,
+          images: pastedImages.map(({ media_type, data }) => ({ media_type, data })),
+          sentAtEventCount: sentAt,
+          status: "pending",
+        },
       ]);
       setInput("");
       setPastedImages([]);
       if (textareaRef.current) textareaRef.current.style.height = "auto";
-      try {
-        await invoke("queue_user_steer", { sessionId: activeSessionId, content: trimmed });
-      } catch (err) {
-        console.error("补充消息入队失败:", err);
-        updateSteerItems(
-          steerItemsRef.current.map((s) => (s.id === steerId ? { ...s, status: "failed" } : s))
-        );
-        toast("error", `补充消息发送失败：${String(err)}`);
-      }
       return;
     }
+
+    // 空闲态发送：先清空上一轮残留的"已发送/失败"队列项（上一任务的插话记录），
+    // 避免与新任务混在一起。
+    clearSteerItems();
 
     // 捕获目标会话 ID，防止异步窗口内切换会话导致状态写入错误会话
     const targetSessionId = activeSessionId;
@@ -4426,10 +4436,158 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     // runningSessionIdRef 在 done/error 事件处理中通过 agent.isRunning=false 间接清理。
   };
 
+  // ── 指令排队：插话 / 撤回 / 拖拽排序 / 任务结束后自动发送 ────────────────
+
+  // 插话：把某条排队指令立即注入运行中的 Agent（非中断式软中断，当前任务继续执行）。
+  // 立即在对话区乐观渲染一条用户气泡（确保"发送出的显示"可见），并标为已交付；
+  // 运行期 Agent 在下一个迭代边界消费该消息并回应。
+  const handleInterject = useCallback(
+    async (item: SteerItem) => {
+      if (!agent.isRunning) return;
+      const targetSessionId = activeSessionId;
+      // 乐观渲染用户气泡
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === targetSessionId
+            ? {
+                ...s,
+                displayItems: stampStableIds([
+                  ...s.displayItems,
+                  { type: "user" as const, content: item.text },
+                ]),
+              }
+            : s
+        )
+      );
+      // 从队列移除（已交付）
+      updateSteerItems(steerItemsRef.current.filter((s) => s.id !== item.id));
+      deliveredInterjectTextsRef.current.add(item.text.trim());
+      try {
+        await invoke("queue_user_steer", {
+          sessionId: targetSessionId,
+          content: item.text,
+        });
+      } catch (err) {
+        console.error("插话失败:", err);
+        toast("error", `插话发送失败：${String(err)}`);
+        // 失败则退回队列，标为失败
+        updateSteerItems([
+          ...steerItemsRef.current,
+          { ...item, status: "failed" as const },
+        ]);
+      }
+    },
+    [activeSessionId, agent.isRunning]
+  );
+
+  // 撤回：把某条排队指令退回输入框重新编辑（仅 pending/sending 可撤回）
+  const handleWithdraw = useCallback(
+    (item: SteerItem) => {
+      // 仅当输入框当前为空时覆盖，避免误删用户正在编辑的内容
+      if (input.trim().length === 0) {
+        setInput(item.text);
+        if (item.images && item.images.length > 0) {
+          setPastedImages(
+            item.images.map((im) => ({
+              id: `withdrawn-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              media_type: im.media_type,
+              data: im.data,
+              preview_url: `data:${im.media_type};base64,${im.data}`,
+            }))
+          );
+        }
+        if (textareaRef.current) textareaRef.current.style.height = "auto";
+      } else {
+        toast("info", "输入框已有内容，撤回内容未填入（避免覆盖）");
+      }
+      updateSteerItems(steerItemsRef.current.filter((s) => s.id !== item.id));
+    },
+    [input]
+  );
+
+  // 拖拽排序：把 from 位置的项移动到 to 位置（仅对 pending 排序有意义）
+  const handleReorder = useCallback((from: number, to: number) => {
+    if (from === to || from < 0 || to < 0) return;
+    const list = steerItemsRef.current;
+    if (from >= list.length || to >= list.length) return;
+    const next = [...list];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    updateSteerItems(next);
+  }, []);
+
+  // 任务结束后自动发送队列：按序把 pending（非 compact）指令逐条发送，
+  // 每条等待上一轮结束再发下一条（send_message 会中断上一轮 Agent）。
+  const flushQueuedOnIdle = useCallback(async () => {
+    if (flushLockRef.current) return;
+    flushLockRef.current = true;
+    try {
+      // 轮询直到 Agent 空闲
+      const waitIdle = () =>
+        new Promise<void>((resolve) => {
+          if (!agentRunningRef.current) return resolve();
+          const iv = window.setInterval(() => {
+            if (!agentRunningRef.current) {
+              window.clearInterval(iv);
+              resolve();
+            }
+          }, 250);
+        });
+      for (;;) {
+        await waitIdle();
+        const pending = steerItemsRef.current.filter(
+          (s) => s.status === "pending" && !s.id.startsWith("compact-")
+        );
+        if (pending.length === 0) break;
+        const it = pending[0];
+        updateSteerItems(
+          steerItemsRef.current.map((s) =>
+            s.id === it.id ? { ...s, status: "sending" as const } : s
+          )
+        );
+        try {
+          await agent.sendMessage(it.text, selectedModel, it.images ?? []);
+          // 发送成功：从队列移除（已作为新一轮对话发出）
+          updateSteerItems(steerItemsRef.current.filter((s) => s.id !== it.id));
+        } catch (err) {
+          console.error("自动发送排队指令失败:", err);
+          updateSteerItems(
+            steerItemsRef.current.map((s) =>
+              s.id === it.id ? { ...s, status: "failed" as const } : s
+            )
+          );
+          toast("error", `自动发送排队指令失败：${String(err)}`);
+          // 失败则停止后续发送，避免连环失败
+          break;
+        }
+      }
+    } finally {
+      flushLockRef.current = false;
+    }
+  }, [agent, selectedModel]);
+
+  // 监听 Agent 运行态翻转：true→false（任务结束）时自动发送队列；
+  // false→true（新任务开始）时清理上一轮残留的 received/failed 项。
+  const prevRunningForFlushRef = useRef(false);
+  useEffect(() => {
+    if (prevRunningForFlushRef.current && !agent.isRunning) {
+      // 任务刚结束：自动发送排队指令
+      void flushQueuedOnIdle();
+    } else if (!prevRunningForFlushRef.current && agent.isRunning) {
+      // 新任务开始：清理上一轮已交付/失败的残留项（pending 不应残留，保险移除）
+      updateSteerItems(
+        steerItemsRef.current.filter(
+          (s) => s.status === "pending" && !s.id.startsWith("compact-")
+        )
+      );
+    }
+    prevRunningForFlushRef.current = agent.isRunning;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agent.isRunning]);
+
   // 插入 @ 引用候选项到 textarea
   const insertRefCandidate = (candidate: RefCandidate) => {
-    const cursorPos = textareaRef.current?.selectionStart ?? input.length;
-    const detection = detectAtReference(input, cursorPos);
+    const cursorPos = textareaRef.current?.selectionStart ?? input.length;    const detection = detectAtReference(input, cursorPos);
     if (!detection) return;
     const before = input.slice(0, detection.atPos);
     const after = input.slice(cursorPos);
@@ -5736,45 +5894,118 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       </div>
       <TaskProgressBar agent={agent} />
       {/* v1.0.324：文件变动卡片已移入消息流（每轮任务完成总结之后内联渲染），不再固定底部 */}
-      <div className="flex flex-col p-2 min-h-0 overflow-visible">{/* QueuedMessages: 补充消息(steering)队列面板 —— Agent 运行中发送的消息在此排队，等待被处理；注意：不能 overflow-hidden，否则模型选择下拉（absolute bottom-full 向上弹出）会被裁掉 */}
+      <div className="flex flex-col p-2 min-h-0 overflow-visible">{/* QueuedMessages: 指令排队面板 —— Agent 运行中发送的消息在此排队，默认任务结束后按序自动发送；支持拖拽排序 / 插话(立即注入) / 撤回(退回编辑)；注意：不能 overflow-hidden，否则模型选择下拉（absolute bottom-full 向上弹出）会被裁掉 */}
         {steerItems.length > 0 && (
-          <div className="mb-2 max-h-32 overflow-auto rounded border border-border/60 bg-surface/40">
+          <div className="mb-2 max-h-40 overflow-auto rounded border border-border/60 bg-surface/40">
             <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] text-text-secondary border-b border-border/40">
               <FiZap className="w-3 h-3 text-accent" />
-              <span>补充消息（Agent 运行中发送，将在下一个安全点处理）</span>
+              <span>指令排队（任务执行中发送，将按序自动发送；可拖拽排序、插话或撤回）</span>
               <span className="ml-auto text-text-tertiary">
                 {steerItems.filter((s) => s.status === "pending").length} 排队中
               </span>
             </div>
             <ul className="divide-y divide-border/40">
-              {steerItems.map((s) => (
-                <li key={s.id} className="flex items-center gap-2 px-3 py-1.5 text-xs">
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                      s.status === "pending"
-                        ? "bg-warning"
-                        : s.status === "received"
-                        ? "bg-success"
-                        : "bg-error"
-                    }`}
-                    aria-hidden
-                  />
-                  <span className="flex-1 truncate text-text-secondary" title={s.text}>
-                    {s.text}
-                  </span>
-                  <span
-                    className={`shrink-0 text-[10px] ${
-                      s.status === "pending"
-                        ? "text-warning"
-                        : s.status === "received"
-                        ? "text-success"
-                        : "text-error"
+              {steerItems.map((s, idx) => {
+                const isCompact = s.id.startsWith("compact-");
+                const statusText =
+                  s.status === "pending"
+                    ? "排队中"
+                    : s.status === "sending"
+                    ? "发送中…"
+                    : s.status === "received"
+                    ? "已发送"
+                    : "发送失败";
+                const statusColor =
+                  s.status === "pending"
+                    ? "text-warning"
+                    : s.status === "sending"
+                    ? "text-info"
+                    : s.status === "received"
+                    ? "text-success"
+                    : "text-error";
+                const dotColor =
+                  s.status === "pending"
+                    ? "bg-warning"
+                    : s.status === "sending"
+                    ? "bg-info"
+                    : s.status === "received"
+                    ? "bg-success"
+                    : "bg-error";
+                return (
+                  <li
+                    key={s.id}
+                    draggable={!isCompact && (s.status === "pending" || s.status === "sending")}
+                    onDragStart={() => {
+                      dragIndexRef.current = idx;
+                    }}
+                    onDragOver={(e) => {
+                      if (!isCompact) e.preventDefault();
+                    }}
+                    onDrop={(e) => {
+                      if (isCompact) return;
+                      e.preventDefault();
+                      const from = dragIndexRef.current;
+                      dragIndexRef.current = null;
+                      if (from != null) handleReorder(from, idx);
+                    }}
+                    className={`flex items-center gap-1.5 px-2 py-1.5 text-xs ${
+                      !isCompact ? "cursor-grab active:cursor-grabbing" : ""
                     }`}
                   >
-                    {s.status === "pending" ? "排队中…" : s.status === "received" ? "已发送" : "发送失败"}
-                  </span>
-                </li>
-              ))}
+                    {!isCompact && (
+                      <FiMenu
+                        className="w-3.5 h-3.5 text-text-tertiary shrink-0"
+                        aria-hidden
+                      />
+                    )}
+                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`} aria-hidden />
+                    <span className="flex-1 truncate text-text-secondary" title={s.text}>
+                      {s.text}
+                      {s.images && s.images.length > 0 && (
+                        <span className="ml-1 text-text-tertiary">[图]</span>
+                      )}
+                    </span>
+                    {isCompact ? (
+                      <span className={`shrink-0 text-[10px] ${statusColor}`}>{statusText}</span>
+                    ) : s.status === "pending" || s.status === "sending" ? (
+                      <span className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleInterject(s)}
+                          disabled={!agent.isRunning}
+                          className="px-1.5 py-0.5 rounded text-[10px] text-accent hover:bg-accent/15 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                          title="插话：立即发送给正在执行的任务"
+                        >
+                          插话
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleWithdraw(s)}
+                          className="px-1.5 py-0.5 rounded text-[10px] text-text-secondary hover:bg-surface-hover transition-colors"
+                          title="撤回：退回输入框重新编辑"
+                        >
+                          撤回
+                        </button>
+                      </span>
+                    ) : (
+                      <span className="flex items-center gap-1 shrink-0">
+                        <span className={`text-[10px] ${statusColor}`}>{statusText}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateSteerItems(steerItemsRef.current.filter((x) => x.id !== s.id))
+                          }
+                          className="p-0.5 rounded text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
+                          title="移除"
+                          aria-label="移除"
+                        >
+                          <FiX className="w-3 h-3" />
+                        </button>
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           </div>
         )}
