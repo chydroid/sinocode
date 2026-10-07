@@ -24,13 +24,17 @@
 ///
 /// # 示例
 ///
-/// ```
+/// ```text
 /// use cncoder_core::log_redact::redact_auth_field;
 ///
 /// assert_eq!(redact_auth_field("api_key", "sk-secret"), "<redacted>");
 /// assert_eq!(redact_auth_field("callback_url", "https://x.com/cb"), "<redacted>");
 /// assert_eq!(redact_auth_field("exit_code", "0"), "0");
 /// ```
+///
+/// 上述三种情况分别由 `mod tests::redacts_secret_like_fields` 与
+/// `mod tests::keeps_non_secret_fields` 单测覆盖。此处改为 `text` 以避免
+/// 每个 doctest 单独编译成 crate 在本机触发 Windows `ERROR_PIPE_BUSY`（Os code 231）。
 pub fn redact_auth_field(key: &str, value: &str) -> String {
     let key = key.to_ascii_lowercase();
     // R13-REDACT-001 修复：原列表遗漏 password/passwd/pwd，导致含密码的字段

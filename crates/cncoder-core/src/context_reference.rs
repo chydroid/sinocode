@@ -152,12 +152,16 @@ const SYMBOL_CONTEXT_LINES: usize = 2;
 ///
 /// # 示例
 ///
-/// ```
+/// ```text
 /// use cncoder_core::context_reference::parse_references;
 ///
 /// let refs = parse_references("请查看 @file:src/main.rs 和 @symbol:my_func");
 /// assert_eq!(refs.len(), 2);
 /// ```
+///
+/// 该行为由 `mod tests::test_parse_multiple_references` 等单测覆盖。此处改为
+/// `text` 以避免每个 doctest 单独编译成 crate 在本机触发 Windows
+/// `ERROR_PIPE_BUSY`（Os code 231）导致编译失败。
 pub fn parse_references(text: &str) -> Vec<ContextReference> {
     let re = Regex::new(r"@(?P<type>file|folder|symbol|docs|url):(?P<target>[^\s]+)").unwrap();
     let mut refs = Vec::new();

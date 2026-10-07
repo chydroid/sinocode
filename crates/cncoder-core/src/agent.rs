@@ -84,10 +84,14 @@ use tracing::{debug, error, info, trace, warn};
 /// 此函数通过分析括号/引号配对来尝试补全缺失的闭合符。
 ///
 /// # 示例
-/// ```
+/// ```text
 /// // 截断的 JSON: {"path": "/foo", "line": 1
 /// // 修复后: {"path": "/foo", "line": 1}
 /// ```
+///
+/// 该函数为 `mod agent` 私有，无法在外部 doctest 中调用；其行为由
+/// `mod tests::try_fix_truncated_json_*` 单测覆盖。此处用 `text` 避免每个
+/// doctest 单独编译成 crate 触发 Windows `ERROR_PIPE_BUSY`（Os code 231）。
 fn try_fix_truncated_json(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -23873,6 +23877,36 @@ mod tests {
     use cncoder_tools::executor::ToolExecutor;
     use cncoder_tools::registry::ToolRegistry;
     use cncoder_tools::types::ToolContext;
+
+    // ── JSON 截断修复（try_fix_truncated_json 原 doctest 迁移而来）──
+
+    #[test]
+    fn try_fix_truncated_json_completes_unclosed_object() {
+        // 截断了最后的闭合 }：{"path": "/foo", "line": 1
+        let fixed = try_fix_truncated_json(r#"{"path": "/foo", "line": 1"#)
+            .expect("未闭合对象应当可被补全");
+        // 修复结果必须是合法 JSON
+        serde_json::from_str::<serde_json::Value>(&fixed)
+            .expect("修复产物必须是合法 JSON");
+    }
+
+    #[test]
+    fn try_fix_truncated_json_passthrough_valid() {
+        let ok = r#"{"a":1,"b":[1,2,3]}"#;
+        assert_eq!(try_fix_truncated_json(ok).as_deref(), Some(ok));
+    }
+
+    #[test]
+    fn try_fix_truncated_json_returns_none_on_empty() {
+        assert_eq!(try_fix_truncated_json(""), None);
+        assert_eq!(try_fix_truncated_json("   "), None);
+    }
+
+    #[test]
+    fn try_fix_truncated_json_returns_none_on_unfixable() {
+        // 完全非 JSON 且无法补全为合法结构
+        assert_eq!(try_fix_truncated_json("not json at all {{"), None);
+    }
 
     // ── v1.0.426：PowerShell 赋值前缀剥离 ──
     //

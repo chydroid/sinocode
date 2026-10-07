@@ -12,7 +12,7 @@
 ///
 /// # 示例
 ///
-/// ```
+/// ```text
 /// use cncoder_core::util::format_error_chain;
 ///
 /// let err = anyhow::anyhow!("HTTP 400: invalid argument")
@@ -22,6 +22,10 @@
 ///     "provider call failed: HTTP 400: invalid argument"
 /// );
 /// ```
+///
+/// 该示例行为由 `mod tests::format_error_chain_includes_nested_causes` 单测覆盖，
+/// 此处改为 `text` 以避免每个 doctest 单独编译成 crate 在本机触发
+/// Windows `ERROR_PIPE_BUSY`（Os code 231）导致编译失败。
 pub fn format_error_chain(err: &anyhow::Error) -> String {
     let mut parts = Vec::new();
     for cause in err.chain() {
