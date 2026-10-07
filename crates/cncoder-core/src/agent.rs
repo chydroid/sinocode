@@ -3084,6 +3084,10 @@ pub struct AgentLoop {
     /// 上一轮迭代使用的模型名称（v1.0.325：用于检测任务中途的模型切换并明确通知用户）
     last_iteration_model: Option<String>,
 
+    /// 上一轮已发出的故障回退提示（🔄 provider 切换）：用于去重，同一 from→to 切换只提示一次，
+    /// 避免 fallback 持续生效时每轮迭代都刷屏。fallback 解除（fallback_occurred=false）时清空。
+    last_failover_notice: Option<String>,
+
     /// 模型超时恢复：是否已尝试切换备选模型
     ///
     /// 当模型长时间无正文输出触发超时后，AI 会尝试切换到另一个配置的模型
@@ -3107,6 +3111,13 @@ pub struct AgentLoop {
     /// - 有思考内容 + 无文本内容 → ThinkOnly（注入续写提示）
     /// - 无思考内容 + 无文本内容 → Invalid（注入重试提示）
     last_inference_had_thinking: bool,
+
+    /// 本轮推理累计的思考内容（v1.0.444 新增）。
+    ///
+    /// 用于把推理模型的 reasoning 随助手消息一起持久化，避免「space-bunny 等推理模型
+    /// 在仅返回工具调用的轮次里，思考被整体丢失（只有工具调用、没有思考输出）」的问题。
+    /// 当 delta 阶段与末尾 message 都没收到任何思考时为 None。
+    last_inference_reasoning: Option<String>,
 
     /// 上一次用户输入（供路由器使用）
     last_user_input: Option<String>,
@@ -3909,10 +3920,12 @@ impl AgentLoop {
             last_inference_usage: None,
             last_inference_model: None,
             last_iteration_model: None,
+            last_failover_notice: None,
             model_recovery_attempted: false,
             model_recovery_original_model: None,
             last_finish_reason: None,
             last_inference_had_thinking: false,
+            last_inference_reasoning: None,
             last_user_input: None,
             task_goal: String::new(),
             extended_thinking,
@@ -9964,6 +9977,17 @@ impl AgentLoop {
 
                 AgentState::Responding => {
                     self.emit_state_change(AgentState::Responding);
+                    // 收尾前兜底：若用户在本轮收尾前才「插话」（运行时补充指令），
+                    // 迭代边界 drain_steering_queue 与 G14 工具后注入可能都已错过消费点，
+                    // 直接收尾会让插话残留队列、指令得不到执行。发现未消费的软中断则
+                    // 重新进入主循环（drain 后下一轮推理即把插话作为用户指令注入）。
+                    if let Some(sid) = self.session_id.as_deref() {
+                        if crate::soft_interrupt::pending_count(sid) > 0 {
+                            info!("收尾前发现未消费的插话软中断，重新进入主循环以执行用户指令");
+                            self.drain_steering_queue().await;
+                            continue;
+                        }
+                    }
                     // Responding 状态下自动转换到 Idle
                     if let Err(e) = self.handle_event(AgentEvent::FinalResponse).await {
                         let msg = format!("{}", e);
@@ -11471,10 +11495,18 @@ impl AgentLoop {
             if let Some(route_info) = router.get_last_route_info() {
                 if route_info.fallback_occurred {
                     let notice = Self::failover_user_notice(&route_info, &user_input_owned);
-                    let _ = self
-                        .event_tx
-                        .send(AgentStreamEvent::Warning(format!("🔄 {}", notice)))
-                        .await;
+                    // 去重：同一 from→to 切换的提示每个 Agent 运行只提示一次，
+                    // 避免主模型被标记为不可用后每轮迭代都重复刷屏「provider 切换 …」。
+                    // fallback 恢复（fallback_occurred=false）时清空，便于下次真正切换时再提示。
+                    if self.last_failover_notice.as_deref() != Some(notice.as_str()) {
+                        self.last_failover_notice = Some(notice.clone());
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::Warning(format!("🔄 {}", notice)))
+                            .await;
+                    }
+                } else {
+                    self.last_failover_notice = None;
                 }
             }
 
@@ -11669,7 +11701,7 @@ impl AgentLoop {
                     // 而继续模仿（反馈循环），同时保留原始 content 供 Goal Gate 判定。
                     let history_content = Self::strip_empty_link_refs(&content);
 
-                    let assistant_msg = if tool_calls.is_empty() {
+                    let mut assistant_msg = if tool_calls.is_empty() {
                         ChatMessage::assistant(&history_content)
                     } else {
                         // 清洗工具调用参数：防止截断的无效 JSON 写入会话历史
@@ -11684,6 +11716,13 @@ impl AgentLoop {
                         }
                         ChatMessage::assistant_with_tools(&history_content, tool_calls.clone())
                     };
+                    // v1.0.444：把推理模型的思考随助手消息一起持久化，
+                    // 修复「space-bunny 等推理模型在仅工具调用轮次思考被整体丢失」的问题。
+                    if let Some(reasoning) = self.last_inference_reasoning.take() {
+                        if !reasoning.trim().is_empty() {
+                            assistant_msg.reasoning_content = Some(reasoning);
+                        }
+                    }
                     self.messages.push(assistant_msg);
 
                     // 调试日志：记录推理响应
@@ -19622,6 +19661,10 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         let mut finish_reason: Option<String> = None;
         // 重置思考标志（在本次推理中如果收到 thinking delta 会被设为 true）
         self.last_inference_had_thinking = false;
+        // 重置累计思考内容（v1.0.444：随助手消息持久化用）
+        self.last_inference_reasoning = None;
+        // 本轮累计的思考文本（delta 思考 + 末尾 message 兜底思考）
+        let mut reasoning_accumulated = String::new();
 
         // ── 思考增量限流缓冲 ──
         // 高频率 thinking 增量若逐条发送，会洪泛前端 IPC 与渲染主线程
@@ -19822,6 +19865,8 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                         let thinking_delta = extract_stream_thinking(&choice.delta);
                         if let Some(thinking_delta) = thinking_delta {
                             self.last_inference_had_thinking = true;
+                            // v1.0.444：累计思考内容，随助手消息持久化（含末尾 message 兜底思考）
+                            reasoning_accumulated.push_str(&thinking_delta);
                             has_any_output = true;
                             // v1.0.389：退化思考流统计（熔断判定在主循环末尾统一执行）
                             thinking_total_len += thinking_delta.chars().count();
@@ -20106,6 +20151,14 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
 
         // 借鉴 jcode `stream_keepalive_ticker`：流式结束，终止心跳 task
         keepalive_handle.abort();
+
+        // v1.0.444：持久化本轮累计思考内容（仅当确有思考时），供助手消息携带，
+        // 避免推理模型在仅工具调用轮次里思考被整体丢失。
+        self.last_inference_reasoning = if reasoning_accumulated.trim().is_empty() {
+            None
+        } else {
+            Some(reasoning_accumulated)
+        };
 
         Ok((content, tool_calls, last_usage, rule_trigger, finish_reason))
     }

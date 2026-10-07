@@ -3452,7 +3452,12 @@ async fn health_check(
         let mut found_provider: Option<Arc<dyn ModelProvider>> = None;
         for name in router.list_providers() {
             if let Some(p) = router.get_provider(name) {
-                if p.config().available_models.iter().any(|m| m == model_name) {
+                let cfg = p.config();
+                // 优先按 available_models 匹配；若不匹配，再按 provider 的默认 model 字段匹配
+                // （某些 provider 的 default_model 与 available_models 不一致，按此也能锁定归属）。
+                if cfg.available_models.iter().any(|m| m == model_name)
+                    || cfg.default_model == *model_name
+                {
                     found_provider = Some(p.clone());
                     tracing::info!("健康检查: 模型 '{}' 匹配到提供商 '{}'", model_name, name);
                     break;

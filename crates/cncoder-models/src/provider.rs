@@ -1947,6 +1947,25 @@ impl Stream for OpenAiSseStream {
                         if let Ok(mut chunk) = serde_json::from_str::<ChatStreamChunk>(data) {
                             // DeepSeek 的 reasoning_content 与 Ecloud 聚合平台的 reasoning（serde alias 已并入）
                             // 均映射为 thinking 增量，避免长推理阶段前端一片空白
+                            //
+                            // v1.0.444：部分聚合网关 / 推理模型（如 space-bunny 在仅返回工具调用的轮次）
+                            // 把完整 reasoning 放在最后一个 chunk 的 `choices[].message.reasoning_content`
+                            // （而非逐 delta 流式）。常规 OpenAI 流没有该字段，这里用 raw JSON 兜底提取，
+                            // 仅当 delta 阶段未收到任何思考时并入 delta.thinking，避免「只有工具调用、没有思考」。
+                                let final_reasoning: Option<String> = match serde_json::from_str::<serde_json::Value>(data) {
+                                Ok(v) => v
+                                    .get("choices")
+                                    .and_then(|c| c.as_array())
+                                    .and_then(|arr| arr.first())
+                                    .and_then(|ch| ch.get("message").or_else(|| v.get("message")))
+                                    .and_then(|m| {
+                                        m.get("reasoning_content")
+                                            .or_else(|| m.get("reasoning"))
+                                            .and_then(|r| r.as_str())
+                                            .map(|s| s.to_string())
+                                    }),
+                                Err(_) => None,
+                            };
                             for choice in &mut chunk.choices {
                                 if let Some(ref reasoning) = choice.delta.reasoning_content {
                                     if !reasoning.is_empty() {
@@ -1959,6 +1978,13 @@ impl Stream for OpenAiSseStream {
                                                 }
                                                 None => reasoning.clone(),
                                             });
+                                    }
+                                }
+                                // 末尾 message.reasoning_content 兜底：仅当 delta 阶段完全无思考时并入，
+                                // 避免与已流式下发的思考重复。
+                                if let Some(ref fr) = final_reasoning {
+                                    if !fr.is_empty() && choice.delta.thinking.is_none() {
+                                        choice.delta.thinking = Some(fr.clone());
                                     }
                                 }
                             }
@@ -5987,6 +6013,46 @@ mod tests {
         assert!(
             thinking.contains("推理x"),
             "Ecloud 的 delta.reasoning 必须经 serde alias 映射进 thinking，实际='{}'",
+            thinking
+        );
+    }
+
+    // ----- v1.0.444 回归测试（Bug 4） -----
+    // space-bunny 等推理模型在「仅返回工具调用」的轮次里，可能把完整 reasoning 放在
+    // 最后一个 chunk 的 `choices[].message.reasoning_content`（而非逐 delta 流式）。
+    // OpenAiSseStream 必须用 raw JSON 兜底提取，并并入 delta.thinking，否则思考被
+    // 整体丢弃（GUI 只看到工具调用、看不到思考）。
+    #[tokio::test]
+    async fn test_sse_stream_maps_final_message_reasoning_to_thinking() {
+        use futures::StreamExt as _;
+        // delta 阶段完全没有 reasoning；reasoning 只在末尾 chunk 的 choice.message 里出现（且伴随工具调用）
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]},\"index\":0}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"x\\\"}\"}}]},\"index\":0,\"message\":{\"reasoning_content\":\"先读文件再决定下一步\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+            futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(sse))]).boxed();
+        let mut sse_stream = OpenAiSseStream::new(stream);
+
+        let mut thinking = String::new();
+        let mut has_tool_call = false;
+        while let Some(res) = sse_stream.next().await {
+            if let Ok(chunk) = res {
+                for choice in chunk.choices {
+                    if let Some(t) = choice.delta.thinking {
+                        thinking.push_str(&t);
+                    }
+                    if choice.delta.tool_calls.is_some() {
+                        has_tool_call = true;
+                    }
+                }
+            }
+        }
+        assert!(has_tool_call, "工具调用应被正常解析");
+        assert!(
+            thinking.contains("先读文件再决定下一步"),
+            "末尾 message.reasoning_content 必须被兜底映射进 delta.thinking，实际 thinking='{}'",
             thinking
         );
     }

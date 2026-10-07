@@ -1482,18 +1482,21 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       toast("error", "提供商名称不能为空");
       return;
     }
-    if (available_models.length === 0) {
-      toast("error", "请至少添加一个模型（可点击\"从官网获取可用模型\"或手动输入）");
-      return;
-    }
-    if (!model.trim()) {
+    const modelNormalized = (model || "").trim();
+    if (!modelNormalized) {
       toast("error", "请指定一个默认模型");
       return;
     }
-    if (!available_models.includes(model)) {
-      toast("error", "默认模型必须在模型列表中");
-      return;
-    }
+    // v1.0.443：自定义 provider 的默认模型未必在 available_models 中（模型名为自由文本，
+    // 或 available_models 仅保留已验证真实模型而 model 字段为旧值）。保存时若默认模型不在
+    // 列表中则自动并入，避免「默认模型必须在模型列表中」导致无法保存；连接测试也改用真实
+    // 可用模型，防止用不存在的模型去测试而误判保存失败。
+    const effectiveModels = available_models.includes(modelNormalized)
+      ? available_models
+      : [...available_models, modelNormalized];
+    const testModel = available_models.includes(modelNormalized)
+      ? modelNormalized
+      : (available_models[0] || modelNormalized);
 
     // 先测试连接（编辑模式 + API Key 留空时跳过——使用原有密钥无法在前端获取）
     const keyIsEmpty = !api_key.trim();
@@ -1508,7 +1511,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           providerType: provider_type,
           apiKey: use_env ? "" : api_key,
           baseUrl: base_url,
-          model,
+          model: testModel,
           secretKey: null,
           // v1.0.324：env 模式传环境变量名（留空回退到 {TYPE}_API_KEY）
           apiKeyEnv: use_env ? (api_key_env.trim() || `${provider_type.toUpperCase()}_API_KEY`) : null,
@@ -1534,7 +1537,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       providerType: provider_type,
       baseUrl: base_url,
       model,
-      availableModels: available_models,
+      availableModels: effectiveModels,
       apiKey: use_env ? null : (api_key.trim() || null),
       apiKeyEnv: use_env ? api_key_env.trim() : null,
     });
