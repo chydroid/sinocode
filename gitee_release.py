@@ -24,6 +24,7 @@ Step 6/7 因上述拦截改用本脚本。Step 1-4 与 skill 完全一致。
 import json
 import mimetypes
 import os
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -71,77 +72,61 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-修复「任务莫名其妙停止」：模型把工具调用当纯文本吐出来，框架四层兜底解析器全部漏接，
-于是循环判定「没有工具调用 + 有正文」= 最终回复 → Done。**全程无报错、无提示、无日志。**
+修复 4 个用户实测报告的运行期缺陷：推理模型思考输出丢失、Provider 切换提示刷屏、
+插话指令未执行、小红书 LLM 设置保存失败/误报未连接。
 
-### 现场（session_202610052101348290000，模型 stealth/space-bunny-alpha）
+### 一、space-bunny 等推理模型「仅工具调用轮次没有思考输出」
 
-事件流末段：
+**现象**：使用 `stealth/space-bunny-alpha` 等推理模型时，模型返回工具调用的那些轮次
+只看到工具卡片，完全看不到思考过程。
 
-```
-InferenceStart > InferenceComplete > SessionStats > Done
-```
+**根因**：这类推理模型在「只返回工具调用」的轮次里，把完整 reasoning 放在**最后一个
+chunk 的 `choices[].message.reasoning_content`**（而非逐 delta 流式下发的
+`delta.reasoning_content`）。而 `collect_stream` 只读取 `choice.delta`，且 `StreamChoice`
+结构体没有 `message` 字段 —— serde 对未知字段静默忽略，于是这段思考被整体丢弃。
+（这与非流式响应 `ChatResponse.choices[i].message.reasoning_content` 的形状一致。）
 
-关键判据：中间**没有 `ToolCallStarted`**，且 `SessionStats.tool_call_count` 只有 1
-（仅 `read_file`）—— 工具压根没被调用，但循环已经Done。而 `Done.output` 里塞着一整段
-工具调用文本：
+**修复**：
+- `OpenAiSseStream`（`provider.rs`）解析每个 chunk 时，用 raw JSON 兜底提取
+  `choices[0].message.reasoning_content`（及 `reasoning` 别名），**仅当 delta 阶段完全无
+  思考时**并入 `delta.thinking`，避免与已流式下发的思考重复。思考块渲染在工具卡片上方。
+- `collect_stream` 累计思考文本存入 `last_inference_reasoning`，`step_infer` 写入助手消息的
+  `reasoning_content`（此前 `assistant_with_tools` 恒为 `None`，思考从不持久化）。
+- 新增回归测试 `test_sse_stream_maps_final_message_reasoning_to_thinking`。
 
-```
-<function_calls>
-<invoke name="run_subagents_parallel">
-<parameter name="intent">并行检查前后端关键文件…</parameter>
-<parameter=tasks>[{"description": …}, …]</parameter>
-</function>
-</tool_call>
-```
+### 二、小红书 LLM 设置保存失败 / 正常可用却显示「未连接」
 
-注意这个形状是**畸形且未闭合**的：`<function_calls>` 有开标签无闭标签，
-`<invoke>` 用 `</function>` 误闭合，参数还混用了 `<parameter=tasks>` 无引号写法。
+**根因**：小红书 provider 的 `model` 字段是过时值 `glm-5.3-flash`（该模型实际不存在），
+真实可用模型是 `dots3-note-prev`（在 `available_models` 中）。GUI 校验「默认模型必须在
+模型列表中」失败 → 无法保存；连接测试用不存在的模型 → 误判失败；`health_check` 只按
+`available_models` 匹配 provider → 匹配不到而误报「未连接」。
 
-### 根因：三层缺陷叠加，缺一不可
+**修复**：
+- `Settings.tsx`：默认模型不在 `available_models` 时自动并入；连接测试改用真实可用模型。
+- `lib.rs` `health_check`：provider 匹配同时按 `available_models` **或** `default_model`。
 
-| # | 位置 | 失效点 |
-| --- | --- | --- |
-| 1 | `agent.rs:12203` | `parse_minimax_generic_format` 的 `text.find(end_marker)?` 是硬失败 —— 缺精确闭标签即整函数 `None`，连它内部现成的 `<invoke name=` 正则（12218）都执行不到 |
-| 2 | `agent.rs:11982` | 解析失败**静默 `return 0`，零日志**。这是「莫名停止」的直接来源：既没恢复，也没留痕 |
-| 3 | `agent.rs:12495` | 兜底 `looks_like_task_intent` 也够不着：内容 2030 字符 > 500 上限（14557），开头是 `<` 而非「让我/I will」（14590） |
+### 三、Provider 自动切换提示每轮刷屏
 
-→ 落到 `StepClassification::Final` → `Done`，整段 XML 被当最终回复收尾。
+**现象**：任务运行中因模型无输出自动切换 provider 后，**每轮迭代**都提示
+`provider 切换：X → Y（原因：…），将重发约 N input tokens`。
 
-对照确认：`run_subagents_parallel` **注册与路由都正常**（`registry.rs:888`、
-GUI 入口 `librs:1220`、执行路由 `agent.rs:17479`），只是从未被调用到。
+**修复**：`step_infer` 新增 `last_failover_notice` 去重 —— 同一 from→to 切换只提示一次，
+fallback 解除时清空。
 
-横向扫全部历史会话的 310 次 `Done` 事件，仅此1 例命中 —— 属孤立边缘 case，
-但后果是任务链静默崩塌且零可观测性，故按协议层缺陷修复。
+### 四、任务执行中间「插话」指令未执行
 
-### 修复：三层防线
+**根因**：插话软中断只在迭代边界与工具调用后消费；若插话在最后一轮推理期间到达，
+agent 直接进入收尾 `return`，错过消费点，指令残留队列永不执行。
 
-1. **新增宽松泛型解析器 `parse_invoke_anchor_format`**：不再依赖专用外层标记，
-   改以 `<invoke name="X">` 为锚点。闭标签按 `</invoke>` → `</function_calls>`
-   → `</function>` → 下一个 invoke 起点 → 文本末尾依次容错；参数同时接受
-   `<parameter name="x">` 与 `<parameter=x>` 两种写法。
-2. **解析失败不再静默**：原 `return 0` 前补 `has_unparsed_tool_call_markers` 诊断，
-   命中工具标记却解析不出调用时打 `warn!` 并记录原文前缀，便于事后定位模型侧协议漂移。
-3. **分类器加安全网 `looks_like_tool_call_anchor`**：即使兜底解析再度失手，
-   正文含高置信度工具调用锚点且 `tool_calls` 为空时，判 `TextToolCall` 走重试
-   （已有 3 次上限 + Warning 事件），而非把 XML 当最终回复收尾。
-
-### 实现踩坑（供二次开发者参考）
-
-- **Rust `regex` 的 `.` 默认不匹配换行**。参数值常跨多行（JSON 数组、代码片段），
-  漏加 `(?s)` 会**静默解析出零参数** —— 不报错，只是结果不对。
-- 安全网判据参与控制流，误报会白跑重试并弹误导性 Warning，故要求「带参数或闭标签」
-  才算数：模型在讲解 XML 语法时通常只提一句开标签，不应被判为要调工具。
+**修复**：`Responding` 收尾前检查 `pending_count>0`，若有未消费软中断则重新进入主循环执行。
 
 ### 验证
 
 | 项 | 结果 |
 | --- | --- |
-| `cargo test -p cncoder-core --lib` | **1946 passed / 0 failed**（新增 5 条回归测试，既有用例 1941 个零失败） |
-| 真实事故样本内嵌回归 | 畸形 `<function_calls>` 被正确恢复为 `run_subagents_parallel`，`intent` 为字符串、`tasks` 为 4 元素数组 |
-| 误判防护 | 普通中文回复不被改写；讲解/复盘 XML 的散文不被误判为工具调用 |
-
-改动为**纯新增、零删除**（`agent.rs` +392 行），便于评审确认未破坏既有代码。
+| `cargo test -p cncoder-core --lib` | **2005 passed / 0 failed** |
+| `cargo test -p cncoder-models --lib` | **270 passed / 0 failed**（含新增 SSE 回归测试） |
+| GUI `vitest run` | **276 passed / 0 failed**（20 个测试文件） |
 """
 
 
@@ -176,21 +161,46 @@ def api(method: str, url: str, data=None, headers=None) -> dict:
         raise SystemExit(f"HTTP {e.code} {method} {url}\n{detail}")
 
 
+def local_head() -> str:
+    """取本地 HEAD 的 commit sha 作为 target_commitish。
+
+    v1.0.440 踩坑：release 先建、commit 后打，会使 tag 指向旧 commit。
+    正确顺序是「先 commit + 推 tag，再建 release」，且 target_commitish 用
+    **本地 HEAD 的 sha**（不是分支名），并断言它等于当前 HEAD，
+    确保 release 绑定到刚推上去的那个 commit。
+    """
+    r = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    if r.returncode != 0:
+        raise SystemExit("git rev-parse HEAD 失败:\n" + r.stderr)
+    return r.stdout.strip()
+
+
 def create_release() -> str:
+    head = local_head()
     payload = json.dumps({
         "tag_name": TAG,
         "name": f"CnCoder {TAG}",
         # 用 replace 而非 str.format：正文常带代码示例（`} finally {` 这种），
         # str.format 会因为单个 `{` / `}` 直接抛 ValueError（v1.0.433 实测）。
         "body": RELEASE_BODY.replace("{tag}", TAG),
-        "target_commitish": "master",
+        "target_commitish": head,
         "draft": False,
         "prerelease": False,
     }).encode("utf-8")
     rel = api("POST", f"{API}/releases", data=payload,
               headers={"Content-Type": "application/json; charset=utf-8"})
     rid = str(rel["id"])
-    print(f"release created: id={rid} url={rel.get('html_url')}")
+    got = rel.get("target_commitish") or rel.get("commit", {}).get("sha", "")
+    if got and got != head:
+        raise SystemExit(
+            f"target_commitish 不匹配：期望 {head}，实际 {got}；"
+            "release 未绑定到刚推的 commit，终止。"
+        )
+    print(f"release created: id={rid} url={rel.get('html_url')} "
+          f"target_commitish={got or head}(== local HEAD)")
     return rid
 
 

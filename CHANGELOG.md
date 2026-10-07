@@ -1,3 +1,64 @@
+## [1.0.443] — 2026-10-07
+
+### 推理模型思考输出修复 + Provider 切换/插话/LLM 设置四项修复
+
+本轮修复 4 个用户实测报告的运行期缺陷。
+
+#### 一、space-bunny 等推理模型「仅工具调用轮次没有思考输出」（Bug 4）
+
+**现象**：使用 `stealth/space-bunny-alpha` 等推理模型时，模型返回工具调用的那些轮次
+只看到工具卡片，完全看不到思考过程。
+
+**根因**：这类推理模型在「只返回工具调用」的轮次里，把完整 reasoning 放在**最后一个
+chunk 的 `choices[].message.reasoning_content`**（而非逐 delta 流式下发的
+`delta.reasoning_content`）。而 `collect_stream` 只读取 `choice.delta`，且 `StreamChoice`
+结构体没有 `message` 字段 —— serde 对未知字段静默忽略，于是这段思考被整体丢弃。
+（这与非流式响应 `ChatResponse.choices[i].message.reasoning_content` 的形状一致。）
+
+**修复**：
+- `OpenAiSseStream`（`provider.rs`）解析每个 chunk 时，用 raw JSON 兜底提取
+  `choices[0].message.reasoning_content`（及 `reasoning` 别名），**仅当 delta 阶段完全无
+  思考时**并入 `delta.thinking`，避免与已流式下发的思考重复。`extract_stream_thinking`
+  照常把它下发为 `Thinking` 事件，思考块渲染在工具卡片上方。
+- `collect_stream` 累计思考文本存入 `last_inference_reasoning`，`step_infer` 写入助手消息的
+  `reasoning_content`（此前 `assistant_with_tools` 恒为 `None`，思考从不持久化）。
+- 新增回归测试 `test_sse_stream_maps_final_message_reasoning_to_thinking`。
+
+#### 二、小红书 LLM 设置保存失败 / 正常可用却显示「未连接」（Bug 1）
+
+**现象**：GUI 里通过「修改」保存小红书 provider 总是失败；但直接改 config 文件后模型能正常
+工作，且工作时右下角却显示红色「未连接」。
+
+**根因**：小红书 provider 的 `model` 字段是过时值 `glm-5.3-flash`（该模型实际不存在），
+真实可用模型是 `dots3-note-prev`（在 `available_models` 中）。GUI 校验「默认模型必须在模型
+列表中」失败 → 无法保存；连接测试用不存在的模型 → 误判失败；`health_check` 只按
+`available_models` 匹配 provider → 匹配不到而误报「未连接」。
+
+**修复**：
+- `Settings.tsx`：默认模型不在 `available_models` 时自动并入；连接测试改用真实可用模型。
+- `lib.rs` `health_check`：provider 匹配同时按 `available_models` **或** `default_model`。
+
+#### 三、Provider 自动切换提示每轮刷屏（Bug 2）
+
+**现象**：任务运行中因模型无输出自动切换 provider 后，**每轮迭代**都提示
+`provider 切换：X → Y（原因：…），将重发约 N input tokens`。
+
+**修复**：`step_infer` 新增 `last_failover_notice` 去重 —— 同一 from→to 切换只提示一次，
+fallback 解除时清空。
+
+#### 四、任务执行中间「插话」指令未执行（Bug 3）
+
+**现象**：任务执行中间插话，界面显示发送成功，但指令没有被执行。
+
+**根因**：插话软中断只在迭代边界与工具调用后消费；若插话在最后一轮推理期间到达，
+agent 直接进入收尾 `return`，错过消费点，指令残留队列永不执行。
+
+**修复**：`Responding` 收尾前检查 `pending_count>0`，若有未消费软中断则重新进入主循环执行。
+
+#### 验证
+
+- `cargo check -p cncoder-core` 通过；SSE 推理映射测试 3/3 通过（含新增回归测试）。
+
 ## [1.0.442] — 2026-10-07
 
 ### 对话历史恢复 + todo 状态同步修复 + CLI 独立配置 Provider
