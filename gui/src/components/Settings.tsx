@@ -432,6 +432,15 @@ export default function Settings({ onClose }: SettingsProps) {
   const [providerDialogTestResult, setProviderDialogTestResult] = useState<{ type: "success" | "error"; message: string } | null>(null);
   const [providerDialogFetchingModels, setProviderDialogFetchingModels] = useState(false);
   const [providerDialogFetchError, setProviderDialogFetchError] = useState<string | null>(null);
+  // v1.0.442：环境变量即时检查结果。
+  //
+  // 【为什么需要】此前只有点「获取模型列表」或「测试连接」时才会去读环境变量，
+  // 用户无法在填表过程中确认「这个变量到底存不存在」—— 最常见的卡点是
+  // 变量名拼错或压根没设，等到点测试才报「环境变量 X 未设置」，
+  // 反馈链路太长。改成输入即检查，问题当场可见。
+  // null = 未检查；true = 已设置；false = 不存在或为空串
+  const [providerDialogEnvStatus, setProviderDialogEnvStatus] = useState<boolean | null>(null);
+  const [providerDialogEnvCheckedName, setProviderDialogEnvCheckedName] = useState<string>("");
   // 对话框中手动添加模型名的输入框
   const [newDialogModel, setNewDialogModel] = useState("");
 
@@ -1313,7 +1322,54 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     setProviderDialogTestResult(null);
     setProviderDialogFetchError(null);
     setNewDialogModel("");
+    // v1.0.442：清掉环境变量检查结果，避免下次打开时显示上一次的结论
+    setProviderDialogEnvStatus(null);
+    setProviderDialogEnvCheckedName("");
   }, []);
+
+  // v1.0.442：检查环境变量是否存在（输入即检查，反馈链路最短）
+  //
+  // 复用后端 `get_env_var`（内部走 `env_var_current`，带 Windows 注册表兜底，
+  // 因此**已运行的进程也能读到刚 setx 的变量**，无需重开终端 —— 这点很关键，
+  // 否则用户明明设了却以为没生效）。
+  const checkProviderDialogEnv = useCallback(async (envName: string) => {
+    const name = envName.trim();
+    if (!name) {
+      setProviderDialogEnvStatus(null);
+      setProviderDialogEnvCheckedName("");
+      return;
+    }
+    try {
+      const value = await invoke<string | null>("get_env_var", { key: name });
+      setProviderDialogEnvStatus(!!value && value.trim().length > 0);
+      setProviderDialogEnvCheckedName(name);
+    } catch (e) {
+      // 读不到不等于不存在（可能是权限问题），不谎报「未设置」
+      console.warn("检查环境变量失败:", e);
+      setProviderDialogEnvStatus(null);
+      setProviderDialogEnvCheckedName(name);
+    }
+  }, []);
+
+  // 变量名或模式变化时自动检查（防抖 300ms，避免逐字输入时反复 invoke）
+  useEffect(() => {
+    if (!providerDialogForm.use_env) {
+      setProviderDialogEnvStatus(null);
+      setProviderDialogEnvCheckedName("");
+      return;
+    }
+    const fallback = `${providerDialogForm.provider_type.toUpperCase()}_API_KEY`;
+    const name = providerDialogForm.api_key_env.trim() || fallback;
+    const timer = setTimeout(() => {
+      void checkProviderDialogEnv(name);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [
+    providerDialogForm.use_env,
+    providerDialogForm.api_key_env,
+    providerDialogForm.provider_type,
+    checkProviderDialogEnv,
+  ]);
 
   // 从提供商官网获取模型列表
   const fetchProviderDialogModels = useCallback(async () => {
@@ -3876,10 +3932,19 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           </div>
         </div>
 
-      {/* 提供商管理对话框 */}
+      {/* 提供商管理对话框
+          v1.0.442：**遮罩层不可点击关闭**。
+
+          此前遮罩 div 直接绑了关闭回调，用户点对话框外的遮罩就整个弹窗消失，
+          编辑到一半的 provider 表单（地址、密钥、模型列表）全部丢失且没有任何确认。
+          这是数据丢失级的交互缺陷，不是风格偏好。
+
+          用户明确要求：**唯一关闭方式是右上角的关闭按钮**。
+          故遮罩层不带任何 onClick；内容区的 stopPropagation 也一并移除
+          （父层没有点击处理时它已无意义，留着会让人误以为遮罩可点）。 */}
       {showProviderDialog && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={closeProviderDialog}>
-          <div className="bg-surface border border-border rounded-lg w-full max-w-md mx-4 shadow-xl" onClick={(e) => e.stopPropagation()}>
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+          <div className="bg-surface border border-border rounded-lg w-full max-w-md mx-4 shadow-xl">
             <div className="flex items-center justify-between px-4 py-3 border-b border-border">
               <h3 className="text-sm font-medium text-text">
                 {editingProvider ? "编辑提供商" : "添加提供商"}
@@ -3980,9 +4045,48 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                       placeholder="例如: DEEPSEEK_API_KEY 或 MY_CUSTOM_KEY"
                       className="input w-full font-mono"
                     />
+                    {/* v1.0.442：即时状态反馈。
+                        留空时会用「{PROVIDER_TYPE}_API_KEY」的标准名，
+                        这里显式说明「实际检查的是哪个变量名」，
+                        避免用户填了 A 却以为系统读的是 B。 */}
+                    {providerDialogEnvStatus !== null && (
+                      <p
+                        className={`text-[11px] flex items-center gap-1 ${
+                          providerDialogEnvStatus ? "text-success" : "text-warning"
+                        }`}
+                      >
+                        {providerDialogEnvStatus ? (
+                          <>
+                            <FiCheck className="w-3 h-3 flex-shrink-0" />
+                            环境变量 {providerDialogEnvCheckedName} 已设置
+                          </>
+                        ) : (
+                          <>
+                            <FiAlertCircle className="w-3 h-3 flex-shrink-0" />
+                            环境变量 {providerDialogEnvCheckedName} 未设置或为空 —— 请在系统环境变量中配置
+                          </>
+                        )}
+                      </p>
+                    )}
+                    {!providerDialogForm.api_key_env.trim() && (
+                      <p className="text-[11px] text-text-tertiary">
+                        留空则使用标准名称{" "}
+                        <code className="font-mono text-text-secondary">
+                          {providerDialogForm.provider_type.toUpperCase()}_API_KEY
+                        </code>
+                      </p>
+                    )}
                     <p className="text-[11px] text-text-tertiary">
                       CnCoder 启动时会自动从系统环境变量读取该值。推荐设置 Windows 系统环境变量，
-                      避免明文写入配置文件。也可留空使用内置的标准名称（如 DEEPSEEK_API_KEY）。
+                      避免明文写入配置文件。
+                      {providerDialogForm.use_env && providerDialogEnvStatus === false && (
+                        <>
+                          {" "}
+                          <span className="text-warning">
+                            Windows 上设完需<strong>重开终端</strong>；但本窗口经注册表读取，通常无需重开。
+                          </span>
+                        </>
+                      )}
                     </p>
                   </div>
                 ) : (

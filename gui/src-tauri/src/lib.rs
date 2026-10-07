@@ -658,6 +658,12 @@ struct SessionMetadataFront {
     model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     parent_session_id: Option<String>,
+    /// v1.0.442：所属项目文件夹名（如 `novel_reader`）。
+    ///
+    /// 跨项目的「会话历史」面板用它给每条会话加前缀，避免同一个列表里
+    /// 分不清哪几条属于当前项目、哪几条来自别的项目。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_folder: Option<String>,
 }
 
 /// 项目文件信息（用于 @file 引用补全）
@@ -5370,155 +5376,51 @@ async fn save_provider(
     api_key: Option<String>,
     api_key_env: Option<String>,
 ) -> Result<(), String> {
-    let name = name.trim().to_string();
-    if name.is_empty() {
-        return Err("提供商名称不能为空".to_string());
-    }
-    if name.contains('/') || name.contains('\\') || name.contains("..") {
-        return Err("提供商名称包含非法字符".to_string());
-    }
-
-    // 清洗模型列表：去掉空值与内部路由标记（__cncoder_auto__），并去重
-    let mut models: Vec<String> = Vec::new();
-    for m in available_models {
-        let m = m.trim().to_string();
-        if m.is_empty() || m == AUTO_MODEL_SELECT {
-            continue;
-        }
-        if !models.contains(&m) {
-            models.push(m);
-        }
-    }
-    if models.is_empty() {
-        return Err("请至少添加一个模型".to_string());
-    }
-
-    // 默认模型：优先使用用户指定的真实模型，否则取第一个
-    let default_model = if !model.trim().is_empty() && model.trim() != AUTO_MODEL_SELECT {
-        model.trim().to_string()
-    } else {
-        models[0].clone()
-    };
-    if !models.contains(&default_model) {
-        models.push(default_model.clone());
-    }
-
     let mut config = state.config.write().await;
 
-    // v1.0.318 修复：彻底重写定位逻辑，确保"编辑但不改名字"也能走更新而非新增
+    // v1.0.442：编排逻辑已抽到 `cncoder_core::provider_config`，与 CLI 的
+    // `cncoder provider add/remove/reorder` 共用**同一份**实现。
     //
-    // 正确的定位顺序：
-    // 1. 先按 name 匹配 → 覆盖"编辑不改名字"的最常见场景
-    // 2. name 找不到 + original_name 存在 → 按 original_name 匹配 → 编辑改名字的场景
-    // 3. 都找不到 → 新增
-    let raw_original = original_name
-        .as_deref()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    // 【为什么抽】GUI 这 160 行编码了 6 处历史修复（模型列表清洗、AUTO_MODEL_SELECT
+    // 过滤、api_keys 键小写化、重命名时迁移 key、设 env 时清明文、三段式定位）。
+    // CLI 侧要独立完成同样的配置，若各写一份必然漂移 —— 典型症状就是
+    // 「GUI 能用、CLI 说没配密钥」。共用一份后修一次两边都生效。
+    //
+    // 行为等价性由 core 的 24 个单元测试钉死（含重命名迁移、大小写兜底、
+    // 空模型拒绝、env 清明文等分支）。名称校验也已包含在 core 内
+    // （validate_provider_name），故此处不再重复。
+    // 先解引用 guard 再按字段拆分借用。
+    //
+    // 【为什么不能直接内联】`config` 是 RwLockWriteGuard，经 Deref 访问字段时
+    // 编译器无法判定 `config.general.providers` 与 `config.api_keys` 不重叠，
+    // 直接传 `&mut config.a, &mut config.b` 会报 E0499。写成 `&mut *config`
+    // 先拿到内层 `&mut CnCoderConfig`，之后的字段拆分就合法了。
+    let cfg = &mut *config;
+    let providers = &mut cfg.general.providers;
+    let api_keys = &mut cfg.api_keys;
+    let default_provider = &mut cfg.general.default_provider;
+    let default_model = &mut cfg.general.default_model;
 
-    let (target_index, rename_from) = {
-        // 1) 先按新名字找（编辑不改名字 OR 新增时刚好 name 不重复）
-        if let Some(pos) = config.general.providers.iter().position(|p| p.name == name) {
-            (Some(pos), None)
-        } else if let Some(orig) = &raw_original {
-            // 2) 新名字找不到，但 original_name 存在（编辑改名字场景）
-            let Some(pos) = config
-                .general
-                .providers
-                .iter()
-                .position(|p| p.name == *orig)
-            else {
-                return Err(format!("要编辑的提供商 '{}' 不存在", orig));
-            };
-            (Some(pos), Some(orig.clone()))
-        } else {
-            // 3) 全新增
-            (None, None)
-        }
-    };
-
-    // 重命名时先迁移 API Key 与 default_provider
-    // v1.0.375: api_keys 键统一用小写，修复保存/查找大小写不一致导致 key 丢失
-    if let Some(orig) = &rename_from {
-        let orig_lower = orig.to_lowercase();
-        let new_lower = name.to_lowercase();
-        if let Some(key) = config.api_keys.remove(&orig_lower) {
-            config.api_keys.insert(new_lower, key);
-        } else if let Some(key) = config.api_keys.remove(orig) {
-            // 兜底：历史数据可能用原始大小写存的
-            config.api_keys.insert(new_lower, key);
-        }
-        if config.general.default_provider == *orig {
-            config.general.default_provider = name.clone();
-        }
-    }
-
-    match target_index {
-        Some(i) => {
-            // 更新已有提供商（含重命名）
-            let entry = &mut config.general.providers[i];
-            if rename_from.is_some() {
-                entry.name = name.clone();
-            }
-            entry.provider_type = provider_type;
-            entry.model = default_model.clone();
-            entry.available_models = models;
-            entry.base_url = if base_url.trim().is_empty() {
-                None
-            } else {
-                Some(base_url.trim().to_string())
-            };
-            // api_key_env: only overwrite if param is Some (pass None from frontend to keep existing),
-            //              pass Some("") to explicitly clear.
-            if let Some(env_val) = api_key_env.as_ref() {
-                let trimmed = env_val.trim();
-                entry.api_key_env = if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                };
-                // When using env var, clear plaintext api_key to avoid confusion
-                if !trimmed.is_empty() {
-                    config.api_keys.remove(&name.to_lowercase());
-                }
-            }
-        }
-        None => {
-            // 新增提供商
-            config.general.providers.push(ProviderEntry {
-                name: name.clone(),
-                provider_type,
-                model: default_model.clone(),
-                available_models: models,
-                api_key_env: api_key_env
-                    .as_ref()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
-                base_url: if base_url.trim().is_empty() {
-                    None
-                } else {
-                    Some(base_url.trim().to_string())
-                },
-                secret_key_env: None,
-                send_stream_options: false,
-            });
-        }
-    }
-
-    // 更新 API Key（非空时覆盖）
-    // v1.0.375: api_keys 键统一用小写，修复保存/查找大小写不一致
-    if let Some(key) = api_key {
-        if !key.trim().is_empty() {
-            config
-                .api_keys
-                .insert(name.to_lowercase(), key.trim().to_string());
-        }
-    }
-
-    // 设为本提供商为默认提供商
-    config.general.default_provider = name.clone();
-    config.general.default_model = default_model.clone();
-
+    cncoder_core::provider_config::upsert_provider(
+        providers,
+        api_keys,
+        default_provider,
+        default_model,
+        cncoder_core::provider_config::ProviderUpsertRequest {
+            name,
+            original_name,
+            provider_type,
+            model,
+            available_models,
+            base_url,
+            api_key,
+            // GUI 侧前端不传该字段时表示「用户没改这一项」，故 None 保持原值；
+            // 传 Some("") 表示显式清空 —— 与原行为一致。
+            api_key_env,
+            // GUI 保存提供商时恒设为默认（与原实现一致）
+            set_as_default: true,
+        },
+    )?;
     config.save().map_err(|e| format!("保存配置失败: {}", e))?;
     drop(config);
 
@@ -7169,6 +7071,22 @@ fn feishu_timeout_card_json(call_id: &str, prompt: &str) -> String {
 // Tauri Commands - 会话
 // =============================================================================
 
+/// 从会话元数据中提取项目文件夹名（`e:/develop/novel_reader` → `novel_reader`）
+///
+/// 无法判定归属时返回 `None`，前端会退化为不带前缀显示 —— 不猜项目，
+/// 免得给历史会话贴上错误的标签。
+fn project_folder_of(meta: &cncoder_core::session_store::SessionMetadata) -> Option<String> {
+    let raw = meta.project_root.as_deref()?;
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
 /// 列出历史会话
 #[tauri::command]
 async fn list_sessions(
@@ -7208,6 +7126,41 @@ async fn list_sessions(
             message_count: m.message_count,
             model: m.model.clone(),
             parent_session_id: m.parent_session_id.clone(),
+            project_folder: project_folder_of(m),
+        })
+        .collect())
+}
+
+/// 列出**全部**项目的历史会话（v1.0.442）
+///
+/// 与 [`list_sessions`] 的分工：
+/// - `list_sessions` → 聊天面板第二行的「对话历史」下拉，**只列当前项目**
+/// - `list_all_sessions` → 顶部工具栏的「会话历史」面板，**跨项目全量**
+///
+/// 用户诉求：工具栏那个入口要能看到所有会话，且每条前面标出项目文件夹名 ——
+/// 否则在 A 项目里翻不到之前在 B 项目做过的对话，等于历史丢了。
+#[tauri::command]
+async fn list_all_sessions(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<SessionMetadataFront>, String> {
+    let metadata_list = state
+        .session_store
+        .list()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(metadata_list
+        .iter()
+        .map(|m| SessionMetadataFront {
+            id: m.id.clone(),
+            title: m.title.clone(),
+            created_at: m.created_at.to_rfc3339(),
+            updated_at: m.updated_at.to_rfc3339(),
+            status: format!("{:?}", m.status),
+            message_count: m.message_count,
+            model: m.model.clone(),
+            parent_session_id: m.parent_session_id.clone(),
+            project_folder: project_folder_of(m),
         })
         .collect())
 }
@@ -7429,6 +7382,7 @@ async fn search_sessions(
             message_count: m.message_count,
             model: m.model.clone(),
             parent_session_id: m.parent_session_id.clone(),
+            project_folder: project_folder_of(m),
         })
         .collect();
 
@@ -12996,6 +12950,7 @@ Start-Sleep -Milliseconds 300
             git_log,
             // 会话
             list_sessions,
+            list_all_sessions,
             get_session,
             delete_session,
             search_sessions,

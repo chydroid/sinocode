@@ -99,6 +99,48 @@ pub fn normalize_project_root(path: &str) -> String {
     s
 }
 
+/// 从会话 JSON 中解析项目标识，兼容 v1.0.438 之前的老会话。
+///
+/// # 为什么需要回填（v1.0.442）
+///
+/// v1.0.438 引入「按项目隔离对话历史」时，只让**新产生**的会话写 `project_root` 字段，
+/// 却没有给存量会话补数据。实测用户的会话库里 139 条会话只有 4 条带该字段 ——
+/// 剩下 99 条老会话全是 `None`，于是全部从任何项目的历史列表里消失：
+/// 数据没丢，只是「无法确认归属 → 不展示」，用户看到的却是「之前的对话不见了」。
+///
+/// # 回填依据
+///
+/// 老会话的 `config.root_path` 里一直记着当时的**项目根绝对路径**
+/// （实测分布：csip-php 25 条、novel_reader 21 条、xuebabaohe 10 条…），
+/// 这正是当时 Agent 的工作根，与现在的 `project_root` 语义一致，可直接作为归属依据。
+///
+/// # 优先级
+///
+/// 1. 顶层 `project_root`（v1.0.438+ 的权威字段，非空即采用）
+/// 2. `config.root_path`（老会话回填来源）
+/// 3. `config.working_dir`（更老的会话可能只记了工作目录，作为兜底）
+/// 4. 全都拿不到 → `None`，不归属任何项目（保持 v1.0.438 的既定语义：
+///    无法确认归属就不展示，而不是猜一个项目误挂）
+fn resolve_project_root(value: &serde_json::Value) -> Option<String> {
+    // ① 权威字段：存在且非空串即采用
+    if let Some(s) = value["project_root"].as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    // ②③ 回填来源：老会话的工作根
+    for key in ["root_path", "working_dir"] {
+        if let Some(s) = value["config"][key].as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// 会话元数据（用于列表显示，不包含完整对话历史）
 ///
 /// 在列出所有会话时使用，避免加载每个会话的完整对话记录，
@@ -257,6 +299,11 @@ pub struct SessionStore {
     /// 内层 `tokio::sync::Mutex` 用于跨 .await 串行化同一 session 的写操作，
     /// 防止并发保存同一 session 时出现 last-writer-wins 数据丢失。
     write_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// v1.0.442：老会话 project_root 回填是否已在本进程执行过。
+    ///
+    /// 回填要全量扫描 JSON（百来个大文件，最大数 MB），属一次性动作。
+    /// 用原子标记保证同一进程内只做一次，避免每次打开下拉都重扫。
+    project_backfill_done: std::sync::atomic::AtomicBool,
 }
 
 impl SessionStore {
@@ -277,6 +324,7 @@ impl SessionStore {
             storage_dir,
             sqlite_index,
             write_locks: StdMutex::new(HashMap::new()),
+            project_backfill_done: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -793,12 +841,40 @@ impl SessionStore {
         if let Some(ref idx) = self.sqlite_index {
             match idx.list_by_project(&normalized) {
                 Ok(list) => {
-                    debug!(
-                        "项目 {} 下有 {} 条会话（SQLite 索引）",
-                        normalized,
-                        list.len()
-                    );
-                    return Ok(list);
+                    // v1.0.442：**惰性回填**。存量库里大量老会话在 SQLite 中
+                    // project_root 为 NULL（v1.0.438 只给新会话写该字段，事后未补），
+                    // 于是索引查询永远漏掉它们 —— 用户表现为「本项目之前的对话历史
+                    // 全都不见了」，而 JSON 文件里数据完好。
+                    //
+                    // 这里不加区分地直接返回，会让回填永远等不到触发条件
+                    //（list() 只在索引为空时才 rebuild，而索引并不为空）。
+                    // 故：仅当**全库仍有未归属会话**时才做一次性回填扫描，
+                    // 完成后置标记，同一进程内不再重复。
+                    if !list.is_empty() || !self.project_backfill_done.load(Ordering::Relaxed) {
+                        self.backfill_project_roots_from_json().await;
+                    }
+                    self.project_backfill_done.store(true, Ordering::Relaxed);
+                    if !list.is_empty() {
+                        debug!(
+                            "项目 {} 下有 {} 条会话（SQLite 索引）",
+                            normalized,
+                            list.len()
+                        );
+                        return Ok(list);
+                    }
+                    // 索引里该项目为空，但全库存在未归属会话 —— 回填后重查一次，
+                    // 命中即为回填救回来的老会话。
+                    match idx.list_by_project(&normalized) {
+                        Ok(list) if !list.is_empty() => {
+                            debug!(
+                                "项目 {} 下有 {} 条会话（v1.0.442 回填老会话索引后）",
+                                normalized,
+                                list.len()
+                            );
+                            return Ok(list);
+                        }
+                        _ => return Ok(Vec::new()),
+                    }
                 }
                 Err(e) => {
                     warn!("按项目查询 SQLite 索引失败，回退到 JSON 扫描: {}", e);
@@ -820,10 +896,84 @@ impl SessionStore {
             .collect())
     }
 
-    /// 列出所有会话元数据
+    /// v1.0.442：把「可从 config.root_path 推断出项目」的存量会话补进索引。
     ///
-    /// 优先查询 SQLite 索引（O(1) 单文件读取，远快于扫描目录）。
-    /// 若索引为空或不可用，回退到扫描 JSON 文件并重建索引。
+    /// # 背景
+    ///
+    /// v1.0.438 给会话加了 `project_root` 实现按项目隔离，但只对**新产生**的会话
+    /// 写该字段。存量会话在 SQLite 索引里 `project_root IS NULL`，
+    /// 于是 `list_by_project` 永远查不到它们 —— 用户看到的是「本项目之前的对话
+    /// 历史全没了」，而 JSON 文件完好无损。
+    ///
+    /// # 做法
+    ///
+    /// 扫描 JSON（`extract_metadata` 内已用 `resolve_project_root` 做回填推导），
+    /// 只 upsert **原本未归属、现在能推断出**的记录。有明确 `project_root` 的
+    /// 不动 —— 避免用推导值覆盖权威值。仅更新索引，**不改写用户的 JSON 文件**
+    /// （回填是读取期的兼容补偿，不应污染用户数据）。
+    ///
+    /// # 失败处理
+    ///
+    /// 纯补偿逻辑，任何失败只记日志，绝不影响会话列表主流程。
+    async fn backfill_project_roots_from_json(&self) {
+        let Some(ref idx) = self.sqlite_index else {
+            return;
+        };
+        // 判据：索引里有未归属记录 **或** 索引整体为空，都需要扫描 JSON。
+        // 后者同样重要 —— 空库时未归属计数也是 0，若只判前者，
+        // 索引将永远得不到建立（实测踩过：测试用空目录时回填被误跳过）。
+        match idx.assignment_stats() {
+            Ok((0, _)) => debug!("会话索引为空，执行一次全量扫描以建立索引与项目归属"),
+            Ok((_, 0)) => return, // 全部已归属，无需任何工作（绝大多数正常情况）
+            Ok((total, n)) => debug!(
+                "索引 {} 条中有 {} 条未归属，尝试从 config.root_path 回填",
+                total, n
+            ),
+            Err(e) => {
+                warn!("统计会话归属情况失败，跳过 project_root 回填: {}", e);
+                return;
+            }
+        }
+
+        let mut all = match self.list_from_json().await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("回填 project_root 时扫描 JSON 失败: {}", e);
+                return;
+            }
+        };
+        if all.is_empty() {
+            return;
+        }
+
+        // 【关键】写入索引前必须归一化，否则回填形同虚设。
+        //
+        // 查询侧 `list_by_project` 用的是 `normalize_project_root(...)`
+        // （转正斜杠 + Windows 转小写），而回填来源 `config.root_path` 是
+        // **原始写法** `E:\develop\beta`。实测这正是第一次回填实现失败的原因：
+        // 索引里写进 `E:\develop\beta`，查询按 `e:/develop/beta` 找，永远对不上。
+        // （权威字段本身已是归一化形式，再归一化是幂等的，故可统一处理。）
+        for meta in all.iter_mut() {
+            if let Some(pr) = meta.project_root.as_deref() {
+                meta.project_root = Some(normalize_project_root(pr));
+            }
+        }
+
+        // 全量重建而非逐条 UPDATE：JSON 文件里的 project_root（含 resolve_project_root
+        // 的回填推导）才是权威来源，重建天然保证「有权威值的用权威值、
+        // 只有 root_path 的用推导值」，比在 SQL 里写一堆条件分支更难写错。
+        // 代价是重建 139 条索引，实测毫秒级，且同进程内只做一次。
+        let backfilled = all.iter().filter(|m| m.project_root.is_some()).count();
+        self.rebuild_index(&all);
+        if backfilled > 0 {
+            info!(
+                "v1.0.442：已重建会话索引，{} 条会话具备项目归属（含从 config.root_path 回填的老会话）",
+                backfilled
+            );
+        }
+    }
+
+    /// 列出所有会话元数据
     ///
     /// v1.0.438：**跨项目**。GUI 的对话历史列表不应使用本方法 ——
     /// 那会把其它项目的会话也列出来。用 [`list_by_project`](Self::list_by_project)。
@@ -1056,7 +1206,7 @@ impl SessionStore {
             model,
             parent_session_id: value["parent_session_id"].as_str().map(|s| s.to_string()),
             // v1.0.438：从 JSON 回读项目标识（旧会话无此字段 → None）
-            project_root: value["project_root"].as_str().map(|s| s.to_string()),
+            project_root: resolve_project_root(&value),
         })
     }
 
@@ -2314,6 +2464,176 @@ impl cncoder_tools::types::SessionHistorySearcher for SessionStoreSearcher {
         }
 
         output
+    }
+}
+
+#[cfg(test)]
+mod project_backfill_tests {
+    use super::*;
+    use chrono::Utc;
+
+    /// 写一个「v1.0.438 之前」的老会话 JSON：有 config.root_path、无顶层 project_root。
+    fn write_legacy_session(dir: &Path, id: &str, root_path: &str) {
+        let json = serde_json::json!({
+            "id": id,
+            "title": "老会话",
+            "created_at": Utc::now().to_rfc3339(),
+            "updated_at": Utc::now().to_rfc3339(),
+            "status": "Completed",
+            "model": "test-model",
+            "messages": [],
+            "config": {
+                "root_path": root_path,
+                "agent_config": { "model": "test-model" }
+            }
+        });
+        std::fs::write(
+            dir.join(format!("session_{}.json", id)),
+            serde_json::to_string(&json).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// 写一个 v1.0.438+ 的新会话 JSON：有权威顶层 project_root。
+    fn write_modern_session(dir: &Path, id: &str, project_root: &str) {
+        let json = serde_json::json!({
+            "id": id,
+            "title": "新会话",
+            "created_at": Utc::now().to_rfc3339(),
+            "updated_at": Utc::now().to_rfc3339(),
+            "status": "Completed",
+            "model": "test-model",
+            "messages": [],
+            "project_root": project_root,
+            "config": { "root_path": "D:/some/other/place" }
+        });
+        std::fs::write(
+            dir.join(format!("session_{}.json", id)),
+            serde_json::to_string(&json).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// v1.0.442 核心回归：老会话（无 project_root 字段）应能按项目找回。
+    ///
+    /// 这正是用户报的「本项目之前的对话历史看不到」：会话文件完好，
+    /// 只是没有顶层 project_root，v1.0.438 的隔离逻辑把它们全判为「不归属」。
+    #[test]
+    fn legacy_session_project_resolved_from_config_root_path() {
+        let value = serde_json::json!({
+            "config": { "root_path": "E:\\develop\\novel_reader" }
+        });
+        let got = resolve_project_root(&value);
+        assert_eq!(
+            got.as_deref(),
+            Some("E:\\develop\\novel_reader"),
+            "老会话应能从 config.root_path 推断项目归属"
+        );
+    }
+
+    /// 权威字段优先于回填来源：顶层 project_root 不得被推导值覆盖。
+    #[test]
+    fn authoritative_project_root_wins_over_root_path() {
+        let value = serde_json::json!({
+            "project_root": "E:/authoritative",
+            "config": { "root_path": "E:\\develop\\other" }
+        });
+        assert_eq!(
+            resolve_project_root(&value).as_deref(),
+            Some("E:/authoritative"),
+            "顶层 project_root 是权威值，必须优先"
+        );
+    }
+
+    /// 顶层字段存在但为空串时，应继续往下找回填来源（而不是当成"已归属空项目"）。
+    #[test]
+    fn empty_project_root_falls_back_to_root_path() {
+        let value = serde_json::json!({
+            "project_root": "   ",
+            "config": { "root_path": "E:\\develop\\x" }
+        });
+        assert_eq!(resolve_project_root(&value).as_deref(), Some("E:\\develop\\x"));
+    }
+
+    /// 两条线索都没有时归为 None —— 保持 v1.0.438 语义：无法确认归属就不展示。
+    #[test]
+    fn no_project_clues_yields_none() {
+        let value = serde_json::json!({ "config": {} });
+        assert!(resolve_project_root(&value).is_none());
+        let bare = serde_json::json!({});
+        assert!(resolve_project_root(&bare).is_none());
+    }
+
+    /// working_dir 作为更老会话的兜底来源。
+    #[test]
+    fn working_dir_is_last_resort_clue() {
+        let value = serde_json::json!({
+            "config": { "working_dir": "E:\\develop\\legacy" }
+        });
+        assert_eq!(
+            resolve_project_root(&value).as_deref(),
+            Some("E:\\develop\\legacy")
+        );
+    }
+
+    /// 端到端：混合库（新会话 + 老会话）里，两个项目各自都能查到自己的会话。
+    #[tokio::test]
+    async fn list_by_project_recovers_legacy_sessions_after_backfill() {
+        let dir = tempfile::tempdir().unwrap();
+        write_modern_session(dir.path(), "modern", "E:/develop/alpha");
+        write_legacy_session(dir.path(), "legacy", "E:\\develop\\beta");
+
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        // 首次调用触发惰性回填，beta 项目应能查到那条老会话
+        let beta = store.list_by_project("E:/develop/beta").await.unwrap();
+        assert_eq!(
+            beta.len(),
+            1,
+            "老会话应被回填后出现在项目历史中（用户投诉的核心场景）"
+        );
+        assert_eq!(beta[0].id, "legacy");
+
+        // alpha 项目只应看到自己的新会话，不受回填影响
+        let alpha = store.list_by_project("E:/develop/alpha").await.unwrap();
+        assert_eq!(alpha.len(), 1);
+        assert_eq!(alpha[0].id, "modern");
+    }
+
+    /// 回填不得改写用户的 JSON 文件 —— 它只是读取期的索引补偿。
+    #[tokio::test]
+    async fn backfill_does_not_mutate_user_json() {
+        let dir = tempfile::tempdir().unwrap();
+        write_legacy_session(dir.path(), "legacy", "E:\\develop\\beta");
+        let path = dir.path().join("session_legacy.json");
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let _ = store.list_by_project("E:/develop/beta").await.unwrap();
+
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(before, after, "回填只补索引，不应污染用户的会话文件");
+    }
+
+    /// 回填不得覆盖已有归属：已归属会话的权威值不能被推导值顶掉。
+    #[tokio::test]
+    async fn backfill_never_overwrites_existing_assignment() {
+        let dir = tempfile::tempdir().unwrap();
+        // 该会话 config.root_path 指向 beta，但权威 project_root 是 alpha
+        write_modern_session(dir.path(), "authoritative", "E:/develop/alpha");
+        write_legacy_session(dir.path(), "legacy", "E:\\develop\\beta");
+
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let _ = store.list_by_project("E:/develop/alpha").await.unwrap();
+
+        // alpha 下只能有 authoritative 那条，不能混进 root_path 推导的 legacy
+        let alpha = store.list_by_project("E:/develop/alpha").await.unwrap();
+        assert_eq!(
+            alpha.len(),
+            1,
+            "回填不得把 root_path 推导值写进已归属的会话"
+        );
+        assert_eq!(alpha[0].id, "authoritative");
     }
 }
 

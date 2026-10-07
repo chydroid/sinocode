@@ -28,6 +28,7 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("/quit", "退出 CnCoder"),
     ("/model", "切换模型"),
     ("/models", "列出所有可用模型"),
+    ("/provider", "管理大模型提供商（list / show / use / test / path）"),
     ("/plan", "切换 Plan 模式"),
     ("/approve", "批准当前计划"),
     ("/reject", "拒绝当前计划"),

@@ -1,0 +1,803 @@
+//! =============================================================================
+//! Provider 配置编排层（v1.0.442 新增）
+//! =============================================================================
+//!
+//! # 为什么要有这一层
+//!
+//! 此前 provider 的增删改逻辑全部内嵌在 `gui/src-tauri/src/lib.rs` 的 Tauri
+//! command 里（`save_provider` / `remove_custom_provider` / `reorder_providers`）。
+//! 后果是**只装 CLI 的用户无法配置任何大模型** —— CLI 侧一条创建
+//! `[[general.providers]]` 的路径都没有，只能改 `default_provider` 这个标量，
+//! 而它指向的条目根本不存在。用户诉求：CLI 必须能独立完成 provider 配置。
+//!
+//! 两条可行路线：
+//! 1. 在 CLI 侧重新实现一遍增删改 —— 逻辑漂移，GUI 的 6 处历史 bugfix
+//!    （模型列表清洗、api_keys 大小写、重命名迁移等）要维护两遍，必然走偏。
+//! 2. **把纯数据变换抽到这里，GUI 与 CLI 共用**（本模块采取的方案）。
+//!
+//! # 设计约束
+//!
+//! 本模块是**纯函数**，签名里不含 Tauri / tokio / AppState，因此 GUI 后端与
+//! CLI 都能直接调用。编排逻辑从 `lib.rs` 逐行迁移而来，行为保持一致 ——
+//! GUI 侧改造后仍是薄封装，行为不变，但从此两边共享同一份修复。
+//!
+//! 调用方负责读写 `CnCoderConfig` 并落盘（本模块不碰文件 I/O）。
+
+use crate::config::{ProviderEntry, AUTO_MODEL_SELECT};
+use std::collections::HashMap;
+
+// =============================================================================
+//// 请求 / 响应类型
+// =============================================================================
+
+/// 新增或更新一个 provider 条目的请求
+#[derive(Debug, Clone, Default)]
+pub struct ProviderUpsertRequest {
+    /// provider 名称（唯一标识）
+    pub name: String,
+    /// 编辑场景下的原名称；非空且与 `name` 不同表示「重命名」
+    pub original_name: Option<String>,
+    /// provider 类型（openai / anthropic / custom / …）
+    pub provider_type: String,
+    /// 默认模型；空则取清洗后列表的第一个
+    pub model: String,
+    /// 可用模型列表（会被清洗：去空 / 去 AUTO_MODEL_SELECT / 去重）
+    pub available_models: Vec<String>,
+    /// API 基础 URL；空白视为 None
+    pub base_url: String,
+    /// API Key 环境变量名
+    ///
+    /// - `Some("非空")` → 设置该字段，并**清除同名明文 key**（避免两种方式混淆）
+    /// - `Some("")`     → 显式清空该字段，保留明文 key
+    /// - `None`         → 不动已有值（GUI 编辑时用 None 表示"用户没改这一项"）
+    pub api_key_env: Option<String>,
+    /// 明文 API Key；仅非空时写入 `[api_keys]`
+    ///
+    /// 调用方负责决定是否收集明文（CLI 默认走 `api_key_env`，不落盘明文）。
+    pub api_key: Option<String>,
+    /// 是否把该 provider 设为默认（GUI 保存时恒 true）
+    pub set_as_default: bool,
+}
+
+/// upsert 的实际结果，供调用方回显
+#[derive(Debug, Clone, Default)]
+pub struct ProviderUpsertOutcome {
+    /// true = 新建，false = 更新已有
+    pub created: bool,
+    /// 实际生效的 provider 名称（重命名后为新名）
+    pub name: String,
+    /// 重命名前的旧名称（仅重命名时为 Some）
+    pub renamed_from: Option<String>,
+    /// 因设了 api_key_env 而被清除的明文 key（仅清除时为 true）
+    pub plaintext_key_cleared: bool,
+}
+
+// =============================================================================
+//// 校验与清洗
+// =============================================================================
+
+/// 校验 provider 名称
+///
+/// 拒绝路径分隔符与 `..` —— 名称会成为 `[api_keys]` 的键，
+/// 含分隔符会让配置语义混乱（含 `/` 时还会与 TOML 表名冲突）。
+pub fn validate_provider_name(name: &str) -> Result<(), String> {
+    let t = name.trim();
+    if t.is_empty() {
+        return Err("提供商名称不能为空".to_string());
+    }
+    if t.contains('/') || t.contains('\\') {
+        return Err(format!(
+            "提供商名称不能包含路径分隔符（/ 或 \\）：{}",
+            t
+        ));
+    }
+    if t.contains("..") {
+        return Err(format!("提供商名称不能包含 ..：{}", t));
+    }
+    Ok(())
+}
+
+/// 清洗模型列表：去空白、去 AUTO_MODEL_SELECT 标记、保序去重
+///
+/// AUTO_MODEL_SELECT 是内部路由哨兵（见 `config.rs` 的 sanitize 逻辑），
+/// 落进 `available_models` 会让用户配置里出现看不懂的值。
+pub fn sanitize_model_list(models: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(models.len());
+    for m in models {
+        let m = m.trim();
+        if m.is_empty() || m == AUTO_MODEL_SELECT {
+            continue;
+        }
+        if !out.iter().any(|x| x == m) {
+            out.push(m.to_string());
+        }
+    }
+    out
+}
+
+/// 解析最终生效的默认模型，并保证它在 available_models 里
+///
+/// 返回 `(default_model, models)`。models 为空时报错 —— 一个模型都没有的
+/// provider 根本无法使用。
+pub fn resolve_default_model(
+    model: &str,
+    available_models: &[String],
+) -> Result<(String, Vec<String>), String> {
+    let mut models = sanitize_model_list(available_models);
+    if models.is_empty() {
+        return Err("请至少添加一个模型".to_string());
+    }
+    let requested = model.trim();
+    let default_model = if !requested.is_empty() && requested != AUTO_MODEL_SELECT {
+        requested.to_string()
+    } else {
+        models[0].clone()
+    };
+    if !models.contains(&default_model) {
+        models.push(default_model.clone());
+    }
+    Ok((default_model, models))
+}
+
+// =============================================================================
+//// 编排：新增 / 更新
+// =============================================================================
+
+/// 校验并新增或更新一个 provider 条目（不落盘，由调用方 save）
+///
+/// 迁移自 `gui/src-tauri/src/lib.rs` 的 `save_provider`，**行为保持一致**。
+/// 定位顺序是这套逻辑的关键（v1.0.318 修过 bug）：
+/// 1. 先按 `name` 匹配 → 覆盖「编辑但不改名字」这个最常见场景
+/// 2. `name` 找不到但有 `original_name` → 按 `original_name` 匹配 → 编辑改名字
+/// 3. 都找不到 → 全新增
+///
+/// 直接对 `providers` / `api_keys` / `default_provider` / `default_model` 就地修改，
+/// 不返回值 —— 调用方随后自行 save。
+pub fn upsert_provider(
+    providers: &mut Vec<ProviderEntry>,
+    api_keys: &mut HashMap<String, String>,
+    default_provider: &mut String,
+    default_model: &mut String,
+    req: ProviderUpsertRequest,
+) -> Result<ProviderUpsertOutcome, String> {
+    let name = req.name.trim().to_string();
+    validate_provider_name(&name)?;
+
+    let (resolved_model, models) = resolve_default_model(&req.model, &req.available_models)?;
+    let base_url = {
+        let b = req.base_url.trim();
+        if b.is_empty() {
+            None
+        } else {
+            Some(b.to_string())
+        }
+    };
+
+    // 三段式定位（见本函数文档）
+    let raw_original = req
+        .original_name
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (target_index, rename_from) = {
+        if let Some(pos) = providers.iter().position(|p| p.name == name) {
+            (Some(pos), None)
+        } else if let Some(orig) = &raw_original {
+            let Some(pos) = providers.iter().position(|p| p.name == *orig) else {
+                return Err(format!("要编辑的提供商 '{}' 不存在", orig));
+            };
+            (Some(pos), Some(orig.clone()))
+        } else {
+            (None, None)
+        }
+    };
+
+    let mut plaintext_key_cleared = false;
+
+    // 重命名：迁移 api_keys 与 default_provider
+    //
+    // v1.0.375：api_keys 键统一用小写。这里同时尝试小写键与原始大小写键 ——
+    // 后者是历史兜底，早期版本曾用原始大小写存 key，只查小写会导致迁移后丢 key。
+    if let Some(orig) = &rename_from {
+        let orig_lower = orig.to_lowercase();
+        let new_lower = name.to_lowercase();
+        if let Some(key) = api_keys.remove(&orig_lower) {
+            api_keys.insert(new_lower, key);
+        } else if let Some(key) = api_keys.remove(orig) {
+            api_keys.insert(new_lower, key);
+        }
+        if *default_provider == *orig {
+            *default_provider = name.clone();
+        }
+    }
+
+    match target_index {
+        Some(i) => {
+            let entry = &mut providers[i];
+            if rename_from.is_some() {
+                entry.name = name.clone();
+            }
+            entry.provider_type = req.provider_type.clone();
+            entry.model = resolved_model.clone();
+            entry.available_models = models;
+            entry.base_url = base_url;
+            // None = 用户没改这一项，保持原值；Some("") = 显式清空
+            if let Some(env_val) = req.api_key_env.as_ref() {
+                let trimmed = env_val.trim();
+                entry.api_key_env = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+                // 走环境变量了就清掉同名明文，避免"两份 key 且可能不一致"的困惑
+                if !trimmed.is_empty() {
+                    plaintext_key_cleared = api_keys.remove(&name.to_lowercase()).is_some();
+                }
+            }
+        }
+        None => {
+            providers.push(ProviderEntry {
+                name: name.clone(),
+                provider_type: req.provider_type,
+                model: resolved_model.clone(),
+                available_models: models,
+                api_key_env: req
+                    .api_key_env
+                    .as_deref()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                base_url,
+                secret_key_env: None,
+                send_stream_options: false,
+            });
+        }
+    }
+
+    // 明文 key（仅非空时写；键名统一小写，与 v1.0.375 起的行为一致）
+    if let Some(key) = req.api_key.as_ref() {
+        let key = key.trim();
+        if !key.is_empty() {
+            api_keys.insert(name.to_lowercase(), key.to_string());
+        }
+    }
+
+    if req.set_as_default {
+        *default_provider = name.clone();
+        *default_model = resolved_model.clone();
+    }
+
+    Ok(ProviderUpsertOutcome {
+        created: target_index.is_none(),
+        name,
+        renamed_from: rename_from,
+        plaintext_key_cleared,
+    })
+}
+
+// =============================================================================
+//// 编排：删除
+// =============================================================================
+
+/// 删除 provider，并清理其明文 key
+///
+/// 若删掉的是当前默认 provider，则把默认重置为列表里的第一个；
+/// 列表空则清空默认值 —— 不能留一个指向已删除条目的 default_provider，
+/// 否则下次启动会因找不到 provider 而失败。
+pub fn remove_provider(
+    providers: &mut Vec<ProviderEntry>,
+    api_keys: &mut HashMap<String, String>,
+    default_provider: &mut String,
+    name: &str,
+) -> Result<(), String> {
+    let name = name.trim();
+    let Some(idx) = providers.iter().position(|p| p.name == name) else {
+        return Err(format!("提供商 '{}' 不存在", name));
+    };
+    providers.remove(idx);
+
+    // 清除该 provider 的明文 key。
+    //
+    // 【为什么要按大小写不敏感遍历】api_keys 的键历史上存在多种写法：
+    //   ① 小写（v1.0.375 起的规范形式）
+    //   ② 原始大小写（v1.0.375 之前）
+    //   ③ 重命名迁移过程中的其它形态
+    // 逐一 try-remove 只能覆盖「恰好等于 name 或 name.to_lowercase()」的情况，
+    // 漏掉的残键等于**删了 provider 却把密钥留在磁盘上** —— 安全上更糟。
+    // 故用 retain 保留「与目标名不大小写等价」的键，等价于删掉全部变体。
+    // 中文名不受 to_lowercase 影响，精确匹配即可，不会误删其它 provider。
+    let target_lower = name.to_lowercase();
+    api_keys.retain(|k, _| k.to_lowercase() != target_lower);
+
+    if *default_provider == name {
+        *default_provider = providers
+            .first()
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+    }
+    Ok(())
+}
+
+// =============================================================================
+//
+// 编排：排序
+// =============================================================================
+///
+/// 按给定顺序重排 providers，并把首个设为默认。
+///
+/// `fallback_models` 派生规则：默认 provider 之后的**所有** provider 的默认
+/// 模型 —— 即「主模型失败时依次降级」的候选链。
+pub fn reorder_providers(
+    providers: &mut Vec<ProviderEntry>,
+    default_provider: &mut String,
+    fallback_models: &mut Vec<String>,
+    ordered_names: &[String],
+) -> Result<(), String> {
+    // 校验：给出的名字必须与现有集合完全一致（不多不少）
+    let existing: Vec<&str> = providers.iter().map(|p| p.name.as_str()).collect();
+    if ordered_names.len() != existing.len() {
+        return Err(format!(
+            "顺序列表有 {} 项，但现有 provider 有 {} 项（需完整给出）",
+            ordered_names.len(),
+            existing.len()
+        ));
+    }
+    for name in ordered_names {
+        if !existing.contains(&name.as_str()) {
+            return Err(format!("顺序列表中的 '{}' 不存在", name));
+        }
+    }
+
+    let mut sorted: Vec<ProviderEntry> = Vec::with_capacity(providers.len());
+    for name in ordered_names {
+        if let Some(p) = providers.iter().find(|p| p.name == *name) {
+            sorted.push(p.clone());
+        }
+    }
+    *providers = sorted;
+
+    if let Some(first) = providers.first() {
+        *default_provider = first.name.clone();
+        // fallback = 首项之后的全部默认模型（去重保序）
+        let mut fb: Vec<String> = Vec::new();
+        for p in providers.iter().skip(1) {
+            if !fb.iter().any(|m| m == &p.model) {
+                fb.push(p.model.clone());
+            }
+        }
+        *fallback_models = fb;
+    }
+    Ok(())
+}
+
+/// 查找 api_key 对应的配置键名（考虑大小写兼容）
+///
+/// v1.0.375 起键名统一小写，但历史数据可能仍是原始大小写（甚至含中文，
+/// 中文不受 to_lowercase 影响）。查找时两种都试，找不到返回 None。
+pub fn lookup_api_key<'a>(api_keys: &'a HashMap<String, String>, provider_name: &str) -> Option<&'a str> {
+    api_keys
+        .get(&provider_name.to_lowercase())
+        .or_else(|| api_keys.get(provider_name))
+        .map(|s| s.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn providers_fixture() -> Vec<ProviderEntry> {
+        vec![
+            ProviderEntry {
+                name: "alpha".into(),
+                provider_type: "custom".into(),
+                model: "a-model".into(),
+                available_models: vec!["a-model".into()],
+                api_key_env: None,
+                base_url: None,
+                secret_key_env: None,
+                send_stream_options: false,
+            },
+            ProviderEntry {
+                name: "beta".into(),
+                provider_type: "openai".into(),
+                model: "b-model".into(),
+                available_models: vec!["b-model".into()],
+                api_key_env: None,
+                base_url: None,
+                secret_key_env: None,
+                send_stream_options: false,
+            },
+        ]
+    }
+
+    fn req(name: &str) -> ProviderUpsertRequest {
+        ProviderUpsertRequest {
+            name: name.into(),
+            provider_type: "openai".into(),
+            model: "m1".into(),
+            available_models: vec!["m1".into()],
+            set_as_default: true,
+            ..Default::default()
+        }
+    }
+
+    // ── 名称校验 ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn rejects_empty_name() {
+        assert!(validate_provider_name("   ").is_err());
+    }
+
+    #[test]
+    fn rejects_path_separators() {
+        assert!(validate_provider_name("a/b").is_err());
+        assert!(validate_provider_name("a\\b").is_err());
+        assert!(validate_provider_name("../etc").is_err());
+    }
+
+    #[test]
+    fn accepts_normal_name() {
+        assert!(validate_provider_name("OpenRouter").is_ok());
+        // 中文名合法（用户实测配置里就有 "小红书dots"）
+        assert!(validate_provider_name("小红书dots").is_ok());
+    }
+
+    // ── 模型列表清洗 ──────────────────────────────────────────────────────
+
+    #[test]
+    fn sanitize_drops_blank_and_auto_marker_and_dedups() {
+        let got = sanitize_model_list(&[
+            "gpt-4".to_string(),
+            "  ".to_string(),
+            AUTO_MODEL_SELECT.to_string(),
+            "gpt-4".to_string(),
+            " claude ".to_string(),
+        ]);
+        assert_eq!(got, vec!["gpt-4".to_string(), "claude".to_string()]);
+    }
+
+    #[test]
+    fn default_model_falls_back_to_first_when_blank_or_marker() {
+        let models = vec!["first".to_string(), "second".to_string()];
+        assert_eq!(
+            resolve_default_model("", &models).unwrap().0,
+            "first",
+            "空 model 应取第一个"
+        );
+        assert_eq!(
+            resolve_default_model(AUTO_MODEL_SELECT, &models).unwrap().0,
+            "first",
+            "AUTO_MODEL_SELECT 哨兵不应成为默认模型"
+        );
+    }
+
+    #[test]
+    fn default_model_is_added_to_list_when_absent() {
+        let models = vec!["a".to_string()];
+        let (dm, ms) = resolve_default_model("z", &models).unwrap();
+        assert_eq!(dm, "z");
+        assert!(ms.contains(&"z".to_string()), "默认模型必须出现在可用列表里");
+    }
+
+    #[test]
+    fn rejects_empty_model_list() {
+        assert!(resolve_default_model("m", &[]).is_err());
+    }
+
+    // ── upsert：新增 / 更新 / 重命名 ───────────────────────────────────────
+
+    #[test]
+    fn creates_new_provider() {
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        let mut dp = String::from("alpha");
+        let mut dm = String::from("a-model");
+
+        let out = upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, req("gamma")).unwrap();
+        assert!(out.created);
+        assert_eq!(ps.len(), 3);
+        assert_eq!(dp, "gamma", "set_as_default 应生效");
+        assert_eq!(dm, "m1");
+    }
+
+    #[test]
+    fn same_name_updates_in_place() {
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        let mut dp = String::from("alpha");
+        let mut dm = String::from("a-model");
+
+        let mut r = req("alpha");
+        r.model = "a2".into();
+        let out = upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+
+        assert!(!out.created, "同名应走更新分支而非新增");
+        assert_eq!(ps.len(), 2, "同名更新不得改变条目数");
+        assert_eq!(ps[0].model, "a2");
+    }
+
+    #[test]
+    fn rename_migrates_api_key_and_default() {
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        keys.insert("beta".to_string(), "secret-key".to_string());
+        let mut dp = String::from("beta");
+        let mut dm = String::from("b-model");
+
+        let mut r = req("beta-renamed");
+        r.original_name = Some("beta".into());
+        let out = upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+
+        assert_eq!(out.renamed_from.as_deref(), Some("beta"));
+        assert_eq!(
+            keys.get("beta-renamed").map(|s| s.as_str()),
+            Some("secret-key"),
+            "重命名后明文 key 必须跟着迁移，否则等于丢 key"
+        );
+        assert!(!keys.contains_key("beta"));
+        assert_eq!(dp, "beta-renamed", "默认 provider 应跟随重命名");
+    }
+
+    #[test]
+    fn rename_migrates_legacy_uppercase_api_key() {
+        // 真实历史场景：v1.0.375 之前 api_keys 的键用**原始大小写**存，
+        // 而 provider 名本身也可能带大写（如 "Beta"）。此时重命名：
+        //   第一步试小写键 "beta" → 未命中
+        //   第二步试原名键 "Beta" → 命中，迁移成功
+        // 若只查小写，迁移会静默丢 key，用户表现为「改完名字后要重新配密钥」。
+        let mut ps = providers_fixture();
+        ps[1].name = "Beta".to_string();
+        let mut keys = HashMap::new();
+        keys.insert("Beta".to_string(), "legacy-key".to_string());
+        let mut dp = String::from("Beta");
+        let mut dm = String::new();
+
+        let mut r = req("beta2");
+        r.original_name = Some("Beta".into());
+        upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+
+        assert_eq!(
+            keys.get("beta2").map(|s| s.as_str()),
+            Some("legacy-key"),
+            "应能从历史原始大小写键迁移到统一小写的新键，否则等于丢 key"
+        );
+        assert!(!keys.contains_key("Beta"), "旧键应被移除，不留双份");
+        assert_eq!(dp, "beta2", "默认 provider 应跟随重命名");
+    }
+
+    #[test]
+    fn edit_missing_provider_errors() {
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        let mut dp = String::new();
+        let mut dm = String::new();
+
+        let mut r = req("new-name");
+        r.original_name = Some("ghost".into());
+        assert!(upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).is_err());
+    }
+
+    #[test]
+    fn setting_api_key_env_clears_plaintext_key() {
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        keys.insert("alpha".to_string(), "plain".to_string());
+        let mut dp = String::new();
+        let mut dm = String::new();
+
+        let mut r = req("alpha");
+        r.api_key_env = Some("ALPHA_KEY".into());
+        let out = upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+
+        assert!(out.plaintext_key_cleared);
+        assert_eq!(ps[0].api_key_env.as_deref(), Some("ALPHA_KEY"));
+        assert!(
+            !keys.contains_key("alpha"),
+            "走环境变量后应清掉明文，避免两份 key 不一致"
+        );
+    }
+
+    #[test]
+    fn api_key_env_none_keeps_existing_value() {
+        // GUI 编辑时不改这一项 → None，必须保持原值
+        let mut ps = providers_fixture();
+        ps[0].api_key_env = Some("OLD_ENV".into());
+        let mut keys = HashMap::new();
+        let mut dp = String::new();
+        let mut dm = String::new();
+
+        let mut r = req("alpha");
+        r.api_key_env = None;
+        upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+        assert_eq!(ps[0].api_key_env.as_deref(), Some("OLD_ENV"));
+    }
+
+    #[test]
+    fn api_key_env_empty_string_clears_field() {
+        let mut ps = providers_fixture();
+        ps[0].api_key_env = Some("OLD_ENV".into());
+        let mut keys = HashMap::new();
+        let mut dp = String::new();
+        let mut dm = String::new();
+
+        let mut r = req("alpha");
+        r.api_key_env = Some("".into());
+        upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+        assert!(ps[0].api_key_env.is_none(), "空串应显式清空该字段");
+    }
+
+    #[test]
+    fn plaintext_api_key_written_lowercased() {
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        let mut dp = String::new();
+        let mut dm = String::new();
+
+        let mut r = req("NewProv");
+        r.api_key = Some("  sk-abc  ".into());
+        upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+
+        // 键名统一小写（v1.0.375 约定），值去掉首尾空白
+        assert_eq!(keys.get("newprov").map(|s| s.as_str()), Some("sk-abc"));
+    }
+
+    #[test]
+    fn set_as_default_false_leaves_defaults_untouched() {
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        let mut dp = String::from("alpha");
+        let mut dm = String::from("a-model");
+
+        let mut r = req("gamma");
+        r.set_as_default = false;
+        upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+
+        assert_eq!(dp, "alpha", "未要求设默认时不应改动默认值");
+        assert_eq!(dm, "a-model");
+    }
+
+    #[test]
+    fn base_url_blank_becomes_none() {
+        let mut ps = providers_fixture();
+        ps[0].base_url = Some("https://old".into());
+        let mut keys = HashMap::new();
+        let mut dp = String::new();
+        let mut dm = String::new();
+
+        let mut r = req("alpha");
+        r.base_url = "   ".into();
+        upsert_provider(&mut ps, &mut keys, &mut dp, &mut dm, r).unwrap();
+        assert!(ps[0].base_url.is_none());
+    }
+
+    // ── remove ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn remove_deletes_entry_and_its_key() {
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        keys.insert("beta".to_string(), "k".into());
+        let mut dp = String::from("beta");
+        let mut dm = String::from("b-model");
+
+        remove_provider(&mut ps, &mut keys, &mut dp, "beta").unwrap();
+        assert_eq!(ps.len(), 1);
+        assert!(!keys.contains_key("beta"));
+        assert_eq!(dp, "alpha", "删掉默认后应重置为列表首个");
+    }
+
+    #[test]
+    fn remove_missing_errors() {
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        let mut dp = String::new();
+        assert!(remove_provider(&mut ps, &mut keys, &mut dp, "ghost").is_err());
+    }
+
+    #[test]
+    fn remove_clears_legacy_case_variant_key() {
+        // v1.0.442：provider 名是 "Beta" 但历史 key 以原始大小写存 "Beta"，
+        // 而规范形式应为小写 "beta"。若只 try-remove 这两个精确值，
+        // "BETA" 这类变体会残留 —— 删了 provider 却把密钥留在磁盘上。
+        let mut ps = providers_fixture();
+        ps[1].name = "Beta".into();
+        let mut keys = HashMap::new();
+        keys.insert("BETA".to_string(), "leftover-secret".into());
+        let mut dp = String::new();
+
+        remove_provider(&mut ps, &mut keys, &mut dp, "Beta").unwrap();
+        assert!(
+            keys.is_empty(),
+            "删除 provider 后不得残留任何大小写变体的明文密钥，实有: {:?}",
+            keys.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn remove_keeps_other_providers_keys() {
+        // 大小写不敏感清理不能误伤别的 provider
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        keys.insert("alpha".to_string(), "keep-me".into());
+        keys.insert("gamma".to_string(), "keep-me-too".into());
+        let mut dp = String::new();
+
+        remove_provider(&mut ps, &mut keys, &mut dp, "beta").unwrap();
+        assert_eq!(keys.len(), 2, "只该删被删 provider 的密钥");
+        assert!(keys.contains_key("alpha"));
+        assert!(keys.contains_key("gamma"));
+    }
+
+    #[test]
+    fn remove_last_provider_clears_default() {
+        let mut ps = providers_fixture();
+        let mut keys = HashMap::new();
+        let mut dp = String::from("alpha");
+        let mut dm = String::from("a-model");
+
+        remove_provider(&mut ps, &mut keys, &mut dp, "alpha").unwrap();
+        remove_provider(&mut ps, &mut keys, &mut dp, "beta").unwrap();
+        assert!(dp.is_empty(), "删光后不能留下悬空的默认 provider 名");
+    }
+
+    // ── reorder ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn reorder_sets_first_as_default_and_derives_fallback() {
+        let mut ps = providers_fixture();
+        let mut dp = String::from("alpha");
+        let mut fb = Vec::new();
+
+        reorder_providers(
+            &mut ps,
+            &mut dp,
+            &mut fb,
+            &["beta".to_string(), "alpha".to_string()],
+        )
+        .unwrap();
+        assert_eq!(ps[0].name, "beta");
+        assert_eq!(dp, "beta");
+        assert_eq!(
+            fb,
+            vec!["a-model".to_string()],
+            "fallback 应为其余 provider 的默认模型"
+        );
+    }
+
+    #[test]
+    fn reorder_rejects_incomplete_list() {
+        let mut ps = providers_fixture();
+        let mut dp = String::new();
+        let mut fb = Vec::new();
+        assert!(reorder_providers(&mut ps, &mut dp, &mut fb, &["beta".to_string()]).is_err());
+    }
+
+    #[test]
+    fn reorder_rejects_unknown_name() {
+        let mut ps = providers_fixture();
+        let mut dp = String::new();
+        let mut fb = Vec::new();
+        assert!(
+            reorder_providers(
+                &mut ps,
+                &mut dp,
+                &mut fb,
+                &["beta".to_string(), "ghost".to_string()]
+            )
+            .is_err()
+        );
+    }
+
+    // ── key 查找 ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn lookup_api_key_tries_lowercase_then_exact() {
+        let mut keys = HashMap::new();
+        keys.insert("openrouter".to_string(), "lower".into());
+        assert_eq!(lookup_api_key(&keys, "OpenRouter"), Some("lower"));
+
+        let mut legacy = HashMap::new();
+        legacy.insert("MixedCase".to_string(), "legacy".into());
+        assert_eq!(lookup_api_key(&legacy, "MixedCase"), Some("legacy"));
+    }
+}

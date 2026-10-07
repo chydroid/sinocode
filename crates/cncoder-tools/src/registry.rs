@@ -794,11 +794,11 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "description": "glob 文件名模式，如 **/*.rs、*.toml；裸 *.rs 匹配任意层级"},
+                    "pattern": {"type": "string", "description": "【检索目标】glob 文件名模式，如 **/*.rs、*.toml；裸 *.rs 匹配任意层级"},
                     "path": {"type": "string", "description": "搜索根目录（默认工作目录）"},
-                    "content": {"type": "string", "description": "ripgrep 正则；提供后切换为内容搜索"},
+                    "content": {"type": "string", "description": "【检索目标】ripgrep 正则；提供后切换为内容搜索"},
                     "grep": {"type": "string", "description": "content 的别名（兼容）"},
-                    "file_pattern": {"type": "string", "description": "内容模式限定文件 glob，如 **/*.rs；别名 include/glob"},
+                    "file_pattern": {"type": "string", "description": "【仅过滤器】限定搜索范围的文件 glob，仅在已给出 content 时有意义；别名 include/glob。注意它**不能替代** pattern/content 作为检索目标"},
                     "case_insensitive": {"type": "boolean", "description": "内容搜索忽略大小写（-i）", "default": false}
                 }
             }))

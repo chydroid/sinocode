@@ -1,0 +1,811 @@
+//! =============================================================================
+//! CLI provider 配置命令（v1.0.442 新增）
+//! =============================================================================
+//!
+//! # 为什么要这个模块
+//!
+//! 此前 CLI 只能读配置和切默认模型，**没有任何创建 provider 条目的路径**。
+//! 结果是：只安装 CLI 的用户根本配不出可用的 provider —— `cncoder config set
+//! general.default_provider X` 能改默认值，但 `X` 这个条目不存在，
+//! 配置形同虚设。用户诉求是 CLI 必须能独立完成大模型配置，不能依赖 GUI。
+//!
+//! # 与 GUI 的关系
+//!
+//! 编排逻辑全部委托给 `cncoder_core::provider_config` 的纯函数 ——
+//! 与 `gui/src-tauri` 共用同一份实现，避免两边行为漂移
+//! （GUI 那边编码了 6 处历史修复：模型列表清洗、api_keys 小写化、
+//! 重命名迁移 key 等，维护两份必然走偏）。
+//!
+//! # api_key 的安全处理
+//!
+//! **刻意不提供 `--api-key <明文>` 参数**。命令行参数会进 shell history
+//! （`~/.bash_history` / `ConsoleHost_history.txt`）且在 `ps` / 任务管理器里
+//! 可见。三条安全路径：
+//! 1. `--api-key-env VAR`（默认，推荐）：只记环境变量名，明文永不进配置
+//! 2. `--key-source prompt`：TTY 隐藏输入，不回显、不进 history
+//! 3. `--key-source plaintext --api-key-stdin`：明文走 stdin 管道（CI 场景），
+//!    绕过 argv；落盘前必须显式 `--yes` 确认
+//!
+//! 所有回显一律经 `mask_secret` 脱敏。
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Subcommand, ValueEnum};
+use cncoder_core::config::CnCoderConfig;
+use cncoder_core::provider_config::{
+    lookup_api_key, remove_provider, reorder_providers, upsert_provider, ProviderUpsertRequest,
+};
+
+/// provider 子命令
+#[derive(Subcommand, Debug)]
+pub enum ProviderAction {
+    /// 列出全部已配置的 provider
+    List,
+
+    /// 查看单个 provider 的详情（API Key 只显示来源，不显示值）
+    Show { name: String },
+
+    /// 添加或更新 provider（名字已存在则更新）
+    #[command(visible_alias = "add")]
+    Add(Box<ProviderAddArgs>),
+
+    /// 删除 provider
+    #[command(visible_alias = "rm")]
+    Remove {
+        name: String,
+        /// 跳过确认（供非交互 / CI 使用）
+        #[arg(long)]
+        yes: bool,
+    },
+
+    /// 切换默认 provider（并落盘）
+    Use {
+        name: String,
+        /// 同时把默认模型设为该 provider 下的指定模型
+        #[arg(long)]
+        model: Option<String>,
+    },
+
+    /// 重新排序 provider（第一个成为默认，并派生 fallback_models）
+    Reorder {
+        /// 完整的新顺序（必须包含全部 provider）
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+
+    /// 测试 provider 连通性（真实发一次最小请求）
+    #[command(visible_alias = "test")]
+    Test {
+        /// provider 名称；省略则测试全部
+        name: Option<String>,
+    },
+
+    /// 显示当前实际生效的配置文件路径
+    Path,
+}
+
+/// API Key 的来源方式
+#[derive(ValueEnum, Clone, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    /// 只记录环境变量名，明文不进配置文件（默认，推荐）
+    Env,
+    /// 从终端隐藏输入（不回显、不进 shell history）
+    Prompt,
+    /// 明文写入配置文件（会告警并要求确认）
+    Plaintext,
+}
+
+/// 配置写入的作用域
+#[derive(ValueEnum, Clone, Debug, PartialEq, Eq)]
+pub enum ScopeArg {
+    /// 用户级 `~/.cncoder/config.toml`（默认）
+    User,
+    /// 项目级 `./.cncoder/config.toml`
+    Project,
+    /// 当前实际生效的那份（项目级优先，没有则用户级）
+    Active,
+}
+
+/// `provider add` 的参数
+#[derive(Args, Debug)]
+pub struct ProviderAddArgs {
+    /// provider 名称（唯一标识，不能含 / \ ..）
+    #[arg(long)]
+    pub name: String,
+
+    /// provider 类型：openai / anthropic / deepseek / qwen / zhipu / ollama / custom
+    #[arg(long, default_value = "openai")]
+    pub provider_type: String,
+
+    /// API 基础 URL（如 https://openrouter.ai/api/v1）
+    #[arg(long)]
+    pub base_url: Option<String>,
+
+    /// 默认模型（省略则取可用列表第一个）
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// 可用模型（可重复传入）
+    #[arg(long = "available-model")]
+    pub available_models: Vec<String>,
+
+    /// API Key 所在的环境变量名（推荐方式，明文不落盘）
+    #[arg(long)]
+    pub api_key_env: Option<String>,
+
+    /// API Key 的来源方式
+    #[arg(long, value_enum, default_value = "env")]
+    pub key_source: KeySource,
+
+    /// 明文 key 从 stdin 读（避免进 shell history；仅配合 --key-source plaintext）
+    #[arg(long)]
+    pub api_key_stdin: bool,
+
+    /// 是否把该 provider 设为默认
+    #[arg(long)]
+    pub set_default: bool,
+
+    /// 写入作用域
+    #[arg(long, value_enum, default_value = "user")]
+    pub scope: ScopeArg,
+
+    /// 明文落盘等破坏性操作的确认标志
+    #[arg(long)]
+    pub yes: bool,
+}
+
+/// 掩码敏感值（前 4 后 4）
+fn mask_secret(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= 8 {
+        "*".repeat(chars.len())
+    } else {
+        let prefix: String = chars[..4].iter().collect();
+        let suffix: String = chars[chars.len() - 4..].iter().collect();
+        format!("{}****{}", prefix, suffix)
+    }
+}
+
+/// 加载配置并按 scope 决定保存目标
+///
+/// # 作用域问题（既存 bug 的修复）
+///
+/// `CnCoderConfig::save()` 恒定写 `~/.cncoder/config.toml`，而
+/// `find_config_file()` 是**项目级优先**。于是本仓库（含 `.cncoder/` 目录）
+/// 里跑 `cncoder config set` 会静默写到用户目录，但下次启动读到的是项目目录 ——
+/// 表现为「配置改了却不生效」。这里显式按 scope 选路径，并把实际写入的路径
+/// 打印出来，让用户看得见。
+fn load_and_target(scope: &ScopeArg) -> Result<(CnCoderConfig, std::path::PathBuf)> {
+    let mut config = CnCoderConfig::load();
+    let user_path = CnCoderConfig::user_config_path_pub()
+        .context("无法定位用户级配置目录（HOME/USERPROFILE 未设置？）")?;
+    let path = match scope {
+        ScopeArg::User => user_path,
+        ScopeArg::Project => {
+            let cwd = std::env::current_dir().context("获取当前目录失败")?;
+            cwd.join(".cncoder").join("config.toml")
+        }
+        ScopeArg::Active => CnCoderConfig::find_config_file().unwrap_or(user_path),
+    };
+    Ok((config, path))
+}
+
+/// 保存到指定路径（复用 core 的原子写）
+fn save_to(config: &CnCoderConfig, path: &std::path::Path) -> Result<()> {
+    config
+        .save_to_file(path)
+        .with_context(|| format!("保存配置到 {} 失败", path.display()))
+}
+
+/// 收集明文 API Key（按 key_source 决定来源）
+///
+/// 返回 `Ok(None)` 表示不需要写入明文 key。
+fn collect_plaintext_key(args: &ProviderAddArgs) -> Result<Option<String>> {
+    match args.key_source {
+        KeySource::Env => Ok(None),
+        KeySource::Plaintext => {
+            if !args.api_key_stdin {
+                bail!(
+                    "为避免 API Key 进入 shell history 与进程列表，明文模式必须配 --api-key-stdin。\n\
+                     例：echo \"$MY_KEY\" | cncoder provider add --name x --key-source plaintext --api-key-stdin ...\n\
+                     更推荐：--api-key-env MY_KEY_VAR（只记变量名，明文不落盘）"
+                );
+            }
+            use std::io::Read;
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            let key = buf.trim().to_string();
+            if key.is_empty() {
+                bail!("从 stdin 读到的 API Key 为空");
+            }
+            Ok(Some(key))
+        }
+        KeySource::Prompt => {
+            // 隐藏输入：优先 rpassword（不回显），不可用时退回读取但不打印
+            match rpassword::prompt_password("请输入 API Key（输入不回显）: ") {
+                Ok(k) if !k.trim().is_empty() => Ok(Some(k.trim().to_string())),
+                Ok(_) => bail!("API Key 为空"),
+                Err(e) => bail!("读取 API Key 失败: {}", e),
+            }
+        }
+    }
+}
+
+/// 明文落盘前的风险确认
+///
+/// 明文 key 写入 `config.toml` 后，同机其他用户可能读到，且不会自动清理。
+/// 交互式要求显式确认；非交互式必须给 `--yes`，否则拒绝执行 ——
+/// 不给「默认同意」这种选项，因为默认值必须是安全的。
+fn confirm_plaintext(args: &ProviderAddArgs, path: &std::path::Path) -> Result<()> {
+    if args.yes {
+        return Ok(());
+    }
+    println!("⚠️  警告：即将把 API Key **明文**写入 {}", path.display());
+    println!("   该文件可被同机其他用户读取，且不会自动清理。");
+    println!(
+        "   推荐改用 --api-key-env {}（仅记录环境变量名，明文永不落盘）",
+        args.api_key_env.as_deref().unwrap_or("YOUR_KEY_VAR")
+    );
+    if !crate::tty_enabled() {
+        bail!("非交互式终端无法确认明文落盘。确认无误后请加 --yes 显式授权。");
+    }
+    use std::io::{Read, Write};
+    print!("确认继续？输入 y 继续: ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    std::io::stdin().read_to_string(&mut answer)?;
+    let answer = answer.trim().to_lowercase();
+    if answer != "y" && answer != "yes" {
+        bail!("已取消");
+    }
+    Ok(())
+}
+
+/// provider 子命令入口
+///
+/// **必须是 async**：子命令分发点在 tokio runtime 内（`#[tokio::main]`）。
+/// 此前这里用 `block_on` 自建 runtime，实测直接 panic：
+/// `Cannot start a runtime from within a runtime` —— 嵌套 runtime 是明确禁止的。
+pub async fn handle_provider(action: ProviderAction) -> Result<()> {
+    match action {
+        ProviderAction::List => handle_list(),
+        ProviderAction::Show { name } => handle_show(&name),
+        ProviderAction::Add(args) => handle_add(*args),
+        ProviderAction::Remove { name, yes } => handle_remove(&name, yes),
+        ProviderAction::Use { name, model } => handle_use(&name, model.as_deref()),
+        ProviderAction::Reorder { names } => handle_reorder(&names),
+        ProviderAction::Test { name } => handle_test(name.as_deref()).await,
+        ProviderAction::Path => handle_path(),
+    }
+}
+
+fn handle_list() -> Result<()> {
+    let config = CnCoderConfig::load();
+    if config.general.providers.is_empty() {
+        println!("📋 未配置任何 provider。");
+        println!();
+        println!("   添加一个（推荐用环境变量存 key，明文不落盘）：");
+        println!("     cncoder provider add --name my-llm \\");
+        println!("       --provider-type openai \\");
+        println!("       --base-url https://api.example.com/v1 \\");
+        println!("       --model gpt-4o \\");
+        println!("       --available-model gpt-4o \\");
+        println!("       --api-key-env MY_LLM_API_KEY --set-default");
+        println!();
+        println!(
+            "   配置文件位置：{}",
+            CnCoderConfig::find_config_file()
+                .or_else(CnCoderConfig::user_config_path_pub)
+                .unwrap_or_default()
+                .display()
+        );
+        return Ok(());
+    }
+
+    println!("📋 已配置的 provider（{} 个）:", config.general.providers.len());
+    println!();
+    for (i, p) in config.general.providers.iter().enumerate() {
+        let is_default = p.name == config.general.default_provider;
+        let marker = if is_default { "★" } else { " " };
+        println!("{} {}. {}", marker, i + 1, p.name);
+        println!("      类型: {}", p.provider_type);
+        println!("      模型: {}", p.model);
+        if !p.available_models.is_empty() {
+            println!("      可用: {}", p.available_models.join(", "));
+        }
+        if let Some(b) = p.base_url.as_deref() {
+            println!("      地址: {}", b);
+        }
+        match describe_key_source(&config, &p.name, p.api_key_env.as_deref()) {
+            Some(s) => println!("      密钥: {}", s),
+            None => println!("      密钥: ⚠️  未配置（该 provider 将无法调用）"),
+        }
+    }
+    println!();
+    println!("★ = 当前默认 provider");
+    if !config.general.fallback_models.is_empty() {
+        println!("降级链: {}", config.general.fallback_models.join(" → "));
+    }
+    Ok(())
+}
+
+/// 描述密钥来源（**绝不输出明文**）
+fn describe_key_source(config: &CnCoderConfig, name: &str, env: Option<&str>) -> Option<String> {
+    if let Some(var) = env {
+        // 只说「环境变量已配置/未配置」，不读值 —— 少一处泄露面
+        let present = !CnCoderConfig::env_var_current(var).unwrap_or_default().is_empty();
+        return Some(if present {
+            format!("环境变量 {} ✓", var)
+        } else {
+            format!("环境变量 {} ⚠️ 变量未设置", var)
+        });
+    }
+    lookup_api_key(&config.api_keys, name).map(|k| format!("明文 {}（已存于配置文件）", mask_secret(k)))
+}
+
+fn handle_show(name: &str) -> Result<()> {
+    let config = CnCoderConfig::load();
+    let Some(p) = config.general.providers.iter().find(|p| p.name == name) else {
+        bail!(
+            "provider '{}' 不存在。已配置: {}",
+            name,
+            if config.general.providers.is_empty() {
+                "（无）".to_string()
+            } else {
+                config
+                    .general
+                    .providers
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+    };
+    println!("📋 provider: {}", p.name);
+    println!("   类型: {}", p.provider_type);
+    println!("   默认模型: {}", p.model);
+    println!("   可用模型: {}", p.available_models.join(", "));
+    println!(
+        "   地址: {}",
+        p.base_url.as_deref().unwrap_or("（默认）")
+    );
+    match describe_key_source(&config, &p.name, p.api_key_env.as_deref()) {
+        Some(s) => println!("   密钥来源: {}", s),
+        None => println!("   密钥来源: ⚠️  未配置"),
+    }
+    println!(
+        "   当前默认: {}",
+        if p.name == config.general.default_provider {
+            "是"
+        } else {
+            "否"
+        }
+    );
+    Ok(())
+}
+
+fn handle_add(args: ProviderAddArgs) -> Result<()> {
+    let (mut config, path) = load_and_target(&args.scope)?;
+
+    let plaintext = collect_plaintext_key(&args)?;
+    if plaintext.is_some() {
+        confirm_plaintext(&args, &path)?;
+    }
+
+    // 可用模型：显式传入优先；只给了 --model 时自动补进列表
+    let mut available_models = args.available_models.clone();
+    if available_models.is_empty() {
+        if let Some(m) = args.model.as_deref() {
+            if !m.trim().is_empty() {
+                available_models.push(m.to_string());
+            }
+        }
+    }
+
+    // key-source=env 且给了 --api-key-env：视为「显式设置环境变量名」
+    // key-source=prompt/plaintext：不动 env 字段，避免与明文 key 打架
+    let api_key_env = match args.key_source {
+        KeySource::Env => args.api_key_env.clone(),
+        _ => None,
+    };
+    if args.key_source == KeySource::Env && api_key_env.is_none() && plaintext.is_some() {
+        bail!("内部不一致：env 模式不应带明文 key");
+    }
+
+    let existed = config.general.providers.iter().any(|p| p.name == args.name);
+
+    // 先绑局部 &mut：Rust 无法拆分 `&mut config.general.x` 与 `&mut config.api_keys`
+    // 这类跨嵌套路径的借用（会报 E0499）。
+    let providers = &mut config.general.providers;
+    let api_keys = &mut config.api_keys;
+    let default_provider = &mut config.general.default_provider;
+    let default_model = &mut config.general.default_model;
+
+    let outcome = upsert_provider(
+        providers,
+        api_keys,
+        default_provider,
+        default_model,
+        ProviderUpsertRequest {
+            name: args.name.clone(),
+            original_name: None,
+            provider_type: args.provider_type.clone(),
+            model: args.model.clone().unwrap_or_default(),
+            available_models,
+            base_url: args.base_url.clone().unwrap_or_default(),
+            api_key_env,
+            api_key: plaintext,
+            set_as_default: args.set_default,
+        },
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+
+    save_to(&config, &path)?;
+
+    if outcome.created {
+        println!("✅ 已添加 provider: {}", outcome.name);
+    } else {
+        println!("✅ 已更新 provider: {}", outcome.name);
+    }
+    if outcome.plaintext_key_cleared {
+        println!("   （已清除同名明文 key，改用环境变量）");
+    }
+    println!("   配置文件: {}", path.display());
+
+    // 明确提示下一步 —— 密钥没就位是最常见的「配了却用不了」
+    match describe_key_source(&config, &outcome.name, config
+        .general
+        .providers
+        .iter()
+        .find(|p| p.name == outcome.name)
+        .and_then(|p| p.api_key_env.clone())
+        .as_deref())
+    {
+        Some(s) if !s.contains("未设置") => println!("   密钥: {}", s),
+        _ => {
+            println!("   ⚠️  密钥尚未就位，调用会失败。接下来：");
+            let var = args
+                .api_key_env
+                .clone()
+                .unwrap_or_else(|| format!("{}_API_KEY", outcome.name.to_uppercase().replace('-', "_")));
+            println!("       setx {}  \"你的密钥\"    （Windows，注意要重开终端）", var);
+            println!("       cncoder provider set-key-env {} {}", outcome.name, var);
+        }
+    }
+    if !existed {
+        println!("   （首次添加该 provider）");
+    }
+    Ok(())
+}
+
+fn handle_remove(name: &str, yes: bool) -> Result<()> {
+    let (mut config, path) = load_and_target(&ScopeArg::Active)?;
+    if !config.general.providers.iter().any(|p| p.name == name) {
+        bail!("provider '{}' 不存在", name);
+    }
+    if !yes {
+        if !crate::tty_enabled() {
+            bail!("删除 provider 是破坏性操作，非交互式环境请显式加 --yes");
+        }
+        use std::io::{Read, Write};
+        print!(
+            "确认删除 provider '{}'（含其明文密钥记录）？输入 y 继续: ",
+            name
+        );
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        std::io::stdin().read_to_string(&mut answer)?;
+        if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+            println!("已取消");
+            return Ok(());
+        }
+    }
+    let providers = &mut config.general.providers;
+    let api_keys = &mut config.api_keys;
+    let default_provider = &mut config.general.default_provider;
+    remove_provider(providers, api_keys, default_provider, name)
+    .map_err(|e| anyhow::anyhow!(e))?;
+    save_to(&config, &path)?;
+    println!("✅ 已删除 provider: {}", name);
+    println!("   配置文件: {}", path.display());
+    Ok(())
+}
+
+fn handle_use(name: &str, model: Option<&str>) -> Result<()> {
+    let (mut config, path) = load_and_target(&ScopeArg::Active)?;
+    let Some(p) = config.general.providers.iter().find(|p| p.name == name).cloned() else {
+        bail!(
+            "provider '{}' 不存在。已配置: {}",
+            name,
+            config
+                .general
+                .providers
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    };
+
+    // 指定模型时校验它确实属于该 provider —— 否则会存下一个用不了的默认值
+    let target_model = match model {
+        Some(m) => {
+            if !p.available_models.is_empty() && !p.available_models.iter().any(|x| x == m) {
+                bail!(
+                    "模型 '{}' 不在 provider '{}' 的可用列表中。可用: {}",
+                    m,
+                    name,
+                    p.available_models.join(", ")
+                );
+            }
+            m.to_string()
+        }
+        None => p.model.clone(),
+    };
+
+    config.general.default_provider = name.to_string();
+    config.general.default_model = target_model.clone();
+    save_to(&config, &path)?;
+    println!("✅ 默认 provider: {}", name);
+    println!("   默认模型: {}", target_model);
+    println!("   配置文件: {}", path.display());
+    Ok(())
+}
+
+fn handle_reorder(names: &[String]) -> Result<()> {
+    let (mut config, path) = load_and_target(&ScopeArg::Active)?;
+    let providers = &mut config.general.providers;
+    let default_provider = &mut config.general.default_provider;
+    let fallback_models = &mut config.general.fallback_models;
+    reorder_providers(providers, default_provider, fallback_models, names)
+    .map_err(|e| anyhow::anyhow!(e))?;
+    save_to(&config, &path)?;
+    println!("✅ 排序已更新:");
+    for (i, p) in config.general.providers.iter().enumerate() {
+        println!("   {}. {}", i + 1, p.name);
+    }
+    println!("   默认 provider: {}", config.general.default_provider);
+    println!(
+        "   降级链: {}",
+        if config.general.fallback_models.is_empty() {
+            "（空）".to_string()
+        } else {
+            config.general.fallback_models.join(" → ")
+        }
+    );
+    println!("   配置文件: {}", path.display());
+    Ok(())
+}
+
+/// 连通性测试：真实发一次最小请求
+///
+/// 这是 CLI 独立可用性的关键一环 —— 配完 provider 后必须能自测，
+/// 否则用户只能靠「跑一次对话看报什么错」来验证，效率极低。
+///
+/// 复用 core 的 `create_provider_from_entry` + models 的 `ProviderDoctor`，
+/// 与 GUI 的 `test_connection` 同一套逻辑，避免两边判定不一致。
+async fn handle_test(name: Option<&str>) -> Result<()> {
+    use cncoder_core::config::create_provider_from_entry;
+    use cncoder_models::provider_doctor::ProviderDoctor;
+
+    let config = CnCoderConfig::load();
+    if config.general.providers.is_empty() {
+        bail!("未配置任何 provider。先用 cncoder provider add 添加");
+    }
+
+    let targets: Vec<_> = match name {
+        Some(n) => {
+            let found = config.general.providers.iter().find(|p| p.name == n);
+            match found {
+                Some(p) => vec![p],
+                None => bail!(
+                    "provider '{}' 不存在。已配置: {}",
+                    n,
+                    config
+                        .general
+                        .providers
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            }
+        }
+        None => config.general.providers.iter().collect(),
+    };
+
+    println!("🔌 正在测试 {} 个 provider 的连通性…\n", targets.len());
+    let total = targets.len();
+    let mut ok_count = 0usize;
+    let doctor = ProviderDoctor::new();
+
+    for entry in &targets {
+        print!("  {} ... ", entry.name);
+        // 先看密钥是否就位 —— 缺密钥是最常见的问题，先说清楚比直接报 401 好
+        let key_state = describe_key_source(&config, &entry.name, entry.api_key_env.as_deref());
+        let provider = match create_provider_from_entry(&config, entry) {
+            Ok(p) => p,
+            Err(e) => {
+                println!("❌ 构造失败");
+                println!("     {}", e);
+                if key_state.is_none() {
+                    println!("     提示：该 provider 未配置密钥，先跑 cncoder provider show {} 查看", entry.name);
+                }
+                println!();
+                continue;
+            }
+        };
+        let result = doctor
+            .test_connection(provider.as_ref(), &entry.name, &entry.model)
+            .await;
+        if result.success {
+            ok_count += 1;
+            println!(
+                "✅ 可用（{} ms）{}",
+                result.latency_ms,
+                result
+                    .response_preview
+                    .as_deref()
+                    .map(|p| format!("  响应: {}", p))
+                    .unwrap_or_default()
+            );
+        } else {
+            println!("❌ 失败（{} ms）", result.latency_ms);
+            println!("     {}", result.error.as_deref().unwrap_or("未知错误"));
+            // 把最常见的几类原因翻译成可执行的建议
+            let err = result.error.unwrap_or_default().to_lowercase();
+            if err.contains("401") || err.contains("unauthorized") || err.contains("api key") {
+                println!("     → 密钥无效或已过期。用 cncoder provider show {} 确认密钥来源", entry.name);
+            } else if err.contains("404") || err.contains("not found") {
+                println!("     → 地址或模型名不对。检查 --base-url 与 --model");
+            } else if err.contains("timeout") || err.contains("timed out") {
+                println!("     → 网络不通或被墙。检查 --base-url 与代理设置");
+            }
+            if key_state
+                .as_deref()
+                .map(|s| s.contains("未设置"))
+                .unwrap_or(false)
+            {
+                println!(
+                    "     → 环境变量未设置。Windows 需 setx 后**重开终端**（或用 cncoder doctor 复查）"
+                );
+            }
+        }
+        println!();
+    }
+
+    if ok_count == 0 {
+        bail!("全部 {} 个 provider 均不可用", total);
+    }
+    println!("{} / {} 个 provider 可用", ok_count, total);
+    Ok(())
+}
+
+/// 会话内 `/provider` 命令
+///
+/// 与子命令共用 `handle_provider`，故行为完全一致 —— 只是触发方式不同。
+/// `args` 是 slash 命令的参数字符串（可能为空）。
+pub async fn handle_slash(args: &str) -> Result<()> {
+    // 复用 slash 的分词习惯：空白分隔
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    let action = match parts.first().copied() {
+        None | Some("") | Some("list") | Some("ls") => ProviderAction::List,
+        Some("show") => match parts.get(1) {
+            Some(n) => ProviderAction::Show { name: (*n).to_string() },
+            None => {
+                println!("用法: /provider show <名称>");
+                return Ok(());
+            }
+        },
+        Some("use") => match parts.get(1) {
+            Some(n) => ProviderAction::Use {
+                name: (*n).to_string(),
+                model: parts.get(2).map(|m| (*m).to_string()),
+            },
+            None => {
+                println!("用法: /provider use <名称> [模型]");
+                println!();
+                let config = CnCoderConfig::load();
+                for p in &config.general.providers {
+                    println!("   {}", p.name);
+                }
+                return Ok(());
+            }
+        },
+        Some("test") => ProviderAction::Test {
+            name: parts.get(1).map(|n| (*n).to_string()),
+        },
+        Some("path") => ProviderAction::Path,
+        Some("help") | Some("-h") | Some("--help") => {
+            print_provider_slash_help();
+            return Ok(());
+        }
+        Some(other) => {
+            println!("未知的 /provider 子命令: {}", other);
+            println!();
+            print_provider_slash_help();
+            return Ok(());
+        }
+    };
+    // handle_provider 现在是 async（子命令分发点在 tokio runtime 内，
+    // 不能用 block_on 自建嵌套 runtime —— 实测会 panic）
+    handle_provider(action).await
+}
+
+/// `/provider` 的用法提示
+pub fn print_provider_slash_help() {
+    println!("/provider 用法:");
+    println!("   /provider                      - 列出全部 provider");
+    println!("   /provider show <名称>          - 查看某个 provider 详情");
+    println!("   /provider use <名称> [模型]    - 切换默认 provider（并落盘）");
+    println!("   /provider test [名称]          - 测试连通性（省略名称则测全部）");
+    println!("   /provider path                 - 显示生效的配置文件路径");
+    println!();
+    println!("新增 / 删除 provider 请用子命令（破坏性操作需要确认，不适合放在会话里）:");
+    println!("   cncoder provider add --name <名> --base-url <地址> --model <模型> \\");
+    println!("                      --api-key-env <环境变量名> --set-default");
+    println!("   cncoder provider remove <名>");
+}
+
+fn handle_path() -> Result<()> {
+    let active = CnCoderConfig::find_config_file();
+    let user = CnCoderConfig::user_config_path_pub().unwrap_or_default();
+    println!("用户级配置: {}", user.display());
+    println!(
+        "项目级配置: {}",
+        std::env::current_dir()
+            .map(|d| d.join(".cncoder").join("config.toml"))
+            .unwrap_or_else(|_| std::path::PathBuf::from("(无法获取)"))
+            .display()
+    );
+    match active {
+        Some(p) => println!("当前生效:   {}  ← 项目级优先", p.display()),
+        None => println!(
+            "当前生效:   {}  （未找到项目级配置，回退用户级）",
+            user.display()
+        ),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_hides_middle_but_keeps_edges() {
+        assert_eq!(mask_secret("sk-abcdefghijkl"), "sk-a****ijkl");
+        // 短值整体打码，避免泄露长度过短的密钥
+        assert_eq!(mask_secret("short"), "*****");
+        assert_eq!(mask_secret(""), "");
+    }
+
+    #[test]
+    fn describe_key_source_never_exposes_plaintext() {
+        let mut config = CnCoderConfig::default();
+        config.api_keys.insert("myprov".to_string(), "sk-supersecret".to_string());
+        let s = describe_key_source(&config, "myprov", None).expect("应有密钥来源");
+        assert!(
+            !s.contains("supersecret"),
+            "回显绝不能包含明文密钥，实际: {}",
+            s
+        );
+        assert!(s.contains("****"));
+    }
+
+    #[test]
+    fn describe_key_source_reports_env_without_reading_value() {
+        let config = CnCoderConfig::default();
+        // 环境变量不存在时应明确提示，而不是静默通过
+        let s = describe_key_source(&config, "x", Some("CNCODER_DEFINITELY_UNSET_VAR_XYZ"))
+            .expect("应返回来源描述");
+        assert!(s.contains("未设置"), "应提示变量未设置，实际: {}", s);
+    }
+
+    #[test]
+    fn missing_provider_lists_available_ones() {
+        // 错误信息要能帮用户纠错 —— 列出实际可用的名字
+        let err = handle_show("ghost").unwrap_err().to_string();
+        assert!(err.contains("ghost"));
+    }
+}

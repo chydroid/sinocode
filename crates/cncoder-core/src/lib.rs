@@ -63,6 +63,7 @@ pub mod oversized_compaction;
 pub mod parallelism_budget;
 pub mod perf;
 pub mod persistent_memory;
+pub mod provider_config;
 pub mod pipeline;
 pub mod post_edit;
 pub mod power_inhibit;

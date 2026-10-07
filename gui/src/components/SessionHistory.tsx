@@ -14,6 +14,8 @@ import {
   FiChevronRight,
   FiGitBranch,
   FiFileText,
+  // v1.0.442：项目文件夹名前缀图标
+  FiFolder,
 } from "react-icons/fi";
 import { useSessions } from "../hooks/useSessions";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -188,7 +190,10 @@ export default function SessionHistory({
     exportSession,
     branchSession,
     setSearchQuery,
-  } = useSessions();
+    // v1.0.442：顶部工具栏的「会话历史」面板要显示**全部**项目的会话
+    // （用户诉求），而聊天面板的「对话历史」下拉保持按项目隔离。
+    // 两者共用本组件，靠 scope 区分数据源。
+  } = useSessions("all");
 
   // 筛选状态
   const [dateRange, setDateRange] = useState<DateRange>("all");
@@ -524,6 +529,20 @@ export default function SessionHistory({
         <div className="flex items-start gap-2">
           <FiMessageSquare className="w-3.5 h-3.5 text-accent flex-shrink-0 mt-0.5" />
           <div className="flex-1 min-w-0">
+            {/* v1.0.442：项目文件夹名前缀。
+                列表现在跨项目（用户要求显示全部会话），不加前缀就分不清
+                哪几条属于当前项目、哪几条来自别处。 */}
+            {session.projectFolder && (
+              <div
+                className="text-[10px] text-text-tertiary truncate mb-0.5"
+                title={`所属项目：${session.projectFolder}`}
+              >
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-hover text-text-secondary">
+                  <FiFolder className="w-2.5 h-2.5 flex-shrink-0" />
+                  {session.projectFolder}
+                </span>
+              </div>
+            )}
             <div className="text-sm text-text truncate flex items-center gap-1">
               {isSearchMode
                 ? highlightText(session.title || "未命名会话")

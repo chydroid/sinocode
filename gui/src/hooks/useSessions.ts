@@ -5,7 +5,15 @@ import type {
   SessionDetail,
 } from "../types";
 
-export function useSessions() {
+/**
+ * v1.0.442：会话列表的数据源。
+ *
+ * - `current` → 只列当前项目（聊天面板第二行的「对话历史」下拉，v1.0.438 的按项目隔离）
+ * - `all`    → 列全部项目（顶部工具栏的「会话历史」面板，用户要求能看到所有会话）
+ */
+export type SessionScope = "current" | "all";
+
+export function useSessions(scope: SessionScope = "current") {
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -31,10 +39,14 @@ export function useSessions() {
   }, []);
 
   // 加载会话列表
+  // v1.0.442：按 scope 选择后端命令。`all` 走 list_all_sessions（跨项目全量），
+  // `current` 走 list_sessions（v1.0.438 的按项目隔离）。scope 变化时组件会
+  // 重新加载，无需手动刷新。
   const loadSessions = useCallback(async () => {
     setIsLoading(true);
     try {
-      const result = await invoke<SessionMetadata[]>("list_sessions");
+      const command = scope === "all" ? "list_all_sessions" : "list_sessions";
+      const result = await invoke<SessionMetadata[]>(command);
       if (!isMountedRef.current) return;
       setSessions(result);
     } catch (err) {
@@ -44,7 +56,7 @@ export function useSessions() {
         setIsLoading(false);
       }
     }
-  }, []);
+  }, [scope]);
 
   // 搜索会话（带防抖）
   const searchSessions = useCallback(async (query: string) => {

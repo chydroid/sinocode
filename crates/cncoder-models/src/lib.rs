@@ -24,6 +24,10 @@ pub mod overflow_detect;
 pub mod pricing;
 pub mod provider;
 pub mod provider_activity;
+// v1.0.442：导出 provider_doctor —— CLI 的 `cncoder provider test` 需要它做
+// 连通性测试。此前该模块存在但**未在 lib.rs 注册**，等于一份死代码，
+// 谁都调不到（GUI 侧是自己手写 15s 超时的 HTTP 测试，逻辑与它重复）。
+pub mod provider_doctor;
 pub mod provider_health;
 pub mod reasoning_effort;
 pub mod router;

@@ -4846,14 +4846,40 @@ fn get_pattern_arg<'a>(args: &'a serde_json::Value, tool: &str) -> ToolResult<&'
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArguments {
             tool: tool.to_string(),
-            message: format!(
-                "缺少必需参数 pattern (或 query / search)。\
-                 search_files 必须给出检索目标：按文件名查找请传 glob 形式如 \"*.php\"；\
-                 按文件内容查找请传 content 参数。\
-                 若目的只是查看某个目录下有哪些条目，请改用 list_directory —— \
-                 不带 pattern 地调用 {tool} 没有可返回结果，这是参数遗漏而非工具限制。",
-                tool = tool
-            ),
+            message: {
+                // v1.0.442：file_pattern 撞名诊断。
+                //
+                // 【实测事故】模型两次只传了 `file_pattern`（"**/*.dart"）而漏传
+                // pattern，被回执笼统地告知「缺少必需参数 pattern」。模型没读懂
+                // 两者语义差异，连发两次**完全相同**的错误调用后才改用别的参数。
+                //
+                // file_pattern 顾名思义像"要搜什么"，实际语义是「内容搜索的结果过滤器」
+                // （限定只在哪些文件里搜），与 pattern（检索目标本身）正好相反 ——
+                // 名字前缀 file_ 反而最容易让人误解成"按文件找"，这就是模型踩坑的成因。
+                // 这里显式点破歧义，让报错自带教学，模型一次即可纠正。
+                if args.get("file_pattern").is_some()
+                    || args.get("include").is_some()
+                    || args.get("glob").is_some()
+                {
+                    format!(
+                        "缺少必需参数 pattern —— 你传入的是 file_pattern/include/glob，\
+                         它们的语义是「**限定搜索范围的文件过滤器**」，不是检索目标本身。\
+                         search_files 需要两者的分工：\
+                           · 按文件名找文件 → pattern=\"**/*.dart\"（裸 *.dart 也可匹配任意层级）\
+                           · 按文件内容找代码 → content=\"要搜的代码或正则\" + 可选 file_pattern 限定范围\
+                         你本次只给了过滤器、没有给检索目标，因此无结果可返回。"
+                    )
+                } else {
+                    format!(
+                        "缺少必需参数 pattern (或 query / search)。\
+                         search_files 必须给出检索目标：按文件名查找请传 glob 形式如 \"*.php\"；\
+                         按文件内容查找请传 content 参数。\
+                         若目的只是查看某个目录下有哪些条目，请改用 list_directory —— \
+                         不带 pattern 地调用 {tool} 没有可返回结果，这是参数遗漏而非工具限制。",
+                        tool = tool
+                    )
+                }
+            },
         })
 }
 
@@ -11334,8 +11360,31 @@ async fn execute_todo_write(
             message: "缺少必需参数 todos（数组）".to_string(),
         })?;
 
-    // 格式化任务列表
-    let mut output = String::from("任务列表已更新:\n");
+    // v1.0.442：回执必须讲清「这次调用到底做了什么」。
+    //
+    // 【实测事故】模型用 merge:true 只提交一项时，旧回执就只打印那一项，
+    // 看起来像「任务列表只剩 1 项」，而框架侧其实是在 6 项列表上更新第 6 项。
+    // 模型因此无法从回执推断持久全貌，转而反复重写同一状态（实测连写 8 次）。
+    //
+    // 【边界说明】本函数是**纯格式化**，拿不到持久状态（状态由
+    // cncoder-core 的 sync_task_steps_from_todo_write 维护，且 core 依赖 tools，
+    // 方向上无法反向调用）。故这里能做的是**把语义说准**，不假装回显全量：
+    // merge 时明确告知「以下是本次提交的变更项，完整列表仍以任务进度为准」，
+    // 避免把局部回执误读成全量。
+    let merge = args.get("merge").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut output = if todos.is_empty() {
+        if merge {
+            "任务列表未变更（merge:true 且提交为空，无事可做）。\n".to_string()
+        } else {
+            "任务列表已清空（merge:false + 空数组 = 全量替换为空）。\n".to_string()
+        }
+    } else if merge {
+        "任务列表已更新（merge 模式：以下为本次提交的变更项，完整列表以任务进度为准）:\n"
+            .to_string()
+    } else {
+        "任务列表已更新:\n".to_string()
+    };
+
     for todo in todos.iter() {
         // 兼容 description/content 两种字段名（模型输出可能用任意一种）
         let content = todo

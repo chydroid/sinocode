@@ -61,6 +61,7 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 mod completer;
 mod diff_preview;
 mod headless;
+mod provider_cmd;
 mod provider_factory;
 mod spinner;
 mod subagent_worker;
@@ -360,6 +361,17 @@ pub enum Commands {
     Config {
         #[command(subcommand)]
         action: Option<ConfigAction>,
+    },
+
+    /// 大模型提供商（LLM Provider）配置管理
+    ///
+    /// v1.0.442 新增。此前 CLI 只能读配置、切默认模型，**无法创建任何
+    /// provider 条目**，导致只安装 CLI 的用户根本配不出可用的大模型 ——
+    /// 必须依赖 GUI 先配好。CLI 与 GUI 共享同一份 `~/.cncoder/config.toml`，
+    /// 两边配置实时互通。
+    Provider {
+        #[command(subcommand)]
+        action: provider_cmd::ProviderAction,
     },
 
     /// 插件管理
@@ -5487,6 +5499,14 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         "/models" => {
             session.list_available_models();
         }
+        // v1.0.442：会话内管理 provider。与子命令 `cncoder provider ...` 同源，
+        // 但这里针对「正在对话中想换个 provider」的场景。
+        "/provider" => {
+            // 本函数返回 bool（是否继续会话）而非 Result，故按打印错误处理
+            if let Err(e) = provider_cmd::handle_slash(args).await {
+                println!("[错误] {}", e);
+            }
+        }
         "/plan" => {
             session.toggle_plan_mode();
         }
@@ -6438,7 +6458,7 @@ fn pause_before_exit(msg: &str) {
 
 // 终端彩色输出（不得在管道/重定向时混入转义序列）
 #[inline]
-fn tty_enabled() -> bool {
+pub(crate) fn tty_enabled() -> bool {
     std::io::stdout().is_terminal()
 }
 
@@ -6722,6 +6742,7 @@ async fn main_inner() -> anyhow::Result<()> {
     if let Some(command) = cli.command {
         match command {
             Commands::Config { action } => handle_config(action)?,
+            Commands::Provider { action } => provider_cmd::handle_provider(action).await?,
             Commands::Plugin { action } => handle_plugin(action, &project_dir).await?,
             Commands::Session { action } => handle_session(action)?,
             Commands::Doctor => handle_doctor()?,
@@ -7704,7 +7725,12 @@ fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
             println!();
             println!("   示例:");
             println!("   cncoder config set general.default_model deepseek-v4-flash");
-            println!("   cncoder config set api_keys.openai sk-your-key");
+            println!();
+            println!("   大模型提供商建议用专门的子命令（更安全，不会在 shell history 留下密钥）:");
+            println!("   cncoder provider list                          - 列出全部 provider");
+            println!("   cncoder provider add --name <名> --base-url <地址> --model <模型> \\");
+            println!("                      --api-key-env <环境变量名> --set-default");
+            println!("   cncoder provider test <名>                     - 测试连通性");
         }
     }
     Ok(())

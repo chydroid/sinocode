@@ -136,6 +136,35 @@ impl SqliteIndex {
         })
     }
 
+    /// 统计索引现状：(总条数, project_root 未归属的条数) —— v1.0.442 回填判据
+    ///
+    /// 回填要全量扫描 JSON（百来个文件、单文件最大数 MB），属一次性动作，
+    /// 因此先用这个 O(1) 统计短路：绝大多数正常情况返回 (N, 0)，
+    /// 扫描逻辑根本不会执行。
+    ///
+    /// 注意**不能只看未归属数**：索引整体为空时未归属数同样是 0
+    /// （库里一条记录都没有），但此时恰恰最需要扫描 —— 否则索引永远不会建立。
+    /// 故两个值都要返回，由调用方组合判断。
+    pub fn assignment_stats(&self) -> CoreResult<(usize, usize)> {
+        // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁
+        let conn = self.conn.lock().unwrap_or_else(|e| {
+            tracing::warn!("SQLite Mutex 中毒，强制恢复: {}", e);
+            e.into_inner()
+        });
+        let (total, unassigned): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), \
+                 SUM(CASE WHEN project_root IS NULL OR TRIM(project_root) = '' THEN 1 ELSE 0 END) \
+                 FROM sessions",
+                [],
+                |row| {
+                    Ok((row.get(0)?, row.get::<_, Option<i64>>(1)?.unwrap_or(0)))
+                },
+            )
+            .map_err(|e| CoreError::SessionError(format!("统计会话归属情况失败: {}", e)))?;
+        Ok((total as usize, unassigned as usize))
+    }
+
     /// 插入或更新会话元数据
     pub fn upsert(&self, meta: &SessionMetadata) -> CoreResult<()> {
         // R12-F14: Mutex poisoned 时强制恢复，避免 panic 导致永久性死锁

@@ -456,6 +456,15 @@ impl CnCoderConfig {
         find_config_file()
     }
 
+    /// 用户级配置文件路径 `~/.cncoder/config.toml`（公开接口）
+    ///
+    /// v1.0.442 新增。此前只有模块内私有的 `user_config_path()`，导致
+    /// CLI 无法在「按作用域保存」时告知用户实际写到哪个文件 ——
+    /// 而这正是「配置改了却不生效」类问题的关键信息。
+    pub fn user_config_path_pub() -> Option<PathBuf> {
+        user_config_path()
+    }
+
     /// 从文件加载配置
     ///
     /// 按优先级查找配置文件，合并默认值，并应用环境变量覆盖。
@@ -1340,15 +1349,28 @@ port = 9876
 }
 
 /// 根据 ProviderEntry 创建 ModelProvider
-fn create_provider_from_entry(
+///
+/// v1.0.442：公开化，供 CLI 的 `cncoder provider test` 复用。
+///
+/// 此前只有 `create_router` 内部调用，CLI 想对单个 provider 做连通性测试
+/// 就得自己重新实现一遍 key 解析与 provider 构造 —— 那必然与 GUI 的行为漂移
+/// （典型症状：GUI 能用、CLI 说没配密钥）。
+pub fn create_provider_from_entry(
     config: &CnCoderConfig,
     entry: &ProviderEntry,
 ) -> Result<Arc<dyn ModelProvider>, String> {
     // 获取 API Key：优先从 api_key_env 环境变量获取，然后从配置的 api_keys 获取
+    //
+    // v1.0.442：原先这里用 `std::env::var`，而下面 get_api_key 内部用的是
+    // `env_var_current`（带 Windows 注册表兜底）。两处不一致的后果是：
+    // 用户在 Windows 上刚 `setx OPENAI_API_KEY sk-xxx`，新开的终端能读到，
+    // 但**当前已运行的进程**读不到 → provider 建不起来或用空 key 发请求。
+    // 统一走 env_var_current，让两条路径行为一致。
     let api_key = entry
         .api_key_env
         .as_ref()
-        .and_then(|env_var| std::env::var(env_var).ok())
+        .and_then(|env_var| CnCoderConfig::env_var_current(env_var))
+        .filter(|k| !k.is_empty())
         .or_else(|| config.get_api_key(&entry.name));
 
     // 获取 Secret Key（文心一言需要）

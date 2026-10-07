@@ -212,14 +212,31 @@ impl ProviderDoctor {
         &self,
         provider: &dyn ModelProvider,
         provider_name: &str,
+        model: &str,
     ) -> ConnectionTestResult {
         let start = Instant::now();
         let test_message = ChatMessage::user("ping");
         let messages = vec![test_message];
 
+        // v1.0.442：**必须传真实模型名**。
+        //
+        // 【原缺陷】这里写的是 `model: String::new()`，发出去的请求模型名为空，
+        // 服务端一律回 400 `Requested model  not supported`（注意报错里模型名是空的）。
+        // 之所以一直没暴露：本模块从未在 lib.rs 注册（死代码），没人调用过它；
+        // v1.0.442 把它导出给 CLI 的 `provider test` 后，第一次真跑就撞上了。
+        //
+        // 模型名由调用方从 provider 配置的 `model` 字段取 —— 不同 provider
+        // 的模型名差异极大（"GLM-5.3-Flash" / "z-ai/glm-5.3-prime" / …），
+        // 这里硬编码任何值都不可能对。
+        let model = if model.trim().is_empty() {
+            String::new()
+        } else {
+            model.trim().to_string()
+        };
+
         match provider.chat(ChatRequest {
             messages,
-            model: String::new(),
+            model,
             temperature: Some(0.0),
             max_tokens: Some(10),
             stream: None,
@@ -227,6 +244,7 @@ impl ProviderDoctor {
             tool_choice: None,
             stop: None,
             extended_thinking: None,
+            cancel_token: None,
         }).await {
             Ok(response) => {
                 let latency = start.elapsed().as_millis() as u64;
@@ -332,6 +350,7 @@ impl ProviderDoctor {
         &self,
         provider: &dyn ModelProvider,
         provider_name: &str,
+        model: &str,
         health_record: &ProviderHealthRecord,
     ) -> ProviderDiagnosticReport {
         let mut items = Vec::new();
@@ -391,7 +410,7 @@ impl ProviderDoctor {
 
         // 2. 连接测试（仅在健康状态下执行）
         let connection_test = if is_healthy {
-            let result = self.test_connection(provider, provider_name).await;
+            let result = self.test_connection(provider, provider_name, model).await;
             if result.success {
                 items.push(DiagnosticItem {
                     name: "连接测试".to_string(),
@@ -521,16 +540,21 @@ impl ProviderDoctor {
     }
 
     /// 生成综合诊断报告
+    ///
+    /// `models` 给出每个 provider 对应的模型名（键与 `providers` 一致）——
+    /// 连接测试必须带真实模型名，否则服务端一律回 400。
     pub async fn diagnose_all(
         &self,
         providers: &HashMap<String, (&dyn ModelProvider, &ProviderHealthRecord)>,
+        models: &HashMap<String, String>,
     ) -> ComprehensiveDiagnosticReport {
         let mut reports = Vec::new();
         let mut recommendations = Vec::new();
         let mut total_score = 0u32;
 
         for (name, (provider, health)) in providers {
-            let report = self.diagnose_provider(*provider, name, health).await;
+            let model = models.get(name).map(|s| s.as_str()).unwrap_or("");
+            let report = self.diagnose_provider(*provider, name, model, health).await;
             total_score += report.score;
             reports.push(report);
         }
@@ -574,6 +598,27 @@ impl ProviderDoctor {
                 "整体健康状况较差，建议立即检查所有 Provider 配置".to_string(),
             );
         }
+
+        // v1.0.442：`has_error` / `has_warning` 此前赋值后**从未被读取**
+        // （编译器一直在报 unused_assignments warning）。
+        // 它们统计出来的信息不该浪费 —— 汇总成首条结论，让调用方一眼看到
+        // 「全挂」还是「部分降级」，而不必自己再遍历一遍报告。
+        let summary = match (has_error, has_warning) {
+            (true, _) => format!(
+                "共 {} 个 Provider，其中 {} 个不可用",
+                reports.len(),
+                reports
+                    .iter()
+                    .filter(|r| r.overall_health == ProviderHealthState::Dead)
+                    .count()
+            ),
+            (false, true) => format!(
+                "共 {} 个 Provider，无完全故障但存在降级项，建议关注延迟与错误率",
+                reports.len()
+            ),
+            (false, false) => format!("共 {} 个 Provider，全部状态正常", reports.len()),
+        };
+        recommendations.insert(0, summary);
 
         ComprehensiveDiagnosticReport {
             timestamp: chrono::Utc::now().to_rfc3339(),

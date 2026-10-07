@@ -56,6 +56,47 @@ describe("useSessions", () => {
     expect(result.current.isLoading).toBe(false);
   });
 
+  // v1.0.442：scope 决定后端命令 —— 这是两个历史入口行为分流的依据，
+  // 必须钉死，否则改错命令会导致「工具栏看全部」失效或「下拉又混入别的项目」。
+  it("scope=current（默认）走 list_sessions，保持按项目隔离", async () => {
+    const spy = vi.fn();
+    mockInvoke((cmd: string) => {
+      spy(cmd);
+      return Promise.resolve(mockSessions);
+    });
+    const { result } = renderHook(() => useSessions());
+    await act(async () => {
+      await result.current.loadSessions();
+    });
+    expect(spy).toHaveBeenCalledWith("list_sessions");
+    expect(spy).not.toHaveBeenCalledWith("list_all_sessions");
+  });
+
+  it("scope=all 走 list_all_sessions，返回跨项目会话", async () => {
+    const spy = vi.fn();
+    const crossProject: SessionMetadata[] = [
+      {
+        ...mockSessions[0],
+        id: "session-other-project",
+        projectFolder: "csip-php",
+      },
+      { ...mockSessions[1], projectFolder: "novel_reader" },
+    ];
+    mockInvoke((cmd: string) => {
+      spy(cmd);
+      if (cmd === "list_all_sessions") return Promise.resolve(crossProject);
+      return Promise.resolve([]);
+    });
+    const { result } = renderHook(() => useSessions("all"));
+    await act(async () => {
+      await result.current.loadSessions();
+    });
+    expect(spy).toHaveBeenCalledWith("list_all_sessions");
+    expect(result.current.sessions).toHaveLength(2);
+    // 项目文件夹名要透传到前端，供列表渲染前缀
+    expect(result.current.sessions[0].projectFolder).toBe("csip-php");
+  });
+
   it("loadSessions 失败时不崩溃且 isLoading 归位", async () => {
     mockInvoke(() => Promise.reject(new Error("网络错误")));
     const { result } = renderHook(() => useSessions());

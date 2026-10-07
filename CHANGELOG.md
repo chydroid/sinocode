@@ -1,3 +1,127 @@
+## [1.0.442] — 2026-10-07
+
+### 对话历史恢复 + todo 状态同步修复 + CLI 独立配置 Provider
+
+#### 一、修复：本项目之前的对话历史「消失」
+
+**现象**：在 GUI 打开某项目，右上角回放按钮下方的「对话历史」下拉里看不到该项目
+之前的会话；换项目同理。实测用户库 139 条会话中只有 4 条可见。
+
+**根因**：不是「按项目隔离」没实现，而是 **v1.0.438 只给新会话写 `project_root`
+字段，从未给存量会话补**。139 条里 99 条老会话根本没有这个 key，于是全部被判为
+「不归属任何项目」而隐藏 —— 数据完好，只是无法确认归属。
+
+**修复**：
+- 新增 `resolve_project_root()`：顶层 `project_root` → `config.root_path` →
+  `config.working_dir` → `None`。老会话的 `config.root_path` 一直记着项目根绝对路径
+  （实测 novel_reader 21 条、csip-php 25 条、xuebabaohe 10 条…），可直接作为归属依据。
+- `list_by_project` 增加**惰性回填**：仅当索引中仍存在未归属记录时才全量扫描重建，
+  同进程内只做一次（原子标记）。**回填只重建索引，不改写用户的 JSON 文件**。
+- 保持既定语义：无法确认归属就不展示，而不是猜一个项目误挂。
+
+**两处踩坑（均由测试暴露）**：
+- 回填必须**归一化**：`config.root_path` 是原始写法 `E://develop//beta`，查询侧用
+  `normalize_project_root()`（正斜杠 + Windows 小写）。不归一化则索引写入与查询
+  永远对不上，第一次实现即因此失败。
+- 回填判据不能用「未归属计数 == 0」：索引整体为空时该值同样是 0，会导致回填被永久
+  跳过。改为 `assignment_stats() -> (total, unassigned)`，`total == 0` 也要扫。
+
+#### 二、新增：工具栏「会话历史」显示全部会话并标注项目文件夹名
+
+用户要求顶部工具栏那个入口能看到**所有**会话，且每条前面标出所属项目文件夹。
+此前它与聊天面板下拉共用同一个按项目隔离的列表，无法查看其它项目的会话。
+
+- 新增 `list_all_sessions` 命令（跨项目全量）；聊天面板的「对话历史」下拉仍走
+  `list_sessions`，保持按项目隔离，两者语义明确分离。
+- `SessionMetadataFront` 增加 `project_folder` 字段（从 project_root 取末段）。
+- `useSessions(scope)` 按 `current | all` 选择后端命令，有测试钉死两个入口不会串。
+
+#### 三、修复：任务收尾反复续写（Goal Gate 拦不住已完成的任务）
+
+**现象**：任务快收尾时才发现已完成步骤没被标记为 completed，随后出现
+`[Goal Gate] 任务可能未完成，注入续写提示（第 2/12 次）`，模型反复重写同一状态，
+用户感觉「任务收不住尾 / 重复收尾」。
+
+**根因**：`agent.rs` 中 `task_step_statuses` 的赋值被嵌在 `if steps_changed` 内 ——
+**只有任务描述文本变化时才提交**。而收尾阶段模型只改 status 不改描述
+（把 N 项全标 completed 正是如此），于是 statuses 算对了也被静默丢弃，
+而工具回执照样打印 `[x] ×N`，模型据此以为写成功了。
+
+后果链：持久状态永久停在旧值 → `extract_todo_write_status()`（Goal Gate 判定唯一
+数据源）永远算出「进行中 1」→ 每轮强总结都被拦；同时 `task_current` 被单独更新，
+造成**进度条显示 6/6 而 gate 说 5/6** 的自相矛盾，模型因此开始反过来推理框架语义。
+实测事故会话中模型连续重写 8 次全部无效。
+
+**修复**：描述与状态是两个正交维度，任一变化都提交。另补：
+- `merge:false` + 空数组 = 显式清空任务列表（此前静默 no-op，模型「清空以解除拦截」
+  的意图完全无效）。
+- `todo_write` 回执说明语义：merge 模式明确告知「以下为本次提交的变更项，完整列表以
+  任务进度为准」，避免把局部回执误读成全量。
+
+**测试有效性**：把修复退回 `if steps_changed` 后，新测试精确失败
+（`in_progress` 未变 `completed`），确认测试不是白写的。
+
+#### 四、新增：CLI 可独立配置 LLM Provider（不再依赖 GUI）
+
+**缺口**：CLI 此前只能读配置、切默认模型标量，**没有任何创建 provider 条目的路径** ——
+`config set general.default_provider X` 能改默认值，但 X 这个条目根本不存在。
+只安装 CLI 的用户因此配不出可用的大模型，必须先用 GUI 配好。
+
+**实现**：
+- 把 GUI 的 160 行编排逻辑抽到 `cncoder_core::provider_config` 纯函数层
+  （upsert / remove / reorder / 校验 / 清洗），GUI 改薄封装、CLI 直接复用 ——
+  GUI 侧编码了 6 处历史修复（模型列表清洗、api_keys 小写化、重命名迁移 key、
+  设 env 时清明文、三段式定位等），复制两份必然漂移。
+- 新增 `cncoder provider list|show|add|remove|use|reorder|test|path`
+  及会话内 `/provider` 命令。
+- **API Key 刻意不提供明文命令行参数**（会进 shell history 与进程列表）。
+  三条路径：`--api-key-env`（默认）/ `--key-source prompt`（隐藏输入）/
+  `--key-source plaintext --api-key-stdin`（管道绕 argv，且须 `--yes` 显式授权）。
+  所有回显经掩码脱敏。
+
+**顺带修复的既存缺陷**：
+- `create_provider_from_entry` 用 `std::env::var` 而 `get_api_key` 用
+  `env_var_current`（带 Windows 注册表兜底）—— 两者不一致导致「GUI 说有密钥、
+  CLI 说没有」，且 Windows 上刚 setx 的变量读不到。已统一。
+- `provider_doctor` 模块**从未在 lib.rs 注册**，是事实上的死代码，字段腐化无人察觉。
+  导出后一次性暴露：缺 `cancel_token` 字段、`test_connection` **发空模型名**
+  （服务端一律回 400）、`has_error`/`has_warning` 赋值后从未读取。均已修复。
+- `--config` 只影响读不影响写：`save()` 恒写用户目录而 `find_config_file()` 项目级优先
+  → 在含 `.cncoder/` 的项目里「改了却不生效」。CLI 侧改为按 `--scope` 选路径并打印
+  实际写入路径。
+- 删除 provider 时按大小写不敏感清理明文密钥（此前只 try-remove 两种形式，
+  变体残留等于「删了条目却把密钥留在磁盘上」）。
+
+**实测**（`cncoder provider test` 发真实请求）：
+AMD-free（`developer.amd.com.cn/radeon/api/v1`）与 OpenRouter 均验证可用。
+
+#### 五、修复：provider 编辑弹窗点遮罩即消失（数据丢失级）
+
+**现象**：编辑提供商时点击弹窗外的灰色遮罩，整个弹窗消失 —— 编辑到一半的地址、
+密钥、模型列表全部丢失且无任何确认。
+
+**修复**：遮罩层移除 `onClick`，内容区移除随之失效的 `stopPropagation`。
+弹窗内原本就没有「取消」按钮，关闭入口唯一（右上角）。
+
+全项目扫描确认：11 处模态框遮罩中**仅此一处**写了「点遮罩关闭」，其余本就没有
+该行为。
+
+#### 六、新增：provider 环境变量即时校验 + 根目录清理
+
+- 设置里填写环境变量名时**即时检查该变量是否存在并显示结果**（此前只有点「获取模型
+  列表」或「测试连接」才会去读，反馈链路太长，变量名拼错要等测试才发现）。
+  走 `get_env_var`（含 Windows 注册表兜底，故已运行的进程也能读到刚 setx 的变量，
+  无需重开终端）。留空使用标准名时显式说明「实际检查的是哪个变量名」。
+- 根目录清理：删除 17 个历史 CLI zip、pdb 调试符号、过期构建日志、MCP 快照、
+  两个空目录；旧 zip 与 procdump 工具移入 `nouse/`。
+  `resources/bin/rg.exe` 经核实为 `resolve_bundled_ripgrep` 硬依赖，保留。
+
+#### 七、改进：工具失败诊断
+
+- `search_files` 只传 `file_pattern` 时的报错原先笼统称「缺少必需参数 pattern」，
+  模型读不懂两者语义差异，实测**连发两次完全相同的错误调用**。现在显式点破
+  `file_pattern` 是「限定范围的文件过滤器」而非检索目标，schema 描述同步标注。
+
 ## [1.0.441] — 2026-10-07
 
 ### 指令排队重构 + 系统提示词「先弄清要做什么再动手」

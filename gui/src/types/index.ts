@@ -234,6 +234,11 @@ export interface SessionMetadata {
   messageCount: number;
   model: string;
   parentSessionId?: string;
+  /**
+   * v1.0.442：所属项目文件夹名（如 `novel_reader`）。
+   * 跨项目的「会话历史」面板用它给每条会话加前缀；无法判定归属时后端不下发该字段。
+   */
+  projectFolder?: string;
 }
 
 // 会话消息（历史记录中的消息格式）

@@ -8074,10 +8074,36 @@ impl AgentLoop {
         let Some(todos) = args.get("todos").and_then(|v| v.as_array()) else {
             return;
         };
+        let merge = args.get("merge").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        // v1.0.442：`todos: []` + `merge:false` = 显式清空任务列表。
+        //
+        // 【为什么必须支持】Goal Gate 判定读的是 task_step_statuses（:14712）。
+        // 当模型判断任务已全部完成、想用「清空列表」来解除拦截时，旧的
+        // 「空数组直接 return」让这个意图完全无效 —— 列表纹丝不动，gate 继续拦。
+        // 语义上 `merge:false` 已经是「以本次 todos 全量替换」，那么空数组的
+        // 自然含义就是「替换为空」。merge:true 传空数组则无意义（无事可做），仍忽略。
         if todos.is_empty() {
+            if merge {
+                return;
+            }
+            if !self.state.task_steps.is_empty()
+                || !self.state.task_step_statuses.is_empty()
+                || self.state.task_current != 0
+            {
+                self.state.task_steps.clear();
+                self.state.task_step_statuses.clear();
+                self.state.task_current = 0;
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::TaskSteps {
+                        steps: Vec::new(),
+                        current: 0,
+                    })
+                    .await;
+            }
             return;
         }
-        let merge = args.get("merge").and_then(|v| v.as_bool()).unwrap_or(false);
 
         // 提取每个任务的描述与状态（兼容 description/content 两种字段名）
         let mut entries: Vec<(String, String)> = Vec::new();
@@ -8138,16 +8164,35 @@ impl AgentLoop {
             completed
         };
         let steps_changed = steps != self.state.task_steps;
+        // v1.0.442 关键修复：状态必须能**独立**于描述变化提交。
+        //
+        // 【事故原委】此前 statuses 的赋值被嵌在 `if steps_changed` 分支内
+        // （`self.state.task_steps = steps; self.state.task_step_statuses = statuses;`），
+        // 于是模型只要**不修改任务描述文本**（收尾阶段把 N 项全标 completed 正是如此），
+        // 即使 status 全部改对，statuses 也被静默丢弃 —— 工具回执还照样打印
+        // `[x] ×N`，模型据此认为写成功了。
+        //
+        // 【后果链】`task_step_statuses` 永久停在旧的 [c,c,c,c,c,in_progress] →
+        // ① extract_todo_write_status()（Goal Gate 判定唯一数据源，:14712）永远算出
+        //    「进行中 1」→ 每轮强总结都被拦，注入「第 N/12 次续写提示」，
+        //    模型于是一轮轮重复写同一状态（实测连写 8 次全部无效）；
+        // ② 同时 task_current 被 current_changed 单独更新成 6 → 进度条显示 6/6
+        //    而 gate 说 5/6，自相矛盾，模型因此开始怀疑框架、反复推理 gate 语义。
+        //
+        // 【修法】描述与状态是两个正交维度，任一变化都要提交。
+        let statuses_changed = statuses != self.state.task_step_statuses;
         let current_changed = effective_completed != self.state.task_current;
         if steps_changed {
             self.state.task_steps = steps;
+        }
+        if steps_changed || statuses_changed {
             self.state.task_step_statuses = statuses;
         }
         if current_changed {
             self.state.task_current = effective_completed;
         }
 
-        if (steps_changed || current_changed) && !self.state.task_steps.is_empty() {
+        if (steps_changed || statuses_changed || current_changed) && !self.state.task_steps.is_empty() {
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::TaskSteps {
@@ -29277,6 +29322,176 @@ mod tests {
         let timeout =
             tokio::time::timeout(std::time::Duration::from_millis(100), event_rx.recv()).await;
         assert!(timeout.is_err(), "空 todos 不应触发 TaskSteps 事件");
+    }
+
+    /// v1.0.442 回归：只改状态、不改描述时，`task_step_statuses` 也必须被提交。
+    ///
+    /// 【事故复现】实测会话里模型在收尾阶段连续 8 次把同一份 6 项列表全部标成
+    /// completed，工具回执也如实打印 `[x] ×6`，但 Goal Gate 仍每轮报
+    /// 「进行中 1」并注入「第 N/12 次续写提示」。根因是状态赋值被嵌在
+    /// `if steps_changed` 内 —— 描述一字未改，statuses 就算算对了也被丢弃。
+    ///
+    /// 这个用例刻意**两次传完全相同的描述文本**，只让 status 从 in_progress
+    /// 变成 completed：旧实现下第二次同步对 task_step_statuses 完全无效。
+    #[tokio::test]
+    async fn test_todo_write_status_change_alone_is_persisted() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        let steps = |status: &str| {
+            vec![
+                serde_json::json!({"description": "修复 Bug1", "status": "completed"}),
+                serde_json::json!({"description": "修复 Bug2", "status": "completed"}),
+                serde_json::json!({"description": "git commit & push", "status": status}),
+            ]
+        };
+
+        // 第一轮：最后一项 in_progress
+        agent
+            .sync_task_steps_from_todo_write(
+                &serde_json::json!({"todos": steps("in_progress"), "merge": false}),
+            )
+            .await;
+        let _ = event_rx.recv().await;
+        assert_eq!(
+            agent.extract_todo_write_status(),
+            (0, 1, 2, 3),
+            "初始应为 2 完成 / 1 进行中"
+        );
+
+        // 第二轮：描述**逐字相同**，仅把最后一项改成 completed
+        agent
+            .sync_task_steps_from_todo_write(
+                &serde_json::json!({"todos": steps("completed"), "merge": false}),
+            )
+            .await;
+        let _ = event_rx.recv().await;
+
+        assert_eq!(
+            agent.state.task_step_statuses,
+            vec!["completed", "completed", "completed"],
+            "描述未变时状态也必须被提交（v1.0.442 修复的核心断言）"
+        );
+        assert_eq!(
+            agent.extract_todo_write_status(),
+            (0, 0, 3, 3),
+            "Goal Gate 判定必须同步为全部完成，否则会持续误拦强总结"
+        );
+        assert_eq!(
+            agent.state.task_current, 3,
+            "进度条数字与 gate 判定必须一致，不能出现 6/6 vs 5/6 的自相矛盾"
+        );
+    }
+
+    /// v1.0.442 回归：`merge:true` 只提交单项状态、其余描述不变时，同样要生效。
+    ///
+    /// 事故会话中模型连续使用 merge 模式重写同一项，同样不生效 —— 因为
+    /// merge 命中同名项后 steps 逐字不变，落进了同一个 `if steps_changed` 陷阱。
+    #[tokio::test]
+    async fn test_todo_write_merge_single_status_update_is_persisted() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        agent
+            .sync_task_steps_from_todo_write(&serde_json::json!({
+                "todos": [
+                    {"description": "步骤一", "status": "completed"},
+                    {"description": "步骤二", "status": "in_progress"}
+                ],
+                "merge": false
+            }))
+            .await;
+        let _ = event_rx.recv().await;
+        assert_eq!(agent.extract_todo_write_status(), (0, 1, 1, 2));
+
+        // merge 只带第 2 项，描述与上一轮完全一致
+        agent
+            .sync_task_steps_from_todo_write(&serde_json::json!({
+                "todos": [{"description": "步骤二", "status": "completed"}],
+                "merge": true
+            }))
+            .await;
+        let _ = event_rx.recv().await;
+
+        assert_eq!(
+            agent.state.task_step_statuses,
+            vec!["completed", "completed"],
+            "merge 单项更新必须落到持久状态"
+        );
+        assert_eq!(agent.extract_todo_write_status(), (0, 0, 2, 2));
+    }
+
+    /// v1.0.442：`merge:false` + 空数组 = 显式清空任务列表（解除 Goal Gate 拦截的合法手段）。
+    #[tokio::test]
+    async fn test_todo_write_empty_list_with_merge_false_clears_state() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        agent
+            .sync_task_steps_from_todo_write(&serde_json::json!({
+                "todos": [{"description": "步骤一", "status": "in_progress"}],
+                "merge": false
+            }))
+            .await;
+        let _ = event_rx.recv().await;
+        assert_eq!(agent.extract_todo_write_status(), (0, 1, 0, 1));
+
+        agent
+            .sync_task_steps_from_todo_write(
+                &serde_json::json!({"todos": [], "merge": false}),
+            )
+            .await;
+
+        assert!(
+            agent.state.task_steps.is_empty() && agent.state.task_step_statuses.is_empty(),
+            "merge:false + 空数组应清空任务列表"
+        );
+        assert_eq!(agent.state.task_current, 0, "清空后完成数归零");
+        assert_eq!(
+            agent.extract_todo_write_status(),
+            (0, 0, 0, 0),
+            "清空后 Goal Gate 的 total 为 0，不会再据此拦截强总结"
+        );
+        // 应发出清空事件，供前端进度栏同步
+        let ev = tokio::time::timeout(std::time::Duration::from_millis(200), event_rx.recv())
+            .await
+            .expect("清空应发出 TaskSteps 事件")
+            .expect("事件通道不应关闭");
+        match ev {
+            AgentStreamEvent::TaskSteps { steps, current } => {
+                assert!(steps.is_empty());
+                assert_eq!(current, 0);
+            }
+            other => panic!("期望 TaskSteps 事件，实际: {:?}", other),
+        }
+    }
+
+    /// v1.0.442：`merge:true` + 空数组仍是无意义操作（无事可合并），不得清空。
+    #[tokio::test]
+    async fn test_todo_write_empty_list_with_merge_true_is_noop() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+
+        agent
+            .sync_task_steps_from_todo_write(&serde_json::json!({
+                "todos": [{"description": "步骤一", "status": "completed"}],
+                "merge": false
+            }))
+            .await;
+
+        agent
+            .sync_task_steps_from_todo_write(&serde_json::json!({"todos": [], "merge": true}))
+            .await;
+
+        assert_eq!(
+            agent.state.task_steps,
+            vec!["步骤一"],
+            "merge:true 传空数组不应清空已有任务"
+        );
+        assert_eq!(agent.extract_todo_write_status(), (0, 0, 1, 1));
     }
 
     /// v1.0.322：extract_todo_write_status 只认 todo_write 同步的权威状态，
