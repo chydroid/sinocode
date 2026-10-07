@@ -13170,6 +13170,10 @@ mod session_field_tests {
             parent_session_id: None,
             agent_loop_state: None,
             model,
+            // v1.0.442：SessionData 新增字段。SessionData 未实现 Default（status 等
+            // 字段无默认值），故每次加字段都会在此类字面量构造处编译失败。
+            // 本轮为它补齐；若后续频繁加字段，应给 SessionData 实现 Default。
+            project_root: None,
             interrupt_reason: None,
             context_snapshot: None,
             iteration_count: 0,

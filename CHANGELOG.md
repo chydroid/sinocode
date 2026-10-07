@@ -116,7 +116,41 @@ AMD-free（`developer.amd.com.cn/radeon/api/v1`）与 OpenRouter 均验证可用
   两个空目录；旧 zip 与 procdump 工具移入 `nouse/`。
   `resources/bin/rg.exe` 经核实为 `resolve_bundled_ripgrep` 硬依赖，保留。
 
-#### 七、改进：工具失败诊断
+#### 七、修复：read_file 读目录被误判为「权限不足」导致反复弹权限框
+
+**现象**：模型调用 `read_file` 传了一个**目录**路径（如 `E:/develop/novel_reader/lib`），
+立即弹出权限对话框。用户点「加入白名单」授权后**依然失败**，Agent 重试再弹 ——
+实测一个会话里弹了 8 次，只有 1 个 read_file 真正完成，第 3 次还触发了 Doom Loop。
+
+**根因**：Windows 上 `fs::read` 读目录返回 `EACCES`（errno 13，实测确认），
+被 `is_permission_denied_io` 判定为「权限不足」→ 抛 `PermissionDenied` → 弹权限框。
+
+**关键澄清**：这与沙箱、权限模式**都无关** —— 切到全权模式照样弹。用户观察到的
+「路径在项目根内 / 已切全权 / 白名单无效」三个细节都与根因无关，实际是同一个
+误分类：把「拿目录当文件读」当成了权限问题，于是把用户引向改 ACL / 加白名单，
+而任何授权都不可能让 `fs::read` 成功读一个目录。
+
+**修复**：在读之前用 `is_dir()` 前置判断，报「这是一个目录，不是文件」并顺带
+列出目录内容（模型无需再探一次），同时指引改用 `list_directory` /
+`search_files`。**不再归类为 PermissionDenied**。
+
+回归测试锁死两件事：① 读目录不得抛 `PermissionDenied`；② 真实文件读取不受影响。
+另记录一个必须知道的事实：`is_permission_denied_io` 只看 `ErrorKind`，**分不清**
+「读目录」与「真权限不足」—— 故修复只能在调用侧前置拦截。
+
+#### 八、修复：「加入白名单」默认只放行单个文件导致反复申请
+
+**现象**：点「加入白名单」后，Agent 读同目录的其它文件仍会弹权限框，
+看似白名单功能无效。
+
+**根因**：`ChatPanel.tsx` 的 `suggestedPath` 直接取工具参数里的 `file_path`，
+即**单个文件**。白名单机制本身工作正常（`allow_path` + `E:/dir/**` 目录通配
+均支持），但默认值粒度过细，与用户点「白名单」的意图（免去反复确认）不符。
+
+**修复**：默认值**提升到所在目录通配**（`E:/proj/lib/main.dart` → `E:/proj/lib/**`），
+一次授权覆盖该目录后续所有读写。用户仍可手动改回具体文件或 `*.ext` 后缀匹配。
+
+#### 九、改进：工具失败诊断
 
 - `search_files` 只传 `file_pattern` 时的报错原先笼统称「缺少必需参数 pattern」，
   模型读不懂两者语义差异，实测**连发两次完全相同的错误调用**。现在显式点破

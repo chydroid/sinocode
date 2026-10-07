@@ -187,14 +187,34 @@ async fn boundary_read_file_directory() {
         .execute("read_file", &serde_json::json!({"file_path": "."}))
         .await;
 
-    // 当前实现对目录返回 Err(ExecutionFailed)；关键验证：不 panic
+    // v1.0.442：读目录现在由 `is_dir()` 前置拦截，报「这是目录」而非「权限不足」。
+    //
+    // 【为什么要改这个断言】原断言只认「读取文件 / 拒绝访问 / Access」三组旧文案 ——
+    // 其中「拒绝访问」正是被修掉的错误分类：Windows 上读目录返回 EACCES，
+    // 被误判成权限不足 → 弹权限框，但用户授权后依然失败（读目录本来就不可能成功），
+    // 实测一个会话弹了 8 次。修复后文案改为明确的「这是目录」+ 指引换工具。
+    //
+    // 同时强化为：不得是 PermissionDenied。这条才是本次修复的核心断言 ——
+    // 文案可以再改，但绝不能再把它归类成权限问题。
     match result {
         Ok(res) => assert!(!res.success, "对目录执行 read_file 应失败"),
         Err(e) => {
             let msg = format!("{}", e);
             assert!(
-                msg.contains("读取文件") || msg.contains("拒绝访问") || msg.contains("Access"),
-                "应返回读取失败的错误信息: {}",
+                msg.contains("目录") || msg.contains("读取文件") || msg.contains("Access"),
+                "应返回明确的读取失败信息: {}",
+                msg
+            );
+            assert!(
+                !matches!(e, cncoder_tools::ToolError::PermissionDenied(_)),
+                "读目录不得归类为权限不足 —— 会误导用户改 ACL / 加白名单，\
+                 且任何授权都不可能让 fs::read 成功读一个目录。实际: {}",
+                msg
+            );
+            // 应明确指引可用的替代工具，模型才能自我纠正
+            assert!(
+                msg.contains("list_directory") || msg.contains("search_files"),
+                "应指引改用能用的工具: {}",
                 msg
             );
         }

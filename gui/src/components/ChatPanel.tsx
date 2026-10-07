@@ -1600,6 +1600,14 @@ const PermissionApprovalCard = ({
   const [pathPattern, setPathPattern] = useState("");
 
   // 从首个工具参数里猜出目标路径，作为输入框的默认值
+  // v1.0.442：把建议的单个文件路径**提升为其所在目录的通配**。
+  //
+  // 【为什么要改】此前 suggestedPath 直接取工具参数里的 `file_path`，即单个文件。
+  // 用户点「加入白名单」后只放行了那一个文件，Agent 读下一个文件必然再弹一次 ——
+  // 表现为「点了白名单还在反复申请」，实际是授权粒度太细，不是白名单失效。
+  //
+  // 提升到目录后，一次授权即可覆盖该目录下后续所有读写，符合用户点「白名单」
+  // 的真实意图（免去反复确认）。用户仍可手动改回具体文件或 `*.ext` 后缀匹配。
   const suggestedPath = useMemo(() => {
     for (const tool of item.tools) {
       if (!tool.args) continue;
@@ -1607,7 +1615,19 @@ const PermissionApprovalCard = ({
         const parsed = JSON.parse(tool.args);
         for (const key of ["file_path", "path", "filePath", "cwd"]) {
           const v = parsed?.[key];
-          if (typeof v === "string" && v.trim()) return v.trim();
+          if (typeof v === "string" && v.trim()) {
+            const raw = v.trim();
+            // 已是通配（** 或 *）则原样保留，不做提升
+            if (raw.includes("*")) return raw;
+            const normalized = raw.replace(/\\/g, "/");
+            const lastSlash = normalized.lastIndexOf("/");
+            if (lastSlash <= 0) {
+              // 没有目录部分（如 "foo.txt"）：退回原值，交给用户自己填
+              return raw;
+            }
+            const dir = normalized.slice(0, lastSlash);
+            return `${dir}/**`;
+          }
         }
       } catch {
         // 参数不是合法 JSON（模型偶尔会输出残缺 JSON），忽略即可

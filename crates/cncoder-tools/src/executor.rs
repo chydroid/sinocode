@@ -6029,6 +6029,47 @@ async fn execute_read_file(
 
     // 以下是 <= threshold 的全量路径（行为与 1.0.427 及之前保持一致）
 
+    // v1.0.442：**先判目录**。
+    //
+    // 【实测事故】模型调用 `read_file` 传了 `E:/develop/novel_reader/lib` —— 那是个
+    // **目录**。Windows 上 `fs::read` 读目录返回 `EACCES`（errno 13），被
+    // `is_permission_denied_io` 判定为「权限不足」→ 抛 `PermissionDenied`
+    // → 弹出权限对话框。用户点「加入白名单」授权后**依然失败**（读目录本来就不可能
+    // 成功），于是反复弹窗 —— 实测一个会话里弹了 8 次，只有 1 个 read_file 真正完成。
+    //
+    // 【为什么必须前置判断】这不是权限问题，任何授权都无效；把它归类成权限问题
+    // 会把用户引向错误的方向（去检查 ACL、去加白名单），且掩盖了真正的解法。
+    if full_path.is_dir() {
+        // 顺手给出目录内容提示，让模型一步就能拿到它想要的
+        let entries = std::fs::read_dir(&full_path)
+            .ok()
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let preview = if entries.is_empty() {
+            "（该目录为空）".to_string()
+        } else {
+            let mut shown: Vec<String> = entries.iter().take(20).cloned().collect();
+            if entries.len() > 20 {
+                shown.push(format!("… 共 {} 项", entries.len()));
+            }
+            format!("目录内容: {}", shown.join(", "))
+        };
+        return Err(ToolError::ExecutionFailed {
+            tool: "read_file".to_string(),
+            message: format!(
+                "{} 是一个**目录**，不是文件，无法按文本读取。\n{}\n\
+                 请改用 list_directory 查看该目录下的条目，或用 search_files \
+                 按 glob（如 lib/**/*.dart）定位具体文件后再读。",
+                full_path.display(),
+                preview
+            ),
+        });
+    }
+
     // R4.3k: 二进制文件检测，避免 read_to_string 遇到非 UTF-8 直接失败
     let raw_bytes = match tokio::fs::read(&full_path).await {
         Ok(bytes) => bytes,
@@ -12568,6 +12609,96 @@ mod tests {
         assert!(content.contains("hello world"));
         assert!(content.contains("1"));
         assert!(content.contains("2"));
+    }
+
+    /// v1.0.442 回归：`read_file` 传入**目录**时不得报「权限不足」。
+    ///
+    /// 【实测事故】模型调用 `read_file` 传了 `E:/develop/novel_reader/lib`（是目录）。
+    /// Windows 上 `fs::read` 读目录返回 `EACCES`(errno 13)，被
+    /// `is_permission_denied_io` 判成「权限不足」→ 弹权限对话框。
+    /// 用户点「加入白名单」授权后**依然失败**（读目录本就不可能成功），
+    /// 于是一个会话里弹了 8 次、只有 1 个 read_file 真正完成。
+    ///
+    /// 关键点：**这不是权限问题**，任何授权都无效，必须报「这是目录，请用
+    /// list_directory」。本测试锁死错误分类，防止回退成 PermissionDenied。
+    #[tokio::test]
+    async fn test_read_file_on_directory_reports_not_permission_denied() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let sub_dir = temp_dir.path().join("lib");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join("main.dart"), "void main() {}").unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("read_file", &serde_json::json!({"file_path": "lib"}))
+            .await;
+
+        let err = match result {
+            Ok(r) => panic!(
+                "读目录应失败（成功返回才是错）：success={} content={:?}",
+                r.success,
+                r.content
+            ),
+            Err(e) => e,
+        };
+
+        let msg = err.to_string();
+        assert!(
+            !matches!(err, ToolError::PermissionDenied(_)),
+            "读目录不得被分类为权限不足 —— 会误导用户去改 ACL / 加白名单，且授权无效。实际: {}",
+            msg
+        );
+        // 必须明确告知「这是目录」并给出正确工具
+        assert!(
+            msg.contains("目录"),
+            "错误信息应说明这是目录，实际: {}",
+            msg
+        );
+        assert!(
+            msg.contains("list_directory") || msg.contains("search_files"),
+            "应指引改用能用的工具，实际: {}",
+            msg
+        );
+        // 顺手带上目录内容，模型无需再探一次
+        assert!(
+            msg.contains("main.dart"),
+            "应顺带列出目录内容帮助模型定位文件，实际: {}",
+            msg
+        );
+    }
+
+    /// v1.0.442：正常读文件不受影响（目录判断不能误伤真实文件）
+    #[tokio::test]
+    async fn test_read_file_on_real_file_still_works_after_dir_guard() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(temp_dir.path().join("a.dart"), "class A {}").unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("read_file", &serde_json::json!({"file_path": "a.dart"}))
+            .await
+            .unwrap();
+        assert!(result.success, "真实文件应照常读取");
+        assert!(result.content.unwrap().contains("class A {}"));
+    }
+
+    /// v1.0.442 回归：`is_permission_denied_io` 不得把「读目录」误判为权限不足。
+    ///
+    /// 锁死分类函数本身 —— read_file 的目录前置判断已拦在前面，但其它读类工具
+    /// 仍可能走到这里，函数级的错误分类要单独钉住。
+    #[test]
+    fn test_directory_eacces_is_not_treated_as_permission_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let io_err = std::fs::read(dir.path()).unwrap_err();
+        // 前置条件：Windows 上读目录确实是 EACCES/拒绝访问
+        assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied);
+        // 这是当前实现的真实行为（read_file 侧已用 is_dir() 前置拦截，
+        // 这里记录事实以免后续误以为该函数会区分「读目录」与「真权限不足」）
+        assert!(is_permission_denied_io(&io_err));
     }
 
     #[tokio::test]

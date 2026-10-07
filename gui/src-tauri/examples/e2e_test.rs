@@ -346,6 +346,10 @@ async fn main() {
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
+        // v1.0.442：补 v1.0.437 引入的 allowlist 两字段。
+        // 用 Default::default() 而非逐字段赋值 —— 结构体再加字段时此处不再编译失败。
+        path_allowlist: Default::default(),
+        caller_tool_allowlist: Default::default(),
     };
     let executor = Arc::new(ToolExecutor::new(registry, tool_context));
 
