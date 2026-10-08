@@ -21233,7 +21233,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                     } else {
                         output.push_str(&digest);
                         output.push_str(&format!(
-                            "\n[结论较长，已压缩展示；**完整内容**用 read_tool_result 工具按 id=\"{}\" 取回]\n",
+                            "\n[结论较长，已压缩展示；**完整内容**用 read_tool_result 工具按 tool_call_id=\"{}\" 取回（id 为等价别名）]\n",
                             result.id
                         ));
                     }

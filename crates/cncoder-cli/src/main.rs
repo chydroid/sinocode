@@ -849,7 +849,7 @@ impl ReplSession {
         manager.set_progress_callback(Some(Arc::new(|ev| {
             let mark = if ev.success { "✓" } else { "✗" };
             tracing::info!(
-                "[并行子代理] {}/{} {} {} 完成（{} 轮/ {}ms，完整结论可用 read_tool_result 按 id={} 取回）",
+                "[并行子代理] {}/{} {} {} 完成（{} 轮/ {}ms，完整结论可用 read_tool_result 按 tool_call_id={} 取回）",
                 ev.completed,
                 ev.total,
                 ev.name,

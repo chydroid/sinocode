@@ -716,13 +716,16 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "tool_call_id": {"type": "string", "description": "工具调用 ID（截断提示中给出）"},
+                    "tool_call_id": {"type": "string", "description": "标识符：工具调用 ID，或子代理结论的 UUID（截断/压缩提示中给出）"},
+                    "id": {"type": "string", "description": "tool_call_id 的等价别名（子代理结论提示写作 id=\"...\"，二者可互换）"},
                     "page": {"type": "integer", "description": "页码（0-based，默认 0）", "default": 0},
                     "page_size": {"type": "integer", "description": "每页字符数（默认 4000，范围 200-20000）", "default": 4000}
                 },
-                "required": ["tool_call_id"]
+                // 不硬性要求 tool_call_id：可由等价别名 id 提供（见上）。
+                // 二者至少给其一，缺失时由 execute_read_tool_result 返回可读错误。
+                "required": []
             }))
-            .with_system_prompt_snippet("工具输出被截断时，按 tool_call_id 分页取回完整结果")
+            .with_system_prompt_snippet("工具输出被截断/子代理结论被压缩时，按 tool_call_id（或别名 id）分页取回完整结果")
             .with_usage_guidelines([
                 "仅当结果出现截断提示（[工具输出已被截断]/[完整结果已暂存...]/[重复工具结果已省略...]）时用，常规结果勿推测性调用",
                 "页码超范围会返回提示，减小 page 或核对 tool_call_id"

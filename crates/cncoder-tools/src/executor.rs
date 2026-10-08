@@ -4244,7 +4244,31 @@ async fn execute_read_tool_result(
     args: &serde_json::Value,
     _context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let tool_call_id = get_string_arg(args, "tool_call_id")?;
+    // v1.0.445 修复：兼容 `id` 别名。
+    //
+    // 背景：子代理的单条结论以**自身 UUID** 为键写入 tool_result_store
+    // （subagent.rs: store_result(&id, &result.output)），而父代理收到的子代理结论
+    // 取回提示写的是「用 read_tool_result 工具按 id=\"<uuid>\" 取回」。但本工具的参数名
+    // 是 `tool_call_id`，schema 又（Strict 模式强制）`additionalProperties:false` ——
+    // 模型照提示传 `id` 会被参数校验直接拒掉。2026-10-08 会话实证：模型连发 4 次
+    // `read_tool_result({"id": "<uuid>"})` 全部失败（"tool_call_id is a required property"），
+    // 于是「子代理结论完成即落盘、可随时取回」这条等效回流链路**完全走不通**。
+    //
+    // store 本身只按字符串键索引（tool_call_id 只是历史命名），故直接接受 `id` 别名即可，
+    // 与 tool_call_id 完全等价，且向后兼容既有调用。
+    let tool_call_id = match get_string_arg(args, "tool_call_id")
+        .or_else(|_| get_string_arg(args, "id"))
+    {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(ToolExecutionResult::failure(
+                "read_tool_result",
+                "缺少参数：请提供 tool_call_id（或等价别名 id）—— 即截断/压缩提示中给出的\
+                 标识符（工具调用 ID，或子代理结论的 UUID）。"
+                    .to_string(),
+            ));
+        }
+    };
     let page = get_optional_u64_arg(args, "page").unwrap_or(0) as usize;
     let page_size = get_optional_u64_arg(args, "page_size").unwrap_or(4000) as usize;
     let page_size = page_size.clamp(200, 20_000);
@@ -17328,6 +17352,70 @@ fn beta() {
             failure
         );
     }
+
+    /// 回归（2026-10-08 会话实证）：`read_tool_result` 必须接受 `id` 别名。
+    ///
+    /// 子代理的单条结论以**自身 UUID** 为键落盘（`store_result(&id, ..)`），
+    /// 父代理收到的取回提示写的是「按 id="<uuid>" 取回」。但本工具参数名是
+    /// `tool_call_id`，schema 又强制 `additionalProperties:false` —— 模型照提示传
+    /// `id` 会被参数校验直接拒掉。实测模型连发 4 次 `{"id": "<uuid>"}` 全部失败
+    /// （"tool_call_id is a required property"），「子代理结论完成即落盘可随时取回」
+    /// 这条等效回流链路完全走不通。
+    ///
+    /// 本测试锁定：① `id` 能取回；② `tool_call_id` 仍能用（向后兼容）；
+    /// ③ 二者都不给时给出可读错误（而非 panic 或 schema 硬拒）。
+    #[tokio::test]
+    async fn test_read_tool_result_accepts_id_alias() {
+        let registry = Arc::new(ToolRegistry::default());
+        let executor =
+            ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+
+        // 用 UUID 形状的键存一条结果，模拟子代理结论落盘
+        let uuid_like = "3f2a1b4c-5d6e-7f80-9a1b-2c3d4e5f6071";
+        crate::tool_result_store::store_result(uuid_like, "SUBAGENT-FULL-CONCLUSION-MARKER");
+
+        // ① 关键回归：只给 `id`（复现会话里失败 4 次的调用形态）必须成功
+        let via_id = executor
+            .execute("read_tool_result", &serde_json::json!({"id": uuid_like}))
+            .await
+            .unwrap();
+        assert!(via_id.success, "按 id 取回应成功: {:?}", via_id.error);
+        assert!(
+            via_id
+                .content
+                .unwrap_or_default()
+                .contains("SUBAGENT-FULL-CONCLUSION-MARKER"),
+            "按 id 别名应能取回完整结论"
+        );
+
+        // ② 向后兼容：`tool_call_id` 仍然可用
+        let via_tcid = executor
+            .execute(
+                "read_tool_result",
+                &serde_json::json!({"tool_call_id": uuid_like}),
+            )
+            .await
+            .unwrap();
+        assert!(via_tcid.success, "按 tool_call_id 取回仍应成功");
+
+        // ③ 两者都不给 → 可读失败（而非 schema 硬拒/panic）
+        let neither = executor
+            .execute("read_tool_result", &serde_json::json!({}))
+            .await;
+        match neither {
+            Ok(r) => {
+                assert!(!r.success, "缺参数应返回失败结果");
+                let msg = r.error.unwrap_or_default();
+                assert!(
+                    msg.contains("tool_call_id") && msg.contains("id"),
+                    "错误应同时点明 tool_call_id 与别名 id: {}",
+                    msg
+                );
+            }
+            Err(e) => panic!("缺参数应返回可读的 Ok(失败结果)，而非 Err: {:?}", e),
+        }
+    }
+
 /// 回归 C：offset 超出文件末尾时，不得谎报规模、也不得谎称「空文件」
 ///
 /// # 这条测试在防什么
