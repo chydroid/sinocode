@@ -179,11 +179,13 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
             tool_name,
             result,
             is_error,
+            async_pending,
         } => serde_json::json!({
             "type": "tool_executed",
             "tool_name": tool_name,
             "result": result,
             "is_error": is_error,
+            "async_pending": async_pending,
         }),
         AgentStreamEvent::ApprovalRequired { tools } => serde_json::json!({
             "type": "approval_required",

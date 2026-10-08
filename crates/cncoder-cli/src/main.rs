@@ -1745,10 +1745,33 @@ impl ReplSession {
                             );
                         }
                     }
-                    AgentStreamEvent::ToolExecuted { tool_name, result, is_error } => {
+                    AgentStreamEvent::ToolExecuted {
+                        tool_name,
+                        result,
+                        is_error,
+                        async_pending,
+                    } => {
                         // v1.0.384：run_single 路径现在同时发 ToolCallFinished，
                         // 失败原因统一由 Finished 分支打印一次，此处错误时不再重复输出。
-                        if !is_error {
+                        //
+                        // v1.0.447：异步工具的**占位**结果不能报成「执行完成」——
+                        // 它只是「已派出后台任务」，真正的结果会在完成时再发一条。
+                        if async_pending {
+                            let first_line: String = result
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .trim_end()
+                                .chars()
+                                .take(200)
+                                .collect();
+                            println!(
+                                "\n\x1b[2m[⏳ 已转入后台] {tool_name} 正在后台运行，完成后自动回填结果\x1b[0m"
+                            );
+                            if !first_line.is_empty() {
+                                println!("\x1b[90m  │ {}\x1b[0m", first_line);
+                            }
+                        } else if !is_error {
                             let total_chars = result.chars().count();
                             // 仅展示结果"第一行 + 字符数统计"（首行截断到 200 字符，UTF-8 安全）
                             let first_line: String = result

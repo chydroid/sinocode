@@ -996,6 +996,13 @@ pub enum AgentStreamEvent {
         result: String,
         /// 是否错误
         is_error: bool,
+        /// 该结果是否只是**后台任务的占位说明**（v1.0.447）。
+        ///
+        /// 异步工具在派发时就会发一条 ToolExecuted，内容形如「已派出 N 个子代理
+        /// 并行执行…结果会自动回填」。观察者（CLI）据此区分「刚派出去」与
+        /// 「真的跑完了」——此前 CLI 会在派发瞬间打印「[✅ 成功] xxx 执行完成」，
+        /// 与紧随其后的「已派出…」自相矛盾。
+        async_pending: bool,
     },
 
     /// 上下文压缩
@@ -17204,7 +17211,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
     /// 清理，它们的占位 tool_result 会带着一句「结果会在完成后自动回填」被留在
     /// 历史里，而回填永远不会发生。
     async fn settle_all_async_tools(&mut self, reason: &str) {
-        if self.async_tools.is_empty() {
+        if !self.has_pending_async_tools() {
             return;
         }
         self.abandon_async_tools(reason).await;
@@ -17268,6 +17275,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 tool_name: c.tool_name.clone(),
                 result: text.clone(),
                 is_error: !c.outcome.success,
+                async_pending: false,
             })
             .await;
 
@@ -17441,6 +17449,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                             tool_name: tool_name.to_string(),
                             result: text,
                             is_error: false,
+                            async_pending: true,
                         })
                         .await;
                     return FinalizeOutcome::Continue;
@@ -22287,6 +22296,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                                         tool_name: tool_name.clone(),
                                         result: text.clone(),
                                         is_error: false,
+                                        async_pending: true,
                                     })
                                     .await;
                                 self.messages.push(ChatMessage::tool_result(&tc.id, &text));
@@ -22376,6 +22386,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                                     tool_name: tool_name.clone(),
                                     result: result_content.clone(),
                                     is_error: !exec_result.success,
+                                    async_pending: false,
                                 })
                                 .await;
 
@@ -22466,6 +22477,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                                     tool_name: tool_name.clone(),
                                     result: err_content.clone(),
                                     is_error: true,
+                                    async_pending: false,
                                 })
                                 .await;
 

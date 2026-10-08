@@ -25,7 +25,7 @@
    会让模型误以为拿到了结论。现在区分 `完成 / 失败 / 未完成即放弃` 三种措辞，
    非成功时改用「请换一种可行方式重新获取」而非「不要重复派发」。
 
-另有两处改进：
+另有三处改进：
 
 - `apply_async_completion` 的事件从 `try_send` 改为 `send().await`。`event_tx`
   是有界通道，队列满时 `try_send` 会静默丢弃 `ToolCallFinished`，而占位阶段
@@ -34,6 +34,10 @@
   在「只有进度推进」时也返回 true，避免长时间分批返回的子代理被
   「产出感知超时」误判为卡死。顺带删掉 `maybe_spawn_background_watch` 上
   重复残留的一段旧文档注释。
+- `AgentStreamEvent::ToolExecuted` 新增 `async_pending` 标记：CLI 在派发瞬间
+  原本打印「**[✅ 成功] run_subagents_parallel 执行完成**」，紧接着又打印
+  「已派出 N 个子代理」——自相矛盾。现在占位阶段打印
+  「`[⏳ 已转入后台] … 完成后自动回填结果`」，真的跑完才打印「执行完成」。
 
 ### 验证
 
