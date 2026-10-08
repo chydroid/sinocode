@@ -72,73 +72,53 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-修复 `run_command` 频繁中断：命令超时不再被硬杀，转入后台继续执行，并每 60 秒自动轮询。
+修复子代理结论**取不回**的断链 bug：`read_tool_result` 此前只收 `tool_call_id`，
+而取回索引提示让模型传 `id`，4 份子代理完整结论在一次真实会话里全部丢失。
 
-### 一、真正的根因：时限判定此前几乎从未生效
+### 一、会话实证
 
-排查发现，三条时限判定（用户 `timeout_ms` / `MAX_FOREGROUND_WALL` / 空闲超时）
-都写在 `execute_run_command_streaming` 的 `select!` 里一个 `sleep(1s)` 分支中。
+对 2026-10-08 20:48 的会话（9704 条事件）做子代理执行链路复查：
 
-**`select!` 每轮循环都会重建所有分支的 future** —— 别的分支（最常见：stdout 读到一行）
-一旦先完成，那个 `sleep(1s)` future 就被 drop，**1 秒计时归零重来**。于是对
-**持续输出**的命令（编译进度条、带进度条的测试、ping），该分支永远等不满 1 秒：
+- 该会话调用 `run_subagents_parallel` 两次：第一次因模型漏传 `tasks` 被参数校验拒绝；
+  第二次成功，但 `duration_ms=299908` —— 整批**阻塞主流程整整 5 分钟**。
+- 批结束后返回 `[SUBAGENT_BATCH]`，每份结论压缩为「摘要 + 一行取回索引」。
+- **真 bug**：模型随即连发 **4 次 `read_tool_result({"id": "<uuid>"})` 全部失败**，
+  报错 `'tool_call_id' is a required property`，4 份完整结论**一份都没取回**。
 
-- `user_timeout` 到期不触发
-- `MAX_FOREGROUND_WALL = 600` 同样形同虚设
-- 只有空闲超时碰巧能用（空闲时本就没输出，sleep 能跑满）
+### 二、现状核对（用户提出的两项要求）
 
-实测证据（每秒输出一行的循环 + `timeout_ms: 500`）：
-
-| | 耗时 | background_id |
+| 要求 | 状态 | 依据 |
 | --- | --- | --- |
-| 修复前 | 跑满 **30.16 秒**才返回 | `None`（时限完全没触发） |
-| 修复后 | **517 毫秒**返回 | `Some(1)`，进程仍存活 |
+| ① 子代理派出后要看到执行进度 | **已实现** | `SubagentStep`（运行期每轮一条）+ `SubagentProgress`（每份完成即上报、持久化）；采集循环 `join_next()` 逐个完成即 emit，不在批末统一发 |
+| ② 谁先完成就先把结果反馈给主流程 | **协议受限，按等效实现落地** | 单次 `tool_call` 的 `tool_result` 只能是单条消息；现以「每份结论完成即写 `tool_result_store`（键=子代理 UUID）+ 父层给取回索引」等效实现，本版修好其最后一环 |
 
-**修复**：三条判定全部移入**已存在的 100ms `tick` 分支** —— `tokio::time::interval`
-跨循环累积计时，不受 select 分支抖动影响。
+### 三、修复内容
 
-### 二、超时语义：硬杀 → 移交后台
+- `executor.rs`：`execute_read_tool_result` 现接受 `tool_call_id` **或** `id`
+  （二者等价、向后兼容）；两者都缺时返回可读错误，而非被 schema 硬拒。
+- `registry.rs`：schema 增加 `id` 属性、移除 `required: ["tool_call_id"]`，
+  描述点明「工具调用 ID 或子代理结论 UUID」。
+- `agent.rs` / CLI `main.rs`：取回提示统一为 `tool_call_id=...（id 为等价别名）`，
+  从源头消除「提示里的参数名 ≠ 工具参数名」的错配。
+- 新增回归测试 `test_read_tool_result_accepts_id_alias`，覆盖：
+  `id` 可取回 / `tool_call_id` 仍可用 / 两者都缺给出可读错误。
+  **已做有效性验证**：临时退回别名实现后精确失败于「按 id 取回应成功」，恢复后通过。
 
-| 层 | 修复前 | 修复后 |
-| --- | --- | --- |
-| 用户显式 `timeout_ms` | **`terminate_tree()` 硬杀整棵进程树** | 移交后台，进程继续跑 |
-| 非流式默认超时 | 生产 `command_timeout_secs=120` 偏短 | 下限抬到 **180 秒** |
-| `MAX_FOREGROUND_WALL` | 600 秒 | **180 秒** |
-
-- 模型显式传 `timeout_ms` 后被硬杀，只看到「命令执行超时，已终止」，无法得知命令其实
-  已跑完 99% —— 这是用户感知「经常中断」的直接来源。
-- `MAX_FOREGROUND_WALL` 原为 600 秒，意味着持续输出的长命令要占住 agent 整整 10 分钟
-  才转背景，期间用户无法插话、agent 无法推进下一步。
-- 非流式路径走 `spawn_blocking` 无法中途移交，故只抬高其默认下限；模型显式传值仍按
-  其本意生效，不被改写。
-
-### 三、轮询 120s → 60s，且结束不再静默
-
-- 看护任务间隔 **120s → 60s**；静默容忍 5 → **10** 次（间隔减半但总时长仍约 10 分钟，
-  判定标准不变）。
-- **进程结束时主动推送退出码 + 输出尾部**（原为静默 return，用户无从判断命令成功还是
-  失败）。与「不中断」配套：既然不终止，就得让用户看得见最终结果。确属卡死才 kill。
-- 提示语改为「进程未被终止，仍在继续运行」+「每 60 秒自动检查一次」，避免模型误以为
-  命令已死而重复发起同一个命令。
-
-### 四、工具 schema 同步
-
-`run_command` 的 `timeout_ms` 描述原为「超时毫秒」，容易被模型理解为「到点就杀」。
-改为明确说明这是「等多久后转后台而非杀掉」，并建议长任务省略或设大。
-
-### 验证
+### 四、验证
 
 | 项 | 结果 |
 | --- | --- |
-| `cargo test -p cncoder-tools --lib` | **526 passed / 0 failed** |
-| `cargo test -p cncoder-tools --tests` | **39 passed / 0 failed**（9+10+20） |
+| `cargo test -p cncoder-tools --lib` | **527 passed / 0 failed** |
+| `cargo test -p cncoder-tools --tests` | **67 passed / 0 failed**（9+10+20+6+5+8+2） |
 | `cargo test -p cncoder-core --lib` | **2005 passed / 0 failed** |
 | `cargo test -p cncoder-core --test integration` | **59 passed / 0 failed** |
 
-新增 3 条回归测试，其中主测试**已做有效性验证**：把修复临时退回硬杀实现后精确失败于
-「期望提示转入后台执行，实际: 命令退出码: 1」，恢复后 3/3 稳定通过。
-测试素材用**纯计算的每秒输出一行循环**而非 `ping` —— `ping` 依赖 ICMP，沙箱/容器内
-可能立刻退化为退出码 1，使测试随机失败。
+### 五、已知上限与下一步
+
+`run_subagents_parallel` 仍会阻塞到整批结束才返回汇总 —— 主流程会被最慢的那个
+子代理拖住。彻底解决需要「异步 tool result」：工具先返回占位结果、主循环立即继续，
+后台任务完成时把同一条 `tool_result` 就地回填。方案已入档
+（`docs/plan-async-tool-result.md`），将在后续版本实施。
 """
 
 

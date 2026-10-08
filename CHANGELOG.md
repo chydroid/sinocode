@@ -1,3 +1,53 @@
+## [1.0.446] — 2026-10-08
+
+### 真异步 tool result：主流程不再被最慢的子代理阻塞
+
+`run_subagents_parallel` 此前 `await` 到整批结束才返回（会话实测 `duration_ms=299908`，
+主流程冻结约 5 分钟）。本版改为「**占位 + 回填**」，在不触碰 provider 协议的前提下
+做到「结果一好就进上下文」。
+
+#### 一、为什么以前做不到
+
+OpenAI 兼容协议下，assistant 的一条 `tool_call` 只能对应**一条** `role=tool` 消息，
+无法把结果拆成多条先后发给模型。但**那条消息的内容可以随时改写** —— 这就是本版的
+立足点：
+
+1. 工具立刻返回带 `AsyncPending` 标记的占位结果，主循环马上继续（模型去做别的事）；
+2. 后台任务完成时，把**同一条** tool_result 的内容就地替换为真实结果，
+   并攒一行提醒注入下一轮 prompt。
+
+#### 二、落地范围
+
+| 场景 | 改动 |
+| --- | --- |
+| `run_subagents_parallel` | 整批移入后台任务，工具立即返回；批完成时回填完整聚合结果 |
+| 批内单个子代理完成 | 通过进度通道就地刷新为「已完成 k/N + 各自结论首行」，**谁先完成谁先可见** |
+| 后台 `run_command` | 结果（退出码 + 输出尾部）回填到该次调用 —— 此前只进 GUI 事件，模型无从知晓成败 |
+| 本轮收尾 | 仍有阻塞型后台任务时有界等待再收尾；后台长期命令登记为 `blocking=false`，永不卡住收尾 |
+
+#### 三、新增模块与关键点
+
+- 新增 `crates/cncoder-core/src/async_tool.rs`：`AsyncToolRegistry`（登记 / 轮询 /
+  收尾等待 / 放弃）、`AsyncToolOutcome`、`AsyncProgressItem`；任务带有
+  `max_wait` 与 `blocking` 两个约束，保证**有界**。
+- `ToolExecutionResult` 新增 `async_pending: Option<AsyncPending>` 与
+  `with_async_pending()`（全仓 literal 构造仅 5 处，改动面极小）。
+- `finalize_tool_call` 是唯一收口点：占位阶段只落地占位文本与 GUI 结果，
+  **不发** `ToolCallFinished`（前端卡片保持"运行中"），完成时再发真实耗时与正文。
+- 取消 / 收尾放弃时把占位改写成可读说明，绝不给模型留一句「后台执行中」。
+
+#### 四、测试
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo test -p cncoder-core --lib` | **2016 passed / 0 failed** |
+| `cargo test -p cncoder-tools --lib` | **528 passed / 0 failed** |
+| `cargo test -p cncoder-core --test integration` | **59 passed / 0 failed** |
+
+新增 9 条测试，主链路两条**已做有效性验证**：
+- 去掉回填 → 精确失败于「占位内容应被真实结果替换，实际: 占位：后台执行中」；
+- 去掉进度吸收 → 精确失败于「整批未结束也应先看到已完成的 1 个」。
+
 ## [1.0.445] — 2026-10-08
 
 ### 子代理结论取回链路修复：打通 read_tool_result 最后一环

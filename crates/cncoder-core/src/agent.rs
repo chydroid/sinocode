@@ -2008,6 +2008,36 @@ fn should_inject_parallel_hint(
 /// 这类任务（全面检查/审查/排查/审计整个项目…）天然可按区域拆成多个互不重叠的子任务
 /// 并行执行，但措辞上只有"一件事"，模型容易退化成自己逐个文件顺序读。
 /// 判定需要同时命中"范围词"与"动作词"，避免把单文件小改动也误判成宽泛任务。
+/// 并行子代理批次的**后台任务体**（v1.0.446）
+///
+/// 由 `AgentLoop::execute_subagents_parallel_tool` 登记为异步工具任务，
+/// 在后台跑完整批子代理，产出聚合文本与 token 明细，交回主循环回填。
+///
+/// 刻意写成自由函数（不持有 `&self`）：tokio 任务要求 `'static`，
+/// 借用 AgentLoop 会把整条主循环拖进后台任务的生命周期。
+async fn collect_subagent_batch(
+    manager: std::sync::Arc<crate::subagent::SubagentManager>,
+    router: Option<ModelRouter>,
+    configs: Vec<(crate::subagent::SubagentConfig, String)>,
+    descriptions: Vec<String>,
+) -> crate::async_tool::AsyncToolOutcome {
+    let started = std::time::Instant::now();
+    match manager.execute_parallel_with_router(configs, router).await {
+        Ok(results) => {
+            let (text, input, output) =
+                AgentLoop::build_subagent_batch_text(&results, &descriptions);
+            crate::async_tool::AsyncToolOutcome::success(text)
+                .with_elapsed_ms(started.elapsed().as_millis() as u64)
+                .with_tokens(input, output)
+        }
+        Err(e) => crate::async_tool::AsyncToolOutcome::failure(format!(
+            "并行子代理执行错误: {}",
+            e
+        ))
+        .with_elapsed_ms(started.elapsed().as_millis() as u64),
+    }
+}
+
 fn is_broad_decomposable_task(user_message: &str) -> bool {
     /// 范围词：表明任务覆盖整个项目/多个模块，而非单个文件
     const SCOPE_WORDS: &[&str] = &[
@@ -3302,6 +3332,31 @@ pub struct AgentLoop {
     /// 旧句柄先 abort 再替换，避免重复 watchdog。
     mcp_watchdog_handles: Vec<tokio::task::JoinHandle<()>>,
 
+    /// 异步工具（后台任务）登记表。
+    ///
+    /// 工具返回带 `async_pending` 标记的结果时在此登记，主循环继续推进；
+    /// 后台任务完成时把同一条 tool_result 的内容就地回填。
+    /// 详见 `crate::async_tool` 与 `docs/plan-async-tool-result.md`。
+    async_tools: crate::async_tool::AsyncToolRegistry,
+
+    /// 待注入下一轮 prompt 的「后台任务完成提醒」。
+    ///
+    /// 后台任务完成时模型可能已经说完话或在做别的事，仅改写 tool_result
+    /// 不足以让它注意到；这里攒一行提醒，由 `step_build_prompt` 统一注入。
+    async_nudges: Vec<String>,
+
+    /// 异步任务的内部进度回报通道（并行子代理「谁先完成谁先反馈」）。
+    ///
+    /// 子代理进度回调在后台任务里运行，拿不到 `&self`，故通过此通道把
+    /// 「某个子代理完成了 + 结论首行」送回主循环，由 `poll_async_tools`
+    /// 就地刷新对应 tool_result —— 模型不必等整批结束就能看到先完成的部分。
+    async_progress_tx: Option<
+        tokio::sync::mpsc::UnboundedSender<crate::async_tool::AsyncProgressMsg>,
+    >,
+    async_progress_rx: Option<
+        tokio::sync::mpsc::UnboundedReceiver<crate::async_tool::AsyncProgressMsg>,
+    >,
+
     /// 沙箱守卫（可选，借鉴 jcode `Registry::execute` 单一拦截入口设计）
     ///
     /// 借鉴 jcode 的 `pre_tool` gate 模式：在 agent loop 的工具执行路径中
@@ -3837,6 +3892,10 @@ impl AgentLoop {
 
         info!("Agent Loop 初始化完成，配置: {:?}", config);
 
+        // 异步任务内部进度回报通道（并行子代理：批内谁先完成谁先回报）
+        let (async_progress_tx, async_progress_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::async_tool::AsyncProgressMsg>();
+
         let extended_thinking = config.extended_thinking.clone();
 
         // 若配置了 goal_judge_model，创建 Goal Gate 的 LLM Judge 评估器
@@ -3964,6 +4023,10 @@ impl AgentLoop {
             watched_backgrounds: std::collections::HashSet::new(),
             goal_evaluator,
             mcp_watchdog_handles: Vec::new(),
+            async_tools: crate::async_tool::AsyncToolRegistry::new(),
+            async_nudges: Vec::new(),
+            async_progress_tx: Some(async_progress_tx),
+            async_progress_rx: Some(async_progress_rx),
             sandbox_guard: None,
             locked_tools: None,
             mcp_late_register_resolved: false,
@@ -9315,6 +9378,14 @@ impl AgentLoop {
             // 避免模型跨多次正常推理的累积时间误触发超时。
             let mut last_content_instant = std::time::Instant::now();
 
+            // ── 异步工具结果回收（非阻塞）──────────────────────────────────
+            // 后台任务（并行子代理批次 / 后台命令）完成即在此就地回填到对应
+            // tool_result；下一轮推理自然带上完整结果。有回收说明「有产出」，
+            // 必须刷新产出感知基准，否则长时间后台任务会被误判为模型卡死。
+            if self.poll_async_tools().await {
+                last_activity_instant = std::time::Instant::now();
+            }
+
             // QueuedMessages: 迭代边界消费用户补充消息（steering），
             // 在每次推理前注入，确保非工具路径也能及时响应用户运行中发送的消息。
             self.drain_steering_queue().await;
@@ -9322,6 +9393,8 @@ impl AgentLoop {
             // E4: 取消令牌检查 — 允许外部优雅取消推理循环（GUI send_message 队列场景）
             if self.cancellation_token.is_cancelled() {
                 info!("收到取消信号，终止 run 循环");
+                // 后台任务已在飞，占位结果必须改成可读说明，不能停在「后台执行中」
+                self.abandon_async_tools("用户已取消任务");
                 let _ = self
                     .event_tx
                     .send(AgentStreamEvent::Error("推理已被用户取消".to_string()))
@@ -9988,6 +10061,49 @@ impl AgentLoop {
                             continue;
                         }
                     }
+
+                    // ── 收尾前等待后台任务（异步 tool result 的兜底）──────────
+                    // 模型已给出最终回复，但还有后台任务在飞（并行子代理 / 后台命令）。
+                    // 此时若直接收尾，那些产出会被静默丢弃 —— 正是此前「子代理白跑」
+                    // 的另一半成因。这里做**有界**等待：等到一个完成或最近 deadline
+                    // 到期；拿到结果就回填并重入主循环，让模型基于真实结果继续。
+                    //
+                    // 有界性由两层保证：任务自身的 max_wait（默认 600s）与这里的
+                    // 剩余总超时窗口；且每轮等待后任务必然从登记表移除（完成或放弃），
+                    // 所以不会形成无限循环。
+                    if self.has_blocking_async_tools() {
+                        let remaining_budget = self
+                            .config
+                            .agent_timeout_secs
+                            .saturating_sub(last_activity_instant.elapsed().as_secs());
+                        let hard_cap = std::time::Duration::from_secs(
+                            remaining_budget.min(crate::async_tool::ASYNC_TOOL_MAX_WAIT_SECS),
+                        );
+                        if hard_cap > std::time::Duration::ZERO {
+                            info!(
+                                "收尾前等待后台任务：{} 个在飞（{}），上限 {}s",
+                                self.async_tools.len(),
+                                self.async_tools.pending_labels().join("、"),
+                                hard_cap.as_secs()
+                            );
+                            let got = self.wait_async_tools_at_settlement(hard_cap).await;
+                            if got {
+                                // 结果已回填并攒好提醒；回到主循环让模型继续处理
+                                last_activity_instant = std::time::Instant::now();
+                                self.handle_event(AgentEvent::UserMessage(
+                                    "后台任务已有结果返回，请继续。".to_string(),
+                                ))
+                                .await?;
+                                continue;
+                            }
+                        }
+                        // 拿不到结果（已超时 / 预算耗尽）→ 放弃剩余任务，
+                        // 把占位结果改写成可读说明，绝不给模型留一句「后台执行中」。
+                        if self.has_pending_async_tools() {
+                            self.abandon_async_tools("任务已收尾，不再等待后台任务");
+                        }
+                    }
+
                     // Responding 状态下自动转换到 Idle
                     if let Err(e) = self.handle_event(AgentEvent::FinalResponse).await {
                         let msg = format!("{}", e);
@@ -10581,6 +10697,15 @@ impl AgentLoop {
     /// 检查是否需要压缩，然后推进到推理状态。
     async fn step_build_prompt(&mut self) -> CoreResult<()> {
         trace!("步骤: 构建 Prompt");
+
+        // ── 注入后台任务完成提醒 ────────────────────────────────────────
+        // 异步工具的结果已就地回填到对应 tool_result，但模型可能正忙着别的
+        // 事、未必注意到；这里补一行提醒，明确「结果已到达 + 不要重复派发」。
+        let nudges = self.take_async_nudges();
+        if !nudges.is_empty() {
+            let notice = nudges.join("\n");
+            self.messages.push(ChatMessage::user(notice));
+        }
 
         // 调试日志：记录构建 Prompt 时的状态
         {
@@ -16733,9 +16858,23 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
     /// 进展则 kill 进程树并向 GUI（event_tx + event_bus）发布可见错误，避免真卡死
     /// 无限等待。进程正常结束时会主动推送退出码与输出尾部。
     /// 同一 id 只在同一 agent 运行期内 watch 一次。
+    /// 若工具执行结果携带后台 ID，把「等它跑完」登记为**异步工具任务**。
+    ///
+    /// 被"前台超时/空闲超时自动转后台"（见 executor.rs）的 `run_command` 返回
+    /// `background_id=Some(id)`。这里把后台看护登记成异步工具任务：
+    /// 每 60s 轮询后台进程输出，有进展重置计数继续等；连续 10 次（10×60s）无
+    /// 任何进展则 kill 进程树并向 GUI 发布可见错误。进程结束时，把「退出码 +
+    /// 输出尾部」**回填到该次调用的 tool_result** —— v1.0.446 之前这段结果
+    /// 只进 GUI 事件，模型永远不知道后台命令成功还是失败（注册表里自 v1.0.439
+    /// 起已无任何可查询后台输出的工具，结论根本无处可取）。
+    ///
+    /// 登记为 `blocking = false`：后台命令可能是长期服务（dev server 之类），
+    /// 不能因为它没退出就卡住整轮收尾；只要在收尾前跑完，结果照样回填。
+    /// 同一 id 只在同一 agent 运行期内 watch 一次。
     fn maybe_spawn_background_watch(
         &mut self,
-        exec_result: &cncoder_tools::types::ToolExecutionResult,
+        tc: &ToolCall,
+        exec_result: &mut cncoder_tools::types::ToolExecutionResult,
     ) {
         let Some(bg_id) = exec_result.background_id else {
             return;
@@ -16758,15 +16897,33 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         // 初始输出长度以返回内容为准（ToolExecutionResult 不保留 stdout/stderr，
         // 后台看护以"返回内容长度"为基线，后续步进看后台缓冲增长）。
         let initial_len = exec_result.content.as_ref().map(|s| s.len()).unwrap_or(0);
-        tokio::spawn(Self::watch_background_process(
-            executor,
-            event_tx,
-            session_id,
-            bg_id,
-            command,
-            initial_len,
-        ));
+        let label = format!("后台命令 #{}", bg_id);
+        self.register_async_tool(
+            crate::async_tool::AsyncTaskMeta {
+                call_id: tc.id.clone(),
+                tool_name: tc.function.name.clone(),
+                label: label.clone(),
+                max_wait_secs: crate::async_tool::ASYNC_TOOL_MAX_WAIT_SECS,
+                total: 0,
+                blocking: false,
+            },
+            Self::watch_background_process(
+                executor,
+                event_tx,
+                session_id,
+                bg_id,
+                command,
+                initial_len,
+            ),
+        );
+        // 标记本次调用为异步：占位结果先落地，真实结果由看护完成时回填。
+        exec_result.async_pending = Some(cncoder_tools::types::AsyncPending {
+            task_id: bg_id.to_string(),
+            label,
+            max_wait_secs: 0,
+        });
     }
+
 
     /// 后台进程看护轮询任务（每 60 秒）。
     ///
@@ -16785,7 +16942,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         bg_id: u64,
         command: String,
         initial_output_len: usize,
-    ) {
+    ) -> crate::async_tool::AsyncToolOutcome {
         /// 轮询间隔（秒）：与用户约定的 60s 对齐。
         const POLL_INTERVAL_SECS: u64 = 60;
         /// 连续无输出增长多少次判定卡死（10 × 60s = 10 分钟）。
@@ -16805,7 +16962,10 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 Err(_) => {
                     // 后台 id 已不存在（已清理/被外部 kill），无需再看护
                     tracing::debug!("后台看护：后台进程 {} 已不存在，退出看护", bg_id);
-                    return;
+                    return crate::async_tool::AsyncToolOutcome::failure(format!(
+                        "后台进程 #{} 已不存在（已被清理或被外部终止）",
+                        bg_id
+                    ));
                 }
             };
 
@@ -16848,7 +17008,11 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                     crate::event_bus::publish_error(sid, "background_watchdog", &msg);
                 }
                 tracing::info!("后台看护：进程 {} 已结束（exit={:?}）", bg_id, info.exit_code);
-                return;
+                // v1.0.446：结果回填给模型（此前只进 GUI，模型无从得知成败）
+                return match info.exit_code {
+                    Some(0) => crate::async_tool::AsyncToolOutcome::success(msg),
+                    _ => crate::async_tool::AsyncToolOutcome::failure(msg),
+                };
             }
 
             let current_len = info.stdout.len() + info.stderr.len();
@@ -16878,7 +17042,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 }
                 let _ = executor.kill_background_process(bg_id).await;
                 tracing::warn!("后台看护：进程 {} 连续 {} 次无进展，已 kill\n{}", bg_id, MAX_SILENT_CHECKS, msg);
-                return;
+                return crate::async_tool::AsyncToolOutcome::failure(msg);
             }
             tracing::debug!(
                 "后台看护：进程 {} 第 {} 次检查无新输出（len={}），继续观察",
@@ -16887,6 +17051,225 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 current_len
             );
         }
+    }
+
+    // =========================================================================
+    // 异步工具（后台任务）：占位 + 回填
+    //
+    // 协议约束：一条 tool_call 只能有一条对应 tool 消息。所以「边跑边给模型发多条
+    // 结果」做不到，但**那条消息的内容可以随时改写**。流程：
+    //   1) 工具返回带 `async_pending` 的占位结果 → 主循环立刻继续（模型去做别的事）
+    //   2) 后台任务完成 → 把同一条 tool_result 的内容就地替换成真实结果
+    //   3) 攒一行提醒注入下一轮 prompt，避免模型注意不到结果已到达
+    // 详见 `crate::async_tool` 与 `docs/plan-async-tool-result.md`。
+    // =========================================================================
+
+    /// 登记一个异步工具任务（后台任务已在调用方构造为 Future）。
+    fn register_async_tool<F>(&mut self, meta: crate::async_tool::AsyncTaskMeta, fut: F)
+    where
+        F: std::future::Future<Output = crate::async_tool::AsyncToolOutcome> + Send + 'static,
+    {
+        info!(
+            "异步工具登记: call_id={}, tool={}, label={}, max_wait={}s",
+            meta.call_id, meta.tool_name, meta.label, meta.max_wait_secs
+        );
+        self.async_tools.spawn(meta, fut);
+    }
+
+    /// 非阻塞收取已完成的异步任务（主循环每次迭代调用）。
+    ///
+    /// 返回是否有结果被回填 —— 调用方可据此刷新「产出感知」活动时间戳，
+    /// 避免后台任务在跑时被误判为卡死。
+    async fn poll_async_tools(&mut self) -> bool {
+        // ── 先吸收后台任务的内部进度（谁先完成谁先反馈）──────────────────
+        // 并行子代理批次里某个子代理一完成，就把「已完成 k/N + 结论首行」
+        // 就地写进该次调用的 tool_result —— 模型下一次推理即可见，
+        // 不必等整批结束。整批结果到达时会被最终文案覆盖。
+        let mut progressed = false;
+        if let Some(rx) = self.async_progress_rx.as_mut() {
+            while let Ok(msg) = rx.try_recv() {
+                if self.async_tools.push_progress(&msg.call_id, msg.item) {
+                    progressed = true;
+                }
+            }
+        }
+        if progressed {
+            for (call_id, text) in self.async_tools.progress_previews() {
+                for msg in self.messages.iter_mut() {
+                    if msg.role == "tool" && msg.tool_call_id.as_deref() == Some(call_id.as_str()) {
+                        msg.content = cncoder_models::types::MessageContent::Text(text.clone());
+                    }
+                }
+            }
+        }
+
+        let done = self.async_tools.poll();
+        if done.is_empty() {
+            return false;
+        }
+        let count = done.len();
+        for c in done {
+            let is_subagent_batch = c.tool_name == "run_subagents_parallel";
+            self.apply_async_completion(&c);
+            // 子代理批次的 SubagentStop 生命周期 hook：派发时只发了 Start，
+            // 批完成（在后台任务里）才有机会发 Stop —— 那里拿不到 &self，故在此补发。
+            if is_subagent_batch {
+                self.notify_lifecycle_hook(
+                    HookEvent::SubagentStop,
+                    Some("run_subagents_parallel"),
+                )
+                .await;
+            }
+        }
+        info!("异步工具: {} 个后台任务已完成并回填 tool_result", count);
+        true
+    }
+
+    /// 收尾等待：等至少一个后台任务完成，或最近 deadline 到期。
+    ///
+    /// 只在 `Responding` 收尾时使用 —— 此时模型已无话可说，等一等后台结果
+    /// 才不会让子代理/后台命令的产出被静默丢弃。`hard_cap` 由调用方给出总上限。
+    async fn wait_async_tools_at_settlement(&mut self, hard_cap: std::time::Duration) -> bool {
+        if self.async_tools.is_empty() {
+            return false;
+        }
+        let done = self.async_tools.wait_settle(hard_cap).await;
+        if done.is_empty() {
+            return false;
+        }
+        let count = done.len();
+        for c in &done {
+            self.apply_async_completion(c);
+        }
+        info!("异步工具: 收尾等待回收 {} 个后台任务结果", count);
+        true
+    }
+
+    /// 把一次异步任务完成落地：改写 tool_result + 发事件 + token 回流 + 攒提醒。
+    fn apply_async_completion(&mut self, c: &crate::async_tool::AsyncToolCompletion) {
+        use crate::async_tool::AsyncToolOutcome;
+
+        let text = c.outcome.model_text();
+        let duration_ms = if c.outcome.elapsed_ms > 0 {
+            c.outcome.elapsed_ms
+        } else {
+            0
+        };
+
+        // 1) 就地改写该 tool_call 对应的 tool_result 内容（占位 → 真实结果）
+        let mut replaced = false;
+        for msg in self.messages.iter_mut() {
+            if msg.role == "tool" && msg.tool_call_id.as_deref() == Some(c.call_id.as_str()) {
+                msg.content = cncoder_models::types::MessageContent::Text(text.clone());
+                replaced = true;
+            }
+        }
+        if !replaced {
+            // 兜底：历史里找不到（如被上下文压缩裁掉）时，以用户消息补一条，
+            // 保证结果不会凭空消失。
+            warn!(
+                "异步工具完成但未找到对应 tool_result（call_id={}），以用户消息补发",
+                c.call_id
+            );
+            self.messages.push(ChatMessage::user(format!(
+                "[后台任务完成] {}（{}）\n{}",
+                c.label, c.tool_name, text
+            )));
+        }
+
+        // 2) 完整内容入库，供 read_tool_result 分页取回（与 B1 截断提示配套）
+        cncoder_tools::tool_result_store::store_result(&c.call_id, &text);
+
+        // 3) token 回流（并行子代理批次把自己的消耗计入父会话统计）
+        self.state.total_input_tokens += c.outcome.input_tokens;
+        self.state.total_output_tokens += c.outcome.output_tokens;
+
+        // 4) 事件：卡片收尾（此前只发了 Started，前端一直在转圈）+ 结果正文
+        let _ = self.event_tx.try_send(AgentStreamEvent::ToolCallFinished {
+            call_id: c.call_id.clone(),
+            tool_name: c.tool_name.clone(),
+            success: c.outcome.success,
+            duration_ms,
+            error_message: c.outcome.error.clone(),
+            recoverable: !c.outcome.success,
+        });
+        let _ = self
+            .event_tx
+            .try_send(AgentStreamEvent::ToolExecuted {
+                tool_name: c.tool_name.clone(),
+                result: text.clone(),
+                is_error: !c.outcome.success,
+            });
+
+        // 5) 日志 + 攒一行提醒（下一次 step_build_prompt 注入）
+        self.log_entry(LogEntry::ToolResult {
+            tool_call_id: c.call_id.clone(),
+            tool_name: c.tool_name.clone(),
+            content: text.clone(),
+            success: c.outcome.success,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        });
+        let head = text.trim().lines().next().unwrap_or("").trim();
+        let preview = if head.chars().count() > 120 {
+            let h: String = head.chars().take(120).collect();
+            format!("{}…", h)
+        } else {
+            head.to_string()
+        };
+        self.async_nudges.push(format!(
+            "[后台任务完成] {}（{}）{}。结果已回填到该次工具调用的结果中，\
+             请据此继续，不要用相同的参数重复发起同一个后台任务。",
+            c.label,
+            c.tool_name,
+            if preview.is_empty() {
+                "".to_string()
+            } else {
+                format!("：{}", preview)
+            }
+        ));
+
+        if let AsyncToolOutcome { success: false, .. } = c.outcome {
+            // 后台任务失败也算一次失败，但不计入「连续工具失败」——
+            // 该计数用于拦截模型反复重试同一操作，后台任务的成败由模型自行判断。
+            debug!(
+                "异步工具失败（不计入连续失败计数）: call_id={}, err={:?}",
+                c.call_id, c.outcome.error
+            );
+        }
+    }
+
+    /// 取走待注入的后台任务完成提醒（由 `step_build_prompt` 调用）
+    fn take_async_nudges(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.async_nudges)
+    }
+
+    /// 是否还有在飞的异步任务
+    fn has_pending_async_tools(&self) -> bool {
+        !self.async_tools.is_empty()
+    }
+
+    /// 是否有会阻塞「本轮收尾」的异步任务。
+    ///
+    /// 后台长期命令（登记为 blocking=false）不算：dev server 这类进程永不退出，
+    /// 若等它，整轮任务就被卡死了。
+    fn has_blocking_async_tools(&self) -> bool {
+        self.async_tools.has_blocking()
+    }
+
+    /// 放弃全部在飞异步任务（取消/错误收尾时调用），结果以可读说明回填。
+    fn abandon_async_tools(&mut self, reason: &str) {
+        if self.async_tools.is_empty() {
+            return;
+        }
+        let done = self.async_tools.abandon_all(reason);
+        for c in &done {
+            self.apply_async_completion(c);
+        }
+        warn!(
+            "已放弃 {} 个在飞异步工具任务：{}",
+            done.len(),
+            reason
+        );
     }
 
     /// 工具调用完成后的统一后处理（串行与并发共用）——`step_execute` 的 Phase 3。
@@ -16933,12 +17316,49 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         }
 
         match result {
-            Ok(exec_result) => {
+            Ok(mut exec_result) => {
                 // 若工具返回后台 ID（空闲超时自动转后台），挂接后台看护轮询。
                 // 判定依据是工具自身产物 background_id，与调度方式无关：全仓唯一写入点
                 // 是 executor 对 run_command 的 ConvertedToBackground 分支，而
                 // run_command 恒为 parallelizable(false)，故并发组不会命中本分支。
-                self.maybe_spawn_background_watch(&exec_result);
+                self.maybe_spawn_background_watch(tc, &mut exec_result);
+
+                // ── 异步工具「占位阶段」────────────────────────────────────
+                // 工具已把后台任务挂上（调用方用 register_async_tool 登记），
+                // 这里只落地占位 tool_result，主循环立刻继续；真实结果由
+                // `apply_async_completion` 在完成时就地回填到同一条消息。
+                //
+                // 刻意不发 ToolCallFinished：前端工具卡片保持「运行中」，
+                // 完成时再发（带真实耗时与正文）。也不计成败 —— 此刻尚无成败。
+                if let Some(pending) = exec_result.async_pending.clone() {
+                    let placeholder = exec_result.content.clone().unwrap_or_default();
+                    let text = if placeholder.is_empty() {
+                        format!(
+                            "已转入后台执行（{}），结果会在完成后自动回填到本条结果中。",
+                            pending.label
+                        )
+                    } else {
+                        placeholder
+                    };
+                    self.messages.push(ChatMessage::tool_result(&tc.id, &text));
+                    self.log_entry(LogEntry::ToolResult {
+                        tool_call_id: tc.id.clone(),
+                        tool_name: tool_name.to_string(),
+                        content: text.clone(),
+                        success: true,
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                    });
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::ToolExecuted {
+                            tool_name: tool_name.to_string(),
+                            result: text,
+                            is_error: false,
+                        })
+                        .await;
+                    return FinalizeOutcome::Continue;
+                }
+
                 // todo_write 是任务列表的权威来源：成功后同步任务进度条，
                 // 确保模型调用 todo_write 后进度实时更新（不依赖后续 [task-step] 标记）
                 if tool_name == "todo_write" && exec_result.success {
@@ -18152,7 +18572,8 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 let result = if tool_name == "task" {
                     self.execute_task_tool(&args).await
                 } else if tool_name == "run_subagents_parallel" {
-                    let parallel_result = self.execute_subagents_parallel_tool(&args).await;
+                    let parallel_result =
+                        self.execute_subagents_parallel_tool(&tc.id, &args).await;
                     if parallel_result.is_ok() {
                         // v1.0.331：已成功派发并行子代理，停止宽泛任务的并行提醒
                         self.parallel_dispatched = true;
@@ -20818,8 +21239,13 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
     ///
     /// 一次派发多个子代理并行执行，调用 SubagentManager.execute_parallel()。
     /// 比串行调用 task 快得多——22 项任务可能从 15min 缩短到 5min。
+    ///
+    /// v1.0.446：整批在**后台**执行，本函数立即返回占位结果，真实结果由
+    /// `apply_async_completion` 回填到 `call_id` 对应的那条 tool_result。
+    /// 因此需要显式传入 `call_id`（此前函数体内拿不到它）。
     async fn execute_subagents_parallel_tool(
         &mut self,
+        call_id: &str,
         args: &serde_json::Value,
     ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
         use crate::subagent::{ModelSelectionStrategy, SubagentConfig, SubagentType};
@@ -21070,6 +21496,11 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             let tx = self.event_tx.clone();
             let tx_step = tx.clone();
             let total_for_step = task_count;
+            // v1.0.446：除前端事件外，额外把「某个子代理完成 + 结论首行」送回
+            // 主循环，由 `poll_async_tools` 就地刷新该次调用的 tool_result ——
+            // 这是「谁先完成谁先反馈给主流程」在协议约束下的落地方式。
+            let prog_tx = self.async_progress_tx.clone();
+            let prog_call_id = call_id.to_string();
             manager.set_progress_callback(Some(Arc::new(move |e: crate::subagent::SubagentProgressEvent| {
                 let detail = if e.success {
                     let head = e.result.output.trim().lines().next().unwrap_or("").trim();
@@ -21105,6 +21536,29 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                         .collect::<String>();
                     format!("失败：{}", reason)
                 };
+                // 结论首行（截 100 字）：让父层「已完成 k/N」的进度里带上
+                // 可判断价值的信号，而不是只有一句「完成了」。
+                let head = e
+                    .result
+                    .output
+                    .trim()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(100)
+                    .collect::<String>();
+                if let Some(p_tx) = prog_tx.as_ref() {
+                    let _ = p_tx.send(crate::async_tool::AsyncProgressMsg {
+                        call_id: prog_call_id.clone(),
+                        item: crate::async_tool::AsyncProgressItem {
+                            name: e.name.clone(),
+                            success: e.success,
+                            head,
+                        },
+                    });
+                }
                 let _ = tx.try_send(AgentStreamEvent::SubagentProgress {
                     name: e.name,
                     completed: e.completed,
@@ -21134,143 +21588,165 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             Some("run_subagents_parallel"),
         )
         .await;
-        let parallel_outcome = match manager
-            .execute_parallel_with_router(configs, self.router.clone())
-            .await
-        {
-            Ok(results) => {
-                // v1.0.392：并行子代理 token 回流父会话任务统计
-                // v1.0.412：除回流 state 外，在交接文本中逐任务列出 token 明细与合计，
-                // 让主代理（和用户）能直接看到每个子代理的真实消耗与触顶距离。
-                let mut sub_input = 0u64;
-                let mut sub_output = 0u64;
-                for r in &results {
-                    sub_input += r.input_tokens_used as u64;
-                    sub_output += r.output_tokens_used as u64;
-                }
-                self.state.total_input_tokens += sub_input;
-                self.state.total_output_tokens += sub_output;
-                info!(
-                    "并行子代理 token 回流：{} 个任务，输入 {} / 输出 {}",
-                    results.len(),
-                    sub_input,
-                    sub_output
-                );
-                let total = results.len();
-                let success_count = results.iter().filter(|r| r.success).count();
-                let fail_count = total - success_count;
-                // 合并所有子代理的结果（标题如实反映成败，避免全失败时仍显示"全部已完成"）
-                let mut output = format!(
-                    "{}\n【并行子代理执行结果】共 {} 个任务：✅ {} 成功，❌ {} 失败\n\n",
-                    crate::context::SUBAGENT_BATCH_MARKER,
-                    total,
-                    success_count,
-                    fail_count
-                );
+        // ── v1.0.446：整批**不再阻塞主流程** ──────────────────────────────
+        //
+        // 此前 `await execute_parallel_with_router(...)` 一直等到最慢的那个子代理
+        // 结束（会话实测 `duration_ms=299908`，约 5 分钟），期间模型既拿不到任何
+        // 结论，也做不了别的事 —— 这正是「子代理很慢」的直接来源。
+        //
+        // 现在改为：整批执行挂到后台任务，工具**立刻**返回占位结果，主循环继续推进；
+        // 批完成时由 `apply_async_completion` 把真实结果回填到本条 tool_result。
+        // 协议上仍然只有一条 tool 消息（内容被就地改写），不需要 provider 支持。
+        //
+        // 生命周期 hook：Start 在派发前触发；Stop 改到批完成时由 `poll_async_tools`
+        // 触发 —— 后台任务里拿不到 `&self`，无法在此处 await。
+        let manager_for_task: std::sync::Arc<SubagentManager> = manager.clone();
+        let router_for_task = self.router.clone();
+        let batch_id = uuid::Uuid::new_v4().to_string();
+        let label = format!("{} 个子代理并行执行", task_count);
+        self.register_async_tool(
+            crate::async_tool::AsyncTaskMeta {
+                call_id: call_id.to_string(),
+                tool_name: "run_subagents_parallel".to_string(),
+                label: label.clone(),
+                // 子代理批次允许跑满默认上限（600s），由 Agent 侧总超时兜底
+                max_wait_secs: 0,
+                // 用于「已完成 k/N」进度文案
+                total: task_count,
+                blocking: true,
+            },
+            collect_subagent_batch(
+                manager_for_task,
+                router_for_task,
+                configs,
+                task_descriptions,
+            ),
+        );
 
-                for (idx, result) in results.iter().enumerate() {
-                    let status = if result.success {
-                        "✅ 成功"
-                    } else {
-                        "❌ 失败"
-                    };
-                    // v1.0.412：任务描述随结果回交（results 与派发顺序同序），
-                    // 父代理可把每条结论与派发时的任务一一对应，不再只看到 explore-1 这类代号。
-                    let description = task_descriptions
-                        .get(idx)
-                        .map(|s| s.as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("（无描述）");
-                    let task_tokens =
-                        result.input_tokens_used + result.output_tokens_used;
-                    output.push_str(&format!(
-                        "--- 任务 #{}: {} ---\n任务: {}\n状态: {}\n迭代: {} 轮，耗时: {:.1}s\nToken: 输入 {} / 输出 {} / 合计 {}\n",
-                        idx + 1,
-                        result.name,
-                        description,
-                        status,
-                        result.iterations,
-                        result.duration_ms as f64 / 1000.0,
-                        result.input_tokens_used,
-                        result.output_tokens_used,
-                        task_tokens
-                    ));
-                    // v1.0.325：失败必须给出具体原因（此前只有"失败"二字，
-                    // 模型与用户都无法判断是鉴权/超时/参数问题）
-                    if !result.success {
-                        let reason = result
-                            .error
-                            .as_deref()
-                            .unwrap_or("（无错误详情）")
-                            .chars()
-                            .take(800)
-                            .collect::<String>();
-                        output.push_str(&format!("失败原因: {}\n", reason.trim()));
-                    }
-                    output.push('\n');
-                    // v1.0.425 P6（取代 v1.0.372 的"中间砍"与 v1.0.425 P1 的配额切分）：
-                    //
-                    // **每条结论已独立落盘**（见 subagent.rs：单个子代理完成时
-                    // 以自身 id 为键写入 tool_result_store），因此这里**不再做
-                    // 任何会导致内容丢失的截断**，改为「结论摘要 + 取回索引」：
-                    //
-                    // - 摘要：从结论中提取高信息量片段（结论行/带文件:行的证据），
-                    //   够父代理判断「哪些区域有问题、要不要深挖」；
-                    // - 索引：给出该子代理 id，需要全文时用 read_tool_result 取回。
-                    //
-                    // 这样做同时消除三个风险：
-                    // ① 超预算整体截断（聚合消息恒定远小于 max_tool_result_chars）；
-                    // ② 快任务被最慢任务拖累（每任务独立，不再拼接后共享预算）；
-                    // ③ 结论不完整（全文永远可取回，不依赖"头尾各留一刀"的运气）。
-                    const SUBAGENT_DIGEST_MAX_CHARS: usize = 2_400;
-                    let (digest, omitted) = Self::build_subagent_digest(
-                        &result.output,
-                        SUBAGENT_DIGEST_MAX_CHARS,
-                    );
-                    if !omitted {
-                        // 短结论全文直出，无需索引噪音
-                        output.push_str(&digest);
-                    } else {
-                        output.push_str(&digest);
-                        output.push_str(&format!(
-                            "\n[结论较长，已压缩展示；**完整内容**用 read_tool_result 工具按 tool_call_id=\"{}\" 取回（id 为等价别名）]\n",
-                            result.id
-                        ));
-                    }
-                    output.push('\n');
-                }
+        let placeholder = format!(
+            "已派出 {} 个子代理并行执行（批次 {}）。\n\
+             它们正在后台运行，结果会在完成后**自动回填到本条工具结果**中，\
+             你不需要轮询，也不要用相同参数重复派发同一批任务。\n\
+             现在可以继续推进不依赖这些结论的工作（阅读已有文件、规划方案、\
+             处理其它独立子任务）；如果暂时没有可并行推进的事，直接等待即可。",
+            task_count, batch_id
+        );
 
-                let total_duration_s = results.iter().map(|r| r.duration_ms).max().unwrap_or(0) as f64 / 1000.0;
-                output.push_str(&format!(
-                    "\n【汇总】✅ {} 成功，❌ {} 失败；子代理合计 Token：输入 {} / 输出 {} / 共 {}；并行墙钟 {:.1}s\n\
-                     【交接要求】请逐条核对任务结论：失败或标注「不完整/触顶」的任务必须亲自补查或缩小范围重派，\
-                     不得把未完成项当作已完成向用户汇报。\n",
-                    success_count,
-                    fail_count,
-                    sub_input,
-                    sub_output,
-                    sub_input + sub_output,
-                    total_duration_s
-                ));
-
-                cncoder_tools::types::ToolExecutionResult::success(
-                    "run_subagents_parallel",
-                    output,
-                )
-                .with_duration(tool_started.elapsed().as_millis() as u64)
-            }
-            Err(e) => cncoder_tools::types::ToolExecutionResult::failure(
-                "run_subagents_parallel",
-                format!("并行子代理执行错误: {}", e),
-            )
-            .with_duration(tool_started.elapsed().as_millis() as u64),
-        };
-        self.notify_lifecycle_hook(
-            HookEvent::SubagentStop,
-            Some("run_subagents_parallel"),
+        Ok(cncoder_tools::types::ToolExecutionResult::success(
+            "run_subagents_parallel",
+            placeholder,
         )
-        .await;
-        Ok(parallel_outcome)
+        .with_duration(tool_started.elapsed().as_millis() as u64)
+        .with_async_pending(cncoder_tools::types::AsyncPending {
+            task_id: batch_id,
+            label,
+            max_wait_secs: 0,
+        }))
+    }
+
+    /// 并行子代理批次的**聚合文本**（文案与历史版本保持一致）
+    ///
+    /// 抽成纯函数的原因：v1.0.446 起整批执行发生在后台任务里（那里没有 `&self`），
+    /// 聚合逻辑必须能被自由函数复用。
+    ///
+    /// 返回 `(聚合文本, 输入 token 合计, 输出 token 合计)`。
+    fn build_subagent_batch_text(
+        results: &[crate::subagent::SubagentResult],
+        task_descriptions: &[String],
+    ) -> (String, u64, u64) {
+        // v1.0.392：并行子代理 token 回流父会话任务统计
+        // v1.0.412：除回流 state 外，在交接文本中逐任务列出 token 明细与合计，
+        // 让主代理（和用户）能直接看到每个子代理的真实消耗与触顶距离。
+        let mut sub_input = 0u64;
+        let mut sub_output = 0u64;
+        for r in results {
+            sub_input += r.input_tokens_used as u64;
+            sub_output += r.output_tokens_used as u64;
+        }
+        let total = results.len();
+        let success_count = results.iter().filter(|r| r.success).count();
+        let fail_count = total - success_count;
+        // 合并所有子代理的结果（标题如实反映成败，避免全失败时仍显示"全部已完成"）
+        let mut output = format!(
+            "{}\n【并行子代理执行结果】共 {} 个任务：✅ {} 成功，❌ {} 失败\n\n",
+            crate::context::SUBAGENT_BATCH_MARKER,
+            total,
+            success_count,
+            fail_count
+        );
+
+        for (idx, result) in results.iter().enumerate() {
+            let status = if result.success {
+                "✅ 成功"
+            } else {
+                "❌ 失败"
+            };
+            // v1.0.412：任务描述随结果回交（results 与派发顺序同序），
+            // 父代理可把每条结论与派发时的任务一一对应，不再只看到 explore-1 这类代号。
+            let description = task_descriptions
+                .get(idx)
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("（无描述）");
+            let task_tokens = result.input_tokens_used + result.output_tokens_used;
+            output.push_str(&format!(
+                "--- 任务 #{}: {} ---\n任务: {}\n状态: {}\n迭代: {} 轮，耗时: {:.1}s\nToken: 输入 {} / 输出 {} / 合计 {}\n",
+                idx + 1,
+                result.name,
+                description,
+                status,
+                result.iterations,
+                result.duration_ms as f64 / 1000.0,
+                result.input_tokens_used,
+                result.output_tokens_used,
+                task_tokens
+            ));
+            // v1.0.325：失败必须给出具体原因（此前只有"失败"二字，
+            // 模型与用户都无法判断是鉴权/超时/参数问题）
+            if !result.success {
+                let reason = result
+                    .error
+                    .as_deref()
+                    .unwrap_or("（无错误详情）")
+                    .chars()
+                    .take(800)
+                    .collect::<String>();
+                output.push_str(&format!("失败原因: {}\n", reason.trim()));
+            }
+            output.push('\n');
+            // v1.0.425 P6：每条结论已独立落盘（键 = 子代理 id），这里只给
+            // 「摘要 + 取回索引」，不做会丢内容的截断。
+            const SUBAGENT_DIGEST_MAX_CHARS: usize = 2_400;
+            let (digest, omitted) =
+                Self::build_subagent_digest(&result.output, SUBAGENT_DIGEST_MAX_CHARS);
+            if !omitted {
+                // 短结论全文直出，无需索引噪音
+                output.push_str(&digest);
+            } else {
+                output.push_str(&digest);
+                output.push_str(&format!(
+                    "\n[结论较长，已压缩展示；**完整内容**用 read_tool_result 工具按 tool_call_id=\"{}\" 取回（id 为等价别名）]\n",
+                    result.id
+                ));
+            }
+            output.push('\n');
+        }
+
+        let total_duration_s =
+            results.iter().map(|r| r.duration_ms).max().unwrap_or(0) as f64 / 1000.0;
+        output.push_str(&format!(
+            "\n【汇总】✅ {} 成功，❌ {} 失败；子代理合计 Token：输入 {} / 输出 {} / 共 {}；并行墙钟 {:.1}s\n\
+             【交接要求】请逐条核对任务结论：失败或标注「不完整/触顶」的任务必须亲自补查或缩小范围重派，\
+             不得把未完成项当作已完成向用户汇报。\n",
+            success_count,
+            fail_count,
+            sub_input,
+            sub_output,
+            sub_input + sub_output,
+            total_duration_s
+        ));
+
+        (output, sub_input, sub_output)
     }
 
     /// 带重试的工具执行
@@ -21694,7 +22170,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                         );
                     }
                     match result {
-                        Ok(exec_result) => {
+                        Ok(mut exec_result) => {
                             if exec_result.success {
                                 self.clear_write_failures_after_mutation(&tool_name, &args);
                             }
@@ -21704,7 +22180,32 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                             if exec_result.success && self.is_readonly_tool(&tool_name) {
                                 self.turn_executed_calls.insert(dup_key, tc.id.clone());
                             }
-                            self.maybe_spawn_background_watch(&exec_result);
+                            self.maybe_spawn_background_watch(tc, &mut exec_result);
+
+                            // 异步工具占位阶段：与 `finalize_tool_call` 同一约定
+                            // （不发 ToolCallFinished，完成时再回填真实结果）。
+                            if let Some(pending) = exec_result.async_pending.clone() {
+                                let text = exec_result.content.clone().unwrap_or_default();
+                                let text = if text.is_empty() {
+                                    format!(
+                                        "已转入后台执行（{}），结果会在完成后自动回填到本条结果中。",
+                                        pending.label
+                                    )
+                                } else {
+                                    text
+                                };
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentStreamEvent::ToolExecuted {
+                                        tool_name: tool_name.clone(),
+                                        result: text.clone(),
+                                        is_error: false,
+                                    })
+                                    .await;
+                                self.messages.push(ChatMessage::tool_result(&tc.id, &text));
+                                continue;
+                            }
+
                             if tool_name == "todo_write" && exec_result.success {
                                 self.sync_task_steps_from_todo_write(&args).await;
                             }
@@ -30922,5 +31423,278 @@ mod tests {
         assert!(requires_user_grant("打开文件失败: Access is denied"));
         assert!(requires_user_grant("打开文件失败: 拒绝访问"));
     }
-}
 
+    // =========================================================================
+    // 异步 tool result（占位 + 回填）回归测试
+    // =========================================================================
+
+    /// 后台任务完成时，同一条 tool_result 的内容必须被就地替换为真实结果，
+    /// 并攒出一条「已回填」提醒。
+    ///
+    /// **有效性验证**：把 `apply_async_completion` 里的消息改写去掉后，
+    /// 本测试会精确失败在「占位内容应被真实结果替换」。
+    #[tokio::test]
+    async fn test_async_tool_result_is_backfilled_in_place() {
+        let provider = MockProvider::new_with_text_response("你好");
+        let mut agent = create_test_agent(provider);
+
+        let tc = ToolCall {
+            id: "call_async_1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "run_subagents_parallel".to_string(),
+                arguments: "{}".to_string(),
+            },
+        };
+        let mut assistant_msg = ChatMessage::assistant("");
+        assistant_msg.tool_calls = Some(vec![tc.clone()]);
+        agent.messages.push(assistant_msg);
+        agent
+            .messages
+            .push(ChatMessage::tool_result(&tc.id, "占位：后台执行中"));
+
+        agent.register_async_tool(
+            crate::async_tool::AsyncTaskMeta {
+                call_id: tc.id.clone(),
+                tool_name: "run_subagents_parallel".to_string(),
+                label: "2 个子代理并行执行".to_string(),
+                max_wait_secs: 10,
+                total: 2,
+                blocking: true,
+            },
+            async {
+                crate::async_tool::AsyncToolOutcome::success("子代理结论：a.rs:42 有空指针风险")
+                    .with_tokens(11, 22)
+            },
+        );
+        assert!(
+            agent.has_pending_async_tools(),
+            "登记后应有在飞的异步任务"
+        );
+
+        // 后台任务异步完成，轮询直到回填（上限 2 秒，正常远小于此）
+        let mut backfilled = false;
+        for _ in 0..100 {
+            if agent.poll_async_tools().await {
+                backfilled = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(backfilled, "后台任务完成后 poll 应完成回填");
+
+        let text = agent
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_async_1"))
+            .expect("应存在该 tool_call 的结果消息")
+            .content
+            .as_text();
+        assert!(
+            text.contains("子代理结论"),
+            "占位内容应被真实结果替换，实际: {}",
+            text
+        );
+
+        // 后台任务的 token 必须回流父会话统计
+        assert_eq!(agent.state.total_input_tokens, 11);
+        assert_eq!(agent.state.total_output_tokens, 22);
+
+        // 提醒必须攒好，供下一轮 step_build_prompt 注入
+        let nudges = agent.take_async_nudges();
+        assert_eq!(nudges.len(), 1, "完成时应攒一条提醒");
+        assert!(nudges[0].contains("后台任务完成"), "提醒文案: {}", nudges[0]);
+        assert!(nudges[0].contains("不要"), "提醒必须防止模型重复派发");
+
+        assert!(
+            !agent.has_pending_async_tools(),
+            "完成后应从登记表移除"
+        );
+    }
+
+    /// 收尾放弃：不能再让模型看到「后台执行中」这种无结论的占位。
+    #[tokio::test]
+    async fn test_abandon_async_tools_rewrites_placeholder() {
+        let provider = MockProvider::new_with_text_response("你好");
+        let mut agent = create_test_agent(provider);
+
+        agent
+            .messages
+            .push(ChatMessage::tool_result("call_async_2", "占位：后台执行中"));
+        agent.register_async_tool(
+            crate::async_tool::AsyncTaskMeta {
+                call_id: "call_async_2".to_string(),
+                tool_name: "run_subagents_parallel".to_string(),
+                label: "3 个子代理并行执行".to_string(),
+                max_wait_secs: 10,
+                total: 2,
+                blocking: true,
+            },
+            std::future::pending::<crate::async_tool::AsyncToolOutcome>(),
+        );
+
+        agent.abandon_async_tools("任务已收尾，不再等待后台任务");
+
+        let text = agent
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_async_2"))
+            .expect("应存在该 tool_call 的结果消息")
+            .content
+            .as_text();
+        assert!(
+            text.contains("放弃"),
+            "放弃后占位必须改写为可读说明，实际: {}",
+            text
+        );
+        assert!(!agent.has_pending_async_tools());
+    }
+
+    /// 批次聚合文本：逐任务成败、失败原因、token 明细三者都必须在。
+    #[test]
+    fn test_build_subagent_batch_text_reports_each_task() {
+        use crate::subagent::{SubagentResult, SubagentType};
+
+        let ok = SubagentResult {
+            id: "sa-1".to_string(),
+            name: "explore-1".to_string(),
+            agent_type: SubagentType::Explore,
+            output: "结论：a.rs 不存在空指针".to_string(),
+            tokens_used: 10,
+            input_tokens_used: 3,
+            output_tokens_used: 7,
+            iterations: 2,
+            success: true,
+            error: None,
+            duration_ms: 1_500,
+        };
+        let bad = SubagentResult {
+            id: "sa-2".to_string(),
+            name: "explore-2".to_string(),
+            agent_type: SubagentType::Explore,
+            output: String::new(),
+            tokens_used: 4,
+            input_tokens_used: 1,
+            output_tokens_used: 3,
+            iterations: 1,
+            success: false,
+            error: Some("限流：429".to_string()),
+            duration_ms: 900,
+        };
+        let (text, input, output) =
+            AgentLoop::build_subagent_batch_text(&[ok, bad], &["任务A".to_string(), "任务B".to_string()]);
+
+        assert!(text.contains("✅ 1 成功"), "标题须如实反映成败: {}", text);
+        assert!(text.contains("❌ 1 失败"));
+        assert!(text.contains("任务A"), "应回传任务描述");
+        assert!(text.contains("限流：429"), "失败必须带原因");
+        assert_eq!(input, 4);
+        assert_eq!(output, 10);
+    }
+
+
+    /// 「谁先完成谁先反馈」端到端：批内某个子代理完成 → 主循环就地刷新
+    /// tool_result 为「已完成 k/N + 结论首行」。
+    ///
+    /// **有效性验证**：把 `poll_async_tools` 里的进度吸收（push_progress +
+    /// progress_previews）去掉后，本测试精确失败于「应刷新为已完成 1/2」。
+    #[tokio::test]
+    async fn test_async_progress_updates_tool_result_before_batch_done() {
+        let provider = MockProvider::new_with_text_response("你好");
+        let mut agent = create_test_agent(provider);
+
+        agent
+            .messages
+            .push(ChatMessage::tool_result("call_prog_1", "占位：已派出 2 个子代理"));
+        agent.register_async_tool(
+            crate::async_tool::AsyncTaskMeta {
+                call_id: "call_prog_1".to_string(),
+                tool_name: "run_subagents_parallel".to_string(),
+                label: "2 个子代理并行执行".to_string(),
+                max_wait_secs: 10,
+                total: 2,
+                blocking: true,
+            },
+            std::future::pending::<crate::async_tool::AsyncToolOutcome>(),
+        );
+
+        // 模拟后台批内第一个子代理完成（真实路径由子代理 progress 回调发送）
+        agent
+            .async_progress_tx
+            .as_ref()
+            .expect("进度通道应已建立")
+            .send(crate::async_tool::AsyncProgressMsg {
+                call_id: "call_prog_1".to_string(),
+                item: crate::async_tool::AsyncProgressItem {
+                    name: "explore-1".to_string(),
+                    success: true,
+                    head: "a.rs:42 空指针风险".to_string(),
+                },
+            })
+            .unwrap();
+
+        agent.poll_async_tools().await;
+
+        let text = agent
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_prog_1"))
+            .expect("应存在该 tool_call 的结果消息")
+            .content
+            .as_text();
+        assert!(
+            text.contains("已完成 1/2"),
+            "整批未结束也应先看到已完成的 1 个，实际: {}",
+            text
+        );
+        assert!(text.contains("a.rs:42"), "先完成的结论首行必须在: {}", text);
+        assert!(
+            agent.has_pending_async_tools(),
+            "进度刷新不应把任务从登记表移除"
+        );
+    }
+
+
+    /// 后台命令（`background_id` 非空）必须登记为异步工具，
+    /// 且**不阻塞**本轮收尾（长期服务不该把整轮任务卡死）。
+    #[tokio::test]
+    async fn test_background_command_registers_non_blocking_async_tool() {
+        let provider = MockProvider::new_with_text_response("你好");
+        let mut agent = create_test_agent(provider);
+
+        let tc = ToolCall {
+            id: "call_bg_1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "run_command".to_string(),
+                arguments: "{}".to_string(),
+            },
+        };
+        let mut result = cncoder_tools::types::ToolExecutionResult::success(
+            "run_command",
+            "命令: npm run dev\n已转入后台执行（后台 ID: 1）",
+        );
+        result.background_id = Some(1);
+
+        agent.maybe_spawn_background_watch(&tc, &mut result);
+
+        assert!(
+            result.is_async_pending(),
+            "后台命令应被标记为异步，结果才会在进程结束时回填"
+        );
+        assert!(agent.has_pending_async_tools(), "应登记异步任务");
+        assert!(
+            !agent.has_blocking_async_tools(),
+            "后台长期命令不能阻塞本轮收尾"
+        );
+
+        // 同一 id 重复挂载不应重复登记
+        let before = agent.async_tools.len();
+        agent.maybe_spawn_background_watch(&tc, &mut result);
+        assert_eq!(agent.async_tools.len(), before, "同一后台 id 只应 watch 一次");
+    }
+
+}

@@ -578,6 +578,29 @@ pub struct ToolExecutionResult {
     /// 供 agent 层据此挂接后台看护轮询；非后台返回为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_id: Option<u64>,
+
+    /// 异步工具标记（可选）。Some 表示本次调用已转入**后台执行**，
+    /// `content` 只是给模型的**占位说明**，真正的结果会在后台任务完成时
+    /// 由 AgentLoop 就地回填到同一条 tool_result 消息（详见
+    /// `docs/plan-async-tool-result.md`）。
+    ///
+    /// 与设计约束的关系：OpenAI 兼容协议下，assistant 的每个 tool_call
+    /// 必须有且仅有一条对应 tool 消息，所以「边跑边给模型发多条结果」
+    /// 不可行；但**该条消息的内容可以随时改写**，这就是「占位 + 回填」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_pending: Option<AsyncPending>,
+}
+
+/// 异步工具的后台任务描述（挂在 [`ToolExecutionResult::async_pending`] 上）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsyncPending {
+    /// 后台任务标识（子代理批次 id / 后台进程 id 等），用于日志与 UI 关联
+    pub task_id: String,
+    /// 人类可读标签，如 "4 个子代理并行执行"
+    pub label: String,
+    /// 最长等待时间（秒）。0 = 不限，由 AgentLoop 侧的兜底上限接管。
+    #[serde(default)]
+    pub max_wait_secs: u64,
 }
 
 impl ToolExecutionResult {
@@ -593,6 +616,7 @@ impl ToolExecutionResult {
             title: None,
             images: Vec::new(),
             background_id: None,
+            async_pending: None,
         }
     }
 
@@ -608,6 +632,7 @@ impl ToolExecutionResult {
             title: None,
             images: Vec::new(),
             background_id: None,
+            async_pending: None,
         }
     }
 
@@ -615,6 +640,18 @@ impl ToolExecutionResult {
     pub fn with_duration(mut self, ms: u64) -> Self {
         self.duration_ms = ms;
         self
+    }
+
+    /// 标记为异步工具：本次调用转入后台，`content` 为占位说明，
+    /// 真实结果由 AgentLoop 在后台任务完成时回填。
+    pub fn with_async_pending(mut self, pending: AsyncPending) -> Self {
+        self.async_pending = Some(pending);
+        self
+    }
+
+    /// 是否为异步（后台执行中）的工具结果
+    pub fn is_async_pending(&self) -> bool {
+        self.async_pending.is_some()
     }
 
     /// 预压缩结果内容，减少 token 消耗
@@ -1924,4 +1961,45 @@ mod tests {
             "totally_made_up_tool"
         );
     }
+
+    /// AsyncPending 必须能无损序列化（ToolExecutionResult 会跨 IPC / 会话持久化），
+    /// 且 `with_async_pending` 不能动到既有字段。
+    ///
+    /// **有效性验证**：去掉 `#[serde(default)]` 后，反序列化旧结构体会失败，
+    /// 本测试的 round-trip 断言即精确报错。
+    #[test]
+    fn test_async_pending_serde_roundtrip_and_builder() {
+        let pending = AsyncPending {
+            task_id: "batch-1".to_string(),
+            label: "4 个子代理并行执行".to_string(),
+            max_wait_secs: 0,
+        };
+        let json = serde_json::to_string(&pending).unwrap();
+        let back: AsyncPending = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, pending);
+
+        let r = ToolExecutionResult::success("run_subagents_parallel", "占位说明").with_async_pending(
+            AsyncPending {
+                task_id: "batch-1".to_string(),
+                label: "4 个子代理并行执行".to_string(),
+                max_wait_secs: 120,
+            },
+        );
+        assert!(r.is_async_pending());
+        assert!(r.success);
+        assert_eq!(r.content.as_deref(), Some("占位说明"));
+        // 老结构（无 async_pending 字段）仍能反序列化
+        let old = serde_json::json!({
+            "success": true,
+            "tool_name": "x",
+            "content": "c",
+            "error": null,
+            "duration_ms": 1,
+            "metadata": {}
+        });
+        let parsed: ToolExecutionResult = serde_json::from_value(old).unwrap();
+        assert!(!parsed.is_async_pending());
+        assert!(parsed.async_pending.is_none());
+    }
+
 }

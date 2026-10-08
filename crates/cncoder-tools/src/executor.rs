@@ -2217,6 +2217,7 @@ impl ToolExecutor {
                 title: None,
                 images: Vec::new(),
                 background_id: None,
+                async_pending: None,
             });
         }
         let mcp_clients = {

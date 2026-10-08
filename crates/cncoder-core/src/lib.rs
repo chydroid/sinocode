@@ -16,6 +16,7 @@ pub mod agent_loop_improvements;
 pub mod agent_mode;
 pub mod agent_runtime;
 pub mod ambient;
+pub mod async_tool;
 pub mod batch;
 pub mod cache_tracker;
 pub mod checkpoint;
