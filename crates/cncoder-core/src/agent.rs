@@ -16727,11 +16727,12 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
 
     /// 若工具执行结果携带后台 ID，挂接后台看护轮询任务。
     ///
-    /// 被"空闲超时自动转后台"（A2/A1，见 executor.rs）的 `run_command` 返回
+    /// 被"前台超时/空闲超时自动转后台"（见 executor.rs）的 `run_command` 返回
     /// `background_id=Some(id)`。这里为其 spawn 一个独立 tokio 看护任务：
-    /// 每 120s 轮询后台进程输出，有进展重置计数继续等；连续 5 次（5×120s）无任何
+    /// 每 60s 轮询后台进程输出，有进展重置计数继续等；连续 10 次（10×60s）无任何
     /// 进展则 kill 进程树并向 GUI（event_tx + event_bus）发布可见错误，避免真卡死
-    /// 无限等待。同一 id 只在同一 agent 运行期内 watch 一次。
+    /// 无限等待。进程正常结束时会主动推送退出码与输出尾部。
+    /// 同一 id 只在同一 agent 运行期内 watch 一次。
     fn maybe_spawn_background_watch(
         &mut self,
         exec_result: &cncoder_tools::types::ToolExecutionResult,
@@ -16767,13 +16768,16 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         ));
     }
 
-    /// 后台进程看护轮询任务（每 120 秒）。
+    /// 后台进程看护轮询任务（每 60 秒）。
     ///
-    /// - 进程自然完成（`running=false`）→ 正常退出，不 kill。
+    /// - 进程自然完成（`running=false`）→ 发事件告知 GUI 结束与退出码，不再看护。
     /// - 输出有增长（`len > last_output_len`）→ 有进展，重置静默计数，继续轮询。
-    /// - 连续 5 次检查（5×120s）无任何输出增长且进程仍存活 → `kill_background_process`
+    /// - 连续 10 次检查（10×60s = 10 分钟）无任何输出增长且进程仍存活 → `kill_background_process`
     ///   终止进程树，向 GUI 发布"长时间无进展已终止"的可见错误，退出。
     /// - 后台 id 已不存在 / executor 释放 → 退出。
+    ///
+    /// v1.0.445：轮询间隔 120s → 60s（用户要求"每过 60 秒轮询一次"），
+    /// 静默容忍次数 5 → 10（间隔减半后总时长仍约 10 分钟，判定标准不变）。
     async fn watch_background_process(
         executor: Arc<ToolExecutor>,
         event_tx: mpsc::Sender<AgentStreamEvent>,
@@ -16782,7 +16786,12 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         command: String,
         initial_output_len: usize,
     ) {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(120));
+        /// 轮询间隔（秒）：与用户约定的 60s 对齐。
+        const POLL_INTERVAL_SECS: u64 = 60;
+        /// 连续无输出增长多少次判定卡死（10 × 60s = 10 分钟）。
+        const MAX_SILENT_CHECKS: u32 = 10;
+
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(POLL_INTERVAL_SECS));
         // 首次 tick 立即触发一次初始检查
         interval.tick().await;
         let mut last_output_len = initial_output_len;
@@ -16801,11 +16810,44 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             };
 
             if !info.running {
-                tracing::debug!(
-                    "后台看护：后台进程 {} 已退出（exit={:?}），不再看护",
-                    bg_id,
-                    info.exit_code
-                );
+                // v1.0.445：进程结束，主动把结果（退出码 + 尾部输出）推给用户，
+                // 而不是静默退出让用户无从判断命令成功还是失败。
+                let tail: String = {
+                    let mut s = info.stdout.clone();
+                    s.push_str(&info.stderr);
+                    if s.chars().count() > 2000 {
+                        let skipped = s.chars().count() - 2000;
+                        format!("...[前 {} 字符省略]\n{}", skipped, {
+                            let idx = s
+                                .char_indices()
+                                .nth(skipped)
+                                .map(|(i, _)| i)
+                                .unwrap_or(0);
+                            &s[idx..]
+                        })
+                    } else {
+                        s
+                    }
+                };
+                let msg = match info.exit_code {
+                    Some(0) => format!(
+                        "后台命令\"{}\"已执行完成（退出码 0）。\n[输出尾部]\n{}",
+                        command, tail
+                    ),
+                    Some(code) => format!(
+                        "后台命令\"{}\"已结束，但退出码非 0（{}）。\n[输出尾部]\n{}",
+                        command, code, tail
+                    ),
+                    None => format!(
+                        "后台命令\"{}\"已结束（未取到退出码，可能被系统回收）。\n[输出尾部]\n{}",
+                        command, tail
+                    ),
+                };
+                let _ = event_tx.send(AgentStreamEvent::Warning(msg.clone())).await;
+                if let Some(sid) = session_id.as_deref() {
+                    crate::event_bus::publish_error(sid, "background_watchdog", &msg);
+                }
+                tracing::info!("后台看护：进程 {} 已结束（exit={:?}）", bg_id, info.exit_code);
                 return;
             }
 
@@ -16822,18 +16864,20 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             }
 
             silent_checks += 1;
-            if silent_checks >= 5 {
-                // 连续 5×120s 无进展：判定卡死，kill + 报错
+            if silent_checks >= MAX_SILENT_CHECKS {
+                // 连续 10×60s 无进展：判定卡死，kill + 报错
                 let msg = format!(
-                    "后台命令\"{}\"连续 5 次（约 10 分钟）检查无任何新输出，判定为卡死，已自动终止。",
-                    command
+                    "后台命令\"{}\"连续 {} 次（约 {} 分钟）检查无任何新输出，判定为卡死，已自动终止。",
+                    command,
+                    MAX_SILENT_CHECKS,
+                    MAX_SILENT_CHECKS as u64 * POLL_INTERVAL_SECS / 60
                 );
                 let _ = event_tx.send(AgentStreamEvent::Error(msg.clone())).await;
                 if let Some(sid) = session_id.as_deref() {
                     crate::event_bus::publish_error(sid, "background_watchdog", &msg);
                 }
                 let _ = executor.kill_background_process(bg_id).await;
-                tracing::warn!("后台看护：进程 {} 连续 5 次无进展，已 kill\n{}", bg_id, msg);
+                tracing::warn!("后台看护：进程 {} 连续 {} 次无进展，已 kill\n{}", bg_id, MAX_SILENT_CHECKS, msg);
                 return;
             }
             tracing::debug!(

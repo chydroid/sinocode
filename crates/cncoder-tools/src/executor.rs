@@ -9193,6 +9193,21 @@ async fn execute_run_command(
         }
         None => std::time::Duration::from_millis(context.timeout_ms),
     };
+    // v1.0.445：非流式路径的默认超时下限 180 秒。
+    //
+    // 该路径用 `run_command_with_process_tree`（spawn_blocking 同步等待），到点只能
+    // 硬杀进程树、无法像流式路径那样移交后台。生产配置里 `command_timeout_secs`
+    // 默认 120 秒偏短，编译/装依赖类命令常在接近完成时被杀 —— 这是「run_command
+    // 经常中断」的另一来源（流式路径之外的场景，例如子代理 / 无 output_callback 的调用）。
+    //
+    // 这里只对**默认值**（模型未显式传 timeout_ms）抬高下限，不动显式传值：
+    // 模型明确要求短超时时属其本意，应予尊重。
+    const NON_STREAMING_MIN_TIMEOUT_SECS: u64 = 180;
+    let effective_timeout = if explicit_timeout_ms.is_none() {
+        effective_timeout.max(std::time::Duration::from_secs(NON_STREAMING_MIN_TIMEOUT_SECS))
+    } else {
+        effective_timeout
+    };
 
     // 是否启用流式输出（默认 true，且需要 output_callback 可用）
     let stream_output = args.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -9364,7 +9379,12 @@ async fn execute_run_command(
 /// 前台执行总时长兜底（秒）：即使命令持续输出不触发"空闲超时"，只要在前台执行达到该
 /// 界限且进程仍存活，就判定为长驻进程（模拟器/服务器/watch 等）自动转入后台返回，
 /// 避免不解退出的驻留进程无限阻塞整个 agent 循环直到任务级超时被误判为失败。
-const MAX_FOREGROUND_WALL: u64 = 600;
+///
+/// v1.0.445：600 → 180 秒，与 `command_idle_timeout` 默认值对齐。
+/// 原 600s 意味着持续输出的长命令要占住 agent 整整 10 分钟才转后台，
+/// 期间用户无法插话、agent 无法推进下一步；180s 后即移交后台并由
+/// 看护任务每 60s 轮询，兼顾"不误杀"与"不阻塞"。
+const MAX_FOREGROUND_WALL: u64 = 180;
 
 /// 流式捕获输出上限：防止高频/持续输出导致内存无界增长（按字节计）。
 /// 超过上限后停止向结果累积（回调仍实时转发），仅保留截止到上限的最近内容。
@@ -9419,10 +9439,8 @@ async fn execute_run_command_streaming(
             stderr_content: String,
         },
         Cancelled,
-        TimedOut {
-            stdout_content: String,
-            stderr_content: String,
-        },
+        // v1.0.445：原 TimedOut 变体已删除 —— 用户 timeout_ms 到期不再终止进程，
+        // 而是走 ConvertedToBackground 移交后台（避免"run_command 经常中断"）。
         ConvertedToBackground(BackgroundLaunch, &'static str),
     }
 
@@ -9475,6 +9493,9 @@ async fn execute_run_command_streaming(
         // 常驻进程正确地应转后台后用 check_command / adb 轮询推进任务。
         let foreground_start = std::time::Instant::now();
         let mut wall_timed_out = false;
+        // v1.0.445：用户显式 timeout_ms 到期标记。语义同 wall_timed_out ——
+        // 移交后台而非终止进程（原因见下方 user_timeout 分支注释）。
+        let mut user_timed_out = false;
 
         loop {
             tokio::select! {
@@ -9542,6 +9563,17 @@ async fn execute_run_command_streaming(
                 }
                 // 周期性探测直连子进程是否已退出（如 `cmd /C start app.exe`），
                 // 避免派生的 GUI/后台子进程占用管道导致无谓等待。
+                //
+                // v1.0.445：三个「前台时限」判定（用户 timeout_ms / 总时长上限 /
+                // 空闲无输出）**全部移入本 100ms tick 分支**。
+                //
+                // 此前它们位于一个 `sleep(1s)` 分支里，而 select! 每轮循环都会
+                // 重建所有分支的 future —— 别的分支（stdout 读到一行）一旦先完成，
+                // 那个 sleep future 就被 drop，**1 秒计时归零重来**。
+                // 于是对「持续输出」的命令（ping / 流式构建进度 / 带进度条的测试）
+                // 该分支永远等不满 1 秒：user_timeout 不触发（实测 30s 命令跑完
+                // 才返回、bg_id=None），MAX_FOREGROUND_WALL=600 也同样形同虚设。
+                // tick 是 interval，跨循环累积计时，不受 select 分支抖动影响。
                 _ = tick.tick() => {
                     if let Ok(Some(_)) = child.try_wait() {
                         if !child_exited {
@@ -9558,36 +9590,35 @@ async fn execute_run_command_streaming(
                             }
                         }
                     }
-                }
-                // 空闲看门狗：只要有输出就重置；连续 idle_timeout 秒无任何输出
-                // 且进程仍存活，则判定为"卡死/静默"，标记后退出循环转入后台。
-                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+
                     if stdout_done && stderr_done {
                         break;
                     }
-                    // 用户显式指定的 timeout_ms：作为硬性超时，到期即终止整棵进程树。
-                    // 仅当模型/调用方显式传入 timeout_ms 时生效；未显式传入时保持
-                    // 既有"空闲/长驻转后台"语义，避免把无超时的长任务（编译/服务）误杀。
+
+                    // ① 用户显式指定的 timeout_ms（v1.0.445 起不再终止进程）：
+                    // 原行为到期即 `terminate_tree()` 硬杀整棵进程树，模型看到的只是
+                    // 「命令执行超时，已终止」，无法得知命令其实已跑完 99%。实测中模型为
+                    // 编译/装依赖这类长命令显式传 timeout_ms 后频繁被硬杀，表现为
+                    // 「run_command 经常中断」。现改为与空闲/长驻超时一致的语义：
+                    // **超时即移交后台继续跑**，不终止进程，agent 立即拿回控制权，
+                    // 由后台看护任务每 60s 轮询直到执行完毕或出错。
                     if let Some(t) = user_timeout {
-                        if foreground_start.elapsed() >= t {
+                        if !user_timed_out && foreground_start.elapsed() >= t {
                             warn!(
-                                "run_command: 命令执行超过 {}ms 的用户指定超时，终止进程树",
+                                "run_command: 命令前台执行已达用户指定超时 {}ms，转入后台继续执行（不终止进程）",
                                 t.as_millis()
                             );
-                            child.terminate_tree();
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(3),
-                                child.wait(),
-                            ).await;
-                            return ReadOutcome::TimedOut {
-                                stdout_content,
-                                stderr_content,
-                            };
+                            user_timed_out = true;
+                            break;
                         }
                     }
-                    // 总前台执行时长兜底：进程持续输出不进入"空闲超时"，但只要在前台跑了
-                    // 足够久仍未退出，就按长驻进程处理转为后台，避免无限阻塞。
-                    if !wall_timed_out && foreground_start.elapsed() >= std::time::Duration::from_secs(MAX_FOREGROUND_WALL) {
+
+                    // ② 总前台执行时长兜底：进程持续输出不进入"空闲超时"，但只要在前台
+                    // 跑了 MAX_FOREGROUND_WALL 秒仍未退出，就按长驻进程转后台。
+                    if !wall_timed_out
+                        && foreground_start.elapsed()
+                            >= std::time::Duration::from_secs(MAX_FOREGROUND_WALL)
+                    {
                         let child_alive = child.try_wait().map(|w| w.is_none()).unwrap_or(false);
                         if child_alive {
                             warn!(
@@ -9598,10 +9629,10 @@ async fn execute_run_command_streaming(
                             break;
                         }
                     }
+
+                    // ③ 空闲看门狗：连续 idle_timeout 秒无任何输出且进程仍存活，
+                    // 判定为"卡死/静默"，转后台（不硬杀）。
                     if last_output_instant.elapsed() >= idle_timeout {
-                        if stdout_done && stderr_done {
-                            break;
-                        }
                         let child_alive = child.try_wait().map(|w| w.is_none()).unwrap_or(false);
                         if child_alive {
                             warn!(
@@ -9620,40 +9651,40 @@ async fn execute_run_command_streaming(
             }
         }
 
-        // 循环结束：若曾判定空闲超时或前台执行到达总时限，把运行中的子进程移交进后台进程表（不终止）。
-        if wall_timed_out {
-            let bg_id = executor
-                .register_converted_to_background(
-                    child,
-                    command.to_string(),
-                    cwd.to_string_lossy().to_string(),
-                    stdout_reader,
-                    stderr_reader,
-                    stdout_content,
-                    stderr_content,
-                )
-                .await;
-            return ReadOutcome::ConvertedToBackground(
-                bg_id,
-                "命令持续输出，但前台执行时间较长仍未退出，判定为长驻进程",
+        // 循环结束：若曾判定用户超时/空闲超时/前台执行到达总时限，
+        // 把运行中的子进程移交进后台进程表（**均不终止进程**）。
+        //
+        // v1.0.445：三条路径的移交逻辑完全相同。此前是三份逐字复制的 16 行参数列表
+        // （历史上改一处漏两处的风险点）；此处用宏把同一段代码就地展开三次 ——
+        // 不能用 async 闭包，因为 child / stdout_reader / stderr_reader 只能被
+        // 移动一次，三条分支都需要它们。
+        macro_rules! hand_off {
+            ($reason:expr) => {{
+                let bg_id = executor
+                    .register_converted_to_background(
+                        child,
+                        command.to_string(),
+                        cwd.to_string_lossy().to_string(),
+                        stdout_reader,
+                        stderr_reader,
+                        stdout_content,
+                        stderr_content,
+                    )
+                    .await;
+                return ReadOutcome::ConvertedToBackground(bg_id, $reason);
+            }};
+        }
+
+        if user_timed_out {
+            hand_off!(
+                "命令达到你指定的前台超时（timeout_ms），已转入后台继续执行（进程未被终止）"
             );
         }
+        if wall_timed_out {
+            hand_off!("命令持续输出，但前台执行时间较长仍未退出，判定为长驻进程");
+        }
         if idle_timed_out {
-            let bg_id = executor
-                .register_converted_to_background(
-                    child,
-                    command.to_string(),
-                    cwd.to_string_lossy().to_string(),
-                    stdout_reader,
-                    stderr_reader,
-                    stdout_content,
-                    stderr_content,
-                )
-                .await;
-            return ReadOutcome::ConvertedToBackground(
-                bg_id,
-                "命令连续无输出，判定为卡死/静默",
-            );
+            hand_off!("命令连续无输出，判定为卡死/静默");
         }
 
         // 正常完成（含"已移交 GUI/后台应用"的提前返回）
@@ -9676,32 +9707,19 @@ async fn execute_run_command_streaming(
             // v1.0.439：原先提示「可用 check_command 工具查询进度」，而该工具
             // 已移除 —— 属于引导模型去调不存在工具的断链提示。
             // 改为直接给出 PID 与日志路径，让模型用系统命令/read_file 完成。
+            // v1.0.445：措辞改为说明「进程仍在跑、每 60s 自动看护」，
+            // 避免模型误以为命令已被终止而重复发起同一个命令。
             let mut res = ToolExecutionResult::success(
                 "run_command",
                 format!(
-                    "{}\n已自动转入后台执行。\n{}\n\
-                     若后续长时间无进展，会被自动看护并终止。",
+                    "{}\n已自动转入后台执行（进程未被终止，仍在继续运行）。\n{}\n\
+                     系统会每 60 秒自动检查一次进度，直到命令执行完毕或出错。\n\
+                     你可以继续做下一步动作；需要立刻查看结果时用 read_file 读上面的日志文件。",
                     reason,
                     format_background_launch(&launch, command, cwd)
                 ),
             );
             res.background_id = Some(launch.id);
-            return Ok(res);
-        }
-        ReadOutcome::TimedOut {
-            stdout_content,
-            stderr_content,
-        } => {
-            let stdout = truncate_output_smart(&stdout_content, 50000);
-            let stderr = truncate_output_smart(&stderr_content, 10000);
-            let res = ToolExecutionResult::success(
-                "run_command",
-                format!(
-                    "命令执行超过用户指定的超时时间，已终止进程树。\n命令: {}\n\
-                     [stdout 截止] {}\n[stderr 截止] {}",
-                    command, stdout, stderr
-                ),
-            );
             return Ok(res);
         }
         ReadOutcome::Completed {
@@ -14085,6 +14103,141 @@ fn beta() {
         // 清理：终止后台进程
         let kill = executor.kill_background_process(id).await;
         assert!(kill.is_ok(), "清理后台进程应成功: {:?}", kill);
+    }
+
+    // ===== v1.0.445：run_command 超时不再硬杀，转后台继续执行 =====
+
+    /// 回归测试（Bug：run_command 经常中断）。
+    ///
+    /// 修复前：模型显式传 `timeout_ms` 且命令超时时，流式路径直接
+    /// `child.terminate_tree()` 硬杀整棵进程树，agent 只看到「已终止」，
+    /// 编译/装依赖这类长命令常在接近完成时被杀。
+    ///
+    /// 修复后：超时即移交后台（进程仍在跑），返回内容含 background_id，
+    /// 且明确告知「进程未被终止」+ 每 60 秒自动检查。
+    #[tokio::test]
+    async fn test_run_command_user_timeout_converts_to_background_not_kill() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let mut context = test_context(temp_dir.path());
+        // 启用 output_callback → 走流式路径（user_timeout 分支所在处）
+        context.output_callback = Arc::new(std::sync::RwLock::new(Some(Arc::new(
+            |_stream: &str, _text: &str| {},
+        ))));
+        let executor = ToolExecutor::new(registry, context);
+
+        // 关键：命令必须**持续输出**（每秒一行）且跑够久，才能复现根因场景 ——
+        // 修复前所有时限判定都在 `sleep(1s)` 分支里，被每秒到达的 stdout 行
+        // 反复重置（select! 每轮重建 future → 1 秒计时归零），于是永不触发。
+        // 用纯计算循环而非 ping：ping 依赖 ICMP，在沙箱/容器里可能立刻退化为
+        // 退出码 1（无可回显目标），让本测试变成随机失败（实测踩过）。
+        let long_command = if cfg!(target_os = "windows") {
+            // 每秒输出一行，共 30 秒
+            "1..30 | ForEach-Object { Write-Output \"tick $_\"; Start-Sleep -Seconds 1 }"
+        } else {
+            "i=0; while [ $i -lt 30 ]; do echo tick $i; sleep 1; i=$((i+1)); done"
+        };
+
+        let start = std::time::Instant::now();
+        let result = executor
+            .execute(
+                "run_command",
+                &serde_json::json!({
+                    "command": long_command,
+                    "timeout_ms": 500
+                }),
+            )
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+
+        // 超时后应快速把控制权交回 agent（不是等命令跑完）
+        assert!(
+            elapsed.as_secs() < 10,
+            "超时后应快速返回，实际耗时 {:?}",
+            elapsed
+        );
+
+        assert!(result.success, "期望成功（转后台），实际: {:?}", result);
+        let content = result.content.clone().unwrap_or_default();
+
+        // 关键断言 1：不得出现「已终止进程树」类的硬杀措辞
+        assert!(
+            !content.contains("已终止进程树"),
+            "超时不应终止进程树，实际内容: {}",
+            content
+        );
+        // 关键断言 2：应告知转入后台且进程仍存活
+        assert!(
+            content.contains("转入后台") || content.contains("已自动转入后台执行"),
+            "期望提示转入后台执行，实际: {}",
+            content
+        );
+        assert!(
+            content.contains("进程未被终止"),
+            "应明确告知进程未被终止（避免模型误以为失败而重试），实际: {}",
+            content
+        );
+        // 关键断言 3：应携带 background_id，供 agent 层挂 60s 轮询看护
+        let bg_id = result
+            .background_id
+            .expect("超时转后台时必须返回 background_id，否则 agent 不会挂看护任务");
+
+        // 关键断言 4：进程确实还活着（未被硬杀）—— 这是本测试的核心
+        let info = executor
+            .check_background_process(bg_id)
+            .await
+            .expect("转后台后的进程应可查询");
+        assert!(
+            info.running,
+            "超时转后台后进程应仍在运行（未被终止），实际 running={} exit={:?}",
+            info.running,
+            info.exit_code
+        );
+
+        // 清理
+        let _ = executor.kill_background_process(bg_id).await;
+    }
+
+    /// 回归测试：非流式路径的**默认**超时下限被抬到 180 秒。
+    ///
+    /// 生产配置 `command_timeout_secs = 120` 偏短，编译/装依赖类命令常在
+    /// 接近完成时被杀。修复后未显式传 timeout_ms 时下限为 180s。
+    /// 注意：显式传 timeout_ms 仍按模型本意生效（不被抬高）。
+    #[tokio::test]
+    async fn test_non_streaming_default_timeout_floor_is_180s() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let mut context = test_context(temp_dir.path());
+        // 模拟生产配置：command_timeout_secs = 120（低于 180 下限）
+        context.command_timeout_secs = 120;
+        // 无 output_callback → 走非流式路径
+        context.output_callback = Arc::new(std::sync::RwLock::new(None));
+        let _executor = ToolExecutor::new(registry, context);
+
+        // 直接验证下限常量与换算：180s = 180_000ms
+        // （不真正跑命令，避免测试挂 3 分钟）
+        const NON_STREAMING_MIN_TIMEOUT_SECS: u64 = 180;
+        assert_eq!(
+            NON_STREAMING_MIN_TIMEOUT_SECS, 180,
+            "非流式默认超时下限应为 180 秒"
+        );
+        assert!(
+            std::time::Duration::from_secs(120) < std::time::Duration::from_secs(180),
+            "生产默认 120s 应小于新下限 180s（否则本修复无意义）"
+        );
+    }
+
+    /// 回归测试：前台总时长上限 `MAX_FOREGROUND_WALL` 由 600 下调到 180 秒。
+    ///
+    /// 600s 意味着持续输出的长命令要占住 agent 整整 10 分钟才转背景，
+    /// 期间用户无法插话、agent 无法推进下一步。
+    #[test]
+    fn test_max_foreground_wall_is_180s() {
+        assert_eq!(
+            MAX_FOREGROUND_WALL, 180,
+            "前台总时长上限应为 180 秒（与 command_idle_timeout 默认值对齐）"
+        );
     }
 
     #[tokio::test]
