@@ -782,7 +782,7 @@ pub enum PermissionDecision {
 /// 规则格式：`Tool` 或 `Tool(specifier)`
 ///
 /// # 示例
-/// ```
+/// ```text
 /// use cncoder_tools::types::PermissionRules;
 /// let mut rules = PermissionRules::default();
 /// // 允许所有读取操作

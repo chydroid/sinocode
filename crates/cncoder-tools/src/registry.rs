@@ -822,7 +822,7 @@ impl ToolRegistry {
                 "properties": {
                     "command": {"type": "string", "description": "命令"},
                     "cwd": {"type": "string", "description": "工作目录"},
-                    "timeout_ms": {"type": "integer", "description": "超时毫秒"},
+                    "timeout_ms": {"type": "integer", "description": "前台执行时限（毫秒）。注意：这是「等多久后转后台」而非「等多久就杀掉」——到点后命令会被转入后台继续运行、进程不被终止，系统每 60 秒自动检查一次进度直到结束。长时间任务（编译/装依赖/跑测试）建议省略本参数用默认值，或显式设大（如 600000 = 10 分钟）。"},
                     "run_in_background": {"type": "boolean", "description": "后台运行，返回进程 ID", "default": false},
                     "timeout_to_background": {"type": "boolean", "description": "超时后自动转后台", "default": false}
                 },

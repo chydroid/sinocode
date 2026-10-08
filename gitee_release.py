@@ -72,61 +72,73 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-修复 4 个用户实测报告的运行期缺陷：推理模型思考输出丢失、Provider 切换提示刷屏、
-插话指令未执行、小红书 LLM 设置保存失败/误报未连接。
+修复 `run_command` 频繁中断：命令超时不再被硬杀，转入后台继续执行，并每 60 秒自动轮询。
 
-### 一、space-bunny 等推理模型「仅工具调用轮次没有思考输出」
+### 一、真正的根因：时限判定此前几乎从未生效
 
-**现象**：使用 `stealth/space-bunny-alpha` 等推理模型时，模型返回工具调用的那些轮次
-只看到工具卡片，完全看不到思考过程。
+排查发现，三条时限判定（用户 `timeout_ms` / `MAX_FOREGROUND_WALL` / 空闲超时）
+都写在 `execute_run_command_streaming` 的 `select!` 里一个 `sleep(1s)` 分支中。
 
-**根因**：这类推理模型在「只返回工具调用」的轮次里，把完整 reasoning 放在**最后一个
-chunk 的 `choices[].message.reasoning_content`**（而非逐 delta 流式下发的
-`delta.reasoning_content`）。而 `collect_stream` 只读取 `choice.delta`，且 `StreamChoice`
-结构体没有 `message` 字段 —— serde 对未知字段静默忽略，于是这段思考被整体丢弃。
-（这与非流式响应 `ChatResponse.choices[i].message.reasoning_content` 的形状一致。）
+**`select!` 每轮循环都会重建所有分支的 future** —— 别的分支（最常见：stdout 读到一行）
+一旦先完成，那个 `sleep(1s)` future 就被 drop，**1 秒计时归零重来**。于是对
+**持续输出**的命令（编译进度条、带进度条的测试、ping），该分支永远等不满 1 秒：
 
-**修复**：
-- `OpenAiSseStream`（`provider.rs`）解析每个 chunk 时，用 raw JSON 兜底提取
-  `choices[0].message.reasoning_content`（及 `reasoning` 别名），**仅当 delta 阶段完全无
-  思考时**并入 `delta.thinking`，避免与已流式下发的思考重复。思考块渲染在工具卡片上方。
-- `collect_stream` 累计思考文本存入 `last_inference_reasoning`，`step_infer` 写入助手消息的
-  `reasoning_content`（此前 `assistant_with_tools` 恒为 `None`，思考从不持久化）。
-- 新增回归测试 `test_sse_stream_maps_final_message_reasoning_to_thinking`。
+- `user_timeout` 到期不触发
+- `MAX_FOREGROUND_WALL = 600` 同样形同虚设
+- 只有空闲超时碰巧能用（空闲时本就没输出，sleep 能跑满）
 
-### 二、小红书 LLM 设置保存失败 / 正常可用却显示「未连接」
+实测证据（每秒输出一行的循环 + `timeout_ms: 500`）：
 
-**根因**：小红书 provider 的 `model` 字段是过时值 `glm-5.3-flash`（该模型实际不存在），
-真实可用模型是 `dots3-note-prev`（在 `available_models` 中）。GUI 校验「默认模型必须在
-模型列表中」失败 → 无法保存；连接测试用不存在的模型 → 误判失败；`health_check` 只按
-`available_models` 匹配 provider → 匹配不到而误报「未连接」。
+| | 耗时 | background_id |
+| --- | --- | --- |
+| 修复前 | 跑满 **30.16 秒**才返回 | `None`（时限完全没触发） |
+| 修复后 | **517 毫秒**返回 | `Some(1)`，进程仍存活 |
 
-**修复**：
-- `Settings.tsx`：默认模型不在 `available_models` 时自动并入；连接测试改用真实可用模型。
-- `lib.rs` `health_check`：provider 匹配同时按 `available_models` **或** `default_model`。
+**修复**：三条判定全部移入**已存在的 100ms `tick` 分支** —— `tokio::time::interval`
+跨循环累积计时，不受 select 分支抖动影响。
 
-### 三、Provider 自动切换提示每轮刷屏
+### 二、超时语义：硬杀 → 移交后台
 
-**现象**：任务运行中因模型无输出自动切换 provider 后，**每轮迭代**都提示
-`provider 切换：X → Y（原因：…），将重发约 N input tokens`。
+| 层 | 修复前 | 修复后 |
+| --- | --- | --- |
+| 用户显式 `timeout_ms` | **`terminate_tree()` 硬杀整棵进程树** | 移交后台，进程继续跑 |
+| 非流式默认超时 | 生产 `command_timeout_secs=120` 偏短 | 下限抬到 **180 秒** |
+| `MAX_FOREGROUND_WALL` | 600 秒 | **180 秒** |
 
-**修复**：`step_infer` 新增 `last_failover_notice` 去重 —— 同一 from→to 切换只提示一次，
-fallback 解除时清空。
+- 模型显式传 `timeout_ms` 后被硬杀，只看到「命令执行超时，已终止」，无法得知命令其实
+  已跑完 99% —— 这是用户感知「经常中断」的直接来源。
+- `MAX_FOREGROUND_WALL` 原为 600 秒，意味着持续输出的长命令要占住 agent 整整 10 分钟
+  才转背景，期间用户无法插话、agent 无法推进下一步。
+- 非流式路径走 `spawn_blocking` 无法中途移交，故只抬高其默认下限；模型显式传值仍按
+  其本意生效，不被改写。
 
-### 四、任务执行中间「插话」指令未执行
+### 三、轮询 120s → 60s，且结束不再静默
 
-**根因**：插话软中断只在迭代边界与工具调用后消费；若插话在最后一轮推理期间到达，
-agent 直接进入收尾 `return`，错过消费点，指令残留队列永不执行。
+- 看护任务间隔 **120s → 60s**；静默容忍 5 → **10** 次（间隔减半但总时长仍约 10 分钟，
+  判定标准不变）。
+- **进程结束时主动推送退出码 + 输出尾部**（原为静默 return，用户无从判断命令成功还是
+  失败）。与「不中断」配套：既然不终止，就得让用户看得见最终结果。确属卡死才 kill。
+- 提示语改为「进程未被终止，仍在继续运行」+「每 60 秒自动检查一次」，避免模型误以为
+  命令已死而重复发起同一个命令。
 
-**修复**：`Responding` 收尾前检查 `pending_count>0`，若有未消费软中断则重新进入主循环执行。
+### 四、工具 schema 同步
+
+`run_command` 的 `timeout_ms` 描述原为「超时毫秒」，容易被模型理解为「到点就杀」。
+改为明确说明这是「等多久后转后台而非杀掉」，并建议长任务省略或设大。
 
 ### 验证
 
 | 项 | 结果 |
 | --- | --- |
+| `cargo test -p cncoder-tools --lib` | **526 passed / 0 failed** |
+| `cargo test -p cncoder-tools --tests` | **39 passed / 0 failed**（9+10+20） |
 | `cargo test -p cncoder-core --lib` | **2005 passed / 0 failed** |
-| `cargo test -p cncoder-models --lib` | **270 passed / 0 failed**（含新增 SSE 回归测试） |
-| GUI `vitest run` | **276 passed / 0 failed**（20 个测试文件） |
+| `cargo test -p cncoder-core --test integration` | **59 passed / 0 failed** |
+
+新增 3 条回归测试，其中主测试**已做有效性验证**：把修复临时退回硬杀实现后精确失败于
+「期望提示转入后台执行，实际: 命令退出码: 1」，恢复后 3/3 稳定通过。
+测试素材用**纯计算的每秒输出一行循环**而非 `ping` —— `ping` 依赖 ICMP，沙箱/容器内
+可能立刻退化为退出码 1，使测试随机失败。
 """
 
 
