@@ -1,3 +1,56 @@
+## [1.0.445] — 2026-10-08
+
+### 子代理结论取回链路修复：打通 read_tool_result 最后一环
+
+对 2026-10-08 20:48 会话（9704 条事件）做子代理执行链路复查，发现并修复一个**让子代理
+结论彻底取不回**的断链 bug。
+
+#### 一、会话实证
+
+- 该会话调用 `run_subagents_parallel` 两次：第一次因模型漏传 `tasks` 被参数校验拒绝；
+  第二次成功，但 `duration_ms=299908` —— 整批**阻塞主流程整整 5 分钟**。
+- 批结束后返回 `[SUBAGENT_BATCH]`，4 份子代理结论各自压缩为「摘要 + 一行取回索引」。
+- **真 bug**：模型随即连发 **4 次 `read_tool_result({"id": "<uuid>"})` 全部失败**，
+  原因是 `'tool_call_id' is a required property` → 4 份完整结论**一份都没取回**。
+
+#### 二、两项要求的现状核对
+
+- **要求一「子代理派出后要看到执行进度」：已实现。**
+  - `SubagentStep`：运行期每轮工具调用一条（如「explore-2：正在 read_file …」），不落盘。
+  - `SubagentProgress`：每份结论完成即上报一条，**持久化**。
+  - 采集循环用 `join_next()` + `while collected.len() < total`，**完成一个 emit 一个**，
+    不在批末统一发 —— GUI/CLI 能实时看到「谁先完成」。
+- **要求二「谁先完成就先反馈主流程」：按协议约束做「等效实现」，本轮修复其最后一环。**
+  - OpenAI 兼容协议下一轮 的 `tool_result` 只能是单条消息，无法把一条工具调用的结果拆成
+    多条先后发给模型；真流式需要 provider 支持异步 tool result（协议层变更）。
+  - 现采用等效实现：每份子代理结论**完成即写** `tool_result_store`（键 = 子代理自身 UUID），
+    父层给「摘要 + 取回索引」，模型随时可单份取回，不必等批末。
+  - 断链点：取回提示写的是 `id=...`，而 `read_tool_result` 的参数名是 `tool_call_id`
+    且 schema 声明 `additionalProperties: false` → 模型按提示传 `id` 被硬拒。
+
+#### 三、修复内容
+
+- `executor.rs`：`execute_read_tool_result` 现接受 `tool_call_id` **或** `id`（二者等价、
+  向后兼容）；两者都缺时返回可读错误，而非被 schema 直接拒绝。
+- `registry.rs`：schema 增加 `id` 属性、移除 `required: ["tool_call_id"]`，描述点明
+  「工具调用 ID 或子代理结论 UUID」。
+- `agent.rs` / CLI `main.rs`：取回提示统一改成 `tool_call_id=...（id 为等价别名）`，
+  从源头消除「提示里的参数名 ≠ 工具参数名」这一错配。
+- 回归测试 `test_read_tool_result_accepts_id_alias` 覆盖三种情形：`id` 可取回 /
+  `tool_call_id` 仍可用 / 两者都缺给出可读错误。已做有效性验证：临时退回别名实现后
+  精确失败于「按 id 取回应成功」，恢复后通过。
+
+#### 四、验证
+
+| 项 | 结果 |
+|---|---|
+| `cargo test -p cncoder-tools --lib` | **527 passed / 0 failed** |
+| `cargo test -p cncoder-core --lib` | **2005 passed / 0 failed** |
+| `cargo build -p cncoder-cli` | 编译通过 |
+
+> 已知上限（本版未改）：`run_subagents_parallel` 仍会阻塞到整批结束才返回汇总。
+> 彻底消除「被最慢子代理拖住」需要 provider 层的异步 tool result 支持，已在后续版本规划。
+
 ## [1.0.444] — 2026-10-08
 
 ### run_command 频繁中断修复：超时不再硬杀进程，转后台继续执行
