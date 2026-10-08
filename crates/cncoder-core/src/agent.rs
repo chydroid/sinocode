@@ -9394,7 +9394,7 @@ impl AgentLoop {
             if self.cancellation_token.is_cancelled() {
                 info!("收到取消信号，终止 run 循环");
                 // 后台任务已在飞，占位结果必须改成可读说明，不能停在「后台执行中」
-                self.abandon_async_tools("用户已取消任务");
+                self.abandon_async_tools("用户已取消任务").await;
                 let _ = self
                     .event_tx
                     .send(AgentStreamEvent::Error("推理已被用户取消".to_string()))
@@ -9434,6 +9434,8 @@ impl AgentLoop {
                         inactivity_secs, self.config.agent_timeout_secs
                     )))
                     .await;
+                // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
+                self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
                 return Ok((
                     AgentOutput::Error(format!(
                         "Agent 连续 {}s 无有效产出（超过总超时 {}s），任务已停止。",
@@ -9487,6 +9489,8 @@ impl AgentLoop {
                         wall_no_content_secs
                     )))
                     .await;
+                // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
+                self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
                 return Ok((
                     AgentOutput::Error(format!(
                         "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止。",
@@ -9537,6 +9541,8 @@ impl AgentLoop {
                         consecutive_no_content_iterations
                     )))
                     .await;
+                // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
+                self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
                 return Ok((
                     AgentOutput::Error(format!(
                         "模型连续 {} 次迭代未输出实际内容（仅思考/工具调用），已自动停止。",
@@ -9614,6 +9620,8 @@ impl AgentLoop {
                             self.state.state = AgentState::Idle;
                             self.state.error_message = None;
                             self.save_context_snapshot().await;
+                            // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
+                            self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
                             return Ok((
                                 AgentOutput::Text(notice),
                                 std::mem::take(&mut self.messages),
@@ -9806,6 +9814,8 @@ impl AgentLoop {
                                     no_content_timeout_secs
                                 )))
                                 .await;
+                            // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
+                            self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
                             return Ok((
                                 AgentOutput::Error(format!(
                                     "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止。",
@@ -9870,6 +9880,8 @@ impl AgentLoop {
                                     reason
                                 )))
                                 .await;
+                            // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
+                            self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
                             return Ok((
                                 AgentOutput::Error(format!("{}，已自动停止。", reason)),
                                 std::mem::take(&mut self.messages),
@@ -10071,7 +10083,13 @@ impl AgentLoop {
                     // 有界性由两层保证：任务自身的 max_wait（默认 600s）与这里的
                     // 剩余总超时窗口；且每轮等待后任务必然从登记表移除（完成或放弃），
                     // 所以不会形成无限循环。
-                    if self.has_blocking_async_tools() {
+                    //
+                    // v1.0.447：改成 while —— 一次 `wait_settle` 可能先捞到**非阻塞**
+                    // 结果（后台命令跑完了），此时阻塞型任务（子代理批次）仍在飞，
+                    // 若就此收尾会把它的结论一起放弃掉。循环直到「没有阻塞型任务」
+                    // 或「等不到结果」为止。
+                    let mut reenter_main_loop = false;
+                    while self.has_blocking_async_tools() {
                         let remaining_budget = self
                             .config
                             .agent_timeout_secs
@@ -10079,30 +10097,48 @@ impl AgentLoop {
                         let hard_cap = std::time::Duration::from_secs(
                             remaining_budget.min(crate::async_tool::ASYNC_TOOL_MAX_WAIT_SECS),
                         );
-                        if hard_cap > std::time::Duration::ZERO {
-                            info!(
-                                "收尾前等待后台任务：{} 个在飞（{}），上限 {}s",
-                                self.async_tools.len(),
-                                self.async_tools.pending_labels().join("、"),
-                                hard_cap.as_secs()
-                            );
-                            let got = self.wait_async_tools_at_settlement(hard_cap).await;
-                            if got {
-                                // 结果已回填并攒好提醒；回到主循环让模型继续处理
-                                last_activity_instant = std::time::Instant::now();
-                                self.handle_event(AgentEvent::UserMessage(
-                                    "后台任务已有结果返回，请继续。".to_string(),
-                                ))
-                                .await?;
-                                continue;
-                            }
+                        if hard_cap == std::time::Duration::ZERO {
+                            break;
                         }
-                        // 拿不到结果（已超时 / 预算耗尽）→ 放弃剩余任务，
-                        // 把占位结果改写成可读说明，绝不给模型留一句「后台执行中」。
-                        if self.has_pending_async_tools() {
-                            self.abandon_async_tools("任务已收尾，不再等待后台任务");
+                        info!(
+                            "收尾前等待后台任务：{} 个在飞（{}），上限 {}s",
+                            self.async_tools.len(),
+                            self.async_tools.pending_labels().join("、"),
+                            hard_cap.as_secs()
+                        );
+                        let before = self.async_tools.len();
+                        let got = self.wait_async_tools_at_settlement(hard_cap).await;
+                        // 等待本身是有效活动：不刷新会让「产出感知超时」
+                        // 把这段时间算成模型卡死（后台任务跑 5 分钟很常见）。
+                        last_activity_instant = std::time::Instant::now();
+                        if got {
+                            // 拿到阻塞型结论：回到主循环让模型基于真实结果继续。
+                            self.handle_event(AgentEvent::UserMessage(
+                                "后台任务已有结果返回，请继续。".to_string(),
+                            ))
+                            .await?;
+                            reenter_main_loop = true;
+                            break;
+                        }
+                        // got == false 有两种情况，只能靠「登记表是否变短」区分：
+                        //   ① 只回收到非阻塞结果（已回填）而阻塞型仍在飞 → 继续等
+                        //   ② 什么都没收到（deadline / 预算耗尽）→ 必须退出，
+                        //      否则 `has_blocking_async_tools()` 恒为真会死等。
+                        if self.async_tools.len() >= before {
+                            break;
                         }
                     }
+                    if reenter_main_loop {
+                        continue;
+                    }
+                    // 拿不到结果（已超时 / 预算耗尽 / 只剩非阻塞任务）→ 收口剩余任务，
+                    // 把占位结果改写成可读说明，绝不给模型留一句「后台执行中」。
+                    //
+                    // v1.0.447：必须在 `has_blocking_async_tools()` 判断**之外**执行——
+                    // 此前只在该分支内清理，纯后台命令的占位会带着「结果会自动回填」
+                    // 的承诺被留在历史里，而回填再也不会发生。
+                    self.settle_all_async_tools("任务已收尾，不再等待后台任务")
+                        .await;
 
                     // Responding 状态下自动转换到 Idle
                     if let Err(e) = self.handle_event(AgentEvent::FinalResponse).await {
@@ -10213,6 +10249,10 @@ impl AgentLoop {
                             Some(digest_tools)
                         },
                     );
+                    // v1.0.447：兜底收口（正常路径已在 Responding 收过，此处防的是
+                    // UserInterrupt 等其它转入 Idle 的路径）：占位不留「后台执行中」。
+                    self.settle_all_async_tools("任务已结束，不再等待后台任务")
+                        .await;
                     // 返回前保存 context_snapshot
                     self.save_context_snapshot().await;
                     return Ok((output, std::mem::take(&mut self.messages)));
@@ -10255,6 +10295,9 @@ impl AgentLoop {
                     }
                     // 发送任务失败通知（借鉴 jcode notify_email）
                     Self::notify_task_failed(&self, &err_msg, elapsed_ms).await;
+                    // v1.0.447：错误退出同样要收口，否则占位永远停在「后台执行中」
+                    self.settle_all_async_tools("任务出错退出，不再等待后台任务")
+                        .await;
                     // 返回前保存 context_snapshot
                     self.save_context_snapshot().await;
                     return Ok((
@@ -16850,14 +16893,6 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         action_keywords.iter().any(|k| request_lower.contains(k))
     }
 
-    /// 若工具执行结果携带后台 ID，挂接后台看护轮询任务。
-    ///
-    /// 被"前台超时/空闲超时自动转后台"（见 executor.rs）的 `run_command` 返回
-    /// `background_id=Some(id)`。这里为其 spawn 一个独立 tokio 看护任务：
-    /// 每 60s 轮询后台进程输出，有进展重置计数继续等；连续 10 次（10×60s）无任何
-    /// 进展则 kill 进程树并向 GUI（event_tx + event_bus）发布可见错误，避免真卡死
-    /// 无限等待。进程正常结束时会主动推送退出码与输出尾部。
-    /// 同一 id 只在同一 agent 运行期内 watch 一次。
     /// 若工具执行结果携带后台 ID，把「等它跑完」登记为**异步工具任务**。
     ///
     /// 被"前台超时/空闲超时自动转后台"（见 executor.rs）的 `run_command` 返回
@@ -16948,6 +16983,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         /// 连续无输出增长多少次判定卡死（10 × 60s = 10 分钟）。
         const MAX_SILENT_CHECKS: u32 = 10;
 
+        let watch_started = std::time::Instant::now();
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(POLL_INTERVAL_SECS));
         // 首次 tick 立即触发一次初始检查
         interval.tick().await;
@@ -16965,7 +17001,8 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                     return crate::async_tool::AsyncToolOutcome::failure(format!(
                         "后台进程 #{} 已不存在（已被清理或被外部终止）",
                         bg_id
-                    ));
+                    ))
+                    .with_elapsed_ms(watch_started.elapsed().as_millis() as u64);
                 }
             };
 
@@ -17009,10 +17046,11 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 }
                 tracing::info!("后台看护：进程 {} 已结束（exit={:?}）", bg_id, info.exit_code);
                 // v1.0.446：结果回填给模型（此前只进 GUI，模型无从得知成败）
-                return match info.exit_code {
+                let outcome = match info.exit_code {
                     Some(0) => crate::async_tool::AsyncToolOutcome::success(msg),
                     _ => crate::async_tool::AsyncToolOutcome::failure(msg),
                 };
+                return outcome.with_elapsed_ms(watch_started.elapsed().as_millis() as u64);
             }
 
             let current_len = info.stdout.len() + info.stderr.len();
@@ -17042,7 +17080,8 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 }
                 let _ = executor.kill_background_process(bg_id).await;
                 tracing::warn!("后台看护：进程 {} 连续 {} 次无进展，已 kill\n{}", bg_id, MAX_SILENT_CHECKS, msg);
-                return crate::async_tool::AsyncToolOutcome::failure(msg);
+                return crate::async_tool::AsyncToolOutcome::failure(msg)
+                    .with_elapsed_ms(watch_started.elapsed().as_millis() as u64);
             }
             tracing::debug!(
                 "后台看护：进程 {} 第 {} 次检查无新输出（len={}），继续观察",
@@ -17105,12 +17144,14 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
 
         let done = self.async_tools.poll();
         if done.is_empty() {
-            return false;
+            // 进度本身也是有效产出（后台任务确实在推进），同样要刷新活动基准，
+            // 否则长时间分批返回的子代理会被「产出感知超时」误判为卡死。
+            return progressed;
         }
         let count = done.len();
         for c in done {
             let is_subagent_batch = c.tool_name == "run_subagents_parallel";
-            self.apply_async_completion(&c);
+            self.apply_async_completion(&c).await;
             // 子代理批次的 SubagentStop 生命周期 hook：派发时只发了 Start，
             // 批完成（在后台任务里）才有机会发 Stop —— 那里拿不到 &self，故在此补发。
             if is_subagent_batch {
@@ -17129,6 +17170,10 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
     ///
     /// 只在 `Responding` 收尾时使用 —— 此时模型已无话可说，等一等后台结果
     /// 才不会让子代理/后台命令的产出被静默丢弃。`hard_cap` 由调用方给出总上限。
+    ///
+    /// 返回值语义（v1.0.447 收紧）：**只有回收到阻塞型任务才返回 true**。
+    /// 全部结果照样会被回填进历史，但为一个「dev server 已启动」这种非阻塞
+    /// 结果再跑一整轮推理不划算 —— 调用方据此决定是否重入主循环。
     async fn wait_async_tools_at_settlement(&mut self, hard_cap: std::time::Duration) -> bool {
         if self.async_tools.is_empty() {
             return false;
@@ -17138,23 +17183,44 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             return false;
         }
         let count = done.len();
+        let mut any_blocking = false;
         for c in &done {
-            self.apply_async_completion(c);
+            if c.blocking {
+                any_blocking = true;
+            }
+            self.apply_async_completion(c).await;
         }
-        info!("异步工具: 收尾等待回收 {} 个后台任务结果", count);
-        true
+        info!(
+            "异步工具: 收尾等待回收 {} 个后台任务结果（阻塞型: {}）",
+            count, any_blocking
+        );
+        any_blocking
+    }
+
+    /// 收尾/取消前把**所有**在飞异步任务收口。
+    ///
+    /// 必须覆盖 non-blocking 任务：后台长期命令（`blocking=false`）在
+    /// Responding 分支里不会被等待，若只在 `has_blocking_async_tools()` 为真时
+    /// 清理，它们的占位 tool_result 会带着一句「结果会在完成后自动回填」被留在
+    /// 历史里，而回填永远不会发生。
+    async fn settle_all_async_tools(&mut self, reason: &str) {
+        if self.async_tools.is_empty() {
+            return;
+        }
+        self.abandon_async_tools(reason).await;
     }
 
     /// 把一次异步任务完成落地：改写 tool_result + 发事件 + token 回流 + 攒提醒。
-    fn apply_async_completion(&mut self, c: &crate::async_tool::AsyncToolCompletion) {
+    ///
+    /// v1.0.447：事件改用 `send().await` 而非 `try_send`。`event_tx` 是有界
+    /// 通道，队列满时 `try_send` 会静默丢弃 `ToolCallFinished` —— 而占位阶段
+    /// 刻意没发过它，丢掉就意味着前端那张工具卡片**永久转圈**。宁可在此让出
+    /// 一个 await 点，也不能让收尾事件消失。
+    async fn apply_async_completion(&mut self, c: &crate::async_tool::AsyncToolCompletion) {
         use crate::async_tool::AsyncToolOutcome;
 
         let text = c.outcome.model_text();
-        let duration_ms = if c.outcome.elapsed_ms > 0 {
-            c.outcome.elapsed_ms
-        } else {
-            0
-        };
+        let duration_ms = c.outcome.elapsed_ms;
 
         // 1) 就地改写该 tool_call 对应的 tool_result 内容（占位 → 真实结果）
         let mut replaced = false;
@@ -17185,21 +17251,25 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         self.state.total_output_tokens += c.outcome.output_tokens;
 
         // 4) 事件：卡片收尾（此前只发了 Started，前端一直在转圈）+ 结果正文
-        let _ = self.event_tx.try_send(AgentStreamEvent::ToolCallFinished {
-            call_id: c.call_id.clone(),
-            tool_name: c.tool_name.clone(),
-            success: c.outcome.success,
-            duration_ms,
-            error_message: c.outcome.error.clone(),
-            recoverable: !c.outcome.success,
-        });
         let _ = self
             .event_tx
-            .try_send(AgentStreamEvent::ToolExecuted {
+            .send(AgentStreamEvent::ToolCallFinished {
+                call_id: c.call_id.clone(),
+                tool_name: c.tool_name.clone(),
+                success: c.outcome.success,
+                duration_ms,
+                error_message: c.outcome.error.clone(),
+                recoverable: !c.outcome.success,
+            })
+            .await;
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::ToolExecuted {
                 tool_name: c.tool_name.clone(),
                 result: text.clone(),
                 is_error: !c.outcome.success,
-            });
+            })
+            .await;
 
         // 5) 日志 + 攒一行提醒（下一次 step_build_prompt 注入）
         self.log_entry(LogEntry::ToolResult {
@@ -17216,16 +17286,33 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         } else {
             head.to_string()
         };
+        // 提醒文案必须区分成败：把「等 600 秒没等到、已放弃」写成「已完成」
+        // 会让模型误以为拿到了结论，是比不给提醒更糟的误导。
+        let headline = if c.outcome.success {
+            "[后台任务完成]"
+        } else if c.timed_out {
+            "[后台任务未完成即放弃]"
+        } else {
+            "[后台任务失败]"
+        };
+        let tail = if c.outcome.success {
+            "结果已回填到该次工具调用的结果中，请据此继续，\
+             不要用相同的参数重复发起同一个后台任务。"
+        } else {
+            "该结果同样已回填到该次工具调用的结果中；\
+             若这项结论仍然必要，请换一种可行方式重新获取（例如缩小范围重派）。"
+        };
         self.async_nudges.push(format!(
-            "[后台任务完成] {}（{}）{}。结果已回填到该次工具调用的结果中，\
-             请据此继续，不要用相同的参数重复发起同一个后台任务。",
+            "{} {}（{}）{}。{}",
+            headline,
             c.label,
             c.tool_name,
             if preview.is_empty() {
                 "".to_string()
             } else {
                 format!("：{}", preview)
-            }
+            },
+            tail
         ));
 
         if let AsyncToolOutcome { success: false, .. } = c.outcome {
@@ -17257,13 +17344,13 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
     }
 
     /// 放弃全部在飞异步任务（取消/错误收尾时调用），结果以可读说明回填。
-    fn abandon_async_tools(&mut self, reason: &str) {
+    async fn abandon_async_tools(&mut self, reason: &str) {
         if self.async_tools.is_empty() {
             return;
         }
         let done = self.async_tools.abandon_all(reason);
         for c in &done {
-            self.apply_async_completion(c);
+            self.apply_async_completion(c).await;
         }
         warn!(
             "已放弃 {} 个在飞异步工具任务：{}",
@@ -31534,7 +31621,9 @@ mod tests {
             std::future::pending::<crate::async_tool::AsyncToolOutcome>(),
         );
 
-        agent.abandon_async_tools("任务已收尾，不再等待后台任务");
+        agent
+            .abandon_async_tools("任务已收尾，不再等待后台任务")
+            .await;
 
         let text = agent
             .messages
@@ -31695,6 +31784,65 @@ mod tests {
         let before = agent.async_tools.len();
         agent.maybe_spawn_background_watch(&tc, &mut result);
         assert_eq!(agent.async_tools.len(), before, "同一后台 id 只应 watch 一次");
+    }
+
+
+    /// v1.0.447：收尾必须连 **non-blocking** 任务一起收口。
+    ///
+    /// 后台长期命令（dev server）在 Responding 分支里不会被等待，若只在
+    /// `has_blocking_async_tools()` 成立时清理，它的占位会带着「结果会在完成后
+    /// 自动回填」被留在历史里，而回填永远不会发生。
+    ///
+    /// **有效性验证**：把 `settle_all_async_tools` 换成
+    /// `if self.has_blocking_async_tools() { abandon(...) }` 后，本测试精确失败
+    /// 于「非阻塞任务的占位也必须被收口」。
+    #[tokio::test]
+    async fn test_settlement_rewrites_non_blocking_placeholder() {
+        let provider = MockProvider::new_with_text_response("你好");
+        let mut agent = create_test_agent(provider);
+
+        agent
+            .messages
+            .push(ChatMessage::tool_result("call_bg_2", "占位：后台执行中"));
+        agent.register_async_tool(
+            crate::async_tool::AsyncTaskMeta {
+                call_id: "call_bg_2".to_string(),
+                tool_name: "run_command".to_string(),
+                label: "后台命令 #7".to_string(),
+                max_wait_secs: 30,
+                total: 0,
+                blocking: false,
+            },
+            std::future::pending::<crate::async_tool::AsyncToolOutcome>(),
+        );
+        assert!(
+            !agent.has_blocking_async_tools(),
+            "后台命令不应阻塞收尾，否则 dev server 会把整轮任务卡死"
+        );
+
+        agent
+            .settle_all_async_tools("任务已收尾，不再等待后台任务")
+            .await;
+
+        let text = agent
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_bg_2"))
+            .expect("应存在该 tool_call 的结果消息")
+            .content
+            .as_text();
+        assert!(
+            !text.contains("占位"),
+            "非阻塞任务的占位也必须被收口，实际: {}",
+            text
+        );
+        assert!(
+            text.contains("仍在继续运行"),
+            "non-blocking 放弃文案须说明进程可能仍在运行，实际: {}",
+            text
+        );
+        assert!(!agent.has_pending_async_tools());
     }
 
 }

@@ -1,3 +1,57 @@
+## [1.0.447] — 2026-10-09
+
+### 异步 tool result 复查修复：别再让「已完成的结果」被一句放弃说明覆盖
+
+对 v1.0.446 的「占位 + 回填」实现做了一次逐行复查，修掉 6 个问题。前 3 个是
+**会真的丢结果或永久卡住占位**的缺陷，都在 `async_tool.rs`：
+
+| # | 问题 | 后果 | 修复 |
+| --- | --- | --- | --- |
+| 1 | `poll()` 不回收过期任务，`max_wait` 只在收尾等待时生效 | 模型还在正常迭代时，一个跑满 600s 的任务会永远挂在登记表里，那条占位 tool_result 一直停在「后台执行中」 | `poll()` 末尾合并 `drain_expired()` |
+| 2 | `wait_settle()` 一上来就 `if !has_blocking() { return }` | 后台命令**已经跑完但还没被 poll** 时直接返回空，随后调用方的 `abandon_all` 把它报成「未完成即被放弃」，**真实结果被覆盖** | 先无条件 `poll()` 一次，有结果直接返回 |
+| 3 | `abandon_all()` 无条件把任务写成「放弃」 | 任务在「上次轮询」与「本次放弃」之间刚好跑完，结论被丢弃 | 放弃前先 `try_collect()`，已完成就用真实结果 |
+
+后 3 个是收尾语义与文案问题：
+
+4. **收尾只清理阻塞型任务**：后台长期命令（`blocking=false`）的占位会带着
+   「结果会在完成后自动回填」的承诺留在历史里，而回填再也不会发生。
+   新增 `settle_all_async_tools()`，收尾/取消/错误退出/提前自停共 9 个退出点
+   一律收口；`non-blocking` 的放弃文案另加「该后台进程可能仍在继续运行」。
+5. **收尾重入循环会误放弃阻塞型任务**：`wait_settle` 可能先捞到非阻塞结果，
+   此时若就此收尾，仍在飞的子代理批次结论会被一起放弃。改为 `while` 循环，
+   以「登记表是否变短」判断是否值得继续等；且**只有阻塞型结果才重入主循环**
+   —— 不为一个「dev server 已启动」再烧一整轮推理。
+6. **提醒文案不分成败**：把「等 600 秒没等到、已放弃」写成「[后台任务完成]」
+   会让模型误以为拿到了结论。现在区分 `完成 / 失败 / 未完成即放弃` 三种措辞，
+   非成功时改用「请换一种可行方式重新获取」而非「不要重复派发」。
+
+另有两处改进：
+
+- `apply_async_completion` 的事件从 `try_send` 改为 `send().await`。`event_tx`
+  是有界通道，队列满时 `try_send` 会静默丢弃 `ToolCallFinished`，而占位阶段
+  刻意没发过它 —— 丢掉就意味着前端那张工具卡片**永久转圈**。
+- 后台看护回填补上真实耗时（此前 `duration_ms` 恒为 0）；`poll_async_tools`
+  在「只有进度推进」时也返回 true，避免长时间分批返回的子代理被
+  「产出感知超时」误判为卡死。顺带删掉 `maybe_spawn_background_watch` 上
+  重复残留的一段旧文档注释。
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo test -p cncoder-core --lib` | **2020 passed / 0 failed** |
+| `cargo test -p cncoder-core --test integration` | **59 passed / 0 failed** |
+| `cargo test -p cncoder-tools --lib` | **528 passed / 0 failed** |
+| `cargo test -p cncoder-tools --tests` | **9+10+20+6+5+8+2 全通过** |
+
+新增 4 条回归测试，其中 3 条（问题 1/2/3）**一次性做了有效性验证**：把三处修复
+同时退回后，三条测试精确失败于各自的断言（`poll_reclaims_expired_task_during_normal_iteration`
+/ `wait_settle_collects_finished_non_blocking_task` / `abandon_all_keeps_result_of_already_finished_task`），
+恢复后 12/12 稳定通过。
+
+> 注：`cargo test -p cncoder-tools --lib` 首次合并跑出现 3 条失败且耗时 410s
+> （单独重跑 42s、528 全绿）—— 仍是并发负载抖动，非本次改动引入。
+
 ## [1.0.446] — 2026-10-08
 
 ### 真异步 tool result：主流程不再被最慢的子代理阻塞

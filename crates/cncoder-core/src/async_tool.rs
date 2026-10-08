@@ -141,6 +141,12 @@ pub struct AsyncToolCompletion {
     pub outcome: AsyncToolOutcome,
     /// 是否因超时被放弃（超时也有 outcome，内容是可读的放弃说明）
     pub timed_out: bool,
+    /// 该任务是否阻塞本轮收尾。
+    ///
+    /// 收尾阶段据此决定是否值得**再跑一轮推理**：阻塞型任务（并行子代理批次）
+    /// 的结论是模型要继续干活的依据，必须回去；非阻塞型（后台长期命令）只是
+    /// 顺带回收，为一个「已启动的 dev server」再烧一轮推理不划算。
+    pub blocking: bool,
 }
 
 /// 单个在飞的异步工具任务
@@ -320,6 +326,11 @@ impl AsyncToolRegistry {
     }
 
     /// 非阻塞收取所有已完成的任务（供主循环每次迭代调用）。
+    ///
+    /// v1.0.447：同时回收**已超 max_wait** 的任务。此前过期只在收尾等待
+    /// （`wait_settle`）里处理，于是「模型还在正常迭代、没有走到 Responding」
+    /// 时，一个跑满 600s 仍未结束的任务会一直挂在登记表里，那条占位
+    /// tool_result 永远停在「后台执行中」—— `max_wait` 形同虚设。
     pub fn poll(&mut self) -> Vec<AsyncToolCompletion> {
         let mut done = Vec::new();
         let mut i = 0usize;
@@ -334,12 +345,14 @@ impl AsyncToolRegistry {
                         label: t.label,
                         outcome,
                         timed_out: false,
+                        blocking: t.blocking,
                     });
                     // remove 后索引不变，不递增
                 }
                 None => i += 1,
             }
         }
+        done.extend(self.drain_expired());
         done
     }
 
@@ -348,6 +361,14 @@ impl AsyncToolRegistry {
     /// 返回的列表可能包含超时被放弃的任务（`timed_out = true`），其 outcome
     /// 是可读的放弃说明，调用方照常回填即可 —— 不静默丢结果。
     pub async fn wait_settle(&mut self, hard_cap: Duration) -> Vec<AsyncToolCompletion> {
+        // v1.0.447：先无条件收一次。若此时只有 non-blocking 任务（后台长期命令）
+        // 且刚好已跑完，直接 return 会让它留在登记表里，被随后的
+        // `abandon_all` 误报成「未完成即被放弃」，真实结果反被覆盖掉。
+        let ready = self.poll();
+        if !ready.is_empty() {
+            return ready;
+        }
+
         // 只等「阻塞型」任务：后台长期命令（blocking=false）不该卡住收尾。
         if !self.has_blocking() {
             return Vec::new();
@@ -398,6 +419,7 @@ impl AsyncToolRegistry {
                     ))
                     .with_elapsed_ms(elapsed),
                     timed_out: true,
+                    blocking: t.blocking,
                 });
             } else {
                 i += 1;
@@ -407,21 +429,43 @@ impl AsyncToolRegistry {
     }
 
     /// 放弃全部在飞任务（Agent 收尾/取消时调用），返回可回填的说明列表。
+    ///
+    /// v1.0.447：放弃前先 `try_collect()` 一次。任务可能在「上一次轮询」与
+    /// 「本次放弃」之间刚好跑完，此前无条件把它报成「未完成即被放弃」，
+    /// 真实结论被一句放弃说明覆盖 —— 与「绝不静默丢弃结果」的目标正好相反。
     pub fn abandon_all(&mut self, reason: &str) -> Vec<AsyncToolCompletion> {
         self.tasks
             .drain(..)
-            .map(|t| {
+            .map(|mut t| {
+                if let Some(outcome) = t.try_collect() {
+                    return AsyncToolCompletion {
+                        call_id: t.call_id,
+                        tool_name: t.tool_name,
+                        label: t.label,
+                        outcome,
+                        timed_out: false,
+                        blocking: t.blocking,
+                    };
+                }
                 let elapsed = t.elapsed_ms();
+                // non-blocking（后台长期命令）本来就不承诺等到结束，
+                // 文案要说明进程可能仍在运行，别让模型以为它被杀掉了。
+                let why = if t.blocking {
+                    reason.to_string()
+                } else {
+                    format!("{}（该后台进程可能仍在继续运行）", reason)
+                };
                 AsyncToolCompletion {
                     call_id: t.call_id,
                     tool_name: t.tool_name,
                     label: t.label.clone(),
                     outcome: AsyncToolOutcome::failure(format!(
                         "后台任务「{}」未完成即被放弃：{}",
-                        t.label, reason
+                        t.label, why
                     ))
                     .with_elapsed_ms(elapsed),
                     timed_out: true,
+                    blocking: t.blocking,
                 }
             })
             .collect()
@@ -588,6 +632,123 @@ mod tests {
         assert!(text.contains("explore-2"), "进度文案: {}", text);
         assert!(text.contains("a.rs:42"), "首行结论必须在: {}", text);
         assert!(text.contains("重复派发"), "必须提醒模型不要重复派发: {}", text);
+    }
+
+
+    /// v1.0.447：过期任务必须在**常规迭代**里就被回收。
+    ///
+    /// 此前 `drain_expired` 只在收尾等待时调用，模型还在正常迭代时一个跑满
+    /// max_wait 的任务会永远挂在登记表里，那条占位 tool_result 一直停在
+    /// 「后台执行中」—— `max_wait` 形同虚设。
+    ///
+    /// **有效性验证**：把 `poll()` 末尾的 `done.extend(self.drain_expired())`
+    /// 去掉后，本测试精确失败于「过期任务应在常规 poll 中被回收」。
+    #[tokio::test]
+    async fn poll_reclaims_expired_task_during_normal_iteration() {
+        let mut reg = AsyncToolRegistry::new();
+        reg.spawn(
+            AsyncTaskMeta {
+                call_id: "call_exp".to_string(),
+                tool_name: "run_subagents_parallel".to_string(),
+                label: "2 个子代理并行执行".to_string(),
+                max_wait_secs: 1,
+                total: 2,
+                blocking: true,
+            },
+            std::future::pending::<AsyncToolOutcome>(),
+        );
+        // 尚未到期
+        assert!(reg.poll().is_empty(), "未到期不应被回收");
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let done = reg.poll();
+        assert_eq!(done.len(), 1, "过期任务应在常规 poll 中被回收");
+        assert!(done[0].timed_out);
+        assert!(reg.is_empty());
+    }
+
+    /// v1.0.447：放弃时若任务**刚好已经跑完**，必须回填真实结果，
+    /// 不能被一句「未完成即被放弃」覆盖掉。
+    ///
+    /// 真实时序：收尾等待返回空 → 走放弃分支，而这中间后台任务完成了。
+    ///
+    /// **有效性验证**：把 `abandon_all` 里的 `try_collect()` 前置去掉后，
+    /// 本测试精确失败于「已完成的任务不能被报成放弃」。
+    #[tokio::test]
+    async fn abandon_all_keeps_result_of_already_finished_task() {
+        let mut reg = AsyncToolRegistry::new();
+        reg.spawn(
+            AsyncTaskMeta {
+                call_id: "call_done".to_string(),
+                tool_name: "run_command".to_string(),
+                label: "后台命令 #1".to_string(),
+                max_wait_secs: 10,
+                total: 0,
+                blocking: false,
+            },
+            async { AsyncToolOutcome::success("退出码 0，构建成功") },
+        );
+        // 等到后台任务确实完成
+        for _ in 0..100 {
+            if !reg.poll().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // 模拟「刚完成但还没被 poll」：重新登记一个已完成的任务
+        reg.spawn(
+            AsyncTaskMeta {
+                call_id: "call_done2".to_string(),
+                tool_name: "run_command".to_string(),
+                label: "后台命令 #2".to_string(),
+                max_wait_secs: 10,
+                total: 0,
+                blocking: false,
+            },
+            async { AsyncToolOutcome::success("退出码 0，测试通过") },
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let abandoned = reg.abandon_all("任务已收尾");
+        assert_eq!(abandoned.len(), 1);
+        let c = &abandoned[0];
+        assert!(
+            !c.timed_out,
+            "已完成的任务不能被报成放弃，实际: {}",
+            c.outcome.model_text()
+        );
+        assert!(
+            c.outcome.model_text().contains("测试通过"),
+            "必须保留真实结果，实际: {}",
+            c.outcome.model_text()
+        );
+    }
+
+    /// v1.0.447：`wait_settle` 在无阻塞任务时也要先收一次已完成的结果。
+    ///
+    /// 此前直接 `return Vec::new()`，随后调用方的 `abandon_all` 会把这个已经
+    /// 跑完的后台命令报成「未完成即被放弃」，真实结果反被覆盖。
+    ///
+    /// **有效性验证**：把 `wait_settle` 开头的无条件 `poll()` 去掉后，
+    /// 本测试精确失败于「已完成的结果必须被 wait_settle 收走」。
+    #[tokio::test]
+    async fn wait_settle_collects_finished_non_blocking_task() {
+        let mut reg = AsyncToolRegistry::new();
+        reg.spawn(
+            AsyncTaskMeta {
+                call_id: "call_bg".to_string(),
+                tool_name: "run_command".to_string(),
+                label: "后台命令 #1".to_string(),
+                max_wait_secs: 10,
+                total: 0,
+                blocking: false,
+            },
+            async { AsyncToolOutcome::success("dev server 已启动") },
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let done = reg.wait_settle(Duration::from_millis(50)).await;
+        assert_eq!(done.len(), 1, "已完成的结果必须被 wait_settle 收走");
+        assert!(done[0].outcome.model_text().contains("dev server 已启动"));
+        assert!(reg.is_empty());
     }
 
 }
