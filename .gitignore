@@ -71,3 +71,5 @@ CnCoder_CLI_*.zip
 nouse/
 .trae/
 .workbuddy/
+__pycache__/
+*.pyc
