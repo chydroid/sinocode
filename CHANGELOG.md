@@ -1,3 +1,52 @@
+## [1.0.448] — 2026-10-09
+
+### 界面功能图标审计修复 + 子智能体视图实时化 + 模型可读写持久记忆
+
+#### 一、逐项审计顶部功能图标，修掉两个真 bug
+
+| # | 位置 | 问题 | 修复 |
+| --- | --- | --- | --- |
+| 1 | Git 面板 `git_log` | 前端传 `maxCount`，后端字段为 `max_count`；Tauri v2 不自动转 camelCase，条数限制被**静默忽略**（退回默认 50 条） | 前端改传 `max_count` |
+| 2 | 检查点&Diff「回滚上次」 | 前端调 `rewind_last_checkpoint` 传 `{}`，后端要求必填 `session_id` → **按钮必崩** | 后端改为内部读取 `current_session_id`，前端无需传参 |
+
+#### 二、删除空壳功能：任务树（TaskTreeView）
+
+后端 `state.task_tree` 只被 3 个手动命令写入，Agent 运行期**从不发射真实数据**，
+面板既非聊天进度的重复、也不反映任何真实任务，开箱即空。整体移除：
+TitleBar 图标 / Layout 接线与命令面板项 / Editor 工具 Tab / lib.rs 的 3 个命令与
+状态字段 / `TaskTreeView.tsx`（−565 行）。
+
+#### 三、子智能体视图实时化（事件驱动）
+
+此前只轮询 `list_subagents`（2~10s 延迟），且看不到每个子代理「在干什么 / 结论」。
+现订阅 `agent-event` 的 `subagent_step` / `subagent_progress` 事件**实时更新**，
+轮询退化为 5-10s 对账兜底；新增每子代理「最新动作 / 结论」行与本批并行进度条。
+原有标签 / 空态 / 取消行为保持不变。
+
+#### 四、为模型新增持久化记忆读写工具（延迟加载）
+
+此前模型在对话中**无法读写**跨会话长期记忆，只能靠「每轮按用户消息 FTS5 自动注入 +
+任务结束自动沉淀」。新增两个**延迟工具**（不进每轮工具清单、schema 不占输入 token，
+靠延迟工具索引按名调用时装载）：
+
+- `memory_search`：检索长期记忆（项目约定 / 关键决策 / 用户偏好 / 踩坑笔记）
+- `memory_save`：保存一条长期记忆（一事一条）
+
+两者的真正执行在 **agent 层拦截分派**（executor 不持有记忆存储）；均
+`parallelizable(false)` 以确保恒走串行拦截路径。未接入记忆存储的入口返回可读说明。
+
+#### 五、验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo check`（tools / core / gui） | 通过 |
+| `cargo test -p cncoder-tools --lib registry` | **20 passed / 0 failed** |
+| `cargo test -p cncoder-core --lib test_memory_tools` | **2 passed / 0 failed** |
+| 前端 `tsc --noEmit` | 通过 |
+| 前端 `vitest AgentViewPanel` | **10 passed / 0 failed** |
+
+---
+
 ## [1.0.447] — 2026-10-09
 
 ### 异步 tool result 复查修复：别再让「已完成的结果」被一句放弃说明覆盖

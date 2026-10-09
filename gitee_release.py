@@ -72,56 +72,49 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-对 v1.0.446 引入的「异步 tool result（占位 + 回填）」做逐行复查，修掉 **6 个问题**。
-其中前 3 个会让**已经拿到的结果被一句「放弃」说明覆盖掉**，或让占位结果永远停在
-「后台执行中」。
+本次聚焦**界面功能图标的逐项审计与完善**：修掉两个真 bug、删除一个空壳功能，
+并让「子智能体视图」实时化、「持久化记忆」对模型可读写。
 
-### 一、会让结果真的丢掉的三个缺陷（都在 `async_tool.rs`）
+### 一、修掉两个真 bug
 
-| # | 问题 | 后果 | 修复 |
+| # | 位置 | 问题 | 修复 |
 | --- | --- | --- | --- |
-| 1 | `poll()` 不回收过期任务，`max_wait` 只在收尾等待时生效 | 模型还在正常迭代时，一个跑满 600s 的任务会永远挂在登记表里，那条占位 tool_result 一直停在「后台执行中」 | `poll()` 末尾合并 `drain_expired()` |
-| 2 | `wait_settle()` 一上来就 `if !has_blocking() { return }` | 后台命令**已经跑完但还没被 poll** 时直接返回空，随后调用方的 `abandon_all` 把它报成「未完成即被放弃」，**真实结果被覆盖** | 先无条件 `poll()` 一次，有结果直接返回 |
-| 3 | `abandon_all()` 无条件把任务写成「放弃」 | 任务在「上次轮询」与「本次放弃」之间刚好跑完，结论被丢弃 | 放弃前先 `try_collect()`，已完成就用真实结果 |
+| 1 | Git 面板 `git_log` | 前端传 `maxCount`、后端字段是 `max_count`；Tauri v2 不自动转 camelCase，提交历史条数限制被**静默忽略**（退回默认 50 条） | 前端改传 `max_count` |
+| 2 | 检查点 & Diff 查看器「回滚上次」 | 前端调 `rewind_last_checkpoint` 传 `{}`，后端要求必填 `session_id` —— **按钮必然报错** | 后端改为内部读取 `current_session_id` |
 
-概括成一条规则：**「放弃」与「完成」是竞态相邻的两个状态，任何兜底放弃路径
-入口处都必须先尝试收取一次真实结果** —— 否则兜底逻辑本身就成了丢结果的元凶。
+### 二、删除空壳功能：任务树（TaskTreeView）
 
-### 二、收尾语义（3 处）
+后端 `state.task_tree` 只被 3 个手动命令写入，Agent 运行期从不发射真实数据，
+面板既不是聊天进度的重复、也不反映任何真实任务，开箱即空。整体移除（−565 行）。
 
-4. **收尾只清理阻塞型任务**：后台长期命令（`blocking=false`）的占位会带着
-   「结果会在完成后自动回填」的承诺留在历史里，而回填再也不会发生。
-   新增 `settle_all_async_tools()`，收尾 / 取消 / 错误退出 / 提前自停共 **9 个
-   退出点**一律收口；`non-blocking` 的放弃文案另加「该后台进程可能仍在继续运行」。
-5. **收尾重入循环会误放弃阻塞型任务**：`wait_settle` 可能先捞到非阻塞结果，
-   此时若就此收尾，仍在飞的子代理批次结论会被一起放弃。改为 `while` 循环，
-   以「登记表是否变短」判断是否值得继续等；且**只有阻塞型结果才重入主循环**
-   —— 不为一个「dev server 已启动」再烧一整轮推理。
-6. **提醒文案不分成败**：把「等 600 秒没等到、已放弃」写成「[后台任务完成]」
-   会让模型误以为拿到了结论。现在区分 `完成 / 失败 / 未完成即放弃` 三种措辞，
-   非成功时改用「请换一种可行方式重新获取」。
+### 三、子智能体视图实时化（事件驱动）
 
-### 三、另两处改进
+此前只轮询 `list_subagents`（2~10s 延迟），看不到每个子代理「在干什么 / 结论」。
+现订阅 `agent-event` 的 `subagent_step` / `subagent_progress` **实时更新**，
+轮询退化为 5-10s 对账兜底；新增每子代理「最新动作 / 结论」行与批次进度条。
 
-- `apply_async_completion` 的事件从 `try_send` 改为 `send().await`。`event_tx`
-  是有界通道，队列满时 `try_send` 会静默丢弃 `ToolCallFinished`，而占位阶段
-  刻意没发过它 —— 丢掉就意味着前端那张工具卡片**永久转圈**。
-- 后台看护回填补上真实耗时（此前 `duration_ms` 恒为 0）；`poll_async_tools`
-  在「只有进度推进」时也返回 true，避免长时间分批返回的子代理被
-  「产出感知超时」误判为卡死。顺带删掉 `maybe_spawn_background_watch` 上
-  重复残留的一段旧文档注释。
+### 四、为模型新增持久化记忆读写工具（延迟加载）
 
-### 四、验证
+此前模型在对话中无法读写跨会话长期记忆，只能靠每轮 FTS5 自动注入 + 任务结束自动沉淀。
+新增两个**延迟工具**（不进每轮工具清单、不占输入 token，按名调用时装载）：
+
+- `memory_search`：检索长期记忆（项目约定 / 关键决策 / 用户偏好 / 踩坑笔记）
+- `memory_save`：保存一条长期记忆（一事一条）
+
+执行在 agent 层拦截分派（executor 不持有记忆存储）；均 `parallelizable(false)`，
+确保恒走串行拦截路径；未接入记忆存储的入口返回可读说明。
+
+### 五、验证
 
 | 项 | 结果 |
 | --- | --- |
-| `cargo test -p cncoder-core --lib` | **2020 passed / 0 failed** |
-| `cargo test -p cncoder-core --test integration` | **59 passed / 0 failed** |
-| `cargo test -p cncoder-tools --lib` | **528 passed / 0 failed** |
-| `cargo test -p cncoder-tools --tests` | **9+10+20+6+5+8+2 全通过** |
+| `cargo check`（tools / core / gui） | 通过 |
+| `cargo test -p cncoder-tools --lib registry` | **20 passed / 0 failed** |
+| `cargo test -p cncoder-core --lib test_memory_tools` | **2 passed / 0 failed** |
+| 前端 `tsc --noEmit` | 通过 |
+| 前端 `vitest AgentViewPanel` | **10 passed / 0 failed** |
 
-新增 4 条回归测试，其中 3 条**一次性做了有效性验证**：把三处修复同时退回后，
-三条测试精确失败于各自的断言，恢复后 12/12 稳定通过。
+新增工具遵循「懒加载」原则：只加延迟工具，不往每轮工具清单里塞常用工具。
 """
 
 
