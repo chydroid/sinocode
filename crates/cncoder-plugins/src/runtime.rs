@@ -1541,6 +1541,21 @@ mod tests {
         assert!(summary.contains("deploy"));
         assert!(summary.contains("security-review"));
         assert!(summary.contains("需手动触发")); // deploy 的 disable_model_invocation
+
+        // v1.0.450：最关键的一句——告诉模型「怎么加载」Skill 完整内容。
+        // 各入口（GUI/CLI）曾各自拼一版只有 `- 名字: 描述` 的裸列表、漏掉这句，
+        // 结果模型知道有 Skill 却不知道 skill:// 机制，Skill 从不被使用。
+        // 这里把该指令钉死，防止摘要被再次简化掉。
+        assert!(
+            summary.contains("read_file"),
+            "摘要必须包含加载方式指引（read_file），实际: {}",
+            summary
+        );
+        assert!(
+            summary.contains("skill://"),
+            "摘要必须包含 skill:// URI 形式，实际: {}",
+            summary
+        );
     }
 
     // ---- Skill 执行测试 ----

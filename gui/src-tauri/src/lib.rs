@@ -2555,15 +2555,16 @@ async fn send_message(
         let plugin_runtime = state.plugin_runtime.read().await;
         agent.set_hook_manager(plugin_runtime.hook_manager().clone());
 
-        // 注入 Skills 元数据到系统提示（让模型知道有哪些可用 Skill）
-        let metadata_list = plugin_runtime.list_skill_metadata();
-        if !metadata_list.is_empty() {
-            let metadata_str = metadata_list
-                .iter()
-                .map(|s| format!("- **{}**: {}", s.name, s.description))
-                .collect::<Vec<_>>()
-                .join("\n");
-            agent.set_skills_metadata(metadata_str);
+        // 注入 Skills 元数据到系统提示（让模型知道有哪些可用 Skill，以及**怎么用**）。
+        //
+        // v1.0.450 修复：改用运行时规范的 `skill_metadata_summary()`。它带标题、标签、
+        // 触发词，以及**最关键的一句**：「如需查看某个 Skill 的完整内容……请用
+        // read_file 读取 `skill://<技能名>` 按需加载」。
+        // 此前 GUI 自己拼了一版只有 `- 名字: 描述` 的裸列表，**漏掉了「怎么加载」这一步**：
+        // 模型只知道存在若干 Skill，却不知道 `skill://` 机制，于是面板里再多的 Skill
+        // 也从不被加载使用（这正是「装了一堆插件却一次没用过」的直接原因）。
+        if !plugin_runtime.list_skill_metadata().is_empty() {
+            agent.set_skills_metadata(plugin_runtime.skill_metadata_summary());
         }
     }
 

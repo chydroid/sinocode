@@ -685,17 +685,13 @@ impl ReplSession {
             }
         };
 
-        // 注入 Skills 元数据到系统提示（让模型知道有哪些可用 Skill）
+        // 注入 Skills 元数据到系统提示（让模型知道有哪些可用 Skill，以及**怎么用**）
+        // v1.0.450：改用规范的 skill_metadata_summary()，它带「用 read_file 读取
+        // skill://<技能名>」的加载说明；此前裸列表漏了这一步，Skill 从不被加载使用。
         if let Some(ref mut agent) = agent_loop {
             if let Ok(runtime) = plugin_runtime.try_read() {
-                let metadata_list = runtime.list_skill_metadata();
-                if !metadata_list.is_empty() {
-                    let metadata_str = metadata_list
-                        .iter()
-                        .map(|s| format!("- **{}**: {}", s.name, s.description))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    agent.set_skills_metadata(metadata_str);
+                if !runtime.list_skill_metadata().is_empty() {
+                    agent.set_skills_metadata(runtime.skill_metadata_summary());
                 }
             }
         }
@@ -4624,17 +4620,11 @@ async fn reload_plugin_runtime(session: &mut ReplSession) -> anyhow::Result<()> 
         let mut guard = session.plugin_runtime.write().await;
         *guard = new_runtime;
     }
-    // 重新注入 Skills 元数据到 AgentLoop
+    // 重新注入 Skills 元数据到 AgentLoop（含「怎么用」的加载说明，见上）
     if let Some(ref mut agent) = session.agent_loop {
         if let Ok(runtime) = session.plugin_runtime.try_read() {
-            let metadata_list = runtime.list_skill_metadata();
-            if !metadata_list.is_empty() {
-                let metadata_str = metadata_list
-                    .iter()
-                    .map(|s| format!("- **{}**: {}", s.name, s.description))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                agent.set_skills_metadata(metadata_str);
+            if !runtime.list_skill_metadata().is_empty() {
+                agent.set_skills_metadata(runtime.skill_metadata_summary());
             } else {
                 agent.set_skills_metadata(String::new());
             }
