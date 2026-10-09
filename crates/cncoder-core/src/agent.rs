@@ -7253,6 +7253,166 @@ impl AgentLoop {
         }
     }
 
+    /// 执行 `memory_search` 工具：检索跨会话持久化记忆（只读）。
+    ///
+    /// v1.0.448：让模型能**主动**检索长期记忆（此前只能靠每轮按用户消息的
+    /// FTS5 自动注入）。检索复用 [`PersistentMemoryStore::search`]：FTS5 全文
+    /// + 中文 LIKE 兜底。持久化记忆未接入（如 CLI 未设置）时返回可读说明。
+    async fn execute_memory_search_tool(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
+        use cncoder_tools::error::ToolError;
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if query.is_empty() {
+            return Err(ToolError::InvalidArguments {
+                tool: "memory_search".to_string(),
+                message: "缺少必需参数 query（检索关键词）".to_string(),
+            });
+        }
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10)
+            .clamp(1, 50) as usize;
+
+        let Some(store) = self.persistent_memory.as_ref() else {
+            return Ok(cncoder_tools::types::ToolExecutionResult::success(
+                "memory_search",
+                "持久化记忆未启用（当前会话未接入记忆存储），无法检索。",
+            ));
+        };
+        // 只读锁 + 同步查询完成后立即释放（对齐 retrieve_persistent_memory）
+        let results = {
+            let guard = store.read().await;
+            guard.search(&query, limit)
+        };
+        match results {
+            Ok(rs) if rs.is_empty() => Ok(cncoder_tools::types::ToolExecutionResult::success(
+                "memory_search",
+                format!("未检索到与「{}」相关的持久化记忆。", query),
+            )),
+            Ok(rs) => {
+                let mut out = format!("检索到 {} 条与「{}」相关的记忆：\n", rs.len(), query);
+                for r in rs {
+                    out.push_str(&format!(
+                        "\n- [{}] {}\n  {}\n",
+                        r.entry.category.as_str(),
+                        r.entry.title,
+                        r.entry.content.replace('\n', "\n  ")
+                    ));
+                }
+                Ok(cncoder_tools::types::ToolExecutionResult::success(
+                    "memory_search",
+                    out,
+                ))
+            }
+            Err(e) => Ok(cncoder_tools::types::ToolExecutionResult::failure(
+                "memory_search",
+                format!("检索持久化记忆失败: {}", e),
+            )),
+        }
+    }
+
+    /// 执行 `memory_save` 工具：写入一条跨会话持久化记忆（一事一条）。
+    ///
+    /// v1.0.448：补齐「模型无法写入持久化记忆」的缺口。与
+    /// `auto_capture_if_enabled`（任务结束自动沉淀）互补 —— 前者由模型在
+    /// 用户明确要求或陈述稳定约定/决策时主动调用。
+    async fn execute_memory_save_tool(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<cncoder_tools::types::ToolExecutionResult, cncoder_tools::error::ToolError> {
+        use crate::persistent_memory::{MemoryCategory, MemoryEntry};
+        use cncoder_tools::error::ToolError;
+
+        let content = args
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            return Err(ToolError::InvalidArguments {
+                tool: "memory_save".to_string(),
+                message: "缺少必需参数 content（记忆正文）".to_string(),
+            });
+        }
+        let title = args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                content
+                    .lines()
+                    .next()
+                    .unwrap_or("记忆")
+                    .chars()
+                    .take(60)
+                    .collect()
+            });
+        let category = args
+            .get("category")
+            .and_then(|v| v.as_str())
+            .and_then(MemoryCategory::parse_str)
+            .unwrap_or(MemoryCategory::Note);
+        let tags: Vec<String> = args
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let Some(store) = self.persistent_memory.as_ref() else {
+            return Ok(cncoder_tools::types::ToolExecutionResult::success(
+                "memory_save",
+                "持久化记忆未启用（当前会话未接入记忆存储），未保存。",
+            ));
+        };
+        let entry = MemoryEntry {
+            id: String::new(),
+            category,
+            title,
+            content,
+            task_id: None,
+            tags,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            reference_count: 0,
+        };
+        // `add` 接收 &self（内部 Mutex），仅需读锁即可
+        let result = {
+            let guard = store.read().await;
+            guard.add(entry)
+        };
+        match result {
+            Ok(saved) => Ok(cncoder_tools::types::ToolExecutionResult::success(
+                "memory_save",
+                format!(
+                    "已保存记忆 [{}]：{}（id={}）",
+                    saved.category.as_str(),
+                    saved.title,
+                    saved.id
+                ),
+            )),
+            Err(e) => Ok(cncoder_tools::types::ToolExecutionResult::failure(
+                "memory_save",
+                format!("保存记忆失败: {}", e),
+            )),
+        }
+    }
+
     /// 把检索到的上下文（持久记忆）折叠进当轮用户输入文本。
     /// 作为 user 消息的前缀块发送，不产生独立 system 消息（见 retrieve_persistent_memory）。
     fn fold_retrieved_context(user_text: &str, contexts: &[String]) -> String {
@@ -18676,6 +18836,12 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                         self.readonly_calls_without_parallel = 0;
                     }
                     parallel_result
+                } else if tool_name == "memory_search" {
+                    // v1.0.448：持久化记忆检索由 agent 层分派（executor 不持有记忆存储）
+                    self.execute_memory_search_tool(&args).await
+                } else if tool_name == "memory_save" {
+                    // v1.0.448：持久化记忆写入由 agent 层分派
+                    self.execute_memory_save_tool(&args).await
                 } else if self.executor.registry().get(&tool_name).is_some()
                     // v1.0.440：延迟工具此刻还在延迟池里（registry.get 查不到），
                     // 但它是真实存在的内置工具 —— 必须走标准路径，让 executor 在
@@ -31855,6 +32021,83 @@ mod tests {
             text
         );
         assert!(!agent.has_pending_async_tools());
+    }
+
+    /// v1.0.448：memory_save / memory_search 经 agent 层拦截分派，能真实读写持久化记忆。
+    ///
+    /// 覆盖：写入成功 → 检索命中；缺参返回 InvalidArguments；未接入记忆存储时
+    /// 返回可读说明而非报错。
+    #[tokio::test]
+    async fn test_memory_tools_roundtrip() {
+        use crate::persistent_memory::PersistentMemoryStore;
+        let provider = MockQueueProvider::new(vec![]);
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+        let store = Arc::new(tokio::sync::RwLock::new(
+            PersistentMemoryStore::open_in_memory().expect("内存记忆库应可创建"),
+        ));
+        agent.set_persistent_memory(store);
+
+        // 写入
+        let save = agent
+            .execute_memory_save_tool(&serde_json::json!({
+                "content": "本项目采用 Rust workspace 结构，crates/ 下分包",
+                "title": "项目结构约定",
+                "category": "project",
+                "tags": ["架构"]
+            }))
+            .await
+            .expect("memory_save 不应返回 Err");
+        assert!(save.success, "memory_save 应成功");
+        assert!(
+            save.content.unwrap_or_default().contains("项目结构约定"),
+            "save 回执应含标题"
+        );
+
+        // 检索命中
+        let search = agent
+            .execute_memory_search_tool(&serde_json::json!({ "query": "Rust" }))
+            .await
+            .expect("memory_search 不应返回 Err");
+        assert!(search.success, "memory_search 应成功");
+        assert!(
+            search.content.unwrap_or_default().contains("项目结构约定"),
+            "检索应命中刚保存的记忆"
+        );
+
+        // 缺参 → InvalidArguments
+        assert!(agent
+            .execute_memory_search_tool(&serde_json::json!({}))
+            .await
+            .is_err());
+        assert!(agent
+            .execute_memory_save_tool(&serde_json::json!({ "content": "   " }))
+            .await
+            .is_err());
+    }
+
+    /// v1.0.448：未接入持久记忆存储时，记忆工具返回可读说明而非报错。
+    #[tokio::test]
+    async fn test_memory_tools_without_store_are_graceful() {
+        let provider = MockQueueProvider::new(vec![]);
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+
+        let search = agent
+            .execute_memory_search_tool(&serde_json::json!({ "query": "任意" }))
+            .await
+            .expect("未接入存储不应 Err");
+        assert!(search.success);
+        assert!(search.content.unwrap_or_default().contains("未启用"));
+
+        let save = agent
+            .execute_memory_save_tool(&serde_json::json!({ "content": "记忆" }))
+            .await
+            .expect("未接入存储不应 Err");
+        assert!(save.success);
+        assert!(save.content.unwrap_or_default().contains("未启用"));
     }
 
 }

@@ -962,6 +962,8 @@ impl ToolRegistry {
         self.register_session_tools()?;
         // 子代理工具：无条件注册为延迟工具（CLI 与 GUI 都已接线）。
         self.register_subagent_tools()?;
+        // 持久化记忆工具：无条件注册为延迟工具（真正执行在 agent 层拦截分派）。
+        self.register_memory_tools()?;
 
         tracing::info!(
             "已注册 {} 个内置工具（其中 {} 个为延迟工具，不占每轮上下文）",
@@ -1096,6 +1098,87 @@ impl ToolRegistry {
         // CLI/server 不会调用它。script 属无条件内置工具，
         // 注册点在 register_builtin_tools（见该函数末尾）。
 
+        Ok(())
+    }
+
+    /// 注册持久化记忆工具（v1.0.448 新增）
+    ///
+    /// `memory_search` / `memory_save` 让模型能**主动**检索与写入跨会话长期记忆，
+    /// 与既有的「每轮按用户消息 FTS5 自动注入」「任务结束自动沉淀」互补 ——
+    /// 此前模型在对话中完全无法读写持久化记忆。
+    ///
+    /// 两者的真正执行在 agent 层（agent.rs 拦截后经 `persistent_memory` 句柄分派），
+    /// tools crate 内不持有记忆存储，故这里只登记元数据。行为对齐
+    /// [`Self::register_session_tools`]：注册为**延迟工具**，靠 `system_prompt_snippet`
+    /// 进入延迟工具索引，避免每轮占用输入 token。
+    ///
+    /// 两者均标记 `parallelizable(false)`，确保恒在串行组、经 agent 层拦截分派
+    /// （并发组直接调 executor，而 executor 内没有这两个工具的分派实现）。
+    ///
+    /// 对已存在的同名工具跳过，重复调用安全。
+    pub fn register_memory_tools(&self) -> ToolResult<()> {
+        fn register_or_skip(registry: &ToolRegistry, tool: Tool) -> ToolResult<()> {
+            if registry.contains(&tool.name) || registry.is_deferred(&tool.name) {
+                tracing::debug!("记忆工具 '{}' 已注册，跳过", tool.name);
+                return Ok(());
+            }
+            registry.register(tool)
+        }
+
+        register_or_skip(
+            self,
+            Tool::new(
+                "memory_search",
+                "检索跨会话持久化记忆（项目约定、关键决策、用户偏好、踩坑笔记），按关键词全文命中。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(false)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "检索关键词（中英文均可）"},
+                    "limit": {"type": "integer", "description": "最多返回条数（默认 10，最大 50）", "default": 10}
+                },
+                "required": ["query"]
+            }))
+            .with_system_prompt_snippet("检索长期记忆（回忆以前的项目约定/决策/笔记时用）")
+            .with_usage_guidelines([
+                "需要回忆跨会话的项目知识、用户偏好或历史决策时调用；当前文件内容请用 read_file / search_files",
+                "无命中是正常结果，不要反复换词重试"
+            ])
+            .with_deferred(),
+        )?;
+
+        register_or_skip(
+            self,
+            Tool::new(
+                "memory_save",
+                "保存一条跨会话长期记忆（项目约定、关键决策、用户偏好、踩坑经验），后续会话可检索。",
+                ToolCategory::System,
+                RiskLevel::Medium,
+            )
+            .with_parallelizable(false)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "记忆正文（自包含、可独立理解）"},
+                    "title": {"type": "string", "description": "简短标题（不填则取正文首行）"},
+                    "category": {"type": "string", "enum": ["project","decision","note"], "description": "project=项目知识/约定，decision=关键决策，note=一般笔记（默认 note）", "default": "note"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "标签（便于后续过滤）"}
+                },
+                "required": ["content"]
+            }))
+            .with_system_prompt_snippet("保存长期记忆（用户给出值得跨会话记住的约定/决策/偏好时用）")
+            .with_usage_guidelines([
+                "仅在用户明确要求记住，或用户陈述了稳定的约定/偏好/重要决策时调用",
+                "一次一条、一事一条；不要保存临时状态、搜索结果或一次性任务过程",
+                "不要保存密钥、密码、令牌等敏感凭据"
+            ])
+            .with_deferred(),
+        )?;
+
+        tracing::debug!("记忆工具（memory_search / memory_save）已在延迟池就位");
         Ok(())
     }
 }
@@ -1235,6 +1318,8 @@ mod tests {
         let names = deferred_names_sorted(&registry);
         let expected = vec![
             "list_sessions",
+            "memory_save",
+            "memory_search",
             "read_session_history",
             "read_tool_result",
             "run_subagents_parallel",
@@ -1284,6 +1369,32 @@ mod tests {
         // 重复装载是幂等的（返回 None，不再推进代数）
         assert!(registry.take_deferred("script").is_none());
         assert_eq!(registry.deferred_generation(), gen0 + 1);
+    }
+
+    /// v1.0.448：记忆工具必须是「延迟 + 串行」。
+    ///
+    /// 串行（`parallelizable(false)`）是硬约束：这两个工具的真正执行在 agent 层
+    /// 拦截分派（agent.rs 的 `memory_search` / `memory_save` 分支），而并发组
+    /// 直接调 executor —— executor 内没有它们的分派实现。一旦被标成
+    /// `parallelizable(true)`，模型在并发组里调用会拿到「工具不存在」。
+    #[test]
+    fn memory_tools_are_deferred_and_serial() {
+        let registry = ToolRegistry::new();
+        registry.register_builtin_tools().expect("注册内置工具失败");
+
+        for name in ["memory_search", "memory_save"] {
+            assert!(
+                registry.is_deferred(name),
+                "{} 应为延迟工具（不占每轮上下文）",
+                name
+            );
+            let tool = registry.take_deferred(name).expect("应在延迟池");
+            assert!(
+                !tool.parallelizable,
+                "{} 必须 parallelizable(false)：并发组绕过 agent 拦截分派，会导致调用失败",
+                name
+            );
+        }
     }
 
     /// v1.0.440：Tier1 工具指南段必须字节级确定（缓存命中前提）。
