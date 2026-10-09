@@ -11278,54 +11278,14 @@ impl AgentLoop {
             resolved_model
         ));
 
-        // 桌面/Electron 应用构建与打包规则：仅当近期任务与打包相关时才注入。
-        // 解决 real-world 事故：① 误认为 index.html 一定在项目根，实际在子目录，loadFile 报 ERR_FILE_NOT_FOUND；
-        // ② "NODE_ENV 未设置则默认 development" 导致已打包 exe 误走开发分支；③ 改完源码未重新打包就验证旧产物；
-        // ④ 只看构建命令成功、没实际启动产物确认能运行。与打包无关的普通问答（如"你是谁"）不需要这些规则，
-        // 每轮无条件注入会白送近 1k 输入 token，故按关键词门控。
-        // R-v1.0.384（缓存修复）：该门控随近 12 条消息内容翻转，属于逐轮变化内容，
-        // 必须放 dynamic_parts（Tier3，重定位到末条 user）；原放 semi_parts（Tier2）
-        // 时，门控一开/一关就会击穿 Tier2、tools、历史三层前缀缓存。
-        let packaging_keywords = [
-            "electron",
-            "asar",
-            "nsis",
-            "tauri",
-            "electron-builder",
-            "electron-packager",
-            "打包",
-            "安装包",
-            "可执行程序",
-            ".exe",
-        ];
-        let recent_texts: Vec<String> = self
-            .messages
-            .iter()
-            .rev()
-            .take(12)
-            .map(|m| m.content.as_text().to_lowercase())
-            .collect();
-        let current_input = self
-            .last_user_input
-            .clone()
-            .unwrap_or_default()
-            .to_lowercase();
-        let packaging_relevant = recent_texts
-            .iter()
-            .map(|s| s.as_str())
-            .chain(std::iter::once(current_input.as_str()))
-            .any(|t| packaging_keywords.iter().any(|k| t.contains(k)));
-        if packaging_relevant {
-            dynamic_parts.push(
-            "\n\n=== 桌面应用构建·打包·验证规则（当前任务涉及打包）===\n\
-             1. 加载 HTML 前先 list_directory/search_files 确认 index.html 真实位置（可能在 web/、src/、public/ 等子目录），用 `path.join(__dirname, '<相对路径>')` 加载；不硬编码 app.asar 路径。\n\
-             2. 用 app.isPackaged 区分开发/生产：不要假设『NODE_ENV 未设置=development』（打包 exe 通常不设 NODE_ENV）；esbuild/Vite 场景用 `!app.isPackaged`。\n\
-             3. 改源码后必须重新打包，验证以最新产物为准。\n\
-             4. 必须实际启动最新产物并检查日志（可加 --enable-logging），确认无 ERR_FILE_NOT_FOUND、Cannot find module、Error while loading 且进程稳定存活；构建成功 ≠ 产物可用。\n\
-             5. 可用 `npx asar list <路径>/app.asar` 核验入口实际路径。"
-                .to_string(),
-        );
-        }
+        // v1.0.450：已移除原「桌面/Electron 构建·打包·验证规则」硬编码注入段。
+        //
+        // 移除原因：那段是**面向 Electron 项目写死的规则**（asar / app.isPackaged /
+        // electron-builder 等），却用「打包 / tauri / nsis / .exe」等关键词门控 ——
+        // 用户让 CnCoder **给自己**打包发布时同样命中，模型会把这段内部横幅
+        // 「=== 桌面应用构建·打包·验证规则（当前任务涉及打包）===」原文引用给用户，
+        // 观感很差（把系统提示泄漏成对话内容）。且通用构建/打包知识模型本就具备，
+        // 无需在提示词里写死；确有项目专属约定时，应放进项目记忆或按需加载的 Skill。
 
         // 移除上一轮注入的系统消息（系统提示词和自主循环提醒），防止重复注入
         // 仅移除开头和结尾的系统消息，保留对话中间的运行时系统消息（如策略提示）；
