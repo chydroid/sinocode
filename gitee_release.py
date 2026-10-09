@@ -72,49 +72,35 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-本次聚焦**界面功能图标的逐项审计与完善**：修掉两个真 bug、删除一个空壳功能，
-并让「子智能体视图」实时化、「持久化记忆」对模型可读写。
+本次修复一个**每次都会发生**的体验缺陷：调用子代理工具（`run_subagents_parallel`）
+总是**先失败一次**、模型看到报错提示后再发一次才成功，白白多花一轮往返与上下文。
 
-### 一、修掉两个真 bug
+### 根因：容错函数写好了，却没接在真正执行的那条路径上
 
-| # | 位置 | 问题 | 修复 |
-| --- | --- | --- | --- |
-| 1 | Git 面板 `git_log` | 前端传 `maxCount`、后端字段是 `max_count`；Tauri v2 不自动转 camelCase，提交历史条数限制被**静默忽略**（退回默认 50 条） | 前端改传 `max_count` |
-| 2 | 检查点 & Diff 查看器「回滚上次」 | 前端调 `rewind_last_checkpoint` 传 `{}`，后端要求必填 `session_id` —— **按钮必然报错** | 后端改为内部读取 `current_session_id` |
+弱模型常把单个子任务的 `prompt` / `description` / `agent_type` 直接放在参数**顶层**
+（漏包 `tasks` 数组），或把 `tasks` 写成**字符串元素数组**。项目里**早有**为此而写的
+扁平参数容错 `normalize_flat_subagent_args`（v1.0.394，注释里就记录着「连续 3 次失败、
+第 4 次才成功」）—— 但它只被接在**执行器的 fallback** 上，而真正执行的 **agent 拦截
+路径**漏接了它。结果：首次调用直接 `InvalidArguments`，容错形同虚设。
 
-### 二、删除空壳功能：任务树（TaskTreeView）
+### 修复
 
-后端 `state.task_tree` 只被 3 个手动命令写入，Agent 运行期从不发射真实数据，
-面板既不是聊天进度的重复、也不反映任何真实任务，开箱即空。整体移除（−565 行）。
+1. 新增 `cncoder_core::subagent::parse_parallel_tasks`，把容错**收口到一处**：
+   - 识别 `tasks` / `task_list` / `subtasks` / `parameter_tasks` / `parameter=tasks`；
+   - 值为 JSON 字符串时二次 parse；错 key 仍识别；
+   - 无 tasks 键但顶层含 `prompt` → 自动包成单元素数组；
+   - 数组元素为字符串 → 规整为 `{"prompt": s}`。
+2. agent 拦截路径改用 `parse_parallel_tasks`；错误文案换成带**完整 JSON 示例**的版本。
+3. 空 `tasks` 数组给出可读错误（不再静默派发 0 个任务）。
+4. 延迟工具索引给 `run_subagents_parallel` 补上**必填参数形状**，让模型一次写对。
 
-### 三、子智能体视图实时化（事件驱动）
-
-此前只轮询 `list_subagents`（2~10s 延迟），看不到每个子代理「在干什么 / 结论」。
-现订阅 `agent-event` 的 `subagent_step` / `subagent_progress` **实时更新**，
-轮询退化为 5-10s 对账兜底；新增每子代理「最新动作 / 结论」行与批次进度条。
-
-### 四、为模型新增持久化记忆读写工具（延迟加载）
-
-此前模型在对话中无法读写跨会话长期记忆，只能靠每轮 FTS5 自动注入 + 任务结束自动沉淀。
-新增两个**延迟工具**（不进每轮工具清单、不占输入 token，按名调用时装载）：
-
-- `memory_search`：检索长期记忆（项目约定 / 关键决策 / 用户偏好 / 踩坑笔记）
-- `memory_save`：保存一条长期记忆（一事一条）
-
-执行在 agent 层拦截分派（executor 不持有记忆存储）；均 `parallelizable(false)`，
-确保恒走串行拦截路径；未接入记忆存储的入口返回可读说明。
-
-### 五、验证
+### 验证
 
 | 项 | 结果 |
 | --- | --- |
-| `cargo check`（tools / core / gui） | 通过 |
+| 新增单测 `parse_parallel_tasks`（5 种写法 + 错误文案） | **2 passed / 0 failed** |
 | `cargo test -p cncoder-tools --lib registry` | **20 passed / 0 failed** |
-| `cargo test -p cncoder-core --lib test_memory_tools` | **2 passed / 0 failed** |
-| 前端 `tsc --noEmit` | 通过 |
-| 前端 `vitest AgentViewPanel` | **10 passed / 0 failed** |
-
-新增工具遵循「懒加载」原则：只加延迟工具，不往每轮工具清单里塞常用工具。
+| `cargo check`（cncoder-core / cncoder-gui） | 通过 |
 """
 
 

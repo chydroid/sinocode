@@ -1086,7 +1086,11 @@ impl ToolRegistry {
                 },
                 "required": ["tasks"]
             }))
-            .with_system_prompt_snippet("并行派发多个独立子代理（宽泛可切分任务用）")
+            // v1.0.449：延迟索引里补上必填参数形状。此前只给「何时用」，模型看不到
+            // schema，首次调用常写成顶层 prompt（漏包 tasks）而失败。
+            .with_system_prompt_snippet(
+                "并行派发多个独立子代理；参数 tasks=[{prompt, description, agent_type=explore/general/plan}]",
+            )
             .with_usage_guidelines([
                 "任务互不重叠、按区域切分，写操作各管不同文件；第一批跑完再派下一批"
             ])

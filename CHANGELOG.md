@@ -1,3 +1,34 @@
+## [1.0.449] — 2026-10-09
+
+### 修复子代理工具「首次调用必失败、看报错再重试才成功」
+
+**症状**：每次调用子代理工具（`run_subagents_parallel`）都会先返回一次错误，
+模型根据错误提示调整参数后**再发一次**才成功 —— 白白多花一轮往返与上下文。
+
+**根因**：弱模型常把单个子任务的 `prompt` / `description` / `agent_type` 直接放在
+参数**顶层**（漏包 `tasks` 数组），或把 `tasks` 写成**字符串元素数组**。项目里
+**早已有**对应的扁平参数容错函数 `normalize_flat_subagent_args`（v1.0.394 专为此写，
+注释里就记录着「连续 3 次失败、第 4 次才成功」），但它只被接在**执行器的 fallback**
+上；真正执行的 **agent 拦截路径**（`execute_subagents_parallel_tool`）**漏接了它** ——
+于是首次调用直接 `InvalidArguments`，容错形同虚设。
+
+**修复**：
+
+1. 新增 `cncoder_core::subagent::parse_parallel_tasks`，把全部容错收口到一处：
+   - 识别 `tasks` / `task_list` / `subtasks` / `parameter_tasks` / `parameter=tasks`；
+   - 值为 JSON 字符串时二次 parse；错 key 仍识别；
+   - 无 tasks 键但顶层含 `prompt` → 自动包成单元素数组（复用 `normalize_flat_subagent_args`）；
+   - 数组元素为字符串 → 规整为 `{"prompt": s}`。
+2. agent 拦截路径改用 `parse_parallel_tasks`；错误文案换成带**完整 JSON 示例**的版本。
+3. 空 `tasks` 数组给出可读错误（不再静默派发 0 个任务）。
+4. 延迟工具索引里给 `run_subagents_parallel` 补上**必填参数形状**，让模型一次写对。
+
+**验证**：新增 2 条单测（`test_parse_parallel_tasks_normalizes_variants` /
+`test_parse_parallel_tasks_reports_errors`）覆盖上述 5 种写法并断言错误文案；
+`cargo check`（cncoder-core / cncoder-gui）通过。
+
+---
+
 ## [1.0.448] — 2026-10-09
 
 ### 界面功能图标审计修复 + 子智能体视图实时化 + 模型可读写持久记忆

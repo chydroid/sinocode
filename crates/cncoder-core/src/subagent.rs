@@ -213,6 +213,76 @@ pub fn normalize_flat_subagent_args(args: &serde_json::Value) -> Option<Vec<serd
     Some(vec![serde_json::Value::Object(task)])
 }
 
+/// 解析 `run_subagents_parallel` 的 tasks 参数，容忍弱模型的多种写法。
+///
+/// v1.0.449：此前扁平容错只在**执行器的 fallback** 上接线，而真正执行的
+/// **agent 拦截路径**漏接了它 —— 弱模型把单个子任务的 `prompt` / `description` /
+/// `agent_type` 直接放在参数顶层（漏包 `tasks` 数组）时，首次调用必然
+/// `InvalidArguments`；模型看到报错提示再重试才成功，白白多花一轮往返与上下文
+/// （会话实测连续 3 次失败、第 4 次才成功）。
+///
+/// 本函数统一收口所有容错，供 agent 路径与测试复用：
+/// 1. 识别 `tasks` / `task_list` / `subtasks` / `parameter_tasks` / `parameter=tasks`；
+/// 2. 值为 JSON 字符串时尝试二次 parse；
+/// 3. 无 tasks 类键但顶层含 `prompt` 时，自动包成单元素数组
+///    （见 [`normalize_flat_subagent_args`]）；
+/// 4. 数组元素为字符串时，规整为 `{"prompt": s}`（模型有时直接给任务名列表）。
+///
+/// 成功返回规整后的元素数组；失败返回面向模型的中文原因（调用方包成
+/// `ToolError::InvalidArguments`）。
+pub fn parse_parallel_tasks(args: &serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
+    const TASKS_KEYS: [&str; 5] = [
+        "tasks",
+        "task_list",
+        "subtasks",
+        "parameter_tasks",
+        "parameter=tasks",
+    ];
+    let raw = TASKS_KEYS.iter().find_map(|k| args.get(*k));
+
+    let arr: Vec<serde_json::Value> = match raw {
+        Some(v) if v.is_array() => v.as_array().cloned().unwrap_or_default(),
+        Some(v) if v.is_string() => {
+            let s = v.as_str().unwrap_or("").trim();
+            match serde_json::from_str::<Vec<serde_json::Value>>(s) {
+                Ok(a) => a,
+                Err(_) => {
+                    return Err(format!(
+                        "tasks 是字符串但无法 parse 为 JSON 数组: {}",
+                        s.chars().take(100).collect::<String>()
+                    ));
+                }
+            }
+        }
+        Some(_) => {
+            return Err(
+                "tasks 必须是 JSON 数组（每个元素为对象）。单任务也要放在 tasks 数组里。"
+                    .to_string(),
+            );
+        }
+        None => match normalize_flat_subagent_args(args) {
+            Some(wrapped) => wrapped,
+            None => {
+                return Err(
+                    "缺少必需参数 tasks（数组）。正确格式：{\"tasks\":[{\"description\":\"任务简述\",\"prompt\":\"给子代理的完整指令\",\"agent_type\":\"general\"}]}（agent_type 可选 explore/plan/general，默认 general）。单任务也必须放在 tasks 数组里。"
+                        .to_string(),
+                );
+            }
+        },
+    };
+
+    // 数组元素为字符串 → 视为该子任务的 prompt
+    let normalized = arr
+        .into_iter()
+        .map(|v| match v {
+            serde_json::Value::String(s) => serde_json::json!({ "prompt": s }),
+            other => other,
+        })
+        .collect();
+
+    Ok(normalized)
+}
+
 /// 子代理触顶时保全"阶段性结论"的最小正文长度（字符）。
 /// 达到预算上限但此前已输出过超过该长度的实质正文时，按"不完整成功"返回
 /// （附截断说明），而不是把已完成的探索发现全部丢弃并报失败。
@@ -3562,6 +3632,68 @@ mod tests {
         .is_none());
         assert!(normalize_flat_subagent_args(&serde_json::json!(["a", "b"])).is_none());
         assert!(normalize_flat_subagent_args(&serde_json::json!({})).is_none());
+    }
+
+    /// v1.0.449：parse_parallel_tasks 统一容错 —— 标准数组 / 字符串元素 /
+    /// 顶层扁平参数 / 字符串化 JSON / 错 key，全部应正常规整。
+    #[test]
+    fn test_parse_parallel_tasks_normalizes_variants() {
+        // 1) 标准：对象数组
+        let arr = parse_parallel_tasks(&serde_json::json!({
+            "tasks": [
+                {"prompt": "A", "description": "a", "agent_type": "explore"},
+                {"prompt": "B"}
+            ]
+        }))
+        .expect("标准形态应通过");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["prompt"], "A");
+        assert_eq!(arr[1]["prompt"], "B");
+
+        // 2) 字符串元素 → 规整为 {"prompt": s}
+        let arr = parse_parallel_tasks(&serde_json::json!({ "tasks": ["调研 A", "调研 B"] }))
+            .expect("字符串元素应被规整");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["prompt"], "调研 A");
+        assert_eq!(arr[1]["prompt"], "调研 B");
+
+        // 3) 扁平参数（顶层 prompt，无 tasks）→ 包装成单元素数组
+        let arr = parse_parallel_tasks(&serde_json::json!({
+            "description": "d", "prompt": "单任务", "agent_type": "plan"
+        }))
+        .expect("扁平参数应被包装");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["prompt"], "单任务");
+        assert_eq!(arr[0]["agent_type"], "plan");
+
+        // 4) 字符串化的 JSON 数组
+        let arr = parse_parallel_tasks(&serde_json::json!({ "tasks": "[{\"prompt\":\"X\"}]" }))
+            .expect("字符串化数组应被解析");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["prompt"], "X");
+
+        // 5) 错 key（task_list）仍识别
+        let arr = parse_parallel_tasks(&serde_json::json!({ "task_list": [{"prompt": "Y"}] }))
+            .expect("task_list 应被识别");
+        assert_eq!(arr[0]["prompt"], "Y");
+    }
+
+    /// v1.0.449：真正无法解析时给出可读错误（引导模型改用正确格式）。
+    #[test]
+    fn test_parse_parallel_tasks_reports_errors() {
+        // 无 tasks 且无顶层 prompt
+        let err = parse_parallel_tasks(&serde_json::json!({ "intent": "x" })).unwrap_err();
+        assert!(err.contains("tasks"), "错误应提示 tasks，实际: {}", err);
+        assert!(err.contains("正确格式"), "错误应含格式示例，实际: {}", err);
+
+        // tasks 是字符串但无法 parse
+        let err = parse_parallel_tasks(&serde_json::json!({ "tasks": "not-json" })).unwrap_err();
+        assert!(err.contains("无法 parse"), "实际: {}", err);
+
+        // tasks 是对象（非数组）
+        let err =
+            parse_parallel_tasks(&serde_json::json!({ "tasks": {"prompt": "x"} })).unwrap_err();
+        assert!(err.contains("必须是 JSON 数组"), "实际: {}", err);
     }
 
     /// 测试用的 Mock 模型提供商

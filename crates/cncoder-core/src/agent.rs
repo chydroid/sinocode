@@ -21524,40 +21524,26 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             }
         };
 
-        // 解析 tasks 数组（带容错：模型常把 tasks 字符串化或放错 key）
-        // v1.0.362：会话实测出现过 {"parameter=tasks": "[...]"} 和字符串化 tasks
-        let tasks_arr_raw = args
-            .get("tasks")
-            .or_else(|| args.get("task_list"))
-            .or_else(|| args.get("subtasks"))
-            .or_else(|| args.get("parameter_tasks"))
-            .or_else(|| args.get("parameter=tasks"));
-        let tasks_arr: Vec<serde_json::Value> = match tasks_arr_raw {
-            Some(v) if v.is_array() => v.as_array().unwrap().clone(),
-            Some(v) if v.is_string() => {
-                let s = v.as_str().unwrap_or("").trim();
-                match serde_json::from_str::<Vec<serde_json::Value>>(s) {
-                    Ok(arr) => arr,
-                    Err(_) => {
-                        return Err(cncoder_tools::error::ToolError::InvalidArguments {
-                            tool: "run_subagents_parallel".to_string(),
-                            message: format!(
-                                "tasks 是字符串但无法 parse 为 JSON 数组: {}",
-                                s.chars().take(100).collect::<String>()
-                            ),
-                        });
-                    }
-                }
+        // 解析 tasks 数组（统一容错：字符串化 / 错 key / 顶层扁平参数 / 字符串元素）
+        // v1.0.449：容错收口到 crate::subagent::parse_parallel_tasks ——
+        // 此前该容错只在执行器 fallback 上接线，agent 拦截路径（真正执行的这条）
+        // 漏接了，导致「首次必失败、看报错再重试才成功」。同时把错误文案换成
+        // 带完整 JSON 示例的版本，重试引导更精确。
+        let tasks_arr = crate::subagent::parse_parallel_tasks(args).map_err(|message| {
+            cncoder_tools::error::ToolError::InvalidArguments {
+                tool: "run_subagents_parallel".to_string(),
+                message,
             }
-            _ => {
-                return Err(cncoder_tools::error::ToolError::InvalidArguments {
-                    tool: "run_subagents_parallel".to_string(),
-                    message: "缺少必需参数 tasks（数组）。提示：tasks 必须是 JSON 数组格式，每个元素包含 description + prompt + agent_type。".to_string(),
-                });
-            }
-        };
+        })?;
 
         let task_count = tasks_arr.len();
+        // v1.0.449：空 tasks 直接给出可读错误，避免「派发 0 个任务」静默空转。
+        if task_count == 0 {
+            return Err(cncoder_tools::error::ToolError::InvalidArguments {
+                tool: "run_subagents_parallel".to_string(),
+                message: "tasks 不能为空数组，请至少提供一个子任务。".to_string(),
+            });
+        }
         // v1.0.345：从硬编码 7 改为与 SubagentManager 并发上限对齐。
         // v1.0.425：进一步改为取**实际并发度**（`with_max_concurrent(8)` 后即为 8），
         // 而非兜底天花板 12 —— 否则 High 档下模型合法地派 6~8 个会被无理由拒绝，
