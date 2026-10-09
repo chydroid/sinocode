@@ -262,7 +262,7 @@ export default function GitPanel({ onClose }: GitPanelProps) {
   const loadLog = async () => {
     setLoadingLog(true);
     try {
-      const entries = await invoke<GitLogEntry[]>("git_log", { maxCount: 30 });
+      const entries = await invoke<GitLogEntry[]>("git_log", { max_count: 30 });
       if (!isMountedRef.current) return;
       setLogEntries(entries);
     } catch (err) {

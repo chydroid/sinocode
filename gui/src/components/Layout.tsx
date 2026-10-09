@@ -14,7 +14,6 @@ import Terminal from "./Terminal";
 import SearchPanel from "./SearchPanel";
 import { DiffViewer } from "./DiffViewer";
 import MemoryPanel from "./MemoryPanel";
-import TaskTreeView from "./TaskTreeView";
 import GitPanel from "./GitPanel";
 import ProblemsPanel, { type DiagnosticItem } from "./ProblemsPanel";
 import SymbolSearch from "./SymbolSearch";
@@ -36,7 +35,7 @@ const MAX_CHAT_PANEL_WIDTH = 760;
 const TERMINAL_DEFAULT_HEIGHT = 200;
 
 // 右侧面板类型
-type RightPanel = "chat" | "sessionHistory" | "pluginManager" | "memory" | "taskTree" | "git" | "agents";
+type RightPanel = "chat" | "sessionHistory" | "pluginManager" | "memory" | "git" | "agents";
 
 export default function Layout() {
   // 面板宽度状态
@@ -723,12 +722,6 @@ export default function Layout() {
         action: () => handleToggleRightPanel("memory"),
       },
       {
-        id: "task-tree",
-        label: t("cmd.palette.toggle_task_tree"),
-        group: t("cmd.palette.group.tool"),
-        action: () => handleToggleRightPanel("taskTree"),
-      },
-      {
         id: "agent-view",
         label: "切换子智能体视图",
         group: t("cmd.palette.group.tool"),
@@ -776,9 +769,6 @@ export default function Layout() {
             {rightPanel === "memory" && (
               <MemoryPanel onClose={closeOverlayPanel} />
             )}
-            {rightPanel === "taskTree" && (
-              <TaskTreeView onClose={closeOverlayPanel} />
-            )}
             {rightPanel === "git" && (
               <GitPanel onClose={closeOverlayPanel} />
             )}
@@ -807,7 +797,6 @@ export default function Layout() {
         // 工具面板统一在 Editor Tab 中打开（排在文件 Tab 最前面）
         onTogglePluginManager={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__pluginManager", "插件管理", "PluginManager"); }}
         onToggleMemoryPanel={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__memoryPanel", "记忆面板", "MemoryPanel"); }}
-        onToggleTaskTree={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__taskTree", "任务树", "TaskTreeView"); }}
         onToggleGitPanel={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__gitPanel", "Git", "GitPanel"); }}
         onToggleAgentView={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__agentView", "子智能体", "AgentViewPanel"); }}
         onToggleDiffViewer={() => {
@@ -822,7 +811,6 @@ export default function Layout() {
         sessionHistoryActive={!rightPanelCollapsed && rightPanel === "sessionHistory"}
         pluginManagerActive={!rightPanelCollapsed && rightPanel === "pluginManager"}
         memoryPanelActive={!rightPanelCollapsed && rightPanel === "memory"}
-        taskTreeActive={!rightPanelCollapsed && rightPanel === "taskTree"}
         gitPanelActive={!rightPanelCollapsed && rightPanel === "git"}
         agentViewActive={!rightPanelCollapsed && rightPanel === "agents"}
         diffViewerActive={diffViewerVisible}

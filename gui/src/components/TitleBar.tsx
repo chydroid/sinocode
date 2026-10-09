@@ -9,7 +9,6 @@ import {
   FiGitCommit,
   FiGitBranch,
   FiDatabase,
-  FiList,
   FiCpu,
   FiMaximize,
   FiChevronDown,
@@ -33,7 +32,6 @@ interface TitleBarProps {
   onToggleDashboard: () => void;
   onOpenSettings: () => void;
   onToggleMemoryPanel: () => void;
-  onToggleTaskTree: () => void;
   onToggleGitPanel: () => void;
   onToggleAgentView: () => void;
   onToggleFocusMode: () => void;
@@ -44,7 +42,6 @@ interface TitleBarProps {
   diffViewerActive: boolean;
   dashboardVisible: boolean;
   memoryPanelActive: boolean;
-  taskTreeActive: boolean;
   gitPanelActive: boolean;
   agentViewActive: boolean;
   focusMode: boolean;
@@ -60,7 +57,6 @@ export default function TitleBar({
   onToggleDashboard,
   onOpenSettings,
   onToggleMemoryPanel,
-  onToggleTaskTree,
   onToggleGitPanel,
   onToggleAgentView,
   onToggleFocusMode,
@@ -71,7 +67,6 @@ export default function TitleBar({
   diffViewerActive,
   dashboardVisible,
   memoryPanelActive,
-  taskTreeActive,
   gitPanelActive,
   agentViewActive,
   focusMode,
@@ -316,19 +311,6 @@ export default function TitleBar({
             aria-pressed={memoryPanelActive}
           >
             <FiDatabase className="w-4 h-4" />
-          </button>
-          <button
-            onClick={onToggleTaskTree}
-            className={`p-1.5 rounded transition-colors ${
-              taskTreeActive
-                ? "bg-surface-active text-text"
-                : "text-text-secondary hover:bg-surface-hover hover:text-text"
-            }`}
-            data-tooltip="任务树"
-            aria-label="任务树"
-            aria-pressed={taskTreeActive}
-          >
-            <FiList className="w-4 h-4" />
           </button>
           <button
             onClick={onToggleGitPanel}
