@@ -72,35 +72,45 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-本次修复一个**每次都会发生**的体验缺陷：调用子代理工具（`run_subagents_parallel`）
-总是**先失败一次**、模型看到报错提示后再发一次才成功，白白多花一轮往返与上下文。
+本版修掉三个**用户能直接感知**的问题：子代理工具首次调用必失败、装了一堆技能却从不被使用、
+以及模型会冒出「关于上方『桌面应用构建·打包·验证规则』」这种把系统提示泄漏成对话的句子。
 
-### 根因：容错函数写好了，却没接在真正执行的那条路径上
+### 一、子代理工具：首次调用必失败、看报错再重试才成功
 
 弱模型常把单个子任务的 `prompt` / `description` / `agent_type` 直接放在参数**顶层**
-（漏包 `tasks` 数组），或把 `tasks` 写成**字符串元素数组**。项目里**早有**为此而写的
-扁平参数容错 `normalize_flat_subagent_args`（v1.0.394，注释里就记录着「连续 3 次失败、
-第 4 次才成功」）—— 但它只被接在**执行器的 fallback** 上，而真正执行的 **agent 拦截
-路径**漏接了它。结果：首次调用直接 `InvalidArguments`，容错形同虚设。
+（漏包 `tasks` 数组），或把 `tasks` 写成**字符串元素数组**。项目里**早有**扁平参数容错
+`normalize_flat_subagent_args`（v1.0.394），但它只接在**执行器 fallback** 上；真正执行的
+**agent 拦截路径**漏接了它 → 首次调用直接 `InvalidArguments`。
 
-### 修复
+修复：新增 `cncoder_core::subagent::parse_parallel_tasks`，把容错**收口到一处**
+（5 种 tasks 键 / 字符串化 JSON / 顶层扁平参数 / 字符串元素 → `{"prompt": s}`）；
+agent 路径改用它；错误文案带**完整 JSON 示例**；空 `tasks` 数组给可读错误；
+延迟索引补上必填参数形状。
 
-1. 新增 `cncoder_core::subagent::parse_parallel_tasks`，把容错**收口到一处**：
-   - 识别 `tasks` / `task_list` / `subtasks` / `parameter_tasks` / `parameter=tasks`；
-   - 值为 JSON 字符串时二次 parse；错 key 仍识别；
-   - 无 tasks 键但顶层含 `prompt` → 自动包成单元素数组；
-   - 数组元素为字符串 → 规整为 `{"prompt": s}`。
-2. agent 拦截路径改用 `parse_parallel_tasks`；错误文案换成带**完整 JSON 示例**的版本。
-3. 空 `tasks` 数组给出可读错误（不再静默派发 0 个任务）。
-4. 延迟工具索引给 `run_subagents_parallel` 补上**必填参数形状**，让模型一次写对。
+### 二、插件 / 技能：装了一堆却一次没用过
+
+GUI 与 CLI 各自手拼一版只有 `- 名字: 描述` 的**裸列表**注入系统提示，**漏掉了**规范摘要里
+最关键的一句「如需完整内容请用 read_file 读取 `skill://<技能名>` 按需加载」。模型因此
+知道有技能存在、却不知道加载机制 → 技能从不被使用。
+
+修复：三处入口统一改用 `PluginRuntime::skill_metadata_summary()`（含标题 / 标签 / 触发词
++ 加载指引）；加固测试断言摘要必须含 `read_file` 与 `skill://`。
+
+### 三、移除写死的「桌面应用构建·打包·验证规则」注入段
+
+该段是面向 Electron 项目写死的规则（asar / app.isPackaged / electron-builder），却用
+「打包 / tauri / nsis / .exe」关键词门控 —— 用户让 CnCoder **给自己**打包时同样命中，
+模型把内部横幅原文引用给用户（把系统提示泄漏成对话内容）。已整段删除；通用打包知识模型
+本就具备，项目专属约定应放项目记忆或按需加载的 Skill。
 
 ### 验证
 
 | 项 | 结果 |
 | --- | --- |
-| 新增单测 `parse_parallel_tasks`（5 种写法 + 错误文案） | **2 passed / 0 failed** |
+| `parse_parallel_tasks` 新增单测（5 种写法 + 错误文案） | **2 passed / 0 failed** |
+| `test_skill_metadata_summary`（含 read_file / skill:// 断言） | passed |
 | `cargo test -p cncoder-tools --lib registry` | **20 passed / 0 failed** |
-| `cargo check`（cncoder-core / cncoder-gui） | 通过 |
+| `cargo check`（cncoder-core / cncoder-cli / cncoder-gui） | 通过 |
 """
 
 

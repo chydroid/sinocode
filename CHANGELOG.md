@@ -1,3 +1,43 @@
+## [1.0.450] — 2026-10-09
+
+### 三处修复：子代理首调失败 · 技能从不被使用 · 写死的打包规则泄漏
+
+#### 一、子代理工具「首次调用必失败、看报错再重试才成功」
+
+弱模型常把单个子任务的 `prompt` / `description` / `agent_type` 直接放参数**顶层**
+（漏包 `tasks` 数组），或把 `tasks` 写成**字符串元素数组**。项目里**早有**扁平参数容错
+`normalize_flat_subagent_args`（v1.0.394），但它只接在**执行器 fallback** 上；真正执行的
+**agent 拦截路径**漏接了它 → 首次调用直接 `InvalidArguments`。
+**修复**：新增 `cncoder_core::subagent::parse_parallel_tasks`，把容错收口到一处
+（5 种 tasks 键 / 字符串化 JSON / 顶层扁平参数 / 字符串元素 → `{"prompt": s}`）；
+agent 路径改用它；错误文案带完整 JSON 示例；空 `tasks` 数组给可读错误；
+延迟索引补上必填参数形状。
+
+#### 二、插件 / 技能「装了一堆却一次没用过」
+
+GUI 与 CLI 各自手拼一版只有 `- 名字: 描述` 的**裸列表**注入系统提示，**漏掉了**规范摘要里
+最关键的一句「如需完整内容请用 read_file 读取 `skill://<技能名>` 按需加载」。模型因此
+知道有技能存在、却不知道加载机制 → 技能从不被使用。
+**修复**：三处入口统一改用 `PluginRuntime::skill_metadata_summary()`（含标题 / 标签 /
+触发词 + 加载指引）；加固测试断言摘要必须含 `read_file` 与 `skill://`。
+
+#### 三、移除写死的「桌面应用构建·打包·验证规则」注入段
+
+该段是面向 Electron 项目写死的规则（asar / app.isPackaged / electron-builder），却用
+「打包 / tauri / nsis / .exe」关键词门控 —— 用户让 CnCoder **给自己**打包时同样命中，
+模型把内部横幅原文引用给用户，把系统提示泄漏成对话内容。已整段删除；通用打包知识模型
+本就具备，项目专属约定应放项目记忆或按需加载的 Skill。
+
+#### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `parse_parallel_tasks` 新增单测（5 种写法 + 错误文案） | 2 passed / 0 failed |
+| `test_skill_metadata_summary`（含 read_file / skill:// 断言） | passed |
+| `cargo check`（cncoder-core / cncoder-cli / cncoder-gui） | 通过 |
+
+---
+
 ## [1.0.449] — 2026-10-09
 
 ### 修复子代理工具「首次调用必失败、看报错再重试才成功」
