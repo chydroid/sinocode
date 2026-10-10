@@ -13864,17 +13864,12 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                     const THINK_ONLY_LIMIT: u32 = 3;
                     if self.state.think_only_retries < THINK_ONLY_LIMIT {
                         self.state.think_only_retries += 1;
+                        // 步骤级重试属于自愈行为：仅记日志，不再向用户弹黄色告警，
+                        // 避免长任务中模型偶发卡顿时黄字刷屏、且误导用户"需关注"。
                         warn!(
-                            "模型返回仅思考内容（第 {}/{} 次），注入续写提示",
+                            "模型返回仅思考内容（第 {}/{} 次），注入续写提示（自愈合，不打扰用户）",
                             self.state.think_only_retries, THINK_ONLY_LIMIT
                         );
-                        let _ = self
-                            .event_tx
-                            .send(AgentStreamEvent::Warning(format!(
-                                "模型本轮仅返回了思考内容、未输出正文或执行操作，系统已自动继续推进任务（第 {}/{} 次）。这是正常自动续跑，无需您操作。",
-                                self.state.think_only_retries, THINK_ONLY_LIMIT
-                            )))
-                            .await;
                         self.messages.push(ChatMessage::user(
                             "请基于你的思考继续执行任务，使用可用的工具完成具体操作。\
                              不要只描述想法，请直接调用工具。",
@@ -13882,24 +13877,34 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
                     }
-                    // 超过重试次数，当作最终回复处理
-                    warn!("Think-only 重试已达上限，接受当前回复");
+                    // 步骤级重试已耗尽：不再沉默地把空思考当最终回复收尾，
+                    // 而是升级到任务级重试（Layer 2），与 Failed 路径对称；
+                    // 若任务级重试也耗尽，attempt_task_retry 会触发诚实的
+                    // ErrorOccurred 终止，用户能明确知道任务卡住而非"看似完成"。
+                    warn!("Think-only 步骤级重试已达上限，尝试任务级重试");
+                    if self
+                        .attempt_task_retry("模型连续多次仅返回思考内容、未执行任何操作")
+                        .await
+                    {
+                        self.transition_to(AgentState::BuildingPrompt, None);
+                        return Ok(());
+                    }
+                    warn!("任务级重试也已达上限，终止任务");
+                    self.handle_event(AgentEvent::ErrorOccurred(
+                        "模型连续多次仅返回思考内容、未执行任何操作，任务无法继续".to_string(),
+                    ))
+                    .await?;
+                    return Ok(());
                 }
                 StepClassification::Invalid => {
                     const INVALID_LIMIT: u32 = 3;
                     if self.state.invalid_retries < INVALID_LIMIT {
                         self.state.invalid_retries += 1;
+                        // 步骤级重试属于自愈行为：仅记日志，不再向用户弹黄色告警。
                         warn!(
-                            "模型返回空响应（第 {}/{} 次），注入重试提示",
+                            "模型返回空响应（第 {}/{} 次），注入重试提示（自愈合，不打扰用户）",
                             self.state.invalid_retries, INVALID_LIMIT
                         );
-                        let _ = self
-                            .event_tx
-                            .send(AgentStreamEvent::Warning(format!(
-                                "模型本轮返回了空响应，系统已自动重试推进（第 {}/{} 次）。正常自动续跑中，无需您操作。",
-                                self.state.invalid_retries, INVALID_LIMIT
-                            )))
-                            .await;
                         self.messages.push(ChatMessage::user(
                             "请继续执行任务。如果任务还未完成，请使用工具继续工作；如果任务已完成，请立即按以下规范输出总结。\n\n".to_string()
                                 + TASK_SUMMARY_INSTRUCTION,
@@ -13907,23 +13912,32 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
                     }
-                    warn!("Invalid 重试已达上限，接受当前回复");
+                    // 步骤级重试已耗尽：升级到任务级重试（Layer 2），与 Failed 路径对称，
+                    // 不再沉默地把空响应当最终回复收尾。
+                    warn!("Invalid 步骤级重试已达上限，尝试任务级重试");
+                    if self
+                        .attempt_task_retry("模型连续多次返回空响应、未输出任何内容")
+                        .await
+                    {
+                        self.transition_to(AgentState::BuildingPrompt, None);
+                        return Ok(());
+                    }
+                    warn!("任务级重试也已达上限，终止任务");
+                    self.handle_event(AgentEvent::ErrorOccurred(
+                        "模型连续多次返回空响应、未输出任何内容，任务无法继续".to_string(),
+                    ))
+                    .await?;
+                    return Ok(());
                 }
                 StepClassification::TextToolCall => {
                     const TEXT_TOOL_CALL_LIMIT: u32 = 3;
                     if self.state.text_tool_call_retries < TEXT_TOOL_CALL_LIMIT {
                         self.state.text_tool_call_retries += 1;
+                        // 步骤级重试属于自愈行为：仅记日志，不再向用户弹黄色告警。
                         warn!(
-                            "检测到文本工具调用（第 {}/{} 次），注入提示使用工具 API",
+                            "检测到文本工具调用（第 {}/{} 次），注入提示使用工具 API（自愈合，不打扰用户）",
                             self.state.text_tool_call_retries, TEXT_TOOL_CALL_LIMIT
                         );
-                        let _ = self
-                            .event_tx
-                            .send(AgentStreamEvent::Warning(format!(
-                                "模型本轮用文字描述操作而未实际调用工具，系统已自动提示其改用工具执行（第 {}/{} 次）。正常自动续跑中，无需您操作。",
-                                self.state.text_tool_call_retries, TEXT_TOOL_CALL_LIMIT
-                            )))
-                            .await;
                         let nudge = "你提到了要执行的操作，但没有实际调用工具。\
                                      请直接使用可用的工具来完成任务，而不是只描述你要做什么。\
                                      例如，如果要查看目录结构，请调用 list_files 工具；\
@@ -13933,7 +13947,22 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
                     }
-                    warn!("Text-tool-call 重试已达上限，接受当前回复");
+                    // 步骤级重试已耗尽：升级到任务级重试（Layer 2），与 Failed 路径对称，
+                    // 不再沉默地把"只描述不执行"当最终回复收尾。
+                    warn!("Text-tool-call 步骤级重试已达上限，尝试任务级重试");
+                    if self
+                        .attempt_task_retry("模型连续多次仅用文字描述操作而未调用工具")
+                        .await
+                    {
+                        self.transition_to(AgentState::BuildingPrompt, None);
+                        return Ok(());
+                    }
+                    warn!("任务级重试也已达上限，终止任务");
+                    self.handle_event(AgentEvent::ErrorOccurred(
+                        "模型连续多次仅用文字描述操作而未调用工具，任务无法继续".to_string(),
+                    ))
+                    .await?;
+                    return Ok(());
                 }
                 StepClassification::Filtered => {
                     warn!("模型输出被内容过滤，终止任务");
