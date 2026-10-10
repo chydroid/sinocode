@@ -5138,6 +5138,12 @@ impl AgentLoop {
                     if !cmd_lower.contains(&pattern.to_lowercase()) {
                         continue;
                     }
+                    // 全权模式：项目自身的 .env / .env.local 已放开（与文件类工具一致，
+                    // v1.0.437）。run_command 分支此前漏接 full_permission，导致全权下
+                    // 仍被「配置文件保护」拦截——用户已在全权模式下明确授权，应放行。
+                    if full_permission && allowed_in_full_mode(pattern) {
+                        continue;
+                    }
                     // 命令引用了受保护文件，检查是否为只读操作
                     // 存在重定向或命令链操作符时，不视为只读
                     // 必须穷尽：不再以「含链式操作符」一刀切拒绝之后，这里是拦截
@@ -5184,6 +5190,11 @@ impl AgentLoop {
                 for pattern in PROTECTED_PATTERNS {
                     let pattern_lower = pattern.to_lowercase();
                     if !code_lower.contains(&pattern_lower) {
+                        continue;
+                    }
+                    // 全权模式：项目自身的 .env / .env.local 已放开（与文件类工具一致）。
+                    // run_python / run_javascript 分支此前同样漏接 full_permission。
+                    if full_permission && allowed_in_full_mode(pattern) {
                         continue;
                     }
 

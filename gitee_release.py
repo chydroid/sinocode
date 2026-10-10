@@ -72,31 +72,36 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-本版优化 agent 自动续跑机制：模型偶发卡顿（只输出思考、空响应、或只描述操作不调用工具）
-时，自愈重试不再打扰用户；并在真正放弃前给模型一次「转变思路」的机会，最后才诚实报错。
+本版修掉一个「全权模式下仍被拦」的体验问题：执行命令类工具修改项目 `.env` 时，
+即便已把权限设为全权（full），仍被「配置文件保护」拒绝。
 
-### 一、自愈重试不再打扰用户（移除误导性黄字）
+### 一、问题现象
 
-原先每次重试都会向 UI 弹黄色告警气泡「…系统已自动继续推进任务（第 X/3 次）。这是正常
-自动续跑，无需您操作。」，且永久留在对话历史——既误导用户「需关注」，又会在长任务里刷屏。
-现改为：自愈重试仅记日志，不再向用户弹任何提示。
+权限设为全权模式后，执行 `run_command` / `bash` / `run_python` 等命令若涉及 `.env`，
+仍报「配置文件保护：禁止 AI 直接修改受保护的配置文件 '.env'」而被拒，与「全权即放开」的
+预期相悖，排查配置反复失败。
 
-### 二、放弃前先「转变思路」，最后才诚实报错
+### 二、根因
 
-自愈阶段预算：前 3 次普通续跑 → 第 4 次给模型一次「转变解决办法思路」的机会
-（提示换工具 / 拆任务 / 直接行动）→ 后续至多 2 次普通续跑（共 6 次）。
-- 中途任意一次恢复正常（输出了正文或调用了工具），即回到正常流程；
-- 全部 6 次用尽仍卡住，才以 `ErrorOccurred` **诚实报错终止**，并在错误信息中给出
-  具体失败类型与可能原因（如「模型未能将思考转化为工具调用」「返回空 completion」
-  「倾向于复述工具用法而非真正发起 tool_call」），让用户明确知道任务卡在哪，
-  而非得到一个空的 Done 或沉默假成功。
+`check_config_protection`（crates/cncoder-core/src/agent.rs）中：
+- 文件类工具（`write_file`/`edit_file` 等）走 `should_block(file_path, full_permission)`，
+  已在 v1.0.437 尊重全权模式、放开 `.env`/`.env.local`；
+- 但 **run_command / bash / shell / exec 分支** 与 **run_python / run_javascript 分支**
+  完全没看 `full_permission`，只要命令里出现 `.env` 且带写操作（或被判非只读）就直接拦截——
+  漏接了全权放行判定。
+
+### 三、修复
+
+让这两个分支与文件类工具保持一致：全权模式下对 `.env` / `.env.local` 同样放行；
+其余受保护项（`.git/*`、`.mcp.json`、Agent 自身配置）**仍然保护**（防恶意 MCP 注入 / hook 篡改）。
+executor.rs 的 `resolve_path` 路径此前已在 full 模式下放行 `.env`，故报错仅来自 agent.rs，本次一并对齐。
 
 ### 验证
 
 | 项 | 结果 |
 | --- | --- |
 | `cargo check -p cncoder-core` | 通过 |
-| `cargo test -p cncoder-core --lib test_task_retry` | 9 passed / 0 failed |
+| `cargo test -p cncoder-core --lib`（readonly_judgement / write_operator 共 9 项） | 9 passed / 0 failed |
 """
 
 

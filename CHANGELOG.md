@@ -1,3 +1,19 @@
+## [1.0.452] — 2026-10-10
+
+### 修复：全权模式下 run_command / 脚本类工具仍被「配置文件保护」拦截 .env
+
+- 现象：权限设为全权（full）模式时，执行 `run_command` / `bash` / `run_python` 等命令若涉及 `.env`，
+  仍报「配置文件保护：禁止 AI 直接修改受保护的配置文件 '.env'」而被拒。
+- 根因：`check_config_protection`（crates/cncoder-core/src/agent.rs）中，**文件类工具**
+  （`write_file`/`edit_file` 等）走 `should_block(file_path, full_permission)`，已尊重全权模式
+  （v1.0.437 放开 `.env`/`.env.local`）；但 **run_command / bash / shell / exec 分支**
+  与 **run_python / run_javascript 分支**完全没看 `full_permission`，只要命令里出现 `.env` 且带写操作
+  （或被判非只读）就直接拦截——漏接了全权放行判定。
+- 修复：让这两个分支与文件类工具保持一致——全权模式下对 `.env` / `.env.local` 同样放行，
+  其余受保护项（`.git/*`、`.mcp.json`、Agent 自身配置）仍保护。
+- 说明：executor.rs 的 `resolve_path` 路径此前已在 full 模式下放行 `.env`，故报错仅来自 agent.rs，本次一并对齐。
+- 验证：`cargo check -p cncoder-core` 通过；`readonly_judgement` / `write_operator` 相关 9 项单测全绿。
+
 ## [1.0.451] — 2026-10-10
 
 ### 自愈重试不再弹黄字 · 超限诚实报错终止
