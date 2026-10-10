@@ -72,45 +72,31 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-本版修掉三个**用户能直接感知**的问题：子代理工具首次调用必失败、装了一堆技能却从不被使用、
-以及模型会冒出「关于上方『桌面应用构建·打包·验证规则』」这种把系统提示泄漏成对话的句子。
+本版优化 agent 自动续跑机制：模型偶发卡顿（只输出思考、空响应、或只描述操作不调用工具）
+时，自愈重试不再打扰用户；并在真正放弃前给模型一次「转变思路」的机会，最后才诚实报错。
 
-### 一、子代理工具：首次调用必失败、看报错再重试才成功
+### 一、自愈重试不再打扰用户（移除误导性黄字）
 
-弱模型常把单个子任务的 `prompt` / `description` / `agent_type` 直接放在参数**顶层**
-（漏包 `tasks` 数组），或把 `tasks` 写成**字符串元素数组**。项目里**早有**扁平参数容错
-`normalize_flat_subagent_args`（v1.0.394），但它只接在**执行器 fallback** 上；真正执行的
-**agent 拦截路径**漏接了它 → 首次调用直接 `InvalidArguments`。
+原先每次重试都会向 UI 弹黄色告警气泡「…系统已自动继续推进任务（第 X/3 次）。这是正常
+自动续跑，无需您操作。」，且永久留在对话历史——既误导用户「需关注」，又会在长任务里刷屏。
+现改为：自愈重试仅记日志，不再向用户弹任何提示。
 
-修复：新增 `cncoder_core::subagent::parse_parallel_tasks`，把容错**收口到一处**
-（5 种 tasks 键 / 字符串化 JSON / 顶层扁平参数 / 字符串元素 → `{"prompt": s}`）；
-agent 路径改用它；错误文案带**完整 JSON 示例**；空 `tasks` 数组给可读错误；
-延迟索引补上必填参数形状。
+### 二、放弃前先「转变思路」，最后才诚实报错
 
-### 二、插件 / 技能：装了一堆却一次没用过
-
-GUI 与 CLI 各自手拼一版只有 `- 名字: 描述` 的**裸列表**注入系统提示，**漏掉了**规范摘要里
-最关键的一句「如需完整内容请用 read_file 读取 `skill://<技能名>` 按需加载」。模型因此
-知道有技能存在、却不知道加载机制 → 技能从不被使用。
-
-修复：三处入口统一改用 `PluginRuntime::skill_metadata_summary()`（含标题 / 标签 / 触发词
-+ 加载指引）；加固测试断言摘要必须含 `read_file` 与 `skill://`。
-
-### 三、移除写死的「桌面应用构建·打包·验证规则」注入段
-
-该段是面向 Electron 项目写死的规则（asar / app.isPackaged / electron-builder），却用
-「打包 / tauri / nsis / .exe」关键词门控 —— 用户让 CnCoder **给自己**打包时同样命中，
-模型把内部横幅原文引用给用户（把系统提示泄漏成对话内容）。已整段删除；通用打包知识模型
-本就具备，项目专属约定应放项目记忆或按需加载的 Skill。
+自愈阶段预算：前 3 次普通续跑 → 第 4 次给模型一次「转变解决办法思路」的机会
+（提示换工具 / 拆任务 / 直接行动）→ 后续至多 2 次普通续跑（共 6 次）。
+- 中途任意一次恢复正常（输出了正文或调用了工具），即回到正常流程；
+- 全部 6 次用尽仍卡住，才以 `ErrorOccurred` **诚实报错终止**，并在错误信息中给出
+  具体失败类型与可能原因（如「模型未能将思考转化为工具调用」「返回空 completion」
+  「倾向于复述工具用法而非真正发起 tool_call」），让用户明确知道任务卡在哪，
+  而非得到一个空的 Done 或沉默假成功。
 
 ### 验证
 
 | 项 | 结果 |
 | --- | --- |
-| `parse_parallel_tasks` 新增单测（5 种写法 + 错误文案） | **2 passed / 0 failed** |
-| `test_skill_metadata_summary`（含 read_file / skill:// 断言） | passed |
-| `cargo test -p cncoder-tools --lib registry` | **20 passed / 0 failed** |
-| `cargo check`（cncoder-core / cncoder-cli / cncoder-gui） | 通过 |
+| `cargo check -p cncoder-core` | 通过 |
+| `cargo test -p cncoder-core --lib test_task_retry` | 9 passed / 0 failed |
 """
 
 

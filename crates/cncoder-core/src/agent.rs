@@ -13861,105 +13861,122 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         if self.config.max_iterations > 1 {
             match &classification {
                 StepClassification::ThinkOnly => {
-                    const THINK_ONLY_LIMIT: u32 = 3;
-                    if self.state.think_only_retries < THINK_ONLY_LIMIT {
+                    // 自愈阶段预算：前 3 次普通续跑 → 第 4 次"转变思路"一次性机会
+                    // → 后续至多 2 次普通续跑；全部用尽仍卡住则诚实报错（带具体原因）。
+                    const THINK_ONLY_NORMAL: u32 = 3;
+                    const THINK_ONLY_REFRAME_AT: u32 = THINK_ONLY_NORMAL + 1;
+                    const THINK_ONLY_TOTAL: u32 = THINK_ONLY_NORMAL + 1 + 2;
+                    if self.state.think_only_retries < THINK_ONLY_TOTAL {
                         self.state.think_only_retries += 1;
-                        // 步骤级重试属于自愈行为：仅记日志，不再向用户弹黄色告警，
-                        // 避免长任务中模型偶发卡顿时黄字刷屏、且误导用户"需关注"。
-                        warn!(
-                            "模型返回仅思考内容（第 {}/{} 次），注入续写提示（自愈合，不打扰用户）",
-                            self.state.think_only_retries, THINK_ONLY_LIMIT
-                        );
-                        self.messages.push(ChatMessage::user(
-                            "请基于你的思考继续执行任务，使用可用的工具完成具体操作。\
-                             不要只描述想法，请直接调用工具。",
-                        ));
+                        if self.state.think_only_retries == THINK_ONLY_REFRAME_AT {
+                            // 第 4 次：给模型一次"转变解决办法思路"的机会
+                            warn!(
+                                "模型连续 {} 次仅思考，第 {} 次尝试转变思路",
+                                THINK_ONLY_NORMAL, self.state.think_only_retries
+                            );
+                            self.messages.push(ChatMessage::user(
+                                "你前几次都只进行了思考、没有实际推进任务。现在请转变解决问题的思路：\n1. 不要停留在分析上，优先调用一个具体工具开始行动；\n2. 如果刚才的思路行不通，换一种方法——把任务拆小、或改用其它工具/路径；\n3. 立即调用工具执行，而不是只描述你要做什么。",
+                            ));
+                        } else {
+                            // 普通自愈续跑：仅记日志，不向用户弹黄字
+                            warn!(
+                                "模型返回仅思考内容（第 {}/{} 次），注入续写提示（自愈合，不打扰用户）",
+                                self.state.think_only_retries, THINK_ONLY_TOTAL
+                            );
+                            self.messages.push(ChatMessage::user(
+                                "请基于你的思考继续执行任务，使用可用的工具完成具体操作。不要只描述想法，请直接调用工具。",
+                            ));
+                        }
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
                     }
-                    // 步骤级重试已耗尽：不再沉默地把空思考当最终回复收尾，
-                    // 而是升级到任务级重试（Layer 2），与 Failed 路径对称；
-                    // 若任务级重试也耗尽，attempt_task_retry 会触发诚实的
-                    // ErrorOccurred 终止，用户能明确知道任务卡住而非"看似完成"。
-                    warn!("Think-only 步骤级重试已达上限，尝试任务级重试");
-                    if self
-                        .attempt_task_retry("模型连续多次仅返回思考内容、未执行任何操作")
-                        .await
-                    {
-                        self.transition_to(AgentState::BuildingPrompt, None);
-                        return Ok(());
-                    }
-                    warn!("任务级重试也已达上限，终止任务");
+                    // 全部预算用尽（含一次思路转变尝试仍失败）：诚实报错并给出具体原因
+                    warn!("Think-only 重试已耗尽（含一次思路转变尝试），终止任务并如实报错");
                     self.handle_event(AgentEvent::ErrorOccurred(
-                        "模型连续多次仅返回思考内容、未执行任何操作，任务无法继续".to_string(),
+                        format!(
+                            "模型连续 {} 次仅返回思考内容、未执行任何操作（其中第 {} 次已尝试转变思路仍失败），任务无法继续。\n常见原因：模型未能将思考转化为工具调用，或上下文已偏离任务目标导致无法推进。",
+                            THINK_ONLY_TOTAL, THINK_ONLY_REFRAME_AT
+                        ),
                     ))
                     .await?;
                     return Ok(());
                 }
                 StepClassification::Invalid => {
-                    const INVALID_LIMIT: u32 = 3;
-                    if self.state.invalid_retries < INVALID_LIMIT {
+                    // 自愈阶段预算：前 3 次普通续跑 → 第 4 次"转变思路" → 后续至多 2 次；
+                    // 全部用尽仍为空响应则诚实报错（带具体原因）。
+                    const INVALID_NORMAL: u32 = 3;
+                    const INVALID_REFRAME_AT: u32 = INVALID_NORMAL + 1;
+                    const INVALID_TOTAL: u32 = INVALID_NORMAL + 1 + 2;
+                    if self.state.invalid_retries < INVALID_TOTAL {
                         self.state.invalid_retries += 1;
-                        // 步骤级重试属于自愈行为：仅记日志，不再向用户弹黄色告警。
-                        warn!(
-                            "模型返回空响应（第 {}/{} 次），注入重试提示（自愈合，不打扰用户）",
-                            self.state.invalid_retries, INVALID_LIMIT
-                        );
-                        self.messages.push(ChatMessage::user(
-                            "请继续执行任务。如果任务还未完成，请使用工具继续工作；如果任务已完成，请立即按以下规范输出总结。\n\n".to_string()
-                                + TASK_SUMMARY_INSTRUCTION,
-                        ));
+                        if self.state.invalid_retries == INVALID_REFRAME_AT {
+                            warn!(
+                                "模型连续 {} 次返回空响应，第 {} 次尝试转变思路",
+                                INVALID_NORMAL, self.state.invalid_retries
+                            );
+                            self.messages.push(ChatMessage::user(
+                                "你前几次返回的响应都是空的、没有任何内容。现在请转变思路：\n1. 确保每一次回复都包含实质产出——要么调用工具执行具体操作，要么给出明确的进展或结论；\n2. 不要返回空白、只有标点或只有空白字符的回复；\n3. 如果任务已完成，请立即按规范输出总结。",
+                            ));
+                        } else {
+                            warn!(
+                                "模型返回空响应（第 {}/{} 次），注入重试提示（自愈合，不打扰用户）",
+                                self.state.invalid_retries, INVALID_TOTAL
+                            );
+                            self.messages.push(ChatMessage::user(
+                                "请继续执行任务。如果任务还未完成，请使用工具继续工作；如果任务已完成，请立即按以下规范输出总结。\n\n".to_string()
+                                    + TASK_SUMMARY_INSTRUCTION,
+                            ));
+                        }
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
                     }
-                    // 步骤级重试已耗尽：升级到任务级重试（Layer 2），与 Failed 路径对称，
-                    // 不再沉默地把空响应当最终回复收尾。
-                    warn!("Invalid 步骤级重试已达上限，尝试任务级重试");
-                    if self
-                        .attempt_task_retry("模型连续多次返回空响应、未输出任何内容")
-                        .await
-                    {
-                        self.transition_to(AgentState::BuildingPrompt, None);
-                        return Ok(());
-                    }
-                    warn!("任务级重试也已达上限，终止任务");
+                    warn!("Invalid 重试已耗尽（含一次思路转变尝试），终止任务并如实报错");
                     self.handle_event(AgentEvent::ErrorOccurred(
-                        "模型连续多次返回空响应、未输出任何内容，任务无法继续".to_string(),
+                        format!(
+                            "模型连续 {} 次返回空响应、未输出任何内容（其中第 {} 次已尝试转变思路仍失败），任务无法继续。\n常见原因：模型生成被截断、返回了空 completion，或上游服务异常。",
+                            INVALID_TOTAL, INVALID_REFRAME_AT
+                        ),
                     ))
                     .await?;
                     return Ok(());
                 }
                 StepClassification::TextToolCall => {
-                    const TEXT_TOOL_CALL_LIMIT: u32 = 3;
-                    if self.state.text_tool_call_retries < TEXT_TOOL_CALL_LIMIT {
+                    // 自愈阶段预算：前 3 次普通续跑 → 第 4 次"转变思路" → 后续至多 2 次；
+                    // 全部用尽仍只描述不执行则诚实报错（带具体原因）。
+                    const TEXT_TOOL_CALL_NORMAL: u32 = 3;
+                    const TEXT_TOOL_CALL_REFRAME_AT: u32 = TEXT_TOOL_CALL_NORMAL + 1;
+                    const TEXT_TOOL_CALL_TOTAL: u32 = TEXT_TOOL_CALL_NORMAL + 1 + 2;
+                    if self.state.text_tool_call_retries < TEXT_TOOL_CALL_TOTAL {
                         self.state.text_tool_call_retries += 1;
-                        // 步骤级重试属于自愈行为：仅记日志，不再向用户弹黄色告警。
-                        warn!(
-                            "检测到文本工具调用（第 {}/{} 次），注入提示使用工具 API（自愈合，不打扰用户）",
-                            self.state.text_tool_call_retries, TEXT_TOOL_CALL_LIMIT
-                        );
-                        let nudge = "你提到了要执行的操作，但没有实际调用工具。\
-                                     请直接使用可用的工具来完成任务，而不是只描述你要做什么。\
-                                     例如，如果要查看目录结构，请调用 list_files 工具；\
-                                     如果要创建文件，请调用 write_file 工具。\
-                                     注意：write_file 工具请使用相对路径（相对于项目根目录），不要使用绝对路径。";
-                        self.messages.push(ChatMessage::user(nudge));
+                        if self.state.text_tool_call_retries == TEXT_TOOL_CALL_REFRAME_AT {
+                            warn!(
+                                "模型连续 {} 次仅描述未调用工具，第 {} 次尝试转变思路",
+                                TEXT_TOOL_CALL_NORMAL, self.state.text_tool_call_retries
+                            );
+                            self.messages.push(ChatMessage::user(
+                                "你前几次都用文字描述了要执行的操作、却没有真正调用工具。现在请转变思路：\n1. 不要只描述，立即用真实的工具调用去落实——例如直接调用 list_files 查看目录、write_file 创建文件；\n2. 写文件请用相对路径（相对于项目根目录），不要用绝对路径；\n3. 先调用一个工具开始行动，而不是把操作写在回复里。",
+                            ));
+                        } else {
+                            warn!(
+                                "检测到文本工具调用（第 {}/{} 次），注入提示使用工具 API（自愈合，不打扰用户）",
+                                self.state.text_tool_call_retries, TEXT_TOOL_CALL_TOTAL
+                            );
+                            let nudge = "你提到了要执行的操作，但没有实际调用工具。\
+                                         请直接使用可用的工具来完成任务，而不是只描述你要做什么。\
+                                         例如，如果要查看目录结构，请调用 list_files 工具；\
+                                         如果要创建文件，请调用 write_file 工具。\
+                                         注意：write_file 工具请使用相对路径（相对于项目根目录），不要使用绝对路径。";
+                            self.messages.push(ChatMessage::user(nudge));
+                        }
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
                     }
-                    // 步骤级重试已耗尽：升级到任务级重试（Layer 2），与 Failed 路径对称，
-                    // 不再沉默地把"只描述不执行"当最终回复收尾。
-                    warn!("Text-tool-call 步骤级重试已达上限，尝试任务级重试");
-                    if self
-                        .attempt_task_retry("模型连续多次仅用文字描述操作而未调用工具")
-                        .await
-                    {
-                        self.transition_to(AgentState::BuildingPrompt, None);
-                        return Ok(());
-                    }
-                    warn!("任务级重试也已达上限，终止任务");
+                    warn!("Text-tool-call 重试已耗尽（含一次思路转变尝试），终止任务并如实报错");
                     self.handle_event(AgentEvent::ErrorOccurred(
-                        "模型连续多次仅用文字描述操作而未调用工具，任务无法继续".to_string(),
+                        format!(
+                            "模型连续 {} 次仅用文字描述操作而未调用工具（其中第 {} 次已尝试转变思路仍失败），任务无法继续。\n常见原因：模型倾向于用自然语言复述工具用法，而非真正发起 tool_call。",
+                            TEXT_TOOL_CALL_TOTAL, TEXT_TOOL_CALL_REFRAME_AT
+                        ),
                     ))
                     .await?;
                     return Ok(());
