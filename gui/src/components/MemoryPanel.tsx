@@ -382,7 +382,7 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-1.5 mb-0.5">
                       <span
-                        className={`px-1.5 py-0.5 text-[10px] rounded border ${categoryColors[entry.category]}`}
+                        className={`px-1.5 py-0.5 text-2xs rounded border ${categoryColors[entry.category]}`}
                       >
                         {categoryNames[entry.category]}
                       </span>
@@ -394,7 +394,7 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
                       {entry.content}
                     </p>
                     <div className="flex items-center gap-2 mt-1">
-                      <span className="text-[10px] text-text-tertiary">
+                      <span className="text-2xs text-text-tertiary">
                         {formatDate(entry.created_at)}
                       </span>
                       {entry.tags.length > 0 && (
@@ -403,7 +403,7 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
                           {entry.tags.slice(0, 3).map((tag) => (
                             <span
                               key={tag}
-                              className="text-[10px] text-text-tertiary"
+                              className="text-2xs text-text-tertiary"
                             >
                               #{tag}
                             </span>
@@ -411,7 +411,7 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
                         </div>
                       )}
                       {entry.reference_count > 0 && (
-                        <span className="text-[10px] text-accent">
+                        <span className="text-2xs text-accent">
                           引用 {entry.reference_count} 次
                         </span>
                       )}
@@ -462,7 +462,7 @@ export default function MemoryPanel({ onClose }: MemoryPanelProps) {
               {selectedEntry.tags.map((tag) => (
                 <span
                   key={tag}
-                  className="px-1.5 py-0.5 text-[10px] rounded bg-surface-hover text-text-secondary"
+                  className="px-1.5 py-0.5 text-2xs rounded bg-surface-hover text-text-secondary"
                 >
                   #{tag}
                 </span>

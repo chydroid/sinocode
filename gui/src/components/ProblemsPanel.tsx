@@ -83,7 +83,7 @@ export default function ProblemsPanel({ diagnostics, onJumpTo, onClose }: Proble
             <button
               key={f}
               onClick={() => setFilter(f)}
-              className={`px-1.5 py-0.5 text-[10px] rounded transition-colors ${
+              className={`px-1.5 py-0.5 text-2xs rounded transition-colors ${
                 filter === f
                   ? "bg-accent/20 text-accent"
                   : "text-text-tertiary hover:bg-surface-hover"
@@ -120,14 +120,14 @@ export default function ProblemsPanel({ diagnostics, onJumpTo, onClose }: Proble
                 <div className="flex-1 min-w-0">
                   <span className="text-xs text-text break-all">{d.message}</span>
                   <div className="flex items-center gap-2 mt-0.5">
-                    <span className="text-[10px] text-text-tertiary truncate">
+                    <span className="text-2xs text-text-tertiary truncate">
                       {getFileName(d.filePath)}
                     </span>
-                    <span className="text-[10px] text-text-tertiary">
+                    <span className="text-2xs text-text-tertiary">
                       :{d.line}:{d.column}
                     </span>
                     {d.code && (
-                      <span className="text-[10px] text-accent">{d.code}</span>
+                      <span className="text-2xs text-accent">{d.code}</span>
                     )}
                   </div>
                 </div>

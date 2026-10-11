@@ -195,7 +195,7 @@ export default function TitleBar({
             关闭
           </button>
         </div>
-        <p className="text-[10px] text-text-tertiary mt-4">
+        <p className="text-2xs text-text-tertiary mt-4">
           Copyright &copy; 2026 CnCoder Team
         </p>
       </div>
@@ -215,8 +215,9 @@ export default function TitleBar({
           <span className="text-sm font-bold text-text tracking-wide">CnCoder</span>
         </div>
 
-        {/* 50px 间隔 */}
-        <div className="w-[50px] shrink-0" />
+        {/* 品牌与工具栏之间的间隔：用常规间距档（原 w-[50px] 死白，
+            把工具栏整体右推、右侧帮助菜单挤出可视区） */}
+        <div className="w-4 shrink-0" />
 
         {/* 中间：工具栏按钮 */}
         <div className="flex items-center gap-1 shrink-0 px-2">
@@ -380,7 +381,7 @@ export default function TitleBar({
                 帮助
                 {updateReady && (
                   <span
-                    className="absolute -top-0.5 -right-0.5 w-4 h-4 bg-green-500 text-white text-[10px] leading-4 rounded-full flex items-center justify-center font-bold shadow-sm ring-2 ring-surface"
+                    className="absolute -top-0.5 -right-0.5 w-4 h-4 bg-green-500 text-white text-2xs leading-4 rounded-full flex items-center justify-center font-bold shadow-sm ring-2 ring-surface"
                     title="更新已就绪，重启本项目更新"
                   >
                     1
@@ -390,7 +391,7 @@ export default function TitleBar({
               </button>
               {/* hover 提示气泡 */}
               {updateReady && hoverHelp && !showHelpMenu && (
-                <div className="absolute top-full left-1/2 -translate-x-1/2 mt-1 px-2.5 py-1 text-[11px] bg-green-500 text-white rounded shadow-lg whitespace-nowrap z-40">
+                <div className="absolute top-full left-1/2 -translate-x-1/2 mt-1 px-2.5 py-1 text-2xs bg-green-500 text-white rounded shadow-lg whitespace-nowrap z-40">
                   更新已就绪，重启本项目更新
                 </div>
               )}
@@ -430,7 +431,7 @@ function MenuItem({ icon, label, shortcut, onClick }: {
     >
       <span className="shrink-0">{icon}</span>
       <span className="flex-1">{label}</span>
-      {shortcut && <span className="text-text-tertiary text-[10px] font-mono ml-auto">{shortcut}</span>}
+      {shortcut && <span className="text-text-tertiary text-2xs font-mono ml-auto">{shortcut}</span>}
     </button>
   );
 }

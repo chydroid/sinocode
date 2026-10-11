@@ -53,6 +53,10 @@ export default function Layout() {
   });
   // 右侧面板类型
   const [rightPanel, setRightPanel] = useState<RightPanel>("chat");
+  // 当前激活的工具 Tab 路径（会话历史 / 插件 / 记忆 / Git / 子智能体）。
+  // 这些面板已迁入 Editor Tab，TitleBar 按钮原先读 rightPanel 得到的恒为 false，
+  // 导致按钮永不亮起；由 Editor 广播真实激活态。
+  const [activeToolTab, setActiveToolTab] = useState<string | null>(null);
   // 仪表盘可见状态
   const [dashboardVisible, setDashboardVisible] = useState(false);
   // Diff 查看器可见状态（替换编辑器区域，类似仪表盘）
@@ -389,6 +393,16 @@ export default function Layout() {
     },
     [focusMode]
   );
+
+  // 订阅 Editor 广播的工具 Tab 激活态，供 TitleBar 按钮显示激活反馈。
+  // Editor 始终挂载（focusMode 时用 CSS 隐藏），因此这里总能收到广播。
+  useEffect(() => {
+    const handler = (e: Event) => {
+      setActiveToolTab((e as CustomEvent<{ path: string | null }>).detail?.path ?? null);
+    };
+    window.addEventListener("active-tool-tab-change", handler);
+    return () => window.removeEventListener("active-tool-tab-change", handler);
+  }, []);
 
   // 切换纯交互模式：隐藏左侧文件树和中间编辑器，右侧面板全宽显示
   const handleToggleFocusMode = useCallback(() => {
@@ -808,11 +822,11 @@ export default function Layout() {
         onOpenSettings={() => handleOpenToolTab("__tool__settings", "设置", "Settings")}
         fileTreeCollapsed={fileTreeCollapsed || focusMode}
         chatPanelCollapsed={rightPanelCollapsed}
-        sessionHistoryActive={!rightPanelCollapsed && rightPanel === "sessionHistory"}
-        pluginManagerActive={!rightPanelCollapsed && rightPanel === "pluginManager"}
-        memoryPanelActive={!rightPanelCollapsed && rightPanel === "memory"}
-        gitPanelActive={!rightPanelCollapsed && rightPanel === "git"}
-        agentViewActive={!rightPanelCollapsed && rightPanel === "agents"}
+        sessionHistoryActive={activeToolTab === "__tool__sessionHistory"}
+        pluginManagerActive={activeToolTab === "__tool__pluginManager"}
+        memoryPanelActive={activeToolTab === "__tool__memoryPanel"}
+        gitPanelActive={activeToolTab === "__tool__gitPanel"}
+        agentViewActive={activeToolTab === "__tool__agentView"}
         diffViewerActive={diffViewerVisible}
         dashboardVisible={dashboardVisible}
         focusMode={focusMode}
@@ -887,7 +901,7 @@ export default function Layout() {
                       <FiAlertCircle className="w-3 h-3" />
                       问题
                       {diagnostics.length > 0 && (
-                        <span className="ml-1 px-1 py-0.5 text-[10px] bg-error/20 text-error rounded">
+                        <span className="ml-1 px-1 py-0.5 text-2xs bg-error/20 text-error rounded">
                           {diagnostics.length}
                         </span>
                       )}

@@ -156,7 +156,7 @@ export default function SymbolSearch({ isOpen, onClose, onOpenFile, workingDir }
           {!isSearching && results.length === 0 && query.trim() && (
             <div className="text-center text-text-tertiary text-sm py-4">
               无匹配符号
-              <div className="text-[10px] mt-1">
+              <div className="text-2xs mt-1">
                 提示: 确保已初始化 CodeGraph
               </div>
             </div>
@@ -191,7 +191,7 @@ export default function SymbolSearch({ isOpen, onClose, onOpenFile, workingDir }
                   {formatPath(symbol.filePath)}:{symbol.startLine}
                 </div>
               </div>
-              <span className="text-[10px] text-text-tertiary flex-shrink-0">
+              <span className="text-2xs text-text-tertiary flex-shrink-0">
                 {symbol.kind}
               </span>
             </div>

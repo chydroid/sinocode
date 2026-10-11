@@ -1032,7 +1032,7 @@ export default function FileTree() {
   return (
     <div className="flex flex-col h-full">
       {/* 标题栏 */}
-      <div className="flex items-center justify-between px-3 py-2 border-b border-border text-xs font-semibold text-text-secondary uppercase tracking-wider">
+      <div className="flex items-center justify-between px-3 py-2 border-b border-border panel-title">
         <span>资源管理器</span>
         <div className="flex gap-1">
           <button

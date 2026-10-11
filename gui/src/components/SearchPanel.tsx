@@ -354,7 +354,7 @@ export default function SearchPanel({
                     <span className="text-xs text-text-secondary truncate">
                       {getFileName(preview.filePath)}
                     </span>
-                    <span className="text-[10px] text-text-tertiary">
+                    <span className="text-2xs text-text-tertiary">
                       :{preview.line}
                     </span>
                   </div>

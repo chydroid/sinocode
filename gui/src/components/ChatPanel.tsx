@@ -242,7 +242,7 @@ export const ReasoningBlocks = memo(function ReasoningBlocks({
     return (
       <div className="mb-2">
         <div className="reasoning-block border-l-2 border-accent/40 pl-2.5 py-1 text-xs text-text-secondary bg-surface-active/40 rounded-r-md">
-          <div className="flex items-center gap-1 text-[11px] font-medium text-text-tertiary select-none uppercase tracking-wide mb-0.5">
+          <div className="flex items-center gap-1 text-2xs font-medium text-text-tertiary select-none uppercase tracking-wide mb-0.5">
             <FiChevronRight className="w-3 h-3" />
             <span>思考过程</span>
             <span className="normal-case tracking-normal text-text-tertiary/80">
@@ -284,7 +284,7 @@ export const ReasoningBlocks = memo(function ReasoningBlocks({
             <FiChevronRight className="w-3 h-3" />
           </button>
           <div className="flex-1 min-w-0 py-1 pr-1">
-            <div className="text-[11px] font-medium text-text-tertiary select-none uppercase tracking-wide mb-0.5">
+            <div className="text-2xs font-medium text-text-tertiary select-none uppercase tracking-wide mb-0.5">
               思考过程
             </div>
             <div className="whitespace-pre-wrap break-words text-text-secondary text-xs leading-[1.6]">
@@ -298,7 +298,7 @@ export const ReasoningBlocks = memo(function ReasoningBlocks({
 
   return (
     <div className="mb-2 space-y-1.5">
-      <div className="flex items-center gap-1 text-[11px] font-medium text-text-tertiary select-none uppercase tracking-wide">
+      <div className="flex items-center gap-1 text-2xs font-medium text-text-tertiary select-none uppercase tracking-wide">
         {!isStreaming && wholeLong ? (
           <button
             type="button"
@@ -615,7 +615,7 @@ const LineCountBadge = memo(function LineCountBadge({
 }) {
   if (!added && !removed) return null;
   return (
-    <span className="shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums text-text-tertiary">
+    <span className="shrink-0 whitespace-nowrap font-mono text-2xs tabular-nums text-text-tertiary">
       <span className="text-success">+{added}</span>
       <span> </span>
       <span className="text-error">-{removed}</span>
@@ -658,7 +658,7 @@ const FileChangeRow = memo(function FileChangeRow({
           <FiFile className="w-3 h-3 shrink-0 text-text-secondary" />
           <span className="font-mono truncate text-text">{file.filePath}</span>
         </button>
-        <span className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${style.cls}`}>{style.label}</span>
+        <span className={`px-1.5 py-0.5 rounded text-2xs shrink-0 ${style.cls}`}>{style.label}</span>
         <LineCountBadge
           added={diff?.linesAdded ?? file.linesAdded}
           removed={diff?.linesRemoved ?? file.linesRemoved}
@@ -699,7 +699,7 @@ const ReviewSummaryCard = memo(function ReviewSummaryCard({
           aria-expanded={open}
         >
           <span
-            className={`inline-block transition-transform text-[8px] ${open ? "rotate-90" : ""}`}
+            className={`inline-block transition-transform text-2xs ${open ? "rotate-90" : ""}`}
             aria-hidden
           >
             ▶
@@ -743,7 +743,7 @@ const CompactionSummaryCard = memo(function CompactionSummaryCard({
           aria-expanded={open}
         >
           <span
-            className={`inline-block transition-transform text-[8px] ${open ? "rotate-90" : ""}`}
+            className={`inline-block transition-transform text-2xs ${open ? "rotate-90" : ""}`}
             aria-hidden
           >
             ▶
@@ -760,7 +760,7 @@ const CompactionSummaryCard = memo(function CompactionSummaryCard({
                 <button
                   type="button"
                   onClick={() => setSrcOpen((v) => !v)}
-                  className="text-[10px] text-primary underline decoration-dotted underline-offset-2 hover:text-primary/80"
+                  className="text-2xs text-primary underline decoration-dotted underline-offset-2 hover:text-primary/80"
                   aria-expanded={srcOpen}
                 >
                   {srcOpen
@@ -768,10 +768,10 @@ const CompactionSummaryCard = memo(function CompactionSummaryCard({
                     : "查看被压缩的原始消息"}
                 </button>
                 {srcOpen && (
-                  <div className="mt-2 space-y-2 border border-border/40 rounded p-2 max-h-72 overflow-auto text-[11px]">
+                  <div className="mt-2 space-y-2 border border-border/40 rounded p-2 max-h-72 overflow-auto text-2xs">
                     {source.map((m, i) => (
                       <div key={i} className="flex flex-col gap-0.5">
-                        <span className="text-[9px] text-text-tertiary">{roleLabel(m.role)}</span>
+                        <span className="text-2xs text-text-tertiary">{roleLabel(m.role)}</span>
                         <pre className="whitespace-pre-wrap font-mono text-text-secondary bg-border/10 p-1.5 rounded">
                           {m.content}
                         </pre>
@@ -785,14 +785,14 @@ const CompactionSummaryCard = memo(function CompactionSummaryCard({
               <div className="mt-2 space-y-2">
                 {modifiedFiles.length > 0 && (
                   <div>
-                    <div className="text-[10px] text-text-tertiary mb-1">
+                    <div className="text-2xs text-text-tertiary mb-1">
                       已修改 / 新增文件（{modifiedFiles.length}）
                     </div>
                     <div className="flex flex-wrap gap-1">
                       {modifiedFiles.map((f) => (
                         <code
                           key={f}
-                          className="px-1 py-0.5 rounded bg-border/20 text-primary text-[10px]"
+                          className="px-1 py-0.5 rounded bg-border/20 text-primary text-2xs"
                         >
                           {f}
                         </code>
@@ -802,14 +802,14 @@ const CompactionSummaryCard = memo(function CompactionSummaryCard({
                 )}
                 {readFiles.length > 0 && (
                   <div>
-                    <div className="text-[10px] text-text-tertiary mb-1">
+                    <div className="text-2xs text-text-tertiary mb-1">
                       已读取文件（{readFiles.length}）
                     </div>
                     <div className="flex flex-wrap gap-1">
                       {readFiles.map((f) => (
                         <code
                           key={f}
-                          className="px-1 py-0.5 rounded bg-border/20 text-text-secondary text-[10px]"
+                          className="px-1 py-0.5 rounded bg-border/20 text-text-secondary text-2xs"
                         >
                           {f}
                         </code>
@@ -1388,7 +1388,7 @@ const AskUserCard = memo(function AskUserCard({
             <div className="flex flex-col gap-2">
               {/* 已选中项高亮 */}
               <div className="flex items-center gap-1.5">
-                <span className="text-[10px] text-text-secondary">{t("chat.ask_user.selected")}</span>
+                <span className="text-2xs text-text-secondary">{t("chat.ask_user.selected")}</span>
                 <span className="text-xs px-2 py-0.5 rounded bg-accent/15 text-accent border border-accent/30 font-medium">
                   {typeof pendingChoice === "string"
                     ? pendingChoice
@@ -1398,7 +1398,7 @@ const AskUserCard = memo(function AskUserCard({
 
               {/* 补充内容 textarea */}
               <div className="flex flex-col gap-1">
-                <label className="text-[10px] text-text-secondary">
+                <label className="text-2xs text-text-secondary">
                   {t("chat.ask_user.note_optional")}
                 </label>
                 <textarea
@@ -1668,7 +1668,7 @@ const PermissionApprovalCard = ({
                          text-text-primary focus:outline-none focus:border-accent
                          disabled:opacity-50"
             />
-            <div className="mt-1 text-[11px] text-text-tertiary leading-relaxed">
+            <div className="mt-1 text-2xs text-text-tertiary leading-relaxed">
               {t("chat.approval.path_pattern_hint")}
             </div>
             <div className="flex gap-2 mt-2">
@@ -1764,7 +1764,7 @@ const MessageItem = memo(
         disabled={!msgAnchorId}
         title={msgAnchorId ? t("chat.copy-link.tooltip") : undefined}
         aria-label={t("chat.copy-link.tooltip")}
-        className="shrink-0 flex items-center gap-0.5 text-[10px] text-text-tertiary hover:text-accent transition-colors select-none disabled:opacity-40"
+        className="shrink-0 flex items-center gap-0.5 text-2xs text-text-tertiary hover:text-accent transition-colors select-none disabled:opacity-40"
       >
         <FiLink className="w-3 h-3" />
       </button>
@@ -1780,7 +1780,7 @@ const MessageItem = memo(
         return (
           <div
             className={`flex flex-col items-end fade-in ${
-              index > 0 ? "mt-[70px]" : ""
+              index > 0 ? "mt-6" : ""
             } ${msgFocused ? "ring-2 ring-accent/70 rounded-xl" : ""}`}
             id={msgAnchorId ? `msg-${msgAnchorId}` : undefined}
           >
@@ -1820,14 +1820,14 @@ const MessageItem = memo(
                 onClick={handleCopy}
                 title={t("chat.copy.tooltip")}
                 aria-label={t("chat.copy.tooltip")}
-                className="shrink-0 flex items-center gap-0.5 text-[10px] text-text-tertiary hover:text-accent transition-colors select-none"
+                className="shrink-0 flex items-center gap-0.5 text-2xs text-text-tertiary hover:text-accent transition-colors select-none"
               >
                 <FiCopy className="w-3 h-3" />
                 <span>{t("chat.copy")}</span>
               </button>
               {LinkButton}
               {userTime && (
-                <span className="text-[10px] text-text-tertiary select-none">{userTime}</span>
+                <span className="text-2xs text-text-tertiary select-none">{userTime}</span>
               )}
             </div>
           </div>
@@ -1838,8 +1838,10 @@ const MessageItem = memo(
         return (
           <div
             className={`flex flex-col items-start fade-in ${
-              msgFocused ? "ring-2 ring-accent/70 rounded-xl" : ""
-            }`}
+              // 与用户消息同一节奏（mt-6）：轮次之间保留一致呼吸区，
+              // 原先用户侧是 mt-[70px] 而助手侧为 0，导致「70px 空洞 + 紧贴」割裂。
+              isFirstAfterUser ? "" : "mt-6"
+            } ${msgFocused ? "ring-2 ring-accent/70 rounded-xl" : ""}`}
             id={msgAnchorId ? `msg-${msgAnchorId}` : undefined}
           >
             <div className="max-w-[90%] text-sm">
@@ -1876,7 +1878,7 @@ const MessageItem = memo(
             </div>
             <div className="flex items-center gap-2 mt-0.5">
               {assistantTime && !isStreaming && (
-                <span className="text-[10px] text-text-tertiary select-none">{assistantTime}</span>
+                <span className="text-2xs text-text-tertiary select-none">{assistantTime}</span>
               )}
               {!isStreaming && LinkButton}
             </div>
@@ -1967,7 +1969,7 @@ const MessageItem = memo(
                   </span>
                 )}
                 {isFileEditing && item.tool_name !== "delete_file" && item.status === "success" && (
-                  <span className="text-accent/70 text-[10px]" title="Diff 预览已在编辑器中打开">
+                  <span className="text-accent/70 text-2xs" title="Diff 预览已在编辑器中打开">
                     · Diff 预览
                   </span>
                 )}
@@ -2048,7 +2050,7 @@ const MessageItem = memo(
                             >
                               <FiFile className="w-3 h-3 shrink-0" />
                               <span>{fn}</span>
-                              <span className="text-text-tertiary truncate ml-1 text-[10px]">{fp}</span>
+                              <span className="text-text-tertiary truncate ml-1 text-2xs">{fp}</span>
                             </button>
                           );
                         })}
@@ -2167,7 +2169,7 @@ const MessageItem = memo(
                 </svg>
               </span>
               <span>执行过程（{item.stepCount} 步）</span>
-              <span className="ml-auto text-[10px] opacity-0 group-hover:opacity-100">
+              <span className="ml-auto text-2xs opacity-0 group-hover:opacity-100">
                 {processExpanded ? "收起" : "展开"}
               </span>
             </button>
@@ -5562,7 +5564,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                     }`}
                   >
                     <span className="text-xs text-text truncate">{meta.title || t("chat.new_session")}</span>
-                    <span className="text-[10px] text-text-tertiary">
+                    <span className="text-2xs text-text-tertiary">
                       {meta.messageCount} {t("chat.history.messages")} · {formatHistoryTime(meta.updatedAt)}
                     </span>
                   </button>
@@ -5917,7 +5919,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       <div className="flex flex-col p-2 min-h-0 overflow-visible">{/* QueuedMessages: 指令排队面板 —— Agent 运行中发送的消息在此排队，默认任务结束后按序自动发送；支持拖拽排序 / 插话(立即注入) / 撤回(退回编辑)；注意：不能 overflow-hidden，否则模型选择下拉（absolute bottom-full 向上弹出）会被裁掉 */}
         {steerItems.length > 0 && (
           <div className="mb-2 max-h-40 overflow-auto rounded border border-border/60 bg-surface/40">
-            <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] text-text-secondary border-b border-border/40">
+            <div className="flex items-center gap-2 px-3 py-1.5 text-2xs text-text-secondary border-b border-border/40">
               <FiZap className="w-3 h-3 text-accent" />
               <span>指令排队（任务执行中发送，将按序自动发送；可拖拽排序、插话或撤回）</span>
               <span className="ml-auto text-text-tertiary">
@@ -5986,14 +5988,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                       )}
                     </span>
                     {isCompact ? (
-                      <span className={`shrink-0 text-[10px] ${statusColor}`}>{statusText}</span>
+                      <span className={`shrink-0 text-2xs ${statusColor}`}>{statusText}</span>
                     ) : s.status === "pending" || s.status === "sending" ? (
                       <span className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
                           onClick={() => handleInterject(s)}
                           disabled={!agent.isRunning}
-                          className="px-1.5 py-0.5 rounded text-[10px] text-accent hover:bg-accent/15 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                          className="px-1.5 py-0.5 rounded text-2xs text-accent hover:bg-accent/15 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                           title="插话：立即发送给正在执行的任务"
                         >
                           插话
@@ -6001,7 +6003,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                         <button
                           type="button"
                           onClick={() => handleWithdraw(s)}
-                          className="px-1.5 py-0.5 rounded text-[10px] text-text-secondary hover:bg-surface-hover transition-colors"
+                          className="px-1.5 py-0.5 rounded text-2xs text-text-secondary hover:bg-surface-hover transition-colors"
                           title="撤回：退回输入框重新编辑"
                         >
                           撤回
@@ -6009,7 +6011,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                       </span>
                     ) : (
                       <span className="flex items-center gap-1 shrink-0">
-                        <span className={`text-[10px] ${statusColor}`}>{statusText}</span>
+                        <span className={`text-2xs ${statusColor}`}>{statusText}</span>
                         <button
                           type="button"
                           onClick={() =>
@@ -6069,7 +6071,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 >
                   <span className="font-mono">/{s.name}</span>
                   <span
-                    className={`px-1 rounded text-[10px] ${
+                    className={`px-1 rounded text-2xs ${
                       s.category === "prompt"
                         ? i === slashIndex ? "bg-white/20" : "bg-info/20 text-info"
                         : s.category === "workflow"
@@ -6317,7 +6319,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                           )}
                           <div className="flex items-center gap-1.5 px-3 py-1 bg-surface-hover/40">
                             <FiServer className="w-3 h-3 text-text-tertiary" />
-                            <span className="text-[10px] font-medium text-text-tertiary uppercase tracking-wide">
+                            <span className="text-2xs font-medium text-text-tertiary uppercase tracking-wide">
                               {group.provider}
                             </span>
                           </div>

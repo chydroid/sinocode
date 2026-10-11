@@ -106,7 +106,7 @@ export const SessionPreview = memo(function SessionPreview({
   return (
     <div className="space-y-2">
       {/* 概览信息 */}
-      <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+      <div className="grid grid-cols-2 gap-1.5 text-2xs">
         <div className="bg-surface-active/50 rounded px-2 py-1 flex items-center gap-1">
           <FiMessageSquare className="w-2.5 h-2.5 text-text-tertiary flex-shrink-0" />
           <span className="text-text-tertiary">消息:</span>
@@ -132,7 +132,7 @@ export const SessionPreview = memo(function SessionPreview({
       {/* 最近消息预览 */}
       {recentMessages.length > 0 && (
         <div className="space-y-1">
-          <p className="text-[10px] text-text-tertiary uppercase tracking-wider">
+          <p className="text-2xs text-text-tertiary uppercase tracking-wider">
             最近消息
           </p>
           {recentMessages.map((msg, i) => {
@@ -144,7 +144,7 @@ export const SessionPreview = memo(function SessionPreview({
             return (
               <div
                 key={i}
-                className="bg-surface-active/30 rounded px-2 py-1 text-[11px]"
+                className="bg-surface-active/30 rounded px-2 py-1 text-2xs"
               >
                 <span
                   className={`font-medium ${
@@ -534,7 +534,7 @@ export default function SessionHistory({
                 哪几条属于当前项目、哪几条来自别处。 */}
             {session.projectFolder && (
               <div
-                className="text-[10px] text-text-tertiary truncate mb-0.5"
+                className="text-2xs text-text-tertiary truncate mb-0.5"
                 title={`所属项目：${session.projectFolder}`}
               >
                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-hover text-text-secondary">
@@ -555,7 +555,7 @@ export default function SessionHistory({
                 />
               )}
             </div>
-            <div className="flex items-center gap-3 mt-1 text-[10px] text-text-tertiary">
+            <div className="flex items-center gap-3 mt-1 text-2xs text-text-tertiary">
               <span className="flex items-center gap-1">
                 <FiCalendar className="w-2.5 h-2.5" />
                 {formatDate(session.updatedAt)}
@@ -568,7 +568,7 @@ export default function SessionHistory({
             </div>
           </div>
           <span
-            className={`text-[10px] px-1.5 py-0.5 rounded ${
+            className={`text-2xs px-1.5 py-0.5 rounded ${
               session.status === "active"
                 ? "bg-success/15 text-success"
                 : session.status === "completed"
@@ -680,7 +680,7 @@ export default function SessionHistory({
     <div className="flex flex-col h-full">
       {/* 标题栏 */}
       <div className="flex items-center justify-between px-3 py-2 border-b border-border">
-        <span className="text-xs font-semibold text-text-secondary uppercase tracking-wider">
+        <span className="panel-title">
           会话历史
         </span>
         <button

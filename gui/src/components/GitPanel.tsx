@@ -512,25 +512,25 @@ export default function GitPanel({ onClose }: GitPanelProps) {
             <div className="flex gap-1">
               <button
                 onClick={() => handleStashAction("push")}
-                className="px-2 py-0.5 text-[10px] bg-accent/20 text-accent rounded hover:bg-accent/30"
+                className="px-2 py-0.5 text-2xs bg-accent/20 text-accent rounded hover:bg-accent/30"
               >
                 暂存
               </button>
               <button
                 onClick={() => handleStashAction("pop")}
-                className="px-2 py-0.5 text-[10px] bg-success/20 text-success rounded hover:bg-success/30"
+                className="px-2 py-0.5 text-2xs bg-success/20 text-success rounded hover:bg-success/30"
               >
                 恢复
               </button>
               <button
                 onClick={() => setConfirmAction({ type: "stashDrop" })}
-                className="px-2 py-0.5 text-[10px] bg-error/20 text-error rounded hover:bg-error/30"
+                className="px-2 py-0.5 text-2xs bg-error/20 text-error rounded hover:bg-error/30"
               >
                 丢弃
               </button>
             </div>
           </div>
-          <pre className="text-[10px] font-mono text-text-tertiary max-h-20 overflow-auto whitespace-pre-wrap">
+          <pre className="text-2xs font-mono text-text-tertiary max-h-20 overflow-auto whitespace-pre-wrap">
             {stashList}
           </pre>
         </div>
@@ -545,7 +545,7 @@ export default function GitPanel({ onClose }: GitPanelProps) {
             </span>
             <button
               onClick={loadLog}
-              className="text-text-tertiary hover:text-text text-[10px]"
+              className="text-text-tertiary hover:text-text text-2xs"
             >
               刷新
             </button>
@@ -558,11 +558,11 @@ export default function GitPanel({ onClose }: GitPanelProps) {
             logEntries.map((entry) => (
               <div key={entry.hash} className="px-2 py-1 border-b border-border/30 text-xs">
                 <div className="flex items-center gap-2">
-                  <span className="font-mono text-accent text-[10px]">
+                  <span className="font-mono text-accent text-2xs">
                     {entry.hash.slice(0, 7)}
                   </span>
-                  <span className="text-text-tertiary text-[10px]">{entry.date}</span>
-                  <span className="text-text-tertiary text-[10px] truncate">{entry.author}</span>
+                  <span className="text-text-tertiary text-2xs">{entry.date}</span>
+                  <span className="text-text-tertiary text-2xs truncate">{entry.author}</span>
                 </div>
                 <div className="text-text-secondary truncate mt-0.5">{entry.message}</div>
               </div>
@@ -576,7 +576,7 @@ export default function GitPanel({ onClose }: GitPanelProps) {
       <div className="border-t border-border flex items-center gap-1 px-2 py-1">
         <button
           onClick={toggleStash}
-          className={`flex items-center gap-1 px-2 py-1 text-[10px] rounded ${
+          className={`flex items-center gap-1 px-2 py-1 text-2xs rounded ${
             showStash ? "bg-accent/20 text-accent" : "text-text-tertiary hover:bg-surface-hover"
           }`}
         >
@@ -584,7 +584,7 @@ export default function GitPanel({ onClose }: GitPanelProps) {
         </button>
         <button
           onClick={toggleLog}
-          className={`flex items-center gap-1 px-2 py-1 text-[10px] rounded ${
+          className={`flex items-center gap-1 px-2 py-1 text-2xs rounded ${
             showLog ? "bg-accent/20 text-accent" : "text-text-tertiary hover:bg-surface-hover"
           }`}
         >

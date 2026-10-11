@@ -2202,7 +2202,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   ].map((s, i) => (
                     <div key={s.n} className="flex items-center flex-1">
                       <div className="flex items-center gap-1.5">
-                        <span className={`flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-bold ${
+                        <span className={`flex items-center justify-center w-5 h-5 rounded-full text-2xs font-bold ${
                           wizardStep >= s.n ? "bg-accent text-white" : "bg-surface-active text-text-tertiary"
                         }`}>
                           {wizardStep > s.n ? <FiCheck className="w-3 h-3" /> : s.n}
@@ -2243,13 +2243,13 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                             <div className="flex items-center gap-2">
                               <span className="text-sm font-medium text-text">{p.label}</span>
                               {!p.needsApiKey && (
-                                <span className="text-[10px] px-1 py-0.5 rounded bg-success/15 text-success">免密钥</span>
+                                <span className="text-2xs px-1 py-0.5 rounded bg-success/15 text-success">免密钥</span>
                               )}
                             </div>
-                            <span className="text-[10px] text-text-tertiary">
+                            <span className="text-2xs text-text-tertiary">
                               {p.models.length > 0 ? `${p.models.length} 个模型` : "自定义模型"}
                             </span>
-                            <span className="text-[10px] text-text-tertiary truncate w-full">
+                            <span className="text-2xs text-text-tertiary truncate w-full">
                               {g.label}
                             </span>
                           </button>
@@ -3599,7 +3599,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     <button
                       type="button"
                       onClick={() => fillRecommendedMcp("tavily")}
-                      className="ml-2 px-2 py-0.5 text-[11px] bg-accent/15 text-accent border border-accent/30 rounded hover:bg-accent/25 transition-colors"
+                      className="ml-2 px-2 py-0.5 text-2xs bg-accent/15 text-accent border border-accent/30 rounded hover:bg-accent/25 transition-colors"
                     >
                       一键填充
                     </button>
@@ -3632,12 +3632,12 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               description={
                 <div className="space-y-1.5">
                   <p>
-                    Hooks 允许你在 Agent 生命周期的特定事件触发时执行自定义逻辑。每次事件触发后，Hook 命令会通过 <code className="px-1 py-0.5 bg-surface-active rounded text-[11px] font-mono">stdin</code> 接收包含上下文信息的 JSON，执行结果通过 <code className="px-1 py-0.5 bg-surface-active rounded text-[11px] font-mono">stdout</code> 返回。
+                    Hooks 允许你在 Agent 生命周期的特定事件触发时执行自定义逻辑。每次事件触发后，Hook 命令会通过 <code className="px-1 py-0.5 bg-surface-active rounded text-2xs font-mono">stdin</code> 接收包含上下文信息的 JSON，执行结果通过 <code className="px-1 py-0.5 bg-surface-active rounded text-2xs font-mono">stdout</code> 返回。
                   </p>
                   <p>
                     <strong>三种 Hook 类型：</strong>
                   </p>
-                  <ul className="list-disc list-inside space-y-0.5 pl-1 text-[12px]">
+                  <ul className="list-disc list-inside space-y-0.5 pl-1 text-xs">
                     <li><strong className="text-accent">command</strong> — 执行外部 shell 命令，适合日志记录、外部通知、API 调用等场景</li>
                     <li><strong className="text-accent">prompt</strong> — 注入额外的系统提示词，适合修改 Agent 行为、添加约束等场景</li>
                     <li><strong className="text-accent">agent</strong> — 启动子智能体处理，适合复杂自动化任务</li>
@@ -3645,10 +3645,10 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   <p>
                     <strong>可用事件：</strong>PreToolUse（工具调用前）、PostToolUse（工具调用后）、UserPromptSubmit（用户提交）、SessionStart/Stop（会话启停/切换）、Stop（本轮响应结束）、SubagentStart/Stop（子智能体启停）、TaskCompleted（任务完成）、PreCompact（压缩前）、PostRewind（回滚后）、Notification（等待审批等通知）
                   </p>
-                  <p className="text-text-tertiary text-[11px]">
+                  <p className="text-text-tertiary text-2xs">
                     注：PreCheckpoint（检查点前）事件当前版本暂未触发，配置后不会执行；其余事件均已在对应时机真实触发。
                   </p>
-                  <p className="text-text-tertiary text-[11px]">
+                  <p className="text-text-tertiary text-2xs">
                     提示：切换下方的事件类型时，命令输入框会自动填充对应的 PowerShell 示例，你可以直接修改使用。
                   </p>
                 </div>
@@ -3747,7 +3747,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                         className={`w-2 h-2 rounded-full ${hook.enabled ? "bg-success" : "bg-text-tertiary"}`}
                         title={hook.enabled ? "已启用" : "已禁用"}
                       />
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface-active text-text-secondary flex-shrink-0">
+                      <span className="text-2xs px-1.5 py-0.5 rounded bg-surface-active text-text-secondary flex-shrink-0">
                         <span className={`font-mono ${typeColor}`}>{typeLabel}</span>
                       </span>
                       <span className="text-xs font-mono text-warning min-w-[130px]">
@@ -3841,7 +3841,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               <div className="space-y-2 pl-2">
                 <div className="text-xs text-text-secondary">
                   <b>方式 A：通用提供商变量</b>（已自动识别）
-                  <div className="mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5 text-[11px] text-text-tertiary font-mono">
+                  <div className="mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5 text-2xs text-text-tertiary font-mono">
                     <span>OPENAI_API_KEY</span><span>ANTHROPIC_API_KEY</span>
                     <span>DEEPSEEK_API_KEY</span><span>GOOGLE_API_KEY</span>
                     <span>ZHIPU_API_KEY</span><span>MOONSHOT_API_KEY</span>
@@ -3852,7 +3852,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   <b>方式 B：在提供商编辑对话框中</b> → 打开某个提供商 → 「使用环境变量」开关 → 填入变量名（如 <code className="bg-surface-active px-1 rounded">MY_AI_KEY</code>）
                 </div>
               </div>
-              <div className="mt-2 p-2 bg-accent/10 border border-accent/20 rounded text-[11px] text-text-secondary">
+              <div className="mt-2 p-2 bg-accent/10 border border-accent/20 rounded text-2xs text-text-secondary">
                 💡 设置系统环境变量：Windows 搜索「环境变量」→ 编辑用户变量 → 新建 → 变量名如 <code>OPENAI_API_KEY</code>，值粘贴你的 key → 重启 CnCoder 生效。
               </div>
             </div>
@@ -3877,7 +3877,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   <span className="text-text-secondary">GitHub 个人访问令牌 — 前往 <a className="text-accent hover:underline" href="https://github.com/settings/tokens" target="_blank">github.com → Settings → Developer settings → Personal access tokens</a> 生成，勾选 repo 范围</span>
                 </div>
               </div>
-              <div className="p-2 bg-accent/10 border border-accent/20 rounded text-[11px] text-text-secondary">
+              <div className="p-2 bg-accent/10 border border-accent/20 rounded text-2xs text-text-secondary">
                 💡 Windows 设置环境变量后，需<b>重启 CnCoder</b>才能生效。可在 PowerShell 临时验证：<code className="ml-1 bg-surface-active px-1 rounded">[Environment]::GetEnvironmentVariable('GITEE_PAT','User')</code>
               </div>
             </div>
@@ -4029,7 +4029,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="block text-xs text-text-secondary">API Key</label>
-                  <label className="flex items-center gap-1.5 text-[11px] cursor-pointer select-none">
+                  <label className="flex items-center gap-1.5 text-2xs cursor-pointer select-none">
                     <input
                       type="checkbox"
                       checked={providerDialogForm.use_env}
@@ -4054,7 +4054,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                         避免用户填了 A 却以为系统读的是 B。 */}
                     {providerDialogEnvStatus !== null && (
                       <p
-                        className={`text-[11px] flex items-center gap-1 ${
+                        className={`text-2xs flex items-center gap-1 ${
                           providerDialogEnvStatus ? "text-success" : "text-warning"
                         }`}
                       >
@@ -4072,14 +4072,14 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                       </p>
                     )}
                     {!providerDialogForm.api_key_env.trim() && (
-                      <p className="text-[11px] text-text-tertiary">
+                      <p className="text-2xs text-text-tertiary">
                         留空则使用标准名称{" "}
                         <code className="font-mono text-text-secondary">
                           {providerDialogForm.provider_type.toUpperCase()}_API_KEY
                         </code>
                       </p>
                     )}
-                    <p className="text-[11px] text-text-tertiary">
+                    <p className="text-2xs text-text-tertiary">
                       CnCoder 启动时会自动从系统环境变量读取该值。推荐设置 Windows 系统环境变量，
                       避免明文写入配置文件。
                       {providerDialogForm.use_env && providerDialogEnvStatus === false && (
@@ -4152,7 +4152,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     </span>
                   )}
                 </div>
-                <p className="text-[10px] text-text-tertiary mb-1.5">
+                <p className="text-2xs text-text-tertiary mb-1.5">
                   点击"设为默认"指定默认模型；该提供商将同时支持列表中全部模型。
                 </p>
                 {providerDialogForm.available_models.length > 0 ? (
@@ -4165,7 +4165,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                         <span className={`text-xs truncate flex-1 ${providerDialogForm.model === m ? "text-accent font-medium" : "text-text"}`}>
                           {m}
                           {providerDialogForm.model === m && (
-                            <span className="ml-1 text-[10px] bg-accent/20 text-accent px-1 py-0.5 rounded">默认</span>
+                            <span className="ml-1 text-2xs bg-accent/20 text-accent px-1 py-0.5 rounded">默认</span>
                           )}
                         </span>
                         <div className="flex items-center gap-1 flex-shrink-0">
@@ -4173,7 +4173,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                             type="button"
                             onClick={() => setProviderDialogForm(prev => ({ ...prev, model: m }))}
                             disabled={providerDialogForm.model === m}
-                            className={`px-1.5 py-0.5 text-[10px] rounded transition-colors disabled:opacity-40 ${
+                            className={`px-1.5 py-0.5 text-2xs rounded transition-colors disabled:opacity-40 ${
                               providerDialogForm.model === m
                                 ? "bg-accent/20 text-accent"
                                 : "bg-surface-hover text-text-secondary hover:bg-surface-active"
@@ -4548,14 +4548,14 @@ function ToolBrowserTab() {
                         {tool.name}
                       </span>
                       {tool.risk_level && RISK_COLORS[tool.risk_level] && (
-                        <span className={`text-[10px] font-semibold ${RISK_COLORS[tool.risk_level]}`}>
+                        <span className={`text-2xs font-semibold ${RISK_COLORS[tool.risk_level]}`}>
                           {tool.risk_level}
                         </span>
                       )}
                     </div>
                     <div className="text-text-tertiary truncate mt-0.5">{tool.description}</div>
                     {tool.category && (
-                      <span className="inline-block mt-0.5 px-1 py-0.5 bg-surface-active rounded text-[10px] text-text-tertiary">
+                      <span className="inline-block mt-0.5 px-1 py-0.5 bg-surface-active rounded text-2xs text-text-tertiary">
                         {tool.category}
                       </span>
                     )}
@@ -4577,7 +4577,7 @@ function ToolBrowserTab() {
                     {selectedTool.name}
                   </span>
                   {selectedTool.risk_level && (
-                    <span className={`text-[10px] px-1.5 py-0.5 rounded ${
+                    <span className={`text-2xs px-1.5 py-0.5 rounded ${
                       selectedTool.risk_level === "High"
                         ? "bg-error/15 text-error"
                         : selectedTool.risk_level === "Medium"
@@ -4589,7 +4589,7 @@ function ToolBrowserTab() {
                   )}
                 </div>
                 <p className="text-xs text-text-secondary">{selectedTool.description}</p>
-                <div className="flex gap-3 mt-1 text-[10px] text-text-tertiary">
+                <div className="flex gap-3 mt-1 text-2xs text-text-tertiary">
                   {selectedTool.category && <span>分类: {selectedTool.category}</span>}
                   {selectedTool.permission_policy && <span>权限: {selectedTool.permission_policy}</span>}
                 </div>

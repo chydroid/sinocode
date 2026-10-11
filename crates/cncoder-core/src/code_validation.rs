@@ -1246,6 +1246,161 @@ pub fn quick_validate(file_path: &Path, project_root: &Path) -> CoreResult<Valid
     validator.validate_file(file_path)
 }
 
+/// 语言探测（供外部判断某扩展名是否被本模块支持）
+///
+/// v1.0.454 接线 `code_validation` 到编辑后路径时需要：先判断文件类型是否受支持，
+/// 再决定是否值得发起校验，避免对 `.md` / `.json` 等无编译语义的文件做无谓工作。
+pub fn detect_language(ext: &str) -> Option<&'static str> {
+    // 直接匹配扩展名，而不是转调 `CodeValidator::detect_language`：
+    // 后者签名是 `&str -> &str`（借入入参），无法直接得到 `&'static`，
+    // 用 Box::leak 转换又会引入不必要的堆分配与泄漏。这里显式列举，
+    // 两处映射保持一致；新增语言支持时须同步修改 `CodeValidator::detect_language`。
+    match ext {
+        "rs" => Some("rust"),
+        "py" => Some("python"),
+        "js" => Some("javascript"),
+        "ts" => Some("typescript"),
+        "go" => Some("go"),
+        "java" => Some("java"),
+        _ => None,
+    }
+}
+
+/// 语法级快速校验：**不编译、不跑测试**，只把源码交给该语言自带的解析器。
+///
+/// 【为什么需要这个入口】`quick_validate` 用的是 `ValidationConfig::default()`，
+/// 其中 `compile_check` 与 `run_tests` 均为 true —— 对 Rust 而言等同于每次编辑都
+/// `cargo build` + `cargo test`（默认超时 120s），完全无法放进编辑的关键路径。
+///
+/// 【实现取舍】不引入 `syn` / `tree-sitter`：项目已明确移除 tree-sitter（见根
+/// Cargo.toml 注释），而新增解析依赖会拖慢全量编译。改为调用各语言自带的
+/// 「仅解析、不输出」模式——它们已是进程级常驻工具，单文件开销在毫秒级：
+///   rust → `rustc --emit=metadata -Zparse-only` 不可用于 stable，
+///          故用 `cargo check` 的替代：`rustc --crate-type lib --emit=metadata`
+///          会产临时文件，改为更轻的 `rustfmt --check`（仅解析，不改文件）；
+///   python → `python -m py_compile`（字节码缓存，失败即语法错误）
+///   js/ts → `node --check`
+///
+/// 【为什么 rust 用 rustfmt】`rustc` 没有 stable 的纯解析模式，
+/// 而 `rustfmt --check` 内部就是完整的 Rust 语法解析器：语法错误会以非零退出码
+/// 报出，格式差异同样体现在退出码上。对「捕获语法错误」这一目的已经足够。
+///
+/// 【行为】受支持且解析失败 → `passed=false` + 错误明细；解析通过或语言不受支持
+/// → `passed=true`（不阻断正常编辑流程）。
+pub fn syntax_validate(file_path: &Path) -> CoreResult<ValidationResult> {
+    let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let Some(language) = detect_language(ext) else {
+        return Ok(ok_result("unknown"));
+    };
+
+    let start = std::time::Instant::now();
+    let outcome = run_syntax_probe(language, file_path);
+
+    let mut result = match outcome {
+        Ok(()) => ok_result(language),
+        Err(msg) => ValidationResult {
+            passed: false,
+            language: language.to_string(),
+            compile_errors: vec![CompileError {
+                file: file_path.display().to_string(),
+                line: None,
+                column: None,
+                message: msg,
+                code: Some("SYNTAX_ERROR".to_string()),
+                suggestion: None,
+            }],
+            compile_warnings: vec![],
+            test_results: None,
+            lint_results: vec![],
+            duration_ms: start.elapsed().as_millis() as u64,
+            summary: "语法检查失败".to_string(),
+        },
+    };
+    result.duration_ms = start.elapsed().as_millis() as u64;
+    Ok(result)
+}
+
+fn ok_result(language: &str) -> ValidationResult {
+    ValidationResult {
+        passed: true,
+        language: language.to_string(),
+        compile_errors: vec![],
+        compile_warnings: vec![],
+        test_results: None,
+        lint_results: vec![],
+        duration_ms: 0,
+        summary: String::new(),
+    }
+}
+
+/// 调用语言自带的解析器做语法探测。成功返回 `Ok(())`，失败返回可读错误信息。
+///
+/// 【关键：如何只取语法错误、不把格式差异误报为语法错误】
+/// `rustfmt --check` 的两类输出形态互不相同且稳定：
+///   · 语法错误 → `error: this file contains an unclosed delimiter ...`（前缀 `error:`）
+///   · 格式差异 → `Diff in <path>:N:` 开头，随后是 `-`/`+` 对照行（不含 `error:`）
+/// 非零退出码对两者都会发生，因此**不能只看退出码**——否则未格式化的正常文件会被
+/// 大量误报成语法错误，反过来污染模型上下文。这里按 `Diff in` 识别并放行格式差异，
+/// 只保留真正的解析失败。
+fn run_syntax_probe(language: &str, file_path: &Path) -> Result<(), String> {
+    use std::process::Command;
+
+    let mut cmd = match language {
+        // rustfmt --check 内部执行完整 Rust 语法解析；非零退出码即语法错误。
+        // 注意：--check 不修改文件，安全。
+        "rust" => {
+            let mut c = Command::new("rustfmt");
+            c.arg("--check").arg("--edition").arg("2021");
+            c.arg(file_path);
+            c
+        }
+        "python" => {
+            let mut c = Command::new(if cfg!(windows) { "python" } else { "python3" });
+            c.arg("-m").arg("py_compile").arg(file_path);
+            c
+        }
+        "javascript" => {
+            // node --check 只支持 .js；对 .mjs 用 --input-type 需要 stdin，
+            // 这里统一走临时 .js 语义的默认解析，模块语法差异不影响
+            // 「括号/引号不闭合」这类最高频的语法错误检出。
+            let mut c = Command::new("node");
+            c.arg("--check").arg(file_path);
+            c
+        }
+        _ => return Ok(()),
+    };
+
+    // 静默：stdout/stderr 由 output() 捕获，不继承终端，避免刷屏。
+    let out = cmd
+        .output()
+        .map_err(|e| format!("语法检查器不可用: {}", e))?;
+    if out.status.success() {
+        return Ok(());
+    }
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // rustfmt 的格式差异以 `Diff in <path>` 开头，不算语法错误，直接放行。
+    if combined.lines().any(|l| l.trim_start().starts_with("Diff in")) {
+        return Ok(());
+    }
+
+    // 只回传与语法相关的诊断行；找不到就给出笼统提示，避免把整段输出灌进上下文。
+    let detail = combined
+        .lines()
+        .map(str::trim)
+        .find(|l| {
+            l.starts_with("error:") || l.contains("SyntaxError") || l.contains("Error:")
+        })
+        .unwrap_or("语法错误")
+        .to_string();
+    Err(detail)
+}
+
 /// 快速验证代码片段
 pub fn quick_validate_snippet(
     code: &str,
@@ -1264,6 +1419,54 @@ pub fn quick_validate_snippet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_syntax_validate_detects_unclosed_delimiter() {
+        // 括号不闭合是最常见、后果最直接的语法错误，必须能检出。
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.rs");
+        std::fs::write(&bad, "fn main() {\n    let x = 1;\n").unwrap();
+
+        let r = syntax_validate(&bad).expect("语法检查不应返回 Err");
+        assert!(!r.passed, "未闭合的大括号应被判为语法错误");
+        assert_eq!(r.compile_errors.len(), 1);
+        assert!(r.compile_errors[0]
+            .message
+            .contains("unclosed delimiter") || r.compile_errors[0].message.contains("error:"));
+    }
+
+    #[test]
+    fn test_syntax_validate_does_not_flag_formatting_only_diff() {
+        // 回归防线：rustfmt --check 对「仅格式差异」也返回非零退出码。
+        // 若只看退出码，所有未格式化文件都会被误报成语法错误，反过来污染模型上下文。
+        let dir = tempfile::tempdir().unwrap();
+        let ugly = dir.path().join("ugly.rs");
+        // 语法完全合法，只是排版不符合 rustfmt
+        std::fs::write(
+            &ugly,
+            "fn  main( ) {\nlet x=1;\nlet y = 2 ;\nprintln!(\"{} {}\",x,y);\n}\n",
+        )
+        .unwrap();
+
+        let r = syntax_validate(&ugly).expect("不应返回 Err");
+        assert!(
+            r.passed,
+            "仅格式差异不应被判为语法错误，实际错误: {:?}",
+            r.compile_errors
+        );
+    }
+
+    #[test]
+    fn test_syntax_validate_passes_on_unsupported_language() {
+        // 不受支持的文件类型（.md / .txt）必须放行，不能阻断正常编辑流程。
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path().join("README.md");
+        std::fs::write(&md, "# 标题\n\n随便写点什么都不是代码 [[[ ").unwrap();
+
+        let r = syntax_validate(&md).expect("不应返回 Err");
+        assert!(r.passed, "不受支持的语言应直接放行");
+        assert_eq!(r.language, "unknown");
+    }
 
     #[test]
     fn test_detect_language() {

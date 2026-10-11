@@ -289,7 +289,7 @@ export default function AgentViewPanel({ onClose }: AgentViewPanelProps) {
       {/* 批次进度：来自 subagent_step / subagent_progress 事件 */}
       {batch && batch.total > 0 && (
         <div className="px-3 py-1.5 border-b border-border bg-surface">
-          <div className="flex items-center justify-between text-[10px] text-text-tertiary mb-1">
+          <div className="flex items-center justify-between text-2xs text-text-tertiary mb-1">
             <span>本批并行进度</span>
             <span>
               {batch.completed}/{batch.total} 已完成
@@ -314,7 +314,7 @@ export default function AgentViewPanel({ onClose }: AgentViewPanelProps) {
           <div className="flex flex-col items-center justify-center h-full text-text-tertiary text-xs">
             <FiCpu className="w-6 h-6 mb-1 opacity-50" />
             暂无活跃子智能体
-            <div className="text-[10px] mt-1">
+            <div className="text-2xs mt-1">
               使用 task 工具或 /compose 工作流可启动子智能体
             </div>
           </div>
@@ -347,7 +347,7 @@ export default function AgentViewPanel({ onClose }: AgentViewPanelProps) {
                     <span className="text-xs font-medium text-text flex-1 truncate">
                       {agent.name}
                     </span>
-                    <span className="text-[10px] text-text-tertiary flex-shrink-0">
+                    <span className="text-2xs text-text-tertiary flex-shrink-0">
                       {formatElapsed(agent.elapsedSecs)}
                     </span>
                     {agent.status === "running" && (
@@ -362,20 +362,20 @@ export default function AgentViewPanel({ onClose }: AgentViewPanelProps) {
                     )}
                   </div>
                   <div className="flex items-center gap-2 mt-1 ml-5">
-                    <span className="text-[10px] text-text-tertiary uppercase">
+                    <span className="text-2xs text-text-tertiary uppercase">
                       {agent.agentType}
                     </span>
-                    <span className="text-[10px] text-text-tertiary">·</span>
-                    <span className="text-[10px] text-text-tertiary">
+                    <span className="text-2xs text-text-tertiary">·</span>
+                    <span className="text-2xs text-text-tertiary">
                       {statusLabel(agent.status)}
                     </span>
-                    <span className="text-[10px] text-text-tertiary truncate">
+                    <span className="text-2xs text-text-tertiary truncate">
                       · {agent.id.slice(0, 8)}
                     </span>
                   </div>
                   {act && (
                     <div
-                      className={`mt-1 ml-5 text-[10px] truncate ${actClass}`}
+                      className={`mt-1 ml-5 text-2xs truncate ${actClass}`}
                       title={actText}
                     >
                       {actText}
@@ -389,7 +389,7 @@ export default function AgentViewPanel({ onClose }: AgentViewPanelProps) {
       </div>
 
       {subagents.length > 0 && (
-        <div className="px-3 py-1 border-t border-border text-[10px] text-text-tertiary">
+        <div className="px-3 py-1 border-t border-border text-2xs text-text-tertiary">
           实时更新（事件驱动）· 每 5-10 秒对账一次 · 点击停止按钮取消运行中的子智能体
         </div>
       )}

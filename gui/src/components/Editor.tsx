@@ -407,6 +407,15 @@ export default function EditorPanel() {
   // 使用 ref 持有最新 tabs，避免事件监听器频繁重建
   const tabsRef = useRef<Tab[]>([]);
   const activeTabRef = useRef<string | null>(null);
+
+  // 工具 Tab 激活态上抛：工具面板已迁入 Editor Tab（handleOpenToolTab 不再设置
+  // Layout 的 rightPanel），TitleBar 按钮原先读 rightPanel 得到的永远是 false，
+  // 导致 5 个按钮永不亮起、aria-pressed 恒 false。这里把真实激活态广播出去。
+  const notifyActiveToolTab = (path: string | null) => {
+    window.dispatchEvent(
+      new CustomEvent("active-tool-tab-change", { detail: { path } })
+    );
+  };
   const isSavingRef = useRef(false);
   const { requestCompletionDirect, dismissCompletion } =
     useInlineCompletion();
@@ -467,6 +476,13 @@ export default function EditorPanel() {
     setPreviewMode(false);
     setRunOutput(null);
   }, [activeTab]);
+
+  // 工具 Tab 激活态上抛（统一在这里做，覆盖切换 / 关闭 / 恢复等全部路径）。
+  // 仅当激活的是工具 Tab 时广播路径，切回文件 Tab 则广播 null。
+  useEffect(() => {
+    const active = tabsRef.current.find((t) => t.path === activeTab);
+    notifyActiveToolTab(active && active.tabType === "tool" ? active.path : null);
+  }, [activeTab, tabs]);
 
   // 字号缩放快捷键
   const handleZoomKeyDown = useCallback((e: KeyboardEvent) => {
@@ -1470,16 +1486,25 @@ export default function EditorPanel() {
       editorRef.current = editor;
       monacoRef.current = monacoInstance;
 
-      // 定义深色主题（中性灰背景，与全局主题一致）
+      // 定义深色主题。颜色从 CSS 变量派生（而非硬编码十六进制），
+      // 使编辑器与周边面板在深色 / 高对比度两套主题下保持同一套配色。
+      // 高对比度主题的 --surface 为纯黑、--border 更亮，若仍复用普通深色值，
+      // 编辑器区会与周边面板割裂成两种对比度。
+      const cssVar = (name: string, fallback: string): string => {
+        const v = getComputedStyle(document.documentElement)
+          .getPropertyValue(name)
+          .trim();
+        return v || fallback;
+      };
       monacoInstance.editor.defineTheme("vs-dark-black", {
         base: "vs-dark",
         inherit: true,
         rules: [],
         colors: {
-          "editor.background": "#1a1a1a",
-          "editorGutter.background": "#141414",
-          "editor.lineHighlightBackground": "#262626",
-          "editor.lineHighlightBorder": "#1a1a1a",
+          "editor.background": cssVar("--surface", "#1a1a1a"),
+          "editorGutter.background": cssVar("--surface-secondary", "#141414"),
+          "editor.lineHighlightBackground": cssVar("--surface-hover", "#262626"),
+          "editor.lineHighlightBorder": cssVar("--surface", "#1a1a1a"),
         },
       });
 
@@ -1585,14 +1610,43 @@ export default function EditorPanel() {
   // 固定标签排在左侧，其余保持打开顺序
   const sortedTabs = useMemo(() => sortTabsForDisplay(tabs), [tabs]);
 
-  // Monaco 主题跟随应用主题（深色主题使用黑色背景的自定义主题）
+  // Monaco 主题跟随应用主题（深色 / 高对比度使用从 CSS 变量派生的自定义主题）
   const monacoTheme = isDark || isHighContrast ? "vs-dark-black" : "vs";
+
+  // 主题切换后必须重新定义主题并通知 Monaco 重绘。
+  // 主题只在 mount 时定义一次的话，切到高对比度后编辑器仍停留在旧的深色配色，
+  // 与周边面板割裂成两种对比度（CSS 变量此时已经变了，编辑器却没跟上）。
+  useEffect(() => {
+    const monacoInstance = monacoRef.current;
+    if (!monacoInstance) return;
+    if (monacoTheme === "vs-dark-black") {
+      const cssVar = (name: string, fallback: string): string => {
+        const v = getComputedStyle(document.documentElement)
+          .getPropertyValue(name)
+          .trim();
+        return v || fallback;
+      };
+      monacoInstance.editor.defineTheme("vs-dark-black", {
+        base: "vs-dark",
+        inherit: true,
+        rules: [],
+        colors: {
+          "editor.background": cssVar("--surface", "#1a1a1a"),
+          "editorGutter.background": cssVar("--surface-secondary", "#141414"),
+          "editor.lineHighlightBackground": cssVar("--surface-hover", "#262626"),
+          "editor.lineHighlightBorder": cssVar("--surface", "#1a1a1a"),
+        },
+      });
+    }
+    monacoInstance.editor.setTheme(monacoTheme);
+  }, [monacoTheme, isDark, isHighContrast]);
 
   return (
     <div className="flex flex-col h-full">
-      {/* 标签栏 */}
+      {/* 标签栏 —— 容器带 border-b，与 ChatPanel 会话标签栏 / Layout 底部面板
+          保持同一条分隔线；标签激活态统一用 border-b-2 border-b-accent 叠加在其上 */}
       <div
-        className="flex items-center bg-surface-secondary overflow-x-auto"
+        className="flex items-center bg-surface-secondary border-b border-divider overflow-x-auto"
         role="tablist"
         aria-label="打开的文件标签页"
       >
@@ -1605,7 +1659,7 @@ export default function EditorPanel() {
               key={tab.path}
               className={`flex items-center gap-1.5 px-3 py-1.5 text-sm cursor-pointer select-none whitespace-nowrap ${
                 isActive
-                  ? "bg-surface text-text border-t-2 border-t-accent"
+                  ? "bg-surface text-text border-b-2 border-b-accent"
                   : "bg-surface-secondary text-text-tertiary hover:bg-surface-hover"
               }`}
               aria-selected={isActive}

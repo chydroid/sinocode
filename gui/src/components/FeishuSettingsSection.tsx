@@ -102,7 +102,7 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
         <button
           type="button"
           onClick={() => setGuideOpen((v) => !v)}
-          className="flex items-center gap-1 text-[11px] text-text-secondary hover:text-accent transition-colors"
+          className="flex items-center gap-1 text-2xs text-text-secondary hover:text-accent transition-colors"
         >
           <FiInfo className="w-3 h-3" />
           {t("settings.feishu.guide_title")}
@@ -110,7 +110,7 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
       </div>
 
       {guideOpen && (
-        <div className="mb-4 p-3 rounded bg-accent/5 border border-accent/20 text-[11px] text-text-secondary leading-relaxed">
+        <div className="mb-4 p-3 rounded bg-accent/5 border border-accent/20 text-2xs text-text-secondary leading-relaxed">
           <div className="font-medium text-text mb-1.5">
             {t("settings.feishu.guide_title")}
           </div>
@@ -134,7 +134,7 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
             <div className="text-xs text-text font-medium">
               {t("settings.feishu.enabled")}
             </div>
-            <div className="text-[11px] text-text-tertiary">
+            <div className="text-2xs text-text-tertiary">
               {t("settings.feishu.enabled_desc")}
             </div>
           </div>
@@ -153,7 +153,7 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
           {/* App ID / Secret 两列 */}
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-[11px] text-text-secondary mb-1">
+              <label className="block text-2xs text-text-secondary mb-1">
                 {t("settings.feishu.app_id")}
               </label>
               <input
@@ -166,7 +166,7 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
               />
             </div>
             <div>
-              <label className="block text-[11px] text-text-secondary mb-1">
+              <label className="block text-2xs text-text-secondary mb-1">
                 {t("settings.feishu.app_secret")}
               </label>
               <input
@@ -183,14 +183,14 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
           {/* 接收方 */}
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="block text-[11px] text-text-secondary">
+              <label className="block text-2xs text-text-secondary">
                 {t("settings.feishu.target")}
               </label>
               <button
                 type="button"
                 disabled={filling || !enabled || !appId.trim() || !appSecret.trim()}
                 onClick={handleFillOpenId}
-                className="text-[10px] text-accent hover:underline disabled:opacity-40 disabled:cursor-not-allowed"
+                className="text-2xs text-accent hover:underline disabled:opacity-40 disabled:cursor-not-allowed"
                 title={!enabled || !appId.trim() || !appSecret.trim() ? t("settings.feishu.fill_open_id_not_connected") : ""}
               >
                 {filling ? t("settings.feishu.testing") : t("settings.feishu.fill_open_id")}
@@ -204,7 +204,7 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
               className="input w-full text-xs"
               autoComplete="off"
             />
-            <div className="text-[10px] text-text-tertiary mt-0.5">
+            <div className="text-2xs text-text-tertiary mt-0.5">
               {t("settings.feishu.target_hint")}
               {!enabled || !appId.trim() || !appSecret.trim() ? "" : (
                 <span className="ml-2 text-accent/70">{t("settings.feishu.fill_open_id_hint")}</span>
@@ -214,7 +214,7 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
 
           {/* 超时分钟 */}
           <div>
-            <label className="block text-[11px] text-text-secondary mb-1">
+            <label className="block text-2xs text-text-secondary mb-1">
               {t("settings.feishu.timeout")}
             </label>
             <input

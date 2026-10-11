@@ -201,14 +201,14 @@ export default function ToolBrowser(_props?: ToolBrowserProps) {
                         {tool.name}
                       </span>
                       {tool.risk_level && RISK_COLORS[tool.risk_level] && (
-                        <span className={`text-[10px] font-semibold ${RISK_COLORS[tool.risk_level]}`}>
+                        <span className={`text-2xs font-semibold ${RISK_COLORS[tool.risk_level]}`}>
                           {tool.risk_level}
                         </span>
                       )}
                     </div>
                     <div className="text-text-tertiary truncate mt-0.5">{tool.description}</div>
                     {tool.category && (
-                      <span className="inline-block mt-0.5 px-1 py-0.5 bg-surface-active rounded text-[10px] text-text-tertiary">
+                      <span className="inline-block mt-0.5 px-1 py-0.5 bg-surface-active rounded text-2xs text-text-tertiary">
                         {tool.category}
                       </span>
                     )}
@@ -230,7 +230,7 @@ export default function ToolBrowser(_props?: ToolBrowserProps) {
                     {selectedTool.name}
                   </span>
                   {selectedTool.risk_level && (
-                    <span className={`text-[10px] px-1.5 py-0.5 rounded ${
+                    <span className={`text-2xs px-1.5 py-0.5 rounded ${
                       selectedTool.risk_level === "High"
                         ? "bg-error/15 text-error"
                         : selectedTool.risk_level === "Medium"
@@ -242,7 +242,7 @@ export default function ToolBrowser(_props?: ToolBrowserProps) {
                   )}
                 </div>
                 <p className="text-xs text-text-secondary">{selectedTool.description}</p>
-                <div className="flex gap-3 mt-1 text-[10px] text-text-tertiary">
+                <div className="flex gap-3 mt-1 text-2xs text-text-tertiary">
                   {selectedTool.category && <span>分类: {selectedTool.category}</span>}
                   {selectedTool.permission_policy && <span>权限: {selectedTool.permission_policy}</span>}
                 </div>

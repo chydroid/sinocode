@@ -111,7 +111,7 @@ export function InlineEditDiff({ position, originalText, modifiedText, onAccept,
         </pre>
       </div>
       <div className="flex items-center justify-between px-2 py-1 border-t border-border bg-surface">
-        <span className="text-[10px] text-text-tertiary">
+        <span className="text-2xs text-text-tertiary">
           <kbd className="px-1 bg-surface-hover rounded">Ctrl+Enter</kbd> 接受{" "}
           <kbd className="px-1 bg-surface-hover rounded ml-1">Esc</kbd> 拒绝
         </span>

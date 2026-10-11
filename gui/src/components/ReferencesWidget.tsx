@@ -99,7 +99,7 @@ export default function ReferencesWidget({ position, references, onJumpTo, onClo
               <FiFileText className="w-3 h-3 mt-0.5 text-text-tertiary flex-shrink-0" />
               <div className="flex-1 min-w-0">
                 <span className="text-xs text-text font-medium">{ref.name}</span>
-                <div className="text-[10px] text-text-tertiary truncate">
+                <div className="text-2xs text-text-tertiary truncate">
                   {getFileName(ref.filePath)}:{ref.line}
                 </div>
               </div>
@@ -108,7 +108,7 @@ export default function ReferencesWidget({ position, references, onJumpTo, onClo
         )}
       </div>
       {references.length > 0 && (
-        <div className="px-3 py-1 border-t border-border text-[10px] text-text-tertiary">
+        <div className="px-3 py-1 border-t border-border text-2xs text-text-tertiary">
           <kbd className="px-1 bg-surface-hover rounded">↑↓</kbd> 导航{" "}
           <kbd className="px-1 bg-surface-hover rounded ml-1">Enter</kbd> 跳转{" "}
           <kbd className="px-1 bg-surface-hover rounded ml-1">Esc</kbd> 关闭

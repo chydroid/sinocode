@@ -90,7 +90,7 @@ function MermaidDiagramImpl({ code }: MermaidDiagramProps) {
       <div className="my-2 p-2 rounded border border-error/30 bg-error/10 text-xs">
         <div className="text-error font-mono mb-1">Mermaid 渲染失败</div>
         <pre className="whitespace-pre-wrap text-text-secondary">{error}</pre>
-        <pre className="mt-1 whitespace-pre-wrap text-text-tertiary text-[10px]">{code}</pre>
+        <pre className="mt-1 whitespace-pre-wrap text-text-tertiary text-2xs">{code}</pre>
       </div>
     );
   }

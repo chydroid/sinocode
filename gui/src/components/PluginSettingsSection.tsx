@@ -182,21 +182,21 @@ function PluginCard({ item, onChanged }: PluginCardProps) {
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-sm font-medium">{item.name}</span>
-            <span className="text-[11px] px-1.5 py-0.5 rounded bg-surface text-text-tertiary border border-border">
+            <span className="text-2xs px-1.5 py-0.5 rounded bg-surface text-text-tertiary border border-border">
               v{item.version}
             </span>
             {installed ? (
               info!.enabled ? (
-                <span className="text-[11px] px-1.5 py-0.5 rounded bg-green-500/15 text-green-600 dark:text-green-400 inline-flex items-center gap-1">
+                <span className="text-2xs px-1.5 py-0.5 rounded bg-green-500/15 text-green-600 dark:text-green-400 inline-flex items-center gap-1">
                   <FiCheckCircle className="w-3 h-3" /> 已启用·{info!.scope === "user" ? "用户级" : "项目级"}
                 </span>
               ) : (
-                <span className="text-[11px] px-1.5 py-0.5 rounded bg-surface text-text-tertiary border border-border inline-flex items-center gap-1">
+                <span className="text-2xs px-1.5 py-0.5 rounded bg-surface text-text-tertiary border border-border inline-flex items-center gap-1">
                   <FiXCircle className="w-3 h-3" /> 已禁用
                 </span>
               )
             ) : (
-              <span className="text-[11px] px-1.5 py-0.5 rounded bg-accent/10 text-accent">
+              <span className="text-2xs px-1.5 py-0.5 rounded bg-accent/10 text-accent">
                 未安装
               </span>
             )}
@@ -209,7 +209,7 @@ function PluginCard({ item, onChanged }: PluginCardProps) {
               href={item.homepage}
               target="_blank"
               rel="noreferrer noopener"
-              className="inline-flex items-center gap-1 text-[11px] text-accent hover:underline mt-1"
+              className="inline-flex items-center gap-1 text-2xs text-accent hover:underline mt-1"
             >
               <FiExternalLink className="w-3 h-3" /> 项目主页
             </a>
@@ -239,7 +239,7 @@ function PluginCard({ item, onChanged }: PluginCardProps) {
                 className="w-full px-2.5 py-1.5 text-xs rounded-md bg-surface border border-border focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent/30 text-text"
               />
               {p.help && (
-                <p className="text-[11px] text-text-tertiary mt-1 leading-relaxed">
+                <p className="text-2xs text-text-tertiary mt-1 leading-relaxed">
                   {p.help}
                 </p>
               )}
@@ -250,7 +250,7 @@ function PluginCard({ item, onChanged }: PluginCardProps) {
         {/* 连接测试结果 */}
         {testResult && (
           <div
-            className={`text-[11px] flex items-center gap-1 ${
+            className={`text-2xs flex items-center gap-1 ${
               testResult === "ok"
                 ? "text-green-600 dark:text-green-400"
                 : "text-red-500"
@@ -471,7 +471,7 @@ function LocalMemorySection() {
           <FiDatabase className="w-4 h-4 text-accent flex-shrink-0" />
           <span className="text-sm font-medium">本地持久记忆</span>
           {stats && (
-            <span className="text-[11px] px-1.5 py-0.5 rounded bg-surface text-text-tertiary border border-border">
+            <span className="text-2xs px-1.5 py-0.5 rounded bg-surface text-text-tertiary border border-border">
               {stats.count} 条
             </span>
           )}
@@ -500,7 +500,7 @@ function LocalMemorySection() {
         24 小时内不重复沉淀）。开关：{stats?.autoCapture ? "自动沉淀已开启" : "自动沉淀已关闭"}。
       </p>
       {stats && (
-        <div className="text-[11px] text-text-tertiary flex items-center gap-1">
+        <div className="text-2xs text-text-tertiary flex items-center gap-1">
           <FiFolder className="w-3 h-3 flex-shrink-0" />
           <code className="truncate" title={stats.path}>
             {stats.path}

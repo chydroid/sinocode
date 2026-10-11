@@ -206,7 +206,7 @@ export default function StatusBar({
               {/* R15-F3: 模式切换历史 */}
               {modeHistory.length > 0 && (
                 <div className="border-t border-border mt-1 pt-1 px-3 py-1">
-                  <div className="text-text-tertiary text-[10px] mb-0.5">最近切换</div>
+                  <div className="text-text-tertiary text-2xs mb-0.5">最近切换</div>
                   {modeHistory.map((h, i) => {
                     const fromLabel = MODE_LABELS[h.from as AgentMode] || h.from;
                     const toLabel = MODE_LABELS[h.to as AgentMode] || h.to;
@@ -219,7 +219,7 @@ export default function StatusBar({
                       }
                     })();
                     return (
-                      <div key={`${h.at}-${i}`} className="text-[10px] text-text-tertiary py-0.5">
+                      <div key={`${h.at}-${i}`} className="text-2xs text-text-tertiary py-0.5">
                         <span>{time}</span> <span>{fromLabel}</span> → <span className="text-text-secondary">{toLabel}</span>
                         {h.reason && <span className="text-text-tertiary"> ({h.reason})</span>}
                       </div>

@@ -5916,6 +5916,11 @@ impl AgentLoop {
         if self.locked_tools.is_some() {
             debug!("refresh_mcp_tools 后解锁工具快照（工具列表已变化）");
             self.locked_tools = None;
+            // 工具列表变化 = 前缀中的 tools 段字节已变，下一次推理必然是前缀
+            // divergence。此时必须重置基线，否则 CacheTracker 会把「工具刷新」
+            // 误报成「模型侧前缀被改写」，掩盖真正的失效原因。
+            // 与 unlock_tools（:5591 附近）的处理保持一致。
+            self.cache_tracker.reset();
             // 注意：不重置 mcp_late_register_resolved，因为 refresh_mcp_tools
             // 是显式调用（如 set_mcp_clients），不属于"后台异步注册 race"
         }
@@ -11172,7 +11177,14 @@ impl AgentLoop {
             current_hash == self.last_tier1_hash && self.last_system_build.is_some();
 
         let (static_system, semi_dynamic, dynamic_base) =
-            builder.build_system_message_incremental(self.last_system_build.as_ref());
+            builder.build_system_message_incremental(
+                self.last_system_build.as_ref(),
+                // 透传上一次的字段哈希：函数内部不再用「拼接串哈希」去比字段哈希
+                // （两者语义不同，恒不相等会导致增量分支成为死代码）。
+                // last_tier1_hash 初值为 0（哨兵），首轮 last_system_build 为
+                // None 时函数不会走增量分支，无需额外判空。
+                self.last_tier1_hash,
+            );
 
         self.last_system_build = Some((
             static_system.clone(),
@@ -14053,8 +14065,19 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         // 把"原始任务目标 + 系统进度摘要"作为继续提醒回注，强制模型回顾后继续，避免失忆误终止。
         // 任务树已全部完成时不再强制续行：若压缩发生在任务收尾阶段，模型已输出的
         // 正确最终总结不会再被"压缩后继续任务"机械拖回，从而避免重复总结与浪费 tokens。
-        let task_fully_done = self.task_tree.total_count() > 0
-            && self.task_tree.completed_count() >= self.task_tree.total_count();
+        //
+        // v1.0.454 修正判定数据源：原实现读 `task_tree`，但 `task_tree` 在生产路径上
+        // 只有 `new()` 与 `load_from_disk_sync`，`add_root_task` / `add_subtask` 的调用点
+        // 全部位于 `#[cfg(test)]` 内 —— `total_count()` 恒为 0，`task_fully_done`
+        // 恒为 false，本分支的豁免逻辑从未生效，压缩后无条件强制续行 3 次。
+        //
+        // 改用 `extract_todo_write_status`：其数据源 `state.task_step_statuses`
+        // 由 `sync_task_steps_from_todo_write` 在模型真正调用 todo_write 时写入，
+        // 是 v1.0.322 起明确的权威来源。语义等价且真实可达：
+        // 「模型已把待办全部标记完成」才认为任务做完。
+        let (_pending, _in_progress, completed_todos, total_todos) =
+            self.extract_todo_write_status();
+        let task_fully_done = total_todos > 0 && completed_todos >= total_todos;
         if classification == StepClassification::Final
             && self.state.compaction_tolerance_remaining > 0
             && !task_fully_done
@@ -23818,6 +23841,53 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 warn!("lint 检查失败: {} 个错误", lint_result.error_count);
             }
             results.push(lint_result);
+        }
+
+        // 语法级校验（v1.0.454 接线）：每次写入后用该语言自带的解析器做一次纯语法检查。
+        //
+        // 【为什么必须有这一步】此前 `code_validation.rs`（1336 行，含 Rust/Python/JS/Go/Java
+        // 的编译与测试验证）虽然实现完整、单测齐全，但**在生产路径上零调用点**——
+        // 验证闭环实际不存在。而已有的 `auto_lint_after_edit` / `auto_test_after_edit`
+        // 两个开关默认关闭，且即便打开也只跑 lint / test，不做最基础的语法检查。
+        // 结果是「括号没闭合」这类错误要等到下一轮模型调用、甚至最终总结时才暴露。
+        //
+        // 【为什么用 syntax_validate 而不是 quick_validate】`quick_validate` 的默认配置
+        // `compile_check=true` + `run_tests=true`，对 Rust 等价于每次编辑都 cargo build +
+        // cargo test（默认 120s 超时），无法放进编辑的关键路径。`syntax_validate` 只做
+        // 解析，单文件开销在毫秒级，不改变交互节奏。
+        //
+        // 【失败反馈】语法错误会追加到工具输出末尾（与 lint/test 反馈同一通道），
+        // 模型在下一轮即可看到并修正，形成「写 → 验 → 修」的最小闭环。
+        if !edited_file.is_empty() {
+            let file_path = working_dir.join(edited_file);
+            match crate::code_validation::syntax_validate(&file_path) {
+                Ok(result) if !result.passed => {
+                    warn!(
+                        "语法检查失败: {} ({} 个错误)",
+                        edited_file,
+                        result.compile_errors.len()
+                    );
+                    let details: Vec<String> = result
+                        .compile_errors
+                        .iter()
+                        .take(5)
+                        .map(|e| format!("- {}", e.message))
+                        .collect();
+                    let syntax_feedback = format!(
+                        "⚠️ 语法检查失败（{}）：\n{}\n\n请修复上述语法错误后重新写入。",
+                        edited_file,
+                        details.join("\n")
+                    );
+                    return format!("{}\n\n---\n{}", original_content, syntax_feedback);
+                }
+                Ok(_) => {
+                    debug!("语法检查通过: {}", edited_file);
+                }
+                Err(e) => {
+                    // 校验器本身不可用（环境缺工具等），绝不能因此阻断正常编辑
+                    debug!("语法检查跳过 {}: {}", edited_file, e);
+                }
+            }
         }
 
         // 自动 test（仅在 lint 通过或未启用 lint 时运行，避免浪费时间）

@@ -428,7 +428,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
     <div className="flex flex-col h-full">
       {/* 标题栏 */}
       <div className="flex items-center justify-between px-3 py-2 border-b border-border">
-        <span className="text-xs font-semibold text-text-secondary uppercase tracking-wider">
+        <span className="panel-title">
           插件管理
         </span>
         <div className="flex items-center gap-1">
@@ -547,7 +547,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
 
           {/* Skill 搜索结果计数 */}
           {skillResults !== null && (
-            <div className="px-3 py-1 text-[10px] text-text-tertiary border-b border-border/50 bg-surface-active/20">
+            <div className="px-3 py-1 text-2xs text-text-tertiary border-b border-border/50 bg-surface-active/20">
               {skillResults.length > 0
                 ? `找到 ${skillResults.length} 个匹配的 Skill`
                 : "未找到匹配的 Skill"}
@@ -620,18 +620,18 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                         <span className="text-sm text-text truncate">
                           {plugin.name}
                         </span>
-                        <span className="text-[10px] text-text-tertiary">
+                        <span className="text-2xs text-text-tertiary">
                           v{plugin.version}
                         </span>
                         <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded ${
+                          className={`text-2xs px-1.5 py-0.5 rounded ${
                             CATEGORY_COLORS[plugin.category] ||
                             "bg-surface-active text-text-tertiary"
                           }`}
                         >
                           {plugin.category}
                         </span>
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface-active text-text-tertiary">
+                        <span className="text-2xs px-1.5 py-0.5 rounded bg-surface-active text-text-tertiary">
                           {SOURCE_LABELS[plugin.source] || plugin.source}
                         </span>
                       </div>
@@ -909,7 +909,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
             )}
 
             {searchResults.length > 0 && (
-              <div className="px-3 py-1 text-[11px] text-text-tertiary border-b border-border/50 bg-surface/50">
+              <div className="px-3 py-1 text-2xs text-text-tertiary border-b border-border/50 bg-surface/50">
                 共 {searchResults.length} 个结果
                 {selectedMarket && ` · ${selectedMarket}`}
               </div>
@@ -928,16 +928,16 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                       <span className="text-sm text-text truncate">
                         {entry.name}
                       </span>
-                      <span className="text-[10px] text-text-tertiary">
+                      <span className="text-2xs text-text-tertiary">
                         v{entry.version}
                       </span>
                       {entry.author && (
-                        <span className="text-[10px] text-text-tertiary">
+                        <span className="text-2xs text-text-tertiary">
                           by {entry.author}
                         </span>
                       )}
                       {isInstalled && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-success/20 text-success flex items-center gap-0.5">
+                        <span className="text-2xs px-1.5 py-0.5 rounded bg-success/20 text-success flex items-center gap-0.5">
                           <FiCheck className="w-2.5 h-2.5" />
                           已安装
                         </span>
@@ -953,7 +953,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                         {entry.tags.map((tag) => (
                           <span
                             key={tag}
-                            className="text-[10px] px-1.5 py-0.5 rounded bg-surface-active text-text-tertiary"
+                            className="text-2xs px-1.5 py-0.5 rounded bg-surface-active text-text-tertiary"
                           >
                             #{tag}
                           </span>

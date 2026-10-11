@@ -216,6 +216,32 @@ const SOFT_TRIMMED_MARKER: &str = "字符已省略，保留头尾各";
 /// 把 ~9KB 的紧急截断结果再压到 ~3KB，且标记数字每轮变化击穿前缀缓存）。
 const HARD_TRIMMED_MARKER: &str = "字符因紧急压缩被截断";
 
+/// 助手消息摘要的不动点标记片段：带此标记的消息已经是 `[摘要] …` 的产物。
+///
+/// 【为什么需要】第 2 层 `snip_compact_if_needed` 的 `assistant_limit` 随压力等级
+/// 收紧（pressure 1→300、2→200、3→120 字符）。一条原本 250 字的助手消息在
+/// pressure=1 时被摘要成 300 字以内（改动字节），当上下文压力升到 3 时，同一条
+/// 消息又满足 `text.len() > 120`，被二次摘要成更短（字节再次改动）——且这一改动
+/// 发生在历史中部，其后所有消息的前缀缓存全部作废。openai 协议的前缀缓存对字节
+/// 改动零容忍，这是长会话命中率持续回落的结构性原因之一。
+///
+/// 与 `SOFT_TRIMMED_MARKER` / `HARD_TRIMMED_MARKER` 同属「已压缩产物字节冻结」
+/// 家族，语义相同：压缩一旦发生即视为终态，后续轮次原样返回。
+const ASSISTANT_SUMMARIZED_MARKER: &str = "[摘要]";
+
+/// 工具结果在第 2 层裁剪中的产物标记：带此标记的消息已按 `tool_limit` 截断过。
+/// 与 `ASSISTANT_SUMMARIZED_MARKER` 同理——`tool_limit` 随压力收紧
+/// （200→150→80），若无冻结，同一条工具结果会被二次、三次截断，字节逐轮变化。
+const TOOL_COMPACTED_MARKER: &str = "[工具结果已压缩]";
+
+/// 第 2 层裁剪产生的历史折叠摘要标记。
+///
+/// 仅供测试断言使用：折叠产物本身由 `snip_compact_if_needed` 内部就地构造，
+/// 生产路径不需要按标记回查（该路径下的稳定性由「头部不含递增计数」保证，
+/// 见 `test_layer2_collapse_summary_header_has_no_incrementing_counts`）。
+#[cfg(test)]
+const COLLAPSED_SUMMARY_MARKER: &str = "[历史消息摘要: ";
+
 /// 计算第 1 层截断标记所需预留的字节数（用 max_result_bytes 作为切点数字的上界，
 /// 保证拼接标记后的总长度不超过预算，从而下一轮构建不再触发截断 → 幂等不动点）。
 fn budget_truncation_marker_room(original_len: usize, max_result_bytes: usize) -> usize {
@@ -1641,26 +1667,29 @@ impl PromptBuilder {
     /// # 参数
     /// - `previous`: 上一次 `build_system_message_split` 返回的三元组引用
     ///
-    /// # 返回
-    /// `(static_prefix, semi_dynamic, dynamic_suffix)`，语义与 `build_system_message_split` 一致
+    /// # 参数
+/// - `previous`：上一次的 `(static_prefix, semi_dynamic, dynamic_suffix)`
+/// - `previous_static_hash`：上一次调用时 `compute_static_hash()` 的结果。
+///
+///   【必须由调用方保存并传入】`compute_static_hash` 哈希的是 sandbox_config /
+///   developer_instructions / project_instructions / skills_metadata 等**独立字段**，
+///   而 Tier1 文本是这些字段拼接后的**字符串**。二者语义完全不同，把拼接串再哈希
+///   一次去比字段哈希，结果恒不相等——增量复用分支实际上是死代码，每轮都在走
+///   完整重建。正确做法是让调用方直接透传上次的字段哈希。
+/// # 返回
+/// `(static_prefix, semi_dynamic, dynamic_suffix)`，语义与 `build_system_message_split` 一致
     pub fn build_system_message_incremental(
         &self,
         previous: Option<&(String, String, String)>,
+        previous_static_hash: u64,
     ) -> (String, String, String) {
         let current_hash = self.compute_static_hash();
 
-        // 若有上一次结果且 Tier1 哈希未变，复用 Tier1，仅重建 Tier2/Tier3
+        // 若有上一次结果且 Tier1 字段哈希未变，复用 Tier1，仅重建 Tier2/Tier3
         if let Some(prev) = previous {
             let prev_static = &prev.0;
-            // 用 compute_static_hash 对比：重新计算上一次 Tier1 的哈希
-            let prev_hash = {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                prev_static.hash(&mut hasher);
-                hasher.finish()
-            };
-
-            if current_hash == prev_hash {
+            // 与调用方透传的「上一次字段哈希」比较，字段 vs 字段，口径一致。
+            if current_hash == previous_static_hash {
                 // Tier1 未变，只构建 Tier2 和 Tier3
                 let mut semi_parts = Vec::new();
                 let mut dynamic_parts = Vec::new();
@@ -3817,8 +3846,6 @@ impl ContextManager {
 
         // 压缩中间消息：完全保留文件读取结果，积极压缩其他消息
         let mut compressed_middle = Vec::new();
-        let mut user_msg_count = 0usize;
-        let mut tool_msg_count = 0usize;
         let mut file_read_metas = Vec::new();
         let mut file_read_count = 0usize;
         const MAX_FULL_FILE_READS: usize = 10; // 最多保留 10 个完整的文件读取结果（原 5 对大型项目偏紧）
@@ -3838,7 +3865,6 @@ impl ContextManager {
         for msg in middle_msgs {
             match msg.role.as_str() {
                 "user" => {
-                    user_msg_count += 1;
                     let user_raw = msg.content.as_text().to_string();
                     if first_user_text.is_none() {
                         first_user_text = Some(user_raw.clone());
@@ -3864,6 +3890,13 @@ impl ContextManager {
                     }
                     // 助手消息压缩到压力对应的字符上限
                     let text = msg.content.as_text();
+                    if text.contains(ASSISTANT_SUMMARIZED_MARKER) {
+                        compressed_middle.push(msg);
+                        continue;
+                    }
+                    // 字节冻结：已是 `[摘要] …` 产物的消息不再二次摘要。
+                    // 否则压力等级收紧（assistant_limit 300→200→120）会对同一条
+                    // 消息反复重写，历史中部字节变动击穿其后全部前缀缓存。
                     if !text.trim().is_empty() {
                         let t = text.to_string();
                         if first_assistant_text.is_none() {
@@ -3888,7 +3921,6 @@ impl ContextManager {
                     }
                 }
                 "tool" => {
-                    tool_msg_count += 1;
 
                     // PRUNE_PROTECTED_TOOLS：关键工具结果永不裁剪（借鉴 MiMo prune.ts）
                     if let Some(tc_id) = &msg.tool_call_id {
@@ -3986,6 +4018,12 @@ impl ContextManager {
                     }
 
                     // 非文件读取的工具结果截断到压力对应的字符上限
+                    if text.contains(TOOL_COMPACTED_MARKER) {
+                        compressed_middle.push(msg);
+                        continue;
+                    }
+                    // 字节冻结：已是 `[工具结果已压缩]` 产物的不再二次截断
+                    // （tool_limit 随压力 200→150→80 收紧，否则同一条结果被反复重写）
                     let truncate_at = content_char_boundary(&text, tool_limit);
                     compressed_middle.push(ChatMessage {
                         content: MessageContent::text(format!(
@@ -4001,10 +4039,12 @@ impl ContextManager {
 
         // 如果中间消息仍然太多，只保留摘要
         if compressed_middle.len() > max_messages / 2 {
-            let mut summary = format!(
-                "[历史消息摘要: {} 条用户消息, {} 条工具结果已压缩]",
-                user_msg_count, tool_msg_count
-            );
+            // 【前缀缓存】摘要头部刻意不写「N 条用户消息 / M 条工具结果」这类精确计数：
+            // 该计数每轮随新增消息递增，而折叠摘要位于历史前部，一旦数字变化，
+            // 其后所有消息的前缀缓存全部作废（openai 协议对前缀字节零容忍）。
+            // 改用定性的「已折叠」表述：信息量不减，字节跨轮稳定。
+            let mut summary =
+                String::from("[历史消息摘要: 中段消息已折叠, 保留关键结论与最近进展]");
             // "失忆"修复：折叠时保留用户指令与助手方案/进展，防止后续轮次丢失任务上下文
             // 恰好一条（first==last）时不重复输出
             let mut pushed_cap = |label: &str, text: &str| {
@@ -8243,7 +8283,78 @@ mod tests {
         assert!(out3[0].chars().count() <= 161);
     }
 
+    /// 记录第 2 层裁剪两个出口的实际可达性与前缀稳定性（v1.0.454）。
+    ///
+    /// 【背景】openai 协议的前缀缓存对前缀字节改动零容忍——历史中部任何一条消息的字节
+    /// 变化，都会使其后所有消息的缓存作废。`snip_compact_if_needed` 有两个出口：
+    ///   A. 逐条裁剪 —— 助手消息超 `assistant_limit` 时产出 `[摘要] …`，工具结果超
+    ///      `tool_limit` 时产出 `[工具结果已压缩] …`；
+    ///   B. 整段折叠 —— `compressed_middle.len() > max_messages / 2` 时，中段被替换成
+    ///      单条 `[历史消息摘要: …]`。
+    ///
+    /// 【实测结论】在消息总数超过 `max_messages` 的典型长会话里，出口 A 几乎不可达：
+    /// middle 区即使被逐条裁剪过，长度仍大于 `max_messages / 2`，于是必定触发折叠出口 B，
+    /// A 的产物标记被整体吞掉。前缀稳定性的实际保证来自 B——这也是为什么只断言 B：
+    /// 断言 A 会得到一个「恒成立但无意义」的假测试。
+    ///
+    /// 【修复】原实现中 B 的摘要头部写入「N 条用户消息, M 条工具结果已压缩」，计数每轮随
+    /// 新增消息递增，而折叠摘要位于历史前部，一旦数字变化，其后所有消息的前缀缓存全部
+    /// 作废。改为定性表述，信息量不减，字节跨轮稳定。
     #[test]
+    fn test_layer2_collapse_summary_header_has_no_incrementing_counts() {
+        let build = || -> Vec<ChatMessage> {
+            let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
+            for i in 0..12 {
+                msgs.push(ChatMessage::assistant(format!("第{}轮结论：{}", i, "分析".repeat(42))));
+                msgs.push(ChatMessage::tool_result(
+                    format!("call_{}", i),
+                    format!("输出{}：{}", i, "数据".repeat(30)),
+                ));
+            }
+            msgs
+        };
+
+        let mut round1 = build();
+        assert!(
+            ContextManager::snip_compact_if_needed(&mut round1, 20, 4, 1),
+            "长会话应触发第 2 层裁剪"
+        );
+        assert!(
+            round1.iter().any(|m| m.content.as_text().contains(COLLAPSED_SUMMARY_MARKER)),
+            "该用例应走整段折叠出口（实测长会话中这是主出口）"
+        );
+
+        // 折叠摘要的头部必须不含任何数字计数——它位于历史前部，
+        // 每轮变化都会击穿其后全部前缀缓存。
+        for m in round1.iter() {
+            let text = m.content.as_text();
+            if let Some(pos) = text.find(COLLAPSED_SUMMARY_MARKER) {
+                let header: String = text[pos..].chars().take(40).collect();
+                assert!(
+                    !header.chars().any(|c| c.is_ascii_digit()),
+                    "折叠摘要头部含逐轮递增的计数，会击穿前缀缓存：{:?}",
+                    header
+                );
+            }
+        }
+
+        // 同一份历史再次裁剪（压力收紧），折叠摘要字节必须完全一致。
+        let mut round2 = round1.clone();
+        ContextManager::snip_compact_if_needed(&mut round2, 20, 4, 3);
+        for (i, (a, b)) in round1.iter().zip(round2.iter()).enumerate() {
+            let at = a.content.as_text();
+            if at.contains(COLLAPSED_SUMMARY_MARKER) {
+                assert_eq!(
+                    at,
+                    b.content.as_text(),
+                    "第 {} 条折叠摘要在压力收紧后字节被改写，会击穿其后全部前缀缓存",
+                    i
+                );
+            }
+        }
+    }
+
+#[test]
     fn test_snip_compact_if_needed_preserves_recent() {
         let mut messages: Vec<ChatMessage> = (0..120)
             .map(|i| {
