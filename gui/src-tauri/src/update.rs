@@ -29,6 +29,14 @@ use tauri::Emitter;
 const GITEE_OWNER: &str = "chydroid";
 const GITEE_REPO: &str = "cncoder";
 
+/// /releases 单页大小。Gitee /releases 按**创建时间升序**返回（最新在列表尾部）。
+/// 旧实现固定 per_page=20：仓库 release 总数超过 20 后（v1.0.453 时已达 22 个），
+/// 最新版本落在第 2 页，检查更新只能看到最旧的 20 个 → 永远提示「已是最新」。
+/// （v1.0.453 检测不到 v1.0.455 的根因。）
+const RELEASES_PER_PAGE: u32 = 100;
+/// 翻页上限（防御性：100×5=500 个 release 封顶，正常远达不到）
+const MAX_RELEASE_PAGES: u32 = 5;
+
 /// 临时子目录名
 const UPDATE_DIR_NAME: &str = "cncoder_update";
 
@@ -208,20 +216,63 @@ pub fn get_failed_marker_path(exe_dir: &Path) -> PathBuf {
 // check_update：查 Gitee latest release
 // =============================================================================
 
-pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, String> {
-    // access_token 从环境变量读取，未设置时省略（公开仓库可用，但有限速）
-    let token = std::env::var("GITEE_TOKEN").unwrap_or_default();
-    let url = if token.is_empty() {
+/// 构造第 `page` 页的 /releases 请求 URL（拆出便于单测断言参数）。
+fn releases_page_url(token: &str, page: u32) -> String {
+    let page_q = format!("page={}&per_page={}", page, RELEASES_PER_PAGE);
+    if token.is_empty() {
         format!(
-            "https://gitee.com/api/v5/repos/{}/{}/releases?per_page=20",
-            GITEE_OWNER, GITEE_REPO
+            "https://gitee.com/api/v5/repos/{}/{}/releases?{}",
+            GITEE_OWNER, GITEE_REPO, page_q
         )
     } else {
         format!(
-            "https://gitee.com/api/v5/repos/{}/{}/releases?access_token={}&per_page=20",
-            GITEE_OWNER, GITEE_REPO, token
+            "https://gitee.com/api/v5/repos/{}/{}/releases?access_token={}&{}",
+            GITEE_OWNER, GITEE_REPO, token, page_q
         )
-    };
+    }
+}
+
+/// 翻页拉取全部 release。
+///
+/// ## 为什么必须翻页（v1.0.453 检测不到 v1.0.455 的根因）
+///
+/// Gitee `GET /releases` 按**创建时间升序**返回（最新在列表尾部）。旧实现固定
+/// `per_page=20` 只请求第 1 页：仓库 release 总数达到 22 个后，第 1 页只有
+/// v1.0.430~v1.0.453，`pick_latest_release` 在其中选出的最高版本 ≤ 当前版本
+/// → 永远提示「已是最新」，新版本形同隐身。
+///
+/// 这里以 per_page=100 翻页拉全（页满才继续，尾页不满即停，最多
+/// [`MAX_RELEASE_PAGES`] 页防御性封顶），再交由 `pick_latest_release` 取最大版本号。
+async fn fetch_all_releases(
+    client: &reqwest::Client,
+    token: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut all: Vec<serde_json::Value> = Vec::new();
+    for page in 1..=MAX_RELEASE_PAGES {
+        let resp = client
+            .get(releases_page_url(token, page))
+            .send()
+            .await
+            .map_err(|e| format!("Gitee API request failed: {}", e))?;
+        if !resp.status().is_success() {
+            return Err(format!("Gitee API returned HTTP {}", resp.status()));
+        }
+        let items: Vec<serde_json::Value> = resp
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse releases JSON: {}", e))?;
+        let is_full_page = items.len() as u32 >= RELEASES_PER_PAGE;
+        all.extend(items);
+        if !is_full_page {
+            break; // 尾页不满 → 后面没有更多
+        }
+    }
+    Ok(all)
+}
+
+pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, String> {
+    // access_token 从环境变量读取，未设置时省略（公开仓库可用，但有限速）
+    let token = std::env::var("GITEE_TOKEN").unwrap_or_default();
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -229,20 +280,7 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
         .build()
         .map_err(|e| format!("HTTP client init failed: {}", e))?;
 
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Gitee API request failed: {}", e))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("Gitee API returned HTTP {}", resp.status()));
-    }
-
-    let releases: Vec<serde_json::Value> = resp
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse releases JSON: {}", e))?;
+    let releases = fetch_all_releases(&client, &token).await?;
 
     // 取版本号最高的 release，并判断它是否比当前版本新。
     // 注意：Gitee /releases 列表并非按创建时间倒序（旧版在前，见 pick_latest_release 注释），
@@ -1125,6 +1163,44 @@ mod tests {
         assert!(is_newer("1.0.379", "1.0.381"));
         assert!(!is_newer("1.0.380", "1.0.380"));
         assert!(!is_newer("1.0.381", "1.0.380"));
+    }
+
+    /// 回归（v1.0.453 检测不到 v1.0.455 的根因）：Gitee /releases 按创建时间**升序**
+    /// 返回，仓库 release 总数达 22 个时，旧实现固定 per_page=20 的第 1 页只含
+    /// 最旧的 20 个（v1.0.430~v1.0.453）——pick_latest_release 在其中选出的最高
+    /// 版本恰为当前版本 → 永远提示「已是最新」，新版本形同隐身。
+    /// 修复后翻页拉全量列表，必须能选出 v1.0.455 并正确提示更新。
+    #[test]
+    fn test_per_page_truncation_hides_newest_release() {
+        // 复刻真实仓库形态：22 个 release，升序（430..455 区间跳 4 个号）
+        let releases: Vec<serde_json::Value> = (430u32..=455)
+            .filter(|n| !matches!(n, 432 | 436 | 437 | 438))
+            .map(|n| serde_json::json!({ "tag_name": format!("v1.0.{}", n) }))
+            .collect();
+        assert_eq!(releases.len(), 22);
+
+        // 旧实现：只看第 1 页（前 20 个，即 v1.0.430~v1.0.453）→ 误判「已是最新」
+        let old_first_page = &releases[..20];
+        let (_, tag, available) = decide_update("1.0.453", old_first_page).unwrap();
+        assert_eq!(tag, "v1.0.453", "第 1 页最高版本恰为当前版本");
+        assert!(!available, "旧实现必然漏检（本回归的病灶）");
+
+        // 修复后：翻页拉全 22 个 → 选出 v1.0.455，正确提示更新
+        let (_, tag, available) = decide_update("1.0.453", &releases).unwrap();
+        assert_eq!(tag, "v1.0.455");
+        assert!(available);
+    }
+
+    /// 翻页 URL 参数必须显式携带 page 与 per_page=100（旧实现写死 per_page=20）。
+    #[test]
+    fn test_releases_page_url_params() {
+        let url = releases_page_url("", 2);
+        assert!(url.contains("page=2"));
+        assert!(url.contains("per_page=100"));
+        assert!(!url.contains("access_token"));
+        let url = releases_page_url("tok", 1);
+        assert!(url.contains("access_token=tok"));
+        assert!(url.contains("page=1"));
     }
 
     #[test]
