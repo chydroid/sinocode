@@ -7518,9 +7518,16 @@ impl AgentLoop {
             }
         }
 
+        // v1.0.454：重建仓库符号地图（CodeGraph 下线后的轻量替代）。
+        // 会话开始时对工程根生成一次目录树快照，注入系统提示 Tier2 段，
+        // 帮助模型"先定位再 read_file"。会话内稳定，不影响 Tier1 前缀缓存。
+        let repo_map = crate::context::generate_repo_map_summary(&root);
         self.project_root = root;
-
-        // v1.0.388：CodeGraph 相关的索引/repo map/自动同步空桩已整体移除。
+        if let Some(map) = repo_map {
+            let chars = map.chars().count();
+            self.context.builder_mut().set_repo_map_summary(map);
+            info!("已生成仓库符号地图摘要: {} 字符", chars);
+        }
     }
 
     /// 渲染宿主扩展贡献的动态上下文资源为可注入系统提示的文本块

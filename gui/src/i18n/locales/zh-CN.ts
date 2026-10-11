@@ -203,6 +203,8 @@ const zhCN = {
   "chat.summary.showRecent": "仅显示最近 {count} 个文件",
   "chat.summary.expand": "展开文件变动列表",
   "chat.summary.collapse": "收起文件变动列表",
+  "chat.process.expandTooltip": "展开本轮执行过程（Ctrl+. 切换全部）",
+  "chat.process.collapseTooltip": "收起本轮执行过程（Ctrl+. 切换全部）",
 
   // Settings - 通用
   "settings.title": "设置",
@@ -250,7 +252,7 @@ const zhCN = {
   "settings.appearance.reasoning_preview_len_desc": "思考过程段落折叠时保留的字符数（0 表示不折叠，最大 1000），不建议设置小于 20",
   "settings.appearance.reasoning_preview_len_zero": "不折叠",
   "settings.appearance.collapse_completed_process": "折叠完成任务过程",
-  "settings.appearance.collapse_completed_process_desc": "开启后，任务完成时自动折叠本轮的工具调用等执行过程，只保留任务完成总结（可点击折叠条随时展开查看）。默认关闭",
+  "settings.appearance.collapse_completed_process_desc": "任务完成时自动折叠本轮的工具调用等执行过程，只保留任务完成总结（可点击折叠条随时展开查看，快捷键 Ctrl+. 一键切换全部折叠/展开）。默认开启",
 
   // 主题选项
   "theme.dark": "深色",

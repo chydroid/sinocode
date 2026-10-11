@@ -204,6 +204,8 @@ const en: TranslationDict = {
   "chat.summary.showRecent": "Showing only the {count} most recent files",
   "chat.summary.expand": "Expand file changes list",
   "chat.summary.collapse": "Collapse file changes list",
+  "chat.process.expandTooltip": "Expand this process (Ctrl+. toggles all)",
+  "chat.process.collapseTooltip": "Collapse this process (Ctrl+. toggles all)",
 
   // Settings - General
   "settings.title": "Settings",
@@ -251,7 +253,7 @@ const en: TranslationDict = {
   "settings.appearance.reasoning_preview_len_desc": "Number of characters to keep when collapsing reasoning paragraphs (0 = no collapse, max 1000). Not recommended to set below 20",
   "settings.appearance.reasoning_preview_len_zero": "No collapse",
   "settings.appearance.collapse_completed_process": "Collapse Completed Task Process",
-  "settings.appearance.collapse_completed_process_desc": "When enabled, tool calls and other execution steps of a finished task are automatically collapsed, keeping only the completion summary visible (click the bar to expand). Off by default",
+  "settings.appearance.collapse_completed_process_desc": "When a task finishes, its tool calls and execution steps are automatically collapsed, keeping only the completion summary visible (click the bar to expand, or use Ctrl+. to toggle all). On by default",
 
   // Theme options
   "theme.dark": "Dark",

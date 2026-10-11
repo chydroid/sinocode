@@ -2161,6 +2161,7 @@ const MessageItem = memo(
             <button
               type="button"
               onClick={() => onToggleProcessExpand?.(processKey)}
+              title={processExpanded ? t("chat.process.collapseTooltip") : t("chat.process.expandTooltip")}
               className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-xs text-text-tertiary hover:text-text-secondary transition-colors group"
             >
               <span className={`transition-transform ${processExpanded ? "rotate-90" : ""}`}>
@@ -2170,7 +2171,7 @@ const MessageItem = memo(
               </span>
               <span>执行过程（{item.stepCount} 步）</span>
               <span className="ml-auto text-2xs opacity-0 group-hover:opacity-100">
-                {processExpanded ? "收起" : "展开"}
+                {processExpanded ? "收起 (Ctrl+.)" : "展开 (Ctrl+.)"}
               </span>
             </button>
             {processExpanded ? (
@@ -3281,7 +3282,51 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     collapseCompletedProcessEnabled,
   ]);
 
-  // streamingIdx 必须与 renderItems 保持一致：若 renderItems 因 flush 检测
+  // v1.0.454：Ctrl+. 一键切换所有 process_collapse 的折叠/展开状态。
+  // 当前可见的 process_collapse 容器 key 列表（内容派生，跨渲染稳定）。
+  const currentProcessKeys = useMemo(
+    () =>
+      renderItems
+        .filter((it) => it.type === "process_collapse")
+        .map((it) => getItemId(it, 0)),
+    [renderItems],
+  );
+  const toggleAllProcesses = useCallback(() => {
+    setExpandedProcessIds((prev) => {
+      if (currentProcessKeys.length === 0) return prev;
+      const allExpanded = currentProcessKeys.every((k) => prev.has(k));
+      const next = new Set(prev);
+      if (allExpanded) {
+        // 全部已展开 → 全部收起
+        currentProcessKeys.forEach((k) => next.delete(k));
+      } else {
+        // 否则全部展开
+        currentProcessKeys.forEach((k) => next.add(k));
+      }
+      return next;
+    });
+  }, [currentProcessKeys]);
+
+  // 全局快捷键 Ctrl+. / Cmd+. ：一键切换全部执行过程的折叠/展开（不在输入框内时生效）
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === "." || e.code === "Period")) {
+        const el = document.activeElement as HTMLElement | null;
+        const typing =
+          !!el &&
+          (el.tagName === "INPUT" ||
+            el.tagName === "TEXTAREA" ||
+            el.isContentEditable);
+        if (typing) return;
+        e.preventDefault();
+        toggleAllProcesses();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [toggleAllProcesses]);
+
+
   // 跳过了 streaming bubble（返回原 displayItems），streamingIdx 必须为 -1，
   // 否则会错误地把 task_summary / system 行当成正在流式输出。
   // 注意：不能用「renderItems 比 displayItems 长」判断——「折叠完成任务过程」
