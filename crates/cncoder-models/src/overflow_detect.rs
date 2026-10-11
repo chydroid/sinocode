@@ -188,11 +188,25 @@ pub fn is_length_stop(reason: &str) -> bool {
 /// max_tokens / max_output_tokens / stream_interrupted 意味着输出流可能在
 /// 工具调用 JSON 中途断开，best-effort salvage 后 JSON 虽能解析却可能静默
 /// 缺参，同批调用一个都不应执行。
+// v1.0.457：新增 `stream_idle_timeout` —— `collect_stream` 在「连续空闲超时终止本轮流式
+// 收集」时设置该哨兵（见 cncoder-core/agent.rs）。它与 `length` 同样是**输出被外力截断**，
+// 但此前从未登记进本集合，导致：
+//   ① 半截 assistant 文本被当成完整回复入库（会话实证：句子停在「现在改 handle_event：」）；
+//   ② 流中途被打断的空/残缺工具调用没被过滤，照常执行并报错。
+// 这两处的后果都是「模型以为自己说完/调用过了」，历史里留下与实际不符的记录。
+pub const TRUNCATED_FINISH_REASONS: [&str; 5] = [
+    "length",
+    "max_tokens",
+    "max_output_tokens",
+    "stream_interrupted",
+    "stream_idle_timeout",
+];
+
 pub fn is_output_truncated_stop(reason: Option<&str>) -> bool {
-    matches!(
-        reason.map(str::to_ascii_lowercase).as_deref(),
-        Some("length" | "max_tokens" | "max_output_tokens" | "stream_interrupted")
-    )
+    let Some(reason) = reason.map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    TRUNCATED_FINISH_REASONS.contains(&reason.as_str())
 }
 
 /// 可恢复的 length 截断：输出在到达调用方期望的输出上限之前就被截断，
@@ -426,5 +440,20 @@ mod tests {
         assert!(!is_output_truncated_stop(Some("stop")));
         assert!(!is_output_truncated_stop(Some("tool_calls")));
         assert!(!is_output_truncated_stop(None));
+    }
+    /// v1.0.457：`stream_idle_timeout` 必须被判定为「输出被截断」。
+    ///
+    /// # 这条在防什么
+    /// `collect_stream` 连续空闲超时时会设置该哨兵，但此前本集合里没有它 ——
+    /// 后果是：半截 assistant 文本被当成完整性回复入库（会话实证句子停在
+    /// 「现在改 handle_event：」），且被打断的残缺 tool_call 不被清洗、照常执行。
+    #[test]
+    fn stream_idle_timeout_counts_as_truncation() {
+        assert!(is_output_truncated_stop(Some("stream_idle_timeout")));
+        // 大小写不敏感： provider 侧写法可能不同
+        assert!(is_output_truncated_stop(Some("STREAM_IDLE_TIMEOUT")));
+        // 常规取值不受影响
+        assert!(is_output_truncated_stop(Some("length")));
+        assert!(!is_output_truncated_stop(Some("stop")));
     }
 }

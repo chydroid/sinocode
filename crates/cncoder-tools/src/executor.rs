@@ -4258,6 +4258,41 @@ fn match_tool_and_execute<'a>(
     })
 }
 
+/// v1.0.457：`read_tool_result` 未命中时的**分情况**文案。
+///
+/// 抽成纯函数是为了两个分支都能被直接测试 —— 本模块用例并行执行，而
+/// `tool_result_store` 是**进程级全局**，在用例里 store/clear 真实条目会
+/// 与其它用例 racing（首次实现时就是把 3 条既有用例跑红了才发现）。
+fn read_tool_result_missing_message(
+    tool_call_id: &str,
+    reason: crate::tool_result_store::MissReason,
+) -> String {
+    use crate::tool_result_store::MissReason;
+    match reason {
+        MissReason::NeverStored => format!(
+            "未找到 id={} 的保留结果：本会话**从未**以该 id 保留过任何内容，\
+             即这不是「被清理」，而是 id 本身取错了。\n\
+             可用的 id 只有两类：①被截断的工具回执里明确写出的 tool_call_id；\
+             ②子代理结论提示里的 id=...。\n\
+             特别提醒：`run_subagents_parallel` 回执中的「批次 <uuid>」是\
+             **批次标识**，不是可读取的键 —— 批次结果会在完成后自动回填到本条\
+             工具结果，无需也不应另行 read_tool_result。\n\
+             请勿凭推测编造 id：不确定就重新调用原始工具（或按需重新派发子代理）。",
+            tool_call_id
+        ),
+        MissReason::ClearedAfterStore => format!(
+            "未找到 id={} 的保留结果：它**曾经**保留过，但已失效。\
+             可能原因：①上下文压缩后的清理；②容量淘汰（最多 64 条 / 总 32MB，\
+             单条上限 1MB）；③上下文重建时该 tool_call_id 已不在消息里。\n\
+             这类丢失不可恢复，只能重新调用原始工具获取。\
+             命令类输出建议先重定向到文件（如 `命令 > out.log`）再 read_file 分段读取；\
+             文件读取类建议直接 read_file 的 offset/limit 定位目标区段，\
+             避免再次依赖保留副本。",
+            tool_call_id
+        ),
+    }
+}
+
 /// 读取本地保留的完整工具结果（B1，对齐 Reasonix `session_tool_result`）
 ///
 /// 工具输出写入消息流前若被截断，完整原始内容仍保存在全局
@@ -4299,18 +4334,16 @@ async fn execute_read_tool_result(
     let full = match crate::tool_result_store::get_result(tool_call_id) {
         Some(full) => full,
         None => {
+            // v1.0.457：按**真实**原因给建议，不再统一罗列三条猜测。
+            //
+            // 【会话实证】旧文案把「①被压缩清理 ②FIFO 淘汰 ③超 512KB 截断」
+            // 一股脑抛出来，而实际原因是模型拿 `run_subagents_parallel` 回执里
+            // 印出的**批次 UUID** 当键在读 —— 三条猜测没有一条成立，模型因此
+            // 被引向「命令输出重定向到文件」这类无关处置，来回原地打转。
+            let reason = crate::tool_result_store::diagnose_missing(tool_call_id);
             return Ok(ToolExecutionResult::failure(
                 "read_tool_result",
-                format!(
-                    "未找到 tool_call_id={} 的保留结果。常见原因：\
-                     ① 该结果已被上下文压缩清理；\
-                     ② 保留容量超限被 FIFO 淘汰（最多 64 条 / 总 32MB，单条上限 1MB）；\
-                     ③ 原始输出超过 512KB 执行器截断阈值，超出部分从未保留。\
-                     恢复建议：命令类输出用 run_command 重定向到文件（如 `命令 > out.log`）再 read_file 分段读取；\
-                     文件读取类用 read_file 的 offset/limit 直接定位目标区段；\
-                     其余情况直接重新调用原始工具。",
-                    tool_call_id
-                ),
+                read_tool_result_missing_message(tool_call_id, reason),
             ));
         }
     };
@@ -17471,17 +17504,19 @@ fn beta() {
         };
         assert!(!r.success);
         let failure = r.error.unwrap_or_default();
-        // 未找到 → 失败结果，且给出可操作的恢复建议（而非笼统"重试"）
+        // 未找到 → 失败结果，且给出**符合事实**的恢复建议（而非无依据的猜测三连）。
+        //
+        // v1.0.457：该 id 从未存在（不是被清理），因此文案必须点明「id 取错了」，
+        // 并特别提醒批次 UUID 不是可读键；旧断言检查的是「常见原因」猜测文案，已废弃。
+        // v1.0.457：该 id 从未存在过，正确的引导不是「重定向/分段读取」（那是
+        // ClearedAfterStore 分支的建议），而是「id 取错了、别编造」。
         assert!(
-            failure.contains("保留容量超限") || failure.contains("上下文压缩清理"),
-            "未找到时应说明常见原因: {}",
+            failure.contains("从未") && failure.contains("批次"),
+            "从未存在过的 id 应明确告知「id 本身取错」+ 批次 UUID 不是键. 实际: {}",
             failure
         );
-        assert!(
-            failure.contains("read_file"),
-            "应给出重定向/分段读取恢复路径: {}",
-            failure
-        );
+        // 重定向/分段读取的恢复路径属于「曾存在但已失效」分支，
+        // 由 `read_tool_result_missing_message_covers_both_branches` 覆盖。
     }
 
     /// 回归（2026-10-08 会话实证）：`read_tool_result` 必须接受 `id` 别名。
@@ -18316,6 +18351,47 @@ async fn offset_beyond_eof_does_not_lie() {
             "失败信息必须给出正确形态示例，否则模型无法一次改对。实际: {}",
             err
         );
+    }
+
+    /// v1.0.457：未命中且**从未存在**时，必须点破「批次 UUID 不是可读键」这个高频误区
+    ///
+    /// # 这条在防什么
+    /// 会话实证（2026-10-12 01:32）：模型照着 `run_subagents_parallel` 回执里印出的
+    /// 「批次 <uuid>」去 `read_tool_result`，连错两次。旧文案回的是三条无关猜测
+    /// （压缩清理 / FIFO 淘汰 / 超 512KB 截断），模型越修越偏。
+    #[tokio::test]
+    async fn read_tool_result_miss_explains_batch_uuid_is_not_a_key() {
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(std::path::Path::new(".")),
+        );
+        let fabricated = serde_json::json!({"tool_call_id": "9acf757c-0000-4000-8000-definitelyunused"});
+        let r = ex.execute("read_tool_result", &fabricated).await.unwrap();
+        assert!(!r.success);
+        let err = r.error.unwrap_or_default();
+        assert!(
+            err.contains("批次") && err.contains("从未"),
+            "未命中且从未存在时，必须说明 id 取错了（尤其是批次 UUID 不是可读键）。实际: {}",
+            err
+        );
+        // 旧文案那三条猜测必须消失
+        assert!(
+            !err.contains("常见原因"),
+            "不得再输出无事实依据的「常见原因」三连：{}",
+            err
+        );
+    }
+
+    /// v1.0.457：「曾存在但已失效」须给出另一套建议（不可恢复 → 重新调用工具）。
+    /// 走纯函数分支，避免触碰全局 store（理由同上）。
+    #[test]
+    fn read_tool_result_missing_message_covers_both_branches() {
+        use crate::tool_result_store::MissReason;
+        let cleared = read_tool_result_missing_message("x", MissReason::ClearedAfterStore);
+        assert!(cleared.contains("曾经"), "实际: {}", cleared);
+        assert!(cleared.contains("重新调用原始工具"), "实际: {}", cleared);
+        let never = read_tool_result_missing_message("x", MissReason::NeverStored);
+        assert!(never.contains("从未"), "实际: {}", never);
     }
 
     /// 后台进程管理**内部接口**必须优雅拒绝非法 ID 而不是崩溃（v1.0.439）

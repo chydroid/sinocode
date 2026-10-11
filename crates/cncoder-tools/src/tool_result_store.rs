@@ -23,11 +23,23 @@ const MAX_SINGLE_BYTES: usize = 1024 * 1024;
 /// 同时保证长期会话中保护集本身不无界增长。
 const MAX_PROTECTED: usize = MAX_ENTRIES * 2;
 
+/// v1.0.457：**曾存在过**的键的簿记上限。
+///
+/// 用途只是「区分从未落盘 vs 落盘后被清理」，因此只需覆盖较近一段时间；
+/// 长会话里每次工具调用都写一条，必须设上限以防无界增长（与 `protected` 同思路）。
+const MAX_SEEN_KEYS: usize = 256;
+
 /// 内部存储：map 提供 O(1) 索引，order 维护插入顺序以支持确定性 FIFO 淘汰。
 #[derive(Default)]
 struct StoreInner {
     map: HashMap<String, String>,
     order: VecDeque<String>,
+    /// v1.0.457：**曾经写过**的键（含已被清理的）。
+    /// 只靠 `map` 无法分辨「键从未存在」与「曾存在但已失效」，
+    /// 而这两种情况的处置建议完全相反（编造 id vs 重新调用工具）。
+    /// 有界 FIFO，超出后丢弃最老的记忆。
+    seen: VecDeque<String>,
+    seen_set: std::collections::HashSet<String>,
     /// v1.0.425 P6：受外部登记保护的 id（如并行子代理结论的UUID）。
     /// `retain_only` 清理时跳过这些键——它们的引用来源是聚合消息里的
     /// 取回索引行，而非消息的 tool_call_id。
@@ -39,6 +51,23 @@ type Store = Mutex<StoreInner>;
 fn store() -> &'static Store {
     static GLOBAL: OnceLock<Store> = OnceLock::new();
     GLOBAL.get_or_init(|| Mutex::new(StoreInner::default()))
+}
+
+/// 在 `seen` 中登记一个曾经存在过的键（有界 FIFO）
+fn record_seen(inner: &mut StoreInner, tool_call_id: &str) {
+    if inner.seen_set.contains(tool_call_id) {
+        return;
+    }
+    inner.seen.push_back(tool_call_id.to_string());
+    inner.seen_set.insert(tool_call_id.to_string());
+    while inner.seen.len() > MAX_SEEN_KEYS {
+        match inner.seen.pop_front() {
+            Some(old) => {
+                inner.seen_set.remove(&old);
+            }
+            None => break,
+        }
+    }
 }
 
 /// 保存一条完整工具结果（按 tool_call_id 索引）
@@ -54,6 +83,10 @@ pub fn store_result(tool_call_id: &str, content: &str) {
         return;
     }
     let mut inner = store().lock().unwrap_or_else(|e| e.into_inner());
+    // v1.0.457：先在 seen 里留下「这个键曾经存在」的痕迹。
+    // 必须在容量淘汰**之前**记录：即便本次写入后被自己挤掉，
+    // 「曾经存在过」这个事实依然成立（诊断要据此区分编造 id）。
+    record_seen(&mut inner, tool_call_id);
     // 更新已有 key 时不改变其插入顺序
     if !inner.map.contains_key(tool_call_id) {
         inner.order.push_back(tool_call_id.to_string());
@@ -85,6 +118,54 @@ pub fn store_result(tool_call_id: &str, content: &str) {
     inner
         .map
         .insert(tool_call_id.to_string(), content.to_string());
+}
+
+/// `read_tool_result` 未命中的**真实**原因（v1.0.457）
+///
+/// 此前缺这一层：未命中时统一回复「①被压缩清理 ②FIFO 淘汰 ③超 512KB 截断」三条
+/// 猜测，而实测会话里这三条全不成立 —— 那次只是模型照 `run_subagents_parallel`
+/// 回执里印出的**批次 UUID** 去读，压根不是一个可读取的键。猜测式文案把模型
+/// 引向「命令输出要重定向到文件」这类无关动作，错误原地打转。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissReason {
+    /// 本会话从未以该键保留过任何结果 —— 极可能是 id 用错了地方
+    NeverStored,
+    /// 曾经保留过，但已失效（上下文压缩清理 / 容量 FIFO 淘汰 / 上下文重建）
+    ClearedAfterStore,
+}
+
+/// 判断某个键未命中的原因，供 `read_tool_result` 给出**符合事实**的引导
+pub fn diagnose_missing(tool_call_id: &str) -> MissReason {
+    let inner = store().lock().unwrap_or_else(|e| e.into_inner());
+    if inner.seen_set.contains(tool_call_id) {
+        MissReason::ClearedAfterStore
+    } else {
+        MissReason::NeverStored
+    }
+}
+
+/// 仅供测试：把一个只存在于簿记中的键登记为「曾经存在过」
+///
+/// 用途是让 `ClearedAfterStore` 分支在不触碰全局 map 的前提下被测到 ——
+/// 并行用例共用同一份进程级 store，任何 `clear_results()` / 批量写入都会
+/// 与其它用例 racing（曾导致 3 条分页用例随机失败）。
+#[cfg(test)]
+fn mark_seen_for_test(tool_call_id: &str) {
+    let mut inner = store().lock().unwrap_or_else(|e| e.into_inner());
+    record_seen(&mut inner, tool_call_id);
+}
+
+/// 连同「曾存在过的键」的簿记一起清空（测试隔离 / 会话彻底结束时使用）
+///
+/// 注意：日常的上下文压缩清理走 `clear_results()`，必须**保留**这份簿记 ——
+/// 否则压缩后一切 miss 都会退化成「从未存在」，等于把诊断信息也一起抹掉。
+pub fn clear_results_and_history() {
+    let mut inner = store().lock().unwrap_or_else(|e| e.into_inner());
+    inner.map.clear();
+    inner.order.clear();
+    inner.protected.clear();
+    inner.seen.clear();
+    inner.seen_set.clear();
 }
 
 /// 按 tool_call_id 读取完整结果
@@ -303,6 +384,58 @@ mod tests {
             );
         }
         clear_results();
+    }
+
+    /// v1.0.457：未命中时必须能分辨「从未存在」与「曾存在但已失效」。
+    ///
+    /// # 这条在防什么
+    /// `read_tool_result` 未命中时曾统一抛出「①压缩清理 ②FIFO 淘汰 ③超 512KB 截断」
+    /// 三条猜测。会话实证：真实原因是模型拿批次 UUID 当键在读，三条全不成立，
+    /// 模型被引向无关处置。没有这层簿记，就给不出符合事实的建议。
+    #[test]
+    fn test_miss_reason_distinguishes_never_stored_from_cleared() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_results_and_history();
+
+        // ① 从未写入过的键（用唯一键，避免与其它并行用例撞名）
+        let never = "cn-store-never-stored-key-v1457";
+        assert_eq!(
+            diagnose_missing(never),
+            MissReason::NeverStored,
+            "从未写过必须报 NeverStored，否则会把「id 用错」误导为「被清理」"
+        );
+
+        // ② 曾在 seen 里登记过、但已不在 map 中（模拟被清理后的状态）
+        //
+        // 用 `mark_seen_for_test` 而不是 store+clear：本模块的 store 是
+        // **进程级全局**，`clear_results()` 会把其它并行用例正要用到的条目一起清掉
+        // （v1.0.457 首次实现时正是这样把 executor 的 3 条分页用例跑红了）。
+        let cleared = "cn-store-cleared-key-v1457";
+        mark_seen_for_test(cleared);
+        assert_eq!(get_result(cleared), None, "该键本就不应在 map 里");
+        assert_eq!(
+            diagnose_missing(cleared),
+            MissReason::ClearedAfterStore,
+            "压缩清理后必须仍记得「曾经存在过」，否则诊断信息随之一并被抹掉"
+        );
+    }
+
+    /// v1.0.457：seen 簿记必须有界（长会话每次工具调用都会登记一个键）
+    #[test]
+    fn test_seen_history_is_bounded() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 同样只用簿记登记，不写入/consuming 任何真实条目（理由同上）
+        for i in 0..MAX_SEEN_KEYS + 32 {
+            mark_seen_for_test(&format!("cn-store-bounded-{i}"));
+        }
+        let inner = store().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            inner.seen.len() <= MAX_SEEN_KEYS,
+            "seen 簿记超出上限 {}，长会话会无界增长（实际 {}）",
+            MAX_SEEN_KEYS,
+            inner.seen.len()
+        );
+        drop(inner);
     }
 
     #[test]

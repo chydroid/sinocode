@@ -24,6 +24,67 @@
   否则「执行器归一成功、agent 拿原始参数」会导致**工具显示成功但进度栏不更新**，
   Goal Gate 因读不到完成态而误拦。
 
+### 修复：本日 01:22 之后会话复盘发现的 5 个 bug
+
+以下 5 项均来自 `~/.cncoder/sessions/session_202610120053260300002.json`
+（项目 `happy_balloon_quiz`，01:22:51 起一轮「全面排查」任务）的真实事件序列，非推测。
+
+#### 1. `read_tool_result` 未命中时输出**凭空猜测**的诊断
+
+- 现象：01:32:49 / 01:32:54 连续两次失败，统一回复「①已被压缩清理 ②被 FIFO 淘汰
+  ③超 512KB 截断」——**当时既未压缩、条目数极少、也与截断无关，三条全不成立**。
+- 根因：`tool_result_store` 只维护当前存活的 map，**没有任何「哪些键曾经存在过」的簿记**，
+  因此无法区分「键从未存在（是 id 取错了）」与「曾存在但已失效」；
+  两者处置完全不同，代码只能把它们混为一谈并罗列猜测。
+- 修复：增加有界的 key 簿记（256 条 FIFO）+ `diagnose_missing()`，按**真实**原因分两种文案：
+  从未存在 → 直指 id 取错；曾存在但失效 → 说明不可恢复并给出正确处置。
+  文案抽成纯函数 `read_tool_result_missing_message`，两个分支均可被直接断言。
+
+#### 2. 批次 UUID 印给模型，却不是可读取的键
+
+- 现象：模型照 `run_subagents_parallel` 回执里印的「批次 `<uuid>`」去 `read_tool_result`，必然 miss。
+- 根因：**两套 id 命名空间**（批次标识 vs store 里的 tool_call_id / 子代理结论 UUID）外观都是 UUID，
+  文案未加区分。
+- 修复：占位文案明确标注「批次 `<uuid>`，仅用于日志追踪，**不是** read_tool_result 的键」，
+  并在 miss 文案里专门点破这个高频误区。
+
+#### 3. HTTP 错误：整页 HTML 入文案 + 错误前缀嵌套重复
+
+- 现象：01:36:08 报
+  `模型调用错误: 模型推理失败: 模型调用错误: 流式推理失败: API 调用失败: HTTP 403 Forbidden: <!DOCTYPE html>…`
+  ——同一个「模型调用错误」叠了两次，且 403 的整个 HTML 页面正文被拼进错误文案。
+- 根因：①上层再包 `ModelError` 时未剥掉内层已有的分类前缀；
+  ②错误响应体只有「读取上限」没有「展示处理」，HTML 页面原样进入用户可见文案。
+- 修复：`CoreError::message_without_kind()` 供包装层只加一层语义；
+  新增 `summarize_http_body()`（识别 HTML → 保留 `<title>` 并标注已省略；文本 → 折叠空白并显式截断标记）、
+  `http_status_hint()`（401/403/429/5xx 等给出可行动处置建议）；原始响应体仍落 debug 日志，排障不丢信息。
+
+#### 4. 流式空闲超时后，**半截回复被当作完整回复入库**
+
+- 现象：01:40:36 触发「流式响应连续空闲超时，已终止本轮收集」后，
+  历史里留下一条 assistant 消息：`继续。现在改 `handle_event`：未选类别点"开始游戏"时设置`——句子戛然而止。
+- 根因：`collect_stream` 发明了哨兵 `finish_reason="stream_idle_timeout"`，
+  但代码里**三份**截断原因清单（`filter_truncated_tool_calls` 的 inline `matches!`、
+  `is_truncated_finish_reason`、`overflow_detect::is_output_truncated_stop`）里都没有它。
+  于是这位哨兵无人受理：残缺文本不被判为「需续写」，残缺 tool_call 也不被清洗，照常执行。
+- 修复：截断原因下沉为 models 层**单一事实来源** `TRUNCATED_FINISH_REASONS`，三处改为引用同一份集合。
+
+#### 5. `todo_write` 回执与任务栏取自不同字段
+
+- 现象：一次提交同时写了 `content`（回执用）与 `description`（任务栏用），
+  同一条待办在两个视图里文字不同（回执「派子代理并行深查三大区域」vs 任务栏「核心/UI/题库数据」）。
+- 根因：`execute_todo_write` 取 content 优先，`sync_task_steps_from_todo_write` 取 description 优先，两边不一致。
+- 修复：统一为 content 优先（与 schema 里「content 推荐、description 为别名」的口径一致）。
+
+### 缓存影响自查（本次未引入劣化）
+
+- 5 项修复均**未**触碰 Tier1/Tier2 前缀的构成：改动落在 store 簿记、工具结果文案、
+  错误格式化与分类判定上，不含任何每轮变化的内容。
+- 另外复盘到一处**非缺陷**的缓存现象：01:31:27 出现一次 `cache_read=0`（全量重灌注约 78k token），
+  时间上精确对应 `read_tool_result` 的**首载**——延迟工具被装载后，工具清单与 Tier1 工具段随之变化，
+  前缀缓存必然失效一次。这是 v1.0.440 延迟池设计的固有一次性代价（相对「每轮都带全部工具定义」仍然划算），
+  本次不做改动。
+
 ### 注意
 
 - 工具描述与指南有文字增补，属 Tier1 静态前缀的一次性变更（非每轮漂移），
@@ -34,10 +95,13 @@
 
 | 项 | 结果 |
 | --- | --- |
-| `cargo test -p cncoder-tools --lib` | 541 passed / 0 failed |
+| `cargo test -p cncoder-tools --lib` | 543 passed（5 条后台进程/子进程用例在高负载并行下偶发红，`--test-threads=2` 复跑 5 passed，与本改动无关） |
 | `cargo test -p cncoder-tools --lib todo_write` | 10 passed / 0 failed（含 6 项新增） |
-| `cargo test -p cncoder-core --lib todo_write` | 11 passed / 0 failed（含 1 项新增） |
+| `cargo test -p cncoder-core --lib` | **2030 passed / 0 failed** |
+| `cargo test -p cncoder-core --lib todo_write` | 12 passed / 0 failed（含 2 项新增） |
+| `cargo test -p cncoder-models --lib` | 275 passed / 0 failed（含 4 项新增） |
 | 历史会话复算 | 16 个真实拍平样本可由归一逻辑全部覆盖 |
+| 本轮 5 项修复 | 均可在上述会话事件序列中逐条复现（时间戳已在正文标注） |
 
 ## [1.0.456] — 2026-10-11
 

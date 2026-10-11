@@ -69,6 +69,30 @@ pub enum CoreError {
 }
 
 impl CoreError {
+    /// 取出去掉本变体 Display 前缀后的**原始消息**（v1.0.457）
+    ///
+    /// # 为什么需要
+    ///
+    /// 错误沿调用链上抛时，每层都习惯用 `CoreError::ModelError(format!("...: {}", e))`
+    /// 补一层上下文。若 `e` 自己已经是 `ModelError`，前缀就会叠加两次 ——
+    /// 会话实证文案：
+    /// `模型调用错误: 模型推理失败: 模型调用错误: 流式推理失败: API 调用失败: HTTP 403 …`
+    /// 同一个「模型调用错误」出现两次，既难读，也让「到底是哪一层出的错」判断失焦。
+    ///
+    /// 包装方用本方法取代 `format!("{}", e)`，即可只加一层语义、不重复分类前缀。
+    pub fn message_without_kind(&self) -> String {
+        match self {
+            CoreError::ModelError(msg)
+            | CoreError::ToolError(msg)
+            | CoreError::ContextError(msg)
+            | CoreError::SessionError(msg)
+            | CoreError::SandboxError(msg)
+            | CoreError::TimeoutError(msg) => msg.clone(),
+            CoreError::SerializationError(e) => e.to_string(),
+            other => other.to_string(),
+        }
+    }
+
     /// 判断该错误是否为可重试的瞬时错误（对标 MiMo-Code `isRetryableTransientError`）
     ///
     /// 用于 Layer 2 持久重试机制：只有瞬时错误（网络/超时/限流/5xx）才重试，

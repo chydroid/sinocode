@@ -1041,10 +1041,21 @@ async fn request_with_retry(
                         String::new()
                     }
                 };
-                return Err(ModelError::ApiError(format!(
-                    "HTTP {}: {}",
-                    status, body_text
-                )));
+                // v1.0.457：先用统一摘要函数整理响应体再进错误文案。
+                // 此前整个 HTML 挑战页/网关页面会被原样塞进来（会话实证一次 403
+                // 带了 2KB `<!DOCTYPE html>…`），既淹没了状态码语义，
+                // 也让模型与用户无法据此行动；同时补一条按状态码的处置建议。
+                let summary = crate::error::summarize_http_body(&body_text);
+                let hint = crate::error::http_status_hint(status.as_u16());
+                let detailed = if hint.is_empty() {
+                    format!("HTTP {}: {}", status, summary)
+                } else {
+                    format!("HTTP {}: {}（{}）", status, summary, hint)
+                };
+                // 摘要后的文案才对用户可见；完整原始响应体仍走 debug 日志，
+                // 保证排障时不丢失信息。
+                tracing::debug!("API 返回 HTTP {} 原始响应体（已截断）: {}", status, body_text);
+                return Err(ModelError::ApiError(detailed));
             }
             // R14-DEEP-020: execute() 返回的错误（连接失败、TLS 错误等）
             Ok(Err(e)) => {
@@ -1855,10 +1866,18 @@ impl ModelProvider for OpenAiProvider {
                 Ok(Err(e)) => e.to_string(),
                 Err(e) => return Err(e),
             };
-            return Err(ModelError::ApiError(format!(
-                "GET {} 返回 HTTP {}: {}",
-                url, status, body
-            )));
+            // v1.0.457：同上，响应体先摘要（避免整页 HTML 进错误文案），并补状态码建议。
+            let summary = crate::error::summarize_http_body(&body);
+            let hint = crate::error::http_status_hint(status.as_u16());
+            let detailed = if hint.is_empty() {
+                format!("GET {} 返回 HTTP {}: {}", url, status, summary)
+            } else {
+                format!(
+                    "GET {} 返回 HTTP {}: {}（{}）",
+                    url, status, summary, hint
+                )
+            };
+            return Err(ModelError::ApiError(detailed));
         }
 
         let json: serde_json::Value = tokio::time::timeout(

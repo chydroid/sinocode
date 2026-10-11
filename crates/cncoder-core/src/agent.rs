@@ -8386,12 +8386,19 @@ impl AgentLoop {
             return;
         }
 
-        // 提取每个任务的描述与状态（兼容 description/content 两种字段名）
+        // 提取每个任务的描述与状态（兼容 content/description 两种字段名）
+        //
+        // v1.0.457：优先级改为 **content 优先**，与工具回执（`execute_todo_write`）
+        // 完全一致。此前这里是 description 优先 —— 模型同时给出两个字段时，
+        // 工具回执打印 content、任务栏与注入提示却用 description，
+        // 同一份 todo 在两个视图里显示不同文字（会话实证：回执
+        // 「派子代理并行深查三大区域」vs 任务栏「核心/UI/题库数据」），
+        // 模型据此难以判断自己刚才到底写入了什么。
         let mut entries: Vec<(String, String)> = Vec::new();
         for todo in todos {
             let desc = todo
-                .get("description")
-                .or_else(|| todo.get("content"))
+                .get("content")
+                .or_else(|| todo.get("description"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
@@ -12612,7 +12619,9 @@ impl AgentLoop {
                     self.handle_event(AgentEvent::CompactionNeeded).await?;
                     return Ok(());
                 }
-                let err_msg = format!("模型推理失败: {}", e);
+                // v1.0.457：用 `message_without_kind` 剥掉内层已有的分类前缀，
+                // 避免「模型调用错误: 模型推理失败: 模型调用错误: …」同一前缀叠两次。
+                let err_msg = format!("模型推理失败: {}", e.message_without_kind());
                 error!("{}", err_msg);
                 self.handle_event(AgentEvent::ErrorOccurred(err_msg.clone()))
                     .await?;
@@ -12632,15 +12641,12 @@ impl AgentLoop {
         tool_calls: &mut Vec<ToolCall>,
         finish_reason: &Option<String>,
     ) -> usize {
-        let is_truncated = finish_reason
-            .as_deref()
-            .map(|r| {
-                matches!(
-                    r,
-                    "max_tokens" | "length" | "max_output_tokens" | "stream_interrupted"
-                )
-            })
-            .unwrap_or(false);
+        // v1.0.457：改用 models 层的**共享**截断原因集合（此前这里是一份独立的
+        // matches! 列表，漏了 `stream_idle_timeout` 等哨兵，导致「真空闲超时被打断的
+        // 残缺工具调用」不被清洗，照常执行并报错）。单一事实来源 = 不再各自漂移。
+        let is_truncated = cncoder_models::overflow_detect::is_output_truncated_stop(
+            finish_reason.as_deref(),
+        );
         if !is_truncated || tool_calls.is_empty() {
             return 0;
         }
@@ -21118,16 +21124,14 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
     /// - `trunc`：部分 provider 使用的截断标志
     /// - `stream_interrupted`：流以错误/idle 超时中断且未收到 finish_reason（本地标记）
     fn is_truncated_finish_reason(finish_reason: &Option<String>) -> bool {
+        // v1.0.457：主体判定下沉到 models 层的共享集合（`TRUNCATED_FINISH_REASONS`），
+        // 这里只保留本纬度的额外取值。此前三份列表各自维护，`stream_idle_timeout`
+        // 只在一处出现，于是「半截文本被当终稿」这条路径长期无人拦截。
         match finish_reason.as_deref() {
-            Some(r) => matches!(
-                r,
-                "length"
-                    | "max_tokens"
-                    | "max_output_tokens"
-                    | "incomplete"
-                    | "trunc"
-                    | "stream_interrupted"
-            ),
+            Some(r) => {
+                cncoder_models::overflow_detect::is_output_truncated_stop(Some(r))
+                    || matches!(r, "incomplete" | "trunc")
+            }
             None => false,
         }
     }
@@ -22006,8 +22010,15 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             ),
         );
 
+        // v1.0.457：批次 UUID 必须标注「不可作为 read_tool_result 的键」。
+        //
+        // 【会话实证】模型照着这行把批次 UUID 传给 read_tool_result，必然 miss，
+        // 而当时的 miss 文案又是一堆猜测式原因，模型连续两次走上错误恢复路径。
+        // 批次标识是给日志/UI 追踪用的，**其结果会自动回填到本条工具结果**，
+        // 根本不需要也不应该另行读取 —— 这句说明就是为掐断这个误区。
         let placeholder = format!(
-            "已派出 {} 个子代理并行执行（批次 {}）。\n\
+            "已派出 {} 个子代理并行执行（批次 {}，仅用于日志追踪，\
+             **不是** read_tool_result 的键）。\n\
              它们正在后台运行，结果会在完成后**自动回填到本条工具结果**中，\
              你不需要轮询，也不要用相同参数重复派发同一批任务。\n\
              现在可以继续推进不依赖这些结论的工作（阅读已有文件、规划方案、\
@@ -30387,6 +30398,37 @@ mod tests {
         let timeout =
             tokio::time::timeout(std::time::Duration::from_millis(100), event_rx.recv()).await;
         assert!(timeout.is_err(), "空 todos 不应触发 TaskSteps 事件");
+    }
+
+    /// v1.0.457 回归：同时给出 content 与 description 时，任务栏必须**与工具回执一致**
+    /// 优先采用 content。
+    ///
+    /// 【会话实证】模型一次提交里同时写了
+    /// `{"content": "派子代理并行深查三大区域", "description": "核心/UI/题库数据"}`：
+    /// 工具回执打印 content，而任务栏与注入到模型的进度提示却用了 description ——
+    /// 同一个待办在两个视图里文字不同，模型难以判断自己刚才究竟写入了什么。
+    #[tokio::test]
+    async fn test_todo_write_prefers_content_over_description_like_receipt() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        agent
+            .sync_task_steps_from_todo_write(&serde_json::json!({
+                "todos": [{
+                    "content": "派子代理并行深查三大区域",
+                    "description": "核心/UI/题库数据",
+                    "status": "pending"
+                }]
+            }))
+            .await;
+        let _ = event_rx.recv().await;
+
+        assert_eq!(
+            agent.state.task_steps,
+            vec!["派子代理并行深查三大区域"],
+            "必须与 execute_todo_write 回执同口径取 content（旧实现取 description）"
+        );
     }
 
     /// v1.0.457 回归：模型把 todo_write 参数**拍平**时，任务进度栏也必须同步。
