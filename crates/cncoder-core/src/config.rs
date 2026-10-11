@@ -1141,8 +1141,9 @@ plan_mode = false
 # 自动审批低风险工具
 auto_approve_low_risk = true
 # 流式推理 idle 超时（秒，两个 chunk 之间最大间隔，0=禁用）
-# 关键修复：从 180 秒降低到 30 秒，更快检测 LLM 长考
-stream_idle_timeout_secs = 30
+# 从 180 秒降低：先降到 30 秒，实测对强模型长考仍偏短易误触发，
+# 现定为 60 秒，在"快速检测连接问题"与"容忍 LLM 长考"间取得平衡
+stream_idle_timeout_secs = 60
 # 模型连续仅输出思考/工具调用的最大时间（秒，0=禁用）
 # 关键修复：从 180 秒降低到 60 秒，更快中断只思考不输出的情况
 thinking_only_timeout_secs = 60

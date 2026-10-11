@@ -2709,13 +2709,13 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
             <SettingField
               label="流式响应空闲超时（秒）"
-              description="两个流式事件之间的最大间隔时间（0=禁用），默认 180 秒"
+              description="两个流式事件之间的最大间隔时间（0=禁用），默认 60 秒"
               saving={savingKey === "stream_idle_timeout_secs"}
               saved={savedKey === "stream_idle_timeout_secs"}
             >
               <input
                 type="number"
-                value={config.stream_idle_timeout_secs ?? 180}
+                value={config.stream_idle_timeout_secs ?? 60}
                 onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("stream_idle_timeout_secs", n); }}
                 min={0}
                 step={1}

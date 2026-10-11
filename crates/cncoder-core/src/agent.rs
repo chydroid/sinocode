@@ -1885,11 +1885,10 @@ fn default_thinking_only_timeout_secs() -> u64 {
 
 /// `stream_idle_timeout_secs` 的默认值（供 serde 属性使用）
 ///
-/// 关键修复：从 180 秒降低到 30 秒
-/// 原 180 秒太长，当 LLM 陷入长考时会导致等待时间过长
-/// 30 秒足够检测网络连接问题，同时给 LLM 足够的响应时间
+/// 从 180 秒降低：先降到 30 秒，实测对强模型长考仍偏短易误触发，
+/// 现定为 60 秒，在"快速检测连接问题"与"容忍 LLM 长考"间取得平衡
 fn default_stream_idle_timeout_secs() -> u64 {
-    30
+    60
 }
 
 /// `command_idle_timeout_secs` 的默认值函数（供 serde 属性使用）
@@ -20562,17 +20561,22 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                             content.len(), tool_calls_map.len()
                         );
 
-                        // 发送 keepalive 提示事件，让前端知道连接可能不稳定
-                        let idle_warn = format!(
-                            "流式响应空闲超时（{}秒无数据），正在重试...", idle_timeout_secs
+                        // 自愈行为：idle 超时后继续等待（第一次超时只是继续，不终止）。
+                        // 这是模型可自愈的内部事件（网络抖动 / LLM 长考），用户无需干预，
+                        // 故不向 UI 弹黄字、仅记日志（与 Goal/Task Gate 自愈静默一致）。
+                        warn!(
+                            "流式响应 idle 超时（{}秒无数据），第 {} 次超时，继续等待（自愈，不打扰用户）",
+                            idle_timeout_secs, idle_missed_count
                         );
-                        if self.event_tx.try_send(AgentStreamEvent::Warning(idle_warn.clone())).is_err() {
-                            warn!("流式空闲超时（事件通道满，降级为日志）: {}", idle_warn);
-                        }
 
                         // 关键修复：idle 超时后直接 break，不再 continue 重试
                         // 原逻辑 continue 会导致反复触发 idle timeout，累计等待时间过长
                         if idle_missed_count > MAX_IDLE_RETRIES {
+                            // 真正放弃：连续 2 次 idle 超时，终止本轮流式收集。
+                            // 此刻值得对用户诚实提示一次：已收集内容可能不完整。
+                            let _ = self.event_tx.try_send(AgentStreamEvent::Warning(
+                                "流式响应连续空闲超时，已终止本轮收集，已生成内容可能不完整。若回复异常请重试。".to_string(),
+                            ));
                             warn!("流式响应 idle 超时达到最大重试次数 {}，终止流式收集", MAX_IDLE_RETRIES);
                             if finish_reason.is_none() {
                                 finish_reason = Some("stream_idle_timeout".to_string());
