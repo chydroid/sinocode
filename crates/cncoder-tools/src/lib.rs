@@ -28,7 +28,8 @@ pub use error::ToolError;
 // v1.0.415：导出工具名纠错建议生成器，供 cncoder-core 的 InvalidTool 前置拦截
 // 路径复用（此前只挂在执行器内部，Agent 循环更早拦截时模型拿不到定向建议）。
 pub use executor::{
-    fetch_url_for_context, format_tool_suggestion, suggest_tool_names, ToolExecutor,
+    fetch_url_for_context, format_tool_suggestion, normalize_todo_write_args, suggest_tool_names,
+    ToolExecutor,
 };
 pub use mcp::{
     CachedMcpSchema, McpClient, McpHttpClient, McpSchemaCache, McpServerConfig, McpTool,

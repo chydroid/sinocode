@@ -1003,7 +1003,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "todo_write",
-                "管理任务列表，追踪多步骤任务进度。",
+                "管理任务列表，追踪多步骤任务进度。参数为 todos 数组，每个元素是一条任务：content / status / priority。",
                 ToolCategory::ProjectManagement,
                 RiskLevel::Low,
             )
@@ -1013,6 +1013,7 @@ impl ToolRegistry {
                 "properties": {
                     "todos": {
                         "type": "array",
+                        "description": "任务条目数组（必填）。每条任务的字段写在这里的元素对象里，不要提到最外层。",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -1026,7 +1027,16 @@ impl ToolRegistry {
                     "merge": {"type": "boolean", "description": "合并到现有列表（默认 false=全量替换）"}
                 },
                 "required": ["todos"]
-            })),
+            }))
+            // v1.0.457：把 canonical 形态写进指南。
+            // 根因实测：工具清单里绝大多数工具都是扁平的（{file_path} / {command}），
+            // 模型会把这套写法外推到 todo_write，直接输出 {"content": ..., "status": ...}
+            // （历史会话 690 次调用中 16 次如此，全部以 `todos is a required property` 失败）。
+            // 执行器侧已能自动归一兜底，这里补示例是为了**从源头降低复发率**。
+            .with_usage_guidelines([
+                "必须写成 {\"todos\": [{\"content\": \"描述\", \"status\": \"pending\", \"priority\": \"high\"}]}：content/status/priority 是数组【元素】的字段",
+                "常见错误：把 content/status 直接写在最外层（缺 todos 包裹）；如需整批替换用 merge:false，追加或改单项用 merge:true",
+            ]),
         )?;
 
         self.register(

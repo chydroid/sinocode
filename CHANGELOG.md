@@ -1,3 +1,44 @@
+## [1.0.457] — 2026-10-12
+
+### 修复：todo_write 因参数被「拍平」而反复失败（`"todos" is a required property`）
+
+- **现象**：模型调用 `todo_write` 报「参数验证失败: "todos" is a required property」，
+  重试仍是同一个形态，可连续失败多次；偶尔表现为「工具成功但任务进度栏不动」。
+- **根因**：本工具的 schema 是**两层**结构 `{todos: [{content, status, priority}]}`，
+  而工具清单里绝大多数工具都是扁平的（`{file_path}` / `{command}` / `{pattern}`）。
+  模型会把扁平写法外推过来，直接输出 `{"content": "...", "status": "pending"}`，
+  少了 `todos` 包裹。
+  - 历史会话统计 **690 次调用：674 次形态正确、16 次被拍平**，全部失败于此；
+  - 次级原因：失败信息是**裸 JSON Schema 文案**，只说「缺 todos」、不说「长什么样」，
+    模型缺少自我纠正所需的信息，只能原样重试。
+
+- **修复**（三层，缺一不可）：
+  1. **形态归一**（治本）：新增 `normalize_todo_write_args`，在 `execute_inner` 顶部
+     ——**必须早于步骤 3.6 的 schema 校验**——把拍平形态还原成嵌套形态：
+     顶层含条目字段 → 包成单元素数组；顶层直接是数组/字符串 → 相应包装；
+     同时丢弃 `integrations`、`edits` 这类模型串进来的无关键，并保留 `merge` 语义。
+     识别不了（如 `{}`、`{"intent": ...}`）则维持原样，照旧报错。
+  2. **错误文案自解释**：校验失败时追加 canonical 形态示例，让模型一次就能改对。
+  3. **描述与指南补示例**：从源头降低拍平复发率。
+- **配套修复**：agent 侧 `sync_task_steps_from_todo_write` 同步做同样的归一——
+  否则「执行器归一成功、agent 拿原始参数」会导致**工具显示成功但进度栏不更新**，
+  Goal Gate 因读不到完成态而误拦。
+
+### 注意
+
+- 工具描述与指南有文字增补，属 Tier1 静态前缀的一次性变更（非每轮漂移），
+  升级后首个会话会有一次缓存重建，此后前缀保持稳定。
+- 本次改动**未**触及 Tier2 及其后的任何随运行态变化的内容，不影响既有缓存优化。
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo test -p cncoder-tools --lib` | 541 passed / 0 failed |
+| `cargo test -p cncoder-tools --lib todo_write` | 10 passed / 0 failed（含 6 项新增） |
+| `cargo test -p cncoder-core --lib todo_write` | 11 passed / 0 failed（含 1 项新增） |
+| 历史会话复算 | 16 个真实拍平样本可由归一逻辑全部覆盖 |
+
 ## [1.0.456] — 2026-10-11
 
 ### 修复：检查更新永远提示「已是最新」（release 列表翻页拉全）

@@ -8344,6 +8344,14 @@ impl AgentLoop {
     /// 确保进度条实时反映任务状态变化。此前仅依赖模型输出 `[task-step]` 标记，
     /// 模型调用 todo_write 后不再输出标记时进度条会停滞不更新。
     async fn sync_task_steps_from_todo_write(&mut self, args: &serde_json::Value) {
+        // v1.0.457：这里拿到的是 agent 侧自己解析的原始参数，未经执行器的形态归一。
+        // 模型把条目字段拍平到顶层时（{"content": ..., "status": ...}），
+        // 执行器会归一后成功执行，但本函数若不做同样的归一，任务进度栏就
+        // 永远同步不到 —— 表现为「工具显示成功、进度栏不动」。
+        // 归一函数对已含 todos 的参数返回 None，重复调用安全。
+        let canonical_args = cncoder_tools::normalize_todo_write_args(args);
+        let args: &serde_json::Value = canonical_args.as_ref().unwrap_or(args);
+
         let Some(todos) = args.get("todos").and_then(|v| v.as_array()) else {
             return;
         };
@@ -30379,6 +30387,41 @@ mod tests {
         let timeout =
             tokio::time::timeout(std::time::Duration::from_millis(100), event_rx.recv()).await;
         assert!(timeout.is_err(), "空 todos 不应触发 TaskSteps 事件");
+    }
+
+    /// v1.0.457 回归：模型把 todo_write 参数**拍平**时，任务进度栏也必须同步。
+    ///
+    /// # 这条在防什么
+    ///
+    /// 执行器侧已会把 `{"content": ..., "status": ...}` 归一后成功执行，
+    /// 但 `sync_task_steps_from_todo_write` 读的是 agent 侧自己解析的**原始**参数。
+    /// 若不同步归一，现象就是「工具回执显示成功、任务进度栏纹丝不动」——
+    /// 最终 Goal Gate 因读不到完成态而反复误拦。
+    #[tokio::test]
+    async fn test_todo_write_flattened_args_still_syncs_progress() {
+        let provider = MockProvider::new_with_text_response("任务完成");
+        let mut agent = create_test_agent(provider);
+        let mut event_rx = agent.subscribe().unwrap();
+
+        agent
+            .sync_task_steps_from_todo_write(&serde_json::json!({
+                "content": "阅读 README",
+                "status": "in_progress",
+                "priority": "high"
+            }))
+            .await;
+        let _ = event_rx.recv().await;
+
+        assert_eq!(
+            agent.state.task_step_statuses,
+            vec!["in_progress"],
+            "拍平参数必须同步到 task_step_statuses，否则进度栏与 Goal Gate 都读不到"
+        );
+        assert_eq!(
+            agent.extract_todo_write_status(),
+            (0, 1, 0, 1),
+            "拍平参数同样要被计入待办统计"
+        );
     }
 
     /// v1.0.442 回归：只改状态、不改描述时，`task_step_statuses` 也必须被提交。

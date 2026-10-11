@@ -1465,6 +1465,22 @@ impl ToolExecutor {
             let sanitized = sanitize_tool_name(tool_name);
             let tool_name: &str = sanitized.as_str();
 
+            // v1.0.457：todo_write 拍平参数归一。
+            //
+            // 必须在步骤 3.6 的 schema 校验【之前】生效——否则
+            // `{"content": ...}` 会先被 `required: ["todos"]` 拦下，
+            // 本归一永远捞不到执行机会（详见 `normalize_todo_write_args` 注释里的
+            // 「为什么它不是死代码」）。位置与改写写法沿用上方的 `legacy_search_args`。
+            let normalized_todo_args: Option<serde_json::Value> = if tool_name == "todo_write" {
+                normalize_todo_write_args(args)
+            } else {
+                None
+            };
+            let args: &serde_json::Value = match &normalized_todo_args {
+                Some(v) => v,
+                None => args,
+            };
+
             // 在调用任何工具前检查 cancellation_token
             // 避免每个工具重复实现入口检查。取消语义：返回 Ok(failure) 而非 Err，
             // 让 Agent 层能继续处理（与现有 run_command/run_python 等入口检查保持一致）
@@ -1692,9 +1708,15 @@ impl ToolExecutor {
                 let validation_result =
                     self.schema_validator
                         .validate_params(tool_name, &tool.parameters, args);
-                if let Some(error_msgs) =
+                if let Some(base_msgs) =
                     crate::validation::SchemaValidator::format_errors(tool_name, &validation_result)
                 {
+                    // v1.0.457：裸 schema 文案不足以让模型改对，补一段该工具的
+                    // canonical 形态示例（未提供示例的工具维持原行为）。
+                    let error_msgs = match arg_shape_hint(tool_name) {
+                        Some(hint) => format!("{}\n{}", base_msgs, hint),
+                        None => base_msgs,
+                    };
                     if is_mcp_tool {
                         // MCP 工具：可恢复参数错误，让模型修正后重试（不带 checkpoint/undo 副作用）
                         return Err(ToolError::InvalidArguments {
@@ -11423,6 +11445,114 @@ async fn execute_list_sessions(
     ))
 }
 
+/// v1.0.457：把模型「拍平」的 todo_write 参数还原成 schema 要求的嵌套形态。
+///
+/// # 真实会话证据
+///
+/// `todo_write` 的 schema 是**两层**：`{todos: [{content, status, priority}]}`。
+/// 但工具清单里绝大多数工具都是扁平的（`{file_path}`、`{command}`、`{pattern}`），
+/// 模型会把这套写法外推过来，直接输出
+/// `{"content": "读 README", "status": "pending", "priority": "high"}`。
+/// 历史会话统计 690 次调用：674 次形态正确、**16 次被拍平**，
+/// 全部以 `"todos" is a required property` 失败。
+///
+/// # 为什么放在这里（以及为什么它不是死代码）
+///
+/// `execute_todo_write` 里曾有过同类「缺参兜底校验」，后来被删除了 —— 那是
+/// **死代码**：步骤 3.6 的 schema 校验在到达工具函数之前就已把缺参拦下。
+/// 本函数必须在 **schema 校验之前**调用（`execute_inner` 顶部，与
+/// `legacy_search_args` 同一位置），否则会重蹈覆辙，成为永不执行的装饰。
+///
+/// # 返回值
+/// - `Some(v)`：识别为拍平形态并完成归一，调用方应改用 `v`；
+/// - `None`：无法识别（如 `{}`、`{"intent": "查看进度"}`），保持原参数不变，
+///   由上层照旧报错并附形态示例引导模型修正。
+///
+/// # 幂等性
+/// 已含 `todos` 的参数直接返回 `None`（不改写），因此重复调用安全 ——
+/// agent 侧（`sync_task_steps_from_todo_write`）与执行器入口都会调用它。
+pub fn normalize_todo_write_args(args: &serde_json::Value) -> Option<serde_json::Value> {
+    // 已是规范形态 → 原样返回 None，避免二次改写破坏 merge 语义。
+    if args.get("todos").is_some() {
+        return None;
+    }
+
+    // 条目级字段：只有它们会被收进 todos 元素，其余顶层键视为模型串出来的无关键
+    // （实测出现 `integrations`、`edits` —— 模型把别的工具参数混了进来）。
+    const ITEM_FIELDS: [&str; 4] = ["content", "description", "status", "priority"];
+
+    // 候选条目：
+    // - 顶层直接是数组 → 模型把 todos 数组本身当成了参数体；
+    // - 顶层是对象 → 模型把「一条任务」当成了参数体（最常见）。
+    let candidates: Vec<&serde_json::Value> = if let Some(arr) = args.as_array() {
+        arr.iter().collect()
+    } else if let Some(obj) = args.as_object() {
+        if !ITEM_FIELDS.iter().any(|k| obj.contains_key(*k)) {
+            return None;
+        }
+        vec![args]
+    } else {
+        return None;
+    };
+
+    let mut items = Vec::new();
+    for raw in candidates {
+        let item = match raw {
+            serde_json::Value::Object(map) => {
+                let mut item = serde_json::Map::new();
+                for key in ITEM_FIELDS {
+                    if let Some(v) = map.get(key) {
+                        item.insert(key.to_string(), v.clone());
+                    }
+                }
+                if item.is_empty() {
+                    continue;
+                }
+                serde_json::Value::Object(item)
+            }
+            // 元素是裸字符串：当作任务描述（content）
+            serde_json::Value::String(s) => {
+                let mut item = serde_json::Map::new();
+                item.insert(
+                    "content".to_string(),
+                    serde_json::Value::String(s.clone()),
+                );
+                serde_json::Value::Object(item)
+            }
+            _ => continue,
+        };
+        items.push(item);
+    }
+    if items.is_empty() {
+        return None;
+    }
+
+    let mut normalized = serde_json::Map::new();
+    normalized.insert("todos".to_string(), serde_json::Value::Array(items));
+    // merge 是顶层语义（全量替换/增量合并），与条目内容无关，必须保留原值。
+    if let Some(merge) = args.as_object().and_then(|o| o.get("merge")) {
+        normalized.insert("merge".to_string(), merge.clone());
+    }
+    Some(serde_json::Value::Object(normalized))
+}
+
+/// v1.0.457：参数校验失败时附带的「正确形态」示例。
+///
+/// 裸 JSON Schema 文案（`"todos" is a required property`）只说「缺什么」，
+/// 不说「长什么样」。实测模型拿到裸文案后会**原样重试同一个拍平形态**，
+/// 连续失败多次才猜对。这里把 canonical 形态写出来，让它一次就能改对。
+///
+/// 目前只对历史上高频写错的工具提供；返回 `None` 表示维持原行为。
+fn arg_shape_hint(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "todo_write" => Some(
+            "正确形态: {\"todos\": [{\"content\": \"任务描述\", \"status\": \"pending\", \"priority\": \"high\"}], \"merge\": false}\n\
+             注意: content / status / priority 必须写在 todos 数组的【元素对象】里，不能直接放在最外层。",
+        ),
+        _ => None,
+    }
+}
+
 async fn execute_todo_write(
     args: &serde_json::Value,
     _context: &ToolContext,
@@ -18049,6 +18179,143 @@ async fn offset_beyond_eof_does_not_lie() {
             .await
             .unwrap();
         assert!(r.success, "空数组是合法的「清空列表」，不应报错");
+    }
+
+    // =========================================================================
+    // v1.0.457：todo_write「拍平参数」形态归一
+    // =========================================================================
+    //
+    // # 背景（真实会话，非臆想）
+    //
+    // 模型习惯把 `{"content": "读 README", "status": "pending"}` 直接写在顶层，
+    // 而 schema 要求 `{todos: [{...}]}`。历史会话 690 次调用里 16 次拍平，
+    // 全部失败于 `"todos" is a required property`；模型看到裸 schema 文案后
+    // 常原样重试同一错误形态。这组测试锁定「无论模型写扁还是写嵌套，都不该失败」。
+
+    fn todo_write_executor() -> ToolExecutor {
+        ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(std::path::Path::new(".")),
+        )
+    }
+
+    /// 拍平的**单条**任务必须被接受（这是最常见的一种，占比最高）
+    #[tokio::test]
+    async fn todo_write_accepts_flattened_single_item() {
+        let ex = todo_write_executor();
+        let r = ex
+            .execute(
+                "todo_write",
+                &serde_json::json!({
+                    "content": "阅读 README 与主入口",
+                    "priority": "high",
+                    "status": "pending"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(r.success, "拍平条目必须被归一接受，实际错误: {:?}", r.error);
+        let c = r.content.unwrap_or_default();
+        assert!(c.contains("阅读 README 与主入口"), "条目内容须回显，实际: {}", c);
+        // status=pending → "[ ]"，priority=high → "!"
+        assert!(c.contains("[ ]"), "status 必须参与渲染，实际: {}", c);
+        assert!(c.contains("!"), "priority 必须参与渲染，实际: {}", c);
+    }
+
+    /// 模型把别的工具参数串进来的情况（实测 `integrations` / `edits`）：
+    /// 无关键必须被丢弃，条目字段必须被保留
+    #[tokio::test]
+    async fn todo_write_flattened_with_stray_keys_keeps_only_item_fields() {
+        let ex = todo_write_executor();
+        let r = ex
+            .execute(
+                "todo_write",
+                &serde_json::json!({
+                    "integrations": "[],",
+                    "priority": "high",
+                    "status": "pending",
+                    "content": "P0: 移除内联样式"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(r.success, "含无关顶层键也应成功，实际错误: {:?}", r.error);
+        let c = r.content.unwrap_or_default();
+        assert!(c.contains("P0: 移除内联样式"), "实际: {}", c);
+        // 恰好一条：无关键被丢弃，不会污染成多分之一的多条任务
+        assert_eq!(c.matches("[ ]").count(), 1, "应只有一条任务，实际: {}", c);
+    }
+
+    /// 顶层直接给数组（模型把 todos 数组本身当参数体）也要接受
+    #[tokio::test]
+    async fn todo_write_accepts_bare_array_at_top_level() {
+        let ex = todo_write_executor();
+        let r = ex
+            .execute("todo_write", &serde_json::json!([{"content": "任务A"}, "任务B"]))
+            .await
+            .unwrap();
+        assert!(r.success, "裸数组应被归一，实际错误: {:?}", r.error);
+        let c = r.content.unwrap_or_default();
+        assert!(c.contains("任务A") && c.contains("任务B"), "实际: {}", c);
+    }
+
+    /// merge 语义必须被保留（顶层 merge 不能随归一丢失）
+    #[test]
+    fn normalize_todo_write_preserves_merge_flag() {
+        let v = super::normalize_todo_write_args(&serde_json::json!({
+            "content": "某任务",
+            "merge": true
+        }))
+        .expect("含条目字段应可归一");
+        assert_eq!(v.get("merge").and_then(|x| x.as_bool()), Some(true));
+        assert!(v.get("todos").is_some());
+    }
+
+    /// 幂等性：已含 todos 的参数不得被二次改写（否则 merge 语义会被破坏）
+    #[test]
+    fn normalize_todo_write_is_idempotent() {
+        let canonical = serde_json::json!({"todos": [{"content": "任务A"}], "merge": true});
+        assert!(
+            super::normalize_todo_write_args(&canonical).is_none(),
+            "规范形态必须返回 None（避免重复改写）"
+        );
+    }
+
+    /// 无法识别的形态必须保持原样（交给上层报错 + 形态示例），不得凭空捏造任务
+    #[test]
+    fn normalize_todo_write_leaves_unrecognized_args_alone() {
+        for unrecognized in [
+            serde_json::json!({}),
+            serde_json::json!({"intent": "查看并更新任务进度"}),
+            serde_json::json!({"foo": 1}),
+        ] {
+            assert!(
+                super::normalize_todo_write_args(&unrecognized).is_none(),
+                "无法识别的形态必须返回 None: {:?}",
+                unrecognized
+            );
+        }
+    }
+
+    /// 无从归一时的失败信息必须带「正确形态」示例
+    ///
+    /// # 这条在防什么
+    /// 裸 JSON Schema 文案 `"todos" is a required property` 只说缺什么、不说长什么样，
+    /// 实测模型会原样重试同一错误形态。去掉示例 = 退回无限重试。
+    #[tokio::test]
+    async fn todo_write_failure_message_includes_shape_example() {
+        let ex = todo_write_executor();
+        let r = ex
+            .execute("todo_write", &serde_json::json!({"intent": "查看进度"}))
+            .await
+            .unwrap();
+        assert!(!r.success, "无法识别的形态仍必须失败");
+        let err = r.error.unwrap_or_default();
+        assert!(
+            err.contains("todos") && err.contains("正确形态"),
+            "失败信息必须给出正确形态示例，否则模型无法一次改对。实际: {}",
+            err
+        );
     }
 
     /// 后台进程管理**内部接口**必须优雅拒绝非法 ID 而不是崩溃（v1.0.439）
