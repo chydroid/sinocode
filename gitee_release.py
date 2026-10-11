@@ -72,36 +72,37 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-本版修复一个静默功能回归（仓库地图恒空），并把「任务完成后自动折叠执行过程」恢复为默认开启，同时为折叠条新增快捷键与悬停提示。
+本版撤回 v1.0.454 的「静态仓库地图注入」，修复其引入的每轮遍历开销与 Tier2 前缀缓存击穿问题；项目结构探索回归 `list_directory` 按需完成。
 
-### 一、修复：`<repo_map>` 系统提示段自 v1.0.388 起恒为空
+### 一、v1.0.454 方案复查发现两个实锤缺陷
 
-- **根因**：CodeGraph 整体下线时，`set_repo_map_summary` 的唯一生产方（索引/自动同步桩）被一并删除，
-  而 `<repo_map>` 注入管线（Tier2 半动态段）完好保留——生产方没了、消费方还在，
-  模型从此收不到项目结构概览。
-- **修复**：新增轻量目录树生成器（有界遍历：深度 5 / 条目 400 / 字符 6000 三重上限，
-  忽略 node_modules / target / .git 等噪音目录），会话初始化时生成一次注入，
-  帮助模型「先定位再 read_file」。会话内稳定，不影响 Tier1 前缀缓存。
+- **频率错误**：`set_project_root` 在 GUI 位于 `send_message` 内，**每条用户消息都会执行**
+  目录树遍历，并非"会话初始化一次"；非编码会话也无条件承担约 2k token 的静态注入。
+- **缓存击穿**：agent 执行任务会不断增删文件 → 每轮重新生成的目录树内容漂移 →
+  Tier2 `<repo_map>` 段变化 → **自 Tier2 起的前缀缓存被系统性失效**，
+  直接抵消此前多层缓存优化成果。
 
-### 二、「任务完成后自动折叠」恢复默认开启
+### 二、有界静态快照本身是最差中间态
 
-- 排查确认折叠链路完好无损，仅因设置项默认关闭导致感知「逻辑没了」。
-- 默认改为开启：任务完成后本轮工具调用等过程自动折叠，只留完成总结，点折叠条可随时展开
-  （设置 → 外观可关闭）。
+- 不完整：深度/条目截断必然漏掉树叉，且截断语义模型不可感知，易把「地图里没有」幻觉成「项目里不存在」；
+- 不可追问：模型无法对感兴趣子目录再查询，快照随时间过期。
 
-### 三、折叠体验增强
+### 三、修复方式
 
-- 折叠条新增鼠标悬停 tooltip（含快捷键说明）。
-- 新增全局快捷键 **Ctrl+.**（Mac 为 Cmd+.）：一键切换全部折叠条——有展开的就全收起，
-  否则全展开；输入框聚焦时不触发。
+- 彻底移除 `repo_map_summary` 静态管线（`context.rs` 206 行纯删除、零新增）；
+- 结构探索回归 `list_directory`（`recursive=true` 自动剪枝 node_modules/target/.git 等
+  依赖/构建目录 + 深度上限 + 1500 条截断 + 定向搜索指引）按需完成：结果只在实际调用时
+  进历史，零每轮成本、零缓存影响、永远新鲜、可对子目录追问；
+- 强化 `list_directory` 工具描述与指南（静态文本，Tier1 稳定）。
 
 ### 验证
 
 | 项 | 结果 |
 | --- | --- |
-| `cargo check -p cncoder-core --lib` | 通过 |
-| `cargo test -p cncoder-core --lib generate_repo_map_summary` | 2 passed / 0 failed |
-| 前端 `tsc --noEmit` | 零错误 |
+| `cargo check -p cncoder-core -p cncoder-tools` | 通过 |
+| `cargo test -p cncoder-core --lib` | 2028 passed / 0 failed |
+| `cargo test -p cncoder-core --test integration` | 59 passed / 0 failed |
+| `cargo test -p cncoder-tools --lib` | 533 passed / 0 failed |
 """
 
 

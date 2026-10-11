@@ -1,3 +1,40 @@
+## [1.0.455] — 2026-10-11
+
+### 修复：撤回 v1.0.454 静态 repo_map 注入，结构探索回归 list_directory 按需完成
+
+#### 一、v1.0.454 方案复查发现两个实锤缺陷
+
+- **频率错误**：`set_project_root` 在 GUI 位于 `send_message` 内，**每条用户消息都会执行**
+  目录树遍历，并非"会话初始化一次"；非编码会话也无条件承担约 2k token 的静态注入。
+- **缓存击穿**：agent 执行任务会不断增删文件 → 每轮重新生成的目录树内容漂移 →
+  Tier2 `<repo_map>` 段变化 → **自 Tier2 起的前缀缓存被系统性失效**，
+  直接抵消 v1.0.437 以来的多层缓存优化成果。
+
+#### 二、有界静态快照本身是最差中间态
+
+- 不完整：深度/条目截断必然漏掉树叉，且截断语义模型不可感知，易把「地图里没有」
+  幻觉成「项目里不存在」；
+- 不可追问：模型无法对感兴趣子目录再查询，快照随时间过期。
+
+#### 三、修复方式
+
+- 彻底移除 `repo_map_summary` 静态管线（字段 / setter / 三处注入 / clear /
+  生成器 / 2 条单测），`context.rs` 206 行纯删除、零新增；
+- 结构探索回归 `list_directory`（`recursive=true` 自 v1.0.410 已带统一忽略名单剪枝 +
+  深度上限 + 1500 条截断 + 定向搜索指引）按需完成：结果只在实际调用时进历史，
+  零每轮成本、零缓存影响、永远新鲜、可对子目录追问；
+- 强化 `list_directory` 工具描述与指南（静态文本，Tier1 稳定）：
+  「了解项目整体结构直接 recursive=true」。
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo check -p cncoder-core -p cncoder-tools` | 通过 |
+| `cargo test -p cncoder-core --lib` | 2028 passed / 0 failed |
+| `cargo test -p cncoder-core --test integration` | 59 passed / 0 failed |
+| `cargo test -p cncoder-tools --lib` | 533 passed / 0 failed |
+
 ## [1.0.454] — 2026-10-11
 
 ### 修复：仓库地图恒空（静默功能回归）· 任务过程自动折叠恢复默认开启 + 快捷键
