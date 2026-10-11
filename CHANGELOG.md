@@ -19,6 +19,7 @@
 | 项 | 结果 |
 | --- | --- |
 | `cargo test -p cncoder-gui --lib update` | 6 passed / 0 failed |
+| `cargo test -p cncoder-tools --lib validation` | 14 passed / 0 failed |
 | 真实 API 验证 | `/releases?per_page=100` 单页返回全部 22 个（含 v1.0.455） |
 
 ## [1.0.455] — 2026-10-11
@@ -48,6 +49,8 @@
   零每轮成本、零缓存影响、永远新鲜、可对子目录追问；
 - 强化 `list_directory` 工具描述与指南（静态文本，Tier1 稳定）：
   「了解项目整体结构直接 recursive=true」。
+- 顺带修复：工具参数校验失败时缺失 required 属性会渲染出孤立冒号
+  （「参数校验失败: : "todos" is a required property」），路径为空时省略前缀。
 
 ### 验证
 

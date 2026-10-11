@@ -219,7 +219,16 @@ impl SchemaValidator {
         let errors = result.errors()?;
         let lines: Vec<String> = errors
             .iter()
-            .map(|e| format!("{}: {}", e.instance_path, e.message))
+            .map(|e| {
+                // v1.0.456：缺失 required 属性时 instance_path 为空（错误定位在根上），
+                // 旧写法渲染成「: "todos" is a required property」的孤立冒号。
+                // 路径为空时省略前缀，只留 message。
+                if e.instance_path.trim().is_empty() {
+                    e.message.clone()
+                } else {
+                    format!("{}: {}", e.instance_path, e.message)
+                }
+            })
             .collect();
         Some(format!(
             "工具 '{}' 参数校验失败:\n{}",
@@ -413,5 +422,25 @@ mod tests {
         let text = SchemaValidator::format_errors("read_file", &result).unwrap();
         assert!(text.contains("read_file"));
         assert!(text.contains("参数校验失败"));
+    }
+
+    /// 回归（v1.0.456 实测）：缺失 required 属性时 instance_path 为空，
+    /// 旧写法渲染成「: "todos" is a required property」的孤立冒号，
+    /// 模型侧看到的是「参数校验失败: : ...」。路径为空时必须省略前缀。
+    #[test]
+    fn format_errors_omits_empty_instance_path() {
+        let v = SchemaValidator::new();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "todos": { "type": "array" } },
+            "required": ["todos"]
+        });
+        let result = v.validate_params("todo_write", &schema, &serde_json::json!({}));
+        let text = SchemaValidator::format_errors("todo_write", &result).unwrap();
+        assert!(
+            !text.contains(": :"),
+            "不得出现孤立冒号，实际: {text}"
+        );
+        assert!(text.contains("\"todos\" is a required property"));
     }
 }

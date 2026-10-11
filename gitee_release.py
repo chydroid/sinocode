@@ -87,6 +87,9 @@ RELEASE_BODY = """## CnCoder {tag}
 - 改为 `per_page=100` **翻页拉全**（页满才继续、尾页不满即停、最多 5 页防御性封顶），
   再交由 `pick_latest_release` 取最大版本号；
 - URL 构造拆出 `releases_page_url` 便于单测；
+- 强化 `list_directory` 工具描述与指南（静态文本，Tier1 稳定）；
+- 顺带修复：工具参数校验失败时缺失 required 属性渲染出孤立冒号
+  （「参数校验失败: : "todos" is a required property」→ 路径为空时省略前缀）；
 - 回归测试复刻真实仓库 22 个 release 的升序形态：旧切片必漏检、全量列表正确选出 v1.0.455。
 
 ### 三、升级指引（重要）
