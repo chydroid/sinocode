@@ -72,37 +72,35 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-本版撤回 v1.0.454 的「静态仓库地图注入」，修复其引入的每轮遍历开销与 Tier2 前缀缓存击穿问题；项目结构探索回归 `list_directory` 按需完成。
+本版修复「检查更新永远提示已是最新」：v1.0.453 及更早版本检测不到新版本更新的根因。
 
-### 一、v1.0.454 方案复查发现两个实锤缺陷
+### 一、现象与根因
 
-- **频率错误**：`set_project_root` 在 GUI 位于 `send_message` 内，**每条用户消息都会执行**
-  目录树遍历，并非"会话初始化一次"；非编码会话也无条件承担约 2k token 的静态注入。
-- **缓存击穿**：agent 执行任务会不断增删文件 → 每轮重新生成的目录树内容漂移 →
-  Tier2 `<repo_map>` 段变化 → **自 Tier2 起的前缀缓存被系统性失效**，
-  直接抵消此前多层缓存优化成果。
+- **现象**：v1.0.453 检测不到 v1.0.454 / v1.0.455 的更新。
+- **根因**：Gitee `GET /releases` 按创建时间**升序**返回（最新在列表尾部），客户端固定
+  `per_page=20` 只拉第 1 页。仓库 release 总数达 22 个后，第 1 页只含最旧的
+  v1.0.430~v1.0.453，「取版本号最高者」逻辑再正确也只能在残缺列表里选——
+  选出的最高版本 ≤ 当前版本 → 永远「已是最新」。
 
-### 二、有界静态快照本身是最差中间态
+### 二、修复
 
-- 不完整：深度/条目截断必然漏掉树叉，且截断语义模型不可感知，易把「地图里没有」幻觉成「项目里不存在」；
-- 不可追问：模型无法对感兴趣子目录再查询，快照随时间过期。
+- 改为 `per_page=100` **翻页拉全**（页满才继续、尾页不满即停、最多 5 页防御性封顶），
+  再交由 `pick_latest_release` 取最大版本号；
+- URL 构造拆出 `releases_page_url` 便于单测；
+- 回归测试复刻真实仓库 22 个 release 的升序形态：旧切片必漏检、全量列表正确选出 v1.0.455。
 
-### 三、修复方式
+### 三、升级指引（重要）
 
-- 彻底移除 `repo_map_summary` 静态管线（`context.rs` 206 行纯删除、零新增）；
-- 结构探索回归 `list_directory`（`recursive=true` 自动剪枝 node_modules/target/.git 等
-  依赖/构建目录 + 深度上限 + 1500 条截断 + 定向搜索指引）按需完成：结果只在实际调用时
-  进历史，零每轮成本、零缓存影响、永远新鲜、可对子目录追问；
-- 强化 `list_directory` 工具描述与指南（静态文本，Tier1 稳定）。
+本修复随 v1.0.456 发布。仍在 453 及更早版本上的用户，因旧客户端自身缺陷
+**无法通过自动更新发现新版本**，请从本页手动下载安装包安装一次 v1.0.456
+（此后自动更新恢复正常）。
 
 ### 验证
 
 | 项 | 结果 |
 | --- | --- |
-| `cargo check -p cncoder-core -p cncoder-tools` | 通过 |
-| `cargo test -p cncoder-core --lib` | 2028 passed / 0 failed |
-| `cargo test -p cncoder-core --test integration` | 59 passed / 0 failed |
-| `cargo test -p cncoder-tools --lib` | 533 passed / 0 failed |
+| `cargo test -p cncoder-gui --lib update` | 6 passed / 0 failed |
+| 真实 API 验证 | `/releases?per_page=100` 单页返回全部 22 个（含 v1.0.455） |
 """
 
 
