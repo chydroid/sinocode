@@ -1,3 +1,38 @@
+## [1.0.454] — 2026-10-11
+
+### 修复：仓库地图恒空（静默功能回归）· 任务过程自动折叠恢复默认开启 + 快捷键
+
+#### 一、`<repo_map>` 系统提示段自 v1.0.388 起恒为空
+
+- 根因：CodeGraph 整体下线（v1.0.388）时，`PromptBuilder::set_repo_map_summary` 的唯一生产方
+  （索引/自动同步桩）被一并删除，而 `<repo_map>` 注入管线（Tier2 半动态段）完好保留——
+  生产方没了、消费方还在，模型从此收不到项目结构概览。
+- 修复：`context.rs` 新增轻量目录树生成器 `generate_repo_map_summary()`（有界遍历：
+  深度 5 / 条目 400 / 字符 6000 三重上限，忽略 node_modules / target / .git 等噪音目录），
+  `set_project_root()` 会话初始化时生成一次注入，帮助模型「先定位再 read_file」。
+  会话内稳定，不影响 Tier1 前缀缓存。新增 2 条单测。
+
+#### 二、「任务完成后自动折叠」恢复默认开启
+
+- 排查确认折叠链路（config → Layout → ChatPanel → collapseCompletedProcesses → 折叠条）
+  完好无损，仅因设置项 `collapse_completed_process` 默认 `false` 导致感知「逻辑没了」。
+- 默认改为开启：任务完成后本轮工具调用等过程自动折叠，只留完成总结，点折叠条可展开
+  （设置 → 外观可关闭）。
+
+#### 三、折叠体验增强
+
+- 折叠条新增鼠标悬停 tooltip（含快捷键说明）。
+- 新增全局快捷键 **Ctrl+.**（Mac 为 Cmd+.）：一键切换全部折叠条——有展开的就全收起，
+  否则全展开；输入框聚焦时不触发。
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo check -p cncoder-core --lib` | 通过 |
+| `cargo test -p cncoder-core --lib generate_repo_map_summary` | 2 passed / 0 failed |
+| 前端 `tsc --noEmit` | 零错误 |
+
 ## [1.0.453] — 2026-10-11
 
 ### 修复：Gate 自愈阶段冗余黄字移除，放弃边界诚实提示一次
