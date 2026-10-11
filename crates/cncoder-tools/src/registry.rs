@@ -1041,13 +1041,13 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "目录路径（可省略，默认项目根目录）"},
-                    "recursive": {"type": "boolean", "description": "递归子目录（默认 false，大项目慎用）", "default": false}
+                    "recursive": {"type": "boolean", "description": "递归子目录（默认 false）。递归时自动剪枝 node_modules/target/.git 等依赖/构建目录，超 1500 项截断并提示——了解项目整体结构直接 recursive=true，无需逐层展开", "default": false}
                 },
                 "required": []
             }))
-            .with_system_prompt_snippet("列出目录文件/子目录；了解项目结构的入口")
+            .with_system_prompt_snippet("列出目录文件/子目录；recursive=true 一次拿到项目结构骨架（自动忽略依赖/构建目录）")
             .with_usage_guidelines([
-                "先列顶层再逐层深入；定位文件优先用 search_files"
+                "了解项目整体结构用 recursive=true；定位具体文件优先用 search_files"
             ]),
         )?;
 

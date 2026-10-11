@@ -37,140 +37,6 @@ use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
 
 // =============================================================================
-// 仓库符号地图（轻量项目目录树快照）
-// -----------------------------------------------------------------------------
-// v1.0.454：CodeGraph 下线（v1.0.388）后，set_repo_map_summary 失去了唯一的生产方，
-// 导致系统提示词里的 <repo_map> 段恒为空——一个"静默失效"的功能回归。
-// 这里提供一个零依赖的轻量替代：在会话开始时对工程根目录做一次有界的目录树遍历，
-// 生成结构快照注入 Tier2 段，帮助模型"先定位再 read_file"。
-// =============================================================================
-
-/// 生成仓库符号地图时被跳过的目录（依赖/构建/缓存/工具链等噪音目录）
-const REPO_MAP_IGNORE_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    "out",
-    ".cncoder",
-    ".workbuddy",
-    "vendor",
-    "__pycache__",
-    ".venv",
-    "venv",
-    ".idea",
-    ".vscode",
-    ".next",
-    ".cache",
-    ".turbo",
-    ".svelte-kit",
-    ".output",
-    "bin",
-    "obj",
-    "coverage",
-    ".rustup",
-    ".cargo",
-    "tmp",
-    "temp",
-];
-
-/// 目录树最大深度（超过此深度的子目录不再展开，避免巨型工程刷屏）
-const MAX_REPO_MAP_DEPTH: usize = 5;
-/// 目录树最多列出的条目数（文件+目录合计），超出后截断
-const MAX_REPO_MAP_ENTRIES: usize = 400;
-/// 生成文本的最大字符数，超出后截断并标注
-const MAX_REPO_MAP_CHARS: usize = 6000;
-
-/// 生成仓库符号地图摘要（项目目录树快照），用于注入系统提示 `<repo_map>` 段。
-///
-/// 设计约束：
-/// - **有界遍历**：受深度/条目数/字符数三重上限约束，即使面对超大工程也不会卡死或撑爆上下文；
-/// - **稳定可缓存**：仅在会话开始时生成一次，会话内不变，落入 Tier2 半动态段，不影响 Tier1 前缀缓存；
-/// - **零外部依赖**：不依赖已下线的 CodeGraph，纯文件系统遍历。
-///
-/// 返回 `None` 表示目录不可访问（如根目录不存在），调用方应跳过注入而非报错。
-pub fn generate_repo_map_summary(root: &Path) -> Option<String> {
-    if !root.is_dir() {
-        return None;
-    }
-    let root_name = root
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| root.to_string_lossy().to_string());
-
-    let mut out: Vec<String> = Vec::new();
-    out.push(format!("{}/", root_name));
-    let mut stats: usize = 0;
-    repo_map_tree_walk(root, "", 0, &mut out, &mut stats);
-
-    if out.is_empty() {
-        return None;
-    }
-    let mut text = out.join("\n");
-    if text.chars().count() > MAX_REPO_MAP_CHARS {
-        let truncated: String = text.chars().take(MAX_REPO_MAP_CHARS).collect();
-        text = format!("{}\n… (truncated)", truncated);
-    }
-    Some(text)
-}
-
-/// 递归遍历目录并追加树形行到 `out`。
-/// `prefix` 为当前层级的连接符前缀（由父级决定），`depth` 用于深度截断。
-fn repo_map_tree_walk(
-    dir: &Path,
-    prefix: &str,
-    depth: usize,
-    out: &mut Vec<String>,
-    stats: &mut usize,
-) {
-    if *stats >= MAX_REPO_MAP_ENTRIES {
-        out.push(format!("{}└── … (truncated)", prefix));
-        return;
-    }
-
-    // 收集并排序：目录优先，其次按名称（大小写不敏感）升序
-    let mut entries: Vec<(bool, String, PathBuf)> = Vec::new();
-    let rd = match std::fs::read_dir(dir) {
-        Ok(r) => r,
-        Err(_) => return,
-    };
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if REPO_MAP_IGNORE_DIRS.contains(&name.as_str()) {
-            continue;
-        }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        entries.push((is_dir, name, entry.path()));
-    }
-    entries.sort_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-    });
-
-    let n = entries.len();
-    for (i, (is_dir, name, path)) in entries.into_iter().enumerate() {
-        if *stats >= MAX_REPO_MAP_ENTRIES {
-            out.push(format!("{}└── … (truncated)", prefix));
-            return;
-        }
-        let last = i == n - 1;
-        let connector = if last { "└── " } else { "├── " };
-        let label = if is_dir {
-            format!("{}/", name)
-        } else {
-            name.clone()
-        };
-        out.push(format!("{}{}{}", prefix, connector, label));
-        *stats += 1;
-
-        if is_dir && depth < MAX_REPO_MAP_DEPTH {
-            let child_prefix = format!("{}{}", prefix, if last { "    " } else { "│   " });
-            repo_map_tree_walk(&path, &child_prefix, depth + 1, out, stats);
-        }
-    }
-}
-
-// =============================================================================
 // 压缩常量体系（借鉴 jcode `compaction-core::constants`）
 // =============================================================================
 // 统一管理上下文压缩相关的阈值和系数，便于全局调整和测试。
@@ -1167,9 +1033,6 @@ pub struct PromptBuilder {
     /// 项目目录（用于检测技术栈）
     project_dir: Option<PathBuf>,
 
-    /// 仓库符号地图摘要（可选，由 Agent Loop 在会话开始时生成）
-    repo_map_summary: String,
-
     /// 工具使用指南段落（Pi 式 promptSnippet + promptGuidelines 汇总，注入 Tier1）
     tools_prompt_section: String,
 }
@@ -1188,7 +1051,6 @@ impl PromptBuilder {
             skills_metadata: String::new(),
             active_rules: Vec::new(),
             project_dir: None,
-            repo_map_summary: String::new(),
             tools_prompt_section: String::new(),
         }
     }
@@ -1196,11 +1058,6 @@ impl PromptBuilder {
     /// 设置项目目录
     pub fn set_project_dir(&mut self, dir: PathBuf) {
         self.project_dir = Some(dir);
-    }
-
-    /// 设置仓库符号地图摘要（注入系统提示词，帮助 Agent 理解项目结构）
-    pub fn set_repo_map_summary(&mut self, summary: String) {
-        self.repo_map_summary = summary;
     }
 
     /// 设置工具使用指南段落（Pi 式 promptSnippet + promptGuidelines 汇总）
@@ -1606,14 +1463,6 @@ impl PromptBuilder {
             }
         }
 
-        // 仓库符号地图（帮助 Agent 快速理解项目结构）
-        if !self.repo_map_summary.is_empty() {
-            parts.push(format!(
-                "<repo_map>\n{}\n</repo_map>",
-                self.repo_map_summary
-            ));
-        }
-
         parts.join("\n\n")
     }
 
@@ -1639,7 +1488,6 @@ impl PromptBuilder {
     /// - 记忆/checkpoint/mission（高频更新）→ 放入 Tier3
     ///
     /// **Tier2 半动态中段**（偶尔变化，放入独立缓存断点）：
-    /// - 仓库符号地图（仅在重新索引时变化）
     /// - 目录指令（追加式增长，已探索路径段稳定）
     /// - 环境信息（OS/项目目录/会话日期，会话内稳定但与会话绑定）
     /// - 输出风格指令（会话配置，极少变化）
@@ -1719,14 +1567,6 @@ impl PromptBuilder {
         }
 
         // ===== Tier2 半动态中段（偶尔变化，独立缓存断点）=====
-        // 仓库符号地图：仅在重新索引时变化
-        if !self.repo_map_summary.is_empty() {
-            semi_parts.push(format!(
-                "<repo_map>\n{}\n</repo_map>",
-                self.repo_map_summary
-            ));
-        }
-
         // 目录指令：追加式增长，已探索路径段稳定
         for (dir, instructions) in &self.directory_instructions {
             semi_parts.push(format!(
@@ -1829,13 +1669,6 @@ impl PromptBuilder {
                 let mut dynamic_parts = Vec::new();
 
                 // ===== Tier2 半动态中段 =====
-                if !self.repo_map_summary.is_empty() {
-                    semi_parts.push(format!(
-                        "<repo_map>\n{}\n</repo_map>",
-                        self.repo_map_summary
-                    ));
-                }
-
                 for (dir, instructions) in &self.directory_instructions {
                     semi_parts.push(format!(
                         "<directory_instructions path=\"{}\">\n{}\n</directory_instructions>",
@@ -1988,7 +1821,6 @@ impl PromptBuilder {
         self.directory_instructions.clear();
         self.skills_metadata.clear();
         self.active_rules.clear();
-        self.repo_map_summary.clear();
         // 保留 project_dir，重置后仍需检测技术栈
     }
 
@@ -9980,43 +9812,5 @@ mod tests {
             assert_eq!((b, m), (0, 0), "第 {round} 轮仍发生压缩改写");
             assert_eq!(msgs[0].content.as_text(), frozen);
         }
-    }
-
-    /// 仓库符号地图：生成目录树、忽略噪音目录、目录优先排序。
-    #[test]
-    fn generate_repo_map_summary_basic_tree() {
-        let base = std::env::temp_dir().join(format!("cncoder_repo_map_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let _ = std::fs::create_dir_all(base.join("src"));
-        // 噪音目录：必须被忽略
-        let _ = std::fs::create_dir_all(base.join("node_modules/leftpad"));
-        std::fs::write(base.join("README.md"), b"hi").unwrap();
-        std::fs::write(base.join("src/main.rs"), b"fn main(){}").unwrap();
-        std::fs::write(base.join("Cargo.toml"), b"[package]").unwrap();
-
-        let map = generate_repo_map_summary(&base).expect("应生成地图");
-        // 首行为根目录（以 / 结尾）
-        assert!(map.lines().next().unwrap().ends_with('/'), "首行应为根目录");
-        // 真实文件/目录出现
-        assert!(map.contains("README.md"), "应包含 README.md");
-        assert!(map.contains("src/"), "应包含 src/ 目录");
-        assert!(map.contains("Cargo.toml"), "应包含 Cargo.toml");
-        // node_modules 必须被忽略
-        assert!(!map.contains("node_modules"), "必须忽略 node_modules");
-        // 目录优先于文件（src/ 应在 README.md 之前出现）
-        let src_pos = map.find("src/").unwrap();
-        let readme_pos = map.find("README.md").unwrap();
-        assert!(src_pos < readme_pos, "目录应优先于文件排序");
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// 不可访问的路径应返回 None，而非崩溃。
-    #[test]
-    fn generate_repo_map_summary_none_for_missing() {
-        let missing =
-            std::env::temp_dir().join(format!("cncoder_repo_map_missing_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&missing);
-        assert!(generate_repo_map_summary(&missing).is_none());
     }
 }
