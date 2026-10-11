@@ -3239,6 +3239,12 @@ pub struct AgentLoop {
     /// 停止提醒是否已注入（防止无限循环）
     stop_reminder_injected: bool,
 
+    /// v1.0.456：压缩摘要回显纠正是否已用过（每轮任务至多一次，防循环重试）。
+    /// 实测 bug：任务收尾轮恰逢上下文折叠时，模型输入以刚注入的
+    /// 「[历史消息摘要: …]」user 消息收尾，弱模型把摘要原文复述成"最终报告"，
+    /// 用户看到的不是报告而是压缩摘要（Done.output 实证）。
+    digest_echo_retry_used: bool,
+
     /// 当前用户轮次是否属于"宽泛可切分任务"（决定是否启用并行派发提醒，见 `run()`）
     ///
     /// 用户给出"全面细致地检查本项目"这类**单一但可切分**的宽泛任务时，仅靠系统提示词
@@ -4011,6 +4017,7 @@ impl AgentLoop {
             stream_rules: crate::stream_rules::StreamRuleEngine::new(),
             task_tree: crate::task_tree::TaskTree::new(),
             stop_reminder_injected: false,
+            digest_echo_retry_used: false,
             parallel_hint_applicable: false,
             parallel_hints_sent: 0,
             readonly_calls_without_parallel: 0,
@@ -9140,6 +9147,16 @@ impl AgentLoop {
         }
     }
 
+    /// v1.0.456：判定最终回复是否为「压缩摘要回显」（纯函数，便于单测）。
+    ///
+    /// 回显特征：正文以压缩摘要标记开头（规则折叠的 `[历史消息摘要` 或
+    /// LLM 压缩的 `[已压缩历史摘要]`）。命中即视为无效最终输出——摘要不是
+    /// 给用户的任务报告，直接展示等于让用户看到内部上下文管理产物。
+    fn is_compaction_digest_echo(text: &str) -> bool {
+        let t = text.trim_start();
+        t.starts_with("[历史消息摘要") || t.starts_with("[已压缩历史摘要]")
+    }
+
     /// 处理手动压缩（/compact）软中断。
     ///
     /// 取出队列中的 `ManualCompact` 中断，若存在则调用 `step_compact_with`
@@ -10258,6 +10275,22 @@ impl AgentLoop {
                             self.drain_steering_queue().await;
                             continue;
                         }
+                    }
+
+                    // v1.0.456：压缩摘要回显防线（与上方插话重入同一模式：注入
+                    // 纠正消息后 continue 重入主循环；digest_echo_retry_used 保证
+                    // 每轮任务至多重试一次，不会循环）。实测 Done.output 与
+                    // 会话末条 assistant 均为「[历史消息摘要: …]」原文——弱模型在
+                    // 收尾轮把刚折叠注入的摘要复述成了"最终报告"。
+                    if Self::is_compaction_digest_echo(&self.extract_final_response())
+                        && !self.digest_echo_retry_used
+                    {
+                        self.digest_echo_retry_used = true;
+                        warn!("最终回复是压缩摘要回显，注入纠正提示重入主循环重试一次");
+                        self.messages.push(ChatMessage::user(
+                            "<system-reminder>你上一条回复输出的是上下文压缩摘要的原文，而不是任务总结，这是无效回复。请基于你本次的实际工作（做了什么、修改/验证了哪些文件、结论与遗留问题）重新输出真正的任务总结；严禁复述任何以「[历史消息摘要」或「[已压缩历史摘要]」开头的段落。</system-reminder>".to_string(),
+                        ));
+                        continue;
                     }
 
                     // ── 收尾前等待后台任务（异步 tool result 的兜底）──────────
@@ -19356,9 +19389,47 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             summary.push_str("\n\n");
         }
 
-        // 2. 任务树状态（对标 MiMo-Code 的 tasks ledger）
-        let total_tasks = self.task_tree.total_count();
-        if total_tasks > 0 {
+        // 2. 任务进度：优先使用 todo_write 维护的实时清单（模型实际操作的状态）。
+        //    v1.0.456 实测：task_tree（持久化任务树）与实时清单是**两套独立状态**，
+        //    模型用 todo_write 全量重建清单后 task_tree 仍是旧数据（摘要报 8 项
+        //    /「2 项进行中」，实际清单 5 项全完成），模型被迫反复重建清单空转 4 轮。
+        //    实时清单非空时以它为准；为空（纯 task_* 工具流）时回退任务树。
+        if !self.state.task_steps.is_empty() {
+            let total = self.state.task_steps.len();
+            let completed = self
+                .state
+                .task_step_statuses
+                .iter()
+                .filter(|s| s.as_str() == "completed")
+                .count();
+            summary.push_str("## 任务进度（实时 todo 清单，权威来源）\n");
+            summary.push_str(&format!(
+                "- 总任务数: {}\n- 已完成: {}\n\n",
+                total, completed
+            ));
+            let mut incomplete: Vec<String> = Vec::new();
+            for (i, step) in self.state.task_steps.iter().enumerate() {
+                let st = self
+                    .state
+                    .task_step_statuses
+                    .get(i)
+                    .map(|s| s.as_str())
+                    .unwrap_or("pending");
+                if st != "completed" {
+                    incomplete.push(format!("- **{}** [{}]", step, st));
+                }
+            }
+            if !incomplete.is_empty() {
+                summary.push_str("### ⚠️ 未完成任务（必须继续执行）\n");
+                for line in incomplete.iter().take(10) {
+                    summary.push_str(line);
+                    summary.push('\n');
+                }
+                summary.push_str("\n以上任务尚未完成，你必须继续执行，不能结束任务。\n\n");
+            }
+        } else {
+            let total_tasks = self.task_tree.total_count();
+            if total_tasks > 0 {
             let completed_tasks = self.task_tree.completed_count();
             let rate = self.task_tree.completion_rate() * 100.0;
             summary.push_str("## 任务树状态（仅为进度参考）\n");
@@ -19388,6 +19459,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 summary.push_str("### ⚠️ 注意\n");
                 summary.push_str("所有子任务显示已完成，但请自行确认是否真正完成了所有工作。\n\n");
             }
+        }
         }
 
         // 3. 关键文件：从 tool_calls 中提取文件路径
