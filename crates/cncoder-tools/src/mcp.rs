@@ -360,6 +360,17 @@ impl StdioMcpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        // v1.0.457：Windows 下 CREATE_NO_WINDOW。
+        // MCP 服务器（如 npx/node 包装的 stdio server）多为控制台子系统程序，
+        // GUI（无自有控制台）spawn 它们时会闪现控制台窗口——会话启动/装载数个
+        // MCP server 时会连续闪窗。与 hooks.rs / checkpoint.rs 既有做法一致。
+        #[cfg(target_os = "windows")]
+        {
+            // tokio::process::Command 自带 creation_flags（Windows），无需 CommandExt
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
         // 设置环境变量，过滤动态链接器相关等危险变量
         for (key, value) in &self.config.env {
             if key.starts_with("LD_") || key.starts_with("DYLD_") {

@@ -1343,19 +1343,24 @@ fn ok_result(language: &str) -> ValidationResult {
 /// 大量误报成语法错误，反过来污染模型上下文。这里按 `Diff in` 识别并放行格式差异，
 /// 只保留真正的解析失败。
 fn run_syntax_probe(language: &str, file_path: &Path) -> Result<(), String> {
-    use std::process::Command;
-
+    // v1.0.457：改走 `command_no_window` 助手。
+    //
+    // 【会话实证 → 用户报告】GUI（Windows GUI 子系统，无自有控制台）每次编辑文件后
+    // 的语法探测会 spawn `rustfmt` / `python` / `node` —— 这些都是控制台子系统程序，
+    // 父进程没有控制台时 Windows 会**为它们新建一个控制台窗口**再销毁，
+    // 表现为「每次编辑闪现一个 CLI 窗口」。此前本文件明明已有 `command_no_window`
+    // 助手（顶部注释还写着「避免闪现控制台窗口」），但这三处是后加的，没走它。
     let mut cmd = match language {
         // rustfmt --check 内部执行完整 Rust 语法解析；非零退出码即语法错误。
         // 注意：--check 不修改文件，安全。
         "rust" => {
-            let mut c = Command::new("rustfmt");
+            let mut c = command_no_window("rustfmt");
             c.arg("--check").arg("--edition").arg("2021");
             c.arg(file_path);
             c
         }
         "python" => {
-            let mut c = Command::new(if cfg!(windows) { "python" } else { "python3" });
+            let mut c = command_no_window(if cfg!(windows) { "python" } else { "python3" });
             c.arg("-m").arg("py_compile").arg(file_path);
             c
         }
@@ -1363,7 +1368,7 @@ fn run_syntax_probe(language: &str, file_path: &Path) -> Result<(), String> {
             // node --check 只支持 .js；对 .mjs 用 --input-type 需要 stdin，
             // 这里统一走临时 .js 语义的默认解析，模块语法差异不影响
             // 「括号/引号不闭合」这类最高频的语法错误检出。
-            let mut c = Command::new("node");
+            let mut c = command_no_window("node");
             c.arg("--check").arg(file_path);
             c
         }

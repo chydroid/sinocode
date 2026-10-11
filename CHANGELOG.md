@@ -1,3 +1,35 @@
+## [1.0.458] — 2026-10-12
+
+### 修复：编辑文件时闪现 CLI 窗口（Windows）
+
+- **现象**：GUI 里每次编辑/写入文件都会快速闪现一个命令行窗口。
+- **根因**：v1.0.454 接线的「每次写入后语法校验」（`code_validation::run_syntax_probe`）
+  会 spawn `rustfmt` / `python -m py_compile` / `node --check` 做纯语法探测。这三个都是
+  **控制台子系统**程序，而 GUI 是 Windows GUI 子系统（无自有控制台）——父进程没有
+  控制台时，Windows 会为子进程**新建一个控制台再销毁**，表现为闪窗。
+  讽刺的是本文件顶部早就有 `command_no_window()` 助手（注释明写「避免闪现控制台窗口」），
+  但这三处是后加的，没走它。
+- **修复**：`run_syntax_probe` 三处改走 `command_no_window()`。
+- **同类排查（全库扫描所有 `Command::new` 站点）**，另修 2 处同病但不同触发路径的：
+  1. `subagent.rs` 派发 subagent-worker 子进程（每次派子代理都会闪窗）；
+  2. `mcp.rs` 启动 stdio MCP 服务器（会话启动时装载数个 MCP server 会连续闪窗）。
+  两处均为 tokio Command，Windows 下补 `CREATE_NO_WINDOW`（tokio 自带该方法，无需 CommandExt）。
+- **排查中排除的误报**：checkpoint/overnight/plugins/hooks/runtime 等处虽有相似的裸 spawn
+  观感，但逐一核实均已有 `creation_flags` / `setup_no_window` / 平台 cfg 分支防护；
+  `checkpoint.rs` 剩余几处在 `#[cfg(test)]` 内（控制台上下文，无闪窗问题）。
+
+### 缓存影响
+
+- 本次为纯进程创建标志变更，**不涉及任何 prompt / Tier1 / Tier2 内容**，缓存零影响。
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo test -p cncoder-core --lib code_validation` | 9 passed / 0 failed（含语法探测行为用例，确认重构未破坏语义） |
+| `cargo test -p cncoder-tools --lib mcp::` | 33 passed / 0 failed |
+| 全库 `Command::new` 站点扫描 | 除测试代码与 `#[cfg(not(windows))]` 分支外，GUI 可达路径全部带防闪窗标志 |
+
 ## [1.0.457] — 2026-10-12
 
 ### 修复：todo_write 因参数被「拍平」而反复失败（`"todos" is a required property`）

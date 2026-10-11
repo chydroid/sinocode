@@ -2100,6 +2100,17 @@ impl SubagentManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        // v1.0.457：Windows 下必须 CREATE_NO_WINDOW。
+        // GUI 是 Windows GUI 子系统（无自有控制台），spawn 控制台子系统 worker 时
+        // 系统会为其新建再销毁一个控制台 → 每次派子代理都闪现 CLI 窗口。
+        // 与 hooks.rs / checkpoint.rs 等既有做法保持一致。
+        #[cfg(target_os = "windows")]
+        {
+            // tokio::process::Command 自带 creation_flags（Windows），无需 CommandExt
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
         // ── 4. 启动子进程（纳入进程树隔离） ──
         let mut child = cncoder_tools::process_tree::spawn_with_process_tree(&mut cmd)
             .map_err(|e| CoreError::Internal(format!("启动 subagent-worker 失败: {}", e)))?;
