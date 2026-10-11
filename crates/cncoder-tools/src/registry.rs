@@ -43,6 +43,24 @@ pub struct ToolRegistry {
     /// （接受一次有意识的 prompt-cache miss）。
     deferred_generation: AtomicU64,
 
+    /// 会话中途上线的工具名（按上线顺序，去重）
+    ///
+    /// v1.0.454（输入缓存优化）：延迟工具装载、MCP 工具（含懒连接）注册时登记。
+    /// [`Self::visible_to_llm`] 把这些工具**追加在数组尾部**，基础工具按名排序，
+    /// 保证既有工具的相对位置在工具集增长时永不变——对按最长公共前缀匹配的
+    /// 自动前缀缓存（DeepSeek 等 OpenAI 协议），新工具上线只 miss 其自身 schema，
+    /// 而不是从插入点起把工具 schema 尾部 + 全部历史消息重算一遍。
+    late_arrivals: RwLock<Vec<String>>,
+
+    /// 已装载的延迟工具名（按装载顺序，去重）
+    ///
+    /// v1.0.454（输入缓存优化）：[`Self::deferred_catalog`] 生成 Tier1「延迟工具索引」
+    /// 时，把已装载的工具**保留在索引里**（append-only）。若装载后从索引摘除该行，
+    /// Tier1 前缀字节变化——而 Tier1 位于请求最前端，从那里起全部缓存作废，
+    /// 是最贵的失效点。工具装载后本就有完整 schema 进 `tools` 数组，
+    /// 索引里多留一行「名字+用途」是无害冗余，换来前缀字节稳定。
+    activated_deferred: RwLock<Vec<String>>,
+
     /// 分类索引（分类 → 工具名称列表）
     category_index: RwLock<HashMap<ToolCategory, Vec<String>>>,
 }
@@ -54,7 +72,36 @@ impl ToolRegistry {
             tools: RwLock::new(HashMap::new()),
             deferred: RwLock::new(HashMap::new()),
             deferred_generation: AtomicU64::new(0),
+            late_arrivals: RwLock::new(Vec::new()),
+            activated_deferred: RwLock::new(Vec::new()),
             category_index: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// 登记会话中途上线的工具名（已登记则保持原位置不动）
+    fn mark_late_arrival(&self, name: &str) {
+        let mut late = self.late_arrivals.write().unwrap_or_else(|e| e.into_inner());
+        if !late.iter().any(|n| n == name) {
+            late.push(name.to_string());
+        }
+    }
+
+    /// 从「中途上线」登记中移除（注销工具时清理，避免陈旧名残留）
+    fn unmark_late_arrival(&self, name: &str) {
+        self.late_arrivals
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|n| n != name);
+    }
+
+    /// 登记已装载的延迟工具（去重）
+    fn mark_activated_deferred(&self, name: &str) {
+        let mut act = self
+            .activated_deferred
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if !act.iter().any(|n| n == name) {
+            act.push(name.to_string());
         }
     }
 
@@ -117,6 +164,11 @@ impl ToolRegistry {
             .push(name.clone());
 
         self.deferred_generation.fetch_add(1, Ordering::SeqCst);
+        // v1.0.454：登记为「中途上线」，visible_to_llm 会把它追加在尾部，
+        // 不扰动既有工具的相对顺序（保前缀缓存）。
+        self.mark_late_arrival(&name);
+        // v1.0.454：登记进「已装载延迟工具」名单，Tier1 索引段保留该行（字节稳定）。
+        self.mark_activated_deferred(&name);
         tracing::info!("延迟工具 '{}' 已装载，进入模型工具清单", name);
         Some(activated)
     }
@@ -138,19 +190,37 @@ impl ToolRegistry {
     ///
     /// 供系统提示词 Tier1 生成「可扩展工具」清单：给模型的只是名字和用途，
     /// 不含 schema；需要时直接按名字调用即可（首次调用会自动装载）。
+    ///
+    /// v1.0.454（输入缓存优化）：**已装载的延迟工具保留在索引里**。
+    /// 此前装载后工具离开延迟池 → 索引少一行 → Tier1 前缀字节变化 →
+    /// 从请求最前端起全部缓存作废。装载后工具本就有完整 schema 进
+    /// `tools` 数组，索引里保留「名字+用途」是无害冗余，换取前缀字节稳定
+    /// （整个会话期间本段 append-only，字节恒定）。
     pub fn deferred_catalog(&self) -> Vec<(String, String)> {
         let deferred = self.deferred.read().unwrap_or_else(|e| e.into_inner());
+        let activated = self
+            .activated_deferred
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let tools = self.tools.read().unwrap_or_else(|e| e.into_inner());
+
+        let hint_of = |t: &Tool| {
+            t.system_prompt_snippet
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| first_sentence(&t.description))
+        };
+
         let mut rows: Vec<(String, String)> = deferred
             .values()
-            .map(|t| {
-                let hint = t
-                    .system_prompt_snippet
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| first_sentence(&t.description));
-                (t.name.clone(), hint)
-            })
+            .map(|t| (t.name.clone(), hint_of(t)))
             .collect();
+        // 已装载的工具：从活跃表取回（Tool 对象不变 → hint 字节不变），保留在索引里
+        for name in activated.iter() {
+            if let Some(t) = tools.get(name) {
+                rows.push((t.name.clone(), hint_of(t)));
+            }
+        }
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         rows
     }
@@ -244,6 +314,14 @@ impl ToolRegistry {
             names.retain(|n| n != name);
         }
 
+        // v1.0.454：同步清理「中途上线」登记
+        self.unmark_late_arrival(name);
+        // 已装载延迟工具名单同步清理（重新注册非延迟版时不残留）
+        self.activated_deferred
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|n| n != name);
+
         tracing::debug!("注销工具: {}", name);
         Ok(tool)
     }
@@ -298,11 +376,39 @@ impl ToolRegistry {
     /// 返回对 LLM 可见的工具列表（过滤掉 hidden_from_llm 的）。
     /// agent 初始化 / refresh_mcp_tools 构建 ToolDefinition 列表时用这个，
     /// 确保废弃工具（search_content、git_status 等）不会暴露给模型。
+    ///
+    /// v1.0.454（输入缓存优化）：返回顺序改为**缓存友好序**——
+    /// - 启动期注册的基础工具：按工具名排序（字节序确定，跨会话可复用前缀缓存）；
+    /// - 会话中途上线的工具（延迟装载 / MCP 懒连接）：按上线顺序**追加在尾部**。
+    ///
+    /// 【为什么重要】`tools` 数组序列化后位于请求前部，DeepSeek 等 OpenAI 协议的
+    /// 自动前缀缓存按最长公共前缀匹配。此前底层是 `HashMap` 裸迭代：
+    /// ① 顺序跨进程不确定；② 会话中途装载一个延迟工具可能触发 rehash，
+    /// **整个数组重排** → 从工具段起全部历史消息缓存作废（10 万+ token 级 miss）。
+    /// 排序 + 尾部追加后，既有工具相对位置永不变，新工具上线只 miss 其自身 schema。
     pub fn visible_to_llm(&self) -> Vec<Tool> {
-        self.all()
-            .into_iter()
-            .filter(|t| !t.hidden_from_llm)
-            .collect()
+        let tools = self.tools.read().unwrap_or_else(|e| e.into_inner());
+        let late = self.late_arrivals.read().unwrap_or_else(|e| e.into_inner());
+        let late_set: std::collections::HashSet<&str> =
+            late.iter().map(|s| s.as_str()).collect();
+
+        // 基础工具（启动期注册）：按名排序，顺序确定
+        let mut base: Vec<&Tool> = tools
+            .values()
+            .filter(|t| !t.hidden_from_llm && !late_set.contains(t.name.as_str()))
+            .collect();
+        base.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut out: Vec<Tool> = base.into_iter().cloned().collect();
+        // 中途上线的工具：按上线顺序追加在尾部（缺失/隐藏的名字静默跳过）
+        for name in late.iter() {
+            if let Some(t) = tools.get(name) {
+                if !t.hidden_from_llm {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out
     }
 
     /// 生成所有已注册工具的系统提示词贡献段（Pi 式 promptSnippet + promptGuidelines）
@@ -469,6 +575,10 @@ impl ToolRegistry {
             .or_default()
             .push(name.clone());
 
+        // v1.0.454：MCP 工具（含懒连接上线）视为「中途上线」，追加在可见清单尾部。
+        // 启动期急切注册的 MCP 工具同样追加——顺序由注册代码路径决定，确定且会话内稳定。
+        self.mark_late_arrival(&name);
+
         tracing::debug!("注册 MCP 工具: {} (来自服务器: {})", name, server_name);
     }
 
@@ -560,6 +670,8 @@ impl ToolRegistry {
                     names.retain(|n| n != &name);
                 }
             }
+            // v1.0.454：同步清理「中途上线」登记，避免陈旧名残留
+            self.unmark_late_arrival(&name);
         }
     }
 
@@ -1257,6 +1369,153 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// 取注册表中对 LLM 可见的工具名（**保持返回顺序**，不排序）。
+    /// v1.0.454：用于断言「缓存友好序」——顺序本身就是被测行为。
+    fn names_in_order(registry: &ToolRegistry) -> Vec<String> {
+        registry
+            .visible_to_llm()
+            .iter()
+            .map(|t| t.name.clone())
+            .collect()
+    }
+
+    /// 构造一个最小测试工具。
+    fn simple_tool(name: &str, deferred: bool) -> Tool {
+        let tool = Tool::new(
+            name,
+            "测试工具",
+            ToolCategory::Custom("test".to_string()),
+            RiskLevel::Low,
+        );
+        if deferred {
+            tool.with_deferred()
+        } else {
+            tool
+        }
+    }
+
+    /// v1.0.454：Tier1「延迟工具索引」段在整个会话期间字节恒定。
+    ///
+    /// 此前工具装载后离开延迟池 → 索引少一行 → Tier1（请求最前端）字节变化 →
+    /// 全部前缀缓存作废。现约定已装载工具保留在索引里（append-only）。
+    #[test]
+    fn deferred_catalog_is_byte_stable_across_activation() {
+        let registry = ToolRegistry::new();
+        registry.register(simple_tool("mike", true)).unwrap();
+        registry.register(simple_tool("zeta", true)).unwrap();
+        let before = registry.deferred_tools_section();
+
+        assert!(registry.take_deferred("mike").is_some());
+        let after_one = registry.deferred_tools_section();
+        assert_eq!(
+            before, after_one,
+            "装载一个延迟工具后，Tier1 索引段字节必须不变（否则前缀缓存从最前端失效）"
+        );
+
+        assert!(registry.take_deferred("zeta").is_some());
+        let after_two = registry.deferred_tools_section();
+        assert_eq!(before, after_two);
+
+        // 装载后目录仍包含两个工具（含已装载的）
+        let catalog: Vec<String> = registry
+            .deferred_catalog()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(catalog, vec!["mike", "zeta"]);
+    }
+
+    /// v1.0.454：`visible_to_llm` 必须返回「缓存友好序」。
+    ///
+    /// 背景：`tools` 数组序列化后位于请求前部，OpenAI 协议的自动前缀缓存按
+    /// 最长公共前缀匹配。此前底层 HashMap 裸迭代：会话中途装载延迟工具可能
+    /// 触发 rehash，整个数组重排 → 从工具段起全部历史缓存作废。
+    /// 现约定：基础工具按名排序；中途上线工具（延迟装载/MCP）按上线顺序追加尾部。
+    /// 断言「mike 字母序在 alpha 与 zeta 之间，但装载后必须排在 zeta 之后」——
+    /// 这正是保前缀缓存的本质：既有工具相对位置永不变。
+    #[test]
+    fn visible_to_llm_orders_base_sorted_and_late_appended() {
+        let registry = ToolRegistry::new();
+        registry.register(simple_tool("zeta", false)).unwrap();
+        registry.register(simple_tool("alpha", false)).unwrap();
+
+        // 基础工具按名排序（与注册顺序无关）
+        assert_eq!(names_in_order(&registry), vec!["alpha", "zeta"]);
+
+        // 延迟工具 "mike"：字母序居中，但装载后必须追加在尾部而非按名插入
+        registry.register(simple_tool("mike", true)).unwrap();
+        assert!(registry.take_deferred("mike").is_some());
+        assert_eq!(
+            names_in_order(&registry),
+            vec!["alpha", "zeta", "mike"],
+            "延迟工具必须追加在尾部，不得按字母序插进基础工具中间"
+        );
+
+        // 第二个延迟工具按装载顺序追加（bravo < mike，但仍排在 mike 之后）
+        registry.register(simple_tool("bravo", true)).unwrap();
+        assert!(registry.take_deferred("bravo").is_some());
+        assert_eq!(
+            names_in_order(&registry),
+            vec!["alpha", "zeta", "mike", "bravo"]
+        );
+
+        // 重复装载返回 None，顺序不变
+        assert!(registry.take_deferred("mike").is_none());
+        assert_eq!(
+            names_in_order(&registry),
+            vec!["alpha", "zeta", "mike", "bravo"]
+        );
+    }
+
+    /// v1.0.454：注销后重新注册的工具回到基础组（按名排序）；
+    /// 登记表不留陈旧名（注销清理生效）。
+    #[test]
+    fn unregister_cleans_late_arrival_and_reregister_sorts_back() {
+        let registry = ToolRegistry::new();
+        registry.register(simple_tool("alpha", false)).unwrap();
+        registry.register(simple_tool("mike", true)).unwrap();
+        assert!(registry.take_deferred("mike").is_some());
+        assert_eq!(names_in_order(&registry), vec!["alpha", "mike"]);
+
+        // 注销（登记清理）→ 以非延迟方式重新注册 → 回到基础组按名排序
+        registry.unregister("mike").unwrap();
+        registry.register(simple_tool("mike", false)).unwrap();
+        assert_eq!(names_in_order(&registry), vec!["alpha", "mike"]);
+    }
+
+    /// v1.0.454：MCP 工具（含懒连接上线）按注册顺序追加在尾部。
+    #[test]
+    fn mcp_tools_append_in_registration_order() {
+        let registry = ToolRegistry::new();
+        registry.register(simple_tool("alpha", false)).unwrap();
+
+        let mk = |n: &str| crate::mcp::McpTool {
+            name: n.to_string(),
+            description: "MCP 测试工具".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        // 注册顺序 ztool → atool（字母序相反），期望保持注册顺序追加在尾部
+        registry.register_mcp_tool(mk("ztool"), "srv".to_string());
+        registry.register_mcp_tool(mk("atool"), "srv".to_string());
+
+        assert_eq!(
+            names_in_order(&registry),
+            vec!["alpha", "mcp__srv__ztool", "mcp__srv__atool"],
+            "MCP 工具必须按注册顺序追加在尾部"
+        );
+
+        // 重复注册跳过，顺序不变
+        registry.register_mcp_tool(mk("ztool"), "srv".to_string());
+        assert_eq!(
+            names_in_order(&registry),
+            vec!["alpha", "mcp__srv__ztool", "mcp__srv__atool"]
+        );
+
+        // 注销服务器 → 登记清理 → 工具消失
+        registry.unregister_mcp_tools("srv");
+        assert_eq!(names_in_order(&registry), vec!["alpha"]);
     }
 
     /// v1.0.440：模型可见的**核心工具清单**护栏（每轮都占输入 token 的那一份）。

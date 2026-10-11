@@ -176,15 +176,16 @@ async fn test_search_files_invalid_regex() {
 ///   仅入口注入 SubagentManager 时加载——GUI 与 CLI 已接线，server/headless
 ///   手写循环无拦截层未接线，tools crate 内是"未初始化即失败"存根，注册即必败）。
 ///
-/// v1.0.440：内置工具分两层 —— 7 个核心（每轮携带 schema）+ 7 个延迟（按需加载）。
+/// v1.0.440：内置工具分两层 —— 7 个核心（每轮携带 schema）+ 延迟池（按需加载）。
 ///
 /// 历史：v1.0.431 默认集 14 个（含 script）；v1.0.439 移除 check_command /
 /// list_background_commands / kill_background_command 三个后台命令管理工具 → 11 个；
-/// v1.0.440 再把 7 个低频工具移入延迟池（不占每轮输入 token），活跃核心集降为 7。
+/// v1.0.440 再把 7 个低频工具移入延迟池（不占每轮输入 token），活跃核心集降为 7；
+/// v1.0.448 新增 memory_search / memory_save 延迟工具 → 延迟池 9 个。
 ///
 /// 判定点：
 /// - 活跃核心集 = 7（count 不含延迟池）
-/// - 延迟池 = 7
+/// - 延迟池 = 9
 /// - 关键工具（无论活跃还是延迟）都已注册，可用 registry.get 取到
 /// - 真正删除过的工具名（grep_search / delete_file / check_command …）任何池都不在
 #[test]
@@ -198,11 +199,11 @@ fn test_all_builtin_tools_registered() {
         "活跃核心工具应为 7 个，实际 {}",
         registry.count()
     );
-    // 延迟池 7 个
+    // 延迟池 9 个（v1.0.448 加入 memory_search / memory_save 后）
     assert_eq!(
         registry.deferred_catalog().len(),
-        7,
-        "延迟工具应为 7 个，实际 {}",
+        9,
+        "延迟工具应为 9 个，实际 {}",
         registry.deferred_catalog().len()
     );
 
