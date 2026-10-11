@@ -14951,17 +14951,13 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                     // 允许停止，进入最终回复
                 }
                 GoalGateVerdict::NeedsMoreWork(hint) => {
+                    // 自愈行为：Gate 判定未完成 → 注入续写提示拉回循环，模型通常会继续并完成。
+                    // 这是模型可自愈的内部事件，无需打扰用户（此前每次都弹黄字 + "第 X/12 次"，
+                    // 在长任务里会刷屏且误导用户"需关注"）。仅记日志，机制本身（hint 注入）保留。
                     warn!(
-                        "Goal Gate 判定任务未完成（第 {}/{} 次反应），注入续写提示",
+                        "Goal Gate 判定任务未完成（第 {}/{} 次反应），注入续写提示（自愈合，不打扰用户）",
                         self.state.goal_gate_react_count, MAX_GOAL_REACT
                     );
-                    let _ = self
-                        .event_tx
-                        .send(AgentStreamEvent::Warning(format!(
-                            "[Goal Gate] 任务可能未完成，注入续写提示（第 {}/{} 次）",
-                            self.state.goal_gate_react_count, MAX_GOAL_REACT
-                        )))
-                        .await;
                     self.messages.push(ChatMessage::user(&hint));
                     self.transition_to(AgentState::BuildingPrompt, None);
                     return Ok(());
@@ -16360,12 +16356,19 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
     ///
     /// 返回 true 表示需要继续循环（已注入 nudge），false 表示允许停止。
     async fn task_gate_check(&mut self) -> bool {
-        // 1. 反应次数超限 → 允许停止
+        // 1. 反应次数超限 → 允许停止（自愈已静默，此处诚实提示一次：仍有任务未完成）
         if self.state.task_gate_react_count >= MAX_TASK_GATE_REACT {
             warn!(
                 "Task Gate 反应次数已达上限 ({}/{})，允许停止",
                 self.state.task_gate_react_count, MAX_TASK_GATE_REACT
             );
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::Warning(format!(
+                    "[Task Gate] 已停止：仍有未完成任务，但已重试 {} 次仍未收尾，已放行停止。请检查任务列表。",
+                    MAX_TASK_GATE_REACT
+                )))
+                .await;
             return false;
         }
 
@@ -16399,18 +16402,12 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             incomplete_count, completed, total, incomplete_count,
         );
 
+        // 自愈行为：检测到未完成任务 → 注入 nudge 拉回循环。
+        // 不向用户弹黄字（此前每次都弹"第 X/3 次"，属自愈噪音），仅记日志。
         warn!(
-            "Task Gate 注入 nudge（第 {}/{} 次反应），未完成任务: {}/{}",
+            "Task Gate 注入 nudge（第 {}/{} 次反应，自愈合不打扰用户），未完成任务: {}/{}",
             self.state.task_gate_react_count, MAX_TASK_GATE_REACT, incomplete_count, total
         );
-
-        let _ = self
-            .event_tx
-            .send(AgentStreamEvent::Warning(format!(
-                "[Task Gate] 检测到 {} 个未完成任务，注入续写提示（第 {}/{} 次）",
-                incomplete_count, self.state.task_gate_react_count, MAX_TASK_GATE_REACT
-            )))
-            .await;
 
         self.messages.push(ChatMessage::user(&nudge));
         true
@@ -16508,12 +16505,22 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             }
         }
 
-        // 1. 反应次数超限 → 强制停止
+        // 1. 反应次数超限 → 强制停止（避免无限循环）
+        // 这是 Gate 真正"放弃"的边界：模型反复宣称完成，但 Gate 始终无法确认。
+        // 自愈过程已静默（不向用户弹黄字），但此刻值得对用户诚实提示一次：
+        // 任务已放行停止，但可能并不完全，需用户自行确认。
         if self.state.goal_gate_react_count >= MAX_GOAL_REACT {
             warn!(
                 "Goal Gate 反应次数已达上限 ({}/{})，允许停止",
                 self.state.goal_gate_react_count, MAX_GOAL_REACT
             );
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::Warning(format!(
+                    "[Goal Gate] 已停止：经过 {} 次续写尝试，模型仍宣称完成但 Gate 无法确认，已放行停止。请自行确认任务结果是否完整。",
+                    MAX_GOAL_REACT
+                )))
+                .await;
             return GoalGateVerdict::Completed;
         }
 
