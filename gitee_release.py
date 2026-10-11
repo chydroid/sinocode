@@ -72,36 +72,38 @@ ASSETS = [
 
 RELEASE_BODY = """## CnCoder {tag}
 
-本版修掉一个「全权模式下仍被拦」的体验问题：执行命令类工具修改项目 `.env` 时，
-即便已把权限设为全权（full），仍被「配置文件保护」拒绝。
+本版修掉 Goal Gate / Task Gate 在自愈过程中向用户弹的冗余黄色告警，同时补上此前「超限静默放行」留下的诚实提示缺口。
 
 ### 一、问题现象
 
-权限设为全权模式后，执行 `run_command` / `bash` / `run_python` 等命令若涉及 `.env`，
-仍报「配置文件保护：禁止 AI 直接修改受保护的配置文件 '.env'」而被拒，与「全权即放开」的
-预期相悖，排查配置反复失败。
+任务执行中，Gate 每次判定「模型宣称完成但实则未完成」并自动注入续写提示把模型拉回循环时，
+都会向 UI 弹黄色告警气泡，例如：
 
-### 二、根因
+> [Goal Gate] 任务可能未完成，注入续写提示（第 1/12 次）
 
-`check_config_protection`（crates/cncoder-core/src/agent.rs）中：
-- 文件类工具（`write_file`/`edit_file` 等）走 `should_block(file_path, full_permission)`，
-  已在 v1.0.437 尊重全权模式、放开 `.env`/`.env.local`；
-- 但 **run_command / bash / shell / exec 分支** 与 **run_python / run_javascript 分支**
-  完全没看 `full_permission`，只要命令里出现 `.env` 且带写操作（或被判非只读）就直接拦截——
-  漏接了全权放行判定。
+这属于自愈过程噪音：模型被自动拉回、用户无需也无法干预，黄气泡却永久留在对话历史，
+长任务里反复刷屏，且告警样式误导用户「需关注」。
 
-### 三、修复
+### 二、修复
 
-让这两个分支与文件类工具保持一致：全权模式下对 `.env` / `.env.local` 同样放行；
-其余受保护项（`.git/*`、`.mcp.json`、Agent 自身配置）**仍然保护**（防恶意 MCP 注入 / hook 篡改）。
-executor.rs 的 `resolve_path` 路径此前已在 full 模式下放行 `.env`，故报错仅来自 agent.rs，本次一并对齐。
+- **自愈阶段静默**：Goal Gate（NeedsMoreWork）与 Task Gate 注入续写 / nudge 时，
+  不再向用户弹黄字，仅记内部日志；机制本身（把提示注入模型上下文、拉回循环）100% 保留。
+- **放弃边界诚实提示一次**：原先 Gate 连试 12 / 3 次仍判定未完成时是**静默放行**
+  （任务可能没做完却告诉你「完成」）。现于放弃那一刻发**一条**诚实提示
+  「已停止：Gate 无法确认完成，请自行确认任务结果」，既不刷屏，又不在失败时装没事。
+
+### 三、刻意保留
+
+- Agent 循环守护的「无实质进展循环」提示（识别到模型可能陷入无实质进展循环，已注入进度检查提示请其重评估并继续）
+  属有意义的过程性提醒，**保留不动**。
+- 模型明确回复「做不到」导致的 Impossible 终止提示为单次说明，保留。
 
 ### 验证
 
 | 项 | 结果 |
 | --- | --- |
 | `cargo check -p cncoder-core` | 通过 |
-| `cargo test -p cncoder-core --lib`（readonly_judgement / write_operator 共 9 项） | 9 passed / 0 failed |
+| `cargo test -p cncoder-core --lib goal_gate`（14 项，含超限强制停止） | 14 passed / 0 failed |
 """
 
 
