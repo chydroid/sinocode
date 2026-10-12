@@ -607,6 +607,16 @@ struct ReplSession {
     /// 子代理 token 预算取其 90%
     context_window: usize,
 
+    /// R-FIX-2026-10-12（CLI 补齐）：config.agent 全量快照（AgentLoopConfig）。
+    /// AgentLoop 创建/重建时以此为基底，使 permission_mode、auto_approve_low_risk、
+    /// 超时族、压缩阈值、output_style、tool_permissions、自动化开关等配置全部生效；
+    /// /style、/permissions mode 等会话内切换也同步改这里再重建引擎。
+    agent_cfg: AgentLoopConfig,
+
+    /// R-FIX-2026-10-12（CLI 补齐）：Agent 任务模式（build/plan/compose/review/debug），
+    /// 与 GUI 的模式状态机对齐（/mode 查看/切换，set_agent_mode 注入引擎）。
+    agent_task_mode: cncoder_core::agent_mode::AgentMode,
+
     /// 详细输出模式（--verbose 标志）
     verbose: bool,
 }
@@ -640,6 +650,7 @@ impl ReplSession {
         plugin_runtime: Arc<RwLock<PluginRuntime>>,
         verbose: bool,
         context_window: usize,
+        agent_cfg: AgentLoopConfig,
     ) -> Self {
         // 从工具注册表导出工具定义
         let mut tools = executor
@@ -670,6 +681,7 @@ impl ReplSession {
         let mut agent_loop = match Self::try_create_agent_loop_with_reason(
             &router,
             &executor,
+            &agent_cfg,
             plan_mode,
             max_iterations,
             context_window,
@@ -777,14 +789,24 @@ impl ReplSession {
             auto_approve: false,
             no_save: false,
             context_window,
+            agent_cfg,
+            agent_task_mode: cncoder_core::agent_mode::AgentMode::Build,
             verbose,
         }
     }
 
     /// 尝试创建 AgentLoop 并返回失败原因（用于诊断降级根因）
+    ///
+    /// R-FIX-2026-10-12（CLI 补齐）：以 `config.agent`（完整 AgentLoopConfig，
+    /// 与 GUI 设置页同一份 TOML）为基底，仅覆盖 CLI 运行时决定的字段。
+    /// 此前硬编码 `auto_approve_low_risk: true` 且 `..Default()` 兜底，导致
+    /// `permission_mode`、审批开关、推理/会话/流式超时、压缩阈值、输出风格、
+    /// 逐工具权限、信任工具、自动化开关、cost/token 上限等 20+ 配置项
+    /// 「config set 写得进、CLI 运行时不生效」（与 GUI 行为不一致）。
     fn try_create_agent_loop_with_reason(
         router: &ModelRouter,
         executor: &Arc<ToolExecutor>,
+        agent_cfg: &AgentLoopConfig,
         plan_mode: bool,
         max_iterations: usize,
         context_window: usize,
@@ -799,14 +821,11 @@ impl ReplSession {
             .ok_or_else(|| format!("提供商 '{}' 的 API 密钥未配置或无效", provider_name))?
             .clone();
 
-        let config = AgentLoopConfig {
-            max_iterations,
-            plan_mode,
-            auto_approve_low_risk: true,
-            // v1.0.412：子代理预算 = 设置中上下文窗口的 90%
-            context_window_override: Some(context_window),
-            ..AgentLoopConfig::default()
-        };
+        let mut config = agent_cfg.clone();
+        config.max_iterations = max_iterations;
+        config.plan_mode = plan_mode;
+        // v1.0.412：子代理预算 = 设置中上下文窗口的 90%
+        config.context_window_override = Some(context_window);
 
         Ok(AgentLoop::new(config, provider, executor.clone()))
     }
@@ -2303,6 +2322,7 @@ impl ReplSession {
         match Self::try_create_agent_loop_with_reason(
             &self.router,
             &self.executor,
+            &self.agent_cfg,
             self.plan_mode,
             self.max_tool_iterations,
             self.context_window,
@@ -2312,6 +2332,11 @@ impl ReplSession {
                 if let Some(ref mgr) = self.subagent_manager {
                     new_agent_loop.set_subagent_manager(mgr.clone());
                 }
+                // R-FIX-2026-10-12（CLI 补齐）：重建后回灌对话历史——
+                // run_single 只接收本轮 prompt，循环内历史存于 AgentLoop 内部状态；
+                // 此前仅 --resume 路径调用 set_messages，/model /style 切换重建后
+                // 模型丢失全部上文（GUI 切模型是保留历史的，行为不一致）
+                new_agent_loop.set_messages(self.messages.clone());
                 self.approval_tx = new_agent_loop.approval_sender();
                 self.agent_loop = Some(new_agent_loop);
                 println!("[AgentLoop] 核心引擎已重建");
@@ -3568,12 +3593,16 @@ impl ReplSession {
         let max_iterations = self.max_tool_iterations;
         let plan_mode = self.plan_mode;
         let context_window = self.context_window;
+        // R-FIX-2026-10-12（CLI 补齐）：batch 子任务共用 config.agent 全量配置
+        // （owned clone，避免 &self 借用逃逸进 tokio::spawn）
+        let agent_cfg = self.agent_cfg.clone();
 
         for (i, task) in tasks.iter().enumerate() {
             let task = task.to_string();
             let project_dir = self.project_dir.clone();
             let provider = provider.clone();
             let executor = executor.clone();
+            let agent_cfg = agent_cfg.clone();
             let permit_sem = semaphore.clone();
 
             let handle = tokio::spawn(async move {
@@ -3614,6 +3643,7 @@ impl ReplSession {
                     max_iterations,
                     plan_mode,
                     context_window,
+                    &agent_cfg,
                 )
                 .await;
 
@@ -3651,6 +3681,7 @@ impl ReplSession {
         max_iterations: usize,
         plan_mode: bool,
         context_window: usize,
+        agent_cfg: &AgentLoopConfig,
     ) -> BatchTaskResult {
         // 验证 worktree 路径存在
         if !worktree_path.exists() {
@@ -3697,14 +3728,12 @@ impl ReplSession {
         ));
 
         // 创建 AgentLoop
-        let config = AgentLoopConfig {
-            max_iterations,
-            plan_mode,
-            auto_approve_low_risk: true,
-            // v1.0.412：子代理预算 = 设置中上下文窗口的 90%
-            context_window_override: Some(context_window),
-            ..AgentLoopConfig::default()
-        };
+        // R-FIX-2026-10-12（CLI 补齐）：batch 子任务同样以 config.agent 全量为基底
+        let mut config = agent_cfg.clone();
+        config.max_iterations = max_iterations;
+        config.plan_mode = plan_mode;
+        // v1.0.412：子代理预算 = 设置中上下文窗口的 90%
+        config.context_window_override = Some(context_window);
         let mut agent_loop = AgentLoop::new(config, provider, task_executor);
         agent_loop.set_subagent_manager(subagent_manager);
 
@@ -3759,6 +3788,8 @@ fn create_executor(
     plugin_runtime: Arc<RwLock<PluginRuntime>>,
     extension_tools: Vec<CustomToolConfig>,
     strict_param_validation: bool,
+    agent_cfg: &AgentLoopConfig,
+    allowed_commands: Vec<String>,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
 
@@ -3802,17 +3833,26 @@ fn create_executor(
         working_dir: project_dir.to_string(),
         plan_mode: Arc::new(StdRwLock::new(plan_mode)),
         skip_approval: false,
-        permission_mode: Arc::new(StdRwLock::new("recommended".to_string())),
+        // R-FIX-2026-10-12（CLI 补齐）：与 GUI 对齐，读 config.agent.permission_mode
+        // （此前硬编码 "recommended"，/permissions mode 运行时可经句柄热切换）
+        permission_mode: Arc::new(StdRwLock::new(agent_cfg.permission_mode.clone())),
         timeout_ms: 30_000,
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,
-        command_idle_timeout_secs: Arc::new(StdRwLock::new(180)),
+        // R-FIX-2026-10-12（CLI 补齐）：与 GUI 对齐，读 config.agent.command_idle_timeout_secs
+        command_idle_timeout_secs: Arc::new(StdRwLock::new(agent_cfg.command_idle_timeout_secs)),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(StdRwLock::new(None)),
         session_history_searcher: Some(Arc::new(cncoder_core::session_store::SessionStoreSearcher::new(session_store))),
         skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime))),
         output_callback: Arc::new(StdRwLock::new(None)),
-        allowed_commands: None,
+        // R-FIX-2026-10-12（CLI 补齐）：与 GUI 对齐，config.general.allowed_commands
+        // 命令白名单生效（此前恒 None，设置页配的白名单对 CLI 无效）
+        allowed_commands: if allowed_commands.is_empty() {
+            None
+        } else {
+            Some(allowed_commands)
+        },
         allowed_commands_override: Arc::new(StdRwLock::new(None)),
         session_allowed_commands: Arc::new(StdRwLock::new(std::collections::HashSet::new())),
         tool_timeouts: Default::default(),
@@ -3947,6 +3987,38 @@ async fn handle_permissions_slash(args: &str, session: &mut ReplSession) {
     let sub = parts.first().copied().unwrap_or("list");
 
     match sub {
+        // R-FIX-2026-10-12（CLI 补齐）：权限模式运行时切换（与 GUI 安全页对齐）。
+        // strict=全部确认 / recommended=高风险确认(默认) / relaxed=仅 Dangerous 确认 /
+        // full=全自动。executor 侧经句柄即时生效，AgentLoop 审批阈值经重建生效。
+        "mode" => {
+            let target = parts.get(1).copied().unwrap_or("").trim().to_string();
+            if target.is_empty() {
+                let current = session
+                    .executor
+                    .permission_mode_handle()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                println!("当前权限模式: {}", current);
+                println!("用法: /permissions mode <strict|recommended|relaxed|full>");
+                println!("  strict      全部工具调用需确认");
+                println!("  recommended 高风险才确认（默认）");
+                println!("  relaxed     仅 Dangerous 级确认");
+                println!("  full        全自动放行（谨慎）");
+            } else if matches!(target.as_str(), "strict" | "recommended" | "relaxed" | "full") {
+                *session
+                    .executor
+                    .permission_mode_handle()
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = target.clone();
+                session.agent_cfg.permission_mode = target.clone();
+                // 同步 core 校验器认知的合法模式集合（agent.rs 2295-2298）
+                session.rebuild_agent_loop();
+                println!("权限模式已切换为: {}", target);
+            } else {
+                println!("[错误] 无效权限模式: {}（可选 strict/recommended/relaxed/full）", target);
+            }
+        }
         "list" | "" => {
             let rules = session
                 .permission_rules
@@ -5088,11 +5160,13 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                 println!("  /quit             退出 CnCoder");
                 println!("  /model <name>     切换模型");
                 println!("  /models           列出所有可用模型");
+                println!("  /mode <mode>      Agent 任务模式 (build/plan/compose/review/debug)");
                 println!("  /plan             切换 Plan 模式（只读）");
                 println!("  /approve          批准当前计划并执行");
                 println!("  /reject           拒绝当前计划");
                 println!("  /showplan         显示当前计划步骤");
-                println!("  /compact          手动压缩上下文");
+                println!("  /compact          手动压缩上下文（LLM 摘要）");
+                println!("  /resume [last|id] 会话内恢复历史会话");
                 println!("  /ambient          后台自主循环模式");
                 println!("  /recap            生成会话回顾摘要");
                 println!("  /think            切换扩展思考模式");
@@ -5123,7 +5197,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                 println!("  /agent <name> [args]   调用自定义 Agent");
                 println!("  /plugin [list|install|uninstall|search|marketplace|enable|disable|update|info]  插件/技能管理");
                 println!(
-                    "  /permissions [list|add|remove|clear] [allow|deny|ask] <rule>  权限规则管理"
+                    "  /permissions [list|mode|add|remove|clear]  权限规则与权限模式管理"
                 );
                 println!("  /memory [show|open|path]  记忆文件管理");
                 println!("  /hooks [list|event <EventName>]  Hooks 配置查看");
@@ -5539,7 +5613,59 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
             session.show_plan();
         }
         "/compact" => {
-            session.compact_context();
+            // R-FIX-2026-10-12（CLI 补齐）：与 GUI 对齐，优先走 core 的 LLM 摘要压缩
+            // （ContextManager::compact_conversation_direct）；provider 不可用或压缩失败时
+            // 降级为本地裁剪。此前 CLI 的 /compact 只做「保留 system + 最近 4 条」的
+            // 粗暴裁剪，早期上下文信息全部丢失（GUI 用的是 LLM 摘要）。
+            let running = session.agent_running.load(std::sync::atomic::Ordering::Relaxed);
+            if running {
+                println!("Agent 正在运行，请等待任务完成或按 Ctrl+C 中断后再压缩");
+            } else if session.messages.len() <= 6 {
+                println!(
+                    "对话历史较短 ({} 条消息)，无需压缩",
+                    session.messages.len()
+                );
+            } else {
+                let provider = session
+                    .router
+                    .resolve_agent_provider_name()
+                    .and_then(|n| session.router.get_provider(&n));
+                match provider {
+                    Some(p) => {
+                        println!("正在用模型摘要压缩上下文（会调用一次 LLM）...");
+                        let before_count = session.messages.len();
+                        let mut msgs = std::mem::take(&mut session.messages);
+                        match cncoder_core::context::ContextManager::compact_conversation_direct(
+                            &mut msgs,
+                            p.as_ref(),
+                            "",
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                session.messages = msgs;
+                                if let Some(ref mut al) = session.agent_loop {
+                                    al.set_messages(session.messages.clone());
+                                }
+                                println!(
+                                    "✓ 上下文已压缩（LLM 摘要）：{} 条 → {} 条",
+                                    before_count,
+                                    session.messages.len()
+                                );
+                            }
+                            Err(e) => {
+                                session.messages = msgs; // 还原，避免丢历史
+                                println!("LLM 摘要压缩失败: {}，降级为本地裁剪", e);
+                                session.compact_context();
+                            }
+                        }
+                    }
+                    None => {
+                        println!("未配置模型提供商，降级为本地裁剪压缩");
+                        session.compact_context();
+                    }
+                }
+            }
         }
         "/ambient" => {
             let sub_cmd = if args.is_empty() {
@@ -5658,6 +5784,66 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
         }
         "/checkpoints" => {
             session.list_checkpoints();
+        }
+        // R-FIX-2026-10-12（CLI 补齐）：会话内恢复历史会话——崩溃恢复提示文案
+        // 一直引导用户「使用 /resume {id}」，但该命令此前并不存在（只能退出后
+        // 加 --resume 重启）。语义与启动期 --resume 一致：/resume last 或 /resume <id>
+        "/resume" => {
+            let target = args.trim();
+            if target.is_empty() {
+                println!("用法: /resume last 或 /resume <会话ID>（/sessions 可列出全部）");
+            } else {
+                match SessionStore::default_path() {
+                    Ok(store) => {
+                        let session_id = if target == "last" {
+                            let last_file = dirs::config_dir()
+                                .map(|d| d.join("cncoder").join("last_session"))
+                                .unwrap_or_else(|| std::path::PathBuf::from(".cncoder/last_session"));
+                            match std::fs::read_to_string(&last_file) {
+                                Ok(id) if !id.trim().is_empty() => id.trim().to_string(),
+                                _ => {
+                                    println!("[警告] 未找到最近会话记录");
+                                    String::new()
+                                }
+                            }
+                        } else {
+                            target.to_string()
+                        };
+                        if !session_id.is_empty() {
+                            match store.load(&session_id).await {
+                                Ok(data) => {
+                                    session.messages = data.messages;
+                                    session.session_id = Some(session_id.clone());
+                                    cncoder_core::process_title::set_client_session_title(&session_id);
+                                    // 重建引擎并回灌历史（复用 rebuild 的子代理重注入/审批通道重连）
+                                    session.rebuild_agent_loop();
+                                    if let Some(ref mut al) = session.agent_loop {
+                                        al.set_messages(session.messages.clone());
+                                    }
+                                    match &data.title {
+                                        Some(t) => println!(
+                                            "📂 已恢复会话: {} (ID: {}, {} 条消息)",
+                                            t,
+                                            session_id,
+                                            session.messages.len()
+                                        ),
+                                        None => println!(
+                                            "📂 已恢复会话 (ID: {}, {} 条消息)",
+                                            session_id,
+                                            session.messages.len()
+                                        ),
+                                    }
+                                }
+                                Err(e) => {
+                                    println!("恢复会话失败 (ID: {}): {}", session_id, e);
+                                    println!("使用 /sessions 查看可用会话");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => println!("[警告] 无法初始化会话存储: {}", e),
+                }
+            }
         }
         "/sessions" => {
             match SessionStore::default_path() {
@@ -6235,7 +6421,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                 println!("用法: /style <风格>");
                 println!("可选: default, explanatory, learning, <自定义指令>");
             } else {
-                session.output_style = match style_str {
+                let new_style = match style_str {
                     "default" => OutputStyle::Default,
                     "explanatory" => OutputStyle::Explanatory,
                     "learning" => OutputStyle::Learning,
@@ -6243,7 +6429,47 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                         instructions: other.to_string(),
                     },
                 };
-                println!("输出风格已设置为: {}", session.output_style);
+                session.output_style = new_style.clone();
+                // R-FIX-2026-10-12（CLI 补齐）：同步进 AgentLoopConfig 并重建引擎——
+                // 此前 /style 只改本地展示字段，output_style 从不进系统提示词，纯装饰
+                session.agent_cfg.output_style = new_style.clone();
+                session.rebuild_agent_loop();
+                println!("输出风格已设置为: {}（已注入系统提示词）", new_style);
+            }
+        }
+        // R-FIX-2026-10-12（CLI 补齐）：Agent 任务模式（与 GUI mode_get/mode_set 对齐）
+        "/mode" => {
+            let target = args.trim();
+            if target.is_empty() {
+                println!(
+                    "当前 Agent 任务模式: {}",
+                    session.agent_task_mode.display_name()
+                );
+                println!("用法: /mode <build|plan|compose|review|debug>");
+                println!("  build   常规构建执行（默认）");
+                println!("  plan    先规划后执行");
+                println!("  compose 内容创作");
+                println!("  review  代码/文档审查");
+                println!("  debug   调试排障");
+            } else {
+                match cncoder_core::agent_mode::AgentMode::parse_str(target) {
+                    Some(m) => {
+                        session.agent_task_mode = m;
+                        if let Some(ref mut al) = session.agent_loop {
+                            al.set_agent_mode(session.agent_task_mode.clone());
+                        }
+                        println!(
+                            "Agent 任务模式已切换为: {}",
+                            session.agent_task_mode.display_name()
+                        );
+                    }
+                    None => {
+                        println!(
+                            "无效的任务模式: {}。可选: build, plan, compose, review, debug",
+                            target
+                        );
+                    }
+                }
             }
         }
         "/fast" => {
@@ -6952,6 +7178,8 @@ async fn main_inner() -> anyhow::Result<()> {
         plugin_runtime.clone(),
         extension_tools,
         config.agent.strict_tool_param_validation,
+        &config.agent,
+        config.general.allowed_commands.clone(),
     );
 
     // ── 确定当前模型名称 ──
@@ -6993,12 +7221,15 @@ async fn main_inner() -> anyhow::Result<()> {
         router,
         executor,
         current_model,
-        cli.plan,
+        // R-FIX-2026-10-12（CLI 补齐）：--plan 标志或 config.agent.plan_mode 任一为真即进入
+        // 计划模式（此前 config set agent.plan_mode 写了不生效，与 GUI 不一致）
+        cli.plan || config.agent.plan_mode,
         PathBuf::from(&project_dir),
         max_iterations,
         plugin_runtime.clone(),
         cli.verbose,
         config.general.context_window,
+        config.agent.clone(),
     );
 
     // ── 加载 MCP 服务器配置 ──
@@ -7047,6 +7278,7 @@ async fn main_inner() -> anyhow::Result<()> {
                                 match ReplSession::try_create_agent_loop_with_reason(
                                     &session.router,
                                     &session.executor,
+                                    &session.agent_cfg,
                                     session.plan_mode,
                                     session.max_tool_iterations,
                                     session.context_window,

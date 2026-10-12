@@ -1010,6 +1010,15 @@ impl ToolExecutor {
         self.context.allowed_commands_override.clone()
     }
 
+    /// 权限模式共享句柄（`strict` / `recommended` / `relaxed` / `full`）。
+    ///
+    /// CLI `/permissions mode` 运行时热切换用：写入后 executor 侧的
+    /// 全权放行判断（`full`）即时生效；AgentLoop 侧的审批阈值仍以
+    /// AgentLoopConfig 为准，需调用方同步重建引擎（CLI rebuild_agent_loop）。
+    pub fn permission_mode_handle(&self) -> Arc<std::sync::RwLock<String>> {
+        Arc::clone(&self.context.permission_mode)
+    }
+
     /// 获取权限规则的共享句柄
     ///
     /// 返回 `Arc<RwLock<PermissionRules>>`，调用方可以通过 `write()` 运行时修改权限规则，

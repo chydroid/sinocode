@@ -1,4 +1,42 @@
-## [1.0.462] — 2026-10-12
+## [1.0.463] — 2026-10-12
+
+### 修复：CLI 与 GUI 能力对齐（对照审计后补齐）
+
+逐项对照 GUI（设置页/Tauri commands）与 CLI（`cncoder-cli`）的功能面后，修复一批
+「配置写得进、CLI 运行时不生效」及功能缺口：
+
+- **权限配置全量接线（最重要）**：CLI 交互模式此前硬编码 `auto_approve_low_risk: true`
+  且从不设置 `permission_mode`（恒为默认 recommended）——用户在 `~/.cncoder/config.toml`
+  或 `cncoder config set` 里改的权限配置对 CLI 完全无效（GUI 同一配置正常生效）。
+  现 `try_create_agent_loop_with_reason` 以 `config.agent`（完整 AgentLoopConfig）为基底，
+  仅覆盖 CLI 运行时字段；`/batch` 子任务同样接线。随之生效的还有：推理/会话/流式超时族、
+  压缩阈值、输出风格、逐工具权限 `tool_permissions`、信任工具、自动化开关
+  （auto lint/test/commit/fix）、cost/token 上限等 20+ 配置项。
+- **ToolContext 对齐 GUI**：`permission_mode`（此前硬编码 "recommended"）、
+  `command_idle_timeout_secs`（此前硬编码 180）、`allowed_commands` 命令白名单
+  （此前恒 None）全部改读用户配置。
+- **`/permissions mode <strict|recommended|relaxed|full>`**：新增权限模式运行时切换
+  （executor 经新增 `permission_mode_handle()` 即时生效，AgentLoop 审批阈值重建生效），
+  对齐 GUI 安全页四档切换。
+- **`/resume` 斜杠命令**：崩溃恢复提示一直引导「使用 /resume {id}」但命令并不存在
+  （只能退出加 `--resume` 重启）。现实现 `/resume last` 与 `/resume <id>`，语义与
+  启动期一致（重建引擎 + 回灌历史 + 子代理重注入）。
+- **`/compact` 升级为 LLM 摘要**：此前只做「保留 system + 最近 4 条」的本地裁剪，
+  早期上下文信息全部丢失；现优先走 core `ContextManager::compact_conversation_direct`
+  （与 GUI 同一条 LLM 摘要路径），provider 不可用或失败时降级本地裁剪，绝不丢历史。
+- **重建引擎回灌对话历史**：`rebuild_agent_loop`（/model 切换、/style 等）此前不调用
+  `set_messages`，`run_single` 又只接收本轮 prompt——切模型后模型丢失全部上文
+  （GUI 切模型是保留历史的）。现重建后统一回灌。
+- **`/style` 真接线**：此前只改本地展示字段，output_style 从不进系统提示词（纯装饰）。
+  现同步进 AgentLoopConfig 并重建引擎，输出风格真正影响模型行为。
+- **`/mode` Agent 任务模式**：新增 build/plan/compose/review/debug 五档任务模式
+  查看/切换（`AgentMode::parse_str` + `set_agent_mode` 注入引擎），对齐 GUI 的
+  mode_get/mode_set 状态机。
+- `plan_mode` 尊重配置：`--plan` 标志或 `config.agent.plan_mode` 任一为真即进入计划模式。
+
+测试：cncoder-cli 55 全过、cncoder-tools 560 全过（含 permission_mode 新句柄）、
+cargo check 零错误；clippy 无新增告警。
+
 
 ### 修复：市场安装插件「成功却不可见」双根因
 
