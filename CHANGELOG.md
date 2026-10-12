@@ -21,6 +21,16 @@
   - *本轮附带修正*：修复脚本提交白名单的笔误 `gui/src-tauri/tauri.conf.json.json`（多写一级
     `.json`）——否则 `sync-version` 改动的真实文件 `tauri.conf.json` 会被判为「白名单外改动」
     而中止提交，发布流程卡在 git 提交这一步。
+- **edit_file 漏传路径的自教学报错**：实测（2026-10-12 12:11，novel-creator 项目会话）模型调
+  edit_file 只传 `{intent, old_str, new_str}` 漏掉 file_path，旧报错
+  「工具参数错误 []: 缺少必需的路径参数 (path / file_path / file)」既不带工具名（空 `[]`）、
+  也不说正确形态长什么样，模型只能盲猜重试、浪费一轮推理。`get_path_arg` 升级为自教学报错：
+  ① 带实际工具名（消除空 `[]`）；② 按工具给出 canonical 形态示例（read/write/edit 各自的
+  正确参数样板）；③ edit_file 场景点破「你已提供 old_str/new_str，只差目标文件路径——补上
+  file_path 原样重试即可」。`get_old_str_arg`/`get_new_str_arg` 同步补工具名（文案前缀不动，
+  保住 read_first_hint 的 starts_with 匹配）；read/write/edit 三个文件工具 schema 的
+  file_path 描述标注「必填」，从源头降低复发率。沿用 v1.0.442 file_pattern /
+  v1.0.457 todo_write 的既定先例：宁可失败并给出形态示例，不做猜测式恢复。
 - **MCP 生命周期回归测试**（`cncoder-tools/tests/mcp_lifecycle.rs`，3 passed）：验证「添加说明」
   示例命令（Playwright / Tavily / Fetch / npm 搜索）按空白拆分可解析为合法 `McpServerConfig`、
   启用/停用对 token 的控制（启用零常驻、停用注销工具 + 回收进程 + 清单清零）、
@@ -33,6 +43,9 @@
   从不进入提示词——两者均**不击穿** Tier1/Tier2 前缀缓存。
 - MCP 工具清单经 schema 归一化 + 三级排序（名称→描述→参数）+ `locked_tools` 快照冻结，
   工具集合不漂移时提示词字节级稳定，前缀缓存命中率无回归。
+- 三个文件工具 schema 的 file_path 描述标注「必填」属 Tier1 静态前缀**一次性**变更
+  （非每轮漂移）；自教学报错只在失败回执中出现、不进系统 prompt。本轮实测会话缓存命中率
+  约 97%（57 轮推理仅冷启动 1 轮 cache_read=0）。
 
 ## [1.0.459] — 2026-10-12
 

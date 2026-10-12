@@ -796,7 +796,7 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径"},
+                    "file_path": {"type": "string", "description": "文件绝对路径（必填）"},
                     "offset": {"type": "integer", "description": "起始行号（0-based）"},
                     "limit": {"type": "integer", "description": "读取行数（不给则按默认一页 2000 行）"},
                     "with_hashes": {"type": "boolean", "description": "是否输出每行内容哈希"}
@@ -856,7 +856,7 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径"},
+                    "file_path": {"type": "string", "description": "文件绝对路径（必填）"},
                     "content": {"type": "string", "description": "完整文件内容"},
                     "then_run": {"type": "object", "description": "写入成功后立即执行的命令（可选）", "properties": {"command": {"type": "string", "description": "命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒"}}}
                 },
@@ -878,7 +878,7 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "文件绝对路径"},
+                    "file_path": {"type": "string", "description": "文件绝对路径（必填）"},
                     "old_str": {"type": "string", "description": "旧内容（逐字精确匹配，含缩进空白与换行；在文件中必须唯一）"},
                     "new_str": {"type": "string", "description": "新内容"},
                     "start_line": {"type": "integer", "description": "1-based 行号，多匹配时缩小范围"},

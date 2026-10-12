@@ -4871,7 +4871,7 @@ fn get_string_arg<'a>(args: &'a serde_json::Value, key: &str) -> ToolResult<&'a 
 ///
 /// 此函数先查 `path`（主要键），找不到再 fallback `file_path`（别名），
 /// 统一在一个地方解决命名不一致问题，保证文件系统类工具的首次调用成功率。
-fn get_path_arg(args: &serde_json::Value) -> ToolResult<&str> {
+fn get_path_arg<'a>(args: &'a serde_json::Value, tool: &str) -> ToolResult<&'a str> {
     args.get("path")
         .or_else(|| args.get("file_path"))
         // R-v1.0.307：模型常把文件路径参数写成 `file`（search_in_file/inspect 等工具
@@ -4880,9 +4880,46 @@ fn get_path_arg(args: &serde_json::Value) -> ToolResult<&str> {
         .or_else(|| args.get("file"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArguments {
-            tool: String::new(),
-            message: "缺少必需的路径参数 (path / file_path / file)".to_string(),
+            tool: tool.to_string(),
+            message: path_missing_message(args, tool),
         })
+}
+
+/// v1.0.460：路径缺失时的自教学报错。
+///
+/// 【实测事故】2026-10-12 12:11 模型调 edit_file 只传了
+/// `{intent, new_str, old_str}`，漏掉路径。旧文案只有
+/// 「缺少必需的路径参数 (path / file_path / file)」——不说目标工具、
+/// 不说正确形态长什么样，模型只能盲猜重试、浪费一轮推理。
+/// 沿用 v1.0.442（file_pattern 歧义点破）/ v1.0.457（todo_write 形态示例）
+/// 的既定先例：报错自带 canonical 形态示例 + 上下文点破「已给了什么、只缺什么」。
+///
+/// 注意保留「缺少必需的路径参数」前缀字面量——既有回归测试断言该子串。
+fn path_missing_message(args: &serde_json::Value, tool: &str) -> String {
+    let example = match tool {
+        "edit_file" => {
+            "{\"file_path\": \"E:/project/src/main.rs\", \"old_str\": \"旧片段（逐字精确）\", \"new_str\": \"新片段\"}"
+        }
+        "write_file" => {
+            "{\"file_path\": \"E:/project/src/main.rs\", \"content\": \"完整文件内容\"}"
+        }
+        "read_file" => {
+            "{\"file_path\": \"E:/project/src/main.rs\", \"offset\": 0, \"limit\": 2000}"
+        }
+        _ => "{\"file_path\": \"<文件绝对路径>\"}",
+    };
+    let mut msg = format!(
+        "缺少必需的路径参数 (path / file_path / file 任一)。{tool} 必须指定目标文件，\
+         正确形态: {example}"
+    );
+    // 上下文点破：参数体已具备、唯独缺路径时，明确告知「补一个键即可」，
+    // 避免模型误以为 old_str/new_str 也有问题而整体重写。
+    if tool == "edit_file" && args.get("old_str").is_some() && args.get("new_str").is_some() {
+        msg.push_str(
+            "\n你本次已提供 old_str / new_str，只差目标文件路径——补上 file_path 后原样重试即可，其余参数不必改动。",
+        );
+    }
+    msg
 }
 
 /// 可选版本的路径参数提取器
@@ -4894,23 +4931,27 @@ fn get_optional_path_arg(args: &serde_json::Value) -> Option<&str> {
 }
 
 /// old_str / old_string alias (edit_file, multi_edit)
-fn get_old_str_arg(args: &serde_json::Value) -> ToolResult<&str> {
+///
+/// v1.0.460：补 `tool` 参数填入错误信息，避免出现 "工具参数错误 []:" 的空工具名。
+/// 文案前缀「缺少必需参数 old_str」不可改动——execute_edit_file 依赖它做
+/// read_first_hint 的 starts_with 匹配。
+fn get_old_str_arg<'a>(args: &'a serde_json::Value, tool: &str) -> ToolResult<&'a str> {
     args.get("old_str")
         .or_else(|| args.get("old_string"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArguments {
-            tool: String::new(),
+            tool: tool.to_string(),
             message: "缺少必需参数 old_str (或 old_string)。edit 类工具需要 old_str 来定位要替换的旧内容；请提供准确复制的旧片段。若你想整体覆写/创建文件内容，应改用 write_file(file_path=..., content=...)".to_string(),
         })
 }
 
 /// new_str / new_string alias (edit_file, multi_edit)
-fn get_new_str_arg(args: &serde_json::Value) -> ToolResult<&str> {
+fn get_new_str_arg<'a>(args: &'a serde_json::Value, tool: &str) -> ToolResult<&'a str> {
     args.get("new_str")
         .or_else(|| args.get("new_string"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArguments {
-            tool: String::new(),
+            tool: tool.to_string(),
             message: "缺少必需参数 new_str (或 new_string)".to_string(),
         })
 }
@@ -5915,7 +5956,7 @@ async fn execute_read_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_path_arg(args)?;
+    let file_path = get_path_arg(args, "read_file")?;
 
     // URI 虚拟文件系统拦截：skill://、pr://、issue://、agent://、rule://
     if let Some(uri_result) = crate::uri_resolver::try_resolve_uri(file_path, context).await {
@@ -7067,7 +7108,7 @@ async fn execute_write_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_path_arg(args)?;
+    let file_path = get_path_arg(args, "write_file")?;
     let content = get_string_arg(args, "content").map_err(|_| ToolError::InvalidArguments {
         tool: "write_file".to_string(),
         message: "缺少必需参数 content".to_string(),
@@ -7133,8 +7174,8 @@ async fn execute_edit_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_path_arg(args)?;
-    let old_str = match get_old_str_arg(args) {
+    let file_path = get_path_arg(args, "edit_file")?;
+    let old_str = match get_old_str_arg(args, "edit_file") {
         Ok(v) => v,
         Err(e) => {
             let err = match (e, resolve_path(file_path, context)) {
@@ -7159,7 +7200,7 @@ async fn execute_edit_file(
                 .to_string(),
         });
     }
-    let new_str = get_new_str_arg(args)?;
+    let new_str = get_new_str_arg(args, "edit_file")?;
     if old_str == new_str {
         return Err(ToolError::InvalidArguments {
             tool: "edit_file".to_string(),
@@ -12994,6 +13035,61 @@ mod tests {
             "应读到文件内容: {}",
             content
         );
+    }
+
+    /// v1.0.460 回归（2026-10-12 12:11 真实失败）：edit_file 只传 old_str/new_str
+    /// 漏掉路径时，报错必须① 带工具名（不再是 "工具参数错误 []"）② 带 canonical
+    /// 形态示例 ③ 点破「只差路径」，让模型一轮改对而不是盲猜。
+    #[tokio::test]
+    async fn test_edit_file_missing_path_error_is_self_teaching() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 还原真实失败现场：模型给了 old_str / new_str，唯独漏了 file_path
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "intent": "改点什么",
+                    "old_str": "旧片段",
+                    "new_str": "新片段"
+                }),
+            )
+            .await;
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("缺少必需的路径参数"), "保留旧断言前缀: {}", err);
+        assert!(
+            err.contains("[edit_file]"),
+            "错误应带工具名而非空 []: {}",
+            err
+        );
+        assert!(err.contains("正确形态"), "应含 canonical 形态示例: {}", err);
+        assert!(
+            err.contains("file_path"),
+            "形态示例应点名 file_path: {}",
+            err
+        );
+        assert!(
+            err.contains("只差目标文件路径"),
+            "应点破「已给 old_str/new_str、只缺路径」: {}",
+            err
+        );
+    }
+
+    /// v1.0.460 回归：read_file 缺路径时报错同样带工具名与形态示例。
+    #[tokio::test]
+    async fn test_read_file_missing_path_error_includes_tool_name_and_shape() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor.execute("read_file", &serde_json::json!({})).await;
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("[read_file]"), "应带工具名: {}", err);
+        assert!(err.contains("正确形态"), "应含 canonical 形态示例: {}", err);
     }
 
     // ── JSON Schema 验证测试 ──
