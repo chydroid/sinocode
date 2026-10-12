@@ -189,14 +189,19 @@ else {
   if (-not $SkipBuild) {
     $cargoToml = Join-Path $repoRoot "Cargo.toml"
     $toml = [System.IO.File]::ReadAllText($cargoToml, [System.Text.Encoding]::UTF8)
-    $newToml = [regex]::Replace(
-      $toml,
-      '(?m)(\[workspace\.package\]\s*\r?\nversion\s*=\s*")[^"]+(")',
-      "`${1}$Version`${2}",
-      1
-    )
-    if ($newToml -eq $toml) { Die "Cargo.toml 版本行替换失败（未匹配到 [workspace.package] version）" }
-    [System.IO.File]::WriteAllText($cargoToml, $newToml, (New-Object System.Text.UTF8Encoding($false)))
+    $alreadyPattern = '(?m)(\[workspace\.package\]\s*\r?\nversion\s*=\s*")' + [regex]::Escape($Version) + '(")'
+    if ([regex]::IsMatch($toml, $alreadyPattern)) {
+      Write-Host "  Cargo.toml 已是 $Version（上次失败遗留，幂等复用）"
+    } else {
+      $newToml = [regex]::Replace(
+        $toml,
+        '(?m)(\[workspace\.package\]\s*\r?\nversion\s*=\s*")[^"]+(")',
+        "`${1}$Version`${2}",
+        1
+      )
+      if ($newToml -eq $toml) { Die "Cargo.toml 版本行替换失败（未匹配到 [workspace.package] version）" }
+      [System.IO.File]::WriteAllText($cargoToml, $newToml, (New-Object System.Text.UTF8Encoding($false)))
+    }
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try {
       & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\sync-version.ps1")
