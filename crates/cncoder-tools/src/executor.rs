@@ -13640,6 +13640,74 @@ fn beta() {
         assert!(!content.contains("b.txt"));
     }
 
+    /// v1.0.462：只给 file_pattern（无 content/pattern）时应直接按文件名 glob 成功，
+    /// 而不是用「缺少 pattern」挡下首次调用。
+    ///
+    /// 会话实证（2026-10-12 20:24 后）：`{"file_pattern":"routes.php","path":"...config"}`
+    /// 被教学报错挡下，模型不得不再花一轮改成 pattern —— 容错别名比报错教学更省。
+    #[tokio::test]
+    async fn test_search_files_file_pattern_only_treated_as_glob() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("routes.php"), b"<?php")
+            .await
+            .unwrap();
+        tokio::fs::write(temp_dir.path().join("other.php"), b"")
+            .await
+            .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "search_files",
+                &serde_json::json!({
+                    "file_pattern": "routes.php",
+                    "path": temp_dir.path().to_string_lossy()
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            result.success,
+            "只传 file_pattern 应容错为文件名 glob: {:?}",
+            result.error
+        );
+        let content = result.content.unwrap();
+        assert!(content.contains("routes.php"), "{}", content);
+        assert!(!content.contains("other.php"), "只应命中 routes.php: {}", content);
+        assert!(content.contains("参数提示"), "结果应附参数分工教学: {}", content);
+    }
+
+    /// v1.0.462：path 不存在（且形似文件）时必须返回可执行引导，
+    /// 而不是透出 rg 的原始 `IO error ... os error 2`（会话实证失败 call_a294d3...）。
+    #[tokio::test]
+    async fn test_search_files_missing_path_gives_actionable_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let missing = temp_dir.path().join("database.sql");
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 内容搜索与文件名搜索两条路径都要在派发 rg 前拦住
+        let cases = [
+            serde_json::json!({"content": "prepay_balance", "path": missing.to_string_lossy()}),
+            serde_json::json!({"pattern": "*.sql", "path": missing.to_string_lossy()}),
+        ];
+        for args in cases {
+            let result = executor.execute("search_files", &args).await.unwrap();
+            assert!(!result.success, "path 不存在不应成功: {:?}", result);
+            let err = result.error.unwrap_or_default();
+            assert!(err.contains("不存在") && err.contains("目录"), "{}", err);
+            assert!(
+                err.contains("文件"),
+                "形似文件的路径必须点明 path 不能是文件: {}",
+                err
+            );
+        }
+    }
+
     // ── analyze_project_structure 测试 ──
 
     // ── run_command cwd 回退测试 ──
@@ -17747,6 +17815,108 @@ fn beta() {
         );
         // 重定向/分段读取的恢复路径属于「曾存在但已失效」分支，
         // 由 `read_tool_result_missing_message_covers_both_branches` 覆盖。
+    }
+
+    /// v1.0.462：运行中批次用批次 UUID 查询必须是**成功**调用，
+    /// 返回 k/N 进度 + 已完成子代理的取回 id（根治等待期 id 幻觉）。
+    #[tokio::test]
+    async fn test_read_tool_result_running_batch_returns_progress() {
+        let store = crate::tool_result_store;
+        store::clear_batches();
+        store::register_batch(
+            "cn-batch-running-001",
+            "cn-batch-call-001",
+            vec![
+                store::BatchChild {
+                    id: "cn-child-a".to_string(),
+                    name: "explore-1".to_string(),
+                    description: "任务A".to_string(),
+                },
+                store::BatchChild {
+                    id: "cn-child-b".to_string(),
+                    name: "explore-2".to_string(),
+                    description: "任务B".to_string(),
+                },
+            ],
+        );
+        store::mark_batch_child_done("cn-batch-call-001", "cn-child-a", true);
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor =
+            ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+
+        // ① 批次 UUID → 进度
+        let r = executor
+            .execute(
+                "read_tool_result",
+                &serde_json::json!({"tool_call_id": "cn-batch-running-001"}),
+            )
+            .await
+            .unwrap();
+        assert!(r.success, "运行中批次查询应返回成功进度: {:?}", r.error);
+        let c = r.content.unwrap();
+        assert!(c.contains("已完成 1/2"), "{}", c);
+        assert!(c.contains("cn-child-a"), "已完成子代理必须给出取回 id: {}", c);
+
+        // ② 字面量工具名 → 自动引导到最近批次（会话实证的猜法之一）
+        let r = executor
+            .execute(
+                "read_tool_result",
+                &serde_json::json!({"tool_call_id": "run_subagents_parallel"}),
+            )
+            .await
+            .unwrap();
+        assert!(r.success, "字面量工具名应解析到最近批次: {:?}", r.error);
+        assert!(r.content.unwrap().contains("已完成 1/2"));
+
+        // ③ 自造 id（explore-2）仍失败，但报错后必须附运行中批次进度作为引导
+        let r = executor
+            .execute(
+                "read_tool_result",
+                &serde_json::json!({"tool_call_id": "explore-2"}),
+            )
+            .await
+            .unwrap();
+        assert!(!r.success);
+        assert!(
+            r.error.unwrap().contains("批次进度"),
+            "自造 id 的报错后必须附合法通道（运行批次进度）"
+        );
+
+        store::clear_batches();
+    }
+
+    /// v1.0.462：完成后的批次用批次 UUID 查询 → 分页返回聚合结果。
+    #[tokio::test]
+    async fn test_read_tool_result_completed_batch_returns_aggregate() {
+        let store = crate::tool_result_store;
+        store::clear_batches();
+        store::register_batch(
+            "cn-batch-done-002",
+            "cn-batch-call-002",
+            vec![store::BatchChild {
+                id: "cn-child-c".to_string(),
+                name: "explore-1".to_string(),
+                description: "任务C".to_string(),
+            }],
+        );
+        store::complete_batch("cn-batch-call-002", true, "聚合结论XYZ");
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor =
+            ToolExecutor::new(registry, test_context(tempfile::tempdir().unwrap().path()));
+
+        let r = executor
+            .execute(
+                "read_tool_result",
+                &serde_json::json!({"tool_call_id": "cn-batch-done-002"}),
+            )
+            .await
+            .unwrap();
+        assert!(r.success, "完成批次应返回聚合结果: {:?}", r.error);
+        assert!(r.content.unwrap().contains("聚合结论XYZ"));
+
+        store::clear_batches();
     }
 
     /// 回归（2026-10-08 会话实证）：`read_tool_result` 必须接受 `id` 别名。
