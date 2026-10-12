@@ -1,3 +1,26 @@
+## [1.0.461] — 2026-10-12
+
+### 修复：MCP 服务器添加失败只有"启动超时"的问题 + Tavily 包名 404
+
+- **修复 Tavily 一键填充包名错误（导致必然超时）**：设置页预置与文档示例用的是
+  `npx -y @tavily/mcp`，但该包在 npm 上不存在（registry 返回 404，Tavily 官方包名是
+  **`tavily-mcp`**）。npx 拉包失败后子进程无法完成 MCP 握手，旧逻辑只能干等满 30 秒
+  抛一句"启动超时"。已修正一键填充参数、添加说明文案与生命周期测试（老配置里的
+  `@tavily/mcp` 识别保留向后兼容，但安装会明确提示正确包名）。
+- **MCP 启动失败诊断增强**（install_mcp_skill / set_mcp_enabled / 按需冷启动三处入口）：
+  超时或握手失败时，错误信息追加**子进程退出码 + stderr 尾部（600 字符，按字符边界截断
+  不劈开中文）**，并按 stderr 内容给中文排查建议——包名 404（附正确包名）、node/uvx
+  未安装（提示安装与重启）、API Key 缺失、首次拉取慢可重试。诊断在 stop() 杀进程前抓取。
+- **添加说明实测校正**：逐个真实握手验证 5 个示例——Playwright / npm 搜索 / Docker /
+  Tavily（正确包名）均可启动；Fetch 为官方 Python 包（npm 同名包是 security 占位不可用），
+  文案补充 `pip install uv` 安装 uv/uvx 的方法与"装完重启应用"；Docker 标注为社区第三方实现。
+- **前端失败提示**：添加 MCP 失败 toast 延长到 15 秒、支持多行与滚动（max-w-md），
+  完整诊断不再被一行截断。
+- **发布脚本加固**：JSON 正文非 ASCII 一律 `\uXXXX` 转义（穿透 ADAS 网关 GBK 转码，
+  根治 Gitee MySQL `Incorrect string value` 400，已实测中文正确还原）；Send-Json 改为
+  curl.exe / .NET HttpClient 双引擎自动回退；`-UploadOnly` 放宽为允许本地有改动、
+  目标版本等于已推送 tag（发布中途失败续传场景）。
+
 ## [1.0.460] — 2026-10-12
 
 ### 修复：「自动审批低风险」开关接线纠正 + 一键发布命令

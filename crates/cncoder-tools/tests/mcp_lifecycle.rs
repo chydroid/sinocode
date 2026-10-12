@@ -104,9 +104,10 @@ fn example_commands_parse_into_valid_mcp_config() {
         true,
     );
 
-    // Tavily: npx -y @tavily/mcp（后端会自动注入国内镜像）
-    let tavily_args: Vec<String> = "-y @tavily/mcp".split_whitespace().map(String::from).collect();
-    assert_eq!(tavily_args, vec!["-y", "@tavily/mcp"]);
+    // Tavily: npx -y tavily-mcp（官方包名无 @tavily/ 前缀；后端会自动注入国内镜像）
+    let tavily_args: Vec<String> = "-y tavily-mcp".split_whitespace().map(String::from).collect();
+    assert_eq!(tavily_args, vec!["-y", "tavily-mcp"]);
+    let _ = make_config("Tavily Search", "npx".to_string(), tavily_args, true);
 
     // Fetch: uvx mcp-server-fetch
     let fetch_args: Vec<String> = "mcp-server-fetch".split_whitespace().map(String::from).collect();

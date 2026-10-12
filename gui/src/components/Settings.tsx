@@ -1756,7 +1756,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     if (preset === "tavily") {
       setNewMcpName("Tavily Search");
       setNewMcpCommand("npx");
-      setNewMcpArgs("-y @tavily/mcp");
+      setNewMcpArgs("-y tavily-mcp");
       setNewMcpEnvKey("TAVILY_API_KEY");
       setNewMcpEnvValue("");
       toast("info", "已填充 Tavily 参数；TAVILY_BASE_URL 将自动指向国内镜像 api.tavily.cn，只需填写 API Key 即可安装", 4000);
@@ -1787,7 +1787,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       toast("success", `MCP 服务器 '${newMcpName.trim()}' 安装成功`, 3000);
     } catch (err) {
       console.error("Failed to add MCP server:", err);
-      toast("error", `添加 MCP 服务器失败: ${err}`, 4000);
+      toast("error", `添加 MCP 服务器失败: ${err}`, 15000);
     }
   }, [newMcpName, newMcpCommand, newMcpArgs, newMcpEnvKey, newMcpEnvValue, loadMcpServers]);
 
@@ -3591,13 +3591,13 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 <p>常见 MCP 服务器安装示例：</p>
                 <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
                   <span className="text-accent">Playwright</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @playwright/mcp</code></span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @playwright/mcp</code>（浏览器自动化，首次启动会下载浏览器内核）</span>
                   <span className="text-accent">Docker</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y mcp-server-docker</code>（需安装 Docker Desktop）</span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y mcp-server-docker</code>（社区第三方实现，需安装并启动 Docker Desktop）</span>
                   <span className="text-accent">Fetch</span>
-                  <span>命令: <code className="text-text-secondary">uvx</code> 参数: <code className="text-text-secondary">mcp-server-fetch</code>（Python 包，需安装 <code className="text-text-secondary">uv</code>）</span>
+                  <span>命令: <code className="text-text-secondary">uvx</code> 参数: <code className="text-text-secondary">mcp-server-fetch</code>（官方 Python 包；需先装 uv：终端执行 <code className="text-text-secondary">pip install uv</code>，装完重启 CnCoder）</span>
                   <span className="text-accent">Tavily Search</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @tavily/mcp</code>（API Key 填在下方"API Key"字段，自动内置国内镜像 <code className="text-text-secondary">api.tavily.cn</code>，国内可直接使用）
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y tavily-mcp</code>（注意官方包名是 <code className="text-text-secondary">tavily-mcp</code>，没有 @tavily/ 前缀；API Key 填在下方"API Key"字段，自动内置国内镜像 <code className="text-text-secondary">api.tavily.cn</code>，国内可直接使用）
                     <button
                       type="button"
                       onClick={() => fillRecommendedMcp("tavily")}
@@ -3612,10 +3612,13 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 <div className="pt-1 border-t border-border/50">
                   <p className="font-medium text-text-secondary">⚠ 如果添加失败：</p>
                   <ol className="list-decimal list-inside mt-1 space-y-0.5">
-                    <li>确认已安装对应的运行时（Node.js、Python 等）</li>
+                    <li>失败提示现在会附带子进程退出码与 stderr 尾部，先按其中"排查建议"处理</li>
+                    <li>超时报"包名/404"：核对参数里的包名是否与官方一致（如 Tavily 是 <code className="text-text-secondary">tavily-mcp</code>）</li>
+                    <li>首次通过 npx/uvx 拉取服务器可能要几十秒，网络较慢时可重试一次</li>
+                    <li>确认已安装对应运行时：npm 类需 Node.js（<code className="text-text-secondary">where npx</code>），Python 类需 uv（<code className="text-text-secondary">pip install uv</code>）</li>
                     <li>如果报 "program not found"，在终端执行 <code className="text-text-secondary">where npx</code> 确认命令所在路径，填入"命令"字段</li>
                     <li>如果报 "不是有效的 Win32 应用程序"，在"命令"字段填入 <code className="text-text-secondary">cmd.exe</code>，参数开头加 <code className="text-text-secondary">/c</code> 和原命令路径（如 <code className="text-text-secondary">/c C:\Users\用户名\AppData\Roaming\npm\npx.cmd</code>）</li>
-                    <li>添加后重启 CnCoder 生效</li>
+                    <li>安装运行时或修改 PATH 后，需重启 CnCoder 才能生效</li>
                   </ol>
                 </div>
               </div>

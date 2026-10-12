@@ -1055,6 +1055,87 @@ impl StdioMcpClient {
 
         Ok(tools)
     }
+
+    /// 启动/握手失败时的可读诊断（v1.0.461）。
+    ///
+    /// 30 秒超时时调用方只能看到干巴巴的"启动超时"，但真正原因几乎都在子进程
+    /// 状态 / stderr 里：npx 包名 404、node/uvx 未安装、首次下载慢、Key 缺失。
+    /// 这里汇总退出码与 stderr 尾部，并对高频错误附中文排查建议。
+    /// 必须在进程仍存活（[`Self::stop`] 之前）时调用。
+    pub(crate) async fn failure_diagnostic(&mut self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+
+        // ① 子进程是否已退出（退出码）
+        let exit_code = match self.child.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
+                _ => None,
+            },
+            None => Some(-1),
+        };
+        match exit_code {
+            Some(code) => parts.push(format!(
+                "子进程已退出（退出码 {code}）——通常是命令本身报错（包名错误 / 未安装 / 缺少 Key）"
+            )),
+            None => parts.push("子进程仍在运行但 30 秒内未完成 MCP 握手".to_string()),
+        }
+
+        // ② stderr 尾部（限长，按字符边界截断避免劈开中文）
+        let stderr_tail = {
+            let empty = Arc::new(Mutex::new(String::new()));
+            let full = self
+                .stderr_output
+                .as_ref()
+                .unwrap_or(&empty)
+                .lock()
+                .await
+                .clone();
+            const MAX_CHARS: usize = 600;
+            if full.chars().count() > MAX_CHARS {
+                let skip = full.chars().count() - MAX_CHARS;
+                full.chars().skip(skip).collect::<String>()
+            } else {
+                full
+            }
+        };
+
+        // ③ 高频错误的中文排查建议（基于 stderr 文本匹配）
+        let lower = stderr_tail.to_lowercase();
+        let mut hints: Vec<&str> = Vec::new();
+        if lower.contains("404")
+            || lower.contains("is not in this registry")
+            || lower.contains("could not determine executable")
+            || lower.contains("nonexecutable")
+        {
+            hints.push("包名可能写错或不存在于包源，请核对命令/参数中的包名（Tavily 官方 npm 包名是 tavily-mcp，而非 @tavily/mcp）");
+        }
+        if lower.contains("program not found")
+            || lower.contains("no such file")
+            || lower.contains("系统找不到")
+            || lower.contains("not recognized as")
+        {
+            hints.push("启动命令未找到：请确认已安装 node/npx（npm 类服务器）或 uv/uvx（Python 类服务器）且在 PATH 中，安装后需重启本应用");
+        }
+        if lower.contains("api key")
+            || lower.contains("api_key")
+            || lower.contains("tavily_api_key")
+        {
+            hints.push("服务器报 API Key 缺失或无效，请在环境变量中补全对应的 Key");
+        }
+        if exit_code.is_none() && stderr_tail.trim().is_empty() {
+            hints.push("首次通过 npx/uvx 拉取服务器可能耗时较长，请确认网络可访问对应包源后重试");
+        }
+
+        if stderr_tail.trim().is_empty() {
+            parts.push("stderr 无输出".to_string());
+        } else {
+            parts.push(format!("stderr（尾部）：{}", stderr_tail.trim()));
+        }
+        for h in hints {
+            parts.push(format!("排查建议：{h}"));
+        }
+        parts.join("\n")
+    }
 }
 
 impl Drop for StdioMcpClient {
@@ -1632,6 +1713,17 @@ impl McpClient {
         match &mut self.inner {
             McpClientInner::Stdio(client) => client.start().await,
             McpClientInner::Http(client) => client.initialize().await,
+        }
+    }
+
+    /// 启动/握手失败后的诊断信息（v1.0.461）。
+    ///
+    /// 仅 stdio 传输有子进程/stderr 可查；HTTP 传输返回空串（调用方回退到
+    /// 原有的通用错误文案）。必须在 [`Self::stop`] 之前调用。
+    pub async fn start_failure_hint(&mut self) -> String {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => client.failure_diagnostic().await,
+            McpClientInner::Http(_) => String::new(),
         }
     }
 
@@ -2479,6 +2571,50 @@ impl McpSchemaCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn diag_client() -> StdioMcpClient {
+        StdioMcpClient::new(McpServerConfig {
+            name: "diag-probe".to_string(),
+            command: "npx".to_string(),
+            args: vec!["-y".to_string(), "tavily-mcp".to_string()],
+            env: std::collections::HashMap::new(),
+            auto_connect: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_failure_diagnostic_without_start_reports_missing_child() {
+        let mut client = diag_client();
+        let d = client.failure_diagnostic().await;
+        // 从未 spawn：child=None 映射为退出码 -1，stderr 为空
+        assert!(d.contains("退出码 -1"), "诊断: {d}");
+        assert!(d.contains("stderr 无输出"), "诊断: {d}");
+    }
+
+    #[tokio::test]
+    async fn test_failure_diagnostic_detects_npm_404_and_hint() {
+        let mut client = diag_client();
+        client.stderr_output = Some(Arc::new(Mutex::new(
+            "npm error 404 Not Found - GET https://registry/xxx/@tavily%2fmcp".to_string(),
+        )));
+        let d = client.failure_diagnostic().await;
+        assert!(d.contains("npm error 404"), "诊断: {d}");
+        assert!(d.contains("tavily-mcp"), "应给出正确包名建议，诊断: {d}");
+    }
+
+    #[tokio::test]
+    async fn test_failure_diagnostic_truncates_long_multibyte_stderr() {
+        let mut client = diag_client();
+        // 800 个中文字符（多字节），截断必须按字符边界、不 panic、不劈开 UTF-8
+        let long = "错".repeat(800);
+        client.stderr_output = Some(Arc::new(Mutex::new(long)));
+        let d = client.failure_diagnostic().await;
+        // 600 字符上限 + 前缀文案
+        assert!(d.chars().count() < 700, "诊断应被限长，实际 {} 字符", d.chars().count());
+        assert!(d.contains("错"), "诊断: {d}");
+        // 能成功按 UTF-8 收集即说明没有产生非法字符串
+        let _ = d.len();
+    }
 
     #[test]
     fn test_mcp_schema_cache_set_get() {

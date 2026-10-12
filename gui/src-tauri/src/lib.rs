@@ -10243,6 +10243,19 @@ async fn get_mcp_configs() -> Result<Vec<cncoder_tools::mcp::McpServerConfig>, S
     Ok(load_mcp_configs().await)
 }
 
+/// 停止 MCP 客户端前抓取启动诊断（v1.0.461）。
+///
+/// 必须在 `client.stop()` 之前调用（stop 会杀掉子进程、丢失 stderr）。
+/// 返回追加到错误消息后的文本：有诊断时带两个前导换行，无诊断时为空串。
+async fn mcp_failure_extra(client: &mut McpClient) -> String {
+    let hint = client.start_failure_hint().await;
+    if hint.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{hint}")
+    }
+}
+
 /// 安装 MCP Skill（带 dry-run 验证）
 ///
 /// 启动 MCP 服务器并调用 list_tools 验证连接是否正常。
@@ -10345,12 +10358,17 @@ async fn install_mcp_skill(
     match tokio::time::timeout(start_timeout, client.start()).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
+            // stop 前取子进程/stderr 诊断（包名 404、命令未安装、Key 缺失等真实原因）
+            let extra = mcp_failure_extra(&mut client).await;
             let _ = client.stop().await;
-            return Err(format!("MCP 服务器 '{}' 启动失败: {}", name, e));
+            return Err(format!("MCP 服务器 '{name}' 启动失败: {e}{extra}"));
         }
         Err(_) => {
+            let extra = mcp_failure_extra(&mut client).await;
             let _ = client.stop().await;
-            return Err(format!("MCP 服务器 '{}' 启动超时（30秒）", name));
+            return Err(format!(
+                "MCP 服务器 '{name}' 启动超时（30 秒内未完成握手）{extra}"
+            ));
         }
     }
 
@@ -10359,12 +10377,16 @@ async fn install_mcp_skill(
     let tools = match tokio::time::timeout(list_timeout, client.list_tools()).await {
         Ok(Ok(tools)) => tools,
         Ok(Err(e)) => {
+            let extra = mcp_failure_extra(&mut client).await;
             let _ = client.stop().await;
-            return Err(format!("MCP 服务器 '{}' list_tools 失败: {}", name, e));
+            return Err(format!("MCP 服务器 '{name}' list_tools 失败: {e}{extra}"));
         }
         Err(_) => {
+            let extra = mcp_failure_extra(&mut client).await;
             let _ = client.stop().await;
-            return Err(format!("MCP 服务器 '{}' list_tools 超时（15秒）", name));
+            return Err(format!(
+                "MCP 服务器 '{name}' list_tools 超时（15 秒）{extra}"
+            ));
         }
     };
 
@@ -10694,12 +10716,16 @@ async fn set_mcp_enabled(
             match tokio::time::timeout(std::time::Duration::from_secs(30), client.start()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
+                    let extra = mcp_failure_extra(&mut client).await;
                     let _ = client.stop().await;
-                    return Err(format!("MCP 服务器 '{}' 启动失败: {}", name, e));
+                    return Err(format!("MCP 服务器 '{name}' 启动失败: {e}{extra}"));
                 }
                 Err(_) => {
+                    let extra = mcp_failure_extra(&mut client).await;
                     let _ = client.stop().await;
-                    return Err(format!("MCP 服务器 '{}' 启动超时（30秒）", name));
+                    return Err(format!(
+                        "MCP 服务器 '{name}' 启动超时（30 秒内未完成握手）{extra}"
+                    ));
                 }
             }
             let tools =
@@ -10708,12 +10734,16 @@ async fn set_mcp_enabled(
                 {
                     Ok(Ok(tools)) => tools,
                     Ok(Err(e)) => {
+                        let extra = mcp_failure_extra(&mut client).await;
                         let _ = client.stop().await;
-                        return Err(format!("MCP 服务器 '{}' list_tools 失败: {}", name, e));
+                        return Err(format!("MCP 服务器 '{name}' list_tools 失败: {e}{extra}"));
                     }
                     Err(_) => {
+                        let extra = mcp_failure_extra(&mut client).await;
                         let _ = client.stop().await;
-                        return Err(format!("MCP 服务器 '{}' list_tools 超时（30秒）", name));
+                        return Err(format!(
+                            "MCP 服务器 '{name}' list_tools 超时（30 秒）{extra}"
+                        ));
                     }
                 };
             let tool_count = tools.len();

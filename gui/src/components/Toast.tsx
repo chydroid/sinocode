@@ -212,10 +212,10 @@ export const ToastContainer: React.FC = () => {
         return (
           <div
             key={t.id}
-            className={`px-3 py-2 rounded-lg shadow-lg text-sm flex items-start gap-2 pointer-events-auto animate-slide-in border-l-4 ${TOAST_STYLES[t.type]}`}
+            className={`px-3 py-2 rounded-lg shadow-lg text-sm flex items-start gap-2 pointer-events-auto animate-slide-in border-l-4 max-w-md ${TOAST_STYLES[t.type]}`}
           >
             <span className="mt-0.5">{icon}</span>
-            <span className="flex-1 break-words leading-snug">{t.message}</span>
+            <span className="flex-1 break-words whitespace-pre-line leading-snug max-h-[40vh] overflow-y-auto">{t.message}</span>
             {/* 操作按钮 */}
             {t.action && (
               <button

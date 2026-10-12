@@ -206,24 +206,45 @@ impl LazyUserMcpHub {
         match tokio::time::timeout(Duration::from_secs(30), client.start()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
+                // stop 前取子进程/stderr 诊断（包名 404、命令未安装等真实原因）
+                let hint = client.start_failure_hint().await;
                 let _ = client.stop().await;
-                return Err(sanitize_err(&e.to_string()));
+                return Err(sanitize_err(&if hint.trim().is_empty() {
+                    e.to_string()
+                } else {
+                    format!("{e}\n{hint}")
+                }));
             }
             Err(_) => {
+                let hint = client.start_failure_hint().await;
                 let _ = client.stop().await;
-                return Err("启动超时（30s）".to_string());
+                return Err(sanitize_err(&if hint.trim().is_empty() {
+                    "启动超时（30 秒内未完成握手）".to_string()
+                } else {
+                    format!("启动超时（30 秒内未完成握手）\n{hint}")
+                }));
             }
         }
 
         let tools = match tokio::time::timeout(Duration::from_secs(30), client.list_tools()).await {
             Ok(Ok(t)) => t,
             Ok(Err(e)) => {
+                let hint = client.start_failure_hint().await;
                 let _ = client.stop().await;
-                return Err(sanitize_err(&e.to_string()));
+                return Err(sanitize_err(&if hint.trim().is_empty() {
+                    e.to_string()
+                } else {
+                    format!("{e}\n{hint}")
+                }));
             }
             Err(_) => {
+                let hint = client.start_failure_hint().await;
                 let _ = client.stop().await;
-                return Err("获取工具列表超时（30s）".to_string());
+                return Err(sanitize_err(&if hint.trim().is_empty() {
+                    "获取工具列表超时（30 秒）".to_string()
+                } else {
+                    format!("获取工具列表超时（30 秒）\n{hint}")
+                }));
             }
         };
         let tool_count = tools.len();
