@@ -60,12 +60,13 @@ describe("detectAtReference", () => {
 });
 
 describe("getTypeCandidates", () => {
-  it("空 query 返回全部 4 项", () => {
+  it("空 query 返回全部 5 项（含 R-FIX-2026-10-12 新增的技能）", () => {
     const result = getTypeCandidates("");
-    expect(result).toHaveLength(4);
+    expect(result).toHaveLength(5);
     expect(result.map((t) => t.prefix).sort()).toEqual([
       "docs",
       "file",
+      "skill",
       "symbol",
       "url",
     ]);
@@ -77,10 +78,10 @@ describe("getTypeCandidates", () => {
     expect(result[0].prefix).toBe("file");
   });
 
-  it("'s' 前缀返回 symbol 项", () => {
+  it("'s' 前缀返回 symbol 与 skill 两项", () => {
     const result = getTypeCandidates("s");
-    expect(result).toHaveLength(1);
-    expect(result[0].prefix).toBe("symbol");
+    expect(result).toHaveLength(2);
+    expect(result.map((t) => t.prefix).sort()).toEqual(["skill", "symbol"]);
   });
 
   it("'xyz' 无效前缀返回空数组", () => {

@@ -1048,6 +1048,12 @@ pub enum AgentStreamEvent {
     /// 警告（调试阶段在前端精简显示的重要日志）
     Warning(String),
 
+    /// 系统消息（R-FIX-2026-10-12：斜杠系统命令的执行结果回执）
+    ///
+    /// 与 Warning 的区别：这是**成功/中性**的系统级反馈（如「已清空会话」
+    /// 「已保存」「已撤销」），前端以灰色信息框展示，不用警告色。
+    System(String),
+
     /// 需要用户审批（支持批量工具）
     ApprovalRequired {
         /// 需要审批的工具列表（工具名, 风险等级, 参数）
@@ -17383,6 +17389,16 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
 
         // 2) 完整内容入库，供 read_tool_result 分页取回（与 B1 截断提示配套）
         cncoder_tools::tool_result_store::store_result(&c.call_id, &text);
+        // v1.0.462：子代理批次同步收口批次进度登记 —— 此后 read_tool_result
+        // 用批次 UUID 查到的是聚合结果而非 k/N 进度。abandon 路径同样经此函数，
+        // 失败/放弃的批次会以失败态收口（模型能据查询结果判断要不要重派）。
+        if c.tool_name == "run_subagents_parallel" {
+            cncoder_tools::tool_result_store::complete_batch(
+                &c.call_id,
+                c.outcome.success,
+                &text,
+            );
+        }
 
         // 3) token 回流（并行子代理批次把自己的消耗计入父会话统计）
         self.state.total_input_tokens += c.outcome.input_tokens;
@@ -21764,6 +21780,13 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             let prog_tx = self.async_progress_tx.clone();
             let prog_call_id = call_id.to_string();
             manager.set_progress_callback(Some(Arc::new(move |e: crate::subagent::SubagentProgressEvent| {
+                // v1.0.462：同步更新批次进度登记，让等待窗口内的
+                // read_tool_result(批次 UUID) 能查到 k/N 与已完成子代理的取回 id。
+                cncoder_tools::tool_result_store::mark_batch_child_done(
+                    &prog_call_id,
+                    &e.result.id,
+                    e.success,
+                );
                 let detail = if e.success {
                     let head = e.result.output.trim().lines().next().unwrap_or("").trim();
                     if head.is_empty() {
@@ -21866,6 +21889,34 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         let router_for_task = self.router.clone();
         let batch_id = uuid::Uuid::new_v4().to_string();
         let label = format!("{} 个子代理并行执行", task_count);
+
+        // v1.0.462：在派出前预生成每个子代理的 id 并登记**批次进度通道**。
+        //
+        // 【根因】后台批次等待窗口（实测 2~5 分钟）内，模型有真实的查进度 /
+        // 提前取结论需求，但 read_tool_result 对批次 id 一律报错，通道被堵死，
+        // 模型便反复猜测 id（字面量 "run_subagents_parallel"、"explore-2"、
+        // 回执里的批次 UUID）——20:24 后会话 6 起工具失败里 4 起同源。
+        // 这里把回执里的批次 UUID 变成**合法查询键**：运行中返回 k/N 进度与
+        // 已完成子代理的取回 id，完成后返回聚合结果（见 tool_result_store）。
+        for (config, _) in configs.iter_mut() {
+            if config.id.is_none() {
+                config.id = Some(uuid::Uuid::new_v4().to_string());
+            }
+        }
+        let batch_children: Vec<cncoder_tools::tool_result_store::BatchChild> = configs
+            .iter()
+            .map(|(c, _)| cncoder_tools::tool_result_store::BatchChild {
+                id: c.id.clone().unwrap_or_default(),
+                name: c.name.clone(),
+                description: c.description.chars().take(80).collect(),
+            })
+            .collect();
+        cncoder_tools::tool_result_store::register_batch(
+            &batch_id,
+            call_id,
+            batch_children,
+        );
+
         self.register_async_tool(
             crate::async_tool::AsyncTaskMeta {
                 call_id: call_id.to_string(),
@@ -21885,20 +21936,23 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             ),
         );
 
-        // v1.0.457：批次 UUID 必须标注「不可作为 read_tool_result 的键」。
+        // v1.0.462：批次 UUID 现在是 read_tool_result 的**合法查询键**。
         //
-        // 【会话实证】模型照着这行把批次 UUID 传给 read_tool_result，必然 miss，
-        // 而当时的 miss 文案又是一堆猜测式原因，模型连续两次走上错误恢复路径。
-        // 批次标识是给日志/UI 追踪用的，**其结果会自动回填到本条工具结果**，
-        // 根本不需要也不应该另行读取 —— 这句说明就是为掐断这个误区。
+        // 【会话实证】v1.0.457 曾把这里写成「批次 UUID 不是可读键、不要轮询」，
+        // 但等待窗口（实测 2~5 分钟）内模型的查进度需求是真实存在的，堵死通道
+        // 只会让它反复猜测各种 id（20:24 后会话 4 起工具失败同源）。
+        // 现在改为**提供合法通道并明确告知用法**：运行中查得 k/N 进度与已完成
+        // 子代理的取回 id，完成后查得聚合结果；同时仍提示优先去做独立工作。
         let placeholder = format!(
-            "已派出 {} 个子代理并行执行（批次 {}，仅用于日志追踪，\
-             **不是** read_tool_result 的键）。\n\
-             它们正在后台运行，结果会在完成后**自动回填到本条工具结果**中，\
+            "已派出 {} 个子代理并行执行（批次 {}）。\n\
+             它们正在后台运行，结果会在全部完成后**自动回填到本条工具结果**，\
              你不需要轮询，也不要用相同参数重复派发同一批任务。\n\
-             现在可以继续推进不依赖这些结论的工作（阅读已有文件、规划方案、\
-             处理其它独立子任务）；如果暂时没有可并行推进的事，直接等待即可。",
-            task_count, batch_id
+             若确需确认进度，可调用 read_tool_result(tool_call_id=\"{}\")：\
+             运行中返回「已完成 k/N」与每个子代理状态（已完成者可立即按其 id 取回完整结论），\
+             全部完成后则直接返回聚合结果。\n\
+             现在优先继续推进不依赖这些结论的工作（阅读已有文件、规划方案、\
+             处理其它独立子任务）；没有可并行推进的事时再查询或等待即可。",
+            task_count, batch_id, batch_id
         );
 
         Ok(cncoder_tools::types::ToolExecutionResult::success(

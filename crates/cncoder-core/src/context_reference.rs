@@ -10,6 +10,7 @@
 //! - `@symbol:function_name`        - 引用符号定义
 //! - `@docs:keyword`                - 引用文档段落
 //! - `@url:https://example.com`     - 引用 URL 内容（F1: 自动获取）
+//! - `@skill:skill_name`             - 引用已安装技能的完整内容（R-FIX-2026-10-12）
 //!
 //! # 展开格式
 //!
@@ -48,6 +49,8 @@ pub enum ReferenceType {
     Docs,
     /// URL 引用：@url:url
     Url,
+    /// 技能引用：@skill:name（引用已安装技能的完整内容，R-FIX-2026-10-12）
+    Skill,
 }
 
 /// 解析出的引用
@@ -147,7 +150,7 @@ const SYMBOL_CONTEXT_LINES: usize = 2;
 
 /// 从文本中解析所有 @ 引用
 ///
-/// 支持 `@file:path` `@folder:path` `@symbol:name` `@docs:keyword` `@url:url` 语法。
+/// 支持 `@file:path` `@folder:path` `@symbol:name` `@docs:keyword` `@url:url` `@skill:name` 语法。
 /// 不解析代码块中的 @（围栏代码块 ` ``` ` 和行内代码 ` ` 内的 @ 会被跳过）。
 ///
 /// # 示例
@@ -163,7 +166,7 @@ const SYMBOL_CONTEXT_LINES: usize = 2;
 /// `text` 以避免每个 doctest 单独编译成 crate 在本机触发 Windows
 /// `ERROR_PIPE_BUSY`（Os code 231）导致编译失败。
 pub fn parse_references(text: &str) -> Vec<ContextReference> {
-    let re = Regex::new(r"@(?P<type>file|folder|symbol|docs|url):(?P<target>[^\s]+)").unwrap();
+    let re = Regex::new(r"@(?P<type>file|folder|symbol|docs|url|skill):(?P<target>[^\s]+)").unwrap();
     let mut refs = Vec::new();
     let mut in_fenced = false;
 
@@ -193,6 +196,7 @@ pub fn parse_references(text: &str) -> Vec<ContextReference> {
                 "symbol" => ReferenceType::Symbol,
                 "docs" => ReferenceType::Docs,
                 "url" => ReferenceType::Url,
+                "skill" => ReferenceType::Skill,
                 _ => continue,
             };
             refs.push(ContextReference {
@@ -221,6 +225,7 @@ pub async fn expand_reference(
         ReferenceType::Symbol => expand_symbol(reference, working_dir),
         ReferenceType::Docs => expand_docs(reference, working_dir),
         ReferenceType::Url => expand_url(reference).await,
+        ReferenceType::Skill => expand_skill(reference, working_dir).await,
     }
 }
 
@@ -487,6 +492,58 @@ async fn expand_url(reference: &ContextReference) -> ExpandedReference {
     }
 }
 
+/// 展开技能引用：@skill:name（R-FIX-2026-10-12）
+///
+/// 用户显式 @ 某个已安装技能时，把该技能 SKILL.md 的完整正文注入上下文，
+/// 让模型**明确**按该技能的工作流程执行（区别于系统提示里仅列元数据、
+/// 由模型自行决定是否用 read_file 加载 skill:// 的被动方式）。
+///
+/// 内容来源：`cncoder_plugins::PluginRuntime`（含内存索引未命中时的磁盘兜底扫描），
+/// 覆盖 用户级/项目级 skills/ 与已安装插件包内的 skills/。仅在有 @skill: 引用时
+/// 才惰性构建 runtime，无额外常驻开销。
+async fn expand_skill(reference: &ContextReference, working_dir: &str) -> ExpandedReference {
+    let name = reference.target.trim();
+    let runtime = match cncoder_plugins::PluginRuntime::new(PathBuf::from(working_dir)).await {
+        Ok(rt) => rt,
+        Err(e) => {
+            return ExpandedReference {
+                reference: reference.clone(),
+                content: String::new(),
+                estimated_tokens: 0,
+                success: false,
+                error: Some(format!("加载技能系统失败: {}", e)),
+            }
+        }
+    };
+    match runtime.load_skill_content(name) {
+        Ok(content) => {
+            let header = format!(
+                "【技能 {} 已显式引用】用户通过 @ 明确要求使用本技能，请严格遵循以下工作流程：",
+                name
+            );
+            let full = format!("{}\n\n{}", header, content.body);
+            let tokens = TokenCounter::count_tokens(&full);
+            ExpandedReference {
+                reference: reference.clone(),
+                content: full,
+                estimated_tokens: tokens,
+                success: true,
+                error: None,
+            }
+        }
+        Err(_) => ExpandedReference {
+            reference: reference.clone(),
+            content: String::new(),
+            estimated_tokens: 0,
+            success: false,
+            error: Some(format!(
+                "未找到技能 '{}'。已安装技能可在「设置 → 插件管理 → 已安装」查看；输入 @ 后选择「技能」可从候选中挑选，避免拼写错误。",
+                name
+            )),
+        },
+    }
+}
+
 /// 展开目录引用：F1 新增
 ///
 /// 递归收集目录下的源代码与文档文件，输出文件树概览 + 每个文件的头部内容。
@@ -742,6 +799,10 @@ fn reference_xml_tags(reference: &ContextReference) -> (String, String) {
             format!("  <url href=\"{}\">", reference.target),
             "  </url>".to_string(),
         ),
+        ReferenceType::Skill => (
+            format!("  <skill name=\"{}\">", reference.target),
+            "  </skill>".to_string(),
+        ),
     }
 }
 
@@ -817,6 +878,46 @@ fn ensure_path_within_dir(target: &Path, working_dir: &str) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_skill_reference() {
+        // R-FIX-2026-10-12：@skill:name 显式引用已安装技能
+        let refs = parse_references("请使用 @skill:frontend-design 这个技能");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].ref_type, ReferenceType::Skill);
+        assert_eq!(refs[0].target, "frontend-design");
+        assert_eq!(refs[0].raw, "@skill:frontend-design");
+    }
+
+    #[tokio::test]
+    async fn test_expand_skill_reference_success_and_failure() {
+        // 在临时项目里放一个真技能，验证 @skill: 展开注入完整正文
+        let tmp = tempfile::tempdir().unwrap();
+        let skill_dir = tmp.path().join(".cncoder").join("skills").join("reg-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: reg-skill\ndescription: 回归测试技能\n---\n\n# 回归测试\n\n这是技能正文，必须被展开。\n",
+        )
+        .unwrap();
+        let working_dir = tmp.path().to_string_lossy().to_string();
+
+        let (expanded, expansions) =
+            expand_references_in_text("请按 @skill:reg-skill 执行", &working_dir).await;
+        assert_eq!(expansions.len(), 1);
+        assert!(expansions[0].success, "应展开成功: {:?}", expansions[0].error);
+        assert!(expanded.contains("reg-skill 已显式引用"), "应带显式引用头: {}", expanded);
+        assert!(expanded.contains("这是技能正文，必须被展开。"), "应含技能正文");
+        assert!(expanded.contains("<skill name=\"reg-skill\">"), "应使用 skill XML 标签");
+
+        // 不存在的技能：失败但给出可操作提示（含「插件管理」引导）
+        let (expanded2, expansions2) =
+            expand_references_in_text("请按 @skill:no-such-skill 执行", &working_dir).await;
+        assert!(!expansions2[0].success);
+        let err = expansions2[0].error.as_deref().unwrap_or("");
+        assert!(err.contains("插件管理"), "失败提示应引导去插件管理查看: {}", err);
+        assert!(expanded2.contains("[展开失败"), "失败也应占位于 context_references: {}", expanded2);
+    }
 
     #[test]
     fn test_parse_file_reference() {

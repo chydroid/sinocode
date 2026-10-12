@@ -397,6 +397,17 @@ describe("rebuildDisplayItemsFromEvents", () => {
     expect((items[0] as { timestamp?: string }).timestamp).toBeUndefined();
   });
 
+  // R-FIX-2026-10-12：重放路径与实时路径一致——system 事件也产生 system item
+  it("system 事件转换为 system item（重放路径）", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "system", content: "⏪ 已回退：对话 12→10 条" }),
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toEqual(
+      expect.objectContaining({ type: "system", content: "⏪ 已回退：对话 12→10 条" })
+    );
+  });
+
   it("user 事件透传真实 created_at，且同序列两次重放时间一致（不随重开时刻变化）", () => {
     const realTs = "2026-09-27T10:31:47.214Z";
     const items = rebuildDisplayItemsFromEvents([
@@ -640,6 +651,25 @@ describe("appendEvents", () => {
     ]);
     expect(result.items).toHaveLength(0);
     expect(result.streaming).toEqual({ content: "Answer", reasoning: "Let me think" });
+  });
+
+  // R-FIX-2026-10-12：斜杠系统命令（/clear /save /export /rewind /undo /redo /compact）
+  // 的执行结果经 system 事件推送，必须渲染为灰色信息框（此前被归入「不产生展示项」）
+  it("system 事件产生 system 展示项（斜杠系统命令回执）", () => {
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "system", content: "✅ 会话已保存。" }),
+    ]);
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toEqual(
+      expect.objectContaining({ type: "system", content: "✅ 会话已保存。" })
+    );
+  });
+
+  it("空内容的 system 事件不产生展示项", () => {
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "system", content: "   " }),
+    ]);
+    expect(result.items).toHaveLength(0);
   });
 
   it("超长 thinking 累积时 reasoning 被截断到最近 200000 字符（防冻结）", () => {

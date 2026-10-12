@@ -580,7 +580,10 @@ export default function Layout() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [handleToggleRightPanel, handleToggleFocusMode]);
+    // v1.0.462 修复：补上 handleOpenToolTab 依赖。它随 focusMode 变化身份，缺失时
+    // 监听器捕获首帧闭包（focusMode 恒 false）——纯交互模式下 Ctrl+, 打开设置页
+    // 发生在被隐藏的编辑器区，用户看不到任何反应，快捷键形同虚设。
+  }, [handleToggleRightPanel, handleToggleFocusMode, handleOpenToolTab]);
 
   // 打开文件（通过事件分发到 Editor 组件）
   const handleOpenFile = useCallback((path: string) => {

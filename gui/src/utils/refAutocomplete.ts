@@ -1,13 +1,13 @@
 /**
  * @ 引用上下文补全检测
  *
- * 支持 @file / @symbol / @docs / @url 四种引用类型。
+ * 支持 @file / @symbol / @docs / @url / @skill 五种引用类型。
  * 本模块仅负责检测用户输入光标处是否处于引用补全上下文，
  * 实际的候选项获取与展开由 ChatPanel 组件和后端 context_reference.rs 处理。
  */
 
 /** 引用补全模式 */
-export type RefMode = "type" | "file" | "symbol" | null;
+export type RefMode = "type" | "file" | "symbol" | "skill" | null;
 
 /** 检测结果 */
 export interface RefDetection {
@@ -20,7 +20,7 @@ export interface RefDetection {
 }
 
 /** 支持的引用类型前缀 */
-const REF_TYPES = ["file", "symbol", "docs", "url"] as const;
+const REF_TYPES = ["file", "symbol", "docs", "url", "skill"] as const;
 
 /**
  * 检测用户输入光标处是否处于 @ 引用补全上下文。
@@ -55,6 +55,13 @@ export function detectAtReference(
   if (symbolMatch && symbolMatch.index !== undefined) {
     const atIdx = symbolMatch.index + (symbolMatch[0].startsWith('@') ? 0 : 1);
     return { mode: "symbol", query: symbolMatch[1], atPos: atIdx };
+  }
+
+  // 2.5 检测 @skill:query 模式（R-FIX-2026-10-12：显式引用已安装技能）
+  const skillMatch = before.match(/(?:^|\s)@skill:([^\s]*)$/);
+  if (skillMatch && skillMatch.index !== undefined) {
+    const atIdx = skillMatch.index + (skillMatch[0].startsWith('@') ? 0 : 1);
+    return { mode: "skill", query: skillMatch[1], atPos: atIdx };
   }
 
   // 3. 检测 @docs: / @url: 模式 — 这些是自由文本，不触发补全
@@ -96,6 +103,7 @@ export function getTypeCandidates(query: string): Array<{
     { label: "符号", detail: "引用符号定义", prefix: "symbol" },
     { label: "文档", detail: "引用文档段落", prefix: "docs" },
     { label: "URL", detail: "引用网页内容", prefix: "url" },
+    { label: "技能", detail: "引用已安装的技能（插件管理安装）", prefix: "skill" },
   ];
   return types.filter((t) => query === "" || t.prefix.startsWith(query));
 }

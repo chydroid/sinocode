@@ -248,6 +248,10 @@ fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::Value {
             "type": "warning",
             "content": msg,
         }),
+        AgentStreamEvent::System(msg) => serde_json::json!({
+            "type": "system",
+            "content": msg,
+        }),
         AgentStreamEvent::PlanGenerated { plan_path, content } => serde_json::json!({
             "type": "plan_generated",
             "plan_path": plan_path,
@@ -720,6 +724,13 @@ struct PluginInfo {
     source: String,
     /// 版本
     version: String,
+}
+
+/// 已安装技能简报（供输入框 @技能 引用补全，R-FIX-2026-10-12）
+#[derive(Serialize)]
+struct SkillBrief {
+    name: String,
+    description: String,
 }
 
 /// 仪表盘统计
@@ -2058,6 +2069,116 @@ async fn persist_session_snapshot(
 /// 通过 AgentLoop 驱动完整的 Agent 循环：
 /// 推理 → 工具调用 → 审批 → 响应。
 /// 事件通过 Tauri 的 emit 推送到前端。
+/// 发送系统消息事件到前端（R-FIX-2026-10-12）
+///
+/// 斜杠系统命令（/clear /save /export /rewind /undo /redo /compact）的执行结果
+/// 经 `agent-event` 通道以 `System` 事件推送到对话界面，渲染为灰色信息框。
+fn emit_system_event(app_handle: &tauri::AppHandle, session_id: &str, text: String) {
+    let event = cncoder_core::agent::AgentStreamEvent::System(text);
+    let data = build_agent_event_data(session_id, &event);
+    let _ = app_handle.emit("agent-event", &data);
+}
+
+/// 把当前 current_messages 全量持久化到会话存储（load-merge-save，保留元数据）
+///
+/// 与 send_message 开头的增量持久化同构；供 /clear /save 等系统命令强制落盘。
+async fn persist_messages_now(state: tauri::State<'_, Arc<AppState>>, session_id: &str) {
+    let messages_snapshot = state.current_messages.read().await.clone();
+    let now = chrono::Utc::now();
+    let existing_data = state.session_store.load(session_id).await.ok();
+    let created_at = existing_data
+        .as_ref()
+        .map(|d| d.created_at)
+        .unwrap_or(now);
+    let mut session_config = existing_data
+        .as_ref()
+        .map(|d| d.config.clone())
+        .unwrap_or_default();
+    session_config.root_path = state.config.read().await.general.project_root.clone();
+    let session_data = cncoder_core::session_store::SessionData {
+        id: session_id.to_string(),
+        title: existing_data.as_ref().and_then(|d| d.title.clone()),
+        created_at,
+        updated_at: now,
+        status: cncoder_core::session::SessionStatus::Completed,
+        config: session_config,
+        messages: messages_snapshot,
+        snapshots: existing_data
+            .as_ref()
+            .map(|d| d.snapshots.clone())
+            .unwrap_or_default(),
+        snapshot_index: existing_data
+            .as_ref()
+            .map(|d| d.snapshot_index)
+            .unwrap_or(0),
+        events: existing_data.as_ref().and_then(|d| d.events.clone()),
+        parent_session_id: existing_data
+            .as_ref()
+            .and_then(|d| d.parent_session_id.clone()),
+        agent_loop_state: existing_data
+            .as_ref()
+            .and_then(|d| d.agent_loop_state.clone()),
+        model: existing_data.as_ref().and_then(|d| d.model.clone()),
+        interrupt_reason: None,
+        context_snapshot: state.context_snapshot.read().await.clone(),
+        iteration_count: *state.current_iteration_count.read().await,
+        tool_call_decisions: state.current_tool_call_decisions.read().await.clone(),
+        rewind_undo_snapshot: existing_data
+            .as_ref()
+            .and_then(|d| d.rewind_undo_snapshot.clone()),
+        project_root: existing_data.as_ref().and_then(|d| d.project_root.clone()),
+    };
+    if let Err(e) = state.session_store.save_data(&session_data).await {
+        tracing::warn!("持久化会话失败: {}", e);
+    }
+}
+
+/// 导出当前会话到 `~/.cncoder/exports/`（R-FIX-2026-10-12，/export 命令）
+///
+/// 默认 Markdown；参数含 `--json` / `json` 时导出 JSON。返回导出文件路径。
+async fn export_session_to_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    session_id: &str,
+    args: &str,
+) -> Result<String, String> {
+    let as_json = args
+        .split_whitespace()
+        .any(|a| a == "--json" || a.eq_ignore_ascii_case("json"));
+    let messages = state.current_messages.read().await.clone();
+    let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
+    let dir = home.join(".cncoder").join("exports");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {}", e))?;
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let (content, ext) = if as_json {
+        (
+            serde_json::to_string_pretty(&messages).map_err(|e| e.to_string())?,
+            "json",
+        )
+    } else {
+        let mut md = format!(
+            "# 会话导出\n\n- 会话 ID: {}\n- 导出时间: {}\n\n---\n\n",
+            session_id,
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
+        for m in &messages {
+            let role = m.role.as_str();
+            if role == "tool" {
+                continue; // 工具消息噪音大，导出时跳过
+            }
+            let label = match role {
+                "user" => "用户",
+                "assistant" => "助手",
+                other => other,
+            };
+            md.push_str(&format!("## {}\n\n{}\n\n---\n\n", label, m.content.as_text()));
+        }
+        (md, "md")
+    };
+    let path = dir.join(format!("{}_{}.{}", session_id, ts, ext));
+    std::fs::write(&path, content).map_err(|e| format!("写入导出文件失败: {}", e))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 async fn send_message(
     state: tauri::State<'_, Arc<AppState>>,
@@ -2669,7 +2790,136 @@ async fn send_message(
                     }
                 }
             }
-            // 构建增强提示词
+            // v1.0.460：系统类命令在 GUI 真实执行，不再把「请LLM代为执行」的假提示词
+            // 发给模型。旧实现里 /clear 只发一句"上下文已清空"（历史仍在）、/save
+            // /export /rewind /undo /redo /compact 同样是指示模型做它做不到的事——
+            // 这些命令在菜单里看似有效，实际全是假动作（CLI 侧本就真实现，GUI 缺失）。
+            // 此处直接调用对应基础设施，结果以 system 事件回显到对话。
+            match cmd {
+                SlashCommand::Clear => {
+                    state.current_messages.write().await.clear();
+                    *state.context_snapshot.write().await = None;
+                    state.current_events.write().await.clear();
+                    persist_messages_now(state.clone(), &session_id).await;
+                    emit_system_event(
+                        &app_handle,
+                        &session_id,
+                        "✅ 已清空当前会话上下文：后续回复不再引用之前的任何内容。\n\
+                         （界面中的历史消息保留供回看；如需视觉上全新的对话，请用「新对话」按钮。）"
+                            .to_string(),
+                    );
+                    return Ok(session_id);
+                }
+                SlashCommand::Save => {
+                    persist_messages_now(state.clone(), &session_id).await;
+                    emit_system_event(&app_handle, &session_id, "✅ 会话已保存。".to_string());
+                    return Ok(session_id);
+                }
+                SlashCommand::Export => match export_session_to_file(state.clone(), &session_id, &args).await
+                {
+                    Ok(path) => emit_system_event(
+                        &app_handle,
+                        &session_id,
+                        format!("✅ 会话已导出：{}", path),
+                    ),
+                    Err(e) => emit_system_event(
+                        &app_handle,
+                        &session_id,
+                        format!("❌ 导出失败：{}", e),
+                    ),
+                },
+                SlashCommand::Rewind => {
+                    let arg = args.trim().to_lowercase();
+                    if arg == "list" || arg == "ls" {
+                        // 列出检查点（描述承诺的「无参列出」由 /rewind list 承担；
+                        // 无参默认回滚到最近检查点，与 CLI 和界面回退按钮一致）
+                        let cb = {
+                            let g = state.checkpoint_callback.read().await;
+                            g.clone()
+                        };
+                        let text = match cb {
+                            Some(cb) => {
+                                let cps = cb.manager().list_checkpoints();
+                                if cps.is_empty() {
+                                    "📜 暂无检查点。".to_string()
+                                } else {
+                                    let mut t = String::from("📜 可用检查点（最新在前）：\n");
+                                    for (i, cp) in cps.iter().take(10).enumerate() {
+                                        t.push_str(&format!(
+                                            "{}. [{}] {}（{}）\n",
+                                            i + 1,
+                                            cp.id,
+                                            cp.description,
+                                            cp.created_at.format("%m-%d %H:%M")
+                                        ));
+                                    }
+                                    t.push_str("\n输入 /rewind 回滚到最近一个检查点。");
+                                    t
+                                }
+                            }
+                            None => "检查点管理器未初始化。".to_string(),
+                        };
+                        emit_system_event(&app_handle, &session_id, text);
+                    } else {
+                        match rewind_last_checkpoint(state.clone()).await {
+                            Ok(r) => {
+                                emit_system_event(
+                                    &app_handle,
+                                    &session_id,
+                                    format!("⏪ {}（对话视图将自动刷新）", r.message),
+                                );
+                                let _ = app_handle.emit("reload-active-session", ());
+                            }
+                            Err(e) => emit_system_event(
+                                &app_handle,
+                                &session_id,
+                                format!("❌ 回滚失败：{}", e),
+                            ),
+                        }
+                    }
+                    return Ok(session_id);
+                }
+                SlashCommand::Undo => {
+                    let text = match state.executor.undo_last().await {
+                        Ok(msg) => format!("↩️ {}", msg),
+                        Err(e) => format!("❌ 撤销失败：{}", e),
+                    };
+                    emit_system_event(&app_handle, &session_id, text);
+                    return Ok(session_id);
+                }
+                SlashCommand::Redo => {
+                    let text = match state.executor.redo_last().await {
+                        Ok(msg) => format!("↪️ {}", msg),
+                        Err(e) => format!("❌ 重做失败：{}", e),
+                    };
+                    emit_system_event(&app_handle, &session_id, text);
+                    return Ok(session_id);
+                }
+                SlashCommand::Compact => {
+                    // 复用 compress_context 同一路径：运行中入队软中断，空闲直接压缩
+                    let text = match compress_context(
+                        state.clone(),
+                        app_handle.clone(),
+                        Some(args.clone()),
+                        Some(session_id.clone()),
+                    )
+                    .await
+                    {
+                        Ok(mode) => {
+                            if mode == "queued" {
+                                "🧹 已请求压缩上下文：将在当前任务的安全点执行。".to_string()
+                            } else {
+                                "🧹 上下文已压缩。".to_string()
+                            }
+                        }
+                        Err(e) => format!("❌ 压缩失败：{}", e),
+                    };
+                    emit_system_event(&app_handle, &session_id, text);
+                    return Ok(session_id);
+                }
+                _ => {}
+            }
+            // 其余命令（提示词类 / 工作流类）：构建增强提示词
             let result = build_slash_prompt(&cmd, &args, None);
             prompt = result.prompt;
             tracing::info!(
@@ -8640,6 +8890,25 @@ async fn list_plugins(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<Plug
     Ok(plugins_info)
 }
 
+/// 列出已安装技能（R-FIX-2026-10-12：供输入框 @技能 引用补全）
+///
+/// 返回插件运行时加载的全部技能元数据（用户级/项目级 skills/ 与已安装插件包内
+/// skills/），按名称排序（`list_skill_metadata` 已排序，保证提示确定性）。
+#[tauri::command]
+async fn list_installed_skills(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<SkillBrief>, String> {
+    let runtime = state.plugin_runtime.read().await;
+    Ok(runtime
+        .list_skill_metadata()
+        .into_iter()
+        .map(|s| SkillBrief {
+            name: s.name.clone(),
+            description: s.description.clone(),
+        })
+        .collect())
+}
+
 /// 搜索 Skills（带 5 分钟缓存）
 ///
 /// 搜索策略：名称匹配 > 触发词匹配 > 标签匹配 > 描述关键词匹配。
@@ -12937,6 +13206,7 @@ Start-Sleep -Milliseconds 300
             get_effort_level,
             // 插件
             list_plugins,
+            list_installed_skills,
             toggle_plugin,
             install_plugin,
             uninstall_plugin,

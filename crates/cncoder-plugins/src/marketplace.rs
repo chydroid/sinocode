@@ -1058,7 +1058,10 @@ impl MarketplaceClient {
                         src_dir.display()
                     )));
                 }
-                self.install_local_dir(&src_dir, &entry.name, scope, project_root)
+                // R-FIX-2026-10-12: 先把 src_dir 解析为「真正可安装的内容」再落盘。
+                // 详见 resolve_installable_dir 的文档。
+                let resolved = resolve_installable_dir(&src_dir, &entry.name)?;
+                self.install_local_dir(&resolved, &entry.name, scope, project_root)
                     .await
             }
             _ => {
@@ -1112,7 +1115,8 @@ impl MarketplaceClient {
                         entry.path
                     )));
                 }
-                self.install_local_dir(&src_dir, &entry.name, scope, project_root)
+                let resolved = resolve_installable_dir(&src_dir, &entry.name)?;
+                self.install_local_dir(&resolved, &entry.name, scope, project_root)
                     .await
             }
         }
@@ -1182,8 +1186,10 @@ impl MarketplaceClient {
             });
         }
 
-        // 回退：查找 SKILL.md
-        let skill_dir = find_skill_dir(tmp.path())?;
+        // 回退：解析可安装的技能目录。集合仓库（多个技能、无插件包）会明确报错
+        // 并列出候选，不再用 find_skill_dir 静默装第一个（可能装错）。
+        // entry_name 传空：Git URL 安装没有市场条目名，跳过条目名匹配。
+        let skill_dir = resolve_installable_dir(tmp.path(), "")?;
         let skill_name = skill_dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -1268,6 +1274,24 @@ impl MarketplaceClient {
             )));
         }
         copy_dir_recursive(src_dir, &dest).await?;
+        // R-FIX-2026-10-12: 落盘后验证「可加载性」，从机制上杜绝
+        // 「安装成功提示 + 已安装列表永远看不到」的幽灵安装。
+        // 校验失败则清理已复制内容并报错，让前端弹出红色失败而非绿色成功。
+        let marker_ok = match kind {
+            InstalledKind::Plugin => dest.join(".claude-plugin").join("plugin.json").exists(),
+            InstalledKind::Skill => dest.join("SKILL.md").exists(),
+        };
+        if !marker_ok {
+            let _ = tokio::fs::remove_dir_all(&dest).await;
+            return Err(PluginError::Other(format!(
+                "安装内容校验失败：{:?} 缺少 {}（已清理）。该市场条目的 path 可能指向了错误目录。",
+                dest,
+                match kind {
+                    InstalledKind::Plugin => ".claude-plugin/plugin.json",
+                    InstalledKind::Skill => "SKILL.md",
+                }
+            )));
+        }
         match kind {
             InstalledKind::Plugin => {
                 info!("插件包安装成功: {} → {}", name, dest.display());
@@ -1297,6 +1321,116 @@ impl MarketplaceClient {
 // 辅助函数
 // =============================================================================
 
+/// 把市场条目的源目录解析为「真正可安装的内容目录」。
+///
+/// R-FIX-2026-10-12（实测事故）：anthropic-skills 市场全部 5 个条目、
+/// anthropic-official 部分条目的清单把 `path` 写成 `"./"`，指向仓库根目录，
+/// 而仓库根是一个「技能集合」（每个子目录一个 SKILL.md）。旧逻辑直接整仓复制到
+/// `~/.cncoder/skills/<条目名>/`——根目录没有 SKILL.md，加载器不认，于是出现
+/// 「绿色安装成功提示 + 已安装列表永远看不到」的幽灵安装（用户 2026-10-12 19:4x
+/// 连续实测复现：装了卸、卸了装）。
+///
+/// 解析顺序：
+/// 1. 本身是完整插件包（`.claude-plugin/plugin.json`）→ 原样安装到 `plugins/`；
+/// 2. 根本身含 SKILL.md → 原样安装到 `skills/`；
+/// 3. 集合仓库：按条目名匹配 `<name>/`、`skills/<name>/`、`plugins/<name>/`
+///    （先大小写敏感，后大小写不敏感兜底）；
+/// 4. 集合仓库且全仓只有一个技能 → 安装该技能；
+/// 5. 其余情况（多技能集合且条目名不匹配 / 什么都不含）→ 明确报错并列出候选，
+///    绝不制造幽灵安装。
+///
+/// `entry_name` 为空（Git URL 直装路径）时跳过第 3 步。
+fn resolve_installable_dir(src_dir: &Path, entry_name: &str) -> PluginResult<PathBuf> {
+    // 1. 完整插件包
+    if is_plugin_package(src_dir) {
+        return Ok(src_dir.to_path_buf());
+    }
+    // 2. 根本身是技能
+    if src_dir.join("SKILL.md").exists() {
+        return Ok(src_dir.to_path_buf());
+    }
+    // 3. 集合仓库：条目名匹配子目录
+    if !entry_name.is_empty() {
+        for rel in [
+            entry_name.to_string(),
+            format!("skills/{}", entry_name),
+            format!("plugins/{}", entry_name),
+        ] {
+            let cand = src_dir.join(&rel);
+            if is_real_dir(&cand) {
+                return Ok(cand);
+            }
+        }
+        // 大小写不敏感兜底（清单条目名与目录名大小写不一致时）
+        let lower = entry_name.to_lowercase();
+        for sub in ["", "skills", "plugins"] {
+            let base = if sub.is_empty() {
+                src_dir.to_path_buf()
+            } else {
+                src_dir.join(sub)
+            };
+            if let Ok(entries) = std::fs::read_dir(&base) {
+                for e in entries.flatten() {
+                    if e.file_name().to_string_lossy().to_lowercase() == lower
+                        && is_real_dir(&e.path())
+                    {
+                        return Ok(e.path());
+                    }
+                }
+            }
+        }
+    }
+    // 4. 全仓唯一技能 → 装它
+    let all = collect_skill_dirs(src_dir, 0);
+    if all.len() == 1 {
+        return Ok(all.into_iter().next().unwrap());
+    }
+    if all.is_empty() {
+        return Err(PluginError::Other(format!(
+            "仓库中未找到可安装内容：{:?} 既不是插件包（无 .claude-plugin/plugin.json），也不含 SKILL.md。该市场条目的 path 可能指向了错误目录。",
+            src_dir
+        )));
+    }
+    // 5. 多技能集合且条目名不匹配 → 明确报错，列出候选
+    let names: Vec<String> = all
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        .collect();
+    Err(PluginError::Other(format!(
+        "仓库 {:?} 是含多个技能的集合（共 {} 个），且没有与条目名 「{}」 匹配的子目录，无法确定要安装哪一个。候选技能: {}",
+        src_dir,
+        names.len(),
+        entry_name,
+        names.join(", ")
+    )))
+}
+
+/// 收集目录树中所有含 SKILL.md 的目录（含 SKILL.md 的目录视为终端，不再下钻；
+/// 跳过 .git 与符号链接，最多递归 3 层）。
+fn collect_skill_dirs(root: &Path, depth: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if depth > 3 {
+        return out;
+    }
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if !is_real_dir(&p) {
+                continue;
+            }
+            if e.file_name() == ".git" {
+                continue;
+            }
+            if p.join("SKILL.md").exists() {
+                out.push(p);
+            } else {
+                out.extend(collect_skill_dirs(&p, depth + 1));
+            }
+        }
+    }
+    out
+}
+
 /// 递归复制目录
 async fn copy_dir_recursive(src: &Path, dest: &Path) -> PluginResult<()> {
     tokio::fs::create_dir_all(dest).await?;
@@ -1324,64 +1458,6 @@ async fn copy_dir_recursive(src: &Path, dest: &Path) -> PluginResult<()> {
     }
 
     Ok(())
-}
-
-/// 在目录树中查找包含 SKILL.md 的目录
-fn find_skill_dir(root: &Path) -> PluginResult<PathBuf> {
-    // 优先查找根目录
-    let root_skill = root.join("SKILL.md");
-    if root_skill.exists() {
-        return Ok(root.to_path_buf());
-    }
-
-    // 查找 skills/ 子目录
-    let skills_dir = root.join("skills");
-    // R11-F11: 使用 is_real_dir 不跟随 symlink，防止恶意插件用 symlink 逃逸
-    if is_real_dir(&skills_dir) {
-        if let Ok(entries) = std::fs::read_dir(&skills_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if is_real_dir(&path) && path.join("SKILL.md").exists() {
-                    return Ok(path);
-                }
-            }
-        }
-    }
-
-    // 递归查找（最多 3 层）
-    find_skill_dir_recursive(root, 0)
-}
-
-fn find_skill_dir_recursive(dir: &Path, depth: usize) -> PluginResult<PathBuf> {
-    if depth > 3 {
-        return Err(PluginError::Other(
-            "递归查找 SKILL.md 超过最大深度".to_string(),
-        ));
-    }
-
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // R11-F11: 使用 is_real_dir 不跟随 symlink
-            if is_real_dir(&path) {
-                // 跳过 .git 目录
-                if entry.file_name() == ".git" {
-                    continue;
-                }
-                if path.join("SKILL.md").exists() {
-                    return Ok(path);
-                }
-                if let Ok(found) = find_skill_dir_recursive(&path, depth + 1) {
-                    return Ok(found);
-                }
-            }
-        }
-    }
-
-    Err(PluginError::Other(format!(
-        "未找到 SKILL.md: {}",
-        dir.display()
-    )))
 }
 
 /// 判断是否为非 symlink 的真实目录（不跟随符号链接）

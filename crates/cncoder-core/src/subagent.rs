@@ -1543,17 +1543,23 @@ impl SubagentManager {
 
         // R7-BUG-005 修复：预生成本批次每个子代理的 id，写入 config.id，
         // 清理僵尸时只处理这些 id，避免误伤其他并发批次的 Running 代理。
-        let batch_ids: std::collections::HashSet<String> = (0..total)
-            .map(|_| uuid::Uuid::new_v4().to_string())
-            .collect();
+        //
+        // v1.0.462：config.id 可能已被父层（agent.rs 批次进度登记）预生成，
+        // 此时必须沿用 —— 父层用同一批 id 登记「批次 → 子代理」的查询通道，
+        // 若在这里另生成新 id，进度回调里的 result.id 将与登记项对不上。
         let tasks: Vec<(SubagentConfig, String)> = tasks
             .into_iter()
             .take(total)
-            .zip(batch_ids.iter().cloned())
-            .map(|((mut config, task), id)| {
-                config.id = Some(id);
+            .map(|(mut config, task)| {
+                if config.id.is_none() {
+                    config.id = Some(uuid::Uuid::new_v4().to_string());
+                }
                 (config, task)
             })
+            .collect();
+        let batch_ids: std::collections::HashSet<String> = tasks
+            .iter()
+            .filter_map(|(config, _)| config.id.clone())
             .collect();
 
         // v1.0.393：提交顺序索引 → (id, 名称)。JoinSet 按完成顺序返回，

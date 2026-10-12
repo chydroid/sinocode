@@ -600,27 +600,31 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           });
           setProviderModels(providerInfo?.models ?? []);
           setModelDirty(false);
-          // 异步拉取当前提供商的实时模型列表
-          try {
-            const plainKey = result.api_keys?.[providerKey] ?? "";
-            const models = await invoke<string[]>("fetch_provider_models", {
-              providerType: providerKey,
-              apiKey: plainKey,
-              baseUrl: result.base_url ?? providerInfo?.baseUrl ?? "",
-              // v1.0.324：无明文 key 时尝试标准环境变量 {PROVIDER}_API_KEY
-              apiKeyEnv: plainKey ? null : `${providerKey.toUpperCase()}_API_KEY`,
-            });
-            if (!cancelled && models.length > 0) setProviderModels(models);
-          } catch {
-            // 使用内置列表
-          }
+          // v1.0.462 修复：立即结束加载态。此前「实时模型列表拉取」
+          // （fetch_provider_models → provider /models 端点的网络请求）被 await 在
+          // setLoading(false) 之前，每次打开设置都要等一轮网络往返（国内访问境外
+          // 端点动辄数秒甚至超时），表现为长时间「加载配置中...」。现在配置读取
+          // 完成即展示页面，模型列表改为后台异步刷新、回来后自动更新下拉框。
+          setIsLoading(false);
+          (async () => {
+            try {
+              const plainKey = result.api_keys?.[providerKey] ?? "";
+              const models = await invoke<string[]>("fetch_provider_models", {
+                providerType: providerKey,
+                apiKey: plainKey,
+                baseUrl: result.base_url ?? providerInfo?.baseUrl ?? "",
+                // v1.0.324：无明文 key 时尝试标准环境变量 {PROVIDER}_API_KEY
+                apiKeyEnv: plainKey ? null : `${providerKey.toUpperCase()}_API_KEY`,
+              });
+              if (!cancelled && models.length > 0) setProviderModels(models);
+            } catch {
+              // 使用内置列表
+            }
+          })();
         }
       } catch (err) {
         if (!cancelled) {
           setError(String(err));
-        }
-      } finally {
-        if (!cancelled) {
           setIsLoading(false);
         }
       }

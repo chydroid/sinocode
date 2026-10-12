@@ -3862,6 +3862,34 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     applyLoadedSession(loadedSession);
   }, [loadedSession, onSessionLoaded, activeSessionId, applyLoadedSession]);
 
+  // R-FIX-2026-10-12：/rewind 斜杠命令回滚后，重载当前会话使对话视图
+  // 与回退后的历史/文件状态保持一致（复用回退按钮同一套加载逻辑）。
+  useEffect(() => {
+    let active = true;
+    let un: UnlistenFn | null = null;
+    (async () => {
+      try {
+        un = await listen("reload-active-session", async () => {
+          if (!active || !isMountedRef.current || agent.isRunning) return;
+          try {
+            const detail = await invoke<SessionDetail>("get_session", { id: activeSessionId });
+            if (!active || !isMountedRef.current) return;
+            latestLoadSessionIdRef.current = activeSessionId;
+            await applyLoadedSession(detail);
+          } catch (e) {
+            console.error("重载当前会话失败:", e);
+          }
+        });
+      } catch {
+        // 监听失败静默（非关键路径）
+      }
+    })();
+    return () => {
+      active = false;
+      un?.();
+    };
+  }, [activeSessionId, applyLoadedSession, agent.isRunning]);
+
   // 启动时恢复上次关闭时打开的会话标签页（从 localStorage 读取持久化 ID）
   // 仅恢复非当前会话的标签页，当前会话由 loadedSession 的 useEffect 处理
   useEffect(() => {
@@ -4958,6 +4986,31 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
             setRefOpen(false);
           });
+      } else if (detection.mode === "skill") {
+        // 技能模式（R-FIX-2026-10-12）：调用 list_installed_skills，@ 已安装技能
+        const requestId = ++autocompleteRequestIdRef.current;
+        const loadSkills = async () => {
+          let skills: { name: string; description: string }[] = [];
+          try {
+            skills = await invoke<{ name: string; description: string }[]>("list_installed_skills");
+          } catch {
+            skills = [];
+          }
+          if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
+          const q = detection.query.toLowerCase();
+          const filtered = skills
+            .filter((s) => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
+            .slice(0, 50)
+            .map((s) => ({
+              label: s.name,
+              detail: s.description,
+              insertText: `@skill:${s.name} `,
+            }));
+          setRefCandidates(filtered);
+          setRefIndex(0);
+          setRefOpen(filtered.length > 0);
+        };
+        loadSkills();
       }
     }
   };

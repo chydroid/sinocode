@@ -856,6 +856,15 @@ export function rebuildDisplayItemsFromEvents(
         flushAssistant();
         items.push({ type: "warning", content: event.content || "" });
         break;
+      // R-FIX-2026-10-12：斜杠系统命令的执行结果回执（灰色信息框）。
+      // 原与 command_output 等一同「不产生展示项」，导致后端发出的 system 事件
+      // （已清空/已保存/已导出/已撤销等）在前端完全不可见。
+      case "system":
+        flushAssistant();
+        if ((event.content || "").trim()) {
+          items.push({ type: "system", content: event.content || "" });
+        }
+        break;
       case "session_stats":
         flushAssistant();
         // 格式化会话统计：优先使用已有 content（来自会话历史），否则用结构化字段组装
@@ -897,7 +906,6 @@ export function rebuildDisplayItemsFromEvents(
         break;
       }
       // 以下事件类型不产生显示项（避免与 token/thinking 流式内容重复）
-      case "system":
       case "command_output":
       case "state_changed":
       case "plan_generated":
@@ -1316,6 +1324,14 @@ export function appendEvents(
           newItems.push({ type: "warning", content: warningContent });
         }
         break;
+      // R-FIX-2026-10-12：重放路径与实时路径一致——system 事件产生灰色信息框
+      case "system":
+        flushStreaming();
+        const systemContent = event.content || "";
+        if (systemContent.trim().length >= 2) {
+          newItems.push({ type: "system", content: systemContent });
+        }
+        break;
       case "done":
         flushStreaming();
         // ── 完善 <summary-start> 标志功能 ──
@@ -1424,7 +1440,6 @@ export function appendEvents(
         }
         break;
       // 以下事件类型不产生显示项（避免与 token/thinking 流式内容重复）
-      case "system":
       case "command_output":
       case "state_changed":
       case "plan_generated":

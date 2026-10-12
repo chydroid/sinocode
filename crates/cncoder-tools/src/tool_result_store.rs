@@ -166,6 +166,8 @@ pub fn clear_results_and_history() {
     inner.protected.clear();
     inner.seen.clear();
     inner.seen_set.clear();
+    // 批次登记属于同一批会话级簿记，一并清空避免跨会话串档
+    clear_batches();
 }
 
 /// 按 tool_call_id 读取完整结果
@@ -261,6 +263,278 @@ pub fn protect_ids(ids: &[String]) {
 pub fn clear_protected() {
     let mut inner = store().lock().unwrap_or_else(|e| e.into_inner());
     inner.protected.clear();
+}
+
+// =============================================================================
+// 异步批次（run_subagents_parallel）进度 / 结果登记（v1.0.462）
+// =============================================================================
+// 【会话实证根因】后台批次一跑就是 2~5 分钟，模型在等待窗口内有真实的
+// 「查进度 / 提前取已完成结论」需求。但此前唯一的查询通道 read_tool_result
+// 对批次 UUID 一律报「id 取错了」，占位文案又只是更强硬地禁止轮询 ——
+// 通道是堵死的，需求不会消失，于是模型反复猜测 id（字面量
+// "run_subagents_parallel"、"explore-2"、回执里的批次 UUID）。
+// 2026-10-12 20:24 后的会话中，6 起工具失败有 4 起是这同一根因。
+//
+// 解法不是把「禁止轮询」写得更凶，而是**把查询通道合法化**：
+//   派出时 register_batch 登记（含每个子代理的 id/名称/任务）
+//   → 子代理完成时 mark_batch_child_done 标记
+//   → 整批完成时 complete_batch 写入聚合文本
+// read_tool_result 对批次 id 返回 k/N 进度（含已完成子代理的取回 id）
+// 或完成后的聚合结果，等待期的每次查询都是有效返回，不再诱发 id 幻觉。
+// =============================================================================
+
+/// 批次登记保留的批次数上限（运行中 + 已完成合计）
+const MAX_BATCHES: usize = 16;
+
+/// 批次内一个子代理的静态信息
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchChild {
+    /// 子代理 UUID（其完整结论也以此键存于主 store，可直接 read_tool_result）
+    pub id: String,
+    /// 子代理名称（如 `explore-2`）
+    pub name: String,
+    /// 派发时的任务描述
+    pub description: String,
+}
+
+/// 批次内单个子代理的当前状态
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchChildState {
+    pub child: BatchChild,
+    /// None = 运行中；Some(成败) = 已完成
+    pub success: Option<bool>,
+}
+
+/// 批次快照（供 read_tool_result 渲染）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchSnapshot {
+    pub batch_id: String,
+    pub tool_call_id: String,
+    pub children: Vec<BatchChildState>,
+    /// 是否仍在运行
+    pub running: bool,
+    /// 批次整体成败（running=true 时无意义）
+    pub batch_success: bool,
+    /// 完成后的聚合文本
+    pub result: Option<String>,
+    /// 截至快照时已运行秒数
+    pub elapsed_secs: u64,
+}
+
+impl BatchSnapshot {
+    /// 已完成（含失败）子代理数
+    pub fn completed_count(&self) -> usize {
+        self.children.iter().filter(|c| c.success.is_some()).count()
+    }
+
+    /// 子代理总数
+    pub fn total_count(&self) -> usize {
+        self.children.len()
+    }
+
+    /// 运行中批次的进度文案 —— read_tool_result 命中运行批次时作为**成功**返回。
+    ///
+    /// 必须让查询本身有正收益：①给出 k/N 与每个子代理状态；
+    /// ②已完成者直接给出结论取回 id（等待期就能提前消费先完成的结论）；
+    /// ③明确下一步（再查 / 等回填 / 不要猜 id），从根上替代猜测行为。
+    pub fn render_running(&self) -> String {
+        let k = self.completed_count();
+        let n = self.total_count();
+        let mut out = String::new();
+        out.push_str(&format!(
+            "【批次进度】批次 {} 正在后台运行（已运行约 {} 秒）：已完成 {}/{}。\n",
+            self.batch_id, self.elapsed_secs, k, n
+        ));
+        for c in &self.children {
+            let desc: String = c.child.description.chars().take(60).collect();
+            match c.success {
+                Some(true) => out.push_str(&format!(
+                    "✅ {} — {}：已完成，完整结论可用 read_tool_result(tool_call_id=\"{}\") 取回。\n",
+                    c.child.name, desc, c.child.id
+                )),
+                Some(false) => out.push_str(&format!(
+                    "❌ {} — {}：已失败；如需该结论请缩小范围后重新派发对应子任务。\n",
+                    c.child.name, desc
+                )),
+                None => out.push_str(&format!(
+                    "⏳ {} — {}：运行中。\n",
+                    c.child.name, desc
+                )),
+            }
+        }
+        out.push_str(
+            "全部完成后，聚合结果会自动回填到 run_subagents_parallel 的工具结果；\
+             你也可以随时用本批次 id 再调一次 read_tool_result 查询最新进度。\
+             不要猜测其它 id，也不要用相同参数重复派发本批任务。",
+        );
+        out
+    }
+}
+
+/// 批次登记记录
+struct BatchRecord {
+    batch_id: String,
+    tool_call_id: String,
+    children: Vec<BatchChildState>,
+    running: bool,
+    batch_success: bool,
+    result: Option<String>,
+    started: std::time::Instant,
+}
+
+#[derive(Default)]
+struct BatchInner {
+    map: HashMap<String, BatchRecord>,
+    order: VecDeque<String>,
+    /// 最近登记的批次 id（供字面量 "run_subagents_parallel" 查询最近批次）
+    latest: Option<String>,
+}
+
+fn batch_store() -> &'static Mutex<BatchInner> {
+    static GLOBAL: OnceLock<Mutex<BatchInner>> = OnceLock::new();
+    GLOBAL.get_or_init(|| Mutex::new(BatchInner::default()))
+}
+
+/// 按字节上限安全截断（不切断 UTF-8）
+fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut b = max_bytes;
+    while b > 0 && !s.is_char_boundary(b) {
+        b -= 1;
+    }
+    &s[..b]
+}
+
+impl BatchRecord {
+    fn snapshot(&self) -> BatchSnapshot {
+        BatchSnapshot {
+            batch_id: self.batch_id.clone(),
+            tool_call_id: self.tool_call_id.clone(),
+            children: self.children.clone(),
+            running: self.running,
+            batch_success: self.batch_success,
+            result: self.result.clone(),
+            elapsed_secs: self.started.elapsed().as_secs(),
+        }
+    }
+}
+
+/// 登记一个刚派出的批次（批次 UUID 即 read_tool_result 的合法查询键）
+pub fn register_batch(batch_id: &str, tool_call_id: &str, children: Vec<BatchChild>) {
+    let mut inner = batch_store().lock().unwrap_or_else(|e| e.into_inner());
+    if inner.map.contains_key(batch_id) {
+        inner.order.retain(|id| id != batch_id);
+    }
+    inner.order.push_back(batch_id.to_string());
+    inner.map.insert(
+        batch_id.to_string(),
+        BatchRecord {
+            batch_id: batch_id.to_string(),
+            tool_call_id: tool_call_id.to_string(),
+            children: children
+                .into_iter()
+                .map(|child| BatchChildState {
+                    child,
+                    success: None,
+                })
+                .collect(),
+            running: true,
+            batch_success: false,
+            result: None,
+            started: std::time::Instant::now(),
+        },
+    );
+    inner.latest = Some(batch_id.to_string());
+
+    // 有界化：超上限时优先淘汰最老的**已完成**批次；全部在跑则保留
+    //（运行批次数受并发槽位上限约束，本身有界）。
+    while inner.map.len() > MAX_BATCHES {
+        let victim = inner
+            .order
+            .iter()
+            .find(|id| {
+                inner
+                    .map
+                    .get(*id)
+                    .map(|r| !r.running)
+                    .unwrap_or(false)
+            })
+            .cloned();
+        let Some(victim) = victim else { break };
+        inner.order.retain(|id| id != &victim);
+        inner.map.remove(&victim);
+    }
+}
+
+/// 标记批次内某个子代理已完成（由批次进度回调驱动）
+pub fn mark_batch_child_done(tool_call_id: &str, child_id: &str, success: bool) {
+    let mut inner = batch_store().lock().unwrap_or_else(|e| e.into_inner());
+    for record in inner.map.values_mut() {
+        if record.tool_call_id != tool_call_id || !record.running {
+            continue;
+        }
+        if let Some(state) = record
+            .children
+            .iter_mut()
+            .find(|c| c.child.id == child_id)
+        {
+            state.success = Some(success);
+        }
+    }
+}
+
+/// 整批完成：写入聚合文本（供完成后的批次 id 分页读取）
+pub fn complete_batch(tool_call_id: &str, success: bool, result: &str) {
+    let mut inner = batch_store().lock().unwrap_or_else(|e| e.into_inner());
+    for record in inner.map.values_mut() {
+        if record.tool_call_id != tool_call_id {
+            continue;
+        }
+        record.running = false;
+        record.batch_success = success;
+        // 兜底：若个别子代理的完成进度漏标，按整批成败补标，
+        // 保证 completed_count 与最终状态一致。
+        for state in record.children.iter_mut() {
+            if state.success.is_none() {
+                state.success = Some(success);
+            }
+        }
+        record.result = Some(truncate_bytes(result, MAX_SINGLE_BYTES).to_string());
+    }
+}
+
+/// 按批次 id 查询批次状态
+pub fn get_batch(batch_id: &str) -> Option<BatchSnapshot> {
+    let inner = batch_store().lock().unwrap_or_else(|e| e.into_inner());
+    inner.map.get(batch_id).map(|r| r.snapshot())
+}
+
+/// 最近登记的批次 id（字面量 "run_subagents_parallel" 查询用）
+pub fn latest_batch_id() -> Option<String> {
+    let inner = batch_store().lock().unwrap_or_else(|e| e.into_inner());
+    inner.latest.clone()
+}
+
+/// 最近一个仍在运行的批次（任意 id 未命中时，把运行中批次附在报错后引导）
+pub fn latest_running_batch() -> Option<BatchSnapshot> {
+    let inner = batch_store().lock().unwrap_or_else(|e| e.into_inner());
+    inner
+        .order
+        .iter()
+        .rev()
+        .filter_map(|id| inner.map.get(id))
+        .find(|r| r.running)
+        .map(|r| r.snapshot())
+}
+
+/// 清空全部批次登记（测试隔离 / 会话彻底结束时使用）
+pub fn clear_batches() {
+    let mut inner = batch_store().lock().unwrap_or_else(|e| e.into_inner());
+    inner.map.clear();
+    inner.order.clear();
+    inner.latest = None;
 }
 
 #[cfg(test)]
@@ -460,5 +734,150 @@ mod tests {
         // 最新条目仍在
         assert!(get_result(&format!("call_{}", MAX_ENTRIES + 9)).is_some());
         clear_results();
+    }
+
+    // ── 异步批次登记测试（v1.0.462）──
+
+    fn make_child(seq: usize) -> BatchChild {
+        BatchChild {
+            id: format!("child-id-{seq}"),
+            name: format!("explore-{seq}"),
+            description: format!("任务 {seq}"),
+        }
+    }
+
+    /// 完整生命周期：登记 → 运行中快照/进度标记 → 完成聚合文本
+    #[test]
+    fn test_batch_lifecycle_running_then_complete() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_batches();
+
+        register_batch(
+            "batch-life-1",
+            "call-tool-1",
+            vec![make_child(1), make_child(2)],
+        );
+
+        // 登记后即运行中，0/2
+        let snap = get_batch("batch-life-1").expect("批次应可按 batch_id 查到");
+        assert!(snap.running);
+        assert_eq!(snap.completed_count(), 0);
+        assert_eq!(snap.total_count(), 2);
+        assert_eq!(latest_batch_id().as_deref(), Some("batch-life-1"));
+
+        // 一个子代理完成 → 1/2，且渲染文案给出已完成者的取回 id
+        mark_batch_child_done("call-tool-1", "child-id-1", true);
+        let snap = get_batch("batch-life-1").unwrap();
+        assert!(snap.running);
+        assert_eq!(snap.completed_count(), 1);
+        let rendered = snap.render_running();
+        assert!(rendered.contains("已完成 1/2"), "{}", rendered);
+        assert!(rendered.contains("child-id-1"), "已完成子代理必须给出取回 id: {}", rendered);
+        assert!(rendered.contains("运行中"), "{}", rendered);
+
+        // 运行中批次可被 latest_running_batch 找到
+        assert!(latest_running_batch().is_some());
+
+        // 整批完成（模拟第 2 个子代理的进度漏标，complete 必须兜底补标）
+        complete_batch("call-tool-1", true, "聚合结果正文");
+        let snap = get_batch("batch-life-1").unwrap();
+        assert!(!snap.running, "完成后不应再是运行中");
+        assert_eq!(snap.completed_count(), 2, "漏标的子项应被兜底补标");
+        assert_eq!(snap.result.as_deref(), Some("聚合结果正文"));
+        assert!(latest_running_batch().is_none(), "完成后无运行批次");
+
+        clear_batches();
+    }
+
+    /// 字面量 "run_subagents_parallel" 查询 → 最近批次（运行中）
+    #[test]
+    fn test_latest_batch_pointer_tracks_newest() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_batches();
+
+        register_batch("batch-a", "call-a", vec![make_child(1)]);
+        complete_batch("call-a", true, "A 结果");
+        register_batch("batch-b", "call-b", vec![make_child(2)]);
+
+        assert_eq!(latest_batch_id().as_deref(), Some("batch-b"));
+        // 最近批次运行中 → latest_running_batch 命中 B
+        assert_eq!(
+            latest_running_batch().unwrap().batch_id,
+            "batch-b"
+        );
+        // 已完成批次仍可按 id 取到聚合结果
+        assert_eq!(
+            get_batch("batch-a").unwrap().result.as_deref(),
+            Some("A 结果")
+        );
+
+        clear_batches();
+    }
+
+    /// 进度标记只认所属 tool_call_id，不能更新到其它并发批次
+    #[test]
+    fn test_mark_child_scoped_to_tool_call() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_batches();
+
+        register_batch("batch-x", "call-x", vec![make_child(1)]);
+        register_batch("batch-y", "call-y", vec![make_child(1)]);
+
+        mark_batch_child_done("call-x", "child-id-1", true);
+
+        assert_eq!(get_batch("batch-x").unwrap().completed_count(), 1);
+        assert_eq!(
+            get_batch("batch-y").unwrap().completed_count(),
+            0,
+            "不能误更新其它批次的子项"
+        );
+
+        clear_batches();
+    }
+
+    /// 批次登记有界：超上限淘汰最老的已完成批次，运行中批次不被淘汰
+    #[test]
+    fn test_batch_registry_is_bounded_prefers_running() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_batches();
+
+        // 一个长期运行的批次
+        register_batch("batch-running", "call-running", vec![make_child(0)]);
+        // 再登记超过上限数量的已完成批次
+        for i in 0..MAX_BATCHES + 4 {
+            let id = format!("batch-done-{i}");
+            let call = format!("call-done-{i}");
+            register_batch(&id, &call, vec![make_child(i + 10)]);
+            complete_batch(&call, true, "done");
+        }
+
+        assert!(
+            get_batch("batch-running").is_some(),
+            "运行中批次绝不能被容量淘汰"
+        );
+        assert!(get_batch("batch-done-0").is_none(), "最老的已完成批次应被淘汰");
+        // 总数不超过「上限 + 运行中」
+        // （map 为私有，靠可查询的键间接验证：latest 与 running 都在）
+        assert_eq!(latest_batch_id().as_deref(), Some("batch-done-19"));
+
+        clear_batches();
+    }
+
+    /// 聚合结果超上限按字节安全截断（不切断 UTF-8）
+    #[test]
+    fn test_complete_batch_caps_result() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_batches();
+
+        register_batch("batch-cap", "call-cap", vec![make_child(1)]);
+        let huge = "中".repeat(MAX_SINGLE_BYTES / 3 + 100);
+        complete_batch("call-cap", true, &huge);
+
+        let snap = get_batch("batch-cap").unwrap();
+        let stored = snap.result.unwrap();
+        assert!(stored.len() <= MAX_SINGLE_BYTES, "结果超上限未截断");
+        assert!(stored.chars().all(|c| c == '中'), "截断切断了 UTF-8 字符");
+
+        clear_batches();
     }
 }

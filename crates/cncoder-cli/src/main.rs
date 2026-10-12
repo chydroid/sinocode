@@ -1606,6 +1606,10 @@ impl ReplSession {
                     AgentStreamEvent::Warning(msg) => {
                         println!("\n[AgentLoop] 警告: {}", msg);
                     }
+                    AgentStreamEvent::System(msg) => {
+                        // R-FIX-2026-10-12：斜杠系统命令（/clear /save /export 等）的执行回执
+                        println!("\n[系统] {}", msg);
+                    }
                     AgentStreamEvent::PermissionRequired { tools } => {
                         println!("\n━━━ 权限请求 ━━━");
                         for (name, reason, args) in &tools {

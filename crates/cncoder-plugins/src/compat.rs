@@ -9,7 +9,7 @@ use crate::commands::SlashCommand;
 use crate::error::{PluginError, PluginResult};
 use crate::hooks::{Hook, HookEvent, HookType};
 use crate::skills::{Skill, SkillMetadata};
-use crate::subagents::SubagentConfig;
+use crate::subagents::{SubagentConfig, SubagentType};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -238,7 +238,10 @@ impl PluginCompatLayer {
         let skills = self.load_skills(plugin_dir).await;
         let hooks = self.load_hooks(plugin_dir).await?;
         let commands = self.load_commands(plugin_dir).await;
-        let subagents = self.load_subagents(plugin_dir).await?;
+        let mut subagents = self.load_subagents(plugin_dir).await?;
+        // R-FIX-2026-10-12: Claude Code 插件包格式的 agents/*.md（frontmatter + 正文）。
+        // 详见 load_markdown_agents 文档——不加载它们，agent 类插件包装了也看不见。
+        subagents.extend(self.load_markdown_agents(plugin_dir));
         let mcp_servers = self.load_mcp_servers(plugin_dir).await?;
 
         Ok(ClaudeCodePlugin {
@@ -724,6 +727,38 @@ impl PluginCompatLayer {
         Ok(subagents)
     }
 
+    /// 加载 Claude Code 插件包格式的 Markdown Agents（`agents/*.md`）。
+    ///
+    /// R-FIX-2026-10-12（实测事故）：用户从市场安装 code-simplifier（纯 agent 插件包：
+    /// `agents/code-simplifier.md` + `.claude-plugin/plugin.json`），安装成功、落盘正常，
+    /// 但在「已安装」列表完全看不到。根因：`load_subagents` 只扫 `subagents/` 目录的
+    /// `.json/.yaml`，从不扫 `agents/*.md`——Claude Code 生态的 agent 类插件包
+    /// （以及本地 4 个老包内的 agents/）全部不可见。
+    ///
+    /// 此处用 `CustomAgent::from_file` 解析 frontmatter（name/description/tools/model），
+    /// 归一化为 `SubagentConfig` 进入插件 subagent 列表，与 subagents/*.json 同等可见。
+    fn load_markdown_agents(&self, plugin_dir: &Path) -> Vec<SubagentConfig> {
+        let agents_dir = plugin_dir.join("agents");
+        if !agents_dir.is_dir() {
+            return Vec::new();
+        }
+        crate::subagents::load_agents_from_dir(&agents_dir)
+            .into_iter()
+            .map(|a| {
+                let name = a.name;
+                SubagentConfig {
+                    subagent_type: SubagentType::Custom(name.clone()),
+                    description: a.description,
+                    allowed_tools: a.allowed_tools.unwrap_or_default(),
+                    disallowed_tools: Vec::new(),
+                    model: a.model,
+                    max_iterations: None,
+                    name,
+                }
+            })
+            .collect()
+    }
+
     /// 加载 MCP 服务器配置
     ///
     /// 按优先级搜索以下路径（先找到的优先）：
@@ -862,6 +897,15 @@ impl PluginCompatLayer {
         for plugin in installed_plugins {
             debug!("合并已安装插件包: {} 个组件", plugin.component_count());
             result.merge(plugin);
+        }
+
+        // R-FIX-2026-10-12：同名 subagent 去重（先加载者优先）。
+        // agents/*.md 加载后，不同插件包可能携带同名 agent（实测 code-simplifier 包
+        // 与 pr-review-toolkit 包都有 code-simplifier.md），不去重会在「已安装」列表
+        // 中出现重复条目。与 Skills/Hooks 的「先到者保留」语义一致。
+        {
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            result.subagents.retain(|a| seen.insert(a.name.clone()));
         }
 
         Ok(result)
