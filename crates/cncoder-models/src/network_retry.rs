@@ -171,13 +171,16 @@ pub fn classify_network_interruption(error: &(dyn std::error::Error + 'static)) 
 ///
 /// # 示例
 ///
-/// ```
+/// ```text
 /// use cncoder_models::network_retry::classify_message;
 ///
 /// assert!(classify_message("connection reset by peer").is_some());
 /// assert!(classify_message("dns error: failed to lookup address").is_some());
 /// assert!(classify_message("401 unauthorized").is_none());
 /// ```
+///
+/// （doctest 在本机 Windows 命名管道上限下极易 Os 231 假失败；断言已由
+/// `tests::classifies_common_network_errors` 单测覆盖，故改 text 围栏。）
 pub fn classify_message(message: &str) -> Option<String> {
     classify_text(&message.to_ascii_lowercase())
 }
@@ -253,12 +256,15 @@ fn classify_text(text: &str) -> Option<String> {
 ///
 /// # 示例
 ///
-/// ```
+/// ```text
 /// use cncoder_models::network_retry::is_transient_transport_error;
 ///
 /// assert!(is_transient_transport_error("connection reset by peer"));
 /// assert!(!is_transient_transport_error("401 unauthorized"));
 /// ```
+///
+/// （断言已由 `tests::is_transient_transport_error_matches_jcode_fingerprints`
+/// 单测覆盖，doctest 转 text 围栏理由同上。）
 pub fn is_transient_transport_error(message: &str) -> bool {
     classify_message(message).is_some()
 }
