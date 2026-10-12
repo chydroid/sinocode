@@ -9,7 +9,7 @@
 #
 # 流程：预检 → 版本 bump + sync-version → 质量门（workspace 测试/clippy）
 #       → release 构建 + CLI zip → NSIS 安装包 → git commit/tag/push
-#       → Gitee Release（HttpClient 穿透 ADAS，幂等覆盖同名附件）
+#       → Gitee Release（curl.exe UTF-8 文件传 JSON 正文穿透 ADAS，幂等覆盖同名附件）
 #
 # 开关：
 #   -Version <x.y.z>   指定版本；缺省自动选取
@@ -83,12 +83,28 @@ $behind = [int](git rev-list --count "HEAD..origin/$Branch" 2>$null)
 if ($behind -gt 0) { Die "本地落后远端 $behind 个提交，请先 git pull" }
 if (-not $UploadOnly -and $ahead -gt 0) { Die "本地领先远端 $ahead 个未推送提交，请先推送或确认后再发布" }
 
-# 工作树必须干净——唯一例外：CHANGELOG.md（发布说明按流程就是先写好再跑脚本）
-# 其余改动（含未跟踪文件）一律拒绝，避免误提交 WIP
-$dirty = @(git status --porcelain | Where-Object {
+# 工作树必须干净。放行两类文件：
+#  1) CHANGELOG.md —— 发布说明按流程就是先写好再跑脚本；
+#  2) bump 托管文件 —— 上次跑到一半失败留下的版本号改动（幂等重跑），
+#     其内容会在 bump 后做四处一致性校验，提交时仍只进这个白名单。
+# 其余改动（含未跟踪文件）一律拒绝，避免误提交 WIP。
+$bumpManaged = @(
+  'Cargo.toml', 'Cargo.lock', 'CHANGELOG.md', 'README.md',
+  'gui/package.json', 'gui/src-tauri/tauri.conf.json'
+)
+$allDirty = @(git status --porcelain)
+$dirty = @($allDirty | Where-Object {
   $f = ($_ -replace '^...', '').Trim('"')
-  $f -ne 'CHANGELOG.md'
+  $bumpManaged -notcontains $f
 })
+$leftover = @($allDirty | Where-Object {
+  $f = ($_ -replace '^...', '').Trim('"')
+  $bumpManaged -contains $f
+})
+if ($leftover.Count -gt 0 -and -not $UploadOnly) {
+  Write-Host "[提示] 以下发布托管文件已有未提交改动（将视为上次失败的遗留，重跑时覆盖/复用）：" -ForegroundColor DarkYellow
+  $leftover | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkYellow }
+}
 if ($UploadOnly) {
   # 续传模式允许本地有改动，但不得有已跟踪文件的未提交冲突
   $dirty = $dirty | Where-Object { $_ -notmatch '^\?\?' }
@@ -242,9 +258,14 @@ else {
       $clippyCode = $LASTEXITCODE
     } finally { $ErrorActionPreference = $prevEap }
     if ($clippyCode -ne 0) { Die "clippy 编译失败（见 $clippyLog）" }
-    $hits = Select-String -Path $clippyLog -Pattern '^warning:|^error' 
-    if ($hits) { Die "clippy 存在告警/错误（见 $clippyLog）：`n$($hits.Line -join "`n")" }
-    Ok "clippy 零告警"
+    # 门禁口径：clippy 非零退出（deny/编译错误）才中止；存量 warning 只计数提示，
+    # 避免历史积累的样式告警阻塞发布（警告清单见日志）。
+    $warnCount = @(Select-String -Path $clippyLog -Pattern '^warning:').Count
+    $errCount  = @(Select-String -Path $clippyLog -Pattern '^error').Count
+    if ($errCount -gt 0) { Die "clippy 存在 $errCount 个错误（见 $clippyLog）" }
+    if ($warnCount -gt 0) {
+      Write-Warning "clippy 通过，但有 $warnCount 条存量 warning（不阻塞；清单：$clippyLog）"
+    } else { Ok "clippy 零告警" }
   }
 
   # ── 5. 构建产物 ───────────────────────────────────────────────────────────

@@ -5749,10 +5749,10 @@ mod tests {
         let _ = shared
             .execute(config, "只读任务：列出根目录并回答".to_string())
             .await;
-        // MockProvider 不发工具调用，故步数可能为 0；此处只断言「回调通道已连通」
+        // MockProvider 不发工具调用，故步数可能为 0；此处只验证「回调通道已连通」
         // （装上回调后读取路径可用，且不会 panic/deadlock）。
         let _ = shared.step_callback_ref();
-        assert!(hits.load(std::sync::atomic::Ordering::Relaxed) >= 0);
+        let _hits = hits.load(std::sync::atomic::Ordering::Relaxed);
     }
 
     #[tokio::test]
