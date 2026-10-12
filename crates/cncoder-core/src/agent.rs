@@ -1704,7 +1704,9 @@ pub struct AgentLoopConfig {
     /// 防止模型陷入"无限思考"死循环（持续输出 reasoning 但从不产出
     /// 实际内容/工具调用），这类场景下 idle 超时与总超时都无法及时
     /// 兜底，导致 Agent 长时间空转、前端被 thinking 事件洪泛而冻结。
-    /// 默认 60 秒，0 表示禁用（仅依赖 idle/总超时）。
+    /// 默认 180 秒，0 表示禁用（仅依赖 idle/总超时）。
+    /// 中断后仅记日志、自动重试下一轮，不打扰用户；病态循环由上层护栏
+    /// （自适应 nudge → 模型切换 → 全程无正文止损）接管并提示。
     #[serde(default = "default_thinking_only_timeout_secs")]
     pub thinking_only_timeout_secs: u64,
 
@@ -1838,8 +1840,15 @@ fn default_no_content_wall_clock_timeout_secs() -> u64 {
 }
 
 /// `thinking_only_timeout_secs` 的默认值（供 serde 属性使用）
+///
+/// v1.0.460：从 60 恢复为 180。60 是 v1.0.157 一次批量改动中误改的——GUI 设置页
+/// 文案与输入框回退值、本文件多处注释均写「默认 180 秒」，三方不一致导致
+/// 用户按 180 认知使用、运行时却按 60 生效：推理模型（如 glm-5.3-flash）在
+/// 复杂任务上连续思考 60s 属正常产出，却被误判中断、丢弃全部思考进度后重来
+/// （2026-10-12 18:23 实测会话两次触发）。180 仍受退化思考熔断 + 任务级
+/// 自适应 nudge / 模型切换 / 全程无正文止损多层兜底保护。
 fn default_thinking_only_timeout_secs() -> u64 {
-    60
+    180
 }
 
 /// `stream_idle_timeout_secs` 的默认值（供 serde 属性使用）
@@ -20723,7 +20732,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                                 reason
                             );
                             if self.event_tx.try_send(AgentStreamEvent::Warning(format!(
-                                "模型思考输出已退化为重复内容（{}），已立即中断本次推理。请更换模型或简化任务后重试。",
+                                "模型思考输出已退化为重复内容（{}），已中断本次推理并自动重试；若反复出现，建议更换模型或简化任务。",
                                 reason
                             ))).is_err() {
                                 tracing::trace!("Warning 事件因通道满被丢弃");
@@ -20734,22 +20743,23 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
 
                     // 无正文输出超时检测：已产生 thinking/工具调用但超过阈值无正文 Token，
                     // 强制中断本次推理，防止模型"无限思考"或"思考+工具调用循环"死循环
-                    // 拖垮 Agent 与前端（冻结根因）
+                    // 拖垮 Agent 与前端（冻结根因）。
+                    //
+                    // v1.0.460：不再向用户发 Warning。中断后主循环会自动重试下一轮迭代，
+                    // 绝大多数情况一次重试即恢复（2026-10-12 18:23 实测：两次中断任务都
+                    // 立即继续），旧文案「请简化任务或更换模型后重试」对用户是误导——
+                    // 用户什么都不用做。真正的病态循环由上层护栏接管并给出准确提示：
+                    // 自适应 nudge → 模型切换 → 全程无正文止损（各自的 Warning/Error
+                    // 文案均如实描述动作）。此处仅保留日志供诊断。
                     if thinking_only_enabled
                         && has_any_output
                         && last_content_instant.elapsed() >= thinking_only_timeout
                     {
                         warn!(
-                            "流式响应 {}s 无正文输出（仅 thinking/工具调用），强制中断本次推理（已收集 thinking 长度={}）",
+                            "流式响应 {}s 无正文输出（仅 thinking/工具调用），强制中断本次推理（已收集 thinking 长度={}），自动重试下一轮",
                             thinking_only_timeout_secs,
                             thinking_buffer.len()
                         );
-                        if self.event_tx.try_send(AgentStreamEvent::Warning(format!(
-                            "模型连续 {}s 未输出实际内容（仅思考/工具调用），已中断本次推理。请简化任务或更换模型后重试。",
-                            thinking_only_timeout_secs
-                        ))).is_err() {
-                            tracing::trace!("Warning 事件因通道满被丢弃");
-                        }
                         break;
                     }
 

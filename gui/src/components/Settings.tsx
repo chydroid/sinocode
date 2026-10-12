@@ -2829,7 +2829,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             {outputStyleDropdown === "Custom" && (
               <SettingField
                 label="自定义指令"
-                description="自定义输出风格的具体指令内容"
+                description="用自然语言描述你期望的回复方式（风格 / 格式 / 语言 / 结构均可），按行书写、每行一条；留空等同于「默认」风格。保存后对当前会话的新回复生效"
                 saving={savingKey === "custom_instructions"}
                 saved={savedKey === "custom_instructions"}
               >
@@ -2844,8 +2844,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                       saveOutputStyle("Custom", e.target.value);
                     }, 500);
                   }}
-                  placeholder="输入自定义输出风格指令..."
-                  rows={4}
+                  placeholder={"用自然语言描述你希望 AI 怎么回复，每行一条。例如：\n\n回答保持简洁，先给结论再给要点，每条不超过两行\n代码块必须标注语言；操作步骤用有序列表\n默认使用中文，语气专业直接，不要客套话\n修改代码后附一句话说明改动原因\n\n可自由组合、增删；写清楚「要什么」即可，无需固定模板。留空则等同默认风格。"}
+                  rows={6}
                   className="input w-full resize-y"
                 />
               </SettingField>

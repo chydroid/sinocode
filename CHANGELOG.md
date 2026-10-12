@@ -16,6 +16,9 @@
   文案补充 `pip install uv` 安装 uv/uvx 的方法与"装完重启应用"；Docker 标注为社区第三方实现。
 - **前端失败提示**：添加 MCP 失败 toast 延长到 15 秒、支持多行与滚动（max-w-md），
   完整诊断不再被一行截断。
+- **全部推荐服务器支持一键填充**：Playwright / Docker / Fetch / npm 搜索示例后补齐
+  「一键填充」按钮（原先只有 Tavily 有），自动填好名称/命令/参数，无 Key 预设清空
+  Key 字段，并弹对应的注意事项（浏览器内核下载、Docker Desktop、uv 安装等）。
 - **发布脚本加固**：JSON 正文非 ASCII 一律 `\uXXXX` 转义（穿透 ADAS 网关 GBK 转码，
   根治 Gitee MySQL `Incorrect string value` 400，已实测中文正确还原）；Send-Json 改为
   curl.exe / .NET HttpClient 双引擎自动回退；`-UploadOnly` 放宽为允许本地有改动、
@@ -54,6 +57,17 @@
   保住 read_first_hint 的 starts_with 匹配）；read/write/edit 三个文件工具 schema 的
   file_path 描述标注「必填」，从源头降低复发率。沿用 v1.0.442 file_pattern /
   v1.0.457 todo_write 的既定先例：宁可失败并给出形态示例，不做猜测式恢复。
+- **「思考超时」默认值纠正 + 中断不再打扰用户**：`thinking_only_timeout_secs` 后端默认从 60
+  恢复为 180——60 是 v1.0.157 批量改动中的误改，GUI 文案/输入框回退/代码注释均写 180，三方
+  不一致导致用户按 180 认知、运行时按 60 生效：推理模型在复杂任务上连续思考 60s 属正常产出，
+  却被误判中断、丢弃全部思考进度后重来（2026-10-12 18:23 实测会话两次触发）。同时该中断**
+  不再向用户发 Warning**（旧文案「请简化任务或更换模型后重试」有误导性——中断后主循环会自动
+  重试、任务照常继续，用户无需任何操作），仅保留日志；真正的病态循环由上层护栏接管
+  （自适应 nudge → 模型切换 → 全程无正文止损），各自提示如实描述动作。退化思考熔断的提示
+  同步改为如实描述「已中断并自动重试」。
+- **设置页「自定义指令」填写引导**（Agent 行为 → 输出风格=自定义）：描述改为说明「写什么、
+  怎么写、留空的含义、生效时机」，输入框 placeholder 给出四个方向的示例（简洁风格/格式要求/
+  语言语气/改动说明）与「每行一条、自由组合、无需模板」的填写约定。
 - **MCP 生命周期回归测试**（`cncoder-tools/tests/mcp_lifecycle.rs`，3 passed）：验证「添加说明」
   示例命令（Playwright / Tavily / Fetch / npm 搜索）按空白拆分可解析为合法 `McpServerConfig`、
   启用/停用对 token 的控制（启用零常驻、停用注销工具 + 回收进程 + 清单清零）、
