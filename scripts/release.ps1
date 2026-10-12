@@ -106,8 +106,9 @@ if ($leftover.Count -gt 0 -and -not $UploadOnly) {
   $leftover | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkYellow }
 }
 if ($UploadOnly) {
-  # 续传模式允许本地有改动，但不得有已跟踪文件的未提交冲突
-  $dirty = $dirty | Where-Object { $_ -notmatch '^\?\?' }
+  # 续传模式只做 Gitee 网络上传（tag 已在远端、产物已就位），不碰源码/构建/git，
+  # 本地任何未提交改动都与本次操作无关，直接放行。
+  $dirty = @()
 }
 if ($dirty.Count -gt 0) {
   Die "工作树不干净，请先提交/stash 以下改动后再发布：`n$($dirty -join "`n")"
@@ -147,9 +148,17 @@ if (-not $Version) {
   }
 }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { Die "版本号格式非法：$Version（应为 主.次.补丁）" }
-if ((Compare-Ver $Version $latestVer) -le 0) { Die "$Version 不高于最近发布 $latestVer，每次发布必须递增" }
 $remoteTag = (git ls-remote --tags origin "refs/tags/v$Version")
-if ($remoteTag) { Die "远端已存在 tag v$Version（若仅补传附件请用 -UploadOnly）" }
+if ($UploadOnly) {
+  # 续传：目标版本必须恰好是已推送 tag（发布中途失败、release 尚未建成的场景）
+  if ((Compare-Ver $Version $latestVer) -ne 0) {
+    Die "UploadOnly 要求版本等于最近发布 $latestVer（实际 $Version）；新版本请正常发布"
+  }
+  if (-not $remoteTag) { Die "远端不存在 tag v$Version，UploadOnly 无法续传（tag 必须已推送）" }
+} else {
+  if ((Compare-Ver $Version $latestVer) -le 0) { Die "$Version 不高于最近发布 $latestVer，每次发布必须递增" }
+  if ($remoteTag) { Die "远端已存在 tag v$Version（若仅补传附件请用 -UploadOnly）" }
+}
 
 # CHANGELOG 必须已有该版本段（内容由调用方/agent 撰写，脚本不生成空段）
 if (-not [regex]::IsMatch($changelog, "(?m)^##\s*\[(?:CLI/GUI\s+)?$([regex]::Escape($Version))\]")) {
@@ -375,15 +384,30 @@ if (-not $SkipUpload) {
     $c.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json") | Out-Null
     return $c
   }
-  # 与 publish_gitee.ps1 一致的可靠传输：.NET HttpClient 发送含中文的 body 会被 ADAS 网关
-  # 偶发返回 400，改用系统 curl.exe + UTF-8 临时文件穿透网关（实测稳定）。
+  # JSON 写操作双保险（460 实证）：
+  #  ① 中文等非 ASCII 一律转义为 \uXXXX 纯 ASCII —— ADAS/网关偶发以 GBK 转发 body，
+  #     会把 UTF-8 中文字节损坏成 Gitee MySQL "Incorrect string value"（400）；
+  #     纯 ASCII JSON 经任何编码路径都无损，服务端 JSON 解析后还原原文（已实测）。
+  #  ② curl.exe 优先、.NET HttpClient 兜底 —— 网关策略在两通道间摇摆（414 拦 dotnet、
+  #     460 拦 curl），双引擎任一成功即可。
+  function ConvertTo-AsciiJson {
+    param([hashtable]$Payload)
+    $j = $Payload | ConvertTo-Json -Depth 8
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $j.ToCharArray()) {
+      $code = [int]$ch
+      if ($code -gt 127) { [void]$sb.Append(('\u{0:x4}' -f $code)) } else { [void]$sb.Append($ch) }
+    }
+    $sb.ToString()
+  }
   function Send-Json {
-    param([string]$Method, [string]$Uri, [hashtable]$Payload, [int]$MaxAttempt = 4)
+    param([string]$Method, [string]$Uri, [hashtable]$Payload, [int]$MaxAttempt = 2)
     $tmp = [System.IO.Path]::GetTempFileName()
+    $body = ""; $code = 0
     try {
-      $json = $Payload | ConvertTo-Json -Depth 8
+      $json = ConvertTo-AsciiJson $Payload
       [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
-      $ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+      # ── 引擎 1：curl.exe（带中文 body 的常规可靠通道）──
       for ($i = 1; $i -le $MaxAttempt; $i++) {
         $out = & curl.exe -sS -o - -w "`n`nHTTPCODE:%{http_code}" -X $Method `
           -H "Authorization: token $token" `
@@ -396,10 +420,27 @@ if (-not $SkipUpload) {
         $m = [regex]::Match($outStr, "HTTPCODE:(\d+)$")
         $code = if ($m.Success) { [int]$m.Groups[1].Value } else { 0 }
         $body = $outStr -replace "`r?`n`r?`n?HTTPCODE:\d+$", ""
-        if ($code -ge 200 -and $code -lt 300) { return @{ Ok = $true; Body = $body } }
-        Write-Warning "  尝试 $i/$MaxAttempt $Method HTTP $code"
-        if ($i -lt $MaxAttempt) { Start-Sleep -Seconds 3 }
+        if ($code -ge 200 -and $code -lt 300) { return @{ Ok = $true; Body = $body; Engine = "curl" } }
+        Write-Warning "  [curl] 尝试 $i/$MaxAttempt $Method HTTP $code"
+        if ($i -lt $MaxAttempt) { Start-Sleep -Seconds 2 }
       }
+
+      # ── 引擎 2：.NET HttpClient 兜底（curl 被网关整拦时，414 实证可通）──
+      Write-Warning "  curl 通道全部失败，切换 .NET HttpClient 重试…"
+      $c = New-HttpClient
+      try {
+        for ($i = 1; $i -le $MaxAttempt; $i++) {
+          $req = New-Object System.Net.Http.HttpRequestMessage(
+            [System.Net.Http.HttpMethod]::new($Method), [Uri]$Uri)
+          $req.Content = New-Object System.Net.Http.StringContent($json, $utf8, "application/json")
+          $resp = $c.SendAsync($req).GetAwaiter().GetResult()
+          $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+          $code = [int]$resp.StatusCode
+          if ($resp.IsSuccessStatusCode) { return @{ Ok = $true; Body = $body; Engine = "dotnet" } }
+          Write-Warning "  [dotnet] 尝试 $i/$MaxAttempt $Method HTTP $code"
+          if ($i -lt $MaxAttempt) { Start-Sleep -Seconds 2 }
+        }
+      } finally { $c.Dispose() }
       return @{ Ok = $false; Body = $body; Status = $code }
     } finally {
       try { [System.IO.File]::Delete($tmp) } catch { }
