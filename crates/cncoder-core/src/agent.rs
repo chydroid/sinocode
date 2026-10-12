@@ -13516,6 +13516,30 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         self.executor.registry().get(tool_name).is_some()
     }
 
+    /// 根据权限模式与「自动审批低风险」开关计算工具执行的审批阈值。
+    ///
+    /// - `strict`    → Medium（文件写入及以上需审批）
+    /// - `relaxed`   → Dangerous（仅破坏性操作需审批）
+    /// - 其它（含 `recommended` 默认）→ High
+    /// - `full` 由调用方提前短路，不进入本函数。
+    ///
+    /// `auto_approve_low_risk = false` 时，阈值收紧到 **Medium**：文件写入等
+    /// 中等风险操作也必须经用户确认。注意用 `min` 而非 `max` —— 所有
+    /// `mode_threshold` 均 ≥ Medium，`max` 会让开关在任何模式下都变成 no-op
+    /// （v1.0.459 初版曾因此失效，见 commit 5c4dd43 复盘）。
+    fn approval_threshold(mode: &str, auto_approve_low_risk: bool) -> RiskLevel {
+        let mode_threshold = match mode {
+            "strict" => RiskLevel::Medium,
+            "relaxed" => RiskLevel::Dangerous,
+            _ => RiskLevel::High,
+        };
+        if auto_approve_low_risk {
+            mode_threshold
+        } else {
+            std::cmp::min(mode_threshold, RiskLevel::Medium)
+        }
+    }
+
     /// 解析模型输出，判断是工具调用还是最终回复。
     /// 如果工具需要审批，根据风险等级和配置决定是否进入 WaitingApproval 状态。
     ///
@@ -14396,17 +14420,8 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 // 配置下几乎不触发——只有改阈值才能让开关在 GUI 产生可感知效果。
                 if mode.as_str() != "full" {
                     // 全权模式（full）保持全部自动通过：用户显式选择，优先于本开关
-                    let mode_threshold = match mode.as_str() {
-                        "strict" => RiskLevel::Medium,
-                        "relaxed" => RiskLevel::Dangerous,
-                        _ => RiskLevel::High,
-                    };
-                    let threshold = if self.config.auto_approve_low_risk {
-                        mode_threshold
-                    } else {
-                        // 关闭「自动批准低风险」：文件写入等 Medium 操作也要确认
-                        std::cmp::max(mode_threshold, RiskLevel::Medium)
-                    };
+                    let threshold =
+                        Self::approval_threshold(&mode, self.config.auto_approve_low_risk);
                     needs_user_approval = max_risk_level >= threshold;
                 }
 
@@ -24740,6 +24755,55 @@ mod tests {
     use cncoder_tools::executor::ToolExecutor;
     use cncoder_tools::registry::ToolRegistry;
     use cncoder_tools::types::ToolContext;
+
+    // ── 审批阈值（auto_approve_low_risk 接线）回归测试 ──
+
+    #[test]
+    fn approval_threshold_keeps_mode_defaults_when_low_risk_on() {
+        // 开关开（默认）：各权限模式维持原阈值，低风险读写自动放行
+        assert_eq!(
+            AgentLoop::approval_threshold("strict", true),
+            RiskLevel::Medium
+        );
+        assert_eq!(
+            AgentLoop::approval_threshold("relaxed", true),
+            RiskLevel::Dangerous
+        );
+        assert_eq!(
+            AgentLoop::approval_threshold("recommended", true),
+            RiskLevel::High
+        );
+        // 未知模式回落到 recommended 的 High
+        assert_eq!(
+            AgentLoop::approval_threshold("weird", true),
+            RiskLevel::High
+        );
+    }
+
+    #[test]
+    fn approval_threshold_tightens_to_medium_when_low_risk_off() {
+        // 开关关：所有非 full 模式一律收紧到 Medium，文件写入也必须确认。
+        // 这是 v1.0.459 初版的修复点——曾误用 max() 使开关在任何模式下都变成 no-op。
+        assert_eq!(
+            AgentLoop::approval_threshold("strict", false),
+            RiskLevel::Medium
+        );
+        assert_eq!(
+            AgentLoop::approval_threshold("recommended", false),
+            RiskLevel::Medium,
+            "recommended 关开关后必须收紧到 Medium，否则文件写入仍被自动放行"
+        );
+        assert_eq!(
+            AgentLoop::approval_threshold("relaxed", false),
+            RiskLevel::Medium,
+            "relaxed 关开关后同样收紧到 Medium"
+        );
+        // 关键不等式：关开关后阈值严格低于（更严）推荐的 High 阈值
+        assert!(
+            AgentLoop::approval_threshold("recommended", false)
+                < AgentLoop::approval_threshold("recommended", true)
+        );
+    }
 
     // ── JSON 截断修复（try_fix_truncated_json 原 doctest 迁移而来）──
 
