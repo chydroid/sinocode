@@ -671,7 +671,9 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     (dropdown: string, customText: string) => {
       let valueToSend: string;
       if (dropdown === "Custom") {
-        valueToSend = customText || "Custom";
+        // v1.0.459：自定义文本为空时回落到 default，而不是把字面量 "Custom"
+        // 当作指令注入提示词（审计发现的设置项小瑕疵）
+        valueToSend = customText.trim() || "default";
       } else {
         valueToSend = dropdown;
       }
@@ -2667,7 +2669,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
             <SettingField
               label="自动审批低风险"
-              description="自动批准低风险的文件读写操作"
+              description="开启时低风险读写自动放行；关闭后文件写入等中等风险操作也会请求确认（全权模式除外）"
               saving={savingKey === "auto_approve_low_risk"}
               saved={savedKey === "auto_approve_low_risk"}
             >

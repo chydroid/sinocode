@@ -1574,31 +1574,6 @@ pub struct AgentLoopConfig {
     #[serde(default)]
     pub permission_mode: String,
 
-    /// 工具 Profile（借鉴 jcode ToolConfig.profile）
-    ///
-    /// 控制 Agent 可用的基础工具集，与 AgentMode 的工具白名单叠加：
-    /// - "full"（默认）：不限制基础工具集，由 AgentMode 进一步过滤
-    /// - "minimal"：仅暴露核心读写工具（read/write/edit/grep/glob/list_files）
-    /// - "none"：不暴露任何内置工具（仅 MCP 和自定义工具可用）
-    ///
-    /// AgentMode 的 tool_whitelist 在此基础上进一步收窄。
-    /// enabled_tools / disabled_tools 提供更细粒度的控制。
-    #[serde(default)]
-    pub tool_profile: String,
-
-    /// 显式启用的工具列表（借鉴 jcode ToolConfig.enabled）
-    ///
-    /// 设置后仅这些工具可用（叠加 tool_profile）。
-    /// 支持 "*" 或 "all" 表示启用全部。
-    #[serde(default)]
-    pub enabled_tools: Vec<String>,
-
-    /// 显式禁用的工具列表（借鉴 jcode ToolConfig.disabled）
-    ///
-    /// 在 tool_profile 和 enabled_tools 应用后，从中移除这些工具。
-    #[serde(default)]
-    pub disabled_tools: Vec<String>,
-
     /// 是否显示国际模型提供商（默认隐藏，国内无法直接访问）
     #[serde(default)]
     pub show_international_models: bool,
@@ -1627,22 +1602,6 @@ pub struct AgentLoopConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit_breaker_config: Option<CircuitBreakerConfig>,
 
-    /// 是否启用 Architect 模式（双模型：强模型规划 + 快模型执行）
-    ///
-    /// 借鉴 Aider 的 Architect/Editor 模式：
-    /// - 规划阶段使用 planner_model（强模型，如 Opus）生成实现计划
-    /// - 执行阶段切换到 executor_model（快模型，如 Sonnet/Haiku）执行代码修改
-    /// - 分离思考与实现，提升复杂任务质量同时控制成本
-    #[serde(default)]
-    pub architect_mode: bool,
-
-    /// Architect 模式：规划阶段使用的模型名称（None 则使用路由器默认复杂模型）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub planner_model: Option<String>,
-
-    /// Architect 模式：执行阶段使用的模型名称（None 则使用路由器默认中等模型）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub executor_model: Option<String>,
 
     /// 是否在文件编辑后自动运行 linter（借鉴 Aider 的自动 lint 修复）
     ///
@@ -2228,18 +2187,12 @@ impl Default for AgentLoopConfig {
             compaction_threshold: 100_000,
             auto_approve_low_risk: true,
             permission_mode: "recommended".to_string(),
-            tool_profile: String::new(), // 空字符串等价于 "full"
-            enabled_tools: Vec::new(),
-            disabled_tools: Vec::new(),
             plan_mode: false,
             output_style: OutputStyle::Default,
             agent_effort_level: AgentEffortLevel::default(),
             trusted_tools: HashSet::new(),
             tool_permissions: HashMap::new(),
             circuit_breaker_config: None,
-            architect_mode: false,
-            planner_model: None,
-            executor_model: None,
             auto_lint_after_edit: false,
             auto_test_after_edit: false,
             auto_commit_after_task: false,
@@ -2396,121 +2349,6 @@ impl AgentLoopConfig {
         }
 
         Ok(())
-    }
-
-    /// 根据 tool_profile 返回基础工具集。
-    ///
-    /// 借鉴 jcode `ToolConfig::base_allowed_tools`：
-    /// - None 表示不限制（profile 为 "full" 或空，且 enabled_tools 未设置）
-    /// - Some(set) 表示仅允许 set 中的工具
-    ///
-    /// Profile 层级（从宽到窄）：
-    /// 1. "" / "full"：不限制
-    /// 2. "minimal" / "lite"：仅核心读写工具
-    /// 3. "none" / "off" / "disabled"：无内置工具
-    fn tool_profile_set(&self) -> Option<HashSet<String>> {
-        // 先处理 enabled_tools（显式启用列表优先）
-        let mut explicit: HashSet<String> = HashSet::new();
-        let mut enables_all = false;
-        for name in &self.enabled_tools {
-            let normalized = name.trim().trim_matches('"').to_string();
-            if normalized.is_empty() {
-                continue;
-            }
-            if normalized == "*" || normalized.eq_ignore_ascii_case("all") {
-                enables_all = true;
-            } else {
-                explicit.insert(normalized);
-            }
-        }
-
-        if enables_all {
-            return None; // "*" / "all" 启用全部
-        }
-        if !explicit.is_empty() {
-            return Some(explicit);
-        }
-
-        // 按 profile 字段选择预设工具集
-        let profile = self.tool_profile.trim().to_ascii_lowercase();
-        match profile.as_str() {
-            "" | "full" => None, // 默认不限制
-            "minimal" | "lite" | "small" => Some(
-                [
-                    "read_file",
-                    "write_file",
-                    "edit_file",
-                    "list_files",
-                    "grep",
-                    "glob",
-                    "search",
-                ]
-                .into_iter()
-                .map(|s| s.to_string())
-                .collect(),
-            ),
-            "none" | "off" | "disabled" => Some(HashSet::new()),
-            // 未知 profile 值：保守起见不限制（避免误配置导致工具全不可用）
-            _ => None,
-        }
-    }
-
-    /// 解析最终允许的工具集（结合 profile + enabled + disabled）。
-    ///
-    /// 返回 None 表示不限制（由 AgentMode 进一步过滤），
-    /// 返回 Some(set) 表示仅允许 set 中的工具。
-    ///
-    /// 调用方应在 AgentMode 的 tool_whitelist 之外叠加此限制：
-    /// ```ignore
-    /// let config_set = config.resolve_allowed_tools();
-    /// let mode_set = mode.tool_whitelist();
-    /// // 取交集
-    /// ```
-    pub fn resolve_allowed_tools(&self) -> Option<HashSet<String>> {
-        let mut allowed = self.tool_profile_set();
-
-        // 应用 disabled_tools（从 allowed 中移除）
-        if !self.disabled_tools.is_empty() {
-            let disabled: HashSet<String> = self
-                .disabled_tools
-                .iter()
-                .map(|s| s.trim().trim_matches('"').to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-
-            if let Some(ref mut set) = allowed {
-                for name in &disabled {
-                    set.remove(name);
-                }
-            } else {
-                // allowed 为 None（不限制），但 disabled 非空
-                // 需要转为 Some(set) 以应用 disabled
-                // 由于无法枚举所有工具，此处保持 None 并在 is_tool_enabled 中单独检查 disabled
-            }
-        }
-
-        allowed
-    }
-
-    /// 检查单个工具是否被 profile 系统允许。
-    ///
-    /// 此方法仅检查 profile 层，不检查 AgentMode 层。
-    /// 调用方应同时检查 `mode.is_tool_allowed(name)`。
-    pub fn is_tool_profile_allowed(&self, tool_name: &str) -> bool {
-        // 先检查 disabled_tools
-        let is_disabled = self
-            .disabled_tools
-            .iter()
-            .any(|s| s.trim().trim_matches('"').eq_ignore_ascii_case(tool_name));
-        if is_disabled {
-            return false;
-        }
-
-        // 再检查 profile / enabled 集合
-        match self.resolve_allowed_tools() {
-            None => true, // 不限制
-            Some(set) => set.contains(tool_name),
-        }
     }
 }
 
@@ -14541,24 +14379,36 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                         .unwrap_or_else(|e| e.into_inner());
                     permission_mode.clone()
                 };
-                let needs_user_approval = match mode.as_str() {
-                    "strict" => {
-                        // 严格模式：Medium 及以上风险需要审批
-                        max_risk_level >= RiskLevel::Medium
-                    }
-                    "relaxed" => {
-                        // 宽松模式：仅 Dangerous 需要审批
-                        max_risk_level >= RiskLevel::Dangerous
-                    }
-                    "full" => {
-                        // 全权模式：全部自动通过
-                        false
-                    }
-                    _ => {
-                        // recommended（默认）：High 及以上风险需要审批
-                        max_risk_level >= RiskLevel::High
-                    }
-                };
+                let mut needs_user_approval = false;
+                // v1.0.459：`auto_approve_low_risk` 真正接线。
+                //
+                // 【审计发现】此前 GUI 全链路对该字段**零读取**——设置页开关、权限模式
+                // 联动、「批准本次及后续同类操作」的置位全部落空；唯一消费方是
+                // CLI（审批循环）与 cncoder-server（skip_approval）。
+                //
+                // 【接线语义】阈值化：
+                // - 开（默认）= 现状：各权限模式维持原阈值，低风险读写自动放行；
+                // - 关 = 阈值收紧到 **Medium**：write_file / edit_file 这类文件写入
+                //   操作也必须经用户确认（relaxed 模式同样收紧；full 模式是用户显式
+                //   选择的全权放行，优先级高于本开关，不受影响）。
+                // 选择阈值语义而非 per-tool 豁免的原因：全库工具默认策略都是 Auto、
+                // requires_approval 仅 High/Dangerous 为 true，Confirm 分支在真实
+                // 配置下几乎不触发——只有改阈值才能让开关在 GUI 产生可感知效果。
+                if mode.as_str() != "full" {
+                    // 全权模式（full）保持全部自动通过：用户显式选择，优先于本开关
+                    let mode_threshold = match mode.as_str() {
+                        "strict" => RiskLevel::Medium,
+                        "relaxed" => RiskLevel::Dangerous,
+                        _ => RiskLevel::High,
+                    };
+                    let threshold = if self.config.auto_approve_low_risk {
+                        mode_threshold
+                    } else {
+                        // 关闭「自动批准低风险」：文件写入等 Medium 操作也要确认
+                        std::cmp::max(mode_threshold, RiskLevel::Medium)
+                    };
+                    needs_user_approval = max_risk_level >= threshold;
+                }
 
                 if needs_user_approval {
                     // 收集所有需要审批的工具信息，一起展示给用户
@@ -24010,35 +23860,6 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         }
     }
 
-    /// Architect 模式：切换到规划模型
-    ///
-    /// 在规划阶段使用强模型（如 Opus）生成高质量实现计划
-    pub fn switch_to_planner_model(&mut self) {
-        if !self.config.architect_mode {
-            return;
-        }
-        if let Some(ref mut router) = self.router {
-            if let Some(ref planner) = self.config.planner_model {
-                info!("Architect 模式：切换到规划模型 {}", planner);
-                router.set_user_override(Some(planner.clone()));
-            }
-        }
-    }
-
-    /// Architect 模式：切换到执行模型
-    ///
-    /// 在执行阶段使用快模型（如 Sonnet/Haiku）降低成本
-    pub fn switch_to_executor_model(&mut self) {
-        if !self.config.architect_mode {
-            return;
-        }
-        if let Some(ref mut router) = self.router {
-            if let Some(ref executor) = self.config.executor_model {
-                info!("Architect 模式：切换到执行模型 {}", executor);
-                router.set_user_override(Some(executor.clone()));
-            }
-        }
-    }
 
     /// 执行 MCP 工具调用
     ///
@@ -29685,258 +29506,21 @@ mod tests {
     // 工具 Profile 系统测试（借鉴 jcode ToolConfig）
     // =========================================================================
 
-    /// 默认配置（profile=空，enabled/disabled 均空）应不限制工具
-    #[test]
-    fn test_tool_profile_default_unrestricted() {
-        let config = AgentLoopConfig::default();
-        assert_eq!(config.tool_profile, "");
-        assert!(config.enabled_tools.is_empty());
-        assert!(config.disabled_tools.is_empty());
-        // resolve 应返回 None（不限制）
-        assert_eq!(config.resolve_allowed_tools(), None);
-        // 任意工具都应被允许
-        assert!(config.is_tool_profile_allowed("read_file"));
-        assert!(config.is_tool_profile_allowed("any_tool"));
-    }
 
-    /// profile="full" 等价于不限制
-    #[test]
-    fn test_tool_profile_full_unrestricted() {
-        let config = AgentLoopConfig {
-            tool_profile: "full".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(config.resolve_allowed_tools(), None);
-        assert!(config.is_tool_profile_allowed("read_file"));
-        assert!(config.is_tool_profile_allowed("any_tool"));
-    }
 
-    /// profile="minimal" 仅允许核心读写工具
-    #[test]
-    fn test_tool_profile_minimal() {
-        let config = AgentLoopConfig {
-            tool_profile: "minimal".to_string(),
-            ..Default::default()
-        };
-        let allowed = config
-            .resolve_allowed_tools()
-            .expect("minimal 应返回 Some(set)");
-        // 核心工具应被允许
-        for tool in [
-            "read_file",
-            "write_file",
-            "edit_file",
-            "list_files",
-            "grep",
-            "glob",
-            "search",
-        ] {
-            assert!(allowed.contains(tool), "minimal 应允许 {}", tool);
-            assert!(
-                config.is_tool_profile_allowed(tool),
-                "{} 应通过 is_tool_profile_allowed",
-                tool
-            );
-        }
-        // 非核心工具应被拒绝
-        assert!(!allowed.contains("run_command"));
-        assert!(!config.is_tool_profile_allowed("run_command"));
-        assert!(!config.is_tool_profile_allowed("run_tests"));
-    }
 
-    /// profile="lite" 是 "minimal" 的别名
-    #[test]
-    fn test_tool_profile_lite_alias() {
-        let config = AgentLoopConfig {
-            tool_profile: "lite".to_string(),
-            ..Default::default()
-        };
-        let allowed = config
-            .resolve_allowed_tools()
-            .expect("lite 应返回 Some(set)");
-        assert!(allowed.contains("read_file"));
-        assert!(!allowed.contains("run_command"));
-    }
 
-    /// profile="none" 不允许任何内置工具
-    #[test]
-    fn test_tool_profile_none_blocks_all() {
-        let config = AgentLoopConfig {
-            tool_profile: "none".to_string(),
-            ..Default::default()
-        };
-        let allowed = config
-            .resolve_allowed_tools()
-            .expect("none 应返回 Some(空集)");
-        assert!(allowed.is_empty());
-        assert!(!config.is_tool_profile_allowed("read_file"));
-        assert!(!config.is_tool_profile_allowed("any_tool"));
-    }
 
-    /// profile="off" / "disabled" 是 "none" 的别名
-    #[test]
-    fn test_tool_profile_off_alias() {
-        for alias in ["off", "disabled"] {
-            let config = AgentLoopConfig {
-                tool_profile: alias.to_string(),
-                ..Default::default()
-            };
-            let allowed = config.resolve_allowed_tools().expect("应返回 Some");
-            assert!(allowed.is_empty(), "{} 应阻止所有工具", alias);
-        }
-    }
 
-    /// profile 大小写不敏感
-    #[test]
-    fn test_tool_profile_case_insensitive() {
-        let config = AgentLoopConfig {
-            tool_profile: "MINIMAL".to_string(),
-            ..Default::default()
-        };
-        let allowed = config
-            .resolve_allowed_tools()
-            .expect("MINIMAL 应返回 Some(set)");
-        assert!(allowed.contains("read_file"));
-        assert!(!allowed.contains("run_command"));
-    }
 
-    /// 未知 profile 值保守起见不限制
-    #[test]
-    fn test_tool_profile_unknown_unrestricted() {
-        let config = AgentLoopConfig {
-            tool_profile: "unknown_profile".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(config.resolve_allowed_tools(), None);
-        assert!(config.is_tool_profile_allowed("any_tool"));
-    }
 
-    /// enabled_tools=["*"] 或 ["all"] 启用全部
-    #[test]
-    fn test_enabled_tools_wildcard() {
-        let mut config = AgentLoopConfig {
-            tool_profile: "minimal".to_string(), // 即使 profile 限制，enabled="*" 应覆盖
-            enabled_tools: vec!["*".to_string()],
-            ..Default::default()
-        };
-        assert_eq!(config.resolve_allowed_tools(), None);
-        assert!(config.is_tool_profile_allowed("any_tool"));
 
-        config.enabled_tools = vec!["all".to_string()];
-        assert_eq!(config.resolve_allowed_tools(), None);
-    }
 
-    /// enabled_tools 显式列表优先于 profile
-    #[test]
-    fn test_enabled_tools_explicit_list() {
-        let config = AgentLoopConfig {
-            tool_profile: "none".to_string(),
-            enabled_tools: vec!["read_file".to_string(), "grep".to_string()],
-            ..Default::default()
-        };
-        let allowed = config
-            .resolve_allowed_tools()
-            .expect("enabled_tools 显式列表应返回 Some(set)");
-        assert!(allowed.contains("read_file"));
-        assert!(allowed.contains("grep"));
-        assert!(!allowed.contains("write_file"));
-        assert!(!allowed.contains("run_command"));
-    }
 
-    /// disabled_tools 从 allowed 集合中移除
-    #[test]
-    fn test_disabled_tools_override() {
-        let config = AgentLoopConfig {
-            tool_profile: "minimal".to_string(),
-            disabled_tools: vec!["write_file".to_string()],
-            ..Default::default()
-        };
-        let allowed = config
-            .resolve_allowed_tools()
-            .expect("minimal + disabled 应返回 Some(set)");
-        // write_file 被禁用
-        assert!(!allowed.contains("write_file"));
-        assert!(!config.is_tool_profile_allowed("write_file"));
-        // read_file 仍可用
-        assert!(allowed.contains("read_file"));
-        assert!(config.is_tool_profile_allowed("read_file"));
-    }
 
-    /// disabled_tools 在 profile=full（不限制）时仍应生效
-    #[test]
-    fn test_disabled_tools_with_full_profile() {
-        let config = AgentLoopConfig {
-            tool_profile: "full".to_string(),
-            disabled_tools: vec!["run_command".to_string()],
-            ..Default::default()
-        };
-        // resolve 返回 None（不限制），但 is_tool_profile_allowed 应阻止 disabled 工具
-        assert_eq!(config.resolve_allowed_tools(), None);
-        assert!(!config.is_tool_profile_allowed("run_command"));
-        assert!(config.is_tool_profile_allowed("read_file"));
-    }
 
-    /// enabled_tools + disabled_tools 组合
-    #[test]
-    fn test_enabled_plus_disabled_combination() {
-        let config = AgentLoopConfig {
-            enabled_tools: vec![
-                "read_file".to_string(),
-                "write_file".to_string(),
-                "grep".to_string(),
-            ],
-            disabled_tools: vec!["write_file".to_string()],
-            ..Default::default()
-        };
-        let allowed = config
-            .resolve_allowed_tools()
-            .expect("enabled + disabled 组合应返回 Some(set)");
-        assert!(allowed.contains("read_file"));
-        assert!(allowed.contains("grep"));
-        // write_file 被 disabled 移除
-        assert!(!allowed.contains("write_file"));
-        assert!(!config.is_tool_profile_allowed("write_file"));
-    }
 
-    /// 带引号和空格的工具名应被正确规范化
-    #[test]
-    fn test_tool_name_normalization() {
-        let config = AgentLoopConfig {
-            enabled_tools: vec!["\"read_file\"".to_string(), " write_file ".to_string()],
-            disabled_tools: vec!["\"write_file\"".to_string()],
-            ..Default::default()
-        };
-        let allowed = config
-            .resolve_allowed_tools()
-            .expect("规范化后应返回 Some(set)");
-        assert!(allowed.contains("read_file"));
-        // write_file 在 enabled 中但也在 disabled 中，应被移除
-        assert!(!allowed.contains("write_file"));
-    }
 
-    /// 空字符串工具名应被忽略
-    #[test]
-    fn test_empty_tool_names_ignored() {
-        let config = AgentLoopConfig {
-            enabled_tools: vec!["".to_string(), "   ".to_string(), "read_file".to_string()],
-            ..Default::default()
-        };
-        let allowed = config.resolve_allowed_tools().expect("应返回 Some(set)");
-        assert!(allowed.contains("read_file"));
-        assert_eq!(allowed.len(), 1);
-    }
-
-    /// disabled_tools 大小写不敏感
-    #[test]
-    fn test_disabled_tools_case_insensitive() {
-        let config = AgentLoopConfig {
-            tool_profile: "full".to_string(),
-            disabled_tools: vec!["RUN_COMMAND".to_string()],
-            ..Default::default()
-        };
-        assert!(!config.is_tool_profile_allowed("run_command"));
-        assert!(!config.is_tool_profile_allowed("Run_Command"));
-    }
 
     // =========================================================================
     // 上下文超限重试预算测试（借鉴 jcode turn_loops.rs）

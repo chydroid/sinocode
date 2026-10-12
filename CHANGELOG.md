@@ -1,3 +1,52 @@
+## [1.0.459] — 2026-10-12
+
+### 设置项接线：「自动审批低风险」从摆设变为真实生效
+
+- **背景**：全量梳理设置项后发现，该开关在 GUI 内**零消费**——设置页开关、权限模式联动、
+  「批准本次及后续同类操作」的置位全部落空；唯一消费方是 CLI（审批循环）与
+  cncoder-server（skip_approval）。
+- **接线语义**（阈值化，`step_decide` 审批阈值处）：
+  - 开（默认）= 现状不变：recommended 模式 High+ 才询问，低风险读写自动放行；
+  - 关 = 阈值收紧到 **Medium**：write_file / edit_file 这类文件写入操作也必须经用户确认
+    （strict 模式本就是 Medium+ 不受影响；relaxed 同样收紧；**full 全权模式优先于本开关**，
+    保持全部自动通过）。
+- **为什么接在阈值而不是 per-tool 豁免**：全库工具默认权限策略都是 Auto、
+  `requires_approval` 仅 High/Dangerous 为 true，Confirm 分支在真实配置下几乎不触发——
+  只有阈值能让开关产生可感知效果。
+- 设置页描述文案同步更新。
+
+### 清理：删除审计确认的死配置旋钮（-448 行）
+
+以下配置字段在**整个调用链上无任何生产消费者**（含读取所在函数本身从未被调用），
+且设置页无对应 UI，已整体移除：
+
+- `planner_model` / `executor_model` / `architect_mode`（Architect 双模型模式：
+  `switch_to_planner_model` / `switch_to_executor_model` 零调用者，architect_mode 恒 false
+  且无任何入口可设置）；
+- `tool_profile` / `enabled_tools` / `disabled_tools`（唯一消费链
+  `is_tool_profile_allowed` / `resolve_allowed_tools` / `tool_profile_set` 生产调用为零）。
+
+同步删除 16 个仅覆盖上述死路径的测试。旧 config.toml 中若残留这些键，serde 会静默忽略，无兼容问题。
+（注：`skills.rs` 自有的 enabled/disabled_tools 是另一套机制，本次未动；其与 AgentLoopConfig
+之间同样未接线，已记录待后续处理。）
+
+### 顺手修复
+
+- 设置页「输出风格=自定义」但文本留空时，此前会把字面量 `"Custom"` 当作指令注入提示词；
+  现在回落为 `default`。
+
+### 缓存影响
+
+- 审批阈值判定位于运行时路径，不在 prompt/Tier1/Tier2 内，**缓存零影响**；
+- 死配置删除不改变任何 prompt 组成（tool_profile 本就从未参与），零影响。
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo test -p cncoder-core --lib` | **2014 passed / 0 failed**（较上版 -16 = 删除的死路径测试） |
+| 全库残留引用扫描 | `tool_profile` / `planner_model` / `architect_mode` 等零残留 |
+
 ## [1.0.458] — 2026-10-12
 
 ### 修复：编辑文件时闪现 CLI 窗口（Windows）
