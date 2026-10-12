@@ -1751,15 +1751,43 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     };
   }, []);
 
-  //=enh: 一键填充内置推荐 MCP 服务器表单（当前为 Tavily 搜索，自动带国内镜像）
-  const fillRecommendedMcp = (preset: "tavily") => {
-    if (preset === "tavily") {
-      setNewMcpName("Tavily Search");
-      setNewMcpCommand("npx");
-      setNewMcpArgs("-y tavily-mcp");
-      setNewMcpEnvKey("TAVILY_API_KEY");
+  //=enh: 一键填充内置推荐 MCP 服务器表单（参数经真实握手验证，见添加说明）
+  const fillRecommendedMcp = (
+    preset: "tavily" | "playwright" | "docker" | "fetch" | "npms",
+  ) => {
+    // 无 Key 预设的统一填充
+    const fillNoKey = (name: string, command: string, args: string) => {
+      setNewMcpName(name);
+      setNewMcpCommand(command);
+      setNewMcpArgs(args);
+      setNewMcpEnvKey("");
       setNewMcpEnvValue("");
-      toast("info", "已填充 Tavily 参数；TAVILY_BASE_URL 将自动指向国内镜像 api.tavily.cn，只需填写 API Key 即可安装", 4000);
+    };
+    switch (preset) {
+      case "tavily":
+        setNewMcpName("Tavily Search");
+        setNewMcpCommand("npx");
+        setNewMcpArgs("-y tavily-mcp");
+        setNewMcpEnvKey("TAVILY_API_KEY");
+        setNewMcpEnvValue("");
+        toast("info", "已填充 Tavily 参数；TAVILY_BASE_URL 将自动指向国内镜像 api.tavily.cn，只需填写 API Key 即可安装", 4000);
+        break;
+      case "playwright":
+        fillNoKey("Playwright", "npx", "-y @playwright/mcp");
+        toast("info", "已填充 Playwright 参数；首次启动会下载浏览器内核，无需 API Key", 4000);
+        break;
+      case "docker":
+        fillNoKey("Docker", "npx", "-y mcp-server-docker");
+        toast("info", "已填充 Docker 参数（社区第三方实现）；请确认 Docker Desktop 已安装并启动", 4000);
+        break;
+      case "fetch":
+        fillNoKey("Fetch", "uvx", "mcp-server-fetch");
+        toast("info", "已填充 Fetch 参数（官方 Python 包，uvx 运行）；若报命令不存在请先 pip install uv 并重启 CnCoder", 6000);
+        break;
+      case "npms":
+        fillNoKey("npm Search", "npx", "-y mcp-server-npms");
+        toast("info", "已填充 npm 搜索参数，无需 API Key", 4000);
+        break;
     }
   };
 
@@ -3591,11 +3619,35 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 <p>常见 MCP 服务器安装示例：</p>
                 <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
                   <span className="text-accent">Playwright</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @playwright/mcp</code>（浏览器自动化，首次启动会下载浏览器内核）</span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y @playwright/mcp</code>（浏览器自动化，首次启动会下载浏览器内核）
+                    <button
+                      type="button"
+                      onClick={() => fillRecommendedMcp("playwright")}
+                      className="ml-2 px-2 py-0.5 text-2xs bg-accent/15 text-accent border border-accent/30 rounded hover:bg-accent/25 transition-colors"
+                    >
+                      一键填充
+                    </button>
+                  </span>
                   <span className="text-accent">Docker</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y mcp-server-docker</code>（社区第三方实现，需安装并启动 Docker Desktop）</span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y mcp-server-docker</code>（社区第三方实现，需安装并启动 Docker Desktop）
+                    <button
+                      type="button"
+                      onClick={() => fillRecommendedMcp("docker")}
+                      className="ml-2 px-2 py-0.5 text-2xs bg-accent/15 text-accent border border-accent/30 rounded hover:bg-accent/25 transition-colors"
+                    >
+                      一键填充
+                    </button>
+                  </span>
                   <span className="text-accent">Fetch</span>
-                  <span>命令: <code className="text-text-secondary">uvx</code> 参数: <code className="text-text-secondary">mcp-server-fetch</code>（官方 Python 包；需先装 uv：终端执行 <code className="text-text-secondary">pip install uv</code>，装完重启 CnCoder）</span>
+                  <span>命令: <code className="text-text-secondary">uvx</code> 参数: <code className="text-text-secondary">mcp-server-fetch</code>（官方 Python 包；需先装 uv：终端执行 <code className="text-text-secondary">pip install uv</code>，装完重启 CnCoder）
+                    <button
+                      type="button"
+                      onClick={() => fillRecommendedMcp("fetch")}
+                      className="ml-2 px-2 py-0.5 text-2xs bg-accent/15 text-accent border border-accent/30 rounded hover:bg-accent/25 transition-colors"
+                    >
+                      一键填充
+                    </button>
+                  </span>
                   <span className="text-accent">Tavily Search</span>
                   <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y tavily-mcp</code>（注意官方包名是 <code className="text-text-secondary">tavily-mcp</code>，没有 @tavily/ 前缀；API Key 填在下方"API Key"字段，自动内置国内镜像 <code className="text-text-secondary">api.tavily.cn</code>，国内可直接使用）
                     <button
@@ -3607,7 +3659,15 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     </button>
                   </span>
                   <span className="text-accent">npm 搜索</span>
-                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y mcp-server-npms</code>（无需 API Key）</span>
+                  <span>命令: <code className="text-text-secondary">npx</code> 参数: <code className="text-text-secondary">-y mcp-server-npms</code>（无需 API Key）
+                    <button
+                      type="button"
+                      onClick={() => fillRecommendedMcp("npms")}
+                      className="ml-2 px-2 py-0.5 text-2xs bg-accent/15 text-accent border border-accent/30 rounded hover:bg-accent/25 transition-colors"
+                    >
+                      一键填充
+                    </button>
+                  </span>
                 </div>
                 <div className="pt-1 border-t border-border/50">
                   <p className="font-medium text-text-secondary">⚠ 如果添加失败：</p>
