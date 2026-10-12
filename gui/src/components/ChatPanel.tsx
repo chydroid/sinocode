@@ -6183,18 +6183,22 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               <FiChevronUp className="w-3.5 h-3.5" />
             )}
           </button>
-          <textarea
-            ref={textareaRef}
-            value={input}
-            onChange={handleInputChange}
-            onKeyDown={handleKeyDown}
-            onPaste={handlePaste}
-            placeholder={t("chat.input.placeholder")}
-            rows={1}
-            className={`input w-full resize-none flex-1 min-h-0 overflow-y-auto leading-relaxed ${inputExpanded ? "" : ""}`}
-          />
-          {/* 底部工具栏：引用 / @ / 图片 / 模型选择 / 发送 */}
-          <div className="flex items-center justify-between shrink-0 pt-1 mt-0.5">
+          {/* v1.0.460：输入区边框容器——文字区与底部工具/模型/发送收进同一边框（对标主流
+              code 工具）。边框用 1px（不再是 .input 的 border-2 粗边）；文字区透明、无
+              自身边框，多行文字在区内滚动，不会压到最下方的工具栏行 */}
+          <div className="flex flex-col flex-1 min-h-0 rounded-lg border border-border bg-surface transition-colors focus-within:ring-1 focus-within:ring-accent/50">
+            <textarea
+              ref={textareaRef}
+              value={input}
+              onChange={handleInputChange}
+              onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
+              placeholder={t("chat.input.placeholder")}
+              rows={1}
+              className="w-full flex-1 min-h-0 resize-none overflow-y-auto bg-transparent px-3 pt-2.5 pb-1 leading-relaxed text-sm text-text outline-none placeholder:text-text-tertiary"
+            />
+            {/* 底部工具栏：引用 / @ / 图片 / 模型选择 / 发送 */}
+            <div className="flex items-center justify-between shrink-0 px-2 pt-1 pb-1.5">
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -6470,6 +6474,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 {replay ? <FiSquare className="w-4 h-4" /> : <FiSend className="w-4 h-4" />}
               </button>
             </div>
+          </div>
           </div>
         </div>
         {pastedImages.length > 0 && (
