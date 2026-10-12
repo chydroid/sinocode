@@ -475,7 +475,11 @@ if (-not $SkipUpload) {
   # release body：CHANGELOG 该版本段（读到下一个 ## 或文件尾）
   $bodyMatch = [regex]::Match(
     $changelog,
-    "(?ms)^##\s*\[(?:CLI/GUI\s+)?$([regex]::Escape($Version))\].*?(?=^\n##\s*\[|\z)"
+    # R-FIX-2026-10-12：前瞻改为 (?m)^## —— 旧式 ^\n## 在 CRLF 文件上永远不匹配
+    # （行首后跟的是 \r 而非 \n），导致退化为 \z 抓取整个 CHANGELOG（40 万字符），
+    # PATCH 时被 Gitee MySQL "Data too long for column 'description'" 拒绝，
+    # release 页面正文只剩 ASCII 兜底。
+    "(?ms)^##\s*\[(?:CLI/GUI\s+)?$([regex]::Escape($Version))\].*?(?=(?m)^##\s*\[|\z)"
   )
   $releaseBody = if ($bodyMatch.Success) { $bodyMatch.Value.TrimEnd() } else { "CnCoder v$Version" }
 
