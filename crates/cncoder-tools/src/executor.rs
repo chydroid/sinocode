@@ -4272,12 +4272,14 @@ fn read_tool_result_missing_message(
         MissReason::NeverStored => format!(
             "未找到 id={} 的保留结果：本会话**从未**以该 id 保留过任何内容，\
              即这不是「被清理」，而是 id 本身取错了。\n\
-             可用的 id 只有两类：①被截断的工具回执里明确写出的 tool_call_id；\
-             ②子代理结论提示里的 id=...。\n\
-             特别提醒：`run_subagents_parallel` 回执中的「批次 <uuid>」是\
-             **批次标识**，不是可读取的键 —— 批次结果会在完成后自动回填到本条\
-             工具结果，无需也不应另行 read_tool_result。\n\
-             请勿凭推测编造 id：不确定就重新调用原始工具（或按需重新派发子代理）。",
+             合法的 id 有三类：①被截断的工具回执里明确写出的 tool_call_id；\
+             ②子代理结论提示里的 id=...；\
+             ③run_subagents_parallel 回执中的「批次 <uuid>」——\
+             用它可查询批次进度（运行中返回 k/N）或完成后的聚合结果。\n\
+             注意 \"run_subagents_parallel\" 这串字面量不是 id，\
+             也不要凭序号/用途猜测 id（如 explore-2、自造 UUID）；\
+             若确需查批次进度，请照回执抄写完整的批次 UUID。\n\
+             不确定时就重新调用原始工具（或按需重新派发子代理）。",
             tool_call_id
         ),
         MissReason::ClearedAfterStore => format!(
@@ -4290,6 +4292,73 @@ fn read_tool_result_missing_message(
              避免再次依赖保留副本。",
             tool_call_id
         ),
+    }
+}
+
+/// 分页渲染一条已取回的完整结果（read_tool_result 正常命中 / 批次聚合结果共用）。
+///
+/// 抽出纯函数：v1.0.462 起 read_tool_result 的内容来源有两个（主保留 store、
+/// 完成批次的聚合文本），分页口径必须完全一致。
+fn render_tool_result_page(
+    full: &str,
+    tool_call_id: &str,
+    page: usize,
+    page_size: usize,
+) -> ToolExecutionResult {
+    let total = full.chars().count();
+    let pages = if page_size == 0 {
+        0
+    } else {
+        total.div_ceil(page_size)
+    };
+    let start_char = page * page_size;
+    if start_char >= total {
+        return ToolExecutionResult::success(
+            "read_tool_result",
+            format!(
+                "[read_tool_result: tool_call_id={} 共 {} 字符, 页 {} 超出范围（共 {} 页，最大页码 {}）。请改用 0..{} 内的页码重试。",
+                tool_call_id,
+                total,
+                page,
+                pages.max(1),
+                pages.saturating_sub(1),
+                pages.saturating_sub(1)
+            ),
+        );
+    }
+    let end_char = (start_char + page_size).min(total);
+    // 按字符边界分页，不切断 UTF-8 多字节字符
+    let page_text: String = full
+        .chars()
+        .skip(start_char)
+        .take(end_char - start_char)
+        .collect();
+
+    ToolExecutionResult::success(
+        "read_tool_result",
+        format!(
+            "[read_tool_result: tool_call_id={}, 页 {}/{}（每页 {} 字符, 共 {} 字符）]\n{}",
+            tool_call_id,
+            page,
+            pages.max(1),
+            page_size,
+            total,
+            page_text
+        ),
+    )
+}
+
+/// v1.0.462：把查询键解析为「批次进度 / 批次聚合结果」。
+///
+/// - 直接给批次 UUID → 查该批次；
+/// - 给字面量 "run_subagents_parallel" → 查最近登记的批次
+///   （会话实证：模型在等待期会用工具名当 id 轮询，把它引导到最近批次即可）。
+fn lookup_batch_for_read(tool_call_id: &str) -> Option<crate::tool_result_store::BatchSnapshot> {
+    if tool_call_id.eq_ignore_ascii_case("run_subagents_parallel") {
+        crate::tool_result_store::latest_batch_id()
+            .and_then(|id| crate::tool_result_store::get_batch(&id))
+    } else {
+        crate::tool_result_store::get_batch(tool_call_id)
     }
 }
 
@@ -4331,64 +4400,50 @@ async fn execute_read_tool_result(
     let page_size = get_optional_u64_arg(args, "page_size").unwrap_or(4000) as usize;
     let page_size = page_size.clamp(200, 20_000);
 
-    let full = match crate::tool_result_store::get_result(tool_call_id) {
-        Some(full) => full,
-        None => {
-            // v1.0.457：按**真实**原因给建议，不再统一罗列三条猜测。
-            //
-            // 【会话实证】旧文案把「①被压缩清理 ②FIFO 淘汰 ③超 512KB 截断」
-            // 一股脑抛出来，而实际原因是模型拿 `run_subagents_parallel` 回执里
-            // 印出的**批次 UUID** 当键在读 —— 三条猜测没有一条成立，模型因此
-            // 被引向「命令输出重定向到文件」这类无关处置，来回原地打转。
-            let reason = crate::tool_result_store::diagnose_missing(tool_call_id);
-            return Ok(ToolExecutionResult::failure(
-                "read_tool_result",
-                read_tool_result_missing_message(tool_call_id, reason),
-            ));
-        }
-    };
-
-    let total = full.chars().count();
-    let pages = if page_size == 0 {
-        0
-    } else {
-        total.div_ceil(page_size)
-    };
-    let start_char = page * page_size;
-    if start_char >= total {
-        return Ok(ToolExecutionResult::success(
-            "read_tool_result",
-            format!(
-                "[read_tool_result: tool_call_id={} 共 {} 字符, 页 {} 超出范围（共 {} 页，最大页码 {}）。请改用 0..{} 内的页码重试。",
-                tool_call_id,
-                total,
-                page,
-                pages.max(1),
-                pages.saturating_sub(1),
-                pages.saturating_sub(1)
-            ),
-        ));
-    }
-    let end_char = (start_char + page_size).min(total);
-    // 按字符边界分页，不切断 UTF-8 多字节字符
-    let page_text: String = full
-        .chars()
-        .skip(start_char)
-        .take(end_char - start_char)
-        .collect();
-
-    Ok(ToolExecutionResult::success(
-        "read_tool_result",
-        format!(
-            "[read_tool_result: tool_call_id={}, 页 {}/{}（每页 {} 字符, 共 {} 字符）]\n{}",
+    // ① 主保留 store 命中（被截断的工具结果 / 子代理单条结论）
+    if let Some(full) = crate::tool_result_store::get_result(tool_call_id) {
+        return Ok(render_tool_result_page(
+            &full,
             tool_call_id,
             page,
-            pages.max(1),
             page_size,
-            total,
-            page_text
-        ),
-    ))
+        ));
+    }
+
+    // ② v1.0.462 批次通道：批次 UUID 查进度/聚合结果；
+    //    字面量 "run_subagents_parallel" 查最近批次。
+    //
+    //    【会话实证】等待后台批次（2~5 分钟）时模型有真实的查进度需求，
+    //    旧实现一律报「id 取错」，模型便接连猜测 run_subagents_parallel /
+    //    explore-2 / 批次 UUID —— 4 起失败同源。把查询变成合法且有正收益的
+    //    成功调用，是这一类失败的根治。
+    if let Some(batch) = lookup_batch_for_read(tool_call_id) {
+        if batch.running {
+            return Ok(ToolExecutionResult::success(
+                "read_tool_result",
+                batch.render_running(),
+            ));
+        }
+        if let Some(aggregate) = &batch.result {
+            return Ok(render_tool_result_page(
+                aggregate,
+                tool_call_id,
+                page,
+                page_size,
+            ));
+        }
+    }
+
+    // ③ 未命中：按**真实**原因给建议（v1.0.457）；
+    //    若此刻恰有运行中的批次，把它的进度附在报错之后 —— 专门兜住
+    //    explore-2 这类自造 id，让模型第一眼就看到合法通道而不是再猜一次。
+    let reason = crate::tool_result_store::diagnose_missing(tool_call_id);
+    let mut message = read_tool_result_missing_message(tool_call_id, reason);
+    if let Some(running) = crate::tool_result_store::latest_running_batch() {
+        message.push_str("\n\n");
+        message.push_str(&running.render_running());
+    }
+    Ok(ToolExecutionResult::failure("read_tool_result", message))
 }
 
 /// 工具分发（内部实现）
@@ -5002,6 +5057,53 @@ fn get_pattern_arg<'a>(args: &'a serde_json::Value, tool: &str) -> ToolResult<&'
                 }
             },
         })
+}
+
+/// v1.0.462：search_files 的 path 必须是**已存在的目录**。
+///
+/// 【会话实证】模型把不存在的**文件**路径 `...\database.sql` 当 path 传入做内容搜索，
+/// 拿到的是 rg 原样抛出的 `IO error ... 系统找不到指定的文件 (os error 2)` ——
+/// 既无法自检「path 该填目录」，也没有相似路径建议，一轮调用白白浪费。
+/// 这里在派发 rg 之前拦截，给出与 read_file/edit_file 同档次的中文引导。
+fn ensure_search_path_exists(search_dir: &Path, context: &ToolContext) -> ToolResult<()> {
+    if search_dir.exists() {
+        return Ok(());
+    }
+    let suggestions = find_similar_files_deep(search_dir, &context.working_dir);
+    let anchor = deepest_existing_ancestor(search_dir)
+        .or_else(|| deepest_existing_ancestor(Path::new(&context.working_dir)))
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| context.working_dir.clone());
+
+    let mut msg = format!(
+        "搜索路径 '{}' 不存在：search_files 的 path 必须是**已存在的目录**，\
+         不能是文件路径或凭推测拼出的路径。",
+        search_dir.display()
+    );
+    if search_dir.extension().is_some() {
+        msg.push_str(
+            " 你传入的路径看起来像一个**文件**：要在单个文件内找内容，\
+             请把 path 设为它所在的目录，再用 file_pattern 限定文件名；\
+             要读取该文件本身，请用 read_file。",
+        );
+    }
+    if suggestions.is_empty() {
+        msg.push_str(&format!(
+            " 未找到相似名称，请先用 list_directory 查看最近的存在目录 '{}'，\
+             确认真实路径后再搜索。",
+            anchor
+        ));
+    } else {
+        msg.push_str(&format!(
+            "\n你是否想找:\n{}\n若都不是，请 list_directory '{}' 后重试。",
+            suggestions.join("\n"),
+            anchor
+        ));
+    }
+    Err(ToolError::ExecutionFailed {
+        tool: "search_files".to_string(),
+        message: msg,
+    })
 }
 
 /// 从 JSON 参数中获取可选字符串值
@@ -8217,6 +8319,8 @@ async fn execute_search_files(
             .map(|p| resolve_path(p, context))
             .transpose()?
             .unwrap_or_else(|| std::path::PathBuf::from(&context.working_dir));
+        // v1.0.462：path 不存在时给可执行引导，而不是透出 rg 的原始 IO error
+        ensure_search_path_exists(&search_dir, context)?;
         if has_ripgrep() {
             return execute_grep_with_ripgrep(&content_pat, &search_dir, args, case_insensitive)
                 .await;
@@ -8224,13 +8328,33 @@ async fn execute_search_files(
         return execute_grep_fallback(&content_pat, &search_dir, args, case_insensitive).await;
     }
 
-    // 文件名 glob 搜索：pattern 为必需（content/grep 均未提供时）
-    let pattern = get_pattern_arg(args, "search_files")?;
+    // 文件名 glob 搜索（content/grep 均未提供）。
+    //
+    // v1.0.462：只传 file_pattern/include/glob（无 content、无 pattern）时，
+    // 根本不存在「内容搜索的范围过滤器」这一角色，唯一合理意图就是按文件名找 ——
+    // 直接把它当 glob 模式执行并附参数教学，让首次调用就成功。
+    // 【会话实证】模型传 {"file_pattern":"routes.php","path":"...config"} 被
+    // v1.0.442 的教学报错挡下，仍要多花一轮改成 pattern；容错别名比报错教学更省。
+    let (pattern, pattern_from_filter) = match get_pattern_arg(args, "search_files") {
+        Ok(p) => (p.to_string(), false),
+        Err(original) => {
+            let filter_value = args
+                .get("file_pattern")
+                .or_else(|| args.get("include"))
+                .or_else(|| args.get("glob"))
+                .and_then(|v| v.as_str());
+            match filter_value {
+                Some(v) if !v.trim().is_empty() => (v.to_string(), true),
+                _ => return Err(original),
+            }
+        }
+    };
 
     let search_dir = get_optional_path_arg(args)
         .map(|p| resolve_path(p, context))
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
+    ensure_search_path_exists(&search_dir, context)?;
 
     // 路径遍历防护：拒绝含 .. 的 pattern 和绝对路径 pattern
     // 绝对路径 pattern 可越界读取任意目录（如 /etc/passwd）
@@ -8319,6 +8443,16 @@ async fn execute_search_files(
             &pattern_normalized,
         )?;
         engine_note = "\n[note] ripgrep unavailable, used built-in glob walker (no ignore filtering)".to_string();
+    }
+
+    // v1.0.462：过滤器名被当作文件名 pattern 使用时，结果照给（首次调用成功），
+    // 但在末尾附一句参数分工教学，引导模型下次直接用 pattern。
+    if pattern_from_filter {
+        engine_note.push_str(
+            "\n[参数提示] 本次未提供 content，已将 file_pattern/include/glob \
+             按文件名 glob 匹配处理；按文件名查找请直接传 pattern，\
+             file_pattern 仅在 content 内容搜索时用作范围过滤。",
+        );
     }
 
     let count = matched_files.len();
