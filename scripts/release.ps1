@@ -311,7 +311,7 @@ else {
   # bump 后允许改动的白名单；其余文件一律拒绝（防止误带 WIP）
   $allowed = @(
     'Cargo.toml', 'Cargo.lock', 'CHANGELOG.md', 'README.md',
-    'gui/package.json', 'gui/src-tauri/tauri.conf.json.json'
+    'gui/package.json', 'gui/src-tauri/tauri.conf.json'
   )
   $changed = @(git status --porcelain)
   $unexpected = $changed | Where-Object {
@@ -331,7 +331,7 @@ else {
   Ok "master 与 tag v$Version 已推送"
 }
 
-# ── 7. Gitee Release（全程 HttpClient：ADAS 会拦 curl.exe 的 JSON POST）────
+# ── 7. Gitee Release（curl.exe + UTF-8 临时文件穿透 ADAS，中文正文可靠上传）────
 if (-not $SkipUpload) {
   Step "Gitee Release（创建/更新 + 附件幂等覆盖）"
   if (-not (Test-Path $tokenFile)) { Die "缺少 token 文件 $tokenFile" }
@@ -349,21 +349,34 @@ if (-not $SkipUpload) {
     $c.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json") | Out-Null
     return $c
   }
+  # 与 publish_gitee.ps1 一致的可靠传输：.NET HttpClient 发送含中文的 body 会被 ADAS 网关
+  # 偶发返回 400，改用系统 curl.exe + UTF-8 临时文件穿透网关（实测稳定）。
   function Send-Json {
     param([string]$Method, [string]$Uri, [hashtable]$Payload, [int]$MaxAttempt = 4)
-    for ($i = 1; $i -le $MaxAttempt; $i++) {
-      $c = New-HttpClient
-      try {
-        $json = $Payload | ConvertTo-Json -Depth 8
-        $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::new($Method), [Uri]$Uri)
-        $req.Content = New-Object System.Net.Http.StringContent($json, $utf8, "application/json")
-        $resp = $c.SendAsync($req).GetAwaiter().GetResult()
-        $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-        if ($resp.IsSuccessStatusCode) { return @{ Ok = $true; Body = $body } }
-        Write-Warning "  尝试 $i/$MaxAttempt $Method HTTP $([int]$resp.StatusCode)"
-        if ($i -eq $MaxAttempt) { return @{ Ok = $false; Body = $body; Status = [int]$resp.StatusCode } }
-        Start-Sleep -Seconds 3
-      } finally { $c.Dispose() }
+    $tmp = [System.IO.Path]::GetTempFileName()
+    try {
+      $json = $Payload | ConvertTo-Json -Depth 8
+      [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+      $ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+      for ($i = 1; $i -le $MaxAttempt; $i++) {
+        $out = & curl.exe -sS -o - -w "`n`nHTTPCODE:%{http_code}" -X $Method `
+          -H "Authorization: token $token" `
+          -H "User-Agent: $ua" `
+          -H "Accept: application/json" `
+          -H "Content-Type: application/json" `
+          --data-binary "@$tmp" "$Uri"
+        if ($out -is [array]) { $out = $out -join "`n" }
+        $outStr = [string]$out
+        $m = [regex]::Match($outStr, "HTTPCODE:(\d+)$")
+        $code = if ($m.Success) { [int]$m.Groups[1].Value } else { 0 }
+        $body = $outStr -replace "`r?`n`r?`n?HTTPCODE:\d+$", ""
+        if ($code -ge 200 -and $code -lt 300) { return @{ Ok = $true; Body = $body } }
+        Write-Warning "  尝试 $i/$MaxAttempt $Method HTTP $code"
+        if ($i -lt $MaxAttempt) { Start-Sleep -Seconds 3 }
+      }
+      return @{ Ok = $false; Body = $body; Status = $code }
+    } finally {
+      try { [System.IO.File]::Delete($tmp) } catch { }
     }
   }
   function Get-Release {

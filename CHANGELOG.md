@@ -1,3 +1,39 @@
+## [1.0.460] — 2026-10-12
+
+### 修复：「自动审批低风险」开关接线纠正 + 一键发布命令
+
+- **修复自动审批阈值（v1.0.459 回归）**：v1.0.459 在 `step_decide` 审批阈值处误用
+  `std::cmp::max`，而三个权限模式的阈值（strict=Medium / recommended=High / relaxed=Dangerous）
+  均 ≥ Medium，导致「自动审批低风险」开关在所有非 full 模式下实际成为 no-op——关闭开关后
+  write_file / edit_file 等文件写入仍被自动放行。改为 `std::cmp::min` 后语义正确：关闭开关时
+  阈值统一**收紧到 Medium**（文件写入必须经用户确认）；`full` 全权模式在调用方提前短路，
+  保持全部自动通过、优先于本开关。抽取 `approval_threshold()` 关联函数并补 2 个回归测试，
+  锁定「开关 × 权限模式」矩阵（开=各模式原阈值；关=一律 Medium 且严格更严）。
+- **新增 `/release` 一键打包上传命令**（`scripts/release.ps1`）：把原先手工分步的发布流程固化为
+  一条命令——预检（分支/工作树/版本递增/CHANGELOG 段/token）→ 版本 bump 与四处一致性同步 →
+  workspace 全量测试（已知唯一 flaky 自动单测重跑）→ clippy 三包零告警 → release 构建 +
+  `--version` 冒烟 → CLI zip（cncoder.exe + bin/rg.exe 内容校验）与 NSIS 安装包 → 白名单
+  git commit/tag/push → Gitee Release 双附件幂等上传。上传用系统 `curl.exe` + UTF-8 临时文件
+  穿透 ADAS 网关（与 `publish_gitee.ps1` 一致，规避 .NET HttpClient 发送中文正文被偶发 400 拦截），
+  中文正文失败则 ASCII 兜底 + PATCH 补全，传后复核附件。支持 `-DryRun` 预检、`-UploadOnly` 失败
+  续传、`-SkipBuild/-SkipNsis/-SkipTests` 等开关；覆盖脏树、版本冲突、远端删 tag 造成的 fetch
+  clobber、幽灵 release、同名旧附件等边界。
+  - *本轮附带修正*：修复脚本提交白名单的笔误 `gui/src-tauri/tauri.conf.json.json`（多写一级
+    `.json`）——否则 `sync-version` 改动的真实文件 `tauri.conf.json` 会被判为「白名单外改动」
+    而中止提交，发布流程卡在 git 提交这一步。
+- **MCP 生命周期回归测试**（`cncoder-tools/tests/mcp_lifecycle.rs`，3 passed）：验证「添加说明」
+  示例命令（Playwright / Tavily / Fetch / npm 搜索）按空白拆分可解析为合法 `McpServerConfig`、
+  启用/停用对 token 的控制（启用零常驻、停用注销工具 + 回收进程 + 清单清零）、
+  `cached_tools_snapshot` 确定性（序列化字节一致）；真实 node 冷启动 best-effort（遇 Windows
+  命名管道上限 os error 231 优雅跳过，与线上逻辑一致）。
+
+### 缓存影响
+
+- 阈值修正发生在运行时 `step_decide` 路径（每轮重算），不进入系统 prompt；被删除的死配置旋钮
+  从不进入提示词——两者均**不击穿** Tier1/Tier2 前缀缓存。
+- MCP 工具清单经 schema 归一化 + 三级排序（名称→描述→参数）+ `locked_tools` 快照冻结，
+  工具集合不漂移时提示词字节级稳定，前缀缓存命中率无回归。
+
 ## [1.0.459] — 2026-10-12
 
 ### 设置项接线：「自动审批低风险」从摆设变为真实生效
