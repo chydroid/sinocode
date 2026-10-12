@@ -83,10 +83,14 @@ $behind = [int](git rev-list --count "HEAD..origin/$Branch" 2>$null)
 if ($behind -gt 0) { Die "本地落后远端 $behind 个提交，请先 git pull" }
 if (-not $UploadOnly -and $ahead -gt 0) { Die "本地领先远端 $ahead 个未推送提交，请先推送或确认后再发布" }
 
-# 工作树必须干净（bump/CHANGELOG 之外的改动一律拒绝，避免误提交 WIP）
-$dirty = @(git status --porcelain)
+# 工作树必须干净——唯一例外：CHANGELOG.md（发布说明按流程就是先写好再跑脚本）
+# 其余改动（含未跟踪文件）一律拒绝，避免误提交 WIP
+$dirty = @(git status --porcelain | Where-Object {
+  $f = ($_ -replace '^...', '').Trim('"')
+  $f -ne 'CHANGELOG.md'
+})
 if ($UploadOnly) {
-  # 续传模式允许本地有改动，但不得有与发布产物相关的未提交冲突
+  # 续传模式允许本地有改动，但不得有已跟踪文件的未提交冲突
   $dirty = $dirty | Where-Object { $_ -notmatch '^\?\?' }
 }
 if ($dirty.Count -gt 0) {
