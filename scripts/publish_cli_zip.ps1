@@ -46,9 +46,14 @@ $rid = [string]$release.id
 Write-Output ("release id={0} tag={1}" -f $rid, $release.tag_name)
 
 # 删除同名旧资产
+# R-FIX-2026-10-13：Invoke-RestMethod 的 DELETE 会被网关拒（405 Method Not Allowed），
+# 与 publish_gitee.ps1 的 JSON POST 406 同源（.NET 栈指纹被拦）；改用系统 curl.exe。
 $old = $release.assets | Where-Object { $_.name -eq $ZipName }
 if ($old) {
-  try { Invoke-RestMethod -Method Delete -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases/$rid/attach_files/$($old.id)" -Headers $headers | Out-Null; Write-Output "已删除旧资产 $($old.id)" } catch { Write-Output "删除旧资产失败: $($_.Exception.Message)" }
+  $delLog = Join-Path $env:TEMP "cncoder_del_asset.log"
+  $http = & curl.exe -sS -o "$delLog" -w "%{http_code}" -X Delete -H "Authorization: token $token" -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "https://gitee.com/api/v5/repos/$owner/$repo/releases/$rid/attach_files/$($old.id)"
+  if ("$http" -match "20[04]") { Write-Output "已删除旧资产 $($old.id) (HTTP $http)" } else { Write-Output "删除旧资产失败: HTTP $http" }
+  Remove-Item $delLog -Force -ErrorAction SilentlyContinue
 }
 
 # 上传
