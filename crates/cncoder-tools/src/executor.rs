@@ -4425,9 +4425,10 @@ async fn execute_read_tool_result(
             ));
         }
         if let Some(aggregate) = &batch.result {
+            // 抬头用真实批次 UUID（查询键可能是字面量 "run_subagents_parallel"）
             return Ok(render_tool_result_page(
                 aggregate,
-                tool_call_id,
+                &batch.batch_id,
                 page,
                 page_size,
             ));
@@ -13696,9 +13697,14 @@ fn beta() {
             serde_json::json!({"pattern": "*.sql", "path": missing.to_string_lossy()}),
         ];
         for args in cases {
-            let result = executor.execute("search_files", &args).await.unwrap();
-            assert!(!result.success, "path 不存在不应成功: {:?}", result);
-            let err = result.error.unwrap_or_default();
+            // 路径不存在在执行层以 Err(ToolError) 返回（由调度层转成失败工具结果）
+            let err = match executor.execute("search_files", &args).await {
+                Ok(r) => {
+                    assert!(!r.success, "path 不存在不应成功");
+                    r.error.unwrap_or_default()
+                }
+                Err(e) => format!("{e}"),
+            };
             assert!(err.contains("不存在") && err.contains("目录"), "{}", err);
             assert!(
                 err.contains("文件"),
@@ -17817,11 +17823,18 @@ fn beta() {
         // 由 `read_tool_result_missing_message_covers_both_branches` 覆盖。
     }
 
+    /// 批次相关用例串行化：锁本体在 tool_result_store（同一测试二进制内
+    /// 两个模块的批次用例必须共用，否则 clear_batches() 会互清）。
+    fn batch_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::tool_result_store::test_batch_lock()
+    }
+
     /// v1.0.462：运行中批次用批次 UUID 查询必须是**成功**调用，
     /// 返回 k/N 进度 + 已完成子代理的取回 id（根治等待期 id 幻觉）。
     #[tokio::test]
     async fn test_read_tool_result_running_batch_returns_progress() {
-        let store = crate::tool_result_store;
+        let _g = batch_test_lock();
+        use crate::tool_result_store as store;
         store::clear_batches();
         store::register_batch(
             "cn-batch-running-001",
@@ -17889,7 +17902,8 @@ fn beta() {
     /// v1.0.462：完成后的批次用批次 UUID 查询 → 分页返回聚合结果。
     #[tokio::test]
     async fn test_read_tool_result_completed_batch_returns_aggregate() {
-        let store = crate::tool_result_store;
+        let _g = batch_test_lock();
+        use crate::tool_result_store as store;
         store::clear_batches();
         store::register_batch(
             "cn-batch-done-002",

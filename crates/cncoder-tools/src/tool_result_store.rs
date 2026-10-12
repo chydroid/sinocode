@@ -537,6 +537,17 @@ pub fn clear_batches() {
     inner.latest = None;
 }
 
+/// 仅供测试：批次全局登记的跨模块串行锁。
+///
+/// 批次登记是进程级全局，而本 crate 的单元测试（tool_result_store / executor
+/// 两个测试模块）编进**同一个测试二进制**并行执行，任何一方 clear_batches()
+/// 都会清掉另一方在用的批次 —— 必须共用同一把锁，仅在 cfg(test) 下暴露。
+#[cfg(test)]
+pub(crate) fn test_batch_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,7 +760,7 @@ mod tests {
     /// 完整生命周期：登记 → 运行中快照/进度标记 → 完成聚合文本
     #[test]
     fn test_batch_lifecycle_running_then_complete() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         clear_batches();
 
         register_batch(
@@ -792,7 +803,7 @@ mod tests {
     /// 字面量 "run_subagents_parallel" 查询 → 最近批次（运行中）
     #[test]
     fn test_latest_batch_pointer_tracks_newest() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         clear_batches();
 
         register_batch("batch-a", "call-a", vec![make_child(1)]);
@@ -817,7 +828,7 @@ mod tests {
     /// 进度标记只认所属 tool_call_id，不能更新到其它并发批次
     #[test]
     fn test_mark_child_scoped_to_tool_call() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         clear_batches();
 
         register_batch("batch-x", "call-x", vec![make_child(1)]);
@@ -838,7 +849,7 @@ mod tests {
     /// 批次登记有界：超上限淘汰最老的已完成批次，运行中批次不被淘汰
     #[test]
     fn test_batch_registry_is_bounded_prefers_running() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         clear_batches();
 
         // 一个长期运行的批次
@@ -866,7 +877,7 @@ mod tests {
     /// 聚合结果超上限按字节安全截断（不切断 UTF-8）
     #[test]
     fn test_complete_batch_caps_result() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_batch_lock();
         clear_batches();
 
         register_batch("batch-cap", "call-cap", vec![make_child(1)]);
