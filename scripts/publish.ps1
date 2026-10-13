@@ -273,9 +273,9 @@ function Invoke-GiteeJson {
       $client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json") | Out-Null
       $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::new($Method), $Uri)
       if ($null -ne $jsonBytes) {
-        $bc = New-Object System.Net.Http.ByteArrayContent($jsonBytes)
-        $bc.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse("application/json")
-        $req.Content = $bc
+        # New-Object 对 ByteArrayContent 的重载解析在 pwsh 下行为怪异（报 168 参），
+        # 一律用 [Type]::new 静态构造 + 显式 UTF8
+        $req.Content = [System.Net.Http.StringContent]::new([System.Text.Encoding]::UTF8.GetString($jsonBytes), [System.Text.Encoding]::UTF8, "application/json")
       }
       $resp = $client.Send($req)
       $st = [int]$resp.StatusCode
