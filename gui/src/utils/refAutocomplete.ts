@@ -103,7 +103,7 @@ export function getTypeCandidates(query: string): Array<{
     { label: "符号", detail: "引用符号定义", prefix: "symbol" },
     { label: "文档", detail: "引用文档段落", prefix: "docs" },
     { label: "URL", detail: "引用网页内容", prefix: "url" },
-    { label: "技能", detail: "引用已安装的技能（插件管理安装）", prefix: "skill" },
+    { label: "技能", detail: "引用已安装的技能（点击显示）", prefix: "skill" },
   ];
   return types.filter((t) => query === "" || t.prefix.startsWith(query));
 }

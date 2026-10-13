@@ -6219,7 +6219,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           {refOpen && refCandidates.length > 0 && (
             <div
               className={`absolute bottom-full left-0 right-0 mb-1 overflow-auto bg-surface border border-border rounded shadow-lg z-50 ${
-                refKind === "skill" ? "max-h-[650px]" : "max-h-48"
+                refKind === "skill" ? "max-h-[70vh]" : "max-h-48"
               }`}
               role="listbox"
               aria-label="@ 引用候选"
@@ -6238,8 +6238,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                     insertRefCandidate(c);
                   }}
                 >
-                  <span className="font-semibold truncate">{c.label}</span>
-                  <span className={i === refIndex ? "text-white/70 truncate" : "text-text-tertiary truncate"}>
+                  {/* 名称列：完整显示（shrink-0 不被压缩），描述列占剩余空间截断 */}
+                  <span className="font-semibold shrink-0">{c.label}</span>
+                  <span className={`shrink min-w-0 truncate ${i === refIndex ? "text-white/70" : "text-text-tertiary"}`}>
                     {c.detail}
                   </span>
                 </div>
