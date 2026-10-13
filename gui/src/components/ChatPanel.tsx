@@ -2483,6 +2483,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [refOpen, setRefOpen] = useState(false);
   const [refIndex, setRefIndex] = useState(0);
   const [refCandidates, setRefCandidates] = useState<RefCandidate[]>([]);
+  // 当前候选类别：技能列表条目多、描述长，菜单用 650px 高；其余保持 192px
+  const [refKind, setRefKind] = useState<"type" | "file" | "symbol" | "skill" | null>(null);
   const projectFilesRef = useRef<RefCandidate[] | null>(null);
   const [selectedModel, setSelectedModel] = useState("");
   const [availableModels, setAvailableModels] = useState<string[]>([]);
@@ -4687,16 +4689,18 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     const before = input.slice(0, detection.atPos);
     const after = input.slice(cursorPos);
     const next = before + candidate.insertText + after;
+    const pos = before.length + candidate.insertText.length;
     setInput(next);
-    setRefOpen(false);
-    // 光标移到插入文本之后
+    // 光标移到插入文本之后，并立即重检：
+    // 选中一级类型（如「技能」）插入的是 `@skill:` 前缀，需立刻展开二级候选，
+    // 形成「一级菜单 → 技能名列表」的连续二级菜单体验（程序化 setInput 不触发 onChange）。
     requestAnimationFrame(() => {
       if (textareaRef.current) {
-        const pos = before.length + candidate.insertText.length;
         textareaRef.current.selectionStart = pos;
         textareaRef.current.selectionEnd = pos;
         textareaRef.current.focus();
       }
+      openReferenceCandidates(next, pos);
     });
   };
 
@@ -4885,6 +4889,113 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     reader.readAsDataURL(file);
   };
 
+  // 按当前文本/光标位置打开对应的 @ 引用候选（输入与插入补全后共用）。
+  //
+  // 抽成独立函数的原因：选中一级类型（如「技能」）会程序化插入 `@skill:`，
+  // 这不会触发 textarea 的 onChange —— 若不在插入后主动重检，二级候选
+  // （全部技能名）要等用户再敲一个字符才出现，「二级菜单」体验断裂。
+  const openReferenceCandidates = (value: string, cursorPos: number) => {
+    const detection = detectAtReference(value, cursorPos);
+    if (!detection) {
+      setRefOpen(false);
+      setRefKind(null);
+      return;
+    }
+    if (detection.mode === "type") {
+      // 类型选择模式：本地候选项
+      const candidates = getTypeCandidates(detection.query).map((t) => ({
+        label: t.label,
+        detail: t.detail,
+        insertText: `@${t.prefix}:`,
+      }));
+      setRefCandidates(candidates);
+      setRefIndex(0);
+      setRefKind("type");
+      setRefOpen(candidates.length > 0);
+    } else if (detection.mode === "file") {
+      // 文件模式：调用 list_project_files（首次加载缓存）
+      const requestId = ++autocompleteRequestIdRef.current;
+      const loadFiles = async () => {
+        if (projectFilesRef.current === null) {
+          try {
+            const files = await invoke<{ path: string; name: string }[]>("list_project_files");
+            projectFilesRef.current = files.map((f) => ({
+              label: f.name,
+              detail: f.path,
+              insertText: `@file:${f.path} `,
+            }));
+          } catch {
+            projectFilesRef.current = [];
+          }
+        }
+        if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
+        const q = detection.query.toLowerCase();
+        const filtered = (projectFilesRef.current || [])
+          .filter((c) => c.detail.toLowerCase().includes(q))
+          .slice(0, 50);
+        setRefCandidates(filtered);
+        setRefIndex(0);
+        setRefKind("file");
+        setRefOpen(filtered.length > 0);
+      };
+      loadFiles();
+    } else if (detection.mode === "symbol") {
+      // 符号模式：调用 search_symbols（依赖 CodeGraph）
+      const q = detection.query;
+      if (q.length === 0) {
+        setRefOpen(false);
+        setRefKind(null);
+        return;
+      }
+      setRefKind("symbol");
+      const requestId = ++autocompleteRequestIdRef.current;
+      invoke<SymbolInfo[]>("search_symbols", { query: q })
+        .then((symbols) => {
+          if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
+          const candidates: RefCandidate[] = symbols.map((s) => ({
+            label: s.name,
+            detail: `${s.kind} · ${s.filePath}:${s.startLine}`,
+            insertText: `@symbol:${s.qualifiedName} `,
+          }));
+          setRefCandidates(candidates);
+          setRefIndex(0);
+          setRefOpen(candidates.length > 0);
+        })
+        .catch(() => {
+          if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
+          setRefOpen(false);
+          setRefKind(null);
+        });
+    } else if (detection.mode === "skill") {
+      // 技能模式（R-FIX-2026-10-12）：调用 list_installed_skills，@ 已安装技能
+      const requestId = ++autocompleteRequestIdRef.current;
+      const loadSkills = async () => {
+        let skills: { name: string; description: string }[] = [];
+        try {
+          skills = await invoke<{ name: string; description: string }[]>("list_installed_skills");
+        } catch {
+          skills = [];
+        }
+        if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
+        const q = detection.query.toLowerCase();
+        // 技能要求全部展示（菜单自身 650px 内滚动），不做数量截断；
+        // 仅按名称/描述过滤，无过滤词时列出全部已安装技能。
+        const filtered = skills
+          .filter((s) => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
+          .map((s) => ({
+            label: s.name,
+            detail: s.description,
+            insertText: `@skill:${s.name} `,
+          }));
+        setRefCandidates(filtered);
+        setRefIndex(0);
+        setRefKind("skill");
+        setRefOpen(filtered.length > 0);
+      };
+      loadSkills();
+    }
+  };
+
   // 输入框：高度由 flex 布局自动分配（父容器 min-h-0 + flex-1 + overflow-y-auto），
   // 不再需要手动 autoResize。展开/收起通过 min-height 控制最小高度。
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -4896,6 +5007,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     // 斜杠命令补全
     if (value.startsWith("/")) {
       setRefOpen(false); // 互斥：斜杠命令打开时关闭 @ 引用
+      setRefKind(null);
       const query = value.slice(1).split(/\s/)[0].toLowerCase();
       const applyFilter = (cmds: { name: string; desc: string; category: string }[]) => {
         const filtered = cmds.filter((c) => c.name.toLowerCase().includes(query));
@@ -4921,97 +5033,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       }
     } else {
       setSlashOpen(false);
-      // @ 引用补全检测
+      // @ 引用补全检测（与插入补全后的重检共用 openReferenceCandidates）
       const cursorPos = e.target.selectionStart ?? value.length;
-      const detection = detectAtReference(value, cursorPos);
-      if (!detection) {
-        setRefOpen(false);
-      } else if (detection.mode === "type") {
-        // 类型选择模式：本地候选项
-        const candidates = getTypeCandidates(detection.query).map((t) => ({
-          label: t.label,
-          detail: t.detail,
-          insertText: `@${t.prefix}:`,
-        }));
-        setRefCandidates(candidates);
-        setRefIndex(0);
-        setRefOpen(candidates.length > 0);
-      } else if (detection.mode === "file") {
-        // 文件模式：调用 list_project_files（首次加载缓存）
-        const requestId = ++autocompleteRequestIdRef.current;
-        const loadFiles = async () => {
-          if (projectFilesRef.current === null) {
-            try {
-              const files = await invoke<{ path: string; name: string }[]>("list_project_files");
-              projectFilesRef.current = files.map((f) => ({
-                label: f.name,
-                detail: f.path,
-                insertText: `@file:${f.path} `,
-              }));
-            } catch {
-              projectFilesRef.current = [];
-            }
-          }
-          if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
-          const q = detection.query.toLowerCase();
-          const filtered = (projectFilesRef.current || [])
-            .filter((c) => c.detail.toLowerCase().includes(q))
-            .slice(0, 50);
-          setRefCandidates(filtered);
-          setRefIndex(0);
-          setRefOpen(filtered.length > 0);
-        };
-        loadFiles();
-      } else if (detection.mode === "symbol") {
-        // 符号模式：调用 search_symbols（依赖 CodeGraph）
-        const q = detection.query;
-        if (q.length === 0) {
-          setRefOpen(false);
-          return;
-        }
-        const requestId = ++autocompleteRequestIdRef.current;
-        invoke<SymbolInfo[]>("search_symbols", { query: q })
-          .then((symbols) => {
-            if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
-            const candidates: RefCandidate[] = symbols.map((s) => ({
-              label: s.name,
-              detail: `${s.kind} · ${s.filePath}:${s.startLine}`,
-              insertText: `@symbol:${s.qualifiedName} `,
-            }));
-            setRefCandidates(candidates);
-            setRefIndex(0);
-            setRefOpen(candidates.length > 0);
-          })
-          .catch(() => {
-            if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
-            setRefOpen(false);
-          });
-      } else if (detection.mode === "skill") {
-        // 技能模式（R-FIX-2026-10-12）：调用 list_installed_skills，@ 已安装技能
-        const requestId = ++autocompleteRequestIdRef.current;
-        const loadSkills = async () => {
-          let skills: { name: string; description: string }[] = [];
-          try {
-            skills = await invoke<{ name: string; description: string }[]>("list_installed_skills");
-          } catch {
-            skills = [];
-          }
-          if (requestId !== autocompleteRequestIdRef.current || !isMountedRef.current) return;
-          const q = detection.query.toLowerCase();
-          const filtered = skills
-            .filter((s) => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
-            .slice(0, 50)
-            .map((s) => ({
-              label: s.name,
-              detail: s.description,
-              insertText: `@skill:${s.name} `,
-            }));
-          setRefCandidates(filtered);
-          setRefIndex(0);
-          setRefOpen(filtered.length > 0);
-        };
-        loadSkills();
-      }
+      openReferenceCandidates(value, cursorPos);
     }
   };
 
@@ -6194,7 +6218,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           )}
           {refOpen && refCandidates.length > 0 && (
             <div
-              className="absolute bottom-full left-0 right-0 mb-1 max-h-48 overflow-auto bg-surface border border-border rounded shadow-lg z-50"
+              className={`absolute bottom-full left-0 right-0 mb-1 overflow-auto bg-surface border border-border rounded shadow-lg z-50 ${
+                refKind === "skill" ? "max-h-[650px]" : "max-h-48"
+              }`}
               role="listbox"
               aria-label="@ 引用候选"
             >

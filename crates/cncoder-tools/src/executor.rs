@@ -7095,7 +7095,7 @@ fn similar_candidate_matches(file_name_lower: &str, stem: &str) -> bool {
     if name_stem.is_empty() {
         return false;
     }
-    // v1.0.464 修复：双向包含若被包含一方仅 1~2 字符，会误匹配几乎所有目标
+    // v1.0.463 修复：双向包含若被包含一方仅 1~2 字符，会误匹配几乎所有目标
     // （如目标 "changelog" 含单字符 "r"/"u" → 把 E:\tmp\r.json 这类无关文件当相似建议）。
     // 要求候选 stem 至少 3 个字符，杜绝极短候选污染建议列表。
     let stem_match =
