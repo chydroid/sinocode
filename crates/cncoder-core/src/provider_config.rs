@@ -27,7 +27,7 @@ use crate::config::{ProviderEntry, AUTO_MODEL_SELECT};
 use std::collections::HashMap;
 
 // =============================================================================
-//// 请求 / 响应类型
+// 请求 / 响应类型
 // =============================================================================
 
 /// 新增或更新一个 provider 条目的请求
@@ -73,7 +73,7 @@ pub struct ProviderUpsertOutcome {
 }
 
 // =============================================================================
-//// 校验与清洗
+// 校验与清洗
 // =============================================================================
 
 /// 校验 provider 名称
@@ -140,7 +140,7 @@ pub fn resolve_default_model(
 }
 
 // =============================================================================
-//// 编排：新增 / 更新
+// 编排：新增 / 更新
 // =============================================================================
 
 /// 校验并新增或更新一个 provider 条目（不落盘，由调用方 save）
@@ -276,7 +276,7 @@ pub fn upsert_provider(
 }
 
 // =============================================================================
-//// 编排：删除
+// 编排：删除
 // =============================================================================
 
 /// 删除 provider，并清理其明文 key
@@ -678,7 +678,7 @@ mod tests {
         let mut keys = HashMap::new();
         keys.insert("beta".to_string(), "k".into());
         let mut dp = String::from("beta");
-        let mut dm = String::from("b-model");
+        let _dm = String::from("b-model");
 
         remove_provider(&mut ps, &mut keys, &mut dp, "beta").unwrap();
         assert_eq!(ps.len(), 1);
@@ -733,7 +733,7 @@ mod tests {
         let mut ps = providers_fixture();
         let mut keys = HashMap::new();
         let mut dp = String::from("alpha");
-        let mut dm = String::from("a-model");
+        let _dm = String::from("a-model");
 
         remove_provider(&mut ps, &mut keys, &mut dp, "alpha").unwrap();
         remove_provider(&mut ps, &mut keys, &mut dp, "beta").unwrap();

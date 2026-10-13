@@ -340,6 +340,7 @@ struct BackgroundProcessSnapshot {
 ///   1. 拿不到 OS PID → 无法用 `taskkill /PID n /T`（Windows）或
 ///      `kill -TERM -n`（Unix，进程已 setsid 自成会话，pgid == pid）终止；
 ///   2. 拿不到输出 → 输出只在内存缓冲里，且超 1MB 会丢掉开头。
+///
 /// 现在把 ID / PID / 日志路径一并给出，「查状态」和「终止」都能用操作系统
 /// 自带命令完成，故 `check_command` / `list_background_commands` /
 /// `kill_background_command` 三个内置工具不再必要（v1.0.439 移除）。
@@ -1654,7 +1655,7 @@ impl ToolExecutor {
                 // （典型：script 必须 sink.text(...) 输出）。
                 deferred_hint = loaded_deferred
                     .as_ref()
-                    .map(|t| Self::format_deferred_load_notice(t))
+                    .map(Self::format_deferred_load_notice)
                     .unwrap_or_default();
 
                 // 3.1 权限规则检查（对标 Claude Code 的 allow/deny/ask 系统）
@@ -2469,10 +2470,13 @@ impl ToolExecutor {
                 //
                 // 使用 CallOutcome 枚举避免借用冲突：
                 // select! 完成后 client 借用才释放，可在 match 中安全访问 client
+                // Done 载荷 Box 化：Cancelled/Timeout 为单元变体，而
+                // ToolResult<ToolExecutionResult> 体积大，Box 使枚举整体保持小尺寸
+                // （clippy large_enum_variant）。
                 enum CallOutcome {
                     Cancelled,
                     Timeout,
-                    Done(ToolResult<ToolExecutionResult>),
+                    Done(Box<ToolResult<ToolExecutionResult>>),
                 }
 
                 let call_start = std::time::Instant::now();
@@ -2485,7 +2489,7 @@ impl ToolExecutor {
                         actual_tool_name,
                         args.clone(),
                         Some(&self.context.cancellation_token),
-                    ) => CallOutcome::Done(r),
+                    ) => CallOutcome::Done(Box::new(r)),
                 };
                 let call_elapsed = call_start.elapsed();
 
@@ -2572,7 +2576,7 @@ impl ToolExecutor {
                             ),
                         });
                     }
-                    CallOutcome::Done(call_result) => match call_result {
+                    CallOutcome::Done(call_result) => match *call_result {
                         Ok(result) => {
                             debug!(
                                 "execute_mcp_tool: 工具 '{}' 调用成功，耗时 {:?}",
@@ -4020,12 +4024,7 @@ impl ToolExecutor {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos());
 
-        match mtime {
-            Some(m) => Some(format!("{}:{}{}:{}", tool_name, args_part, mode, m)),
-            // 取不到 mtime → 无法判断是否过期，**不缓存**。
-            // 曾经这里 `unwrap_or(0)`，等于「永远不失效」，是严重缺陷。
-            None => None,
-        }
+        mtime.map(|m| format!("{}:{}{}:{}", tool_name, args_part, mode, m))
     }
 
     /// 判断工具是否为可缓存的只读幂等工具
@@ -5047,14 +5046,12 @@ fn get_pattern_arg<'a>(args: &'a serde_json::Value, tool: &str) -> ToolResult<&'
                     || args.get("include").is_some()
                     || args.get("glob").is_some()
                 {
-                    format!(
-                        "缺少必需参数 pattern —— 你传入的是 file_pattern/include/glob，\
+                    "缺少必需参数 pattern —— 你传入的是 file_pattern/include/glob，\
                          它们的语义是「**限定搜索范围的文件过滤器**」，不是检索目标本身。\
                          search_files 需要两者的分工：\
                            · 按文件名找文件 → pattern=\"**/*.dart\"（裸 *.dart 也可匹配任意层级）\
                            · 按文件内容找代码 → content=\"要搜的代码或正则\" + 可选 file_pattern 限定范围\
-                         你本次只给了过滤器、没有给检索目标，因此无结果可返回。"
-                    )
+                         你本次只给了过滤器、没有给检索目标，因此无结果可返回。".to_string()
                 } else {
                     format!(
                         "缺少必需参数 pattern (或 query / search)。\
@@ -6578,10 +6575,8 @@ fn finish_read_file(
             READ_PAGE_MAX_LINES
         ));
         // 参考要点 4：大文件不要从第 1 行硬读，优先搜索定位
-        out.push_str(&format!(
-            "[提示] 文件较大且只需查特定内容时，建议先用 search_files 的 content 参数定位行号，\
-             再用 offset/limit 读取该处，避免逐页翻。\n"
-        ));
+        out.push_str("[提示] 文件较大且只需查特定内容时，建议先用 search_files 的 content 参数定位行号，\
+             再用 offset/limit 读取该处，避免逐页翻。\n");
     }
 
     out
@@ -7232,11 +7227,10 @@ pub(crate) fn suggest_path_correction(missing: &Path) -> Option<String> {
             let max_len = first_lower.chars().count().max(cand_lower.chars().count());
             // 典型拼写错误为 1~2 字符偏差；阈值随名称长度放宽，封顶 3
             let threshold = (max_len / 3).clamp(1, 3);
-            if dist <= threshold {
-                if best.as_ref().map(|(d, _)| dist < *d).unwrap_or(true) {
+            if dist <= threshold
+                && best.as_ref().map(|(d, _)| dist < *d).unwrap_or(true) {
                     best = Some((dist, cand));
                 }
-            }
         }
     }
     let (_, correction) = best?;
@@ -8249,9 +8243,9 @@ fn nearest_mismatch_hint(content: &str, old_str: &str) -> String {
     }
     let mut best_d = 0usize;
     let mut best_score = 0usize;
-    for d in 0..len {
-        if votes[d] > best_score {
-            best_score = votes[d];
+    for (d, &v) in votes.iter().enumerate() {
+        if v > best_score {
+            best_score = v;
             best_d = d;
         }
     }
@@ -8293,9 +8287,8 @@ fn nearest_mismatch_hint(content: &str, old_str: &str) -> String {
             pos + 1
         );
         out.push_str(&format!("  old_str 起首行为: {:?}\n", needle.trim()));
-        for k in start..=end {
-            let _ = &needle;
-            out.push_str(&format!("  {}: {}\n", k + 1, file_lines[k]));
+        for (k, line) in file_lines.iter().enumerate().take(end + 1).skip(start) {
+            out.push_str(&format!("  {}: {}\n", k + 1, line));
         }
         return out;
     }
@@ -12482,7 +12475,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            has_file_been_read(&ctx, &std::path::Path::new(
+            has_file_been_read(&ctx, std::path::Path::new(
                 &dir.path().join("huge2.txt")
             )),
             "流式路径也必须登记文件指纹，否则「先读后改」引导会失效"
@@ -18000,6 +17993,11 @@ fn beta() {
 
     /// v1.0.462：运行中批次用批次 UUID 查询必须是**成功**调用，
     /// 返回 k/N 进度 + 已完成子代理的取回 id（根治等待期 id 幻觉）。
+    // batch_test_lock() 是**故意**持锁跨越 await：锁的用途就是批次用例全测试期
+    // 串行化（两个模块的用例共用同一 store，clear_batches() 会互清）。
+    // tokio::test 是单线程 current_thread 运行时，await 期间不会并发获取该锁，
+    // 无死锁风险，故豁免 clippy::await_holding_lock。
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_read_tool_result_running_batch_returns_progress() {
         let _g = batch_test_lock();
@@ -18069,6 +18067,8 @@ fn beta() {
     }
 
     /// v1.0.462：完成后的批次用批次 UUID 查询 → 分页返回聚合结果。
+    // 同上：测试期串行化锁，故意持锁跨 await（单线程 tokio::test，无死锁风险）。
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_read_tool_result_completed_batch_returns_aggregate() {
         let _g = batch_test_lock();

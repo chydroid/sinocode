@@ -221,7 +221,7 @@ async fn mcp_real_node_cold_start_and_call_best_effort() {
     // 真实冷启动（会 spawn node 子进程）。沙箱管道上限（os error 231）时优雅跳过。
     match hub.ensure_active("EchoTest", &registry, &clients).await {
         Ok(()) => {
-            let client_arc = clients.lock().await.get(0).cloned().expect("应存在活跃客户端");
+            let client_arc = clients.lock().await.first().cloned().expect("应存在活跃客户端");
             let mut guard = client_arc.lock().await;
             let res = guard
                 .call_tool("echo_tool", serde_json::json!({"message": "hello-mcp"}))

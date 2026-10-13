@@ -1377,7 +1377,7 @@ impl SubagentManager {
                 // 而本条以子代理 UUID 为键、永不在其中 → 会被静默删除，
                 // read_tool_result 返回 None，主代理会误以为结论不存在而重派重查
                 // （已落盘的 token 产出凭空蒸发且无任何报错）。
-                cncoder_tools::tool_result_store::protect_ids(&[id.clone()]);
+                cncoder_tools::tool_result_store::protect_ids(std::slice::from_ref(&id));
                 // 注册到 URI 解析器，支持 agent://<id> 读取
                 if let Ok(json_val) = serde_json::to_value(&result) {
                     cncoder_tools::uri_resolver::register_agent_result_async(&id, json_val).await;
@@ -1506,7 +1506,7 @@ impl SubagentManager {
             //
             // 折上限 AUTO_SPLIT_MAX_BATCHES：自动分批是「替模型兜底」而非代劳，
             // 派 30 个子代理时切成 8 批串行会远超批墙钟，不如让模型自己拆。
-            let batches = (total + available_slots - 1) / available_slots;
+            let batches = total.div_ceil(available_slots);
             if batches > AUTO_SPLIT_MAX_BATCHES {
                 return Err(CoreError::Internal(format!(
                     "请求 {} 个子代理但当前只有 {} 个可用槽位（并发上限 {}），\
@@ -2600,7 +2600,7 @@ impl SubagentManager {
                          疑似 provider 限流或并发过高：请每批只派 {} 个以内子代理（分批执行），\
                          或改用付费模型",
                         id, iterations + 1, INFERENCE_TIMEOUT_SECS,
-                        self.max_concurrent() / 2.max(1)
+                        self.max_concurrent() / 2
                     )));
                 }
                 r = self.run_subagent_inference(request.clone(), id, iterations) => {
@@ -5178,7 +5178,7 @@ mod tests {
         let events: Arc<std::sync::Mutex<Vec<SubagentProgressEvent>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = events.clone();
-        let mut m = manager;
+        let m = manager;
         m.set_progress_callback(Some(Arc::new(move |e: SubagentProgressEvent| {
             sink.lock().unwrap().push(e);
         })));
@@ -5317,7 +5317,7 @@ mod tests {
     #[tokio::test]
     async fn test_step_callback_and_batch_counter() {
         // P5：step 回调可安装；batch_completed 随完成事件推进，且新批次重置
-        let mut manager = create_test_manager();
+        let manager = create_test_manager();
         let steps: Arc<std::sync::Mutex<Vec<SubagentStepEvent>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = steps.clone();
@@ -5495,7 +5495,7 @@ mod tests {
             crate::perf::PerformanceTier::Critical => 1,
         };
         assert!(after >= 1);
-        assert!(after <= tier_cap.max(before / 2.max(1)));
+        assert!(after <= tier_cap.max(before / 2));
     }
 
     /// 达到 RATE_LIMIT_STREAK 次推理超时 → 并发收缩（4→2 方向）

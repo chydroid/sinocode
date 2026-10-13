@@ -17,15 +17,12 @@
 //   - 本模块：诊断和报告生成，供 CLI 和 GUI 使用
 // =============================================================================
 
-use crate::error::ModelResult;
 use crate::provider::ModelProvider;
 use crate::provider_health::{ProviderHealthRecord, ProviderHealthState};
 use crate::types::{ChatMessage, ChatRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use std::time::Instant;
 
 // =============================================================================
 // 诊断类型
@@ -211,7 +208,7 @@ impl ProviderDoctor {
     pub async fn test_connection(
         &self,
         provider: &dyn ModelProvider,
-        provider_name: &str,
+        _provider_name: &str,
         model: &str,
     ) -> ConnectionTestResult {
         let start = Instant::now();

@@ -175,7 +175,7 @@ fn mask_secret(s: &str) -> String {
 /// 表现为「配置改了却不生效」。这里显式按 scope 选路径，并把实际写入的路径
 /// 打印出来，让用户看得见。
 fn load_and_target(scope: &ScopeArg) -> Result<(CnCoderConfig, std::path::PathBuf)> {
-    let mut config = CnCoderConfig::load();
+    let config = CnCoderConfig::load();
     let user_path = CnCoderConfig::user_config_path_pub()
         .context("无法定位用户级配置目录（HOME/USERPROFILE 未设置？）")?;
     let path = match scope {

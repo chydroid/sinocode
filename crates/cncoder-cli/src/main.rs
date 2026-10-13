@@ -3635,15 +3635,20 @@ impl ReplSession {
                 }
 
                 // 在独立上下文中执行任务
+                // R-FIX-2026-10-12（CLI 补齐）：batch 子任务同样以 config.agent 全量为基底，
+                // CLI 运行时值（迭代数/计划模式/上下文窗口）在调用方一次性覆盖进 task_cfg，
+                // execute_single_task 只收配置好的 AgentLoopConfig（收敛参数个数）。
+                let mut task_cfg = agent_cfg.clone();
+                task_cfg.max_iterations = max_iterations;
+                task_cfg.plan_mode = plan_mode;
+                // v1.0.412：子代理预算 = 设置中上下文窗口的 90%
+                task_cfg.context_window_override = Some(context_window);
                 let result = Self::execute_single_task(
                     &task,
                     &worktree_path,
                     provider.clone(),
                     &executor,
-                    max_iterations,
-                    plan_mode,
-                    context_window,
-                    &agent_cfg,
+                    &task_cfg,
                 )
                 .await;
 
@@ -3673,15 +3678,14 @@ impl ReplSession {
     /// 在独立 worktree 中执行单个任务
     ///
     /// 使用独立的 AgentLoop 在 worktree 目录中执行完整的推理-执行循环。
+    /// `task_cfg` 为调用方已覆盖好 CLI 运行时值（迭代数/计划模式/上下文窗口）的
+    /// AgentLoopConfig（原 4 个散参数收敛于此，行为等价）。
     async fn execute_single_task(
         task: &str,
         worktree_path: &std::path::Path,
         provider: Option<Arc<dyn ModelProvider>>,
         executor: &Arc<ToolExecutor>,
-        max_iterations: usize,
-        plan_mode: bool,
-        context_window: usize,
-        agent_cfg: &AgentLoopConfig,
+        task_cfg: &AgentLoopConfig,
     ) -> BatchTaskResult {
         // 验证 worktree 路径存在
         if !worktree_path.exists() {
@@ -3728,12 +3732,9 @@ impl ReplSession {
         ));
 
         // 创建 AgentLoop
-        // R-FIX-2026-10-12（CLI 补齐）：batch 子任务同样以 config.agent 全量为基底
-        let mut config = agent_cfg.clone();
-        config.max_iterations = max_iterations;
-        config.plan_mode = plan_mode;
-        // v1.0.412：子代理预算 = 设置中上下文窗口的 90%
-        config.context_window_override = Some(context_window);
+        // R-FIX-2026-10-12（CLI 补齐）：batch 子任务同样以 config.agent 全量为基底。
+        // CLI 运行时值已在调用方覆盖进 task_cfg，此处直接使用。
+        let config = task_cfg.clone();
         let mut agent_loop = AgentLoop::new(config, provider, task_executor);
         agent_loop.set_subagent_manager(subagent_manager);
 
@@ -3787,7 +3788,6 @@ fn create_executor(
     custom_tools: &[CustomToolConfig],
     plugin_runtime: Arc<RwLock<PluginRuntime>>,
     extension_tools: Vec<CustomToolConfig>,
-    strict_param_validation: bool,
     agent_cfg: &AgentLoopConfig,
     allowed_commands: Vec<String>,
 ) -> Arc<ToolExecutor> {
@@ -3874,7 +3874,8 @@ fn create_executor(
     let mut executor = ToolExecutor::new_with_policy(
         registry,
         context,
-        if strict_param_validation {
+        // 严格校验开关本就取自 agent_cfg（调用方原样传入），直接读配置省一个参数
+        if agent_cfg.strict_tool_param_validation {
             cncoder_tools::validation::AdditionalPropertiesPolicy::Strict
         } else {
             cncoder_tools::validation::AdditionalPropertiesPolicy::Lenient
@@ -6456,7 +6457,7 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                     Some(m) => {
                         session.agent_task_mode = m;
                         if let Some(ref mut al) = session.agent_loop {
-                            al.set_agent_mode(session.agent_task_mode.clone());
+                            al.set_agent_mode(session.agent_task_mode);
                         }
                         println!(
                             "Agent 任务模式已切换为: {}",
@@ -7177,7 +7178,6 @@ async fn main_inner() -> anyhow::Result<()> {
         &config.custom_tools,
         plugin_runtime.clone(),
         extension_tools,
-        config.agent.strict_tool_param_validation,
         &config.agent,
         config.general.allowed_commands.clone(),
     );

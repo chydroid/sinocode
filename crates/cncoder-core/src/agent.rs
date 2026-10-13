@@ -5811,10 +5811,10 @@ impl AgentLoop {
         };
         let path = trusted_dir.join("path_allowlist.json");
         let data = serde_json::to_string_pretty(&patterns)
-            .map_err(|e| CoreError::SerializationError(e))?;
+            .map_err(CoreError::SerializationError)?;
         tokio::fs::write(&path, data)
             .await
-            .map_err(|e| CoreError::IoError(e))?;
+            .map_err(CoreError::IoError)?;
         debug!("路径白名单已保存到 {:?}（{} 条）", path, patterns.len());
         Ok(())
     }
@@ -13149,10 +13149,15 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         // 参数：兼容 name="x" 与 裸 =x 两种写法
         // 必须加 (?s)：参数值常跨多行（如 JSON 数组、代码片段），Rust regex
         // 的 `.` 默认不匹配换行，漏掉会导致静默解析出零参数。
-        let param_re = regex::Regex::new(
+        // 模式为编译期常量：本函数会被循环调用逐块解析 invoke，用 LazyLock
+        // 只编译一次（修复 clippy regex_creation_in_loop）。
+        static PARAM_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
                 r#"(?s)<parameter\b[^>]*(?:name\s*=\s*"([^"]+)"|=\s*"?([A-Za-z_][A-Za-z0-9_.\-]*)"?)[^>]*>(.*?)</parameter>"#,
             )
-            .ok()?;
+            .expect("PARAM_RE 模式为编译期常量，必须合法")
+        });
+        let param_re = &*PARAM_RE;
 
         let mut args = serde_json::Map::new();
         for p in param_re.captures_iter(invoke_body) {
@@ -13162,10 +13167,12 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 // 既无 name= 也无裸 =x 形态：取开标签里第一个标识符作为参数名
                 (None, None) => {
                     let open_tag = p.get(0).map(|m| m.as_str()).unwrap_or("");
-                    match regex::Regex::new(r#"[A-Za-z_][A-Za-z0-9_.\-]*"#)
-                        .ok()
-                        .and_then(|r| r.find(open_tag))
-                    {
+                    static IDENT_RE: std::sync::LazyLock<regex::Regex> =
+                        std::sync::LazyLock::new(|| {
+                            regex::Regex::new(r#"[A-Za-z_][A-Za-z0-9_.\-]*"#)
+                                .expect("IDENT_RE 模式为编译期常量，必须合法")
+                        });
+                    match IDENT_RE.find(open_tag) {
                         Some(m) => m.as_str().to_string(),
                         None => continue,
                     }
@@ -21120,6 +21127,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
     /// 子代理输出有两个结构性特征，头尾切会丢掉最值钱的部分：
     /// 1. 中段往往是"已核查为非bug"的流水账（占字符最多、信息量最低）；
     /// 2. 结论条目（带 `文件:行` 证据）可能在开头、也可能散落全文。
+    ///
     /// 故按信息密度筛选而非按位置切。
     ///
     /// # 筛选优先级
@@ -21514,7 +21522,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 max_concurrent, task_count
             ));
         }
-        let batches = (task_count + available_slots - 1) / available_slots;
+        let batches = task_count.div_ceil(available_slots);
         if batches > crate::subagent::AUTO_SPLIT_MAX_BATCHES {
             return Err(format!(
                 "tasks 数组最多支持 {} 个（当前并发上限 {}、可用槽位 {}）。当前 {} 个需至少 {} 批，\

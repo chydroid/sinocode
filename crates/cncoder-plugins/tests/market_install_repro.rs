@@ -12,7 +12,7 @@
 
 use cncoder_plugins::compat::PluginCompatLayer;
 use cncoder_plugins::marketplace::{MarketplaceClient, MarketplaceSkillEntry, MarketplaceSource};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 fn make_source(name: &str, source_type: &str, source: &Path) -> MarketplaceSource {

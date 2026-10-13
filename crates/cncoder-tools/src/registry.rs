@@ -1316,7 +1316,7 @@ impl ToolRegistry {
 fn first_sentence(text: &str) -> String {
     // 注意：`find` 返回字节下标，一定落在字符边界上，切片安全；
     // 但回退值 `text.len().min(40)` 未必是边界，故统一走 chars() 取前 40 字。
-    let cut = text.find(|c| c == '。' || c == '\n' || c == '.' || c == '；');
+    let cut = text.find(['。', '\n', '.', '；']);
     let s = match cut {
         Some(i) => text[..i].trim().to_string(),
         None => text.chars().take(40).collect::<String>(),
