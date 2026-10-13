@@ -316,7 +316,7 @@ if ($Note) { $body += "`n`n$Note" }
 
 if ($WhatIf) {
   Warn "WhatIf：将创建/复用 release `CnCoder v$Version`（tag=$tag，正文取 CHANGELOG [$Version] 段）"
-  Warn "WhatIf：将上传附件：$exeName（NSIS 安装包）、$zipName（CLI 便携包）；同名旧资产先删后传（幂等覆盖）"
+  Warn "WhatIf：将上传附件：$exeName（NSIS 安装包）、$zipName（CLI 便携包）；同名已存在则跳过重传（Gitee 无附件删除 API，幂等）"
 } else {
   if (-not $token) { Die "缺少 Gitee token（GITEE_PAT），无法发布" }
   # 幂等：已存在同名 tag 的 release 则走更新/续传，不重复创建
@@ -498,5 +498,12 @@ if ($WhatIf) {
 #     -WhatIf            干跑演练
 #
 #   幂等性：重跑不会重复创建 release/tag（已存在则走更新/续传）；
-#   失败后直接重跑同一命令即可续传（附件按同名先删后传覆盖）。
+#   失败后直接重跑同一命令即可续传（同名附件已存在则跳过，缺失才补传）。
+#
+#   已知网关约定（ADAS，2026-10-13 实测）：
+#   - 系统 curl.exe 的 POST 被拦（HTML 400）；Gitee JSON 操作一律走 .NET HttpClient
+#   - 大文件附件上传会被网关瞬态掐流，脚本内多重试（默认 6 次指数退避，
+#     15.9MB 安装包实测第 4 次成功）
+#   - PowerShell 字符串插值：$var 后紧跟 ? 会被吞进变量名（$api?page → 变量 api?），
+#     URL 拼接 query 必须写成 "$($api)?query..." 形式
 # =============================================================================
