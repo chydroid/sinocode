@@ -5110,6 +5110,7 @@ fn ensure_search_path_exists(search_dir: &Path, context: &ToolContext) -> ToolRe
             anchor
         ));
     }
+    msg.push_str(&path_correction_hint(search_dir));
     Err(ToolError::ExecutionFailed {
         tool: "search_files".to_string(),
         message: msg,
@@ -6317,7 +6318,7 @@ async fn execute_read_file(
                 .or_else(|| deepest_existing_ancestor(std::path::Path::new(&context.working_dir)))
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| context.working_dir.clone());
-            let msg = if suggestions.is_empty() {
+            let mut msg = if suggestions.is_empty() {
                 format!(
                     "文件 '{}' 不存在，且未找到相似文件。请先用 list_directory 查看 '{}' \
                      的实际内容，或用 glob 搜索真实文件名，再读取真实存在的文件，不要臆造路径。",
@@ -6334,6 +6335,7 @@ async fn execute_read_file(
                     anchor
                 )
             };
+            msg.push_str(&path_correction_hint(&full_path));
 
             return Err(ToolError::ExecutionFailed {
                 tool: "read_file".to_string(),
@@ -6969,8 +6971,8 @@ pub(crate) fn find_similar_files(path: &Path) -> Vec<String> {
             }
             if name.contains(&filename)
                 || filename.contains(&name)
-                || name_stem.contains(target_stem)
-                || target_stem.contains(name_stem)
+                || (name_stem.len() >= 3 && name_stem.contains(target_stem))
+                || (target_stem.len() >= 3 && target_stem.contains(name_stem))
             {
                 suggestions.push(entry.path().display().to_string());
                 if suggestions.len() >= 3 {
@@ -7093,7 +7095,11 @@ fn similar_candidate_matches(file_name_lower: &str, stem: &str) -> bool {
     if name_stem.is_empty() {
         return false;
     }
-    let stem_match = name_stem.contains(stem) || stem.contains(name_stem);
+    // v1.0.464 修复：双向包含若被包含一方仅 1~2 字符，会误匹配几乎所有目标
+    // （如目标 "changelog" 含单字符 "r"/"u" → 把 E:\tmp\r.json 这类无关文件当相似建议）。
+    // 要求候选 stem 至少 3 个字符，杜绝极短候选污染建议列表。
+    let stem_match =
+        name_stem.len() >= 3 && (name_stem.contains(stem) || stem.contains(name_stem));
     if !stem_match {
         return false;
     }
@@ -7171,6 +7177,88 @@ fn deepest_existing_ancestor(path: &Path) -> Option<PathBuf> {
         anc = a.parent();
     }
     nearest
+}
+
+/// 路径纠错建议：当请求的路径不存在，但其某个祖先目录存在、且**第一个缺失分量**
+/// 与某个兄弟目录/文件仅差一两个字符时，给出最可能的正确路径。
+///
+/// 典型场景：模型把项目根 `cncoder` 写成 `coder` / `cocoder`
+/// （见 2026-10-13 会话中 21 次"路径不存在"的工具失败）。此时直接提示
+/// 「你是不是把路径写错了？实际存在的相近路径是 'E:/develop/cncoder/...'」
+/// 可让模型在**一轮内纠正**，否则会反复尝试错误路径、浪费大量迭代。
+///
+/// 仅返回"建议"，**绝不自动改写路径**——避免误读/误写错误文件。
+pub(crate) fn suggest_path_correction(missing: &Path) -> Option<String> {
+    // 1) 找最深存在的祖先目录
+    let mut base: Option<PathBuf> = None;
+    let mut cur = Some(missing.to_path_buf());
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        if p.exists() {
+            base = Some(p);
+            break;
+        }
+        cur = p.parent().map(|x| x.to_path_buf());
+    }
+    let base = base?;
+
+    // 2) 取 base 之后的第一个缺失分量
+    let rel = missing.strip_prefix(&base).ok()?;
+    let comps: Vec<_> = rel.components().collect();
+    if comps.is_empty() {
+        return None;
+    }
+    let first = comps[0].as_os_str().to_string_lossy().to_string();
+    if first.is_empty() {
+        return None;
+    }
+
+    // 3) 在 base 下找编辑距离最近的兄弟，作为纠错候选
+    let first_lower = first.to_ascii_lowercase();
+    let mut best: Option<(usize, String)> = None;
+    if let Ok(rd) = std::fs::read_dir(&base) {
+        for e in rd.filter_map(|e| e.ok()) {
+            let cand = e.file_name().to_string_lossy().to_string();
+            if cand.eq_ignore_ascii_case(&first) {
+                continue;
+            }
+            let cand_lower = cand.to_ascii_lowercase();
+            let dist = levenshtein(first_lower.as_str(), cand_lower.as_str());
+            if dist == 0 {
+                continue;
+            }
+            let max_len = first_lower.chars().count().max(cand_lower.chars().count());
+            // 典型拼写错误为 1~2 字符偏差；阈值随名称长度放宽，封顶 3
+            let threshold = (max_len / 3).clamp(1, 3);
+            if dist <= threshold {
+                if best.as_ref().map(|(d, _)| dist < *d).unwrap_or(true) {
+                    best = Some((dist, cand));
+                }
+            }
+        }
+    }
+    let (_, correction) = best?;
+
+    // 4) 用纠错分量重建完整路径
+    let mut rebuilt = base;
+    rebuilt.push(correction);
+    for c in &comps[1..] {
+        rebuilt.push(c.as_os_str());
+    }
+    Some(rebuilt.to_string_lossy().to_string())
+}
+
+/// 为"路径不存在"类错误构造纠错提示后缀（无可用纠错时返回空串）。
+fn path_correction_hint(missing: &Path) -> String {
+    match suggest_path_correction(missing) {
+        Some(corrected) => format!(
+            " 你是不是把路径写错了？实际存在的相近路径是：'{}'。请改用该路径重试。",
+            corrected
+        ),
+        None => String::new(),
+    }
 }
 
 /// 递归遍历目录，查找与目标 stem 相似的文件（限制深度、跳过隐藏目录）
@@ -7334,7 +7422,7 @@ async fn execute_edit_file(
                 .or_else(|| deepest_existing_ancestor(std::path::Path::new(&context.working_dir)))
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| context.working_dir.clone());
-            let msg = if suggestions.is_empty() {
+            let mut msg = if suggestions.is_empty() {
                 format!(
                     "文件 '{}' 不存在，且未找到相似文件。请先用 list_directory 查看 '{}' 或 glob 搜索真实文件名，不要臆造路径。",
                     full_path.display(), anchor
@@ -7347,6 +7435,7 @@ async fn execute_edit_file(
                     anchor
                 )
             };
+            msg.push_str(&path_correction_hint(&full_path));
             return Err(ToolError::ExecutionFailed {
                 tool: "edit_file".to_string(),
                 message: msg,
@@ -11068,7 +11157,11 @@ async fn execute_list_directory(
             .await
             .map_err(|e| ToolError::ExecutionFailed {
                 tool: "list_directory".to_string(),
-                message: format!("无法访问路径: {}", io_error_reason(&e)),
+                message: format!(
+                    "无法访问路径: {}{}",
+                    io_error_reason(&e),
+                    path_correction_hint(&full_path)
+                ),
             })?;
 
     if !metadata.is_dir() {
@@ -17023,6 +17116,73 @@ fn beta() {
                 suggestions
             );
         }
+    }
+
+    /// similar_candidate_matches：极短候选 stem（1~2 字符）不得误匹配较长目标
+    ///
+    /// 回归：目标 "changelog" 含单字符 "r"/"u"，旧逻辑会把 E:\tmp\r.json 这类
+    /// 无关文件当相似文件建议（见 2026-10-13 会话的"路径不存在"噪声建议）。
+    #[test]
+    fn test_similar_candidate_rejects_short_stem() {
+        // "r.json" 的 stem 为 "r"（1 字符）→ 不应匹配 "changelog"
+        assert!(
+            !similar_candidate_matches("r.json", "changelog"),
+            "1 字符候选不应匹配较长目标"
+        );
+        // "u.xml" 同理
+        assert!(
+            !similar_candidate_matches("u.xml", "changelog"),
+            "1 字符候选不应匹配较长目标"
+        );
+        // 正常近义（候选 stem ≥3 且双向包含）仍应匹配
+        assert!(similar_candidate_matches("database.php", "database"));
+        assert!(similar_candidate_matches("package-lock.json", "package"));
+    }
+
+    /// suggest_path_correction：项目根拼写错误（coder/cocoder → cncoder）应被纠正
+    ///
+    /// 对应 2026-10-13 会话中模型把项目根 `cncoder` 写成 `coder`/`cocoder`
+    /// 导致 21 次"路径不存在"失败的根因；修复后应给出正确路径建议。
+    #[test]
+    fn test_suggest_path_correction_fixes_root_typo() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        // 真实存在的是 cncoder，模型误写成 coder / cocoder
+        std::fs::create_dir_all(root.join("cncoder")).unwrap();
+        std::fs::write(root.join("cncoder").join("CHANGELOG.md"), "# x").unwrap();
+
+        // coder → cncoder（插入 'n'，编辑距离 1）
+        let bad = root.join("coder").join("CHANGELOG.md");
+        let fixed = suggest_path_correction(&bad).expect("应给出纠错建议");
+        assert!(
+            fixed.replace('\\', "/").ends_with("cncoder/CHANGELOG.md"),
+            "coder 应纠正为 cncoder，实际: {}",
+            fixed
+        );
+
+        // cocoder → cncoder（c-o 与 c-n 互换，编辑距离 1）
+        let bad2 = root.join("cocoder").join("CHANGELOG.md");
+        let fixed2 = suggest_path_correction(&bad2).expect("应给出纠错建议");
+        assert!(
+            fixed2.replace('\\', "/").ends_with("cncoder/CHANGELOG.md"),
+            "cocoder 应纠正为 cncoder，实际: {}",
+            fixed2
+        );
+    }
+
+    /// suggest_path_correction：无相近兄弟目录时不瞎猜（返回 None）
+    #[test]
+    fn test_suggest_path_correction_none_when_no_sibling() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::create_dir_all(root.join("beta")).unwrap();
+        // 误写成 zzzproj（与 alpha/beta 均差距大）→ 不应给出纠错
+        let bad = root.join("zzzproj").join("x.txt");
+        assert!(
+            suggest_path_correction(&bad).is_none(),
+            "与任何兄弟差距过大时不应给出纠错建议"
+        );
     }
 
     /// format_read_line：超长行截断

@@ -61,6 +61,25 @@ cargo check 零错误；clippy 无新增告警。
   「去插件管理查看」的操作引导。
 - 后端新增 `list_installed_skills` 命令供候选补全（插件运行时全量技能元数据，按名排序）。
 
+### 修复：文件工具「路径不存在」报错噪声 + 拼写纠错缺失（根因修复会话 21 次工具失败）
+
+- **相似文件「did you mean」建议噪声**：`read_file` / `search_files` 的相似文件建议逻辑
+  （`similar_candidate_matches` + `find_similar_files` 同源匹配）用双向子串包含判定，但**未对
+  极短候选 stem 设下限**——目标 `changelog` 含单字符 `r`/`u`，于是把 `E:\tmp\r.json`、
+  `novel_reader\nouse\u.xml` 这类无关文件当相似建议抛给模型，反而误导。现要求候选 stem 至少
+  3 字符才参与模糊匹配，噪声建议消除。
+- **根目录拼写错误无任何纠错引导（会话主因）**：2026-10-13 会话中模型把项目根 `cncoder`
+  写成 `coder` / `cocoder`，导致 `read_file` / `list_directory` / `search_files` 连续 21 次
+  「路径不存在」失败；工具虽正确拒绝，但**报错里没有可纠正的提示**，模型原地打转十余轮才靠
+  `glob` 自救。新增 `suggest_path_correction`：当请求路径不存在、但其最深存在祖先下的**第一个
+  缺失分量**与某个兄弟目录/文件仅差 1~2 字符（Levenshtein，阈值随名长放宽封顶 3）时，给出
+  最可能的正确完整路径（如 `E:/develop/cncoder/...`），让模型一轮内纠正。
+  已接入 `read_file` / `edit_file` / `search_files` / `list_directory` 四类「路径不存在」报错
+  （追加「你是不是把路径写错了？实际存在的相近路径是 '...'」提示）。**仅给建议、绝不自动改写
+  路径**，避免误读/误写错误文件。
+- 测试：`similar_candidate_matches` 拒极短候选 + `suggest_path_correction` 纠正
+  `coder`/`cocoder`→`cncoder` / 无相近兄弟时返回 None，共 3 个新增回归用例。
+
 ### 修复：斜杠系统命令从「假动作」变「真执行」
 
 - GUI 里 /clear /save /export /rewind /undo /redo /compact 七个命令原本只是把
