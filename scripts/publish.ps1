@@ -272,7 +272,11 @@ function Invoke-GiteeJson {
       $client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", $ua) | Out-Null
       $client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json") | Out-Null
       $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::new($Method), $Uri)
-      if ($null -ne $jsonBytes) { $req.Content = New-Object System.Net.Http.ByteArrayContent($jsonBytes, [System.Text.Encoding]::UTF8, "application/json") }
+      if ($null -ne $jsonBytes) {
+        $bc = New-Object System.Net.Http.ByteArrayContent($jsonBytes)
+        $bc.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse("application/json")
+        $req.Content = $bc
+      }
       $resp = $client.Send($req)
       $st = [int]$resp.StatusCode
       $raw = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
