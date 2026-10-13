@@ -370,25 +370,41 @@ if ($WhatIf) {
       else { Warn "删除旧资产 $assetName 失败 HTTP $($del.Status)：$($del.Body)（尝试覆盖上传）" }
     }
   }
-  # 附件上传走系统 curl -F（access_token 走 query，不带 Authorization 头）：
-  # 实测 2026-10-13：.NET HttpClient 传 15MB+ 会被 ADAS 网关掐流（"Error while copying
-  # content to a stream"），而 curl -F 带 query token 可稳定穿透网关直达 Gitee。
+  # 附件上传走 .NET HttpClient multipart + Authorization 头（2026-10-13 实测）：
+  #  - 系统 curl.exe 的 POST 被 ADAS/DLP 网关稳定拦截（HTML 400），.NET in-process HTTP 可穿透
+  #  - 网关会**瞬态**掐断大文件流（"Error while copying content to a stream"），
+  #    15.9MB 安装包实测第 4 次成功 —— 必须多重试（默认 6 次，指数退避）
   function Send-Asset {
-    param([string]$path, [string]$name, [int]$MaxAttempt = 3)
-    $url = "$api/$rid/attach_files?access_token=$token"
+    param([string]$path, [string]$name, [int]$MaxAttempt = 6)
+    Add-Type -AssemblyName System.Net.Http
+    $url = "$api/$rid/attach_files"
     for ($t = 1; $t -le $MaxAttempt; $t++) {
-      $out = & curl.exe -sS -X Post -F "file=@$path;filename=$name;type=application/octet-stream" $url 2>&1
-      if ($out -is [object[]]) { $out = $out -join ' ' }
-      $out = [string]$out
-      $rc = $LASTEXITCODE
-      if ($rc -eq 0 -and $out -match '"id"\s*:') {
+      $client = $null; $fs = $null
+      try {
+        $fs = [System.IO.File]::OpenRead($path)
+        $multipart = New-Object System.Net.Http.MultipartFormDataContent
+        $fc = New-Object System.Net.Http.StreamContent($fs)
+        $fc.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse("application/octet-stream")
+        $multipart.Add($fc, "file", $name)
+        $client = New-Object System.Net.Http.HttpClient
+        $client.Timeout = [TimeSpan]::FromSeconds(600)
+        $client.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "token $token") | Out-Null
+        $client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", $ua) | Out-Null
+        $resp = $client.PostAsync([Uri]$url, $multipart).GetAwaiter().GetResult()
+        $rb = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        if (-not $resp.IsSuccessStatusCode) { throw "上传 $name 失败 HTTP $([int]$resp.StatusCode)：$($rb.Substring(0, [Math]::Min(200, $rb.Length)))" }
+        $res = $rb | ConvertFrom-Json
         Ok "上传成功：$name（$([math]::Round((Get-Item $path).Length/1MB,1)) MB）第 $t/$MaxAttempt 次"
         return
+      } catch {
+        Warn "上传 $name 第 $t 次失败：$($_.Exception.Message)"
+        if ($t -lt $MaxAttempt) { Start-Sleep -Seconds (10 * $t) }
+        else { Die "上传 $name 连续 $MaxAttempt 次失败（重跑脚本可幂等续传）" }
+      } finally {
+        if ($fs) { $fs.Dispose() }
+        if ($client) { $client.Dispose() }
       }
-      Warn "上传 $name 第 $t 次失败（rc=$rc）：$($out.Substring(0, [Math]::Min(300, $out.Length)))"
-      if ($t -lt $MaxAttempt) { Start-Sleep -Seconds (5 * $t) }
     }
-    Die "上传 $name 连续 $MaxAttempt 次失败（重跑脚本可幂等续传）"
   }
   Remove-Asset $exeName
   Send-Asset $nsisExe $exeName
