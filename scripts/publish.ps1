@@ -406,10 +406,15 @@ if ($WhatIf) {
       }
     }
   }
-  Remove-Asset $exeName
-  Send-Asset $nsisExe $exeName
-  Remove-Asset $zipName
-  Send-Asset $zipPath $zipName
+  # 幂等：Gitee 附件删除接口不支持（405），重传同名会追加重复附件 ——
+  # 同名附件已存在则跳过，只补缺失的
+  $existAssets = @($rel.assets | ForEach-Object { $_.name })
+  if ($existAssets -contains $exeName -and $existAssets -contains $zipName) {
+    Ok "附件均已存在（$exeName、$zipName），跳过重传（幂等）"
+  } else {
+    if ($existAssets -notcontains $exeName) { Send-Asset $nsisExe $exeName }
+    if ($existAssets -notcontains $zipName) { Send-Asset $zipPath $zipName }
+  }
   # 传后复核附件
   $verify = Get-GiteeJson "$api/tags/$tag"
   $names = @($verify.assets | ForEach-Object { $_.name })
