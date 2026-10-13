@@ -12588,6 +12588,20 @@ impl AgentLoop {
             }
         }
 
+        // 格式6: Anthropic 风格 <tool_use> 文本块
+        //
+        // v1.0.464：线上事故——DS4-Flash 把本该走原生 tool_call 通道的调用退化成
+        // 纯文本输出（实测形状：`<tool_use>\n{"name":"run_command","arguments":{…}}\n
+        // </tool_use>`，闭合行还被误写成以 tool_call 结尾的标签（与开标签 tool_use 不配对））。前五个格式均不识别该形状，
+        // 于是解析全落空 → tool_calls 为空 → 分类器判 Final → 整段 XML 被当
+        // 最终回复，任务带着一个从未执行的命令「假完成」。此处补齐专用解析器。
+        if recovered.is_empty() {
+            if let Some(recovery) = Self::parse_tool_use_format(&cleaned_content) {
+                recovered.extend(recovery.calls);
+                cleaned_content = recovery.cleaned_text;
+            }
+        }
+
         if recovered.is_empty() {
             // 不再静默丢弃：命中工具调用标记却解析不出调用，是「任务莫名停止」类
             // 故障的典型征兆。记录原文前缀，便于事后定位模型侧的协议漂移。
@@ -12609,6 +12623,124 @@ impl AgentLoop {
         tool_calls.extend(recovered);
         *content = cleaned_content.trim().to_string();
         count
+    }
+
+    /// 解析 Anthropic 风格 `<tool_use>{json}</tool_use>` 文本块
+    ///
+    /// v1.0.464。实测退化形状（DS4-Flash，事故会话 [265]）：
+    /// ```text
+    /// <tool_use>
+    /// {"name": "run_command", "arguments": {"command": "...", ...}}
+    ///
+    /// </tool_use>
+    /// ```
+    /// 特征：
+    /// 1. 外层 `<tool_use>` ... `</tool_use>`（闭标签缺失时退化为读到文本末尾，
+    ///    剩余的截断场景交由 looks_like_tool_call_anchor 触发重试）；
+    /// 2. 块内第一个平衡 JSON 对象携带 name/arguments 载荷；
+    /// 3. 可能误嵌其他协议的残留标记（随消费区间一并清理）。
+    fn parse_tool_use_format(text: &str) -> Option<ToolCallRecovery> {
+        const OPEN: &str = "<tool_use>";
+        const CLOSE: &str = "</tool_use>";
+
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut consumed: Vec<(usize, usize)> = Vec::new();
+
+        let mut search_from = 0usize;
+        while search_from < text.len() {
+            let Some(open_rel) = text[search_from..].find(OPEN) else {
+                break;
+            };
+            let open_start = search_from + open_rel;
+            let body_start = open_start + OPEN.len();
+            // 闭标签缺失时读到文本末尾（畸形但常见）
+            let (block_end, body_end) = match text[body_start..].find(CLOSE) {
+                Some(p) => (body_start + p + CLOSE.len(), body_start + p),
+                None => (text.len(), text.len()),
+            };
+            // 无论本块是否解析成功，下一轮都从本块末尾继续（防死循环）
+            search_from = block_end.max(body_start + 1);
+
+            let body = &text[body_start..body_end];
+
+            // 块内第一个平衡 JSON 对象即调用载荷
+            let Some(json_rel) = body.find('{') else {
+                warn!(
+                    "<tool_use> 块内无 JSON 载荷，跳过：{:?}",
+                    body.chars().take(120).collect::<String>()
+                );
+                continue;
+            };
+            let Some(json_str) = Self::extract_balanced_json(&body[json_rel..]) else {
+                warn!(
+                    "<tool_use> 块内 JSON 未闭合（疑似 max_tokens 截断），跳过：{:?}",
+                    body.chars().take(120).collect::<String>()
+                );
+                continue;
+            };
+
+            let parsed: serde_json::Value = match serde_json::from_str(json_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(
+                        "<tool_use> 块 JSON 解析失败: {}, raw={:?}",
+                        e,
+                        json_str.chars().take(200).collect::<String>()
+                    );
+                    continue;
+                }
+            };
+
+            let Some(name) = parsed.get("name").and_then(|v| v.as_str()) else {
+                warn!("<tool_use> 块缺少 name 字段，跳过");
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+
+            let arguments = match parsed.get("arguments") {
+                // provider 把 arguments 预序列化成了字符串
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(v) => v.to_string(),
+                None => "{}".to_string(),
+            };
+
+            consumed.push((open_start, block_end));
+            calls.push(ToolCall {
+                id: format!("recovered_{}", uuid::Uuid::new_v4().as_simple()),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: name.to_string(),
+                    arguments,
+                },
+            });
+        }
+
+        if calls.is_empty() {
+            return None;
+        }
+
+        // 清理已消费区间（跳过重叠部分），并剥离三反引号 fence 残留
+        let mut cleaned = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        for (s, e) in consumed {
+            if s > cursor {
+                cleaned.push_str(&text[cursor..s]);
+            }
+            cursor = cursor.max(e);
+        }
+        if cursor < text.len() {
+            cleaned.push_str(&text[cursor..]);
+        }
+        let fence = "`".repeat(3);
+        cleaned = cleaned.replace(&fence, "");
+
+        info!("<tool_use> 文本块解析成功：{} 个调用", calls.len());
+        Some(ToolCallRecovery {
+            calls,
+            cleaned_text: cleaned.trim().to_string(),
+        })
     }
 
     /// 解析 `to=functions.xxx\n{json}` 格式的工具调用
@@ -13033,7 +13165,7 @@ impl AgentLoop {
     /// 若内容含这些标记却最终 `tool_calls` 为空，说明模型与框架之间的工具调用
     /// 协议出现了漂移——这正是「任务莫名停止、且日志无痕」的根因所在。
 fn has_unparsed_tool_call_markers(content: &str) -> bool {
-    const MARKERS: [&str; 10] = [
+    const MARKERS: [&str; 11] = [
         "<function_calls>",
         "</function_calls>",
         "<invoke",
@@ -13044,6 +13176,12 @@ fn has_unparsed_tool_call_markers(content: &str) -> bool {
         "<tool_call>",
         "</tool_call>",
         "<function_call",
+        // v1.0.464：DeepSeek/Anthropic 风格回退。部分模型（如 DS4-Flash）会把本该走
+        // 原生 tool_call 通道的调用，以 Anthropic 的 <tool_use> 文本块退化输出
+        // （实测形状：<tool_use>\n{"name":..,"arguments":{..}}\n</tool_use>）。
+        // 此前五种解析器与标记表均未覆盖该形状，导致「工具调用被原样当文本输出 →
+        // 分类器判 Final → 任务假完成」。补充标记与专用解析器（见 parse_tool_use_format）。
+        "<tool_use>",
     ];
     MARKERS.iter().any(|m| content.contains(m))
 }
@@ -13058,6 +13196,24 @@ fn looks_like_tool_call_anchor(content: &str) -> bool {
     // `to=functions.` 是协议前缀，自然语言正文里不会出现，可直接判定
     if content.contains("to=functions.") {
         return true;
+    }
+
+    // v1.0.464：Anthropic 风格 <tool_use> 块。单独出现开标签不足以判定
+    // （模型可能在讲解格式），要求块内同时带 JSON 载荷（"name":）或
+    // 误嵌的  闭合标记，才认定是退化的工具调用。
+    // 实测事故形状（四行）：开标签 <tool_use>、JSON 载荷、一行误写的
+    // tool_call 结尾闭合标签、末行 tool_use 结尾闭合标签 —— 若不拦截会直落 Final，把整段 XML 当最终回复假完成。
+    if content.contains("<tool_use>") {
+        // 要求 JSON 载荷（"name":）才判定——只提格式名不算，避免误报重试
+        let has_payload = content.contains("\"name\":");
+        if has_payload {
+            warn!(
+                "响应含 <tool_use> 文本块（退化的工具调用输出），判为需重试而非最终回复；\
+                 content 前 120 字符：{:?}",
+                content.chars().take(120).collect::<String>()
+            );
+            return true;
+        }
     }
 
     // 其余情况要求「结构完整度」达标：真正的工具调用会带参数或闭标签，
@@ -31483,6 +31639,64 @@ mod tests {
             ),
             "复盘讨论中的标签提及不得被判为工具调用"
         );
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // 事故样本 2026-10-13 13:10:06（模型 DeepSeek-V4.1-Flash，会话
+    // session_202610131227183000001 消息 [265]）：模型把 run_command 调用
+    // 退化成 Anthropic 风格 <tool_use> 文本块输出，且闭合行误写成以 tool_call
+    // 结尾的 XML 标签（与开标签 tool_use 不配对，实测 ords 校验），
+    // 且 finish_reason 为空（流无正常结束标记）。
+    // 修复前：五个解析器与标记表均不识别该形状 → tool_calls 为空 →
+    // has_tool_calls=False → 分类器判 Final → Done，任务带着一个从未执行
+    // 的命令「假完成」—— 这是本次排查的最严重缺陷。
+    // ────────────────────────────────────────────────────────────────────
+    const REPRO_TOOL_USE_DEGENERATE: &str = r#"<tool_use>
+{"name": "run_command", "arguments": {"command": "cd D:/develop/cncoder\r\n& \"C:/Users/CY/.rustup/toolchains/stable-x86_64-pc-windows-gnu/bin/cargo.exe\" build -p cncoder-core --release --target x86_64-pc-windows-gnu 2>&1 | Select-Object -Last 15", "intent": "GNU 目标编译 cncoder-core", "cwd": "D:/develop/cncoder", "timeout_ms": 600000}}
+</tool_call>
+</tool_use>"#;
+
+    #[test]
+    fn repro_tool_use_degenerate_block_is_recovered() {
+        let mut content = REPRO_TOOL_USE_DEGENERATE.to_string();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+
+        let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
+
+        // 核心断言：退化的 <tool_use> 块必须被恢复为可执行的工具调用
+        assert_eq!(recovered, 1, "<tool_use> 块应被恢复为 1 个工具调用");
+        assert_eq!(tool_calls[0].function.name, "run_command");
+
+        // 参数必须是合法 JSON 且保留事故原文中的关键字段
+        let args: serde_json::Value = serde_json::from_str(&tool_calls[0].function.arguments)
+            .expect("arguments 必须是合法 JSON");
+        assert_eq!(args["cwd"], "D:/develop/cncoder");
+        assert_eq!(args["timeout_ms"], 600000);
+        assert!(args["command"].as_str().unwrap().contains("cargo.exe"));
+        assert_eq!(args["intent"], "GNU 目标编译 cncoder-core");
+
+        // 正文里的 <tool_use> 块与三反引号 fence 必须被剥离干净
+        assert!(!content.contains("<tool_use>"), "残留 <tool_use>: {}", content);
+        assert!(!content.contains("</tool_use>"), "残留 </tool_use>: {}", content);
+        assert!(content.trim().is_empty(), "整个 tool_use 块应被完全消费，实际残留: {:?}", content);
+    }
+
+    #[test]
+    fn repro_tool_use_block_triggers_anchor_retry() {
+        // 双保险之二：即使将来解析再度失手，分类器也必须识别 <tool_use>+JSON
+        // 载荷为工具调用锚点并重试，而不是把整段 XML 当最终回复收尾。
+        assert!(AgentLoop::looks_like_tool_call_anchor(REPRO_TOOL_USE_DEGENERATE));
+
+        // 反例：仅提及格式名（无 JSON 载荷）的散文不得误判
+        assert!(!AgentLoop::looks_like_tool_call_anchor(
+            "Anthropic 的消息格式里有一个叫 <tool_use> 的块，用来表示工具调用。"
+        ));
+        // 无退化标记的正常收尾文本不得误判
+        assert!(!AgentLoop::looks_like_tool_call_anchor("任务已完成，构建产物在 target 目录。"));
+        // 标记表诊断口径：退化输出必须能被 has_unparsed_tool_call_markers 捕获
+        // （供 recover 落空时打警告日志定位协议漂移）
+        assert!(AgentLoop::has_unparsed_tool_call_markers(REPRO_TOOL_USE_DEGENERATE));
+        assert!(!AgentLoop::has_unparsed_tool_call_markers("普通的任务完成总结文本。"));
     }
 
     #[test]

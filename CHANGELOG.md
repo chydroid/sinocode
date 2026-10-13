@@ -1,3 +1,56 @@
+## [1.0.464] — 2026-10-13
+
+### 修复：任务「假完成」——模型退化的 `<tool_use>` 文本工具调用无人接管（本次排查最严重缺陷）
+
+线上事故（会话 `session_202610131227183000001` 消息 [265]，13:10:06）：DeepSeek-V4.1-Flash
+把本该走原生 tool_call 通道的 `run_command` 退化成纯文本输出，且开闭标签不配对——
+开标签 `<tool_use>`、JSON 载荷、一行误写的 tool_call 结尾闭合标签、末行 tool_use 结尾闭合标签，
+`finish_reason` 为空（流无正常结束标记）。
+
+修复前五层文本兜底解析器（to=functions / tool_call / DSML / minimax / invoke 锚点）与
+高置信度锚点判定均不识别该形状 → `tool_calls` 为空 → `has_tool_calls=False` → 分类器判
+Final → Done。任务带着一个**从未执行的命令**「假完成」（原会话最后一轮即此症状，工具调用
+原样出现在 Done 输出里）。
+
+- 新增第六解析器 `parse_tool_use_format`：容错解析 `<tool_use>` 块（闭标签缺失退化读到文末、
+  块内第一个平衡 JSON 即载荷、`arguments` 兼容对象/字符串两种形态、按消费区间整块剥离防残留），
+  接入 `recover_text_wrapped_tool_call` 格式链；
+- `has_unparsed_tool_call_markers` 补 `<tool_use>` 标记（recover 落空时诊断日志可见协议漂移）；
+- `looks_like_tool_call_anchor` 识别「`<tool_use>` + JSON 载荷」→ 判 TextToolCall 重试而非
+  Final——双保险：即便将来解析再度失手，也不会静默收尾；
+- 测试 `repro_tool_use_degenerate_block_is_recovered` / `repro_tool_use_block_triggers_anchor_retry`，
+  事故样本与会话原文**逐字节一致**（372B 比对校验），cncoder-core repro 全系 7 个通过。
+
+### 修复：危险命令误杀——`winget source list` 被当成 shell 内建 `source` 执行
+
+事故（同会话 [41]/[133] 两次）：`is_dangerous_impl` 的裸令牌检测
+`has_bare_call(..., ["eval","exec","source"], false)` 只看**紧邻**前置字符（空格即命中），
+`winget source list` 里作为参数的 `source` 被误判为 shell 内建调用，整条命令遭「危险命令被
+阻止」硬拦截，agent 的常规 winget 排查连续两次失败、绕路耗时。
+
+- 新增 `has_shell_builtin_call`：沿空白回退找真实前置字符——语句开头、分隔符
+  （`;` `|` `&` `(` 换行）之后、引号内（`bash -c "eval …"` 嵌入执行）仍拦截；
+  命令词后的参数位置（`winget source…`、`$eval`、`->exec`、`curl_exec(`）放行；
+- 测试 `test_not_dangerous_source_as_argument`（含事故现场两条真实命令 + 5 条正反例），
+  cncoder-tools `is_dangerous` 全系 10 个通过。
+
+### 排查结论：`read_file` 一次「失败」属正确行为（非缺陷）
+
+同会话 [14]/[15]：模型传入 `gui/src-tauri/main.rs`（实际在 `gui/src-tauri/src/`），read_file
+按设计报「文件不存在」并列出三个候选（含正确路径），模型 2 秒后自纠重读成功。工具侧无需改动。
+
+### 本地无 MSVC 的 GNU 工具链打包通路（原打包任务 34 分钟失败的根因与解法）
+
+1. 本机无 `link.exe`（未装 VS Build Tools 且无管理员），`rust-toolchain.toml` 又锁定 MSVC →
+   直接调 gnu cargo 仍被 rustup 代理回 MSVC 工具链 → E0463（缺 gnu core std）与
+   `link.exe not found` 双重失败。**解法：`RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu`
+   强制覆盖**（实测 cncoder-core 1m32s 编译通过）；
+2. `cncoder-gui` 的 `crate-type` 含 `cdylib`，全量导出符号 183711 个超 PE/DLL 65535 上限
+   （GNU ld 与 rust-lld 均报错）。**解法：`cargo build --bin cncoder-gui`**——桌面产物是 exe
+   不需要 cdylib，已产出 36.4MB `cncoder-gui.exe`；
+3. 可复现脚本 `.cncoder/gui_gnu_build.ps1`（RUSTUP_TOOLCHAIN 覆盖 + WinLibs CC/CXX/AR +
+   protoc + rust-lld + 独立 CARGO_TARGET_DIR，零全局配置污染）。
+
 ## [1.0.463] — 2026-10-13
 
 ### 修复：CLI 与 GUI 能力对齐（对照审计后补齐）

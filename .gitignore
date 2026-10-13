@@ -1,5 +1,7 @@
 # Rust
 /target/
+# 本地 GNU 工具链交叉/无 MSVC 构建的独立 target 目录（v1.0.464）
+/target-gnu-*/
 **/*.rs.bk
 **/*.pdb
 
