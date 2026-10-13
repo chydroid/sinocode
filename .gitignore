@@ -73,3 +73,6 @@ nouse/
 .workbuddy/
 __pycache__/
 *.pyc
+
+# 本地归档（nouse 压缩包，不入库）
+nouse.zip
