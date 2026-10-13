@@ -361,8 +361,22 @@ else {
   if ($Note) { $msg += " - $Note" }
   Inv-Git commit -m $msg | Out-Null
   Inv-Git tag "v$Version" | Out-Null
-  Inv-Git push origin $Branch | Out-Null
-  Inv-Git push origin "v$Version" | Out-Null
+  # 免交互推送（与 push-gitee.py 同口径）：本机 GCM / helper-selector 在非交互
+  # 环境下对 gitee.com 无凭据命中且**无限期挂起**（实测裸 push 卡死被强杀）。
+  # 清空 helper 列表 + extraHeader 携带 PAT（仅存在于进程命令行，不落 .git/config）。
+  $pushToken = (Get-Content $tokenFile -Raw).Trim()
+  $pushAuth = "Authorization: Basic " + [Convert]::ToBase64String(
+    [Text.Encoding]::ASCII.GetBytes("${owner}:$pushToken"))
+  $pushBase = @('-c', 'credential.helper=', "-c", "http.extraHeader=$pushAuth",
+                '-c', 'core.askPass=')
+  $prevEapPush = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    & git @pushBase push origin $Branch 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { Die "git push $Branch 失败（免交互推送）" }
+    & git @pushBase push origin "v$Version" 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { Die "git push tag v$Version 失败（免交互推送）" }
+  } finally { $ErrorActionPreference = $prevEapPush }
   Ok "master 与 tag v$Version 已推送"
 }
 
