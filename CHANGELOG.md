@@ -1,5 +1,37 @@
 ## [1.0.466] — 2026-10-13
 
+## [1.0.467] — 2026-10-13
+
+### 观感：后台命令「已执行完成」不再染黄——退出码 0 改走中性 System 事件
+
+昨日发布时看到的黄色提示 `后台命令"…"已执行完成（退出码 0）` 的根因：
+后台看护任务在进程结束时（`agent.rs` 后台 watchdog 分支）**无论退出码 0（成功）还是非 0，
+一律发 `AgentStreamEvent::Warning` + `publish_error(sid, "background_watchdog")`**——
+成功被当成告警/错误推送，前端 Warning 一律渲染黄色（`--warning` 色），观感像"出问题了需介入"。
+
+- 改为：退出码 0 发 `AgentStreamEvent::System`（代码注释已明确 System 语义为"成功/中性，
+  前端以灰色信息框展示，不用警告色"），且不再走 `publish_error` 错误总线；
+  仅退出码非 0 / 取不到退出码才保留 `Warning` + `publish_error` 的警示通路
+- 前端 System 事件渲染通路（`chatTransformers.ts` / `ChatPanel.tsx` / `sessionExport.ts`
+  的 `case "system"`）本就存在，无需前端改动
+- 结果回填给模型的语义（`AsyncToolOutcome::success/failure`）不变，仅调整面向用户的事件观感
+
+### 修复：「插话」被忽略——用户运行中补充消息注入后弱模型沿惯性收尾
+
+用户反馈：agent 工作期间发"插话"消息，内容发出去了但 LLM 似乎没看到、被忽略掉了。
+
+根因：插话经 `queue_user_steer` 入 soft_interrupt 队列后，在迭代边界 / G14 工具后 /
+收尾态兜底三个消费点被 `inject_soft_interrupts` 注入为一条**普通 user 消息**。
+弱模型收到这条补充指令后，常沿当前任务的惯性直接收尾，实质忽略了它——
+"看到但不回应"。
+
+- `inject_soft_interrupts`（`agent.rs`）：凡注入含 `UserMessage` 插话，额外追加一条
+  user 级 `<system-reminder>` 强提醒，明确"请优先处理并回应这条插话；回应后继续原有
+  任务，不要因插话丢失此前进度或直接结束本轮"，模型对 user 角色的 reminder 识别最好
+- 一处改动覆盖 G14 / 迭代边界 / 收尾兜底三个消费点
+
+---
+
 ### 体验：`@` 引用「技能」二级菜单——名称显示全、描述占余位
 
 - 描述文案：一级类型候选里「技能」项的说明由 `引用已安装的技能（插件管理安装）` 改为

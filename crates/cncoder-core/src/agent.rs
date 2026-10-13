@@ -9010,6 +9010,20 @@ impl AgentLoop {
         );
         if all_user {
             self.messages.push(ChatMessage::user(&msg));
+            // v1.0.467：用户插话此前仅以普通 user 消息注入，弱模型常沿惯性收尾、
+            // 实质忽略插话（用户反馈"插话发出去没反应"）。追加一条 system 强提醒，
+            // 强制模型在下一轮优先回应这条插话，不得无视后直接结束任务。
+            self.messages.push(ChatMessage::user(
+                "<system-reminder>你刚收到一条用户插话指令（见上一条「[用户补充信息]」）。"
+                    .to_string(),
+            ));
+            self.messages.push(ChatMessage::system(
+                "请优先处理并明确回应用户的这条插话指令；若它需要改进行为立即调整，"
+                    .to_string(),
+            ));
+            self.messages.push(ChatMessage::system(
+                "回应后继续完成原有任务，不要因插话而丢失此前的进度或直接结束本轮任务。</system-reminder>".to_string(),
+            ));
         } else {
             self.messages.push(ChatMessage::system(&msg));
         }
@@ -17347,9 +17361,18 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                         command, tail
                     ),
                 };
-                let _ = event_tx.send(AgentStreamEvent::Warning(msg.clone())).await;
-                if let Some(sid) = session_id.as_deref() {
-                    crate::event_bus::publish_error(sid, "background_watchdog", &msg);
+                // v1.0.467：区分成功与失败的事件语义。此前无论退出码 0（成功）还是
+                // 非 0，一律发 Warning + publish_error —— 成功提示被前端染成黄色、
+                // 又走了 error 总线，观感像"出问题了需介入"。改为：退出码 0 发 System
+                // （中性灰，前端以信息框展示，不用警告色）；仅非 0 / 取不到退出码才
+                // 走 Warning + publish_error 的警示通路。
+                if info.exit_code == Some(0) {
+                    let _ = event_tx.send(AgentStreamEvent::System(msg.clone())).await;
+                } else {
+                    let _ = event_tx.send(AgentStreamEvent::Warning(msg.clone())).await;
+                    if let Some(sid) = session_id.as_deref() {
+                        crate::event_bus::publish_error(sid, "background_watchdog", &msg);
+                    }
                 }
                 tracing::info!("后台看护：进程 {} 已结束（exit={:?}）", bg_id, info.exit_code);
                 // v1.0.446：结果回填给模型（此前只进 GUI，模型无从得知成败）

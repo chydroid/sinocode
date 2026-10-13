@@ -2,4 +2,9 @@
 [toolchain]
 channel = "stable"
 components = ["rustfmt", "clippy", "rust-docs"]
-targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+# 本机默认工具链缺 MSVC 的 link.exe（无管理员装 VS Build Tools），故 targets
+# 首位放 GNU：任何「裸 cargo build/check/...」（不带 --target、未覆盖
+# RUSTUP_TOOLCHAIN）默认走 x86_64-pc-windows-gnu，不再报 linker not found。
+# 需要 MSVC 的显式命令用 --target x86_64-pc-windows-msvc 或覆盖 RUSTUP_TOOLCHAIN。
+# v1.0.467：去掉「系统预置 MSVC 构建」——把默认 target 从 MSVC 换成 GNU。
+targets = ["x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]

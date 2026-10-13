@@ -1647,9 +1647,11 @@ impl PromptBuilder {
 ///
 ///   【必须由调用方保存并传入】`compute_static_hash` 哈希的是 sandbox_config /
 ///   developer_instructions / project_instructions / skills_metadata 等**独立字段**，
-///   而 Tier1 文本是这些字段拼接后的**字符串**。二者语义完全不同，把拼接串再哈希
-///   一次去比字段哈希，结果恒不相等——增量复用分支实际上是死代码，每轮都在走
-///   完整重建。正确做法是让调用方直接透传上次的字段哈希。
+///   而非 Tier1 拼接后的字符串。调用方须在每轮调用前记下「上一次的字段哈希」
+///   并在此透传（见 agent.rs 中 `self.last_tier1_hash` 的维护），本函数内部用
+///   当前字段哈希与传入的上一字段哈希直接比较——字段 vs 字段，口径一致，
+///   增量分支可真正命中（Tier1 不变时跳过重建）。切勿改回用「拼接串再哈希」
+///   去比字段哈希：二者语义不同、恒不相等，会让增量分支退化回死代码。
 /// # 返回
 /// `(static_prefix, semi_dynamic, dynamic_suffix)`，语义与 `build_system_message_split` 一致
     pub fn build_system_message_incremental(

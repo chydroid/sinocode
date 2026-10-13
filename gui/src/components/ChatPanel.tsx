@@ -1933,6 +1933,9 @@ const MessageItem = memo(
                 {isExpanded ? <FiChevronDown className="w-3 h-3 text-text-tertiary" /> : <FiChevronRight className="w-3 h-3 text-text-tertiary" />}
                 <FiCpu className={`w-3 h-3 ${item.status === "error" ? (selfCorrected ? "text-success" : softRecoverable ? "text-text-tertiary" : "text-error") : item.status === "success" ? "text-success" : item.status === "interrupted" ? "text-text-tertiary" : "text-warning"}`} />
                 <span className={`font-mono ${item.status === "error" ? (selfCorrected || softRecoverable ? "text-text-secondary" : "text-error") : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
+                {/* v1.0.467：后台任务「完成/失败」横幅——此前对 LLM 侧注入的 user nudge
+                    消息统一着 warning 黄（含成功完成），观感上像出问题需介入；
+                    现按结果分色：成功→success 绿、失败/放弃→error 红，去掉「黄色=成功」的误导。 */}
                 {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
                 {/* v1.0.436：长耗时工具在「运行中...」后跟每秒递增的秒数；
                     工具成功/失败后按真实 duration_ms 冻结，不再变化。 */}
