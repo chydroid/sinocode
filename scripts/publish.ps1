@@ -254,58 +254,51 @@ if ($WhatIf) {
 # ── Gitee API 辅助函数 ───────────────────────────────────────────────────────
 # 坑 C：本机用户是 CY，C:\Users\CHY\.gitee_token 不存在；token 一律取环境变量 GITEE_PAT
 #（第 0 段已解析 $token；WhatIf 模式下允许无 token 做只读演练）
-# 网关实测约定（与 publish_gitee.ps1 保持一致）：
-#   - POST/PATCH 带中文 body 走系统 curl.exe + UTF-8 临时文件（.NET 栈指纹会被 ADAS 网关偶发 400）
-#   - DELETE 也走 curl.exe（.NET Invoke-RestMethod 的 DELETE 会被 405 拒）
-#   - 附件上传走 HttpClient multipart + access_token query 参数
+# 网关实测约定（2026-10-13 复测，ADAS/1.0.214）：
+#   - 系统 curl.exe 的 POST/PATCH/DELETE 全部被网关拦（HTML 400，GET 可过）
+#   - .NET 客户端（HttpClient/Invoke-RestMethod）稳定穿透 —— JSON 操作一律走 .NET
+#   - 附件上传：HttpClient multipart + access_token query 参数（原方案保留）
 function Invoke-GiteeJson {
   param([string]$Method, [string]$Uri, $Payload, [int]$MaxAttempt = 5)
-  $tmp = [System.IO.Path]::GetTempFileName()
-  try {
-    $useBody = ($null -ne $Payload)
-    if ($useBody) {
-      $json = $Payload | ConvertTo-Json -Depth 8
-      [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
-    }
-    $code = 0; $respBody = ""
-    $result = @{ Success = $false; Status = 0; Body = ""; Attempt = $MaxAttempt }
-    for ($i = 1; $i -le $MaxAttempt; $i++) {
-      if ($useBody) {
-        $out = & curl.exe -sS -o - -w "`n`nHTTPCODE:%{http_code}" -X $Method `
-          -H "Authorization: token $token" -H "User-Agent: $ua" `
-          -H "Accept: application/json" -H "Content-Type: application/json" `
-          --data-binary "@$tmp" "$Uri"
-      } else {
-        $out = & curl.exe -sS -o - -w "`n`nHTTPCODE:%{http_code}" -X $Method `
-          -H "Authorization: token $token" -H "User-Agent: $ua" `
-          -H "Accept: application/json" "$Uri"
+  $st = 0; $raw = ""; $data = $null
+  $jsonBytes = $null
+  if ($null -ne $Payload) { $jsonBytes = [System.Text.Encoding]::UTF8.GetBytes(($Payload | ConvertTo-Json -Depth 8)) }
+  $client = $null
+  for ($i = 1; $i -le $MaxAttempt; $i++) {
+    try {
+      $client = New-Object System.Net.Http.HttpClient
+      $client.Timeout = [TimeSpan]::FromSeconds(90)
+      $client.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "token $token") | Out-Null
+      $client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", $ua) | Out-Null
+      $client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json") | Out-Null
+      $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::new($Method), $Uri)
+      if ($null -ne $jsonBytes) { $req.Content = New-Object System.Net.Http.ByteArrayContent($jsonBytes, [System.Text.Encoding]::UTF8, "application/json") }
+      $resp = $client.Send($req)
+      $st = [int]$resp.StatusCode
+      $raw = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+      if ($st -ge 200 -and $st -lt 300) {
+        if ($raw -and $raw.Trim() -ne "" -and $raw.Trim() -ne "null") {
+          try { $data = $raw | ConvertFrom-Json } catch { $data = $null }
+        }
+        return @{ Success = $true; Status = $st; Body = $raw; Data = $data; Attempt = $i }
       }
-      if ($out -is [array]) { $out = $out -join "`n" }
-      $outStr = [string]$out
-      $m = [regex]::Match($outStr, "HTTPCODE:(\d+)$")
-      if ($m.Success) { $code = [int]$m.Groups[1].Value }
-      $respBody = $outStr -replace "`r?`n`r?`n?HTTPCODE:\d+$", ""
-      if ($code -ge 200 -and $code -lt 300) {
-        $result = @{ Success = $true; Status = $code; Body = $respBody; Attempt = $i }
-        break
-      }
-      if ($i -lt $MaxAttempt) { Start-Sleep -Seconds 3 }
+      if ($i -lt $MaxAttempt) { Start-Sleep -Seconds (3 * $i) }
+    } catch {
+      $st = 0; $raw = "请求异常：$($_.Exception.Message)"
+      if ($i -lt $MaxAttempt) { Start-Sleep -Seconds (3 * $i) }
+    } finally {
+      if ($null -ne $client) { $client.Dispose() }
     }
-    if (-not $result.Success) { $result.Success = $false }
-    return $result
-  } finally {
-    # 永久删除临时文件，不进回收站
-    try { [System.IO.File]::Delete($tmp) } catch { }
   }
+  return @{ Success = $false; Status = $st; Body = $raw; Data = $null; Attempt = $MaxAttempt }
 }
 
 function Get-GiteeJson {
   param([string]$Uri)
-  $out = & curl.exe -sS -H "Authorization: token $token" -H "User-Agent: $ua" -H "Accept: application/json" "$Uri"
-  if ($out -is [array]) { $out = $out -join "`n" }
-  $out = [string]$out
-  if (-not $out -or $out.Trim() -eq "") { return $null }
-  try { return ($out | ConvertFrom-Json) } catch { Warn "Gitee 响应解析失败：$($_.Exception.Message)"; return $null }
+  $r = Invoke-GiteeJson -Method Get -Uri $Uri
+  if ($r.Success) { return $r.Data }
+  Warn "GET 失败（HTTP $($r.Status)，尝试 $($r.Attempt) 次）：$($r.Body)"
+  return $null
 }
 
 # ── 7. Gitee Release：创建/更新 + 双附件幂等上传 ────────────────────────────
@@ -363,18 +356,14 @@ if ($WhatIf) {
   $rid = [string]$rel.id
   Ok "使用 release id=$rid（tag=$($rel.tag_name)）"
 
-  # 幂等上传：同名旧资产先删（curl.exe DELETE），再传（HttpClient multipart）
+  # 幂等上传：同名旧资产先删（.NET HttpClient DELETE），再传（HttpClient multipart）
   function Remove-Asset {
     param([string]$assetName)
     $old = $rel.assets | Where-Object { $_.name -eq $assetName }
     foreach ($a in @($old)) {
-      $delLog = Join-Path $env:TEMP "cncoder_del_asset.log"
-      $http = & curl.exe -sS -o $delLog -w "%{http_code}" -X Delete `
-        -H "Authorization: token $token" -H "User-Agent: $ua" `
-        "$api/$rid/attach_files/$($a.id)"
-      if ("$http" -match "^20[046]") { Ok "已删除旧资产 $assetName (id=$($a.id), HTTP $http)" }
-      else { Warn "删除旧资产 $assetName 失败 HTTP $http（尝试覆盖上传）" }
-      Remove-Item $delLog -Force -ErrorAction SilentlyContinue
+      $del = Invoke-GiteeJson -Method Delete -Uri "$api/$rid/attach_files/$($a.id)"
+      if ($del.Success -or $del.Status -eq 404) { Ok "已删除旧资产 $assetName (id=$($a.id), HTTP $($del.Status))" }
+      else { Warn "删除旧资产 $assetName 失败 HTTP $($del.Status)：$($del.Body)（尝试覆盖上传）" }
     }
   }
   function Send-Asset {
