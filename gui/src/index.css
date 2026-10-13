@@ -17,12 +17,13 @@
   --surface-active: #333333;
   --surface-middle: #000000;
 
-  --border: #4a4a4a;
-  --border-hover: #5c5c5c;
-  --border-active: #6e6e6e;
+  /* 边框：整体调淡一档，降低条块割裂感；保留 hover/active 供交互与 focus 态使用 */
+  --border: #303030;
+  --border-hover: #3f3f3f;
+  --border-active: #525252;
 
   /* 分隔线：比边框更柔和，用于面板/区块间的横向与纵向骨线，降低界面割裂感 */
-  --divider: #2a2a2a;
+  --divider: #232323;
 
   --text: #e0e0e0;
   --text-secondary: #a8a8a8;
@@ -74,12 +75,13 @@
   --surface-active: #dde2e9;
   --surface-middle: #f5f6f8;
 
-  --border: #a0a8b4;
-  --border-hover: #8a909c;
-  --border-active: #6a707c;
+  /* 边框：整体调淡一档，降低条块割裂感；保留 hover/active 供交互与 focus 态使用 */
+  --border: #c2c9d4;
+  --border-hover: #adb4c0;
+  --border-active: #8a92a0;
 
   /* 分隔线：比边框更柔和，用于面板/区块间的横向与纵向骨线，降低界面割裂感 */
-  --divider: #c6ccd4;
+  --divider: #dbe0e7;
 
   --text: #2a2d3a;
   --text-secondary: #3d4050;
@@ -131,12 +133,13 @@
   --surface-active: #2a2a2a;
   --surface-middle: #000000;
 
-  --border: #6c7086;
-  --border-hover: #9ca0ac;
-  --border-active: #cdd6f4;
+  /* 边框：整体调淡一档，降低条块割裂感；保留 hover/active 供交互与 focus 态使用 */
+  --border: #5a5e70;
+  --border-hover: #787d90;
+  --border-active: #a0a6c0;
 
   /* 分隔线：比边框更柔和，用于面板/区块间的横向与纵向骨线，降低界面割裂感 */
-  --divider: #4a5066;
+  --divider: #3c4155;
 
   --text: #ffffff;
   --text-secondary: #e0e0e0;
@@ -385,9 +388,9 @@ body {
     background: color-mix(in srgb, var(--success) 30%, transparent);
   }
 
-  /* 面板头部 */
+  /* 面板头部：底部分隔线改用更柔和的 divider，避免头部骨线过硬造成割裂感 */
   .panel-header {
-    @apply flex items-center justify-between px-3 py-2 border-b border-border;
+    @apply flex items-center justify-between px-3 py-2 border-b border-divider;
   }
 
   /* 面板标题 */
