@@ -232,6 +232,26 @@ else {
   }
   Ok "四处版本一致"
 
+  # ── 3.5 构建前清理增量编译缓存（防膨胀 + 根除 rustc ICE）─────────────────
+  # target/debug/incremental 会随每次构建持续累积（实测可膨胀到 22G/246 个会话），
+  # 且陈旧缓存是 rustc ICE（rmeta encoder panic，已复现 4 次）的直接来源。
+  # 用 .NET Directory::Delete **永久删除**（绕回收站 —— 本机 cargo/shell 的删除
+  # 会被送进回收站，见 scripts/CargoCleanPermanently.ps1 头部 2026-10-06 事故记录）。
+  # deps 缓存保留，只重编 workspace 各 crate（数分钟），不重编全部依赖。
+  foreach ($incDir in @('target/debug/incremental', 'target/release/incremental')) {
+    $p = Join-Path $repoRoot $incDir
+    if (Test-Path $p) {
+      $sz = (Get-ChildItem $p -Recurse -File -ErrorAction SilentlyContinue |
+             Measure-Object Length -Sum).Sum
+      try {
+        [System.IO.Directory]::Delete($p, $true)
+        Ok ("已清理 {0}（{1:N1} GB，永久删除不进回收站）" -f $incDir, ($sz / 1GB))
+      } catch {
+        Write-Warning "清理 $incDir 失败（可能有构建进程占用，跳过不影响发布）: $($_.Exception.Message)"
+      }
+    }
+  }
+
   # ── 4. 质量门 ─────────────────────────────────────────────────────────────
   if (-not $SkipTests) {
     Step "质量门 1/2：cargo test --workspace"
