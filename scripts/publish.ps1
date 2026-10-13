@@ -371,22 +371,30 @@ if ($WhatIf) {
     }
   }
   function Send-Asset {
-    param([string]$path, [string]$name)
+    param([string]$path, [string]$name, [int]$MaxAttempt = 3)
     Add-Type -AssemblyName System.Net.Http
-    $client = New-Object System.Net.Http.HttpClient
-    $client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", $ua) | Out-Null
-    $multipart = New-Object System.Net.Http.MultipartFormDataContent
-    $fs = [System.IO.File]::OpenRead($path)
-    $fc = New-Object System.Net.Http.StreamContent($fs)
-    $fc.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse("application/octet-stream")
-    $multipart.Add($fc, "file", $name)
-    try {
-      $resp = $client.PostAsync([Uri]"$api/$rid/attach_files?access_token=$token", $multipart).GetAwaiter().GetResult()
-      $rb = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-      if (-not $resp.IsSuccessStatusCode) { throw "上传 $name 失败 HTTP $([int]$resp.StatusCode)：$rb" }
-      $res = $rb | ConvertFrom-Json
-      Ok "上传成功：$($res.name)（$([math]::Round((Get-Item $path).Length/1MB,1)) MB）"
-    } finally { $fs.Dispose(); $client.Dispose() }
+    $url = "$api/$rid/attach_files?access_token=$token"
+    for ($t = 1; $t -le $MaxAttempt; $t++) {
+      $client = New-Object System.Net.Http.HttpClient
+      $client.Timeout = [TimeSpan]::FromSeconds(300)
+      $client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", $ua) | Out-Null
+      $multipart = New-Object System.Net.Http.MultipartFormDataContent
+      $fs = [System.IO.File]::OpenRead($path)
+      $fc = New-Object System.Net.Http.StreamContent($fs)
+      $fc.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse("application/octet-stream")
+      $multipart.Add($fc, "file", $name)
+      try {
+        $resp = $client.PostAsync([Uri]$url, $multipart).GetAwaiter().GetResult()
+        $rb = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        if (-not $resp.IsSuccessStatusCode) { throw "上传 $name 失败 HTTP $([int]$resp.StatusCode)：$rb" }
+        $res = $rb | ConvertFrom-Json
+        Ok "上传成功：$($res.name)（$([math]::Round((Get-Item $path).Length/1MB,1)) MB）第 $($t)/$MaxAttempt 次"
+        return
+      } catch {
+        Warn "上传 $name 第 $t 次失败：$($_.Exception.Message)"
+        if ($t -lt $MaxAttempt) { Start-Sleep -Seconds (5 * $t) } else { throw }
+      } finally { $fs.Dispose(); $client.Dispose() }
+    }
   }
   Remove-Asset $exeName
   Send-Asset $nsisExe $exeName
