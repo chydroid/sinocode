@@ -848,6 +848,7 @@ version = "1.0.467"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "clap_complete",
@@ -860,6 +861,7 @@ dependencies = [
  "dirs 5.0.1",
  "futures",
  "ratatui",
+ "regex",
  "reqwest 0.12.28",
  "rpassword",
  "rustyline",

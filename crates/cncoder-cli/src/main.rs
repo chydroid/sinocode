@@ -1233,6 +1233,83 @@ impl ReplSession {
     }
 
     /// 处理用户输入的内部实现
+    /// v1.0.463：提取消息中的 `@image:<本地路径>` 引用并加载为多模态图片。
+    ///
+    /// GUI 通过文件选择/粘贴获得图片；CLI 唯一自然入口是与其它 @ 引用一致的
+    /// 文本语法。返回 `(移除标记后的文本, (media_type, base64) 列表, 加载错误)`。
+    /// 相对路径相对项目根解析；支持 png/jpeg/gif/webp；单张上限 20MB。
+    /// 无任何 @image: 引用时原文返回（零拷贝路径不做无谓重建）。
+    fn extract_image_references(
+        message: &str,
+        project_root: &std::path::Path,
+    ) -> (String, Vec<(String, String)>, Vec<String>) {
+        use base64::Engine as _;
+        let re = regex::Regex::new(r"(?:^|\s)@image:(?P<path>[^\s]+)").expect("固定正则");
+        if !message.contains("@image:") {
+            return (message.to_string(), Vec::new(), Vec::new());
+        }
+        let mut images = Vec::new();
+        let mut errors = Vec::new();
+        let mut out = String::new();
+        let mut last = 0usize;
+        for caps in re.captures_iter(message) {
+            let whole = caps.get(0).expect("整体匹配必存在");
+            // 保留匹配之前的正文（含 @ 前的空白），仅丢弃 "@image:xxx" 本体
+            out.push_str(&message[last..whole.start()]);
+            last = whole.end();
+            let raw = caps.name("path").expect("path 组必存在").as_str();
+            let path = std::path::PathBuf::from(raw);
+            let full = if path.is_absolute() {
+                path
+            } else {
+                project_root.join(&path)
+            };
+            let ext = full
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let media = match ext.as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "gif" => "image/gif",
+                "webp" => "image/webp",
+                other => {
+                    errors.push(format!(
+                        "@image:{}：不支持的图片格式 .{}（仅支持 png/jpg/jpeg/gif/webp）",
+                        raw, other
+                    ));
+                    continue;
+                }
+            };
+            match std::fs::read(&full) {
+                Ok(bytes) => {
+                    const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+                    if bytes.len() > MAX_IMAGE_BYTES {
+                        errors.push(format!(
+                            "@image:{}：图片超过 20MB 上限（{} 字节）",
+                            raw,
+                            bytes.len()
+                        ));
+                        continue;
+                    }
+                    images.push((
+                        media.to_string(),
+                        base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    ));
+                }
+                Err(e) => errors.push(format!(
+                    "@image:{}：读取失败：{}（解析路径 {}）",
+                    raw,
+                    e,
+                    full.display()
+                )),
+            }
+        }
+        out.push_str(&message[last..]);
+        (out, images, errors)
+    }
+
     async fn process_user_message_inner(&mut self, user_message: &str) -> anyhow::Result<()> {
         // 检查 AgentLoop 是否可用
         let use_agent_loop = self.agent_loop.is_some();
@@ -1250,9 +1327,41 @@ impl ReplSession {
             // 在取出 AgentLoop 前获取审批 channel（用于事件处理）
             let approval_tx = agent_loop.approval_sender();
 
-            // 显示路由信息
+            // 显示路由信息（model 名复用于图片能力检测）
+            let mut routed_model: Option<String> = None;
             if let Ok((provider_name, model_name)) = self.router.route_info(user_message) {
                 println!("[路由] 提供商: {}, 模型: {}", provider_name, model_name);
+                routed_model = Some(model_name);
+            }
+
+            // v1.0.463：CLI 多模态输入 @image:<路径>（对齐 GUI 的图片附件通道）。
+            // 必须在 run_single 之前 set_initial_images（run_single 注入当轮 user 消息时
+            // 消费）；任何加载/能力错误都中止本轮并把 agent_loop 放回，状态不丢。
+            let (cleaned_message, images, image_errors) =
+                Self::extract_image_references(user_message, &self.project_dir);
+            if !image_errors.is_empty() {
+                for err in &image_errors {
+                    println!("[图片错误] {}", err);
+                }
+                println!("请修正 @image: 引用后重发（本轮消息未发送）。");
+                self.agent_loop = Some(agent_loop);
+                return Ok(());
+            }
+            if !images.is_empty() {
+                let supported = routed_model
+                    .as_deref()
+                    .and_then(|m| self.router.supports_images(m))
+                    .unwrap_or(true); // 能力位查不到（如本地 OSS）不拦，交由模型侧处理
+                if !supported {
+                    println!(
+                        "[图片错误] 当前模型 {} 不支持图片输入，请用 /model 切换多模态模型后重发（本轮消息未发送）。",
+                        routed_model.as_deref().unwrap_or("?")
+                    );
+                    self.agent_loop = Some(agent_loop);
+                    return Ok(());
+                }
+                println!("[图片] 已附带 {} 张图片", images.len());
+                agent_loop.set_initial_images(images);
             }
 
             // 订阅事件流，用于实时输出
@@ -1269,7 +1378,8 @@ impl ReplSession {
             // 若只等 rx.recv() 会永久阻塞 → 交互模式在“[路由]”后卡死无输出的根因。
             // 用 done 信号在 run_single 结束时唤醒事件消费并退出。
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-            let user_msg_owned = user_message.to_string();
+            // 使用移除 @image: 标记后的文本（图片已走多模态块注入）
+            let user_msg_owned = cleaned_message;
             let agent_handle = tokio::spawn(async move {
                 let result = agent_loop.run_single(user_msg_owned).await;
                 let _ = done_tx.send(());
@@ -6548,6 +6658,38 @@ async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
                 println!("使用 /agent <名称> [参数] 来调用 Agent");
             }
         }
+        "/skills" => {
+            // v1.0.463：CLI 技能发现入口（对齐 GUI @ 菜单的「技能」类）。
+            //
+            // 终端没有 @ 补全弹窗，用户无从知道已装技能的准确名称；这里以
+            // PluginRuntime 的元数据为权威来源全量列出，并给出 CLI 唯一的
+            // 显式调用语法 @skill:<名称>（run_single 自 v1.0.463 起会展开注入）。
+            let runtime = session.plugin_runtime.read().await;
+            let metadatas = runtime.list_skill_metadata();
+            if metadatas.is_empty() {
+                println!("没有已安装的技能。");
+                println!("提示: /plugin search <关键词> 搜索市场，/plugin install <名称> 安装；");
+                println!("      也可把技能目录放到 ~/.cncoder/skills/ 或项目 .cncoder/skills/。");
+            } else {
+                println!("已安装技能（共 {} 个）：", metadatas.len());
+                println!("{}", "─".repeat(80));
+                for m in &metadatas {
+                    println!("• {}", m.name);
+                    println!("    {}", m.description);
+                    if !m.tags.is_empty() {
+                        println!("    标签: {}", m.tags.join(", "));
+                    }
+                    if !m.triggers.is_empty() {
+                        println!("    触发词: {}", m.triggers.join(", "));
+                    }
+                }
+                println!("{}", "─".repeat(80));
+                println!("显式调用：在消息中写 @skill:<名称>，该技能 SKILL.md 完整工作流会注入");
+                println!("          当轮上下文，模型将严格按其执行（不依赖自动触发）。");
+                println!("示例：按 @skill:{} 帮我处理这个任务", metadatas[0].name);
+                println!("其它 @ 引用：@file:<路径> @folder:<路径> @symbol:<符号> @docs:<关键词> @url:<网址>");
+            }
+        }
         "/agent" => {
             // 调用自定义 Agent
             // 格式: /agent <name> [args...]
@@ -8699,6 +8841,14 @@ fn handle_help() -> anyhow::Result<()> {
     println!("  /redo            重做最近一次被撤销的操作");
     println!("  /batch t1 | t2   并行执行多个任务");
     println!("  /checkpoints     列出所有检查点");
+    println!("  /skills          列出已安装技能");
+    println!("  /plugin ...      插件/技能市场管理（search/install/list）");
+    println!();
+    println!("消息中的 @ 引用（发送时自动展开注入当轮上下文）:");
+    println!("  @skill:<名称>    显式要求模型使用某技能（名称用 /skills 查询）");
+    println!("  @file:<路径>     附带文件全文   @folder:<路径>  递归附带目录");
+    println!("  @symbol:<符号>   附带符号定义   @docs:<关键词>  附带文档段落");
+    println!("  @url:<网址>      抓取网页内容   @image:<路径>  附带图片（需多模态模型）");
     println!();
     println!("更多信息: https://github.com/cncoder-community/cncoder");
     Ok(())
@@ -9369,5 +9519,58 @@ mod tests {
             "see https://example.com/docs for details",
             "无 query 的 URL 不应被改动"
         );
+    }
+
+    // ── @image: 引用提取（v1.0.463 CLI 多模态输入）──
+
+    #[test]
+    fn extract_image_references_passes_through_plain_text() {
+        let dir = std::env::temp_dir();
+        let (text, images, errors) =
+            ReplSession::extract_image_references("普通消息，没有图片引用", &dir);
+        assert_eq!(text, "普通消息，没有图片引用");
+        assert!(images.is_empty());
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn extract_image_references_loads_images_and_strips_markers() {
+        use base64::Engine as _;
+        let tmp = tempfile::tempdir().unwrap();
+        // 造一张 1x1 png（任意字节即可，提取层不做图片解码校验）
+        let png = tmp.path().join("shot.png");
+        std::fs::write(&png, b"fake-png-bytes").unwrap();
+
+        let msg = format!("请看 @image:shot.png 这张图");
+        let (text, images, errors) =
+            ReplSession::extract_image_references(&msg, tmp.path());
+
+        assert!(errors.is_empty(), "不应有错误: {:?}", errors);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].0, "image/png");
+        assert_eq!(
+            images[0].1,
+            base64::engine::general_purpose::STANDARD.encode(b"fake-png-bytes")
+        );
+        // 标记（连同其前导空格）被整体移除，正文文字保留
+        assert_eq!(text, "请看 这张图");
+        assert!(!text.contains("@image:"));
+    }
+
+    #[test]
+    fn extract_image_references_reports_missing_file_and_bad_ext() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("notes.txt"), b"x").unwrap();
+
+        let msg = "@image:missing.png @image:notes.txt";
+        let (text, images, errors) =
+            ReplSession::extract_image_references(msg, tmp.path());
+
+        assert!(images.is_empty());
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].contains("读取失败"), "{}", errors[0]);
+        assert!(errors[1].contains("不支持的图片格式"), "{}", errors[1]);
+        // 两个标记都应从正文移除
+        assert!(!text.contains("@image:"), "{}", text);
     }
 }

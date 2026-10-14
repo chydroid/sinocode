@@ -64,6 +64,10 @@ tempfile = { workspace = true }
 # Diff 计算
 similar = { workspace = true }
 
+# @image: 引用解析与图片 base64 编码（CLI 多模态输入，v1.0.463）
+regex = "1"
+base64 = "0.22"
+
 # 内部依赖
 cncoder-core = { workspace = true }
 cncoder-models = { workspace = true }

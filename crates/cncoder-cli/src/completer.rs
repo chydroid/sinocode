@@ -66,6 +66,7 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("/changes", "显示当前会话修改的文件"),
     ("/agents", "列出自定义 Agent"),
     ("/agent", "调用自定义 Agent"),
+    ("/skills", "列出全部已安装技能（消息中用 @skill:<名称> 显式调用）"),
     ("/plugin", "插件/技能管理"),
     ("/permissions", "权限规则管理"),
     ("/memory", "记忆文件管理"),

@@ -6147,12 +6147,34 @@ impl AgentLoop {
         // R27-FIX: 同步到 ContextManager（同 run()），LLM 压缩提示词保留任务目标。
         self.context.set_task_goal(self.task_goal.clone());
 
+        // v1.0.463：@ 引用上下文展开对齐 run()。
+        //
+        // 【差距根因】GUI 走 run()（内含 expand_references_in_text），CLI 走
+        // run_single()——此前 run_single 不做任何引用展开，导致 CLI 中手输的
+        // @skill:名称 / @file: / @folder: / @symbol: / @docs: / @url: 全部只是
+        // 普通文本：刚在 GUI 落地的「@ 技能显式引用」在 CLI 完全无效。
+        // 展开顺序与 run() 严格一致：先展开引用，再用**原始** prompt 检索记忆，
+        // 最后把记忆折叠进展开后的文本。
+        let working_dir = self.project_root.to_string_lossy().to_string();
+        let (expanded_prompt, expansions) =
+            crate::context_reference::expand_references_in_text(&prompt, &working_dir).await;
+        if !expansions.is_empty() {
+            let success_count = expansions.iter().filter(|e| e.success).count();
+            info!(
+                "@ 引用展开(run_single): 共 {} 个引用, 成功 {} 个",
+                expansions.len(),
+                success_count
+            );
+        }
+
         // Bug High 修复：run_single 此前缺失 persistent_memory 注入（run 方法有），
         // 导致批量任务/子代理使用 run_single 时记忆上下文丢失。
         // R-v1.0.384：检索结果折叠进当轮 user 消息（与 run 一致），不再注入 system。
         let memory_context = self.retrieve_persistent_memory(&prompt).await;
-        let effective_prompt =
-            Self::fold_retrieved_context(&prompt, &memory_context.into_iter().collect::<Vec<_>>());
+        let effective_prompt = Self::fold_retrieved_context(
+            &expanded_prompt,
+            &memory_context.into_iter().collect::<Vec<_>>(),
+        );
 
         // 将用户消息添加到对话历史
         // 若本轮携带了多模态图片，构造带图片块的 user 消息，否则使用纯文本
