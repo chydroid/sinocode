@@ -25,7 +25,7 @@
 # =============================================================================
 [CmdletBinding()]
 param(
-  [string]$Version = "1.0.464",
+  [string]$Version = "",       # 留空 = 自动取 Cargo.toml 当前版本（唯一事实源），避免默认值写死导致版本回退
   [string]$Note = "",
   [switch]$Build,          # 默认不构建；加 -Build 才重新编译
   [switch]$NoPrune,        # 不删除历史 release
@@ -44,6 +44,14 @@ function Die($m)  { Write-Host "`n[中止] $m" -ForegroundColor Red; exit 1 }
 if ($PSVersionTable.PSVersion.Major -lt 7) { Die "需要 PowerShell 7+（pwsh），当前 $($PSVersionTable.PSVersion)" }
 $repoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $repoRoot
+
+# -Version 留空 → 自动采用 Cargo.toml 当前版本（唯一事实源），避免默认值写死造成版本回退。
+# 必须在此处（$tag/$zipName/$exeName 计算之前）解析，否则后续字符串变量会用空值定型。
+if ([string]::IsNullOrWhiteSpace($Version)) {
+  $Version = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $repoRoot "Cargo.toml"), [System.Text.Encoding]::UTF8), '(?s)\[workspace\.package\].*?version\s*=\s*"([^"]+)"').Groups[1].Value
+  if (-not $Version) { Die "Cargo.toml 缺少 [workspace.package].version，且未显式指定 -Version" }
+  Write-Host "[OK] -Version 未指定，自动采用 Cargo.toml 当前版本 $Version" -ForegroundColor Green
+}
 
 # GNU 工具链环境（复用本次验证过的配置）
 $mingw  = "C:\Users\CY\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin"
