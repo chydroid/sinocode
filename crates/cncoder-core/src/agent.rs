@@ -9031,21 +9031,16 @@ impl AgentLoop {
             all_user
         );
         if all_user {
-            self.messages.push(ChatMessage::user(&msg));
-            // v1.0.467：用户插话此前仅以普通 user 消息注入，弱模型常沿惯性收尾、
-            // 实质忽略插话（用户反馈"插话发出去没反应"）。追加一条 system 强提醒，
-            // 强制模型在下一轮优先回应这条插话，不得无视后直接结束任务。
-            self.messages.push(ChatMessage::user(
-                "<system-reminder>你刚收到一条用户插话指令（见上一条「[用户补充信息]」）。"
-                    .to_string(),
-            ));
-            self.messages.push(ChatMessage::system(
-                "请优先处理并明确回应用户的这条插话指令；若它需要改进行为立即调整，"
-                    .to_string(),
-            ));
-            self.messages.push(ChatMessage::system(
-                "回应后继续完成原有任务，不要因插话而丢失此前的进度或直接结束本轮任务。</system-reminder>".to_string(),
-            ));
+            // 用户插话（纠偏/补充）统一以 user role 注入，并内嵌一条明确指令，
+            // 让弱模型把这条 user 消息识别为"用户新指令"并立即回应，而非沿惯性收尾。
+            // 单条 user 消息自包含（正文 + 指令 + 兜底），不再拆出独立 system 消息
+            // 或 <system-reminder> 标签——消除"跨 role 未闭合 XML 片段泄露到正文"
+            // 的风险，同时让提醒语义集中在 user 指令层（最贴近用户视角，模型最易遵从）。
+            let text = msg.to_string()
+                + "\n[指令] 你刚收到上述用户插话。请优先处理并明确回应用户的这条插话；"
+                + "若它需要改进行为立即调整。回应后继续完成此前未结束的原有任务，"
+                + "不要因插话丢失进度，也不要直接结束本轮任务。";
+            self.messages.push(ChatMessage::user(&text));
         } else {
             self.messages.push(ChatMessage::system(&msg));
         }
@@ -13218,6 +13213,9 @@ fn has_unparsed_tool_call_markers(content: &str) -> bool {
         // 此前五种解析器与标记表均未覆盖该形状，导致「工具调用被原样当文本输出 →
         // 分类器判 Final → 任务假完成」。补充标记与专用解析器（见 parse_tool_use_format）。
         "<tool_use>",
+        // v1.0.467：工具调用参数 XML 体（<parameter> 开标签 + <\/parameter> 闭合配对）。
+        // 部分模型把调用写成裸 <function=xxx> 开标签 + <parameter> 参数体，但缺少
+        // <\/function> 闭合标记（实测样本：
     ];
     MARKERS.iter().any(|m| content.contains(m))
 }
@@ -13556,7 +13554,24 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             return StepClassification::ThinkOnly;
         }
 
-        // 7. 正常完成
+        // 7. v1.0.468 安全网（收口兜底）：走到这里说明内容非空、非截断、
+        //    非任务意图叙述，按理是正常最终回复。但若正文里仍残留未解析的
+        //    工具调用标记（<invoke>/<parameter>/<function_calls>/<tool_use> 等），
+        //    说明模型本意是要调工具，只是格式没被解析器吃下——此时若直落
+        //    Final，会把整段 XML 当最终回复假完成，任务在无总结的情况下
+        //    静默终止（用户反馈的"任务没完成也没出总结就停了"）。
+        //    此处用宽松的 `has_unparsed_tool_call_markers` 兜底，命中即判
+        //    TextToolCall 走重试路径，让模型以规范协议重发，而不是收尾。
+        if Self::has_unparsed_tool_call_markers(content) {
+            warn!(
+                "正文含未解析的工具调用标记却走到 Final 分支，判为需重试而非最终回复；\
+                 content 前 120 字符：{:?}",
+                content.chars().take(120).collect::<String>()
+            );
+            return StepClassification::TextToolCall;
+        }
+
+        // 8. 正常完成
         StepClassification::Final
     }
 
@@ -26896,6 +26911,84 @@ mod tests {
         // 在推理中中断
         let state = agent.handle_event(AgentEvent::UserInterrupt).await.unwrap();
         assert_eq!(state, AgentState::Idle);
+    }
+
+    /// 测试 inject_soft_interrupts 在用户插话时以 user role 注入（含内嵌指令）
+    #[test]
+    fn test_inject_soft_interrupts_user_role_injection() {
+        use crate::soft_interrupt::{SoftInterrupt, SoftInterruptSource};
+        use chrono::Utc;
+
+        let provider = MockProvider::new_with_text_response("你好");
+        let mut agent = create_test_agent(provider);
+
+        let interrupts = vec![SoftInterrupt {
+            content: "方向不对，改用 TypeScript 实现".to_string(),
+            urgent: false,
+            source: SoftInterruptSource::UserMessage,
+            enqueued_at: Utc::now(),
+        }];
+
+        let len_before = agent.messages.len();
+        agent.inject_soft_interrupts(interrupts);
+        assert_eq!(agent.messages.len(), len_before + 1, "用户插话应只注入 1 条 user 消息");
+
+        // 注入的是 user role，且含原插话正文 + 内嵌指令 + 兜底
+        let last = agent.messages.last().unwrap();
+        assert_eq!(last.role, "user", "插话必须以 user role 注入");
+        let text = match &last.content {
+            cncoder_models::types::MessageContent::Text(s) => s.clone(),
+            other => panic!("插话应为 Text 内容，实际: {:?}", other),
+        };
+        assert!(
+            text.contains("方向不对，改用 TypeScript 实现"),
+            "应包含原始插话正文: {}",
+            text
+        );
+        assert!(
+            text.contains("[指令] 你刚收到上述用户插话"),
+            "应内嵌强提醒指令（让弱模型识别为用户新指令并立即回应）: {}",
+            text
+        );
+        assert!(
+            text.contains("不要直接结束本轮任务"),
+            "应含兜底指令（防止沿惯性收尾）: {}",
+            text
+        );
+        // 不再含 <system-reminder> 标签——消除跨 role 未闭合 XML 泄露风险
+        assert!(
+            !text.contains("<system-reminder>"),
+            "用户插话不应含 <system-reminder> 标签（已合并进单条 user 消息）: {}",
+            text
+        );
+    }
+
+    /// 测试 inject_soft_interrupts 在系统通知时仍以 system role 注入
+    #[test]
+    fn test_inject_soft_interrupts_system_role_injection() {
+        use crate::soft_interrupt::{SoftInterrupt, SoftInterruptSource};
+        use chrono::Utc;
+
+        let provider = MockProvider::new_with_text_response("你好");
+        let mut agent = create_test_agent(provider);
+
+        let interrupts = vec![SoftInterrupt {
+            content: "配置文件已被外部修改".to_string(),
+            urgent: false,
+            source: SoftInterruptSource::SystemNotification,
+            enqueued_at: Utc::now(),
+        }];
+
+        let len_before = agent.messages.len();
+        agent.inject_soft_interrupts(interrupts);
+        assert_eq!(agent.messages.len(), len_before + 1);
+
+        let last = agent.messages.last().unwrap();
+        assert_eq!(last.role, "system", "系统通知应以 system role 注入");
+        assert!(
+            last.role != "user",
+            "系统通知不得被误判为 user role"
+        );
     }
 
     /// 测试等待审批流程

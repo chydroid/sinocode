@@ -570,6 +570,14 @@ struct ReplSession {
     /// 项目根目录（用于 DreamingEngine 记忆提取等）
     project_dir: PathBuf,
 
+    /// 用户级 MCP 按需中枢（v1.0.467：CLI 补齐 GUI 已有的用户 MCP 能力）
+    /// GUI 设置页写入 `%APPDATA%\cncoder\mcp_servers.json` 的服务器（Tavily/Playwright 等）
+    /// 此前 CLI 只读项目级 `.mcp.json`，用不上用户级配置。现挂 LazyUserMcpHub，
+    /// 与 GUI 同款按需语义（冷启动 + schema 缓存暴露 + 空闲回收）。
+    /// 会话结束需保留引用直到进程退出（Arc 内部持有 entries）。
+    #[allow(dead_code)]
+    lazy_user_mcp: Option<Arc<cncoder_tools::lazy_user_mcp::LazyUserMcpHub>>,
+
     /// Agent 是否正在运行（用于 Ctrl+C 中断判断）
     agent_running: Arc<AtomicBool>,
 
@@ -779,6 +787,7 @@ impl ReplSession {
             subagent_manager,
             approval_tx,
             project_dir,
+            lazy_user_mcp: None,
             agent_running: Arc::new(AtomicBool::new(false)),
             agent_cancel_token: None,
             custom_commands,
@@ -1038,6 +1047,124 @@ impl ReplSession {
                 None
             }
         }
+    }
+
+    /// 加载用户级 MCP 配置（v1.0.467：CLI 补齐 GUI 已有的用户 MCP 能力）
+    ///
+    /// 读 `%APPDATA%\cncoder\mcp_servers.json`（与 GUI 设置页同一份文件，
+    /// schema 一致），挂 LazyUserMcpHub，按需冷启动 + schema 缓存暴露。
+    /// GUI 配的 Tavily/Playwright 在 CLI 也能直接调用。
+    /// 与 `load_plugin_mcp` 共享同一个 `SharedMcpClients`（executor 级）。
+    /// 文件不存在 / 空对象 → 跳过（不报错）。
+    ///
+    /// 在 `load_mcp_clients` / `load_plugin_mcp` 之后调用。
+    async fn load_user_mcp(&mut self) {
+        let path = match dirs::config_dir() {
+            Some(d) => d.join("cncoder").join("mcp_servers.json"),
+            None => return,
+        };
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => return, // 文件不存在：用户未配置
+        };
+        let v: serde_json::Value = match serde_json::from_str(&content) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("用户级 MCP 配置解析失败（{}）: {}", path.display(), e);
+                return;
+            }
+        };
+
+        let servers = match v.get("servers").cloned() {
+            Some(s) => s,
+            None => return,
+        };
+
+        // 解析服务器列表 → Vec<McpServerConfig>（set_configs 需要的形状）
+        let mut configs: Vec<cncoder_tools::McpServerConfig> = Vec::new();
+        if let Some(arr) = servers.as_array() {
+            for item in arr {
+                let raw_name = item.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                if raw_name.is_empty() {
+                    continue;
+                }
+                let auto_connect = item
+                    .get("auto_connect")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                // command/args/env 三件套
+                let command = item.get("command").and_then(|c| c.as_str()).unwrap_or("").to_string();
+                let args: Vec<String> = item
+                    .get("args")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|s| s.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let env: std::collections::HashMap<String, String> = item
+                    .get("env")
+                    .and_then(|e| e.as_object())
+                    .map(|obj| {
+                        obj.iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                configs.push(cncoder_tools::McpServerConfig {
+                    name: raw_name,
+                    command,
+                    args,
+                    env,
+                    auto_connect,
+                });
+            }
+        }
+        if configs.is_empty() {
+            return;
+        }
+
+        // 取得（或创建）executor 与 agent 共享的客户端列表（与 load_plugin_mcp 同范式）
+        let shared: cncoder_tools::mcp::SharedMcpClients = {
+            let handle = self.executor.mcp_clients_handle();
+            let existing = handle
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned();
+            match existing {
+                Some(c) => c,
+                None => {
+                    let c: cncoder_tools::mcp::SharedMcpClients =
+                        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+                    self.executor.set_mcp_clients(c.clone());
+                    c
+                }
+            }
+        };
+
+        // 取 executor 共享的 ToolRegistry（set_configs 需要 &ToolRegistry）
+        let registry: std::sync::Arc<cncoder_tools::ToolRegistry> =
+            self.executor.registry().clone();
+
+        // 建中枢（空闲 10 分钟后自动回收子进程）
+        let hub = cncoder_tools::lazy_user_mcp::LazyUserMcpHub::new(std::time::Duration::from_secs(
+            600,
+        ));
+        hub.set_configs(configs.clone(), &registry, &shared).await;
+        self.lazy_user_mcp = Some(hub.clone());
+
+        // 关键接线：把 hub 注入 executor，execute_mcp_tool 命中 mcp__{name}__ 前缀
+        // 时经 executor.lazy_user_mcp_hub() → ensure_active 冷启动（差距 4 生效点）。
+        // AgentLoop 经 executor 读同一份 hub（agent.rs:5702 self.executor.lazy_user_mcp_hub()），
+        // 无需额外注入 AgentLoop。
+        self.executor.set_lazy_user_mcp_hub(hub);
+
+        tracing::info!(
+            "已加载 {} 个用户级 MCP 服务器（LazyUserMcpHub，按需冷启动）",
+            configs.len()
+        );
     }
 
     /// 读取用户在 `.mcp.json` / `.cncoder/mcp.json` 中声明的 MCP 服务器名
@@ -7378,6 +7505,10 @@ async fn main_inner() -> anyhow::Result<()> {
     session.load_mcp_clients().await;
     // ── 加载插件包声明的 MCP（非按需自动连接 / 按需懒连接表注入） ──
     session.load_plugin_mcp().await;
+    // ── 加载用户级 MCP 配置（v1.0.467：CLI 补齐 GUI 用户 MCP 能力） ──
+    // GUI 设置页写入 %APPDATA%\cncoder\mcp_servers.json 的服务器（Tavily/Playwright 等）
+    // 在 CLI 也能直接调用；文件不存在则静默跳过。
+    session.load_user_mcp().await;
 
     // ── 恢复会话 ──
     if let Some(ref resume_arg) = cli.resume {

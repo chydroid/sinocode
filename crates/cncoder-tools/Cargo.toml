@@ -52,6 +52,9 @@ sha2 = { workspace = true }
 # 时间处理（MCP schema 缓存过期判定）
 chrono = { workspace = true }
 
+# 文本 diff（edit_file/write_file 的变更 diff 按内容对齐，而非按行号错位对比）
+similar = { workspace = true }
+
 # 目录路径（MCP schema 缓存路径解析）
 dirs = { workspace = true }
 

@@ -1,0 +1,38 @@
+# =============================================================================
+# 默认构建目标锁定 GNU（本机无 MSVC link.exe / 无管理员装 VS Build Tools）
+#
+# 根因：rust-toolchain.toml 的 `targets` 字段只声明「要安装哪些 target」，
+# 不改变默认构建目标——默认目标由 toolchain 的 host（x86_64-pc-windows-msvc）
+# 决定。所以裸 `cargo build/check/test` 默认仍走 MSVC → 报 `link.exe not found`。
+#
+# 本配置从源头消除：
+#   1. [build] target = GNU —— 裸 cargo 默认走 x86_64-pc-windows-gnu
+#   2. [env] 自动带 WinLibs UCRT MinGW 的 CC/CXX/AR（编译 SQLite 等 C 依赖）
+#   3. RUSTFLAGS 静态链接 CRT（产物不依赖 MinGW 运行时 DLL）
+#   4. 独立 CARGO_TARGET_DIR（避免与 MSVC 主 target 缓存互相污染）
+#
+# 所有 [env] 项 force = false：已有同名环境变量优先（保留 .cncoder/*.ps1
+# 显式覆盖的能力，不破坏现有 GNU 构建脚本约定）。
+#
+# 需要 MSVC 的显式命令仍可用：cargo build --target x86_64-pc-windows-msvc
+# 或临时覆盖 RUSTUP_TOOLCHAIN（见 .cncoder/cli_gnu_build.ps1 的范式）。
+# =============================================================================
+
+[build]
+target = "x86_64-pc-windows-gnu"
+
+# WinLibs UCRT MinGW：指向裸 gcc/g++/ar，依赖系统 PATH 中已安装
+# （winget install BrentchSanders.WinLibs.POSIX.UCRT）；
+# force = false：若外部脚本已显式设置 CC/CXX/AR 则沿用其值，不强制覆盖。
+# 注：cargo 的 [env] 不支持自动探测 PATH，仅设置默认值；
+# 未安装 MinGW 的机器请手动设置 CC/CXX/AR 或安装 WinLibs。
+[env]
+CC = { value = "gcc", force = false }
+CXX = { value = "g++", force = false }
+AR = { value = "ar", force = false }
+RUSTFLAGS = { value = "-C target-feature=+crt-static", force = false }
+# 独立 target 目录（相对项目根，避免与 MSVC 主 target 缓存互相污染）
+CARGO_TARGET_DIR = { value = "target-gnu-cli", force = false }
+# GUI 侧 larksuite-oapi-sdk-rs 的 build script 需 protoc 编译 .proto；
+# 项目自带 .cncoder/protoc/bin/protoc.exe（相对项目根），免装系统 protobuf。
+PROTOC = { value = ".cncoder/protoc/bin/protoc.exe", force = false }

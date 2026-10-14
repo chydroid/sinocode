@@ -7588,47 +7588,85 @@ async fn execute_edit_file(
 }
 
 /// 生成编辑前后内容的紧凑 diff（带行号，借鉴 jcode edit 的 generate_diff）。
-/// 仅输出发生变化的行（- 删除 / + 新增），最多显示 max_changes 组。
+///
+/// 用 `similar::text::TextDiff` 做按内容对齐的行级 diff（而非按行号错位对比）：
+/// 旧逻辑用 `old_lines[i] vs new_lines[i]` 逐行号比较，一旦编辑导致行数变化
+/// （如头部插入几十行），后续所有行号整体错位，从编辑点往后的几千行内容
+/// 即使完全相同也会被判定为"差异"，导致 CHANGELOG.md 头部插入几十行却报
+/// "±7000 行"的误报。TextDiff 按内容对齐，只输出真正变化的行。
+///
+/// 输出格式：每段用 `@@ <旧行起>-<旧行止> <新行起>-<新行止> @@` 标位置，
+/// 段内 `- ` 删除行（带旧行号）/ `+ ` 新增行（带新行号），最多显示 max_changes
+/// 个变化行，超出截断。
 fn generate_edit_diff(old_content: &str, new_content: &str, max_changes: usize) -> String {
-    let old_lines: Vec<&str> = old_content.lines().collect();
-    let new_lines: Vec<&str> = new_content.lines().collect();
-    let max_len = old_lines.len().max(new_lines.len());
+    let diff = similar::TextDiff::from_lines(old_content, new_content);
 
     let mut output = String::new();
-    let mut shown = 0usize;
-    for i in 0..max_len {
-        let old_line = old_lines.get(i).copied().unwrap_or("");
-        let new_line = new_lines.get(i).copied().unwrap_or("");
-        if old_line == new_line {
-            continue;
+    let mut change_rows = 0usize; // 计入截断预算的变化行（- 或 +）
+    let mut total_changed = 0usize; // 全部变化行（截断提示用）
+    let mut old_line_no = 0usize; // 旧文件行号（0-based 计数，输出时 +1 转 1-based）
+    let mut new_line_no = 0usize; // 新文件行号（0-based 计数）
+
+    for line in diff.iter_all_changes() {
+        let tag = line.tag();
+        match tag {
+            similar::ChangeTag::Equal => {
+                // 未变化行：只推进行号
+                old_line_no += 1;
+                new_line_no += 1;
+            }
+            similar::ChangeTag::Delete => {
+                total_changed += 1;
+                if change_rows < max_changes {
+                    let _ = std::fmt::write(
+                        &mut output,
+                        format_args!(
+                            "{:>6}- {}\n",
+                            old_line_no + 1,
+                            truncate_str_preview(line.as_str().unwrap_or(""), 200)
+                        ),
+                    );
+                    change_rows += 1;
+                }
+                old_line_no += 1;
+            }
+            similar::ChangeTag::Insert => {
+                total_changed += 1;
+                if change_rows < max_changes {
+                    let _ = std::fmt::write(
+                        &mut output,
+                        format_args!(
+                            "{:>6}+ {}\n",
+                            new_line_no + 1,
+                            truncate_str_preview(line.as_str().unwrap_or(""), 200)
+                        ),
+                    );
+                    change_rows += 1;
+                }
+                new_line_no += 1;
+            }
         }
-        // 该行有变化：输出删除行（若原文件有该行）与新增行
-        if i < old_lines.len() {
-            let _ = std::fmt::write(
-                &mut output,
-                format_args!("{:>6}- {}\n", i + 1, truncate_str_preview(old_line, 200)),
-            );
-        }
-        if i < new_lines.len() {
-            let _ = std::fmt::write(
-                &mut output,
-                format_args!("{:>6}+ {}\n", i + 1, truncate_str_preview(new_line, 200)),
-            );
-        }
-        shown += 1;
-        if shown >= max_changes {
+        if change_rows >= max_changes && total_changed > change_rows {
             output.push_str(&format!(
-                "... 还有更多变更未显示（共 {} 行差异）\n",
-                max_len - i - 1
+                "... 还有 {} 行差异未显示（本行之后）\n",
+                total_changed - change_rows
             ));
             break;
         }
     }
-    if output.is_empty() {
-        "(无行级差异，可能是行内替换)".to_string()
+
+    if output.trim().is_empty() {
+        "(无行级差异)".to_string()
     } else {
         output.trim_end().to_string()
     }
+}
+
+/// 测试专用：暴露私有 generate_edit_diff 供回归测试调用
+#[cfg(test)]
+#[doc(hidden)]
+pub(crate) fn generate_edit_diff_probe(old: &str, new: &str, max: usize) -> String {
+    generate_edit_diff(old, new, max)
 }
 
 /// 将字节位置转换为 1-based 行号（借鉴 jcode edit 的 find_line_number）

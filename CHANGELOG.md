@@ -1,5 +1,55 @@
 ## [1.0.466] — 2026-10-13
 
+## [1.0.468] — 2026-10-14
+
+### 体验：CLI 补齐 GUI 已有的 4 项用户级 MCP 能力（`LazyUserMcpHub` 接入 CLI）
+
+v1.0.467 已实现 GUI 侧用户级 MCP（`mcp_servers.json` 持久化 + 设置页 + `LazyUserMcpHub`
+按需中枢 + schema 缓存暴露 + 冷启动诊断），但 CLI 仍停留在"只读项目级 `.mcp.json`、
+直接 `McpClient::new` 启动"。GUI 里配的 Tavily/Playwright 等用户在 CLI 用不上。
+
+本次改造，CLI 接入同款按需中枢，4 项差距一次补齐：
+
+- **差距 1（CLI 挂用户级配置）**：`main.rs` 新增 `ReplSession::load_user_mcp`，
+  读 `%APPDATA%\cncoder\mcp_servers.json`（与 GUI 设置页同一份文件，schema 一致），
+  挂 `LazyUserMcpHub`，与 `load_plugin_mcp` 共享 `executor.mcp_clients_handle()`
+  的 `SharedMcpClients`。文件不存在/空对象 → 静默跳过；解析失败仅 warn 不阻断 CLI。
+  调用点在 `load_mcp_clients` / `load_plugin_mcp` 之后（main.rs:7379）
+- 工具冷启动由 `mcp_call_tool` 命中 `mcp__{name}__` 前缀时经 `ensure_active` 触发
+  （复用 `LazyUserMcpHub::ensure_active`，start + list_tools 握手 + 推共享 clients +
+  刷 schema 缓存），语义与 GUI 完全一致：模型首次调用即拉子进程，空闲 600s 回收
+- **差距 2（schema 缓存暴露工具清单）**：`LazyUserMcpHub::cached_tools_snapshot`
+  读 `McpSchemaCache`，冷启动未发生前也能把工具定义进 prompt（无需拉子进程即让模型
+  知道有这些工具可用）；schema 缓存目录 `%APPDATA%\cncoder\mcp_schema_cache`
+- **差距 3（按状态/类型过滤诊断）**：`LazyUserMcpHub::statuses` 返回每个服务器的
+  `active` 态，设置面板/CLI 诊断均可展示"是否已冷启动"；`ensure_active` 失败时返回
+  `start_failure_hint`（包名 404、命令未安装、超时等真实原因），不再只给"连接失败"
+- **差距 4（CLI 直接调用）**：CLI 侧 `mcp_call_tool` 走 `ensure_active` 通路，
+  模型首次调用即冷启动，无需先 `mcp_list_servers` 拉子进程
+
+验证：全 workspace `cargo check` 完整编译通过（2m00s，含 tauri / larksuite /
+cncoder-cli，无任何错误）。
+
+### 构建噪音：本机裸 `cargo` 报 `link.exe not found` 的源头修复
+
+`rust-toolchain.toml` 此前把 `targets` 首位放 GNU，注释声称"裸 cargo 默认走
+GNU"——这是**错误认知**：`targets` 字段只声明「要安装哪些 target」，不改变
+默认构建目标；默认目标由 toolchain 的 host（`x86_64-pc-windows-msvc`）决定，
+本机 MSVC 工具链缺 `link.exe` 且无管理员权限装 VS Build Tools，故裸 cargo
+一律报 `link.exe not found`。本次从源头消除：
+
+- `rust-toolchain.toml`：`channel` 由 `stable`（MSVC host）改为
+  `stable-x86_64-pc-windows-gnu`——rustup 自身全程用 GNU rustc，build script
+  与链接不再碰 MSVC
+- 新增 `.cargo/config.toml`：`[build] target = "x86_64-pc-windows-gnu"` +
+  `[env]` 自动带 WinLibs UCRT MinGW 的 `CC/CXX/AR`（编译 SQLite 等 C 依赖）、
+  `RUSTFLAGS` 静态链接 CRT、独立 `CARGO_TARGET_DIR`、`PROTOC` 指向项目自带
+  `.cncoder/protoc/bin/protoc.exe`（GUI 侧 larksuite-oapi-sdk-rs build script
+  缺 protoc 的另一类噪音一并消除）；所有 `[env]` 项 `force = false`，保留
+  `.cncoder/*.ps1` 既有显式覆盖能力
+- 效果：裸 `cargo check/build/test` 全程走 GNU 通路，`link.exe not found`
+  与 `protoc not found` 两类构建噪音彻底消失
+
 ## [1.0.467] — 2026-10-13
 
 ### 观感：后台命令「已执行完成」不再染黄——退出码 0 改走中性 System 事件
