@@ -101,6 +101,9 @@ export function useAgent() {
   const unlistenRef = useRef<UnlistenFn | null>(null);
   const pendingRef = useRef<AgentStreamEvent[]>([]);
   const rafRef = useRef<number | null>(null);
+  // 本轮是否被用户手工中断（stopInference 同步置位）。
+  // 后端取消完成后仍会发 done 事件，若不区分会误弹"任务完成"通知。
+  const manualStopRef = useRef(false);
   // events 数组保留上限：防止长会话事件无限增长导致内存膨胀（冻结诱因之一）。
   // 截断时丢弃数组头部最旧事件，仅保留最近 MAX_EVENTS 条。
   const MAX_EVENTS = 2000;
@@ -437,9 +440,11 @@ export function useAgent() {
             push(streamEvent);
             flush();
             setIsRunning(false);
-            // 系统通知：任务完成
+            // 系统通知：任务完成（用户手工中断时不弹——中断不是完成）
             // 收集统计信息用于通知详情
-            notifyTaskComplete().catch(() => {});
+            if (!manualStopRef.current) {
+              notifyTaskComplete().catch(() => {});
+            }
             break;
           default:
             console.warn("未知 agent 事件类型:", agentEvent.event_type);
@@ -538,6 +543,8 @@ export function useAgent() {
     setToolCallCount(0);
     // 新一轮开始：清除上一轮的中断提示
     setInterruptReason(null);
+    // 新一轮开始：清除上一轮的手工中断标记，本轮正常完成仍可弹通知
+    manualStopRef.current = false;
 
     // 注意：此处不再做前端"事件间超时"告警（旧逻辑每静默 120s 就向对话推送
     // 一条"已 N 秒未收到新事件，任务可能卡住了"，并重置计时导致每 120s 重复刷）。
@@ -630,6 +637,9 @@ export function useAgent() {
     isRunningRef.current = false;
     setIsRunning(false);
     setInterruptReason("用户手工中断");
+    // 同步标记本轮为手工中断：后端取消完成后仍会发 done，
+    // done 处理器据此跳过"任务完成"通知（中断不是完成）。
+    manualStopRef.current = true;
     if (noEventTimerRef.current) {
       clearTimeout(noEventTimerRef.current);
       noEventTimerRef.current = null;

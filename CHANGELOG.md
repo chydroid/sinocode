@@ -1,3 +1,29 @@
+## [1.0.469] — 2026-10-14
+
+### 修复：用户手工中断后不再误弹"任务完成"通知
+
+- `gui/src/hooks/useAgent.ts`：`done` 事件此前**无条件**调用 `notifyTaskComplete()`。
+  用户点停止时 `stopInference()` 只是乐观重置前端 `isRunning`，后端取消完成后仍会
+  发出 `done`，于是右下角照样弹"✅ 任务完成"——中断被误当成完成。
+- 修复：新增 `manualStopRef` 同步标记本轮是否被手工中断——`stopInference()` 置位、
+  `done` 处理器据此跳过完成通知、`sendMessage()` 新一轮开始时重置。
+  行为：手工中断不弹；正常完成照常弹；中断后的下一轮正常完成照常弹。
+
+### 优化：系统提示词整合排障纪律（治"反复啰嗦、推进缓慢"）
+
+- `crates/cncoder-core/src/context.rs`（`DEFAULT_SYSTEM_PROMPT`）：不新增段落，
+  把排障纪律精简为 3 句并入既有条目：
+  - 工作原则第 2 条「先定位再动手」：先读日志/实际输出定位到具体错误行再下结论，
+    禁止未读日志凭猜测反复试；同一假设验证失败一次即弃。
+  - 工作原则第 3 条「规划前先探索」：路径先 `Test-Path`/`Get-ChildItem` 确认再写，
+    禁止凭记忆假设路径；用户提到的文件名第一次就确认存在性。
+  - 「节约 token」段：每轮只输出「新信息 + 下一步行动」，禁止长篇猜测式推理，
+    不重复上轮内容，推理超 3 句先读日志再说话。
+- 背景：近一天历史会话实证——排障时对同一问题连猜 20+ 轮（不读日志）、产物路径
+  误判 3-4 次、用户三次纠正才找对脚本名，5 小时完成本应 30 分钟的工作。
+- 验证：`test_system_prompt_requires_exploration_before_planning`、
+  `test_system_prompt_requires_list_newline` 均通过；`tsc --noEmit` 通过。
+
 ## [1.0.468] — 2026-10-14
 
 ### 体验：CLI 补齐 GUI 已有的 4 项用户级 MCP 能力（`LazyUserMcpHub` 接入 CLI）
