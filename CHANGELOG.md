@@ -1,5 +1,3 @@
-## [1.0.466] — 2026-10-13
-
 ## [1.0.468] — 2026-10-14
 
 ### 体验：CLI 补齐 GUI 已有的 4 项用户级 MCP 能力（`LazyUserMcpHub` 接入 CLI）
@@ -49,6 +47,15 @@ GNU"——这是**错误认知**：`targets` 字段只声明「要安装哪些 t
   `.cncoder/*.ps1` 既有显式覆盖能力
 - 效果：裸 `cargo check/build/test` 全程走 GNU 通路，`link.exe not found`
   与 `protoc not found` 两类构建噪音彻底消失
+
+### 修复：`cargo test` 时 GUI 二进制「无法定位程序输入点」弹窗
+
+`gui/src-tauri/build.rs` 补一条 `cargo:rustc-link-arg`（覆盖 bin/tests/examples
+全部链接目标）指向 tauri-build 生成的同一份 `OUT_DIR/libresource.a`。此前
+Common-Controls v6 清单只链给 bin 目标，lib 单元测试 / e2e_test 示例等缺少
+清单的二进制启动即被加载器拦截（rfd 静态导入的 `TaskDialogIndirect` 在
+comctl32 v5.82 下解析失败）。bin 目标因此重复链接产生 duplicate leaf 警告，
+属预期、无害。
 
 ## [1.0.467] — 2026-10-13
 
