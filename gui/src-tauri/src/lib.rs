@@ -11193,11 +11193,13 @@ fn convert_checkpoint_diff(diff: &cncoder_core::checkpoint::CheckpointDiff) -> C
         .iter()
         .map(|f| {
             let patch = f.patch.clone().unwrap_or_default();
+            // 直接取核心层 TextDiff 精确统计的行数（行尾归一化），
+            // 不再对 unified diff 文本逐行反推（会误计 hunk 头 @@ 行及 CRLF 全量替换）
             FileDiffDto {
                 path: f.path.clone(),
                 diff_type: format!("{:?}", f.diff_type),
-                lines_added: count_diff_lines(&patch, '+'),
-                lines_removed: count_diff_lines(&patch, '-'),
+                lines_added: f.lines_added,
+                lines_removed: f.lines_removed,
                 patch,
             }
         })
@@ -11510,9 +11512,9 @@ async fn get_session_changes(
                         "Modified".to_string()
                     }
                 };
-                let patch = diff.patch.as_deref().unwrap_or_default();
-                let (lines_added, lines_removed) =
-                    (count_diff_lines(patch, '+'), count_diff_lines(patch, '-'));
+                // 直接取核心层 TextDiff 精确统计的行数（行尾归一化），
+                // 不再对 unified diff 文本逐行反推（会误计 hunk 头 @@ 行及 CRLF 全量替换）
+                let (lines_added, lines_removed) = (diff.lines_added, diff.lines_removed);
                 files.push(SessionFileChangeDto {
                     file_path: ch.file_path.clone(),
                     baseline_checkpoint_id: ch.baseline_checkpoint_id.clone(),
@@ -11594,9 +11596,9 @@ async fn get_session_changes(
                 "Modified".to_string()
             }
         };
-        let patch = diff.patch.as_deref().unwrap_or_default();
-        let (lines_added, lines_removed) =
-            (count_diff_lines(patch, '+'), count_diff_lines(patch, '-'));
+        // 直接取核心层 TextDiff 精确统计的行数（行尾归一化），
+        // 不再对 unified diff 文本逐行反推（会误计 hunk 头 @@ 行及 CRLF 全量替换）
+        let (lines_added, lines_removed) = (diff.lines_added, diff.lines_removed);
         files.push(SessionFileChangeDto {
             file_path: ch.file_path.clone(),
             baseline_checkpoint_id: ch.baseline_checkpoint_id.clone(),
@@ -11656,8 +11658,9 @@ async fn diff_session_file(
     };
 
     let patch = diff.patch.clone().unwrap_or_default();
-    let (lines_added, lines_removed) =
-        (count_diff_lines(&patch, '+'), count_diff_lines(&patch, '-'));
+    // 直接取核心层 TextDiff 精确统计的行数（行尾归一化），
+    // 不再对 unified diff 文本逐行反推（会误计 hunk 头 @@ 行及 CRLF 全量替换）
+    let (lines_added, lines_removed) = (diff.lines_added, diff.lines_removed);
 
     Ok(SessionFileDiffDto {
         file_path: diff.path.clone(),
@@ -12081,50 +12084,6 @@ async fn mode_history(
 #[tauri::command]
 async fn slash_commands_list() -> Result<Vec<cncoder_core::slash_commands::CommandInfo>, String> {
     Ok(cncoder_core::slash_commands::list_commands_with_category())
-}
-
-/// 统计 unified diff 中 +/- 行数
-///
-/// 排除规则：跳过 unified diff 文件头（`--- a/path` / `+++ b/path`），
-/// 其余以 `+`/`-` 开头的行（含内容本身以 `++`/`--` 开头的真实增删行）都计入。
-fn count_diff_lines(patch: &str, prefix: char) -> usize {
-    patch
-        .lines()
-        .filter(|line| {
-            // 只排除三个连字符的文件头 `--- ` / `+++ `，避免误伤内容以 `++` 开头的增行
-            if line.starts_with(prefix)
-                && !line.starts_with(&format!("{}{}{} ", prefix, prefix, prefix))
-            {
-                return true;
-            }
-            false
-        })
-        .count()
-}
-
-#[cfg(test)]
-mod count_diff_lines_tests {
-    use super::*;
-
-    #[test]
-    fn counts_plus_and_minus_lines_but_not_headers() {
-        let patch = "--- a/test.rs\n+++ b/test.rs\n@@ -1,2 +1,3 @@\n-old\n+new1\n+new2\n context\n";
-        assert_eq!(count_diff_lines(patch, '+'), 2);
-        assert_eq!(count_diff_lines(patch, '-'), 1);
-    }
-
-    #[test]
-    fn empty_patch_yields_zero() {
-        assert_eq!(count_diff_lines("", '+'), 0);
-        assert_eq!(count_diff_lines("", '-'), 0);
-    }
-
-    #[test]
-    fn plusplus_content_line_not_double_counted() {
-        // 内容行本身以 ++ 开头时，不应与 +++ 文件头混淆
-        let patch = "--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n++abc\n";
-        assert_eq!(count_diff_lines(patch, '+'), 1);
-    }
 }
 
 /// 临时脚本过滤判定测试

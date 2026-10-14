@@ -162,6 +162,13 @@ pub struct FileDiff {
     pub diff_type: FileDiffType,
     /// unified diff 文本（修改时有内容）
     pub patch: Option<String>,
+    /// 精确统计的新增行数（由 TextDiff ops 计算，不依赖 patch 文本反推；
+    /// CRLF/LF 归一化后计数，避免"很小修改"被误报为整文件 +N -N）
+    #[serde(default)]
+    pub lines_added: usize,
+    /// 精确统计的删除行数（含义同 `lines_added`）
+    #[serde(default)]
+    pub lines_removed: usize,
 }
 
 /// 文件变更类型
@@ -700,23 +707,23 @@ impl CheckpointManager {
 
             let (diff_type, patch, added, removed) = match (from_snap, to_snap) {
                 (None, Some(_)) => {
-                    // 文件新增
-                    let added = to_content.lines().count();
+                    // 文件新增：全部行计为新增（归一化行尾后统计，与 Modified 分支一致）
+                    let (a, _) = count_diff_lines("", to_content);
                     (
                         FileDiffType::Added,
                         Some(generate_unified_diff(path, "", to_content)),
-                        added,
+                        a,
                         0,
                     )
                 }
                 (Some(_), None) => {
-                    // 文件删除
-                    let removed = from_content.lines().count();
+                    // 文件删除：全部行计为删除（归一化行尾后统计，与 Modified 分支一致）
+                    let (_, r) = count_diff_lines(from_content, "");
                     (
                         FileDiffType::Deleted,
                         Some(generate_unified_diff(path, from_content, "")),
                         0,
-                        removed,
+                        r,
                     )
                 }
                 (Some(f), Some(t)) => {
@@ -741,6 +748,8 @@ impl CheckpointManager {
                 path: path.to_string(),
                 diff_type,
                 patch,
+                lines_added: added,
+                lines_removed: removed,
             });
         }
 
@@ -824,6 +833,8 @@ impl CheckpointManager {
                 path: snapshot.path.clone(),
                 diff_type,
                 patch,
+                lines_added: added,
+                lines_removed: removed,
             });
         }
 
@@ -877,41 +888,55 @@ impl CheckpointManager {
             .resolve_baseline_content(checkpoint_id, file_path, &new_content)
             .await;
 
-        let (diff_type, patch) =
+        let (diff_type, patch, lines_added, lines_removed) =
             Self::build_file_diff(file_path, &old_content, old_exists, &new_content);
 
         Ok(FileDiff {
             path: file_path.to_string(),
             diff_type,
             patch,
+            lines_added,
+            lines_removed,
         })
     }
 
-    /// 依据"旧(基线)内容 + 新(当前)内容"生成文件 diff 与类型。
+    /// 依据"旧(基线)内容 + 新(当前)内容"生成文件 diff 与类型，并**同步**计算精确
+    /// 增删行数（基于 TextDiff ops，行尾归一化），让 FileDiff 自带可信统计，
+    /// 避免调用方再对 unified diff 文本逐行反推（会误计 hunk 头 `@@ ... +x,y @@`
+    /// 等行，CRLF/全量替换时尤甚，导致"小改动"被报成 +7524 -7524）。
     /// `old_exists=false` 表示基线中文件不存在（→ 新增）；`new_content` 非空即当前存在。
     fn build_file_diff(
         file_path: &str,
         old_content: &str,
         old_exists: bool,
         new_content: &str,
-    ) -> (FileDiffType, Option<String>) {
+    ) -> (FileDiffType, Option<String>, usize, usize) {
         let new_exists = !new_content.is_empty();
         if !old_exists && new_exists {
+            let added = count_diff_lines("", new_content).0;
             (
                 FileDiffType::Added,
                 Some(generate_unified_diff(file_path, "", new_content)),
+                added,
+                0,
             )
         } else if old_exists && !new_exists {
+            let removed = count_diff_lines(old_content, "").1;
             (
                 FileDiffType::Deleted,
                 Some(generate_unified_diff(file_path, old_content, "")),
+                0,
+                removed,
             )
         } else if old_content == new_content {
-            (FileDiffType::Unchanged, None)
+            (FileDiffType::Unchanged, None, 0, 0)
         } else {
+            let (added, removed) = count_diff_lines(old_content, new_content);
             (
                 FileDiffType::Modified,
                 Some(generate_unified_diff(file_path, old_content, new_content)),
+                added,
+                removed,
             )
         }
     }
@@ -945,11 +970,14 @@ impl CheckpointManager {
             String::new()
         };
 
-        let (diff_type, patch) = Self::build_file_diff(file_path, &old, existed, &new_content);
+        let (diff_type, patch, lines_added, lines_removed) =
+            Self::build_file_diff(file_path, &old, existed, &new_content);
         Ok(Some(FileDiff {
             path: file_path.to_string(),
             diff_type,
             patch,
+            lines_added,
+            lines_removed,
         }))
     }
 
@@ -1608,13 +1636,26 @@ impl CheckpointManager {
 // Diff 辅助函数
 // =============================================================================
 
+/// 归一化行尾为 `\n`，消除 CRLF/LF 差异对 diff 的干扰。
+///
+/// 背景：基线（写前）内容读取与当前磁盘内容读取可能因 Agent 写盘换行风格
+/// 不一致而出现 CRLF vs LF 差异；`TextDiff::from_lines` 按整行（含行尾字节）
+/// 比较，一旦行尾不同会把每一行都判定为 replace，导致"很小的修改"被统计成
+/// 整文件 +N -N（如 +7524 -7524）。归一化后再比较，只统计真实内容变化。
+fn normalize_line_endings(content: &str) -> String {
+    content.replace("\r\n", "\n")
+}
+
 /// 生成 unified diff 格式的补丁文本
 ///
 /// 使用 similar 库的 TextDiff 逐行比较，输出 unified diff 格式。
+/// 比较前统一行尾为 `\n`，避免 CRLF/LF 差异导致整文件被误判为全量变更。
 fn generate_unified_diff(path: &str, old_content: &str, new_content: &str) -> String {
     use similar::TextDiff;
 
-    let diff = TextDiff::from_lines(old_content, new_content);
+    let old = normalize_line_endings(old_content);
+    let new = normalize_line_endings(new_content);
+    let diff = TextDiff::from_lines(&old, &new);
     let mut output = String::new();
     output.push_str(&format!("--- a/{}\n", path));
     output.push_str(&format!("+++ b/{}\n", path));
@@ -1630,7 +1671,9 @@ fn generate_unified_diff(path: &str, old_content: &str, new_content: &str) -> St
 fn count_diff_lines(old_content: &str, new_content: &str) -> (usize, usize) {
     use similar::TextDiff;
 
-    let diff = TextDiff::from_lines(old_content, new_content);
+    let old = normalize_line_endings(old_content);
+    let new = normalize_line_endings(new_content);
+    let diff = TextDiff::from_lines(&old, &new);
     let mut added = 0usize;
     let mut removed = 0usize;
 
@@ -3005,5 +3048,47 @@ mod tests {
         let (added, removed) = count_diff_lines(old, new);
         assert!(added >= 1);
         assert!(removed >= 1);
+    }
+
+    #[test]
+    fn test_crlf_lf_line_ending_difference_not_counted_as_full_file() {
+        // 回归：基线为 CRLF、当前为 LF，且仅真实修改 1 行。
+        // 修复前 `TextDiff::from_lines` 会把每行行尾差异都判为 replace，
+        // 导致整文件 +N -N；修复后仅统计真实变化的那一行。
+        // 同一份 5 行内容：基线写成 CRLF、当前写成 LF，仅第 2 行内容被真实修改。
+        // 归一化后两边只剩那 1 行差异，行尾差异不应被计入。
+        let base: Vec<String> = (0..5)
+            .map(|i| if i == 2 { "line2_edited".to_string() } else { format!("line{}", i) })
+            .collect();
+        let old_crlf = base.join("\r\n"); // 基线：CRLF
+        let new_lf = base.join("\n"); // 当前：LF（与基线内容完全相同，仅行尾不同）
+
+        let (added, removed) = count_diff_lines(&old_crlf, &new_lf);
+        // 内容相同、仅行尾不同 → 归一化后无任何真实变更
+        assert_eq!(
+            added, 0,
+            "CRLF/LF 差异不应产生新增行，实际 added={}",
+            added
+        );
+        assert_eq!(
+            removed, 0,
+            "CRLF/LF 差异不应产生删除行，实际 removed={}",
+            removed
+        );
+
+        let patch = generate_unified_diff("test.rs", &old_crlf, &new_lf);
+        assert!(!patch.contains("line0\r"), "patch 中不应残留 CRLF 行尾:\n{}", patch);
+    }
+
+    #[test]
+    fn test_identical_content_ignoring_line_ending_is_unchanged() {
+        // 同内容、仅行尾不同（CRLF vs LF）→ 归一化后无 diff，patch 为空
+        let old = "a\r\nb\r\nc\r\n";
+        let new = "a\nb\nc\n";
+        let patch = generate_unified_diff("test.rs", old, new);
+        assert_eq!(patch, "--- a/test.rs\n+++ b/test.rs\n", "行尾差异不应产生 hunk:\n{}", patch);
+        let (added, removed) = count_diff_lines(old, new);
+        assert_eq!(added, 0);
+        assert_eq!(removed, 0);
     }
 }

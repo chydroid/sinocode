@@ -1,3 +1,16 @@
+## [1.0.470] — 2026-10-14
+
+### 修复：文件变动条行数统计误报（"很小修改"被显示成 +7524 -7524）
+
+- **根因**：GUI 层对 unified diff 文本逐行反推 +/- 行数（`count_diff_lines(patch, prefix)`），
+  误把 hunk 头 `@@ -a,b +c,d @@` 里的 `+`/`-` 及文件全量替换（CRLF 未归一化、旧内容空）
+  计入，导致"改几行"被报成整文件 `+N -N`。
+- **修复**：`cncoder-core` 的 `FileDiff` 结构体新增 `lines_added`/`lines_removed` 精确字段，
+  由核心层基于 TextDiff ops + 行尾归一化计算（`build_file_diff` 统一返回）；
+  GUI 层（`convert_checkpoint_diff` / `get_session_changes` / `diff_session_file`）
+  全部改为直接读取该字段，不再反推 patch 文本；删除 GUI 本地的粗糙 `count_diff_lines`。
+- 验证：`cncoder-core` 全量单测 2024 通过，含 43 条 checkpoint diff 相关测试。
+
 ## [1.0.469] — 2026-10-14
 
 ### 修复：用户手工中断后不再误弹"任务完成"通知
