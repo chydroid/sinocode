@@ -67,10 +67,10 @@ $tag   = "v$Version"
 # token：优先环境变量 GITEE_PAT，回退历史 CHY 文件
 $token = [Environment]::GetEnvironmentVariable("GITEE_PAT")
 if (-not $token) {
-  $tf = "C:\Users\CHY\.gitee_token"
+  $tf = "C:\Users\CY\.gitee_token"
   if (Test-Path $tf) { $token = (Get-Content $tf -Raw).Trim() }
 }
-if (-not $token -and -not $WhatIf) { Die "缺少 Gitee token：设置环境变量 GITEE_PAT 或创建 C:\Users\CHY\.gitee_token" }
+if (-not $token -and -not $WhatIf) { Die "缺少 Gitee token：设置环境变量 GITEE_PAT 或创建 C:\Users\CY\.gitee_token" }
 if ($token) { $token = $token.Trim() }
 
 # 产物路径（GNU 工具链独立 target 目录）
