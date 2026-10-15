@@ -1,3 +1,38 @@
+## [1.0.473] — 2026-10-15
+
+### 修复：子代理"派发话术"被网关截断后仍被当最终回复（任务零产出静默完成）
+
+- **背景**（会话 `session_202610142017044380000` 实证）：模型在 `reasoning_content` 里
+  已完整规划好 4 个子代理的任务分工，正文只写到引子的冒号就被掐断——
+  「…按关注点切分（前端架构 / Rust 后端 / 工程化与测试 / 性能与体验），互不重叠：」
+  `tool_calls` 一个都没流出来，任务却直接 `Completed`；用户连发三次
+  「你再派出若干个子代理」才勉强推进。
+- **根因**：z-ai 系网关（glm 系模型）的 SSE 流**从不发送 `finish_reason`**（该会话
+  106 轮推理全部为 `None`），且会在模型刚要发出工具调用的瞬间"干净地"关闭流。
+  于是 `collect_stream` 的 `stream_interrupted` 哨兵（只在 `Err` 分支设置）不触发，
+  `classify_assistant_step` 对 `finish_reason=None` 又无任何防御，第 8 步落到 `Final`。
+  v1.0.471 新增的 `looks_like_task_intent` 短语表按**开头**匹配，捕不到
+  「好，这次按…」这类以语气词起头的过渡话术（历史会话另有两例同类截断）。
+- **修复 1**（`crates/cncoder-core/src/agent.rs`，`collect_stream`）：流循环**干净结束**后，
+  若 `finish_reason.is_none()`、本轮无工具调用、且正文以**延续性标点**
+  （`：`/`:`/`，`/`,`/`、`）结尾，则补 `Some("stream_interrupted")` 哨兵并推 `Warning`
+  事件——正常完成的回复不会以这些标点收尾，命中即说明模型正要往下写就被掐断。
+  有意排除：本轮已收到工具调用的（那句「…如下：」后面确实跟着结构化调用，误判会把
+  整批合法调用按「截断批次一律不执行」过滤掉，反而毁掉正常流程）、`rule_trigger`
+  命中的 break（由 step_infer 注入提醒后重试）、用户取消（应保留已生成内容收尾）。
+- **修复 2**（同文件，`classify_assistant_step` 新增第 6.5 步 + 共用判据
+  `content_ends_mid_sentence`）：作为上游哨兵缺失时的下游兜底——`finish_reason=None`
+  且正文以延续性标点收尾即判 `ThinkOnly` 走有界续写（最多 6 次重试），不再落 `Final`；
+  provider 明确给出 `stop` 时仍信任协议字段，不按内容形态干预。
+- 有界性：误判（最终回复恰以冒号结尾等罕见情形）最多触发 3 次自动续写 / 6 次
+  ThinkOnly 重试后正常收尾，不会死循环。
+- 验证：新增单测 `test_content_ends_mid_sentence`、
+  `test_classify_finish_reason_none_with_trailing_colon_is_not_final`（含"正常句号收尾
+  仍判 Final"与"provider 声明 stop 时不干预"的反例）、端到端
+  `test_collect_stream_marks_interrupted_on_clean_end_without_finish_reason`（mock 流驱动
+  `collect_stream`，同时锁定"句号收尾不补哨兵"与"本轮已有工具调用不补哨兵"两条反例）；
+  `cargo test -p cncoder-core --lib` 2028 通过 0 失败。
+
 ## [1.0.472] — 2026-10-15
 
 ### 修复：发布脚本 token 回退路径笔误（CHY → CY）

@@ -13554,6 +13554,29 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             return StepClassification::ThinkOnly;
         }
 
+        // 6.5 v1.0.473 安全网：finish_reason 缺失（None）+ 正文以延续性标点
+        //     （冒号/逗号/顿号）结尾 → 判为被截断，复用 ThinkOnly 续写路径。
+        //     背景见 collect_stream 内的 v1.0.473 注释：z-ai 系网关的流失从不
+        //     携带 finish_reason，截断与正常结束同为 None；上游已按「None +
+        //     延续标点 + 无工具调用」补了 stream_interrupted 哨兵（第 6 步拦截），
+        //     这里兜底覆盖上游标记缺失的残余路径（非流式收集、其它调用方直接
+        //     传入 finish_reason=None 的场景），避免半截话再次被当最终回复收尾。
+        if finish_reason.is_none() && Self::content_ends_mid_sentence(content_trimmed) {
+            warn!(
+                "finish_reason 缺失且正文以延续性标点结尾，判为输出被截断（需续写）而非最终回复；\
+                 content 尾部 80 字符：{:?}",
+                content_trimmed
+                    .chars()
+                    .rev()
+                    .take(80)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+            );
+            return StepClassification::ThinkOnly;
+        }
+
         // 7. v1.0.468 安全网（收口兜底）：走到这里说明内容非空、非截断、
         //    非任务意图叙述，按理是正常最终回复。但若正文里仍残留未解析的
         //    工具调用标记（<invoke>/<parameter>/<function_calls>/<tool_use> 等），
@@ -21063,6 +21086,49 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             }
         }
 
+        // ── v1.0.473：流"干净结束"却从未收到 finish_reason 的截断识别 ──
+        //
+        // 会话实证（session_202610142017044380000）：z-ai 系网关的 SSE 流
+        // **从不携带 finish_reason**（该会话 106 轮推理全部为 None），且会在
+        // 模型写完引子、正要发出工具调用的瞬间掐断流——正文止于
+        // 「…互不重叠：」，工具调用一个都没流出来。
+        //
+        // 因为结束是"干净"的（无 Err、无 idle 超时），既有的 stream_interrupted
+        // 哨兵（只在 Err 分支设置）不触发；下游 classify_assistant_step 对
+        // finish_reason=None 也无任何防御 → 半截话被当作最终回复 → 任务带着
+        // "现在并行派发 N 个子代理："这句口头话术静默 Completed（用户不得不
+        // 手动催三次「你再派出若干个子代理」）。
+        //
+        // 判据：**从未收到 finish_reason** + 正文以延续性标点（冒号/逗号/顿号）
+        // 结尾。正常完成的回复不会以这些标点收尾，命中即判定为输出被截断，
+        // 补 stream_interrupted 哨兵 → 下游走「自动续写 / ThinkOnly 重试」，
+        // 而不是收尾 Done。
+        //
+        // 排除三种"不应判为截断"的情形：
+        // - rule_trigger：流规则命中，由 step_infer 注入提醒后重试（非截断）；
+        // - 用户取消：应当保留已生成内容直接收尾，不算任务被截断；
+        // - 本轮已收到工具调用：那句「…如下：」后面确实跟着结构化调用，
+        //   本轮是正常 Continue；若在此判截断会把整批合法工具调用按
+        //   「截断批次一律不执行」过滤掉（filter_truncated_tool_calls），
+        //   反而毁掉正常流程。
+        if finish_reason.is_none()
+            && rule_trigger.is_none()
+            && !self.cancellation_token.is_cancelled()
+            && tool_calls_map.is_empty()
+            && Self::content_ends_mid_sentence(&content)
+        {
+            finish_reason = Some("stream_interrupted".to_string());
+            let msg = "流式响应结束但未收到 finish_reason，且正文以延续性标点结尾（疑似被网关截断），本次输出按不完整处理".to_string();
+            warn!("{}", msg);
+            if self
+                .event_tx
+                .try_send(AgentStreamEvent::Warning(msg))
+                .is_err()
+            {
+                tracing::trace!("截断判定 Warning 事件因通道满被丢弃");
+            }
+        }
+
         // 流结束/中断，冲刷残留的思考缓冲（保证最后一段思考内容不丢失）
         flush_thinking(&mut thinking_buffer, &mut last_thinking_flush);
 
@@ -21249,6 +21315,22 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         }
 
         Ok(content)
+    }
+
+    /// 判断正文是否以「延续性标点」结尾——冒号/逗号/顿号后面必然还有内容。
+    ///
+    /// v1.0.473 新增：z-ai 系网关的流从不发送 finish_reason，截断与正常结束
+    /// 都表现为 None，无法用协议字段判别；只能改用内容形态判据。
+    /// 正常完成的最终回复不会以这些标点收尾，命中即说明模型刚要往下写
+    /// （典型形态：「现在并行派发 4 个子代理，互不重叠：」）就被掐断了。
+    ///
+    /// 采纳的标点严格限定为强延续性字符（中英文冒号/逗号/顿号），
+    /// 有意不含句号、问号、感叹号、分号等收尾或半收尾标点，控制误判率。
+    fn content_ends_mid_sentence(content: &str) -> bool {
+        matches!(
+            content.trim_end().chars().next_back(),
+            Some('：' | ':' | '，' | ',' | '、')
+        )
     }
 
     /// 判断 finish_reason 是否表示响应被截断（借鉴 jcode `should_continue_after_stop_reason`）
@@ -29593,6 +29675,177 @@ mod tests {
         assert!(!AgentLoop::is_truncated_finish_reason(&Some(
             "stop".to_string()
         )));
+    }
+
+    /// 回归测试：v1.0.473 「延续性标点收尾」判定
+    ///
+    /// 会话实证 session_202610142017044380000：z-ai 系网关的流从不携带
+    /// finish_reason，且会在模型写完引子的瞬间掐断流（正文止于「互不重叠：」）。
+    /// 该判据是这种"干净截断"唯一的可判信号——正常完成的回复不会以
+    /// 冒号/逗号/顿号收尾。
+    #[test]
+    fn test_content_ends_mid_sentence() {
+        // 典型截断形态（真实会话原文）
+        assert!(AgentLoop::content_ends_mid_sentence(
+            "好，这次按「提升空间」维度并行派发 4 个子代理，按关注点切分（前端架构 / Rust 后端 / 工程化与测试 / 性能与体验），互不重叠："
+        ));
+        assert!(AgentLoop::content_ends_mid_sentence(
+            "现在并行派发 4 个审查任务，互不重叠覆盖全项目："
+        ));
+        // 行尾空白不应干扰判定
+        assert!(AgentLoop::content_ends_mid_sentence(
+            "即将执行以下命令：\n\n  "
+        ));
+        // 英文标点同样命中
+        assert!(AgentLoop::content_ends_mid_sentence(
+            "Let me run the tests,"
+        ));
+        assert!(AgentLoop::content_ends_mid_sentence("First step:"));
+
+        // 正常收尾不应命中
+        assert!(!AgentLoop::content_ends_mid_sentence(
+            "任务已完成，全部测试通过。"
+        ));
+        assert!(!AgentLoop::content_ends_mid_sentence("修好了！"));
+        assert!(!AgentLoop::content_ends_mid_sentence("已完成"));
+        assert!(!AgentLoop::content_ends_mid_sentence(""));
+    }
+
+    /// 回归测试：v1.0.473 finish_reason 缺失 + 延续标点结尾不得判为 Final
+    ///
+    /// 复现用户报告的场景：助手连着三轮只输出「好，现在派发 4 个子代理…：」
+    /// 这类口头话术（tool_calls 为空、finish_reason 为 None），旧逻辑第 8 步
+    /// 落到 Final → Done → 会话 Completed，任务实际零产出。
+    #[test]
+    fn test_classify_finish_reason_none_with_trailing_colon_is_not_final() {
+        let provider = MockProvider::new_with_text_response("test");
+        let agent = create_test_agent(provider);
+
+        // 真实事故正文（消息 28 原文），finish_reason 为 None
+        let truncated = "好，这次按「提升空间」维度并行派发 4 个子代理，按关注点切分（前端架构 / Rust 后端 / 工程化与测试 / 性能与体验），互不重叠：";
+        let cls = agent.classify_assistant_step(&[], truncated, &None);
+        assert_eq!(
+            cls,
+            StepClassification::ThinkOnly,
+            "finish_reason=None 且正文以冒号收尾，应判为需续写而非最终回复"
+        );
+
+        // 消息 26 原文（以「好，」开头，looks_like_task_intent 前缀表覆盖不到）
+        let truncated2 = "好，现在派发 4 个并行审查子代理，按模块互不重叠切分，重点包括上次 6 项修复的回归验证：";
+        assert_eq!(
+            agent.classify_assistant_step(&[], truncated2, &None),
+            StepClassification::ThinkOnly
+        );
+
+        // 正常最终回复（句号收尾）仍应放行为 Final，不引入误判
+        assert_eq!(
+            agent.classify_assistant_step(&[], "全部修复已完成，测试全绿。", &None),
+            StepClassification::Final
+        );
+
+        // provider 明确声明 stop 时信任协议字段，不按内容形态干预
+        assert_eq!(
+            agent.classify_assistant_step(&[], "以下为最终结论：", &Some("stop".to_string())),
+            StepClassification::Final
+        );
+    }
+
+    /// 端到端回归：v1.0.473 `collect_stream` 的截断哨兵（修复项 1）
+    ///
+    /// 构造一个"网络正常、从不发 finish_reason、正文写到冒号就结束"的流
+    /// （复刻 z-ai 网关在 `session_202610142017044380000` 的行为），断言收集层
+    /// 补上 `stream_interrupted` 哨兵——下游 `is_truncated_finish_reason` 据此
+    /// 走自动续写而不是收尾 Done。同时锁定两条不得误伤的路径：正常句号收尾、
+    /// 本轮已带工具调用（后者误判会把整批合法调用当截断批次过滤掉）。
+    #[tokio::test]
+    async fn test_collect_stream_marks_interrupted_on_clean_end_without_finish_reason() {
+        use cncoder_models::error::ModelError;
+
+        fn text_chunk(content: &str, finish_reason: Option<&str>) -> ChatStreamChunk {
+            ChatStreamChunk {
+                id: "chunk-1".to_string(),
+                model: "mock-model".to_string(),
+                choices: vec![cncoder_models::types::StreamChoice {
+                    index: 0,
+                    delta: cncoder_models::types::DeltaMessage {
+                        content: Some(content.to_string()),
+                        tool_calls: None,
+                        thinking: None,
+                        reasoning_content: None,
+                    },
+                    finish_reason: finish_reason.map(str::to_string),
+                }],
+                usage: None,
+            }
+        }
+
+        fn tool_call_chunk() -> ChatStreamChunk {
+            ChatStreamChunk {
+                id: "chunk-2".to_string(),
+                model: "mock-model".to_string(),
+                choices: vec![cncoder_models::types::StreamChoice {
+                    index: 0,
+                    delta: cncoder_models::types::DeltaMessage {
+                        content: None,
+                        tool_calls: Some(vec![cncoder_models::types::ToolCallDelta {
+                            index: 0,
+                            id: Some("call_1".to_string()),
+                            name: Some("read_file".to_string()),
+                            arguments: Some("{\"path\":\"src/lib.rs\"}".to_string()),
+                        }]),
+                        thinking: None,
+                        reasoning_content: None,
+                    },
+                    finish_reason: None,
+                }],
+                usage: None,
+            }
+        }
+
+        type TestStream =
+            Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>;
+
+        let provider = MockProvider::new_with_text_response("test");
+        let mut agent = create_test_agent(provider);
+
+        // 事故形态正文（真实会话原文，止于冒号）
+        let truncated_text = "好，这次按「提升空间」维度并行派发 4 个子代理，互不重叠：";
+
+        // ① 事故形态：正文止于冒号，流"干净"结束且全程无 finish_reason
+        let stream: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(
+            text_chunk(truncated_text, None),
+        )]));
+        let (content, tool_calls, _usage, _rule, finish_reason) =
+            agent.collect_stream(stream).await.expect("流收集应成功");
+        assert_eq!(content, truncated_text);
+        assert!(tool_calls.is_empty());
+        assert_eq!(
+            finish_reason.as_deref(),
+            Some("stream_interrupted"),
+            "干净结束 + 无 finish_reason + 延续标点收尾应补截断哨兵"
+        );
+        assert!(AgentLoop::is_truncated_finish_reason(&finish_reason));
+
+        // ② 正常收尾（句号）不得被补哨兵
+        let stream2: TestStream = Box::new(futures::stream::iter(vec![Ok::<_, ModelError>(
+            text_chunk("全部修复已完成，测试全绿。", None),
+        )]));
+        let (_content, _tool_calls, _usage, _rule, finish_reason2) =
+            agent.collect_stream(stream2).await.expect("流收集应成功");
+        assert_eq!(finish_reason2, None, "正常句号收尾不应被误判为截断");
+
+        // ③ 本轮已收到工具调用：那句「…如下：」后面确实跟着结构化调用，不得补哨兵
+        let stream3: TestStream = Box::new(futures::stream::iter(vec![
+            Ok::<_, ModelError>(text_chunk("现在读取入口文件：", None)),
+            Ok::<_, ModelError>(tool_call_chunk()),
+        ]));
+        let (_content, tool_calls3, _usage, _rule, finish_reason3) =
+            agent.collect_stream(stream3).await.expect("流收集应成功");
+        assert_eq!(tool_calls3.len(), 1, "工具调用应被正常收集");
+        assert_eq!(
+            finish_reason3, None,
+            "本轮已有工具调用，不应按截断处理（否则整批调用会被过滤掉）"
+        );
     }
 
     /// 测试 Checkpoint Rebuild 增强版的 generate_progress_summary 包含任务树状态
