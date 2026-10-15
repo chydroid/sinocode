@@ -1,3 +1,35 @@
+## [1.0.471] — 2026-10-15
+
+### 修复：子代理"口头承诺派发但未真正调用工具"导致任务静默终止
+
+- **背景**（会话 2026-10-04 实证）：模型在 `reasoning_content` 中已规划好子代理任务，
+  但正文只输出一句"现在并行派发 N 个子代理…"的过渡话就结束本轮，`tool_calls` 为空，
+  被 `classify_assistant_step` 判为 `Final` 静默终止任务；若发生在上下文压缩之后，
+  折叠摘要里"子代理超时/回填"的历史叙述还会被模型泛化成"别再派子代理"，
+  使后续轮次只复述旧结论而不实际调用 `run_subagents_parallel`。
+- **修复 1**（`crates/cncoder-core/src/agent.rs`）：`looks_like_task_intent` 短语表
+  新增 15 个短语（"现在/接下来/随后/马上/稍后/即将/派发"及英文 "now i"、"next i"、
+  "then i"、"dispatch"、"about to"、"let's" 等），覆盖"现在并行派发…"类过渡句；
+  该类语句若伴随空 `tool_calls`，将被正确判为 `TextToolCall` 触发重试而非静默 `Final`。
+- **修复 2**（`crates/cncoder-core/src/context.rs`）：`snip_compact_if_needed` 折叠
+  摘要头部新增一行 `[子代理派发状态: ...]` 声明——统计折叠范围内
+  `run_subagents_parallel` 的调用次数，为 0 时明确写"从未派发，若需并行探索须重新
+  实际派发"，>0 时写"曾派发 N 次，已回填结论可复用，新探索须重新派发"，消除
+  "结果已拿到、别再碰"的误导。
+- 验证：`cargo check -p cncoder-core` 通过；新增单测
+  `test_looks_like_task_intent_dispatch_promises`、现有 `subagent_batch`（5 条）、
+  `snip_compact`（2 条）测试均通过。
+
+### 修复：GUI 自更新批处理脚本中 `%VERSION%` 重定向的批处理解析坑
+
+- `gui/src-tauri/src/update.rs`（NSIS 脚本模板）：`echo %VERSION%> "file"` 在批处理
+  中因 `%` 与 `>` 紧邻被误解析，改为 `echo %VERSION% > "file"`（补空格）修复
+  `update_success.json` 写入。
+
+### 杂项
+
+- `.gitignore`：排除 `tests/session_*.json`（历史会话 dump，不入库）。
+
 ## [1.0.470] — 2026-10-14
 
 ### 修复：文件变动条行数统计误报（"很小修改"被显示成 +7524 -7524）

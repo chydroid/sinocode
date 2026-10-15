@@ -15,7 +15,7 @@ import urllib.request
 
 TOK = os.environ.get("GITEE_PAT", "").strip()
 API = "https://gitee.com/api/v5/repos/chydroid/cncoder"
-ROOT = r"E:\develop\cncoder"
+ROOT = r"D:\develop\cncoder"
 
 
 def default_tag() -> str:

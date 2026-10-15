@@ -15744,13 +15744,36 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             "首先我",
             "让我先",
             "我需要先",
+            // v1.0.495：覆盖"现在/接下来"类过渡句——模型常以"现在并行派发 N 个子代理…"
+            // 之类开头做工具调用前的过渡；若该轮 tool_calls 为空（生成断裂），旧短语
+            // 表不匹配此模式，导致 classify_assistant_step 判为 Final 静默终止。
+            "现在",
+            "我现在",
+            "接下来",
+            "随后",
+            "马上",
+            "稍后",
+            "即将",
+            "派发",
             "let me",
             "i need to",
             "i will ",
             "i'll ",
             "i'm going to",
+            "i'm about to",
+            "i am about to",
             "first, let me",
             "i should",
+            "now, ",
+            "now i",
+            "next, ",
+            "next i",
+            "then, ",
+            "then i",
+            "about to",
+            "dispatch",
+            "i'll dispatch",
+            "let's ",
         ]
         .iter()
         .any(|s| content_lower.starts_with(s));
@@ -29181,6 +29204,50 @@ mod tests {
             "以上就是本次修改的全部内容"
         ));
         assert!(!AgentLoop::starts_with_task_intent(""));
+    }
+
+    /// 回归测试：v1.0.495 派发承诺类过渡句的识别
+    ///
+    /// 背景：模型常在工具调用前输出一段「现在并行派发 N 个子代理…」的过渡句。
+    /// 若该轮 tool_calls 为空（生成断裂），旧 `looks_like_task_intent` 短语表不
+    /// 匹配「现在/派发」类开头，导致 `classify_assistant_step` 判为 Final 静默
+    /// 终止任务。本测试验证新增短语覆盖以下典型场景，同时不误伤正常最终回复。
+    #[test]
+    fn test_looks_like_task_intent_dispatch_promises() {
+        // 中文：派发类承诺
+        assert!(AgentLoop::looks_like_task_intent(
+            "现在并行派发 4 个审查任务："
+        ));
+        assert!(AgentLoop::looks_like_task_intent(
+            "接下来派发 3 个子代理分别探索 A/B/C 模块"
+        ));
+        assert!(AgentLoop::looks_like_task_intent("派发任务 1："));
+        assert!(AgentLoop::looks_like_task_intent("我现在开始读取日志"));
+
+        // 中文：「现在/随后/马上/即将」过渡句
+        assert!(AgentLoop::looks_like_task_intent("现在让我查看 run() 的终止逻辑"));
+        assert!(AgentLoop::looks_like_task_intent("随后检查折叠摘要生成处"));
+        assert!(AgentLoop::looks_like_task_intent("马上运行编译验证"));
+
+        // 英文：dispatch / about-to 类承诺
+        assert!(AgentLoop::looks_like_task_intent("Dispatching 3 subagents in parallel"));
+        assert!(AgentLoop::looks_like_task_intent(
+            "I'm about to call run_subagents_parallel with 4 tasks"
+        ));
+        assert!(AgentLoop::looks_like_task_intent("Now, let me read the key code"));
+        assert!(AgentLoop::looks_like_task_intent("Next, I will verify the fix"));
+
+        // 正常最终回复仍不应误判（保持原有行为）
+        assert!(!AgentLoop::looks_like_task_intent(
+            "任务完成，已修复所有问题"
+        ));
+        assert!(!AgentLoop::looks_like_task_intent(
+            "以上就是本次修改的全部内容"
+        ));
+        // 超过 500 字符的长篇总结不应命中（原有 500 字符上限约束）
+        let long_summary = format!("{}\n{}", "完成。", "详细解释".repeat(80));
+        assert!(long_summary.len() > 500);
+        assert!(!AgentLoop::looks_like_task_intent(&long_summary));
     }
 
     /// 回归测试：任务中途陷入重复的输出去重后不应被放行为最终回复

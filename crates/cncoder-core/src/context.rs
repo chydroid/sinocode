@@ -3831,6 +3831,22 @@ impl ContextManager {
         const COLLAPSE_FINDINGS_CAP: usize = 2000; // 结论清单总字符上限
         const COLLAPSE_KEEP_TEXT_CAP: usize = 900; // 每条在折叠摘要中保留的最大字符数
 
+        // v1.0.495：子代理派发状态统计——必须在 `for msg in middle_msgs` 所有权转移循环
+        // 之前完成（middle_msgs 会被 move），供下方折叠摘要头部引用。
+        // 统计口径：middle_msgs 中 tool_call 名为 run_subagents_parallel 的 assistant
+        // 消息数。为 0 说明折叠范围内从未实际派发子代理；>0 说明曾派发（不区分是否
+        // 成功回填）。该值是稳定整数（对固定折叠区间而言不随每轮新增消息变化），
+        // 写入摘要不破坏前缀缓存安全性。
+        let folded_subagent_calls = middle_msgs
+            .iter()
+            .filter(|m| {
+                m.role == "assistant"
+                    && m.tool_calls.as_ref().is_some_and(|tcs| {
+                        tcs.iter().any(|tc| tc.function.name == "run_subagents_parallel")
+                    })
+            })
+            .count();
+
         for msg in middle_msgs {
             match msg.role.as_str() {
                 "user" => {
@@ -4014,6 +4030,22 @@ impl ContextManager {
             // 改用定性的「已折叠」表述：信息量不减，字节跨轮稳定。
             let mut summary =
                 String::from("[历史消息摘要: 中段消息已折叠, 保留关键结论与最近进展]");
+            // v1.0.495：子代理派发状态声明——折叠摘要里若混杂了「子代理超时/轮询/回填」
+            // 之类的历史叙述，模型容易泛化成「子代理结果已拿到、别再派」，从而在后续
+            // 需要派发时只口头复述旧结论而不实际调用 run_subagents_parallel（会话
+            // 2026-10-04 实测缺陷）。这里在摘要头部做一次明确的「派发状态」声明。
+            // 统计量 folded_subagent_calls 已在 `for msg in middle_msgs` 所有权转移
+            // 循环之前计算好（避免 E0382 borrow of moved value），此处直接引用。
+            match folded_subagent_calls {
+                0 => summary.push_str(
+                    "\n[子代理派发状态: 折叠范围内从未调用 run_subagents_parallel。若后续任务需要并行探索，须重新实际派发，不要假定子代理结果已拿到。]",
+                ),
+                n => summary.push_str(
+                    &format!(
+                        "\n[子代理派发状态: 折叠范围内曾调用 run_subagents_parallel 共 {n} 次。已回填的结论可复用；若需新的并行探索，须重新实际派发，不要假定此前的结果仍有效。]",
+                    ),
+                ),
+            }
             // "失忆"修复：折叠时保留用户指令与助手方案/进展，防止后续轮次丢失任务上下文
             // 恰好一条（first==last）时不重复输出
             let mut pushed_cap = |label: &str, text: &str| {

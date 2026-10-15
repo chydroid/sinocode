@@ -687,7 +687,7 @@ if %NSIS_EXIT%==0 if not "!AFTER!"=="missing" if not "!AFTER!"=="!BEFORE!" set "
 
 if "!OK!"=="1" (
   start "" "%LAUNCH%"
-  echo %VERSION%> "%INSTALL_DIR%\update_success.json"
+  echo %VERSION% > "%INSTALL_DIR%\update_success.json"
   del /q "%INSTALL_DIR%\update_pending.json" >nul 2>&1
   echo [%date% %time%] [5] SUCCESS - new version started >> "%LOG%"
 ) else (
