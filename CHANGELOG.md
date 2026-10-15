@@ -57,6 +57,12 @@
 - 新增回归测试：摘要 3 项（无结构单行 / 多行 / 段落式）、跨迭代轮询去重 2 项
   （含「只有运行秒数变化仍须抑制」与「k/N 变化必须放行」）、落盘账本文案 2 项、
   `SubagentResult` 序列化往返 1 项。
+- 发版工具链修复：`scripts/build.ps1` 原先硬编码 `target\release\bundle\nsis`，
+  而 `.cargo\config.toml` 的 `[build] target = "x86_64-pc-windows-gnu"` 会让产物
+  落在 `target\<triple>\release\` —— 包已成功打出却在校验处报「未找到预期文件」并
+  exit 1（本次发版实际踩中）。现按 `[build].target` 与 `CARGO_TARGET_DIR` 逐个
+  候选目录定位，`pack_cli_zip.py` / `gitee_release.py` / `verify_release.py` 同步改用
+  同一解析逻辑（此前会让附件「明明存在却被 SKIP」）。
 - 验证：`cargo test -p sinocode-core` 2035 + 59 + 13 + 5 全通过 0 失败；
   `cargo check --workspace` 无错误。
 

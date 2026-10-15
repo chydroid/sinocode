@@ -19,6 +19,40 @@ API = "https://gitee.com/api/v5/repos/chydroid/sinocode"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
 
+def _build_triple() -> str:
+    """读 .cargo/config.toml 的 [build].target（设了三元组则产物多一层子目录）。"""
+    cfg = os.path.join(ROOT, ".cargo", "config.toml")
+    if not os.path.isfile(cfg):
+        return ""
+    text = open(cfg, encoding="utf-8").read()
+    m = re.search(r'(?m)^\s*target\s*=\s*"([^"]+)"', text)
+    return m.group(1) if m else ""
+
+
+def find_artifact(rel: str):
+    """在候选 target 根目录下定位构建产物（rel 形如 "bundle/nsis/x.exe"）。
+
+    target 根目录本身也会变（CARGO_TARGET_DIR 被外部脚本覆盖时，
+    本仓库历史用过 target-gnu-cli / target-gnu-gui）。
+    """
+    triple = _build_triple()
+    roots = []
+    env_dir = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_dir:
+        roots.append(env_dir if os.path.isabs(env_dir) else os.path.join(ROOT, env_dir))
+    roots += [os.path.join(ROOT, n) for n in ("target", "target-gnu-cli", "target-gnu-gui")]
+    seen = set()
+    for root in roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        for prefix in ([triple] if triple else []) + [""]:
+            p = os.path.join(root, prefix, "release", rel)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
 def default_tag() -> str:
     """从根 Cargo.toml 的 [workspace.package] version 推导 tag。
 
@@ -72,9 +106,15 @@ for name in expected:
         print(f"  MISSING on remote: {name}")
         all_ok = False
         continue
-    local = os.path.join(
-        ROOT, "target/release/bundle/nsis", name
-    ) if name.endswith(".exe") else os.path.join(ROOT, name)
+    local = (
+        find_artifact(os.path.join("bundle", "nsis", name))
+        if name.endswith(".exe")
+        else os.path.join(ROOT, name)
+    )
+    if not local or not os.path.isfile(local):
+        print(f"  MISSING locally: {name}")
+        all_ok = False
+        continue
     local_size = os.path.getsize(local)
     local_hash = sha256(local)
 

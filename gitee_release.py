@@ -58,17 +58,52 @@ def _default_tag() -> str:
 
 TAG = sys.argv[1] if len(sys.argv) > 1 else _default_tag()
 
+
+def _build_triple() -> str:
+    """读 .cargo/config.toml 的 [build].target（设了三元组则产物多一层子目录）。"""
+    import re
+
+    cfg = os.path.join(ROOT, ".cargo", "config.toml")
+    if not os.path.isfile(cfg):
+        return ""
+    text = open(cfg, encoding="utf-8").read()
+    m = re.search(r'(?m)^\s*target\s*=\s*"([^"]+)"', text)
+    return m.group(1) if m else ""
+
+
+def find_artifact(rel: str):
+    """在候选 target 根目录下定位构建产物（rel 形如 "bundle/nsis/x.exe"）。
+
+    target 根目录本身也会变（CARGO_TARGET_DIR 被外部脚本覆盖时，
+    本仓库历史用过 target-gnu-cli / target-gnu-gui）。原先硬编码
+    target/release/... 会让附件「明明存在却被 SKIP」。
+    """
+    triple = _build_triple()
+    roots = []
+    env_dir = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_dir:
+        roots.append(env_dir if os.path.isabs(env_dir) else os.path.join(ROOT, env_dir))
+    roots += [os.path.join(ROOT, n) for n in ("target", "target-gnu-cli", "target-gnu-gui")]
+    seen = set()
+    for root in roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        for prefix in ([triple] if triple else []) + [""]:
+            p = os.path.join(root, prefix, "release", rel)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
 # 附件：<本地路径, 上传文件名>
+SETUP_NAME = f"SinoCode_{TAG.lstrip('v')}_x64-setup.exe"
+CLI_NAME = f"SinoCode_CLI_{TAG.lstrip('v')}_x64.zip"
 ASSETS = [
-    (
-        os.path.join(ROOT, "target", "release", "bundle", "nsis",
-                     f"SinoCode_{TAG.lstrip('v')}_x64-setup.exe"),
-        f"SinoCode_{TAG.lstrip('v')}_x64-setup.exe",
-    ),
-    (
-        os.path.join(ROOT, f"SinoCode_CLI_{TAG.lstrip('v')}_x64.zip"),
-        f"SinoCode_CLI_{TAG.lstrip('v')}_x64.zip",
-    ),
+    (find_artifact(os.path.join("bundle", "nsis", SETUP_NAME)) or
+     os.path.join(ROOT, "target", "release", "bundle", "nsis", SETUP_NAME),
+     SETUP_NAME),
+    (os.path.join(ROOT, CLI_NAME), CLI_NAME),
 ]
 
 RELEASE_BODY = """## SinoCode {tag}
@@ -113,6 +148,15 @@ RELEASE_BODY = """## SinoCode {tag}
 - **修复**：`SubagentResult` 新增 `files_written` / `write_failures`，由子代理
   **执行结果**（而非模型自述）在循环内如实累计；回交文案新增「落盘:」行——
   全失败时显式标注其结论里的「已修复/已改动」**不可信**。
+
+### 五、发版工具链：产物路径按 target 三元组解析
+
+- **现象**：本次发版时 NSIS 包已成功打出，`build.ps1` 却报「未找到预期文件」并
+  exit 1，导致后续 CLI zip 未生成。
+- **根因**：脚本硬编码 `target\release\bundle\nsis`，而 `.cargo\config.toml` 的
+  `[build] target = "x86_64-pc-windows-gnu"` 会让产物落在 `target\<triple>\release\`。
+- **修复**：按 `[build].target` 与 `CARGO_TARGET_DIR` 逐个候选目录定位；
+  `pack_cli_zip.py` / `gitee_release.py` / `verify_release.py` 同步改用同一解析逻辑。
 
 ### 验证
 

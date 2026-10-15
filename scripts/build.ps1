@@ -211,21 +211,67 @@ if ($WithNsis -or $Release) {
         Pop-Location
     }
 
+    # ---- 产物定位（v1.0.475 修复）----------------------------------------
+    # 产物目录**不是**固定的 target\release\：
+    #   1) .cargo\config.toml 设了 [build] target = "x86_64-pc-windows-gnu"，
+    #      cargo 因此把产物写进 target\<triple>\release\；
+    #   2) CARGO_TARGET_DIR 被外部脚本覆盖时（本仓库历史用过 target-gnu-cli /
+    #      target-gnu-gui），target 根目录本身还会变。
+    # 原先硬编码 target\release\... 已真实造成「NSIS 包明明打成功，却在
+    # 校验处报未找到预期文件、整个构建 exit 1」。
+    $buildTriple = ""
+    $cargoCfg = Join-Path $projectRoot ".cargo\config.toml"
+    if (Test-Path $cargoCfg) {
+        $cfgTxt = [System.IO.File]::ReadAllText($cargoCfg)
+        $tm = [regex]::Match($cfgTxt, '(?m)^\s*target\s*=\s*"([^"]+)"')
+        if ($tm.Success) { $buildTriple = $tm.Groups[1].Value }
+    }
+
+    $targetRoots = @()
+    if ($env:CARGO_TARGET_DIR) {
+        $tr = $env:CARGO_TARGET_DIR
+        if (-not [System.IO.Path]::IsPathRooted($tr)) { $tr = Join-Path $projectRoot $tr }
+        $targetRoots += $tr
+    }
+    foreach ($n in @("target", "target-gnu-cli", "target-gnu-gui")) {
+        $targetRoots += (Join-Path $projectRoot $n)
+    }
+    $nsisDirs = @()
+    foreach ($root in $targetRoots) {
+        $nsisDirs += $(if ($buildTriple) {
+            Join-Path $root "$buildTriple\release\bundle\nsis"
+        } else {
+            Join-Path $root "release\bundle\nsis"
+        })
+    }
+
     # ---- 产物版本号校验（v1.0.435 新增）----------------------------------
     # 兜底防线。版本不同步时 Tauri 不报错、照常编译新代码，只是把包按旧版本号
     # 命名，且静默覆盖同名旧包。这里显式比对「期望版本」与「实际产出的文件名」，
     # 不一致立刻失败 —— 宁可在打包后 1 秒内失败，也不要发出名实不符的包。
-    $setupPath = Join-Path $projectRoot "target\release\bundle\nsis\SinoCode_${ExpectedVersion}_x64-setup.exe"
-    if (-not (Test-Path $setupPath)) {
+    $setupName = "SinoCode_${ExpectedVersion}_x64-setup.exe"
+    $setupPath = $null
+    $nsisDir = $null
+    foreach ($cand in $nsisDirs) {
+        if (Test-Path (Join-Path $cand $setupName)) {
+            $nsisDir = $cand
+            $setupPath = Join-Path $cand $setupName
+            break
+        }
+    }
+    if (-not $setupPath) {
         Write-Host "`n!!! 产物校验失败：未找到预期文件" -ForegroundColor Red
-        Write-Host "    期望: $setupPath" -ForegroundColor Red
-        $nsisDir = Join-Path $projectRoot "target\release\bundle\nsis"
-        if (Test-Path $nsisDir) {
-            Write-Host "    实际产出（注意版本号是否与 $ExpectedVersion 一致）:" -ForegroundColor Red
-            Get-ChildItem $nsisDir -Filter "*_x64-setup.exe" |
-                Sort-Object LastWriteTime -Descending |
-                Select-Object -First 5 Name, LastWriteTime, Length |
-                Format-Table -AutoSize | Out-String | Write-Host
+        Write-Host "    期望文件名: $setupName" -ForegroundColor Red
+        Write-Host "    已查找目录:" -ForegroundColor Red
+        foreach ($cand in $nsisDirs) { Write-Host "      $cand" -ForegroundColor Red }
+        foreach ($cand in $nsisDirs) {
+            if (Test-Path $cand) {
+                Write-Host "    实际产出（$cand，注意版本号是否与 $ExpectedVersion 一致）:" -ForegroundColor Red
+                Get-ChildItem $cand -Filter "*_x64-setup.exe" |
+                    Sort-Object LastWriteTime -Descending |
+                    Select-Object -First 5 Name, LastWriteTime, Length |
+                    Format-Table -AutoSize | Out-String | Write-Host
+            }
         }
         Write-Host "    版本号不同步会让包被命名成旧版本号并覆盖旧包，务必检查 gui\src-tauri\tauri.conf.json" -ForegroundColor Red
         exit 1
