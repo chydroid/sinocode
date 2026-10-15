@@ -106,10 +106,14 @@ ASSETS = [
     (os.path.join(ROOT, CLI_NAME), CLI_NAME),
 ]
 
-RELEASE_BODY = """## SinoCode {tag}
+# 用 replace 而非 str.format 渲染正文（正文常带代码示例，`} finally {` 这种会
+# 让 str.format 抛 ValueError，v1.0.433 实测）。
+# 用 r-string：正文会写 Windows 路径（如 target\release\bundle\nsis），
+# 普通字符串里 \r \b \n 会被解释成控制字符，把正文写成乱码（v1.0.475 实测）。
+RELEASE_BODY = r"""## SinoCode {tag}
 
-本版围绕「子代理协作的失真与空转」修复四处问题（均来自 2026-10-15 真实会话
-`session_202610152212372570000` 的实证）。
+本版围绕「子代理协作的失真与空转」修复五处问题（均来自 2026-10-15 真实会话
+`session_202610152212372570000` 的实证；第五处为本次发版踩中的工具链缺陷）。
 
 ### 一、子代理结论摘要：无结构输出不再被摘成「自我矛盾的推理开头」
 
