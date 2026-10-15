@@ -48,7 +48,7 @@ export default function Layout() {
   // 从 localStorage 恢复上次的模式状态
   const [focusMode, setFocusMode] = useState(() => {
     try {
-      return localStorage.getItem("cncoder:focusMode") === "true";
+      return localStorage.getItem("sinocode:focusMode") === "true";
     } catch { return false; }
   });
   // 右侧面板类型
@@ -385,7 +385,7 @@ export default function Layout() {
       // 纯交互模式下先退出，让中间编辑器区域可见
       if (focusMode) {
         setFocusMode(false);
-        try { localStorage.setItem("cncoder:focusMode", "false"); } catch { /* ignore */ }
+        try { localStorage.setItem("sinocode:focusMode", "false"); } catch { /* ignore */ }
       }
       window.dispatchEvent(new CustomEvent("open-tool-tab", {
         detail: { path: toolPath, name: toolName, component: toolComponent },
@@ -414,7 +414,7 @@ export default function Layout() {
         setDashboardVisible(false);
       }
       // 持久化模式状态
-      try { localStorage.setItem("cncoder:focusMode", String(next)); } catch { /* ignore */ }
+      try { localStorage.setItem("sinocode:focusMode", String(next)); } catch { /* ignore */ }
       return next;
     });
   }, []);
@@ -627,8 +627,8 @@ export default function Layout() {
   // R16-DEEP-031: 监听全局"打开设置"事件，供 toast 操作按钮等触发
   useEffect(() => {
     const handler = () => handleOpenToolTab("__tool__settings", "设置", "Settings");
-    window.addEventListener("cncoder:open-settings", handler);
-    return () => window.removeEventListener("cncoder:open-settings", handler);
+    window.addEventListener("sinocode:open-settings", handler);
+    return () => window.removeEventListener("sinocode:open-settings", handler);
   }, [handleOpenToolTab]);
 
   // 命令面板命令列表
@@ -804,20 +804,20 @@ export default function Layout() {
       <TitleBar
         onToggleFileTree={() => !dashboardVisible && !focusMode && setFileTreeCollapsed(!fileTreeCollapsed)}
         onToggleChatPanel={() => {
-          if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch { /* ignore */ } }
+          if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch { /* ignore */ } }
           if (!dashboardVisible) handleToggleRightPanel("chat");
         }}
         onToggleSessionHistory={() => {
-          if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch { /* ignore */ } }
+          if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch { /* ignore */ } }
           if (!dashboardVisible) handleOpenToolTab("__tool__sessionHistory", "会话历史", "SessionHistory");
         }}
         // 工具面板统一在 Editor Tab 中打开（排在文件 Tab 最前面）
-        onTogglePluginManager={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__pluginManager", "插件管理", "PluginManager"); }}
-        onToggleMemoryPanel={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__memoryPanel", "记忆面板", "MemoryPanel"); }}
-        onToggleGitPanel={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__gitPanel", "Git", "GitPanel"); }}
-        onToggleAgentView={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__agentView", "子智能体", "AgentViewPanel"); }}
+        onTogglePluginManager={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__pluginManager", "插件管理", "PluginManager"); }}
+        onToggleMemoryPanel={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__memoryPanel", "记忆面板", "MemoryPanel"); }}
+        onToggleGitPanel={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__gitPanel", "Git", "GitPanel"); }}
+        onToggleAgentView={() => { if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch {} } if (!dashboardVisible) handleOpenToolTab("__tool__agentView", "子智能体", "AgentViewPanel"); }}
         onToggleDiffViewer={() => {
-          if (focusMode) { setFocusMode(false); try { localStorage.setItem("cncoder:focusMode", "false"); } catch { /* ignore */ } }
+          if (focusMode) { setFocusMode(false); try { localStorage.setItem("sinocode:focusMode", "false"); } catch { /* ignore */ } }
           if (!dashboardVisible) setDiffViewerVisible(!diffViewerVisible);
         }}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}

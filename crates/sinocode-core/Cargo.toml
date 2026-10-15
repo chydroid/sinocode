@@ -1,0 +1,94 @@
+[package]
+name = "sinocode-core"
+version = "1.0.0"
+edition = "2021"
+description = "SinoCode 核心引擎：Agent Loop 状态机、上下文管理、Prompt 构建、会话管理"
+authors = ["SinoCode Team"]
+license = "Apache-2.0"
+repository = "https://github.com/sinocode-community/sinocode"
+homepage = "https://github.com/sinocode-community/sinocode"
+documentation = "https://docs.rs/sinocode-core"
+keywords = ["ai", "agent", "coding-assistant", "llm", "automation"]
+categories = ["development-tools", "api-bindings", "asynchronous"]
+# readme = "README.md"  # TODO: 添加 README.md 后取消注释
+
+# docs.rs 构建配置
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+# 异步运行时
+tokio = { workspace = true }
+tokio-util = "0.7"
+async-trait = { workspace = true }
+futures = { workspace = true }
+
+# 序列化
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+serde_yaml = "0.9"
+
+# 目录路径
+dirs = { workspace = true }
+
+# HTTP 客户端（遥测系统）
+reqwest = { workspace = true }
+
+# 错误处理
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+
+# 日志
+tracing = { workspace = true }
+
+# UUID & 时间
+uuid = { workspace = true }
+chrono = { workspace = true }
+
+# 哈希计算
+sha2 = { workspace = true }
+hex = "0.4"
+
+# 正则表达式（流式规则引擎）
+regex = { workspace = true }
+fancy-regex = { workspace = true }
+
+# 文本差异比较（检查点 diff）
+similar = { workspace = true }
+
+# 配置文件热重载监听（M14 ConfigWatcher）
+notify = { workspace = true }
+
+# SQLite 索引（会话元数据快速查询）
+rusqlite = { workspace = true }
+
+# 内部依赖
+sinocode-models = { workspace = true }
+sinocode-tools = { workspace = true }
+sinocode-sandbox = { workspace = true }
+sinocode-plugins = { workspace = true }
+
+# 进程标题设置（跨平台，proctitle::set_title）
+# Linux/macOS 修改 argv[0]；Windows 设置控制台窗口标题
+proctitle = "0.1"
+
+# 平台特定依赖（perf.rs 跨平台负载采样）
+# Unix 使用 libc::getloadavg；Windows 使用 GlobalMemoryStatusEx（kernel32.dll，无需额外依赖）
+# process_title.rs 在 Linux 上额外使用 libc::prctl(PR_SET_NAME) 设置 killall 名
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+pretty_assertions = { workspace = true }
+tempfile = "3"
+filetime = "0.2"
+
+# =============================================================================
+# 集成测试配置
+# =============================================================================
+[[test]]
+name = "integration"
+path = "tests/integration/mod.rs"

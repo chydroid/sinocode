@@ -1,8 +1,8 @@
 # script 工具设计方案（移植 pi codemode 思想）
 
 > 状态：**设计已定稿，可执行**
-> 参照：`E:\develop\cncoder-ref\pi\packages\codemode`（1689 行 TS）
-> 原则：让 CnCoder 更优秀，而非更花哨
+> 参照：`E:\develop\sinocode-ref\pi\packages\codemode`（1689 行 TS）
+> 原则：让 SinoCode 更优秀，而非更花哨
 
 ---
 
@@ -155,7 +155,7 @@ struct CallOutcome {
 
 ### Phase 1：求值器内核（无工具注入）
 
-**新增** `crates/cncoder-tools/src/script/`：
+**新增** `crates/sinocode-tools/src/script/`：
 - `mod.rs` — `ScriptEngine` 封装、配置
 - `eval.rs` — rhai 引擎构建 + 资源上限
 - `output.rs` — `CallOutcome` + 输出封顶/落盘
@@ -234,9 +234,9 @@ struct CallOutcome {
 
 ### 已交付
 
-- `crates/cncoder-tools/src/script/engine.rs` — 沙箱内核
-- `crates/cncoder-tools/src/script/engine_tests.rs` — **20 个测试全绿**
-- `crates/cncoder-tools/src/script/mod.rs` — 模块入口
+- `crates/sinocode-tools/src/script/engine.rs` — 沙箱内核
+- `crates/sinocode-tools/src/script/engine_tests.rs` — **20 个测试全绿**
+- `crates/sinocode-tools/src/script/mod.rs` — 模块入口
 - 依赖：`rhai = { version = "1.26.1", default-features = false, features = ["std"] }`
   （刻意关闭默认 feature，最小化攻击面；`std` 只是标准库互操作，**不含**文件/网络）
 
@@ -284,8 +284,8 @@ struct CallOutcome {
 
 ### 交付
 
-- `crates/cncoder-tools/src/script/bridge.rs`
-- `crates/cncoder-tools/src/script/bridge_tests.rs`
+- `crates/sinocode-tools/src/script/bridge.rs`
+- `crates/sinocode-tools/src/script/bridge_tests.rs`
 - script 模块共 **37 测试全绿**（engine 20 + bridge 17）
 
 ### 关键设计：反向控制流（避开 sync/async 桥接）
@@ -355,8 +355,8 @@ if tools.ok(i) { sink.text_line(t); }   // 输出必须写 sink.
 
 ### 交付
 
-- `crates/cncoder-tools/src/script/host.rs` — `execute_script` + `build_tool` + `run_pass`
-- `crates/cncoder-tools/src/script/host_tests.rs` — 端到端测试
+- `crates/sinocode-tools/src/script/host.rs` — `execute_script` + `build_tool` + `run_pass`
+- `crates/sinocode-tools/src/script/host_tests.rs` — 端到端测试
 - `executor.rs` — 三处 `Box::pin`（类型递归所需）+ `"script"` dispatch 分支
 - `registry.rs` — `register_builtin_tools` 末尾注册 `script`
 - **script 模块 61 测试全绿**
@@ -452,16 +452,16 @@ working_dir = "."                    ← ToolContext::default() 的默认值
 
 **这不是理论风险，是实测踩到并已修复的。**
 
-引入 `rhai` 后，`cncoder-core` 的既有测试**编译失败**：
+引入 `rhai` 后，`sinocode-core` 的既有测试**编译失败**：
 
 ```text
 error[E0277]: cannot add `&std::string::String` to `std::string::String`
-   --> crates/cncoder-core/src/context.rs:7656
+   --> crates/sinocode-core/src/context.rs:7656
     |
 7656 |  let content = "HEAD".to_string() + &"x".repeat(200) + "TAIL";
 ```
 
-**传导链**：`cncoder-core` → 依赖 `cncoder-tools` → 本轮给 `cncoder-tools`
+**传导链**：`sinocode-core` → 依赖 `sinocode-tools` → 本轮给 `sinocode-tools`
 加了 `rhai` → `rhai` 依赖 `smartstring`，并在其公共 API 中
 `impl<Mode> Add<SmartString<Mode>> for String` →
 该 impl 参与了 `Add` 的候选解析，使 `String + &String` 不再匹配。
@@ -477,8 +477,8 @@ error[E0277]: cannot add `&std::string::String` to `std::string::String`
 
 | 文件 | 行 |
 |---|---|
-| `cncoder-core/src/context.rs` | 7656 |
-| `cncoder-core/src/agent.rs` | 28531 / 28536 / 28538 / 28599 / 28605 |
+| `sinocode-core/src/context.rs` | 7656 |
+| `sinocode-core/src/agent.rs` | 28531 / 28536 / 28538 / 28599 / 28605 |
 
 > 注意：一处表达式里往往有**多个** `+ &"...".repeat(8)` 续行，
 > 改第一行不够，会依次暴露下一行报错。
@@ -486,10 +486,10 @@ error[E0277]: cannot add `&std::string::String` to `std::string::String`
 ### 环境噪音（务必先排除再下结论）
 
 本轮遇到多次 `the compiler unexpectedly panicked`（ICE），先后发生在
-`cncoder-models` / `cncoder-plugins` / `cncoder-sandbox` / `cncoder-tools`，
+`sinocode-models` / `sinocode-plugins` / `sinocode-sandbox` / `sinocode-tools`，
 报 `no entry found for key`（rmeta encoder）。
 这是**已知的 rustc/增量缓存缺陷**，与代码无关：
-`cargo test -p cncoder-tools --lib` 同期可正常跑完 397 个测试。
+`cargo test -p sinocode-tools --lib` 同期可正常跑完 397 个测试。
 
 > **不要把 ICE 当成自己引入的回归**，也不要因此放弃验证 ——
 > 换个 crate / 换 `cargo check` / 重跑通常能拿到结果。
@@ -711,8 +711,8 @@ Doom Loop 仍然生效（豁免范围不得扩散）。
 
 #### R13-DEP-009：store 跨进程持久化
 
-落盘到 `~/.cncoder/script_store.json`（沿用项目既有约定）。
-**不依赖 `cncoder-core`** —— 依赖方向必须保持 core → tools，反过来会循环。
+落盘到 `~/.sinocode/script_store.json`（沿用项目既有约定）。
+**不依赖 `sinocode-core`** —— 依赖方向必须保持 core → tools，反过来会循环。
 
 三个必须做对的点：
 1. **原子写**：写 `.tmp` + `flush` + `sync_all` + `rename`。
@@ -720,7 +720,7 @@ Doom Loop 仍然生效（豁免范围不得扩散）。
 2. **损坏降级**：解析失败退回空 store 并告警，**不让应用启动失败**。
 3. **落盘必须显式启用**（`enable_script_store_persistence()`）——
    实测教训：初版在 `ToolExecutor::new` 里无条件落盘，结果
-   **`cargo test` 污染了开发者真实的 `~/.cncoder/`**。
+   **`cargo test` 污染了开发者真实的 `~/.sinocode/`**。
    `ToolExecutor::new` 有 100+ 调用点（含全部测试），
    **持久化是应用层决策，不该由库的构造函数替用户做**。
 

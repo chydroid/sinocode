@@ -1,4 +1,4 @@
-"""打包 CLI 产物为发布 zip（cncoder.exe + bin/rg.exe）。
+"""打包 CLI 产物为发布 zip（sinocode.exe + bin/rg.exe）。
 
 不用 PowerShell Compress-Archive：本会话 PowerShell 工具无 stdout 返回且未产出文件。
 zipfile 为标准库，产物结构与 skill 要求一致。
@@ -6,7 +6,7 @@ zipfile 为标准库，产物结构与 skill 要求一致。
 import os
 import zipfile
 
-ROOT = r"E:\develop\cncoder"
+ROOT = r"E:\develop\sinocode"
 # 版本号从 Cargo.toml 的 [workspace.package] 读取，**不要硬编码**。
 # 硬编码的后果：本轮 VER 仍是 1.0.423，而实际构建的是 1.0.424 ——
 # 产物文件名与内容不符，且要等到发版才可能发现。
@@ -26,10 +26,10 @@ def _read_version() -> str:
 
 VER = _read_version()
 TMP = os.path.join(ROOT, "cli_pkg_tmp")
-ZIP = os.path.join(ROOT, f"CnCoder_CLI_{VER}_x64.zip")
+ZIP = os.path.join(ROOT, f"SinoCode_CLI_{VER}_x64.zip")
 
 # 以仓库内已存在、校验过的源文件为准，不依赖 tmp 目录
-EXE = os.path.join(ROOT, "target", "release", "cncoder.exe")
+EXE = os.path.join(ROOT, "target", "release", "sinocode.exe")
 RG = os.path.join(ROOT, "resources", "bin", "rg.exe")
 
 for p in (EXE, RG):
@@ -41,7 +41,7 @@ if os.path.exists(ZIP):
 
 # arcname 决定包内路径：与旧包保持一致（根目录 exe + bin/rg.exe）
 with zipfile.ZipFile(ZIP, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-    z.write(EXE, "cncoder.exe")
+    z.write(EXE, "sinocode.exe")
     z.write(RG, "bin/rg.exe")
 
 size = os.path.getsize(ZIP)

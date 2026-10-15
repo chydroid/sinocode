@@ -23,7 +23,7 @@ import os
 import subprocess
 import sys
 
-REMOTE = "https://gitee.com/chydroid/cncoder.git"
+REMOTE = "https://gitee.com/chydroid/sinocode.git"
 # tag 取本地最新的版本 tag，**不要硬编码**。
 # 硬编码的后果：本轮仍推 v1.0.423，导致新建的 v1.0.424 没被推上去
 # —— 本地有、远端没有，且推送脚本报「成功」，很容易漏掉。

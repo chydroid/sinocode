@@ -1,6 +1,6 @@
 # 贡献指南
 
-感谢你对 CnCoder 项目的关注！本文档描述如何参与开发。
+感谢你对 SinoCode 项目的关注！本文档描述如何参与开发。
 
 ## 开发环境
 
@@ -13,7 +13,7 @@
 ```bash
 # 克隆仓库
 git clone <repo-url>
-cd cncoder
+cd sinocode
 
 # 构建 CLI
 cargo build --release
@@ -55,13 +55,13 @@ type 可选值：`feat`（新功能）、`fix`（修复）、`refactor`（重构
 
 ```
 crates/
-  cncoder-core/      # 核心引擎：Agent Loop、上下文管理、会话管理
-  cncoder-models/    # 模型抽象层：多模型统一接口
-  cncoder-tools/     # 工具系统：内置工具 + MCP 客户端
-  cncoder-sandbox/   # 安全沙箱：权限控制、沙箱隔离
-  cncoder-plugins/   # 插件系统：Skills/Hooks/Subagents/Commands
-  cncoder-cli/       # CLI 界面
-  cncoder-server/    # 本地 HTTP 服务
+  sinocode-core/      # 核心引擎：Agent Loop、上下文管理、会话管理
+  sinocode-models/    # 模型抽象层：多模型统一接口
+  sinocode-tools/     # 工具系统：内置工具 + MCP 客户端
+  sinocode-sandbox/   # 安全沙箱：权限控制、沙箱隔离
+  sinocode-plugins/   # 插件系统：Skills/Hooks/Subagents/Commands
+  sinocode-cli/       # CLI 界面
+  sinocode-server/    # 本地 HTTP 服务
 gui/                 # Tauri GUI 桌面应用
 ```
 

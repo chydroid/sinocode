@@ -6,7 +6,7 @@ tags:
   - testing
   - tdd
   - workflow
-author: CnCoder (adapted from mattpocock-skills)
+author: SinoCode (adapted from mattpocock-skills)
 triggers:
   - TDD
   - 测试驱动开发

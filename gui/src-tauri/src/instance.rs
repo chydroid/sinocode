@@ -1,10 +1,10 @@
 //! 多窗口实例检测（第二个窗口不自动恢复项目）
 //!
-//! CnCoder 支持多进程（多窗口），每个窗口独立处理一个项目。
+//! SinoCode 支持多进程（多窗口），每个窗口独立处理一个项目。
 //! 但用户启动第二个窗口时，不应自动恢复上一个窗口正在使用的项目，
 //! 而是显示空项目状态，让用户自己从「历史项目」下拉菜单选择。
 //!
-//! 机制：通过 ~/.cncoder/instance.lock 锁文件检测：
+//! 机制：通过 ~/.sinocode/instance.lock 锁文件检测：
 //! - 第一个实例：创建锁文件并持有句柄（进程退出时 OS 释放），
 //!   进程存活期间其他实例无法创建同名文件。
 //! - 第二个实例：锁文件已存在，读取其中 PID 判断是否为陈旧锁（进程已死）。
@@ -26,9 +26,9 @@ const INSTANCE_LOCK_FILE: &str = "instance.lock";
 /// 保持锁文件句柄，进程退出时自动释放
 static INSTANCE_LOCK_HANDLE: Mutex<Option<File>> = Mutex::new(None);
 
-/// 返回实例锁文件路径 (~/.cncoder/instance.lock)
+/// 返回实例锁文件路径 (~/.sinocode/instance.lock)
 fn instance_lock_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|d| d.join(".cncoder").join(INSTANCE_LOCK_FILE))
+    dirs::home_dir().map(|d| d.join(".sinocode").join(INSTANCE_LOCK_FILE))
 }
 
 /// 尝试创建锁文件并写入当前 PID，返回持有的文件句柄
@@ -88,7 +88,7 @@ pub fn is_second_instance() -> bool {
         }
         match trimmed.parse::<u32>() {
             Ok(pid) if pid == std::process::id() => break, // 自己的 PID，陈旧锁
-            Ok(pid) if cncoder_core::crash_recovery::is_pid_running(pid) => {
+            Ok(pid) if sinocode_core::crash_recovery::is_pid_running(pid) => {
                 // 另一个进程的存活 PID → 第二个实例
                 return true;
             }

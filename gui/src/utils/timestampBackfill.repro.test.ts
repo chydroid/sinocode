@@ -8,7 +8,7 @@ import type { ChatDisplayItem } from "./chatTransformers";
 
 const SESSION_PATH = join(
   (process.env.USERPROFILE as string) || "",
-  ".cncoder",
+  ".sinocode",
   "sessions",
   "session_202609101918149160000.json"
 );

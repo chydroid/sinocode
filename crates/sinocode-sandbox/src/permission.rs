@@ -1,0 +1,1587 @@
+// =============================================================================
+// SinoCode Sandbox - 权限管理
+// =============================================================================
+
+use crate::config::SandboxConfig;
+use crate::error::{SandboxError, SandboxResult};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// 操作风险等级
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RiskLevel {
+    Low,
+    Medium,
+    High,
+    Dangerous,
+}
+
+/// 工具动作分级（借鉴 jcode `safety::ActionTier`）
+///
+/// 将工具动作分为两档：
+/// - `AutoAllowed`：白名单内自动放行，无需用户审批
+/// - `RequiresPermission`：需要用户显式审批才能执行
+///
+/// 与 `RiskLevel` 的区别：RiskLevel 是细粒度风险评级（4 档），
+/// ActionTier 是审批策略分档（2 档），直接决定是否触发审批流程。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionTier {
+    /// 自动放行（低风险读类操作）
+    AutoAllowed,
+    /// 需要用户审批（写类、命令执行、网络访问等）
+    RequiresPermission,
+}
+
+impl ActionTier {
+    /// 根据 RiskLevel 推导默认 ActionTier
+    ///
+    /// Low → AutoAllowed，其余 → RequiresPermission
+    pub fn from_risk(risk: &RiskLevel) -> Self {
+        match risk {
+            RiskLevel::Low => ActionTier::AutoAllowed,
+            _ => ActionTier::RequiresPermission,
+        }
+    }
+
+    /// 是否需要审批
+    pub fn requires_permission(&self) -> bool {
+        matches!(self, ActionTier::RequiresPermission)
+    }
+}
+
+/// 权限审批请求（借鉴 jcode `safety::PermissionRequest`）
+///
+/// 当 ActionTier 为 RequiresPermission 时，构造此请求发送给 Notifier。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    /// 请求 ID（用于关联审批结果）
+    pub id: String,
+    /// 动作描述（如 "执行命令: rm -rf /tmp/cache"）
+    pub action: String,
+    /// 风险等级
+    pub risk_level: RiskLevel,
+    /// 动作分级
+    pub tier: ActionTier,
+    /// 目标资源（如命令文本、文件路径）
+    pub target: String,
+    /// 请求时间
+    pub timestamp: DateTime<Utc>,
+}
+
+impl PermissionRequest {
+    /// 创建新的权限审批请求
+    pub fn new(action: String, risk_level: RiskLevel, target: String) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            action,
+            tier: ActionTier::from_risk(&risk_level),
+            risk_level,
+            target,
+            timestamp: Utc::now(),
+        }
+    }
+}
+
+/// 权限审批结果（借鉴 jcode `safety::PermissionResult`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PermissionResult {
+    /// 已批准，附带可选消息（如 "用户批准执行"）
+    Approved { message: Option<String> },
+    /// 已拒绝，附带原因（回灌给模型解释为何不能执行）
+    Denied { reason: String },
+    /// 请求超时（用户未响应）
+    Timeout,
+    /// 已入队等待审批（借鉴 jcode `PermissionResult::Queued`）
+    ///
+    /// 用于异步非阻塞审批场景：
+    /// - notifier 立即返回 Queued，不阻塞等待用户决定
+    /// - 调用方可通过 `request_id` 后续查询审批结果
+    /// - 支持审批队列持久化，进程崩溃后可恢复未决请求
+    Queued { request_id: String },
+}
+
+impl PermissionResult {
+    /// 是否被允许
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, PermissionResult::Approved { .. })
+    }
+
+    /// 是否仍在等待审批（Queued 状态）
+    pub fn is_pending(&self) -> bool {
+        matches!(self, PermissionResult::Queued { .. })
+    }
+
+    /// 提取拒绝原因（若有）
+    pub fn denial_reason(&self) -> Option<&str> {
+        match self {
+            PermissionResult::Denied { reason } => Some(reason),
+            PermissionResult::Timeout => Some("审批超时，用户未响应"),
+            _ => None,
+        }
+    }
+
+    /// 提取 Queued 状态的 request_id（若有）
+    pub fn queued_request_id(&self) -> Option<&str> {
+        match self {
+            PermissionResult::Queued { request_id } => Some(request_id),
+            _ => None,
+        }
+    }
+}
+
+/// 操作类型
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum OperationType {
+    FileRead,
+    FileWrite,
+    FileDelete,
+    CommandExecute,
+    NetworkAccess,
+}
+
+/// 操作请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperationRequest {
+    pub operation: OperationType,
+    pub target: String,
+    pub risk_level: RiskLevel,
+    pub timestamp: DateTime<Utc>,
+}
+
+impl OperationRequest {
+    /// 创建新的操作请求
+    pub fn new(operation: OperationType, target: String, risk_level: RiskLevel) -> Self {
+        Self {
+            operation,
+            target,
+            risk_level,
+            timestamp: Utc::now(),
+        }
+    }
+}
+
+/// 审批结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ApprovalResult {
+    Approved,
+    Denied { reason: String },
+    AutoApproved,
+}
+
+impl ApprovalResult {
+    /// 判断操作是否被允许
+    pub fn is_allowed(&self) -> bool {
+        matches!(
+            self,
+            ApprovalResult::Approved | ApprovalResult::AutoApproved
+        )
+    }
+}
+
+/// 权限条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Permission {
+    /// 权限名称（如 "FileRead", "CommandExecute"）
+    pub name: String,
+    /// 权限描述
+    pub description: String,
+    /// 风险等级
+    pub risk_level: RiskLevel,
+    /// 是否已授予
+    pub granted: bool,
+    /// 授予时间
+    pub granted_at: Option<DateTime<Utc>>,
+    /// 过期时间（可选，用于临时授权）
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// 危险命令模式列表
+const DANGEROUS_PATTERNS: &[&str] = &[
+    "sudo",
+    "chmod 777",
+    "rm -rf",
+    "rm -r /",
+    "del /s /q",
+    // 独立 token `format`（Windows 磁盘格式化命令），必须是空白分隔的独立词；
+    // 不能带尾随空格——split_whitespace 会把空格吃掉，匹配语义由
+    // `command_contains_pattern` 的精确 token 比较保证。PowerShell 的
+    // `Format-Table`/`Format-List` 是单个含连字符 token，而 '-' 在
+    // `token_matches` 中被视为标识符续接字符，故不会命中本模式。
+    "format",
+    "mkfs",
+    "dd if=",
+    ":(){ :|:& };:",
+    "fork bomb",
+];
+
+/// Windows 危险命令
+const WINDOWS_DANGEROUS_COMMANDS: &[&str] = &[
+    "format.com",
+    "diskpart",
+    "net user",
+    "net localgroup",
+    "reg delete",
+    "reg add",
+    "powershell -enc",
+    "cmd /c del",
+    "takeown /f",
+    "icacls /grant",
+];
+
+// R10-DEEP-022: 命令模式匹配（token 边界）
+//
+// 原实现用 `command_lower.contains(pattern)` 做 substring 匹配，存在两类问题：
+//
+//   1. 误报（false positive）：
+//      - "sudo" 会拦 "echo sudoers" / "grep sudo file"
+//      - "format" 会拦 "format_data.py" / "echo format"
+//      - "mkfs" 也会拦 "mkfsreport.txt"
+//
+//   2. 绕过（false negative）：
+//      - "rm  -rf"（多空格）不匹配 "rm -rf"
+//      - "rm\t-rf"（tab 分隔）不匹配 "rm -rf"
+//
+// 修复方案：将命令和模式都按 whitespace 分割为 token 数组，
+// 用滑动窗口检查 pattern_tokens 是否作为连续子序列出现在 cmd_tokens 中。
+// 单个 token 匹配规则（`token_matches`）：
+//   - 精确匹配：pattern_token == cmd_token
+//   - 边界前缀匹配：cmd_token 以 pattern_token 开头，且下一个字符为非字母数字非下划线
+//     （处理 "mkfs" 匹配 "mkfs.ext4"，"sudo" 不匹配 "sudor"）
+//
+// 这样既消除误报（"sudo" 不再拦 "sudoers"），又修复绕过（多空格折叠后仍匹配）。
+//
+// R-v1.0.386：连字符 '-' 同样属于标识符续接字符——PowerShell cmdlet 一律是
+// "动词-名词" 形式（Format-Table / Get-Service …），不能把 `format-table`
+// 误判为危险命令 `format`。只有空白分隔的独立 token `format`（磁盘格式化
+// 命令，后面跟盘符参数）才命中。
+
+/// 检查命令是否包含指定模式（token 边界匹配）
+///
+/// 将命令和模式按 whitespace 分割为 token 数组，滑动窗口查找 pattern_tokens
+/// 作为连续子序列。每个 token 用 `token_matches` 比较。
+fn command_contains_pattern(cmd_lower: &str, pattern: &str) -> bool {
+    let cmd_tokens: Vec<&str> = cmd_lower.split_whitespace().collect();
+    let pattern_tokens: Vec<&str> = pattern.split_whitespace().collect();
+
+    if pattern_tokens.is_empty() || cmd_tokens.len() < pattern_tokens.len() {
+        return false;
+    }
+
+    // 滑动窗口查找 pattern_tokens 作为连续子序列
+    for i in 0..=(cmd_tokens.len() - pattern_tokens.len()) {
+        let mut matched = true;
+        for (j, pt) in pattern_tokens.iter().enumerate() {
+            if !token_matches(pt, cmd_tokens[i + j]) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+/// 单个 token 匹配（边界感知）
+///
+/// 匹配规则：
+/// 1. 精确匹配：pattern_token == cmd_token
+/// 2. 边界前缀匹配：cmd_token 以 pattern_token 开头，且 pattern_token 之后的
+///    字符为非字母数字、非下划线、非连字符（处理 "mkfs" 匹配 "mkfs.ext4"，
+///    "sudo" 不匹配 "sudor" / "sudoers"）
+///
+/// R-v1.0.386：连字符 '-' 必须算作标识符续接字符，否则 PowerShell 的
+/// "动词-名词" cmdlet 会被误判：`Format-Table` 被当成危险命令 `format`、
+/// `Get-Service` 之类包含危险词前缀的 cmdlet 同理。改为：
+/// `format-table` 是一个完整 token，不会再命中独立词 `format`；
+/// 而 `mkfs.ext4` 中的 '.' 仍是边界，原保护不受影响。
+fn token_matches(pattern_token: &str, cmd_token: &str) -> bool {
+    if pattern_token == cmd_token {
+        return true;
+    }
+    // 边界前缀匹配
+    if cmd_token.starts_with(pattern_token) && pattern_token.len() < cmd_token.len() {
+        let next_char = cmd_token[pattern_token.len()..].chars().next();
+        if let Some(c) = next_char {
+            return !c.is_alphanumeric() && c != '_' && c != '-';
+        }
+    }
+    false
+}
+
+/// 规范化路径：去除 `.` 组件并折叠 `..` 组件（假设调用方已拒绝恶意 `..`）。
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut components = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(components.last(), Some(std::path::Component::Normal(_))) {
+                    components.pop();
+                } else {
+                    components.push(comp);
+                }
+            }
+            c => components.push(c),
+        }
+    }
+    components.iter().collect()
+}
+
+/// 检查路径是否匹配受保护文件规则（R8-BUG-005 修复）
+///
+/// 匹配策略（按精确度从高到低）：
+/// 1. **文件名精确匹配**：路径的 `file_name()` 等于 protected（如 ".env" 匹配 "/app/.env"）
+/// 2. **路径组件精确匹配**：路径的某个 component 等于 protected（如 "secrets" 匹配 "/app/secrets/db.key"）
+/// 3. **路径后缀匹配**：规范化路径以 protected 作为路径后缀结尾
+///    （如 "config/secrets.json" 匹配 "/app/config/secrets.json"）
+///
+/// 不再使用子串匹配，避免 "my-env.txt" 被 ".env" 误拦。
+///
+/// R9-IMPROVE-030: 处理目录型受保护条目（尾部带 `/` 或 `\`，如 ".ssh/"）。
+/// 此前实现未规范化 protected，导致 `.ssh/` 与路径组件 `.ssh`（无斜杠）字符串不等，
+/// 三种策略均不匹配，`/home/user/.ssh/id_rsa` 被错误放行。
+/// 修复：统一去除 protected 尾部斜杠后再比较。
+fn path_matches_protected(path: &Path, protected: &str) -> bool {
+    // 规范化 protected：去除尾部斜杠（目录标记），统一为名称比较
+    // 例如 ".ssh/" → ".ssh"，".aws/" → ".aws"
+    let protected_normalized = protected.trim_end_matches(['/', '\\']);
+    if protected_normalized.is_empty() {
+        return false;
+    }
+
+    // 策略 1：文件名精确匹配
+    if path
+        .file_name()
+        .map(|f| f == protected_normalized)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    // 策略 2：路径组件精确匹配
+    // 命中即表示路径经过该目录（如路径含 `.ssh` 组件 → 位于 .ssh/ 目录下）
+    let protected_os = std::ffi::OsStr::new(protected_normalized);
+    for component in path.components() {
+        if let std::path::Component::Normal(name) = component {
+            if name == protected_os {
+                return true;
+            }
+        }
+    }
+
+    // 策略 3：路径后缀匹配（protected 含分隔符时，作为路径后缀）
+    if protected_normalized.contains('/') || protected_normalized.contains('\\') {
+        let protected_path = Path::new(protected_normalized);
+        if path.ends_with(protected_path) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// 持久化的审批规则（跨会话生效）
+///
+/// 用户在审批 UI 中选择"始终允许"时，规则会保存到 `~/.sinocode/approval_rules.json`，
+/// 后续会话自动应用，避免重复确认同类操作。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PersistentApprovalRule {
+    /// 规则匹配模式（命令前缀或精确匹配）
+    pub pattern: String,
+    /// 操作类型
+    pub operation: String,
+    /// 项目路径（按项目隔离规则）
+    pub project_path: String,
+    /// 创建时间
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// 权限审批通知器类型（借鉴 jcode `safety::register_permission_notifier`）
+///
+/// Notifier 是一个 async 函数，接收 PermissionRequest，返回 PermissionResult。
+/// 具体实现由 GUI/CLI 层注入（如 GUI 弹窗审批、CLI 命令行确认），
+/// sandbox 模块本身不依赖具体 UI。
+pub type PermissionNotifier = Box<
+    dyn Fn(
+            PermissionRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PermissionResult> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// 权限管理器
+#[derive(Clone)]
+pub struct PermissionManager {
+    config: SandboxConfig,
+    permissions: Vec<Permission>,
+    /// 持久化审批规则（跨会话生效）
+    persistent_rules: Vec<PersistentApprovalRule>,
+    /// 权限审批通知器（借鉴 jcode `register_permission_notifier`，OnceLock 注入）
+    ///
+    /// None 表示未注入通知器，RequiresPermission 操作将直接被拒绝。
+    notifier: Option<std::sync::Arc<PermissionNotifier>>,
+}
+
+impl PermissionManager {
+    pub fn new(config: SandboxConfig) -> Self {
+        Self {
+            config,
+            permissions: Vec::new(),
+            persistent_rules: Vec::new(),
+            notifier: None,
+        }
+    }
+
+    /// 注入权限审批通知器（借鉴 jcode `register_permission_notifier`）
+    ///
+    /// 注入后，`request_permission` 会通过通知器向用户请求审批。
+    /// 未注入时，RequiresPermission 操作直接被拒绝。
+    pub fn set_notifier(&mut self, notifier: PermissionNotifier) {
+        self.notifier = Some(std::sync::Arc::new(notifier));
+    }
+
+    /// 检查是否已注入权限审批通知器
+    ///
+    /// 用于 `SandboxGuard::guard_operation` 决定是否走审批流程：
+    /// - 已注入：构造 PermissionRequest 并请求用户审批
+    /// - 未注入：回退到 check_operation 的结果（保持向后兼容）
+    pub fn has_notifier(&self) -> bool {
+        self.notifier.is_some()
+    }
+
+    /// 请求用户审批（异步，借鉴 jcode `request_permission`）
+    ///
+    /// 若未注入通知器，返回 Denied。
+    pub async fn request_permission(&self, request: PermissionRequest) -> PermissionResult {
+        match &self.notifier {
+            Some(notifier) => (notifier)(request).await,
+            None => PermissionResult::Denied {
+                reason: "未配置权限审批通知器，操作被拒绝".to_string(),
+            },
+        }
+    }
+
+    /// 根据操作请求推导 ActionTier（借鉴 jcode `safety::classify`）
+    ///
+    /// 结合 RiskLevel 和持久化审批规则：
+    /// - 持久化规则已批准的操作 → AutoAllowed
+    /// - Low 风险且非严格模式 → AutoAllowed
+    /// - 其余 → RequiresPermission
+    pub fn classify_action(&self, request: &OperationRequest) -> ActionTier {
+        // 持久化规则匹配 → 自动放行
+        let operation_str = match request.operation {
+            OperationType::FileRead => "FileRead",
+            OperationType::FileWrite => "FileWrite",
+            OperationType::FileDelete => "FileDelete",
+            OperationType::CommandExecute => "CommandExecute",
+            OperationType::NetworkAccess => "NetworkAccess",
+        };
+        if self.matches_persistent_rule(&request.target, operation_str) {
+            return ActionTier::AutoAllowed;
+        }
+
+        // 低风险且非严格模式 → 自动放行
+        if !self.config.strict_mode && matches!(request.risk_level, RiskLevel::Low) {
+            return ActionTier::AutoAllowed;
+        }
+
+        ActionTier::RequiresPermission
+    }
+
+    /// 获取持久化规则文件的路径
+    fn rules_file_path() -> std::path::PathBuf {
+        dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join(".sinocode")
+            .join("approval_rules.json")
+    }
+
+    /// 加载持久化审批规则
+    pub fn load_persistent_rules(&mut self, project_path: &str) {
+        let path = Self::rules_file_path();
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                match serde_json::from_str::<Vec<PersistentApprovalRule>>(&content) {
+                    Ok(rules) => {
+                        // 仅加载当前项目的规则
+                        self.persistent_rules = rules
+                            .into_iter()
+                            .filter(|r| r.project_path == project_path)
+                            .collect();
+                        tracing::info!(
+                            "已加载 {} 条持久化审批规则（项目: {}）",
+                            self.persistent_rules.len(),
+                            project_path
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!("解析 approval_rules.json 失败: {}", e);
+                    }
+                }
+            }
+            Err(_) => {
+                // 文件不存在是正常情况，无需警告
+                tracing::debug!("approval_rules.json 不存在，使用空规则列表");
+            }
+        }
+    }
+
+    /// 添加持久化审批规则并保存
+    pub fn add_persistent_rule(
+        &mut self,
+        pattern: String,
+        operation: String,
+        project_path: String,
+    ) {
+        let rule = PersistentApprovalRule {
+            pattern: pattern.clone(),
+            operation: operation.clone(),
+            project_path: project_path.clone(),
+            created_at: chrono::Utc::now(),
+        };
+        self.persistent_rules.push(rule);
+
+        // 保存到文件（合并全局规则）
+        self.save_persistent_rules();
+    }
+
+    /// 保存所有项目的持久化规则到文件
+    fn save_persistent_rules(&self) {
+        let path = Self::rules_file_path();
+
+        // 先加载文件中已有的其他项目规则
+        let mut all_rules: Vec<PersistentApprovalRule> = Vec::new();
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(existing) = serde_json::from_str::<Vec<PersistentApprovalRule>>(&content) {
+                all_rules = existing;
+            }
+        }
+
+        // 用当前内存中的规则替换同项目的规则
+        // R12-DEEP-001: 修复多项目规则重复/清空失败 bug。
+        // 原实现用 `first()` 只取第一个规则的项目路径，导致：
+        // 1. persistent_rules 包含多个项目时，只有第一个项目的旧规则被删除，
+        //    其他项目的旧规则保留后 extend 新规则，造成磁盘上规则重复。
+        // 2. persistent_rules 为空时 current_project="" , retain 保留所有
+        //    project_path != "" 的规则，当前项目的旧规则无法清除。
+        // 修复：收集 persistent_rules 中所有不同的 project_path，删除这些项目
+        // 的旧规则后再 extend。persistent_rules 为空时不删除任何规则（因为没有
+        // 要替换的项目），这与"空内存状态=不修改磁盘"语义一致。
+        let current_projects: std::collections::HashSet<&str> = self
+            .persistent_rules
+            .iter()
+            .map(|r| r.project_path.as_str())
+            .collect();
+        all_rules.retain(|r| !current_projects.contains(r.project_path.as_str()));
+        all_rules.extend(self.persistent_rules.iter().cloned());
+
+        Self::write_rules_file(&all_rules);
+    }
+
+    /// 将全量持久化规则写入 `~/.sinocode/approval_rules.json`
+    fn write_rules_file(rules: &[PersistentApprovalRule]) {
+        let path = Self::rules_file_path();
+        // 确保目录存在
+        if let Some(parent) = path.parent() {
+            // R14-F12: 记录目录创建失败，便于排查
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                // R10-DEEP-007: 创建目录失败应直接 return，避免后续 write 必然失败
+                tracing::warn!("创建 approval_rules 目录失败: {}", e);
+                return;
+            }
+        }
+
+        match serde_json::to_string_pretty(rules) {
+            Ok(json) => {
+                if let Err(e) = std::fs::write(&path, json) {
+                    tracing::warn!("保存 approval_rules.json 失败: {}", e);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("序列化 approval_rules 失败: {}", e);
+            }
+        }
+    }
+
+    /// 检查命令是否匹配持久化的"始终允许"规则
+    fn matches_persistent_rule(&self, command: &str, operation: &str) -> bool {
+        self.persistent_rules.iter().any(|rule| {
+            rule.operation == operation
+                && (command.starts_with(&rule.pattern) || command == rule.pattern)
+        })
+    }
+
+    /// 清除当前项目的所有持久化规则
+    pub fn clear_persistent_rules(&mut self) {
+        self.persistent_rules.clear();
+        self.save_persistent_rules();
+    }
+
+    /// 列出当前项目的持久化"始终允许"规则（供安全/沙箱设置页管理）
+    pub fn list_persistent_rules(&self) -> Vec<PersistentApprovalRule> {
+        self.persistent_rules.clone()
+    }
+
+    /// 删除一条持久化"始终允许"规则并保存
+    ///
+    /// 返回是否删除了至少一条。删除后同步写回磁盘（合并全局规则）。
+    pub fn remove_persistent_rule(&mut self, pattern: &str) -> bool {
+        let before = self.persistent_rules.len();
+        self.persistent_rules.retain(|r| r.pattern != pattern);
+        let removed = self.persistent_rules.len() < before;
+        if removed {
+            self.save_persistent_rules();
+        }
+        removed
+    }
+
+    /// 读取磁盘上的全量持久化"始终允许"规则（跨所有项目）
+    ///
+    /// 供安全/沙箱设置页的"已信任命令列表"展示。与 `list_persistent_rules`
+    /// （仅返回当前内存中当前项目的规则）不同，此方法直接从
+    /// `~/.sinocode/approval_rules.json` 读取，涵盖所有项目，便于用户统一管理。
+    pub fn list_all_persistent_rules(&self) -> Vec<PersistentApprovalRule> {
+        Self::read_all_rules()
+    }
+
+    /// 读取全量持久化规则文件
+    fn read_all_rules() -> Vec<PersistentApprovalRule> {
+        let path = Self::rules_file_path();
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|c| serde_json::from_str::<Vec<PersistentApprovalRule>>(&c).ok())
+            .unwrap_or_default()
+    }
+
+    /// 跨项目删除一条持久化"始终允许"规则（供设置页管理）
+    ///
+    /// 从磁盘全量文件中按 `pattern` 删除（不区分项目），并同步更新内存中
+    /// 当前项目的规则。返回是否删除了至少一条。
+    pub fn remove_persistent_rule_all(&mut self, pattern: &str) -> bool {
+        let mut all = Self::read_all_rules();
+        let before = all.len();
+        all.retain(|r| r.pattern != pattern);
+        let removed = all.len() < before;
+        if removed {
+            Self::write_rules_file(&all);
+            // 同步更新内存中的当前项目规则
+            self.persistent_rules.retain(|r| r.pattern != pattern);
+        }
+        removed
+    }
+
+    /// 判断命令是否属于"不可覆盖的破坏性命令"。
+    ///
+    /// 此类命令（rm -rf /、format、危险模式、黑名单等）必须**硬性拦截、绝不弹窗**，
+    /// 与"权限不足但可询问用户"的命令区分开。复用 `check_command` 用到的
+    /// `DANGEROUS_PATTERNS` / `WINDOWS_DANGEROUS_COMMANDS` / `forbidden_commands` 列表。
+    pub fn is_destructive_command(&self, command: &str) -> bool {
+        let command_lower = command.trim().to_lowercase();
+        for pattern in DANGEROUS_PATTERNS {
+            if command_contains_pattern(&command_lower, pattern) {
+                return true;
+            }
+        }
+        for pattern in WINDOWS_DANGEROUS_COMMANDS {
+            if command_contains_pattern(&command_lower, pattern) {
+                return true;
+            }
+        }
+        for forbidden in &self.config.forbidden_commands {
+            if command_contains_pattern(&command_lower, &forbidden.to_lowercase()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 检查操作是否被允许，返回审批结果
+    pub fn check_operation(&self, request: &OperationRequest) -> ApprovalResult {
+        // 先检查权限列表中是否有显式授予的权限
+        for perm in &self.permissions {
+            if perm.granted && perm.name == format!("{:?}", request.operation) {
+                // 检查是否过期
+                if perm.expires_at.is_none_or(|t| Utc::now() < t) {
+                    return ApprovalResult::AutoApproved;
+                }
+            }
+        }
+
+        // 检查权限列表中是否有显式拒绝的权限
+        for perm in &self.permissions {
+            if !perm.granted && perm.name == format!("{:?}", request.operation) {
+                return ApprovalResult::Denied {
+                    reason: format!("权限 '{}' 未授予: {}", perm.name, perm.description),
+                };
+            }
+        }
+
+        // 没有显式权限，按默认规则检查
+        match request.operation {
+            OperationType::FileRead => self.check_file_path(&request.target, false),
+            OperationType::FileWrite => self.check_file_path(&request.target, true),
+            OperationType::FileDelete => self.check_file_path(&request.target, true),
+            OperationType::CommandExecute => self.check_command(&request.target),
+            OperationType::NetworkAccess => self.check_network(&request.target),
+        }
+    }
+
+    /// 检查命令是否被允许执行
+    /// 检查白名单、黑名单、危险模式
+    pub fn check_command(&self, command: &str) -> ApprovalResult {
+        let command_trimmed = command.trim();
+        let command_lower = command_trimmed.to_lowercase();
+
+        // 1. 检查危险命令模式
+        // R10-DEEP-022: 改用 token 边界匹配，避免 substring 误报和绕过
+        for pattern in DANGEROUS_PATTERNS {
+            if command_contains_pattern(&command_lower, pattern) {
+                return ApprovalResult::Denied {
+                    reason: format!("命令包含危险模式: {}", pattern),
+                };
+            }
+        }
+
+        // 1.5. 危险模式检查已在上方完成；此处不再 blanket 禁止 shell 元字符。
+        // run_command 本身就是通过 shell 执行（Windows `cmd /C`、类 Unix `sh -c`），
+        // `&&`/`;`/`|`/`>` 等是 shell 核心能力，全部禁止会让 shell 失去意义且极低效。
+        // 真正的危险模式（rm -rf /、curl|sh、eval、base64|sh、powershell -enc 等）
+        // 由上方 DANGEROUS_PATTERNS 与执行层 is_dangerous_command 精确拦截，
+        // 后者无论权限审批结果如何都会执行，因此移除 blanket 禁止不降低安全性。
+
+        // 1.6. 检查持久化审批规则（用户之前选过"始终允许"的命令）
+        // 注意：危险模式检查优先，即使有持久化规则也不允许危险/注入命令
+        if self.matches_persistent_rule(command_trimmed, "CommandExecute") {
+            return ApprovalResult::AutoApproved;
+        }
+
+        // 2. 检查 Windows 危险命令
+        // R10-DEEP-022: 改用 token 边界匹配
+        for pattern in WINDOWS_DANGEROUS_COMMANDS {
+            if command_contains_pattern(&command_lower, pattern) {
+                return ApprovalResult::Denied {
+                    reason: format!("命令包含 Windows 危险模式: {}", pattern),
+                };
+            }
+        }
+
+        // 3. 检查黑名单
+        // R10-DEEP-022: 改用 token 边界匹配
+        for forbidden in &self.config.forbidden_commands {
+            if command_contains_pattern(&command_lower, &forbidden.to_lowercase()) {
+                return ApprovalResult::Denied {
+                    reason: format!("命令在黑名单中: {}", forbidden),
+                };
+            }
+        }
+
+        // 4. 提取命令基础名称
+        let base_cmd = Self::extract_base_command(command_trimmed);
+
+        // 5. 检查白名单
+        let in_whitelist = self
+            .config
+            .allowed_commands
+            .iter()
+            .any(|allowed| allowed.to_lowercase() == base_cmd.to_lowercase());
+
+        if in_whitelist {
+            return ApprovalResult::Approved;
+        }
+
+        // 6. 未知命令：根据 strict_mode 决定
+        if self.config.strict_mode {
+            ApprovalResult::Denied {
+                reason: format!("命令不在白名单中（严格模式）: {}", base_cmd),
+            }
+        } else {
+            // 非严格模式下，未知命令允许但风险较高
+            ApprovalResult::Approved
+        }
+    }
+
+    /// 检查文件路径是否被允许访问
+    pub fn check_file_path(&self, path: &str, write: bool) -> ApprovalResult {
+        // 0. 拒绝包含 .. 组件的路径，防止路径遍历攻击
+        let path_buf = Path::new(path);
+        for component in path_buf.components() {
+            if let std::path::Component::ParentDir = component {
+                return ApprovalResult::Denied {
+                    reason: format!("路径包含 '..' 组件，疑似路径遍历攻击: {}", path),
+                };
+            }
+        }
+
+        // 1. 检查受保护文件
+        // R8-BUG-005 修复：原实现使用 `path.contains(protected)` 子串匹配，会导致严重误报：
+        //   - protected=".env" 会误拦 "my-env-config.txt"
+        //   - protected="config" 会误拦 "/path/to/configuration.ts"
+        // 修复：改用精确匹配——检查路径的文件名或路径组件是否等于 protected，
+        // 以及规范化路径是否以 protected（作为路径后缀）结尾。
+        for protected in &self.config.protected_files {
+            if path_matches_protected(path_buf, protected) {
+                return ApprovalResult::Denied {
+                    reason: format!("禁止访问受保护路径: {} (匹配: {})", path, protected),
+                };
+            }
+        }
+
+        // 2. 检查路径是否在允许的目录范围内
+        // 先对路径进行规范化（去除 `.`），否则 `allowed_paths` 中的 `"."` 无法匹配子路径。
+        let normalized_path = normalize_path(path_buf);
+        let in_allowed = self.config.allowed_paths.iter().any(|allowed| {
+            let normalized_allowed = normalize_path(allowed);
+            // 空路径表示允许范围是项目根目录本身（即原路径为 "."）
+            normalized_allowed.as_os_str().is_empty()
+                || normalized_path.starts_with(&normalized_allowed)
+        });
+
+        if !in_allowed && !self.config.allowed_paths.is_empty() {
+            // 路径不在允许范围内
+            if self.config.strict_mode {
+                return ApprovalResult::Denied {
+                    reason: format!("路径不在允许的目录范围内（严格模式）: {}", path),
+                };
+            }
+            // 非严格模式下允许但标记
+        }
+
+        // 3. 写操作额外检查
+        if write {
+            // 写操作对受保护路径的检查已在步骤1完成
+            // 这里可以添加更多写操作特定的检查
+        }
+
+        ApprovalResult::Approved
+    }
+
+    /// 自动审批低风险操作（如果配置允许）
+    pub fn auto_approve_low_risk(&self, request: &OperationRequest) -> bool {
+        // 严格模式下不自动审批
+        if self.config.strict_mode {
+            return false;
+        }
+
+        // 只有低风险操作可以自动审批
+        matches!(request.risk_level, RiskLevel::Low)
+    }
+
+    /// 检查网络访问
+    fn check_network(&self, target: &str) -> ApprovalResult {
+        if !self.config.network_enabled {
+            return ApprovalResult::Denied {
+                reason: "网络访问已禁用".to_string(),
+            };
+        }
+
+        // 检查域名白名单（精确匹配或合法子域名后缀匹配，避免子串匹配被绕过）
+        if !self.config.allowed_domains.is_empty() {
+            let in_allowed = self
+                .config
+                .allowed_domains
+                .iter()
+                .any(|domain| target == domain || target.ends_with(&format!(".{}", domain)));
+            if !in_allowed && self.config.strict_mode {
+                return ApprovalResult::Denied {
+                    reason: format!("域名不在白名单中（严格模式）: {}", target),
+                };
+            }
+        }
+
+        ApprovalResult::Approved
+    }
+
+    /// 从命令字符串中提取基础命令名称
+    fn extract_base_command(command: &str) -> String {
+        // 去除前导空白
+        let trimmed = command.trim();
+
+        // 处理 Windows 前缀（如 cmd /c, powershell -Command 等）
+        let lower = trimmed.to_lowercase();
+        let cmd = if lower.starts_with("cmd /c ") {
+            &trimmed[7..]
+        } else if lower.starts_with("cmd.exe /c ") {
+            &trimmed[11..]
+        } else if lower.starts_with("powershell -command ") {
+            &trimmed[20..]
+        } else if lower.starts_with("powershell.exe -command ") {
+            &trimmed[24..]
+        } else if lower.starts_with("powershell -enc ") {
+            // 编码命令是危险的，返回整个前缀
+            return "powershell -enc".to_string();
+        } else {
+            trimmed
+        };
+
+        // 取第一个空格前的部分作为基础命令
+        let base = cmd.split_whitespace().next().unwrap_or(cmd);
+
+        // 去除路径前缀，只保留命令名
+        Path::new(base)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or(base)
+            .to_string()
+    }
+
+    pub fn is_strict_mode(&self) -> bool {
+        self.config.strict_mode
+    }
+
+    /// 授予权限
+    pub fn grant(&mut self, name: &str, description: &str) {
+        // 如果已存在，更新
+        if let Some(perm) = self.permissions.iter_mut().find(|p| p.name == name) {
+            perm.granted = true;
+            perm.granted_at = Some(Utc::now());
+            return;
+        }
+        // 否则新增
+        self.permissions.push(Permission {
+            name: name.to_string(),
+            description: description.to_string(),
+            risk_level: RiskLevel::Medium,
+            granted: true,
+            granted_at: Some(Utc::now()),
+            expires_at: None,
+        });
+    }
+
+    /// 撤销权限
+    pub fn revoke(&mut self, name: &str) {
+        if let Some(perm) = self.permissions.iter_mut().find(|p| p.name == name) {
+            perm.granted = false;
+            perm.granted_at = None;
+        }
+    }
+
+    /// 检查权限是否已授予
+    pub fn is_granted(&self, name: &str) -> bool {
+        self.permissions
+            .iter()
+            .any(|p| p.name == name && p.granted && p.expires_at.is_none_or(|t| Utc::now() < t))
+    }
+
+    /// 授予临时权限（指定过期时间）
+    pub fn grant_temporary(
+        &mut self,
+        name: &str,
+        description: &str,
+        duration: std::time::Duration,
+    ) {
+        self.permissions.push(Permission {
+            name: name.to_string(),
+            description: description.to_string(),
+            risk_level: RiskLevel::Medium,
+            granted: true,
+            granted_at: Some(Utc::now()),
+            expires_at: Some(
+                Utc::now()
+                    + chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::hours(1)),
+            ),
+        });
+    }
+
+    /// 从文件加载权限列表
+    pub fn load_from_file(&mut self, path: &Path) -> SandboxResult<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| SandboxError::ConfigError(format!("读取权限文件失败: {}", e)))?;
+        let loaded: Vec<Permission> = serde_json::from_str(&content)
+            .map_err(|e| SandboxError::ConfigError(format!("解析权限文件失败: {}", e)))?;
+        self.permissions = loaded;
+        Ok(())
+    }
+
+    /// 保存权限列表到文件
+    pub fn save_to_file(&self, path: &Path) -> SandboxResult<()> {
+        if let Some(parent) = path.parent() {
+            // R14-F12: 记录目录创建失败
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                tracing::warn!("创建权限文件目录失败: {}", e);
+            }
+        }
+        let content = serde_json::to_string_pretty(&self.permissions)
+            .map_err(|e| SandboxError::ConfigError(format!("序列化权限失败: {}", e)))?;
+        std::fs::write(path, content)
+            .map_err(|e| SandboxError::ConfigError(format!("写入权限文件失败: {}", e)))?;
+        Ok(())
+    }
+
+    /// 列出所有权限
+    pub fn list_permissions(&self) -> &[Permission] {
+        &self.permissions
+    }
+
+    /// 清理过期权限
+    pub fn cleanup_expired(&mut self) {
+        let now = Utc::now();
+        self.permissions
+            .retain(|p| p.expires_at.is_none_or(|t| now < t));
+    }
+
+    /// 保留旧接口兼容性
+    pub fn check_file_access(&self, path: &str) -> SandboxResult<()> {
+        match self.check_file_path(path, false) {
+            ApprovalResult::Approved | ApprovalResult::AutoApproved => Ok(()),
+            ApprovalResult::Denied { reason } => Err(SandboxError::FileSystemDenied(reason)),
+        }
+    }
+
+    /// 保留旧接口兼容性
+    pub fn check_network_access(&self, domain: &str) -> SandboxResult<()> {
+        match self.check_network(domain) {
+            ApprovalResult::Approved | ApprovalResult::AutoApproved => Ok(()),
+            ApprovalResult::Denied { reason } => Err(SandboxError::NetworkDenied(reason)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> SandboxConfig {
+        SandboxConfig::default()
+    }
+
+    fn strict_config() -> SandboxConfig {
+        SandboxConfig {
+            strict_mode: true,
+            ..SandboxConfig::default()
+        }
+    }
+
+    // ========== ActionTier 分级测试 ==========
+
+    #[test]
+    fn test_action_tier_from_risk() {
+        assert_eq!(
+            ActionTier::from_risk(&RiskLevel::Low),
+            ActionTier::AutoAllowed
+        );
+        assert_eq!(
+            ActionTier::from_risk(&RiskLevel::Medium),
+            ActionTier::RequiresPermission
+        );
+        assert_eq!(
+            ActionTier::from_risk(&RiskLevel::High),
+            ActionTier::RequiresPermission
+        );
+        assert_eq!(
+            ActionTier::from_risk(&RiskLevel::Dangerous),
+            ActionTier::RequiresPermission
+        );
+    }
+
+    #[test]
+    fn test_action_tier_requires_permission() {
+        assert!(!ActionTier::AutoAllowed.requires_permission());
+        assert!(ActionTier::RequiresPermission.requires_permission());
+    }
+
+    #[test]
+    fn test_classify_action_low_risk_non_strict() {
+        let pm = PermissionManager::new(test_config());
+        let req = OperationRequest::new(
+            OperationType::FileRead,
+            "/tmp/test.txt".to_string(),
+            RiskLevel::Low,
+        );
+        assert_eq!(pm.classify_action(&req), ActionTier::AutoAllowed);
+    }
+
+    #[test]
+    fn test_classify_action_high_risk() {
+        let pm = PermissionManager::new(test_config());
+        let req = OperationRequest::new(
+            OperationType::CommandExecute,
+            "rm -rf /".to_string(),
+            RiskLevel::Dangerous,
+        );
+        assert_eq!(pm.classify_action(&req), ActionTier::RequiresPermission);
+    }
+
+    #[test]
+    fn test_classify_action_low_risk_strict_mode() {
+        // 严格模式下即使 Low 风险也需审批
+        let pm = PermissionManager::new(strict_config());
+        let req = OperationRequest::new(
+            OperationType::FileRead,
+            "/tmp/test.txt".to_string(),
+            RiskLevel::Low,
+        );
+        assert_eq!(pm.classify_action(&req), ActionTier::RequiresPermission);
+    }
+
+    #[test]
+    fn test_permission_request_construction() {
+        let req =
+            PermissionRequest::new("执行命令: ls".to_string(), RiskLevel::Low, "ls".to_string());
+        assert!(!req.id.is_empty());
+        assert_eq!(req.tier, ActionTier::AutoAllowed);
+        assert_eq!(req.risk_level, RiskLevel::Low);
+    }
+
+    #[test]
+    fn test_permission_result_is_allowed() {
+        assert!(PermissionResult::Approved { message: None }.is_allowed());
+        assert!(PermissionResult::Approved {
+            message: Some("ok".to_string())
+        }
+        .is_allowed());
+        assert!(!PermissionResult::Denied {
+            reason: "no".to_string()
+        }
+        .is_allowed());
+        assert!(!PermissionResult::Timeout.is_allowed());
+    }
+
+    #[test]
+    fn test_permission_result_denial_reason() {
+        assert_eq!(
+            PermissionResult::Denied {
+                reason: "禁止".to_string()
+            }
+            .denial_reason(),
+            Some("禁止")
+        );
+        assert_eq!(
+            PermissionResult::Timeout.denial_reason(),
+            Some("审批超时，用户未响应")
+        );
+        assert_eq!(
+            PermissionResult::Approved { message: None }.denial_reason(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_permission_without_notifier_denied() {
+        // 未注入通知器时，request_permission 应返回 Denied
+        let pm = PermissionManager::new(test_config());
+        let req =
+            PermissionRequest::new("执行命令".to_string(), RiskLevel::Medium, "rm".to_string());
+        let result = pm.request_permission(req).await;
+        assert!(!result.is_allowed());
+        assert!(result.denial_reason().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_request_permission_with_notifier() {
+        // 注入一个总是批准的通知器
+        let mut pm = PermissionManager::new(test_config());
+        pm.set_notifier(Box::new(|_req| {
+            Box::pin(async {
+                PermissionResult::Approved {
+                    message: Some("测试批准".to_string()),
+                }
+            })
+        }));
+        let req =
+            PermissionRequest::new("执行命令".to_string(), RiskLevel::Medium, "ls".to_string());
+        let result = pm.request_permission(req).await;
+        assert!(result.is_allowed());
+    }
+
+    // ========== 命令检查测试 ==========
+
+    #[test]
+    fn test_check_command_whitelist() {
+        let pm = PermissionManager::new(test_config());
+        // 白名单中的命令应该被允许
+        assert!(pm.check_command("ls").is_allowed());
+        assert!(pm.check_command("git status").is_allowed());
+        assert!(pm.check_command("cargo build").is_allowed());
+        assert!(pm.check_command("npm install").is_allowed());
+    }
+
+    #[test]
+    fn test_check_command_dangerous_patterns() {
+        let pm = PermissionManager::new(test_config());
+        // 包含危险模式的命令应该被拒绝
+        assert!(!pm.check_command("sudo rm -rf /").is_allowed());
+        assert!(!pm.check_command("chmod 777 /etc/passwd").is_allowed());
+        assert!(!pm.check_command("rm -rf /home").is_allowed());
+        assert!(!pm.check_command("dd if=/dev/zero of=/dev/sda").is_allowed());
+    }
+
+    #[test]
+    fn test_check_command_blacklist() {
+        let pm = PermissionManager::new(test_config());
+        // 黑名单中的命令应该被拒绝
+        assert!(!pm.check_command("mkfs.ext4 /dev/sda1").is_allowed());
+    }
+
+    #[test]
+    fn test_check_command_format_powershell_cmdlets_allowed() {
+        // R-v1.0.386：PowerShell 的 Format-* cmdlet 不是磁盘格式化命令
+        let pm = PermissionManager::new(test_config());
+        assert!(pm.check_command("Get-Process | Format-Table").is_allowed());
+        assert!(pm.check_command("Get-ChildItem | Format-List").is_allowed());
+        assert!(pm.check_command("Get-Date -Format yyyy-MM-dd").is_allowed());
+        assert!(pm.check_command("Get-Service | Format-Wide").is_allowed());
+        // is_destructive_command 同样不得误判
+        assert!(!pm.is_destructive_command("Get-Process | Format-Table"));
+    }
+
+    #[test]
+    fn test_check_command_real_format_still_denied() {
+        // R-v1.0.386：真正的 format 磁盘命令（独立 token + 空格 + 参数）仍必须硬拦
+        let pm = PermissionManager::new(test_config());
+        assert!(!pm.check_command("format C:").is_allowed());
+        assert!(!pm.check_command("format /q /fs:NTFS D:").is_allowed());
+        assert!(pm.is_destructive_command("format /q c:"));
+        // format.com 走 Windows 危险命令列表
+        assert!(!pm.check_command("format.com E:").is_allowed());
+    }
+
+    #[test]
+    fn test_check_command_windows_dangerous() {
+        let pm = PermissionManager::new(test_config());
+        // Windows 危险命令应该被拒绝
+        assert!(!pm.check_command("format.com C:").is_allowed());
+        assert!(!pm.check_command("diskpart").is_allowed());
+        assert!(!pm.check_command("powershell -enc abc123").is_allowed());
+    }
+
+    #[test]
+    fn test_check_command_unknown_strict_mode() {
+        let pm = PermissionManager::new(strict_config());
+        // 严格模式下未知命令应该被拒绝
+        assert!(!pm.check_command("some_unknown_command").is_allowed());
+    }
+
+    #[test]
+    fn test_check_command_unknown_non_strict() {
+        let pm = PermissionManager::new(test_config());
+        // 非严格模式下未知命令应该被允许
+        assert!(pm.check_command("some_unknown_command").is_allowed());
+    }
+
+    #[test]
+    fn test_check_command_allows_legitimate_shell_usage() {
+        let pm = PermissionManager::new(test_config());
+        // 合法 shell 串联/管道/重定向应被允许：run_command 本身就是 shell 执行，
+        // 沙箱不再 blanket 禁止元字符，危险模式由 DANGEROUS_PATTERNS 与执行层
+        // is_dangerous_command 精确拦截
+        assert!(pm.check_command("ls | grep test").is_allowed());
+        assert!(pm.check_command("cat file.txt > output.txt").is_allowed());
+        assert!(pm.check_command("cd src && npm test").is_allowed());
+        assert!(pm.check_command("echo $HOME").is_allowed());
+        assert!(pm.check_command("git status && git diff").is_allowed());
+    }
+
+    #[test]
+    fn test_check_command_still_blocks_dangerous_patterns() {
+        let pm = PermissionManager::new(test_config());
+        // 危险模式仍然拦截（即使含元字符）
+        assert!(!pm.check_command("ls; rm -rf /").is_allowed());
+        assert!(!pm.check_command("rm -rf /tmp/test_bypass").is_allowed());
+        assert!(!pm.check_command("sudo rm -rf /").is_allowed());
+        assert!(!pm.check_command("mkfs.ext4 /dev/sda").is_allowed());
+    }
+
+    #[test]
+    fn test_check_command_case_insensitive() {
+        let pm = PermissionManager::new(test_config());
+        // 命令检查应该不区分大小写
+        assert!(pm.check_command("LS").is_allowed());
+        assert!(pm.check_command("Git status").is_allowed());
+    }
+
+    /// R10-DEEP-022: 验证 token 边界匹配消除误报
+    #[test]
+    fn test_check_command_no_false_positive_substring() {
+        let pm = PermissionManager::new(test_config());
+        // 原实现用 substring contains 会误报以下命令：
+        // "sudo" 不应拦 "echo sudoers" / "grep sudo file"
+        // 注意：这些命令本身不在白名单，但在非严格模式下应被允许（Approved）
+        assert!(
+            pm.check_command("echo sudoers").is_allowed(),
+            "echo sudoers 不应被 sudo 模式误报"
+        );
+        // "format" 不应拦 "format_data.py"（但这不是命令，构造一个合法的命令）
+        // 注：由于 echo 在白名单，"echo format_data" 应通过白名单检查
+        assert!(
+            pm.check_command("echo format_data").is_allowed(),
+            "echo format_data 不应被 format 模式误报"
+        );
+        // "mkfs" 不应拦 "mkfsreport.txt"（构造一个能通过白名单的命令）
+        assert!(
+            pm.check_command("cat mkfsreport.txt").is_allowed(),
+            "cat mkfsreport.txt 不应被 mkfs 模式误报"
+        );
+    }
+
+    /// R10-DEEP-022: 验证 token 边界匹配修复多空格绕过
+    #[test]
+    fn test_check_command_catches_whitespace_bypass() {
+        let pm = PermissionManager::new(test_config());
+        // 原实现用 substring contains 会绕过：
+        // "rm  -rf"（多空格）不匹配 "rm -rf" pattern
+        // 新实现用 split_whitespace 折叠多空格后匹配
+        assert!(
+            !pm.check_command("rm  -rf /tmp/test_bypass").is_allowed(),
+            "rm  -rf（多空格）应被 rm -rf 模式拦截"
+        );
+        assert!(
+            !pm.check_command("rm\t-rf /tmp/test_bypass").is_allowed(),
+            "rm\\t-rf（tab 分隔）应被 rm -rf 模式拦截"
+        );
+    }
+
+    /// R10-DEEP-022: 直接测试 command_contains_pattern 辅助函数
+    #[test]
+    fn test_command_contains_pattern_token_aware() {
+        // 单 token 精确匹配
+        assert!(command_contains_pattern("sudo ls", "sudo"));
+        assert!(command_contains_pattern("ls sudo", "sudo"));
+        // 单 token 边界前缀匹配
+        assert!(command_contains_pattern("mkfs.ext4 /dev/sda", "mkfs"));
+        assert!(command_contains_pattern("format.com C:", "format.com"));
+        // 单 token 不应误报（边界字符为字母数字）
+        assert!(!command_contains_pattern("echo sudoers", "sudo"));
+        assert!(!command_contains_pattern("cat mkfsreport", "mkfs"));
+        assert!(!command_contains_pattern("cat format_data", "format"));
+        // 多 token 精确匹配
+        assert!(command_contains_pattern("rm -rf /home", "rm -rf"));
+        assert!(command_contains_pattern("sudo rm -rf /", "rm -rf"));
+        // 多 token 前缀匹配（最后一个 token 以 = 结尾）
+        assert!(command_contains_pattern(
+            "dd if=/dev/zero of=/dev/sda",
+            "dd if="
+        ));
+        // 多空格折叠
+        assert!(command_contains_pattern("rm  -rf /home", "rm -rf"));
+        assert!(command_contains_pattern("rm\t-rf /home", "rm -rf"));
+        // 空模式
+        assert!(!command_contains_pattern("ls", ""));
+        // cmd 比 pattern 短
+        assert!(!command_contains_pattern("ls", "ls -la"));
+    }
+
+    /// R10-DEEP-022: 直接测试 token_matches 辅助函数
+    #[test]
+    fn test_token_matches_boundary_aware() {
+        // 精确匹配
+        assert!(token_matches("sudo", "sudo"));
+        assert!(token_matches("rm", "rm"));
+        // 边界前缀匹配（next char 为非字母数字/下划线/连字符）
+        assert!(token_matches("mkfs", "mkfs.ext4")); // next: '.'
+        assert!(token_matches("format", "format.com")); // next: '.'
+        assert!(token_matches("if=", "if=/dev/zero")); // next: '/'
+                                                       // 不应匹配（next char 为字母/下划线/连字符）
+        assert!(!token_matches("sudo", "sudoers")); // next: 'e'
+        assert!(!token_matches("sudo", "sudor")); // next: 'r'
+        assert!(!token_matches("mkfs", "mkfsreport")); // next: 'r'
+        assert!(!token_matches("format", "format_data")); // next: '_'
+                                                          // R-v1.0.386：连字符是 PowerShell "动词-名词" cmdlet 的标识符一部分，
+                                                          // 不能作为词边界（否则 Format-Table 被误判为 format）
+        assert!(!token_matches("rm", "rm-1")); // next: '-'
+        assert!(!token_matches("format", "format-table")); // Format-Table
+        assert!(!token_matches("format", "format-list")); // Format-List
+                                                          // 长度不足不匹配
+        assert!(!token_matches("sudo", "sud"));
+        assert!(!token_matches("sudo", "su"));
+    }
+
+    #[test]
+    fn test_extract_base_command() {
+        assert_eq!(PermissionManager::extract_base_command("ls -la"), "ls");
+        assert_eq!(PermissionManager::extract_base_command("git status"), "git");
+        assert_eq!(
+            PermissionManager::extract_base_command("cmd /c echo hello"),
+            "echo"
+        );
+        assert_eq!(
+            PermissionManager::extract_base_command("/usr/bin/cargo build"),
+            "cargo"
+        );
+    }
+
+    // ========== 文件路径检查测试 ==========
+
+    #[test]
+    fn test_check_file_path_protected() {
+        let pm = PermissionManager::new(test_config());
+        // 受保护路径应该被拒绝
+        assert!(!pm.check_file_path(".env", false).is_allowed());
+        assert!(!pm.check_file_path(".git/config", false).is_allowed());
+        assert!(!pm
+            .check_file_path("/home/user/.ssh/id_rsa", false)
+            .is_allowed());
+        assert!(!pm
+            .check_file_path("/home/user/.aws/credentials", true)
+            .is_allowed());
+    }
+
+    /// R9-IMPROVE-030: 回归测试——目录型受保护条目（尾部带 `/`）必须正确匹配路径组件
+    #[test]
+    fn test_path_matches_protected_directory_trailing_slash() {
+        use std::path::Path;
+        // 目录型条目（尾部带斜杠）
+        assert!(path_matches_protected(
+            Path::new("/home/user/.ssh/id_rsa"),
+            ".ssh/"
+        ));
+        assert!(path_matches_protected(
+            Path::new("/home/user/.aws/credentials"),
+            ".aws/"
+        ));
+        assert!(path_matches_protected(
+            Path::new("/root/.ssh/config"),
+            ".ssh/"
+        ));
+        // 目录型条目匹配该目录下的任意深度路径
+        assert!(path_matches_protected(
+            Path::new("/home/user/.ssh/sub/deep/key"),
+            ".ssh/"
+        ));
+        // 非匹配路径不应被误拦
+        assert!(!path_matches_protected(
+            Path::new("/home/user/my-ssh-notes.txt"),
+            ".ssh/"
+        ));
+        // 普通文件型条目仍正常工作
+        assert!(path_matches_protected(Path::new("/app/.env"), ".env"));
+        assert!(!path_matches_protected(
+            Path::new("/app/my-env.txt"),
+            ".env"
+        ));
+        // 路径后缀型条目
+        assert!(path_matches_protected(
+            Path::new("/app/.git/config"),
+            ".git/config"
+        ));
+        // 反斜杠尾部也应被规范化
+        assert!(path_matches_protected(
+            Path::new("C:\\Users\\user\\.ssh\\id_rsa"),
+            ".ssh\\"
+        ));
+    }
+
+    #[test]
+    fn test_check_file_path_normal() {
+        let pm = PermissionManager::new(test_config());
+        // 正常路径应该被允许
+        assert!(pm.check_file_path("src/main.rs", false).is_allowed());
+        assert!(pm.check_file_path("./README.md", true).is_allowed());
+    }
+
+    #[test]
+    fn test_check_file_path_traversal_blocked() {
+        let pm = PermissionManager::new(test_config());
+        // 包含 .. 的路径应被拒绝（路径遍历攻击）
+        assert!(!pm.check_file_path("../../etc/passwd", false).is_allowed());
+        assert!(!pm
+            .check_file_path("src/../../../etc/shadow", false)
+            .is_allowed());
+        assert!(!pm.check_file_path("./../.env", true).is_allowed());
+    }
+
+    #[test]
+    fn test_check_file_path_write_protected() {
+        let pm = PermissionManager::new(test_config());
+        // 写受保护路径也应该被拒绝
+        assert!(!pm.check_file_path(".env", true).is_allowed());
+    }
+
+    // ========== 操作检查测试 ==========
+
+    #[test]
+    fn test_check_operation_file_read() {
+        let pm = PermissionManager::new(test_config());
+        let request = OperationRequest::new(
+            OperationType::FileRead,
+            "src/main.rs".to_string(),
+            RiskLevel::Low,
+        );
+        assert!(pm.check_operation(&request).is_allowed());
+    }
+
+    #[test]
+    fn test_check_operation_command_dangerous() {
+        let pm = PermissionManager::new(test_config());
+        let request = OperationRequest::new(
+            OperationType::CommandExecute,
+            "sudo rm -rf /".to_string(),
+            RiskLevel::Dangerous,
+        );
+        assert!(!pm.check_operation(&request).is_allowed());
+    }
+
+    #[test]
+    fn test_check_operation_network_disabled() {
+        let mut config = test_config();
+        config.network_enabled = false;
+        let pm = PermissionManager::new(config);
+        let request = OperationRequest::new(
+            OperationType::NetworkAccess,
+            "https://example.com".to_string(),
+            RiskLevel::Low,
+        );
+        assert!(!pm.check_operation(&request).is_allowed());
+    }
+
+    // ========== 自动审批测试 ==========
+
+    #[test]
+    fn test_auto_approve_low_risk() {
+        let pm = PermissionManager::new(test_config());
+        let request = OperationRequest::new(
+            OperationType::FileRead,
+            "src/main.rs".to_string(),
+            RiskLevel::Low,
+        );
+        assert!(pm.auto_approve_low_risk(&request));
+    }
+
+    #[test]
+    fn test_auto_approve_high_risk() {
+        let pm = PermissionManager::new(test_config());
+        let request = OperationRequest::new(
+            OperationType::CommandExecute,
+            "rm file.txt".to_string(),
+            RiskLevel::High,
+        );
+        assert!(!pm.auto_approve_low_risk(&request));
+    }
+
+    #[test]
+    fn test_auto_approve_strict_mode() {
+        let pm = PermissionManager::new(strict_config());
+        let request = OperationRequest::new(
+            OperationType::FileRead,
+            "src/main.rs".to_string(),
+            RiskLevel::Low,
+        );
+        // 严格模式下不自动审批
+        assert!(!pm.auto_approve_low_risk(&request));
+    }
+
+    // ========== 旧接口兼容性测试 ==========
+
+    #[test]
+    fn test_check_file_access_compat() {
+        let pm = PermissionManager::new(test_config());
+        assert!(pm.check_file_access("src/main.rs").is_ok());
+        assert!(pm.check_file_access(".env").is_err());
+    }
+
+    #[test]
+    fn test_check_network_access_compat() {
+        let pm = PermissionManager::new(test_config());
+        assert!(pm.check_network_access("github.com").is_ok());
+
+        let mut config = test_config();
+        config.network_enabled = false;
+        let pm = PermissionManager::new(config);
+        assert!(pm.check_network_access("github.com").is_err());
+    }
+}

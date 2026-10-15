@@ -1,5 +1,5 @@
 # =============================================================================
-# CnCoder - 中国人的编码神器
+# SinoCode - 中国人的编码神器
 # AI 开发框架 - Rust Workspace 根配置
 # =============================================================================
 # 版本: 1.0.400
@@ -9,14 +9,14 @@
 [workspace]
 # 工作区包含的所有 crate 成员
 members = [
-    "crates/cncoder-core",      # 核心引擎：Agent Loop、上下文管理、会话管理
-    "crates/cncoder-models",    # 模型抽象层：多模型统一接口与适配器
-    "crates/cncoder-tools",     # 工具系统：内置工具 + MCP 客户端
-    "crates/cncoder-sandbox",   # 安全沙箱：权限控制、沙箱隔离、审计日志
-    "crates/cncoder-plugins",   # 插件系统：Skills/Hooks/Subagents/Commands
-    "crates/cncoder-cli",       # CLI 界面：终端交互、命令解析
-    "crates/cncoder-server",    # 本地 HTTP 服务：供 GUI 调用的后端服务
-    "crates/cncoder-evals",     # 离线评估 harness：脚本化任务集 + 转录 + 指标
+    "crates/sinocode-core",      # 核心引擎：Agent Loop、上下文管理、会话管理
+    "crates/sinocode-models",    # 模型抽象层：多模型统一接口与适配器
+    "crates/sinocode-tools",     # 工具系统：内置工具 + MCP 客户端
+    "crates/sinocode-sandbox",   # 安全沙箱：权限控制、沙箱隔离、审计日志
+    "crates/sinocode-plugins",   # 插件系统：Skills/Hooks/Subagents/Commands
+    "crates/sinocode-cli",       # CLI 界面：终端交互、命令解析
+    "crates/sinocode-server",    # 本地 HTTP 服务：供 GUI 调用的后端服务
+    "crates/sinocode-evals",     # 离线评估 harness：脚本化任务集 + 转录 + 指标
     "gui/src-tauri",            # Tauri GUI 桌面应用
 ]
 
@@ -29,9 +29,9 @@ resolver = "2"
 # 下次发版只改这里一行
 # =============================================================================
 [workspace.package]
-version = "1.0.473"
+version = "1.0.474"
 edition = "2021"
-authors = ["CnCoder Team"]
+authors = ["SinoCode Team"]
 license = "Apache-2.0"
 
 # =============================================================================
@@ -136,11 +136,11 @@ tract-onnx = "0.21"
 tokenizers = "0.21"
 
 # ── 内部 crate 依赖 ──
-cncoder-core = { path = "crates/cncoder-core" }
-cncoder-models = { path = "crates/cncoder-models" }
-cncoder-tools = { path = "crates/cncoder-tools" }
-cncoder-sandbox = { path = "crates/cncoder-sandbox" }
-cncoder-plugins = { path = "crates/cncoder-plugins" }
+sinocode-core = { path = "crates/sinocode-core" }
+sinocode-models = { path = "crates/sinocode-models" }
+sinocode-tools = { path = "crates/sinocode-tools" }
+sinocode-sandbox = { path = "crates/sinocode-sandbox" }
+sinocode-plugins = { path = "crates/sinocode-plugins" }
 
 # =============================================================================
 # 全局 Profile 配置
@@ -178,7 +178,7 @@ opt-level = 1
 # 自身代码保持 opt-level=0 保证快速增量编译。
 
 # ── 模糊匹配（字符级 DP，每次搜索都执行）──
-[profile.dev.package."cncoder-tools"]
+[profile.dev.package."sinocode-tools"]
 opt-level = 3
 
 # ── 正则表达式引擎（ripgrep 核心，grep/glob 工具高频使用）──

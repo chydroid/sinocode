@@ -7,7 +7,7 @@ tags:
   - playwright
   - frontend
   - e2e
-author: CnCoder
+author: SinoCode
 triggers:
   - 测试 web 应用
   - playwright 测试
@@ -72,7 +72,7 @@ import { test, expect } from '@playwright/test';
 
 test('首页正确渲染', async ({ page }) => {
   await page.goto('http://localhost:5173');
-  await expect(page).toHaveTitle(/CnCoder/);
+  await expect(page).toHaveTitle(/SinoCode/);
   await expect(page.locator('[data-testid="chat-input"]')).toBeVisible();
 });
 

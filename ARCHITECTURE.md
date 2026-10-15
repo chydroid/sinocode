@@ -1,33 +1,33 @@
-# CnCoder 架构文档
+# SinoCode 架构文档
 
 > AI 编码框架 — Rust Workspace + Tauri GUI
 
 ## 项目概览
 
-CnCoder 是一个基于 Rust 的 AI 编码框架，采用 Workspace 多 crate 架构 + Tauri 桌面 GUI。核心设计借鉴 Claude Code 与 Codex CLI，提供 Agent Loop、上下文压缩、插件兼容、进程隔离等能力。
+SinoCode 是一个基于 Rust 的 AI 编码框架，采用 Workspace 多 crate 架构 + Tauri 桌面 GUI。核心设计借鉴 Claude Code 与 Codex CLI，提供 Agent Loop、上下文压缩、插件兼容、进程隔离等能力。
 
 ## Crates 依赖关系图
 
 ```
-                         ┌─> cncoder-models
+                         ┌─> sinocode-models
                          │
-cncoder-cli ─┐           │
-cncoder-server ─┼─> cncoder-core ─┼─> cncoder-tools ─> cncoder-sandbox
+sinocode-cli ─┐           │
+sinocode-server ─┼─> sinocode-core ─┼─> sinocode-tools ─> sinocode-sandbox
 gui/src-tauri ─┘           │
-                           └─> cncoder-plugins
+                           └─> sinocode-plugins
 ```
 
 ## 各 Crate 职责
 
 | Crate | 职责 | 关键模块 |
 |-------|------|----------|
-| `cncoder-core` | 核心引擎：Agent Loop、上下文管理、会话管理 | `agent`, `context`, `session`, `checkpoint`, `subagent`, `memory` |
-| `cncoder-models` | 模型抽象层：多模型统一接口与适配器 | `provider`, `router`, `effort`, `types` |
-| `cncoder-tools` | 工具系统：内置工具 + MCP 客户端 | `registry`, `executor`, `mcp`, `mcp_server`, `partition`, `process_tree`, `tool_result_store` |
-| `cncoder-sandbox` | 安全沙箱：权限控制、沙箱隔离、审计日志 | `guard`, `permission`, `audit`, `os_sandbox` |
-| `cncoder-plugins` | 插件系统：Skills/Hooks/Subagents/Commands | `skills`, `hooks`, `subagents`, `marketplace`, `compat` |
-| `cncoder-cli` | CLI 终端交互界面 | — |
-| `cncoder-server` | 本地 HTTP 服务：供 GUI 调用的后端 | — |
+| `sinocode-core` | 核心引擎：Agent Loop、上下文管理、会话管理 | `agent`, `context`, `session`, `checkpoint`, `subagent`, `memory` |
+| `sinocode-models` | 模型抽象层：多模型统一接口与适配器 | `provider`, `router`, `effort`, `types` |
+| `sinocode-tools` | 工具系统：内置工具 + MCP 客户端 | `registry`, `executor`, `mcp`, `mcp_server`, `partition`, `process_tree`, `tool_result_store` |
+| `sinocode-sandbox` | 安全沙箱：权限控制、沙箱隔离、审计日志 | `guard`, `permission`, `audit`, `os_sandbox` |
+| `sinocode-plugins` | 插件系统：Skills/Hooks/Subagents/Commands | `skills`, `hooks`, `subagents`, `marketplace`, `compat` |
+| `sinocode-cli` | CLI 终端交互界面 | — |
+| `sinocode-server` | 本地 HTTP 服务：供 GUI 调用的后端 | — |
 | `gui/src-tauri` | Tauri GUI 桌面应用（Rust 后端 + React 前端） | — |
 
 ## GUI 前端架构
@@ -60,7 +60,7 @@ App
 ```
 用户操作 → React 事件 → invoke("@tauri-apps/api/core")
          → Tauri 后端 (src-tauri/src/commands.rs)
-         → cncoder-core / cncoder-tools / cncoder-plugins
+         → sinocode-core / sinocode-tools / sinocode-plugins
          → 返回 Result → React state 更新 → UI 重新渲染
 ```
 
@@ -72,7 +72,7 @@ App
 
 ### 1. Subagent Fork 进程隔离
 
-Subagent 采用真实进程隔离而非线程隔离，通过 `cncoder subagent-worker <config.json> <task>` 隐藏子命令启动子进程。父进程通过 Job Object `terminate_tree` 回收整个进程树（超时/取消时）。IPC 协议：config 文件 + 命令行 task / stdout 末行 JSON `SubagentResult`。
+Subagent 采用真实进程隔离而非线程隔离，通过 `sinocode subagent-worker <config.json> <task>` 隐藏子命令启动子进程。父进程通过 Job Object `terminate_tree` 回收整个进程树（超时/取消时）。IPC 协议：config 文件 + 命令行 task / stdout 末行 JSON `SubagentResult`。
 
 ### 2. 上下文压缩管线
 

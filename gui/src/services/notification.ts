@@ -38,8 +38,8 @@ export interface NotificationPermission {
 }
 
 // 本地存储键名
-const PERMISSION_STORAGE_KEY = "cncoder.notification.permission";
-const PREFS_STORAGE_KEY = "cncoder.notification.prefs";
+const PERMISSION_STORAGE_KEY = "sinocode.notification.permission";
+const PREFS_STORAGE_KEY = "sinocode.notification.prefs";
 
 /**
  * 通知偏好设置
@@ -164,7 +164,7 @@ export async function sendNotification(options: NotificationOptions): Promise<vo
     } catch (err) {
       console.warn("show_system_notification 失败，降级为应用内提醒:", err);
       window.dispatchEvent(
-        new CustomEvent("cncoder:notification", {
+        new CustomEvent("sinocode:notification", {
           detail: { title, body, type, sound },
         })
       );
@@ -195,7 +195,7 @@ export async function notifyQuestion(details?: string): Promise<void> {
   const prefs = getNotificationPrefs();
   if (!prefs.enabledOnQuestion) return;
 
-  const body = details || "需要您回答问题，请切换到 CnCoder 窗口。";
+  const body = details || "需要您回答问题，请切换到 SinoCode 窗口。";
   await sendNotification({
     title: "❓ 需要您回答",
     body,

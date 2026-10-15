@@ -6,7 +6,7 @@ tags:
   - review
   - code quality
   - workflow
-author: CnCoder (adapted from mattpocock-skills)
+author: SinoCode (adapted from mattpocock-skills)
 triggers:
   - 代码审查
   - code review

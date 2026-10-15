@@ -6,7 +6,7 @@ tags:
   - planning
   - workflow
   - core
-author: CnCoder
+author: SinoCode
 triggers:
   - 制定计划
   - plan mode

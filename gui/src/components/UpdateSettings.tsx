@@ -120,7 +120,7 @@ export function UpdateSettings({ onClose: _onClose }: UpdateSettingsProps) {
     }
     // 简单确认
     const confirmed = window.confirm(
-      `即将退出 CnCoder 并安装 ${state.latestVersion}。\n如有正在运行的任务，建议先保存或取消。\n\n确定继续？`,
+      `即将退出 SinoCode 并安装 ${state.latestVersion}。\n如有正在运行的任务，建议先保存或取消。\n\n确定继续？`,
     );
     if (!confirmed) return;
 

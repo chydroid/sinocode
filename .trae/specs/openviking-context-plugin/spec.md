@@ -1,13 +1,13 @@
 # OpenViking 上下文插件 + 可扩展插件安装入口 - 需求规格
 
 ## Overview
-- **Summary**：为 CnCoder 增加一个可扩展的「内置插件目录 + 一键安装」体系，首款插件为火山引擎 OpenViking 上下文数据库连接器（MCP 工具按需加载 + 记忆技能）；同时在设置窗口新增「插件」Tab，并借鉴 OpenViking 理念完善 CnCoder 已有的持久记忆（检索预算、任务完成自动沉淀）。
+- **Summary**：为 SinoCode 增加一个可扩展的「内置插件目录 + 一键安装」体系，首款插件为火山引擎 OpenViking 上下文数据库连接器（MCP 工具按需加载 + 记忆技能）；同时在设置窗口新增「插件」Tab，并借鉴 OpenViking 理念完善 SinoCode 已有的持久记忆（检索预算、任务完成自动沉淀）。
 - **Purpose**：让 LLM 在长任务/跨会话场景下能取到足够的历史信息，且插件工具「不用就不花 token」；用户安装插件有统一入口，后续新插件可低成本接入。
-- **Target Users**：CnCoder GUI 用户（主）；CLI/server 用户共享同一套插件 MCP 接线。
+- **Target Users**：SinoCode GUI 用户（主）；CLI/server 用户共享同一套插件 MCP 接线。
 
 ## Goals
-- 设置中出现「插件」Tab：官方插件卡片一键安装（表单收集参数 → 落盘到 `~/.cncoder/plugins/<id>/`）、停用/启用、卸载、改参重装、连接测试。
-- OpenViking 插件：纯连接器形态，对接用户自填的 OpenViking 服务（火山引擎云服务 URL+Key、自建远程、或用户自行部署的本机 `http://127.0.0.1:1933`）。CnCoder 不负责安装 openviking-server 本体。
+- 设置中出现「插件」Tab：官方插件卡片一键安装（表单收集参数 → 落盘到 `~/.sinocode/plugins/<id>/`）、停用/启用、卸载、改参重装、连接测试。
+- OpenViking 插件：纯连接器形态，对接用户自填的 OpenViking 服务（火山引擎云服务 URL+Key、自建远程、或用户自行部署的本机 `http://127.0.0.1:1933`）。SinoCode 不负责安装 openviking-server 本体。
 - MCP 工具按需加载：插件启用后、模型未激活对应技能前，`mcp__openviking__*` 工具 schema 不进入请求 tools 数组；常驻成本仅一行技能元数据。
 - 插件包声明的 MCP 服务器真正接线（现状：解析了但从不连接），支持 stdio 与 http 两种传输。
 - 借鉴 OpenViking 完善内置持久记忆：检索注入有预算上限；任务正常完成时复用已有任务摘要自动沉淀一条去重、限长的决策/经验记忆（可开关），全程零额外 LLM 调用。
@@ -21,18 +21,18 @@
 
 ## Background & Context
 - OpenViking（github.com/volcengine/OpenViking）：Agent 上下文数据库，viking:// 文件范式组织 memories/resources/skills，L0/L1/L2 分层；服务默认 `http://127.0.0.1:1933`，内置 MCP 端点 `/mcp`（streamable HTTP），本地模式免鉴权，远程用 `Authorization: Bearer <key>` 或 `X-Api-Key`；MCP 工具含 find/search/read/list/grep/glob/remember/add_resource/forget/health/tree/write/edit/add_skill。官方 Agent Plugins 包 = MCP 声明 + 4 个 SKILL.md 技能；本地部署需 Python 3.10+/Go 1.22+/C++ 编译器与火山 Ark embedding key，依赖重。火山引擎提供托管云服务。
-- 现有插件框架（crates/cncoder-plugins）：插件包位于 `~/.cncoder/plugins/<名>/`（含 `.claude-plugin/plugin.json`），可含 skills/hooks/commands/subagents/`mcp/servers.json`；禁用列表 `~/.cncoder/disabled_plugins.json`；技能元数据常驻、`load_skill` 工具按需加载正文（SkillLoader，[runtime.rs](file:///e:/develop/cncoder/crates/cncoder-plugins/src/runtime.rs)）。
-- 现状缺口：`ClaudeCodePlugin.mcp_servers` 解析后无任何消费方（[compat.rs](file:///e:/develop/cncoder/crates/cncoder-plugins/src/compat.rs) L689-L746），插件声明的 MCP 服务器从不连接；GUI 持久化 MCP 仅支持 stdio（[mcp.rs](file:///e:/develop/cncoder/crates/cncoder-tools/src/mcp.rs) `McpServerConfig`），但底层已有 `McpTransportConfig::Http{url,headers}` 与 `McpClient::from_transport_config`。
-- 现有持久记忆（[persistent_memory.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/persistent_memory.rs)）：SQLite FTS5 + Markdown 双层；每轮 `inject_context(用户消息, 5)` 检索 top-5 折叠为当轮 user 消息的 `<retrieved_context>` 前缀（[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) L6409-L6450，run/run_single 两路径一致）；仅显式 add 的内容可检索；GUI 已注入 store（lib.rs L2322）。
+- 现有插件框架（crates/sinocode-plugins）：插件包位于 `~/.sinocode/plugins/<名>/`（含 `.claude-plugin/plugin.json`），可含 skills/hooks/commands/subagents/`mcp/servers.json`；禁用列表 `~/.sinocode/disabled_plugins.json`；技能元数据常驻、`load_skill` 工具按需加载正文（SkillLoader，[runtime.rs](file:///e:/develop/sinocode/crates/sinocode-plugins/src/runtime.rs)）。
+- 现状缺口：`ClaudeCodePlugin.mcp_servers` 解析后无任何消费方（[compat.rs](file:///e:/develop/sinocode/crates/sinocode-plugins/src/compat.rs) L689-L746），插件声明的 MCP 服务器从不连接；GUI 持久化 MCP 仅支持 stdio（[mcp.rs](file:///e:/develop/sinocode/crates/sinocode-tools/src/mcp.rs) `McpServerConfig`），但底层已有 `McpTransportConfig::Http{url,headers}` 与 `McpClient::from_transport_config`。
+- 现有持久记忆（[persistent_memory.rs](file:///e:/develop/sinocode/crates/sinocode-core/src/persistent_memory.rs)）：SQLite FTS5 + Markdown 双层；每轮 `inject_context(用户消息, 5)` 检索 top-5 折叠为当轮 user 消息的 `<retrieved_context>` 前缀（[agent.rs](file:///e:/develop/sinocode/crates/sinocode-core/src/agent.rs) L6409-L6450，run/run_single 两路径一致）；仅显式 add 的内容可检索；GUI 已注入 store（lib.rs L2322）。
 - Agent 已具备 MCP 动态注册/注销与后台晚注册机制（agent.rs L5092/L5106/L5181、`mcp_late_register_resolved`、会话切换清理点 L3194 附近）。
-- 安装链路已有 Tauri command `install_plugin`（本地目录/Git URL/市场引用）与 PluginManager 浮窗（工具栏进入，[PluginManager.tsx](file:///e:/develop/cncoder/gui/src/components/PluginManager.tsx)）；设置窗口 Tab 定义在 [Settings.tsx](file:///e:/develop/cncoder/gui/src/components/Settings.tsx) L88-L109，无插件入口。
+- 安装链路已有 Tauri command `install_plugin`（本地目录/Git URL/市场引用）与 PluginManager 浮窗（工具栏进入，[PluginManager.tsx](file:///e:/develop/sinocode/gui/src/components/PluginManager.tsx)）；设置窗口 Tab 定义在 [Settings.tsx](file:///e:/develop/sinocode/gui/src/components/Settings.tsx) L88-L109，无插件入口。
 - 用户决策（2026-10-01）：① 不强制装 OpenViking 本体，优先连接器形态并完善已有记忆；② MCP 工具必须按需、不做全量常驻；③ 入口放设置内新 Tab；④ 插件包内置随程序分发、一键落盘。
 
 ## Functional Requirements
-- **FR-1 内置插件目录**：cncoder-plugins 提供内置 catalog（代码内置，不依赖网络）。每个条目含：id、显示名、描述、版本、官网、参数表单 schema（字段 id/标签/是否必填/默认值/是否密钥/占位提示）、文件生成器（参数 → 插件包相对路径文件列表）。首款条目 `openviking`。
+- **FR-1 内置插件目录**：sinocode-plugins 提供内置 catalog（代码内置，不依赖网络）。每个条目含：id、显示名、描述、版本、官网、参数表单 schema（字段 id/标签/是否必填/默认值/是否密钥/占位提示）、文件生成器（参数 → 插件包相对路径文件列表）。首款条目 `openviking`。
 - **FR-2 OpenViking 插件包内容**：安装后生成
   - `.claude-plugin/plugin.json`（标准清单）；
-  - `mcp/servers.json`：`{"x-cncoder-on-demand":true,"mcpServers":{"openviking":{"type":"http","url":"<base>/mcp","headers":{...}}}}`；base 为用户填写的服务地址，安装器负责规范化（去尾 `/`、无 `/mcp` 后缀时补 `/mcp`）；API Key 为空时不写 headers（本地免鉴权），非空时写 `Authorization: Bearer <key>`；
+  - `mcp/servers.json`：`{"x-sinocode-on-demand":true,"mcpServers":{"openviking":{"type":"http","url":"<base>/mcp","headers":{...}}}}`；base 为用户填写的服务地址，安装器负责规范化（去尾 `/`、无 `/mcp` 后缀时补 `/mcp`）；API Key 为空时不写 headers（本地免鉴权），非空时写 `Authorization: Bearer <key>`；
   - `skills/openviking-memory/SKILL.md`：精简中文记忆工作流技能（触发场景：跨会话/「上次/记住/回忆」/长任务找历史经验；先 search/find 后 read、先 L0/L1 摘要后 L2 全文；任务完成或用户明确要求时 remember/add_resource；工具不可达时降级跳过不阻塞任务；避免无谓每轮检索），含 YAML front matter（name/description/triggers/tags），正文 ≤ 800 汉字。
 - **FR-3 插件 MCP 接线**：宿主（GUI/CLI/server）加载插件运行时后，调和（reconcile）所有启用插件包的 MCP 声明：解析为 `McpTransportConfig`（支持 stdio/http）；非按需服务器按现有 MCP 启动策略异步连接注册；按需服务器仅登记不连接；与用户自有 MCP 同名时用户配置优先、跳过插件项；停用/卸载/改参重装后对应客户端停止、工具注销、配置刷新（复用现有 reload_plugin_runtime）。
 - **FR-4 按需激活**：启用 on-demand 插件时不连接不注册；当模型在会话内成功调用 `load_skill` 加载属于该插件包的技能（由 SKILL.md 路径的 `/plugins/<包名>/` 归属判定）时，宿主懒连接其声明的 MCP 服务器（30s 超时），list_tools 后注册进当前会话 registry 与共享 mcp_clients；同会话重复激活只连接一次；连接失败在 load_skill 工具结果中追加一行中性降级提示（服务不可达 + 引导去设置检查 URL/Key），任务继续；会话结束/切换/项目切换时注销工具并停止懒连接客户端。
@@ -55,7 +55,7 @@
 - **NFR-5 可扩展**：新增内置插件不需要改 Tauri 命令、设置 Tab 状态机与激活链路；catalog 条目驱动 UI 与安装。
 
 ## Constraints
-- **Technical**：Tauri 2 + React 18 + Rust workspace；MCP HTTP 传输与 streamable HTTP 握手已存在于 cncoder-tools；插件加载器对插件包只认含 `.claude-plugin/plugin.json` 的目录；Windows + PowerShell 7 为主要运行环境。
+- **Technical**：Tauri 2 + React 18 + Rust workspace；MCP HTTP 传输与 streamable HTTP 握手已存在于 sinocode-tools；插件加载器对插件包只认含 `.claude-plugin/plugin.json` 的目录；Windows + PowerShell 7 为主要运行环境。
 - **Business**：遵循版本铁律（本次 1.0.407 → 1.0.408，四文件同步 + CHANGELOG）；完成后默认走完整 Gitee 打包发布流程。
 - **Dependencies**：OpenViking 服务由用户自备（云或自建）；测试 MCP HTTP 通路使用本地 mock（沿用 mcp.rs 既有 HTTP 测试设施）。
 
@@ -68,11 +68,11 @@
 
 ### AC-1: 目录安装 OpenViking 插件包落盘正确
 - **Type**: `rule`
-- **Given**: 干净用户目录（`~/.cncoder/plugins/openviking` 不存在）
+- **Given**: 干净用户目录（`~/.sinocode/plugins/openviking` 不存在）
 - **When**: 调用 `catalog_install("openviking", {url:"https://ov.example.com/", api_key:"k1"})`
-- **Then**: 生成 `.claude-plugin/plugin.json`、`mcp/servers.json`（url 规范化为 `https://ov.example.com/mcp`、headers 含 `Authorization: Bearer k1`、含 `x-cncoder-on-demand:true`）、`skills/openviking-memory/SKILL.md`（front matter 合法、正文 ≤800 汉字）
+- **Then**: 生成 `.claude-plugin/plugin.json`、`mcp/servers.json`（url 规范化为 `https://ov.example.com/mcp`、headers 含 `Authorization: Bearer k1`、含 `x-sinocode-on-demand:true`）、`skills/openviking-memory/SKILL.md`（front matter 合法、正文 ≤800 汉字）
 - **Pass Condition**: Rust 单测断言全部文件存在且 JSON/字段精确匹配；api_key 留空时 headers 缺省
-- **Evidence**: cncoder-plugins catalog 单元测试日志
+- **Evidence**: sinocode-plugins catalog 单元测试日志
 
 ### AC-2: 未激活时工具 schema 零注入
 - **Type**: `rule`
@@ -104,7 +104,7 @@
 - **When**: GUI 启动加载插件；随后停用、再启用、卸载
 - **Then**: 启动时仅非按需服务器连接注册；停用即时注销、启用即时重连、卸载删目录并注销；与用户 MCP 同名服务器不被插件覆盖
 - **Pass Condition**: 对调和函数的单元测试（用 mock/假 transport 记录连接事件）覆盖四种状态迁移与同名跳过
-- **Evidence**: cncoder-plugins/宿主接线测试
+- **Evidence**: sinocode-plugins/宿主接线测试
 
 ### AC-6: 设置插件 Tab 端到端
 - **Type**: `rule`

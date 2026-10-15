@@ -2194,7 +2194,7 @@ describe("collapseCompletedProcesses", () => {
     it("无完成标志的纯问答轮次不折叠", () => {
       const items: ChatDisplayItem[] = [
         { type: "user", content: "你是谁" },
-        { type: "assistant", content: "我是 CnCoder。" },
+        { type: "assistant", content: "我是 SinoCode。" },
         { type: "user", content: "帮我修 bug" },
         { type: "tool_call", call_id: "c1", tool_name: "edit_file", status: "success" },
         { type: "assistant", content: "好的，我先看看代码。" },

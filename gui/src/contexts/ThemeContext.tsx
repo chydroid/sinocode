@@ -13,7 +13,7 @@ interface ThemeContextType {
 
 const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
 
-const THEME_KEY = 'cncoder-theme';
+const THEME_KEY = 'sinocode-theme';
 
 // 系统偏好检测
 function getSystemTheme(): Theme {

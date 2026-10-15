@@ -1,5 +1,5 @@
 # =============================================================================
-# CnCoder 打包并发布到 Gitee（一键脚本）
+# SinoCode 打包并发布到 Gitee（一键脚本）
 #
 # 用法：
 #   pwsh scripts/publish.ps1                      # 默认：复用已构建产物，发布 v1.0.464
@@ -13,7 +13,7 @@
 #   1. 预检：仓库 / 分支 / 工作树 / 产物 / token / 版本
 #   2. 版本同步：Cargo.toml → tauri.conf.json / package.json / README（sync-version.ps1）
 #   3. CHANGELOG / README 已在编辑阶段写好，这里只校验版本一致性
-#   4. 清理临时分析文件（.cncoder 下的 dump/analysis 脚本，gitignore，不入库）
+#   4. 清理临时分析文件（.sinocode 下的 dump/analysis 脚本，gitignore，不入库）
 #   5. 构建（可选）：GNU 工具链增量构建 CLI + GUI + NSIS；复用模式直接取现成产物
 #   6. git add 全部改动源文件 → commit → tag → push（免交互 PAT）
 #   7. Gitee Release：创建/更新 + 上传附件（幂等覆盖同名）
@@ -61,7 +61,7 @@ $env:CC  = "$mingw\x86_64-w64-mingw32-gcc.exe"
 $env:CXX = "$mingw\x86_64-w64-mingw32-g++.exe"
 $env:AR  = "$mingw\ar.exe"
 
-$owner = "chydroid"; $repo = "cncoder"
+$owner = "chydroid"; $repo = "sinocode"
 $tag   = "v$Version"
 
 # token：优先环境变量 GITEE_PAT，回退历史 CHY 文件
@@ -74,13 +74,13 @@ if (-not $token -and -not $WhatIf) { Die "缺少 Gitee token：设置环境变�
 if ($token) { $token = $token.Trim() }
 
 # 产物路径（GNU 工具链独立 target 目录）
-$cliExe  = "target-gnu-cli\$gnuTgt\release\cncoder.exe"
+$cliExe  = "target-gnu-cli\$gnuTgt\release\sinocode.exe"
 $rgExe   = "resources\bin\rg.exe"
-$guiExe  = "target-gnu-gui\$gnuTgt\release\cncoder-gui.exe"
+$guiExe  = "target-gnu-gui\$gnuTgt\release\sinocode-gui.exe"
 $nsisDir = "target-gnu-gui\$gnuTgt\release\bundle\nsis"
-$zipName = "CnCoder_CLI_${Version}_win64.zip"
-$exeName = "CnCoder_${Version}_x64-setup.exe"
-$workDir = Join-Path $env:TEMP "cncoder_pub_$Version"
+$zipName = "SinoCode_CLI_${Version}_win64.zip"
+$exeName = "SinoCode_${Version}_x64-setup.exe"
+$workDir = Join-Path $env:TEMP "sinocode_pub_$Version"
 $zipPath = Join-Path $workDir $zipName
 
 $api = "https://gitee.com/api/v5/repos/$owner/$repo/releases"
@@ -165,9 +165,9 @@ else { Write-Host "待提交改动：$($changed -join ', ')" }
 
 # ── 4. 清理临时文件 ──────────────────────────────────────────────────────────
 Step "清理临时文件"
-# 只清发布工作目录（%TEMP%\cncoder_pub_*）；.cncoder 下的构建脚本与日志按需保留，不动
-$tmpDirs = @(Get-ChildItem "$env:TEMP\cncoder_pub_*" -ErrorAction SilentlyContinue)
-if ($tmpDirs.Count -eq 0) { Ok "无 cncoder_pub_* 临时目录需要清理" }
+# 只清发布工作目录（%TEMP%\sinocode_pub_*）；.sinocode 下的构建脚本与日志按需保留，不动
+$tmpDirs = @(Get-ChildItem "$env:TEMP\sinocode_pub_*" -ErrorAction SilentlyContinue)
+if ($tmpDirs.Count -eq 0) { Ok "无 sinocode_pub_* 临时目录需要清理" }
 elseif ($WhatIf) { Warn "WhatIf：将删除 $($tmpDirs.Count) 个临时目录：$($tmpDirs.FullName -join ', ')" }
 else {
   $tmpDirs | ForEach-Object { Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
@@ -184,19 +184,19 @@ $needNsis = $Build -or $VersionBumped -or (-not (Test-Path $nsisExe))
 
 if ($needCli -or $needNsis) {
   if ($WhatIf) {
-    if ($needCli)  { Warn "WhatIf：将执行 .cncoder\cli_gnu_build.ps1（GNU 增量重建 CLI，嵌入 $Version）" }
-    if ($needNsis) { Warn "WhatIf：将执行 .cncoder\nsis_build.ps1（增量重跑 GUI + NSIS bundle，产出 $exeName）" }
+    if ($needCli)  { Warn "WhatIf：将执行 .sinocode\cli_gnu_build.ps1（GNU 增量重建 CLI，嵌入 $Version）" }
+    if ($needNsis) { Warn "WhatIf：将执行 .sinocode\nsis_build.ps1（增量重跑 GUI + NSIS bundle，产出 $exeName）" }
   } else {
     if ($needCli) {
       Step "GNU 构建 CLI（嵌入 $Version）"
-      & pwsh -NoProfile -ExecutionPolicy Bypass -File ".cncoder\cli_gnu_build.ps1"
-      if (-not (Test-Path $cliExe)) { Die "CLI 构建失败（详见 .cncoder\cli_gnu_build.log 尾部）" }
+      & pwsh -NoProfile -ExecutionPolicy Bypass -File ".sinocode\cli_gnu_build.ps1"
+      if (-not (Test-Path $cliExe)) { Die "CLI 构建失败（详见 .sinocode\cli_gnu_build.log 尾部）" }
       Ok "CLI 构建完成：$cliExe"
     }
     if ($needNsis) {
       Step "GNU 构建 NSIS bundle（产出 $exeName）"
-      & pwsh -NoProfile -ExecutionPolicy Bypass -File ".cncoder\nsis_build.ps1"
-      if (-not (Test-Path $nsisExe)) { Die "NSIS 打包失败（详见 .cncoder\nsis_build.log 尾部），期望产物：$nsisExe" }
+      & pwsh -NoProfile -ExecutionPolicy Bypass -File ".sinocode\nsis_build.ps1"
+      if (-not (Test-Path $nsisExe)) { Die "NSIS 打包失败（详见 .sinocode\nsis_build.log 尾部），期望产物：$nsisExe" }
       Ok "NSIS 打包完成：$nsisExe"
     }
   }
@@ -213,9 +213,9 @@ if (-not $WhatIf) {
   if ((Get-Item $nsisExe).LastWriteTime -lt (Get-Item "gui\src-tauri\tauri.conf.json").LastWriteTime) {
     Die "NSIS 产物 mtime 早于 tauri.conf.json 版本变更，未嵌入 $Version —— 请删除产物或加 -Build 重建"
   }
-  # 生成 CLI zip：cncoder.exe + bin\rg.exe（与既有 CLI 包结构一致）
+  # 生成 CLI zip：sinocode.exe + bin\rg.exe（与既有 CLI 包结构一致）
   New-Item -ItemType Directory -Force -Path $workDir | Out-Null
-  Copy-Item $cliExe (Join-Path $workDir "cncoder.exe") -Force
+  Copy-Item $cliExe (Join-Path $workDir "sinocode.exe") -Force
   New-Item -ItemType Directory -Force -Path (Join-Path $workDir "bin") | Out-Null
   Copy-Item $rgExe (Join-Path $workDir "bin\rg.exe") -Force
   if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
@@ -223,7 +223,7 @@ if (-not $WhatIf) {
   Ok "CLI zip：$zipPath（$([math]::Round((Get-Item $zipPath).Length/1MB,1)) MB）"
   Ok "NSIS 安装包：$nsisExe（$([math]::Round((Get-Item $nsisExe).Length/1MB,1)) MB）"
 } else {
-  Warn "WhatIf：将生成 CLI zip $zipName（cncoder.exe + bin\rg.exe）"
+  Warn "WhatIf：将生成 CLI zip $zipName（sinocode.exe + bin\rg.exe）"
   Warn "WhatIf：将上传附件：$exeName（NSIS 安装包）、$zipName（CLI 便携包）"
 }
 
@@ -318,18 +318,18 @@ Step "Gitee Release：$tag"
 # release 正文：取 CHANGELOG 对应版本段落（UTF-8 显式解码，避免 GBK 乱码）
 $changelog = [System.IO.File]::ReadAllText((Join-Path $repoRoot "CHANGELOG.md"), [System.Text.Encoding]::UTF8)
 $mSec = [regex]::Match($changelog, ("(?s)## \[" + [regex]::Escape($Version) + "\].*?(?=\n## \[|\z)"))
-$body = if ($mSec.Success) { $mSec.Value.TrimEnd("`r", "`n") } else { "CnCoder v$Version" }
+$body = if ($mSec.Success) { $mSec.Value.TrimEnd("`r", "`n") } else { "SinoCode v$Version" }
 if (-not $mSec.Success) { Warn "CHANGELOG 未找到 [$Version] 段，release 正文使用兜底值" }
 if ($Note) { $body += "`n`n$Note" }
 
 if ($WhatIf) {
-  Warn "WhatIf：将创建/复用 release `CnCoder v$Version`（tag=$tag，正文取 CHANGELOG [$Version] 段）"
+  Warn "WhatIf：将创建/复用 release `SinoCode v$Version`（tag=$tag，正文取 CHANGELOG [$Version] 段）"
   Warn "WhatIf：将上传附件：$exeName（NSIS 安装包）、$zipName（CLI 便携包）；同名已存在则跳过重传（Gitee 无附件删除 API，幂等）"
 } else {
   if (-not $token) { Die "缺少 Gitee token（GITEE_PAT），无法发布" }
   # 幂等：已存在同名 tag 的 release 则走更新/续传，不重复创建
   $rel = Get-GiteeJson "$api/tags/$tag"
-  $payload = @{ tag_name = $tag; name = "CnCoder v$Version"; body = $body; target_commitish = $Branch; draft = $false; prerelease = $false }
+  $payload = @{ tag_name = $tag; name = "SinoCode v$Version"; body = $body; target_commitish = $Branch; draft = $false; prerelease = $false }
   if ($rel -and $rel.id) {
     Warn "release 已存在（id=$($rel.id)），不重复创建，走更新/续传（幂等）"
     $upd = Invoke-GiteeJson -Method "Patch" -Uri "$api/$($rel.id)" -Payload $payload
@@ -341,7 +341,7 @@ if ($WhatIf) {
       # 幽灵 release 复查 + 最小 ASCII body 兜底（与 publish_gitee.ps1 实测方案一致）
       $phantom = Get-GiteeJson "$api/tags/$tag"
       if (-not ($phantom -and $phantom.id)) {
-        $mini = @{ tag_name = $tag; name = "CnCoder v$Version"; body = "CnCoder v$Version"; target_commitish = $Branch; draft = $false; prerelease = $false }
+        $mini = @{ tag_name = $tag; name = "SinoCode v$Version"; body = "SinoCode v$Version"; target_commitish = $Branch; draft = $false; prerelease = $false }
         $create2 = Invoke-GiteeJson -Method "Post" -Uri "$api" -Payload $mini
         if (-not $create2.Success) { Die "创建 release 失败 HTTP $($create2.Status)：$($create2.Body)" }
         $newId = ($create2.Body | ConvertFrom-Json).id
@@ -493,7 +493,7 @@ if ($WhatIf) {
 #      pwsh scripts\publish.ps1              # 一键真发布（自动：
 #        - Cargo.toml bump + sync-version + package-lock 同步
 #        - 版本变更时 GNU 增量重编 CLI + 重跑 NSIS bundle（嵌入新版本）
-#        - 生成 CLI zip（cncoder.exe + bin\rg.exe）
+#        - 生成 CLI zip（sinocode.exe + bin\rg.exe）
 #        - git add/commit/tag/push
 #        - Gitee Release 双附件幂等上传
 #        - 清理全部历史 release（只留最新））

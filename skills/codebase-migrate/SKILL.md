@@ -6,7 +6,7 @@ tags:
   - refactoring
   - migration
   - batch
-author: CnCoder
+author: SinoCode
 triggers:
   - 代码迁移
   - 框架升级

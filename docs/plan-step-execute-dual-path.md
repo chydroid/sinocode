@@ -1,7 +1,7 @@
 # P0 实施计划：消除工具执行串/并行双路径（`step_execute`）
 
 > **本文件是自包含的**：一个全新的会话只读本文件即可开工，无需任何前置上下文。
-> 状态：待执行 | 基线：CnCoder v1.0.416（`f0a4b60`）| 风险等级：**高**
+> 状态：待执行 | 基线：SinoCode v1.0.416（`f0a4b60`）| 风险等级：**高**
 
 ---
 
@@ -90,7 +90,7 @@
 
 ---
 
-## 3. Pi 的参考设计（`E:\develop\cncoder-ref\pi`）
+## 3. Pi 的参考设计（`E:\develop\sinocode-ref\pi`）
 
 `packages/agent/src/agent-loop.ts`：
 - `prepareToolCall`（`:707`）—— 守卫（`beforeToolCall` 等副作用只跑一次）
@@ -107,8 +107,8 @@
 ## 4. Step 0：建立基线（**必做，不可跳过**）
 
 ```bash
-cd /e/develop/cncoder
-CARGO_INCREMENTAL=0 cargo test -p cncoder-core -p cncoder-tools --no-fail-fast
+cd /e/develop/sinocode
+CARGO_INCREMENTAL=0 cargo test -p sinocode-core -p sinocode-tools --no-fail-fast
 ```
 
 **v1.0.416 已知既有失败（不是你引入的）**：
@@ -150,7 +150,7 @@ CARGO_INCREMENTAL=0 cargo test -p cncoder-core -p cncoder-tools --no-fail-fast
 4. `ToolCallStarted` / `ToolCallFinished` 事件配对完整（既有测试
    `test_run_tool_call_invalid_json_pairs_finished`、`test_process_tool_calls_pairs_finished_for_exec` 必须仍通过）。
 5. **每补一项都要有覆盖它的回归测试**（尤其并发轮次下的生效验证）。
-6. 全量测试与基线**逐条比对无新增失败**；`CARGO_INCREMENTAL=0 cargo clippy -p cncoder-core --all-targets` 零警告。
+6. 全量测试与基线**逐条比对无新增失败**；`CARGO_INCREMENTAL=0 cargo clippy -p sinocode-core --all-targets` 零警告。
 7. 版本号按项目铁律递增，并跑 `pwsh scripts/sync-version.ps1`（从 Bash 调 `pwsh` 会被安全策略拦，须用 PowerShell 工具）。
 8. 更新 `CHANGELOG.md` 顶部新版本段。
 
@@ -173,6 +173,6 @@ git revert <sha>
 
 - 差距分析报告（完整证据链 + 本次修正记录）：`docs/pi-gap-analysis-2026-10.md` §3.2 / §3.5
 - Pi 参考源码：`E:\develop\cnoder-ref\pi\packages\agent\src\agent-loop.ts`（`:530-660`, `:707`, `:820`, `:853`）
-- 9 处历史 bug 注释现场：`crates/cncoder-core/src/agent.rs` `:16441` `:16462` `:16557` `:16581` `:16589` `:16600` `:16665` `:16705` `:16740`
+- 9 处历史 bug 注释现场：`crates/sinocode-core/src/agent.rs` `:16441` `:16462` `:16557` `:16581` `:16589` `:16600` `:16665` `:16705` `:16740`
 - 6 项单侧能力：`create_checkpoint` / `publish_tool_started` / `publish_tool_completed` / `task_mutation_observed` / `maybe_spawn_background_watch` / `is_anchor_reread_tool`
 

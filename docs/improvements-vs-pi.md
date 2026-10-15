@@ -1,6 +1,6 @@
-# CnCoder vs pi-app：差距分析与改进方案
+# SinoCode vs pi-app：差距分析与改进方案
 
-> 对齐对象：`E:\develop\cncoder-ref\pi-app`（基于 `@earendil-works/pi-coding-agent`）。
+> 对齐对象：`E:\develop\sinocode-ref\pi-app`（基于 `@earendil-works/pi-coding-agent`）。
 > 目标：识别本项目薄弱、而 pi-app 明显更好的方面，并给出可落地的改进方案与取舍。
 > 状态：`[x]` 表示本轮已实施；`[ ]` 表示已出方案待下轮实施。
 
@@ -11,7 +11,7 @@
 ### [x] 1. 压缩过程透明化（TimelineSummary 独立展示 + 结构化解析）
 
 pi-app 把「压缩摘要」作为独立 TimelineSummary 消息展示，且用 `<read-files>` / `<modified-files>` 结构化标签让前端解析。
-CnCoder 此前 `compaction` 事件在前端只是 `flushAssistant()` 丢弃，用户对"压缩后丢了什么"完全不可见。
+SinoCode 此前 `compaction` 事件在前端只是 `flushAssistant()` 丢弃，用户对"压缩后丢了什么"完全不可见。
 
 已落地（全链路）：
 - 后端 `AgentStreamEvent::CompactionPerformed` 新增 `summary: Option<String>`，压缩完成事件携带 LLM 摘要。
@@ -27,7 +27,7 @@ CnCoder 此前 `compaction` 事件在前端只是 `flushAssistant()` 丢弃，�
 
 ### 输入缓存命中率（缓存已较成熟，无需大改）
 
-探索结论：CnCoder 在 prompt cache 上已具备 pi/前沿 Coder 的多层设计，并非薄弱点：
+探索结论：SinoCode 在 prompt cache 上已具备 pi/前沿 Coder 的多层设计，并非薄弱点：
 - `context.rs::build_system_message_split`：**Tier1 静态 / Tier2 半动态 / Tier3 动态** 三 tier 拆分系统提示。
 - `build_system_message_incremental` + `compute_static_hash`：Tier1 未变时增量复用，跳过 prefill 重建。
 - 会话时间戳而非每次推理时间（`agent.rs:2336/7834`）：系统提示在会话内保持不变。
@@ -50,7 +50,7 @@ CnCoder 此前 `compaction` 事件在前端只是 `flushAssistant()` 丢弃，�
 
 > 下表按「到达用户价值 / 实施成本」排序，权衡取舍避免过度工程。
 
-| # | pi-app 做得更好 | CnCoder 现状/差距 | 改进方案与取舍 | 优先级 |
+| # | pi-app 做得更好 | SinoCode 现状/差距 | 改进方案与取舍 | 优先级 |
 |---|---|---|---|---|
 | 1 | `/compact` 手动压缩斜杠命令 + 自定义压缩指令 | 仅自动压缩触发，无可手动压缩入口 | 暴露 `compress_context` Tauri 命令 + 前端斜杠命令/按钮；自动与手动统一走 `step_compact`；长期加 `user directives` 参数 | 中 |
 | 2 | ask_user 多模态 ExtensionUi（select/confirm/input/editor/custom） | 仅单选 options 的 ask_user | 扩展 `ask_user` 工具 schema：`ask_kind ∈ {select,confirm,input,editor}`；后端 `ApprovalRequired` 带 `kind` + `submissionSchema`；前端按 kind 渲染对应输入 UI（combobox/文本/多行编辑器） | 中 |
@@ -73,10 +73,10 @@ CnCoder 此前 `compaction` 事件在前端只是 `flushAssistant()` 丢弃，�
 复用既有 `soft_interrupt` 软中断队列，避免另起一套，回归风险低：
 
 - **后端**：
-  - 新增 Tauri 命令 `queue_user_steer(sessionId, content, urgent=false)`：[lib.rs](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs) 内实现，把消息写入 `soft_interrupt` 队列（`SoftInterruptSource::UserMessage`），返回该会话当前待处理条数。
-  - `inject_soft_interrupts` 统一三处注入点：[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs)：并发工具后置、串行工具后置（G14）+ **新增迭代边界 `drain_steering_queue`**（每次推理前消费）。用户来源以 `role:user` 注入（让模型当作新指令回应）、系统通知仍为 `system`。
+  - 新增 Tauri 命令 `queue_user_steer(sessionId, content, urgent=false)`：[lib.rs](file:///e:/develop/sinocode/gui/src-tauri/src/lib.rs) 内实现，把消息写入 `soft_interrupt` 队列（`SoftInterruptSource::UserMessage`），返回该会话当前待处理条数。
+  - `inject_soft_interrupts` 统一三处注入点：[agent.rs](file:///e:/develop/sinocode/crates/sinocode-core/src/agent.rs)：并发工具后置、串行工具后置（G14）+ **新增迭代边界 `drain_steering_queue`**（每次推理前消费）。用户来源以 `role:user` 注入（让模型当作新指令回应）、系统通知仍为 `system`。
 - **前端**：
-  - [`ChatPanel.tsx`](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx) `handleSend` 运行分支改为调用 `invoke("queue_user_steer", { sessionId, content })`；输入框在运行中保持可发送。
+  - [`ChatPanel.tsx`](file:///e:/develop/sinocode/gui/src/components/ChatPanel.tsx) `handleSend` 运行分支改为调用 `invoke("queue_user_steer", { sessionId, content })`；输入框在运行中保持可发送。
   - 新增「补充消息」队列面板：展示每条的状态（排队中 / 已发送 / 发送失败）、待处理计数；Agent 产出新内容或任务结束、切换会话时自动推进状态并清空。
 - **收益**：Agent 运行中可连续发多条消息实时 steering/followUp，无需等 `done`。区分于 `send_message`（立即打断重开一轮）。
 
@@ -84,10 +84,10 @@ CnCoder 此前 `compaction` 事件在前端只是 `flushAssistant()` 丢弃，�
 
 在修复「压缩后任务总结不相关 / 提前结束」「search_in_file 参数兼容」两大关键问题后，实施 B 组低优先级改进：
 
-- **#7 压缩卡片懒加载**：[agent.rs](file:///e:/develop/cncoder/crates/cncoder-core/src/agent.rs) 在压缩时对尾部最多 30 条被裁消息做 `CompactionSourceMsg`（role + 截断 content）快照，随 `CompactionPerformed.source` 下发；[ChatPanel.tsx](file:///e:/develop/cncoder/gui/src/components/ChatPanel.tsx) 的 `CompactionSummaryCard` 增加「查看被压缩的原始消息」懒加载入口，按需展开原始内容。
-- **#8 会话/消息引用跳转**：[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts) 用 djb2 哈希为 user/assistant 消息生成稳定锚点 `#msg-<id>`；ChatPanel 监听 `hashchange` 自动滚动定位 + 短暂高亮，每条消息带「复制跳转链接」按钮。
-- **#5 编辑冲突检测**：[chatTransformers.ts](file:///e:/develop/cncoder/gui/src/utils/chatTransformers.ts) `computeFileEditWarnings` 追踪 file→edits 序列，对同一文件被重复修改的编辑工具调用在卡片上显示黄色「潜在冲突」提示（含此前修改次数）。
-- **#10 repo_map 失效事件**：[fs_watch.rs](file:///e:/develop/cncoder/gui/src-tauri/src/fs_watch.rs) 用 `notify` 递归监听项目根，排除 `target`/`node_modules`/`.git`/`.cncoder` 等噪音目录，900ms 去抖合并后 emit `repo_map_invalidated`；[lib.rs 新增 `codegraph_refresh` 命令](file:///e:/develop/cncoder/gui/src-tauri/src/lib.rs) 重建 CodeGraph 索引；[useRepoMapInvalidation.ts](file:///e:/develop/cncoder/gui/src/hooks/useRepoMapInvalidation.ts) 前端监听并弹「刷新索引」toast，完成后提示符号数。
+- **#7 压缩卡片懒加载**：[agent.rs](file:///e:/develop/sinocode/crates/sinocode-core/src/agent.rs) 在压缩时对尾部最多 30 条被裁消息做 `CompactionSourceMsg`（role + 截断 content）快照，随 `CompactionPerformed.source` 下发；[ChatPanel.tsx](file:///e:/develop/sinocode/gui/src/components/ChatPanel.tsx) 的 `CompactionSummaryCard` 增加「查看被压缩的原始消息」懒加载入口，按需展开原始内容。
+- **#8 会话/消息引用跳转**：[chatTransformers.ts](file:///e:/develop/sinocode/gui/src/utils/chatTransformers.ts) 用 djb2 哈希为 user/assistant 消息生成稳定锚点 `#msg-<id>`；ChatPanel 监听 `hashchange` 自动滚动定位 + 短暂高亮，每条消息带「复制跳转链接」按钮。
+- **#5 编辑冲突检测**：[chatTransformers.ts](file:///e:/develop/sinocode/gui/src/utils/chatTransformers.ts) `computeFileEditWarnings` 追踪 file→edits 序列，对同一文件被重复修改的编辑工具调用在卡片上显示黄色「潜在冲突」提示（含此前修改次数）。
+- **#10 repo_map 失效事件**：[fs_watch.rs](file:///e:/develop/sinocode/gui/src-tauri/src/fs_watch.rs) 用 `notify` 递归监听项目根，排除 `target`/`node_modules`/`.git`/`.sinocode` 等噪音目录，900ms 去抖合并后 emit `repo_map_invalidated`；[lib.rs 新增 `codegraph_refresh` 命令](file:///e:/develop/sinocode/gui/src-tauri/src/lib.rs) 重建 CodeGraph 索引；[useRepoMapInvalidation.ts](file:///e:/develop/sinocode/gui/src/hooks/useRepoMapInvalidation.ts) 前端监听并弹「刷新索引」toast，完成后提示符号数。
 
 ---
 

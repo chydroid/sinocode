@@ -1,5 +1,5 @@
 // =============================================================================
-// CnCoder 自动更新模块
+// SinoCode 自动更新模块
 // =============================================================================
 // 单一状态源设计：
 //   仅靠 update_pending.json 一个文件标记更新状态，避免锁文件/多种状态打架。
@@ -27,7 +27,7 @@ use tauri::Emitter;
 
 /// Gitee 仓库（可硬编码，后续如需配置化再迁移）
 const GITEE_OWNER: &str = "chydroid";
-const GITEE_REPO: &str = "cncoder";
+const GITEE_REPO: &str = "sinocode";
 
 /// /releases 单页大小。Gitee /releases 按**创建时间升序**返回（最新在列表尾部）。
 /// 旧实现固定 per_page=20：仓库 release 总数超过 20 后（v1.0.453 时已达 22 个），
@@ -38,7 +38,7 @@ const RELEASES_PER_PAGE: u32 = 100;
 const MAX_RELEASE_PAGES: u32 = 5;
 
 /// 临时子目录名
-const UPDATE_DIR_NAME: &str = "cncoder_update";
+const UPDATE_DIR_NAME: &str = "sinocode_update";
 
 /// pending 标记文件名（放安装目录旁边，重启后可读取）
 const PENDING_MARKER: &str = "update_pending.json";
@@ -139,7 +139,7 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
 /// ## 为什么不能直接用 `releases.first()`
 ///
 /// Gitee `GET /releases` 返回的顺序**不是**创建时间倒序。实测
-/// `chydroid/cncoder`：
+/// `chydroid/sinocode`：
 ///
 /// ```text
 /// [0] v1.0.430  created_at=2026-10-05T15:32:30   ← 更早，却排在第 0 位
@@ -276,7 +276,7 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent("CnCoder-AutoUpdate/1.0")
+        .user_agent("SinoCode-AutoUpdate/1.0")
         .build()
         .map_err(|e| format!("HTTP client init failed: {}", e))?;
 
@@ -325,7 +325,7 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
             exe_url = dl.clone();
             exe_size = size;
         }
-        // CLI zip: 匹配 CnCoder_CLI_*.zip
+        // CLI zip: 匹配 SinoCode_CLI_*.zip
         if name.contains("CLI") && name.ends_with(".zip") && cli_zip_url.is_empty() {
             cli_zip_url = dl.clone();
             cli_zip_size = size;
@@ -381,7 +381,7 @@ pub async fn download_to_file(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
-        .user_agent("CnCoder-AutoUpdate/1.0")
+        .user_agent("SinoCode-AutoUpdate/1.0")
         .build()
         .map_err(|e| format!("HTTP client init failed: {}", e))?;
 
@@ -582,7 +582,7 @@ pub fn generate_install_script(
     let exe_name = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "CnCoder".to_string());
+        .unwrap_or_else(|| "SinoCode".to_string());
 
     let content: String = match std::env::consts::OS {
         "windows" => windows_install_cmd(pending, current_pid),
@@ -625,7 +625,7 @@ fn windows_install_cmd(pending: &UpdatePending, current_pid: u32) -> String {
     let current_name = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "cncoder-gui.exe".to_string());
+        .unwrap_or_else(|| "sinocode-gui.exe".to_string());
     let launch_exe = std::path::Path::new(install_dir)
         .join(&current_name)
         .to_string_lossy()
@@ -638,7 +638,7 @@ fn windows_install_cmd(pending: &UpdatePending, current_pid: u32) -> String {
     format!(
         r#"@echo off
 setlocal enabledelayedexpansion
-rem CnCoder Auto-Update Bootstrap. Auto-generated. DO NOT EDIT.
+rem SinoCode Auto-Update Bootstrap. Auto-generated. DO NOT EDIT.
 
 set "LOG={log_path}"
 set "INSTALL_DIR={install_dir}"
@@ -717,7 +717,7 @@ fn macos_install_sh(pending: &UpdatePending) -> String {
     let pkg_path = &pending.exe_path;
     format!(
         r#"#!/bin/sh
-# CnCoder Auto-Update Bootstrap (macOS). Auto-generated. DO NOT EDIT.
+# SinoCode Auto-Update Bootstrap (macOS). Auto-generated. DO NOT EDIT.
 
 sleep 2
 set +e
@@ -790,7 +790,7 @@ fn linux_install_sh(pending: &UpdatePending, exe_name: &str) -> String {
     let pkg_path = &pending.exe_path;
     format!(
         r#"#!/bin/sh
-# CnCoder Auto-Update Bootstrap (Linux). Auto-generated. DO NOT EDIT.
+# SinoCode Auto-Update Bootstrap (Linux). Auto-generated. DO NOT EDIT.
 
 sleep 2
 set +e
@@ -861,14 +861,14 @@ exit 0
 ///       cmd.exe 解释 .cmd 文件
 ///     - SW_HIDE 确保 cmd 窗口不闪
 ///
-///   加 debug 日志：每次调用前后写 cncoder_install_debug.log，再失败看日志就知道卡在哪。
+///   加 debug 日志：每次调用前后写 sinocode_install_debug.log，再失败看日志就知道卡在哪。
 #[cfg(windows)]
 fn spawn_install_script(script_path: &Path) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    let log_path = std::env::temp_dir().join("cncoder_install_debug.log");
+    let log_path = std::env::temp_dir().join("sinocode_install_debug.log");
     let now = || {
         chrono::Local::now()
             .format("%Y-%m-%d %H:%M:%S%.3f")
@@ -1114,10 +1114,10 @@ mod tests {
         UpdatePending {
             version: "v1.0.381".to_string(),
             exe_path:
-                r"C:\Users\tester\AppData\Local\Temp\cncoder_update\CnCoder_1.0.381_x64-setup.exe"
+                r"C:\Users\tester\AppData\Local\Temp\sinocode_update\SinoCode_1.0.381_x64-setup.exe"
                     .to_string(),
             exe_size: 15_600_000,
-            install_dir: r"D:\Program Files\CnCoder".to_string(),
+            install_dir: r"D:\Program Files\SinoCode".to_string(),
             need_gui: true,
             need_cli: false,
             cli_zip_path: String::new(),
@@ -1255,10 +1255,10 @@ mod tests {
             serde_json::json!({"tag_name": "v1.0.430", "assets": []}),
             serde_json::json!({
                 "tag_name": "v1.0.431",
-                "html_url": "https://gitee.com/chydroid/cncoder/releases/tag/v1.0.431",
-                "body": "## CnCoder v1.0.431",
+                "html_url": "https://gitee.com/chydroid/sinocode/releases/tag/v1.0.431",
+                "body": "## SinoCode v1.0.431",
                 "assets": [{
-                    "name": "CnCoder_1.0.431_x64-setup.exe",
+                    "name": "SinoCode_1.0.431_x64-setup.exe",
                     "browser_download_url": "https://gitee.com/att/0",
                     "size": 20_773_183u64
                 }]

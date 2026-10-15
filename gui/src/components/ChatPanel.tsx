@@ -362,7 +362,7 @@ interface MessageItemProps {
   conflictFiles?: Array<{ file: string; priorEditCount: number }>;
   /// LLM 自洽纠正：本工具调用虽失败，但同一回复中后续又用正确参数成功调用同一工具，故不作为醒目错误展示
   selfCorrected?: boolean;
-  /// v1.0.320：该助手消息是否为「本轮 user 之后的第一条」，用于控制 logo + CnCoder 前缀每轮只出现一次
+  /// v1.0.320：该助手消息是否为「本轮 user 之后的第一条」，用于控制 logo + SinoCode 前缀每轮只出现一次
   isFirstAfterUser?: boolean;
   /// v1.0.324：task_summary 锚点处内联渲染的文件变更卡片（由主组件按轮次构造，
   /// 最新一轮可交互，历史轮次为只读留痕）
@@ -1845,7 +1845,7 @@ const MessageItem = memo(
             id={msgAnchorId ? `msg-${msgAnchorId}` : undefined}
           >
             <div className="max-w-[90%] text-sm">
-              {/* v1.0.320：每轮 user 之后的第一条助手消息才显示 logo + CnCoder 前缀 */}
+              {/* v1.0.320：每轮 user 之后的第一条助手消息才显示 logo + SinoCode 前缀 */}
               {isFirstAfterUser && (
                 <div className="flex items-center gap-1.5 mb-1.5 select-none">
                   <img
@@ -1855,7 +1855,7 @@ const MessageItem = memo(
                     draggable={false}
                   />
                   <span className="text-xs font-semibold text-accent tracking-wide">
-                    CnCoder
+                    SinoCode
                   </span>
                   {isStreaming && (
                     <span className="inline-block w-1.5 h-1.5 rounded-full bg-accent animate-pulse ml-0.5" />
@@ -2453,11 +2453,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [input, setInput] = useState("");
   // R4.3g: 输入草稿，切换会话时保存/恢复未发送的输入，避免误清空
   // R16-DEEP-032: 持久化到 localStorage，切换面板（组件卸载）时也不丢失
-  const INPUT_DRAFTS_KEY = "cncoder:input-drafts";
+  const INPUT_DRAFTS_KEY = "sinocode:input-drafts";
   const inputDraftsRef = useRef<Map<string, string>>(new Map());
   const prevActiveSessionIdRef = useRef<string>(activeSessionId);
   // R16-DEEP-033: 历史输入记录，输入框为空时按上下箭头浏览
-  const INPUT_HISTORY_KEY = "cncoder:input-history";
+  const INPUT_HISTORY_KEY = "sinocode:input-history";
   const MAX_INPUT_HISTORY = 50;
   const [inputHistory, setInputHistory] = useState<string[]>(() => {
     try {
@@ -2471,7 +2471,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [slashSuggestions, setSlashSuggestions] = useState<{ name: string; desc: string; category: string }[]>([]);
 
   // 持久化当前打开的会话标签页 ID 列表（排除默认空标签），用于下次启动时恢复
-  const OPEN_SESSIONS_KEY = "cncoder:openSessions";
+  const OPEN_SESSIONS_KEY = "sinocode:openSessions";
   useEffect(() => {
     const openIds = sessions
       .filter((s) => s.id !== "default")
@@ -3547,10 +3547,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       // 构建提供商->模型列表映射（用于模型选择下拉框分组显示）
       const mapping = new Map<string, string[]>();
       for (const p of providers) {
-        const cleanModels = (p.available_models || []).filter(m => m !== "__cncoder_auto__");
+        const cleanModels = (p.available_models || []).filter(m => m !== "__sinocode_auto__");
         if (cleanModels.length > 0) {
           mapping.set(p.name, cleanModels);
-        } else if (p.model && p.model !== "__cncoder_auto__") {
+        } else if (p.model && p.model !== "__sinocode_auto__") {
           mapping.set(p.name, [p.model]);
         }
       }
@@ -3618,7 +3618,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 这里同步清空前端 UI 的会话列表和事件缓存，避免旧会话内容残留
   useEffect(() => {
     let mounted = true;
-    let lastRoot = localStorage.getItem("cncoder:lastProjectRoot") || "";
+    let lastRoot = localStorage.getItem("sinocode:lastProjectRoot") || "";
     const checkAndResetOnProjectChange = async () => {
       if (!mounted) return;
       try {
@@ -3628,7 +3628,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         if (currentRoot !== lastRoot) {
           // 项目根目录已变更，清空前端会话 UI
           lastRoot = currentRoot;
-          localStorage.setItem("cncoder:lastProjectRoot", currentRoot);
+          localStorage.setItem("sinocode:lastProjectRoot", currentRoot);
           // 清空会话列表和事件
           setSessions([{
             id: "default",

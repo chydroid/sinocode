@@ -5,18 +5,18 @@
 param(
   [string]$Tag = "v1.0.174",
   [string]$Version = "1.0.174",
-  [string]$ExeName = "CnCoder_1.0.174_x64-setup.exe",
-  [string]$CliZipName = "CnCoder_CLI_1.0.174_x64.zip"
+  [string]$ExeName = "SinoCode_1.0.174_x64-setup.exe",
+  [string]$CliZipName = "SinoCode_CLI_1.0.174_x64.zip"
 )
 
 $ErrorActionPreference = "Stop"
 $token = (Get-Content C:\Users\CHY\.gitee_token -Raw).Trim()
 $headers = @{ Authorization = "token $token" }
 $owner = "chydroid"
-$repo = "cncoder"
+$repo = "sinocode"
 
 # 本地基准路径：NSIS 产物（workspace 根 target / gui 子 target 两处都尝试）
-$repoRoot = "E:\develop\cncoder"
+$repoRoot = "E:\develop\sinocode"
 $candidates = @(
   (Join-Path $repoRoot "target\release\bundle\nsis\$ExeName"),
   (Join-Path $repoRoot "gui\src-tauri\target\release\bundle\nsis\$ExeName"),
@@ -36,7 +36,7 @@ Write-Output ("安装包: {0} ({1} bytes)" -f $exePath, $size)
 $changelogPath = Join-Path $repoRoot "CHANGELOG.md"
 $changelog = [System.IO.File]::ReadAllText($changelogPath, [System.Text.Encoding]::UTF8)
 $match = [regex]::Match($changelog, "(?s)## \[(?:GUI|CLI|CLI/GUI)?(?: & CLI)? ?$Version\].*?(?=\n## \[|\z)")
-$body = if ($match.Success) { $match.Value.TrimEnd("`r", "`n") } else { "CnCoder $Version" }
+$body = if ($match.Success) { $match.Value.TrimEnd("`r", "`n") } else { "SinoCode $Version" }
 
 # ── Helper：以 UTF-8 字节显式发送 JSON body（POST/PATCH），杜绝中文乱码 + 网关拦截 ──
 # 1) 编码：正文读取显式按 UTF-8 解码、发送用 UTF-8 无 BOM 临时文件作为请求体，保证字节级 UTF-8。
@@ -91,7 +91,7 @@ try {
 
 $releasePayload = @{
   tag_name = $Tag
-  name = "CnCoder v$Version"
+  name = "SinoCode v$Version"
   body = $body
   target_commitish = "master"
   draft = $false
@@ -123,8 +123,8 @@ if ($existingRel -and $existingRel.id) {
       Write-Warning ("POST 含中文被网关拦截 HTTP {0}，改用最小 ASCII body 创建再 PATCH" -f $create.Status)
       $minimal = @{
         tag_name = $Tag
-        name = "CnCoder v$Version"
-        body = "CnCoder v$Version"
+        name = "SinoCode v$Version"
+        body = "SinoCode v$Version"
         target_commitish = "master"
         draft = $false
         prerelease = $false

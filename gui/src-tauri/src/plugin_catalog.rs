@@ -1,16 +1,16 @@
 // =============================================================================
-// CnCoder GUI - 内置插件目录 + catalog Tauri 命令支撑
+// SinoCode GUI - 内置插件目录 + catalog Tauri 命令支撑
 // =============================================================================
 // 职责：
 // 1. 内置插件目录（catalog）的列出/安装/卸载/启停/连通性测试。
-// 2. 插件 MCP 的宿主调和引擎在 cncoder_core::on_demand_mcp（GUI/CLI 共用），
+// 2. 插件 MCP 的宿主调和引擎在 sinocode_core::on_demand_mcp（GUI/CLI 共用），
 //    本模块仅做 catalog DTO 与文件状态读取。
 // =============================================================================
 
-use cncoder_plugins::catalog::{self, CatalogEntryMeta, CatalogParamMeta};
-use cncoder_plugins::compat;
-use cncoder_plugins::marketplace::{get_plugin_install_dir, is_plugin_package};
-use cncoder_tools::mcp::{McpClient, McpTransportConfig};
+use sinocode_plugins::catalog::{self, CatalogEntryMeta, CatalogParamMeta};
+use sinocode_plugins::compat;
+use sinocode_plugins::marketplace::{get_plugin_install_dir, is_plugin_package};
+use sinocode_tools::mcp::{McpClient, McpTransportConfig};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -25,7 +25,7 @@ pub type OnDemandSession = Arc<
     tokio::sync::RwLock<
         Option<(
             String,
-            std::sync::Arc<cncoder_core::on_demand_mcp::OnDemandMcpHub>,
+            std::sync::Arc<sinocode_core::on_demand_mcp::OnDemandMcpHub>,
         )>,
     >,
 >;

@@ -1,5 +1,5 @@
 # =============================================================================
-# CnCoder CI/CD 配置
+# SinoCode CI/CD 配置
 # =============================================================================
 # 自动化构建、测试、代码检查流程
 # 支持多平台构建：Linux、Windows、macOS
@@ -107,7 +107,7 @@ jobs:
           shared-key: evals
       # run_offline 任一断言失败时退出码非零，job 失败（CI 门禁语义）
       - name: 运行离线评估任务集
-        run: cargo run -p cncoder-evals --example run_offline
+        run: cargo run -p sinocode-evals --example run_offline
 
   # ── live 评估冒烟（仅手动触发，需配置仓库 secrets）──
   evals-live:
@@ -122,11 +122,11 @@ jobs:
           shared-key: evals-live
       - name: 真实模型冒烟
         env:
-          CNCODER_EVAL_LIVE: "1"
-          CNCODER_EVAL_API_KEY: ${{ secrets.CNCODER_EVAL_API_KEY }}
-          CNCODER_EVAL_BASE_URL: ${{ secrets.CNCODER_EVAL_BASE_URL }}
-          CNCODER_EVAL_MODEL: ${{ secrets.CNCODER_EVAL_MODEL }}
-        run: cargo run -p cncoder-evals --example live_smoke
+          SINOCODE_EVAL_LIVE: "1"
+          SINOCODE_EVAL_API_KEY: ${{ secrets.SINOCODE_EVAL_API_KEY }}
+          SINOCODE_EVAL_BASE_URL: ${{ secrets.SINOCODE_EVAL_BASE_URL }}
+          SINOCODE_EVAL_MODEL: ${{ secrets.SINOCODE_EVAL_MODEL }}
+        run: cargo run -p sinocode-evals --example live_smoke
 
   # ── 多平台构建 ──
   build:
@@ -137,14 +137,14 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         include:
           - os: ubuntu-latest
-            artifact_name: cncoder
-            asset_name: cncoder-linux-amd64
+            artifact_name: sinocode
+            asset_name: sinocode-linux-amd64
           - os: windows-latest
-            artifact_name: cncoder.exe
-            asset_name: cncoder-windows-amd64.exe
+            artifact_name: sinocode.exe
+            asset_name: sinocode-windows-amd64.exe
           - os: macos-latest
-            artifact_name: cncoder
-            asset_name: cncoder-macos-amd64
+            artifact_name: sinocode
+            asset_name: sinocode-macos-amd64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -153,7 +153,7 @@ jobs:
         with:
           shared-key: build-${{ matrix.os }}
       - name: 构建 CLI
-        run: cargo build --release -p cncoder-cli
+        run: cargo build --release -p sinocode-cli
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:

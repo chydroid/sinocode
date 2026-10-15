@@ -5,14 +5,14 @@
 - **Priority**: `high`
 - **Depends On**: None
 - **Description**:
-  - 新增 `crates/cncoder-plugins/src/catalog.rs`：定义 `CatalogParamField{id,label,required,secret,default,placeholder}`、`CatalogEntry{id,name,description,version,homepage,params,generate}`（generate: `&HashMap<String,String> -> Vec<(String相对路径, String内容)>`）、`list_entries()/get_entry(id)`、URL 规范化 helper（去尾 `/`、空路径补 `/mcp`、已含 `/mcp` 不重复追加、仅 http/https）。
-  - 实现 openviking 条目：生成 `.claude-plugin/plugin.json`、`mcp/servers.json`（顶层 `x-cncoder-on-demand:true`；api_key 空→无 headers；非空→`Authorization: Bearer`）、`skills/openviking-memory/SKILL.md`（YAML front matter + 精简中文正文 ≤800 汉字，覆盖触发时机/search→read/L0L1L2/remember 沉淀/不可达降级/禁止滥用）。
-  - 提供 `install_builtin(entry, params, scope, project_root)`：落盘到 `~/.cncoder/plugins/<id>/`（复用 marketplace.rs 既有安装目录约定，保证含 `.claude-plugin/plugin.json`，原子写文件），返回安装路径；已存在时整体覆盖重生成（改参重装）。
+  - 新增 `crates/sinocode-plugins/src/catalog.rs`：定义 `CatalogParamField{id,label,required,secret,default,placeholder}`、`CatalogEntry{id,name,description,version,homepage,params,generate}`（generate: `&HashMap<String,String> -> Vec<(String相对路径, String内容)>`）、`list_entries()/get_entry(id)`、URL 规范化 helper（去尾 `/`、空路径补 `/mcp`、已含 `/mcp` 不重复追加、仅 http/https）。
+  - 实现 openviking 条目：生成 `.claude-plugin/plugin.json`、`mcp/servers.json`（顶层 `x-sinocode-on-demand:true`；api_key 空→无 headers；非空→`Authorization: Bearer`）、`skills/openviking-memory/SKILL.md`（YAML front matter + 精简中文正文 ≤800 汉字，覆盖触发时机/search→read/L0L1L2/remember 沉淀/不可达降级/禁止滥用）。
+  - 提供 `install_builtin(entry, params, scope, project_root)`：落盘到 `~/.sinocode/plugins/<id>/`（复用 marketplace.rs 既有安装目录约定，保证含 `.claude-plugin/plugin.json`，原子写文件），返回安装路径；已存在时整体覆盖重生成（改参重装）。
   - lib.rs 导出 catalog 模块。
 - **Acceptance Criteria Addressed**: AC-1, AC-8, AC-10
 - **Test Requirements**:
   - `rule` TR-1.1: 临时 HOME 下安装 openviking 条目，断言三类文件存在；url 规范化四组用例（尾斜杠、含 /mcp、http://127.0.0.1:1933、非 http scheme 报错）
-  - `rule` TR-1.2: api_key 空 → servers.json 无 headers 字段；非空 → Bearer 值精确匹配；JSON 含 `x-cncoder-on-demand:true`
+  - `rule` TR-1.2: api_key 空 → servers.json 无 headers 字段；非空 → Bearer 值精确匹配；JSON 含 `x-sinocode-on-demand:true`
   - `rule` TR-1.3: SKILL.md front matter 可被现有 parse_skill_metadata 解析出 name=openviking-memory；正文汉字计数 ≤800
   - `rubric` TR-1.4: SKILL.md 质量；1-5；锚点同 AC-10；阈值 ≥4；证据：review 评阅
 - **Notes**: 密钥写入文件属既定信任边界；安装器不做任何网络请求。
@@ -22,9 +22,9 @@
 - **Priority**: `high`
 - **Depends On**: Task 1
 - **Description**:
-  - compat.rs：`McpServersFile` 增加 `#[serde(default, rename="x-cncoder-on-demand")] on_demand: bool`（缺省 false，兼容旧包）；加载插件包时把「包名 → (on_demand, mcp_servers map)」带出，新增公开 API（如 runtime `plugin_mcp_servers() -> Vec<PluginMcpDeclaration{pkg,name,on_demand,raw}>`），合并项目级/用户级插件目录与 disabled 过滤（沿用 load_installed_plugins 优先级）。
+  - compat.rs：`McpServersFile` 增加 `#[serde(default, rename="x-sinocode-on-demand")] on_demand: bool`（缺省 false，兼容旧包）；加载插件包时把「包名 → (on_demand, mcp_servers map)」带出，新增公开 API（如 runtime `plugin_mcp_servers() -> Vec<PluginMcpDeclaration{pkg,name,on_demand,raw}>`），合并项目级/用户级插件目录与 disabled 过滤（沿用 load_installed_plugins 优先级）。
   - 提供 `skill_package_of(skill_md_path) -> Option<String>`：按路径组件 `plugins/<pkg>/skills/...` 反推包名。
-  - raw JSON → `cncoder_tools::mcp::McpTransportConfig` 的解析 helper（复用其 `type` tag 枚举；非法项 warn 跳过）。
+  - raw JSON → `sinocode_tools::mcp::McpTransportConfig` 的解析 helper（复用其 `type` tag 枚举；非法项 warn 跳过）。
 - **Acceptance Criteria Addressed**: AC-2, AC-5
 - **Test Requirements**:
   - `rule` TR-2.1: 构造两个临时插件包（on-demand http 包 / 普通 stdio 包），API 返回声明数、on_demand 标志、transport 类型正确；disabled 包不出现
@@ -48,7 +48,7 @@
   - `rule` TR-3.2: 激活前 tools 集合无 `mcp__openviking__*` 且 mock 零连接
   - `rule` TR-3.3: URL 指向不可达端口：load_skill 成功返回正文、结果含不可达提示一次、无错误中断
   - `rule` TR-3.4: 调会话重置路径后 registry 无前缀工具、client stop 被调用（mock 侧连接关闭或 stop mock 断言）
-- **Notes**: 若 mcp.rs 现有 HTTP mock 不足以跑 initialize 全流程，则在 cncoder-tools 测试模块补最小 mock（仅 initialize/tools/list 三个 JSON-RPC 响应）。
+- **Notes**: 若 mcp.rs 现有 HTTP mock 不足以跑 initialize 全流程，则在 sinocode-tools 测试模块补最小 mock（仅 initialize/tools/list 三个 JSON-RPC 响应）。
 
 ## Task 4: GUI/宿主 MCP 调和与 catalog Tauri 命令
 - **Status**: `completed`
@@ -58,7 +58,7 @@
   - lib.rs 新增 `reconcile_plugin_mcp(state)`：从 plugin_runtime 取 PluginMcpDeclaration；用户 mcp_servers.json 同名项优先；非按需声明走与启动期相同的异步连接注册流程（抽出现有 11967-12027 段为可复用 async fn，连接参数支持 McpTransportConfig：stdio 走 McpClient::new，http 走 from_transport_config）；按需声明只写入 AppState 新增的 `on_demand_mcp: RwLock<Vec<...>>` 并在会话构建时注入 AgentLoop。
   - 启动加载插件后调用 reconcile；install/toggle/uninstall_plugin 与 reload_plugin_runtime 后重新调和（先停本插件拥有的客户端再连新的）。
   - 新命令：`plugin_catalog_list`（条目 + 安装/启用状态 + 是否已激活/连接状态）、`plugin_catalog_install{id,params}`（调 catalog::install_builtin + 移出 disabled + reload + reconcile）、`plugin_catalog_uninstall{id}`（停客户端/注销/删目录/reload）、`plugin_catalog_set_enabled{id,enabled}`（复用 disabled_plugins 持久化 + reconcile）、`plugin_catalog_test_connection{url,api_key}`（10s 超时对 `/mcp` 发 MCP initialize；返回 `{ok,message}`，禁止回显 key）。
-  - CLI（cncoder-cli）与 cncoder-server 构建 AgentLoop 处同样注入按需服务器表；非按需插件 MCP 启动连接按 CLI 现有 MCP 加载点接入（先定位现状再补线）。
+  - CLI（sinocode-cli）与 sinocode-server 构建 AgentLoop 处同样注入按需服务器表；非按需插件 MCP 启动连接按 CLI 现有 MCP 加载点接入（先定位现状再补线）。
 - **Acceptance Criteria Addressed**: AC-5, AC-8, NFR-1, NFR-3
 - **Test Requirements**:
   - `rule` TR-4.1: 调和逻辑纯函数/可测部分单测：用户同名优先、on-demand 不进入连接列表、停用/卸载使拥有客户端被列入停止名单（用事件记录 fake 覆盖四状态迁移）

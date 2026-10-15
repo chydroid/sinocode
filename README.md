@@ -1,17 +1,17 @@
-# CnCoder
+# SinoCode
 
-> 🚀 **CnCoder** — 中国人的编码神器
+> 🚀 **SinoCode** — 中国人的编码神器
 >
 > AI 开发框架，支持 GUI 与 CLI 双界面，兼容 Claude Code 插件生态与 MCP 协议。
 
-🟢 **Stable** | 当前版本 `1.0.473`
+🟢 **Stable** | 当前版本 `1.0.474`
 
 ## 主要特性
 
 - **多模型适配**：OpenAI / Anthropic / DeepSeek / 通义千问 / 智谱 / 文心 / MiMo / Ollama / LM Studio / 自定义 OpenAI & Anthropic 端点；支持国内模型开箱即用
 - **Agent Loop 状态机**：分层上下文压缩、检查点/回退、超时熔断、自动重试与指数退避；工具完成后的检查/审计/封顶统一走单一共享实现（`finalize_tool_call`），串行与并行路径不再有两套逻辑
 - **`script` 沙箱脚本**：在受限沙箱内**批量调用其他工具并自行过滤结果**，只有摘要进入模型上下文——N 次调用的模型可见 token 从 O(N × 输出大小) 降为 O(1)，大输出不再先灌满上下文再被截断
-- **工具系统**：7 个核心内置工具（文件读写编辑 / 双模式搜索 / 命令执行 / 任务清单）每轮都携带完整 schema；另有 7 个**低频按需加载**工具（`script` / `web_search` / `web_fetch` / `read_tool_result` / 会话历史 / 子代理）—— 平时只在系统提示词留一行索引，模型按名字调用时当场装载，不占每轮输入 token；`cncoder tools` 可列出实时清单
+- **工具系统**：7 个核心内置工具（文件读写编辑 / 双模式搜索 / 命令执行 / 任务清单）每轮都携带完整 schema；另有 7 个**低频按需加载**工具（`script` / `web_search` / `web_fetch` / `read_tool_result` / 会话历史 / 子代理）—— 平时只在系统提示词留一行索引，模型按名字调用时当场装载，不占每轮输入 token；`sinocode tools` 可列出实时清单
 - **@ 引用上下文**：`@file:path` / `@symbol:name` / `@docs:keyword` / `@url:url`，进入上下文前自动展开
 - **精确 Token 计数**：词级别 BPE 模拟，ASCII 按词分组、CJK 每字符 1.5 token
 - **安全沙箱**：域名白名单（防 SSRF）、路径防穿越、命令白名单、文件系统隔离与审计日志；**沙箱工具调用回调与模型直调完全相同的权限/审批入口**，不存在旁路
@@ -28,7 +28,7 @@
 
 ### 内置工具一览
 
-`script` 之外的主要工具（完整实时清单见 `cncoder tools`）：
+`script` 之外的主要工具（完整实时清单见 `sinocode tools`）：
 
 | 类别 | 工具 |
 |------|------|
@@ -79,7 +79,7 @@ if tools.result(a).contains("重要") {
   ```
 
   `store` 是**会话级**的，且**仅在脚本成功时提交** —— 脚本中途失败则写入丢弃，
-  不会污染后续调用。它会持久化到 `~/.cncoder/script_store.json`，
+  不会污染后续调用。它会持久化到 `~/.sinocode/script_store.json`，
   故进程重启后仍可继续「分批读同一批文件」这类跨轮次的用法。
   适合分批处理大目录时在多次脚本之间传递目标清单。
 - 脚本对同一工具的多次调用**不受 Doom Loop 检测限制**
@@ -104,8 +104,8 @@ if tools.result(a).contains("重要") {
 ### 从源码构建
 
 ```bash
-git clone https://gitee.com/chydroid/cncoder.git
-cd cncoder
+git clone https://gitee.com/chydroid/sinocode.git
+cd sinocode
 
 # CLI 与所有 crate
 cargo build --workspace
@@ -118,13 +118,13 @@ cd gui && npm install && npm run tauri build
 
 ```bash
 # CLI 交互模式
-cargo run -p cncoder-cli
+cargo run -p sinocode-cli
 
 # CLI 单次执行（Headless）
-cargo run -p cncoder-cli -- -p "解释 src/main.rs"
+cargo run -p sinocode-cli -- -p "解释 src/main.rs"
 
 # 恢复上次会话
-cargo run -p cncoder-cli -- --resume last
+cargo run -p sinocode-cli -- --resume last
 
 # GUI 开发模式
 cd gui && npm run tauri dev
@@ -132,7 +132,7 @@ cd gui && npm run tauri dev
 
 ### 安装包
 
-每个稳定版本会发布 `CnCoder_<version>_x64-setup.exe` 安装包，可从 [Releases](https://gitee.com/chydroid/cncoder/releases) 页下载安装。
+每个稳定版本会发布 `SinoCode_<version>_x64-setup.exe` 安装包，可从 [Releases](https://gitee.com/chydroid/sinocode/releases) 页下载安装。
 
 ### 测试
 
@@ -162,10 +162,28 @@ cd gui && npx tsc --noEmit
 
 交互模式支持 40+ 内置斜杠命令（`/help` 查看完整列表），并兼容 `.claude/commands/*.md` 自定义命令。
 
+## 从 CnCoder 升级
+
+本项目原名 **CnCoder**，2026-10 更名为 SinoCode。升级步骤：
+
+1. **先卸载旧版 CnCoder**：控制面板 →「CnCoder」→ 卸载，卸载时**不要勾选**「不保留本地用户数据」。
+   新版安装到 `%LOCALAPPDATA%\SinoCode\sinocode-gui.exe`，Windows 会把它当作另一个应用
+   （NSIS 卸载注册键按产品名生成），**不会**原地覆盖旧版，旧版不卸载就会两份并存。
+2. **再安装新版**。首次启动时自动完成一次性迁移，内容原样保留、不删除任何文件：
+   - `~\.cncoder\` → `~\.sinocode\`（配置、聊天记录、skills、plugins、用量账本等）
+   - `%APPDATA%\cncoder\` → `%APPDATA%\sinocode\`（日志、用户级 MCP 配置）
+   - 项目内 `.cncoder\` → `.sinocode\`，指令文件 `CNCODER.md` → `SINOCODE.md`
+   - 环境变量 `CNCODER_*` 自动回落到同名 `SINOCODE_*`（新名已显式设置时以新名为准）
+3. **迁移后不要再启动旧版 `cncoder-gui.exe`**：它会发现 `~\.cncoder` 不存在而新建一个空目录，
+   导致数据分叉成两份。
+
+Tauri identifier 保留为 `com.cncoder.app`，因此 WebView2 用户数据（`%LOCALAPPDATA%\com.cncoder.app\`）
+与 Windows 通知 AUMID 不变，登录态和缓存不丢。
+
 ## 兼容性
 
 - **Claude Code**：兼容 `.claude/skills/<name>/SKILL.md`、`.claude/commands/*.md`、`.claude/hooks/hooks.json`、`AGENTS.md`
-- **MCP**：兼容 `.mcp.json`（`mcpServers` 字段）与 `.cncoder/mcp.json`；可作为 MCP Server 通过 stdio 暴露工具
+- **MCP**：兼容 `.mcp.json`（`mcpServers` 字段）与 `.sinocode/mcp.json`；可作为 MCP Server 通过 stdio 暴露工具
 - **模型 API**：兼容 OpenAI / Anthropic 协议；本地模型通过 Ollama / LM Studio 接入
 
 ## 文档

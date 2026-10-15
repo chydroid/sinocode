@@ -1,0 +1,1435 @@
+// =============================================================================
+// SinoCode Models - 通用类型定义
+// =============================================================================
+// 定义模型层中使用的通用数据结构：
+// - ChatMessage: 对话消息
+// - ChatRequest: 模型推理请求
+// - ChatResponse: 模型推理响应
+// - ToolDefinition: 工具定义（模型可调用的工具）
+// - ToolCall: 工具调用请求
+// =============================================================================
+
+use serde::{Deserialize, Serialize};
+
+/// 当前 Unix 秒时间戳（v1.0.404 起：构造真实对话消息时写入，供 GUI 显示消息时间）。
+fn now_timestamp_secs() -> Option<u64> {
+    Some(chrono::Utc::now().timestamp() as u64)
+}
+
+// =============================================================================
+// 多模态内容块
+// =============================================================================
+
+/// 消息内容块
+///
+/// 支持多模态输入：文本、图像、工具调用、工具结果。
+/// 兼容 OpenAI 和 Anthropic 的内容块格式。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ContentBlock {
+    /// 文本内容
+    #[serde(rename = "text")]
+    Text { text: String },
+    /// 图像内容
+    #[serde(rename = "image")]
+    Image {
+        /// 图像来源（Base64 或 URL）
+        source: ImageSource,
+    },
+    /// 工具调用
+    #[serde(rename = "tool_use")]
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+    /// 工具结果
+    #[serde(rename = "tool_result")]
+    ToolResult {
+        tool_use_id: String,
+        content: String,
+        is_error: bool,
+    },
+}
+
+/// 图像来源
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ImageSource {
+    /// Base64 编码
+    #[serde(rename = "base64")]
+    Base64 { media_type: String, data: String },
+    /// URL
+    #[serde(rename = "url")]
+    Url { url: String },
+}
+
+/// 消息内容类型
+///
+/// 兼容旧格式：纯文本消息使用 `Text` 变体（序列化为 JSON 字符串）；
+/// 多模态消息使用 `Blocks` 变体（序列化为 JSON 数组）。
+#[derive(Debug, Clone)]
+pub enum MessageContent {
+    /// 纯文本（向后兼容）
+    Text(String),
+    /// 内容块数组（多模态）
+    Blocks(Vec<ContentBlock>),
+}
+
+impl MessageContent {
+    /// 从字符串创建
+    pub fn text(s: impl Into<String>) -> Self {
+        MessageContent::Text(s.into())
+    }
+
+    /// 从内容块数组创建
+    pub fn blocks(blocks: Vec<ContentBlock>) -> Self {
+        MessageContent::Blocks(blocks)
+    }
+
+    /// 获取纯文本内容（如果是 Blocks，拼接所有 Text 块）
+    pub fn as_text(&self) -> String {
+        match self {
+            MessageContent::Text(s) => s.clone(),
+            MessageContent::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
+    /// 是否为空
+    pub fn is_empty(&self) -> bool {
+        match self {
+            MessageContent::Text(s) => s.is_empty(),
+            MessageContent::Blocks(blocks) => blocks.is_empty(),
+        }
+    }
+
+    /// 是否包含图像
+    pub fn has_image(&self) -> bool {
+        match self {
+            MessageContent::Text(_) => false,
+            MessageContent::Blocks(blocks) => blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Image { .. })),
+        }
+    }
+}
+
+impl Default for MessageContent {
+    fn default() -> Self {
+        MessageContent::Text(String::new())
+    }
+}
+
+impl From<String> for MessageContent {
+    fn from(s: String) -> Self {
+        MessageContent::Text(s)
+    }
+}
+
+impl From<&str> for MessageContent {
+    fn from(s: &str) -> Self {
+        MessageContent::Text(s.to_string())
+    }
+}
+
+impl std::fmt::Display for MessageContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_text())
+    }
+}
+
+/// R14-F6: 注意 — Deref 对 Blocks 变体返回空字符串。
+/// 调用方不应通过 Deref 隐式访问 MessageContent 内容，
+/// 应始终使用 `as_text()` 获取完整文本。
+impl std::ops::Deref for MessageContent {
+    type Target = str;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            MessageContent::Text(s) => s,
+            // Blocks 变体无法返回 &str（文本是动态计算的），
+            // 返回空字符串以避免 panic，调用方应使用 as_text() 获取完整文本
+            MessageContent::Blocks(_) => "",
+        }
+    }
+}
+
+impl From<MessageContent> for String {
+    fn from(content: MessageContent) -> String {
+        content.as_text()
+    }
+}
+
+impl From<&MessageContent> for String {
+    fn from(content: &MessageContent) -> String {
+        content.as_text()
+    }
+}
+
+impl Serialize for MessageContent {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            MessageContent::Text(s) => serializer.serialize_str(s),
+            MessageContent::Blocks(blocks) => blocks.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MessageContent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        if let Some(s) = value.as_str() {
+            Ok(MessageContent::Text(s.to_string()))
+        } else if value.is_array() {
+            let blocks: Vec<ContentBlock> =
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            Ok(MessageContent::Blocks(blocks))
+        } else if value.is_null() {
+            // P6.3: content: null 在 OpenAI 兼容 API 中常见（assistant 仅发起 tool_calls 时）。
+            // 之前兜底分支 value.to_string() 会将 null 转为字面字符串 "null"，污染上下文。
+            // 改为空字符串，与 as_text() 对空内容的处理一致。
+            Ok(MessageContent::Text(String::new()))
+        } else {
+            // 其他类型（object/number/bool）兜底为 JSON 字符串表示
+            Ok(MessageContent::Text(value.to_string()))
+        }
+    }
+}
+
+// =============================================================================
+// 扩展思考（Extended Thinking）
+// =============================================================================
+
+/// 扩展思考配置
+///
+/// 参考 Claude Code 的 Extended Thinking 设计，允许模型在复杂问题上
+/// 有更多"思考时间"，思考过程对用户可见。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtendedThinkingConfig {
+    /// 是否启用扩展思考
+    pub enabled: bool,
+    /// 思考预算（Token 数）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u32>,
+    /// 思考级别
+    pub effort_level: EffortLevel,
+}
+
+/// 思考级别（参考 Claude Code 的 effort level）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortLevel {
+    /// 不推理 - 禁用扩展思考，直接输出
+    None,
+    /// 低 - 快速响应，最少思考
+    Low,
+    /// 中 - 平衡思考深度和速度
+    Medium,
+    /// 高 - 深度思考
+    High,
+    /// 极高 - 最深度推理（Opus 模型专用）
+    XHigh,
+}
+
+impl Default for ExtendedThinkingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            budget_tokens: None,
+            effort_level: EffortLevel::Medium,
+        }
+    }
+}
+
+impl ExtendedThinkingConfig {
+    /// 创建启用扩展思考的配置
+    pub fn enabled(budget_tokens: u32) -> Self {
+        Self {
+            enabled: true,
+            budget_tokens: Some(budget_tokens),
+            effort_level: EffortLevel::Medium,
+        }
+    }
+
+    /// 根据思考级别获取默认预算 Token 数
+    pub fn default_budget_for_level(level: &EffortLevel) -> u32 {
+        match level {
+            EffortLevel::None => 0,
+            EffortLevel::Low => 4_000,
+            EffortLevel::Medium => 10_000,
+            EffortLevel::High => 32_000,
+            EffortLevel::XHigh => 64_000,
+        }
+    }
+}
+
+/// 思考内容块
+///
+/// 表示模型在扩展思考过程中产生的内容。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThinkingBlock {
+    /// 思考内容
+    pub thinking: String,
+    /// Token 数
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_count: Option<u32>,
+}
+
+// =============================================================================
+// 对话消息
+// =============================================================================
+
+/// 动态系统后缀消息的 name 标记。
+///
+/// Tier3 动态内容（自主循环轮次提醒、并行派发提醒等，逐轮变化）若以 system
+/// 角色留在系统前缀中，会打断 system 稳定块之后的全部前缀缓存（Anthropic 的
+/// tools 断点、OpenAI 系 tools/历史的自动前缀缓存都将逐轮失效）。
+///
+/// 约定：打上此 name 标记的 system 消息不参与系统前缀，由 provider 发送层
+/// 重定位到当轮最后一条 user 消息（该消息每轮本来就是新内容，不影响任何
+/// 稳定前缀）。持久化与每轮重建仍按 role=="system" 剥离，不写入会话历史。
+pub const DYNAMIC_SYSTEM_NAME: &str = "sinocode_dynamic";
+
+/// 对话消息
+///
+/// 表示对话中的一条消息，可以是用户消息、系统指令或模型响应。
+/// `content` 字段支持纯文本（向后兼容）和多模态内容块。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatMessage {
+    /// 消息角色：system, user, assistant, tool
+    pub role: String,
+
+    /// 消息内容（纯文本或多模态内容块数组）
+    pub content: MessageContent,
+
+    /// 工具调用（仅 assistant 角色）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+
+    /// 工具调用 ID（仅 tool 角色）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+
+    /// 消息名称（可选，用于区分同角色的多个消息）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
+    /// DeepSeek 推理内容（reasoning_content，仅 assistant 角色）；Ecloud 聚合平台的 reasoning 经 alias 并入
+    #[serde(default, alias = "reasoning")]
+    pub reasoning_content: Option<String>,
+
+    /// 消息创建时间戳（Unix 秒）。
+    ///
+    /// **不参与 API 请求序列化**：OpenAI 兼容请求统一经
+    /// `OpenAiProvider::openai_one_message` 手工构造协议 JSON，该函数不输出此字段，
+    /// 因此写入真实时间**不会改变发往模型的消息字节，不影响 prompt 前缀缓存命中率**。
+    ///
+    /// v1.0.404 起：所有真实对话消息构造器（user/assistant/tool_result 等）在创建时
+    /// 写入 `Utc::now()` 秒级时间并随会话持久化；GUI 恢复历史会话时用它显示每条消息的
+    /// 真实创建时间（旧实现恒为 None，导致重启后消息时间只能回退成会话创建时间/打开时间）。
+    /// 历史会话 JSON 中无该字段时按 None 反序列化（`#[serde(default)]`），由 GUI 侧
+    /// 事件 created_at / 会话创建时间稳定兜底。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_secs: Option<u64>,
+}
+
+// 自定义 Serialize：修复空 content 序列化问题
+//
+// OpenAI 协议和代理层（LiteLLM/Open WebUI）不接受 assistant 消息
+// content 为 "" 且有 tool_calls 的情况。后者会把空 content 替换为
+// "[System: Empty message content sanitised to satisfy protocol]" 占位符，
+// 污染会话历史并在后续轮次可见。
+//
+// 序列化规则：
+// - assistant + tool_calls + content为空 → content 输出 null（API 接受 null）
+// - assistant + tool_calls + content非空 → 正常输出 text
+// - 其他角色 → 正常输出 content（已在 ChatRequest::new 过滤空消息）
+impl Serialize for ChatMessage {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let has_tool_calls = self.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty());
+        let should_null_content =
+            self.role == "assistant" && has_tool_calls && self.content.is_empty();
+
+        // R30：字段数从 6 增至 7（加 timestamp_secs）；保持为 None 时不输出
+        let mut state = serializer.serialize_struct("ChatMessage", 7)?;
+        state.serialize_field("role", &self.role)?;
+
+        if should_null_content {
+            state.serialize_field("content", &serde_json::Value::Null)?;
+        } else {
+            state.serialize_field("content", &self.content)?;
+        }
+
+        if self.tool_calls.is_some() {
+            state.serialize_field("tool_calls", &self.tool_calls)?;
+        }
+        if self.tool_call_id.is_some() {
+            state.serialize_field("tool_call_id", &self.tool_call_id)?;
+        }
+        if self.name.is_some() {
+            state.serialize_field("name", &self.name)?;
+        }
+        if self.reasoning_content.is_some() {
+            state.serialize_field("reasoning_content", &self.reasoning_content)?;
+        }
+        if self.timestamp_secs.is_some() {
+            state.serialize_field("timestamp_secs", &self.timestamp_secs)?;
+        }
+
+        state.end()
+    }
+}
+
+impl Default for ChatMessage {
+    fn default() -> Self {
+        Self {
+            role: "user".to_string(),
+            content: MessageContent::Text(String::new()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            // Default 是空模板而非真实消息，不写创建时间；真实消息请用各构造器
+            // （它们会写入 now_timestamp_secs）。该字段从不进入 API 请求 JSON。
+            timestamp_secs: None,
+        }
+    }
+}
+
+impl ChatMessage {
+    /// 创建用户消息
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: MessageContent::Text(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            timestamp_secs: now_timestamp_secs(),
+        }
+    }
+
+    /// 创建系统消息
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: MessageContent::Text(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            timestamp_secs: now_timestamp_secs(),
+        }
+    }
+
+    /// 创建助手消息
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: MessageContent::Text(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            timestamp_secs: now_timestamp_secs(),
+        }
+    }
+
+    /// 创建带工具调用的助手消息
+    pub fn assistant_with_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: MessageContent::Text(content.into()),
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            timestamp_secs: now_timestamp_secs(),
+        }
+    }
+
+    /// 创建工具结果消息
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".to_string(),
+            content: MessageContent::Text(content.into()),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+            name: None,
+            reasoning_content: None,
+            timestamp_secs: now_timestamp_secs(),
+        }
+    }
+
+    /// 创建纯文本用户消息（显式语义）
+    pub fn user_text(text: &str) -> Self {
+        Self::user(text)
+    }
+
+    /// 创建多模态用户消息（文本 + 图像）
+    ///
+    /// `images` 为 `(media_type, base64_data)` 元组列表。
+    pub fn user_multimodal(text: &str, images: Vec<(String, String)>) -> Self {
+        let mut blocks = vec![ContentBlock::Text {
+            text: text.to_string(),
+        }];
+        for (media_type, base64_data) in images {
+            blocks.push(ContentBlock::Image {
+                source: ImageSource::Base64 {
+                    media_type,
+                    data: base64_data,
+                },
+            });
+        }
+        Self {
+            role: "user".to_string(),
+            content: MessageContent::Blocks(blocks),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            timestamp_secs: now_timestamp_secs(),
+        }
+    }
+
+    /// 清洗消息中工具调用参数的无效 JSON（截断修复）
+    ///
+    /// 会话历史中可能存在流式传输中断产生的截断 arguments，
+    /// 直接发给 API 会触发 400 "Invalid request parameters"。
+    pub fn sanitize_tool_call_arguments(&mut self) {
+        if let Some(tool_calls) = &mut self.tool_calls {
+            for tc in tool_calls {
+                let repaired = repair_json_arguments(&tc.function.arguments);
+                if repaired != tc.function.arguments {
+                    tc.function.arguments = repaired;
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 模型推理请求
+// =============================================================================
+
+/// 模型推理请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatRequest {
+    /// 模型标识符（如 "gpt-5", "claude-sonnet-4-20250514"）
+    pub model: String,
+
+    /// 对话消息列表
+    pub messages: Vec<ChatMessage>,
+
+    /// 可用工具列表
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ToolDefinition>>,
+
+    /// 工具选择策略
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+
+    /// 最大输出 Token 数
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+
+    /// 温度参数（0.0-2.0）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+
+    /// 是否启用流式输出
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+
+    /// 停止词
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop: Option<Vec<String>>,
+
+    /// 扩展思考配置
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extended_thinking: Option<ExtendedThinkingConfig>,
+
+    /// 取消令牌（用于打断重试退避/等待网络恢复）。仅在内存传递，不参与序列化。
+    #[serde(skip)]
+    pub cancel_token: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl ChatRequest {
+    /// 创建新的请求
+    pub fn new(model: impl Into<String>, messages: Vec<ChatMessage>) -> Self {
+        let mut messages = messages;
+
+        // 1. 清洗工具调用参数：修复会话历史中被截断的无效 JSON。
+        for msg in &mut messages {
+            msg.sanitize_tool_call_arguments();
+        }
+
+        // 2. 过滤空内容消息，防止触发代理层（LiteLLM/Open WebUI）的
+        //    "_sanitize_empty_text_content" 占位字符串注入问题：
+        //    空 content 被替换为 "[System: Empty message content sanitised
+        //    to satisfy protocol]"，污染会话历史并持久化到后续轮次。
+        //
+        //    过滤规则：
+        //    - assistant 有 tool_calls 时 content 允许为空（AI 只发起工具调用，
+        //      无文本输出是正常行为），但 convert_messages 必须输出 null 而非 ""
+        //    - tool 角色消息有 tool_call_id，content 即使为空也要保留（协议约束）
+        //    - 其他空消息（纯空的 user/system/assistant）丢弃，完全无信息价值
+        messages.retain(|m| {
+            if m.content.is_empty() {
+                match m.role.as_str() {
+                    // tool 消息：即使 content 为空，tool_call_id 仍有协议价值
+                    "tool" => m.tool_call_id.is_some(),
+                    // assistant 有 tool_calls 时 content 允许为空
+                    "assistant" => m.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty()),
+                    // user/system：空 content 完全无信息
+                    _ => false,
+                }
+            } else {
+                true
+            }
+        });
+
+        Self {
+            model: model.into(),
+            messages,
+            tools: None,
+            tool_choice: None,
+            max_tokens: None,
+            temperature: None,
+            stream: None,
+            stop: None,
+            extended_thinking: None,
+            cancel_token: None,
+        }
+    }
+
+    /// 设置可用工具
+    pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
+        self.tools = Some(tools);
+        self
+    }
+
+    /// 设置工具选择策略
+    pub fn with_tool_choice(mut self, choice: ToolChoice) -> Self {
+        self.tool_choice = Some(choice);
+        self
+    }
+
+    /// 设置最大输出 Token
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// 设置温度
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+
+    /// 启用流式输出
+    pub fn with_stream(mut self, stream: bool) -> Self {
+        self.stream = Some(stream);
+        self
+    }
+
+    /// 设置扩展思考配置
+    pub fn with_extended_thinking(mut self, config: ExtendedThinkingConfig) -> Self {
+        self.extended_thinking = Some(config);
+        self
+    }
+
+    /// 设置取消令牌（用于打断重试退避 / 等待网络恢复）
+    pub fn with_cancel_token(mut self, token: tokio_util::sync::CancellationToken) -> Self {
+        self.cancel_token = Some(token);
+        self
+    }
+}
+
+// =============================================================================
+// 模型推理响应
+// =============================================================================
+
+/// 模型推理响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatResponse {
+    /// 响应 ID
+    pub id: String,
+
+    /// 使用的模型
+    pub model: String,
+
+    /// 响应消息列表
+    pub choices: Vec<Choice>,
+
+    /// 使用统计
+    pub usage: Usage,
+
+    /// 扩展思考内容（如果启用了 extended thinking）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingBlock>,
+}
+
+/// 响应选项
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Choice {
+    /// 选项索引
+    pub index: u32,
+
+    /// 响应消息
+    pub message: ChatMessage,
+
+    /// 终止原因：stop, length, tool_calls, content_filter
+    pub finish_reason: String,
+}
+
+/// Token 使用统计
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Usage {
+    /// 输入 Token 数
+    pub prompt_tokens: u32,
+
+    /// 输出 Token 数
+    pub completion_tokens: u32,
+
+    /// 总 Token 数
+    pub total_tokens: u32,
+
+    /// 缓存命中的输入 Token 数（Anthropic / OpenAI 的 prompt cache）
+    /// 命中部分通常按 10% 计费，是节省成本的关键指标
+    #[serde(default)]
+    pub cache_read_input_tokens: u32,
+
+    /// 创建缓存所写入的 Token 数（首次缓存写入按 125% 计费）
+    #[serde(default)]
+    pub cache_creation_input_tokens: u32,
+}
+
+impl Usage {
+    /// 合并 OpenAI 的 `prompt_tokens_details.cached_tokens` 到 `cache_read_input_tokens`
+    ///
+    /// OpenAI 的 usage 结构为：
+    /// ```json
+    /// {"prompt_tokens": N, "prompt_tokens_details": {"cached_tokens": M}}
+    /// ```
+    /// 其中 `cached_tokens` 表示从 prompt cache 命中读取的 token 数，
+    /// 语义等价于 Anthropic 的 `cache_read_input_tokens`。
+    ///
+    /// 调用此方法后，`cache_read_input_tokens` 取 `max(已有值, cached_tokens)`，
+    /// 避免覆盖 Anthropic provider 已填充的值。
+    fn merge_openai_cached_tokens(&mut self, cached_tokens: u32) {
+        if cached_tokens > self.cache_read_input_tokens {
+            self.cache_read_input_tokens = cached_tokens;
+        }
+    }
+
+    /// 账单口径的输入 Token 数（本次请求实际发送给模型、厂商按输入计费的全部 token）。
+    ///
+    /// 不同厂商对缓存字段的口径不同，直接累加 `prompt_tokens` 会在部分协议下漏算：
+    /// - **Anthropic 协议**：`input_tokens` 与 `cache_read_input_tokens` /
+    ///   `cache_creation_input_tokens` 是**并列三块**，总输入 = 三者之和
+    ///   （缓存读取按 ~10% 计费、缓存写入按 125% 计费，但都是本次发送的输入 token）。
+    /// - **OpenAI / DeepSeek 等协议**：`prompt_tokens` **已包含**缓存命中部分
+    ///   （`prompt_tokens_details.cached_tokens` / `prompt_cache_hit_tokens` 是其子集），
+    ///   直接使用即可，再加缓存字段会翻倍。
+    ///
+    /// 任务总结 / 用量账本统一使用本方法，保证展示值与厂商账单口径一致。
+    pub fn billable_input_tokens(&self, provider: crate::provider::ProviderType) -> u64 {
+        use crate::provider::ProviderType;
+        let base = self.prompt_tokens as u64;
+        match provider {
+            ProviderType::Anthropic => {
+                base + self.cache_read_input_tokens as u64 + self.cache_creation_input_tokens as u64
+            }
+            // OpenAI/DeepSeek/Qwen/智谱/Ollama 等：prompt_tokens 已含缓存命中
+            _ => base,
+        }
+    }
+}
+
+/// 为 Usage 实现自定义 Deserialize，统一处理 OpenAI/Anthropic 的 cache 字段
+///
+/// 兼容三种格式：
+/// 1. Anthropic: `{"input_tokens": N, "cache_read_input_tokens": M, "cache_creation_input_tokens": K}`
+///    （注意：Anthropic 用 input_tokens 而非 prompt_tokens，但 sinocode 的 provider
+///    层手动构建 Usage，不会走这个 Deserialize；只有 OpenAI 兼容 API 会走）
+/// 2. OpenAI: `{"prompt_tokens": N, "completion_tokens": M, "total_tokens": K,
+///            "prompt_tokens_details": {"cached_tokens": C}}`
+/// 3. 旧格式: `{"prompt_tokens": N, "completion_tokens": M, "total_tokens": K}`
+impl<'de> Deserialize<'de> for Usage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct RawUsage {
+            prompt_tokens: u32,
+            completion_tokens: u32,
+            total_tokens: u32,
+            cache_read_input_tokens: u32,
+            cache_creation_input_tokens: u32,
+            // OpenAI 的嵌套字段：prompt_tokens_details.cached_tokens
+            prompt_tokens_details: Option<PromptTokensDetails>,
+            // DeepSeek 的缓存字段：prompt_cache_hit_tokens（命中）/ prompt_cache_miss_tokens（未命中）
+            prompt_cache_hit_tokens: u32,
+            prompt_cache_miss_tokens: u32,
+            // Anthropic 的别名（部分兼容 API 可能用这些字段名）
+            input_tokens: Option<u32>,
+            output_tokens: Option<u32>,
+        }
+
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct PromptTokensDetails {
+            cached_tokens: u32,
+        }
+
+        let raw = RawUsage::deserialize(deserializer)?;
+        // 优先用 prompt_tokens（OpenAI），为 0 时回退到 input_tokens（Anthropic 别名）
+        let prompt_tokens = if raw.prompt_tokens > 0 {
+            raw.prompt_tokens
+        } else {
+            raw.input_tokens.unwrap_or(0)
+        };
+        let completion_tokens = if raw.completion_tokens > 0 {
+            raw.completion_tokens
+        } else {
+            raw.output_tokens.unwrap_or(0)
+        };
+        let total_tokens = if raw.total_tokens > 0 {
+            raw.total_tokens
+        } else {
+            prompt_tokens.saturating_add(completion_tokens)
+        };
+
+        let mut usage = Usage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cache_read_input_tokens: raw.cache_read_input_tokens,
+            cache_creation_input_tokens: raw.cache_creation_input_tokens,
+        };
+
+        // 合并 OpenAI 的 prompt_tokens_details.cached_tokens
+        if let Some(details) = raw.prompt_tokens_details {
+            usage.merge_openai_cached_tokens(details.cached_tokens);
+        }
+        // 合并 DeepSeek 的 prompt_cache_hit_tokens（命中缓存的部分即为 cache read）
+        usage.merge_openai_cached_tokens(raw.prompt_cache_hit_tokens);
+
+        Ok(usage)
+    }
+}
+
+// =============================================================================
+// 流式响应
+// =============================================================================
+
+/// 流式响应块
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatStreamChunk {
+    /// 响应块 ID（部分聚合网关的增量块可能缺此字段，缺省时容忍为 ""，避免整条 chunk 被丢弃）
+    #[serde(default)]
+    pub id: String,
+
+    /// 模型（同上，缺省容忍，避免 reasoning/正文增量整条丢失）
+    #[serde(default)]
+    pub model: String,
+
+    /// 增量内容
+    pub choices: Vec<StreamChoice>,
+
+    /// 使用量（流式响应的最后一个 chunk 可能包含）
+    #[serde(default)]
+    pub usage: Option<Usage>,
+}
+
+/// 流式响应选项
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamChoice {
+    /// 选项索引
+    pub index: u32,
+
+    /// 增量消息
+    pub delta: DeltaMessage,
+
+    /// 终止原因
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+}
+
+/// 增量消息
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeltaMessage {
+    /// 增量内容
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+
+    /// 增量工具调用
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallDelta>>,
+
+    /// 增量思考内容（扩展思考模式下的思考片段）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+
+    /// DeepSeek 推理内容（reasoning_content）；Ecloud 等聚合平台的 reasoning 字段经 serde alias 并入
+    #[serde(default, alias = "reasoning")]
+    pub reasoning_content: Option<String>,
+}
+
+/// 增量工具调用
+///
+/// 兼容两种流式响应格式：
+/// - OpenAI 标准：`{"index":0,"id":"...","function":{"name":"...","arguments":"..."}}`
+/// - 扁平格式：`{"index":0,"id":"...","name":"...","arguments":"..."}`
+///
+/// 自定义反序列化会将 `function.name`/`function.arguments` 提升到顶层字段，
+/// 确保 `name`/`arguments` 在两种格式下都能正确解析。
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolCallDelta {
+    /// 工具调用索引
+    pub index: u32,
+
+    /// 工具调用 ID
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+
+    /// 工具名称
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
+    /// 工具参数（JSON 字符串片段）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ToolCallDelta {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Helper {
+            index: u32,
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            arguments: Option<String>,
+            #[serde(default)]
+            function: Option<FunctionHelper>,
+        }
+
+        #[derive(Deserialize)]
+        struct FunctionHelper {
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            arguments: Option<String>,
+        }
+
+        let h = Helper::deserialize(deserializer)?;
+        // 顶层字段优先；若为 None 则从 function 对象提升（OpenAI 标准格式）
+        let name = h
+            .name
+            .or_else(|| h.function.as_ref().and_then(|f| f.name.clone()));
+        let arguments = h
+            .arguments
+            .or_else(|| h.function.as_ref().and_then(|f| f.arguments.clone()));
+
+        Ok(ToolCallDelta {
+            index: h.index,
+            id: h.id,
+            name,
+            arguments,
+        })
+    }
+}
+
+// =============================================================================
+// 工具定义
+// =============================================================================
+
+/// 工具定义（符合 OpenAI Function Calling 格式）
+///
+/// 兼容 Claude Code 的 Tool 格式和 MCP 协议的 Tool 定义。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    /// 工具类型（通常为 "function"）
+    #[serde(rename = "type")]
+    pub tool_type: String,
+
+    /// 工具函数定义
+    pub function: FunctionDefinition,
+
+    /// Anthropic Prompt Caching 控制
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControl>,
+}
+
+/// Anthropic 缓存控制
+///
+/// 用于 Prompt Caching，标记哪些内容应被缓存以降低延迟和成本。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheControl {
+    /// 缓存类型，目前仅支持 "ephemeral"
+    #[serde(rename = "type")]
+    pub cache_type: String,
+}
+
+/// 函数定义
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionDefinition {
+    /// 函数名称（建议使用前缀命名，如 file_read, git_commit）
+    pub name: String,
+
+    /// 函数描述（精简为"何时使用"，而非"是什么"）
+    pub description: String,
+
+    /// 参数 JSON Schema
+    pub parameters: serde_json::Value,
+}
+
+/// 工具调用请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// 工具调用 ID
+    pub id: String,
+
+    /// 工具类型
+    #[serde(rename = "type")]
+    pub call_type: String,
+
+    /// 函数调用详情
+    pub function: FunctionCall,
+}
+
+/// 函数调用详情
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionCall {
+    /// 函数名称
+    pub name: String,
+
+    /// 函数参数（JSON 字符串）
+    pub arguments: String,
+}
+
+// =============================================================================
+// 工具调用参数修复
+// =============================================================================
+
+/// 修复工具调用参数中被截断的 JSON
+///
+/// 流式响应中断（网络错误 / 超时 / 达到 max_tokens）可能导致 tool_call 的
+/// `arguments` 被截断（如缺少闭合的 `}`）。无效 JSON 会被 API 服务端拒绝，
+/// 返回 HTTP 400 "Invalid request parameters"；且该消息持久化在会话历史中，
+/// 导致后续每次重试携带同样的损坏数据而持续失败。
+///
+/// 修复策略：
+/// 1. 空字符串 → `{}`（部分 API 拒绝空字符串参数）；
+/// 2. 合法 JSON → 原样返回；
+/// 3. 截断 JSON → 依次尝试补全常见闭合后缀（`}`、`"}`、`"]}` 等）；
+/// 4. 无法修复 → `{}`（保持 tool_call 与 tool 消息的配对完整，请求仍可发出）。
+pub fn repair_json_arguments(args: &str) -> String {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+    if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+        return args.to_string();
+    }
+    // 截断预览（按字符截取，避免多字节字符边界 panic）
+    let preview: String = trimmed.chars().take(60).collect();
+    for suffix in ["}", "\"}", "\"]}", "\"]", "\""] {
+        let candidate = format!("{}{}", trimmed, suffix);
+        if serde_json::from_str::<serde_json::Value>(&candidate).is_ok() {
+            tracing::warn!(
+                "修复被截断的工具调用参数（补全后缀 {:?}）: {}...",
+                suffix,
+                preview
+            );
+            return candidate;
+        }
+    }
+    tracing::warn!("工具调用参数无法修复，回退为空对象: {}...", preview);
+    "{}".to_string()
+}
+
+// =============================================================================
+// 工具选择策略
+// =============================================================================
+
+/// 工具选择策略
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToolChoice {
+    /// 不调用任何工具
+    None,
+    /// 自动选择（模型自行决定）
+    Auto,
+    /// 必须调用指定工具
+    Specific {
+        #[serde(rename = "type")]
+        choice_type: String,
+        function: ToolChoiceFunction,
+    },
+}
+
+impl ToolChoice {
+    /// 序列化为 OpenAI API 兼容的 JSON 值
+    pub fn to_api_value(&self) -> serde_json::Value {
+        match self {
+            ToolChoice::None => serde_json::json!("none"),
+            ToolChoice::Auto => serde_json::json!("auto"),
+            ToolChoice::Specific {
+                choice_type,
+                function,
+            } => serde_json::json!({
+                "type": choice_type,
+                "function": function
+            }),
+        }
+    }
+}
+
+/// 指定工具选择
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolChoiceFunction {
+    pub name: String,
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_chat_message_user() {
+        let msg = ChatMessage::user("Hello");
+        assert_eq!(msg.role, "user");
+        assert_eq!(msg.content.as_text(), "Hello");
+    }
+
+    #[test]
+    fn test_chat_request_builder() {
+        let request = ChatRequest::new("gpt-5", vec![ChatMessage::user("Hi")])
+            .with_temperature(0.7)
+            .with_max_tokens(4096)
+            .with_stream(true);
+
+        assert_eq!(request.model, "gpt-5");
+        assert_eq!(request.temperature, Some(0.7));
+        assert_eq!(request.max_tokens, Some(4096));
+        assert_eq!(request.stream, Some(true));
+    }
+
+    #[test]
+    fn test_tool_definition_serialization() {
+        let tool = ToolDefinition {
+            tool_type: "function".to_string(),
+            function: FunctionDefinition {
+                name: "read_file".to_string(),
+                description: "读取文件内容".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"}
+                    },
+                    "required": ["path"]
+                }),
+            },
+            cache_control: None,
+        };
+
+        let json = serde_json::to_string(&tool).unwrap();
+        assert!(json.contains("read_file"));
+        assert!(json.contains("function"));
+    }
+
+    #[test]
+    fn test_extended_thinking_config_default() {
+        let config = ExtendedThinkingConfig::default();
+        assert!(!config.enabled);
+        assert_eq!(config.effort_level, EffortLevel::Medium);
+        assert_eq!(config.budget_tokens, None);
+    }
+
+    #[test]
+    fn test_extended_thinking_config_enabled() {
+        let config = ExtendedThinkingConfig::enabled(10_000);
+        assert!(config.enabled);
+        assert_eq!(config.budget_tokens, Some(10_000));
+    }
+
+    #[test]
+    fn test_effort_level_budget() {
+        assert_eq!(
+            ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::Low),
+            4_000
+        );
+        assert_eq!(
+            ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::Medium),
+            10_000
+        );
+        assert_eq!(
+            ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::High),
+            32_000
+        );
+        assert_eq!(
+            ExtendedThinkingConfig::default_budget_for_level(&EffortLevel::XHigh),
+            64_000
+        );
+    }
+
+    #[test]
+    fn test_chat_request_with_extended_thinking() {
+        let request = ChatRequest::new("claude-sonnet-4-20250514", vec![ChatMessage::user("Hi")])
+            .with_extended_thinking(ExtendedThinkingConfig::enabled(10_000));
+
+        assert!(request.extended_thinking.is_some());
+        let config = request.extended_thinking.unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.budget_tokens, Some(10_000));
+    }
+
+    #[test]
+    fn test_thinking_block_serialization() {
+        let block = ThinkingBlock {
+            thinking: "让我思考一下这个问题...".to_string(),
+            token_count: Some(50),
+        };
+        let json = serde_json::to_string(&block).unwrap();
+        assert!(json.contains("thinking"));
+        assert!(json.contains("token_count"));
+    }
+
+    #[test]
+    fn test_usage_default_cache_fields_zero() {
+        let usage = Usage::default();
+        assert_eq!(usage.prompt_tokens, 0);
+        assert_eq!(usage.completion_tokens, 0);
+        assert_eq!(usage.total_tokens, 0);
+        assert_eq!(usage.cache_read_input_tokens, 0);
+        assert_eq!(usage.cache_creation_input_tokens, 0);
+    }
+
+    #[test]
+    fn test_usage_backward_compatibility_no_cache_fields() {
+        // 模拟旧版本 JSON（无 cache 字段），应能正确反序列化
+        let old_json = r#"{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}"#;
+        let usage: Usage = serde_json::from_str(old_json).unwrap();
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.completion_tokens, 50);
+        assert_eq!(usage.total_tokens, 150);
+        // 缓存字段应默认为 0
+        assert_eq!(usage.cache_read_input_tokens, 0);
+        assert_eq!(usage.cache_creation_input_tokens, 0);
+    }
+
+    #[test]
+    fn test_usage_with_cache_fields_roundtrip() {
+        let usage = Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 500,
+            total_tokens: 1500,
+            cache_read_input_tokens: 800,
+            cache_creation_input_tokens: 200,
+        };
+        let json = serde_json::to_string(&usage).unwrap();
+        let deserialized: Usage = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.prompt_tokens, 1000);
+        assert_eq!(deserialized.completion_tokens, 500);
+        assert_eq!(deserialized.total_tokens, 1500);
+        assert_eq!(deserialized.cache_read_input_tokens, 800);
+        assert_eq!(deserialized.cache_creation_input_tokens, 200);
+    }
+
+    #[test]
+    fn test_repair_json_arguments() {
+        // 空 → {}
+        assert_eq!(repair_json_arguments(""), "{}");
+        assert_eq!(repair_json_arguments("   "), "{}");
+        // 合法 JSON 原样返回
+        assert_eq!(
+            repair_json_arguments(r#"{"path":"E:\\test"}"#),
+            r#"{"path":"E:\\test"}"#
+        );
+        // 截断：缺少闭合大括号（会话历史索引261的实际损坏形态）
+        assert_eq!(
+            repair_json_arguments(r#"{"path":"E:\\develop\\csip-php""#),
+            r#"{"path":"E:\\develop\\csip-php"}"#
+        );
+        // 截断：缺少引号和大括号
+        assert_eq!(
+            repair_json_arguments(r#"{"path":"E:\\test"#),
+            r#"{"path":"E:\\test"}"#
+        );
+        // 截断：数组值缺少闭合
+        assert_eq!(
+            repair_json_arguments(r#"{"files":["a.txt","b.txt"#),
+            r#"{"files":["a.txt","b.txt"]}"#
+        );
+        // 截断：值未闭合（补全引号后仍可修复）
+        assert_eq!(
+            repair_json_arguments(r#"{"path": "unclosed"#),
+            r#"{"path": "unclosed"}"#
+        );
+        // 无法修复（结构性语法错误）→ {}
+        assert_eq!(repair_json_arguments(r#"{"path" "no-colon"#), "{}");
+        assert_eq!(repair_json_arguments("not json at all"), "{}");
+    }
+
+    #[test]
+    fn test_chat_request_new_sanitizes_truncated_arguments() {
+        // 模拟会话历史中截断的 tool_call arguments
+        let msg = ChatMessage::assistant_with_tools(
+            "\n\n\n",
+            vec![ToolCall {
+                id: "call_ac064ceaabdd474aba5f0144".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "search_files".to_string(),
+                    arguments: r#"{"path":"E:\\develop\\csip-php""#.to_string(),
+                },
+            }],
+        );
+        let request = ChatRequest::new("mimo-v2.5", vec![msg]);
+        let args = &request.messages[0].tool_calls.as_ref().unwrap()[0]
+            .function
+            .arguments;
+        // 构造请求时自动补全闭合大括号
+        assert_eq!(args, r#"{"path":"E:\\develop\\csip-php"}"#);
+    }
+
+    #[test]
+    fn ecloud_minimax_reasoning_field_is_absorbed() {
+        // Ecloud 聚合平台流式返回把推理内容放在 delta.reasoning（而非 DeepSeek 的
+        // reasoning_content），靠 serde alias 并入 reasoning_content，provider 再合并到
+        // thinking，保证 minimax 长推理阶段在 CLI/GUI 可见。
+        let raw = r#"{"id":"chatcmpl-x","model":"minimax-m2.5","choices":[{"index":0,"delta":{"reasoning":"user asks for a greeting in chinese"}}]}"#;
+        let chunk: ChatStreamChunk =
+            serde_json::from_str(raw).expect("应能解析 Ecloud 的 reasoning 字段");
+        assert_eq!(
+            chunk.choices[0].delta.reasoning_content.as_deref(),
+            Some("user asks for a greeting in chinese")
+        );
+    }
+
+    /// 回归：SCNet/DeepSeek 流式工具调用中，第一块带有效 id/name，
+    /// 后续块只续传 arguments 但 id/name 为**空字符串**（非 null）。
+    /// 若累积代码用空串覆盖有效值，所有 tool_call 都会因 id+name 都空被丢弃
+    /// （GUI 曾出现"丢弃完全无效的 tool_call…处理了 3 个→保留0"）。
+    /// 这里用真实抓到的 SCNet 流块验证：解析 + 非空保护累积后工具调用必须完整有效。
+    #[test]
+    fn test_scnet_tool_call_empty_continuation_preserves_id_name() {
+        // 实测 SCNet（2026-08-26）流式工具调用三块 + 结束块
+        let chunks = [
+            r#"{"choices":[{"delta":{"content":null,"reasoning_content":null,"tool_calls":[{"index":0,"id":"call_9895b63bc9b14b699d2eee23","type":"function","function":{"name":"list_files","arguments":""}}]},"finish_reason":null,"index":0,"logprobs":null}],"object":"chat.completion.chunk","usage":null,"model":"DeepSeek-V4-Flash","id":"chatcmpl-ce9b9920"}"#,
+            r#"{"choices":[{"delta":{"content":null,"reasoning_content":null,"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":"","arguments":"{"}}]},"finish_reason":null,"index":0,"logprobs":null}],"object":"chat.completion.chunk","usage":null,"model":"DeepSeek-V4-Flash","id":"chatcmpl-ce9b9920"}"#,
+            r#"{"choices":[{"delta":{"content":null,"reasoning_content":null,"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":"","arguments":"\"path\": \".\"}"}}]},"finish_reason":null,"index":0,"logprobs":null}],"object":"chat.completion.chunk","usage":null,"model":"DeepSeek-V4-Flash","id":"chatcmpl-ce9b9920"}"#,
+        ];
+
+        // 复刻 agent.rs 的非空保护累积逻辑（entry 按 index 复用同一 ToolCall）
+        let mut tc = ToolCall {
+            id: String::new(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: String::new(),
+                arguments: String::new(),
+            },
+        };
+        for raw in chunks {
+            let mut chunk: ChatStreamChunk =
+                serde_json::from_str(raw).expect("真实 SCNet 块应可解析");
+            for delta in chunk.choices[0].delta.tool_calls.take().unwrap_or_default() {
+                if let Some(id) = delta.id {
+                    if !id.is_empty() {
+                        tc.id = id;
+                    }
+                }
+                if let Some(name) = delta.name {
+                    if !name.is_empty() {
+                        tc.function.name = name;
+                    }
+                }
+                if let Some(args) = delta.arguments {
+                    tc.function.arguments.push_str(&args);
+                }
+            }
+        }
+
+        // 若用空串覆盖有效值，id/name 会被掏空 → 回归失败
+        assert_eq!(tc.id, "call_9895b63bc9b14b699d2eee23");
+        assert_eq!(tc.function.name, "list_files");
+        assert_eq!(tc.function.arguments, "{\"path\": \".\"}");
+        assert!(!tc.id.is_empty() && !tc.function.name.is_empty());
+    }
+
+    /// v1.0.392：账单口径输入 token 回归。
+    /// Anthropic 三块并列必须相加；OpenAI 系 prompt_tokens 已含缓存命中，不得翻倍。
+    #[test]
+    fn test_billable_input_tokens_by_provider() {
+        use crate::provider::ProviderType;
+
+        // Anthropic：input=900 + cache_read=10000 + cache_creation=500 = 11400
+        let anthropic = Usage {
+            prompt_tokens: 900,
+            completion_tokens: 300,
+            total_tokens: 1200,
+            cache_read_input_tokens: 10_000,
+            cache_creation_input_tokens: 500,
+        };
+        assert_eq!(
+            anthropic.billable_input_tokens(ProviderType::Anthropic),
+            11_400
+        );
+
+        // OpenAI：prompt_tokens=10900 已包含 cached_tokens=10000（映射在 cache_read
+        // 字段中），账单口径必须仍为 10900，不能再加缓存部分。
+        let openai = Usage {
+            prompt_tokens: 10_900,
+            completion_tokens: 300,
+            total_tokens: 11_200,
+            cache_read_input_tokens: 10_000,
+            cache_creation_input_tokens: 0,
+        };
+        assert_eq!(openai.billable_input_tokens(ProviderType::OpenAI), 10_900);
+        assert_eq!(openai.billable_input_tokens(ProviderType::DeepSeek), 10_900);
+        assert_eq!(openai.billable_input_tokens(ProviderType::Qwen), 10_900);
+
+        // 无缓存时两协议口径一致
+        let no_cache = Usage {
+            prompt_tokens: 500,
+            completion_tokens: 100,
+            total_tokens: 600,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+        };
+        assert_eq!(no_cache.billable_input_tokens(ProviderType::Anthropic), 500);
+        assert_eq!(no_cache.billable_input_tokens(ProviderType::OpenAI), 500);
+    }
+}

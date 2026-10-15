@@ -14,8 +14,8 @@ import sys
 import urllib.request
 
 TOK = os.environ.get("GITEE_PAT", "").strip()
-API = "https://gitee.com/api/v5/repos/chydroid/cncoder"
-ROOT = r"D:\develop\cncoder"
+API = "https://gitee.com/api/v5/repos/chydroid/sinocode"
+ROOT = r"D:\develop\sinocode"
 
 
 def default_tag() -> str:
@@ -61,8 +61,8 @@ print(f"release: id={rel['id']} tag={rel['tag_name']} name={rel.get('name')}")
 
 assets = {a["name"]: a for a in rel.get("assets", [])}
 expected = [
-    f"CnCoder_{TAG.lstrip('v')}_x64-setup.exe",
-    f"CnCoder_CLI_{TAG.lstrip('v')}_x64.zip",
+    f"SinoCode_{TAG.lstrip('v')}_x64-setup.exe",
+    f"SinoCode_CLI_{TAG.lstrip('v')}_x64.zip",
 ]
 
 all_ok = True

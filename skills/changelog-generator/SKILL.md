@@ -6,7 +6,7 @@ tags:
   - git
   - documentation
   - release
-author: CnCoder
+author: SinoCode
 triggers:
   - 生成变更日志
   - changelog

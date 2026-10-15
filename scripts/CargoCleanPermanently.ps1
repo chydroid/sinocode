@@ -4,7 +4,7 @@
 # ⚠ 为什么需要它（2026-10-06 实测事故）
 #
 #   直接跑 `cargo clean` 会把被删的 .o / .rlib / .pdb 送进 Windows 回收站。
-#   实测一次 `cargo clean -p cncoder-models`（修 rustc 缓存崩溃）+ 一轮
+#   实测一次 `cargo clean -p sinocode-models`（修 rustc 缓存崩溃）+ 一轮
 #   release 构建，E 盘回收站新增 ~5.9 GB / 15,595 个文件，而**磁盘已用
 #   空间一点不降** —— 相当于什么都没清，只是把垃圾搬了个地方。
 #
@@ -19,7 +19,7 @@
 #
 # 用法：
 #   .\scripts\CargoCleanPermanently.ps1                        # 清 target（保留 release）
-#   .\scripts\CargoCleanPermanently.ps1 -Package cncoder-tools  # 只清某包
+#   .\scripts\CargoCleanPermanently.ps1 -Package sinocode-tools  # 只清某包
 #   .\scripts\CargoCleanPermanently.ps1 -Keep @()               # 全清（含 release，重编译）
 #
 # 与 cargo clean 的差异：只删 target/ 下的产物目录，**不碰 Cargo.lock、

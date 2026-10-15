@@ -1,0 +1,92 @@
+[package]
+name = "sinocode-tools"
+version = "1.0.0"
+edition = "2021"
+description = "SinoCode 工具系统：工具注册、执行引擎、内置工具集、MCP 客户端"
+authors = ["SinoCode Team"]
+license = "Apache-2.0"
+repository = "https://github.com/sinocode-community/sinocode"
+
+[dependencies]
+# 异步运行时
+tokio = { workspace = true }
+tokio-util = "0.7"
+async-trait = { workspace = true }
+futures = { workspace = true }
+
+# 序列化
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# HTTP 客户端（用于 MCP HTTP+SSE 传输）
+reqwest = { workspace = true }
+
+# JSON-RPC (MCP 协议)
+# jsonrpsee 已移除：MCP 实际使用 reqwest HTTP+SSE
+
+# 错误处理
+thiserror = { workspace = true }
+# anyhow 已移除：错误处理统一使用 thiserror
+
+# 日志
+tracing = { workspace = true }
+
+# 文件搜索
+glob = { workspace = true }
+
+# 正则表达式（search_files 内容搜索 + 危险命令检测）
+regex = { workspace = true }
+
+# URL 编码（web_search 工具的查询编码）
+urlencoding = "2"
+
+# JSON Schema 验证（工具参数严格校验）
+jsonschema = "0.18"
+
+# Base64 编码（多模态图片内容 ImageContent）
+base64 = "0.22"
+
+# 哈希计算（read_file with_hashes 的行级 SHA-256 短哈希）
+sha2 = { workspace = true }
+
+# 时间处理（MCP schema 缓存过期判定）
+chrono = { workspace = true }
+
+# 文本 diff（edit_file/write_file 的变更 diff 按内容对齐，而非按行号错位对比）
+similar = { workspace = true }
+
+# 目录路径（MCP schema 缓存路径解析）
+dirs = { workspace = true }
+
+# 内部依赖
+sinocode-sandbox = { workspace = true }
+sinocode-models = { workspace = true }
+
+# pdf-extract 已移除：read_pdf 工具与 pdf.rs 模块在 v1.0.405 精简中下线
+
+# 临时文件安全创建（防 symlink 攻击）
+tempfile = { workspace = true }
+
+# 编码检测/解码（命令输出在中文 Windows 上常为 GBK/cp936，需多编码回退避免乱码）
+encoding_rs = "0.8"
+rhai = { version = "1.26.1", default-features = false, features = ["std"] }
+
+# Windows 平台：Job Object 进程树隔离，确保超时可靠终止所有子进程
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+] }
+
+# Unix 平台：setsid + 进程组 kill，确保可靠终止整个进程树（含孙子进程）
+# 借鉴 jcode `crates/jcode-base/src/platform.rs` 的 `setsid()` + `signal_detached_process_group`
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+pretty_assertions = { workspace = true }
+# 仅 uri_resolver 测试生成唯一 agent id 使用
+uuid = { workspace = true }

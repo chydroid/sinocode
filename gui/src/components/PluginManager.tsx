@@ -824,7 +824,7 @@ export default function PluginManager({ onClose }: PluginManagerProps) {
                   type="text"
                   value={newMarketName}
                   onChange={(e) => setNewMarketName(e.target.value)}
-                  placeholder="市场名称（如 cncoder）"
+                  placeholder="市场名称（如 sinocode）"
                   className="input py-1 flex-1 text-xs"
                 />
                 <input

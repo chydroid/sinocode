@@ -64,9 +64,9 @@ OpenAI 兼容协议下：
 
 ## 四、分阶段实施
 
-### Phase 0 — 类型基础设施（`cncoder-tools`）
+### Phase 0 — 类型基础设施（`sinocode-tools`）
 
-`crates/cncoder-tools/src/types.rs`
+`crates/sinocode-tools/src/types.rs`
 
 - 新增 `AsyncPending { task_id, label, max_wait_secs }`，`Debug/Clone/Serialize/Deserialize`；
 - `ToolExecutionResult` 增加字段
@@ -74,7 +74,7 @@ OpenAI 兼容协议下：
 - 同步 4~5 处构造点（当前全仓 literal 构造仅 5 处，代价极小）；
 - 增加 builder `with_async_pending(...)`。
 
-### Phase 1 — AgentLoop 异步登记表（`cncoder-core` 新文件 `async_tool.rs`）
+### Phase 1 — AgentLoop 异步登记表（`sinocode-core` 新文件 `async_tool.rs`）
 
 ```rust
 pub struct AsyncToolOutcome { success, content, error, elapsed_ms, input_tokens, output_tokens }

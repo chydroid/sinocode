@@ -1,11 +1,11 @@
 // =============================================================================
-// CnCoder GUI - Tauri 库入口
+// SinoCode GUI - Tauri 库入口
 // =============================================================================
 // Tauri 2.x 要求将命令定义在 lib.rs 中，main.rs 仅调用 lib::run()
 // 本模块负责：
 // 1. 定义 Tauri Commands（前端可调用的后端接口）
 // 2. 管理应用状态（AppState）
-// 3. 连接核心引擎（cncoder-core, cncoder-models, cncoder-tools 等）
+// 3. 连接核心引擎（sinocode-core, sinocode-models, sinocode-tools 等）
 // =============================================================================
 
 use chrono::Datelike;
@@ -28,28 +28,28 @@ mod window_registry;
 pub use update::*;
 
 // 核心引擎导入
-use cncoder_core::agent::{
+use sinocode_core::agent::{
     AgentLoop, AgentOutput, AgentStreamEvent, ApprovalDecision, ToolErrorClass,
 };
-use cncoder_core::agent_mode::{AgentMode, ModeStateMachine, ModeTransition};
-use cncoder_core::checkpoint::CheckpointManager;
-use cncoder_core::config::{CnCoderConfig, ProviderEntry};
-use cncoder_core::config_watcher::ConfigWatcher;
-use cncoder_core::persistent_memory::{MemoryCategory, MemoryEntry, PersistentMemoryStore};
-use cncoder_core::session_store::{SessionData, SessionStore, SessionStoreSearcher};
-use cncoder_core::slash_commands::{build_prompt as build_slash_prompt, SlashCommand};
-use cncoder_core::subagent::SubagentManager;
-use cncoder_models::provider::{create_provider, ModelProvider, ProviderConfig};
-use cncoder_models::router::{ModelRouter, RouterConfig, AUTO_MODEL_SELECT};
-use cncoder_models::types::{ChatMessage as ModelChatMessage, ChatRequest, EffortLevel};
-use cncoder_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
-use cncoder_sandbox::config::SandboxConfig;
-use cncoder_sandbox::guard::SandboxGuard;
-use cncoder_sandbox::permission::{OperationRequest, OperationType, RiskLevel};
-use cncoder_tools::executor::ToolExecutor;
-use cncoder_tools::mcp::{McpClient, McpServerConfig};
-use cncoder_tools::registry::ToolRegistry;
-use cncoder_tools::types::ToolContext;
+use sinocode_core::agent_mode::{AgentMode, ModeStateMachine, ModeTransition};
+use sinocode_core::checkpoint::CheckpointManager;
+use sinocode_core::config::{SinoCodeConfig, ProviderEntry};
+use sinocode_core::config_watcher::ConfigWatcher;
+use sinocode_core::persistent_memory::{MemoryCategory, MemoryEntry, PersistentMemoryStore};
+use sinocode_core::session_store::{SessionData, SessionStore, SessionStoreSearcher};
+use sinocode_core::slash_commands::{build_prompt as build_slash_prompt, SlashCommand};
+use sinocode_core::subagent::SubagentManager;
+use sinocode_models::provider::{create_provider, ModelProvider, ProviderConfig};
+use sinocode_models::router::{ModelRouter, RouterConfig, AUTO_MODEL_SELECT};
+use sinocode_models::types::{ChatMessage as ModelChatMessage, ChatRequest, EffortLevel};
+use sinocode_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
+use sinocode_sandbox::config::SandboxConfig;
+use sinocode_sandbox::guard::SandboxGuard;
+use sinocode_sandbox::permission::{OperationRequest, OperationType, RiskLevel};
+use sinocode_tools::executor::ToolExecutor;
+use sinocode_tools::mcp::{McpClient, McpServerConfig};
+use sinocode_tools::registry::ToolRegistry;
+use sinocode_tools::types::ToolContext;
 
 // =============================================================================
 // 前端数据结构
@@ -415,7 +415,7 @@ fn build_agent_event_data(session_id: &str, event: &AgentStreamEvent) -> AgentEv
 /// 失败仅记录日志。
 fn spawn_lifecycle_hook(
     app_state: &Arc<AppState>,
-    event: cncoder_plugins::hooks::HookEvent,
+    event: sinocode_plugins::hooks::HookEvent,
     session_id: Option<String>,
 ) {
     let runtime = app_state.plugin_runtime.clone();
@@ -424,7 +424,7 @@ fn spawn_lifecycle_hook(
             let rt = runtime.read().await;
             rt.hook_manager().clone()
         };
-        let mut context = cncoder_plugins::hooks::HookContext::new(event.clone());
+        let mut context = sinocode_plugins::hooks::HookContext::new(event.clone());
         context.session_id = session_id;
         let results = {
             let hm = manager.read().await;
@@ -906,7 +906,7 @@ struct McpServerStatus {
 #[derive(Clone)]
 pub struct AppState {
     /// 全局配置
-    pub config: Arc<RwLock<CnCoderConfig>>,
+    pub config: Arc<RwLock<SinoCodeConfig>>,
     /// 会话存储
     pub session_store: Arc<SessionStore>,
     /// 模型路由器
@@ -927,7 +927,7 @@ pub struct AppState {
     /// 由 send_message 写入，stop_inference 读取用于中断前保存进度
     pub current_events: Arc<RwLock<Vec<AgentStreamEvent>>>,
     /// R9-F11: 当前会话元数据（resume_session 时从 SessionData 同步）
-    pub current_session_meta: Arc<RwLock<Option<cncoder_core::session::SessionMeta>>>,
+    pub current_session_meta: Arc<RwLock<Option<sinocode_core::session::SessionMeta>>>,
     /// 当前运行的 Agent 任务句柄（用于取消）
     pub agent_handle: Arc<RwLock<Option<tauri::async_runtime::JoinHandle<()>>>>,
     /// 审批决定发送端
@@ -942,10 +942,10 @@ pub struct AppState {
     pub effort_level: Arc<RwLock<EffortLevel>>,
     /// MCP 客户端列表（共享，与 ToolExecutor/AgentLoop 共用同一 Arc）
     /// 每个 McpClient 独立包装在 Arc<Mutex<>> 中，支持细粒度并发
-    pub mcp_clients: cncoder_tools::mcp::SharedMcpClients,
+    pub mcp_clients: sinocode_tools::mcp::SharedMcpClients,
     /// 用户 MCP 按需连接中枢：启用的 MCP 启动不拉起，首次工具调用冷启动，
-    /// 空闲超时（默认 300s，CNCODER_MCP_IDLE_TIMEOUT_SECS 可覆盖）自动停用
-    pub lazy_mcp: Arc<cncoder_tools::lazy_user_mcp::LazyUserMcpHub>,
+    /// 空闲超时（默认 300s，SINOCODE_MCP_IDLE_TIMEOUT_SECS 可覆盖）自动停用
+    pub lazy_mcp: Arc<sinocode_tools::lazy_user_mcp::LazyUserMcpHub>,
     /// 子代理管理器（用于 task 工具、Review/Simplify 等子代理功能）
     pub subagent_manager: Arc<RwLock<Option<Arc<SubagentManager>>>>,
     /// Skill 搜索缓存（query → (timestamp, results)），TTL 5 分钟
@@ -956,7 +956,7 @@ pub struct AppState {
     pub pending_messages: Arc<tokio::sync::Mutex<VecDeque<QueuedMessage>>>,
     /// 检查点回调（跨会话共享，用于 DiffViewer 和回滚）
     pub checkpoint_callback:
-        Arc<RwLock<Option<Arc<cncoder_core::checkpoint::CheckpointCallbackWrapper>>>>,
+        Arc<RwLock<Option<Arc<sinocode_core::checkpoint::CheckpointCallbackWrapper>>>>,
     /// 项目根目录（用于检查点管理器初始化）
     pub project_root: Arc<RwLock<String>>,
     /// v1.0.370: 启动时命令行 --project-root 参数的值（如果有）
@@ -998,7 +998,7 @@ pub struct AppState {
     ///
     /// 在 AgentLoop 运行期间创建并保存，用于在关闭软件时保存上下文状态，
     /// 当软件重新打开时读取并恢复上下文状态，确保上下文压缩信息不会丢失。
-    pub context_snapshot: Arc<RwLock<Option<cncoder_core::context::ContextSnapshot>>>,
+    pub context_snapshot: Arc<RwLock<Option<sinocode_core::context::ContextSnapshot>>>,
     pub feishu_bridge: Arc<feishu::FeishuBridge>,
 
     /// 当前会话的插件按需 MCP 连接中枢（切换会话时旧 Hub 被 deactivate）
@@ -1077,13 +1077,13 @@ impl AppState {
     /// 使用降级方案（空实例）确保应用可以启动。
     pub async fn new(is_second_instance: bool) -> Result<Self, String> {
         // 加载配置
-        let mut config = CnCoderConfig::load();
+        let mut config = SinoCodeConfig::load();
         // 第二个窗口实例：不恢复上一个窗口正在使用的项目，显示空项目状态
         // v1.0.368 加固：不用 "."（可能是 C:\ 或含巨型 target 目录的项目根），
         // 用系统临时目录确保 PluginRuntime::new 不会递归扫描大目录导致栈溢出 / OOM
         let working_dir: String = if is_second_instance {
             config.general.project_root = None;
-            let temp = std::env::temp_dir().join("cncoder_second_instance");
+            let temp = std::env::temp_dir().join("sinocode_second_instance");
             // 确保目录存在——PluginRuntime::new 需要它（虽内部会 gracefully fallback，
             // 但提前创建能避免多余的 "目录不存在" warn 日志）
             let _ = std::fs::create_dir_all(&temp);
@@ -1102,6 +1102,8 @@ impl AppState {
 
         // 创建插件运行时（需在 ToolContext 之前创建，以便注入 skill_loader）
         let project_root = std::path::PathBuf::from(&working_dir);
+        // 项目内旧版 .cncoder/ 目录（含 CNCODER.md）一次性改名
+        sinocode_core::legacy_compat::migrate_legacy_project_dir(&project_root);
         let plugin_runtime = PluginRuntime::new(project_root).await.unwrap_or_else(|e| {
             tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
             PluginRuntime::empty(std::path::PathBuf::from(&working_dir))
@@ -1133,7 +1135,7 @@ impl AppState {
         // 提前创建 SessionStore：ToolContext 需注入 SessionStoreSearcher
         let session_store_raw = SessionStore::default_path().unwrap_or_else(|e| {
             tracing::error!("默认会话存储初始化失败，降级到系统临时目录: {}", e);
-            let fallback_dir = std::env::temp_dir().join("cncoder_sessions_fallback");
+            let fallback_dir = std::env::temp_dir().join("sinocode_sessions_fallback");
             SessionStore::new(fallback_dir)
         });
         let session_store = Arc::new(session_store_raw);
@@ -1183,15 +1185,15 @@ impl AppState {
         };
 
         // 创建共享的 MCP 客户端列表（与 ToolExecutor/AgentLoop 共用同一 Arc）
-        let mcp_clients: cncoder_tools::mcp::SharedMcpClients = Arc::new(Mutex::new(Vec::new()));
+        let mcp_clients: sinocode_tools::mcp::SharedMcpClients = Arc::new(Mutex::new(Vec::new()));
 
         let mut executor = ToolExecutor::new_with_policy(
             registry,
             tool_context,
             if config.agent.strict_tool_param_validation {
-                cncoder_tools::validation::AdditionalPropertiesPolicy::Strict
+                sinocode_tools::validation::AdditionalPropertiesPolicy::Strict
             } else {
-                cncoder_tools::validation::AdditionalPropertiesPolicy::Lenient
+                sinocode_tools::validation::AdditionalPropertiesPolicy::Lenient
             },
         );
         // R13-DEP-009：应用入口显式开启 script store 的跨进程持久化。
@@ -1203,8 +1205,8 @@ impl AppState {
         executor.set_mcp_clients(mcp_clients.clone());
 
         // 用户 MCP 按需中枢：启动不连接，首次调用冷启动，空闲自动停用。
-        // 超时默认 300s，可用环境变量 CNCODER_MCP_IDLE_TIMEOUT_SECS 覆盖（60..=3600）。
-        let idle_timeout = std::env::var("CNCODER_MCP_IDLE_TIMEOUT_SECS")
+        // 超时默认 300s，可用环境变量 SINOCODE_MCP_IDLE_TIMEOUT_SECS 覆盖（60..=3600）。
+        let idle_timeout = std::env::var("SINOCODE_MCP_IDLE_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .map(std::time::Duration::from_secs)
@@ -1213,7 +1215,7 @@ impl AppState {
             std::time::Duration::from_secs(60),
             std::time::Duration::from_secs(3600),
         );
-        let lazy_mcp = cncoder_tools::lazy_user_mcp::LazyUserMcpHub::new(idle_timeout);
+        let lazy_mcp = sinocode_tools::lazy_user_mcp::LazyUserMcpHub::new(idle_timeout);
         executor.set_lazy_user_mcp_hub(lazy_mcp.clone());
 
         // 创建子代理管理器（需要 provider 和 executor）
@@ -1254,28 +1256,28 @@ impl AppState {
             &startup_root,
         );
         let mut sandbox_guard = SandboxGuard::new(sandbox_config);
-        // 加载持久化审批规则（`~/.cncoder/approval_rules.json`），使"始终允许"的命令重启后仍生效
+        // 加载持久化审批规则（`~/.sinocode/approval_rules.json`），使"始终允许"的命令重启后仍生效
         sandbox_guard
             .permissions_mut()
             .load_persistent_rules(&startup_root);
 
         // 初始化持久化记忆存储（SQLite FTS5 + Markdown 双层存储）
-        // 存储路径：<project_root>/.cncoder/memory/
+        // 存储路径：<project_root>/.sinocode/memory/
         //
         // Bug Critical 修复：原先降级失败时使用 `.expect()` 直接 panic，
         // 会让 GUI 启动崩溃。改为继续降级到完全内存的空存储。
         let memory_store = {
             let memory_dir = std::path::PathBuf::from(&working_dir)
-                .join(".cncoder")
+                .join(".sinocode")
                 .join("memory");
             PersistentMemoryStore::open(&memory_dir).unwrap_or_else(|e| {
                 tracing::warn!("持久化记忆存储初始化失败，使用降级方案（临时目录）: {}", e);
-                let fallback_dir = std::env::temp_dir().join("cncoder_memory");
+                let fallback_dir = std::env::temp_dir().join("sinocode_memory");
                 PersistentMemoryStore::open(&fallback_dir).unwrap_or_else(|e2| {
                     tracing::error!("降级记忆存储初始化也失败，使用空存储: {}", e2);
                     // 兜底：使用一个保证存在的临时目录（每次启动新建）
                     let last_resort =
-                        std::env::temp_dir().join(format!("cncoder_memory_{}", std::process::id()));
+                        std::env::temp_dir().join(format!("sinocode_memory_{}", std::process::id()));
                     PersistentMemoryStore::open(&last_resort).unwrap_or_else(|e3| {
                         tracing::error!("记忆存储完全初始化失败，最终降级为内存空实例: {}", e3);
                         // R15-F3: open_in_memory 返回 Result。
@@ -1373,7 +1375,7 @@ impl AppState {
     /// 监听 config.toml 变更，自动重载并调用 `rebuild_router()` 重建派生组件。
     /// 如果找不到配置文件，跳过监听（不影响应用启动）。
     fn start_config_watcher(&self) {
-        let config_path = match CnCoderConfig::find_config_file() {
+        let config_path = match SinoCodeConfig::find_config_file() {
             Some(path) => path,
             None => {
                 tracing::info!("未找到配置文件，GUI 配置热重载未启用");
@@ -1639,9 +1641,9 @@ impl AppState {
             .providers
             .iter()
             .map(|e| {
-                // 清洗可能被污染的模型字段（历史版本曾把 __cncoder_auto__ 误写入 model/available_models）：
-                // - model 若为 __cncoder_auto__ 或为空，回退到第一个可用模型
-                // - available_models 中过滤掉 __cncoder_auto__ 内部标记
+                // 清洗可能被污染的模型字段（历史版本曾把 __sinocode_auto__ 误写入 model/available_models）：
+                // - model 若为 __sinocode_auto__ 或为空，回退到第一个可用模型
+                // - available_models 中过滤掉 __sinocode_auto__ 内部标记
                 let available_models: Vec<String> = e
                     .available_models
                     .iter()
@@ -1668,7 +1670,7 @@ impl AppState {
                 .iter()
                 .any(|e| e.name.to_lowercase() == default_provider.to_lowercase())
         {
-            // 兜底条目同样要避免使用 __cncoder_auto__ 内部标记作为模型名
+            // 兜底条目同样要避免使用 __sinocode_auto__ 内部标记作为模型名
             let fallback_model = if config.general.default_model == AUTO_MODEL_SELECT {
                 String::new()
             } else {
@@ -1683,7 +1685,7 @@ impl AppState {
             });
         }
 
-        // 默认提供商的 model 若为空（被 __cncoder_auto__ 污染且无可用模型列表），
+        // 默认提供商的 model 若为空（被 __sinocode_auto__ 污染且无可用模型列表），
         // 回退到用户配置的简单/复杂任务模型，避免路由器中的默认模型为空字符串导致请求失败。
         if let Some(entry) = entries.iter_mut().find(|e| e.name == default_provider) {
             if entry.model.is_empty() {
@@ -1908,8 +1910,8 @@ fn clean_chat_messages(messages: Vec<ModelChatMessage>) -> Vec<ModelChatMessage>
                 return false;
             }
             match &m.content {
-                cncoder_models::types::MessageContent::Text(s) => {
-                    !cncoder_core::session_context::is_content(s)
+                sinocode_models::types::MessageContent::Text(s) => {
+                    !sinocode_core::session_context::is_content(s)
                 }
                 _ => true,
             }
@@ -1969,9 +1971,9 @@ async fn persist_session_snapshot(
     session_id: &str,
     current_messages: Arc<RwLock<Vec<ModelChatMessage>>>,
     events: Arc<RwLock<Vec<AgentStreamEvent>>>,
-    status: cncoder_core::session::SessionStatus,
+    status: sinocode_core::session::SessionStatus,
     interrupt_reason: Option<String>,
-    context_snapshot: Option<Arc<RwLock<Option<cncoder_core::context::ContextSnapshot>>>>,
+    context_snapshot: Option<Arc<RwLock<Option<sinocode_core::context::ContextSnapshot>>>>,
     iteration_count: usize,
     tool_call_decisions: std::collections::HashMap<String, String>,
     save_guard: Option<&RunSaveGuard>,
@@ -1987,7 +1989,7 @@ async fn persist_session_snapshot(
     };
     // 运行已结束后的残留 Running 快照必须放弃，避免覆盖最终保存
     if save_guard.is_some_and(|g| {
-        status == cncoder_core::session::SessionStatus::Running
+        status == sinocode_core::session::SessionStatus::Running
             && g.finished.load(std::sync::atomic::Ordering::Acquire)
     }) {
         tracing::debug!(
@@ -2020,7 +2022,7 @@ async fn persist_session_snapshot(
         existing.as_ref().and_then(|d| d.context_snapshot.clone())
     };
 
-    let session_data = cncoder_core::session_store::SessionData {
+    let session_data = sinocode_core::session_store::SessionData {
         id: session_id.to_string(),
         title: existing.as_ref().and_then(|d| d.title.clone()),
         created_at: existing.as_ref().map(|d| d.created_at).unwrap_or(now),
@@ -2074,7 +2076,7 @@ async fn persist_session_snapshot(
 /// 斜杠系统命令（/clear /save /export /rewind /undo /redo /compact）的执行结果
 /// 经 `agent-event` 通道以 `System` 事件推送到对话界面，渲染为灰色信息框。
 fn emit_system_event(app_handle: &tauri::AppHandle, session_id: &str, text: String) {
-    let event = cncoder_core::agent::AgentStreamEvent::System(text);
+    let event = sinocode_core::agent::AgentStreamEvent::System(text);
     let data = build_agent_event_data(session_id, &event);
     let _ = app_handle.emit("agent-event", &data);
 }
@@ -2095,12 +2097,12 @@ async fn persist_messages_now(state: tauri::State<'_, Arc<AppState>>, session_id
         .map(|d| d.config.clone())
         .unwrap_or_default();
     session_config.root_path = state.config.read().await.general.project_root.clone();
-    let session_data = cncoder_core::session_store::SessionData {
+    let session_data = sinocode_core::session_store::SessionData {
         id: session_id.to_string(),
         title: existing_data.as_ref().and_then(|d| d.title.clone()),
         created_at,
         updated_at: now,
-        status: cncoder_core::session::SessionStatus::Completed,
+        status: sinocode_core::session::SessionStatus::Completed,
         config: session_config,
         messages: messages_snapshot,
         snapshots: existing_data
@@ -2133,7 +2135,7 @@ async fn persist_messages_now(state: tauri::State<'_, Arc<AppState>>, session_id
     }
 }
 
-/// 导出当前会话到 `~/.cncoder/exports/`（R-FIX-2026-10-12，/export 命令）
+/// 导出当前会话到 `~/.sinocode/exports/`（R-FIX-2026-10-12，/export 命令）
 ///
 /// 默认 Markdown；参数含 `--json` / `json` 时导出 JSON。返回导出文件路径。
 async fn export_session_to_file(
@@ -2146,7 +2148,7 @@ async fn export_session_to_file(
         .any(|a| a == "--json" || a.eq_ignore_ascii_case("json"));
     let messages = state.current_messages.read().await.clone();
     let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-    let dir = home.join(".cncoder").join("exports");
+    let dir = home.join(".sinocode").join("exports");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {}", e))?;
     let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
     let (content, ext) = if as_json {
@@ -2246,7 +2248,7 @@ async fn send_message(
     let session_id = {
         let mut sid = state.current_session_id.write().await;
         if sid.is_none() {
-            *sid = Some(cncoder_core::generate_session_id(None));
+            *sid = Some(sinocode_core::generate_session_id(None));
         }
         // R4.3e: 用 expect 带说明替代裸 unwrap，panic 时有清晰定位
         sid.clone().expect("current_session_id 已在上文初始化")
@@ -2278,7 +2280,7 @@ async fn send_message(
         // v1.0.438：当前项目（规范化后），供下方 SessionData 记录归属。
         // 必须在闭包外算好 —— `or_else` 闭包里不能 await。
         let current_project_root = {
-            let norm = cncoder_core::session_store::normalize_project_root(
+            let norm = sinocode_core::session_store::normalize_project_root(
                 &get_project_root(state.as_ref()).await,
             );
             if norm.is_empty() {
@@ -2287,7 +2289,7 @@ async fn send_message(
                 Some(norm)
             }
         };
-        let session_data = cncoder_core::session_store::SessionData {
+        let session_data = sinocode_core::session_store::SessionData {
             id: session_id.clone(),
             title: existing_data
                 .as_ref()
@@ -2295,7 +2297,7 @@ async fn send_message(
                 .or_else(|| Some(message.chars().take(50).collect())),
             created_at,
             updated_at: now,
-            status: cncoder_core::session::SessionStatus::Running,
+            status: sinocode_core::session::SessionStatus::Running,
             config: session_config,
             messages: messages_snapshot,
             snapshots: existing_data
@@ -2509,7 +2511,7 @@ async fn send_message(
     // 设置模型覆盖：前端传入的模型名优先于 provider.default_model
     // 这样用户在输入框切换模型后立即生效
     // 注意：当用户选择"让AI自动选择"时，不设置 override_model，
-    // 否则 __cncoder_auto__ 会被传递给 API 调用导致错误
+    // 否则 __sinocode_auto__ 会被传递给 API 调用导致错误
     if let Some(ref model_name) = model {
         if model_name != AUTO_MODEL_SELECT {
             agent.set_override_model(Some(model_name.clone()));
@@ -2522,7 +2524,7 @@ async fn send_message(
     // 设置项目根目录（加载 AGENTS.md 项目指令 + 任务树 + 技术栈检测）
     agent.set_project_root(std::path::PathBuf::from(&project_root_str));
 
-    // 加载信任工具白名单（从 .cncoder/trusted_tools.json）
+    // 加载信任工具白名单（从 .sinocode/trusted_tools.json）
     // 使执行器 check_permission 跳过已信任工具，避免每次会话都弹出权限对话框
     agent.load_trusted_tools().await;
 
@@ -2588,10 +2590,10 @@ async fn send_message(
         let effort_concurrency = {
             let cfg = state.config.read().await;
             match &cfg.agent.agent_effort_level {
-                cncoder_models::effort::EffortLevel::Fast => 1,
-                cncoder_models::effort::EffortLevel::Normal => 3,
-                cncoder_models::effort::EffortLevel::High
-                | cncoder_models::effort::EffortLevel::Ultra => 4,
+                sinocode_models::effort::EffortLevel::Fast => 1,
+                sinocode_models::effort::EffortLevel::Normal => 3,
+                sinocode_models::effort::EffortLevel::High
+                | sinocode_models::effort::EffortLevel::Ultra => 4,
             }
         };
         // set_max_concurrent 取 &self（内部 AtomicUsize），读锁即可；
@@ -2623,7 +2625,7 @@ async fn send_message(
         let project_root = std::path::PathBuf::from(&project_root_str);
         match CheckpointManager::default_path(project_root) {
             Ok(cp_manager) => {
-                let callback = Arc::new(cncoder_core::checkpoint::CheckpointCallbackWrapper::new(
+                let callback = Arc::new(sinocode_core::checkpoint::CheckpointCallbackWrapper::new(
                     cp_manager,
                 ));
                 // 存入 AppState 供 DiffViewer 等功能访问
@@ -2639,10 +2641,10 @@ async fn send_message(
         }
 
         // 设置上下文记忆 Checkpoint 管理器（对标 MiMo-Code 的 checkpoint 记忆系统）
-        // 在上下文压缩时将 LLM 摘要保存到 .cncoder/checkpoint.md，
+        // 在上下文压缩时将 LLM 摘要保存到 .sinocode/checkpoint.md，
         // 在上下文重建时注入到系统提示，实现跨压缩周期的信息保留
         let memory_cp =
-            cncoder_core::context::CheckpointManager::new(std::path::Path::new(&project_root_str));
+            sinocode_core::context::CheckpointManager::new(std::path::Path::new(&project_root_str));
         agent.set_memory_checkpoint(memory_cp);
     }
 
@@ -2661,7 +2663,7 @@ async fn send_message(
                 if let Some((_, old_hub)) = other {
                     old_hub.deactivate_all(state.executor.registry()).await;
                 }
-                let hub = cncoder_core::on_demand_mcp::OnDemandMcpHub::new();
+                let hub = sinocode_core::on_demand_mcp::OnDemandMcpHub::new();
                 hub.set_table(state.on_demand_table.read().await.clone())
                     .await;
                 *guard = Some((session_id.clone(), hub.clone()));
@@ -2730,7 +2732,7 @@ async fn send_message(
     if !session_id.is_empty() {
         if let Some(home) = dirs::home_dir() {
             let safe = session_id.replace(['/', '\\', ':'], "_");
-            agent.set_tool_intent_log_dir(home.join(".cncoder").join("intents").join(safe));
+            agent.set_tool_intent_log_dir(home.join(".sinocode").join("intents").join(safe));
             let injected = agent.recover_interrupted_tool_calls();
             if !injected.is_empty() {
                 tracing::info!(
@@ -2973,7 +2975,7 @@ async fn send_message(
     // 直接存规范化结果 —— 同一 async 块内多处使用同一个 String 会被反复 move，
     // 预先算好只算一次，各处 clone 即可。
     let spawn_project_root = {
-        let n = cncoder_core::session_store::normalize_project_root(
+        let n = sinocode_core::session_store::normalize_project_root(
             &get_project_root(&state).await,
         );
         if n.is_empty() { None } else { Some(n) }
@@ -3035,7 +3037,7 @@ async fn send_message(
                         "未知 panic 类型".to_string()
                     };
                     tracing::error!("Agent 运行 panic: {}", msg);
-                    let _ = result_tx.send(Err(cncoder_core::error::CoreError::Internal(format!(
+                    let _ = result_tx.send(Err(sinocode_core::error::CoreError::Internal(format!(
                         "Agent 运行时发生 panic: {}",
                         msg
                     ))));
@@ -3045,7 +3047,7 @@ async fn send_message(
                         "Agent 运行异常挂死（外层兜底 {}s 触发）",
                         agent_outer_timeout_secs
                     );
-                    let _ = result_tx.send(Err(cncoder_core::error::CoreError::Internal(
+                    let _ = result_tx.send(Err(sinocode_core::error::CoreError::Internal(
                         format!("Agent 运行异常挂死（超过外层兜底 {} 秒），任务已终止。若任务确实还在推进，请增加 agent_timeout_secs 配置或拆分任务。", agent_outer_timeout_secs),
                     )));
                 }
@@ -3110,7 +3112,7 @@ async fn send_message(
                                 &session_id,
                                 save_current_messages.clone(),
                                 save_events.clone(),
-                                cncoder_core::session::SessionStatus::Running,
+                                sinocode_core::session::SessionStatus::Running,
                                 None,
                                 Some(save_context_snapshot.clone()),
                                 iter,
@@ -3233,7 +3235,7 @@ async fn send_message(
 
         // 获取运行结果
         let result = result_rx.await.unwrap_or_else(|_| {
-            Err(cncoder_core::error::CoreError::Internal(
+            Err(sinocode_core::error::CoreError::Internal(
                 "Agent 运行结果获取失败".to_string(),
             ))
         });
@@ -3248,9 +3250,9 @@ async fn send_message(
                 // pending_messages 队列，由下方 E4 逻辑 emit `process-queued-message`
                 // 让前端重新发送，形成闭环（Agent 运行中的常规消息仍走迭代边界注入）。
                 {
-                    let leftover = cncoder_core::soft_interrupt::take_source_soft_interrupt(
+                    let leftover = sinocode_core::soft_interrupt::take_source_soft_interrupt(
                         &session_id_clone,
-                        cncoder_core::soft_interrupt::SoftInterruptSource::UserMessage,
+                        sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
                     );
                     if !leftover.is_empty() {
                         tracing::info!(
@@ -3302,7 +3304,7 @@ async fn send_message(
                     &session_id_clone,
                     current_messages.clone(),
                     collected_events.clone(),
-                    cncoder_core::session::SessionStatus::Completed,
+                    sinocode_core::session::SessionStatus::Completed,
                     None,
                     Some(context_snapshot_arc.clone()),
                     iter,
@@ -3331,7 +3333,7 @@ async fn send_message(
                     &session_id_clone,
                     current_messages.clone(),
                     collected_events.clone(),
-                    cncoder_core::session::SessionStatus::Error,
+                    sinocode_core::session::SessionStatus::Error,
                     None,
                     Some(context_snapshot_arc.clone()),
                     iter,
@@ -3526,14 +3528,14 @@ async fn stop_inference(
                 &session_id,
                 state.current_messages.clone(),
                 state.current_events.clone(),
-                cncoder_core::session::SessionStatus::Running,
+                sinocode_core::session::SessionStatus::Running,
                 Some("用户手工中断".to_string()),
                 Some(state.context_snapshot.clone()),
                 iter,
                 decisions,
                 None,
                 // v1.0.438：记录项目归属，供对话历史隔离
-                Some(cncoder_core::session_store::normalize_project_root(
+                Some(sinocode_core::session_store::normalize_project_root(
                     &get_project_root(&state).await,
                 ))
             )
@@ -3956,9 +3958,9 @@ async fn inline_completion(
     // P2-盲区六：优先使用快速模型（Groq > DeepSeek > Ollama），降低补全延迟
     // Groq 推理延迟 ~200ms，DeepSeek ~500ms，Ollama 本地 ~100ms
     let fast_priority = [
-        cncoder_models::ProviderType::Groq,
-        cncoder_models::ProviderType::DeepSeek,
-        cncoder_models::ProviderType::Ollama,
+        sinocode_models::ProviderType::Groq,
+        sinocode_models::ProviderType::DeepSeek,
+        sinocode_models::ProviderType::Ollama,
     ];
 
     for ptype in &fast_priority {
@@ -4694,7 +4696,7 @@ fn walk_project_files(
         "vendor",
         ".idea",
         ".vscode",
-        ".cncoder",
+        ".sinocode",
     ];
     for entry in entries.flatten() {
         if results.len() >= max {
@@ -5440,7 +5442,7 @@ async fn list_configured_providers(
     };
 
     // 清洗默认模型：内部标记或空值回退到可用模型列表第一个，
-    // 避免把 __cncoder_auto__ 内部标记作为真实模型显示在设置界面。
+    // 避免把 __sinocode_auto__ 内部标记作为真实模型显示在设置界面。
     let sanitize_model = |model: &str, available: &[String]| -> String {
         if model == AUTO_MODEL_SELECT || model.is_empty() {
             available.first().cloned().unwrap_or_default()
@@ -5629,8 +5631,8 @@ async fn save_provider(
 ) -> Result<(), String> {
     let mut config = state.config.write().await;
 
-    // v1.0.442：编排逻辑已抽到 `cncoder_core::provider_config`，与 CLI 的
-    // `cncoder provider add/remove/reorder` 共用**同一份**实现。
+    // v1.0.442：编排逻辑已抽到 `sinocode_core::provider_config`，与 CLI 的
+    // `sinocode provider add/remove/reorder` 共用**同一份**实现。
     //
     // 【为什么抽】GUI 这 160 行编码了 6 处历史修复（模型列表清洗、AUTO_MODEL_SELECT
     // 过滤、api_keys 键小写化、重命名时迁移 key、设 env 时清明文、三段式定位）。
@@ -5645,19 +5647,19 @@ async fn save_provider(
     // 【为什么不能直接内联】`config` 是 RwLockWriteGuard，经 Deref 访问字段时
     // 编译器无法判定 `config.general.providers` 与 `config.api_keys` 不重叠，
     // 直接传 `&mut config.a, &mut config.b` 会报 E0499。写成 `&mut *config`
-    // 先拿到内层 `&mut CnCoderConfig`，之后的字段拆分就合法了。
+    // 先拿到内层 `&mut SinoCodeConfig`，之后的字段拆分就合法了。
     let cfg = &mut *config;
     let providers = &mut cfg.general.providers;
     let api_keys = &mut cfg.api_keys;
     let default_provider = &mut cfg.general.default_provider;
     let default_model = &mut cfg.general.default_model;
 
-    cncoder_core::provider_config::upsert_provider(
+    sinocode_core::provider_config::upsert_provider(
         providers,
         api_keys,
         default_provider,
         default_model,
-        cncoder_core::provider_config::ProviderUpsertRequest {
+        sinocode_core::provider_config::ProviderUpsertRequest {
             name,
             original_name,
             provider_type,
@@ -5722,7 +5724,7 @@ async fn remove_custom_provider(
 /// 用户刚在系统设置中新增的环境变量无需重启应用即可被检测到。
 #[tauri::command]
 async fn get_env_var(key: String) -> Option<String> {
-    cncoder_core::config::CnCoderConfig::env_var_current(key.trim())
+    sinocode_core::config::SinoCodeConfig::env_var_current(key.trim())
 }
 
 /// 测试 LLM 提供商连接
@@ -5767,11 +5769,11 @@ async fn test_connection(
             ));
         }
         // env_var_current 含注册表兜底：刚配置的系统环境变量不重启也能读到
-        match cncoder_core::config::CnCoderConfig::env_var_current(env_name) {
+        match sinocode_core::config::SinoCodeConfig::env_var_current(env_name) {
             Some(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
             _ => {
                 return Err(format!(
-                    "未检测到环境变量 {}（已检查进程环境与系统注册表）。请确认已在系统环境变量中配置并保存；若仍失败，重启一次 CnCoder 即可",
+                    "未检测到环境变量 {}（已检查进程环境与系统注册表）。请确认已在系统环境变量中配置并保存；若仍失败，重启一次 SinoCode 即可",
                     env_name
                 ));
             }
@@ -5792,7 +5794,7 @@ async fn test_connection(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if let Some(key) = cncoder_core::config::CnCoderConfig::env_var_current(env_name) {
+                if let Some(key) = sinocode_core::config::SinoCodeConfig::env_var_current(env_name) {
                     tracing::debug!(
                         "test_connection：从 config.providers[{}.api_key_env] 兜底读到 key",
                         entry.name
@@ -5817,7 +5819,7 @@ async fn test_connection(
         } else {
             // 4) 通用格式 {PROVIDER}_API_KEY
             let env_key = format!("{}_API_KEY", type_lower.to_uppercase());
-            cncoder_core::config::CnCoderConfig::env_var_current(&env_key)
+            sinocode_core::config::SinoCodeConfig::env_var_current(&env_key)
         }
     };
 
@@ -5912,7 +5914,7 @@ async fn fetch_provider_models(
         .filter(|s| !s.is_empty())
     {
         if env_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            cncoder_core::config::CnCoderConfig::env_var_current(env_name)
+            sinocode_core::config::SinoCodeConfig::env_var_current(env_name)
         } else {
             None
         }
@@ -5929,7 +5931,7 @@ async fn fetch_provider_models(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                cncoder_core::config::CnCoderConfig::env_var_current(env_name)
+                sinocode_core::config::SinoCodeConfig::env_var_current(env_name)
                     .or_else(|| config.api_keys.get(&entry.name.to_lowercase()).cloned())
                     .or_else(|| config.api_keys.get(&entry.name).cloned())
             } else {
@@ -5942,7 +5944,7 @@ async fn fetch_provider_models(
         } else {
             // 通用格式 {PROVIDER}_API_KEY
             let env_key = format!("{}_API_KEY", provider_type_lower.to_uppercase());
-            cncoder_core::config::CnCoderConfig::env_var_current(&env_key)
+            sinocode_core::config::SinoCodeConfig::env_var_current(&env_key)
         }
     };
 
@@ -6041,21 +6043,21 @@ async fn fetch_provider_models(
 #[tauri::command]
 async fn list_hooks(
     state: tauri::State<'_, Arc<AppState>>,
-) -> Result<Vec<cncoder_plugins::Hook>, String> {
+) -> Result<Vec<sinocode_plugins::Hook>, String> {
     let runtime = state.plugin_runtime.read().await;
     let manager = runtime.hook_manager().read().await;
     Ok(manager.list_hooks().to_vec())
 }
 
-/// 保存 Hooks 到 ~/.cncoder/hooks/hooks.json 并更新内存
+/// 保存 Hooks 到 ~/.sinocode/hooks/hooks.json 并更新内存
 #[tauri::command]
 async fn save_hooks(
     state: tauri::State<'_, Arc<AppState>>,
-    hooks: Vec<cncoder_plugins::Hook>,
+    hooks: Vec<sinocode_plugins::Hook>,
 ) -> Result<(), String> {
     // 1. 写入 hooks.json（HookEntry 格式，兼容 compat 层加载）
     let home_dir = dirs::home_dir().ok_or_else(|| "无法获取用户主目录".to_string())?;
-    let hooks_dir = home_dir.join(".cncoder").join("hooks");
+    let hooks_dir = home_dir.join(".sinocode").join("hooks");
     tokio::fs::create_dir_all(&hooks_dir)
         .await
         .map_err(|e| format!("创建 hooks 目录失败: {}", e))?;
@@ -6582,10 +6584,10 @@ async fn set_config(
                     // 避免 ProviderEntry.model 与 default_model 不一致导致 rebuild_router 使用过期模型
                     // （default_model 自身已独立持久化，list_available_models 会从内置/自定义模型列表返回）
                     //
-                    // 关键修复：AUTO_MODEL_SELECT（__cncoder_auto__）是"让AI自行选择"的内部路由标记，
+                    // 关键修复：AUTO_MODEL_SELECT（__sinocode_auto__）是"让AI自行选择"的内部路由标记，
                     // 绝不是真实模型名。当聊天框选择"让AI自行选择"时前端会以 default_model 持久化该标记
                     // 用于重启后恢复选择状态，但绝不能把它写进提供商的 model / available_models，
-                    // 否则 rebuild_router 会把它当成真实模型，导致 API 请求 model 字段变成 __cncoder_auto__。
+                    // 否则 rebuild_router 会把它当成真实模型，导致 API 请求 model 字段变成 __sinocode_auto__。
                     //
                     // 跨提供商污染修复：若所选模型属于其他提供商（如 minimax-m2.5 属于 Ecloud），
                     // 绝不能把它写入当前默认提供商（如 mimo）的 model/available_models——
@@ -6748,7 +6750,7 @@ async fn set_config(
                         state.current_events.write().await.clear();
 
                         // 生成新的会话 ID
-                        let new_session_id = cncoder_core::generate_session_id(None);
+                        let new_session_id = sinocode_core::generate_session_id(None);
                         {
                             let mut sid = state.current_session_id.write().await;
                             *sid = Some(new_session_id.clone());
@@ -6784,7 +6786,7 @@ async fn set_config(
 
                         // 关键：项目根目录变更后，立即重建 PluginRuntime。
                         // 此前遗漏此步骤，导致用户在第二窗口选择新项目后，PluginRuntime 仍指向
-                        // 初始临时目录（%TEMP%\cncoder_second_instance），项目级插件/Skills/
+                        // 初始临时目录（%TEMP%\sinocode_second_instance），项目级插件/Skills/
                         // Subagents 全部丢失。reload_plugin_runtime 内部会从 state 读取新的
                         // project_root 并重新 PluginRuntime::new()。
                         // 显式传入新根目录：此时 state.config 写锁仍在持有，
@@ -6798,13 +6800,13 @@ async fn set_config(
                         // v1.0.371: 同步更新跨进程窗口注册表
                         window_registry::update_project_root(canonical_str.clone());
 
-                        // v1.0.371: 动态更新窗口标题 → 项目文件夹名-CnCoder
+                        // v1.0.371: 动态更新窗口标题 → 项目文件夹名-SinoCode
                         let folder_name = std::path::Path::new(&canonical_str)
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("项目")
                             .to_string();
-                        let new_title = format!("{}-CnCoder", folder_name);
+                        let new_title = format!("{}-SinoCode", folder_name);
                         if let Some(handle) = state.app_handle.read().unwrap().clone() {
                             if let Some(win) = handle.get_webview_window("main") {
                                 let _ = win.set_title(&new_title);
@@ -6848,20 +6850,20 @@ async fn set_config(
                 }
                 "output_style" => {
                     config.agent.output_style = match value.to_lowercase().as_str() {
-                        "default" => cncoder_core::config::OutputStyle::Default,
-                        "explanatory" => cncoder_core::config::OutputStyle::Explanatory,
-                        "learning" => cncoder_core::config::OutputStyle::Learning,
-                        _ => cncoder_core::config::OutputStyle::Custom {
+                        "default" => sinocode_core::config::OutputStyle::Default,
+                        "explanatory" => sinocode_core::config::OutputStyle::Explanatory,
+                        "learning" => sinocode_core::config::OutputStyle::Learning,
+                        _ => sinocode_core::config::OutputStyle::Custom {
                             instructions: value.to_string(),
                         },
                     };
                 }
                 "agent_effort_level" => {
                     config.agent.agent_effort_level = match value.to_lowercase().as_str() {
-                        "fast" => cncoder_models::effort::EffortLevel::Fast,
-                        "normal" => cncoder_models::effort::EffortLevel::Normal,
-                        "high" => cncoder_models::effort::EffortLevel::High,
-                        "ultra" => cncoder_models::effort::EffortLevel::Ultra,
+                        "fast" => sinocode_models::effort::EffortLevel::Fast,
+                        "normal" => sinocode_models::effort::EffortLevel::Normal,
+                        "high" => sinocode_models::effort::EffortLevel::High,
+                        "ultra" => sinocode_models::effort::EffortLevel::Ultra,
                         _ => return Err(format!("无效努力级别: {}", value)),
                     };
                 }
@@ -6879,9 +6881,9 @@ async fn set_config(
                         .into_iter()
                         .filter_map(|(k, v)| {
                             let policy = match v.to_lowercase().as_str() {
-                                "auto" => cncoder_tools::types::PermissionPolicy::Auto,
-                                "confirm" => cncoder_tools::types::PermissionPolicy::Confirm,
-                                "deny" => cncoder_tools::types::PermissionPolicy::Deny,
+                                "auto" => sinocode_tools::types::PermissionPolicy::Auto,
+                                "confirm" => sinocode_tools::types::PermissionPolicy::Confirm,
+                                "deny" => sinocode_tools::types::PermissionPolicy::Deny,
                                 _ => return None,
                             };
                             Some((k, policy))
@@ -6981,7 +6983,7 @@ async fn set_config(
                         && config.agent.extended_thinking.budget_tokens.is_none()
                     {
                         config.agent.extended_thinking.budget_tokens = Some(
-                            cncoder_models::types::ExtendedThinkingConfig::default_budget_for_level(
+                            sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(
                                 &config.agent.extended_thinking.effort_level,
                             ),
                         );
@@ -6990,30 +6992,30 @@ async fn set_config(
                     let synced = if config.agent.extended_thinking.enabled {
                         config.agent.extended_thinking.effort_level.clone()
                     } else {
-                        cncoder_models::types::EffortLevel::None
+                        sinocode_models::types::EffortLevel::None
                     };
                     *state.effort_level.write().await = synced;
                 }
                 "thinking_effort_level" => {
                     config.agent.extended_thinking.effort_level =
                         match value.to_lowercase().as_str() {
-                            "none" => cncoder_models::types::EffortLevel::None,
-                            "low" => cncoder_models::types::EffortLevel::Low,
-                            "medium" => cncoder_models::types::EffortLevel::Medium,
-                            "high" => cncoder_models::types::EffortLevel::High,
-                            "xhigh" => cncoder_models::types::EffortLevel::XHigh,
+                            "none" => sinocode_models::types::EffortLevel::None,
+                            "low" => sinocode_models::types::EffortLevel::Low,
+                            "medium" => sinocode_models::types::EffortLevel::Medium,
+                            "high" => sinocode_models::types::EffortLevel::High,
+                            "xhigh" => sinocode_models::types::EffortLevel::XHigh,
                             _ => return Err(format!("无效的思考级别: {}", value)),
                         };
                     // 同步更新 budget_tokens 为该级别的默认值
                     config.agent.extended_thinking.budget_tokens = Some(
-                        cncoder_models::types::ExtendedThinkingConfig::default_budget_for_level(
+                        sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(
                             &config.agent.extended_thinking.effort_level,
                         ),
                     );
                     // v1.0.410：显式选择具体深度即视为开启思考（None 关闭）
                     config.agent.extended_thinking.enabled =
                         config.agent.extended_thinking.effort_level
-                            != cncoder_models::types::EffortLevel::None;
+                            != sinocode_models::types::EffortLevel::None;
                     *state.effort_level.write().await =
                         config.agent.extended_thinking.effort_level.clone();
                 }
@@ -7051,7 +7053,7 @@ async fn set_config(
                     if let Some(entry) = entry {
                         entry.base_url = if value.is_empty() { None } else { Some(value) };
                     } else {
-                        // 避免把 __cncoder_auto__ 内部标记当作真实模型写入提供商条目
+                        // 避免把 __sinocode_auto__ 内部标记当作真实模型写入提供商条目
                         let model = if config.general.default_model == AUTO_MODEL_SELECT {
                             String::new()
                         } else {
@@ -7292,7 +7294,7 @@ async fn feishu_send_test_message(
     }
     state
         .feishu_bridge
-        .test_send(&probe_text.unwrap_or_else(|| "test from CnCoder".to_string()))
+        .test_send(&probe_text.unwrap_or_else(|| "test from SinoCode".to_string()))
         .await
 }
 
@@ -7307,7 +7309,7 @@ fn feishu_timeout_card_json(call_id: &str, prompt: &str) -> String {
     serde_json::json!({
         "config": { "wide_screen_mode": true },
         "header": {
-            "title": { "tag": "plain_text", "content": "⏰ CnCoder 等待你的回复" },
+            "title": { "tag": "plain_text", "content": "⏰ SinoCode 等待你的回复" },
             "template": "orange"
         },
         "elements": [
@@ -7326,7 +7328,7 @@ fn feishu_timeout_card_json(call_id: &str, prompt: &str) -> String {
 ///
 /// 无法判定归属时返回 `None`，前端会退化为不带前缀显示 —— 不猜项目，
 /// 免得给历史会话贴上错误的标签。
-fn project_folder_of(meta: &cncoder_core::session_store::SessionMetadata) -> Option<String> {
+fn project_folder_of(meta: &sinocode_core::session_store::SessionMetadata) -> Option<String> {
     let raw = meta.project_root.as_deref()?;
     let trimmed = raw.trim().trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
@@ -7353,7 +7355,7 @@ async fn list_sessions(
     // 对话，既违反直觉，也可能误开别的项目的会话。
     let project_root = {
         let guard = state.project_root.read().await;
-        cncoder_core::session_store::normalize_project_root(&guard)
+        sinocode_core::session_store::normalize_project_root(&guard)
     };
     let metadata_list = if project_root.is_empty() {
         // 未打开项目（或项目根未确定）→ 不返回任何会话
@@ -7437,8 +7439,8 @@ fn map_session_messages(data: &SessionData) -> Vec<serde_json::Value> {
         .iter()
         // v1.0.326：剔除旧版本落盘的 session-context 信封（role=user 的 host 临时消息）
         .filter(|msg| match &msg.content {
-            cncoder_models::types::MessageContent::Text(s) => {
-                !cncoder_core::session_context::is_content(s)
+            sinocode_models::types::MessageContent::Text(s) => {
+                !sinocode_core::session_context::is_content(s)
             }
             _ => true,
         })
@@ -7487,7 +7489,7 @@ async fn get_session(
     // 前端用它们重建出结构完整、可读的对话（推理、工具调用卡片、任务总结分隔线等）。
     // 支持 max_rounds 参数：只返回最后 N 轮（每个用户消息算一轮），用于懒加载
     let events = data.events.as_ref().map(|evs| {
-        use cncoder_core::agent::AgentStreamEvent;
+        use sinocode_core::agent::AgentStreamEvent;
         // 如果指定了 max_rounds，只保留最后 N 轮
         let filtered_evs: Vec<&AgentStreamEvent> = if let Some(max_r) = max_rounds {
             // 找到最后 max_r 个 User 事件的位置
@@ -7523,16 +7525,16 @@ async fn get_session(
     let mut token_count = 0usize;
     for msg in &data.messages {
         token_count +=
-            cncoder_core::token_counter::TokenCounter::count_tokens(&msg.content.as_text());
+            sinocode_core::token_counter::TokenCounter::count_tokens(&msg.content.as_text());
         if let Some(rc) = &msg.reasoning_content {
-            token_count += cncoder_core::token_counter::TokenCounter::count_tokens(rc);
+            token_count += sinocode_core::token_counter::TokenCounter::count_tokens(rc);
         }
         if let Some(calls) = &msg.tool_calls {
             for tc in calls {
                 token_count +=
-                    cncoder_core::token_counter::TokenCounter::count_tokens(&tc.function.name);
+                    sinocode_core::token_counter::TokenCounter::count_tokens(&tc.function.name);
                 token_count +=
-                    cncoder_core::token_counter::TokenCounter::count_tokens(&tc.function.arguments);
+                    sinocode_core::token_counter::TokenCounter::count_tokens(&tc.function.arguments);
             }
         }
     }
@@ -7543,7 +7545,7 @@ async fn get_session(
         .as_ref()
         .map(|evs| {
             evs.iter()
-                .filter(|e| matches!(e, cncoder_core::agent::AgentStreamEvent::User { .. }))
+                .filter(|e| matches!(e, sinocode_core::agent::AgentStreamEvent::User { .. }))
                 .count()
         })
         .unwrap_or(0);
@@ -7664,7 +7666,7 @@ async fn export_session(
 fn last_session_file_path() -> std::path::PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".cncoder")
+        .join(".sinocode")
         .join("last_session.json")
 }
 
@@ -7716,7 +7718,7 @@ async fn resume_session(
         if old_sid.is_some() && old_sid.as_deref() != Some(session_id.as_str()) {
             spawn_lifecycle_hook(
                 &state,
-                cncoder_plugins::hooks::HookEvent::SessionStop,
+                sinocode_plugins::hooks::HookEvent::SessionStop,
                 old_sid,
             );
         }
@@ -7786,14 +7788,14 @@ async fn resume_session(
     // v1.0.410：会话恢复完成 → SessionStart hook（enum 语义含"恢复"）
     spawn_lifecycle_hook(
         &state,
-        cncoder_plugins::hooks::HookEvent::SessionStart,
+        sinocode_plugins::hooks::HookEvent::SessionStart,
         Some(session_id.clone()),
     );
 
     // R9-F11: 同步会话元数据到 AppState，供前端查询模型/checkpoint/分支关系
     {
         let mut meta = state.current_session_meta.write().await;
-        *meta = Some(cncoder_core::session::SessionMeta {
+        *meta = Some(sinocode_core::session::SessionMeta {
             title: data.title.clone(),
             model: data.model.clone(),
             parent_session_id: data.parent_session_id.clone(),
@@ -7814,14 +7816,14 @@ async fn resume_session(
         .iter()
         .map(|msg| {
             let text = msg.content.as_text();
-            let mut t = cncoder_core::token_counter::TokenCounter::count_tokens(&text);
+            let mut t = sinocode_core::token_counter::TokenCounter::count_tokens(&text);
             if let Some(rc) = &msg.reasoning_content {
-                t += cncoder_core::token_counter::TokenCounter::count_tokens(rc);
+                t += sinocode_core::token_counter::TokenCounter::count_tokens(rc);
             }
             if let Some(calls) = &msg.tool_calls {
                 for tc in calls {
-                    t += cncoder_core::token_counter::TokenCounter::count_tokens(&tc.function.name);
-                    t += cncoder_core::token_counter::TokenCounter::count_tokens(
+                    t += sinocode_core::token_counter::TokenCounter::count_tokens(&tc.function.name);
+                    t += sinocode_core::token_counter::TokenCounter::count_tokens(
                         &tc.function.arguments,
                     );
                 }
@@ -7920,7 +7922,7 @@ async fn new_session(state: tauri::State<'_, Arc<AppState>>) -> Result<String, S
         if old_sid.is_some() {
             spawn_lifecycle_hook(
                 &state,
-                cncoder_plugins::hooks::HookEvent::SessionStop,
+                sinocode_plugins::hooks::HookEvent::SessionStop,
                 old_sid,
             );
         }
@@ -7942,7 +7944,7 @@ async fn new_session(state: tauri::State<'_, Arc<AppState>>) -> Result<String, S
     }
 
     // 生成新会话 ID
-    let session_id = cncoder_core::generate_session_id(None);
+    let session_id = sinocode_core::generate_session_id(None);
     {
         let mut sid = state.current_session_id.write().await;
         *sid = Some(session_id.clone());
@@ -7976,7 +7978,7 @@ async fn new_session(state: tauri::State<'_, Arc<AppState>>) -> Result<String, S
     // v1.0.410：新会话已创建 → SessionStart hook
     spawn_lifecycle_hook(
         &state,
-        cncoder_plugins::hooks::HookEvent::SessionStart,
+        sinocode_plugins::hooks::HookEvent::SessionStart,
         Some(session_id.clone()),
     );
 
@@ -7989,17 +7991,17 @@ async fn new_session(state: tauri::State<'_, Arc<AppState>>) -> Result<String, S
 /// 创建一个新的 SessionData，保留源会话的标题/配置/消息历史，
 /// 但重置 ID、时间戳、状态、快照、事件，并设置 parent_session_id 指向源会话。
 pub(crate) fn branch_session_data(
-    source: &cncoder_core::session_store::SessionData,
+    source: &sinocode_core::session_store::SessionData,
     source_id: &str,
-) -> cncoder_core::session_store::SessionData {
-    let new_id = cncoder_core::generate_session_id(None);
+) -> sinocode_core::session_store::SessionData {
+    let new_id = sinocode_core::generate_session_id(None);
     let now = chrono::Utc::now();
-    cncoder_core::session_store::SessionData {
+    sinocode_core::session_store::SessionData {
         id: new_id,
         title: source.title.clone(),
         created_at: now,
         updated_at: now,
-        status: cncoder_core::session::SessionStatus::New,
+        status: sinocode_core::session::SessionStatus::New,
         config: source.config.clone(),
         messages: source.messages.clone(),
         snapshots: Vec::new(),
@@ -8268,11 +8270,11 @@ async fn submit_approval(
 /// 获取全量"始终允许"信任命令（跨所有项目）
 ///
 /// 供安全/沙箱设置页的"已信任命令列表"展示。直接读取
-/// `~/.cncoder/approval_rules.json`，涵盖设置页入口所在项目之外的历史信任项。
+/// `~/.sinocode/approval_rules.json`，涵盖设置页入口所在项目之外的历史信任项。
 #[tauri::command]
 async fn get_approval_rules(
     state: tauri::State<'_, Arc<AppState>>,
-) -> Result<Vec<cncoder_sandbox::permission::PersistentApprovalRule>, String> {
+) -> Result<Vec<sinocode_sandbox::permission::PersistentApprovalRule>, String> {
     let rules = state
         .sandbox_guard
         .read()
@@ -8372,13 +8374,13 @@ async fn queue_user_steer(
         return Err("当前没有运行中的会话".to_string());
     }
 
-    cncoder_core::soft_interrupt::queue_soft_interrupt(
+    sinocode_core::soft_interrupt::queue_soft_interrupt(
         &sid,
         content,
         urgent.unwrap_or(false),
-        cncoder_core::soft_interrupt::SoftInterruptSource::UserMessage,
+        sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
     );
-    let count = cncoder_core::soft_interrupt::pending_count(&sid);
+    let count = sinocode_core::soft_interrupt::pending_count(&sid);
 
     let _ = app_handle.emit(
         "steer-queued",
@@ -8434,7 +8436,7 @@ async fn compress_context(
             .unwrap_or(false)
     };
     if running {
-        cncoder_core::soft_interrupt::queue_manual_compact(&sid, &directives);
+        sinocode_core::soft_interrupt::queue_manual_compact(&sid, &directives);
         let _ = app_handle.emit(
             "compact-requested",
             serde_json::json!({ "session_id": sid, "mode": "queued" }),
@@ -8457,7 +8459,7 @@ async fn compress_context(
     let summary = {
         let mut msgs = state.current_messages.write().await;
         before = msgs.len();
-        let result = cncoder_core::context::ContextManager::compact_conversation_direct(
+        let result = sinocode_core::context::ContextManager::compact_conversation_direct(
             &mut msgs,
             provider.as_ref(),
             &directives,
@@ -8475,7 +8477,7 @@ async fn compress_context(
             cs.compacted_summary = summary.clone();
             cs.compaction_count = cs.compaction_count.saturating_add(1);
         } else {
-            *ctx_guard = Some(cncoder_core::context::ContextSnapshot {
+            *ctx_guard = Some(sinocode_core::context::ContextSnapshot {
                 compacted_summary: summary.clone(),
                 compaction_count: 1,
                 ..Default::default()
@@ -8487,14 +8489,14 @@ async fn compress_context(
         &sid,
         state.current_messages.clone(),
         state.current_events.clone(),
-        cncoder_core::session::SessionStatus::Completed,
+        sinocode_core::session::SessionStatus::Completed,
         None,
         Some(state.context_snapshot.clone()),
         *state.current_iteration_count.read().await,
         state.current_tool_call_decisions.read().await.clone(),
         None,
         // v1.0.438：记录项目归属，供对话历史隔离
-        Some(cncoder_core::session_store::normalize_project_root(
+        Some(sinocode_core::session_store::normalize_project_root(
             &get_project_root(&state).await,
         )),
     )
@@ -8557,7 +8559,7 @@ async fn set_effort_level(
         config.agent.extended_thinking.effort_level = effort.clone();
         config.agent.extended_thinking.enabled = effort != EffortLevel::None;
         config.agent.extended_thinking.budget_tokens = Some(
-            cncoder_models::types::ExtendedThinkingConfig::default_budget_for_level(&effort),
+            sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(&effort),
         );
         if let Err(e) = config.save() {
             tracing::warn!("状态栏思考级别持久化失败: {}", e);
@@ -8716,7 +8718,7 @@ async fn validate_path_within_root(
 /// 插件配置目录
 fn plugin_configs_dir(project_root: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(project_root)
-        .join(".cncoder")
+        .join(".sinocode")
         .join("plugin_configs")
 }
 
@@ -8761,7 +8763,7 @@ async fn reconcile_plugin_mcp(state: &AppState, project_root: &str) {
         .map(|c| c.name.clone())
         .collect();
 
-    let new_table = cncoder_core::on_demand_mcp::reconcile_plugin_transports(
+    let new_table = sinocode_core::on_demand_mcp::reconcile_plugin_transports(
         std::path::Path::new(project_root),
         &user_names,
         state.executor.registry(),
@@ -8803,7 +8805,7 @@ async fn find_plugin_dir(project_root: &str, name: &str) -> Option<std::path::Pa
     let search_name = name.strip_prefix('/').unwrap_or(name);
 
     // 先搜索项目级目录
-    for base in [".cncoder", ".claude"] {
+    for base in [".sinocode", ".claude"] {
         let base_dir = std::path::PathBuf::from(project_root).join(base);
         if !base_dir.exists() {
             continue;
@@ -8821,9 +8823,9 @@ async fn find_plugin_dir(project_root: &str, name: &str) -> Option<std::path::Pa
         }
     }
 
-    // 再搜索用户级目录（~/.cncoder/{plugins,skills}/ 和 ~/.claude/{plugins,skills}/）
+    // 再搜索用户级目录（~/.sinocode/{plugins,skills}/ 和 ~/.claude/{plugins,skills}/）
     if let Some(home) = dirs::home_dir() {
-        for base in [".cncoder", ".claude"] {
+        for base in [".sinocode", ".claude"] {
             for sub in ["plugins", "skills"] {
                 let candidate = home.join(base).join(sub).join(search_name);
                 if candidate.is_dir() {
@@ -8843,7 +8845,7 @@ async fn find_plugin_dir(project_root: &str, name: &str) -> Option<std::path::Pa
 /// 列出插件
 #[tauri::command]
 async fn list_plugins(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<PluginInfo>, String> {
-    let disabled = cncoder_plugins::compat::load_disabled_plugins().await;
+    let disabled = sinocode_plugins::compat::load_disabled_plugins().await;
     let disabled_set: std::collections::HashSet<String> = disabled.into_iter().collect();
 
     let runtime = state.plugin_runtime.read().await;
@@ -9030,7 +9032,7 @@ async fn search_skills(
 
 /// 切换插件启用状态
 ///
-/// 将插件名称加入或移出 `~/.cncoder/disabled_plugins.json` 的 disabled 列表，
+/// 将插件名称加入或移出 `~/.sinocode/disabled_plugins.json` 的 disabled 列表，
 /// 并重新加载插件运行时使变更生效。与 CLI 的 enable/disable 共享同一持久化。
 #[tauri::command]
 async fn toggle_plugin(
@@ -9038,7 +9040,7 @@ async fn toggle_plugin(
     name: String,
     enabled: bool,
 ) -> Result<(), String> {
-    let mut disabled = cncoder_plugins::compat::load_disabled_plugins().await;
+    let mut disabled = sinocode_plugins::compat::load_disabled_plugins().await;
 
     if enabled {
         disabled.retain(|n| n != &name);
@@ -9046,7 +9048,7 @@ async fn toggle_plugin(
         disabled.push(name.clone());
     }
 
-    cncoder_plugins::compat::save_disabled_plugins(&disabled)
+    sinocode_plugins::compat::save_disabled_plugins(&disabled)
         .await
         .map_err(|e| format!("保存禁用状态失败: {e}"))?;
     let reload_root = get_project_root(&state).await;
@@ -9058,7 +9060,7 @@ async fn toggle_plugin(
 /// 安装插件/技能
 ///
 /// 支持三种安装方式：
-/// 1. 本地目录路径：直接复制到 `.cncoder/skills/<name>/`
+/// 1. 本地目录路径：直接复制到 `.sinocode/skills/<name>/`
 /// 2. Git URL（https:// 或 git@）：git clone 后复制 SKILL.md 所在目录
 /// 3. 市场引用（<skill>@<marketplace>）：从市场拉取并安装
 #[tauri::command]
@@ -9074,8 +9076,8 @@ async fn install_plugin(
 
     let entry = if source_trimmed.starts_with("https://") || source_trimmed.starts_with("git@") {
         // Git URL 安装
-        let client = cncoder_plugins::MarketplaceClient::new();
-        if !cncoder_plugins::MarketplaceClient::check_git_available() {
+        let client = sinocode_plugins::MarketplaceClient::new();
+        if !sinocode_plugins::MarketplaceClient::check_git_available() {
             return Err("系统未安装 git，无法从 Git URL 安装".to_string());
         }
         client
@@ -9084,9 +9086,9 @@ async fn install_plugin(
             .map_err(|e| format!("{}", e))?
     } else if source_trimmed.contains('@') && !source_trimmed.contains(std::path::MAIN_SEPARATOR) {
         // 市场安装：<skill>@<marketplace>
-        let client = cncoder_plugins::MarketplaceClient::new();
+        let client = sinocode_plugins::MarketplaceClient::new();
         let (skill_name, marketplace_name) = parse_market_ref(source_trimmed);
-        let config = cncoder_plugins::MarketplaceConfig::load().await;
+        let config = sinocode_plugins::MarketplaceConfig::load().await;
         let source = config
             .find(&marketplace_name)
             .cloned()
@@ -9111,7 +9113,7 @@ async fn install_plugin(
         if !src.exists() || !src.is_dir() {
             return Err(format!("插件源目录不存在: {}", src.display()));
         }
-        let client = cncoder_plugins::MarketplaceClient::new();
+        let client = sinocode_plugins::MarketplaceClient::new();
         client
             .install_from_path(&src, &scope, Some(project_path))
             .await
@@ -9121,10 +9123,10 @@ async fn install_plugin(
     let reload_root = get_project_root(&state).await;
     reload_plugin_runtime(&state, &reload_root).await?;
     match entry.kind {
-        cncoder_plugins::InstalledKind::Plugin => {
+        sinocode_plugins::InstalledKind::Plugin => {
             tracing::info!("插件包 {} 安装完成 → {}", entry.name, entry.path.display());
         }
-        cncoder_plugins::InstalledKind::Skill => {
+        sinocode_plugins::InstalledKind::Skill => {
             tracing::info!("技能 {} 安装完成 → {}", entry.name, entry.path.display());
         }
     }
@@ -9135,7 +9137,7 @@ async fn install_plugin(
 ///
 /// 返回 (skill_name, marketplace_name)
 /// 如果没有 @，则默认使用 "anthropic-official" 市场
-/// R16-DEEP-029: 默认市场从 cncoder-official（指向不存在的仓库）改为 anthropic-official
+/// R16-DEEP-029: 默认市场从 sinocode-official（指向不存在的仓库）改为 anthropic-official
 fn parse_market_ref(input: &str) -> (String, String) {
     if let Some(idx) = input.find('@') {
         let skill = input[..idx].to_string();
@@ -9152,17 +9154,17 @@ fn parse_market_ref(input: &str) -> (String, String) {
 
 /// 列出已配置的市场源
 #[tauri::command]
-async fn marketplace_list() -> Result<Vec<cncoder_plugins::MarketplaceSource>, String> {
-    let config = cncoder_plugins::MarketplaceConfig::load().await;
+async fn marketplace_list() -> Result<Vec<sinocode_plugins::MarketplaceSource>, String> {
+    let config = sinocode_plugins::MarketplaceConfig::load().await;
     Ok(config.marketplaces)
 }
 
 /// 添加市场源
 #[tauri::command]
 async fn marketplace_add(name: String, source: String) -> Result<(), String> {
-    let parsed = cncoder_plugins::MarketplaceClient::parse_source(&name, &source)
+    let parsed = sinocode_plugins::MarketplaceClient::parse_source(&name, &source)
         .map_err(|e| format!("解析市场源失败: {}", e))?;
-    let mut config = cncoder_plugins::MarketplaceConfig::load().await;
+    let mut config = sinocode_plugins::MarketplaceConfig::load().await;
     config.add(parsed);
     config
         .save()
@@ -9175,7 +9177,7 @@ async fn marketplace_add(name: String, source: String) -> Result<(), String> {
 /// 移除市场源
 #[tauri::command]
 async fn marketplace_remove(name: String) -> Result<(), String> {
-    let mut config = cncoder_plugins::MarketplaceConfig::load().await;
+    let mut config = sinocode_plugins::MarketplaceConfig::load().await;
     if !config.remove(&name) {
         return Err(format!("未找到市场源: {}", name));
     }
@@ -9190,8 +9192,8 @@ async fn marketplace_remove(name: String) -> Result<(), String> {
 /// 更新市场清单缓存
 #[tauri::command]
 async fn marketplace_update(name: Option<String>) -> Result<(), String> {
-    let client = cncoder_plugins::MarketplaceClient::new();
-    let mut config = cncoder_plugins::MarketplaceConfig::load().await;
+    let client = sinocode_plugins::MarketplaceClient::new();
+    let mut config = sinocode_plugins::MarketplaceConfig::load().await;
     let sources_to_update: Vec<_> = match &name {
         Some(n) => config.find(n).into_iter().cloned().collect(),
         None => config.marketplaces.clone(),
@@ -9226,9 +9228,9 @@ async fn marketplace_update(name: Option<String>) -> Result<(), String> {
 async fn marketplace_search(
     query: String,
     market_name: Option<String>,
-) -> Result<Vec<cncoder_plugins::MarketplaceSkillEntry>, String> {
-    let client = Arc::new(cncoder_plugins::MarketplaceClient::new());
-    let mut config = cncoder_plugins::MarketplaceConfig::load().await;
+) -> Result<Vec<sinocode_plugins::MarketplaceSkillEntry>, String> {
+    let client = Arc::new(sinocode_plugins::MarketplaceClient::new());
+    let mut config = sinocode_plugins::MarketplaceConfig::load().await;
 
     let sources_to_search: Vec<_> = match &market_name {
         Some(n) => config.find(n).into_iter().cloned().collect(),
@@ -9378,14 +9380,14 @@ async fn install_skill_from_marketplace(
 
     let project_root = get_project_root(&state).await;
     let project_path = std::path::Path::new(&project_root);
-    let client = cncoder_plugins::MarketplaceClient::new();
-    let config = cncoder_plugins::MarketplaceConfig::load().await;
+    let client = sinocode_plugins::MarketplaceClient::new();
+    let config = sinocode_plugins::MarketplaceConfig::load().await;
 
     // 市场名为空时（"全部市场"），在所有市场中搜索匹配条目
     let (source, entry) = if market_name.is_empty() {
         let mut found: Option<(
-            cncoder_plugins::MarketplaceSource,
-            cncoder_plugins::MarketplaceSkillEntry,
+            sinocode_plugins::MarketplaceSource,
+            sinocode_plugins::MarketplaceSkillEntry,
         )> = None;
         for src in &config.marketplaces {
             if let Ok(manifest) = client.fetch_manifest(src).await {
@@ -9423,7 +9425,7 @@ async fn install_skill_from_marketplace(
     tracing::info!(
         "{} {} 从市场 {} 安装完成",
         match installed.kind {
-            cncoder_plugins::InstalledKind::Plugin => "插件包",
+            sinocode_plugins::InstalledKind::Plugin => "插件包",
             _ => "技能",
         },
         installed.name,
@@ -9441,8 +9443,8 @@ async fn install_skill_from_git(
 ) -> Result<String, String> {
     let project_root = get_project_root(&state).await;
     let project_path = std::path::Path::new(&project_root);
-    let client = cncoder_plugins::MarketplaceClient::new();
-    if !cncoder_plugins::MarketplaceClient::check_git_available() {
+    let client = sinocode_plugins::MarketplaceClient::new();
+    if !sinocode_plugins::MarketplaceClient::check_git_available() {
         return Err("系统未安装 git".to_string());
     }
     let installed = client
@@ -9453,7 +9455,7 @@ async fn install_skill_from_git(
     tracing::info!(
         "{} {} 从 Git 安装完成",
         match installed.kind {
-            cncoder_plugins::InstalledKind::Plugin => "插件包",
+            sinocode_plugins::InstalledKind::Plugin => "插件包",
             _ => "技能",
         },
         installed.name
@@ -9463,7 +9465,7 @@ async fn install_skill_from_git(
 
 /// 卸载插件
 ///
-/// 从 `.cncoder/` 或 `.claude/` 目录中删除匹配的插件目录，
+/// 从 `.sinocode/` 或 `.claude/` 目录中删除匹配的插件目录，
 /// 并重新加载插件运行时。
 #[tauri::command]
 async fn uninstall_plugin(
@@ -9582,7 +9584,7 @@ async fn memory_stats(state: tauri::State<'_, Arc<AppState>>) -> Result<MemorySt
 
 /// 获取插件配置
 ///
-/// 从 `.cncoder/plugin_configs/<name>.json` 读取配置。
+/// 从 `.sinocode/plugin_configs/<name>.json` 读取配置。
 /// 若文件不存在则返回默认配置。
 #[tauri::command]
 async fn get_plugin_config(
@@ -9606,7 +9608,7 @@ async fn get_plugin_config(
 
 /// 更新插件配置
 ///
-/// 将配置写入 `.cncoder/plugin_configs/<name>.json`。
+/// 将配置写入 `.sinocode/plugin_configs/<name>.json`。
 #[tauri::command]
 async fn update_plugin_config(
     state: tauri::State<'_, Arc<AppState>>,
@@ -9996,7 +9998,7 @@ async fn get_dashboard_stats(
         // ── Load persisted cache from disk (survive app restart) ──
         if cache_guard.is_empty() {
             if let Some(app_dir) = dirs_next::data_local_dir().or_else(dirs_next::home_dir) {
-                let cache_path = app_dir.join("cncoder").join("dashboard_cache.json");
+                let cache_path = app_dir.join("sinocode").join("dashboard_cache.json");
                 if let Ok(json) = std::fs::read_to_string(&cache_path) {
                     if let Ok(loaded) =
                         serde_json::from_str::<HashMap<String, DashboardSessionCache>>(&json)
@@ -10102,7 +10104,7 @@ async fn get_dashboard_stats(
         // 有变化才写盘：省去每次打开时同步写 1MB+ JSON 的开销
         if cache_dirty {
             if let Some(app_dir) = dirs_next::data_local_dir().or_else(dirs_next::home_dir) {
-                let cache_path = app_dir.join("cncoder").join("dashboard_cache.json");
+                let cache_path = app_dir.join("sinocode").join("dashboard_cache.json");
                 if let Some(parent) = cache_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -10118,7 +10120,7 @@ async fn get_dashboard_stats(
     // usage_accounting 的每日 JSONL 账本逐条记录每次推理（agent.rs 每次推理写入），
     // 是权威数据源。此处统一按日期聚合今日/本周/本月的 输入/输出/缓存命中/按模型/成本，
     // 并复位会话循环中的事件派生值，避免双重计数。账本为空时才回退到会话事件结果。
-    let rollups = cncoder_core::usage_accounting::query_all();
+    let rollups = sinocode_core::usage_accounting::query_all();
     if !rollups.is_empty() {
         today_input = 0;
         today_output = 0;
@@ -10284,8 +10286,8 @@ async fn get_dashboard_stats(
 /// 区块的数据来源，与 `get_dashboard_stats`（会话派生统计）互补。
 #[tauri::command]
 fn get_dashboard_usage() -> Result<UsageAccountingStats, String> {
-    let t = cncoder_core::usage_accounting::totals();
-    let all = cncoder_core::usage_accounting::query_all();
+    let t = sinocode_core::usage_accounting::totals();
+    let all = sinocode_core::usage_accounting::query_all();
 
     let mut by_model: HashMap<String, ModelUsageEntry> = HashMap::new();
     for r in &all {
@@ -10335,7 +10337,7 @@ async fn get_mcp_server_status(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<McpServerStatus>, String> {
     // 短暂持锁：clone 所有 client 的 Arc 副本后立即释放全局锁
-    let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
+    let client_arcs: Vec<sinocode_tools::mcp::SharedMcpClient> = {
         let clients = state.mcp_clients.lock().await;
         clients.iter().cloned().collect()
     };
@@ -10354,9 +10356,9 @@ async fn get_mcp_server_status(
         // 该实时连接是否属于用户按需 MCP（插件 MCP 为 false）
         let on_demand = lazy_statuses
             .iter()
-            .any(|s| s.sanitized_name == cncoder_tools::types::sanitize_tool_name(&name));
+            .any(|s| s.sanitized_name == sinocode_tools::types::sanitize_tool_name(&name));
         if on_demand {
-            reported_lazy.insert(cncoder_tools::types::sanitize_tool_name(&name));
+            reported_lazy.insert(sinocode_tools::types::sanitize_tool_name(&name));
         }
 
         // 不健康服务器跳过 list_tools 调用，避免 30s 超时
@@ -10419,7 +10421,7 @@ async fn get_mcp_server_status(
 
     // 按需但当前空闲（未冷启动）的已启用服务器：显示「按需·空闲」，
     // 工具数取磁盘 schema 缓存（无缓存则 0，首轮对话后出现）。
-    let schema_cache = cncoder_tools::mcp::McpSchemaCache::load();
+    let schema_cache = sinocode_tools::mcp::McpSchemaCache::load();
     for lazy in &lazy_statuses {
         if lazy.active || reported_lazy.contains(&lazy.sanitized_name) {
             continue;
@@ -10448,7 +10450,7 @@ async fn get_mcp_server_status(
 fn mcp_config_path() -> Result<std::path::PathBuf, String> {
     let config_dir = dirs::config_dir()
         .ok_or_else(|| "无法获取配置目录".to_string())?
-        .join("cncoder");
+        .join("sinocode");
     std::fs::create_dir_all(&config_dir).map_err(|e| format!("创建配置目录失败: {}", e))?;
     Ok(config_dir.join("mcp_servers.json"))
 }
@@ -10508,7 +10510,7 @@ async fn remove_mcp_config(name: &str) -> Result<(), String> {
 
 /// 获取所有持久化的 MCP 服务器配置（含环境变量）
 #[tauri::command]
-async fn get_mcp_configs() -> Result<Vec<cncoder_tools::mcp::McpServerConfig>, String> {
+async fn get_mcp_configs() -> Result<Vec<sinocode_tools::mcp::McpServerConfig>, String> {
     Ok(load_mcp_configs().await)
 }
 
@@ -10558,7 +10560,7 @@ async fn install_mcp_skill(
             }
         ));
     }
-    if cncoder_tools::executor::is_dangerous_command(&command) {
+    if sinocode_tools::executor::is_dangerous_command(&command) {
         return Err(format!("MCP 命令 '{}' 被识别为危险命令", command));
     }
 
@@ -10576,9 +10578,9 @@ async fn install_mcp_skill(
              {node_msg}\n\n\
              💡 解决办法：\n\
              1. 在终端中执行 `where {command}`（Windows）或 `which {command}`（macOS/Linux）确认命令是否安装\n\
-             2. 如果终端中可执行，但 CnCoder 中找不到，请使用完整路径代替：\n\
+             2. 如果终端中可执行，但 SinoCode 中找不到，请使用完整路径代替：\n\
              {}\n\
-             3. 添加后重启 CnCoder 即可生效",
+             3. 添加后重启 SinoCode 即可生效",
             if cfg!(target_os = "windows") {
                 format!("   示例：`C:\\Program Files\\nodejs\\npx.cmd` 或 `C:\\Users\\{}\\AppData\\Roaming\\npm\\npx.cmd`",
                     std::env::var("USERNAME").as_deref().unwrap_or("用户名"))
@@ -10663,7 +10665,7 @@ async fn install_mcp_skill(
 
     // 4. 写入磁盘 schema 缓存（按需模式：模型从缓存看到工具，首次调用冷启动）
     {
-        let mut cache = cncoder_tools::mcp::McpSchemaCache::load();
+        let mut cache = sinocode_tools::mcp::McpSchemaCache::load();
         cache.set(&name, tools);
         cache.save();
     }
@@ -10822,7 +10824,7 @@ async fn reload_mcp_servers(
     let (count, client_arcs) = {
         let mut clients = state.mcp_clients.lock().await;
         let count = clients.len();
-        let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = clients.drain(..).collect();
+        let client_arcs: Vec<sinocode_tools::mcp::SharedMcpClient> = clients.drain(..).collect();
         (count, client_arcs)
     };
     // 全局锁已释放，逐个 lock 获取名称并调用 stop（不阻塞其他 MCP 操作）
@@ -10882,13 +10884,13 @@ async fn uninstall_mcp_server(
     name: String,
 ) -> Result<serde_json::Value, String> {
     // 先 clone 所有 client Arc 副本并释放全局锁，避免持全局锁等待 per-client 锁
-    let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
+    let client_arcs: Vec<sinocode_tools::mcp::SharedMcpClient> = {
         let clients = state.mcp_clients.lock().await;
         clients.iter().cloned().collect()
     };
     // 全局锁已释放，在锁外逐个 .lock().await 匹配 server_name（不阻塞其他 MCP 操作）
 
-    let mut found_arc: Option<cncoder_tools::mcp::SharedMcpClient> = None;
+    let mut found_arc: Option<sinocode_tools::mcp::SharedMcpClient> = None;
     for client_arc in &client_arcs {
         let guard = client_arc.lock().await;
         if guard.server_name() == name {
@@ -10973,7 +10975,7 @@ async fn set_mcp_enabled(
     if enabled {
         // 已在按需中枢（可能正运行也可能空闲）：仅持久化标志，不重复验证。
         let already_enabled = {
-            let key = cncoder_tools::types::sanitize_tool_name(&name);
+            let key = sinocode_tools::types::sanitize_tool_name(&name);
             state.lazy_mcp.contains(&key).await
         };
 
@@ -11016,7 +11018,7 @@ async fn set_mcp_enabled(
                     }
                 };
             let tool_count = tools.len();
-            let mut cache = cncoder_tools::mcp::McpSchemaCache::load();
+            let mut cache = sinocode_tools::mcp::McpSchemaCache::load();
             cache.set(&name, tools);
             cache.save();
             // 预热完成立即停止：按需模式不保持连接
@@ -11067,7 +11069,7 @@ async fn set_mcp_enabled(
 // =============================================================================
 // 检查点 / Diff / 回滚 Tauri Commands
 // =============================================================================
-// 以下命令暴露 cncoder-core 的 CheckpointManager 功能给前端，
+// 以下命令暴露 sinocode-core 的 CheckpointManager 功能给前端，
 // 使 GUI 的 DiffViewer 组件可以列出检查点、查看 diff、触发回滚。
 // 借鉴 VS Code 的 Source Control 视图和 Cursor 的 Checkpoint 面板。
 
@@ -11187,7 +11189,7 @@ async fn diff_checkpoints(
 }
 
 /// 将 core 层的 CheckpointDiff 转换为前端 DTO
-fn convert_checkpoint_diff(diff: &cncoder_core::checkpoint::CheckpointDiff) -> CheckpointDiffDto {
+fn convert_checkpoint_diff(diff: &sinocode_core::checkpoint::CheckpointDiff) -> CheckpointDiffDto {
     let changed_files: Vec<FileDiffDto> = diff
         .file_diffs
         .iter()
@@ -11238,7 +11240,7 @@ async fn rewind_checkpoint(
     // v1.0.410：回滚成功 → PostRewind hook（Observer）
     spawn_lifecycle_hook(
         &state,
-        cncoder_plugins::hooks::HookEvent::PostRewind,
+        sinocode_plugins::hooks::HookEvent::PostRewind,
         state.current_session_id.read().await.clone(),
     );
 
@@ -11373,7 +11375,7 @@ async fn rewind_to_round(
     // v1.0.410：轮次回退成功 → PostRewind hook（Observer）
     spawn_lifecycle_hook(
         &state,
-        cncoder_plugins::hooks::HookEvent::PostRewind,
+        sinocode_plugins::hooks::HookEvent::PostRewind,
         Some(session_id.clone()),
     );
 
@@ -11499,11 +11501,11 @@ async fn get_session_changes(
                 .await
             {
                 let diff_type = match diff.diff_type {
-                    cncoder_core::checkpoint::FileDiffType::Added => {
+                    sinocode_core::checkpoint::FileDiffType::Added => {
                         added_count += 1;
                         "Added".to_string()
                     }
-                    cncoder_core::checkpoint::FileDiffType::Deleted => {
+                    sinocode_core::checkpoint::FileDiffType::Deleted => {
                         deleted_count += 1;
                         "Deleted".to_string()
                     }
@@ -11583,11 +11585,11 @@ async fn get_session_changes(
             }
         };
         let diff_type = match diff.diff_type {
-            cncoder_core::checkpoint::FileDiffType::Added => {
+            sinocode_core::checkpoint::FileDiffType::Added => {
                 added_count += 1;
                 "Added".to_string()
             }
-            cncoder_core::checkpoint::FileDiffType::Deleted => {
+            sinocode_core::checkpoint::FileDiffType::Deleted => {
                 deleted_count += 1;
                 "Deleted".to_string()
             }
@@ -11944,7 +11946,7 @@ async fn rewind_last_checkpoint(
     // v1.0.410：回退成功 → PostRewind hook（Observer）
     spawn_lifecycle_hook(
         &state,
-        cncoder_plugins::hooks::HookEvent::PostRewind,
+        sinocode_plugins::hooks::HookEvent::PostRewind,
         Some(session_id.clone()),
     );
 
@@ -12082,8 +12084,8 @@ async fn mode_history(
 
 /// 列出所有可用的斜杠命令（供前端自动补全，含分类）
 #[tauri::command]
-async fn slash_commands_list() -> Result<Vec<cncoder_core::slash_commands::CommandInfo>, String> {
-    Ok(cncoder_core::slash_commands::list_commands_with_category())
+async fn slash_commands_list() -> Result<Vec<sinocode_core::slash_commands::CommandInfo>, String> {
+    Ok(sinocode_core::slash_commands::list_commands_with_category())
 }
 
 /// 临时脚本过滤判定测试
@@ -12197,6 +12199,9 @@ fn clean_old_logs(log_dir: &std::path::Path, max_weeks: u32) {
 }
 
 pub fn run() {
+    // CnCoder→SinoCode 更名迁移（env 回落 + 目录改名），必须最先执行
+    sinocode_core::legacy_compat::run_startup_migrations();
+
     // v1.0.369: 解析命令行参数 --project-root PATH，用于"在新窗口中打开历史项目"。
     // 新进程启动时带此参数，跳过"second_instance 不恢复项目"的空态，直接加载目标项目。
     let cli_project_root: Option<String> = std::env::args()
@@ -12277,7 +12282,7 @@ pub fn run() {
             };
             std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", new_val);
             eprintln!(
-                "[cncoder] WebView2 稳定化配置 v4 已启用: {}",
+                "[sinocode] WebView2 稳定化配置 v4 已启用: {}",
                 additional_flags
             );
         }
@@ -12294,7 +12299,7 @@ pub fn run() {
     {
         let log_dir = dirs::data_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("cncoder")
+            .join("sinocode")
             .join("logs");
         let _ = std::fs::create_dir_all(&log_dir);
 
@@ -12419,16 +12424,16 @@ pub fn run() {
 
     // ── 运行时前置初始化（G17 权限加固 + G18 启动打点 + G20 配置重载回调） ──
     // 借鉴 jcode 启动流程：在日志系统就绪后、业务逻辑前执行一键加固和打点
-    cncoder_core::init_runtime_prerequisites("gui");
+    sinocode_core::init_runtime_prerequisites("gui");
 
     // ── 启动后台会话备份清理任务（G19） ──
-    // 每小时清理一次 ~/.cncoder/sessions/ 下的过期 .bak 备份
+    // 每小时清理一次 ~/.sinocode/sessions/ 下的过期 .bak 备份
     // 注意：必须在 Tauri setup 钩子内通过 tauri::async_runtime::spawn 启动，
     // 因为 setup 钩子是同步闭包，不在 Tokio runtime guard 上下文中，
     // 直接调用 tokio::spawn 会 panic（"there is no reactor running"）。
     let sessions_dir_for_setup = dirs::home_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".cncoder")
+        .join(".sinocode")
         .join("sessions");
 
     // 在阻塞上下文中初始化 AppState
@@ -12628,18 +12633,18 @@ Start-Sleep -Milliseconds 300
                         );
 
                         // v1.0.371: 启动时设置初始窗口标题
-                        // 有有效项目路径 → 文件夹名-CnCoder；没有 → 请打开项目或文件夹-CnCoder
+                        // 有有效项目路径 → 文件夹名-SinoCode；没有 → 请打开项目或文件夹-SinoCode
                         let initial_title = if current_root.is_empty()
                             || current_root == "."
                             || current_root == "./"
                         {
-                            "请打开项目或文件夹-CnCoder".to_string()
+                            "请打开项目或文件夹-SinoCode".to_string()
                         } else {
                             let folder = std::path::Path::new(&current_root)
                                 .file_name()
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("项目");
-                            format!("{}-CnCoder", folder)
+                            format!("{}-SinoCode", folder)
                         };
                         let _ = win.set_title(&initial_title);
                     }
@@ -12717,7 +12722,7 @@ Start-Sleep -Milliseconds 300
                     // 拉起 → list_tools → 写缓存 → 立即停止，让首轮对话就能看到工具。
                     // 预热失败只 warn（服务器未运行时模型看不到其工具，不阻断启动）。
                     for config in configs.into_iter().filter(|c| c.auto_connect) {
-                        let cache = cncoder_tools::mcp::McpSchemaCache::load();
+                        let cache = sinocode_tools::mcp::McpSchemaCache::load();
                         if cache.get(&config.name).is_some() {
                             continue;
                         }
@@ -12739,7 +12744,7 @@ Start-Sleep -Milliseconds 300
                                 {
                                     Ok(Ok(tools)) => {
                                         let count = tools.len();
-                                        let mut cache = cncoder_tools::mcp::McpSchemaCache::load();
+                                        let mut cache = sinocode_tools::mcp::McpSchemaCache::load();
                                         cache.set(&config.name, tools);
                                         cache.save();
                                         tracing::info!(
@@ -12799,7 +12804,7 @@ Start-Sleep -Milliseconds 300
                         let interval_secs = 3600u64;
                         // 启动时先清理一次（强制清理，跳过速率限制）
                         let pruned =
-                            cncoder_core::session_backup_pruning::force_prune(&sessions_dir);
+                            sinocode_core::session_backup_pruning::force_prune(&sessions_dir);
                         if pruned > 0 {
                             tracing::info!(
                                 "[session_backup_pruning] 启动清理: 删除 {} 个过期备份",
@@ -12810,7 +12815,7 @@ Start-Sleep -Milliseconds 300
                             tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
                             // 周期清理使用带速率限制的版本
                             let pruned =
-                                cncoder_core::session_backup_pruning::prune_old_session_backups(
+                                sinocode_core::session_backup_pruning::prune_old_session_backups(
                                     &sessions_dir,
                                 );
                             if pruned > 0 {
@@ -12837,10 +12842,10 @@ Start-Sleep -Milliseconds 300
                     tracing::debug!("后台会话压缩任务已启动");
                 }
 
-                // 原生窗口标题：CnCoder - AI编码助手-v版本号
+                // 原生窗口标题：SinoCode - AI编码助手-v版本号
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.set_title(&format!(
-                        "CnCoder - AI编码助手-v{}",
+                        "SinoCode - AI编码助手-v{}",
                         env!("CARGO_PKG_VERSION")
                     ));
                 }
@@ -12882,7 +12887,7 @@ Start-Sleep -Milliseconds 300
                 // .dialog().message() 返回 MessageDialogBuilder，其 .show() 是回调式（非 async）
                 window
                     .dialog()
-                    .message("确定要关闭 CnCoder 吗？")
+                    .message("确定要关闭 SinoCode 吗？")
                     .title("确认关闭")
                     .buttons(MessageDialogButtons::OkCancelCustom(
                         "关闭".to_string(),
@@ -12937,13 +12942,13 @@ Start-Sleep -Milliseconds 300
                                         // Arc 移进闭包，导致后续 app_state 的使用全部报错。
                                         let close_project_root = {
                                             let n =
-                                                cncoder_core::session_store::normalize_project_root(
+                                                sinocode_core::session_store::normalize_project_root(
                                                     app_state_clone.project_root.read().await.as_str(),
                                                 );
                                             if n.is_empty() { None } else { Some(n) }
                                         };
                                         let session_data =
-                                            cncoder_core::session_store::SessionData {
+                                            sinocode_core::session_store::SessionData {
                                                 id: sid,
                                                 title: existing
                                                     .as_ref()
@@ -12954,7 +12959,7 @@ Start-Sleep -Milliseconds 300
                                                     .unwrap_or_else(chrono::Utc::now),
                                                 updated_at: chrono::Utc::now(),
                                                 status:
-                                                    cncoder_core::session::SessionStatus::Completed,
+                                                    sinocode_core::session::SessionStatus::Completed,
                                                 config: existing
                                                     .as_ref()
                                                     .map(|d| d.config.clone())
@@ -13032,7 +13037,7 @@ Start-Sleep -Milliseconds 300
                                     .deactivate_all(&registry_for_close, &mcp_clients)
                                     .await;
                                 // 再兜底停止其余客户端（插件 MCP 等非按需连接）
-                                let client_arcs: Vec<cncoder_tools::mcp::SharedMcpClient> = {
+                                let client_arcs: Vec<sinocode_tools::mcp::SharedMcpClient> = {
                                     let clients = mcp_clients.lock().await;
                                     clients.iter().cloned().collect()
                                 };
@@ -13254,7 +13259,7 @@ Start-Sleep -Milliseconds 300
             // 写入 crash.log
             let crash_log_path = dirs::data_dir()
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
-                .join("cncoder")
+                .join("sinocode")
                 .join("logs")
                 .join("crash.log");
             let _ = std::fs::OpenOptions::new()
@@ -13333,8 +13338,8 @@ mod terminal_command_tests {
 mod session_field_tests {
     use super::*;
     use chrono::Utc;
-    use cncoder_core::session::{SessionConfig, SessionStatus};
-    use cncoder_models::types::{ChatMessage, MessageContent};
+    use sinocode_core::session::{SessionConfig, SessionStatus};
+    use sinocode_models::types::{ChatMessage, MessageContent};
 
     /// 构造最小可用的 SessionData 用于测试 map_session_messages
     fn make_test_data(messages: Vec<ChatMessage>, model: Option<String>) -> SessionData {
@@ -13627,7 +13632,7 @@ mod agent_event_data_tests {
                 messages_before: 20,
                 messages_after: 8,
                 summary: Some("压缩摘要".to_string()),
-                source: vec![cncoder_core::agent::CompactionSourceMsg {
+                source: vec![sinocode_core::agent::CompactionSourceMsg {
                     role: "user".to_string(),
                     content: "原始消息".to_string(),
                 }],
@@ -13708,7 +13713,7 @@ mod agent_event_data_tests {
             messages_before: 30,
             messages_after: 10,
             summary: Some("摘要".to_string()),
-            source: vec![cncoder_core::agent::CompactionSourceMsg {
+            source: vec![sinocode_core::agent::CompactionSourceMsg {
                 role: "assistant".to_string(),
                 content: "被压缩的原文".to_string(),
             }],

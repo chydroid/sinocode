@@ -1,23 +1,23 @@
 //! E2E 端到端测试：模拟用户发送任务的完整流程
 //!
 //! 使用方法：
-//!   cargo run --example e2e_test --package cncoder-gui
-//!   cargo run --example e2e_test --package cncoder-gui -- "你的测试消息"
+//!   cargo run --example e2e_test --package sinocode-gui
+//!   cargo run --example e2e_test --package sinocode-gui -- "你的测试消息"
 //!
 //! 此二进制会：
 //! 1. 初始化日志系统（输出到 stderr）
-//! 2. 加载用户配置 (~/.cncoder/config.toml)
+//! 2. 加载用户配置 (~/.sinocode/config.toml)
 //! 3. 根据配置创建提供商和路由器
 //! 4. 创建 AgentLoop 并发送测试消息
 //! 5. 实时打印所有事件（Token/Error/Done 等）
 //! 6. 报告成功/失败及耗时
 
-use cncoder_core::agent::{AgentLoop, AgentStreamEvent};
-use cncoder_core::config::CnCoderConfig;
-use cncoder_models::provider::{create_provider, ProviderConfig};
-use cncoder_models::router::ModelRouter;
-use cncoder_tools::executor::ToolExecutor;
-use cncoder_tools::types::ToolContext;
+use sinocode_core::agent::{AgentLoop, AgentStreamEvent};
+use sinocode_core::config::SinoCodeConfig;
+use sinocode_models::provider::{create_provider, ProviderConfig};
+use sinocode_models::router::ModelRouter;
+use sinocode_tools::executor::ToolExecutor;
+use sinocode_tools::types::ToolContext;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tracing_subscriber::prelude::*;
@@ -43,7 +43,7 @@ async fn main() {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("info,cncoder_core=debug,cncoder_models=debug")
+                tracing_subscriber::EnvFilter::new("info,sinocode_core=debug,sinocode_models=debug")
             }),
         )
         .with(
@@ -53,12 +53,12 @@ async fn main() {
         )
         .init();
 
-    println!("=== CnCoder E2E 端到端测试 ===\n");
+    println!("=== SinoCode E2E 端到端测试 ===\n");
     let start = Instant::now();
 
     // ── 2. 加载配置 ──
     println!("[1/5] 加载配置...");
-    let mut config = CnCoderConfig::load();
+    let mut config = SinoCodeConfig::load();
 
     // E2E 测试专用：强制使用 ECloud 提供商进行测试
     // 提供商: Ecloud, BaseUrl: https://zhenze-huhehaote.cmecloud.cn/api/coding/v1
@@ -66,7 +66,7 @@ async fn main() {
     // 不管配置文件中是否已有 ECloud，都重新配置为正确的设置
     {
         println!("  [E2E] 强制配置 ECloud 提供商进行测试...");
-        use cncoder_core::config::ProviderEntry;
+        use sinocode_core::config::ProviderEntry;
         // 移除已有的 ECloud 提供商（如果有）
         config
             .general
@@ -279,7 +279,7 @@ async fn main() {
                         })
                         .cloned()
                         .unwrap_or_else(|| primary.clone());
-                    let route_cfg = cncoder_models::router::RouterConfig {
+                    let route_cfg = sinocode_models::router::RouterConfig {
                         simple_model: simple,
                         medium_model: primary.clone(),
                         complex_model: primary.clone(),
@@ -315,10 +315,10 @@ async fn main() {
         provider.config().default_model
     );
 
-    let agent_config = cncoder_core::agent::AgentLoopConfig::default();
+    let agent_config = sinocode_core::agent::AgentLoopConfig::default();
 
     // 创建最小化的 ToolExecutor
-    let registry = Arc::new(cncoder_tools::registry::ToolRegistry::default());
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
     let tool_context = ToolContext {
         working_dir: std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
@@ -489,11 +489,11 @@ async fn main() {
         // 检查是否是 AgentOutput::Error 变体（agent.run 返回 Ok 但内部是错误输出）
         // run() 返回 (AgentOutput, Vec<ChatMessage>)，这里只检查 output
         match output {
-            cncoder_core::agent::AgentOutput::Error(msg) => {
+            sinocode_core::agent::AgentOutput::Error(msg) => {
                 println!("\n[失败] Agent 返回了错误输出: {}", msg);
                 std::process::exit(1);
             }
-            cncoder_core::agent::AgentOutput::Text(text) => {
+            sinocode_core::agent::AgentOutput::Text(text) => {
                 println!("\n[成功] 任务响应正常！");
                 if !text.is_empty() {
                     println!("\n--- 响应内容预览 ---");

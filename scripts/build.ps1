@@ -1,5 +1,5 @@
 ﻿# =============================================================================
-# CnCoder 构建脚本
+# SinoCode 构建脚本
 #
 # 用法：
 #   .\scripts\build.ps1                    # 日常：版本同步 + cargo build --release
@@ -34,7 +34,7 @@ $projectRoot = Split-Path -Parent $projectRoot
 # 为什么必须在这一步、且必须自动做：
 #   tauri.conf.json 的 version 落后于根 Cargo.toml 时，Tauri **不会报错**，
 #   照样编译出新代码，却让 makensis 按旧版本号命名产物
-#   （实测：编译 1.0.435 的代码，产出 CnCoder_1.0.434_x64-setup.exe），
+#   （实测：编译 1.0.435 的代码，产出 SinoCode_1.0.434_x64-setup.exe），
 #   并静默覆盖同名旧包 —— 名实不符的包发出去，用户拿到的是错的版本。
 #   历史教训见 .workbuddy/memory/2026-10-04.md（当时漏跑 sync-version，
 #   后面全错）与 2026-10-06（v1.0.435 发版时踩中，已造成本地旧包报废）。
@@ -215,7 +215,7 @@ if ($WithNsis -or $Release) {
     # 兜底防线。版本不同步时 Tauri 不报错、照常编译新代码，只是把包按旧版本号
     # 命名，且静默覆盖同名旧包。这里显式比对「期望版本」与「实际产出的文件名」，
     # 不一致立刻失败 —— 宁可在打包后 1 秒内失败，也不要发出名实不符的包。
-    $setupPath = Join-Path $projectRoot "target\release\bundle\nsis\CnCoder_${ExpectedVersion}_x64-setup.exe"
+    $setupPath = Join-Path $projectRoot "target\release\bundle\nsis\SinoCode_${ExpectedVersion}_x64-setup.exe"
     if (-not (Test-Path $setupPath)) {
         Write-Host "`n!!! 产物校验失败：未找到预期文件" -ForegroundColor Red
         Write-Host "    期望: $setupPath" -ForegroundColor Red
@@ -238,7 +238,7 @@ if ($WithNsis -or $Release) {
 
 if ($Release) {
     # ---- CLI zip 打包 -----------------------------------------------------
-    # 放在 NSIS 之后：CLI 依赖 target/release/cncoder.exe，与 GUI 是独立 crate，
+    # 放在 NSIS 之后：CLI 依赖 target/release/sinocode.exe，与 GUI 是独立 crate，
     # 不会互相覆盖，但排在后面可确保二者都基于同一份源码构建。
     Write-Host "`n=== [附加] 打包 CLI zip ===" -ForegroundColor Cyan
     Set-Location $projectRoot

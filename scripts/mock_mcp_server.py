@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-CnCoder MCP 集成测试用 Mock Server
+SinoCode MCP 集成测试用 Mock Server
 
 实现最小化的 MCP stdio 协议：
 - initialize / notifications/initialized

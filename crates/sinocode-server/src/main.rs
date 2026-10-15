@@ -1,0 +1,1001 @@
+// =============================================================================
+// SinoCode Server - 本地 HTTP 服务入口
+// =============================================================================
+// 提供 REST API 供 Tauri GUI 调用。
+// 包含完整的会话管理、对话、配置、工具、文件操作和模型管理 API。
+// =============================================================================
+
+mod error;
+mod handlers;
+mod protocol;
+mod session_router;
+mod state;
+mod types;
+
+use axum::extract::Request;
+use axum::http::Method;
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::{routing::delete, routing::get, routing::post, routing::put, Router};
+use sinocode_core::{SinoCodeConfig, ConfigWatcher, SessionStore};
+use sinocode_models::router::ModelRouter;
+use sinocode_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
+use sinocode_sandbox::config::SandboxConfig;
+use sinocode_sandbox::guard::SandboxGuard;
+use sinocode_tools::executor::ToolExecutor;
+use sinocode_tools::registry::ToolRegistry;
+use sinocode_tools::types::ToolContext;
+use session_router::SessionEventRouter;
+use state::AppState;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+
+/// 常量时间字符串比较，防止时序侧信道攻击
+///
+/// 使用 `subtle` crate 的 `ConstantTimeEq` trait，避免在长度不匹配时提前返回，
+/// 从而不泄露密钥长度或逐字节差异的时序信息。
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+/// 校验 Origin 是否为允许的本地源
+///
+/// 仅允许 localhost / 127.0.0.1 / tauri 应用源，防止恶意网站通过浏览器发起跨域请求。
+/// 使用精确的主机:端口匹配，避免 `localhost.evil.com` 或 `localhost:1420.evil.com` 等前缀绕过。
+fn is_allowed_origin(
+    origin: &axum::http::HeaderValue,
+    _parts: &axum::http::request::Parts,
+) -> bool {
+    let s = origin.to_str().unwrap_or("");
+
+    fn is_localhost_http(origin: &str) -> bool {
+        let rest = match origin.strip_prefix("http://") {
+            Some(r) => r,
+            None => return false,
+        };
+        let host = match rest.find('/') {
+            Some(idx) => {
+                // Origin 不应包含路径部分
+                if idx != rest.len() - 1 {
+                    return false;
+                }
+                &rest[..idx]
+            }
+            None => rest,
+        };
+        // 允许 localhost 或 127.0.0.1，可选端口（仅数字）
+        let (name, port) = match host.rfind(':') {
+            Some(idx) => (&host[..idx], &host[idx + 1..]),
+            None => (host, ""),
+        };
+        let valid_host = name == "localhost" || name == "127.0.0.1";
+        let valid_port = port.is_empty() || port.parse::<u16>().is_ok();
+        valid_host && valid_port
+    }
+
+    is_localhost_http(s) || s == "tauri://localhost" || s == "http://tauri.localhost"
+}
+
+/// API 认证中间件
+///
+/// 如果配置了 `server_api_key`，则检查请求的 Authorization 头。
+/// 未配置时，所有请求直接放行（默认不启用认证）。
+async fn auth_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<axum::response::Response, StatusCode> {
+    // CORS 预检请求（OPTIONS）不携带 Authorization 头，必须放行，
+    // 否则浏览器预检失败导致跨域请求无法发出。
+    if request.method() == Method::OPTIONS {
+        return Ok(next.run(request).await);
+    }
+
+    // 如果配置了 API Key，则检查认证
+    if let Some(ref api_key) = state.server_api_key {
+        let auth_header = request
+            .headers()
+            .get("Authorization")
+            .and_then(|v| v.to_str().ok());
+
+        match auth_header {
+            Some(header) if header.starts_with("Bearer ") => {
+                let token = &header[7..];
+                if !constant_time_eq(token, api_key) {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
+            }
+            _ => return Err(StatusCode::UNAUTHORIZED),
+        }
+    }
+
+    Ok(next.run(request).await)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // CnCoder→SinoCode 更名迁移（env 回落 + 目录改名），必须最先执行
+    sinocode_core::legacy_compat::run_startup_migrations();
+
+    // ── 初始化日志 ──
+    tracing_subscriber::registry()
+        .with(fmt::layer().with_target(false))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("error")))
+        .init();
+
+    tracing::info!("SinoCode Server 启动中...");
+
+    // ── 加载配置 ──
+    let config = SinoCodeConfig::load();
+    let project_root = config
+        .general
+        .project_root
+        .clone()
+        .unwrap_or_else(|| ".".to_string());
+    sinocode_core::legacy_compat::migrate_legacy_project_dir(std::path::Path::new(&project_root));
+
+    // ── 初始化会话存储 ──
+    let session_store = SessionStore::default_path()?;
+    tracing::info!("会话存储目录已就绪");
+
+    // ── 初始化模型路由器 ──
+    let default_model = config.general.default_model.clone();
+    let router = config
+        .create_router(&default_model, false)
+        .unwrap_or_else(|e| {
+            tracing::error!("创建模型路由器失败: {}，使用空路由器", e);
+            ModelRouter::new()
+        });
+
+    // ── 初始化插件运行时（需在 ToolContext 之前创建，以便注入 skill_loader） ──
+    let plugin_runtime = match PluginRuntime::new(std::path::PathBuf::from(&project_root)).await {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            tracing::warn!("插件运行时初始化失败: {}，使用空插件", e);
+            PluginRuntime::empty(std::path::PathBuf::from(&project_root))
+        }
+    };
+    let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
+    tracing::info!("插件运行时已初始化");
+
+    // ── 初始化工具执行器（注入 skill_loader 使 load_skill 工具和 skill:// URI 可用） ──
+    let registry = Arc::new(ToolRegistry::default());
+
+    // 注册运行时宿主扩展声明的自定义工具（差距 F：registerTool 落地）
+    let extension_tools = plugin_runtime.read().await.extension_tools();
+    if !extension_tools.is_empty() {
+        if let Err(e) = registry.register_custom_tools(&extension_tools) {
+            tracing::warn!("注册宿主扩展自定义工具失败: {}", e);
+        } else {
+            tracing::info!("已注册 {} 个宿主扩展自定义工具", extension_tools.len());
+        }
+    }
+
+    let tool_context = ToolContext {
+        working_dir: project_root.clone(),
+        plan_mode: Arc::new(std::sync::RwLock::new(config.agent.plan_mode)),
+        skip_approval: config.agent.auto_approve_low_risk,
+        permission_mode: Arc::new(std::sync::RwLock::new(config.agent.permission_mode.clone())),
+        timeout_ms: 30_000,
+        max_file_read_size: 10 * 1024 * 1024,
+        command_timeout_secs: 120,
+        command_idle_timeout_secs: Arc::new(std::sync::RwLock::new(180)),
+        os_sandbox_config: None,
+        checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
+        session_history_searcher: None,
+        skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(
+            plugin_runtime.clone(),
+        ))),
+        output_callback: Arc::new(std::sync::RwLock::new(None)),
+        allowed_commands: if config.general.allowed_commands.is_empty() {
+            None
+        } else {
+            Some(config.general.allowed_commands.clone())
+        },
+        allowed_commands_override: Arc::new(std::sync::RwLock::new(None)),
+        session_allowed_commands: Arc::new(
+            std::sync::RwLock::new(std::collections::HashSet::new()),
+        ),
+        tool_timeouts: Default::default(),
+        permission_rules: Default::default(),
+        protected_files: Default::default(),
+        runtime_overrides: Default::default(),
+        // v1.0.437：调用方工具白名单（子代理隔离用，默认不限制）
+        caller_tool_allowlist: Default::default(),
+        // v1.0.437：路径白名单（用户逐条确认，默认空）
+        path_allowlist: Default::default(),
+        current_tool_name: Default::default(),
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        stdin_request_tx: None,
+        file_fingerprints: Default::default(),
+    };
+    let executor = Arc::new(ToolExecutor::new_with_policy(
+        registry,
+        tool_context,
+        if config.agent.strict_tool_param_validation {
+            sinocode_tools::validation::AdditionalPropertiesPolicy::Strict
+        } else {
+            sinocode_tools::validation::AdditionalPropertiesPolicy::Lenient
+        },
+    ));
+    tracing::info!("工具执行器已初始化");
+
+    // ── 连接插件包声明的非按需 MCP 服务器 ──
+    // server 直接经 ToolExecutor 执行工具（无 AgentLoop），因此按需（on-demand）
+    // 插件 MCP 不参与懒连接；非按需服务器在此连接并注册，供 mcp__* 工具调用。
+    {
+        let shared: sinocode_tools::mcp::SharedMcpClients =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        executor.set_mcp_clients(shared.clone());
+        let user_names = std::collections::HashSet::new();
+        let _on_demand_table = sinocode_core::on_demand_mcp::reconcile_plugin_transports(
+            std::path::Path::new(&project_root),
+            &user_names,
+            executor.registry(),
+            &shared,
+        )
+        .await;
+    }
+
+    // ── 初始化沙箱守卫 ──
+    let sandbox_config = SandboxConfig {
+        network_enabled: config.sandbox.network_enabled,
+        strict_mode: config.sandbox.strict_mode,
+        ..Default::default()
+    };
+    let mut sandbox_guard = SandboxGuard::new(sandbox_config);
+    // 加载持久化审批规则（`~/.sinocode/approval_rules.json`），使"始终允许"的命令重启后仍生效
+    sandbox_guard
+        .permissions_mut()
+        .load_persistent_rules(&project_root);
+    tracing::info!("沙箱守卫已初始化");
+
+    // ── 构建应用状态 ──
+    // 从环境变量读取服务器 API Key（可选，设置后启用认证）
+    let server_api_key = std::env::var("SINOCODE_SERVER_API_KEY").ok();
+
+    // 在 config 被 move 之前提取服务器监听地址
+    let server_addr = format!("{}:{}", config.server.host, config.server.port);
+
+    // 借鉴 jcode `prune_old_backups`：启动时后台清理过期 .bak 备份（保留 30 天）
+    let session_store = Arc::new(session_store);
+    session_store.spawn_backup_prune_task(30);
+
+    let app_state = AppState {
+        config: Arc::new(RwLock::new(config)),
+        session_store,
+        router: Arc::new(RwLock::new(router)),
+        executor,
+        plugin_runtime,
+        sandbox_guard: Arc::new(RwLock::new(sandbox_guard)),
+        server_api_key: server_api_key.clone(),
+        running_tasks: Arc::new(RwLock::new(HashMap::new())),
+        session_event_txs: Arc::new(RwLock::new(HashMap::new())),
+        session_save_locks: Arc::new(RwLock::new(HashMap::new())),
+        event_router: Arc::new(SessionEventRouter::new()),
+    };
+
+    if server_api_key.is_some() {
+        tracing::info!("服务器认证已启用（Bearer Token 模式）");
+    } else {
+        tracing::warn!("服务器认证未启用，建议设置 SINOCODE_SERVER_API_KEY 环境变量");
+    }
+
+    // ── M14: 启动配置文件热重载监听 ──
+    // 监听 config.toml 变更，自动重载并重建 router / sandbox_guard 等派生组件
+    // _config_watcher 必须存活到 server 退出（持有 notify watcher，drop 即停止监听）
+    let _config_watcher: Option<ConfigWatcher>;
+    // R14-DEEP-021: 改为 Option，避免 None 分支无意义的 tokio::spawn(async {})
+    let _config_watcher_handle: Option<tokio::task::JoinHandle<()>> = {
+        let config_path = SinoCodeConfig::find_config_file();
+        let app_state_for_reload = app_state.clone();
+
+        match config_path {
+            Some(path) => {
+                let initial_config = app_state_for_reload.config.read().await.clone();
+                let (watcher, mut rx) = ConfigWatcher::start(path.clone(), initial_config);
+                _config_watcher = Some(watcher);
+
+                Some(tokio::spawn(async move {
+                    tracing::debug!("配置热重载任务已启动，监听: {:?}", path);
+                    while rx.changed().await.is_ok() {
+                        let new_config = rx.borrow().clone();
+                        tracing::info!("收到配置热重载通知，开始重建派生组件...");
+
+                        // 1. 更新 config
+                        {
+                            let mut cfg = app_state_for_reload.config.write().await;
+                            *cfg = new_config.clone();
+                        }
+
+                        // 2. 重建 router
+                        let default_model = new_config.general.default_model.clone();
+                        match new_config.create_router(&default_model, false) {
+                            Ok(new_router) => {
+                                let mut router = app_state_for_reload.router.write().await;
+                                *router = new_router;
+                                tracing::info!("配置热重载：router 已重建");
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "配置热重载：重建 router 失败: {}，保留旧 router",
+                                    e
+                                );
+                            }
+                        }
+
+                        // 3. 重建 sandbox_guard
+                        let new_sandbox_config = SandboxConfig {
+                            network_enabled: new_config.sandbox.network_enabled,
+                            strict_mode: new_config.sandbox.strict_mode,
+                            ..Default::default()
+                        };
+                        {
+                            let mut guard = app_state_for_reload.sandbox_guard.write().await;
+                            *guard = SandboxGuard::new(new_sandbox_config);
+                            // 热重载后重新加载持久化审批规则
+                            guard.permissions_mut().load_persistent_rules(&project_root);
+                            tracing::info!("配置热重载：sandbox_guard 已重建");
+                        }
+
+                        // R13-F16: 4. 同步 executor 的 permission_mode（与 GUI 修复一致）
+                        {
+                            let mut pm = app_state_for_reload
+                                .executor
+                                .context()
+                                .permission_mode
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner());
+                            *pm = new_config.agent.permission_mode.clone();
+                            tracing::info!(
+                                "配置热重载：permission_mode 已同步为 '{}'",
+                                new_config.agent.permission_mode
+                            );
+                        }
+
+                        // R13-F16: 5. 重建 plugin_runtime（hooks/skills/commands 改动需热重载生效）
+                        // R13-DEEP-011: 在锁外构建新的 PluginRuntime，避免写锁持有跨
+                        // reload().await 阻塞所有 plugin_runtime 读请求（如 chat hook 执行）。
+                        // reload() 内部执行文件系统扫描（load_all）和 settings.json 解析，
+                        // 可能持续数秒。改为锁外 new + 锁内 swap。
+                        let project_root = {
+                            let pr = app_state_for_reload.plugin_runtime.read().await;
+                            pr.project_root().to_path_buf()
+                        };
+                        match PluginRuntime::new(project_root).await {
+                            Ok(new_pr) => {
+                                let mut pr = app_state_for_reload.plugin_runtime.write().await;
+                                *pr = new_pr;
+                                tracing::info!("配置热重载：plugin_runtime 已重建");
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "配置热重载：plugin_runtime 重建失败: {}，保留旧实例",
+                                    e
+                                );
+                            }
+                        }
+                    }
+                    tracing::debug!("配置热重载任务退出");
+                }))
+            }
+            None => {
+                _config_watcher = None;
+                tracing::info!("未找到配置文件，配置热重载未启用");
+                None
+            }
+        }
+    };
+
+    // ── 路由配置 ──
+    let app_state_for_shutdown = app_state.clone();
+    let app = create_app(app_state);
+
+    // ── 启动服务（带优雅关闭） ──
+    tracing::info!("服务器监听: http://{}", server_addr);
+
+    let listener = tokio::net::TcpListener::bind(server_addr).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            // R3a-5: 同时监听 Ctrl+C (SIGINT) 和 SIGTERM 信号
+            //
+            // 原实现仅监听 ctrl_c()，Docker/Kubernetes 停止容器时发送的 SIGTERM
+            // 不会被捕获，导致服务器被 SIGKILL 强杀，正在进行的推理、未保存的会话、
+            // 未关闭的文件描述符全部丢失。
+            //
+            // 修复：在 Unix 上同时监听 SIGTERM，任一信号到达即触发优雅关闭。
+            // Windows 无 SIGTERM，仅监听 ctrl_c（及 ctrl_close，但 tokio 未封装）。
+            let shutdown_signal = async {
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    // 优雅降级：SIGTERM handler 注册失败时仅监听 ctrl_c，
+                    // 避免容器环境下信号注册异常导致进程无法启动关闭流程
+                    match signal(SignalKind::terminate()) {
+                        Ok(mut sigterm) => {
+                            tokio::select! {
+                                _ = tokio::signal::ctrl_c() => {
+                                    tracing::info!("收到 SIGINT 信号");
+                                }
+                                _ = sigterm.recv() => {
+                                    tracing::info!("收到 SIGTERM 信号");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("SIGTERM handler 注册失败，仅监听 SIGINT: {}", e);
+                            tokio::signal::ctrl_c().await.ok();
+                            tracing::info!("收到 SIGINT 信号");
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    tokio::signal::ctrl_c().await.ok();
+                    tracing::info!("收到 Ctrl+C 信号");
+                }
+            };
+            shutdown_signal.await;
+            tracing::info!("正在清理运行中的推理任务...");
+
+            // abort 所有运行中的推理任务
+            let mut tasks = app_state_for_shutdown.running_tasks.write().await;
+            let mut txs = app_state_for_shutdown.session_event_txs.write().await;
+            for (sid, handle) in tasks.drain() {
+                if let Some(tx) = txs.get(&sid) {
+                    // R17-DEEP-008: 记录 send 错误便于诊断
+                    if let Err(e) = tx.try_send(crate::types::SseEvent::Error {
+                        message: "服务器正在关闭".to_string(),
+                    }) {
+                        tracing::debug!("关闭时发送 SSE 事件失败 (session={}): {}", sid, e);
+                    }
+                }
+                handle.abort();
+                tracing::info!("已中止会话 {} 的推理任务", sid);
+            }
+            txs.clear();
+        })
+        .await?;
+
+    Ok(())
+}
+
+/// 健康检查接口
+async fn health_check() -> &'static str {
+    "SinoCode Server is running"
+}
+
+/// 版本信息接口
+async fn get_version() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "name": "sinocode-server",
+        "version": env!("CARGO_PKG_VERSION"),
+        "status": "running"
+    }))
+}
+
+/// 创建 Axum 应用路由
+///
+/// 将路由构建逻辑提取为独立函数，便于测试。
+fn create_app(state: AppState) -> Router {
+    // ── CORS 配置 ──
+    // 仅允许本地源（localhost/127.0.0.1/tauri），防止恶意网站通过浏览器发起跨域请求
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(is_allowed_origin))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::AUTHORIZATION,
+            // P1-3：协议协商头与 SSE 断线重连头
+            axum::http::HeaderName::from_static("x-protocol-version"),
+            axum::http::HeaderName::from_static("last-event-id"),
+        ])
+        // P1-3：浏览器客户端需读取协商/弃用提示响应头
+        .expose_headers([
+            protocol::PROTOCOL_HEADER.clone(),
+            protocol::PROTOCOL_DEPRECATED_HEADER.clone(),
+        ]);
+
+    Router::new()
+        // 健康检查和版本
+        .route("/api/health", get(health_check))
+        .route("/api/version", get(get_version))
+        // 会话管理
+        .route("/api/sessions", post(handlers::session::create_session))
+        .route("/api/sessions", get(handlers::session::list_sessions))
+        .route("/api/sessions/{id}", get(handlers::session::get_session))
+        .route(
+            "/api/sessions/{id}",
+            delete(handlers::session::delete_session),
+        )
+        // 对话
+        .route("/api/sessions/{id}/chat", post(handlers::chat::chat))
+        .route(
+            "/api/sessions/{id}/cancel",
+            post(handlers::chat::cancel_chat),
+        )
+        .route(
+            "/api/sessions/{id}/messages",
+            get(handlers::chat::get_messages),
+        )
+        // 配置
+        .route("/api/config", get(handlers::config::get_config))
+        .route("/api/config", put(handlers::config::update_config))
+        .route("/api/config/init", post(handlers::config::init_config))
+        // 工具
+        .route("/api/tools", get(handlers::tools::list_tools))
+        .route(
+            "/api/tools/{name}/execute",
+            post(handlers::tools::execute_tool),
+        )
+        // 文件操作
+        .route(
+            "/api/files/tree",
+            get(handlers::files::get_file_tree).post(handlers::files::get_file_tree_post),
+        )
+        .route("/api/files/read", get(handlers::files::read_file))
+        .route("/api/files/write", post(handlers::files::write_file))
+        .route("/api/files/edit", post(handlers::files::edit_file))
+        // 模型
+        .route("/api/models", get(handlers::models::list_models))
+        .route("/api/models/switch", post(handlers::models::switch_model))
+        // P1-1：动态模型目录刷新
+        .route(
+            "/api/models/refresh",
+            post(handlers::models::refresh_models),
+        )
+        // P1-3：协议握手 + 多客户端会话事件
+        .route("/api/protocol/hello", post(protocol::hello))
+        .route(
+            "/api/sessions/{id}/events",
+            get(handlers::session::session_events),
+        )
+        .route(
+            "/api/sessions/{id}/attachments/{attachment_id}",
+            delete(handlers::session::detach_attachment),
+        )
+        .layer(cors)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        // P1-3：协议协商（legacy 宽松 / v1 严格 / 越界 426）
+        .layer(middleware::from_fn(protocol::protocol_middleware))
+        .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
+        .with_state(state)
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    /// 服务配置（用于测试）
+    #[derive(Debug, Clone)]
+    struct ServerConfig {
+        pub host: String,
+        pub port: u16,
+    }
+
+    /// 创建测试用的 AppState
+    fn make_test_state() -> AppState {
+        let config = sinocode_core::SinoCodeConfig::default();
+        let session_store = sinocode_core::SessionStore::default_path().unwrap();
+        let router = sinocode_models::router::ModelRouter::new();
+        let registry = std::sync::Arc::new(sinocode_tools::registry::ToolRegistry::default());
+        let tool_context = sinocode_tools::types::ToolContext {
+            working_dir: ".".to_string(),
+            plan_mode: std::sync::Arc::new(std::sync::RwLock::new(false)),
+            skip_approval: false,
+            permission_mode: std::sync::Arc::new(std::sync::RwLock::new("recommended".to_string())),
+            timeout_ms: 30_000,
+            max_file_read_size: 10 * 1024 * 1024,
+            command_timeout_secs: 120,
+            command_idle_timeout_secs: std::sync::Arc::new(std::sync::RwLock::new(180)),
+            os_sandbox_config: None,
+            checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
+            session_history_searcher: None,
+            skill_loader: None,
+            output_callback: Arc::new(std::sync::RwLock::new(None)),
+            allowed_commands: None,
+            allowed_commands_override: Arc::new(std::sync::RwLock::new(None)),
+            session_allowed_commands: std::sync::Arc::new(std::sync::RwLock::new(
+                std::collections::HashSet::new(),
+            )),
+            tool_timeouts: Default::default(),
+            permission_rules: Default::default(),
+            protected_files: Default::default(),
+            runtime_overrides: Default::default(),
+            // v1.0.437：调用方工具白名单（子代理隔离用，默认不限制）
+            caller_tool_allowlist: Default::default(),
+            // v1.0.437：路径白名单（用户逐条确认，默认空）
+            path_allowlist: Default::default(),
+            current_tool_name: Default::default(),
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            stdin_request_tx: None,
+            file_fingerprints: Default::default(),
+        };
+        let executor = std::sync::Arc::new(sinocode_tools::executor::ToolExecutor::new(
+            registry,
+            tool_context,
+        ));
+        let plugin_runtime =
+            sinocode_plugins::runtime::PluginRuntime::empty(std::path::PathBuf::from("."));
+        let sandbox_config = sinocode_sandbox::config::SandboxConfig::default();
+        let sandbox_guard = sinocode_sandbox::guard::SandboxGuard::new(sandbox_config);
+
+        AppState {
+            config: std::sync::Arc::new(tokio::sync::RwLock::new(config)),
+            session_store: std::sync::Arc::new(session_store),
+            router: std::sync::Arc::new(tokio::sync::RwLock::new(router)),
+            executor,
+            plugin_runtime: std::sync::Arc::new(tokio::sync::RwLock::new(plugin_runtime)),
+            sandbox_guard: std::sync::Arc::new(tokio::sync::RwLock::new(sandbox_guard)),
+            server_api_key: None,
+            running_tasks: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            session_event_txs: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            session_save_locks: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            event_router: std::sync::Arc::new(SessionEventRouter::new()),
+        }
+    }
+
+    #[test]
+    fn test_server_config() {
+        let config = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        };
+        assert_eq!(config.host, "127.0.0.1");
+        assert_eq!(config.port, 0);
+    }
+
+    #[tokio::test]
+    async fn test_health_check_handler() {
+        let app = create_app(make_test_state());
+
+        let request = Request::builder()
+            .uri("/api/health")
+            .method("GET")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
+        assert_eq!(body_str, "SinoCode Server is running");
+    }
+
+    #[tokio::test]
+    async fn test_version_handler() {
+        let app = create_app(make_test_state());
+
+        let request = Request::builder()
+            .uri("/api/version")
+            .method("GET")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["name"], "sinocode-server");
+        assert_eq!(body["status"], "running");
+    }
+
+    #[tokio::test]
+    async fn test_app_state_default() {
+        let state = make_test_state();
+        assert!(state.server_api_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_create_app_returns_router() {
+        let app = create_app(make_test_state());
+        // 验证路由存在：向健康检查发送请求
+        let request = Request::builder()
+            .uri("/api/health")
+            .method("GET")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        // 如果路由正确配置，应该返回 200
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    /// P1-1：无已注册 provider 时刷新目录返回 200 + 空数组（不报错）
+    #[tokio::test]
+    async fn test_p1_1_refresh_models_empty_router() {
+        let app = create_app(make_test_state());
+
+        let request = Request::builder()
+            .uri("/api/models/refresh")
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body, serde_json::json!([]));
+    }
+
+    /// P1-1：刷新未注册 provider 返回 400 INVALID_PROVIDER
+    #[tokio::test]
+    async fn test_p1_1_refresh_models_unknown_provider_rejected() {
+        let app = create_app(make_test_state());
+
+        let request = Request::builder()
+            .uri("/api/models/refresh")
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"provider":"ghost"}"#))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["code"], "INVALID_PROVIDER");
+    }
+
+    /// P1-1：模型存在性校验走 is_model_known 口径（静态 available_models
+    /// 与 default_model 均算已知；旧实现只认 available_models）
+    #[tokio::test]
+    async fn test_p1_1_validate_model_exists_uses_known_set() {
+        use sinocode_models::provider::{OpenAiProvider, ProviderConfig};
+
+        let mut config = ProviderConfig::openai("test-key");
+        config.available_models = vec!["static-model".to_string()];
+        config.default_model = "default-only-model".to_string();
+        let provider = OpenAiProvider::new(config).expect("OpenAiProvider 构造");
+
+        let mut router = sinocode_models::router::ModelRouter::new();
+        router.add_provider("openai", Arc::new(provider), None);
+
+        assert!(
+            handlers::models::validate_model_exists(&router, "static-model").is_ok(),
+            "available_models 中的静态模型应通过校验"
+        );
+        assert!(
+            handlers::models::validate_model_exists(&router, "default-only-model").is_ok(),
+            "is_model_available 口径包含 default_model"
+        );
+        assert!(
+            handlers::models::validate_model_exists(&router, "unknown-model").is_err(),
+            "未知模型必须被拒"
+        );
+    }
+
+    // ==================================================================
+    // P1-3：协议握手 / 严格请求体 / 426
+    // ==================================================================
+
+    async fn read_json(response: axum::http::Response<axum::body::Body>) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn json_request(uri: &str, body: &str, headers: &[(&str, &str)]) -> Request<Body> {
+        let mut builder = Request::builder()
+            .uri(uri)
+            .method("POST")
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
+    }
+
+    /// 测试 1：hello 成功返回版本区间与特性
+    #[tokio::test]
+    async fn test_p1_3_hello_success() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/protocol/hello",
+            r#"{"client_name":"sinocode-cli","client_version":"1.0.397","protocol_version":1}"#,
+            &[],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json(response).await;
+        assert_eq!(body["protocol_version"], 1);
+        assert_eq!(body["min_protocol_version"], 1);
+        assert_eq!(body["server_version"], env!("CARGO_PKG_VERSION"));
+        let features = body["features"].as_array().unwrap();
+        assert!(features.iter().any(|f| f == "session-events"));
+        assert!(features.iter().any(|f| f == "models-refresh"));
+    }
+
+    /// 测试 1：protocol_version=99（超上限）→ 426
+    #[tokio::test]
+    async fn test_p1_3_hello_version_too_new_426() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/protocol/hello",
+            r#"{"client_name":"x","client_version":"9","protocol_version":99}"#,
+            &[],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        let body = read_json(response).await;
+        assert_eq!(body["error"], "protocol_version_unsupported");
+        assert_eq!(body["supported"]["min"], 1);
+        assert_eq!(body["supported"]["current"], 1);
+    }
+
+    /// 测试 1：protocol_version=0（低于 MIN）→ 426
+    #[tokio::test]
+    async fn test_p1_3_hello_version_too_old_426() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/protocol/hello",
+            r#"{"client_name":"ancient","client_version":"0.1","protocol_version":0}"#,
+            &[],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        let body = read_json(response).await;
+        assert_eq!(body["error"], "protocol_version_unsupported");
+        assert_eq!(body["supported"]["min"], 1);
+    }
+
+    /// hello DTO 自身 deny_unknown_fields：未知字段被拒
+    /// （axum 0.8 对 JSON 反序列化错误返回 422，语义即拒绝，不进入 handler）
+    #[tokio::test]
+    async fn test_p1_3_hello_rejects_unknown_field() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/protocol/hello",
+            r#"{"client_name":"x","client_version":"1","protocol_version":1,"surprise":true}"#,
+            &[],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert!(
+            response.status().is_client_error(),
+            "hello 未知字段必须被 4xx 拒绝，实际: {}",
+            response.status()
+        );
+    }
+
+    /// 测试 2：legacy（无握手头）请求体带未知字段 → 200（宽松），
+    /// 响应头回提示
+    #[tokio::test]
+    async fn test_p1_3_legacy_unknown_field_allowed_with_hint_headers() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/models/refresh",
+            r#"{"force":false,"bogus_extra":123}"#,
+            &[],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-protocol-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-protocol-deprecated")
+                .and_then(|v| v.to_str().ok()),
+            Some("missing-handshake")
+        );
+    }
+
+    /// 测试 2：v1（带头）请求体顶层未知字段 → 400 且错误体含字段名
+    #[tokio::test]
+    async fn test_p1_3_v1_unknown_field_rejected() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/models/refresh",
+            r#"{"force":false,"bogus_extra":123}"#,
+            &[("x-protocol-version", "1")],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(response).await;
+        assert_eq!(body["error"], "unknown_field");
+        assert_eq!(body["field"], "bogus_extra");
+    }
+
+    /// v1 合法请求体正常处理（严格模式不误伤已知字段）
+    #[tokio::test]
+    async fn test_p1_3_v1_known_fields_pass() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/models/refresh",
+            r#"{"force":true}"#,
+            &[("x-protocol-version", "1")],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// 后续请求头版本越界（99）→ 426 结构化错误
+    #[tokio::test]
+    async fn test_p1_3_request_header_version_out_of_range_426() {
+        let app = create_app(make_test_state());
+        let request = json_request(
+            "/api/models/refresh",
+            r#"{}"#,
+            &[("x-protocol-version", "99")],
+        );
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        let body = read_json(response).await;
+        assert_eq!(body["error"], "protocol_version_unsupported");
+    }
+
+    /// 测试 6：attach 不存在的会话 → 404（SSE 建立前校验）
+    #[tokio::test]
+    async fn test_p1_3_attach_nonexistent_session_404() {
+        let app = create_app(make_test_state());
+        let request = Request::builder()
+            .uri("/api/sessions/no-such-session-p1-3/events")
+            .method("GET")
+            .header("accept", "text/event-stream")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// 测试 6：DELETE attachment 幂等（不存在也 200，existed=false）
+    #[tokio::test]
+    async fn test_p1_3_detach_attachment_idempotent() {
+        let app = create_app(make_test_state());
+        let request = Request::builder()
+            .uri("/api/sessions/any/attachments/ghost")
+            .method("DELETE")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json(response).await;
+        assert_eq!(body["success"], true);
+        assert_eq!(body["existed"], false);
+    }
+}

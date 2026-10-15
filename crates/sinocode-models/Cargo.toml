@@ -1,0 +1,63 @@
+[package]
+name = "sinocode-models"
+version = "1.0.0"
+edition = "2021"
+description = "SinoCode 模型抽象层：多模型统一接口、OpenAI/Anthropic/本地模型适配器"
+authors = ["SinoCode Team"]
+license = "Apache-2.0"
+repository = "https://github.com/sinocode-community/sinocode"
+
+[dependencies]
+# 异步运行时
+tokio = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+tokio-util = "0.7"
+
+# HTTP 客户端
+reqwest = { workspace = true }
+
+# 字节处理
+bytes = { workspace = true }
+
+# 序列化
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# 正则表达式
+regex = { workspace = true }
+
+# 错误处理
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+
+# 日志
+tracing = { workspace = true }
+
+# 时间
+chrono = { workspace = true }
+
+# 哈希计算（AWS SigV4 签名）
+sha2 = { workspace = true }
+hmac = "0.12"
+hex = "0.4"
+
+# 目录路径
+dirs = { workspace = true }
+
+# ONNX 推理运行时（本地 Embedding）
+tract-onnx = { workspace = true, optional = true }
+# HuggingFace Tokenizer
+tokenizers = { workspace = true, features = ["http"], optional = true }
+
+# 内部依赖
+# 注意：sinocode-models 不应依赖 sinocode-tools，否则会形成循环依赖
+
+[features]
+default = []
+onnx-embedding = ["dep:tract-onnx", "dep:tokenizers"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+pretty_assertions = { workspace = true }
+tempfile = { workspace = true }

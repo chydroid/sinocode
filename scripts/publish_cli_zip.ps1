@@ -1,14 +1,14 @@
 param(
   [string]$Tag = "v1.0.166",
   [string]$Version = "1.0.166",
-  [string]$ZipName = "CnCoder_CLI_1.0.166_x64.zip"
+  [string]$ZipName = "SinoCode_CLI_1.0.166_x64.zip"
 )
 $ErrorActionPreference = "Stop"
 $token = (Get-Content C:\Users\CHY\.gitee_token -Raw).Trim()
 $headers = @{ Authorization = "token $token" }
 $owner = "chydroid"
-$repo = "cncoder"
-$repoRoot = "E:\develop\cncoder"
+$repo = "sinocode"
+$repoRoot = "E:\develop\sinocode"
 
 $zipPath = Join-Path $repoRoot "target\release\$ZipName"
 if (-not (Test-Path $zipPath)) { Write-Error "未找到: $zipPath"; exit 1 }
@@ -17,14 +17,14 @@ Write-Output ("CLI zip: {0} ({1} bytes)" -f $zipPath, $size)
 
 $changelog = [System.IO.File]::ReadAllText((Join-Path $repoRoot "CHANGELOG.md"), [System.Text.Encoding]::UTF8)
 $match = [regex]::Match($changelog, "(?s)## \[(?:GUI & CLI |GUI )?$Version\].*?(?=\n## \[|\z)")
-$body = if ($match.Success) { $match.Value.TrimEnd("`r", "`n") } else { "CnCoder v$Version" }
+$body = if ($match.Success) { $match.Value.TrimEnd("`r", "`n") } else { "SinoCode v$Version" }
 
 # 创建或更新 release
 $existing = $null
 try { $existing = Invoke-RestMethod -Method Get -Uri "https://gitee.com/api/v5/repos/$owner/$repo/releases/tags/$Tag" -Headers $headers } catch { $existing = $null }
 $payload = @{
   tag_name = $Tag
-  name = "CnCoder v$Version"
+  name = "SinoCode v$Version"
   body = $body
   target_commitish = "master"
   draft = $false
@@ -50,7 +50,7 @@ Write-Output ("release id={0} tag={1}" -f $rid, $release.tag_name)
 # 与 publish_gitee.ps1 的 JSON POST 406 同源（.NET 栈指纹被拦）；改用系统 curl.exe。
 $old = $release.assets | Where-Object { $_.name -eq $ZipName }
 if ($old) {
-  $delLog = Join-Path $env:TEMP "cncoder_del_asset.log"
+  $delLog = Join-Path $env:TEMP "sinocode_del_asset.log"
   $http = & curl.exe -sS -o "$delLog" -w "%{http_code}" -X Delete -H "Authorization: token $token" -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)" "https://gitee.com/api/v5/repos/$owner/$repo/releases/$rid/attach_files/$($old.id)"
   if ("$http" -match "20[04]") { Write-Output "已删除旧资产 $($old.id) (HTTP $http)" } else { Write-Output "删除旧资产失败: HTTP $http" }
   Remove-Item $delLog -Force -ErrorAction SilentlyContinue

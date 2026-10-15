@@ -214,7 +214,7 @@ export function sessionToHtml(title: string, items: ChatDisplayItem[]): string {
 <div class="wrap">
 <h1>${safeTitle}</h1>
 ${body}
-<footer>由 CnCoder 会话导出</footer>
+<footer>由 SinoCode 会话导出</footer>
 </div>
 </body>
 </html>`;

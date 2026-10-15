@@ -1,7 +1,7 @@
 # MCP OAuth 价值/成本评估（2026-10-02）
 
 > 结论先行：**当前不值得做。** 用户举的两个未来用例（浏览器测试、网络搜索）**都不需要 MCP OAuth**。
-> 数据来源：`crates/cncoder-tools/src/mcp.rs`、`registry.rs`、`on_demand_mcp.rs`、
+> 数据来源：`crates/sinocode-tools/src/mcp.rs`、`registry.rs`、`on_demand_mcp.rs`、
 > `gui/src-tauri/src/plugin_catalog.rs` 及 Pi `packages/coding-agent/src/extensions/mcp/`。
 
 ---
@@ -23,7 +23,7 @@ MCP 服务器按传输与认证分两类，**这是判断价值的关键分界�
 
 ### 2.1 网络搜索 —— **连 MCP 都不需要**
 
-CnCoder **已内置**网络工具，注册表里就有（`registry.rs:700` / `:719`）：
+SinoCode **已内置**网络工具，注册表里就有（`registry.rs:700` / `:719`）：
 
 ```
 web_search
@@ -34,7 +34,7 @@ web_fetch
 
 ### 2.2 浏览器测试 —— 用 MCP，但**是 stdio，不需要 OAuth**
 
-CnCoder 没有原生浏览器工具，浏览器能力明确走 MCP——注册表里对 Playwright 做了特判
+SinoCode 没有原生浏览器工具，浏览器能力明确走 MCP——注册表里对 Playwright 做了特判
 （`registry.rs:330-331`）：
 
 ```rust
@@ -51,7 +51,7 @@ if server.contains("playwright") {
 ## 3. 那 OAuth 到底服务谁？—— 远程 SaaS MCP
 
 只有当用户想接 **Linear / Sentry / GitHub / Notion 这类远程 MCP** 时才需要。
-这部分能力 CnCoder 现在到哪一步了：
+这部分能力 SinoCode 现在到哪一步了：
 
 | 能力 | 现状 | 证据 |
 |---|---|---|
@@ -65,7 +65,7 @@ if server.contains("playwright") {
 **即**：远程 MCP **能连**，但用户必须自己想办法搞到 token 并手工填进 headers。
 对 Linear/Sentry 这类 token 会过期的服务，几个月后必然要重填一次。
 
-> 注：`cncoder-models/src/auth.rs` 已有 OAuth 工程能力（模型提供商登录用），
+> 注：`sinocode-models/src/auth.rs` 已有 OAuth 工程能力（模型提供商登录用），
 > **说明项目不缺 OAuth 经验，缺的是 MCP 场景的 PKCE / 动态客户端注册 / 浏览器回调这一套**。
 
 ---
@@ -92,7 +92,7 @@ Pi 侧实现规模（`packages/coding-agent/src/extensions/mcp/`）：
 - `authServerMetadataUrl` + RFC 9207 `iss` 校验（Pi d850edee9）
 - GUI 侧的登录入口与状态展示
 
-CnCoder 侧还要额外做：Tauri 命令、设置面板、前端状态、凭证文件权限。
+SinoCode 侧还要额外做：Tauri 命令、设置面板、前端状态、凭证文件权限。
 
 **保守估计 1,500–2,500 行改动**，且集中在「安全敏感 + 无测试先例」的区域。
 
@@ -106,7 +106,7 @@ CnCoder 侧还要额外做：Tauri 命令、设置面板、前端状态、凭证
 | 触发条件 | 仅当用户要接**远程 SaaS MCP** 时 |
 | 缺失的严重性 | 中。用户可手工填 token 绕过，只是会过期 |
 | 是否有替代方案 | **有**：① 手工 Bearer header（已支持）；② 让模型提供商 token 当 bearer（Pi 的 `"auth": {"provider": …}`）；③ 等该 MCP 提供长期 token |
-| 实施风险 | 高。认证/凭证是安全敏感区，CnCoder 无先例、无一致性测试套件 |
+| 实施风险 | 高。认证/凭证是安全敏感区，SinoCode 无先例、无一致性测试套件 |
 | 机会成本 | 高。同样工时投在 §3 死代码接线 / `step_execute` 补漏上，收益更确定 |
 
 ---

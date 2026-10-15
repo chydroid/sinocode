@@ -1,8 +1,8 @@
 [package]
-name = "cncoder-gui"
+name = "sinocode-gui"
 version.workspace = true
 edition.workspace = true
-description = "CnCoder GUI - Tauri 桌面应用"
+description = "SinoCode GUI - Tauri 桌面应用"
 
 [package.metadata]
 # Tauri 需要此节来识别前端配置
@@ -14,7 +14,7 @@ description = "CnCoder GUI - Tauri 桌面应用"
 # 且 Windows 桌面 Tauri 产物是 exe（无导出表），根本不需要 cdylib
 # （cdylib 仅移动端 iOS/Android 需要，本项目无任何 JNI/objc ABI 依赖）。
 # staticlib 保留（历史上可能被外部引用，无害）。
-name = "cncoder_gui_lib"
+name = "sinocode_gui_lib"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
@@ -33,11 +33,11 @@ dotenvy = "0.15"
 chrono = { workspace = true }
 futures = { workspace = true }
 uuid = { workspace = true }
-cncoder-core = { workspace = true }
-cncoder-models = { workspace = true }
-cncoder-tools = { workspace = true }
-cncoder-sandbox = { workspace = true }
-cncoder-plugins = { workspace = true }
+sinocode-core = { workspace = true }
+sinocode-models = { workspace = true }
+sinocode-tools = { workspace = true }
+sinocode-sandbox = { workspace = true }
+sinocode-plugins = { workspace = true }
 notify = { workspace = true }
 dirs = { workspace = true }
 encoding_rs = "0.8"
@@ -51,7 +51,7 @@ larksuite-oapi-sdk-rs = { workspace = true }
 dirs-next = "2.0.0"
 
 # Windows 平台：为 toast 通知显式设置进程 AppUserModelID（AUMID）
-# 复用 cncoder-tools 已引入的同一 windows 版本，避免额外拉取
+# 复用 sinocode-tools 已引入的同一 windows 版本，避免额外拉取
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 

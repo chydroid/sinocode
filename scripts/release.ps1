@@ -1,5 +1,5 @@
 # =============================================================================
-# CnCoder 一键打包上传：scripts/release.ps1
+# SinoCode 一键打包上传：scripts/release.ps1
 #
 # 用法：
 #   pwsh scripts/release.ps1                 # 版本自动：CHANGELOG 顶部新版本，否则最新 tag +1
@@ -48,9 +48,9 @@ if ($PSVersionTable.PSVersion.Major -lt 7) { Die "必须用 PowerShell 7+（pwsh
 $repoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $repoRoot
 $tokenFile = "C:\Users\CHY\.gitee_token"
-$owner = "chydroid"; $repo = "cncoder"
+$owner = "chydroid"; $repo = "sinocode"
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$workDir = Join-Path $env:TEMP "cncoder_release_$stamp"
+$workDir = Join-Path $env:TEMP "sinocode_release_$stamp"
 
 function Inv-Git { param([Parameter(ValueFromRemainingArguments = $true)][string[]]$GitArgs)
   # git 正常输出也走 stderr；Stop 策略下 2>&1 会把 stderr 行当终止错误，临时切 Continue
@@ -165,11 +165,11 @@ if (-not [regex]::IsMatch($changelog, "(?m)^##\s*\[(?:CLI/GUI\s+)?$([regex]::Esc
   Die "CHANGELOG.md 缺少 $Version 段。请在顶部插入，例如：`n## [$Version] — $(Get-Date -Format 'yyyy-MM-dd')`n`n### Summary of changes`n`n- ..."
 }
 
-$exeName = "CnCoder_${Version}_x64-setup.exe"
-$zipName = "CnCoder_CLI_${Version}_x64.zip"
+$exeName = "SinoCode_${Version}_x64-setup.exe"
+$zipName = "SinoCode_CLI_${Version}_x64.zip"
 $exePath = Join-Path $repoRoot "target\release\bundle\nsis\$exeName"
 $zipPath = Join-Path $repoRoot $zipName
-$cliExe  = Join-Path $repoRoot "target\release\cncoder.exe"
+$cliExe  = Join-Path $repoRoot "target\release\sinocode.exe"
 
 Write-Host ""
 Write-Host "发布计划：" -ForegroundColor Yellow
@@ -255,7 +255,7 @@ else {
   # ── 4. 质量门 ─────────────────────────────────────────────────────────────
   if (-not $SkipTests) {
     Step "质量门 1/2：cargo test --workspace"
-    $testLog = Join-Path $env:TEMP "cncoder_${Version}_tests_$stamp.log"
+    $testLog = Join-Path $env:TEMP "sinocode_${Version}_tests_$stamp.log"
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try {
       & cargo test --workspace 2>&1 | Tee-Object -FilePath $testLog | Out-Null
@@ -270,7 +270,7 @@ else {
         Write-Warning "全套测试仅命中已知 flaky：$flaky，单独重跑一次"
         $ErrorActionPreference = 'Continue'
         try {
-          & cargo test -p cncoder-tools --lib $flaky 2>&1 | Select-Object -Last 6
+          & cargo test -p sinocode-tools --lib $flaky 2>&1 | Select-Object -Last 6
           $flakyCode = $LASTEXITCODE
         } finally { $ErrorActionPreference = $prevEap }
         if ($flakyCode -ne 0) { Die "flaky 用例重跑仍失败，见 $testLog" }
@@ -284,10 +284,10 @@ else {
 
   if (-not $SkipClippy) {
     Step "质量门 2/2：clippy（tools/core/gui --all-targets）"
-    $clippyLog = Join-Path $env:TEMP "cncoder_${Version}_clippy_$stamp.log"
+    $clippyLog = Join-Path $env:TEMP "sinocode_${Version}_clippy_$stamp.log"
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try {
-      & cargo clippy -p cncoder-tools -p cncoder-core -p cncoder-gui --all-targets 2>&1 |
+      & cargo clippy -p sinocode-tools -p sinocode-core -p sinocode-gui --all-targets 2>&1 |
         Tee-Object -FilePath $clippyLog | Out-Null
       $clippyCode = $LASTEXITCODE
     } finally { $ErrorActionPreference = $prevEap }
@@ -314,12 +314,12 @@ else {
   }
   if (-not (Test-Path $cliExe)) { Die "缺少 $cliExe" }
   $exeVer = (& $cliExe --version).Trim()
-  if ($exeVer -ne "cncoder $Version") { Die "cncoder.exe --version = '$exeVer' ≠ cncoder $Version（用 -SkipBuild 复用旧产物时请先重新构建）" }
+  if ($exeVer -ne "sinocode $Version") { Die "sinocode.exe --version = '$exeVer' ≠ sinocode $Version（用 -SkipBuild 复用旧产物时请先重新构建）" }
 
-  # CLI zip：cncoder.exe + bin/rg.exe（rg 优先取 release 产物，回退仓库 resources）
+  # CLI zip：sinocode.exe + bin/rg.exe（rg 优先取 release 产物，回退仓库 resources）
   Step "打包 CLI zip"
   New-Item -ItemType Directory -Force -Path (Join-Path $workDir "bin") | Out-Null
-  Copy-Item $cliExe (Join-Path $workDir "cncoder.exe") -Force
+  Copy-Item $cliExe (Join-Path $workDir "sinocode.exe") -Force
   $rgCandidates = @(
     (Join-Path $repoRoot "target\release\resources\bin\rg.exe"),
     (Join-Path $repoRoot "resources\bin\rg.exe")
@@ -329,12 +329,12 @@ else {
   if ((Get-Item $rg).Length -lt 1MB) { Die "rg.exe 体积异常（$rg 仅 $((Get-Item $rg).Length) 字节），疑似拷错" }
   Copy-Item $rg (Join-Path $workDir "bin\rg.exe") -Force
   if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-  Compress-Archive -Path (Join-Path $workDir "cncoder.exe"), (Join-Path $workDir "bin") -DestinationPath $zipPath
+  Compress-Archive -Path (Join-Path $workDir "sinocode.exe"), (Join-Path $workDir "bin") -DestinationPath $zipPath
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $zipCheck = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
   $zipEntries = @($zipCheck.Entries | ForEach-Object FullName | Sort-Object)
   $zipCheck.Dispose()
-  $expected = @("bin/rg.exe", "cncoder.exe")
+  $expected = @("bin/rg.exe", "sinocode.exe")
   $diff = Compare-Object $zipEntries $expected
   if ($diff) { Die "zip 内容异常：$($zipEntries -join ', ')" }
   Ok $zipName
@@ -515,19 +515,19 @@ if (-not $SkipUpload) {
     # release 页面正文只剩 ASCII 兜底。
     "(?ms)^##\s*\[(?:CLI/GUI\s+)?$([regex]::Escape($Version))\].*?(?=(?m)^##\s*\[|\z)"
   )
-  $releaseBody = if ($bodyMatch.Success) { $bodyMatch.Value.TrimEnd() } else { "CnCoder v$Version" }
+  $releaseBody = if ($bodyMatch.Success) { $bodyMatch.Value.TrimEnd() } else { "SinoCode v$Version" }
 
   $release = Get-Release
   if ($release -and $release.id) {
     Write-Host "release 已存在 id=$($release.id)，更新 body"
   } else {
-    $payload = @{ tag_name = "v$Version"; name = "CnCoder v$Version"; body = $releaseBody;
+    $payload = @{ tag_name = "v$Version"; name = "SinoCode v$Version"; body = $releaseBody;
                  target_commitish = $Branch; draft = $false; prerelease = $false }
     $r1 = Send-Json -Method Post -Uri $api -Payload $payload
     if (-not $r1.Ok) {
       # 中文 body 被 ADAS 拦截时：最小 ASCII body 创建后再 PATCH
       Write-Warning "完整 body 创建失败，尝试最小 ASCII body 兜底"
-      $minimal = @{ tag_name = "v$Version"; name = "CnCoder v$Version"; body = "CnCoder v$Version";
+      $minimal = @{ tag_name = "v$Version"; name = "SinoCode v$Version"; body = "SinoCode v$Version";
                      target_commitish = $Branch; draft = $false; prerelease = $false }
       $r1 = Send-Json -Method Post -Uri $api -Payload $minimal
       if (-not $r1.Ok) { Die "创建 release 失败：$($r1.Body)" }
@@ -539,7 +539,7 @@ if (-not $SkipUpload) {
   $rid = [string]$release.id
 
   $patch = Send-Json -Method Patch -Uri "$api/$rid" -Payload @{
-    tag_name = "v$Version"; name = "CnCoder v$Version"; body = $releaseBody;
+    tag_name = "v$Version"; name = "SinoCode v$Version"; body = $releaseBody;
     target_commitish = $Branch; draft = $false; prerelease = $false
   }
   if ($patch.Ok) { Ok "release body 已同步 CHANGELOG" } else { Write-Warning "PATCH body 失败（不阻断上传）：$($patch.Body)" }

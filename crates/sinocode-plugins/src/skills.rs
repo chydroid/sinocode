@@ -1,0 +1,260 @@
+// =============================================================================
+// SinoCode Plugins - Skills 系统
+// =============================================================================
+// Skills 是按需加载的工作流知识。
+// 借鉴 Claude Code 的 Progressive Disclosure 设计：
+//   - SKILL.md: 描述符常驻上下文（精简为"何时使用我"）
+//   - supporting files: 完整内容按需加载
+//   - scripts: 确定性脚本，不依赖模型判断
+// =============================================================================
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Skill 元数据（常驻上下文，轻量级）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillMetadata {
+    /// Skill 名称（唯一标识）
+    pub name: String,
+
+    /// Skill 描述（精简为"何时使用我"）
+    pub description: String,
+
+    /// Skill 版本
+    #[serde(default = "default_version")]
+    pub version: String,
+
+    /// 是否禁止模型自动调用（有副作用的 Skill 应设为 true）
+    #[serde(default)]
+    pub disable_model_invocation: bool,
+
+    /// 分类标签
+    #[serde(default)]
+    pub tags: Vec<String>,
+
+    /// 作者
+    #[serde(default)]
+    pub author: Option<String>,
+
+    /// 触发条件（用户输入包含这些关键词时触发该 Skill）
+    #[serde(default)]
+    pub triggers: Vec<String>,
+
+    /// SKILL.md 文件路径（用于按需加载完整内容）
+    #[serde(skip)]
+    pub file_path: PathBuf,
+}
+
+/// 默认版本号
+fn default_version() -> String {
+    "1.0.0".to_string()
+}
+
+impl Default for SkillMetadata {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: String::new(),
+            version: default_version(),
+            disable_model_invocation: false,
+            tags: Vec::new(),
+            author: None,
+            triggers: Vec::new(),
+            file_path: PathBuf::new(),
+        }
+    }
+}
+
+/// Skill 完整内容（按需加载）
+#[derive(Debug, Clone)]
+pub struct SkillContent {
+    /// 元数据
+    pub metadata: SkillMetadata,
+    /// SKILL.md 正文内容（去除 front matter 后的部分）
+    pub body: String,
+}
+
+impl SkillContent {
+    /// 从文件加载完整技能内容
+    ///
+    /// 根据 metadata.file_path 读取 SKILL.md，解析 front matter 和正文。
+    pub fn load(metadata: &SkillMetadata) -> std::io::Result<Self> {
+        let content = std::fs::read_to_string(&metadata.file_path)?;
+        let (front_matter, body) = parse_front_matter(&content);
+
+        // 尝试从 front matter 解析元数据（覆盖传入的 metadata）
+        let mut loaded_metadata = metadata.clone();
+        if let Some(fm) = front_matter {
+            if let Ok(parsed) = serde_yaml::from_str::<SkillMetadataPartial>(&fm) {
+                if let Some(name) = parsed.name {
+                    loaded_metadata.name = name;
+                }
+                if let Some(description) = parsed.description {
+                    loaded_metadata.description = description;
+                }
+                if let Some(version) = parsed.version {
+                    loaded_metadata.version = version;
+                }
+                if let Some(disable) = parsed.disable_model_invocation {
+                    loaded_metadata.disable_model_invocation = disable;
+                }
+                if let Some(tags) = parsed.tags {
+                    loaded_metadata.tags = tags;
+                }
+                if let Some(author) = parsed.author {
+                    loaded_metadata.author = Some(author);
+                }
+                if let Some(triggers) = parsed.triggers {
+                    loaded_metadata.triggers = triggers;
+                }
+            }
+        }
+
+        Ok(Self {
+            metadata: loaded_metadata,
+            body,
+        })
+    }
+}
+
+/// YAML front matter 的部分解析结构（所有字段可选）
+///
+/// 用于按需加载时从 SKILL.md 重新解析元数据。
+#[derive(Debug, Clone, Deserialize)]
+struct SkillMetadataPartial {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    disable_model_invocation: Option<bool>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    triggers: Option<Vec<String>>,
+}
+
+/// 解析 YAML front matter 和正文
+///
+/// 返回 (front_matter, body)。
+/// front_matter 为 Some(String) 当且仅当内容以 `---` 开头。
+pub fn parse_front_matter(content: &str) -> (Option<String>, String) {
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with("---") {
+        return (None, content.to_string());
+    }
+
+    let rest = &trimmed[3..];
+    // 跳过开头的换行
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+    if let Some(end) = rest.find("\n---") {
+        let front_matter = rest[..end].trim().to_string();
+        // 跳过结束的 --- 和后续换行
+        let after = &rest[end + 4..];
+        let body = after.strip_prefix('\n').unwrap_or(after).to_string();
+        (Some(front_matter), body)
+    } else {
+        (None, content.to_string())
+    }
+}
+
+/// Skill 完整定义
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Skill {
+    /// 元数据
+    pub metadata: SkillMetadata,
+
+    /// SKILL.md 内容（工作流定义）
+    ///
+    /// 注意：按需加载模式下，此字段在初始加载时为空字符串，
+    /// 完整内容通过 `PluginRuntime::load_skill_content` 按需加载。
+    /// 测试代码或直接构造的 Skill 仍可设置此字段。
+    #[serde(default)]
+    pub content: String,
+
+    /// 支持文件路径列表
+    #[serde(default)]
+    pub supporting_files: Vec<String>,
+
+    /// 脚本路径列表
+    #[serde(default)]
+    pub scripts: Vec<String>,
+}
+
+impl Skill {
+    pub fn new(name: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            metadata: SkillMetadata {
+                name: name.into(),
+                description: description.into(),
+                ..Default::default()
+            },
+            content: String::new(),
+            supporting_files: Vec::new(),
+            scripts: Vec::new(),
+        }
+    }
+
+    pub fn with_content(mut self, content: impl Into<String>) -> Self {
+        self.content = content.into();
+        self
+    }
+}
+
+/// Skill 类型
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillType {
+    /// 检查清单型（质量门禁）
+    Checklist,
+    /// 工作流型（标准化操作）
+    Workflow,
+    /// 领域专家型（封装决策框架）
+    DomainExpert,
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_skill_metadata_default() {
+        let meta = SkillMetadata::default();
+        assert_eq!(meta.version, "1.0.0");
+        assert!(meta.triggers.is_empty());
+        assert!(meta.file_path.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn test_parse_front_matter_with_fm() {
+        let content = "---\nname: test\ndescription: Test skill\n---\n# Content\nBody text";
+        let (fm, body) = parse_front_matter(content);
+        assert!(fm.is_some());
+        assert!(fm.unwrap().contains("name: test"));
+        assert!(body.contains("# Content"));
+        assert!(body.contains("Body text"));
+    }
+
+    #[test]
+    fn test_parse_front_matter_without_fm() {
+        let content = "# No front matter\nJust content";
+        let (fm, body) = parse_front_matter(content);
+        assert!(fm.is_none());
+        assert!(body.contains("No front matter"));
+    }
+
+    #[test]
+    fn test_skill_new() {
+        let skill = Skill::new("test", "Test description");
+        assert_eq!(skill.metadata.name, "test");
+        assert_eq!(skill.metadata.description, "Test description");
+        assert!(skill.content.is_empty());
+    }
+}

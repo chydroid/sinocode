@@ -28,8 +28,8 @@ desktop.ini
 .env
 .env.*
 !.env.example
-# CnCoder runtime
-.cncoder/
+# SinoCode runtime
+.sinocode/
 .claude/
 # Logs
 *.log
@@ -43,7 +43,7 @@ cargo_build_log.txt
 clippy_output.txt
 npm_build_log.txt
 plan_doc_text.txt
-.cncoder_pi_docs*.txt
+.sinocode_pi_docs*.txt
 tauri_build_log*.txt
 tauri_verbose_log.txt
 tauri_final_build.txt
@@ -66,7 +66,7 @@ gui/e2e/real-summary*.png
 gui/e2e/real-summary*.spec.ts
 gui/e2e/summary-render*.png
 gui/e2e/summary-render*.spec.ts
-CnCoder_CLI_*.zip
+SinoCode_CLI_*.zip
 # 根目录误建的 node_modules（真实依赖在 gui/node_modules）
 /node_modules/
 # 已移至 nouse/ 的无用文件归档

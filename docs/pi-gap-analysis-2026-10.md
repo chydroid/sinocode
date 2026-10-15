@@ -1,7 +1,7 @@
 # Pi 对照差距研究报告（2026-10-02）
 
-> 对照对象：`E:\develop\cncoder-ref\pi` @ `7fbbd5f4a`（2026-10-01 22:10，Pi v1.0.0 发布周期）
-> 本项目：CnCoder @ `aca4a37`（**v1.0.414**）
+> 对照对象：`E:\develop\sinocode-ref\pi` @ `7fbbd5f4a`（2026-10-01 22:10，Pi v1.0.0 发布周期）
+> 本项目：SinoCode @ `aca4a37`（**v1.0.414**）
 > 方法：逐个模块读源码 + 全仓引用扫描，区分「真差距 / 伪差距 / 不适用」
 > 状态：**纯研究结论，未修改任何代码**
 >
@@ -13,15 +13,15 @@
 
 ## 0. 方法论与结论摘要
 
-Pi 是 TypeScript monorepo（13 个包，约 18 万行 TS），CnCoder 是 Rust workspace + Tauri GUI（8 个 crate，约 21 万行 Rust）。**两者不是同类竞品，不能"抄代码"，只能"取设计"**。
+Pi 是 TypeScript monorepo（13 个包，约 18 万行 TS），SinoCode 是 Rust workspace + Tauri GUI（8 个 crate，约 21 万行 Rust）。**两者不是同类竞品，不能"抄代码"，只能"取设计"**。
 
 本研究**否定了 5 个看起来像差距的假设**，也**发现了 1 个此前未被识别的系统性模式**。最重要的三条结论：
 
 | # | 结论 | 性质 |
 |---|---|---|
-| A | CnCoder 存在 **10 个零引用模块、合计 7,724 行死代码**，其中两个明确标注"借鉴 Pi"——移植了但没接线 | **系统性模式，此前未识别** |
+| A | SinoCode 存在 **10 个零引用模块、合计 7,724 行死代码**，其中两个明确标注"借鉴 Pi"——移植了但没接线 | **系统性模式，此前未识别** |
 | B | `agent.rs` 单文件 28,343 行、单个 `impl` 块 19,092 行；串行/并行工具路径是两份手工同步的代码，**已导致 4 个同一根因的 bug** | **架构级，最高维护风险** |
-| C | CnCoder 已有 `did you mean` 纠错机制，但**主拦截路径绕过了它**——模型实际拿到的是全量清单 | **具体、低风险、高收益** |
+| C | SinoCode 已有 `did you mean` 纠错机制，但**主拦截路径绕过了它**——模型实际拿到的是全量清单 | **具体、低风险、高收益** |
 
 ### 0.2 v1.0.414 已消化（不在本报告差距清单内）
 
@@ -46,17 +46,17 @@ Pi 是 TypeScript monorepo（13 个包，约 18 万行 TS），CnCoder 是 Rust 
 
 | 假设 | 实际情况 | 证据 |
 |---|---|---|
-| CnCoder 缺少工具输出双限（2000 行/50KB） | **完全等价**，且首行超限处理更优（在 UTF-8 边界内保留诊断信息，Pi 返回空） | `context.rs:5814-5818`、`:5846-5856`（注释明写"对标 Pi truncate.ts"） |
-| CnCoder 缺少上下文溢出的 provider 模式覆盖 | **已全量吸收**，连 Pi 的 `NON_OVERFLOW_PATTERNS`（Bedrock 限流误判排除）都在 | `overflow_detect.rs:80-180` vs `pi/packages/ai/src/utils/overflow.ts` |
-| CnCoder 缺少重试/熔断/退避 | **CnCoder 明显更强**：三级退避 + jitter + 三态熔断 + 工具冷却 + 模型降级切换；Pi 引擎级重试为零 | `agent.rs:609/18131-18185`、`circuit_breaker.rs:60-209`；Pi `agent-loop.ts:245-256` 遇错即停 |
-| CnCoder 缺少卡死/退化检测 | **CnCoder 明显更强**：5 层卡死守卫 + 4 类模型退化检测（各自独立恢复预算） | `agent.rs:8758-8910`、`:330-371`；Pi 无对应物 |
-| CnCoder 缺少崩溃恢复 | **已有等价能力**，且设计更清晰（显式区分"可安全重放/结果未知不可重放"） | `crash_recovery.rs:54-118`、`tool_intent_log.rs:27-135` |
+| SinoCode 缺少工具输出双限（2000 行/50KB） | **完全等价**，且首行超限处理更优（在 UTF-8 边界内保留诊断信息，Pi 返回空） | `context.rs:5814-5818`、`:5846-5856`（注释明写"对标 Pi truncate.ts"） |
+| SinoCode 缺少上下文溢出的 provider 模式覆盖 | **已全量吸收**，连 Pi 的 `NON_OVERFLOW_PATTERNS`（Bedrock 限流误判排除）都在 | `overflow_detect.rs:80-180` vs `pi/packages/ai/src/utils/overflow.ts` |
+| SinoCode 缺少重试/熔断/退避 | **SinoCode 明显更强**：三级退避 + jitter + 三态熔断 + 工具冷却 + 模型降级切换；Pi 引擎级重试为零 | `agent.rs:609/18131-18185`、`circuit_breaker.rs:60-209`；Pi `agent-loop.ts:245-256` 遇错即停 |
+| SinoCode 缺少卡死/退化检测 | **SinoCode 明显更强**：5 层卡死守卫 + 4 类模型退化检测（各自独立恢复预算） | `agent.rs:8758-8910`、`:330-371`；Pi 无对应物 |
+| SinoCode 缺少崩溃恢复 | **已有等价能力**，且设计更清晰（显式区分"可安全重放/结果未知不可重放"） | `crash_recovery.rs:54-118`、`tool_intent_log.rs:27-135` |
 
 **另有 3 项属"架构不适用"，应排除**：
 
-- Pi `bc2d8dc1c`（OpenAI grammar tool call 的 `ctc_*` id 修复）—— codemode 语法工具特有，CnCoder 无此功能
-- Pi `TaskScheduler` 并发任务调度 —— CnCoder 的 `scheduler.rs` 是 cron 定时器，两者不是同一层东西（范畴错误）
-- Pi `proxy.ts` SSE 代理 —— CnCoder 不走代理架构
+- Pi `bc2d8dc1c`（OpenAI grammar tool call 的 `ctc_*` id 修复）—— codemode 语法工具特有，SinoCode 无此功能
+- Pi `TaskScheduler` 并发任务调度 —— SinoCode 的 `scheduler.rs` 是 cron 定时器，两者不是同一层东西（范畴错误）
+- Pi `proxy.ts` SSE 代理 —— SinoCode 不走代理架构
 
 ---
 
@@ -68,19 +68,19 @@ Pi 是 TypeScript monorepo（13 个包，约 18 万行 TS），CnCoder 是 Rust 
 
 | 行数 | 模块 | 备注 |
 |---:|---|---|
-| 1,827 | `cncoder-core/plan_dag.rs` | |
-| 1,408 | `cncoder-core/telemetry.rs` | |
-| 1,275 | `cncoder-core/productivity.rs` | |
-| 1,059 | `cncoder-core/setup_hints.rs` | |
-| 560 | `cncoder-plugins/config_import.rs` | |
-| 409 | `cncoder-core/prompt_templates.rs` | **注释标注"借鉴 Pi harness/prompt-templates"** |
-| 399 | `cncoder-core/active_char_estimate.rs` | |
-| 378 | `cncoder-core/secret_input.rs` | |
-| 212 | `cncoder-core/file_mutation_queue.rs` | **注释标注"借鉴 Pi tools/file-mutation-queue.ts"** |
-| 197 | `cncoder-core/log_redact.rs` | |
+| 1,827 | `sinocode-core/plan_dag.rs` | |
+| 1,408 | `sinocode-core/telemetry.rs` | |
+| 1,275 | `sinocode-core/productivity.rs` | |
+| 1,059 | `sinocode-core/setup_hints.rs` | |
+| 560 | `sinocode-plugins/config_import.rs` | |
+| 409 | `sinocode-core/prompt_templates.rs` | **注释标注"借鉴 Pi harness/prompt-templates"** |
+| 399 | `sinocode-core/active_char_estimate.rs` | |
+| 378 | `sinocode-core/secret_input.rs` | |
+| 212 | `sinocode-core/file_mutation_queue.rs` | **注释标注"借鉴 Pi tools/file-mutation-queue.ts"** |
+| 197 | `sinocode-core/log_redact.rs` | |
 | **7,724** | **合计 10 个模块** | |
 
-`cncoder-tools` 无死模块（该 crate 纪律良好）。
+`sinocode-tools` 无死模块（该 crate 纪律良好）。
 
 ### 2.2 为什么这是"模式"而非疏忽
 
@@ -124,7 +124,7 @@ B 类的删除依据（逐个核实，非凭印象）：
 | `secret_input` | CLI **无交互式密钥输入路径**（密钥来自环境变量/配置文件），GUI 已用 `type="password"` 掩码；且其手写 `unsafe` 清零只能覆盖最后一次分配，测试实际未验证清零 |
 
 **留档（未来可重写）**：`setup_hints` 的 `detect_disk_space`（Windows `GetDiskFreeSpaceExW` FFI）与
-`detect_git`（正确使用 `CREATE_NO_WINDOW`）实现扎实，若将来做 `cncoder doctor` 命令值得重写；
+`detect_git`（正确使用 `CREATE_NO_WINDOW`）实现扎实，若将来做 `sinocode doctor` 命令值得重写；
 `productivity` 的 `code_reviews`/`tests_run`/`lines_changed` 若要，应加到已在记录 tool_call 的
 `trajectory.rs`，而非复活平行模块。
 
@@ -231,7 +231,7 @@ Pi 的 `executeToolCallsSequential` / `executeToolCallsParallel`（`agent-loop.t
 
 ## 4. 数据一致性差距：无会话级原子提交层
 
-### 4.1 CnCoder 现状：四条写入路径无共同事务边界
+### 4.1 SinoCode 现状：四条写入路径无共同事务边界
 
 ```
 self.messages.push(...)        (内存)
@@ -283,7 +283,7 @@ session_store::save_data()     (整份 SessionData 覆盖写)
 
 ### 4.3 关键澄清（避免过度解读）
 
-CnCoder 的**单文件原子性做得很好**：`session_store.rs:501-540` 的 `atomic_write` 用同目录 tmp + 唯一后缀 + `sync_all()` + `.bak` + rename，还修过两个具体 bug。
+SinoCode 的**单文件原子性做得很好**：`session_store.rs:501-540` 的 `atomic_write` 用同目录 tmp + 唯一后缀 + `sync_all()` + `.bak` + rename，还修过两个具体 bug。
 
 **真差距只在**：多条写入路径无共同事务边界 + 先 emit 后落盘 + 同步 I/O 阻塞执行器。
 
@@ -293,7 +293,7 @@ CnCoder 的**单文件原子性做得很好**：`session_store.rs:501-540` 的 `
 
 这是本次研究中最"可惜"的一条——**能力已具备，但主路径绕过了它**。
 
-### 5.1 CnCoder 有完整实现
+### 5.1 SinoCode 有完整实现
 
 `executor.rs:4714` `suggest_tool_names()`：Levenshtein 编辑距离 + **显式别名映射**（处理模型臆造其他 AI 助手的工具名，如 `create_file`→`write_file`），返回最多 3 个建议。`executor.rs:4800` `format_tool_suggestion()` 输出 `（你是否想调用: X？）`。带 4 组单测（`:9664-9706`）。
 
@@ -329,7 +329,7 @@ if (hint) message += " " + hint;
 
 ### 5.5 为什么这个差距值得修
 
-Pi 的设计原则是**"错误消息即恢复指令"**：错误不描述"发生了什么"，而是描述"下一步怎么做"。CnCoder 有工具（Levenshtein + 别名映射，甚至比 Pi 的编辑器距离还多一层别名表），只是没接到主路径。
+Pi 的设计原则是**"错误消息即恢复指令"**：错误不描述"发生了什么"，而是描述"下一步怎么做"。SinoCode 有工具（Levenshtein + 别名映射，甚至比 Pi 的编辑器距离还多一层别名表），只是没接到主路径。
 
 **收益**：减少模型"臆造工具名 → 盲目重试"的循环轮次（代码注释里已记录真实会话中 `create_file` 被连续调用的案例）。
 **成本**：低——函数已存在且有测试，只需在 `agent.rs` 的反馈文本里拼接。
@@ -340,7 +340,7 @@ Pi 的设计原则是**"错误消息即恢复指令"**：错误不描述"发生�
 
 ## 6. 能力缺口：MCP OAuth 完全缺失
 
-这是 Pi **最新改动**（Oct 1 连续 4 个提交）集中的地方，也是 CnCoder 的确定性能力缺口。
+这是 Pi **最新改动**（Oct 1 连续 4 个提交）集中的地方，也是 SinoCode 的确定性能力缺口。
 
 ### 6.1 Pi 侧（最新）
 
@@ -354,12 +354,12 @@ Pi 的设计原则是**"错误消息即恢复指令"**：错误不描述"发生�
 
 实现规模：`packages/coding-agent/src/extensions/mcp/oauth.ts` 461 行，MCP 扩展全目录 3,914 行。
 
-### 6.2 CnCoder 侧
+### 6.2 SinoCode 侧
 
 - `McpServerConfig`（`mcp.rs:72`）只有 `name` / `command` / `args` / `env` / `auto_connect` —— **无任何认证字段**
 - HTTP transport（`mcp.rs:55-63`）只支持**静态 headers**（`HashMap<String,String>`）
 - 全仓 grep `mcp.*oauth` → **零结果**
-- 但 `cncoder-models/src/auth.rs` 有 OAuth —— **证明项目有 OAuth 工程能力，只是没用到 MCP**
+- 但 `sinocode-models/src/auth.rs` 有 OAuth —— **证明项目有 OAuth 工程能力，只是没用到 MCP**
 
 ### 6.3 影响判定
 
@@ -374,7 +374,7 @@ Pi 的设计原则是**"错误消息即恢复指令"**：错误不描述"发生�
 
 ## 7. 架构债务：执行器层截断散落约 20 处
 
-CnCoder **有**统一双限（`context.rs:5814-5818`），但架构是三层串联，**第一层已把结构破坏**：
+SinoCode **有**统一双限（`context.rs:5814-5818`），但架构是三层串联，**第一层已把结构破坏**：
 
 ```
 executor.rs 逐工具截断（~20 处，阈值 30 ~ 120,000）
@@ -413,9 +413,9 @@ cap_tool_output_for_history（512KB）
 
 ---
 
-## 8. 上下文压缩：CnCoder 更强的地方 + 真实弱点
+## 8. 上下文压缩：SinoCode 更强的地方 + 真实弱点
 
-**必须先纠正：CnCoder 的压缩体系整体强于 Pi**，以下为其独有且 Pi 没有的机制：
+**必须先纠正：SinoCode 的压缩体系整体强于 Pi**，以下为其独有且 Pi 没有的机制：
 
 - 4 级加力确定性天花板（`context.rs:2362-2470`，零 LLM 兜底）
 - 压缩死循环治理（水位 60% 达标线 / 70% 无效线 / 20% 冷却闸门 / 零删减标志）
@@ -428,18 +428,18 @@ cap_tool_output_for_history（512KB）
 
 | # | 弱点 | 证据 | 严重度 |
 |---|---|---|---|
-| 1 | **无后台压缩档**。Pi 在 `blocking - 32768` 就启动后台压缩且不抢控制权；CnCoder 唯一触发点要求「超阈值 **且**（有 pending_boundary **或** 已进入最后 16K）」，不调 `todo_write` 的会话完全依赖 16K 缓冲 | `agent.rs:10052-10090` vs Pi `generation.ts:317-319` | 高 |
+| 1 | **无后台压缩档**。Pi 在 `blocking - 32768` 就启动后台压缩且不抢控制权；SinoCode 唯一触发点要求「超阈值 **且**（有 pending_boundary **或** 已进入最后 16K）」，不调 `todo_write` 的会话完全依赖 16K 缓冲 | `agent.rs:10052-10090` vs Pi `generation.ts:317-319` | 高 |
 | 2 | ~~**`oversized_compaction` 只诊断不恢复**。`suggested_keep_recent` 解析出来了、警告发了，然后丢掉~~ **（实施阶段修正：见下）** | `agent.rs:11552-11564`、`oversized_compaction.rs:38/117-134` | ~~高~~ → **降级为低** |
 | 3 | **`safe_compaction_cutoff` 双实现**（`compaction_safety.rs:41` 与 `context.rs:6353`），修一个不惠及另一个；且回退策略**无上界**——一次孤儿 tool result 可能把 cut 点推很远，实际保留超预算 | `compaction_safety.rs:41-107` | 中 |
 | 4 | **压缩阈值三个权威源**，其中 `should_auto_compact` + `auto_compact_threshold` 是死代码（注释最详尽，最易误导） | `context.rs:3119-3133`、`:2099` | 中（维护陷阱） |
 
-**Pi 在一个场景严格更优**：工具结果配对失败时，Pi **合成**一个 `isError:true` 的占位结果（`context.ts:153-163`），上下文长度恒定可控；CnCoder 选择"向前回退 cut 点直到配对"或"放弃压缩"——**预算约束被配对约束单方面覆盖**。
+**Pi 在一个场景严格更优**：工具结果配对失败时，Pi **合成**一个 `isError:true` 的占位结果（`context.ts:153-163`），上下文长度恒定可控；SinoCode 选择"向前回退 cut 点直到配对"或"放弃压缩"——**预算约束被配对约束单方面覆盖**。
 
 ### 8.1 实施阶段修正：`suggested_keep_recent` 的实际价值远低于初评（降级 高 → 低）
 
 初评把"`suggested_keep_recent` 算而不用"列为 P1 高价值。**实施前核查发现这个判断需要修正**：
 
-1. **CnCoder 已有更强的确定性兜底**。`context.rs:2362 enforce_context_ceiling` 是 4 级加力、零 LLM 调用的确定性天花板，其文档明确写 调用点①"**每次压缩后强制达标**（目标=阈值 60%）"、②"压缩冷却/无效闸门关闭时的窗口保护"、③"4 层管线第 4 层的 LLM 抑制兜底"。也就是说"压缩了但水位仍超标"这个场景**已被覆盖**。
+1. **SinoCode 已有更强的确定性兜底**。`context.rs:2362 enforce_context_ceiling` 是 4 级加力、零 LLM 调用的确定性天花板，其文档明确写 调用点①"**每次压缩后强制达标**（目标=阈值 60%）"、②"压缩冷却/无效闸门关闭时的窗口保护"、③"4 层管线第 4 层的 LLM 抑制兜底"。也就是说"压缩了但水位仍超标"这个场景**已被覆盖**。
 2. **接线会引入第二套竞争机制**。把 `suggested_keep_recent` 接到压缩参数，等于为同一问题再加一条更弱的路径（它只设一个尾部预算，而 ceiling 是真正强制执行的），两者语义重叠、优先级不明，反而增加事故面。
 3. **触发面窄**。它只在 provider 错误文案可解析出两个 token 数（OpenAI 格式）时才有值；Anthropic / z.ai / Qwen 等格式走不到。
 4. **量纲问题是真的但影响小**。`DEFAULT_KEEP_RECENT = 4` 的单位是"消息条数"而非 token，用条数做水位决策在数学上不成立——但既然不接线，这条只是遗留瑕疵。
@@ -450,7 +450,7 @@ cap_tool_output_for_history（512KB）
 
 ## 9. 其他差距（简表）
 
-| # | 差距 | Pi | CnCoder | 证据 |
+| # | 差距 | Pi | SinoCode | 证据 |
 |---|---|---|---|---|
 | 1 | **输出提交节流** | `Progress`：`max(100ms, bytes/100KiB/s)`，在途至多一个，变更合并 | 无。每个 token 一次 `send().await`，channel 1024；GUI 卡顿会**反压 agent 推理** | Pi `output.ts:217-288`；Cn `agent.rs:3368` |
 | 2 | **`log_entry` 同步 I/O** | 全异步且在线内串行 | 同步阻塞文件 I/O 跑在 async 上 | `agent.rs:6941` + `session_log.rs:181-190` |
@@ -460,20 +460,20 @@ cap_tool_output_for_history（512KB）
 | 6 | **MCP 工具名注册期去歧义** | 清洗后重名者**加 8 位 hash 后缀**（Codex 同款），并在注册时拒绝仅 `-`/`_` 之差的服务器名 | 调用期四级匹配（更细），但注册期不去歧义 | Pi `mcp/tools.ts:80-92`；Cn `agent.rs:12326-12370`、`types.rs:1270` |
 | 7 | **定期调度** | task graph 视图、per-conversation agent、extensions | 无对应物 | `durable/harness/task-graph.ts` |
 
-**第 6 条值得展开**：两者策略根本不同。Pi 在**注册期**主动消除歧义（两个工具清洗后同名 → 都加 hash，模型永远看到唯一名）。CnCoder 在**调用期**被动猜测（`resolve_tool_name` 四级匹配，未找到返回原名）。若两个 MCP 工具仅差 `-`/`_`，CnCoder 的 canonical 匹配会**静默返回先匹配的那个**——有调错工具的风险。
+**第 6 条值得展开**：两者策略根本不同。Pi 在**注册期**主动消除歧义（两个工具清洗后同名 → 都加 hash，模型永远看到唯一名）。SinoCode 在**调用期**被动猜测（`resolve_tool_name` 四级匹配，未找到返回原名）。若两个 MCP 工具仅差 `-`/`_`，SinoCode 的 canonical 匹配会**静默返回先匹配的那个**——有调错工具的风险。
 
 ---
 
 ## 10. 工程质量对比
 
-| 维度 | Pi | CnCoder |
+| 维度 | Pi | SinoCode |
 |---|---|---|
 | 测试 | vitest；**存储后端一致性测试套件**（`storage-conformance.ts` 保证 JSONL/SQLite 行为一致）；CI 跑官方 MCP 客户端一致性套件 | **3,132 个测试**（core 2,117 / tools 386 / models 270 / plugins 194 / sandbox 84 / cli 46 / server 31 / evals 4） |
 | CI | GitHub Actions | **完整**：fmt / clippy `-D warnings` / rustsec audit / MSRV / test（2 OS）/ evals 门禁 / build（3 OS）/ GUI build |
 | 依赖卫生 | — | `proptest` 在 Cargo.toml 声明但**零使用** |
 | 文档 | 结构化 CHANGELOG + 设计文档 | CHANGELOG 极详尽（含根因/字节数表格/验证清单）；`BUG_REPORT.md` 6 轮系统审查 |
 
-**判定：CnCoder 的工程质量在多数维度不落后，甚至更强**（CI 完整度、测试数量、CHANGELOG 详尽度）。Pi 唯一明显领先的是**一致性测试套件模式**——用同一套抽象测试同时约束多个存储后端，这值得学但优先级不高（CnCoder 只有一种存储后端）。
+**判定：SinoCode 的工程质量在多数维度不落后，甚至更强**（CI 完整度、测试数量、CHANGELOG 详尽度）。Pi 唯一明显领先的是**一致性测试套件模式**——用同一套抽象测试同时约束多个存储后端，这值得学但优先级不高（SinoCode 只有一种存储后端）。
 
 **最大工程风险**仍是 §3（巨型文件 + 双路径）与 §2（7,724 行死代码反映的"移植不接线"流程缺口）。
 

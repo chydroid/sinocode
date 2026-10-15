@@ -275,7 +275,7 @@ function toModelUri(path: string): string {
   // 使用 inmemory:// scheme，避免 Monaco 把路径当作 file:// 资源去加载。
   // 在 Tauri WebView 中，file:// URI 可能触发安全限制或导致 model 无法 attach，
   // 从而编辑器一直显示 loading...。inmemory URI 仅作为 model 的唯一标识。
-  return `inmemory://cncoder/${encodeURI(normalized)}`;
+  return `inmemory://sinocode/${encodeURI(normalized)}`;
 }
 
 // 判断当前光标位置是否应该触发补全
@@ -753,7 +753,7 @@ export default function EditorPanel() {
         tabs?: { path: string; name?: string; language?: string; isPinned?: boolean }[];
       } | null = null;
       try {
-        const raw = localStorage.getItem("cncoder:openTabs");
+        const raw = localStorage.getItem("sinocode:openTabs");
         if (raw) saved = JSON.parse(raw);
       } catch {
         saved = null;
@@ -807,7 +807,7 @@ export default function EditorPanel() {
       const fileTabs = tabs.filter((t) => t.tabType !== "tool");
       const activeIsTool = activeTab && tabs.find((t) => t.path === activeTab)?.tabType === "tool";
       localStorage.setItem(
-        "cncoder:openTabs",
+        "sinocode:openTabs",
         JSON.stringify({
           activeTab: activeIsTool ? null : (activeTab || null),
           tabs: fileTabs.map((t) => ({
@@ -1171,7 +1171,7 @@ export default function EditorPanel() {
       // 自动格式化（如果启用）
       let autoFormat = false;
       try {
-        autoFormat = localStorage.getItem("cncoder:autoFormat") === "true";
+        autoFormat = localStorage.getItem("sinocode:autoFormat") === "true";
       } catch { /* localStorage 不可用时忽略 */ }
       if (autoFormat) {
         try {
@@ -1203,7 +1203,7 @@ export default function EditorPanel() {
           const model = editorRef.current?.getModel();
           const monacoInst = monacoRef.current;
           if (model && monacoInst) {
-            monacoInst.editor.setModelMarkers(model, "cncoder", diags.map(d => ({
+            monacoInst.editor.setModelMarkers(model, "sinocode", diags.map(d => ({
               severity: d.severity === "error" ? monacoInst.MarkerSeverity.Error : d.severity === "warning" ? monacoInst.MarkerSeverity.Warning : monacoInst.MarkerSeverity.Info,
               message: d.message + (d.code ? ` [${d.code}]` : ""),
               startLineNumber: d.line,
@@ -2033,7 +2033,7 @@ export default function EditorPanel() {
           <div className="flex items-center justify-center h-full text-text-tertiary overflow-auto">
             <div className="text-center max-w-md px-6 py-8">
               <FiCode className="w-16 h-16 mx-auto mb-6 text-primary" />
-              <h1 className="text-2xl font-bold text-text mb-2">CnCoder</h1>
+              <h1 className="text-2xl font-bold text-text mb-2">SinoCode</h1>
               <p className="text-sm text-text-secondary mb-8">中国人的编码神器 - AI 驱动的开发框架</p>
 
               {/* 快捷键 */}

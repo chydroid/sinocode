@@ -6,7 +6,7 @@ tags:
   - design
   - architecture
   - documentation
-author: CnCoder (adapted from mattpocock-skills)
+author: SinoCode (adapted from mattpocock-skills)
 triggers:
   - 领域建模
   - domain model

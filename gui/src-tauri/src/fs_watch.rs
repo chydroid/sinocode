@@ -8,7 +8,7 @@
 //! - 由监督任务每 2s 轮询 `AppState.project_root`，根目录切换时重新挂载监听
 //!  - （与配置热重载类似，避免场景切换后仍监听旧目录）
 //! - 使用 notify::RecommendedWatcher（递归）监听根目录
-//! - 排除 `target` / `node_modules` / `.git` / `.cncoder` / 构建目录等噪音
+//! - 排除 `target` / `node_modules` / `.git` / `.sinocode` / 构建目录等噪音
 //! - 变化事件经 `DEBOUNCE` 静默期合并后一次性 emit `repo_map_invalidated`，
 //!   载荷包含变更的相对路径、时间戳与项目根，避免变更风暴触发大量事件
 
@@ -34,7 +34,7 @@ fn is_excluded(rel: &str) -> bool {
         ".git",
         ".svn",
         ".hg",
-        ".cncoder",
+        ".sinocode",
         ".idea",
         "dist",
         "build",

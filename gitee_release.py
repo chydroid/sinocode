@@ -30,9 +30,9 @@ import urllib.error
 import urllib.request
 import uuid
 
-REPO = "chydroid/cncoder"
+REPO = "chydroid/sinocode"
 API = f"https://gitee.com/api/v5/repos/{REPO}"
-ROOT = r"E:\develop\cncoder"
+ROOT = r"E:\develop\sinocode"
 
 
 def _default_tag() -> str:
@@ -61,16 +61,16 @@ TAG = sys.argv[1] if len(sys.argv) > 1 else _default_tag()
 ASSETS = [
     (
         os.path.join(ROOT, "target", "release", "bundle", "nsis",
-                     f"CnCoder_{TAG.lstrip('v')}_x64-setup.exe"),
-        f"CnCoder_{TAG.lstrip('v')}_x64-setup.exe",
+                     f"SinoCode_{TAG.lstrip('v')}_x64-setup.exe"),
+        f"SinoCode_{TAG.lstrip('v')}_x64-setup.exe",
     ),
     (
-        os.path.join(ROOT, f"CnCoder_CLI_{TAG.lstrip('v')}_x64.zip"),
-        f"CnCoder_CLI_{TAG.lstrip('v')}_x64.zip",
+        os.path.join(ROOT, f"SinoCode_CLI_{TAG.lstrip('v')}_x64.zip"),
+        f"SinoCode_CLI_{TAG.lstrip('v')}_x64.zip",
     ),
 ]
 
-RELEASE_BODY = """## CnCoder {tag}
+RELEASE_BODY = """## SinoCode {tag}
 
 本版修复「检查更新永远提示已是最新」：v1.0.453 及更早版本检测不到新版本更新的根因。
 
@@ -102,7 +102,7 @@ RELEASE_BODY = """## CnCoder {tag}
 
 | 项 | 结果 |
 | --- | --- |
-| `cargo test -p cncoder-gui --lib update` | 6 passed / 0 failed |
+| `cargo test -p sinocode-gui --lib update` | 6 passed / 0 failed |
 | 真实 API 验证 | `/releases?per_page=100` 单页返回全部 22 个（含 v1.0.455） |
 """
 
@@ -159,7 +159,7 @@ def create_release() -> str:
     head = local_head()
     payload = json.dumps({
         "tag_name": TAG,
-        "name": f"CnCoder {TAG}",
+        "name": f"SinoCode {TAG}",
         # 用 replace 而非 str.format：正文常带代码示例（`} finally {` 这种），
         # str.format 会因为单个 `{` / `}` 直接抛 ValueError（v1.0.433 实测）。
         "body": RELEASE_BODY.replace("{tag}", TAG),
@@ -185,7 +185,7 @@ def upload(rid: str, path: str, name: str) -> bool:
     if not os.path.isfile(path):
         print(f"  SKIP (missing): {path}")
         return False
-    boundary = f"----CnCoderFormBoundary{uuid.uuid4().hex}"
+    boundary = f"----SinoCodeFormBoundary{uuid.uuid4().hex}"
     ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
 
     with open(path, "rb") as f:

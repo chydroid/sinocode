@@ -7,7 +7,7 @@ function wrapper({ children }: { children: React.ReactNode }) {
   return <ThemeProvider>{children}</ThemeProvider>;
 }
 
-const THEME_KEY = "cncoder-theme";
+const THEME_KEY = "sinocode-theme";
 
 describe("useTheme", () => {
   let originalMatchMedia: typeof window.matchMedia;

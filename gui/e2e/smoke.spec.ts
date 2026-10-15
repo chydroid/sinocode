@@ -5,9 +5,9 @@ test.beforeEach(async ({ page }) => {
   await mockTauriAPI(page);
 });
 
-test("应用启动显示 CnCoder 标题", async ({ page }) => {
+test("应用启动显示 SinoCode 标题", async ({ page }) => {
   await page.goto("/");
-  await expect(page.getByText("CnCoder", { exact: true }).first()).toBeVisible({
+  await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({
     timeout: 10_000,
   });
 });
@@ -25,7 +25,7 @@ test("标题栏工具栏按钮可见", async ({ page }) => {
 test("切换到 Dashboard 面板", async ({ page }) => {
   await page.goto("/");
   // 等待应用渲染
-  await expect(page.getByText("CnCoder", { exact: true }).first()).toBeVisible({
+  await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({
     timeout: 10_000,
   });
   // 点击仪表盘按钮
@@ -39,7 +39,7 @@ test("切换到 Dashboard 面板", async ({ page }) => {
 
 test("打开设置面板", async ({ page }) => {
   await page.goto("/");
-  await expect(page.getByText("CnCoder", { exact: true }).first()).toBeVisible({
+  await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({
     timeout: 10_000,
   });
   // 点击设置按钮

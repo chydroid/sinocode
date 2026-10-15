@@ -1,0 +1,50 @@
+[package]
+name = "sinocode-sandbox"
+version = "1.0.0"
+edition = "2021"
+description = "SinoCode 安全沙箱：权限控制、文件系统隔离、网络限制、审计日志"
+authors = ["SinoCode Team"]
+license = "Apache-2.0"
+repository = "https://github.com/sinocode-community/sinocode"
+
+[dependencies]
+# 异步运行时
+tokio = { workspace = true }
+
+# 序列化
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# 错误处理
+thiserror = { workspace = true }
+# anyhow 已移除
+
+# 日志
+tracing = { workspace = true }
+
+# 时间
+chrono = { workspace = true }
+
+# UUID
+uuid = { workspace = true }
+
+# 目录路径
+dirs = { workspace = true }
+
+# Linux 平台：用于查找 bubblewrap 沙箱工具
+[target.'cfg(target_os = "linux")'.dependencies]
+which = "7"
+
+# Windows 平台：用于 Job Object 进程隔离
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+pretty_assertions = { workspace = true }
+tempfile = { workspace = true }

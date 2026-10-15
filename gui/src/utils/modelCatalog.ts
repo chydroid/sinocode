@@ -32,7 +32,7 @@ export interface MergedModelCatalog {
  * - 未出现在结果中的 provider 保留原分组（刷新结果理应包含全部已注册
  *   provider 的回退列表，此分支仅作容错）；
  * - 刷新结果为空时原样返回（避免异常响应清空下拉）；
- * - 内部自动选择标记 `__cncoder_auto__` 始终过滤；
+ * - 内部自动选择标记 `__sinocode_auto__` 始终过滤；
  * - `availableModels` 完全由最终分组映射求并集去重得到，顺序为
  *   「刷新返回的 provider 顺序 → 保留的旧分组顺序」。
  */

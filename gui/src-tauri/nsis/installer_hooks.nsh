@@ -1,5 +1,5 @@
 ; =============================================================================
-; CnCoder 自定义 NSIS Hook
+; SinoCode 自定义 NSIS Hook
 ; -----------------------------------------------------------------------------
 ; 通过 tauri.conf.json 的 `bundle.windows.nsis.installerHooks` 引入本文件。
 ;
@@ -8,10 +8,10 @@
 ;   - $APPDATA\com.cncoder.app
 ;   - $LOCALAPPDATA\com.cncoder.app
 ;
-; 但 CnCoder 真正的用户数据存放在以下自定义目录，需要额外清理：
-;   - $USERPROFILE\.cncoder         主数据（会话/插件/技能/配置/记忆等）
-;   - $APPDATA\cncoder              日志
-;   - $LOCALAPPDATA\cncoder         ONNX 嵌入模型缓存
+; 但 SinoCode 真正的用户数据存放在以下自定义目录，需要额外清理：
+;   - $USERPROFILE\.sinocode         主数据（会话/插件/技能/配置/记忆等）
+;   - $APPDATA\sinocode              日志
+;   - $LOCALAPPDATA\sinocode         ONNX 嵌入模型缓存
 ;
 ; 因此通过 NSIS_HOOK_POSTUNINSTALL 宏在卸载末尾追加这些目录的删除逻辑。
 ; =============================================================================
@@ -23,16 +23,16 @@
     SetShellVarContext current
 
     ; 应用主数据目录
-    RmDir /r "$USERPROFILE\.cncoder"
+    RmDir /r "$USERPROFILE\.sinocode"
 
     ; 日志目录
-    RmDir /r "$APPDATA\cncoder"
+    RmDir /r "$APPDATA\sinocode"
 
     ; ONNX 嵌入模型缓存目录
-    RmDir /r "$LOCALAPPDATA\cncoder"
+    RmDir /r "$LOCALAPPDATA\sinocode"
 
     ; 兼容剩余的同名目录（按产品名），确保彻底清理
-    RmDir /r "$APPDATA\CnCoder"
-    RmDir /r "$LOCALAPPDATA\CnCoder"
+    RmDir /r "$APPDATA\SinoCode"
+    RmDir /r "$LOCALAPPDATA\SinoCode"
   ${EndIf}
 !macroend

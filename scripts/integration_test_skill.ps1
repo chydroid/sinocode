@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    CnCoder 技能搜索/安装/使用集成测试脚本
+    SinoCode 技能搜索/安装/使用集成测试脚本
 
 .DESCRIPTION
     模拟 Claude Code 兼容技能的完整生命周期：
@@ -9,7 +9,7 @@
     2. 创建临时项目并写入 mcp.json（Claude Code 兼容格式）
     3. 启动本地 Mock MCP Server
     4. 验证 initialize / tools/list / tools/call 协议流程
-    5. 验证 mcp.json 可以被 CnCoder 正确解析
+    5. 验证 mcp.json 可以被 SinoCode 正确解析
     6. 清理临时目录
 
 .PARAMETER ProjectDir
@@ -17,11 +17,11 @@
 
 .EXAMPLE
     .\scripts\integration_test_skill.ps1
-    .\scripts\integration_test_skill.ps1 -ProjectDir D:\tmp\cncoder-skill-test
+    .\scripts\integration_test_skill.ps1 -ProjectDir D:\tmp\sinocode-skill-test
 #>
 
 param(
-    [string]$ProjectDir = "$env:TEMP\cncoder-skill-test"
+    [string]$ProjectDir = "$env:TEMP\sinocode-skill-test"
 )
 
 $ErrorActionPreference = "Stop"
@@ -47,7 +47,7 @@ function Test-Command {
 # ---------------------------------------------------------------------------
 Write-Step "Checking environment dependencies..."
 Test-Command -Name python -Purpose "Start Mock MCP Server"
-Test-Command -Name cargo -Purpose "Build CnCoder"
+Test-Command -Name cargo -Purpose "Build SinoCode"
 
 # ---------------------------------------------------------------------------
 # 2. Prepare temporary project
@@ -58,7 +58,7 @@ if (Test-Path $ProjectDir) {
     if (Test-Path -LiteralPath $ProjectDir) { [System.IO.Directory]::Delete($ProjectDir, $true) }
 }
 New-Item -ItemType Directory -Path $ProjectDir | Out-Null
-New-Item -ItemType Directory -Path "$ProjectDir\.cncoder" | Out-Null
+New-Item -ItemType Directory -Path "$ProjectDir\.sinocode" | Out-Null
 
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $mockServer = Join-Path $scriptRoot "mock_mcp_server.py"
@@ -71,7 +71,7 @@ if (-not (Test-Path $mockServer)) {
 # ---------------------------------------------------------------------------
 Write-Step "Simulating skill search and generating Claude Code compatible mcp.json..."
 
-# Simulate install_mcp_skill: write .cncoder/mcp.json (Claude Code compatible format)
+# Simulate install_mcp_skill: write .sinocode/mcp.json (Claude Code compatible format)
 $mcpConfig = @"
 {
   "mcpServers": {
@@ -86,7 +86,7 @@ $mcpConfig = @"
 }
 "@
 
-$mcpConfig | Out-File -Encoding utf8 "$ProjectDir\.cncoder\mcp.json"
+$mcpConfig | Out-File -Encoding utf8 "$ProjectDir\.sinocode\mcp.json"
 Write-Host "    Written mcp.json:" -ForegroundColor DarkGray
 $mcpConfig -split "`n" | ForEach-Object { Write-Host "      $_" -ForegroundColor DarkGray }
 
@@ -133,7 +133,7 @@ try:
         'params': {
             'protocolVersion': '2024-11-05',
             'capabilities': {'sampling': {}, 'roots': {'listChanged': True}, 'logging': {}},
-            'clientInfo': {'name': 'cncoder-integration-test', 'version': '0.1.0'}
+            'clientInfo': {'name': 'sinocode-integration-test', 'version': '0.1.0'}
         }
     })
     resp = read()
@@ -154,11 +154,11 @@ try:
     send({
         'jsonrpc': '2.0', 'id': 3,
         'method': 'tools/call',
-        'params': {'name': 'mock_echo', 'arguments': {'message': 'hello cncoder'}}
+        'params': {'name': 'mock_echo', 'arguments': {'message': 'hello sinocode'}}
     })
     resp = read()
     texts = [c['text'] for c in resp['result']['content']]
-    assert any('Echo: hello cncoder' in t for t in texts), 'echo mismatch: {}'.format(texts)
+    assert any('Echo: hello sinocode' in t for t in texts), 'echo mismatch: {}'.format(texts)
     print('  tools/call mock_echo: OK')
 
     send({
@@ -187,11 +187,11 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # ---------------------------------------------------------------------------
-# 5. Verify CnCoder backend can parse mcp.json
+# 5. Verify SinoCode backend can parse mcp.json
 # ---------------------------------------------------------------------------
-Write-Step "Verifying CnCoder backend can parse mcp.json..."
+Write-Step "Verifying SinoCode backend can parse mcp.json..."
 
-$json = Get-Content "$ProjectDir\.cncoder\mcp.json" -Raw | ConvertFrom-Json
+$json = Get-Content "$ProjectDir\.sinocode\mcp.json" -Raw | ConvertFrom-Json
 if (-not $json.mcpServers.mock_server) {
     throw "mcp.json missing mock_server config"
 }

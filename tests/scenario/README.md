@@ -1,11 +1,11 @@
-# CnCoder 测试场景
+# SinoCode 测试场景
 
 本目录用于测试自定义斜杠命令和后台命令的实际执行效果。
 
 ## 测试步骤
 
 ### 1. 自定义斜杠命令测试
-- 启动 cncoder CLI，工作目录设为本目录
+- 启动 sinocode CLI，工作目录设为本目录
 - 输入 `/help` 查看是否列出了 greet 和 review 命令
 - 输入 `/greet 世界` 测试命令执行
 - 输入 `/review src/` 测试带工具限制的命令

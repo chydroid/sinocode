@@ -141,7 +141,7 @@ export default function Terminal({ onClose }: TerminalProps) {
       >
         {outputs.length === 0 && (
           <div style={{ color: "var(--terminal-cursor)" }}>
-            CnCoder 内置终端 v{appVersion}{"\n"}
+            SinoCode 内置终端 v{appVersion}{"\n"}
             使用宿主机原生 Shell（Windows: PowerShell / Linux·macOS: bash/zsh）{"\n"}
             输入命令并按 Enter 执行，Shift+Enter 换行。{"\n"}
             提示：不支持交互式命令（如 vim, top）。{"\n\n"}

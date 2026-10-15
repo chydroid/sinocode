@@ -6,7 +6,7 @@ tags:
   - debugging
   - troubleshooting
   - workflow
-author: CnCoder (adapted from mattpocock-skills)
+author: SinoCode (adapted from mattpocock-skills)
 triggers:
   - diagnose
   - debug

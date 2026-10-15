@@ -1,7 +1,7 @@
 # Phase B 实施计划：消除 `step_execute` 内串/并行双路径的后处理重复
 
 > **本文件是自包含的**：全新会话只读本文件即可开工，无需任何前置上下文。
-> 状态：待执行 | 基线：CnCoder v1.0.421（`8192ec3`）| 风险等级：**高**
+> 状态：待执行 | 基线：SinoCode v1.0.421（`8192ec3`）| 风险等级：**高**
 
 ---
 
@@ -71,7 +71,7 @@ v1.0.417 已完成 Phase A（补漏），落地如下：
 
 ## 3. Pi 的参考设计（只读借鉴）
 
-`E:\develop\cncoder-ref\pi\packages\agent\src\agent-loop.ts`：
+`E:\develop\sinocode-ref\pi\packages\agent\src\agent-loop.ts`：
 
 ```
 prepareToolCall            (:707)  守卫；有副作用的钩子只跑一次
@@ -100,13 +100,13 @@ Phase 2 仅 22 行纯调度、Phase 3 是单一共享管线）——**可以拿�
 ### Step 1 — 建立基线（**必做，不可跳过**）
 
 ```bash
-cd /e/develop/cncoder
-CARGO_INCREMENTAL=0 cargo test -p cncoder-core --lib
+cd /e/develop/sinocode
+CARGO_INCREMENTAL=0 cargo test -p sinocode-core --lib
 ```
 
 **v1.0.421 已知基线**：`1919 passed; 1 failed`，
 唯一失败为 `agent::tests::test_p01_prepare_request_passing_gate`（**v1.0.415 起即存在，
-非你引入**）。`cncoder-tools` 另有 `executor::tests::test_run_command_background`
+非你引入**）。`sinocode-tools` 另有 `executor::tests::test_run_command_background`
 （全量并行下时序敏感、单独跑通过）。
 
 **把这个基线记进报告**，后续每一步都与它比对。出现上述之外的失败 = 你引入的回归。
@@ -147,8 +147,8 @@ async fn finalize_tool_call(&mut self, idx: usize, /* …最小必要参数… *
 ### Step 5 — 验证与提交
 
 ```bash
-CARGO_INCREMENTAL=0 cargo test -p cncoder-core --lib
-CARGO_INCREMENTAL=0 cargo clippy -p cncoder-core --all-targets
+CARGO_INCREMENTAL=0 cargo test -p sinocode-core --lib
+CARGO_INCREMENTAL=0 cargo clippy -p sinocode-core --all-targets
 ```
 
 ---
@@ -204,9 +204,9 @@ git revert <sha>
 ## 8. 参考资料
 
 - 差距分析报告（完整证据链 + 三处已修正的认知）：`docs/pi-gap-analysis-2026-10.md` §3.2 / §3.5
-- Pi 参考源码：`E:\develop\cncoder-ref\pi\packages\agent\src\agent-loop.ts`（`:530-660`, `:707`, `:820`, `:853`）
+- Pi 参考源码：`E:\develop\sinocode-ref\pi\packages\agent\src\agent-loop.ts`（`:530-660`, `:707`, `:820`, `:853`）
 - **本项目内部范例**：`process_tool_calls`（已达成目标形态，参考它的 Phase 1/2/3 分层）
-- 9 处历史修复注释现场：`crates/cncoder-core/src/agent.rs`
+- 9 处历史修复注释现场：`crates/sinocode-core/src/agent.rs`
   `:16493` `:16514` `:16627` `:16651` `:16659` `:16670` `:16735` `:16775` `:16810`
 - Phase A 的注释示范（"为何不可达 + 升级条件"的写法）：搜索 `并发侧不可达` 或 `升级条件`
 

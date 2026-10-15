@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicegui/nicegui/refs/heads/main/tauri/tauri.conf.schema.json",
-  "productName": "CnCoder",
-  "version": "1.0.473",
+  "productName": "SinoCode",
+  "version": "1.0.474",
   "identifier": "com.cncoder.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "CnCoder - AI编码助手",
+        "title": "SinoCode - AI编码助手",
         "width": 1400,
         "height": 900,
         "minWidth": 900,
@@ -29,11 +29,11 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "publisher": "CnCoder Team",
-    "copyright": "Copyright © 2026 CnCoder Team",
+    "publisher": "SinoCode Team",
+    "copyright": "Copyright © 2026 SinoCode Team",
     "category": "DeveloperTool",
-    "shortDescription": "CnCoder - 开源 AI 编码助手",
-    "longDescription": "CnCoder 是一个基于 Rust + Tauri 的开源 AI 编码助手，支持多模型路由、工具调用、检查点回滚、多文件原子编辑事务、Skill 子代理等完整 Code Agent 能力。",
+    "shortDescription": "SinoCode - 开源 AI 编码助手",
+    "longDescription": "SinoCode 是一个基于 Rust + Tauri 的开源 AI 编码助手，支持多模型路由、工具调用、检查点回滚、多文件原子编辑事务、Skill 子代理等完整 Code Agent 能力。",
     "icon": [
       "icons/icon.ico"
     ],

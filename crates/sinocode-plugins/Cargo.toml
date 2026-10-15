@@ -1,0 +1,46 @@
+[package]
+name = "sinocode-plugins"
+version = "1.0.0"
+edition = "2021"
+description = "SinoCode 插件系统：Skills、Hooks、Subagents、Slash Commands 管理"
+authors = ["SinoCode Team"]
+license = "Apache-2.0"
+repository = "https://github.com/sinocode-community/sinocode"
+
+[dependencies]
+# 异步运行时
+tokio = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+
+# 序列化
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+
+# 错误处理
+thiserror = { workspace = true }
+# anyhow 已移除
+
+# 日志
+tracing = { workspace = true }
+
+# 目录路径
+dirs = { workspace = true }
+
+# HTTP 客户端（市场系统）
+reqwest = { workspace = true }
+
+# 时间（市场配置时间戳）
+chrono = { workspace = true }
+
+# 临时目录（市场安装）
+tempfile = { workspace = true }
+
+# 内部依赖
+sinocode-tools = { workspace = true }
+# sinocode-sandbox 已移除：未直接使用
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+pretty_assertions = { workspace = true }

@@ -1,3 +1,64 @@
+> **更名说明**：本项目自 2026-10-15 起由 **CnCoder** 更名为 **SinoCode**（crate 前缀
+> `cncoder-*` → `sinocode-*`，二进制 `cncoder` → `sinocode`，环境变量 `CNCODER_*` →
+> `SINOCODE_*`，数据目录 `~/.cncoder/` → `~/.sinocode/`）。本文件更早的历史记录保留
+> 原名，不做改写。Tauri identifier `com.cncoder.app` 刻意保留，以维持 WebView2 用户数据目录
+> （`%LOCALAPPDATA%\com.cncoder.app`）与 Windows 通知 AUMID 的连续性。注意：NSIS 的卸载注册键
+> 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
+> `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
+
+## [1.0.474] — 2026-10-15
+
+### 修复：工具执行成功但结果被历史修复误删（9 处「工具调用未完成」占位符）
+
+- **背景**（1.0.472 会话实证，`session_202610150656284760001` 等 3 个会话共 9 处）：
+  `read_file` / `edit_file` / `run_command` 等调用的事件显示
+  `ToolCallFinished(success=true)` 已发出、真实结果也曾入列，但下一轮历史里只剩
+  「工具调用未完成：未收到有效的工具执行结果」占位符；prompt token 实测仅 +234，
+  证明结果在下一轮 repair 前已被删除。
+- **根因**：`step_decide` 在 assistant(tool_calls) 已入列、tool 结果尚未 push 的
+  窗口注入 system 提示（只读重读打转收敛提示 `ChatMessage::system(&hint)` 等）；
+  下一轮 `repair_unpaired_tool_calls` 第 2 步的**严格顺序判定**把夹在中间的 system
+  视为隔断，误删其后的真实 tool_result，第 3 步再补上占位符。GUI 保存会话时过滤
+  system 消息，故会话文件里看不到这条插入的提示（分析时的假阴性来源）。
+- **修复 1**（`agent.rs` repair 第 3 步）：补占位前先 `tool_result_store::get_result`
+  取回全量真实结果（`finalize_tool_call` 执行时已存入），命中即无损恢复并附
+  「已从本地完整结果存储恢复」说明；未命中才补占位，且文案改为可行动指引
+  （用相同或更完整参数重新调用 / `read_tool_result` 取回），不再只报"未收到"。
+- **修复 2**（`agent.rs` step_execute 尾部）：新增配对安全网——本轮已执行的
+  tool_calls 若缺失配对 tool 结果而 store 命中，同迭代内立即补回，不等下一轮
+  repair；store 无结果的（异步未完成）留给 repair 兜底，避免给未完成调用写占位。
+- 验证：`cargo test -p sinocode-core -p sinocode-tools` 2029 + 563 全通过 0 失败。
+
+### 工具调用参数硬约束（用户要求）
+
+- **系统提示词**（`context.rs`「工具使用」段首条）：新增硬约束——调用任何工具之前
+  必须先准备好该工具的**全部必要参数**，逐项核对参数说明中的必填项，缺任何一个
+  必填参数就禁止发起调用，先补齐参数来源；不得用空串/占位符冒充必填值。
+  新增回归测试 `test_system_prompt_requires_all_required_args_before_tool_call`。
+- **执行期防护补全**（`agent.rs` process_tool_calls 路径，收尾此前未完成的半成品）：
+  空参数调用一律 Skip 并回「请提供必填参数」；`required_params` 缺参检查接线到
+  `Self::required_params`（此前调用点与字段初始化均缺，无法编译）；fan-out 重复
+  拦截移到参数守卫之前，保证拦截语义优先反馈给模型。
+
+### 批次进度文案：禁止 Start-Sleep 轮询等待子代理
+
+- `tool_result_store.rs` `render_running` 结尾新增【等待方式】：明确禁止用
+  `Start-Sleep`/循环 sleep 轮询等待子代理（纯空转且烧 token），直接结束本轮回复
+  即可，批次完成后系统自动回填结果并恢复工作流。
+
+### 工程修复（编译损坏 / 改名遗留）
+
+- `agent.rs`：补上 `tool_params` 缺失的闭合括号；`AgentLoop::new` 中误加的
+  `self.*` 赋值改为在 `Self { ... }` 初始化器中设置 `consecutive_tool_calls`/`locked`；
+  `record_tool_call` 尾截断改用 `get_mut`（原索引写法类型不匹配）。
+- 改名遗留测试修正（`cncoder`(10 字符) → `sinocode` 后长度/距离假设失效）：
+  `process_title` 两处截断断言（前缀 `sinocode:c:` 实为 11 字符）、
+  `suggest_path_correction` 根名拼写错误用例（`coder`→`sinocode` 距离超阈值，
+  改为 `sinoocde`/`sinocod`）。
+- GUI 构建：清理 tauri 构建脚本陈旧缓存（内嵌旧路径
+  `D:\develop\cncoder\target\...` 导致 build script 读取失败），`cargo check
+  --workspace` 恢复通过。
+
 ## [1.0.473] — 2026-10-15
 
 ### 修复：子代理"派发话术"被网关截断后仍被当最终回复（任务零产出静默完成）

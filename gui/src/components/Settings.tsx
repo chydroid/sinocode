@@ -276,7 +276,7 @@ interface McpServerInfo {
   onDemand?: boolean;
 }
 
-// Hook 条目（与后端 cncoder_plugins::Hook 对应）
+// Hook 条目（与后端 sinocode_plugins::Hook 对应）
 // R11-F7: 补全 timeout/async_run/agent_config 字段，与后端 Hook 结构体一致
 interface HookEntry {
   name: string;
@@ -330,7 +330,7 @@ export default function Settings({ onClose }: SettingsProps) {
   // 编辑器：保存时自动格式化（纯前端 localStorage，不走后端 config）
   const [autoFormat, setAutoFormat] = useState(() => {
     try {
-      return typeof localStorage !== "undefined" && localStorage.getItem("cncoder:autoFormat") === "true";
+      return typeof localStorage !== "undefined" && localStorage.getItem("sinocode:autoFormat") === "true";
     } catch {
       return false;
     }
@@ -1286,11 +1286,11 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     base_url?: string;
   }) => {
     setEditingProvider(provider);
-    // 清洗可能被污染的模型数据：默认模型不能是内部标记 __cncoder_auto__，
+    // 清洗可能被污染的模型数据：默认模型不能是内部标记 __sinocode_auto__，
     // 若为空或为标记则回退到列表第一个；同时过滤掉列表中的内部标记
-    const cleanModels = (provider.available_models || []).filter(m => m !== "__cncoder_auto__");
+    const cleanModels = (provider.available_models || []).filter(m => m !== "__sinocode_auto__");
     let cleanModel = provider.model;
-    if (cleanModel === "__cncoder_auto__" || !cleanModel) {
+    if (cleanModel === "__sinocode_auto__" || !cleanModel) {
       cleanModel = cleanModels[0] || "";
     }
     // v1.0.284 修复：编辑自定义 OpenAI 提供商时，提供商类型下拉框应显示「自定义 OpenAI 兼容」，
@@ -1434,8 +1434,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
   const addDialogModel = useCallback(() => {
     const m = newDialogModel.trim();
     if (!m) return;
-    if (m === "__cncoder_auto__") {
-      setProviderDialogFetchError("不允许添加内部标记模型 __cncoder_auto__");
+    if (m === "__sinocode_auto__") {
+      setProviderDialogFetchError("不允许添加内部标记模型 __sinocode_auto__");
       return;
     }
     setProviderDialogForm(prev => {
@@ -1786,7 +1786,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
         break;
       case "fetch":
         fillNoKey("Fetch", "uvx", "mcp-server-fetch");
-        toast("info", "已填充 Fetch 参数（官方 Python 包，uvx 运行）；若报命令不存在请先 pip install uv 并重启 CnCoder", 6000);
+        toast("info", "已填充 Fetch 参数（官方 Python 包，uvx 运行）；若报命令不存在请先 pip install uv 并重启 SinoCode", 6000);
         break;
       case "npms":
         fillNoKey("npm Search", "npx", "-y mcp-server-npms");
@@ -1915,7 +1915,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               <FiAlertCircle className="w-4 h-4 text-accent flex-shrink-0 mt-0.5" />
               <p className="text-xs text-text-secondary">
                 {configuredProviders.length === 0
-                  ? "欢迎使用 CnCoder！请通过下方向导完成首次模型配置（仅需 3 步）。"
+                  ? "欢迎使用 SinoCode！请通过下方向导完成首次模型配置（仅需 3 步）。"
                   : "修改配置后点击底部「保存」按钮，系统会先测试连接，连接成功才会保存配置。"}
               </p>
             </div>
@@ -3200,9 +3200,9 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
         return (
           <div className="space-y-5">
             <div className="rounded border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-text-secondary leading-relaxed">
-              此地址/端口仅对独立的 <code className="px-1 py-0.5 rounded bg-border/30">cncoder-server</code> 进程生效，
+              此地址/端口仅对独立的 <code className="px-1 py-0.5 rounded bg-border/30">sinocode-server</code> 进程生效，
               GUI 桌面应用本身不内置也不启动 HTTP 服务。修改后需自行运行
-              <code className="px-1 py-0.5 rounded bg-border/30 mx-1">cncoder-server</code>
+              <code className="px-1 py-0.5 rounded bg-border/30 mx-1">sinocode-server</code>
               并重启该进程，配置不会影响当前 GUI 窗口。
             </div>
             <SettingField
@@ -3341,7 +3341,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 checked={autoFormat}
                 onChange={(v) => {
                   setAutoFormat(v);
-                  try { localStorage.setItem("cncoder:autoFormat", String(v)); } catch { /* ignore */ }
+                  try { localStorage.setItem("sinocode:autoFormat", String(v)); } catch { /* ignore */ }
                 }}
                 label="保存时自动格式化"
               />
@@ -3643,7 +3643,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     </button>
                   </span>
                   <span className="text-accent">Fetch</span>
-                  <span>命令: <code className="text-text-secondary">uvx</code> 参数: <code className="text-text-secondary">mcp-server-fetch</code>（官方 Python 包；需先装 uv：终端执行 <code className="text-text-secondary">pip install uv</code>，装完重启 CnCoder）
+                  <span>命令: <code className="text-text-secondary">uvx</code> 参数: <code className="text-text-secondary">mcp-server-fetch</code>（官方 Python 包；需先装 uv：终端执行 <code className="text-text-secondary">pip install uv</code>，装完重启 SinoCode）
                     <button
                       type="button"
                       onClick={() => fillRecommendedMcp("fetch")}
@@ -3682,7 +3682,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     <li>确认已安装对应运行时：npm 类需 Node.js（<code className="text-text-secondary">where npx</code>），Python 类需 uv（<code className="text-text-secondary">pip install uv</code>）</li>
                     <li>如果报 "program not found"，在终端执行 <code className="text-text-secondary">where npx</code> 确认命令所在路径，填入"命令"字段</li>
                     <li>如果报 "不是有效的 Win32 应用程序"，在"命令"字段填入 <code className="text-text-secondary">cmd.exe</code>，参数开头加 <code className="text-text-secondary">/c</code> 和原命令路径（如 <code className="text-text-secondary">/c C:\Users\用户名\AppData\Roaming\npm\npx.cmd</code>）</li>
-                    <li>安装运行时或修改 PATH 后，需重启 CnCoder 才能生效</li>
+                    <li>安装运行时或修改 PATH 后，需重启 SinoCode 才能生效</li>
                   </ol>
                 </div>
               </div>
@@ -3904,7 +3904,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 <h3 className="text-sm font-medium text-text">API Key 环境变量（推荐）</h3>
               </div>
               <p className="text-xs text-text-secondary leading-relaxed">
-                CnCoder 已内置从环境变量读取 API Key 的能力。为避免密钥明文写入配置文件（有泄露风险），
+                SinoCode 已内置从环境变量读取 API Key 的能力。为避免密钥明文写入配置文件（有泄露风险），
                 强烈推荐以下两种方式之一：
               </p>
               <div className="space-y-2 pl-2">
@@ -3922,7 +3922,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 </div>
               </div>
               <div className="mt-2 p-2 bg-accent/10 border border-accent/20 rounded text-2xs text-text-secondary">
-                💡 设置系统环境变量：Windows 搜索「环境变量」→ 编辑用户变量 → 新建 → 变量名如 <code>OPENAI_API_KEY</code>，值粘贴你的 key → 重启 CnCoder 生效。
+                💡 设置系统环境变量：Windows 搜索「环境变量」→ 编辑用户变量 → 新建 → 变量名如 <code>OPENAI_API_KEY</code>，值粘贴你的 key → 重启 SinoCode 生效。
               </div>
             </div>
 
@@ -3933,8 +3933,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 <h3 className="text-sm font-medium text-text">Git 仓库访问令牌（PAT）</h3>
               </div>
               <p className="text-xs text-text-secondary leading-relaxed">
-                CnCoder 内置打包上传、Gitee/GitHub Release 等功能需要仓库写权限。
-                请在系统环境变量中设置以下令牌之一（或多个），CnCoder 启动时会自动读取：
+                SinoCode 内置打包上传、Gitee/GitHub Release 等功能需要仓库写权限。
+                请在系统环境变量中设置以下令牌之一（或多个），SinoCode 启动时会自动读取：
               </p>
               <div className="space-y-1.5">
                 <div className="flex items-center gap-3 text-xs">
@@ -3947,7 +3947,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 </div>
               </div>
               <div className="p-2 bg-accent/10 border border-accent/20 rounded text-2xs text-text-secondary">
-                💡 Windows 设置环境变量后，需<b>重启 CnCoder</b>才能生效。可在 PowerShell 临时验证：<code className="ml-1 bg-surface-active px-1 rounded">[Environment]::GetEnvironmentVariable('GITEE_PAT','User')</code>
+                💡 Windows 设置环境变量后，需<b>重启 SinoCode</b>才能生效。可在 PowerShell 临时验证：<code className="ml-1 bg-surface-active px-1 rounded">[Environment]::GetEnvironmentVariable('GITEE_PAT','User')</code>
               </div>
             </div>
           </div>
@@ -4149,7 +4149,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                       </p>
                     )}
                     <p className="text-2xs text-text-tertiary">
-                      CnCoder 启动时会自动从系统环境变量读取该值。推荐设置 Windows 系统环境变量，
+                      SinoCode 启动时会自动从系统环境变量读取该值。推荐设置 Windows 系统环境变量，
                       避免明文写入配置文件。
                       {providerDialogForm.use_env && providerDialogEnvStatus === false && (
                         <>

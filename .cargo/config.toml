@@ -11,11 +11,11 @@
 #   3. RUSTFLAGS 静态链接 CRT（产物不依赖 MinGW 运行时 DLL）
 #   4. 独立 CARGO_TARGET_DIR（避免与 MSVC 主 target 缓存互相污染）
 #
-# 所有 [env] 项 force = false：已有同名环境变量优先（保留 .cncoder/*.ps1
+# 所有 [env] 项 force = false：已有同名环境变量优先（保留 .sinocode/*.ps1
 # 显式覆盖的能力，不破坏现有 GNU 构建脚本约定）。
 #
 # 需要 MSVC 的显式命令仍可用：cargo build --target x86_64-pc-windows-msvc
-# 或临时覆盖 RUSTUP_TOOLCHAIN（见 .cncoder/cli_gnu_build.ps1 的范式）。
+# 或临时覆盖 RUSTUP_TOOLCHAIN（见 .sinocode/cli_gnu_build.ps1 的范式）。
 # =============================================================================
 
 [build]
@@ -34,5 +34,5 @@ RUSTFLAGS = { value = "-C target-feature=+crt-static", force = false }
 # 独立 target 目录（相对项目根，避免与 MSVC 主 target 缓存互相污染）
 CARGO_TARGET_DIR = { value = "target-gnu-cli", force = false }
 # GUI 侧 larksuite-oapi-sdk-rs 的 build script 需 protoc 编译 .proto；
-# 项目自带 .cncoder/protoc/bin/protoc.exe（相对项目根），免装系统 protobuf。
-PROTOC = { value = ".cncoder/protoc/bin/protoc.exe", force = false }
+# 项目自带 .sinocode/protoc/bin/protoc.exe（相对项目根），免装系统 protobuf。
+PROTOC = { value = ".sinocode/protoc/bin/protoc.exe", force = false }

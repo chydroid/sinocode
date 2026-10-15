@@ -568,7 +568,7 @@ export function useAgent() {
             "发送消息后 30 秒内未收到任何响应事件。可能的原因：",
             "1. 模型 API 返回了错误（请检查模型名是否正确、API Key 是否有效）",
             "2. 网络连接问题（请检查是否能访问模型 API 地址）",
-            "3. 后端 Agent 异常（请查看日志：%APPDATA%\\cncoder\\logs\\app.log）",
+            "3. 后端 Agent 异常（请查看日志：%APPDATA%\\sinocode\\logs\\app.log）",
             "",
             "请尝试：点击停止按钮，检查设置中的模型配置，或重启应用。",
           ].join("\n");

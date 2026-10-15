@@ -1,20 +1,20 @@
 # 开发文档
 
-本文档面向 CnCoder 的开发者，整理项目结构、工程质量指标与开发路线图。用户使用指南见 [README.md](README.md)。
+本文档面向 SinoCode 的开发者，整理项目结构、工程质量指标与开发路线图。用户使用指南见 [README.md](README.md)。
 
 ## 项目结构
 
 ```
-cncoder/
+sinocode/
 ├── crates/
-│   ├── cncoder-core/       # 核心引擎：Agent Loop、上下文、会话、记忆、调度
-│   ├── cncoder-models/     # 模型抽象层：多 provider 适配、effort 路由
-│   ├── cncoder-tools/      # 工具系统：内置工具、MCP 客户端、工具检索
-│   ├── cncoder-sandbox/    # 安全沙箱：权限、隔离、审计
-│   ├── cncoder-plugins/    # 插件系统：Skills/Hooks/Subagents/Commands
-│   ├── cncoder-cli/        # CLI：TUI、Headless、补全、MCP Server
-│   ├── cncoder-server/     # 本地 HTTP 服务：供 GUI 调用
-│   └── cncoder-codegraph/  # 代码图：符号索引、依赖解析、代码上下文
+│   ├── sinocode-core/       # 核心引擎：Agent Loop、上下文、会话、记忆、调度
+│   ├── sinocode-models/     # 模型抽象层：多 provider 适配、effort 路由
+│   ├── sinocode-tools/      # 工具系统：内置工具、MCP 客户端、工具检索
+│   ├── sinocode-sandbox/    # 安全沙箱：权限、隔离、审计
+│   ├── sinocode-plugins/    # 插件系统：Skills/Hooks/Subagents/Commands
+│   ├── sinocode-cli/        # CLI：TUI、Headless、补全、MCP Server
+│   ├── sinocode-server/     # 本地 HTTP 服务：供 GUI 调用
+│   └── sinocode-codegraph/  # 代码图：符号索引、依赖解析、代码上下文
 ├── gui/
 │   ├── src/                # React 前端
 │   └── src-tauri/          # Tauri Rust 后端
@@ -29,7 +29,7 @@ cncoder/
 
 ## 工程质量要求
 
-CnCoder 对代码质量有严格要求，任何提交合入前都应满足以下门槛：
+SinoCode 对代码质量有严格要求，任何提交合入前都应满足以下门槛：
 
 - **测试通过**：`cargo test --workspace --lib` 全部通过，每次迭代需进行多轮验证（渲染、功能、按钮响应等）
 - **Lint 干净**：`cargo clippy --workspace --all-targets -- -D warnings` 零警告
@@ -40,7 +40,7 @@ CnCoder 对代码质量有严格要求，任何提交合入前都应满足以下
 ### 发布规范
 
 - 版本号遵循 SemVer。**唯一版本源是根 `Cargo.toml` 的 `[workspace.package].version`**，其余（各 crate、`tauri.conf.json`、`package.json`、README）一律由 `scripts/sync-version.ps1` 同步，不要手改
-- 每次发布默认构建 EXE 安装包（`CnCoder_<version>_x64-setup.exe`），并创建 git tag 与 Gitee Release
+- 每次发布默认构建 EXE 安装包（`SinoCode_<version>_x64-setup.exe`），并创建 git tag 与 Gitee Release
 
 #### 构建命令
 
@@ -57,8 +57,8 @@ CnCoder 对代码质量有严格要求，任何提交合入前都应满足以下
 
 `build.ps1` 会自动完成版本同步与产物校验，**不要手工跳过**——它们针对的是两类「静默产出错误产物」的故障：
 
-1. **构建前同步 + 回读校验**：`tauri.conf.json` 版本落后于 `Cargo.toml` 时，Tauri **不会报错**，照常编译新代码，却让 makensis 按旧版本号命名产物，并静默覆盖同名旧包（实测：编译 1.0.435 的代码，产出 `CnCoder_1.0.434_x64-setup.exe`）。脚本会先同步、再回读 `tauri.conf.json` 确认一致，不一致直接中止。
-2. **打包后校验产物名**：比对 `CnCoder_<Cargo.toml版本>_x64-setup.exe` 是否存在，不一致即失败并列出实际产出。
+1. **构建前同步 + 回读校验**：`tauri.conf.json` 版本落后于 `Cargo.toml` 时，Tauri **不会报错**，照常编译新代码，却让 makensis 按旧版本号命名产物，并静默覆盖同名旧包（实测：编译 1.0.435 的代码，产出 `SinoCode_1.0.434_x64-setup.exe`）。脚本会先同步、再回读 `tauri.conf.json` 确认一致，不一致直接中止。
+2. **打包后校验产物名**：比对 `SinoCode_<Cargo.toml版本>_x64-setup.exe` 是否存在，不一致即失败并列出实际产出。
 
 > 换句话说：只要走 `build.ps1 -WithNsis`，就不可能再发出名实不符的包。
 > 确需跳过同步时用 `-SkipVersionSync`，但要自己承担风险。

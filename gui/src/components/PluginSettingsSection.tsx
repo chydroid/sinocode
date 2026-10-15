@@ -562,7 +562,7 @@ export default function PluginSettingsSection() {
         <div className="flex items-start gap-2">
           <FiPackage className="w-4 h-4 text-accent flex-shrink-0 mt-0.5" />
           <p className="text-xs text-text-secondary leading-relaxed">
-            官方插件一键安装到 <code className="text-accent">~/.cncoder/plugins/</code>。
+            官方插件一键安装到 <code className="text-accent">~/.sinocode/plugins/</code>。
             按需连接型插件在使用相关技能前不会建立任何 MCP 连接、不占用工具列表；
             API Key 仅保存在本地，界面不会回显。
           </p>

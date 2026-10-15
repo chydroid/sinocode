@@ -22,11 +22,11 @@
 
 ## 二、质量门证据（AC-9）
 
-- `cargo test --workspace`：全绿（cncoder-core 2031、cncoder-tools 316、cncoder-plugins 190、cncoder-gui 28、cncoder-cli 46、cncoder-server 31 等，0 失败）
+- `cargo test --workspace`：全绿（sinocode-core 2031、sinocode-tools 316、sinocode-plugins 190、sinocode-gui 28、sinocode-cli 46、sinocode-server 31 等，0 失败）
 - `cargo clippy --workspace --all-targets`：零警告（修复了 needless_lifetimes、type_complexity、doc_lazy_continuation、needless_borrow、unnecessary_get_then_check 共 13 处，其中 8 处为无关文件 rustfmt 噪音已还原）
 - `cargo fmt`：通过（仅格式化本需求涉及文件）
 - 前端：`npx tsc --noEmit` 零错误；`npm run build`（vite）成功
-- 构建：CLI `cargo build -p cncoder-cli --release` 成功，`cncoder --version` = 1.0.408；GUI `npx tauri build` 产出 `CnCoder_1.0.408_x64-setup.exe`
+- 构建：CLI `cargo build -p sinocode-cli --release` 成功，`sinocode --version` = 1.0.408；GUI `npx tauri build` 产出 `SinoCode_1.0.408_x64-setup.exe`
 
 ## 三、初评问题与处置
 
@@ -44,7 +44,7 @@
 | B5 | headless/server 无 AgentLoop，on-demand 无法激活 | **接受（既定决策）**：两入口仅调和非按需插件 MCP；交互式 CLI/GUI 接线完整。spec 已明确范围 |
 | B6 | CLI 不接持久记忆 | **接受（非回归）**：持久记忆为既有 GUI 能力，本次仅增强预算/沉淀 |
 
-修复后复跑：cncoder-core+cncoder-plugins 全量测试绿（2031+190），workspace clippy 零警告，release 双产物重新构建成功。
+修复后复跑：sinocode-core+sinocode-plugins 全量测试绿（2031+190），workspace clippy 零警告，release 双产物重新构建成功。
 
 ## 四、安全专项结论
 

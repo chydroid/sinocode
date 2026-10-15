@@ -42,7 +42,7 @@ interface I18nContextValue {
 
 const I18nContext = createContext<I18nContextValue | null>(null);
 
-const STORAGE_KEY = "cncoder.language";
+const STORAGE_KEY = "sinocode.language";
 
 /// 从 localStorage 读取语言（同步，用于初始值）
 function readLocalLanguage(): Language {

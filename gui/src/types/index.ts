@@ -29,7 +29,7 @@ export interface ToolCall {
 }
 
 // "让AI自行选择" 模型哨兵值
-export const AUTO_MODEL_SELECT = "__cncoder_auto__";
+export const AUTO_MODEL_SELECT = "__sinocode_auto__";
 export const AUTO_MODEL_SELECT_LABEL = "让AI自行选择";
 
 // 应用配置

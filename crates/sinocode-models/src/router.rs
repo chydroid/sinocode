@@ -1,0 +1,1983 @@
+// =============================================================================
+// SinoCode Models - 模型路由器
+// =============================================================================
+// 智能模型路由：根据任务复杂度自动选择最优模型。
+//
+// 路由策略：
+//   简单任务 → 快速廉价模型（Haiku / GPT-5-mini）
+//   中等任务 → 平衡模型（Sonnet / GPT-5）
+//   复杂任务 → 最强模型（Opus / GPT-5.4）
+//   探索任务 → 轻量模型（Haiku）
+//   用户可手动指定模型，覆盖自动路由
+// =============================================================================
+
+use crate::error::{ModelError, ModelResult};
+use crate::failover::classify_failover_error_message;
+use crate::provider::ModelProvider;
+use crate::types::{ChatRequest, ChatResponse, ChatStreamChunk};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// "让AI自行选择" 模型哨兵值
+///
+/// 当用户在聊天框选择此值时，模型路由将根据任务复杂度自动选择模型。
+pub const AUTO_MODEL_SELECT: &str = "__sinocode_auto__";
+
+/// P1-1：动态模型目录缓存 TTL（秒）。
+///
+/// TTL 内的动态拉取结果直接复用，避免每次打开模型下拉都请求 provider 端点；
+/// 用户手动刷新时以 `force_refresh=true` 绕过 TTL。
+pub const MODEL_CATALOG_TTL_SECS: u64 = 300;
+
+/// P1-1：单个 provider 的动态模型目录缓存条目
+///
+/// 仅缓存**成功拉取到的动态列表**；拉取失败不写缓存，下次调用仍会重试。
+/// 最终对外返回的是「动态列表 ∪ 静态 config.available_models」并集，并集在
+/// 读取时现算（静态配置来自 provider config，不单独缓存）。
+#[derive(Debug, Clone)]
+struct CachedCatalog {
+    /// 拉取成功的时刻
+    fetched_at: Instant,
+    /// provider 端点返回的动态模型目录
+    dynamic_models: Vec<String>,
+}
+
+/// 判断错误是否为"模型不被提供商支持"类错误
+///
+/// 配置污染可能把模型加入不支持它的提供商列表（如 minimax-m2.5 混入 mimo 的
+/// available_models），此时 API 返回 "Unsupported model" / "model_not_found"。
+/// 此类确定性错误应尝试下一个声明支持该模型的提供商，而不是直接失败
+/// （HashMap 遍历顺序不定，污染会导致同模型随机路由到错误提供商）。
+fn is_model_unsupported_error(err_msg: &str) -> bool {
+    let msg = err_msg.to_lowercase();
+    msg.contains("unsupported model")
+        || msg.contains("model_not_found")
+        || msg.contains("model not found")
+        || msg.contains("model not exist")
+        || msg.contains("no such model")
+}
+
+// =============================================================================
+// 任务复杂度级别
+// =============================================================================
+
+/// 任务复杂度级别
+///
+/// 用于模型路由决策。根据用户输入的特征自动判断任务复杂度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TaskComplexity {
+    /// 简单任务：代码补全、语法检查、单行修改
+    Simple,
+    /// 中等任务：代码重构、Bug修复、单文件修改
+    Medium,
+    /// 复杂任务：架构设计、大型重构、跨模块改动
+    Complex,
+    /// 探索任务：文件搜索、代码分析、信息收集
+    Exploration,
+}
+
+impl TaskComplexity {
+    /// 根据用户输入的内容自动判断任务复杂度
+    ///
+    /// 判断规则：
+    /// - 包含"架构"、"设计"、"重构"等关键词 → Complex
+    /// - 包含"搜索"、"查找"、"分析"、"探索"等关键词 → Exploration
+    /// - 短消息 (< 50 字符) → Simple
+    /// - 默认 → Medium
+    pub fn from_user_input(input: &str) -> Self {
+        let input_lower = input.to_lowercase();
+
+        // 复杂任务关键词
+        let complex_keywords = [
+            "架构",
+            "设计",
+            "重构",
+            "重写",
+            "迁移",
+            "architecture",
+            "design",
+            "refactor",
+            "rewrite",
+            "migrate",
+            "overhaul",
+        ];
+        if complex_keywords.iter().any(|k| input_lower.contains(k)) {
+            return Self::Complex;
+        }
+
+        // 探索任务关键词
+        let exploration_keywords = [
+            "搜索", "查找", "探索", "分析", "查看", "检查", "search", "find", "explore", "analyze",
+            "check", "look",
+        ];
+        if exploration_keywords.iter().any(|k| input_lower.contains(k)) {
+            return Self::Exploration;
+        }
+
+        // 简单任务：短消息（中文信息密度高，阈值适当降低）
+        if input.chars().count() < 20 {
+            return Self::Simple;
+        }
+
+        // 默认中等
+        Self::Medium
+    }
+}
+
+// =============================================================================
+// 路由配置
+// =============================================================================
+
+/// 模型路由配置
+#[derive(Debug, Clone, Default)]
+pub struct RouterConfig {
+    /// 简单任务使用的模型
+    pub simple_model: String,
+    /// 中等任务使用的模型
+    pub medium_model: String,
+    /// 复杂任务使用的模型
+    pub complex_model: String,
+    /// 探索任务使用的模型
+    pub exploration_model: String,
+    /// 用户手动指定的模型（覆盖自动路由）
+    pub user_override: Option<String>,
+}
+
+impl RouterConfig {
+    /// 创建适用于 Anthropic 模型的配置
+    pub fn anthropic() -> Self {
+        Self {
+            simple_model: "claude-haiku-4-20250514".to_string(),
+            medium_model: "claude-sonnet-4-20250514".to_string(),
+            complex_model: "claude-opus-4-20250514".to_string(),
+            exploration_model: "claude-haiku-4-20250514".to_string(),
+            user_override: None,
+        }
+    }
+}
+
+// =============================================================================
+// 模型路由器
+// =============================================================================
+
+/// 模型路由信息（用于追踪 fallback 决策）
+#[derive(Debug, Clone, Default)]
+pub struct RouteInfo {
+    /// 是否发生了模型回退
+    pub fallback_occurred: bool,
+    /// 原始请求的模型
+    pub original_model: String,
+    /// 实际使用的模型
+    pub actual_model: String,
+    /// 回退原因描述
+    pub fallback_reason: String,
+}
+
+/// 模型路由器
+///
+/// 管理多个模型提供商，根据任务复杂度自动选择最优模型。
+///
+/// # 使用示例
+///
+/// ```ignore
+/// let mut router = ModelRouter::new();
+/// router.add_provider("openai", openai_provider).await?;
+/// router.add_provider("anthropic", anthropic_provider).await?;
+///
+/// // 自动路由
+/// let (provider_name, model) = router.route("重构用户认证模块")?;
+/// ```
+pub struct ModelRouter {
+    /// 已注册的提供商（名称 → 提供商）
+    providers: HashMap<String, Arc<dyn ModelProvider>>,
+
+    /// 默认提供商名称
+    default_provider: Option<String>,
+
+    /// 路由配置
+    config: RouterConfig,
+
+    /// 提供商对应的路由配置
+    provider_configs: HashMap<String, RouterConfig>,
+
+    /// 模型回退链（主模型失败时按顺序尝试）
+    fallback_models: Vec<String>,
+
+    /// 最近一次路由决策信息（用于通知用户模型切换）
+    last_route_info: Mutex<Option<RouteInfo>>,
+
+    /// P1-1：各 provider 的动态模型目录缓存（provider 名称 → 缓存条目）
+    ///
+    /// 用 `Arc<Mutex<..>>` 包裹使 [ModelRouter::clone] 出来的路由器（子代理等）
+    /// 共享同一份缓存，避免克隆体各刷各的。
+    catalog_cache: Arc<Mutex<HashMap<String, CachedCatalog>>>,
+}
+
+impl Clone for ModelRouter {
+    /// 廉价克隆：provider 都是 `Arc<dyn ModelProvider>`（含鉴权/cookie/HTTP 客户端），
+    /// 克隆后子代理拿到的 provider 与父会话完全一致（v1.0.325：修复子代理因使用
+    /// 启动期默认 provider 而丢鉴权，导致 401 "No cookie auth credentials found"）。
+    /// 路由决策为 per-call 状态，克隆体重新开始（last_route_info 置空）。
+    fn clone(&self) -> Self {
+        let mut cloned = Self::new();
+        for (name, provider) in &self.providers {
+            cloned.add_provider(
+                name.clone(),
+                provider.clone(),
+                self.provider_configs.get(name).cloned(),
+            );
+        }
+        if let Some(default) = &self.default_provider {
+            cloned.set_default_provider(default.clone());
+        }
+        cloned.set_router_config(self.config.clone());
+        cloned.set_fallback_models(self.fallback_models.clone());
+        // P1-1：克隆体共享动态目录缓存（同 providers、同鉴权，缓存可安全复用）
+        cloned.catalog_cache = self.catalog_cache.clone();
+        cloned
+    }
+}
+
+impl ModelRouter {
+    /// 创建新的模型路由器
+    pub fn new() -> Self {
+        Self {
+            providers: HashMap::new(),
+            default_provider: None,
+            config: RouterConfig::default(),
+            provider_configs: HashMap::new(),
+            fallback_models: Vec::new(),
+            last_route_info: Mutex::new(None),
+            catalog_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// 按请求中指定的模型解析提供商并发起**流式**推理。
+    ///
+    /// 与 [ModelRouter::chat_with_model] 的提供商解析规则一致（声明该模型的候选 →
+    /// 冷却跳过 → 多候选依次尝试 → 默认提供商兜底），区别仅在于调用 `chat_stream`。
+    /// 供子代理使用：必须与父代理走完全相同的「模型→提供商（含鉴权）」解析链路，
+    /// 同时流式输出可规避非流式请求在长输出时的「响应体读取超时」。
+    pub async fn chat_stream_for_model(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let model = request.model.clone();
+
+        // 收集声明支持该模型的提供商，跳过冷却中的
+        let candidates: Vec<(&String, &Arc<dyn ModelProvider>)> = self
+            .providers
+            .iter()
+            .filter(|(_, p)| p.is_model_available(model.as_str()))
+            .collect();
+
+        let mut last_err: Option<ModelError> = None;
+        for (name, provider) in &candidates {
+            if crate::provider_health::should_skip_provider(name) {
+                tracing::info!("流式推理跳过冷却中的提供商 {}", name);
+                continue;
+            }
+            match provider.chat_stream(request.clone()).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    let err_msg = format!("{}", e);
+                    // v1.0.347：用 classify_failover_error_message 统一判断故障转移策略
+                    // 之前只处理了 is_model_unsupported_error，401/403/429 直接传播错误
+                    let decision = classify_failover_error_message(&err_msg);
+                    if decision.should_mark_unavailable() {
+                        // 401/403/429 等确定性故障：立即触发冷却（连记 3 次失败跳过阈值）
+                        crate::provider_health::record_failure(name);
+                        crate::provider_health::record_failure(name);
+                        crate::provider_health::record_failure(name);
+                        tracing::warn!(
+                            "提供商 {} 因 {} 立即标记冷却，流式尝试下一个候选",
+                            name,
+                            err_msg
+                        );
+                    } else if decision.should_switch_provider() {
+                        crate::provider_health::record_failure(name);
+                        tracing::warn!(
+                            "提供商 {} 拒绝模型 {}（{}），流式尝试下一个候选",
+                            name,
+                            model,
+                            err_msg
+                        );
+                    } else {
+                        crate::provider_health::record_failure(name);
+                        // 瞬时传输错误 / 未知错误：不切换，直接返回让上层重试
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                    continue;
+                }
+            }
+        }
+
+        // 无候选或全部拒绝 → 多 provider 兜底链
+        // v1.0.362：原来只兜底 default_provider，如果它也冷却就直接报错。
+        // 现在遍历所有 provider 的 default_model，只要有一个不冷却就用。
+        tracing::warn!(
+            "模型 {} 无可用候选，default_provider={:?} 也不可用/冷却，尝试遍历全部 provider",
+            model,
+            self.default_provider
+        );
+        for (name, provider) in &self.providers {
+            if crate::provider_health::should_skip_provider(name) {
+                continue;
+            }
+            let fallback_model = provider.config().default_model.clone();
+            if fallback_model.is_empty() {
+                continue;
+            }
+            let mut fallback_request = request.clone();
+            fallback_request.model = fallback_model.clone();
+            tracing::info!(
+                "模型 {} 无可用候选，流式回退到提供商 {} 的默认模型 {}",
+                model,
+                name,
+                fallback_model
+            );
+            match provider.chat_stream(fallback_request).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    tracing::warn!("提供商 {} 兜底模型 {} 也失败: {}", name, fallback_model, e);
+                    continue;
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            crate::error::ModelError::ApiError(format!("未找到支持模型 {} 的可用提供商", model))
+        }))
+    }
+
+    /// 获取最近一次路由决策信息
+    pub fn get_last_route_info(&self) -> Option<RouteInfo> {
+        self.last_route_info.lock().unwrap().clone()
+    }
+
+    /// 清除最近一次路由决策信息
+    pub fn clear_last_route_info(&self) {
+        *self.last_route_info.lock().unwrap() = None;
+    }
+
+    /// 按请求中指定的模型解析提供商并发起**非流式**推理。
+    ///
+    /// 与 [ModelRouter::chat_stream_for_model] 相同的提供商解析/兜底规则，
+    /// 供不支持流式的 provider 作为回退路径使用。
+    pub async fn chat_for_model(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.chat_with_model(request).await
+    }
+
+    /// 设置最近一次路由决策信息
+    fn set_last_route_info(&self, info: RouteInfo) {
+        *self.last_route_info.lock().unwrap() = Some(info);
+    }
+
+    /// 添加模型提供商
+    pub fn add_provider(
+        &mut self,
+        name: impl Into<String>,
+        provider: Arc<dyn ModelProvider>,
+        config: Option<RouterConfig>,
+    ) {
+        let name = name.into();
+        if self.default_provider.is_none() {
+            self.default_provider = Some(name.clone());
+        }
+        if let Some(cfg) = config {
+            self.provider_configs.insert(name.clone(), cfg);
+        }
+        self.providers.insert(name, provider);
+    }
+
+    /// 设置默认提供商
+    pub fn set_default_provider(&mut self, name: impl Into<String>) {
+        self.default_provider = Some(name.into());
+    }
+
+    /// 获取默认提供商
+    pub fn default_provider_name(&self) -> Option<&str> {
+        self.default_provider.as_deref()
+    }
+
+    /// 获取提供商数量
+    pub fn provider_count(&self) -> usize {
+        self.providers.len()
+    }
+
+    /// 路由器内是否有任一提供商声明支持该模型（v1.0.325：供子代理选模型时
+    /// 做可用性校验，避免再用启动期固定 provider 的模型列表误判而调包模型名）
+    pub fn is_model_available(&self, model: &str) -> bool {
+        self.providers.values().any(|p| p.is_model_available(model))
+    }
+
+    /// 默认提供商的默认模型名（找不到默认提供商时返回 None）
+    pub fn default_model(&self) -> Option<String> {
+        self.default_provider
+            .as_ref()
+            .and_then(|name| self.providers.get(name))
+            .map(|p| p.config().default_model.clone())
+    }
+
+    /// 用户手动指定模型（覆盖自动路由）
+    pub fn set_user_override(&mut self, model: Option<String>) {
+        self.config.user_override = model;
+    }
+
+    /// 获取当前的用户模型覆盖设置
+    pub fn user_override(&self) -> Option<String> {
+        self.config.user_override.clone()
+    }
+
+    /// 设置模型回退链（主模型失败时按顺序尝试）
+    pub fn set_fallback_models(&mut self, models: Vec<String>) {
+        self.fallback_models = models;
+    }
+
+    /// 设置路由配置（覆盖默认的 RouterConfig）
+    ///
+    /// 用于根据已注册提供商的实际可用模型设置路由策略，
+    /// 避免使用 RouterConfig::default() 中硬编码的模型名。
+    pub fn set_router_config(&mut self, config: RouterConfig) {
+        // 保留现有的 user_override（如果已设置）
+        let existing_override = self.config.user_override.take();
+        self.config = config;
+        if existing_override.is_some() {
+            self.config.user_override = existing_override;
+        }
+    }
+
+    /// 获取路由配置的引用（用于在 send_message 中复制到 cloned_router）
+    pub fn router_config(&self) -> &RouterConfig {
+        &self.config
+    }
+
+    /// 获取回退模型链
+    pub fn fallback_models(&self) -> &[String] {
+        &self.fallback_models
+    }
+
+    /// 查找支持指定模型的提供商
+    ///
+    /// 优先返回非冷却期的提供商。
+    fn find_provider_for_model(
+        &self,
+        model: &str,
+    ) -> Result<(String, String), crate::error::ModelError> {
+        // 第一轮：跳过冷却期的 provider
+        for (name, provider) in &self.providers {
+            if provider.is_model_available(model)
+                && !crate::provider_health::should_skip_provider(name)
+            {
+                return Ok((name.clone(), model.to_string()));
+            }
+        }
+        // 第二轮：所有支持该模型的 provider 都在冷却期，降级返回第一个支持的
+        for (name, provider) in &self.providers {
+            if provider.is_model_available(model) {
+                tracing::warn!(
+                    "所有支持模型 '{}' 的 provider 都在冷却期，降级使用 {}",
+                    model,
+                    name
+                );
+                return Ok((name.clone(), model.to_string()));
+            }
+        }
+        Err(crate::error::ModelError::ApiError(format!(
+            "模型 '{}' 不在任何已注册提供商的可用模型列表中",
+            model
+        )))
+    }
+
+    /// 解析当前应生效的推理提供商（用于绑定 AgentLoop）
+    ///
+    /// 若用户通过 /model 覆盖了具体模型，则返回提供该模型的提供商；
+    /// 否则返回默认提供商。
+    ///
+    /// 修复 R27-BUG：此前 AgentLoop 始终绑定 `default_provider`，切换模型后
+    /// 实际请求仍打到旧提供商（如账号已封禁的 SCNet），而 route_info 却显示新
+    /// 提供商，导致用户误以为路由异常且持续收到旧提供商的错误（如 HTTP 431）。
+    pub fn resolve_agent_provider_name(&self) -> Option<String> {
+        if let Some(user_model) = self.config.user_override.as_deref() {
+            if user_model != AUTO_MODEL_SELECT {
+                if let Ok((name, _)) = self.find_provider_for_model(user_model) {
+                    tracing::info!(
+                        "AgentLoop 绑定提供商: {}（用户覆盖模型 {}）",
+                        name,
+                        user_model
+                    );
+                    return Some(name);
+                }
+            }
+        }
+        let fallback = self.default_provider_name().map(String::from);
+        tracing::info!("AgentLoop 绑定默认提供商: {:?}", fallback);
+        fallback
+    }
+
+    /// 自动路由：根据任务复杂度选择最优模型
+    ///
+    /// 支持三种模式：
+    /// 1. 用户指定具体模型 → 直接使用（带健康检查）
+    /// 2. 用户选择 "让AI自行选择" → 根据任务复杂度选择 simple_model/complex_model
+    ///    并实现双向回退（simple 不可用 → complex，反之亦然）
+    /// 3. 无用户指定 → 使用 RouterConfig 默认配置
+    ///
+    /// # 参数
+    /// - `user_input`: 用户输入，用于判断任务复杂度
+    ///
+    /// # 返回
+    /// - `(provider_name, model_name)`: 选中的提供商名称和模型名称
+    pub fn route(&self, user_input: &str) -> ModelResult<(String, String)> {
+        if self.providers.is_empty() {
+            return Err(crate::error::ModelError::ApiError(
+                "尚未注册任何模型提供商，请先在设置中配置 API Key".to_string(),
+            ));
+        }
+
+        // ── 模式 1：用户选择了 "让AI自行选择" ──
+        if let Some(ref user_model) = self.config.user_override {
+            if user_model == AUTO_MODEL_SELECT {
+                return self.route_auto_select(user_input);
+            }
+
+            // ── 模式 2：用户指定了具体模型 ──
+            match self.find_provider_for_model(user_model) {
+                Ok(result) => Ok(result),
+                Err(_) => {
+                    // 用户指定的模型不在任何提供商的可用列表中
+                    // 回退到自动路由
+                    tracing::warn!("用户指定的模型 '{}' 不可用，回退到自动路由", user_model);
+                    self.route_auto_select(user_input)
+                }
+            }
+        } else {
+            // ── 模式 3：无用户指定 → 使用 RouterConfig 默认配置 ──
+            self.route_default(user_input)
+        }
+    }
+
+    /// AI 自动选择模式：根据任务复杂度从配置的 simple/complex 模型中选择
+    ///
+    /// 回退策略：
+    /// - 简单任务优先使用 simple_model，不可用时回退到 complex_model
+    /// - 复杂/中等/探索任务优先使用 complex_model，不可用时回退到 simple_model
+    /// - 两个都不可用时回退到默认提供商的 default_model
+    fn route_auto_select(&self, user_input: &str) -> ModelResult<(String, String)> {
+        let complexity = TaskComplexity::from_user_input(user_input);
+
+        // 清除上一次路由信息
+        *self.last_route_info.lock().unwrap() = None;
+
+        // 如果所有模型配置都为空，直接回退到默认提供商
+        if self.config.simple_model.is_empty()
+            && self.config.medium_model.is_empty()
+            && self.config.complex_model.is_empty()
+            && self.config.exploration_model.is_empty()
+        {
+            tracing::info!("AI 自动选择: 所有模型配置为空，回退到默认提供商");
+            return self.fallback_to_default_provider(complexity, "(未指定)", "(未指定)");
+        }
+
+        // 确定主模型和备选模型
+        let (primary_model, fallback_model, complexity_label) = match complexity {
+            TaskComplexity::Simple => {
+                let primary = if !self.config.simple_model.is_empty() {
+                    &self.config.simple_model
+                } else {
+                    &self.config.medium_model
+                };
+                let fallback = if !self.config.complex_model.is_empty() {
+                    &self.config.complex_model
+                } else {
+                    &self.config.medium_model
+                };
+                (primary, fallback, "简单")
+            }
+            TaskComplexity::Medium => {
+                let primary = if !self.config.complex_model.is_empty() {
+                    &self.config.complex_model
+                } else if !self.config.medium_model.is_empty() {
+                    &self.config.medium_model
+                } else {
+                    &self.config.simple_model
+                };
+                let fallback = if !self.config.simple_model.is_empty() {
+                    &self.config.simple_model
+                } else {
+                    &self.config.medium_model
+                };
+                (primary, fallback, "中等")
+            }
+            TaskComplexity::Complex | TaskComplexity::Exploration => {
+                let primary = if !self.config.complex_model.is_empty() {
+                    &self.config.complex_model
+                } else if !self.config.medium_model.is_empty() {
+                    &self.config.medium_model
+                } else {
+                    &self.config.simple_model
+                };
+                let fallback = if !self.config.simple_model.is_empty() {
+                    &self.config.simple_model
+                } else {
+                    &self.config.medium_model
+                };
+                (primary, fallback, "复杂")
+            }
+        };
+
+        tracing::info!(
+            "AI 自动选择: 复杂度={:?}({}), 主模型={}, 备选模型={}",
+            complexity,
+            complexity_label,
+            primary_model,
+            fallback_model
+        );
+
+        // 尝试主模型
+        match self.find_provider_for_model(primary_model) {
+            Ok((provider, model)) => {
+                tracing::info!(
+                    "AI 自动选择成功: 使用 {} 模型 (复杂度={})",
+                    model,
+                    complexity_label
+                );
+                // 主模型直接成功，无回退
+                self.set_last_route_info(RouteInfo {
+                    fallback_occurred: false,
+                    original_model: primary_model.to_string(),
+                    actual_model: model.clone(),
+                    fallback_reason: String::new(),
+                });
+                Ok((provider, model))
+            }
+            Err(_) => {
+                // 主模型不可用，尝试回退模型
+                if primary_model != fallback_model && !fallback_model.is_empty() {
+                    tracing::warn!(
+                        "主模型 '{}' 不可用，回退到 '{}'",
+                        primary_model,
+                        fallback_model
+                    );
+                    match self.find_provider_for_model(fallback_model) {
+                        Ok((provider, model)) => {
+                            tracing::info!(
+                                "AI 自动选择回退成功: 使用 {} 模型 (复杂度={}, 回退自 {})",
+                                model,
+                                complexity_label,
+                                primary_model
+                            );
+                            // 记录回退信息
+                            self.set_last_route_info(RouteInfo {
+                                fallback_occurred: true,
+                                original_model: primary_model.to_string(),
+                                actual_model: model.clone(),
+                                fallback_reason: format!(
+                                    "主模型 '{}' 不可用，自动回退到 '{}'",
+                                    primary_model, model
+                                ),
+                            });
+                            Ok((provider, model))
+                        }
+                        Err(_) => {
+                            // 两个模型都不可用，回退到默认提供商
+                            let result = self.fallback_to_default_provider(
+                                complexity,
+                                primary_model,
+                                fallback_model,
+                            );
+                            if let Ok((ref provider, ref model)) = result {
+                                self.set_last_route_info(RouteInfo {
+                                    fallback_occurred: true,
+                                    original_model: primary_model.to_string(),
+                                    actual_model: model.clone(),
+                                    fallback_reason: format!(
+                                        "主模型和备选模型均不可用，回退到默认提供商 {} 的模型 {}",
+                                        provider, model
+                                    ),
+                                });
+                            }
+                            result
+                        }
+                    }
+                } else {
+                    let result = self.fallback_to_default_provider(
+                        complexity,
+                        primary_model,
+                        fallback_model,
+                    );
+                    if let Ok((ref provider, ref model)) = result {
+                        self.set_last_route_info(RouteInfo {
+                            fallback_occurred: true,
+                            original_model: primary_model.to_string(),
+                            actual_model: model.clone(),
+                            fallback_reason: format!(
+                                "主模型不可用，回退到默认提供商 {} 的模型 {}",
+                                provider, model
+                            ),
+                        });
+                    }
+                    result
+                }
+            }
+        }
+    }
+
+    /// 回退到默认提供商的 default_model
+    fn fallback_to_default_provider(
+        &self,
+        complexity: TaskComplexity,
+        primary_model: &str,
+        _fallback_model: &str,
+    ) -> ModelResult<(String, String)> {
+        let provider_name = self.default_provider.as_ref().ok_or_else(|| {
+            crate::error::ModelError::ApiError("没有注册任何模型提供商".to_string())
+        })?;
+
+        let fallback_model = self
+            .providers
+            .get(provider_name)
+            .map(|p| p.config().default_model.clone())
+            .unwrap_or_else(|| primary_model.to_string());
+
+        // 降为 debug：自动回退属正常容错，默认不打扰用户；当前使用的模型由
+        // 上方 info 级"模型路由: 复杂度/提供商/模型"以及 Agent 的[路由]日志展示。
+        tracing::debug!(
+            "AI 自动选择最终回退: 复杂度={:?}, 使用默认提供商 {} 的模型 {} (原请求: {})",
+            complexity,
+            provider_name,
+            fallback_model,
+            primary_model
+        );
+
+        Ok((provider_name.clone(), fallback_model))
+    }
+
+    /// 默认路由模式（无用户指定模型时）
+    fn route_default(&self, user_input: &str) -> ModelResult<(String, String)> {
+        let complexity = TaskComplexity::from_user_input(user_input);
+
+        let target_model = match complexity {
+            TaskComplexity::Simple => &self.config.simple_model,
+            TaskComplexity::Medium => &self.config.medium_model,
+            TaskComplexity::Complex => &self.config.complex_model,
+            TaskComplexity::Exploration => &self.config.exploration_model,
+        };
+
+        if target_model.is_empty() {
+            return self.fallback_to_default_provider(complexity, "(未指定)", "(未指定)");
+        }
+
+        match self.find_provider_for_model(target_model) {
+            Ok((provider, model)) => {
+                tracing::info!(
+                    "模型路由: 任务复杂度={:?}, 提供商={}, 模型={}",
+                    complexity,
+                    provider,
+                    model
+                );
+                Ok((provider, model))
+            }
+            Err(_) => {
+                tracing::warn!("默认路由模型 '{}' 不可用，回退到默认提供商", target_model);
+                self.fallback_to_default_provider(complexity, target_model, target_model)
+            }
+        }
+    }
+
+    /// 获取指定提供商的引用
+    pub fn get_provider(&self, name: &str) -> Option<&Arc<dyn ModelProvider>> {
+        self.providers.get(name)
+    }
+
+    /// 列出所有注册的提供商
+    pub fn list_providers(&self) -> Vec<&str> {
+        self.providers.keys().map(|s| s.as_str()).collect()
+    }
+
+    /// 获取指定提供商支持的模型列表
+    pub fn list_models(&self, provider_name: &str) -> Option<&[String]> {
+        self.providers
+            .get(provider_name)
+            .map(|p| p.config().available_models.as_slice())
+    }
+
+    /// P1-1：合并动态目录与静态配置目录
+    ///
+    /// 动态端点返回的模型在前，静态 `config.available_models` 中未被动态目录
+    /// 覆盖的模型补尾并整体去重。并集语义保证端点偶发漏报（分页/权限）时，
+    /// 用户已在配置中声明的模型不会从列表中消失。
+    fn merge_catalog(dynamic: Vec<String>, static_models: &[String]) -> Vec<String> {
+        let mut merged: Vec<String> = Vec::with_capacity(dynamic.len() + static_models.len());
+        for model in dynamic.into_iter().chain(static_models.iter().cloned()) {
+            if !merged.contains(&model) {
+                merged.push(model);
+            }
+        }
+        merged
+    }
+
+    /// P1-1：带 TTL 缓存的动态模型目录（动态 ∪ 静态，并集、去重、动态在前）
+    ///
+    /// 契约：
+    /// - provider 未注册 → 返回 `None`；
+    /// - 非强制刷新且缓存未过 TTL → 直接返回缓存并集，**不发起网络请求**；
+    /// - 缓存过期或 `force_refresh=true` → 调用 `ModelProvider::list_models()`，
+    ///   成功后写入缓存并返回并集；
+    /// - provider 不支持动态目录（`UnsupportedFeature`）或请求失败 → 回退静态
+    ///   `config().available_models`，**不把错误抛给列表 UI**，失败不写缓存
+    ///   （下次调用仍会重试）。
+    pub async fn list_models_cached(
+        &self,
+        provider_name: &str,
+        force_refresh: bool,
+    ) -> Option<Vec<String>> {
+        let provider = self.providers.get(provider_name)?;
+        let static_models = provider.config().available_models.clone();
+
+        if !force_refresh {
+            // 缓存命中检查：std::Mutex 仅在本块内短暂持有，绝不跨 .await
+            let fresh = {
+                let cache = self
+                    .catalog_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache
+                    .get(provider_name)
+                    .filter(|entry| {
+                        entry.fetched_at.elapsed()
+                            < Duration::from_secs(MODEL_CATALOG_TTL_SECS)
+                    })
+                    .map(|entry| {
+                        Self::merge_catalog(entry.dynamic_models.clone(), &static_models)
+                    })
+            };
+            if let Some(models) = fresh {
+                return Some(models);
+            }
+        }
+
+        match provider.list_models().await {
+            Ok(dynamic) => {
+                let merged = Self::merge_catalog(dynamic.clone(), &static_models);
+                {
+                    let mut cache = self
+                        .catalog_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.insert(
+                        provider_name.to_string(),
+                        CachedCatalog {
+                            fetched_at: Instant::now(),
+                            dynamic_models: dynamic,
+                        },
+                    );
+                }
+                Some(merged)
+            }
+            Err(ModelError::UnsupportedFeature(reason)) => {
+                tracing::debug!(
+                    "provider {} 不支持动态模型目录（{}），使用静态配置列表",
+                    provider_name,
+                    reason
+                );
+                Some(static_models)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "动态拉取 provider {} 模型目录失败，回退静态配置列表: {}",
+                    provider_name,
+                    err
+                );
+                Some(static_models)
+            }
+        }
+    }
+
+    /// P1-1：刷新单个（或全部）provider 的动态模型目录
+    ///
+    /// 多个 provider 并发刷新；单个 provider 失败已在
+    /// [ModelRouter::list_models_cached] 内隔离为静态回退，不影响其他 provider。
+    /// 指定的 provider 未注册时返回空 map。
+    pub async fn refresh_catalog(
+        &self,
+        provider_name: Option<&str>,
+        force: bool,
+    ) -> HashMap<String, Vec<String>> {
+        let names: Vec<String> = match provider_name {
+            Some(name) => {
+                if self.providers.contains_key(name) {
+                    vec![name.to_string()]
+                } else {
+                    return HashMap::new();
+                }
+            }
+            None => self.providers.keys().cloned().collect(),
+        };
+
+        let futures = names.iter().map(|name| async move {
+            // list_models_cached 对已注册 provider 恒返回 Some，None 仅在并发
+            // 移除 provider 时出现，直接 flatten 丢弃。
+            self.list_models_cached(name, force)
+                .await
+                .map(|models| (name.clone(), models))
+        });
+        futures::future::join_all(futures)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// P1-1：模型是否为任一已注册 provider 已知
+    ///
+    /// 判定来源 = 静态 `available_models`/`default_model`（`is_model_available`）
+    /// ∪ 动态目录缓存。供模型切换等校验使用，使刷新后新发现的模型可直接切换。
+    pub fn is_model_known(&self, model: &str) -> bool {
+        if self
+            .providers
+            .values()
+            .any(|provider| provider.is_model_available(model))
+        {
+            return true;
+        }
+        let cache = self
+            .catalog_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .values()
+            .any(|entry| entry.dynamic_models.iter().any(|m| m == model))
+    }
+
+    /// P1-1：指定 provider 是否已知某模型（静态 `default_model`/`available_models`
+    /// ∪ 该 provider 的动态目录缓存，纯缓存查询，不发起网络请求）
+    pub fn is_model_known_for(&self, provider_name: &str, model: &str) -> bool {
+        let Some(provider) = self.providers.get(provider_name) else {
+            return false;
+        };
+        if provider.is_model_available(model) {
+            return true;
+        }
+        let cache = self
+            .catalog_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .get(provider_name)
+            .is_some_and(|entry| entry.dynamic_models.iter().any(|m| m == model))
+    }
+
+    /// 路由并执行推理
+    ///
+    /// 根据用户输入自动选择模型，然后调用对应 provider 的 chat 方法。
+    /// 这是 ModelRouter 的核心便捷方法，将路由决策和推理调用合二为一。
+    ///
+    /// # 参数
+    /// - `user_input`: 用户输入，用于判断任务复杂度并选择模型
+    /// - `request`: 推理请求（model 字段会被路由结果覆盖）
+    ///
+    /// # 返回
+    /// 模型的推理响应
+    pub async fn route_and_chat(
+        &self,
+        user_input: &str,
+        mut request: ChatRequest,
+    ) -> ModelResult<ChatResponse> {
+        let (provider_name, model_name) = self.route(user_input)?;
+
+        // 设置请求中的模型为路由选择的模型
+        request.model = model_name;
+
+        tracing::info!("路由推理: 提供商={}, 模型={}", provider_name, request.model);
+
+        // 使用带回退的聊天请求（主模型失败时按回退链尝试）
+        self.chat_with_fallback(request).await
+    }
+
+    /// 使用指定模型调用推理（查找支持该模型的提供商）
+    ///
+    /// 优先选择支持该模型的提供商；若没有提供商显式支持，
+    /// 回退到默认提供商。
+    ///
+    /// R17-FIX: 配置污染场景下多个提供商可能同时声明支持同一模型
+    /// （HashMap 遍历顺序不定），若先命中的提供商被 API 拒绝
+    /// （"Unsupported model"），依次尝试下一个候选提供商。
+    async fn chat_with_model(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        let model = request.model.clone();
+
+        // 收集声明支持该模型的提供商
+        // 借鉴 jcode `provider_health`：跳过处于冷却期的提供商
+        // R14-FIX-002: 使用 is_model_available() 替代直接访问 available_models
+        let claiming: Vec<(&String, &std::sync::Arc<dyn ModelProvider>)> = self
+            .providers
+            .iter()
+            .filter(|(_, p)| p.is_model_available(model.as_str()))
+            .collect();
+
+        if claiming.len() == 1 {
+            // 单一候选（常态）：直接移交所有权，零克隆
+            let (name, provider) = claiming[0];
+            if !crate::provider_health::should_skip_provider(name) {
+                // v1.0.347：确定性故障需要掉出本分支走到默认提供商兜底，
+                // 提前 clone 一份避免 request 被消费后兜底不可用
+                let result = provider.chat(request.clone()).await;
+                match &result {
+                    Ok(_) => {
+                        crate::provider_health::record_success(name);
+                        return result;
+                    }
+                    Err(e) => {
+                        let err_msg = format!("{}", e);
+                        let decision = classify_failover_error_message(&err_msg);
+                        if decision.should_mark_unavailable() {
+                            // 401/403/429 等确定性故障立即冷却，掉出 if 到默认提供商兜底
+                            crate::provider_health::record_failure(name);
+                            crate::provider_health::record_failure(name);
+                            crate::provider_health::record_failure(name);
+                            tracing::warn!(
+                                "单一候选 {} 因 {} 立即冷却，尝试默认提供商兜底",
+                                name,
+                                err_msg
+                            );
+                        } else {
+                            crate::provider_health::record_failure(name);
+                            return result;
+                        }
+                    }
+                }
+                // 确定性故障已记录冷却，继续往下走到默认提供商兜底
+            }
+            tracing::info!(
+                "跳过冷却中的提供商 {}（模型 {}），回退到默认提供商",
+                name,
+                model
+            );
+        } else if claiming.len() > 1 {
+            // 多个候选（配置污染或共享模型场景）：
+            // 依次尝试，"Unsupported model" 类错误切换下一个候选
+            let mut last_result: Option<ModelResult<ChatResponse>> = None;
+            for (name, provider) in &claiming {
+                if crate::provider_health::should_skip_provider(name) {
+                    tracing::info!(
+                        "跳过冷却中的提供商 {}（模型 {}），尝试下一个候选",
+                        name,
+                        model
+                    );
+                    continue;
+                }
+                // 保留请求副本供后续候选重试
+                let result = provider.chat(request.clone()).await;
+                match &result {
+                    Ok(_) => {
+                        crate::provider_health::record_success(name);
+                        return result;
+                    }
+                    Err(e) => {
+                        let err_msg = format!("{}", e);
+                        // v1.0.347：统一用 classify_failover_error_message 判断故障转移
+                        let decision = classify_failover_error_message(&err_msg);
+                        if decision.should_mark_unavailable() {
+                            // 401/403/429 等确定性故障：立即冷却，切下一个候选
+                            crate::provider_health::record_failure(name);
+                            crate::provider_health::record_failure(name);
+                            crate::provider_health::record_failure(name);
+                            tracing::warn!(
+                                "提供商 {} 因 {} 立即标记冷却，尝试下一个候选提供商",
+                                name,
+                                err_msg
+                            );
+                        } else if decision.should_switch_provider() {
+                            crate::provider_health::record_failure(name);
+                            tracing::warn!(
+                                "提供商 {} 声明支持模型 {} 但 API 拒绝（{}），尝试下一个候选提供商",
+                                name,
+                                model,
+                                err_msg
+                            );
+                        } else {
+                            crate::provider_health::record_failure(name);
+                            return result;
+                        }
+                        last_result = Some(result);
+                        continue;
+                    }
+                }
+            }
+            // 所有候选均拒绝该模型 → 返回最后的错误
+            if let Some(result) = last_result {
+                return result;
+            }
+            // 全部候选处于冷却期 → 回退到默认提供商
+        }
+
+        // 没有找到显式支持该模型的提供商，使用默认提供商
+        // R14-FIX-001: 回退时必须同时替换模型名为默认 provider 的 default_model，
+        // 否则会将不支持的模型名（如 gpt-5-mini 发给 deepseek）直接传给 API，
+        // 导致 HTTP 406 "model_not_found" 错误。
+        if let Some(name) = &self.default_provider {
+            if let Some(provider) = self.providers.get(name) {
+                // 默认提供商也检查健康状态
+                if crate::provider_health::should_skip_provider(name) {
+                    tracing::warn!("默认提供商 {} 处于冷却期，无法回退", name);
+                } else {
+                    let fallback_model = provider.config().default_model.clone();
+                    if fallback_model != model {
+                        tracing::info!(
+                            "模型 '{}' 在 provider '{}' 中不可用，回退到默认模型 '{}'",
+                            model,
+                            name,
+                            fallback_model
+                        );
+                    }
+                    let mut fallback_request = request;
+                    fallback_request.model = fallback_model;
+                    let result = provider.chat(fallback_request).await;
+                    match &result {
+                        Ok(_) => crate::provider_health::record_success(name),
+                        Err(_) => crate::provider_health::record_failure(name),
+                    }
+                    return result;
+                }
+            }
+        }
+
+        Err(crate::error::ModelError::ApiError(format!(
+            "没有可用的提供商支持模型 '{}'",
+            model
+        )))
+    }
+
+    /// 带回退的聊天请求
+    ///
+    /// 先尝试主模型（request.model），失败后按 `fallback_models` 顺序依次尝试。
+    /// 所有模型均失败时返回 `ModelError::AllModelsFailed`。
+    pub async fn chat_with_fallback(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        let primary_model = request.model.clone();
+
+        // 先尝试主模型
+        match self.chat_with_model(request.clone()).await {
+            Ok(response) => return Ok(response),
+            Err(e) => {
+                // R16-DEEP-051: 借鉴 jcode，使用 FailoverDecision 分类错误
+                // 决定是否标记 provider 不可用，并记录结构化日志
+                let error_msg = format!("{}", e);
+                let decision = crate::failover::classify_failover_error_message(&error_msg);
+                tracing::warn!(
+                    "主模型 '{}' 请求失败，尝试回退（failover={:?}）: {}",
+                    primary_model,
+                    decision,
+                    e
+                );
+                // 配额耗尽/认证失效等确定性故障 → 记录到 provider_health
+                if decision.should_mark_unavailable() {
+                    crate::provider_health::record_failure(&primary_model);
+                }
+            }
+        }
+
+        // 按顺序尝试回退模型
+        for fallback_model in &self.fallback_models {
+            if fallback_model == &primary_model {
+                continue;
+            }
+            tracing::info!("尝试回退模型: {}", fallback_model);
+
+            let mut fallback_request = request.clone();
+            fallback_request.model = fallback_model.clone();
+
+            match self.chat_with_model(fallback_request).await {
+                Ok(response) => {
+                    tracing::info!("回退模型 '{}' 成功", fallback_model);
+                    // 回退成功后记录成功，恢复 provider 健康状态
+                    crate::provider_health::record_success(fallback_model);
+                    return Ok(response);
+                }
+                Err(e) => {
+                    let error_msg = format!("{}", e);
+                    let decision = crate::failover::classify_failover_error_message(&error_msg);
+                    tracing::warn!(
+                        "回退模型 '{}' 也失败（failover={:?}）: {}",
+                        fallback_model,
+                        decision,
+                        e
+                    );
+                    if decision.should_mark_unavailable() {
+                        crate::provider_health::record_failure(fallback_model);
+                    }
+                }
+            }
+        }
+
+        Err(crate::error::ModelError::AllModelsFailed)
+    }
+
+    /// 路由并执行流式推理
+    ///
+    /// 根据用户输入自动选择模型，然后调用对应 provider 的 chat_stream 方法。
+    /// 返回可以动态分发的 Stream，适用于需要实时展示输出的场景。
+    ///
+    /// # 参数
+    /// - `user_input`: 用户输入，用于判断任务复杂度并选择模型
+    /// - `request`: 推理请求（model 字段会被路由结果覆盖）
+    ///
+    /// # 返回
+    /// 流式响应的 Stream
+    pub async fn route_and_chat_stream(
+        &self,
+        user_input: &str,
+        mut request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let (provider_name, model_name) = self.route(user_input)?;
+        let provider = self.providers.get(&provider_name).ok_or_else(|| {
+            crate::error::ModelError::ApiError(format!("提供商 {} 未注册", provider_name))
+        })?;
+
+        // 设置请求中的模型为路由选择的模型
+        // 注意：clone 后保留 model_name 供后续健康检查使用
+        request.model = model_name.clone();
+
+        tracing::info!(
+            "路由流式推理: 提供商={}, 模型={}",
+            provider_name,
+            request.model
+        );
+
+        // 借鉴 jcode `provider_health`：检查 per-provider 健康状态
+        // 若主提供商处于冷却期，尝试找到支持同模型的替代提供商
+        if crate::provider_health::should_skip_provider(&provider_name) {
+            tracing::info!(
+                "主提供商 {} 处于冷却期，流式推理尝试替代提供商",
+                provider_name
+            );
+            // 搜索支持同模型的替代提供商
+            // R14-FIX-002: 使用 is_model_available() 替代直接访问 available_models
+            for (alt_name, alt_provider) in &self.providers {
+                if alt_name != &provider_name
+                    && alt_provider.is_model_available(model_name.as_str())
+                    && !crate::provider_health::should_skip_provider(alt_name)
+                {
+                    tracing::info!(
+                        "流式推理切换到替代提供商 {}（模型 {}）",
+                        alt_name,
+                        model_name
+                    );
+                    let result = alt_provider.chat_stream(request).await;
+                    if result.is_err() {
+                        crate::provider_health::record_failure(alt_name);
+                    }
+                    // 流式路径仅在创建失败时记录失败；
+                    // 创建成功时不立即记录成功，因为流消费阶段可能仍会失败。
+                    // 流消费失败由 agent.rs 的 circuit_breaker 处理。
+                    return result;
+                }
+            }
+            // 无替代提供商，记录失败并返回错误
+            crate::provider_health::record_failure(&provider_name);
+            return Err(crate::error::ModelError::ApiError(format!(
+                "提供商 {} 处于冷却期且无可用替代提供商",
+                provider_name
+            )));
+        }
+
+        // 是否存在其他声明支持该模型的提供商（配置污染时用于切换重试）
+        let has_alt = self
+            .providers
+            .iter()
+            .any(|(n, p)| n != &provider_name && p.is_model_available(model_name.as_str()));
+
+        if !has_alt {
+            // 无候选替代（常态）：直接移交所有权，零克隆
+            let result = provider.chat_stream(request).await;
+            if result.is_err() {
+                crate::provider_health::record_failure(&provider_name);
+            }
+            // 创建成功时不立即记录成功，因为流消费阶段可能仍会失败。
+            // 流消费失败由 agent.rs 的 circuit_breaker 处理。
+            result
+        } else {
+            // 存在候选替代（配置污染/共享模型场景）：
+            // 主提供商被 API 拒绝（"Unsupported model"）时切换候选重试
+            let result = provider.chat_stream(request.clone()).await;
+            match result {
+                Ok(stream) => Ok(stream),
+                Err(e) => {
+                    crate::provider_health::record_failure(&provider_name);
+                    if !is_model_unsupported_error(&format!("{}", e)) {
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        "提供商 {} 声明支持模型 {} 但 API 拒绝（{}），流式推理尝试候选提供商",
+                        provider_name,
+                        model_name,
+                        e
+                    );
+                    self.chat_stream_with_model_fallback(request, &model_name, Some(&provider_name))
+                        .await
+                }
+            }
+        }
+    }
+
+    /// 流式推理：主提供商被 API 拒绝（"Unsupported model"，配置污染场景）时，
+    /// 依次尝试其余声明支持该模型的提供商
+    async fn chat_stream_with_model_fallback(
+        &self,
+        request: ChatRequest,
+        model_name: &str,
+        skip_provider: Option<&str>,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        for (name, provider) in &self.providers {
+            if Some(name.as_str()) == skip_provider || !provider.is_model_available(model_name) {
+                continue;
+            }
+            if crate::provider_health::should_skip_provider(name) {
+                continue;
+            }
+            tracing::warn!("流式推理切换到候选提供商 {}（模型 {}）", name, model_name);
+            let result = provider.chat_stream(request.clone()).await;
+            match result {
+                Ok(stream) => {
+                    return Ok(stream);
+                }
+                Err(e) => {
+                    crate::provider_health::record_failure(name);
+                    let err_msg = format!("{}", e);
+                    if !is_model_unsupported_error(&err_msg) {
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        "候选提供商 {} 同样拒绝模型 {}（{}），继续尝试",
+                        name,
+                        model_name,
+                        err_msg
+                    );
+                }
+            }
+        }
+        Err(crate::error::ModelError::ApiError(format!(
+            "所有声明支持模型 '{}' 的提供商均拒绝该模型",
+            model_name
+        )))
+    }
+
+    /// 获取路由决策信息（不执行推理）
+    ///
+    /// 返回路由选择的提供商名称和模型名称，供调用方显示路由信息。
+    pub fn route_info(&self, user_input: &str) -> ModelResult<(String, String)> {
+        self.route(user_input)
+    }
+
+    /// 判断给定模型是否支持图像输入（供前端在发送图片前给出提示）
+    ///
+    /// - "让AI自行选择"（AUTO）→ 乐观返回 true，不阻塞图片发送
+    /// - 具体模型 → 找到首个提供该模型的提供商，取其 supports_images 能力
+    /// - 找不到提供该模型的提供商 → None（由调用方决定默认值）
+    pub fn supports_images(&self, model: &str) -> Option<bool> {
+        if model == AUTO_MODEL_SELECT {
+            return Some(true);
+        }
+        for provider in self.providers.values() {
+            if provider.is_model_available(model) {
+                return Some(provider.supports_images());
+            }
+        }
+        None
+    }
+
+    /// 获取模型的上下文窗口大小
+    ///
+    /// 根据已知模型的规格返回上下文窗口大小（Token 数）。
+    /// 未知模型默认返回 200_000。
+    pub fn get_context_window(&self, model: &str) -> usize {
+        match model {
+            // OpenAI
+            "gpt-4o" | "gpt-4o-mini" => 128_000,
+            "gpt-5" => 256_000,
+            "gpt-5.4" => 1_000_000,
+            "o1" | "o1-pro" => 200_000,
+            "o3" | "o3-mini" => 200_000,
+            // Anthropic
+            "claude-sonnet-4-20250514" => 200_000,
+            "claude-opus-4-20250514" => 200_000,
+            "claude-haiku-3-20250514" => 200_000,
+            "claude-opus-4-6-20250605" => 1_000_000,
+            // DeepSeek
+            "deepseek-v4-pro" | "deepseek-v4-flash" => 1_000_000,
+            // Qwen
+            "qwen-max" => 128_000,
+            "qwen-plus" => 128_000,
+            "qwen-turbo" => 128_000,
+            // 默认
+            _ => 200_000,
+        }
+    }
+}
+
+impl Default for ModelRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ModelResult;
+    use crate::provider::{ModelProvider, ProviderConfig, ProviderType};
+    use crate::types::{ChatMessage, ChatRequest, ChatResponse, Choice, Usage};
+
+    /// 测试用的 Mock 模型提供商
+    struct MockProvider {
+        config: ProviderConfig,
+        response: ChatResponse,
+    }
+
+    impl MockProvider {
+        fn new(model: &str, response_text: &str) -> Self {
+            Self {
+                config: ProviderConfig::openai("mock-key"),
+                response: ChatResponse {
+                    id: "mock-id".to_string(),
+                    model: model.to_string(),
+                    choices: vec![Choice {
+                        index: 0,
+                        message: ChatMessage::assistant(response_text),
+                        finish_reason: "stop".to_string(),
+                    }],
+                    usage: Usage {
+                        prompt_tokens: 10,
+                        completion_tokens: 20,
+                        total_tokens: 30,
+                        ..Default::default()
+                    },
+                    thinking: None,
+                },
+            }
+        }
+
+        /// 使用指定的 ProviderConfig 创建 MockProvider
+        fn with_config(config: ProviderConfig, model: &str, response_text: &str) -> Self {
+            Self {
+                config,
+                response: ChatResponse {
+                    id: "mock-id".to_string(),
+                    model: model.to_string(),
+                    choices: vec![Choice {
+                        index: 0,
+                        message: ChatMessage::assistant(response_text),
+                        finish_reason: "stop".to_string(),
+                    }],
+                    usage: Usage {
+                        prompt_tokens: 10,
+                        completion_tokens: 20,
+                        total_tokens: 30,
+                        ..Default::default()
+                    },
+                    thinking: None,
+                },
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for MockProvider {
+        async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+            Ok(self.response.clone())
+        }
+
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    #[test]
+    fn test_task_complexity_simple() {
+        let complexity = TaskComplexity::from_user_input("hello");
+        assert_eq!(complexity, TaskComplexity::Simple);
+    }
+
+    #[test]
+    fn test_task_complexity_complex() {
+        let complexity = TaskComplexity::from_user_input("帮我重构用户认证模块的架构");
+        assert_eq!(complexity, TaskComplexity::Complex);
+    }
+
+    #[test]
+    fn test_task_complexity_exploration() {
+        let complexity = TaskComplexity::from_user_input("搜索项目中所有的API端点");
+        assert_eq!(complexity, TaskComplexity::Exploration);
+    }
+
+    #[test]
+    fn test_task_complexity_medium() {
+        let complexity = TaskComplexity::from_user_input(
+            "修复登录页面的按钮样式问题，用户反馈按钮在移动端显示不正常",
+        );
+        assert_eq!(complexity, TaskComplexity::Medium);
+    }
+
+    #[test]
+    fn test_router_config_default() {
+        let config = RouterConfig::default();
+        assert!(config.simple_model.is_empty());
+        assert!(config.complex_model.is_empty());
+    }
+
+    #[test]
+    fn test_router_config_anthropic() {
+        let config = RouterConfig::anthropic();
+        assert_eq!(config.simple_model, "claude-haiku-4-20250514");
+        assert_eq!(config.complex_model, "claude-opus-4-20250514");
+    }
+
+    #[test]
+    fn test_router_new_empty() {
+        let router = ModelRouter::new();
+        assert_eq!(router.provider_count(), 0);
+        assert!(router.default_provider_name().is_none());
+    }
+
+    #[test]
+    fn test_router_add_provider() {
+        let mut router = ModelRouter::new();
+        let provider = MockProvider::new("gpt-5", "你好");
+        router.add_provider("openai", Arc::new(provider), None);
+        assert_eq!(router.provider_count(), 1);
+        assert_eq!(router.default_provider_name(), Some("openai"));
+    }
+
+    #[test]
+    fn test_router_list_providers() {
+        let mut router = ModelRouter::new();
+        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5", "你好")), None);
+        router.add_provider(
+            "anthropic",
+            Arc::new(MockProvider::new("claude-sonnet-4-20250514", "你好")),
+            None,
+        );
+
+        let providers = router.list_providers();
+        assert_eq!(providers.len(), 2);
+    }
+
+    #[test]
+    fn test_route_simple_task() {
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "openai",
+            Arc::new(MockProvider::new("gpt-5-mini", "你好")),
+            None,
+        );
+        router.set_router_config(RouterConfig {
+            simple_model: "gpt-5-mini".to_string(),
+            medium_model: "gpt-5".to_string(),
+            complex_model: "gpt-5.4".to_string(),
+            exploration_model: "gpt-5-mini".to_string(),
+            user_override: None,
+        });
+
+        let (provider, model) = router.route("hi").unwrap();
+        assert_eq!(provider, "openai");
+        assert_eq!(model, "gpt-5-mini"); // 简单任务 → simple_model
+    }
+
+    #[test]
+    fn test_route_complex_task() {
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "openai",
+            Arc::new(MockProvider::new("gpt-5.4", "你好")),
+            None,
+        );
+        router.set_router_config(RouterConfig {
+            simple_model: "gpt-5-mini".to_string(),
+            medium_model: "gpt-5".to_string(),
+            complex_model: "gpt-5.4".to_string(),
+            exploration_model: "gpt-5-mini".to_string(),
+            user_override: None,
+        });
+
+        let (provider, model) = router.route("帮我重构整个系统架构").unwrap();
+        assert_eq!(provider, "openai");
+        assert_eq!(model, "gpt-5.4"); // 复杂任务 → complex_model
+    }
+
+    #[test]
+    fn test_route_user_override() {
+        let mut router = ModelRouter::new();
+        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5", "你好")), None);
+        router.set_user_override(Some("o4".to_string()));
+
+        let (_, model) = router.route("帮我重构整个系统架构").unwrap();
+        assert_eq!(model, "o4"); // 用户覆盖优先
+    }
+
+    #[test]
+    fn test_route_no_provider_error() {
+        let router = ModelRouter::new();
+        let result = router.route("hello");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_route_and_chat() {
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "openai",
+            Arc::new(MockProvider::new("gpt-5-mini", "简单回复")),
+            None,
+        );
+
+        let request = ChatRequest::new("any", vec![ChatMessage::user("hi")]);
+        let response = router.route_and_chat("hi", request).await.unwrap();
+
+        assert_eq!(response.choices.len(), 1);
+        assert_eq!(response.choices[0].message.content.as_text(), "简单回复");
+    }
+
+    #[tokio::test]
+    async fn test_route_and_chat_no_provider() {
+        let router = ModelRouter::new();
+        let request = ChatRequest::new("any", vec![ChatMessage::user("hi")]);
+        let result = router.route_and_chat("hi", request).await;
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_route_info() {
+        let mut router = ModelRouter::new();
+        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5", "你好")), None);
+        router.set_router_config(RouterConfig {
+            simple_model: "gpt-5-mini".to_string(),
+            medium_model: "gpt-5".to_string(),
+            complex_model: "gpt-5.4".to_string(),
+            exploration_model: "gpt-5-mini".to_string(),
+            user_override: None,
+        });
+
+        let (provider, model) = router.route_info("帮我重构架构").unwrap();
+        assert_eq!(provider, "openai");
+        assert_eq!(model, "gpt-5.4"); // 复杂任务
+    }
+
+    #[test]
+    fn test_set_default_provider() {
+        let mut router = ModelRouter::new();
+        router.add_provider("openai", Arc::new(MockProvider::new("gpt-5", "你好")), None);
+        router.add_provider(
+            "anthropic",
+            Arc::new(MockProvider::new("claude-sonnet-4-20250514", "你好")),
+            None,
+        );
+
+        assert_eq!(router.default_provider_name(), Some("openai"));
+        router.set_default_provider("anthropic");
+        assert_eq!(router.default_provider_name(), Some("anthropic"));
+    }
+
+    #[test]
+    fn test_get_context_window() {
+        let router = ModelRouter::new();
+
+        // 已知模型
+        assert_eq!(router.get_context_window("gpt-5"), 256_000);
+        assert_eq!(router.get_context_window("gpt-5.4"), 1_000_000);
+        assert_eq!(
+            router.get_context_window("claude-sonnet-4-20250514"),
+            200_000
+        );
+        assert_eq!(router.get_context_window("deepseek-v4-pro"), 1_000_000);
+
+        // 未知模型使用默认值
+        assert_eq!(router.get_context_window("unknown-model"), 200_000);
+    }
+
+    /// 模拟用户发送编码任务的完整路由流程：
+    /// 1. 注册 deepseek 提供商（available_models 包含 deepseek-v4-pro 等）
+    /// 2. 设置 RouterConfig 使用实际可用的模型（非硬编码 GPT 模型）
+    /// 3. 设置 user_override 为用户选择的模型
+    /// 4. 路由应返回正确的提供商和模型
+    #[test]
+    fn test_route_with_custom_config_and_override() {
+        let mut router = ModelRouter::new();
+        // 模拟 deepseek 提供商
+        let mut config = ProviderConfig::deepseek("test-key");
+        config.available_models = vec![
+            "deepseek-v4-pro".to_string(),
+            "deepseek-v4-flash".to_string(),
+        ];
+        let provider = MockProvider::with_config(config, "deepseek-v4-flash", "编码任务完成");
+        router.add_provider("deepseek", Arc::new(provider), None);
+
+        // 设置 RouterConfig 使用实际可用的模型（模拟 rebuild_router 的行为）
+        router.set_router_config(RouterConfig {
+            simple_model: "deepseek-v4-flash".to_string(),
+            medium_model: "deepseek-v4-pro".to_string(),
+            complex_model: "deepseek-v4-pro".to_string(),
+            exploration_model: "deepseek-v4-flash".to_string(),
+            user_override: None,
+        });
+
+        // 用户在前端选择了 "deepseek-v4-flash" 模型
+        router.set_user_override(Some("deepseek-v4-flash".to_string()));
+
+        // 路由应返回 deepseek 提供商和 deepseek-v4-flash 模型
+        let (provider_name, model) = router.route("帮我创建一个 hello world 程序").unwrap();
+        assert_eq!(provider_name, "deepseek");
+        assert_eq!(model, "deepseek-v4-flash"); // user_override 优先
+    }
+
+    /// 测试：不设置 user_override 时，使用 RouterConfig 自动路由
+    #[test]
+    fn test_route_with_custom_config_no_override() {
+        let mut router = ModelRouter::new();
+        let mut config = ProviderConfig::deepseek("test-key");
+        config.available_models = vec![
+            "deepseek-v4-pro".to_string(),
+            "deepseek-v4-flash".to_string(),
+        ];
+        let provider = MockProvider::with_config(config, "deepseek-v4-pro", "回复");
+        router.add_provider("deepseek", Arc::new(provider), None);
+
+        // 设置 RouterConfig 使用实际可用的模型
+        router.set_router_config(RouterConfig {
+            simple_model: "deepseek-v4-flash".to_string(),
+            medium_model: "deepseek-v4-pro".to_string(),
+            complex_model: "deepseek-v4-pro".to_string(),
+            exploration_model: "deepseek-v4-flash".to_string(),
+            user_override: None,
+        });
+
+        // 简单任务应使用 simple_model
+        let (_, model) = router.route("hi").unwrap();
+        assert_eq!(model, "deepseek-v4-flash");
+
+        // 复杂任务应使用 complex_model
+        let (_, model) = router.route("帮我重构整个系统架构").unwrap();
+        assert_eq!(model, "deepseek-v4-pro");
+    }
+
+    /// 测试：set_router_config 保留已设置的 user_override
+    #[test]
+    fn test_set_router_config_preserves_user_override() {
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "deepseek",
+            Arc::new(MockProvider::new("deepseek-v4-flash", "回复")),
+            None,
+        );
+
+        // 先设置 user_override
+        router.set_user_override(Some("deepseek-v4-flash".to_string()));
+        assert!(router.user_override().is_some());
+
+        // 设置 RouterConfig 应保留 user_override
+        router.set_router_config(RouterConfig {
+            simple_model: "deepseek-v4-flash".to_string(),
+            medium_model: "deepseek-v4-flash".to_string(),
+            complex_model: "deepseek-v4-flash".to_string(),
+            exploration_model: "deepseek-v4-flash".to_string(),
+            user_override: None,
+        });
+
+        // user_override 应仍然存在
+        assert_eq!(
+            router.user_override(),
+            Some("deepseek-v4-flash".to_string())
+        );
+    }
+
+    // =========================================================================
+    // P1-1：动态模型目录刷新（TTL 缓存 / 强制刷新 / 失败回退 / Clone 共享）
+    // =========================================================================
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// P1-1 测试用：统计 list_models 调用次数、可配置动态目录/失败行为的 provider
+    struct CatalogProvider {
+        config: ProviderConfig,
+        call_count: Arc<AtomicUsize>,
+        dynamic: Vec<String>,
+        fail: bool,
+    }
+
+    impl CatalogProvider {
+        fn new(static_models: &[&str], dynamic: &[&str]) -> Self {
+            let mut config = ProviderConfig::openai("test-key");
+            config.available_models = static_models.iter().map(|s| s.to_string()).collect();
+            config.default_model = static_models.first().copied().unwrap_or_default().to_string();
+            Self {
+                config,
+                call_count: Arc::new(AtomicUsize::new(0)),
+                dynamic: dynamic.iter().map(|s| s.to_string()).collect(),
+                fail: false,
+            }
+        }
+
+        fn failing(mut self) -> Self {
+            self.fail = true;
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for CatalogProvider {
+        async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+            Err(crate::error::ModelError::ApiError("not used".into()))
+        }
+
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+
+        async fn list_models(&self) -> ModelResult<Vec<String>> {
+            self.call_count.fetch_add(1, Ordering::Relaxed);
+            if self.fail {
+                return Err(crate::error::ModelError::ApiError("boom".into()));
+            }
+            Ok(self.dynamic.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_catalog_ttl_hit_avoids_refetch() {
+        let mut router = ModelRouter::new();
+        let provider = CatalogProvider::new(&["static-a"], &["dyn-a", "dyn-b"]);
+        router.add_provider("p", Arc::new(provider), None);
+
+        // 首次调用：发起动态拉取，返回「动态 ∪ 静态」并集，动态在前
+        let first = router.list_models_cached("p", false).await.unwrap();
+        assert_eq!(first, vec!["dyn-a", "dyn-b", "static-a"]);
+        assert_eq!(
+            router.get_provider("p").unwrap().config().available_models.len(),
+            1,
+            "动态拉取不应回写污染静态 config"
+        );
+
+        // TTL 内第二次非强制调用：命中缓存，不再发起请求
+        let second = router.list_models_cached("p", false).await.unwrap();
+        assert_eq!(first, second);
+        assert!(router.is_model_known("dyn-a"), "刷新发现的动态模型应被 is_model_known 识别");
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_catalog_force_refresh_bypasses_ttl() {
+        let mut router = ModelRouter::new();
+        let provider = CatalogProvider::new(&[], &["dyn-a"]);
+        let count = provider.call_count.clone();
+        router.add_provider("p", Arc::new(provider), None);
+
+        router.list_models_cached("p", false).await.unwrap();
+        router.list_models_cached("p", false).await.unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 1, "TTL 内只应拉取一次");
+
+        router.list_models_cached("p", true).await.unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 2, "force_refresh 必须绕过 TTL");
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_catalog_fetch_error_falls_back_and_retries() {
+        let mut router = ModelRouter::new();
+        let provider = CatalogProvider::new(&["static-a"], &["dyn-a"]).failing();
+        let count = provider.call_count.clone();
+        router.add_provider("p", Arc::new(provider), None);
+
+        // 拉取失败：回退静态列表，不抛错
+        let models = router.list_models_cached("p", false).await.unwrap();
+        assert_eq!(models, vec!["static-a"]);
+
+        // 失败不写缓存：下次非强制调用仍会重新尝试拉取
+        router.list_models_cached("p", false).await.unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+
+        // 动态模型因从未成功拉取，不被识别
+        assert!(!router.is_model_known("dyn-a"));
+        assert!(router.is_model_known("static-a"));
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_catalog_unsupported_provider_uses_static() {
+        let mut router = ModelRouter::new();
+        // MockProvider 未覆盖 list_models（trait 默认返回 UnsupportedFeature）
+        router.add_provider("p", Arc::new(MockProvider::new("m1", "hi")), None);
+
+        let models = router.list_models_cached("p", false).await.unwrap();
+        // 不支持动态目录时直接返回静态 available_models（openai 默认配置）
+        assert_eq!(
+            models,
+            router.list_models("p").unwrap().to_vec()
+        );
+        assert!(router.list_models_cached("missing", false).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_catalog_union_dedup_dynamic_first() {
+        let mut router = ModelRouter::new();
+        // 动态/静态有重叠（配置污染或端点重复返回），需去重且动态在前
+        let provider = CatalogProvider::new(&["shared", "static-only"], &["dyn-only", "shared"]);
+        router.add_provider("p", Arc::new(provider), None);
+
+        let models = router.list_models_cached("p", true).await.unwrap();
+        assert_eq!(models, vec!["dyn-only", "shared", "static-only"]);
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_catalog_clone_shares_cache() {
+        let mut router = ModelRouter::new();
+        let provider = CatalogProvider::new(&["static-a"], &["dyn-a"]);
+        let count = provider.call_count.clone();
+        router.add_provider("p", Arc::new(provider), None);
+
+        router.list_models_cached("p", false).await.unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+
+        // 克隆体（子代理场景）共享缓存：TTL 内不再拉取
+        let cloned = router.clone();
+        let models = cloned.list_models_cached("p", false).await.unwrap();
+        assert_eq!(models, vec!["dyn-a", "static-a"]);
+        assert_eq!(count.load(Ordering::Relaxed), 1, "Clone 必须共享动态目录缓存");
+    }
+
+    #[tokio::test]
+    async fn test_p1_1_refresh_catalog_all_and_single() {
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "a",
+            Arc::new(CatalogProvider::new(&["sa"], &["da1", "da2"])),
+            None,
+        );
+        router.add_provider("b", Arc::new(MockProvider::new("m1", "hi")), None);
+
+        // 全量刷新：两个 provider 都在结果中，单 provider 失败（不支持）已隔离回退
+        let all = router.refresh_catalog(None, true).await;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all.get("a").unwrap(), &vec!["da1", "da2", "sa"]);
+        assert!(all.contains_key("b"));
+
+        // 指定 provider 刷新
+        let single = router.refresh_catalog(Some("a"), false).await;
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.get("a").unwrap(), &vec!["da1", "da2", "sa"]);
+
+        // 未注册 provider → 空 map
+        assert!(router.refresh_catalog(Some("nope"), true).await.is_empty());
+    }
+}

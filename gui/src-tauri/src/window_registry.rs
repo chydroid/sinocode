@@ -1,12 +1,12 @@
 //! v1.0.371: 跨进程窗口注册表
 //!
-//! CnCoder 支持多进程（多窗口），每个窗口独立加载一个项目。
+//! SinoCode 支持多进程（多窗口），每个窗口独立加载一个项目。
 //! 用户从「历史项目」下拉菜单打开时，需要知道：
 //! - 本窗口是否已打开该项目 → toast 提示，不 reload
 //! - 其他窗口是否已打开该项目 → 把那个窗口拉到前台，不开新窗口
 //! - 没有任何窗口打开该项目 → spawn 新进程
 //!
-//! 实现：JSON 文件 `~/.cncoder/windows_registry.json`，每个存活的窗口进程注册一条：
+//! 实现：JSON 文件 `~/.sinocode/windows_registry.json`，每个存活的窗口进程注册一条：
 //! ```json
 //! [{"pid":1234,"project_root":"E:\\foo","hwnd":1984,"label":"main"}]
 //! ```
@@ -32,9 +32,9 @@ pub struct WindowEntry {
     pub label: String,
 }
 
-/// 返回注册表文件路径 ~/.cncoder/windows_registry.json
+/// 返回注册表文件路径 ~/.sinocode/windows_registry.json
 fn registry_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|d| d.join(".cncoder").join(REGISTRY_FILE))
+    dirs::home_dir().map(|d| d.join(".sinocode").join(REGISTRY_FILE))
 }
 
 /// 读注册表（同时清理陈旧条目）
@@ -45,7 +45,7 @@ fn load_and_clean(path: &Path) -> Vec<WindowEntry> {
     };
     // 清理 PID 不存在的条目
     let before = entries.len();
-    entries.retain(|e| cncoder_core::crash_recovery::is_pid_running(e.pid));
+    entries.retain(|e| sinocode_core::crash_recovery::is_pid_running(e.pid));
     if entries.len() < before {
         // 写回清理后的注册表
         let _ = fs::write(

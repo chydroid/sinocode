@@ -6,7 +6,7 @@ tags:
   - planning
   - documentation
   - spec
-author: CnCoder (adapted from mattpocock-skills)
+author: SinoCode (adapted from mattpocock-skills)
 triggers:
   - 生成 spec
   - 转 spec

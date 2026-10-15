@@ -149,7 +149,7 @@ loader.config({ monaco });
   );
   } catch (err) {
     // 注册失败只打印日志，绝不让应用黑屏
-    console.error("[cncoder] 自定义语言注册失败（不影响启动）:", err);
+    console.error("[sinocode] 自定义语言注册失败（不影响启动）:", err);
   }
 })();
 

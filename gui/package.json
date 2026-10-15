@@ -1,6 +1,6 @@
 {
-  "name": "cncoder-gui",
-  "version": "1.0.473",
+  "name": "sinocode-gui",
+  "version": "1.0.474",
   "type": "module",
   "scripts": {
     "dev": "vite",

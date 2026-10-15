@@ -843,261 +843,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cncoder-cli"
-version = "1.0.473"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "clap",
- "clap_complete",
- "cncoder-core",
- "cncoder-models",
- "cncoder-plugins",
- "cncoder-sandbox",
- "cncoder-tools",
- "crossterm",
- "dirs 5.0.1",
- "futures",
- "ratatui",
- "regex",
- "reqwest 0.12.28",
- "rpassword",
- "rustyline",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "similar",
- "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "cncoder-core"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "chrono",
- "cncoder-models",
- "cncoder-plugins",
- "cncoder-sandbox",
- "cncoder-tools",
- "dirs 5.0.1",
- "fancy-regex",
- "filetime",
- "futures",
- "hex",
- "libc",
- "notify",
- "pretty_assertions",
- "proctitle",
- "regex",
- "reqwest 0.12.28",
- "rusqlite",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2 0.10.9",
- "similar",
- "tempfile",
- "thiserror 2.0.19",
- "tokio",
- "tokio-util",
- "toml 0.8.2",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "cncoder-evals"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "cncoder-core",
- "cncoder-models",
- "cncoder-tools",
- "futures",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "cncoder-gui"
-version = "1.0.473"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "chrono",
- "cncoder-core",
- "cncoder-models",
- "cncoder-plugins",
- "cncoder-sandbox",
- "cncoder-tools",
- "dirs 5.0.1",
- "dirs-next",
- "dotenvy",
- "encoding_rs",
- "futures",
- "glob",
- "indexmap 1.9.3",
- "larksuite-oapi-sdk-rs",
- "notify",
- "regex",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-notification",
- "tauri-plugin-shell",
- "tokio",
- "tokio-util",
- "tower-http",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "uuid",
- "windows 0.58.0",
-]
-
-[[package]]
-name = "cncoder-models"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "bytes",
- "chrono",
- "dirs 5.0.1",
- "futures",
- "hex",
- "hmac",
- "pretty_assertions",
- "regex",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.19",
- "tokenizers",
- "tokio",
- "tokio-util",
- "tracing",
- "tract-onnx",
-]
-
-[[package]]
-name = "cncoder-plugins"
-version = "1.0.0"
-dependencies = [
- "async-trait",
- "chrono",
- "cncoder-tools",
- "dirs 5.0.1",
- "futures",
- "pretty_assertions",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "serde_yaml",
- "tempfile",
- "thiserror 2.0.19",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "cncoder-sandbox"
-version = "1.0.0"
-dependencies = [
- "chrono",
- "dirs 5.0.1",
- "pretty_assertions",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.19",
- "tokio",
- "tracing",
- "uuid",
- "which",
- "windows 0.58.0",
-]
-
-[[package]]
-name = "cncoder-server"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "axum",
- "chrono",
- "cncoder-core",
- "cncoder-models",
- "cncoder-plugins",
- "cncoder-sandbox",
- "cncoder-tools",
- "dirs 5.0.1",
- "futures",
- "serde",
- "serde_json",
- "subtle",
- "tempfile",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "cncoder-tools"
-version = "1.0.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "cncoder-models",
- "cncoder-sandbox",
- "dirs 5.0.1",
- "encoding_rs",
- "futures",
- "glob",
- "jsonschema",
- "libc",
- "pretty_assertions",
- "regex",
- "reqwest 0.12.28",
- "rhai",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "similar",
- "tempfile",
- "thiserror 2.0.19",
- "tokio",
- "tokio-util",
- "tracing",
- "urlencoding",
- "uuid",
- "windows 0.58.0",
-]
-
-[[package]]
 name = "coarsetime"
 version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5797,6 +5542,261 @@ name = "similar"
 version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
+
+[[package]]
+name = "sinocode-cli"
+version = "1.0.474"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "clap_complete",
+ "crossterm",
+ "dirs 5.0.1",
+ "futures",
+ "ratatui",
+ "regex",
+ "reqwest 0.12.28",
+ "rpassword",
+ "rustyline",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "similar",
+ "sinocode-core",
+ "sinocode-models",
+ "sinocode-plugins",
+ "sinocode-sandbox",
+ "sinocode-tools",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "sinocode-core"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "dirs 5.0.1",
+ "fancy-regex",
+ "filetime",
+ "futures",
+ "hex",
+ "libc",
+ "notify",
+ "pretty_assertions",
+ "proctitle",
+ "regex",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "similar",
+ "sinocode-models",
+ "sinocode-plugins",
+ "sinocode-sandbox",
+ "sinocode-tools",
+ "tempfile",
+ "thiserror 2.0.19",
+ "tokio",
+ "tokio-util",
+ "toml 0.8.2",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "sinocode-evals"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "sinocode-core",
+ "sinocode-models",
+ "sinocode-tools",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "sinocode-gui"
+version = "1.0.474"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "dirs 5.0.1",
+ "dirs-next",
+ "dotenvy",
+ "encoding_rs",
+ "futures",
+ "glob",
+ "indexmap 1.9.3",
+ "larksuite-oapi-sdk-rs",
+ "notify",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sinocode-core",
+ "sinocode-models",
+ "sinocode-plugins",
+ "sinocode-sandbox",
+ "sinocode-tools",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-notification",
+ "tauri-plugin-shell",
+ "tokio",
+ "tokio-util",
+ "tower-http",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "uuid",
+ "windows 0.58.0",
+]
+
+[[package]]
+name = "sinocode-models"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "chrono",
+ "dirs 5.0.1",
+ "futures",
+ "hex",
+ "hmac",
+ "pretty_assertions",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.19",
+ "tokenizers",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tract-onnx",
+]
+
+[[package]]
+name = "sinocode-plugins"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "dirs 5.0.1",
+ "futures",
+ "pretty_assertions",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sinocode-tools",
+ "tempfile",
+ "thiserror 2.0.19",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "sinocode-sandbox"
+version = "1.0.0"
+dependencies = [
+ "chrono",
+ "dirs 5.0.1",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.19",
+ "tokio",
+ "tracing",
+ "uuid",
+ "which",
+ "windows 0.58.0",
+]
+
+[[package]]
+name = "sinocode-server"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "dirs 5.0.1",
+ "futures",
+ "serde",
+ "serde_json",
+ "sinocode-core",
+ "sinocode-models",
+ "sinocode-plugins",
+ "sinocode-sandbox",
+ "sinocode-tools",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "sinocode-tools"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "dirs 5.0.1",
+ "encoding_rs",
+ "futures",
+ "glob",
+ "jsonschema",
+ "libc",
+ "pretty_assertions",
+ "regex",
+ "reqwest 0.12.28",
+ "rhai",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "similar",
+ "sinocode-models",
+ "sinocode-sandbox",
+ "tempfile",
+ "thiserror 2.0.19",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "urlencoding",
+ "uuid",
+ "windows 0.58.0",
+]
 
 [[package]]
 name = "siphasher"

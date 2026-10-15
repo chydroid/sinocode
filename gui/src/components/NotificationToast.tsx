@@ -24,7 +24,7 @@ export function NotificationToast() {
     const id = `notif-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const item: NotificationItem = {
       id,
-      title: title || "CnCoder 通知",
+      title: title || "SinoCode 通知",
       body: body || "",
       type,
       createdAt: Date.now(),
@@ -59,9 +59,9 @@ export function NotificationToast() {
       }
     };
 
-    window.addEventListener("cncoder:notification", handler);
+    window.addEventListener("sinocode:notification", handler);
     return () => {
-      window.removeEventListener("cncoder:notification", handler);
+      window.removeEventListener("sinocode:notification", handler);
     };
   }, [addNotification]);
 

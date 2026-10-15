@@ -119,21 +119,21 @@ export default function TitleBar({
   const handleShowChangelog = useCallback(async () => {
     closeMenus();
     try {
-      await open("https://gitee.com/chydroid/cncoder/blob/master/CHANGELOG.md");
+      await open("https://gitee.com/chydroid/sinocode/blob/master/CHANGELOG.md");
     } catch { /* ignore */ }
   }, [closeMenus]);
 
   const handleCheckUpdate = useCallback(async () => {
     closeMenus();
     try {
-      await open("https://gitee.com/chydroid/cncoder/releases");
+      await open("https://gitee.com/chydroid/sinocode/releases");
     } catch { /* ignore */ }
   }, [closeMenus]);
 
   const handleHelpDocs = useCallback(async () => {
     closeMenus();
     try {
-      await open("https://gitee.com/chydroid/cncoder");
+      await open("https://gitee.com/chydroid/sinocode");
     } catch { /* ignore */ }
   }, [closeMenus]);
 
@@ -172,8 +172,8 @@ export default function TitleBar({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Logo */}
-        <img src="/logo.png" alt="CnCoder" className="w-16 h-16 object-contain mx-auto mb-4" />
-        <h2 className="text-xl font-bold text-text">CnCoder</h2>
+        <img src="/logo.png" alt="SinoCode" className="w-16 h-16 object-contain mx-auto mb-4" />
+        <h2 className="text-xl font-bold text-text">SinoCode</h2>
         <p className="text-sm text-text-secondary mt-1">版本 {appVersion}</p>
         <p className="text-xs text-text-tertiary mt-4 leading-relaxed">
           开源 AI 编码助手
@@ -184,7 +184,7 @@ export default function TitleBar({
         <div className="flex justify-center gap-3 mt-6">
           <button
             className="flex items-center gap-1.5 px-4 py-2 text-xs text-text-secondary hover:bg-surface-hover hover:text-text rounded-lg transition-colors border border-border"
-            onClick={() => { open("https://gitee.com/chydroid/cncoder"); setShowAbout(false); }}
+            onClick={() => { open("https://gitee.com/chydroid/sinocode"); setShowAbout(false); }}
           >
             <FiGithub className="w-3.5 h-3.5" /> 项目主页
           </button>
@@ -196,7 +196,7 @@ export default function TitleBar({
           </button>
         </div>
         <p className="text-2xs text-text-tertiary mt-4">
-          Copyright &copy; 2026 CnCoder Team
+          Copyright &copy; 2026 SinoCode Team
         </p>
       </div>
     </div>
@@ -209,10 +209,10 @@ export default function TitleBar({
         onMouseDown={handleMouseDown}
         onDoubleClick={handleDoubleClick}
       >
-        {/* 左侧：Logo + CnCoder */}
+        {/* 左侧：Logo + SinoCode */}
         <div className="flex items-center gap-2 shrink-0 pl-3 pr-0">
-          <img src="/logo.png" alt="CnCoder" className="w-5 h-5 object-contain" />
-          <span className="text-sm font-bold text-text tracking-wide">CnCoder</span>
+          <img src="/logo.png" alt="SinoCode" className="w-5 h-5 object-contain" />
+          <span className="text-sm font-bold text-text tracking-wide">SinoCode</span>
         </div>
 
         {/* 品牌与工具栏之间的间隔：用常规间距档（原 w-[50px] 死白，

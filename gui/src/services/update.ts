@@ -1,5 +1,5 @@
 // =============================================================================
-// CnCoder 自动更新服务
+// SinoCode 自动更新服务
 // =============================================================================
 // 封装后端 update_* 命令 + 事件订阅 + 偏好管理
 //
@@ -50,8 +50,8 @@ export interface UpdatePending {
 // 偏好设置（localStorage）
 // =============================================================================
 
-const PREF_KEY = "cncoder.update.autoEnabled";
-const READY_KEY = "cncoder.update.readyDownload";
+const PREF_KEY = "sinocode.update.autoEnabled";
+const READY_KEY = "sinocode.update.readyDownload";
 
 /** 默认允许自动更新 */
 export function isAutoUpdateEnabled(): boolean {

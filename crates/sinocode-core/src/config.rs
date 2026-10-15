@@ -1,0 +1,2267 @@
+// =============================================================================
+// SinoCode Core - 配置管理系统
+// =============================================================================
+// 管理 SinoCode 的全局配置，支持：
+// 1. 从 TOML 配置文件加载配置
+// 2. 环境变量覆盖配置项
+// 3. 多层级配置文件查找（项目级 → 用户级）
+// 4. API Key 安全获取（配置文件 + 环境变量回退）
+// =============================================================================
+
+use crate::agent::AgentLoopConfig;
+use sinocode_models::provider::{
+    AnthropicProvider, DeepSeekProvider, ModelProvider, OpenAiProvider, ProviderConfig,
+    QwenProvider, WenxinProvider, ZhipuProvider,
+};
+use sinocode_models::router::{ModelRouter, RouterConfig};
+use sinocode_tools::types::CustomToolConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tracing::{debug, info, warn};
+
+// =============================================================================
+// 配置文件常量
+// =============================================================================
+
+/// 配置目录名称
+const CONFIG_DIR_NAME: &str = ".sinocode";
+
+/// 配置文件名称
+const CONFIG_FILE_NAME: &str = "config.toml";
+
+// =============================================================================
+// 环境变量名称
+// =============================================================================
+
+/// 环境变量：默认模型
+const ENV_DEFAULT_MODEL: &str = "SINOCODE_MODEL";
+
+/// 环境变量：默认提供商
+const ENV_DEFAULT_PROVIDER: &str = "SINOCODE_PROVIDER";
+
+/// 环境变量：上下文窗口大小
+const ENV_CONTEXT_WINDOW: &str = "SINOCODE_CONTEXT_WINDOW";
+
+/// 环境变量：项目根目录
+const ENV_PROJECT_ROOT: &str = "SINOCODE_PROJECT_ROOT";
+
+/// 已知的提供商 API Key 环境变量映射
+const PROVIDER_ENV_KEYS: &[(&str, &str)] = &[
+    ("openai", "OPENAI_API_KEY"),
+    ("anthropic", "ANTHROPIC_API_KEY"),
+    ("deepseek", "DEEPSEEK_API_KEY"),
+    ("google", "GOOGLE_API_KEY"),
+    ("zhipu", "ZHIPU_API_KEY"),
+    ("moonshot", "MOONSHOT_API_KEY"),
+    ("qwen", "DASHSCOPE_API_KEY"),
+    ("wenxin", "WENXIN_API_KEY"),
+];
+
+// =============================================================================
+// 配置结构定义
+// =============================================================================
+
+/// SinoCode 全局配置
+///
+/// 支持从 TOML 文件加载和序列化，同时支持环境变量覆盖。
+/// 配置文件查找顺序：当前目录/.sinocode/config.toml → ~/.sinocode/config.toml
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SinoCodeConfig {
+    /// 通用配置
+    #[serde(default)]
+    pub general: GeneralConfig,
+
+    /// API Keys（提供商名称 → Key）
+    #[serde(default)]
+    pub api_keys: HashMap<String, String>,
+
+    /// Agent Loop 配置
+    #[serde(default)]
+    pub agent: AgentLoopConfig,
+
+    /// 沙箱配置
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
+
+    /// 服务器配置
+    #[serde(default)]
+    pub server: ServerConfig,
+
+    /// 自定义工具配置列表
+    #[serde(default)]
+    pub custom_tools: Vec<CustomToolConfig>,
+
+    /// 持久记忆配置（FTS5 检索预算 / 任务完成自动沉淀）
+    #[serde(default)]
+    pub memory: MemoryConfig,
+
+    /// 邮件通知配置（借鉴 jcode notify_email）
+    ///
+    /// 配置 SMTP 服务器后，任务完成/失败/错误时自动发送邮件通知。
+    /// 留空或 `enabled=false` 时不发送任何邮件。
+    #[serde(default)]
+    pub email: crate::notify_email::EmailConfig,
+}
+
+/// 通用配置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeneralConfig {
+    /// 默认模型提供商
+    #[serde(default = "default_provider")]
+    pub default_provider: String,
+
+    /// 默认模型
+    #[serde(default = "default_model")]
+    pub default_model: String,
+
+    /// 上下文窗口大小（Token 数）
+    #[serde(default = "default_context_window")]
+    pub context_window: usize,
+
+    /// 项目根目录
+    #[serde(default)]
+    pub project_root: Option<String>,
+    /// 最近打开的项目列表（完整路径，按最近打开时间倒序）
+    ///
+    /// 用于「从历史项目中打开」下拉菜单。每次通过 set_config 打开项目时，
+    /// 将该路径前置（去重），最多保留 20 条。
+    #[serde(default)]
+    pub recent_projects: Vec<String>,
+
+    /// 所有配置的提供商
+    #[serde(default)]
+    pub providers: Vec<ProviderEntry>,
+
+    /// 命令白名单（可选），用于限制 run_command 可执行的命令
+    #[serde(default)]
+    pub allowed_commands: Vec<String>,
+
+    /// UI 主题（"dark" / "light"）
+    #[serde(default = "default_theme")]
+    pub theme: String,
+
+    /// UI 语言（"zh-CN" / "en"）
+    #[serde(default = "default_language")]
+    pub language: String,
+
+    /// 模型回退链（主模型失败时按顺序尝试）
+    #[serde(default)]
+    pub fallback_models: Vec<String>,
+
+    /// 简单任务模型（用于 AI 自动选择模式）
+    #[serde(default)]
+    pub simple_model: String,
+
+    /// 复杂任务模型（用于 AI 自动选择模式）
+    #[serde(default)]
+    pub complex_model: String,
+
+    /// 思考过程折叠预览字符数（0 表示不折叠，最大 1000）
+    #[serde(default = "default_reasoning_preview_len")]
+    pub reasoning_preview_len: usize,
+
+    /// 任务完成后是否自动折叠本轮执行过程（仅保留任务完成总结）。
+    /// 默认 false：过程始终平铺；true：已完成轮次的中间过程合并为可展开的折叠区。
+    #[serde(default = "default_collapse_completed_process")]
+    pub collapse_completed_process: bool,
+
+    // ── R-v1.0.309: 飞书双向通知 ──
+    #[serde(default)]
+    pub feishu_enabled: bool,
+    #[serde(default)]
+    pub feishu_app_id: String,
+    #[serde(default)]
+    pub feishu_app_secret: String,
+    #[serde(default)]
+    pub feishu_target_open_id: String,
+    #[serde(default)]
+    pub feishu_timeout_minutes: u64,
+}
+
+/// "让AI自行选择" 模型哨兵值
+///
+/// 当用户在聊天框选择此值时，模型路由将根据任务复杂度自动选择模型。
+pub const AUTO_MODEL_SELECT: &str = "__sinocode_auto__";
+
+/// 持久记忆配置 `[memory]`
+///
+/// - `auto_capture`：任务正常完成后，把现成任务摘要（≤500 字）自动沉淀为
+///   Decision 类记忆（写入 MEMORY.md + FTS 索引），不额外调用 LLM；
+/// - `recall_budget_chars`：每次检索注入系统提示的记忆字符预算，按 rank
+///   从高到低装填，单条超限时截断并标注「…[截断]」。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryConfig {
+    /// 任务完成自动沉淀开关（默认开启）
+    #[serde(default = "default_memory_auto_capture")]
+    pub auto_capture: bool,
+
+    /// 记忆检索注入字符预算（默认 1500）
+    #[serde(default = "default_recall_budget_chars")]
+    pub recall_budget_chars: usize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            auto_capture: default_memory_auto_capture(),
+            recall_budget_chars: default_recall_budget_chars(),
+        }
+    }
+}
+
+fn default_memory_auto_capture() -> bool {
+    true
+}
+
+fn default_recall_budget_chars() -> usize {
+    1500
+}
+
+/// 提供商配置条目
+///
+/// 对应 TOML 配置中的 `[[general.providers]]` 数组项。
+/// 每个条目定义一个可用的模型提供商及其连接信息。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderEntry {
+    /// 提供商名称（唯一标识，如 "openai", "anthropic"）
+    pub name: String,
+
+    /// 提供商类型（"openai", "anthropic", "ollama", "deepseek", "qwen", "zhipu", "wenxin" 等）
+    pub provider_type: String,
+
+    /// 默认模型名称
+    pub model: String,
+
+    /// 该提供商支持的可用模型列表
+    ///
+    /// 对于自定义 OpenAI 格式提供商，由用户在 Settings 中输入并保存。
+    /// 为空时表示使用提供商类型的默认模型列表（如 OpenAI 的 GPT 系列）。
+    #[serde(default)]
+    pub available_models: Vec<String>,
+
+    /// API Key 环境变量名（如 "OPENAI_API_KEY"）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+
+    /// 自定义 API 基础 URL
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+
+    /// Secret Key 环境变量名（文心一言需要，如 "WENXIN_SECRET_KEY"）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_key_env: Option<String>,
+
+    /// 是否向该提供商发送 `stream_options: { include_usage: true }`。
+    /// 国内聚合网关（SCNet/Ecloud 等）通常不识别此参数并返回误导性 400；
+    /// 默认 `false`（不发送），需要精确 Token 统计时可显式开启。
+    /// 当被网关拒绝时，仍会通过自动探测降级不再发送。
+    #[serde(default)]
+    pub send_stream_options: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            default_provider: default_provider(),
+            default_model: default_model(),
+            context_window: default_context_window(),
+            project_root: None,
+            recent_projects: Vec::new(),
+            providers: Vec::new(),
+            allowed_commands: Vec::new(),
+            theme: default_theme(),
+            language: default_language(),
+            fallback_models: Vec::new(),
+            simple_model: String::new(),
+            complex_model: String::new(),
+            reasoning_preview_len: default_reasoning_preview_len(),
+            collapse_completed_process: default_collapse_completed_process(),
+            feishu_enabled: false,
+            feishu_app_id: String::new(),
+            feishu_app_secret: String::new(),
+            feishu_target_open_id: String::new(),
+            feishu_timeout_minutes: 30,
+        }
+    }
+}
+
+/// 沙箱配置（配置文件级别）
+///
+/// 仅包含用户可配置的沙箱选项，运行时沙箱配置由 sinocode-sandbox 管理。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SandboxConfig {
+    /// 是否启用网络访问
+    #[serde(default = "default_network_enabled")]
+    pub network_enabled: bool,
+
+    /// 是否严格模式（所有操作需显式授权）
+    #[serde(default = "default_strict_mode")]
+    pub strict_mode: bool,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            network_enabled: default_network_enabled(),
+            strict_mode: default_strict_mode(),
+        }
+    }
+}
+
+/// 服务器配置
+///
+/// 控制 SinoCode Server 的监听地址和端口。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    /// 监听地址
+    #[serde(default = "default_server_host")]
+    pub host: String,
+    /// 监听端口
+    #[serde(default = "default_server_port")]
+    pub port: u16,
+}
+
+fn default_server_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_server_port() -> u16 {
+    9876
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: default_server_host(),
+            port: default_server_port(),
+        }
+    }
+}
+
+// =============================================================================
+// 默认值函数
+// =============================================================================
+
+fn default_provider() -> String {
+    // R2.3e: 返回空字符串而非 "custom" 占位符
+    // 首次启动未配置时，ModelRouter 会检测到空字符串并返回友好的配置引导错误
+    String::new()
+}
+
+fn default_model() -> String {
+    // R2.3e: 同上，返回空字符串而非 "custom-model-name"
+    String::new()
+}
+
+fn default_context_window() -> usize {
+    200_000
+}
+
+fn default_network_enabled() -> bool {
+    true
+}
+
+fn default_strict_mode() -> bool {
+    false
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+fn default_language() -> String {
+    "zh-CN".to_string()
+}
+
+fn default_reasoning_preview_len() -> usize {
+    150
+}
+
+fn default_collapse_completed_process() -> bool {
+    // v1.0.454：默认开启"折叠完成任务过程"。
+    // 此前该特性默认关闭（CHANGELOG 3076），导致用户感知"任务完成后自动折叠的逻辑没了"。
+    // 改为默认开启：任务完成时自动折叠本轮工具调用等执行过程，仅保留完成总结，
+    // 用户可点击折叠条展开、或用快捷键 Ctrl+. 切换全部折叠/展开。设置中可随时关闭。
+    true
+}
+
+// =============================================================================
+// 配置文件路径
+// =============================================================================
+
+/// 获取项目级配置文件路径：当前目录/.sinocode/config.toml
+fn project_config_path() -> Option<PathBuf> {
+    env::current_dir()
+        .ok()
+        .map(|dir| dir.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME))
+}
+
+/// 获取用户级配置文件路径：~/.sinocode/config.toml
+fn user_config_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|dir| dir.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME))
+}
+
+/// 检查配置文件权限是否过于开放（仅 Unix）
+///
+/// 如果配置文件包含 API Key 等敏感信息，权限应为 600（仅所有者可读写）。
+/// 当 group 或 other 有读写权限时发出警告。
+#[allow(unused_variables)]
+fn check_config_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = std::fs::metadata(path) {
+            let mode = metadata.permissions().mode();
+            if mode & 0o077 != 0 {
+                warn!(
+                    "配置文件权限过于开放 ({:o})，建议设置为 600 以保护 API Key 等敏感信息",
+                    mode & 0o777
+                );
+            }
+        }
+    }
+}
+
+/// 按优先级查找配置文件
+///
+/// 查找顺序：当前目录/.sinocode/config.toml → ~/.sinocode/config.toml
+/// 返回第一个存在的配置文件路径，如果都不存在则返回 None。
+fn find_config_file() -> Option<PathBuf> {
+    if let Some(path) = project_config_path() {
+        if path.exists() {
+            debug!("找到项目级配置文件: {:?}", path);
+            return Some(path);
+        }
+    }
+
+    if let Some(path) = user_config_path() {
+        if path.exists() {
+            debug!("找到用户级配置文件: {:?}", path);
+            return Some(path);
+        }
+    }
+
+    None
+}
+
+// =============================================================================
+// 配置加载与保存
+// =============================================================================
+
+impl SinoCodeConfig {
+    /// 查找配置文件路径（公开接口）
+    ///
+    /// 查找顺序：当前目录/.sinocode/config.toml → ~/.sinocode/config.toml
+    pub fn find_config_file() -> Option<PathBuf> {
+        find_config_file()
+    }
+
+    /// 用户级配置文件路径 `~/.sinocode/config.toml`（公开接口）
+    ///
+    /// v1.0.442 新增。此前只有模块内私有的 `user_config_path()`，导致
+    /// CLI 无法在「按作用域保存」时告知用户实际写到哪个文件 ——
+    /// 而这正是「配置改了却不生效」类问题的关键信息。
+    pub fn user_config_path_pub() -> Option<PathBuf> {
+        user_config_path()
+    }
+
+    /// 从文件加载配置
+    ///
+    /// 按优先级查找配置文件，合并默认值，并应用环境变量覆盖。
+    /// 如果没有找到配置文件，返回默认配置。
+    pub fn load() -> Self {
+        let mut config = match find_config_file() {
+            Some(path) => Self::load_from_file(&path).unwrap_or_else(|e| {
+                warn!("加载配置文件失败 {:?}: {}，使用默认配置", path, e);
+                Self::default()
+            }),
+            None => {
+                info!("未找到配置文件，使用默认配置");
+                Self::default()
+            }
+        };
+
+        // 应用环境变量覆盖
+        config.apply_env_overrides();
+
+        // 规范化 api_keys 为小写键名
+        config.api_keys = config
+            .api_keys
+            .drain()
+            .map(|(k, v)| (k.to_lowercase(), v))
+            .collect();
+
+        // 迁移清洗：修复历史版本把 __sinocode_auto__ 内部路由标记误写入提供商 model/available_models 的问题。
+        // 该标记是"让AI自行选择"的哨兵值，绝不是真实模型名；一旦进入提供商条目，
+        // 会被当成真实模型传给 API（导致 model_not_found）或显示在设置界面。
+        // 此处仅在加载时对污染数据做一次性修复，不改变未污染配置。
+        let migrated = config.sanitize_auto_select_markers();
+
+        // 迁移发生后写回磁盘，彻底修复被污染的配置文件（避免每次启动都依赖内存清洗）
+        if migrated {
+            if let Some(path) = find_config_file() {
+                if let Err(e) = config.save_to_file(&path) {
+                    warn!("配置迁移清洗后写回失败: {}", e);
+                } else {
+                    info!(
+                        "配置迁移完成：已清除提供商配置中的 __sinocode_auto__ 内部标记并回退有效模型"
+                    );
+                }
+            }
+        }
+
+        // P7.3b: 配置加载后验证关键参数范围，防止非法值（如 max_iterations=0）
+        // 导致 Agent 立即退出或即时超时。验证失败时回退到默认值并记录警告。
+        if let Err(e) = config.agent.validate() {
+            warn!("配置验证失败: {}，将重置非法字段为默认值", e);
+            // R10-DEEP-006: 字段级修复，仅重置非法字段，保留合法字段
+            let defaults = crate::agent::AgentLoopConfig::default();
+            if config.agent.max_iterations == 0 {
+                warn!(
+                    "max_iterations=0 非法，重置为默认值 {}",
+                    defaults.max_iterations
+                );
+                config.agent.max_iterations = defaults.max_iterations;
+            }
+            if config.agent.inference_timeout_secs == 0 {
+                warn!(
+                    "inference_timeout_secs=0 非法，重置为默认值 {}",
+                    defaults.inference_timeout_secs
+                );
+                config.agent.inference_timeout_secs = defaults.inference_timeout_secs;
+            }
+            if config.agent.agent_timeout_secs == 0 {
+                warn!(
+                    "agent_timeout_secs=0 非法，重置为默认值 {}",
+                    defaults.agent_timeout_secs
+                );
+                config.agent.agent_timeout_secs = defaults.agent_timeout_secs;
+            }
+            // 重新验证，如果仍失败则整体回退
+            if let Err(e2) = config.agent.validate() {
+                warn!("字段级修复后仍验证失败: {}，回退到完整默认 agent 配置", e2);
+                config.agent = defaults;
+            }
+        }
+
+        // R17-BUG-006: 统一校验 context_window 下限，覆盖文件来源值
+        // 此前仅 env override 路径有 1000 下限检查（R5-BUG-007），
+        // 用户在 TOML 中写 context_window = 0 或 100 不会被发现，
+        // 可能导致 TokenBudget::for_model 计算出全 0 预算触发除零 panic。
+        const MIN_CONTEXT_WINDOW: usize = 1000;
+        if config.general.context_window < MIN_CONTEXT_WINDOW {
+            warn!(
+                "context_window={} 低于最小值 {}，已重置为默认值 200000",
+                config.general.context_window, MIN_CONTEXT_WINDOW
+            );
+            config.general.context_window = 200_000;
+        }
+
+        config
+    }
+
+    /// 从指定文件路径加载配置
+    pub fn load_from_file(path: &Path) -> Result<Self, ConfigError> {
+        // 检查配置文件权限（仅 Unix，保护 API Key 等敏感信息）
+        check_config_permissions(path);
+
+        let content = fs::read_to_string(path).map_err(|e| ConfigError::IoError(e.to_string()))?;
+        let config: SinoCodeConfig = toml::from_str(&content).map_err(|e| {
+            // R9-F14: 配置解析失败时备份损坏文件，便于用户恢复
+            let backup =
+                path.with_extension(format!("toml.corrupt-{}", chrono::Utc::now().timestamp()));
+            if let Err(backup_err) = fs::write(&backup, &content) {
+                warn!("备份损坏的配置文件失败: {}", backup_err);
+            } else {
+                warn!("配置文件解析失败，已备份至: {:?}", backup);
+            }
+            ConfigError::ParseError(format!("{}（已备份至 {:?}）", e, backup))
+        })?;
+        info!("成功加载配置文件: {:?}", path);
+        Ok(config)
+    }
+
+    /// 保存配置到文件
+    ///
+    /// 如果配置目录不存在，会自动创建。
+    /// 默认保存到用户级配置路径（~/.sinocode/config.toml）。
+    pub fn save(&self) -> Result<(), ConfigError> {
+        self.save_to_user_dir()
+    }
+
+    /// 保存配置到用户级目录
+    pub fn save_to_user_dir(&self) -> Result<(), ConfigError> {
+        let path = user_config_path()
+            .ok_or_else(|| ConfigError::IoError("无法确定用户主目录".to_string()))?;
+        self.save_to_file(&path)
+    }
+
+    /// 保存配置到项目级目录
+    pub fn save_to_project_dir(&self) -> Result<(), ConfigError> {
+        let path = project_config_path()
+            .ok_or_else(|| ConfigError::IoError("无法确定当前工作目录".to_string()))?;
+        self.save_to_file(&path)
+    }
+
+    /// 保存配置到指定文件路径
+    ///
+    /// 自动创建不存在的配置目录。
+    ///
+    /// 借鉴 jcode `config_file::invalidate_cache`：保存后记录缓存失效，
+    /// 因为配置变更会改变 system prompt 前缀，导致 provider 的 prompt cache 失效。
+    pub fn save_to_file(&self, path: &Path) -> Result<(), ConfigError> {
+        // 确保目录存在
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| ConfigError::IoError(format!("创建配置目录失败: {}", e)))?;
+        }
+
+        let content =
+            toml::to_string_pretty(self).map_err(|e| ConfigError::SerializeError(e.to_string()))?;
+
+        // 原子写入：先写入临时文件，再重命名，避免写入过程中崩溃导致配置损坏
+        let temp_path = path.with_extension("toml.tmp");
+        // R4-BUG-003 修复：用 File + sync_all 替代 fs::write，确保数据落盘后再 rename。
+        // 与 session_store.rs::atomic_write 和 checkpoint.rs::atomic_write_json 保持一致。
+        // 否则 OS 崩溃/断电时 rename 可能先于数据落盘，导致配置文件存在但内容为空。
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&temp_path)
+                .map_err(|e| ConfigError::IoError(format!("创建临时文件失败: {}", e)))?;
+            file.write_all(content.as_bytes())
+                .map_err(|e| ConfigError::IoError(format!("写入临时文件失败: {}", e)))?;
+            file.sync_all()
+                .map_err(|e| ConfigError::IoError(format!("sync_all 失败: {}", e)))?;
+        }
+
+        // std::fs::rename 在 Unix 上是原子操作且覆盖目标；
+        // 在 Windows 上使用 MoveFileExW + MOVEFILE_REPLACE_EXISTING，也会覆盖目标。
+        // 如果 rename 失败，保留临时文件以便恢复，不要删除原文件。
+        fs::rename(&temp_path, path).map_err(|e| {
+            // rename 失败时清理临时文件，但不影响原文件
+            let _ = fs::remove_file(&temp_path);
+            ConfigError::IoError(format!("重命名配置文件失败: {}", e))
+        })?;
+
+        info!("配置已保存到: {:?}", path);
+
+        // 借鉴 jcode `config_file::invalidate_cache`：记录配置变更导致的缓存失效
+        // 配置变更会改变 system prompt（如 default_model、工具列表等），
+        // 使 provider 的 prompt cache 命中失效
+        crate::prompt_cache::record_cache_invalidation(
+            "config_save",
+            &format!("配置已保存到 {:?}，system prompt 前缀可能已变更", path),
+        );
+
+        Ok(())
+    }
+
+    /// 局部更新配置（load → patch → save 模式，借鉴 jcode `set_default_model`）
+    ///
+    /// 避免 caller 直接修改 Config 再整体保存时 clobber 其他字段。
+    /// 调用方传入一个闭包对 config 进行局部修改，然后自动保存。
+    ///
+    /// # 示例
+    /// ```ignore
+    /// config.patch_save(|c| {
+    ///     c.general.default_model = "new-model".to_string();
+    /// })?;
+    /// ```
+    pub fn patch_save<F>(&mut self, patch: F) -> Result<(), ConfigError>
+    where
+        F: FnOnce(&mut Self),
+    {
+        patch(self);
+        self.save()
+    }
+
+    /// 设置默认模型并保存（借鉴 jcode `set_default_model`）
+    ///
+    /// 使用 patch_save 避免覆盖其他字段。
+    pub fn set_default_model(&mut self, model: String) -> Result<(), ConfigError> {
+        self.patch_save(|c| {
+            c.general.default_model = model;
+        })
+    }
+
+    /// 读取「当前最新」的环境变量值（v1.0.325）。
+    ///
+    /// 先查进程环境（`std::env::var`，应用启动时继承）；Windows 上若未命中，
+    /// 再直接查询注册表中的用户级与系统级环境变量——用户刚在系统设置里新增/修改的
+    /// 环境变量默认不会注入已运行的进程（通常要重启应用），注册表兜底可让「测试连接」
+    /// 与密钥解析立即读到最新值，无需重启。
+    ///
+    /// 安全：变量名仅允许字母/数字/下划线，杜绝命令注入。
+    pub fn env_var_current(name: &str) -> Option<String> {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        if let Ok(v) = std::env::var(name) {
+            if !v.trim().is_empty() {
+                return Some(v);
+            }
+        }
+        Self::env_var_from_registry(name)
+    }
+
+    /// Windows 注册表环境变量兜底（用户级优先于系统级）。非 Windows 返回 None。
+    ///
+    /// 直接调用 advapi32 的 Unicode 版注册表 API，而不是 `reg query` 子进程：
+    /// - reg.exe 管道输出按 OEM 代码页（中文系统为 GBK）编码，非 ASCII 值会乱码；
+    /// - 原生 W 系列 API 返回 UTF-16，无编码问题、无黑框、无子进程启动开销。
+    #[cfg(windows)]
+    fn env_var_from_registry(name: &str) -> Option<String> {
+        use std::os::windows::ffi::OsStrExt;
+
+        const HKEY_CURRENT_USER: isize = 0x8000_0001;
+        const HKEY_LOCAL_MACHINE: isize = 0x8000_0002;
+        const KEY_READ: u32 = 0x20019;
+        const REG_SZ: u32 = 1;
+        const REG_EXPAND_SZ: u32 = 2;
+        const ERROR_SUCCESS: i32 = 0;
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegOpenKeyExW(
+                hkey: isize,
+                lp_sub_key: *const u16,
+                ul_options: u32,
+                sam_desired: u32,
+                phk_result: *mut isize,
+            ) -> i32;
+            fn RegQueryValueExW(
+                hkey: isize,
+                lp_value_name: *const u16,
+                lp_reserved: *mut u32,
+                lp_type: *mut u32,
+                lp_data: *mut u8,
+                lpcb_data: *mut u32,
+            ) -> i32;
+            fn RegCloseKey(hkey: isize) -> i32;
+        }
+
+        fn to_wide(s: &str) -> Vec<u16> {
+            std::ffi::OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+
+        /// 查询单个注册表字符串值，返回 (类型, 去掉结尾 NUL 的值)
+        fn query_value(hkey: isize, sub_key: &str, name: &str) -> Option<(u32, String)> {
+            let sub = to_wide(sub_key);
+            let val = to_wide(name);
+            let mut handle: isize = 0;
+            unsafe {
+                if RegOpenKeyExW(hkey, sub.as_ptr(), 0, KEY_READ, &mut handle) != ERROR_SUCCESS {
+                    return None;
+                }
+                let mut value_type: u32 = 0;
+                let mut byte_len: u32 = 0;
+                let rc = RegQueryValueExW(
+                    handle,
+                    val.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut value_type,
+                    std::ptr::null_mut(),
+                    &mut byte_len,
+                );
+                if rc != ERROR_SUCCESS || byte_len == 0 {
+                    RegCloseKey(handle);
+                    return None;
+                }
+                let mut buf = vec![0u8; byte_len as usize];
+                let mut len2 = byte_len;
+                let rc = RegQueryValueExW(
+                    handle,
+                    val.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut value_type,
+                    buf.as_mut_ptr(),
+                    &mut len2,
+                );
+                RegCloseKey(handle);
+                if rc != ERROR_SUCCESS {
+                    return None;
+                }
+                buf.truncate(len2 as usize);
+                let units: Vec<u16> = buf
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|&u| u != 0)
+                    .collect();
+                Some((value_type, String::from_utf16_lossy(&units)))
+            }
+        }
+
+        for (hkey, sub_key) in [
+            (HKEY_CURRENT_USER, "Environment"),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
+        ] {
+            let Some((value_type, raw)) = query_value(hkey, sub_key, name) else {
+                continue;
+            };
+            let value = raw.trim();
+            if value.is_empty() {
+                continue;
+            }
+            if value_type == REG_SZ {
+                return Some(value.to_string());
+            }
+            if value_type == REG_EXPAND_SZ {
+                return Some(expand_env_placeholders(value));
+            }
+            // DWORD/BINARY 等非字符串类型不作为密钥使用，继续查下一根
+        }
+        None
+    }
+
+    #[cfg(not(windows))]
+    fn env_var_from_registry(_name: &str) -> Option<String> {
+        None
+    }
+
+    /// 获取指定提供商的 API Key（安全解析）
+    ///
+    /// 查找优先级：
+    /// 1. 环境变量（如 OPENAI_API_KEY, ANTHROPIC_API_KEY 等）——最安全
+    /// 2. 配置文件中的 api_keys 字段——不推荐，有泄露风险
+    pub fn get_api_key(&self, provider: &str) -> Option<String> {
+        let provider_lower = provider.to_lowercase();
+
+        // 0. 用户在提供商配置中显式指定的环境变量名（ProviderEntry.api_key_env）——意图最明确，
+        //    优先级最高。v1.0.324 修复：此前该字段保存后运行时完全未被读取，导致
+        //    「用环境变量配置的提供商」重建路由器时拿不到 key（测试连接同样失败）。
+        if let Some(entry) = self
+            .general
+            .providers
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&provider_lower))
+        {
+            if let Some(env_name) = entry
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                // v1.0.325：env_var_current 含注册表兜底，刚配置的变量无需重启即可读到
+                if let Some(key) = Self::env_var_current(env_name) {
+                    debug!("从配置的环境变量 {} 获取 {} 的 API Key", env_name, provider);
+                    return Some(key.trim().to_string());
+                }
+            }
+        }
+
+        // 1. 从环境变量查找（优先，最安全）
+        for (name, env_key) in PROVIDER_ENV_KEYS {
+            if *name == provider_lower {
+                if let Some(key) = Self::env_var_current(env_key) {
+                    debug!("从环境变量 {} 获取 {} 的 API Key", env_key, provider);
+                    return Some(key);
+                }
+            }
+        }
+
+        // 尝试通用环境变量格式：{PROVIDER}_API_KEY（全大写，符合环境变量约定）
+        let env_key = format!("{}_API_KEY", provider_lower.to_uppercase());
+        if let Some(key) = Self::env_var_current(&env_key) {
+            debug!("从环境变量 {} 获取 {} 的 API Key", env_key, provider);
+            return Some(key);
+        }
+
+        // 2. 从配置文件查找（不推荐，有泄露风险）——仅为启动时打 debug，避免每启动刷屏
+        if let Some(key) = self.api_keys.get(&provider_lower) {
+            if !key.is_empty() {
+                debug!(
+                    "从配置文件获取 {} 的 API Key（建议改用环境变量，更安全）",
+                    provider
+                );
+                return Some(key.clone());
+            }
+        }
+
+        None
+    }
+
+    /// 应用环境变量覆盖
+    ///
+    /// 环境变量优先级高于配置文件，用于 CI/CD 等场景。
+    ///
+    /// M14 加固：pub 暴露给 ConfigWatcher，确保热重载时也能应用 env 覆盖，
+    /// 避免 reload 后 default_provider/default_model/project_root 等字段
+    /// 被文件值回退覆盖（丢失 env 覆盖语义）。
+    pub fn apply_env_overrides(&mut self) {
+        if let Ok(val) = env::var(ENV_DEFAULT_PROVIDER) {
+            debug!(
+                "环境变量覆盖默认提供商: {} → {}",
+                self.general.default_provider, val
+            );
+            self.general.default_provider = val;
+        }
+
+        if let Ok(val) = env::var(ENV_DEFAULT_MODEL) {
+            debug!(
+                "环境变量覆盖默认模型: {} → {}",
+                self.general.default_model, val
+            );
+            self.general.default_model = val;
+        }
+
+        if let Ok(val) = env::var(ENV_CONTEXT_WINDOW) {
+            if let Ok(window) = val.parse::<usize>() {
+                // R5-BUG-007 修复：context_window 必须有合理下限。
+                // 0 或过小值会导致 TokenBudget::for_model 计算出全 0 预算，
+                // 后续 token 计数 / 百分比计算可能触发除零 panic 或不可预期行为。
+                // 1000 是任何现代 LLM 的最小有效窗口（连 GPT-3.5 都有 4K）。
+                if window >= 1000 {
+                    debug!(
+                        "环境变量覆盖上下文窗口: {} → {}",
+                        self.general.context_window, window
+                    );
+                    self.general.context_window = window;
+                } else {
+                    warn!(
+                        "环境变量 {}={} 过小（最低 1000），已忽略",
+                        ENV_CONTEXT_WINDOW, window
+                    );
+                }
+            }
+        }
+
+        if let Ok(val) = env::var(ENV_PROJECT_ROOT) {
+            debug!("环境变量覆盖项目根目录: {:?}", val);
+            self.general.project_root = Some(val);
+        }
+    }
+
+    /// 清洗历史版本可能污染的 `__sinocode_auto__` 内部路由标记
+    ///
+    /// 该标记是"让AI自行选择"的哨兵值，绝不是真实模型名。历史版本在保存
+    /// `default_model` 时会把该标记同步写入默认提供商的 `model` 字段，
+    /// 甚至混入 `available_models`，导致模型被当成真实模型显示或传给 API。
+    ///
+    /// 本方法对污染数据做一次性修复：
+    /// 1. 过滤每个提供商 `available_models` 中的内部标记与空值；
+    /// 2. `model` 若为内部标记或空值，回退到该提供商第一个可用模型；
+    /// 3. 默认提供商的 `model` 仍为空时，回退到用户配置的 simple/complex 模型；
+    /// 4. 清空 `simple_model` / `complex_model` 中的内部标记；
+    /// 5. 移除各提供商 `available_models` 中属于其他提供商默认模型的条目
+    ///    （历史版本 set_config("default_model") 曾把切换前的默认模型残留写入
+    ///    当前提供商的模型列表，导致路由把模型发给不支持它的 API，
+    ///    触发 HTTP 400 "Unsupported model"）。
+    ///
+    /// 返回 `true` 表示发生了清洗（调用方可选择写回磁盘彻底修复）。
+    pub fn sanitize_auto_select_markers(&mut self) -> bool {
+        let default_provider_name = self.general.default_provider.clone();
+        let mut migrated = false;
+
+        for entry in &mut self.general.providers {
+            // 1. 过滤 available_models 中的内部标记与空值
+            let filtered: Vec<String> = entry
+                .available_models
+                .iter()
+                .filter(|m| m.as_str() != AUTO_MODEL_SELECT && !m.is_empty())
+                .cloned()
+                .collect();
+            if filtered.len() != entry.available_models.len() {
+                entry.available_models = filtered;
+                migrated = true;
+            }
+
+            // 2. model 字段不能是内部标记；为空时回退到第一个可用模型
+            if entry.model == AUTO_MODEL_SELECT || entry.model.is_empty() {
+                let fallback = entry.available_models.first().cloned().unwrap_or_default();
+                if fallback != entry.model {
+                    entry.model = fallback;
+                    migrated = true;
+                }
+            }
+        }
+
+        // 5. 移除跨提供商模型污染：
+        //    提供商 P 的 available_models 中不应包含其他提供商 Q 的默认模型（Q.model），
+        //    否则路由按模型查找提供商会随机命中 P（HashMap 遍历顺序不定），
+        //    把 Q 的模型发给 P 的 API，触发 "Unsupported model" 错误。
+        //    注：P 自身的 model 字段仍视为可用（is_model_available 的兜底逻辑），
+        //    共享同一模型的代理场景不受影响。
+        let all_default_models: Vec<String> = self
+            .general
+            .providers
+            .iter()
+            .map(|p| p.model.clone())
+            .filter(|m| !m.is_empty() && m.as_str() != AUTO_MODEL_SELECT)
+            .collect();
+        if all_default_models.len() > 1 {
+            for entry in &mut self.general.providers {
+                let own_model = entry.model.clone();
+                let before = entry.available_models.len();
+                entry
+                    .available_models
+                    .retain(|m| m == &own_model || !all_default_models.contains(m));
+                if entry.available_models.len() != before {
+                    warn!(
+                        "清理提供商 '{}' available_models 中的跨提供商模型污染（{} → {} 个模型）",
+                        entry.name,
+                        before,
+                        entry.available_models.len()
+                    );
+                    migrated = true;
+                }
+            }
+        }
+
+        // 3. 默认提供商的 model 若仍为空（被污染且无可用模型列表），
+        //    回退到用户配置的简单/复杂任务模型（simple_model 通常是日常模型）。
+        if let Some(entry) = self
+            .general
+            .providers
+            .iter_mut()
+            .find(|p| p.name == default_provider_name)
+        {
+            if entry.model.is_empty() {
+                if !self.general.simple_model.is_empty()
+                    && self.general.simple_model != AUTO_MODEL_SELECT
+                {
+                    entry.model = self.general.simple_model.clone();
+                } else if !self.general.complex_model.is_empty()
+                    && self.general.complex_model != AUTO_MODEL_SELECT
+                {
+                    entry.model = self.general.complex_model.clone();
+                }
+                migrated = true;
+            }
+
+            // 3b. 若默认提供商的模型列表为空（历史版本把模型误存为 __sinocode_auto__ 且
+            //     available_models 被清空），把回退后的 model 写入 available_models，
+            //     否则聊天框下拉列表与路由会看不到任何模型，用户会误以为修复无效。
+            if entry.available_models.is_empty() && !entry.model.is_empty() {
+                entry.available_models = vec![entry.model.clone()];
+                migrated = true;
+            }
+        }
+
+        // 4. simple_model / complex_model 不能是内部标记
+        if self.general.simple_model == AUTO_MODEL_SELECT {
+            self.general.simple_model.clear();
+            migrated = true;
+        }
+        if self.general.complex_model == AUTO_MODEL_SELECT {
+            self.general.complex_model.clear();
+            migrated = true;
+        }
+
+        migrated
+    }
+
+    /// 初始化默认配置文件
+    ///
+    /// 在用户主目录创建 .sinocode/config.toml，包含默认配置和中文注释说明。
+    pub fn init() -> Result<PathBuf, ConfigError> {
+        let path = user_config_path()
+            .ok_or_else(|| ConfigError::IoError("无法确定用户主目录".to_string()))?;
+
+        if path.exists() {
+            return Err(ConfigError::IoError(format!(
+                "配置文件已存在: {:?}，如需重置请先删除",
+                path
+            )));
+        }
+
+        // 带中文注释的配置模板
+        let template = r#"# SinoCode 配置文件
+# 文档: https://github.com/sinocode-community/sinocode/blob/main/docs/config.md
+
+[general]
+# 默认模型（用户自定义模型名，如 cm-code-latest、deepseek-v4-flash 等）
+default_model = "custom-model-name"
+# 默认提供商
+default_provider = "custom"
+# 上下文窗口大小（Token 数）
+context_window = 200000
+
+# 模型提供商配置（可配置多个）
+[[general.providers]]
+# 提供商名称（自定义）
+name = "custom"
+# 提供商类型: openai | anthropic | deepseek | qwen | zhipu | wenxin | ollama | custom
+provider_type = "openai"
+# API 基础 URL（可选，留空使用默认）
+# base_url = "https://api.openai.com/v1"
+# 默认模型
+model = "custom-model-name"
+# API Key 环境变量名（推荐使用环境变量而非明文存储）
+api_key_env = "OPENAI_API_KEY"
+
+# [[general.providers]]
+# name = "anthropic"
+# provider_type = "anthropic"
+# model = "claude-sonnet-4-20250514"
+# api_key_env = "ANTHROPIC_API_KEY"
+
+# [[general.providers]]
+# name = "deepseek"
+# provider_type = "deepseek"
+# model = "deepseek-v4-flash"
+# api_key_env = "DEEPSEEK_API_KEY"
+# base_url = "https://api.deepseek.com/v1"
+
+# [[general.providers]]
+# name = "qwen"
+# provider_type = "qwen"
+# model = "qwen-max"
+# api_key_env = "DASHSCOPE_API_KEY"
+
+# [[general.providers]]
+# name = "zhipu"
+# provider_type = "zhipu"
+# model = "glm-4"
+# api_key_env = "ZHIPU_API_KEY"
+
+# [[general.providers]]
+# name = "ollama"
+# provider_type = "ollama"
+# model = "codellama"
+# base_url = "http://localhost:11434/v1"
+
+[agent]
+# 最大迭代次数（工具调用循环）
+max_iterations = 200
+# 推理超时时间（秒）
+inference_timeout_secs = 120
+# Agent 运行总超时（秒，默认 1800=30 分钟，包裹整个 agent.run()）
+agent_timeout_secs = 1800
+# 上下文压缩阈值（Token 数，超过此值触发压缩）
+# v1.0.282：150000 → 100000，更早压缩以降低长会话单次推理成本并提升模型聚焦
+compaction_threshold = 100000
+# 计划模式（true: 先规划再执行，false: 直接执行）
+plan_mode = false
+# 自动审批低风险工具
+auto_approve_low_risk = true
+# 流式推理 idle 超时（秒，两个 chunk 之间最大间隔，0=禁用）
+# 从 180 秒降低：先降到 30 秒，实测对强模型长考仍偏短易误触发，
+# 现定为 60 秒，在"快速检测连接问题"与"容忍 LLM 长考"间取得平衡
+stream_idle_timeout_secs = 60
+# 模型连续仅输出思考/工具调用的最大时间（秒，0=禁用）
+# 关键修复：从 180 秒降低到 60 秒，更快中断只思考不输出的情况
+thinking_only_timeout_secs = 60
+# 跨迭代"仅思考/工具调用、无正文输出"的全程墙钟超时（秒，0=禁用）。
+# 只在下一次真正输出正文时重置，拦截"思考+换工具"死循环直到总超时。
+no_content_wall_clock_timeout_secs = 300
+# 命令空闲超时（秒，合法区间 60..=900）：仅当连续 N 秒无任何输出且进程仍存活，
+# run_command 才判定"卡死/静默"并自动转入后台执行（不硬杀）。默认 180。
+command_idle_timeout_secs = 180
+
+[sandbox]
+# 是否启用网络访问
+network_enabled = true
+# 是否严格模式（所有操作需显式授权）
+strict_mode = false
+
+[server]
+# 监听地址
+host = "127.0.0.1"
+# 监听端口
+port = 9876
+
+[api_keys]
+# API Key 配置（优先使用环境变量，更安全）
+# 推荐方式: 设置环境变量 OPENAI_API_KEY、ANTHROPIC_API_KEY 等
+# 备用方式: 在下方直接填写（不推荐，有泄露风险）
+# openai = "sk-..."
+# anthropic = "sk-ant-..."
+# deepseek = "sk-..."
+"#;
+
+        // 确保目录存在
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| ConfigError::IoError(format!("创建配置目录失败: {}", e)))?;
+        }
+
+        fs::write(&path, template)
+            .map_err(|e| ConfigError::IoError(format!("写入配置文件失败: {}", e)))?;
+
+        info!("配置文件已创建: {:?}", path);
+        Ok(path)
+    }
+
+    /// 创建模型路由器（CLI/Server/GUI 共用）
+    ///
+    /// 从配置的 providers 列表或 CLI 参数创建所有可用的 provider，
+    /// 注册到 ModelRouter 中，支持同时注册多个 provider。
+    pub fn create_router(&self, model_override: &str, oss: bool) -> Result<ModelRouter, String> {
+        let mut router = ModelRouter::new();
+
+        // 如果配置了 providers 列表，优先使用配置中的提供商
+        if !self.general.providers.is_empty() {
+            for entry in &self.general.providers {
+                match create_provider_from_entry(self, entry) {
+                    Ok(provider) => {
+                        // 根据提供商类型选择路由配置
+                        let route_config = match entry.provider_type.as_str() {
+                            "anthropic" => Some(RouterConfig::anthropic()),
+                            _ => None,
+                        };
+                        router.add_provider(&entry.name, provider, route_config);
+                        info!(
+                            "已注册提供商: {} (类型: {}, 模型: {})",
+                            entry.name, entry.provider_type, entry.model
+                        );
+                    }
+                    Err(e) => {
+                        warn!("注册提供商 {} 失败: {}，跳过", entry.name, e);
+                    }
+                }
+            }
+        }
+
+        // 如果没有配置 providers 列表或列表为空，根据参数创建默认提供商
+        if router.provider_count() == 0 {
+            let provider_name = if oss {
+                "ollama".to_string()
+            } else {
+                match model_override {
+                    m if m.starts_with("claude") || m.starts_with("anthropic") => {
+                        "anthropic".to_string()
+                    }
+                    m if m.starts_with("deepseek") => "deepseek".to_string(),
+                    m if m.starts_with("qwen") => "qwen".to_string(),
+                    m if m.starts_with("glm") => "zhipu".to_string(),
+                    _ => self.general.default_provider.clone(),
+                }
+            };
+
+            let provider: Arc<dyn ModelProvider> = match provider_name.to_lowercase().as_str() {
+                "anthropic" => {
+                    let api_key = self.get_api_key("anthropic")
+                        .ok_or_else(|| "Anthropic API Key 未配置。请设置 ANTHROPIC_API_KEY 环境变量或在配置文件中添加。".to_string())?;
+                    let mut provider_config = ProviderConfig::anthropic(&api_key);
+                    provider_config.default_model = model_override.to_string();
+                    Arc::new(
+                        AnthropicProvider::new(provider_config)
+                            .map_err(|e| format!("创建 Anthropic 提供商失败: {}", e))?,
+                    )
+                }
+                "deepseek" => {
+                    let api_key = self.get_api_key("deepseek")
+                        .ok_or_else(|| "DeepSeek API Key 未配置。请设置 DEEPSEEK_API_KEY 环境变量或在配置文件中添加。".to_string())?;
+                    let mut provider_config = ProviderConfig::deepseek(&api_key);
+                    provider_config.default_model = model_override.to_string();
+                    Arc::new(
+                        DeepSeekProvider::new(provider_config)
+                            .map_err(|e| format!("创建 DeepSeek 提供商失败: {}", e))?,
+                    )
+                }
+                "qwen" => {
+                    let api_key = self.get_api_key("qwen")
+                        .ok_or_else(|| "通义千问 API Key 未配置。请设置 DASHSCOPE_API_KEY 环境变量或在配置文件中添加。".to_string())?;
+                    let mut provider_config = ProviderConfig::qwen(&api_key);
+                    provider_config.default_model = model_override.to_string();
+                    Arc::new(
+                        QwenProvider::new(provider_config)
+                            .map_err(|e| format!("创建通义千问提供商失败: {}", e))?,
+                    )
+                }
+                "zhipu" => {
+                    let api_key = self.get_api_key("zhipu").ok_or_else(|| {
+                        "智谱 API Key 未配置。请设置 ZHIPU_API_KEY 环境变量或在配置文件中添加。"
+                            .to_string()
+                    })?;
+                    let mut provider_config = ProviderConfig::zhipu(&api_key);
+                    provider_config.default_model = model_override.to_string();
+                    Arc::new(
+                        ZhipuProvider::new(provider_config)
+                            .map_err(|e| format!("创建智谱提供商失败: {}", e))?,
+                    )
+                }
+                "wenxin" => {
+                    let api_key = self.get_api_key("wenxin")
+                        .ok_or_else(|| "文心 API Key 未配置。请设置 WENXIN_API_KEY 环境变量或在配置文件中添加。".to_string())?;
+                    let secret_key = std::env::var("WENXIN_SECRET_KEY")
+                        .ok()
+                        .or_else(|| self.api_keys.get("wenxin_secret").cloned())
+                        .ok_or_else(|| {
+                            "文心 Secret Key 未配置。请设置 WENXIN_SECRET_KEY 环境变量。"
+                                .to_string()
+                        })?;
+                    let mut provider_config = ProviderConfig::wenxin(&api_key, &secret_key);
+                    provider_config.default_model = model_override.to_string();
+                    Arc::new(
+                        WenxinProvider::new(provider_config)
+                            .map_err(|e| format!("创建文心提供商失败: {}", e))?,
+                    )
+                }
+                "ollama" => {
+                    let provider_config = ProviderConfig::ollama(model_override);
+                    Arc::new(
+                        OpenAiProvider::new(provider_config)
+                            .map_err(|e| format!("创建 Ollama 提供商失败: {}", e))?,
+                    )
+                }
+                _ => {
+                    // 默认使用 OpenAI 兼容接口
+                    let api_key = self
+                        .get_api_key(&provider_name)
+                        .or_else(|| self.get_api_key("openai"))
+                        .ok_or_else(|| {
+                            "API Key 未配置。请设置 OPENAI_API_KEY 环境变量或在配置文件中添加。"
+                                .to_string()
+                        })?;
+                    let mut provider_config = ProviderConfig::openai(&api_key);
+                    provider_config.default_model = model_override.to_string();
+                    Arc::new(
+                        OpenAiProvider::new(provider_config)
+                            .map_err(|e| format!("创建 OpenAI 提供商失败: {}", e))?,
+                    )
+                }
+            };
+
+            let route_config = match provider_name.as_str() {
+                "anthropic" => Some(RouterConfig::anthropic()),
+                _ => None,
+            };
+            router.add_provider(&provider_name, provider, route_config);
+        }
+
+        // 设置默认提供商
+        if router.default_provider_name().is_none() {
+            router.set_default_provider(&self.general.default_provider);
+        }
+
+        // R11-DEEP-002: 修复 GeneralConfig.fallback_models 未透传到 RouterConfig。
+        // 原实现 ModelRouter::new() 使用 RouterConfig::default()（fallback_models 为空），
+        // 用户在 settings.toml [general] 下配置 fallback_models 会被静默忽略，
+        // 主模型失败后不会触发回退。router.rs 内置的 route_with_fallback 逻辑
+        // 因配置未透传而永远不触发。现显式调用 set_fallback_models 注入配置。
+        if !self.general.fallback_models.is_empty() {
+            router.set_fallback_models(self.general.fallback_models.clone());
+            info!(
+                "已配置模型回退链（{} 个）: {}",
+                self.general.fallback_models.len(),
+                self.general.fallback_models.join(", ")
+            );
+        }
+
+        Ok(router)
+    }
+}
+
+/// 根据 ProviderEntry 创建 ModelProvider
+///
+/// v1.0.442：公开化，供 CLI 的 `sinocode provider test` 复用。
+///
+/// 此前只有 `create_router` 内部调用，CLI 想对单个 provider 做连通性测试
+/// 就得自己重新实现一遍 key 解析与 provider 构造 —— 那必然与 GUI 的行为漂移
+/// （典型症状：GUI 能用、CLI 说没配密钥）。
+pub fn create_provider_from_entry(
+    config: &SinoCodeConfig,
+    entry: &ProviderEntry,
+) -> Result<Arc<dyn ModelProvider>, String> {
+    // 获取 API Key：优先从 api_key_env 环境变量获取，然后从配置的 api_keys 获取
+    //
+    // v1.0.442：原先这里用 `std::env::var`，而下面 get_api_key 内部用的是
+    // `env_var_current`（带 Windows 注册表兜底）。两处不一致的后果是：
+    // 用户在 Windows 上刚 `setx OPENAI_API_KEY sk-xxx`，新开的终端能读到，
+    // 但**当前已运行的进程**读不到 → provider 建不起来或用空 key 发请求。
+    // 统一走 env_var_current，让两条路径行为一致。
+    let api_key = entry
+        .api_key_env
+        .as_ref()
+        .and_then(|env_var| SinoCodeConfig::env_var_current(env_var))
+        .filter(|k| !k.is_empty())
+        .or_else(|| config.get_api_key(&entry.name));
+
+    // 获取 Secret Key（文心一言需要）
+    let secret_key = entry
+        .secret_key_env
+        .as_ref()
+        .and_then(|env_var| std::env::var(env_var).ok())
+        .or_else(|| {
+            config
+                .api_keys
+                .get(&format!("{}_secret", entry.name))
+                .cloned()
+        });
+
+    let provider: Arc<dyn ModelProvider> = match entry.provider_type.as_str() {
+        "openai" => {
+            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::openai(&key);
+            provider_config.available_models = entry.available_models.clone();
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            provider_config.send_stream_options = entry.send_stream_options;
+            Arc::new(
+                OpenAiProvider::new(provider_config)
+                    .map_err(|e| format!("创建 OpenAI 提供商 {} 失败: {}", entry.name, e))?,
+            )
+        }
+        "anthropic" => {
+            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::anthropic(&key);
+            provider_config.available_models = entry.available_models.clone();
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(
+                AnthropicProvider::new(provider_config)
+                    .map_err(|e| format!("创建 Anthropic 提供商 {} 失败: {}", entry.name, e))?,
+            )
+        }
+        "deepseek" => {
+            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::deepseek(&key);
+            provider_config.available_models = entry.available_models.clone();
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(
+                DeepSeekProvider::new(provider_config)
+                    .map_err(|e| format!("创建 DeepSeek 提供商 {} 失败: {}", entry.name, e))?,
+            )
+        }
+        "qwen" => {
+            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::qwen(&key);
+            provider_config.available_models = entry.available_models.clone();
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(
+                QwenProvider::new(provider_config)
+                    .map_err(|e| format!("创建通义千问提供商 {} 失败: {}", entry.name, e))?,
+            )
+        }
+        "zhipu" => {
+            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::zhipu(&key);
+            provider_config.available_models = entry.available_models.clone();
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(
+                ZhipuProvider::new(provider_config)
+                    .map_err(|e| format!("创建智谱提供商 {} 失败: {}", entry.name, e))?,
+            )
+        }
+        "wenxin" => {
+            let key = api_key.ok_or_else(|| format!("提供商 {} 的 API Key 未配置", entry.name))?;
+            let sk =
+                secret_key.ok_or_else(|| format!("提供商 {} 的 Secret Key 未配置", entry.name))?;
+            let mut provider_config = ProviderConfig::wenxin(&key, &sk);
+            provider_config.available_models = entry.available_models.clone();
+            provider_config.default_model = entry.model.clone();
+            Arc::new(
+                WenxinProvider::new(provider_config)
+                    .map_err(|e| format!("创建文心提供商 {} 失败: {}", entry.name, e))?,
+            )
+        }
+        "ollama" => {
+            let mut provider_config = ProviderConfig::ollama(&entry.model);
+            provider_config.available_models = entry.available_models.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(
+                OpenAiProvider::new(provider_config)
+                    .map_err(|e| format!("创建 Ollama 提供商 {} 失败: {}", entry.name, e))?,
+            )
+        }
+        "lmstudio" => {
+            let mut provider_config = ProviderConfig::lmstudio(&entry.model);
+            provider_config.available_models = entry.available_models.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(
+                OpenAiProvider::new(provider_config)
+                    .map_err(|e| format!("创建 LM Studio 提供商 {} 失败: {}", entry.name, e))?,
+            )
+        }
+        "mistral" | "together" | "fireworks" | "cohere" | "moonshot" | "minimax" | "baichuan"
+        | "stepfun" | "vllm" => {
+            // 新增提供商：使用对应构造函数 + OpenAI 兼容接口
+            let key = api_key.unwrap_or_default();
+            // 内层 match 的所有分支已被外层 match 的 or 模式覆盖，
+            // 但仍返回错误以防未来新增 provider_type 时遗漏同步内层 match
+            let mut provider_config = match entry.provider_type.as_str() {
+                "mistral" => ProviderConfig::mistral(&key),
+                "together" => ProviderConfig::together(&key),
+                "fireworks" => ProviderConfig::fireworks(&key),
+                "cohere" => ProviderConfig::cohere(&key),
+                "moonshot" => ProviderConfig::moonshot(&key),
+                "minimax" => ProviderConfig::minimax(&key),
+                "baichuan" => ProviderConfig::baichuan(&key),
+                "stepfun" => ProviderConfig::stepfun(&key),
+                "vllm" => ProviderConfig::vllm(&entry.model),
+                other => {
+                    return Err(format!(
+                        "提供商 {} 的 provider_type '{}' 在内层 match 未匹配（外层 match 与内层不同步，请报告此 bug）",
+                        entry.name, other
+                    ));
+                }
+            };
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            Arc::new(
+                OpenAiProvider::new(provider_config)
+                    .map_err(|e| format!("创建提供商 {} 失败: {}", entry.name, e))?,
+            )
+        }
+        _ => {
+            // 其他类型默认使用 OpenAI 兼容接口
+            let key = api_key.unwrap_or_default();
+            let mut provider_config = ProviderConfig::openai(&key);
+            provider_config.available_models = entry.available_models.clone();
+            provider_config.default_model = entry.model.clone();
+            if let Some(ref base_url) = entry.base_url {
+                provider_config.base_url = base_url.clone();
+            }
+            provider_config.send_stream_options = entry.send_stream_options;
+            Arc::new(
+                OpenAiProvider::new(provider_config)
+                    .map_err(|e| format!("创建提供商 {} 失败: {}", entry.name, e))?,
+            )
+        }
+    };
+
+    Ok(provider)
+}
+
+// =============================================================================
+// 输出风格
+// =============================================================================
+
+/// 输出风格
+///
+/// 控制 Agent 输出的风格和详细程度。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputStyle {
+    /// 默认风格
+    #[default]
+    Default,
+    /// 详细解释风格
+    Explanatory,
+    /// 教学风格
+    Learning,
+    /// 自定义风格
+    Custom {
+        /// 自定义指令
+        instructions: String,
+    },
+}
+
+impl std::fmt::Display for OutputStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OutputStyle::Default => write!(f, "默认"),
+            OutputStyle::Explanatory => write!(f, "解释性"),
+            OutputStyle::Learning => write!(f, "学习"),
+            OutputStyle::Custom { instructions } => write!(f, "自定义({})", instructions),
+        }
+    }
+}
+
+impl OutputStyle {
+    /// 获取输出风格对应的提示词指令
+    pub fn to_instruction(&self) -> &'static str {
+        match self {
+            OutputStyle::Default => "",
+            OutputStyle::Explanatory => "\n\n请详细解释你的每一步推理过程，包括为什么选择这种方法、有哪些替代方案、以及权衡考虑。",
+            OutputStyle::Learning => "\n\n请以教学的方式回答，解释概念、指出常见陷阱、提供最佳实践建议，帮助用户理解背后的原理。",
+            OutputStyle::Custom { .. } => "",
+        }
+    }
+
+    /// 获取自定义指令（仅 Custom 类型有值）
+    pub fn custom_instructions(&self) -> Option<&str> {
+        match self {
+            OutputStyle::Custom { instructions } => Some(instructions),
+            _ => None,
+        }
+    }
+}
+
+// =============================================================================
+// 错误类型
+// =============================================================================
+
+/// 配置管理错误
+#[derive(Debug)]
+pub enum ConfigError {
+    /// IO 错误（文件读写、目录创建等）
+    IoError(String),
+
+    /// 配置文件解析错误
+    ParseError(String),
+
+    /// 配置序列化错误
+    SerializeError(String),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigError::IoError(msg) => write!(f, "配置 IO 错误: {}", msg),
+            ConfigError::ParseError(msg) => write!(f, "配置解析错误: {}", msg),
+            ConfigError::SerializeError(msg) => write!(f, "配置序列化错误: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// 展开注册表 REG_EXPAND_SZ 值中的 `%VAR%` 占位符（如 `%USERPROFILE%\keys`）。
+/// 找不到的变量保留原样；非占位符字符串原样返回。
+#[cfg(windows)]
+fn expand_env_placeholders(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel) = input[i + 1..].find('%') {
+                let name = &input[i + 1..i + 1 + rel];
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    if let Ok(val) = std::env::var(name) {
+                        out.push_str(&val);
+                        i += 1 + rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // 按字符边界追加（环境变量路径一般为 ASCII，用 chars 保证 UTF-8 安全）
+        let ch = input[i..].chars().next().unwrap_or('%');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 测试默认配置值
+    #[test]
+    fn test_default_config() {
+        let config = SinoCodeConfig::default();
+
+        assert_eq!(config.general.default_provider, "");
+        assert_eq!(config.general.default_model, "");
+        assert_eq!(config.general.context_window, 200_000);
+        assert!(config.general.project_root.is_none());
+        assert!(config.api_keys.is_empty());
+        assert!(config.sandbox.network_enabled);
+        assert!(!config.sandbox.strict_mode);
+    }
+
+    /// 测试 Agent Loop 默认配置
+    #[test]
+    fn test_agent_default_config() {
+        let config = SinoCodeConfig::default();
+
+        assert_eq!(config.agent.max_iterations, 200);
+        assert_eq!(config.agent.inference_timeout_secs, 120);
+        assert_eq!(config.agent.agent_timeout_secs, 1800);
+        assert_eq!(config.agent.compaction_threshold, 100_000);
+        assert!(config.agent.auto_approve_low_risk);
+        assert!(!config.agent.plan_mode);
+        // 卡死黑洞墙钟默认 600s（10 分钟），低于总超时 1800s 且 0/上限校验合法
+        assert_eq!(config.agent.no_content_wall_clock_timeout_secs, 600);
+        assert!(config.agent.validate().is_ok());
+        let mut cfg = config.agent;
+        cfg.no_content_wall_clock_timeout_secs = 0; // 禁用合法
+        assert!(cfg.validate().is_ok());
+        cfg.no_content_wall_clock_timeout_secs = 3601; // 超上限非法
+        assert!(cfg.validate().is_err());
+    }
+
+    /// 测试配置序列化和反序列化
+    #[test]
+    fn test_serialize_deserialize() {
+        let mut config = SinoCodeConfig::default();
+        config.general.default_provider = "anthropic".to_string();
+        config.general.default_model = "claude-4-sonnet".to_string();
+        config
+            .api_keys
+            .insert("openai".to_string(), "sk-test-key".to_string());
+        config.agent.max_iterations = 200;
+        config.sandbox.strict_mode = true;
+
+        // 序列化为 TOML
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+
+        // 反序列化
+        let deserialized: SinoCodeConfig = toml::from_str(&toml_str).unwrap();
+
+        assert_eq!(deserialized.general.default_provider, "anthropic");
+        assert_eq!(deserialized.general.default_model, "claude-4-sonnet");
+        assert_eq!(deserialized.api_keys.get("openai").unwrap(), "sk-test-key");
+        assert_eq!(deserialized.agent.max_iterations, 200);
+        assert!(deserialized.sandbox.strict_mode);
+    }
+
+    /// 测试配置文件保存和加载
+    #[test]
+    fn test_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME);
+
+        let mut config = SinoCodeConfig::default();
+        config.general.default_provider = "deepseek".to_string();
+        config.general.default_model = "deepseek-v4-flash".to_string();
+        config
+            .api_keys
+            .insert("deepseek".to_string(), "sk-ds-test".to_string());
+
+        // 保存
+        config.save_to_file(&config_path).unwrap();
+        assert!(config_path.exists());
+
+        // 加载
+        let loaded = SinoCodeConfig::load_from_file(&config_path).unwrap();
+        assert_eq!(loaded.general.default_provider, "deepseek");
+        assert_eq!(loaded.general.default_model, "deepseek-v4-flash");
+        assert_eq!(loaded.api_keys.get("deepseek").unwrap(), "sk-ds-test");
+    }
+
+    /// 测试配置目录自动创建
+    #[test]
+    fn test_auto_create_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        // 嵌套不存在的目录
+        let config_path = dir.path().join("a").join("b").join("config.toml");
+
+        let config = SinoCodeConfig::default();
+        config.save_to_file(&config_path).unwrap();
+        assert!(config_path.exists());
+    }
+
+    /// 测试从不存在的文件加载
+    #[test]
+    fn test_load_nonexistent_file() {
+        let result = SinoCodeConfig::load_from_file(Path::new("/nonexistent/config.toml"));
+        assert!(result.is_err());
+    }
+
+    /// 测试从无效 TOML 加载
+    #[test]
+    fn test_load_invalid_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        fs::write(&config_path, "invalid [[[[ toml").unwrap();
+
+        let result = SinoCodeConfig::load_from_file(&config_path);
+        assert!(result.is_err());
+    }
+
+    /// 测试 API Key 获取 - 从配置文件
+    #[test]
+    fn test_get_api_key_from_config() {
+        let mut config = SinoCodeConfig::default();
+        config
+            .api_keys
+            .insert("openai".to_string(), "sk-from-config".to_string());
+
+        // 清除环境变量，确保从配置文件获取
+        env::remove_var("OPENAI_API_KEY");
+
+        let key = config.get_api_key("openai");
+        assert_eq!(key, Some("sk-from-config".to_string()));
+    }
+
+    /// 测试 API Key 获取 - 大小写不敏感
+    #[test]
+    fn test_get_api_key_case_insensitive() {
+        let mut config = SinoCodeConfig::default();
+        config
+            .api_keys
+            .insert("OpenAI".to_string(), "sk-test".to_string());
+
+        env::remove_var("OPENAI_API_KEY");
+
+        // 手动插入大写 key 时，get_api_key 使用 to_lowercase 查找，
+        // 但 HashMap key 仍是 "OpenAI"，所以小写查找不匹配。
+        // 通过 load() 加载的配置会自动规范化为小写。
+        let key = config.get_api_key("openai");
+        assert_eq!(key, None);
+
+        // 使用小写 key
+        config
+            .api_keys
+            .insert("openai".to_string(), "sk-test-lower".to_string());
+        let key = config.get_api_key("OpenAI");
+        assert_eq!(key, Some("sk-test-lower".to_string()));
+    }
+
+    /// 测试 API Key 获取 - 空字符串视为未设置
+    #[test]
+    fn test_get_api_key_empty_string() {
+        let mut config = SinoCodeConfig::default();
+        config.api_keys.insert("openai".to_string(), "".to_string());
+
+        env::remove_var("OPENAI_API_KEY");
+
+        let key = config.get_api_key("openai");
+        assert_eq!(key, None);
+    }
+
+    /// 测试 API Key 获取 - 未配置时返回 None
+    #[test]
+    fn test_get_api_key_not_found() {
+        let config = SinoCodeConfig::default();
+
+        // 清除可能存在的环境变量
+        env::remove_var("OPENAI_API_KEY");
+
+        let key = config.get_api_key("openai");
+        assert_eq!(key, None);
+    }
+
+    /// v1.0.324：ProviderEntry.api_key_env 指定的自定义环境变量必须被 get_api_key 读取
+    /// （真实事故：env 方式保存的提供商运行时重建路由器拿不到 key，测试连接同样失败）
+    #[test]
+    fn test_get_api_key_from_provider_entry_custom_env() {
+        let mut config = SinoCodeConfig::default();
+        config.general.providers.push(ProviderEntry {
+            name: "ECloud".to_string(),
+            provider_type: "openai".to_string(),
+            model: "cm-code-latest".to_string(),
+            available_models: vec!["cm-code-latest".to_string()],
+            api_key_env: Some("SINOCODE_TEST_CUSTOM_KEY_324".to_string()),
+            base_url: Some("https://example.invalid/v1".to_string()),
+            secret_key_env: None,
+            send_stream_options: false,
+        });
+        // 无明文 key
+        env::remove_var("SINOCODE_TEST_CUSTOM_KEY_324");
+        assert_eq!(config.get_api_key("ECloud"), None);
+
+        // 配置环境变量后即可读取（大小写不敏感匹配提供商名）
+        env::set_var("SINOCODE_TEST_CUSTOM_KEY_324", "sk-from-custom-env");
+        assert_eq!(
+            config.get_api_key("ecloud"),
+            Some("sk-from-custom-env".to_string())
+        );
+        env::remove_var("SINOCODE_TEST_CUSTOM_KEY_324");
+    }
+
+    /// v1.0.325：env_var_current 的变量名校验必须拒绝非法名（防命令/键注入），
+    /// 进程环境命中时直接返回最新值。
+    #[test]
+    fn test_env_var_current_validation_and_read() {
+        assert_eq!(SinoCodeConfig::env_var_current(""), None);
+        assert_eq!(SinoCodeConfig::env_var_current("BAD-NAME"), None);
+        assert_eq!(SinoCodeConfig::env_var_current("a.b"), None);
+        assert_eq!(
+            SinoCodeConfig::env_var_current("SINOCODE_TEST_325; rm -rf /"),
+            None
+        );
+
+        env::set_var("SINOCODE_TEST_ENV_325", "sk-live-value");
+        assert_eq!(
+            SinoCodeConfig::env_var_current("SINOCODE_TEST_ENV_325"),
+            Some("sk-live-value".to_string())
+        );
+        env::remove_var("SINOCODE_TEST_ENV_325");
+        // 未配置的变量返回 None（注册表中通常也不存在）
+        assert_eq!(
+            SinoCodeConfig::env_var_current("SINOCODE_DEFINITELY_MISSING_325"),
+            None
+        );
+    }
+    #[test]
+    fn test_full_toml_parse() {
+        let toml_str = r#"
+[general]
+default_provider = "anthropic"
+default_model = "claude-4-sonnet"
+context_window = 100000
+project_root = "/home/user/project"
+
+[[general.providers]]
+name = "openai"
+provider_type = "openai"
+model = "gpt-5"
+api_key_env = "OPENAI_API_KEY"
+
+[[general.providers]]
+name = "anthropic"
+provider_type = "anthropic"
+model = "claude-sonnet-4-20250514"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[api_keys]
+openai = "sk-openai-key"
+anthropic = "sk-ant-key"
+
+[agent]
+max_iterations = 200
+inference_timeout_secs = 60
+compaction_threshold = 100000
+auto_approve_low_risk = false
+plan_mode = true
+
+[sandbox]
+network_enabled = false
+strict_mode = true
+"#;
+
+        let config: SinoCodeConfig = toml::from_str(toml_str).unwrap();
+
+        assert_eq!(config.general.default_provider, "anthropic");
+        assert_eq!(config.general.default_model, "claude-4-sonnet");
+        assert_eq!(config.general.context_window, 100_000);
+        assert_eq!(
+            config.general.project_root,
+            Some("/home/user/project".to_string())
+        );
+
+        // 验证 providers 解析
+        assert_eq!(config.general.providers.len(), 2);
+        assert_eq!(config.general.providers[0].name, "openai");
+        assert_eq!(config.general.providers[0].provider_type, "openai");
+        assert_eq!(config.general.providers[0].model, "gpt-5");
+        assert_eq!(
+            config.general.providers[0].api_key_env,
+            Some("OPENAI_API_KEY".to_string())
+        );
+        assert_eq!(config.general.providers[1].name, "anthropic");
+        assert_eq!(config.general.providers[1].provider_type, "anthropic");
+        assert_eq!(
+            config.general.providers[1].model,
+            "claude-sonnet-4-20250514"
+        );
+
+        assert_eq!(config.api_keys.get("openai").unwrap(), "sk-openai-key");
+        assert_eq!(config.api_keys.get("anthropic").unwrap(), "sk-ant-key");
+
+        assert_eq!(config.agent.max_iterations, 200);
+        assert_eq!(config.agent.inference_timeout_secs, 60);
+        assert_eq!(config.agent.compaction_threshold, 100_000);
+        assert!(!config.agent.auto_approve_low_risk);
+        assert!(config.agent.plan_mode);
+
+        assert!(!config.sandbox.network_enabled);
+        assert!(config.sandbox.strict_mode);
+    }
+
+    /// 测试部分 TOML 配置（缺失字段使用默认值）
+    #[test]
+    fn test_partial_toml_parse() {
+        let toml_str = r#"
+[general]
+default_provider = "deepseek"
+"#;
+
+        let config: SinoCodeConfig = toml::from_str(toml_str).unwrap();
+
+        // 指定的值
+        assert_eq!(config.general.default_provider, "deepseek");
+        // 未指定的值使用默认值
+        assert_eq!(config.general.default_model, "");
+        assert_eq!(config.general.context_window, 200_000);
+        assert!(config.api_keys.is_empty());
+        assert_eq!(config.agent.max_iterations, 200);
+        assert!(config.sandbox.network_enabled);
+    }
+
+    /// 测试空 TOML 配置（全部使用默认值）
+    #[test]
+    fn test_empty_toml_parse() {
+        let config: SinoCodeConfig = toml::from_str("").unwrap();
+        assert_eq!(config.general.default_provider, "");
+        assert_eq!(config.general.default_model, "");
+        assert_eq!(config.general.context_window, 200_000);
+    }
+
+    /// 测试 ConfigError 显示
+    #[test]
+    fn test_config_error_display() {
+        let err = ConfigError::IoError("文件不存在".to_string());
+        assert_eq!(format!("{}", err), "配置 IO 错误: 文件不存在");
+
+        let err = ConfigError::ParseError("无效的 TOML".to_string());
+        assert_eq!(format!("{}", err), "配置解析错误: 无效的 TOML");
+
+        let err = ConfigError::SerializeError("序列化失败".to_string());
+        assert_eq!(format!("{}", err), "配置序列化错误: 序列化失败");
+    }
+
+    /// 测试配置文件路径查找
+    #[test]
+    fn test_config_paths() {
+        // 项目级路径
+        let proj_path = project_config_path();
+        assert!(proj_path.is_some());
+        assert!(proj_path.unwrap().ends_with(CONFIG_FILE_NAME));
+
+        // 用户级路径
+        let user_path = user_config_path();
+        assert!(user_path.is_some());
+        assert!(user_path.unwrap().ends_with(CONFIG_FILE_NAME));
+    }
+
+    /// 测试 ProviderEntry 序列化和反序列化
+    #[test]
+    fn test_provider_entry_serialize_deserialize() {
+        let entry = ProviderEntry {
+            name: "openai".to_string(),
+            provider_type: "openai".to_string(),
+            model: "gpt-5".to_string(),
+            available_models: Vec::new(),
+            api_key_env: Some("OPENAI_API_KEY".to_string()),
+            base_url: None,
+            secret_key_env: None,
+            send_stream_options: false,
+        };
+
+        let toml_str = toml::to_string(&entry).unwrap();
+        let deserialized: ProviderEntry = toml::from_str(&toml_str).unwrap();
+
+        assert_eq!(deserialized.name, "openai");
+        assert_eq!(deserialized.provider_type, "openai");
+        assert_eq!(deserialized.model, "gpt-5");
+        assert_eq!(deserialized.api_key_env, Some("OPENAI_API_KEY".to_string()));
+        assert_eq!(deserialized.base_url, None);
+    }
+
+    /// 测试 providers 配置为空时的默认值
+    #[test]
+    fn test_providers_default_empty() {
+        let config = SinoCodeConfig::default();
+        assert!(config.general.providers.is_empty());
+    }
+
+    /// 测试带 base_url 的 ProviderEntry
+    #[test]
+    fn test_provider_entry_with_base_url() {
+        let toml_str = r#"
+[general]
+default_provider = "custom"
+
+[[general.providers]]
+name = "custom"
+provider_type = "openai"
+model = "custom-model"
+base_url = "https://api.custom.com/v1"
+"#;
+
+        let config: SinoCodeConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.general.providers.len(), 1);
+        assert_eq!(
+            config.general.providers[0].base_url,
+            Some("https://api.custom.com/v1".to_string())
+        );
+        assert_eq!(config.general.providers[0].api_key_env, None);
+    }
+
+    /// 测试清洗历史版本污染的 __sinocode_auto__ 内部标记
+    ///
+    /// 模拟用户实际场景：default_model 为哨兵值，mimo 提供商的 model 被污染为
+    /// __sinocode_auto__ 且 available_models 为空。清洗后：
+    /// - available_models 中的哨兵被移除
+    /// - 被污染的 model 回退到第一个可用模型
+    /// - 默认提供商的 model 回退到 simple_model（mimo-v2.5）
+    #[test]
+    fn test_sanitize_auto_select_markers() {
+        let mut config = SinoCodeConfig::default();
+        config.general.default_provider = "mimo".to_string();
+        config.general.simple_model = "mimo-v2.5".to_string();
+        config.general.complex_model = "deepseek-v4-flash".to_string();
+        config.general.providers.push(ProviderEntry {
+            name: "mimo".to_string(),
+            provider_type: "mimo".to_string(),
+            model: AUTO_MODEL_SELECT.to_string(),
+            available_models: vec![
+                AUTO_MODEL_SELECT.to_string(),
+                "mimo-v2.5".to_string(),
+                "mimo-v2.5-pro".to_string(),
+            ],
+            api_key_env: None,
+            base_url: Some("https://api.xiaomimimo.com/v1".to_string()),
+            secret_key_env: None,
+            send_stream_options: false,
+        });
+
+        let migrated = config.sanitize_auto_select_markers();
+        assert!(migrated, "存在污染数据时应返回 true");
+
+        let entry = &config.general.providers[0];
+        // 哨兵从 available_models 中被移除
+        assert!(!entry
+            .available_models
+            .contains(&AUTO_MODEL_SELECT.to_string()));
+        // 被污染的 model 回退到第一个可用模型
+        assert_eq!(entry.model, "mimo-v2.5");
+        assert_eq!(
+            entry.available_models,
+            vec!["mimo-v2.5".to_string(), "mimo-v2.5-pro".to_string()]
+        );
+    }
+
+    /// 测试默认提供商 model 为空且无可用模型时，回退到 simple_model
+    #[test]
+    fn test_sanitize_auto_select_fallback_to_simple_model() {
+        let mut config = SinoCodeConfig::default();
+        config.general.default_provider = "mimo".to_string();
+        config.general.simple_model = "mimo-v2.5".to_string();
+        config.general.providers.push(ProviderEntry {
+            name: "mimo".to_string(),
+            provider_type: "mimo".to_string(),
+            model: AUTO_MODEL_SELECT.to_string(),
+            available_models: vec![],
+            api_key_env: None,
+            base_url: None,
+            secret_key_env: None,
+            send_stream_options: false,
+        });
+
+        let migrated = config.sanitize_auto_select_markers();
+        assert!(migrated);
+        // 默认提供商 model 回退到 simple_model
+        assert_eq!(config.general.providers[0].model, "mimo-v2.5");
+        // 模型列表为空时，把回退后的 model 写入 available_models，保证下拉列表可见
+        assert_eq!(
+            config.general.providers[0].available_models,
+            vec!["mimo-v2.5".to_string()]
+        );
+    }
+
+    /// 测试未污染配置不会被误修改
+    #[test]
+    fn test_sanitize_auto_select_unchanged_when_clean() {
+        let mut config = SinoCodeConfig::default();
+        config.general.default_provider = "deepseek".to_string();
+        config.general.simple_model = "deepseek-v4-flash".to_string();
+        config.general.complex_model = "deepseek-v4-pro".to_string();
+        config.general.providers.push(ProviderEntry {
+            name: "deepseek".to_string(),
+            provider_type: "deepseek".to_string(),
+            model: "deepseek-v4-pro".to_string(),
+            available_models: vec![
+                "deepseek-v4-pro".to_string(),
+                "deepseek-v4-flash".to_string(),
+            ],
+            api_key_env: None,
+            base_url: None,
+            secret_key_env: None,
+            send_stream_options: false,
+        });
+
+        let migrated = config.sanitize_auto_select_markers();
+        assert!(!migrated, "未污染的配置不应返回 true");
+        assert_eq!(config.general.providers[0].model, "deepseek-v4-pro");
+        assert_eq!(config.general.simple_model, "deepseek-v4-flash");
+    }
+
+    /// 测试跨提供商模型污染清理（用户实际场景）：
+    /// 历史版本 set_config("default_model") 曾把切换过的默认模型残留写入
+    /// 当前提供商的 available_models（如 minimax-m2.5 混入 mimo），
+    /// 导致路由随机把模型发给不支持它的 API（HTTP 400 "Unsupported model"）。
+    /// 清洗后：其他提供商的默认模型应从本提供商列表中移除。
+    #[test]
+    fn test_sanitize_cross_provider_model_pollution() {
+        let mut config = SinoCodeConfig::default();
+        config.general.default_provider = "mimo".to_string();
+        config.general.providers.push(ProviderEntry {
+            name: "mimo".to_string(),
+            provider_type: "mimo".to_string(),
+            model: "mimo-v2.5".to_string(),
+            available_models: vec![
+                "mimo-v2.5".to_string(),
+                "mimo-v2.5-pro".to_string(),
+                // 污染：minimax-m2.5 是 Ecloud 的默认模型
+                "minimax-m2.5".to_string(),
+            ],
+            api_key_env: None,
+            base_url: Some("https://api.xiaomimimo.com/v1".to_string()),
+            secret_key_env: None,
+            send_stream_options: false,
+        });
+        config.general.providers.push(ProviderEntry {
+            name: "deepseek".to_string(),
+            provider_type: "deepseek".to_string(),
+            model: "deepseek-v4-pro".to_string(),
+            available_models: vec![
+                "deepseek-v4-pro".to_string(),
+                "deepseek-v4-flash".to_string(),
+            ],
+            api_key_env: None,
+            base_url: None,
+            secret_key_env: None,
+            send_stream_options: false,
+        });
+        config.general.providers.push(ProviderEntry {
+            name: "Ecloud".to_string(),
+            provider_type: "openai".to_string(),
+            model: "minimax-m2.5".to_string(),
+            available_models: vec!["minimax-m2.5".to_string()],
+            api_key_env: None,
+            base_url: Some("https://zhenze-huhehaote.cmecloud.cn/api/coding/v1".to_string()),
+            secret_key_env: None,
+            send_stream_options: false,
+        });
+
+        let migrated = config.sanitize_auto_select_markers();
+        assert!(migrated, "存在跨提供商污染时应返回 true");
+
+        let mimo = config
+            .general
+            .providers
+            .iter()
+            .find(|p| p.name == "mimo")
+            .unwrap();
+        assert_eq!(
+            mimo.available_models,
+            vec!["mimo-v2.5".to_string(), "mimo-v2.5-pro".to_string()],
+            "mimo 列表中的 minimax-m2.5（Ecloud 默认模型）应被移除"
+        );
+
+        let deepseek = config
+            .general
+            .providers
+            .iter()
+            .find(|p| p.name == "deepseek")
+            .unwrap();
+        assert_eq!(deepseek.available_models.len(), 2, "deepseek 列表不受影响");
+
+        let ecloud = config
+            .general
+            .providers
+            .iter()
+            .find(|p| p.name == "Ecloud")
+            .unwrap();
+        assert_eq!(
+            ecloud.available_models,
+            vec!["minimax-m2.5".to_string()],
+            "Ecloud 自身的默认模型保留"
+        );
+    }
+}
