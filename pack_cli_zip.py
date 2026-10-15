@@ -6,7 +6,9 @@ zipfile 为标准库，产物结构与 skill 要求一致。
 import os
 import zipfile
 
-ROOT = r"E:\develop\sinocode"
+# 仓库根 = 本脚本所在目录。此前硬编码为 `E:\develop\sinocode`，
+# 仓库迁到 D 盘后该路径不存在，脚本会以「缺少文件」失败且原因不直观。
+ROOT = os.path.dirname(os.path.abspath(__file__))
 # 版本号从 Cargo.toml 的 [workspace.package] 读取，**不要硬编码**。
 # 硬编码的后果：本轮 VER 仍是 1.0.423，而实际构建的是 1.0.424 ——
 # 产物文件名与内容不符，且要等到发版才可能发现。

@@ -3285,6 +3285,15 @@ pub struct AgentLoop {
     /// 直接复用首次结果，避免重复 IO 与上下文冗余。每轮推理循环开始时清空。
     turn_executed_calls: std::collections::HashMap<String, String>,
 
+    /// 跨迭代「轮询去重」（v1.0.463）
+    ///
+    /// key = `read_tool_result` 的 `tool_call_id`，value = (上次返回内容的指纹, 已读取次数)。
+    /// 与 `turn_result_fingerprints`（同轮、每轮清空）不同，本表**跨推理轮保留**：
+    /// 模型在多个连续迭代里反复轮询同一个内容未变的结果时，后续轮次的结果被替换为
+    /// 抑制提示，避免同一份文本反复占用上下文与缓存前缀。
+    /// 内容一旦发生实质变化（任务完成 / 有新输出 / 翻到新页）即自动重置计数。
+    poll_repeat_state: std::collections::HashMap<String, (String, u32)>,
+
     /// 上下文快照存储引用（可选，用于在 agent 运行期间保存 Ctx 数据）
     ///
     /// 外部通过此 Arc 引用，在 agent 运行期间定期更新 context_snapshot，
@@ -3910,6 +3919,7 @@ impl AgentLoop {
             last_deferred_generation: 0,
             turn_result_fingerprints: std::collections::HashMap::new(),
             turn_executed_calls: std::collections::HashMap::new(),
+            poll_repeat_state: std::collections::HashMap::new(),
             write_failure_records: std::collections::HashMap::new(),
             write_success_records: std::collections::HashMap::new(),
         }
@@ -6077,6 +6087,38 @@ impl AgentLoop {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(content.as_bytes());
         digest[..12].iter().map(|b| format!("{:02x}", b)).collect()
+    }
+
+    /// 把 `read_tool_result` 返回里的**易变字段**归一化，仅供跨迭代去重指纹使用（v1.0.464）
+    ///
+    /// # 为什么需要
+    /// 运行中的子代理批次每次查询都会带上「已运行约 N 秒」（见
+    /// `BatchSnapshot::render_running`），N 每查一次都变。若直接对原文取指纹，
+    /// 跨迭代的重复轮询**永远不会**被判为重复 —— 2026-10-15 会话实证：父代理在等待
+    /// 批次时连续 5 个迭代用同一参数查询同一批次 id，每次都把近乎相同的 k/N 文本
+    /// 重新灌进上下文（另有一页结果被读了两遍）。
+    ///
+    /// # 只动一个字段
+    /// 归一化仅替换「已运行约 <数字>」中的数字，不触碰「已完成 k/N」与各子代理状态：
+    /// 因此**有新子代理完成**（k 变化）仍能正常放行；分页头「页 i/n」也不受影响
+    /// （页码是「页 3/15」这样的形态，不在本函数的匹配范围内）。
+    fn normalize_poll_volatile(content: &str) -> String {
+        const PREFIX: &str = "已运行约 ";
+        let mut out = String::with_capacity(content.len());
+        let mut rest = content;
+        while let Some(pos) = rest.find(PREFIX) {
+            let head = pos + PREFIX.len();
+            out.push_str(&rest[..head]);
+            rest = &rest[head..];
+            // 数字串是 ASCII，逐字节计数即字符数
+            let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 {
+                out.push('#');
+                rest = &rest[digits..];
+            }
+        }
+        out.push_str(rest);
+        out
     }
 
     // =========================================================================
@@ -11883,9 +11925,25 @@ impl AgentLoop {
             // 改造为 select! { biased; 取消优先; timeout(inference_timeout, ...) }：
             // - 取消信号到达时立即返回 Err（drop 底层 future 会中断连接中的请求）
             // - 超时（inference_timeout_secs，默认 120s）后回退到路由非流式推理
+            //
+            // v1.0.463：流式推理的总时长上限**不得短于**「纯思考超时」
+            // （thinking_only_timeout_secs，默认 180s），否则外层上限会先于该判据
+            // 生效，把「持续吐 thinking、尚无正文」的推理流当成卡死掐断。
+            // 2026-10-15 会话实证：glm-5.3-flash 在 iter 1 持续吐 thinking token、
+            // 连接与流都健康，仍在 120s 被掐断（thinking_only 的 180s 根本没机会
+            // 触发），随后回退非流式又耗 120s、仍超时，整个迭代被迫重跑；
+            // 另有 6 个历史会话共 35 处同类「路由推理超时」告警。取两者较大值，
+            // 让内层判据（纯思考 / idle）先生效，外层上限只兜真正挂死的连接。
+            // 注：非流式回退没有 thinking 事件、也就没有纯思考判据，仍沿用
+            // inference_timeout，保留其原有的挂起兜底强度。
             let cancel_token = self.cancellation_token.clone();
             let inference_timeout =
                 std::time::Duration::from_secs(self.config.inference_timeout_secs);
+            let stream_timeout = std::time::Duration::from_secs(
+                self.config
+                    .inference_timeout_secs
+                    .max(self.config.thinking_only_timeout_secs),
+            );
             let response_result = tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => {
@@ -11893,7 +11951,7 @@ impl AgentLoop {
                     return Err(CoreError::Internal("推理已被用户取消".to_string()));
                 }
                 r = tokio::time::timeout(
-                    inference_timeout,
+                    stream_timeout,
                     self.try_route_stream_inference(&user_input_owned, request.clone()),
                 ) => {
                     match r {
@@ -11902,7 +11960,7 @@ impl AgentLoop {
                             // 路由流式推理超时，回退到路由非流式推理（同样带取消 + 超时保护，
                             // 避免非流式调用（router.route_and_chat）在连接阶段挂起时无法取消/超时，
                             // 否则仍会卡到外层 1800s 总超时）
-                            warn!("路由流式推理超时（{}秒），回退到路由非流式推理", self.config.inference_timeout_secs);
+                            warn!("路由流式推理超时（{}秒），回退到路由非流式推理", stream_timeout.as_secs());
                             tokio::select! {
                                 biased;
                                 _ = cancel_token.cancelled() => {
@@ -12188,7 +12246,15 @@ impl AgentLoop {
         }
 
         // 尝试流式推理（使用配置的超时时间）
-        let inference_timeout = std::time::Duration::from_secs(self.config.inference_timeout_secs);
+        //
+        // v1.0.463：该上限不得短于「纯思考超时」（thinking_only_timeout_secs，默认
+        // 180s），否则长思考流会在纯思考判据生效前被外层上限掐断（详见 step_infer
+        // router 分支同名注释）。取两者较大值。
+        let inference_timeout = std::time::Duration::from_secs(
+            self.config
+                .inference_timeout_secs
+                .max(self.config.thinking_only_timeout_secs),
+        );
 
         // P0-1：请求发送前触发 PrepareRequest 钩子（Gate 模式）。
         // 拒绝 → HookGateDenied（上层按策略性控制流干净终止，不重试/不报红错）；
@@ -18137,7 +18203,48 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 // 同一推理轮内已出现字节一致的成功输出时，后续结果替换为一行去重标记
                 // （完整内容按首次 tool_call_id 保留在全局 store，供 read_tool_result 恢复）。
                 let mut result_content = result_content;
-                if exec_result.success && !result_content.is_empty() {
+
+                // v1.0.463 跨迭代「轮询去重」：`read_tool_result` 反复读取同一个
+                // 内容未变的结果时，抑制重复内容并给出「停止轮询」的提示。
+                // 与 B2（同轮指纹去重、每轮清空）不同，本表**跨推理轮保留** ——
+                // 2026-10-15 会话实证：父代理在 5 个连续迭代里用相同参数轮询同一
+                // 批次的占位结果，每次都把同一段「已完成 k/N」文本重新灌进上下文
+                // （另有同一页被读了 2 遍）。内容一旦发生实质变化（任务完成 / 有新
+                // 输出 / 翻到新页）指纹即不同，本逻辑自动重置计数、放行新内容。
+                let mut poll_suppressed = false;
+                if let (true, "read_tool_result", Some(pid)) = (
+                    exec_result.success,
+                    tool_name,
+                    args.get("tool_call_id").and_then(|v| v.as_str()),
+                ) {
+                    let fingerprint = Self::tool_result_fingerprint(
+                        &Self::normalize_poll_volatile(&result_content),
+                    );
+                    // 先克隆出上一轮状态，避免在 match 中同时持有不可变 / 可变借用
+                    let prev = self.poll_repeat_state.get(pid).cloned();
+                    let repeat = match prev {
+                        Some((prev_fp, n)) if prev_fp == fingerprint => Some(n + 1),
+                        _ => None,
+                    };
+                    let count = repeat.unwrap_or(1);
+                    self.poll_repeat_state
+                        .insert(pid.to_string(), (fingerprint, count));
+                    if repeat.is_some() {
+                        result_content = format!(
+                            "[重复轮询已抑制: 返回内容与上一次读取完全一致（同一 tool_call_id \
+                             已被读取第 {} 次）。不要在本轮或后续迭代里继续轮询它；请转去处理\
+                             其它可独立推进的工作，待其内容发生实质变化（任务完成 / 有新输出）\
+                             后再读取]",
+                            count
+                        );
+                        poll_suppressed = true;
+                    }
+                }
+
+                // B2：同轮重复工具结果指纹去重（对齐 Reasonix `dedupeProviderVisibleResult`）。
+                // 同一推理轮内已出现字节一致的成功输出时，后续结果替换为一行去重标记
+                // （完整内容按首次 tool_call_id 保留在全局 store，供 read_tool_result 恢复）。
+                if !poll_suppressed && exec_result.success && !result_content.is_empty() {
                     let fingerprint = Self::tool_result_fingerprint(&result_content);
                     if let Some(existing_id) =
                         self.turn_result_fingerprints.get(&fingerprint).cloned()
@@ -21570,7 +21677,10 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
     /// # 筛选优先级
     /// 1. **证据行**：含 `文件.ext:行号` 形态的行——正是交付物合同要求的结论行；
     /// 2. **状态行**：含 严重度 / 已确认 / 存疑 / 无法确认 / 建议 / 风险 等标记；
-    /// 3. **兜底**：证据行与状态行都没捞到时，取开头（结论先行）。
+    /// 3. **兜底**：证据行与状态行都没捞到时，取**结尾**（模型落定的结论区）。
+    ///
+    /// 兜底取结尾而非开头：无结构输出多是子代理把整段推理当最终答复的产物，
+    /// 其开头多在反复自问自答、尚未落定（2026-10-15 会话实证，见实现处注释）。
     ///
     /// # 返回值
     /// `(摘要, 是否被省略)`。未省略时调用方应直出原文，不必追加取回索引。
@@ -21614,25 +21724,38 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         ];
         let is_status_line = |l: &str| STATUS_HINTS.iter().any(|k| l.contains(k));
 
-        // 第一轮：只要证据行；第二轮：补状态行；仍不足则用开头兜底
-        let mut picked: Vec<&str> = Vec::new();
-        let mut used = 0usize;
-        for line in output.lines() {
-            let t = line.trim();
-            if t.is_empty() || !is_evidence_line(t) {
-                continue;
-            }
-            let cost = t.chars().count() + 1;
-            if used + cost > max_chars {
-                break;
-            }
-            picked.push(t);
-            used += cost;
-        }
-        if picked.is_empty() {
+        // v1.0.464：**无结构输出**必须先判出来，否则上面两轮筛选会从段落式推理里
+        // 捞出断章取义的句子，摘要读起来依然「反复自我矛盾」。
+        //
+        // 2026-10-15 会话实证：general-2 的 15 页结论就是整段推理散文，其中
+        // 「逐行验证」「结论」等词在自问自答中反复出现，于是状态行筛选把
+        // 「Hmm, let me reconsider…」「BUT — hold on…」这类思维行当成了结论行。
+        // 判据用**行长分布**（结构化交付物必然是短行项目符号），不引入任何关键词，
+        // 避免重蹈"含『验证』二字就算结论"的覆辙。
+        const PROSE_LINE_MAX_CHARS: usize = 240;
+        let prose_dominated = {
+            let mut total_lines = 0usize;
+            let mut prose_lines = 0usize;
             for line in output.lines() {
                 let t = line.trim();
-                if t.is_empty() || !is_status_line(t) {
+                if t.is_empty() {
+                    continue;
+                }
+                total_lines += 1;
+                if t.chars().count() > PROSE_LINE_MAX_CHARS {
+                    prose_lines += 1;
+                }
+            }
+            total_lines > 0 && prose_lines * 2 > total_lines
+        };
+
+        // 第一轮：只要证据行；第二轮：补状态行；仍不足则取结尾兜底
+        let mut picked: Vec<&str> = Vec::new();
+        let mut used = 0usize;
+        if !prose_dominated {
+            for line in output.lines() {
+                let t = line.trim();
+                if t.is_empty() || !is_evidence_line(t) {
                     continue;
                 }
                 let cost = t.chars().count() + 1;
@@ -21642,29 +21765,77 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 picked.push(t);
                 used += cost;
             }
+            if picked.is_empty() {
+                for line in output.lines() {
+                    let t = line.trim();
+                    if t.is_empty() || !is_status_line(t) {
+                        continue;
+                    }
+                    let cost = t.chars().count() + 1;
+                    if used + cost > max_chars {
+                        break;
+                    }
+                    picked.push(t);
+                    used += cost;
+                }
+            }
         }
+        // 兜底：证据行、状态行都没捞到 —— 说明这是一段**无结构**的连续文本。
+        //
+        // v1.0.463（2026-10-15 会话实证修复）：旧实现取**开头**（理由是交付物
+        // 合同要求「结论先行」）。但无结构输出恰恰是子代理违反合同、把整段推理
+        // 过程当成最终答复的产物：开头在反复自问自答、尚未落定，读起来
+        // 「反复自我矛盾」。该会话里 general-2 的 15 页结论即被摘要成这种开头，
+        // 父代理看不到任何结论，只能逐页翻完 15 页原文（为此多花了 20 次
+        // read_tool_result 调用）。模型真正的判断在**结尾**，故改为取结尾。
+        //
+        // 另一常见成因是「长单行」：整段无换行时上面每一行都超预算、被 `break`
+        // 直接跳过（本次会话的 general-2 正是如此）—— 同样由结尾兜住。
         if picked.is_empty() {
-            let mut used2 = 0usize;
-            for line in output.lines() {
+            let mut tail_used = 0usize;
+            for line in output.lines().rev() {
                 let t = line.trim();
                 if t.is_empty() {
                     continue;
                 }
                 let cost = t.chars().count() + 1;
-                if used2 + cost > max_chars {
+                if tail_used + cost > max_chars {
                     break;
                 }
                 picked.push(t);
-                used2 += cost;
+                tail_used += cost;
             }
+            // 反向收集后还原为原文顺序，便于阅读
+            picked.reverse();
         }
 
         if picked.is_empty() {
-            // 极端情况（全是空白）：取开头字符
-            let head: String = output.chars().take(max_chars).collect();
-            return (head, true);
+            // 极端情况（全为超长单行或空白）：直接取结尾字符窗口
+            return (Self::tail_excerpt(output, max_chars), true);
         }
         (picked.join("\n"), true)
+    }
+
+    /// 取文本结尾的字符窗口作为摘要（`build_subagent_digest` 兜底用）。
+    ///
+    /// 尽量从一个「换行 / 句末标点」边界起头，避免摘要以半句话开头。
+    fn tail_excerpt(output: &str, max_chars: usize) -> String {
+        let chars: Vec<char> = output.chars().collect();
+        let total = chars.len();
+        if total <= max_chars {
+            return output.trim().to_string();
+        }
+        let mut start = total - max_chars;
+        // 在窗口前段 160 字符内取**最早**的边界，尽量少丢内容
+        let probe_end = (start + 160).min(total);
+        for i in start..probe_end {
+            let c = chars[i];
+            if (c == '\n' || matches!(c, '。' | '！' | '？' | '；')) && i + 1 < total {
+                start = i + 1;
+                break;
+            }
+        }
+        chars[start..].iter().collect::<String>().trim().to_string()
     }
 
 /// 子代理任务的「交付物合同」片段，task 与 run_subagents_parallel
@@ -21924,7 +22095,39 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                     result.name, result.input_tokens_used, result.output_tokens_used
                 );
                 if result.success {
-                    sinocode_tools::types::ToolExecutionResult::success("task", result.output)
+                    // v1.0.464：单任务路径同样回交「实际落盘」账本（与并行批次一致）。
+                    // 理由见 `SubagentResult::files_written`：子代理自述的「已修复」
+                    // 与磁盘真相可能不一致（edit_file old_str 不匹配即静默失败），
+                    // 父代理需要执行侧的事实，而不是转述。
+                    let mut content = String::new();
+                    if result.files_written.is_empty() && result.write_failures > 0 {
+                        content.push_str(&format!(
+                            "落盘: ⚠️ 未实际修改任何文件，但有 {} 次文件写操作失败。\
+                             本子代理结论里的「已修复/已改动」**不可信**，必须亲自读取目标文件核实并补做。\n\n",
+                            result.write_failures
+                        ));
+                    } else if result.files_written.is_empty() {
+                        content.push_str(
+                            "落盘: 本次未通过工具修改任何文件（仅有报告/分析）。\
+                             若其结论声称「已修复/已改动」，一律视为未落盘，必须亲自核实。\n\n",
+                        );
+                    } else {
+                        content.push_str(&format!(
+                            "落盘: ✅ 已实际写入 {} 个文件（{}）{}\n\n",
+                            result.files_written.len(),
+                            result.files_written.join("、"),
+                            if result.write_failures > 0 {
+                                format!(
+                                    "；另有 {} 次写操作失败，其结论中对应项可能未落地",
+                                    result.write_failures
+                                )
+                            } else {
+                                String::new()
+                            }
+                        ));
+                    }
+                    content.push_str(&result.output);
+                    sinocode_tools::types::ToolExecutionResult::success("task", content)
                 } else {
                     sinocode_tools::types::ToolExecutionResult::failure(
                         "task",
@@ -22480,6 +22683,38 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                     .take(800)
                     .collect::<String>();
                 output.push_str(&format!("失败原因: {}\n", reason.trim()));
+            }
+            // v1.0.464：回交「实际落盘」账本 —— 数据取自**执行结果**，而非子代理自述。
+            //
+            // 2026-10-15 会话实证：general-3 自述修好 `bullet.py` 三处，其中 `:52` 边界项
+            // 从未落盘，父代理只能逐文件重读核实、再亲手改一遍（多花数轮 + 重复劳动）。
+            // 账本让父代理一眼看清「谁真的改了磁盘」，不再把没落地的改动当已完成汇报用户。
+            if result.files_written.is_empty() && result.write_failures > 0 {
+                output.push_str(&format!(
+                    "落盘: ⚠️ 未实际修改任何文件，但有 {} 次文件写操作失败（常见原因：edit_file 的 \
+                     old_str 与磁盘内容不匹配）。本子代理结论里的「已修复/已改动」**不可信**，\
+                     你必须亲自读取目标文件核实并补做\n",
+                    result.write_failures
+                ));
+            } else if result.files_written.is_empty() {
+                output.push_str(
+                    "落盘: 本次未通过工具修改任何文件（仅有报告/分析）。若其结论声称「已修复/已改动」，\
+                     一律视为未落盘，必须亲自核实后再采用\n",
+                );
+            } else {
+                output.push_str(&format!(
+                    "落盘: ✅ 已实际写入 {} 个文件（{}）{}\n",
+                    result.files_written.len(),
+                    result.files_written.join("、"),
+                    if result.write_failures > 0 {
+                        format!(
+                            "；另有 {} 次写操作失败，其结论中对应项可能未落地，请按文件逐项核实",
+                            result.write_failures
+                        )
+                    } else {
+                        String::new()
+                    }
+                ));
             }
             output.push('\n');
             // v1.0.425 P6：每条结论已独立落盘（键 = 子代理 id），这里只给
@@ -25638,6 +25873,59 @@ mod tests {
         assert!(o, "超短预算下应省略");
     }
 
+    #[test]
+    fn test_digest_unstructured_single_line_prefers_conclusion_tail() {
+        // 2026-10-15 会话实证：子代理把整段推理过程当最终答复（整段无换行），
+        // 结论在结尾。旧实现兜底取开头 → 摘要成「反复自我矛盾的推理开头」，
+        // 父代理只能逐页翻完 15 页原文。修复后兜底须取结尾的结论区。
+        let mut s = String::from("Hmm, let me reconsider. ");
+        s.push_str(&"也许这个 bug 不存在……BUT — hold on，也许又是存在的……".repeat(120));
+        s.push_str("【最终结论】enemy_tank.py:127 向量方向确实反了，已修复；bullet.py 边界为尾项，未改动。");
+
+        let (d, omitted) = AgentLoop::build_subagent_digest(&s, 300);
+        assert!(omitted);
+        assert!(d.contains("最终结论"), "兜底须给出结论区，实际: {}", d);
+        assert!(!d.contains("reconsider"), "不得再摘要出开头的推理: {}", d);
+        assert!(d.chars().count() <= 300, "摘要不得超预算");
+    }
+
+    #[test]
+    fn test_digest_unstructured_multiline_prefers_conclusion_tail() {
+        // 多行、但既无「文件:行」证据行、也无状态标记：兜底应取结尾的结论段。
+        let mut s = String::new();
+        for i in 0..400 {
+            s.push_str(&format!("第 {} 句：我在反复权衡利弊。\n", i));
+        }
+        s.push_str("最终判断：第 400 行的权衡我决定不改，原逻辑正确。\n");
+
+        let (d, omitted) = AgentLoop::build_subagent_digest(&s, 200);
+        assert!(omitted);
+        assert!(d.contains("最终判断"), "兜底须取结尾结论段，实际: {}", d);
+        assert!(!d.contains("第 1 句"), "不应再取开头: {}", d);
+        assert!(d.chars().count() <= 200);
+    }
+
+    #[test]
+    fn test_digest_prose_dominated_output_prefers_tail_over_musing_head() {
+        // v1.0.464（2026-10-15 会话实证）：general-2 的 15 页结论是整段**推理散文**，
+        // 「逐行验证」「结论」等词在自问自答中反复出现。旧实现的状态行筛选只看
+        // 关键词，于是把「Hmm, let me reconsider…」「BUT — hold on…」这些**思维行**
+        // 当成了结论行摘要出去，父代理读到的是开头的反复自我矛盾。
+        // 新判据：段落式长行占多数 → 判定为无结构输出，直接取结尾。
+        let mut s = String::new();
+        s.push_str("Hmm, let me reconsider. 也许这个 bug 根本不存在，但为了严谨我逐行验证一遍再说吧，毕竟任务要求逐行验证并说明，所以接下来我打算按顺序检查每一处可疑的判定逻辑，先看第一处再回来下结论。\n");
+        s.push_str("BUT — hold on. Is it possible the task intends for me to verify and the correct answer is that this is fine? 我倾向于认为原逻辑正确，但结论要等我看完所有位置之后再给出，所以现在还不能草率地下结论，需要继续验证下去。\n");
+        s.push_str("Let me look at the code once more and double check every branch of the angle comparison so that the final conclusion is well supported by evidence rather than by intuition alone, because verification matters for correctness.\n");
+        s.push_str("【最终判断】_check_incoming_bullets 的 angle_diff 判定存在真实缺陷，已在 enemy_tank.py:127 落盘修复；其余位置复查后确认无需改动。\n");
+
+        let (d, omitted) = AgentLoop::build_subagent_digest(&s, 200);
+        assert!(omitted);
+        assert!(d.contains("最终判断"), "无结构输出须取结尾结论区，实际: {}", d);
+        assert!(!d.contains("reconsider"), "不得再把开头的思维行当结论: {}", d);
+        assert!(!d.contains("BUT — hold on"), "不得再把自问自答当结论: {}", d);
+        assert!(d.chars().count() <= 200);
+    }
+
     /// 回归测试：render_extension_dynamic_resources 应发现扩展的 Text/File 资源
     /// 并渲染出可注入系统提示的文本块；无扩展时返回 None。
     #[test]
@@ -26579,6 +26867,109 @@ mod tests {
         assert!(
             written.contains("完整结果已暂存于本地"),
             "截断后应附加 B1 恢复提示，供模型用 read_tool_result 取回完整内容"
+        );
+    }
+
+    /// v1.0.463 回归：跨迭代「轮询去重」。
+    ///
+    /// 2026-10-15 会话实证：父代理在多个连续迭代里用相同参数轮询同一批次的
+    /// 占位结果，每次都把同一段未变化的文本重新灌进上下文（同轮 B2 去重因
+    /// 每轮清空而抓不到）。本用例锁定：跨轮重复读取应被抑制，内容一旦变化
+    /// （批次有进展）则必须放行新内容。
+    #[tokio::test]
+    async fn test_cross_iteration_poll_dedup_suppresses_unchanged_reads() {
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let provider = Arc::new(MockQueueProvider::new(vec![]));
+        let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider, executor);
+
+        let poll_call = |id: &str| ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "read_tool_result".to_string(),
+                arguments: "{\"tool_call_id\":\"batch-1\"}".to_string(),
+            },
+        };
+        let args: serde_json::Value =
+            serde_json::from_str(&poll_call("x").function.arguments).unwrap();
+        let ok = |c: &str| {
+            Ok(sinocode_tools::types::ToolExecutionResult::success(
+                "read_tool_result",
+                c,
+            ))
+        };
+
+        // 第 1 次读取（内容 C1）→ 原样放行
+        let tc1 = poll_call("call_poll_1");
+        let batch_progress =
+            |secs: &str, done: &str| format!("【批次进度】批次 batch-1 正在后台运行（已运行约 {} 秒）：已完成 {}。", secs, done);
+        agent
+            .finalize_tool_call(&tc1, &args, ok(&batch_progress("3", "1/3")))
+            .await;
+        let r1 = tool_results_of(&agent, &tc1.id);
+        assert!(r1[0].contains("已完成 1/3"), "首读应原样放行: {}", r1[0]);
+
+        // 第 2 次读取（跨迭代，只有「已运行约 N 秒」这一个易变字段变了）→ 仍须抑制。
+        // 这正是用户要求的「等待批次时的重复轮询」：批次进度查询每次都会刷新运行秒数，
+        // 若按原文取指纹，这类空转永远抓不住（会话实证连查 5 轮）。
+        let tc2 = poll_call("call_poll_2");
+        agent
+            .finalize_tool_call(&tc2, &args, ok(&batch_progress("41", "1/3")))
+            .await;
+        let r2 = tool_results_of(&agent, &tc2.id);
+        assert!(
+            r2[0].contains("重复轮询已抑制"),
+            "仅运行秒数变化不得视为新内容，应抑制: {}",
+            r2[0]
+        );
+
+        // 第 3 次读取（跨迭代、内容逐字一致）→ 抑制并提示停止轮询
+        let tc3 = poll_call("call_poll_3");
+        agent
+            .finalize_tool_call(&tc3, &args, ok(&batch_progress("41", "1/3")))
+            .await;
+        let r3 = tool_results_of(&agent, &tc3.id);
+        assert!(
+            r3[0].contains("重复轮询已抑制"),
+            "跨迭代重复轮询应被抑制: {}",
+            r3[0]
+        );
+
+        // 第 4 次读取（有子代理完成，k 变为 3/3）→ 必须放行，不得误抑制
+        let tc4 = poll_call("call_poll_4");
+        agent
+            .finalize_tool_call(&tc4, &args, ok(&batch_progress("58", "3/3（全部完成）")))
+            .await;
+        let r4 = tool_results_of(&agent, &tc4.id);
+        assert!(r4[0].contains("全部完成"), "进度变化后应放行: {}", r4[0]);
+        assert!(!r4[0].contains("重复轮询已抑制"), "不得误抑制新内容");
+    }
+
+    /// v1.0.464：`normalize_poll_volatile` 只吞掉批次进度的运行秒数，
+    /// 不得误伤分页头（「页 3/15」）等其它含数字的语义字段。
+    #[test]
+    fn test_normalize_poll_volatile_only_touches_elapsed_seconds() {
+        let a = "【批次进度】批次 b1 正在后台运行（已运行约 3 秒）：已完成 1/3。";
+        let b = "【批次进度】批次 b1 正在后台运行（已运行约 47 秒）：已完成 1/3。";
+        assert_eq!(
+            AgentLoop::normalize_poll_volatile(a),
+            AgentLoop::normalize_poll_volatile(b),
+            "只有运行秒数不同时应归一化为同一指纹"
+        );
+        let c = "【批次进度】批次 b1 正在后台运行（已运行约 47 秒）：已完成 2/3。";
+        assert_ne!(
+            AgentLoop::normalize_poll_volatile(a),
+            AgentLoop::normalize_poll_volatile(c),
+            "完成数变化必须产生不同指纹（否则会误抑制有效进度）"
+        );
+        // 分页头完全不含「已运行约 」，必须原样保留 → 翻页不会被误判为重复
+        let p1 = "[页 1/15]\nsrc/a.rs:1 | X";
+        let p2 = "[页 2/15]\nsrc/b.rs:2 | Y";
+        assert_eq!(AgentLoop::normalize_poll_volatile(p1), p1);
+        assert_ne!(
+            AgentLoop::normalize_poll_volatile(p1),
+            AgentLoop::normalize_poll_volatile(p2)
         );
     }
 
@@ -32618,6 +33009,8 @@ mod tests {
             success: true,
             error: None,
             duration_ms: 1_500,
+            files_written: Vec::new(),
+            write_failures: 0,
         };
         let bad = SubagentResult {
             id: "sa-2".to_string(),
@@ -32631,6 +33024,8 @@ mod tests {
             success: false,
             error: Some("限流：429".to_string()),
             duration_ms: 900,
+            files_written: Vec::new(),
+            write_failures: 0,
         };
         let (text, input, output) =
             AgentLoop::build_subagent_batch_text(&[ok, bad], &["任务A".to_string(), "任务B".to_string()]);
@@ -32639,8 +33034,58 @@ mod tests {
         assert!(text.contains("❌ 1 失败"));
         assert!(text.contains("任务A"), "应回传任务描述");
         assert!(text.contains("限流：429"), "失败必须带原因");
+        // v1.0.464：每条结论必须附「实际落盘」账本，父代理据此分辨自述与磁盘真相
+        assert_eq!(text.matches("落盘:").count(), 2, "每个子代理都要有落盘账本行");
+        assert!(text.contains("未通过工具修改任何文件"), "只读/未落盘须显式说明");
         assert_eq!(input, 4);
         assert_eq!(output, 10);
+    }
+
+    /// v1.0.464：落盘账本三种形态的文案（写成功 / 全部写失败 / 完全未写）。
+    ///
+    /// 2026-10-15 会话实证背景：general-3 自述修好 bullet.py 三处，其中一处从未落盘，
+    /// 父代理无任何信号可辨，只能逐文件重读。账本必须把「有失败」显式标成不可信。
+    #[test]
+    fn test_build_subagent_batch_text_reports_write_ledger() {
+        use crate::subagent::{SubagentResult, SubagentType};
+
+        let make = |name: &str, files: Vec<String>, fails: usize| SubagentResult {
+            id: format!("sa-{}", name),
+            name: name.to_string(),
+            agent_type: SubagentType::General,
+            output: "结论：已修复".to_string(),
+            tokens_used: 1,
+            input_tokens_used: 1,
+            output_tokens_used: 0,
+            iterations: 1,
+            success: true,
+            error: None,
+            duration_ms: 1,
+            files_written: files,
+            write_failures: fails,
+        };
+
+        let (text, _, _) = AgentLoop::build_subagent_batch_text(
+            &[
+                make("general-1", vec!["bullet.py".to_string()], 0),
+                make("general-2", Vec::new(), 2),
+                make("general-3", vec!["tank.py".to_string()], 1),
+            ],
+            &[],
+        );
+
+        assert!(text.contains("✅ 已实际写入 1 个文件（bullet.py）"), "成功落盘须列文件名: {}", text);
+        assert!(
+            text.contains("⚠️ 未实际修改任何文件，但有 2 次文件写操作失败"),
+            "全失败须显式告警: {}",
+            text
+        );
+        assert!(text.contains("**不可信**"), "全失败须否定其自述: {}", text);
+        assert!(
+            text.contains("另有 1 次写操作失败"),
+            "部分失败须提示逐项核实: {}",
+            text
+        );
     }
 
 

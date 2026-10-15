@@ -627,6 +627,34 @@ pub success: bool,
 pub error: Option<String>,
 /// 执行时间（毫秒）
 pub duration_ms: u64,
+/// v1.0.464：「实际落盘」账本 —— 本子代理**成功写入磁盘**的文件路径（去重、保序）。
+///
+/// # 为什么要它
+/// 此前父代理只能读到子代理**自述**的「已修复 / 已改动」，无法区分
+/// 「真的写进了磁盘」与「只是计划、或 edit_file 因 old_str 不匹配而失败后被误报」。
+/// 2026-10-15 会话实证：general-3 自述修好 `bullet.py` 三处，其中一处从未落盘，
+/// 父代理只能逐文件重读核实、再亲手改一遍（多花数轮 + 重复劳动）。
+/// 把执行侧的真实账本随结论回交，父代理可直接判断哪些改动可信、哪些必须亲自补做。
+#[serde(default)]
+pub files_written: Vec<String>,
+/// v1.0.464：写类工具（write_file/edit_file/delete_file/move_file）**执行失败**的次数。
+/// 与 `files_written` 合看：非零且账本为空 = 「只报告未落盘」，是最需要主代理警惕的形态。
+#[serde(default)]
+pub write_failures: usize,
+}
+
+/// 子代理单次运行的原始产出（内部流转用，v1.0.464）
+///
+/// 由 `run_agent_loop{,_fork,_inline}` 产出、`execute` 组装成 [`SubagentResult`]。
+/// 多出 `files_written` / `write_failures` 两项「实际落盘」账本，
+/// 原因见 [`SubagentResult::files_written`] 文档。
+struct SubagentRunOutcome {
+    output: String,
+    input_tokens: usize,
+    output_tokens: usize,
+    iterations: usize,
+    files_written: Vec<String>,
+    write_failures: usize,
 }
 
 /// 并行批次内的进度事件（v1.0.425 P2）。
@@ -1319,7 +1347,15 @@ impl SubagentManager {
         let duration_ms = start_time.elapsed().as_millis() as u64;
 
         match result {
-            Ok((output, input_tokens_used, output_tokens_used, iterations)) => {
+            Ok(outcome) => {
+                let SubagentRunOutcome {
+                    output,
+                    input_tokens: input_tokens_used,
+                    output_tokens: output_tokens_used,
+                    iterations,
+                    files_written,
+                    write_failures,
+                } = outcome;
                 let tokens_used = input_tokens_used.saturating_add(output_tokens_used);
                 // v1.0.327 兜底：任何路径返回的空白输出都不得标记成功，
                 // 防止父代理收到"✅ 成功"却无任何发现（真实事故：3 个子代理空输出成功）
@@ -1341,14 +1377,22 @@ impl SubagentManager {
                         success: false,
                         error: Some(msg),
                         duration_ms,
+                        files_written,
+                        write_failures,
                     });
                 }
                 info!(
-                    "子代理 [{}] 完成，迭代 {} 次，耗时 {}ms，输出 {} 字符",
+                    "子代理 [{}] 完成，迭代 {} 次，耗时 {}ms，输出 {} 字符，实际落盘 {} 个文件{}",
                     id,
                     iterations,
                     duration_ms,
-                    output.chars().count()
+                    output.chars().count(),
+                    files_written.len(),
+                    if write_failures > 0 {
+                        format!("，写操作失败 {} 次", write_failures)
+                    } else {
+                        String::new()
+                    }
                 );
                 let result = SubagentResult {
                     id: id.clone(),
@@ -1362,6 +1406,8 @@ impl SubagentManager {
                     success: true,
                     error: None,
                     duration_ms,
+                    files_written,
+                    write_failures,
                 };
                 // v1.0.425 P6：单个子代理的完整结论**独立落盘**，
                 // 以子代理自身 id 为键（UUID，与父层 tool_call_id 不冲突）。
@@ -1406,6 +1452,9 @@ impl SubagentManager {
                     success: false,
                     error: Some(e.to_string()),
                     duration_ms,
+                    // 失败路径无落盘账本可言
+                    files_written: Vec::new(),
+                    write_failures: 0,
                 };
                 // v1.0.436 P1：失败也必须上报完成事件，否则 UI 上只有
                 // 「已中断」而没有原因（`task` 工具的失败路径同样经过这里）。
@@ -1439,6 +1488,8 @@ impl SubagentManager {
             success: false,
             error: Some(err),
             duration_ms: 0,
+            files_written: Vec::new(),
+            write_failures: 0,
         }
     }
 
@@ -1777,6 +1828,9 @@ impl SubagentManager {
                             collected.len()
                         )),
                         duration_ms: batch_start.elapsed().as_millis() as u64,
+                        // 墙钟超时中止，未走完循环，无落盘账本可采信
+                        files_written: Vec::new(),
+                        write_failures: 0,
                     },
                 );
             }
@@ -2051,7 +2105,7 @@ impl SubagentManager {
         id: &str,
         config: &SubagentConfig,
         task: &str,
-    ) -> CoreResult<(String, usize, usize, usize)> {
+    ) -> CoreResult<SubagentRunOutcome> {
         match &config.execution_mode {
             SubagentExecutionMode::Fork => {
                 info!("子代理 [{}] 使用 Fork 模式执行", id);
@@ -2072,7 +2126,7 @@ impl SubagentManager {
         id: &str,
         config: &SubagentConfig,
         task: &str,
-    ) -> CoreResult<(String, usize, usize, usize)> {
+    ) -> CoreResult<SubagentRunOutcome> {
         use std::io::Write;
         use std::process::Stdio;
 
@@ -2231,12 +2285,15 @@ impl SubagentManager {
                 subagent_result.output_tokens_used,
             )
         };
-        Ok((
-            subagent_result.output,
-            input_used,
-            output_used,
-            subagent_result.iterations,
-        ))
+        // Fork 子进程已把落盘账本随结论 JSON 回传，直接沿用
+        Ok(SubagentRunOutcome {
+            output: subagent_result.output,
+            input_tokens: input_used,
+            output_tokens: output_used,
+            iterations: subagent_result.iterations,
+            files_written: subagent_result.files_written,
+            write_failures: subagent_result.write_failures,
+        })
     }
 
     /// 子代理单次推理：
@@ -2414,7 +2471,7 @@ impl SubagentManager {
         id: &str,
         config: &SubagentConfig,
         task: &str,
-    ) -> CoreResult<(String, usize, usize, usize)> {
+    ) -> CoreResult<SubagentRunOutcome> {
         // 构建系统提示词
         let system_prompt = self.build_system_prompt(config);
 
@@ -2440,6 +2497,11 @@ impl SubagentManager {
         let mut total_output_tokens = 0usize;
         let mut total_tokens = 0usize;
         let mut iterations = 0usize;
+        // v1.0.464：「实际落盘」账本（见 SubagentResult::files_written 文档）。
+        // 由本循环在工具执行处如实累计，随产出一起回交父代理，
+        // 使其无需重读全部文件即可分辨「自述已修复」与「真的改了磁盘」。
+        let mut files_written: Vec<String> = Vec::new();
+        let mut write_failures = 0usize;
         let mut total_cost = 0.0f64;
         // v1.0.336：记录真实的资源上限触顶原因。旧实现无论因迭代还是 token 预算
         // break，统一报"达到资源上限（迭代 X/Y）"，真实事故中 explore 4-6 轮就
@@ -2699,12 +2761,14 @@ impl SubagentManager {
             if tool_calls.is_empty() {
                 if !text.trim().is_empty() {
                     debug!("子代理 [{}] 返回最终回复", id);
-                    return Ok((
-                        text,
-                        total_input_tokens,
-                        total_output_tokens,
-                        iterations + 1,
-                    ));
+                    return Ok(SubagentRunOutcome {
+                        output: text,
+                        input_tokens: total_input_tokens,
+                        output_tokens: total_output_tokens,
+                        iterations: iterations + 1,
+                        files_written,
+                        write_failures,
+                    });
                 }
 
                 // v1.0.327 核心守门：空内容 + 无工具调用不能当作"成功完成"。
@@ -2850,19 +2914,39 @@ impl SubagentManager {
                     }
                 };
 
-                let result_content = match result {
+                let (result_content, write_ok) = match result {
                     Ok(exec_result) => {
-                        if exec_result.success {
-                            exec_result.content.unwrap_or_default()
+                        let ok = exec_result.success;
+                        if ok {
+                            (exec_result.content.unwrap_or_default(), true)
                         } else {
-                            format!(
-                                "工具执行失败: {}",
-                                exec_result.error.unwrap_or_else(|| "未知错误".to_string())
+                            (
+                                format!(
+                                    "工具执行失败: {}",
+                                    exec_result.error.unwrap_or_else(|| "未知错误".to_string())
+                                ),
+                                false,
                             )
                         }
                     }
-                    Err(e) => format!("工具执行错误: {}", e),
+                    Err(e) => (format!("工具执行错误: {}", e), false),
                 };
+
+                // v1.0.464：如实登记「实际落盘」账本。
+                // 必须建立在**执行结果**上而非模型自述上：子代理常在 edit_file
+                // 因 old_str 不匹配失败后仍写「已修复」，父代理据此汇报用户就会失真。
+                if Self::is_file_modifying_tool(&tool_name) {
+                    if write_ok {
+                        if let Some(path) = Self::extract_path_from_args(&args) {
+                            let shown = path.to_string_lossy().to_string();
+                            if !files_written.contains(&shown) {
+                                files_written.push(shown);
+                            }
+                        }
+                    } else {
+                        write_failures += 1;
+                    }
+                }
 
                 // 将工具结果添加到对话历史
                 messages.push(ChatMessage::tool_result(&call_id, &result_content));
@@ -2917,8 +3001,8 @@ impl SubagentManager {
                     config.max_tokens,
                     reason = reason,
                 );
-                return Ok((
-                    format!(
+                return Ok(SubagentRunOutcome {
+                    output: format!(
                         "⚠️ **注意：子代理达到{reason}，以下为不完整的阶段性结论（迭代 {it}/{max_it}，token {tok}/{max_tok}），未覆盖全部任务点，请主代理据此补查剩余部分。**\n\n{out}",
                         reason = reason,
                         it = iterations,
@@ -2927,18 +3011,22 @@ impl SubagentManager {
                         max_tok = config.max_tokens,
                         out = final_output,
                     ),
-                    total_input_tokens,
-                    total_output_tokens,
+                    input_tokens: total_input_tokens,
+                    output_tokens: total_output_tokens,
                     iterations,
-                ));
+                    files_written,
+                    write_failures,
+                });
             }
         }
-        Ok((
-            final_output,
-            total_input_tokens,
-            total_output_tokens,
+        Ok(SubagentRunOutcome {
+            output: final_output,
+            input_tokens: total_input_tokens,
+            output_tokens: total_output_tokens,
             iterations,
-        ))
+            files_written,
+            write_failures,
+        })
     }
 
     /// 聚合子代理对话历史中所有 assistant 的非空正文，作为"阶段性发现"保全。
@@ -3920,6 +4008,8 @@ mod tests {
             success: true,
             error: None,
             duration_ms: 1234,
+            files_written: vec!["src/a.rs".to_string()],
+            write_failures: 0,
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -3933,6 +4023,9 @@ mod tests {
         assert_eq!(deserialized.output, "探索结果");
         assert!(deserialized.success);
         assert_eq!(deserialized.duration_ms, 1234);
+        // v1.0.464：落盘账本必须能穿过序列化往返（Fork 子进程靠 JSON 回传）
+        assert_eq!(deserialized.files_written, vec!["src/a.rs".to_string()]);
+        assert_eq!(deserialized.write_failures, 0);
     }
 
     // ── SubagentResult 失败场景序列化 ──
@@ -3951,6 +4044,8 @@ mod tests {
             success: false,
             error: Some("执行超时".to_string()),
             duration_ms: 5000,
+            files_written: Vec::new(),
+            write_failures: 1,
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -5196,6 +5291,8 @@ mod tests {
             success: true,
             error: None,
             duration_ms: 1234,
+            files_written: Vec::new(),
+            write_failures: 0,
         };
         // v1.0.436：回调改为内部可变后，旧测试里的 `m.progress_callback.as_ref()`
         // 需改用读取快照接口
@@ -5244,6 +5341,8 @@ mod tests {
             success: true,
             error: None,
             duration_ms: 1,
+            files_written: Vec::new(),
+            write_failures: 0,
         };
         SubagentManager::emit_progress(None, 0, &result, 4, 1); // 不应panic
     }
