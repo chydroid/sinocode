@@ -22,7 +22,6 @@ Step 6/7 因上述拦截改用本脚本。Step 1-4 与 skill 完全一致。
 """
 
 import json
-import mimetypes
 import os
 import subprocess
 import sys
@@ -250,7 +249,11 @@ def upload(rid: str, path: str, name: str) -> bool:
         print(f"  SKIP (missing): {path}")
         return False
     boundary = f"----SinoCodeFormBoundary{uuid.uuid4().hex}"
-    ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    # 固定 application/octet-stream：**不要**按文件名推断类型。
+    # v1.0.475 实测：zip 被推断成 application/zip 后，Gitee 网关在传输中直接
+    # RST（Errno 10054 远程主机强迫关闭了一个现有的连接），重试 5 次全失败；
+    # 同一文件改声明 octet-stream 后一次成功。exe 走 x-msdownload 无此问题。
+    ctype = "application/octet-stream"
 
     with open(path, "rb") as f:
         payload = f.read()

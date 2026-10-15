@@ -62,7 +62,9 @@
   落在 `target\<triple>\release\` —— 包已成功打出却在校验处报「未找到预期文件」并
   exit 1（本次发版实际踩中）。现按 `[build].target` 与 `CARGO_TARGET_DIR` 逐个
   候选目录定位，`pack_cli_zip.py` / `gitee_release.py` / `verify_release.py` 同步改用
-  同一解析逻辑（此前会让附件「明明存在却被 SKIP」）。
+  同一解析逻辑（此前会让附件「明明存在却被 SKIP」）。另：`gitee_release.py` 上传
+  附件时不再按文件名推断 Content-Type —— 声明成 `application/zip` 会让 Gitee
+  网关在传输中直接 RST（重试 5 次全失败），固定用 `application/octet-stream`。
 - 验证：`cargo test -p sinocode-core` 2035 + 59 + 13 + 5 全通过 0 失败；
   `cargo check --workspace` 无错误。
 
