@@ -2791,9 +2791,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     setSteerItems(next);
   };
   const clearSteerItems = () => updateSteerItems([]);
-  // 已通过「插话」交付给软中断队列的指令文本（归一化），用于在 process-queued-message
-  // 兜底重发时去重，避免重复发送（极少见的「插话恰在任务收尾才到达、运行期未被消费」场景）。
-  const deliveredInterjectTextsRef = useRef<Set<string>>(new Set());
   // Agent 是否正在运行（镜像，供异步 flush 轮询使用）
   const agentRunningRef = useRef(false);
   useEffect(() => {
@@ -2977,11 +2974,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           // message/images/model，直接调用 agent.sendMessage。
           const msg = e.payload?.message;
           if (msg) {
-            // 去重：若该指令已通过「插话」交付给软中断队列（运行期已被消费或正在消费），
-            // 则此处 E4 兜底重发属于重复，跳过，避免同一条指令被发送两次。
-            if (deliveredInterjectTextsRef.current.has(msg.trim())) {
-              return;
-            }
+            // R-插话-003（根因3）：E4 残留转交只发生在插话**未被运行中的 Agent 消费**
+            // （soft_interrupt take 是原子排空，已消费的不会再进 E4 队列）的场景。
+            // 旧实现命中 deliveredInterjectTextsRef 就 return，把这条从未送达 LLM 的
+            // 插话整个吞掉——「显示已发送却无对话」的直接元凶。现在必须真正重发。
+            // 重复气泡由 appendEvents 的 user 事件就地合并（无状态内容匹配）抑制，
+            // 无需也不应在此拦截发送。
             const images = e.payload?.images ?? null;
             const model = e.payload?.model ?? undefined;
             agent.sendMessage(msg, model, images ?? []).catch(async (err) => {
@@ -4196,7 +4194,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // - 仅在「切换会话」时清空队列，避免串到其他会话。
   useEffect(() => {
     if (steerItemsRef.current.length > 0) clearSteerItems();
-    deliveredInterjectTextsRef.current.clear();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSessionId]);
 
@@ -4561,7 +4558,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       );
       // 从队列移除（已交付）
       updateSteerItems(steerItemsRef.current.filter((s) => s.id !== item.id));
-      deliveredInterjectTextsRef.current.add(item.text.trim());
       try {
         await invoke("queue_user_steer", {
           sessionId: targetSessionId,

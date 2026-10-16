@@ -65,6 +65,8 @@ const makeEvent = (partial: Partial<AgentStreamEvent> & { type: string }): Agent
     elapsed_duration_ms: partial.elapsed_duration_ms,
     // v1.0.436：透传 duration_ms，否则测试无法验证「已用 Ns」的冻结值
     duration_ms: partial.duration_ms,
+    // R-插话-004：透传 created_at，用于验证 User 事件回执就地合并的时间戳回填
+    created_at: partial.created_at,
   }) as AgentStreamEvent;
 
 // ============================================================================
@@ -633,6 +635,67 @@ describe("appendEvents", () => {
     expect(result.items).toHaveLength(1);
     expect(result.items[0]).toEqual(expect.objectContaining({ type: "user", content: "hi" }));
     expect(result.streaming).toBeNull();
+  });
+
+  // R-插话-004：插话乐观气泡（无 timestamp）+ 注入点 User 事件回执 → 就地合并为一条
+  it("插话乐观气泡（无 timestamp）与 User 事件回执就地合并，不产生重复气泡", () => {
+    const optimistic: ChatDisplayItem[] = [
+      { type: "user", content: "息县的两份合并为一份" },
+    ];
+    const result = appendEvents(optimistic, null, new Map(), [
+      makeEvent({ type: "user", content: "息县的两份合并为一份", created_at: "2026-10-16T03:53:45Z" }),
+    ]);
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toEqual(
+      expect.objectContaining({
+        type: "user",
+        content: "息县的两份合并为一份",
+        timestamp: "2026-10-16T03:53:45Z",
+      })
+    );
+  });
+
+  // 乐观气泡可能已被后续 tool/assistant 项埋住，合并须全列表扫描
+  it("插话乐观气泡被后续项埋住时仍能合并（全列表扫描）", () => {
+    const optimistic: ChatDisplayItem[] = [
+      { type: "user", content: "原来的任务" },
+      { type: "assistant", content: "执行中", timestamp: "2026-10-16T03:50:00Z" },
+      { type: "user", content: "息县的两份合并为一份" },
+      { type: "tool_call", call_id: "c1", tool_name: "read_file", status: "running" },
+    ];
+    const result = appendEvents(optimistic, null, new Map(), [
+      makeEvent({ type: "user", content: "息县的两份合并为一份" }),
+    ]);
+    const users = result.items.filter((i) => i.type === "user");
+    expect(users).toHaveLength(2);
+    const merged = users.find((i) => i.content === "息县的两份合并为一份");
+    expect(merged).toBeDefined();
+    expect(merged!.timestamp).toBeTruthy();
+  });
+
+  // 已有 timestamp 的 user 气泡（正常消息）不与新 User 事件合并，各成一条
+  it("已有 timestamp 的 user 气泡不被合并，新 User 事件独立成条", () => {
+    const existing: ChatDisplayItem[] = [
+      { type: "user", content: "你好", timestamp: "2026-10-16T03:50:00Z" },
+    ];
+    const result = appendEvents(existing, null, new Map(), [
+      makeEvent({ type: "user", content: "你好" }),
+    ]);
+    expect(result.items).toHaveLength(2);
+    expect(result.items.every((i) => i.type === "user")).toBe(true);
+    expect(result.items[0].timestamp).toBe("2026-10-16T03:50:00Z");
+    expect(result.items[1].timestamp).toBeTruthy();
+  });
+
+  // 正文不同不合并（防误吞两条不同插话）
+  it("正文不同的乐观气泡不合并", () => {
+    const optimistic: ChatDisplayItem[] = [
+      { type: "user", content: "插话A" },
+    ];
+    const result = appendEvents(optimistic, null, new Map(), [
+      makeEvent({ type: "user", content: "插话B" }),
+    ]);
+    expect(result.items).toHaveLength(2);
   });
 
   it("token 事件累积到 streaming 不立即生成 item", () => {

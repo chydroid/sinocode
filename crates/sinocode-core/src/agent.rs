@@ -3697,15 +3697,12 @@ impl AgentLoop {
         // 子代理 / 截断恢复）的 schema 不再每轮携带，只在索引里留「名字 + 一句话用途」；
         // 模型需要时按名字直接调用，executor 当场装载并立即执行。
         // 索引本身字节确定，与指南段一起构成稳定的 Tier1 缓存前缀。
+        //
+        // v1.0.477（方案 A）：再拼上「MCP 服务器按需清单」（只列服务器名 + search_tools
+        // 用法），MCP 工具 schema 不进每轮上下文。本段字节与展开状态无关，
+        // 不破坏前缀缓存。
         {
-            let mut tools_section = executor.registry().system_prompt_section();
-            let deferred_section = executor.registry().deferred_tools_section();
-            if !deferred_section.is_empty() {
-                if !tools_section.is_empty() {
-                    tools_section.push_str("\n\n");
-                }
-                tools_section.push_str(&deferred_section);
-            }
+            let tools_section = Self::compose_tools_prompt_section(executor.as_ref());
             if !tools_section.is_empty() {
                 context
                     .builder_mut()
@@ -5485,6 +5482,52 @@ impl AgentLoop {
         }
     }
 
+    /// 组装 Tier1 的工具提示词段（指南 + 延迟工具索引 + MCP 服务器按需清单）
+    ///
+    /// v1.0.477：抽成共用函数 —— AgentLoop 构造期与 `refresh_mcp_tools` 之后
+    /// 各调一次，保证 Tier1 里的延迟索引/MCP 服务器清单能随后续注册更新
+    /// （延迟池与 MCP 目录在构造期可能还没被 register_memory_tools /
+    /// refresh_mcp_tools 填充）。三段字节均与「展开/装载状态」无关，
+    /// 不破坏前缀缓存。
+    fn compose_tools_prompt_section(executor: &sinocode_tools::executor::ToolExecutor) -> String {
+        let mut tools_section = executor.registry().system_prompt_section();
+        let deferred_section = executor.registry().deferred_tools_section();
+        if !deferred_section.is_empty() {
+            if !tools_section.is_empty() {
+                tools_section.push_str("\n\n");
+            }
+            tools_section.push_str(&deferred_section);
+        }
+        // v1.0.477（方案 A）：MCP 服务器按需清单 —— 只列服务器名 + search_tools 用法。
+        // MCP 工具 schema 不进每轮上下文（此前两个 MCP 让打招呼输入从 5028 涨到
+        // 13136 token），模型经 search_tools 检索展开后才见工具 schema。
+        // 本段字节与展开状态无关（只列服务器名），不破坏前缀缓存。
+        let mcp_section = executor.registry().mcp_servers_section();
+        if !mcp_section.is_empty() {
+            if !tools_section.is_empty() {
+                tools_section.push_str("\n\n");
+            }
+            tools_section.push_str(&mcp_section);
+        }
+        tools_section
+    }
+
+    /// MCP/延迟目录变化后重建 Tier1 工具段（服务器清单、延迟索引可能已变）
+    ///
+    /// 仅在内容真正变化时写回（写回会改变 Tier1 → 下一轮一次前缀 miss，
+    /// 这是有意识的：目录行增减本来就必须反映到提示词里）。
+    /// 目录不变时零开销，且不触碰缓存基线。
+    fn refresh_tools_prompt_section(&mut self) {
+        let section = Self::compose_tools_prompt_section(self.executor.as_ref());
+        let current = self.context.builder().tools_prompt_section().to_string();
+        if section == current {
+            return;
+        }
+        self.context.builder_mut().set_tools_prompt_section(section);
+        self.cache_tracker.reset();
+        debug!("Tier1 工具段已随 MCP/延迟目录更新（下一轮一次前缀 miss）");
+    }
+
     /// v1.0.440：同步「延迟工具装载」带来的工具清单变化
     ///
     /// 延迟工具（script / web_search / web_fetch / 会话历史 / 子代理 / 截断恢复）
@@ -5655,25 +5698,16 @@ impl AgentLoop {
                         });
 
                         // 批量注册新的 MCP 工具
+                        // v1.0.477（方案 A）：按需注册 —— 工具进服务器目录，schema 不进
+                        // 每轮上下文；模型经 search_tools 展开（或本会话已展开、保持可见）。
+                        // 已展开的工具经 deferred_generation 变化由 sync_deferred_tools
+                        // 补进 self.tools；未展开的不进 self.tools。
                         self.executor
                             .registry()
-                            .register_mcp_tools(mcp_tools.clone(), &server_name);
+                            .register_mcp_tools_deferred(mcp_tools.clone(), &server_name);
 
-                        // 将 MCP 工具添加到工具定义列表（使用 mcp__ 前缀格式）
-                        for mcp_tool in &mcp_tools {
-                            let prefixed_name = sinocode_tools::types::sanitize_tool_name(&format!(
-                                "mcp__{}__{}",
-                                server_name, mcp_tool.name
-                            ));
-                            let prefixed_tool = sinocode_tools::mcp::McpTool {
-                                name: prefixed_name.clone(),
-                                description: mcp_tool.description.clone(),
-                                input_schema: mcp_tool.input_schema.clone(),
-                            };
-                            self.tools.push(mcp_tool_to_definition(&prefixed_tool));
-                        }
                         debug!(
-                            "从 MCP 服务器 '{}' 获取到 {} 个工具",
+                            "从 MCP 服务器 '{}' 获取到 {} 个工具（按需目录，search_tools 展开后可见）",
                             server_name,
                             mcp_tools.len()
                         );
@@ -5725,24 +5759,15 @@ impl AgentLoop {
                     self.executor.registry().unregister_mcp_tools(&raw_name);
                     let prefix = format!("mcp__{}__", sanitized_name);
                     self.tools.retain(|t| !t.function.name.starts_with(&prefix));
+                    // v1.0.477（方案 A）：按需 MCP 空闲时工具进服务器目录（不占每轮
+                    // token），模型经 search_tools 展开后可见；实际调用 mcp__ 工具时
+                    // 仍由执行器冷启动服务器（catalog 回退保证 get() 能查到定义）。
                     self.executor
                         .registry()
-                        .register_mcp_tools(cached_tools.clone(), &raw_name);
-                    for mcp_tool in &cached_tools {
-                        let prefixed_name = sinocode_tools::types::sanitize_tool_name(&format!(
-                            "mcp__{}__{}",
-                            raw_name, mcp_tool.name
-                        ));
-                        let prefixed_tool = sinocode_tools::mcp::McpTool {
-                            name: prefixed_name,
-                            description: mcp_tool.description.clone(),
-                            input_schema: mcp_tool.input_schema.clone(),
-                        };
-                        self.tools.push(mcp_tool_to_definition(&prefixed_tool));
-                    }
+                        .register_mcp_tools_deferred(cached_tools.clone(), &raw_name);
                     active_mcp_servers.insert(sanitized_name);
                     debug!(
-                        "按需 MCP 服务器 '{}' 空闲中，已从磁盘缓存暴露 {} 个工具（首次调用冷启动）",
+                        "按需 MCP 服务器 '{}' 空闲中，已登记 {} 个工具到按需目录（search_tools 展开后可见，首次调用冷启动）",
                         raw_name,
                         cached_tools.len()
                     );
@@ -5774,6 +5799,20 @@ impl AgentLoop {
             self.tools.retain(|t| !t.function.name.starts_with(&prefix));
         }
 
+        // v1.0.477：幽灵清理还要覆盖「按需目录」里的工具 —— 目录条目虽不进
+        // 模型每轮上下文，但 Tier1 的 <mcp_servers> 清单行会引导模型 search_tools
+        // 去检索/展开一个幽灵服务器（调用必失败）。按目录工具名解析服务器名，
+        // 不在 active_mcp_servers 的条目一并清掉。
+        let catalog_names = self.executor.registry().mcp_catalog_tool_names();
+        let catalog_ghosts = Self::detect_ghost_mcp_servers(&catalog_names, &active_mcp_servers);
+        for server in catalog_ghosts {
+            warn!(
+                "清理幽灵 MCP 服务器 '{}' 的按需目录条目（无客户端连接）",
+                server
+            );
+            self.executor.registry().unregister_mcp_tools(&server);
+        }
+
         // 最终去重：确保 self.tools 中没有重复的工具名称
         let before = self.tools.len();
         self.deduplicate_tools_in_place();
@@ -5800,6 +5839,13 @@ impl AgentLoop {
             // 注意：不重置 mcp_late_register_resolved，因为 refresh_mcp_tools
             // 是显式调用（如 set_mcp_clients），不属于"后台异步注册 race"
         }
+
+        // v1.0.477：已展开的 MCP 服务器刷新后工具重新进活跃表，这里同步进
+        // self.tools（否则模型清单里丢了已见 schema 的工具）；未展开的不进。
+        self.sync_deferred_tools();
+
+        // v1.0.477：MCP 服务器清单/延迟索引可能已随本次刷新变化，重建 Tier1 工具段
+        self.refresh_tools_prompt_section();
     }
 
     // =========================================================================
@@ -9133,6 +9179,17 @@ impl AgentLoop {
             all_user
         );
         if all_user {
+            // R-插话-004：为每条插话 emit 一个 User 流事件（原始正文，不含注入包装文本），
+            // 使插话气泡进入会话事件流。此前注入只改 messages、不产生事件，
+            // 会话重载/回放时插话从界面消失。前端 appendEvents 会对乐观插话气泡
+            // （无 timestamp）就地回填时间戳合并，不会产生重复气泡。
+            for it in &interrupts {
+                let _ = self.event_tx.try_send(AgentStreamEvent::User {
+                    content: it.content.clone(),
+                    images: Vec::new(),
+                    created_at: Some(chrono::Utc::now()),
+                });
+            }
             // 用户插话（纠偏/补充）统一以 user role 注入，并内嵌一条明确指令，
             // 让弱模型把这条 user 消息识别为"用户新指令"并立即回应，而非沿惯性收尾。
             // 单条 user 消息自包含（正文 + 指令 + 兜底），不再拆出独立 system 消息
@@ -14577,8 +14634,11 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                     // 对标 Pi prelude-source.ts:127-131 的分级策略：先给最接近的候选，
                     // 没有候选时才退化为完整清单。两处路径现在共用同一生成器，
                     // 保证同一次误用给出的引导完全一致。
+                    // v1.0.477：按需目录里的 MCP 工具名也进候选（盲调可自动展开）。
+                    let mut suggest_names = registry_names.clone();
+                    suggest_names.extend(self.executor.registry().mcp_catalog_tool_names());
                     let suggestion =
-                        sinocode_tools::format_tool_suggestion(&tc.function.name, &registry_names);
+                        sinocode_tools::format_tool_suggestion(&tc.function.name, &suggest_names);
                     invalid_names.push(tc.function.name.clone());
 
                     // BUG-FIX: 补发 UI 事件（ToolCallStarted/Finished）
@@ -27668,6 +27728,100 @@ mod tests {
             last.role != "user",
             "系统通知不得被误判为 user role"
         );
+    }
+
+    /// R-插话-001 回归：set_session_id 后 drain_steering_queue 必须真正消费队列
+    /// （此前 session_id 恒 None，三个消费点静默 return，插话从未被注入）
+    #[tokio::test]
+    async fn test_drain_steering_queue_consumes_after_set_session_id() {
+        use crate::soft_interrupt::{queue_soft_interrupt, SoftInterruptSource};
+
+        let provider = MockProvider::new_with_text_response("你好");
+        let mut agent = create_test_agent(provider);
+        agent.set_session_id("test_drain_sid");
+
+        queue_soft_interrupt(
+            "test_drain_sid",
+            "息县的两份合并为一份".to_string(),
+            false,
+            SoftInterruptSource::UserMessage,
+        );
+
+        let len_before = agent.messages.len();
+        agent.drain_steering_queue().await;
+        assert_eq!(
+            agent.messages.len(),
+            len_before + 1,
+            "drain 必须消费队列并注入插话消息"
+        );
+        assert_eq!(
+            crate::soft_interrupt::pending_count("test_drain_sid"),
+            0,
+            "消费后队列应为空"
+        );
+        let last = agent.messages.last().unwrap();
+        assert_eq!(last.role, "user");
+        let text = match &last.content {
+            sinocode_models::types::MessageContent::Text(s) => s.clone(),
+            other => panic!("插话应为 Text 内容，实际: {:?}", other),
+        };
+        assert!(text.contains("息县的两份合并为一份"));
+
+        crate::soft_interrupt::clear_session("test_drain_sid");
+    }
+
+    /// R-插话-004 回归：注入插话时必须 emit User 流事件（原始正文），
+    /// 使插话气泡进入会话事件流（会话重载/回放不丢失）
+    #[test]
+    fn test_inject_soft_interrupts_emits_user_stream_event() {
+        use crate::soft_interrupt::{SoftInterrupt, SoftInterruptSource};
+        use chrono::Utc;
+
+        let provider = MockProvider::new_with_text_response("你好");
+        let mut agent = create_test_agent(provider);
+        let mut rx = agent.subscribe().expect("测试 agent 应有事件接收器");
+
+        agent.inject_soft_interrupts(vec![SoftInterrupt {
+            content: "息县的两份合并为一份".to_string(),
+            urgent: false,
+            source: SoftInterruptSource::UserMessage,
+            enqueued_at: Utc::now(),
+        }]);
+
+        // try_send 非阻塞，事件应在通道中可直接取出
+        let ev = rx.try_recv().expect("注入插话必须 emit User 流事件");
+        match ev {
+            AgentStreamEvent::User {
+                content,
+                images,
+                created_at,
+            } => {
+                assert_eq!(content, "息县的两份合并为一份", "事件应携带原始插话正文");
+                assert!(images.is_empty());
+                assert!(created_at.is_some(), "User 事件必须带真实创建时间");
+            }
+            other => panic!("应为 User 事件，实际: {:?}", other),
+        }
+    }
+
+    /// R-插话-001 回归：session_id 未设置时 drain 应静默跳过（不 panic）
+    #[tokio::test]
+    async fn test_drain_steering_queue_without_session_id_is_noop() {
+        use crate::soft_interrupt::{queue_soft_interrupt, SoftInterruptSource};
+
+        let provider = MockProvider::new_with_text_response("你好");
+        let mut agent = create_test_agent(provider);
+        // 不调用 set_session_id
+        queue_soft_interrupt(
+            "test_drain_no_sid",
+            "x".to_string(),
+            false,
+            SoftInterruptSource::UserMessage,
+        );
+        let len_before = agent.messages.len();
+        agent.drain_steering_queue().await;
+        assert_eq!(agent.messages.len(), len_before, "无 session_id 时不得注入");
+        crate::soft_interrupt::clear_session("test_drain_no_sid");
     }
 
     /// 测试等待审批流程

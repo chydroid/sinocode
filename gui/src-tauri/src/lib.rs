@@ -2477,6 +2477,12 @@ async fn send_message(
     let fresh_executor = Arc::new(fresh_executor);
     let mut agent = AgentLoop::new(agent_config, provider, fresh_executor);
 
+    // R-插话-001（根因1）：把真实 session_id 交给 AgentLoop。
+    // 此前生产路径从未调用 set_session_id，导致 agent.session_id 恒为 None，
+    // 三个软中断消费点（迭代边界 drain_steering_queue / G14 工具后 / 收尾兜底）
+    // 与 handle_manual_compact 全部静默 return —— 运行中插话与 /compact 从未被注入。
+    agent.set_session_id(session_id.clone());
+
     // 多模态：将本次发送的图片传入 agent，使图片进入 LLM 上下文。
     // 此前图片仅被组装进 state.current_messages，但 agent 以 effective_message(纯文本)
     // 驱动 run()，图片从未进入 agent 上下文导致模型收不到图。
@@ -8360,13 +8366,18 @@ async fn queue_user_steer(
     if content.is_empty() {
         return Err("补充消息内容为空".to_string());
     }
-    let sid = if session_id.is_empty() {
-        state
-            .current_session_id
-            .read()
-            .await
-            .clone()
-            .unwrap_or_default()
+    // R-插话-002（根因2）：key 归一化。
+    // 前端 activeSessionId 初始占位值为 "default"，插话曾以 "default" 入队并持久化为
+    // soft-interrupts/default.json，而 Agent 用真实 session_id 取队列 → 永远取不到。
+    // 现将占位/空 sid 一律归一到 AppState.current_session_id（真实 id）。
+    let current = state
+        .current_session_id
+        .read()
+        .await
+        .clone()
+        .unwrap_or_default();
+    let sid = if session_id.is_empty() || session_id == "default" {
+        current
     } else {
         session_id
     };
@@ -8415,14 +8426,19 @@ async fn compress_context(
     session_id: Option<String>,
 ) -> Result<String, String> {
     let directives = directives.unwrap_or_default().trim().to_string();
-    let sid = match session_id {
-        Some(s) if !s.is_empty() => s,
-        _ => state
-            .current_session_id
-            .read()
-            .await
-            .clone()
-            .unwrap_or_default(),
+    let provided = session_id.unwrap_or_default();
+    let current = state
+        .current_session_id
+        .read()
+        .await
+        .clone()
+        .unwrap_or_default();
+    // R-插话-002：占位 "default" 与空值一律归一到真实会话 id（与 queue_user_steer 同规则），
+    // 否则运行中 /compact 入队的 ManualCompact 会写到 default.json、运行中的 Agent 取不到。
+    let sid = if provided.is_empty() || provided == "default" {
+        current
+    } else {
+        provided
     };
     if sid.is_empty() {
         return Err("当前没有活跃会话，无法执行压缩".to_string());

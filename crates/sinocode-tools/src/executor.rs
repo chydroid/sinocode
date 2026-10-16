@@ -1590,8 +1590,8 @@ impl ToolExecutor {
                 }
             }
 
-            // 2.5. 工具发现工具：list_available_tools 和 list_mcp_servers
-            // 这两个工具需要访问 ToolRegistry / mcp_clients，且作为"元工具"应始终可用，
+            // 2.5. 工具发现工具：list_available_tools / list_mcp_servers / search_tools
+            // 这些工具需要访问 ToolRegistry / mcp_clients，且作为"元工具"应始终可用，
             // 即使未在注册表中注册也能工作（便于在空注册表场景下发现可用工具）。
             // 因此在风险等级检查之前特殊处理，跳过后续的注册表查找和审批流程。
             if tool_name == "list_available_tools" {
@@ -1602,6 +1602,15 @@ impl ToolExecutor {
             }
             if tool_name == "list_mcp_servers" {
                 let result = self.execute_list_mcp_servers().await?;
+                let duration = start.elapsed().as_millis() as u64;
+                self.registry.record_usage(tool_name);
+                return Ok(result.with_duration(duration));
+            }
+            // v1.0.477 方案 A：MCP 工具按需加载的检索/展开元工具。
+            // MCP 工具默认停在服务器目录（schema 不占每轮 token），模型需要
+            // 外部能力时先调本工具检索并展开对应服务器，之后直接按名调用。
+            if tool_name == "search_tools" {
+                let result = self.execute_search_tools(args)?;
                 let duration = start.elapsed().as_millis() as u64;
                 self.registry.record_usage(tool_name);
                 return Ok(result.with_duration(duration));
@@ -1639,6 +1648,8 @@ impl ToolExecutor {
                         candidates.extend(
                             self.registry.deferred_catalog().into_iter().map(|(n, _)| n),
                         );
+                        // v1.0.477：按需目录里的 MCP 工具名也进候选（盲调可自动展开）
+                        candidates.extend(self.registry.mcp_catalog_tool_names());
                         let suggestion = format_tool_suggestion(tool_name, &candidates);
                         // R2.4-FIX：未找到工具时除了纠错建议，还明确告知"工具不存在，
                         // 请使用工具清单中的名称"，避免模型把失败误解为参数问题而反复重试
@@ -1855,7 +1866,9 @@ impl ToolExecutor {
 
             // 6. 非 MCP 工具：查找工具定义并执行
             let tool = self.registry.get(tool_name).ok_or_else(|| {
-                let suggestion = format_tool_suggestion(tool_name, &self.registry.names());
+                let mut candidates = self.registry.names();
+                candidates.extend(self.registry.mcp_catalog_tool_names());
+                let suggestion = format_tool_suggestion(tool_name, &candidates);
                 ToolError::ToolNotFound(format!("{}{}", tool_name, suggestion))
             })?;
 
@@ -2233,6 +2246,12 @@ impl ToolExecutor {
         }
         let server_name = parts[1];
         let actual_tool_name = parts[2];
+
+        // v1.0.477（方案 A）：盲调自动展开 —— 模型跳过 search_tools 直接按名
+        // 调 MCP 工具时（如上个会话记住的工具名、或从服务器清单推断），
+        // 该工具可能还停在按需目录（schema 未加载）。这里把服务器整体展开
+        // 并继续执行 —— 与延迟工具「盲调即装载」同款体验，不判不存在。
+        let _ = self.registry.expand_mcp_server(server_name);
 
         // 内置 MCP 已移除，提示用户安装外部 MCP 服务器
         if server_name.starts_with("builtin_") {
@@ -3147,14 +3166,20 @@ impl ToolExecutor {
                     Err(_) => continue,
                 };
                 // 从注册表查找该服务器的已注册工具（名称前缀为 mcp__{server_name}__）
+                // v1.0.477：未展开的服务器工具停在按需目录，计数也要覆盖目录
                 let prefix = format!("mcp__{}__", server_name);
-                let tools: Vec<String> = self
+                let mut tools: Vec<String> = self
                     .registry
                     .all()
                     .iter()
                     .filter(|t| t.name.starts_with(&prefix))
                     .map(|t| t.name.clone())
                     .collect();
+                for name in self.registry.mcp_catalog_tool_names() {
+                    if name.starts_with(&prefix) && !tools.contains(&name) {
+                        tools.push(name);
+                    }
+                }
                 servers.push(McpServerInfo {
                     name: server_name,
                     connected: true,
@@ -3186,6 +3211,180 @@ impl ToolExecutor {
         }
 
         Ok(ToolExecutionResult::success("list_mcp_servers", output))
+    }
+
+    /// 执行 search_tools 工具（v1.0.477 方案 A：MCP 工具按需加载）
+    ///
+    /// MCP 工具默认停在 ToolRegistry 的服务器目录里，schema 不占每轮输入 token；
+    /// 本工具按关键词检索目录、把命中的服务器**整体展开**进活跃表
+    /// （append-only 尾部追加，保 prompt cache 前缀），下一轮推理模型即可见
+    /// 其完整 schema 并直接调用。展开态整个会话内保持，重复展开为 no-op。
+    fn execute_search_tools(&self, args: &serde_json::Value) -> ToolResult<ToolExecutionResult> {
+        let query = get_optional_string_arg(args, "query");
+        let server_arg = get_optional_string_arg(args, "server");
+        let catalog = self.registry.mcp_catalog_snapshot();
+
+        // ── 1. 直接指定服务器：跳过检索，直接展开 ──
+        if let Some(server) = server_arg.filter(|s| !s.trim().is_empty()) {
+            return match self.registry.expand_mcp_server(server) {
+                Some(activated) => {
+                    let entry = catalog
+                        .iter()
+                        .find(|e| crate::types::sanitize_tool_name(&e.raw_name)
+                            == crate::types::sanitize_tool_name(&server));
+                    let mut output = if activated.is_empty() {
+                        format!(
+                            "服务器 '{}' 已在本会话展开（工具 schema 已在模型工具清单中，可直接调用）。\n\n",
+                            server
+                        )
+                    } else {
+                        format!(
+                            "已展开服务器 '{}' 的 {} 个工具；其 schema 将在下一轮自动加载，\
+                             本轮可先按下方名称规划调用：\n\n",
+                            server,
+                            activated.len()
+                        )
+                    };
+                    if let Some(entry) = entry {
+                        for t in &entry.tools {
+                            output.push_str(&format!(
+                                "- {}: {}\n  参数: {}\n",
+                                t.name,
+                                t.description,
+                                format_parameters_summary(&t.parameters)
+                            ));
+                        }
+                    }
+                    Ok(ToolExecutionResult::success("search_tools", output))
+                }
+                None => Ok(ToolExecutionResult::failure(
+                    "search_tools",
+                    format!(
+                        "目录中没有 MCP 服务器 '{}'。当前可用服务器：{}",
+                        server,
+                        catalog
+                            .iter()
+                            .map(|e| e.raw_name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    ),
+                )),
+            };
+        }
+
+        // ── 2. 无参：列出全部服务器与工具 ──
+        let query = query.map(|q| q.trim().to_lowercase()).unwrap_or_default();
+        if query.is_empty() {
+            if catalog.is_empty() {
+                return Ok(ToolExecutionResult::success(
+                    "search_tools",
+                    "当前没有已启用的 MCP 服务器，无需展开外部工具。".to_string(),
+                ));
+            }
+            let mut output = String::from("MCP 服务器与工具目录：\n\n");
+            for entry in &catalog {
+                output.push_str(&format!(
+                    "■ {}（{} 个工具，{}）\n",
+                    entry.raw_name,
+                    entry.tools.len(),
+                    if self.registry.is_mcp_expanded(&entry.raw_name) {
+                        "已展开"
+                    } else {
+                        "未展开"
+                    }
+                ));
+                for t in &entry.tools {
+                    output.push_str(&format!("  - {}: {}\n", t.name, t.description));
+                }
+                output.push('\n');
+            }
+            output.push_str(
+                "用法：search_tools({\"query\": \"能力关键词\"}) 检索并展开；\
+                 或 search_tools({\"server\": \"服务器名\"}) 直接展开某服务器。",
+            );
+            return Ok(ToolExecutionResult::success("search_tools", output));
+        }
+
+        // ── 3. 关键词检索：命中的服务器整体展开 ──
+        if catalog.is_empty() {
+            return Ok(ToolExecutionResult::success(
+                "search_tools",
+                format!("没有已启用的 MCP 服务器，检索 '{}' 无命中。", query),
+            ));
+        }
+        let tokens: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
+        let mut scored: Vec<(usize, usize)> = Vec::new(); // (命中数, 目录序)
+        for (idx, entry) in catalog.iter().enumerate() {
+            let mut hits = 0usize;
+            for t in &entry.tools {
+                let hay = format!("{} {}", t.name, t.description).to_lowercase();
+                for tok in &tokens {
+                    if hay.contains(tok) {
+                        hits += 1;
+                    }
+                }
+            }
+            // 服务器名本身也参与匹配（如 "Tavily" / "Playwright"）
+            let server_hay = entry.raw_name.to_lowercase();
+            for tok in &tokens {
+                if server_hay.contains(tok) {
+                    hits += 1;
+                }
+            }
+            if hits > 0 {
+                scored.push((hits, idx));
+            }
+        }
+        if scored.is_empty() {
+            return Ok(ToolExecutionResult::success(
+                "search_tools",
+                format!(
+                    "检索 '{}' 没有命中任何 MCP 工具。当前目录服务器：{}。\
+                     可换关键词重试，或用 {{\"server\": \"服务器名\"}} 直接展开。",
+                    query,
+                    catalog
+                        .iter()
+                        .map(|e| e.raw_name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                ),
+            ));
+        }
+        // 命中数降序、目录序稳定（字节序确定）
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+
+        let mut output = format!("检索 '{}' 命中如下（已展开对应服务器）：\n\n", query);
+        let mut expanded_any = false;
+        for (_hits, idx) in &scored {
+            let entry = &catalog[*idx];
+            let activated = self.registry.expand_mcp_server(&entry.raw_name);
+            let already = activated.map(|a| a.is_empty()).unwrap_or(false);
+            if !already {
+                expanded_any = true;
+            }
+            output.push_str(&format!(
+                "■ {}（{}{}）\n",
+                entry.raw_name,
+                entry.tools.len(),
+                if already { " 个工具，此前已展开" } else { " 个工具，本次已展开" }
+            ));
+            for t in &entry.tools {
+                output.push_str(&format!(
+                    "- {}: {}\n  参数: {}\n",
+                    t.name,
+                    t.description,
+                    format_parameters_summary(&t.parameters)
+                ));
+            }
+            output.push('\n');
+        }
+        if expanded_any {
+            output.push_str(
+                "已展开工具的完整 schema 会在下一轮自动加载；本轮先按上述名称与参数规划调用，\
+                 下一轮直接按工具名调用即可（同服务器无需再次展开）。",
+            );
+        }
+        Ok(ToolExecutionResult::success("search_tools", output))
     }
 
     /// 超时转后台执行 run_command（借鉴 jcode `timeout_to_background`）
@@ -16112,6 +16311,121 @@ fn beta() {
             !content.contains("run_command"),
             "FileSystem 筛选不应包含 run_command: {}",
             content
+        );
+    }
+
+    // ── search_tools 元工具测试（v1.0.477 MCP 按需加载方案 A） ──
+
+    #[tokio::test]
+    async fn test_search_tools_no_mcp_servers() {
+        // 无 MCP 服务器时：无参调用应明确提示，不报错
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, ToolContext::default());
+
+        let result = executor
+            .execute("search_tools", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(result.success, "无 MCP 也应成功返回: {:?}", result);
+        let content = result.content.unwrap();
+        assert!(
+            content.contains("没有已启用的 MCP 服务器"),
+            "应提示无 MCP 服务器: {}",
+            content
+        );
+    }
+
+    #[tokio::test]
+    async fn test_search_tools_query_expands_once() {
+        // 关键词检索：命中后展开服务器，重复调用输出"此前已展开"（会话内保持）
+        let registry = Arc::new(ToolRegistry::default());
+        let mk = |n: &str, d: &str| crate::mcp::McpTool {
+            name: n.to_string(),
+            description: d.to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        registry.register_mcp_tools_deferred(
+            vec![
+                mk("tavily_search", "联网搜索网页"),
+                mk("tavily_extract", "提取网页正文"),
+            ],
+            "Tavily Search",
+        );
+        assert!(!registry.is_mcp_expanded("Tavily Search"), "按需注册后不应已展开");
+
+        let executor = ToolExecutor::new(registry.clone(), ToolContext::default());
+        let result = executor
+            .execute("search_tools", &serde_json::json!({"query": "联网搜索"}))
+            .await
+            .unwrap();
+        assert!(result.success);
+        let content = result.content.unwrap();
+        assert!(
+            content.contains("mcp__Tavily_Search__tavily_search"),
+            "输出应包含命中的工具名: {}",
+            content
+        );
+        assert!(
+            content.contains("本次已展开"),
+            "首次检索应标记本次已展开: {}",
+            content
+        );
+        assert!(registry.is_mcp_expanded("Tavily Search"), "检索命中应展开服务器");
+
+        // 重复调用：不再重复展开，标注此前已展开
+        let again = executor
+            .execute("search_tools", &serde_json::json!({"query": "联网搜索"}))
+            .await
+            .unwrap();
+        let content = again.content.unwrap();
+        assert!(
+            content.contains("此前已展开"),
+            "重复检索应标记此前已展开: {}",
+            content
+        );
+    }
+
+    #[tokio::test]
+    async fn test_search_tools_server_arg() {
+        // server 参数直接展开；未知服务器返回 failure 并列出可用服务器
+        let registry = Arc::new(ToolRegistry::default());
+        let mk = |n: &str| crate::mcp::McpTool {
+            name: n.to_string(),
+            description: "工具".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        registry.register_mcp_tools_deferred(vec![mk("browser_navigate")], "Playwright");
+
+        let executor = ToolExecutor::new(registry.clone(), ToolContext::default());
+        let result = executor
+            .execute("search_tools", &serde_json::json!({"server": "Playwright"}))
+            .await
+            .unwrap();
+        assert!(result.success);
+        let content = result.content.unwrap();
+        assert!(
+            content.contains("mcp__Playwright__browser_navigate"),
+            "应列出展开的工具: {}",
+            content
+        );
+        assert!(registry.is_mcp_expanded("Playwright"));
+
+        let unknown = executor
+            .execute("search_tools", &serde_json::json!({"server": "NoSuch"}))
+            .await
+            .unwrap();
+        assert!(!unknown.success, "未知服务器应返回失败");
+        // failure 的信息落在 error 字段（content 为 None）
+        let err = unknown.error.unwrap();
+        assert!(
+            err.contains("目录中没有"),
+            "失败信息应说明目录中没有该服务器: {}",
+            err
+        );
+        assert!(
+            err.contains("Playwright"),
+            "失败信息应列出可用服务器: {}",
+            err
         );
     }
 

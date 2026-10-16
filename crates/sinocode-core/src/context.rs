@@ -1070,6 +1070,11 @@ impl PromptBuilder {
         self.tools_prompt_section = section;
     }
 
+    /// 取回当前工具使用指南段落（v1.0.477：MCP/延迟目录变化后判断是否需要重建）
+    pub fn tools_prompt_section(&self) -> &str {
+        &self.tools_prompt_section
+    }
+
     /// 返回 Skills 元数据（供 session-context 信封复用，避免与系统前缀重复维护）
     pub fn skills_metadata(&self) -> &str {
         &self.skills_metadata

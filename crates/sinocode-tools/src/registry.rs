@@ -10,10 +10,22 @@
 use crate::error::{ToolError, ToolResult};
 use crate::mcp::McpTool;
 use crate::types::{CustomToolConfig, RiskLevel, Tool, ToolCategory, ToolUsageStat};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// MCP 服务器按需工具目录条目（v1.0.477 方案 A）
+///
+/// 一个 MCP 服务器的全部工具定义停靠在这里，**不进模型可见清单**；
+/// 模型经 `search_tools` 检索、按服务器展开后才进入活跃表。
+#[derive(Debug, Clone)]
+pub struct McpServerEntry {
+    /// 原始服务器名（展示/执行路由用；注册名前缀是其 sanitized 形式）
+    pub raw_name: String,
+    /// 该服务器的工具（注册名已带 `mcp__{server}__` 前缀）
+    pub tools: Vec<Tool>,
+}
 
 /// 工具注册表
 ///
@@ -63,6 +75,20 @@ pub struct ToolRegistry {
 
     /// 分类索引（分类 → 工具名称列表）
     category_index: RwLock<HashMap<ToolCategory, Vec<String>>>,
+
+    /// MCP 服务器按需工具目录（sanitized 服务器名 → 条目），v1.0.477 方案 A
+    ///
+    /// MCP 工具注册时全部停靠在此目录，**不进活跃表/延迟池**，
+    /// 其 schema 不占每轮输入 token。模型经 `search_tools` 检索命中后
+    /// 调 [`Self::expand_mcp_server`] 按服务器整体展开进活跃表。
+    /// 用 `BTreeMap` 保证目录行（Tier1 服务器清单）字节序确定。
+    mcp_catalog: RwLock<BTreeMap<String, McpServerEntry>>,
+
+    /// 已展开的 MCP 服务器（sanitized 名，按展开顺序，去重）
+    ///
+    /// 展开后整个会话内保持（工具留在活跃表）。重复展开为 no-op，
+    /// 既省重复开销，也保证 append-only 不扰动既有工具相对顺序。
+    mcp_expanded: RwLock<Vec<String>>,
 }
 
 impl ToolRegistry {
@@ -75,6 +101,8 @@ impl ToolRegistry {
             late_arrivals: RwLock::new(Vec::new()),
             activated_deferred: RwLock::new(Vec::new()),
             category_index: RwLock::new(HashMap::new()),
+            mcp_catalog: RwLock::new(BTreeMap::new()),
+            mcp_expanded: RwLock::new(Vec::new()),
         }
     }
 
@@ -335,6 +363,11 @@ impl ToolRegistry {
     /// 查询、工具名校验等既有逻辑就不必逐一改造成"两处都查"，也不会因为
     /// 查不到而把延迟工具误判成"未注册/需确认/不存在"。
     ///
+    /// v1.0.477：再回退到 **MCP 按需目录**。目录里的 MCP 工具是真实存在的，
+    /// 只是 schema 未加载；让 `get()` 看见它们，模型盲调（如从系统提示词的
+    /// 服务器清单推断工具名、或上个会话记住的工具名）不会被 InvalidTool 拦下，
+    /// executor 的 MCP 分发会自动展开该服务器并执行。
+    ///
     /// 注意：本方法只影响"能不能查到定义"，不影响"是否暴露给模型" ——
     /// 后者由 [`Self::all`] / [`Self::visible_to_llm`] 决定，它们只看活跃表。
     pub fn get(&self, name: &str) -> Option<Tool> {
@@ -346,10 +379,20 @@ impl ToolRegistry {
         {
             return Some(tool.clone());
         }
-        self.deferred
+        if let Some(tool) = self
+            .deferred
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
+        {
+            return Some(tool.clone());
+        }
+        self.mcp_catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .flat_map(|e| e.tools.iter())
+            .find(|t| t.name == name)
             .cloned()
     }
 
@@ -530,18 +573,22 @@ impl ToolRegistry {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.mcp_catalog
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.mcp_expanded
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
-    /// 注册单个 MCP 工具
-    ///
-    /// 将 MCP 服务器提供的工具注册到工具注册表中，
-    /// 工具名称格式为 `mcp__{server_name}__{tool_name}`，
-    /// 以便与内置工具区分，并在执行时路由到正确的 MCP 服务器。
-    pub fn register_mcp_tool(&self, tool: McpTool, server_name: String) {
+    /// 构造 MCP 工具的注册定义（eager / 按需两路共用，保证两路字节一致）
+    fn build_mcp_tool(tool: &McpTool, server_name: &str) -> Tool {
         let registered_name =
             crate::types::sanitize_tool_name(&format!("mcp__{}__{}", server_name, tool.name));
-        let risk = Self::infer_mcp_tool_risk(&server_name, &tool.name);
-        let registered = Tool::new(
+        let risk = Self::infer_mcp_tool_risk(server_name, &tool.name);
+        Tool::new(
             &registered_name,
             tool.description.clone(),
             ToolCategory::Mcp,
@@ -552,32 +599,108 @@ impl ToolRegistry {
             risk,
         )
         .with_parameters(tool.input_schema.clone())
-        .with_parallelizable(true); // MCP 工具默认可并发
+        .with_parallelizable(true) // MCP 工具默认可并发
+    }
 
-        let mut tools = self.tools.write().unwrap_or_else(|e| e.into_inner());
+    /// 登记「服务器已展开」（去重，按登记顺序）
+    ///
+    /// eager 注册（用户/模型实际用到该服务器）即视为展开；
+    /// [`Self::expand_mcp_server`] 展开成功时同样登记。
+    /// 展开态整个会话内保持 —— refresh 重新注册时直接进活跃表，
+    /// 不会因刷新而把已见 schema 的工具又藏回目录。
+    fn mark_mcp_expanded(&self, server_key: &str) {
+        let mut expanded = self
+            .mcp_expanded
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if !expanded.iter().any(|s| s == server_key) {
+            expanded.push(server_key.to_string());
+        }
+    }
+
+    /// 服务器是否已展开（server_name 原始名/sanitized 名均可）
+    pub fn is_mcp_expanded(&self, server_name: &str) -> bool {
+        let key = crate::types::sanitize_tool_name(server_name);
+        self.mcp_expanded
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|s| s == &key)
+    }
+
+    /// 把一组工具放进活跃表（重复名跳过），并登记「中途上线」尾部追加
+    ///
+    /// 返回本次真正进入可见清单的工具。`deferred_generation` 变化时 +1，
+    /// agent 侧 `sync_deferred_tools` 据此把新工具补进模型清单。
+    fn activate_mcp_tools(&self, tools: Vec<Tool>) -> Vec<Tool> {
+        let mut activated = Vec::new();
+        for tool in tools {
+            let name = tool.name.clone();
+            if self.contains(&name) {
+                continue;
+            }
+            let category = tool.category.clone();
+            self.tools
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(name.clone(), tool.clone());
+            self.category_index
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(category)
+                .or_default()
+                .push(name.clone());
+            // v1.0.454：MCP 工具（含懒连接上线）视为「中途上线」，追加在可见清单尾部。
+            self.mark_late_arrival(&name);
+            activated.push(tool);
+        }
+        if !activated.is_empty() {
+            self.deferred_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        activated
+    }
+
+    /// 把 MCP 工具登记进按需目录（目录是完整索引，含已展开服务器）
+    fn catalog_merge(&self, key: &str, raw_name: &str, tool: Tool) {
+        let mut catalog = self
+            .mcp_catalog
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = catalog.entry(key.to_string()).or_insert_with(|| McpServerEntry {
+            raw_name: raw_name.to_string(),
+            tools: Vec::new(),
+        });
+        if !entry.tools.iter().any(|t| t.name == tool.name) {
+            entry.tools.push(tool);
+        }
+    }
+
+    /// 注册单个 MCP 工具
+    ///
+    /// 将 MCP 服务器提供的工具注册到工具注册表中，
+    /// 工具名称格式为 `mcp__{server_name}__{tool_name}`，
+    /// 以便与内置工具区分，并在执行时路由到正确的 MCP 服务器。
+    ///
+    /// v1.0.477（方案 A）：本方法为 **eager 注册** —— 工具立即进活跃表并对模型可见，
+    /// 同时登记为「已展开」。用于模型/用户实际用到该服务器的场景（按需冷启动、
+    /// 技能安装的 MCP）。会话启动/刷新时的批量注册改走
+    /// [`Self::register_mcp_tools_deferred`]（只进目录，不占每轮 token）。
+    pub fn register_mcp_tool(&self, tool: McpTool, server_name: String) {
+        let registered = Self::build_mcp_tool(&tool, &server_name);
+        let key = crate::types::sanitize_tool_name(&server_name);
 
         // 忽略名称冲突（MCP 工具可能重复注册）
-        if tools.contains_key(&registered_name) {
-            tracing::debug!("MCP 工具 '{}' 已注册，跳过重复注册", registered_name);
+        if self.contains(&registered.name) {
+            tracing::debug!("MCP 工具 '{}' 已注册，跳过重复注册", registered.name);
+            self.mark_mcp_expanded(&key);
             return;
         }
 
         let name = registered.name.clone();
-        let category = registered.category.clone();
-
-        tools.insert(name.clone(), registered);
-        drop(tools); // 释放写锁，避免同时持有两把写锁
-
-        self.category_index
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(category)
-            .or_default()
-            .push(name.clone());
-
-        // v1.0.454：MCP 工具（含懒连接上线）视为「中途上线」，追加在可见清单尾部。
-        // 启动期急切注册的 MCP 工具同样追加——顺序由注册代码路径决定，确定且会话内稳定。
-        self.mark_late_arrival(&name);
+        self.catalog_merge(&key, &server_name, registered.clone());
+        self.activate_mcp_tools(vec![registered]);
+        // eager 注册 = 该服务器在用 → 展开态登记（refresh 后保持可见）
+        self.mark_mcp_expanded(&key);
 
         tracing::debug!("注册 MCP 工具: {} (来自服务器: {})", name, server_name);
     }
@@ -589,6 +712,155 @@ impl ToolRegistry {
         for tool in tools {
             self.register_mcp_tool(tool, server_name.to_string());
         }
+    }
+
+    /// 按需注册 MCP 工具（v1.0.477 方案 A）：只进服务器目录，不进模型可见清单。
+    ///
+    /// 与 [`Self::register_mcp_tools`]（eager，立即可见）相对：会话启动 / MCP 刷新时的
+    /// 批量注册走本方法。目录里的工具 **schema 不占每轮输入 token**，模型默认只见
+    /// `search_tools` 检索工具 + 系统提示词一行服务器清单（[`Self::mcp_servers_section`]）。
+    /// 检索命中后 [`Self::expand_mcp_server`] 按服务器整体展开进活跃表（append-only
+    /// 尾部追加，不扰动既有工具相对顺序，保 prompt cache 前缀）。
+    ///
+    /// 已展开过的服务器重复注册（refresh 场景）直接进活跃表 —— 展开态会话内保持。
+    pub fn register_mcp_tools_deferred(&self, tools: Vec<McpTool>, server_name: &str) {
+        let key = crate::types::sanitize_tool_name(server_name);
+        let registered: Vec<Tool> = tools
+            .iter()
+            .map(|t| Self::build_mcp_tool(t, server_name))
+            .collect();
+        let count = registered.len();
+
+        // 目录整条替换（refresh 语义：新列表为权威）
+        self.mcp_catalog
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                key.clone(),
+                McpServerEntry {
+                    raw_name: server_name.to_string(),
+                    tools: registered.clone(),
+                },
+            );
+
+        // search_tools 检索工具就位（首个 MCP 服务器进目录时创建一次，
+        // 无 MCP 服务器时不存在 —— 不给基线会话增加任何负担）
+        if let Err(e) = self.ensure_search_tools_registered() {
+            tracing::warn!("注册 search_tools 失败: {}", e);
+        }
+
+        // 已展开的服务器：本次刷新后工具照旧可见（会话内保持展开）
+        if self.is_mcp_expanded(&key) {
+            self.activate_mcp_tools(registered);
+        }
+
+        tracing::debug!(
+            "MCP 服务器 '{}' 的 {} 个工具进入按需目录（schema 不占每轮 token）",
+            server_name,
+            count
+        );
+    }
+
+    /// 按需展开一个 MCP 服务器：目录里的工具整体进活跃表（append-only 尾部追加）。
+    ///
+    /// 返回 `None` 表示目录中无此服务器；`Some(vec)` 为本次新进入可见清单的工具
+    /// （已展开过的服务器返回 `Some(empty)`，为 no-op —— 展开态会话内保持）。
+    pub fn expand_mcp_server(&self, server_name: &str) -> Option<Vec<Tool>> {
+        let key = crate::types::sanitize_tool_name(server_name);
+        let entry = {
+            let catalog = self.mcp_catalog.read().unwrap_or_else(|e| e.into_inner());
+            catalog.get(&key).cloned()
+        }?;
+        if self.is_mcp_expanded(&key) {
+            return Some(Vec::new());
+        }
+        let raw = entry.raw_name.clone();
+        let total = entry.tools.len();
+        let activated = self.activate_mcp_tools(entry.tools);
+        self.mark_mcp_expanded(&key);
+        tracing::info!(
+            "MCP 服务器 '{}' 已按需展开（{} 个工具进入模型清单，共 {} 个）",
+            raw,
+            activated.len(),
+            total
+        );
+        Some(activated)
+    }
+
+    /// 按需目录快照（按 sanitized 服务器名序，字节序确定），供 search_tools 检索用
+    pub fn mcp_catalog_snapshot(&self) -> Vec<McpServerEntry> {
+        self.mcp_catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// 按需目录中全部 MCP 工具名（含未展开的），供检索/纠错建议/清单用
+    pub fn mcp_catalog_tool_names(&self) -> Vec<String> {
+        let catalog = self.mcp_catalog.read().unwrap_or_else(|e| e.into_inner());
+        let mut names: Vec<String> = Vec::new();
+        for entry in catalog.values() {
+            for t in &entry.tools {
+                names.push(t.name.clone());
+            }
+        }
+        names
+    }
+
+    /// MCP 服务器清单段（注入 Tier1）：一行服务器名 + 按需展开用法。
+    ///
+    /// 只列服务器名（不含工具 schema），行序由 BTreeMap 键序保证；
+    /// **展开状态变化不影响本段字节** —— 前缀缓存不因展开而失效。
+    /// 无 MCP 服务器时返回空串（基线会话零额外开销）。
+    pub fn mcp_servers_section(&self) -> String {
+        let catalog = self.mcp_catalog.read().unwrap_or_else(|e| e.into_inner());
+        if catalog.is_empty() {
+            return String::new();
+        }
+        let names: Vec<String> = catalog.values().map(|e| e.raw_name.clone()).collect();
+        format!(
+            "<mcp_servers>\n已启用的 MCP 服务器：{}。\n\
+             这些服务器的工具默认不加载完整说明（节省上下文）；需要其能力时\
+             先调用 search_tools 检索或按服务器名展开，之后即可直接调用该服务器的工具。\n\
+             </mcp_servers>",
+            names.join("、")
+        )
+    }
+
+    /// 确保 `search_tools` 检索元工具在活跃表中（首个 MCP 服务器进目录时创建一次）
+    fn ensure_search_tools_registered(&self) -> ToolResult<()> {
+        if self.contains("search_tools") || self.is_deferred("search_tools") {
+            return Ok(());
+        }
+        let tool = Tool::new(
+            "search_tools",
+            "检索并展开 MCP 服务器工具。MCP 工具默认不加载 schema 以节省上下文；\
+             需要联网搜索、浏览器操作等外部能力时，先用本工具按关键词检索（或直接指定 \
+             server）展开对应服务器的工具，之后即可直接调用。",
+            ToolCategory::System,
+            RiskLevel::Low,
+        )
+        .with_parallelizable(true)
+        .with_parameters(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "能力关键词（如 web search / browser / fetch）；留空则列出全部 MCP 服务器与工具"},
+                "server": {"type": "string", "description": "直接展开指定服务器（填服务器名，跳过检索）"}
+            },
+            "required": []
+        }))
+        .with_system_prompt_snippet("检索并按需展开 MCP 服务器工具（需要联网/浏览器等外部能力时先用它）")
+        .with_usage_guidelines([
+            "展开后的工具 schema 在下一轮自动加载；本轮先看返回的工具名与用途，下一轮直接按名调用",
+            "同一服务器展开一次即可（会话内保持），无需重复展开",
+        ]);
+        self.register(tool)?;
+        // v1.0.454 缓存序约定：中途上线的工具追加在可见清单尾部
+        self.mark_late_arrival("search_tools");
+        self.deferred_generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     /// 为 MCP 工具推断风险等级。
@@ -639,8 +911,20 @@ impl ToolRegistry {
     /// 移除指定 MCP 服务器的所有工具
     ///
     /// 根据 `mcp__{server_name}__` 前缀匹配并移除对应的工具。
+    /// v1.0.477：同步清理按需目录条目（服务器停用/幽灵清理时不留残余）。
+    /// 注意：**保留展开态标记** —— refresh 场景是「注销旧列表 → 重注册新列表」，
+    /// 若这里清掉标记，会话中已展开的服务器会在每次刷新后被藏回目录、
+    /// 破坏「展开后会话内保持」。真正移除的服务器目录已空，残留标记无害
+    /// （`mcp_servers_section` 只列目录里的服务器，`expand_mcp_server` 对
+    /// 目录外服务器返回 `None`）。
     pub fn unregister_mcp_tools(&self, server_name: &str) {
         let prefix = format!("mcp__{}__", crate::types::sanitize_tool_name(server_name));
+        // 目录条目清理
+        let key = crate::types::sanitize_tool_name(server_name);
+        self.mcp_catalog
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         let to_remove: Vec<String> = {
             let tools = self.tools.read().unwrap_or_else(|e| e.into_inner());
             tools
@@ -1526,6 +1810,110 @@ mod tests {
         // 注销服务器 → 登记清理 → 工具消失
         registry.unregister_mcp_tools("srv");
         assert_eq!(names_in_order(&registry), vec!["alpha"]);
+    }
+
+    // ── v1.0.477（方案 A）：MCP 工具按需加载 ──
+
+    #[test]
+    fn mcp_tools_deferred_hidden_until_expand() {
+        let registry = ToolRegistry::new();
+        registry.register(simple_tool("alpha", false)).unwrap();
+
+        let mk = |n: &str| crate::mcp::McpTool {
+            name: n.to_string(),
+            description: "联网搜索工具".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        registry.register_mcp_tools_deferred(vec![mk("tavily_search"), mk("tavily_extract")], "Tavily Search");
+
+        // 默认：MCP 工具不进模型可见清单（schema 不占每轮 token），
+        // 但 search_tools 检索元工具就位
+        assert_eq!(
+            names_in_order(&registry),
+            vec!["alpha", "search_tools"],
+            "按需 MCP 工具不应出现在可见清单，仅 search_tools 就位"
+        );
+        // 目录可见（检索用）
+        assert_eq!(registry.mcp_catalog_tool_names().len(), 2);
+        // get() 回退目录：盲调不判"不存在"
+        assert!(registry.get("mcp__Tavily_Search__tavily_search").is_some());
+        assert!(!registry.is_mcp_expanded("Tavily Search"));
+
+        // 展开：工具进入可见清单（append-only 尾部追加，search_tools 位置不变）
+        let activated = registry.expand_mcp_server("Tavily Search").expect("应能展开");
+        assert_eq!(activated.len(), 2);
+        assert_eq!(
+            names_in_order(&registry),
+            vec!["alpha", "search_tools", "mcp__Tavily_Search__tavily_search", "mcp__Tavily_Search__tavily_extract"],
+            "展开后工具按注册顺序追加在尾部（保前缀缓存）"
+        );
+        assert!(registry.is_mcp_expanded("Tavily Search"));
+
+        // 重复展开为 no-op（会话内保持，不产生重复）
+        let again = registry.expand_mcp_server("Tavily Search").expect("已展开");
+        assert!(again.is_empty(), "重复展开必须是 no-op");
+        assert_eq!(names_in_order(&registry).len(), 4);
+    }
+
+    #[test]
+    fn mcp_servers_section_stable_across_expansion() {
+        let registry = ToolRegistry::new();
+        let mk = |n: &str| crate::mcp::McpTool {
+            name: n.to_string(),
+            description: "工具".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        registry.register_mcp_tools_deferred(vec![mk("a")], "Tavily Search");
+        registry.register_mcp_tools_deferred(vec![mk("b")], "Playwright");
+
+        let before = registry.mcp_servers_section();
+        assert!(before.contains("Tavily Search"));
+        assert!(before.contains("Playwright"));
+
+        registry.expand_mcp_server("Tavily Search");
+        assert_eq!(
+            before,
+            registry.mcp_servers_section(),
+            "展开状态变化不得改变 Tier1 服务器清单段字节（否则前缀缓存从最前端失效）"
+        );
+
+        // 刷新（重注册）后展开态保持：工具仍在可见清单
+        registry.register_mcp_tools_deferred(vec![mk("a")], "Tavily Search");
+        assert!(
+            registry.contains("mcp__Tavily_Search__a"),
+            "已展开服务器刷新后工具应保持可见（会话内展开态保持）"
+        );
+    }
+
+    #[test]
+    fn unregister_mcp_tools_clears_catalog() {
+        let registry = ToolRegistry::new();
+        let mk = |n: &str| crate::mcp::McpTool {
+            name: n.to_string(),
+            description: "工具".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        registry.register_mcp_tools_deferred(vec![mk("a"), mk("b")], "Ghost");
+        assert!(!registry.mcp_catalog_tool_names().is_empty());
+
+        registry.unregister_mcp_tools("Ghost");
+        assert!(registry.mcp_catalog_tool_names().is_empty(), "注销后目录条目应清理");
+        assert!(registry.get("mcp__Ghost__a").is_none());
+        assert!(registry.mcp_servers_section().is_empty());
+    }
+
+    #[test]
+    fn get_falls_back_to_mcp_catalog() {
+        let registry = ToolRegistry::new();
+        let mk = |n: &str| crate::mcp::McpTool {
+            name: n.to_string(),
+            description: "工具".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        registry.register_mcp_tools_deferred(vec![mk("deep")], "Srv");
+        // 未展开也查得到定义（盲调自动展开的前提）
+        let t = registry.get("mcp__Srv__deep").expect("get() 应回退到按需目录");
+        assert_eq!(t.name, "mcp__Srv__deep");
     }
 
     /// v1.0.440：模型可见的**核心工具清单**护栏（每轮都占输入 token 的那一份）。

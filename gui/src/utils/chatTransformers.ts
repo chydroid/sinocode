@@ -1146,12 +1146,31 @@ export function appendEvents(
       case "user":
         flushStreaming();
         if ((event.content || "").trim().length >= 2) {
-          newItems.push({
-            type: "user",
-            content: event.content || "",
-            images: event.images,
-            timestamp: new Date().toISOString(),
-          });
+          // R-插话-004：插话已由前端乐观渲染为无 timestamp 的 user 气泡；
+          // 注入点 emit 的 User 事件是"回执"，应就地回填时间戳合并为一条，
+          // 而非新增气泡。判定：存在无 timestamp 且正文一致的 user 项即合并
+          // （乐观气泡可能已被后续 tool/assistant 项埋住，须全列表扫描、从后往前匹配）。
+          const c = (event.content || "").trim();
+          let merged = false;
+          for (let i = newItems.length - 1; i >= 0; i--) {
+            const it = newItems[i];
+            if (it.type === "user" && !it.timestamp && it.content.trim() === c) {
+              newItems[i] = {
+                ...it,
+                timestamp: event.created_at ?? new Date().toISOString(),
+              };
+              merged = true;
+              break;
+            }
+          }
+          if (!merged) {
+            newItems.push({
+              type: "user",
+              content: event.content || "",
+              images: event.images,
+              timestamp: event.created_at ?? new Date().toISOString(),
+            });
+          }
         }
         break;
       case "token":

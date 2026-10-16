@@ -6,6 +6,45 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.477] — 2026-10-16
+
+### MCP 工具按需加载（方案 A）：启用后不占每轮输入 token
+
+- **背景**（会话实证）：新会话打招呼输入 token —— 不启用 MCP 5028，仅启用
+  Tavily Search 7271，双 MCP 全启用 13136。根因是 MCP 工具全量 schema 注入
+  每一轮请求，工具一多输入 token 线性膨胀，且与业务无关。
+- 方案 A（两级加载）：MCP 工具默认停在**服务器目录**（`mcp_catalog`，BTreeMap
+  保字节序确定），不进模型工具清单；Tier1 只多一段 `<mcp_servers>` 服务器清单行
+  （约百级 token）。模型经 `search_tools` 元工具检索/展开，或直接盲调某 MCP 工具
+  时自动展开，对应服务器的 schema 才在**下一轮**加载。
+- 展开态会话内保持：每服务器每会话最多展开一次，重复展开为 no-op；MCP 刷新
+  （unregister → 重注册）保留展开态标记，已展开工具刷新后仍在可见清单。
+- 输入缓存不破坏：展开走延迟工具池 `late_arrivals` 尾部追加（append-only，
+  前缀字节不变）；`<mcp_servers>` 清单段与展开/装载状态无关，展开前后字节一致；
+  服务器清单由目录自动生成，未来新增 MCP 组件零硬编码。
+- 兜底齐全：`registry.get()` 三重回退（活跃表 → 延迟池 → 目录，盲调不判
+  「不存在」）；InvalidTool/纠错建议覆盖目录工具名；无 MCP 时零额外开销
+  （`search_tools` 不注册、清单段为空）。
+- 回归测试 7 个：registry 4 个（隐藏/展开/尾部追加、section 字节稳定、注销清理、
+  get 回退）+ executor 3 个（`search_tools` 无 MCP 提示、query 检索命中展开一次、
+  `server` 直接展开与未知服务器失败）。
+
+### 「插话」中途指令被模型忽略（根因修复）
+
+- **背景**（会话实证，`C:\Users\CY\.sinocode\sessions` 11:48 起会话）：用户用
+  「插话」插入「息县的两份合并为一份，分别是文化局和旅游发展服务中心报送的。」，
+  LLM 全程未收到也未回应。此前多次修补未果，本次定位到四层根因逐一修复：
+- R-插话-001：GUI 会话的 agent 从未 `set_session_id`，插话队列 key 与 drain 查找
+  key 错配（"default" vs 实际 session_id）→ 队列永远无人消费。现 lib.rs 接线
+  `set_session_id`，`queue_user_steer`/`compress_context` 双侧 key 归一化兜底。
+- R-插话-003：前端 E4 监听器只更新本地状态不真正发消息，且 `deliveredInterjectTextsRef`
+  去重把已入列但未送达的文本挡掉 → 移除该去重、监听器真正 `sendMessage`。
+- R-插话-004：`inject_soft_interrupts` 只改提示词不发流事件，UI 与历史均无痕 →
+  现 emit User 流事件，插话以用户消息身份进入对话流。
+- 气泡合并：`appendEvents` 对 user 事件就地回填 timestamp，与乐观渲染气泡合并
+  而非重复显示。
+- 回归测试 7 个：drain 消费、User 事件、气泡合并等全链路覆盖。
+
 ## [1.0.476] — 2026-10-16
 
 ### 上下文压缩提示文案精简（3 处）
