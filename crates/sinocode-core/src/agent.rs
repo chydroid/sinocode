@@ -14431,7 +14431,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             let _ = self
                 .event_tx
                 .send(AgentStreamEvent::Warning(
-                    "压缩后继续任务：跟随进度摘要继续执行，勿提前结束".to_string(),
+                    "压缩后继续任务".to_string(),
                 ))
                 .await;
             self.messages.push(ChatMessage::user(&reminder));
@@ -15366,8 +15366,11 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
 
         // 强完成信号：明确表示任务级完成（不是单个工具或操作）
         // 这些信号的特点是：表示整个任务/工作完成，而非单个步骤
+        // v1.0.476：补充裸 `<summary>`——模型偶尔把 `<summary-start>` 退化写成
+        // `<summary>`（2026-10-16 08:33 会话实证），同样视为强总结信号。
         let strong_signals = [
             "<summary-start>",
+            "<summary>",
             "## 任务完成",
             "## 总结",
             "## 完成",
@@ -15533,7 +15536,18 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             if msg.role != "user" {
                 continue;
             }
+            // v1.0.476：跳过系统注入的 user 消息。会话实证（2026-10-16 08:33）：
+            // 「压缩后继续任务」提醒（<system-reminder> 开头）携带的确定性进度摘要
+            // 含 todo 文本（P2-1 等），被误当作"用户原始任务清单"编号 → Goal Gate
+            // 覆盖率检查用幽灵编号拦截合法总结 → 反复总结。压缩占位消息同理排除。
             let text = msg.content.as_text();
+            let probe = text.trim_start();
+            if probe.starts_with("<system-reminder>")
+                || probe.starts_with("[历史消息摘要")
+                || probe.starts_with("[已压缩历史摘要")
+            {
+                continue;
+            }
             let chars: Vec<char> = text.chars().collect();
             let mut i = 0;
             while i < chars.len() {
@@ -16114,6 +16128,11 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         let s = s
             .replace("</summary-start>", "")
             .replace("</summary-start", "");
+        // v1.0.476：裸 `<summary>`/`</summary>`（会话实证 2026-10-16 08:33 事件 379/383，
+        // 模型未按提示词用 `<summary-start>` 而是输出了裸 `<summary>` 标签，写入历史后
+        // 重载会话原样显示）。裸标签不承担前端「任务完成卡片」识别职能（那是
+        // `<summary-start>` 的职责），整体剥离；精确匹配不会误伤 `<summary-start>`。
+        let s = s.replace("<summary>", "").replace("</summary>", "");
         // v1.0.136: 一并剥离 JS 内省泄漏/未插值占位符（undefined/NaN/[object Object]/`${...}`）
         let s = Self::strip_js_leak_refs(&s);
         re4.replace_all(&s, "\n\n").to_string()
@@ -16926,6 +16945,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         if Self::detect_task_completion(content_trimmed) {
             // 模型已输出规范总结标签
             let has_strong_summary_tag = content_lower.contains("<summary-start>")
+                || content_lower.contains("<summary>")
                 || content_lower.contains("## 任务完成")
                 || content_lower.contains("## 总结")
                 || content_lower.contains("## 已完成")
@@ -16983,11 +17003,18 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                         "Goal Gate 强信号门控触发（第 {}/{} 次反应）: {}",
                         self.state.goal_gate_react_count, MAX_GOAL_REACT, block_reason
                     );
+                    // v1.0.476：会话实证（2026-10-16 08:33）拦截后模型只补做核验、
+                    // 不更新 todo 状态，下一轮 Gate 读到的仍是旧清单 → 同一原因反复
+                    // 拦截 → 同一份总结输出 2~3 遍。提示里明确要求**先用 todo_write
+                    // 把清单同步成真实状态**，再输出总结，使下一轮检查能通过。
                     let hint = format!(
                         "【Goal Gate v1.0.316 检查】你的总结被拦截，原因：\n{}\n\n\
-                         请回到用户原始任务清单，完成所有未完成的项目后再输出总结。\n\
-                         如果确实有部分项目无法或无需完成，请**明确列出并说明原因**，\n\
-                         然后再输出 `<summary-start>` 总结。",
+                         请按以下顺序处理：\n\
+                         1. 若 todo 清单与实际进度不符（已完成项仍标记 pending/in_progress），\
+                         先调用 todo_write 把每一项同步成真实状态；\n\
+                         2. 回到用户原始任务清单，完成所有未完成的项目；\n\
+                         3. 如果确有部分项目无法或无需完成，请**明确列出并说明原因**；\n\
+                         4. 上述完成后**只输出一次** `<summary-start>` 总结，不要重复输出多份总结。",
                         block_reason
                     );
                     return GoalGateVerdict::NeedsMoreWork(hint);
@@ -17873,6 +17900,12 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         let tail = if c.outcome.success {
             "结果已回填到该次工具调用的结果中，请据此继续，\
              不要用相同的参数重复发起同一个后台任务。"
+        } else if c.timed_out && c.tool_name == "run_subagents_parallel" {
+            // v1.0.476：会话实证（2026-10-16 08:33）「缩小范围重派」被模型理解成
+            // 整批重派，第二批同样超时、结果全部丢失。改为指明已弃批次仍在后台、
+            // 已完成子代理结论可取回，只允许对缺口单独重派。
+            "该批次仍在后台运行，已完成子代理的结论可用 read_tool_result(批次id) 取回；\
+             切勿用相同参数整批重复派发，确有缺口时只对未覆盖的子任务单独重派。"
         } else {
             "该结果同样已回填到该次工具调用的结果中；\
              若这项结论仍然必要，请换一种可行方式重新获取（例如缩小范围重派）。"
@@ -22570,8 +22603,13 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 call_id: call_id.to_string(),
                 tool_name: "run_subagents_parallel".to_string(),
                 label: label.clone(),
-                // 子代理批次允许跑满默认上限（600s），由 Agent 侧总超时兜底
-                max_wait_secs: 0,
+                // v1.0.476：批次等待上限从默认 600s 提升到 1800s（与会话级超时对齐）。
+                // 会话实证（2026-10-16 08:33）：两批深度审查子代理均在 600s 被放弃等待，
+                // 「不再自动回填」的失败文案诱导模型整批重派，第二批同样 600s 超时——
+                // 两批结果全部丢失、父代理白等 10+ 分钟。实际上批次完成时 poll 会回收
+                // 真实结果并按成功回填；1800s 内完成的批次不再产生「超时放弃」中间态。
+                // 收尾等待仍由 hard_cap（≤600s/轮）与 Agent 总超时兜底，不会无限阻塞。
+                max_wait_secs: crate::async_tool::SUBAGENT_BATCH_MAX_WAIT_SECS,
                 // 用于「已完成 k/N」进度文案
                 total: task_count,
                 blocking: true,
@@ -22611,7 +22649,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         .with_async_pending(sinocode_tools::types::AsyncPending {
             task_id: batch_id,
             label,
-            max_wait_secs: 0,
+            max_wait_secs: crate::async_tool::SUBAGENT_BATCH_MAX_WAIT_SECS,
         }))
     }
 

@@ -28,6 +28,14 @@ use tokio::sync::oneshot::error::TryRecvError;
 /// 0 表示不限，此时由本常量兜底，避免收尾阶段无限等待。
 pub const ASYNC_TOOL_MAX_WAIT_SECS: u64 = 600;
 
+/// 并行子代理批次的默认最长等待（秒）。
+///
+/// 深度审查/分析类子代理整批耗时实测常超 600s（2026-10-16 08:33 会话两批均在
+/// 600s 被放弃等待且结果未回填，模型随后整批重派再次超时）。与默认会话级超时
+/// （1800s）对齐后，600s~1800s 间完成的批次可按**成功**正常回填，不再产生
+/// 「超时放弃」中间态；超出部分仍由收尾 hard_cap 与 Agent 总超时兜底。
+pub const SUBAGENT_BATCH_MAX_WAIT_SECS: u64 = 1800;
+
 /// 收尾等待时的轮询间隔。
 ///
 /// 不用 `select_all` 而是定时轮询：任务数很少（通常 1~2 个），轮询开销可忽略，
@@ -413,7 +421,10 @@ impl AsyncToolRegistry {
                     tool_name: t.tool_name,
                     label: t.label.clone(),
                     outcome: AsyncToolOutcome::failure(format!(
-                        "后台任务「{}」已等待 {} 秒仍未完成，放弃等待（任务可能仍在运行，但本次不再自动回填）。",
+                        "后台任务「{}」已等待 {} 秒仍未全部完成，本轮先放弃等待继续其它工作。\
+                         批次仍在后台运行：已完成子代理的结论可随时用 read_tool_result(批次id 或 子代理id) 取回\
+                         （放弃后聚合结果不再自动回填本条工具结果）。\
+                         不要用相同参数整批重复派发；确有缺口时只对未覆盖的子任务缩小范围重派。",
                         t.label,
                         elapsed / 1000
                     ))

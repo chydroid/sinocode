@@ -75,7 +75,13 @@ export function preprocessMarkdown(text: string): string {
 /// 兼容模型在标志前输出引导语（如「前三个阶段已全部完成。下面是项目总结：」）的情况，
 /// 避免总结被误判为普通长消息而折叠。
 export function isTaskSummaryContent(content: string): boolean {
-  return content.includes("<summary-start>") || content.includes("<interrupt-start>");
+  return (
+    content.includes("<summary-start>") ||
+    content.includes("<interrupt-start>") ||
+    // v1.0.476：模型偶尔不按提示词用 <summary-start>，而是输出裸 <summary> 标签
+    // （2026-10-16 08:33 会话实证）。同样视为任务总结，渲染为总结卡片而非普通文本。
+    content.includes("<summary>")
+  );
 }
 
 /// 判断是否为「中断总结」：内容中出现 `<interrupt-start>` 标志即判定为中断。
@@ -88,9 +94,10 @@ export function isInterruptSummaryContent(content: string): boolean {
 /// 引导语为 `<summary-start>` 或 `<interrupt-start>` 之前的文本（如「前三个阶段已全部完成。下面是项目总结：」），
 /// 总结正文为标志之后的 Markdown。无引导语时 leadIn 为空字符串。
 export function splitSummaryContent(content: string): { leadIn: string; body: string } {
-  // 优先查找 <interrupt-start>，如果没有再查找 <summary-start>
+  // 优先查找 <interrupt-start>，其次 <summary-start>，最后裸 <summary>
   const interruptIdx = content.indexOf("<interrupt-start>");
-  const idx = interruptIdx >= 0 ? interruptIdx : content.indexOf("<summary-start>");
+  let idx = interruptIdx >= 0 ? interruptIdx : content.indexOf("<summary-start>");
+  if (idx < 0) idx = content.indexOf("<summary>");
   if (idx < 0) return { leadIn: "", body: content };
   return {
     leadIn: content.slice(0, idx).trim(),
@@ -110,7 +117,10 @@ export function stripSummaryMarkers(content: string): string {
     // 处理所有 summary/interrupt 标签（开始和结束，包括异常的关闭开始标签）
     .replace(/<\/?(?:summary|interrupt)-(?:start|end)\s*>?\s*/g, "")
     // 处理可能的残缺标签（没有 > 结尾的情况）
-    .replace(/<\/?(?:summary|interrupt)-(?:start|end)\s*/g, "");
+    .replace(/<\/?(?:summary|interrupt)-(?:start|end)\s*/g, "")
+    // v1.0.476：裸 <summary>/</summary>（模型把 <summary-start> 退化写成 <summary>）。
+    // 注意正则要求标签名后立即闭合，不会误伤 <summary-start>/<summary-end>。
+    .replace(/<\/?summary\s*>\s*/g, "");
 }
 
 /// 移除总结正文**开头**的「任务完成」标题行（一级/多级 Markdown 标题、加粗、或裸文字行）。

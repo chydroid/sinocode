@@ -148,9 +148,17 @@ export type ChatDisplayItem = (
 function pushCompactionItem(items: ChatDisplayItem[], event: AgentStreamEvent): void {
   const summary = event.summary?.trim() || event.content?.trim() || "";
   const parsed = summary ? parseCompactionSummary(summary) : null;
+  // 压缩已完成后，移除压缩开始时的临时"正在执行上下文压缩，请稍候..."提示，
+  // 该提示仅在压缩进行中展示，压缩摘要卡片出现后不再有意义。
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it.type === "warning" && it.content.startsWith("正在执行上下文压缩")) {
+      items.splice(i, 1);
+    }
+  }
   items.push({
     type: "compaction_summary",
-    header: "上下文已自动压缩（保留任务连续性）",
+    header: "上下文已自动压缩",
     body: parsed?.body || summary || "（无可用的压缩摘要）",
     readFiles: parsed?.readFiles ?? [],
     modifiedFiles: parsed?.modifiedFiles ?? [],
