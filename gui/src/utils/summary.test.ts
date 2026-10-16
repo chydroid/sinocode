@@ -279,6 +279,24 @@ describe("preprocessMarkdown", () => {
     expect(preprocessMarkdown(input)).toBe("| 模块1.核心 | 完成重构 |");
   });
 
+  // v1.0.478：实测事故（2026-10-16 20:26 会话）——模型总结里的表格行省略了首尾 `|`，
+  // 旧 isTableLine 只认「首或尾带 |」，于是「中文.数字」「中文- 」补换行规则把单元格
+  // 拦腰截断，GFM 表格解析失败、原始 `|` 源码外露（用户反馈"表格是乱的/未格式化"）。
+  it("松写表格行（省略首尾 |）不做任何补换行（v1.0.478 表格源码外露修复）", () => {
+    const input = [
+      "名称 | 状态 | 备注",
+      "--- | --- | ---",
+      "功能5.实现 | 模块1、核心 | ✅ 完成",
+      "描述- 补充 | 数据 - 说明 | ✅ 完成",
+    ].join("\n");
+    expect(preprocessMarkdown(input)).toBe(input);
+  });
+
+  it("两列松写表格行同样受保护（v1.0.478）", () => {
+    const input = "功能5.实现 | 已完成";
+    expect(preprocessMarkdown(input)).toBe(input);
+  });
+
   it("代码围栏内的中文序号/黏连列表项不做格式修复（围栏保护）", () => {
     const input = "```text\n1、第一行\n功能5. 测试验证\n中文- 列表\n```";
     expect(preprocessMarkdown(input)).toBe(input);

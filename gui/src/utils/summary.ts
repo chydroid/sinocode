@@ -30,10 +30,21 @@ export function stripTaskStepMarkers(text: string): string {
 function isTableLine(line: string): boolean {
   const t = line.trim();
   if (!t) return false;
+  const pipeCount = t.split("|").length - 1;
   // 数据行：| 单元格 | 单元格 |（允许首尾省略一个 |）
   if ((t.startsWith("|") || t.endsWith("|")) && t.includes("|")) return true;
   // 对齐分隔行：--- | :---: | ---（无 | 时为 hr，不在此列）
   if (/^\|?[\s:|-]*-[\s:|-]*\|/.test(t) || (/^[\s:|-]*-[\s:|-]*$/.test(t) && t.includes("|"))) return true;
+  // v1.0.478：松写表格行——模型常省略首尾 `|`（如 `名称 | 状态 | 备注`）。
+  // 只要含 >=2 个 `|`（>=3 列）即判为表格行；两列松写（`名称 | 状态`）在
+  // 无句子终止标点、无行内代码、各单元格非空且不过长时同样判为表格行。
+  // 若不加此规则，下方的 CJK 补换行/补空格修复会把表格单元格拦腰截断，
+  // 导致 GFM 表格解析失败、原始 `|` 源码外露（用户报告的"表格显示为原始源码"根因）。
+  if (pipeCount >= 2) return true;
+  if (pipeCount === 1 && !/[。！？]/.test(t) && !t.includes("`")) {
+    const cells = t.split("|").map((c) => c.trim());
+    if (cells.length === 2 && cells.every((c) => c.length > 0 && c.length <= 30)) return true;
+  }
   return false;
 }
 

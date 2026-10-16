@@ -182,7 +182,15 @@ export function useAgent() {
       "subagent_progress", "subagent_step",
     ];
     if (contentTypes.includes(ev.type) && !(ev.content || "").trim()) {
-      return;
+      // v1.0.478：`inference_complete` 即使 content 为空也必须放行。
+      // 消费端（chatTransformers 的 inference_complete 分支）会调用 flushAssistant()，
+      // 而 flushAssistant 在「content 为空但 reasoning 非空」时仍会产出仅含思考的
+      // 助手条目——这是工具调用轮次（模型只思考+调工具、不写正文）的常态。
+      // 此前在这里整体丢弃该事件，导致这一轮的思考延迟到下一个 flush 触发点才落盘
+      // （顺序错位、与后续轮次混并），即用户反馈的"很多工具调用之间缺少思考内容"。
+      if (ev.type !== "inference_complete") {
+        return;
+      }
     }
     pendingRef.current.push(ev);
     if (rafRef.current === null) {

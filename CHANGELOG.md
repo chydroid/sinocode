@@ -6,6 +6,73 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.479] — 2026-10-16
+
+### 修复 2026-10-16 20:26 会话暴露的五类问题
+
+- **背景**（会话取证 `~/.sinocode/sessions/session_202610162023136260001.json`）：
+  `<summary-start>` 出现 13 次、`reasoning_content` 15 条、`[tool_call: …]` 文本化渲染
+  1 处、`Start-Sleep` 6 次、`read_tool_result` 轮询 33 次。
+
+#### 1｜`<function=NAME>` 文本工具调用未执行（白烧两轮推理）
+
+- 新增第 7 种解析器 `parse_function_tag_format`（`agent.rs`）：覆盖
+  `<tool_call><function=NAME><parameter=intent>…</parameter></function></tool_call>`
+  这类「XML 参数体 + 无 `invoke` 锚点」的退化输出。此前格式 2 要求 `<tool_call>`
+  内是 JSON、格式 5 要求 `<invoke name=`，六个解析器全部落空 → 分类器判
+  `TextToolCall` → 连发两轮「你提到了要执行的操作，但没有实际调用工具」。
+- 同步放宽 `looks_like_tool_call_anchor` 与 `has_unparsed_tool_call_markers`
+  （新增 `<function=` / `<function name=`），避免只加解析器仍落空时静默收尾。
+
+#### 2｜`[tool_call: <call_name>…]` 原始文本泄露给用户
+
+- `recover_text_wrapped_tool_call` 的早退分支（已有原生 tool_calls 时）此前直接
+  `return 0`，正文原样发前端并写入历史。现改为「只清洗、不解析」：新增
+  `strip_degenerate_tool_call_text`，剥掉 `[tool_call: …]`、`<tool_call>…</tool_call>`、
+  `<call_name>/<arg_name>/<arg_value>` 成对标签，并接入两处 `history_content` 写入点
+  （防止模型下一轮复读自己的垃圾轨迹）。
+
+#### 3｜派发子代理后立即轮询 + `Start-Sleep` 空转
+
+- 跨迭代去重键归一化：由只认 `tool_call_id` 改为 `tool_call_id` **或** `id` 别名
+  （模型改用 `id` 时键永不命中 → 每次放行 → 连续空转）；同一键第 2 次起文案升级为
+  硬指令「请立即结束本轮回复，不要再调用任何工具」。
+- `run_subagents_parallel` 派发占位文案重写：旧文案主动邀请模型「可调用
+  read_tool_result 查询进度」，现改为「明确劝阻立即轮询 + 禁止 Start-Sleep 空转 +
+  仅确需确认进度时才查」。
+- `poll_repeat_state` 改为每用户轮次清空（顺带消除长会话下的无界增长）。
+
+#### 4｜总结重复输出 13 份
+
+- 根因：强总结门控因 todo 清单长期不同步而被反复拦截（上限 `MAX_GOAL_REACT`=12），
+  模型每被拦截一次就重发一份总结。修复：新增 `strong_summary_gate_blocks` 计数器并
+  每用户轮次复位，同一轮次**最多拦截 1 次**（给一次机会同步 todo / 补齐编号），
+  之后强制放行。
+
+#### 5｜工具调用轮次看不到思考 + 表格显示为原始 `|`
+
+- 前端 `useAgent.push` 放行 content 为空的 `inference_complete`——其消费端
+  `flushAssistant()` 才会产出「仅 reasoning」的助手条目（工具调用轮次的常态）；
+  其余空 content 事件仍拦截，避免产生空气泡。
+- 表格渲染（`gui/src/utils/summary.ts`）：`isTableLine` 由「仅首/尾带 `|`」放宽为
+  「含 ≥2 个 `|` 一律原样保留」，两列松写（无句末标点 / 无行内代码）同样保留。
+  修复 CJK 补换行把单元格拦腰截断 → GFM 表格解析失败 → 原始 `|` 源码外露。
+
+### 有意未改（附理由）
+
+- **不做 `sleep` 命令硬拦截**：现有命令守卫无此规则，新增正则易误伤脚本内的合法
+  sleep；改用两处提示硬禁令覆盖。
+- **不采用 `pending_end_turn` 结构性强制收尾**：提示阶梯 + 去重键归一化已从根因
+  消除空转，避免过度设计引入状态机风险。
+- **不动「推理超时自动切换备用模型」**：跨模型切换必然击穿 prompt cache，违反
+  「不得破坏输入缓存命中」硬约束。
+
+### 验证
+
+- `cargo test -p sinocode-core`：2042 + 59 + 13 + 5 全通过（新增 5 个回归用例）；
+- `cargo test -p sinocode-tools`：570 全通过；
+- 前端 `npx tsc --noEmit` 无错、`npx vitest run` 349 通过（新增松写表格用例）。
+
 ## [1.0.478] — 2026-10-16
 
 ### 「工具使用」段改为显式的「调用工具的铁律」清单

@@ -3161,6 +3161,16 @@ pub struct AgentLoop {
     /// 决定收尾时是否自动沉淀摘要。每轮用户消息开始时复位。
     turn_had_tool_call: bool,
 
+    /// 本轮 Goal Gate 已因「强总结信号」拦截过几次（v1.0.478）。
+    ///
+    /// 背景：强总结门控（todo 不一致 / 用户编号覆盖率不足）拦截后，模型会**重发**
+    /// 几乎相同的 `<summary-start>` 总结；若拦截条件依旧成立（如模型始终不更新
+    /// todo 状态），会被反复拦截直到 `MAX_GOAL_REACT`(=12) 才强制放行——实测一次
+    /// 会话输出了 10 份重复总结（用户反馈"总结很啰嗦、重复好几遍"）。
+    /// 修复：同一轮内对强总结信号**最多拦截一次**（给模型一次机会同步 todo/补齐
+    /// 编号），第二次起直接放行，杜绝重复产出。每轮用户消息开始时复位。
+    strong_summary_gate_blocks: u32,
+
     /// 上下文记忆 Checkpoint 管理器（可选，用于上下文压缩时保存/恢复关键信息）
     ///
     /// 与 `checkpoint_callback`（文件系统检查点，用于 rewind）不同，
@@ -3896,6 +3906,7 @@ impl AgentLoop {
             memory_auto_capture: true,
             memory_recall_budget: 1500,
             turn_had_tool_call: false,
+            strong_summary_gate_blocks: 0,
             memory_checkpoint: None,
             cancellation_token,
             session_id: None,
@@ -9521,6 +9532,11 @@ impl AgentLoop {
         // 注入（首轮会被 leading drain 删除、后续轮次击穿历史前缀缓存），统一折叠进
         // 当轮 user 消息文本前缀。
         self.turn_had_tool_call = false;
+        // v1.0.478：新用户轮次开始，复位强总结门控计数与跨迭代轮询去重表。
+        // 去重表按 tool_call_id 记录，跨轮次已无意义（旧批次早已结束），
+        // 一并清空可避免长会话下的无界增长。
+        self.strong_summary_gate_blocks = 0;
+        self.poll_repeat_state.clear();
         let memory_context = self.retrieve_persistent_memory(&user_message).await;
         let retrieved: Vec<String> = memory_context.into_iter().collect();
         let effective_message = Self::fold_retrieved_context(&expanded_message, &retrieved);
@@ -12152,7 +12168,11 @@ impl AgentLoop {
                     // 清洗模型退化输出的空链接引用伪语法（`[](file_path:)` 等）与 U+FFFC，
                     // 仅清洗写入会话历史的消息正文：避免模型在下一轮看到自己的复读轨迹
                     // 而继续模仿（反馈循环），同时保留原始 content 供 Goal Gate 判定。
-                    let history_content = Self::strip_empty_link_refs(&content);
+                    // v1.0.478：一并剥掉「工具调用的文本化渲染」残留（见
+                    // strip_degenerate_tool_call_text），避免无意义片段落进历史。
+                    let history_content = Self::strip_degenerate_tool_call_text(
+                        &Self::strip_empty_link_refs(&content),
+                    );
 
                     let mut assistant_msg = if tool_calls.is_empty() {
                         ChatMessage::assistant(&history_content)
@@ -12617,7 +12637,10 @@ impl AgentLoop {
 
                 // 清洗模型退化输出的空链接引用伪语法与 U+FFFC（见 strip_empty_link_refs 注释），
                 // 仅清洗写入会话历史的消息正文，保留原始 content 供 Goal Gate 判定。
-                let history_content = Self::strip_empty_link_refs(&content);
+                // v1.0.478：一并剥掉「工具调用的文本化渲染」残留。
+                let history_content = Self::strip_degenerate_tool_call_text(
+                    &Self::strip_empty_link_refs(&content),
+                );
 
                 // 将助手响应添加到对话历史
                 let assistant_msg = if tool_calls.is_empty() {
@@ -12775,7 +12798,20 @@ impl AgentLoop {
         content: &mut String,
         tool_calls: &mut Vec<ToolCall>,
     ) -> usize {
-        if !tool_calls.is_empty() || content.is_empty() {
+        // v1.0.478：即使模型已通过原生 channel 给出了 tool_calls，正文里仍可能残留
+        // 同一批调用的「文本化渲染」（实测形状见 strip_degenerate_tool_call_text）。
+        // 旧实现在此直接 return 0，正文原样发给前端/写入历史 → 用户看到
+        // `[tool_call: <call_name>…</call_name> <arg_name>…</arg_name> …]` 这类
+        // 无意义片段。此处改为「只清洗、不解析」：剥掉退化文本，绝不把已有调用
+        // 再解析一遍（避免产生重复调用）。
+        if !tool_calls.is_empty() {
+            let cleaned = Self::strip_degenerate_tool_call_text(content);
+            if &cleaned != content {
+                *content = cleaned;
+            }
+            return 0;
+        }
+        if content.is_empty() {
             return 0;
         }
 
@@ -12836,6 +12872,22 @@ impl AgentLoop {
         // 最终回复，任务带着一个从未执行的命令「假完成」。此处补齐专用解析器。
         if recovered.is_empty() {
             if let Some(recovery) = Self::parse_tool_use_format(&cleaned_content) {
+                recovered.extend(recovery.calls);
+                cleaned_content = recovery.cleaned_text;
+            }
+        }
+
+        // 格式7: `<function=NAME>` / `<function name="NAME">` + `<parameter=K>V</parameter>`
+        //
+        // v1.0.478：实测事故——模型把 run_subagents_parallel 调用写成
+        // `<tool_call><function=NAME><parameter=intent>…</parameter><parameter=tasks>[…]
+        // </parameter></function></tool_call>`。格式2 要求 `<tool_call>` 内是 JSON
+        // （此块内是 XML 体 → 解析失败），格式5 要求 `<invoke name=` 锚点（此处是
+        // `<function=`），导致前六个解析器全部落空 → 分类器判 TextToolCall →
+        // 连发两轮「你提到了要执行的操作，但没有实际调用工具」，白白烧掉两轮推理。
+        // 此处补齐专用解析器。
+        if recovered.is_empty() {
+            if let Some(recovery) = Self::parse_function_tag_format(&cleaned_content) {
                 recovered.extend(recovery.calls);
                 cleaned_content = recovery.cleaned_text;
             }
@@ -12976,6 +13028,120 @@ impl AgentLoop {
         cleaned = cleaned.replace(&fence, "");
 
         info!("<tool_use> 文本块解析成功：{} 个调用", calls.len());
+        Some(ToolCallRecovery {
+            calls,
+            cleaned_text: cleaned.trim().to_string(),
+        })
+    }
+
+    /// 解析 `<function=NAME>` / `<function name="NAME">` + `<parameter=K>V</parameter>` 格式
+    ///
+    /// v1.0.478。实测退化形状（DeepSeek-V4.1-Flash，事故会话 [49]）：
+    /// ```text
+    /// <tool_call><function=run_subagents_parallel>
+    /// <parameter=intent>…</parameter>
+    /// <parameter=tasks>[{…}]</parameter>
+    /// </function></tool_call>
+    /// ```
+    /// 特征：
+    /// 1. 调用名写在 `<function=NAME>`（无引号）或 `<function name="NAME">` 开标签里；
+    /// 2. 参数写成 `<parameter=K>V</parameter>` 或 `<parameter name="K">V</parameter>`；
+    /// 3. 外层可能再套一层 `<tool_call>`（本解析器负责顺带清理）。
+    fn parse_function_tag_format(text: &str) -> Option<ToolCallRecovery> {
+        // 开标签：兼容 `<function=NAME>`、`<function name="NAME">`、`<function name=NAME>`
+        static OPEN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r#"<function(?:\s*name\s*=\s*"?([^"\s>]+)"?|\s*=\s*"?([^"\s>]+)"?)\s*>"#,
+            )
+            .expect("OPEN_RE 模式为编译期常量，必须合法")
+        });
+        // 参数：兼容 `<parameter name="K">V</parameter>`、`<parameter=K>V</parameter>`
+        static PARAM_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r#"(?s)<parameter(?:\s*name\s*=\s*"([^"]+)"|\s*=\s*"?([^"\s>]+)"?)[^>]*>(.*?)</parameter>"#,
+            )
+            .expect("PARAM_RE 模式为编译期常量，必须合法")
+        });
+
+        let opens: Vec<(usize, usize, String)> = OPEN_RE
+            .captures_iter(text)
+            .filter_map(|cap| {
+                let m = cap.get(0)?;
+                let name = cap.get(1).or_else(|| cap.get(2))?.as_str().to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                Some((m.start(), m.end(), name))
+            })
+            .collect();
+        if opens.is_empty() {
+            return None;
+        }
+
+        const CLOSE: &str = "</function>";
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut consumed: Vec<(usize, usize)> = Vec::new();
+
+        for (idx, (open_start, body_start, name)) in opens.iter().enumerate() {
+            // 本块正文上界：下一个 `<function` 起点（防贪婪吞并后续调用）或文本末尾
+            let next_boundary = opens.get(idx + 1).map(|(s, _, _)| *s).unwrap_or(text.len());
+            let close_rel = text[*body_start..next_boundary]
+                .find(CLOSE)
+                .map(|p| p + *body_start);
+            let body_end = close_rel.unwrap_or(next_boundary);
+            let block_end = close_rel.map(|p| p + CLOSE.len()).unwrap_or(next_boundary);
+
+            let mut args = serde_json::Map::new();
+            for p in PARAM_RE.captures_iter(&text[*body_start..body_end]) {
+                let pname = match (p.get(1), p.get(2)) {
+                    (Some(g), _) => g.as_str().to_string(),
+                    (None, Some(g)) => g.as_str().to_string(),
+                    (None, None) => continue,
+                };
+                let raw = p
+                    .get(3)
+                    .map(|m| m.as_str().trim().to_string())
+                    .unwrap_or_default();
+                let value = serde_json::from_str::<serde_json::Value>(&raw)
+                    .unwrap_or(serde_json::Value::String(raw));
+                args.insert(pname, value);
+            }
+
+            consumed.push((*open_start, block_end));
+            calls.push(ToolCall {
+                id: format!("function_tag_{}", uuid::Uuid::new_v4().as_simple()),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: name.clone(),
+                    arguments: serde_json::Value::Object(args).to_string(),
+                },
+            });
+        }
+
+        if calls.is_empty() {
+            return None;
+        }
+
+        // 清理已消费区间，并顺带剥离外层可能残留的 `<tool_call>` 包裹标签
+        let mut cleaned = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        for (s, e) in consumed {
+            if s > cursor {
+                cleaned.push_str(&text[cursor..s]);
+            }
+            cursor = cursor.max(e);
+        }
+        if cursor < text.len() {
+            cleaned.push_str(&text[cursor..]);
+        }
+        for tag in ["<tool_call>", "</tool_call>", "</function>"] {
+            cleaned = cleaned.replace(tag, "");
+        }
+
+        info!(
+            "<function=…> 文本块解析成功：{} 个调用（function 标签格式）",
+            calls.len()
+        );
         Some(ToolCallRecovery {
             calls,
             cleaned_text: cleaned.trim().to_string(),
@@ -13404,7 +13570,7 @@ impl AgentLoop {
     /// 若内容含这些标记却最终 `tool_calls` 为空，说明模型与框架之间的工具调用
     /// 协议出现了漂移——这正是「任务莫名停止、且日志无痕」的根因所在。
 fn has_unparsed_tool_call_markers(content: &str) -> bool {
-    const MARKERS: [&str; 11] = [
+    const MARKERS: [&str; 13] = [
         "<function_calls>",
         "</function_calls>",
         "<invoke",
@@ -13421,9 +13587,10 @@ fn has_unparsed_tool_call_markers(content: &str) -> bool {
         // 此前五种解析器与标记表均未覆盖该形状，导致「工具调用被原样当文本输出 →
         // 分类器判 Final → 任务假完成」。补充标记与专用解析器（见 parse_tool_use_format）。
         "<tool_use>",
-        // v1.0.467：工具调用参数 XML 体（<parameter> 开标签 + <\/parameter> 闭合配对）。
-        // 部分模型把调用写成裸 <function=xxx> 开标签 + <parameter> 参数体，但缺少
-        // <\/function> 闭合标记（实测样本：
+        // v1.0.478：`<function=NAME>` / `<function name="NAME">` 退化开标签
+        // （实测：`<tool_call><function=run_subagents_parallel><parameter=intent>…`）。
+        "<function=",
+        "<function name=",
     ];
     MARKERS.iter().any(|m| content.contains(m))
 }
@@ -13437,6 +13604,24 @@ fn has_unparsed_tool_call_markers(content: &str) -> bool {
 fn looks_like_tool_call_anchor(content: &str) -> bool {
     // `to=functions.` 是协议前缀，自然语言正文里不会出现，可直接判定
     if content.contains("to=functions.") {
+        return true;
+    }
+
+    // v1.0.478：`<function=NAME>` / `<function name="NAME">` + 参数体的退化形状
+    // （实测：`<tool_call><function=run_subagents_parallel><parameter=intent>…`）。
+    // 要求同时出现 function 开标签与参数/闭标签，避免把「讲解 XML 语法」误判成调用。
+    static RE_FUNCTION_TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"<function(?:\s*name\s*=\s*"?[^"\s>]+"?|\s*=\s*"?[^"\s>]+"?)\s*>"#)
+            .expect("RE_FUNCTION_TAG 模式为编译期常量，必须合法")
+    });
+    if RE_FUNCTION_TAG.is_match(content)
+        && (content.contains("<parameter") || content.contains("</function"))
+    {
+        warn!(
+            "响应含 <function=…> 文本块（退化的工具调用输出），判为需重试而非最终回复；\
+             content 前 120 字符：{:?}",
+            content.chars().take(120).collect::<String>()
+        );
         return true;
     }
 
@@ -16137,6 +16322,79 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         out
     }
 
+    /// 清洗模型输出里「工具调用的文本化渲染」残留（只删除，不解析）
+    ///
+    /// v1.0.478。实测事故（会话 session_202610162023136260001，iter=49）：模型在
+    /// 原生 tool_calls 之外，又把同一批调用以文本形式渲染了一遍：
+    /// ```text
+    /// [tool_call: <call_name>read_tool_result</call_name> <arg_name>tool_call_id</arg_name>
+    ///  <arg_value>7ea97518-…</arg_value> <arg_name>page_size</arg_name> <arg_value>20000</arg_value>]
+    /// ```
+    /// 这种片段对用户毫无意义（且会被当作正文发给前端/写入历史），必须在
+    /// 写历史/发前端之前剥掉。注意：此处**只清洗不解析**——调用已由结构化的
+    /// tool_calls 承载，重复解析只会产生重复调用。
+    fn strip_degenerate_tool_call_text(content: &str) -> String {
+        // 快速返回：绝大多数正文不含这些标记，避免无谓的正则开销。
+        if !content.contains("tool_call")
+            && !content.contains("<call_name>")
+            && !content.contains("<arg_name>")
+            && !content.contains("<arg_value>")
+        {
+            return content.to_string();
+        }
+
+        // 方括号渲染块 `[tool_call: … ]`（实测形状，多以单行呈现）
+        static RE_BRACKET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?s)\[tool_call:.*?\]")
+                .expect("RE_BRACKET 模式为编译期常量，必须合法")
+        });
+        // 流中断截断留下的未闭合方括号块 `[tool_call: …`（无 `]`，吃到行尾）
+        static RE_BRACKET_OPEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\[tool_call:[^\n]*")
+                .expect("RE_BRACKET_OPEN 模式为编译期常量，必须合法")
+        });
+        // `<tool_call> … </tool_call>` 文本块
+        static RE_BLOCK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?s)<tool_call>.*?</tool_call>")
+                .expect("RE_BLOCK 模式为编译期常量，必须合法")
+        });
+        // 参数渲染标签成对出现：<call_name>…</call_name> 等
+        // 注意：Rust 的 regex 不支持反向引用（\1），故按标签名逐个构造。
+        static RE_TAG_PAIRS: std::sync::LazyLock<[regex::Regex; 3]> =
+            std::sync::LazyLock::new(|| {
+                [
+                    regex::Regex::new(r"(?s)<call_name>.*?</call_name>")
+                        .expect("RE_TAG_PAIRS[0] 模式为编译期常量，必须合法"),
+                    regex::Regex::new(r"(?s)<arg_name>.*?</arg_name>")
+                        .expect("RE_TAG_PAIRS[1] 模式为编译期常量，必须合法"),
+                    regex::Regex::new(r"(?s)<arg_value>.*?</arg_value>")
+                        .expect("RE_TAG_PAIRS[2] 模式为编译期常量，必须合法"),
+                ]
+            });
+        // 带属性的 <tool_call …>
+        static RE_TAG_OPEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"<tool_call\b[^>]*>")
+                .expect("RE_TAG_OPEN 模式为编译期常量，必须合法")
+        });
+
+        let mut out = RE_BRACKET.replace_all(content, "").to_string();
+        out = RE_BRACKET_OPEN.replace_all(&out, "").to_string();
+        out = RE_BLOCK.replace_all(&out, "").to_string();
+        for re in RE_TAG_PAIRS.iter() {
+            out = re.replace_all(&out, "").to_string();
+        }
+        out = RE_TAG_OPEN.replace_all(&out, "").to_string();
+        // 残余的单独闭标签/不成对标签
+        for tag in ["</tool_call>", "</call_name>", "</arg_name>", "</arg_value>"] {
+            out = out.replace(tag, "");
+        }
+        // 压缩被清空行留下的连续空行
+        let out = regex::Regex::new(r"\n{3,}")
+            .map(|re| re.replace_all(&out, "\n\n").to_string())
+            .unwrap_or(out);
+        out.trim().to_string()
+    }
+
     fn strip_empty_link_refs(content: &str) -> String {
         // re1 使用 fancy-regex（支持 lookahead）：content 组合引用可能含 `)`（HTML 属性），
         // 需匹配到 `)` 后跟换行/行尾/下一个引用为止。`(?!\n\s*<)` 排除多行 HTML 内容中
@@ -17057,7 +17315,24 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                     }
                 }
 
+                // ── v1.0.478：同一用户轮次内，强总结信号最多拦截一次 ──
+                // 实测（2026-10-16 20:26 会话，session_202610162023136260001）：todo
+                // 清单长期不同步时，拦截后模型重发的总结因同一原因再次被拦，反复
+                // 拦截直到 MAX_GOAL_REACT(=12)，一次会话输出了 10 份近乎相同的总结
+                // （用户反馈"总结很啰嗦、重复好几遍"）。
+                // 修复：给模型**一次**机会（同步 todo / 补齐编号）后即放行；重复拦截
+                // 只会让模型复读同一份总结，无法带来新信息。
+                if should_block && self.strong_summary_gate_blocks >= 1 {
+                    warn!(
+                        "Goal Gate 强信号门控本次用户轮次已拦截 {} 次，强制放行以避免重复总结；\
+                         未消除的原因: {}",
+                        self.strong_summary_gate_blocks, block_reason
+                    );
+                    return GoalGateVerdict::Completed;
+                }
+
                 if should_block {
+                    self.strong_summary_gate_blocks += 1;
                     self.state.goal_gate_react_count += 1;
                     warn!(
                         "Goal Gate 强信号门控触发（第 {}/{} 次反应）: {}",
@@ -18308,7 +18583,13 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 if let (true, "read_tool_result", Some(pid)) = (
                     exec_result.success,
                     tool_name,
-                    args.get("tool_call_id").and_then(|v| v.as_str()),
+                    // v1.0.478：查询键归一化。executor 支持 `id` 别名（见
+                    // execute_read_tool_result 的 v1.0.445 注释），模型可能用
+                    // `id` 或 `tool_call_id` 轮询同一批次；此前只认 `tool_call_id`，
+                    // 导致键永不命中 → 每次都放行 → 父代理连续多轮空转等待。
+                    args.get("tool_call_id")
+                        .or_else(|| args.get("id"))
+                        .and_then(|v| v.as_str()),
                 ) {
                     let fingerprint = Self::tool_result_fingerprint(
                         &Self::normalize_poll_volatile(&result_content),
@@ -18323,13 +18604,28 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                     self.poll_repeat_state
                         .insert(pid.to_string(), (fingerprint, count));
                     if repeat.is_some() {
-                        result_content = format!(
-                            "[重复轮询已抑制: 返回内容与上一次读取完全一致（同一 tool_call_id \
-                             已被读取第 {} 次）。不要在本轮或后续迭代里继续轮询它；请转去处理\
-                             其它可独立推进的工作，待其内容发生实质变化（任务完成 / 有新输出）\
-                             后再读取]",
-                            count
-                        );
+                        // v1.0.478：第 2 次起把文案升级为硬指令。实测父代理会连续
+                        // 33 次轮询同一批次的占位结果（每次内容逐字一致），仅靠
+                        // 「请不要继续轮询」的软提示收效甚微；这里明确要求立即结束
+                        // 本轮回复，让 run 的 Responding 分支去阻塞等待后台批次。
+                        result_content = if count >= 2 {
+                            format!(
+                                "[重复轮询已抑制: 该结果（同一 tool_call_id={}）已在第 1 次读取时\
+                                 完整返回，本内容与上次逐字一致（第 {} 次读取）。后台批次仍在运行，\
+                                 继续轮询只会浪费轮次且拿不到新信息。**请立即结束本轮回复，不要再\
+                                 调用任何工具**；等待后台任务自行完成后，系统会带着结果重新进入\
+                                 推理。]",
+                                pid, count
+                            )
+                        } else {
+                            format!(
+                                "[重复轮询已抑制: 返回内容与上一次读取完全一致（同一 tool_call_id \
+                                 已被读取第 {} 次）。不要在本轮或后续迭代里继续轮询它；请转去处理\
+                                 其它可独立推进的工作，待其内容发生实质变化（任务完成 / 有新输出）\
+                                 后再读取]",
+                                count
+                            )
+                        };
                         poll_suppressed = true;
                     }
                 }
@@ -22682,22 +22978,26 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             ),
         );
 
-        // v1.0.462：批次 UUID 现在是 read_tool_result 的**合法查询键**。
+        // v1.0.478：文案改为**明确劝阻立即轮询**。
         //
-        // 【会话实证】v1.0.457 曾把这里写成「批次 UUID 不是可读键、不要轮询」，
-        // 但等待窗口（实测 2~5 分钟）内模型的查进度需求是真实存在的，堵死通道
-        // 只会让它反复猜测各种 id（20:24 后会话 4 起工具失败同源）。
-        // 现在改为**提供合法通道并明确告知用法**：运行中查得 k/N 进度与已完成
-        // 子代理的取回 id，完成后查得聚合结果；同时仍提示优先去做独立工作。
+        // 【会话实证 2026-10-16 20:26】旧文案在告知「可调用 read_tool_result 查进度」
+        // 的同时，只把「去做独立工作」作为弱建议，结果父代理派发后**立刻**开查，
+        // 同一批次占位进度被连续轮询 33 次（每次内容逐字一致），并用 Start-Sleep
+        // 反复等待，白烧大量轮次与 token。子代理通常需要数分钟才出结果，派发后立即
+        // 查询只能拿到「运行中」占位。
+        // 现在把「立即结束本轮回复、等自动回填」作为唯一主指令；read_tool_result
+        // 仍作为合法查询通道保留（避免模型猜 id），但降级为「确需确认进度时」的备选。
         let placeholder = format!(
             "已派出 {} 个子代理并行执行（批次 {}）。\n\
-             它们正在后台运行，结果会在全部完成后**自动回填到本条工具结果**，\
-             你不需要轮询，也不要用相同参数重复派发同一批任务。\n\
-             若确需确认进度，可调用 read_tool_result(tool_call_id=\"{}\")：\
-             运行中返回「已完成 k/N」与每个子代理状态（已完成者可立即按其 id 取回完整结论），\
-             全部完成后则直接返回聚合结果。\n\
-             现在优先继续推进不依赖这些结论的工作（阅读已有文件、规划方案、\
-             处理其它独立子任务）；没有可并行推进的事时再查询或等待即可。",
+             它们正在后台运行，**全部完成后结果会自动回填到本条工具结果**，并自动恢复你的工作流。\n\
+             【请立即结束本轮回复，不要马上调用 read_tool_result 查询】——子代理通常需要数分钟\
+             才出结果，现在查询只会拿到「运行中 k/N」的占位进度，拿不到任何结论，还会白白浪费\
+             轮次与 token。也禁止用 Start-Sleep 等方式空转等待。\n\
+             （仅当你确需确认进度时——例如已经过去较久，或想先取回某个已完成子代理的结论——\
+             才调用 read_tool_result(tool_call_id=\"{}\")：运行中返回「已完成 k/N」与每个子代理\
+             状态，全部完成后直接返回聚合结果。请勿猜测其它 id。）\n\
+             若本轮还有不依赖这些结论的独立工作（阅读已有文件、规划方案），可继续推进；\
+             没有时直接结束本轮回复即可。",
             task_count, batch_id, batch_id
         );
 
@@ -27042,6 +27342,30 @@ mod tests {
         let r4 = tool_results_of(&agent, &tc4.id);
         assert!(r4[0].contains("全部完成"), "进度变化后应放行: {}", r4[0]);
         assert!(!r4[0].contains("重复轮询已抑制"), "不得误抑制新内容");
+
+        // 第 5 次读取：模型改用 `id` 别名键（v1.0.478 修复的漏网场景）——内容与上次
+        // 逐字等价（仅运行秒数不同）时，必须与 `tool_call_id` 共用同一条去重记录并抑制。
+        // 旧实现只认 `tool_call_id`，键永不命中 → 每次都放行 → 父代理连续空转等待
+        // （会话实证 33 次轮询）。
+        let tc5 = ToolCall {
+            id: "call_poll_5".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "read_tool_result".to_string(),
+                arguments: "{\"id\":\"batch-1\"}".to_string(),
+            },
+        };
+        let args5: serde_json::Value =
+            serde_json::from_str(&tc5.function.arguments).unwrap();
+        agent
+            .finalize_tool_call(&tc5, &args5, ok(&batch_progress("59", "3/3（全部完成）")))
+            .await;
+        let r5 = tool_results_of(&agent, &tc5.id);
+        assert!(
+            r5[0].contains("重复轮询已抑制"),
+            "改用 id 别名键也必须命中同一去重记录: {}",
+            r5[0]
+        );
     }
 
     /// v1.0.464：`normalize_poll_volatile` 只吞掉批次进度的运行秒数，
@@ -32924,6 +33248,99 @@ mod tests {
         assert_eq!(recovered, 0);
         assert!(tool_calls.is_empty());
         assert_eq!(content, "任务已完成。我修复了3 个编译错误，并补充了单元测试。");
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // 事故样本 2026-10-16 20:26 会话 session_202610162023136260001（模型
+    // DeepSeek-V4.1-Flash）：模型把 run_subagents_parallel 调用写成
+    // `<tool_call><function=NAME><parameter=intent>…</parameter>…</function></tool_call>`。
+    // 修复前：前六个解析器全部落空（格式2 要求 <tool_call> 内是 JSON 体、
+    // 格式5 要求 <invoke name= 锚点），分类器判 TextToolCall → 连发两轮
+    // 「你提到了要执行的操作，但没有实际调用工具」，白白烧掉两轮推理。
+    // ────────────────────────────────────────────────────────────────────
+    const REPRO_FUNCTION_TAG_CALL: &str = "<tool_call><function=run_subagents_parallel><parameter=intent>并行检查前后端关键文件</parameter><parameter=tasks>[{\"description\":\"A\",\"prompt\":\"检查A\",\"agent_type\":\"explore\"}]</parameter></function></tool_call>";
+
+    #[test]
+    fn repro_function_tag_tool_call_is_recovered() {
+        let mut content = REPRO_FUNCTION_TAG_CALL.to_string();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+
+        let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
+
+        assert_eq!(recovered, 1, "<function=…> 应被恢复为 1 个工具调用");
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_calls[0].function.name, "run_subagents_parallel");
+
+        let args: serde_json::Value =
+            serde_json::from_str(&tool_calls[0].function.arguments).expect("arguments 必须是合法 JSON");
+        assert!(
+            args["intent"].is_string(),
+            "intent 应解析为字符串，实际: {}",
+            args["intent"]
+        );
+        assert!(args["tasks"].is_array(), "tasks 应解析为数组，实际: {}", args["tasks"]);
+
+        // 正文必须被彻底剥离（含外层 <tool_call> 包裹）
+        assert!(!content.contains("<tool_call"), "残留 <tool_call: {}", content);
+        assert!(!content.contains("<function"), "残留 <function: {}", content);
+        assert!(!content.contains("<parameter"), "残留 <parameter: {}", content);
+        assert!(content.trim().is_empty(), "整块应被完全消费，实际残留: {:?}", content);
+
+        // 双保险：即使解析器再度失手，分类器锚点也必须命中（避免静默收尾/白烧轮次）
+        assert!(AgentLoop::looks_like_tool_call_anchor(REPRO_FUNCTION_TAG_CALL));
+        assert!(AgentLoop::has_unparsed_tool_call_markers(REPRO_FUNCTION_TAG_CALL));
+    }
+
+    #[test]
+    fn repro_function_tag_name_attr_variant_is_recovered() {
+        // 带引号 name= 变体同样必须解析
+        let mut content =
+            "<function name=\"read_file\"><parameter name=\"file_path\">src/main.rs</parameter></function>"
+                .to_string();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
+        assert_eq!(recovered, 1);
+        assert_eq!(tool_calls[0].function.name, "read_file");
+        let args: serde_json::Value = serde_json::from_str(&tool_calls[0].function.arguments).unwrap();
+        assert_eq!(args["file_path"], "src/main.rs");
+    }
+
+    #[test]
+    fn strip_degenerate_tool_call_text_removes_bracket_rendering() {
+        // 实测事故原文（iter=49）：整行文本化渲染必须被清空
+        let leaked = "[tool_call: <call_name>read_tool_result</call_name> <arg_name>tool_call_id</arg_name> <arg_value>7ea97518-3473-4594-878e-7c17452a173f</arg_value> <arg_name>page_size</arg_name> <arg_value>20000</arg_value>]";
+        let cleaned = AgentLoop::strip_degenerate_tool_call_text(leaked);
+        assert!(cleaned.is_empty(), "整行渲染应被清空，实际: {:?}", cleaned);
+
+        // 正文 + 残留渲染混合时只剥渲染，正常正文必须保留
+        let mixed = format!("正在并行调查。\n{leaked}\n后续继续。");
+        let cleaned = AgentLoop::strip_degenerate_tool_call_text(&mixed);
+        assert!(cleaned.contains("正在并行调查。"), "正常正文必须保留: {:?}", cleaned);
+        assert!(cleaned.contains("后续继续。"), "正常正文必须保留: {:?}", cleaned);
+        assert!(!cleaned.contains("<call_name>"), "不应残留渲染标签: {:?}", cleaned);
+
+        // 正常正文不得被改写（防止过度清洗引入新 bug）
+        let plain = "任务已完成，构建产物在 target 目录。";
+        assert_eq!(AgentLoop::strip_degenerate_tool_call_text(plain), plain);
+    }
+
+    #[test]
+    fn repro_native_tool_calls_with_textual_rendering_gets_cleaned() {
+        // 同时存在原生 tool_calls 与文本化渲染：早退分支必须「只清洗不解析」
+        let leaked = "[tool_call: <call_name>read_tool_result</call_name> <arg_name>tool_call_id</arg_name> <arg_value>abc</arg_value>]";
+        let mut content = leaked.to_string();
+        let mut tool_calls = vec![ToolCall {
+            id: "native_1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "read_tool_result".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }];
+        let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
+        assert_eq!(recovered, 0, "已有原生调用时不得重复解析");
+        assert_eq!(tool_calls.len(), 1, "不得新增调用");
+        assert!(content.is_empty(), "文本化渲染必须被清洗，实际: {:?}", content);
     }
 
     // ══════════════════════════════════════════════════════════════════════
