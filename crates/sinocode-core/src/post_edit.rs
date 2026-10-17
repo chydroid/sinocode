@@ -17,6 +17,61 @@ use std::path::Path;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+/// lint 超时。Rust workspace 的首次 clippy 常需数分钟，60s 会让稍大的项目必然超时，
+/// 使 auto_lint 开关在用户看来"打开了却没反应"。
+const LINT_TIMEOUT: Duration = Duration::from_secs(300);
+/// 测试超时。全量 `cargo test` 在中等规模仓库上经常超过 2 分钟。
+const TEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// 格式化超时（单个文件）。
+const FORMAT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 命令执行失败的原因。
+///
+/// 旧实现用 `Err(String)` 同时表示"启动失败"和"执行超时"，调用方只能统一提示
+/// "请确认工具已安装"——超时会在反馈里被误报为未安装，误导 Agent 反复要求
+/// 用户装工具。拆分后调用方才能给出准确措辞。
+#[derive(Debug)]
+enum RunCommandError {
+    Spawn {
+        program: String,
+        source: std::io::Error,
+    },
+    Wait {
+        program: String,
+        source: std::io::Error,
+    },
+    Timeout {
+        program: String,
+        timeout: Duration,
+    },
+}
+
+impl RunCommandError {
+    /// 是否属于"命令无法启动"（通常是未安装 / 不在 PATH）
+    fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Spawn { .. })
+    }
+}
+
+impl std::fmt::Display for RunCommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spawn { program, source } => {
+                write!(f, "无法启动命令 '{}': {}", program, source)
+            }
+            Self::Wait { program, source } => {
+                write!(f, "等待命令 '{}' 结束失败: {}", program, source)
+            }
+            Self::Timeout { program, timeout } => write!(
+                f,
+                "命令 '{}' 在 {} 秒内未完成，已终止",
+                program,
+                timeout.as_secs()
+            ),
+        }
+    }
+}
+
 /// 编辑后检查结果
 #[derive(Debug, Clone)]
 pub struct PostEditResult {
@@ -167,11 +222,11 @@ pub fn detect_language_from_file(file_path: &str) -> Option<&'static str> {
 
 /// 运行 lint 检查
 ///
-/// 根据项目类型选择对应的 linter：
-/// - Rust: cargo fmt --check + cargo clippy
+/// 根据项目类型选择对应的 linter（只检查，不自动改代码）：
+/// - Rust: cargo clippy -- -D warnings
 /// - Python: ruff check
-/// - JS/TS: npx eslint
-/// - Go: gofmt -l + go vet
+/// - JS/TS: npx --no-install eslint
+/// - Go: go vet ./...
 pub async fn run_lint(working_dir: &Path, _edited_file: &str) -> PostEditResult {
     let project_type = detect_project_type(working_dir);
     debug!("运行 lint 检查，项目类型: {:?}", project_type);
@@ -187,7 +242,16 @@ pub async fn run_lint(working_dir: &Path, _edited_file: &str) -> PostEditResult 
             ],
         ),
         ProjectType::Python => ("ruff", vec!["check".to_string(), ".".to_string()]),
-        ProjectType::JavaScript => ("npx", vec!["eslint".to_string(), ".".to_string()]),
+        // --no-install：npx 默认会在包缺失时交互式询问是否安装（CI/无 TTY 下会挂起），
+        // 也可能在用户不知情时把包装进缓存。自动检查只应使用项目已有的 eslint。
+        ProjectType::JavaScript => (
+            "npx",
+            vec![
+                "--no-install".to_string(),
+                "eslint".to_string(),
+                ".".to_string(),
+            ],
+        ),
         ProjectType::Go => ("go", vec!["vet".to_string(), "./...".to_string()]),
         ProjectType::Unknown => {
             info!("未知项目类型，跳过 lint 检查");
@@ -202,24 +266,35 @@ pub async fn run_lint(working_dir: &Path, _edited_file: &str) -> PostEditResult 
         }
     };
 
-    match run_command(program, &args, working_dir, Duration::from_secs(60)).await {
+    match run_command(program, &args, working_dir, LINT_TIMEOUT).await {
         Ok((exit_code, stdout, stderr)) => {
             if exit_code == 0 {
                 PostEditResult::lint_passed()
             } else {
                 let combined = format!("{}\n{}", stdout, stderr);
-                let error_count = count_errors(&combined);
-                PostEditResult::lint_failed(combined, error_count)
+                // Windows 上 JS 工具经由 cmd /C 解析，未安装时 spawn 本身会成功，
+                // 只能从 cmd 的输出判断"工具不存在"，否则会被误报为代码缺陷。
+                if looks_like_tool_unavailable(&combined) {
+                    warn!("lint 工具不可用: {}", combined.trim());
+                    PostEditResult::lint_skipped(format!(
+                        "lint 工具不可用（不是代码错误）：{}",
+                        combined.trim()
+                    ))
+                } else {
+                    let error_count = count_errors(&combined);
+                    PostEditResult::lint_failed(combined, error_count)
+                }
             }
         }
         Err(e) => {
             warn!("lint 命令执行失败: {}", e);
-            // Bug High 修复：linter 不可用（如 ruff/eslint 未安装）不应误报为"lint 通过"，
-            // 改为 lint_skipped 并附带原因，让 Agent 提示用户安装 linter
-            PostEditResult::lint_skipped(format!(
-                "lint 命令 '{}' 执行失败: {}（请确认 linter 已安装）",
-                program, e
-            ))
+            // linter 不可用或超时都不应误报为"lint 通过"，也不能一律说成"未安装"。
+            let hint = if e.is_unavailable() {
+                "（请确认 linter 已安装并在 PATH 中）"
+            } else {
+                "（不是代码错误，可手动运行 lint 复核）"
+            };
+            PostEditResult::lint_skipped(format!("自动 lint 未完成：{}{}", e, hint))
         }
     }
 }
@@ -251,67 +326,189 @@ pub async fn run_tests(working_dir: &Path) -> PostEditResult {
         }
     };
 
-    match run_command(program, &args, working_dir, Duration::from_secs(120)).await {
+    match run_command(program, &args, working_dir, TEST_TIMEOUT).await {
         Ok((exit_code, stdout, stderr)) => {
             if exit_code == 0 {
                 PostEditResult::test_passed()
             } else {
                 let combined = format!("{}\n{}", stdout, stderr);
-                let error_count = count_test_failures(&combined, &project_type);
-                PostEditResult::test_failed(combined, error_count)
+                if looks_like_tool_unavailable(&combined) {
+                    warn!("测试工具不可用: {}", combined.trim());
+                    PostEditResult::test_skipped(format!(
+                        "测试工具不可用（不是代码错误）：{}",
+                        combined.trim()
+                    ))
+                } else {
+                    let error_count = count_test_failures(&combined, &project_type);
+                    PostEditResult::test_failed(combined, error_count)
+                }
             }
         }
         Err(e) => {
             warn!("测试命令执行失败: {}", e);
-            // Bug C2 修复：测试命令不可用（如 pytest 未安装）不应误报为"测试通过"，
-            // 应明确告知 Agent 测试被跳过及原因，让 Agent 提示用户安装或更换测试方式
-            PostEditResult::test_skipped(format!(
-                "测试命令 '{}' 执行失败: {}（请确认测试工具已安装）",
-                program, e
-            ))
+            // 测试命令不可用 / 超时都不应误报为"测试通过"；措辞区分原因，
+            // 避免把超时说成"未安装"。
+            let hint = if e.is_unavailable() {
+                "（请确认测试工具已安装并在 PATH 中）"
+            } else {
+                "（不是代码错误，可手动运行测试复核）"
+            };
+            PostEditResult::test_skipped(format!("自动测试未完成：{}{}", e, hint))
         }
     }
 }
 
 /// 格式化代码（运行 formatter）
 ///
-/// 在 lint 之前先格式化代码，减少因格式问题导致的 lint 错误
-pub async fn format_code(working_dir: &Path) -> PostEditResult {
+/// 在 lint 之前先格式化代码，减少因格式问题导致的 lint 错误。
+///
+/// 只格式化**本次被编辑的文件**，而不是整个项目：
+/// - 旧实现执行 `cargo fmt` / `prettier --write .` / `ruff format .` / `gofmt -w .`，
+///   会重写工作区里所有文件。开启 auto_fix_after_edit 后，用户一次编辑可能产生
+///   大量与任务无关的格式 diff（仓库本身未 rustfmt-clean 时尤其明显）。
+/// - Rust 直接调用 rustfmt（`cargo fmt` 无法把作用域限定到单文件），edition 从
+///   最近的 Cargo.toml 读取，避免 rustfmt 默认按 2015 版解析新版语法。
+pub async fn format_code(working_dir: &Path, edited_file: &str) -> PostEditResult {
     let project_type = detect_project_type(working_dir);
 
-    let (program, args) = match project_type {
-        ProjectType::Rust => ("cargo", vec!["fmt".to_string()]),
-        ProjectType::Python => ("ruff", vec!["format".to_string(), ".".to_string()]),
-        ProjectType::JavaScript => (
-            "npx",
-            vec![
-                "prettier".to_string(),
-                "--write".to_string(),
-                ".".to_string(),
-            ],
-        ),
-        ProjectType::Go => ("gofmt", vec!["-w".to_string(), ".".to_string()]),
+    if edited_file.trim().is_empty() {
+        return PostEditResult::lint_skipped("未识别到被编辑文件，跳过格式化".to_string());
+    }
+
+    let expected_language = match project_type {
+        ProjectType::Rust => "rust",
+        ProjectType::Python => "python",
+        ProjectType::JavaScript => "javascript",
+        ProjectType::Go => "go",
         // R2.3c: 未知项目类型应跳过格式化，不应误报为 "lint passed"
         ProjectType::Unknown => {
             return PostEditResult::lint_skipped("未知项目类型，跳过格式化".to_string())
         }
     };
+    if detect_language_from_file(edited_file) != Some(expected_language) {
+        return PostEditResult::lint_skipped(format!(
+            "{} 不是 {:?} 项目的源文件，跳过格式化",
+            edited_file, project_type
+        ));
+    }
 
-    match run_command(program, &args, working_dir, Duration::from_secs(30)).await {
+    let file_path = working_dir.join(edited_file);
+    let file_arg = file_path.to_string_lossy().to_string();
+
+    let (program, args) = match project_type {
+        ProjectType::Rust => (
+            "rustfmt",
+            vec![
+                "--edition".to_string(),
+                detect_rust_edition(&file_path),
+                file_arg,
+            ],
+        ),
+        ProjectType::Python => ("ruff", vec!["format".to_string(), file_arg]),
+        ProjectType::JavaScript => (
+            "npx",
+            vec![
+                // 与 lint 同理：缺包时不要交互式询问或偷偷安装。
+                "--no-install".to_string(),
+                "prettier".to_string(),
+                "--write".to_string(),
+                file_arg,
+            ],
+        ),
+        ProjectType::Go => ("gofmt", vec!["-w".to_string(), file_arg]),
+        ProjectType::Unknown => unreachable!("未知项目类型已在上方提前返回"),
+    };
+
+    match run_command(program, &args, working_dir, FORMAT_TIMEOUT).await {
         Ok((exit_code, stdout, stderr)) => {
             if exit_code == 0 {
                 PostEditResult::lint_passed()
             } else {
                 let combined = format!("{}\n{}", stdout, stderr);
-                PostEditResult::lint_failed(combined, 1)
+                if looks_like_tool_unavailable(&combined) {
+                    PostEditResult::lint_skipped(format!(
+                        "格式化工具不可用（不是代码错误）：{}",
+                        combined.trim()
+                    ))
+                } else {
+                    PostEditResult::lint_failed(combined, 1)
+                }
             }
         }
         Err(e) => {
             debug!("格式化命令不可用: {}", e);
             // R2.3c: formatter 不可用时应跳过，而非误报为 "lint passed"
-            PostEditResult::lint_skipped(format!("格式化命令不可用: {}", e))
+            PostEditResult::lint_skipped(format!("格式化未完成：{}", e))
         }
     }
+}
+
+/// 从被格式化文件最近的 Cargo.toml 读取 edition，读不到时退回 2021。
+///
+/// 绕过 cargo 直接调用 rustfmt 时缺省 edition 是 2015，会把 `let ... else`
+/// 等 2021 语法误报为解析错误。
+fn detect_rust_edition(file_path: &Path) -> String {
+    let mut dir = file_path.parent();
+    while let Some(d) = dir {
+        let manifest = d.join("Cargo.toml");
+        if let Ok(text) = std::fs::read_to_string(&manifest) {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("edition") {
+                    if let Some(value) = rest.trim_start().strip_prefix('=') {
+                        let value = value.trim().trim_matches('"').trim_matches('\'');
+                        if matches!(value, "2015" | "2018" | "2021" | "2024") {
+                            return value.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        dir = d.parent();
+    }
+    "2021".to_string()
+}
+
+/// 输出是否表明"工具根本不可用"而非"代码检查失败"。
+///
+/// 覆盖两种生产路径上真实出现的形态：
+/// - `cmd /C` 找不到可执行文件（Windows 上 npm/npx 未安装）；
+/// - `npx --no-install` 发现项目里没有对应的包。
+///
+/// 不收录 "No such file or directory" 一类通用文本，以免把测试自身的真实失败
+/// 误判成工具缺失。
+fn looks_like_tool_unavailable(output: &str) -> bool {
+    output.contains("不是内部或外部命令")
+        || output.contains("is not recognized as an internal or external command")
+        || output.contains("npx canceled due to missing packages")
+}
+
+/// 构造命令。
+///
+/// Windows 上 npm/npx/yarn/pnpm 安装的是 `.cmd`/`.ps1` 脚本而非 `.exe`，
+/// `CreateProcess` 只会自动补 `.exe`，直接 spawn 会报"找不到文件"——
+/// 这正是 JS/TS 项目的 auto_lint / auto_test 此前在 Windows 上恒被跳过的原因。
+/// 交给 `cmd /C` 由 PATHEXT 解析。
+#[cfg(target_os = "windows")]
+fn build_command(program: &str, args: &[String]) -> tokio::process::Command {
+    const CMD_SHIMS: [&str; 4] = ["npm", "npx", "yarn", "pnpm"];
+    if CMD_SHIMS.contains(&program) {
+        let comspec = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+        let mut cmd = tokio::process::Command::new(comspec);
+        cmd.arg("/C").arg(program).args(args);
+        cmd
+    } else {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args);
+        cmd
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn build_command(program: &str, args: &[String]) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
+    cmd
 }
 
 /// 运行命令并捕获输出
@@ -320,9 +517,8 @@ async fn run_command(
     args: &[String],
     working_dir: &Path,
     timeout: Duration,
-) -> Result<(i32, String, String), String> {
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args);
+) -> Result<(i32, String, String), RunCommandError> {
+    let mut cmd = build_command(program, args);
     cmd.current_dir(working_dir);
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
@@ -340,7 +536,10 @@ async fn run_command(
     // 长时间挂起）。开启 kill_on_drop 确保超时或任务取消时子进程被一并终止。
     cmd.kill_on_drop(true);
 
-    let child = cmd.spawn().map_err(|e| format!("启动命令失败: {}", e))?;
+    let child = cmd.spawn().map_err(|e| RunCommandError::Spawn {
+        program: program.to_string(),
+        source: e,
+    })?;
 
     let result = tokio::time::timeout(timeout, child.wait_with_output()).await;
 
@@ -352,8 +551,14 @@ async fn run_command(
             let stderr = sinocode_tools::decode_output(&output.stderr);
             Ok((exit_code, stdout, stderr))
         }
-        Ok(Err(e)) => Err(format!("等待命令失败: {}", e)),
-        Err(_) => Err("命令执行超时".to_string()),
+        Ok(Err(e)) => Err(RunCommandError::Wait {
+            program: program.to_string(),
+            source: e,
+        }),
+        Err(_) => Err(RunCommandError::Timeout {
+            program: program.to_string(),
+            timeout,
+        }),
     }
 }
 
@@ -605,5 +810,89 @@ mod tests {
         assert!(msg.contains("请根据上述错误信息修复代码"));
         assert!(msg.contains("1 个错误"));
         assert!(msg.contains("非错误"), "skip 项应中性附注，实际: {}", msg);
+    }
+
+    /// v1.0.481：只能把"工具不存在/未安装"的明确输出识别为工具缺失。
+    /// 测试自身输出 "No such file or directory" 时不能被误判为跳过。
+    #[test]
+    fn test_tool_unavailable_detection_is_conservative() {
+        assert!(looks_like_tool_unavailable(
+            "'npx' is not recognized as an internal or external command"
+        ));
+        assert!(looks_like_tool_unavailable(
+            "'npx' 不是内部或外部命令，也不是可运行的程序"
+        ));
+        // npx --no-install 在项目未安装 eslint/prettier 时的固定输出
+        assert!(looks_like_tool_unavailable(
+            "npm error npx canceled due to missing packages and no YES option: [\"eslint@10.13.0\"]"
+        ));
+        assert!(!looks_like_tool_unavailable(
+            "error[E0308]: mismatched types"
+        ));
+        assert!(
+            !looks_like_tool_unavailable("No such file or directory"),
+            "通用错误文本可能来自测试本身，不能据此判定工具缺失"
+        );
+    }
+
+    /// v1.0.481：直接调用 rustfmt 时必须带上最近的 Cargo.toml 里的 edition，
+    /// 否则 2021 语法会被按 2015 解析。
+    #[test]
+    fn test_detect_rust_edition_from_nearest_manifest() {
+        let temp = std::env::temp_dir().join(format!(
+            "sinocode_edition_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let crate_dir = temp.join("crate_a");
+        let nested = crate_dir.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(detect_rust_edition(&nested.join("lib.rs")), "2018");
+        std::fs::remove_dir_all(&temp).ok();
+    }
+
+    /// v1.0.481：格式化只作用于本次编辑的源文件。
+    /// 空路径 / 与项目语言不匹配的文件必须跳过，而不是对全项目执行 formatter。
+    #[tokio::test]
+    async fn test_format_code_skips_out_of_scope_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+
+        let empty = format_code(dir.path(), "").await;
+        assert!(empty.skipped && !empty.passed);
+
+        let doc = format_code(dir.path(), "README.md").await;
+        assert!(doc.skipped && !doc.passed);
+        assert!(doc.output.contains("跳过格式化"));
+    }
+
+    /// v1.0.481：spawn 失败必须被标记为"工具不可用"，以便调用方给出
+    /// "请确认已安装"而不是"代码有问题"的反馈。
+    #[tokio::test]
+    async fn test_run_command_spawn_error_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = run_command(
+            "sinocode_no_such_tool_xyz",
+            &[],
+            dir.path(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is_unavailable());
+        assert!(err.to_string().contains("无法启动命令"));
     }
 }

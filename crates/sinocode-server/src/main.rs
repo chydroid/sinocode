@@ -336,6 +336,10 @@ async fn main() -> anyhow::Result<()> {
                         };
                         {
                             let mut guard = app_state_for_reload.sandbox_guard.write().await;
+                            // 审计日志：替换守卫会连同旧 logger 的待写队列一起丢弃，先落盘。
+                            if let Err(e) = guard.flush_audit().await {
+                                tracing::warn!("配置热重载：旧沙箱审计日志落盘失败: {}", e);
+                            }
                             *guard = SandboxGuard::new(new_sandbox_config);
                             // 热重载后重新加载持久化审批规则
                             guard.permissions_mut().load_persistent_rules(&project_root);
@@ -458,6 +462,14 @@ async fn main() -> anyhow::Result<()> {
                 tracing::info!("已中止会话 {} 的推理任务", sid);
             }
             txs.clear();
+            drop(tasks);
+            drop(txs);
+
+            // 审计日志：退出前把待写队列落盘，否则进程结束后这些证据不可恢复。
+            let guard = app_state_for_shutdown.sandbox_guard.read().await;
+            if let Err(e) = guard.flush_audit().await {
+                tracing::warn!("关闭时沙箱审计日志落盘失败: {}", e);
+            }
         })
         .await?;
 

@@ -77,6 +77,25 @@ const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// 保留的轮转文件数量
 const MAX_ROTATED_FILES: usize = 3;
 
+/// 待写队列达到该长度时自动落盘。
+///
+/// v1.0.481：生产路径此前没有任何 `flush()` 调用者，条目只进内存队列，
+/// 进程退出即全部丢失。`log()` 内置阈值触发后，最多只损失最近
+/// `AUTO_FLUSH_THRESHOLD - 1` 条低风险记录（高风险/拒绝记录见
+/// [`entry_requires_immediate_flush`]，会立即落盘）。
+const AUTO_FLUSH_THRESHOLD: usize = 32;
+
+/// 该条目是否必须立即落盘。
+///
+/// 审计日志的核心价值是「被拒绝/高风险操作」的证据链：这类条目不能等
+/// 队列攒满或进程正常退出，必须在 `log()` 返回前完成写盘。
+fn entry_requires_immediate_flush(
+    result: &ApprovalResult,
+    risk_level: RiskLevel,
+) -> bool {
+    !result.is_allowed() || risk_level >= RiskLevel::High
+}
+
 impl AuditLogger {
     pub fn new(log_dir: PathBuf) -> Self {
         // 确保日志目录存在
@@ -103,6 +122,12 @@ impl AuditLogger {
     }
 
     /// 记录操作
+    ///
+    /// v1.0.481：生产路径没有外部 flush 调用者，因此这里在两种情况下主动落盘：
+    /// 1. 高风险或非放行（拒绝/待审批）条目——立即写盘；
+    /// 2. 待写队列达到 [`AUTO_FLUSH_THRESHOLD`]——批量写盘。
+    ///
+    /// 写盘失败不会丢条目：`flush()` 会把批次原序放回队列，下次再试。
     pub async fn log(&mut self, entry: AuditEntry) {
         tracing::info!(
             "[AUDIT] {}: {:?} {} -> {:?}",
@@ -112,6 +137,8 @@ impl AuditLogger {
             entry.result
         );
 
+        let urgent = entry_requires_immediate_flush(&entry.result, entry.risk_level.clone());
+
         // 添加到内存
         if self.recent_entries.len() >= self.max_entries {
             self.recent_entries.pop_front();
@@ -119,10 +146,28 @@ impl AuditLogger {
         // 待写队列与环形缓冲分开记：条目被 `max_entries` 驱逐之前必须先落到磁盘。
         // 旧实现只写「内存里还剩的那些」，高频写入下早期条目会被驱逐掉，
         // 于是那几次操作的审计证据凭空消失。
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.push_back(entry.clone());
-        }
+        let pending_len = match self.pending.lock() {
+            Ok(mut pending) => {
+                pending.push_back(entry.clone());
+                pending.len()
+            }
+            // 毒化只说明别处在持锁时 panic 过，队列内容仍完整，照旧入队。
+            Err(poisoned) => {
+                let mut pending = poisoned.into_inner();
+                pending.push_back(entry.clone());
+                pending.len()
+            }
+        };
         self.recent_entries.push_back(entry);
+
+        if urgent || pending_len >= AUTO_FLUSH_THRESHOLD {
+            if let Err(e) = self.flush().await {
+                tracing::warn!(
+                    "审计日志自动落盘失败（条目仍保留在待写队列，下次重试）: {}",
+                    e
+                );
+            }
+        }
     }
 
     /// 创建一条审计日志（基础版本，不包含 action_tier 和 permission_request_id）
@@ -592,6 +637,79 @@ mod tests {
 
         let results = logger.recent_high_risk(10);
         assert_eq!(results.len(), 2);
+    }
+
+    /// v1.0.481 回归：高风险 / 被拒绝条目必须在 `log()` 返回前落盘，
+    /// 不能依赖调用方（生产路径此前从不调用 flush）。
+    #[tokio::test]
+    async fn test_log_auto_flushes_urgent_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = AuditLogger::new(dir.path().to_path_buf());
+
+        logger
+            .log(make_entry(
+                OperationType::FileRead,
+                "low.rs",
+                RiskLevel::Low,
+                ApprovalResult::Approved,
+            ))
+            .await;
+        // 低风险放行条目：未达阈值，仍在内存队列里
+        assert!(
+            !logger.log_file_path().exists(),
+            "低风险条目不应每条都触发写盘"
+        );
+
+        logger
+            .log(make_entry(
+                OperationType::CommandExecute,
+                "rm -rf /",
+                RiskLevel::Dangerous,
+                ApprovalResult::Denied {
+                    reason: "危险".to_string(),
+                },
+            ))
+            .await;
+
+        let raw = tokio::fs::read_to_string(logger.log_file_path())
+            .await
+            .expect("高风险/拒绝条目应立即落盘");
+        assert_eq!(
+            raw.lines().count(),
+            2,
+            "拒绝条目落盘时应把同队列里的低风险条目一并写出，实际:\n{}",
+            raw
+        );
+    }
+
+    /// v1.0.481 回归：低风险条目攒到阈值也必须自动落盘。
+    #[tokio::test]
+    async fn test_log_auto_flushes_at_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = AuditLogger::new(dir.path().to_path_buf());
+
+        for i in 0..AUTO_FLUSH_THRESHOLD {
+            logger
+                .log(make_entry(
+                    OperationType::FileRead,
+                    &format!("file_{}.rs", i),
+                    RiskLevel::Low,
+                    ApprovalResult::Approved,
+                ))
+                .await;
+        }
+
+        let raw = tokio::fs::read_to_string(logger.log_file_path())
+            .await
+            .expect("达到阈值后应自动落盘");
+        assert_eq!(raw.lines().count(), AUTO_FLUSH_THRESHOLD);
+
+        // 队列已清空：再 flush 不应重复写入
+        logger.flush().await.unwrap();
+        let raw2 = tokio::fs::read_to_string(logger.log_file_path())
+            .await
+            .unwrap();
+        assert_eq!(raw2.lines().count(), AUTO_FLUSH_THRESHOLD);
     }
 
     #[tokio::test]

@@ -6,6 +6,81 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.481] — 2026-10-17
+
+### 审计日志真正落盘 + 四个「编辑后自动检查」开关修复（Windows / Rust 项目上原本形同虚设）
+
+#### 1｜审计日志：生产路径终于有落盘时机（兑现 1.0.480 的「有意未改」）
+
+- **问题**：正常使用后 `sandbox_audit.jsonl`（Windows 默认在
+  `%LOCALAPPDATA%\sinocode\sandbox\logs\`）始终为空。1.0.480 把
+  `AuditLogger::flush()` 修成了幂等（同一条记录只写一次、被环形缓冲驱逐的条目也会写盘），
+  但全仓**没有任何生产调用者**——`log()` 只往内存队列里放，进程退出即全部丢失。
+  审计日志是安全证据，没有落盘时机等于功能不存在。
+- **三层落盘**：
+  1. `log()` 内联落盘：被拒绝或 `RiskLevel::High` 及以上的条目**立即** flush；
+     普通条目在待写队列累计到 32 条时 flush。两次落盘之间最多只有 31 条低风险记录
+     留在内存里，而不再是「整个进程生命周期」。
+  2. 每轮 agent run 结束（成功 / 失败 / 超时 / panic）后由 GUI 持有共享 guard 的 Arc
+     显式 flush；`agent.run()` 按值消费 `AgentLoop`，因此不能依赖 agent 自身的方法。
+  3. 替换 `sandbox_guard` 之前先 flush：GUI 配置热重载、打开目录、
+     `network_enabled` / `strict_mode` 热更新，以及 server 热重载——旧实现直接
+     `*guard = SandboxGuard::new(...)`，会把旧 logger 的待写队列连同守卫一起丢弃。
+     server 优雅关闭（SIGINT / SIGTERM）时也会在 abort 任务后落盘。
+- GUI 的 `execute_tool`（不经 agent run 的直接工具执行）在安全检查后立即落盘。
+- 写盘失败只告警、不清队列：条目留在 pending，下次重试；不会因一次磁盘错误静默丢证据。
+
+#### 2｜四个自动检查开关：设置确实写进了配置，但执行侧有多处失效
+
+先逐层核对（结论：UI → `set_config` → `get_config` → `AgentLoop` 配置 → 运行时判定
+全部接通，没有死开关），再修执行侧缺陷：
+
+- **JS/TS 项目在 Windows 上恒被跳过（影响 auto_lint / auto_test / auto_fix）**：
+  `npm` / `npx` / `yarn` / `pnpm` 安装的是 `.cmd` / `.ps1` 脚本，而
+  `tokio::process::Command::new("npx")` 走 `CreateProcess`，只会自动补 `.exe`。
+  spawn 必然失败，反馈却写「请确认 linter 已安装」——用户工具装得好好的。
+  现在 Windows 上这 4 个命令统一经 `cmd /C` 由 PATHEXT 解析。
+- **超时被误报为「未安装」**：`run_command` 原来用 `Err(String)` 同时表示
+  「启动失败」和「执行超时」，调用方无法区分。改为 `RunCommandError`
+  （Spawn / Wait / Timeout），反馈按原因分别提示「请确认已安装」或
+  「超时，不是代码错误」；`npx --no-install` 的 missing packages 输出也归为工具缺失。
+- **Rust 项目的超时必然触发**：lint 60s、test 120s 对 `cargo clippy` /
+  `cargo test` 明显不够，开关打开后总是「跳过」。调整为 lint 300s、test 600s、
+  单文件格式化 60s。
+- **`npx` 可能交互式安装**：lint / format 的 npx 调用补 `--no-install`，
+  避免缺包时挂起等待输入，或在用户不知情时把包装进缓存。
+- **auto_fix 会重写整个项目**：旧实现执行 `cargo fmt` / `prettier --write .` /
+  `ruff format .` / `gofmt -w .`，一次编辑就可能产生大量与任务无关的格式 diff。
+  现在只格式化**本次编辑的文件**；Rust 改为直接调用 `rustfmt`（`cargo fmt` 无法把
+  作用域限定到单文件），edition 从最近的 `Cargo.toml` 读取，找不到时退回 2021。
+- **auto_fix 在 linter 不可用时会白等两轮**：skipped（未安装 / 超时）与 passed
+  一并结束修复循环，不再把 300s 超时翻倍成 600s。
+- **auto_lint 跳过会连带禁用 auto_test**：原先只有 lint「通过」才跑测试，
+  未安装 ruff 的 Python 项目因此永远测不到；现在 skipped 也视为不阻塞测试。
+- `AgentLoopConfig` 的文档同步为真实行为（linter 只检查不改代码；auto_fix 才格式化）；
+  `execute_review` 的「并行审查」注释改为「依次」（实现一直是串行，auto_review
+  的接线本身经核对完整：设置 → SubagentManager → 事件 → 小结回写均可达）。
+
+#### 验证
+
+- `cargo test -p sinocode-sandbox --lib`：88 passed，新增审计自动落盘（紧急条目 /
+  32 条阈值 / 幂等）回归测试。
+- `cargo test -p sinocode-core post_edit::`：14 passed，新增工具缺失识别、
+  edition 解析、格式化作用域、spawn 错误分类的回归测试。
+- `cargo check -p sinocode-gui -p sinocode-server` 通过；
+  `cargo clippy -p sinocode-sandbox -p sinocode-core -p sinocode-gui -p sinocode-server
+  --all-targets -- -D warnings` 通过。
+- `cargo test --workspace --no-fail-fast` 全绿。
+
+#### 影响面
+
+- 审计写盘发生在沙箱裁决的 guard 写锁内（`log()` 同步 await flush）。只在
+  拒绝 / 高风险 / 每 32 条普通条目时发生，且写的是本地 JSONL；换来的是证据
+  不再随进程退出丢失。
+- Windows 上 JS 工具多一层 `cmd.exe`；非 Windows 行为不变。
+- auto_fix 的格式化范围从「整个项目」收紧到「被编辑文件」——这是有意的行为变更，
+  不会再出现「改一行代码、全仓被重排」。
+
 ## [1.0.480] — 2026-10-17
 
 ### 修复 2026-10-16 22:40 会话暴露的五类问题（DSML 乱码 / 任务假完成 / 缺必要参数 / 路径不同步）+ 审计日志重复落盘 + 22 处存量 clippy 告警 + 一个约 10% 概率翻红的断言
@@ -259,8 +334,8 @@ assert!(delay >= Duration::from_secs(50)); // 60s * 0.8 jitter
 ### 有意未改（附理由）
 
 - **审计日志在生产路径里仍然没有落盘时机**。`flush_audit()` 全仓只有 `guard.rs:406` 那一个
-  测试调用者：正常运行时 `log()` 只往内存环形缓冲里写，进程退出后 `~/.sinocode/sandbox_audit.jsonl`
-  里什么都没有。本轮修的是「一旦 flush 就别重复写、别丢被驱逐的条目」，把 flush 本身修对了；
+  测试调用者：正常运行时 `log()` 只往内存环形缓冲里写，进程退出后
+  `sandbox_audit.jsonl`（Windows 默认 `%LOCALAPPDATA%\sinocode\sandbox\logs\`）里什么都没有。本轮修的是「一旦 flush 就别重复写、别丢被驱逐的条目」，把 flush 本身修对了；
   「谁来调它」是另一件事——可选的接法要么在 CLI / GUI 的关闭路径插一个 await 点，要么在
   `log()` 里按阈值或每条触发文件 I/O，而后者发生在沙箱裁决路径上、可能在持有 guard 锁时
   阻塞在磁盘（网络盘 / 杀软扫描场景下代价不可预估）。这两种都要改动运行时时序，超出

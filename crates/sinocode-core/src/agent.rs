@@ -1611,13 +1611,14 @@ pub struct AgentLoopConfig {
 
     /// 是否在文件编辑后自动运行 linter（借鉴 Aider 的自动 lint 修复）
     ///
-    /// 编辑文件后自动检测项目类型并运行对应的 linter：
-    /// - Rust: cargo fmt + cargo clippy
-    /// - Python: ruff check --fix
-    /// - JS/TS: eslint --fix
-    /// - Go: gofmt + go vet
+    /// 编辑文件后自动检测项目类型并运行对应的 linter（只检查，不自动改代码）：
+    /// - Rust: cargo clippy -- -D warnings
+    /// - Python: ruff check
+    /// - JS/TS: npx --no-install eslint
+    /// - Go: go vet ./...
     ///
-    /// lint 错误会反馈给 Agent 进行自动修复
+    /// lint 错误会反馈给 Agent 进行自动修复。需要 formatter 自动改写代码时
+    /// 应同时开启 `auto_fix_after_edit`。
     #[serde(default)]
     pub auto_lint_after_edit: bool,
 
@@ -1646,10 +1647,11 @@ pub struct AgentLoopConfig {
     /// 是否在文件编辑后自动运行 format→lint→re-lint 修复循环
     ///
     /// 借鉴 Aider 的自动修复机制：
-    /// 1. 编辑后先运行 formatter（cargo fmt / ruff format / prettier / gofmt）
+    /// 1. 编辑后先运行 formatter（rustfmt / ruff format / prettier / gofmt），
+    ///    仅作用于本次编辑的文件，不会重写整个项目
     /// 2. 再运行 linter 检查剩余问题
     /// 3. 若 lint 失败，再次格式化并重新检查
-    /// 4. 最多重试 2 次，避免无限循环
+    /// 4. 最多重试 2 次，避免无限循环；linter 不可用/超时则直接结束
     ///
     /// 与 auto_lint_after_edit 互补：auto_fix 主动修复格式问题，auto_lint 仅报告。
     /// 启用 auto_fix_after_edit 时，会在 auto_lint 之前运行修复循环。
@@ -7917,7 +7919,7 @@ impl AgentLoop {
 
     /// 执行代码审查
     ///
-    /// 为每个审查维度启动只读子代理并行审查代码，
+    /// 为每个审查维度依次启动一个只读子代理审查代码，
     /// 汇总审查结果后输出结构化报告。
     /// 当前实现为框架+事件系统，实际审查逻辑通过子代理的 prompt 注入实现。
     pub async fn execute_review(
@@ -25247,15 +25249,17 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             debug!("编辑后自动运行修复循环: {}", edited_file);
             for round in 1..=2u8 {
                 debug!("修复循环第 {} 轮: 运行格式化", round);
-                let format_result = format_code(&working_dir).await;
-                if !format_result.passed {
-                    warn!("第 {} 轮格式化失败", round);
+                let format_result = format_code(&working_dir, edited_file).await;
+                if !format_result.passed && !format_result.skipped {
+                    warn!("第 {} 轮格式化失败: {}", round, format_result.output.trim());
                 }
 
                 debug!("修复循环第 {} 轮: 运行 lint 检查", round);
                 let lint_result = run_lint(&working_dir, edited_file).await;
-                if lint_result.passed {
-                    debug!("第 {} 轮 lint 通过，修复循环完成", round);
+                // skipped 表示 linter 不可用或超时：重跑一轮不会有不同结果，
+                // 只会把超时时间翻倍（300s → 600s），必须与 passed 一并结束循环。
+                if lint_result.passed || lint_result.skipped {
+                    debug!("第 {} 轮 lint 无需继续修复，修复循环完成", round);
                     results.push(lint_result);
                     break;
                 }
@@ -25325,9 +25329,15 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             }
         }
 
-        // 自动 test（仅在 lint 通过或未启用 lint 时运行，避免浪费时间）
+        // 自动 test（仅在 lint 通过/跳过或未启用 lint 时运行，避免浪费时间去测一份 lint 已失败的代码）
+        //
+        // skipped 必须视为可通过：linter 未安装/超时并不代表代码有错，
+        // 若把它当成 lint 失败，auto_test 在未装 ruff 的 Python 项目等场景下
+        // 永远不会运行——开关打开了却无效。
         if self.config.auto_test_after_edit {
-            let lint_passed = results.iter().all(|r| r.check_type != "lint" || r.passed);
+            let lint_passed = results
+                .iter()
+                .all(|r| r.check_type != "lint" || r.passed || r.skipped);
             if lint_passed {
                 debug!("编辑后自动运行测试");
                 let test_result = run_tests(&working_dir).await;

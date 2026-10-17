@@ -1432,6 +1432,10 @@ impl AppState {
                 );
                 {
                     let mut guard = app_state.sandbox_guard.write().await;
+                    // 审计日志：替换守卫会连同旧 logger 的待写队列一起丢弃，先落盘。
+                    if let Err(e) = guard.flush_audit().await {
+                        tracing::warn!("GUI 配置热重载：旧沙箱审计日志落盘失败: {}", e);
+                    }
                     *guard = SandboxGuard::new(new_sandbox_config);
                     guard.permissions_mut().load_persistent_rules(&reload_root);
                     tracing::info!("GUI 配置热重载：sandbox_guard 已重建");
@@ -2976,6 +2980,9 @@ async fn send_message(
     // R21-FIX-004/001: 克隆运行时状态 Arc，供 async move 内部访问（避免 move state）
     let spawn_iteration_count = state.current_iteration_count.clone();
     let spawn_tool_call_decisions = state.current_tool_call_decisions.clone();
+    // 审计日志：agent.run() 按值消费 AgentLoop，无法在运行结束后再调用其方法，
+    // 因此单独持有共享 guard 的 Arc，用于本轮结束时把待写审计条目落盘。
+    let audit_guard_for_run = state.sandbox_guard.clone();
     // v1.0.438：闭包外先取好项目根（async move 内部已不能再借用 state），
     // 供三处保存会话时记录项目归属，实现对话历史按项目隔离。
     // 直接存规范化结果 —— 同一 async 块内多处使用同一个 String 会被反复 move，
@@ -3024,6 +3031,11 @@ async fn send_message(
                 AssertUnwindSafe(agent.run(effective_message.clone())).catch_unwind(),
             )
             .await;
+            // 审计日志：本轮 run（成功/失败/超时/panic）结束后立刻把待写队列落盘，
+            // 否则用户关闭窗口或进程退出时，尚未写盘的审计证据会随内存一起丢失。
+            if let Err(e) = audit_guard_for_run.read().await.flush_audit().await {
+                tracing::warn!("Agent 运行结束：审计日志落盘失败: {}", e);
+            }
             // 通知 event_consume：agent 已完成，进入排空模式
             let _ = done_tx.send(());
             match result {
@@ -6739,6 +6751,10 @@ async fn set_config(
                             &root,
                         );
                         let mut guard = state.sandbox_guard.write().await;
+                        // 审计日志：替换守卫前先把旧 logger 的待写条目落盘。
+                        if let Err(e) = guard.flush_audit().await {
+                            tracing::warn!("GUI 打开目录：旧沙箱审计日志落盘失败: {}", e);
+                        }
                         *guard = SandboxGuard::new(new_sandbox_config);
                         guard.permissions_mut().load_persistent_rules(&root);
                         tracing::info!("GUI 打开目录后已授予默认沙箱权限: {}", root);
@@ -6925,6 +6941,10 @@ async fn set_config(
                         &root,
                     );
                     let mut guard = state.sandbox_guard.write().await;
+                    // 审计日志：替换守卫前先把旧 logger 的待写条目落盘。
+                    if let Err(e) = guard.flush_audit().await {
+                        tracing::warn!("GUI set_config：旧沙箱审计日志落盘失败: {}", e);
+                    }
                     *guard = SandboxGuard::new(new_sandbox_config);
                     guard.permissions_mut().load_persistent_rules(&root);
                     tracing::info!(
@@ -6943,6 +6963,10 @@ async fn set_config(
                         &root,
                     );
                     let mut guard = state.sandbox_guard.write().await;
+                    // 审计日志：替换守卫前先把旧 logger 的待写条目落盘。
+                    if let Err(e) = guard.flush_audit().await {
+                        tracing::warn!("GUI set_config：旧沙箱审计日志落盘失败: {}", e);
+                    }
                     *guard = SandboxGuard::new(new_sandbox_config);
                     guard.permissions_mut().load_persistent_rules(&root);
                     tracing::info!(
@@ -8205,6 +8229,12 @@ async fn execute_tool(
         if let Err(e) = guard.guard_operation(op_request).await {
             return Err(format!("沙箱安全检查失败: {}", e));
         }
+    }
+
+    // 审计日志：GUI 直接执行工具不经过 agent run 结束时的统一 flush，
+    // 这里立即落盘，避免用户随后关闭窗口时低风险条目随内存一起丢失。
+    if let Err(e) = state.sandbox_guard.read().await.flush_audit().await {
+        tracing::warn!("GUI 直接执行工具：审计日志落盘失败: {}", e);
     }
 
     let result = state
