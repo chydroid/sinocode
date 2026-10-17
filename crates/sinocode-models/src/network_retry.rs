@@ -658,7 +658,10 @@ mod tests {
         // 高 attempt 不应超过 60s（与 retry_delay 的 30s 上限不同）
         let delay = retry_delay_capped(20, 1000, None);
         assert!(delay <= Duration::from_secs(60));
-        assert!(delay >= Duration::from_secs(50)); // 60s * 0.8 jitter
+        // 下界取 jitter 因子最小值 0.8：60s * 0.8 = 48s。
+        // 原先写成 50s 却注释「60s * 0.8」——断言比自己的注释更严，抽到 80..83 这几个
+        // 因子（41 个取值里的 4 个，约 10%）就会红，是全量测试里的既有 flaky。
+        assert!(delay >= Duration::from_secs(48));
     }
 
     #[test]
