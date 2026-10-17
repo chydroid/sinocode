@@ -789,9 +789,12 @@ impl SinoCodeConfig {
                     return None;
                 }
                 buf.truncate(len2 as usize);
+                // 用 chunks 而非 as_chunks：这里先解析再按 value_type 过滤，读到 REG_BINARY
+                // 这类奇数长度值时 as_chunks 会 panic，尾部零头照旧丢弃。
                 let units: Vec<u16> = buf
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .chunks(2)
+                    .filter_map(|c| <[u8; 2]>::try_from(c).ok())
+                    .map(u16::from_le_bytes)
                     .take_while(|&u| u != 0)
                     .collect();
                 Some((value_type, String::from_utf16_lossy(&units)))

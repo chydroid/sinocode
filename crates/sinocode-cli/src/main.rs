@@ -9677,7 +9677,7 @@ mod tests {
         let png = tmp.path().join("shot.png");
         std::fs::write(&png, b"fake-png-bytes").unwrap();
 
-        let msg = format!("请看 @image:shot.png 这张图");
+        let msg = "请看 @image:shot.png 这张图".to_string();
         let (text, images, errors) =
             ReplSession::extract_image_references(&msg, tmp.path());
 

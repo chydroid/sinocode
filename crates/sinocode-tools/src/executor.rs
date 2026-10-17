@@ -3231,7 +3231,7 @@ impl ToolExecutor {
                     let entry = catalog
                         .iter()
                         .find(|e| crate::types::sanitize_tool_name(&e.raw_name)
-                            == crate::types::sanitize_tool_name(&server));
+                            == crate::types::sanitize_tool_name(server));
                     let mut output = if activated.is_empty() {
                         format!(
                             "服务器 '{}' 已在本会话展开（工具 schema 已在模型工具清单中，可直接调用）。\n\n",
@@ -12098,13 +12098,12 @@ pub fn normalize_todo_write_args(args: &serde_json::Value) -> Option<serde_json:
     // - 顶层是对象 → 模型把「一条任务」当成了参数体（最常见）。
     let candidates: Vec<&serde_json::Value> = if let Some(arr) = args.as_array() {
         arr.iter().collect()
-    } else if let Some(obj) = args.as_object() {
+    } else {
+        let obj = args.as_object()?;
         if !ITEM_FIELDS.iter().any(|k| obj.contains_key(*k)) {
             return None;
         }
         vec![args]
-    } else {
-        return None;
     };
 
     let mut items = Vec::new();

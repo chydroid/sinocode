@@ -24,6 +24,9 @@ use tracing::{debug, info, warn};
 ///
 /// 当 LLM 判断失败时，Hook 系统会回退到关键词匹配。
 #[async_trait::async_trait]
+// async_trait 展开后返回 `Pin<Box<dyn Future>>`，该类型本身就是 must_use，而源码里并没有可删的
+// `#[must_use]`——只能放行。
+#[allow(clippy::double_must_use)]
 pub trait HookLlmProvider: Send + Sync {
     /// 发送判断请求并获取响应
     ///

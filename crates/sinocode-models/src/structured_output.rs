@@ -618,10 +618,7 @@ pub fn build_format_instruction(config: &StructuredOutputConfig) -> Option<Strin
             Some("你必须以有效的 JSON 格式回复。不要在 JSON 之外添加任何其他文本。".to_string())
         }
         StructuredOutputMode::JsonSchema => {
-            let schema_def = match &config.json_schema {
-                Some(s) => s,
-                None => return None,
-            };
+            let schema_def = config.json_schema.as_ref()?;
             let schema_str = serde_json::to_string_pretty(&schema_def.schema).unwrap_or_default();
             Some(format!(
                 "你必须以有效的 JSON 格式回复，且必须符合以下 JSON Schema：\n\n```json\n{}\n```\n\n不要在 JSON 之外添加任何其他文本。",
@@ -629,10 +626,7 @@ pub fn build_format_instruction(config: &StructuredOutputConfig) -> Option<Strin
             ))
         }
         StructuredOutputMode::StructuredText => {
-            let template = match &config.text_template {
-                Some(t) => t,
-                None => return None,
-            };
+            let template = config.text_template.as_ref()?;
             Some(format!(
                 "请按以下模板格式回复，替换模板中的占位符：\n\n```\n{}\n```",
                 template

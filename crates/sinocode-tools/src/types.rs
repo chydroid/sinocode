@@ -24,6 +24,9 @@ use std::time::SystemTime;
 /// 由 sinocode-core 的 CheckpointManager 实现，
 /// 通过依赖倒置避免 sinocode-tools 对 sinocode-core 的循环依赖。
 #[async_trait::async_trait]
+// async_trait 展开后返回 `Pin<Box<dyn Future>>`，该类型本身就是 must_use，而源码里并没有可删的
+// `#[must_use]`——只能放行。
+#[allow(clippy::double_must_use)]
 pub trait CheckpointCallback: Send + Sync {
     /// 在写操作前创建检查点
     ///
@@ -48,6 +51,9 @@ pub trait CheckpointCallback: Send + Sync {
 /// 模型若需回忆"P0/P1/P2 完整列表"等已在压缩中丢失的细节，
 /// 可调用 read_session_history 从持久化 JSON（含压缩前 events 原文）中直接读取。
 #[async_trait::async_trait]
+// async_trait 展开后返回 `Pin<Box<dyn Future>>`，该类型本身就是 must_use，而源码里并没有可删的
+// `#[must_use]`——只能放行。
+#[allow(clippy::double_must_use)]
 pub trait SessionHistorySearcher: Send + Sync {
     /// 按时间顺序直接读取会话历史消息（原始内容，不经关键词过滤）。
     ///

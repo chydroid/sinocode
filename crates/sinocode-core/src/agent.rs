@@ -6178,7 +6178,7 @@ impl AgentLoop {
     fn record_tool_call(&mut self, tool_name: &str, args: &serde_json::Value) {
         self.consecutive_tool_calls
             .entry(tool_name.to_string())
-            .or_insert_with(Vec::new)
+            .or_default()
             .push((args.to_string(), args.clone()));
         // Keep only last 5 calls per tool
         if let Some(calls) = self.consecutive_tool_calls.get_mut(tool_name) {
@@ -11951,7 +11951,7 @@ impl AgentLoop {
                                         );
                                         ChatMessage::tool_result(
                                             id,
-                                            &format!(
+                                            format!(
                                                 "{}\n[系统说明：该结果曾被历史修复误删，已从本地完整结果存储恢复。请直接使用以上内容。]",
                                                 content
                                             ),
@@ -19018,7 +19018,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 // 在工具执行后的安全点，检查是否有用户补充信息待注入。
                 // 统一走 inject_soft_interrupts：用户来源以 user 消息注入，
                 // 让模型在下一轮推理时作为新指令看到。
-                if let Some(sid) = { self.session_id.clone() } {
+                if let Some(sid) = self.session_id.clone() {
                     if let Err(e) = self.handle_manual_compact().await {
                         warn!("ManualCompact 处理失败: {}", e);
                     }
@@ -20050,7 +20050,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             if is_full_permission_mode && os_denied.is_empty() {
                 // 全权模式且无「需用户授权」项：按普通错误反馈，不打扰用户。
                 let drained_denied: Vec<(ToolCall, String)> =
-                    self.pending_permission_denied.drain(..).collect();
+                    std::mem::take(&mut self.pending_permission_denied);
                 for (tc, reason) in drained_denied {
                     tracing::warn!(
                         "全权模式跳过权限对话框: tool={}, reason={}",
@@ -20191,7 +20191,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 );
                 self.messages.push(ChatMessage::tool_result(
                     &tc.id,
-                    &format!(
+                    format!(
                         "{}\n[系统说明：该结果曾被历史修复误删，已从本地完整结果存储恢复。请直接使用以上内容。]",
                         content
                     ),
@@ -22517,9 +22517,9 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         let mut start = total - max_chars;
         // 在窗口前段 160 字符内取**最早**的边界，尽量少丢内容
         let probe_end = (start + 160).min(total);
-        for i in start..probe_end {
-            let c = chars[i];
-            if (c == '\n' || matches!(c, '。' | '！' | '？' | '；')) && i + 1 < total {
+        for (offset, c) in chars[start..probe_end].iter().enumerate() {
+            let i = start + offset;
+            if (*c == '\n' || matches!(*c, '。' | '！' | '？' | '；')) && i + 1 < total {
                 start = i + 1;
                 break;
             }
@@ -23662,7 +23662,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
             }
 
             // v1.0.473: empty/missing args protection - skip tools called with empty args
-            if args.as_object().map_or(true, |o| o.is_empty()) {
+            if args.as_object().is_none_or(|o| o.is_empty()) {
                 warn!("Tool '{}' skipped: empty arguments, possibly model output error or stream truncation", tool_name);
                 pending.push(Pending::Skip(format!(
                     "Error: tool '{}' was called with empty arguments. Please provide required parameters.",

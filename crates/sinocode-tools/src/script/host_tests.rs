@@ -1596,7 +1596,7 @@ async fn grep_lines_scans_far_beyond_one_page() {
     assert!(
         out.contains("last=ERROR-AT-49500"),
         "末条命中应正确（证明扫到了文件末尾），实际: {}",
-        &out
+        out
     );
 }
 

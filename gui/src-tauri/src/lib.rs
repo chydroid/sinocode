@@ -5464,7 +5464,7 @@ async fn list_configured_providers(
         let is_active = active_providers.iter().any(|p| *p == entry.name);
         let available_models = router
             .list_models(&entry.name)
-            .map(&filter_auto_model)
+            .map(filter_auto_model)
             .unwrap_or_default();
         result.push(ConfiguredProviderInfo {
             name: entry.name.clone(),
@@ -13315,7 +13315,7 @@ mod terminal_command_tests {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let bytes = STANDARD.decode(&encoded).expect("Base64 应可解码");
         let u16s: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let restored = String::from_utf16_lossy(&u16s);
@@ -13342,7 +13342,7 @@ mod terminal_command_tests {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let bytes = STANDARD.decode(&encoded).expect("Base64 应可解码");
         let u16s: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let restored = String::from_utf16_lossy(&u16s);

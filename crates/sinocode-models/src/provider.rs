@@ -1319,6 +1319,9 @@ mod retry_tests {
 /// - `chat_stream`: 流式推理，返回 Stream
 /// - 辅助方法提供能力查询
 #[async_trait]
+// async_trait 把方法返回展开成 `Pin<Box<dyn Future<Output = ModelResult<_>>>>`，boxed Future
+// 与 Result 都是 must_use，而源码里没有任何 `#[must_use]` 可删；签名不能为 lint 改动。
+#[allow(clippy::double_must_use)]
 pub trait ModelProvider: Send + Sync {
     /// 非流式聊天推理
     ///

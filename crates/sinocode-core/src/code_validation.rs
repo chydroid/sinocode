@@ -652,7 +652,7 @@ impl CodeValidator {
                     let mut message = error_info.to_string();
 
                     if let Some(space) = error_info.find(' ') {
-                        code = Some(format!("TS{}", &error_info[..space].trim_end_matches(':')));
+                        code = Some(format!("TS{}", error_info[..space].trim_end_matches(':')));
                         message = error_info[space + 1..].to_string();
                     }
 
