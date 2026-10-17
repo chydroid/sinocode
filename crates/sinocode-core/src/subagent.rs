@@ -2743,22 +2743,63 @@ impl SubagentManager {
             // 过滤掉名称为空的残次工具调用（流截断/网关异常时可能出现），
             // 避免把 "" 当工具名执行；若过滤后为空，按"无工具调用"路径处理。
             tool_calls.retain(|tc| !tc.function.name.trim().is_empty());
-            let text = content.as_text();
             let truncated = matches!(
                 choice.finish_reason.as_str(),
                 "length" | "max_tokens" | "content_filter"
             );
 
+            // v1.0.480：子代理循环此前完全没有主循环那三道「工具调用被写成正文」的闸
+            // （文本恢复 / 残留清洗 / 未解析标记重试）。后果比主循环那侧更重：下面
+            // `tool_calls.is_empty()` 分支会把这段协议文本当成**最终回复**返回 ✅ 成功，
+            // 父代理收到的「审查报告」其实是一整段标签，且全程没有任何一轮报错。
+            // 三道闸与 run_single 共用同一个 `reconcile_text_tool_call`，口径不许分叉。
+            let mut text = content.as_text();
+            let (recovered, needs_call_retry) =
+                crate::agent::AgentLoop::reconcile_text_tool_call(&mut text, &mut tool_calls);
+            if recovered > 0 {
+                info!(
+                    "子代理 [{}] 从正文里恢复出 {} 个文本化工具调用（模型没走原生 tool_calls 通道）",
+                    id, recovered
+                );
+            }
+
             // 将助手响应添加到对话历史
             let assistant_msg = if tool_calls.is_empty() {
-                ChatMessage::assistant(&content)
+                ChatMessage::assistant(text.clone())
             } else {
-                ChatMessage::assistant_with_tools(&content, tool_calls.clone())
+                ChatMessage::assistant_with_tools(text.clone(), tool_calls.clone())
             };
             messages.push(assistant_msg);
 
             // 如果没有工具调用，说明模型返回了最终回复
             if tool_calls.is_empty() {
+                // v1.0.480：清洗后正文里仍留着解析器吃不下的调用标记，说明这不是结论
+                // 而是漂移掉的协议。主循环在这里判 TextToolCall 重发；子代理必须同口径，
+                // 否则整段 XML/DSML 会以「审查报告」的名义交回父代理并记成 ✅ 成功。
+                if needs_call_retry {
+                    empty_rounds += 1;
+                    iterations += 1;
+                    if empty_rounds > MAX_EMPTY_ROUNDS {
+                        return Err(CoreError::ModelError(format!(
+                            "子代理 [{}] 连续 {} 轮把工具调用写成正文且框架无法解析，已终止\
+                             （不会拿协议文本冒充结论）",
+                            id, MAX_EMPTY_ROUNDS
+                        )));
+                    }
+                    warn!(
+                        "子代理 [{}] 第 {} 轮正文含未解析的工具调用标记，注入重发提醒 {}/{}",
+                        id, iterations, empty_rounds, MAX_EMPTY_ROUNDS
+                    );
+                    // 不撤回这轮的 assistant 消息：主循环的 TextToolCall 分支同样保留正文，
+                    // 模型要在历史里看到自己刚才说了什么，纠正提醒才指向得准。
+                    messages.push(ChatMessage::user(
+                        "你上一轮把工具调用写进了正文，框架无法执行，本轮也没有产出任何结论。\
+                         请用原生 tool_calls 重新发起这一轮；若任务确实已完成，直接用文字给出\
+                         结论清单（文件:行 + 问题 + 证据），不要再输出协议标签。",
+                    ));
+                    continue;
+                }
+
                 if !text.trim().is_empty() {
                     debug!("子代理 [{}] 返回最终回复", id);
                     return Ok(SubagentRunOutcome {
@@ -4870,6 +4911,79 @@ mod tests {
             err.contains("未产出"),
             "失败原因应说明未产出，实际: {}",
             err
+        );
+    }
+
+    /// v1.0.480 事故回归：模型把工具调用写成正文时，子代理不许把这段协议文本当
+    /// 「最终回复」返回 ✅ 成功。旧逻辑里子代理路径完全没有主循环的恢复/重发/清洗
+    /// 三道闸，父代理会收到一整段 DSML 标签当「审查报告」，且全程零报错——比主循环
+    /// 那侧的假完成更隐蔽，因为它连"失败"都不会标。
+    #[tokio::test]
+    async fn test_text_written_tool_call_subagent_not_reported_success() {
+        /// 永远把工具调用写成正文（且缺工具名、框架无法解析）的 provider
+        struct MarkupProvider {
+            config: ProviderConfig,
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for MarkupProvider {
+            async fn chat(
+                &self,
+                _request: ChatRequest,
+            ) -> sinocode_models::error::ModelResult<ChatResponse> {
+                let close = concat!("<", "/", "｜DSML｜");
+                Ok(ChatResponse {
+                    id: "markup-id".to_string(),
+                    model: "markup-model".to_string(),
+                    choices: vec![Choice {
+                        index: 0,
+                        message: ChatMessage::assistant(format!(
+                            "<｜DSML｜invoke>\n\
+                             <｜DSML｜parameter name=\"command\">ls{close}parameter>\n\
+                             {close}invoke>"
+                        )),
+                        finish_reason: "stop".to_string(),
+                    }],
+                    usage: Usage::default(),
+                    thinking: None,
+                })
+            }
+            fn provider_type(&self) -> ProviderType {
+                ProviderType::OpenAI
+            }
+            fn config(&self) -> &ProviderConfig {
+                &self.config
+            }
+        }
+
+        let provider = Arc::new(MarkupProvider {
+            config: ProviderConfig::openai("mock-key"),
+        });
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let manager = SubagentManager::new(provider, executor);
+        let config = SubagentConfig {
+            name: "markup-test".to_string(),
+            ..Default::default()
+        };
+        let result = manager
+            .execute(config, "审查 agent.rs 的关键问题".to_string())
+            .await
+            .unwrap();
+
+        assert!(
+            !result.success,
+            "无法解析的协议正文不得当作子代理结论（output={:?}）",
+            result.output
+        );
+        assert!(
+            !result.output.contains("DSML"),
+            "交回父代理的内容里不该有协议标签: {:?}",
+            result.output
+        );
+        let err = result.error.unwrap_or_default();
+        assert!(
+            err.contains("无法解析"),
+            "失败原因应说明是协议漂移，实际: {err}"
         );
     }
 

@@ -6,6 +6,200 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.480] — 2026-10-17
+
+### 修复 2026-10-16 22:40 会话暴露的五类问题（DSML 乱码 / 任务假完成 / 缺必要参数 / 路径不同步）
+
+- **背景**（会话取证 `~/.sinocode/sessions/session_202610162240193770000`，模型
+  `deepseek-ai/deepseek-v4.1-flash`，30 轮推理；下述消息序号按 **23:00 收尾快照 `.bak`**
+  的 68 条计——现存 `.json` 之所以是 69 条，只是 10-17 08:59 重开会话时在前部插了一条
+  `<session-context>` 快照，其余逐条对齐）：`<｜DSML｜ calls>` 残留片段以正文形式出现
+  2 次（第 4、12 条消息，这两轮的原生 `tool_calls` 其实正常给出，`InferenceComplete`
+  也把碎片发给了前端）；第 22 条消息里整段 `<｜DSML｜invoke name="run_command">…`
+  以无 `tool_calls` 字段的纯文本落进历史；第 68 条（最后一条）把
+  `<｜DSML｜调用 run_subagents_parallel>…` 当成 **Done 的 `output.Text`** 收尾（事件 334
+  `InferenceComplete` 与 337 `Done` 同一段文本）—— 用户看到的「乱码」与「任务已完成」
+  是同一根因的两面。
+  另有一次 `edit_file` 想删除一段内容却省掉了 `new_str`（事件 304 发起、305 失败，
+  模型下一轮改用「把下文包进 old_str」的写法才在 309 成功）。
+
+#### 1｜DSML 解析器只认规范形状，三种真实漂移全部落空（任务假完成的根因）
+
+- `parse_dsml_tool_call_format` 旧实现第一步就是 `text.find("<｜DSML｜tool_calls>")?`，
+  随后用「必须带 `name="x"` 属性 + 精确闭标签」的正则，整条链没有一层容错。事故里
+  模型的三种真实形状一个都不满足：外层标记整体缺失、标签名被本地化成
+  `<｜DSML｜调用 X>`、参数写成 `<｜DSML｜parameter=tasks>`（无引号属性）或
+  `<｜DSML｜parameter>intent>值`（名字漏在标签外的正文里）、闭合写成裸 `</｜DSML｜>`。
+- 重写为「**规范化 + 复用**」：新增 `normalize_dsml_tags` 状态机，把 DSML 记号逐标签
+  改写成通用 XML 标签（invoke / parameter 的开闭标签，标签名与属性写法一律归一），
+  再交给已验证足够宽容的
+  `parse_invoke_anchor_format`（复用既有容错逻辑，不再造第二套解析器）。
+- 配套细节：`dsml_tag_re` 同时收全角竖线 U+FF5C 与 ASCII `|`，且标签体内禁止跨行，
+  避免流式截断留下的半个标签吞掉后面的正常正文；`dsml_artifact_span` 用**原文**算切除
+  区间（规范化后的文本字节偏移与原文不对应），保证清洗出来的人工标签不会泄漏进历史；
+  参数名漏在标签外的 `intent>` 形态会被读回成参数名并从正文里删掉。
+
+#### 2｜双保险：认不出来的 DSML 块也必须走重试，而不是收尾
+
+- `has_unparsed_tool_call_markers` 标记表新增 `｜DSML｜` / `|DSML|`（此前只有精确的
+  `<｜DSML｜tool_calls>`）。该表是 Final 分支前的最后一道安全网：命中即判
+  `TextToolCall` 重发，而不是把整段协议文本当最终回复、任务无总结静默终止。
+- `looks_like_tool_call_anchor` 新增 `has_dsml_call_shape` 分支：要求 ≥2 个 DSML 标签
+  且至少一个带 parameter/invoke/调用/`name=` 语义。单个残留标签（`<｜DSML｜ calls>`）
+  刻意不算调用意图，否则每个碎片都会白白烧掉一轮推理。
+
+#### 3｜`<｜DSML｜ calls>` 乱码为什么会被用户看见
+
+- `strip_degenerate_tool_call_text` 的清洗规则此前只覆盖 `[tool_call: …]`、
+  `<call_name>/<arg_name>/<arg_value>` 等形状，没有任何 DSML 规则。该函数是发前端
+  （`InferenceComplete.content`）与写历史（两处 `history_content`）共同的最后一道清洗，
+  所以补上 DSML 一处即同时修好「界面显示乱码」与「历史里留下乱码轨迹、模型下轮复读」。
+- 清洗只剥标签、不吞正文：万一解析整体落空，剩下的参数值至少还是可读文本。
+  `RE_DSML_RESIDUAL` 的 `>?` 让流式截断留下的半个标签也一并清掉。
+
+#### 4｜「调用工具前必须先准备好必要参数」这条铁律为什么仍然失守
+
+- 光靠提示词加不了这道闸。实测有两处结构性成因：
+  1. **schema 与 executor 约束相反**：`edit_file` 的 `new_str` 描述只写「新内容」，
+     `required` 又刻意置空（为让 executor 给自教学错误），模型读到的信号是「可选」，
+     executor 却硬要它。现在 `old_str` / `new_str` 描述里写明「必填」，并补一条用法
+     指南：删除内容要显式传空串，而不是省略 `new_str`。
+     没有把 `new_str` 真写进 `required`：`executor.rs` 步骤 3.6 的 JSON Schema 预检
+     （`SchemaValidator::validate_params`）跑在所有手写取参检查**之前**，一旦声明必需，
+     模型收到的就只剩 `/new_str: "new_str" is a required property` 这种通用回执，
+     手写回执里「删除传空串 + 正确形态示例」那段永远执行不到——正是
+     `execute_todo_write` 注释里记过的「假防御」陷阱。约束靠描述说清，兜底靠 executor 回执。
+  2. **守卫自己就在造假错误**：`required_params` 表与 executor 的真实取参口径不一致
+     （`todo_write` 写成 `todo`、`search_files` 只认 `content` 而不认按文件名检索的
+     `pattern`、路径只认 `file_path` 而不认 `path` / `file` 别名、path 可缺省的
+     `list_directory` 被登记为必填、registry 里根本不存在的 `structured_edit` 仍留在表里）。
+     守卫比 executor 更严 → 合法调用被框架抢先拒掉，用户看到的「缺必要参数」与真实
+     原因无关。现改为**别名组**判定：某槽位的所有可接受写法都不存在才算缺参，回执里
+     报出 `(path / file_path / file)` 这样的别名清单而不只是第一个名字。
+  3. **拒绝之后不给方向，模型就原样重发**：会话事件 304 的调用参数是
+     `file_path + intent + old_str`，确实没有 `new_str`——模型在表达删除，而工具语义里
+     「省略」不等于「删除」。只回一句「缺少必需参数 new_str」它读不出该传什么，
+     下一轮只能猜（309 那次猜对了：把要保留的下文包进 old_str 再传新值）。
+     判定与文案因此抽成 `missing_params_message` 单独可测：缺的是 `new_str` 时，回执
+     直接给出可照抄的 `"new_str": ""` 并写明「省略该参数不构成删除」。
+- 同一形状在 2026-10-17 的 GUI 会话里又出现一次（任务是删掉一行未使用的 import，
+  `edit_file` 报「缺少必需参数 new_str」）——不是单次抖动，是删除类改写的稳定走偏，
+  所以修在描述/指南/回执三处而不是只加提示词。
+- 另记录一处路径分叉（本次不改）：这条守卫只存在于 `process_tool_calls`（run_single
+  路径），GUI/CLI 的流式路径没有它，所以两次事故里出现的都是 executor 的中文回执而不是
+  框架的英文 `missing required parameter`。刻意不把守卫复制进流式路径——那里的
+  executor 回执更具体，抢先拦截只会把好消息换成差消息。
+
+#### 5｜同一个漂移在另外两条推理路径上完全没闸（本轮补，比主循环更隐蔽）
+
+修完主循环后回头扫：`run_single` 与子代理循环对「工具调用被写成正文」**一道闸都没有**
+（既不调 `recover_text_wrapped_tool_call`，也没有标记兜底重试与残留清洗）。后果分两级：
+
+- `run_single`（CLI 单次执行 / 批量任务）：`tool_calls.is_empty()` 直接把整段协议文本
+  当最终回复交差——与 GUI 那次「任务已完成」一模一样，只是换了条路径，之前以为修好了。
+- **子代理更危险**：协议文本会被当作子代理的 ✅ 成功结论回灌给父代理，全程零报错。
+  事故会话里 4 个子代理死了 2 个（事件 216：explore-3「连续 4 轮未产出任何正文或工具
+  调用，已终止（避免空转冒充成功）」；事件 217：explore-2「第 7 次推理超时（240s 无响应）」），
+  父代理接着就是用一段 DSML 收尾的（事件 334 → 337 的 `Done.output.Text`）——它的子代理
+  只要出现同一种漂移，就会「成功地把乱码当成报告」交回来。
+
+修法是把三道闸收敛成一个 `AgentLoop::reconcile_text_tool_call(content, tool_calls)`，
+三条路径共用同一口径，不许各自再写一份：恢复 → **在清洗之前**判「是否仍是没被解析掉的
+调用」→ 清洗残留。顺序是断言的一部分：先洗再判等于把协议漂移伪装成一段普通正文。
+
+- 主循环 `step_decide` 保持原样（它早有等价三道闸，动它只是无谓的风险）。
+- 两条新路径的重发都带次数上限（run_single 连续 3 轮、子代理沿用 `MAX_EMPTY_ROUNDS`），
+  超限即**诚实报错**，不再拿协议文本冒充结论；与主循环 `TextToolCall` 分支一致，
+  重发时保留该轮正文，否则纠正提醒会指向一条历史里不存在的消息。
+- 顺带修掉子代理历史写入的一处口径：旧代码把原始 `content` 直接写进历史，
+  清洗过的正文反而没进去 → 模型下一轮复读自己上一轮的乱码。
+
+#### 6｜审计日志：`flush()` 每调一次就把整个环形缓冲再追加一遍
+
+这条不来自事故会话，是跑 `cargo test --workspace` 时暴露的：`audit::tests::test_flush_and_load`
+偶发失败，顺着查下去发现的是审计落盘本身的两个真实缺陷。
+
+- **重复落盘**：`flush()` 序列化的是**整个** `recent_entries`（上限 1000 条），又以追加模式
+  写文件。生产里 `SandboxGuard::flush_audit()` 会被反复调用，于是同一批操作被记成 N 份。
+  审计日志是给合规看的证据，重复即失真；10 MB 轮转阈值也会被同一批条目反复撑爆，
+  把真正的历史挤出文件。
+- **驱逐即丢证据**（反方向）：条目被 `max_entries` 从环形缓冲驱逐、而它又还没落盘时，
+  `flush()` 就再也看不到它——高频写入下最早那几次操作的记录会凭空消失。
+
+修法是引入与环形缓冲分离的 `pending` 待写队列：`log()` 同时入队，`flush()` 只写「尚未落盘的
+批次」并在写前 drain，因此幂等；序列化 / 打开 / 写盘任一步失败就把整批**原序放回队首**，
+一次磁盘错误不销毁证据。`load()` 改为按 `entry.id` 去重，旧版本文件里已存在的重复行会被折叠。
+队列类型选 `Arc<Mutex<VecDeque<_>>>` 有两处非显然的理由：`AuditLogger` 是 `Clone` 的，深拷贝
+一份待写队列等于换个形式把重复落盘留下来；用 `Mutex` 而不是 `&mut self` 是为了保住
+`flush(&self)` 的既有签名（`SandboxGuard::flush_audit(&self)` 依赖它）。持锁范围刻意不含
+await——`MutexGuard` 不是 `Send`。
+
+- 一处不把话说满：那次 `test_flush_and_load` 的 0/2 偶发失败与本条两个缺陷**没有必然因果**
+  （`flush()` 全程 await，不存在「还没写完就去读」的竞态），所以不冒充已解释的现象；
+  修完后该用例与新增用例连跑稳定通过。
+
+### 收尾：那次失败调用本该删掉的 dead_code
+
+`cargo check --workspace --all-targets` 现在**零告警**。事故会话当时正在删这三处
+`dead_code`，其中一处正是被 `new_str` 缺失挡回去的：
+
+- `AgentLoop::locked` 字段（写入后从未读取；事件 304 那次失败的 edit_file 删的就是它）
+- `AgentLoop::tool_params`（无调用者，且表里还留着 `todo_write => "todo"` 这种与真实
+  参数名相反的过时映射——正是第 4 节里守卫造假错误的同款病灶）
+- `sinocode-tools` 的 `generate_edit_diff_probe`（`#[cfg(test)]` 转发壳，测试实际直连
+  私有函数，它从未被引用）
+
+### 回归测试
+
+- `sinocode-core`：`REPRO_DSML_NO_WRAPPER` / `REPRO_DSML_LOCALIZED_TAGS` /
+  `REPRO_DSML_STRAY_ARTIFACT` 三个夹具逐字取自事故会话，分别断言「恢复成可执行调用」
+  「DSML 块判为待重试而非 Final」「残留片段被清空」；另加
+  `repro_canonical_dsml_block_still_parses`（规范形状不得因重写回归）与
+  `required_params_matches_executor_aliases`（守卫口径必须与 executor 一致）与
+  `missing_new_str_receipt_teaches_empty_string_deletion`（缺参回执要教删除写法、
+  且显式空串不得被守卫误拒）、
+  `reconcile_text_tool_call_recovers_or_flags_but_never_fakes_completion`（能恢复的恢复、
+  恢复不了的判重发、正常正文不误伤，且顺序为「判定早于清洗」）。
+- `sinocode-core::subagent`：`test_text_written_tool_call_subagent_not_reported_success`
+  用桩 provider 端到端锁住「协议正文不得当成子代理结论」——断言 success=false、
+  回灌父代理的内容里没有协议标签、失败原因写明「无法解析」。
+- `sinocode-tools`：`test_edit_file_missing_new_str_error_teaches_correct_shape`
+  锁住回执的教学性（含别名、正确形态示例、删除要传空串），
+  `test_edit_file_empty_new_str_deletes_matched_segment` 保证回执承诺的语义真的成立。
+- `sinocode-sandbox`：`test_flush_is_idempotent_and_load_dedupes`（连 flush 三次磁盘仍只有
+  2 行、后续新增条目只追加那一条、文件里同 id 的重复行被折叠）、
+  `test_flush_covers_evicted_entries`（缓冲上限 2 却写 5 条，落盘后仍能完整读回 5 条）。
+- 全量验证（2026-10-17 本机 GNU 工具链）：`cargo test --workspace --no-fail-fast` 32 个测试
+  目标全绿，合计 3434 passed / 0 failed（sinocode-core 2051、sinocode-tools 570、
+  sinocode-sandbox 86）；`cargo check --workspace --all-targets` 零告警。
+- 一处如实交代，不冒充已达标：`cargo clippy --workspace --all-targets -- -D warnings`
+  在 master 上**本来就是红的**——24 处 lint（clippy 1.99 新增的 `double_must_use`、
+  `question_mark`、`needless_borrow`、`chunks_exact` 等）分布在 tools / core / plugins /
+  cli / gui / models 六个 crate，逐条比对过改动行号，**没有一处落在本轮碰过的代码上**。
+  `ci.yml` 的 clippy job 只监听 `main` / `develop`，本仓只有 `master`（远端 Gitee），
+  这道门实际不跑，因此不把它算作本次发版的回归；单独做 lint sweep 与否另议。
+
+### 影响面
+
+- 改了 `edit_file` 的参数描述与用法指南 → 工具 schema 参与静态系统提示词前缀，
+  首次生效会有一次性的提示词缓存重暖（此后恢复正常命中）。
+- 新增解析器辅助函数（`normalize_dsml_tags` 等）与标记表条目只扩大识别范围，
+  不改变任何既有成功路径的语义。
+- **行为面最大的一处**：`run_single` 与子代理循环新增闸后，原先会「静默成功」的漂移
+  现在变成要么恢复成真实调用、要么重发、超限后**明确失败**。CLI 单次执行 / 批量任务 /
+  并行子代理的返回值因此可能出现以前没有的失败态——这是有意收紧：拿协议文本当结论
+  比报失败更贵。
+- 四道闸的判定函数由私有改 `pub(crate)`（仅可见性，无行为变化）。
+- 审计日志侧：`flush()` 的口径由「把内存里剩下的全量重刷一遍」改成「只写还没落盘的批次」。
+  本仓没有依赖旧口径的调用者（`flush_audit` 只在 sandbox 测试里被调），但任何外部使用者
+  若指望「flush 一次就把当前内存快照全量写盘」，语义已变。`load()` 现按 `entry.id` 折叠重复行。
+
+### 其它
+
+- 文本工具调用重试提示里的过时工具名 `list_files` 改为 schema 中的规范名
+  `list_directory`。`list_files` 作为别名仍能执行，但提示与 schema 说法不一致，
+  会把模型引导到它在本轮工具列表里找不到的名字上。
+
 ## [1.0.479] — 2026-10-16
 
 ### 修复 2026-10-16 20:26 会话暴露的五类问题

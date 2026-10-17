@@ -54,6 +54,16 @@ pub struct AuditLogger {
     log_file: PathBuf,
     /// 内存中的日志条目（最近 N 条）
     recent_entries: VecDeque<AuditEntry>,
+    /// 尚未落盘的条目队列（v1.0.480：让 flush 幂等）
+    ///
+    /// 旧实现每次 flush 都把**整个** `recent_entries` 环形缓冲 append 进 JSONL，
+    /// 于是第二次 flush 就把同一批条目再写一遍；`load` 又不按 id 去重，重启后
+    /// `count()` 与审计导出被同一条记录刷屏。审计日志是安全证据，重复即失真。
+    /// 用 `Mutex` 而非 `&mut self`，是为了保住 `flush(&self)` 的既有签名
+    /// （`SandboxGuard::flush(&self)` 依赖它）。外层 `Arc` 是必须的：`AuditLogger`
+    /// 是 `Clone` 的，深拷贝一份待写队列会让每个克隆都把同一批条目再落盘一次，
+    /// 那等于把重复写盘换了个形式留下。
+    pending: std::sync::Arc<std::sync::Mutex<VecDeque<AuditEntry>>>,
     /// 最大内存条目数
     max_entries: usize,
     /// 日志文件最大字节数（超过则轮转）
@@ -74,6 +84,7 @@ impl AuditLogger {
         Self {
             log_file,
             recent_entries: VecDeque::with_capacity(DEFAULT_MAX_ENTRIES),
+            pending: std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new())),
             max_entries: DEFAULT_MAX_ENTRIES,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
         }
@@ -85,6 +96,7 @@ impl AuditLogger {
         Self {
             log_file,
             recent_entries: VecDeque::with_capacity(max_entries),
+            pending: std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new())),
             max_entries,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
         }
@@ -103,6 +115,12 @@ impl AuditLogger {
         // 添加到内存
         if self.recent_entries.len() >= self.max_entries {
             self.recent_entries.pop_front();
+        }
+        // 待写队列与环形缓冲分开记：条目被 `max_entries` 驱逐之前必须先落到磁盘。
+        // 旧实现只写「内存里还剩的那些」，高频写入下早期条目会被驱逐掉，
+        // 于是那几次操作的审计证据凭空消失。
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.push_back(entry.clone());
         }
         self.recent_entries.push_back(entry);
     }
@@ -207,11 +225,44 @@ impl AuditLogger {
             .collect()
     }
 
-    /// 持久化日志到磁盘（JSONL 格式：每行一个 JSON 对象）
+    /// 持久化尚未落盘的条目到磁盘（JSONL 格式：每行一个 JSON 对象）
     ///
+    /// 幂等：同一条记录只会落盘一次，重复调用 `flush()` 不会再追加一遍。
     /// 写入前检查文件大小，超过 `max_file_bytes` 时自动轮转：
     /// `sandbox_audit.jsonl` → `sandbox_audit.jsonl.1` → `sandbox_audit.jsonl.2` → ...（最多保留 3 个轮转文件）
     pub async fn flush(&self) -> SandboxResult<()> {
+        // 先整体取走待写队列再 await：`MutexGuard` 不是 `Send`，
+        // 让它跨过 await 会在 tokio 任务里编译失败，所以这里刻意把持锁范围
+        // 限制在无 await 的同一段里。
+        let batch = match self.pending.lock() {
+            Ok(mut pending) => std::mem::take(&mut *pending),
+            // 毒化只说明别处在持锁时 panic 过，队列内容仍完整，照旧取用。
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+
+        if batch.is_empty() {
+            return Ok(());
+        }
+
+        if let Err(e) = self.write_batch(&batch).await {
+            // 写失败必须原序放回队首：这些条目的审计证据只能等到下次 flush 再落盘，
+            // 绝不能因为一次磁盘错误被静默丢弃。
+            if let Ok(mut pending) = self.pending.lock() {
+                for entry in batch.into_iter().rev() {
+                    pending.push_front(entry);
+                }
+            }
+            return Err(e);
+        }
+
+        Ok(())
+    }
+
+    /// `flush()` 的实际写盘动作：建目录 → 按需轮转 → 追加本批
+    async fn write_batch(&self, batch: &VecDeque<AuditEntry>) -> SandboxResult<()> {
+        use tokio::fs::OpenOptions;
+        use tokio::io::AsyncWriteExt;
+
         // 确保目录存在
         if let Some(parent) = self.log_file.parent() {
             tokio::fs::create_dir_all(parent)
@@ -226,30 +277,25 @@ impl AuditLogger {
             }
         }
 
-        // 将内存中的条目追加写入文件
         let mut lines = String::new();
-        for entry in &self.recent_entries {
+        for entry in batch {
             let json = serde_json::to_string(entry)
                 .map_err(|e| SandboxError::AuditError(format!("序列化日志条目失败: {}", e)))?;
             lines.push_str(&json);
             lines.push('\n');
         }
 
-        if !lines.is_empty() {
-            // 使用追加模式写入，避免覆盖磁盘上已有的历史审计条目
-            // （recent_entries 是有上限的环形缓冲，旧条目被驱逐后若用 write 覆盖会丢失）
-            use tokio::fs::OpenOptions;
-            use tokio::io::AsyncWriteExt;
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.log_file)
-                .await
-                .map_err(|e| SandboxError::AuditError(format!("打开日志文件失败: {}", e)))?;
-            file.write_all(lines.as_bytes())
-                .await
-                .map_err(|e| SandboxError::AuditError(format!("写入日志文件失败: {}", e)))?;
-        }
+        // 使用追加模式写入，避免覆盖磁盘上已有的历史审计条目
+        // （recent_entries 是有上限的环形缓冲，旧条目被驱逐后若用 write 覆盖会丢失）
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_file)
+            .await
+            .map_err(|e| SandboxError::AuditError(format!("打开日志文件失败: {}", e)))?;
+        file.write_all(lines.as_bytes())
+            .await
+            .map_err(|e| SandboxError::AuditError(format!("写入日志文件失败: {}", e)))?;
 
         Ok(())
     }
@@ -319,6 +365,14 @@ impl AuditLogger {
             .await
             .map_err(|e| SandboxError::AuditError(format!("读取日志文件失败: {}", e)))?;
 
+        // 按 id 去重：同一份历史被重复加载（或文件里本就有旧实现留下的重复行）时，
+        // 只保留一条。审计条目重复 = 证据失真，`count()` 也会虚高。
+        let mut seen_ids: std::collections::HashSet<String> = self
+            .recent_entries
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect();
+
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -327,6 +381,9 @@ impl AuditLogger {
 
             match serde_json::from_str::<AuditEntry>(line) {
                 Ok(entry) => {
+                    if !seen_ids.insert(entry.id.clone()) {
+                        continue;
+                    }
                     if self.recent_entries.len() >= self.max_entries {
                         self.recent_entries.pop_front();
                     }
@@ -568,6 +625,97 @@ mod tests {
         let mut logger2 = AuditLogger::new(path);
         logger2.load().await.unwrap();
         assert_eq!(logger2.count(), 2);
+    }
+
+    /// v1.0.480 回归：`flush()` 必须幂等，`load()` 必须按 id 去重。
+    ///
+    /// 旧实现每次 flush 追加**整个**环形缓冲，第二次 flush 就把同一批条目再写一遍；
+    /// 审计日志是安全证据，重复即失真。
+    #[tokio::test]
+    async fn test_flush_is_idempotent_and_load_dedupes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+
+        let mut logger = AuditLogger::new(path.clone());
+        logger
+            .log(make_entry(
+                OperationType::FileRead,
+                "a.rs",
+                RiskLevel::Low,
+                ApprovalResult::Approved,
+            ))
+            .await;
+        logger
+            .log(make_entry(
+                OperationType::FileDelete,
+                "b.rs",
+                RiskLevel::Dangerous,
+                ApprovalResult::Denied {
+                    reason: "危险".to_string(),
+                },
+            ))
+            .await;
+
+        for _ in 0..3 {
+            logger.flush().await.unwrap();
+        }
+        let raw = tokio::fs::read_to_string(logger.log_file_path())
+            .await
+            .unwrap();
+        assert_eq!(
+            raw.lines().count(),
+            2,
+            "重复 flush 不得把同一批条目再写一遍，实际:\n{}",
+            raw
+        );
+
+        logger
+            .log(make_entry(
+                OperationType::CommandExecute,
+                "ls",
+                RiskLevel::Low,
+                ApprovalResult::Approved,
+            ))
+            .await;
+        logger.flush().await.unwrap();
+        let mut logger2 = AuditLogger::new(path);
+        logger2.load().await.unwrap();
+        assert_eq!(logger2.count(), 3);
+
+        // 旧版本遗留在文件里的重复行，load 时按 id 折叠成一条
+        let dup = raw.lines().next().unwrap().to_string();
+        tokio::fs::write(logger.log_file_path(), format!("{}\n{}\n", dup, dup))
+            .await
+            .unwrap();
+        let mut logger3 = AuditLogger::new(dir.path().to_path_buf());
+        logger3.load().await.unwrap();
+        assert_eq!(logger3.count(), 1, "同 id 的重复行必须折叠");
+    }
+
+    /// v1.0.480 回归：条目被 `max_entries` 驱逐之前必须先落到磁盘。
+    ///
+    /// 旧 flush 只写「内存里还剩的那些」，高频写入下早期操作的审计证据会凭空消失。
+    #[tokio::test]
+    async fn test_flush_covers_evicted_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = AuditLogger::with_max_entries(dir.path().to_path_buf(), 2);
+
+        for i in 0..5 {
+            logger
+                .log(make_entry(
+                    OperationType::FileRead,
+                    &format!("file_{}.rs", i),
+                    RiskLevel::Low,
+                    ApprovalResult::Approved,
+                ))
+                .await;
+        }
+        assert_eq!(logger.count(), 2);
+        logger.flush().await.unwrap();
+
+        let mut reloaded = AuditLogger::with_max_entries(dir.path().to_path_buf(), 100);
+        reloaded.load().await.unwrap();
+        assert_eq!(reloaded.count(), 5, "被驱逐的 3 条也必须落盘");
     }
 
     #[tokio::test]

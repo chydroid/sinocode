@@ -3003,8 +3003,6 @@ pub struct AgentLoop {
     /// 连续调用记录（用于检测停滞性的重复工具调用）
     /// 键：工具名；值：该工具最近调用的 (参数摘要, 参数) 元组，最多保留 5 条
     consecutive_tool_calls: std::collections::HashMap<String, Vec<(String, serde_json::Value)>>,
-    /// 模型是否锁定，不允许再次调用
-    locked: bool,
 
     /// 本轮推理累计的思考内容（v1.0.444 新增）。
     ///
@@ -3871,7 +3869,6 @@ impl AgentLoop {
             last_finish_reason: None,
             last_inference_had_thinking: false,
             consecutive_tool_calls: std::collections::HashMap::new(),
-            locked: false,
             last_inference_reasoning: None,
             last_user_input: None,
             task_goal: String::new(),
@@ -6072,41 +6069,109 @@ impl AgentLoop {
     }
 
     /// Get required parameters for known tools
-    fn required_params(tool_name: &str) -> Option<Vec<&'static str>> {
+    ///
+    /// 每个槽位列出**可接受的别名**，任一存在即视为已提供。
+    ///
+    /// v1.0.480：改为别名感知并修正错项。这张表必须与
+    /// `crates/sinocode-tools/src/executor.rs` 的实际取参逻辑一致，否则它比 executor
+    /// 更严，会在 run_single 路径上抢先拒掉合法调用，制造出与真实原因无关的
+    /// 「missing required parameter」。实测错项：
+    ///   · `todo_write` 写成 `todo`，真实参数名是 `todos`；
+    ///   · `search_files` 只认 `content`，而按文件名 glob 检索的合法写法是 `pattern`；
+    ///   · `read_file` / `edit_file` 只认 `file_path`，executor 同时接受 `path` / `file`；
+    ///   · `list_directory` 的 path 可缺省（回退项目根目录），却被列为必需；
+    ///   · `structured_edit` 在 registry 里根本不存在，条目是死的。
+    /// 原则：只登记「executor 一定会失败」的参数，能靠缺省值工作的工具不要写进来。
+    fn required_params(tool_name: &str) -> Option<Vec<&'static [&'static str]>> {
+        const PATH: &[&str] = &["file_path", "path", "file"];
+        const OLD_STR: &[&str] = &["old_str", "old_string"];
+        const NEW_STR: &[&str] = &["new_str", "new_string"];
         match tool_name {
-            "read_file" => Some(vec!["file_path"]),
-            "read_file_lines" => Some(vec!["file_path"]),
-            "list_directory" => Some(vec!["path"]),
-            "run_command" => Some(vec!["command"]),
-            "write_file" => Some(vec!["file_path"]),
-            "edit_file" => Some(vec!["file_path", "old_str", "new_str"]),
-            "structured_edit" => Some(vec!["file_path", "old_str", "new_str"]),
-            "search_files" => Some(vec!["content"]),
-            "todo_write" => Some(vec!["todo"]),
-            "read_tool_result" => Some(vec!["tool_call_id"]),
-            "run_subagents_parallel" => Some(vec!["tasks"]),
-            "create_agent_session" => Some(vec!["prompt"]),
-            "ask_user" => Some(vec!["question"]),
+            "read_file" | "read_file_lines" | "write_file" => Some(vec![PATH]),
+            "run_command" => Some(vec![&["command"]]),
+            "edit_file" => Some(vec![PATH, OLD_STR, NEW_STR]),
+            "search_files" => Some(vec![&[
+                "content",
+                "grep",
+                "search_content",
+                "pattern",
+                "query",
+                "search",
+            ]]),
+            "todo_write" => Some(vec![&["todos", "todo"]]),
+            "read_tool_result" => Some(vec![&["tool_call_id", "id"]]),
+            "run_subagents_parallel" => Some(vec![&["tasks"]]),
+            "create_agent_session" => Some(vec![&["prompt"]]),
+            "ask_user" => Some(vec![&["question"]]),
             _ => None,
         }
     }
 
-    /// Get parameter names for error messages
-    fn tool_params(tool_name: &str) -> &'static str {
-        match tool_name {
-            "read_file" => "file_path",
-            "list_directory" => "path",
-            "run_command" => "command",
-            "write_file" => "file_path",
-            "edit_file" => "file_path, old_str, new_str",
-            "search_files" => "content or pattern",
-            "todo_write" => "todo",
-            "read_tool_result" => "tool_call_id",
-            "run_subagents_parallel" => "tasks",
-            "create_agent_session" => "prompt",
-            "ask_user" => "question",
-            _ => "required parameters",
+    /// v1.0.480：把「模型把工具调用写成正文」这类协议漂移收敛成一次调用，供
+    /// `run_single` 与子代理循环复用（主循环走 `step_decide` + `classify_assistant_step`，
+    /// 早已具备等价三道闸，这两条路径却一条都没有）。
+    ///
+    /// 三步各自对应一个真实事故形状：
+    ///   1. `recover` —— 能从文本里恢复出可执行的调用，任务继续，而不是就地收尾；
+    ///   2. `strip` —— 恢复不了的协议残留不能进历史/界面，否则模型下一轮复读乱码；
+    ///   3. `needs_call_retry` —— 清洗后正文里仍留着吃不下的调用标记，说明这轮的本意
+    ///      是调工具。**必须重发**，不能当最终回复：事故里父代理正是拿一段 DSML
+    ///      文本当「任务已完成」收尾的。
+    ///
+    /// 返回 `(恢复出的调用数, 是否应当按未解析调用重发)`。
+    pub(crate) fn reconcile_text_tool_call(
+        content: &mut String,
+        tool_calls: &mut Vec<ToolCall>,
+    ) -> (usize, bool) {
+        let recovered = Self::recover_text_wrapped_tool_call(content, tool_calls);
+        // 判定必须在清洗**之前**做，与主循环的顺序一致（step_decide 先 recover、
+        // 再拿原始正文分类、最后才清洗发出）。清洗会把标记剥光，先洗再判等于把
+        // 「协议漂移」伪装成「一段普通正文」，正是要防的假完成。
+        let needs_call_retry = tool_calls.is_empty()
+            && (Self::has_unparsed_tool_call_markers(content)
+                || Self::looks_like_tool_call_anchor(content));
+        let cleaned = Self::strip_degenerate_tool_call_text(content);
+        if &cleaned != content {
+            *content = cleaned;
         }
+        (recovered, needs_call_retry)
+    }
+
+    /// v1.0.480：缺参守卫的回执文案（抽成纯函数便于测试）。
+    ///
+    /// 这条消息是模型唯一的纠错线索，所以必须一次说清两件事：
+    ///   · 括号组内是**别名**，补齐任一即可（只报第一个名字会让模型补一个 executor
+    ///     不认的键，于是反复失败——v1.0.480 事故里的 `todo` / `todos` 就是这样）；
+    ///   · 缺的是 `new_str` 时给出删除写法。实测模型把「省略 new_str」当成删除
+    ///     （会话事件 304：file_path + intent + old_str，没有 new_str），
+    ///     光拒绝不给正确写法，它下一轮只会原样重发。
+    fn missing_params_message(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+        let required = Self::required_params(tool_name)?;
+        let missing: Vec<String> = required
+            .iter()
+            .filter(|aliases| !aliases.iter().any(|a| args.get(*a).is_some()))
+            .map(|aliases| aliases.join(" / "))
+            .collect();
+        if missing.is_empty() {
+            return None;
+        }
+        let list = missing
+            .iter()
+            .map(|m| format!("({m})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut msg = format!(
+            "Error: tool '{}' missing required parameter(s): {}. \
+             每个括号组内任一别名补齐即可，例如 (path / file_path / file) 只需给一个。",
+            tool_name, list
+        );
+        if missing.iter().any(|m| m.contains("new_str")) {
+            msg.push_str(
+                "\n若是想删除 old_str 命中的片段，请显式传 \"new_str\": \"\"（空串）；\
+                 省略该参数不构成删除。",
+            );
+        }
+        Some(msg)
     }
 
     // Record a tool call for consecutive call tracking
@@ -6363,6 +6428,9 @@ impl AgentLoop {
         // 断路器：连续"仅空工具名/空ID 且无正文"响应计数。
         // 防止模型因协议缺陷反复返回空工具调用，陷入"跳过→反馈→再返回"死循环（耗尽速率/认证配额）
         let mut consecutive_empty_tool_runs: u32 = 0;
+        // v1.0.480：正文里写着工具调用但解析不出结构化调用的连续轮数（与上面同构，
+        // 都必须有上限，否则「重发提醒 → 模型原样再发」会变成死循环）
+        let mut consecutive_textual_calls: u32 = 0;
 
         // Agent 循环：推理 → 工具调用 → 推理 → ...
         for i in 0..self.config.max_iterations {
@@ -6556,7 +6624,7 @@ impl AgentLoop {
             let infer_result =
                 tokio::time::timeout(inference_timeout, self.infer_stream(request)).await;
 
-            let (content, mut tool_calls) = match infer_result {
+            let (mut content, mut tool_calls) = match infer_result {
                 Ok(Ok(result)) => {
                     // 推理成功，重置连续超时计数
                     self.state.consecutive_timeouts = 0;
@@ -6722,6 +6790,45 @@ impl AgentLoop {
                 continue;
             }
             consecutive_empty_tool_runs = 0;
+
+            // v1.0.480：这条路径（CLI 单次执行 / 批量任务）此前一道「工具调用被写成正文」
+            // 的闸都没有：不从正文恢复调用、不清洗协议残留，于是下面
+            // `tool_calls.is_empty()` 会把整段协议文本当最终回复交差 —— 与 2026-10-16
+            // GUI 事故同一根因，只是换了路径（主循环走 step_decide，早已具备等价三道闸）。
+            let (recovered, needs_call_retry) =
+                Self::reconcile_text_tool_call(&mut content, &mut tool_calls);
+            if recovered > 0 {
+                info!("run_single 从正文恢复出 {} 个文本化工具调用", recovered);
+            }
+            if needs_call_retry {
+                consecutive_textual_calls += 1;
+                if consecutive_textual_calls >= 3 {
+                    warn!(
+                        "模型连续 {} 轮把工具调用写成正文且框架无法解析，终止 run_single",
+                        consecutive_textual_calls
+                    );
+                    final_message = "模型连续多轮把工具调用写进正文，框架无法解析执行，已停止：\
+                     本轮没有拿到任何工具结果，不能当作任务完成。请切换模型或提供商后重试。"
+                        .to_string();
+                    success = false;
+                    break;
+                }
+                warn!(
+                    "run_single 正文含未解析的工具调用标记（第 {} 次），注入重发提醒",
+                    consecutive_textual_calls
+                );
+                // 与主循环 TextToolCall 分支一致：保留这轮的正文（模型要能在历史里看到
+                // 自己说了什么，否则纠正提醒指向一条不存在的消息），再追加重发要求。
+                if !content.trim().is_empty() {
+                    self.messages.push(ChatMessage::assistant(&content));
+                }
+                self.messages.push(ChatMessage::user(
+                    "【系统纠正】你上一轮把工具调用写进了正文，框架无法执行，本轮没有产生任何工具结果。\
+                     请用原生 tool_calls 重新发起这一轮；若确实无需调用工具，请直接用文字回答。",
+                ));
+                continue;
+            }
+            consecutive_textual_calls = 0;
 
             // 清洗模型退化输出的空链接引用伪语法与 U+FFFC（见 strip_empty_link_refs 注释）
             let history_content = Self::strip_empty_link_refs(&content);
@@ -12794,7 +12901,7 @@ impl AgentLoop {
     /// 恢复成功后从 content 中移除已解析的工具调用部分。
     ///
     /// 返回恢复的工具调用数量。
-    fn recover_text_wrapped_tool_call(
+    pub(crate) fn recover_text_wrapped_tool_call(
         content: &mut String,
         tool_calls: &mut Vec<ToolCall>,
     ) -> usize {
@@ -13252,9 +13359,9 @@ impl AgentLoop {
         })
     }
 
-    /// 解析 DSML 格式的工具调用（MiniMax 模型格式）
+    /// 解析 DSML 格式的工具调用（DeepSeek / MiniMax 的特殊记号序列化）
     ///
-    /// 格式示例：
+    /// 规范形状：
     /// ```xml
     /// <｜DSML｜tool_calls>
     /// <｜DSML｜invoke name="read_file">
@@ -13262,69 +13369,228 @@ impl AgentLoop {
     /// </｜DSML｜invoke>
     /// </｜DSML｜tool_calls>
     /// ```
+    ///
+    /// v1.0.480：整段重写。旧实现硬要求「精确的 `<｜DSML｜tool_calls>` 外层标记」+
+    /// 「`<｜DSML｜invoke name="x">` 属性写法」，`text.find(start_marker)?` 一找不到外层
+    /// 标记就整体返回 None。实测事故会话 session_202610162240193770000
+    /// （deepseek-v4.1-flash）的三处真实形状没有一个满足：
+    ///   · 外层标记整个缺失，正文直接以 `<｜DSML｜invoke name="run_command">` 开头；
+    ///   · 标签名被本地化：`<｜DSML｜调用 run_subagents_parallel>`；
+    ///   · 参数名写法漂移：`<｜DSML｜parameter=tasks>`（无引号）、
+    ///     `<｜DSML｜parameter>intent>值`（名字漏在标签外的正文里）、闭合写成裸 `</｜DSML｜>`。
+    /// 于是恢复链一个调用都拿不到 → `looks_like_tool_call_anchor` 同样认不出（它只认
+    /// ASCII `<invoke`）→ 分类器判 Final → 整段工具调用被当作最终回复写进历史并结束任务，
+    /// 用户看到的就是「乱码 + 任务假完成」。
+    ///
+    /// 新策略：先把 DSML 记号**规范化**成通用 `<invoke name="x">` / `<parameter name="k">`
+    /// 形状，再交给已验证足够宽容的 `parse_invoke_anchor_format` 解析（复用既有容错逻辑，
+    /// 不再造第二套）。cleaned_text 仍按**原文**的 DSML 产物区间重建，避免规范化出来的
+    /// 人工标签泄漏进历史正文。
     #[allow(clippy::regex_creation_in_loops)]
     fn parse_dsml_tool_call_format(text: &str) -> Option<ToolCallRecovery> {
-        let start_marker = "<｜DSML｜tool_calls>";
-        let end_marker = "</｜DSML｜tool_calls>";
+        let normalized = Self::normalize_dsml_tags(text)?;
+        let mut recovery = Self::parse_invoke_anchor_format(&normalized)?;
+        let (span_start, span_end) = Self::dsml_artifact_span(text)?;
+        recovery.cleaned_text = format!("{}{}", &text[..span_start], &text[span_end..])
+            .trim()
+            .to_string();
+        info!(
+            "DSML 工具调用解析成功：{} 个调用（记号规范化后复用泛型锚点解析）",
+            recovery.calls.len()
+        );
+        Some(recovery)
+    }
 
-        let start_pos = text.find(start_marker)?;
-        let end_pos = text.find(end_marker)?;
-        if end_pos <= start_pos + start_marker.len() {
-            return None;
-        }
+    /// DSML 标签匹配：`<｜DSML｜xxx>` / `</｜DSML｜>`
+    ///
+    /// 分隔符实测是全角竖线 U+FF5C，但模型也会漂移到 ASCII `|`，两者都收。
+    /// `[^\n<>]*` 而非 `[^<>]*`：标签内禁止跨行，否则流式截断留下的半个标签会把
+    /// 后面的正常正文整段吞掉。
+    fn dsml_tag_re() -> &'static regex::Regex {
+        static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"</?[|｜]\s*DSML\s*[|｜][^\n<>]*>")
+                .expect("DSML 标签模式为编译期常量，必须合法")
+        });
+        &RE
+    }
 
-        let block = &text[start_pos + start_marker.len()..end_pos];
-        let mut calls = Vec::new();
-
-        // 解析每个 <｜DSML｜invoke ...>...</｜DSML｜invoke> 块
-        let invoke_pattern =
-            regex::Regex::new(r#"<｜DSML｜invoke\s+name="([^"]+)"\s*>(.*?)</｜DSML｜invoke>"#)
-                .ok()?;
-
-        for invoke_cap in invoke_pattern.captures_iter(block) {
-            let name = invoke_cap.get(1)?.as_str().to_string();
-            let invoke_body = invoke_cap.get(2)?.as_str();
-            #[allow(clippy::regex_creation_in_loops)]
-            // 解析 <｜DSML｜parameter name="xxx">value</｜DSML｜parameter>
-            let param_pattern = regex::Regex::new(
-                r#"<｜DSML｜parameter\s+name="([^"]+)"\s*>(.*?)</｜DSML｜parameter>"#,
-            )
-            .ok()?;
-
-            let mut args = serde_json::Map::new();
-            for param_cap in param_pattern.captures_iter(invoke_body) {
-                let param_name = param_cap.get(1)?.as_str().to_string();
-                let param_value = param_cap.get(2)?.as_str().trim().to_string();
-                // 尝试解析为 JSON 值，失败则作为字符串
-                let value = serde_json::from_str::<serde_json::Value>(&param_value)
-                    .unwrap_or(serde_json::Value::String(param_value));
-                args.insert(param_name, value);
-            }
-
-            calls.push(ToolCall {
-                id: format!("dsml_{}", uuid::Uuid::new_v4().as_simple()),
-                call_type: "function".to_string(),
-                function: FunctionCall {
-                    name,
-                    arguments: serde_json::Value::Object(args).to_string(),
-                },
+    /// DSML 产物在原文中的字节区间：首个标签起点 ~ 末个标签终点
+    ///
+    /// 必须用原文算：规范化之后的文本与原文字节偏移已不对应，按它切除会切错位置。
+    fn dsml_artifact_span(text: &str) -> Option<(usize, usize)> {
+        let mut span: Option<(usize, usize)> = None;
+        for m in Self::dsml_tag_re().find_iter(text) {
+            span = Some(match span {
+                Some((start, _)) => (start, m.end()),
+                None => (m.start(), m.end()),
             });
         }
+        span
+    }
 
-        if calls.is_empty() {
+    /// 取单个 DSML 标签里的记号名与属性串（`</｜DSML｜parameter>` → `parameter`）
+    fn dsml_tag_body(tag: &str) -> Option<&str> {
+        static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"^</?[|｜]\s*DSML\s*[|｜]\s*([^<>]*)>$")
+                .expect("DSML 标签体模式为编译期常量，必须合法")
+        });
+        RE.captures(tag)?.get(1).map(|m| m.as_str())
+    }
+
+    /// 从标签体提取键名，兼容 `name="k"` / `=k` / 裸词 `k` 三种写法
+    ///
+    /// `keyword` 是已知标签名（parameter / invoke / 调用），先剥掉它再取剩下的第一个
+    /// 标识符。`name` 自身不算键名——否则残缺写法 `parameter name=` 会解析出一个名为
+    /// name 的幽灵参数。
+    fn dsml_tag_key(body: &str, keyword: &str) -> Option<String> {
+        static RE_NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r#"name\s*=\s*"([^"]+)""#)
+                .expect("RE_NAMED 模式为编译期常量，必须合法")
+        });
+        static RE_IDENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"[A-Za-z_][A-Za-z0-9_.\-]*")
+                .expect("RE_IDENT 模式为编译期常量，必须合法")
+        });
+        if let Some(c) = RE_NAMED.captures(body) {
+            return c.get(1).map(|m| m.as_str().to_string());
+        }
+        let after = body.rsplit(keyword).next().unwrap_or("");
+        let key = RE_IDENT.find(after).map(|m| m.as_str().to_string())?;
+        if key == "name" {
             return None;
         }
+        Some(key)
+    }
 
-        let cleaned = format!(
-            "{}{}",
-            &text[..start_pos],
-            &text[end_pos + end_marker.len()..]
-        );
+    /// 把 DSML 记号逐标签改写为通用 XML 标签，标签之间的正文原样保留
+    ///
+    /// 返回 None 表示 DSML 标签不足 2 个：单个 `<｜DSML｜ calls>` 之类的残留片段不构成
+    /// 一次调用，只应由 strip_degenerate_tool_call_text 清洗，不该进解析路径。
+    fn normalize_dsml_tags(text: &str) -> Option<String> {
+        let tags: Vec<(usize, usize, String)> = Self::dsml_tag_re()
+            .find_iter(text)
+            .map(|m| (m.start(), m.end(), m.as_str().to_string()))
+            .collect();
+        if tags.len() < 2 {
+            return None;
+        }
+        // 实测漂移 `<｜DSML｜parameter>intent>值`：参数名漏在标签外的正文开头
+        static RE_LEAKED_NAME: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r#"^\s*([A-Za-z_][A-Za-z0-9_.\-]*)>"#)
+                    .expect("RE_LEAKED_NAME 模式为编译期常量，必须合法")
+            });
 
-        Some(ToolCallRecovery {
-            calls,
-            cleaned_text: cleaned,
-        })
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        // 裸闭合标签 `</｜DSML｜>` 到底闭合了谁，只能靠这对状态判定
+        let mut inside_param = false;
+        let mut inside_invoke = false;
+        // 闭标签用 concat! 拼出，避免与正文里的同名标记在源码里混淆
+        const CLOSE_PARAM: &str = concat!("<", "/parameter", ">");
+        const CLOSE_INVOKE: &str = concat!("<", "/invoke", ">");
+
+        for (idx, (start, end, raw)) in tags.iter().enumerate() {
+            out.push_str(&text[cursor..*start]);
+            cursor = *end;
+
+            let body = Self::dsml_tag_body(raw).unwrap_or("");
+            let lowered = body.to_ascii_lowercase();
+            let is_param = lowered.contains("parameter");
+            let is_invoke = lowered.contains("invoke") || body.contains("调用");
+            let is_wrapper = lowered.contains("tool_calls")
+                || lowered.contains("function_calls")
+                || lowered.trim() == "calls";
+            if raw.starts_with("</") {
+                // 闭标签：先认标签自带的类型，认不出来再退到状态机兜底
+                if is_param {
+                    out.push_str(CLOSE_PARAM);
+                    inside_param = false;
+                } else if is_invoke {
+                    if inside_param {
+                        out.push_str(CLOSE_PARAM);
+                        inside_param = false;
+                    }
+                    out.push_str(CLOSE_INVOKE);
+                    inside_invoke = false;
+                } else if is_wrapper {
+                    if inside_param {
+                        out.push_str(CLOSE_PARAM);
+                        inside_param = false;
+                    }
+                    if inside_invoke {
+                        out.push_str(CLOSE_INVOKE);
+                        inside_invoke = false;
+                    }
+                } else if inside_param {
+                    // 裸闭合：优先闭合尚未关闭的最内层结构
+                    out.push_str(CLOSE_PARAM);
+                    inside_param = false;
+                } else if inside_invoke {
+                    out.push_str(CLOSE_INVOKE);
+                    inside_invoke = false;
+                }
+                continue;
+            }
+            if is_param {
+                let mut key = Self::dsml_tag_key(body, "parameter");
+                if key.is_none() {
+                    // 名字漏在标签外时读回来，并把这段 `intent>` 从正文里删掉；
+                    // 否则参数名丢失、参数值还多带一个前缀。
+                    let next_start = tags
+                        .get(idx + 1)
+                        .map(|(s, _, _)| *s)
+                        .unwrap_or(text.len());
+                    if let Some(caps) = RE_LEAKED_NAME.captures(&text[*end..next_start]) {
+                        key = caps.get(1).map(|m| m.as_str().to_string());
+                        cursor = *end + caps.get(0).map(|m| m.end()).unwrap_or(0);
+                    }
+                }
+                match key {
+                    Some(k) => out.push_str(&format!(r#"<parameter name="{k}">"#)),
+                    None => out.push_str(r#"<parameter>"#),
+                }
+                inside_param = true;
+            } else if is_invoke {
+                let kw = if lowered.contains("invoke") { "invoke" } else { "调用" };
+                // 工具名缺失 → 无法定位调用目标：丢标签、留正文
+                if let Some(n) = Self::dsml_tag_key(body, kw) {
+                    out.push_str(&format!(r#"<invoke name="{n}">"#));
+                    inside_invoke = true;
+                }
+            } else if is_wrapper {
+                out.push_str("<function_calls>");
+            }
+            // 其余未知记号：丢标签、留正文，由后续闭标签状态机兜底
+        }
+        out.push_str(&text[cursor..]);
+        Some(out)
+    }
+
+    /// 内容里是否存在「成形的」DSML 调用块（≥2 个标签，且至少一个带调用语义）
+    ///
+    /// 本函数参与控制流，因此比诊断用的 has_unparsed_tool_call_markers 严格：单个残留
+    /// 标签（实测中原生 tool_calls 旁边漂出来的 `<｜DSML｜ calls>`）不算调用意图——否则
+    /// 每个残留片段都会白白烧掉一轮重试。
+    fn has_dsml_call_shape(content: &str) -> bool {
+        if !content.contains("DSML") {
+            return false;
+        }
+        let mut tags = 0usize;
+        let mut has_call_semantics = false;
+        for m in Self::dsml_tag_re().find_iter(content) {
+            tags += 1;
+            let body = Self::dsml_tag_body(m.as_str()).unwrap_or("");
+            let lowered = body.to_ascii_lowercase();
+            if lowered.contains("parameter")
+                || lowered.contains("invoke")
+                || body.contains("调用")
+                || lowered.contains("name=")
+            {
+                has_call_semantics = true;
+            }
+        }
+        tags >= 2 && has_call_semantics
     }
     /// 解析 MiniMax 通用 XML 格式的工具调用
     ///
@@ -13569,8 +13835,8 @@ impl AgentLoop {
     /// v1.0.435：仅作诊断用途，不参与控制流，因此可以放宽到宁可误报。
     /// 若内容含这些标记却最终 `tool_calls` 为空，说明模型与框架之间的工具调用
     /// 协议出现了漂移——这正是「任务莫名停止、且日志无痕」的根因所在。
-fn has_unparsed_tool_call_markers(content: &str) -> bool {
-    const MARKERS: [&str; 13] = [
+pub(crate) fn has_unparsed_tool_call_markers(content: &str) -> bool {
+    const MARKERS: [&str; 15] = [
         "<function_calls>",
         "</function_calls>",
         "<invoke",
@@ -13591,6 +13857,13 @@ fn has_unparsed_tool_call_markers(content: &str) -> bool {
         // （实测：`<tool_call><function=run_subagents_parallel><parameter=intent>…`）。
         "<function=",
         "<function name=",
+        // v1.0.480：DSML 特殊记号的任意漂移形状。实测事故里 `<｜DSML｜invoke …>` 缺外层
+        // 标记、标签名被本地化成 `<｜DSML｜调用 X>`、闭合写成裸 `</｜DSML｜>`，旧解析器
+        // 全部落空。标记表是 Final 分支前的最后一道安全网（见 classify_assistant_step
+        // 第 7 步）：命中即判 TextToolCall 走重试，而不是把整段协议文本当最终回复收尾。
+        // 只认带竖线的完整记号，避免正文单纯提到 DSML 一词就误触发重试。
+        "｜DSML｜",
+        "|DSML|",
     ];
     MARKERS.iter().any(|m| content.contains(m))
 }
@@ -13601,9 +13874,23 @@ fn has_unparsed_tool_call_markers(content: &str) -> bool {
 /// 本函数参与控制流，必须低误报——只有出现 `<invoke name="工具名"` 或
 /// `to=functions.` 这类几乎不可能出现在自然语言正文里的结构才返回 true。
 /// 因此避免了"模型在讲解 XML 格式"时被误判成要调工具。
-fn looks_like_tool_call_anchor(content: &str) -> bool {
+pub(crate) fn looks_like_tool_call_anchor(content: &str) -> bool {
     // `to=functions.` 是协议前缀，自然语言正文里不会出现，可直接判定
     if content.contains("to=functions.") {
+        return true;
+    }
+
+    // v1.0.480：DSML 特殊记号调用块。实测事故里整段调用写成
+    // `<｜DSML｜调用 run_subagents_parallel>` + `<｜DSML｜parameter>intent>…` + 裸
+    // `</｜DSML｜>`：既没有 ASCII `<invoke`，也没有旧代码要求的精确外层标记，于是本函数
+    // 返回 false → 分类器判 Final → 工具调用文本被当最终回复写进历史、任务假完成。
+    // 结构要求见 has_dsml_call_shape（避免把「讲解 DSML 协议」误判成要调工具）。
+    if Self::has_dsml_call_shape(content) {
+        warn!(
+            "响应含 DSML 特殊记号调用块（退化的工具调用输出），判为需重试而非最终回复；\
+             content 前 120 字符：{:?}",
+            content.chars().take(120).collect::<String>()
+        );
         return true;
     }
 
@@ -14534,7 +14821,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                                 TEXT_TOOL_CALL_NORMAL, self.state.text_tool_call_retries
                             );
                             self.messages.push(ChatMessage::user(
-                                "你前几次都用文字描述了要执行的操作、却没有真正调用工具。现在请转变思路：\n1. 不要只描述，立即用真实的工具调用去落实——例如直接调用 list_files 查看目录、write_file 创建文件；\n2. 写文件请用相对路径（相对于项目根目录），不要用绝对路径；\n3. 先调用一个工具开始行动，而不是把操作写在回复里。",
+                                "你前几次都用文字描述了要执行的操作、却没有真正调用工具。现在请转变思路：\n1. 不要只描述，立即用真实的工具调用去落实——例如直接调用 list_directory 查看目录、write_file 创建文件；\n2. 写文件请用相对路径（相对于项目根目录），不要用绝对路径；\n3. 先调用一个工具开始行动，而不是把操作写在回复里。",
                             ));
                         } else {
                             warn!(
@@ -14543,7 +14830,7 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                             );
                             let nudge = "你提到了要执行的操作，但没有实际调用工具。\
                                          请直接使用可用的工具来完成任务，而不是只描述你要做什么。\
-                                         例如，如果要查看目录结构，请调用 list_files 工具；\
+                                         例如，如果要查看目录结构，请调用 list_directory 工具；\
                                          如果要创建文件，请调用 write_file 工具。\
                                          注意：write_file 工具请使用相对路径（相对于项目根目录），不要使用绝对路径。";
                             self.messages.push(ChatMessage::user(nudge));
@@ -16333,12 +16620,13 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
     /// 这种片段对用户毫无意义（且会被当作正文发给前端/写入历史），必须在
     /// 写历史/发前端之前剥掉。注意：此处**只清洗不解析**——调用已由结构化的
     /// tool_calls 承载，重复解析只会产生重复调用。
-    fn strip_degenerate_tool_call_text(content: &str) -> String {
+    pub(crate) fn strip_degenerate_tool_call_text(content: &str) -> String {
         // 快速返回：绝大多数正文不含这些标记，避免无谓的正则开销。
         if !content.contains("tool_call")
             && !content.contains("<call_name>")
             && !content.contains("<arg_name>")
             && !content.contains("<arg_value>")
+            && !content.contains("DSML")
         {
             return content.to_string();
         }
@@ -16387,6 +16675,18 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
         // 残余的单独闭标签/不成对标签
         for tag in ["</tool_call>", "</call_name>", "</arg_name>", "</arg_value>"] {
             out = out.replace(tag, "");
+        }
+        // v1.0.480：残留的 DSML 特殊记号标签。实测原生 tool_calls 正常的轮次里也会漂出
+        // `\n\n<｜DSML｜ calls>\n` 这种碎片，此前既进 UI 的完成事件也进历史正文，用户
+        // 直接看到「乱码」。这里只剥标签、不吞正文：万一解析路径整体落空，剩下的参数值
+        // 至少还是可读文本。`>?` 是为了连流式截断留下的半个标签一起清掉。
+        static RE_DSML_RESIDUAL: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"</?[|｜]\s*DSML\s*[|｜][^\n<>]*>?")
+                    .expect("RE_DSML_RESIDUAL 模式为编译期常量，必须合法")
+            });
+        if out.contains("DSML") {
+            out = RE_DSML_RESIDUAL.replace_all(&out, "").to_string();
         }
         // 压缩被清空行留下的连续空行
         let out = regex::Regex::new(r"\n{3,}")
@@ -23371,15 +23671,15 @@ fn parse_invoke_anchor_format(text: &str) -> Option<ToolCallRecovery> {
                 continue;
             }
             // Missing required param protection (path/file_path/command are required)
-            if let Some(missing) = Self::required_params(&tc.function.name) {
-                if missing.iter().any(|p| args.get(p).is_none()) {
-                    warn!("Tool '{}' skipped: missing required param {:?}", tool_name, missing);
-                    pending.push(Pending::Skip(format!(
-                        "Error: tool '{}' missing required parameter(s) {:?}. Please provide them.",
-                        tool_name, missing
-                    )));
-                    continue;
-                }
+            //
+            // v1.0.480：按别名组判定——某槽位的所有可接受写法都不存在，才算真缺参。
+            // 回执里报出的是「path / file_path / file」这样的别名清单，而不是表里的
+            // 第一个名字，模型据此一次就能补对（此前报 `todo` 而真实参数是 `todos`，
+            // 模型照着报错去传一个 executor 根本不认的键，反复失败）。
+            if let Some(reason) = Self::missing_params_message(&tc.function.name, &args) {
+                warn!("Tool '{}' skipped: missing required param", tool_name);
+                pending.push(Pending::Skip(reason));
+                continue;
             }
             // PreToolUse hook 检查
             if !self.check_pre_tool_use(tool_name, &args).await {
@@ -33322,6 +33622,217 @@ mod tests {
         // 正常正文不得被改写（防止过度清洗引入新 bug）
         let plain = "任务已完成，构建产物在 target 目录。";
         assert_eq!(AgentLoop::strip_degenerate_tool_call_text(plain), plain);
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // v1.0.480 事故回归：DSML 特殊记号的三种真实漂移形状
+    // 来源 session_202610162240193770000（deepseek-v4.1-flash）。
+    // 修复前 parse_dsml_tool_call_format 要求精确的 `<｜DSML｜tool_calls>` 外层标记 +
+    // `name="x"` 属性写法，三种形状全部落空 → 分类器判 Final → 整段工具调用被当
+    // 最终回复输出、任务假完成，同时残留片段以"乱码"形式出现在 UI 与历史里。
+    // 形状逐字保留；tasks 内各条 prompt 正文按原样缩减（结构与转义字符不变）。
+    // ────────────────────────────────────────────────────────────────────
+
+    /// 形状①：外层标记整个缺失，正文直接以 invoke 开标签起、以 invoke 闭标签止
+    const REPRO_DSML_NO_WRAPPER: &str = r#"<｜DSML｜invoke name="run_command">
+<｜DSML｜parameter name="command">tasklist /FI "PID eq 11792"</｜DSML｜parameter>
+<｜DSML｜parameter name="intent">检查后台命令是否已结束</｜DSML｜parameter>
+</｜DSML｜invoke>"#;
+
+    /// 形状②：标签名本地化 + 参数名漏在标签外 + 无引号属性 + 裸闭合标签
+    const REPRO_DSML_LOCALIZED_TAGS: &str = r#"<｜DSML｜调用 run_subagents_parallel>
+<｜DSML｜parameter>intent>补查失败的两个审查区域
+</｜DSML｜parameter>
+<｜DSML｜parameter=tasks>[{"agent_type": "explore", "description": "审查 sinocode-tools 与 sandbox", "prompt": "重点：unwrap\\(、expect\\(、Command::new、canonicalize"}, {"agent_type": "explore", "description": "审查 cli/server/gui 关键文件", "prompt": "重点：unwrap\\(、panic!、block_on"}]</｜DSML｜>
+</｜DSML｜>"#;
+
+    /// 形状③：原生 tool_calls 正常给出时正文里漂出的残留片段
+    const REPRO_DSML_STRAY_ARTIFACT: &str = "\n\n<｜DSML｜ calls>\n";
+
+    #[test]
+    fn repro_dsml_block_without_wrapper_is_recovered() {
+        let mut content = REPRO_DSML_NO_WRAPPER.to_string();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+
+        let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
+
+        assert_eq!(recovered, 1, "缺外层标记的 DSML 块也必须恢复出 1 个调用");
+        assert_eq!(tool_calls[0].function.name, "run_command");
+        let args: serde_json::Value =
+            serde_json::from_str(&tool_calls[0].function.arguments).expect("arguments 应为合法 JSON");
+        assert_eq!(args["command"], r#"tasklist /FI "PID eq 11792""#);
+        assert_eq!(args["intent"], "检查后台命令是否已结束");
+        // 规范化出来的人工标签绝不能泄漏进正文/历史
+        assert!(!content.contains("invoke"), "正文残留 invoke 标签: {:?}", content);
+        assert!(!content.contains("DSML"), "正文残留 DSML 记号: {:?}", content);
+    }
+
+    #[test]
+    fn repro_dsml_localized_tags_are_recovered() {
+        let mut content = REPRO_DSML_LOCALIZED_TAGS.to_string();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+
+        let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
+
+        assert_eq!(recovered, 1, "本地化标签名的 DSML 块必须恢复出调用");
+        assert_eq!(tool_calls[0].function.name, "run_subagents_parallel");
+        let args: serde_json::Value =
+            serde_json::from_str(&tool_calls[0].function.arguments).expect("arguments 应为合法 JSON");
+        // 参数名漏在标签外（`<｜DSML｜parameter>intent>值`）时必须被读回成 intent，
+        // 且不能把 `intent>` 留在参数值里
+        assert_eq!(args["intent"], "补查失败的两个审查区域");
+        // 无引号属性写法 `<｜DSML｜parameter=tasks>` + JSON 数组值
+        let tasks = args["tasks"].as_array().expect("tasks 应为 JSON 数组");
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0]["description"], "审查 sinocode-tools 与 sandbox");
+        assert!(content.trim().is_empty(), "整块应被消费，实际残留: {:?}", content);
+    }
+
+    #[test]
+    fn repro_dsml_drift_triggers_anchor_retry() {
+        // 双保险：解析再度失手时，分类器也必须把 DSML 调用块判成待重试而非 Final
+        assert!(AgentLoop::looks_like_tool_call_anchor(REPRO_DSML_NO_WRAPPER));
+        assert!(AgentLoop::looks_like_tool_call_anchor(REPRO_DSML_LOCALIZED_TAGS));
+        assert!(AgentLoop::has_unparsed_tool_call_markers(REPRO_DSML_LOCALIZED_TAGS));
+        assert!(AgentLoop::has_unparsed_tool_call_markers(REPRO_DSML_NO_WRAPPER));
+
+        // 反例：单个残留标签不构成调用意图，否则每个碎片都会白白烧掉一轮重试
+        assert!(!AgentLoop::looks_like_tool_call_anchor(REPRO_DSML_STRAY_ARTIFACT));
+        assert!(!AgentLoop::looks_like_tool_call_anchor(
+            "这条回复里没有工具调用，只是提到 DSML 这个协议名。"
+        ));
+    }
+
+    #[test]
+    fn repro_dsml_stray_artifact_is_stripped_from_visible_text() {
+        // 事故里用户看到的就是这个片段（同一形状在会话中出现两次）
+        let cleaned = AgentLoop::strip_degenerate_tool_call_text(REPRO_DSML_STRAY_ARTIFACT);
+        assert!(cleaned.is_empty(), "残留片段应被清空，实际: {:?}", cleaned);
+
+        // 正文 + 残留混合时只剥记号，正文保留
+        let mixed = format!("正在并行派发子任务。\n{}", REPRO_DSML_STRAY_ARTIFACT);
+        let cleaned = AgentLoop::strip_degenerate_tool_call_text(&mixed);
+        assert_eq!(cleaned, "正在并行派发子任务。");
+
+        // 流式截断留下的半个标签（无 `>`）同样要清掉
+        let truncated = "结论如下。\n<｜DSML｜invoke name=\"x";
+        let cleaned = AgentLoop::strip_degenerate_tool_call_text(truncated);
+        assert!(!cleaned.contains("DSML"), "截断残留未清: {:?}", cleaned);
+        assert!(cleaned.contains("结论如下。"));
+    }
+
+    /// v1.0.480 事故回归：必需参数守卫必须与 executor 的真实取参口径一致。
+    ///
+    /// 旧表把 `todo_write` 写成 `todo`、`search_files` 只认 `content`、路径只认
+    /// `file_path`，还要求 `list_directory` 必给 path。守卫比 executor 严，会在
+    /// run_single 路径上把**合法**调用拦下来并报「missing required parameter」——
+    /// 用户看到的「工具调用缺必要参数」于是与真实原因无关，铁律再怎么强调也没用。
+    #[test]
+    fn required_params_matches_executor_aliases() {
+        let has = |tool: &str, key: &str| {
+            AgentLoop::required_params(tool)
+                .map(|req| req.iter().any(|aliases| aliases.contains(&key)))
+                .unwrap_or(false)
+        };
+        // executor 的 get_optional_path_arg 同时接受 path / file_path / file
+        assert!(has("edit_file", "path"));
+        assert!(has("read_file", "file"));
+        // todo_write 的真实参数名是 todos（旧表写成 todo）
+        assert!(has("todo_write", "todos"));
+        // search_files 双模式：按文件名 glob 的合法写法是 pattern
+        assert!(has("search_files", "pattern"));
+        assert!(has("search_files", "content"));
+        // read_tool_result 自 v1.0.445 起接受 id 别名
+        assert!(has("read_tool_result", "id"));
+        // path 可缺省（回退项目根）的工具不得登记必需参数
+        assert!(AgentLoop::required_params("list_directory").is_none());
+        // registry 里不存在的工具不应留在表里
+        assert!(AgentLoop::required_params("structured_edit").is_none());
+    }
+
+    /// v1.0.480：`run_single` 与子代理共用的三道闸。
+    ///
+    /// 主循环（step_decide → classify_assistant_step）早就有「恢复 / 判重发 / 清洗」，
+    /// 但另外两条推理路径一条都没有：模型把调用写成正文时，`tool_calls.is_empty()`
+    /// 直接把它当最终回复交差，子代理那侧还会记成 ✅ 成功，父代理收到的「审查报告」
+    /// 就是一整段协议标签。顺序也是断言的一部分：判定必须早于清洗，先洗再判等于把
+    /// 协议漂移伪装成一段普通正文。
+    #[test]
+    fn reconcile_text_tool_call_recovers_or_flags_but_never_fakes_completion() {
+        // ① 事故形状①：能恢复的必须恢复成可执行调用，且不判重试
+        let mut content = REPRO_DSML_NO_WRAPPER.to_string();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let (recovered, retry) = AgentLoop::reconcile_text_tool_call(&mut content, &mut calls);
+        assert_eq!(recovered, 1, "缺外层标记的 DSML 块应恢复出 1 个调用");
+        assert_eq!(calls[0].function.name, "run_command");
+        assert!(!retry, "已恢复出调用就不该再判重发");
+        assert!(!content.contains("DSML"), "协议残留不得写进历史: {content}");
+
+        // ② 连工具名都没有 → 解析不了，但必须判重发而不是收尾
+        let close = concat!("<", "/", "｜DSML｜");
+        let mut content = format!(
+            "<｜DSML｜invoke>\n<｜DSML｜parameter name=\"command\">ls{close}parameter>\n{close}invoke>"
+        );
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let (recovered, retry) = AgentLoop::reconcile_text_tool_call(&mut content, &mut calls);
+        assert_eq!(recovered, 0, "没有工具名的 invoke 不该被当成可执行调用");
+        assert!(retry, "认不出的 DSML 块必须走重发，不能当最终回复");
+
+        // ③ 正常收尾正文不得被误伤，否则每个正常回答都白烧一轮
+        let mut content = "已完成：三处 dead_code 全部清理，cargo check 零告警。".to_string();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let (recovered, retry) = AgentLoop::reconcile_text_tool_call(&mut content, &mut calls);
+        assert_eq!((recovered, retry), (0, false), "正常正文必须原样收尾");
+        assert!(content.starts_with("已完成："));
+    }
+
+    /// v1.0.480 事故回归（会话事件 304）：模型用「省略 new_str」表达删除，
+    /// 被拒后原样重发。缺参回执必须直接给出删除的正确写法。
+    #[test]
+    fn missing_new_str_receipt_teaches_empty_string_deletion() {
+        let args = serde_json::json!({
+            "file_path": "D:/develop/sinocode/crates/sinocode-core/src/agent.rs",
+            "intent": "移除未使用的 locked 字段",
+            "old_str": "    /// 模型是否锁定，不允许再次调用\n    locked: bool,"
+        });
+        let msg = AgentLoop::missing_params_message("edit_file", &args)
+            .expect("省略 new_str 必须被拦下");
+        assert!(msg.contains("new_str / new_string"), "应报出别名组: {msg}");
+        assert!(msg.contains("空串"), "应教删除写法: {msg}");
+        assert!(msg.contains("\"new_str\": \"\""), "应给出可照抄的正确形态: {msg}");
+
+        // 显式传空串 = 删除，合法调用不得被守卫抢先拒掉
+        let delete = serde_json::json!({
+            "file_path": "a.rs", "old_str": "x", "new_str": ""
+        });
+        assert!(AgentLoop::missing_params_message("edit_file", &delete).is_none());
+
+        // 只缺 path 时不应夹带删除教学（回执要贴题）
+        let no_path = serde_json::json!({ "old_str": "x", "new_str": "y" });
+        let msg = AgentLoop::missing_params_message("edit_file", &no_path).unwrap();
+        assert!(msg.contains("file_path / path / file"), "应报别名组: {msg}");
+        assert!(!msg.contains("空串"), "与删除无关时不要夹带: {msg}");
+    }
+
+    #[test]
+    fn repro_canonical_dsml_block_still_parses() {
+        // 规范形状不得因本次重写而回归（旧解析器唯一支持的形态，必须继续可用）
+        let close = concat!("<", "/", "｜DSML｜");
+        let content = format!(
+            "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"read_file\">\n\
+             <｜DSML｜parameter name=\"file_path\" string=\"true\">src/main.rs</｜DSML｜parameter>\n\
+             {}invoke>\n{}tool_calls>",
+            close, close
+        );
+        let mut content = content.to_string();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let recovered = AgentLoop::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
+        assert_eq!(recovered, 1);
+        assert_eq!(tool_calls[0].function.name, "read_file");
+        let args: serde_json::Value =
+            serde_json::from_str(&tool_calls[0].function.arguments).unwrap();
+        assert_eq!(args["file_path"], "src/main.rs");
+        assert!(!content.contains("DSML"), "正文残留 DSML: {:?}", content);
     }
 
     #[test]

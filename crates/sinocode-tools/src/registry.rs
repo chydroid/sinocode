@@ -1163,20 +1163,27 @@ impl ToolRegistry {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "文件绝对路径（必填）"},
-                    "old_str": {"type": "string", "description": "旧内容（逐字精确匹配，含缩进空白与换行；在文件中必须唯一）"},
-                    "new_str": {"type": "string", "description": "新内容"},
+                    "old_str": {"type": "string", "description": "旧内容（必填，逐字精确匹配，含缩进空白与换行；在文件中必须唯一）"},
+                    "new_str": {"type": "string", "description": "新内容（必填）。省略本参数即调用失败；要删除这段内容请显式传空字符串 “”，不要留空不写"},
                     "start_line": {"type": "integer", "description": "1-based 行号，多匹配时缩小范围"},
                     "replace_all": {"type": "boolean", "description": "替换所有匹配（默认 false）"},
                     "then_run": {"type": "object", "description": "替换成功后立即执行的命令（可选）", "properties": {"command": {"type": "string", "description": "命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒"}}}
                 },
-                // required 置空：缺失参数时由 executor 给出清晰错误
+                // required 置空：缺失参数时由 executor 给出清晰错误（带正确形态示例，
+                // 比 provider 的 schema 校验回执更能让模型一次改对）。
+                // v1.0.480：但描述里必须写清「必填」——实测事故里模型只传
+                // file_path + old_str 就发 edit_file，因为原描述把 new_str 写成
+                // 「新内容」这种看不出必需与否的中性说法，而 executor 硬要它。
+                // 描述与真实约束不一致，正是「调用工具前必须先准备好必要参数」这条
+                // 铁律反复失守的成因之一：提示词里的规则被 schema 里的相反信号抵消了。
                 "required": []
             }))
             // v1.0.414 S5：对标 Pi edit 指南（精确/最小唯一/对原文件匹配）
             .with_usage_guidelines([
                 "old_str 必须与文件内容逐字一致（缩进、空白、换行都算），匹配失败先重新 read_file 核对，不要猜空白",
                 "old_str 在保证文件内唯一的前提下尽量短，只含要改的最小片段加少量上下文，禁止把大段未改区域包进来",
-                "一次只替换一处；同一片段有多处匹配时必须用 start_line 限定或 replace_all，不要依赖命中第一个；多个不相邻改动分多次调用，每次 old_str 都要独立唯一"
+                "一次只替换一处；同一片段有多处匹配时必须用 start_line 限定或 replace_all，不要依赖命中第一个；多个不相邻改动分多次调用，每次 old_str 都要独立唯一",
+                "file_path / old_str / new_str 三个参数一次给齐，缺任一个本次调用即失败；删除内容请显式传 new_str 为空串，不要用「省略 new_str」表达删除"
             ]),
         )?;
 

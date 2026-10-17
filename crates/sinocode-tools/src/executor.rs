@@ -5209,13 +5209,22 @@ fn get_old_str_arg<'a>(args: &'a serde_json::Value, tool: &str) -> ToolResult<&'
 }
 
 /// new_str / new_string alias (edit_file, multi_edit)
+///
+/// v1.0.480：报错自带教学，与同族的 get_old_str_arg / get_pattern_arg 对齐。
+/// 【实测事故】session_202610162240193770000 里 edit_file 只给了 file_path +
+/// old_str，回执却只有一句「缺少必需参数 new_str (或 new_string)」——不说该工具
+/// 一定要它、不说删除场景该怎么表达，模型只能盲猜下一轮怎么改。
+/// 语义要点：省略 new_str ≠ 删除，删除必须显式传空串，这一点必须在回执里讲明白。
 fn get_new_str_arg<'a>(args: &'a serde_json::Value, tool: &str) -> ToolResult<&'a str> {
     args.get("new_str")
         .or_else(|| args.get("new_string"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArguments {
             tool: tool.to_string(),
-            message: "缺少必需参数 new_str (或 new_string)".to_string(),
+            message: "缺少必需参数 new_str (或 new_string)。edit 类工具必须有替换后的内容才能执行；\
+                 若你想删除 old_str 命中的片段，请显式传 new_str=“”（空串），\
+                 省略本参数不构成删除。正确形态: {\"file_path\": \"...\", \"old_str\": \"旧片段\", \"new_str\": \"新片段或空串\"}"
+                    .to_string(),
         })
 }
 
@@ -7859,13 +7868,6 @@ fn generate_edit_diff(old_content: &str, new_content: &str, max_changes: usize) 
     } else {
         output.trim_end().to_string()
     }
-}
-
-/// 测试专用：暴露私有 generate_edit_diff 供回归测试调用
-#[cfg(test)]
-#[doc(hidden)]
-pub(crate) fn generate_edit_diff_probe(old: &str, new: &str, max: usize) -> String {
-    generate_edit_diff(old, new, max)
 }
 
 /// 将字节位置转换为 1-based 行号（借鉴 jcode edit 的 find_line_number）
