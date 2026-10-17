@@ -1,0 +1,477 @@
+// =============================================================================
+// Tauri Commands - 插件管理 / 插件辅助函数
+// =============================================================================
+
+use std::sync::Arc;
+
+use sinocode_plugins::runtime::PluginRuntime;
+
+use crate::commands::mcp::load_mcp_configs;
+use crate::commands::util::get_project_root;
+use crate::dto::*;
+use crate::AppState;
+
+// =============================================================================
+// 插件管理辅助函数
+// =============================================================================
+
+/// 插件配置目录
+pub(crate) fn plugin_configs_dir(project_root: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(project_root)
+        .join(".sinocode")
+        .join("plugin_configs")
+}
+
+/// 插件配置文件路径
+pub(crate) fn plugin_config_path(project_root: &str, name: &str) -> std::path::PathBuf {
+    let safe_name = name.replace(['/', '\\'], "_");
+    plugin_configs_dir(project_root).join(format!("{safe_name}.json"))
+}
+
+/// 重新加载插件运行时，重建 PluginRuntime。
+///
+/// R-v1.0.385 致命修复：`project_root` 必须由调用方显式传入，不能在本函数内
+/// `get_project_root(&*state).await` 去读 `state.config`——本函数会在
+/// `set_config("project_root")` 持有 `state.config` **写锁期间**被调用
+/// （见 set_config 的 project_root 分支），tokio::RwLock 不可重入，
+/// 同任务持写再读会永久自锁：表现为打开任何项目都卡死，随后 list_files
+/// 等待配置读锁被无限阻塞，资源管理器永远显示"空目录"。
+pub(crate) async fn reload_plugin_runtime(
+    state: &AppState,
+    project_root: &str,
+) -> Result<(), String> {
+    let project_root = std::path::PathBuf::from(project_root);
+    let new_runtime = PluginRuntime::new(project_root.clone())
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("插件运行时重新加载失败，使用空实例: {}", e);
+            PluginRuntime::empty(project_root.clone())
+        });
+    *state.plugin_runtime.write().await = new_runtime;
+
+    // 插件内容变更后调和其声明的 MCP 服务器（非按需连接 / 按需表更新）
+    reconcile_plugin_mcp(state, &project_root.to_string_lossy()).await;
+    Ok(())
+}
+
+/// 调和已安装插件包声明的 MCP 服务器：
+/// - 非按需：自动连接新增、断开移除（用户 MCP Tab 同名配置优先）；
+/// - 按需：更新会话 Hub 的懒连接表，并注销从表中消失的已激活服务器。
+///
+/// 失败只 warn 不阻断（插件 MCP 永远不应阻塞宿主主流程）。
+pub(crate) async fn reconcile_plugin_mcp(state: &AppState, project_root: &str) {
+    let user_names: std::collections::HashSet<String> = load_mcp_configs()
+        .await
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+
+    let new_table = sinocode_core::on_demand_mcp::reconcile_plugin_transports(
+        std::path::Path::new(project_root),
+        &user_names,
+        state.executor.registry(),
+        &state.mcp_clients,
+    )
+    .await;
+
+    let old_names: std::collections::HashSet<String> = state
+        .on_demand_table
+        .read()
+        .await
+        .values()
+        .flatten()
+        .map(|(n, _)| n.clone())
+        .collect();
+    let new_names: std::collections::HashSet<String> = new_table
+        .values()
+        .flatten()
+        .map(|(n, _)| n.clone())
+        .collect();
+    let removed: Vec<String> = old_names.difference(&new_names).cloned().collect();
+
+    if let Some((_, hub)) = state.on_demand_session.read().await.as_ref() {
+        for name in &removed {
+            hub.deactivate_server(name, state.executor.registry()).await;
+        }
+        hub.set_table(new_table.clone()).await;
+    }
+    *state.on_demand_table.write().await = new_table;
+}
+
+/// 查找插件目录
+pub(crate) async fn find_plugin_dir(project_root: &str, name: &str) -> Option<std::path::PathBuf> {
+    // 防止路径遍历攻击：拒绝包含路径分隔符或 ".." 的名称
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        tracing::warn!("拒绝查找包含路径分隔符或 '..' 的插件名: {}", name);
+        return None;
+    }
+    let search_name = name.strip_prefix('/').unwrap_or(name);
+
+    // 先搜索项目级目录
+    for base in [".sinocode", ".claude"] {
+        let base_dir = std::path::PathBuf::from(project_root).join(base);
+        if !base_dir.exists() {
+            continue;
+        }
+        let plugins_dir = base_dir.join("plugins");
+        if plugins_dir.join(search_name).is_dir() {
+            return Some(plugins_dir.join(search_name));
+        }
+        // 也搜索 Skills/Commands/Subagents 目录
+        for sub in ["skills", "commands", "subagents"] {
+            let candidate = base_dir.join(sub).join(search_name);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 再搜索用户级目录（~/.sinocode/{plugins,skills}/ 和 ~/.claude/{plugins,skills}/）
+    if let Some(home) = dirs::home_dir() {
+        for base in [".sinocode", ".claude"] {
+            for sub in ["plugins", "skills"] {
+                let candidate = home.join(base).join(sub).join(search_name);
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+// =============================================================================
+// Tauri Commands - 插件
+// =============================================================================
+
+/// 列出插件
+#[tauri::command]
+pub(crate) async fn list_plugins(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<PluginInfo>, String> {
+    let disabled = sinocode_plugins::compat::load_disabled_plugins().await;
+    let disabled_set: std::collections::HashSet<String> = disabled.into_iter().collect();
+
+    let runtime = state.plugin_runtime.read().await;
+    let plugins_info: Vec<PluginInfo> = runtime
+        .list_commands()
+        .iter()
+        .map(|(name, desc)| {
+            let plugin_name = format!("/{}", name);
+            let enabled = !disabled_set.contains(&plugin_name);
+            PluginInfo {
+                name: plugin_name,
+                description: desc.to_string(),
+                enabled,
+                category: "command".to_string(),
+                source: "local".to_string(),
+                version: "1.0.0".to_string(),
+            }
+        })
+        .chain(runtime.list_subagents().iter().map(|(name, desc)| {
+            let enabled = !disabled_set.contains(*name);
+            PluginInfo {
+                name: name.to_string(),
+                description: desc.to_string(),
+                enabled,
+                category: "subagent".to_string(),
+                source: "local".to_string(),
+                version: "1.0.0".to_string(),
+            }
+        }))
+        .chain(runtime.list_skill_metadata().into_iter().map(|skill| {
+            let plugin_name = skill.name.clone();
+            let enabled = !disabled_set.contains(&plugin_name);
+            PluginInfo {
+                name: plugin_name,
+                description: skill.description.clone(),
+                enabled,
+                category: "skill".to_string(),
+                source: "local".to_string(),
+                version: "1.0.0".to_string(),
+            }
+        }))
+        .collect();
+
+    Ok(plugins_info)
+}
+
+/// 列出已安装技能（R-FIX-2026-10-12：供输入框 @技能 引用补全）
+///
+/// 返回插件运行时加载的全部技能元数据（用户级/项目级 skills/ 与已安装插件包内
+/// skills/），按名称排序（`list_skill_metadata` 已排序，保证提示确定性）。
+#[tauri::command]
+pub(crate) async fn list_installed_skills(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<SkillBrief>, String> {
+    let runtime = state.plugin_runtime.read().await;
+    Ok(runtime
+        .list_skill_metadata()
+        .into_iter()
+        .map(|s| SkillBrief {
+            name: s.name.clone(),
+            description: s.description.clone(),
+        })
+        .collect())
+}
+
+/// 搜索 Skills（带 5 分钟缓存）
+///
+/// 搜索策略：名称匹配 > 触发词匹配 > 标签匹配 > 描述关键词匹配。
+/// 结果按匹配优先级排序，缓存 5 分钟。
+#[tauri::command]
+pub(crate) async fn search_skills(
+    state: tauri::State<'_, Arc<AppState>>,
+    query: String,
+) -> Result<Vec<SkillSearchResult>, String> {
+    let query_lower = query.to_lowercase();
+    if query_lower.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 1. 检查缓存（TTL 5 分钟）
+    {
+        let cache = state.skill_search_cache.read().await;
+        if let Some((timestamp, results)) = cache.get(&query_lower) {
+            if timestamp.elapsed() < std::time::Duration::from_secs(300) {
+                return Ok(results.clone());
+            }
+        }
+    }
+
+    // 2. 搜索 Skills
+    let runtime = state.plugin_runtime.read().await;
+    let metadata_list = runtime.list_skill_metadata();
+
+    let mut results: Vec<SkillSearchResult> = Vec::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 名称匹配（最高优先级）
+    for meta in &metadata_list {
+        if meta.name.to_lowercase().contains(&query_lower) && seen_names.insert(meta.name.clone()) {
+            results.push(SkillSearchResult {
+                name: meta.name.clone(),
+                description: meta.description.clone(),
+                tags: meta.tags.clone(),
+                triggers: meta.triggers.clone(),
+                match_type: "name".to_string(),
+            });
+        }
+    }
+
+    // 触发词匹配
+    for meta in &metadata_list {
+        if meta
+            .triggers
+            .iter()
+            .any(|t| t.to_lowercase().contains(&query_lower))
+            && seen_names.insert(meta.name.clone())
+        {
+            results.push(SkillSearchResult {
+                name: meta.name.clone(),
+                description: meta.description.clone(),
+                tags: meta.tags.clone(),
+                triggers: meta.triggers.clone(),
+                match_type: "trigger".to_string(),
+            });
+        }
+    }
+
+    // 标签匹配
+    for meta in &metadata_list {
+        if meta
+            .tags
+            .iter()
+            .any(|t| t.to_lowercase().contains(&query_lower))
+            && seen_names.insert(meta.name.clone())
+        {
+            results.push(SkillSearchResult {
+                name: meta.name.clone(),
+                description: meta.description.clone(),
+                tags: meta.tags.clone(),
+                triggers: meta.triggers.clone(),
+                match_type: "tag".to_string(),
+            });
+        }
+    }
+
+    // 描述关键词匹配
+    for meta in &metadata_list {
+        let desc_lower = meta.description.to_lowercase();
+        if query_lower
+            .split_whitespace()
+            .all(|kw| desc_lower.contains(kw))
+            && seen_names.insert(meta.name.clone())
+        {
+            results.push(SkillSearchResult {
+                name: meta.name.clone(),
+                description: meta.description.clone(),
+                tags: meta.tags.clone(),
+                triggers: meta.triggers.clone(),
+                match_type: "description".to_string(),
+            });
+        }
+    }
+
+    // 3. 写入缓存（R8.3f: 添加容量限制，超过 256 条时淘汰最旧条目）
+    {
+        let mut cache = state.skill_search_cache.write().await;
+        // 惰性淘汰：先移除已过期条目
+        let now = std::time::Instant::now();
+        cache.retain(|_, (ts, _)| now.duration_since(*ts).as_secs() < 300);
+        // 容量限制：超过 256 条时淘汰最旧的条目
+        if cache.len() >= 256 {
+            let mut entries: Vec<_> = cache.iter().map(|(k, (ts, _))| (k.clone(), *ts)).collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let to_remove = entries.len().saturating_sub(255);
+            for (k, _) in entries.into_iter().take(to_remove) {
+                cache.remove(&k);
+            }
+        }
+        cache.insert(query_lower, (now, results.clone()));
+    }
+
+    Ok(results)
+}
+
+/// 切换插件启用状态
+///
+/// 将插件名称加入或移出 `~/.sinocode/disabled_plugins.json` 的 disabled 列表，
+/// 并重新加载插件运行时使变更生效。与 CLI 的 enable/disable 共享同一持久化。
+#[tauri::command]
+pub(crate) async fn toggle_plugin(
+    state: tauri::State<'_, Arc<AppState>>,
+    name: String,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut disabled = sinocode_plugins::compat::load_disabled_plugins().await;
+
+    if enabled {
+        disabled.retain(|n| n != &name);
+    } else if !disabled.contains(&name) {
+        disabled.push(name.clone());
+    }
+
+    sinocode_plugins::compat::save_disabled_plugins(&disabled)
+        .await
+        .map_err(|e| format!("保存禁用状态失败: {e}"))?;
+    let reload_root = get_project_root(&state).await;
+    reload_plugin_runtime(&state, &reload_root).await?;
+    tracing::info!("插件 {} 已 {}", name, if enabled { "启用" } else { "禁用" });
+    Ok(())
+}
+
+/// 安装插件/技能
+///
+/// 支持三种安装方式：
+/// 1. 本地目录路径：直接复制到 `.sinocode/skills/<name>/`
+/// 2. Git URL（https:// 或 git@）：git clone 后复制 SKILL.md 所在目录
+/// 3. 市场引用（<skill>@<marketplace>）：从市场拉取并安装
+#[tauri::command]
+pub(crate) async fn install_plugin(
+    state: tauri::State<'_, Arc<AppState>>,
+    source: String,
+    scope: Option<String>,
+) -> Result<String, String> {
+    let project_root = get_project_root(&state).await;
+    let scope = scope.unwrap_or_else(|| "user".to_string());
+    let source_trimmed = source.trim();
+    let project_path = std::path::Path::new(&project_root);
+
+    let entry = if source_trimmed.starts_with("https://") || source_trimmed.starts_with("git@") {
+        // Git URL 安装
+        let client = sinocode_plugins::MarketplaceClient::new();
+        if !sinocode_plugins::MarketplaceClient::check_git_available() {
+            return Err("系统未安装 git，无法从 Git URL 安装".to_string());
+        }
+        client
+            .install_from_git(source_trimmed, &scope, Some(project_path))
+            .await
+            .map_err(|e| format!("{}", e))?
+    } else if source_trimmed.contains('@') && !source_trimmed.contains(std::path::MAIN_SEPARATOR) {
+        // 市场安装：<skill>@<marketplace>
+        let client = sinocode_plugins::MarketplaceClient::new();
+        let (skill_name, marketplace_name) = parse_market_ref(source_trimmed);
+        let config = sinocode_plugins::MarketplaceConfig::load().await;
+        let source = config
+            .find(&marketplace_name)
+            .cloned()
+            .ok_or_else(|| format!("未找到市场源: {}", marketplace_name))?;
+        let manifest = client
+            .fetch_manifest(&source)
+            .await
+            .map_err(|e| format!("拉取市场清单失败: {}", e))?;
+        let skill_entry = manifest
+            .skills
+            .iter()
+            .find(|s| s.name == skill_name)
+            .ok_or_else(|| format!("市场中未找到技能: {}", skill_name))?
+            .clone();
+        client
+            .install_skill(&source, &skill_entry, &scope, Some(project_path))
+            .await
+            .map_err(|e| format!("{}", e))?
+    } else {
+        // 本地路径安装
+        let src = std::path::PathBuf::from(source_trimmed);
+        if !src.exists() || !src.is_dir() {
+            return Err(format!("插件源目录不存在: {}", src.display()));
+        }
+        let client = sinocode_plugins::MarketplaceClient::new();
+        client
+            .install_from_path(&src, &scope, Some(project_path))
+            .await
+            .map_err(|e| format!("{}", e))?
+    };
+
+    let reload_root = get_project_root(&state).await;
+    reload_plugin_runtime(&state, &reload_root).await?;
+    match entry.kind {
+        sinocode_plugins::InstalledKind::Plugin => {
+            tracing::info!("插件包 {} 安装完成 → {}", entry.name, entry.path.display());
+        }
+        sinocode_plugins::InstalledKind::Skill => {
+            tracing::info!("技能 {} 安装完成 → {}", entry.name, entry.path.display());
+        }
+    }
+    Ok(entry.name)
+}
+
+/// 解析 <skill>@<marketplace> 格式的引用
+///
+/// 返回 (skill_name, marketplace_name)
+/// 如果没有 @，则默认使用 "anthropic-official" 市场
+/// R16-DEEP-029: 默认市场从 sinocode-official（指向不存在的仓库）改为 anthropic-official
+pub(crate) fn parse_market_ref(input: &str) -> (String, String) {
+    if let Some(idx) = input.find('@') {
+        let skill = input[..idx].to_string();
+        let marketplace = input[idx + 1..].to_string();
+        (skill, marketplace)
+    } else {
+        (input.to_string(), "anthropic-official".to_string())
+    }
+}
+
+/// 卸载插件
+///
+/// 从 `.sinocode/` 或 `.claude/` 目录中删除匹配的插件目录，
+/// 并重新加载插件运行时。
+#[tauri::command]
+pub(crate) async fn uninstall_plugin(
+    state: tauri::State<'_, Arc<AppState>>,
+    name: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let Some(plugin_dir) = find_plugin_dir(&project_root, &name).await else {
+        return Err(format!("未找到插件: {name}"));
+    };
+
+    tokio::fs::remove_dir_all(&plugin_dir)
+        .await
+        .map_err(|e| format!("删除插件目录失败: {e}"))?;
+    reload_plugin_runtime(&state, &project_root).await?;
+
+    tracing::info!("插件 {} 已卸载", name);
+    Ok(())
+}

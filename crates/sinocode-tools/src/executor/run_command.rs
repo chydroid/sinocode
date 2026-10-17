@@ -1,0 +1,784 @@
+// =============================================================================
+// SinoCode Tools - 工具执行器：run_command 与子代理并行执行
+// =============================================================================
+
+use super::*;
+
+/// 当 context.output_callback 可用时，使用流式输出模式（spawn + 逐行读取），
+/// 实时将 stdout/stderr 行通过回调发送；否则使用原来的 cmd.output() 等待全部输出。
+pub(super) async fn execute_run_command(
+    args: &serde_json::Value,
+    context: &ToolContext,
+    executor: &ToolExecutor,
+) -> ToolResult<ToolExecutionResult> {
+    let command = get_string_arg(args, "command").map_err(|_| ToolError::InvalidArguments {
+        tool: "run_command".to_string(),
+        message: "缺少必需参数 command".to_string(),
+    })?;
+
+    // 危险命令黑名单：破坏性命令（rm -rf /、format、黑名单等）硬拦截、绝不弹窗。
+    // 必须先于白名单门校验，防止破坏性命令退化为用户审批弹窗。
+    if is_dangerous_command(command) {
+        return Ok(ToolExecutionResult::failure(
+            "run_command",
+            format!("危险命令被阻止: {}", command),
+        ));
+    }
+
+    // 检查命令白名单：对复合命令（含 &&、||、;、|）拆分后逐个校验，
+    // 防止 `ls && rm -rf /` 类命令利用首词通过白名单后执行未授权命令。
+    // 白名单未配置或命令已放行（配置白名单 / 会话级"本次允许"）→ 继续执行；
+    // 否则返回 RequiresApproval，由上层汇入用户审批对话框（拒绝/本次允许/始终允许），
+    // 绝不直接硬失败。
+    if let Err(reason) = is_command_allowed(context, command) {
+        return Err(ToolError::RequiresApproval(reason));
+    }
+
+    // 解析工作目录：默认项目根目录；显式传入的 cwd 若不存在（模型常传尚未创建的
+    // 目标目录，或在切换上下文时误传了失效路径），若硬用会导致命令无法启动（"执行
+    // 命令失败"）。此处回退到项目根目录并附加提示，保证命令仍能执行成功。
+    let mut cwd_fallback_note = String::new();
+    let cwd = match get_optional_string_arg(args, "cwd") {
+        Some(p) => match resolve_path(p, context) {
+            Ok(resolved) if resolved.is_dir() => resolved,
+            Ok(resolved) => {
+                let fallback = PathBuf::from(&context.working_dir);
+                if resolved != fallback {
+                    cwd_fallback_note = format!(
+                        "[提示] 指定的工作目录 '{}' 不存在，已回退到项目根目录 '{}' 执行。\n",
+                        resolved.display(),
+                        fallback.display()
+                    );
+                }
+                fallback
+            }
+            Err(_) => {
+                let fallback = PathBuf::from(&context.working_dir);
+                cwd_fallback_note = format!(
+                    "[提示] 无法解析指定工作目录 '{}'，已回退到项目根目录 '{}' 执行。\n",
+                    p,
+                    fallback.display()
+                );
+                fallback
+            }
+        },
+        None => PathBuf::from(&context.working_dir),
+    };
+
+    // 命令执行超时：
+    // 1. 优先使用本次调用传入的 timeout_ms（毫秒）
+    // 2. 其次使用上下文中的 command_timeout_secs（秒）
+    // 3. 最后回退到上下文默认 timeout_ms（毫秒）
+    let explicit_timeout_ms = get_optional_u64_arg(args, "timeout_ms");
+    // R15-DEEP-024: 显式拒绝 timeout_ms=0。
+    // 0 在 Duration 语义上表示"立即超时"，命令几乎不会执行就被终止；
+    // 用户传 0 通常是想表达"无超时"，但本工具不支持无超时（会导致进程可能永久挂起）。
+    // 最小 100ms，避免误用导致命令未执行。
+    if let Some(0) = explicit_timeout_ms {
+        return Ok(ToolExecutionResult::failure(
+            "run_command",
+            "timeout_ms=0 不合法（0 表示立即超时，命令不会执行）。\
+             请省略该参数使用默认超时，或传入大于 0 的毫秒数。"
+                .to_string(),
+        ));
+    }
+    let effective_timeout = match explicit_timeout_ms {
+        Some(ms) => std::time::Duration::from_millis(ms),
+        None if context.command_timeout_secs > 0 => {
+            std::time::Duration::from_secs(context.command_timeout_secs)
+        }
+        None => std::time::Duration::from_millis(context.timeout_ms),
+    };
+    // v1.0.445：非流式路径的默认超时下限 180 秒。
+    //
+    // 该路径用 `run_command_with_process_tree`（spawn_blocking 同步等待），到点只能
+    // 硬杀进程树、无法像流式路径那样移交后台。生产配置里 `command_timeout_secs`
+    // 默认 120 秒偏短，编译/装依赖类命令常在接近完成时被杀 —— 这是「run_command
+    // 经常中断」的另一来源（流式路径之外的场景，例如子代理 / 无 output_callback 的调用）。
+    //
+    // 这里只对**默认值**（模型未显式传 timeout_ms）抬高下限，不动显式传值：
+    // 模型明确要求短超时时属其本意，应予尊重。
+    const NON_STREAMING_MIN_TIMEOUT_SECS: u64 = 180;
+    let effective_timeout = if explicit_timeout_ms.is_none() {
+        effective_timeout.max(std::time::Duration::from_secs(NON_STREAMING_MIN_TIMEOUT_SECS))
+    } else {
+        effective_timeout
+    };
+
+    // 是否启用流式输出（默认 true，且需要 output_callback 可用）
+    let stream_output = args.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
+
+    // 检查是否启用 OS 级沙箱
+    if let Some(ref os_sandbox_config) = context.os_sandbox_config {
+        if os_sandbox_config.enabled {
+            tracing::info!("OS 沙箱已启用，使用沙箱执行命令");
+            // 将完整命令通过 shell 执行
+            let (shell, mut shell_args) = run_command_shell();
+            shell_args.push(command.to_string());
+            let shell_args: Vec<&str> = shell_args.iter().map(|s| s.as_str()).collect();
+
+            let output = sinocode_sandbox::os_sandbox::execute_in_sandbox(
+                os_sandbox_config,
+                &shell,
+                &shell_args,
+                &cwd,
+            )
+            .await
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "run_command".to_string(),
+                message: format!("OS 沙箱执行失败: {}", e),
+            })?;
+
+            let result_content = if output.exit_code == Some(0) {
+                if output.stderr.is_empty() {
+                    output.stdout
+                } else {
+                    format!("{}\n[stderr] {}", output.stdout, output.stderr)
+                }
+            } else if output.timed_out {
+                "命令在 OS 沙箱中超时".to_string()
+            } else {
+                format!(
+                    "命令退出码: {}\n[stdout] {}\n[stderr] {}",
+                    output.exit_code.unwrap_or(-1),
+                    output.stdout,
+                    output.stderr
+                )
+            };
+
+            return Ok(ToolExecutionResult::success(
+                "run_command",
+                format!("{}{}", cwd_fallback_note, result_content),
+            ));
+        }
+    }
+
+    // 常规执行（无 OS 沙箱）
+    // 使用进程树隔离执行命令，Windows 通过 Job Object 保证超时后
+    // 整个进程树（包括 cmd /C 派生的孙子进程）被可靠回收。
+
+    // 根据操作系统选择 shell（Windows→PowerShell 与文档一致，见 run_command_shell）
+    let (shell, shell_prefix) = run_command_shell();
+
+    // 如果有流式输出回调且 stream_output 为 true，使用流式模式
+    let has_output_callback = context
+        .output_callback
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    if stream_output && has_output_callback {
+        let mut res = execute_run_command_streaming(
+            command,
+            &cwd,
+            explicit_timeout_ms.map(std::time::Duration::from_millis),
+            &shell,
+            &shell_prefix,
+            context,
+            executor,
+        )
+        .await?;
+        if !cwd_fallback_note.is_empty() {
+            let note = cwd_fallback_note.clone();
+            res.content = Some(match res.content.take() {
+                Some(inner) => format!("{}{}", note, inner),
+                None => note.trim_end().to_string(),
+            });
+        }
+        return Ok(res);
+    }
+
+    // 非流式模式：使用进程树隔离执行命令，Windows 通过 Job Object 保证超时后
+    // 整个进程树（包括 cmd /C 派生的孙子进程）被可靠回收。
+    // M6: 调用前检查取消信号，避免启动新命令
+    if context.cancellation_token.is_cancelled() {
+        return Ok(ToolExecutionResult::failure(
+            "run_command",
+            "命令被用户取消（未执行）".to_string(),
+        ));
+    }
+    // M6 加固：用 select! 监听取消信号，与流式路径行为对齐
+    // 注意：run_command_with_process_tree 内部使用 spawn_blocking 同步等待，
+    // 取消时 future 被 drop 但底层 spawn_blocking 任务会继续到完成（进程树在
+    // timeout 后仍会被 Job Object 回收）。select! 让 Agent 立即响应取消。
+    let mut cmd_args = shell_prefix;
+    cmd_args.push(command.to_string());
+    let cmd_result = tokio::select! {
+        biased;
+        _ = context.cancellation_token.cancelled() => {
+            return Ok(ToolExecutionResult::failure(
+                "run_command",
+                "命令被用户取消（执行中，进程树将在超时后由 Job Object 回收）".to_string(),
+            ));
+        }
+        r = crate::process_tree::run_command_with_process_tree(
+            &shell, &cmd_args, &cwd, effective_timeout
+        ) => r,
+    };
+    let output = cmd_result.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            // 借鉴 jcode bash 的 timeout_message：明确毫秒单位，
+            // 避免模型把 timeout_ms 误当秒（如传 1000 以为 1000 秒）
+            let secs = effective_timeout.as_secs_f64();
+            let mut msg = format!(
+                "命令执行超时 ({}ms, {:.1}s): {}",
+                effective_timeout.as_millis(),
+                secs,
+                command
+            );
+            if effective_timeout.as_millis() <= 5000 {
+                msg.push_str(
+                    "。注意: timeout_ms 参数单位是毫秒而非秒。如需更长限制请传更大值（如 600000 = 10 分钟）或省略该参数使用默认超时。",
+                );
+            }
+            ToolError::TimeoutError(msg)
+        } else {
+            ToolError::ExecutionFailed {
+                tool: "run_command".to_string(),
+                message: format!("执行命令失败: {}", e),
+            }
+        }
+    })?;
+
+    // 先尝试诊断行提取，不够再回退到 smart truncate
+    let decoded_stdout = crate::decode_output(&output.stdout);
+    let diagnostic = extract_diagnostic_lines(&decoded_stdout, 50_000);
+    let stdout = if diagnostic.len() > 50_000 {
+        truncate_output_smart(&diagnostic, 50_000)
+    } else {
+        diagnostic
+    };
+    let stderr = truncate_output_smart(&crate::decode_output(&output.stderr), 10000);
+    let exit_code = output.status.code().unwrap_or(-1);
+
+    let result_content = if output.status.success() {
+        if stderr.is_empty() {
+            stdout
+        } else {
+            format!("{}\n[stderr] {}", stdout, stderr)
+        }
+    } else {
+        format!(
+            "命令退出码: {}\n[stdout] {}\n[stderr] {}",
+            exit_code, stdout, stderr
+        )
+    };
+
+    // 即使命令执行失败（非零退出码），也返回成功的结果，将错误信息包含在内容中
+    Ok(ToolExecutionResult::success(
+        "run_command",
+        format!("{}{}", cwd_fallback_note, result_content),
+    ))
+}
+
+/// 流式执行命令：使用 spawn + 逐行读取，实时通过回调发送输出
+///
+/// 前台执行总时长兜底（秒）：即使命令持续输出不触发"空闲超时"，只要在前台执行达到该
+/// 界限且进程仍存活，就判定为长驻进程（模拟器/服务器/watch 等）自动转入后台返回，
+/// 避免不解退出的驻留进程无限阻塞整个 agent 循环直到任务级超时被误判为失败。
+///
+/// v1.0.445：600 → 180 秒，与 `command_idle_timeout` 默认值对齐。
+/// 原 600s 意味着持续输出的长命令要占住 agent 整整 10 分钟才转后台，
+/// 期间用户无法插话、agent 无法推进下一步；180s 后即移交后台并由
+/// 看护任务每 60s 轮询，兼顾"不误杀"与"不阻塞"。
+pub(super) const MAX_FOREGROUND_WALL: u64 = 180;
+
+/// 流式捕获输出上限：防止高频/持续输出导致内存无界增长（按字节计）。
+/// 超过上限后停止向结果累积（回调仍实时转发），仅保留截止到上限的最近内容。
+pub(super) const MAX_CAPTURED_STDOUT: usize = 10 * 1024 * 1024;
+pub(super) const MAX_CAPTURED_STDERR: usize = 5 * 1024 * 1024;
+
+/// 将 text 追加到 out，但以字节上限 cap 截断整体累积内容（UTF-8 安全），
+/// 防止命令高频/持续输出导致内存无界增长。超限后不再累积。
+pub(super) fn append_capped(out: &mut String, text: &str, cap: usize) {
+    if out.len() >= cap {
+        return;
+    }
+    if out.len() + text.len() < cap {
+        out.push_str(text);
+        out.push('\n');
+        return;
+    }
+    // 剩余空间不足一行：按字符边界安全截断
+    let room = cap - out.len() - 1;
+    if room > 0 {
+        let cut = text.floor_char_boundary(room.min(text.len()));
+        out.push_str(&text[..cut]);
+        out.push('\n');
+    }
+}
+
+pub(super) async fn execute_run_command_streaming(
+    command: &str,
+    cwd: &Path,
+    user_timeout: Option<std::time::Duration>,
+    shell: &str,
+    shell_args: &[String],
+    context: &ToolContext,
+    executor: &ToolExecutor,
+) -> ToolResult<ToolExecutionResult> {
+    let mut cmd = command_no_window(shell);
+    cmd.args(shell_args)
+        .arg(command)
+        .current_dir(cwd)
+        .kill_on_drop(true);
+
+    // 启动进程并纳入进程树隔离
+    // 空闲超时配置（秒）：只要命令有输出/进程存活就继续等待，仅当连续 idle_secs 秒
+    // 无任何输出且进程仍存活才判定为"卡死/静默"→ 自动转入后台执行（不硬杀）。
+    let idle_secs = context.command_idle_timeout();
+    let idle_timeout = std::time::Duration::from_secs(idle_secs);
+
+    enum ReadOutcome {
+        Completed {
+            child: Box<ProcessTreeChild>,
+            stdout_content: String,
+            stderr_content: String,
+        },
+        Cancelled,
+        // v1.0.445：原 TimedOut 变体已删除 —— 用户 timeout_ms 到期不再终止进程，
+        // 而是走 ConvertedToBackground 移交后台（避免"run_command 经常中断"）。
+        ConvertedToBackground(BackgroundLaunch, &'static str),
+    }
+
+    // 启动进程并纳入进程树隔离（在 fn 层用 `?` 处理启动错误）
+    let mut child = spawn_with_process_tree(&mut cmd).map_err(|e| ToolError::ExecutionFailed {
+        tool: "run_command".to_string(),
+        message: format!("启动命令失败: {}", e),
+    })?;
+
+    let stdout = child.stdout().ok_or_else(|| ToolError::ExecutionFailed {
+        tool: "run_command".to_string(),
+        message: "无法获取 stdout 管道".to_string(),
+    })?;
+    let stderr = child.stderr().ok_or_else(|| ToolError::ExecutionFailed {
+        tool: "run_command".to_string(),
+        message: "无法获取 stderr 管道".to_string(),
+    })?;
+
+    // 使用 BufReader 逐行读取
+    // 注意：不能用 lines()/next_line()，因为它假定 UTF-8；遇到 GBK/cp936 输出时
+    // 会返回 InvalidData 错误并被当作"流结束"，导致后续输出全部丢失（乱码/截断）。
+    // 改用 read_until(b'\n') 读取原始字节，再用 decode_output 多编码回退解码。
+    let mut stdout_reader = tokio::io::BufReader::new(stdout);
+    let mut stderr_reader = tokio::io::BufReader::new(stderr);
+
+    // 进程、读取器与已捕获内容都在下方 async 块内持有（owned），以便"空闲超时→自动转后台"
+    // 时能整体移交（含 BufReader 已缓冲的未消费字节，不丢字节）；不再依赖绝对死线。
+    let read_outcome: ReadOutcome = async move {
+        let mut stdout_buf: Vec<u8> = Vec::new();
+        let mut stderr_buf: Vec<u8> = Vec::new();
+        let mut stdout_content = String::new();
+        let mut stderr_content = String::new();
+        let callback = context.output_callback.read().unwrap_or_else(|e| e.into_inner()).clone();
+
+        // GUI/后台应用启动侦察：直连子进程（如 `cmd /C`）退出后，若 stdout/stderr 管道
+        // 仍被派生出的后台子进程（Electron/GUI 应用、守护进程）占用而不 EOF，说明命令
+        // 只是"启动/移交"了一个长时间运行的进程。此时应在父进程退出后的短宽限期结束后
+        // 提前返回当前已捕获的输出（见 tick 分支）。正常构建/测试命令的直连子进程一直存活。
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+        let grace = std::time::Duration::from_millis(2000);
+        let mut child_exited = false;
+        let mut grace_deadline: Option<std::time::Instant> = None;
+        let mut stdout_done = false;
+        let mut stderr_done = false;
+        let mut last_output_instant = std::time::Instant::now();
+        let mut idle_timed_out = false;
+        // 总前台执行时长兜底：即使命令持续输出（模拟器 / 服务器 / watch / dev server 等
+        // 驻留进程），一旦前台执行超过该硬上限且进程仍存活，也强制转入后台返回，
+        // 避免此类永不退出的进程无限阻塞整个 agent 循环，直到任务级超时被错误判为失败。
+        // 常驻进程正确地应转后台后用 check_command / adb 轮询推进任务。
+        let foreground_start = std::time::Instant::now();
+        let mut wall_timed_out = false;
+        // v1.0.445：用户显式 timeout_ms 到期标记。语义同 wall_timed_out ——
+        // 移交后台而非终止进程（原因见下方 user_timeout 分支注释）。
+        let mut user_timed_out = false;
+
+        loop {
+            tokio::select! {
+                // 监听取消信号，立即终止进程树并返回取消结果
+                _ = context.cancellation_token.cancelled() => {
+                    warn!("run_command: 收到取消信号，终止进程树");
+                    child.terminate_tree();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        child.wait(),
+                    ).await;
+                    return ReadOutcome::Cancelled;
+                }
+                result = stdout_reader.read_until(b'\n', &mut stdout_buf), if !stdout_done => {
+                    match result {
+                        Ok(0) => {
+                            stdout_done = true;
+                        }
+                        Ok(_) => {
+                            last_output_instant = std::time::Instant::now();
+                            let line_bytes = if stdout_buf.last() == Some(&b'\n') {
+                                &stdout_buf[..stdout_buf.len() - 1]
+                            } else {
+                                &stdout_buf[..]
+                            };
+                            let text = crate::decode_output(line_bytes);
+                            // 累计捕获设上限，避免高频/持续输出导致内存无界增长
+                            append_capped(&mut stdout_content, &text, MAX_CAPTURED_STDOUT);
+                            // 通过回调发送流式输出
+                            if let Some(ref cb) = callback {
+                                cb("stdout", &text);
+                            }
+                            stdout_buf.clear();
+                        }
+                        Err(_) => {
+                            stdout_done = true;
+                        }
+                    }
+                }
+                result = stderr_reader.read_until(b'\n', &mut stderr_buf), if !stderr_done => {
+                    match result {
+                        Ok(0) => {
+                            stderr_done = true;
+                        }
+                        Ok(_) => {
+                            last_output_instant = std::time::Instant::now();
+                            let line_bytes = if stderr_buf.last() == Some(&b'\n') {
+                                &stderr_buf[..stderr_buf.len() - 1]
+                            } else {
+                                &stderr_buf[..]
+                            };
+                            let text = crate::decode_output(line_bytes);
+                            // 累计捕获设上限，避免高频/持续输出导致内存无界增长
+                            append_capped(&mut stderr_content, &text, MAX_CAPTURED_STDERR);
+                            // 通过回调发送流式输出
+                            if let Some(ref cb) = callback {
+                                cb("stderr", &text);
+                            }
+                            stderr_buf.clear();
+                        }
+                        Err(_) => {
+                            stderr_done = true;
+                        }
+                    }
+                }
+                // 周期性探测直连子进程是否已退出（如 `cmd /C start app.exe`），
+                // 避免派生的 GUI/后台子进程占用管道导致无谓等待。
+                //
+                // v1.0.445：三个「前台时限」判定（用户 timeout_ms / 总时长上限 /
+                // 空闲无输出）**全部移入本 100ms tick 分支**。
+                //
+                // 此前它们位于一个 `sleep(1s)` 分支里，而 select! 每轮循环都会
+                // 重建所有分支的 future —— 别的分支（stdout 读到一行）一旦先完成，
+                // 那个 sleep future 就被 drop，**1 秒计时归零重来**。
+                // 于是对「持续输出」的命令（ping / 流式构建进度 / 带进度条的测试）
+                // 该分支永远等不满 1 秒：user_timeout 不触发（实测 30s 命令跑完
+                // 才返回、bg_id=None），MAX_FOREGROUND_WALL=600 也同样形同虚设。
+                // tick 是 interval，跨循环累积计时，不受 select 分支抖动影响。
+                _ = tick.tick() => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        if !child_exited {
+                            child_exited = true;
+                            grace_deadline = Some(std::time::Instant::now() + grace);
+                        } else if let Some(deadline) = grace_deadline {
+                            if std::time::Instant::now() >= deadline {
+                                // 父进程已退出但宽限期结束后管道仍未 EOF：
+                                // 判定为"已移交/启动了后台 GUI 应用"，提前返回当前输出。
+                                debug!(
+                                    "run_command: 父进程已退出且宽限期({grace:?})后输出管道仍被占用，判定为后台/图形应用启动，提前返回"
+                                );
+                                break;
+                            }
+                        }
+                    }
+
+                    if stdout_done && stderr_done {
+                        break;
+                    }
+
+                    // ① 用户显式指定的 timeout_ms（v1.0.445 起不再终止进程）：
+                    // 原行为到期即 `terminate_tree()` 硬杀整棵进程树，模型看到的只是
+                    // 「命令执行超时，已终止」，无法得知命令其实已跑完 99%。实测中模型为
+                    // 编译/装依赖这类长命令显式传 timeout_ms 后频繁被硬杀，表现为
+                    // 「run_command 经常中断」。现改为与空闲/长驻超时一致的语义：
+                    // **超时即移交后台继续跑**，不终止进程，agent 立即拿回控制权，
+                    // 由后台看护任务每 60s 轮询直到执行完毕或出错。
+                    if let Some(t) = user_timeout {
+                        if !user_timed_out && foreground_start.elapsed() >= t {
+                            warn!(
+                                "run_command: 命令前台执行已达用户指定超时 {}ms，转入后台继续执行（不终止进程）",
+                                t.as_millis()
+                            );
+                            user_timed_out = true;
+                            break;
+                        }
+                    }
+
+                    // ② 总前台执行时长兜底：进程持续输出不进入"空闲超时"，但只要在前台
+                    // 跑了 MAX_FOREGROUND_WALL 秒仍未退出，就按长驻进程转后台。
+                    if !wall_timed_out
+                        && foreground_start.elapsed()
+                            >= std::time::Duration::from_secs(MAX_FOREGROUND_WALL)
+                    {
+                        let child_alive = child.try_wait().map(|w| w.is_none()).unwrap_or(false);
+                        if child_alive {
+                            warn!(
+                                "run_command: 命令前台执行已达 {} 秒仍存活，判定为长驻进程，自动转入后台执行（不终止进程）",
+                                MAX_FOREGROUND_WALL
+                            );
+                            wall_timed_out = true;
+                            break;
+                        }
+                    }
+
+                    // ③ 空闲看门狗：连续 idle_timeout 秒无任何输出且进程仍存活，
+                    // 判定为"卡死/静默"，转后台（不硬杀）。
+                    if last_output_instant.elapsed() >= idle_timeout {
+                        let child_alive = child.try_wait().map(|w| w.is_none()).unwrap_or(false);
+                        if child_alive {
+                            warn!(
+                                "run_command: 命令连续 {} 秒无任何输出，判定为空闲超时，自动转入后台执行（不终止进程）",
+                                idle_secs
+                            );
+                            idle_timed_out = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            // 两个流都读完则退出循环
+            if stdout_done && stderr_done {
+                break;
+            }
+        }
+
+        // 循环结束：若曾判定用户超时/空闲超时/前台执行到达总时限，
+        // 把运行中的子进程移交进后台进程表（**均不终止进程**）。
+        //
+        // v1.0.445：三条路径的移交逻辑完全相同。此前是三份逐字复制的 16 行参数列表
+        // （历史上改一处漏两处的风险点）；此处用宏把同一段代码就地展开三次 ——
+        // 不能用 async 闭包，因为 child / stdout_reader / stderr_reader 只能被
+        // 移动一次，三条分支都需要它们。
+        macro_rules! hand_off {
+            ($reason:expr) => {{
+                let bg_id = executor
+                    .register_converted_to_background(
+                        child,
+                        command.to_string(),
+                        cwd.to_string_lossy().to_string(),
+                        stdout_reader,
+                        stderr_reader,
+                        stdout_content,
+                        stderr_content,
+                    )
+                    .await;
+                return ReadOutcome::ConvertedToBackground(bg_id, $reason);
+            }};
+        }
+
+        if user_timed_out {
+            hand_off!(
+                "命令达到你指定的前台超时（timeout_ms），已转入后台继续执行（进程未被终止）"
+            );
+        }
+        if wall_timed_out {
+            hand_off!("命令持续输出，但前台执行时间较长仍未退出，判定为长驻进程");
+        }
+        if idle_timed_out {
+            hand_off!("命令连续无输出，判定为卡死/静默");
+        }
+
+        // 正常完成（含"已移交 GUI/后台应用"的提前返回）
+        ReadOutcome::Completed {
+            child: Box::new(child),
+            stdout_content,
+            stderr_content,
+        }
+    }
+    .await;
+
+    let (mut child, stdout_content, stderr_content) = match read_outcome {
+        ReadOutcome::Cancelled => {
+            return Ok(ToolExecutionResult::failure(
+                "run_command",
+                "命令被用户取消（已终止进程树）",
+            ));
+        }
+        ReadOutcome::ConvertedToBackground(launch, reason) => {
+            // v1.0.439：原先提示「可用 check_command 工具查询进度」，而该工具
+            // 已移除 —— 属于引导模型去调不存在工具的断链提示。
+            // 改为直接给出 PID 与日志路径，让模型用系统命令/read_file 完成。
+            // v1.0.445：措辞改为说明「进程仍在跑、每 60s 自动看护」，
+            // 避免模型误以为命令已被终止而重复发起同一个命令。
+            let mut res = ToolExecutionResult::success(
+                "run_command",
+                format!(
+                    "{}\n已自动转入后台执行（进程未被终止，仍在继续运行）。\n{}\n\
+                     系统会每 60 秒自动检查一次进度，直到命令执行完毕或出错。\n\
+                     你可以继续做下一步动作；需要立刻查看结果时用 read_file 读上面的日志文件。",
+                    reason,
+                    format_background_launch(&launch, command, cwd)
+                ),
+            );
+            res.background_id = Some(launch.id);
+            return Ok(res);
+        }
+        ReadOutcome::Completed {
+            child,
+            stdout_content,
+            stderr_content,
+        } => (*child, stdout_content, stderr_content),
+    };
+
+    // 正常等待进程退出，加超时防止守护进程等场景无限阻塞
+    debug!("run_command: 输出流读取完毕，等待进程退出（5秒超时）");
+    let exit_status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+
+    let exit_code = match exit_status {
+        Ok(Ok(status)) => {
+            debug!("run_command: 进程正常退出，退出码: {:?}", status.code());
+            status.code().unwrap_or(-1)
+        }
+        Ok(Err(e)) => {
+            warn!("run_command: 等待进程退出时发生 IO 错误: {}", e);
+            -1
+        }
+        Err(_) => {
+            // 等待超时，强制终止整棵进程树
+            warn!("run_command: 等待进程退出超时（5秒），进程可能是守护进程，正在强制终止进程树");
+            child.terminate_tree();
+            let kill_wait =
+                tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
+            match &kill_wait {
+                Ok(Ok(status)) => {
+                    warn!(
+                        "run_command: 强制终止进程树后进程已退出，退出码: {:?}",
+                        status.code()
+                    );
+                }
+                Ok(Err(e)) => {
+                    warn!("run_command: 强制终止进程树后等待进程退出失败: {}", e);
+                }
+                Err(_) => {
+                    warn!("run_command: 强制终止进程树后等待进程退出也超时（3秒），进程可能成为孤儿进程");
+                }
+            }
+            -1
+        }
+    };
+
+    // 截断输出
+    let stdout_truncated = truncate_output_smart(&stdout_content, 50000);
+    let stderr_truncated = truncate_output_smart(&stderr_content, 10000);
+
+    let result_content = if exit_code == 0 {
+        if stderr_truncated.is_empty() {
+            stdout_truncated
+        } else {
+            format!("{}\n[stderr] {}", stdout_truncated, stderr_truncated)
+        }
+    } else {
+        format!(
+            "命令退出码: {}\n[stdout] {}\n[stderr] {}",
+            exit_code, stdout_truncated, stderr_truncated
+        )
+    };
+
+    // 即使命令执行失败（非零退出码），也返回成功的结果，将错误信息包含在内容中
+    Ok(ToolExecutionResult::success("run_command", result_content))
+}
+
+// =============================================================================
+// 代码执行工具（run_python / run_javascript）
+// =============================================================================
+
+/// 执行 run_subagents_parallel（v1.0.316 新增）
+///
+/// 占位实现：实际执行由 sinocode-core 的 AgentLoop 拦截，
+/// 委托给 SubagentManager.execute_parallel() 并行执行。
+pub(super) async fn execute_run_subagents_parallel(
+    args: &serde_json::Value,
+    _context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    // v1.0.362：带容错的 tasks 解析（与 agent.rs execute_subagents_parallel_tool 保持一致）
+    // 这个函数仅作为 SubagentManager 未初始化时的 fallback 返回失败提示，
+    // 但仍需先正确解析参数（带容错）才能给出有意义的错误消息
+    let _tasks_arr: Vec<serde_json::Value> = {
+        let raw = args
+            .get("tasks")
+            .or_else(|| args.get("task_list"))
+            .or_else(|| args.get("subtasks"))
+            .or_else(|| args.get("parameter_tasks"))
+            .or_else(|| args.get("parameter=tasks"));
+        match raw {
+            Some(v) if v.is_array() => v.as_array().unwrap().clone(),
+            Some(v) if v.is_string() => {
+                let s = v.as_str().unwrap_or("").trim();
+                match serde_json::from_str::<Vec<serde_json::Value>>(s) {
+                    Ok(arr) => arr,
+                    Err(_) => {
+                        return Err(ToolError::InvalidArguments {
+                            tool: "run_subagents_parallel".to_string(),
+                            message: format!(
+                                "tasks 是字符串但无法 parse 为 JSON 数组: {}",
+                                s.chars().take(100).collect::<String>()
+                            ),
+                        });
+                    }
+                }
+            }
+            _ => {
+                // v1.0.394：扁平参数容错（与 core::subagent 保持同步）：
+                // 顶层含 prompt 时自动包装为单元素 tasks 数组。
+                if let Some(wrapped) = normalize_flat_subagent_args(args) {
+                    wrapped
+                } else {
+                    return Err(ToolError::InvalidArguments {
+                        tool: "run_subagents_parallel".to_string(),
+                        message: "缺少必需参数 tasks（数组）。正确格式：{\"tasks\":[{\"description\":\"任务简述\",\"prompt\":\"给子代理的完整指令\",\"agent_type\":\"general\"}]}（agent_type 可选 explore/plan/general，默认 general）。单任务也必须放在 tasks 数组里。".to_string(),
+                    });
+                }
+            }
+        }
+    };
+
+    Ok(ToolExecutionResult::failure(
+        "run_subagents_parallel",
+        "子代理管理器未初始化，run_subagents_parallel 工具不可用。".to_string(),
+    ))
+}
+
+/// v1.0.394：run_subagents_parallel 扁平参数容错（与
+/// `sinocode_core::subagent::normalize_flat_subagent_args` 逻辑同步，
+/// sinocode-tools 不能依赖 sinocode-core，故在本 crate 保留同构实现）。
+pub(super) fn normalize_flat_subagent_args(args: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let obj = args.as_object()?;
+    const TASKS_KEYS: [&str; 5] = [
+        "tasks",
+        "task_list",
+        "subtasks",
+        "parameter_tasks",
+        "parameter=tasks",
+    ];
+    if TASKS_KEYS.iter().any(|k| obj.contains_key(*k)) {
+        return None;
+    }
+    let prompt = obj.get("prompt")?.as_str()?;
+    if prompt.trim().is_empty() {
+        return None;
+    }
+    let mut task = serde_json::Map::new();
+    task.insert(
+        "prompt".to_string(),
+        serde_json::Value::String(prompt.to_string()),
+    );
+    if let Some(description) = obj.get("description").and_then(|v| v.as_str()) {
+        task.insert(
+            "description".to_string(),
+            serde_json::Value::String(description.to_string()),
+        );
+    }
+    if let Some(agent_type) = obj.get("agent_type").and_then(|v| v.as_str()) {
+        task.insert(
+            "agent_type".to_string(),
+            serde_json::Value::String(agent_type.to_string()),
+        );
+    }
+    Some(vec![serde_json::Value::Object(task)])
+}
+

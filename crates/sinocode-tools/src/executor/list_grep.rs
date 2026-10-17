@@ -1,0 +1,724 @@
+// =============================================================================
+// SinoCode Tools - 工具执行器：list_directory / grep 与会话历史
+// =============================================================================
+
+use super::*;
+
+// =============================================================================
+// 新增工具执行函数
+// =============================================================================
+
+/// 执行 list_directory：列出目录内容
+///
+/// 参数: path (必须), recursive (可选，默认 false)
+pub(super) async fn execute_list_directory(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    // path 缺省回退项目根目录
+    let dir_path = match get_optional_path_arg(args) {
+        Some(p) if !p.trim().is_empty() => p.to_string(),
+        _ => context.working_dir.clone(),
+    };
+
+    let full_path = resolve_path(&dir_path, context)?;
+
+    let recursive = args
+        .get("recursive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let metadata =
+        tokio::fs::metadata(&full_path)
+            .await
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "list_directory".to_string(),
+                message: format!(
+                    "无法访问路径: {}{}",
+                    io_error_reason(&e),
+                    path_correction_hint(&full_path)
+                ),
+            })?;
+
+    if !metadata.is_dir() {
+        return Err(ToolError::ExecutionFailed {
+            tool: "list_directory".to_string(),
+            message: format!("'{}' 不是目录", full_path.display()),
+        });
+    }
+
+    let mut items: Vec<DirLine> = Vec::new();
+    list_directory_recursive(&full_path, "", 0, recursive, &mut items).await;
+
+    // 条目数上限：递归大项目可达上万项，只留前 MAX_ENTRIES 条并提示定向搜索
+    const MAX_ENTRIES: usize = 1500;
+    let total = items
+        .iter()
+        .filter(|l| matches!(l, DirLine::Item { .. }))
+        .count();
+    let truncated = total > MAX_ENTRIES;
+    let notices: Vec<&str> = items
+        .iter()
+        .filter_map(|l| match l {
+            DirLine::Notice(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut entries: Vec<&DirLine> = items
+        .iter()
+        .filter(|l| matches!(l, DirLine::Item { .. }))
+        .collect();
+    // 目录在前、再按相对路径排序
+    entries.sort_by(|a, b| match (a, b) {
+        (
+            DirLine::Item {
+                is_dir: da,
+                rel: ra,
+                ..
+            },
+            DirLine::Item {
+                is_dir: db,
+                rel: rb,
+                ..
+            },
+        ) => db.cmp(da).then_with(|| ra.cmp(rb)),
+        _ => std::cmp::Ordering::Equal,
+    });
+    if truncated {
+        entries.truncate(MAX_ENTRIES);
+    }
+
+    let result = if total == 0 {
+        let mut s = format!("目录 '{}' 为空", full_path.display());
+        for n in &notices {
+            s.push_str(&format!("\n[SKIP] {}", n));
+        }
+        s
+    } else {
+        let mut s = format!("目录 '{}' 内容 ({} 项):\n", full_path.display(), total);
+        for line in &entries {
+            if let DirLine::Item { depth, is_dir, rel } = line {
+                let tag = if *is_dir { "[DIR] " } else { "[FILE]" };
+                if recursive {
+                    s.push_str(&format!("{}{} {}\n", "  ".repeat(*depth), tag, rel));
+                } else {
+                    let name = rel.rsplit('/').next().unwrap_or(rel);
+                    s.push_str(&format!("{} {}\n", tag, name));
+                }
+            }
+        }
+        for n in &notices {
+            s.push_str(&format!("[SKIP] {}\n", n));
+        }
+        if truncated {
+            s.push_str(&format!(
+                "...(共 {} 项，仅展示前 {} 项；定位具体文件请用 search_files 按 pattern/content 定向搜索)\n",
+                total, MAX_ENTRIES
+            ));
+        }
+        s
+    };
+
+    // 缺省 path 时注明列的是项目根目录
+    let prefix = if get_optional_path_arg(args)
+        .map(|p| p.trim().is_empty())
+        .unwrap_or(true)
+    {
+        format!(
+            "（未指定 path，已默认列出项目根目录 '{}'）\n",
+            full_path.display()
+        )
+    } else {
+        String::new()
+    };
+
+    Ok(ToolExecutionResult::success(
+        "list_directory",
+        truncate_output_smart(&format!("{prefix}{result}"), 8000),
+    ))
+}
+
+/// list_directory 收集的行：条目（深度/是否目录/相对根目录路径）或读取告警
+pub(super) enum DirLine {
+    Item {
+        depth: usize,
+        is_dir: bool,
+        rel: String,
+    },
+    Notice(String),
+}
+
+/// 列出目录内容；recursive=true 时递归（最大深度 32，防符号链接环/超深目录）。
+/// 单个子目录读取失败只记 Notice，不中断整体列表。
+pub(super) fn list_directory_recursive<'a>(
+    dir: &'a Path,
+    rel_prefix: &'a str,
+    depth: usize,
+    recursive: bool,
+    items: &'a mut Vec<DirLine>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        const MAX_DEPTH: usize = 32;
+        if depth >= MAX_DEPTH {
+            items.push(DirLine::Notice(format!(
+                "已达最大递归深度 {}，跳过: {}",
+                MAX_DEPTH,
+                dir.display()
+            )));
+            return;
+        }
+
+        let mut read_dir = match tokio::fs::read_dir(dir).await {
+            Ok(rd) => rd,
+            Err(e) => {
+                items.push(DirLine::Notice(format!(
+                    "无法读取目录 {}: {}",
+                    dir.display(),
+                    io_error_reason(&e)
+                )));
+                return;
+            }
+        };
+
+        loop {
+            let entry = match read_dir.next_entry().await {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
+                Err(e) => {
+                    items.push(DirLine::Notice(format!("读取目录条目失败: {}", e)));
+                    break;
+                }
+            };
+
+            let name = entry.file_name().to_string_lossy().to_string();
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{}/{}", rel_prefix, name)
+            };
+            let is_dir = match entry.file_type().await {
+                Ok(t) => t.is_dir(),
+                Err(e) => {
+                    items.push(DirLine::Notice(format!(
+                        "无法获取文件类型 '{}': {}",
+                        rel, e
+                    )));
+                    continue;
+                }
+            };
+
+            if is_dir {
+                items.push(DirLine::Item {
+                    depth,
+                    is_dir: true,
+                    rel: rel.clone(),
+                });
+                if recursive {
+                    // v1.0.410：递归时剪枝统一忽略名单（node_modules/target/.git 等），
+                    // 避免大仓递归列目录被依赖目录淹没；非递归单层列举不受影响。
+                    if is_ignored_dir_name(&name) {
+                        items.push(DirLine::Notice(format!(
+                            "已跳过忽略目录（依赖/构建产物）: {}",
+                            rel
+                        )));
+                    } else {
+                        list_directory_recursive(&entry.path(), &rel, depth + 1, true, items)
+                            .await;
+                    }
+                }
+            } else {
+                items.push(DirLine::Item {
+                    depth,
+                    is_dir: false,
+                    rel,
+                });
+            }
+        }
+    })
+}
+
+// =============================================================================
+// #11 Grep 单行 500 字符截断（Pi 式，防 minified JS 场景输出爆炸）
+// =============================================================================
+pub(super) const GREP_MAX_LINE_LENGTH: usize = 500;
+
+pub(super) fn truncate_grep_line(line: &str) -> String {
+    if line.chars().count() <= GREP_MAX_LINE_LENGTH {
+        line.to_string()
+    } else {
+        let truncated: String = line.chars().take(GREP_MAX_LINE_LENGTH).collect();
+        format!("{}... [truncated]", truncated)
+    }
+}
+
+/// 使用 ripgrep 执行正则搜索
+pub(super) async fn execute_grep_with_ripgrep(
+    pattern: &str,
+    search_dir: &Path,
+    args: &serde_json::Value,
+    case_insensitive: bool,
+) -> ToolResult<ToolExecutionResult> {
+    // 兼容别名：include/glob → file_pattern
+    let file_pattern = get_optional_string_arg(args, "file_pattern")
+        .or_else(|| get_optional_string_arg(args, "include"))
+        .or_else(|| get_optional_string_arg(args, "glob"));
+
+    // v1.0.224：正则合法性预检。模型常把字面量文本（如 `foo(`、`a|b.txt`）当正则传，
+    // rg 会以 exit 2 报错。此处先用 regex crate 预编译：非法正则自动降级为
+    // --fixed-strings 字面量匹配，并在结果中标注，保证首次调用即有可用结果。
+    let (use_fixed_strings, regex_note) = match regex::Regex::new(pattern) {
+        Ok(_) => (false, String::new()),
+        Err(e) => (
+            true,
+            format!(
+                "[提示] pattern '{}' 不是合法正则（{}），已自动按字面量文本匹配。\n",
+                pattern, e
+            ),
+        ),
+    };
+
+    // v1.0.409：主用内置 ripgrep 15.2.0（resources/bin/rg.exe），PATH rg 兜底；
+    // --json 结构化输出：确定性解析 path/line/text，规避路径含冒号、二进制等歧义，
+    // 与 Claude Code/Codex 内置 rg 的用法对齐。
+    let rg_program: std::ffi::OsString = resolve_bundled_ripgrep()
+        .map(|p| p.into_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("rg"));
+    let mut cmd = command_no_window(&rg_program);
+    cmd.arg("--color=never")
+        .arg("--json")
+        .arg("--max-count=50")
+        .arg("--max-filesize=10M");
+    if use_fixed_strings {
+        cmd.arg("--fixed-strings");
+    }
+    cmd.arg("-e").arg(pattern);
+
+    for g in rg_ignore_globs() {
+        cmd.arg("--glob").arg(g);
+    }
+
+    if case_insensitive {
+        cmd.arg("-i");
+    }
+
+    // 如果指定了文件模式过滤
+    if let Some(glob_pattern) = file_pattern {
+        if glob_pattern != "**/*" && !glob_pattern.is_empty() {
+            cmd.arg("--glob").arg(glob_pattern);
+        }
+    }
+
+    cmd.arg(search_dir);
+
+    let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+        .await
+        .map_err(|_| {
+            ToolError::TimeoutError(format!(
+                "search_files timed out (60s) searching '{}'; try narrowing the search scope",
+                pattern
+            ))
+        })?
+        .map_err(|e| ToolError::ExecutionFailed {
+            tool: "search_files".to_string(),
+            message: format!("ripgrep execution failed: {}", e),
+        })?;
+
+    let exit_code = output.status.code().unwrap_or(-1);
+    let stderr = crate::decode_output(&output.stderr);
+    if exit_code == 2 {
+        return Err(ToolError::ExecutionFailed {
+            tool: "search_files".to_string(),
+            message: format!("ripgrep error: {}", stderr.trim()),
+        });
+    }
+
+    let stdout = crate::decode_output(&output.stdout);
+
+    // 解析 --json 流（每行一个 JSON 消息），只取 type="match" 的命中。
+    // 输出格式与旧文本模式保持一致：`相对路径:行号:内容`。
+    let mut rendered: Vec<String> = Vec::new();
+    let mut json_errors: Vec<String> = Vec::new();
+    for raw_line in stdout.lines() {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(raw_line) else {
+            continue;
+        };
+        let Some(kind) = event.get("type").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        match kind {
+            "match" => {
+                let path_text = event
+                    .pointer("/data/path/text")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                let line_no = event.pointer("/data/line_number").and_then(|n| n.as_u64());
+                let hit_text = event
+                    .pointer("/data/lines/text")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .trim_end_matches(['\n', '\r']);
+                // 路径相对搜索目录展示（正斜杠归一），失败则用原始路径
+                let rel = Path::new(path_text)
+                    .strip_prefix(search_dir)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| path_text.replace('\\', "/"));
+                let rel = rel.trim_start_matches('/');
+                let line = match line_no {
+                    Some(n) => format!("{}:{}:{}", rel, n, hit_text),
+                    None => format!("{}:{}", rel, hit_text),
+                };
+                rendered.push(line);
+            }
+            "error" => {
+                if let Some(msg) = event.pointer("/data/message/text").and_then(|t| t.as_str()) {
+                    if !msg.trim().is_empty() {
+                        json_errors.push(msg.trim().to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let total = rendered.len();
+    let result = if total == 0 {
+        // v1.0.224：exit 1 = 无匹配（正常）；若同时有告警（个别目录无权限等），
+        // 附带说明避免模型误以为全部目录都已搜索。
+        let mut notes: Vec<String> = Vec::new();
+        if !stderr.trim().is_empty() {
+            notes.push(format!("[stderr] {}", stderr.trim()));
+        }
+        for e in json_errors.iter().take(5) {
+            notes.push(format!("[rg] {}", e));
+        }
+        let warn_note = if notes.is_empty() {
+            String::new()
+        } else {
+            format!("\n{}", notes.join("\n"))
+        };
+        format!("{}no matches for '{}'{}", regex_note, pattern, warn_note)
+    } else {
+        // #11 行级截断（minified JS 行可能上万字符）
+        let shown: Vec<String> = rendered
+            .iter()
+            .take(100)
+            .map(|l| truncate_grep_line(l))
+            .collect();
+        if total > shown.len() {
+            format!(
+                "{}{} matches (showing first {}):\n{}\n... 还有 {} 条未展示，可用 file_pattern 缩小范围或更换更精确的 pattern",
+                regex_note, total, shown.len(), shown.join("\n"), total - shown.len()
+            )
+        } else {
+            format!("{}{} matches:\n{}", regex_note, total, shown.join("\n"))
+        }
+    };
+
+    Ok(ToolExecutionResult::success(
+        "search_files",
+        truncate_output_smart(&result, 50000),
+    ))
+}
+
+/// 降级方案：逐文件正则匹配（无 ripgrep 时使用）
+pub(super) async fn execute_grep_fallback(
+    pattern: &str,
+    search_dir: &Path,
+    args: &serde_json::Value,
+    case_insensitive: bool,
+) -> ToolResult<ToolExecutionResult> {
+    // 编译正则表达式
+    // v1.0.224：与 rg 路径对齐——非法正则自动降级为字面量匹配（regex::escape），
+    // 而非直接报错。模型传 `foo(` 这类文本时两条执行路径行为一致。
+    let (effective_pattern, literal_note) = match regex::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+    {
+        Ok(_) => (pattern.to_string(), String::new()),
+        Err(e) => (
+            regex::escape(pattern),
+            format!(
+                "[提示] pattern '{}' 不是合法正则（{}），已自动按字面量文本匹配。\n",
+                pattern, e
+            ),
+        ),
+    };
+    let re = regex::RegexBuilder::new(&effective_pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+        .map_err(|e| ToolError::InvalidArguments {
+            tool: "search_files".to_string(),
+            message: format!("invalid regex '{}': {}", pattern, e),
+        })?;
+
+    let file_glob = get_optional_string_arg(args, "file_pattern")
+        .or_else(|| get_optional_string_arg(args, "include"))
+        .or_else(|| get_optional_string_arg(args, "glob"))
+        .unwrap_or("**/*");
+
+    // 构建 glob 模式
+    let full_glob = if Path::new(file_glob).is_absolute() {
+        file_glob.replace('\\', "/")
+    } else {
+        let dir_str = search_dir.to_string_lossy().replace('\\', "/");
+        format!("{}/{}", dir_str, file_glob)
+    };
+
+    let gitignore = crate::gitignore::GitignoreMatcher::load_from_project(search_dir);
+
+    let mut results = Vec::new();
+    // R4.3j: 结果数上限，防止高频关键词匹配大文件时 results 膨胀导致 OOM
+    const MAX_RESULTS: usize = 5000;
+
+    match glob::glob(&full_glob) {
+        Ok(paths) => {
+            for entry in paths {
+                // 达到上限时停止搜索
+                if results.len() >= MAX_RESULTS {
+                    break;
+                }
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        tracing::warn!("glob 匹配路径出错: {}", e);
+                        continue;
+                    }
+                };
+
+                // 只搜索文件
+                if !entry.is_file() {
+                    continue;
+                }
+
+                // 跳过忽略目录中的文件
+                if should_skip_path(&entry) || gitignore.is_ignored(&entry, false) {
+                    continue;
+                }
+
+                // 使用 decode_output 支持多编码（UTF-8/GBK/Shift_JIS/Big5）
+                let raw_bytes = match tokio::fs::read(&entry).await {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                // 二进制文件检测：检查前 8KB 是否包含 null 字节
+                let check_len = raw_bytes.len().min(8192);
+                if raw_bytes[..check_len].contains(&0x00) {
+                    continue;
+                }
+                let file_content = crate::decode_output(&raw_bytes);
+
+                // 逐行正则匹配
+                for line in file_content.lines() {
+                    if re.is_match(line) {
+                        let file_path_str = entry.to_string_lossy().to_string();
+                        // #11 行级截断（minified JS 等长行）
+                        let truncated_line = truncate_grep_line(line);
+                        results.push(format!("{}: {}", file_path_str, truncated_line));
+                        if results.len() >= MAX_RESULTS {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "search_files".to_string(),
+                message: format!("invalid glob pattern '{}': {}", file_glob, e),
+            });
+        }
+    }
+
+    let count = results.len();
+    let truncated = count >= MAX_RESULTS;
+    let result = if results.is_empty() {
+        format!("{}no matches for '{}'", literal_note, pattern)
+    } else if truncated {
+        format!(
+            "{}{} matches (limit {}, results may be truncated):\n{}",
+            literal_note,
+            count,
+            MAX_RESULTS,
+            results.join("\n")
+        )
+    } else {
+        format!("{}{} matches:\n{}", literal_note, count, results.join("\n"))
+    };
+
+    Ok(ToolExecutionResult::success(
+        "search_files",
+        truncate_output_smart(&result, 50000),
+    ))
+}
+
+// =============================================================================
+// 多文件原子编辑事务
+// =============================================================================
+
+/// 执行 read_session_history：按时间顺序直接读取会话历史消息
+pub(super) async fn execute_read_session_history(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let searcher = match &context.session_history_searcher {
+        Some(s) => s,
+        None => {
+            return Ok(ToolExecutionResult::failure(
+                "read_session_history",
+                "会话历史搜索器未初始化，无法读取会话历史。",
+            ));
+        }
+    };
+
+    let session_id = args.get("session_id").and_then(|v| v.as_str());
+    let scope = args.get("scope").and_then(|v| v.as_str());
+    let from_offset = args
+        .get("from_offset")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
+    let role_filter = args.get("role_filter").and_then(|v| v.as_str());
+    let max_fallback_sessions = args
+        .get("max_fallback_sessions")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3) as usize;
+
+    let results = searcher
+        .read_history(
+            session_id,
+            scope,
+            from_offset,
+            count,
+            role_filter,
+            max_fallback_sessions,
+        )
+        .await;
+
+    if results.is_empty() {
+        return Ok(ToolExecutionResult::success(
+            "read_session_history",
+            "没有可读取的会话历史消息。",
+        ));
+    }
+
+    Ok(ToolExecutionResult::success(
+        "read_session_history",
+        truncate_output_smart(&results, TRUNCATE_BODY_BYTES),
+    ))
+}
+
+/// 执行 list_sessions：列出最近活跃的会话
+pub(super) async fn execute_list_sessions(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let searcher = match &context.session_history_searcher {
+        Some(s) => s,
+        None => {
+            return Ok(ToolExecutionResult::failure(
+                "list_sessions",
+                "会话历史搜索器未初始化，无法列出会话。",
+            ));
+        }
+    };
+
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+
+    let results = searcher.list_sessions(limit).await;
+
+    Ok(ToolExecutionResult::success(
+        "list_sessions",
+        truncate_output_smart(&results, TRUNCATE_BODY_BYTES),
+    ))
+}
+
+/// v1.0.457：把模型「拍平」的 todo_write 参数还原成 schema 要求的嵌套形态。
+///
+/// # 真实会话证据
+///
+/// `todo_write` 的 schema 是**两层**：`{todos: [{content, status, priority}]}`。
+/// 但工具清单里绝大多数工具都是扁平的（`{file_path}`、`{command}`、`{pattern}`），
+/// 模型会把这套写法外推过来，直接输出
+/// `{"content": "读 README", "status": "pending", "priority": "high"}`。
+/// 历史会话统计 690 次调用：674 次形态正确、**16 次被拍平**，
+/// 全部以 `"todos" is a required property` 失败。
+///
+/// # 为什么放在这里（以及为什么它不是死代码）
+///
+/// `execute_todo_write` 里曾有过同类「缺参兜底校验」，后来被删除了 —— 那是
+/// **死代码**：步骤 3.6 的 schema 校验在到达工具函数之前就已把缺参拦下。
+/// 本函数必须在 **schema 校验之前**调用（`execute_inner` 顶部，与
+/// `legacy_search_args` 同一位置），否则会重蹈覆辙，成为永不执行的装饰。
+///
+/// # 返回值
+/// - `Some(v)`：识别为拍平形态并完成归一，调用方应改用 `v`；
+/// - `None`：无法识别（如 `{}`、`{"intent": "查看进度"}`），保持原参数不变，
+///   由上层照旧报错并附形态示例引导模型修正。
+///
+/// # 幂等性
+/// 已含 `todos` 的参数直接返回 `None`（不改写），因此重复调用安全 ——
+/// agent 侧（`sync_task_steps_from_todo_write`）与执行器入口都会调用它。
+pub fn normalize_todo_write_args(args: &serde_json::Value) -> Option<serde_json::Value> {
+    // 已是规范形态 → 原样返回 None，避免二次改写破坏 merge 语义。
+    if args.get("todos").is_some() {
+        return None;
+    }
+
+    // 条目级字段：只有它们会被收进 todos 元素，其余顶层键视为模型串出来的无关键
+    // （实测出现 `integrations`、`edits` —— 模型把别的工具参数混了进来）。
+    const ITEM_FIELDS: [&str; 4] = ["content", "description", "status", "priority"];
+
+    // 候选条目：
+    // - 顶层直接是数组 → 模型把 todos 数组本身当成了参数体；
+    // - 顶层是对象 → 模型把「一条任务」当成了参数体（最常见）。
+    let candidates: Vec<&serde_json::Value> = if let Some(arr) = args.as_array() {
+        arr.iter().collect()
+    } else {
+        let obj = args.as_object()?;
+        if !ITEM_FIELDS.iter().any(|k| obj.contains_key(*k)) {
+            return None;
+        }
+        vec![args]
+    };
+
+    let mut items = Vec::new();
+    for raw in candidates {
+        let item = match raw {
+            serde_json::Value::Object(map) => {
+                let mut item = serde_json::Map::new();
+                for key in ITEM_FIELDS {
+                    if let Some(v) = map.get(key) {
+                        item.insert(key.to_string(), v.clone());
+                    }
+                }
+                if item.is_empty() {
+                    continue;
+                }
+                serde_json::Value::Object(item)
+            }
+            // 元素是裸字符串：当作任务描述（content）
+            serde_json::Value::String(s) => {
+                let mut item = serde_json::Map::new();
+                item.insert(
+                    "content".to_string(),
+                    serde_json::Value::String(s.clone()),
+                );
+                serde_json::Value::Object(item)
+            }
+            _ => continue,
+        };
+        items.push(item);
+    }
+    if items.is_empty() {
+        return None;
+    }
+
+    let mut normalized = serde_json::Map::new();
+    normalized.insert("todos".to_string(), serde_json::Value::Array(items));
+    // merge 是顶层语义（全量替换/增量合并），与条目内容无关，必须保留原值。
+    if let Some(merge) = args.as_object().and_then(|o| o.get("merge")) {
+        normalized.insert("merge".to_string(), merge.clone());
+    }
+    Some(serde_json::Value::Object(normalized))
+}
+

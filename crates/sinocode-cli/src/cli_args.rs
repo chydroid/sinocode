@@ -1,0 +1,268 @@
+// =============================================================================
+// SinoCode CLI - 命令行参数定义
+// =============================================================================
+
+use super::*;
+
+// =============================================================================
+// CLI 参数定义
+// =============================================================================
+
+/// SinoCode - 中国人的编码神器
+///
+/// AI 开发框架，支持 GUI 和 CLI 双界面。
+/// 完全兼容 Claude Code 插件生态，支持多模型调用。
+#[derive(Parser, Debug)]
+#[command(
+    name = "sinocode",
+    version = env!("CARGO_PKG_VERSION"),
+    author = "SinoCode Team",
+    about = "SinoCode - 中国人的编码神器",
+    long_about = "AI 开发框架，支持 GUI 和 CLI 双界面。\n完全兼容 Claude Code 插件生态，支持多模型调用。",
+    disable_help_subcommand = true
+)]
+pub struct Cli {
+    /// 用户消息（非交互模式）
+    #[arg(short = 'm', long = "message")]
+    pub message: Option<String>,
+
+    /// 非交互模式：执行提示词后退出（对标 Claude Code -p）
+    #[arg(short = 'p', long = "prompt")]
+    pub prompt: Option<String>,
+
+    /// 从标准输入读取提示词（用于管道，对标 Claude Code --stdin）
+    #[arg(long = "stdin")]
+    pub stdin: bool,
+
+    /// 指定使用的模型（留空则使用配置默认模型）
+    #[arg(long = "model", default_value = "")]
+    pub model: String,
+
+    /// 使用本地模型（Ollama / LM Studio）
+    #[arg(long = "oss", default_value_t = false)]
+    pub oss: bool,
+
+    /// 项目路径
+    #[arg(short = 'P', long = "project")]
+    pub project: Option<String>,
+
+    /// Plan 模式：只读探索，不修改文件
+    #[arg(long = "plan", default_value_t = false)]
+    pub plan: bool,
+
+    /// 恢复之前的会话
+    #[arg(long = "resume")]
+    pub resume: Option<String>,
+
+    /// 详细输出
+    #[arg(short = 'v', long = "verbose", default_value_t = false)]
+    pub verbose: bool,
+
+    /// 调试输出（比 --verbose 更详细）
+    #[arg(long, global = true, default_value_t = false)]
+    pub debug: bool,
+
+    /// 启动 TUI 界面
+    #[arg(long = "tui", default_value_t = false)]
+    pub tui: bool,
+
+    /// Headless 模式：非交互式执行（用于 CI/CD）
+    #[arg(long = "headless")]
+    pub headless: Option<String>,
+
+    /// 权限模式（配合 Headless 使用）：suggest, auto-edit, full-auto
+    #[arg(long = "permission-mode", default_value = "auto-edit")]
+    pub permission_mode: String,
+
+    /// 输出格式：text, json, quiet
+    #[arg(short = 'o', long = "output-format", default_value = "text")]
+    pub output_format: String,
+
+    /// 努力级别：fast, normal, high, ultra（对标 Claude Code /fast /xhigh）
+    #[arg(short = 'e', long = "effort")]
+    pub effort: Option<String>,
+
+    /// 最大迭代次数（默认取 config 的 agent.max_iterations，未配置时回落到 200）
+    #[arg(long = "max-iterations")]
+    pub max_iterations: Option<usize>,
+
+    /// 检查更新
+    #[arg(long = "check-update", default_value_t = false)]
+    pub check_update: bool,
+
+    /// 自动下载并安装更新
+    #[arg(long = "auto-update", default_value_t = false)]
+    pub auto_update: bool,
+
+    /// 以 MCP Server 模式运行（通过 stdio 暴露工具给外部 AI Agent）
+    #[arg(long = "mcp-server", default_value_t = false)]
+    pub mcp_server: bool,
+
+    /// 自动确认所有操作（跳过权限提示，对标 --dangerously-skip-permissions）
+    #[arg(long = "yes", default_value_t = false)]
+    pub yes: bool,
+
+    /// 退出时不自动保存会话
+    #[arg(long = "no-save", default_value_t = false)]
+    pub no_save: bool,
+
+    /// 指定配置文件路径（默认: ~/.sinocode/config.toml）
+    #[arg(long = "config")]
+    pub config: Option<String>,
+
+    /// 将非交互模式输出写入文件（而非 stdout）
+    #[arg(long = "output")]
+    pub output: Option<String>,
+
+    /// 子命令
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+/// SinoCode CLI 子命令
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// 配置管理
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigAction>,
+    },
+
+    /// 大模型提供商（LLM Provider）配置管理
+    ///
+    /// v1.0.442 新增。此前 CLI 只能读配置、切默认模型，**无法创建任何
+    /// provider 条目**，导致只安装 CLI 的用户根本配不出可用的大模型 ——
+    /// 必须依赖 GUI 先配好。CLI 与 GUI 共享同一份 `~/.sinocode/config.toml`，
+    /// 两边配置实时互通。
+    Provider {
+        #[command(subcommand)]
+        action: provider_cmd::ProviderAction,
+    },
+
+    /// 插件管理
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
+
+    /// 会话管理
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+
+    /// 诊断检查（检查配置、API Key、网络、Git 等）
+    Doctor,
+
+    /// 列出可用模型
+    Models,
+
+    /// 列出已注册工具
+    Tools,
+
+    /// 显示版本信息
+    Version,
+
+    /// 显示帮助
+    Help,
+
+    /// 生成 Shell 补全脚本（支持 bash/zsh/fish/powershell）
+    ///
+    /// 示例：
+    ///   sinocode completions bash > /etc/bash_completion.d/sinocode
+    ///   sinocode completions zsh > "${fpath[1]}/_sinocode"
+    ///   sinocode completions fish > ~/.config/fish/completions/sinocode.fish
+    ///   sinocode completions powershell | Out-String | Invoke-Expression
+    Completions {
+        /// 目标 Shell 类型（bash/zsh/fish/powershell/elvish）
+        shell: String,
+    },
+
+    /// 子代理 worker（内部命令，由 Fork 模式父进程派生）
+    ///
+    /// 不在帮助中显示，仅供 SubagentManager 调用。
+    #[command(hide = true)]
+    SubagentWorker {
+        /// SubagentConfig JSON 文件路径
+        config: String,
+        /// 任务文本
+        task: String,
+    },
+}
+
+/// 配置子命令
+#[derive(Subcommand, Debug)]
+pub enum ConfigAction {
+    /// 显示当前配置
+    Show,
+    /// 设置配置项
+    Set { key: String, value: String },
+    /// 初始化配置
+    Init,
+}
+
+/// 插件子命令
+#[derive(Subcommand, Debug)]
+pub enum PluginAction {
+    /// 安装插件/技能（支持本地路径、git URL、市场名）
+    Install {
+        /// 要安装的名称（可以是本地路径、git URL，或 <skill>@<marketplace>）
+        name: String,
+        /// 从 git URL 安装
+        #[arg(long)]
+        git: bool,
+        /// 从本地路径安装
+        #[arg(long)]
+        path: bool,
+        /// 安装作用域：user 或 project
+        #[arg(long, default_value = "user")]
+        scope: String,
+    },
+    /// 卸载插件/技能
+    Uninstall {
+        name: String,
+        /// 卸载作用域：user 或 project
+        #[arg(long, default_value = "user")]
+        scope: String,
+    },
+    /// 列出已安装插件
+    List,
+    /// 搜索市场中的技能
+    Search { query: String },
+    /// 市场管理
+    Marketplace {
+        #[command(subcommand)]
+        action: MarketplaceAction,
+    },
+    /// 更新已安装的插件/技能
+    Update { name: Option<String> },
+    /// 启用插件/技能
+    Enable { name: String },
+    /// 禁用插件/技能
+    Disable { name: String },
+}
+
+/// 市场管理子命令
+#[derive(Subcommand, Debug)]
+pub enum MarketplaceAction {
+    /// 添加市场源
+    Add { name: String, source: String },
+    /// 列出已配置的市场源
+    List,
+    /// 移除市场源
+    Remove { name: String },
+    /// 更新市场清单缓存
+    Update { name: Option<String> },
+}
+
+/// 会话子命令
+#[derive(Subcommand, Debug)]
+pub enum SessionAction {
+    /// 列出历史会话
+    List,
+    /// 删除会话
+    Delete { id: String },
+    /// 导出会话
+    Export { id: String, format: Option<String> },
+}
+

@@ -1333,8 +1333,14 @@ port = 9876
             router.add_provider(&provider_name, provider, route_config);
         }
 
-        // 设置默认提供商
-        if router.default_provider_name().is_none() {
+        // 设置默认提供商。
+        // BUG 修复：上方 add_provider 会把第一个注册的 provider 设为默认，
+        // 使 is_none() 恒为 false，配置中的 default_provider 被静默忽略
+        // （症状：配置默认「聚合nvidar按次」，实际却路由到列表首个 AGNES）。
+        // 现改为：配置的默认提供商已注册时，无条件以其为准。
+        if router.get_provider(&self.general.default_provider).is_some() {
+            router.set_default_provider(&self.general.default_provider);
+        } else if router.default_provider_name().is_none() {
             router.set_default_provider(&self.general.default_provider);
         }
 

@@ -1,0 +1,984 @@
+// =============================================================================
+// SinoCode Core - Subagent 子代理推理循环（含 fork / inline 与流式收集）
+// =============================================================================
+
+use super::*;
+
+impl SubagentManager {
+    /// 运行子代理的 Agent Loop
+    ///
+    /// 独立于主对话，拥有自己的对话历史和工具集。
+    /// 根据 execution_mode 选择不同的执行路径：
+    /// - Inline: 同进程执行（默认）
+    /// - Fork: 派生独立子进程执行，结果通过 stdout JSON 返回
+    pub(super) async fn run_agent_loop(
+        &self,
+        id: &str,
+        config: &SubagentConfig,
+        task: &str,
+    ) -> CoreResult<SubagentRunOutcome> {
+        match &config.execution_mode {
+            SubagentExecutionMode::Fork => {
+                info!("子代理 [{}] 使用 Fork 模式执行", id);
+                self.run_agent_loop_fork(id, config, task).await
+            }
+            SubagentExecutionMode::Inline => self.run_agent_loop_inline(id, config, task).await,
+        }
+    }
+
+    /// Fork 模式执行：派生独立子进程运行子代理。
+    ///
+    /// 通过 `sinocode subagent-worker <config.json> <task>` 派生子进程，
+    /// 子进程在独立地址空间内执行 Agent Loop，结果通过 stdout 末行 JSON 返回。
+    /// 父进程使用 Job Object（Windows）/ kill_on_drop（Unix）保证超时或取消时
+    /// 整个进程树被回收。
+    pub(super) async fn run_agent_loop_fork(
+        &self,
+        id: &str,
+        config: &SubagentConfig,
+        task: &str,
+    ) -> CoreResult<SubagentRunOutcome> {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        // ── 1. 序列化 SubagentConfig 到临时文件 ──
+        let temp_dir = std::env::temp_dir();
+        let config_path = temp_dir.join(format!(
+            "sinocode-subagent-{}-{}.json",
+            id,
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let config_json = serde_json::to_vec(config)
+                .map_err(|e| CoreError::Internal(format!("序列化 SubagentConfig 失败: {}", e)))?;
+            let mut f = std::fs::File::create(&config_path)
+                .map_err(|e| CoreError::Internal(format!("创建临时配置文件失败: {}", e)))?;
+            f.write_all(&config_json)
+                .map_err(|e| CoreError::Internal(format!("写入临时配置文件失败: {}", e)))?;
+        }
+
+        // ── 2. 确定 worker 可执行文件路径 ──
+        let worker_path = self.worker_command.clone().unwrap_or_else(|| {
+            std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("sinocode"))
+        });
+
+        // ── 3. 构造子进程命令 ──
+        let mut cmd = tokio::process::Command::new(&worker_path);
+        cmd.arg("subagent-worker")
+            .arg(&config_path)
+            .arg(task)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // v1.0.457：Windows 下必须 CREATE_NO_WINDOW。
+        // GUI 是 Windows GUI 子系统（无自有控制台），spawn 控制台子系统 worker 时
+        // 系统会为其新建再销毁一个控制台 → 每次派子代理都闪现 CLI 窗口。
+        // 与 hooks.rs / checkpoint.rs 等既有做法保持一致。
+        #[cfg(target_os = "windows")]
+        {
+            // tokio::process::Command 自带 creation_flags（Windows），无需 CommandExt
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        // ── 4. 启动子进程（纳入进程树隔离） ──
+        let mut child = sinocode_tools::process_tree::spawn_with_process_tree(&mut cmd)
+            .map_err(|e| CoreError::Internal(format!("启动 subagent-worker 失败: {}", e)))?;
+
+        // 先取出 stdout/stderr 管道，便于后续异步读取且不消费 child
+        let mut stdout_reader = child.stdout().ok_or_else(|| {
+            CoreError::Internal("无法获取 subagent-worker stdout 管道".to_string())
+        })?;
+        let mut stderr_reader = child.stderr().ok_or_else(|| {
+            CoreError::Internal("无法获取 subagent-worker stderr 管道".to_string())
+        })?;
+
+        let cancel_token = config.cancellation_token.clone();
+        // Fork 模式超时：优先使用 config.timeout_secs，为 0 时使用默认 900 秒（v1.0.345 与 Inline 对齐）。
+        // 修复：此前误将 max_iterations（迭代次数）当作秒数使用，导致复杂任务过早超时。
+        let timeout_secs = if config.timeout_secs > 0 {
+            config.timeout_secs
+        } else {
+            900
+        };
+        let effective_timeout = std::time::Duration::from_secs(timeout_secs);
+
+        // ── 5. 等待子进程完成、超时或取消 ──
+        // biased 确保取消信号优先于 child.wait 和 timeout 被轮询
+        let exit_status = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                child.terminate_tree();
+                let _ = std::fs::remove_file(&config_path);
+                return Err(CoreError::Internal(format!("子代理 [{}] 被取消", id)));
+            }
+            _ = tokio::time::sleep(effective_timeout) => {
+                child.terminate_tree();
+                let _ = std::fs::remove_file(&config_path);
+                return Err(CoreError::Internal(format!(
+                    "子代理 [{}] 执行超时（{:?}）",
+                    id, effective_timeout
+                )));
+            }
+            r = child.wait() => r.map_err(|e| CoreError::Internal(format!("等待 subagent-worker 失败: {}", e)))?,
+        };
+
+        // ── 6. 读取 stdout/stderr 全部内容 ──
+        use tokio::io::AsyncReadExt;
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let _ = stdout_reader.read_to_end(&mut stdout_buf).await;
+        let _ = stderr_reader.read_to_end(&mut stderr_buf).await;
+
+        // ── 7. 清理临时配置文件 ──
+        let _ = std::fs::remove_file(&config_path);
+
+        let output = std::process::Output {
+            status: exit_status,
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+        };
+
+        // ── 8. 解析 stdout 末行为 SubagentResult ──
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if !output.status.success() {
+            warn!(
+                "子代理 [{}] worker 非零退出: {}，stderr: {}",
+                id,
+                output.status,
+                stderr.chars().take(500).collect::<String>()
+            );
+        }
+
+        let last_line = stdout
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .ok_or_else(|| {
+                CoreError::Internal(format!(
+                    "子代理 [{}] worker stdout 为空，stderr: {}",
+                    id,
+                    stderr.chars().take(500).collect::<String>()
+                ))
+            })?;
+
+        let subagent_result: SubagentResult = serde_json::from_str(last_line).map_err(|e| {
+            CoreError::Internal(format!(
+                "子代理 [{}] 解析 SubagentResult JSON 失败: {}，原始: {}",
+                id,
+                e,
+                last_line.chars().take(500).collect::<String>()
+            ))
+        })?;
+
+        if !subagent_result.success {
+            return Err(CoreError::Internal(format!(
+                "子代理 [{}] 执行失败: {}",
+                id,
+                subagent_result
+                    .error
+                    .unwrap_or_else(|| "未知错误".to_string())
+            )));
+        }
+
+        // 兼容旧版 worker（未输出拆分字段）：若拆分均为 0 但总数 >0，
+        // 总量不能漏，整体计入输入（拆分粒度以同版本 worker 为准）。
+        let (input_used, output_used) = if subagent_result.input_tokens_used == 0
+            && subagent_result.output_tokens_used == 0
+            && subagent_result.tokens_used > 0
+        {
+            (subagent_result.tokens_used, 0)
+        } else {
+            (
+                subagent_result.input_tokens_used,
+                subagent_result.output_tokens_used,
+            )
+        };
+        // Fork 子进程已把落盘账本随结论 JSON 回传，直接沿用
+        Ok(SubagentRunOutcome {
+            output: subagent_result.output,
+            input_tokens: input_used,
+            output_tokens: output_used,
+            iterations: subagent_result.iterations,
+            files_written: subagent_result.files_written,
+            write_failures: subagent_result.write_failures,
+        })
+    }
+
+    /// 子代理单次推理：
+    /// - 有路由器：走与父会话一致的「模型→提供商（含 cookie/APIKey 鉴权）」流式链路；
+    /// - 无路由器：退回固定 provider 的非流式调用（兼容旧测试/外部直接构造的 manager）。
+    pub(super) async fn run_subagent_inference(
+        &self,
+        request: ChatRequest,
+        id: &str,
+        iteration: usize,
+    ) -> CoreResult<(ChatResponse, bool)> {
+        if let Some(router) = &self.router {
+            let model = request.model.clone();
+            // 优先流式：与父会话相同鉴权链路，且规避非流式长输出读超时。
+            match router.chat_stream_for_model(request.clone()).await {
+                Ok(stream) => {
+                    return Self::collect_subagent_stream(stream, model)
+                        .await
+                        .map_err(|e| {
+                            warn!("子代理 [{}] 第 {} 次流式推理失败: {}", id, iteration + 1, e);
+                            CoreError::ModelError(format!("{}", e))
+                        });
+                }
+                Err(sinocode_models::error::ModelError::UnsupportedFeature(msg)) => {
+                    // provider 未实现流式（trait 默认报错）→ 回退同链路非流式，
+                    // 不让「不支持流式」直接判子代理死刑
+                    warn!(
+                        "子代理 [{}] 第 {} 次推理：{}，回退非流式请求",
+                        id,
+                        iteration + 1,
+                        msg
+                    );
+                    return router
+                        .chat_for_model(request)
+                        .await
+                        .map(|resp| (resp, false))
+                        .map_err(|e| CoreError::ModelError(format!("{}", e)));
+                }
+                Err(e) => {
+                    return Err(CoreError::ModelError(format!("{}", e)));
+                }
+            }
+        }
+        self.provider
+            .chat(request)
+            .await
+            .map(|resp| (resp, false))
+            .map_err(|e| CoreError::ModelError(format!("{}", e)))
+    }
+
+    /// 轻量流式收集器：把 SSE 增量聚合为一个非流式形态的 ChatResponse
+    /// （正文 + 按 index 合并的工具调用 + 末块 usage），供子代理主循环统一处理。
+    ///
+    /// 同时返回 `had_thinking`：本轮是否只收到 reasoning/thinking 增量。
+    /// reasoning 模型（如 union-alpha 类）经常出现"整轮只思考、不输出正文也不
+    /// 调工具"的回合，主循环据此续写而非误判为任务完成（v1.0.327 真实事故：
+    /// 三个子代理首轮空响应即报"成功"，无任何发现/落盘）。
+    pub(super) async fn collect_subagent_stream(
+        mut stream: Box<
+            dyn futures::Stream<Item = sinocode_models::error::ModelResult<ChatStreamChunk>>
+                + Unpin
+                + Send,
+        >,
+        model: String,
+    ) -> sinocode_models::error::ModelResult<(ChatResponse, bool)> {
+        use futures::StreamExt;
+
+        let mut content = String::new();
+        let mut finish_reason = String::new();
+        let mut had_thinking = false;
+        let mut usage = Usage::default();
+        // index → (id, name, arguments 累积)
+        let mut calls: std::collections::BTreeMap<u32, (String, String, String)> =
+            std::collections::BTreeMap::new();
+
+        // v1.0.393：chunk-idle 超时。网关半死（连接保持但不再吐任何 chunk）时，
+        // 旧实现裸 await stream.next() 只能等外层整体超时/worker 总超时熔断；
+        // 现在任意两个 chunk 之间超过 SUBAGENT_CHUNK_IDLE_SECS 即判定流式中断，
+        // 提前失败释放预算（持续吐 chunk 的长推理不受影响）。
+        let idle_timeout = std::time::Duration::from_secs(SUBAGENT_CHUNK_IDLE_SECS);
+        loop {
+            let next = tokio::time::timeout(idle_timeout, stream.next()).await;
+            let chunk_result = match next {
+                Ok(Some(chunk_result)) => chunk_result,
+                Ok(None) => break,
+                Err(_) => {
+                    return Err(sinocode_models::error::ModelError::TimeoutError(format!(
+                        "子代理流式响应中断：连续 {}s 未收到任何数据块（网关半死或网络静默断开）",
+                        SUBAGENT_CHUNK_IDLE_SECS
+                    )));
+                }
+            };
+            let chunk = chunk_result?;
+            if let Some(u) = chunk.usage {
+                usage = u;
+            }
+            for choice in chunk.choices {
+                if let Some(fr) = choice.finish_reason {
+                    finish_reason = fr;
+                }
+                let delta = choice.delta;
+                if let Some(text) = delta.content {
+                    content.push_str(&text);
+                }
+                if delta.thinking.as_deref().is_some_and(|s| !s.is_empty())
+                    || delta
+                        .reasoning_content
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    had_thinking = true;
+                }
+                if let Some(tcs) = delta.tool_calls {
+                    for tc in tcs {
+                        let entry = calls.entry(tc.index).or_default();
+                        if let Some(cid) = tc.id {
+                            if !cid.is_empty() {
+                                entry.0 = cid;
+                            }
+                        }
+                        if let Some(name) = tc.name {
+                            if !name.is_empty() {
+                                entry.1 = name;
+                            }
+                        }
+                        if let Some(args) = tc.arguments {
+                            entry.2.push_str(&args);
+                        }
+                    }
+                }
+            }
+        }
+
+        let tool_calls: Vec<ToolCall> = calls
+            .into_values()
+            .enumerate()
+            .map(|(i, (call_id, name, arguments))| ToolCall {
+                id: if call_id.is_empty() {
+                    format!("subcall-{}-{}", model, i)
+                } else {
+                    call_id
+                },
+                call_type: "function".to_string(),
+                function: FunctionCall { name, arguments },
+            })
+            .collect();
+
+        let message = if tool_calls.is_empty() {
+            ChatMessage::assistant(content)
+        } else {
+            ChatMessage::assistant_with_tools(content, tool_calls)
+        };
+
+        let response = ChatResponse {
+            id: format!("subagent-{}", uuid::Uuid::new_v4()),
+            model,
+            choices: vec![Choice {
+                index: 0,
+                message,
+                finish_reason: if finish_reason.is_empty() {
+                    "stop".to_string()
+                } else {
+                    finish_reason
+                },
+            }],
+            usage,
+            thinking: None,
+        };
+        Ok((response, had_thinking))
+    }
+
+    /// 内联执行子代理的 Agent Loop
+    pub(super) async fn run_agent_loop_inline(
+        &self,
+        id: &str,
+        config: &SubagentConfig,
+        task: &str,
+    ) -> CoreResult<SubagentRunOutcome> {
+        // 构建系统提示词
+        let system_prompt = self.build_system_prompt(config);
+
+        // 创建独立的对话历史
+        // 借鉴 jcode `append_fork_notice`：子代理是 fork 而非原创会话，
+        // 插入系统提醒告知 agent 这是子任务，避免重复父会话已完成的工作。
+        let mut messages: Vec<ChatMessage> = vec![
+            ChatMessage::system(&system_prompt),
+            ChatMessage::system(
+                "你是被父会话调度的子代理（subagent），不是独立新会话。\
+                 专注完成分配给你的具体任务，不要重复父会话已完成的步骤；\
+                 完成后简要返回结果，后续由父会话决定。",
+            ),
+            ChatMessage::user(task),
+        ];
+
+        // 获取过滤后的工具定义
+        let tools = self.filter_tools(config);
+
+        // v1.0.392：输入/输出分别累计，父代理任务总结才能回流子代理真实用量；
+        // total_tokens 保持为两者之和，继续服务于预算闸门。
+        let mut total_input_tokens = 0usize;
+        let mut total_output_tokens = 0usize;
+        let mut total_tokens = 0usize;
+        let mut iterations = 0usize;
+        // v1.0.464：「实际落盘」账本（见 SubagentResult::files_written 文档）。
+        // 由本循环在工具执行处如实累计，随产出一起回交父代理，
+        // 使其无需重读全部文件即可分辨「自述已修复」与「真的改了磁盘」。
+        let mut files_written: Vec<String> = Vec::new();
+        let mut write_failures = 0usize;
+        let mut total_cost = 0.0f64;
+        // v1.0.336：记录真实的资源上限触顶原因。旧实现无论因迭代还是 token 预算
+        // break，统一报"达到资源上限（迭代 X/Y）"，真实事故中 explore 4-6 轮就
+        // 烧光 50k token 预算，报错却显示"迭代 4/10"，严重误导排障方向。
+        // 初值 None 在首次触顶时覆盖；clippy 对该赋值模式报 unused_assignments，
+        // 但保留显式类型初始化更清晰，在此局部允许。
+        #[allow(unused_assignments)]
+        let mut limit_reason: Option<&'static str> = None;
+        // v1.0.327：空响应/仅思考回合计数。reasoning 模型常出现"整轮只思考、
+        // 无正文无工具调用"或被 max_tokens 截断的回合，必须续写而不是当成功结束。
+        // v1.0.345：从 3 放宽到 4，给 reasoning 模型更多"思考后再输出"的空间。
+        let mut empty_rounds = 0u32;
+        const MAX_EMPTY_ROUNDS: u32 = 4;
+
+        // ── 超时保护（Inline 模式此前无任何超时，模型无限思考会导致
+        //    父代理阻塞在 manager.execute()，前端冻结、窗口控制失效）──
+        // 总执行超时：优先使用 config.timeout_secs，为 0 时使用默认 1500 秒（25 分钟，
+        // v1.0.412 从 900s 放宽，配合 150 轮迭代 + 90% 上下文预算；略大于批墙钟
+        // 1200s，使批次墙钟先生效——批墙钟触发可保留同批已完成 worker 的结果）。
+        let total_timeout_secs = if config.timeout_secs > 0 {
+            config.timeout_secs
+        } else {
+            1500
+        };
+        let run_start = std::time::Instant::now();
+        // 单次推理超时：非流式 chat() 无法区分"思考中"与"已卡死"，
+        // 超过阈值即强制中断本次推理，防止模型无限思考。
+        // v1.0.345：从 180s 放宽到 240s（4 分钟），reasoning 模型长思考常超 3 分钟。
+        // v1.0.434：注意超时是「一次即终止本 worker」——推理超时返回 Err 后
+        // run_agent_loop 直接退出，不会有「下一轮把超时调短再试」的机会。
+        // 因此别在这条路径上做自适应超时（写了也不会被读到，纯死代码）；
+        // 真正要省时间只能靠上层：批墙钟 SUBAGENT_BATCH_WALL_SECS 与
+        // 「限流后自动收缩并发」（见 SubagentManager::note_inference_timeout）。
+        const INFERENCE_TIMEOUT_SECS: u64 = 240;
+        let inference_timeout = std::time::Duration::from_secs(INFERENCE_TIMEOUT_SECS);
+
+        // v1.0.412：触顶前"收尾提醒"只注入一次。会话实证子代理在最后几轮仍在
+        // 发起新工具调用，触顶后只交回过程流水；临近上限时强制模型停止探索、
+        // 立即按交付物合同输出结构化结论，即使随后触顶也能留下可交接的成果。
+        // v1.0.413：触发条件补充运行时长维度（距 worker 总超时 ≤120s）。
+        let mut finalize_nudge_sent = false;
+
+        // Agent Loop 主循环
+        loop {
+            // 总执行超时检查（与 Fork 模式一致，防止长任务无限挂起）
+            if run_start.elapsed().as_secs() >= total_timeout_secs {
+                warn!("子代理 [{}] 执行超时（{}s），终止", id, total_timeout_secs);
+                return Err(CoreError::Internal(format!(
+                    "子代理 [{}] 执行超时（{}s）",
+                    id, total_timeout_secs
+                )));
+            }
+
+            // 检查迭代次数限制
+            if iterations >= config.max_iterations {
+                warn!("子代理 [{}] 达到最大迭代次数 {}", id, config.max_iterations);
+                limit_reason = Some("迭代次数上限");
+                break;
+            }
+
+            // 检查 Token 预算
+            if total_tokens >= config.max_tokens {
+                warn!("子代理 [{}] 达到 Token 预算限制 {}", id, config.max_tokens);
+                limit_reason = Some("Token 预算上限");
+                break;
+            }
+
+            // v1.0.412：临近迭代上限（剩 ≤3 轮）、Token 预算（≥85%）或运行时长
+            // （距总超时 ≤120s）时，注入一次强收尾提醒，然后让本轮推理继续——
+            // 模型在最后窗口内输出结论，避免超时/触顶时只留下探索过程。
+            if !finalize_nudge_sent {
+                let near_iter_limit =
+                    iterations + 3 >= config.max_iterations;
+                let near_token_limit = config.max_tokens > 0
+                    && total_tokens as f64 >= config.max_tokens as f64 * 0.85;
+                let elapsed_secs = run_start.elapsed().as_secs();
+                let near_time_limit = elapsed_secs + 120 >= total_timeout_secs;
+                if near_iter_limit || near_token_limit || near_time_limit {
+                    finalize_nudge_sent = true;
+                    warn!(
+                        "子代理 [{}] 临近资源上限（迭代 {}/{}，Token {}/{}，已运行 {}s/{}s），注入收尾提醒",
+                        id,
+                        iterations,
+                        config.max_iterations,
+                        total_tokens,
+                        config.max_tokens,
+                        elapsed_secs,
+                        total_timeout_secs
+                    );
+                    messages.push(ChatMessage::user(
+                        "【收尾提醒】你已接近本次任务的迭代/Token/时长上限。请立即停止发起新的探索性工具调用，\
+                         基于已掌握的证据，按任务要求的「交付物合同」输出最终结构化结论清单；\
+                         未能确认或未覆盖的事项必须显式列入「未覆盖/需跟进」，不要输出探索过程流水账。",
+                    ));
+                }
+            }
+
+            // 检查费用上限（对标 MiMo-Code 子代理资源隔离）
+            if let Some(cap) = config.cost_cap {
+                if total_cost >= cap {
+                    warn!(
+                        "子代理 [{}] 达到费用上限 ${:.4}（配额 ${:.4}）",
+                        id, total_cost, cap
+                    );
+                    limit_reason = Some("费用上限");
+                    break;
+                }
+            }
+
+            // 检查子代理是否已被取消
+            // 优先检查取消令牌（由 cancel() 方法触发），同时保留状态检查作为后备
+            if config.cancellation_token.is_cancelled() {
+                return Err(CoreError::Internal(format!("子代理 [{}] 已被取消", id)));
+            }
+            {
+                let agents = self.active_agents.read().await;
+                if let Some(agent) = agents.iter().find(|a| a.id == id) {
+                    if agent.status == SubagentStatus::Cancelled {
+                        return Err(CoreError::Internal(format!("子代理 [{}] 已被取消", id)));
+                    }
+                }
+            }
+
+            // 根据模型选择策略选择模型
+            let (_, selected_model) = self.select_model(&config.model_selection, task);
+            let mut request = ChatRequest::new(selected_model.clone(), messages.clone());
+
+            // 附加工具定义
+            if !tools.is_empty() && self.provider.supports_tools() {
+                request = request.with_tools(tools.clone());
+                request = request.with_tool_choice(sinocode_models::types::ToolChoice::Auto);
+            }
+
+            request = request.with_max_tokens(self.provider.max_output_tokens());
+
+            // 编码任务使用低 temperature，确保确定性输出
+            request = request.with_temperature(0.2);
+
+            // 调用模型推理，同时监听取消令牌与单次推理超时
+            // 取消令牌触发时立即中断正在进行的 HTTP 请求；
+            // 单次推理超过 INFERENCE_TIMEOUT_SECS 无响应时强制中断（防止无限思考）。
+            // v1.0.325：优先走路由器流式推理（与父会话同一条鉴权链路，且流式可规避
+            // 非流式长输出「响应体读取超时」）；无路由器时退回固定 provider 非流式。
+            debug!("子代理 [{}] 第 {} 次推理", id, iterations + 1);
+            // v1.0.345：瞬时错误重试——网络抖动、网关 5xx、限流等一次性错误重试一次；
+            // 认证错误（401/403）不重试，直接失败，避免浪费迭代次数。
+            let response: (ChatResponse, bool) = tokio::select! {
+                biased;
+                _ = config.cancellation_token.cancelled() => {
+                    return Err(CoreError::Internal(format!("子代理 [{}] 已被取消", id)));
+                }
+                _ = tokio::time::sleep(inference_timeout) => {
+                    // v1.0.434：计入限流证据，供后续批次自动收缩并发
+                    // （整批 worker 同时打网关时，一次超时往往不是偶发抖动）。
+                    self.note_inference_timeout();
+                    return Err(CoreError::Internal(format!(
+                        "子代理 [{}] 第 {} 次推理超时（{}s 无响应），已中断。\
+                         疑似 provider 限流或并发过高：请每批只派 {} 个以内子代理（分批执行），\
+                         或改用付费模型",
+                        id, iterations + 1, INFERENCE_TIMEOUT_SECS,
+                        (self.max_concurrent() / 2).max(1)
+                    )));
+                }
+                r = self.run_subagent_inference(request.clone(), id, iterations) => {
+                    match r {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let err_str = format!("{}", e);
+                            // v1.0.347：401/403 也等 1s 重试一次。原因：
+                            // 1) router 层已对 401 立即标记冷却并切下一个候选（多 provider 配置）；
+                            // 2) 单 provider 配置时，免费 provider 的并发 cookie 失效/临时 401
+                            //    等 1s 就能恢复（cookie jar 后台刷新 / 并发限流过去）；
+                            // 3) 只有 "No credentials found" / "API key not configured" 这类
+                            //    明确的启动时就没配置凭据才直接失败（重试没意义）。
+                            let has_no_creds = err_str.contains("No cookie auth")
+                                || err_str.contains("No API key")
+                                || err_str.contains("credentials not configured")
+                                || err_str.contains("auth credentials found");
+                            if !has_no_creds {
+                                // 瞬时错误（含 401 并发临时失效）：等 1s 后重试一次
+                                warn!("子代理 [{}] 第 {} 次推理出错，1s 后重试: {}", id, iterations + 1, err_str);
+                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                tokio::select! {
+                                    biased;
+                                    _ = config.cancellation_token.cancelled() => {
+                                        return Err(CoreError::Internal(format!("子代理 [{}] 已被取消", id)));
+                                    }
+                                    _ = tokio::time::sleep(inference_timeout) => {
+                                        self.note_inference_timeout();
+                                        return Err(CoreError::Internal(format!(
+                                            "子代理 [{}] 第 {} 次推理重试超时（{}s 无响应），已中断。\
+                                             疑似 provider 限流：请缩小每批并发并重试",
+                                            id, iterations + 1, INFERENCE_TIMEOUT_SECS
+                                        )));
+                                    }
+                                    retry = self.run_subagent_inference(request.clone(), id, iterations) => {
+                                        retry.map_err(|re| CoreError::ModelError(format!("推理失败（重试后仍错）: {} / {}", err_str, re)))?
+                                    }
+                                }
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+            };
+            let (response, had_thinking) = response;
+
+            // 统计 Token 使用（使用 saturating_add 防止溢出）
+            // v1.0.392：按账单口径分别累计输入（Anthropic 含缓存三块）/输出
+            let provider_type = self.provider.provider_type();
+            let billed_input = response.usage.billable_input_tokens(provider_type.clone()) as usize;
+            total_input_tokens = total_input_tokens.saturating_add(billed_input);
+            total_output_tokens =
+                total_output_tokens.saturating_add(response.usage.completion_tokens as usize);
+            total_tokens = total_input_tokens.saturating_add(total_output_tokens);
+
+            // 累计费用估算（对标 MiMo-Code 子代理资源追踪）
+            if let Some(cost) = crate::agent::estimate_cost_with_cache(
+                &selected_model,
+                response.usage.prompt_tokens,
+                response.usage.completion_tokens,
+                response.usage.cache_read_input_tokens,
+                response.usage.cache_creation_input_tokens,
+                provider_type,
+            ) {
+                total_cost += cost;
+            }
+
+            // 提取响应
+            let choice = response
+                .choices
+                .into_iter()
+                .next()
+                .ok_or_else(|| CoreError::ModelError("模型返回空响应".to_string()))?;
+
+            let content = choice.message.content;
+            let mut tool_calls = choice.message.tool_calls.unwrap_or_default();
+            // 过滤掉名称为空的残次工具调用（流截断/网关异常时可能出现），
+            // 避免把 "" 当工具名执行；若过滤后为空，按"无工具调用"路径处理。
+            tool_calls.retain(|tc| !tc.function.name.trim().is_empty());
+            let truncated = matches!(
+                choice.finish_reason.as_str(),
+                "length" | "max_tokens" | "content_filter"
+            );
+
+            // v1.0.480：子代理循环此前完全没有主循环那三道「工具调用被写成正文」的闸
+            // （文本恢复 / 残留清洗 / 未解析标记重试）。后果比主循环那侧更重：下面
+            // `tool_calls.is_empty()` 分支会把这段协议文本当成**最终回复**返回 ✅ 成功，
+            // 父代理收到的「审查报告」其实是一整段标签，且全程没有任何一轮报错。
+            // 三道闸与 run_single 共用同一个 `reconcile_text_tool_call`，口径不许分叉。
+            let mut text = content.as_text();
+            let (recovered, needs_call_retry) =
+                crate::agent::AgentLoop::reconcile_text_tool_call(&mut text, &mut tool_calls);
+            if recovered > 0 {
+                info!(
+                    "子代理 [{}] 从正文里恢复出 {} 个文本化工具调用（模型没走原生 tool_calls 通道）",
+                    id, recovered
+                );
+            }
+
+            // 将助手响应添加到对话历史
+            let assistant_msg = if tool_calls.is_empty() {
+                ChatMessage::assistant(text.clone())
+            } else {
+                ChatMessage::assistant_with_tools(text.clone(), tool_calls.clone())
+            };
+            messages.push(assistant_msg);
+
+            // 如果没有工具调用，说明模型返回了最终回复
+            if tool_calls.is_empty() {
+                // v1.0.480：清洗后正文里仍留着解析器吃不下的调用标记，说明这不是结论
+                // 而是漂移掉的协议。主循环在这里判 TextToolCall 重发；子代理必须同口径，
+                // 否则整段 XML/DSML 会以「审查报告」的名义交回父代理并记成 ✅ 成功。
+                if needs_call_retry {
+                    empty_rounds += 1;
+                    iterations += 1;
+                    if empty_rounds > MAX_EMPTY_ROUNDS {
+                        return Err(CoreError::ModelError(format!(
+                            "子代理 [{}] 连续 {} 轮把工具调用写成正文且框架无法解析，已终止\
+                             （不会拿协议文本冒充结论）",
+                            id, MAX_EMPTY_ROUNDS
+                        )));
+                    }
+                    warn!(
+                        "子代理 [{}] 第 {} 轮正文含未解析的工具调用标记，注入重发提醒 {}/{}",
+                        id, iterations, empty_rounds, MAX_EMPTY_ROUNDS
+                    );
+                    // 不撤回这轮的 assistant 消息：主循环的 TextToolCall 分支同样保留正文，
+                    // 模型要在历史里看到自己刚才说了什么，纠正提醒才指向得准。
+                    messages.push(ChatMessage::user(
+                        "你上一轮把工具调用写进了正文，框架无法执行，本轮也没有产出任何结论。\
+                         请用原生 tool_calls 重新发起这一轮；若任务确实已完成，直接用文字给出\
+                         结论清单（文件:行 + 问题 + 证据），不要再输出协议标签。",
+                    ));
+                    continue;
+                }
+
+                if !text.trim().is_empty() {
+                    debug!("子代理 [{}] 返回最终回复", id);
+                    return Ok(SubagentRunOutcome {
+                        output: text,
+                        input_tokens: total_input_tokens,
+                        output_tokens: total_output_tokens,
+                        iterations: iterations + 1,
+                        files_written,
+                        write_failures,
+                    });
+                }
+
+                // v1.0.327 核心守门：空内容 + 无工具调用不能当作"成功完成"。
+                // reasoning 模型首轮只思考（had_thinking）或输出被 max_tokens 截断时
+                // 必然走到这里，旧逻辑直接返回空字符串并标记成功——父代理收到
+                // "✅ 成功"却没有任何发现，也没有落盘改动（2026-09-17 真实事故）。
+                empty_rounds += 1;
+                iterations += 1;
+                if empty_rounds > MAX_EMPTY_ROUNDS {
+                    return Err(CoreError::ModelError(format!(
+                        "子代理 [{}] 连续 {} 轮未产出任何正文或工具调用{}，已终止（避免空转冒充成功）",
+                        id,
+                        MAX_EMPTY_ROUNDS,
+                        if truncated { "（输出被长度上限截断）" } else { "" },
+                    )));
+                }
+                // 撤回刚加入的空 assistant 消息（部分网关拒绝空 assistant content），
+                // 改为注入续写提醒
+                messages.pop();
+                let nudge = if truncated {
+                    "你上一轮的输出在生成正文/工具调用前就被长度上限截断了。\
+                     请立即继续：直接进行下一步（调用需要的工具），最终用简洁文字给出发现与改动。"
+                } else if had_thinking {
+                    "你上一轮只输出了思考过程，没有给出任何正文或工具调用。\
+                     请立即继续执行任务：该读文件/列目录就调用对应工具，完成后输出包含具体发现与改动的结论。"
+                } else {
+                    "你上一轮返回了空响应。必须立即继续执行分配给你的任务：\
+                     先调用 list_directory/read_file 等工具开展实际工作，完成后输出具体发现、改动与验证结果。\
+                     禁止以空消息结束。"
+                };
+                warn!(
+                    "子代理 [{}] 第 {} 轮空响应（thinking={}, truncated={}），注入续写提醒 {}/{}",
+                    id, iterations, had_thinking, truncated, empty_rounds, MAX_EMPTY_ROUNDS
+                );
+                messages.push(ChatMessage::user(nudge));
+                continue;
+            }
+            // 收到有效工具调用，空响应计数归零
+            empty_rounds = 0;
+
+            // 执行工具调用
+            for tc in &tool_calls {
+                let tool_name = tc.function.name.clone();
+                let call_id = tc.id.clone();
+
+                // 解析工具参数
+                let args: serde_json::Value =
+                    serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
+
+                // 处理黑板工具：绕过正常工具执行路径
+                // 黑板工具是子代理专有的，不经过权限检查和工具执行器
+                if tool_name == "blackboard_read" || tool_name == "blackboard_write" {
+                    let result_content = self.execute_blackboard_tool(&tool_name, &args).await;
+                    debug!("子代理 [{}] 执行黑板工具: {}", id, tool_name);
+                    messages.push(ChatMessage::tool_result(&call_id, &result_content));
+                    continue;
+                }
+
+                // 权限检查：只读代理不允许执行写操作
+                self.check_permission(config, &tool_name, &args)?;
+
+                // 工具过滤：检查是否在允许列表中
+                self.check_tool_allowed(config, &tool_name)?;
+
+                // v1.0.437 安全：执行 `script` 前把本子代理的工具白名单写入共享
+                // ToolContext，使脚本内部的 `tools.invoke(name, ...)` 也受同一
+                // 白名单约束。
+                //
+                // 为什么必须做：脚本内部调用原先只查全局注册表 + hidden_from_llm，
+                // **不查** config.allowed_tools —— 只读（explore）子代理能借
+                // `tools.invoke("write_file", ...)` 越权写入，绕过子代理隔离。
+                // 这是权限提升漏洞，不是「顺手收紧」。
+                if tool_name == sinocode_tools::script::host::SCRIPT_TOOL_NAME {
+                    // 允许列表 + 黑板工具（黑板是子代理专有、不受 allowed_tools 限制）
+                    let mut effective = config.allowed_tools.clone().unwrap_or_default();
+                    effective.push("blackboard_read".to_string());
+                    effective.push("blackboard_write".to_string());
+                    if effective.is_empty() {
+                        // allowed_tools = None 意为「不限制」，此时传 None 保持原语义
+                        *self
+                            .executor
+                            .context()
+                            .caller_tool_allowlist
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                    } else {
+                        *self
+                            .executor
+                            .context()
+                            .caller_tool_allowlist
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(effective);
+                    }
+                }
+
+                debug!("子代理 [{}] 执行工具: {}", id, tool_name);
+
+                // v1.0.425 P5：执行前上报本轮进度（正在做什么）。
+                // 取工具参数里的「对象」作为 target：文件路径 / 命令 / 模式，
+                // 让观察者看到的是可读进度而非一个工具名。
+                if let Some(cb) = self.step_callback_ref().as_ref() {
+                    cb(SubagentStepEvent {
+                        id: id.to_string(),
+                        name: config.name.clone(),
+                        iteration: iterations + 1,
+                        max_iterations: config.max_iterations,
+                        target: extract_tool_target(&args),
+                        tool: tool_name.clone(),
+                        tokens_used: total_tokens,
+                        // worker 与父层共享同一计数器（manager 字段），
+                        // 故此处读 self 即可拿到全批口径
+                        completed_before: self
+                            .batch_completed
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    });
+                }
+
+                // 执行工具
+                // v1.0.393：独立墙钟兜底。旧实现裸 await，工具（exec/网络类）挂死时
+                // worker 只能烧到自身 900s 总超时；超时只判该工具失败，worker 继续。
+                let result = match tokio::time::timeout(
+                    std::time::Duration::from_secs(SUBAGENT_TOOL_TIMEOUT_SECS),
+                    self.executor.execute(&tool_name, &args),
+                )
+                .await
+                {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        warn!(
+                            "子代理 [{}] 工具 '{}' 执行超过 {}s，判定该工具失败并继续后续迭代",
+                            id, tool_name, SUBAGENT_TOOL_TIMEOUT_SECS
+                        );
+                        messages.push(ChatMessage::tool_result(
+                            &call_id,
+                            format!(
+                                "工具执行超时：'{}' 在 {}s 内未返回，已中止。\
+                                 请缩小操作范围（分批读取/限定目录/拆分命令）后重试，\
+                                 不要以相同的大范围参数再次调用。",
+                                tool_name, SUBAGENT_TOOL_TIMEOUT_SECS
+                            ),
+                        ));
+                        continue;
+                    }
+                };
+
+                let (result_content, write_ok) = match result {
+                    Ok(exec_result) => {
+                        let ok = exec_result.success;
+                        if ok {
+                            (exec_result.content.unwrap_or_default(), true)
+                        } else {
+                            (
+                                format!(
+                                    "工具执行失败: {}",
+                                    exec_result.error.unwrap_or_else(|| "未知错误".to_string())
+                                ),
+                                false,
+                            )
+                        }
+                    }
+                    Err(e) => (format!("工具执行错误: {}", e), false),
+                };
+
+                // v1.0.464：如实登记「实际落盘」账本。
+                // 必须建立在**执行结果**上而非模型自述上：子代理常在 edit_file
+                // 因 old_str 不匹配失败后仍写「已修复」，父代理据此汇报用户就会失真。
+                if Self::is_file_modifying_tool(&tool_name) {
+                    if write_ok {
+                        if let Some(path) = Self::extract_path_from_args(&args) {
+                            let shown = path.to_string_lossy().to_string();
+                            if !files_written.contains(&shown) {
+                                files_written.push(shown);
+                            }
+                        }
+                    } else {
+                        write_failures += 1;
+                    }
+                }
+
+                // 将工具结果添加到对话历史
+                messages.push(ChatMessage::tool_result(&call_id, &result_content));
+            }
+
+            iterations += 1;
+        }
+
+        // 达到限制，收集最终产出
+        // v1.0.336 结论保全：旧实现只取最后一条 assistant 消息。探索型子代理在
+        // 触顶前每一轮通常只发起工具调用（assistant content 为空），发现全攒着
+        // "最后一轮再写"，结果预算耗尽 → 最后一条 assistant 是空的 → 全部探索
+        // 成果归零、5 个代理集体报失败（2026-09-18 真实事故，25 万 token 白烧）。
+        // 现在聚合全部 assistant 非空正文（保序去重），只要中途留下过实质发现，
+        // 就作为"不完整结论"成功返回并醒目标注截断，让父代理能利用已有成果而不是
+        // 从零重查；只有完全没有留下任何正文时才判失败。
+        let partial_output = self.collect_partial_findings(&messages);
+        let final_output = partial_output.clone().unwrap_or_else(|| {
+            messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "assistant")
+                .map(|m| m.content.as_text())
+                .unwrap_or_default()
+        });
+
+        // v1.0.327：达到迭代/token 上限但没有任何正文产出时，不能报成功——
+        // 父代理会据此误以为子代理已完成审查/修复。返回明确失败，由父代理决定重试或亲自处理。
+        // v1.0.336：错误信息带上真实触顶原因（迭代/Token/费用）与已耗资源，
+        // 并给出可操作的粒度建议，帮助父代理决定"缩小范围重试"还是"亲自窄查"。
+        if final_output.trim().is_empty() {
+            let reason = limit_reason.unwrap_or("资源上限");
+            return Err(CoreError::Internal(format!(
+                "子代理 [{}] 达到{reason}（迭代 {}/{}，累计 token {}/{}）且未产出任何结论正文，任务未完成。\
+                 常见原因：任务范围太宽（单个子代理被要求排查 5 个以上方向）或读取了过多大文件，\
+                 建议把任务收窄到 1 个区域、2-3 个具体检查点后重试，或由主代理亲自定向排查",
+                id, iterations, config.max_iterations, total_tokens, config.max_tokens,
+                reason = reason,
+            )));
+        }
+
+        // 有阶段性结论但确实是触顶退出的：标注"不完整"，避免父代理当成全覆盖结论
+        if partial_output.is_some() {
+            if let Some(reason) = limit_reason {
+                warn!(
+                    "子代理 [{}] 达到{reason}，保全阶段性结论（{} 字符，迭代 {}/{}，token {}/{}）",
+                    id,
+                    final_output.chars().count(),
+                    iterations,
+                    config.max_iterations,
+                    total_tokens,
+                    config.max_tokens,
+                    reason = reason,
+                );
+                return Ok(SubagentRunOutcome {
+                    output: format!(
+                        "⚠️ **注意：子代理达到{reason}，以下为不完整的阶段性结论（迭代 {it}/{max_it}，token {tok}/{max_tok}），未覆盖全部任务点，请主代理据此补查剩余部分。**\n\n{out}",
+                        reason = reason,
+                        it = iterations,
+                        max_it = config.max_iterations,
+                        tok = total_tokens,
+                        max_tok = config.max_tokens,
+                        out = final_output,
+                    ),
+                    input_tokens: total_input_tokens,
+                    output_tokens: total_output_tokens,
+                    iterations,
+                    files_written,
+                    write_failures,
+                });
+            }
+        }
+        Ok(SubagentRunOutcome {
+            output: final_output,
+            input_tokens: total_input_tokens,
+            output_tokens: total_output_tokens,
+            iterations,
+            files_written,
+            write_failures,
+        })
+    }
+
+}

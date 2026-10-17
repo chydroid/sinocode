@@ -6,6 +6,73 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.483] — 2026-10-18
+
+### 巨型文件拆分工程：8 个 6k–34k 行源文件改为模块树，并引入文件体积门禁
+
+本版主体是**纯结构性重构（move-only）**：不改变公共 API、Tauri invoke 契约、
+CLI 参数与运行时行为。8 个长期超过 6,000 行的文件被拆分为约 110 个职责单一的
+模块，单文件最大行数从 34,460 降到 4,718（`Settings.tsx`，未在本次拆分范围）。
+随版另包含 4 处此前已完成但未发布的缺陷修复（见第 4 节）。
+
+#### 1｜拆分结果
+
+| 原文件 | 原行数 | 拆分后 |
+| --- | --- | --- |
+| `crates/sinocode-core/src/agent.rs` | 34,460 | `agent/mod.rs` 4,066 + 19 个子模块（run_loop / step_infer / tool_execution / async_tools 等） |
+| `crates/sinocode-tools/src/executor.rs` | 19,477 | `executor/mod.rs` 856 + 13 个子模块（read_file / write_edit / run_command / mcp 等） |
+| `gui/src-tauri/src/lib.rs` | 12,708 | `lib.rs` 1,670 + `state/events/dto/persistence` + `commands/` 21 个命令模块 |
+| `crates/sinocode-core/src/context.rs` | 9,976 | `context/mod.rs` 3,955 + compaction / prompt / digest / instructions / checkpoint / token_budget / tests |
+| `crates/sinocode-cli/src/main.rs` | 9,731 | `main.rs` 1,058 + 8 个顶层模块 + `repl/` 6 个模块 |
+| `crates/sinocode-models/src/provider.rs` | 6,791 | `provider/mod.rs` 94 + 10 个适配器/传输/类型模块 |
+| `crates/sinocode-core/src/subagent.rs` | 6,027 | `subagent/mod.rs` 1,022 + 7 个 impl 分块 + tests 两部分 |
+| `gui/src/components/ChatPanel.tsx` | 6,508 | `ChatPanel.tsx` 4,191 + `chat/` 8 个组件模块 |
+
+#### 2｜如何保证行为不变
+
+- 每个文件拆分前先备份原文件；用词法分析定位花括号与 item 边界，再对生成结果做
+  **逐字节校验**：原文件每个非空行都必须出现在新模块中，结构性改写只允许出现在
+  模块头尾。CLI、subagent、ChatPanel 的校验报告均为「全非空行覆盖」。
+- Rust 侧：类型、常量与模块声明留在 `mod.rs`，impl 按职责分块；跨块调用的私有
+  方法仅提升为 `pub(super)`，对外可见性不变。子代理测试拆分只提升 4 个跨 part
+  共享的测试辅助项，其余保持私有。
+- GUI 侧：主组件函数体逐字节保留，仅新增 import 与 re-export；`ReasoningBlocks`
+  的对外导入路径保持原样。所有 `#[tauri::command]` 名称与注册表不变。
+- 全部既有测试原样通过；另用浏览器冒烟验证 ChatPanel 实际渲染与输入交互。
+
+#### 3｜文件体积门禁（防回流）
+
+- 新增 `scripts/check-file-sizes.ps1` 与 `scripts/file-size-baseline.json`：
+  默认上限 6,000 行，基线阈值 5,000 行，采用 ratchet 策略——存量超限文件只能
+  拆小、不能新增；每次拆分后运行 `-Update` 收紧基线。
+- 当前状态：0 个受跟踪源文件超过 6,000 行；10 个 3,000+ 行预警文件（最大
+  `Settings.tsx` 4,718 行）。基线文件已清空，今后新增超限文件会直接失败。
+
+#### 4｜随版修复
+
+1. **默认提供商被列表首个覆盖**（`config.rs`）：`add_provider` 会把首个注册项设
+   为默认，导致 `general.default_provider` 被静默忽略。现改为配置的默认提供商
+   已注册时无条件生效。
+2. **headless 路由与交互模式不一致**（`headless.rs`）：`create_headless_router`
+   是 `create_router` 的过时复制品，密钥读取缺少 Windows 注册表兜底（`setx`
+   后新进程 401），且同样存在默认提供商被覆盖问题。现直接委托给
+   `create_router`，两种模式共用同一实现。
+3. **指数退避下溢 panic**（`agent_loop_improvements.rs`）：`attempt=0` 时
+   `attempt as u32 - 1` 下溢，debug 构建 panic、release 构建回绕。改用
+   saturating 运算并补回归测试。
+4. **provider 子命令重复别名 panic**（`provider_cmd.rs`）：`visible_alias` 与
+   clap 自动生成的变体命令名重复，触发 debug_assert。移除重复别名。
+
+#### 5｜验证
+
+- `cargo test --workspace`：3,445 passed / 0 failed / 19 ignored（32 个测试套件）。
+- `cargo clippy --workspace --all-targets --no-deps -- -D warnings`：通过
+  （对 `config.rs` 的 `if_same_then_else` 与 `headless.rs` 的
+  `doc_lazy_continuation` 两处既有 WIP lint 显式豁免）。
+- GUI：`vitest run` 351 passed / 1 skipped；`tsc --noEmit` 与 `vite build` 通过。
+- 浏览器冒烟：ChatPanel 正常渲染、消息输入可用（Playwright + Tauri mock）。
+- 体积门禁：`scripts/check-file-sizes.ps1` 通过（0 个文件超限）。
+
 ## [1.0.482] — 2026-10-17
 
 ### 会话取证驱动的修复：SSE 多行 data、压缩后子代理结论取回、provider 健康表污染

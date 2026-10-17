@@ -1,0 +1,1171 @@
+// =============================================================================
+// SinoCode Tools - 工具执行器：MCP / 自定义工具与撤销重做
+// =============================================================================
+
+use super::*;
+
+impl ToolExecutor {
+    /// 执行 MCP 工具
+    ///
+    /// 解析 `mcp__{server_name}__{tool_name}` 格式的工具名，
+    /// 找到对应的 MCP 客户端并调用工具。
+    pub(super) async fn execute_mcp_tool(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> ToolResult<ToolExecutionResult> {
+        // 解析工具名: mcp__server_name__tool_name
+        let parts: Vec<&str> = tool_name.splitn(3, "__").collect();
+        if parts.len() != 3 {
+            return Err(ToolError::ExecutionFailed {
+                tool: tool_name.to_string(),
+                message: format!(
+                    "无效的 MCP 工具名格式: '{}', 期望格式: mcp__server_name__tool_name",
+                    tool_name
+                ),
+            });
+        }
+        let server_name = parts[1];
+        let actual_tool_name = parts[2];
+
+        // v1.0.477（方案 A）：盲调自动展开 —— 模型跳过 search_tools 直接按名
+        // 调 MCP 工具时（如上个会话记住的工具名、或从服务器清单推断），
+        // 该工具可能还停在按需目录（schema 未加载）。这里把服务器整体展开
+        // 并继续执行 —— 与延迟工具「盲调即装载」同款体验，不判不存在。
+        let _ = self.registry.expand_mcp_server(server_name);
+
+        // 内置 MCP 已移除，提示用户安装外部 MCP 服务器
+        if server_name.starts_with("builtin_") {
+            return Ok(ToolExecutionResult {
+                success: false,
+                tool_name: actual_tool_name.to_string(),
+                content: None,
+                error: Some(format!(
+                    "内置 MCP 服务器 {} 已被移除，请通过 MCP 配置文件自行安装外部替代方案。",
+                    server_name
+                )),
+                duration_ms: 0,
+                metadata: HashMap::new(),
+                title: None,
+                images: Vec::new(),
+                background_id: None,
+                async_pending: None,
+            });
+        }
+        let mcp_clients = {
+            let guard = self.mcp_clients.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        if let Some(ref clients_arc) = mcp_clients {
+            debug!(
+                "execute_mcp_tool: 获取 mcp_clients 锁，工具名='{}'，服务器='{}'",
+                tool_name, server_name
+            );
+
+            // 用户按需 MCP：该服务器由 LazyUserMcpHub 受管但共享列表中尚无存活
+            // 连接（应用启动不连接 / 空闲已被自动停用）时，先冷启动再分发。
+            // 冷启动失败直接把错误返回给模型（不 latch，下次调用会重试）。
+            let lazy_hub = self.lazy_user_mcp_hub();
+            if let Some(hub) = lazy_hub {
+                if hub.contains(server_name).await {
+                    let already_live = {
+                        let snapshot: Vec<SharedMcpClient> =
+                            clients_arc.lock().await.iter().cloned().collect();
+                        snapshot.iter().any(|c| {
+                            c.try_lock()
+                                // 共享列表中的 client 存原始名（如 "Tavily Search"），
+                                // server_name 是 mcp__ 前缀里的规范化名，需规范化后比较。
+                                .map(|g| {
+                                    crate::types::sanitize_tool_name(g.server_name()) == server_name
+                                })
+                                .unwrap_or(false)
+                        })
+                    };
+                    if !already_live {
+                        let activated = tokio::time::timeout(
+                            std::time::Duration::from_secs(40),
+                            hub.ensure_active(server_name, &self.registry, clients_arc),
+                        )
+                        .await;
+                        match activated {
+                            Ok(Ok(())) => {
+                                tracing::info!(
+                                    "按需 MCP '{}' 已为工具调用 '{}' 冷启动",
+                                    server_name,
+                                    tool_name
+                                );
+                            }
+                            Ok(Err(e)) => {
+                                return Err(ToolError::ExecutionFailed {
+                                    tool: tool_name.to_string(),
+                                    message: format!(
+                                        "按需 MCP 服务器 '{}' 冷启动失败: {}",
+                                        server_name, e
+                                    ),
+                                });
+                            }
+                            Err(_) => {
+                                return Err(ToolError::ExecutionFailed {
+                                    tool: tool_name.to_string(),
+                                    message: format!(
+                                        "按需 MCP 服务器 '{}' 冷启动超时（40s）",
+                                        server_name
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    // 无论冷启动还是复用：刷新最近使用时间，空闲回收计时重新开始
+                    hub.touch(server_name).await;
+                }
+            }
+
+            // 先 clone 所有 client Arc 副本并释放全局锁，避免持全局锁等待 per-client 锁
+            let target_arc = {
+                let client_arcs: Vec<SharedMcpClient> = {
+                    let clients = clients_arc.lock().await;
+                    debug!(
+                        "execute_mcp_tool: 已获取锁，当前共 {} 个 MCP 客户端",
+                        clients.len()
+                    );
+                    clients.iter().cloned().collect()
+                };
+                // 全局锁已释放，在锁外匹配 server_name
+                // 快路径：try_lock 优先（常见情况：服务器空闲，立即命中）
+                let mut found: Option<SharedMcpClient> = None;
+                let mut need_slow_path = false;
+                for client_arc in client_arcs.iter() {
+                    match client_arc.try_lock() {
+                        Ok(guard) => {
+                            // client 存原始名（可能含空格），与 mcp__ 前缀里的规范化名比较
+                            if crate::types::sanitize_tool_name(guard.server_name()) == server_name
+                            {
+                                found = Some(client_arc.clone());
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            // 锁被占用：目标服务器可能正忙，需走慢路径等待确认
+                            need_slow_path = true;
+                        }
+                    }
+                }
+                // 慢路径：快路径未命中且有服务器忙碌，逐个 .lock().await 匹配
+                // 每个锁加 5 秒超时：目标服务器可能正被其他调用占用，避免无限等待无关忙服务器
+                if found.is_none() && need_slow_path {
+                    for client_arc in client_arcs.iter() {
+                        let lock_ok = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            client_arc.lock(),
+                        )
+                        .await;
+                        let guard = match lock_ok {
+                            Ok(g) => g,
+                            Err(_) => {
+                                warn!(
+                                    "execute_mcp_tool: 慢路径匹配 '{}' 时锁获取超时（5秒），跳过该服务器",
+                                    server_name
+                                );
+                                continue;
+                            }
+                        };
+                        if crate::types::sanitize_tool_name(guard.server_name()) == server_name {
+                            found = Some(client_arc.clone());
+                            break;
+                        }
+                    }
+                }
+                found
+            };
+            // 全局锁已释放
+
+            if let Some(client_arc) = target_arc {
+                // MCP 工具调用超时（秒）：优先 tool_timeouts["mcp_timeout_secs"] 或
+                // tool_timeouts["mcp"] 或 tool_timeouts[具体工具名] 覆盖，默认 120s。
+                // 60s 对慢 MCP 服务器（如 Playwright 导航加载慢页面）偏短，易误杀正常调用；
+                // 前端工具卡片对超过 150s 的 running 状态有超时兜底，双层保障不显示永久"运行中"。
+                let mcp_timeout_secs = self
+                    .context
+                    .tool_timeouts
+                    .get("mcp_timeout_secs")
+                    .or_else(|| self.context.tool_timeouts.get("mcp"))
+                    .or_else(|| self.context.tool_timeouts.get(tool_name))
+                    .copied()
+                    .unwrap_or(120)
+                    .max(1);
+                debug!(
+                    "execute_mcp_tool: 找到匹配服务器 '{}'，调用工具 '{}'（{}秒超时）",
+                    server_name, actual_tool_name, mcp_timeout_secs
+                );
+                // 单独 lock 目标 client 调用 call_tool（不阻塞其他 MCP 操作）
+                // 加锁设超时，避免前一个调用持锁(hang)导致本调用无限等待，最终前端永久"运行中"。
+                let mut client = match tokio::time::timeout(
+                    std::time::Duration::from_secs(mcp_timeout_secs),
+                    client_arc.lock(),
+                )
+                .await
+                {
+                    Ok(guard) => guard,
+                    Err(_elapsed) => {
+                        warn!(
+                            "execute_mcp_tool: MCP 服务器 '{}' 忙，获取调用锁超时（{}秒），跳过本次调用",
+                            server_name, mcp_timeout_secs
+                        );
+                        return Err(ToolError::ExecutionFailed {
+                            tool: tool_name.to_string(),
+                            message: format!(
+                                "MCP 服务器 '{}' 忙，获取调用锁超时（{}秒）",
+                                server_name, mcp_timeout_secs
+                            ),
+                        });
+                    }
+                };
+
+                // 健康检查：如果进程已死亡，尝试自动重启（最多 1 次）
+                // 避免 MCP 服务器崩溃后调用直接报 ToolNotFound
+                // R16-DEEP-042: 添加 10 秒超时，防止 health_check 网络挂起导致锁永久持有
+                // （与同文件第 1340 行 spawn 重启路径的超时保持一致）
+                if !client.is_alive() {
+                    tracing::warn!(
+                        "execute_mcp_tool: MCP 服务器 '{}' 进程已死亡，尝试健康检查重启",
+                        server_name
+                    );
+                    let health_ok = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        client.health_check(),
+                    )
+                    .await;
+                    let healthy = match health_ok {
+                        Ok(true) => true,
+                        Ok(false) => false,
+                        Err(_) => {
+                            tracing::error!(
+                                "execute_mcp_tool: MCP 服务器 '{}' 健康检查超时（10s），放弃重启",
+                                server_name
+                            );
+                            false
+                        }
+                    };
+                    if !healthy {
+                        return Err(ToolError::ExecutionFailed {
+                            tool: tool_name.to_string(),
+                            message: format!(
+                                "MCP 服务器 '{}' 已死亡且重启失败，请检查配置或手动 reload",
+                                server_name
+                            ),
+                        });
+                    }
+                }
+
+                // M6 加固：三分支 select!（取消/超时/完成）
+                //
+                // 此前用 `tokio::time::timeout(60s, client.call_tool(...))` 仅处理超时，
+                // 无法响应 ToolContext.cancellation_token 的取消信号。
+                // 改造为三分支 select!：
+                // - 取消分支（biased 优先）：用户主动取消，立即返回，不调用 mark_unhealthy
+                //   （取消是用户行为，不是 server 错误；notifications/cancelled 已在
+                //   call_tool_with_cancel 内部发送给 server）
+                // - 超时分支：server 60 秒无响应，mark_unhealthy + stop + spawn 重启
+                // - 完成分支：正常处理 Ok/Err 结果
+                //
+                // 使用 CallOutcome 枚举避免借用冲突：
+                // select! 完成后 client 借用才释放，可在 match 中安全访问 client
+                // Done 载荷 Box 化：Cancelled/Timeout 为单元变体，而
+                // ToolResult<ToolExecutionResult> 体积大，Box 使枚举整体保持小尺寸
+                // （clippy large_enum_variant）。
+                enum CallOutcome {
+                    Cancelled,
+                    Timeout,
+                    Done(Box<ToolResult<ToolExecutionResult>>),
+                }
+
+                let call_start = std::time::Instant::now();
+                let mcp_timeout = std::time::Duration::from_secs(mcp_timeout_secs);
+                let outcome = tokio::select! {
+                    biased;
+                    _ = self.context.cancellation_token.cancelled() => CallOutcome::Cancelled,
+                    _ = tokio::time::sleep(mcp_timeout) => CallOutcome::Timeout,
+                    r = client.call_tool_with_cancel(
+                        actual_tool_name,
+                        args.clone(),
+                        Some(&self.context.cancellation_token),
+                    ) => CallOutcome::Done(Box::new(r)),
+                };
+                let call_elapsed = call_start.elapsed();
+
+                match outcome {
+                    CallOutcome::Cancelled => {
+                        warn!(
+                            "execute_mcp_tool: 工具 '{}' 调用被用户取消（服务器 '{}'，耗时 {:?}）",
+                            actual_tool_name, server_name, call_elapsed
+                        );
+                        // 不调用 mark_unhealthy（取消是用户行为，不是 server 错误）
+                        // notifications/cancelled 已在 call_tool_with_cancel 内部发送
+                        return Err(ToolError::ExecutionFailed {
+                            tool: tool_name.to_string(),
+                            message: format!(
+                                "MCP 工具调用被用户取消 (服务器: '{}', 工具: '{}')",
+                                server_name, actual_tool_name
+                            ),
+                        });
+                    }
+                    CallOutcome::Timeout => {
+                        warn!(
+                            "execute_mcp_tool: 工具 '{}' 调用超时（{}秒），服务器 '{}' 无响应，标记不健康并终止进程树",
+                            actual_tool_name, mcp_timeout_secs, server_name
+                        );
+                        // Bug M2 修复：超时后主动标记不健康并调度重启，
+                        // 避免后续调用持续失败（health_check 内含指数退避 3 次重连）
+                        // 1. 标记不健康，让 watchdog 跳过 is_alive 短路
+                        client.mark_unhealthy();
+                        // 2. stop 加 5 秒超时，避免 stop 本身无限阻塞
+                        // R15-DEEP-033: 错误需记录日志，否则子进程泄漏无法感知
+                        match tokio::time::timeout(std::time::Duration::from_secs(5), client.stop())
+                            .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                warn!(
+                                    "MCP 服务器 '{}' stop 失败（子进程可能泄漏）: {}",
+                                    server_name, e
+                                );
+                            }
+                            Err(_elapsed) => {
+                                warn!(
+                                    "MCP 服务器 '{}' stop 超时（5秒），子进程可能泄漏，需手动清理",
+                                    server_name
+                                );
+                            }
+                        }
+                        // 3. 释放锁：drop(client) 后才能在 spawn 中再次获取
+                        drop(client);
+                        // 4. 立即异步尝试重启（不阻塞当前调用返回错误）
+                        //    health_check 内含指数退避 3 次重试，失败时仅记录错误日志
+                        let client_arc_clone = client_arc.clone();
+                        let server_name_clone = server_name.to_string();
+                        tokio::spawn(async move {
+                            // R15-DEEP-038: 添加 10 秒超时，避免 health_check 因网络问题
+                            // 挂起导致锁被永久持有，阻塞该 MCP 客户端的所有后续调用。
+                            // 对比 agent.rs:12068 的同类逻辑已使用 10s timeout。
+                            let health_ok =
+                                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                                    let mut guard = client_arc_clone.lock().await;
+                                    guard.health_check().await
+                                })
+                                .await;
+                            match health_ok {
+                                Ok(true) => tracing::info!(
+                                    "MCP 服务器 '{}' 超时后自动重启成功",
+                                    server_name_clone
+                                ),
+                                Ok(false) => tracing::error!(
+                                    "MCP 服务器 '{}' 超时后自动重启失败，需手动 reload",
+                                    server_name_clone
+                                ),
+                                Err(_elapsed) => tracing::error!(
+                                    "MCP 服务器 '{}' 超时后自动重启超时（10秒），可能死锁，需手动 reload",
+                                    server_name_clone
+                                ),
+                            }
+                        });
+                        return Err(ToolError::ExecutionFailed {
+                            tool: tool_name.to_string(),
+                            message: format!(
+                                "MCP 工具调用超时 ({}秒) (服务器: '{}', 工具: '{}')，服务器已调度重启",
+                                mcp_timeout_secs, server_name, actual_tool_name
+                            ),
+                        });
+                    }
+                    CallOutcome::Done(call_result) => match *call_result {
+                        Ok(result) => {
+                            debug!(
+                                "execute_mcp_tool: 工具 '{}' 调用成功，耗时 {:?}",
+                                actual_tool_name, call_elapsed
+                            );
+                            return Ok(result);
+                        }
+                        Err(e) => {
+                            warn!(
+                                "execute_mcp_tool: 工具 '{}' 调用失败（耗时 {:?}），错误: {}",
+                                actual_tool_name, call_elapsed, e
+                            );
+                            return Err(ToolError::ExecutionFailed {
+                                tool: tool_name.to_string(),
+                                message: format!(
+                                    "MCP 工具调用失败 (服务器: '{}', 工具: '{}'): {}",
+                                    server_name, actual_tool_name, e
+                                ),
+                            });
+                        }
+                    },
+                }
+            } else {
+                warn!(
+                    "execute_mcp_tool: 未找到匹配的 MCP 服务器 '{}'",
+                    server_name
+                );
+            }
+        } else {
+            warn!("execute_mcp_tool: mcp_clients 未初始化，无法执行 MCP 工具");
+        }
+
+        Err(ToolError::ToolNotFound(format!(
+            "MCP 工具 '{}' 未找到（服务器: '{}'）",
+            actual_tool_name, server_name
+        )))
+    }
+
+    /// 执行自定义工具
+    ///
+    /// 根据工具定义中的 `custom_command` 和 `custom_args` 执行外部命令。
+    /// 参数模板中的 `{{param}}` 占位符会从工具调用参数中替换。
+    pub(super) async fn execute_custom_tool(
+        tool_name: &str,
+        args: &serde_json::Value,
+        tool_def: &Tool,
+        context: &ToolContext,
+    ) -> ToolResult<ToolExecutionResult> {
+        let command =
+            tool_def
+                .custom_command
+                .as_ref()
+                .ok_or_else(|| ToolError::ExecutionFailed {
+                    tool: tool_name.to_string(),
+                    message: format!("自定义工具 '{}' 未配置 command", tool_name),
+                })?;
+
+        // 构建命令参数，替换 {{param}} 占位符
+        let arg_templates = tool_def.custom_args.clone().unwrap_or_default();
+        let mut final_args: Vec<String> = Vec::with_capacity(arg_templates.len());
+
+        for template in &arg_templates {
+            let mut rendered = template.clone();
+            // 替换所有 {{key}} 占位符为对应的参数值
+            if let Some(obj) = args.as_object() {
+                for (key, value) in obj {
+                    let placeholder = format!("{{{{{}}}}}", key);
+                    let replacement = match value {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Number(n) => n.to_string(),
+                        serde_json::Value::Bool(b) => b.to_string(),
+                        serde_json::Value::Null => String::new(),
+                        other => other.to_string(),
+                    };
+                    rendered = rendered.replace(&placeholder, &replacement);
+                }
+            }
+            final_args.push(rendered);
+        }
+
+        // 安全检查：命令不能为空
+        if command.is_empty() {
+            return Ok(ToolExecutionResult::failure(
+                tool_name,
+                format!("自定义工具 '{}' 的 command 为空", tool_name),
+            ));
+        }
+
+        // 检查危险命令黑名单
+        let full_command = if final_args.is_empty() {
+            command.clone()
+        } else {
+            format!("{} {}", command, final_args.join(" "))
+        };
+        if is_dangerous_command(&full_command) {
+            return Ok(ToolExecutionResult::failure(
+                tool_name,
+                format!("危险命令被阻止: {}", full_command),
+            ));
+        }
+
+        let cwd = PathBuf::from(&context.working_dir);
+
+        tracing::info!("执行自定义工具: {}", tool_name);
+        tracing::debug!("自定义工具命令: {} {}", command, final_args.join(" "));
+
+        // 执行命令
+        let mut cmd = command_no_window(command);
+        cmd.args(&final_args)
+            .current_dir(&cwd)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        let timeout_duration = Duration::from_secs(tool_def.default_timeout_secs);
+
+        // M6 加固：select! 三分支（取消/超时/完成）
+        //
+        // 此前仅 `tokio::time::timeout(timeout, cmd.output())` 处理超时，
+        // 无法响应 ToolContext.cancellation_token 取消信号。
+        // 改造为三分支 select!：取消优先（biased），用户取消时立即返回 failure
+        enum CustomToolOutcome {
+            Cancelled,
+            Timeout,
+            Done(std::io::Result<std::process::Output>),
+        }
+
+        let outcome = tokio::select! {
+            biased;
+            _ = context.cancellation_token.cancelled() => CustomToolOutcome::Cancelled,
+            _ = tokio::time::sleep(timeout_duration) => CustomToolOutcome::Timeout,
+            r = cmd.output() => CustomToolOutcome::Done(r),
+        };
+
+        let output = match outcome {
+            CustomToolOutcome::Cancelled => {
+                return Ok(ToolExecutionResult::failure(
+                    tool_name,
+                    format!("自定义工具 '{}' 被用户取消", tool_name),
+                ));
+            }
+            CustomToolOutcome::Timeout => {
+                return Err(ToolError::TimeoutError(format!(
+                    "自定义工具 '{}' 执行超时 ({}秒)",
+                    tool_name, tool_def.default_timeout_secs
+                )));
+            }
+            CustomToolOutcome::Done(r) => r.map_err(|e| ToolError::ExecutionFailed {
+                tool: tool_name.to_string(),
+                message: format!("执行自定义工具命令失败: {}", e),
+            })?,
+        };
+
+        // #3 使用 Pi 式双维度截断（行数 2000 + 字节 50KB）
+        // 先尝试诊断行提取，不够再回退到 v2 smart truncate
+        let decoded_stdout = crate::decode_output(&output.stdout);
+        let diagnostic = extract_diagnostic_lines(&decoded_stdout, TRUNCATE_DEFAULT_MAX_BYTES);
+        let stdout = if diagnostic.len() > TRUNCATE_DEFAULT_MAX_BYTES {
+            truncate_output_smart_v2(
+                &diagnostic,
+                TRUNCATE_DEFAULT_MAX_LINES,
+                TRUNCATE_DEFAULT_MAX_BYTES,
+            )
+            .content
+        } else {
+            diagnostic
+        };
+        let stderr = truncate_output_smart(&crate::decode_output(&output.stderr), 10000);
+        let exit_code = output.status.code().unwrap_or(-1);
+
+        let result_content = if output.status.success() {
+            if stderr.is_empty() {
+                stdout
+            } else {
+                format!("{}\n[stderr] {}", stdout, stderr)
+            }
+        } else {
+            format!(
+                "命令退出码: {}\n[stdout] {}\n[stderr] {}",
+                exit_code, stdout, stderr
+            )
+        };
+
+        // v1.0.225：Windows 语法误用提示——bash/Unix 命令在 PowerShell 下直接报
+        // "不是内部或外部命令"。实测该类错误让模型反复尝试不同 shell 变体、徒增
+        // 多轮迭代与失败重试。失败时若命中典型 bash 关键词，注入一条精炼纠正确实
+        // 指引（含命令本身时判断），帮模型在下一条消息立即切换正确工具/语法。
+        // v1.0.227：失败纠错提示按实际 OS 动态生成（不再写死 Windows）。
+        // Windows 下"不是内部或外部命令"多为 bash/Unix 语法误用；给出正确命令集与
+        // 专用工具替换建议，帮模型在下一条消息立即切换，避免反复重试徒增 token。
+        let os_is_windows = std::env::consts::OS == "windows";
+        let result_content = if !output.status.success()
+            && (os_is_windows
+                || stderr.contains("不是内部或外部命令")
+                || stderr.contains("not recognized as an internal || external command"))
+        {
+            if os_is_windows {
+                format!(
+                    "{}\n[环境纠错] 当前为 Windows + PowerShell 环境：上述报错通常来自使用了 bash/Unix 语法（ls/mv/cp/rm/cat）。\
+                     请改用 PowerShell（Get-ChildItem / Move-Item / Copy-Item / Remove-Item / Set-Content），\
+                     文件内容修改用 write_file / edit_file 专用工具；删除/移动/复制文件目录直接用上述 PowerShell 命令。",
+                    result_content
+                )
+            } else {
+                format!(
+                    "{}\n[环境纠错] 当前为 POSIX/Linux/macOS 环境：上述报错通常来自 shell 语法混用。\
+                     请改用标准 POSIX 命令（ls / mv / cp / rm / grep / find），\
+                     文件内容修改用 write_file / edit_file 专用工具；删除/移动/复制文件目录直接用上述 POSIX 命令。",
+                    result_content
+                )
+            }
+        } else {
+            result_content
+        };
+
+        Ok(ToolExecutionResult::success(tool_name, result_content))
+    }
+
+    // =========================================================================
+    // 细粒度撤销/重做
+    // =========================================================================
+
+    /// 捕获撤销操作（在执行写操作前调用）
+    ///
+    /// 根据工具名称和参数，构造对应的撤销操作并压入撤销栈。
+    /// 仅对可逆的写操作生效（edit_file, write_file）。
+    /// v1.0.405 专项清理：delete_file/create_directory/move_file/copy_file 的捕获臂
+    /// 随对应工具下线移除——这些工具名在 execute() 入口已被
+    /// resolve_tool_name 改写到 run_command（不可逆，不入撤销栈）。
+    pub(super) async fn capture_undo_action(&self, tool_name: &str, args: &serde_json::Value) {
+        let action = match tool_name {
+            "edit_file" => {
+                let file_path = args.get("file_path").and_then(|v| v.as_str());
+                let old_str = args.get("old_str").and_then(|v| v.as_str());
+                let new_str = args.get("new_str").and_then(|v| v.as_str());
+                match (file_path, old_str, new_str) {
+                    (Some(fp), Some(old), Some(new)) => Some(UndoAction::EditFile {
+                        file_path: fp.to_string(),
+                        old_str: old.to_string(),
+                        new_str: new.to_string(),
+                    }),
+                    _ => None,
+                }
+            }
+            "write_file" => {
+                let file_path = args.get("file_path").and_then(|v| v.as_str());
+                if let Some(fp) = file_path {
+                    let original_content = self.read_file_for_undo(fp).await;
+                    Some(UndoAction::WriteFile {
+                        file_path: fp.to_string(),
+                        original_content,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(action) = action {
+            // R12-DEEP-011: 修复嵌套锁。原实现在持有 undo_stack 锁的同时获取
+            // redo_stack 锁，若其他代码以相反顺序获取这两把锁会导致死锁。
+            // 修复：先完成 undo_stack 操作并释放锁，再获取 redo_stack 锁。
+            {
+                let mut stack = self.undo_stack.lock().await;
+                stack.push(action);
+                // M1 修复：undo_stack 大小限制，避免长期运行内存无限增长
+                // 超过上限时淘汰最旧的操作（FIFO 淘汰）
+                const MAX_UNDO_STACK_SIZE: usize = 100;
+                while stack.len() > MAX_UNDO_STACK_SIZE {
+                    stack.remove(0);
+                }
+            }
+            // undo_stack 锁已释放
+            // C1: 新写操作时清空 redo 栈（标准 undo/redo 行为：新操作后 redo 历史失效）
+            self.redo_stack.lock().await.clear();
+        }
+    }
+
+    /// 读取文件内容用于撤销（通过 resolve_path 解析路径）
+    /// R11-F8: 改为 async 避免在 async 上下文中阻塞 tokio runtime
+    /// R16-DEEP-050: 不再静默吞噬 I/O 错误，记录日志便于排查撤销失败
+    pub(super) async fn read_file_for_undo(&self, file_path: &str) -> Option<String> {
+        let full_path = match resolve_path(file_path, &self.context) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("撤销: 解析路径 '{}' 失败: {}", file_path, e);
+                return None;
+            }
+        };
+        match tokio::fs::read_to_string(&full_path).await {
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                tracing::warn!(
+                    "撤销: 读取文件 '{}' 失败（非 NotFound），撤销可能不完整: {}",
+                    full_path.display(),
+                    e
+                );
+                None
+            }
+        }
+    }
+
+    /// 撤销最近一次写操作
+    ///
+    /// 从撤销栈弹出最近的操作并执行反向操作。
+    /// C1: 弹出的操作同时压入重做栈，支持 /redo 重新应用。
+    /// 返回撤销操作的描述信息。
+    pub async fn undo_last(&self) -> ToolResult<String> {
+        let action = {
+            let mut stack = self.undo_stack.lock().await;
+            stack.pop()
+        };
+
+        match action {
+            None => Err(ToolError::Internal(
+                "撤销栈为空，没有可撤销的操作".to_string(),
+            )),
+            Some(action) => {
+                // C1: 执行撤销前先克隆一份压入 redo 栈
+                let redo_action = action.clone();
+                let result = self.execute_undo_action(action).await;
+                if result.is_ok() {
+                    let mut redo = self.redo_stack.lock().await;
+                    redo.push(redo_action);
+                    // M1 修复：redo_stack 大小限制
+                    const MAX_REDO_STACK_SIZE: usize = 100;
+                    while redo.len() > MAX_REDO_STACK_SIZE {
+                        redo.remove(0);
+                    }
+                }
+                result
+            }
+        }
+    }
+
+    /// C1: 重做最近一次被撤销的写操作
+    ///
+    /// 从重做栈弹出最近的操作并重新应用（执行正向操作）。
+    /// 重做成功后将其逆操作压回撤销栈，支持再次 /undo。
+    /// 返回重做操作的描述信息。
+    pub async fn redo_last(&self) -> ToolResult<String> {
+        let action = {
+            let mut stack = self.redo_stack.lock().await;
+            stack.pop()
+        };
+
+        match action {
+            None => Err(ToolError::Internal(
+                "重做栈为空，没有可重做的操作".to_string(),
+            )),
+            Some(action) => {
+                // C1: 执行重做（正向操作），成功后压回 undo 栈
+                let undo_action = action.clone();
+                let result = self.execute_redo_action(action).await;
+                if result.is_ok() {
+                    let mut undo = self.undo_stack.lock().await;
+                    undo.push(undo_action);
+                    // M1 修复：undo_stack 大小限制
+                    const MAX_UNDO_STACK_SIZE: usize = 100;
+                    while undo.len() > MAX_UNDO_STACK_SIZE {
+                        undo.remove(0);
+                    }
+                }
+                result
+            }
+        }
+    }
+
+    /// 执行撤销操作
+    pub(super) async fn execute_undo_action(&self, action: UndoAction) -> ToolResult<String> {
+        match action {
+            UndoAction::EditFile {
+                file_path,
+                old_str,
+                new_str,
+            } => {
+                let full_path = resolve_path(&file_path, &self.context)?;
+                let content = tokio::fs::read_to_string(&full_path)
+                    .await
+                    .map_err(|e| ToolError::Internal(format!("读取文件失败: {}", e)))?;
+                // 将 new_str 替换回 old_str
+                if !content.contains(&new_str) {
+                    return Err(ToolError::Internal(
+                        "无法撤销：文件中未找到替换文本".to_string(),
+                    ));
+                }
+                let new_content = content.replacen(&new_str, &old_str, 1);
+                tokio::fs::write(&full_path, &new_content)
+                    .await
+                    .map_err(|e| ToolError::Internal(format!("写入文件失败: {}", e)))?;
+                Ok(format!("已撤销 edit_file: {} (恢复旧文本)", file_path))
+            }
+            UndoAction::WriteFile {
+                file_path,
+                original_content,
+            } => {
+                let full_path = resolve_path(&file_path, &self.context)?;
+                match original_content {
+                    Some(content) => {
+                        tokio::fs::write(&full_path, &content)
+                            .await
+                            .map_err(|e| ToolError::Internal(format!("恢复文件失败: {}", e)))?;
+                        Ok(format!("已撤销 write_file: {} (恢复原始内容)", file_path))
+                    }
+                    None => {
+                        tokio::fs::remove_file(&full_path)
+                            .await
+                            .map_err(|e| ToolError::Internal(format!("删除文件失败: {}", e)))?;
+                        Ok(format!(
+                            "已撤销 write_file: {} (删除新创建的文件)",
+                            file_path
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    /// C1: 执行重做操作（重新应用原始编辑）
+    ///
+    /// UndoAction 记录的是"撤销时需要做的反向操作"，
+    /// redo 则需要执行该 action 的逆操作（即重新应用原始编辑）。
+    pub(super) async fn execute_redo_action(&self, action: UndoAction) -> ToolResult<String> {
+        match action {
+            UndoAction::EditFile {
+                file_path,
+                old_str,
+                new_str,
+            } => {
+                let full_path = resolve_path(&file_path, &self.context)?;
+                let content = tokio::fs::read_to_string(&full_path)
+                    .await
+                    .map_err(|e| ToolError::Internal(format!("读取文件失败: {}", e)))?;
+                // redo: 将 old_str 替换回 new_str（重新应用原始编辑）
+                if !content.contains(&old_str) {
+                    return Err(ToolError::Internal(
+                        "无法重做：文件中未找到原始文本（可能已被修改）".to_string(),
+                    ));
+                }
+                let new_content = content.replacen(&old_str, &new_str, 1);
+                tokio::fs::write(&full_path, &new_content)
+                    .await
+                    .map_err(|e| ToolError::Internal(format!("写入文件失败: {}", e)))?;
+                Ok(format!("已重做 edit_file: {} (重新应用编辑)", file_path))
+            }
+            UndoAction::WriteFile {
+                file_path,
+                original_content,
+            } => {
+                let _full_path = resolve_path(&file_path, &self.context)?;
+                match original_content {
+                    Some(_content) => {
+                        // redo: 重新写入新内容（但我们不知道"新内容"是什么）
+                        // UndoAction::WriteFile 只保存了原始内容，redo 需要重新写入"新内容"
+                        // 由于我们没有保存新内容，redo WriteFile 无法精确重做
+                        // 这种情况下告诉用户使用 /rewind 或重新执行操作
+                        Err(ToolError::Internal(
+                            "无法重做 write_file: 新建文件的重做需要重新执行原始操作".to_string(),
+                        ))
+                    }
+                    None => {
+                        // 原始文件不存在（新建的文件），undo 时删除了它
+                        // redo: 重新创建空文件（但我们不知道内容）
+                        Err(ToolError::Internal(
+                            "无法重做 write_file: 新建文件的重做需要重新执行原始操作".to_string(),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    /// 获取撤销栈大小
+    pub async fn undo_stack_size(&self) -> usize {
+        self.undo_stack.lock().await.len()
+    }
+
+    /// C1: 获取重做栈大小
+    pub async fn redo_stack_size(&self) -> usize {
+        self.redo_stack.lock().await.len()
+    }
+
+    /// 清空撤销栈
+    pub async fn clear_undo_stack(&self) {
+        self.undo_stack.lock().await.clear();
+        // C1: 清空 undo 时也清空 redo（redo 依赖 undo 的历史）
+        self.redo_stack.lock().await.clear();
+    }
+
+    /// 执行 list_available_tools 工具：列出所有可用的工具及其描述
+    ///
+    /// 需要访问 ToolRegistry 来列出工具，因此作为 execute() 的特殊用例处理。
+    /// 支持 category 参数按类别筛选，include_mcp 参数控制是否包含 MCP 工具。
+    pub(super) async fn execute_list_available_tools(
+        &self,
+        args: &serde_json::Value,
+    ) -> ToolResult<ToolExecutionResult> {
+        let category_filter = get_optional_string_arg(args, "category");
+        let include_mcp = get_optional_bool_arg(args, "include_mcp").unwrap_or(true);
+
+        let all_tools = self.registry.all();
+
+        // 按条件筛选
+        let filtered: Vec<&Tool> = all_tools
+            .iter()
+            .filter(|t| {
+                // 按类别筛选
+                if let Some(cat) = category_filter {
+                    if !category_matches(&t.category, cat) {
+                        return false;
+                    }
+                }
+                // 按 include_mcp 筛选
+                if !include_mcp && t.category == ToolCategory::Mcp {
+                    return false;
+                }
+                true
+            })
+            .collect();
+
+        // 构建可读输出
+        let mut output = if let Some(cat) = category_filter {
+            format!("工具列表 - 类别: {} (共 {} 个)\n\n", cat, filtered.len())
+        } else {
+            format!("可用工具列表 (共 {} 个)\n\n", filtered.len())
+        };
+
+        if filtered.is_empty() {
+            output.push_str("（没有匹配的工具）");
+        } else {
+            for tool in &filtered {
+                output.push_str(&format!(
+                    "• {} [{}|{:?}]\n",
+                    tool.name,
+                    category_to_string(&tool.category),
+                    tool.risk_level
+                ));
+                output.push_str(&format!("  描述: {}\n", tool.description));
+                // 参数摘要
+                let params_summary = format_parameters_summary(&tool.parameters);
+                output.push_str(&format!("  参数: {}\n", params_summary));
+                output.push('\n');
+            }
+        }
+
+        Ok(ToolExecutionResult::success("list_available_tools", output))
+    }
+
+    /// 执行 list_mcp_servers 工具：列出已连接的 MCP 服务器及其工具
+    ///
+    /// 需要访问 self.mcp_clients，因此作为 execute() 的特殊用例处理。
+    /// 从 mcp_clients 获取服务器列表，从注册表查找各服务器已注册的工具。
+    pub(super) async fn execute_list_mcp_servers(&self) -> ToolResult<ToolExecutionResult> {
+        // clone Arc 后立即释放 RwLockReadGuard，避免 guard 跨 await 持有（非 Send）
+        let mcp_clients = {
+            let guard = self.mcp_clients.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let servers = if let Some(clients) = mcp_clients {
+            let clients_guard = clients.lock().await;
+            let mut servers = Vec::new();
+            for client_arc in clients_guard.iter() {
+                // 用 try_lock 读取 server_name（不阻塞，失败则跳过该 client）
+                let server_name = match client_arc.try_lock() {
+                    Ok(guard) => guard.server_name().to_string(),
+                    Err(_) => continue,
+                };
+                // 从注册表查找该服务器的已注册工具（名称前缀为 mcp__{server_name}__）
+                // v1.0.477：未展开的服务器工具停在按需目录，计数也要覆盖目录
+                let prefix = format!("mcp__{}__", server_name);
+                let mut tools: Vec<String> = self
+                    .registry
+                    .all()
+                    .iter()
+                    .filter(|t| t.name.starts_with(&prefix))
+                    .map(|t| t.name.clone())
+                    .collect();
+                for name in self.registry.mcp_catalog_tool_names() {
+                    if name.starts_with(&prefix) && !tools.contains(&name) {
+                        tools.push(name);
+                    }
+                }
+                servers.push(McpServerInfo {
+                    name: server_name,
+                    connected: true,
+                    tool_count: tools.len(),
+                    tools,
+                });
+            }
+            servers
+        } else {
+            Vec::new()
+        };
+
+        let mut output = format!("MCP 服务器列表 (共 {} 个):\n\n", servers.len());
+        if servers.is_empty() {
+            output.push_str("（没有已连接的 MCP 服务器）");
+        } else {
+            for server in &servers {
+                output.push_str(&format!(
+                    "• {} (connected: {}, tools: {})\n",
+                    server.name, server.connected, server.tool_count
+                ));
+                if server.tool_count > 0 {
+                    for tool_name in &server.tools {
+                        output.push_str(&format!("    - {}\n", tool_name));
+                    }
+                }
+                output.push('\n');
+            }
+        }
+
+        Ok(ToolExecutionResult::success("list_mcp_servers", output))
+    }
+
+    /// 执行 search_tools 工具（v1.0.477 方案 A：MCP 工具按需加载）
+    ///
+    /// MCP 工具默认停在 ToolRegistry 的服务器目录里，schema 不占每轮输入 token；
+    /// 本工具按关键词检索目录、把命中的服务器**整体展开**进活跃表
+    /// （append-only 尾部追加，保 prompt cache 前缀），下一轮推理模型即可见
+    /// 其完整 schema 并直接调用。展开态整个会话内保持，重复展开为 no-op。
+    pub(super) fn execute_search_tools(&self, args: &serde_json::Value) -> ToolResult<ToolExecutionResult> {
+        let query = get_optional_string_arg(args, "query");
+        let server_arg = get_optional_string_arg(args, "server");
+        let catalog = self.registry.mcp_catalog_snapshot();
+
+        // ── 1. 直接指定服务器：跳过检索，直接展开 ──
+        if let Some(server) = server_arg.filter(|s| !s.trim().is_empty()) {
+            return match self.registry.expand_mcp_server(server) {
+                Some(activated) => {
+                    let entry = catalog
+                        .iter()
+                        .find(|e| crate::types::sanitize_tool_name(&e.raw_name)
+                            == crate::types::sanitize_tool_name(server));
+                    let mut output = if activated.is_empty() {
+                        format!(
+                            "服务器 '{}' 已在本会话展开（工具 schema 已在模型工具清单中，可直接调用）。\n\n",
+                            server
+                        )
+                    } else {
+                        format!(
+                            "已展开服务器 '{}' 的 {} 个工具；其 schema 将在下一轮自动加载，\
+                             本轮可先按下方名称规划调用：\n\n",
+                            server,
+                            activated.len()
+                        )
+                    };
+                    if let Some(entry) = entry {
+                        for t in &entry.tools {
+                            output.push_str(&format!(
+                                "- {}: {}\n  参数: {}\n",
+                                t.name,
+                                t.description,
+                                format_parameters_summary(&t.parameters)
+                            ));
+                        }
+                    }
+                    Ok(ToolExecutionResult::success("search_tools", output))
+                }
+                None => Ok(ToolExecutionResult::failure(
+                    "search_tools",
+                    format!(
+                        "目录中没有 MCP 服务器 '{}'。当前可用服务器：{}",
+                        server,
+                        catalog
+                            .iter()
+                            .map(|e| e.raw_name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    ),
+                )),
+            };
+        }
+
+        // ── 2. 无参：列出全部服务器与工具 ──
+        let query = query.map(|q| q.trim().to_lowercase()).unwrap_or_default();
+        if query.is_empty() {
+            if catalog.is_empty() {
+                return Ok(ToolExecutionResult::success(
+                    "search_tools",
+                    "当前没有已启用的 MCP 服务器，无需展开外部工具。".to_string(),
+                ));
+            }
+            let mut output = String::from("MCP 服务器与工具目录：\n\n");
+            for entry in &catalog {
+                output.push_str(&format!(
+                    "■ {}（{} 个工具，{}）\n",
+                    entry.raw_name,
+                    entry.tools.len(),
+                    if self.registry.is_mcp_expanded(&entry.raw_name) {
+                        "已展开"
+                    } else {
+                        "未展开"
+                    }
+                ));
+                for t in &entry.tools {
+                    output.push_str(&format!("  - {}: {}\n", t.name, t.description));
+                }
+                output.push('\n');
+            }
+            output.push_str(
+                "用法：search_tools({\"query\": \"能力关键词\"}) 检索并展开；\
+                 或 search_tools({\"server\": \"服务器名\"}) 直接展开某服务器。",
+            );
+            return Ok(ToolExecutionResult::success("search_tools", output));
+        }
+
+        // ── 3. 关键词检索：命中的服务器整体展开 ──
+        if catalog.is_empty() {
+            return Ok(ToolExecutionResult::success(
+                "search_tools",
+                format!("没有已启用的 MCP 服务器，检索 '{}' 无命中。", query),
+            ));
+        }
+        let tokens: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
+        let mut scored: Vec<(usize, usize)> = Vec::new(); // (命中数, 目录序)
+        for (idx, entry) in catalog.iter().enumerate() {
+            let mut hits = 0usize;
+            for t in &entry.tools {
+                let hay = format!("{} {}", t.name, t.description).to_lowercase();
+                for tok in &tokens {
+                    if hay.contains(tok) {
+                        hits += 1;
+                    }
+                }
+            }
+            // 服务器名本身也参与匹配（如 "Tavily" / "Playwright"）
+            let server_hay = entry.raw_name.to_lowercase();
+            for tok in &tokens {
+                if server_hay.contains(tok) {
+                    hits += 1;
+                }
+            }
+            if hits > 0 {
+                scored.push((hits, idx));
+            }
+        }
+        if scored.is_empty() {
+            return Ok(ToolExecutionResult::success(
+                "search_tools",
+                format!(
+                    "检索 '{}' 没有命中任何 MCP 工具。当前目录服务器：{}。\
+                     可换关键词重试，或用 {{\"server\": \"服务器名\"}} 直接展开。",
+                    query,
+                    catalog
+                        .iter()
+                        .map(|e| e.raw_name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                ),
+            ));
+        }
+        // 命中数降序、目录序稳定（字节序确定）
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+
+        let mut output = format!("检索 '{}' 命中如下（已展开对应服务器）：\n\n", query);
+        let mut expanded_any = false;
+        for (_hits, idx) in &scored {
+            let entry = &catalog[*idx];
+            let activated = self.registry.expand_mcp_server(&entry.raw_name);
+            let already = activated.map(|a| a.is_empty()).unwrap_or(false);
+            if !already {
+                expanded_any = true;
+            }
+            output.push_str(&format!(
+                "■ {}（{}{}）\n",
+                entry.raw_name,
+                entry.tools.len(),
+                if already { " 个工具，此前已展开" } else { " 个工具，本次已展开" }
+            ));
+            for t in &entry.tools {
+                output.push_str(&format!(
+                    "- {}: {}\n  参数: {}\n",
+                    t.name,
+                    t.description,
+                    format_parameters_summary(&t.parameters)
+                ));
+            }
+            output.push('\n');
+        }
+        if expanded_any {
+            output.push_str(
+                "已展开工具的完整 schema 会在下一轮自动加载；本轮先按上述名称与参数规划调用，\
+                 下一轮直接按工具名调用即可（同服务器无需再次展开）。",
+            );
+        }
+        Ok(ToolExecutionResult::success("search_tools", output))
+    }
+
+}

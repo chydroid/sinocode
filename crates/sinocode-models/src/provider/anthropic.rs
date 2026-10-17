@@ -1,0 +1,970 @@
+// =============================================================================
+// SinoCode Models - 提供商：Anthropic 提供商
+// =============================================================================
+
+use super::*;
+
+/// Anthropic API 提供商
+///
+/// 支持 Anthropic 的 Messages API。
+/// 注意：Anthropic API 的请求格式与 OpenAI 略有不同，需要适配。
+pub struct AnthropicProvider {
+    /// 提供商配置
+    config: ProviderConfig,
+
+    /// HTTP 客户端
+    client: reqwest::Client,
+}
+
+impl AnthropicProvider {
+    /// 创建新的 Anthropic 提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        let api_key = config
+            .api_key
+            .as_ref()
+            .ok_or_else(|| ModelError::MissingApiKey("Anthropic API Key 未配置".to_string()))?;
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            api_key
+                .parse()
+                .map_err(|e| ModelError::ApiError(format!("无效的 API Key 格式: {}", e)))?,
+        );
+        headers.insert(
+            "anthropic-version",
+            reqwest::header::HeaderValue::from_static("2024-10-22"),
+        );
+        headers.insert(
+            "Content-Type",
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+
+        // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
+        let client = build_shared_client_builder()
+            .default_headers(headers)
+            // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
+            // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
+            // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
+            .build()
+            .map_err(ModelError::HttpError)?;
+
+        Ok(Self { config, client })
+    }
+
+    /// 将 OpenAI 格式的工具定义转换为 Anthropic 格式
+    ///
+    /// 为最后一个工具添加 cache_control，支持 Prompt Caching 降低延迟和成本。
+    fn convert_tools(tools: &[ToolDefinition]) -> Vec<serde_json::Value> {
+        tools
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut tool_json = serde_json::json!({
+                    "name": t.function.name,
+                    "description": t.function.description,
+                    "input_schema": t.function.parameters,
+                });
+                // 为最后一个工具添加 cache_control
+                if i == tools.len() - 1 {
+                    tool_json["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                }
+                tool_json
+            })
+            .collect()
+    }
+
+    /// 拆分系统消息：返回 `(稳定 system blocks, 动态后缀文本)`。
+    ///
+    /// 稳定块（Tier1 静态前缀、Tier2 半动态中段）各自标记 ephemeral 断点；
+    /// 带 [`DYNAMIC_SYSTEM_NAME`] 标记的 Tier3 动态后缀（轮次提醒等逐轮变化
+    /// 内容）不进 system 字段——它位于 tools 断点之前，留在 system 中会使
+    /// tools 缓存逐轮失效，改由 [`Self::relocate_dynamic_system`] 注入当轮
+    /// 最后一条 user 消息。
+    pub(super) fn build_anthropic_system_blocks(messages: &[ChatMessage]) -> (Vec<serde_json::Value>, String) {
+        let mut stable = Vec::new();
+        let mut dynamic_parts: Vec<String> = Vec::new();
+        // R-v1.0.384（缓存修复）：只提取【开头连续】的 system 消息。运行过程中
+        // push 进对话历史中部的 system 提示（策略提示、中断通知等）不是稳定系统
+        // 前缀：它们逐轮出现/消失，且位置在 tools 之后、历史之间——若提升进
+        // system 字段并逐块打 ephemeral，既会按出现时机截断 tools/历史缓存，
+        // 还可能使 system 块数量超过 Anthropic 4 断点上限触发 400。中部 system
+        // 由 hoist_leading_system_messages 降级为原位 user 文本块。
+        for m in messages.iter().take_while(|m| m.role == "system") {
+            let text = m.content.as_text();
+            if text.is_empty() {
+                continue;
+            }
+            if m.name.as_deref() == Some(DYNAMIC_SYSTEM_NAME) {
+                dynamic_parts.push(text.to_string());
+            } else {
+                stable.push(serde_json::json!({
+                    "type": "text",
+                    "text": text,
+                    "cache_control": {"type": "ephemeral"},
+                }));
+            }
+        }
+        (stable, dynamic_parts.join("\n\n"))
+    }
+
+    /// 处理已转换消息中的 system 角色：
+    /// 1. 删除【开头连续】system（已提升进 system 字段）；
+    /// 2. 历史中部/尾部的 system 是运行时提示：空文本直接丢弃（Anthropic 拒绝
+    ///    空 text block），非空的降级为原位 user 文本块（连续 user 角色在
+    ///    Anthropic 合法），保证不污染稳定 system 前缀且消息序列合法。
+    pub(super) fn hoist_leading_system_messages(messages: &mut Vec<serde_json::Value>) {
+        let leading = messages
+            .iter()
+            .take_while(|m| m["role"].as_str() == Some("system"))
+            .count();
+        if leading > 0 {
+            messages.drain(0..leading);
+        }
+        // 丢弃无文本的中部 system（content 为字符串空白，或数组中无文本块）
+        messages.retain(|m| {
+            if m["role"].as_str() != Some("system") {
+                return true;
+            }
+            let text = match &m["content"] {
+                serde_json::Value::String(s) => s.as_str(),
+                serde_json::Value::Array(blocks) => {
+                    // 数组形态：拼接所有 text 块判断是否为空
+                    let joined: String = blocks
+                        .iter()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("");
+                    return !joined.trim().is_empty();
+                }
+                _ => "",
+            };
+            !text.trim().is_empty()
+        });
+        for m in messages.iter_mut() {
+            if m["role"].as_str() == Some("system") {
+                m["role"] = serde_json::Value::String("user".to_string());
+            }
+        }
+    }
+
+    /// 把动态系统后缀追加到最后一条 user 消息末尾，并在倒数第二条消息上放置
+    /// 第 4 个 ephemeral 缓存断点（覆盖 few-shot/会话信封/对话历史；最后一条
+    /// 消息每轮都是新的，不标记）。
+    ///
+    /// 动态文本落在每轮本来就变化的最新 user/tool_result 消息中，历史消息
+    /// 一旦形成即字节固定，因此 system→tools→历史前缀全程稳定，缓存断点可
+    /// 逐轮滚动命中。
+    pub(super) fn relocate_dynamic_system(messages: &mut Vec<serde_json::Value>, dynamic_text: &str) {
+        if !dynamic_text.is_empty() {
+            match messages
+                .iter()
+                .rposition(|m| m["role"].as_str() == Some("user"))
+            {
+                Some(idx) => Self::append_text_block(&mut messages[idx], dynamic_text),
+                None => messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": dynamic_text}],
+                })),
+            }
+        }
+        if messages.len() >= 2 {
+            let idx = messages.len() - 2;
+            Self::mark_last_block_cached(&mut messages[idx]);
+        }
+    }
+
+    /// 向 Anthropic 消息追加一个 text content block（字符串 content 自动升级为数组）。
+    fn append_text_block(message: &mut serde_json::Value, text: &str) {
+        let content = message["content"].take();
+        message["content"] = match content {
+            serde_json::Value::String(s) => serde_json::json!([
+                {"type": "text", "text": s},
+                {"type": "text", "text": text},
+            ]),
+            serde_json::Value::Array(mut arr) => {
+                arr.push(serde_json::json!({"type": "text", "text": text}));
+                serde_json::Value::Array(arr)
+            }
+            _ => serde_json::json!([{"type": "text", "text": text}]),
+        };
+    }
+
+    /// 在消息的最后一个 content block 上标记 ephemeral 缓存断点（字符串 content
+    /// 自动升级为单元素数组）。
+    fn mark_last_block_cached(message: &mut serde_json::Value) {
+        let content = message["content"].take();
+        message["content"] = match content {
+            serde_json::Value::String(s) => serde_json::json!([{
+                "type": "text",
+                "text": s,
+                "cache_control": {"type": "ephemeral"},
+            }]),
+            serde_json::Value::Array(mut arr) => {
+                if let Some(last) = arr.last_mut() {
+                    if last.get("cache_control").is_none() {
+                        last["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                    }
+                }
+                serde_json::Value::Array(arr)
+            }
+            other => other,
+        };
+    }
+
+    /// 将通用消息格式转换为 Anthropic API 格式
+    ///
+    /// Anthropic API 的消息格式与 OpenAI 不同：
+    /// - system 消息需要从 messages 中提取，放入请求体的 system 字段
+    /// - assistant 消息包含 tool_calls 时，需要使用 content blocks 数组格式
+    /// - tool 角色消息需要转换为 user 角色的 tool_result 格式
+    /// - 连续的 tool 消息需要合并到同一个 user 消息中
+    pub(super) fn convert_messages(&self, messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+        let mut result = Vec::new();
+        for m in messages {
+            match m.role.as_str() {
+                "system" => {
+                    result.push(serde_json::json!({
+                        "role": "system",
+                        "content": serde_json::to_value(&m.content).unwrap_or(serde_json::Value::Null),
+                    }));
+                }
+                "user" => {
+                    // 检查内容是否包含多模态块（图像等）
+                    let content_value = match &m.content {
+                        MessageContent::Blocks(blocks) => {
+                            let has_image = blocks
+                                .iter()
+                                .any(|b| matches!(b, ContentBlock::Image { .. }));
+                            if has_image && self.supports_images() {
+                                // 转换为 OpenAI 多模态格式
+                                let parts: Vec<serde_json::Value> = blocks.iter().filter_map(|block| {
+                                    match block {
+                                        ContentBlock::Text { text } => {
+                                            Some(serde_json::json!({"type": "text", "text": text}))
+                                        }
+                                        ContentBlock::Image { source } => {
+                                            match source {
+                                                ImageSource::Base64 { media_type, data } => {
+                                                    Some(serde_json::json!({
+                                                        "type": "image_url",
+                                                        "image_url": {
+                                                            "url": format!("data:{};base64,{}", media_type, data)
+                                                        }
+                                                    }))
+                                                }
+                                                ImageSource::Url { url } => {
+                                                    Some(serde_json::json!({
+                                                        "type": "image_url",
+                                                        "image_url": {"url": url}
+                                                    }))
+                                                }
+                                            }
+                                        }
+                                        _ => None,
+                                    }
+                                }).collect();
+                                serde_json::Value::Array(parts)
+                            } else {
+                                serde_json::to_value(&m.content).unwrap_or(serde_json::Value::Null)
+                            }
+                        }
+                        _ => serde_json::to_value(&m.content).unwrap_or(serde_json::Value::Null),
+                    };
+                    result.push(serde_json::json!({
+                        "role": "user",
+                        "content": content_value,
+                    }));
+                }
+                "assistant" => {
+                    if let Some(tool_calls) = &m.tool_calls {
+                        // 有工具调用时，使用 content blocks 数组格式
+                        let mut content_blocks = Vec::new();
+                        // 保留文本内容
+                        if !m.content.is_empty() {
+                            content_blocks.push(serde_json::json!({
+                                "type": "text",
+                                "text": m.content.as_text(),
+                            }));
+                        }
+                        // 添加 tool_use 块
+                        for tc in tool_calls {
+                            let input: serde_json::Value =
+                                serde_json::from_str(&tc.function.arguments)
+                                    .unwrap_or(serde_json::Value::Null);
+                            content_blocks.push(serde_json::json!({
+                                "type": "tool_use",
+                                "id": tc.id,
+                                "name": tc.function.name,
+                                "input": input,
+                            }));
+                        }
+                        result.push(serde_json::json!({
+                            "role": "assistant",
+                            "content": content_blocks,
+                        }));
+                    } else {
+                        // 无工具调用时，使用字符串格式
+                        result.push(serde_json::json!({
+                            "role": "assistant",
+                            "content": m.content.as_text(),
+                        }));
+                    }
+                }
+                "tool" => {
+                    // 转换为 Anthropic 的 tool_result 格式
+                    let tool_result_block = serde_json::json!({
+                        "type": "tool_result",
+                        "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
+                        "content": m.content.as_text(),
+                    });
+
+                    // 检查前一条消息是否也是 tool 转换的 user 消息，如果是则合并
+                    if let Some(last) = result.last_mut() {
+                        if last["role"].as_str() == Some("user") && last["content"].is_array() {
+                            if let Some(arr) = last["content"].as_array() {
+                                if arr
+                                    .iter()
+                                    .any(|b| b["type"].as_str() == Some("tool_result"))
+                                {
+                                    if let Some(arr_mut) = last["content"].as_array_mut() {
+                                        arr_mut.push(tool_result_block);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 新建 user 消息
+                    result.push(serde_json::json!({
+                        "role": "user",
+                        "content": [tool_result_block],
+                    }));
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+}
+
+#[async_trait]
+impl ModelProvider for AnthropicProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        let url = format!("{}/messages", self.config.base_url);
+
+        // 使用 convert_messages 转换消息格式
+        let mut messages = self.convert_messages(&request.messages);
+
+        // 提取 system 消息，输出为 blocks 数组（支持 prompt caching）。
+        // Tier1 静态前缀、Tier2 半动态中段各是一个 ephemeral 断点；
+        // Tier3 动态后缀（sinocode_dynamic 标记）不进 system 字段，重定位到
+        // 当轮最后一条 user 消息——否则逐轮变化的它会让 tools 断点失效。
+        let (system_blocks, dynamic_text) = Self::build_anthropic_system_blocks(&request.messages);
+        // R-v1.0.384：仅移除头部连续 system；历史中部 system 降级为原位 user。
+        Self::hoist_leading_system_messages(&mut messages);
+        Self::relocate_dynamic_system(&mut messages, &dynamic_text);
+
+        // 构建 Anthropic 请求体
+        let mut body = serde_json::json!({
+            "model": request.model,
+            "max_tokens": request.max_tokens.unwrap_or(4096),
+            "messages": messages,
+        });
+
+        if !system_blocks.is_empty() {
+            // 使用数组格式以支持 cache_control，降低延迟和成本
+            body["system"] = serde_json::json!(system_blocks);
+        }
+
+        // R1.3f: 仅在 tools 非空时设置，避免发送 "tools": [] 导致 Anthropic 400 错误
+        if let Some(ref tools) = request.tools {
+            if !tools.is_empty() {
+                body["tools"] = serde_json::json!(Self::convert_tools(tools));
+            }
+        }
+
+        // R1.3g: Anthropic 扩展思考启用时 temperature 必须为 1.0，否则 API 返回 400
+        let thinking_enabled = request
+            .extended_thinking
+            .as_ref()
+            .map(|c| c.enabled)
+            .unwrap_or(false);
+
+        if thinking_enabled {
+            // thinking 启用时强制 temperature=1.0（Anthropic API 要求）
+            body["temperature"] = serde_json::json!(1.0);
+        } else if let Some(temperature) = request.temperature {
+            body["temperature"] = serde_json::json!(round_temperature(temperature));
+        }
+
+        // 如果启用了扩展思考，添加 thinking 参数
+        if let Some(ref thinking_config) = request.extended_thinking {
+            if thinking_config.enabled {
+                let budget = thinking_config.budget_tokens.unwrap_or_else(|| {
+                    crate::types::ExtendedThinkingConfig::default_budget_for_level(
+                        &thinking_config.effort_level,
+                    )
+                });
+                body["thinking"] = serde_json::json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                });
+            }
+        }
+
+        tracing::debug!(
+            "Anthropic API 请求: {} ({} 条消息)",
+            request.model,
+            request.messages.len()
+        );
+
+        let response = request_with_retry(
+            &self.client,
+            self.client.post(&url).json(&body),
+            DEFAULT_MAX_RETRIES,
+            request.cancel_token.as_ref(),
+        )
+        .await?;
+
+        // 解析 Anthropic 响应并转换为统一格式
+        // R16-DEEP-043: 为 body 读取添加超时，防止慢速滴注响应体导致挂起
+        let anthropic_response: serde_json::Value = tokio::time::timeout(
+            std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+            response.json(),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
+        })?
+        .map_err(ModelError::HttpError)?;
+
+        // 提取思考内容（如果存在 thinking 块）
+        let thinking_block = anthropic_response["content"].as_array().and_then(|arr| {
+            arr.iter().find_map(|block| {
+                if block["type"] == "thinking" {
+                    Some(crate::types::ThinkingBlock {
+                        thinking: block["thinking"].as_str().unwrap_or("").to_string(),
+                        token_count: None,
+                    })
+                } else {
+                    None
+                }
+            })
+        });
+
+        let content = anthropic_response["content"]
+            .as_array()
+            .and_then(|arr| {
+                let texts: Vec<String> = arr
+                    .iter()
+                    .filter_map(|block| {
+                        if block["type"] == "text" {
+                            block["text"].as_str().map(|s| s.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if texts.is_empty() {
+                    None
+                } else {
+                    Some(texts.join("\n\n"))
+                }
+            })
+            .unwrap_or_default();
+
+        // 提取 tool_use 类型的 content block，转换为 ToolCall 列表
+        let tool_calls: Vec<crate::types::ToolCall> = anthropic_response["content"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|block| block["type"] == "tool_use")
+                    .map(|block| crate::types::ToolCall {
+                        id: block["id"].as_str().unwrap_or("").to_string(),
+                        call_type: "function".to_string(),
+                        function: crate::types::FunctionCall {
+                            name: block["name"].as_str().unwrap_or("").to_string(),
+                            arguments: serde_json::to_string(&block["input"])
+                                .unwrap_or_else(|_| "{}".to_string()),
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let usage = anthropic_response["usage"].clone();
+        let response_id = anthropic_response["id"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string();
+
+        // 构建 assistant 消息：如果有 tool_calls 则附带
+        let assistant_message = if tool_calls.is_empty() {
+            ChatMessage::assistant(content)
+        } else {
+            ChatMessage::assistant_with_tools(content, tool_calls)
+        };
+
+        Ok(ChatResponse {
+            id: response_id,
+            model: request.model,
+            choices: vec![Choice {
+                index: 0,
+                message: assistant_message,
+                // R1.3d: 将 Anthropic 的 stop_reason 映射到 OpenAI 统一格式
+                // 下游 agent.rs 检查 "length"/"content_filter"/"tool_calls" 触发续写或工具调用
+                finish_reason: map_anthropic_finish_reason(
+                    anthropic_response["stop_reason"].as_str(),
+                ),
+            }],
+            usage: Usage {
+                prompt_tokens: token_u32(Some(&usage), "input_tokens"),
+                completion_tokens: token_u32(Some(&usage), "output_tokens"),
+                total_tokens: saturating_u32(
+                    usage["input_tokens"].as_u64().unwrap_or(0)
+                        + usage["output_tokens"].as_u64().unwrap_or(0),
+                ),
+                cache_read_input_tokens: token_u32(Some(&usage), "cache_read_input_tokens"),
+                cache_creation_input_tokens: token_u32(Some(&usage), "cache_creation_input_tokens"),
+            },
+            thinking: thinking_block,
+        })
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Anthropic
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        &self.config
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let url = format!("{}/messages", self.config.base_url);
+
+        // 转换消息格式
+        let mut messages = self.convert_messages(&request.messages);
+
+        // 提取 system 消息，输出为 blocks 数组（支持 prompt caching）。
+        // 同 chat()：Tier1/Tier2 稳定块带 ephemeral 断点；Tier3 动态后缀
+        // （sinocode_dynamic 标记）重定位到最后一条 user 消息；倒数第二条
+        // 消息放置覆盖对话历史的第 4 断点。
+        let (system_blocks, dynamic_text) = Self::build_anthropic_system_blocks(&request.messages);
+        // R-v1.0.384：仅移除头部连续 system；历史中部 system 降级为原位 user。
+        Self::hoist_leading_system_messages(&mut messages);
+        Self::relocate_dynamic_system(&mut messages, &dynamic_text);
+
+        // 构建请求体
+        let mut body = serde_json::json!({
+            "model": request.model,
+            "messages": messages,
+            "stream": true,
+            "max_tokens": request.max_tokens.unwrap_or(4096),
+        });
+
+        if !system_blocks.is_empty() {
+            // 使用数组格式以支持 cache_control，降低延迟和成本
+            body["system"] = serde_json::json!(system_blocks);
+        }
+
+        if let Some(ref tools) = request.tools {
+            if !tools.is_empty() {
+                body["tools"] = serde_json::json!(Self::convert_tools(tools));
+            }
+        }
+
+        // R3.3a: Anthropic 扩展思考启用时 temperature 必须为 1.0，否则 API 返回 400
+        // （与 chat() 方法保持一致，修复 R1.3g 回归）
+        let thinking_enabled = request
+            .extended_thinking
+            .as_ref()
+            .map(|c| c.enabled)
+            .unwrap_or(false);
+
+        if thinking_enabled {
+            body["temperature"] = serde_json::json!(1.0);
+        } else if let Some(temperature) = request.temperature {
+            body["temperature"] = serde_json::json!(round_temperature(temperature));
+        }
+
+        // 扩展思考
+        if let Some(ref thinking_config) = request.extended_thinking {
+            if thinking_config.enabled {
+                let budget = thinking_config.budget_tokens.unwrap_or_else(|| {
+                    ExtendedThinkingConfig::default_budget_for_level(&thinking_config.effort_level)
+                });
+                body["thinking"] = serde_json::json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                });
+            }
+        }
+
+        tracing::debug!(
+            "Anthropic 流式 API 请求: {} ({} 条消息)",
+            request.model,
+            request.messages.len()
+        );
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
+            request_with_retry(
+                &self.client,
+                self.client.post(&url).json(&body),
+                DEFAULT_MAX_RETRIES,
+                request.cancel_token.as_ref(),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!("流式推理超时（{}秒）", STREAM_TIMEOUT_SECS))
+        })??;
+
+        // 使用带行缓冲的 SSE 流解析器
+        let byte_stream = response.bytes_stream().boxed();
+        let sse_stream = AnthropicSseStream::new(byte_stream);
+
+        Ok(Box::new(sse_stream))
+    }
+}
+
+// =============================================================================
+// Anthropic SSE 流解析器（带行缓冲）
+// =============================================================================
+
+/// Anthropic SSE 流解析器，带行缓冲
+///
+/// 解析 Anthropic 的 SSE 事件格式，支持以下事件类型：
+/// - `message_start` → 初始化消息（提取 id 和 model）
+/// - `content_block_start` → 新内容块开始（tool_use 块产生 ToolCallDelta）
+/// - `content_block_delta` → 内容增量（text_delta / input_json_delta / thinking_delta）
+/// - `content_block_stop` → 内容块结束
+/// - `message_delta` → 消息级增量（stop_reason）
+/// - `message_stop` → 消息结束
+pub struct AnthropicSseStream {
+    /// 底层字节流
+    stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    /// 行缓冲区
+    buffer: String,
+    /// 消息 ID（从 message_start 事件中提取）
+    message_id: String,
+    /// 模型名称（从 message_start 事件中提取）
+    model: String,
+    /// 输入 Token 数（从 message_start 事件的 usage 中提取）
+    input_tokens: u32,
+    /// 缓存读取 Token 数（R9-IMPROVE-003: 从 message_start 事件的 usage 中提取）
+    ///
+    /// Anthropic SSE 规范：`cache_read_input_tokens` 和 `cache_creation_input_tokens`
+    /// 位于 `message_start` 事件的 `message.usage` 中，而非 `message_delta` 事件。
+    /// 此前代码在 `message_delta` 中提取这两个字段，导致 Prompt Caching 统计永远为 0。
+    cache_read_input_tokens: u32,
+    /// 缓存创建 Token 数（同上，从 message_start 事件提取）
+    cache_creation_input_tokens: u32,
+    /// 是否完成
+    done: bool,
+}
+
+impl AnthropicSseStream {
+    /// 创建新的 Anthropic SSE 流解析器
+    pub fn new(stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>) -> Self {
+        Self {
+            stream,
+            buffer: String::new(),
+            message_id: String::new(),
+            model: String::new(),
+            input_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            done: false,
+        }
+    }
+
+    /// 解析 Anthropic SSE 事件并转换为 ChatStreamChunk
+    fn parse_event(
+        &mut self,
+        event_type: &str,
+        data: &str,
+    ) -> Option<ModelResult<ChatStreamChunk>> {
+        let parsed: serde_json::Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(Err(ModelError::ParseError(format!(
+                    "解析 Anthropic SSE 事件失败: {}",
+                    e
+                ))))
+            }
+        };
+
+        match event_type {
+            "message_start" => {
+                // 提取消息 ID 和模型名称
+                if let Some(msg) = parsed["message"].as_object() {
+                    self.message_id = msg["id"].as_str().unwrap_or("").to_string();
+                    self.model = msg["model"].as_str().unwrap_or("").to_string();
+                    // 提取 input_tokens（Anthropic 在 message_start 中提供）
+                    self.input_tokens = token_u32(Some(&msg["usage"]), "input_tokens");
+                    // R9-IMPROVE-003 (MODELS-006): cache_read_input_tokens 和
+                    // cache_creation_input_tokens 位于 message_start 事件的 usage 中
+                    // （Anthropic SSE 规范），而非 message_delta 事件。此前在 message_delta
+                    // 中提取导致 Prompt Caching 统计永远为 0，成本分析/缓存命中率监控全部错误。
+                    self.cache_read_input_tokens =
+                        token_u32(Some(&msg["usage"]), "cache_read_input_tokens");
+                    self.cache_creation_input_tokens =
+                        token_u32(Some(&msg["usage"]), "cache_creation_input_tokens");
+                }
+                // message_start 不产生输出块
+                None
+            }
+            "content_block_start" => {
+                let index = saturating_u32(parsed["index"].as_u64().unwrap_or(0));
+                let block_type = parsed["content_block"]["type"].as_str().unwrap_or("");
+
+                match block_type {
+                    "tool_use" => {
+                        let id = parsed["content_block"]["id"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        let name = parsed["content_block"]["name"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        Some(Ok(ChatStreamChunk {
+                            id: self.message_id.clone(),
+                            model: self.model.clone(),
+                            choices: vec![StreamChoice {
+                                index: 0,
+                                delta: DeltaMessage {
+                                    content: None,
+                                    tool_calls: Some(vec![ToolCallDelta {
+                                        index,
+                                        id: Some(id),
+                                        name: Some(name),
+                                        arguments: None,
+                                    }]),
+                                    thinking: None,
+                                    reasoning_content: None,
+                                },
+                                finish_reason: None,
+                            }],
+                            usage: None,
+                        }))
+                    }
+                    // thinking 和 text 块的开始不需要输出
+                    _ => None,
+                }
+            }
+            "content_block_delta" => {
+                let index = saturating_u32(parsed["index"].as_u64().unwrap_or(0));
+                let delta_type = parsed["delta"]["type"].as_str().unwrap_or("");
+
+                match delta_type {
+                    "text_delta" => {
+                        let text = parsed["delta"]["text"].as_str().unwrap_or("").to_string();
+                        Some(Ok(ChatStreamChunk {
+                            id: self.message_id.clone(),
+                            model: self.model.clone(),
+                            choices: vec![StreamChoice {
+                                index: 0,
+                                delta: DeltaMessage {
+                                    content: Some(text),
+                                    tool_calls: None,
+                                    thinking: None,
+                                    reasoning_content: None,
+                                },
+                                finish_reason: None,
+                            }],
+                            usage: None,
+                        }))
+                    }
+                    "input_json_delta" => {
+                        let partial_json = parsed["delta"]["partial_json"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        Some(Ok(ChatStreamChunk {
+                            id: self.message_id.clone(),
+                            model: self.model.clone(),
+                            choices: vec![StreamChoice {
+                                index: 0,
+                                delta: DeltaMessage {
+                                    content: None,
+                                    tool_calls: Some(vec![ToolCallDelta {
+                                        index,
+                                        id: None,
+                                        name: None,
+                                        arguments: Some(partial_json),
+                                    }]),
+                                    thinking: None,
+                                    reasoning_content: None,
+                                },
+                                finish_reason: None,
+                            }],
+                            usage: None,
+                        }))
+                    }
+                    "thinking_delta" => {
+                        let thinking = parsed["delta"]["thinking"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        Some(Ok(ChatStreamChunk {
+                            id: self.message_id.clone(),
+                            model: self.model.clone(),
+                            choices: vec![StreamChoice {
+                                index: 0,
+                                delta: DeltaMessage {
+                                    content: None,
+                                    tool_calls: None,
+                                    thinking: Some(thinking),
+                                    reasoning_content: None,
+                                },
+                                finish_reason: None,
+                            }],
+                            usage: None,
+                        }))
+                    }
+                    _ => None,
+                }
+            }
+            "message_delta" => {
+                // R1.3d: 流式响应同样映射 stop_reason 到 OpenAI 格式
+                let stop_reason =
+                    map_anthropic_finish_reason(parsed["delta"]["stop_reason"].as_str());
+
+                // 从 message_delta 中提取 usage 信息
+                let usage = if parsed["usage"].is_object() {
+                    let output_tokens = token_u32(Some(&parsed["usage"]), "output_tokens");
+                    let input_tokens = self.input_tokens;
+                    // R9-IMPROVE-003 (MODELS-006): cache_read/creation_input_tokens
+                    // 在 message_delta 事件中不存在（Anthropic SSE 规范），使用从
+                    // message_start 事件中提取并存储的值。
+                    Some(Usage {
+                        prompt_tokens: input_tokens,
+                        completion_tokens: output_tokens,
+                        total_tokens: input_tokens.saturating_add(output_tokens),
+                        cache_read_input_tokens: self.cache_read_input_tokens,
+                        cache_creation_input_tokens: self.cache_creation_input_tokens,
+                    })
+                } else {
+                    None
+                };
+
+                Some(Ok(ChatStreamChunk {
+                    id: self.message_id.clone(),
+                    model: self.model.clone(),
+                    choices: vec![StreamChoice {
+                        index: 0,
+                        delta: DeltaMessage {
+                            content: None,
+                            tool_calls: None,
+                            thinking: None,
+                            reasoning_content: None,
+                        },
+                        finish_reason: Some(stop_reason),
+                    }],
+                    usage,
+                }))
+            }
+            "content_block_stop" | "message_stop" => {
+                // 这些事件不需要输出
+                None
+            }
+            "error" => {
+                // Anthropic SSE 错误事件，提取错误信息并返回
+                let error_msg = parsed
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("未知 SSE 错误");
+                tracing::error!("Anthropic SSE 错误事件: {}", error_msg);
+                Some(Err(ModelError::ApiError(format!(
+                    "Anthropic SSE 错误: {}",
+                    error_msg
+                ))))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Stream for AnthropicSseStream {
+    type Item = ModelResult<ChatStreamChunk>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        // R7-FIX-004: 限制单次 poll 的迭代次数，防止调度器饥饿
+        let mut iterations = 0usize;
+
+        loop {
+            if this.done {
+                return Poll::Ready(None);
+            }
+
+            // 尝试从缓冲区提取完整的 SSE 事件
+            if let Some(event_text) = extract_sse_event(&mut this.buffer) {
+                iterations += 1;
+                if iterations >= SSE_MAX_ITEMS_PER_POLL {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                // 解析 SSE 事件中的 event 和 data 行
+                let mut event_type = "";
+                let mut data = "";
+
+                for line in event_text.lines() {
+                    if let Some(et) = line.strip_prefix("event: ") {
+                        event_type = et.trim();
+                    } else if let Some(d) = line.strip_prefix("data: ") {
+                        data = d.trim();
+                    }
+                }
+
+                if !data.is_empty() {
+                    if let Some(result) = this.parse_event(event_type, data) {
+                        return Poll::Ready(Some(result));
+                    }
+                    // 事件不产生输出，继续提取下一个事件
+                    continue;
+                }
+
+                // 没有有效数据，继续提取下一个事件
+                continue;
+            }
+
+            // 缓冲区中没有完整事件，从底层流读取更多数据
+            match this.stream.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    // R4-BUG-011 修复：缓冲区上限保护，避免无 \n\n 分隔符时 OOM
+                    if this.buffer.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(ModelError::ParseError(format!(
+                            "SSE 缓冲区超过上限 ({} bytes)，上游数据格式异常（缺少事件分隔符）",
+                            SSE_MAX_BUFFER_SIZE
+                        )))));
+                    }
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    // 统一换行符，简化后续解析
+                    this.buffer.push_str(&text.replace("\r\n", "\n"));
+                    continue;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Some(Err(ModelError::HttpError(e))));
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => {
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}

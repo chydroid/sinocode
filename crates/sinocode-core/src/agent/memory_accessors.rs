@@ -1,0 +1,600 @@
+// =============================================================================
+// SinoCode Core - Agent Loop: 记忆与访问器
+// =============================================================================
+
+use super::*;
+
+impl AgentLoop {
+
+    /// 设置长期记忆管理器
+    pub fn set_memory(&mut self, memory: MemoryManager) {
+        info!(
+            "Agent Loop 已设置长期记忆管理器, 路径: {:?}",
+            memory.memory_file_path()
+        );
+        self.memory = Some(memory);
+    }
+
+    /// 设置持久化记忆存储（用于自动注入相关记忆到上下文）
+    pub fn set_persistent_memory(
+        &mut self,
+        store: Arc<tokio::sync::RwLock<crate::persistent_memory::PersistentMemoryStore>>,
+    ) {
+        self.persistent_memory = Some(store);
+    }
+
+    /// 设置持久记忆参数（宿主从 config `[memory]` 读取后注入）
+    ///
+    /// - `auto_capture`：任务正常完成后自动沉淀现成摘要为 Decision 记忆；
+    /// - `recall_budget_chars`：检索注入字符预算（夹到 100..=20000）。
+    pub fn set_memory_settings(&mut self, auto_capture: bool, recall_budget_chars: usize) {
+        self.memory_auto_capture = auto_capture;
+        self.memory_recall_budget = recall_budget_chars.clamp(100, 20_000);
+    }
+
+    /// 注入会话级插件按需 MCP 连接中枢（GUI/CLI/server 宿主在会话开始时调用）
+    pub fn set_on_demand_hub(&mut self, hub: Arc<crate::on_demand_mcp::OnDemandMcpHub>) {
+        self.on_demand_hub = Some(hub);
+    }
+
+    /// 会话结束/切换：注销并断开本会话懒连接的全部插件 MCP 服务器
+    pub async fn deactivate_on_demand_mcp(&self) {
+        if let Some(hub) = self.on_demand_hub.as_ref() {
+            hub.deactivate_all(self.executor.registry()).await;
+        }
+    }
+
+    /// 持久记忆自动检索：搜索与用户查询相关的记忆，返回待折叠进当轮 user 消息的文本
+    ///
+    /// Bug High 修复：此前仅在 `run` 方法中注入，`run_single`（批量任务、子代理使用）
+    /// 缺失此逻辑，导致记忆上下文在非交互场景下丢失。抽取为辅助方法保证两条路径一致。
+    ///
+    /// R-v1.0.384（缓存修复）：不再作为独立 system 消息 push 到历史中。旧做法有两个
+    /// 致命问题：
+    /// 1. 首轮它位于 user 消息之前，会被 step_build_prompt 的 leading-system drain
+    ///    直接删除（模型根本看不到）；
+    /// 2. 后续轮次它残留在对话历史中部，发送层会把【所有】system 消息提升进各
+    ///    provider 的系统字段——每轮检索结果随用户查询变化且位于 tools/历史之前，
+    ///    逐轮击穿 tools 与历史前缀缓存；Anthropic 路径还会因每个 system 块都带
+    ///    cache_control 而超过 4 断点上限触发 400。
+    ///
+    /// 正确做法：检索内容是"本轮用户输入的附加上下文（RAG）"，折叠进当轮 user
+    /// 消息文本——一旦形成即字节固定，处于可滚动命中的历史缓存区。
+    pub async fn retrieve_persistent_memory(&mut self, user_message: &str) -> Option<String> {
+        let store = self.persistent_memory.as_ref()?;
+        // 仅使用读锁，并在同步查询完成后立即释放，避免长时间持有写锁阻塞其他任务
+        let memory_context = {
+            let guard = store.read().await;
+            guard.inject_context_budgeted(user_message, 5, self.memory_recall_budget)
+        };
+        match memory_context {
+            Ok(memory_context) if !memory_context.is_empty() => {
+                info!(
+                    "持久记忆自动检索: {}",
+                    memory_context.lines().next().unwrap_or("")
+                );
+                Some(memory_context)
+            }
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!("持久记忆检索失败: {}", e);
+                None
+            }
+        }
+    }
+
+    /// 任务正常完成收尾时的自动沉淀（config memory.auto_capture）。
+    ///
+    /// 只复用现成的最终回复摘要，绝不额外触发 LLM；失败仅 warn 不阻断收尾。
+    /// `had_tool_calls` 用于区分"真正执行了任务"与纯闲聊问答，避免把闲聊沉淀为决策。
+    pub(super) async fn auto_capture_if_enabled(&self, summary: &str, had_tool_calls: bool) {
+        if !self.memory_auto_capture || !had_tool_calls {
+            return;
+        }
+        let Some(store) = self.persistent_memory.as_ref() else {
+            return;
+        };
+        let summary = summary.to_string();
+        let guard = store.read().await;
+        match guard.auto_capture_decision(&summary) {
+            Ok(true) => info!("任务摘要已自动沉淀到持久记忆"),
+            Ok(false) => {}
+            Err(e) => warn!("任务摘要自动沉淀失败（不影响任务结果）: {}", e),
+        }
+    }
+
+    /// 执行 `memory_search` 工具：检索跨会话持久化记忆（只读）。
+    ///
+    /// v1.0.448：让模型能**主动**检索长期记忆（此前只能靠每轮按用户消息的
+    /// FTS5 自动注入）。检索复用 [`PersistentMemoryStore::search`]：FTS5 全文
+    /// + 中文 LIKE 兜底。持久化记忆未接入（如 CLI 未设置）时返回可读说明。
+    pub(super) async fn execute_memory_search_tool(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<sinocode_tools::types::ToolExecutionResult, sinocode_tools::error::ToolError> {
+        use sinocode_tools::error::ToolError;
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if query.is_empty() {
+            return Err(ToolError::InvalidArguments {
+                tool: "memory_search".to_string(),
+                message: "缺少必需参数 query（检索关键词）".to_string(),
+            });
+        }
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10)
+            .clamp(1, 50) as usize;
+
+        let Some(store) = self.persistent_memory.as_ref() else {
+            return Ok(sinocode_tools::types::ToolExecutionResult::success(
+                "memory_search",
+                "持久化记忆未启用（当前会话未接入记忆存储），无法检索。",
+            ));
+        };
+        // 只读锁 + 同步查询完成后立即释放（对齐 retrieve_persistent_memory）
+        let results = {
+            let guard = store.read().await;
+            guard.search(&query, limit)
+        };
+        match results {
+            Ok(rs) if rs.is_empty() => Ok(sinocode_tools::types::ToolExecutionResult::success(
+                "memory_search",
+                format!("未检索到与「{}」相关的持久化记忆。", query),
+            )),
+            Ok(rs) => {
+                let mut out = format!("检索到 {} 条与「{}」相关的记忆：\n", rs.len(), query);
+                for r in rs {
+                    out.push_str(&format!(
+                        "\n- [{}] {}\n  {}\n",
+                        r.entry.category.as_str(),
+                        r.entry.title,
+                        r.entry.content.replace('\n', "\n  ")
+                    ));
+                }
+                Ok(sinocode_tools::types::ToolExecutionResult::success(
+                    "memory_search",
+                    out,
+                ))
+            }
+            Err(e) => Ok(sinocode_tools::types::ToolExecutionResult::failure(
+                "memory_search",
+                format!("检索持久化记忆失败: {}", e),
+            )),
+        }
+    }
+
+    /// 执行 `memory_save` 工具：写入一条跨会话持久化记忆（一事一条）。
+    ///
+    /// v1.0.448：补齐「模型无法写入持久化记忆」的缺口。与
+    /// `auto_capture_if_enabled`（任务结束自动沉淀）互补 —— 前者由模型在
+    /// 用户明确要求或陈述稳定约定/决策时主动调用。
+    pub(super) async fn execute_memory_save_tool(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<sinocode_tools::types::ToolExecutionResult, sinocode_tools::error::ToolError> {
+        use crate::persistent_memory::{MemoryCategory, MemoryEntry};
+        use sinocode_tools::error::ToolError;
+
+        let content = args
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            return Err(ToolError::InvalidArguments {
+                tool: "memory_save".to_string(),
+                message: "缺少必需参数 content（记忆正文）".to_string(),
+            });
+        }
+        let title = args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                content
+                    .lines()
+                    .next()
+                    .unwrap_or("记忆")
+                    .chars()
+                    .take(60)
+                    .collect()
+            });
+        let category = args
+            .get("category")
+            .and_then(|v| v.as_str())
+            .and_then(MemoryCategory::parse_str)
+            .unwrap_or(MemoryCategory::Note);
+        let tags: Vec<String> = args
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let Some(store) = self.persistent_memory.as_ref() else {
+            return Ok(sinocode_tools::types::ToolExecutionResult::success(
+                "memory_save",
+                "持久化记忆未启用（当前会话未接入记忆存储），未保存。",
+            ));
+        };
+        let entry = MemoryEntry {
+            id: String::new(),
+            category,
+            title,
+            content,
+            task_id: None,
+            tags,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            reference_count: 0,
+        };
+        // `add` 接收 &self（内部 Mutex），仅需读锁即可
+        let result = {
+            let guard = store.read().await;
+            guard.add(entry)
+        };
+        match result {
+            Ok(saved) => Ok(sinocode_tools::types::ToolExecutionResult::success(
+                "memory_save",
+                format!(
+                    "已保存记忆 [{}]：{}（id={}）",
+                    saved.category.as_str(),
+                    saved.title,
+                    saved.id
+                ),
+            )),
+            Err(e) => Ok(sinocode_tools::types::ToolExecutionResult::failure(
+                "memory_save",
+                format!("保存记忆失败: {}", e),
+            )),
+        }
+    }
+
+    /// 把检索到的上下文（持久记忆）折叠进当轮用户输入文本。
+    /// 作为 user 消息的前缀块发送，不产生独立 system 消息（见 retrieve_persistent_memory）。
+    pub(super) fn fold_retrieved_context(user_text: &str, contexts: &[String]) -> String {
+        let blocks: Vec<&String> = contexts.iter().filter(|c| !c.trim().is_empty()).collect();
+        if blocks.is_empty() {
+            return user_text.to_string();
+        }
+        let mut merged = String::new();
+        for (i, c) in blocks.iter().enumerate() {
+            if i > 0 {
+                merged.push_str("\n\n");
+            }
+            merged.push_str(c.trim());
+        }
+        format!(
+            "<retrieved_context>\n{}\n</retrieved_context>\n\n{}",
+            merged, user_text
+        )
+    }
+
+    /// 获取长期记忆管理器引用
+    pub fn memory(&self) -> Option<&MemoryManager> {
+        self.memory.as_ref()
+    }
+
+    /// 设置流式规则引擎（TTSR）
+    pub fn set_stream_rules(&mut self, rules: crate::stream_rules::StreamRuleEngine) {
+        info!("Agent Loop 已设置流式规则引擎，共 {} 条规则", rules.len());
+        self.stream_rules = rules;
+    }
+
+    /// 获取流式规则引擎引用
+    pub fn stream_rules(&self) -> &crate::stream_rules::StreamRuleEngine {
+        &self.stream_rules
+    }
+
+    /// 获取流式规则引擎可变引用
+    pub fn stream_rules_mut(&mut self) -> &mut crate::stream_rules::StreamRuleEngine {
+        &mut self.stream_rules
+    }
+
+    /// 设置项目根目录
+    ///
+    /// 用于 Plan Mode 生成计划文件时确定保存路径，
+    /// 同时更新 PromptBuilder 的项目目录以支持技术栈检测。
+    /// 同时尝试从 `.sinocode/task_tree.md` 加载持久化的任务树。
+    pub fn set_project_root(&mut self, root: PathBuf) {
+        self.context.builder_mut().set_project_dir(root.clone());
+        // 尝试加载持久化的任务树
+        match crate::task_tree::TaskTree::load_from_disk_sync(&root) {
+            Ok(loaded) if loaded.total_count() > 0 => {
+                info!("已加载持久化任务树: {}", loaded.progress_summary());
+                self.task_tree = loaded;
+            }
+            Ok(_) => {
+                // 空树，无任务可恢复
+            }
+            Err(e) => {
+                warn!("加载任务树失败: {}", e);
+            }
+        }
+
+        // 加载项目指令文件（AGENTS.md / SINOCODE.md / CLAUDE.md）并注入上下文
+        // 对标 Claude Code 和 Codex 的 AGENTS.md 自动注入机制
+        if let Some(instructions) = crate::context::load_project_instructions(&root) {
+            if let Err(e) = self
+                .context
+                .builder_mut()
+                .add_project_instructions(instructions.clone())
+            {
+                warn!("项目指令注入失败（超出预算）: {}", e);
+            } else {
+                info!("已加载项目指令: {} 字符", instructions.len());
+            }
+        }
+
+        // 注入宿主扩展贡献的动态上下文资源（差距 F：dynamic resources 落地）
+        // 扫描 .sinocode/extensions / .claude/extensions 的 extension.json，渲染其
+        // Text/File/Glob 资源并作为系统提示块注入，实现"加扩展即注入上下文"。
+        if let Some(dynamic) = Self::render_extension_dynamic_resources(&root) {
+            match self
+                .context
+                .builder_mut()
+                .add_system_prompt(dynamic.clone())
+            {
+                Ok(()) => info!("已注入扩展动态上下文资源: {} 字符", dynamic.len()),
+                Err(e) => warn!("扩展动态上下文资源注入失败（超出预算）: {}", e),
+            }
+        }
+
+        self.project_root = root;
+
+        // v1.0.388：CodeGraph 相关的索引/repo map/自动同步空桩已整体移除。
+        // v1.0.455：曾短暂恢复过「会话启动时生成静态目录树注入 Tier2」，已撤回——
+        // set_project_root 在 GUI 位于 send_message 内、**每条用户消息都会执行**，
+        // 且 agent 干活会增删文件导致地图漂移 → Tier2 前缀缓存被系统性击穿；
+        // 结构探索由 list_directory（recursive=true 自动剪枝忽略名单 + 截断提示）按需完成。
+    }
+
+    /// 渲染宿主扩展贡献的动态上下文资源为可注入系统提示的文本块
+    ///
+    /// 扫描 `<root>/.sinocode/extensions/*/extension.json` 与 `.claude` 兼容目录，
+    /// 汇总各扩展的 `resources`（Text/File/Glob），经 `render_dynamic_resources`
+    /// 渲染成 `[扩展动态资源] ... [/扩展动态资源]` 文本。无任何扩展或全部为空则
+    /// 返回 None（调用方跳过注入）。
+    pub(super) fn render_extension_dynamic_resources(root: &std::path::Path) -> Option<String> {
+        let extensions = load_extensions_from_dir(root);
+        if extensions.is_empty() {
+            return None;
+        }
+        let resources: Vec<DynamicResource> = extensions
+            .into_iter()
+            .flat_map(|e| e.resources.into_iter())
+            .collect();
+        let rendered = render_dynamic_resources(&resources);
+        if rendered.is_empty() {
+            None
+        } else {
+            Some(rendered)
+        }
+    }
+
+    /// 截断签名到 max_chars 字符（按字符而非字节，避免 UTF-8 panic）
+    ///
+    /// Bug C3 修复：原 `&sig[..77]` 是字节切片，遇到中文/emoji 等多字节字符
+    /// 会在字符中间切断导致 panic。改为按 `chars()` 迭代器取前 `max_chars - 3`
+    /// 个字符再加 "..." 后缀。
+    ///
+    /// 仅单元测试使用，故 gated 到 `cfg(test)`，避免 dead_code 警告。
+    #[cfg(test)]
+    pub(super) fn truncate_signature_safe(sig: &str, max_chars: usize) -> String {
+        if sig.chars().count() <= max_chars {
+            return sig.to_string();
+        }
+        let take = max_chars.saturating_sub(3);
+        let truncated: String = sig.chars().take(take).collect();
+        format!("{}...", truncated)
+    }
+
+    /// 设置上下文记忆 Checkpoint 管理器
+    ///
+    /// 设置后，Agent Loop 在上下文压缩时会自动生成 checkpoint 摘要并保存到
+    /// `.sinocode/checkpoint.md`，在上下文重建时注入到系统提示。
+    ///
+    /// 与 `set_checkpoint_manager`（文件系统检查点，用于 rewind）不同，
+    /// 此管理器负责跨压缩周期的信息保留。
+    pub fn set_memory_checkpoint(&mut self, manager: crate::context::CheckpointManager) {
+        info!(
+            "Agent Loop 已设置上下文记忆 Checkpoint 管理器: {}",
+            manager.sinocode_dir().display()
+        );
+        self.memory_checkpoint = Some(manager);
+    }
+
+    /// 设置上下文快照存储引用
+    ///
+    /// 设置后，agent.run() 会在关键节点（如压缩后、返回前）更新 context_snapshot，
+    /// 外部可通过此引用获取最新的上下文状态。
+    pub fn set_context_snapshot_store(
+        &mut self,
+        store: Arc<tokio::sync::RwLock<Option<crate::context::ContextSnapshot>>>,
+    ) {
+        self.context_snapshot_store = Some(store);
+    }
+
+    /// 设置模型覆盖（由前端模型选择器传入）
+    ///
+    /// 设置后，所有推理调用优先使用此模型名而非 provider 的 default_model。
+    /// 传入 None 可清除覆盖，恢复使用 provider 默认模型。
+    pub fn set_override_model(&mut self, model: Option<String>) {
+        if let Some(ref m) = model {
+            info!("Agent Loop 模型覆盖已设置为: {}", m);
+        } else {
+            info!("Agent Loop 模型覆盖已清除，恢复使用 provider 默认模型");
+        }
+        self.override_model = model;
+    }
+
+    /// 设置本轮用户消息附带的多模态图片
+    ///
+    /// GUI 通过 send_message 带上图片时传入 (media_type, base64_data) 列表，
+    /// Agent 在 run()/run_single() 注入用户消息时附加为图片块进入上下文。
+    /// 调用时机：必须在 run()/run_single() 之前调用。
+    pub fn set_initial_images(&mut self, images: Vec<(String, String)>) {
+        if !images.is_empty() {
+            info!("Agent Loop 收到 {} 张待注入图片", images.len());
+        }
+        self.initial_images = images;
+    }
+
+    /// 获取当前使用的模型名（优先 override_model，其次 provider.default_model）
+    pub fn model_name(&self) -> &str {
+        self.override_model
+            .as_deref()
+            .unwrap_or_else(|| self.provider.default_model())
+    }
+
+    /// 注入 Skills 元数据到系统提示
+    ///
+    /// 由外部调用方（GUI/CLI/Server）在创建 AgentLoop 后调用，
+    /// 将已加载 Skills 的元数据摘要注入到 PromptBuilder。
+    /// 这是因为 sinocode-core 不依赖 sinocode-plugins（依赖方向相反），
+    /// 需要通过 setter 注入。
+    pub fn set_skills_metadata(&mut self, metadata: String) {
+        if let Err(e) = self.context.builder_mut().add_skills_metadata(metadata) {
+            warn!("注入 Skills 元数据失败: {}", e);
+        }
+    }
+
+    /// 获取项目根目录
+    pub fn project_root(&self) -> &PathBuf {
+        &self.project_root
+    }
+
+    /// 获取会话统计（累计 Token、费用、工具调用次数）
+    pub fn session_stats(&self) -> SessionStats {
+        SessionStats {
+            total_input_tokens: self.state.total_input_tokens,
+            total_output_tokens: self.state.total_output_tokens,
+            total_cost_usd: self.state.total_cost_usd,
+            tool_call_count: self.state.tool_call_count,
+            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
+            iteration_count: self.state.iteration,
+            elapsed_duration_ms: 0, // 实时查询时无法获取运行耗时，由事件传递最终耗时
+        }
+    }
+
+    /// E3: 获取按工具名聚合的 Token 成本统计（用于 /tools-audit 审计）
+    ///
+    /// 返回按总 token 数降序排序的统计列表
+    pub fn per_tool_token_stats(&self) -> Vec<ToolTokenStat> {
+        let mut stats: Vec<ToolTokenStat> =
+            self.state.per_tool_token_stats.values().cloned().collect();
+        stats.sort_by_key(|s| std::cmp::Reverse(s.total_tokens()));
+        stats
+    }
+
+    /// E3: 记录单次工具调用的 Token 使用情况
+    ///
+    /// 在工具执行完成后调用，按工具名为 key 累加 input_tokens（args 序列化 token 估算）、
+    /// output_tokens（结果 content token 估算）、call_count 和 truncated_count。
+    ///
+    /// # 参数
+    /// - `tool_name`: 工具名称
+    /// - `args_json`: 工具参数的 JSON 序列化字符串
+    /// - `result_content`: 工具返回的内容（成功时为 content，失败时为 error 格式化后的消息）
+    pub fn record_tool_token_usage(
+        &mut self,
+        tool_name: &str,
+        args_json: &str,
+        result_content: &str,
+    ) {
+        let input_tokens = TokenCounter::count_tokens(args_json) as u64;
+        let output_tokens = TokenCounter::count_tokens(result_content) as u64;
+        // 启发式截断检测：结果中包含"已截断"标记
+        let was_truncated = result_content.contains("已截断");
+
+        let stat = self
+            .state
+            .per_tool_token_stats
+            .entry(tool_name.to_string())
+            .or_insert_with(|| ToolTokenStat {
+                tool_name: tool_name.to_string(),
+                ..Default::default()
+            });
+        stat.call_count += 1;
+        stat.input_tokens += input_tokens;
+        stat.output_tokens += output_tokens;
+        if was_truncated {
+            stat.truncated_count += 1;
+        }
+    }
+
+    /// 获取任务树（只读）
+    pub fn task_tree(&self) -> &crate::task_tree::TaskTree {
+        &self.task_tree
+    }
+
+    /// 获取任务树（可变）
+    pub fn task_tree_mut(&mut self) -> &mut crate::task_tree::TaskTree {
+        &mut self.task_tree
+    }
+
+    /// 保存任务树到磁盘（异步）
+    ///
+    /// 将当前任务树保存到 `.sinocode/task_tree.md`。
+    /// 建议在任务状态变更后调用以实现跨会话持久化。
+    pub async fn save_task_tree(&self) {
+        if let Err(e) = self.task_tree.save_to_disk(&self.project_root).await {
+            warn!("保存任务树失败: {}", e);
+        }
+    }
+
+    /// 设置 Append-only 会话日志
+    ///
+    /// 启用后，Agent 在关键事件时会追加日志条目，
+    /// 实现增量持久化，避免 JSON 全量覆盖写入。
+    pub fn set_session_log(&mut self, log: SessionLog) {
+        self.session_log = Some(log);
+    }
+
+    /// 获取会话日志引用
+    pub fn session_log(&self) -> Option<&SessionLog> {
+        self.session_log.as_ref()
+    }
+
+    /// 追加日志条目（如果已启用会话日志）
+    ///
+    /// 内部辅助方法，追加失败时仅记录警告，不中断 Agent 流程。
+    pub(super) fn log_entry(&self, entry: LogEntry) {
+        if let Some(ref log) = self.session_log {
+            if let Err(e) = log.append(&entry) {
+                warn!("追加会话日志失败: {}", e);
+            }
+        }
+    }
+
+    /// 保存当前上下文快照到外部存储
+    ///
+    /// 在 agent.run() 的关键节点（如压缩后、返回前）调用，
+    /// 将 ContextSnapshot 存储到外部 Arc<RwLock> 中，
+    /// 即使 agent 被消费后外部仍可获取最新的上下文状态。
+    pub(super) async fn save_context_snapshot(&self) {
+        if let Some(ref store) = self.context_snapshot_store {
+            let snapshot = self.create_context_snapshot();
+            let mut guard = store.write().await;
+            *guard = Some(snapshot);
+        }
+    }
+
+    /// 获取待审批的计划步骤
+    pub fn planned_steps(&self) -> &[PlannedStep] {
+        &self.planned_steps
+    }
+}

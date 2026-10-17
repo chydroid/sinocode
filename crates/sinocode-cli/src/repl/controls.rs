@@ -1,0 +1,356 @@
+// =============================================================================
+// SinoCode CLI - REPL 模型、计划与思考控制
+// =============================================================================
+
+use super::*;
+
+impl ReplSession {
+    /// 切换模型
+    ///
+    /// 支持切换到路由器中注册的任何模型。
+    /// 切换模型后，AgentLoop 将被重建以使用新的提供商。
+    pub(crate) fn switch_model(&mut self, raw_model: &str) -> anyhow::Result<()> {
+        // 容错：自动去除用户误加的前导短横与空白（如 `--minimax-m2.5` → `minimax-m2.5`）
+        let trimmed = raw_model.trim();
+        let stripped = trimmed.trim_start_matches('-').trim();
+        let corrected = stripped.len() != trimmed.len();
+        let model_name = stripped;
+
+        // 检查模型是否在路由器的某个提供商中可用
+        let mut found = false;
+        for provider_name in self.router.list_providers() {
+            if let Some(models) = self.router.list_models(provider_name) {
+                if models.contains(&model_name.to_string()) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+
+        if corrected {
+            println!("已移除模型名前的多余符号 \"-\"，实际切换为: {}", model_name);
+        }
+
+        if found {
+            self.current_model = model_name.to_string();
+            // 同时设置路由器的用户覆盖，确保路由到该模型
+            self.router.set_user_override(Some(model_name.to_string()));
+            println!("已切换模型到: {}", model_name);
+        } else {
+            // 即使不在列表中也允许切换（可能是自定义模型），但给出更明确的引导
+            self.current_model = model_name.to_string();
+            self.router.set_user_override(Some(model_name.to_string()));
+            println!(
+                "已切换模型到: {} ⚠️（该模型名不在任何提供商的可用列表中，若调用失败请用 /models 确认正确名称）",
+                model_name
+            );
+        }
+
+        // 尝试重建 AgentLoop 以使用新的模型提供商
+        self.rebuild_agent_loop();
+
+        Ok(())
+    }
+
+    /// 重建 AgentLoop
+    ///
+    /// 在模型切换或配置变更后调用，尝试用当前路由器状态重建 AgentLoop。
+    /// 重建成功后，将现有对话历史同步到新的 AgentLoop。
+    /// 如果重建失败，AgentLoop 将被设为 None，降级为简化循环。
+    pub(crate) fn rebuild_agent_loop(&mut self) {
+        match Self::try_create_agent_loop_with_reason(
+            &self.router,
+            &self.executor,
+            &self.agent_cfg,
+            self.plan_mode,
+            self.max_tool_iterations,
+            self.context_window,
+        ) {
+            Ok(mut new_agent_loop) => {
+                // v1.0.405：重建后重新注入子代理管理器（注册表层共享无需重注册）
+                if let Some(ref mgr) = self.subagent_manager {
+                    new_agent_loop.set_subagent_manager(mgr.clone());
+                }
+                // R-FIX-2026-10-12（CLI 补齐）：重建后回灌对话历史——
+                // run_single 只接收本轮 prompt，循环内历史存于 AgentLoop 内部状态；
+                // 此前仅 --resume 路径调用 set_messages，/model /style 切换重建后
+                // 模型丢失全部上文（GUI 切模型是保留历史的，行为不一致）
+                new_agent_loop.set_messages(self.messages.clone());
+                self.approval_tx = new_agent_loop.approval_sender();
+                self.agent_loop = Some(new_agent_loop);
+                println!("[AgentLoop] 核心引擎已重建");
+            }
+            Err(reason) => {
+                self.agent_loop = None;
+                self.approval_tx = None;
+                println!("[AgentLoop] 核心引擎重建失败，将使用简化循环");
+                println!("[AgentLoop] 原因: {}", reason);
+            }
+        }
+    }
+
+    /// 列出所有可用模型
+    pub(crate) fn list_available_models(&self) {
+        println!("可用模型:");
+        for provider_name in self.router.list_providers() {
+            println!("  [{}]", provider_name);
+            if let Some(models) = self.router.list_models(provider_name) {
+                for model in models {
+                    let marker = if *model == self.current_model {
+                        " ← 当前"
+                    } else {
+                        ""
+                    };
+                    println!("    - {}{}", model, marker);
+                }
+            }
+        }
+    }
+
+    /// 切换 Plan 模式
+    pub(crate) fn toggle_plan_mode(&mut self) {
+        self.plan_mode = !self.plan_mode;
+        // 直接通过 Arc<RwLock<bool>> 写入，避免 Arc::get_mut 在引用计数 > 1 时静默失败
+        *self
+            .executor
+            .context()
+            .plan_mode
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = self.plan_mode;
+        // 重建 AgentLoop 以同步 Plan Mode 配置
+        // （AgentLoop 没有 set_plan_mode 方法，需要重建）
+        self.rebuild_agent_loop();
+        if self.plan_mode {
+            println!("Plan 模式: 已启用（只读模式，不允许修改文件）");
+        } else {
+            println!("Plan 模式: 已关闭");
+        }
+    }
+
+    /// 批准当前计划，逐步执行计划步骤
+    pub(crate) async fn approve_plan(&mut self) -> anyhow::Result<()> {
+        if self.planned_steps.is_empty() {
+            println!("当前没有待审批的计划");
+            return Ok(());
+        }
+
+        let steps_count = self.planned_steps.len();
+        println!("✅ 批准计划，共 {} 个步骤", steps_count);
+
+        // 临时退出 plan mode 执行计划
+        self.plan_mode = false;
+        *self
+            .executor
+            .context()
+            .plan_mode
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = false;
+
+        for (i, step) in self.planned_steps.drain(..).enumerate() {
+            println!(
+                "\n[{}/{}] 执行: {} (风险: {})",
+                i + 1,
+                steps_count,
+                step.tool_name,
+                step.risk_level
+            );
+
+            // 参数 JSON 损坏时跳过该步骤，不能带空对象盲执行
+            let args: serde_json::Value = match serde_json::from_str(&step.args) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("  ❌ 参数 JSON 解析失败，跳过该步骤: {}", e);
+                    continue;
+                }
+            };
+
+            let result = self.executor.execute(&step.tool_name, &args).await;
+
+            match result {
+                Ok(exec_result) => {
+                    if exec_result.success {
+                        println!(
+                            "  ✅ 成功 (耗时: {:.1}s)",
+                            exec_result.duration_ms as f64 / 1000.0
+                        );
+                    } else {
+                        println!(
+                            "  ❌ 失败: {}",
+                            exec_result.error.as_deref().unwrap_or("未知错误")
+                        );
+                    }
+                }
+                Err(e) => {
+                    println!("  ❌ 执行错误: {}", e);
+                }
+            }
+        }
+
+        // 恢复 plan mode
+        self.plan_mode = true;
+        *self
+            .executor
+            .context()
+            .plan_mode
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = true;
+
+        println!("\n计划执行完毕");
+        Ok(())
+    }
+
+    /// 拒绝当前计划，清空计划步骤
+    pub(crate) fn reject_plan(&mut self) {
+        if self.planned_steps.is_empty() {
+            println!("当前没有待审批的计划");
+            return;
+        }
+
+        let count = self.planned_steps.len();
+        self.planned_steps.clear();
+        println!("❌ 已拒绝计划，清空 {} 个步骤", count);
+    }
+
+    /// 显示当前计划
+    pub(crate) fn show_plan(&self) {
+        if self.planned_steps.is_empty() {
+            println!("当前没有待审批的计划");
+            return;
+        }
+
+        println!("📋 当前计划 (共 {} 个步骤):", self.planned_steps.len());
+        println!("{}", "─".repeat(60));
+        for (i, step) in self.planned_steps.iter().enumerate() {
+            println!(
+                "  {}. {} (风险: {})",
+                i + 1,
+                step.tool_name,
+                step.risk_level
+            );
+            println!("     参数: {}", truncate_str(&step.args, 100));
+        }
+        println!("{}", "─".repeat(60));
+        println!("使用 /approve 批准执行，/reject 拒绝计划");
+    }
+
+    /// 切换扩展思考模式
+    pub(crate) fn toggle_thinking(&mut self) {
+        self.extended_thinking.enabled = !self.extended_thinking.enabled;
+        if self.extended_thinking.enabled && self.extended_thinking.budget_tokens.is_none() {
+            self.extended_thinking.budget_tokens =
+                Some(ExtendedThinkingConfig::default_budget_for_level(
+                    &self.extended_thinking.effort_level,
+                ));
+        }
+        // 同步到 AgentLoop
+        if let Some(ref mut al) = self.agent_loop {
+            al.toggle_thinking();
+        }
+        if self.extended_thinking.enabled {
+            println!(
+                "扩展思考: 已启用 (级别: {:?}, 预算: {:?} tokens)",
+                self.extended_thinking.effort_level, self.extended_thinking.budget_tokens
+            );
+        } else {
+            println!("扩展思考: 已关闭");
+        }
+    }
+
+    /// 设置思考级别
+    pub(crate) fn set_effort_level(&mut self, level: &str) {
+        let effort = match level.to_lowercase().as_str() {
+            "low" => EffortLevel::Low,
+            "medium" | "med" => EffortLevel::Medium,
+            "high" => EffortLevel::High,
+            "xhigh" | "x-high" | "extreme" => EffortLevel::XHigh,
+            _ => {
+                println!("未知思考级别: {}。可选: low, medium, high, xhigh", level);
+                return;
+            }
+        };
+        self.extended_thinking.effort_level = effort.clone();
+        if self.extended_thinking.enabled {
+            self.extended_thinking.budget_tokens =
+                Some(ExtendedThinkingConfig::default_budget_for_level(
+                    &self.extended_thinking.effort_level,
+                ));
+        }
+        // 同步到 AgentLoop
+        if let Some(ref mut al) = self.agent_loop {
+            al.set_effort_level(effort);
+        }
+        println!(
+            "思考级别已设置为: {:?}",
+            self.extended_thinking.effort_level
+        );
+    }
+
+    /// 设置 Agent 努力级别（Velocity 模式）
+    ///
+    /// 对标 Claude Code 的 /fast、normal、/xhigh 和 Ultra Code。
+    pub(crate) fn set_agent_effort_level(&mut self, level: &str) {
+        let effort = match level.to_lowercase().as_str() {
+            "fast" => AgentEffortLevel::Fast,
+            "normal" | "default" => AgentEffortLevel::Normal,
+            "high" | "xhigh" | "x-high" => AgentEffortLevel::High,
+            "ultra" => AgentEffortLevel::Ultra,
+            _ => {
+                println!("未知努力级别: {}。可选: fast, normal, high, ultra", level);
+                return;
+            }
+        };
+        self.agent_effort_level = effort.clone();
+        // 同步到 AgentLoop
+        if let Some(ref mut al) = self.agent_loop {
+            al.set_agent_effort_level(effort);
+        }
+        println!(
+            "努力级别已设置为: {} ({})",
+            self.agent_effort_level,
+            self.agent_effort_level.model_suffix()
+        );
+    }
+
+    /// 手动压缩上下文
+    pub(crate) fn compact_context(&mut self) {
+        let msg_count = self.messages.len();
+        if msg_count <= 6 {
+            println!("对话历史较短 ({} 条消息)，无需压缩", msg_count);
+            return;
+        }
+
+        // 简化压缩：保留系统消息 + 最近 4 条消息
+        let system_msgs: Vec<ChatMessage> = self
+            .messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .cloned()
+            .collect();
+
+        let recent_msgs: Vec<ChatMessage> = self
+            .messages
+            .iter()
+            .rev()
+            .take(4)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+
+        let compacted_count = msg_count - system_msgs.len() - recent_msgs.len();
+        self.messages = system_msgs;
+        self.messages.push(ChatMessage::system(format!(
+            "[上下文摘要] 已压缩 {} 条早期消息",
+            compacted_count
+        )));
+        self.messages.extend(recent_msgs);
+
+        println!(
+            "上下文已压缩: {} → {} 条消息",
+            msg_count,
+            self.messages.len()
+        );
+    }
+
+}

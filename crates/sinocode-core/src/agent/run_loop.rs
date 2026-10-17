@@ -1,0 +1,1883 @@
+// =============================================================================
+// SinoCode Core - Agent Loop: 主循环
+// =============================================================================
+
+use super::*;
+
+impl AgentLoop {
+
+    // =========================================================================
+    // 核心 run 方法
+    // =========================================================================
+
+    /// 迭代边界消费软中断队列（QueuedMessages steering）。
+    ///
+    /// 用户在 Agent 运行期间发送的补充消息（`queue_user_steer` → `SoftInterruptSource::UserMessage`）
+    /// 会在每个迭代开始前被取出并注入为一条 user 消息，让模型在新一轮推理中看到并回应；
+    /// 非用户来源（如系统通知）仍以 system 消息注入，保持与既有 G14 后置注入一致。
+    pub(super) async fn drain_steering_queue(&mut self) {
+        // 优先处理手动压缩请求（@compact 软中断），其余补充消息再按来源注入
+        if let Err(e) = self.handle_manual_compact().await {
+            warn!("ManualCompact 处理失败: {}", e);
+        }
+        let Some(sid) = self.session_id.as_deref() else {
+            return;
+        };
+        let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(sid);
+        self.inject_soft_interrupts(interrupts);
+    }
+
+    /// 将软中断（含 QueuedMessages steering 补充消息）统一注入为对话消息。
+    ///
+    /// 用户来源（UserMessage）以 `role: user` 注入，让模型把补充信息当作新一轮用户指令来回应；
+    /// 其他来源（系统通知等）以 `role: system` 注入。G14 后置注入与迭代边界的
+    /// `drain_steering_queue` 共用本方法，保证注入语义一致。
+    pub(super) fn inject_soft_interrupts(&mut self, interrupts: Vec<crate::soft_interrupt::SoftInterrupt>) {
+        if interrupts.is_empty() {
+            return;
+        }
+        let Some(msg) = crate::soft_interrupt::format_injected_message(&interrupts) else {
+            return;
+        };
+        let all_user = interrupts
+            .iter()
+            .all(|i| i.source == crate::soft_interrupt::SoftInterruptSource::UserMessage);
+        info!(
+            "QueuedMessages: 注入补充消息 {} 条（user_role={}）",
+            interrupts.len(),
+            all_user
+        );
+        if all_user {
+            // R-插话-004：为每条插话 emit 一个 User 流事件（原始正文，不含注入包装文本），
+            // 使插话气泡进入会话事件流。此前注入只改 messages、不产生事件，
+            // 会话重载/回放时插话从界面消失。前端 appendEvents 会对乐观插话气泡
+            // （无 timestamp）就地回填时间戳合并，不会产生重复气泡。
+            for it in &interrupts {
+                let _ = self.event_tx.try_send(AgentStreamEvent::User {
+                    content: it.content.clone(),
+                    images: Vec::new(),
+                    created_at: Some(chrono::Utc::now()),
+                });
+            }
+            // 用户插话（纠偏/补充）统一以 user role 注入，并内嵌一条明确指令，
+            // 让弱模型把这条 user 消息识别为"用户新指令"并立即回应，而非沿惯性收尾。
+            // 单条 user 消息自包含（正文 + 指令 + 兜底），不再拆出独立 system 消息
+            // 或 <system-reminder> 标签——消除"跨 role 未闭合 XML 片段泄露到正文"
+            // 的风险，同时让提醒语义集中在 user 指令层（最贴近用户视角，模型最易遵从）。
+            let text = msg.to_string()
+                + "\n[指令] 你刚收到上述用户插话。请优先处理并明确回应用户的这条插话；"
+                + "若它需要改进行为立即调整。回应后继续完成此前未结束的原有任务，"
+                + "不要因插话丢失进度，也不要直接结束本轮任务。";
+            self.messages.push(ChatMessage::user(&text));
+        } else {
+            self.messages.push(ChatMessage::system(&msg));
+        }
+    }
+
+    /// v1.0.456：判定最终回复是否为「压缩摘要回显」（纯函数，便于单测）。
+    ///
+    /// 回显特征：正文以压缩摘要标记开头（规则折叠的 `[历史消息摘要` 或
+    /// LLM 压缩的 `[已压缩历史摘要]`）。命中即视为无效最终输出——摘要不是
+    /// 给用户的任务报告，直接展示等于让用户看到内部上下文管理产物。
+    pub(super) fn is_compaction_digest_echo(text: &str) -> bool {
+        let t = text.trim_start();
+        t.starts_with("[历史消息摘要") || t.starts_with("[已压缩历史摘要]")
+    }
+
+    /// 处理手动压缩（/compact）软中断。
+    ///
+    /// 取出队列中的 `ManualCompact` 中断，若存在则调用 `step_compact_with`
+    /// 执行真实的上下文压缩（自动与手动统一走同一压缩路径），并把首个中断的
+    /// content 作为用户自定义压缩指令传入。
+    ///
+    /// # 返回
+    /// `Ok(true)` 表示本次执行了压缩；`Ok(false)` 表示队列中没有待压缩请求。
+    pub(super) async fn handle_manual_compact(&mut self) -> CoreResult<bool> {
+        let Some(sid) = self.session_id.as_deref() else {
+            return Ok(false);
+        };
+        let interrupts = crate::soft_interrupt::take_source_soft_interrupt(
+            sid,
+            crate::soft_interrupt::SoftInterruptSource::ManualCompact,
+        );
+        if interrupts.is_empty() {
+            return Ok(false);
+        }
+        let directives = interrupts
+            .into_iter()
+            .next()
+            .map(|i| i.content)
+            .unwrap_or_default();
+        info!(
+            "ManualCompact: 手动压缩请求已到达，执行 step_compact (directives={})",
+            directives.len()
+        );
+        self.step_compact_with(&directives).await?;
+        Ok(true)
+    }
+
+    /// 判断用户消息是否为"纯继续"式短指令（无新需求）。
+    ///
+    /// 只有当消息很短且以继续/continue 等关键词开头时才算，避免误伤带具体需求的
+    /// 消息（模型在用户给出新任务时仍按正常流程执行）。
+    pub(super) fn is_bare_continue_message(msg: &str) -> bool {
+        let t = msg.trim().to_lowercase();
+        // 过长说明带了具体内容/路径，视为新需求而非纯继续
+        if t.chars().count() > 16 {
+            return false;
+        }
+        const KEYS: &[&str] = &[
+            "继续",
+            "接着",
+            "再继续",
+            "继续执行",
+            "继续吧",
+            "接着干",
+            "continue",
+            "go on",
+            "go ahead",
+            "keep going",
+            "继续做",
+        ];
+        KEYS.iter().any(|k| t == *k || t.starts_with(k))
+    }
+
+    /// 判断一段文本是否为系统注入的提示（非用户真实指令）。
+    pub(super) fn is_agent_hint(text: &str) -> bool {
+        let t = text.trim();
+        t.starts_with("（系统提示）") || t.starts_with("(系统提示)")
+    }
+
+    /// 向上回溯，找出"继续"背后真正的用户目标任务。
+    ///
+    /// 用户发"继续/继续任务/接着..."并非新指令，而是想继续完成最初的目标任务；
+    /// 叠用多条"继续"时应逐层上溯，不能把"继续"本身当成目标。
+    ///
+    /// 优先级：消息历史中最近一条【非"继续"、非系统提示】的用户消息 > 会话使命记录的
+    /// 原始目标 > 已捕获的非"继续" task_goal。
+    pub(super) fn resolve_root_task_goal(&self) -> Option<String> {
+        // 1. 向上扫描消息历史：跳过连续的"继续"式用户消息与系统注入提示，
+        //    取最近一条带具体要求的用户指令作为真正目标。
+        for m in self.messages.iter().rev() {
+            if m.role == "user" {
+                let t = m.content.as_text();
+                if Self::is_agent_hint(&t) {
+                    continue;
+                }
+                if !Self::is_bare_continue_message(&t) {
+                    return Some(t.to_string());
+                }
+                // 是"继续"→ 继续往上
+            }
+        }
+        // 2. 会话使命记录的原始目标
+        if let Some(sid) = &self.session_id {
+            if let Some(mission) = crate::mission::get(sid) {
+                let obj = mission.objective.trim().to_string();
+                if !obj.is_empty() && !Self::is_bare_continue_message(&obj) {
+                    return Some(obj);
+                }
+            }
+        }
+        // 3. 已捕获的非"继续" task_goal
+        let tg = self.task_goal.trim().to_string();
+        if !tg.is_empty() && !Self::is_bare_continue_message(&tg) {
+            return Some(tg);
+        }
+        None
+    }
+
+    /// 针对"继续"指令，生成一条收尾/复核指令。
+    ///
+    /// 携带真正目标任务；若对话已出现"任务完成/总结"，明确要求【不要再执行工具】，
+    /// 只输出简洁最终总结并询问是否还需其它帮助；若不确认目标是否完成或不知道该继续
+    /// 什么，则要求直接提问用户，避免盲目反复执行。
+    pub(super) fn continue_goal_directive(&self, real_goal: &str) -> Option<String> {
+        let recent: Vec<String> = self
+            .messages
+            .iter()
+            .rev()
+            .take(8)
+            .map(|m| m.content.as_text())
+            .collect();
+        let completed = recent.iter().any(|c| {
+            c.contains("任务已完成")
+                || c.contains("任务完成总结")
+                || c.contains("<summary-start>")
+                || c.contains("## 任务完成")
+                || c.contains("## 任务完成总结")
+                || c.contains("任务完成")
+        });
+        let state_hint = if completed {
+            "对话中已出现针对该目标的任务完成/总结内容。"
+        } else {
+            "对话中尚未确认该目标已完成。"
+        };
+        Some(format!(
+            "（系统提示）用户回复【继续】并不是一条新的指令，而是希望继续完成最初的目标任务。请据此判断：\n\
+             === 真正的用户目标任务 ===\n{}\n===\n\n\
+             {}\n\
+             规则：\n\
+             1. 若你确认上述目标任务确已完成：请【不要】再执行任何工具调用，只输出一句简洁的最终总结，\
+             并在结尾询问用户是否还需要其他帮助。\n\
+             2. 若你认为目标尚未完成：只继续推进该目标本身，不要重新猜测、也不要重复处理已经完成且无关联的事项。\n\
+             3. 若你无法确定要继续哪项任务、或不确定目标是否真的已完成：请直接向用户提问确认，\
+             而【不要】盲目、反复地调用工具。",
+            real_goal, state_hint
+        ))
+    }
+
+    /// 运行 Agent 循环
+    ///
+    /// 驱动完整的 Agent 执行流程：
+    /// 1. 接收用户消息
+    /// 2. 构建 Prompt
+    /// 3. 调用模型推理
+    /// 4. 解析响应
+    /// 5. 如果有工具调用则执行工具，然后回到步骤 2
+    /// 6. 直到模型返回最终回复
+    ///
+    /// 在执行过程中，通过内部的事件 channel 发送流式事件，
+    /// 外部消费者可通过 `subscribe()` 获取的接收器消费这些事件。
+    ///
+    /// # 参数
+    /// - `user_message`: 用户输入的消息文本
+    ///
+    /// # 返回
+    /// 最终输出与完整消息历史
+    pub async fn run(
+        mut self,
+        user_message: String,
+    ) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
+        info!("Agent Loop 开始运行，用户消息: {:?}", user_message);
+
+        // R24-FIX(会话隔离)：每个新任务开始前清除遗留的 checkpoint.md。
+        // checkpoint.md 记录的是"上次任务/上次会话压缩时"的进度摘要，跨任务持久残留。
+        // 若不清除，step_build_prompt 每次都会把旧任务的压缩总结（如数小时前的 readme
+        // 修改）随 build_rebuild_context 注入系统提示，模型会误把旧总结当成当前任务的
+        // 完成总结——这正是用户报告的"压缩后立即结束并输出无关旧总结"的根源之一。
+        // 清除后 checkpoint 只承载"本次任务内"的压缩信息（同一次 run 中压缩时重新写入）。
+        if let Some(ref cp_manager) = self.memory_checkpoint {
+            if let Err(e) = cp_manager.clear_checkpoint() {
+                warn!("清除遗留 checkpoint 失败（忽略，下次压缩时会覆盖）: {}", e);
+            }
+        }
+
+        // G16: 防休眠守卫（借鉴 jcode power_inhibit）
+        // 在自主循环模式（max_iterations > 1）下，启动防休眠守卫防止系统休眠。
+        // RAII guard 在 run 方法返回时自动释放 inhibit 锁。
+        // 短任务（单轮问答）不需要防休眠，避免不必要的资源占用。
+        // R16-DEEP-034: 用 chars().take() 代替字节切片，避免多字节字符（中文）边界 panic
+        let truncated_msg: String = user_message.chars().take(80).collect();
+        let _power_guard = PowerInhibitGuard::maybe_start(
+            self.config.max_iterations > 1,
+            format!("SinoCode 自主任务: {}", truncated_msg),
+        );
+
+        // G7: 发布会话开始事件到 Event Bus（借鉴 jcode bus）
+        if let Some(sid) = &self.session_id {
+            crate::event_bus::publish_session_started(sid);
+        }
+
+        // R10-DEEP-009: 接入 mission 系统生产端，修复"消费端已接线但生产端未接线"死代码陷阱。
+        // 此前 active_system_reminder 在主循环中被调用，但 mission::create 从未被任何业务路径调用，
+        // 导致注册表始终为空、提醒永远返回 None。此处补全生产端：会话首次进入 run 时，
+        // 若尚无 Mission，则用首条用户消息作为目标创建之。
+        // 仅在不存在时创建，避免覆盖后续 turn 累积的检查点和状态。
+        if let Some(sid) = &self.session_id {
+            if crate::mission::get(sid).is_none() {
+                crate::mission::create(sid, user_message.as_str());
+                info!("已为会话 {} 创建 Mission 追踪", sid);
+            }
+        }
+
+        // 借鉴 jcode `turn_cancel_registry`：注册当前 turn 的取消令牌
+        //
+        // 注册后，外部 `stop_inference` 命令可通过 `cancel_session(session_id)`
+        // 即时取消飞行中的推理，无需获取 agent 锁。
+        // guard 在 run 方法返回时自动 drop，从注册表移除该 turn。
+        let _turn_guard = self.session_id.as_ref().map(|sid| {
+            crate::turn_cancel_registry::register_active_turn(sid, self.cancellation_token.clone())
+        });
+
+        // 重置停止提醒标志（每次新对话轮次允许再次注入）
+        self.stop_reminder_injected = false;
+
+        // 重置分类系统的重试计数器（新对话轮次开始）
+        self.state.think_only_retries = 0;
+        self.state.invalid_retries = 0;
+        self.state.text_tool_call_retries = 0;
+        self.state.failed_retries = 0;
+        // 重置 Goal Gate 反应计数器（新对话轮次开始）
+        self.state.goal_gate_react_count = 0;
+        // 重置任务级重试计数器（新对话轮次开始）
+        self.state.task_retry_count = 0;
+        // 重置 Task Gate 反应计数器（新对话轮次开始）
+        self.state.task_gate_react_count = 0;
+        // 重置 Text Loop / N-gram 恢复计数器（新对话轮次开始）
+        self.state.text_loop_recovery_count = 0;
+        self.state.text_ngram_recovery_count = 0;
+        // 重置 JS 泄漏恢复计数器（新对话轮次开始，v1.0.384）
+        self.state.js_leak_recovery_count = 0;
+        // 重置输出异常恢复计数器（新对话轮次开始，v1.0.388）
+        self.state.output_anomaly_recovery_count = 0;
+        // v1.0.322：重置上个任务的 todo 清单状态。否则旧任务的 task_step_statuses 会跨
+        // 用户轮次残留，导致新任务（未使用 todo_write）仍被注入旧进度提示、Goal Gate 误报
+        // 有待完成项。step_build_prompt 会同步清除历史注入的进度消息。
+        self.state.task_steps.clear();
+        self.state.task_step_statuses.clear();
+        self.state.task_current = 0;
+
+        // 保存用户输入，供路由器使用
+        self.last_user_input = Some(user_message.clone());
+
+        // v1.0.331：宽泛可切分任务（如"全面细致地检查本项目并修复 bug"）→ 注入并行派发提醒。
+        // 仅靠系统提示词时，实测模型仍会自己逐个文件顺序读（9-18 14:15 会话 30 轮零派发）。
+        // 无子代理管理器（未配置 provider）或非自主循环时不提醒，避免空提醒刷屏。
+        self.parallel_dispatched = false;
+        self.parallel_hints_sent = 0;
+        self.readonly_calls_without_parallel = 0;
+        // v1.0.389：重置本轮"是否发生过写操作"标记，作为 auto_review 的触发门槛
+        self.task_mutation_observed = false;
+        self.parallel_hint_applicable = self.subagent_manager.is_some()
+            && self.config.max_iterations > 1
+            && is_broad_decomposable_task(&user_message);
+        if self.parallel_hint_applicable {
+            info!(
+                "检测到宽泛可切分任务，将在前 {} 轮强提醒并行派发子代理，并在累计 {} 次只读调用后补提醒（上限 {} 次）",
+                PARALLEL_HINT_EARLY_ROUNDS,
+                PARALLEL_HINT_REINFORCE_READONLY_CALLS,
+                PARALLEL_HINT_MAX
+            );
+        }
+
+        // R28-FIX(会话/任务隔离)：新任务开始时清除上下文管理器里跨任务残留的
+        // 旧压缩摘要（compacted_summary / session_summary，可能从会话恢复带入）。
+        // 否则本次压缩一旦 LLM 降级未产出新摘要，强制续行提醒会误用数小时前
+        // 旧任务的摘要（如"CLI 修改 readme"），模型会把它误当当前任务的完成总结
+        // 输出——"压缩后立即结束任务并输出无关总结"的根源之一。
+        self.context.clear_compaction_state();
+
+        // R25-FIX: 捕获权威任务目标。此字段用于上下文压缩后的强制续行提醒与进度摘要，
+        // 是"原始任务目标"的唯一可靠来源。此前从 self.messages 扫描首个 user 消息，
+        // 会被 few-shot 示例/注入的项目上下文（如 SINOCODE.md）污染，导致压缩后
+        // 模型无端输出与任务无关的旧总结（用户报告的"压缩后立即结束任务"）。
+        self.task_goal = truncate_str(&user_message, 600);
+
+        // R27-FIX: 同步到 ContextManager，LLM 压缩提示词强制保留任务目标，
+        // 确保压缩后的摘要始终围绕真实任务展开（而非 few-shot/SINOCODE.md 等注入内容）。
+        self.context.set_task_goal(self.task_goal.clone());
+
+        // ── 步骤 1：接收用户消息，进入 BuildingPrompt ──
+        self.handle_event(AgentEvent::UserMessage(user_message.clone()))
+            .await?;
+
+        // @ 引用上下文展开：将消息中的 @file: @symbol: @docs: @url: 引用
+        // 展开为实际内容并注入到用户消息中（消息进入上下文前预处理）
+        let working_dir = self.project_root.to_string_lossy().to_string();
+        let (expanded_message, expansions) =
+            crate::context_reference::expand_references_in_text(&user_message, &working_dir).await;
+        if !expansions.is_empty() {
+            let success_count = expansions.iter().filter(|e| e.success).count();
+            info!(
+                "@ 引用展开: 共 {} 个引用, 成功 {} 个",
+                expansions.len(),
+                success_count
+            );
+        }
+
+        // R-v1.0.384（缓存修复）：持久记忆检索结果不再作为独立 system 消息
+        // 注入（首轮会被 leading drain 删除、后续轮次击穿历史前缀缓存），统一折叠进
+        // 当轮 user 消息文本前缀。
+        self.turn_had_tool_call = false;
+        // v1.0.478：新用户轮次开始，复位强总结门控计数与跨迭代轮询去重表。
+        // 去重表按 tool_call_id 记录，跨轮次已无意义（旧批次早已结束），
+        // 一并清空可避免长会话下的无界增长。
+        self.strong_summary_gate_blocks = 0;
+        self.poll_repeat_state.clear();
+        let memory_context = self.retrieve_persistent_memory(&user_message).await;
+        let retrieved: Vec<String> = memory_context.into_iter().collect();
+        let effective_message = Self::fold_retrieved_context(&expanded_message, &retrieved);
+
+        // 将展开后的用户消息添加到对话历史
+        // 若本轮携带了多模态图片，构造带图片块的 user 消息，否则使用纯文本
+        let user_msg = {
+            let images = std::mem::take(&mut self.initial_images);
+            if images.is_empty() {
+                ChatMessage::user(effective_message.clone())
+            } else {
+                ChatMessage::user_multimodal(&effective_message, images)
+            }
+        };
+        let user_content = user_msg.content.as_text();
+
+        self.messages.push(user_msg);
+
+        // ── 续跑护栏：用户仅说"继续"但根任务此前已给出完成总结 → 提示先复核而非重跑 ──
+        // 避免模型把历史里的"继续"当作新指令、对已完成的任务从头再做一遍工具调用
+        // （曾导致 800+ 次冗余工具调用及反复失败，最终只能靠手工中断）。
+        if Self::is_bare_continue_message(&expanded_message) {
+            // 向上回溯"继续"背后的真正目标任务（跳过连续的"继续"与系统提示）。
+            if let Some(real_goal) = self.resolve_root_task_goal() {
+                if let Some(hint) = self.continue_goal_directive(&real_goal) {
+                    self.messages.push(ChatMessage::user(hint));
+                }
+            }
+        }
+
+        // 追加用户消息日志
+        self.log_entry(LogEntry::UserMessage {
+            content: user_content,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        });
+
+        // 轮次回退：在 Agent 处理前创建"轮次检查点"，保存当前对话与文件状态，
+        // 供前端"回退到本轮聊天之前的状态"按钮使用（对标 Claude Code /rewind）。
+        if let Some(callback) = &self.checkpoint_callback {
+            let conversation_json: Vec<serde_json::Value> = self
+                .messages
+                .iter()
+                .map(|m| serde_json::to_value(m).unwrap_or(serde_json::Value::Null))
+                .collect();
+            callback
+                .create_round_checkpoint(&user_message, &conversation_json)
+                .await;
+        }
+
+        // ── 主循环 ──
+        let run_start = std::time::Instant::now();
+        // （R2033）产出感知总超时的滚动基准：只要近期有正文输出或工具有效执行，
+        // 就会被重置，因此持续推进的长任务不会因固定 1800s 墙钟被误杀停。
+        let mut last_activity_instant = std::time::Instant::now();
+        // 自动「继续」续跑次数：达到 agent_timeout 的静默窗口后仍无正文/工具活动，
+        // 最多自动注入一次「继续」给模型机会续跑，避免真死时无限空转。
+        let mut auto_continue_nudges: u32 = 0;
+        // run 级"面向用户正文"墙钟：只在下一次真正产出正文 Token 时重置，
+        // 迭代边界与工具调用签名变化都【不会】重置。用于兜底"思考+换参数工具
+        // 调用"跨流循环——该场景下每个流很短、签名在变，单流 thinking_only
+        // 超时与迭代内 no_content 计时器均被重置而失效，只有此全程墙钟能拦住
+        // 卡死黑洞（否则拖到 agent_timeout_secs=1800s 总超时，期间 UI 冻结、
+        // 停止按钮失效，用户只能强杀进程）。
+        let mut last_wall_content_instant = std::time::Instant::now();
+        // 工具同步阻塞执行累计时长：用于从 run 级无正文墙钟中【扣除】真正阻塞在
+        // 长耗时工具上的时间（如 electron-packager / cargo build / pip install 这类
+        // 合法长任务，一次可阻塞数百秒）。墙钟本意是检测"思考+换参工具"死循环，
+        // 但把工具阻塞时间也算进去，会让一个在持续推进的长任务因累积无正文而误被杀停。
+        // 扣除后，纯思考/空转/病态循环的时间仍被如实统计，能继续兜底卡死黑洞。
+        let mut wall_tool_blocked = std::time::Duration::ZERO;
+        // 会话级无正文输出超时：每次迭代开始时重置，仅度量单次迭代内的时间。
+        // 超时检查移至推理完成后执行（Inferring 状态处理部分），仅当表现出
+        // 病态行为（相同工具调用或纯思考）且超时才触发。工具调用变化说明模型
+        // 在正常推进任务，即使耗时长也不应判定为超时。
+        let no_content_timeout_secs = self.config.no_content_timeout_secs;
+        let no_content_timeout_enabled = no_content_timeout_secs > 0;
+        let no_content_timeout = std::time::Duration::from_secs(no_content_timeout_secs);
+        // 连续无正文迭代计数：Inferring 步骤未产出正文 Token 时递增，
+        // 产出正文时清零。超过 max_consecutive_no_content_iterations 即
+        // 判定为"工具调用循环"，比纯时间超时更快中断（每次迭代数秒~数十秒）。
+        let max_no_content_iterations = self.config.max_consecutive_no_content_iterations;
+        let max_no_content_iterations_enabled = max_no_content_iterations > 0;
+        let mut consecutive_no_content_iterations: u64 = 0;
+        // 上一次无正文迭代的工具调用签名：用于区分"正常探索进展"（工具调用
+        // 发生变化 → 重置计数）与"病态工具调用循环"（重复相同工具调用 → 递增）。
+        let mut last_no_content_tool_signature: Option<String> = None;
+        // ── Turn 存活式自适应推进守护（对齐 Reasonix storm_breaker 的
+        //    todoProgressNudge/maxTodoStallRounds 设计）────────────────────────
+        // 原实现：连续无正文迭代达到 max_consecutive_no_content_iterations 时
+        // 直接硬停任务（在尝试切换备用模型之后）。这会让模型被一刀切中断，无法
+        // 在"仍有希望推进"时获一次明确的重评估引导。
+        // 本守护：在计数达到硬停阈值的"一半"（自适应检查点，见
+        // adaptive_stall_nudge_should_fire）时，先注入一条保持 turn 存活的
+        // 进度检查提示，请模型重评估 / 换方案 / 报告阻碍，并把检测窗口重置，
+        // 给模型一次真实回应机会；只有继续停滞、撞上硬停阈值或墙钟超时兜底时
+        // 才真正停下。nudge 仅在每个"推进周期"触发一次（nudge_done 在产出正文、
+        // 工具调用变化或模型切换时复位）。
+        let mut adaptive_nudge_done = false;
+        // ── 低产出空转守卫（与工具调用参数签名无关）──────────────────────────
+        // 见 AgentLoopConfig::max_low_output_iterations 的说明：
+        // consecutive_no_content_iterations 依赖"工具名+完整参数"签名，模型只要
+        // 换文件/换行范围就被判为"正常进展"并清零计数；本守卫改判"本轮是否真的
+        // 产生实质产出"，因此换参数的伪进展无法绕过。
+        // 达阈值一半时注入收敛提示（可恢复，nudge 后计数继续累积），达阈值硬停。
+        let max_low_output_iterations = self.config.max_low_output_iterations;
+        let max_low_output_enabled = max_low_output_iterations > 0;
+        let mut low_output_iterations: u64 = 0;
+        let mut low_output_nudge_done = false;
+        loop {
+            info!(
+                "Agent 迭代 #{} 开始，状态: {:?}",
+                self.state.iteration, self.state.state
+            );
+
+            // 每次迭代开始时重置计时器：确保超时检测仅度量单次迭代内的时间，
+            // 避免模型跨多次正常推理的累积时间误触发超时。
+            let mut last_content_instant = std::time::Instant::now();
+
+            // ── 异步工具结果回收（非阻塞）──────────────────────────────────
+            // 后台任务（并行子代理批次 / 后台命令）完成即在此就地回填到对应
+            // tool_result；下一轮推理自然带上完整结果。有回收说明「有产出」，
+            // 必须刷新产出感知基准，否则长时间后台任务会被误判为模型卡死。
+            if self.poll_async_tools().await {
+                last_activity_instant = std::time::Instant::now();
+            }
+
+            // QueuedMessages: 迭代边界消费用户补充消息（steering），
+            // 在每次推理前注入，确保非工具路径也能及时响应用户运行中发送的消息。
+            self.drain_steering_queue().await;
+
+            // E4: 取消令牌检查 — 允许外部优雅取消推理循环（GUI send_message 队列场景）
+            if self.cancellation_token.is_cancelled() {
+                info!("收到取消信号，终止 run 循环");
+                // 后台任务已在飞，占位结果必须改成可读说明，不能停在「后台执行中」
+                self.abandon_async_tools("用户已取消任务").await;
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error("推理已被用户取消".to_string()))
+                    .await;
+                return Ok((
+                    AgentOutput::Error("推理已被用户取消".to_string()),
+                    std::mem::take(&mut self.messages),
+                ));
+            }
+
+            // agent_timeout_secs 总超时：改为「产出感知」滚动超时，而非固定墙钟。
+            // 只要近期有正文输出（Inferring 产出正文）或工具有效执行（Executing 完成），
+            // last_activity_instant 都会被重置 → 持续推进的长任务不会因固定 1800s
+            // 墙钟被一刀切（这正是偶发的"有正常输出却被判 Agent 运行超时(1800s)"根因）。
+            // 仅当整个窗口内既无正文、也无工具活动（模型/网络真正卡死）才触发超时。
+            let inactivity_secs = last_activity_instant.elapsed().as_secs();
+            if inactivity_secs >= self.config.agent_timeout_secs {
+                // 自动「继续」续跑：可能是瞬时卡顿/网络抖动，给模型一次机会后再判。
+                if auto_continue_nudges < MAX_AUTO_CONTINUE_NUDGES {
+                    auto_continue_nudges += 1;
+                    warn!(
+                        "[auto-continue] Agent 连续 {}s 无正文输出且无工具活动，自动注入「继续」续跑（第 {}/{} 次）",
+                        inactivity_secs, auto_continue_nudges, MAX_AUTO_CONTINUE_NUDGES
+                    );
+                    self.messages.push(ChatMessage::user("请继续当前任务。"));
+                    last_activity_instant = std::time::Instant::now();
+                    continue;
+                }
+                warn!(
+                    "Agent 连续 {}s 无正文输出且无工具活动（超过产出感知总超时 {}s），终止推理循环",
+                    inactivity_secs, self.config.agent_timeout_secs
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(format!(
+                        "Agent 连续 {}s 无有效产出（超过总超时 {}s），任务已停止：模型疑似卡死，请检查模型配置。",
+                        inactivity_secs, self.config.agent_timeout_secs
+                    )))
+                    .await;
+                // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
+                self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
+                return Ok((
+                    AgentOutput::Error(format!(
+                        "Agent 连续 {}s 无有效产出（超过总超时 {}s），任务已停止。",
+                        inactivity_secs, self.config.agent_timeout_secs
+                    )),
+                    std::mem::take(&mut self.messages),
+                ));
+            }
+
+            // ── 跨迭代"面向用户正文"墙钟超时检查（run 级兜底）──
+            // 与 agent_timeout_secs 相比大幅提前拦截：只要自上次真正产出正文
+            // Token 起超过阈值（默认 600s/10 分钟）仍无正文，即触发模型恢复
+            // （先切换备用模型再尝试继续）；无备用模型可切换时直接止损。
+            // 工具调用签名变化/迭代边界均不会重置本墙钟，故能堵住
+            // "思考+换参数工具调用"死循环直到 1800s 总超时的黑洞。
+            let wall_no_content_secs = self.config.no_content_wall_clock_timeout_secs;
+            if wall_no_content_secs > 0
+                && last_wall_content_instant
+                    .elapsed()
+                    .saturating_sub(wall_tool_blocked)
+                    .as_secs()
+                    >= wall_no_content_secs
+            {
+                let wall_reason = format!(
+                    "连续 {}s 未向用户输出任何实际内容（仅思考/工具调用）",
+                    wall_no_content_secs
+                );
+                if self.try_model_recovery(&wall_reason).await {
+                    // 切到备用模型成功：清零墙钟重新计时，继续执行
+                    last_wall_content_instant = std::time::Instant::now();
+                    wall_tool_blocked = std::time::Duration::ZERO;
+                    consecutive_no_content_iterations = 0;
+                    last_no_content_tool_signature = None;
+                    continue;
+                }
+                warn!(
+                    "Agent 全程 {}s 未产出正文 Token（仅思考/工具调用），判定为卡死黑洞，终止推理循环",
+                    wall_no_content_secs
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Warning(format!(
+                        "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止任务。请简化任务或更换模型后重试。",
+                        wall_no_content_secs
+                    )))
+                    .await;
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(format!(
+                        "任务已自动停止：模型连续 {}s 未输出实际内容（仅思考/工具调用）",
+                        wall_no_content_secs
+                    )))
+                    .await;
+                // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
+                self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
+                return Ok((
+                    AgentOutput::Error(format!(
+                        "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止。",
+                        wall_no_content_secs
+                    )),
+                    std::mem::take(&mut self.messages),
+                ));
+            }
+
+            // 注意：会话级无正文超时检查已移至推理完成后执行，
+            // 因为计时器在每次迭代开始时重置，此处检查无意义。
+            // 超时检测逻辑见推理完成后的代码（Inferring 状态处理部分）。
+
+            // 连续无正文迭代检查：模型连续 N 次迭代仅产出思考/工具调用而无正文
+            // Token 时判定为"工具调用循环"。比纯时间超时更快中断（每次迭代
+            // 数秒~数十秒，N 次通常远小于 no_content_timeout_secs）。
+            //
+            // 智能恢复：首次检测到工具调用循环时先尝试切换到备选模型，
+            // 若备选模型可用则继续执行；切换后仍失败或备选不可用则停止任务。
+            if max_no_content_iterations_enabled
+                && consecutive_no_content_iterations >= max_no_content_iterations
+            {
+                let iter_reason = format!(
+                    "连续 {} 次迭代未输出实际内容",
+                    consecutive_no_content_iterations
+                );
+                if self.try_model_recovery(&iter_reason).await {
+                    // 模型切换成功，重置计数器
+                    consecutive_no_content_iterations = 0;
+                    last_no_content_tool_signature = None;
+                    continue;
+                }
+                warn!(
+                    "Agent 连续 {} 次迭代未产出正文 Token（仅思考/工具调用），判定为工具调用循环，终止推理循环",
+                    consecutive_no_content_iterations
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Warning(format!(
+                        "模型连续 {} 次迭代未输出实际内容（仅思考/工具调用），已判定为工具调用循环并自动停止任务。请简化任务或更换模型后重试。",
+                        consecutive_no_content_iterations
+                    )))
+                    .await;
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(format!(
+                        "任务已自动停止：模型连续 {} 次迭代未输出实际内容（仅思考/工具调用）",
+                        consecutive_no_content_iterations
+                    )))
+                    .await;
+                // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
+                self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
+                return Ok((
+                    AgentOutput::Error(format!(
+                        "模型连续 {} 次迭代未输出实际内容（仅思考/工具调用），已自动停止。",
+                        consecutive_no_content_iterations
+                    )),
+                    std::mem::take(&mut self.messages),
+                ));
+            }
+
+            // R9-IMPROVE-012 (POWER-INHIBIT-001): 刷新防休眠锁。
+            // systemd/caffeinate 的 inhibit 锁会在 REFRESH_INTERVAL_SECS（30 分钟）后过期，
+            // 此前 refresh_if_needed 从未被生产代码调用，导致长任务（如夜间构建、长会话推理）
+            // 运行超过 30 分钟后系统进入休眠，任务中断。现在在主循环每次迭代时刷新。
+            crate::power_inhibit::refresh_if_needed();
+
+            match self.state.state {
+                AgentState::BuildingPrompt => {
+                    self.emit_state_change(AgentState::BuildingPrompt);
+                    info!(
+                        "进入 BuildingPrompt 状态，消息数={}, 迭代={}",
+                        self.messages.len(),
+                        self.state.iteration
+                    );
+                    if let Err(e) = self.step_build_prompt().await {
+                        let msg = format!("{}", e);
+                        error!("BuildingPrompt 步骤失败: {}", msg);
+                        // R10-DEEP-015: 发布 ErrorOccurred 事件到 EventBus
+                        // R9-BUG-003: 仅在 session_id 存在时发布事件，避免使用 "__default__" 硬编码
+                        if let Some(sid) = self.session_id.as_deref() {
+                            crate::event_bus::publish_error(sid, "building_prompt", &msg);
+                        }
+                        self.state.error_message = Some(msg);
+                        self.state.state = AgentState::Error;
+                        continue;
+                    }
+                    info!("BuildingPrompt 步骤完成，当前状态={:?}", self.state.state);
+                }
+
+                AgentState::Inferring => {
+                    self.emit_state_change(AgentState::Inferring);
+                    info!(
+                        "进入 Inferring 状态，消息数={}, 迭代={}",
+                        self.messages.len(),
+                        self.state.iteration
+                    );
+                    if let Err(e) = self.step_infer().await {
+                        let msg = format!("{}", e);
+
+                        // P0-1：PrepareRequest 钩子门控拒绝是**策略性控制流**（语义等同
+                        // 用户主动终止本轮），不是推理故障：不发 ErrorOccurred、不重试、
+                        // 不进 Error 终态，以普通 Done 回复干净收尾，保证 GUI 正常结束。
+                        if let CoreError::HookGateDenied(reason) = e {
+                            warn!("本轮请求被 PrepareRequest 钩子拦截，干净终止: {}", reason);
+                            let notice = format!("本轮请求已被钩子拦截：\n\n{}", reason);
+                            // 先发中性 Warning（前端渲染为系统提示，非红色错误），
+                            // 再发 Done 正常收尾（停止 spinner），避免前端无 token
+                            // 事件时实时视图看不到拦截原因。
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Warning(notice.clone()))
+                                .await;
+                            self.messages.push(ChatMessage::assistant(&notice));
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Done {
+                                    output: AgentOutput::Text(notice.clone()),
+                                })
+                                .await;
+                            if let Some(sid) = self.session_id.as_deref() {
+                                crate::event_bus::publish_session_ended(
+                                    sid,
+                                    crate::event_bus::SessionEndReason::Cancelled,
+                                );
+                            }
+                            self.state.state = AgentState::Idle;
+                            self.state.error_message = None;
+                            self.save_context_snapshot().await;
+                            // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
+                            self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
+                            return Ok((
+                                AgentOutput::Text(notice),
+                                std::mem::take(&mut self.messages),
+                            ));
+                        }
+
+                        error!("Inferring 步骤失败: {}", msg);
+                        // R10-DEEP-015: 发布 ErrorOccurred 事件
+                        if let Some(sid) = self.session_id.as_deref() {
+                            crate::event_bus::publish_error(sid, "inferring", &msg);
+                        }
+
+                        // M6 加固：取消错误跳过 task_retry，直接终止循环
+                        //
+                        // 取消是用户主动行为（cancellation_token 已被触发），
+                        // 不应走 task_retry 路径（否则会重新推理与用户意图相悖）。
+                        // 同时下一轮循环边界的 is_cancelled() 检查会捕获并返回。
+                        if self.cancellation_token.is_cancelled() {
+                            info!("推理因取消失败，跳过 task_retry 终止循环");
+                            self.state.error_message = Some(msg);
+                            self.state.state = AgentState::Error;
+                            continue;
+                        }
+
+                        // 认证/凭证类错误，或持久限流(HTTP 429)：
+                        // 这类错误重试同一模型毫无意义（同样的坏 Key/同样被限流的 Key 会再次失败），
+                        // 直接尝试切换到备用模型（simple ↔ complex，往往落在另一提供商）。
+                        // 尤其 SCNet 等国内聚合网关会间歇性 429，HTTP 层退避重试耗尽后若仍失败，
+                        // 切到备用提供商能让任务继续，避免因单个提供商限流而整体失败。
+                        let is_rate_limited = matches!(
+                            ToolErrorClass::from_error_message(&msg),
+                            ToolErrorClass::RateLimited
+                        );
+                        if (self.is_auth_error(&msg) || is_rate_limited)
+                            && !self.model_recovery_attempted
+                        {
+                            let cause = if is_rate_limited {
+                                "提供商限流(HTTP 429)，自动切到备用模型"
+                            } else {
+                                "API Key 无效或过期（认证失败）"
+                            };
+                            if self.try_model_recovery(cause).await {
+                                info!("{} 触发模型切换，回退到备用模型后重试", cause);
+                                self.transition_to(AgentState::BuildingPrompt, None);
+                                continue;
+                            }
+                            // 认证/限流失败且无可切换备用模型 → 走 attempt_task_retry，
+                            // 会被判定为"不可重试"并进入 Error 状态，给出明确失败提示。
+                        }
+
+                        // 尝试任务级重试（双层重试 Layer 2）
+                        // 对标 MiMo-Code 的三层 Retry 机制：步骤级重试（Layer 1）
+                        // 已在 step_decide 中处理，此处是任务级重试（Layer 2）。
+                        if self.attempt_task_retry(&msg).await {
+                            // 重试成功，回到 BuildingPrompt 重新推理
+                            self.transition_to(AgentState::BuildingPrompt, None);
+                            continue;
+                        }
+
+                        // 重试耗尽，进入 Error 状态
+                        self.state.error_message = Some(msg);
+                        self.state.state = AgentState::Error;
+                        continue;
+                    }
+                    // 本次推理产出了正文 Token → 重置会话级无正文超时计时器
+                    if self
+                        .last_inference_content
+                        .as_ref()
+                        .map(|c| !c.trim().is_empty())
+                        .unwrap_or(false)
+                    {
+                        consecutive_no_content_iterations = 0;
+                        last_no_content_tool_signature = None;
+                        adaptive_nudge_done = false;
+                        // 真正向用户输出了正文 → 重置 run 级墙钟（卡死黑洞检测基准）
+                        last_wall_content_instant = std::time::Instant::now();
+                        // 正文已产出，清空累计的工具阻塞时间（重新起算）
+                        wall_tool_blocked = std::time::Duration::ZERO;
+                        // 产出感知总超时的滚动基准同步重置：有正文输出即视为有产出
+                        last_activity_instant = std::time::Instant::now();
+                    } else {
+                        // 本次推理仅产出思考/工具调用而无正文。
+                        // 改进：若模型调用了与上次不同的工具（正在推进任务），视为正常
+                        // 探索进展，重置连续无正文计数；仅当重复调用相同工具（病态循环）
+                        // 或纯思考无工具调用时递增。修复：原实现任何无正文迭代都递增，
+                        // search_files→read_file 等正常探索序列 4 次即被误判为
+                        // "工具调用循环"而停止任务。
+                        let current_signature = self
+                            .last_inference_tool_calls
+                            .as_ref()
+                            .map(|tcs| tool_calls_signature(tcs));
+                        let is_pathological;
+                        match current_signature {
+                            Some(sig) => {
+                                if last_no_content_tool_signature.as_deref() != Some(sig.as_str()) {
+                                    // 工具调用发生变化 → 正常进展，重置计数
+                                    consecutive_no_content_iterations = 0;
+                                    adaptive_nudge_done = false;
+                                    // 同步重置会话级无正文超时计时器：工具调用变化说明模型
+                                    // 在积极推进任务（而非陷入循环），不应被时间超时误杀。
+                                    last_content_instant = std::time::Instant::now();
+                                    // 注意：不要重置 last_wall_content_instant（run 级墙钟）
+                                    // 因为工具调用变化不等于产出正文，病态循环可能通过改变
+                                    // 工具调用参数绕过检测。墙钟应仅在真正产出正文 token
+                                    // 时才重置（见上方 6766 行），这样 no_content_wall_clock_timeout
+                                    // 才能正确检测"全程无正文输出"的卡死黑洞。
+                                    is_pathological = false;
+                                } else {
+                                    // 重复相同工具调用 → 病态循环信号，递增
+                                    consecutive_no_content_iterations += 1;
+                                    is_pathological = true;
+                                }
+                                last_no_content_tool_signature = Some(sig);
+                            }
+                            None => {
+                                // 无工具调用（纯思考）→ 递增
+                                consecutive_no_content_iterations += 1;
+                                last_no_content_tool_signature = None;
+                                is_pathological = true;
+                            }
+                        }
+
+                        // ── 自适应推进守护：硬停前先注入一条保持 turn 存活的
+                        //    进度检查提示（对齐 Reasonix todoProgressNudge）。
+                        //    计数达到阈值一半时，把窗口重置，让模型有机会回应。──
+                        if let Some(nudge_at) = adaptive_stall_nudge_should_fire(
+                            is_pathological,
+                            consecutive_no_content_iterations,
+                            max_no_content_iterations,
+                            adaptive_nudge_done,
+                        ) {
+                            adaptive_nudge_done = true;
+                            // 重置检测窗口：模型将在下轮拿着 nudge 提示继续推进，
+                            // 若仍然停滞则继续计数，最终撞上硬停阈值或墙钟兜底。
+                            consecutive_no_content_iterations = 0;
+                            last_no_content_tool_signature = None;
+                            let nudge = format!(
+                                "进度检查：模型已连续 {} 轮未向用户输出实际内容（仅思考或重复工具调用）。\
+                                 请重新评估当前进展：若当前事项已完成就收尾汇报；\
+                                 若剩余工作需要在方案或工具上改变思路，就切换另一种更有效的方式继续推进；\
+                                 若你遇到了真正的阻碍或需要用户决策，请在最终答复中清楚地说明原因和后续选项。\
+                                 请不要仅仅为了重置本检查而重复读取、运行命令或写文件。",
+                                nudge_at
+                            );
+                            self.messages.push(ChatMessage::user(&nudge));
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Warning("识别到模型可能陷入无实质进展循环，已注入进度检查提示请其重评估并继续（第 1 次）。".to_string()))
+                                .await;
+                            info!(
+                                "Turn 存活式自适应守护：连续无正文迭代达 {}，已注入进度检查 nudge 并重置检测窗口",
+                                nudge_at
+                            );
+                        }
+
+                        // 会话级无正文超时检查：仅当表现出病态行为（相同工具调用
+                        // 或纯思考）时才触发。工具调用变化说明模型在正常推进任务，
+                        // 即使耗时长也不应判定为超时。
+                        if no_content_timeout_enabled
+                            && is_pathological
+                            && last_content_instant.elapsed() >= no_content_timeout
+                        {
+                            let timeout_reason = format!(
+                                "连续 {}s 未输出实际内容（{}次迭代）",
+                                no_content_timeout_secs, consecutive_no_content_iterations
+                            );
+                            if self.try_model_recovery(&timeout_reason).await {
+                                // 模型切换成功，重置超时计数器
+                                consecutive_no_content_iterations = 0;
+                                last_no_content_tool_signature = None;
+                                adaptive_nudge_done = false;
+                                // 通知用户模型已切换
+                                continue;
+                            }
+                            warn!(
+                                "Agent 连续 {}s 未产出正文 Token（仅思考/工具调用），终止推理循环",
+                                no_content_timeout_secs
+                            );
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Warning(format!(
+                                    "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止任务。请简化任务或更换模型后重试。",
+                                    no_content_timeout_secs
+                                )))
+                                .await;
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Error(format!(
+                                    "任务已自动停止：模型连续 {}s 未输出实际内容（仅思考/工具调用）",
+                                    no_content_timeout_secs
+                                )))
+                                .await;
+                            // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
+                            self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
+                            return Ok((
+                                AgentOutput::Error(format!(
+                                    "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止。",
+                                    no_content_timeout_secs
+                                )),
+                                std::mem::take(&mut self.messages),
+                            ));
+                        }
+                    }
+                    if max_low_output_enabled {
+                        let iter_tools: Vec<(&str, bool)> = self
+                            .last_inference_tool_calls
+                            .as_ref()
+                            .map(|tcs| {
+                                tcs.iter()
+                                    .map(|tc| {
+                                        let name = tc.function.name.as_str();
+                                        (name, self.is_readonly_tool(name))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let content_chars = self
+                            .last_inference_content
+                            .as_deref()
+                            .map(|c| c.trim().chars().count())
+                            .unwrap_or(0);
+                        if is_low_output_iteration(&iter_tools, content_chars) {
+                            low_output_iterations += 1;
+                        } else {
+                            low_output_iterations = 0;
+                            low_output_nudge_done = false;
+                        }
+
+                        // 硬停：已给过一次收敛提示仍连续只读空转 → 判定为打转
+                        if low_output_iterations >= max_low_output_iterations {
+                            let reason = format!(
+                                "连续 {} 轮只读探索且无实质产出（未修改任何文件、未更新任务清单、正文过短）",
+                                low_output_iterations
+                            );
+                            // 先尝试切换备用模型（排障兜底），失败才真正止损
+                            if self.try_model_recovery(&reason).await {
+                                low_output_iterations = 0;
+                                low_output_nudge_done = false;
+                                continue;
+                            }
+                            warn!(
+                                "低产出空转守卫：{}，终止推理循环（阈值 {}）",
+                                reason, max_low_output_iterations
+                            );
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Warning(format!(
+                                    "{}。已多次提示收敛仍未推进，任务已自动停止。请把任务拆小或更换模型后重试。",
+                                    reason
+                                )))
+                                .await;
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Error(format!(
+                                    "任务已自动停止：{}",
+                                    reason
+                                )))
+                                .await;
+                            // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
+                            self.settle_all_async_tools("任务已停止，不再等待后台任务").await;
+                            return Ok((
+                                AgentOutput::Error(format!("{}，已自动停止。", reason)),
+                                std::mem::take(&mut self.messages),
+                            ));
+                        }
+
+                        // 自适应收敛提示：达阈值一半时给模型一次自纠机会
+                        if let Some(nudge_at) = adaptive_stall_nudge_should_fire(
+                            true,
+                            low_output_iterations,
+                            max_low_output_iterations,
+                            low_output_nudge_done,
+                        ) {
+                            low_output_nudge_done = true;
+                            let nudge = format!(
+                                "（系统提示）你已连续 {} 轮只做只读探索：既没有修改任何文件，\
+                                 也没有向用户输出实质内容。请立即停止重复读取和重复推导——\
+                                 先把你已经确认的问题、结论一次性完整列出来交给用户；\
+                                 若任务确实需要动手改代码，就基于现有信息直接开始修改；\
+                                 若任务只需分析，就直接给出最终结论并结束。",
+                                nudge_at
+                            );
+                            self.messages.push(ChatMessage::user(&nudge));
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Warning(format!(
+                                    "识别到模型连续 {} 轮只读探索且无实质产出，已注入收敛提示请其整理结论并推进。",
+                                    nudge_at
+                                )))
+                                .await;
+                            info!(
+                                "低产出空转守卫：连续低产出迭代达 {}，已注入收敛提示（累计 {}）",
+                                nudge_at, low_output_iterations
+                            );
+                        }
+                    }
+                    info!("Inferring 步骤完成，当前状态={:?}", self.state.state);
+                }
+
+                AgentState::Deciding => {
+                    self.emit_state_change(AgentState::Deciding);
+                    info!(
+                        "进入 Deciding 状态，消息数={}, 迭代={}",
+                        self.messages.len(),
+                        self.state.iteration
+                    );
+                    if let Err(e) = self.step_decide().await {
+                        let msg = format!("{}", e);
+                        error!("Deciding 步骤失败: {}", msg);
+                        // R9-BUG-003: 仅在 session_id 存在时发布事件
+                        if let Some(sid) = self.session_id.as_deref() {
+                            crate::event_bus::publish_error(sid, "deciding", &msg);
+                        }
+                        self.state.error_message = Some(msg);
+                        self.state.state = AgentState::Error;
+                        continue;
+                    }
+                    info!("Deciding 步骤完成，当前状态={:?}", self.state.state);
+                }
+
+                AgentState::Executing => {
+                    self.emit_state_change(AgentState::Executing);
+                    info!(
+                        "进入 Executing 状态，消息数={}, 迭代={}",
+                        self.messages.len(),
+                        self.state.iteration
+                    );
+                    // 工具同步阻塞执行阶段：将这段"模型被长耗时工具阻塞"的时间从
+                    // run 级无正文墙钟中扣除，避免合法长任务（打包/编译/安装）被误杀停；
+                    // 同时保留对"纯思考/空转/病态工具循环"的兜底检测（见墙钟检查处）。
+                    let exec_start = std::time::Instant::now();
+
+                    // ── 工具执行阶段兜底（修复"run_command 卡死后一直转圈、停止无响应"）──
+                    // 此前 step_execute() 是无外层超时、也不与取消令牌竞态的裸 `.await`：
+                    // 一旦某个工具内部的 await 永不返回（未自护的 MCP/task/hook、或守护进程
+                    // 持续占用管道的旧场景），run 级超时检查全停留在每轮状态机顶部无法执行，
+                    // → Agent 无限"转圈"、输入/输出 Token 均为 0；用户点"停止"也因取消只
+                    // 写入工具内部 select 而无反应，只能手工强制中断。
+                    // 此处给工具阶段外包一层竞态：
+                    //   ① 取消令牌 → "停止"按钮对任何卡死工具立即生效；
+                    //   ② 前台上限 → 工具执行超过上限即强制中止返回，防止无限卡死。
+                    // 被 drop 的 run_command future 会由 ProcessTreeChild::drop 回收整棵进程树；
+                    // 已转入后台的命令仍留在 executor 后台表由看护轮询继续管理，不受影响。
+                    const TOOL_PHASE_WALL_SECS: u64 = 1800; // 30 分钟上限，远超任何合法长任务
+                                                              // v1.0.412：从 1200s 放宽——子代理单批墙钟 1200s（150 轮 / 90% 预算），
+                                                              // 需为同批留出余量；编译期护栏见 subagent.rs。
+                                                            // step_err/step_aborted 是独立于 self 的局部变量，可在 select 分支内赋值
+                                                            // （工具 future 持 &mut self，分支内不得触碰 self）。
+                    let mut step_err: Option<crate::error::CoreError> = None;
+                    let mut step_aborted = false;
+                    {
+                        // 内层作用域：让工具 future 在 select 结束后立即被 drop，
+                        // 及时释放其对 self 的独占借用，外层才可安全继续访问 self。
+                        let tool_cancel = self.cancellation_token.clone();
+                        let tool_exec = self.step_execute();
+                        tokio::pin!(tool_exec);
+                        tokio::select! {
+                            biased;
+                            _ = tool_cancel.cancelled() => { step_aborted = true; }
+                            r = &mut tool_exec => match r {
+                                Ok(()) => {}
+                                Err(e) => step_err = Some(e),
+                            },
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(TOOL_PHASE_WALL_SECS)) => {
+                                step_aborted = true;
+                            }
+                        };
+                    }
+                    // 工具 future 已被消费/丢弃，独占借用释放，可安全访问 self。
+                    if let Some(e) = step_err {
+                        let msg = format!("{}", e);
+                        error!("Executing 步骤失败: {}", msg);
+                        if let Some(sid) = self.session_id.as_deref() {
+                            crate::event_bus::publish_error(sid, "executing", &msg);
+                        }
+                        self.state.error_message = Some(msg);
+                        self.state.state = AgentState::Error;
+                        continue;
+                    }
+                    if step_aborted {
+                        let cancelled = self.cancellation_token.is_cancelled();
+                        if cancelled {
+                            warn!(
+                                "Executing 阶段收到停止信号，已中止工具执行（不再等待工具自清理）"
+                            );
+                            // 配对被中止工具的前端事件，避免工具卡片永久转圈
+                            self.emit_dangling_tool_finished("用户停止：工具执行被中止")
+                                .await;
+                        } else {
+                            warn!(
+                                "step_execute 未能在 {}s 兜底上限内返回，已强制中止工具执行（原工具 future 被丢弃、进程树由 Drop 回收）",
+                                TOOL_PHASE_WALL_SECS
+                            );
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Error(format!(
+                                    "工具执行超过 {}s 兜底上限，系统已强制终止本次操作并恢复（可能是命令挂起或被守护进程阻塞）。",
+                                    TOOL_PHASE_WALL_SECS
+                                )))
+                                .await;
+                            // 为 Started 但永远等不到 Finished 的工具调用补发失败事件；
+                            // 下一轮 BuildingPrompt 的 repair_unpaired_tool_calls 会补
+                            // 占位 tool_result 保证 API 合法。
+                            self.emit_dangling_tool_finished(&format!(
+                                "工具阶段超过 {}s 兜底上限，执行被强制中止",
+                                TOOL_PHASE_WALL_SECS
+                            ))
+                            .await;
+                            // 当前仍卡在 Executing 且令牌未取消：交回给模型重新决策下一步，
+                            // 而不是让状态机在未知扇区无限转圈。
+                            self.state.state = AgentState::BuildingPrompt;
+                        }
+                    }
+                    wall_tool_blocked += exec_start.elapsed();
+                    // 产出感知总超时的滚动基准同步重置：有工具执行即视为有产出，
+                    // 持续推进的长任务（打包/编译/安装等长工具）不会因固定墙钟被误杀停。
+                    last_activity_instant = std::time::Instant::now();
+                    info!("Executing 步骤完成，当前状态={:?}", self.state.state);
+                }
+
+                AgentState::Compacting => {
+                    self.emit_state_change(AgentState::Compacting);
+                    // R-COMPACT-VISIBLE: 压缩提示已由 step_compact() 内部统一发送，
+                    // 此处避免重复（用户只需要看到一句精简的提示）
+                    if let Err(e) = self.step_compact().await {
+                        let msg = format!("{}", e);
+                        error!("Compacting 步骤失败: {}", msg);
+                        if let Some(sid) = self.session_id.as_deref() {
+                            crate::event_bus::publish_error(sid, "compacting", &msg);
+                        }
+                        self.state.error_message = Some(msg);
+                        self.state.state = AgentState::Error;
+                        continue;
+                    }
+                    // 压缩完成后保存 context_snapshot
+                    self.save_context_snapshot().await;
+                }
+
+                AgentState::Responding => {
+                    self.emit_state_change(AgentState::Responding);
+                    // 收尾前兜底：若用户在本轮收尾前才「插话」（运行时补充指令），
+                    // 迭代边界 drain_steering_queue 与 G14 工具后注入可能都已错过消费点，
+                    // 直接收尾会让插话残留队列、指令得不到执行。发现未消费的软中断则
+                    // 重新进入主循环（drain 后下一轮推理即把插话作为用户指令注入）。
+                    if let Some(sid) = self.session_id.as_deref() {
+                        if crate::soft_interrupt::pending_count(sid) > 0 {
+                            info!("收尾前发现未消费的插话软中断，重新进入主循环以执行用户指令");
+                            self.drain_steering_queue().await;
+                            continue;
+                        }
+                    }
+
+                    // v1.0.456：压缩摘要回显防线（与上方插话重入同一模式：注入
+                    // 纠正消息后 continue 重入主循环；digest_echo_retry_used 保证
+                    // 每轮任务至多重试一次，不会循环）。实测 Done.output 与
+                    // 会话末条 assistant 均为「[历史消息摘要: …]」原文——弱模型在
+                    // 收尾轮把刚折叠注入的摘要复述成了"最终报告"。
+                    if Self::is_compaction_digest_echo(&self.extract_final_response())
+                        && !self.digest_echo_retry_used
+                    {
+                        self.digest_echo_retry_used = true;
+                        warn!("最终回复是压缩摘要回显，注入纠正提示重入主循环重试一次");
+                        self.messages.push(ChatMessage::user(
+                            "<system-reminder>你上一条回复输出的是上下文压缩摘要的原文，而不是任务总结，这是无效回复。请基于你本次的实际工作（做了什么、修改/验证了哪些文件、结论与遗留问题）重新输出真正的任务总结；严禁复述任何以「[历史消息摘要」或「[已压缩历史摘要]」开头的段落。</system-reminder>".to_string(),
+                        ));
+                        continue;
+                    }
+
+                    // ── 收尾前等待后台任务（异步 tool result 的兜底）──────────
+                    // 模型已给出最终回复，但还有后台任务在飞（并行子代理 / 后台命令）。
+                    // 此时若直接收尾，那些产出会被静默丢弃 —— 正是此前「子代理白跑」
+                    // 的另一半成因。这里做**有界**等待：等到一个完成或最近 deadline
+                    // 到期；拿到结果就回填并重入主循环，让模型基于真实结果继续。
+                    //
+                    // 有界性由两层保证：任务自身的 max_wait（默认 600s）与这里的
+                    // 剩余总超时窗口；且每轮等待后任务必然从登记表移除（完成或放弃），
+                    // 所以不会形成无限循环。
+                    //
+                    // v1.0.447：改成 while —— 一次 `wait_settle` 可能先捞到**非阻塞**
+                    // 结果（后台命令跑完了），此时阻塞型任务（子代理批次）仍在飞，
+                    // 若就此收尾会把它的结论一起放弃掉。循环直到「没有阻塞型任务」
+                    // 或「等不到结果」为止。
+                    let mut reenter_main_loop = false;
+                    while self.has_blocking_async_tools() {
+                        let remaining_budget = self
+                            .config
+                            .agent_timeout_secs
+                            .saturating_sub(last_activity_instant.elapsed().as_secs());
+                        let hard_cap = std::time::Duration::from_secs(
+                            remaining_budget.min(crate::async_tool::ASYNC_TOOL_MAX_WAIT_SECS),
+                        );
+                        if hard_cap == std::time::Duration::ZERO {
+                            break;
+                        }
+                        info!(
+                            "收尾前等待后台任务：{} 个在飞（{}），上限 {}s",
+                            self.async_tools.len(),
+                            self.async_tools.pending_labels().join("、"),
+                            hard_cap.as_secs()
+                        );
+                        let before = self.async_tools.len();
+                        let got = self.wait_async_tools_at_settlement(hard_cap).await;
+                        // 等待本身是有效活动：不刷新会让「产出感知超时」
+                        // 把这段时间算成模型卡死（后台任务跑 5 分钟很常见）。
+                        last_activity_instant = std::time::Instant::now();
+                        if got {
+                            // 拿到阻塞型结论：回到主循环让模型基于真实结果继续。
+                            self.handle_event(AgentEvent::UserMessage(
+                                "后台任务已有结果返回，请继续。".to_string(),
+                            ))
+                            .await?;
+                            reenter_main_loop = true;
+                            break;
+                        }
+                        // got == false 有两种情况，只能靠「登记表是否变短」区分：
+                        //   ① 只回收到非阻塞结果（已回填）而阻塞型仍在飞 → 继续等
+                        //   ② 什么都没收到（deadline / 预算耗尽）→ 必须退出，
+                        //      否则 `has_blocking_async_tools()` 恒为真会死等。
+                        if self.async_tools.len() >= before {
+                            break;
+                        }
+                    }
+                    if reenter_main_loop {
+                        continue;
+                    }
+                    // 拿不到结果（已超时 / 预算耗尽 / 只剩非阻塞任务）→ 收口剩余任务，
+                    // 把占位结果改写成可读说明，绝不给模型留一句「后台执行中」。
+                    //
+                    // v1.0.447：必须在 `has_blocking_async_tools()` 判断**之外**执行——
+                    // 此前只在该分支内清理，纯后台命令的占位会带着「结果会自动回填」
+                    // 的承诺被留在历史里，而回填再也不会发生。
+                    self.settle_all_async_tools("任务已收尾，不再等待后台任务")
+                        .await;
+
+                    // Responding 状态下自动转换到 Idle
+                    if let Err(e) = self.handle_event(AgentEvent::FinalResponse).await {
+                        let msg = format!("{}", e);
+                        error!("Responding 状态转换失败: {}", msg);
+                        if let Some(sid) = self.session_id.as_deref() {
+                            crate::event_bus::publish_error(sid, "responding", &msg);
+                        }
+                        self.state.error_message = Some(msg);
+                        self.state.state = AgentState::Error;
+                        continue;
+                    }
+                    // 最终回复已在 step_decide 中提取
+                    let mut final_text = self.extract_final_response();
+                    // v1.0.336：归一化双份总结（长正文 + <summary-start> 精简块并存时
+                    // 只保留规范块），防止前端把同一结论渲染两遍。归一化后同步回写
+                    // 最后一条 assistant 消息，保证 Done 事件、持久化会话、上下文
+                    // 三处内容一致（否则重开会话仍会看到双份）。
+                    let normalized = Self::normalize_final_summary(&final_text);
+                    if normalized != final_text {
+                        final_text = normalized;
+                        if let Some(last_assistant) = self
+                            .messages
+                            .iter_mut()
+                            .rev()
+                            .find(|m| m.role == "assistant")
+                        {
+                            last_assistant.content =
+                                sinocode_models::types::MessageContent::Text(final_text.clone());
+                        }
+                    }
+
+                    // 自动提交钩子（借鉴 Aider 的自动提交机制）
+                    if self.config.auto_commit_after_task {
+                        if let Err(e) = self.auto_commit().await {
+                            warn!("自动提交失败: {}", e);
+                        }
+                    }
+
+                    // 计算任务耗时（需在 final_text 移动前计算）
+                    let elapsed_ms = run_start.elapsed().as_millis() as u64;
+                    // 发送任务完成通知（借鉴 jcode notify_email），需在 final_text 移动前调用
+                    Self::notify_task_completed(&self, &final_text, elapsed_ms).await;
+
+                    // 任务正常完成：把现成最终回复沉淀为决策记忆（无额外 LLM 调用，失败不阻断）
+                    self.auto_capture_if_enabled(&final_text, self.turn_had_tool_call)
+                        .await;
+
+                    let output = AgentOutput::Text(final_text);
+
+                    // 发送会话统计（在 Done 之前）
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::SessionStats {
+                            total_input_tokens: self.state.total_input_tokens,
+                            total_output_tokens: self.state.total_output_tokens,
+                            total_cost_usd: self.state.total_cost_usd,
+                            tool_call_count: self.state.tool_call_count,
+                            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
+                            iteration_count: self.state.iteration,
+                            elapsed_duration_ms: elapsed_ms,
+                        })
+                        .await;
+
+                    // P0-1：轮次收尾触发 FinishTurn 钩子（Observer 模式，不阻塞）
+                    self.trigger_finish_turn_hook().await;
+
+                    // 任务正常结束：若已有任务步骤计划，将当前步推进到完成态，前端可据此勾选全部
+                    if !self.state.task_steps.is_empty() {
+                        self.state.task_current = self.state.task_steps.len();
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::TaskSteps {
+                                steps: self.state.task_steps.clone(),
+                                current: self.state.task_steps.len(),
+                            })
+                            .await;
+                    }
+                    // 不再生成无意义的兜底步骤（"步骤1、步骤2..."），
+                    // 避免误导用户；前端会正确显示 "0/0 步已完成" 或直接隐藏进度条
+
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Done {
+                            output: output.clone(),
+                        })
+                        .await;
+                    // G7: 发布会话结束事件到 Event Bus（借鉴 jcode bus）
+                    if let Some(sid) = &self.session_id {
+                        crate::event_bus::publish_session_ended(
+                            sid,
+                            crate::event_bus::SessionEndReason::Completed,
+                        );
+                    }
+                    info!("Agent Loop 正常结束，共迭代 {} 次", self.state.iteration);
+                    // 发送任务完成通知（借鉴 jcode notify_email）
+                    // P0-2：任务轮完成后，后台预生成缓存对齐的轮次摘要备用
+                    // （不阻塞返回；压缩触发时直接拼装「预生成摘要 + verbatim tail」）
+                    // C3：携带与主请求一致的工具 schema，后台摘要请求同样命中输入缓存。
+                    let digest_tools = self.tool_definitions().await;
+                    self.context.spawn_turn_digest_if_worthwhile(
+                        &self.messages,
+                        self.provider.clone(),
+                        self.model_name().to_string(),
+                        if digest_tools.is_empty() {
+                            None
+                        } else {
+                            Some(digest_tools)
+                        },
+                    );
+                    // v1.0.447：兜底收口（正常路径已在 Responding 收过，此处防的是
+                    // UserInterrupt 等其它转入 Idle 的路径）：占位不留「后台执行中」。
+                    self.settle_all_async_tools("任务已结束，不再等待后台任务")
+                        .await;
+                    // 返回前保存 context_snapshot
+                    self.save_context_snapshot().await;
+                    return Ok((output, std::mem::take(&mut self.messages)));
+                }
+
+                AgentState::Error => {
+                    let err_msg = self
+                        .state
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "未知错误".to_string());
+
+                    // 计算任务耗时
+                    let elapsed_ms = run_start.elapsed().as_millis() as u64;
+
+                    // 发送会话统计（即使在错误退出时也发送）
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::SessionStats {
+                            total_input_tokens: self.state.total_input_tokens,
+                            total_output_tokens: self.state.total_output_tokens,
+                            total_cost_usd: self.state.total_cost_usd,
+                            tool_call_count: self.state.tool_call_count,
+                            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
+                            iteration_count: self.state.iteration,
+                            elapsed_duration_ms: elapsed_ms,
+                        })
+                        .await;
+
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Error(err_msg.clone()))
+                        .await;
+                    // G7: 发布会话结束事件到 Event Bus（借鉴 jcode bus）
+                    if let Some(sid) = &self.session_id {
+                        crate::event_bus::publish_session_ended(
+                            sid,
+                            crate::event_bus::SessionEndReason::Crashed,
+                        );
+                    }
+                    // 发送任务失败通知（借鉴 jcode notify_email）
+                    Self::notify_task_failed(&self, &err_msg, elapsed_ms).await;
+                    // v1.0.447：错误退出同样要收口，否则占位永远停在「后台执行中」
+                    self.settle_all_async_tools("任务出错退出，不再等待后台任务")
+                        .await;
+                    // 返回前保存 context_snapshot
+                    self.save_context_snapshot().await;
+                    return Ok((
+                        AgentOutput::Error(err_msg),
+                        std::mem::take(&mut self.messages),
+                    ));
+                }
+
+                AgentState::Idle => {
+                    // 不应该在这里到达 Idle，如果到达则返回错误
+                    return Err(CoreError::Internal(
+                        "Agent Loop 在非预期状态下到达 Idle".to_string(),
+                    ));
+                }
+
+                AgentState::WaitingApproval => {
+                    // 等待审批状态：阻塞等待外部审批信号
+                    // 同时处理风险等级审批、执行器权限拒绝、doom_loop 三种场景
+
+                    // ── doom_loop 专用处理分支 ──
+                    // 对标 MiMo-Code permission.ask({permission: "doom_loop"})
+                    if self.pending_doom_loop {
+                        let decision = if let Some(ref mut approval_rx) = self.approval_rx {
+                            // 使用 select! 同时监听审批信号和取消令牌，
+                            // 避免在 approval_rx.recv().await 上无限阻塞
+                            // biased 确保取消信号优先于审批消息，保证取消即时性
+                            tokio::select! {
+                                biased;
+                                _ = self.cancellation_token.cancelled() => {
+                                    info!("doom_loop 审批等待被取消（cancellation_token）");
+                                    None
+                                }
+                                d = approval_rx.recv() => d,
+                            }
+                        } else {
+                            warn!("未设置审批通道，doom_loop 自动拒绝");
+                            None
+                        };
+
+                        self.pending_doom_loop = false;
+
+                        match decision {
+                            Some(ApprovalDecision::Approved)
+                            | Some(ApprovalDecision::ApprovedAll)
+                            // v1.0.437：doom_loop 场景下「加入白名单某路径」同样
+                            // 表达「允许继续」，走同一批准分支即可
+                            // （路径白名单本身已在 WaitingApproval 分支写入）。
+                            | Some(ApprovalDecision::ApprovedWithPath { .. }) => {
+                                info!("用户批准 doom_loop 继续，清空循环状态");
+                                // 清空 Agent 层循环检测状态
+                                self.state.recent_tool_signatures.clear();
+                                self.state.loop_detection_count = 0;
+                                self.state.failed_approaches.clear();
+                                self.pending_permission_denied.clear();
+
+                                // 清空 Executor 层 doom_loop 历史
+                                // （避免 Executor 的 check_doom_loop 再次拒绝已批准的工具）
+                                self.executor.clear_doom_loop_history().await;
+
+                                // 将工具添加到 runtime_overrides，使 Executor 跳过 doom_loop 检查
+                                // （Executor 的 check_doom_loop 在 runtime_overrides 检查之后）
+                                // R16-DEEP-041: 同时记录到 temp_approved_tools，step_execute 结束后清理
+                                let overrides = self.executor.context().runtime_overrides.clone();
+                                {
+                                    let mut overrides_write =
+                                        overrides.write().unwrap_or_else(|e| e.into_inner());
+                                    for tc in &self.pending_tool_calls {
+                                        let name = tc.function.name.clone();
+                                        overrides_write.insert(name.clone());
+                                        self.temp_approved_tools.insert(name);
+                                    }
+                                }
+
+                                // ApprovedAll：将工具加入持久化信任列表
+                                if matches!(decision, Some(ApprovalDecision::ApprovedAll)) {
+                                    for tc in &self.pending_tool_calls {
+                                        self.config.trusted_tools.insert(tc.function.name.clone());
+                                    }
+                                    if let Err(e) = self.save_trusted_tools().await {
+                                        warn!("保存信任工具失败: {}", e);
+                                    }
+                                }
+
+                                // pending_tool_calls 保留，fire UserApproved → Executing
+                                self.handle_event(AgentEvent::UserApproved).await?;
+                            }
+                            Some(ApprovalDecision::Rejected { reason }) => {
+                                info!("用户拒绝 doom_loop: {}，注入策略调整提示", reason);
+                                // 为 pending_tool_calls 添加 tool_result 反馈
+                                // （避免孤儿 tool_calls 导致 API 400 错误）
+                                for tc in &self.pending_tool_calls {
+                                    let feedback = format!(
+                                        "工具 '{}' 的执行被用户拒绝（doom_loop 检测）。\
+                                         请尝试不同的方法或检查上次工具返回的结果，避免重复相同操作。",
+                                        tc.function.name
+                                    );
+                                    self.messages
+                                        .push(ChatMessage::tool_result(&tc.id, &feedback));
+                                }
+                                // 记录循环状态
+                                self.state.loop_detection_count += 1;
+                                let loop_desc = self
+                                    .pending_tool_calls
+                                    .iter()
+                                    .map(|tc| tc.function.name.clone())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                self.state
+                                    .failed_approaches
+                                    .push(format!("重复调用: {}", loop_desc));
+                                // R17-DEEP-002: 限制 failed_approaches 长度，防止无界增长
+                                // （与其他 push 点保持一致，最多保留 5 条）
+                                if self.state.failed_approaches.len() > 5 {
+                                    self.state.failed_approaches.remove(0);
+                                }
+                                self.state.recent_tool_signatures.clear();
+
+                                // 注入策略调整提示
+                                let strategy_hint =
+                                    generate_strategy_hint(&self.state.failed_approaches);
+                                self.messages.push(ChatMessage::system(&strategy_hint));
+
+                                // 多次循环拒绝，建议用户介入
+                                if self.state.loop_detection_count >= 3 {
+                                    warn!("doom_loop 循环次数过多，建议用户介入");
+                                    self.messages.push(ChatMessage::system(
+                                        "检测到多次循环尝试，建议用户提供更明确的指示或检查任务是否可行。"
+                                    ));
+                                    self.state.loop_detection_count = 0;
+                                    self.state.failed_approaches.clear();
+                                }
+
+                                // 清空待执行工具，不标记为拒绝（不走 Executing）
+                                self.pending_tool_calls.clear();
+                                self.pending_permission_denied.clear();
+                                // 直接回到 BuildingPrompt 重新推理
+                                self.transition_to(AgentState::BuildingPrompt, None);
+                            }
+                            None => {
+                                info!("doom_loop 审批通道关闭，自动拒绝");
+                                // 为 pending_tool_calls 添加 tool_result 反馈
+                                for tc in &self.pending_tool_calls {
+                                    let feedback = format!(
+                                        "工具 '{}' 的执行被拒绝（doom_loop 检测，审批通道关闭）。",
+                                        tc.function.name
+                                    );
+                                    self.messages
+                                        .push(ChatMessage::tool_result(&tc.id, &feedback));
+                                }
+                                // 同 Rejected 处理
+                                self.state.loop_detection_count += 1;
+                                let loop_desc = self
+                                    .pending_tool_calls
+                                    .iter()
+                                    .map(|tc| tc.function.name.clone())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                self.state
+                                    .failed_approaches
+                                    .push(format!("重复调用: {}", loop_desc));
+                                // R17-DEEP-002: 限制 failed_approaches 长度，防止无界增长
+                                if self.state.failed_approaches.len() > 5 {
+                                    self.state.failed_approaches.remove(0);
+                                }
+                                self.state.recent_tool_signatures.clear();
+
+                                let strategy_hint =
+                                    generate_strategy_hint(&self.state.failed_approaches);
+                                self.messages.push(ChatMessage::system(&strategy_hint));
+
+                                if self.state.loop_detection_count >= 3 {
+                                    warn!("doom_loop 循环次数过多，建议用户介入");
+                                    self.messages.push(ChatMessage::system(
+                                        "检测到多次循环尝试，建议用户提供更明确的指示或检查任务是否可行。"
+                                    ));
+                                    self.state.loop_detection_count = 0;
+                                    self.state.failed_approaches.clear();
+                                }
+
+                                self.pending_tool_calls.clear();
+                                self.pending_permission_denied.clear();
+                                self.transition_to(AgentState::BuildingPrompt, None);
+                            }
+                        }
+                    } else if let Some(ask_call_id) = self.pending_user_input.take() {
+                        // ── ask_user 用户输入等待分支 ──
+                        // 等待用户在 UI 上选择/输入回答，收到后注入 user 消息并继续循环。
+                        // 与审批分支共用 WaitingApproval 状态，通过 pending_user_input 区分。
+                        let answer = if let Some(ref mut user_input_rx) = self.user_input_rx {
+                            // 使用 select! 同时监听用户输入通道和取消令牌，
+                            // 避免在 user_input_rx.recv().await 上无限阻塞
+                            // biased 确保取消信号优先于用户输入，保证取消即时性
+                            tokio::select! {
+                                biased;
+                                _ = self.cancellation_token.cancelled() => {
+                                    info!("ask_user 等待被取消（cancellation_token）");
+                                    None
+                                }
+                                a = user_input_rx.recv() => a,
+                            }
+                        } else {
+                            warn!("未设置用户输入通道，ask_user 自动取消");
+                            None
+                        };
+
+                        match answer {
+                            Some(answer) => {
+                                let answer_trimmed = answer.trim().to_string();
+                                info!("收到 ask_user 用户输入: {}", answer_trimmed);
+                                // 发送工具调用完成事件（前端据此将卡片标记为已回答）
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentStreamEvent::ToolCallFinished {
+                                        call_id: ask_call_id.clone(),
+                                        tool_name: "ask_user".to_string(),
+                                        success: true,
+                                        duration_ms: 0,
+                                        error_message: None,
+                                        recoverable: false,
+                                    })
+                                    .await;
+                                // 将用户回答作为 user 消息注入，模型据此继续
+                                self.messages.push(ChatMessage::user(&answer_trimmed));
+                                self.transition_to(AgentState::BuildingPrompt, None);
+                            }
+                            None => {
+                                // 用户取消或通道关闭：结束本轮（取消令牌已触发时，
+                                // 主循环顶部会检测到并优雅返回）
+                                info!("ask_user 等待被取消或通道关闭，结束本轮");
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentStreamEvent::ToolCallFinished {
+                                        call_id: ask_call_id.clone(),
+                                        tool_name: "ask_user".to_string(),
+                                        success: false,
+                                        duration_ms: 0,
+                                        error_message: Some(
+                                            "ask_user 被取消或通道关闭".to_string(),
+                                        ),
+                                        recoverable: true,
+                                    })
+                                    .await;
+                                self.transition_to(AgentState::BuildingPrompt, None);
+                            }
+                        }
+                    } else {
+                        // ── 常规审批处理（风险等级审批 / 执行器权限拒绝）──
+                        if let Some(ref mut approval_rx) = self.approval_rx {
+                            // 使用 select! 同时监听审批信号和取消令牌，
+                            // 避免在 approval_rx.recv().await 上无限阻塞
+                            // biased 确保取消信号优先于审批消息，保证取消即时性
+                            let decision = tokio::select! {
+                                biased;
+                                _ = self.cancellation_token.cancelled() => {
+                                    info!("常规审批等待被取消（cancellation_token）");
+                                    None
+                                }
+                                d = approval_rx.recv() => d,
+                            };
+                            match decision {
+                                Some(ApprovalDecision::Approved) => {
+                                    info!("用户批准操作，进入执行状态");
+                                    // 将待审批的工具添加到 runtime_overrides，
+                                    // 使执行器跳过权限规则、路径校验等检查
+                                    // R16-DEEP-041: 记录到 temp_approved_tools，step_execute 结束后清理
+                                    // （Approved 仅授权本次调用，不应永久跳过权限检查）
+                                    let overrides =
+                                        self.executor.context().runtime_overrides.clone();
+                                    {
+                                        let mut overrides_write =
+                                            overrides.write().unwrap_or_else(|e| e.into_inner());
+                                        for tc in &self.pending_tool_calls {
+                                            let name = tc.function.name.clone();
+                                            overrides_write.insert(name.clone());
+                                            self.temp_approved_tools.insert(name);
+                                            // 本次允许：命令级会话放行（run_command/bash），
+                                            // 使执行器白名单门 is_command_allowed 在本会话内放行
+                                            if let Some(cmd) = extract_pending_command(tc) {
+                                                self.executor
+                                                    .context()
+                                                    .session_allowed_commands
+                                                    .write()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .insert(cmd);
+                                            }
+                                        }
+                                    }
+                                    self.pending_permission_denied.clear();
+                                    self.handle_event(AgentEvent::UserApproved).await?;
+                                }
+                                Some(ApprovalDecision::ApprovedWithPath { path_pattern }) => {
+                                    // v1.0.437：把用户确认过的**路径模式**加入白名单。
+                                    //
+                                    // 与 `ApprovedAll` 的关键差异：**不**把工具名加入
+                                    // trusted_tools / runtime_overrides —— 那会把该工具
+                                    // 触及的所有路径一并放行，远超用户确认的范围。
+                                    // 这里只放行用户点名的那个路径（或目录）。
+                                    info!("用户批准并将路径加入白名单: {}", path_pattern);
+                                    let pattern = path_pattern.trim();
+                                    if pattern.is_empty() {
+                                        warn!("路径白名单模式为空，回退为本次允许");
+                                        // 空模式等价于 Approved：仅本次放行
+                                        let overrides =
+                                            self.executor.context().runtime_overrides.clone();
+                                        {
+                                            let mut w =
+                                                overrides.write().unwrap_or_else(|e| e.into_inner());
+                                            for tc in &self.pending_tool_calls {
+                                                let name = tc.function.name.clone();
+                                                w.insert(name.clone());
+                                                self.temp_approved_tools.insert(name);
+                                            }
+                                        }
+                                    } else {
+                                        self.executor.context().allow_path(pattern);
+                                        // 持久化到项目 .sinocode/，跨会话生效
+                                        if let Err(e) = self.save_path_allowlist().await {
+                                            warn!("保存路径白名单失败: {}", e);
+                                        }
+                                    }
+                                    // 命令类工具额外按既有机制放行命令本身
+                                    {
+                                        let mut cmds: Vec<String> = Vec::new();
+                                        for tc in &self.pending_tool_calls {
+                                            if let Some(cmd) = extract_pending_command(tc) {
+                                                cmds.push(cmd);
+                                            }
+                                        }
+                                        if !cmds.is_empty() {
+                                            let sac = self
+                                                .executor
+                                                .context()
+                                                .session_allowed_commands
+                                                .clone();
+                                            let mut w =
+                                                sac.write().unwrap_or_else(|e| e.into_inner());
+                                            for c in cmds {
+                                                w.insert(c);
+                                            }
+                                        }
+                                    }
+                                    self.pending_permission_denied.clear();
+                                    self.handle_event(AgentEvent::UserApproved).await?;
+                                }
+                                Some(ApprovalDecision::ApprovedAll) => {
+                                    info!("用户批准本次及后续同类操作（加入白名单）");
+                                    // 启用自动审批低风险操作，后续不再弹出审批提示
+                                    self.config.auto_approve_low_risk = true;
+                                    // 将当前待审批的工具添加到信任列表（持久化白名单）
+                                    let overrides =
+                                        self.executor.context().runtime_overrides.clone();
+                                    // 收集需持久化的命令，释放写锁后再 await，
+                                    // 避免持 std::sync::RwLockWriteGuard 跨 await 导致 future !Send
+                                    let mut persist_commands: Vec<String> = Vec::new();
+                                    {
+                                        let mut overrides_write =
+                                            overrides.write().unwrap_or_else(|e| e.into_inner());
+                                        for tc in &self.pending_tool_calls {
+                                            let tool_name = tc.function.name.clone();
+                                            self.config.trusted_tools.insert(tool_name.clone());
+                                            overrides_write.insert(tool_name);
+                                            // 始终允许：命令级处理（run_command/bash）
+                                            if let Some(cmd) = extract_pending_command(tc) {
+                                                // 1) 会话放行：使执行器白名单门 is_command_allowed 放行（当前会话）
+                                                self.executor
+                                                    .context()
+                                                    .session_allowed_commands
+                                                    .write()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .insert(cmd.clone());
+                                                persist_commands.push(cmd);
+                                            }
+                                        }
+                                    } // 释放 overrides 写锁（sync 作用域，无 await 跨越）
+                                      // 2) 持久化审批规则：跨会话生效，
+                                      //    沙箱 check_command 命中即自动放行
+                                    for cmd in &persist_commands {
+                                        self.add_persistent_command_rule(cmd).await;
+                                    }
+                                    // 持久化信任列表
+                                    if let Err(e) = self.save_trusted_tools().await {
+                                        warn!("保存信任工具失败: {}", e);
+                                    }
+                                    self.pending_permission_denied.clear();
+                                    self.handle_event(AgentEvent::UserApproved).await?;
+                                }
+                                Some(ApprovalDecision::Rejected { reason }) => {
+                                    info!("用户拒绝操作: {}", reason);
+                                    // 将被拒绝的工具调用标记为拒绝，但继续循环
+                                    // 让模型收到拒绝反馈后调整策略，而非直接终止
+                                    self.pending_rejected_ids = self
+                                        .pending_tool_calls
+                                        .iter()
+                                        .map(|tc| tc.id.clone())
+                                        .collect();
+                                    self.pending_tool_calls.clear();
+                                    self.pending_permission_denied.clear();
+                                    // 不再返回 Error 终止循环，而是继续执行步骤
+                                    // step_execute 会为被拒绝的工具添加反馈消息
+                                    self.handle_event(AgentEvent::UserRejected).await?;
+                                }
+                                None => {
+                                    // Channel 已关闭，视为拒绝，继续循环
+                                    warn!("审批 channel 已关闭，自动拒绝操作");
+                                    self.pending_rejected_ids = self
+                                        .pending_tool_calls
+                                        .iter()
+                                        .map(|tc| tc.id.clone())
+                                        .collect();
+                                    self.pending_tool_calls.clear();
+                                    self.pending_permission_denied.clear();
+                                    self.handle_event(AgentEvent::UserRejected).await?;
+                                }
+                            }
+                        } else {
+                            // 没有 approval_rx，无法等待审批，拒绝操作但继续循环
+                            warn!("未设置审批通道，自动拒绝操作");
+                            self.pending_rejected_ids = self
+                                .pending_tool_calls
+                                .iter()
+                                .map(|tc| tc.id.clone())
+                                .collect();
+                            self.pending_tool_calls.clear();
+                            self.pending_permission_denied.clear();
+                            self.handle_event(AgentEvent::UserRejected).await?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

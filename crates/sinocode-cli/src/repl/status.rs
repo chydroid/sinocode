@@ -1,0 +1,444 @@
+// =============================================================================
+// SinoCode CLI - REPL 状态、检查点与批量任务
+// =============================================================================
+
+use super::*;
+
+impl ReplSession {
+    /// 显示当前状态
+    pub(crate) fn show_status(&self) {
+        let provider_count = self.router.provider_count();
+        let checkpoint_count = self
+            .agent_loop
+            .as_ref()
+            .map(|al| al.checkpoint_count())
+            .unwrap_or(0);
+        let task_count = self.scheduler.list_tasks().len();
+        let agent_loop_status = if self.agent_loop.is_some() {
+            "已激活"
+        } else {
+            "未激活"
+        };
+        let agent_loop_state = self
+            .agent_loop
+            .as_ref()
+            .map(|al| format!("{}", al.state()))
+            .unwrap_or_else(|| "N/A".to_string());
+        // CLAUDE_CODE_HIDE_ACCOUNT_INFO 兼容：隐藏账户/模型/提供商信息
+        let hide_account = std::env::var("CLAUDE_CODE_HIDE_ACCOUNT_INFO").is_ok();
+        println!("╔════════════════════════════════════════╗");
+        println!("║          SinoCode 当前状态               ║");
+        println!("╠════════════════════════════════════════╣");
+        if hide_account {
+            println!("║ 模型: {:<32} ║", "（已隐藏）");
+            println!("║ 已注册提供商: {:<25} ║", "（已隐藏）");
+        } else {
+            println!("║ 模型: {:<32} ║", self.current_model);
+            println!("║ 已注册提供商: {:<25} ║", provider_count);
+        }
+        println!("║ AgentLoop: {:<28} ║", agent_loop_status);
+        println!("║ AgentLoop 状态: {:<23} ║", agent_loop_state);
+        println!(
+            "║ Plan 模式: {:<28} ║",
+            if self.plan_mode { "启用" } else { "关闭" }
+        );
+        println!("║ 待审批计划步骤: {:<22} ║", self.planned_steps.len());
+        println!(
+            "║ 扩展思考: {:<28} ║",
+            if self.extended_thinking.enabled {
+                "启用"
+            } else {
+                "关闭"
+            }
+        );
+        println!(
+            "║ 思考级别: {:<28} ║",
+            format!("{:?}", self.extended_thinking.effort_level)
+        );
+        println!(
+            "║ 努力级别: {:<28} ║",
+            format!("{}", self.agent_effort_level)
+        );
+        println!("║ 输出风格: {:<28} ║", format!("{}", self.output_style));
+        println!("║ 对话消息数: {:<25} ║", self.messages.len());
+        println!("║ 累计输入 Token: {:<22} ║", self.total_prompt_tokens);
+        println!("║ 累计输出 Token: {:<22} ║", self.total_completion_tokens);
+        println!("║ 工具数量: {:<29} ║", self.tools.len());
+        println!("║ 检查点数量: {:<26} ║", checkpoint_count);
+        println!("║ 定时任务数: {:<26} ║", task_count);
+        println!("╚════════════════════════════════════════╝");
+    }
+
+    /// 生成会话回顾摘要
+    ///
+    /// 参考 Claude Code 的 /recap 功能：返回会话时自动总结之前的内容。
+    /// 使用模型生成摘要，如果模型不可用则降级为简单统计。
+    pub(crate) async fn execute_recap(&mut self) -> anyhow::Result<()> {
+        if self.messages.is_empty() {
+            println!("这是一个新会话，没有历史消息。");
+            return Ok(());
+        }
+
+        // 构建回顾提示词
+        let conversation = self
+            .messages
+            .iter()
+            .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+            .map(|m| {
+                format!(
+                    "{:?}: {}",
+                    m.role,
+                    m.content.chars().take(500).collect::<String>()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let recap_prompt = format!(
+            "请为以下对话生成一个简洁的回顾摘要，包括：\n\
+             1. 讨论的主要话题\n\
+             2. 已完成的工作\n\
+             3. 未完成的任务\n\
+             4. 重要的决策和结论\n\n\
+             对话内容:\n{}",
+            conversation
+        );
+
+        println!("📋 正在生成会话回顾...");
+
+        // 使用路由器调用模型生成摘要
+        let model = self.current_model.clone();
+        let request = ChatRequest::new(&model, vec![ChatMessage::user(&recap_prompt)]);
+
+        match self.router.route_and_chat(&recap_prompt, request).await {
+            Ok(response) => {
+                self.total_prompt_tokens += response.usage.prompt_tokens as u64;
+                self.total_completion_tokens += response.usage.completion_tokens as u64;
+
+                if let Some(choice) = response.choices.into_iter().next() {
+                    println!("\n📋 会话回顾:");
+                    println!("{}", "─".repeat(60));
+                    println!("{}", choice.message.content.as_text());
+                    println!("{}", "─".repeat(60));
+                } else {
+                    println!("模型返回空响应。");
+                }
+            }
+            Err(_) => {
+                // 降级：使用简单统计摘要
+                let user_count = self.messages.iter().filter(|m| m.role == "user").count();
+                let assistant_count = self
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "assistant")
+                    .count();
+                let tool_count = self.messages.iter().filter(|m| m.role == "tool").count();
+
+                println!("\n📋 会话回顾 (简单统计):");
+                println!("{}", "─".repeat(60));
+                println!("  用户消息: {} 条", user_count);
+                println!("  助手回复: {} 条", assistant_count);
+                println!("  工具调用: {} 次", tool_count);
+                println!("  总消息数: {} 条", self.messages.len());
+
+                // 提取用户消息的前几条作为话题摘要
+                let topics: Vec<String> = self
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "user")
+                    .take(3)
+                    .map(|m| m.content.as_text().chars().take(80).collect::<String>())
+                    .collect();
+                if !topics.is_empty() {
+                    println!("\n  早期话题:");
+                    for (i, topic) in topics.iter().enumerate() {
+                        println!("    {}. {}...", i + 1, topic);
+                    }
+                }
+                println!("{}", "─".repeat(60));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// 列出检查点
+    pub(crate) fn list_checkpoints(&self) {
+        if let Some(ref al) = self.agent_loop {
+            let checkpoints = al.list_checkpoints_snapshot();
+            if al.checkpoint_callback().is_none() {
+                println!("检查点功能未启用（AgentLoop 未初始化检查点管理器）");
+                return;
+            }
+            if checkpoints.is_empty() {
+                println!("暂无检查点");
+                return;
+            }
+            println!("检查点列表 (共 {} 个):", checkpoints.len());
+            println!(
+                "{:<4} {:<36} {:<20} {:<15} 描述",
+                "#", "ID", "时间", "触发原因"
+            );
+            println!("{}", "─".repeat(100));
+            for (i, cp) in checkpoints.iter().enumerate() {
+                let trigger_str = match &cp.trigger {
+                    sinocode_core::checkpoint::CheckpointTrigger::FileCreated => "文件创建",
+                    sinocode_core::checkpoint::CheckpointTrigger::FileModified => "文件修改",
+                    sinocode_core::checkpoint::CheckpointTrigger::FileDeleted => "文件删除",
+                    sinocode_core::checkpoint::CheckpointTrigger::CommandExecuted => "命令执行",
+                    sinocode_core::checkpoint::CheckpointTrigger::Manual => "手动创建",
+                    sinocode_core::checkpoint::CheckpointTrigger::SubagentStart => "子代理开始",
+                    sinocode_core::checkpoint::CheckpointTrigger::PreCompaction => "压缩前",
+                    sinocode_core::checkpoint::CheckpointTrigger::AutoBeforeWrite => "写操作前",
+                };
+                let time_str = cp.created_at.format("%m-%d %H:%M:%S").to_string();
+                println!(
+                    "{:<4} {:<36} {:<20} {:<15} {}",
+                    i + 1,
+                    cp.id,
+                    time_str,
+                    trigger_str,
+                    cp.description
+                );
+            }
+        } else {
+            println!("简化循环模式下不支持检查点操作");
+        }
+    }
+
+    /// 回滚到指定检查点
+    pub(crate) async fn rewind_checkpoint(&mut self, target: &str) -> anyhow::Result<()> {
+        if let Some(ref mut al) = self.agent_loop {
+            // 解析回滚步数
+            let steps = if target.is_empty() || target == "last" {
+                1
+            } else if let Ok(idx) = target.parse::<usize>() {
+                idx
+            } else {
+                // 按 ID 查找：计算步数
+                let checkpoints = al.list_checkpoints_snapshot();
+                if let Some(pos) = checkpoints.iter().position(|cp| cp.id == target) {
+                    checkpoints.len() - pos
+                } else {
+                    println!("未找到检查点: {}", target);
+                    return Ok(());
+                }
+            };
+
+            match al.rewind_checkpoint(steps).await {
+                Ok(result) => {
+                    println!("✅ 回滚成功!");
+                    if !result.restored_files.is_empty() {
+                        println!("  恢复的文件:");
+                        for f in &result.restored_files {
+                            println!("    - {}", f);
+                        }
+                    }
+                    if !result.deleted_files.is_empty() {
+                        println!("  删除的文件:");
+                        for f in &result.deleted_files {
+                            println!("    - {}", f);
+                        }
+                    }
+                    println!("  对话历史恢复到 {} 条消息", result.restored_message_count);
+
+                    // 同步 AgentLoop 的对话历史到 ReplSession
+                    self.messages = al.messages().to_vec();
+                }
+                Err(e) => {
+                    println!("❌ 回滚失败: {}", e);
+                }
+            }
+        } else {
+            println!("简化循环模式下不支持回滚操作");
+        }
+        Ok(())
+    }
+
+    /// 并行执行批量任务
+    ///
+    /// 为每个任务创建独立的 git worktree，使用 tokio 并行执行。
+    /// 每个任务拥有独立的 ToolExecutor（工作目录指向 worktree）和 AgentLoop。
+    ///
+    /// R17-BUG-007: 引入 Semaphore 限制并发度，防止大量任务同时启动
+    /// 导致 CPU 过载、文件句柄耗尽、provider 限流。默认上限 4。
+    pub(crate) async fn execute_batch_tasks(&self, tasks: Vec<&str>) -> Vec<BatchTaskResult> {
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+
+        // R17-BUG-007: 并发度上限，可考虑未来从配置读取
+        const MAX_CONCURRENT_BATCH_TASKS: usize = 4;
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_BATCH_TASKS));
+
+        let mut handles = Vec::new();
+        let provider = self
+            .router
+            .default_provider_name()
+            .and_then(|name| self.router.get_provider(name))
+            .cloned();
+        let executor = self.executor.clone();
+        let max_iterations = self.max_tool_iterations;
+        let plan_mode = self.plan_mode;
+        let context_window = self.context_window;
+        // R-FIX-2026-10-12（CLI 补齐）：batch 子任务共用 config.agent 全量配置
+        // （owned clone，避免 &self 借用逃逸进 tokio::spawn）
+        let agent_cfg = self.agent_cfg.clone();
+
+        for (i, task) in tasks.iter().enumerate() {
+            let task = task.to_string();
+            let project_dir = self.project_dir.clone();
+            let provider = provider.clone();
+            let executor = executor.clone();
+            let agent_cfg = agent_cfg.clone();
+            let permit_sem = semaphore.clone();
+
+            let handle = tokio::spawn(async move {
+                // R17-BUG-007: 获取信号量许可，限制并发度
+                let _permit = match permit_sem.acquire().await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return BatchTaskResult {
+                            task: task.clone(),
+                            success: false,
+                            output: String::new(),
+                            error: format!("获取并发许可失败: {}", e),
+                        };
+                    }
+                };
+
+                // 为每个任务创建独立的 worktree
+                let worktree_name = format!("batch-{}", i);
+                let worktree_path =
+                    project_dir.join(format!(".sinocode/worktrees/{}", worktree_name));
+
+                // 创建 worktree 目录
+                if let Err(e) = tokio::fs::create_dir_all(&worktree_path).await {
+                    return BatchTaskResult {
+                        task: task.clone(),
+                        success: false,
+                        output: String::new(),
+                        error: format!("创建 worktree 失败: {}", e),
+                    };
+                }
+
+                // 在独立上下文中执行任务
+                // R-FIX-2026-10-12（CLI 补齐）：batch 子任务同样以 config.agent 全量为基底，
+                // CLI 运行时值（迭代数/计划模式/上下文窗口）在调用方一次性覆盖进 task_cfg，
+                // execute_single_task 只收配置好的 AgentLoopConfig（收敛参数个数）。
+                let mut task_cfg = agent_cfg.clone();
+                task_cfg.max_iterations = max_iterations;
+                task_cfg.plan_mode = plan_mode;
+                // v1.0.412：子代理预算 = 设置中上下文窗口的 90%
+                task_cfg.context_window_override = Some(context_window);
+                let result = Self::execute_single_task(
+                    &task,
+                    &worktree_path,
+                    provider.clone(),
+                    &executor,
+                    &task_cfg,
+                )
+                .await;
+
+                // 清理 worktree
+                let _ = tokio::fs::remove_dir_all(&worktree_path).await;
+
+                result
+            });
+            handles.push(handle);
+        }
+
+        let mut results = Vec::new();
+        for handle in handles {
+            match handle.await {
+                Ok(result) => results.push(result),
+                Err(e) => results.push(BatchTaskResult {
+                    task: "unknown".to_string(),
+                    success: false,
+                    output: String::new(),
+                    error: format!("任务执行失败: {}", e),
+                }),
+            }
+        }
+        results
+    }
+
+    /// 在独立 worktree 中执行单个任务
+    ///
+    /// 使用独立的 AgentLoop 在 worktree 目录中执行完整的推理-执行循环。
+    /// `task_cfg` 为调用方已覆盖好 CLI 运行时值（迭代数/计划模式/上下文窗口）的
+    /// AgentLoopConfig（原 4 个散参数收敛于此，行为等价）。
+    pub(crate) async fn execute_single_task(
+        task: &str,
+        worktree_path: &std::path::Path,
+        provider: Option<Arc<dyn ModelProvider>>,
+        executor: &Arc<ToolExecutor>,
+        task_cfg: &AgentLoopConfig,
+    ) -> BatchTaskResult {
+        // 验证 worktree 路径存在
+        if !worktree_path.exists() {
+            return BatchTaskResult {
+                task: task.to_string(),
+                success: false,
+                output: String::new(),
+                error: format!("worktree 路径不存在: {}", worktree_path.display()),
+            };
+        }
+
+        // 获取默认模型提供商
+        let provider = match provider {
+            Some(p) => p,
+            None => {
+                return BatchTaskResult {
+                    task: task.to_string(),
+                    success: false,
+                    output: String::new(),
+                    error: "未配置模型提供商".to_string(),
+                };
+            }
+        };
+
+        // 创建副本并修改工作目录为 worktree
+        //
+        // Bug Critical 修复：原先使用 `clone()` 浅克隆，由于 ToolExecutor 内部
+        // 所有共享字段（undo_stack、redo_stack、background_processes、recent_calls、
+        // result_cache）都是 `Arc<Mutex<...>>`，多个并发批量任务会污染彼此的状态：
+        // - undo 操作会撤销错误任务的操作
+        // - Doom Loop 检测会因其他任务的调用产生误判
+        // - background_processes 表会累积所有任务的进程
+        // 改用 `clone_isolated()` 隔离所有可变状态，仅共享只读部分（registry、
+        // permission_rules）和 MCP 客户端连接。
+        let mut task_executor = executor.as_ref().clone_isolated();
+        task_executor.context_mut().working_dir = worktree_path.to_string_lossy().to_string();
+        let task_executor = Arc::new(task_executor);
+
+        // v1.0.405：批量任务同样注入子代理管理器。clone_isolated 共享注册表，
+        // run_subagents_parallel 已由主 ReplSession 注册，此处仅绑定管理器。
+        let subagent_manager = Arc::new(SubagentManager::new(
+            provider.clone(),
+            task_executor.clone(),
+        ));
+
+        // 创建 AgentLoop
+        // R-FIX-2026-10-12（CLI 补齐）：batch 子任务同样以 config.agent 全量为基底。
+        // CLI 运行时值已在调用方覆盖进 task_cfg，此处直接使用。
+        let config = task_cfg.clone();
+        let mut agent_loop = AgentLoop::new(config, provider, task_executor);
+        agent_loop.set_subagent_manager(subagent_manager);
+
+        // 执行单次任务
+        match agent_loop.run_single(task.to_string()).await {
+            Ok(result) => BatchTaskResult {
+                task: task.to_string(),
+                success: result.success,
+                output: result.message,
+                error: String::new(),
+            },
+            Err(e) => BatchTaskResult {
+                task: task.to_string(),
+                success: false,
+                output: String::new(),
+                error: format!("AgentLoop 执行失败: {}", e),
+            },
+        }
+    }
+}

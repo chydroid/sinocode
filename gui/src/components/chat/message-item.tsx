@@ -1,0 +1,912 @@
+// =============================================================================
+// SinoCode GUI - ChatPanel 子模块：消息项渲染
+// =============================================================================
+
+import { useState, useEffect, memo } from "react";
+import {
+  FiChevronDown,
+  FiChevronRight,
+  FiRotateCcw,
+  FiCheck,
+  FiX,
+  FiCpu,
+  FiLoader,
+  FiFile,
+  FiLink,
+  FiCopy,
+} from "react-icons/fi";
+import { useI18n } from "../../i18n";
+import { toast } from "../Toast";
+import { accessibleClick } from "../../utils/a11y";
+import { extractFilePaths } from "../Editor";
+import { emit } from "@tauri-apps/api/event";
+import {
+  type ChatDisplayItem,
+  type ToolCallDisplayItem,
+  getItemId,
+  cleanToolErrorReason,
+  fallbackToolErrorText,
+} from "../../utils/chatTransformers";
+import {
+  isTaskSummaryContent,
+  isInterruptSummaryContent,
+  splitSummaryContent,
+  stripSummaryMarkers,
+  stripLeadingDoneHeading,
+  stripTaskStepMarkers,
+  stripEmptyLinkRefs,
+} from "../../utils/summary";
+import { MarkdownRenderer } from "../MarkdownRenderer";
+import { MarkdownContent, ReasoningBlocks } from "./markdown";
+import { FILE_EDITING_TOOLS } from "./constants";
+import { AskUserCard } from "./ask-user";
+import { PermissionApprovalCard } from "./permission";
+import { CompactionSummaryCard, ReviewSummaryCard } from "./cards";
+import { formatMessageTime } from "./time";
+
+interface MessageItemProps {
+  item: ChatDisplayItem;
+  index: number;
+  isStreaming: boolean;
+  streamingLikelySummary?: boolean;
+  /// 是否为其所在轮(到下一个 user 或列表末尾)的**终局**助手消息（其后无任何工具调用/助手消息）。
+  /// 用于拦截模型在任务早期拿 `<summary-start>` 包装"计划/进展"导致误判"任务完成"。
+  /// 缺省(undefined)时按旧行为放行，仅 ChatPanel 主渲染路径传入显式布尔。
+  isFinalAssistantMessage?: boolean;
+  isExpanded: boolean;
+  onToggleExpand: (id: string) => void;
+  onApproval: (approved: boolean, approveAll?: boolean, pathPattern?: string) => void;
+  isRunning: boolean;
+  onRetry?: () => void;
+  onAccept?: () => void;
+  onReject?: () => void;
+  acceptRejectState?: "none" | "accepted" | "rejected";
+  /// 用户消息可回退到的轮次序号（D1/D2/...，0 基准）；用户消息传入，其余类型为 undefined
+  roundIndex?: number;
+  /// 点击"回退到本轮聊天之前的状态"按钮时触发
+  onRollback?: (roundIndex: number) => void;
+  /// ask_user 交互卡片：用户选择某个选项时触发（参数为提问 call_id 与回答，可为字符串或结构化对象）
+  onAskUserAnswer?: (callId: string, answer: string | Record<string, unknown>) => void;
+  /// ask_user 交互卡片：该提问是否已被回答（用于禁用选项按钮）
+  askUserAnswered?: boolean;
+  /// 思考过程折叠预览字符数
+  reasoningPreviewLen?: number;
+  /// 消息锚点 ID（user/assistant 才有）：用于 `#msg-<id>` 定位跳转，渲染为 DOM id 与链接
+  msgAnchorId?: string;
+  /// 是否为 `#msg-<id>` 跳转目标（短暂高亮提示用户定位到哪条消息）
+  msgFocused?: boolean;
+  /// #5 编辑冲突检测：本编辑调用触及的、此前已被修改过的文件列表（重复/潜在冲突提示）
+  conflictFiles?: Array<{ file: string; priorEditCount: number }>;
+  /// LLM 自洽纠正：本工具调用虽失败，但同一回复中后续又用正确参数成功调用同一工具，故不作为醒目错误展示
+  selfCorrected?: boolean;
+  /// v1.0.320：该助手消息是否为「本轮 user 之后的第一条」，用于控制 logo + SinoCode 前缀每轮只出现一次
+  isFirstAfterUser?: boolean;
+  /// v1.0.324：task_summary 锚点处内联渲染的文件变更卡片（由主组件按轮次构造，
+  /// 最新一轮可交互，历史轮次为只读留痕）
+  summarySlot?: React.ReactNode;
+  /// v1.0.343：process_collapse 容器是否展开（由主组件维护，避免在 switch case 内
+  /// 调用 useState 造成 hooks 违规与虚拟化重挂状态丢失）
+  processExpanded?: boolean;
+  /// v1.0.343：process_collapse 容器展开/折叠回调
+  onToggleProcessExpand?: (id: string) => void;
+}
+
+/// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
+const COLLAPSE_LINE_THRESHOLD = 30;
+
+/// 总结内容前的美化分隔线：左侧 16x16 logo + 渐变细线
+function SummaryDivider() {
+  return (
+    <div className="flex items-center gap-2 my-3 select-none">
+      <img
+        src="/logo.png"
+        alt=""
+        className="w-4 h-4 object-contain shrink-0 opacity-80"
+        draggable={false}
+      />
+      <div className="h-px flex-1 bg-gradient-to-r from-divider to-transparent" />
+    </div>
+  );
+}
+
+const CollapsibleAssistantContent = memo(function CollapsibleAssistantContent({
+  content,
+  isStreaming,
+  streamingLikelySummary,
+  isTurnFinal = false,
+}: {
+  content: string;
+  isStreaming: boolean;
+  streamingLikelySummary?: boolean;
+  /**
+   * 仅当该助手消息是本轮真正收尾总结（done/finalize 明确标记）才为 true。
+   * 用于精确识别「任务完成」总结，避免模型在任务中段自己输出 `<summary-start>`
+   * 包裹的进度/阶段性总结（progressive summary）被误渲染成「任务完成」卡片。
+   */
+  isTurnFinal?: boolean;
+}) {
+  const { t } = useI18n();
+  // R-FIX(任务一启动即误判完成)：模型常拿 `<summary-start>` 包装任务**早期**的计划/进展
+  // （如"## 全面代码审查计划"）。旧逻辑只看内容是否含该标签就渲染"任务完成"卡片。
+  // v1.0.300 曾引入 isFinalAssistantMessage 守卫，但它在 renderItems 竞态下会误判，
+  // 导致真正的总结消息被当成普通文本渲染（关闭重开才恢复）。
+  // 本版（v1.0.305 起）改用「done/finalize 时显式打标 isTurnFinal」的稳定方案：
+  //   只在收尾时对真正的最后一条助手消息设置 isTurnFinal=true，从而：
+  //   - 中间模型自带的 `<summary-start>` 进度总结 → 不显示「任务完成」卡片（按普通文本）；
+  //   - 真正的收尾总结 → 正常显示「任务完成」卡片，且不受渲染期竞态影响（标记提前打好）。
+  const hasSummaryTag = isTaskSummaryContent(content);
+  // 仅「真正收尾」的普通总结（isTurnFinal）或「中断总结」（interrupt-start 属终极停点）渲染为总结卡片；
+  // 中间模型自带的 <summary-start> 进度总结不会误渲染成「任务完成」。
+  const isInterruptContent = isInterruptSummaryContent(content);
+  const isSummary = hasSummaryTag && (isTurnFinal || isInterruptContent);
+  const isInterrupt = isSummary && isInterruptContent;
+  const summaryParts = isSummary ? splitSummaryContent(content) : null;
+  const lines = content.split("\n");
+
+  // ⚠️ 硬性规则：总结内容绝对不可折叠
+  // 总结内容（含 <summary-start> 或 <interrupt-start>）必须完整展示，
+  // 任何情况下都不允许折叠。只有非总结的普通长文本才允许折叠。
+  const [collapsed, setCollapsed] = useState(false);
+  const isLong = !isStreaming && !isSummary && lines.length > COLLAPSE_LINE_THRESHOLD;
+  // 流式阶段无法读取 <summary-start>（run 结束才注入），用 likelySummary 提前判定总结流式态
+  const streamingSummary = isStreaming && (isSummary || streamingLikelySummary);
+
+  // —— 总结流式态：实时渲染已生成的 Markdown（格式化），而非动画或原始文本，
+  // 避免任务收尾时总结整段以「原生文本」出现（重开会话才格式化）的体验落差。
+  if (streamingSummary) {
+    return (
+      <div className="py-1.5 fade-in">
+        <MarkdownRenderer
+          content={stripSummaryMarkers(stripTaskStepMarkers(stripEmptyLinkRefs(content)))}
+          preprocess
+          streaming
+        />
+        <span className="md-cursor-line" aria-hidden>
+          <span className="streaming-cursor" />
+        </span>
+      </div>
+    );
+  }
+
+  // —— 总结完成态 / 短文本 / 已展开：完整渲染
+  // 总结内容走这条路（isSummary 为 true 时 isLong 必为 false）
+  // 普通长文本：如果未展开则走折叠分支
+  if (isSummary || !isLong || !collapsed) {
+    return (
+      <>
+        {isStreaming ? (
+          // 流式内容实时用 Markdown 渲染（而非 whitespace-pre-wrap 原生文本），
+          // 保证即使总结的 likelySummary 判定未命中，收尾总结也以格式化呈现。
+          <div className="fade-in">
+            <MarkdownRenderer
+              content={stripSummaryMarkers(stripTaskStepMarkers(stripEmptyLinkRefs(content)))}
+              preprocess
+              streaming
+            />
+            <span className="md-cursor-line" aria-hidden>
+              <span className="streaming-cursor" />
+            </span>
+          </div>
+        ) : isSummary && summaryParts ? (
+          <>
+            {summaryParts.leadIn && (
+              // R40-FIX：leadIn 也剥离 summary/interrupt 标记（双保险，防标记裸露显示）
+              <MarkdownContent content={stripSummaryMarkers(stripTaskStepMarkers(summaryParts.leadIn))} />
+            )}
+            <SummaryDivider />
+            {/* 根据是否为中断总结显示不同的标题 */}
+            {isInterrupt ? (
+              <div className="text-lg font-semibold text-warning mb-2">
+                ⚠️ {t("chat.summary.interrupt")}
+              </div>
+            ) : (
+              <div className="text-lg font-semibold text-accent mb-2">
+                ✅ {t("chat.summary.done")}
+              </div>
+            )}
+            <MarkdownContent
+              content={stripLeadingDoneHeading(
+                stripSummaryMarkers(stripTaskStepMarkers(summaryParts.body))
+              )}
+            />
+          </>
+        ) : (
+          <MarkdownContent content={stripSummaryMarkers(stripTaskStepMarkers(content))} />
+        )}
+        {/* 只有非总结的长文本才允许收起，总结内容无此按钮 */}
+        {isLong && !collapsed && (
+          <button
+            type="button"
+            className="mt-1.5 text-xs text-accent hover:underline flex items-center gap-0.5"
+            onClick={() => setCollapsed(true)}
+          >
+            <FiChevronDown className="w-3 h-3" />
+            收起
+          </button>
+        )}
+      </>
+    );
+  }
+
+  // ⚠️ 此分支仅用于非总结的普通长文本折叠
+  // 总结内容（isSummary 为 true）永远不会进入这里
+  const headLines = lines.slice(0, 10);
+  const tailLines = lines.slice(-5);
+  const headContent = stripSummaryMarkers(headLines.join("\n"));
+  const tailContent = stripSummaryMarkers(tailLines.join("\n"));
+  const hiddenCount = lines.length - headLines.length - tailLines.length;
+
+  return (
+    <div>
+      <div className="opacity-95">
+        <MarkdownContent content={headContent} />
+      </div>
+      <button
+        type="button"
+        className="my-1.5 w-full flex items-center justify-center gap-1 text-xs text-text-tertiary hover:text-accent transition-colors py-1"
+        onClick={() => setCollapsed(false)}
+      >
+        <span className="h-px flex-1 bg-border/60" />
+        <FiChevronRight className="w-3 h-3" />
+        <span>已折叠 {hiddenCount} 行</span>
+        <FiChevronRight className="w-3 h-3" />
+        <span className="h-px flex-1 bg-border/60" />
+      </button>
+      <div className="opacity-95">
+        <MarkdownContent content={tailContent} />
+      </div>
+    </div>
+  );
+});
+
+/**
+ * v1.0.436：为「运行中」的工具卡片提供每秒递增的已用秒数。
+ *
+ * 需求：长耗时工具（`run_subagents_parallel` 实测 336~400s、`run_command` 编译类）
+ * 在运行期间必须能看到「已用 Ns」且每秒变化，工具成功/失败/被**中断**后**冻结**
+ * 不再跳动（被中断时不丢耗时：无真实 durationMs 时保留运行期最后一拍的秒数）。
+ *
+ * 实现要点：
+ * - 仅在 `active === true` 时才启动 1s 定时器，停止后不残留（避免长会话里几十个
+ *   定时器常驻）；冻结值靠 `frozenRef` 保留，定时器清理前把最后一秒写回。
+ * - 全局共用一个「秒级心跳」更省资源，但会让所有卡片无差别重渲染；这里按需
+ *   启停，定时器数量最多等于同时运行的工具数（通常 1~2 个），成本可忽略。
+ * - 冻结时以工具真实的 `duration_ms` 为准（若可得），比定时器误差更可信。
+ *
+ * v1.0.439：改为**只有超过 3 秒还没完成**才显示用时。
+ *   3 秒内完成的工具占绝大多数（读文件、列目录、grep…），给它们都挂一个
+ *   「已用 Ns」是纯噪音：既占横向空间，又让眼睛在快速滚动的对话里不断被数字
+ *   勾住。真正需要计时的是那种卡住、让人怀疑是不是死了的调用。
+ *   实现上未达阈值前**不写 state**，因此短耗时工具连每秒重渲染都不会触发 ——
+ *   省掉的是渲染开销，而不只是视觉噪音。
+ */
+const ELAPSED_VISIBLE_THRESHOLD_SEC = 3;
+
+function useElapsedSeconds(
+  startedAt: number | undefined,
+  active: boolean,
+  frozenMs?: number
+): number | undefined {
+  const [secs, setSecs] = useState<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (startedAt === undefined) {
+      setSecs(undefined);
+      return;
+    }
+    // 冻结态：工具已结束（成功 / 失败 / 中断）。
+    // - 优先用后端回填的真实耗时（durationMs）折算秒；
+    // - 若未带真实耗时（典型如被「中断」：后端不发 finished、不回填 duration_ms，
+    //   前端只在残留 running 卡片上打 interrupted 标记），则**保留运行期定时器
+    //   最后一拍的已显示秒数** —— 让「已用 Ns」继续可见且不再跳动，
+    //   而不是退回 undefined 导致长耗时命令被中断后只剩一句「已中断」、看不到耗时。
+    //   定时器在下方不会重启，故该值自然冻结、不再增长。
+    if (!active) {
+      if (frozenMs !== undefined) {
+        setSecs(Math.max(0, Math.round(frozenMs / 1000)));
+      }
+      // frozenMs 缺失时不做任何改写：secs 保留运行期最后一拍的值（prev），冻结展示。
+      return;
+    }
+    // v1.0.439：未达阈值前不写入 state —— 短耗时工具因此完全不会触发重渲染
+    const tick = () => {
+      const s = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+      if (s >= ELAPSED_VISIBLE_THRESHOLD_SEC) {
+        setSecs(s);
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt, active, frozenMs]);
+
+  // v1.0.439：未达阈值一律不显示（含冻结态的短耗时工具）
+  return secs !== undefined && secs >= ELAPSED_VISIBLE_THRESHOLD_SEC ? secs : undefined;
+}
+
+export const MessageItem = memo(
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false, summarySlot, processExpanded = false, onToggleProcessExpand }: MessageItemProps) => {
+    const { t } = useI18n();
+    // v1.0.436：工具卡片的「已用 Ns」。**必须在组件顶层调用**——
+    // 工具卡片的 JSX 位于 `if (item.type === "tool_call")` 分支内，
+    // 把 hook 写进那里会违反 Hooks 规则（渲染顺序随 item 类型变化而错乱，
+    // 直接导致运行时报错/状态错位）。这里无条件调用，再由 hook 内部按
+    // startedAt 是否存在来决定是否启用。
+    const isToolItem = item.type === "tool_call";
+    const toolIsRunning = isToolItem && item.status === "running";
+    const elapsedSecs = useElapsedSeconds(
+      isToolItem ? (item as ToolCallDisplayItem).startedAt : undefined,
+      toolIsRunning,
+      isToolItem ? (item as ToolCallDisplayItem).durationMs : undefined
+    );
+    // 复制指向本条消息的 `#msg-<id>` 链接（供跨消息引用与定位跳转）
+    const handleCopyLink = () => {
+      if (!msgAnchorId) return;
+      const url = `${location.origin}${location.pathname}#msg-${msgAnchorId}`;
+      navigator.clipboard.writeText(url).then(() => {
+        toast("success", t("chat.copy.link"));
+      });
+    };
+    const LinkButton = (
+      <button
+        type="button"
+        onClick={handleCopyLink}
+        disabled={!msgAnchorId}
+        title={msgAnchorId ? t("chat.copy-link.tooltip") : undefined}
+        aria-label={t("chat.copy-link.tooltip")}
+        className="shrink-0 flex items-center gap-0.5 text-2xs text-text-tertiary hover:text-accent transition-colors select-none disabled:opacity-40"
+      >
+        <FiLink className="w-3 h-3" />
+      </button>
+    );
+    switch (item.type) {
+      case "user": {
+        const userTime = formatMessageTime(item.timestamp);
+        const handleCopy = () => {
+          navigator.clipboard.writeText(item.content).then(() => {
+            toast("success", t("chat.copy.success"));
+          });
+        };
+        return (
+          <div
+            className={`flex flex-col items-end fade-in ${
+              index > 0 ? "mt-6" : ""
+            } ${msgFocused ? "ring-2 ring-accent/70 rounded-xl" : ""}`}
+            id={msgAnchorId ? `msg-${msgAnchorId}` : undefined}
+          >
+            <div className="flex items-start gap-2 max-w-[90%]">
+              {/* 回退到本轮聊天之前的状态按钮（位于用户消息内容左侧） */}
+              {typeof roundIndex === "number" && onRollback && (
+                <button
+                  type="button"
+                  onClick={() => onRollback(roundIndex)}
+                  title={t("chat.rollback.tooltip")}
+                  aria-label={t("chat.rollback.tooltip")}
+                  className="group mt-0.5 shrink-0 w-6 h-6 flex items-center justify-center rounded text-text-tertiary hover:text-accent hover:bg-surface-hover transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  <FiRotateCcw className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <div className="text-sm border-2 border-accent rounded px-3 py-1.5">
+                {item.images && item.images.length > 0 && (
+                  <div className="flex flex-wrap gap-2 mb-2">
+                    {item.images.map((img, i) => (
+                      <img
+                        key={i}
+                        src={`data:${img.media_type};base64,${img.data}`}
+                        alt={`${t("chat.images_attached")} ${i + 1}`}
+                        className="max-w-[220px] max-h-[220px] rounded object-contain border border-border/40 bg-border/10"
+                      />
+                    ))}
+                  </div>
+                )}
+                {/* 用户输入一律原文显示，不做 Markdown 格式化 */}
+                <div className="whitespace-pre-wrap break-words leading-[1.6]">{item.content}</div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 mt-0.5">
+              <button
+                type="button"
+                onClick={handleCopy}
+                title={t("chat.copy.tooltip")}
+                aria-label={t("chat.copy.tooltip")}
+                className="shrink-0 flex items-center gap-0.5 text-2xs text-text-tertiary hover:text-accent transition-colors select-none"
+              >
+                <FiCopy className="w-3 h-3" />
+                <span>{t("chat.copy")}</span>
+              </button>
+              {LinkButton}
+              {userTime && (
+                <span className="text-2xs text-text-tertiary select-none">{userTime}</span>
+              )}
+            </div>
+          </div>
+        );
+      }
+      case "assistant": {
+        const assistantTime = formatMessageTime(item.timestamp);
+        return (
+          <div
+            className={`flex flex-col items-start fade-in ${
+              // 与用户消息同一节奏（mt-6）：轮次之间保留一致呼吸区，
+              // 原先用户侧是 mt-[70px] 而助手侧为 0，导致「70px 空洞 + 紧贴」割裂。
+              isFirstAfterUser ? "" : "mt-6"
+            } ${msgFocused ? "ring-2 ring-accent/70 rounded-xl" : ""}`}
+            id={msgAnchorId ? `msg-${msgAnchorId}` : undefined}
+          >
+            <div className="max-w-[90%] text-sm">
+              {/* v1.0.320：每轮 user 之后的第一条助手消息才显示 logo + SinoCode 前缀 */}
+              {isFirstAfterUser && (
+                <div className="flex items-center gap-1.5 mb-1.5 select-none">
+                  <img
+                    src="/logo.png"
+                    alt=""
+                    className="w-3.5 h-3.5 object-contain shrink-0 opacity-90"
+                    draggable={false}
+                  />
+                  <span className="text-xs font-semibold text-accent tracking-wide">
+                    SinoCode
+                  </span>
+                  {isStreaming && (
+                    <span className="inline-block w-1.5 h-1.5 rounded-full bg-accent animate-pulse ml-0.5" />
+                  )}
+                </div>
+              )}
+              {item.reasoning && (
+                <ReasoningBlocks
+                  reasoning={item.reasoning}
+                  isStreaming={!!isStreaming}
+                  reasoningPreviewLen={reasoningPreviewLen}
+                />
+              )}
+              <CollapsibleAssistantContent
+                content={item.content}
+                isStreaming={!!isStreaming}
+                streamingLikelySummary={streamingLikelySummary}
+                isTurnFinal={item.isTurnFinal}
+              />
+            </div>
+            <div className="flex items-center gap-2 mt-0.5">
+              {assistantTime && !isStreaming && (
+                <span className="text-2xs text-text-tertiary select-none">{assistantTime}</span>
+              )}
+              {!isStreaming && LinkButton}
+            </div>
+          </div>
+        );
+      }
+      case "tool_call": {
+        const toggleId = item.call_id || String(index);
+        const isFileEditing = FILE_EDITING_TOOLS.has(item.tool_name);
+        const showAcceptReject =
+          isFileEditing &&
+          item.status === "success" &&
+          !isRunning &&
+          acceptRejectState === "none" &&
+          !!onAccept &&
+          !!onReject;
+        // P3-盲区三：多文件编辑工具的文件列表（点击可跳转到 Editor 的 diff 标签）
+        const multiFiles = item.tool_name === "multi_file_edit" && item.status === "success"
+          ? extractFilePaths(item.tool_args)
+          : [];
+        const showMultiFileSummary = multiFiles.length > 1;
+        // LLM 自洽纠正：被后续同工具成功重试覆盖的失败调用，不再作为醒目错误展示
+        const treatedAsError = item.status === "error" && !selfCorrected;
+        // 可恢复错误（参数无效/文件不存在/工具不存在/瞬时，模型可自我纠正）以中性样式展示并打印具体原因，
+        // 避免醒目红色打断；致命错误（持久/未知/网络/超时等）仍保留红色警示。
+        const softRecoverable = treatedAsError && item.recoverable === true;
+        const hardError = treatedAsError && !softRecoverable;
+        // 工具调用失败原因：始终优先打印后端透传的具体 error_message（已清洗掉冗余
+        // 的「工具 X 执行失败」前缀与噪音行）；后端确无原因时回退"原因未知"，
+        // 不再用文件路径兜底（用户要求：失败时显示原因，不要显示路径）。
+        const errorReasonText = hardError || softRecoverable ? (item.errorReason || "") : "";
+        const displayReason = cleanToolErrorReason(errorReasonText, item.tool_name);
+        const getFallbackErrorText = () => {
+          if (!treatedAsError) return "";
+          return fallbackToolErrorText();
+        };
+        // #5 冲突悬停说明：不再显示可视化角标（避免与工具图标重复），仅在整行悬停时提示
+        const conflictTooltip = conflictFiles
+          .map((cf) => `${cf.file}：此前已被编辑 ${cf.priorEditCount} 次，注意修改位置是否重叠（潜在冲突）`)
+          .join("\n");
+        return (
+          <div className="flex flex-col items-start fade-in">
+            <div
+              className={`my-1 border rounded bg-surface-active/50 transition-colors ${hardError ? "border-error/30" : isFileEditing ? "border-accent/20" : "border-border"}`}
+              title={conflictFiles.length > 0 ? conflictTooltip : undefined}
+            >
+              <div
+                className="flex items-center gap-2 px-2 py-1.5 cursor-pointer text-xs hover:bg-surface-hover/50 transition-colors rounded-t"
+                aria-expanded={isExpanded}
+                {...accessibleClick(() => onToggleExpand(toggleId))}
+              >
+                {isExpanded ? <FiChevronDown className="w-3 h-3 text-text-tertiary" /> : <FiChevronRight className="w-3 h-3 text-text-tertiary" />}
+                <FiCpu className={`w-3 h-3 ${item.status === "error" ? (selfCorrected ? "text-success" : softRecoverable ? "text-text-tertiary" : "text-error") : item.status === "success" ? "text-success" : item.status === "interrupted" ? "text-text-tertiary" : "text-warning"}`} />
+                <span className={`font-mono ${item.status === "error" ? (selfCorrected || softRecoverable ? "text-text-secondary" : "text-error") : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
+                {/* v1.0.467：后台任务「完成/失败」横幅——此前对 LLM 侧注入的 user nudge
+                    消息统一着 warning 黄（含成功完成），观感上像出问题需介入；
+                    现按结果分色：成功→success 绿、失败/放弃→error 红，去掉「黄色=成功」的误导。 */}
+                {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
+                {/* v1.0.436：长耗时工具在「运行中...」后跟每秒递增的秒数；
+                    工具成功/失败后按真实 duration_ms 冻结，不再变化。 */}
+                {elapsedSecs !== undefined && (
+                  <span
+                    className={toolIsRunning ? "text-text-tertiary font-mono tabular-nums" : "text-text-tertiary font-mono tabular-nums"}
+                    title={t("chat.tool.elapsed")}
+                  >
+                    {elapsedSecs}s
+                  </span>
+                )}
+                {/* v1.0.433：并行子代理跑完一个就报一个数，别再只剩一句「运行中...」 */}
+                {item.status === "running" && item.subagentProgress && item.subagentProgress.total > 0 && (
+                  <span className="text-accent subtle-pulse">
+                    {t("chat.tool.subagent_progress")} {item.subagentProgress.completed}/{item.subagentProgress.total}
+                  </span>
+                )}
+                {item.status === "success" && <span className="text-success">{t("chat.tool.success")}</span>}
+                {item.status === "error" &&
+                  !selfCorrected &&
+                  !displayReason && (
+                    <span className="text-text-secondary">{getFallbackErrorText()}</span>
+                  )}
+                {item.status === "error" && selfCorrected && <span className="text-success">{t("chat.tool.retried")}</span>}
+                {item.status === "interrupted" && <span className="text-text-tertiary">{t("chat.tool.interrupted")}</span>}
+                {acceptRejectState === "accepted" && (
+                  <span className="text-success flex items-center gap-0.5">
+                    <FiCheck className="w-3 h-3" /> {t("chat.accepted")}
+                  </span>
+                )}
+                {acceptRejectState === "rejected" && (
+                  <span className="text-text-tertiary flex items-center gap-0.5">
+                    <FiRotateCcw className="w-3 h-3" /> {t("chat.rejected")}
+                  </span>
+                )}
+                {isFileEditing && item.tool_name !== "delete_file" && item.status === "success" && (
+                  <span className="text-accent/70 text-2xs" title="Diff 预览已在编辑器中打开">
+                    · Diff 预览
+                  </span>
+                )}
+              </div>
+              {!!displayReason && (
+                <div className={`px-3 py-1.5 text-xs border-t whitespace-pre-wrap break-words ${softRecoverable ? "border-border text-text-secondary" : "border-error/20 text-error/90"}`}>
+                  <span className="font-medium mr-1">{t("chat.tool.error_reason")}</span>
+                  {displayReason}
+                </div>
+              )}
+              {/* v1.0.436 P1：子代理运行期明细。
+                  此前仅在 `status === "running"` 时渲染，导致批次一结束（无论成败）
+                  这块明细立刻消失 —— 用户恰恰在这时最需要知道「哪个失败了、为什么」，
+                  只能看到一句笼统的「已中断」。现改为只要有子代理明细就展示，
+                  工具完成后作为「执行明细」保留在卡片里。 */}
+              {item.subagentProgress && (item.subagentProgress.action?.action || item.subagentProgress.entries.length > 0) && (
+                <div className="px-3 py-1.5 border-t border-border text-xs space-y-0.5">
+                  {item.status === "running" && item.subagentProgress.action && item.subagentProgress.action.action && (
+                    <div className="text-text-tertiary truncate flex items-center gap-1">
+                      <FiLoader className="w-3 h-3 shrink-0 animate-spin" />
+                      <span>{item.subagentProgress.action.name}</span>
+                      <span className="truncate">{item.subagentProgress.action.action}</span>
+                    </div>
+                  )}
+                  {item.subagentProgress.entries.length > 0 && (
+                    <div className="space-y-0.5">
+                      <div className="text-text-tertiary">
+                        {item.status === "running" ? t("chat.tool.subagent_done") : t("chat.tool.subagent_summary")}：
+                        {/* v1.0.436：明确「成功几个 / 失败几个」，不再让用户自己数 */}
+                        {(() => {
+                          const ok = item.subagentProgress!.entries.filter((e) => e.success).length;
+                          const bad = item.subagentProgress!.entries.length - ok;
+                          if (bad === 0) return ` ${ok} 成功`;
+                          if (ok === 0) return ` ${bad} 失败`;
+                          return ` ${ok} 成功 / ${bad} 失败`;
+                        })()}
+                      </div>
+                      {item.subagentProgress.entries.map((e, i) => (
+                        <div key={`${e.name}-${i}`} className="flex items-start gap-1 min-w-0">
+                          {e.success ? (
+                            <FiCheck className="w-3 h-3 shrink-0 mt-0.5 text-success" />
+                          ) : (
+                            <FiX className="w-3 h-3 shrink-0 mt-0.5 text-error" />
+                          )}
+                          <span className={e.success ? "text-text-secondary" : "text-error/90"}>
+                            {e.name}
+                          </span>
+                          {e.detail && (
+                            <span className="text-text-tertiary truncate min-w-0" title={e.detail}>{e.detail}</span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              {isExpanded && (
+                <div className="px-3 pb-2 text-xs font-mono text-text-secondary border-t border-border">
+                  <div className="mt-1">
+                    <span className="text-text-tertiary">{t("chat.tool.input")}</span>
+                    <pre className="mt-0.5 whitespace-pre-wrap">
+                      {typeof item.tool_args === "string"
+                        ? item.tool_args
+                        : JSON.stringify(item.tool_args, null, 2)}
+                    </pre>
+                  </div>
+                  {showMultiFileSummary && (
+                    <div className="mt-2 pt-2 border-t border-border">
+                      <span className="text-text-tertiary">修改的文件 ({multiFiles.length}):</span>
+                      <div className="mt-1 space-y-0.5">
+                        {multiFiles.map((fp) => {
+                          const fn = fp.split(/[/\\]/).pop() || fp;
+                          return (
+                            <button
+                              key={fp}
+                              onClick={() => emit("focus-editor-tab", { filePath: fp })}
+                              className="flex items-center gap-1 text-text-secondary hover:text-text hover:bg-surface-hover rounded px-1 py-0.5 w-full text-left"
+                            >
+                              <FiFile className="w-3 h-3 shrink-0" />
+                              <span>{fn}</span>
+                              <span className="text-text-tertiary truncate ml-1 text-2xs">{fp}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+              {showAcceptReject && (
+                <div className="flex gap-2 px-3 py-1.5 border-t border-border text-xs">
+                  <button
+                    onClick={onAccept}
+                    className="flex items-center gap-1 px-2 py-1 rounded bg-success/20 text-success hover:bg-success/30 transition-colors"
+                    aria-label={t("chat.accept.tooltip")}
+                  >
+                    <FiCheck className="w-3 h-3" />
+                    {t("chat.accept")}
+                  </button>
+                  <button
+                    onClick={onReject}
+                    className="flex items-center gap-1 px-2 py-1 rounded bg-error/20 text-error hover:bg-error/30 transition-colors"
+                    aria-label={t("chat.reject.tooltip")}
+                  >
+                    <FiRotateCcw className="w-3 h-3" />
+                    {t("chat.reject")}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      }
+      case "ask_user":
+        return (
+          <AskUserCard
+            item={item}
+            isRunning={isRunning}
+            answered={askUserAnswered}
+            onAnswer={(answer) => onAskUserAnswer?.(item.call_id, answer)}
+          />
+        );
+      case "approval":
+        return (
+          <div className="flex flex-col items-start">
+            <div className="my-2 border border-warning/30 rounded bg-warning/10 p-2">
+              <div className="text-xs text-text-secondary mb-2">{t("chat.approval.title")}</div>
+              {item.tools.map((tool, i) => (
+                <div key={i} className="mb-1 text-xs">
+                  <span className="font-mono text-warning">{tool.tool_name}</span>
+                  <span className="text-text-tertiary ml-2">({tool.risk_level})</span>
+                  <pre className="mt-0.5 whitespace-pre-wrap text-text-secondary">{tool.args}</pre>
+                </div>
+              ))}
+              <div className="flex gap-2 mt-2">
+                <button
+                  onClick={() => onApproval(true)}
+                  disabled={!isRunning}
+                  title={!isRunning ? t("chat.approval.not_running") : undefined}
+                  className="px-2 py-1 text-xs bg-success/20 text-success rounded hover:bg-success/30 disabled:opacity-50"
+                >
+                  {t("chat.approval.approve")}
+                </button>
+                <button
+                  onClick={() => onApproval(true, true)}
+                  disabled={!isRunning}
+                  title={!isRunning ? t("chat.approval.not_running") : undefined}
+                  className="px-2 py-1 text-xs bg-primary/20 text-primary rounded hover:bg-primary/30 disabled:opacity-50"
+                >
+                  {t("chat.approval.whitelist")}
+                </button>
+                <button
+                  onClick={() => onApproval(false)}
+                  disabled={!isRunning}
+                  title={!isRunning ? t("chat.approval.not_running_reject") : undefined}
+                  className="px-2 py-1 text-xs bg-error/20 text-error rounded hover:bg-error/30 disabled:opacity-50"
+                >
+                  {t("chat.approval.reject")}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      case "permission":
+        return (
+          <PermissionApprovalCard
+            item={item}
+            isRunning={isRunning}
+            onApproval={onApproval}
+          />
+        );
+      case "compaction_summary": {
+        // 压缩摘要独立卡片：默认折叠，点击展开查看压缩前进展与已读/已修改文件
+        return <CompactionSummaryCard item={item} />;
+      }
+      case "review_summary": {
+        // v1.0.410：自动代码审查小结卡片，默认展开
+        return <ReviewSummaryCard item={item} />;
+      }
+      case "process_collapse": {
+        // v1.0.343：展开状态提升到 ChatPanel 层（processExpanded / onToggleProcessExpand），
+        // 不再在本 switch case 内调用 useState（旧写法违反 hooks 规则：按 case 分支
+        // 差异调用、虚拟化卸载重挂后状态丢失，是圆点错位/重复渲染的根因之一）。
+        // 子项用父项位置 index-1 作 key 基准：展开时子项与父项在虚拟化列表中互为
+        // 相邻虚拟项，key 跨展开/折叠状态保持稳定。
+        const processKey = getItemId(item, index);
+        return (
+          <div className="px-3 py-1">
+            <button
+              type="button"
+              onClick={() => onToggleProcessExpand?.(processKey)}
+              title={processExpanded ? t("chat.process.collapseTooltip") : t("chat.process.expandTooltip")}
+              className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-xs text-text-tertiary hover:text-text-secondary transition-colors group"
+            >
+              <span className={`transition-transform ${processExpanded ? "rotate-90" : ""}`}>
+                <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5l7 7-7 7"/>
+                </svg>
+              </span>
+              <span>执行过程（{item.stepCount} 步）</span>
+              <span className="ml-auto text-2xs opacity-0 group-hover:opacity-100">
+                {processExpanded ? "收起 (Ctrl+.)" : "展开 (Ctrl+.)"}
+              </span>
+            </button>
+            {processExpanded ? (
+              <div className="pl-4 border-l-2 border-border/40 mt-1 space-y-1">
+                {item.children.map((child, ci) => (
+                  <div key={getItemId(child, index - 1 + ci)} className="px-2 py-1">
+                    <MessageItem
+                      item={child}
+                      index={-1}
+                      isStreaming={false}
+                      isExpanded={false}
+                      onToggleExpand={() => {}}
+                      onApproval={() => {}}
+                      isRunning={false}
+                      reasoningPreviewLen={reasoningPreviewLen}
+                    />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="relative h-12 overflow-hidden mt-1 ml-4 border-l-2 border-border/40 pl-2">
+                <div className="text-xs text-text-tertiary space-y-1">
+                  {(() => {
+                    // 预览取第一个 assistant 正文；折叠区常以工具卡片开头，需跳过
+                    const firstAsst = item.children.find(
+                      (c): c is Extract<typeof c, { type: "assistant" }> => c.type === "assistant",
+                    );
+                    return firstAsst ? (
+                      <p>{firstAsst.content?.slice(0, 80) + "…"}</p>
+                    ) : (
+                      <p>…</p>
+                    );
+                  })()}
+                  {item.children.length > 1 && <p className="text-text-tertiary/50">…{item.stepCount} 步执行记录…</p>}
+                </div>
+                <div className="absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-surface to-transparent" />
+              </div>
+            )}
+          </div>
+        );
+      }
+      case "task_summary":
+        // v1.0.324：文件变更卡片内联在消息流中（紧跟本轮任务完成总结），
+        // 下一轮任务输入后随消息流自然上移。最新一轮可交互，历史轮次为只读留痕。
+        return <>{summarySlot}</>;
+      case "iteration_progress":
+        return (
+          <div className="flex flex-col items-start">
+            <div className="max-w-[90%] px-3 py-1 text-xs text-text-tertiary italic">
+              {item.content}
+            </div>
+          </div>
+        );
+      case "system":
+        // 会话统计行（以 📊 开头）使用斜体无边框样式
+        if (item.content.startsWith("📊")) {
+          return (
+            <div className="flex flex-col items-start">
+              <div className="max-w-[90%] px-3 py-1 text-xs text-text-tertiary italic">
+                {item.content}
+              </div>
+            </div>
+          );
+        }
+        return (
+          <div className="flex flex-col items-start">
+            <div className="max-w-[90%] border rounded border-border px-3 py-2 text-xs text-text-secondary">
+              <MarkdownContent content={item.content} />
+            </div>
+          </div>
+        );
+      case "error":
+        return (
+          <div className="flex flex-col items-start gap-1">
+            <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-error/15 text-error border border-error/30">
+              <p className="whitespace-pre-wrap">{item.content}</p>
+            </div>
+            {onRetry && !isRunning && (
+              <button
+                onClick={onRetry}
+                className="flex items-center gap-1 text-xs px-2 py-1 rounded bg-error/20 text-error hover:bg-error/30 transition-colors"
+                aria-label={t("chat.retry.tooltip")}
+              >
+                <FiRotateCcw className="w-3 h-3" />
+                {t("chat.retry")}
+              </button>
+            )}
+          </div>
+        );
+      case "warning": {
+        // R20-FE-003: 空响应/守门提示折叠显示 — 只显示首行摘要，详情可展开
+        const lines = item.content.split("\n");
+        const hasDetails = lines.length > 1;
+        const summary = lines[0];
+        const details = lines.slice(1).join("\n").trim();
+        return (
+          <div className="flex justify-start">
+            <div className="max-w-[90%] rounded-lg px-3 py-2 text-xs bg-warning/15 text-warning border border-warning/30">
+              <div className="flex items-start gap-1">
+                <span className="whitespace-pre-wrap flex-1">{summary}</span>
+                {hasDetails && (
+                  <button
+                    type="button"
+                    className="flex-shrink-0 text-warning/70 hover:text-warning underline text-xs ml-1"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const el = (e.currentTarget.parentElement?.nextSibling as HTMLElement);
+                      if (el) el.style.display = el.style.display === "none" ? "block" : "none";
+                      e.currentTarget.textContent = e.currentTarget.textContent === "详情" ? "收起" : "详情";
+                    }}
+                  >
+                    详情
+                  </button>
+                )}
+              </div>
+              {hasDetails && (
+                <div className="mt-1 text-warning/80 text-xs whitespace-pre-wrap" style={{ display: "none" }}>
+                  {details}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      }
+      default:
+        return null;
+    }
+  },
+  (prevProps, nextProps) =>
+    prevProps.item === nextProps.item &&
+    prevProps.index === nextProps.index &&
+    prevProps.isStreaming === nextProps.isStreaming &&
+    prevProps.isExpanded === nextProps.isExpanded &&
+    prevProps.isRunning === nextProps.isRunning &&
+    prevProps.acceptRejectState === nextProps.acceptRejectState &&
+    prevProps.askUserAnswered === nextProps.askUserAnswered &&
+    // R-v1.0.384：必须比较 reasoningPreviewLen，否则用户修改「思考折叠预览
+    // 字符数」后，已渲染消息项被 memo 拦截跳过重渲染，新值传不到 ReasoningBlocks，
+    // 表现为"设置了没有效果"。
+    prevProps.reasoningPreviewLen === nextProps.reasoningPreviewLen &&
+    // v1.0.402：必须比较 processExpanded，否则点击「执行过程（N 步）」后
+    // expandedProcessIds 虽已更新，但 item/index 等其余 props 未变 → memo
+    // 拦截重渲染，折叠条永远展不开/收不起（手动展开/折叠失效）。
+    prevProps.processExpanded === nextProps.processExpanded
+);

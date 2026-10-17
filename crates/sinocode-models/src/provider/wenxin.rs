@@ -1,0 +1,577 @@
+// =============================================================================
+// SinoCode Models - 提供商：文心一言提供商
+// =============================================================================
+
+use super::*;
+
+/// 文心一言 API 提供商
+///
+/// 使用百度 API，格式与 OpenAI 不同。
+/// 需要先获取 access_token，再调用 chat 接口。
+pub struct WenxinProvider {
+    /// 提供商配置
+    config: ProviderConfig,
+    /// HTTP 客户端
+    client: reqwest::Client,
+    /// 内存缓存的 OAuth 令牌（合并为单锁，避免双锁死锁风险）
+    token_cache: tokio::sync::RwLock<Option<crate::auth::OAuthToken>>,
+    /// 令牌持久化（跨进程复用，避免每次冷启动重新换取）
+    token_store: crate::auth::AuthTokenStore,
+}
+
+/// 文心 access_token 提前续期窗口（秒）：30 天令牌留 1 天余量
+const WENXIN_TOKEN_SKEW_SECS: i64 = 24 * 3600;
+/// 文心 access_token 默认时长（秒）：服务端未返回 expires_in 时按 30 天计
+const WENXIN_TOKEN_DEFAULT_TTL_SECS: i64 = 30 * 24 * 3600;
+
+impl WenxinProvider {
+    /// 创建新的文心一言提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
+        let client = build_shared_client_builder()
+            // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
+            // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
+            // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
+            .build()
+            .map_err(ModelError::HttpError)?;
+
+        Ok(Self {
+            config,
+            client,
+            token_cache: tokio::sync::RwLock::new(None),
+            token_store: crate::auth::AuthTokenStore::default(),
+        })
+    }
+
+    /// 获取 access_token
+    ///
+    /// 文心一言使用 OAuth 2.0 获取 access_token，有效期约 30 天。
+    ///
+    /// 解析顺序（三档兜底）：
+    /// 1. 内存缓存命中且未过期 → 直接返回（避免并发重复换取）。
+    /// 2. 内存未命中 → 读本地持久化令牌（`~/.sinocode/auth/wenxin.json`），
+    ///    有效则载入内存并返回（跨进程冷启动免换取，差距 E 的持久化收益）。
+    /// 3. 均无效 → 用 client_credentials 请求百度换取新令牌，缓存并落盘。
+    async fn get_access_token(&self) -> ModelResult<String> {
+        let now = chrono::Utc::now().timestamp();
+
+        // 档 1：内存缓存
+        {
+            let cache = self.token_cache.read().await;
+            if let Some(ref token) = *cache {
+                if token.is_valid(now, WENXIN_TOKEN_SKEW_SECS) {
+                    return Ok(token.access_token.clone());
+                }
+            }
+        }
+
+        // 档 2：本地持久化令牌（跨进程复用）
+        if let Some(saved) = self.token_store.load("wenxin") {
+            if saved.is_valid(now, WENXIN_TOKEN_SKEW_SECS) {
+                let token = saved;
+                let mut cache = self.token_cache.write().await;
+                *cache = Some(token.clone());
+                return Ok(token.access_token);
+            }
+        }
+
+        // 档 3：申请新令牌
+        let api_key = self
+            .config
+            .api_key
+            .as_ref()
+            .ok_or_else(|| ModelError::MissingApiKey("文心 API Key 未配置".to_string()))?;
+        let secret_key = self
+            .config
+            .secret_key
+            .as_ref()
+            .ok_or_else(|| ModelError::MissingApiKey("文心 Secret Key 未配置".to_string()))?;
+
+        // 使用 reqwest 的 query 参数自动 URL 编码，避免特殊字符导致请求失败
+        let resp = self
+            .client
+            .post("https://aip.baidubce.com/oauth/2.0/token")
+            .query(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", api_key.as_str()),
+                ("client_secret", secret_key.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| {
+                // R16-F1: 脱敏 URL 中的 client_id/client_secret
+                let masked = mask_url_secrets(&e.to_string());
+                ModelError::RequestError(masked)
+            })?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            // R12-F15: 该请求 URL query 中携带 client_secret，错误响应体可能回显敏感信息，
+            // 不应直接拼入错误消息。仅在 debug 日志中记录，错误消息只含 status code。
+            // R11-DEEP-008: 不再 unwrap_or_default 吞噬 body 读取失败。
+            // 读取失败时记录 warn 便于诊断（如网络中断、响应体过大等）。
+            let error_text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(
+                        "文心 access_token 请求失败且响应体读取失败 ({}): {}",
+                        status,
+                        e
+                    );
+                    String::new()
+                }
+            };
+            tracing::debug!("文心 access_token 请求失败 ({}): {}", status, error_text);
+            return Err(ModelError::ApiError(format!(
+                "获取文心 access_token 失败 (HTTP {})",
+                status
+            )));
+        }
+
+        let data: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| ModelError::ParseError(e.to_string()))?;
+
+        let token = data
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ModelError::ApiError("获取文心 access_token 失败".to_string()))?
+            .to_string();
+
+        // 服务端可能返回 expires_in（秒）；未返回时按 30 天兜底
+        let issued_at = now;
+        let expires_in = data
+            .get("expires_in")
+            .and_then(|v| v.as_i64())
+            .filter(|ttl| *ttl > 0)
+            .unwrap_or(WENXIN_TOKEN_DEFAULT_TTL_SECS);
+
+        let oauth = crate::auth::OAuthToken::new(token, None, issued_at, Some(expires_in));
+
+        // 缓存到内存（单锁写入）并落盘（跨进程复用）
+        {
+            let mut cache = self.token_cache.write().await;
+            *cache = Some(oauth.clone());
+        }
+        if let Err(e) = self.token_store.save("wenxin", &oauth) {
+            tracing::warn!("保存文心 access_token 失败（不影响本次使用）: {}", e);
+        }
+
+        Ok(oauth.access_token)
+    }
+
+    /// 根据模型名称获取文心 API 的 chat 端点 URL
+    fn get_chat_url(model: &str, access_token: &str) -> String {
+        // 文心一言不同模型使用不同的端点
+        let endpoint = match model {
+            "ernie-4.0-8k" => "rpc/2.0/ai_custom/v1/wenxinworkshop/chat/completions_pro",
+            "ernie-4.0-turbo-8k" => "rpc/2.0/ai_custom/v1/wenxinworkshop/chat/ernie-4.0-turbo-8k",
+            "ernie-speed-128k" => "rpc/2.0/ai_custom/v1/wenxinworkshop/chat/ernie-speed-128k",
+            _ => "rpc/2.0/ai_custom/v1/wenxinworkshop/chat/completions_pro",
+        };
+        format!(
+            "https://aip.baidubce.com/{}?access_token={}",
+            endpoint, access_token
+        )
+    }
+
+    /// 将通用 ChatMessage 转换为文心 API 格式
+    fn convert_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+        let mut result = Vec::new();
+        for m in messages {
+            match m.role.as_str() {
+                "system" => {
+                    result.push(serde_json::json!({
+                        "role": "user",
+                        "content": m.content.as_text(),
+                    }));
+                    result.push(serde_json::json!({
+                        "role": "assistant",
+                        "content": "好的，我明白了。",
+                    }));
+                }
+                "user" => {
+                    result.push(serde_json::json!({
+                        "role": "user",
+                        "content": m.content.as_text(),
+                    }));
+                }
+                "assistant" => {
+                    result.push(serde_json::json!({
+                        "role": "assistant",
+                        "content": m.content.as_text(),
+                    }));
+                }
+                "tool" => {
+                    // 文心一言的 tool 消息格式不同，简化处理
+                    result.push(serde_json::json!({
+                        "role": "assistant",
+                        "content": format!("[工具结果] {}", m.content.as_text()),
+                    }));
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+}
+
+#[async_trait]
+impl ModelProvider for WenxinProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        let access_token = self.get_access_token().await?;
+        let url = Self::get_chat_url(&request.model, &access_token);
+
+        let messages = Self::convert_messages(&request.messages);
+
+        let mut body = serde_json::json!({
+            "messages": messages,
+        });
+
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_output_tokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = serde_json::json!(round_temperature(temperature));
+        }
+
+        tracing::debug!(
+            "文心一言 API 请求: {} ({} 条消息)",
+            request.model,
+            request.messages.len()
+        );
+
+        // 使用 request_with_retry 进行重试（对标其他 Provider，修复无重试盲区）
+        let response = request_with_retry(
+            &self.client,
+            self.client.post(&url).json(&body),
+            DEFAULT_MAX_RETRIES,
+            request.cancel_token.as_ref(),
+        )
+        .await?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            // R12-F15: 限制错误响应体大小，防止 OOM 并避免敏感信息泄露
+            const MAX_ERROR_BODY_LEN: usize = 2048;
+            // R11-DEEP-008: 不再 unwrap_or_default 吞噬 body 读取失败。
+            let error_text = match response.text().await {
+                Ok(t) => t.chars().take(MAX_ERROR_BODY_LEN).collect::<String>(),
+                Err(e) => {
+                    tracing::warn!(
+                        "文心一言 API 返回错误 (HTTP {}) 且响应体读取失败: {}",
+                        status,
+                        e
+                    );
+                    String::new()
+                }
+            };
+            return Err(ModelError::ApiError(format!(
+                "文心一言 API 返回错误 ({}): {}",
+                status, error_text
+            )));
+        }
+
+        // R16-DEEP-043: 为 body 读取添加超时，防止慢速滴注响应体导致挂起
+        let wenxin_response: serde_json::Value = tokio::time::timeout(
+            std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+            response.json(),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
+        })?
+        .map_err(ModelError::HttpError)?;
+
+        // 解析文心一言响应
+        let content = wenxin_response["result"].as_str().unwrap_or("").to_string();
+
+        let usage = wenxin_response["usage"].clone();
+
+        Ok(ChatResponse {
+            id: wenxin_response["id"]
+                .as_str()
+                .unwrap_or("wenxin")
+                .to_string(),
+            model: request.model,
+            choices: vec![Choice {
+                index: 0,
+                message: ChatMessage::assistant(&content),
+                finish_reason: wenxin_response["finish_reason"]
+                    .as_str()
+                    .unwrap_or("stop")
+                    .to_string(),
+            }],
+            usage: Usage {
+                prompt_tokens: token_u32(Some(&usage), "prompt_tokens"),
+                completion_tokens: token_u32(Some(&usage), "completion_tokens"),
+                total_tokens: token_u32(Some(&usage), "total_tokens"),
+                ..Default::default()
+            },
+            thinking: None,
+        })
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let access_token = self.get_access_token().await?;
+        let url = Self::get_chat_url(&request.model, &access_token);
+
+        let messages = Self::convert_messages(&request.messages);
+
+        let mut body = serde_json::json!({
+            "messages": messages,
+            "stream": true,
+        });
+
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_output_tokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = serde_json::json!(round_temperature(temperature));
+        }
+
+        tracing::debug!(
+            "文心一言流式 API 请求: {} ({} 条消息)",
+            request.model,
+            request.messages.len()
+        );
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
+            request_with_retry(
+                &self.client,
+                self.client.post(&url).json(&body),
+                DEFAULT_MAX_RETRIES,
+                request.cancel_token.as_ref(),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!("文心一言流式推理超时（{}秒）", STREAM_TIMEOUT_SECS))
+        })??;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            const MAX_ERROR_BODY_LEN: usize = 2048;
+            // R11-DEEP-008: 不再 unwrap_or_default 吞噬 body 读取失败。
+            let error_text = match response.text().await {
+                Ok(t) => t.chars().take(MAX_ERROR_BODY_LEN).collect::<String>(),
+                Err(e) => {
+                    tracing::warn!(
+                        "文心一言流式 API 返回错误 (HTTP {}) 且响应体读取失败: {}",
+                        status,
+                        e
+                    );
+                    String::new()
+                }
+            };
+            return Err(ModelError::ApiError(format!(
+                "文心一言流式 API 返回错误 ({}): {}",
+                status, error_text
+            )));
+        }
+
+        let byte_stream = response.bytes_stream().boxed();
+        let sse_stream = WenxinSseStream::new(byte_stream, request.model);
+
+        Ok(Box::new(sse_stream))
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Wenxin
+    }
+
+    /// P1-1：文心一言兼容端点动态模型目录刷新（GET /models）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        let url = self.config.base_url.trim_end_matches('/').to_string();
+        let mut req = self.client.get(format!("{url}/models"));
+        if let Some(key) = &self.config.api_key {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ModelError::ApiError(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(ModelError::ApiError(format!(
+                "HTTP {} from {url}/models",
+                resp.status()
+            )));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| ModelError::ApiError(e.to_string()))?;
+        Ok(body["data"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m["id"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        &self.config
+    }
+}
+
+// =============================================================================
+// 文心一言 SSE 流解析器
+// =============================================================================
+
+/// 文心一言 SSE 流解析器
+///
+/// 文心一言流式响应格式与 OpenAI 不同：
+/// - 每个 SSE data 行是一个 JSON：`{"id":"...","result":"增量文本","is_end":false,"usage":{...}}`
+/// - 终止标志是 `is_end: true`
+/// - 无 [DONE] 标记
+pub struct WenxinSseStream {
+    /// 底层字节流
+    stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    /// 行缓冲区
+    buffer: String,
+    /// 是否完成
+    done: bool,
+    /// 模型名称（用于构造 ChatStreamChunk）
+    model: String,
+    /// chunk 计数器（用于 choices index）
+    chunk_index: u32,
+}
+
+impl WenxinSseStream {
+    /// 创建新的文心一言 SSE 流解析器
+    pub fn new(
+        stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+        model: String,
+    ) -> Self {
+        Self {
+            stream,
+            buffer: String::new(),
+            done: false,
+            model,
+            chunk_index: 0,
+        }
+    }
+}
+
+impl Stream for WenxinSseStream {
+    type Item = ModelResult<ChatStreamChunk>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        // R7-FIX-004: 限制单次 poll 的迭代次数，防止调度器饥饿
+        let mut iterations = 0usize;
+
+        loop {
+            if this.done {
+                return Poll::Ready(None);
+            }
+
+            // 尝试从缓冲区提取完整的 SSE 事件
+            if let Some(event_text) = extract_sse_event(&mut this.buffer) {
+                iterations += 1;
+                if iterations >= SSE_MAX_ITEMS_PER_POLL {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                for line in event_text.lines() {
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        let data = data.trim();
+                        // 文心一言无 [DONE] 标记，通过 is_end 字段判断
+                        if let Ok(wenxin_chunk) = serde_json::from_str::<serde_json::Value>(data) {
+                            let result_text =
+                                wenxin_chunk["result"].as_str().unwrap_or("").to_string();
+                            let is_end = wenxin_chunk["is_end"].as_bool().unwrap_or(false);
+                            let id = wenxin_chunk["id"].as_str().unwrap_or("wenxin").to_string();
+
+                            let usage = if is_end {
+                                let u = &wenxin_chunk["usage"];
+                                if !u.is_null() {
+                                    Some(Usage {
+                                        prompt_tokens: token_u32(Some(u), "prompt_tokens"),
+                                        completion_tokens: token_u32(Some(u), "completion_tokens"),
+                                        total_tokens: token_u32(Some(u), "total_tokens"),
+                                        ..Default::default()
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
+                            let idx = this.chunk_index;
+                            this.chunk_index += 1;
+
+                            let chunk = ChatStreamChunk {
+                                id,
+                                model: this.model.clone(),
+                                choices: vec![StreamChoice {
+                                    index: idx,
+                                    delta: DeltaMessage {
+                                        content: if result_text.is_empty() {
+                                            None
+                                        } else {
+                                            Some(result_text)
+                                        },
+                                        tool_calls: None,
+                                        thinking: None,
+                                        reasoning_content: None,
+                                    },
+                                    finish_reason: if is_end {
+                                        Some("stop".to_string())
+                                    } else {
+                                        None
+                                    },
+                                }],
+                                usage,
+                            };
+
+                            if is_end {
+                                this.done = true;
+                            }
+                            return Poll::Ready(Some(Ok(chunk)));
+                        }
+                        // 解析失败，跳过此行继续
+                    }
+                }
+                // 没有有效的 data 行，继续提取下一个事件
+                continue;
+            }
+
+            // 缓冲区中没有完整事件，从底层流读取更多数据
+            match this.stream.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    // R4-BUG-011 修复：缓冲区上限保护，避免无 \n\n 分隔符时 OOM
+                    if this.buffer.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(ModelError::ParseError(format!(
+                            "SSE 缓冲区超过上限 ({} bytes)，上游数据格式异常（缺少事件分隔符）",
+                            SSE_MAX_BUFFER_SIZE
+                        )))));
+                    }
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    this.buffer.push_str(&text.replace("\r\n", "\n"));
+                    continue;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Some(Err(ModelError::HttpError(e))));
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => {
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}

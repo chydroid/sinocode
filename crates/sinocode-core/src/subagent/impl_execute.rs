@@ -1,0 +1,708 @@
+// =============================================================================
+// SinoCode Core - Subagent 单个/并行执行入口与并行调度核心
+// =============================================================================
+
+use super::*;
+
+impl SubagentManager {
+    /// 带子代理使用的模型路由器执行单个任务（推荐；鉴权与父会话一致）
+    pub async fn execute_with_router(
+        &self,
+        config: SubagentConfig,
+        task: String,
+        router: Option<ModelRouter>,
+    ) -> CoreResult<SubagentResult> {
+        // v1.0.436：完成事件的补发已下沉到 `execute` 内部（成功/失败都发），
+        // 本函数只负责路由覆写，不再重复上报。
+        self.derive_with_router(router).execute(config, task).await
+    }
+
+    /// 带子代理使用的模型路由器并行执行多个任务（推荐）
+    pub async fn execute_parallel_with_router(
+        &self,
+        tasks: Vec<(SubagentConfig, String)>,
+        router: Option<ModelRouter>,
+    ) -> CoreResult<Vec<SubagentResult>> {
+        self.derive_with_router(router)
+            .execute_parallel_inner(tasks)
+            .await
+    }
+
+    /// 获取当前活跃子代理数量
+    pub async fn active_count(&self) -> usize {
+        self.active_agents.read().await.len()
+    }
+
+    /// 检查是否可以创建新的子代理（检查并行数限制）
+    pub async fn can_create_agent(&self) -> bool {
+        let active = self.active_agents.read().await;
+        active.len() < self.max_concurrent()
+    }
+
+    /// 检查嵌套深度是否合法
+    pub fn can_nest(&self, current_level: u32) -> bool {
+        current_level < MAX_NESTING_DEPTH
+    }
+
+    /// 设置当前嵌套深度
+    pub fn set_nesting_depth(&self, level: u32) {
+        self.current_nesting_depth
+            .store(level, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 获取当前嵌套深度
+    pub fn get_nesting_depth(&self) -> u32 {
+        self.current_nesting_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 设置 Fork 模式使用的 worker 可执行文件路径。
+    ///
+    /// 未设置时，父进程会使用 `std::env::current_exe()` 推导当前 sinocode 可执行文件路径。
+    pub fn with_worker_command(mut self, path: std::path::PathBuf) -> Self {
+        self.worker_command = Some(path);
+        self
+    }
+
+    /// 执行单个子代理
+    ///
+    /// 创建独立的对话历史（只有系统提示词 + 任务描述），
+    /// 执行 Agent Loop 直到完成或达到限制。
+    ///
+    /// 会检查：
+    /// 1. 活跃子代理数量是否超过最大并行数
+    /// 2. 嵌套深度是否超过最大限制
+    pub async fn execute(
+        &self,
+        config: SubagentConfig,
+        task: String,
+    ) -> CoreResult<SubagentResult> {
+        // R7-BUG-005 修复：优先使用外部指定的 id（execute_parallel 预生成），
+        // 否则内部生成。让 execute_parallel 能精准识别本批次启动的代理。
+        let id = config
+            .id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+        // 检查并行数限制
+        {
+            let agents = self.active_agents.read().await;
+            let max_concurrent = self.max_concurrent();
+            if agents.len() >= max_concurrent {
+                return Err(CoreError::Internal(format!(
+                    "已达到最大并行子代理数限制 ({})，无法创建新的子代理 [{}]",
+                    max_concurrent, id
+                )));
+            }
+        }
+
+        // 检查嵌套深度限制
+        if config.nesting_level >= MAX_NESTING_DEPTH {
+            return Err(CoreError::Internal(format!(
+                "已达到最大嵌套深度限制 ({})，无法创建嵌套子代理 [{}]（当前深度: {}）",
+                MAX_NESTING_DEPTH, id, config.nesting_level
+            )));
+        }
+
+        let start_time = std::time::Instant::now();
+
+        info!(
+            "子代理 [{}] ({}) 开始执行任务: {}，嵌套深度: {}",
+            id, config.name, task, config.nesting_level
+        );
+
+        // 注册为活跃子代理（RAII 守卫：正常返回/报错/panic/task 被 abort
+        // 四种路径都保证槽位回收，修复外层墙钟 drop future 后 Running 条目
+        // 永久泄漏导致后续派发"已达到最大并行子代理数限制"的事故）
+        let _active_guard = ActiveAgentGuard::register(
+            self.active_agents.clone(),
+            ActiveSubagent {
+                id: id.clone(),
+                name: config.name.clone(),
+                agent_type: config.agent_type.clone(),
+                started_at: chrono::Utc::now(),
+                status: SubagentStatus::Running,
+                cancellation_token: config.cancellation_token.clone(),
+                parent_id: config.parent_id.clone(),
+                nesting_level: config.nesting_level,
+            },
+        )
+        .await;
+
+        // 执行子代理循环。
+        // catch_unwind 兜底 panic；task 取消路径由 ActiveAgentGuard 的 Drop 兜底。
+        let result = AssertUnwindSafe(self.run_agent_loop(&id, &config, &task))
+            .catch_unwind()
+            .await
+            .map_err(|payload| {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "未知 panic".to_string());
+                CoreError::Internal(format!("子代理 [{}] panic: {}", id, msg))
+            })
+            .and_then(|r| r);
+
+        // 计算执行时间（_active_guard 在函数返回时自动回收槽位）
+        let duration_ms = start_time.elapsed().as_millis() as u64;
+
+        match result {
+            Ok(outcome) => {
+                let SubagentRunOutcome {
+                    output,
+                    input_tokens: input_tokens_used,
+                    output_tokens: output_tokens_used,
+                    iterations,
+                    files_written,
+                    write_failures,
+                } = outcome;
+                let tokens_used = input_tokens_used.saturating_add(output_tokens_used);
+                // v1.0.327 兜底：任何路径返回的空白输出都不得标记成功，
+                // 防止父代理收到"✅ 成功"却无任何发现（真实事故：3 个子代理空输出成功）
+                if output.trim().is_empty() {
+                    let msg = format!(
+                        "子代理 [{}] 结束但未产出任何输出（迭代 {} 次），判定为失败而非成功",
+                        id, iterations
+                    );
+                    error!("{}", msg);
+                    return Ok(SubagentResult {
+                        id,
+                        name: config.name,
+                        agent_type: config.agent_type,
+                        output: String::new(),
+                        tokens_used,
+                        input_tokens_used,
+                        output_tokens_used,
+                        iterations,
+                        success: false,
+                        error: Some(msg),
+                        duration_ms,
+                        files_written,
+                        write_failures,
+                    });
+                }
+                info!(
+                    "子代理 [{}] 完成，迭代 {} 次，耗时 {}ms，输出 {} 字符，实际落盘 {} 个文件{}",
+                    id,
+                    iterations,
+                    duration_ms,
+                    output.chars().count(),
+                    files_written.len(),
+                    if write_failures > 0 {
+                        format!("，写操作失败 {} 次", write_failures)
+                    } else {
+                        String::new()
+                    }
+                );
+                let result = SubagentResult {
+                    id: id.clone(),
+                    name: config.name,
+                    agent_type: config.agent_type,
+                    output,
+                    tokens_used,
+                    input_tokens_used,
+                    output_tokens_used,
+                    iterations,
+                    success: true,
+                    error: None,
+                    duration_ms,
+                    files_written,
+                    write_failures,
+                };
+                // v1.0.425 P6：单个子代理的完整结论**独立落盘**，
+                // 以子代理自身 id 为键（UUID，与父层 tool_call_id 不冲突）。
+                //
+                // 解决「整批拼成一条大消息 → 超预算被整体砍」：
+                // 聚合消息此后只承载摘要与取回索引，每条结论都可通过
+                // `read_tool_result(<子代理 id>)` 单独取回，永不丢失。
+                //
+                // 落盘早于uri 注册，保证即便注册失败结论也已保住。
+                sinocode_tools::tool_result_store::store_result(&id, &result.output);
+                // v1.0.425 P6 复查修复：**必须登记保护**。
+                // 上下文重建时 retain_only 只保留消息里出现过的 tool_call_id，
+                // 而本条以子代理 UUID 为键、永不在其中 → 会被静默删除，
+                // read_tool_result 返回 None，主代理会误以为结论不存在而重派重查
+                // （已落盘的 token 产出凭空蒸发且无任何报错）。
+                sinocode_tools::tool_result_store::protect_ids(std::slice::from_ref(&id));
+                // 注册到 URI 解析器，支持 agent://<id> 读取
+                if let Ok(json_val) = serde_json::to_value(&result) {
+                    sinocode_tools::uri_resolver::register_agent_result_async(&id, json_val).await;
+                }
+                // v1.0.436 P0：单任务路径此前**不发**完成事件
+                // （`emit_progress` 只在 `execute_parallel_inner` 的收集循环里调用），
+                // 导致 `task` 工具派出的子代理在 UI 上永远只有「正在做什么」，
+                // 没有最终成败与原因。失败分支在下方已补发，故只处理成功，
+                // 避免重复上报。
+                if let Some(cb) = self.progress_callback_ref() {
+                    Self::emit_progress(Some(&cb), 0, &result, 1, 1);
+                }
+                Ok(result)
+            }
+            Err(e) => {
+                error!("子代理 [{}] 执行失败: {}", id, e);
+                let failed = SubagentResult {
+                    id,
+                    name: config.name,
+                    agent_type: config.agent_type,
+                    output: String::new(),
+                    tokens_used: 0,
+                    input_tokens_used: 0,
+                    output_tokens_used: 0,
+                    iterations: 0,
+                    success: false,
+                    error: Some(e.to_string()),
+                    duration_ms,
+                    // 失败路径无落盘账本可言
+                    files_written: Vec::new(),
+                    write_failures: 0,
+                };
+                // v1.0.436 P1：失败也必须上报完成事件，否则 UI 上只有
+                // 「已中断」而没有原因（`task` 工具的失败路径同样经过这里）。
+                if let Some(cb) = self.progress_callback_ref() {
+                    Self::emit_progress(Some(&cb), 0, &failed, 1, 1);
+                }
+                Ok(failed)
+            }
+        }
+    }
+
+    /// 并行执行多个子代理（使用管理器自身路由器；新代码请用 execute_parallel_with_router）
+    pub async fn execute_parallel(
+        &self,
+        tasks: Vec<(SubagentConfig, String)>,
+    ) -> CoreResult<Vec<SubagentResult>> {
+        self.execute_parallel_inner(tasks).await
+    }
+
+    /// 构造一个「未产出」的失败子代理结果（join 失败/执行错误等占位用）。
+    pub(super) fn make_failed_subagent(name: String, err: String) -> SubagentResult {
+        SubagentResult {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            agent_type: SubagentType::General,
+            output: String::new(),
+            tokens_used: 0,
+            input_tokens_used: 0,
+            output_tokens_used: 0,
+            iterations: 0,
+            success: false,
+            error: Some(err),
+            duration_ms: 0,
+            files_written: Vec::new(),
+            write_failures: 0,
+        }
+    }
+
+    /// 并行执行的内部实现（在已确定路由器的 self 上运行）
+    ///
+    /// 使用 tokio::task::JoinSet 并行启动多个子代理。
+    /// 每个子代理在独立的 tokio task 中运行，任何一个失败不影响其他。
+    ///
+    /// 会检查：
+    /// 1. 活跃子代理数量是否超过最大并行数
+    /// 2. 嵌套深度是否超过最大限制
+    /// 3. 任务数量是否超过可用的并发槽位
+    pub(super) async fn execute_parallel_inner(
+        &self,
+        tasks: Vec<(SubagentConfig, String)>,
+    ) -> CoreResult<Vec<SubagentResult>> {
+        // 检查嵌套深度限制
+        for (config, _) in &tasks {
+            if config.nesting_level >= MAX_NESTING_DEPTH {
+                return Err(CoreError::Internal(format!(
+                    "已达到最大嵌套深度限制 ({})，无法创建嵌套子代理（请求深度: {}）",
+                    MAX_NESTING_DEPTH, config.nesting_level
+                )));
+            }
+        }
+
+        // v1.0.425 P3：批次开始时按**当前**性能档位刷新并发度。
+        //
+        // 为什么每批都要刷：性能档位由定时器（`perf::update_profile`）驱动变化，
+        // 若只在用户切 effort 时算一次，运行中机器变慢也不会收缩并发——
+        // 8~12 路并发会继续顶着压力跑，正是最需要降级的时候。
+        // 每批重算成本极低（读一个原子 + 一次档位查询）。
+        self.refresh_concurrency_from_perf_tier();
+
+        // 检查并行数限制，计算可用槽位
+        let max_concurrent = self.max_concurrent();
+        let available_slots = {
+            let agents = self.active_agents.read().await;
+            max_concurrent.saturating_sub(agents.len())
+        };
+
+        if available_slots == 0 {
+            return Err(CoreError::Internal(format!(
+                "已达到最大并行子代理数限制 ({})，无法创建新的子代理",
+                max_concurrent
+            )));
+        }
+
+        // v1.0.345 修复：请求任务数必须 ≤ 可用槽位，否则直接返回错误让主代理分批，
+        // 不再静默丢弃超额任务。此前 `take(actual_tasks)` 截断会导致模型以为 5 个都派出去了，
+        // 实际只跑了 2 个、其余 3 个无任何报错被丢弃——典型的 silent failure。
+        //
+        // v1.0.425 P4：此处按**实际空闲槽位**判定（而非固定 4/8/12），
+        // 因此 Ultra 档天然支持动态补位——同一批次跑完后立即再派，
+        // 只要还有空槽就会接受，无需等待全部清空。
+        let total = tasks.len();
+        if total > available_slots {
+            // v1.0.434：超额不再直接报错，改为**自动分批**跑完再合并返回。
+            //
+            // 原实现（v1.0.345 起）是整条 reject，把「请你分批」的决定权丢回模型：
+            // 2026-10-05 22:47:08 实测模型派了 5 个（并发上限 4）被立刻拒绝，
+            // 白白浪费一次工具调用 + 一轮迭代才在 19 秒后重试成 4 个。
+            // 模型本来就只想「多派一点」，我们顺手帮它切开即可——
+            // 分批的语义（顺序、墙钟、结果顺序）与手派完全一致。
+            //
+            // 折上限 AUTO_SPLIT_MAX_BATCHES：自动分批是「替模型兜底」而非代劳，
+            // 派 30 个子代理时切成 8 批串行会远超批墙钟，不如让模型自己拆。
+            let batches = total.div_ceil(available_slots);
+            if batches > AUTO_SPLIT_MAX_BATCHES {
+                return Err(CoreError::Internal(format!(
+                    "请求 {} 个子代理但当前只有 {} 个可用槽位（并发上限 {}），\
+                     且已超过自动分批上限 {} 批，请自行分批执行：每次最多派 {} 个。",
+                    total, available_slots, max_concurrent, AUTO_SPLIT_MAX_BATCHES,
+                    available_slots,
+                )));
+            }
+            let mut all: Vec<SubagentResult> = Vec::with_capacity(total);
+            let mut rest = tasks;
+            let mut batch_no = 0usize;
+            while !rest.is_empty() {
+                batch_no += 1;
+                let take = available_slots.min(rest.len());
+                let chunk: Vec<(SubagentConfig, String)> = rest.drain(..take).collect();
+                info!(
+                    "子代理自动分批：第 {}/{} 批，派发 {} 个（剩余 {} 个）",
+                    batch_no, batches, chunk.len(), chunk.len()
+                );
+                // Box::pin 递归是 E0733（async fn 不允许递归）的标准解法：
+                // 每批的 future 尺寸在同一处固定下来，编译器不再需要推算无限递归类型。
+                let mut batch_results = Box::pin(self.execute_parallel_inner(chunk)).await?;
+                all.append(&mut batch_results);
+                // 批墙钟是「单批」预算，自动分批要守住总账：
+                // 否则 3 批 × 1200s 会把父工具阶段的外层兜底（1800s）顶穿。
+                if batch_no >= AUTO_SPLIT_MAX_BATCHES {
+                    break;
+                }
+            }
+            return Ok(all);
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
+
+        // R7-BUG-005 修复：预生成本批次每个子代理的 id，写入 config.id，
+        // 清理僵尸时只处理这些 id，避免误伤其他并发批次的 Running 代理。
+        //
+        // v1.0.462：config.id 可能已被父层（agent.rs 批次进度登记）预生成，
+        // 此时必须沿用 —— 父层用同一批 id 登记「批次 → 子代理」的查询通道，
+        // 若在这里另生成新 id，进度回调里的 result.id 将与登记项对不上。
+        let tasks: Vec<(SubagentConfig, String)> = tasks
+            .into_iter()
+            .take(total)
+            .map(|(mut config, task)| {
+                if config.id.is_none() {
+                    config.id = Some(uuid::Uuid::new_v4().to_string());
+                }
+                (config, task)
+            })
+            .collect();
+        let batch_ids: std::collections::HashSet<String> = tasks
+            .iter()
+            .filter_map(|(config, _)| config.id.clone())
+            .collect();
+
+        // v1.0.393：提交顺序索引 → (id, 名称)。JoinSet 按完成顺序返回，
+        // 此前 results 也按完成顺序 push，父代理汇总文案里的「任务 #1/#2…」
+        // 会与实际任务错位；墙钟超时补位时同样需要按索引找到未完成项。
+        let task_meta: Vec<(String, String)> = tasks
+            .iter()
+            .map(|(config, _)| (config.id.clone().unwrap_or_default(), config.name.clone()))
+            .collect();
+
+        info!(
+            "并行启动 {} 个子代理（可用槽位: {}）",
+            total, available_slots
+        );
+
+        for (seq, (config, task)) in tasks.into_iter().enumerate() {
+            // 克隆 Arc 引用，每个子代理共享同一个 provider 和 executor
+            let provider = self.provider.clone();
+            // v1.0.325：路由器一并下发，保证子代理与父会话相同的鉴权/模型解析
+            let router = self.router.clone();
+            let executor = self.executor.clone();
+            let active_agents = self.active_agents.clone();
+            let default_provider = self.default_provider.clone();
+            let default_model = self.default_model.clone();
+            let blackboard = self.blackboard.clone();
+            // 修复：传递原 manager 的 worker_command，避免并行执行时
+            // 回退到 current_exe() 推导路径导致 Fork 模式启动失败
+            let worker_command = self.worker_command.clone();
+            let max_concurrent = self.max_concurrent.clone();
+            let current_nesting_depth = self.current_nesting_depth.clone();
+            // v1.0.425 P2/P5：**下传**父层回调，让每个 worker 实时上报自己的
+            // 完成事件（on_progress）与逐轮进度（on_step）。
+            //
+            // 注意与「防重复上报」的取舍：worker 内部的 manager 若再派子代理，
+            // 会继承同一回调导致层级错乱。但 `readonly_subagent_toolset()` /
+            // `general_subagent_toolset()` **都不含 run_subagents_parallel**，
+            // 且 MAX_NESTING_DEPTH=3 已阻断深层嵌套，worker 实际无法再派子代理，
+            // 故下传是安全的——若将来放开该限制，须在此重新改为 None。
+            //
+            // v1.0.436 P2：**不再**把 progress_callback 下传给 worker。
+            // worker 调的是 `execute`（内部会发 1/1 完成事件），若下传则每个
+            // 子代理发两次（worker 的 1/1 + 收集循环的 k/N），进度会显示成
+            // 4/3 之类的错乱值。批量的完成事件一律由收集循环按全批口径发出。
+            // step 回调仍下传：worker 要靠它实时汇报「正在做什么」。
+            let step_callback = self.step_callback_ref();
+            // P5：共享计数器必须在**循环外**克隆一次——直接写 `self.batch_completed.clone()`
+            // 会让 `self` 的引用逃出`tokio::spawn` 要求的 `'static` 边界
+            // （error[E0521]: borrowed data escapes outside of method）
+            let batch_completed = self.batch_completed.clone();
+            // v1.0.434：先克隆出 Arc 再进 `async move` 闭包——在闭包里访问
+            // `self.inference_timeouts` 会让 `&self` 的借用逃出方法体
+            // （error[E0521]: borrowed data escapes outside of method）。
+            let inference_timeouts = self.inference_timeouts.clone();
+
+            join_set.spawn(async move {
+                // 在每个 tokio task 中创建独立的 SubagentManager
+                // 所有子代理共享同一个 blackboard 实例
+                let manager = SubagentManager {
+                    provider,
+                    router,
+                    executor,
+                    active_agents,
+                    default_provider,
+                    default_model,
+                    blackboard,
+                    worker_command,
+                    max_concurrent,
+                    current_nesting_depth,
+                    // v1.0.436 P2：批量路径**不**让 worker 自行发完成事件。
+                    // worker 调的是 `execute`（内部会发 1/1 完成事件），若不置空，
+                    // 每个子代理会发两次：一次「1/1」来自 worker、一次「k/N」来自
+                    // 下方收集循环 —— 计数与列表都会错乱（进度显示 4/3 之类）。
+                    // 批量的完成事件一律由收集循环按全批口径统一发出。
+                    // 步骤回调（step）保留：worker 要靠它实时汇报「在干什么」。
+                    progress_callback: std::sync::RwLock::new(None),
+                    step_callback: std::sync::RwLock::new(step_callback),
+                    // P5：共享同一计数器，worker 上报的"已完成数"才是全批口径
+                    batch_completed,
+                    // v1.0.434：共享限流证据，worker 超时能直接降自己这一批的并发
+                    inference_timeouts,
+                };
+                let outcome = manager.execute(config, task).await;
+                (seq, outcome)
+            });
+        }
+
+        // v1.0.393：批级墙钟。本批最多运行 SUBAGENT_BATCH_WALL_SECS（必须显著
+        // 小于父会话工具阶段外层兜底 TOOL_PHASE_WALL_SECS=1200s）：
+        // 2026-09-26 真实事故中模型把 4 个审查区域拆成 4 次 run_subagents_parallel
+        // 串行调用，每个 worker 撞推理超时 ~480s，第 4 批把整个工具阶段拖过 1200s
+        // 外层硬闸——future 被整体丢弃，前 3 批已完成的结果因 Phase 3 未执行全部
+        // 归零。批级墙钟触发时只中止**本批**未完成 worker，已完成 worker 的结果
+        // 原样保留，父代理至少能拿到部分产出。
+        let batch_start = std::time::Instant::now();
+        let batch_wall = std::time::Duration::from_secs(SUBAGENT_BATCH_WALL_SECS);
+        // seq → 结果；最后按 seq 升序还原提交顺序
+        let mut collected: std::collections::HashMap<usize, SubagentResult> =
+            std::collections::HashMap::with_capacity(total);
+        let mut join_error_count = 0usize;
+        let mut batch_timed_out = false;
+        // v1.0.425 P5：批次起点重置已完成计数（新批次复用同一 manager 时必须清零）
+        self.batch_completed
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        // v1.0.436：回调改为内部可变后，这里取一次快照供收集循环使用，
+        // 避免每收到一个结果就抢锁。
+        let progress_cb = self.progress_callback_ref();
+
+        while collected.len() < total {
+            let remaining = batch_wall.saturating_sub(batch_start.elapsed());
+            if remaining.is_zero() {
+                batch_timed_out = true;
+                break;
+            }
+            match tokio::time::timeout(remaining, join_set.join_next()).await {
+                Ok(Some(join_result)) => match join_result {
+                    Ok((seq, Ok(result))) => {
+                        // v1.0.425 P2：完成即上报，不等全批收齐
+                        // P5：先推进共享计数，再派发事件（计数口径全批统一）
+                        self.bump_batch_completed();
+                        Self::emit_progress(
+                            progress_cb.as_ref(),
+                            seq,
+                            &result,
+                            total,
+                            collected.len() + 1,
+                        );
+                        collected.insert(seq, result);
+                    }
+                    Ok((seq, Err(e))) => {
+                        warn!("子代理执行出错(seq={}): {}", seq, e);
+                        let name = task_meta
+                            .get(seq)
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let failed = Self::make_failed_subagent(name, e.to_string());
+                        self.bump_batch_completed();
+                        Self::emit_progress(
+                            progress_cb.as_ref(),
+                            seq,
+                            &failed,
+                            total,
+                            collected.len() + 1,
+                        );
+                        collected.insert(seq, failed);
+                    }
+                    Err(join_err) => {
+                        // panic/cancel 时 JoinHandle 不返回闭包值，无法知道 seq，
+                        // 占位到第一个空缺槽位，名称按 meta 回填。
+                        join_error_count += 1;
+                        error!("子代理任务 join 失败: {}", join_err);
+                        if let Some(seq) = (0..total).find(|i| !collected.contains_key(i)) {
+                            let name = task_meta
+                                .get(seq)
+                                .map(|(_, n)| n.clone())
+                                .unwrap_or_else(|| "unknown".to_string());
+                            let failed = Self::make_failed_subagent(
+                                name,
+                                format!("任务 join 失败: {}", join_err),
+                            );
+                            self.bump_batch_completed();
+                            Self::emit_progress(
+                                progress_cb.as_ref(),
+                                seq,
+                                &failed,
+                                total,
+                                collected.len() + 1,
+                            );
+                            collected.insert(seq, failed);
+                        }
+                    }
+                },
+                Ok(None) => break, // JoinSet 已排空
+                Err(_) => {
+                    batch_timed_out = true;
+                    break;
+                }
+            }
+        }
+
+        if batch_timed_out {
+            warn!(
+                "并行子代理批次墙钟 {}s 到点：已完成 {}/{}，中止其余任务并保留已完成结果",
+                SUBAGENT_BATCH_WALL_SECS,
+                collected.len(),
+                total
+            );
+            // abort 全部未完成 task 并等待取消落地（worker 的 ActiveAgentGuard
+            // 在 drop 时回收槽位，不依赖外层兜底清理）
+            join_set.shutdown().await;
+            for seq in 0..total {
+                if collected.contains_key(&seq) {
+                    continue;
+                }
+                let (id, name) = task_meta
+                    .get(seq)
+                    .cloned()
+                    .unwrap_or_else(|| (uuid::Uuid::new_v4().to_string(), "unknown".to_string()));
+                collected.insert(
+                    seq,
+                    SubagentResult {
+                        id,
+                        name,
+                        agent_type: SubagentType::General,
+                        output: String::new(),
+                        tokens_used: 0,
+                        input_tokens_used: 0,
+                        output_tokens_used: 0,
+                        iterations: 0,
+                        success: false,
+                        error: Some(format!(
+                            "子代理批次墙钟超时（{}s）：本批整体已达时间上限，该任务被中止；\
+                             同批 {} 个已完成子代理的结果已保留并随本次返回。\
+                             请缩小任务范围（只读 explore 单次聚焦一个目录/主题）后在下一轮重新派发",
+                            SUBAGENT_BATCH_WALL_SECS,
+                            collected.len()
+                        )),
+                        duration_ms: batch_start.elapsed().as_millis() as u64,
+                        // 墙钟超时中止，未走完循环，无落盘账本可采信
+                        files_written: Vec::new(),
+                        write_failures: 0,
+                    },
+                );
+            }
+        }
+
+        // 按提交顺序还原结果，保证父代理汇总文案「任务 #N」与 tasks[N] 一一对应
+        let mut results: Vec<SubagentResult> = Vec::with_capacity(total);
+        for seq in 0..total {
+            if let Some(r) = collected.remove(&seq) {
+                results.push(r);
+            }
+        }
+
+        // v1.0.434：批级限流统计——把「哪些 worker 是因推理超时死的」折算成
+        // 后续批次的降档依据。
+        //
+        // 只在**本批自己的**结果上统计：墙钟超时被 abort 的 worker 错误文案里
+        // 不含「推理超时」关键词（是批次中止而非单 worker 推理超时），因此不会
+        // 重复计一次限流；它们的时间损失由批墙钟本身兜住。
+        let timeout_failures = results.iter().filter(|r| !r.success).filter(|r| {
+            let e = r.error.as_deref().unwrap_or("");
+            e.contains("推理超时") || e.contains("无响应")
+        })
+        .count();
+        if timeout_failures > 0 {
+            for _ in 0..timeout_failures {
+                self.note_inference_timeout();
+            }
+            warn!(
+                "本批 {} 个子代理因推理超时失败，后续批次并发将自动收缩（当前上限 {}）",
+                timeout_failures,
+                self.max_concurrent()
+            );
+        } else if results.iter().any(|r| r.success) {
+            // 全批无超时失败且有产出：清掉落限流证据，避免偶发抖动被永久惩罚
+            self.reset_inference_timeouts();
+        }
+
+        // 最终清理（纵深防御）：ActiveAgentGuard 已在 worker 退出/取消时回收槽位，
+        // 正常路径这里不会发现僵尸；仅当 guard 因运行时句柄获取失败无法回收时兜底。
+        // R7-BUG-005：只处理本批次启动的代理（batch_ids），
+        // 避免误伤其他并发 execute_parallel 批次仍在运行的代理。
+        {
+            let mut agents = self.active_agents.write().await;
+            let mut zombie_count = 0usize;
+            for agent in agents.iter_mut() {
+                // 仅处理本批次的代理
+                if batch_ids.contains(&agent.id) && agent.status == SubagentStatus::Running {
+                    agent.status = SubagentStatus::Failed;
+                    zombie_count += 1;
+                }
+            }
+            if zombie_count > 0 || join_error_count > 0 {
+                warn!(
+                    "并行批次收尾：join 错误 {} 个，兜底清理僵尸子代理 {} 个",
+                    join_error_count, zombie_count
+                );
+            }
+            // 移除本批次中所有非 Running 代理（Completed/Failed/Cancelled）
+            agents.retain(|a| {
+                // 保留其他批次的代理（不在 batch_ids 中）
+                if !batch_ids.contains(&a.id) {
+                    return true;
+                }
+                // 本批次代理：仅保留 Running 状态（理论上不应有，因为上面已全部标记 Failed）
+                a.status == SubagentStatus::Running
+            });
+        }
+
+        info!("并行子代理执行完成，共 {} 个结果", results.len());
+        Ok(results)
+    }
+
+}

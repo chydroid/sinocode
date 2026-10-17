@@ -1,0 +1,1147 @@
+// =============================================================================
+// SinoCode Tools - 工具执行器：search_files 与危险命令检测
+// =============================================================================
+
+use super::*;
+
+/// 执行 search_files：按 glob 模式搜索文件
+///
+/// 参数: pattern (必须), path (可选，默认当前目录)
+pub(super) async fn execute_search_files(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    // 🔀 双模式：有 content/grep 参数 → 内容搜索（ripgrep）；否则 → 文件名 glob
+    //
+    // 关键修复（v1.0.365）：先检查 content/grep，再要求 pattern。
+    // 此前 get_pattern_arg 写在最前面，导致模型只传 content（不传 pattern）
+    // 做内容搜索时被误报"缺少必需参数 pattern"，首次调用即失败。
+    // 现在 content 搜索分支不依赖 pattern，文件名 glob 分支才要求 pattern。
+    let content_pattern = args
+        .get("content")
+        .or_else(|| args.get("grep"))
+        .or_else(|| args.get("search_content"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    if let Some(content_pat) = content_pattern {
+        let case_insensitive = args
+            .get("case_insensitive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let search_dir = get_optional_path_arg(args)
+            .map(|p| resolve_path(p, context))
+            .transpose()?
+            .unwrap_or_else(|| std::path::PathBuf::from(&context.working_dir));
+        // v1.0.462：path 不存在时给可执行引导，而不是透出 rg 的原始 IO error
+        ensure_search_path_exists(&search_dir, context)?;
+        if has_ripgrep() {
+            return execute_grep_with_ripgrep(&content_pat, &search_dir, args, case_insensitive)
+                .await;
+        }
+        return execute_grep_fallback(&content_pat, &search_dir, args, case_insensitive).await;
+    }
+
+    // 文件名 glob 搜索（content/grep 均未提供）。
+    //
+    // v1.0.462：只传 file_pattern/include/glob（无 content、无 pattern）时，
+    // 根本不存在「内容搜索的范围过滤器」这一角色，唯一合理意图就是按文件名找 ——
+    // 直接把它当 glob 模式执行并附参数教学，让首次调用就成功。
+    // 【会话实证】模型传 {"file_pattern":"routes.php","path":"...config"} 被
+    // v1.0.442 的教学报错挡下，仍要多花一轮改成 pattern；容错别名比报错教学更省。
+    let (pattern, pattern_from_filter) = match get_pattern_arg(args, "search_files") {
+        Ok(p) => (p.to_string(), false),
+        Err(original) => {
+            let filter_value = args
+                .get("file_pattern")
+                .or_else(|| args.get("include"))
+                .or_else(|| args.get("glob"))
+                .and_then(|v| v.as_str());
+            match filter_value {
+                Some(v) if !v.trim().is_empty() => (v.to_string(), true),
+                _ => return Err(original),
+            }
+        }
+    };
+
+    let search_dir = get_optional_path_arg(args)
+        .map(|p| resolve_path(p, context))
+        .transpose()?
+        .unwrap_or_else(|| PathBuf::from(&context.working_dir));
+    ensure_search_path_exists(&search_dir, context)?;
+
+    // 路径遍历防护：拒绝含 .. 的 pattern 和绝对路径 pattern
+    // 绝对路径 pattern 可越界读取任意目录（如 /etc/passwd）
+    // 含 .. 的 pattern 可逃逸 search_dir（如 ../../etc/passwd）
+    let pattern_normalized = pattern.replace('\\', "/");
+    if Path::new(&pattern).is_absolute() {
+        return Err(ToolError::PermissionDenied(format!(
+            "search_files: absolute patterns not allowed: {} (use path param to specify directory)",
+            pattern
+        )));
+    }
+    if pattern_normalized.split('/').any(|c| c == "..") {
+        return Err(ToolError::PermissionDenied(format!(
+            "search_files: '..' not allowed in pattern: {}",
+            pattern
+        )));
+    }
+
+    // 构建完整的 glob 模式路径（glob crate 内部使用 / 分隔，不依赖平台）。
+    // 用归一化后的 pattern（反斜杠已转正斜杠），与 rg 分支保持一致。
+    let full_pattern = {
+        let dir_str = search_dir.to_string_lossy().replace('\\', "/");
+        format!("{}/{}", dir_str, pattern_normalized)
+    };
+
+    // 获取 search_dir 的 canonicalize 路径用于结果过滤
+    let canonical_search_root =
+        std::fs::canonicalize(&search_dir).unwrap_or_else(|_| search_dir.clone());
+
+    // v1.0.410：文件名枚举主用内置 rg `--files`（尊重 .gitignore + 统一忽略
+    // 名单 + --hidden 保留点文件），旧 glob crate 全量遍历（不做任何忽略过滤、
+    // 大仓会扫穿 node_modules/target）仅在 rg 双失败时兜底。
+    let mut matched_files: Vec<String> = Vec::new();
+    let mut engine_note: String = String::new();
+    if has_ripgrep() {
+        match ripgrep_list_files(&pattern_normalized, &search_dir).await {
+            Ok((stdout, stderr, exit_code)) => {
+                if exit_code == 2 {
+                    return Err(ToolError::ExecutionFailed {
+                        tool: "search_files".to_string(),
+                        message: format!("ripgrep --files error: {}", stderr.trim()),
+                    });
+                }
+                for line in stdout.lines() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let path = PathBuf::from(line.trim());
+                    // 二次校验：canonicalize 结果路径，确保仍在 search_dir 内
+                    let canonical_path =
+                        std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if canonical_path.starts_with(&canonical_search_root) {
+                        matched_files.push(path.to_string_lossy().to_string());
+                    } else {
+                        tracing::warn!(
+                            "search_files 过滤越界结果: {:?} (canonical: {:?}, root: {:?})",
+                            path,
+                            canonical_path,
+                            canonical_search_root
+                        );
+                    }
+                }
+                if let Some(warn) = stderr.lines().find(|l| {
+                    let l = l.to_lowercase();
+                    l.contains("error") || l.contains("unrecognized")
+                }) {
+                    // rg 对陌生 glob 语法可能告警；不阻断结果，仅在输出末尾提示
+                    engine_note = format!("\n[rg note] {}", warn.trim());
+                }
+            }
+            Err(e) => {
+                // rg 执行异常（超时/进程失败）→ 退回 glob crate，保证可用性
+                tracing::warn!("ripgrep --files 失败，退回 glob crate: {}", e);
+                matched_files = filename_glob_fallback(
+                    &full_pattern,
+                    &canonical_search_root,
+                    &pattern_normalized,
+                )?;
+                engine_note = "\n[note] ripgrep unavailable, used built-in glob walker (no ignore filtering)".to_string();
+            }
+        }
+    } else {
+        matched_files = filename_glob_fallback(
+            &full_pattern,
+            &canonical_search_root,
+            &pattern_normalized,
+        )?;
+        engine_note = "\n[note] ripgrep unavailable, used built-in glob walker (no ignore filtering)".to_string();
+    }
+
+    // v1.0.462：过滤器名被当作文件名 pattern 使用时，结果照给（首次调用成功），
+    // 但在末尾附一句参数分工教学，引导模型下次直接用 pattern。
+    if pattern_from_filter {
+        engine_note.push_str(
+            "\n[参数提示] 本次未提供 content，已将 file_pattern/include/glob \
+             按文件名 glob 匹配处理；按文件名查找请直接传 pattern，\
+             file_pattern 仅在 content 内容搜索时用作范围过滤。",
+        );
+    }
+
+    let count = matched_files.len();
+    // v1.0.224：展示上限——`**/*` 类宽泛 pattern 在大项目可能命中数万文件，
+    // 全量 join 会撑爆上下文。最多展示 500 条并说明总数。
+    const MAX_SHOWN: usize = 500;
+    let result = if matched_files.is_empty() {
+        format!("no files match '{}'{}", pattern, engine_note)
+    } else if count > MAX_SHOWN {
+        format!(
+            "{} files found (showing first {}):\n{}\n... 还有 {} 个未展示，请用更精确的 pattern 缩小范围{}",
+            count,
+            MAX_SHOWN,
+            matched_files[..MAX_SHOWN].join("\n"),
+            count - MAX_SHOWN,
+            engine_note
+        )
+    } else {
+        format!(
+            "{} files found:\n{}{}",
+            count,
+            matched_files.join("\n"),
+            engine_note
+        )
+    };
+
+    Ok(ToolExecutionResult::success(
+        "search_files",
+        truncate_output_smart(&result, 50000),
+    ))
+}
+
+/// 文件名枚举的 glob crate 兜底路径（rg 不可用/执行失败时使用）。
+///
+/// 注意：glob crate 全量遍历且**不做忽略过滤**（会扫穿 node_modules/target），
+/// 仅作为无 rg 环境的保底；正常路径走 [ripgrep_list_files]。
+pub(super) fn filename_glob_fallback(
+    full_pattern: &str,
+    canonical_search_root: &Path,
+    pattern_for_err: &str,
+) -> ToolResult<Vec<String>> {
+    let mut matched_files = Vec::new();
+    match glob::glob(full_pattern) {
+        Ok(paths) => {
+            for entry in paths {
+                match entry {
+                    Ok(path) => {
+                        // 二次校验：canonicalize 结果路径，确保仍在 search_dir 内
+                        // 防止 glob 结果通过符号链接指向工作目录外
+                        let canonical_path =
+                            std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        if canonical_path.starts_with(canonical_search_root) {
+                            matched_files.push(path.to_string_lossy().to_string());
+                        } else {
+                            tracing::warn!(
+                                "search_files 过滤越界结果: {:?} (canonical: {:?}, root: {:?})",
+                                path,
+                                canonical_path,
+                                canonical_search_root
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("glob 匹配路径出错: {}", e);
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            return Err(ToolError::ExecutionFailed {
+                tool: "search_files".to_string(),
+                message: format!("invalid glob pattern '{}': {}", pattern_for_err, e),
+            });
+        }
+    }
+    Ok(matched_files)
+}
+
+/// 危险命令黑名单（子串匹配）
+///
+/// 包含可能对系统造成严重破坏的命令模式。
+/// 注意：路径类危险命令（rm -rf / 等）在 EXACT_DANGEROUS 中精确匹配，
+/// 避免子串匹配误报（如 `rm -rf /tmp` 不应匹配 `rm -rf /`）。
+// 注意：Windows 磁盘格式化命令 `format X:` 不在此子串列表中——裸子串
+// "format " 会误伤 PowerShell 的 `-Format <值>` 参数（如 Get-Date -Format）。
+// 改由 `is_format_disk_command` 做"独立命令词 + 空格 + 参数"的精确判定，
+// Format-Table 等 cmdlet 与 -Format 参数均不命中。
+pub(super) const DANGEROUS_COMMANDS: &[&str] = &[
+    "rm -rf /*",
+    "rm -rf ~/*",
+    "rm -rf $home/",
+    "del /s /q C:\\",
+    "shutdown",
+    "reboot",
+    "mkfs",
+    "dd if=",
+    ":(){ :|:& };:",
+    "chmod -R 777 /",
+    "chown -R",
+    "find / -delete",
+    "mv / /dev/null",
+    "> /dev/sda",
+    "dd of=/dev/sda",
+];
+
+/// 路径根目录类危险命令（精确匹配）
+///
+/// 这些命令删除整个根目录或 home 目录，必须精确匹配，
+/// 不能用子串匹配，否则 `rm -rf /tmp/foo` 会被误拦。
+pub(super) const EXACT_DANGEROUS: &[&str] = &[
+    "rm -rf /",
+    "rm -r -f /",
+    "rm -rf ~",
+    "rm -r -f ~",
+    "rm -rf $home",
+];
+
+/// SEC-BUG-001 修复：关键系统目录的 rm -rf 模式
+///
+/// 原实现仅精确匹配 `rm -rf /`，漏掉了 `rm -rf /etc`、`rm -rf /usr` 等。
+/// 这些命令会破坏系统，必须拦截。用前缀+路径边界匹配，避免误杀
+/// `rm -rf /tmp/foo`（/tmp 是临时目录，允许清理）。
+pub(super) const DANGEROUS_ROOT_PATHS: &[&str] = &[
+    "/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/boot",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/var/lib",
+    "/var/log",
+    "/var/spool",
+    "/root",
+    "/home",
+    "/opt",
+    "/srv",
+    "c:\\windows",
+    "c:\\program files",
+    "c:\\users",
+];
+
+/// 检查是否为危险根路径删除（SEC-BUG-001 修复）
+///
+/// 匹配 `rm -rf /<系统目录>` 模式，但允许 `/tmp`、`/var/tmp` 等临时目录。
+pub(super) fn is_dangerous_root_deletion(cmd_normalized: &str) -> bool {
+    // 仅检查 rm -rf /xxx 模式
+    if !cmd_normalized.starts_with("rm ") && !cmd_normalized.starts_with("rm -") {
+        return false;
+    }
+    // 必须含 -r 和 -f 标志（递归强制删除）
+    let has_r = cmd_normalized.contains(" -r")
+        || cmd_normalized.contains("-rf")
+        || cmd_normalized.contains("-fr");
+    let has_f = cmd_normalized.contains(" -f")
+        || cmd_normalized.contains("-rf")
+        || cmd_normalized.contains("-fr");
+    if !(has_r && has_f) {
+        return false;
+    }
+    // 检查是否针对危险系统目录
+    for path in DANGEROUS_ROOT_PATHS {
+        // SEC-BUG-002 修复：原代码两个分支完全相同（复制粘贴 bug），
+        // 无法检测引号包裹或 = 形式的参数。补充这些变体。
+        // 匹配 `rm -rf /etc`、`rm -rf /etc/xxx`（空格分隔）
+        // 匹配 `rm -rf "/etc"`、`rm -rf '/etc'`（引号包裹）
+        // 匹配 `rm -rf --target=/etc`（= 形式）
+        if cmd_normalized.contains(&format!(" {}", path))
+            || cmd_normalized.contains(&format!(" \"{}\"", path))
+            || cmd_normalized.contains(&format!(" '{}'", path))
+            || cmd_normalized.contains(&format!("={}", path))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 粗略判断命令是否为 PowerShell 风格，用于对"命令替换"类启发式做降火：
+/// PowerShell 中 `$()` 是子表达式、反引号是转义符，均良性，不应按 POSIX
+/// 命令替换拦截。此处仅需"比较可靠地识别 PowerShell 惯用法"即可，
+/// 无需穷尽——被误判为 PowerShell 的 POSIX 命令只是失去 `$()`/反引号两条
+/// 启发式，仍受管道到 sh、eval/exec/source、iex、-Encoding 等规则保护。
+pub(super) fn looks_like_powershell(cmd: &str) -> bool {
+    let c = cmd.to_lowercase();
+    // 注意：不能把 $() 或反引号当作 PowerShell 特征——这两者同时是 POSIX
+    // 命令替换标记，若列入特征会使 POSIX 命令替换失去拦截。
+    //
+    // 以下特征均为 PowerShell 特有/强惯用，绝不会出现在 POSIX 命令替换标记
+    // （$() 与反引号）中，因此作为"PS 降火"指示器是安全的：
+    // - 内建自动变量 / 成员访问：$_、$psitem、$env:、$args、$pwd、$host
+    // - .NET 静态类型调用（[Namespace.Type]::Method(...)）
+    // - PowerShell cmdlet：Write-Host / Get-Content / Set-Content /
+    //   (Get|Set|Join|Split)-Path / Out-File / ForEach-Object 等
+    // - 变量赋值（含引号字面量），如 `$p = 'public/assets/...'`
+    c.contains("$_")
+        || c.contains("$psitem")
+        || c.contains("$env:")
+        || c.contains("$args")
+        || c.contains("$pwd")
+        || c.contains("-join")
+        || c.contains("select-string")
+        || c.contains("| foreach")
+        || c.contains("| where")
+        || c.contains("| select ")
+        || c.contains("-foreach")
+        || c.contains(".count)")
+        || c.contains("]::") // [System.IO.File]::ReadAllBytes 等 .NET 静态调用
+        // v1.0.412：会话实测误杀——PowerShell 探查命令
+        // `... "(count=$((git remote 2>$null | Measure-Object -Line).Lines))" ...`
+        // 含 POSIX 样子的 $(( )) 与 $()，但 `2>$null` 与 Measure-Object 是
+        // PowerShell 独有惯用法（POSIX 重定向目标不会是 $null 变量），
+        // 不识别就会被"POSIX 命令替换"启发式硬拦。
+        || c.contains("measure-object")
+        || c.contains("group-object")
+        || c.contains("compare-object")
+        || c.contains(">$null") // 2>$null / 6>$null 等（无空格形态）
+        || c.contains("> $null") // `> $null`（含空格形态，归一化保留单空格）
+        || c.contains("write-host")
+        || c.contains("write-output")
+        || c.contains("get-content")
+        || c.contains("set-content")
+        || c.contains("get-childitem")
+        || c.contains("split-path")
+        || c.contains("join-path")
+        || c.contains("out-file")
+        || // 变量赋值形态：`$ident` 后跟 '='（PS 常见 `$p = 'literal'` / `$raw=[...]`）
+        regex_var_assign(&c)
+        || c.starts_with("pwsh")
+        || c.starts_with("powershell")
+}
+
+/// 粗略判断命令中是否含 PowerShell 式变量赋值 `$ident = ...` 或 `$ident=...`。
+///
+/// 仅当存在赋值运算符 `=` 时才视为 PS —— 避免把纯 POSIX 的 `$VAR` 引用（无 `=`）
+/// 误判为 PowerShell，从而保住 POSIX 命令替换（$() / 反引号）的拦截。
+pub(super) fn regex_var_assign(cmd: &str) -> bool {
+    // 手写扫描（避免引入额外正则依赖），仅接受 `$ident = ...` / `$ident=...` 形态。
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            // 定位 `$ident` 结束（标识符字符）
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let has_ident = j > i + 1;
+            // 允许跳过空白后跟 =
+            let mut k = j;
+            while k < bytes.len() && bytes[k] == b' ' {
+                k += 1;
+            }
+            if has_ident && k < bytes.len() && bytes[k] == b'=' {
+                return true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// 检测 Windows 磁盘格式化命令（`format C:` / `format.com /q D:` 等）。
+///
+/// R-v1.0.386：旧实现用子串 `"format "` 匹配，会误伤 PowerShell：
+/// - `... | Format-Table`（Format-* 是格式化输出 cmdlet，不是磁盘操作）
+/// - `Get-Date -Format yyyy`（-Format 是常见 cmdlet 参数）
+///
+/// 精确判定规则（入参应已小写且归一化空白）：
+/// 1. 出现的 `format` 必须是**独立命令词**：位于行首，或前一个字符是
+///    空白/管道/分号/`&`/括号等分隔符；前一个字符为 '-' 时它是参数名，放行。
+/// 2. `format` 后可跟 `.com`（真实可执行文件名），随后**必须是空白**——
+///    即用户所说"Format 后面是空格的才是极度危险命令"；`Format-Table` 后跟
+///    连字符，不命中。
+/// 3. 空白后必须还有参数（盘符/开关，如 `C:`、`/q`），裸 `format`（仅进入
+///    交互提示）不在此硬拦。
+pub(super) fn is_format_disk_command(cmd_normalized: &str) -> bool {
+    let bytes = cmd_normalized.as_bytes();
+    const NEEDLE: &[u8] = b"format";
+    let mut i = 0usize;
+    while i + NEEDLE.len() <= bytes.len() {
+        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            let prev_ok = match i {
+                0 => true,
+                _ => matches!(bytes[i - 1], b' ' | b'|' | b';' | b'&' | b'('),
+            };
+            if prev_ok {
+                let after = &bytes[i + NEEDLE.len()..];
+                // 可选的 .com 后缀
+                let skip = if after.len() >= 4 && after[..4].eq_ignore_ascii_case(b".com") {
+                    4
+                } else {
+                    0
+                };
+                // 紧接着必须是空格，且空格后还有非空白参数
+                if after.get(skip) == Some(&b' ') {
+                    let tail = &after[skip + 1..];
+                    let has_arg = tail.iter().any(|b| *b != b' ');
+                    if has_arg {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 检查命令是否危险
+///
+/// 通过黑名单匹配、模式匹配和正则检测危险命令。
+/// 故意避免误杀安全命令（如 `rustfmt` 不匹配 `format`）。
+pub fn is_dangerous_command(command: &str) -> bool {
+    is_dangerous_impl(command, 0, false)
+}
+
+/// 实际判定实现。
+///
+/// - `depth`：命令替换段递归深度（防御 `$($(...))` 深嵌套）；
+/// - `ps_context`：外层上下文已确认是 PowerShell（段从 PS 命令的 `$(...)` 中提取）。
+///   PS 段内反引号/子表达式是良性语法，但段内若含 `rm -rf /`、`curl|sh` 等
+///   实质破坏命令，在任何语言里都不可能是良性操作，必须拦截——防止"PS 特征"
+///   被用来绕过 POSIX 危险命令拦截（v1.0.413 安全加固，复盘 412 的 PS 特征降火）。
+pub(super) fn is_dangerous_impl(command: &str, depth: u32, ps_context: bool) -> bool {
+    let cmd_lower = command.to_lowercase();
+    // 归一化空白：将连续空白压缩为单空格，堵住 `|  sh`/`|sh` 等绕过
+    let cmd_normalized: String = cmd_lower.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    // 精确匹配路径类危险命令（避免 rm -rf /tmp 误报）
+    for dangerous in EXACT_DANGEROUS {
+        if &cmd_normalized == dangerous {
+            return true;
+        }
+    }
+
+    // SEC-BUG-001 修复：检查 rm -rf 针对系统关键目录
+    if is_dangerous_root_deletion(&cmd_normalized) {
+        return true;
+    }
+
+    // R-v1.0.386：format 磁盘命令精确判定（避免误伤 Format-Table / -Format）
+    if is_format_disk_command(&cmd_normalized) {
+        return true;
+    }
+
+    // 子串匹配其他危险命令
+    for dangerous in DANGEROUS_COMMANDS {
+        if cmd_normalized.contains(&dangerous.to_lowercase()) {
+            return true;
+        }
+    }
+
+    // 正则检测：shell 元字符和危险内建命令
+    // R14-DEEP-003: 不再使用 expect 导致 panic，改为 OnceLock<Option<Regex>>，
+    // 编译失败时降级为 None（跳过正则检测，仍保留上面的子串匹配兜底）。
+    static DANGER_RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    let re = DANGER_RE.get_or_init(|| {
+        match regex::Regex::new(
+            r"(?xi)
+            \|\s*(sh|bash|zsh)\b          # 管道到 shell（任意空格）
+            | \|/bin/(sh|bash)             # 管道到 /bin/sh
+            | \|/usr/bin/(sh|bash)         # 管道到 /usr/bin/sh
+            | \$IFS                        # $IFS 变量滥用
+            | base64\s+.*\|\s*(sh|bash)    # base64 解码后管道到 shell
+            | (curl|wget)\b.*\|\s*(sh|bash) # curl/wget 管道到 shell（RCE）
+            | \|\s*env\s+(sh|bash)         # env sh/bash
+            | powershell(?:\.exe)?\s+.*-(e|enc|encodedcommand)\b # PowerShell 编码执行（混淆绕过）
+            | \binvoke-expression\b        # PowerShell eval 等价物
+            | \binvoke-webrequest\b.*\|\s*iex # PowerShell 下载并执行
+            | \biwr\b.*\|\s*iex            # iwr 别名下载并执行
+            ",
+        ) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::error!("危险命令正则编译失败: {}，降级为跳过正则检测", e);
+                None
+            }
+        }
+    });
+    if let Some(re) = re {
+        if re.is_match(&cmd_normalized) {
+            return true;
+        }
+    }
+
+    // 命令替换规则（$() 与 反引号）是 POSIX shell（sh/bash）概念，
+    // 仅对非 PowerShell 命令生效，避免误杀 PowerShell：
+    // - $() 在 PowerShell 中是子表达式，反引号是转义符（`n/`t），均良性；
+    //   PowerShell 真正的危险（下载并执行/编码执行/进程外执行）已由上面
+    //   invoke-*、iex、-EncodedCommand、管道到 sh/bash 等规则覆盖。
+    let is_ps = ps_context || looks_like_powershell(&cmd_normalized);
+
+    // v1.0.413 安全加固：PS 降火不能被用来"洗白"命令替换内的真实破坏命令。
+    // 412 新增 measure-object/>$null 等 PS 特征后，`echo $(rm -rf /) 2>$null`
+    // 这类"PS 伪装"会跳过 POSIX 命令替换拦截。现逐个提取 $(...) 子表达式段递归
+    // 检查——段内出现 rm -rf /、curl|sh、mkfs、dd if= 等在任何语言中都非良性。
+    if is_ps && depth < 3 && cmd_normalized.contains("$(") {
+        for segment in extract_substitution_segments(&cmd_normalized) {
+            if is_dangerous_impl(&segment, depth + 1, true) {
+                return true;
+            }
+        }
+    }
+
+    if !is_ps && (cmd_normalized.contains("$(") || cmd_normalized.contains('`')) {
+        return true;
+    }
+
+    // 模式匹配：重定向到关键系统文件
+    if cmd_normalized.contains("> /etc/")
+        || cmd_normalized.contains(">> /etc/")
+        || cmd_normalized.contains("> /boot/")
+        || cmd_normalized.contains(">> /boot/")
+        || cmd_normalized.contains("> /proc/")
+        || cmd_normalized.contains(">> /proc/")
+        || cmd_normalized.contains("> /sys/")
+        || cmd_normalized.contains(">> /sys/")
+    {
+        return true;
+    }
+
+    // 模式匹配：fork 炸弹变体（归一化后 :(){ 变为 : () { )
+    if cmd_normalized.contains(": () {") || cmd_normalized.contains(":(){") {
+        return true;
+    }
+
+    // PHP/Node/Python 内联脚本危险函数检测
+    // 这些语言的 -r/-e/-c/--eval/ -c "exec(...) 形式会执行任意代码，
+    // 检查是否包含语言级代码执行/命令执行危险函数。
+    if contains_inline_code_execution(&cmd_normalized) {
+        return true;
+    }
+
+    // shell 内建 eval/exec/source（仅命令名位置）
+    // 原先在 DANGER_RE 中用 \beval\b|\bexec\b|\bsource\b 匹配，会误杀内联代码中的
+    // 对象方法调用（$pdo->exec 等），且 regex crate 不支持 lookbehind 排除。故改为
+    // 手动扫描：前置字符非方法访问符（. :> -）与非标识符字符，后置为空白/（/结尾。
+    //
+    // v1.0.464 线上误杀修复：旧扫描只看**紧邻**前置字符，`winget source list` 里
+    // 作为参数的 `source`（紧邻前置是空格）被误判为 shell 内建调用，导致整条命令
+    // 被"危险命令"拦截（事故会话 [41]/[133] 两次，winget 常规查询被阻止）。
+    // 改用 has_shell_builtin_call：沿空白回退找真实前置字符——命令词后的参数位置
+    // 放行；语句开头/分隔符（; | & ( 换行）后/引号内（bash -c "eval …"）仍拦截。
+    if has_shell_builtin_call(&cmd_normalized, &["eval", "exec", "source"]) {
+        return true;
+    }
+
+    false
+}
+
+/// 提取命令中所有**顶层** `$(...)` 命令替换/子表达式段的内部文本（不含 `$(`与配对 `)`）。
+///
+/// 用于在"整条命令被识别为 PowerShell、$() 按良性语法降火"时，仍能检查子表达式
+/// 内部是否藏着真实破坏命令（`rm -rf /`、`curl|sh` 等）。
+///
+/// 配对规则（实用近似，POSIX 与 PowerShell 在这些点上语义一致）：
+/// - 单引号 `'...'` 内 `$(` 不解释、括号不计数，整体跳过；
+/// - 双引号 `"..."` 内 `$(` **仍会解释**（两种 shell 皆然），故双引号不跳过 `$(`，
+///   但段配对时双引号内的裸括号不应当作嵌套层级（段内配对独立维护引号状态）；
+/// - POSIX 反斜杠转义 `\$` 与 PowerShell 反引号转义 `` `$ `` 后的 `$(` 不解释，跳过。
+/// - 段内部用括号深度配对，正确处理 `$((...))` 算术展开与嵌套 `$(a $(b))`。
+pub(super) fn extract_substitution_segments(cmd: &str) -> Vec<String> {
+    let bytes = cmd.as_bytes();
+    let mut segments: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            i += 1;
+            continue;
+        }
+        // 转义掉的 $( 不解释：POSIX `\$`、PowerShell `` `$ ``
+        if b == b'\\' || b == b'`' {
+            i += 2;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            let start = i + 2;
+            let mut j = start;
+            let mut depth = 1usize;
+            let mut seg_single = false;
+            let mut seg_double = false;
+            while j < bytes.len() && depth > 0 {
+                let c = bytes[j];
+                if c == b'\\' && !seg_single {
+                    j += 2;
+                    continue;
+                }
+                if c == b'\'' && !seg_double {
+                    seg_single = !seg_single;
+                } else if c == b'"' && !seg_single {
+                    seg_double = !seg_double;
+                } else if !seg_single && !seg_double {
+                    if c == b'(' {
+                        depth += 1;
+                    } else if c == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            if depth == 0 && j < bytes.len() {
+                segments.push(cmd[start..j].to_string());
+                i = j + 1;
+                continue;
+            }
+            // 未闭合段：无法可靠配对，停止扫描（交由其它规则/拒绝策略处理）
+            break;
+        }
+        i += 1;
+    }
+    segments
+}
+
+/// 手动扫描是否存在"裸危险调用/令牌"（区分对象方法，替代不支持 lookbehind 的 regex）。
+///
+/// - `require_call` 为 true：匹配 `fn(` 形式的语言级函数调用（如 `exec(`、`system(`、
+///   `shell_exec(`），前置字符必须不是方法/作用域访问符（`.`/`>`/`:`/`-`）也不是
+///   更长标识符的一部分（字母/数字/下划线），从而区分 `$pdo->exec(` 与裸 `exec(`。
+/// - `require_call` 为 false：shell 内建令牌（eval/exec/source），后置要求为空白/`(`/结尾，
+///   既排除对象方法（`->exec`、`obj.eval`），也避免误伤字符串字面量（如 `'exec'`）。
+pub(super) fn has_bare_call(cmd: &str, idents: &[&str], require_call: bool) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        for f in idents {
+            let fb = f.as_bytes();
+            if bytes.len().saturating_sub(i) >= fb.len()
+                && bytes[i..i + fb.len()].eq_ignore_ascii_case(fb)
+            {
+                let prev = if i == 0 { b' ' } else { bytes[i - 1] };
+                // 前置字符决定当前 token 是否为"裸命令字 / 裸函数名"。以下前置字符
+                // 都说明它是某个标识符/成员的一部分而非独立命令，应排除，避免误杀：
+                // - 方法/作用域访问：`->exec`、`obj.eval`（. : > -）
+                // - 变量前缀 `$exec`（PHP/Perl/Shell 变量以危险词命名，如 $exec/$eval/$source）
+                // - 更长标识符前缀：`curl_exec`（_ 或字母数字）
+                // `@exec()` 仍应捕获（PHP 错误抑制符并不改变它是真命令执行）。
+                if prev == b'.'
+                    || prev == b'>'
+                    || prev == b':'
+                    || prev == b'-'
+                    || prev == b'$'
+                    || prev == b'_'
+                    || prev.is_ascii_alphanumeric()
+                {
+                    break;
+                }
+                let mut j = i + fb.len();
+                if require_call {
+                    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'(' {
+                        return true;
+                    }
+                } else if j >= bytes.len()
+                    || bytes[j] == b' '
+                    || bytes[j] == b'\t'
+                    || bytes[j] == b'('
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 检测**命令名位置**的 shell 内建令牌（eval/exec/source）。
+///
+/// v1.0.464 线上误杀修复。与 `has_bare_call(..., require_call=false)` 的差异：
+/// 那个只看紧邻前置字符，`winget source list` 里作为参数的 `source`（紧邻前置
+/// 是空格）会被误判成 shell 内建调用，整条命令被"危险命令"硬拦截。
+///
+/// 本函数先沿空白回退，找到真正的前置字符再判定：
+/// - 语句开头（回退到串首）→ 命令名位置，拦截；
+/// - 分隔符 `;` `|` `&` `(` `{`、反引号 之后 → 命令名位置，拦截；
+/// - 引号 `"` `'` 内（`bash -c "eval …"` 这类嵌入执行代码）→ 拦截；
+/// - 命令词/变量等标识符后（`winget source list`、`$eval`、`->exec`、
+///   `curl_exec(`）→ 参数或成员位置，放行；
+/// - 其余前置字符（`)` `]` 等）→ 与旧行为一致，保守拦截。
+///
+/// 后置边界与 `has_bare_call(require_call=false)` 一致：空白/`(`/结尾。
+pub(super) fn has_shell_builtin_call(cmd: &str, idents: &[&str]) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        for f in idents {
+            let fb = f.as_bytes();
+            if bytes.len().saturating_sub(i) < fb.len()
+                || !bytes[i..i + fb.len()].eq_ignore_ascii_case(fb)
+            {
+                continue;
+            }
+            // 后置边界：空白 / ( / 结尾
+            let after = i + fb.len();
+            if after < bytes.len()
+                && bytes[after] != b' '
+                && bytes[after] != b'\t'
+                && bytes[after] != b'\n'
+                && bytes[after] != b'('
+            {
+                continue;
+            }
+            // 沿空白回退，找真实前置字符
+            let mut p = i;
+            while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                p -= 1;
+            }
+            if p == 0 {
+                // 语句开头：命令名位置
+                return true;
+            }
+            match bytes[p - 1] {
+                // 分隔符之后：新的命令名位置
+                b';' | b'|' | b'&' | b'(' | b'{' => return true,
+                // 引号内/紧邻反引号：嵌入的执行代码（bash -c "eval …"）
+                b'"' | b'\'' | b'`' => return true,
+                // 命令词、路径段、变量、方法访问：参数/成员位置，放行
+                // （与 has_bare_call 的排除集保持一致：. > : - $ _ 与字母数字）
+                b'.' | b'>' | b':' | b'-' | b'_' | b'$' => continue,
+                c if c.is_ascii_alphanumeric() => continue,
+                // 其余字符（) ] 等）：与旧行为一致，保守拦截
+                _ => return true,
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 检测内联脚本（php -r / node -e / python -c 等）中的危险代码执行函数
+///
+/// 仅当命令以已知"执行内联代码"的解释器开关开头时才触发，
+/// 避免普通 shell 命令误杀。
+pub(super) fn contains_inline_code_execution(cmd: &str) -> bool {
+    // 快速过滤：必须先匹配内联代码执行的解释器模式
+    let has_inline_mode = cmd.starts_with("php -r")
+        || cmd.starts_with("php -e")
+        || cmd.starts_with("python -c")
+        || cmd.starts_with("python3 -c")
+        || cmd.starts_with("node -e")
+        || cmd.starts_with("node --eval")
+        || cmd.starts_with("ruby -e")
+        || cmd.starts_with("perl -e");
+    if !has_inline_mode {
+        return false;
+    }
+
+    let lower = cmd.to_lowercase();
+
+    // 限定路径（模块级）的致命代码执行，始终危险：
+    // os.system / os.popen（Python）、subprocess.call / subprocess.Popen（Python）、
+    // child_process.exec / spawn / fork（Node）
+    const QUALIFIED: &[&str] = &[
+        "os.system(",
+        "os.popen(",
+        "subprocess.call(",
+        "subprocess.popen(",
+        "child_process.exec(",
+        "child_process.spawn(",
+        "child_process.fork(",
+    ];
+    if QUALIFIED.iter().any(|q| lower.contains(q)) {
+        return true;
+    }
+
+    // 裸危险函数调用（eval/exec/shell_exec/passthru/system/proc_open/popen/pcntl_exec）：
+    // 排除对象方法（$pdo->exec）与更长标识符（curl_exec），仅匹配真正的裸 `fn(` 调用。
+    const BARE: &[&str] = &[
+        "eval",
+        "exec",
+        "shell_exec",
+        "passthru",
+        "system",
+        "proc_open",
+        "popen",
+        "pcntl_exec",
+    ];
+    has_bare_call(cmd, BARE, true)
+}
+
+/// 将复合命令按链式操作符（&&、||、;、|）拆分为子命令列表。
+/// 用于白名单校验时对每个子命令分别检查，防止 `ls && rm -rf /` 类绕过。
+/// 引号感知：跳过单引号和双引号内的操作符，避免误拆 `echo "a && b"` 类命令。
+pub(super) fn split_command_chain(command: &str) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut chars = command.chars().peekable();
+    let mut quote_char: Option<char> = None;
+
+    while let Some(ch) = chars.next() {
+        if let Some(qc) = quote_char {
+            // 在引号内，原样收集直到遇到闭合引号
+            current.push(ch);
+            if ch == qc {
+                quote_char = None;
+            }
+            continue;
+        }
+
+        // 不在引号内
+        if ch == '\'' || ch == '"' {
+            quote_char = Some(ch);
+            current.push(ch);
+            continue;
+        }
+
+        if ch == '&' {
+            if let Some('&') = chars.peek() {
+                chars.next(); // 消费第二个 &
+                if !current.trim().is_empty() {
+                    result.push(current.trim().to_string());
+                }
+                current.clear();
+                continue;
+            }
+            // R8.3d: Windows cmd.exe 的单 & 是命令分隔符（顺序执行，不管前一条是否成功）
+            // 不拆分会导致白名单绕过：白名单命令 & 危险命令
+            if cfg!(target_os = "windows") {
+                if !current.trim().is_empty() {
+                    result.push(current.trim().to_string());
+                }
+                current.clear();
+                continue;
+            }
+            current.push(ch);
+        } else if ch == '|' {
+            if let Some('|') = chars.peek() {
+                chars.next(); // 消费第二个 |
+                if !current.trim().is_empty() {
+                    result.push(current.trim().to_string());
+                }
+                current.clear();
+                continue;
+            }
+            // 单 | 管道符也拆分
+            if !current.trim().is_empty() {
+                result.push(current.trim().to_string());
+            }
+            current.clear();
+        } else if ch == ';' {
+            if !current.trim().is_empty() {
+                result.push(current.trim().to_string());
+            }
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+
+    if !current.trim().is_empty() {
+        result.push(current.trim().to_string());
+    }
+
+    result
+}
+
+/// run_command 使用的 shell 与固定前缀参数。
+/// Windows 用 PowerShell（优先 pwsh 7，回退 5.1），与系统提示词声明的环境一致；
+/// POSIX 用 `sh -c`。
+/// 格式化后台命令启动回执（v1.0.439）
+///
+/// 三个内置工具（check_command / list_background_commands /
+/// kill_background_command）移除后，模型靠这条回执里的信息用操作系统自带
+/// 命令完成同样的事，因此每一项都必须给全：
+///
+/// - **PID**：`taskkill /PID <pid> /T`（Windows，/T 杀整树）或
+///   `kill -TERM -<pid>`（Unix，进程已 setsid 自成会话，pgid == pid）。
+///   两者都能终止整棵进程树，与原先的 `terminate_tree()` 等价。
+/// - **日志路径**：输出实时落盘，用 `read_file` 查看即可，不受 1MB 缓冲截断影响。
+/// - **存活判断**：`tasklist /FI "PID eq <pid>"`（Windows）或 `ps -p <pid>`（Unix）。
+pub(super) fn format_background_launch(
+    launch: &BackgroundLaunch,
+    command: &str,
+    cwd: &std::path::Path,
+) -> String {
+    let pid_part = match launch.pid {
+        Some(p) => format!(", PID: {}", p),
+        None => String::new(),
+    };
+    let mut msg = format!(
+        "后台命令已启动 (ID: {}{})\n命令: {}\n目录: {}",
+        launch.id,
+        pid_part,
+        command,
+        cwd.display()
+    );
+
+    match (&launch.pid, &launch.log_path) {
+        (Some(pid), Some(log)) => {
+            msg.push_str(&format!(
+                "\n输出日志: {}\n查看进度: read_file 读上面的日志文件（实时追加，不受截断影响）\n\
+                 查看存活: tasklist /FI \"PID eq {}\"（Windows）或 ps -p {}（Unix）\n\
+                 终止进程: taskkill /PID {} /T（Windows）或 kill -TERM -{}（Unix，负号表示整组）",
+                log.display(),
+                pid,
+                pid,
+                pid,
+                pid
+            ));
+        }
+        (Some(pid), None) => {
+            msg.push_str(&format!(
+                "\n（日志文件创建失败，输出仅在内存中）\n\
+                 终止进程: taskkill /PID {} /T（Windows）或 kill -TERM -{}（Unix）",
+                pid, pid
+            ));
+        }
+        (None, _) => {
+            msg.push_str("\n（无法获取 PID，无法用系统命令终止）");
+        }
+    }
+    msg
+}
+
+pub(super) fn run_command_shell() -> (String, Vec<String>) {
+    if cfg!(target_os = "windows") {
+        (
+            windows_shell_program(),
+            vec![
+                "-NoLogo".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-Command".to_string(),
+            ],
+        )
+    } else {
+        ("sh".to_string(), vec!["-c".to_string()])
+    }
+}
+
+/// 探测 Windows 上可用的 PowerShell：必须优先 pwsh 7+。
+/// 5.1 会错误剥离原生命令的内嵌双引号（php -r / node -e / python -c 内联脚本必败），
+/// 且按 ANSI/GBK 处理脚本编码导致中文乱码；pwsh 7 引号与 UTF-8 处理均正确。
+/// 探测顺序：PATH 的 pwsh.exe → 常见安装路径（含绿色目录）→ 回退 powershell；结果缓存。
+#[cfg(windows)]
+pub fn windows_shell_program() -> String {
+    use std::sync::OnceLock;
+    static DETECTED: OnceLock<String> = OnceLock::new();
+    DETECTED
+        .get_or_init(|| {
+            // 1. PATH 中的 pwsh.exe（官方 MSI 安装与绿色安装加入 PATH 后均可命中）
+            if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    let candidate = dir.join("pwsh.exe");
+                    if candidate.is_file() {
+                        debug!("检测到 PATH 中的 PowerShell 7: {}", candidate.display());
+                        return candidate.to_string_lossy().into_owned();
+                    }
+                }
+            }
+            // 2. 常见安装路径（PATH 缺失时兜底，如 GUI 服务会话继承的 PATH 不全）
+            let mut fixed: Vec<PathBuf> = Vec::new();
+            for env_key in ["ProgramFiles", "ProgramW6432"] {
+                if let Some(pf) = std::env::var_os(env_key) {
+                    fixed.push(PathBuf::from(pf).join("PowerShell").join("7").join("pwsh.exe"));
+                }
+            }
+            // 用户机器的绿色安装约定路径
+            for drive in ['C', 'D', 'E'] {
+                fixed.push(PathBuf::from(format!(
+                    "{drive}:\\ProgramFiles\\pwsh\\7\\pwsh.exe"
+                )));
+                fixed.push(PathBuf::from(format!(
+                    "{drive}:\\Program Files\\PowerShell\\7\\pwsh.exe"
+                )));
+            }
+            for candidate in fixed {
+                if candidate.is_file() {
+                    debug!("检测到固定路径的 PowerShell 7: {}", candidate.display());
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+            // 3. 回退系统自带 PowerShell 5.1
+            warn!("未检测到 PowerShell 7 (pwsh)，回退 Windows PowerShell 5.1；含引号的原生命令内联脚本可能失败，建议安装 PowerShell 7");
+            "powershell".to_string()
+        })
+        .clone()
+}
+
+/// 非 Windows 平台的占位（保持跨平台编译签名一致）。
+#[cfg(not(windows))]
+pub fn windows_shell_program() -> String {
+    "sh".to_string()
+}
+
+/// 判断命令是否被"放行"（白名单门）。
+///
+/// 满足任一条件即放行：
+/// - 配置白名单 `allowed_commands` 未启用（`None`）→ 无白名单限制，放行
+/// - 命令（或其首词）命中配置白名单 `allowed_commands`
+/// - 命令（或其首词）命中会话级放行集 `session_allowed_commands`（用户选择"本次允许"）
+///
+/// # 返回
+/// - `Ok(())`：命令被放行
+/// - `Err(原因)`：命令不在白名单且未在会话放行集内（对应"权限不足，需用户三选一"）
+///
+/// 注意：**破坏性命令**不在此处处理，由调用方先调用 `is_dangerous_command` 硬拦截后再进入本门。
+pub(super) fn is_command_allowed(context: &ToolContext, command: &str) -> Result<(), String> {
+    // v1.0.410：优先使用运行时热更白名单（set_config 即时生效），
+    // 句柄为 None 时回退启动时静态配置。
+    let override_allowed = match context.allowed_commands_override.read() {
+        Ok(g) => g.clone(),
+        Err(e) => e.into_inner().clone(),
+    };
+    let static_allowed = &context.allowed_commands;
+    let effective: Option<&Vec<String>> = match (&override_allowed, static_allowed) {
+        (Some(v), _) => Some(v),
+        (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+    // 白名单未配置（None）或为空列表 → 无限制，直接放行
+    // （空列表语义与启动时 allowed_commands.is_empty() → None 保持一致）
+    let Some(allowed) = effective else {
+        return Ok(());
+    };
+    if allowed.is_empty() {
+        return Ok(());
+    }
+
+    // 会话级放行集（用户选择"本次允许"后写入）
+    let session_allowed = match context.session_allowed_commands.read() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+
+    // 对复合命令（含 &&、||、;、|）拆分后逐个校验，
+    // 防止 `ls && rm -rf /` 类命令利用首词通过白名单后执行未授权命令。
+    let sub_commands = split_command_chain(command);
+    for sub in &sub_commands {
+        let cmd_first = sub.split_whitespace().next().unwrap_or(sub.as_str());
+
+        // 会话级放行：整条命令精确匹配或首词匹配均放行
+        if session_allowed.contains(command) || session_allowed.contains(cmd_first) {
+            continue;
+        }
+
+        // 配置白名单匹配（支持简单通配符 * 和 ?）
+        let is_allowed = allowed.iter().any(|pattern| {
+            if pattern.contains('*') || pattern.contains('?') {
+                // 先转义所有正则元字符，再将 \* 和 \? 替换为正则通配符，
+                // 最后用 ^...$ 锚定确保全串匹配，防止白名单绕过
+                let escaped = regex::escape(pattern);
+                let regex_pattern = escaped.replace("\\*", ".*").replace("\\?", ".");
+                let anchored = format!("^{}$", regex_pattern);
+                regex::Regex::new(&anchored).is_ok_and(|re| re.is_match(cmd_first))
+            } else {
+                pattern == cmd_first
+            }
+        });
+        if !is_allowed {
+            return Err(format!(
+                "命令 '{}' 不在白名单中（子命令 '{}' 不被允许）。允许的命令: {:?}",
+                command, cmd_first, allowed
+            ));
+        }
+    }
+    Ok(())
+}
+

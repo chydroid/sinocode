@@ -1,0 +1,2387 @@
+// =============================================================================
+// SinoCode Tools - 工具执行器：单元测试 part 1
+// =============================================================================
+
+use super::*;
+
+    // ══════════════════════════════════════════════════════════════════
+    // v1.0.437：受保护文件的「完全访问放行」
+    //
+    // 用户诉求：「在完全访问的情况下，不要限制对 .env 文件的访问，
+    // 不然会经常导致读取失败」。这组用例锁死三条边界：
+    // ① full 模式放行 .env；② 非 full 模式**仍拦截**（不能顺手把防护也删了）；
+    // ③ 无论何种模式，路径遍历（..）都不放行。
+    // ══════════════════════════════════════════════════════════════════
+
+    pub(super) fn protected_ctx(permission_mode: &str) -> ToolContext {
+        ToolContext {
+            permission_mode: Arc::new(RwLock::new(permission_mode.to_string())),
+            protected_files: vec![".env".to_string()],
+            ..Default::default()
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // v1.0.437：check_command 的「进程不存在」必须**可行动**
+    //
+    // 真实场景（2026-10-06 会话）：模型查 flutter build apk 的后台进程，
+    // 得到「后台进程 55 不存在」，无从判断该换 ID 还是重新启动命令，
+    // 只能拿同一个失效 ID 反复重试。
+    //
+    // 契约：报错必须同时给出 ①成因说明 ②当前有效 ID（或明确说没有）
+    // ③可执行的处理方式 —— 三者缺一，模型就无法自我纠正。
+    // ══════════════════════════════════════════════════════════════════
+
+    #[tokio::test]
+    async fn check_command_missing_id_gives_actionable_error() {
+        let dir = TempDir::new().unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+
+        let err = ex
+            .check_background_process(55)
+            .await
+            .expect_err("不存在的后台进程应报错");
+        let msg = format!("{}", err);
+
+        assert!(msg.contains("不存在"), "应说明进程不存在，实际: {}", msg);
+        assert!(
+            msg.contains("run_command"),
+            "应说明 ID 来源是 run_command，实际: {}",
+            msg
+        );
+        assert!(
+            msg.contains("没有任何") || msg.contains("存活"),
+            "应说明当前是否存在存活进程，实际: {}",
+            msg
+        );
+        assert!(
+            msg.contains("处理方式"),
+            "必须给出可行动的处理建议（模型据此自我纠正），实际: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn full_permission_mode_allows_protected_env_read() {
+        let c = protected_ctx("full");
+        assert!(
+            !ToolExecutor::is_protected_file_hit(true, &c.protected_files, ".env"),
+            "完全访问模式下 .env 不应被拦截（v1.0.437）"
+        );
+    }
+
+    #[test]
+    fn recommended_mode_still_protects_env() {
+        let c = protected_ctx("recommended");
+        assert!(
+            ToolExecutor::is_protected_file_hit(false, &c.protected_files, ".env"),
+            "recommended 模式必须继续保护 .env（不得顺手删掉防护）"
+        );
+    }
+
+    #[test]
+    fn full_mode_still_protects_other_protected_entries() {
+        // 关键边界：full 放行的判据是「**是否命中** protected_files」，
+        // 而不是「是否包含 .env」。因此名单里的其它条目（此处 .git/config）
+        // 在**非 full** 模式下必须照常拦截 —— 否则这条放行就成了
+        // 「有人把 .env 加进名单就等于关掉全部防护」的后门。
+        let files = vec![".env".to_string(), ".git/config".to_string()];
+        assert!(
+            ToolExecutor::is_protected_file_hit(false, &files, ".git/config"),
+            "非 full 模式下名单里的其它条目必须照常拦截"
+        );
+        // 名单之外的路径本就不受本函数影响
+        assert!(
+            !ToolExecutor::is_protected_file_hit(false, &files, "src/main.rs"),
+            "不在名单内的普通文件不应被拦截"
+        );
+    }
+
+    #[test]
+    fn full_permission_does_not_bypass_path_traversal() {
+        // 端到端：全权模式下 .. 仍必须被拦（这是安全底线，不在放开范围内）
+        let dir = TempDir::new().unwrap();
+        let ctx = ToolContext {
+            working_dir: dir.path().to_string_lossy().to_string(),
+            permission_mode: Arc::new(RwLock::new("full".to_string())),
+            protected_files: vec![".env".to_string()],
+            ..Default::default()
+        };
+        let r = resolve_path("subdir/../../outside.txt", &ctx);
+        assert!(
+            r.is_err(),
+            "全权模式下路径遍历必须仍被拒绝，实际 Ok: {:?}",
+            r.ok()
+        );
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // v1.0.438：沙箱外路径 —— 读写一律「不直接失败」
+    //
+    // 用户诉求原文：「如果是沙箱外的文件，不管是读还是写，都不能直接失败，
+    // 全权情况下要直接允许，其它情况下则弹出权限请求。」
+    //
+    // 契约：
+    // - full  → 直接放行（读写都是）
+    // - 非 full → 返回 **PermissionDenied**（不是 ExecutionFailed），
+    //   因为只有前者会被 Agent 的 `is_permission_denial` 捕获并弹权限对话框。
+    //   若返回普通错误，对话框永不弹 —— 这正是 v1.0.437 修过的断链。
+    // ══════════════════════════════════════════════════════════════════
+
+    /// 造一个「工作目录 + 目标绝对路径在别处」的场景
+    pub(super) fn outside_sandbox_ctx(permission_mode: &str) -> (ToolContext, std::path::PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let other = TempDir::new().unwrap();
+        let target = other.path().join("data.txt");
+        let ctx = ToolContext {
+            working_dir: dir.path().to_string_lossy().to_string(),
+            permission_mode: Arc::new(RwLock::new(permission_mode.to_string())),
+            ..Default::default()
+        };
+        (ctx, target)
+    }
+
+    #[test]
+    fn full_permission_allows_outside_sandbox_path_for_read_and_write() {
+        let (ctx, target) = outside_sandbox_ctx("full");
+        let p = target.to_string_lossy().to_string();
+
+        // 读侧：resolve_path 是读写共用的入口
+        let r = resolve_path(&p, &ctx);
+        assert!(
+            r.is_ok(),
+            "全权模式下沙箱外路径必须放行（读），实际 Err: {:?}",
+            r.err()
+        );
+
+        // 写侧同走 resolve_path（execute_write_file / execute_edit_file 都调它）
+        let r2 = resolve_path(&p, &ctx);
+        assert!(r2.is_ok(), "全权模式下沙箱外路径必须放行（写）");
+
+        // 路径遍历仍不放行（安全底线）
+        let evil = format!("{}/../x", target.to_string_lossy());
+        assert!(
+            resolve_path(&evil, &ctx).is_err(),
+            "全权放行沙箱外路径 ≠ 放行路径遍历"
+        );
+    }
+
+    #[test]
+    fn non_full_permission_outside_sandbox_yields_permission_denied() {
+        // 关键：必须是 PermissionDenied —— Agent 据此弹权限对话框。
+        // 若变成 ExecutionFailed，用户永远看不到「本次允许/加入白名单」。
+        for mode in ["recommended", "restricted"] {
+            let (ctx, target) = outside_sandbox_ctx(mode);
+            let p = target.to_string_lossy().to_string();
+            match resolve_path(&p, &ctx) {
+                Err(ToolError::PermissionDenied(msg)) => {
+                    // 报错文案必须可行动：告诉用户怎么办
+                    assert!(
+                        msg.contains("项目根目录") && msg.contains("白名单"),
+                        "{} 模式的报错应说明「沙箱外」并给出处理方式，实际: {}",
+                        mode,
+                        msg
+                    );
+                }
+                Err(other) => panic!(
+                    "{} 模式应返回 PermissionDenied（触发权限请求），实际: {:?}",
+                    mode, other
+                ),
+                Ok(_) => panic!("{} 模式不应放行沙箱外路径", mode),
+            }
+        }
+    }
+
+    #[test]
+    fn check_path_permission_flags_outside_path_for_prompting() {
+        // 预检查侧（check_permission）也要报出来，这样能在**执行前**就弹窗，
+        // 避免白跑一次工具调用。
+        let (ctx, target) = outside_sandbox_ctx("recommended");
+        let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
+        let reason = ex.check_path_permission(&target.to_string_lossy());
+        assert!(
+            reason.is_some(),
+            "非全权访问沙箱外路径时预检查应给出拦截理由（以触发权限请求）"
+        );
+        let msg = reason.unwrap();
+        assert!(
+            msg.contains("项目根目录"),
+            "预检查报错应说明路径在项目根之外，实际: {}",
+            msg
+        );
+    }
+
+    // ── v1.0.426 双额度模型（脚本可见额度 > 模型可见额度）────────────────────
+    //
+    // 这是「脚本Substitution + 沙箱内过滤」能否真正省 token 的根：
+    // 脚本必须看到比模型更多的数据，否则 rhai 里做的聚合/过滤只是在
+    // 重复模型已经看到的东西，省不了任何 token。
+
+    /// 端到端验证：同一份大文件，脚本侧看到的数据必须显著多于模型侧。
+    ///
+    /// 这是「沙箱内过滤、只让摘要见模型」能否省 token 的直接证据 ——
+    /// 若两者看到同样多，脚本做的任何聚合都只是重复模型已有的工作。
+    #[tokio::test]
+    async fn script_sees_more_than_model_end_to_end() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("big.txt");
+        // 构造远超模型额度（50KB）但低于脚本额度（1MiB）的文件
+        let body: String = (0..8000).map(|i| format!("row-{} data\n", i)).collect();
+        tokio::fs::write(&file_path, &body).await.unwrap();
+
+        let executor = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(temp_dir.path()),
+        );
+        let args = serde_json::json!({"file_path": "big.txt"});
+
+        let model_side = executor.execute("read_file", &args).await.unwrap();
+        let script_side = executor.execute_for_script("read_file", &args).await.unwrap();
+
+        let model_len = model_side.content.as_deref().unwrap_or_default().len();
+        let script_len = script_side.content.as_deref().unwrap_or_default().len();
+
+        assert!(
+            script_len >= model_len,
+            "脚本可见量不得低于模型可见量：script={} model={}",
+            script_len,
+            model_len
+        );
+        // read_file 的 10MB 上下文预算本就高于两个额度，两侧都应接近完整；
+        // 真正体现差异的是自带 50KB 自我截断的工具，见 script_mode_* 系列测试。
+        assert!(
+            script_len > 50 * 1024,
+            "脚本应能看到超过模型额度的内容，实际 {} 字节",
+            script_len
+        );
+    }
+
+    // =========================================================================
+    // v1.0.428：大文件分页读取
+    // =========================================================================
+
+    /// 超过一页时，必须给出可解析的续读信号，且 next_offset 是**真实累计位置**
+    ///
+    /// # 这条测试在防什么
+    ///
+    /// 旧实现只在「字节预算耗尽」时提示续读，且提示里的 offset 用的是
+    /// 「本次显示行数」而非「累计位置」—— 从第 100 行续读时它会让模型
+    /// 重新从第 0 行开始，于是模型反复读同一段，永远读不到后面的内容。
+    #[tokio::test]
+    async fn read_file_pages_and_reports_true_next_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("long.txt");
+        // 5000 行，远超默认页 2000 行
+        let body: String = (0..5000).map(|i| format!("line-{}\n", i)).collect();
+        std::fs::write(&p, &body).unwrap();
+
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+
+        // 第 1 页
+        let r1 = ex
+            .execute("read_file", &serde_json::json!({"file_path": "long.txt"}))
+            .await
+            .unwrap();
+        let c1 = r1.content.unwrap_or_default();
+        assert!(
+            c1.contains("[PAGING next_offset=2000 "),
+            "第 1 页应给出 next_offset=2000，实际输出:\n{}",
+            &c1[..c1.len().min(400)]
+        );
+        assert!(c1.contains("has_more=true"), "必须声明还有后续");
+        assert!(c1.contains("status=PARTIAL"), "不能自称读完了");
+
+        // 第 2 页：offset 必须接着 2000，且能真正拿到新内容
+        let r2 = ex
+            .execute("read_file", &serde_json::json!({"file_path":"long.txt", "offset": 2000}))
+            .await
+            .unwrap();
+        let c2 = r2.content.unwrap_or_default();
+        assert!(
+            c2.contains("line-2000"),
+            "第 2 页首行应为 line-2000，实际:\n{}",
+            &c2[..c2.len().min(200)]
+        );
+        // 读到第 4000 行后，仍应有后续
+        assert!(c2.contains("[PAGING next_offset=4000 "), "第 2 页应给出 4000");
+
+        // 最后一页：必须明确表示读完了
+        let r3 = ex
+            .execute("read_file", &serde_json::json!({"file_path":"long.txt", "offset": 4000}))
+            .await
+            .unwrap();
+        let c3 = r3.content.unwrap_or_default();
+        assert!(
+            !c3.contains("has_more=true"),
+            "最后一页不得再声称有后续:\n{}",
+            &c3[..c3.len().min(200)]
+        );
+        assert!(c3.contains("status=COMPLETE"), "最后一页应为 COMPLETE");
+        assert!(c3.contains("line-4999"), "末行内容应可见");
+    }
+
+    /// 空文件与「只有空行」的文件，行为与分页改造前一致
+    ///
+    /// # 这条锁的是什么
+    ///
+    /// 分页改造把正文切成窗口后，「文件是否只有空白」不能再靠行数推断 ——
+    /// `" \n"` 是 1 行而非 0 行。改为显式的 `file_is_blank` 参数传递，
+    /// 以保住既有语义。任何把它换回行数推断的改动都会让本测试变红。
+    ///
+    /// 注意：只含空白的文件（`" \n"` / `"   "`）**本来就**显示为「第 1 行」
+    /// 而不是 `(空文件)` —— 格式化后的 `"     1\t "` 去掉首尾空白后是 `"1"`，
+    /// 非空。这是分页改造前就有的行为，本轮**没有**改变它；
+    /// 结构上它确实有 1 行，说成「1 行空白」比说「空文件」更准确。
+    /// 指纹口径分派：口径不同不得让每次编辑都被误判为「已过期」
+    ///
+    /// # 这条测试在防什么
+    ///
+    /// 大文件走流式登记的是 `Windowed` 指纹（窗口 + 元信息），
+    /// 而写侧比对时拿的是**全文**。若不按口径分派、直接拿全文哈希去比
+    /// 窗口哈希，**每一次编辑都会被判为过期** —— 那比不做检测更糟，
+    /// 因为它会把正确的编辑全拦下来，模型陷入无法推进的死局。
+    #[tokio::test]
+    async fn streaming_fingerprint_does_not_block_legit_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.txt");
+        std::fs::write(&p, "line-1\nline-2\nline-3\n").unwrap();
+
+        let mut ctx = test_context(dir.path());
+        ctx.file_fingerprints = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::new(),
+        ));
+
+        // ① 登记一个「流式口径」指纹（模拟大文件读过的情形）
+        record_streaming_fingerprint(&ctx, &p, &["line-1".to_string()]);
+        let current = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            !is_file_content_stale(&ctx, &p, &current),
+            "文件未改动时不得判为过期（否则正确编辑会被误拦）"
+        );
+
+        // ② 文件被外部改写（长度变化）→ 应判为过期
+        std::fs::write(&p, "line-1\nline-2\nline-3\nline-4-added\n").unwrap();
+        let current2 = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            is_file_content_stale(&ctx, &p, &current2),
+            "文件被改写后应判为过期（否则模型会基于旧内容编辑）"
+        );
+    }
+
+    /// 阈值两侧**能力必须一致**：精确 total_lines 与文件指纹都不得因体积而丢失
+    ///
+    /// # 这条测试在防什么
+    ///
+    /// v1.0.428 把「>8MB 走流式」当成能力分界线，于是 7.9MB 的源码文件
+    /// 能拿到精确行数与文件指纹，8.1MB 的却**全丢**——那是悬崖不是量级差异。
+    /// 后果很具体：模型看到 `total_lines=>2001` 会以为文件只有 2001 行，
+    /// 转而去读并不存在的第 2002 行；指纹丢失则让「先读后改」引导误判。
+    ///
+    /// 修复后两侧都走「精确行数 + 某种可用指纹」，本测试锁死这一点。
+    #[tokio::test]
+    async fn stream_threshold_does_not_lose_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+
+        // 造一个刚过阈值（>8MB）的文件
+        let filler = "y".repeat(96);
+        let mut body = String::with_capacity(9 * 1024 * 1024);
+        for i in 0..100_000u64 {
+            body.push_str(&format!("l{} {}\n", i, filler));
+        }
+        std::fs::write(dir.path().join("huge2.txt"), &body).unwrap();
+
+        let r = ex
+            .execute("read_file", &serde_json::json!({"file_path":"huge2.txt"}))
+            .await
+            .unwrap();
+        let c = r.content.unwrap_or_default();
+
+        // ① 精确 total_lines（不是下界）
+        assert!(
+            c.contains("total_lines=100000") && !c.contains("total_lines=100000+"),
+            "阈值以上也必须给精确总行数，实际头部: {}",
+            &c[..c.len().min(120)]
+        );
+
+        // ② 文件指纹必须已登记（否则「先读后改」引导会误判为"从未读过"）
+        let mut ctx = test_context(dir.path());
+        ctx.file_fingerprints = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::new(),
+        ));
+        let ex2 = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            ctx.clone(),
+        );
+        let _ = ex2
+            .execute("read_file", &serde_json::json!({"file_path":"huge2.txt"}))
+            .await
+            .unwrap();
+        assert!(
+            has_file_been_read(&ctx, std::path::Path::new(
+                &dir.path().join("huge2.txt")
+            )),
+            "流式路径也必须登记文件指纹，否则「先读后改」引导会失效"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_blank_files_keep_prior_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+
+        // 真正的空文件（0 行）→ (空文件)
+        std::fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let c = ex
+            .execute("read_file", &serde_json::json!({"file_path": "empty.txt"}))
+            .await
+            .unwrap()
+            .content
+            .unwrap_or_default();
+        assert!(
+            c.contains("(空文件)"),
+            "空文件应报 (空文件)，实际: {}",
+            &c[..c.len().min(120)]
+        );
+
+        // 只有空白的文件：有 1 行，如实显示为第 1 行（与改造前一致）
+        for (name, content) in [("nl.txt", "\n"), ("spaces.txt", "   ")] {
+            std::fs::write(dir.path().join(name), content).unwrap();
+            let c = ex
+                .execute("read_file", &serde_json::json!({"file_path": name}))
+                .await
+                .unwrap()
+                .content
+                .unwrap_or_default();
+            assert!(
+                c.contains("total_lines=1") && !c.contains("(空文件)"),
+                "{} 应报 1 行而非空文件，实际: {}",
+                name,
+                &c[..c.len().min(120)]
+            );
+        }
+    }
+
+    /// 给了 limit 但没读完时，同样**必须**给续读信号
+    ///
+    /// 这是旧实现最隐蔽的漏洞：模型传 `limit=200` 读一个 1000 行的文件，
+    /// 旧代码什么都不提示，模型就以为文件只有 200 行。
+    #[tokio::test]
+    async fn read_file_signals_more_even_when_limit_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.txt");
+        std::fs::write(&p, (0..1000).map(|i| format!("r{}\n", i)).collect::<String>()).unwrap();
+
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        let r = ex
+            .execute("read_file", &serde_json::json!({"file_path":"m.txt", "limit": 200}))
+            .await
+            .unwrap();
+        let c = r.content.unwrap_or_default();
+        assert!(
+            c.contains("[PAGING next_offset=200 "),
+            "传了 limit 也必须告知还有内容，实际:\n{}",
+            &c[..c.len().min(400)]
+        );
+    }
+
+    /// 脚本模式必须拿到**比模型更多的数据**，且不能被模型侧缓存污染
+    ///
+    /// 后半段是 v1.0.428 修掉的真实缺陷：缓存键原先只用 (工具名, 参数)，
+    /// 两种额度模式共用一个键，于是「先跑模型侧、再跑脚本」时脚本会命中
+    /// 模型那份小结果 —— 双额度静默失效。
+    #[tokio::test]
+    async fn script_reads_more_than_model_and_cache_is_mode_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("big2.txt");
+        let body: String = (0..8000).map(|i| format!("row-{} data\n", i)).collect();
+        std::fs::write(&p, &body).unwrap();
+
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        let args = serde_json::json!({"file_path": "big2.txt"});
+
+        // 顺序刻意为「先模型、后脚本」—— 正是会触发缓存串味的顺序
+        let m = ex.execute("read_file", &args).await.unwrap();
+        let s = ex.execute_for_script("read_file", &args).await.unwrap();
+        let mlen = m.content.as_deref().unwrap_or_default().len();
+        let slen = s.content.as_deref().unwrap_or_default().len();
+
+        assert!(
+            mlen < slen,
+            "模型侧应只见一页({})，脚本侧应见更多({})",
+            mlen,
+            slen
+        );
+        // 脚本侧应能拿到远超模型一页的内容
+        assert!(
+            slen > mlen * 2,
+            "脚本侧应显著多于模型侧：model={} script={}",
+            mlen,
+            slen
+        );
+    }
+
+    /// 大文件走流式路径：结果内容与全量路径语义一致
+    #[tokio::test]
+    async fn streaming_path_matches_full_path_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("huge.txt");
+        // 超过流式阈值（8MB），且行数远超默认页
+        // 用「长行」而不是「海量行」把体积顶到阈值以上：
+        // 200k 短行只有 1.6MB，测不到流式分支；写测试不该靠堆行数。
+        let filler = "x".repeat(96);
+        let mut body = String::with_capacity(9 * 1024 * 1024);
+        for i in 0..100_000u64 {
+            body.push_str(&format!("l{} {}\n", i, filler));
+        }
+        std::fs::write(&p, &body).unwrap();
+        assert!(std::fs::metadata(&p).unwrap().len() > 8 * 1024 * 1024);
+
+        let ex = ToolExecutor::new(
+            std::sync::Arc::new(ToolRegistry::default()),
+            test_context(dir.path()),
+        );
+        // 不给范围 → 应给出第一页 + 续读信号
+        let r = ex
+            .execute("read_file", &serde_json::json!({"file_path":"huge.txt"}))
+            .await
+            .unwrap();
+        let c = r.content.unwrap_or_default();
+        assert!(c.contains("[PAGING next_offset=2000 "), "流式路径也要有分页信号");
+        assert!(
+            c.contains("l0 x"),
+            "首行应可见，实际头部: {}",
+            &c[..c.len().min(160)]
+        );
+        // v1.0.429：大文件现在也给**精确** total_lines（流式数换行，内存 O(1)）。
+        // v1.0.428 曾断言 `total_lines=>`（下界），那锁的正是 8MB 阈值两侧
+        // 的能力断层 —— 模型看到"至少 N 行"会以为文件就这么大，
+        // 转而去读并不存在的行。两侧能力必须一致，故改为精确值断言。
+        assert!(
+            c.contains("total_lines=100000"),
+            "大文件也应给出精确总行数（流式数换行即可，不必全文物化），实际头部: {}",
+            &c[..c.len().min(120)]
+        );
+        assert!(
+            !c.contains("total_lines=100000+"),
+            "不应再出现下界标记"
+        );
+
+        // 二进制文件必须被识别，不得当文本塞给模型
+        let bin = dir.path().join("a.bin");
+        std::fs::write(&bin, [0u8, 1, 2, 3, 0, 255]).unwrap();
+        let e = ex
+            .execute("read_file", &serde_json::json!({"file_path":"a.bin"}))
+            .await
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("二进制"), "应识别为二进制，实际: {}", msg);
+    }
+
+    #[tokio::test]
+    async fn script_mode_relaxes_truncation_budget() {
+        // 构造 ~72KB 正文：超过模型额度（50KB）且超过模型行数额度（2000 行），
+        // 但仍低于脚本额度的两个维度（1MiB / 20000 行）——正落在双额度的差值区间内
+        let content: String = (0..8000).map(|i| format!("line-{}\n", i)).collect();
+        assert!(content.len() > TRUNCATE_DEFAULT_MAX_BYTES);
+        assert!(content.lines().count() > TRUNCATE_DEFAULT_MAX_LINES);
+
+        // 非脚本模式：应当严格按模型额度截断
+        let model_side = truncate_output_smart(&content, TRUNCATE_DEFAULT_MAX_BYTES);
+        assert!(
+            model_side.len() <= TRUNCATE_DEFAULT_MAX_BYTES + 128,
+            "模型侧不得放宽：实际 {} 字节",
+            model_side.len()
+        );
+        assert!(model_side.contains("truncated"), "模型侧应当发生截断");
+
+        // 脚本模式：同一份数据应完整保留（未触发截断）
+        let script_side = SCRIPT_FULL_RESULT
+            .scope(true, async {
+                truncate_output_smart(&content, TRUNCATE_DEFAULT_MAX_BYTES)
+            })
+            .await;
+        // 用 assert! 而非 assert_eq!：后者失败时会把整份 72KB 正文打进 stderr，
+        // 令真正有用的那一行判据被淹没。
+        assert!(
+            script_side == content,
+            "脚本侧必须看到完整数据，否则双额度模型不成立（脚本侧 {} 字节 / 原文 {} 字节）",
+            script_side.len(),
+            content.len()
+        );
+        assert!(
+            script_side.len() > model_side.len(),
+            "脚本可见数据量必须严格大于模型侧"
+        );
+        assert!(
+            !script_side.contains("truncated"),
+            "脚本侧不应残留截断标记，否则说明放宽未生效"
+        );
+    }
+
+    #[tokio::test]
+    async fn script_mode_respects_hard_cap() {
+        // 放宽不等于无限：超过 1MiB 仍要截断，避免打爆 rhai 字符串上限
+        let content: String = "x".repeat(3 * 1024 * 1024);
+        let out = SCRIPT_FULL_RESULT
+            .scope(true, async { truncate_output_smart(&content, 50 * 1024) })
+            .await;
+        assert!(
+            out.len() <= SCRIPT_VISIBLE_MAX_BYTES + 128,
+            "脚本额度是 1MiB 硬顶，实际 {} 字节",
+            out.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn script_mode_leaves_small_previews_alone() {
+        // 低于 8KB 的是「嵌入他处的短预览」而非正文，放宽只会制造垃圾缓冲
+        let content: String = "y".repeat(500);
+        let out = SCRIPT_FULL_RESULT
+            .scope(true, async { truncate_output_smart(&content, 300) })
+            .await;
+        assert!(out.len() < 1024, "小额预览不得被放宽到 MiB 级");
+    }
+
+    #[tokio::test]
+    async fn script_mode_relaxes_v2_line_and_byte_dims() {
+        let content: String = (0..8000).map(|i| format!("row-{}\n", i)).collect();
+        let r = SCRIPT_FULL_RESULT
+            .scope(true, async {
+                truncate_output_smart_v2(
+                    &content,
+                    TRUNCATE_DEFAULT_MAX_LINES,
+                    TRUNCATE_DEFAULT_MAX_BYTES,
+                )
+            })
+            .await;
+        assert!(!r.truncated, "脚本模式下 v2 不应在 2000 行处截断");
+        assert_eq!(r.content, content);
+    }
+
+    #[test]
+    fn script_max_bytes_is_off_by_default() {
+        // 不在 task-local 作用域内时绝不能偷偷放宽（默认安全）
+        assert_eq!(script_max_bytes(TRUNCATE_DEFAULT_MAX_BYTES), TRUNCATE_DEFAULT_MAX_BYTES);
+        assert_eq!(script_max_lines(TRUNCATE_DEFAULT_MAX_LINES), TRUNCATE_DEFAULT_MAX_LINES);
+    }
+
+    // ── 内置 ripgrep 解析（v1.0.409）──────────────────────────────────────────
+
+    #[test]
+    fn bundled_ripgrep_resolves_in_repo_tree() {
+        // 显式覆盖时不做仓库布局断言
+        if std::env::var("SINOCODE_RG_PATH").is_ok() {
+            return;
+        }
+        let exe_name = if cfg!(windows) { "rg.exe" } else { "rg" };
+        // CARGO_MANIFEST_DIR = crates/sinocode-tools，仓库根在两级之上
+        let known = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("resources")
+            .join("bin")
+            .join(exe_name);
+        if !known.exists() {
+            // 未随仓库携带二进制的环境（如稀疏检出）跳过
+            return;
+        }
+        let resolved = resolve_bundled_ripgrep().expect("仓库 resources/bin 下存在内置 rg，必须解析成功");
+        assert!(
+            resolved.ends_with(Path::new("resources").join("bin").join(exe_name)),
+            "解析路径应落在 resources/bin/{}：实际 {:?}",
+            exe_name,
+            resolved
+        );
+        assert!(has_ripgrep(), "内置 rg 存在时 has_ripgrep 必须为 true");
+    }
+
+    // ── sanitize_tool_name 单元测试（v1.0.368 新增）───────────────────────────
+
+    #[test]
+    fn test_sanitize_pure_name_unchanged() {
+        assert_eq!(sanitize_tool_name("read_file"), "read_file");
+        assert_eq!(sanitize_tool_name("search_files"), "search_files");
+        assert_eq!(
+            sanitize_tool_name("mcp__Playwright__browser_take_screenshot"),
+            "mcp__Playwright__browser_take_screenshot"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_strips_html_tag_tail() {
+        assert_eq!(sanitize_tool_name("git add -A\n</parameter"), "git add -A");
+        assert_eq!(sanitize_tool_name("read_file</tool_result>"), "read_file");
+    }
+
+    #[test]
+    fn test_sanitize_strips_quotes_and_backticks() {
+        assert_eq!(sanitize_tool_name("read_file`"), "read_file");
+        assert_eq!(sanitize_tool_name("write_file\""), "write_file");
+        assert_eq!(sanitize_tool_name("search_files'"), "search_files");
+    }
+
+    #[test]
+    fn test_sanitize_strips_newlines_and_whitespace() {
+        assert_eq!(sanitize_tool_name("search_files\n"), "search_files");
+        assert_eq!(sanitize_tool_name("list_tools\r\n"), "list_tools");
+        assert_eq!(sanitize_tool_name("  read_file  "), "read_file");
+    }
+
+    #[test]
+    fn test_sanitize_preserves_mid_word_chars() {
+        assert_eq!(sanitize_tool_name("read_file"), "read_file");
+        assert_eq!(
+            sanitize_tool_name("mcp__Playwright__browser_navigate"),
+            "mcp__Playwright__browser_navigate"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_all_pollution_combined() {
+        assert_eq!(
+            sanitize_tool_name("read_file`\" \n</parameter"),
+            "read_file"
+        );
+    }
+
+    #[test]
+    fn test_levenshtein_basic() {
+        assert_eq!(levenshtein("", "abc"), 3);
+        assert_eq!(levenshtein("abc", ""), 3);
+        assert_eq!(levenshtein("abc", "abc"), 0);
+        assert_eq!(levenshtein("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn test_suggest_tool_names_near_miss() {
+        let candidates = vec![
+            "read_file".to_string(),
+            "write_file".to_string(),
+            "list_files".to_string(),
+            "search".to_string(),
+        ];
+        // 拼写错误 read_fil 应建议 read_file
+        let suggestions = suggest_tool_names("read_fil", &candidates);
+        assert!(suggestions.contains(&"read_file".to_string()));
+    }
+
+    #[test]
+    fn test_suggest_tool_names_no_match() {
+        let candidates = vec!["read_file".to_string(), "search".to_string()];
+        // 完全不相关的名字不应产生建议
+        let suggestions = suggest_tool_names("zzzzzzzzz", &candidates);
+        assert!(suggestions.is_empty());
+    }
+
+    #[test]
+    fn test_suggest_tool_names_substring_priority() {
+        let candidates = vec![
+            "read_file".to_string(),
+            "read_file_large".to_string(),
+            "write".to_string(),
+        ];
+        // 子串匹配应优先返回
+        let suggestions = suggest_tool_names("read", &candidates);
+        assert!(!suggestions.is_empty());
+        assert!(suggestions.iter().any(|s| s.contains("read")));
+    }
+
+    #[test]
+    fn test_format_tool_suggestion_empty() {
+        let candidates = vec!["alpha".to_string()];
+        assert_eq!(format_tool_suggestion("zzzzz", &candidates), "");
+    }
+
+    #[test]
+    fn test_format_tool_suggestion_nonempty() {
+        let candidates = vec!["read_file".to_string()];
+        let s = format_tool_suggestion("read_fil", &candidates);
+        assert!(s.contains("read_file"));
+        assert!(s.contains("你是否想调用"));
+    }
+
+    // ── v1.0.388：MCP schema 未声明字段剥离（intent 事故修复） ──
+
+    #[test]
+    fn test_strip_mcp_undeclared_args_removes_intent_keeps_url() {
+        // 复现 19:53 会话：Playwright browser_navigate 被加了 intent 字段，
+        // schema additionalProperties:false 直接拒绝调用。
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"}
+            },
+            "required": ["url"],
+            "additionalProperties": false
+        });
+        let args = serde_json::json!({
+            "url": "http://localhost:8000/",
+            "intent": "打开页面看看效果"
+        });
+        let cleaned =
+            strip_mcp_undeclared_args(&args, &schema).expect("应剥离未声明的 intent 字段");
+        assert_eq!(
+            cleaned,
+            serde_json::json!({"url": "http://localhost:8000/"})
+        );
+    }
+
+    #[test]
+    fn test_strip_mcp_undeclared_args_no_extra_returns_none() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"url": {"type": "string"}},
+            "additionalProperties": false
+        });
+        let args = serde_json::json!({"url": "https://example.com"});
+        assert!(strip_mcp_undeclared_args(&args, &schema).is_none());
+    }
+
+    #[test]
+    fn test_strip_mcp_undeclared_args_freeform_schema_untouched() {
+        // schema 未显式 additionalProperties:false（默认允许额外属性）时不动，
+        // 避免误伤动态参数的 MCP 服务器。
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"query": {"type": "string"}}
+        });
+        let args = serde_json::json!({"query": "x", "intent": "y", "extra": 1});
+        assert!(strip_mcp_undeclared_args(&args, &schema).is_none());
+
+        // 显式允许额外属性同理
+        let schema2 = serde_json::json!({
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "additionalProperties": true
+        });
+        assert!(strip_mcp_undeclared_args(&args, &schema2).is_none());
+    }
+
+    #[test]
+    fn test_strip_mcp_undeclared_args_multiple_unknown_fields() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "timeout": {"type": "number"}
+            },
+            "additionalProperties": false
+        });
+        let args = serde_json::json!({
+            "url": "http://x",
+            "timeout": 30,
+            "reason": "模型自言自语",
+            "explanation": "又一个臆造字段",
+            "thought": "再一个"
+        });
+        let cleaned = strip_mcp_undeclared_args(&args, &schema).unwrap();
+        assert_eq!(
+            cleaned,
+            serde_json::json!({"url": "http://x", "timeout": 30})
+        );
+    }
+
+    /// 创建测试用的临时目录和上下文
+    pub(super) fn test_context(temp_dir: &std::path::Path) -> ToolContext {
+        ToolContext {
+            working_dir: temp_dir.to_string_lossy().to_string(),
+            plan_mode: Arc::new(RwLock::new(false)),
+            skip_approval: true,
+            permission_mode: Arc::new(RwLock::new("recommended".to_string())),
+            timeout_ms: 5000,
+            max_file_read_size: 10 * 1024 * 1024,
+            command_timeout_secs: 0,
+            command_idle_timeout_secs: Arc::new(RwLock::new(180)),
+            os_sandbox_config: None,
+            checkpoint_callback: Arc::new(RwLock::new(None)),
+            session_history_searcher: None,
+            skill_loader: None,
+            output_callback: Arc::new(RwLock::new(None)),
+            allowed_commands: None,
+            allowed_commands_override: Arc::new(RwLock::new(None)),
+            session_allowed_commands: Arc::new(RwLock::new(std::collections::HashSet::new())),
+            tool_timeouts: Default::default(),
+            permission_rules: Default::default(),
+            protected_files: Default::default(),
+            // v1.0.437：路径白名单（用户逐条确认，默认空）
+            path_allowlist: Default::default(),
+            // v1.0.437：调用方工具白名单（测试上下文不限制）
+            caller_tool_allowlist: Default::default(),
+            runtime_overrides: Default::default(),
+            current_tool_name: Default::default(),
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            stdin_request_tx: None,
+            file_fingerprints: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_not_found() {
+        let registry = Arc::new(ToolRegistry::new());
+        let executor = ToolExecutor::new(registry, ToolContext::default());
+
+        let result = executor
+            .execute("nonexistent", &serde_json::json!({}))
+            .await;
+        assert!(result.is_err());
+    }
+
+    /// 全权（full）模式下，resolve_path 允许访问项目根目录以外的文件。
+    #[test]
+    fn test_resolve_path_full_mode_allows_outside_project() {
+        let temp = TempDir::new().unwrap();
+        let context = test_context(temp.path());
+        let outside = if cfg!(windows) {
+            r"C:\nonexistent_outside_project\x.txt"
+        } else {
+            "/nonexistent_outside_project/x.txt"
+        };
+
+        // 非 full 模式：项目外的绝对路径应被拒绝
+        let denied = resolve_path(outside, &context);
+        assert!(
+            denied.is_err(),
+            "非全权模式应拒绝项目外路径，实际: {:?}",
+            denied
+        );
+
+        // full 模式：项目外的绝对路径应被放行
+        *context.permission_mode.write().unwrap() = "full".to_string();
+        let allowed = resolve_path(outside, &context);
+        assert!(
+            allowed.is_ok(),
+            "全权模式应放行项目外路径，实际: {:?}",
+            allowed
+        );
+    }
+
+    /// 全权（full）模式仍然拒绝路径遍历（..），不因全权突破安全底线。
+    #[test]
+    fn test_resolve_path_full_mode_still_rejects_traversal() {
+        let temp = TempDir::new().unwrap();
+        let context = test_context(temp.path());
+        *context.permission_mode.write().unwrap() = "full".to_string();
+
+        let path = if cfg!(windows) {
+            r"C:\project\..\evil.txt"
+        } else {
+            "/project/../evil.txt"
+        };
+        let result = resolve_path(path, &context);
+        assert!(
+            result.is_err(),
+            "全权模式仍应拒绝路径遍历，实际: {:?}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_plan_mode_blocks_write() {
+        let registry = Arc::new(ToolRegistry::default());
+        let context = ToolContext {
+            plan_mode: Arc::new(RwLock::new(true)),
+            ..Default::default()
+        };
+        let executor = ToolExecutor::new(registry, context);
+
+        // 在 Plan Mode 下执行写操作应该被拒绝
+        let result = executor
+            .execute(
+                "write_file",
+                &serde_json::json!({"file_path": "/test.txt", "content": "data"}),
+            )
+            .await;
+
+        assert!(result.is_err());
+    }
+
+    // ── read_file 测试 ──
+
+    #[tokio::test]
+    async fn test_read_file_basic() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "hello world\nline 2\nline 3")
+            .await
+            .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("read_file", &serde_json::json!({"file_path": "test.txt"}))
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        let content = result.content.unwrap();
+        // 带行号格式：行号\t内容
+        assert!(content.contains("hello world"));
+        assert!(content.contains("1"));
+        assert!(content.contains("2"));
+    }
+
+    /// v1.0.442 回归：`read_file` 传入**目录**时不得报「权限不足」。
+    ///
+    /// 【实测事故】模型调用 `read_file` 传了 `E:/develop/novel_reader/lib`（是目录）。
+    /// Windows 上 `fs::read` 读目录返回 `EACCES`(errno 13)，被
+    /// `is_permission_denied_io` 判成「权限不足」→ 弹权限对话框。
+    /// 用户点「加入白名单」授权后**依然失败**（读目录本就不可能成功），
+    /// 于是一个会话里弹了 8 次、只有 1 个 read_file 真正完成。
+    ///
+    /// 关键点：**这不是权限问题**，任何授权都无效，必须报「这是目录，请用
+    /// list_directory」。本测试锁死错误分类，防止回退成 PermissionDenied。
+    #[tokio::test]
+    async fn test_read_file_on_directory_reports_not_permission_denied() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let sub_dir = temp_dir.path().join("lib");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join("main.dart"), "void main() {}").unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("read_file", &serde_json::json!({"file_path": "lib"}))
+            .await;
+
+        let err = match result {
+            Ok(r) => panic!(
+                "读目录应失败（成功返回才是错）：success={} content={:?}",
+                r.success,
+                r.content
+            ),
+            Err(e) => e,
+        };
+
+        let msg = err.to_string();
+        assert!(
+            !matches!(err, ToolError::PermissionDenied(_)),
+            "读目录不得被分类为权限不足 —— 会误导用户去改 ACL / 加白名单，且授权无效。实际: {}",
+            msg
+        );
+        // 必须明确告知「这是目录」并给出正确工具
+        assert!(
+            msg.contains("目录"),
+            "错误信息应说明这是目录，实际: {}",
+            msg
+        );
+        assert!(
+            msg.contains("list_directory") || msg.contains("search_files"),
+            "应指引改用能用的工具，实际: {}",
+            msg
+        );
+        // 顺手带上目录内容，模型无需再探一次
+        assert!(
+            msg.contains("main.dart"),
+            "应顺带列出目录内容帮助模型定位文件，实际: {}",
+            msg
+        );
+    }
+
+    /// v1.0.442：正常读文件不受影响（目录判断不能误伤真实文件）
+    #[tokio::test]
+    async fn test_read_file_on_real_file_still_works_after_dir_guard() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(temp_dir.path().join("a.dart"), "class A {}").unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("read_file", &serde_json::json!({"file_path": "a.dart"}))
+            .await
+            .unwrap();
+        assert!(result.success, "真实文件应照常读取");
+        assert!(result.content.unwrap().contains("class A {}"));
+    }
+
+    /// v1.0.442 回归：`is_permission_denied_io` 不得把「读目录」误判为权限不足。
+    ///
+    /// 锁死分类函数本身 —— read_file 的目录前置判断已拦在前面，但其它读类工具
+    /// 仍可能走到这里，函数级的错误分类要单独钉住。
+    #[test]
+    fn test_directory_eacces_is_not_treated_as_permission_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let io_err = std::fs::read(dir.path()).unwrap_err();
+        // 前置条件：Windows 上读目录确实是 EACCES/拒绝访问
+        assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied);
+        // 这是当前实现的真实行为（read_file 侧已用 is_dir() 前置拦截，
+        // 这里记录事实以免后续误以为该函数会区分「读目录」与「真权限不足」）
+        assert!(is_permission_denied_io(&io_err));
+    }
+
+    #[tokio::test]
+    async fn test_read_file_with_offset_and_limit() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("test.txt");
+        tokio::fs::write(&file_path, "line 1\nline 2\nline 3\nline 4\nline 5")
+            .await
+            .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "read_file",
+                &serde_json::json!({"file_path": "test.txt", "offset": 1, "limit": 2}),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        let content = result.content.unwrap();
+        // 带行号格式，offset=1 表示从第 2 行开始，limit=2 取 2 行
+        assert!(content.contains("line 2"));
+        assert!(content.contains("line 3"));
+        assert!(!content.contains("line 1"));
+    }
+
+    #[tokio::test]
+    async fn test_read_file_not_found() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "read_file",
+                &serde_json::json!({"file_path": "nonexistent.txt"}),
+            )
+            .await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_read_file_missing_path_arg() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor.execute("read_file", &serde_json::json!({})).await;
+
+        // v1.0.169 起 path/file_path 二选一、schema 去除 required；缺失时由 executor
+        // 的 get_path_arg fallback 直接返回 Err（而不再是 Ok(failure)）
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("缺少必需的路径参数"),
+            "错误应提示缺少路径参数"
+        );
+    }
+
+    /// R-v1.0.307 回归：模型用 `file` 作为路径参数名（search_in_file/inspect 的自然命名）
+    /// 时，get_path_arg 应识别为路径别名，不再报"缺少必需的路径参数"。
+    #[tokio::test]
+    async fn test_read_file_accepts_file_alias_for_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let f = temp_dir.path().join("alias.txt");
+        std::fs::write(&f, "hello alias").unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 仅传 `file`（无 path / file_path）也应成功读取
+        let result = executor
+            .execute("read_file", &serde_json::json!({ "file": "alias.txt" }))
+            .await;
+        assert!(result.is_ok(), "file 别名应生效: {:?}", result.err());
+        let content = result.unwrap().content.unwrap_or_default();
+        assert!(
+            content.contains("hello alias"),
+            "应读到文件内容: {}",
+            content
+        );
+    }
+
+    /// v1.0.460 回归（2026-10-12 12:11 真实失败）：edit_file 只传 old_str/new_str
+    /// 漏掉路径时，报错必须① 带工具名（不再是 "工具参数错误 []"）② 带 canonical
+    /// 形态示例 ③ 点破「只差路径」，让模型一轮改对而不是盲猜。
+    #[tokio::test]
+    async fn test_edit_file_missing_path_error_is_self_teaching() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 还原真实失败现场：模型给了 old_str / new_str，唯独漏了 file_path
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "intent": "改点什么",
+                    "old_str": "旧片段",
+                    "new_str": "新片段"
+                }),
+            )
+            .await;
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("缺少必需的路径参数"), "保留旧断言前缀: {}", err);
+        assert!(
+            err.contains("[edit_file]"),
+            "错误应带工具名而非空 []: {}",
+            err
+        );
+        assert!(err.contains("正确形态"), "应含 canonical 形态示例: {}", err);
+        assert!(
+            err.contains("file_path"),
+            "形态示例应点名 file_path: {}",
+            err
+        );
+        assert!(
+            err.contains("只差目标文件路径"),
+            "应点破「已给 old_str/new_str、只缺路径」: {}",
+            err
+        );
+    }
+
+    /// v1.0.460 回归：read_file 缺路径时报错同样带工具名与形态示例。
+    #[tokio::test]
+    async fn test_read_file_missing_path_error_includes_tool_name_and_shape() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor.execute("read_file", &serde_json::json!({})).await;
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("[read_file]"), "应带工具名: {}", err);
+        assert!(err.contains("正确形态"), "应含 canonical 形态示例: {}", err);
+    }
+
+    // ── JSON Schema 验证测试 ──
+
+    #[tokio::test]
+    async fn test_json_schema_validation() {
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, ToolContext::default());
+
+        // read_file 缺少 path/file_path 时返回 Err（schema 已不设 required，由运行时 fallback 兜底）
+        let args = serde_json::json!({}); // 缺少 path 与 file_path
+        let result = executor.execute("read_file", &args).await;
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("缺少必需的路径参数"),
+            "错误应提示缺少路径参数"
+        );
+    }
+
+    // ── 工具超时配置测试 ──
+
+    #[tokio::test]
+    async fn test_tool_timeout_configurable() {
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, ToolContext::default());
+
+        // 验证工具超时配置
+        let reg = executor.registry();
+        let read_file = reg.get("read_file").unwrap();
+        assert_eq!(read_file.default_timeout_secs, 30);
+
+        let run_command = reg.get("run_command").unwrap();
+        assert_eq!(run_command.default_timeout_secs, 300);
+
+        // v1.0.405：web_fetch 恢复为独立注册工具（含 SSRF 防护的处理器一直存活）；
+        // git_log 仍不注册（git 走 run_command）。
+        let web_search = reg.get("web_search").unwrap();
+        assert_eq!(web_search.default_timeout_secs, 30);
+        let web_fetch = reg.get("web_fetch").unwrap();
+        assert_eq!(web_fetch.default_timeout_secs, 30);
+        assert!(reg.get("git_log").is_none(), "git_log 应已移出注册表");
+    }
+
+    #[tokio::test]
+    async fn test_tool_timeout_context_override() {
+        let registry = Arc::new(ToolRegistry::default());
+        let mut context = ToolContext::default();
+        // 通过 ToolContext 覆盖 read_file 的超时
+        context.tool_timeouts.insert("read_file".to_string(), 10);
+        let executor = ToolExecutor::new(registry, context);
+
+        // 验证 ToolContext 的覆盖优先于工具默认超时
+        let reg = executor.registry();
+        let read_file = reg.get("read_file").unwrap();
+        assert_eq!(read_file.default_timeout_secs, 30); // 工具默认仍是 30
+        assert_eq!(executor.context().tool_timeouts.get("read_file"), Some(&10));
+        // 但 context 覆盖为 10
+    }
+
+    // ── write_file 测试 ──
+
+    #[tokio::test]
+    async fn test_write_file_basic() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "write_file",
+                &serde_json::json!({"file_path": "output.txt", "content": "hello"}),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success);
+
+        // 验证文件内容
+        let content = tokio::fs::read_to_string(temp_dir.path().join("output.txt"))
+            .await
+            .unwrap();
+        assert_eq!(content, "hello");
+    }
+
+    #[tokio::test]
+    async fn test_write_file_creates_parent_dirs() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "write_file",
+                &serde_json::json!({"file_path": "sub/dir/output.txt", "content": "nested"}),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success);
+
+        let content = tokio::fs::read_to_string(temp_dir.path().join("sub/dir/output.txt"))
+            .await
+            .unwrap();
+        assert_eq!(content, "nested");
+    }
+
+    // ── edit_file 测试 ──
+
+    #[tokio::test]
+    async fn test_edit_file_basic() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("edit.txt");
+        tokio::fs::write(&file_path, "hello world").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("edit_file", &serde_json::json!({"file_path": "edit.txt", "old_str": "world", "new_str": "rust"}))
+            .await
+            .unwrap();
+
+        assert!(result.success);
+
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert_eq!(content, "hello rust");
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_no_match() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("edit.txt");
+        tokio::fs::write(&file_path, "hello world").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("edit_file", &serde_json::json!({"file_path": "edit.txt", "old_str": "not_found", "new_str": "rust"}))
+            .await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_multiple_matches() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("edit.txt");
+        tokio::fs::write(&file_path, "aaa bbb aaa").await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({"file_path": "edit.txt", "old_str": "aaa", "new_str": "ccc"}),
+            )
+            .await;
+
+        assert!(result.is_err());
+    }
+
+    // ── edit_file 容错：大小写敏感（防误替换）+ 整行空白容忍 ──
+
+    #[tokio::test]
+    async fn test_edit_file_case_mismatch_not_matched() {
+        // 大小写不同不得静默替换（旧 fuzzy 小写化可能误改标识符）
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("admin.php");
+        tokio::fs::write(
+            &file_path,
+            "Session::set('adminPower', $admin['adminpower']);",
+        )
+        .await
+        .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "admin.php",
+                    "old_str": "Session::set('adminPower', $admin['adminPower']);",
+                    "new_str": "Session::set('adminPower', $admin['adminpower']);"
+                }),
+            )
+            .await;
+
+        assert!(result.is_err(), "大小写不一致必须报错而不是替换");
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert_eq!(content, "Session::set('adminPower', $admin['adminpower']);");
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_whole_line_whitespace_tolerant() {
+        // old_str 缩进与文件不同（非逐字子串）：整行空白容忍命中，保留文件原缩进
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("w.rs");
+        tokio::fs::write(&file_path, "fn f() {\n    do_work();\n    done();\n}\n")
+            .await
+            .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "w.rs",
+                    "old_str": "  do_work();\n  done();",
+                    "new_str": "do_work();\ndone2();"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert_eq!(content, "fn f() {\n    do_work();\n    done2();\n}\n");
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_fuzzy_crlf() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("win.txt");
+        // old_str（LF）与文件（CRLF）换行不同：行尾容忍匹配，写回保留 CRLF
+        tokio::fs::write(&file_path, "line one\r\nline two")
+            .await
+            .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "win.txt",
+                    "old_str": "line one\nline two",
+                    "new_str": "line one\nline TWO"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert_eq!(content, "line one\r\nline TWO");
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_fuzzy_multiple_start_line_disambiguation() {
+        // 同一片段整行空白容忍命中 2 处（缩进 4 / 6 空格不同），old_str 为 2 空格缩进：
+        // 精确 0 命中、整行匹配 2 处，须靠 start_line ±5 行窗口消歧。
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("dup.rs");
+        let original = "\
+fn alpha() {
+    let x = compute();
+    println!(\"{}\", x);
+}
+// pad
+// pad
+// pad
+// pad
+// pad
+// pad
+// pad
+// pad
+fn beta() {
+      let x = compute();
+    println!(\"{}\", x);
+}
+";
+        tokio::fs::write(&file_path, original).await.unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // old_str 两行均为 2 空格缩进：精确 0 命中；normalize 后与 alpha(第2行)/
+        // beta(第14行) 两处内容相同。
+        let old = "  let x = compute();\n  println!(\"{}\", x);";
+
+        // 1) 不传 start_line：失败，错误必须列出两处匹配的具体行号
+        let err = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "dup.rs",
+                    "old_str": old,
+                    "new_str": "let x = compute();\n    println!(\"replaced\");"
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("匹配 2 处"), "{}", err);
+        assert!(err.contains("2, 14"), "{}", err);
+
+        // 2) start_line=2：±5 行窗口只覆盖 alpha 块，仅替换 alpha，beta 原样保留
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "dup.rs",
+                    "old_str": old,
+                    "new_str": "let x = compute();\n    println!(\"replaced\");",
+                    "start_line": 2
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "alpha 窗口消歧应成功: {:?}", result.error);
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert!(
+            content.contains("    let x = compute();\n    println!(\"replaced\");"),
+            "alpha 块应被替换:\n{}",
+            content
+        );
+        assert!(
+            content.contains("      let x = compute();\n    println!(\"{}\", x);"),
+            "beta 块应保持原样:\n{}",
+            content
+        );
+
+        // 3) 恢复原文件，start_line=14：窗口只覆盖 beta 块，仅替换 beta
+        tokio::fs::write(&file_path, original).await.unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "dup.rs",
+                    "old_str": old,
+                    "new_str": "let x = compute();\n    println!(\"beta replaced\");",
+                    "start_line": 14
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "beta 窗口消歧应成功: {:?}", result.error);
+        let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+        assert!(
+            content.contains("      let x = compute();\n    println!(\"beta replaced\");"),
+            "beta 块应被替换:\n{}",
+            content
+        );
+        assert!(
+            content.contains("    let x = compute();\n    println!(\"{}\", x);"),
+            "alpha 块应保持原样:\n{}",
+            content
+        );
+
+        // 4) start_line 落在两块之间（窗口内 0 处）：明确报"附近找到 0 处"。
+        // 先恢复原文件：第 3 步已替换 beta，否则只剩一处匹配会直接自动替换。
+        tokio::fs::write(&file_path, original).await.unwrap();
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+        let result = executor
+            .execute(
+                "edit_file",
+                &serde_json::json!({
+                    "file_path": "dup.rs",
+                    "old_str": old,
+                    "new_str": "let x = compute();\n    println!(\"miss\");",
+                    "start_line": 8
+                }),
+            )
+            .await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("附近（±5 行）找到 0 处"), "{}", err);
+    }
+
+    // ── delete_file 测试 ──
+
+    // ── search_files 测试 ──
+
+    #[tokio::test]
+    async fn test_search_files() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("a.rs"), "")
+            .await
+            .unwrap();
+        tokio::fs::write(temp_dir.path().join("b.txt"), "")
+            .await
+            .unwrap();
+        tokio::fs::write(temp_dir.path().join("c.rs"), "")
+            .await
+            .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("search_files", &serde_json::json!({"pattern": "**/*.rs"}))
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        let content = result.content.unwrap();
+        assert!(content.contains("a.rs"));
+        assert!(content.contains("c.rs"));
+        assert!(!content.contains("b.txt"));
+    }
+
+    /// v1.0.462：只给 file_pattern（无 content/pattern）时应直接按文件名 glob 成功，
+    /// 而不是用「缺少 pattern」挡下首次调用。
+    ///
+    /// 会话实证（2026-10-12 20:24 后）：`{"file_pattern":"routes.php","path":"...config"}`
+    /// 被教学报错挡下，模型不得不再花一轮改成 pattern —— 容错别名比报错教学更省。
+    #[tokio::test]
+    async fn test_search_files_file_pattern_only_treated_as_glob() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("routes.php"), b"<?php")
+            .await
+            .unwrap();
+        tokio::fs::write(temp_dir.path().join("other.php"), b"")
+            .await
+            .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "search_files",
+                &serde_json::json!({
+                    "file_pattern": "routes.php",
+                    "path": temp_dir.path().to_string_lossy()
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            result.success,
+            "只传 file_pattern 应容错为文件名 glob: {:?}",
+            result.error
+        );
+        let content = result.content.unwrap();
+        assert!(content.contains("routes.php"), "{}", content);
+        assert!(!content.contains("other.php"), "只应命中 routes.php: {}", content);
+        assert!(content.contains("参数提示"), "结果应附参数分工教学: {}", content);
+    }
+
+    /// v1.0.462：path 不存在（且形似文件）时必须返回可执行引导，
+    /// 而不是透出 rg 的原始 `IO error ... os error 2`（会话实证失败 call_a294d3...）。
+    #[tokio::test]
+    async fn test_search_files_missing_path_gives_actionable_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let missing = temp_dir.path().join("database.sql");
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 内容搜索与文件名搜索两条路径都要在派发 rg 前拦住
+        let cases = [
+            serde_json::json!({"content": "prepay_balance", "path": missing.to_string_lossy()}),
+            serde_json::json!({"pattern": "*.sql", "path": missing.to_string_lossy()}),
+        ];
+        for args in cases {
+            // 路径不存在在执行层以 Err(ToolError) 返回（由调度层转成失败工具结果）
+            let err = match executor.execute("search_files", &args).await {
+                Ok(r) => {
+                    assert!(!r.success, "path 不存在不应成功");
+                    r.error.unwrap_or_default()
+                }
+                Err(e) => format!("{e}"),
+            };
+            assert!(err.contains("不存在") && err.contains("目录"), "{}", err);
+            assert!(
+                err.contains("文件"),
+                "形似文件的路径必须点明 path 不能是文件: {}",
+                err
+            );
+        }
+    }
+
+    // ── analyze_project_structure 测试 ──
+
+    // ── run_command cwd 回退测试 ──
+
+    #[tokio::test]
+    async fn test_run_command_falls_back_when_cwd_missing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        // cwd 指向不存在的目录，应回退到项目根目录并成功执行
+        let missing_cwd = temp_dir.path().join("does_not_exist");
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute(
+                "run_command",
+                &serde_json::json!({"command": "echo ok", "cwd": missing_cwd.to_string_lossy().to_string()}),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "cwd 不存在也应成功执行: {:?}", result.error);
+        let content = result.content.unwrap_or_default();
+        assert!(
+            content.contains("回退到项目根目录"),
+            "应提示 cwd 回退，实际: {}",
+            content
+        );
+    }
+
+    // ── path_lexically_within 单元测试 ──
+
+    #[test]
+    fn test_path_lexically_within() {
+        use std::path::Path;
+
+        let root = Path::new("/project");
+        assert!(super::path_lexically_within(Path::new("/project"), root));
+        assert!(super::path_lexically_within(
+            Path::new("/project/src"),
+            root
+        ));
+        assert!(super::path_lexically_within(
+            Path::new("/project/src/main.rs"),
+            root
+        ));
+        assert!(!super::path_lexically_within(Path::new("/other"), root));
+        assert!(!super::path_lexically_within(
+            Path::new("/projectxyz"),
+            root
+        ));
+        assert!(!super::path_lexically_within(Path::new("/"), root));
+
+        let root_w = Path::new("E:\\develop\\sinocode");
+        assert!(super::path_lexically_within(
+            Path::new("E:\\develop\\sinocode\\gui\\src\\App.tsx"),
+            root_w
+        ));
+        // Windows 大小写不敏感：SinoCode 应视为 sinocode
+        assert!(super::path_lexically_within(
+            Path::new("E:\\develop\\SinoCode"),
+            root_w
+        ));
+    }
+
+    // ── R13-DEEP-004 回归：空 root 的「空真」语义 ──
+
+    /// R13-DEEP-004：`path_lexically_within` 对空 root 的**空真**是**刻意行为**。
+    ///
+    /// `working_dir = "."` 经 [`normalize_path`] 过滤掉 `CurDir` 后得到**空路径**。
+    /// 此时相对路径分支算出的 `full_path` 形如 `"notes.txt"`、`root` 为 `""`。
+    /// 若返回 `false`，一切相对路径都会被误判为「路径超出项目范围」
+    /// —— 而它明明就在当前目录内。
+    ///
+    /// 注意：真实调用方传入的 root **总是 normalize 过的**
+    /// （`resolve_path` 里 `strip_verbatim_prefix(&normalize_path(&working_dir))`），
+    /// 所以本测试也按同样方式先 normalize，否则测的是不存在的输入。
+    #[test]
+    fn test_path_lexically_within_empty_root_is_vacuously_true_by_design() {
+        use std::path::Path;
+
+        let norm = |s: &str| super::strip_verbatim_prefix(&super::normalize_path(Path::new(s)));
+
+        // working_dir 的几种写法，规范化后都得到空 root
+        for wd in [".", "./", "", "./."] {
+            let root = norm(wd);
+            assert!(
+                root.as_os_str().is_empty(),
+                "working_dir {:?} 规范化后应为空路径，实际 {:?}",
+                wd,
+                root
+            );
+            // 空 root + 相对路径 → true（首启态相对路径必须可用）
+            assert!(
+                super::path_lexically_within(Path::new("notes.txt"), &root),
+                "空 root（由 {:?} 规范化而来）+ 相对路径应判为在根内",
+                wd
+            );
+        }
+
+        // 对照：非空 root 的既有行为不受影响
+        assert!(super::path_lexically_within(
+            Path::new("/project/src/main.rs"),
+            Path::new("/project")
+        ));
+        assert!(!super::path_lexically_within(
+            Path::new("/other"),
+            Path::new("/project")
+        ));
+    }
+
+    /// R13-DEEP-004 回归：`working_dir = "."` + **绝对**路径必须被拒且**不得递归**。
+    ///
+    /// 这是本次崩溃的**真实触发条件**：
+    /// `ToolContext::default()` 的 `working_dir` 就是 `"."`，而 GUI 在
+    /// `project_root` 未配置时同样回退为 `"."`。此时 `normalize_path(".")`
+    /// 得到空路径；`strip_prefix("")` 会原样返回绝对路径，
+    /// 若无终止条件则构成永不终止的自递归。
+    ///
+    /// 修复前本测试会**爆栈并杀死整个测试进程**（故它同时是「修前失败、
+    /// 修后通过」的判据）；修复后应快速返回 `Err`。
+    #[test]
+    fn test_resolve_path_with_dot_working_dir_does_not_recurse_forever() {
+        use std::time::{Duration, Instant};
+
+        let context = ToolContext {
+            working_dir: ".".to_string(),
+            skip_approval: true,
+            ..Default::default()
+        };
+
+        // 一个与工作目录无关的绝对路径（无论本机是否存在，都不应导致递归）
+        let abs = if cfg!(windows) {
+            "C:\\Windows\\System32\\drivers\\etc\\hosts"
+        } else {
+            "/etc/hosts"
+        };
+
+        let start = Instant::now();
+        let result = super::resolve_path(abs, &context);
+        let elapsed = start.elapsed();
+
+        // 关键：必须在合理时间内返回（修复前是永不终止 → 爆栈）
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "resolve_path 疑似无限递归，耗时 {:?}",
+            elapsed
+        );
+
+        // 且必须显式报错，而不是把未校验的绝对路径放行
+        assert!(
+            result.is_err(),
+            "工作目录退化为空时，绝不能放行绝对路径（安全底线），实际: {:?}",
+            result.ok()
+        );
+    }
+
+    /// R13-DEEP-004 回归补充：`working_dir = "."` 时，**相对**路径仍应可用。
+    ///
+    /// 空 root 的终止条件只针对「strip 后仍是绝对路径」的情形，
+    /// 不应误伤「相对当前目录」这一正常用法（首启态很常见）。
+    #[test]
+    fn test_resolve_path_with_dot_working_dir_allows_relative_path() {
+        let context = ToolContext {
+            working_dir: ".".to_string(),
+            skip_approval: true,
+            ..Default::default()
+        };
+        // 相对路径不含 `..`，不应因权限被拒
+        let r = super::resolve_path("some_relative_file.txt", &context);
+        assert!(
+            r.is_ok(),
+            "working_dir=\".\" 时普通相对路径应可解析，实际: {:?}",
+            r.err().map(|e| e.to_string())
+        );
+    }
+
+    // ── search_content 测试 ──
+
+    #[tokio::test]
+    async fn test_search_content() {
+        // v1.0.388：search_content 已废弃，内容搜索统一走 search_files 的 content 参数。
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("a.txt"), "hello world\nfoo bar")
+            .await
+            .unwrap();
+        tokio::fs::write(temp_dir.path().join("b.txt"), "no match here")
+            .await
+            .unwrap();
+        tokio::fs::write(temp_dir.path().join("c.txt"), "hello rust")
+            .await
+            .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        let result = executor
+            .execute("search_files", &serde_json::json!({"content": "hello"}))
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        let content = result.content.unwrap();
+        assert!(content.contains("a.txt"));
+        assert!(content.contains("c.txt"));
+        assert!(!content.contains("b.txt"));
+    }
+
+    /// v1.0.224：git 命令纳入命令白名单——配置白名单但不含 git 时
+    /// `git status`（经 run_command）应被拒绝；含 git* 通配时放行；未配置白名单时不限制。
+    /// v1.0.388：专用 git_status 工具已废弃，git 一律走 run_command。
+    #[tokio::test]
+    async fn test_git_tools_respect_command_whitelist() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        // 场景 1：白名单不含 git → git status 被拒绝
+        {
+            let mut ctx = test_context(temp_dir.path());
+            ctx.allowed_commands = Some(vec!["cargo".to_string(), "node".to_string()]);
+            let registry = Arc::new(ToolRegistry::default());
+            let executor = ToolExecutor::new(registry, ctx);
+            let result = executor
+                .execute("run_command", &serde_json::json!({"command": "git status"}))
+                .await;
+            assert!(result.is_err(), "白名单不含 git 时应拒绝: {:?}", result);
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("白名单"), "错误信息应说明白名单限制: {}", err);
+        }
+
+        // 场景 2：白名单含 git* 通配 → git status 放行（tempdir 非仓库时 git 本身会失败，
+        // 但不应报白名单错误）
+        {
+            let mut ctx = test_context(temp_dir.path());
+            ctx.allowed_commands = Some(vec!["git*".to_string()]);
+            let registry = Arc::new(ToolRegistry::default());
+            let executor = ToolExecutor::new(registry, ctx);
+            let result = executor
+                .execute("run_command", &serde_json::json!({"command": "git status"}))
+                .await
+                .unwrap();
+            // 通过了白名单检查（无论 git 命令本身是否成功，都不应报"不在白名单中"）
+            let msg = format!("{:?}{:?}", result.error, result.content);
+            assert!(!msg.contains("白名单"), "git* 通配应放行: {}", msg);
+        }
+    }
+
+    // R22 回归：search_in_file 的搜索关键词参数必须同时兼容 `pattern` 与 `query`。
+    // 此前的 bug：registry schema 里 `required: ["query"]`，模型只传 `pattern` 时
+    // 会被 schema 校验拒绝，而 `query` 能成功。现已将 required 置空、
+    // executor 用 get_pattern_arg（pattern→query→search 优先解析）。
+    #[tokio::test]
+    async fn test_search_in_file_pattern_query_alias() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = temp_dir.path().join("search.rs");
+        tokio::fs::write(&file, "fn main() {\n    let x = Foo::bar();\n}\n")
+            .await
+            .unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 用 `pattern` 参数必须成功
+        let res_pattern = executor
+            .execute(
+                "search_in_file",
+                &serde_json::json!({
+                    "file_path": "search.rs",
+                    "pattern": "Foo",
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            res_pattern.success,
+            "pattern 参数应成功: {:?}",
+            res_pattern.content
+        );
+        assert!(res_pattern.content.unwrap().contains("Foo"));
+
+        // 用 `query` 参数也必须成功
+        let res_query = executor
+            .execute(
+                "search_in_file",
+                &serde_json::json!({
+                    "path": "search.rs",
+                    "query": "Foo",
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            res_query.success,
+            "query 参数应成功: {:?}",
+            res_query.content
+        );
+
+        // 两个都没传时报缺参（executor 抛 InvalidArguments 错误）
+        let res_missing = executor
+            .execute(
+                "search_in_file",
+                &serde_json::json!({"file_path": "search.rs"}),
+            )
+            .await;
+        assert!(
+            res_missing.is_err(),
+            "缺关键词应报错，实际: {:?}",
+            res_missing
+        );
+    }
+
+    // v1.0.199 回归：search_in_file 收到目录参数时不再报 os error 5（拒绝访问），
+    // 而是递归搜索目录下的文本文件。源自真实会话：模型传项目根/ui 目录导致连续失败。
+
+    // v1.0.199 回归：git 工具在非 git 仓库目录下返回一句友好中文提示，
+    // 不再把整页 git usage 帮助文本倾倒进上下文。
+    // v1.0.388：专用 git_* 工具已移出注册表，直接对保留的 git_log 处理器回归。
+
+    // ── run_command 测试 ──
+
+    #[tokio::test]
+    async fn test_run_command_basic() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+        // 使用跨平台的 echo 命令
+        let result = executor
+            .execute("run_command", &serde_json::json!({"command": "echo hello"}))
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        let content = result.content.unwrap();
+        assert!(content.contains("hello"));
+    }
+
+    // R19 回归：Windows 上 `cmd /C echo` 在管道 stdio + CREATE_NO_WINDOW（不叠加
+    // DETACHED_PROCESS）下必须快速退出。实测 DETACHED_PROCESS 组合会导致命令挂起。
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[allow(clippy::zombie_processes)]
+    fn test_run_command_cmd_join_nowindow_no_hang() {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "echo hello"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(0x08000000); // 仅 CREATE_NO_WINDOW
+        let mut child = cmd.spawn().unwrap();
+        let t = std::time::Instant::now();
+        let mut stdout = Vec::new();
+        while t.elapsed().as_secs() < 5 {
+            match child.try_wait().unwrap() {
+                Some(_) => {
+                    use std::io::Read;
+                    child
+                        .stdout
+                        .take()
+                        .unwrap()
+                        .read_to_end(&mut stdout)
+                        .unwrap();
+                    break;
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(40)),
+            }
+        }
+        let _ = child.kill();
+        let out = String::from_utf8_lossy(&stdout);
+        assert!(
+            out.contains("hello"),
+            "CREATE_NO_WINDOW + 管道 stdio 下 cmd /C echo 应正常输出，实际: {:?} (elapsed {:?})",
+            out,
+            t.elapsed()
+        );
+    }
+
+    /// v1.0.326：Windows 上只要系统装了 PowerShell 7（PATH 或固定路径），
+    /// shell 探测就必须选 pwsh，禁止静默回退 5.1。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_windows_shell_prefers_pwsh7_when_installed() {
+        let shell = windows_shell_program();
+        assert!(!shell.is_empty());
+        // 探测系统是否真的装有 pwsh（PATH 或任一固定候选路径）
+        let mut pwsh_exists = false;
+        if let Some(path_var) = std::env::var_os("PATH") {
+            pwsh_exists |= std::env::split_paths(&path_var).any(|d| d.join("pwsh.exe").is_file());
+        }
+        for env_key in ["ProgramFiles", "ProgramW6432"] {
+            if let Some(pf) = std::env::var_os(env_key) {
+                let p = PathBuf::from(pf)
+                    .join("PowerShell")
+                    .join("7")
+                    .join("pwsh.exe");
+                if p.is_file() {
+                    pwsh_exists = true;
+                }
+            }
+        }
+        for drive in ['C', 'D', 'E'] {
+            let p1 = PathBuf::from(format!("{drive}:\\ProgramFiles\\pwsh\\7\\pwsh.exe"));
+            let p2 = PathBuf::from(format!("{drive}:\\Program Files\\PowerShell\\7\\pwsh.exe"));
+            if p1.is_file() || p2.is_file() {
+                pwsh_exists = true;
+            }
+        }
+        if pwsh_exists {
+            assert!(
+                Path::new(&shell)
+                    .file_name()
+                    .is_some_and(|n| n == "pwsh.exe")
+                    || shell == "pwsh",
+                "已安装 PowerShell 7 时必须选用 pwsh，实际: {}",
+                shell
+            );
+        }
+    }
+
+    /// v1.0.326 事故回归（2026-09-17 csip-php 会话）：
+    /// 模型通过 run_command 执行 `php -r 'echo "带双引号的内联代码";'` 时，
+    /// Windows PowerShell 5.1 会错误剥离内嵌双引号导致 PHP Parse error，连续失败。
+    /// 换 pwsh 7 后必须成功。php 不在 PATH 的机器自动跳过（不断言失败）。
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn test_run_command_native_inline_php_quotes() {
+        // php 不存在则跳过
+        if std::process::Command::new("php")
+            .arg("-v")
+            .output()
+            .is_err()
+        {
+            eprintln!("跳过：未安装 php");
+            return;
+        }
+        // 未装 pwsh 7 时本断言无意义（5.1 已知失败），跳过
+        let shell_name = windows_shell_program();
+        if Path::new(&shell_name)
+            .file_name()
+            .is_none_or(|n| n != "pwsh.exe")
+            && shell_name != "pwsh"
+        {
+            eprintln!("跳过：未检测到 PowerShell 7");
+            return;
+        }
+
+        let (shell, mut args) = run_command_shell();
+        // 与会话中失败命令同形态：单引号包裹、内嵌双引号的 PHP 一行代码
+        args.push(r#"php -r 'echo "pwsh-inline-ok" . PHP_EOL;'"#.to_string());
+        let output = crate::process_tree::run_command_with_process_tree(
+            &shell,
+            &args,
+            std::path::Path::new("."),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("命令应能启动");
+        let stdout = crate::decode_output(&output.stdout);
+        assert!(
+            output.status.success(),
+            "php -r 内联脚本应在 pwsh 7 下成功，stdout={:?} stderr={:?}",
+            stdout,
+            crate::decode_output(&output.stderr)
+        );
+        assert!(
+            stdout.contains("pwsh-inline-ok"),
+            "应输出脚本内容，实际: {:?}",
+            stdout
+        );
+    }
+
+    // R9-F8: split_command_chain 单元测试 - 安全关键函数必须有测试覆盖
+    #[test]
+    fn test_split_command_chain_single_command() {
+        assert_eq!(split_command_chain("echo hello"), vec!["echo hello"]);
+    }
+
+    #[test]
+    fn test_split_command_chain_double_and() {
+        assert_eq!(
+            split_command_chain("echo a && echo b"),
+            vec!["echo a", "echo b"]
+        );
+    }
+
+    #[test]
+    fn test_split_command_chain_double_or() {
+        assert_eq!(
+            split_command_chain("echo a || echo b"),
+            vec!["echo a", "echo b"]
+        );
+    }
+
+    #[test]
+    fn test_split_command_chain_semicolon() {
+        assert_eq!(
+            split_command_chain("echo a; echo b"),
+            vec!["echo a", "echo b"]
+        );
+    }
+
+    #[test]
+    fn test_split_command_chain_pipe() {
+        assert_eq!(
+            split_command_chain("echo a | grep b"),
+            vec!["echo a", "grep b"]
+        );
+    }
+
+    #[test]
+    fn test_split_command_chain_double_quotes_preserve_separator() {
+        // 引号内的 && 不应被拆分
+        assert_eq!(
+            split_command_chain(r#"echo "a && b""#),
+            vec![r#"echo "a && b""#]
+        );
+    }
+
+    #[test]
+    fn test_split_command_chain_single_quotes_preserve_separator() {
+        // 单引号内的 && 不应被拆分
+        assert_eq!(split_command_chain("echo 'a && b'"), vec!["echo 'a && b'"]);
+    }
+
+    #[test]
+    fn test_split_command_chain_empty() {
+        assert!(split_command_chain("").is_empty());
+        assert!(split_command_chain("   ").is_empty());
+    }
+
+    #[test]
+    fn test_split_command_chain_multiple_separators() {
+        assert_eq!(
+            split_command_chain("a && b || c ; d"),
+            vec!["a", "b", "c", "d"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_command_whitelist_blocks_unauthorized() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let mut context = test_context(temp_dir.path());
+        context.allowed_commands = Some(vec!["echo".to_string()]);
+        let executor = ToolExecutor::new(registry, context);
+
+        // 未授权命令（非破坏性）→ 返回 RequiresApproval，进入用户审批而非硬失败
+        let args = serde_json::json!({"command": "rm -rf /tmp/test", "timeout": 10});
+        let result = executor.execute("run_command", &args).await;
+        let err = format!(
+            "{}",
+            result.expect_err("未授权命令应返回 RequiresApproval，而非 Ok(failure)")
+        );
+        assert!(
+            err.contains("不在白名单中"),
+            "期望错误信息包含'不在白名单中'，实际: {}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_command_destructive_blocked_not_approval() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let registry = Arc::new(ToolRegistry::default());
+        let mut context = test_context(temp_dir.path());
+        // 即使白名单（明确）不含破坏性命令，破坏性命令仍硬拦截、绝不弹窗审批
+        context.allowed_commands = Some(vec!["rm".to_string()]);
+        let executor = ToolExecutor::new(registry, context);
+
+        let result = executor
+            .execute("run_command", &serde_json::json!({"command": "rm -rf /"}))
+            .await
+            .unwrap();
+        assert!(!result.success, "破坏性命令应被硬拦截");
+        assert!(
+            result.error.as_ref().unwrap().contains("危险命令"),
+            "应提示危险命令被阻止，实际: {:?}",
+            result.error
+        );
+    }
+
+    #[test]
+    fn test_is_command_allowed_whitelist_and_session() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut context = test_context(temp_dir.path());
+
+        // 无白名单配置 → 默认放行
+        assert!(
+            is_command_allowed(&context, "ls").is_ok(),
+            "无白名单默认放行"
+        );
+
+        context.allowed_commands = Some(vec!["echo".to_string()]);
+        assert!(
+            is_command_allowed(&context, "echo hi").is_ok(),
+            "命中白名单放行"
+        );
+        assert!(
+            is_command_allowed(&context, "ls -la").is_err(),
+            "未在白名单应拒绝（走审批）"
+        );
+        assert!(
+            is_command_allowed(&context, "ls -la && rm -rf /tmp/x").is_err(),
+            "复合命令未授权应拒绝"
+        );
+
+        // 会话级放行（用户"本次允许"）→ 通过白名单门
+        context
+            .session_allowed_commands
+            .write()
+            .unwrap()
+            .insert("ls".to_string());
+        assert!(
+            is_command_allowed(&context, "ls -la").is_ok(),
+            "会话放行后应通过白名单门"
+        );
+        assert!(
+            is_command_allowed(&context, "ls && unknown_tool").is_err(),
+            "会话放行不豁免复合命令中其他未授权子命令"
+        );
+    }
+

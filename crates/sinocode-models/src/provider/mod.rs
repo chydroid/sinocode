@@ -1,0 +1,94 @@
+// =============================================================================
+// SinoCode Models - 模型提供商抽象层
+// =============================================================================
+// 定义统一的模型提供商接口和具体实现。
+//
+// 核心 trait: ModelProvider
+// 实现:
+//   - OpenAiProvider: OpenAI API (GPT-5, GPT-5.4, o4, o4-mini)
+//   - AnthropicProvider: Anthropic API (Claude 4 Opus/Sonnet/Haiku)
+//   - LocalProvider (Phase 1): 本地模型 (Ollama, LM Studio)
+// =============================================================================
+
+use crate::error::{ModelError, ModelResult};
+use crate::types::*;
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+
+mod anthropic;
+mod bedrock;
+mod gemini;
+mod ollama_caps;
+mod openai;
+mod transport;
+mod types;
+mod util;
+mod wenxin;
+#[cfg(test)]
+mod tests;
+
+pub use anthropic::{AnthropicProvider, AnthropicSseStream};
+pub use bedrock::{BedrockProvider, BedrockSseStream};
+pub use gemini::{GeminiProvider, GeminiSseStream};
+pub use ollama_caps::{detect_ollama_capabilities, OllamaCapabilities, OllamaModelInfo};
+pub use openai::{
+    DeepSeekProvider, GroqProvider, OllamaProvider, OpenAiProvider, OpenAiSseStream,
+    OpenRouterProvider, QwenProvider, ZhipuProvider,
+};
+pub use transport::{fresh_transport_client, shared_http_client, ModelProvider};
+#[allow(unused_imports)] // 供 crate 内部（含测试）使用，非 test 构建下无引用
+pub(crate) use transport::is_transient_handshake_err;
+pub use types::{ProviderConfig, ProviderType};
+pub use wenxin::{WenxinProvider, WenxinSseStream};
+
+use transport::{
+    build_shared_client_builder, extract_sse_event, mask_url_secrets, request_with_retry,
+    BODY_READ_TIMEOUT_SECS, DEFAULT_MAX_RETRIES, SSE_MAX_BUFFER_SIZE, SSE_MAX_ITEMS_PER_POLL,
+    STREAM_TIMEOUT_SECS,
+};
+use util::*;
+
+// =============================================================================
+// 创建提供商工厂函数
+// =============================================================================
+
+/// 根据配置创建对应的模型提供商
+///
+/// 根据 ProviderType 自动选择合适的实现类。
+pub fn create_provider(config: ProviderConfig) -> ModelResult<Arc<dyn ModelProvider>> {
+    match config.provider_type {
+        ProviderType::OpenAI | ProviderType::LMStudio => Ok(Arc::new(OpenAiProvider::new(config)?)),
+        ProviderType::Anthropic => Ok(Arc::new(AnthropicProvider::new(config)?)),
+        ProviderType::DeepSeek => Ok(Arc::new(DeepSeekProvider::new(config)?)),
+        ProviderType::Qwen => Ok(Arc::new(QwenProvider::new(config)?)),
+        ProviderType::Zhipu => Ok(Arc::new(ZhipuProvider::new(config)?)),
+        ProviderType::Wenxin => Ok(Arc::new(WenxinProvider::new(config)?)),
+        ProviderType::Ollama => Ok(Arc::new(OllamaProvider::new(config)?)),
+        ProviderType::OpenRouter => Ok(Arc::new(OpenRouterProvider::new(config)?)),
+        ProviderType::Groq => Ok(Arc::new(GroqProvider::new(config)?)),
+        ProviderType::Gemini => Ok(Arc::new(GeminiProvider::new(config)?)),
+        ProviderType::Bedrock => Ok(Arc::new(BedrockProvider::new(config)?)),
+        // 新增提供商均兼容 OpenAI 格式，复用 OpenAiProvider
+        ProviderType::Mistral
+        | ProviderType::Together
+        | ProviderType::Fireworks
+        | ProviderType::Cohere
+        | ProviderType::Moonshot
+        | ProviderType::MiniMax
+        | ProviderType::Baichuan
+        | ProviderType::StepFun
+        | ProviderType::Vllm => Ok(Arc::new(OpenAiProvider::new(config)?)),
+        ProviderType::Custom(_) => {
+            // 自定义类型默认使用 OpenAI 兼容接口
+            Ok(Arc::new(OpenAiProvider::new(config)?))
+        }
+    }
+}

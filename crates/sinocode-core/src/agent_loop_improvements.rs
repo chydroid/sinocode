@@ -659,17 +659,22 @@ impl ErrorRecoveryEngine {
         let category = self.categorize_error(tool_name, error_message);
         let error_count = self.error_counts.get(tool_name).copied().unwrap_or(0);
 
+        // 指数退避：delay = 2^(attempt-1) * 1000ms。attempt 是公开入参、可传 0，
+        // 用 saturating 运算同时防下溢与乘积溢出（attempt=0 时取 2^0=1s 基准），
+        // 避免 debug panic / release 回绕导致延迟失真。
+        let retry_delay_ms =
+            (1000u64.saturating_mul(2u64.saturating_pow((attempt.saturating_sub(1)) as u32)))
+                .min(30000);
         match category {
             ErrorCategory::Retryable => ErrorRecovery {
                 category,
                 suggested_action: format!(
                     "临时错误，等待 {}ms 后重试 (第 {} 次)",
-                    (2u64.pow(attempt as u32 - 1) * 1000).min(30000),
-                    attempt
+                    retry_delay_ms, attempt
                 ),
                 should_retry: true,
                 max_retries: 3,
-                retry_delay_ms: (2u64.pow(attempt as u32 - 1) * 1000).min(30000),
+                retry_delay_ms,
                 alternatives: vec!["使用备用 Provider".to_string()],
             },
             ErrorCategory::ParameterError => ErrorRecovery {
@@ -1754,6 +1759,39 @@ mod tests {
         assert_eq!(engine.error_counts.get("test"), Some(&2));
         engine.reset_error_count("test");
         assert!(!engine.error_counts.contains_key("test"));
+    }
+
+    #[test]
+    fn test_error_recovery_retry_delay_saturates() {
+        let engine = ErrorRecoveryEngine::new();
+
+        // attempt=0 曾触发 u32 下溢（debug panic / release 回绕后 pow overflow）
+        assert_eq!(
+            engine
+                .generate_recovery("test", "connection timeout", 0)
+                .retry_delay_ms,
+            1000
+        );
+        // 正常指数增长直至 30s 上限
+        assert_eq!(
+            engine
+                .generate_recovery("test", "connection timeout", 2)
+                .retry_delay_ms,
+            2000
+        );
+        assert_eq!(
+            engine
+                .generate_recovery("test", "connection timeout", 6)
+                .retry_delay_ms,
+            30000
+        );
+        // 极端 attempt 下乘积也必须饱和，不能 panic 或回绕出小延迟
+        assert_eq!(
+            engine
+                .generate_recovery("test", "connection timeout", usize::MAX)
+                .retry_delay_ms,
+            30000
+        );
     }
 
     #[test]

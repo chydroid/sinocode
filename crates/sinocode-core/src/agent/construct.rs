@@ -1,0 +1,774 @@
+// =============================================================================
+// SinoCode Core - Agent Loop: 构造与访问器
+// =============================================================================
+
+use super::*;
+
+impl AgentLoop {
+    /// 创建新的 Agent Loop 实例
+    ///
+    /// Agent 初始状态为 `Idle`，等待用户输入。
+    ///
+    /// # 参数
+    /// - `config`: Agent 配置
+    /// - `provider`: 模型提供商（通过 Arc 共享）
+    /// - `executor`: 工具执行器（通过 Arc 共享）
+    pub fn new(
+        config: AgentLoopConfig,
+        provider: Arc<dyn ModelProvider>,
+        executor: Arc<ToolExecutor>,
+    ) -> Self {
+        let budget = TokenBudget::for_model(provider.context_window());
+        let mut context = ContextManager::new(budget, config.compaction_threshold);
+
+        // 注入工具使用指南（Pi 式 promptSnippet + promptGuidelines 汇总）
+        // Tier1 静态前缀的一部分，会话期间不变
+        //
+        // v1.0.440：同时拼上「延迟工具索引」。低频工具（script / 联网 / 会话历史 /
+        // 子代理 / 截断恢复）的 schema 不再每轮携带，只在索引里留「名字 + 一句话用途」；
+        // 模型需要时按名字直接调用，executor 当场装载并立即执行。
+        // 索引本身字节确定，与指南段一起构成稳定的 Tier1 缓存前缀。
+        //
+        // v1.0.477（方案 A）：再拼上「MCP 服务器按需清单」（只列服务器名 + search_tools
+        // 用法），MCP 工具 schema 不进每轮上下文。本段字节与展开状态无关，
+        // 不破坏前缀缓存。
+        {
+            let tools_section = Self::compose_tools_prompt_section(executor.as_ref());
+            if !tools_section.is_empty() {
+                context
+                    .builder_mut()
+                    .set_tools_prompt_section(tools_section);
+            }
+        }
+
+        // 创建事件 channel，缓冲区大小 1024
+        // （thinking 限流后事件量大幅下降，1024 提供充足余量避免瞬时洪泛阻塞）
+        let (event_tx, event_rx) = mpsc::channel(1024);
+
+        // 创建审批 channel，缓冲区大小 16
+        let (approval_tx, approval_rx) = mpsc::channel(16);
+
+        // 创建 ask_user 用户输入 channel，缓冲区大小 4
+        let (user_input_tx, user_input_rx) = mpsc::channel(4);
+
+        // 从工具注册表导出对 LLM 可见的工具定义（过滤掉 hidden_from_llm 的废弃工具）
+        let tools = executor
+            .registry()
+            .visible_to_llm()
+            .into_iter()
+            .map(|t| tool_to_definition(&t))
+            .collect();
+
+        // 将 event_tx 包装为 output_callback 设置到 ToolExecutor 的上下文中
+        // 这样 run_command 在流式模式下可以通过回调发送 CommandOutput 事件
+        let event_tx_for_callback = event_tx.clone();
+        #[allow(clippy::type_complexity)]
+        let output_callback: Arc<dyn Fn(&str, &str) + Send + Sync> =
+            Arc::new(move |stream_type, line| {
+                // Bug L3 修复：CommandOutput 是流式输出，丢失时记录 debug 级日志即可
+                // （channel 满或关闭时丢弃单条输出不影响功能正确性）
+                if let Err(e) = event_tx_for_callback.try_send(AgentStreamEvent::CommandOutput {
+                    stream_type: stream_type.to_string(),
+                    line: line.to_string(),
+                }) {
+                    tracing::debug!(
+                        "发送 CommandOutput 事件失败（channel 可能已满或关闭）: {}",
+                        e
+                    );
+                }
+            });
+
+        // 修复：将 output_callback 设置到 ToolExecutor 的上下文中
+        // 此前使用 Arc::get_mut，当 Arc 引用计数 > 1（如 SubagentManager 持有同一 Arc）时
+        // 静默失败，导致命令流式输出不可用。改为使用 Arc<RwLock> 内部可变性，
+        // 通过 write() 设置回调，无论引用计数多少都能成功。
+        {
+            let executor_ref = executor.as_ref();
+            let mut cb_guard = executor_ref
+                .context()
+                .output_callback
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *cb_guard = Some(output_callback);
+        }
+
+        // M6: 使用 ToolExecutor context 中的 cancellation_token，使 AgentLoop 和工具执行层共享同一取消状态
+        // CancellationToken 内部使用 Arc，clone 共享同一取消状态，
+        // 工具执行期间可通过 context.cancellation_token.is_cancelled() 检查取消信号。
+        let cancellation_token = executor.context().cancellation_token.clone();
+
+        info!("Agent Loop 初始化完成，配置: {:?}", config);
+
+        // 异步任务内部进度回报通道（并行子代理：批内谁先完成谁先回报）
+        let (async_progress_tx, async_progress_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::async_tool::AsyncProgressMsg>();
+
+        let extended_thinking = config.extended_thinking.clone();
+
+        // 若配置了 goal_judge_model，创建 Goal Gate 的 LLM Judge 评估器
+        let goal_evaluator = if let Some(ref judge_model) = config.goal_judge_model {
+            info!("已启用 Goal Gate LLM Judge（模型: {}）", judge_model);
+            Some(GoalEvaluator::new())
+        } else {
+            None
+        };
+
+        Self {
+            state: AgentLoopState {
+                state: AgentState::Idle,
+                iteration: 0,
+                previous_state: None,
+                error_message: None,
+                waiting_for_user: true,
+                consecutive_compactions: 0,
+                compaction_tolerance_remaining: 0,
+                compaction_no_reduction: false,
+                recent_tool_signatures: VecDeque::new(),
+                loop_detection_threshold: 3,
+                failed_approaches: Vec::new(),
+                loop_detection_count: 0,
+                consecutive_tool_failures: 0,
+                consecutive_failed_key: None,
+                consecutive_failed_count: 0,
+                consecutive_timeouts: 0,
+                max_iterations_nudge_injected: false,
+                invalid_output_continuation_count: 0,
+                circuit_breaker: CircuitBreaker::new(
+                    config.circuit_breaker_config.clone().unwrap_or_default(),
+                ),
+                hook_manager: None,
+                task_steps: Vec::new(),
+                task_current: 0,
+                task_step_statuses: Vec::new(),
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+                total_cost_usd: 0.0,
+                tool_call_count: 0,
+                per_tool_token_stats: HashMap::new(),
+                think_only_retries: 0,
+                invalid_retries: 0,
+                text_tool_call_retries: 0,
+                failed_retries: 0,
+                all_invalid_tool_runs: 0,
+                goal_gate_react_count: 0,
+                task_retry_count: 0,
+                task_gate_react_count: 0,
+                text_loop_recovery_count: 0,
+                text_ngram_recovery_count: 0,
+                js_leak_recovery_count: 0,
+                output_anomaly_recovery_count: 0,
+                agent_mode: AgentMode::Build,
+                context_limit_retries: 0,
+                current_boundary_turns: 0,
+                completed_boundary_request_counts: Vec::new(),
+                pending_boundary: None,
+                last_todos_json: None,
+                plan_boundary_compaction_count: 0,
+                token_anchor: None,
+            },
+            config,
+            provider,
+            router: None,
+            executor,
+            context,
+            tool_intent_log: None,
+            checkpoint_callback: None,
+            subagent_manager: None,
+            mcp_clients: None,
+            prompt_cache: Some(PromptCache::with_default_dir(100)),
+            event_tx,
+            event_rx: Some(event_rx),
+            messages: Vec::new(),
+            initial_images: Vec::new(),
+            tools,
+            last_inference_content: None,
+            last_inference_tool_calls: None,
+            last_inference_usage: None,
+            last_inference_model: None,
+            last_iteration_model: None,
+            last_failover_notice: None,
+            model_recovery_attempted: false,
+            model_recovery_original_model: None,
+            last_finish_reason: None,
+            last_inference_had_thinking: false,
+            consecutive_tool_calls: std::collections::HashMap::new(),
+            last_inference_reasoning: None,
+            last_user_input: None,
+            task_goal: String::new(),
+            extended_thinking,
+            memory: None,
+            pending_tool_calls: Vec::new(),
+            pending_rejected_ids: HashSet::new(),
+            pending_permission_denied: Vec::new(),
+            pending_doom_loop: false,
+            temp_approved_tools: HashSet::new(),
+            approval_tx: Some(approval_tx),
+            approval_rx: Some(approval_rx),
+            user_input_tx: Some(user_input_tx),
+            user_input_rx: Some(user_input_rx),
+            pending_user_input: None,
+            project_root: PathBuf::from("."),
+            planned_steps: Vec::new(),
+            session_log: None,
+            stream_rules: crate::stream_rules::StreamRuleEngine::new(),
+            task_tree: crate::task_tree::TaskTree::new(),
+            stop_reminder_injected: false,
+            digest_echo_retry_used: false,
+            parallel_hint_applicable: false,
+            parallel_hints_sent: 0,
+            readonly_calls_without_parallel: 0,
+            parallel_dispatched: false,
+            task_mutation_observed: false,
+            session_created_at: chrono::Utc::now(),
+            override_model: None,
+            persistent_memory: None,
+            on_demand_hub: None,
+            memory_auto_capture: true,
+            memory_recall_budget: 1500,
+            turn_had_tool_call: false,
+            strong_summary_gate_blocks: 0,
+            memory_checkpoint: None,
+            cancellation_token,
+            session_id: None,
+            watched_backgrounds: std::collections::HashSet::new(),
+            goal_evaluator,
+            mcp_watchdog_handles: Vec::new(),
+            async_tools: crate::async_tool::AsyncToolRegistry::new(),
+            async_nudges: Vec::new(),
+            async_progress_tx: Some(async_progress_tx),
+            async_progress_rx: Some(async_progress_rx),
+            sandbox_guard: None,
+            locked_tools: None,
+            mcp_late_register_resolved: false,
+            cache_tracker: crate::cache_tracker::CacheTracker::new(),
+            context_snapshot_store: None,
+            last_system_build: None,
+            last_tier1_hash: 0,
+            last_deferred_generation: 0,
+            turn_result_fingerprints: std::collections::HashMap::new(),
+            turn_executed_calls: std::collections::HashMap::new(),
+            poll_repeat_state: std::collections::HashMap::new(),
+            write_failure_records: std::collections::HashMap::new(),
+            write_success_records: std::collections::HashMap::new(),
+        }
+    }
+
+    /// 获取取消令牌的引用（可 clone 以在外部触发取消）
+    ///
+    /// 外部调用方可在 spawn agent task 之前 clone 此令牌，
+    /// 在需要取消时调用 `token.cancel()`，WaitingApproval 会通过
+    /// `tokio::select!` 响应取消信号，优雅退出而非依赖 task abort。
+    pub fn cancellation_token(&self) -> &tokio_util::sync::CancellationToken {
+        &self.cancellation_token
+    }
+
+    /// 创建子代理用的 cancellation_token（Bug H3 修复）
+    ///
+    /// 此前子代理 SubagentConfig 直接 `CancellationToken::new()` 创建独立令牌，
+    /// 父 agent 调用 `cancel()` 无法传播到子代理，导致 Ctrl+C 后子代理仍继续运行。
+    /// 改为 `child_token()` 后，父 token 取消会自动级联到所有子 token。
+    pub fn child_cancellation_token(&self) -> tokio_util::sync::CancellationToken {
+        self.cancellation_token.child_token()
+    }
+
+    /// 设置当前会话 ID（借鉴 jcode `turn_cancel_registry`）
+    ///
+    /// 设置后，`run` 方法会在主循环开始时注册 turn 的取消令牌到
+    /// `TurnCancelRegistry`，使外部可通过 `cancel_session(session_id)`
+    /// 即时取消飞行中的推理，无需获取 agent 锁。
+    ///
+    /// 应在 `run` 之前调用。会话结束时调用 `forget_session` 清理注册项。
+    pub fn set_session_id(&mut self, session_id: impl Into<String>) {
+        self.session_id = Some(session_id.into());
+    }
+
+    /// 获取当前状态
+    pub fn state(&self) -> AgentState {
+        self.state.state
+    }
+
+    /// 获取最近一次推理使用的模型名称
+    pub fn last_inference_model(&self) -> Option<&str> {
+        self.last_inference_model.as_deref()
+    }
+
+    /// 获取完整的 AgentLoopState（用于持久化）
+    ///
+    /// 返回状态的克隆，包含迭代次数、连续超时计数等运行时信息。
+    /// M5 修复：circuit_breaker 现在参与序列化，随会话持久化。
+    /// hook_manager 仍不参与序列化（#[serde(skip)]）。
+    pub fn loop_state(&self) -> AgentLoopState {
+        AgentLoopState {
+            state: self.state.state,
+            iteration: self.state.iteration,
+            previous_state: self.state.previous_state,
+            error_message: self.state.error_message.clone(),
+            waiting_for_user: self.state.waiting_for_user,
+            consecutive_compactions: self.state.consecutive_compactions,
+            recent_tool_signatures: self.state.recent_tool_signatures.clone(),
+            loop_detection_threshold: self.state.loop_detection_threshold,
+            failed_approaches: self.state.failed_approaches.clone(),
+            loop_detection_count: self.state.loop_detection_count,
+            consecutive_tool_failures: self.state.consecutive_tool_failures,
+            consecutive_failed_key: self.state.consecutive_failed_key.clone(),
+            consecutive_failed_count: self.state.consecutive_failed_count,
+            consecutive_timeouts: self.state.consecutive_timeouts,
+            max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
+            invalid_output_continuation_count: self.state.invalid_output_continuation_count,
+            // M5: 导出当前 circuit_breaker 实例（参与序列化，重启后恢复熔断状态）
+            circuit_breaker: self.state.circuit_breaker.clone(),
+            hook_manager: None,
+            task_steps: self.state.task_steps.clone(),
+            task_current: self.state.task_current,
+            task_step_statuses: self.state.task_step_statuses.clone(),
+            total_input_tokens: self.state.total_input_tokens,
+            total_output_tokens: self.state.total_output_tokens,
+            total_cost_usd: self.state.total_cost_usd,
+            tool_call_count: self.state.tool_call_count,
+            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
+            think_only_retries: self.state.think_only_retries,
+            invalid_retries: self.state.invalid_retries,
+            text_tool_call_retries: self.state.text_tool_call_retries,
+            failed_retries: self.state.failed_retries,
+            all_invalid_tool_runs: self.state.all_invalid_tool_runs,
+            goal_gate_react_count: self.state.goal_gate_react_count,
+            task_retry_count: self.state.task_retry_count,
+            task_gate_react_count: self.state.task_gate_react_count,
+            text_loop_recovery_count: self.state.text_loop_recovery_count,
+            text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+            js_leak_recovery_count: self.state.js_leak_recovery_count,
+            output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
+            agent_mode: self.state.agent_mode,
+            context_limit_retries: self.state.context_limit_retries,
+            current_boundary_turns: self.state.current_boundary_turns,
+            completed_boundary_request_counts: self.state.completed_boundary_request_counts.clone(),
+            pending_boundary: self.state.pending_boundary,
+            last_todos_json: self.state.last_todos_json.clone(),
+            plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
+            compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
+            compaction_no_reduction: self.state.compaction_no_reduction,
+            token_anchor: self.state.token_anchor.clone(),
+        }
+    }
+
+    /// 从持久化的 AgentLoopState 恢复运行时状态
+    ///
+    /// 用于会话恢复时还原迭代次数、连续超时计数等。
+    /// M5 修复：circuit_breaker 现在从持久化恢复（saved.circuit_breaker），
+    /// 重启后保持熔断状态，避免已熔断的下游被冲击。
+    /// hook_manager 仍保持当前运行时值（不参与序列化）。
+    pub fn restore_loop_state(&mut self, saved: AgentLoopState) {
+        // hook_manager 不参与序列化，保留当前运行时值
+        let hook_manager = self.state.hook_manager.clone();
+
+        // R13-F5: 崩溃恢复时，将非终态的中间状态归一化为 Idle，
+        // 避免恢复后处于 Inferring/Executing/Compacting 等中间状态但底层
+        // provider/stream/tool 执行上下文已丢失，导致下一次 run() 空转或 panic。
+        let restored_state = match saved.state {
+            AgentState::Idle | AgentState::Error | AgentState::WaitingApproval => saved.state,
+            _ => {
+                warn!(
+                    "崩溃恢复：将中间状态 {:?} 归一化为 Idle，避免状态机错乱",
+                    saved.state
+                );
+                AgentState::Idle
+            }
+        };
+
+        self.state = AgentLoopState {
+            state: restored_state,
+            iteration: saved.iteration,
+            previous_state: saved.previous_state,
+            error_message: saved.error_message,
+            waiting_for_user: saved.waiting_for_user,
+            consecutive_compactions: saved.consecutive_compactions,
+            recent_tool_signatures: saved.recent_tool_signatures,
+            loop_detection_threshold: saved.loop_detection_threshold,
+            failed_approaches: saved.failed_approaches,
+            loop_detection_count: saved.loop_detection_count,
+            consecutive_tool_failures: saved.consecutive_tool_failures,
+            consecutive_failed_key: saved.consecutive_failed_key,
+            consecutive_failed_count: saved.consecutive_failed_count,
+            consecutive_timeouts: saved.consecutive_timeouts,
+            max_iterations_nudge_injected: saved.max_iterations_nudge_injected,
+            invalid_output_continuation_count: saved.invalid_output_continuation_count,
+            // M5: 从持久化恢复 circuit_breaker（保持熔断状态）
+            circuit_breaker: saved.circuit_breaker,
+            hook_manager,
+            task_steps: saved.task_steps,
+            task_current: saved.task_current,
+            task_step_statuses: saved.task_step_statuses,
+            total_input_tokens: saved.total_input_tokens,
+            total_output_tokens: saved.total_output_tokens,
+            total_cost_usd: saved.total_cost_usd,
+            tool_call_count: saved.tool_call_count,
+            per_tool_token_stats: saved.per_tool_token_stats,
+            think_only_retries: saved.think_only_retries,
+            invalid_retries: saved.invalid_retries,
+            text_tool_call_retries: saved.text_tool_call_retries,
+            failed_retries: saved.failed_retries,
+            all_invalid_tool_runs: saved.all_invalid_tool_runs,
+            goal_gate_react_count: saved.goal_gate_react_count,
+            task_retry_count: saved.task_retry_count,
+            task_gate_react_count: saved.task_gate_react_count,
+            text_loop_recovery_count: saved.text_loop_recovery_count,
+            text_ngram_recovery_count: saved.text_ngram_recovery_count,
+            js_leak_recovery_count: saved.js_leak_recovery_count,
+            output_anomaly_recovery_count: saved.output_anomaly_recovery_count,
+            agent_mode: saved.agent_mode,
+            context_limit_retries: saved.context_limit_retries,
+            current_boundary_turns: saved.current_boundary_turns,
+            completed_boundary_request_counts: saved.completed_boundary_request_counts.clone(),
+            pending_boundary: None,
+            last_todos_json: None,
+            plan_boundary_compaction_count: saved.plan_boundary_compaction_count,
+            compaction_tolerance_remaining: saved.compaction_tolerance_remaining,
+            compaction_no_reduction: saved.compaction_no_reduction,
+            // v1.0.414：锚点为进程内瞬态（#[serde(skip)]），恢复后首轮无锚点，
+            // 走全量词法估算，下一次成功推理即重新建立
+            token_anchor: None,
+        };
+        info!(
+            "已恢复 Agent Loop 状态: 迭代={}, 连续超时={}, 状态={:?}",
+            self.state.iteration, self.state.consecutive_timeouts, self.state.state
+        );
+    }
+
+    /// 获取当前迭代次数
+    pub fn iteration(&self) -> usize {
+        self.state.iteration
+    }
+
+    /// 获取配置引用
+    pub fn config(&self) -> &AgentLoopConfig {
+        &self.config
+    }
+
+    /// 获取错误信息
+    pub fn error_message(&self) -> Option<&str> {
+        self.state.error_message.as_deref()
+    }
+
+    /// 是否等待用户输入
+    pub fn is_waiting_for_user(&self) -> bool {
+        self.state.waiting_for_user
+    }
+
+    /// 获取事件接收器
+    ///
+    /// 调用此方法会取出内部的事件接收器，后续调用将返回 None。
+    /// 外部消费者通过此接收器获取 Agent 的流式事件。
+    pub fn subscribe(&mut self) -> Option<mpsc::Receiver<AgentStreamEvent>> {
+        self.event_rx.take()
+    }
+
+    /// 获取对话历史引用
+    pub fn messages(&self) -> &[ChatMessage] {
+        &self.messages
+    }
+
+    /// 设置初始消息列表（用于会话恢复）
+    ///
+    /// 恢复会话后，将之前保存的对话历史同步到 AgentLoop，
+    /// 使 AgentLoop 拥有完整的上下文，避免降级为简化循环。
+    pub fn set_messages(&mut self, messages: Vec<ChatMessage>) {
+        self.messages = messages;
+        // v1.0.414：会话恢复整体替换历史，旧 usage 锚点不再可信
+        self.invalidate_token_anchor();
+    }
+
+    /// 获取上下文管理器引用
+    pub fn context(&self) -> &ContextManager {
+        &self.context
+    }
+
+    /// 创建上下文快照（用于持久化）
+    ///
+    /// 当软件关闭时调用，保存当前会话的上下文状态，
+    /// 包括压缩摘要、分层摘要树、压缩次数等关键信息。
+    pub fn create_context_snapshot(&self) -> crate::context::ContextSnapshot {
+        crate::context::ContextSnapshot::from_manager(&self.context)
+    }
+
+    /// 从快照恢复上下文状态
+    ///
+    /// 当软件重新打开时调用，从保存的快照中恢复上下文状态，
+    /// 确保上下文压缩信息不会丢失。
+    pub fn restore_from_context_snapshot(&mut self, snapshot: &crate::context::ContextSnapshot) {
+        snapshot.apply_to(&mut self.context);
+        info!(
+            "Agent Loop 已从快照恢复上下文状态: compaction_count={}, summary_hierarchy_len={}",
+            self.context.compaction_count(),
+            self.context.summary_hierarchy_len()
+        );
+    }
+
+    /// 设置模型路由器
+    ///
+    /// 设置后，Agent Loop 在推理时会优先使用路由器选择模型。
+    /// 如果路由器未设置或路由失败，则回退到默认的 provider。
+    pub fn set_router(&mut self, router: ModelRouter) {
+        info!(
+            "Agent Loop 已设置模型路由器，注册 {} 个提供商",
+            router.provider_count()
+        );
+        self.router = Some(router);
+    }
+
+    /// 获取路由器引用（如果存在）
+    pub fn router(&self) -> Option<&ModelRouter> {
+        self.router.as_ref()
+    }
+
+    /// 构建故障转移用户提示（三b：故障切换可见）。
+    ///
+    /// 当路由发生模型回退时，用 `ProviderFailoverPrompt` 生成带预估 token
+    /// 成本的中文提示，让用户对"静默切换"的 token 消耗有感知。预估 token 数
+    /// 基于即将重发的用户输入字符数换算（见 `estimate_tokens_from_chars`）。
+    pub(super) fn failover_user_notice(
+        route_info: &sinocode_models::router::RouteInfo,
+        user_input: &str,
+    ) -> String {
+        let estimated_chars = user_input.chars().count() as u64;
+        let prompt = sinocode_models::failover::ProviderFailoverPrompt::new(
+            route_info.original_model.clone(),
+            route_info.actual_model.clone(),
+            route_info.fallback_reason.clone(),
+            estimated_chars,
+        );
+        format!("🔄 {}", prompt.to_user_notice())
+    }
+
+    /// v1.0.325：任务执行过程中模型发生切换时，向用户发送明确通知——
+    /// 包含切换前模型、切换后模型与本地当前时间（如手动改选、故障回退生效后的新一轮）。
+    /// 仅在与「上一轮迭代所用模型」不同且非首轮时通知，避免每次推理都刷屏。
+    pub(super) async fn notify_model_switch(&mut self, current_model: &str) {
+        if let Some(prev) = self.last_iteration_model.as_deref() {
+            if prev != current_model {
+                let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Warning(format!(
+                        "🕒 {} 模型已切换：{} → {}",
+                        now, prev, current_model
+                    )))
+                    .await;
+            }
+        }
+        self.last_iteration_model = Some(current_model.to_string());
+    }
+
+    /// 判断错误是否为认证/凭证类错误（API Key 无效、过期、余额不足等）。
+    ///
+    /// 此类错误重试同一模型毫无意义（同样的坏 Key 会再次失败），
+    /// 应切换到能提供有效 Key 的备用提供商/模型（see try_model_recovery）。
+    pub(super) fn is_auth_error(&self, msg: &str) -> bool {
+        let m = msg.to_lowercase();
+        m.contains("authorization")
+            || msg.contains("401")
+            || msg.contains("认证")
+            || msg.contains("鉴权")
+            || m.contains("api key")
+            || msg.contains("apikey")
+            || m.contains("unauthorized")
+            || m.contains("authentication")
+            || msg.contains("凭证")
+            || msg.contains("余额")
+            || (m.contains("invalid") && m.contains("key"))
+            || m.contains("insufficient balance")
+    }
+
+    /// 尝试因模型病态（超时/循环/认证失败等原因）进行模型恢复
+    ///
+    /// 当模型长时间无正文输出时（仅思考/工具调用），或单次推理直接抛错
+    /// （如 API Key 认证失败），此方法尝试：
+    /// 1. 获取当前使用的模型
+    /// 2. 从路由器配置中找到备选模型（simple ↔ complex）
+    /// 3. 如果备选模型可用且不同，强制切换到备选模型
+    /// 4. 重置超时计数器，继续执行
+    ///
+    /// # 返回
+    /// - `true`: 已成功切换模型，应重置计数器并继续循环
+    /// - `false`: 无法恢复（已尝试过或无备选模型），应停止任务
+    pub(super) async fn try_model_recovery(&mut self, reason: &str) -> bool {
+        if self.model_recovery_attempted {
+            return false;
+        }
+
+        let current_model = self
+            .last_inference_model
+            .clone()
+            .unwrap_or_else(|| self.model_name().to_string());
+        let current_str = current_model.as_str();
+
+        // 确定备选模型（只读借用）
+        let alternative = {
+            let router = match self.router.as_ref() {
+                Some(r) => r,
+                None => return false,
+            };
+            let config = router.router_config();
+            let simple = config.simple_model.as_str();
+            let complex = config.complex_model.as_str();
+
+            // 当前是 simple 模型 → 切换到 complex
+            if current_str == simple && !complex.is_empty() && complex != current_str {
+                Some(complex.to_string())
+            // 当前是 complex 模型 → 切换到 simple
+            } else if current_str == complex && !simple.is_empty() && simple != current_str {
+                Some(simple.to_string())
+            // 当前是 medium 或其他 → 优先尝试 complex
+            } else if !complex.is_empty() && complex != current_str {
+                Some(complex.to_string())
+            // 最后尝试 simple
+            } else if !simple.is_empty() && simple != current_str {
+                Some(simple.to_string())
+            } else {
+                None
+            }
+        };
+
+        let alt_model = match alternative {
+            Some(m) if m != current_model => m,
+            _ => return false,
+        };
+
+        // 记录原始模型并切换
+        self.model_recovery_original_model = Some(current_model.clone());
+        self.model_recovery_attempted = true;
+
+        if let Some(ref mut router) = self.router {
+            router.set_user_override(Some(alt_model.clone()));
+        }
+
+        warn!(
+            "模型恢复: 因{}，将模型从 {} 切换到 {}",
+            reason, current_model, alt_model
+        );
+
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::Warning(format!(
+                "🔄 检测到模型 {} 出现异常（{}），自动切换到 {} 继续执行...",
+                current_model, reason, alt_model
+            )))
+            .await;
+
+        true
+    }
+
+    /// 获取模型提供商的 Arc 引用（用于会话分支）
+    pub fn provider(&self) -> Arc<dyn ModelProvider> {
+        self.provider.clone()
+    }
+
+    /// 获取工具执行器的 Arc 引用（用于会话分支）
+    pub fn executor(&self) -> Arc<ToolExecutor> {
+        self.executor.clone()
+    }
+
+    /// 设置检查点管理器
+    ///
+    /// 设置后，Agent Loop 在执行文件修改工具前会自动创建检查点。
+    /// 同时将 CheckpointCallback 设置到 ToolExecutor 的上下文中，
+    /// 使 ToolExecutor 在写操作前也能自动创建检查点。
+    pub fn set_checkpoint_manager(&mut self, manager: CheckpointManager) {
+        info!(
+            "Agent Loop 已设置检查点管理器，已有检查点: {}",
+            manager.checkpoint_count()
+        );
+
+        // 创建 CheckpointCallback 包装器并设置到 ToolExecutor 的上下文中
+        let callback = Arc::new(crate::checkpoint::CheckpointCallbackWrapper::new(manager));
+        self.set_checkpoint_callback(callback);
+    }
+
+    /// 设置共享的检查点回调（允许外部持有同一 Arc 以便 GUI 等上层访问）
+    ///
+    /// 与 `set_checkpoint_manager` 不同，此方法接受外部已创建的 `Arc<CheckpointCallbackWrapper>`，
+    /// 使得调用方（如 GUI 的 AppState）可以持有同一引用，在 Agent 运行结束后仍能访问检查点。
+    pub fn set_checkpoint_callback(
+        &mut self,
+        callback: Arc<crate::checkpoint::CheckpointCallbackWrapper>,
+    ) {
+        // 修复：使用 Arc<RwLock> 内部可变性设置回调，避免 Arc::get_mut 静默失败。
+        // 此前当 ToolExecutor 的 Arc 引用计数 > 1 时，checkpoint_callback 无法设置，
+        // 导致文件编辑检查点功能静默失效。
+        {
+            let executor_ref = self.executor.as_ref();
+            let mut cb_guard = executor_ref
+                .context()
+                .checkpoint_callback
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *cb_guard = Some(callback.clone());
+        }
+
+        // 保存回调引用以便 rewind 等操作
+        self.checkpoint_callback = Some(callback);
+    }
+
+    /// 获取检查点回调的 Arc 引用（用于外部共享访问）
+    ///
+    /// 返回 `Option<Arc<CheckpointCallbackWrapper>>`，调用方可持有该 Arc
+    /// 在 Agent 运行结束后继续访问检查点（如列出、对比、回滚）。
+    pub fn checkpoint_callback_arc(
+        &self,
+    ) -> Option<Arc<crate::checkpoint::CheckpointCallbackWrapper>> {
+        self.checkpoint_callback.clone()
+    }
+
+    /// 获取检查点管理器引用（如果存在）
+    ///
+    /// CheckpointManager 内部已使用 Mutex 保护可变状态，返回 Arc 后可直接调用其方法。
+    pub fn checkpoint_manager(&self) -> Option<Arc<CheckpointManager>> {
+        self.checkpoint_callback
+            .as_ref()
+            .map(|callback| callback.manager())
+    }
+
+    /// 获取检查点数量（同步方法）
+    pub fn checkpoint_count(&self) -> usize {
+        self.checkpoint_callback
+            .as_ref()
+            .map(|cb| cb.checkpoint_count())
+            .unwrap_or(0)
+    }
+
+    /// 获取检查点列表快照（同步方法）
+    pub fn list_checkpoints_snapshot(&self) -> Vec<crate::checkpoint::CheckpointMeta> {
+        self.checkpoint_callback
+            .as_ref()
+            .map(|cb| cb.list_checkpoints_snapshot())
+            .unwrap_or_default()
+    }
+
+    /// 获取检查点回调引用（如果存在）
+    pub fn checkpoint_callback(
+        &self,
+    ) -> Option<&Arc<crate::checkpoint::CheckpointCallbackWrapper>> {
+        self.checkpoint_callback.as_ref()
+    }
+
+    /// 设置子代理管理器
+    ///
+    /// 设置后，Agent Loop 可以通过 Task 工具启动子代理执行任务。
+    pub fn set_subagent_manager(&mut self, manager: Arc<SubagentManager>) {
+        info!("Agent Loop 已设置子代理管理器");
+        self.subagent_manager = Some(manager);
+    }
+
+    /// 获取子代理管理器引用（如果存在）
+    pub fn subagent_manager(&self) -> Option<&Arc<SubagentManager>> {
+        self.subagent_manager.as_ref()
+    }
+
+    /// 设置 Hook 管理器
+    ///
+    /// 设置后，Agent Loop 会在关键生命周期点（用户提交、工具执行前后、压缩前）
+    /// 触发对应的 Hooks。
+    pub fn set_hook_manager(&mut self, manager: Arc<tokio::sync::RwLock<HookManager>>) {
+        info!("Agent Loop 已设置 Hook 管理器");
+        self.state.hook_manager = Some(manager);
+    }
+}

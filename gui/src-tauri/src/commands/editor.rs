@@ -1,0 +1,673 @@
+// =============================================================================
+// Tauri Commands - 内联补全 / 内联编辑 / 诊断 / 查找替换 / 格式化
+// =============================================================================
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use sinocode_models::types::{ChatMessage as ModelChatMessage, ChatRequest};
+
+use crate::commands::fs::grep_content;
+use crate::commands::mcp::resolve_command_path;
+use crate::commands::util::{get_project_root, validate_path_within_root};
+use crate::dto::*;
+use crate::{decode_file_content, decode_terminal_output, AppState};
+
+/// 内联代码补全
+#[tauri::command]
+pub(crate) async fn inline_completion(
+    state: tauri::State<'_, Arc<AppState>>,
+    request: InlineCompletionRequest,
+) -> Result<InlineCompletionResponse, String> {
+    let router = state.router.read().await;
+    if router.provider_count() == 0 {
+        return Err("未配置模型提供商".to_string());
+    }
+
+    let context_lines = request.context_lines.unwrap_or(20);
+    let language = request.language.as_deref().unwrap_or("代码");
+
+    // 根据光标位置截取上下文
+    let lines: Vec<&str> = request.content.lines().collect();
+    let cursor_line = request.cursor_line.min(lines.len().saturating_sub(1));
+    let start_line = cursor_line.saturating_sub(context_lines / 2);
+    let end_line = (cursor_line + context_lines / 2).min(lines.len());
+    let context = lines[start_line..end_line].join("\n");
+
+    let prompt = format!(
+        "你是一名 {} 编程助手。请根据以下光标位置的上下文，只给出接下来要补全的代码片段，不要解释，不要重复已有内容。\n\n文件: {}\n上下文:\n{}{}\n\n光标位于第 {} 行第 {} 列。请只输出补全代码:",
+        language,
+        request.file_path,
+        context,
+        "",
+        request.cursor_line + 1,
+        request.cursor_column + 1
+    );
+
+    let chat_request = ChatRequest::new("default", vec![ModelChatMessage::user(&prompt)])
+        .with_max_tokens(256)
+        .with_temperature(0.2);
+
+    let start = std::time::Instant::now();
+
+    // P2-盲区六：优先使用快速模型（Groq > DeepSeek > Ollama），降低补全延迟
+    // Groq 推理延迟 ~200ms，DeepSeek ~500ms，Ollama 本地 ~100ms
+    let fast_priority = [
+        sinocode_models::ProviderType::Groq,
+        sinocode_models::ProviderType::DeepSeek,
+        sinocode_models::ProviderType::Ollama,
+    ];
+
+    for ptype in &fast_priority {
+        for name in router.list_providers() {
+            if let Some(provider) = router.get_provider(name) {
+                if provider.provider_type() == *ptype {
+                    if let Some(models) = router.list_models(name) {
+                        if let Some(first_model) = models.first() {
+                            let mut req = chat_request.clone();
+                            req.model = first_model.clone();
+                            tracing::info!("内联补全使用快速模型: {} / {}", name, first_model);
+                            match provider.chat(req).await {
+                                Ok(response) => {
+                                    let completion = response
+                                        .choices
+                                        .first()
+                                        .map(|c| c.message.content.as_text())
+                                        .unwrap_or_default();
+                                    let completion = clean_completion(&completion, language);
+                                    return Ok(InlineCompletionResponse {
+                                        completion,
+                                        confidence: 0.85,
+                                        model: response.model,
+                                        latency_ms: start.elapsed().as_millis() as u64,
+                                    });
+                                }
+                                Err(e) => {
+                                    tracing::warn!("快速补全模型 {} 失败，尝试下一个: {}", name, e);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 回退到默认路由（使用主模型）
+    tracing::info!("内联补全回退到默认路由");
+    match router.route_and_chat(&prompt, chat_request).await {
+        Ok(response) => {
+            let completion = response
+                .choices
+                .first()
+                .map(|c| c.message.content.as_text())
+                .unwrap_or_default();
+            let completion = clean_completion(&completion, language);
+            Ok(InlineCompletionResponse {
+                completion,
+                confidence: 0.85,
+                model: response.model,
+                latency_ms: start.elapsed().as_millis() as u64,
+            })
+        }
+        Err(e) => Err(format!("补全失败: {}", e)),
+    }
+}
+
+/// 清理模型返回的补全文本：去除代码块标记和语言前缀
+pub(crate) fn clean_completion(completion: &str, language: &str) -> String {
+    completion
+        .trim_start_matches("```")
+        .trim_start_matches(&format!("{}\n", language))
+        .trim_start_matches("plaintext\n")
+        .trim_end_matches("```")
+        .trim()
+        .to_string()
+}
+
+/// 内联 AI 编辑（Ctrl+K）
+///
+/// 根据自然语言指令修改选中的代码片段，返回修改后的完整代码。
+/// 使用单次模型调用，不走完整 agent loop，避免副作用。
+#[tauri::command]
+pub(crate) async fn inline_edit(
+    state: tauri::State<'_, Arc<AppState>>,
+    request: InlineEditRequest,
+) -> Result<String, String> {
+    let router = state.router.read().await;
+    if router.provider_count() == 0 {
+        return Err("未配置模型提供商".to_string());
+    }
+
+    let language = request
+        .language
+        .as_deref()
+        .map(|l| l.to_string())
+        .unwrap_or_else(|| {
+            std::path::Path::new(&request.file_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("代码")
+                .to_string()
+        });
+    let prompt = format!(
+        "你是一名 {} 编程专家。请根据以下指令修改选中的代码。只返回修改后的完整代码，不要解释，不要使用 markdown 代码块标记。\n\n指令：{}\n\n代码：\n{}",
+        language, request.instruction, request.selected_text
+    );
+
+    let chat_request = ChatRequest::new("default", vec![ModelChatMessage::user(&prompt)])
+        .with_max_tokens(2048)
+        .with_temperature(0.3);
+
+    match router.route_and_chat(&prompt, chat_request).await {
+        Ok(response) => {
+            let edited = response
+                .choices
+                .first()
+                .map(|c| c.message.content.as_text())
+                .unwrap_or_default();
+            // 去除可能的代码块标记
+            let edited = edited
+                .trim_start_matches("```")
+                .trim_start_matches(&format!("{}\n", language))
+                .trim_start_matches("plaintext\n")
+                .trim_end_matches("```")
+                .trim()
+                .to_string();
+            Ok(edited)
+        }
+        Err(e) => Err(format!("内联编辑失败: {}", e)),
+    }
+}
+
+/// 检查文件诊断信息（lint）
+///
+/// 根据文件类型运行对应的 linter，返回诊断列表。
+/// Rust: cargo clippy; TypeScript: tsc; Python: ruff; Go: go vet
+#[tauri::command]
+pub(crate) async fn lint_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<Vec<DiagnosticInfo>, String> {
+    let working_dir = get_project_root(&state).await;
+    let ext = std::path::Path::new(&path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_string();
+
+    let (linter, args): (String, Vec<String>) = match ext.as_str() {
+        "rs" => (
+            "cargo".to_string(),
+            vec!["clippy".to_string(), "--message-format=json".to_string()],
+        ),
+        // R3b-13: 此前 tsc 未传文件路径，会检查整个项目所有 TS 文件，
+        // 与 lint_file 单文件语义不符且耗时过长。改为只检查目标文件。
+        "ts" | "tsx" => (
+            "npx".to_string(),
+            vec!["tsc".to_string(), "--noEmit".to_string(), path.clone()],
+        ),
+        "py" => (
+            "ruff".to_string(),
+            vec![
+                "check".to_string(),
+                "--format=json".to_string(),
+                path.clone(),
+            ],
+        ),
+        "go" => ("go".to_string(), vec!["vet".to_string(), path.clone()]),
+        _ => return Ok(Vec::new()),
+    };
+
+    let mut result = tokio::task::spawn_blocking(move || -> Result<Vec<DiagnosticInfo>, String> {
+        let mut cmd = std::process::Command::new(linter);
+        cmd.args(&args).current_dir(&working_dir);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = cmd
+            .output()
+            .map_err(|e| format!("运行 linter 失败: {}", e))?;
+
+        let stdout = decode_terminal_output(&output.stdout);
+        let stderr = decode_terminal_output(&output.stderr);
+        let combined = format!("{}\n{}", stdout, stderr);
+
+        let diagnostics = match ext.as_str() {
+            "rs" => parse_cargo_clippy(&combined),
+            "ts" | "tsx" => parse_tsc(&combined),
+            "py" => parse_ruff(&stdout),
+            "go" => parse_go_vet(&combined),
+            _ => Vec::new(),
+        };
+        Ok(diagnostics)
+    })
+    .await
+    .map_err(|e| format!("lint 任务失败: {}", e))??;
+
+    // R9-F13: 为所有诊断补充 file_path，使前端 DiagnosticItem 类型完整
+    for d in &mut result {
+        d.file_path = path.clone();
+    }
+
+    Ok(result)
+}
+
+/// 解析 cargo clippy JSON 输出
+pub(crate) fn parse_cargo_clippy(output: &str) -> Vec<DiagnosticInfo> {
+    let mut diagnostics = Vec::new();
+    for line in output.lines() {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(line) {
+            if json.get("reason").and_then(|r| r.as_str()) == Some("compiler-message") {
+                if let Some(msg) = json.get("message") {
+                    let level = msg
+                        .get("level")
+                        .and_then(|l| l.as_str())
+                        .unwrap_or("warning");
+                    let message = msg.get("message").and_then(|m| m.as_str()).unwrap_or("");
+                    let code = msg
+                        .get("code")
+                        .and_then(|c| c.get("code"))
+                        .and_then(|c| c.as_str())
+                        .map(|s| s.to_string());
+                    if let Some(spans) = msg.get("spans").and_then(|s| s.as_array()) {
+                        for span in spans {
+                            if span.get("is_primary").and_then(|p| p.as_bool()) == Some(true) {
+                                let line =
+                                    span.get("line_start").and_then(|l| l.as_u64()).unwrap_or(1)
+                                        as u32;
+                                let column =
+                                    span.get("column_start")
+                                        .and_then(|c| c.as_u64())
+                                        .unwrap_or(1) as u32;
+                                let end_line = span
+                                    .get("line_end")
+                                    .and_then(|l| l.as_u64())
+                                    .unwrap_or(line as u64)
+                                    as u32;
+                                let end_column = span
+                                    .get("column_end")
+                                    .and_then(|c| c.as_u64())
+                                    .unwrap_or(column as u64)
+                                    as u32;
+                                let severity = match level {
+                                    "error" => "error",
+                                    "warning" => "warning",
+                                    _ => "info",
+                                };
+                                diagnostics.push(DiagnosticInfo {
+                                    severity: severity.to_string(),
+                                    message: message.to_string(),
+                                    line,
+                                    column,
+                                    end_line,
+                                    end_column,
+                                    code: code.clone(),
+                                    file_path: String::new(),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    diagnostics
+}
+
+/// 解析 tsc 输出
+pub(crate) fn parse_tsc(output: &str) -> Vec<DiagnosticInfo> {
+    let mut diagnostics = Vec::new();
+    for line in output.lines() {
+        // tsc 输出格式: file.ts(line,col): error TS1234: message
+        if let Some(rest) = line.find("(") {
+            let (_file, rest) = line.split_at(rest);
+            if let Some(end) = rest.find("): ") {
+                let coords = &rest[1..end];
+                let parts: Vec<&str> = coords.split(',').collect();
+                if parts.len() >= 2 {
+                    let line_num = parts[0].trim().parse::<u32>().unwrap_or(1);
+                    let col = parts[1].trim().parse::<u32>().unwrap_or(1);
+                    let msg_part = &rest[end + 3..];
+                    let (severity, message) = if msg_part.starts_with("error") {
+                        ("error", msg_part.to_string())
+                    } else if msg_part.starts_with("warning") {
+                        ("warning", msg_part.to_string())
+                    } else {
+                        ("info", msg_part.to_string())
+                    };
+                    diagnostics.push(DiagnosticInfo {
+                        severity: severity.to_string(),
+                        message,
+                        line: line_num,
+                        column: col,
+                        end_line: line_num,
+                        end_column: col + 1,
+                        code: None,
+                        file_path: String::new(),
+                    });
+                }
+            }
+        }
+    }
+    diagnostics
+}
+
+/// 解析 ruff JSON 输出
+pub(crate) fn parse_ruff(output: &str) -> Vec<DiagnosticInfo> {
+    let mut diagnostics = Vec::new();
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(output) {
+        if let Some(arr) = json.as_array() {
+            for item in arr {
+                let location = item.get("location").unwrap_or(&serde_json::Value::Null);
+                let line = location.get("row").and_then(|l| l.as_u64()).unwrap_or(1) as u32;
+                let column = location.get("column").and_then(|c| c.as_u64()).unwrap_or(1) as u32;
+                let end_location = item.get("end_location").unwrap_or(&serde_json::Value::Null);
+                let end_line = end_location
+                    .get("row")
+                    .and_then(|l| l.as_u64())
+                    .unwrap_or(line as u64) as u32;
+                let end_column = end_location
+                    .get("column")
+                    .and_then(|c| c.as_u64())
+                    .unwrap_or(column as u64) as u32;
+                let message = item.get("message").and_then(|m| m.as_str()).unwrap_or("");
+                let code = item
+                    .get("code")
+                    .and_then(|c| c.as_str())
+                    .map(|s| s.to_string());
+                let severity = match item.get("severity").and_then(|s| s.as_str()) {
+                    Some("E") | Some("error") => "error",
+                    _ => "warning",
+                };
+                diagnostics.push(DiagnosticInfo {
+                    severity: severity.to_string(),
+                    message: message.to_string(),
+                    line,
+                    column,
+                    end_line,
+                    end_column,
+                    code,
+                    file_path: String::new(),
+                });
+            }
+        }
+    }
+    diagnostics
+}
+
+/// 解析 go vet 输出
+pub(crate) fn parse_go_vet(output: &str) -> Vec<DiagnosticInfo> {
+    let mut diagnostics = Vec::new();
+    for line in output.lines() {
+        // go vet 输出格式: file.go:line:col: message
+        let parts: Vec<&str> = line.splitn(4, ':').collect();
+        if parts.len() >= 4 {
+            let line_num = parts[1].trim().parse::<u32>().unwrap_or(1);
+            let col = parts[2].trim().parse::<u32>().unwrap_or(1);
+            let message = parts[3].trim();
+            let severity = if message.contains("error") {
+                "error"
+            } else {
+                "warning"
+            };
+            diagnostics.push(DiagnosticInfo {
+                severity: severity.to_string(),
+                message: message.to_string(),
+                line: line_num,
+                column: col,
+                end_line: line_num,
+                end_column: col + 1,
+                code: None,
+                file_path: String::new(),
+            });
+        }
+    }
+    diagnostics
+}
+
+#[tauri::command]
+pub(crate) async fn replace_in_files(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+    pattern: String,
+    replacement: String,
+    use_regex: bool,
+    file_pattern: Option<String>,
+) -> Result<Vec<ReplacePreview>, String> {
+    let project_root = if path.is_empty() {
+        get_project_root(&state).await
+    } else {
+        path
+    };
+
+    // 先用 grep_content 逻辑找到所有匹配
+    let matches = grep_content(state, project_root, pattern.clone()).await?;
+
+    let regex_pattern = if use_regex {
+        Some(regex::Regex::new(&pattern).map_err(|e| format!("无效正则: {}", e))?)
+    } else {
+        None
+    };
+
+    let mut previews = Vec::new();
+    for m in &matches {
+        let old_text = m.preview.clone();
+        let new_text = if let Some(ref re) = regex_pattern {
+            re.replace_all(&old_text, replacement.as_str()).to_string()
+        } else {
+            old_text.replace(&pattern, &replacement)
+        };
+        if old_text != new_text {
+            previews.push(ReplacePreview {
+                file_path: m.path.clone(),
+                line: m.line as u32,
+                old_text,
+                new_text,
+            });
+        }
+    }
+
+    // 文件过滤
+    if let Some(fp) = file_pattern {
+        let glob_pattern =
+            glob::Pattern::new(&fp).map_err(|e| format!("无效文件过滤模式: {}", e))?;
+        previews.retain(|p| {
+            let name = std::path::Path::new(&p.file_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            glob_pattern.matches(name)
+        });
+    }
+
+    Ok(previews)
+}
+
+/// 项目级查找替换 - 应用
+#[tauri::command]
+pub(crate) async fn apply_replacements(
+    state: tauri::State<'_, Arc<AppState>>,
+    replacements: Vec<ReplacePreview>,
+) -> Result<u32, String> {
+    let project_root = get_project_root(&state).await;
+    let mut by_file: HashMap<String, Vec<ReplacePreview>> = HashMap::new();
+    for r in replacements {
+        by_file.entry(r.file_path.clone()).or_default().push(r);
+    }
+
+    let mut count = 0u32;
+    for (file_path, items) in by_file {
+        let validated = validate_path_within_root(&file_path, &project_root, true).await?;
+        let content_bytes = tokio::fs::read(&validated)
+            .await
+            .map_err(|e| format!("读取文件失败 {}: {}", file_path, e))?;
+        let content = decode_file_content(&content_bytes);
+
+        // R3b-11: 按行号精准替换，而非全量字符串替换
+        // 此前 new_content.replace(old_text, new_text) 会替换文件中所有匹配行，
+        // 即使只有一行被预览。现改为按 line 号定位，仅替换对应行。
+        let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+        let mut changed = false;
+        for item in &items {
+            // line 是 1-based，转为 0-based 索引
+            let idx = item.line as usize;
+            if idx == 0 || idx > lines.len() {
+                continue; // 行号越界，跳过
+            }
+            let line_idx = idx - 1;
+            // 安全检查：仅当行内容匹配 old_text 时才替换
+            // （防止文件在预览后被修改导致替换错误行）
+            if lines[line_idx] == item.old_text {
+                lines[line_idx] = item.new_text.clone();
+                changed = true;
+            }
+        }
+
+        if changed {
+            // 重建文件内容，保留末尾换行符
+            let mut new_content = lines.join("\n");
+            if content.ends_with('\n') {
+                new_content.push('\n');
+            }
+            tokio::fs::write(&validated, &new_content)
+                .await
+                .map_err(|e| format!("写入文件失败 {}: {}", file_path, e))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// 格式化文件
+#[tauri::command]
+pub(crate) async fn format_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<Option<String>, String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+    let ext = validated
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_string();
+
+    let validated_str = validated.to_string_lossy().to_string();
+    let (formatter, args): (String, Vec<String>) = match ext.as_str() {
+        "rs" => (
+            "rustfmt".to_string(),
+            vec![
+                "--emit".to_string(),
+                "stdout".to_string(),
+                validated_str.clone(),
+            ],
+        ),
+        "ts" | "tsx" | "js" | "jsx" => (
+            "npx".to_string(),
+            vec![
+                "--yes".to_string(),
+                "prettier".to_string(),
+                "--parser".to_string(),
+                ext_to_prettier_parser(&ext),
+                validated_str.clone(),
+            ],
+        ),
+        "py" => (
+            "python".to_string(),
+            vec!["-m".to_string(), "black".to_string(), "-".to_string()],
+        ),
+        "go" => ("gofmt".to_string(), vec![validated_str.clone()]),
+        _ => return Ok(None),
+    };
+
+    let content = decode_file_content(
+        &tokio::fs::read(&validated)
+            .await
+            .map_err(|e| format!("读取文件失败: {}", e))?,
+    );
+
+    let ext_clone = ext.clone();
+    // 解析 formatter 完整路径（Windows 下 npx → npx.cmd 等），避免 Command::new 找不到程序
+    // 而误报 program not found；formatter 未安装时优雅跳过本次格式化（文件已保存成功）
+    let resolved_formatter = match resolve_command_path(&formatter).await {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        let mut cmd = std::process::Command::new(&resolved_formatter);
+        cmd.args(&args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        // 对于 Python black，通过 stdin 传入内容
+        if ext_clone == "py" {
+            cmd.stdin(std::process::Stdio::piped());
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(std::process::Stdio::piped());
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                // P7.3b: formatter 程序未安装（program not found）属"格式化工具不可用"，
+                // 文件已保存成功，不应按失败弹黄色警告，优雅跳过本次格式化即可
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("启动 formatter 失败: {}", e)),
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                // P7.3a: write_all 失败时（如 formatter 崩溃导致 broken pipe）必须显式 kill 子进程，
+                // 否则 std::process::Child::drop 既不 kill 也不 wait，子进程变为僵尸/孤儿
+                if let Err(e) = stdin.write_all(content.as_bytes()) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("写入 stdin 失败: {}", e));
+                }
+            }
+            let output = child
+                .wait_with_output()
+                .map_err(|e| format!("等待 formatter 失败: {}", e))?;
+            if output.status.success() {
+                let formatted = decode_terminal_output(&output.stdout).to_string();
+                if formatted != content {
+                    return Ok(Some(formatted));
+                }
+            }
+            return Ok(None);
+        }
+
+        let output = match cmd.output() {
+            Ok(o) => o,
+            // P7.3b: formatter 程序未安装（program not found）属"格式化工具不可用"，
+            // 文件已保存成功，不应按失败弹黄色警告，优雅跳过本次格式化即可
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("运行 formatter 失败: {}", e)),
+        };
+        if output.status.success() {
+            let formatted = decode_terminal_output(&output.stdout).to_string();
+            if formatted != content {
+                return Ok(Some(formatted));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|e| format!("格式化任务失败: {}", e))?;
+
+    result
+}
+
+/// 将文件扩展名映射为 prettier parser 名称
+pub(crate) fn ext_to_prettier_parser(ext: &str) -> String {
+    match ext {
+        "ts" | "tsx" => "typescript".to_string(),
+        "js" | "jsx" => "babel".to_string(),
+        _ => "babel".to_string(),
+    }
+}

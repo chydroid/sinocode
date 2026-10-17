@@ -8,7 +8,6 @@
 use sinocode_core::config::SinoCodeConfig;
 use sinocode_core::convert::tool_to_definition;
 use sinocode_models::effort::EffortLevel as AgentEffortLevel;
-use sinocode_models::provider::{ModelProvider, OpenAiProvider, ProviderConfig};
 use sinocode_models::router::ModelRouter;
 use sinocode_models::types::{ChatMessage, ChatRequest, ChatStreamChunk, ToolCall, ToolDefinition};
 use sinocode_tools::executor::ToolExecutor;
@@ -558,66 +557,19 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
 }
 
 /// 创建 Headless 模式的模型路由器
+///
+/// v1.0.483 修复：此前这里是 `SinoCodeConfig::create_router` 的过时复制品，
+/// 存在两个已知缺陷：
+/// 1) 密钥解析用 `std::env::var`，缺少 `env_var_current` 的 Windows 注册表兜底
+///    （config.rs v1.0.442 已在 create_provider_from_entry 统一，但漏掉了这里，
+///    症状：`setx` 后新开的进程读不到密钥，请求 401 "Token not provided"）；
+/// 2) 与 create_router 相同的「默认提供商被首个注册者覆盖」bug，导致 -p 模式
+///    无视配置的 default_provider，始终路由到 provider 列表第一项。
+/// 现直接委托给 create_router，与交互模式（main.rs）保持同一实现，避免漂移。
 fn create_headless_router(config: &SinoCodeConfig, model: &str) -> anyhow::Result<ModelRouter> {
-    let mut router = ModelRouter::new();
-
-    if !config.general.providers.is_empty() {
-        for entry in &config.general.providers {
-            let api_key = entry
-                .api_key_env
-                .as_ref()
-                .and_then(|env_var| std::env::var(env_var).ok())
-                .or_else(|| config.get_api_key(&entry.name));
-
-            let provider: Arc<dyn ModelProvider> = match entry.provider_type.as_str() {
-                "openai" => {
-                    let key = api_key.unwrap_or_default();
-                    let mut pc = ProviderConfig::openai(&key);
-                    pc.available_models = entry.available_models.clone();
-                    pc.default_model = entry.model.clone();
-                    if let Some(ref base_url) = entry.base_url {
-                        pc.base_url = base_url.clone();
-                    }
-                    Arc::new(OpenAiProvider::new(pc)?)
-                }
-                _ => {
-                    // 未知/自定义 provider_type 回退到 OpenAI 兼容模式（许多国内厂商
-                    // 都用 OpenAI 兼容协议但声明自定义 type），属于正常运行时降级。
-                    // 降为 info 避免启动时噪声。
-                    tracing::info!(
-                        "自定义 provider_type '{}' (provider={}) 使用 OpenAI 兼容模式",
-                        entry.provider_type,
-                        entry.name
-                    );
-                    let key = api_key.unwrap_or_default();
-                    let mut pc = ProviderConfig::openai(&key);
-                    pc.available_models = entry.available_models.clone();
-                    pc.default_model = entry.model.clone();
-                    if let Some(ref base_url) = entry.base_url {
-                        pc.base_url = base_url.clone();
-                    }
-                    Arc::new(OpenAiProvider::new(pc)?)
-                }
-            };
-            router.add_provider(&entry.name, provider, None);
-        }
-    }
-
-    if router.provider_count() == 0 {
-        let api_key = config
-            .get_api_key("openai")
-            .ok_or_else(|| anyhow::anyhow!("API Key 未配置"))?;
-        let mut pc = ProviderConfig::openai(&api_key);
-        pc.default_model = model.to_string();
-        let provider: Arc<dyn ModelProvider> = Arc::new(OpenAiProvider::new(pc)?);
-        router.add_provider("openai", provider, None);
-    }
-
-    if router.default_provider_name().is_none() {
-        router.set_default_provider(&config.general.default_provider);
-    }
-
-    Ok(router)
+    config
+        .create_router(model, false)
+        .map_err(anyhow::Error::msg)
 }
 
 /// 创建 Headless 模式的工具执行器

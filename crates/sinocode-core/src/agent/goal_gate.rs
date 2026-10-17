@@ -1,0 +1,981 @@
+// =============================================================================
+// SinoCode Core - Agent Loop: 目标门禁与后台任务
+// =============================================================================
+
+use super::*;
+
+impl AgentLoop {
+
+    /// Task Gate 检查（对标 MiMo-Code 的 task/gate.ts）
+    ///
+    /// 在 Goal Gate 之前执行，检查 task_tree 中是否有未完成任务。
+    /// 如果有未完成任务且未达反应上限，注入 nudge 提示让模型继续收尾。
+    ///
+    /// 设计理念（借鉴 MiMo-Code）：
+    /// - Task Gate 基于 task_tree 状态（无判官模型），"便宜"且快速
+    /// - 先清理任务板，避免未完成任务污染 Goal Gate 的判定
+    /// - 保守上限（3 次），因为无法区分"模型仍在工作"和"模型在拖延"
+    ///
+    /// 返回 true 表示需要继续循环（已注入 nudge），false 表示允许停止。
+    pub(super) async fn task_gate_check(&mut self) -> bool {
+        // 1. 反应次数超限 → 允许停止（自愈已静默，此处诚实提示一次：仍有任务未完成）
+        if self.state.task_gate_react_count >= MAX_TASK_GATE_REACT {
+            warn!(
+                "Task Gate 反应次数已达上限 ({}/{})，允许停止",
+                self.state.task_gate_react_count, MAX_TASK_GATE_REACT
+            );
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::Warning(format!(
+                    "[Task Gate] 已停止：仍有未完成任务，但已重试 {} 次仍未收尾，已放行停止。请检查任务列表。",
+                    MAX_TASK_GATE_REACT
+                )))
+                .await;
+            return false;
+        }
+
+        // 2. 单轮对话或首轮迭代 → 不检查
+        if self.config.max_iterations <= 1 || self.state.iteration == 0 {
+            return false;
+        }
+
+        // 3. 检查 task_tree 是否有未完成任务
+        let total = self.task_tree.total_count();
+        let completed = self.task_tree.completed_count();
+        if total <= completed {
+            // 没有未完成任务，允许停止
+            return false;
+        }
+
+        // 4. 有未完成任务，注入 nudge 提示
+        self.state.task_gate_react_count += 1;
+        let incomplete_count = total - completed;
+        let nudge = format!(
+            "\n\
+             【Task Gate】检测到 {} 个未完成任务（已完成 {}/{}）。\n\
+             请使用 `task_done` 或 `task_abandon` 标记任务状态，\n\
+             或继续执行未完成的任务。如果任务确实无法完成，请明确说明原因。\n\
+             <system-reminder>\n\
+             你即将结束，但仍有 {} 个任务未完成。请先收尾这些任务：\n\
+             - 使用 task_done <id> <summary> 标记已完成的任务\n\
+             - 使用 task_abandon <id> <reason> 放弃不需要的任务\n\
+             然后继续或回复。\n\
+             </system-reminder>",
+            incomplete_count, completed, total, incomplete_count,
+        );
+
+        // 自愈行为：检测到未完成任务 → 注入 nudge 拉回循环。
+        // 不向用户弹黄字（此前每次都弹"第 X/3 次"，属自愈噪音），仅记日志。
+        warn!(
+            "Task Gate 注入 nudge（第 {}/{} 次反应，自愈合不打扰用户），未完成任务: {}/{}",
+            self.state.task_gate_react_count, MAX_TASK_GATE_REACT, incomplete_count, total
+        );
+
+        self.messages.push(ChatMessage::user(&nudge));
+        true
+    }
+
+    /// Goal Gate 检查（启发式 + LLM Judge 二级评估）
+    ///
+    /// 对标 MiMo-Code 的 goalGate() 机制（packages/opencode/src/session/goal.ts）。
+    ///
+    /// 先用轻量级启发式规则判定：
+    /// - 强完成信号 / 放弃信号 / 反应次数超限 → 直接返回（明确判定）
+    /// - 启发式无法明确判定（返回 NeedsMoreWork）时，若配置了 `goal_judge_model`，
+    ///   则调用 `GoalEvaluator` 做独立 LLM judge 评估：
+    ///     - judge 返回 `all_satisfied=true` → 允许停止（Completed）
+    ///     - judge 返回 `all_satisfied=false` → 注入 judge 的 `summary` 作为续写提示
+    ///
+    ///   LLM 调用失败或响应解析失败时降级为启发式结果。
+    pub(super) async fn goal_gate_check(&mut self, content: &str) -> GoalGateVerdict {
+        let verdict = self.goal_gate_heuristic_check(content).await;
+        match verdict {
+            GoalGateVerdict::NeedsMoreWork(ref hint) if self.goal_evaluator.is_some() => {
+                self.goal_gate_judge(content, hint).await
+            }
+            _ => verdict,
+        }
+    }
+
+    /// Goal Gate 启发式检查（轻量级规则版本）
+    ///
+    /// 在 StepClassification::Final 时触发，检查模型声称的"任务完成"
+    /// 是否真正满足用户请求。如果判定未完成，注入合成 user message
+    /// 强制模型继续工作。
+    ///
+    /// 判定优先级（从高到低）：
+    /// 1. 反应次数超限 → Completed（强制停止，避免无限循环）
+    /// 2. 单轮对话或首轮迭代 → Completed（不做检查，尊重单轮回复）
+    /// 3. 内容包含放弃信号 → Impossible（允许停止）
+    /// 4. 内容包含强完成信号 → Completed
+    /// 5. 内容过短（< 30 字符）→ NeedsMoreWork（要求明确说明）
+    /// 6. 内容主要是问题/请求更多上下文 → NeedsMoreWork
+    /// 7. 用户请求需要工具操作但模型从未调用工具 → NeedsMoreWork
+    /// 8. 默认 → Completed
+    pub(super) async fn goal_gate_heuristic_check(&mut self, content: &str) -> GoalGateVerdict {
+        // 0. 内容包含未解析的工具调用格式标记 → 放行（让工具调用解析逻辑处理）
+        // 防止 Goal Gate 在模型输出工具调用格式但未被正确解析时误判为未完成
+        let has_tool_call_markers = content.contains("<tool_call>")
+            || content.contains("</tool_call>")
+            || content.contains("<｜DSML｜tool_calls>")
+            || content.contains("</｜DSML｜tool_calls>")
+            || content.contains("to=functions.")
+            || content.contains("<minimax:tool_call>")
+            || content.contains("</minimax:tool_call>")
+            || content.contains("<parameter name=")
+            || content.contains("<invoke name=")
+            || content.contains("</invoke>")
+            || content.contains("<grep_search>")
+            || content.contains("<read_file>")
+            || content.contains("<search>")
+            || content.contains("<search_content>")
+            || content.contains("<search_file>")
+            || content.contains("<list_directory>")
+            || content.contains("<get_file_info>")
+            || content.contains("<read_file_lines>")
+            || content.contains("<multi_edit>")
+            || content.contains("<replace_in_file>")
+            || content.contains("<run_command>")
+            || content.contains("<edit>")
+            || content.contains("<write>")
+            || content.contains("<task>")
+            || content.contains("<bash>")
+            || content.contains("<command>");
+        if has_tool_call_markers {
+            let has_complete_minimax = content.contains("<minimax:tool_call>")
+                || content.contains("<invoke name=")
+                || content.contains("<parameter name=")
+                || content.contains("<grep_search>")
+                || content.contains("<read_file>")
+                || content.contains("<search_content>")
+                || content.contains("<search_file>")
+                || content.contains("<list_directory>")
+                || content.contains("<get_file_info>")
+                || content.contains("<read_file_lines>")
+                || content.contains("<multi_edit>")
+                || content.contains("<replace_in_file>")
+                || content.contains("<run_command>")
+                || content.contains("<edit>")
+                || content.contains("<write>")
+                || content.contains("<task>")
+                || content.contains("<bash>")
+                || content.contains("<command>");
+
+            if has_complete_minimax {
+                info!("Goal Gate：检测到完整的工具调用格式标记，放行");
+                return GoalGateVerdict::Completed;
+            }
+        }
+
+        // 1. 反应次数超限 → 强制停止（避免无限循环）
+        // 这是 Gate 真正"放弃"的边界：模型反复宣称完成，但 Gate 始终无法确认。
+        // 自愈过程已静默（不向用户弹黄字），但此刻值得对用户诚实提示一次：
+        // 任务已放行停止，但可能并不完全，需用户自行确认。
+        if self.state.goal_gate_react_count >= MAX_GOAL_REACT {
+            warn!(
+                "Goal Gate 反应次数已达上限 ({}/{})，允许停止",
+                self.state.goal_gate_react_count, MAX_GOAL_REACT
+            );
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::Warning(format!(
+                    "[Goal Gate] 已停止：经过 {} 次续写尝试，模型仍宣称完成但 Gate 无法确认，已放行停止。请自行确认任务结果是否完整。",
+                    MAX_GOAL_REACT
+                )))
+                .await;
+            return GoalGateVerdict::Completed;
+        }
+
+        // 2. 单轮对话或首轮迭代 → 不检查
+        // 单轮对话（max_iterations == 1）是问答模式，不做 Goal Gate
+        // 首轮迭代（iteration == 0）还没做什么工作，检查无意义
+        if self.config.max_iterations <= 1 || self.state.iteration == 0 {
+            return GoalGateVerdict::Completed;
+        }
+
+        let content_trimmed = content.trim();
+        let content_lower = content_trimmed.to_lowercase();
+
+        // 3. 放弃信号 → Impossible
+        // 模型明确表示无法完成任务，允许停止
+        let impossible_signals = [
+            "无法完成",
+            "无法实现",
+            "不能完成",
+            "无法继续",
+            "无法访问",
+            "没有权限",
+            "无法解决",
+            "i cannot",
+            "i can't",
+            "unable to",
+            "not possible",
+            "impossible to",
+        ];
+        if impossible_signals.iter().any(|s| content_lower.contains(s)) {
+            return GoalGateVerdict::Impossible("模型表示无法完成任务".to_string());
+        }
+
+        // 4. 完成信号处理
+        // v1.0.188: 区分「强总结信号」和「弱完成信号」：
+        //   - 强总结信号（<summary-start>、## 任务完成、## 总结 等）= 模型已显式生成完整总结，
+        //     无论 task_tree 状态如何，直接放行 Completed，避免强制再输出第二次总结。
+        //   - 弱完成信号（"已完成"、"完成了" 等简短表述）= 可能是模型偷懒，结合 task_tree 检查。
+        if Self::detect_task_completion(content_trimmed) {
+            // 模型已输出规范总结标签
+            let has_strong_summary_tag = content_lower.contains("<summary-start>")
+                || content_lower.contains("<summary>")
+                || content_lower.contains("## 任务完成")
+                || content_lower.contains("## 总结")
+                || content_lower.contains("## 已完成")
+                || content_lower.contains("## 完成");
+            if has_strong_summary_tag {
+                // ── v1.0.316 B1：即使强完成信号也要做双重检查 ──
+                // 不再"直接放行"，而是检查 todo 状态 + 用户编号覆盖率
+                // 这修复了 reported session 里模型用 <summary-start> 绕过检查的问题
+                let mut should_block = false;
+                let mut block_reason = String::new();
+
+                // 检查 1: todo_write 状态
+                let (pending, in_progress, completed, total) = self.extract_todo_write_status();
+                if total > 0 && (pending > 0 || in_progress > 0) {
+                    should_block = true;
+                    block_reason.push_str(&format!(
+                        "todo 清单显示仍有 {} 项待完成 + {} 项进行中（共完成 {}/{}）。",
+                        pending, in_progress, completed, total
+                    ));
+                }
+
+                // 检查 2: 用户原始编号覆盖率（P1-1, Q3-2, BUG-17 等）
+                let (user_ids, user_count) = self.extract_user_task_ids();
+                if user_count >= 3 {
+                    let claimed_ids = Self::extract_claimed_task_ids(content_trimmed);
+                    let claimed_set: std::collections::HashSet<String> =
+                        claimed_ids.into_iter().collect();
+                    let matched = user_ids
+                        .iter()
+                        .filter(|id| claimed_set.contains(*id))
+                        .count();
+                    let coverage = matched as f64 / user_count as f64;
+                    if coverage < 0.7 {
+                        should_block = true;
+                        let missing_ids: Vec<String> = user_ids
+                            .iter()
+                            .filter(|id| !claimed_set.contains(*id))
+                            .take(10)
+                            .cloned()
+                            .collect();
+                        block_reason.push_str(&format!(
+                            "用户原始任务清单有 {} 个编号项，但总结只覆盖了 {} 个（覆盖率 {:.0}%），缺少的项包括: {}{}。",
+                            user_count,
+                            matched,
+                            coverage * 100.0,
+                            missing_ids.join(", "),
+                            if user_ids.len() > 10 { "..." } else { "" }
+                        ));
+                    }
+                }
+
+                // ── v1.0.478：同一用户轮次内，强总结信号最多拦截一次 ──
+                // 实测（2026-10-16 20:26 会话，session_202610162023136260001）：todo
+                // 清单长期不同步时，拦截后模型重发的总结因同一原因再次被拦，反复
+                // 拦截直到 MAX_GOAL_REACT(=12)，一次会话输出了 10 份近乎相同的总结
+                // （用户反馈"总结很啰嗦、重复好几遍"）。
+                // 修复：给模型**一次**机会（同步 todo / 补齐编号）后即放行；重复拦截
+                // 只会让模型复读同一份总结，无法带来新信息。
+                if should_block && self.strong_summary_gate_blocks >= 1 {
+                    warn!(
+                        "Goal Gate 强信号门控本次用户轮次已拦截 {} 次，强制放行以避免重复总结；\
+                         未消除的原因: {}",
+                        self.strong_summary_gate_blocks, block_reason
+                    );
+                    return GoalGateVerdict::Completed;
+                }
+
+                if should_block {
+                    self.strong_summary_gate_blocks += 1;
+                    self.state.goal_gate_react_count += 1;
+                    warn!(
+                        "Goal Gate 强信号门控触发（第 {}/{} 次反应）: {}",
+                        self.state.goal_gate_react_count, MAX_GOAL_REACT, block_reason
+                    );
+                    // v1.0.476：会话实证（2026-10-16 08:33）拦截后模型只补做核验、
+                    // 不更新 todo 状态，下一轮 Gate 读到的仍是旧清单 → 同一原因反复
+                    // 拦截 → 同一份总结输出 2~3 遍。提示里明确要求**先用 todo_write
+                    // 把清单同步成真实状态**，再输出总结，使下一轮检查能通过。
+                    let hint = format!(
+                        "【Goal Gate v1.0.316 检查】你的总结被拦截，原因：\n{}\n\n\
+                         请按以下顺序处理：\n\
+                         1. 若 todo 清单与实际进度不符（已完成项仍标记 pending/in_progress），\
+                         先调用 todo_write 把每一项同步成真实状态；\n\
+                         2. 回到用户原始任务清单，完成所有未完成的项目；\n\
+                         3. 如果确有部分项目无法或无需完成，请**明确列出并说明原因**；\n\
+                         4. 上述完成后**只输出一次** `<summary-start>` 总结，不要重复输出多份总结。",
+                        block_reason
+                    );
+                    return GoalGateVerdict::NeedsMoreWork(hint);
+                }
+
+                // 所有检查通过，放行
+                return GoalGateVerdict::Completed;
+            }
+
+            // 弱完成信号：仍需验证 task_tree 状态
+            let has_incomplete_tasks =
+                self.task_tree.total_count() > self.task_tree.completed_count();
+
+            // 检查模型是否做了验证性工作（最近的工具调用是否是测试/检查类工具）
+            let recent_tools_are_verification = self.recent_tools_are_verification();
+
+            // 如果有未完成任务，且没有验证性工作，则强制继续
+            if has_incomplete_tasks && !recent_tools_are_verification && self.state.iteration > 2 {
+                warn!("Goal Gate：弱完成信号但任务树显示有未完成任务，注入续写提示");
+                self.state.goal_gate_react_count += 1;
+                return GoalGateVerdict::NeedsMoreWork(
+                    "你输出了任务完成信号，但系统检测到仍有未完成的子任务。\n\
+                     请检查以下几点：\n\
+                     1. 是否所有计划的步骤都已实际执行\n\
+                     2. 是否创建/修改了所有必要的文件\n\
+                     3. 是否运行了测试或验证来确认功能正常\n\
+                     4. 若本次任务构建/打包了可执行程序或桌面应用，是否**实际启动产物**确认它能正常运行\n\
+                        （构建命令成功返回≠产物可用：入口文件/路径/依赖缺失时，打包产物可能一运行就崩溃退出）\n\
+                     如果确实还有未完成的工作，请继续使用工具执行。\n\
+                     在完成所有工作并进行验证后，再输出最终总结。".to_string()
+                );
+            }
+
+            return GoalGateVerdict::Completed;
+        }
+
+        // 5. 内容过短 → 需要更多工作
+        // 完成总结应该明确说明完成的内容，过短可能是提前停止
+        // （如只回复"好的"、"done"、"完成了"而无具体说明）
+        if content_trimmed.len() < 30 {
+            self.state.goal_gate_react_count += 1;
+            return GoalGateVerdict::NeedsMoreWork(
+                "你的回复过短。请明确总结你完成的工作，\
+                 或者如果任务还未完成，请继续使用工具执行。"
+                    .to_string(),
+            );
+        }
+
+        // 6. 内容主要是问题/请求更多上下文 → 需要继续工作
+        // 只在内容较短时检查（长内容中的提问通常是澄清而非全部内容）
+        if content_trimmed.len() < 500 {
+            let question_signals = [
+                "你能提供",
+                "请告诉我",
+                "请提供",
+                "我需要更多信息",
+                "你能确认",
+                "请问",
+                "需要你提供",
+                "告诉我",
+                "请告知",
+                "麻烦你",
+                "can you provide",
+                "please provide",
+                "i need more info",
+                "could you tell",
+                "please clarify",
+            ];
+            let question_count = question_signals
+                .iter()
+                .filter(|s| content_lower.contains(*s))
+                .count();
+            // 以问号结尾，或包含 2 个以上提问信号
+            let ends_with_question =
+                content_trimmed.ends_with('?') || content_trimmed.ends_with('？');
+            if ends_with_question || question_count >= 2 {
+                // v1.0.136: 执行型任务中模型已动过手（tool_call_count>0），现向用户
+                // 索要必要信息（澄清/要我提供…）时，视为「等待用户输入」的正常停点，
+                // 放行（Completed）把问题呈现给用户，避免被误判为「未完成」而反复注入
+                // 续写提示、直到超限收尾异常。仅当模型一开始就抛问题（未调工具=敷衍）
+                // 才仍判未完成注入续写。
+                if self.state.tool_call_count > 0 {
+                    info!("Goal Gate：模型向用户澄清信息（等待用户输入），允许停止");
+                    return GoalGateVerdict::Completed;
+                }
+                self.state.goal_gate_react_count += 1;
+                return GoalGateVerdict::NeedsMoreWork(
+                    "你的回复主要是提问。请基于现有信息继续执行任务，\
+                     如果确实缺少必要信息，请明确说明缺少什么以及你已经尝试了什么。"
+                        .to_string(),
+                );
+            }
+        }
+
+        // 6b. 执行型任务中，模型以提问向用户征求意见/抛选择（问号出现在任意位置，非仅句尾）
+        // 修复：规则 6 只识别「以 ? 结尾」或命中固定提问关键词。但模型常把询问放在句中、
+        // 以建议收尾，如「你希望用哪种方案修复？我推荐方案一…」——这类真正"等用户拿主意"
+        // 的正常停点，因末尾不是 ?、也不含"告诉我/请提供"等关键词，会一路落入规则 7.6
+        // （已调工具但缺规范总结）被判未完成、注入续写提示，循环打扰直到超限收尾异常。
+        // 现在只要模型已动手（tool_call_count>0）、内容合理长度内且任意位置含问号，
+        // 即视为等待用户回答而放行。
+        let has_any_question_mark = content_trimmed.contains('？') || content_trimmed.contains('?');
+        if self.state.tool_call_count > 0 && has_any_question_mark && content_trimmed.len() < 500 {
+            info!("Goal Gate：模型向用户提问征求方案/意见（等待用户输入），允许停止");
+            return GoalGateVerdict::Completed;
+        }
+
+        // 7. 用户请求需要工具操作但模型从未调用工具 → 需要继续工作
+        // 检查用户原始请求是否包含动作关键词
+        if self.state.tool_call_count == 0 {
+            if let Some(user_request) = self.find_original_user_request() {
+                if Self::request_needs_tools(&user_request) {
+                    self.state.goal_gate_react_count += 1;
+                    return GoalGateVerdict::NeedsMoreWork(
+                        "用户请求似乎需要具体操作（创建/修改/删除文件、运行命令等），\
+                         但你尚未调用任何工具。请使用可用的工具来完成任务。"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        // 7.5 内容以任务意图短语开头（如「让我检查…」）→ 显然不是最终回复
+        // 流截断/中断或重复去重后的残缺内容可能被分类为 Final，但以意图短语
+        // 开头说明模型本打算继续工作。放行会导致任务被静默终止（无总结、无后续
+        // 工具调用），因此注入续写提示强制回到循环。
+        if Self::starts_with_task_intent(content_trimmed) {
+            self.state.goal_gate_react_count += 1;
+            warn!(
+                "Goal Gate：最终回复以任务意图开头（第 {}/{} 次反应），注入续写提示",
+                self.state.goal_gate_react_count, MAX_GOAL_REACT
+            );
+            return GoalGateVerdict::NeedsMoreWork(
+                "你的回复以任务意图开头（如「让我…」），这不是最终总结。\
+                 请继续使用工具执行任务，全部完成后再输出最终总结。"
+                    .to_string(),
+            );
+        }
+
+        // 7.7 执行型任务中模型向用户索要必要信息（未以 ? 结尾）→ 等待用户输入，允许停止
+        // 与规则 6 互补：模型已动过手（tool_call_count>0）后，若明确请求用户提供某信息
+        // （如「请检查以上配置后告诉我具体是哪个链接404，我帮你排查」），这是真正在等
+        // 用户回答的正常停点，而非"未完成"。若不拦截，会先落入本函数下方的规则 7.6
+        // （已调工具但无标准总结）被判未完成、注入续写提示，最终循环到 MAX_GOAL_REACT
+        // 超限收尾异常（用户看到"任务可能未完成"刷屏后任务突兀结束）。
+        let strong_ask_signals = [
+            "告诉我",
+            "请告诉我",
+            "请提供",
+            "请告知",
+            "麻烦你告诉我",
+            "你帮我确认",
+            "请你确认",
+            "你来确认",
+            "请你提供",
+            "需要你提供",
+            "还是请你",
+            "请你看看",
+            "麻烦你",
+            "please tell me",
+            "please provide",
+            "could you tell me",
+            "can you provide",
+        ];
+        let has_strong_ask = self.state.tool_call_count > 0
+            && content_trimmed.len() < 500
+            && strong_ask_signals
+                .iter()
+                .any(|s| content_lower.contains(*s));
+        if has_strong_ask {
+            info!(
+                "Goal Gate：模型向用户索要必要信息（等待用户输入），允许停止（第 {}/{} 次反应）",
+                self.state.goal_gate_react_count, MAX_GOAL_REACT
+            );
+            return GoalGateVerdict::Completed;
+        }
+
+        // 7.6 已执行真实任务但最终回复既无标准总结、也无自然完成信号 → 判未完成
+        // 任务类（非单轮问答）中，模型调用过工具、最终却以"评审/评估结论"
+        // 等无完成信号的内容收尾（不含 `<summary-start>`/`## 任务完成`，也未
+        // 明确说"已完成/完成…"），会让用户感觉"任务莫名其妙停止"。此时注入
+        // 续写提示，要求补一个规范的 TASK_SUMMARY_INSTRUCTION 总结。
+        //
+        // 放行条件（避免误伤正常结束）：
+        // - 已调用过工具（说明是执行类任务而非纯问答/评审）
+        // - 非放弃方向（Impossible 信号已在规则 3 处理）
+        // - 内容含着标准总结信号，或含明确的"自然完成信号"（√ 已完成/完成
+        //   了/done/completed/finished 等）→ 视为正常收尾放行
+        //
+        // 只有两者皆无、且内容是"评审结论"式的长文本才拦截。这里刻意只对
+        // 明确的完成动词放行，避免"评估认为 OK"这类隐性收尾绕过检查。
+        let tool_side_worked = self.state.tool_call_count > 0;
+
+        // 11270a: 先检查 detect_task_completion（包含强完成信号和弱完成信号），
+        // 若检测到任何完成信号，直接放行（避免规则 7.6 的误判）
+        if Self::detect_task_completion(content_trimmed) {
+            return GoalGateVerdict::Completed;
+        }
+
+        let has_standard_summary = [
+            "<summary-start>",
+            "## 任务完成",
+            "## 完成",
+            "## 总结",
+            "## 已完成",
+        ]
+        .iter()
+        .any(|s| content_lower.contains(s));
+        // 自然完成信号：明确表述"已经/已完成/完成了/搞定/done/completed
+        // /finished/successfully/accomplished/all done"，均视作已完成
+        // 优化：增加更多变体，防止模型使用近义表达时被误判
+        let has_natural_completion = [
+            "已完成",
+            "完成了",
+            "已全部完成",
+            "全部完成",
+            "搞定",
+            "已搞定",
+            "已完成全部",
+            "完成全部",
+            "done",
+            " completed",
+            "finished",
+            "successfully",
+            "accomplished",
+            "已结束",
+            "已收尾",
+            "优化完成",
+            "修改完成",
+            "实现完成",
+            "修复完成",
+            "更新完成",
+            "已修复",
+            "已更新",
+            "已实现",
+            "已修改",
+            "已优化",
+            "已验证",
+            "任务完成",
+            "工作完成",
+            "处理完成",
+            "已处理",
+            "全部搞定",
+            "搞定了",
+            "没问题",
+            "ok了",
+            "ok",
+            "任务结束",
+            "工作结束",
+            "完成所有",
+            "全部搞定了",
+            "已全部搞定",
+            "已完成所有",
+            "完成了所有",
+            "以上就是",
+            "就这些",
+            "到此为止",
+            "就这样",
+            "完成",
+            "搞定了",
+            "ok了",
+            "没问题了",
+        ]
+        .iter()
+        .any(|s| content_lower.contains(*s));
+        // 附加检查：内容结构看起来像总结（含多个列表项或标题）
+        // 即使没有明确完成信号，有结构的长内容也视为有效总结
+        // 优化：降低门槛，只要有一定结构就放行
+        let looks_structured_summary = content_trimmed.len() >= 100
+            && (content_trimmed.contains('\n')
+                && (content_trimmed.contains("- ")
+                    || content_trimmed.contains("* ")
+                    || content_trimmed.contains("1.")
+                    || content_trimmed.contains("## ")
+                    || content_trimmed.contains("**")
+                    || content_trimmed.contains("\n")
+                        && content_trimmed.chars().filter(|c| *c == '\n').count() >= 2));
+        // 附加检查：内容看起来像总结正文（有多个段落或分区）
+        let has_summary_body = Self::extract_summary_body(content_trimmed).chars().count() >= 50;
+        if tool_side_worked
+            && !has_standard_summary
+            && !has_natural_completion
+            && !looks_structured_summary
+            && !has_summary_body
+            && content_trimmed.len() >= 30
+        {
+            // 排除明确放弃：若含放弃信号则交由 Impossible 分支；此处只拦截"看似完成却无总结"
+            // 同时避免对很短的、近似"好的/完成"的收尾重复打扰（已有规则 5 处理短内容）
+            self.state.goal_gate_react_count += 1;
+            warn!(
+                "Goal Gate：已调用工具但最终回复缺少标准任务总结（第 {}/{} 次反应），注入续写提示",
+                self.state.goal_gate_react_count, MAX_GOAL_REACT
+            );
+            return GoalGateVerdict::NeedsMoreWork(
+                "你已执行任务但最终回复缺少规范的任务总结。请立即用 `<summary-start>` 和 `</summary-end>` \
+                     包裹的方式输出标准 Markdown 总结：正文以 `## 任务完成` 为标题，分区块说明本轮完成的功能/模块、\
+                     修改的文件、测试与验证、遇到的问题与解决、遗留事项/后续建议与结论。不要重复堆砌上文，结束语独立成段。".to_string()
+                .to_string(),
+            );
+        }
+
+        // 8. 默认 → Completed
+        GoalGateVerdict::Completed
+    }
+
+    /// Goal Gate LLM Judge 评估
+    ///
+    /// 当启发式规则返回 NeedsMoreWork 时，调用独立 LLM judge 评估任务是否真正完成。
+    /// - judge 返回 `all_satisfied=true` → Completed（允许停止）
+    /// - judge 返回 `all_satisfied=false` → NeedsMoreWork（注入 judge summary 作为续写提示）
+    ///
+    /// LLM 调用或响应解析失败时降级为启发式结果（NeedsMoreWork + 原始 hint），
+    /// 保证不会因 judge 故障而阻塞 Agent Loop。
+    pub(super) async fn goal_gate_judge(&mut self, content: &str, heuristic_hint: &str) -> GoalGateVerdict {
+        let user_request = self.find_original_user_request().unwrap_or_default();
+        let evidence = self.build_goal_evidence(content);
+
+        // R3b-4: 防御性编程 — 调用方应已检查 is_some()，但若因代码演进漏检，
+        // 降级为启发式结果而非 panic
+        let evaluator = match self.goal_evaluator.as_ref() {
+            Some(e) => e,
+            None => {
+                warn!("goal_evaluator 为 None，降级为启发式结果");
+                return GoalGateVerdict::NeedsMoreWork(heuristic_hint.to_string());
+            }
+        };
+        let prompt = evaluator.build_gate_judge_prompt(&user_request, content, &evidence);
+
+        let model = self
+            .config
+            .goal_judge_model
+            .clone()
+            .unwrap_or_else(|| self.provider.default_model().to_string());
+        let request = ChatRequest::new(model.clone(), vec![ChatMessage::user(prompt)]);
+
+        debug!("Goal Gate Judge 调用模型: {}", model);
+        match self.provider.chat(request).await {
+            Ok(response) => {
+                // v1.0.392：评审模型调用同样计费，计入任务统计
+                self.account_aux_usage(&response.usage, &model, "goal-judge");
+                let judge_text = response
+                    .choices
+                    .into_iter()
+                    .next()
+                    .map(|c| c.message.content.as_text())
+                    .unwrap_or_default();
+
+                match GoalEvaluator::parse_judge_response(&judge_text) {
+                    Some(judged) => {
+                        if judged.all_satisfied {
+                            info!(
+                                "Goal Gate Judge 判定任务已完成 (confidence={:.2}): {}",
+                                judged.confidence, judged.summary
+                            );
+                            GoalGateVerdict::Completed
+                        } else {
+                            let reason = if judged.summary.trim().is_empty() {
+                                heuristic_hint.to_string()
+                            } else {
+                                format!("Goal Judge: {}", judged.summary)
+                            };
+                            info!(
+                                "Goal Gate Judge 判定任务未完成 (confidence={:.2}): {}",
+                                judged.confidence, reason
+                            );
+                            GoalGateVerdict::NeedsMoreWork(reason)
+                        }
+                    }
+                    None => {
+                        warn!("Goal Gate Judge 响应解析失败，降级为启发式结果");
+                        GoalGateVerdict::NeedsMoreWork(heuristic_hint.to_string())
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Goal Gate Judge LLM 调用失败: {}，降级为启发式结果", e);
+                GoalGateVerdict::NeedsMoreWork(heuristic_hint.to_string())
+            }
+        }
+    }
+
+    /// 从当前 Agent 状态构建 Goal 评估证据
+    ///
+    /// 收集最近工具结果、迭代输出等信息，供 LLM Judge 评估使用。
+    pub(super) fn build_goal_evidence(&self, assistant_response: &str) -> EvaluationEvidence {
+        let mut evidence = EvaluationEvidence {
+            last_iteration_output: Some(assistant_response.to_string()),
+            ..Default::default()
+        };
+
+        // 提取最近的工具结果
+        for msg in self.messages.iter().rev() {
+            if msg.role == "tool" {
+                evidence.last_tool_result = Some(msg.content.as_text());
+                break;
+            }
+        }
+
+        evidence
+    }
+
+    /// 查找原始用户请求（首个非系统 user message）
+    ///
+    /// Goal Gate 用它判断用户请求是否需要工具操作。
+    pub(super) fn find_original_user_request(&self) -> Option<String> {
+        for msg in &self.messages {
+            if msg.role == "user" {
+                return Some(msg.content.as_text());
+            }
+        }
+        None
+    }
+
+    /// 检查用户请求是否需要工具操作
+    ///
+    /// 通过关键词匹配判断：如果请求包含动作动词（创建/修改/删除/运行等），
+    /// 则判定为需要工具操作。
+    pub(super) fn request_needs_tools(request: &str) -> bool {
+        let request_lower = request.to_lowercase();
+        let action_keywords = [
+            "创建",
+            "修改",
+            "删除",
+            "运行",
+            "执行",
+            "安装",
+            "配置",
+            "实现",
+            "添加",
+            "移除",
+            "重构",
+            "测试",
+            "部署",
+            "构建",
+            "修复",
+            "更新",
+            "检查",
+            "分析",
+            "create",
+            "modify",
+            "delete",
+            "run",
+            "execute",
+            "install",
+            "configure",
+            "implement",
+            "add",
+            "remove",
+            "refactor",
+            "test",
+            "deploy",
+            "build",
+            "fix",
+            "update",
+            "check",
+            "analyze",
+        ];
+        action_keywords.iter().any(|k| request_lower.contains(k))
+    }
+
+    /// 若工具执行结果携带后台 ID，把「等它跑完」登记为**异步工具任务**。
+    ///
+    /// 被"前台超时/空闲超时自动转后台"（见 executor.rs）的 `run_command` 返回
+    /// `background_id=Some(id)`。这里把后台看护登记成异步工具任务：
+    /// 每 60s 轮询后台进程输出，有进展重置计数继续等；连续 10 次（10×60s）无
+    /// 任何进展则 kill 进程树并向 GUI 发布可见错误。进程结束时，把「退出码 +
+    /// 输出尾部」**回填到该次调用的 tool_result** —— v1.0.446 之前这段结果
+    /// 只进 GUI 事件，模型永远不知道后台命令成功还是失败（注册表里自 v1.0.439
+    /// 起已无任何可查询后台输出的工具，结论根本无处可取）。
+    ///
+    /// 登记为 `blocking = false`：后台命令可能是长期服务（dev server 之类），
+    /// 不能因为它没退出就卡住整轮收尾；只要在收尾前跑完，结果照样回填。
+    /// 同一 id 只在同一 agent 运行期内 watch 一次。
+    pub(super) fn maybe_spawn_background_watch(
+        &mut self,
+        tc: &ToolCall,
+        exec_result: &mut sinocode_tools::types::ToolExecutionResult,
+    ) {
+        let Some(bg_id) = exec_result.background_id else {
+            return;
+        };
+        if !self.watched_backgrounds.insert(bg_id) {
+            // 已在看护中，跳过避免重复 spawn
+            return;
+        }
+        let executor = self.executor.clone();
+        let event_tx = self.event_tx.clone();
+        let session_id = self.session_id.clone();
+        let command = exec_result
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .lines()
+            .find(|l| l.starts_with("命令:"))
+            .map(|l| l.trim_start_matches("命令:").trim().to_string())
+            .unwrap_or_else(|| format!("后台命令 #{}", bg_id));
+        // 初始输出长度以返回内容为准（ToolExecutionResult 不保留 stdout/stderr，
+        // 后台看护以"返回内容长度"为基线，后续步进看后台缓冲增长）。
+        let initial_len = exec_result.content.as_ref().map(|s| s.len()).unwrap_or(0);
+        let label = format!("后台命令 #{}", bg_id);
+        self.register_async_tool(
+            crate::async_tool::AsyncTaskMeta {
+                call_id: tc.id.clone(),
+                tool_name: tc.function.name.clone(),
+                label: label.clone(),
+                max_wait_secs: crate::async_tool::ASYNC_TOOL_MAX_WAIT_SECS,
+                total: 0,
+                blocking: false,
+            },
+            Self::watch_background_process(
+                executor,
+                event_tx,
+                session_id,
+                bg_id,
+                command,
+                initial_len,
+            ),
+        );
+        // 标记本次调用为异步：占位结果先落地，真实结果由看护完成时回填。
+        exec_result.async_pending = Some(sinocode_tools::types::AsyncPending {
+            task_id: bg_id.to_string(),
+            label,
+            max_wait_secs: 0,
+        });
+    }
+
+
+    /// 后台进程看护轮询任务（每 60 秒）。
+    ///
+    /// - 进程自然完成（`running=false`）→ 发事件告知 GUI 结束与退出码，不再看护。
+    /// - 输出有增长（`len > last_output_len`）→ 有进展，重置静默计数，继续轮询。
+    /// - 连续 10 次检查（10×60s = 10 分钟）无任何输出增长且进程仍存活 → `kill_background_process`
+    ///   终止进程树，向 GUI 发布"长时间无进展已终止"的可见错误，退出。
+    /// - 后台 id 已不存在 / executor 释放 → 退出。
+    ///
+    /// v1.0.445：轮询间隔 120s → 60s（用户要求"每过 60 秒轮询一次"），
+    /// 静默容忍次数 5 → 10（间隔减半后总时长仍约 10 分钟，判定标准不变）。
+    pub(super) async fn watch_background_process(
+        executor: Arc<ToolExecutor>,
+        event_tx: mpsc::Sender<AgentStreamEvent>,
+        session_id: Option<String>,
+        bg_id: u64,
+        command: String,
+        initial_output_len: usize,
+    ) -> crate::async_tool::AsyncToolOutcome {
+        /// 轮询间隔（秒）：与用户约定的 60s 对齐。
+        const POLL_INTERVAL_SECS: u64 = 60;
+        /// 连续无输出增长多少次判定卡死（10 × 60s = 10 分钟）。
+        const MAX_SILENT_CHECKS: u32 = 10;
+
+        let watch_started = std::time::Instant::now();
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(POLL_INTERVAL_SECS));
+        // 首次 tick 立即触发一次初始检查
+        interval.tick().await;
+        let mut last_output_len = initial_output_len;
+        let mut silent_checks = 0u32;
+
+        loop {
+            interval.tick().await;
+            let info = executor.check_background_process(bg_id).await;
+            let info = match info {
+                Ok(info) => info,
+                Err(_) => {
+                    // 后台 id 已不存在（已清理/被外部 kill），无需再看护
+                    tracing::debug!("后台看护：后台进程 {} 已不存在，退出看护", bg_id);
+                    return crate::async_tool::AsyncToolOutcome::failure(format!(
+                        "后台进程 #{} 已不存在（已被清理或被外部终止）",
+                        bg_id
+                    ))
+                    .with_elapsed_ms(watch_started.elapsed().as_millis() as u64);
+                }
+            };
+
+            if !info.running {
+                // v1.0.445：进程结束，主动把结果（退出码 + 尾部输出）推给用户，
+                // 而不是静默退出让用户无从判断命令成功还是失败。
+                let tail: String = {
+                    let mut s = info.stdout.clone();
+                    s.push_str(&info.stderr);
+                    if s.chars().count() > 2000 {
+                        let skipped = s.chars().count() - 2000;
+                        format!("...[前 {} 字符省略]\n{}", skipped, {
+                            let idx = s
+                                .char_indices()
+                                .nth(skipped)
+                                .map(|(i, _)| i)
+                                .unwrap_or(0);
+                            &s[idx..]
+                        })
+                    } else {
+                        s
+                    }
+                };
+                let msg = match info.exit_code {
+                    Some(0) => format!(
+                        "后台命令\"{}\"已执行完成（退出码 0）。\n[输出尾部]\n{}",
+                        command, tail
+                    ),
+                    Some(code) => format!(
+                        "后台命令\"{}\"已结束，但退出码非 0（{}）。\n[输出尾部]\n{}",
+                        command, code, tail
+                    ),
+                    None => format!(
+                        "后台命令\"{}\"已结束（未取到退出码，可能被系统回收）。\n[输出尾部]\n{}",
+                        command, tail
+                    ),
+                };
+                // v1.0.467：区分成功与失败的事件语义。此前无论退出码 0（成功）还是
+                // 非 0，一律发 Warning + publish_error —— 成功提示被前端染成黄色、
+                // 又走了 error 总线，观感像"出问题了需介入"。改为：退出码 0 发 System
+                // （中性灰，前端以信息框展示，不用警告色）；仅非 0 / 取不到退出码才
+                // 走 Warning + publish_error 的警示通路。
+                if info.exit_code == Some(0) {
+                    let _ = event_tx.send(AgentStreamEvent::System(msg.clone())).await;
+                } else {
+                    let _ = event_tx.send(AgentStreamEvent::Warning(msg.clone())).await;
+                    if let Some(sid) = session_id.as_deref() {
+                        crate::event_bus::publish_error(sid, "background_watchdog", &msg);
+                    }
+                }
+                tracing::info!("后台看护：进程 {} 已结束（exit={:?}）", bg_id, info.exit_code);
+                // v1.0.446：结果回填给模型（此前只进 GUI，模型无从得知成败）
+                let outcome = match info.exit_code {
+                    Some(0) => crate::async_tool::AsyncToolOutcome::success(msg),
+                    _ => crate::async_tool::AsyncToolOutcome::failure(msg),
+                };
+                return outcome.with_elapsed_ms(watch_started.elapsed().as_millis() as u64);
+            }
+
+            let current_len = info.stdout.len() + info.stderr.len();
+            if current_len > last_output_len {
+                silent_checks = 0;
+                last_output_len = current_len;
+                tracing::info!(
+                    "后台看护：进程 {} 有新增输出，重置静默计数（len={}）",
+                    bg_id,
+                    current_len
+                );
+                continue;
+            }
+
+            silent_checks += 1;
+            if silent_checks >= MAX_SILENT_CHECKS {
+                // 连续 10×60s 无进展：判定卡死，kill + 报错
+                let msg = format!(
+                    "后台命令\"{}\"连续 {} 次（约 {} 分钟）检查无任何新输出，判定为卡死，已自动终止。",
+                    command,
+                    MAX_SILENT_CHECKS,
+                    MAX_SILENT_CHECKS as u64 * POLL_INTERVAL_SECS / 60
+                );
+                let _ = event_tx.send(AgentStreamEvent::Error(msg.clone())).await;
+                if let Some(sid) = session_id.as_deref() {
+                    crate::event_bus::publish_error(sid, "background_watchdog", &msg);
+                }
+                let _ = executor.kill_background_process(bg_id).await;
+                tracing::warn!("后台看护：进程 {} 连续 {} 次无进展，已 kill\n{}", bg_id, MAX_SILENT_CHECKS, msg);
+                return crate::async_tool::AsyncToolOutcome::failure(msg)
+                    .with_elapsed_ms(watch_started.elapsed().as_millis() as u64);
+            }
+            tracing::debug!(
+                "后台看护：进程 {} 第 {} 次检查无新输出（len={}），继续观察",
+                bg_id,
+                silent_checks,
+                current_len
+            );
+        }
+    }
+}

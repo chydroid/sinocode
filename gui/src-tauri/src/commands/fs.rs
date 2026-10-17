@@ -1,0 +1,665 @@
+// =============================================================================
+// Tauri Commands - 文件系统
+// =============================================================================
+
+use std::sync::Arc;
+
+use crate::commands::util::{get_project_root, validate_path_within_root};
+use crate::dto::*;
+use crate::state::PreviewServerHandle;
+use crate::{decode_file_content, AppState};
+
+/// 列出目录内容
+#[tauri::command]
+pub(crate) async fn list_directory(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<Vec<FileEntry>, String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+    let mut entries = Vec::new();
+    let ignore_dirs = [
+        ".git",
+        "node_modules",
+        "target",
+        "__pycache__",
+        ".vs",
+        "dist",
+    ];
+
+    let mut read_dir = tokio::fs::read_dir(&validated)
+        .await
+        .map_err(|e| format!("读取目录失败: {}", e))?;
+
+    while let Some(entry) = read_dir.next_entry().await.map_err(|e| e.to_string())? {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if ignore_dirs.contains(&name.as_str()) {
+            continue;
+        }
+
+        let entry_path = entry.path().to_string_lossy().to_string();
+        let metadata = entry.metadata().await.map_err(|e| e.to_string())?;
+        let is_dir = metadata.is_dir();
+        let size = if is_dir { None } else { Some(metadata.len()) };
+
+        entries.push(FileEntry {
+            name,
+            path: entry_path,
+            is_dir,
+            children: None,
+            size,
+        });
+    }
+
+    // 目录优先，然后按名称排序
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    Ok(entries)
+}
+
+/// 列出文件（兼容旧前端接口）
+#[tauri::command]
+pub(crate) async fn list_files(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<Vec<FileEntry>, String> {
+    // 复用 list_directory 实现
+    list_directory(state, path).await
+}
+
+/// 列出项目所有文件（相对路径），用于 @file 引用补全
+///
+/// 递归扫描项目根目录，跳过构建产物和依赖目录，
+/// 返回相对路径列表（使用 / 分隔符），最多 1000 个文件。
+#[tauri::command]
+pub(crate) async fn list_project_files(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<ProjectFile>, String> {
+    let root_str = get_project_root(&state).await;
+    let root = std::path::PathBuf::from(&root_str);
+
+    let files = tokio::task::spawn_blocking(move || -> Vec<ProjectFile> {
+        let mut results = Vec::new();
+        walk_project_files(&root, &root, &mut results, 1000);
+        results
+    })
+    .await
+    .map_err(|e| format!("列出项目文件失败: {}", e))?;
+
+    Ok(files)
+}
+
+/// 递归收集项目文件，跳过忽略目录
+pub(crate) fn walk_project_files(
+    base: &std::path::Path,
+    dir: &std::path::Path,
+    results: &mut Vec<ProjectFile>,
+    max: usize,
+) {
+    if results.len() >= max {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let ignored = [
+        "target",
+        "node_modules",
+        ".git",
+        "dist",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "env",
+        ".tox",
+        ".cache",
+        "coverage",
+        ".next",
+        ".nuxt",
+        "out",
+        "vendor",
+        ".idea",
+        ".vscode",
+        ".sinocode",
+    ];
+    for entry in entries.flatten() {
+        if results.len() >= max {
+            return;
+        }
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') || ignored.contains(&name) {
+            continue;
+        }
+        if path.is_dir() {
+            walk_project_files(base, &path, results, max);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(base) {
+                results.push(ProjectFile {
+                    path: rel.to_string_lossy().replace('\\', "/"),
+                    name: name.to_string(),
+                });
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn read_file_content(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<String, String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+
+    // M16 修复：IPC 消息大小限制，避免大文件传输导致前端 OOM 或 Tauri IPC 失败
+    // Tauri IPC 默认对大消息有传输限制，超过 5MB 的文件应通过分片或外部编辑器打开
+    const MAX_IPC_FILE_SIZE: u64 = 5 * 1024 * 1024; // 5 MB
+    let metadata = tokio::fs::metadata(&validated)
+        .await
+        .map_err(|e| format!("读取文件元数据失败: {}", e))?;
+    if metadata.len() > MAX_IPC_FILE_SIZE {
+        return Err(format!(
+            "文件过大（{} MB），超过 IPC 传输上限 5 MB。请使用外部编辑器打开，或通过 offset/limit 参数分片读取。",
+            metadata.len() / 1024 / 1024
+        ));
+    }
+
+    tokio::fs::read(&validated)
+        .await
+        .map(|bytes| decode_file_content(&bytes))
+        .map_err(|e| format!("读取文件失败: {}", e))
+}
+
+/// 读取文件（兼容旧前端接口）
+#[tauri::command]
+pub(crate) async fn read_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<String, String> {
+    read_file_content(state, path).await
+}
+
+/// R21: 启动 HTML 文件预览临时 http 服务器，返回服务根地址
+///
+/// 绑定 127.0.0.1 随机端口，服务该 HTML 文件所在目录，使 iframe 内相对引用的
+/// CSS/JS/图片 可正常加载（直接渲染 file:// 或 srcDoc 时这些 JS 无法工作）。
+/// 前端用返回地址拼接 `/{encodeURIComponent(文件名)}` 作为 iframe 的 src。
+#[tauri::command]
+pub(crate) async fn start_preview_server(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<String, String> {
+    // 先停止旧预览服务器，避免重复启动占用端口
+    stop_preview_server_inner(&state).await;
+
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+    let metadata = tokio::fs::metadata(&validated)
+        .await
+        .map_err(|e| format!("预览文件不存在或不可读: {}", e))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "仅支持预览文件，给定路径不是文件: {}",
+            validated.display()
+        ));
+    }
+    let fext = validated
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if fext != "html" && fext != "htm" {
+        return Err(format!("仅支持预览 .html/.htm 文件，实际为 .{}", fext));
+    }
+
+    let file_name = validated
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "无法解析预览文件名".to_string())?;
+    let server_root = validated
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("绑定预览服务器端口失败: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("获取预览端口失败: {}", e))?
+        .port();
+
+    // 仅服务该 html 所在目录；fallback 到该目录，相对资源可正确加载
+    let serve_dir =
+        tower_http::services::ServeDir::new(&server_root).append_index_html_on_directories(true);
+    let app = axum::Router::new().fallback_service(serve_dir);
+    let task = tauri::async_runtime::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!("HTML 预览服务器退出异常: {}", e);
+        }
+    });
+
+    let mut guard = state.preview_server.lock().await;
+    if let Some(prev) = guard.take() {
+        prev.task.abort();
+    }
+    *guard = Some(PreviewServerHandle { task });
+
+    tracing::info!(
+        "已启动 HTML 预览服务器: http://127.0.0.1:{}/{} (root={})",
+        port,
+        file_name,
+        server_root.display()
+    );
+    Ok(format!("http://127.0.0.1:{}", port))
+}
+
+/// R21: 停止 HTML 文件预览临时 http 服务器（关闭预览/切换标签时调用）
+#[tauri::command]
+pub(crate) async fn stop_preview_server(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    stop_preview_server_inner(&state).await;
+    Ok(())
+}
+
+pub(crate) async fn stop_preview_server_inner(state: &AppState) {
+    if let Some(handle) = state.preview_server.lock().await.take() {
+        handle.task.abort();
+    }
+}
+
+/// 写入文件
+#[tauri::command]
+pub(crate) async fn write_file_content(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    // M16 修复：IPC 写入大小限制，避免前端误传超大内容
+    const MAX_IPC_WRITE_SIZE: usize = 10 * 1024 * 1024; // 10 MB
+    if content.len() > MAX_IPC_WRITE_SIZE {
+        return Err(format!(
+            "写入内容过大（{} MB），超过 IPC 写入上限 10 MB。请使用外部编辑器或分片写入。",
+            content.len() / 1024 / 1024
+        ));
+    }
+
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, false).await?;
+    if let Some(parent) = validated.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("创建目录失败: {}", e))?;
+    }
+    tokio::fs::write(&validated, &content)
+        .await
+        .map_err(|e| format!("写入文件失败: {}", e))
+}
+
+/// 写入文件（兼容旧前端接口）
+#[tauri::command]
+pub(crate) async fn write_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    write_file_content(state, path, content).await
+}
+
+/// 创建目录（兼容旧前端接口）
+///
+/// 前端 FileTree 组件使用此命令创建新文件夹。
+#[tauri::command]
+pub(crate) async fn create_dir(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, false).await?;
+    tokio::fs::create_dir_all(&validated)
+        .await
+        .map_err(|e| format!("创建目录失败: {}", e))
+}
+
+/// 删除文件或目录
+///
+/// 前端 FileTree 组件使用此命令删除文件或文件夹。
+#[tauri::command]
+pub(crate) async fn delete_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+    let meta = tokio::fs::metadata(&validated)
+        .await
+        .map_err(|e| format!("获取文件信息失败: {}", e))?;
+    if meta.is_dir() {
+        tokio::fs::remove_dir_all(&validated)
+            .await
+            .map_err(|e| format!("删除目录失败: {}", e))
+    } else {
+        tokio::fs::remove_file(&validated)
+            .await
+            .map_err(|e| format!("删除文件失败: {}", e))
+    }
+}
+
+/// 重命名/移动文件或目录
+///
+/// R16-DEEP-037: 前端 FileTree 右键菜单使用此命令重命名文件或文件夹。
+#[tauri::command]
+pub(crate) async fn rename_file(
+    state: tauri::State<'_, Arc<AppState>>,
+    old_path: String,
+    new_path: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let validated_old = validate_path_within_root(&old_path, &project_root, true).await?;
+    let validated_new = validate_path_within_root(&new_path, &project_root, false).await?;
+    tokio::fs::rename(&validated_old, &validated_new)
+        .await
+        .map_err(|e| format!("重命名失败: {}", e))
+}
+
+/// 复制文件或目录（递归复制目录）
+///
+/// R16-DEEP-037: 前端 FileTree 右键菜单使用此命令复制文件或文件夹。
+#[tauri::command]
+pub(crate) async fn copy_entry(
+    state: tauri::State<'_, Arc<AppState>>,
+    src_path: String,
+    dest_path: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let validated_src = validate_path_within_root(&src_path, &project_root, true).await?;
+    let validated_dest = validate_path_within_root(&dest_path, &project_root, false).await?;
+
+    let meta = tokio::fs::metadata(&validated_src)
+        .await
+        .map_err(|e| format!("获取源文件信息失败: {}", e))?;
+
+    if meta.is_dir() {
+        // 递归复制目录
+        tokio::task::spawn_blocking(move || {
+            copy_dir_recursive(
+                std::path::Path::new(&validated_src),
+                std::path::Path::new(&validated_dest),
+            )
+        })
+        .await
+        .map_err(|e| format!("复制任务失败: {}", e))?
+        .map_err(|e| format!("复制目录失败: {}", e))
+    } else {
+        tokio::fs::copy(&validated_src, &validated_dest)
+            .await
+            .map_err(|e| format!("复制文件失败: {}", e))?;
+        Ok(())
+    }
+}
+
+/// 递归复制目录的辅助函数
+pub(crate) fn copy_dir_recursive(
+    src: &std::path::Path,
+    dest: &std::path::Path,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dest_path = dest.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&src_path, &dest_path)?;
+        } else {
+            std::fs::copy(&src_path, &dest_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// 在系统文件资源管理器中打开目录或选中文件
+///
+/// R16-DEEP-037: 前端 FileTree 右键菜单使用此命令在 Windows 资源管理器中打开。
+#[tauri::command]
+pub(crate) async fn open_in_explorer(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let mut cmd = std::process::Command::new("explorer");
+        cmd.arg(&validated).creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("打开资源管理器失败: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&validated)
+            .spawn()
+            .map_err(|e| format!("打开 Finder 失败: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&validated)
+            .spawn()
+            .map_err(|e| format!("打开文件管理器失败: {}", e))?;
+        Ok(())
+    }
+}
+
+/// 使用系统默认关联应用打开文件（Word/Excel/PPT/PDF/图片/压缩包等二进制文档）
+///
+/// 与 open_in_explorer（在资源管理器中定位文件）不同，本命令把文件交给
+/// 系统默认应用打开；若系统无关联应用则返回错误，前端据此提示用户，
+/// 避免将二进制内容读入编辑器显示为乱码。
+#[tauri::command]
+pub(crate) async fn open_path_external(path: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let mut cmd = std::process::Command::new("cmd");
+        // start "" "path"：交给系统默认关联应用打开；引号包裹路径避免空格/特殊字符问题
+        cmd.args(["/c", "start", "", &path])
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("调用系统默认应用打开失败（可能没有关联的应用程序）: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("打开失败（可能没有关联的应用程序）: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("打开失败（可能没有关联的应用程序）: {}", e))?;
+        Ok(())
+    }
+}
+
+/// 按扩展名推断图片 MIME 类型（用于图片预览 data URL）
+pub(crate) fn image_mime_for_path(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "tif" | "tiff" => "image/tiff",
+        "svg" => "image/svg+xml",
+        _ => return None,
+    })
+}
+
+/// 读取图片文件为 data URL（资源管理器中双击图片在 GUI 内正确预览，而非二进制乱码）
+#[tauri::command]
+pub(crate) async fn read_image_data(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<String, String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+
+    // 图片预览上限：base64 后约膨胀 1.33 倍，避免 IPC 传输过大
+    const MAX_IMAGE_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
+    let metadata = tokio::fs::metadata(&validated)
+        .await
+        .map_err(|e| format!("读取图片元数据失败: {}", e))?;
+    if metadata.len() > MAX_IMAGE_SIZE {
+        return Err(format!(
+            "图片过大（{} MB），超过预览上限 10 MB，请使用系统默认应用打开。",
+            metadata.len() / 1024 / 1024
+        ));
+    }
+
+    let bytes = tokio::fs::read(&validated)
+        .await
+        .map_err(|e| format!("读取图片失败: {}", e))?;
+    let mime = image_mime_for_path(&validated).unwrap_or("image/png");
+    Ok(format!(
+        "data:{};base64,{}",
+        mime,
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)
+    ))
+}
+
+/// 搜索文件名
+///
+/// 递归遍历目录树，返回文件名包含指定模式的文件路径列表。
+/// 跳过隐藏目录和常见忽略目录（node_modules、target 等）。
+#[tauri::command]
+pub(crate) async fn search_files(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+    pattern: String,
+) -> Result<Vec<String>, String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+    let root = validated;
+    let pattern_lower = pattern.to_lowercase();
+
+    // 使用 spawn_blocking 将同步 I/O 移到专用线程池，避免阻塞 tokio 运行时
+    let results = tokio::task::spawn_blocking(move || {
+        let mut results = Vec::new();
+        fn walk_dir(dir: &std::path::Path, pattern: &str, results: &mut Vec<String>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if name.starts_with('.')
+                            || name == "node_modules"
+                            || name == "target"
+                            || name == "__pycache__"
+                            || name == "dist"
+                            || name == ".git"
+                        {
+                            continue;
+                        }
+                        walk_dir(&path, pattern, results);
+                    } else if path.is_file() {
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if name.to_lowercase().contains(pattern) {
+                            results.push(path.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        walk_dir(&root, &pattern_lower, &mut results);
+        results.truncate(200);
+        results
+    })
+    .await
+    .map_err(|e| format!("搜索任务失败: {}", e))?;
+
+    Ok(results)
+}
+
+/// 搜索文件内容
+///
+/// 递归遍历目录树，在文件内容中搜索包含指定模式的行。
+/// 返回匹配的文件路径、行号和预览。
+#[tauri::command]
+pub(crate) async fn grep_content(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+    pattern: String,
+) -> Result<Vec<GrepResult>, String> {
+    let project_root = get_project_root(&state).await;
+    let validated = validate_path_within_root(&path, &project_root, true).await?;
+    let root = validated;
+
+    // 使用 spawn_blocking 将同步 I/O 移到专用线程池，避免阻塞 tokio 运行时
+    let results = tokio::task::spawn_blocking(move || {
+        let mut results = Vec::new();
+        fn walk_dir(dir: &std::path::Path, pattern: &str, results: &mut Vec<GrepResult>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if name.starts_with('.')
+                            || name == "node_modules"
+                            || name == "target"
+                            || name == "__pycache__"
+                            || name == "dist"
+                            || name == ".git"
+                        {
+                            continue;
+                        }
+                        walk_dir(&path, pattern, results);
+                    } else if path.is_file() {
+                        if let Ok(content) = std::fs::read(&path).map(|b| decode_file_content(&b)) {
+                            for (line_num, line) in content.lines().enumerate() {
+                                if line.contains(pattern) {
+                                    let preview: String = line.trim().chars().take(200).collect();
+                                    results.push(GrepResult {
+                                        path: path.to_string_lossy().to_string(),
+                                        line: line_num + 1,
+                                        preview,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        walk_dir(&root, &pattern, &mut results);
+        results.truncate(100);
+        results
+    })
+    .await
+    .map_err(|e| format!("搜索任务失败: {}", e))?;
+
+    Ok(results)
+}

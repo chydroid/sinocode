@@ -1,0 +1,770 @@
+// =============================================================================
+// SinoCode Core - Agent Loop: 流式推理辅助
+// =============================================================================
+
+use super::*;
+
+impl AgentLoop {
+
+    // =========================================================================
+    // 流式推理辅助方法
+    // =========================================================================
+
+    /// 尝试流式推理，如果模型不支持则回退到非流式
+    ///
+    /// 返回 (内容文本, 工具调用列表, 使用量, 规则触发结果)
+    pub(super) async fn try_stream_inference(
+        &mut self,
+        request: ChatRequest,
+    ) -> CoreResult<(
+        String,
+        Vec<ToolCall>,
+        Option<sinocode_models::types::Usage>,
+        Option<crate::stream_rules::RuleTriggerResult>,
+        Option<String>,
+    )> {
+        // 借鉴 jcode `log_openai_stream_lifecycle`：记录流式推理生命周期阶段
+        let lifecycle_start = std::time::Instant::now();
+        let model_name = self.model_name().to_string();
+        info!(
+            "[stream_lifecycle] https_request_start model={} messages={} tools={}",
+            model_name,
+            request.messages.len(),
+            request.tools.as_ref().map(|t| t.len()).unwrap_or(0)
+        );
+
+        // 尝试流式推理
+        match self.provider.chat_stream(request.clone()).await {
+            Ok(stream) => {
+                let connect_elapsed = lifecycle_start.elapsed();
+                info!(
+                    "[stream_lifecycle] https_connected elapsed_ms={} model={}",
+                    connect_elapsed.as_millis(),
+                    model_name
+                );
+                let result = self.collect_stream(stream).await;
+                let total_elapsed = lifecycle_start.elapsed();
+                info!(
+                    "[stream_lifecycle] stream_completed elapsed_ms={} model={} content_len={}",
+                    total_elapsed.as_millis(),
+                    model_name,
+                    result.as_ref().map(|(c, _, _, _, _)| c.len()).unwrap_or(0)
+                );
+                result
+            }
+            Err(stream_err) => {
+                // R12-F17: 保留原始流式错误，避免丢失诊断信息（如认证失败 vs 不支持流式）
+                let elapsed = lifecycle_start.elapsed();
+                warn!(
+                    "[stream_lifecycle] https_http_error elapsed_ms={} error=\"{}\"",
+                    elapsed.as_millis(),
+                    stream_err
+                );
+                debug!("流式推理不可用（{}），回退到非流式", stream_err);
+                let response = self.provider.chat(request).await.map_err(|e| {
+                    CoreError::ModelError(format!(
+                        "流式推理失败: {}; 非流式回退也失败: {}",
+                        stream_err, e
+                    ))
+                })?;
+
+                let choice = response
+                    .choices
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| CoreError::ModelError("模型返回空响应".to_string()))?;
+
+                let content = choice.message.content.as_text();
+                let tool_calls = choice.message.tool_calls.unwrap_or_default();
+                let usage = Some(response.usage);
+                let finish_reason = Some(choice.finish_reason);
+
+                // 非流式也要检查规则
+                let trigger = self.stream_rules.check(&content);
+                if let Some(ref t) = trigger {
+                    let trigger_count = self.stream_rules.trigger_count(&t.rule_name);
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::RuleTriggered {
+                            rule_name: t.rule_name.clone(),
+                            matched_text: t.matched_text.clone(),
+                            reminder: t.reminder.clone(),
+                            trigger_count,
+                        })
+                        .await;
+                }
+
+                Ok((content, tool_calls, usage, trigger, finish_reason))
+            }
+        }
+    }
+
+    /// 尝试路由流式推理
+    ///
+    /// 使用路由器选择模型并执行流式推理。
+    pub(super) async fn try_route_stream_inference(
+        &mut self,
+        user_input: &str,
+        request: ChatRequest,
+    ) -> CoreResult<(
+        String,
+        Vec<ToolCall>,
+        Option<sinocode_models::types::Usage>,
+        Option<crate::stream_rules::RuleTriggerResult>,
+        Option<String>,
+    )> {
+        let router = self
+            .router
+            .as_ref()
+            .ok_or_else(|| CoreError::Internal("路由器未设置".to_string()))?;
+
+        match router
+            .route_and_chat_stream(user_input, request.clone())
+            .await
+        {
+            Ok(stream) => {
+                debug!("使用路由流式推理");
+                self.collect_stream(stream).await
+            }
+            Err(stream_err) => {
+                // R12-F17: 保留原始流式错误，避免丢失诊断信息
+                debug!("路由流式推理不可用（{}），回退到路由非流式", stream_err);
+                self.try_route_non_stream_inference(user_input, request)
+                    .await
+                    .map_err(|e| {
+                        CoreError::Internal(format!(
+                            "路由流式推理失败: {}; 路由非流式回退也失败: {}",
+                            stream_err, e
+                        ))
+                    })
+            }
+        }
+    }
+
+    /// 尝试路由非流式推理
+    ///
+    /// 使用路由器选择模型并执行非流式推理。
+    pub(super) async fn try_route_non_stream_inference(
+        &mut self,
+        user_input: &str,
+        request: ChatRequest,
+    ) -> CoreResult<(
+        String,
+        Vec<ToolCall>,
+        Option<sinocode_models::types::Usage>,
+        Option<crate::stream_rules::RuleTriggerResult>,
+        Option<String>,
+    )> {
+        let router = self
+            .router
+            .as_ref()
+            .ok_or_else(|| CoreError::Internal("路由器未设置".to_string()))?;
+
+        let response = router
+            .route_and_chat(user_input, request)
+            .await
+            .map_err(|e| CoreError::ModelError(format!("{}", e)))?;
+
+        let choice = response
+            .choices
+            .into_iter()
+            .next()
+            .ok_or_else(|| CoreError::ModelError("模型返回空响应".to_string()))?;
+
+        let content = choice.message.content.as_text();
+        let tool_calls = choice.message.tool_calls.unwrap_or_default();
+        let usage = Some(response.usage);
+        let finish_reason = Some(choice.finish_reason);
+
+        // 非流式也要检查规则
+        let trigger = self.stream_rules.check(&content);
+        if let Some(ref t) = trigger {
+            let trigger_count = self.stream_rules.trigger_count(&t.rule_name);
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::RuleTriggered {
+                    rule_name: t.rule_name.clone(),
+                    matched_text: t.matched_text.clone(),
+                    reminder: t.reminder.clone(),
+                    trigger_count,
+                })
+                .await;
+        }
+
+        Ok((content, tool_calls, usage, trigger, finish_reason))
+    }
+
+    /// 从流式响应中收集完整内容和工具调用
+    pub(super) async fn collect_stream(
+        &mut self,
+        mut stream: Box<
+            dyn futures::Stream<Item = sinocode_models::error::ModelResult<ChatStreamChunk>>
+                + Unpin
+                + Send,
+        >,
+    ) -> CoreResult<(
+        String,
+        Vec<ToolCall>,
+        Option<sinocode_models::types::Usage>,
+        Option<crate::stream_rules::RuleTriggerResult>,
+        Option<String>,
+    )> {
+        let mut content = String::new();
+        let mut tool_calls_map: std::collections::HashMap<u32, ToolCall> =
+            std::collections::HashMap::new();
+        let mut last_usage: Option<sinocode_models::types::Usage> = None;
+        let mut rule_trigger: Option<crate::stream_rules::RuleTriggerResult> = None;
+        let mut finish_reason: Option<String> = None;
+        // 重置思考标志（在本次推理中如果收到 thinking delta 会被设为 true）
+        self.last_inference_had_thinking = false;
+        // 重置累计思考内容（v1.0.444：随助手消息持久化用）
+        self.last_inference_reasoning = None;
+        // 本轮累计的思考文本（delta 思考 + 末尾 message 兜底思考）
+        let mut reasoning_accumulated = String::new();
+
+        // ── 思考增量限流缓冲 ──
+        // 高频率 thinking 增量若逐条发送，会洪泛前端 IPC 与渲染主线程
+        // （冻结根因之一：单次任务 5000+ 条 Thinking 事件拖垮 UI）。
+        // 50ms 内合并多个小块为一条 Thinking 事件；缓冲超 200 字符立即冲刷。
+        let mut thinking_buffer = String::new();
+        let mut last_thinking_flush = std::time::Instant::now();
+        let thinking_flush_interval = std::time::Duration::from_millis(50);
+        const THINKING_BUFFER_MAX: usize = 200;
+        let thinking_tx = self.event_tx.clone();
+        let flush_thinking = |buffer: &mut String, last_flush: &mut std::time::Instant| {
+            if buffer.is_empty() {
+                return;
+            }
+            if thinking_tx
+                .try_send(AgentStreamEvent::Thinking {
+                    content: std::mem::take(buffer),
+                })
+                .is_err()
+            {
+                tracing::trace!("Thinking 事件因通道满被丢弃");
+            }
+            *last_flush = std::time::Instant::now();
+        };
+
+        // ── 无正文输出超时检测 ──
+        // 模型持续输出 thinking/工具调用但从不产出正文 Token 时，idle 超时与
+        // 总超时都无法及时兜底（thinking 数据持续流动使连接保持活跃），
+        // 导致 Agent 长时间空转（"无限思考"或"思考+工具调用循环"）。
+        // 超过阈值即强制中断本次推理。
+        let thinking_only_timeout_secs = self.config.thinking_only_timeout_secs;
+        let thinking_only_enabled = thinking_only_timeout_secs > 0;
+        let thinking_only_timeout = std::time::Duration::from_secs(thinking_only_timeout_secs);
+        // 最近一次正文 Token 输出的时间点。仅正文重置；thinking/工具调用不重置，
+        // 否则"思考+工具调用循环"会不断刷新计时器导致超时永远失效（冻结根因）。
+        let mut last_content_instant = std::time::Instant::now();
+        // 是否已产生任何输出（thinking/工具调用/正文），用于区分"无输出"与"空转循环"
+        let mut has_any_output = false;
+
+        // ── 退化思考流熔断（v1.0.389）──
+        // 实测故障（9-25 08:03 会话）：模型思考流退化为重复垃圾——单个 turn 内
+        // 1247 条 "lock"/"locklock" 增量，共 1263 条 Thinking 事件。此时连接始终
+        // 有数据、idle 超时永不触发，只能等 thinking_only_timeout（默认 180s）兜底，
+        // 用户看到的是"回答完就没完没了地思考"。
+        // 这里对"尚未产出任何正文"的思考流做内容退化检测，命中即立刻熔断；
+        // 判定规则见 DEGENERATE_THINKING_* 常量与 detect_degenerate_thinking。
+        let mut thinking_total_len: usize = 0;
+        let mut thinking_distinct: std::collections::HashSet<char> =
+            std::collections::HashSet::new();
+        let mut last_thinking_delta: Option<String> = None;
+        let mut last_thinking_delta_repeat: usize = 0;
+
+        // M6 加固：流式推理过程支持取消
+        //
+        // 此前 `while let Some(chunk_result) = stream.next().await` 会阻塞在 stream 上，
+        // 即使用户已触发 cancellation_token，仍需等待下一个 chunk 到达才能退出。
+        // 改造为 `tokio::select! { biased; 取消分支优先; stream.next() 分支 }`：
+        // - 取消信号到达时立即退出循环（保留已收集的部分内容/tool_calls）
+        // - stream 自然结束（None）或收到 chunk 时走原逻辑
+        //
+        // 注意：取消退出后不返回 Err，而是按"正常结束"处理已收集到的部分内容，
+        // 让 step_infer 走完整路径（处理 tool_calls/文本响应），后续循环边界
+        // 的 is_cancelled() 检查会终止循环。这避免了"取消即丢弃已生成内容"，
+        // 同时仍能快速响应取消信号。
+        //
+        // 借鉴 jcode `stream_idle_timeout`：流式 idle 超时
+        // 在两个 chunk 之间若超过 idle_timeout 无数据，认为连接已断，
+        // 触发流中断处理（保留已收集内容，避免无限等待）。
+        let idle_timeout_secs = self.config.stream_idle_timeout_secs;
+        let idle_timeout = if idle_timeout_secs > 0 {
+            Some(std::time::Duration::from_secs(idle_timeout_secs))
+        } else {
+            None
+        };
+        let mut idle_missed_count: u32 = 0;
+        // idle 超时最多重试 1 次后放弃（共 2 次超时后终止）
+        // 关键修复：原重试 2 次（共 3 次超时）太长，会导致 LLM 长考时等待时间过长
+        const MAX_IDLE_RETRIES: u32 = 1;
+
+        // 借鉴 jcode `stream_keepalive_ticker`：应用层心跳事件
+        //
+        // 在流式推理期间定期发送 StreamKeepalive 事件，让客户端知道连接仍然活跃。
+        // 防止 SSE 代理/负载均衡器因空闲超时断开连接。
+        // 使用独立 task 实现，不干扰 collect_stream 主循环的 select! 逻辑。
+        // cancellation_token 触发时自动终止。
+        let keepalive_tx = self.event_tx.clone();
+        let keepalive_token = self.cancellation_token.clone();
+        let keepalive_handle = tokio::spawn(async move {
+            // 心跳间隔：15 秒（比常见代理超时 60 秒短得多）
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            // 跳过第一次立即触发（刚连接时不需要心跳）
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = keepalive_token.cancelled() => break,
+                    _ = interval.tick() => {
+                        let _ = keepalive_tx.try_send(AgentStreamEvent::StreamKeepalive {
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                        });
+                    }
+                }
+            }
+        });
+
+        loop {
+            let chunk_result = if let Some(timeout_dur) = idle_timeout {
+                tokio::select! {
+                    biased;
+                    _ = self.cancellation_token.cancelled() => {
+                        info!("推理流被用户取消（已收集 content 长度={}，tool_calls={})",
+                            content.len(), tool_calls_map.len());
+                        break;
+                    }
+                    _ = tokio::time::sleep(timeout_dur) => {
+                        // 借鉴 jcode `stream_idle_timeout`：idle 超时
+                        idle_missed_count += 1;
+                        warn!(
+                            "流式响应 idle 超时（{}秒无数据），第 {} 次超时（已收集 content 长度={}，tool_calls={}）",
+                            idle_timeout_secs, idle_missed_count,
+                            content.len(), tool_calls_map.len()
+                        );
+
+                        // 自愈行为：idle 超时后继续等待（第一次超时只是继续，不终止）。
+                        // 这是模型可自愈的内部事件（网络抖动 / LLM 长考），用户无需干预，
+                        // 故不向 UI 弹黄字、仅记日志（与 Goal/Task Gate 自愈静默一致）。
+                        warn!(
+                            "流式响应 idle 超时（{}秒无数据），第 {} 次超时，继续等待（自愈，不打扰用户）",
+                            idle_timeout_secs, idle_missed_count
+                        );
+
+                        // 关键修复：idle 超时后直接 break，不再 continue 重试
+                        // 原逻辑 continue 会导致反复触发 idle timeout，累计等待时间过长
+                        if idle_missed_count > MAX_IDLE_RETRIES {
+                            // 真正放弃：连续 2 次 idle 超时，终止本轮流式收集。
+                            // 此刻值得对用户诚实提示一次：已收集内容可能不完整。
+                            let _ = self.event_tx.try_send(AgentStreamEvent::Warning(
+                                "流式响应连续空闲超时，已终止本轮收集，已生成内容可能不完整。若回复异常请重试。".to_string(),
+                            ));
+                            warn!("流式响应 idle 超时达到最大重试次数 {}，终止流式收集", MAX_IDLE_RETRIES);
+                            if finish_reason.is_none() {
+                                finish_reason = Some("stream_idle_timeout".to_string());
+                            }
+                            break;
+                        }
+                        // 第一次超时后继续等待，但如果再次超时就终止
+                        continue;
+                    }
+                    chunk = stream.next() => match chunk {
+                        Some(c) => c,
+                        None => break,
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = self.cancellation_token.cancelled() => {
+                        info!("推理流被用户取消（已收集 content 长度={}，tool_calls={})",
+                            content.len(), tool_calls_map.len());
+                        break;
+                    }
+                    chunk = stream.next() => match chunk {
+                        Some(c) => c,
+                        None => break,
+                    }
+                }
+            };
+
+            match chunk_result {
+                Ok(chunk) => {
+                    // 收到新数据，重置 idle 超时计数器（连接活跃）
+                    idle_missed_count = 0;
+
+                    // 提取 usage（最后一个 chunk 可能包含）
+                    if let Some(usage) = chunk.usage {
+                        // 借鉴 jcode：流式 usage 实时更新
+                        // 在流式过程中收到 usage 时立即更新会话级统计，
+                        // 即使推理被中断（取消或错误），已收到的 usage 也能被记录
+                        if let Some(sid) = &self.session_id {
+                            // R15-DEEP-037: u32 加法先于 as u64 转换，两者之和超 u32::MAX 时
+                            // debug 模式 panic、release 模式 wrap-around，导致 token 统计错误。
+                            // 修复：先转 u64 再相加（对比 agent.rs:3643 的正确写法）。
+                            let total =
+                                (usage.prompt_tokens as u64) + (usage.completion_tokens as u64);
+                            let output = usage.completion_tokens as u64;
+                            if total > 0 {
+                                crate::session_metrics::record_token_usage(sid, total, output);
+                            }
+                        }
+                        last_usage = Some(usage);
+                    }
+
+                    for choice in chunk.choices {
+                        // 捕获 finish_reason（最后一个 chunk 会携带）
+                        if let Some(fr) = choice.finish_reason {
+                            finish_reason = Some(fr);
+                        }
+
+                        // 处理思考增量（扩展思考模式）
+                        //
+                        // v1.0.436 P1：见 `extract_stream_thinking`——
+                        // 同时读 thinking 与 reasoning_content 两个并列来源。
+                        let thinking_delta = extract_stream_thinking(&choice.delta);
+                        if let Some(thinking_delta) = thinking_delta {
+                            self.last_inference_had_thinking = true;
+                            // v1.0.444：累计思考内容，随助手消息持久化（含末尾 message 兜底思考）
+                            reasoning_accumulated.push_str(&thinking_delta);
+                            has_any_output = true;
+                            // v1.0.389：退化思考流统计（熔断判定在主循环末尾统一执行）
+                            thinking_total_len += thinking_delta.chars().count();
+                            if thinking_distinct.len() <= DEGENERATE_THINKING_MAX_DISTINCT_CHARS {
+                                for ch in thinking_delta.chars() {
+                                    thinking_distinct.insert(ch);
+                                    if thinking_distinct.len()
+                                        > DEGENERATE_THINKING_MAX_DISTINCT_CHARS
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            if last_thinking_delta.as_deref() == Some(thinking_delta.as_str()) {
+                                last_thinking_delta_repeat += 1;
+                            } else {
+                                last_thinking_delta = Some(thinking_delta.clone());
+                                last_thinking_delta_repeat = 1;
+                            }
+                            // 限流合并：累积到缓冲，按时间/大小阈值批量发送，
+                            // 避免高频率 thinking 事件洪泛前端（冻结根因之一）
+                            thinking_buffer.push_str(&thinking_delta);
+                            if last_thinking_flush.elapsed() >= thinking_flush_interval
+                                || thinking_buffer.len() >= THINKING_BUFFER_MAX
+                            {
+                                flush_thinking(&mut thinking_buffer, &mut last_thinking_flush);
+                            }
+                        }
+
+                        // 处理文本增量
+                        if let Some(token) = choice.delta.content {
+                            // 先冲刷思考缓冲，保证思考内容在正文之前显示
+                            flush_thinking(&mut thinking_buffer, &mut last_thinking_flush);
+                            // 收到正文输出，重置无正文超时计时
+                            last_content_instant = std::time::Instant::now();
+                            has_any_output = true;
+                            content.push_str(&token);
+                            // 发送流式 Token 事件
+                            // R4.3i: try_send 避免通道满时阻塞推理循环
+                            // R5-BUG-004: Token 是 UI 输出的核心数据，通道满时
+                            // 记录 debug 日志（不阻塞推理），便于诊断输出残缺。
+                            if self
+                                .event_tx
+                                .try_send(AgentStreamEvent::Token(token))
+                                .is_err()
+                            {
+                                tracing::trace!("Token 事件因通道满被丢弃");
+                            }
+
+                            // TTSR: 检查流式规则
+                            if let Some(trigger) = self.stream_rules.check(&content) {
+                                let trigger_count =
+                                    self.stream_rules.trigger_count(&trigger.rule_name);
+                                // R4.3i: try_send 避免通道满时阻塞推理循环
+                                if self
+                                    .event_tx
+                                    .try_send(AgentStreamEvent::RuleTriggered {
+                                        rule_name: trigger.rule_name.clone(),
+                                        matched_text: trigger.matched_text.clone(),
+                                        reminder: trigger.reminder.clone(),
+                                        trigger_count,
+                                    })
+                                    .is_err()
+                                {
+                                    tracing::debug!(
+                                        "RuleTriggered 事件因通道满被丢弃: rule={}",
+                                        trigger.rule_name
+                                    );
+                                }
+                                rule_trigger = Some(trigger);
+                                // 中止当前生成流
+                                break;
+                            }
+                        }
+
+                        // 处理工具调用增量
+                        if let Some(deltas) = choice.delta.tool_calls {
+                            // 工具调用也是"输出"，但不重置无正文超时计时器
+                            has_any_output = true;
+                            for delta in deltas {
+                                let entry =
+                                    tool_calls_map
+                                        .entry(delta.index)
+                                        .or_insert_with(|| ToolCall {
+                                            id: String::new(),
+                                            call_type: "function".to_string(),
+                                            function: sinocode_models::types::FunctionCall {
+                                                name: String::new(),
+                                                arguments: String::new(),
+                                            },
+                                        });
+
+                                if let Some(id) = delta.id {
+                                    if !id.is_empty() {
+                                        entry.id = id;
+                                    }
+                                }
+                                if let Some(name) = delta.name {
+                                    if !name.is_empty() {
+                                        entry.function.name = name;
+                                    }
+                                }
+                                if let Some(args) = delta.arguments {
+                                    entry.function.arguments.push_str(&args);
+                                }
+                            }
+                        }
+                    }
+
+                    // v1.0.389：退化思考流熔断（判定规则见 DEGENERATE_THINKING_* 常量）。
+                    // 仅在尚未产出任何正文时生效；命中立即中断本次推理，不再等
+                    // thinking_only_timeout（默认 180s），避免长时间空转。
+                    if content.is_empty() {
+                        if let Some(reason) = Self::detect_degenerate_thinking(
+                            thinking_total_len,
+                            thinking_distinct.len(),
+                            last_thinking_delta_repeat,
+                        ) {
+                            warn!(
+                                "检测到退化的思考流（{}），立即中断本次推理，避免长时间空转",
+                                reason
+                            );
+                            if self.event_tx.try_send(AgentStreamEvent::Warning(format!(
+                                "模型思考输出已退化为重复内容（{}），已中断本次推理并自动重试；若反复出现，建议更换模型或简化任务。",
+                                reason
+                            ))).is_err() {
+                                tracing::trace!("Warning 事件因通道满被丢弃");
+                            }
+                            break;
+                        }
+                    }
+
+                    // 无正文输出超时检测：已产生 thinking/工具调用但超过阈值无正文 Token，
+                    // 强制中断本次推理，防止模型"无限思考"或"思考+工具调用循环"死循环
+                    // 拖垮 Agent 与前端（冻结根因）。
+                    //
+                    // v1.0.460：不再向用户发 Warning。中断后主循环会自动重试下一轮迭代，
+                    // 绝大多数情况一次重试即恢复（2026-10-12 18:23 实测：两次中断任务都
+                    // 立即继续），旧文案「请简化任务或更换模型后重试」对用户是误导——
+                    // 用户什么都不用做。真正的病态循环由上层护栏接管并给出准确提示：
+                    // 自适应 nudge → 模型切换 → 全程无正文止损（各自的 Warning/Error
+                    // 文案均如实描述动作）。此处仅保留日志供诊断。
+                    if thinking_only_enabled
+                        && has_any_output
+                        && last_content_instant.elapsed() >= thinking_only_timeout
+                    {
+                        warn!(
+                            "流式响应 {}s 无正文输出（仅 thinking/工具调用），强制中断本次推理（已收集 thinking 长度={}），自动重试下一轮",
+                            thinking_only_timeout_secs,
+                            thinking_buffer.len()
+                        );
+                        break;
+                    }
+
+                    // 如果规则触发，中止整个流
+                    if rule_trigger.is_some() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    warn!("流式响应块错误: {}", e);
+                    // 网络错误或连接中断时中断流，避免残留的不完整 tool_call 被执行
+                    if content.is_empty() && tool_calls_map.is_empty() {
+                        // CONC-BUG-001 修复：早返回前 abort keepalive_handle，避免泄漏
+                        // 注意：keepalive_handle 是 JoinHandle<()> 而非 Option，
+                        // 直接调用 abort() 即可（abort 是幂等的，重复调用无副作用）
+                        keepalive_handle.abort();
+                        return Err(CoreError::ModelError(format!(
+                            "流式响应在收到任何数据前失败: {}",
+                            e
+                        )));
+                    }
+                    // 流以错误中断且未收到 finish_reason：标记为 stream_interrupted，
+                    // 让下游把本次输出当作"不完整"处理（截断续写 / 损坏 tool_call 过滤），
+                    // 避免残缺内容被当作正常完成导致任务静默终止。
+                    if finish_reason.is_none() {
+                        finish_reason = Some("stream_interrupted".to_string());
+                        let msg = format!("流式响应中断（{}），已收集内容将尝试自动续写", e);
+                        warn!("{}", msg);
+                        if self
+                            .event_tx
+                            .try_send(AgentStreamEvent::Warning(msg))
+                            .is_err()
+                        {
+                            tracing::trace!("流中断 Warning 事件因通道满被丢弃");
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // ── v1.0.473：流"干净结束"却从未收到 finish_reason 的截断识别 ──
+        //
+        // 会话实证（session_202610142017044380000）：z-ai 系网关的 SSE 流
+        // **从不携带 finish_reason**（该会话 106 轮推理全部为 None），且会在
+        // 模型写完引子、正要发出工具调用的瞬间掐断流——正文止于
+        // 「…互不重叠：」，工具调用一个都没流出来。
+        //
+        // 因为结束是"干净"的（无 Err、无 idle 超时），既有的 stream_interrupted
+        // 哨兵（只在 Err 分支设置）不触发；下游 classify_assistant_step 对
+        // finish_reason=None 也无任何防御 → 半截话被当作最终回复 → 任务带着
+        // "现在并行派发 N 个子代理："这句口头话术静默 Completed（用户不得不
+        // 手动催三次「你再派出若干个子代理」）。
+        //
+        // 判据：**从未收到 finish_reason** + 正文以延续性标点（冒号/逗号/顿号）
+        // 结尾。正常完成的回复不会以这些标点收尾，命中即判定为输出被截断，
+        // 补 stream_interrupted 哨兵 → 下游走「自动续写 / ThinkOnly 重试」，
+        // 而不是收尾 Done。
+        //
+        // 排除三种"不应判为截断"的情形：
+        // - rule_trigger：流规则命中，由 step_infer 注入提醒后重试（非截断）；
+        // - 用户取消：应当保留已生成内容直接收尾，不算任务被截断；
+        // - 本轮已收到工具调用：那句「…如下：」后面确实跟着结构化调用，
+        //   本轮是正常 Continue；若在此判截断会把整批合法工具调用按
+        //   「截断批次一律不执行」过滤掉（filter_truncated_tool_calls），
+        //   反而毁掉正常流程。
+        if finish_reason.is_none()
+            && rule_trigger.is_none()
+            && !self.cancellation_token.is_cancelled()
+            && tool_calls_map.is_empty()
+            && Self::content_ends_mid_sentence(&content)
+        {
+            finish_reason = Some("stream_interrupted".to_string());
+            let msg = "流式响应结束但未收到 finish_reason，且正文以延续性标点结尾（疑似被网关截断），本次输出按不完整处理".to_string();
+            warn!("{}", msg);
+            if self
+                .event_tx
+                .try_send(AgentStreamEvent::Warning(msg))
+                .is_err()
+            {
+                tracing::trace!("截断判定 Warning 事件因通道满被丢弃");
+            }
+        }
+
+        // 流结束/中断，冲刷残留的思考缓冲（保证最后一段思考内容不丢失）
+        flush_thinking(&mut thinking_buffer, &mut last_thinking_flush);
+
+        // 将工具调用按索引排序
+        let mut tool_calls: Vec<(u32, ToolCall)> = tool_calls_map.into_iter().collect();
+        tool_calls.sort_by_key(|(idx, _)| *idx);
+
+        // R13-F6: 用户取消时丢弃所有 tool_calls，避免不完整的 tool_call
+        // （如 arguments JSON 不完整、id/name 缺失）被执行导致混乱错误。
+        // 用户取消意图是不再执行任何操作，应保留已生成内容作为响应。
+        if self.cancellation_token.is_cancelled() && !tool_calls.is_empty() {
+            warn!(
+                "用户取消时丢弃 {} 个不完整 tool_calls（保留已生成 content 长度={}）",
+                tool_calls.len(),
+                content.len()
+            );
+            tool_calls.clear();
+        }
+
+        let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
+
+        // 修复不完整的工具调用（空工具名或空 ID）
+        //
+        // 策略（借鉴 MiMo-Code 的 experimental_repairToolCall 机制）：
+        // - 不丢弃不完整的 tool_call（会导致模型任务意图丢失，任务直接结束）
+        // - name 为空但 id 不为空：保留，让 step_execute 补占位 tool_result 反馈给模型
+        // - id 为空但 name 不为空：生成临时 id，确保后续配对正常
+        // - 两者都为空：丢弃（无意义的 tool_call）
+        let before_count = tool_calls.len();
+        let mut warnings_collected: Vec<String> = Vec::new();
+        let tool_calls: Vec<ToolCall> = tool_calls
+            .into_iter()
+            .filter_map(|mut tc| {
+                let name_empty = tc.function.name.is_empty();
+                let id_empty = tc.id.is_empty();
+
+                if name_empty && id_empty {
+                    let msg = "丢弃完全无效的 tool_call（name 和 id 均为空）".to_string();
+                    warn!("{}", msg);
+                    warnings_collected.push(msg);
+                    return None;
+                }
+
+                if id_empty && !name_empty {
+                    let temp_id = format!("_auto_{}", tc.function.name);
+                    let msg = format!("tool_call 缺少 id，生成临时 id: '{}'", temp_id);
+                    warn!("{}", msg);
+                    warnings_collected.push(msg);
+                    tc.id = temp_id;
+                }
+
+                if name_empty && !id_empty {
+                    let msg = format!(
+                        "保留空名 tool_call（id='{}'），将由 step_execute 反馈给模型重新发起",
+                        tc.id
+                    );
+                    warn!("{}", msg);
+                    warnings_collected.push(msg);
+                }
+
+                Some(tc)
+            })
+            .collect();
+        if tool_calls.len() < before_count {
+            // R9-IMPROVE-006 (AGENT-008): 修复格式串参数重复 bug。
+            // 此前 before_count 重复传入两次，导致消息显示"处理了 X 个（X → Y）"，
+            // 第一个 X 应为丢弃数（before_count - tool_calls.len()），意义不明。
+            let dropped = before_count - tool_calls.len();
+            let msg = format!(
+                "处理了 {} 个不完整的 tool_call（原 {} 个 → 保留 {} 个，丢弃 {} 个）",
+                before_count,
+                before_count,
+                tool_calls.len(),
+                dropped
+            );
+            warn!("{}", msg);
+            warnings_collected.push(msg);
+        }
+
+        // 将关键警告发送到前端（精简显示）
+        if !warnings_collected.is_empty() {
+            let summary = warnings_collected.join("; ");
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::Warning(format!(
+                    "[工具调用修复] {}",
+                    summary
+                )))
+                .await;
+        }
+
+        // 借鉴 jcode `stream_keepalive_ticker`：流式结束，终止心跳 task
+        keepalive_handle.abort();
+
+        // v1.0.444：持久化本轮累计思考内容（仅当确有思考时），供助手消息携带，
+        // 避免推理模型在仅工具调用轮次里思考被整体丢失。
+        self.last_inference_reasoning = if reasoning_accumulated.trim().is_empty() {
+            None
+        } else {
+            Some(reasoning_accumulated)
+        };
+
+        Ok((content, tool_calls, last_usage, rule_trigger, finish_reason))
+    }
+}

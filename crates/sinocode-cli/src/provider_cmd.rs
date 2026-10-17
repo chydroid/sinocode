@@ -45,7 +45,10 @@ pub enum ProviderAction {
     Show { name: String },
 
     /// 添加或更新 provider（名字已存在则更新）
-    #[command(visible_alias = "add")]
+    ///
+    /// 注意：变体名 `Add` 经 clap 派生后命令名就是 `add`，
+    /// 不能再加 `visible_alias = "add"`（clap debug_assert 会报
+    /// "command `add` alias `add` is duplicated" 并 panic）。
     Add(Box<ProviderAddArgs>),
 
     /// 删除 provider
@@ -73,7 +76,8 @@ pub enum ProviderAction {
     },
 
     /// 测试 provider 连通性（真实发一次最小请求）
-    #[command(visible_alias = "test")]
+    ///
+    /// 变体名 `Test` 的命令名就是 `test`，无需重复别名（同上）。
     Test {
         /// provider 名称；省略则测试全部
         name: Option<String>,

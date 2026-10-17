@@ -1,0 +1,140 @@
+// =============================================================================
+// 命令层共享工具（项目根解析 / 路径安全校验）
+// =============================================================================
+
+use crate::AppState;
+
+/// 获取当前项目根目录（**项目切换的权威来源**）
+///
+/// # 为什么读 `state.project_root` 而不是 `config.general.project_root`
+///
+/// 此前本函数读 `config.general.project_root`，但那**不是**权威值：
+///
+/// - `state.project_root` 在 `set_config("project_root")`（切项目）与
+///   `init_second_instance`（启动）两处写入，是 executor / agent 实际使用的工作目录；
+/// - `config.general.project_root` 只在 `set_config("project_root")` 里写，
+///   且是**持久化**字段 —— 它记着「上一次成功打开的项目」。
+///
+/// 二者会分叉的典型场景（v1.0.426 实测）：
+/// 用户切到 `E:\develop\csip-php` 干活，会话正常；但 `config.general.project_root`
+/// 仍停留在 `E:\develop\daka`。此时 Editor 收到工具的
+/// `tool_call_finished` 事件后调 `read_file` 回读改动内容做diff 预览，
+/// 却拿 `daka` 当根去校验 `csip-php` 下的文件 → 必然报
+/// 「路径逃逸了项目根目录（安全限制）」。
+///
+/// 该报错**与权限无关**（用户即便把权限设为「全权」也照样出现），
+/// 因为它压根不是权限判定，而是「用错了根目录」的安全校验。
+///
+/// 现在统一以 `state.project_root` 为准：它才是工具真正能访问的根。
+pub(crate) async fn get_project_root(state: &AppState) -> String {
+    let root = state.project_root.read().await.clone();
+    // 空/占位值（未打开项目）时退回 config，最后兜底 "." 保持既有语义
+    if !root.is_empty() && root != "." && root != "./" {
+        return root;
+    }
+    state
+        .config
+        .read()
+        .await
+        .general
+        .project_root
+        .clone()
+        .unwrap_or_else(|| ".".to_string())
+}
+
+/// 将前端传入的文件路径规范化为相对 project_root 的正斜杠路径，
+/// 与 session_changes 记录（extract_affected_files 规范化）的 key 对齐。
+/// 兼容绝对路径 / 反斜杠，避免 remove/find 因路径格式不一致而失败。
+pub(crate) fn normalize_session_change_path(file_path: &str, project_root: &str) -> String {
+    let p = std::path::Path::new(file_path);
+    if p.is_absolute() {
+        p.strip_prefix(project_root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    } else {
+        file_path.replace('\\', "/")
+    }
+}
+
+/// 校验路径在项目根目录内，防止路径遍历和符号链接逃逸
+///
+/// 返回 canonicalized 后的绝对路径。若路径不在项目根目录内则返回 Err。
+/// `must_exist`: true=路径必须存在（读/删除），false=允许不存在（写入/创建）
+pub(crate) async fn validate_path_within_root(
+    path: &str,
+    project_root: &str,
+    must_exist: bool,
+) -> Result<std::path::PathBuf, String> {
+    let root_canonical = tokio::fs::canonicalize(project_root)
+        .await
+        .map_err(|e| format!("无法解析项目根目录: {}", e))?;
+
+    let target = std::path::Path::new(path);
+
+    // 拒绝包含 .. 组件的路径（防路径遍历）
+    for component in target.components() {
+        if let std::path::Component::ParentDir = component {
+            return Err(format!("路径包含 '..' 组件，疑似路径遍历: {}", path));
+        }
+    }
+
+    // 绝对路径：canonicalize 后检查是否在项目根目录内
+    if target.is_absolute() {
+        if must_exist {
+            let target_canonical = tokio::fs::canonicalize(target)
+                .await
+                .map_err(|e| format!("路径不存在或无法访问: {}", e))?;
+            if !target_canonical.starts_with(&root_canonical) {
+                return Err(format!("路径 '{}' 逃逸了项目根目录（安全限制）", path));
+            }
+            Ok(target_canonical)
+        } else {
+            // 写入操作：canonicalize 父目录
+            let parent = target.parent().unwrap_or(&root_canonical);
+            let parent_canonical = tokio::fs::canonicalize(parent)
+                .await
+                .map_err(|e| format!("父目录不存在或无法访问: {}", e))?;
+            if !parent_canonical.starts_with(&root_canonical) {
+                return Err(format!(
+                    "路径 '{}' 的父目录逃逸了项目根目录（安全限制）",
+                    path
+                ));
+            }
+            Ok(parent_canonical.join(
+                target
+                    .file_name()
+                    .ok_or_else(|| format!("无效的文件名: {}", path))?,
+            ))
+        }
+    } else {
+        // 相对路径：基于 project_root 解析
+        let target_abs = root_canonical.join(target);
+
+        if must_exist {
+            let target_canonical = tokio::fs::canonicalize(&target_abs)
+                .await
+                .map_err(|e| format!("路径不存在或无法访问: {}", e))?;
+            if !target_canonical.starts_with(&root_canonical) {
+                return Err(format!("路径 '{}' 逃逸了项目根目录（安全限制）", path));
+            }
+            Ok(target_canonical)
+        } else {
+            let parent = target_abs.parent().unwrap_or(&root_canonical);
+            let parent_canonical = tokio::fs::canonicalize(parent)
+                .await
+                .map_err(|e| format!("父目录不存在或无法访问: {}", e))?;
+            if !parent_canonical.starts_with(&root_canonical) {
+                return Err(format!(
+                    "路径 '{}' 的父目录逃逸了项目根目录（安全限制）",
+                    path
+                ));
+            }
+            Ok(parent_canonical.join(
+                target_abs
+                    .file_name()
+                    .ok_or_else(|| format!("无效的文件名: {}", path))?,
+            ))
+        }
+    }
+}

@@ -1,0 +1,1170 @@
+// =============================================================================
+// SinoCode CLI - 子命令处理
+// =============================================================================
+
+use super::*;
+
+/// 处理配置子命令
+pub(crate) fn handle_config(action: Option<ConfigAction>) -> anyhow::Result<()> {
+    match action {
+        Some(ConfigAction::Show) => {
+            let config = SinoCodeConfig::load();
+            println!("📋 当前配置:");
+            println!("   提供商: {}", config.general.default_provider);
+            println!("   模型: {}", config.general.default_model);
+            println!("   上下文窗口: {} tokens", config.general.context_window);
+            println!(
+                "   Plan Mode: {}",
+                if config.agent.plan_mode {
+                    "开启"
+                } else {
+                    "关闭"
+                }
+            );
+            println!(
+                "   自动审批低风险操作: {}",
+                if config.agent.auto_approve_low_risk {
+                    "开启"
+                } else {
+                    "关闭"
+                }
+            );
+            println!("   最大迭代次数: {}", config.agent.max_iterations);
+            println!(
+                "   沙箱网络访问: {}",
+                if config.sandbox.network_enabled {
+                    "允许"
+                } else {
+                    "禁止"
+                }
+            );
+            println!(
+                "   沙箱严格模式: {}",
+                if config.sandbox.strict_mode {
+                    "开启"
+                } else {
+                    "关闭"
+                }
+            );
+
+            // 显示配置的提供商列表
+            if config.general.providers.is_empty() {
+                println!("   已配置提供商: (无，使用默认)");
+            } else {
+                println!("   已配置提供商:");
+                for entry in &config.general.providers {
+                    println!(
+                        "     - {} (类型: {}, 模型: {})",
+                        entry.name, entry.provider_type, entry.model
+                    );
+                }
+            }
+
+            // 显示 API Key 配置状态（不显示实际值）
+            println!("   API Keys:");
+            if config.api_keys.is_empty() {
+                println!("     (未在配置文件中设置，使用环境变量)");
+            } else {
+                for key in config.api_keys.keys() {
+                    println!("     {}: 已配置", key);
+                }
+            }
+        }
+        Some(ConfigAction::Set { key, value }) => {
+            let mut config = SinoCodeConfig::load();
+            // 根据键路径设置配置项
+            match key.as_str() {
+                "general.default_provider" => config.general.default_provider = value.clone(),
+                "general.default_model" => config.general.default_model = value.clone(),
+                "general.context_window" => {
+                    config.general.context_window = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("context_window 必须是正整数"))?;
+                }
+                "agent.max_iterations" => {
+                    config.agent.max_iterations = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("max_iterations 必须是正整数"))?;
+                }
+                "agent.plan_mode" => {
+                    config.agent.plan_mode = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("plan_mode 必须是 true 或 false"))?;
+                }
+                "agent.auto_approve_low_risk" => {
+                    config.agent.auto_approve_low_risk = value.parse().map_err(|_| {
+                        anyhow::anyhow!("auto_approve_low_risk 必须是 true 或 false")
+                    })?;
+                }
+                "sandbox.network_enabled" => {
+                    config.sandbox.network_enabled = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("network_enabled 必须是 true 或 false"))?;
+                }
+                "sandbox.strict_mode" => {
+                    config.sandbox.strict_mode = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("strict_mode 必须是 true 或 false"))?;
+                }
+                k if k.starts_with("api_keys.") => {
+                    let provider_name = k
+                        .strip_prefix("api_keys.")
+                        .expect("starts_with 保证前缀存在");
+                    // 统一小写存储，与 config 加载时的规范化逻辑和 GUI 的存储方式保持一致
+                    config
+                        .api_keys
+                        .insert(provider_name.to_lowercase(), value.clone());
+                }
+                _ => {
+                    println!("⚠️  未知配置项: {}", key);
+                    println!("   支持的配置项:");
+                    println!("   general.default_provider, general.default_model, general.context_window");
+                    println!(
+                        "   agent.max_iterations, agent.plan_mode, agent.auto_approve_low_risk"
+                    );
+                    println!("   sandbox.network_enabled, sandbox.strict_mode");
+                    println!("   api_keys.<provider_name>");
+                    return Ok(());
+                }
+            }
+
+            config.save()?;
+            // 安全：对 api_keys 等敏感值进行掩码输出，防止明文泄露到终端/日志
+            let display_value = if key.starts_with("api_keys.")
+                || key.contains("secret")
+                || key.contains("token")
+                || key.contains("password")
+            {
+                mask_secret(&value)
+            } else {
+                value.clone()
+            };
+            println!("⚙️  设置 {} = {}", key, display_value);
+            println!("   配置已保存");
+        }
+        Some(ConfigAction::Init) => match SinoCodeConfig::init() {
+            Ok(path) => {
+                println!("🔧 配置文件已创建: {:?}", path);
+                println!("   你可以编辑此文件来配置 API Keys 和其他选项");
+            }
+            Err(e) => {
+                println!("⚠️  初始化配置失败: {}", e);
+            }
+        },
+        None => {
+            println!("📋 配置管理:");
+            println!("   sinocode config show              - 显示当前配置");
+            println!("   sinocode config set <key> <value> - 设置配置项");
+            println!("   sinocode config init              - 初始化配置文件");
+            println!();
+            println!("   示例:");
+            println!("   sinocode config set general.default_model deepseek-v4-flash");
+            println!();
+            println!("   大模型提供商建议用专门的子命令（更安全，不会在 shell history 留下密钥）:");
+            println!("   sinocode provider list                          - 列出全部 provider");
+            println!("   sinocode provider add --name <名> --base-url <地址> --model <模型> \\");
+            println!("                      --api-key-env <环境变量名> --set-default");
+            println!("   sinocode provider test <名>                     - 测试连通性");
+        }
+    }
+    Ok(())
+}
+
+/// 处理插件子命令
+pub(crate) async fn handle_plugin(action: PluginAction, project_dir: &str) -> anyhow::Result<()> {
+    let client = MarketplaceClient::new();
+    let project_root = std::path::PathBuf::from(project_dir);
+
+    match action {
+        PluginAction::Install {
+            name,
+            git,
+            path,
+            scope,
+        } => {
+            handle_plugin_install(&client, &name, git, path, &scope, &project_root).await?;
+        }
+        PluginAction::Uninstall { name, scope } => {
+            handle_plugin_uninstall(&name, &scope, &project_root)?;
+        }
+        PluginAction::List => {
+            handle_plugin_list(&project_root)?;
+        }
+        PluginAction::Search { query } => {
+            handle_plugin_search(&client, &query).await?;
+        }
+        PluginAction::Marketplace { action } => {
+            handle_plugin_marketplace(&client, action).await?;
+        }
+        PluginAction::Update { name } => {
+            handle_plugin_update(&client, name, &project_root).await?;
+        }
+        PluginAction::Enable { name } => {
+            let msg = handle_plugin_toggle(&name, true).await?;
+            println!("{}", msg);
+        }
+        PluginAction::Disable { name } => {
+            let msg = handle_plugin_toggle(&name, false).await?;
+            println!("{}", msg);
+        }
+    }
+    Ok(())
+}
+
+/// 启用/禁用插件或技能
+///
+/// 状态持久化到 `~/.sinocode/disabled_plugins.json`（格式 `{"disabled": [...]}`）。
+/// 启用：从 disabled 列表移除；禁用：加入 disabled 列表（去重）。
+/// 仅修改持久化状态，运行时热加载由调用方（REPL 通过 `reload_plugin_runtime`）负责。
+pub(crate) async fn handle_plugin_toggle(name: &str, enable: bool) -> anyhow::Result<String> {
+    let mut disabled = sinocode_plugins::compat::load_disabled_plugins().await;
+    let msg = if enable {
+        let before = disabled.len();
+        disabled.retain(|n| n != name);
+        if disabled.len() == before {
+            format!("✓ {} 已是启用状态", name)
+        } else {
+            format!("✓ 已启用: {}", name)
+        }
+    } else {
+        if disabled.iter().any(|n| n == name) {
+            format!("✓ {} 已是禁用状态", name)
+        } else {
+            disabled.push(name.to_string());
+            format!("✓ 已禁用: {}", name)
+        }
+    };
+    sinocode_plugins::compat::save_disabled_plugins(&disabled)
+        .await
+        .map_err(|e| anyhow::anyhow!("保存禁用状态失败: {}", e))?;
+    Ok(msg)
+}
+
+/// 安装插件/技能
+pub(crate) async fn handle_plugin_install(
+    client: &MarketplaceClient,
+    name: &str,
+    git: bool,
+    path: bool,
+    scope: &str,
+    project_root: &std::path::Path,
+) -> anyhow::Result<sinocode_plugins::InstalledEntry> {
+    println!("📦 安装: {} (作用域: {})", name, scope);
+
+    let entry = if git {
+        if !MarketplaceClient::check_git_available() {
+            anyhow::bail!("系统未安装 git，无法从 Git URL 安装");
+        }
+        println!("  → 从 Git 克隆: {}", name);
+        client
+            .install_from_git(name, scope, Some(project_root))
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?
+    } else if path {
+        let src = std::path::Path::new(name);
+        println!("  → 从本地路径复制: {}", name);
+        client
+            .install_from_path(src, scope, Some(project_root))
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?
+    } else {
+        // 市场安装：解析 name@marketplace
+        let (skill_name, marketplace_name) = parse_market_ref(name);
+        let config = MarketplaceConfig::load().await;
+        let source = config.find(&marketplace_name).cloned().ok_or_else(|| {
+            anyhow::anyhow!(
+                "未找到市场源: {}（请先使用 `sinocode plugin marketplace add` 添加）",
+                marketplace_name
+            )
+        })?;
+
+        println!("  → 从市场 '{}' 拉取清单...", marketplace_name);
+        let manifest = client
+            .fetch_manifest(&source)
+            .await
+            .map_err(|e| anyhow::anyhow!("拉取市场清单失败: {}", e))?;
+
+        let entry = manifest
+            .skills
+            .iter()
+            .find(|s| s.name == skill_name)
+            .ok_or_else(|| anyhow::anyhow!("市场中未找到技能: {}", skill_name))?
+            .clone();
+
+        println!("  → 安装: {} v{}", entry.name, entry.version);
+        client
+            .install_skill(&source, &entry, scope, Some(project_root))
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?
+    };
+
+    match entry.kind {
+        sinocode_plugins::InstalledKind::Plugin => {
+            println!("✓ 插件包已安装: {} → {}", entry.name, entry.path.display());
+        }
+        sinocode_plugins::InstalledKind::Skill => {
+            println!("✓ 技能已安装: {} → {}", entry.name, entry.path.display());
+        }
+    }
+
+    Ok(entry)
+}
+
+/// 卸载插件/技能
+pub(crate) fn handle_plugin_uninstall(
+    name: &str,
+    scope: &str,
+    project_root: &std::path::Path,
+) -> anyhow::Result<()> {
+    println!("🗑️  卸载: {} (作用域: {})", name, scope);
+
+    // 优先检查 plugins/ 目录（完整插件包），再检查 skills/ 目录（独立技能）
+    let plugin_dir =
+        sinocode_plugins::marketplace::get_plugin_install_dir(scope, name, Some(project_root))
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let skill_dir = sinocode_plugins::marketplace::get_install_dir(scope, name, Some(project_root))
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+    let (install_dir, kind_label) = if plugin_dir.exists() {
+        (plugin_dir, "插件包")
+    } else if skill_dir.exists() {
+        (skill_dir, "技能")
+    } else {
+        anyhow::bail!(
+            "未找到 {} 在 {} 作用域的安装目录（已检查 plugins/ 和 skills/）",
+            name,
+            scope
+        );
+    };
+
+    std::fs::remove_dir_all(&install_dir).map_err(|e| anyhow::anyhow!("删除目录失败: {}", e))?;
+    println!("✓ {}卸载成功: {}", kind_label, install_dir.display());
+    Ok(())
+}
+
+/// 列出已安装插件/技能
+pub(crate) fn handle_plugin_list(project_root: &std::path::Path) -> anyhow::Result<()> {
+    println!("📋 已安装插件/技能:\n");
+
+    let mut found = false;
+
+    // 列出用户级插件包（~/.sinocode/plugins/）
+    if let Some(home) = dirs::home_dir() {
+        let user_plugins_dir = home.join(".sinocode").join("plugins");
+        if user_plugins_dir.exists() {
+            let mut plugin_count = 0;
+            if let Ok(entries) = std::fs::read_dir(&user_plugins_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() && sinocode_plugins::is_plugin_package(&path) {
+                        if !found {
+                            println!("【用户级 ~/.sinocode/plugins/】");
+                        }
+                        found = true;
+                        plugin_count += 1;
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                        // R10-DEEP-024: load_from_dir 返回 PluginResult<Option<_>>
+                        let version = match sinocode_plugins::PluginManifest::load_from_dir(&path) {
+                            Ok(Some(m)) => format!(" v{}", m.version),
+                            Ok(None) => String::new(),
+                            Err(e) => {
+                                eprintln!("  警告: 读取 {} 清单失败: {}", name, e);
+                                String::new()
+                            }
+                        };
+                        println!("  • [插件包] {}{}", name, version);
+                    }
+                }
+            }
+            if plugin_count > 0 {
+                println!();
+            }
+        }
+    }
+
+    // 列出项目级插件包（.sinocode/plugins/）
+    let project_plugins_dir = project_root.join(".sinocode").join("plugins");
+    if project_plugins_dir.exists() {
+        let mut plugin_count = 0;
+        if let Ok(entries) = std::fs::read_dir(&project_plugins_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && sinocode_plugins::is_plugin_package(&path) {
+                    if plugin_count == 0 {
+                        println!("【项目级 .sinocode/plugins/】");
+                    }
+                    found = true;
+                    plugin_count += 1;
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                    // R10-DEEP-024: load_from_dir 返回 PluginResult<Option<_>>
+                    let version = match sinocode_plugins::PluginManifest::load_from_dir(&path) {
+                        Ok(Some(m)) => format!(" v{}", m.version),
+                        Ok(None) => String::new(),
+                        Err(e) => {
+                            eprintln!("  警告: 读取 {} 清单失败: {}", name, e);
+                            String::new()
+                        }
+                    };
+                    println!("  • [插件包] {}{}", name, version);
+                }
+            }
+        }
+        if plugin_count > 0 {
+            println!();
+        }
+    }
+
+    // 列出用户级 Skills
+    if let Some(home) = dirs::home_dir() {
+        let user_skills_dir = home.join(".sinocode").join("skills");
+        if user_skills_dir.exists() {
+            println!("【用户级 ~/.sinocode/skills/】");
+            if let Ok(entries) = std::fs::read_dir(&user_skills_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() && path.join("SKILL.md").exists() {
+                        found = true;
+                        println!(
+                            "  • [技能] {}",
+                            path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                        );
+                    }
+                }
+            }
+            println!();
+        }
+    }
+
+    // 列出项目级 Skills
+    let project_skills_dir = project_root.join(".sinocode").join("skills");
+    if project_skills_dir.exists() {
+        println!("【项目级 .sinocode/skills/】");
+        if let Ok(entries) = std::fs::read_dir(&project_skills_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && path.join("SKILL.md").exists() {
+                    found = true;
+                    println!(
+                        "  • [技能] {}",
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                    );
+                }
+            }
+        }
+        println!();
+    }
+
+    if !found {
+        println!("  （暂无已安装插件/技能）");
+    }
+
+    Ok(())
+}
+
+/// 搜索市场中的技能
+pub(crate) async fn handle_plugin_search(client: &MarketplaceClient, query: &str) -> anyhow::Result<()> {
+    println!("🔍 搜索: {}\n", query);
+
+    let config = MarketplaceConfig::load().await;
+    if config.marketplaces.is_empty() {
+        anyhow::bail!("未配置任何市场源，请先使用 `sinocode plugin marketplace add` 添加");
+    }
+
+    let mut total_found = 0;
+    for source in &config.marketplaces {
+        println!("【市场: {}】", source.name);
+        match client.fetch_manifest(source).await {
+            Ok(manifest) => {
+                let query_lower = query.to_lowercase();
+                let matches: Vec<_> = manifest
+                    .skills
+                    .iter()
+                    .filter(|s| {
+                        s.name.to_lowercase().contains(&query_lower)
+                            || s.description.to_lowercase().contains(&query_lower)
+                            || s.tags
+                                .iter()
+                                .any(|t| t.to_lowercase().contains(&query_lower))
+                    })
+                    .collect();
+
+                if matches.is_empty() {
+                    println!("  （无匹配结果）\n");
+                } else {
+                    for entry in matches {
+                        total_found += 1;
+                        println!("  • {} v{}", entry.name, entry.version);
+                        if !entry.description.is_empty() {
+                            println!("    {}", entry.description);
+                        }
+                        if !entry.tags.is_empty() {
+                            println!("    标签: {}", entry.tags.join(", "));
+                        }
+                        println!(
+                            "    安装: sinocode plugin install {}@{}\n",
+                            entry.name, source.name
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                println!("  ⚠ 拉取清单失败: {}\n", e);
+            }
+        }
+    }
+
+    println!("共找到 {} 个匹配结果", total_found);
+    Ok(())
+}
+
+/// 市场管理
+pub(crate) async fn handle_plugin_marketplace(
+    client: &MarketplaceClient,
+    action: MarketplaceAction,
+) -> anyhow::Result<()> {
+    match action {
+        MarketplaceAction::Add { name, source } => {
+            println!("➕ 添加市场源: {} → {}", name, source);
+            let parsed = MarketplaceClient::parse_source(&name, &source)
+                .map_err(|e| anyhow::anyhow!("解析市场源失败: {}", e))?;
+            let mut config = MarketplaceConfig::load().await;
+            config.add(parsed);
+            config
+                .save()
+                .await
+                .map_err(|e| anyhow::anyhow!("保存配置失败: {}", e))?;
+            println!("✓ 市场源已添加: {}", name);
+        }
+        MarketplaceAction::List => {
+            println!("📋 已配置的市场源:\n");
+            let config = MarketplaceConfig::load().await;
+            if config.marketplaces.is_empty() {
+                println!("  （暂无市场源，使用 `sinocode plugin marketplace add` 添加）");
+            } else {
+                for source in &config.marketplaces {
+                    println!("  • {} ({})", source.name, source.source_type);
+                    println!("    源: {}", source.source);
+                    println!("    URL: {}", source.url);
+                    if !source.branch.is_empty() {
+                        println!("    分支: {}", source.branch);
+                    }
+                    println!();
+                }
+            }
+        }
+        MarketplaceAction::Remove { name } => {
+            println!("➖ 移除市场源: {}", name);
+            let mut config = MarketplaceConfig::load().await;
+            if config.remove(&name) {
+                config
+                    .save()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("保存配置失败: {}", e))?;
+                println!("✓ 市场源已移除: {}", name);
+            } else {
+                anyhow::bail!("未找到市场源: {}", name);
+            }
+        }
+        MarketplaceAction::Update { name } => {
+            println!("🔄 更新市场清单缓存");
+            let mut config = MarketplaceConfig::load().await;
+            let sources_to_update: Vec<_> = match &name {
+                Some(n) => config.find(n).into_iter().cloned().collect(),
+                None => config.marketplaces.clone(),
+            };
+
+            if sources_to_update.is_empty() {
+                println!("  （无市场源需要更新）");
+            } else {
+                for source in &sources_to_update {
+                    match client.fetch_manifest(source).await {
+                        Ok(manifest) => {
+                            config.touch(&source.name);
+                            println!("✓ {}: {} 个技能", source.name, manifest.skills.len());
+                        }
+                        Err(e) => {
+                            println!("⚠ {}: {}", source.name, e);
+                        }
+                    }
+                }
+                config
+                    .save()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("保存配置失败: {}", e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 更新已安装的插件/技能
+///
+/// 在所有已配置的市场源中搜索同名条目，找到后卸载旧版本并重新安装最新版本。
+/// 若无法在任何市场找到，提示用户手动指定来源。
+pub(crate) async fn handle_plugin_update(
+    client: &MarketplaceClient,
+    name: Option<String>,
+    project_root: &std::path::Path,
+) -> anyhow::Result<()> {
+    let config = MarketplaceConfig::load().await;
+    if config.marketplaces.is_empty() {
+        anyhow::bail!("未配置任何市场源，无法更新");
+    }
+
+    let names_to_update: Vec<String> = match &name {
+        Some(n) => vec![n.clone()],
+        None => {
+            // 收集所有已安装的插件包和技能名
+            let mut names = Vec::new();
+            for scope in &["user", "project"] {
+                for kind_dir in &["plugins", "skills"] {
+                    let base = if *scope == "user" {
+                        dirs::home_dir().map(|h| h.join(".sinocode"))
+                    } else {
+                        Some(project_root.join(".sinocode"))
+                    };
+                    if let Some(base) = base {
+                        let dir = base.join(kind_dir);
+                        if dir.exists() {
+                            if let Ok(entries) = std::fs::read_dir(&dir) {
+                                for entry in entries.flatten() {
+                                    if entry.path().is_dir() {
+                                        if let Some(n) = entry.file_name().to_str() {
+                                            names.push(n.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if names.is_empty() {
+                println!("  （暂无已安装的插件/技能可更新）");
+                return Ok(());
+            }
+            names
+        }
+    };
+
+    for target_name in &names_to_update {
+        println!("🔄 更新: {}", target_name);
+
+        // 在所有市场源中搜索同名条目
+        let mut found_entry: Option<(
+            sinocode_plugins::MarketplaceSource,
+            sinocode_plugins::MarketplaceSkillEntry,
+        )> = None;
+        for source in &config.marketplaces {
+            match client.fetch_manifest(source).await {
+                Ok(manifest) => {
+                    if let Some(entry) = manifest.skills.iter().find(|s| s.name == *target_name) {
+                        found_entry = Some((source.clone(), entry.clone()));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    println!("  ⚠ 无法从市场 {} 拉取清单: {}", source.name, e);
+                }
+            }
+        }
+
+        let (source, entry) = match found_entry {
+            Some(found) => found,
+            None => {
+                println!("  ⚠ 未在任何市场源中找到 {}，无法自动更新", target_name);
+                println!("    请手动卸载后用 /plugin install <name>@<marketplace> 重新安装");
+                continue;
+            }
+        };
+
+        // 卸载旧版本（尝试 user 和 project 作用域）
+        let uninstalled = handle_plugin_uninstall(target_name, "user", project_root).is_ok()
+            || handle_plugin_uninstall(target_name, "project", project_root).is_ok();
+
+        if !uninstalled {
+            println!("  ⚠ 旧版本卸载失败，跳过更新");
+            continue;
+        }
+
+        // 重新安装最新版本
+        match client
+            .install_skill(&source, &entry, "user", Some(project_root))
+            .await
+        {
+            Ok(installed) => {
+                let kind_label = match installed.kind {
+                    sinocode_plugins::InstalledKind::Plugin => "插件包",
+                    sinocode_plugins::InstalledKind::Skill => "技能",
+                };
+                println!(
+                    "  ✓ {}已更新: {} → {}",
+                    kind_label,
+                    installed.name,
+                    installed.path.display()
+                );
+            }
+            Err(e) => {
+                println!("  ⚠ 重新安装失败: {}", e);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// 解析 <skill>@<marketplace> 格式的引用
+///
+/// 返回 (skill_name, marketplace_name)
+/// 如果没有 @，则默认使用 "anthropic-official" 市场
+/// R16-DEEP-029: 默认市场从 sinocode-official（指向不存在的仓库）改为 anthropic-official
+pub(crate) fn parse_market_ref(input: &str) -> (String, String) {
+    if let Some(idx) = input.find('@') {
+        let skill = input[..idx].to_string();
+        let marketplace = input[idx + 1..].to_string();
+        (skill, marketplace)
+    } else {
+        (input.to_string(), "anthropic-official".to_string())
+    }
+}
+
+/// 会话管理子命令处理。
+///
+/// 必须是 async：分发点在 tokio runtime 内（`#[tokio::main]`），
+/// 此处禁止再 `Runtime::new()` + `block_on`（会 panic：
+/// "Cannot start a runtime from within a runtime"）。
+pub(crate) async fn handle_session(action: SessionAction) -> anyhow::Result<()> {
+    match action {
+        SessionAction::List => {
+            match SessionStore::default_path() {
+                Ok(store) => {
+                    match store.list().await {
+                        Ok(sessions) => {
+                            if sessions.is_empty() {
+                                println!("📋 历史会话: (暂无)");
+                            } else {
+                                println!("📋 历史会话 (共 {} 个):", sessions.len());
+                                println!(
+                                    "{:<36} {:<20} {:<8} {:<15} 标题",
+                                    "ID", "更新时间", "消息数", "状态"
+                                );
+                                println!("{}", "─".repeat(100));
+                                for s in &sessions {
+                                    let time_str = s.updated_at.format("%m-%d %H:%M").to_string();
+                                    let title = s.title.as_deref().unwrap_or("未命名");
+                                    println!(
+                                        "{:<36} {:<20} {:<8} {:<15} {}",
+                                        s.id,
+                                        time_str,
+                                        s.message_count,
+                                        format!("{:?}", s.status),
+                                        title
+                                    );
+                                }
+                                println!();
+                                println!("使用 sinocode --resume <ID> 恢复会话");
+                            }
+                        }
+                        Err(e) => println!("[错误] 列出会话失败: {}", e),
+                    }
+                }
+                Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
+            }
+        }
+        SessionAction::Delete { id } => match SessionStore::default_path() {
+            Ok(store) => {
+                match store.delete(&id).await {
+                    Ok(()) => println!("🗑️ 已删除会话: {}", id),
+                    Err(e) => println!("[错误] 删除会话失败: {}", e),
+                }
+            }
+            Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
+        },
+        SessionAction::Export { id, format } => {
+            let fmt = format.unwrap_or_else(|| "json".to_string());
+            match SessionStore::default_path() {
+                Ok(store) => {
+                    match store.load(&id).await {
+                        Ok(data) => match fmt.as_str() {
+                            "markdown" | "md" => {
+                                let md = SessionStore::export_markdown(&data);
+                                println!("{}", md);
+                            }
+                            _ => match SessionStore::export_json(&data) {
+                                Ok(json) => println!("{}", json),
+                                Err(e) => println!("[错误] 导出失败: {}", e),
+                            },
+                        },
+                        Err(e) => println!("[错误] 加载会话失败: {}", e),
+                    }
+                }
+                Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 显示版本信息
+pub(crate) fn handle_version() -> anyhow::Result<()> {
+    println!("SinoCode v{}", env!("CARGO_PKG_VERSION"));
+    println!("许可证: Apache License 2.0");
+    println!();
+    println!("核心引擎: sinocode-core v{}", env!("CARGO_PKG_VERSION"));
+    println!("模型层: sinocode-models v{}", env!("CARGO_PKG_VERSION"));
+    println!("工具系统: sinocode-tools v{}", env!("CARGO_PKG_VERSION"));
+    println!("安全沙箱: sinocode-sandbox v{}", env!("CARGO_PKG_VERSION"));
+    println!("插件系统: sinocode-plugins v{}", env!("CARGO_PKG_VERSION"));
+    println!();
+    println!("SinoCode - 中国人的编码神器");
+    Ok(())
+}
+
+/// 显示帮助
+pub(crate) fn handle_help() -> anyhow::Result<()> {
+    println!("SinoCode - 使用帮助");
+    println!();
+    println!("基本用法:");
+    println!("  sinocode                             交互模式");
+    println!("  sinocode -p \"修复所有 clippy 警告\"   非交互模式");
+    println!("  sinocode -m \"消息\"                  单次任务模式");
+    println!("  sinocode --stdin                     从标准输入读取（管道模式）");
+    println!("  sinocode -e fast -p \"解释这个函数\"  快速模式");
+    println!("  sinocode --plan                      Plan 模式（只读）");
+    println!("  sinocode --model minimax-m2.5          指定模型");
+    println!("  sinocode --oss                       使用本地模型");
+    println!("  sinocode -o json -p \"查询状态\"      JSON 输出");
+    println!();
+    println!("选项:");
+    println!("  -m, --message <MSG>     用户消息（非交互模式）");
+    println!("  -p, --prompt <MSG>      非交互模式，执行提示词后退出");
+    println!("  --stdin                 从标准输入读取提示词（用于管道）");
+    println!("  -o, --output-format <F> 输出格式: text | json | json-stream | quiet [默认: text]");
+    println!("  -e, --effort <LEVEL>    努力级别: fast | normal | high | ultra");
+    println!("  -P, --project <PATH>    项目路径");
+    println!("  --model <MODEL>         指定模型");
+    println!("  --plan                  Plan 模式（只读）");
+    println!("  --headless <PROMPT>     Headless 非交互执行");
+    println!("  --resume <SESSION>      恢复指定会话");
+    println!("  -v, --verbose           详细输出");
+    println!("  --version               版本信息");
+    println!("  -h, --help              帮助信息");
+    println!();
+    println!("示例:");
+    println!("  sinocode                             交互模式");
+    println!("  sinocode -p \"修复所有 clippy 警告\"   非交互模式");
+    println!("  git diff | sinocode --stdin          管道模式");
+    println!("  sinocode -e fast -p \"解释这个函数\"   快速模式");
+    println!();
+    println!("子命令:");
+    println!("  sinocode config             配置管理");
+    println!("  sinocode plugin             插件管理");
+    println!("  sinocode session            会话管理");
+    println!("  sinocode doctor             诊断检查");
+    println!("  sinocode models             列出可用模型");
+    println!("  sinocode tools              列出已注册工具");
+    println!("  sinocode completions <SHELL> 生成 Shell 补全脚本");
+    println!();
+    println!("交互命令:");
+    println!("  /help            显示帮助");
+    println!("  /exit            退出");
+    println!("  /model <name>    切换模型");
+    println!("  /models          列出所有可用模型");
+    println!("  /plan            切换 Plan 模式");
+    println!("  /fast            快速模式（更快、更便宜）");
+    println!("  /normal          标准模式（默认）");
+    println!("  /high            高级模式（更强、更全面）");
+    println!("  /ultra           超级模式（动态工作流、并行子代理）");
+    println!("  /compact         压缩上下文");
+    println!("  /recap           生成会话回顾摘要");
+    println!("  /status          显示状态");
+    println!("  /clear           清空对话");
+    println!("  /rewind [n|last] 回滚到指定检查点");
+    println!("  /undo            撤销最近一次写操作");
+    println!("  /redo            重做最近一次被撤销的操作");
+    println!("  /batch t1 | t2   并行执行多个任务");
+    println!("  /checkpoints     列出所有检查点");
+    println!("  /skills          列出已安装技能");
+    println!("  /plugin ...      插件/技能市场管理（search/install/list）");
+    println!();
+    println!("消息中的 @ 引用（发送时自动展开注入当轮上下文）:");
+    println!("  @skill:<名称>    显式要求模型使用某技能（名称用 /skills 查询）");
+    println!("  @file:<路径>     附带文件全文   @folder:<路径>  递归附带目录");
+    println!("  @symbol:<符号>   附带符号定义   @docs:<关键词>  附带文档段落");
+    println!("  @url:<网址>      抓取网页内容   @image:<路径>  附带图片（需多模态模型）");
+    println!();
+    println!("更多信息: https://github.com/sinocode-community/sinocode");
+    Ok(())
+}
+
+/// 处理 completions 子命令：生成 Shell 补全脚本
+///
+/// 支持 bash、zsh、fish、powershell、elvish 五种 Shell。
+/// 生成的脚本输出到标准输出，用户可重定向到对应 Shell 的补全脚本目录。
+pub(crate) fn handle_completions(shell: String) -> anyhow::Result<()> {
+    use clap::CommandFactory;
+    use clap_complete::Shell;
+
+    let shell_lower = shell.to_lowercase();
+    let target_shell = match shell_lower.as_str() {
+        "bash" => Shell::Bash,
+        "zsh" => Shell::Zsh,
+        "fish" => Shell::Fish,
+        "powershell" | "pwsh" => Shell::PowerShell,
+        "elvish" => Shell::Elvish,
+        other => {
+            anyhow::bail!(
+                "不支持的 Shell 类型: {}\n支持的 Shell: bash, zsh, fish, powershell, elvish",
+                other
+            );
+        }
+    };
+
+    let mut cmd = Cli::command();
+    let bin_name = "sinocode".to_string();
+    clap_complete::generate(target_shell, &mut cmd, &bin_name, &mut std::io::stdout());
+
+    eprintln!();
+    eprintln!("# ──────────────────────────────────────────────────────────");
+    eprintln!("# Shell 补全脚本已生成（输出到 stdout）");
+    eprintln!("# 安装方式（{shell}）：", shell = shell_lower);
+    match shell_lower.as_str() {
+        "bash" => {
+            eprintln!("#   sinocode completions bash | sudo tee /etc/bash_completion.d/sinocode > /dev/null");
+            eprintln!("#   或写入 ~/.local/share/bash-completion/completions/sinocode");
+            eprintln!("#   然后执行: source ~/.bashrc  (或重新打开终端)");
+        }
+        "zsh" => {
+            eprintln!("#   sinocode completions zsh > \"${{fpath[1]}}/_sinocode\"");
+            eprintln!("#   或放入 ~/.zsh/completions/_sinocode 并确保该目录在 fpath 中");
+            eprintln!("#   然后执行: exec zsh  (重启 shell)");
+        }
+        "fish" => {
+            eprintln!("#   sinocode completions fish > ~/.config/fish/completions/sinocode.fish");
+            eprintln!("#   然后执行: exec fish  (重启 shell)");
+        }
+        "powershell" | "pwsh" => {
+            eprintln!("#   sinocode completions powershell | Out-String | Invoke-Expression");
+            eprintln!("#   永久安装: 将上述输出追加到 $PROFILE 文件中");
+        }
+        "elvish" => {
+            eprintln!("#   sinocode completions elvish >> ~/.config/elvish/rc.elv");
+        }
+        _ => {}
+    }
+    eprintln!("# ──────────────────────────────────────────────────────────");
+    Ok(())
+}
+
+/// 处理 doctor 诊断命令
+pub(crate) fn handle_doctor() -> anyhow::Result<()> {
+    println!("SinoCode 诊断检查\n");
+
+    let mut all_ok = true;
+    let config = SinoCodeConfig::load();
+
+    // 检查 1: 配置文件
+    match SinoCodeConfig::find_config_file() {
+        Some(path) => println!("[OK] 配置文件: {}", path.display()),
+        None => {
+            println!("[!!] 未找到配置文件，使用默认配置");
+            all_ok = false;
+        }
+    }
+
+    // 检查 2: API Key
+    if config.general.providers.is_empty() {
+        // 没有配置 providers，检查默认提供商的 API Key
+        let key_status = config.get_api_key(&config.general.default_provider);
+        match key_status {
+            Some(_) => println!(
+                "[OK] 提供商 {} API Key: 已设置",
+                config.general.default_provider
+            ),
+            None => {
+                println!(
+                    "[!!] 提供商 {} API Key: 未设置",
+                    config.general.default_provider
+                );
+                all_ok = false;
+            }
+        }
+    } else {
+        for p in &config.general.providers {
+            let key_status = config.get_api_key(&p.name);
+            match key_status {
+                Some(_) => println!(
+                    "[OK] 提供商 {} ({}) API Key: 已设置",
+                    p.name, p.provider_type
+                ),
+                None => {
+                    println!(
+                        "[!!] 提供商 {} ({}) API Key: 未设置",
+                        p.name, p.provider_type
+                    );
+                    all_ok = false;
+                }
+            }
+        }
+    }
+
+    // 检查 3: 网络连通性 - 尝试创建 reqwest 客户端
+    match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    {
+        Ok(_) => println!("[OK] HTTP 客户端可用"),
+        Err(e) => {
+            println!("[!!] HTTP 客户端创建失败: {}", e);
+            all_ok = false;
+        }
+    }
+
+    // 检查 4: Git
+    // 使用同步方式检查，因为 handle_doctor 不是 async 函数
+    let mut git_cmd = std::process::Command::new("git");
+    git_cmd.arg("--version");
+    // R8.3e: Windows 上隐藏控制台窗口
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        git_cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    match git_cmd.output() {
+        Ok(output) => {
+            let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            println!("[OK] Git: {}", version);
+        }
+        Err(_) => {
+            println!("[!!] Git 未安装或不在 PATH 中");
+            all_ok = false;
+        }
+    }
+
+    // 检查 5: 工作目录
+    println!(
+        "[OK] 工作目录: {}",
+        std::env::current_dir().unwrap_or_default().display()
+    );
+
+    // 检查 6: 工具注册
+    let registry = ToolRegistry::default();
+    println!("[OK] 已注册工具: {} 个", registry.all().len());
+
+    // 检查 7: 默认模型
+    println!("[OK] 默认模型: {}", config.general.default_model);
+
+    println!();
+    if all_ok {
+        println!("所有检查通过！SinoCode 已准备就绪。");
+    } else {
+        println!("部分检查未通过，请根据上述提示修复。");
+    }
+
+    Ok(())
+}
+
+/// 处理 models 命令
+pub(crate) fn handle_models() -> anyhow::Result<()> {
+    let config = SinoCodeConfig::load();
+
+    println!("可用模型:\n");
+
+    if config.general.providers.is_empty() {
+        // 没有配置 providers，显示默认提供商信息
+        println!("  提供商: {} (默认)", config.general.default_provider);
+        println!("    默认模型: {}", config.general.default_model);
+        println!("\n切换模型命令: /model <模型名>");
+    } else {
+        for entry in &config.general.providers {
+            println!("  提供商: {} (类型: {})", entry.name, entry.provider_type);
+            println!("    默认模型: {}", entry.model);
+            if let Some(ref base_url) = entry.base_url {
+                println!("    基础 URL: {}", base_url);
+            }
+            // R21-CLI-FIX: 显示提供商可用的所有模型
+            if !entry.available_models.is_empty() {
+                println!("    可用模型:");
+                for m in &entry.available_models {
+                    let marker = if m == &entry.model { " (默认)" } else { "" };
+                    println!("      - {}{}", m, marker);
+                }
+            }
+        }
+    }
+
+    println!("\n默认模型: {}", config.general.default_model);
+    println!("默认提供商: {}", config.general.default_provider);
+    println!("\n切换模型命令示例:");
+    println!("  /model minimax-m2.5        (设置当前会话使用的模型)");
+    println!("  /set model glm-5-base      (永久修改默认模型)");
+    Ok(())
+}
+
+/// 处理 tools 命令
+pub(crate) fn handle_tools() -> anyhow::Result<()> {
+    let registry = ToolRegistry::default();
+    let all_tools = registry.all();
+
+    println!("已注册工具 ({} 个):\n", all_tools.len());
+
+    // 按分类分组
+    let categories = [
+        ("FileSystem", "文件系统"),
+        ("Command", "命令执行"),
+        ("Git", "Git 版本控制"),
+        ("Network", "网络操作"),
+        ("CodeAnalysis", "代码分析"),
+        ("System", "系统信息"),
+        ("ProjectManagement", "项目管理"),
+        ("UserInteraction", "用户交互"),
+    ];
+
+    for (cat_key, cat_name) in &categories {
+        let tools: Vec<_> = all_tools
+            .iter()
+            .filter(|t| format!("{:?}", t.category) == *cat_key)
+            .collect();
+        if !tools.is_empty() {
+            println!("[{}]", cat_name);
+            for tool in tools {
+                let risk = format!("{:?}", tool.risk_level);
+                let parallel = if tool.parallelizable {
+                    "可并发"
+                } else {
+                    "串行"
+                };
+                println!(
+                    "  {:<24} {:<10} {:<8} {}",
+                    tool.name, risk, parallel, tool.description
+                );
+            }
+            println!();
+        }
+    }
+
+    // 显示自定义分类的工具（如果有）
+    let custom_tools: Vec<_> = all_tools
+        .iter()
+        .filter(|t| matches!(t.category, sinocode_tools::types::ToolCategory::Custom(_)))
+        .collect();
+    if !custom_tools.is_empty() {
+        println!("[自定义]");
+        for tool in custom_tools {
+            let risk = format!("{:?}", tool.risk_level);
+            let parallel = if tool.parallelizable {
+                "可并发"
+            } else {
+                "串行"
+            };
+            println!(
+                "  {:<24} {:<10} {:<8} {}",
+                tool.name, risk, parallel, tool.description
+            );
+        }
+        println!();
+    }
+
+    Ok(())
+}
+

@@ -1,0 +1,987 @@
+// =============================================================================
+// SinoCode Models - 提供商：OpenAI 兼容提供商
+// =============================================================================
+
+use super::*;
+
+/// OpenAI API 提供商
+///
+/// 支持 OpenAI 的 Chat Completions API 和 Responses API。
+/// 使用 reqwest 作为 HTTP 客户端，支持流式和非流式输出。
+pub struct OpenAiProvider {
+    /// 提供商配置
+    config: ProviderConfig,
+
+    /// HTTP 客户端
+    client: reqwest::Client,
+
+    /// 缓存 stream_options 支持状态：一旦流式请求因 400 移除该参数重试成功，置 false，
+    /// 此后该 provider 的所有流式请求不再发送 stream_options，避免每次都多一次 400 往返。
+    stream_options_ok: AtomicBool,
+}
+
+impl OpenAiProvider {
+    /// 将多模态用户消息中的图片块转换为 OpenAI 兼容的 image_url 格式
+    ///
+    /// OpenAiProvider 的 chat()/chat_stream() 直接以 serde_json::json!(request.messages)
+    /// 序列化消息，而 ChatMessage 内嵌的 MessageContent::Blocks 会把图片序列化为
+    /// Anthropic 风格的结构体（{"type":"image","source":{"type":"base64",...}}），
+    /// OpenAI 兼容接口（含自定义多模态模型）无法识别，模型收不到图片。
+    /// 此方法在序列化前把含图片的用户消息改写为 OpenAI 数组格式
+    /// [{"type":"text",...},{"type":"image_url","image_url":{"url":"data:...;base64,..."}}]。
+    ///
+    /// 仅对"包含图片块的 user 消息"做 content 改写，其余消息通过 serde_json::to_value
+    /// 完整保留 ChatMessage 自定义序列化（tool_calls / tool_call_id / reasoning_content
+    /// / content 空置 null 等规则），避免破坏工具调用链路。
+    pub(super) fn openai_messages(&self, messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+        // Tier3 动态系统后缀（逐轮变化）不保留为 system 消息：它会截断
+        // DeepSeek/Qwen 等按消息前缀匹配的自动缓存。收集后并入当轮最后
+        // 一条 user 消息（该消息每轮本来就是新内容）。
+        let mut dynamic_parts: Vec<String> = Vec::new();
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        for m in messages {
+            if m.role == "system" && m.name.as_deref() == Some(DYNAMIC_SYSTEM_NAME) {
+                let text = m.content.as_text();
+                if !text.is_empty() {
+                    dynamic_parts.push(text.to_string());
+                }
+                continue;
+            }
+            out.push(Self::openai_one_message(m));
+        }
+
+        let dynamic_text = dynamic_parts.join("\n\n");
+        if !dynamic_text.is_empty() {
+            match out.last_mut() {
+                // 末条是 user：并入其内容（字符串追加 / 多模态数组追加 text part）
+                Some(last) if last["role"].as_str() == Some("user") => {
+                    let content = last["content"].take();
+                    last["content"] = match content {
+                        serde_json::Value::String(s) if s.is_empty() => {
+                            serde_json::Value::String(dynamic_text)
+                        }
+                        serde_json::Value::String(s) => {
+                            serde_json::Value::String(format!("{s}\n\n{dynamic_text}"))
+                        }
+                        serde_json::Value::Array(mut arr) => {
+                            arr.push(serde_json::json!({"type": "text", "text": dynamic_text}));
+                            serde_json::Value::Array(arr)
+                        }
+                        _ => serde_json::Value::String(dynamic_text),
+                    };
+                }
+                // 末条是 tool/assistant（自主循环续跑）：tool→user 合法交替，新增一条 user
+                _ => out.push(serde_json::json!({"role": "user", "content": dynamic_text})),
+            }
+        }
+        out
+    }
+
+    /// 构造单条 OpenAI 协议消息（排除 timestamp_secs 等非协议字段，
+    /// 保持前缀字节稳定以提升 provider 自动前缀缓存命中率）。
+    fn openai_one_message(m: &ChatMessage) -> serde_json::Value {
+        let has_image = m.role == "user"
+            && matches!(&m.content, MessageContent::Blocks(b) if
+                b.iter().any(|blk| matches!(blk, ContentBlock::Image { .. })));
+        if !has_image {
+            let has_tool_calls = m.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty());
+            let should_null_content =
+                m.role == "assistant" && has_tool_calls && m.content.is_empty();
+
+            let mut v = serde_json::json!({
+                "role": m.role,
+            });
+            if should_null_content {
+                v["content"] = serde_json::Value::Null;
+            } else {
+                v["content"] = serde_json::to_value(&m.content).unwrap_or(serde_json::Value::Null);
+            }
+            if m.tool_calls.is_some() {
+                v["tool_calls"] = serde_json::to_value(&m.tool_calls).unwrap();
+            }
+            if m.tool_call_id.is_some() {
+                v["tool_call_id"] = serde_json::Value::String(m.tool_call_id.clone().unwrap());
+            }
+            if m.name.is_some() {
+                v["name"] = serde_json::Value::String(m.name.clone().unwrap());
+            }
+            if m.reasoning_content.is_some() {
+                v["reasoning_content"] =
+                    serde_json::Value::String(m.reasoning_content.clone().unwrap());
+            }
+            return v;
+        }
+        let mut v = serde_json::json!({ "role": m.role });
+        let parts: Vec<serde_json::Value> = match &m.content {
+            MessageContent::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => {
+                        Some(serde_json::json!({"type": "text", "text": text}))
+                    }
+                    ContentBlock::Image { source } => match source {
+                        ImageSource::Base64 { media_type, data } => Some(serde_json::json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{};base64,{}", media_type, data)
+                            }
+                        })),
+                        ImageSource::Url { url } => Some(serde_json::json!({
+                            "type": "image_url",
+                            "image_url": { "url": url }
+                        })),
+                    },
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        v["content"] = serde_json::Value::Array(parts);
+        v
+    }
+
+    /// 创建新的 OpenAI 提供商实例
+    ///
+    /// 对于 Ollama/vLLM/LM Studio 等本地提供商，api_key 可为 None，此时跳过 Authorization header。
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        // 仅当 api_key 存在且非空时设置 Authorization header（本地提供商无需认证）
+        if let Some(ref api_key) = config.api_key {
+            if !api_key.is_empty() {
+                headers.insert(
+                    "Authorization",
+                    format!("Bearer {}", api_key)
+                        .parse()
+                        .map_err(|e| ModelError::ApiError(format!("无效的 API Key 格式: {}", e)))?,
+                );
+            }
+        }
+        headers.insert(
+            "Content-Type",
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+
+        // 借鉴 jcode：使用共享 HTTP 客户端配置（HTTP/2 keepalive + 连接池）
+        // 在共享配置基础上追加 default_headers
+        let client = build_shared_client_builder()
+            .default_headers(headers)
+            // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
+            // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
+            // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
+            .build()
+            .map_err(ModelError::HttpError)?;
+
+        Ok(Self {
+            config,
+            client,
+            stream_options_ok: AtomicBool::new(true),
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OpenAiProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        let url = format!("{}/chat/completions", self.config.base_url);
+
+        // 条件性构建请求体，避免包含 null 字段
+        let mut body = serde_json::json!({
+            "model": request.model,
+            "messages": self.openai_messages(&request.messages),
+            "stream": false,
+        });
+
+        // 只有当 tools 非空时才添加 tools 和 tool_choice
+        let has_tools = request
+            .tools
+            .as_ref()
+            .map(|t| !t.is_empty())
+            .unwrap_or(false);
+        if has_tools {
+            if let Some(ref tools) = request.tools {
+                body["tools"] = serde_json::json!(tools);
+            }
+            if let Some(ref tc) = request.tool_choice {
+                body["tool_choice"] = tc.to_api_value();
+            }
+        }
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = serde_json::json!(round_temperature(temperature));
+        }
+
+        tracing::debug!(
+            "OpenAI API 请求: {} ({} 条消息) URL={} base={}",
+            request.model,
+            request.messages.len(),
+            url,
+            self.config.base_url
+        );
+
+        let response = request_with_retry(
+            &self.client,
+            self.client.post(&url).json(&body),
+            DEFAULT_MAX_RETRIES,
+            request.cancel_token.as_ref(),
+        )
+        .await?;
+
+        // R16-DEEP-043: 为 body 读取添加超时，防止慢速滴注响应体导致挂起
+        let chat_response: ChatResponse = tokio::time::timeout(
+            std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+            response.json(),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
+        })?
+        .map_err(ModelError::HttpError)?;
+        Ok(chat_response)
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let url = format!("{}/chat/completions", self.config.base_url);
+
+        // 条件性构建请求体，避免包含 null 字段
+        let mut body = serde_json::json!({
+            "model": request.model,
+            "messages": self.openai_messages(&request.messages),
+            "stream": true,
+        });
+
+        // 只有当 tools 非空时才添加 tools 和 tool_choice
+        let has_tools = request
+            .tools
+            .as_ref()
+            .map(|t| !t.is_empty())
+            .unwrap_or(false);
+        if has_tools {
+            if let Some(ref tools) = request.tools {
+                body["tools"] = serde_json::json!(tools);
+            }
+            if let Some(ref tc) = request.tool_choice {
+                body["tool_choice"] = tc.to_api_value();
+            }
+        }
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = serde_json::json!(round_temperature(temperature));
+        }
+
+        // v1.0.392：默认不发送 stream_options（国内聚合网关普遍不识别此参数，会返回
+        // 误导性 400）；但对已知兼容的官方/主流端点默认开启，以拿到精确的末帧 usage，
+        // 否则这些协议下流式轮次的 token 统计整轮归零（只能靠上层粗估兜底）。
+        // 优先级：Provider 显式配置 send_stream_options > host 白名单；
+        // 自动探测（stream_options_ok）对任意来源的开启都生效，遇 400 即永久降级。
+        const STREAM_USAGE_HOST_ALLOWLIST: &[&str] = &[
+            "api.openai.com",
+            "api.deepseek.com",
+            "api.siliconflow.cn",
+            "api.siliconflow.com",
+            "openrouter.ai",
+            "api.together.xyz",
+            "api.fireworks.ai",
+            "api.groq.com",
+            "api.mistral.ai",
+            "api.x.ai",
+            "dashscope.aliyuncs.com",
+            "open.bigmodel.cn",
+            "ark.cn-beijing.volces.com",
+            "ark.volces.com",
+            "api.moonshot.cn",
+            "api.moonshot.ai",
+        ];
+        let host_allows_stream_usage = STREAM_USAGE_HOST_ALLOWLIST
+            .iter()
+            .any(|h| self.config.base_url.to_lowercase().contains(h));
+        if self.stream_options_ok.load(Ordering::Relaxed)
+            && (self.config.send_stream_options || host_allows_stream_usage)
+        {
+            body["stream_options"] = serde_json::json!({"include_usage": true});
+        }
+
+        tracing::debug!(
+            "OpenAI API 流式请求 URL={} base={} tools={}",
+            url,
+            self.config.base_url,
+            has_tools
+        );
+
+        let response_result = tokio::time::timeout(
+            std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
+            request_with_retry(
+                &self.client,
+                self.client.post(&url).json(&body),
+                DEFAULT_MAX_RETRIES,
+                request.cancel_token.as_ref(),
+            ),
+        )
+        .await;
+
+        // 如果因请求参数（如 stream_options）不被支持而返回 400，先移除参数重试一次
+        let response = match response_result {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => {
+                let err_msg = format!("{e}");
+                // SCNet 等聚合网关对"不支持的请求参数"(如 stream_options) 会返回误导性的
+                // "Authorization格式错误" 400，其文案看似认证失败、实为参数性问题。
+                // 因此对 400 一律先尝试移除 stream_options 重试一次，以区分两种情况：
+                //
+                //   重试成功 → 确认为参数性问题，禁用 stream_options，后续不再携带；
+                //   重试仍失败 → 再判定是否为认证/凭证类失败并上抛，供上层切换备用提供商。
+                if err_msg.contains("400") || err_msg.contains("Bad Request") {
+                    // 记录该 provider 疑似不支持 stream_options，此后流式请求不再发送，
+                    // 避免每次都触发一次 400 往返。
+                    self.stream_options_ok.store(false, Ordering::Relaxed);
+                    body.as_object_mut().map(|m| m.remove("stream_options"));
+
+                    let retried = tokio::time::timeout(
+                        std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
+                        request_with_retry(
+                            &self.client,
+                            self.client.post(&url).json(&body),
+                            DEFAULT_MAX_RETRIES,
+                            request.cancel_token.as_ref(),
+                        ),
+                    )
+                    .await;
+
+                    match retried {
+                        Ok(Ok(resp)) => {
+                            // 自适应成功（已确认该提供商不支持 stream_options，后续不再发送）。
+                            // 这是诊断信息，不是用户需要担心的警告，避免惊扰。
+                            tracing::info!(
+                                "已适配提供商的流式参数限制（后续请求不再携带 stream_options）；原始响应: {}",
+                                err_msg
+                            );
+                            resp
+                        }
+                        Ok(Err(e2)) => {
+                            let err2 = format!("{e2}");
+                            let lower2 = err2.to_lowercase();
+                            let is_auth_failure = lower2.contains("authorization")
+                                || err2.contains("401")
+                                || err2.contains("认证")
+                                || err2.contains("鉴权")
+                                || lower2.contains("api key")
+                                || err2.contains("apikey")
+                                || lower2.contains("unauthorized")
+                                || lower2.contains("authentication");
+                            if is_auth_failure {
+                                tracing::warn!(
+                                    "提供商 API 调用的认证/凭证失败（重试后确认，不重试同一坏 Key）: {}",
+                                    err2
+                                );
+                                return Err(e2);
+                            }
+                            return Err(e2);
+                        }
+                        Err(_elapsed) => {
+                            return Err(ModelError::TimeoutError(format!(
+                                "流式推理超时（{}秒）",
+                                STREAM_TIMEOUT_SECS
+                            )));
+                        }
+                    }
+                } else {
+                    return Err(e);
+                }
+            }
+            Err(_elapsed) => {
+                return Err(ModelError::TimeoutError(format!(
+                    "流式推理超时（{}秒）",
+                    STREAM_TIMEOUT_SECS
+                )));
+            }
+        };
+
+        // 使用带行缓冲的 SSE 流解析器，解决 TCP 分包问题
+        let byte_stream = response.bytes_stream().boxed();
+        let sse_stream = OpenAiSseStream::new(byte_stream);
+
+        Ok(Box::new(sse_stream))
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        self.config.provider_type.clone()
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        &self.config
+    }
+
+    /// P1-1：OpenAI 兼容端点动态模型目录刷新
+    ///
+    /// 调用 `GET {base_url}/models`（Bearer 鉴权），解析 `data[].id`。
+    /// OpenAI / OpenRouter / Ollama(/v1) / vLLM / LM Studio 等 OpenAI 兼容
+    /// 端点均支持此标准路径。`OllamaProvider` 内部复用 `OpenAiProvider`，
+    /// 自动获得同一能力。
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        let url = format!("{}/models", self.config.base_url.trim_end_matches('/'));
+        let mut req = self.client.get(&url);
+        if let Some(api_key) = &self.config.api_key {
+            req = req.bearer_auth(api_key.clone());
+        }
+        let response = request_with_retry(&self.client, req, DEFAULT_MAX_RETRIES, None).await?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = match tokio::time::timeout(
+                std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+                response.text(),
+            )
+            .await
+            .map_err(|_| {
+                ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
+            }) {
+                Ok(Ok(text)) => text,
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => return Err(e),
+            };
+            // v1.0.457：同上，响应体先摘要（避免整页 HTML 进错误文案），并补状态码建议。
+            let summary = crate::error::summarize_http_body(&body);
+            let hint = crate::error::http_status_hint(status.as_u16());
+            let detailed = if hint.is_empty() {
+                format!("GET {} 返回 HTTP {}: {}", url, status, summary)
+            } else {
+                format!(
+                    "GET {} 返回 HTTP {}: {}（{}）",
+                    url, status, summary, hint
+                )
+            };
+            return Err(ModelError::ApiError(detailed));
+        }
+
+        let json: serde_json::Value = tokio::time::timeout(
+            std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
+            response.json(),
+        )
+        .await
+        .map_err(|_| {
+            ModelError::TimeoutError(format!("响应体读取超时（{}秒）", BODY_READ_TIMEOUT_SECS))
+        })?
+        .map_err(ModelError::HttpError)?;
+
+        let models: Vec<String> = json["data"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("id").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if models.is_empty() {
+            tracing::warn!("GET {} 未返回任何模型", url);
+        }
+        Ok(models)
+    }
+}
+
+// =============================================================================
+// OpenAI SSE 流解析器（带行缓冲）
+// =============================================================================
+
+/// OpenAI SSE 流解析器，带行缓冲
+///
+/// 解决 TCP 分包导致 SSE 事件被截断的问题。
+/// 通过缓冲区累积数据，只在收到完整 SSE 事件时才解析。
+pub struct OpenAiSseStream {
+    /// 底层字节流
+    stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    /// 行缓冲区
+    buffer: String,
+    /// 是否完成
+    done: bool,
+    /// R-PROVIDER-001: 一个 SSE 事件可能解析出多条 chunk（多行 data），
+    /// 先入队，每次 poll 只产出其中一条。
+    pending_chunks: std::collections::VecDeque<ChatStreamChunk>,
+}
+
+impl OpenAiSseStream {
+    /// 创建新的 OpenAI SSE 流解析器
+    pub fn new(stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>) -> Self {
+        Self {
+            stream,
+            buffer: String::new(),
+            done: false,
+            pending_chunks: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// 解析单条 data 载荷为 chunk，并合并 reasoning 字段
+    fn parse_chunk(data: &str) -> Option<ChatStreamChunk> {
+        let mut chunk = serde_json::from_str::<ChatStreamChunk>(data).ok()?;
+        // DeepSeek 的 reasoning_content 与 Ecloud 聚合平台的 reasoning（serde alias 已并入）
+        // 均映射为 thinking 增量，避免长推理阶段前端一片空白
+        //
+        // v1.0.444：部分聚合网关 / 推理模型（如 space-bunny 在仅返回工具调用的轮次）
+        // 把完整 reasoning 放在最后一个 chunk 的 `choices[].message.reasoning_content`
+        // （而非逐 delta 流式）。常规 OpenAI 流没有该字段，这里用 raw JSON 兜底提取，
+        // 仅当 delta 阶段未收到任何思考时并入 delta.thinking，避免「只有工具调用、没有思考」。
+        let final_reasoning: Option<String> =
+            match serde_json::from_str::<serde_json::Value>(data) {
+                Ok(v) => v
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|ch| ch.get("message").or_else(|| v.get("message")))
+                    .and_then(|m| {
+                        m.get("reasoning_content")
+                            .or_else(|| m.get("reasoning"))
+                            .and_then(|r| r.as_str())
+                            .map(|s| s.to_string())
+                    }),
+                Err(_) => None,
+            };
+        for choice in &mut chunk.choices {
+            if let Some(ref reasoning) = choice.delta.reasoning_content {
+                if !reasoning.is_empty() {
+                    choice.delta.thinking = Some(match choice.delta.thinking.take() {
+                        Some(existing) => {
+                            let mut m = existing;
+                            m.push_str(reasoning);
+                            m
+                        }
+                        None => reasoning.clone(),
+                    });
+                }
+            }
+            // 末尾 message.reasoning_content 兜底：仅当 delta 阶段完全无思考时并入，
+            // 避免与已流式下发的思考重复。
+            if let Some(ref fr) = final_reasoning {
+                if !fr.is_empty() && choice.delta.thinking.is_none() {
+                    choice.delta.thinking = Some(fr.clone());
+                }
+            }
+        }
+        Some(chunk)
+    }
+}
+
+impl Stream for OpenAiSseStream {
+    type Item = ModelResult<ChatStreamChunk>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        // R7-FIX-004: 限制单次 poll 处理的事件数，防止调度器饥饿
+        let mut iterations = 0usize;
+        loop {
+            // 先消费积压的 chunk：含 [DONE] 的事件入队后，这里保证载荷不丢
+            if let Some(chunk) = this.pending_chunks.pop_front() {
+                return Poll::Ready(Some(Ok(chunk)));
+            }
+            if this.done {
+                return Poll::Ready(None);
+            }
+            // 先守上限再提取：extract_sse_event 会把事件移出缓冲区，
+            // 若提取后再判上限，该事件会随 Pending 一起丢失。
+            if iterations >= SSE_MAX_ITEMS_PER_POLL {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            // 从缓冲区提取完整的 SSE 事件
+            match extract_sse_event(&mut this.buffer) {
+                Some(event_text) => {
+                    iterations += 1;
+                    let mut payloads: Vec<&str> = Vec::new();
+                    let mut saw_done = false;
+                    for line in event_text.lines() {
+                        let Some(rest) = line.strip_prefix("data:") else {
+                            continue;
+                        };
+                        let payload = rest
+                            .strip_prefix(' ')
+                            .unwrap_or(rest)
+                            .trim_end_matches('\r');
+                        if payload.trim() == "[DONE]" {
+                            saw_done = true;
+                        } else if !payload.trim().is_empty() {
+                            payloads.push(payload);
+                        }
+                    }
+                    // R-PROVIDER-001: 按 SSE 规范，同一事件的多条 data 行须用 \n
+                    // 拼接成一个载荷后再解析；部分聚合网关则在单个事件里直接塞多条
+                    // 完整 JSON，此时拼接解析会失败，逐条兜底。
+                    if !payloads.is_empty() {
+                        if let Some(chunk) = Self::parse_chunk(&payloads.join("\n")) {
+                            this.pending_chunks.push_back(chunk);
+                        } else if payloads.len() > 1 {
+                            for payload in payloads {
+                                if let Some(chunk) = Self::parse_chunk(payload) {
+                                    this.pending_chunks.push_back(chunk);
+                                }
+                            }
+                        }
+                    }
+                    // [DONE] 只标记流结束，不清空队列：同事件中先于 [DONE]
+                    // 的载荷仍须产出（循环顶部会先取完 pending_chunks）。
+                    if saw_done {
+                        this.done = true;
+                    }
+                    continue;
+                }
+                None => {
+                    // 缓冲区中没有完整事件，从底层流读取更多数据
+                    match this.stream.poll_next_unpin(cx) {
+                        Poll::Ready(Some(Ok(bytes))) => {
+                            // R4-BUG-011 修复：缓冲区上限保护，避免无 \n\n 分隔符时 OOM
+                            if this.buffer.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
+                                this.done = true;
+                                return Poll::Ready(Some(Err(ModelError::ParseError(
+                                    format!(
+                                        "SSE 缓冲区超过上限 ({} bytes)，上游数据格式异常（缺少事件分隔符）",
+                                        SSE_MAX_BUFFER_SIZE
+                                    )
+                                ))));
+                            }
+                            let text = String::from_utf8_lossy(&bytes).to_string();
+                            // 统一换行符，简化后续解析
+                            this.buffer.push_str(&text.replace("\r\n", "\n"));
+                            continue;
+                        }
+                        Poll::Ready(Some(Err(e))) => {
+                            return Poll::Ready(Some(Err(ModelError::HttpError(e))));
+                        }
+                        Poll::Ready(None) => {
+                            this.done = true;
+                            continue;
+                        }
+                        Poll::Pending => {
+                            return Poll::Pending;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// DeepSeek 提供商实现
+// =============================================================================
+
+/// DeepSeek API 提供商
+///
+/// DeepSeek API 兼容 OpenAI 格式，直接复用 OpenAiProvider 的逻辑。
+/// 差异：
+/// - base_url: https://api.deepseek.com/v1
+/// - 支持 deepseek-v4-pro 和 deepseek-v4-flash 模型
+/// - reasoner 模型返回 reasoning_content 字段
+pub struct DeepSeekProvider {
+    /// 内部使用 OpenAI 兼容实现
+    inner: OpenAiProvider,
+}
+
+impl DeepSeekProvider {
+    /// 创建新的 DeepSeek 提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        Ok(Self {
+            inner: OpenAiProvider::new(config)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for DeepSeekProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        let is_reasoner = request.model.contains("reasoner");
+        let mut response = self.inner.chat(request).await?;
+
+        // DeepSeek reasoner 模型的 reasoning_content 映射到 thinking
+        if is_reasoner && response.thinking.is_none() {
+            if let Some(choice) = response.choices.first_mut() {
+                if let Some(reasoning) = choice.message.reasoning_content.take() {
+                    if !reasoning.is_empty() {
+                        response.thinking = Some(ThinkingBlock {
+                            thinking: reasoning,
+                            token_count: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(response)
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        self.inner.chat_stream(request).await
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::DeepSeek
+    }
+
+    /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        self.inner.list_models().await
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}
+
+// =============================================================================
+// 通义千问（Qwen）提供商实现
+// =============================================================================
+
+/// 通义千问（Qwen）API 提供商
+///
+/// 通过 DashScope API 访问，兼容 OpenAI 格式。
+/// base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+pub struct QwenProvider {
+    /// 内部使用 OpenAI 兼容实现
+    inner: OpenAiProvider,
+}
+
+impl QwenProvider {
+    /// 创建新的通义千问提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        Ok(Self {
+            inner: OpenAiProvider::new(config)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for QwenProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.inner.chat(request).await
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        self.inner.chat_stream(request).await
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Qwen
+    }
+
+    /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        self.inner.list_models().await
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}
+
+// =============================================================================
+// 智谱 GLM 提供商实现
+// =============================================================================
+
+/// 智谱 GLM API 提供商
+///
+/// 兼容 OpenAI 格式。
+/// base_url: https://open.bigmodel.cn/api/paas/v4
+pub struct ZhipuProvider {
+    /// 内部使用 OpenAI 兼容实现
+    inner: OpenAiProvider,
+}
+
+impl ZhipuProvider {
+    /// 创建新的智谱 GLM 提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        Ok(Self {
+            inner: OpenAiProvider::new(config)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for ZhipuProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.inner.chat(request).await
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        self.inner.chat_stream(request).await
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Zhipu
+    }
+
+    /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        self.inner.list_models().await
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}
+
+// =============================================================================
+// OpenRouter 提供商实现
+// =============================================================================
+
+/// OpenRouter API 提供商 - 对标 OpenCode 的 75+ providers 支持
+///
+/// OpenRouter 聚合了 200+ 模型，提供统一的 OpenAI 兼容 API 接口。
+/// 通过委托给内部 OpenAiProvider 实现，只需修改 base_url 和 api_key。
+pub struct OpenRouterProvider {
+    /// 内部使用 OpenAI 兼容实现
+    inner: OpenAiProvider,
+}
+
+impl OpenRouterProvider {
+    /// 创建新的 OpenRouter 提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        Ok(Self {
+            inner: OpenAiProvider::new(config)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OpenRouterProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.inner.chat(request).await
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        self.inner.chat_stream(request).await
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenRouter
+    }
+
+    /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        self.inner.list_models().await
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}
+
+// =============================================================================
+// Groq 提供商实现
+// =============================================================================
+
+/// Groq API 提供商 - 高性能推理，适合 Fast 模式
+///
+/// Groq 使用 LPU（Language Processing Unit）提供极低延迟的推理，
+/// API 兼容 OpenAI 格式。通过委托给内部 OpenAiProvider 实现。
+pub struct GroqProvider {
+    /// 内部使用 OpenAI 兼容实现
+    inner: OpenAiProvider,
+}
+
+impl GroqProvider {
+    /// 创建新的 Groq 提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        Ok(Self {
+            inner: OpenAiProvider::new(config)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for GroqProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.inner.chat(request).await
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        self.inner.chat_stream(request).await
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Groq
+    }
+
+    /// P1-1：OpenAI 兼容端点动态模型目录刷新（委托内部 OpenAiProvider）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        self.inner.list_models().await
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}
+
+// =============================================================================
+// Ollama 专用提供商实现
+// =============================================================================
+
+/// Ollama 本地模型提供商 - 对标 OpenCode 的 LOCAL_ENDPOINT
+///
+/// 支持本地运行的大语言模型，通过 Ollama 的 OpenAI 兼容 API 访问。
+/// 默认端点：http://localhost:11434/v1
+pub struct OllamaProvider {
+    /// 内部使用 OpenAI 兼容实现
+    inner: OpenAiProvider,
+}
+
+impl OllamaProvider {
+    /// 创建新的 Ollama 提供商实例
+    pub fn new(config: ProviderConfig) -> ModelResult<Self> {
+        Ok(Self {
+            inner: OpenAiProvider::new(config)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OllamaProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        self.inner.chat(request).await
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        self.inner.chat_stream(request).await
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Ollama
+    }
+
+    /// P1-1：Ollama 兼容端点动态模型目录刷新（委托内部 OpenAiProvider 的 /v1/models）
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        self.inner.list_models().await
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}

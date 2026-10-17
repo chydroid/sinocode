@@ -1,0 +1,1125 @@
+// =============================================================================
+// SinoCode Tools - 工具执行器：write_file / edit_file 与编辑辅助
+// =============================================================================
+
+use super::*;
+
+/// 执行 write_file：写入文件内容
+///
+/// 参数: file_path (必须), content (必须)
+pub(super) async fn execute_write_file(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let file_path = get_path_arg(args, "write_file")?;
+    let content = get_string_arg(args, "content").map_err(|_| ToolError::InvalidArguments {
+        tool: "write_file".to_string(),
+        message: "缺少必需参数 content".to_string(),
+    })?;
+
+    let full_path = resolve_path(file_path, context)?;
+
+    // 自动创建父目录
+    //
+    // v1.0.426：`create_dir_all` 的失败信息必须区分两种截然不同的情况。
+    //
+    // 【实测事故】模型想写 `E:/proj/testtemp/probe.php`，而 `testtemp` 是一个
+    // **已存在的文件**（项目遗留物）。此时 `create_dir_all(testtemp)` 返回
+    // `AlreadyExists`，经 `io_error_reason` 映射成「目标已存在」——
+    // 这个措辞让模型完全无法定位：它以为目标文件已存在，于是换文件名重试，
+    // 反复失败。真实语义是「父路径被一个同名文件占住了，建不了目录」。
+    //
+    // 故此处显式探测父路径是否被文件占用，给出可直接行动的诊断。
+    if let Some(parent) = full_path.parent() {
+        if let Ok(meta) = tokio::fs::metadata(parent).await {
+            if !meta.is_dir() {
+                return Err(ToolError::ExecutionFailed {
+                    tool: "write_file".to_string(),
+                    message: format!(
+                        "无法创建目录：路径 '{}' 已存在但它是一个**文件**，不是目录。\
+                         请改用其他目录名（如{}_probe），或先删除/重命名该文件。",
+                        parent.display(),
+                        parent
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "tmp".to_string())
+                    ),
+                });
+            }
+        }
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "write_file".to_string(),
+                message: format!("创建目录 失败: {}", io_error_reason(&e)),
+            })?;
+    }
+
+    // 写入文件（Bug High 修复：原子写入，避免崩溃时留下半截文件）
+    crate::atomic_write_file(&full_path, content.as_bytes())
+        .await
+        // v1.0.437：权限不足转 PermissionDenied → 触发用户授权对话框
+        .map_err(|e| file_io_error("write_file", "写入文件", &full_path.to_string_lossy(), &e))?;
+
+    // 写入成功：更新文件内容指纹，避免后续 multi_edit 误报过期
+    record_file_fingerprint(context, &full_path, content);
+
+    Ok(ToolExecutionResult::success(
+        "write_file",
+        format!("成功写入文件: {}", full_path.display()),
+    ))
+}
+
+/// edit_file：查找替换。
+/// 匹配优先级：① 逐字精确 ② 行尾容忍（LF/CRLF） ③ 整行空白容忍（区分大小写，
+/// 保留命中行原缩进）。多处命中：start_line ±5 行消歧，或 replace_all=true 全换。
+pub(super) async fn execute_edit_file(
+    args: &serde_json::Value,
+    context: &ToolContext,
+) -> ToolResult<ToolExecutionResult> {
+    let file_path = get_path_arg(args, "edit_file")?;
+    let old_str = match get_old_str_arg(args, "edit_file") {
+        Ok(v) => v,
+        Err(e) => {
+            let err = match (e, resolve_path(file_path, context)) {
+                (ToolError::InvalidArguments { tool, message }, Ok(full_path))
+                    if message.starts_with("缺少必需参数 old_str")
+                        && !has_file_been_read(context, &full_path) =>
+                {
+                    ToolError::InvalidArguments {
+                        tool,
+                        message: format!("{}{}", message, read_first_hint(context, &full_path)),
+                    }
+                }
+                (e, _) => e,
+            };
+            return Err(err);
+        }
+    };
+    if old_str.is_empty() {
+        return Err(ToolError::InvalidArguments {
+            tool: "edit_file".to_string(),
+            message: "old_str 不能为空；插入内容请用 write_file，或在 old_str 中包含锚点文本。"
+                .to_string(),
+        });
+    }
+    let new_str = get_new_str_arg(args, "edit_file")?;
+    if old_str == new_str {
+        return Err(ToolError::InvalidArguments {
+            tool: "edit_file".to_string(),
+            message: "old_str 与 new_str 相同，无需编辑。".to_string(),
+        });
+    }
+    let start_line = get_optional_u64_arg(args, "start_line").map(|n| n as usize);
+    let replace_all = args
+        .get("replace_all")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let full_path = resolve_path(file_path, context)?;
+    let (content, file_encoding, has_bom) = match read_file_for_edit(&full_path).await {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let suggestions = find_similar_files_deep(&full_path, &context.working_dir);
+            let anchor = deepest_existing_ancestor(&full_path)
+                .or_else(|| deepest_existing_ancestor(std::path::Path::new(&context.working_dir)))
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| context.working_dir.clone());
+            let mut msg = if suggestions.is_empty() {
+                format!(
+                    "文件 '{}' 不存在，且未找到相似文件。请先用 list_directory 查看 '{}' 或 glob 搜索真实文件名，不要臆造路径。",
+                    full_path.display(), anchor
+                )
+            } else {
+                format!(
+                    "文件 '{}' 不存在。你是否想找:\n{}\n若都不是，请 list_directory '{}' 或 glob 搜索后重试。",
+                    full_path.display(),
+                    suggestions.join("\n"),
+                    anchor
+                )
+            };
+            msg.push_str(&path_correction_hint(&full_path));
+            return Err(ToolError::ExecutionFailed {
+                tool: "edit_file".to_string(),
+                message: msg,
+            });
+        }
+        Err(e) => {
+            // v1.0.437：权限不足转 PermissionDenied → 触发用户授权对话框
+            return Err(file_io_error(
+                "edit_file",
+                "读取文件",
+                &full_path.to_string_lossy(),
+                &e,
+            ));
+        }
+    };
+
+    let file_was_stale = is_file_content_stale(context, &full_path, &content);
+
+    // 文件主流换行：CRLF 占多数时按 CRLF 匹配/写回
+    let lf_total = content.bytes().filter(|b| *b == b'\n').count();
+    let crlf_count = content.matches("\r\n").count();
+    let use_crlf = crlf_count > 0 && crlf_count >= lf_total - crlf_count;
+
+    let exact = find_substring_spans(&content, old_str);
+    let eol_needle = adapt_eol(old_str, use_crlf);
+    let eol_spans = if exact.is_empty() && eol_needle != old_str {
+        find_substring_spans(&content, &eol_needle)
+    } else {
+        Vec::new()
+    };
+    let loose_spans = if exact.is_empty() && eol_spans.is_empty() {
+        find_whole_line_spans(&content, old_str)
+    } else {
+        Vec::new()
+    };
+    // mode: 0=逐字精确, 1=行尾容忍, 2=整行空白容忍
+    let (spans, mode): (Vec<EditSpan>, u8) = if !exact.is_empty() {
+        (exact, 0)
+    } else if !eol_spans.is_empty() {
+        (eol_spans, 1)
+    } else {
+        (loose_spans, 2)
+    };
+
+    if spans.is_empty() {
+        let mut msg = format!(
+            "未找到 old_str（0 处匹配）。请先 read_file \"{}\" 获取最新内容，复制逐字一致的文本（含缩进、换行）后重试；多行片段换行符需与文件一致；也可用更长上下文或 start_line 定位。",
+            full_path.display()
+        );
+        if file_was_stale {
+            msg.push_str("\n[过期提示] 文件自上次读取后已被外部修改，旧内容已失效，请先 read_file 获取最新内容。");
+        }
+        if !has_file_been_read(context, &full_path) {
+            msg.push_str(&read_first_hint(context, &full_path));
+        }
+        if let Some(sl) = start_line {
+            let win = line_window_preview(&content, sl, 5);
+            if !win.is_empty() {
+                msg.push_str(&format!("\nstart_line={} 附近内容:\n{}", sl, win));
+            }
+        }
+        // v1.0.433：补「最接近位置 + 差异行」诊断。旧版只说 0 匹配，模型无从自查，
+        // 会反复用错 old_str 重试直到被 Doom Loop 拦截（2026-10-05 真实事故）。
+        let hint = nearest_mismatch_hint(&content, old_str);
+        if !hint.is_empty() {
+            msg.push_str(&hint);
+        }
+        return Err(ToolError::ExecutionFailed {
+            tool: "edit_file".to_string(),
+            message: msg,
+        });
+    }
+
+    let chosen: Vec<&EditSpan> = if spans.len() == 1 {
+        vec![&spans[0]]
+    } else if replace_all {
+        spans.iter().collect()
+    } else {
+        let lines = format_span_lines(&spans, 10);
+        let Some(sl) = start_line else {
+            return Err(ToolError::InvalidArguments {
+                tool: "edit_file".to_string(),
+                message: format!(
+                    "old_str 匹配 {} 处（行: {}）不唯一。请用更长的上下文、传 start_line=<行号> 消歧，或 replace_all=true 全部替换。",
+                    spans.len(),
+                    lines
+                ),
+            });
+        };
+        let win: Vec<&EditSpan> = spans.iter().filter(|s| s.line.abs_diff(sl) <= 5).collect();
+        if win.len() != 1 {
+            return Err(ToolError::InvalidArguments {
+                tool: "edit_file".to_string(),
+                message: format!(
+                    "old_str 全文件匹配 {} 处，start_line={} 附近（±5 行）找到 {} 处。匹配所在行: {}",
+                    spans.len(),
+                    sl,
+                    win.len(),
+                    lines
+                ),
+            });
+        }
+        win
+    };
+
+    let mut new_content = String::with_capacity(content.len() + new_str.len());
+    let mut cursor = 0usize;
+    for sp in &chosen {
+        new_content.push_str(&content[cursor..sp.start]);
+        let repl = if mode == 2 {
+            build_line_tolerant_replacement(&content, sp, new_str)
+        } else {
+            new_str.to_string()
+        };
+        new_content.push_str(&adapt_eol(&repl, use_crlf));
+        cursor = sp.end;
+    }
+    new_content.push_str(&content[cursor..]);
+
+    write_edit_file_with_encoding(
+        "edit_file",
+        &full_path,
+        &new_content,
+        file_encoding,
+        has_bom,
+        context,
+    )?;
+
+    let diff = generate_edit_diff(&content, &new_content, 30);
+    let mut summary = format!(
+        "文件: {}\n替换: {} 处\n\n--- 变更 diff ---\n{}",
+        full_path.display(),
+        chosen.len(),
+        diff
+    );
+    if mode == 1 {
+        summary.push_str("\n[容错匹配] 已自动兼容换行符差异（LF/CRLF）。");
+    } else if mode == 2 {
+        summary.push_str("\n[容错匹配] 已忽略整行首尾空白并保留原缩进完成替换，请以本结果为准。");
+    }
+    if let Some(pos) = first_diff_pos(&content, &new_content) {
+        let start_ln = byte_pos_to_line(&content, pos);
+        let end_ln = start_ln + new_str.lines().count().saturating_sub(1);
+        let context_block = extract_edit_context(&new_content, start_ln, end_ln, 3);
+        if !context_block.is_empty() {
+            summary.push_str(&format!(
+                "\n--- 编辑后上下文 (第 {} 行) ---\n{}",
+                start_ln, context_block
+            ));
+        }
+    }
+    if file_was_stale {
+        summary.push_str("\n[过期提示] 文件此前已被外部修改，本次基于磁盘最新内容编辑。");
+    }
+    Ok(ToolExecutionResult::success("edit_file", summary))
+}
+
+/// 生成编辑前后内容的紧凑 diff（带行号，借鉴 jcode edit 的 generate_diff）。
+///
+/// 用 `similar::text::TextDiff` 做按内容对齐的行级 diff（而非按行号错位对比）：
+/// 旧逻辑用 `old_lines[i] vs new_lines[i]` 逐行号比较，一旦编辑导致行数变化
+/// （如头部插入几十行），后续所有行号整体错位，从编辑点往后的几千行内容
+/// 即使完全相同也会被判定为"差异"，导致 CHANGELOG.md 头部插入几十行却报
+/// "±7000 行"的误报。TextDiff 按内容对齐，只输出真正变化的行。
+///
+/// 输出格式：每段用 `@@ <旧行起>-<旧行止> <新行起>-<新行止> @@` 标位置，
+/// 段内 `- ` 删除行（带旧行号）/ `+ ` 新增行（带新行号），最多显示 max_changes
+/// 个变化行，超出截断。
+pub(super) fn generate_edit_diff(old_content: &str, new_content: &str, max_changes: usize) -> String {
+    let diff = similar::TextDiff::from_lines(old_content, new_content);
+
+    let mut output = String::new();
+    let mut change_rows = 0usize; // 计入截断预算的变化行（- 或 +）
+    let mut total_changed = 0usize; // 全部变化行（截断提示用）
+    let mut old_line_no = 0usize; // 旧文件行号（0-based 计数，输出时 +1 转 1-based）
+    let mut new_line_no = 0usize; // 新文件行号（0-based 计数）
+
+    for line in diff.iter_all_changes() {
+        let tag = line.tag();
+        match tag {
+            similar::ChangeTag::Equal => {
+                // 未变化行：只推进行号
+                old_line_no += 1;
+                new_line_no += 1;
+            }
+            similar::ChangeTag::Delete => {
+                total_changed += 1;
+                if change_rows < max_changes {
+                    let _ = std::fmt::write(
+                        &mut output,
+                        format_args!(
+                            "{:>6}- {}\n",
+                            old_line_no + 1,
+                            truncate_str_preview(line.as_str().unwrap_or(""), 200)
+                        ),
+                    );
+                    change_rows += 1;
+                }
+                old_line_no += 1;
+            }
+            similar::ChangeTag::Insert => {
+                total_changed += 1;
+                if change_rows < max_changes {
+                    let _ = std::fmt::write(
+                        &mut output,
+                        format_args!(
+                            "{:>6}+ {}\n",
+                            new_line_no + 1,
+                            truncate_str_preview(line.as_str().unwrap_or(""), 200)
+                        ),
+                    );
+                    change_rows += 1;
+                }
+                new_line_no += 1;
+            }
+        }
+        if change_rows >= max_changes && total_changed > change_rows {
+            output.push_str(&format!(
+                "... 还有 {} 行差异未显示（本行之后）\n",
+                total_changed - change_rows
+            ));
+            break;
+        }
+    }
+
+    if output.trim().is_empty() {
+        "(无行级差异)".to_string()
+    } else {
+        output.trim_end().to_string()
+    }
+}
+
+/// 将字节位置转换为 1-based 行号（借鉴 jcode edit 的 find_line_number）
+pub(super) fn byte_pos_to_line(content: &str, pos: usize) -> usize {
+    let pos = pos.min(content.len());
+    if pos >= content.len() {
+        // 位置在文件末尾：返回最后一行号
+        return content.lines().count().max(1);
+    }
+    // 钳制到有效字符边界，防止多字节字符中间切片 panic
+    let pos = clamp_to_char_boundary(content, pos, true);
+    content[..pos].lines().count() + 1
+}
+
+/// 找到新旧内容首个差异的字节位置（用于定位编辑发生处）
+///
+/// 返回值始终为有效字符边界，避免后续切片操作 panic。
+pub(super) fn first_diff_pos(old: &str, new: &str) -> Option<usize> {
+    let min_len = old.len().min(new.len());
+    let old_bytes = old.as_bytes();
+    let new_bytes = new.as_bytes();
+    for i in 0..min_len {
+        if old_bytes[i] != new_bytes[i] {
+            // 钳制到有效字符边界（向回退到字符起点）
+            let mut pos = i;
+            while pos > 0 && !old.is_char_boundary(pos) {
+                pos -= 1;
+            }
+            return Some(pos);
+        }
+    }
+    if old.len() != new.len() {
+        // 长度不同：钳制到有效边界
+        Some(clamp_to_char_boundary(old, min_len, true))
+    } else {
+        None
+    }
+}
+
+/// 提取编辑位置附近的上下文行（借鉴 jcode edit 的 extract_context），
+/// 帮助模型确认编辑结果并基于最新内容进行连续编辑。
+/// edit_start/edit_end 为 1-based 行号，padding 为前后额外行数。
+pub(super) fn extract_edit_context(
+    content: &str,
+    edit_start: usize,
+    edit_end: usize,
+    padding: usize,
+) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+    if total_lines == 0 {
+        return String::new();
+    }
+    let start = edit_start.saturating_sub(padding + 1);
+    let end = (edit_end + padding).min(total_lines);
+    if start >= end {
+        return String::new();
+    }
+    lines[start..end]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("{:>6}\t{}", start + i + 1, line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 读取文件用于编辑（H2 编码对称修复）：返回 (解码文本, 编码, BOM 标记)。
+///
+/// 与 `write_edit_file_with_encoding` 配对：GBK 等非 UTF-8 文件读取时检测编码，
+/// 写回按同一编码重新编码，保证"能读也能改"且往返不静默改变文件编码。
+/// BOM 被剥离，避免模型复制首行文本做 old_str 时因隐含 BOM 匹配失败。
+pub(super) async fn read_file_for_edit(
+    full_path: &Path,
+) -> std::io::Result<(String, crate::FileEncoding, bool)> {
+    let bytes = tokio::fs::read(full_path).await?;
+    Ok(crate::decode_with_encoding(&bytes))
+}
+
+/// 原子写入编辑后的文件内容（保留原文件编码与 BOM）
+///
+/// 写入成功后同步更新文件内容指纹注册表，使后续 multi_edit 的过期校验
+/// 基于最新内容比对，避免误报过期。
+pub(super) fn write_edit_file_with_encoding(
+    tool: &str,
+    full_path: &Path,
+    new_content: &str,
+    encoding: crate::FileEncoding,
+    has_bom: bool,
+    context: &ToolContext,
+) -> ToolResult<()> {
+    let bytes = crate::encode_with_encoding(new_content, encoding, has_bom);
+    // v1.0.437：权限不足转 PermissionDenied → 触发用户授权对话框（edit_file 路径）
+    crate::atomic_write_file_sync(full_path, &bytes)
+        .map_err(|e| file_io_error(tool, "写入文件", &full_path.to_string_lossy(), &e))?;
+    // 写入成功：以最新写入内容更新指纹（读到的编码可能被解码为 \r\n 归一化，
+    // 指纹始终基于解码后文本，与 read_file / read_file_for_edit 的记录口径一致）
+    record_file_fingerprint(context, full_path, new_content);
+    Ok(())
+}
+
+/// 计算文件内容指纹（默认 SipHash-1-3，仅需会话内一致性，无需密码学强度）
+pub(super) fn content_fingerprint(content: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    content.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 生成注册表键：Windows 路径大小写不敏感统一小写，分隔符统一为正斜杠
+pub(super) fn fingerprint_key(path: &Path) -> String {
+    let s = path.to_string_lossy();
+
+    if cfg!(windows) {
+        s.replace('\\', "/").to_lowercase()
+    } else {
+        s.replace('\\', "/")
+    }
+}
+
+/// 记录文件内容指纹（读/写工具在成功路径上调用）
+pub(super) fn record_file_fingerprint(context: &ToolContext, path: &Path, content: &str) {
+    if let Ok(mut guard) = context.file_fingerprints.lock() {
+        // 全文口径：哈希取自完整内容，元信息取自当前文件（供口径不一致时兜底比对）
+        let (len, mtime_ns) = current_file_meta(path).unwrap_or((0, 0));
+        guard.insert(
+            fingerprint_key(path),
+            FileFingerprint {
+                hash: content_fingerprint(content),
+                kind: FingerprintKind::Full,
+                len,
+                mtime_ns,
+            },
+        );
+    }
+}
+
+/// 流式逐行扫描的结果统计
+pub struct ScanStats {
+    /// 实际喂给回调的行数
+    pub lines: usize,
+    /// 是否有行因超长被截断
+    pub truncated_lines: usize,
+    /// 是否提前终止（回调返回 false，或触到 max_lines）
+    pub stopped_early: bool,
+}
+
+/// 流式逐行扫描（**同步**版，供脚本线程使用）
+///
+/// # 为什么必须有同步版（v1.0.429 的一个真实教训）
+///
+/// 最初 `grep_lines` 沿用了 async 版扫描函数并在内部
+/// `block_on` + 新建 runtime，测试直接 panic：
+/// `Cannot start a runtime from within a runtime`。
+///
+/// 原因是脚本跑在 `run_pass` 的 `rt.block_on(async { eval })` 内部 —— 那已经是
+/// runtime 上下文了，**再建一个就是嵌套**，tokio 直接拒绝。
+///
+/// 而脚本本来就跑在**专用线程**（16MiB 栈，`sinocode-script`）上，
+/// 那条线程不服务任何 tokio worker，于是在那里做**阻塞式文件 IO 完全安全**：
+/// 不会卡住任何 async 任务。
+///
+/// 这也让实现更简单：不需要 BufReader 的 async 适配，直接 `std::fs`。
+///
+/// # 单行超长
+///
+/// 按 [`MAX_READ_LINE_LEN`] 截断并计入 `truncated_lines`，
+/// 避免一行几 MB 的 JSONL 撑爆脚本的字符串上限。
+pub fn scan_lines_blocking<F>(
+    path: &std::path::Path,
+    start_line: usize,
+    max_lines: usize,
+    max_line_bytes: usize,
+    mut on_line: F,
+) -> std::io::Result<ScanStats>
+where
+    F: FnMut(usize, &str) -> bool,
+{
+    use std::io::BufRead;
+
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut raw: Vec<u8> = Vec::with_capacity(8 * 1024);
+
+    let mut lines = 0usize;
+    let mut truncated_lines = 0usize;
+    let mut idx = 0usize;
+    let mut stopped_early = false;
+
+    loop {
+        raw.clear();
+        let n = reader.read_until(b'\n', &mut raw)?;
+        if n == 0 {
+            break;
+        }
+        if idx < start_line {
+            idx += 1;
+            continue;
+        }
+        if lines >= max_lines {
+            stopped_early = true;
+            break;
+        }
+        idx += 1;
+
+        // 按字节上限截断单行（按行读天然不会切断多字节字符）
+        let slice: &[u8] = if raw.len() > max_line_bytes {
+            truncated_lines += 1;
+            &raw[..max_line_bytes]
+        } else {
+            &raw[..]
+        };
+        let text = crate::decode_output(slice);
+        let text = text.trim_end_matches(['\r', '\n']);
+
+        lines += 1;
+        if !on_line(idx, text) {
+            stopped_early = true;
+            break;
+        }
+    }
+
+    Ok(ScanStats {
+        lines,
+        truncated_lines,
+        stopped_early,
+    })
+}
+
+/// 二进制预检（同步版，供脚本线程使用）
+///
+/// 与 [`detect_binary_head`] 同一判据，但走同步 IO 以便在 runtime 上下文中调用。
+pub fn detect_binary_head_blocking(path: &std::path::Path, file_len: u64) -> ToolResult<()> {
+    use std::io::Read;
+
+    let mut f = std::fs::File::open(path).map_err(|e| ToolError::ExecutionFailed {
+        tool: "grep_lines".to_string(),
+        message: format!("打开 文件 失败: {}", io_error_reason(&e)),
+    })?;
+    let mut head = vec![0u8; 8192];
+    let n = f.read(&mut head).unwrap_or(0);
+    if head[..n].contains(&0x00) {
+        return Err(ToolError::ExecutionFailed {
+            tool: "grep_lines".to_string(),
+            message: format!(
+                "文件 '{}' 是二进制文件（包含 null 字节），大小 {} 字节，无法作为文本扫描。",
+                path.display(),
+                file_len
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// 指纹的**口径标记**：区分「全文哈希」与「窗口+元信息哈希」
+///
+/// # 为什么需要标记（v1.0.429）
+///
+/// 大文件走流式路径时拿不到全文，只能用「读到的窗口 + 文件元信息」当指纹。
+/// 而写侧 [`is_file_content_stale`] 手上拿的是**全文**——若两者用同一函数
+/// 哈希，必然算出完全不同的值，于是**每一次编辑都会被判为「内容已过期」**，
+/// 那比不检测更糟（会把正确的编辑全拦下来）。
+///
+/// 所以指纹值里带口径，比对时按口径分派。
+///
+/// 定义在 [`crate::types`]（随 `ToolContext` 一起），此处重导出便于本模块使用。
+pub use crate::types::FingerprintKind;
+
+/// 一个已登记的文件指纹（随 `ToolContext` 一起，定义在 [`crate::types`]）
+pub use crate::types::FileFingerprint;
+
+
+/// 读取文件当前的元信息，格式与 [`FileFingerprint`] 的字段对应
+///
+/// 【v1.0.429】mtime 早于 UNIX_EPOCH 时**不返回 None**。
+///
+/// `SystemTime::duration_since` 对负值返回 `Err(Underflow)`，原实现用 `.ok()?`
+/// 直接吞掉 → 整个函数返回 None。而从 tar/zip 解压出的文件常带
+/// 1970-01-01 甚至更早的 mtime（归档工具对无时间戳条目写 0），
+/// 于是一个 9MB 的源码文件会「读不到指纹」→ `has_file_been_read` 为 false
+/// → `edit_file` 报「请先 read_file」——**而模型刚刚读过**，
+/// 陷入「反复读、反复失败」的死循环。
+///
+/// 改为：mtime 不可用时用 `0` 占位，并让比对侧把 `0` 视为「元信息不可信」，
+/// 只比 `len`。
+pub(super) fn current_file_meta(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_ns))
+}
+
+/// 记录一个**带口径**的指纹
+pub(super) fn record_fingerprint_kind(
+    context: &ToolContext,
+    path: &Path,
+    kind: FingerprintKind,
+    hash: u64,
+    len: u64,
+    mtime_ns: u128,
+) {
+    if let Ok(mut guard) = context.file_fingerprints.lock() {
+        guard.insert(
+            fingerprint_key(path),
+            FileFingerprint {
+                hash,
+                kind,
+                len,
+                mtime_ns,
+            },
+        );
+    }
+}
+
+/// 流式路径的指纹：**文件元信息 + 窗口内容**
+///
+/// 长度固定、不随文件增长，故内存开销可忽略。
+pub(super) fn record_streaming_fingerprint(
+    context: &ToolContext,
+    path: &Path,
+    window_lines: &[String],
+) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let (len, mtime_ns) = match current_file_meta(path) {
+        Some(m) => m,
+        // 连 metadata 都拿不到（文件刚被删除 / 权限不足）→ 无法登记。
+        // 此时**必须跳过**：登记一个永远比对不上的假指纹比不登记更糟。
+        None => return,
+    };
+
+    // 【v1.0.429】口径**单调**：已有 Full 指纹时不降级为 Windowed。
+    //
+    // 否则检测强度会在「逐字比对」与「只看元信息」之间来回抖动：
+    // read_file(流式→Windowed) → edit_file(写入→Full) → read_file(流式→又 Windowed)
+    // → edit_file …… 每一轮 read 都会把刚升级的 Full 覆盖掉。
+    //
+    // Full 是**更强**的口径（逐字），降级只会让检测变弱，永不变强。
+    {
+        let key = fingerprint_key(path);
+        if let Ok(guard) = context.file_fingerprints.lock() {
+            if let Some(existing) = guard.get(&key) {
+                if existing.kind == FingerprintKind::Full {
+                    return;
+                }
+            }
+        }
+    }
+
+    let mut hasher = DefaultHasher::new();
+    len.hash(&mut hasher);
+    mtime_ns.hash(&mut hasher);
+    for l in window_lines {
+        l.hash(&mut hasher);
+    }
+    record_fingerprint_kind(
+        context,
+        path,
+        FingerprintKind::Windowed,
+        hasher.finish(),
+        len,
+        mtime_ns,
+    );
+}
+
+/// 检查文件内容是否过期：
+/// - 注册表无记录（从未 read_file）→ 不视为过期（首次编辑直接执行）；
+/// - 注册表记录与当前内容指纹一致 → 未过期；
+/// - 不一致 → 过期（模型基于的内容已不是最新）。
+///
+/// # 口径不一致时怎么办（v1.0.429）
+///
+/// 大文件经流式路径读取时，登记的是 [`FingerprintKind::Windowed`]
+/// （窗口内容 + 文件元信息），而这里拿到的是**全文**。两者无法直接比对：
+/// 若强行拿全文哈希去比窗口哈希，**每次编辑都会判为过期** ——
+/// 那比不检测更糟（会把正确的编辑全拦下来）。
+///
+/// 故口径不同时**只信元信息**：`mtime + len` 变化即视为过期。
+/// 这对 >8MB 的文件是够的 —— 那类文件模型一次只改极小一部分。
+pub(super) fn is_file_content_stale(context: &ToolContext, path: &Path, current_content: &str) -> bool {
+    let key = fingerprint_key(path);
+    let Ok(guard) = context.file_fingerprints.lock() else {
+        return false;
+    };
+    match guard.get(&key) {
+        Some(&fp) if fp.kind == FingerprintKind::Full => {
+            fp.hash != content_fingerprint(current_content)
+        }
+        Some(&fp) => {
+            // 口径不同 → 退化为「登记时的元信息 vs 现在的元信息」。
+            //
+            // 为什么这样是对的：流式只在 >8MB 时启用，那种文件模型一次
+            // 只改极小一部分，len 或 mtime 变化即可可靠捕捉。
+            //
+            // 拿不到现在的元信息时**保守判为未过期** —— 宁可漏检不可误拦，
+            // 因为误拦会把正确的编辑全挡下来，比不做检测更糟。
+            match current_file_meta(path) {
+                Some((len, mtime_ns)) => {
+                    // len 变化 → 一定被改了
+                    if len != fp.len {
+                        return true;
+                    }
+                    // mtime 为 0（早于 epoch / 不可用）→ 元信息不可信，
+                    // 此时等长同 mtime 改写会漏检。漏检的后果是模型基于
+                    // 旧内容编辑；而**误报**的后果是把正确编辑全拦下，
+                    // 后者严重得多。故一律判为「未过期」。
+                    fp.mtime_ns != 0 && mtime_ns != 0 && mtime_ns != fp.mtime_ns
+                }
+                None => false,
+            }
+        }
+        None => false,
+    }
+}
+
+/// 判断目标文件本会话是否已在上下文读取/写入过（file_fingerprints 有记录）。
+/// 无记录 → 模型从未 read_file 该文件，编辑只能靠对内容的猜测，应引导其先读取。
+pub(crate) fn has_file_been_read(context: &ToolContext, path: &Path) -> bool {
+    let Ok(guard) = context.file_fingerprints.lock() else {
+        return false;
+    };
+    guard.contains_key(&fingerprint_key(path))
+}
+
+/// 生成"先 read_file 再编辑"的确定性指引文案。
+/// 在 edit_file/apply_patch 因内容未命中或缺 old_str 而失败，且目标文件本会话尚未被
+/// read_file 读取过时追加到错误 message 中，引导模型先 get 真实内容再复制精确文本重试。
+/// 仅作提示：任何读取失败都只返回指引本身，绝不 panic。
+pub(crate) fn read_first_hint(_context: &ToolContext, full_path: &Path) -> String {
+    format!(
+        "\n[读后改] 本会话尚未用 read_file 读取过该文件，你给出的 old_str/old_content 只能靠猜测，极易不匹配。请先 read_file '{}' 获取当前真实内容，再据此复制精确的 old_str 重试编辑。",
+        full_path.display()
+    )
+}
+
+/// edit_file 匹配区间（字节偏移，均为有效字符边界）
+#[derive(Debug, Clone, Copy)]
+pub(super) struct EditSpan {
+    start: usize,
+    end: usize,
+    line: usize,
+}
+
+/// 逐字子串匹配（非重叠）
+pub(super) fn find_substring_spans(content: &str, needle: &str) -> Vec<EditSpan> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = content[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let line = content[..start].matches('\n').count() + 1;
+        spans.push(EditSpan { start, end, line });
+        from = end;
+    }
+    spans
+}
+
+/// 整行匹配：按行比较（每行仅忽略首尾空白，区分大小写），命中整行区间。
+/// 不重叠滑窗；行尾 \r 随 \n 天然剥离。
+pub(super) fn find_whole_line_spans(content: &str, old_str: &str) -> Vec<EditSpan> {
+    let old_lines: Vec<&str> = old_str.lines().collect();
+    if old_lines.is_empty() {
+        return Vec::new();
+    }
+    // (行文本, 行首字节, 行尾字节（不含 EOL）)
+    let mut lines: Vec<(&str, usize, usize)> = Vec::new();
+    let mut seg_start = 0usize;
+    for (i, &b) in content.as_bytes().iter().enumerate() {
+        if b == b'\n' {
+            let mut end = i;
+            if end > seg_start && content.as_bytes()[end - 1] == b'\r' {
+                end -= 1;
+            }
+            lines.push((&content[seg_start..end], seg_start, end));
+            seg_start = i + 1;
+        }
+    }
+    if seg_start < content.len() {
+        lines.push((&content[seg_start..], seg_start, content.len()));
+    }
+    let n = old_lines.len();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i + n <= lines.len() {
+        let hit = lines[i..i + n]
+            .iter()
+            .zip(&old_lines)
+            .all(|(a, b)| a.0.trim() == b.trim());
+        if hit {
+            spans.push(EditSpan {
+                start: lines[i].1,
+                end: lines[i + n - 1].2,
+                line: i + 1,
+            });
+            i += n;
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+/// 整行空白容忍命中后的替换文本：逐行套用命中块各行的原缩进（替换行多于
+/// 命中行时，多余行沿用最后一行缩进）；new_str 为空表示整块删除。
+pub(super) fn build_line_tolerant_replacement(content: &str, sp: &EditSpan, new_str: &str) -> String {
+    if new_str.is_empty() {
+        return String::new();
+    }
+    let indents: Vec<String> = content[sp.start..sp.end]
+        .lines()
+        .map(|l| l.chars().take_while(|c| matches!(c, ' ' | '\t')).collect())
+        .collect();
+    let norm = new_str.replace("\r\n", "\n");
+    let mut parts: Vec<&str> = norm.split('\n').collect();
+    let trailing_eol = parts.last().copied() == Some("");
+    if trailing_eol {
+        parts.pop();
+    }
+    let rebuilt: Vec<String> = parts
+        .iter()
+        .enumerate()
+        .map(|(j, l)| {
+            let indent = indents
+                .get(j)
+                .or_else(|| indents.last())
+                .cloned()
+                .unwrap_or_default();
+            format!("{}{}", indent, l.trim_start())
+        })
+        .collect();
+    let mut s = rebuilt.join("\n");
+    if trailing_eol {
+        s.push('\n');
+    }
+    s
+}
+
+/// 将文本换行归一/转换为目标 EOL（先把 CRLF 归一为 LF 再转换，幂等）
+pub(super) fn adapt_eol(s: &str, crlf: bool) -> String {
+    let lf = s.replace("\r\n", "\n");
+    if crlf {
+        lf.replace('\n', "\r\n")
+    } else {
+        lf
+    }
+}
+
+/// 0 匹配时的「最接近位置 + 差异行」诊断（v1.0.433）
+///
+/// # 为什么必须有（2026-10-05 真实事故）
+///
+/// 会话实证：上下文压缩（Compaction）之后，模型重建的 `old_str` 会出现个别行
+/// 失真——常见形态是**首行丢缩进**（`} finally {` 而非 `    } finally {`）
+/// 或**括号/参数被改写**（`catch (e)` 而非 `catch (e, stackTrace)`）。
+/// 此时精确匹配、EOL 容错、整行容错三档全部落空，旧提示只有一句
+/// 「未找到 old_str（0 处匹配）」，模型既不知道文件真实长相、也不知道自己
+/// 哪一行抄错，于是同参数重试 6 次直到被 Doom Loop 拦截，任务卡死。
+///
+/// 本函数做一次「行级 trim 滑窗」：
+/// 1. 在文件里找与 `old_str` 行集合**最像**的连续窗口（按 trim 后相等的行数打分）；
+/// 2. 回报该窗口的真实行号区间与真实内容（带行号）；
+/// 3. 逐行比出第一个不一致，明确写出「old_str 第 j 行 ≠ 文件第 i 行」。
+///
+/// 模型据此一次就能自查修正，不必再盲试。只提示、不自动替换——位置有歧义时
+/// 宁可失败，也不做静默的猜测性修改。
+pub(super) fn nearest_mismatch_hint(content: &str, old_str: &str) -> String {
+    let old_lines: Vec<&str> = old_str.lines().collect();
+    let file_lines: Vec<&str> = content.lines().collect();
+    if old_lines.is_empty() {
+        return String::new();
+    }
+    let n = old_lines.len();
+
+    // 文件比 old_str 还短（或仅由空行构成）：无处可比对，退化为首行锚点预览
+    if file_lines.len() < n || content.trim().is_empty() {
+        return String::new();
+    }
+
+    // 锚点投票（而非朴素滑窗）：对每一对「old 第 j 行 ≡ 文件第 i 行（trim 后相等）」
+    // 给偏移 d = i - j 投一票，得票最多的 d 即整体最贴合的对齐方式。
+    // 朴素滑窗在 old_str 首行就失真时会被带偏（实测事故里窗口起点错 1 行），
+    // 投票法按"全段联合最优"对齐，能把窗口钉在真正那一段上。
+    let shift = n;
+    let len = shift + file_lines.len() + 1;
+    let mut votes = vec![0usize; len];
+    let mut anchor: Vec<(usize, usize)> = vec![(0usize, 0usize); len];
+    for (j, ol) in old_lines.iter().enumerate() {
+        let ot = ol.trim();
+        if ot.is_empty() {
+            continue;
+        }
+        for (i, fl) in file_lines.iter().enumerate() {
+            if fl.trim() != ot {
+                continue;
+            }
+            let d = i + shift - j;
+            if d < len {
+                votes[d] += 1;
+                if anchor[d] == (0, 0) {
+                    anchor[d] = (i, j);
+                }
+            }
+        }
+    }
+    let mut best_d = 0usize;
+    let mut best_score = 0usize;
+    for (d, &v) in votes.iter().enumerate() {
+        if v > best_score {
+            best_score = v;
+            best_d = d;
+        }
+    }
+    let (anchor_i, anchor_j) = anchor[best_d];
+    let best_i = anchor_i.saturating_sub(anchor_j);
+
+    // 打分门槛：连 trim 后都没一行对得上，说明完全不是同一段——
+    // 退回用 old_str 首个非空行当锚点，只给附近内容，避免误导。
+    let anchor_hit = if best_score == 0 {
+        old_lines
+            .iter()
+            .filter_map(|l| {
+                let t = l.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    file_lines
+                        .iter()
+                        .position(|fl| fl.trim() == t)
+                        .map(|p| (l, p))
+                }
+            })
+            .min_by_key(|(_, p)| *p)
+            .map(|(l, p)| (l.to_string(), p))
+    } else {
+        None
+    };
+
+    if best_score == 0 {
+        let (needle, pos) = match anchor_hit {
+            Some(v) => v,
+            None => return String::new(),
+        };
+        let radius = 5usize;
+        let start = pos.saturating_sub(radius);
+        let end = (pos + radius).min(file_lines.len().saturating_sub(1));
+        let mut out = format!(
+            "\n【最接近位置】old_str 中没有一行与文件逐字（trim 后）相等，文件第 {} 行最像该片段：\n",
+            pos + 1
+        );
+        out.push_str(&format!("  old_str 起首行为: {:?}\n", needle.trim()));
+        for (k, line) in file_lines.iter().enumerate().take(end + 1).skip(start) {
+            out.push_str(&format!("  {}: {}\n", k + 1, line));
+        }
+        return out;
+    }
+
+    let mut out = format!(
+        "\n【最接近位置】文件第 {}–{} 行（old_str 有 {}/{} 行 trim 后逐字一致）：\n",
+        best_i + 1,
+        best_i + n,
+        best_score,
+        n
+    );
+    // 真实内容预览（最多 20 行，避免刷屏）
+    let preview_len = n.min(20);
+    for j in 0..preview_len {
+        out.push_str(&format!("  {}: {}\n", best_i + j + 1, file_lines[best_i + j]));
+    }
+    if n > preview_len {
+        out.push_str(&format!("  ...（还有 {} 行未展示）\n", n - preview_len));
+    }
+    // 差异行：最多列 5 个
+    let diffs: Vec<(usize, &str, &str)> = (0..n)
+        .filter(|&j| file_lines[best_i + j].trim() != old_lines[j].trim())
+        .take(5)
+        .map(|j| (j + 1, old_lines[j], file_lines[best_i + j]))
+        .collect();
+    if !diffs.is_empty() {
+        out.push_str("【不一致行】对照修正后重试：\n");
+        for (oj, model_line, file_line) in diffs {
+            out.push_str(&format!(
+                "  old_str 第 {} 行 {:?}\n     ≠ 文件第 {} 行 {:?}\n",
+                oj,
+                model_line.trim(),
+                best_i + oj,
+                file_line.trim()
+            ));
+        }
+    }
+    out
+}
+
+/// 多匹配报错：列出命中行号
+pub(super) fn format_span_lines(spans: &[EditSpan], limit: usize) -> String {
+    let mut s = spans
+        .iter()
+        .take(limit)
+        .map(|sp| sp.line.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if spans.len() > limit {
+        s.push_str(" ...");
+    }
+    s
+}
+
+/// start_line 附近内容预览（带行号）
+pub(super) fn line_window_preview(content: &str, center: usize, radius: usize) -> String {
+    let start = center.saturating_sub(radius).max(1);
+    let end = center + radius;
+    let mut out = String::new();
+    for (i, line) in content.lines().enumerate() {
+        let ln = i + 1;
+        if ln < start {
+            continue;
+        }
+        if ln > end {
+            break;
+        }
+        out.push_str(&format!("{}: {}\n", ln, line));
+    }
+    out
+}
+
+/// 将字节位置钳制到最近的有效字符边界。
+/// prefer_start=true 向后找（范围起始）；false 向前找（范围结束）。
+pub(super) fn clamp_to_char_boundary(s: &str, pos: usize, prefer_start: bool) -> usize {
+    if pos >= s.len() {
+        return s.len();
+    }
+    if s.is_char_boundary(pos) {
+        return pos;
+    }
+    let mut p = pos;
+    if prefer_start {
+        while p > 0 && !s.is_char_boundary(p) {
+            p -= 1;
+        }
+    } else {
+        while p < s.len() && !s.is_char_boundary(p) {
+            p += 1;
+        }
+    }
+    p
+}
+

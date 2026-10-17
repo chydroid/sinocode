@@ -1,0 +1,1106 @@
+// =============================================================================
+// SinoCode Core - Agent Loop: 步骤：推理
+// =============================================================================
+
+use super::*;
+
+impl AgentLoop {
+
+    /// 修复消息历史中不配对的 tool_calls
+    ///
+    /// 借鉴 MiMo-Code 的 toModelMessagesEffect（errored assistant 跳过）机制，
+    /// 在每次推理前对消息历史进行彻底清洗：
+    ///
+    /// 1. 清理 assistant 消息中空 id/空 name 的 tool_calls
+    ///    - 若过滤后 tool_calls 为空，将消息降级为纯文本 assistant 消息
+    /// 2. 移除孤立的 tool_result（没有对应 tool_calls 的 tool 消息）
+    /// 3. 为有效但不配对的 tool_calls 补占位 tool_result
+    ///
+    /// 常见触发场景：
+    /// - 模型返回空工具名/空参数的 tool_calls（流中断或增量未完整）
+    /// - 上下文压缩丢失了部分 tool_result 消息
+    /// - 会话恢复时消息历史不完整（旧版本数据）
+    /// - 工具阶段被外层墙钟/取消强制中止，step_execute future 被 drop
+    pub(super) async fn repair_unpaired_tool_calls(&mut self) {
+        let original_len = self.messages.len();
+        let mut changed = false;
+
+        // 第 1 步：清理 assistant 消息中无效的 tool_calls
+        for msg in self.messages.iter_mut() {
+            if msg.role == "assistant" {
+                if let Some(ref tool_calls) = msg.tool_calls {
+                    if !tool_calls.is_empty() {
+                        let mut valid: Vec<_> = tool_calls
+                            .iter()
+                            .filter(|tc| !tc.id.is_empty() && !tc.function.name.is_empty())
+                            .cloned()
+                            .collect();
+
+                        if valid.len() != tool_calls.len() {
+                            let removed = tool_calls.len() - valid.len();
+                            warn!(
+                                "清理 assistant 消息中 {} 个无效 tool_calls（空 id/name）",
+                                removed
+                            );
+                            changed = true;
+                        }
+
+                        // 修复被截断的工具调用参数（流式传输中断产生）。
+                        // 无效 JSON 会被 API 拒绝（400 Invalid request parameters），
+                        // 且持久化在会话历史中导致每次重试都复现同样的错误。
+                        for tc in &mut valid {
+                            let repaired = sinocode_models::types::repair_json_arguments(
+                                &tc.function.arguments,
+                            );
+                            if repaired != tc.function.arguments {
+                                warn!("修复截断的工具调用参数 [{}]（历史消息）", tc.function.name);
+                                tc.function.arguments = repaired;
+                                changed = true;
+                            }
+                        }
+
+                        if valid.is_empty() {
+                            msg.tool_calls = None;
+                            changed = true;
+                            warn!("assistant 消息的所有 tool_calls 均无效，降级为纯文本消息");
+                        } else {
+                            msg.tool_calls = Some(valid);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 第 2 步：移除孤立的 tool_result
+        // 严格顺序检查：tool_result 必须紧跟在 assistant(tool_calls) 或另一个合法的 tool_result 后面。
+        // 使用"当前活跃的 tool_call_ids"集合，而非全局累积集合——
+        // 一旦出现非 tool 消息（user/assistant 无 tool_calls 等），活跃集合即清空，
+        // 后续的 tool 消息即使 tool_call_id 与之前的 assistant 匹配也会被判定为孤立。
+        // 这修复了 API 400 "Message has tool role, but there was no previous assistant
+        // message with a tool call!" 的残留场景。
+        let mut active_tool_call_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut indices_to_remove: Vec<usize> = Vec::new();
+
+        for (i, msg) in self.messages.iter().enumerate() {
+            match msg.role.as_str() {
+                "assistant" => {
+                    if let Some(ref tool_calls) = msg.tool_calls {
+                        if !tool_calls.is_empty() {
+                            // 新的 assistant(tool_calls) 开启新的活跃集合
+                            active_tool_call_ids.clear();
+                            for tc in tool_calls {
+                                active_tool_call_ids.insert(tc.id.clone());
+                            }
+                        } else {
+                            // assistant 有 tool_calls 字段但为空，视为无 tool_calls
+                            active_tool_call_ids.clear();
+                        }
+                    } else {
+                        // assistant 无 tool_calls，清空活跃集合
+                        active_tool_call_ids.clear();
+                    }
+                }
+                "tool" => {
+                    let tc_id = msg.tool_call_id.as_deref().unwrap_or("");
+                    if !active_tool_call_ids.contains(tc_id) {
+                        warn!(
+                            "移除孤立的 tool_result（位置 {}，tool_call_id='{}' 前面无对应 assistant tool_calls 或已被其他消息隔断）",
+                            i, tc_id
+                        );
+                        indices_to_remove.push(i);
+                        changed = true;
+                    } else {
+                        // 已响应的 tool_call_id 从活跃集合中移除，防止重复 tool_result
+                        active_tool_call_ids.remove(tc_id);
+                    }
+                }
+                _ => {
+                    // user/system 等消息，清空活跃集合
+                    active_tool_call_ids.clear();
+                }
+            }
+        }
+
+        // 倒序删除以避免索引偏移
+        for &i in indices_to_remove.iter().rev() {
+            self.messages.remove(i);
+        }
+
+        // 第 3 步：为有效但不配对的 tool_calls 补占位 tool_result
+        // 必须插入到对应 assistant 消息之后
+        let mut inserts: Vec<(usize, Vec<ChatMessage>)> = Vec::new();
+        for (i, msg) in self.messages.iter().enumerate() {
+            if msg.role == "assistant" {
+                if let Some(ref tool_calls) = msg.tool_calls {
+                    let mut unpaired: Vec<String> = Vec::new();
+                    for tc in tool_calls {
+                        let has_result = self.messages[i + 1..]
+                            .iter()
+                            .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(&tc.id));
+                        if !has_result {
+                            unpaired.push(tc.id.clone());
+                        }
+                    }
+                    if !unpaired.is_empty() {
+                        warn!(
+                            "检测到 {} 个不配对的 tool_calls（assistant 消息位置 {}），尝试恢复/补占位 tool_result: {:?}",
+                            unpaired.len(),
+                            i,
+                            unpaired
+                        );
+                        // 优先从 tool_result_store 恢复真实结果（v1.0.474 根因修复）：
+                        // 会话实证——工具执行成功、ToolCallFinished(success=true) 已发、
+                        // 真实结果也 push 过，但 step_decide 在 assistant(tool_calls) 与
+                        // tool 结果之间注入的 system 提示（churn 收敛/doom_loop 策略）
+                        // 使第 2 步严格顺序判定把真实结果当"孤立"删除。store 在
+                        // finalize_tool_call 里已存全量结果，此处直接取回即可无损恢复。
+                        let placeholders: Vec<ChatMessage> = unpaired
+                            .iter()
+                            .map(|id| {
+                                let restored =
+                                    sinocode_tools::tool_result_store::get_result(id);
+                                match restored {
+                                    Some(content) => {
+                                        warn!(
+                                            "tool_call_id='{}' 的结果已从 tool_result_store 恢复（原结果曾被误删）",
+                                            id
+                                        );
+                                        ChatMessage::tool_result(
+                                            id,
+                                            format!(
+                                                "{}\n[系统说明：该结果曾被历史修复误删，已从本地完整结果存储恢复。请直接使用以上内容。]",
+                                                content
+                                            ),
+                                        )
+                                    }
+                                    None => ChatMessage::tool_result(
+                                        id,
+                                        "[工具调用结果缺失：该调用的执行结果已不可恢复。\
+                                         若任务需要该结果，请用相同或更完整的参数重新调用工具；\
+                                         若该结果此前已成功获取，可用 read_tool_result(tool_call_id) 尝试取回。]",
+                                    ),
+                                }
+                            })
+                            .collect();
+                        inserts.push((i + 1, placeholders));
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // 倒序插入，避免索引偏移
+        for (pos, placeholders) in inserts.into_iter().rev() {
+            let pos = pos.min(self.messages.len());
+            for (offset, msg) in placeholders.into_iter().enumerate() {
+                self.messages.insert(pos + offset, msg);
+            }
+        }
+
+        if changed {
+            let msg = format!(
+                "消息历史修复完成: {} → {} 条消息",
+                original_len,
+                self.messages.len()
+            );
+            // 内部自愈：为不配对的 tool_calls 补占位 tool_result，保证消息结构对
+            // API 合法（否则请求会被拒）。纯后台修复，仅记日志，不再作为可见
+            // Warning 推给聊天窗（用户无需看到"68 → 70 条消息"这类内部信息）。
+            warn!("{}", msg);
+        }
+    }
+
+    /// 步骤：调用模型推理
+    ///
+    /// 如果设置了路由器，使用路由器选择模型并推理；
+    /// 否则使用默认的 provider 进行推理。
+    pub(super) async fn step_infer(&mut self) -> CoreResult<()> {
+        trace!("步骤: 模型推理");
+
+        // 调试日志：记录推理开始时的状态
+        {
+            let msg_count = self.messages.len();
+            let model = self.model_name().to_string();
+            info!(
+                "step_infer 开始：模型={}, 消息数={}, 迭代={}, 状态={:?}",
+                model, msg_count, self.state.iteration, self.state.state
+            );
+            // 记录消息角色分布
+            let role_counts: Vec<(String, usize)> = {
+                let mut counts = std::collections::HashMap::new();
+                for msg in &self.messages {
+                    *counts.entry(format!("{:?}", msg.role)).or_insert(0) += 1;
+                }
+                counts.into_iter().collect()
+            };
+            info!("消息角色分布: {:?}", role_counts);
+        }
+
+        // 清洗历史中的空链接伪语法（兼容旧会话已污染的 history），打断模型复读反馈循环
+        self.clean_history_empty_link_refs();
+
+        // 修复消息历史中不配对的 tool_calls：
+        // 如果最后一条 assistant 消息包含 tool_calls 但后续缺少对应的 tool_result，
+        // 补上占位 tool_result，避免 API 400 "insufficient tool messages" 错误
+        self.repair_unpaired_tool_calls().await;
+
+        // 发送推理开始事件（对标 MiMo-Code 的事件边界）
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::InferenceStart {
+                model_name: self.last_inference_model.clone(),
+                iteration: self.state.iteration,
+                created_at: Some(chrono::Utc::now()),
+            })
+            .await;
+
+        // 判断是否使用路由器
+        if let Some(ref router) = self.router {
+            // 使用路由器推理
+            // 先克隆用户输入，避免借用冲突
+            let user_input_owned = self.last_user_input.clone().unwrap_or_default();
+
+            // 构建推理请求
+            let model = router
+                .route(&user_input_owned)
+                .map(|(_, m)| m)
+                .unwrap_or_else(|_| self.model_name().to_string());
+
+            // 检查是否发生了模型回退，如果有则通知用户（三b：故障切换可见）
+            // 使用 ProviderFailoverPrompt 生成带预估 token 成本的中文提示，避免静默切换。
+            if let Some(route_info) = router.get_last_route_info() {
+                if route_info.fallback_occurred {
+                    let notice = Self::failover_user_notice(&route_info, &user_input_owned);
+                    // 去重：同一 from→to 切换的提示每个 Agent 运行只提示一次，
+                    // 避免主模型被标记为不可用后每轮迭代都重复刷屏「provider 切换 …」。
+                    // fallback 恢复（fallback_occurred=false）时清空，便于下次真正切换时再提示。
+                    if self.last_failover_notice.as_deref() != Some(notice.as_str()) {
+                        self.last_failover_notice = Some(notice.clone());
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::Warning(format!("🔄 {}", notice)))
+                            .await;
+                    }
+                } else {
+                    self.last_failover_notice = None;
+                }
+            }
+
+            // v1.0.325：任务执行中途模型发生变化时，明确告知用户 from→to + 当前时间
+            self.notify_model_switch(&model).await;
+            self.last_inference_model = Some(model.clone());
+            let mut request = ChatRequest::new(model, self.messages.clone());
+
+            // 如果有可用工具且默认 provider 支持工具调用，则附加工具定义
+            // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
+            let tools_snapshot = self.tool_definitions().await;
+            if !tools_snapshot.is_empty() && self.provider.supports_tools() {
+                request = request.with_tools(tools_snapshot);
+                // 达到 max_iterations 时禁止工具调用（对标 MiMo-Code toolChoice: "none"）
+                if self.state.max_iterations_nudge_injected {
+                    request = request.with_tool_choice(sinocode_models::types::ToolChoice::None);
+                } else {
+                    request = request.with_tool_choice(sinocode_models::types::ToolChoice::Auto);
+                }
+            }
+
+            // 设置最大输出 Token
+            request = request.with_max_tokens(self.provider.max_output_tokens());
+
+            // 编码任务使用低 temperature，确保确定性输出
+            request = request.with_temperature(0.2);
+
+            // 尝试路由流式推理（带取消 + 超时包装）
+            //
+            // 与 step_infer_with_provider 相同的 M6 加固：推理入口支持取消。
+            // 此前直接 await try_route_stream_inference，其连接阶段（provider.chat_stream /
+            // router.route_and_chat_stream）不感知取消信号——模型 API 连接挂起时
+            // token.cancel() 无效，只能等 provider 内部超时（连接 300s + body idle 180s），
+            // 单次推理最长挂 ~480s，期间前端收不到任何事件，表现为「一直思考中、
+            // 输出也没有、停止按钮无效」，最终由外层 1800s 超时兜底。
+            // 改造为 select! { biased; 取消优先; timeout(inference_timeout, ...) }：
+            // - 取消信号到达时立即返回 Err（drop 底层 future 会中断连接中的请求）
+            // - 超时（inference_timeout_secs，默认 120s）后回退到路由非流式推理
+            //
+            // v1.0.463：流式推理的总时长上限**不得短于**「纯思考超时」
+            // （thinking_only_timeout_secs，默认 180s），否则外层上限会先于该判据
+            // 生效，把「持续吐 thinking、尚无正文」的推理流当成卡死掐断。
+            // 2026-10-15 会话实证：glm-5.3-flash 在 iter 1 持续吐 thinking token、
+            // 连接与流都健康，仍在 120s 被掐断（thinking_only 的 180s 根本没机会
+            // 触发），随后回退非流式又耗 120s、仍超时，整个迭代被迫重跑；
+            // 另有 6 个历史会话共 35 处同类「路由推理超时」告警。取两者较大值，
+            // 让内层判据（纯思考 / idle）先生效，外层上限只兜真正挂死的连接。
+            // 注：非流式回退没有 thinking 事件、也就没有纯思考判据，仍沿用
+            // inference_timeout，保留其原有的挂起兜底强度。
+            let cancel_token = self.cancellation_token.clone();
+            let inference_timeout =
+                std::time::Duration::from_secs(self.config.inference_timeout_secs);
+            let stream_timeout = std::time::Duration::from_secs(
+                self.config
+                    .inference_timeout_secs
+                    .max(self.config.thinking_only_timeout_secs),
+            );
+            let response_result = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    info!("推理被用户取消（step_infer router 分支）");
+                    return Err(CoreError::Internal("推理已被用户取消".to_string()));
+                }
+                r = tokio::time::timeout(
+                    stream_timeout,
+                    self.try_route_stream_inference(&user_input_owned, request.clone()),
+                ) => {
+                    match r {
+                        Ok(result) => result,
+                        Err(_) => {
+                            // 路由流式推理超时，回退到路由非流式推理（同样带取消 + 超时保护，
+                            // 避免非流式调用（router.route_and_chat）在连接阶段挂起时无法取消/超时，
+                            // 否则仍会卡到外层 1800s 总超时）
+                            warn!("路由流式推理超时（{}秒），回退到路由非流式推理", stream_timeout.as_secs());
+                            tokio::select! {
+                                biased;
+                                _ = cancel_token.cancelled() => {
+                                    info!("推理被用户取消（step_infer router 非流式回退）");
+                                    return Err(CoreError::Internal("推理已被用户取消".to_string()));
+                                }
+                                r2 = tokio::time::timeout(
+                                    inference_timeout,
+                                    self.try_route_non_stream_inference(&user_input_owned, request),
+                                ) => {
+                                    match r2 {
+                                        Ok(result) => result,
+                                        Err(_) => {
+                                            warn!("路由非流式推理超时（{}秒），终止本次推理", self.config.inference_timeout_secs);
+                                            return Err(CoreError::Internal(format!(
+                                                "路由推理超时（{}秒），请检查网络连接或模型配置",
+                                                self.config.inference_timeout_secs
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            match response_result {
+                Ok((content, mut tool_calls, usage, rule_trigger, finish_reason)) => {
+                    // TTSR: 如果规则触发，注入提醒并重试推理
+                    if let Some(trigger) = rule_trigger {
+                        info!("流式规则 '{}' 触发，注入提醒后重试推理", trigger.rule_name);
+                        // 注入规则提醒到上下文（在上下文压缩后仍保留）
+                        self.context
+                            .builder_mut()
+                            .add_rules(trigger.reminder.clone())
+                            .map_err(|e| CoreError::Internal(format!("注入流式规则失败: {}", e)))?;
+                        // 回到 BuildingPrompt 状态，主循环将重新推理
+                        self.state = AgentLoopState {
+                            state: AgentState::BuildingPrompt,
+                            iteration: self.state.iteration,
+                            previous_state: Some(AgentState::Inferring),
+                            error_message: None,
+                            waiting_for_user: false,
+                            consecutive_compactions: self.state.consecutive_compactions,
+                            recent_tool_signatures: self.state.recent_tool_signatures.clone(),
+                            loop_detection_threshold: self.state.loop_detection_threshold,
+                            failed_approaches: self.state.failed_approaches.clone(),
+                            loop_detection_count: self.state.loop_detection_count,
+                            // Bug H4 修复：状态转换不应重置 consecutive_tool_failures
+                            consecutive_tool_failures: self.state.consecutive_tool_failures,
+                            consecutive_failed_key: self.state.consecutive_failed_key.clone(),
+                            consecutive_failed_count: self.state.consecutive_failed_count,
+                            consecutive_timeouts: self.state.consecutive_timeouts,
+                            max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
+                            invalid_output_continuation_count: self
+                                .state
+                                .invalid_output_continuation_count,
+                            circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
+                            hook_manager: self.state.hook_manager.clone(),
+                            task_steps: self.state.task_steps.clone(),
+                            task_current: self.state.task_current,
+                            task_step_statuses: self.state.task_step_statuses.clone(),
+                            total_input_tokens: self.state.total_input_tokens,
+                            total_output_tokens: self.state.total_output_tokens,
+                            total_cost_usd: self.state.total_cost_usd,
+                            tool_call_count: self.state.tool_call_count,
+                            per_tool_token_stats: self.state.per_tool_token_stats.clone(),
+                            think_only_retries: self.state.think_only_retries,
+                            invalid_retries: self.state.invalid_retries,
+                            text_tool_call_retries: self.state.text_tool_call_retries,
+                            failed_retries: self.state.failed_retries,
+                            all_invalid_tool_runs: self.state.all_invalid_tool_runs,
+                            goal_gate_react_count: self.state.goal_gate_react_count,
+                            task_retry_count: self.state.task_retry_count,
+                            task_gate_react_count: self.state.task_gate_react_count,
+                            text_loop_recovery_count: self.state.text_loop_recovery_count,
+                            text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+                            js_leak_recovery_count: self.state.js_leak_recovery_count,
+                            output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
+                            agent_mode: self.state.agent_mode,
+                            context_limit_retries: self.state.context_limit_retries,
+                            current_boundary_turns: self.state.current_boundary_turns,
+                            completed_boundary_request_counts: self
+                                .state
+                                .completed_boundary_request_counts
+                                .clone(),
+                            pending_boundary: self.state.pending_boundary,
+                            last_todos_json: self.state.last_todos_json.clone(),
+                            plan_boundary_compaction_count: self
+                                .state
+                                .plan_boundary_compaction_count,
+                            compaction_tolerance_remaining: self
+                                .state
+                                .compaction_tolerance_remaining,
+                            compaction_no_reduction: self.state.compaction_no_reduction,
+                            token_anchor: self.state.token_anchor.clone(),
+                        };
+                        return Ok(());
+                    }
+
+                    // 借鉴 jcode：截断自动续写 + Provider 守门检测
+                    let content = if Self::is_truncated_finish_reason(&finish_reason)
+                        && tool_calls.is_empty()
+                        && self.state.consecutive_timeouts < 3
+                    {
+                        self.auto_continue_output(content).await?
+                    } else {
+                        // 借鉴 jcode `provider_guardrail_notice`：检测守门停止并提示用户
+                        if let Some(notice) = Self::provider_guardrail_notice(
+                            &finish_reason,
+                            content.is_empty(),
+                            self.last_inference_had_thinking,
+                        ) {
+                            // R5-BUG-008: Warning 通道满时降级为 warn! 日志
+                            // 空响应告警由内部重试机制处理，无需展示给用户
+                            if !notice.contains("空响应")
+                                && self
+                                    .event_tx
+                                    .try_send(AgentStreamEvent::Warning(notice.clone()))
+                                    .is_err()
+                            {
+                                warn!(
+                                    "Provider guardrail notice（事件通道满，降级为日志）: {}",
+                                    notice
+                                );
+                            }
+                        }
+                        content
+                    };
+
+                    // 清洗模型退化输出的空链接引用伪语法（`[](file_path:)` 等）与 U+FFFC，
+                    // 仅清洗写入会话历史的消息正文：避免模型在下一轮看到自己的复读轨迹
+                    // 而继续模仿（反馈循环），同时保留原始 content 供 Goal Gate 判定。
+                    // v1.0.478：一并剥掉「工具调用的文本化渲染」残留（见
+                    // strip_degenerate_tool_call_text），避免无意义片段落进历史。
+                    let history_content = Self::strip_degenerate_tool_call_text(
+                        &Self::strip_empty_link_refs(&content),
+                    );
+
+                    let mut assistant_msg = if tool_calls.is_empty() {
+                        ChatMessage::assistant(&history_content)
+                    } else {
+                        // 清洗工具调用参数：防止截断的无效 JSON 写入会话历史
+                        for tc in &mut tool_calls {
+                            let repaired = sinocode_models::types::repair_json_arguments(
+                                &tc.function.arguments,
+                            );
+                            if repaired != tc.function.arguments {
+                                warn!("修复历史写入前的截断工具参数 [{}]", tc.function.name);
+                                tc.function.arguments = repaired;
+                            }
+                        }
+                        ChatMessage::assistant_with_tools(&history_content, tool_calls.clone())
+                    };
+                    // v1.0.444：把推理模型的思考随助手消息一起持久化，
+                    // 修复「space-bunny 等推理模型在仅工具调用轮次思考被整体丢失」的问题。
+                    if let Some(reasoning) = self.last_inference_reasoning.take() {
+                        if !reasoning.trim().is_empty() {
+                            assistant_msg.reasoning_content = Some(reasoning);
+                        }
+                    }
+                    self.messages.push(assistant_msg);
+
+                    // 调试日志：记录推理响应
+                    info!(
+                        "step_infer 响应：content长度={}, tool_calls数={}, finish_reason={:?}, usage={:?}",
+                        content.len(), tool_calls.len(), finish_reason, usage
+                    );
+                    if !tool_calls.is_empty() {
+                        let tool_names: Vec<String> = tool_calls
+                            .iter()
+                            .map(|tc| format!("{}({})", tc.function.name, tc.id))
+                            .collect();
+                        info!("工具调用: {:?}", tool_names);
+                    }
+
+                    // 追加助手消息日志
+                    self.log_entry(LogEntry::AssistantMessage {
+                        content: content.clone(),
+                        tool_calls: if tool_calls.is_empty() {
+                            None
+                        } else {
+                            Some(tool_calls.iter().map(ToolCallSnapshot::from).collect())
+                        },
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                    });
+
+                    // 从模型本次输出中刷新任务步骤计划（任务进度条数据源）
+                    self.sync_task_steps(&content).await;
+                    self.last_inference_content = Some(content);
+                    self.last_inference_tool_calls = Some(tool_calls);
+                    // P1-2：用真实 usage 校准 token 估算（tokPerChar 自适应）
+                    // 测试构建下跳过：防止 mock usage 污染全局校准因子
+                    #[cfg(not(test))]
+                    if let Some(ref u) = usage {
+                        let estimated = self.context.estimate_tokens_for(&self.messages);
+                        crate::token_counter::observe_actual_tokens(
+                            estimated,
+                            u.prompt_tokens as usize,
+                        );
+                        // A2：真实缓存命中率观测
+                        crate::cache_tracker::observe_cache_usage(
+                            u.cache_read_input_tokens as u64,
+                            u.prompt_tokens as u64,
+                        );
+                    }
+                    self.last_inference_usage = usage;
+                    self.last_finish_reason = finish_reason;
+                    // v1.0.414：以本轮真实 API usage 建立上下文 token 锚点
+                    if let Some(anchor) = self.last_usage_token_anchor() {
+                        self.state.token_anchor = Some(anchor);
+                    }
+
+                    self.handle_event(AgentEvent::InferenceComplete).await?;
+                    Ok(())
+                }
+                Err(e) => {
+                    // 路由推理失败，回退到默认 provider
+                    warn!("路由推理失败: {}，回退到默认 provider", e);
+                    self.step_infer_with_provider().await
+                }
+            }
+        } else {
+            // 使用默认 provider 推理
+            self.step_infer_with_provider().await
+        }
+    }
+
+    /// 使用默认 provider 进行推理
+    pub(super) async fn step_infer_with_provider(&mut self) -> CoreResult<()> {
+        // 清洗历史中的空链接伪语法（幂等，防御性调用，正常路径已由 step_infer 清洗）
+        self.clean_history_empty_link_refs();
+
+        // 构建推理请求
+        let model = self.model_name().to_string();
+        // v1.0.325：任务执行中途模型发生变化时，明确告知用户 from→to + 当前时间
+        self.notify_model_switch(&model).await;
+        self.last_inference_model = Some(model.clone());
+        let mut request = ChatRequest::new(model, self.messages.clone());
+
+        // 如果有可用工具且模型支持工具调用，则附加工具定义
+        // 借鉴 jcode `tool_definitions`：使用锁定的工具快照以保持 prompt cache 命中率
+        let tools_snapshot = self.tool_definitions().await;
+        // C2：先捕获工具 schema 切片供缓存指纹对比（with_tools 会消费所有权）
+        let tools_for_tracker: Option<&[ToolDefinition]> = if tools_snapshot.is_empty() {
+            None
+        } else {
+            Some(&tools_snapshot)
+        };
+        if !tools_snapshot.is_empty() && self.provider.supports_tools() {
+            // clone：tools_snapshot 仍被 tools_for_tracker（缓存指纹对比）借用，
+            // with_tools 按值消费，故克隆一份交给请求（工具列表更新频率低，开销可忽略）
+            request = request.with_tools(tools_snapshot.clone());
+            request = request.with_tool_choice(sinocode_models::types::ToolChoice::Auto);
+        }
+
+        // 借鉴 jcode `CacheTracker::record_request`：记录前缀哈希以检测 cache 违背。
+        // C2：同时记录工具 schema 指纹（消息前缀哈希不含工具，两者互补，
+        // 对齐 Reasonix `CaptureShape` 对 system/tools/messages 的分部哈希诊断）。
+        if let Some(violation) = self
+            .cache_tracker
+            .record_request_with_tools(&self.messages, tools_for_tracker)
+        {
+            // 检查是否有已知失效记录可以解释这次违背
+            let invalidations = crate::prompt_cache::cache_invalidation_since(
+                chrono::Utc::now() - chrono::Duration::minutes(5),
+            );
+            let attribution =
+                crate::cache_tracker::attribute_violation(&violation.reason, &invalidations);
+            debug!("CacheTracker: {}", attribution);
+        }
+
+        // 设置最大输出 Token
+        request = request.with_max_tokens(self.provider.max_output_tokens());
+
+        // 编码任务使用低 temperature，确保确定性输出
+        request = request.with_temperature(0.2);
+
+        // 如果启用了扩展思考且提供商支持，附加思考配置
+        if self.extended_thinking.enabled && self.provider.supports_extended_thinking() {
+            request = request.with_extended_thinking(self.extended_thinking.clone());
+            debug!(
+                "已启用扩展思考, budget={:?}, level={:?}",
+                self.extended_thinking.budget_tokens, self.extended_thinking.effort_level
+            );
+        }
+
+        // 尝试流式推理（使用配置的超时时间）
+        //
+        // v1.0.463：该上限不得短于「纯思考超时」（thinking_only_timeout_secs，默认
+        // 180s），否则长思考流会在纯思考判据生效前被外层上限掐断（详见 step_infer
+        // router 分支同名注释）。取两者较大值。
+        let inference_timeout = std::time::Duration::from_secs(
+            self.config
+                .inference_timeout_secs
+                .max(self.config.thinking_only_timeout_secs),
+        );
+
+        // P0-1：请求发送前触发 PrepareRequest 钩子（Gate 模式）。
+        // 拒绝 → HookGateDenied（上层按策略性控制流干净终止，不重试/不报红错）；
+        // 放行 → 应用请求改写（model/temperature/max_tokens/system）与本轮动态上下文注入。
+        request = match self.prepare_request_decision().await {
+            PrepareRequestDecision::Denied(reason) => {
+                warn!("PrepareRequest 钩子拦截本轮推理: {}", reason);
+                return Err(CoreError::HookGateDenied(reason));
+            }
+            PrepareRequestDecision::Proceed {
+                modified_request,
+                additional_context,
+            } => self.apply_prepare_request_proceed(request, modified_request, additional_context),
+        };
+
+        // M6 加固：推理入口支持取消
+        //
+        // 此前直接 `tokio::time::timeout(timeout, try_stream_inference(...)).await`，
+        // 即使用户已取消，仍需等待 timeout 到期或 stream 返回才能退出。
+        // 改造为 `select! { biased; 取消优先; timeout(...)=... }`：
+        // - 取消信号到达时立即返回 Err，不走下面的"超时重试"路径
+        //   （取消是用户主动行为，不应递增 consecutive_timeouts）
+        // - timeout 到期或 try_stream_inference 完成时走原逻辑
+        //
+        // 注意：必须先 clone cancellation_token，否则 select! 中同时
+        // 不可变借用 self.cancellation_token 和可变借用 self（try_stream_inference）
+        // 会触发 E0502 借用冲突。CancellationToken 内部 Arc，clone 共享同一取消状态。
+        let cancel_token = self.cancellation_token.clone();
+        let response_result = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                info!("推理被用户取消（step_infer_with_provider 入口）");
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error("推理已被用户取消".to_string()))
+                    .await;
+                return Err(CoreError::Internal("推理已被用户取消".to_string()));
+            }
+            r = tokio::time::timeout(
+                inference_timeout,
+                self.try_stream_inference(request.clone()),
+            ) => r,
+        };
+
+        let response_result = match response_result {
+            Ok(result) => result,
+            Err(_) => {
+                // 推理超时，递增连续超时计数
+                self.state.consecutive_timeouts += 1;
+
+                if self.state.consecutive_timeouts >= 3 {
+                    // 连续3次超时，终止循环
+                    let err_msg = "连续多次推理超时".to_string();
+                    error!("{}", err_msg);
+                    let _ = self
+                        .event_tx
+                        .send(AgentStreamEvent::Error(err_msg.clone()))
+                        .await;
+                    self.state = AgentLoopState {
+                        state: AgentState::Error,
+                        iteration: self.state.iteration,
+                        previous_state: Some(self.state.state),
+                        error_message: Some(err_msg.clone()),
+                        waiting_for_user: false,
+                        consecutive_compactions: self.state.consecutive_compactions,
+                        recent_tool_signatures: self.state.recent_tool_signatures.clone(),
+                        loop_detection_threshold: self.state.loop_detection_threshold,
+                        failed_approaches: self.state.failed_approaches.clone(),
+                        loop_detection_count: self.state.loop_detection_count,
+                        // Bug H4 修复：状态转换不应重置 consecutive_tool_failures，
+                        // 否则 E2 阈值检查可被绕过（重试推理后计数归零）
+                        consecutive_tool_failures: self.state.consecutive_tool_failures,
+                        consecutive_failed_key: self.state.consecutive_failed_key.clone(),
+                        consecutive_failed_count: self.state.consecutive_failed_count,
+                        consecutive_timeouts: self.state.consecutive_timeouts,
+                        max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
+                        invalid_output_continuation_count: self
+                            .state
+                            .invalid_output_continuation_count,
+                        circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
+                        hook_manager: self.state.hook_manager.clone(),
+                        task_steps: self.state.task_steps.clone(),
+                        task_current: self.state.task_current,
+                        task_step_statuses: self.state.task_step_statuses.clone(),
+                        total_input_tokens: self.state.total_input_tokens,
+                        total_output_tokens: self.state.total_output_tokens,
+                        total_cost_usd: self.state.total_cost_usd,
+                        tool_call_count: self.state.tool_call_count,
+                        per_tool_token_stats: self.state.per_tool_token_stats.clone(),
+                        think_only_retries: self.state.think_only_retries,
+                        invalid_retries: self.state.invalid_retries,
+                        text_tool_call_retries: self.state.text_tool_call_retries,
+                        failed_retries: self.state.failed_retries,
+                        all_invalid_tool_runs: self.state.all_invalid_tool_runs,
+                        goal_gate_react_count: self.state.goal_gate_react_count,
+                        task_retry_count: self.state.task_retry_count,
+                        task_gate_react_count: self.state.task_gate_react_count,
+                        text_loop_recovery_count: self.state.text_loop_recovery_count,
+                        text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+                        js_leak_recovery_count: self.state.js_leak_recovery_count,
+                        output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
+                        agent_mode: self.state.agent_mode,
+                        context_limit_retries: self.state.context_limit_retries,
+                        current_boundary_turns: self.state.current_boundary_turns,
+                        completed_boundary_request_counts: self
+                            .state
+                            .completed_boundary_request_counts
+                            .clone(),
+                        pending_boundary: self.state.pending_boundary,
+                        last_todos_json: self.state.last_todos_json.clone(),
+                        plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
+                        compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
+                        compaction_no_reduction: self.state.compaction_no_reduction,
+                        token_anchor: self.state.token_anchor.clone(),
+                    };
+                    return Err(CoreError::ModelError(err_msg));
+                }
+
+                // 超时但未达上限，将超时信息回传模型继续循环
+                let timeout_msg = format!(
+                    "推理超时（{}分钟），这是第 {} 次超时。请尝试简化请求或分解任务为更小的步骤。",
+                    inference_timeout.as_secs() / 60,
+                    self.state.consecutive_timeouts,
+                );
+                warn!("{}", timeout_msg);
+
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Error(timeout_msg.clone()))
+                    .await;
+
+                // 添加超时提示消息，让模型有机会调整策略
+                self.messages.push(ChatMessage::assistant(
+                    "推理超时，请尝试简化请求或分解任务为更小的步骤。",
+                ));
+                self.messages.push(ChatMessage::user(
+                    "上一次推理超时了，请继续尝试，但请简化你的方法。",
+                ));
+
+                // 推进到 BuildingPrompt 状态继续循环
+                self.state = AgentLoopState {
+                    state: AgentState::BuildingPrompt,
+                    iteration: self.state.iteration,
+                    previous_state: Some(AgentState::Inferring),
+                    error_message: None,
+                    waiting_for_user: false,
+                    consecutive_compactions: self.state.consecutive_compactions,
+                    recent_tool_signatures: self.state.recent_tool_signatures.clone(),
+                    loop_detection_threshold: self.state.loop_detection_threshold,
+                    failed_approaches: self.state.failed_approaches.clone(),
+                    loop_detection_count: self.state.loop_detection_count,
+                    // Bug H4 修复：状态转换不应重置 consecutive_tool_failures
+                    consecutive_tool_failures: self.state.consecutive_tool_failures,
+                    consecutive_failed_key: self.state.consecutive_failed_key.clone(),
+                    consecutive_failed_count: self.state.consecutive_failed_count,
+                    consecutive_timeouts: self.state.consecutive_timeouts,
+                    max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
+                    invalid_output_continuation_count: self.state.invalid_output_continuation_count,
+                    circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
+                    hook_manager: self.state.hook_manager.clone(),
+                    task_steps: self.state.task_steps.clone(),
+                    task_current: self.state.task_current,
+                    task_step_statuses: self.state.task_step_statuses.clone(),
+                    total_input_tokens: self.state.total_input_tokens,
+                    total_output_tokens: self.state.total_output_tokens,
+                    total_cost_usd: self.state.total_cost_usd,
+                    tool_call_count: self.state.tool_call_count,
+                    per_tool_token_stats: self.state.per_tool_token_stats.clone(),
+                    think_only_retries: self.state.think_only_retries,
+                    invalid_retries: self.state.invalid_retries,
+                    text_tool_call_retries: self.state.text_tool_call_retries,
+                    failed_retries: self.state.failed_retries,
+                    all_invalid_tool_runs: self.state.all_invalid_tool_runs,
+                    goal_gate_react_count: self.state.goal_gate_react_count,
+                    task_retry_count: self.state.task_retry_count,
+                    task_gate_react_count: self.state.task_gate_react_count,
+                    text_loop_recovery_count: self.state.text_loop_recovery_count,
+                    text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+                    js_leak_recovery_count: self.state.js_leak_recovery_count,
+                    output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
+                    agent_mode: self.state.agent_mode,
+                    context_limit_retries: self.state.context_limit_retries,
+                    current_boundary_turns: self.state.current_boundary_turns,
+                    completed_boundary_request_counts: self
+                        .state
+                        .completed_boundary_request_counts
+                        .clone(),
+                    pending_boundary: self.state.pending_boundary,
+                    last_todos_json: self.state.last_todos_json.clone(),
+                    plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
+                    compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
+                    compaction_no_reduction: self.state.compaction_no_reduction,
+                    token_anchor: self.state.token_anchor.clone(),
+                };
+                return Ok(());
+            }
+        };
+
+        match response_result {
+            Ok((content, mut tool_calls, usage, rule_trigger, finish_reason)) => {
+                // TTSR: 如果规则触发，注入提醒并回到 BuildingPrompt 重试
+                if let Some(trigger) = rule_trigger {
+                    info!("流式规则 '{}' 触发，注入提醒后重试推理", trigger.rule_name);
+                    self.context
+                        .builder_mut()
+                        .add_rules(trigger.reminder.clone())
+                        .map_err(|e| CoreError::Internal(format!("注入流式规则失败: {}", e)))?;
+                    // 回到 BuildingPrompt 状态，主循环将重新推理
+                    self.state = AgentLoopState {
+                        state: AgentState::BuildingPrompt,
+                        iteration: self.state.iteration,
+                        previous_state: Some(AgentState::Inferring),
+                        error_message: None,
+                        waiting_for_user: false,
+                        consecutive_compactions: self.state.consecutive_compactions,
+                        recent_tool_signatures: self.state.recent_tool_signatures.clone(),
+                        loop_detection_threshold: self.state.loop_detection_threshold,
+                        failed_approaches: self.state.failed_approaches.clone(),
+                        loop_detection_count: self.state.loop_detection_count,
+                        // Bug H4 修复：状态转换不应重置 consecutive_tool_failures，
+                        // 否则 E2 阈值检查可被绕过（重试推理后计数归零）
+                        consecutive_tool_failures: self.state.consecutive_tool_failures,
+                        consecutive_failed_key: self.state.consecutive_failed_key.clone(),
+                        consecutive_failed_count: self.state.consecutive_failed_count,
+                        consecutive_timeouts: self.state.consecutive_timeouts,
+                        max_iterations_nudge_injected: self.state.max_iterations_nudge_injected,
+                        invalid_output_continuation_count: self
+                            .state
+                            .invalid_output_continuation_count,
+                        circuit_breaker: std::mem::take(&mut self.state.circuit_breaker),
+                        hook_manager: self.state.hook_manager.clone(),
+                        task_steps: self.state.task_steps.clone(),
+                        task_current: self.state.task_current,
+                        task_step_statuses: self.state.task_step_statuses.clone(),
+                        total_input_tokens: self.state.total_input_tokens,
+                        total_output_tokens: self.state.total_output_tokens,
+                        total_cost_usd: self.state.total_cost_usd,
+                        tool_call_count: self.state.tool_call_count,
+                        per_tool_token_stats: self.state.per_tool_token_stats.clone(),
+                        think_only_retries: self.state.think_only_retries,
+                        invalid_retries: self.state.invalid_retries,
+                        text_tool_call_retries: self.state.text_tool_call_retries,
+                        failed_retries: self.state.failed_retries,
+                        all_invalid_tool_runs: self.state.all_invalid_tool_runs,
+                        goal_gate_react_count: self.state.goal_gate_react_count,
+                        task_retry_count: self.state.task_retry_count,
+                        task_gate_react_count: self.state.task_gate_react_count,
+                        text_loop_recovery_count: self.state.text_loop_recovery_count,
+                        text_ngram_recovery_count: self.state.text_ngram_recovery_count,
+                        js_leak_recovery_count: self.state.js_leak_recovery_count,
+                        output_anomaly_recovery_count: self.state.output_anomaly_recovery_count,
+                        agent_mode: self.state.agent_mode,
+                        context_limit_retries: self.state.context_limit_retries,
+                        current_boundary_turns: self.state.current_boundary_turns,
+                        completed_boundary_request_counts: self
+                            .state
+                            .completed_boundary_request_counts
+                            .clone(),
+                        pending_boundary: self.state.pending_boundary,
+                        last_todos_json: self.state.last_todos_json.clone(),
+                        plan_boundary_compaction_count: self.state.plan_boundary_compaction_count,
+                        compaction_tolerance_remaining: self.state.compaction_tolerance_remaining,
+                        compaction_no_reduction: self.state.compaction_no_reduction,
+                        token_anchor: self.state.token_anchor.clone(),
+                    };
+                    return Ok(());
+                }
+
+                // 推理成功，重置连续超时计数
+                self.state.consecutive_timeouts = 0;
+                // 推理成功，重置上下文超限重试计数（借鉴 jcode turn_loops.rs）
+                self.state.context_limit_retries = 0;
+
+                // 借鉴 jcode：截断自动续写 + Provider 守门检测
+                let content = if Self::is_truncated_finish_reason(&finish_reason)
+                    && tool_calls.is_empty()
+                    && self.state.consecutive_timeouts < 3
+                {
+                    self.auto_continue_output(content).await?
+                } else {
+                    // 借鉴 jcode `provider_guardrail_notice`：检测守门停止并提示用户
+                    if let Some(notice) = Self::provider_guardrail_notice(
+                        &finish_reason,
+                        content.is_empty(),
+                        self.last_inference_had_thinking,
+                    ) {
+                        // R5-BUG-008: Warning 通道满时降级为 warn! 日志
+                        // 空响应告警由内部重试机制处理，无需展示给用户
+                        if !notice.contains("空响应")
+                            && self
+                                .event_tx
+                                .try_send(AgentStreamEvent::Warning(notice.clone()))
+                                .is_err()
+                        {
+                            warn!(
+                                "Provider guardrail notice（事件通道满，降级为日志）: {}",
+                                notice
+                            );
+                        }
+                    }
+                    content
+                };
+
+                // 清洗模型退化输出的空链接引用伪语法与 U+FFFC（见 strip_empty_link_refs 注释），
+                // 仅清洗写入会话历史的消息正文，保留原始 content 供 Goal Gate 判定。
+                // v1.0.478：一并剥掉「工具调用的文本化渲染」残留。
+                let history_content = Self::strip_degenerate_tool_call_text(
+                    &Self::strip_empty_link_refs(&content),
+                );
+
+                // 将助手响应添加到对话历史
+                let assistant_msg = if tool_calls.is_empty() {
+                    ChatMessage::assistant(&history_content)
+                } else {
+                    // 清洗工具调用参数：防止截断的无效 JSON 写入会话历史
+                    for tc in &mut tool_calls {
+                        let repaired =
+                            sinocode_models::types::repair_json_arguments(&tc.function.arguments);
+                        if repaired != tc.function.arguments {
+                            warn!("修复历史写入前的截断工具参数 [{}]", tc.function.name);
+                            tc.function.arguments = repaired;
+                        }
+                    }
+                    ChatMessage::assistant_with_tools(&history_content, tool_calls.clone())
+                };
+                self.messages.push(assistant_msg);
+
+                // 追加助手消息日志
+                self.log_entry(LogEntry::AssistantMessage {
+                    content: content.clone(),
+                    tool_calls: if tool_calls.is_empty() {
+                        None
+                    } else {
+                        Some(tool_calls.iter().map(ToolCallSnapshot::from).collect())
+                    },
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                });
+
+                // 从模型本次输出中刷新任务步骤计划（任务进度条数据源）
+                self.sync_task_steps(&content).await;
+                // 保存推理结果，供决策步骤使用
+                self.last_inference_content = Some(content);
+                self.last_inference_tool_calls = Some(tool_calls);
+                // P1-2：用真实 usage 校准 token 估算（tokPerChar 自适应）
+                // 测试构建下跳过：防止 mock usage 污染全局校准因子
+                #[cfg(not(test))]
+                if let Some(ref u) = usage {
+                    let estimated = self.context.estimate_tokens_for(&self.messages);
+                    crate::token_counter::observe_actual_tokens(
+                        estimated,
+                        u.prompt_tokens as usize,
+                    );
+                    // A2：真实缓存命中率观测
+                    crate::cache_tracker::observe_cache_usage(
+                        u.cache_read_input_tokens as u64,
+                        u.prompt_tokens as u64,
+                    );
+                }
+                self.last_inference_usage = usage;
+                self.last_finish_reason = finish_reason;
+                // v1.0.414：以本轮真实 API usage 建立上下文 token 锚点
+                if let Some(anchor) = self.last_usage_token_anchor() {
+                    self.state.token_anchor = Some(anchor);
+                }
+
+                // 推理完成，推进到决策状态
+                self.handle_event(AgentEvent::InferenceComplete).await?;
+                Ok(())
+            }
+            Err(e) => {
+                // 借鉴 jcode turn_loops.rs：检测上下文超限错误，自动压缩后重试
+                let err_str = e.to_string();
+                if Self::is_context_limit_error(&err_str)
+                    && self.state.context_limit_retries < MAX_CONTEXT_LIMIT_RETRIES
+                {
+                    self.state.context_limit_retries += 1;
+
+                    // 借鉴 jcode oversized_compaction：解析错误消息获取精确 token 数
+                    // 从 OpenAI "maximum context length is N tokens... resulted in M tokens"
+                    // 格式中提取实际 token 数和限制数，发送诊断事件给前端
+                    if let Some(info) = crate::oversized_compaction::parse_oversized_error(&err_str)
+                    {
+                        crate::oversized_compaction::log_oversized_diagnostic(&info);
+                        let diag = crate::oversized_compaction::diagnostic_message(&info);
+                        // R5-BUG-008: Warning 事件包含重要诊断信息，通道满时降级为 warn! 日志
+                        if self
+                            .event_tx
+                            .try_send(AgentStreamEvent::Warning(diag.clone()))
+                            .is_err()
+                        {
+                            warn!("上下文超限诊断（事件通道满，降级为日志）: {}", diag);
+                        }
+                    }
+
+                    warn!(
+                        "上下文超限错误，触发自动压缩重试 ({}/{})",
+                        self.state.context_limit_retries, MAX_CONTEXT_LIMIT_RETRIES
+                    );
+                    // 推进到压缩状态，压缩完成后会回到 BuildingPrompt 重新推理
+                    self.handle_event(AgentEvent::CompactionNeeded).await?;
+                    return Ok(());
+                }
+                // v1.0.457：用 `message_without_kind` 剥掉内层已有的分类前缀，
+                // 避免「模型调用错误: 模型推理失败: 模型调用错误: …」同一前缀叠两次。
+                let err_msg = format!("模型推理失败: {}", e.message_without_kind());
+                error!("{}", err_msg);
+                self.handle_event(AgentEvent::ErrorOccurred(err_msg.clone()))
+                    .await?;
+                Err(CoreError::ModelError(err_msg))
+            }
+        }
+    }
+
+    /// 过滤截断响应中的无效工具调用（借鉴 jcode `filter_truncated_tool_calls`）
+    ///
+    /// 当 `finish_reason = max_tokens`（或 `length`）时，模型响应被截断，
+    /// 可能产生输入为 null/空字符串的损坏工具调用。执行这些调用会失败。
+    /// 此函数丢弃这些无效调用，保留有效调用。
+    ///
+    /// 返回被丢弃的数量。
+    pub(super) fn filter_truncated_tool_calls(
+        tool_calls: &mut Vec<ToolCall>,
+        finish_reason: &Option<String>,
+    ) -> usize {
+        // v1.0.457：改用 models 层的**共享**截断原因集合（此前这里是一份独立的
+        // matches! 列表，漏了 `stream_idle_timeout` 等哨兵，导致「真空闲超时被打断的
+        // 残缺工具调用」不被清洗，照常执行并报错）。单一事实来源 = 不再各自漂移。
+        let is_truncated = sinocode_models::overflow_detect::is_output_truncated_stop(
+            finish_reason.as_deref(),
+        );
+        if !is_truncated || tool_calls.is_empty() {
+            return 0;
+        }
+        let original_len = tool_calls.len();
+        tool_calls.retain(|tc| {
+            let args = tc.function.arguments.trim();
+            !args.is_empty() && args != "null" && args != "{}"
+        });
+        let dropped = original_len - tool_calls.len();
+        if dropped > 0 {
+            warn!(
+                "finish_reason=max_tokens，丢弃 {} 个无效工具调用（空/null 参数）",
+                dropped
+            );
+        }
+        dropped
+    }
+}

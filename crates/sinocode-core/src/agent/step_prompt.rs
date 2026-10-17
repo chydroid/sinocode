@@ -1,0 +1,667 @@
+// =============================================================================
+// SinoCode Core - Agent Loop: 步骤：构建提示词
+// =============================================================================
+
+use super::*;
+
+impl AgentLoop {
+
+    // =========================================================================
+    // 各步骤实现
+    // =========================================================================
+
+    /// 步骤：构建 Prompt
+    ///
+    /// 使用 ContextManager 的 PromptBuilder 按分层顺序构建发送给模型的消息列表，
+    /// 检查是否需要压缩，然后推进到推理状态。
+    pub(super) async fn step_build_prompt(&mut self) -> CoreResult<()> {
+        trace!("步骤: 构建 Prompt");
+
+        // ── 注入后台任务完成提醒 ────────────────────────────────────────
+        // 异步工具的结果已就地回填到对应 tool_result，但模型可能正忙着别的
+        // 事、未必注意到；这里补一行提醒，明确「结果已到达 + 不要重复派发」。
+        let nudges = self.take_async_nudges();
+        if !nudges.is_empty() {
+            let notice = nudges.join("\n");
+            self.messages.push(ChatMessage::user(notice));
+        }
+
+        // 调试日志：记录构建 Prompt 时的状态
+        {
+            let msg_count = self.messages.len();
+            let state = &self.state.state;
+            info!(
+                "step_build_prompt 开始：当前状态={:?}, 消息数={}, 迭代={}",
+                state, msg_count, self.state.iteration
+            );
+        }
+
+        // UserPromptSubmit hook：用户提交消息后触发，Hook 可拒绝执行
+        let mut hook_rejected = false;
+        let mut rejection_reason = String::new();
+        if let Some(ref hook_manager) = self.state.hook_manager {
+            let user_input = self.last_user_input.clone().unwrap_or_default();
+            let context = HookContext {
+                event: HookEvent::UserPromptSubmit,
+                tool_name: None,
+                tool_args: None,
+                tool_result: None,
+                user_input: Some(user_input),
+                session_id: None,
+                file_path: None,
+                turn_iteration: None,
+                turn_stats: None,
+            };
+            // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
+            // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
+            // （hook 命令执行是异步的）。由于使用 RwLock，多个并发调用可同时读取，
+            // 仅在 hook 注册/注销（低频操作）时会有短暂阻塞。
+            let results = {
+                let hm = hook_manager.read().await;
+                hm.execute_hooks(HookEvent::UserPromptSubmit, &context)
+                    .await
+            };
+            // 读锁已释放
+            if !results.iter().all(|r| r.proceed) {
+                rejection_reason = results
+                    .iter()
+                    .find(|r| !r.proceed)
+                    .and_then(|r| r.reason.as_deref())
+                    .unwrap_or("Hook 拒绝")
+                    .to_string();
+                hook_rejected = true;
+            }
+        }
+        if hook_rejected {
+            warn!("UserPromptSubmit Hook 拒绝了执行: {}", rejection_reason);
+            self.state.state = AgentState::Error;
+            self.state.error_message = Some(format!("Hook 拒绝了用户输入: {}", rejection_reason));
+            return Ok(());
+        }
+
+        // ── v1.0.316 B2：每轮注入 todo 清单状态 ──
+        // 让模型每轮都能看到自己的进度：[x] N 已完成 / [~] M 进行中 / [ ] P 待完成
+        // v1.0.322：
+        //   ① 角色从 developer 改为 system——developer 角色会原样发给 OpenAI 兼容 API，
+        //      DeepSeek/MiMo 等国内提供商只接受 system/user/assistant/tool，可能直接 400；
+        //   ② total==0（本任务未使用 todo_write，含旧版本遗留）时移除残留进度消息，
+        //      避免上个任务的进度污染新任务。
+        // v1.0.402（缓存修复）：旧实现把进度提示 push 成历史中的 system 消息并每轮
+        //   原位改写——todo 状态（待办/进行中/完成）几乎每轮都变，该消息位于历史中部，
+        //   其字节每轮变化会击穿其后全部历史的前缀缓存；且该消息在同次构建稍后会被
+        //   「移除尾部 system」逻辑弹出，模型实际收不到（v1.0.322 起的事实死代码）。
+        //   现改为：始终清除历史中的残留进度消息，仅把最新清单放入 dynamic_parts
+        //   （Tier3，provider 发送层重定位到当轮最后一条 user，不落在任何稳定前缀里）。
+        let mut todo_progress_hint: Option<String> = None;
+        {
+            let (pending, in_progress, completed, total) = self.extract_todo_write_status();
+            if total > 0 {
+                todo_progress_hint = Some(format!(
+                    "【当前任务进度】\n已完成: {} | 进行中: {} | 待完成: {} | 总计: {}\n\
+                     工作时记得更新 todo_write 状态，结束前确认所有待完成项都已处理。",
+                    completed, in_progress, pending, total
+                ));
+                debug!(
+                    "todo 进度提示将随动态后缀注入: {}/{}/{}",
+                    completed, in_progress, pending
+                );
+            }
+            // 无论本轮是否有活动 todo，都清除历史内残留的进度提示（旧任务/旧版本注入），
+            // 避免一条固定的过期 system 留在历史中部；最新状态由动态后缀每轮承载。
+            let before_len = self.messages.len();
+            self.messages.retain(|m| {
+                !(m.role == "system" || m.role == "developer")
+                    || !m.content.as_text().starts_with("【当前任务进度】")
+            });
+            if self.messages.len() != before_len {
+                debug!("已从历史中移除旧的 todo 进度提示消息，改由动态后缀承载");
+            }
+        }
+
+        // B5: 消息条数硬上限保护（防止 token 压缩未触发但消息堆积导致内存增长）
+        // 当消息数超过 500 条时，强制触发压缩，避免内存线性增长
+        const MAX_MESSAGES_BEFORE_FORCE_COMPACT: usize = 500;
+        if self.messages.len() > MAX_MESSAGES_BEFORE_FORCE_COMPACT {
+            warn!(
+                "消息条数 {} 超过硬上限 {}，触发强制压缩",
+                self.messages.len(),
+                MAX_MESSAGES_BEFORE_FORCE_COMPACT
+            );
+            self.handle_event(AgentEvent::CompactionNeeded).await?;
+            return Ok(());
+        }
+
+        // R26-FIX(压缩前先剥离 few-shot)：上一轮构建 Prompt 时注入的 few-shot 示例
+        // 会残留在 self.messages 中。若在压缩检查/压缩执行时仍保留它们，会被计入 Token
+        // 估算（过早触发压缩）、被 LLM 摘要当成对话内容、并在压缩后残留为 user 角色消息，
+        // 模型会误把 few-shot 示例（如"把 docs/guide.md 旧标题改新标题"）当成真实任务，
+        // 从而在压缩后输出与任务无关的总结（用户报告的"压缩后立即结束任务"）。
+        // 此处先剥离，再检查是否需要压缩；后续若无需压缩，few-shot 会在 prompt 尾部重新注入。
+        self.messages
+            .retain(|m| m.name.as_deref() != Some("fewshot"));
+
+        // 检查是否需要上下文压缩（基于实际消息估算 Token）
+        // 修复：budget.used 在 Agent 循环中不随消息累积更新（仅在会话恢复/压缩时重建），
+        // 导致 needs_compaction/should_auto_compact 基于过期数据永不触发。
+        //
+        // Plan-Boundary Compaction（SoL-Pi 对齐 #11 P1-2）：
+        // 默认只在 todo_write 标记 step 完成（pending_boundary 存在）时才触发 compaction。
+        // 唯一例外是 window_protection：context 接近硬上限（剩 16K token 预留）时强制触发。
+        {
+            // v1.0.414：压缩水位改用「真实 usage 锚点 + 尾部增量」估算
+            // （对标 Pi estimate.ts），无锚点/锚点失配时自动回退全量词法；
+            // 与 needs_compaction_for_messages 的阈值口径一致（> threshold），
+            // 此处直接复用同一 estimated，避免两种估算同轮打架。
+            let estimated = self.current_context_token_estimate();
+            let threshold = self.context.builder().compaction_threshold();
+            const WINDOW_RESERVE_TOKENS: usize = 16_384; // 与 Pi DEFAULT_COMPACTION_ECONOMICS.windowReserveTokens 对齐
+            let window_protection = estimated >= threshold.saturating_sub(WINDOW_RESERVE_TOKENS);
+
+            if estimated > threshold {
+                let boundary_ok = self.state.pending_boundary.is_some();
+                let should_compact = boundary_ok || window_protection;
+
+                if !should_compact {
+                    debug!(
+                        "Plan-Boundary Compaction: 抑制 compaction（无 pending_boundary，context {estimated}/{threshold} 还够），等下一个 step 完成再触发"
+                    );
+                } else if self.state.compaction_no_reduction {
+                    warn!("检测到零删减压缩标志，跳过空转压缩，改由 4 层管线裁剪");
+                    self.state.pending_boundary = None;
+                } else {
+                    info!(
+                        "上下文估算 {} tokens 超过压缩阈值 {}，{}触发压缩{}",
+                        estimated,
+                        threshold,
+                        if boundary_ok {
+                            "[plan-boundary]"
+                        } else {
+                            "[window-protection]"
+                        },
+                        if let Some(n) = self.state.pending_boundary {
+                            format!(" (pending_boundary={n})")
+                        } else {
+                            String::new()
+                        }
+                    );
+                    if boundary_ok {
+                        self.state.plan_boundary_compaction_count += 1;
+                    }
+                    self.state.pending_boundary = None;
+                    self.handle_event(AgentEvent::CompactionNeeded).await?;
+                    return Ok(());
+                }
+            } else if self.state.pending_boundary.is_some() && estimated >= threshold * 60 / 100 {
+                debug!(
+                    "Plan-Boundary Compaction: pending_boundary 存在但 context {estimated}/{threshold} 未达阈值，让 4 层管线先裁剪"
+                );
+            }
+        }
+
+        // 运行 4 层压缩管线（对标 Claude Code 的 compaction pipeline）
+        // 在构建最终 Prompt 前对消息列表进行渐进式压缩
+        let pipeline_result = self.context.compact_pipeline(&mut self.messages);
+        // v1.0.318：从全清改成智能保留——只清 tool_call_id 已从 messages 完全消失的条目。
+        // 旧代码直接 clear_results() 会导致截断消息里的 read_tool_result 引用悬空（消息还在但存储没了）
+        // live id 来源有两类：① tool 结果消息的 tool_call_id；② assistant 工具调用消息
+        // tool_calls 内的 id。压缩若只保留其一，另一引用仍指向存储结果，不能误清。
+        let mut live_ids: std::collections::HashSet<&str> = self
+            .messages
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        for m in &self.messages {
+            if let Some(tcs) = m.tool_calls.as_ref() {
+                for tc in tcs {
+                    live_ids.insert(tc.id.as_str());
+                }
+            }
+        }
+        sinocode_tools::tool_result_store::retain_only(&live_ids);
+        // 指纹表也同理保留仍在 messages 里的
+        self.turn_result_fingerprints
+            .retain(|_, tc_id| live_ids.contains(tc_id.as_str()));
+        if pipeline_result.tool_result_truncated > 0
+            || pipeline_result.snip_compacted
+            || pipeline_result.microcompact_saved > 0
+        {
+            // v1.0.414：管线就地截断/裁剪/微压缩改变了锚点描述的前缀，
+            // 失效锚点回退全量估算（指纹虽可能仍命中，但内容已缩水）。
+            self.invalidate_token_anchor();
+            info!(
+                "4 层压缩管线: 截断 {} 字符, 裁剪={}, 微压缩 {} 字符",
+                pipeline_result.tool_result_truncated,
+                pipeline_result.snip_compacted,
+                pipeline_result.microcompact_saved,
+            );
+        }
+        // 如果第 4 层（LLM 摘要）需要触发，转入压缩状态
+        if pipeline_result.llm_compacted {
+            // FIX(防空转)：与上方 needs_compaction_for_messages 分支协同，4 层管线触发的
+            // LLM 摘要同样不应在零删减后再触发，避免重复注入强制续行消息。
+            if self.state.compaction_no_reduction {
+                warn!("4 层管线 LLM 摘要被零删减标志抑制，跳过空转压缩");
+            } else {
+                self.handle_event(AgentEvent::CompactionNeeded).await?;
+                return Ok(());
+            }
+        }
+        // 此处标志安全复位：无论是 needs_compaction_for_messages 还是 llm_compacted
+        // 触发的空转，本轮都已完成检查与处理。若下一轮消息未新增，标志仍会被重新
+        // 置位；若消息新增了，说明有了新的可压缩内容，清空标志让正常压缩能触发。
+        if self.state.compaction_no_reduction {
+            self.state.compaction_no_reduction = false;
+        }
+
+        // 成功构建 Prompt（无需压缩），重置连续压缩计数器
+        self.state.consecutive_compactions = 0;
+
+        // 使用 PromptBuilder 构建分层 Prompt
+        // 拆分为「静态前缀 + 半动态中段 + 动态后缀」三条系统消息，提升 provider 端
+        // prompt cache 命中率（借鉴成熟 Coder 的多级缓存优化）：
+        //   - Tier1 静态前缀（核心规则/沙箱/开发者/项目指令/技术栈/Skills）：会话期间
+        //     几乎不变，Anthropic 标记 cache_control，DeepSeek 等命中自动前缀缓存
+        //   - Tier2 半动态中段（仓库符号地图/目录指令）：偶尔变化，放入独立缓存断点，
+        //     变化时不使静态前缀缓存失效
+        //   - Tier3 动态后缀（规则/记忆/checkpoint/mission/日期）：随带变化，置于最末
+        let builder = self.context.builder();
+        let current_hash = builder.compute_static_hash();
+        let tier1_unchanged =
+            current_hash == self.last_tier1_hash && self.last_system_build.is_some();
+
+        let (static_system, semi_dynamic, dynamic_base) =
+            builder.build_system_message_incremental(
+                self.last_system_build.as_ref(),
+                // 透传上一次的字段哈希：函数内部不再用「拼接串哈希」去比字段哈希
+                // （两者语义不同，恒不相等会导致增量分支成为死代码）。
+                // last_tier1_hash 初值为 0（哨兵），首轮 last_system_build 为
+                // None 时函数不会走增量分支，无需额外判空。
+                self.last_tier1_hash,
+            );
+
+        self.last_system_build = Some((
+            static_system.clone(),
+            semi_dynamic.clone(),
+            dynamic_base.clone(),
+        ));
+        self.last_tier1_hash = current_hash;
+
+        if tier1_unchanged {
+            debug!("Tier1 静态前缀未变，复用缓存");
+        }
+
+        let mut semi_parts: Vec<String> = Vec::new();
+        if !semi_dynamic.is_empty() {
+            semi_parts.push(semi_dynamic);
+        }
+        let mut dynamic_parts: Vec<String> = Vec::new();
+        if !dynamic_base.is_empty() {
+            dynamic_parts.push(dynamic_base);
+        }
+        // v1.0.402：todo 进度随动态后缀重定位到末条 user，逐轮变化不击穿稳定前缀
+        if let Some(todo_hint) = todo_progress_hint {
+            dynamic_parts.push(todo_hint);
+        }
+
+        // 注入输出风格指令（会话内稳定，放入半动态中段，紧邻静态前缀）
+        let style_instruction = match &self.config.output_style {
+            OutputStyle::Default => String::new(),
+            OutputStyle::Explanatory => "\n\n请详细解释你的每一步推理过程，包括为什么选择这种方法、有哪些替代方案、以及权衡考虑。".to_string(),
+            OutputStyle::Learning => "\n\n请以教学的方式回答，解释概念、指出常见陷阱、提供最佳实践建议，帮助用户理解背后的原理。".to_string(),
+            OutputStyle::Custom { instructions } => format!("\n\n{}", instructions),
+        };
+        if !style_instruction.is_empty() {
+            semi_parts.push(style_instruction);
+        }
+
+        // 注入会话级环境信息（对标 MiMo-Code 的 prompt cache 优化）
+        // 使用会话创建时间而非每次推理的当前时间，确保系统提示词在会话期间保持不变，
+        // 提高 prompt cache 命中率。日期粒度到天，避免时间变化影响缓存。
+        let os_name = std::env::consts::OS;
+        let os_display = match os_name {
+            "windows" => "Windows",
+            "linux" => "Linux",
+            "macos" => "macOS",
+            other => other,
+        };
+        // v1.0.227：确定当前环境需要的 Shell 类型。安装/启动时即确定本版本 SinoCode 运行
+        // 的真实环境，权威地告诉 LLM 该用哪种语法，杜绝"用本环境不兼容的命令"导致的
+        // （如 Windows 下跑 bash 的 ls/mv 报『不是内部或外部命令』）反复失败重试。
+        let shell_display = match os_name {
+            "windows" => "PowerShell 7 / pwsh（Windows）",
+            "linux" => "bash（POSIX）",
+            "macos" => "zsh/bash（POSIX）",
+            other => other,
+        };
+        let shell_commands_hint = match os_name {
+            "windows" => {
+                "PowerShell 语法：Get-ChildItem / Move-Item / Copy-Item / Remove-Item / Set-Content"
+            }
+            _ => "POSIX 语法：ls / mv / cp / rm / grep / find",
+        };
+        let shell_forbidden_hint = match os_name {
+            "windows" => "禁止 bash/Unix 语法（ls / mv / cp / rm / cat / cd /d 等）",
+            _ => "禁止 cmd/PowerShell 专有语法",
+        };
+        let project_root_str = self.project_root.to_string_lossy();
+        // R29-FIX(权威环境块/防臆造路径)：环境信息是模型判断"我在哪、能在哪里读文件"的
+        // 唯一权威依据。此前该块埋在中段提示词较深处，模型可能凭训练记忆臆造一个
+        // 不存在的默认路径（如用户看到的 macOS 路径 /Users/jachy/Code/ExamPlus/），
+        // 且调用 read_file/repo_map 等工具时才被沙箱拒绝"路径超出项目范围"。
+        // 此处把 OS + 绝对项目根目录 + 沙箱越界规则写得更醒目、更权威，并要求模型
+        // 在任何文件类工具调用前先依据此根目录构造路径，不得杜撰其它顶级路径。
+        // 🔧 规范化：Windows std::fs::canonicalize 常返回 "\\?\E:\..." 扩展前缀路径，
+        // 直接 replace('\\',"/") 会得到 "//?/E:/..." 这种怪异路径喂给模型，导致后续
+        // 拼路径出错。故先剥掉 "\\?\"（或其正斜杠变体 "//?/"），再统一为正斜杠。
+        let mut root_str = project_root_str.as_ref();
+        for prefix in ["\\\\?\\", "//?/"] {
+            if let Some(rest) = root_str.strip_prefix(prefix) {
+                root_str = rest;
+                break;
+            }
+        }
+        // 统一路径分隔符为正斜杠，利于跨平台工具与模型拼接
+        let project_root_escaped = root_str.replace('\\', "/");
+        semi_parts.push(format!(
+            "\n\n=== 环境信息（权威，禁止臆造路径）===\n\
+             操作系统: {} | Shell: {}（{}；{}）\n\
+             项目根目录(沙箱根): {}\n\
+             文件路径必须以项目根目录为基础构造，臆造其他顶级路径（/Users/xxx、~/xxx 等）会被沙箱拦截；不确定先 list_directory/search_files 定位。\n\
+             当前日期: {}",
+            os_display,
+            shell_display,
+            shell_commands_hint,
+            shell_forbidden_hint,
+            project_root_escaped,
+            self.session_created_at.format("%Y-%m-%d")
+        ));
+
+        // 注入当前实际使用的模型名，避免模型虚构自身身份
+        // 在构建阶段即解析（与 step_infer 的 route 决策一致），使模型能如实回答
+        // "当前用的什么模型 / 你是什么模型" 之类的问题。
+        let resolved_model = match &self.router {
+            Some(router) => {
+                let ui = self.last_user_input.clone().unwrap_or_default();
+                router
+                    .route(&ui)
+                    .map(|(_, m)| m)
+                    .unwrap_or_else(|_| self.model_name().to_string())
+            }
+            None => self.model_name().to_string(),
+        };
+        dynamic_parts.push(format!(
+            "\n\n[[当前模型]]\n你当前运行使用的模型名称是: {}。被问\"当前用的什么模型/你是什么模型\"时如实回答该名称，不要虚构其他模型身份。",
+            resolved_model
+        ));
+
+        // v1.0.450：已移除原「桌面/Electron 构建·打包·验证规则」硬编码注入段。
+        //
+        // 移除原因：那段是**面向 Electron 项目写死的规则**（asar / app.isPackaged /
+        // electron-builder 等），却用「打包 / tauri / nsis / .exe」等关键词门控 ——
+        // 用户让 SinoCode **给自己**打包发布时同样命中，模型会把这段内部横幅
+        // 「=== 桌面应用构建·打包·验证规则（当前任务涉及打包）===」原文引用给用户，
+        // 观感很差（把系统提示泄漏成对话内容）。且通用构建/打包知识模型本就具备，
+        // 无需在提示词里写死；确有项目专属约定时，应放进项目记忆或按需加载的 Skill。
+
+        // 移除上一轮注入的系统消息（系统提示词和自主循环提醒），防止重复注入
+        // 仅移除开头和结尾的系统消息，保留对话中间的运行时系统消息（如策略提示）；
+        // R-v1.0.384 起持久记忆/代码检索已折叠进 user 消息，不再出现在历史中部。
+        // PERF-BUG-002 修复：用 drain 替代 while remove(0)，避免 O(N²) 复杂度
+        let leading_sys_count = self
+            .messages
+            .iter()
+            .take_while(|m| m.role == "system")
+            .count();
+        if leading_sys_count > 0 {
+            self.messages.drain(..leading_sys_count);
+        }
+        while self.messages.last().is_some_and(|m| m.role == "system") {
+            self.messages.pop();
+        }
+
+        // C2: 移除上一轮注入的 few-shot 消息（通过 name == "fewshot" 标记识别），防止累积
+        self.messages
+            .retain(|m| m.name.as_deref() != Some("fewshot"));
+
+        // E3: 移除上一轮注入的 session-context 信封（通过内容精确识别），防止跨轮累积；
+        // 本轮会在 assembly 末尾注入 fresh 信封，旧信封历史中一般只保留在摘要里。
+        self.messages.retain(|m| match &m.content {
+            sinocode_models::types::MessageContent::Text(s) => {
+                !crate::session_context::is_content(s)
+            }
+            _ => true,
+        });
+
+        // 2. 记忆摘要（不注入动态系统段；改由 session-context 信封承载背景记忆，
+        //    使 per-turn 系统前缀保持字节稳定、信封块单独缓存对齐——对齐 Reasonix
+        //    `sessioncontext.Sections{BackgroundMemory}`）
+        let mut background_memory: String = String::new();
+        if let Some(ref memory) = self.memory {
+            let summary = memory.memory_summary().await;
+            if !summary.is_empty() {
+                background_memory = summary;
+            }
+        }
+
+        // 2.5 上下文记忆 Checkpoint 注入（对标 MiMo-Code 的 renderRebuildContext）
+        // 在上下文压缩后，将 checkpoint.md + MEMORY.md 注入系统提示，恢复关键信息
+        if let Some(ref cp_manager) = self.memory_checkpoint {
+            if let Some(rebuild_context) = cp_manager.build_rebuild_context() {
+                dynamic_parts.push(rebuild_context);
+                debug!("已注入上下文记忆 checkpoint");
+            }
+        }
+
+        // G5: Mission 系统提醒注入（借鉴 jcode mission active_system_reminder）
+        // 如果当前会话有活跃的 Mission，注入目标提醒让模型记得整体目标，
+        // 避免长任务中"忘记目标"陷入局部优化或偏离方向
+        if let Some(sid) = &self.session_id {
+            if let Some(reminder) = crate::mission::active_system_reminder(sid) {
+                dynamic_parts.push(reminder);
+                debug!("已注入 Mission 系统提醒: session={}", sid);
+            } else {
+                // R10-DEEP-009: mission 未创建或非活跃状态，记录原因便于调试
+                debug!(
+                    "Mission 系统提醒未注入: session={}, 原因: {}",
+                    sid,
+                    match crate::mission::get(sid) {
+                        None => "mission 未创建".to_string(),
+                        Some(m) => format!("mission 状态非活跃: {}", m.status),
+                    }
+                );
+            }
+        }
+
+        // 4. System-reminder 注入（借鉴 MiMo-Code：防止自主循环中的"乐观停止"）
+        // 在自主循环模式（max_iterations > 1）下每轮注入"继续工作"提醒。
+        // v1.0.388：iteration=0 不再注入。首轮还没有任何工具结果可"继续"，
+        // 系统提示词已明确要求使用工具完成任务；实测弱模型（agnes 会话）首轮
+        // 看到"第 1/N 轮"提醒后幻觉出自造的 <system-reminder>（"你的自主循环
+        // 即将耗尽…"）并直接空回复终止任务。从第 2 轮（iteration>=1）起注入。
+        // 移至 dynamic_parts，避免影响核心缓存前缀
+        if self.config.max_iterations > 1 && self.state.iteration > 0 {
+            let reminder =
+                build_autonomous_loop_reminder(self.state.iteration, self.config.max_iterations);
+            dynamic_parts.push(reminder);
+            debug!(
+                "已注入自主循环提醒（第 {}/{} 轮）",
+                self.state.iteration + 1,
+                self.config.max_iterations
+            );
+        }
+
+        // v1.0.331：宽泛可切分任务的并行派发提醒。放在 dynamic_parts 中逐轮重建，
+        // 不会累积；模型一旦成功派发并行子代理（parallel_dispatched）即停止注入。
+        // 两种触发：① 任务开头前 N 轮强提醒；② 已累计大量只读调用却仍未派发时补提醒
+        // （只靠 ① 不够——实测头几轮一过模型就退化成逐个文件顺序读）。
+        if should_inject_parallel_hint(
+            self.parallel_hint_applicable,
+            self.parallel_dispatched,
+            self.state.iteration,
+            self.readonly_calls_without_parallel,
+            self.parallel_hints_sent,
+        ) {
+            dynamic_parts.push(PARALLEL_SUBAGENT_HINT.to_string());
+            self.parallel_hints_sent += 1;
+            self.readonly_calls_without_parallel = 0;
+            debug!(
+                "已注入并行派发提醒（第 {} 次，轮次 {}，此前累计只读调用触发={}）",
+                self.parallel_hints_sent,
+                self.state.iteration + 1,
+                self.state.iteration >= PARALLEL_HINT_EARLY_ROUNDS as usize
+            );
+        }
+
+        // 构建最终消息列表
+        // R26-FIX: 上下文压缩后在 dynamic_parts 中注入指引，提示模型 few-shot 示例仅作
+        // 格式参考而非真实任务，避免模型将压缩后残留的 few-shot 误当作已完成任务。
+        if self.context.compaction_count() > 0 {
+            dynamic_parts.push(
+                "\n\n⚠️ 上下文已压缩：few-shot 教学示例（name=fewshot）仅用于格式参考，\
+                 不是真实用户任务。请以压缩摘要和最近真实对话为依据执行。"
+                    .to_string(),
+            );
+        }
+
+        let mut final_messages = Vec::new();
+
+        // 1a. 静态系统提示词（稳定前缀，参与缓存）
+        // 前置追加 host 生成的 session-context 权威指令（PolicyBlock，字节稳定），
+        // 声明运行态信封的语义，使逐轮系统前缀保持稳定以最大化前缀缓存命中。
+        if !static_system.is_empty() {
+            let content = format!(
+                "{}\n\n{}",
+                crate::session_context::policy_block(),
+                static_system
+            );
+            final_messages.push(ChatMessage::system(&content));
+        }
+
+        // 1b. 半动态系统中段（偶尔变化，独立缓存断点，紧随静态前缀）
+        if !semi_parts.is_empty() {
+            final_messages.push(ChatMessage::system(semi_parts.join("\n\n")));
+        }
+
+        // 1c. 动态系统后缀（随带变化，不参与前缀缓存，置于最末）
+        // 打 sinocode_dynamic 标记：provider 发送层会将其移出 system 前缀、
+        // 重定位到当轮最后一条 user 消息，避免逐轮变化的文本打断 tools/历史
+        // 的前缀缓存（Anthropic tools 断点与 OpenAI 系自动前缀缓存）。
+        if !dynamic_parts.is_empty() {
+            let mut dynamic_msg = ChatMessage::system(dynamic_parts.join("\n\n"));
+            dynamic_msg.name = Some(sinocode_models::types::DYNAMIC_SYSTEM_NAME.to_string());
+            final_messages.push(dynamic_msg);
+        }
+
+        // C2: 注入 few-shot 工具调用示例（对标 MiMo-Code 的 message-based few-shot）
+        // 始终注入 few-shot 示例以保持消息结构稳定（避免条件跳过导致 prefix cache 断裂）。
+        // 示例内容由 `build_few_shot_messages` 确定性生成，字节序列每轮不变。
+        // R26-FIX 关注点（压缩后模型误把 few-shot user 消息当真实任务）通过
+        // 下方 dynamic_parts 中注入的指引语解决，而非移除 few-shot 本身。
+        // v1.0.389：块内自带"内容为虚构演示、禁止执行/复述"的开场框架与内联标记
+        // （见 `context.rs::build_few_shot_messages`），
+        // 修复新会话（compaction_count=0，此前无任何说明）把示例问题当真实用户请求
+        // 继续作答、输出与示例假 tool_result 逐字吻合的无关内容。
+        let few_shot_messages = builder.build_few_shot_messages();
+        final_messages.extend(few_shot_messages);
+
+        // 3. 对话历史
+        // 3a. 先注入 session-context 信封（对齐 Reasonix `sessioncontext.Build`）：
+        //     host 生成的运行态快照（环境 + 工作区 + 背景记忆）封装成一条带 digest 的
+        //     user 消息，紧邻对话历史之前，作为独立缓存对齐的信封块；当记忆更新时仅
+        //     此块重排，系统前缀与工具列表继续命中缓存。Skills 目录已由系统前缀承载，
+        //     不在此重复注入，避免 token 三倍膨胀。
+        let env_display = format!(
+            "操作系统: {}\nShell 类型: {}\n会话开始日期: {}",
+            os_display,
+            shell_display,
+            self.session_created_at.format("%Y-%m-%d")
+        );
+        let snapshot = crate::session_context::build(crate::session_context::Sections {
+            environment: env_display,
+            workspace: project_root_escaped,
+            background_memory,
+            skills_catalog: String::new(),
+        });
+        if !snapshot.content.is_empty() {
+            debug!(
+                "注入 session-context 信封 (digest={})",
+                &snapshot.digest[..8]
+            );
+            final_messages.push(ChatMessage::user(&snapshot.content));
+        }
+
+        final_messages.extend(self.messages.clone());
+
+        // 用构建好的消息列表替换 self.messages，供后续推理使用
+        self.messages = final_messages;
+
+        // 提示缓存：检查系统提示词前缀是否命中缓存，命中时记录日志
+        if let Some(ref mut cache) = self.prompt_cache {
+            if cache.lookup(&self.messages).is_some() {
+                debug!("提示缓存命中，系统提示词前缀已缓存，可减少重复传输");
+            } else {
+                // 缓存未命中，将当前前缀插入缓存
+                cache.insert(&self.messages);
+                debug!("提示缓存未命中，已将系统提示词前缀插入缓存");
+            }
+        }
+
+        // Prompt 构建完成，推进到推理状态
+        self.handle_event(AgentEvent::PromptBuilt).await?;
+        Ok(())
+    }
+
+    /// 工具阶段被外层墙钟/取消强制中止（step_execute future 被 drop）后，
+    /// 为「已发 ToolCallStarted 但永远等不到 ToolCallFinished」的调用补发失败事件，
+    /// 避免前端工具卡片永久转圈。
+    ///
+    /// 判定依据：最后一条 assistant(tool_calls) 之后缺少对应 tool 结果消息的调用——
+    /// 它们正是被 drop 在执行中的调用（Skip 项不发 Started 但一定会写 tool_result，
+    /// 故不会误判）。仅当该 assistant 之后没有更新的 assistant 消息时才处理。
+    pub(super) async fn emit_dangling_tool_finished(&self, reason: &str) {
+        let Some(last_tc_idx) = self.messages.iter().rposition(|m| {
+            m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|t| !t.is_empty())
+        }) else {
+            return;
+        };
+        // 之后若已有新的 assistant 消息，说明那一轮早已完成，不属于本次中止现场
+        if self.messages[last_tc_idx + 1..]
+            .iter()
+            .any(|m| m.role == "assistant")
+        {
+            return;
+        }
+        let paired: std::collections::HashSet<&str> = self.messages[last_tc_idx + 1..]
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        let dangling: Vec<(String, String)> = self.messages[last_tc_idx]
+            .tool_calls
+            .as_ref()
+            .map(|tcs| {
+                tcs.iter()
+                    .filter(|tc| !paired.contains(tc.id.as_str()))
+                    .map(|tc| (tc.id.clone(), tc.function.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (call_id, tool_name) in dangling {
+            warn!(
+                "为被中止的工具调用补发 ToolCallFinished(success=false): {}",
+                call_id
+            );
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::ToolCallFinished {
+                    call_id,
+                    tool_name,
+                    success: false,
+                    duration_ms: 0,
+                    error_message: Some(reason.to_string()),
+                    recoverable: true,
+                })
+                .await;
+        }
+    }
+}

@@ -1,0 +1,976 @@
+// =============================================================================
+// 应用状态（AppState 定义、初始化与派生组件重建）
+// =============================================================================
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use tauri::Emitter;
+use tokio::sync::{mpsc, Mutex, RwLock};
+
+use sinocode_core::agent::{AgentStreamEvent, ApprovalDecision};
+use sinocode_core::agent_mode::ModeStateMachine;
+use sinocode_core::config::SinoCodeConfig;
+use sinocode_core::config_watcher::ConfigWatcher;
+use sinocode_core::persistent_memory::PersistentMemoryStore;
+use sinocode_core::session_store::{SessionStore, SessionStoreSearcher};
+use sinocode_core::subagent::SubagentManager;
+use sinocode_models::provider::{create_provider, ModelProvider, ProviderConfig};
+use sinocode_models::router::{ModelRouter, RouterConfig, AUTO_MODEL_SELECT};
+use sinocode_models::types::{ChatMessage as ModelChatMessage, EffortLevel};
+use sinocode_plugins::runtime::{PluginRuntime, PluginRuntimeSkillLoader};
+use sinocode_sandbox::config::SandboxConfig;
+use sinocode_sandbox::guard::SandboxGuard;
+use sinocode_tools::executor::ToolExecutor;
+use sinocode_tools::registry::ToolRegistry;
+use sinocode_tools::types::ToolContext;
+
+use crate::dto::{QueuedMessage, SkillSearchCache};
+use crate::{feishu, plugin_catalog};
+
+/// 应用全局状态
+///
+/// 持有所有核心引擎组件的引用，通过 Tauri 的 State 管理共享给 Commands。
+#[derive(Clone)]
+pub struct AppState {
+    /// 全局配置
+    pub config: Arc<RwLock<SinoCodeConfig>>,
+    /// 会话存储
+    pub session_store: Arc<SessionStore>,
+    /// 模型路由器
+    pub router: Arc<RwLock<ModelRouter>>,
+    /// 工具执行器
+    pub executor: Arc<ToolExecutor>,
+    /// 沙箱守卫
+    pub sandbox_guard: Arc<RwLock<SandboxGuard>>,
+    /// 插件运行时
+    pub plugin_runtime: Arc<RwLock<PluginRuntime>>,
+
+    // ── Agent 集成字段 ──
+    /// 当前会话的消息历史
+    pub current_messages: Arc<RwLock<Vec<ModelChatMessage>>>,
+    /// 当前会话 ID
+    pub current_session_id: Arc<RwLock<Option<String>>>,
+    /// 当前 Agent 运行期间收集的事件（供周期/停止时保存会话快照）
+    /// 由 send_message 写入，stop_inference 读取用于中断前保存进度
+    pub current_events: Arc<RwLock<Vec<AgentStreamEvent>>>,
+    /// R9-F11: 当前会话元数据（resume_session 时从 SessionData 同步）
+    pub current_session_meta: Arc<RwLock<Option<sinocode_core::session::SessionMeta>>>,
+    /// 当前运行的 Agent 任务句柄（用于取消）
+    pub agent_handle: Arc<RwLock<Option<tauri::async_runtime::JoinHandle<()>>>>,
+    /// 审批决定发送端
+    pub approval_tx: Arc<RwLock<Option<mpsc::Sender<ApprovalDecision>>>>,
+    /// ask_user 用户输入发送端（前端提交用户回答用）
+    pub user_input_tx: Arc<RwLock<Option<mpsc::Sender<String>>>>,
+    /// Agent 取消令牌（与 AgentLoop.cancellation_token 共享同一状态）
+    /// 在 send_message 中创建 agent 后 clone 存入此处，
+    /// cancel_chat 调用 token.cancel() 触发 WaitingApproval 优雅退出
+    pub cancel_token: Arc<RwLock<Option<tokio_util::sync::CancellationToken>>>,
+    /// 当前思考级别
+    pub effort_level: Arc<RwLock<EffortLevel>>,
+    /// MCP 客户端列表（共享，与 ToolExecutor/AgentLoop 共用同一 Arc）
+    /// 每个 McpClient 独立包装在 Arc<Mutex<>> 中，支持细粒度并发
+    pub mcp_clients: sinocode_tools::mcp::SharedMcpClients,
+    /// 用户 MCP 按需连接中枢：启用的 MCP 启动不拉起，首次工具调用冷启动，
+    /// 空闲超时（默认 300s，SINOCODE_MCP_IDLE_TIMEOUT_SECS 可覆盖）自动停用
+    pub lazy_mcp: Arc<sinocode_tools::lazy_user_mcp::LazyUserMcpHub>,
+    /// 子代理管理器（用于 task 工具、Review/Simplify 等子代理功能）
+    pub subagent_manager: Arc<RwLock<Option<Arc<SubagentManager>>>>,
+    /// Skill 搜索缓存（query → (timestamp, results)），TTL 5 分钟
+    pub(crate) skill_search_cache: SkillSearchCache,
+    /// 发送消息锁（防止并发 send_message 导致竞态条件）
+    pub send_lock: Arc<tokio::sync::Mutex<()>>,
+    /// E4: 待处理消息队列（FIFO）— 推理期间用户发送的消息会被排队，推理完成后自动处理
+    pub pending_messages: Arc<tokio::sync::Mutex<VecDeque<QueuedMessage>>>,
+    /// 检查点回调（跨会话共享，用于 DiffViewer 和回滚）
+    pub checkpoint_callback:
+        Arc<RwLock<Option<Arc<sinocode_core::checkpoint::CheckpointCallbackWrapper>>>>,
+    /// 项目根目录（用于检查点管理器初始化）
+    pub project_root: Arc<RwLock<String>>,
+    /// v1.0.370: 启动时命令行 --project-root 参数的值（如果有）
+    /// setup emit 和前端 useEffect 存在 race condition；
+    /// 前端 mount 后可主动 query 此字段作为兜底
+    /// 在 setup 钩子中由 run() 里解析到的 cli_project_root 写入
+    pub cli_pending_project_root: Arc<RwLock<Option<String>>>,
+    pub(crate) is_second_instance: bool,
+    // ── 借鉴 MiMo-Code 的新增模块 ──
+    /// 仪表盘 session 级增量缓存（用 metadata.updated_at 校验）
+    pub dashboard_session_cache: Arc<tokio::sync::Mutex<HashMap<String, DashboardSessionCache>>>,
+    /// 持久化记忆存储（SQLite FTS5 + Markdown 双层存储）
+    pub memory_store: Arc<RwLock<PersistentMemoryStore>>,
+    /// Agent 模式状态机（Build/Plan/Compose/Review/Debug）
+    pub mode_state: Arc<RwLock<ModeStateMachine>>,
+    /// R21-FIX-004: 当前会话 Agent 运行时迭代计数（用于保存到 session 以恢复状态栏 Iter）
+    pub current_iteration_count: Arc<RwLock<usize>>,
+    /// R21-FIX-001: 当前会话工具调用决策状态（call_id → "accepted"/"rejected"）
+    pub current_tool_call_decisions: Arc<RwLock<std::collections::HashMap<String, String>>>,
+    /// M14: 配置文件热重载监听器（持有 notify watcher，drop 即停止监听）
+    /// 通过 `Arc<Mutex<Option<ConfigWatcher>>>` 包装，便于在运行时替换或停止
+    pub config_watcher: Arc<std::sync::Mutex<Option<ConfigWatcher>>>,
+    /// G6: AppHandle 延迟注入槽位
+    /// AppState::new 在 tauri::Builder 构建之前执行（block_on），此时无法获取
+    /// AppHandle。通过此槽位在 tauri setup 钩子中延迟注入，使配置热重载任务
+    /// 可以 emit 事件到前端。
+    pub app_handle: Arc<std::sync::RwLock<Option<tauri::AppHandle>>>,
+
+    /// 配置保存串行化互斥锁
+    ///
+    /// 前端「保存模型」时通过 Promise.allSettled 并发发出多个 set_config 命令，
+    /// 每个命令都会写入同一个临时文件 config.toml.tmp 再改名。Windows 下并发
+    /// 写同一临时文件会导致后续 rename 找不到源文件而保存失败。此锁串行化
+    /// 「读-改-写-保存」流程，保证配置文件不被并发写坏。
+    pub config_save_mutex: Arc<tokio::sync::Mutex<()>>,
+    /// R21: HTML 文件预览临时 http 服务器句柄（关闭预览时 abort，切换/关 tab 时清理）
+    pub(crate) preview_server: Arc<tokio::sync::Mutex<Option<PreviewServerHandle>>>,
+    /// 当前会话的上下文快照（用于持久化）
+    ///
+    /// 在 AgentLoop 运行期间创建并保存，用于在关闭软件时保存上下文状态，
+    /// 当软件重新打开时读取并恢复上下文状态，确保上下文压缩信息不会丢失。
+    pub context_snapshot: Arc<RwLock<Option<sinocode_core::context::ContextSnapshot>>>,
+    pub feishu_bridge: Arc<feishu::FeishuBridge>,
+
+    /// 当前会话的插件按需 MCP 连接中枢（切换会话时旧 Hub 被 deactivate）
+    pub on_demand_session: plugin_catalog::OnDemandSession,
+    /// 最近一次调和得到的按需 MCP 表（包名 → 服务器）
+    pub on_demand_table: Arc<RwLock<plugin_catalog::OnDemandTable>>,
+}
+
+// =============================================================================
+// Dashboard session 级增量缓存（v1.0.310）
+// =============================================================================
+
+/// 单个 session 的仪表盘派生数据缓存
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct DashboardSessionCache {
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub tokens: (u64, u64),
+    pub tool_usage: HashMap<String, u64>,
+    pub tool_activities: Vec<(String, String, chrono::DateTime<chrono::Utc>)>,
+    pub response_total_ms: f64,
+    pub response_count: u64,
+    /// 推理时段的输出 token 合计（仅统计有 start/complete 完整时长的推理），
+    /// 用于计算输出速度 TPS = output_tokens / (推理总时长秒)。
+    #[serde(default)]
+    pub response_output_tokens: u64,
+}
+
+/// R21: HTML 预览临时 http 服务器句柄
+///
+/// 仅绑定 127.0.0.1 随机端口，服务该 HTML 文件所在目录（使相对引用的 CSS/JS/图片
+/// 可再生），并在关闭预览时 abort 底层的 tokio 任务以释放端口。
+pub(crate) struct PreviewServerHandle {
+    /// 服务器运行任务（abort 即停止）
+    pub(crate) task: tauri::async_runtime::JoinHandle<()>,
+}
+
+/// 根据沙箱网络/严格模式配置与项目根目录构建沙箱配置
+///
+/// 打开或恢复项目目录后，将项目根目录加入 `allowed_paths`，使项目内文件操作自动放行
+/// （类似 VS Code 信任当前文件夹）。未设置项目根目录时回退到默认的 `.`。
+pub(crate) fn build_sandbox_config(
+    network_enabled: bool,
+    strict_mode: bool,
+    project_root: &str,
+) -> SandboxConfig {
+    let mut base = SandboxConfig {
+        network_enabled,
+        strict_mode,
+        allowed_paths: vec![std::path::PathBuf::from(".")],
+        ..Default::default()
+    };
+    if !project_root.is_empty() && project_root != "." {
+        base.allowed_paths = vec![std::path::PathBuf::from(project_root)];
+    }
+    base
+}
+
+impl AppState {
+    /// 初始化应用状态
+    ///
+    /// 加载配置、创建各核心组件。如果部分组件初始化失败，
+    /// 使用降级方案（空实例）确保应用可以启动。
+    pub async fn new(is_second_instance: bool) -> Result<Self, String> {
+        // 加载配置
+        let mut config = SinoCodeConfig::load();
+        // 第二个窗口实例：不恢复上一个窗口正在使用的项目，显示空项目状态
+        // v1.0.368 加固：不用 "."（可能是 C:\ 或含巨型 target 目录的项目根），
+        // 用系统临时目录确保 PluginRuntime::new 不会递归扫描大目录导致栈溢出 / OOM
+        let working_dir: String = if is_second_instance {
+            config.general.project_root = None;
+            let temp = std::env::temp_dir().join("sinocode_second_instance");
+            // 确保目录存在——PluginRuntime::new 需要它（虽内部会 gracefully fallback，
+            // 但提前创建能避免多余的 "目录不存在" warn 日志）
+            let _ = std::fs::create_dir_all(&temp);
+            temp.to_string_lossy().to_string()
+        } else {
+            config
+                .general
+                .project_root
+                .clone()
+                .unwrap_or_else(|| ".".to_string())
+        };
+
+        // 创建模型路由器（空，后续通过 rebuild_router 填充）
+        // 遗留代码仅注册 openai/custom 类型，已移除；rebuild_router 支持全量提供商类型
+        let router = ModelRouter::new();
+
+        // 创建插件运行时（需在 ToolContext 之前创建，以便注入 skill_loader）
+        let project_root = std::path::PathBuf::from(&working_dir);
+        // 项目内旧版 .cncoder/ 目录（含 CNCODER.md）一次性改名
+        sinocode_core::legacy_compat::migrate_legacy_project_dir(&project_root);
+        let plugin_runtime = PluginRuntime::new(project_root).await.unwrap_or_else(|e| {
+            tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
+            PluginRuntime::empty(std::path::PathBuf::from(&working_dir))
+        });
+        let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
+
+        // 创建工具执行器（注入 skill_loader，使 read_file 的 skill:// URI 与
+        // Skill 元数据提示可用）
+        let registry = Arc::new(ToolRegistry::default());
+
+        // v1.0.405：按需注册会话历史工具。GUI 入口下方会注入
+        // SessionStoreSearcher（session_history_searcher: Some），
+        // list_sessions / read_session_history 在 GUI 中真实可用，故在此注册；
+        // CLI/server/headless 入口未接线（searcher=None，调用必败），不注册。
+        if let Err(e) = registry.register_session_tools() {
+            tracing::warn!("会话历史工具注册失败: {}", e);
+        }
+
+        // 注册运行时宿主扩展声明的自定义工具（差距 F：registerTool 落地）
+        let extension_tools = plugin_runtime.read().await.extension_tools();
+        if !extension_tools.is_empty() {
+            if let Err(e) = registry.register_custom_tools(&extension_tools) {
+                tracing::warn!("注册宿主扩展自定义工具失败: {}", e);
+            } else {
+                tracing::info!("已注册 {} 个宿主扩展自定义工具", extension_tools.len());
+            }
+        }
+
+        // 提前创建 SessionStore：ToolContext 需注入 SessionStoreSearcher
+        let session_store_raw = SessionStore::default_path().unwrap_or_else(|e| {
+            tracing::error!("默认会话存储初始化失败，降级到系统临时目录: {}", e);
+            let fallback_dir = std::env::temp_dir().join("sinocode_sessions_fallback");
+            SessionStore::new(fallback_dir)
+        });
+        let session_store = Arc::new(session_store_raw);
+
+        // 创建会话历史检索器，注入 ToolContext
+        let history_searcher = Arc::new(SessionStoreSearcher::new(session_store.clone()));
+
+        let tool_context = ToolContext {
+            working_dir: working_dir.clone(),
+            plan_mode: Arc::new(std::sync::RwLock::new(false)),
+            skip_approval: false,
+            permission_mode: Arc::new(std::sync::RwLock::new(config.agent.permission_mode.clone())),
+            timeout_ms: 30_000,
+            max_file_read_size: 10 * 1024 * 1024,
+            command_timeout_secs: 120,
+            command_idle_timeout_secs: Arc::new(std::sync::RwLock::new(
+                config.agent.command_idle_timeout_secs,
+            )),
+            os_sandbox_config: None,
+            checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
+            session_history_searcher: Some(history_searcher),
+            skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(
+                plugin_runtime.clone(),
+            ))),
+            output_callback: Arc::new(std::sync::RwLock::new(None)),
+            allowed_commands: if config.general.allowed_commands.is_empty() {
+                None
+            } else {
+                Some(config.general.allowed_commands.clone())
+            },
+            allowed_commands_override: Arc::new(std::sync::RwLock::new(None)),
+            session_allowed_commands: Arc::new(std::sync::RwLock::new(
+                std::collections::HashSet::new(),
+            )),
+            tool_timeouts: Default::default(),
+            permission_rules: Default::default(),
+            protected_files: Default::default(),
+            runtime_overrides: Default::default(),
+            // v1.0.437：路径白名单（用户逐条确认，默认空）
+            path_allowlist: Default::default(),
+            // v1.0.437：调用方工具白名单（子代理隔离用，默认不限制）
+            caller_tool_allowlist: Default::default(),
+            current_tool_name: Default::default(),
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            stdin_request_tx: None,
+            file_fingerprints: Default::default(),
+        };
+
+        // 创建共享的 MCP 客户端列表（与 ToolExecutor/AgentLoop 共用同一 Arc）
+        let mcp_clients: sinocode_tools::mcp::SharedMcpClients = Arc::new(Mutex::new(Vec::new()));
+
+        let mut executor = ToolExecutor::new_with_policy(
+            registry,
+            tool_context,
+            if config.agent.strict_tool_param_validation {
+                sinocode_tools::validation::AdditionalPropertiesPolicy::Strict
+            } else {
+                sinocode_tools::validation::AdditionalPropertiesPolicy::Lenient
+            },
+        );
+        // R13-DEP-009：应用入口显式开启 script store 的跨进程持久化。
+        // 库层 `ToolExecutor::new` 有 100+ 调用点（含全部单元测试），
+        // 默认落盘会污染开发者真实数据，故必须由应用层决定。
+        executor.enable_script_store_persistence();
+        let executor = Arc::new(executor);
+        // set_mcp_clients 使用 &self（内部可变性），无需 Arc::get_mut
+        executor.set_mcp_clients(mcp_clients.clone());
+
+        // 用户 MCP 按需中枢：启动不连接，首次调用冷启动，空闲自动停用。
+        // 超时默认 300s，可用环境变量 SINOCODE_MCP_IDLE_TIMEOUT_SECS 覆盖（60..=3600）。
+        let idle_timeout = std::env::var("SINOCODE_MCP_IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(std::time::Duration::from_secs)
+            .unwrap_or_else(|| std::time::Duration::from_secs(300));
+        let idle_timeout = idle_timeout.clamp(
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(3600),
+        );
+        let lazy_mcp = sinocode_tools::lazy_user_mcp::LazyUserMcpHub::new(idle_timeout);
+        executor.set_lazy_user_mcp_hub(lazy_mcp.clone());
+
+        // 创建子代理管理器（需要 provider 和 executor）
+        // 如果没有配置 provider，则 subagent_manager 为 None，task 工具将不可用
+        let subagent_manager: Option<Arc<SubagentManager>> = {
+            let default_provider_name = router.default_provider_name();
+            if let Some(name) = default_provider_name {
+                if let Some(provider) = router.get_provider(name) {
+                    let manager = SubagentManager::new(provider.clone(), executor.clone());
+                    tracing::info!("子代理管理器已初始化（provider: {}）", name);
+                    Some(Arc::new(manager))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        // v1.0.405：run_subagents_parallel 按需注册——仅在 SubagentManager
+        // 已创建（默认 provider 已配置）时注册。未接线时 tools crate 内只有
+        // "子代理管理器未初始化"的失败存根，注册即必败，故不注册。
+        // registry 已移入 executor，经 executor.registry() 共享访问。
+        if subagent_manager.is_some() {
+            if let Err(e) = executor.registry().register_subagent_tools() {
+                tracing::warn!("子代理工具注册失败: {}", e);
+            }
+        }
+
+        // 创建会话存储
+        //
+        // 创建沙箱守卫
+        // 启动时若已配置项目根目录，将其加入 allowed_paths，授予默认沙箱权限
+        let startup_root = config.general.project_root.clone().unwrap_or_default();
+        let sandbox_config = build_sandbox_config(
+            config.sandbox.network_enabled,
+            config.sandbox.strict_mode,
+            &startup_root,
+        );
+        let mut sandbox_guard = SandboxGuard::new(sandbox_config);
+        // 加载持久化审批规则（`~/.sinocode/approval_rules.json`），使"始终允许"的命令重启后仍生效
+        sandbox_guard
+            .permissions_mut()
+            .load_persistent_rules(&startup_root);
+
+        // 初始化持久化记忆存储（SQLite FTS5 + Markdown 双层存储）
+        // 存储路径：<project_root>/.sinocode/memory/
+        //
+        // Bug Critical 修复：原先降级失败时使用 `.expect()` 直接 panic，
+        // 会让 GUI 启动崩溃。改为继续降级到完全内存的空存储。
+        let memory_store = {
+            let memory_dir = std::path::PathBuf::from(&working_dir)
+                .join(".sinocode")
+                .join("memory");
+            PersistentMemoryStore::open(&memory_dir).unwrap_or_else(|e| {
+                tracing::warn!("持久化记忆存储初始化失败，使用降级方案（临时目录）: {}", e);
+                let fallback_dir = std::env::temp_dir().join("sinocode_memory");
+                PersistentMemoryStore::open(&fallback_dir).unwrap_or_else(|e2| {
+                    tracing::error!("降级记忆存储初始化也失败，使用空存储: {}", e2);
+                    // 兜底：使用一个保证存在的临时目录（每次启动新建）
+                    let last_resort = std::env::temp_dir()
+                        .join(format!("sinocode_memory_{}", std::process::id()));
+                    PersistentMemoryStore::open(&last_resort).unwrap_or_else(|e3| {
+                        tracing::error!("记忆存储完全初始化失败，最终降级为内存空实例: {}", e3);
+                        // R15-F3: open_in_memory 返回 Result。
+                        // 若内存 SQLite 也失败，说明 SQLite 库本身损坏，整个应用无法运行。
+                        PersistentMemoryStore::open_in_memory().unwrap_or_else(|e4| {
+                            panic!(
+                                "SQLite 内存数据库初始化失败，应用无法继续运行: {} | 原始错误: {}",
+                                e4, e3
+                            )
+                        })
+                    })
+                })
+            })
+        };
+
+        // 初始化 Agent 模式状态机（默认 Build 模式）
+        let mode_state = ModeStateMachine::new();
+
+        // R21-FIX-004/001: 初始化运行时迭代计数和工具决策状态
+        let current_iteration_count = Arc::new(RwLock::new(0usize));
+        let current_tool_call_decisions = Arc::new(RwLock::new(std::collections::HashMap::<
+            String,
+            String,
+        >::new()));
+
+        // 借鉴 jcode `prune_old_backups`：启动时后台清理过期 .bak 备份（保留 30 天）
+        session_store.spawn_backup_prune_task(30);
+
+        // v1.0.410 修复：状态栏思考级别必须从配置初始化。
+        // 旧实现硬编码 Medium，且每次发消息无条件 set_effort_level 覆盖 agent，
+        // 导致设置页关闭扩展思考/修改深度后下一轮被重置为 enabled+Medium。
+        let initial_effort = if config.agent.extended_thinking.enabled {
+            config.agent.extended_thinking.effort_level.clone()
+        } else {
+            EffortLevel::None
+        };
+
+        let app_state = Self {
+            config: Arc::new(RwLock::new(config)),
+            session_store,
+            router: Arc::new(RwLock::new(router)),
+            executor,
+            sandbox_guard: Arc::new(RwLock::new(sandbox_guard)),
+            plugin_runtime,
+            // Agent 集成字段
+            current_messages: Arc::new(RwLock::new(Vec::new())),
+            current_session_id: Arc::new(RwLock::new(None)),
+            current_events: Arc::new(RwLock::new(Vec::new())),
+            current_session_meta: Arc::new(RwLock::new(None)),
+            agent_handle: Arc::new(RwLock::new(None)),
+            approval_tx: Arc::new(RwLock::new(None)),
+            user_input_tx: Arc::new(RwLock::new(None)),
+            cancel_token: Arc::new(RwLock::new(None)),
+            effort_level: Arc::new(RwLock::new(initial_effort)),
+            mcp_clients,
+            lazy_mcp,
+            subagent_manager: Arc::new(RwLock::new(subagent_manager)),
+            skill_search_cache: Arc::new(RwLock::new(HashMap::new())),
+            send_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pending_messages: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
+            checkpoint_callback: Arc::new(RwLock::new(None)),
+            project_root: Arc::new(RwLock::new(".".to_string())),
+            cli_pending_project_root: Arc::new(RwLock::new(None)),
+            is_second_instance,
+            // 借鉴 MiMo-Code 的新增模块
+            memory_store: Arc::new(RwLock::new(memory_store)),
+            mode_state: Arc::new(RwLock::new(mode_state)),
+            current_iteration_count,
+            current_tool_call_decisions,
+            config_watcher: Arc::new(std::sync::Mutex::new(None)),
+            config_save_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            app_handle: Arc::new(std::sync::RwLock::new(None)),
+
+            preview_server: Arc::new(tokio::sync::Mutex::new(None)),
+            context_snapshot: Arc::new(RwLock::new(None)),
+            feishu_bridge: Arc::new(feishu::FeishuBridge::new()),
+            on_demand_session: Arc::new(RwLock::new(None)),
+            on_demand_table: Arc::new(RwLock::new(HashMap::new())),
+            dashboard_session_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+
+        // 启动时重建路由器，注册所有已配置的提供商（支持全量提供商类型）
+        // 此前遗留代码仅注册 openai/custom，导致重启后 deepseek/anthropic 等提供商丢失
+        app_state.rebuild_router().await;
+
+        // ── M14: 启动配置文件热重载监听 ──
+        // 监听 config.toml 变更，自动重载 config 并调用 rebuild_router 重建派生组件
+        app_state.start_config_watcher();
+
+        Ok(app_state)
+    }
+
+    /// M14: 启动配置文件热重载监听
+    ///
+    /// 监听 config.toml 变更，自动重载并调用 `rebuild_router()` 重建派生组件。
+    /// 如果找不到配置文件，跳过监听（不影响应用启动）。
+    fn start_config_watcher(&self) {
+        let config_path = match SinoCodeConfig::find_config_file() {
+            Some(path) => path,
+            None => {
+                tracing::info!("未找到配置文件，GUI 配置热重载未启用");
+                return;
+            }
+        };
+
+        let initial_config = self
+            .config
+            .try_read()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        let (watcher, mut rx) = ConfigWatcher::start(config_path.clone(), initial_config);
+
+        // 将 watcher 存入 AppState 字段，确保存活到应用退出
+        {
+            // poisoning 恢复：若另一线程 panic 毒化 Mutex，仍取出 guard 继续执行
+            // （GUI 启动期间不应因单点 panic 级联崩溃整个进程）
+            let mut slot = self
+                .config_watcher
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = Some(watcher);
+        }
+
+        let app_state = self.clone();
+        // R16-DEEP-035: 统一使用 tauri::async_runtime::spawn
+        tauri::async_runtime::spawn(async move {
+            tracing::debug!("GUI 配置热重载任务已启动，监听: {:?}", config_path);
+            while rx.changed().await.is_ok() {
+                let new_config = rx.borrow().clone();
+                tracing::info!("GUI 收到配置热重载通知");
+
+                // 1. 更新 config
+                {
+                    let mut cfg = app_state.config.write().await;
+                    *cfg = new_config.clone();
+                }
+
+                // 2. 重建 router（rebuild_router 内部会重建 SubagentManager）
+                app_state.rebuild_router().await;
+                tracing::info!("GUI 配置热重载：router 已重建");
+
+                // 3. M14 加固：重建 sandbox_guard
+                // 此前遗漏此步骤，导致用户修改 sandbox.network_enabled / sandbox.strict_mode
+                // 后 GUI 的 sandbox_guard 仍是旧配置，热重载对沙箱行为无效。
+                // 与 server main.rs 的 reload 逻辑对齐。
+                // 同时将项目根目录纳入 allowed_paths，授予默认沙箱权限。
+                let reload_root = new_config.general.project_root.clone().unwrap_or_default();
+                let new_sandbox_config = build_sandbox_config(
+                    new_config.sandbox.network_enabled,
+                    new_config.sandbox.strict_mode,
+                    &reload_root,
+                );
+                {
+                    let mut guard = app_state.sandbox_guard.write().await;
+                    // 审计日志：替换守卫会连同旧 logger 的待写队列一起丢弃，先落盘。
+                    if let Err(e) = guard.flush_audit().await {
+                        tracing::warn!("GUI 配置热重载：旧沙箱审计日志落盘失败: {}", e);
+                    }
+                    *guard = SandboxGuard::new(new_sandbox_config);
+                    guard.permissions_mut().load_persistent_rules(&reload_root);
+                    tracing::info!("GUI 配置热重载：sandbox_guard 已重建");
+                }
+
+                // 4. G5 加固：同步 ToolContext.permission_mode 到 executor
+                // start_config_watcher 此前完全不更新 executor.context，导致
+                // 用户外部编辑 config.toml 修改 agent.permission_mode 后，
+                // 热重载虽重建了 config/router/sandbox_guard，但 executor 仍使用旧
+                // permission_mode，工具调用权限判定与配置不一致。
+                // 与 set_config 命令（lib.rs:4383）的同步逻辑保持一致。
+                {
+                    let new_mode = new_config.agent.permission_mode.clone();
+                    let mut mode_guard = app_state
+                        .executor
+                        .context()
+                        .permission_mode
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *mode_guard != new_mode {
+                        *mode_guard = new_mode;
+                        tracing::info!("GUI 配置热重载：executor.permission_mode 已同步");
+                    }
+                }
+
+                // 4.1 v1.0.410：同步 allowed_commands 白名单到执行器热更句柄
+                // （外部编辑 config.toml 场景；空列表与 None 均表示不限制）
+                {
+                    let cmds = if new_config.general.allowed_commands.is_empty() {
+                        None
+                    } else {
+                        Some(new_config.general.allowed_commands.clone())
+                    };
+                    match app_state
+                        .executor
+                        .allowed_commands_override_handle()
+                        .write()
+                    {
+                        Ok(mut g) => *g = cmds,
+                        Err(e) => *e.into_inner() = cmds,
+                    }
+                    tracing::info!("GUI 配置热重载：executor.allowed_commands 已同步");
+                }
+
+                // 5. 飞书桥热重载：reload_config 此前仅在应用启动时被调
+                //     （L11303 auto-init on app start），用户改完 feishu_enabled /
+                //     app_id / app_secret 后保存到 config.toml → ConfigWatcher 触发
+                //     热重载，但 router/sandbox 都重载了，唯独 feishu bridge 没重载，
+                //     导致必须重启应用才能让新配置生效。补上这步后，用户改完启用
+                //     开关或凭证即可实时生效（停旧 WS、重建 client、启新 WS）。
+                {
+                    let fc = feishu::FeishuConfig {
+                        enabled: new_config.general.feishu_enabled,
+                        app_id: new_config.general.feishu_app_id.clone(),
+                        app_secret: new_config.general.feishu_app_secret.clone(),
+                        target_open_id: new_config.general.feishu_target_open_id.clone(),
+                        timeout_minutes: new_config.general.feishu_timeout_minutes,
+                    };
+                    let bridge = app_state.feishu_bridge.clone();
+                    tokio::spawn(async move {
+                        bridge.reload_config(fc).await;
+                    });
+                    tracing::info!("GUI 配置热重载：feishu_bridge 已 reload_config");
+                }
+
+                // 6. G6 加固：通知前端配置已重载
+                // 此前前端仅靠 Settings.tsx 派发的 DOM CustomEvent "config-changed"
+                // 感知设置面板内的修改，无法感知外部编辑 config.toml 触发的热重载。
+                // 通过 tauri 事件桥接：前端 useConfigReload hook 监听此事件，
+                // 派发与 Settings.tsx 相同的 "config-changed" DOM CustomEvent，
+                // 使所有监听该事件的组件（如 ChatPanel）统一刷新状态。
+                if let Ok(handle_guard) = app_state.app_handle.read() {
+                    if let Some(handle) = handle_guard.as_ref() {
+                        let _ = handle.emit("config-reloaded", ());
+                        tracing::debug!("GUI 配置热重载：已通知前端（config-reloaded）");
+                    }
+                }
+            }
+            tracing::debug!("GUI 配置热重载任务退出");
+        });
+    }
+
+    /// G4: 停止配置文件热重载监听
+    ///
+    /// 将 ConfigWatcher slot 置为 None，触发级联 Drop：
+    /// - ConfigWatcher 内部 notify watcher 被释放，停止监听文件变更
+    /// - watcher 持有的 event_tx 被释放，rx.changed() 返回 Err 退出循环
+    /// - reload 任务持有的 app_state Arc 引用计数减 1，避免"任务保留循环"
+    ///
+    /// 必须在窗口关闭时调用，否则 reload 任务会一直持有 Arc<AppState>，
+    /// 导致 AppState 无法被释放（虽非经典 Arc 循环，但无法主动释放）。
+    pub fn stop_config_watcher(&self) {
+        // poisoning 恢复：即使先前某线程 panic 毒化 Mutex，仍允许取出 guard 停止 watcher
+        let mut slot = self
+            .config_watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            *slot = None;
+            tracing::info!("GUI 配置文件热重载监听已停止");
+        }
+    }
+
+    /// G6: 注入 AppHandle
+    ///
+    /// 在 tauri setup 钩子中调用，使配置热重载任务可以 emit 事件到前端。
+    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
+        // poisoning 恢复：RwLock 写锁毒化时仍允许注入 AppHandle
+        let mut guard = self.app_handle.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(handle);
+        tracing::debug!("GUI AppHandle 已注入 AppState");
+    }
+
+    /// 从路由器获取默认提供商
+    pub(crate) async fn get_default_provider(&self) -> Option<Arc<dyn ModelProvider>> {
+        let router = self.router.read().await;
+        let provider_name = router.default_provider_name()?;
+        router.get_provider(provider_name).cloned()
+    }
+
+    /// 根据名称推断提供商类型
+    ///
+    /// 将 UI 中的下拉值（如 custom_openai / lmstudio）映射到内部 provider_type。
+    pub(crate) fn provider_type_for_name(name: &str) -> String {
+        match name.to_lowercase().as_str() {
+            "openai" | "anthropic" | "deepseek" | "qwen" | "zhipu" | "wenxin" | "ollama"
+            | "openrouter" | "groq" | "mistral" | "together" | "fireworks" | "cohere"
+            | "moonshot" | "minimax" | "baichuan" | "stepfun" | "mimo" | "vllm" => {
+                name.to_lowercase()
+            }
+            "lmstudio" | "custom_openai" | "custom" => "openai".to_string(),
+            "custom_anthropic" => "anthropic".to_string(),
+            other => other.to_lowercase(),
+        }
+    }
+
+    /// 根据提供商类型与模型创建 ProviderConfig
+    ///
+    /// 返回 None 表示暂不支持的类型。api_key / secret_key 缺失时使用空字符串兜底，
+    /// 由具体提供商在请求时返回认证错误，避免配置阶段直接失败。
+    ///
+    /// `custom_models` 为用户自定义的模型列表。只要非空就覆盖提供商默认模型列表，
+    /// 用于自定义 OpenAI 格式提供商场景。
+    pub(crate) fn build_provider_config(
+        provider_type: &str,
+        model: &str,
+        api_key: Option<String>,
+        secret_key: Option<String>,
+        custom_models: &[String],
+    ) -> Option<ProviderConfig> {
+        let api_key = api_key.unwrap_or_default();
+        let secret_key = secret_key.unwrap_or_default();
+        let mut config = match provider_type.to_lowercase().as_str() {
+            // v1.0.284 修复：自定义 OpenAI 兼容提供商（provider_type 为 custom/custom_openai/lmstudio）
+            // 在编辑保存后仍能按 OpenAI 兼容协议路由，避免此前"编辑后提供商失效"的问题。
+            "openai" | "mimo" | "custom" | "custom_openai" | "lmstudio" => {
+                ProviderConfig::openai(api_key)
+            }
+            "anthropic" => ProviderConfig::anthropic(api_key),
+            "deepseek" => ProviderConfig::deepseek(api_key),
+            "qwen" => ProviderConfig::qwen(api_key),
+            "zhipu" => ProviderConfig::zhipu(api_key),
+            "wenxin" => ProviderConfig::wenxin(api_key, secret_key),
+            "ollama" => ProviderConfig::ollama(model),
+            "openrouter" => ProviderConfig::openrouter(api_key),
+            "groq" => ProviderConfig::groq(api_key),
+            "mistral" => ProviderConfig::mistral(api_key),
+            "together" => ProviderConfig::together(api_key),
+            "fireworks" => ProviderConfig::fireworks(api_key),
+            "cohere" => ProviderConfig::cohere(api_key),
+            "moonshot" => ProviderConfig::moonshot(api_key),
+            "minimax" => ProviderConfig::minimax(api_key),
+            "baichuan" => ProviderConfig::baichuan(api_key),
+            "stepfun" => ProviderConfig::stepfun(api_key),
+            "vllm" => ProviderConfig::vllm(model),
+            _ => return None,
+        };
+        // 用户自定义模型列表：只要非空就覆盖默认模型列表。
+        // 这样可以确保 OpenAI 兼容提供商（如 mimo、Ecloud 等自定义 OpenAI 提供商）
+        // 不会显示 GPT 等国际模型。只有当用户没有配置 available_models 时，
+        // 才使用提供商类型的默认模型列表。
+        if !custom_models.is_empty() {
+            config.available_models = custom_models.to_vec();
+        }
+        config.default_model = model.to_string();
+        Some(config)
+    }
+
+    /// 根据当前配置重建模型路由器和子代理管理器
+    ///
+    /// 在 default_provider / api_key / base_url 等模型相关配置变更后调用，
+    /// 使新配置无需重启应用即可生效。
+    pub(crate) async fn rebuild_router(&self) {
+        let config = self.config.read().await;
+        let mut router = ModelRouter::new();
+
+        // 收集所有需要注册的提供商条目（来自 providers 列表 + default_provider 兜底）
+        struct ProviderEntryInfo {
+            name: String,
+            provider_type: String,
+            model: String,
+            base_url: Option<String>,
+            available_models: Vec<String>,
+        }
+        let mut entries: Vec<ProviderEntryInfo> = config
+            .general
+            .providers
+            .iter()
+            .map(|e| {
+                // 清洗可能被污染的模型字段（历史版本曾把 __sinocode_auto__ 误写入 model/available_models）：
+                // - model 若为 __sinocode_auto__ 或为空，回退到第一个可用模型
+                // - available_models 中过滤掉 __sinocode_auto__ 内部标记
+                let available_models: Vec<String> = e
+                    .available_models
+                    .iter()
+                    .filter(|m| m.as_str() != AUTO_MODEL_SELECT)
+                    .cloned()
+                    .collect();
+                let model = if e.model == AUTO_MODEL_SELECT || e.model.is_empty() {
+                    available_models.first().cloned().unwrap_or_default()
+                } else {
+                    e.model.clone()
+                };
+                ProviderEntryInfo {
+                    name: e.name.clone(),
+                    provider_type: e.provider_type.clone(),
+                    model,
+                    base_url: e.base_url.clone(),
+                    available_models,
+                }
+            })
+            .collect();
+        let default_provider = config.general.default_provider.clone();
+        if !default_provider.is_empty()
+            && !entries
+                .iter()
+                .any(|e| e.name.to_lowercase() == default_provider.to_lowercase())
+        {
+            // 兜底条目同样要避免使用 __sinocode_auto__ 内部标记作为模型名
+            let fallback_model = if config.general.default_model == AUTO_MODEL_SELECT {
+                String::new()
+            } else {
+                config.general.default_model.clone()
+            };
+            entries.push(ProviderEntryInfo {
+                name: default_provider.clone(),
+                provider_type: Self::provider_type_for_name(&default_provider),
+                model: fallback_model,
+                base_url: None,
+                available_models: Vec::new(),
+            });
+        }
+
+        // 默认提供商的 model 若为空（被 __sinocode_auto__ 污染且无可用模型列表），
+        // 回退到用户配置的简单/复杂任务模型，避免路由器中的默认模型为空字符串导致请求失败。
+        if let Some(entry) = entries.iter_mut().find(|e| e.name == default_provider) {
+            if entry.model.is_empty() {
+                if !config.general.simple_model.is_empty()
+                    && config.general.simple_model != AUTO_MODEL_SELECT
+                {
+                    entry.model = config.general.simple_model.clone();
+                } else if !config.general.complex_model.is_empty()
+                    && config.general.complex_model != AUTO_MODEL_SELECT
+                {
+                    entry.model = config.general.complex_model.clone();
+                }
+            }
+        }
+
+        for entry in entries {
+            let ProviderEntryInfo {
+                name,
+                provider_type,
+                model,
+                base_url,
+                available_models,
+            } = entry;
+            let api_key = config.get_api_key(&name);
+            let secret_key = config.api_keys.get(&format!("{}_secret", name)).cloned();
+            let Some(mut provider_config) = Self::build_provider_config(
+                &provider_type,
+                &model,
+                api_key,
+                secret_key,
+                &available_models,
+            ) else {
+                continue;
+            };
+            if let Some(url) = base_url {
+                provider_config.base_url = url;
+            }
+
+            match create_provider(provider_config) {
+                Ok(provider) => {
+                    let route_config = match provider_type.as_str() {
+                        "anthropic" => Some(RouterConfig::anthropic()),
+                        _ => None,
+                    };
+                    router.add_provider(&name, provider, route_config);
+                    tracing::info!(
+                        "已注册提供商: {} (类型: {}, 模型: {})",
+                        name,
+                        provider_type,
+                        model
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!("重建路由器时注册提供商 {} 失败: {}", name, e);
+                }
+            }
+        }
+
+        // 根据已注册提供商的实际模型设置 RouterConfig
+        // 避免使用 RouterConfig::default() 中硬编码的 gpt-5-mini 等模型
+        // （这些模型在 deepseek/qwen 等国内提供商中不存在，会导致自动路由失败）
+        {
+            // 用户配置的 simple_model / complex_model 始终生效（即使默认提供商模型列表为空），
+            // 避免因 available_models 为空而跳过整段逻辑、回退到空的默认 RouterConfig。
+            let mut auto_simple = config.general.simple_model.clone();
+            let mut auto_complex = config.general.complex_model.clone();
+
+            let default_name = router.default_provider_name().map(|s| s.to_string());
+            if let Some(ref name) = default_name {
+                if let Some(p) = router.get_provider(name) {
+                    let models = &p.config().available_models;
+                    if !models.is_empty() {
+                        let primary = models[0].clone();
+                        // 仅当用户未显式配置时才自动检测：
+                        // - simple 优先选择带有 "flash" / "mini" / "turbo" / "haiku" 的轻量模型
+                        if auto_simple.is_empty() {
+                            auto_simple = models
+                                .iter()
+                                .find(|m| {
+                                    let ml = m.to_lowercase();
+                                    ml.contains("flash")
+                                        || ml.contains("mini")
+                                        || ml.contains("turbo")
+                                        || ml.contains("haiku")
+                                        || ml.contains("speed")
+                                        || ml.contains("air")
+                                })
+                                .or_else(|| models.iter().find(|m| m.as_str() != primary.as_str()))
+                                .cloned()
+                                .unwrap_or_else(|| primary.clone());
+                        }
+                        // - complex 用第一个（通常是旗舰模型）
+                        if auto_complex.is_empty() {
+                            auto_complex = primary.clone();
+                        }
+                    }
+                }
+            }
+
+            // exploration 与 simple 相同；若 simple 为空则回退到 complex
+            let exploration = if auto_simple.is_empty() {
+                auto_complex.clone()
+            } else {
+                auto_simple.clone()
+            };
+
+            let route_cfg = RouterConfig {
+                simple_model: auto_simple,
+                medium_model: auto_complex.clone(),
+                complex_model: auto_complex,
+                exploration_model: exploration,
+                user_override: None,
+            };
+            tracing::info!(
+                "已为路由器设置 RouterConfig: simple={}, medium={}, complex={}",
+                route_cfg.simple_model,
+                route_cfg.medium_model,
+                route_cfg.complex_model
+            );
+            router.set_router_config(route_cfg);
+        }
+
+        if router.provider_count() == 0 {
+            tracing::warn!("重建路由器后未配置任何模型提供商，AI 聊天功能将不可用");
+        }
+        // 设置默认提供商为当前配置项
+        if !config.general.default_provider.is_empty() {
+            router.set_default_provider(config.general.default_provider.clone());
+        }
+        if !config.general.fallback_models.is_empty() {
+            router.set_fallback_models(config.general.fallback_models.clone());
+        }
+        drop(config);
+
+        // 更新路由器
+        {
+            let mut router_guard = self.router.write().await;
+            *router_guard = router;
+        }
+
+        // 重建子代理管理器（依赖默认 provider）
+        let new_manager: Option<Arc<SubagentManager>> = {
+            let router = self.router.read().await;
+            let default_provider_name = router.default_provider_name();
+            if let Some(name) = default_provider_name {
+                if let Some(provider) = router.get_provider(name) {
+                    let manager = SubagentManager::new(provider.clone(), self.executor.clone());
+                    tracing::info!("子代理管理器已重建（provider: {}）", name);
+                    Some(Arc::new(manager))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        // 与启动路径保持一致：provider 可用后补注册 run_subagents_parallel
+        // （幂等，已注册时跳过），下一个会话的 AgentLoop 工具快照即包含它。
+        // 须在 new_manager 移入 AppState 之前判定。
+        if new_manager.is_some() {
+            if let Err(e) = self.executor.registry().register_subagent_tools() {
+                tracing::warn!("子代理工具注册失败: {}", e);
+            }
+        }
+        {
+            let mut mgr_guard = self.subagent_manager.write().await;
+            *mgr_guard = new_manager;
+        }
+    }
+}

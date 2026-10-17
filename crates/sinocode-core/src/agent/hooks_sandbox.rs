@@ -1,0 +1,775 @@
+// =============================================================================
+// SinoCode Core - Agent Loop: 钩子与沙箱
+// =============================================================================
+
+use super::*;
+
+impl AgentLoop {
+
+    /// P0-1：请求发送前触发 PrepareRequest 钩子
+    ///
+    /// Gate 模式钩子可：
+    /// 1. **拒绝**本轮请求（纯文本 `deny` 或 JSON `{"deny": ...}` /
+    ///    `{"proceed": false}`）→ 返回 [`PrepareRequestDecision::Denied`]；
+    /// 2. **改写**本轮请求（JSON `{"modified_request": {...}}`），
+    ///    白名单键 model/temperature/max_tokens/system；
+    /// 3. **注入动态上下文**（JSON `{"additional_context": "..."}`），
+    ///    只作用于本轮请求、不写入会话历史（缓存分层中属动态段）。
+    ///
+    ///    多个钩子任一拒绝即拒绝；改写取首个非空结果，上下文按序拼接。
+    pub(crate) async fn prepare_request_decision(&self) -> PrepareRequestDecision {
+        let hook_manager = match self.state.hook_manager.as_ref() {
+            Some(hm) => hm,
+            None => {
+                return PrepareRequestDecision::Proceed {
+                    modified_request: None,
+                    additional_context: None,
+                }
+            }
+        };
+        let context = HookContext::new(HookEvent::PrepareRequest)
+            .with_turn_iteration(self.state.iteration as u32)
+            .with_session_id(
+                self.session_id
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string()),
+            );
+        let results = {
+            let hm = hook_manager.read().await;
+            hm.execute_hooks(HookEvent::PrepareRequest, &context).await
+        };
+        if let Some(denial) = Self::hook_denial_reason(&results) {
+            warn!("PrepareRequest 钩子拦截本轮请求: {}", denial);
+            return PrepareRequestDecision::Denied(denial);
+        }
+
+        let modified_request = results
+            .iter()
+            .find_map(|r| r.modified_input.clone().filter(|v| v.is_object()));
+        let contexts: Vec<String> = results
+            .iter()
+            .filter_map(|r| r.additional_context.clone())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let additional_context = if contexts.is_empty() {
+            None
+        } else {
+            Some(contexts.join("\n\n"))
+        };
+        PrepareRequestDecision::Proceed {
+            modified_request,
+            additional_context,
+        }
+    }
+
+    /// P0-1：将 PrepareRequest 钩子的请求改写白名单应用到 [`ChatRequest`]
+    ///
+    /// 仅接受类型/范围合法的字段，非法值记录 warn 后忽略（钩子输出不可信，
+    /// 不能因格式问题阻断或破坏本轮请求）。
+    pub(super) fn apply_prepare_request_patch(
+        mut request: ChatRequest,
+        patch: serde_json::Value,
+    ) -> ChatRequest {
+        let Some(map) = patch.as_object() else {
+            warn!("PrepareRequest 钩子的 modified_request 不是 JSON 对象，忽略");
+            return request;
+        };
+
+        if let Some(model) = map.get("model").and_then(|v| v.as_str()).map(str::trim) {
+            if !model.is_empty() && model != request.model {
+                info!(
+                    "PrepareRequest 钩子改写本轮模型: {} -> {}",
+                    request.model, model
+                );
+                request.model = model.to_string();
+            }
+        }
+
+        if let Some(temperature) = map.get("temperature").and_then(|v| v.as_f64()) {
+            if (0.0..=2.0).contains(&temperature) {
+                request.temperature = Some(temperature as f32);
+                debug!("PrepareRequest 钩子改写 temperature={}", temperature);
+            } else {
+                warn!(
+                    "PrepareRequest 钩子 temperature={} 超出 [0,2]，忽略",
+                    temperature
+                );
+            }
+        }
+
+        if let Some(max_tokens) = map.get("max_tokens").and_then(|v| v.as_u64()) {
+            if (1..=u32::MAX as u64).contains(&max_tokens) {
+                request.max_tokens = Some(max_tokens as u32);
+                debug!("PrepareRequest 钩子改写 max_tokens={}", max_tokens);
+            } else {
+                warn!(
+                    "PrepareRequest 钩子 max_tokens={} 超出合法范围，忽略",
+                    max_tokens
+                );
+            }
+        }
+
+        if let Some(system) = map.get("system").and_then(|v| v.as_str()).map(str::trim) {
+            if !system.is_empty() {
+                request.messages.push(ChatMessage::system(format!(
+                    "<prepare-request-hook-system>\n{system}\n</prepare-request-hook-system>"
+                )));
+                debug!(
+                    "PrepareRequest 钩子追加 system 片段 ({} 字符)",
+                    system.len()
+                );
+            }
+        }
+
+        request
+    }
+
+    /// P0-1：应用 PrepareRequest 放行决策（请求改写 + 动态上下文注入）
+    ///
+    /// 动态上下文以 user 消息形式仅追加到**本轮请求的消息副本末尾**，
+    /// 不写入 `self.messages`：不污染会话历史/持久化，也不改变静态缓存段。
+    pub(super) fn apply_prepare_request_proceed(
+        &self,
+        mut request: ChatRequest,
+        modified_request: Option<serde_json::Value>,
+        additional_context: Option<String>,
+    ) -> ChatRequest {
+        if let Some(patch) = modified_request {
+            request = Self::apply_prepare_request_patch(request, patch);
+        }
+        if let Some(context) = additional_context {
+            request.messages.push(ChatMessage::user(format!(
+                "<prepare-request-hook-context>\n{context}\n</prepare-request-hook-context>"
+            )));
+        }
+        request
+    }
+
+    /// P0-1：轮次收尾时触发 FinishTurn 钩子（Observer 模式，不阻塞主流程）
+    ///
+    /// 在 `AgentOutput::Text` 正常收尾、`SessionStats` 发射后调用，
+    /// 携带本轮统计（迭代次数 / token 用量 / 工具调用次数 / 耗时），
+    /// 供插件做统计收集、后处理等，不影响现有行为。
+    pub async fn trigger_finish_turn_hook(&self) {
+        let hook_manager = match self.state.hook_manager.as_ref() {
+            Some(hm) => hm,
+            None => return,
+        };
+        let stats = serde_json::json!({
+            "iteration": self.state.iteration,
+            "total_input_tokens": self.state.total_input_tokens,
+            "total_output_tokens": self.state.total_output_tokens,
+            "total_cost_usd": self.state.total_cost_usd,
+            "tool_call_count": self.state.tool_call_count,
+        });
+        let context = HookContext::new(HookEvent::FinishTurn)
+            .with_turn_iteration(self.state.iteration as u32)
+            .with_turn_stats(stats)
+            .with_session_id(
+                self.session_id
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string()),
+            );
+        let _ = {
+            let hm = hook_manager.read().await;
+            hm.execute_hooks(HookEvent::FinishTurn, &context).await
+        };
+    }
+
+    /// P0-1：从钩子执行结果中提取拒绝原因（纯函数，不依赖 self）
+    ///
+    /// 对齐 `check_pre_tool_use` 的拒绝判定逻辑，供 `prepare_request_decision` 复用。
+    pub(super) fn hook_denial_reason(results: &[sinocode_plugins::hooks::HookResult]) -> Option<String> {
+        results
+            .iter()
+            .find(|r| !r.proceed)
+            .and_then(|r| r.reason.clone().or_else(|| Some("Hook 拒绝".to_string())))
+    }
+
+    /// 执行 PreToolUse hooks，返回是否允许继续执行该工具
+    pub(super) async fn check_pre_tool_use(&self, tool_name: &str, args: &serde_json::Value) -> bool {
+        if let Some(ref hook_manager) = self.state.hook_manager {
+            let context = HookContext {
+                event: HookEvent::PreToolUse,
+                tool_name: Some(tool_name.to_string()),
+                tool_args: Some(args.clone()),
+                tool_result: None,
+                user_input: None,
+                session_id: None,
+                file_path: None,
+                turn_iteration: None,
+                turn_stats: None,
+            };
+            // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
+            // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
+            // （hook 命令执行是异步的）。由于使用 RwLock，多个并发工具可同时读取
+            // hook_manager，仅在 hook 注册/注销（低频操作）时会有短暂阻塞。
+            // should_proceed / denial_reason 是不使用 self 的纯函数式方法，
+            // 仅依赖 results 切片，故在锁释放后直接内联调用。
+            let results = {
+                let hm = hook_manager.read().await;
+                hm.execute_hooks(HookEvent::PreToolUse, &context).await
+            };
+            // 读锁已释放
+            if !results.iter().all(|r| r.proceed) {
+                let reason = results
+                    .iter()
+                    .find(|r| !r.proceed)
+                    .and_then(|r| r.reason.as_deref())
+                    .unwrap_or("Hook 拒绝");
+                warn!("PreToolUse Hook 拒绝工具 '{}': {}", tool_name, reason);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 注入沙箱守卫（借鉴 jcode `Registry::execute` 单一拦截入口设计）
+    ///
+    /// 注入后，agent loop 的工具执行路径会在 `check_pre_tool_use` +
+    /// `check_config_protection` 通过后，调用 `guard_operation` 进行：
+    /// - 危险命令检测（sudo / rm -rf / format / mkfs 等）
+    /// - 命令黑名单和高危 shell 模式检测（管道到 shell、eval、$()、powershell -enc 等）
+    /// - 文件路径越界检测（`..` 组件、符号链接保护）
+    /// - 网络域名白名单
+    /// - 持久化审批规则匹配（"总是允许"的规则）
+    /// - 异步用户审批（通过 PermissionRequest notifier）
+    /// - 完整审计日志（含 action_tier / permission_request_id）
+    ///
+    /// 未注入时，agent loop 仅依赖 `check_pre_tool_use` + `check_config_protection`
+    /// 的内置检查，保持向后兼容。
+    pub fn set_sandbox_guard(&mut self, guard: Arc<tokio::sync::RwLock<SandboxGuard>>) {
+        info!("Agent Loop 已注入沙箱守卫，工具执行路径将统一走 guard_operation");
+        self.sandbox_guard = Some(guard);
+    }
+
+    /// 启用工具意图日志（差距一）。
+    ///
+    /// 传入连词目录 `dir`：会在 `dir/tool_intent_log.jsonl` 创建/复用意图日志。
+    /// 之后每次工具执行前记录意图、完成后标记 Done；`recover_interrupted_tool_calls`
+    /// 可用其注入崩溃时被中断的写工具标记。目录不存在会自动创建。
+    pub fn set_tool_intent_log_dir(&mut self, dir: PathBuf) {
+        match crate::tool_intent_log::ToolIntentLog::open(&dir) {
+            Ok(log) => {
+                self.tool_intent_log = Some(log);
+                info!("工具意图日志已启用: {:?}", dir);
+            }
+            Err(e) => warn!("启用工具意图日志失败({:?}): {}", dir, e),
+        }
+    }
+
+    /// 崩溃/中断恢复：将仍未完成的写工具意图（ReplayPolicy::Never 且 Pending）
+    /// 以"工具执行被中断，结果未知"的中断标记注入消息序列，并标记为 Interrupted。
+    ///
+    /// 返回被注入中断标记的 tool_call_id 列表。在会话恢复、续跑开始时调用。
+    /// 只读意图（replay=Safe）本就幂等可安全重放，此处保持 Pending 不动，
+    /// 由续跑时模型按需自然重放。
+    pub fn recover_interrupted_tool_calls(&mut self) -> Vec<String> {
+        let Some(log) = self.tool_intent_log.as_ref() else {
+            return Vec::new();
+        };
+        let injected = log.close_pending_writes(true);
+        if injected.is_empty() {
+            return Vec::new();
+        }
+        for id in &injected {
+            self.messages.push(ChatMessage::tool_result(
+                id,
+                "工具执行被中断，结果未知。请重新评估当前任务状态后继续。",
+            ));
+        }
+        warn!(
+            "崩溃恢复：已为 {} 个未完成写工具意图注入中断标记: {:?}",
+            injected.len(),
+            injected
+        );
+        injected
+    }
+
+    /// 沙箱守卫检查（借鉴 jcode `Registry::execute` 的 pre_tool gate）
+    ///
+    /// 在工具执行前调用 `SandboxGuard::guard_operation`，统一执行：
+    /// 1. 危险命令 / 黑名单 / 路径越界 / 网络白名单的硬性检查
+    /// 2. ActionTier 分级（AutoAllowed / RequiresPermission）
+    /// 3. 必要时构造 PermissionRequest 走异步审批
+    /// 4. 记录审计日志（含 action_tier / permission_request_id）
+    ///
+    /// # 参数
+    /// - `tool_name`: 工具名（write_file / edit_file / run_command / read_file 等）
+    /// - `args`: 工具参数 JSON
+    ///
+    /// # 返回
+    /// - `Ok(())`: 操作允许（自动放行或用户已审批）
+    /// - `Err(SandboxDenial::Hard(reason))`: 不可覆盖的硬性拒绝（破坏性命令、路径越界等），
+    ///   调用方应直接反馈失败结果，**绝不弹窗**。
+    /// - `Err(SandboxDenial::Ask(reason))`: 权限不足但可询问用户，调用方应把该工具调用
+    ///   汇入 `pending_permission_denied`，触发用户三选一对话框（拒绝/本次允许/始终允许）。
+    pub(super) async fn check_sandbox_guard(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Result<(), SandboxDenial> {
+        let guard = match self.sandbox_guard {
+            Some(ref g) => g.clone(),
+            None => return Ok(()), // 未注入，回退到原行为
+        };
+
+        // 从工具名 + args 推导 OperationRequest
+        let request = match Self::build_operation_request(tool_name, args) {
+            Some(r) => r,
+            None => return Ok(()), // 工具不涉及沙箱检查（如 grep/glob 等只读工具）
+        };
+
+        let mut guard = guard.write().await;
+        match guard.guard_operation(request).await {
+            Ok(()) => Ok(()),
+            Err(e) => match e {
+                // 权限不足但可询问 → 交给调用方汇入审批对话框
+                SandboxError::ApprovalRequired(reason) => Err(SandboxDenial::Ask(reason)),
+                // 其余（含 PermissionDenied 硬拒）→ 硬性拒绝
+                other => Err(SandboxDenial::Hard(format!("{}", other))),
+            },
+        }
+    }
+
+    /// 把用户选择"始终允许"的命令写入沙箱持久化审批规则（`~/.sinocode/approval_rules.json`），
+    /// 使跨会话（含重启后）该命令被沙箱 `check_command` 自动放行。
+    ///
+    /// 同时由调用方把命令写入会话级放行集与执行器白名单，保证当前会话立即生效。
+    pub(super) async fn add_persistent_command_rule(&self, command: &str) {
+        let Some(guard) = self.sandbox_guard.clone() else {
+            warn!("sandbox_guard 未注入，无法持久化命令审批规则: {}", command);
+            return;
+        };
+        let mut guard = guard.write().await;
+        guard.permissions_mut().add_persistent_rule(
+            command.to_string(),
+            "CommandExecute".to_string(),
+            self.project_root.to_string_lossy().to_string(),
+        );
+        info!("已将命令加入持久化审批规则（始终允许）: {}", command);
+    }
+
+    /// 根据工具名和参数构造 OperationRequest
+    ///
+    /// 借鉴 jcode `Registry::execute` 的统一入口设计：
+    /// - 文件写工具（write_file / edit_file / multi_edit / delete_file）→ FileWrite
+    /// - 文件读工具（read_file / grep / glob / ls）→ FileRead
+    /// - 命令执行工具（run_command / bash）→ CommandExecute
+    /// - 网络访问工具（web_fetch / web_search）→ NetworkAccess
+    /// - 其他工具（无沙箱风险）→ None
+    ///
+    /// 风险等级映射：
+    /// - FileRead: Low（自动放行）
+    /// - FileWrite: Medium（需审批，除非持久化规则允许）
+    /// - FileDelete: High（需审批）
+    /// - CommandExecute: High（需审批，含危险命令硬性检测）
+    /// - NetworkAccess: Medium（需审批，含域名白名单）
+    pub(super) fn build_operation_request(
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<OperationRequest> {
+        let (operation, target, risk) = match tool_name {
+            "write_file" | "edit_file" | "multi_edit" => {
+                let target = args
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (OperationType::FileWrite, target, SandboxRiskLevel::Medium)
+            }
+            "delete_file" => {
+                let target = args
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (OperationType::FileDelete, target, SandboxRiskLevel::High)
+            }
+            "read_file" => {
+                let target = args
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (OperationType::FileRead, target, SandboxRiskLevel::Low)
+            }
+            "run_command" | "bash" => {
+                let target = args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (
+                    OperationType::CommandExecute,
+                    target,
+                    SandboxRiskLevel::High,
+                )
+            }
+            "web_fetch" | "web_search" | "http_request" => {
+                let target = args
+                    .get("url")
+                    .or_else(|| args.get("query"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (
+                    OperationType::NetworkAccess,
+                    target,
+                    SandboxRiskLevel::Medium,
+                )
+            }
+            // 其他工具不触发沙箱检查
+            _ => return None,
+        };
+
+        Some(OperationRequest::new(operation, target, risk))
+    }
+
+    /// 内置配置文件保护检查
+    ///
+    /// 防止 AI agent 修改自身配置文件（安全风险：恶意 MCP 服务器注入、hook 篡改等）。
+    /// 拦截 write/edit/multi_edit/bash 工具对受保护配置文件的修改。
+    ///
+    /// 返回 `Some(reason)` 表示操作被拦截，`None` 表示允许。
+    pub(super) fn check_config_protection(&self, tool_name: &str, args: &serde_json::Value) -> Option<String> {
+        // v1.0.437：完全访问（full）模式下放开受保护配置检查。
+        //
+        // 用户诉求原文：「在完全访问的情况下，不要限制对 .env 文件的访问，
+        // 不然会经常导致读取失败」。全权是用户已显式表达「我信任这个环境」的授权，
+        // 此时继续拦截只会制造摩擦（模型反复重试、瞎猜配置）。
+        //
+        // 保留项：`.git/*` 与 Agent 自身配置（`.mcp.json` / `settings.json`）**仍然保护**
+        // —— 那不是「项目的 .env」，而是 Agent 自身的运行配置与版本库元数据，
+        // 误写的代价与 .env 完全不同，不在本次放开范围内。
+        let full_permission = self
+            .executor
+            .context()
+            .permission_mode
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_str()
+            == "full";
+
+        /// 受保护的模式（仅保护 Agent 自身配置，不拦截用户项目内的普通清单文件）
+        const PROTECTED_PATTERNS: &[&str] = &[
+            ".mcp.json",
+            ".sinocode/settings.json",
+            ".claude/settings.json",
+            ".sinocode/hooks.json",
+            ".claude/hooks.json",
+            ".git/config",
+            ".git/head",
+            ".git/index",
+            ".env",
+            ".env.local",
+        ];
+
+        /// v1.0.437：全权模式下额外放行的项目配置文件。
+        /// 仅限项目自身的 .env 系列，不含 Agent 配置与 .git 元数据。
+        const FULL_MODE_ALLOWED: &[&str] = &[".env", ".env.local"];
+
+        /// 检查路径是否匹配受保护模式
+        fn is_protected(path: &str) -> bool {
+            if path.is_empty() {
+                return false;
+            }
+            let normalized = path.replace('\\', "/");
+            let lower = normalized.to_lowercase();
+            PROTECTED_PATTERNS
+                .iter()
+                .any(|p| lower.ends_with(&p.to_lowercase()))
+        }
+
+        /// v1.0.437：全权模式下的放行判定 —— 命中 FULL_MODE_ALLOWED 则不拦。
+        /// 语义是「本项目配置文件在完全访问下可写」，与 is_protected 配对使用。
+        fn allowed_in_full_mode(path: &str) -> bool {
+            let lower = path.replace('\\', "/").to_lowercase();
+            FULL_MODE_ALLOWED
+                .iter()
+                .any(|p| lower.ends_with(&p.to_lowercase()))
+        }
+
+        /// 统一入口：全权模式先看放行名单，再走通用保护判定
+        fn should_block(path: &str, full_permission: bool) -> bool {
+            if full_permission && allowed_in_full_mode(path) {
+                return false;
+            }
+            is_protected(path)
+        }
+
+        /// 构建拦截消息
+        fn deny(file: &str) -> String {
+            format!(
+                "配置文件保护：禁止 AI 直接修改受保护的配置文件 '{}'。\
+                 如需修改，请手动编辑或通过 /mcp 等专用命令操作。",
+                file
+            )
+        }
+
+        match tool_name {
+            // 工具使用 file_path 参数
+            "write_file" | "edit_file" | "delete_file" => {
+                let file_path = args.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
+                if should_block(file_path, full_permission) {
+                    return Some(deny(file_path));
+                }
+                None
+            }
+            // 工具使用 file 参数
+            "multi_edit" | "insert_at_line" | "replace_lines" | "syntax_aware_edit" => {
+                let file = args.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                if should_block(file, full_permission) {
+                    return Some(deny(file));
+                }
+                None
+            }
+            // apply_patch: operations[].file_path
+            "apply_patch" => {
+                if let Some(ops) = args.get("operations").and_then(|v| v.as_array()) {
+                    for op in ops {
+                        let fp = op.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
+                        if should_block(fp, full_permission) {
+                            return Some(deny(fp));
+                        }
+                    }
+                }
+                None
+            }
+            // hash_edit: edits[].file_path
+            "hash_edit" => {
+                if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+                    for op in edits {
+                        let fp = op.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
+                        if should_block(fp, full_permission) {
+                            return Some(deny(fp));
+                        }
+                    }
+                }
+                None
+            }
+            // move_file / copy_file: source 和 destination 都检查
+            "move_file" | "copy_file" => {
+                let source = args.get("source").and_then(|v| v.as_str()).unwrap_or("");
+                let dest = args
+                    .get("destination")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if should_block(source, full_permission) {
+                    return Some(deny(source));
+                }
+                if should_block(dest, full_permission) {
+                    return Some(deny(dest));
+                }
+                None
+            }
+            // run_command / bash: 检查命令是否修改受保护文件
+            "run_command" | "bash" | "shell" | "exec" => {
+                let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+
+                if command.is_empty() {
+                    return None;
+                }
+
+                let cmd_lower = command.to_lowercase();
+                for pattern in PROTECTED_PATTERNS {
+                    if !cmd_lower.contains(&pattern.to_lowercase()) {
+                        continue;
+                    }
+                    // 全权模式：项目自身的 .env / .env.local 已放开（与文件类工具一致，
+                    // v1.0.437）。run_command 分支此前漏接 full_permission，导致全权下
+                    // 仍被「配置文件保护」拦截——用户已在全权模式下明确授权，应放行。
+                    if full_permission && allowed_in_full_mode(pattern) {
+                        continue;
+                    }
+                    // 命令引用了受保护文件，检查是否为只读操作
+                    // 存在重定向或命令链操作符时，不视为只读
+                    // 必须穷尽：不再以「含链式操作符」一刀切拒绝之后，这里是拦截
+                    // 「管道右侧偷偷写文件」的关键防线。
+                    let has_write_operator = has_shell_write_operator(&cmd_lower);
+
+                    // 【实测事故】模型排查配置时执行了这条纯只读命令：
+                    //   $c = Get-Content E:/proj/.env; if ($c) { $c | Where-Object {...} } ...
+                    // 它只想脱敏查看环境变量，却因含 `|` 与 `;` 被判为链式操作 → 直接拦截。
+                    // 这与「权限设为全权无关」：本检查在权限之前、且不看 permission_mode，
+                    // 于是用户把权限调到最高仍然被拦，极易被误判为「权限设置有问题」。
+                    if has_write_operator {
+                        return Some(deny(pattern));
+                    }
+
+                    // v1.0.426：**不再**因「含链式操作符」一刀切拒绝，改为**逐语句**判定。
+                    //
+                    // 【为什么必须改】仅把 `|` 移出链式列表是不够的 —— 真实事故命令是：
+                    //   $c = Get-Content E:/proj/.env -ErrorAction SilentlyContinue;
+                    //   if ($c) { $c | Where-Object {...} | ForEach-Object {...} } else { "no .env" }
+                    // 它含 `;`，按旧逻辑依旧被拒。而 PowerShell「先赋值、再判别、再过滤」
+                    // 恰恰是最常见写法，拒掉它等于拒掉一大类合法排查操作。
+                    //
+                    // 安全性由两条**独立**扫描共同保证：
+                    //   1. 写操作关键字扫描（上面 has_write_operator，覆盖整个命令串）；
+                    //   2. command_is_read_only 的间接执行黑名单 + 逐语句只读白名单。
+                    // 任一环节发现写意图即拒绝。
+                    if !command_is_read_only(&cmd_lower) {
+                        return Some(deny(pattern));
+                    }
+                }
+                None
+            }
+            // run_python / run_javascript: 扫描代码中的文件写入 API，检查是否写入受保护文件
+            "run_python" | "run_javascript" | "run_js" | "run_node" => {
+                let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("");
+
+                if code.is_empty() {
+                    return None;
+                }
+
+                // 在代码文本中搜索受保护文件路径引用
+                let code_lower = code.to_lowercase();
+                for pattern in PROTECTED_PATTERNS {
+                    let pattern_lower = pattern.to_lowercase();
+                    if !code_lower.contains(&pattern_lower) {
+                        continue;
+                    }
+                    // 全权模式：项目自身的 .env / .env.local 已放开（与文件类工具一致）。
+                    // run_python / run_javascript 分支此前同样漏接 full_permission。
+                    if full_permission && allowed_in_full_mode(pattern) {
+                        continue;
+                    }
+
+                    // 代码引用了受保护文件，进一步检查是否为写入操作
+                    // 检测多种语言的文件写入 API 模式
+                    let code_has_write_api = code_lower.contains("open(")
+                        || code_lower.contains(".write(")
+                        || code_lower.contains(".write_text(")
+                        || code_lower.contains(".write_bytes(")
+                        || code_lower.contains("writefile")
+                        || code_lower.contains("write_sync")
+                        || code_lower.contains("fs.write")
+                        || code_lower.contains("fs.writefile")
+                        || code_lower.contains("fs.writefilesync")
+                        || code_lower.contains("writefilesync")
+                        || code_lower.contains("shutil.move")
+                        || code_lower.contains("shutil.copy")
+                        || code_lower.contains("os.rename")
+                        || code_lower.contains("os.replace")
+                        || code_lower.contains("os.remove")
+                        || code_lower.contains("os.unlink")
+                        || code_lower.contains("pathlib")
+                            && (code_lower.contains(".write_text(")
+                                || code_lower.contains(".write_bytes("))
+                        || code_lower.contains("subprocess")
+                        || code_lower.contains("os.system")
+                        || code_lower.contains("execsync")
+                        || code_lower.contains("child_process")
+                        || code_lower.contains("spawn(")
+                        || code_lower.contains("exec(");
+
+                    if code_has_write_api {
+                        return Some(deny(pattern));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// 执行 PostToolUse hooks
+    pub(super) async fn run_post_tool_use(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        result_content: &str,
+    ) {
+        if let Some(ref hook_manager) = self.state.hook_manager {
+            let context = HookContext {
+                event: HookEvent::PostToolUse,
+                tool_name: Some(tool_name.to_string()),
+                tool_args: Some(args.clone()),
+                tool_result: Some(serde_json::Value::String(result_content.to_string())),
+                user_input: None,
+                session_id: None,
+                file_path: None,
+                turn_iteration: None,
+                turn_stats: None,
+            };
+            // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
+            // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
+            // （hook 命令执行是异步的）。由于使用 RwLock，多个并发调用可同时读取，
+            // 仅在 hook 注册/注销（低频操作）时会有短暂阻塞。
+            {
+                let hm = hook_manager.read().await;
+                hm.execute_hooks(HookEvent::PostToolUse, &context).await;
+            }
+        }
+    }
+
+    /// 执行 PostToolUseFailure hooks（工具执行失败时触发，独立于 PostToolUse）
+    ///
+    /// 用于失败时的自愈逻辑（如 MCP 重连、错误记录、治理事件捕获等）。
+    pub(super) async fn run_post_tool_use_failure(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        error_content: &str,
+    ) {
+        if let Some(ref hook_manager) = self.state.hook_manager {
+            let context = HookContext {
+                event: HookEvent::PostToolUseFailure,
+                tool_name: Some(tool_name.to_string()),
+                tool_args: Some(args.clone()),
+                tool_result: Some(serde_json::Value::String(error_content.to_string())),
+                user_input: None,
+                session_id: None,
+                file_path: None,
+                turn_iteration: None,
+                turn_stats: None,
+            };
+            // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
+            // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
+            // （hook 命令执行是异步的）。由于使用 RwLock，多个并发调用可同时读取，
+            // 仅在 hook 注册/注销（低频操作）时会有短暂阻塞。
+            {
+                let hm = hook_manager.read().await;
+                hm.execute_hooks(HookEvent::PostToolUseFailure, &context)
+                    .await;
+            }
+        }
+    }
+
+    /// v1.0.410：触发 Observer 类生命周期 hook（fire-and-forget）。
+    ///
+    /// 用于 SubagentStart/SubagentStop/SessionStart/SessionStop/Stop/
+    /// TaskCompleted 等通知型事件：仅执行用户配置的命令、记录日志，
+    /// 其 proceed/reason 不影响主流程（与 PreToolUse/UserPromptSubmit 的
+    /// Gate 语义区分）。无 hook_manager / 无匹配 hook 时立即返回。
+    pub(super) async fn notify_lifecycle_hook(&self, event: HookEvent, tool_name: Option<&str>) {
+        let Some(hook_manager) = self.state.hook_manager.as_ref() else {
+            return;
+        };
+        let context = HookContext {
+            event: event.clone(),
+            tool_name: tool_name.map(|s| s.to_string()),
+            tool_args: None,
+            tool_result: None,
+            user_input: None,
+            session_id: self.session_id.clone(),
+            file_path: None,
+            turn_iteration: None,
+            turn_stats: None,
+        };
+        let results = {
+            let hm = hook_manager.read().await;
+            hm.execute_hooks(event.clone(), &context).await
+        };
+        for r in &results {
+            if !r.proceed {
+                warn!(
+                    "{:?} hook 报告 proceed=false（Observer 事件，不阻断主流程）: {}",
+                    event,
+                    r.reason.as_deref().unwrap_or("")
+                );
+            }
+        }
+    }
+}

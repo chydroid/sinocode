@@ -1,0 +1,1783 @@
+// =============================================================================
+// Tauri Commands - 对话 / 聊天兼容接口
+// =============================================================================
+
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+
+use futures::FutureExt;
+use tauri::Emitter;
+use tokio::sync::RwLock;
+
+use sinocode_core::agent::{AgentLoop, AgentOutput, AgentStreamEvent};
+use sinocode_core::agent_mode::AgentMode;
+use sinocode_core::checkpoint::CheckpointManager;
+use sinocode_core::slash_commands::{build_prompt as build_slash_prompt, SlashCommand};
+use sinocode_models::provider::ModelProvider;
+use sinocode_models::router::{ModelRouter, AUTO_MODEL_SELECT};
+use sinocode_models::types::{ChatMessage as ModelChatMessage, ChatRequest};
+
+use crate::commands::util::get_project_root;
+use crate::dto::*;
+use crate::events::{build_agent_event_data, AgentEventData};
+use crate::persistence::{
+    emit_system_event, export_session_to_file, persist_messages_now, persist_session_snapshot,
+    RunSaveGuard,
+};
+use crate::AppState;
+
+#[tauri::command]
+pub(crate) async fn send_message(
+    state: tauri::State<'_, Arc<AppState>>,
+    app_handle: tauri::AppHandle,
+    message: String,
+    images: Option<Vec<ImageInput>>,
+    model: Option<String>,
+) -> Result<String, String> {
+    // 获取发送锁，防止并发 send_message 导致竞态条件
+    // （两个请求同时进入 setup 阶段会导致两个 Agent 并发运行）
+    // E4: Queued Prompts — 推理期间发送的新消息入队等待，推理完成后自动处理
+    let _send_guard = match state.send_lock.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            // 推理进行中，将消息入队
+            let mut queue = state.pending_messages.lock().await;
+            let queue_position = queue.len() + 1;
+            queue.push_back(QueuedMessage {
+                message: message.clone(),
+                images: images.clone(),
+                model: model.clone(),
+            });
+            tracing::info!("推理中，消息已入队（位置 {}）：{}", queue_position, message);
+            let _ = app_handle.emit(
+                "message-queued",
+                serde_json::json!({
+                    "message": message,
+                    "queue_position": queue_position
+                }),
+            );
+            return Ok(format!("queued:{}", queue_position));
+        }
+    };
+
+    // 如果有正在运行的 Agent，先取消
+    {
+        let mut handle_guard = state.agent_handle.write().await;
+        if let Some(handle) = handle_guard.take() {
+            handle.abort();
+            tracing::info!("取消之前运行的 Agent");
+        }
+    }
+
+    // 添加用户消息到历史（支持多模态：有图像时使用 user_multimodal）
+    {
+        let mut messages = state.current_messages.write().await;
+        let has_images = images.as_ref().is_some_and(|v| !v.is_empty());
+        if has_images {
+            // R4.3e: 用 if let 替代裸 unwrap，消除 panic 风险
+            if let Some(imgs) = &images {
+                let img_tuples: Vec<(String, String)> = imgs
+                    .iter()
+                    .map(|i| (i.media_type.clone(), i.data.clone()))
+                    .collect();
+                messages.push(ModelChatMessage::user_multimodal(&message, img_tuples));
+            } else {
+                messages.push(ModelChatMessage::user(&message));
+            }
+        } else {
+            messages.push(ModelChatMessage::user(&message));
+        }
+    }
+
+    // 生成或获取会话 ID
+    let session_id = {
+        let mut sid = state.current_session_id.write().await;
+        if sid.is_none() {
+            *sid = Some(sinocode_core::generate_session_id(None));
+        }
+        // R4.3e: 用 expect 带说明替代裸 unwrap，panic 时有清晰定位
+        sid.clone().expect("current_session_id 已在上文初始化")
+    };
+
+    // 增量持久化：在推理开始前立即保存用户消息，防止进程崩溃导致数据丢失
+    {
+        let messages_snapshot = state.current_messages.read().await.clone();
+        let now = chrono::Utc::now();
+        // R9-F4: 若会话已存在，保留所有元数据（title/config/snapshots/parent/model 等），
+        // 仅更新 messages、updated_at、status，避免每次发消息清空元数据
+        // R11-F12: load 失败时记录日志而非静默吞没，便于排查存储层问题
+        let existing_data = match state.session_store.load(&session_id).await {
+            Ok(d) => Some(d),
+            Err(e) => {
+                tracing::warn!("加载已有会话数据失败（将使用空元数据）: {}", e);
+                None
+            }
+        };
+        let created_at = existing_data.as_ref().map(|d| d.created_at).unwrap_or(now);
+        let mut session_config = existing_data
+            .as_ref()
+            .map(|d| d.config.clone())
+            .unwrap_or_default();
+        // 关键修复：同步 config.root_path 为当前全局 project_root
+        // 之前的代码完全保留旧会话的 config，导致项目切换后会话仍指向旧项目目录
+        let global_root = state.config.read().await.general.project_root.clone();
+        session_config.root_path = global_root;
+        // v1.0.438：当前项目（规范化后），供下方 SessionData 记录归属。
+        // 必须在闭包外算好 —— `or_else` 闭包里不能 await。
+        let current_project_root = {
+            let norm = sinocode_core::session_store::normalize_project_root(
+                &get_project_root(state.as_ref()).await,
+            );
+            if norm.is_empty() {
+                None
+            } else {
+                Some(norm)
+            }
+        };
+        let session_data = sinocode_core::session_store::SessionData {
+            id: session_id.clone(),
+            title: existing_data
+                .as_ref()
+                .and_then(|d| d.title.clone())
+                .or_else(|| Some(message.chars().take(50).collect())),
+            created_at,
+            updated_at: now,
+            status: sinocode_core::session::SessionStatus::Running,
+            config: session_config,
+            messages: messages_snapshot,
+            snapshots: existing_data
+                .as_ref()
+                .map(|d| d.snapshots.clone())
+                .unwrap_or_default(),
+            snapshot_index: existing_data
+                .as_ref()
+                .map(|d| d.snapshot_index)
+                .unwrap_or(0),
+            events: existing_data.as_ref().and_then(|d| d.events.clone()),
+            parent_session_id: existing_data
+                .as_ref()
+                .and_then(|d| d.parent_session_id.clone()),
+            agent_loop_state: existing_data
+                .as_ref()
+                .and_then(|d| d.agent_loop_state.clone()),
+            model: existing_data.as_ref().and_then(|d| d.model.clone()),
+            interrupt_reason: existing_data
+                .as_ref()
+                .and_then(|d| d.interrupt_reason.clone()),
+            context_snapshot: existing_data
+                .as_ref()
+                .and_then(|d| d.context_snapshot.clone()),
+            iteration_count: *state.current_iteration_count.read().await,
+            tool_call_decisions: state.current_tool_call_decisions.read().await.clone(),
+            // P1-2：增量保存时保留 rewind undo 快照
+            rewind_undo_snapshot: existing_data
+                .as_ref()
+                .and_then(|d| d.rewind_undo_snapshot.clone()),
+            // v1.0.438：已有会话沿用原项目，新会话记录当前项目。
+            // 注意：`or_else` 闭包里不能 `await`，故先在闭包外算好。
+            project_root: existing_data
+                .as_ref()
+                .and_then(|d| d.project_root.clone())
+                .or(current_project_root),
+        };
+        if let Err(e) = state.session_store.save_data(&session_data).await {
+            tracing::warn!("增量保存会话失败（用户消息阶段）: {}", e);
+        }
+    }
+
+    // 记录用户事件到会话事件流，并立即推送到前端
+    // 复用 state.current_events 的共享 Arc：event_consume 与 stop_inference
+    // 读写同一份数据，保证中断时能保存到最新进度
+    // M7: 保留历史事件——从已保存的会话文件加载历史事件，追加到 current_events 中，
+    // 避免只保存最新一轮事件导致重新打开 App 时只显示最新一轮对话。
+    let collected_events: Arc<RwLock<Vec<AgentStreamEvent>>> = state.current_events.clone();
+    let loaded_events = state
+        .session_store
+        .load(&session_id)
+        .await
+        .ok()
+        .and_then(|d| d.events)
+        .unwrap_or_default();
+    collected_events.write().await.clear();
+    // 先追加历史事件（来自之前轮次的 user/token/tool_call 等），再追加新消息
+    for evt in &loaded_events {
+        if matches!(evt, AgentStreamEvent::StateChanged { .. }) {
+            continue;
+        }
+        collected_events.write().await.push(evt.clone());
+    }
+    let user_images: Vec<(String, String)> = images
+        .as_ref()
+        .into_iter()
+        .flat_map(|ims| ims.iter())
+        .map(|i| (i.media_type.clone(), i.data.clone()))
+        .collect();
+    collected_events.write().await.push(AgentStreamEvent::User {
+        content: message.clone(),
+        images: user_images.clone(),
+        created_at: Some(chrono::Utc::now()),
+    });
+    let user_event_data = AgentEventData {
+        event_type: "user".to_string(),
+        session_id: session_id.clone(),
+        data: serde_json::json!({
+            "content": message,
+            "images": user_images
+                .iter()
+                .map(|(media_type, data)| {
+                    serde_json::json!({ "media_type": media_type, "data": data })
+                })
+                .collect::<Vec<_>>(),
+        }),
+    };
+    let _ = app_handle.emit("agent-event", &user_event_data);
+
+    // 获取提供商（支持前端指定模型/提供商）
+    // 前端传入的 model 参数是模型名（如 "deepseek-chat"），不是提供商名
+    // 需要在所有已注册提供商中查找支持该模型的提供商
+    let provider = if let Some(model_name) = &model {
+        let router = state.router.read().await;
+        // 遍历所有已注册提供商，找到支持该模型的提供商
+        let mut found_provider: Option<Arc<dyn ModelProvider>> = None;
+        for name in router.list_providers() {
+            if let Some(p) = router.get_provider(name) {
+                if p.config().available_models.iter().any(|m| m == model_name) {
+                    found_provider = Some(p.clone());
+                    tracing::info!("前端指定模型 '{}' 匹配到提供商 '{}'", model_name, name);
+                    break;
+                }
+            }
+        }
+        // 如果没找到支持该模型的提供商，使用默认提供商
+        if found_provider.is_none() {
+            tracing::warn!(
+                "前端指定的模型 '{}' 未匹配到任何提供商的可用模型列表，使用默认提供商",
+                model_name
+            );
+        }
+        found_provider.or_else(|| {
+            router
+                .default_provider_name()
+                .and_then(|n| router.get_provider(n).cloned())
+        })
+    } else {
+        state.get_default_provider().await
+    };
+
+    let provider = match provider {
+        Some(p) => p,
+        None => return Err("未配置任何模型提供商，请在设置中配置并测试通过一个提供商".to_string()),
+    };
+
+    // 诊断日志：验证 provider 和 API key 状态
+    {
+        let cfg = provider.config();
+        tracing::info!(
+            "send_message 诊断: provider_type={:?}, model={:?}, base_url={:?}, api_key_set={}, available_models={:?}",
+            cfg.provider_type,
+            cfg.default_model,
+            cfg.base_url,
+            cfg.api_key.as_ref().map(|k| !k.is_empty()).unwrap_or(false),
+            cfg.available_models
+        );
+    }
+
+    // 读取当前消息历史和 Agent 配置
+    let config = state.config.read().await;
+    let mut agent_config = config.agent.clone();
+    // v1.0.381：把设置中的「上下文窗口」(general.context_window) 传给 Agent，
+    // v1.0.412：派发子代理时每个子代理的 token 预算 = 该值的 90%（原 80%）。
+    agent_config.context_window_override = Some(config.general.context_window);
+    // 整个 agent.run() 的外层兜底总超时（绝对墙钟，仅防灾难性挂死）。
+    // agent_timeout_secs（默认 1800s）语义已改为内部「产出感知」滚动超时：
+    // 持续推进的长任务会自动重置，不再被固定墙钟误停。因此外层兜底需放得更宽，
+    // 以容纳 max_iterations * 单次推理 + 长工具预留，同时保证内部优雅路径先于
+    // 外层触发（外层只在真正的灾难性挂死时才兜底）。
+    let agent_timeout_secs = agent_config.agent_timeout_secs;
+    let agent_outer_timeout_secs = {
+        let per_iter_budget = agent_config.inference_timeout_secs.max(60);
+        let iterations = (agent_config.max_iterations.max(1)) as u64;
+        let tool_margin: u64 = 3 * 60 * 60; // 长工具（打包/编译/安装）预留 3h
+        per_iter_budget
+            .saturating_mul(iterations)
+            .saturating_add(tool_margin)
+            .max(agent_timeout_secs)
+            .min(24 * 60 * 60) // 上限 24h
+    };
+    let project_root_str = config
+        .general
+        .project_root
+        .clone()
+        .unwrap_or_else(|| ".".to_string());
+    drop(config);
+
+    // 创建 AgentLoop
+    // R20-BUG-001: 使用 clone_shared_with_fresh_token 创建含全新 cancellation_token 的执行器，
+    // 避免上次"取消推理"导致 token 永久 cancelled、后续推理全部立即失败。
+    let mut fresh_executor = state.executor.clone_shared_with_fresh_token();
+    // 项目根目录切换后，新会话执行器的工具工作目录必须跟随当前 project_root。
+    // 否则 executor 的 working_dir 仍是从旧项目快照克隆来的，工具相对路径解析、
+    // Repository Map、项目扫描等都会落在旧目录（如"开心打气球"），agent 无法感知新项目。
+    fresh_executor.context_mut().working_dir = project_root_str.clone();
+    let fresh_executor = Arc::new(fresh_executor);
+    let mut agent = AgentLoop::new(agent_config, provider, fresh_executor);
+
+    // R-插话-001（根因1）：把真实 session_id 交给 AgentLoop。
+    // 此前生产路径从未调用 set_session_id，导致 agent.session_id 恒为 None，
+    // 三个软中断消费点（迭代边界 drain_steering_queue / G14 工具后 / 收尾兜底）
+    // 与 handle_manual_compact 全部静默 return —— 运行中插话与 /compact 从未被注入。
+    agent.set_session_id(session_id.clone());
+
+    // 多模态：将本次发送的图片传入 agent，使图片进入 LLM 上下文。
+    // 此前图片仅被组装进 state.current_messages，但 agent 以 effective_message(纯文本)
+    // 驱动 run()，图片从未进入 agent 上下文导致模型收不到图。
+    if let Some(imgs) = &images {
+        if !imgs.is_empty() {
+            let img_tuples: Vec<(String, String)> = imgs
+                .iter()
+                .map(|i| (i.media_type.clone(), i.data.clone()))
+                .collect();
+            agent.set_initial_images(img_tuples);
+            tracing::info!("已将 {} 张图片注入 Agent Loop", imgs.len());
+        }
+    }
+
+    // 注入沙箱守卫到 Agent Loop：使 strict_mode / network_enabled / 危险命令 / 路径越界
+    // 等「安全与沙箱」设置在 agent 主流程（check_sandbox_guard → guard_operation）中真正生效。
+    // 未注入前 agent.rs 的 check_sandbox_guard 因 sandbox_guard=None 恒返回 Ok(())，
+    // 导致 network_enabled=false / strict_mode 在 agent 对话流程中形同虚设。
+    // 关键：直接共享 AppState.sandbox_guard 的同一个 Arc（而非克隆快照），
+    // 这样 set_config/热重载重建守卫后，正在运行的任务也会即时读到最新
+    // network_enabled / strict_mode，而不是一直停留在会话开始时的旧沙箱策略。
+    {
+        agent.set_sandbox_guard(state.sandbox_guard.clone());
+    }
+
+    // 设置上下文快照存储引用，使 agent 能在运行期间保存 context_snapshot
+    agent.set_context_snapshot_store(state.context_snapshot.clone());
+
+    // 保存取消令牌到 AppState，供 cancel_chat 优雅取消 WaitingApproval
+    *state.cancel_token.write().await = Some(agent.cancellation_token().clone());
+
+    // 设置模型覆盖：前端传入的模型名优先于 provider.default_model
+    // 这样用户在输入框切换模型后立即生效
+    // 注意：当用户选择"让AI自动选择"时，不设置 override_model，
+    // 否则 __sinocode_auto__ 会被传递给 API 调用导致错误
+    if let Some(ref model_name) = model {
+        if model_name != AUTO_MODEL_SELECT {
+            agent.set_override_model(Some(model_name.clone()));
+        } else {
+            // 清除可能存在的旧 override，让 agent 使用 provider.default_model
+            agent.set_override_model(None);
+        }
+    }
+
+    // 设置项目根目录（加载 AGENTS.md 项目指令 + 任务树 + 技术栈检测）
+    agent.set_project_root(std::path::PathBuf::from(&project_root_str));
+
+    // 加载信任工具白名单（从 .sinocode/trusted_tools.json）
+    // 使执行器 check_permission 跳过已信任工具，避免每次会话都弹出权限对话框
+    agent.load_trusted_tools().await;
+
+    // 设置路由器
+    {
+        let router = state.router.read().await;
+        tracing::info!(
+            "路由器状态: provider_count={}, providers={:?}, default={:?}",
+            router.provider_count(),
+            router.list_providers(),
+            router.default_provider_name()
+        );
+        if router.provider_count() > 0 {
+            // 克隆路由器供 AgentLoop 使用
+            let mut cloned_router = ModelRouter::new();
+            for name in router.list_providers() {
+                if let Some(p) = router.get_provider(name) {
+                    cloned_router.add_provider(name.to_string(), p.clone(), None);
+                }
+            }
+            // 设置默认提供商
+            if let Some(default_name) = router.default_provider_name() {
+                cloned_router.set_default_provider(default_name.to_string());
+            }
+            // 复制 state router 的 RouterConfig（避免使用默认的 GPT 模型名，
+            // 否则当 user_override 未设置时自动路由会因找不到 gpt-5-mini 等模型而失败）
+            let state_config = router.router_config().clone();
+            cloned_router.set_router_config(state_config);
+            // 设置模型回退链（从配置中读取）
+            let config = state.config.read().await;
+            if !config.general.fallback_models.is_empty() {
+                cloned_router.set_fallback_models(config.general.fallback_models.clone());
+            }
+            drop(config);
+            // 如果前端指定了模型，设置 user_override 让路由器优先使用该模型
+            if let Some(ref model_name) = model {
+                cloned_router.set_user_override(Some(model_name.clone()));
+                tracing::info!(
+                    "已设置路由器 user_override 为用户选择的模型: {}",
+                    model_name
+                );
+            }
+            agent.set_router(cloned_router);
+        }
+    }
+
+    // 设置思考级别
+    {
+        let level = state.effort_level.read().await;
+        agent.set_effort_level(level.clone());
+    }
+
+    // R15-F4: 同步当前 AgentMode 到 agent.state，使工具白名单在执行层生效
+    {
+        let ms = state.mode_state.read().await;
+        agent.set_agent_mode(ms.current);
+    }
+
+    // 设置子代理管理器（使 task/Review/Simplify 工具可用）
+    {
+        // v1.0.410：努力级别真实接线——按 agent_effort_level 调整子代理并发
+        // （Fast=1 串行，Normal=3，High/Ultra=4 硬上限），随后 clone 给本轮 agent。
+        let effort_concurrency = {
+            let cfg = state.config.read().await;
+            match &cfg.agent.agent_effort_level {
+                sinocode_models::effort::EffortLevel::Fast => 1,
+                sinocode_models::effort::EffortLevel::Normal => 3,
+                sinocode_models::effort::EffortLevel::High
+                | sinocode_models::effort::EffortLevel::Ultra => 4,
+            }
+        };
+        // set_max_concurrent 取 &self（内部 AtomicUsize），读锁即可；
+        // 与后续 execute_parallel 共享同一原子，热改即时可见。
+        let subagent_mgr_guard = state.subagent_manager.read().await;
+        if let Some(manager) = subagent_mgr_guard.as_ref() {
+            manager.set_max_concurrent(effort_concurrency);
+            agent.set_subagent_manager(manager.clone());
+        }
+    }
+
+    // 设置持久化记忆存储（使 agent 自动注入相关记忆到上下文）
+    agent.set_persistent_memory(state.memory_store.clone());
+    {
+        let cfg = state.config.read().await;
+        agent.set_memory_settings(cfg.memory.auto_capture, cfg.memory.recall_budget_chars);
+    }
+
+    // 设置检查点管理器（使回滚功能可用）
+    // 使用项目根目录创建 CheckpointManager，检查点持久化到磁盘
+    // 共享 Arc<CheckpointCallbackWrapper> 到 AppState，使 GUI 能访问检查点列表和 diff
+    {
+        // 更新 AppState 中的项目根目录
+        {
+            let mut root = state.project_root.write().await;
+            *root = project_root_str.clone();
+        }
+
+        let project_root = std::path::PathBuf::from(&project_root_str);
+        match CheckpointManager::default_path(project_root) {
+            Ok(cp_manager) => {
+                let callback = Arc::new(sinocode_core::checkpoint::CheckpointCallbackWrapper::new(
+                    cp_manager,
+                ));
+                // 存入 AppState 供 DiffViewer 等功能访问
+                {
+                    let mut cp = state.checkpoint_callback.write().await;
+                    *cp = Some(callback.clone());
+                }
+                agent.set_checkpoint_callback(callback);
+            }
+            Err(e) => {
+                tracing::warn!("检查点管理器初始化失败，回滚功能不可用: {}", e);
+            }
+        }
+
+        // 设置上下文记忆 Checkpoint 管理器（对标 MiMo-Code 的 checkpoint 记忆系统）
+        // 在上下文压缩时将 LLM 摘要保存到 .sinocode/checkpoint.md，
+        // 在上下文重建时注入到系统提示，实现跨压缩周期的信息保留
+        let memory_cp =
+            sinocode_core::context::CheckpointManager::new(std::path::Path::new(&project_root_str));
+        agent.set_memory_checkpoint(memory_cp);
+    }
+
+    // 设置 MCP 客户端（共享，使 MCP 工具可用）
+    agent
+        .set_mcp_clients_shared(state.mcp_clients.clone())
+        .await;
+
+    // 插件按需 MCP：同一会话复用 Hub（只 initialize 一次）；切换会话时
+    // 断开上一会话的懒连接并从全局注册表注销，再为新会话建空 Hub。
+    {
+        let mut guard = state.on_demand_session.write().await;
+        let hub = match guard.as_ref() {
+            Some((sid, hub)) if sid == &session_id => hub.clone(),
+            other => {
+                if let Some((_, old_hub)) = other {
+                    old_hub.deactivate_all(state.executor.registry()).await;
+                }
+                let hub = sinocode_core::on_demand_mcp::OnDemandMcpHub::new();
+                hub.set_table(state.on_demand_table.read().await.clone())
+                    .await;
+                *guard = Some((session_id.clone(), hub.clone()));
+                hub
+            }
+        };
+        agent.set_on_demand_hub(hub);
+    }
+
+    // 设置 Hook 管理器（使 Agent Loop 在关键生命周期点触发 Hooks）
+    {
+        let plugin_runtime = state.plugin_runtime.read().await;
+        agent.set_hook_manager(plugin_runtime.hook_manager().clone());
+
+        // 注入 Skills 元数据到系统提示（让模型知道有哪些可用 Skill，以及**怎么用**）。
+        //
+        // v1.0.450 修复：改用运行时规范的 `skill_metadata_summary()`。它带标题、标签、
+        // 触发词，以及**最关键的一句**：「如需查看某个 Skill 的完整内容……请用
+        // read_file 读取 `skill://<技能名>` 按需加载」。
+        // 此前 GUI 自己拼了一版只有 `- 名字: 描述` 的裸列表，**漏掉了「怎么加载」这一步**：
+        // 模型只知道存在若干 Skill，却不知道 `skill://` 机制，于是面板里再多的 Skill
+        // 也从不被加载使用（这正是「装了一堆插件却一次没用过」的直接原因）。
+        if !plugin_runtime.list_skill_metadata().is_empty() {
+            agent.set_skills_metadata(plugin_runtime.skill_metadata_summary());
+        }
+    }
+
+    // 加载已有对话历史到 Agent（解决"上下文没有记忆"问题）
+    // 每次 send_message 创建新 AgentLoop，必须将 current_messages 传入
+    // 排除最后一条用户消息（run() 会推入展开后的用户消息，含 @ 引用和模式提示）
+    {
+        let msgs = state.current_messages.read().await;
+        let history: Vec<ModelChatMessage> = if msgs.is_empty() {
+            Vec::new()
+        } else if msgs.last().is_some_and(|m| m.role == "user") {
+            msgs[..msgs.len() - 1].to_vec()
+        } else {
+            msgs.clone()
+        };
+        if !history.is_empty() {
+            tracing::info!("加载 {} 条历史消息到 Agent", history.len());
+            agent.set_messages(history);
+        }
+        drop(msgs);
+
+        // 从会话存储加载 context_snapshot 并恢复到 Agent
+        if !session_id.is_empty() {
+            if let Ok(existing_data) = state.session_store.load(&session_id).await {
+                if let Some(ref ctx_snapshot) = existing_data.context_snapshot {
+                    tracing::info!("从会话存储恢复 context_snapshot: compaction_count={}, summary_hierarchy_len={}",
+                        ctx_snapshot.compaction_count, ctx_snapshot.summary_hierarchy.len());
+                    agent.restore_from_context_snapshot(ctx_snapshot);
+                    // 同时保存到 AppState，供后续保存时使用
+                    {
+                        let mut ctx_guard = state.context_snapshot.write().await;
+                        *ctx_guard = Some(ctx_snapshot.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // 差距一：工具意图日志（按会话隔离目录）。崩溃/续跑时对上次未完成的
+    // 写工具注入"中断标记"。须在 set_messages(history) 之后、subscribe 之前，
+    // 使注入的中断 tool_result 进入发送给模型的序列。
+    if !session_id.is_empty() {
+        if let Some(home) = dirs::home_dir() {
+            let safe = session_id.replace(['/', '\\', ':'], "_");
+            agent.set_tool_intent_log_dir(home.join(".sinocode").join("intents").join(safe));
+            let injected = agent.recover_interrupted_tool_calls();
+            if !injected.is_empty() {
+                tracing::info!(
+                    "崩溃恢复：注入 {} 个工具中断标记: {:?}",
+                    injected.len(),
+                    injected
+                );
+            }
+        }
+    }
+
+    // 订阅事件流
+    let event_rx = agent.subscribe();
+
+    // 获取审批发送端
+    let approval_sender = agent.approval_sender();
+    {
+        let mut tx = state.approval_tx.write().await;
+        *tx = approval_sender;
+    }
+
+    // 获取 ask_user 用户输入发送端
+    let user_input_sender = agent.user_input_sender();
+    {
+        let mut tx = state.user_input_tx.write().await;
+        *tx = user_input_sender.clone();
+    }
+    state
+        .feishu_bridge
+        .set_user_input_tx(user_input_sender)
+        .await;
+
+    // 在后台运行 Agent
+    let app_handle_clone = app_handle.clone();
+    let current_messages = state.current_messages.clone();
+    let session_store = state.session_store.clone();
+    let session_id_clone = session_id.clone();
+
+    // ── Slash 命令解析 & 模式/记忆集成（借鉴 MiMo-Code）──
+    // 1. 如果用户输入以 / 开头，解析为 slash command 并构建增强提示词
+    // 2. /mode <target> 特殊处理：先切换 ModeStateMachine 状态
+    // 3. 非 Build 模式下，在消息前注入模式系统提示段
+    // 4. 基于消息内容检索持久化记忆，注入相关上下文
+    let effective_message = {
+        let mut prompt = message.clone();
+
+        // Slash 命令解析
+        if let Some((cmd, args)) = SlashCommand::parse(&message) {
+            // /mode 特殊处理：先切换模式状态
+            if matches!(cmd, SlashCommand::Mode) && !args.is_empty() {
+                if let Some(target_mode) = AgentMode::parse_str(args.trim()) {
+                    let mut ms = state.mode_state.write().await;
+                    if let Err(e) = ms.transition(target_mode) {
+                        tracing::warn!("模式切换失败: {}", e);
+                    } else {
+                        tracing::info!("通过 /mode 命令切换到 {} 模式", target_mode.display_name());
+                    }
+                }
+            }
+            // v1.0.460：系统类命令在 GUI 真实执行，不再把「请LLM代为执行」的假提示词
+            // 发给模型。旧实现里 /clear 只发一句"上下文已清空"（历史仍在）、/save
+            // /export /rewind /undo /redo /compact 同样是指示模型做它做不到的事——
+            // 这些命令在菜单里看似有效，实际全是假动作（CLI 侧本就真实现，GUI 缺失）。
+            // 此处直接调用对应基础设施，结果以 system 事件回显到对话。
+            match cmd {
+                SlashCommand::Clear => {
+                    state.current_messages.write().await.clear();
+                    *state.context_snapshot.write().await = None;
+                    state.current_events.write().await.clear();
+                    persist_messages_now(state.clone(), &session_id).await;
+                    emit_system_event(
+                        &app_handle,
+                        &session_id,
+                        "✅ 已清空当前会话上下文：后续回复不再引用之前的任何内容。\n\
+                         （界面中的历史消息保留供回看；如需视觉上全新的对话，请用「新对话」按钮。）"
+                            .to_string(),
+                    );
+                    return Ok(session_id);
+                }
+                SlashCommand::Save => {
+                    persist_messages_now(state.clone(), &session_id).await;
+                    emit_system_event(&app_handle, &session_id, "✅ 会话已保存。".to_string());
+                    return Ok(session_id);
+                }
+                SlashCommand::Export => {
+                    match export_session_to_file(state.clone(), &session_id, &args).await {
+                        Ok(path) => emit_system_event(
+                            &app_handle,
+                            &session_id,
+                            format!("✅ 会话已导出：{}", path),
+                        ),
+                        Err(e) => emit_system_event(
+                            &app_handle,
+                            &session_id,
+                            format!("❌ 导出失败：{}", e),
+                        ),
+                    }
+                }
+                SlashCommand::Rewind => {
+                    let arg = args.trim().to_lowercase();
+                    if arg == "list" || arg == "ls" {
+                        // 列出检查点（描述承诺的「无参列出」由 /rewind list 承担；
+                        // 无参默认回滚到最近检查点，与 CLI 和界面回退按钮一致）
+                        let cb = {
+                            let g = state.checkpoint_callback.read().await;
+                            g.clone()
+                        };
+                        let text = match cb {
+                            Some(cb) => {
+                                let cps = cb.manager().list_checkpoints();
+                                if cps.is_empty() {
+                                    "📜 暂无检查点。".to_string()
+                                } else {
+                                    let mut t = String::from("📜 可用检查点（最新在前）：\n");
+                                    for (i, cp) in cps.iter().take(10).enumerate() {
+                                        t.push_str(&format!(
+                                            "{}. [{}] {}（{}）\n",
+                                            i + 1,
+                                            cp.id,
+                                            cp.description,
+                                            cp.created_at.format("%m-%d %H:%M")
+                                        ));
+                                    }
+                                    t.push_str("\n输入 /rewind 回滚到最近一个检查点。");
+                                    t
+                                }
+                            }
+                            None => "检查点管理器未初始化。".to_string(),
+                        };
+                        emit_system_event(&app_handle, &session_id, text);
+                    } else {
+                        match crate::commands::changes::rewind_last_checkpoint(state.clone()).await
+                        {
+                            Ok(r) => {
+                                emit_system_event(
+                                    &app_handle,
+                                    &session_id,
+                                    format!("⏪ {}（对话视图将自动刷新）", r.message),
+                                );
+                                let _ = app_handle.emit("reload-active-session", ());
+                            }
+                            Err(e) => emit_system_event(
+                                &app_handle,
+                                &session_id,
+                                format!("❌ 回滚失败：{}", e),
+                            ),
+                        }
+                    }
+                    return Ok(session_id);
+                }
+                SlashCommand::Undo => {
+                    let text = match state.executor.undo_last().await {
+                        Ok(msg) => format!("↩️ {}", msg),
+                        Err(e) => format!("❌ 撤销失败：{}", e),
+                    };
+                    emit_system_event(&app_handle, &session_id, text);
+                    return Ok(session_id);
+                }
+                SlashCommand::Redo => {
+                    let text = match state.executor.redo_last().await {
+                        Ok(msg) => format!("↪️ {}", msg),
+                        Err(e) => format!("❌ 重做失败：{}", e),
+                    };
+                    emit_system_event(&app_handle, &session_id, text);
+                    return Ok(session_id);
+                }
+                SlashCommand::Compact => {
+                    // 复用 compress_context 同一路径：运行中入队软中断，空闲直接压缩
+                    let text = match crate::commands::context::compress_context(
+                        state.clone(),
+                        app_handle.clone(),
+                        Some(args.clone()),
+                        Some(session_id.clone()),
+                    )
+                    .await
+                    {
+                        Ok(mode) => {
+                            if mode == "queued" {
+                                "🧹 已请求压缩上下文：将在当前任务的安全点执行。".to_string()
+                            } else {
+                                "🧹 上下文已压缩。".to_string()
+                            }
+                        }
+                        Err(e) => format!("❌ 压缩失败：{}", e),
+                    };
+                    emit_system_event(&app_handle, &session_id, text);
+                    return Ok(session_id);
+                }
+                _ => {}
+            }
+            // 其余命令（提示词类 / 工作流类）：构建增强提示词
+            let result = build_slash_prompt(&cmd, &args, None);
+            prompt = result.prompt;
+            tracing::info!(
+                "Slash 命令 /{} 已展开为提示词（{} 字符）",
+                cmd.name(),
+                prompt.len()
+            );
+        }
+
+        // 模式系统提示段注入（非 Build 模式）
+        {
+            let ms = state.mode_state.read().await;
+            if ms.current != AgentMode::Build {
+                let segment = ms.current.system_prompt_segment();
+                if !segment.is_empty() {
+                    prompt = format!("{}\n\n{}", segment, prompt);
+                }
+            }
+        }
+
+        // 持久化记忆上下文注入（基于消息内容检索相关记忆）
+        {
+            let store = state.memory_store.read().await;
+            match store.inject_context(&message, 3) {
+                Ok(memory_ctx) if !memory_ctx.is_empty() => {
+                    prompt = format!("{}\n\n---\n用户请求：{}", memory_ctx, prompt);
+                    tracing::info!("已注入 {} 字符的持久化记忆上下文", memory_ctx.len());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!("记忆上下文注入失败: {}", e);
+                }
+            }
+        }
+
+        prompt
+    };
+
+    // E4: clone pending_messages 供 spawn 任务完成后检查队列
+    let pending_messages_clone = state.pending_messages.clone();
+    let app_handle_for_queue = app_handle.clone();
+    // Bug M3 修复：clone cancel_token 的 Arc 供 spawn 任务完成后清理
+    let cancel_token_state = state.cancel_token.clone();
+    // 克隆 context_snapshot 的 Arc，供 spawn 内访问最新值
+    let context_snapshot_arc = state.context_snapshot.clone();
+    // R21-FIX-004/001: 克隆运行时状态 Arc，供 async move 内部访问（避免 move state）
+    let spawn_iteration_count = state.current_iteration_count.clone();
+    let spawn_tool_call_decisions = state.current_tool_call_decisions.clone();
+    // 审计日志：agent.run() 按值消费 AgentLoop，无法在运行结束后再调用其方法，
+    // 因此单独持有共享 guard 的 Arc，用于本轮结束时把待写审计条目落盘。
+    let audit_guard_for_run = state.sandbox_guard.clone();
+    // v1.0.438：闭包外先取好项目根（async move 内部已不能再借用 state），
+    // 供三处保存会话时记录项目归属，实现对话历史按项目隔离。
+    // 直接存规范化结果 —— 同一 async 块内多处使用同一个 String 会被反复 move，
+    // 预先算好只算一次，各处 clone 即可。
+    let spawn_project_root = {
+        let n =
+            sinocode_core::session_store::normalize_project_root(&get_project_root(&state).await);
+        if n.is_empty() {
+            None
+        } else {
+            Some(n)
+        }
+    };
+
+    let handle = tauri::async_runtime::spawn(async move {
+        let session_id = session_id_clone.clone();
+
+        // 将 agent.run() 和事件消费放在两个并发 task 中，
+        // 确保事件在 Agent 运行期间实时推送到前端，而非运行完成后才消费。
+        //
+        // agent_run_task: 运行 Agent，产生事件到 event_tx
+        // event_consume_task: 消费 event_rx，将事件 emit 到前端
+        // 两个 task 并发执行，通过 oneshot channel 传递运行结果
+
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        // done 信号：agent_run 完成后通知 event_consume 进入排空模式
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // v1.0.326：本轮运行的保存防覆盖守卫（周期快照 vs 最终/失败保存互斥）
+        let save_guard = Arc::new(RunSaveGuard::default());
+        let tick_save_guard = save_guard.clone();
+
+        // Task 1: 运行 Agent（使用经 slash 命令展开、模式/记忆增强后的 effective_message）
+        // 使用 catch_unwind 捕获 panic，防止 Agent 静默崩溃导致前端无响应
+        // 添加超时检测：如果 Agent 运行超过 agent_timeout_secs 秒仍未完成，
+        // 主动发送 error 事件，防止前端无限等待。
+        // 注意：agent_timeout_secs 与 inference_timeout_secs 解耦——
+        // 后者保护单次 LLM 调用（默认 120s），前者保护整个 agent.run()（默认 1800s）。
+        let agent_run = async move {
+            tracing::info!(
+                "Agent 任务开始执行，消息长度: {} 字符，静止超时: {}s，外层兜底: {}s",
+                effective_message.len(),
+                agent_timeout_secs,
+                agent_outer_timeout_secs
+            );
+            let timeout = tokio::time::Duration::from_secs(agent_outer_timeout_secs);
+            let result = tokio::time::timeout(
+                timeout,
+                AssertUnwindSafe(agent.run(effective_message.clone())).catch_unwind(),
+            )
+            .await;
+            // 审计日志：本轮 run（成功/失败/超时/panic）结束后立刻把待写队列落盘，
+            // 否则用户关闭窗口或进程退出时，尚未写盘的审计证据会随内存一起丢失。
+            if let Err(e) = audit_guard_for_run.read().await.flush_audit().await {
+                tracing::warn!("Agent 运行结束：审计日志落盘失败: {}", e);
+            }
+            // 通知 event_consume：agent 已完成，进入排空模式
+            let _ = done_tx.send(());
+            match result {
+                Ok(Ok(r)) => {
+                    tracing::info!(
+                        "Agent 运行完成，结果: {}",
+                        if r.is_ok() { "成功" } else { "失败" }
+                    );
+                    let _ = result_tx.send(r);
+                }
+                Ok(Err(panic)) => {
+                    let msg = if let Some(s) = panic.downcast_ref::<&str>() {
+                        s.to_string()
+                    } else if let Some(s) = panic.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "未知 panic 类型".to_string()
+                    };
+                    tracing::error!("Agent 运行 panic: {}", msg);
+                    let _ = result_tx.send(Err(sinocode_core::error::CoreError::Internal(
+                        format!("Agent 运行时发生 panic: {}", msg),
+                    )));
+                }
+                Err(_) => {
+                    tracing::error!(
+                        "Agent 运行异常挂死（外层兜底 {}s 触发）",
+                        agent_outer_timeout_secs
+                    );
+                    let _ = result_tx.send(Err(sinocode_core::error::CoreError::Internal(
+                        format!("Agent 运行异常挂死（超过外层兜底 {} 秒），任务已终止。若任务确实还在推进，请增加 agent_timeout_secs 配置或拆分任务。", agent_outer_timeout_secs),
+                    )));
+                }
+            }
+        };
+
+        // Task 2: 实时消费事件流并推送到前端
+        // 注意：event_tx 在 ToolExecutor 中有 clone，导致 event_rx 永远不会收到 None。
+        // 解决方案：使用 done 信号，agent 完成后切换到超时排空模式（2秒），
+        // 确保所有残余事件被消费后退出，避免 event_consume 永久挂起。
+        let event_app_handle = app_handle_clone.clone();
+        let consume_events = collected_events.clone();
+        // 周期增量保存：克隆所需引用供事件消费任务内使用
+        let save_session_store = session_store.clone();
+        let save_current_messages = current_messages.clone();
+        let save_events = collected_events.clone();
+        let save_context_snapshot = context_snapshot_arc.clone();
+        // 每 2 秒保存一次会话快照，防止 Agent 长时间运行期间断电/进程被杀丢失历史
+        let mut save_interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
+        save_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // R21-FIX-004/001: 为 event_consume 闭包 clone 一份（避免 move 原始变量供后续代码使用）
+        let ec_iteration_count = spawn_iteration_count.clone();
+        let ec_tool_call_decisions = spawn_tool_call_decisions.clone();
+        // v1.0.438：`event_consume` 是 async move 闭包，会把捕获的变量 move 走。
+        // 闭包内（周期快照保存）用这一份克隆，闭包外的完成/错误保存仍用原变量。
+        let ec_project_root = spawn_project_root.clone();
+        let event_consume = async move {
+            if let Some(mut rx) = event_rx {
+                let mut done_rx = done_rx;
+                // 思考事件前端推送限流：agent.rs 已按 50ms 合并小块，此处再做第二层
+                // 降频（100ms 内最多推送一条 thinking），防止快速模型 thinking 洪泛
+                // 冲击 IPC 与前端渲染主线程（冻结根因）。被限流的 thinking 仍会持久化，
+                // 保证会话回放内容完整。
+                let mut last_thinking_emit: Option<std::time::Instant> = None;
+                const THINKING_EMIT_MIN_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_millis(100);
+                // 命令输出事件限流：run_command 可能瞬间产出海量行（目录递归/大文件/长日志），
+                // 逐条 emit 会洪泛 IPC 与前端渲染主线程（冻结根因）。100ms 内最多推送一条，
+                // 其余仅持久化，保证 UI 始终可响应。
+                let mut last_command_output_emit: Option<std::time::Instant> = None;
+                const COMMAND_OUTPUT_EMIT_MIN_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_millis(100);
+                // 工具调用事件限流：模型陷入"思考+工具调用循环"时（冻结场景），
+                // 数百次 tool_call_started/finished 在短时间内连续 emit，逐条推送会
+                // 洪泛 IPC 与前端渲染主线程。100ms 内最多推送一条，其余仅持久化。
+                //
+                // 注意：ToolCallStarted 与 ToolCallFinished 必须使用独立计时器，
+                // 且 ToolCallFinished 永不限流。此前两者共用一个计时器，导致
+                // read_file 等快速工具调用（<100ms 完成）的 finished 事件被限流
+                // 丢弃，前端永远收不到完成通知，工具卡片一直显示"运行中"。
+                let mut last_tool_call_started_emit: Option<std::time::Instant> = None;
+                const TOOL_CALL_STARTED_EMIT_MIN_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_millis(100);
+                loop {
+                    tokio::select! {
+                        // 周期增量保存
+                        _ = save_interval.tick() => {
+                            let iter = *ec_iteration_count.read().await;
+                            let decisions = ec_tool_call_decisions.read().await.clone();
+                            persist_session_snapshot(
+                                save_session_store.clone(),
+                                &session_id,
+                                save_current_messages.clone(),
+                                save_events.clone(),
+                                sinocode_core::session::SessionStatus::Running,
+                                None,
+                                Some(save_context_snapshot.clone()),
+                                iter,
+                                decisions,
+                                Some(&tick_save_guard),
+                                // v1.0.438：记录项目归属，供对话历史隔离
+                                ec_project_root.clone(),
+                            ).await;
+                        }
+                        // 正常接收事件
+                        event = rx.recv() => {
+                            match event {
+                                Some(event) => {
+                                    // v1.0.202：事件数据构造提取为 build_agent_event_data，
+                                    // 与排空模式共用，避免两处构造逻辑漂移（排空模式曾因此
+                                    // 丢失 InferenceComplete 完整正文）。
+                                    let event_data = build_agent_event_data(&session_id, &event);
+
+                                    // 实时推送事件到前端（thinking/command_output/tool_call_started 事件限流：
+                                    // 100ms 内最多推送一条，其余仅持久化，避免高频事件洪泛
+                                    // 拖垮前端渲染主线程。tool_call_finished 永不限流，确保前端
+                                    // 始终能收到工具调用完成通知，避免工具卡片永久显示"运行中"）
+                                    let is_thinking = matches!(event, AgentStreamEvent::Thinking { .. });
+                                    let is_command_output =
+                                        matches!(event, AgentStreamEvent::CommandOutput { .. });
+                                    let is_tool_call_started = matches!(
+                                        event,
+                                        AgentStreamEvent::ToolCallStarted { .. }
+                                    );
+                                    // tool_call_finished 永不限流（见上方注释），无需标记变量
+                                    let throttled = if is_thinking {
+                                        last_thinking_emit
+                                            .map(|t| t.elapsed() < THINKING_EMIT_MIN_INTERVAL)
+                                            .unwrap_or(false)
+                                    } else if is_command_output {
+                                        last_command_output_emit
+                                            .map(|t| t.elapsed() < COMMAND_OUTPUT_EMIT_MIN_INTERVAL)
+                                            .unwrap_or(false)
+                                    } else if is_tool_call_started {
+                                        last_tool_call_started_emit
+                                            .map(|t| t.elapsed() < TOOL_CALL_STARTED_EMIT_MIN_INTERVAL)
+                                            .unwrap_or(false)
+                                    } else {
+                                        // tool_call_finished 及其它事件永不限流
+                                        false
+                                    };
+                                    if !throttled {
+                                        if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
+                                            tracing::warn!("推送 Agent 事件到前端失败: {}", e);
+                                        }
+                                        if is_thinking {
+                                            last_thinking_emit = Some(std::time::Instant::now());
+                                        } else if is_command_output {
+                                            last_command_output_emit = Some(std::time::Instant::now());
+                                        } else if is_tool_call_started {
+                                            last_tool_call_started_emit = Some(std::time::Instant::now());
+                                        }
+                                    }
+
+                                    // 收集事件用于会话恢复（剔除无展示价值的状态变更事件）
+                                    if !matches!(event, AgentStreamEvent::StateChanged { .. }) {
+                                        consume_events.write().await.push(event.clone());
+                                    }
+
+                                    // R21-FIX-004: 实时更新当前迭代计数，用于保存到 session 恢复状态栏 Iter
+                                    if let AgentStreamEvent::InferenceStart { iteration, .. } = &event {
+                                        *ec_iteration_count.write().await = *iteration;
+                                    } else if let AgentStreamEvent::SessionStats { iteration_count, .. } = &event {
+                                        *ec_iteration_count.write().await = *iteration_count;
+                                    }
+                                }
+                                None => break, // channel 已关闭
+                            }
+                        }
+                        // agent_run 完成，进入排空模式：继续消费残余事件，但 2 秒后强制退出
+                        _ = &mut done_rx => {
+                            tracing::info!("Agent 已完成，事件消费进入排空模式（2秒超时）");
+                            loop {
+                                match tokio::time::timeout(
+                                    tokio::time::Duration::from_secs(2),
+                                    rx.recv(),
+                                ).await {
+                                    Ok(Some(event)) => {
+                                        // v1.0.202 修复：排空模式与主循环共用 build_agent_event_data，
+                                        // 携带完整事件数据。此前仅 Done/Error/SessionStats 有完整数据，
+                                        // 其余事件（含 InferenceComplete）退化为空 data——任务收尾竞态下
+                                        // 总结正文为空被前端丢弃，实时渲染只能用丢片的 token 累积，
+                                        // 导致完成总结缺行且未格式化（重开软件才正常）。
+                                        let event_data = build_agent_event_data(&session_id, &event);
+                                        if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
+                                            tracing::warn!("排空模式推送事件失败: {}", e);
+                                        }
+                                        if !matches!(event, AgentStreamEvent::StateChanged { .. }) {
+                                            consume_events.write().await.push(event);
+                                        }
+                                    }
+                                    Ok(None) => break, // channel 已关闭
+                                    Err(_) => {
+                                        tracing::info!("事件排空超时退出（2秒）");
+                                        break;
+                                    }
+                                }
+                            }
+                            break; // 退出外层循环
+                        }
+                    }
+                }
+            }
+        };
+
+        // 并发运行 Agent 和事件消费，当外层任务被 abort 时两者同时被取消
+        // P7.3g: event_consume 同样用 catch_unwind 包裹，与 agent_run 对称。
+        // 若 event_consume panic（如 emit 或序列化异常），panic 会通过 join! 传播，
+        // 导致整个 spawn 任务 panic，JoinHandle 错误被静默丢弃，前端无响应。
+        let event_consume_safe = AssertUnwindSafe(event_consume).catch_unwind();
+        let (_agent_outcome, event_consume_outcome) = tokio::join!(agent_run, event_consume_safe);
+        if let Err(panic_payload) = event_consume_outcome {
+            tracing::error!("event_consume 发生 panic: {:?}", panic_payload);
+        }
+
+        // 获取运行结果
+        let result = result_rx.await.unwrap_or_else(|_| {
+            Err(sinocode_core::error::CoreError::Internal(
+                "Agent 运行结果获取失败".to_string(),
+            ))
+        });
+
+        // 处理 Agent 运行结果
+        match result {
+            Ok((output, agent_messages)) => {
+                // 竞态窗口残留 steer 接管：Agent 运行期间用户发送的补充消息
+                // （queue_user_steer → soft_interrupt 队列）若在最后一次迭代边界之后
+                // 才到达（Agent 已不会再进入新迭代边界消费），会残留队列无人处理，
+                // 导致"消息排队了但没真正发给 LLM"。此处将残留的用户消息转交 E4
+                // pending_messages 队列，由下方 E4 逻辑 emit `process-queued-message`
+                // 让前端重新发送，形成闭环（Agent 运行中的常规消息仍走迭代边界注入）。
+                {
+                    let leftover = sinocode_core::soft_interrupt::take_source_soft_interrupt(
+                        &session_id_clone,
+                        sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
+                    );
+                    if !leftover.is_empty() {
+                        tracing::info!(
+                            "QueuedMessages: Agent 完成，转交 {} 条残留补充消息到 E4 队列",
+                            leftover.len()
+                        );
+                        let mut queue = pending_messages_clone.lock().await;
+                        for i in leftover {
+                            queue.push_back(QueuedMessage {
+                                message: i.content,
+                                images: None,
+                                model: None,
+                            });
+                        }
+                    }
+                }
+
+                // v1.0.326：先标记运行结束，再替换消息并最终保存——残留的周期快照
+                // 持锁后会看到 finished=true 而放弃，杜绝旧消息覆盖最终结果。
+                save_guard.mark_finished();
+
+                // 用 Agent 返回的完整消息历史替换 current_messages
+                // 这解决了"上下文没有记忆"问题：agent_messages 包含完整的对话历史
+                // （之前的历史 + 本次用户消息 + 工具调用 + 工具结果 + 最终回复）
+                // 过滤 system 角色消息（系统提示词每次由 step_build_prompt 重新生成，
+                // 避免加载会话时显示系统提示词）
+                {
+                    let mut msgs = current_messages.write().await;
+                    msgs.clear();
+                    for m in agent_messages {
+                        // 过滤 system 消息（每轮重建）与 few-shot 教学消息（每轮重新注入，
+                        // 不能作为聊天历史累积，否则恢复/续聊时重复发送并误导模型）
+                        if m.role != "system" && m.name.as_deref() != Some("fewshot") {
+                            msgs.push(m);
+                        }
+                    }
+                    // Error 输出时 agent 未将错误消息推入 self.messages，需手动追加
+                    if let AgentOutput::Error(err) = &output {
+                        msgs.push(ModelChatMessage::assistant(format!("[错误] {}", err)));
+                    }
+                }
+
+                // 最终保存（Completed）：与周期快照共用守卫锁，内部会再次过滤
+                // system 消息与 session-context 信封
+                let iter = *spawn_iteration_count.read().await;
+                let decisions = spawn_tool_call_decisions.read().await.clone();
+                persist_session_snapshot(
+                    session_store.clone(),
+                    &session_id_clone,
+                    current_messages.clone(),
+                    collected_events.clone(),
+                    sinocode_core::session::SessionStatus::Completed,
+                    None,
+                    Some(context_snapshot_arc.clone()),
+                    iter,
+                    decisions,
+                    Some(&save_guard),
+                    // v1.0.438：记录项目归属，供对话历史隔离
+                    spawn_project_root.clone(),
+                )
+                .await;
+            }
+            Err(e) => {
+                tracing::error!("Agent 运行失败: {}", e);
+                let event_data = AgentEventData {
+                    event_type: "error".to_string(),
+                    session_id: session_id_clone.clone(),
+                    data: serde_json::json!({ "message": format!("Agent 运行失败: {}", e) }),
+                };
+                let _ = app_handle_clone.emit("agent-event", &event_data);
+
+                // v1.0.326：失败路径同样先置位 finished，防止周期快照覆盖错误态保存
+                save_guard.mark_finished();
+                let iter = *spawn_iteration_count.read().await;
+                let decisions = spawn_tool_call_decisions.read().await.clone();
+                persist_session_snapshot(
+                    session_store.clone(),
+                    &session_id_clone,
+                    current_messages.clone(),
+                    collected_events.clone(),
+                    sinocode_core::session::SessionStatus::Error,
+                    None,
+                    Some(context_snapshot_arc.clone()),
+                    iter,
+                    decisions,
+                    Some(&save_guard),
+                    // v1.0.438：记录项目归属，供对话历史隔离
+                    spawn_project_root.clone(),
+                )
+                .await;
+            }
+        }
+        // Agent 句柄由下一次 send_message 或 stop_inference 清理
+
+        // Bug M3 修复：推理正常完成（Ok 或 Err）后清理 cancel_token，
+        // 避免下一次推理前残留的旧 token 被误触发；
+        // 下一次 send_message 时会重新写入新 token（见 1112 行）
+        *cancel_token_state.write().await = None;
+
+        // E4: Queued Prompts — 推理完成后检查队列，自动处理下一条排队消息
+        {
+            let mut queue = pending_messages_clone.lock().await;
+            if let Some(next_msg) = queue.pop_front() {
+                let remaining = queue.len();
+                drop(queue); // 释放队列锁
+                tracing::info!(
+                    "推理完成，自动处理队列中的下一条消息（剩余 {} 条）：{}",
+                    remaining,
+                    next_msg.message
+                );
+                let _ = app_handle_for_queue.emit(
+                    "process-queued-message",
+                    serde_json::json!({
+                        "message": next_msg.message,
+                        "images": next_msg.images,
+                        "model": next_msg.model,
+                        "queue_remaining": remaining
+                    }),
+                );
+            }
+        }
+    });
+
+    // 保存 Agent 句柄
+    {
+        let mut handle_guard = state.agent_handle.write().await;
+        *handle_guard = Some(handle);
+    }
+
+    Ok(session_id)
+}
+
+/// E4: 获取待处理消息队列
+#[tauri::command]
+pub(crate) async fn get_pending_messages(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let queue = state.pending_messages.lock().await;
+    Ok(queue
+        .iter()
+        .map(|msg| {
+            serde_json::json!({
+                "message": msg.message,
+                "has_images": msg.images.is_some(),
+                "model": msg.model,
+            })
+        })
+        .collect())
+}
+
+/// E4: 清空待处理消息队列
+#[tauri::command]
+pub(crate) async fn clear_pending_messages(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    let mut queue = state.pending_messages.lock().await;
+    let count = queue.len();
+    queue.clear();
+    Ok(count)
+}
+
+/// 获取对话历史
+#[tauri::command]
+pub(crate) async fn get_messages(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<ChatMessageData>, String> {
+    let messages = state.current_messages.read().await;
+    Ok(messages
+        .iter()
+        .map(|m| ChatMessageData {
+            role: m.role.clone(),
+            content: m.content.as_text(),
+            tool_calls: m.tool_calls.as_ref().map(|tcs| {
+                tcs.iter()
+                    .map(|tc| ToolCallData {
+                        id: tc.id.clone(),
+                        name: tc.function.name.clone(),
+                        arguments: tc.function.arguments.clone(),
+                    })
+                    .collect()
+            }),
+        })
+        .collect())
+}
+
+/// 停止当前推理
+#[tauri::command]
+pub(crate) async fn stop_inference(
+    state: tauri::State<'_, Arc<AppState>>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    tracing::info!(
+        "收到停止推理请求，会话: {}",
+        state
+            .current_session_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default()
+    );
+    // 先取出句柄并释放锁，避免嵌套锁获取导致死锁
+    let handle_to_abort = {
+        let mut handle_guard = state.agent_handle.write().await;
+        handle_guard.take()
+    };
+
+    if let Some(handle) = handle_to_abort {
+        // 读取当前 session_id，用于发送 done 事件
+        let session_id = state
+            .current_session_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default();
+
+        // 先触发取消令牌：让 WaitingApproval 的 tokio::select! 优雅退出
+        // 若 agent 正阻塞在 approval_rx.recv().await，token.cancel() 会立即唤醒
+        let cancel_token = { state.cancel_token.write().await.take() };
+        if let Some(token) = &cancel_token {
+            token.cancel();
+        }
+
+        // 再 abort tokio task，取消整个 agent_run + event_consume
+        // abort 作为兜底：若 agent 不在 WaitingApproval（如推理中），仍需 abort 强制取消
+        handle.abort();
+
+        // 清除审批通道（避免泄漏；此时 Agent task 已被取消，不会再使用）
+        *state.approval_tx.write().await = None;
+        // 清除 ask_user 用户输入通道（避免泄漏）
+        *state.user_input_tx.write().await = None;
+        state.feishu_bridge.set_user_input_tx(None).await;
+
+        // v1.0.434：中断提示精简为**一行**。
+        //
+        // 此前这里会拼一段结构化「进度报告」：任务步骤 ✅/⬜ 列表、工具调用次数、
+        // 「中断原因」「执行情况」「您可以在新对话中继续执行剩余任务」……
+        // 这些都是**编造出来的收尾文案**：
+        // - 步骤进度在任务步骤条里已经实时展示过，中断后再复述一遍纯属重复；
+        // - 工具调用次数对「接下来做什么」没有决策价值；
+        // - 「请在新对话继续」是未经请求的指导 —— 主流 harness
+        //   （Claude Code / Codex / Aider）中断时只做一件事：停下 + 一行提示。
+        //
+        // 仍需保留 `<interrupt-start>` 标记（不能整段删掉）：前端
+        // chatTransformers 靠它把本轮判定为「中断」而非「正常完成」——
+        // 否则 done 事件会补一个 `<summary-start>` 标记，把中断轮误判为已完成，
+        // 并且已流式输出的正文会被覆盖。进度信息由 interrupt_reason + 前端横幅承担。
+        let summary = "<interrupt-start>\n⚠ 任务已被您主动中断\n</interrupt-end>".to_string();
+
+        // 追加到事件流，确保会话持久化后重载仍能看到中断总结
+        state
+            .current_events
+            .write()
+            .await
+            .push(AgentStreamEvent::InferenceComplete {
+                content: summary.clone(),
+                has_tool_calls: false,
+                prompt_tokens: None,
+                completion_tokens: None,
+                cache_read_tokens: None,
+                cache_creation_tokens: None,
+                cost_usd: None,
+                context_usage_ratio: None,
+                context_capacity: None,
+                model_name: None,
+                created_at: None,
+            });
+
+        // 保存已产生的会话快照：abort 后最终保存逻辑不会执行，
+        // 这里主动保存一次，避免用户中断时已产生的消息/工具事件丢失
+        if !session_id.is_empty() {
+            let iter = *state.current_iteration_count.read().await;
+            let decisions = state.current_tool_call_decisions.read().await.clone();
+            persist_session_snapshot(
+                state.session_store.clone(),
+                &session_id,
+                state.current_messages.clone(),
+                state.current_events.clone(),
+                sinocode_core::session::SessionStatus::Running,
+                Some("用户手工中断".to_string()),
+                Some(state.context_snapshot.clone()),
+                iter,
+                decisions,
+                None,
+                // v1.0.438：记录项目归属，供对话历史隔离
+                Some(sinocode_core::session_store::normalize_project_root(
+                    &get_project_root(&state).await,
+                )),
+            )
+            .await;
+        }
+
+        // 向前端发送中断总结事件（前端渲染为结构化总结）
+        let summary_event = AgentEventData {
+            event_type: "inference_complete".to_string(),
+            session_id: session_id.clone(),
+            data: serde_json::json!({ "content": summary, "has_tool_calls": false }),
+        };
+        if let Err(e) = app_handle.emit("agent-event", &summary_event) {
+            tracing::warn!("发送中断总结事件到前端失败: {}", e);
+        }
+
+        // 向前端发送 done 事件，让 UI 停止转圈
+        // 关键：abort 后 tokio::join! 之后的代码（result_rx.await、会话保存、done/error 事件）
+        // 全部不会执行，event_consume 也不会发送残余事件。
+        // 因此必须显式发送 done 事件到前端，否则前端永远收不到 done/error 事件。
+        // 使用 done 而非 error：取消是用户主动行为，不应显示为错误消息。
+        // done 事件在 useAgent 中会 setIsRunning(false)，在 appendEvents 中仅 flushStreaming 不生成显示项。
+        let event_data = AgentEventData {
+            event_type: "done".to_string(),
+            session_id,
+            data: serde_json::json!({ "message": "任务已取消" }),
+        };
+        if let Err(e) = app_handle.emit("agent-event", &event_data) {
+            tracing::warn!("发送取消事件到前端失败: {}", e);
+        }
+
+        tracing::info!("用户中断 Agent 推理，已发送 done 事件到前端");
+        Ok(())
+    } else {
+        Err("当前没有正在运行的推理任务".to_string())
+    }
+}
+
+/// 记录当前会话被中断的原因（前端在检测到本轮任务超时/无响应时调用，
+/// 以便重开应用后仍能恢复显示中断提示）。用户主动停止已由 stop_inference 直接持久化。
+#[tauri::command]
+pub(crate) async fn set_session_interrupt(
+    state: tauri::State<'_, Arc<AppState>>,
+    reason: String,
+) -> Result<(), String> {
+    let session_id = state
+        .current_session_id
+        .read()
+        .await
+        .clone()
+        .unwrap_or_default();
+    if session_id.is_empty() {
+        return Ok(());
+    }
+    let session_store = state.session_store.clone();
+    match session_store.load(&session_id).await {
+        Ok(mut data) => {
+            data.interrupt_reason = Some(reason);
+            if let Err(e) = session_store.save_data(&data).await {
+                tracing::warn!("保存中断原因失败: {}", e);
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("加载会话失败: {}", e)),
+    }
+}
+
+/// 子代理信息（前端展示用）
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SubagentInfoDto {
+    id: String,
+    name: String,
+    agent_type: String,
+    status: String,
+    started_at: String,
+    elapsed_secs: u64,
+}
+
+/// 列出当前活跃的子代理
+#[tauri::command]
+pub(crate) async fn list_subagents(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<SubagentInfoDto>, String> {
+    // 先 clone Arc 释放读锁，避免跨 list_active().await 持有外层锁
+    let mgr = {
+        let mgr_guard = state.subagent_manager.read().await;
+        mgr_guard.as_ref().map(|m| m.clone())
+    };
+    if let Some(mgr) = mgr {
+        let infos = mgr.list_active().await;
+        let now = chrono::Utc::now();
+        Ok(infos
+            .into_iter()
+            .map(|info| SubagentInfoDto {
+                id: info.id,
+                name: info.name,
+                agent_type: format!("{:?}", info.agent_type).to_lowercase(),
+                status: format!("{:?}", info.status).to_lowercase(),
+                started_at: info.started_at.to_rfc3339(),
+                elapsed_secs: (now - info.started_at).num_seconds().max(0) as u64,
+            })
+            .collect())
+    } else {
+        Ok(vec![])
+    }
+}
+
+/// 取消指定子代理
+#[tauri::command]
+pub(crate) async fn cancel_subagent(
+    id: String,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    // 先 clone Arc 释放读锁，避免跨 cancel().await 持有外层锁（cancel 内部获取 active_agents 写锁）
+    let mgr = {
+        let mgr_guard = state.subagent_manager.read().await;
+        mgr_guard
+            .as_ref()
+            .map(|m| m.clone())
+            .ok_or_else(|| "子代理管理器未初始化".to_string())?
+    };
+    mgr.cancel(&id).await.map_err(|e| e.to_string())
+}
+
+/// 健康检查返回结构
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct HealthCheckResult {
+    connected: bool,
+    /// 失败时的错误信息（连接成功时为 None）
+    error: Option<String>,
+    /// 使用的 provider 名称
+    provider: Option<String>,
+    /// 使用的模型名称
+    model: Option<String>,
+}
+
+/// 连接健康检查
+///
+/// 尝试使用 provider 发送一个最小请求，验证 API 连接是否可用。
+/// 当传入 model 参数时，遍历所有已注册提供商找到支持该模型的提供商进行检测；
+/// 否则使用当前默认 provider 检测。
+/// 注意：健康检查会消耗少量 API token。
+#[tauri::command]
+pub(crate) async fn health_check(
+    state: tauri::State<'_, Arc<AppState>>,
+    model: Option<String>,
+) -> Result<HealthCheckResult, String> {
+    let config = state.config.read().await;
+    let provider_name = config.general.default_provider.clone();
+    drop(config);
+
+    if provider_name.is_empty() {
+        return Ok(HealthCheckResult {
+            connected: false,
+            error: Some("未配置默认模型提供商".to_string()),
+            provider: None,
+            model: None,
+        });
+    }
+
+    // 根据模型名查找正确的提供商（类似 send_message 的查找逻辑）
+    let provider = if let Some(model_name) = &model {
+        let router = state.router.read().await;
+        let mut found_provider: Option<Arc<dyn ModelProvider>> = None;
+        for name in router.list_providers() {
+            if let Some(p) = router.get_provider(name) {
+                let cfg = p.config();
+                // 优先按 available_models 匹配；若不匹配，再按 provider 的默认 model 字段匹配
+                // （某些 provider 的 default_model 与 available_models 不一致，按此也能锁定归属）。
+                if cfg.available_models.iter().any(|m| m == model_name)
+                    || cfg.default_model == *model_name
+                {
+                    found_provider = Some(p.clone());
+                    tracing::info!("健康检查: 模型 '{}' 匹配到提供商 '{}'", model_name, name);
+                    break;
+                }
+            }
+        }
+        if found_provider.is_none() {
+            tracing::warn!(
+                "健康检查: 模型 '{}' 未匹配到任何提供商，使用默认提供商",
+                model_name
+            );
+        }
+        found_provider.or_else(|| {
+            router
+                .default_provider_name()
+                .and_then(|n| router.get_provider(n).cloned())
+        })
+    } else {
+        state.get_default_provider().await
+    };
+
+    match provider {
+        Some(provider) => {
+            let cfg = provider.config();
+            let default_model = cfg.default_model.clone();
+            let available_models = cfg.available_models.clone();
+
+            // R20-BUG-002: 健康检查使用的模型：
+            // 1. 优先使用前端传入的 model（用户在 ChatPanel 切换的模型）
+            // 2. 其次 default_model，但如果它不在 available_models 中
+            //    （且 available_models 非空），则使用 available_models 的第一个模型
+            let model = if let Some(m) = model {
+                m
+            } else if !available_models.is_empty() && !available_models.contains(&default_model) {
+                tracing::warn!(
+                    "健康检查: default_model '{}' 不在 available_models {:?} 中，改用 '{}'",
+                    default_model,
+                    available_models,
+                    available_models[0]
+                );
+                available_models[0].clone()
+            } else {
+                default_model
+            };
+
+            let request = ChatRequest::new(&model, vec![ModelChatMessage::user("ping")])
+                // R21-FIX-003: health_check 使用 max_tokens=1 可能导致某些 OpenAI 兼容提供商
+                // （如 minimax-m2.5、GLM-5-Base 等）拒绝请求或返回异常，
+                // 因为它们对极小 max_tokens 有限制或存在 bug。
+                // 改为 10，与 provider_doctor.rs 中的测试一致，确保兼容性。
+                .with_max_tokens(10);
+            match provider.chat(request).await {
+                Ok(resp) => {
+                    // R21-FIX-003: 判断"连接是否可用"应以是否成功拿到合法的模型响应为准，
+                    // 而不是要求返回的正文非空。推理类模型在 max_tokens 较小（如 ping）
+                    // 时会优先把预算用于思考、正文可能为空；
+                    // 只要 API 正常返回且至少含一个 choice，就说明连接是通的，
+                    // 否则会出现"模型连接正常却显示未连接"的误报。
+                    let has_choice = !resp.choices.is_empty();
+                    if has_choice {
+                        Ok(HealthCheckResult {
+                            connected: true,
+                            error: None,
+                            provider: Some(provider_name),
+                            model: Some(model),
+                        })
+                    } else {
+                        tracing::warn!(
+                            "健康检查返回了空 choices (provider={}, model={})",
+                            provider_name,
+                            model
+                        );
+                        Ok(HealthCheckResult {
+                            connected: false,
+                            error: Some("提供商未返回任何候选响应".to_string()),
+                            provider: Some(provider_name),
+                            model: Some(model),
+                        })
+                    }
+                }
+                Err(e) => {
+                    let err_str = e.to_string();
+                    tracing::warn!(
+                        "健康检查失败 (provider={}, model={}): {}",
+                        provider_name,
+                        model,
+                        err_str
+                    );
+                    Ok(HealthCheckResult {
+                        connected: false,
+                        error: Some(err_str),
+                        provider: Some(provider_name),
+                        model: Some(model),
+                    })
+                }
+            }
+        }
+        None => {
+            tracing::warn!("健康检查无法获取默认 provider: {}", provider_name);
+            Ok(HealthCheckResult {
+                connected: false,
+                error: Some(format!("无法获取提供商 '{}'，请检查配置", provider_name)),
+                provider: Some(provider_name),
+                model: None,
+            })
+        }
+    }
+}
+
+/// 优化用户输入的提示词：调用默认 provider，让 LLM 重写为更清晰、具体、有效的提示词
+#[tauri::command]
+pub(crate) async fn optimize_prompt(
+    state: tauri::State<'_, Arc<AppState>>,
+    input: String,
+) -> Result<String, String> {
+    if input.trim().is_empty() {
+        return Err("输入为空，无法优化".to_string());
+    }
+
+    let provider = state
+        .get_default_provider()
+        .await
+        .ok_or_else(|| "无法获取默认模型提供商，请检查配置".to_string())?;
+
+    let cfg = provider.config();
+    let model =
+        if !cfg.available_models.is_empty() && !cfg.available_models.contains(&cfg.default_model) {
+            cfg.available_models[0].clone()
+        } else {
+            cfg.default_model.clone()
+        };
+
+    let system_prompt =
+        "你是一位提示词工程专家。请将用户提供的原始提示词优化为更清晰、更具体、更有效的版本。\
+要求：\n\
+1. 保留用户原始意图，不改变核心诉求，不擅自扩大或缩小范围\n\
+2. 补充必要的上下文、约束条件、角色定义和输出格式要求，让模型明确该做什么、不该做什么\n\
+3. 使用结构化表达（分点、步骤、Markdown 标题等）提升可执行性；复杂任务拆解为有序步骤\n\
+4. 明确成功标准与边界情况处理，使产出可验证\n\
+5. 去除冗余措辞和客套话，保持简洁但信息完整\n\
+6. 仅输出优化后的提示词本身，不要任何解释、前后缀或包裹符号（如代码块标记）\n\
+7. 使用与原始提示词相同的语言";
+
+    let request = ChatRequest::new(
+        &model,
+        vec![
+            ModelChatMessage::system(system_prompt),
+            ModelChatMessage::user(&input),
+        ],
+    );
+
+    match provider.chat(request).await {
+        Ok(response) => {
+            let optimized = response
+                .choices
+                .first()
+                .map(|c| c.message.content.as_text())
+                .unwrap_or_default();
+            if optimized.trim().is_empty() {
+                Err("模型返回空结果".to_string())
+            } else {
+                Ok(optimized)
+            }
+        }
+        Err(e) => Err(format!("优化提示词失败: {}", e)),
+    }
+}
+
+/// 发送消息给 AI - 使用实际模型路由（兼容旧前端接口）
+#[tauri::command]
+pub(crate) async fn chat(
+    state: tauri::State<'_, Arc<AppState>>,
+    request: FrontendChatRequest,
+) -> Result<ChatResponse, String> {
+    let router = state.router.read().await;
+
+    if router.provider_count() == 0 {
+        return Ok(ChatResponse {
+            reply: "[提示] 未配置任何模型提供商，请在配置文件中添加 API Key。".to_string(),
+            model: "none".to_string(),
+            tokens_used: 0,
+        });
+    }
+
+    let model = request.model.unwrap_or_else(|| "default".to_string());
+    let chat_request = ChatRequest::new(&model, vec![ModelChatMessage::user(&request.message)]);
+
+    match router.route_and_chat(&request.message, chat_request).await {
+        Ok(response) => {
+            let reply = response
+                .choices
+                .first()
+                .map(|c| c.message.content.as_text())
+                .unwrap_or_default();
+            Ok(ChatResponse {
+                reply,
+                model: response.model,
+                tokens_used: response.usage.total_tokens,
+            })
+        }
+        Err(e) => Ok(ChatResponse {
+            reply: format!("[模型调用失败] {}", e),
+            model,
+            tokens_used: 0,
+        }),
+    }
+}

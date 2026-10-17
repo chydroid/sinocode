@@ -1,0 +1,713 @@
+// =============================================================================
+// SinoCode Models - 提供商：SSE 解析与 HTTP 传输
+// =============================================================================
+
+use super::*;
+
+/// 从缓冲区中提取下一个完整的 SSE 事件
+///
+/// SSE 事件以空行（\n\n）分隔。此函数查找事件边界，
+/// 提取事件文本并从缓冲区中移除已处理的部分。
+pub(super) fn extract_sse_event(buffer: &mut String) -> Option<String> {
+    let boundary = buffer.find("\n\n")?;
+    let event_end = boundary + 2;
+    let event_text = buffer[..boundary].to_string();
+    buffer.drain(..event_end);
+    Some(event_text)
+}
+
+// =============================================================================
+// 带重试的 HTTP 请求
+// =============================================================================
+
+/// 默认最大重试次数
+pub(super) const DEFAULT_MAX_RETRIES: u32 = 3;
+
+/// R10-F16: 流式推理超时时间（秒），与错误消息保持同步
+pub(super) const STREAM_TIMEOUT_SECS: u64 = 300;
+
+/// R16-DEEP-043: 非流式响应体读取超时（秒）
+///
+/// `request_with_retry` 内部对 `execute()` 有 120 秒超时，但仅保护连接建立
+/// 和响应头接收阶段。返回后 `response.json().await`（body 解析）无超时保护，
+/// 恶意/异常服务端可在发送响应头后慢速滴注响应体，导致调用无限期挂起。
+/// 此超时覆盖 body 读取阶段，防止资源被长期占用。
+pub(super) const BODY_READ_TIMEOUT_SECS: u64 = 120;
+
+/// R4-BUG-011 修复：SSE 缓冲区上限（10 MB）。
+///
+/// 三个 SSE 解析器（OpenAi / Anthropic / Wenxin）的 `buffer: String` 在
+/// 持续接收字节但未遇到 `\n\n` 事件分隔符时会无限增长。正常情况下单条
+/// SSE 事件远小于 1 MB，10 MB 已是极端宽松的上限。
+///
+/// 超过上限通常意味着上游发送了格式错误的数据（缺少 `\n\n` 分隔符）、
+/// 连接被劫持或服务端 bug。直接返回错误比 OOM 更安全。
+pub(super) const SSE_MAX_BUFFER_SIZE: usize = 10 * 1024 * 1024;
+
+/// R7-FIX-004: SSE 流单次 poll 最大产出事件数
+///
+/// 防止单次 poll 处理过多缓冲事件导致调度器饥饿（其他 task 无法获得执行时间）。
+/// 达到上限后返回 Poll::Pending 并唤醒 waker，让运行时有机会调度其他 task。
+pub(super) const SSE_MAX_ITEMS_PER_POLL: usize = 100;
+
+/// R16-F1: 脱敏 URL 中的敏感查询参数
+///
+/// reqwest 错误的 Display 会输出完整 URL，文心一言等 Provider 将
+/// access_token / client_secret 拼接到 URL 查询串中，导致密钥泄露到
+/// 日志和错误链。本函数将敏感参数值替换为 `<redacted>`。
+pub(super) fn mask_url_secrets(s: &str) -> String {
+    // 覆盖常见的敏感参数名
+    const SENSITIVE_PARAMS: &[&str] = &[
+        "access_token",
+        "client_secret",
+        "client_id",
+        "api_key",
+        "token",
+        "secret",
+        // v1.0.418 安全修复：Google Gemini 把 API Key 拼在 query 上
+        // （`{base}/models/{m}:streamGenerateContent?alt=sse&key={api_key}`，
+        // 见本文件 Gemini 请求构造处），而此前名单里只有 `api_key` 没有 `key`，
+        // 导致 reqwest 错误 Display 里的完整 URL 把真实 Key 原样带进
+        // `tracing::warn!` → 落盘到 ~/.sinocode/logs/。Gemini 是 GUI 设置里
+        // 推荐的 provider，这条路径命中率高。
+        //
+        // 匹配用的是字面 `param=`，所以 `key=` 也会命中 `monkey=` 这类
+        // 极少出现的 query 名。宁可过度脱敏（安全方向），不冒漏密钥的风险。
+        "key",
+    ];
+    let mut result = s.to_string();
+    for param in SENSITIVE_PARAMS {
+        // 匹配 `param=value` 模式（value 到下一个 & 或字符串末尾）
+        let needle = format!("{}=", param);
+        // R4-BUG-001 修复：原实现 `while let Some(start) = result.find(&needle)`
+        // 在 replace_range 后未推进搜索位置，导致同一 `param=` 被反复匹配，
+        // 形成**无限循环**——文心一言等 Provider 发生任何 HTTP 错误时进程永久挂起。
+        // 修复：记录搜索起点，每次替换后跳过已处理区域。
+        let mut search_from = 0usize;
+        while let Some(rel_start) = result[search_from..].find(&needle) {
+            let start = search_from + rel_start;
+            let value_start = start + needle.len();
+            let value_end = result[value_start..]
+                .find('&')
+                .map(|p| value_start + p)
+                .unwrap_or(result.len());
+            result.replace_range(value_start..value_end, "<redacted>");
+            // 推进搜索位置到替换后的 `<redacted>` 之后，避免重复匹配
+            search_from = value_start + "<redacted>".len();
+        }
+    }
+    result
+}
+
+/// 判断 reqwest 错误是否属于"瞬时握手/连接错误"（可恢复，应仅 debug 记录）。
+///
+/// 国内聚合网关（SCNet/Ecloud 等）在首次 TLS/HTTP/2 握手、闲置连接复用、
+/// 节点切换时经常返回 `"error sending request"`、`"connection reset"`、
+/// `"http2 error"` 等错误，这些都属于可恢复的瞬时网络抖动——3 次内重试即可
+/// 恢复，对用户而言是预期行为。将其判为瞬时后日志只输出到 debug，不打 WARN
+/// 惊扰用户；3 次重试都失败才上抛 `ModelError::RequestError`，由上层
+/// `try_model_recovery` 切到备用提供商。
+///
+/// 这里列举的错误关键词覆盖了 reqwest/hyper 常见错误信息中能稳定出现的子串。
+/// 注意：返回 true 意味着"已识别为瞬时网络错误"，仅影响日志级别，不影响重试
+/// 行为（重试逻辑由 `request_with_retry` 统一处理）。
+pub(crate) fn is_transient_handshake_err(error_str: &str) -> bool {
+    error_str.contains("error sending request")
+        || error_str.contains("connection reset")
+        || error_str.contains("unexpected eof")
+        || error_str.contains("http2 error")
+        || error_str.contains("transport error")
+        || error_str.contains("Connection refused")
+        || error_str.contains("timed out")
+}
+
+// =============================================================================
+// 共享 HTTP 客户端（借鉴 jcode shared_http_client / fresh_transport_client）
+// =============================================================================
+//
+// 设计动机：
+// - 每个 provider 独立 `reqwest::Client::builder().build()` 会创建独立的连接池
+//   和 TLS 会话缓存，浪费内存且无法跨 provider 复用 keep-alive 连接。
+// - 长时间 idle 后首次请求可能踩到 stale HTTP/2 连接，表现为偶发
+//   "stream error received: unspecific protocol error"。开启 HTTP/2 keepalive
+//   ping 可主动探测半死连接。
+// - 弱网下重试必须使用全新连接，避免复用已 poisoned 的连接（TLS BadRecordMac、
+//   HTTP/2 stream error 等），否则重试必然失败。
+//
+// 解决方案：
+// - `shared_http_client()`：进程级单例，所有 provider 共享，配置 HTTP/2 keepalive
+//   和连接池参数。
+// - `fresh_transport_client()`：重试时按需创建的新客户端，禁用连接池
+//   (`pool_max_idle_per_host(0)`)，强制开新 TCP+TLS 连接。
+
+/// HTTP 客户端共享配置的连接超时（秒）
+pub(super) const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
+
+/// HTTP 客户端共享配置的 TCP keepalive 间隔（秒）
+pub(super) const HTTP_TCP_KEEPALIVE_SECS: u64 = 30;
+
+/// HTTP 客户端共享配置的 HTTP/2 keepalive 间隔（秒）
+pub(super) const HTTP2_KEEPALIVE_INTERVAL_SECS: u64 = 30;
+
+/// HTTP 客户端共享配置的 HTTP/2 keepalive 超时（秒）
+pub(super) const HTTP2_KEEPALIVE_TIMEOUT_SECS: u64 = 15;
+
+/// HTTP 客户端共享配置的连接池 idle 超时（秒）
+pub(super) const HTTP_POOL_IDLE_TIMEOUT_SECS: u64 = 90;
+
+/// HTTP 客户端共享配置的每 host 最大 idle 连接数
+pub(super) const HTTP_POOL_MAX_IDLE_PER_HOST: usize = 8;
+
+/// 进程级共享 HTTP 客户端（借鉴 jcode `shared_http_client`）
+///
+/// 使用 `OnceLock` 懒初始化，进程内所有 provider 共享同一个 `reqwest::Client`：
+/// - 复用连接池，避免重复建立 TCP/TLS 连接
+/// - HTTP/2 keepalive ping 主动探测半死的多路复用连接
+/// - 配置合理的 pool_idle_timeout 和 pool_max_idle_per_host
+///
+/// Provider 在 `new()` 时应通过 `shared_http_client().builder()` 派生自定义 client
+/// （添加 default_headers 等），避免完全重新构建。
+pub fn shared_http_client() -> &'static reqwest::Client {
+    use std::sync::OnceLock;
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        build_shared_client_builder().build().unwrap_or_else(|_| {
+            // 回退客户端也必须配置超时，防止无限阻塞
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+                // 不设 client 级全局 timeout：全局 timeout 覆盖整个请求生命周期（含流式响应体读取），
+                // 会让超过 120s 的流式响应被 reqwest 以 "error decoding response body: operation timed out"
+                // 强制中断。流式读取由 agent 的 idle 超时保护，非流式读取由 BODY_READ_TIMEOUT_SECS 包裹保护。
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+    })
+}
+
+/// 构建共享 HTTP 客户端的 builder（含所有 keepalive 和连接池配置）
+///
+/// Provider 可在此基础上追加 `.default_headers()` 等自定义配置后 `.build()`。
+pub(super) fn build_shared_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+        .tcp_keepalive(Some(std::time::Duration::from_secs(
+            HTTP_TCP_KEEPALIVE_SECS,
+        )))
+        // 国内聚合网关（SCNet/Ecloud 等）对闲置的 HTTP/2 多路复用连接常返回 RST_STREAM，
+        // 复用时 reqwest 会以 "error sending request" 失败。
+        // 关闭 while_idle 的 HTTP/2 keepalive ping，强制闲置后释放连接（下次开新连接更稳）。
+        // 损失是失去多路复用的部分性能增益，换来对国内网关的稳定请求成功率（实测效果显著）。
+        .http2_keep_alive_while_idle(false)
+        .http2_keep_alive_interval(Some(std::time::Duration::from_secs(
+            HTTP2_KEEPALIVE_INTERVAL_SECS,
+        )))
+        .http2_keep_alive_timeout(std::time::Duration::from_secs(HTTP2_KEEPALIVE_TIMEOUT_SECS))
+        .pool_idle_timeout(Some(std::time::Duration::from_secs(
+            HTTP_POOL_IDLE_TIMEOUT_SECS,
+        )))
+        .pool_max_idle_per_host(HTTP_POOL_MAX_IDLE_PER_HOST)
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+/// 重试时使用的全新 HTTP 客户端（借鉴 jcode `fresh_transport_client`）
+///
+/// 构建一个**不复用连接池**的客户端：`pool_max_idle_per_host(0)` 强制每次请求
+/// 都开新 TCP+TLS 连接。这是 transport-fault 重试**能成功**的关键——失败连接
+/// 可能已 poisoned（如 TLS BadRecordMac、HTTP/2 stream error），重试必须用全新连接。
+///
+/// 构建一个 client 约 10ms，对已 backoff ≥1s 的重试路径无影响。
+/// 若构建失败则回退到 `shared_http_client()`。
+pub fn fresh_transport_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+        .tcp_keepalive(Some(std::time::Duration::from_secs(
+            HTTP_TCP_KEEPALIVE_SECS,
+        )))
+        .http2_keep_alive_while_idle(false)
+        .http2_keep_alive_interval(Some(std::time::Duration::from_secs(
+            HTTP2_KEEPALIVE_INTERVAL_SECS,
+        )))
+        .http2_keep_alive_timeout(std::time::Duration::from_secs(HTTP2_KEEPALIVE_TIMEOUT_SECS))
+        // 不池化复用：每次请求都开新连接
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| shared_http_client().clone())
+}
+
+/// 带重试的 HTTP 请求
+///
+/// 对 429 限流和 5xx 服务器错误使用指数退避重试，
+/// 4xx 客户端错误（除 429 外）不重试。
+///
+/// 当服务器返回 `Retry-After` 头时（RFC 7231 §7.1.3），优先采用该值
+/// 而非指数退避，避免过快重试被 API 永久封禁。
+/// 支持两种格式：
+/// - 整数秒：`Retry-After: 120`
+/// - HTTP 日期：`Retry-After: Fri, 31 Dec 2023 23:59:59 GMT`
+pub(super) async fn request_with_retry(
+    client: &reqwest::Client,
+    request_builder: reqwest::RequestBuilder,
+    max_retries: u32,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> ModelResult<reqwest::Response> {
+    let mut last_error = None;
+    for attempt in 0..=max_retries {
+        // 重试时（attempt >= 1）使用 fresh_transport_client，强制开新连接
+        // attempt 0 用原始 client 复用连接池
+        // 借鉴 jcode fresh_transport_client：失败连接可能已 poisoned（TLS BadRecordMac、
+        // HTTP/2 stream error 等），重试必须用全新连接才能成功
+        let attempt_client: reqwest::Client = if attempt == 0 {
+            client.clone()
+        } else {
+            fresh_transport_client()
+        };
+
+        // 克隆 RequestBuilder 并 build() 得到 Request，用 attempt_client.execute() 执行
+        // 这样可以在 attempt 之间切换 client（RequestBuilder 绑定到原 client 无法直接切换）
+        let request = request_builder
+            .try_clone()
+            .ok_or_else(|| ModelError::RequestError("无法克隆请求".to_string()))?
+            .build()
+            .map_err(|e| ModelError::RequestError(format!("构建请求失败: {}", e)))?;
+
+        // R14-DEEP-020: 为 execute 添加超时保护。
+        // fresh_transport_client()（重试路径）未设置 client 级 timeout，
+        // 若服务端接受连接后慢速不响应（如 429 限流挂起、5xx 异常状态），
+        // execute().await 会无限期阻塞。此处用 tokio::time::timeout 包裹，
+        // 仅保护"连接建立 + 发送请求 + 接收响应头"阶段，不影响后续 bytes_stream()
+        // 流式读取（流式读取由调用方的 STREAM_TIMEOUT_SECS 和 idle 超时保护）。
+        // 超时值 120s 与首次尝试的 client 级 timeout 保持一致。
+        const EXECUTE_TIMEOUT_SECS: u64 = 120;
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(EXECUTE_TIMEOUT_SECS),
+            attempt_client.execute(request),
+        )
+        .await
+        {
+            Ok(Ok(response)) => {
+                let status = response.status();
+                if status.is_success() {
+                    return Ok(response);
+                }
+                // P0-3 精细重试：先检查 x-should-retry 头，再按状态码分类
+                let should_retry = crate::network_retry::should_retry_header(response.headers());
+                let is_transient = status.as_u16() == 429 || status.is_server_error();
+                let retryable = match should_retry {
+                    Some(true) => true,   // 服务端显式要求重试（即使是 4xx）
+                    Some(false) => false, // 服务端显式禁止重试（即使是 5xx）
+                    None => is_transient, // 无头：按默认状态码分类
+                };
+                if retryable {
+                    // 优先解析 Retry-After 头
+                    let server_hint = parse_retry_after(response.headers());
+                    // P0-3：使用 retry_delay_capped（60s 上限），对齐 Pi provider-retry
+                    let delay =
+                        crate::network_retry::retry_delay_capped(attempt, 1000, server_hint);
+                    tracing::warn!(
+                        "HTTP {} (重试 {}/{}, 等待 {:?}, x-should-retry={:?})",
+                        status,
+                        attempt,
+                        max_retries,
+                        delay,
+                        should_retry
+                    );
+                    crate::network_retry::cancellable_sleep(delay, cancel).await?;
+                    last_error = Some(ModelError::ApiError(format!(
+                        "HTTP {} (重试 {}/{})",
+                        status, attempt, max_retries
+                    )));
+                    continue;
+                }
+                // 4xx 客户端错误，不重试
+                // 限制错误响应体大小，防止恶意/异常响应导致 OOM
+                const MAX_ERROR_BODY_LEN: usize = 2048;
+                // R12-DEEP-003: 不再 unwrap_or_default 吞噬 body 读取失败。
+                let body_text = match response.text().await {
+                    Ok(t) => t.chars().take(MAX_ERROR_BODY_LEN).collect::<String>(),
+                    Err(e) => {
+                        tracing::warn!("API 返回 HTTP {} 且响应体读取失败: {}", status, e);
+                        String::new()
+                    }
+                };
+                // v1.0.457：先用统一摘要函数整理响应体再进错误文案。
+                // 此前整个 HTML 挑战页/网关页面会被原样塞进来（会话实证一次 403
+                // 带了 2KB `<!DOCTYPE html>…`），既淹没了状态码语义，
+                // 也让模型与用户无法据此行动；同时补一条按状态码的处置建议。
+                let summary = crate::error::summarize_http_body(&body_text);
+                let hint = crate::error::http_status_hint(status.as_u16());
+                let detailed = if hint.is_empty() {
+                    format!("HTTP {}: {}", status, summary)
+                } else {
+                    format!("HTTP {}: {}（{}）", status, summary, hint)
+                };
+                // 摘要后的文案才对用户可见；完整原始响应体仍走 debug 日志，
+                // 保证排障时不丢失信息。
+                tracing::debug!("API 返回 HTTP {} 原始响应体（已截断）: {}", status, body_text);
+                return Err(ModelError::ApiError(detailed));
+            }
+            // R14-DEEP-020: execute() 返回的错误（连接失败、TLS 错误等）
+            Ok(Err(e)) => {
+                if attempt < max_retries {
+                    // R9-IMPROVE-013 (MODELS-010): 连接错误同样使用 network_retry::retry_delay
+                    // 统一退避策略（含 jitter），避免 thundering herd。
+                    let delay = crate::network_retry::retry_delay(attempt, 500, None);
+                    // SCNet 等国内聚合网关首次连接握手常见"error sending request"
+                    // （TLS/HTTP/2 握手重置），属可恢复瞬时网络错误；
+                    // 3 次内重试即可恢复，对用户而言是预期行为，不应作为警告惊扰。
+                    // 真正的网络/服务异常会在 3 次重试耗尽后作为 ModelError::RequestError
+                    // 上抛，由上层 try_model_recovery 切到备用提供商。
+                    // 抽成独立函数 is_transient_handshake_err() 以便单元测试
+                    // （见下方同名测试用例）。保持原有的"瞬时网络错误→debug，
+                    // 真正异常→warn"语义。
+                    let error_str = format!("{e:#}");
+                    let masked = mask_url_secrets(&error_str);
+                    if is_transient_handshake_err(&error_str) {
+                        tracing::debug!(
+                            "网络瞬时抖动（自动重试中）: {} (重试 {}/{}, 等待 {:?})",
+                            masked,
+                            attempt,
+                            max_retries,
+                            delay
+                        );
+                    } else {
+                        tracing::warn!(
+                            "请求失败: {} (重试 {}/{}, 等待 {:?})",
+                            masked,
+                            attempt,
+                            max_retries,
+                            delay
+                        );
+                    }
+                    crate::network_retry::cancellable_sleep(delay, cancel).await?;
+                    last_error = Some(ModelError::RequestError(masked));
+                    continue;
+                }
+                let error_str = format!("{e:#}");
+                let masked = mask_url_secrets(&error_str);
+                return Err(ModelError::RequestError(masked));
+            }
+            // R14-DEEP-020: execute() 超时（服务端接受连接后慢速不响应）
+            Err(_elapsed) => {
+                let msg = format!(
+                    "请求超时（{}秒内未收到响应头，重试 {}/{})",
+                    EXECUTE_TIMEOUT_SECS, attempt, max_retries
+                );
+                if attempt < max_retries {
+                    let delay = crate::network_retry::retry_delay(attempt, 500, None);
+                    tracing::warn!("{}，等待 {:?}", msg, delay);
+                    crate::network_retry::cancellable_sleep(delay, cancel).await?;
+                    last_error = Some(ModelError::TimeoutError(msg));
+                    continue;
+                }
+                return Err(ModelError::TimeoutError(msg));
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| ModelError::RequestError("重试次数耗尽".to_string())))
+}
+
+/// 解析 `Retry-After` 响应头
+///
+/// 支持两种格式（RFC 7231 §7.1.3）：
+/// 1. 整数秒：`Retry-After: 120`
+/// 2. HTTP 日期：`Retry-After: Fri, 31 Dec 2023 23:59:59 GMT`
+///
+/// 返回 `None` 表示头部不存在或格式无效。
+pub(super) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?;
+    let s = value.to_str().ok()?.trim();
+
+    // 尝试解析为整数秒
+    if let Ok(secs) = s.parse::<u64>() {
+        return Some(std::time::Duration::from_secs(secs));
+    }
+
+    // 尝试解析为 HTTP 日期
+    // 格式示例：Fri, 31 Dec 2023 23:59:59 GMT
+    if let Some(http_date) = parse_http_date(s) {
+        let now = std::time::SystemTime::now();
+        if let Ok(duration) = http_date.duration_since(now) {
+            return Some(duration);
+        }
+    }
+
+    None
+}
+
+/// 简易 HTTP 日期解析器
+///
+/// 支持 RFC 1123 格式：`Fri, 31 Dec 2023 23:59:59 GMT`
+/// 不依赖外部日期库，避免引入额外依赖。
+pub(super) fn parse_http_date(s: &str) -> Option<std::time::SystemTime> {
+    // 格式：Fri, 31 Dec 2023 23:59:59 GMT
+    // 拆分为：[weekday, day, month, year, time, timezone]
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+
+    let day: u32 = parts[1].parse().ok()?;
+    // R7.3a: 校验 day 范围，防止 days_from_civil 中 `d - 1` 在 day=0 时 u32 下溢 panic
+    if day == 0 || day > 31 {
+        return None;
+    }
+    let month = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i32 = parts[3].parse().ok()?;
+
+    // 解析时间 HH:MM:SS
+    let time_parts: Vec<&str> = parts[4].split(':').collect();
+    if time_parts.len() != 3 {
+        return None;
+    }
+    let hour: u32 = time_parts[0].parse().ok()?;
+    let minute: u32 = time_parts[1].parse().ok()?;
+    let second: u32 = time_parts[2].parse().ok()?;
+    // R7.3a: 校验时间范围（忽略闰秒 60）
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+
+    // 转换为 Unix 时间戳（假设 GMT），使用 checked 算术防止极端日期溢出
+    days_from_civil(year, month, day).and_then(|days| {
+        let h_secs = (hour as i64).checked_mul(3600)?;
+        let m_secs = (minute as i64).checked_mul(60)?;
+        let secs = days
+            .checked_mul(86400)?
+            .checked_add(h_secs)?
+            .checked_add(m_secs)?
+            .checked_add(second as i64)?;
+        if secs < 0 {
+            None
+        } else {
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64))
+        }
+    })
+}
+
+/// 公历日期转天数（自 1970-01-01 起）
+///
+/// 使用 Howard Hinnant 的算法：http://howardhinnant.github.io/date_algorithms.html
+///
+/// 使用 i64 中间计算和 checked 算术，防止极端年份（如 i32::MIN）导致
+/// `year - 1`、`y - 399`、`era * 400` 在 i32 范围内溢出。
+pub(super) fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
+    // 转为 i64 计算，避免 i32 范围的 year-1 / y-399 溢出
+    let y = if month <= 2 {
+        (year as i64).checked_sub(1)?
+    } else {
+        year as i64
+    };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32; // [0, 399]
+    let m = month; // [1, 12]
+    let d = day; // [1, 31]
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let days = era
+        .checked_mul(146097)?
+        .checked_add(doe as i64)?
+        .checked_sub(719468)?;
+    Some(days)
+}
+
+// =============================================================================
+// 模型提供商 Trait
+// =============================================================================
+
+/// 模型提供商抽象接口
+///
+/// 所有模型提供商必须实现此 trait，提供统一的推理接口。
+/// 上层 Agent Loop 通过此接口与模型交互，无需关心具体提供商。
+///
+/// # 实现指南
+/// - `chat`: 非流式推理，返回完整响应
+/// - `chat_stream`: 流式推理，返回 Stream
+/// - 辅助方法提供能力查询
+#[async_trait]
+// async_trait 把方法返回展开成 `Pin<Box<dyn Future<Output = ModelResult<_>>>>`，boxed Future
+// 与 Result 都是 must_use，而源码里没有任何 `#[must_use]` 可删；签名不能为 lint 改动。
+#[allow(clippy::double_must_use)]
+pub trait ModelProvider: Send + Sync {
+    /// 非流式聊天推理
+    ///
+    /// 发送请求并等待完整响应。适用于需要完整输出的场景。
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse>;
+
+    /// 流式聊天推理
+    ///
+    /// 返回 SSE 流式响应，适用于需要实时展示输出的场景。
+    /// 默认实现返回不支持错误，子类可覆盖。
+    async fn chat_stream(
+        &self,
+        _request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        Err(ModelError::UnsupportedFeature("流式输出".to_string()))
+    }
+
+    /// 获取提供商类型
+    fn provider_type(&self) -> ProviderType;
+
+    /// 获取配置
+    fn config(&self) -> &ProviderConfig;
+
+    /// 是否支持工具调用
+    fn supports_tools(&self) -> bool {
+        self.config().supports_tools
+    }
+
+    /// 是否支持图像输入
+    fn supports_images(&self) -> bool {
+        self.config().supports_images
+    }
+
+    /// 是否支持扩展思考
+    fn supports_extended_thinking(&self) -> bool {
+        self.config().supports_extended_thinking
+    }
+
+    /// 获取上下文窗口大小
+    fn context_window(&self) -> usize {
+        self.config().max_context_window
+    }
+
+    /// 获取最大输出 Token
+    fn max_output_tokens(&self) -> u32 {
+        self.config().max_output_tokens
+    }
+
+    /// 获取默认模型名称
+    fn default_model(&self) -> &str {
+        &self.config().default_model
+    }
+
+    /// 检查模型是否可用
+    ///
+    /// R14-FIX-002: 除了检查 available_models 列表外，还将 provider 的 default_model
+    /// 视为始终可用——因为 default_model 是该 provider 原生支持的默认模型。
+    /// 这样即使 provider 的 available_models 列表未包含用户自定义的 default_model，
+    /// 路由逻辑仍能正确找到并使用该模型。
+    fn is_model_available(&self, model: &str) -> bool {
+        let cfg = self.config();
+        let model_str = model.to_string();
+
+        // 如果 available_models 为空，说明用户没有配置模型列表，默认所有模型都可用
+        if cfg.available_models.is_empty() {
+            return true;
+        }
+
+        // 检查模型是否在 available_models 列表中
+        if cfg.available_models.contains(&model_str) {
+            return true;
+        }
+
+        // R14-FIX-003: 同时检查 default_model，将其视为始终可用
+        // 因为 default_model 是该 provider 原生支持的默认模型
+        if !cfg.default_model.is_empty() && cfg.default_model == model_str {
+            return true;
+        }
+
+        false
+    }
+
+    /// 动态列出该提供商当前可用的模型名称（P1-1：动态模型目录刷新）
+    ///
+    /// 默认实现返回 `UnsupportedFeature`——只有真正实现了动态目录端点的
+    /// provider（OpenAI 兼容 / Gemini / Bedrock）才覆盖此方法。
+    /// 调用方（router/failover）据此决定是否可以做运行时模型目录刷新；
+    /// 不支持的 provider 回退到静态 `config().available_models`。
+    ///
+    /// P1-1 跨 Provider handoff：失败切换到兼容 provider 后，上层可重新调用
+    /// 此方法刷新目标 provider 的真实模型目录，避免 handoff 后仍使用过期
+    /// 静态列表导致 "model_not_found"。
+    async fn list_models(&self) -> ModelResult<Vec<String>> {
+        Err(ModelError::UnsupportedFeature(format!(
+            "provider {:?} 不支持动态模型目录刷新",
+            self.provider_type()
+        )))
+    }
+}
+
+// =============================================================================
+// 单元测试
+// =============================================================================
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_retry_after_seconds() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("120"),
+        );
+        let delay = parse_retry_after(&headers).unwrap();
+        assert_eq!(delay, std::time::Duration::from_secs(120));
+    }
+
+    #[test]
+    fn test_parse_retry_after_missing() {
+        let headers = reqwest::header::HeaderMap::new();
+        assert!(parse_retry_after(&headers).is_none());
+    }
+
+    #[test]
+    fn test_parse_retry_after_invalid() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("not-a-number-or-date"),
+        );
+        assert!(parse_retry_after(&headers).is_none());
+    }
+
+    #[test]
+    fn test_parse_http_date_valid() {
+        // 1970-01-01 00:00:00 GMT = epoch
+        let result = parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT").unwrap();
+        assert_eq!(result, std::time::UNIX_EPOCH);
+
+        // 2024-01-01 00:00:00 GMT
+        let result = parse_http_date("Mon, 01 Jan 2024 00:00:00 GMT").unwrap();
+        let expected_secs = 1704067200u64; // 已验证的 Unix 时间戳
+        assert_eq!(
+            result,
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(expected_secs)
+        );
+    }
+
+    #[test]
+    fn test_parse_http_date_invalid() {
+        assert!(parse_http_date("invalid").is_none());
+        assert!(parse_http_date("Mon, 99 Xxx 2024 00:00:00 GMT").is_none());
+        // R9-F9: day=0 是原始 panic 的直接触发条件，必须有回归测试
+        assert!(parse_http_date("Mon, 00 Jan 2024 00:00:00 GMT").is_none());
+    }
+
+    #[test]
+    fn test_days_from_civil_epoch() {
+        // 1970-01-01 = day 0
+        assert_eq!(days_from_civil(1970, 1, 1), Some(0));
+        // 1970-01-02 = day 1
+        assert_eq!(days_from_civil(1970, 1, 2), Some(1));
+        // 2024-01-01
+        assert_eq!(days_from_civil(2024, 1, 1), Some(19723));
+    }
+}
