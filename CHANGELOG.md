@@ -8,7 +8,7 @@
 
 ## [1.0.480] — 2026-10-17
 
-### 修复 2026-10-16 22:40 会话暴露的五类问题（DSML 乱码 / 任务假完成 / 缺必要参数 / 路径不同步）
+### 修复 2026-10-16 22:40 会话暴露的五类问题（DSML 乱码 / 任务假完成 / 缺必要参数 / 路径不同步）+ 审计日志重复落盘 + 22 处存量 clippy 告警 + 一个约 10% 概率翻红的断言
 
 - **背景**（会话取证 `~/.sinocode/sessions/session_202610162240193770000`，模型
   `deepseek-ai/deepseek-v4.1-flash`，30 轮推理；下述消息序号按 **23:00 收尾快照 `.bak`**
@@ -138,6 +138,67 @@ await——`MutexGuard` 不是 `Send`。
   （`flush()` 全程 await，不存在「还没写完就去读」的竞态），所以不冒充已解释的现象；
   修完后该用例与新增用例连跑稳定通过。
 
+#### 7｜master 上静静攒满一个版本的 22 处 clippy 告警
+
+这条同样不来自事故会话，是本轮把质量门槛跑实之后暴露的：`ci.yml` 的 clippy job 只监听
+`main` / `develop`，本仓只有 `master`（远端是 Gitee），这道门从未在 master 上真正跑过。
+于是 `cargo clippy --workspace --all-targets -- -D warnings` 在 master 上是红的，22 处告警
+分布在 core / tools / models / plugins / cli / gui 六个 crate。逐条比对过改动行号，
+**没有一处落在本轮碰过的代码上**——它们全是 clippy 1.99 的新规则打在历史上已做到
+「工作区零警告」的代码上。清零作为独立 chore 提交，排在修复与发版之间。
+
+按类别：4 处 `double_must_use`、3 处 `question_mark`、5 处 `needless_borrow`、
+3 处 `chunks_exact_to_as_chunks`，外加 `useless_format`、
+`or_insert_with(Vec::new)` → `or_default`、`map_or(true, …)` → `is_none_or`、
+`drain(..).collect()` → `mem::take`、`block_in_if_condition_scrutinee`、
+`needless_range_loop`、`redundant_closure` 各 1 处。
+
+- `double_must_use` 只能放行，不能"修"：`#[async_trait]` 展开后返回
+  `Pin<Box<dyn Future>>`，这个类型本身就带 must_use，而源码里并没有 `#[must_use]` 可删。
+  在 `ModelProvider` / `CheckpointCallback` / `SessionHistorySearcher` / `HookLlmProvider`
+  四个 trait 上就地 `#[allow]`，每个都带一行理由注释。
+- 13 处由 `cargo clippy --fix` 生成、9 处人工处理。自动修改逐条读 diff 复核，其中
+  **一处被主动回退**：`config.rs` 注册表兜底里的 `chunks_exact(2)` → `as_chunks::<2>()`
+  看着同义，其实不等价——`as_chunks` 在长度不整除时 panic，而这段代码是先把字节按 2
+  切开解析成 UTF-16，之后才按 `value_type` 过滤（注释里明写了「DWORD/BINARY 等非字符串类型
+  不作为密钥使用」）。也就是说奇数字节的 `REG_BINARY` 值原本只是丢掉尾部零头，改写后会
+  在查找 API 密钥的路上 panic。改回不 panic 的 `chunks(2)` + `<[u8; 2]>::try_from(..).ok()`，
+  行为与改动前完全一致，同样不触发 lint。GUI 那两处 `as_chunks` 保留：它们在测试里，
+  输入是 UTF-16LE 再 Base64 的编码结果（必然偶数长度），真出现奇数就说明编码器坏了，
+  panic 比静默截断更有用。
+- 9 处人工处理 = 上面 4 个 `#[allow]` + 2 处 `question_mark` + 这处回退 + 下面两处。
+  那两处值得单独交代，因为它们是"看着等价其实要动脑"的一类：
+  `tail_excerpt` 的 `for i in start..probe_end { chars[i] }` 改成
+  `chars[start..probe_end].iter().enumerate()`，边界字符集合与 `i + 1 < total` 守卫原样保留
+  （末尾字符是换行时仍不当作边界，避免切出空串）；
+  `if let Some(sid) = { self.session_id.clone() }` 去掉那层多余的块——clone 仍只在 scrutinee
+  处求值一次，跨 await 使用快照的语义不变，clippy 报的是块内临时值的销毁时机误导。
+- CI 的分支匹配没有在本次一起改：那属于工程配置变更，影响面与本次代码修复不同，另行处理。
+  清零之后，本地这道门在 master 上第一次可用，后续新增 lint 会被本地发版流程挡住。
+
+#### 8｜全量测试里那个约 10% 概率翻红的断言
+
+本轮为把发布门跑实，`cargo test --workspace --no-fail-fast` 连跑了四次，其中一次
+`sinocode-models` 冒出 1 个失败——
+`network_retry::tests::retry_delay_capped_caps_at_60s`。不是环境问题，是断言本身写错了：
+
+```rust
+assert!(delay >= Duration::from_secs(50)); // 60s * 0.8 jitter
+```
+
+注释说 60s × 0.8，那就是 48s，断言却按下 50s。`jitter_duration` 的因子是
+`80 + (seed % 41)`（均匀落在 80..=120），60s 封顶后 `600ms × factor`：因子 80/81/82/83
+得到 48.0～49.8s，正好被这条断言判死——41 个取值里 4 个，约 10% 概率翻红。种子取自
+`SystemTime::now().subsec_nanos()`，所以它取决于测试进程被调度的那一刻，跟代码改动无关。
+
+改成按下界 48s 断言（与同文件 `retry_delay_falls_back_to_exponential_backoff` 里
+`>= 800 && <= 1200` 的写法口径一致），并补注释说明这条界从何而来、以及旧断言为什么会 flaky。
+连跑五次 `cargo test -p sinocode-models --lib network_retry` 全绿。
+
+- 顺带说明为什么值得为一行断言单独立一节：发布脚本 `scripts/release.ps1` 里硬编码了一个
+  flaky 白名单（`executor::tests::test_run_command_background`）来放行已知抖动。质量门里
+  混着「按运气通过的用例」，下一次真回归就会被当成同一个抖动放过去。
+
 ### 收尾：那次失败调用本该删掉的 dead_code
 
 `cargo check --workspace --all-targets` 现在**零告警**。事故会话当时正在删这三处
@@ -169,15 +230,14 @@ await——`MutexGuard` 不是 `Send`。
 - `sinocode-sandbox`：`test_flush_is_idempotent_and_load_dedupes`（连 flush 三次磁盘仍只有
   2 行、后续新增条目只追加那一条、文件里同 id 的重复行被折叠）、
   `test_flush_covers_evicted_entries`（缓冲上限 2 却写 5 条，落盘后仍能完整读回 5 条）。
-- 全量验证（2026-10-17 本机 GNU 工具链）：`cargo test --workspace --no-fail-fast` 32 个测试
-  目标全绿，合计 3434 passed / 0 failed（sinocode-core 2051、sinocode-tools 570、
-  sinocode-sandbox 86）；`cargo check --workspace --all-targets` 零告警。
-- 一处如实交代，不冒充已达标：`cargo clippy --workspace --all-targets -- -D warnings`
-  在 master 上**本来就是红的**——24 处 lint（clippy 1.99 新增的 `double_must_use`、
-  `question_mark`、`needless_borrow`、`chunks_exact` 等）分布在 tools / core / plugins /
-  cli / gui / models 六个 crate，逐条比对过改动行号，**没有一处落在本轮碰过的代码上**。
-  `ci.yml` 的 clippy job 只监听 `main` / `develop`，本仓只有 `master`（远端 Gitee），
-  这道门实际不跑，因此不把它算作本次发版的回归；单独做 lint sweep 与否另议。
+- 全量验证（2026-10-17 本机 GNU 工具链，取 clippy 清零与 flaky 修正之后的最终代码）：
+  `cargo test --workspace --no-fail-fast` 32 个测试目标全绿，合计 3434 passed / 0 failed
+  （库测口径：sinocode-core 2051、sinocode-tools 570、sinocode-models 275、
+  sinocode-plugins 178、sinocode-sandbox 86）；`cargo check --workspace --all-targets`
+  退出 0 且零告警；`cargo test -p sinocode-models --lib network_retry` 连跑 5 次全绿
+  （第 8 节那条断言改之前，它的通过率由时钟尾数决定：41 个 jitter 取值里 4 个会翻红）。
+- clippy 门槛：`cargo clippy --workspace --all-targets -- -D warnings` 退出 0
+  （清零过程与一处被回退的自动修改见上文第 7 节）。
 
 ### 影响面
 
@@ -193,6 +253,20 @@ await——`MutexGuard` 不是 `Send`。
 - 审计日志侧：`flush()` 的口径由「把内存里剩下的全量重刷一遍」改成「只写还没落盘的批次」。
   本仓没有依赖旧口径的调用者（`flush_audit` 只在 sandbox 测试里被调），但任何外部使用者
   若指望「flush 一次就把当前内存快照全量写盘」，语义已变。`load()` 现按 `entry.id` 折叠重复行。
+- clippy 清零那 22 处、以及 `retry_delay_capped` 的下界断言，都不改运行时行为：前者是写法
+  （唯一被回退的 `as_chunks` 恰恰因为会改行为），后者是把注释里写明的界补回断言。
+
+### 有意未改（附理由）
+
+- **审计日志在生产路径里仍然没有落盘时机**。`flush_audit()` 全仓只有 `guard.rs:406` 那一个
+  测试调用者：正常运行时 `log()` 只往内存环形缓冲里写，进程退出后 `~/.sinocode/sandbox_audit.jsonl`
+  里什么都没有。本轮修的是「一旦 flush 就别重复写、别丢被驱逐的条目」，把 flush 本身修对了；
+  「谁来调它」是另一件事——可选的接法要么在 CLI / GUI 的关闭路径插一个 await 点，要么在
+  `log()` 里按阈值或每条触发文件 I/O，而后者发生在沙箱裁决路径上、可能在持有 guard 锁时
+  阻塞在磁盘（网络盘 / 杀软扫描场景下代价不可预估）。这两种都要改动运行时时序，超出
+  「按事故会话收敛行为」这一轮的范围，且没有实测过的信心，故留作单独一轮，不混进这次发版。
+- `ci.yml` clippy / test job 的分支匹配（只监听 `main` / `develop`，本仓是 `master`）没动：
+  属于工程配置变更，改完会让所有历史告警立刻挡住每一次 push，需要单独规划。
 
 ### 其它
 
