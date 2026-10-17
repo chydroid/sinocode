@@ -1172,10 +1172,10 @@ impl ModelRouter {
                     decision,
                     e
                 );
-                // 配额耗尽/认证失效等确定性故障 → 记录到 provider_health
-                if decision.should_mark_unavailable() {
-                    crate::provider_health::record_failure(&primary_model);
-                }
+                // provider_health 的成败记账已由 chat_with_model 内部按真实
+                // 提供商名完成；此处再记一次会重复计数（确定性故障在内部已连续
+                // 记 3 次），并可能把失败记到 find_provider_for_model 解析出的
+                // 另一个候选提供商头上。
             }
         }
 
@@ -1192,8 +1192,7 @@ impl ModelRouter {
             match self.chat_with_model(fallback_request).await {
                 Ok(response) => {
                     tracing::info!("回退模型 '{}' 成功", fallback_model);
-                    // 回退成功后记录成功，恢复 provider 健康状态
-                    crate::provider_health::record_success(fallback_model);
+                    // 成功状态同样已由 chat_with_model 内部按提供商名记录
                     return Ok(response);
                 }
                 Err(e) => {
@@ -1205,9 +1204,7 @@ impl ModelRouter {
                         decision,
                         e
                     );
-                    if decision.should_mark_unavailable() {
-                        crate::provider_health::record_failure(fallback_model);
-                    }
+                    // 失败状态同样已由 chat_with_model 内部按提供商名记录
                 }
             }
         }

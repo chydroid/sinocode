@@ -16,7 +16,7 @@ use sinocode_tools::registry::ToolRegistry;
 use sinocode_tools::types::ToolContext;
 use futures::StreamExt;
 use std::sync::{Arc, RwLock};
-use tracing::warn;
+use tracing::{error, warn};
 
 /// Headless 运行配置
 #[derive(Debug, Clone)]
@@ -383,8 +383,28 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
                 },
                 &config.output_format,
             );
-            let args: serde_json::Value =
-                serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::json!({}));
+            let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
+                Ok(v) => v,
+                Err(e) => {
+                    // 参数 JSON 解析失败：回传错误让模型修正，而非带空对象盲执行
+                    let err_msg = format!(
+                        "工具参数 JSON 解析失败 ({}): {}",
+                        tool_name, e
+                    );
+                    emit_event(
+                        &HeadlessEvent::ToolCallComplete {
+                            iteration: iterations,
+                            tool: tool_name.clone(),
+                            success: false,
+                            duration_ms: 0,
+                            output: err_msg.clone(),
+                        },
+                        &config.output_format,
+                    );
+                    messages.push(ChatMessage::tool_result(&tc.id, &err_msg));
+                    continue;
+                }
+            };
 
             // 权限检查
             if config.permission_mode == PermissionMode::Suggest {
@@ -775,7 +795,12 @@ async fn collect_stream(
                 }
             }
             Err(e) => {
-                warn!("流式响应块错误: {}", e);
+                // R-HEADLESS-001: 流式块错误须 error 级（warn 在默认 error 过滤下不可见），
+                // 否则中途断流会被静默当成完整响应。
+                error!("流式响应块错误: {}", e);
+                if !content.ends_with("[流式响应中断]") {
+                    content.push_str("\n[流式响应中断]");
+                }
             }
         }
     }

@@ -1925,6 +1925,9 @@ pub struct OpenAiSseStream {
     buffer: String,
     /// 是否完成
     done: bool,
+    /// R-PROVIDER-001: 一个 SSE 事件可能解析出多条 chunk（多行 data），
+    /// 先入队，每次 poll 只产出其中一条。
+    pending_chunks: std::collections::VecDeque<ChatStreamChunk>,
 }
 
 impl OpenAiSseStream {
@@ -1934,7 +1937,57 @@ impl OpenAiSseStream {
             stream,
             buffer: String::new(),
             done: false,
+            pending_chunks: std::collections::VecDeque::new(),
         }
+    }
+
+    /// 解析单条 data 载荷为 chunk，并合并 reasoning 字段
+    fn parse_chunk(data: &str) -> Option<ChatStreamChunk> {
+        let mut chunk = serde_json::from_str::<ChatStreamChunk>(data).ok()?;
+        // DeepSeek 的 reasoning_content 与 Ecloud 聚合平台的 reasoning（serde alias 已并入）
+        // 均映射为 thinking 增量，避免长推理阶段前端一片空白
+        //
+        // v1.0.444：部分聚合网关 / 推理模型（如 space-bunny 在仅返回工具调用的轮次）
+        // 把完整 reasoning 放在最后一个 chunk 的 `choices[].message.reasoning_content`
+        // （而非逐 delta 流式）。常规 OpenAI 流没有该字段，这里用 raw JSON 兜底提取，
+        // 仅当 delta 阶段未收到任何思考时并入 delta.thinking，避免「只有工具调用、没有思考」。
+        let final_reasoning: Option<String> =
+            match serde_json::from_str::<serde_json::Value>(data) {
+                Ok(v) => v
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|ch| ch.get("message").or_else(|| v.get("message")))
+                    .and_then(|m| {
+                        m.get("reasoning_content")
+                            .or_else(|| m.get("reasoning"))
+                            .and_then(|r| r.as_str())
+                            .map(|s| s.to_string())
+                    }),
+                Err(_) => None,
+            };
+        for choice in &mut chunk.choices {
+            if let Some(ref reasoning) = choice.delta.reasoning_content {
+                if !reasoning.is_empty() {
+                    choice.delta.thinking = Some(match choice.delta.thinking.take() {
+                        Some(existing) => {
+                            let mut m = existing;
+                            m.push_str(reasoning);
+                            m
+                        }
+                        None => reasoning.clone(),
+                    });
+                }
+            }
+            // 末尾 message.reasoning_content 兜底：仅当 delta 阶段完全无思考时并入，
+            // 避免与已流式下发的思考重复。
+            if let Some(ref fr) = final_reasoning {
+                if !fr.is_empty() && choice.delta.thinking.is_none() {
+                    choice.delta.thinking = Some(fr.clone());
+                }
+            }
+        }
+        Some(chunk)
     }
 }
 
@@ -1943,107 +1996,93 @@ impl Stream for OpenAiSseStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        // R7-FIX-004: 限制单次 poll 的迭代次数，防止调度器饥饿
+        // R7-FIX-004: 限制单次 poll 处理的事件数，防止调度器饥饿
         let mut iterations = 0usize;
-
         loop {
+            // 先消费积压的 chunk：含 [DONE] 的事件入队后，这里保证载荷不丢
+            if let Some(chunk) = this.pending_chunks.pop_front() {
+                return Poll::Ready(Some(Ok(chunk)));
+            }
             if this.done {
                 return Poll::Ready(None);
             }
-
-            // 尝试从缓冲区提取完整的 SSE 事件
-            if let Some(event_text) = extract_sse_event(&mut this.buffer) {
-                iterations += 1;
-                if iterations >= SSE_MAX_ITEMS_PER_POLL {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                // 解析 SSE 事件中的 data 行
-                for line in event_text.lines() {
-                    if let Some(data) = line.strip_prefix("data: ") {
-                        let data = data.trim();
-                        if data == "[DONE]" {
-                            this.done = true;
-                            return Poll::Ready(None);
+            // 先守上限再提取：extract_sse_event 会把事件移出缓冲区，
+            // 若提取后再判上限，该事件会随 Pending 一起丢失。
+            if iterations >= SSE_MAX_ITEMS_PER_POLL {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            // 从缓冲区提取完整的 SSE 事件
+            match extract_sse_event(&mut this.buffer) {
+                Some(event_text) => {
+                    iterations += 1;
+                    let mut payloads: Vec<&str> = Vec::new();
+                    let mut saw_done = false;
+                    for line in event_text.lines() {
+                        let Some(rest) = line.strip_prefix("data:") else {
+                            continue;
+                        };
+                        let payload = rest
+                            .strip_prefix(' ')
+                            .unwrap_or(rest)
+                            .trim_end_matches('\r');
+                        if payload.trim() == "[DONE]" {
+                            saw_done = true;
+                        } else if !payload.trim().is_empty() {
+                            payloads.push(payload);
                         }
-                        if let Ok(mut chunk) = serde_json::from_str::<ChatStreamChunk>(data) {
-                            // DeepSeek 的 reasoning_content 与 Ecloud 聚合平台的 reasoning（serde alias 已并入）
-                            // 均映射为 thinking 增量，避免长推理阶段前端一片空白
-                            //
-                            // v1.0.444：部分聚合网关 / 推理模型（如 space-bunny 在仅返回工具调用的轮次）
-                            // 把完整 reasoning 放在最后一个 chunk 的 `choices[].message.reasoning_content`
-                            // （而非逐 delta 流式）。常规 OpenAI 流没有该字段，这里用 raw JSON 兜底提取，
-                            // 仅当 delta 阶段未收到任何思考时并入 delta.thinking，避免「只有工具调用、没有思考」。
-                                let final_reasoning: Option<String> = match serde_json::from_str::<serde_json::Value>(data) {
-                                Ok(v) => v
-                                    .get("choices")
-                                    .and_then(|c| c.as_array())
-                                    .and_then(|arr| arr.first())
-                                    .and_then(|ch| ch.get("message").or_else(|| v.get("message")))
-                                    .and_then(|m| {
-                                        m.get("reasoning_content")
-                                            .or_else(|| m.get("reasoning"))
-                                            .and_then(|r| r.as_str())
-                                            .map(|s| s.to_string())
-                                    }),
-                                Err(_) => None,
-                            };
-                            for choice in &mut chunk.choices {
-                                if let Some(ref reasoning) = choice.delta.reasoning_content {
-                                    if !reasoning.is_empty() {
-                                        choice.delta.thinking =
-                                            Some(match choice.delta.thinking.take() {
-                                                Some(existing) => {
-                                                    let mut m = existing;
-                                                    m.push_str(reasoning);
-                                                    m
-                                                }
-                                                None => reasoning.clone(),
-                                            });
-                                    }
-                                }
-                                // 末尾 message.reasoning_content 兜底：仅当 delta 阶段完全无思考时并入，
-                                // 避免与已流式下发的思考重复。
-                                if let Some(ref fr) = final_reasoning {
-                                    if !fr.is_empty() && choice.delta.thinking.is_none() {
-                                        choice.delta.thinking = Some(fr.clone());
-                                    }
+                    }
+                    // R-PROVIDER-001: 按 SSE 规范，同一事件的多条 data 行须用 \n
+                    // 拼接成一个载荷后再解析；部分聚合网关则在单个事件里直接塞多条
+                    // 完整 JSON，此时拼接解析会失败，逐条兜底。
+                    if !payloads.is_empty() {
+                        if let Some(chunk) = Self::parse_chunk(&payloads.join("\n")) {
+                            this.pending_chunks.push_back(chunk);
+                        } else if payloads.len() > 1 {
+                            for payload in payloads {
+                                if let Some(chunk) = Self::parse_chunk(payload) {
+                                    this.pending_chunks.push_back(chunk);
                                 }
                             }
-                            return Poll::Ready(Some(Ok(chunk)));
                         }
-                        // 解析失败，跳过此行继续
                     }
-                }
-                // 没有有效的 data 行，继续提取下一个事件
-                continue;
-            }
-
-            // 缓冲区中没有完整事件，从底层流读取更多数据
-            match this.stream.poll_next_unpin(cx) {
-                Poll::Ready(Some(Ok(bytes))) => {
-                    // R4-BUG-011 修复：缓冲区上限保护，避免无 \n\n 分隔符时 OOM
-                    if this.buffer.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
+                    // [DONE] 只标记流结束，不清空队列：同事件中先于 [DONE]
+                    // 的载荷仍须产出（循环顶部会先取完 pending_chunks）。
+                    if saw_done {
                         this.done = true;
-                        return Poll::Ready(Some(Err(ModelError::ParseError(format!(
-                            "SSE 缓冲区超过上限 ({} bytes)，上游数据格式异常（缺少事件分隔符）",
-                            SSE_MAX_BUFFER_SIZE
-                        )))));
                     }
-                    let text = String::from_utf8_lossy(&bytes).to_string();
-                    // 统一换行符，简化后续解析
-                    this.buffer.push_str(&text.replace("\r\n", "\n"));
                     continue;
                 }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Some(Err(ModelError::HttpError(e))));
-                }
-                Poll::Ready(None) => {
-                    this.done = true;
-                    return Poll::Ready(None);
-                }
-                Poll::Pending => {
-                    return Poll::Pending;
+                None => {
+                    // 缓冲区中没有完整事件，从底层流读取更多数据
+                    match this.stream.poll_next_unpin(cx) {
+                        Poll::Ready(Some(Ok(bytes))) => {
+                            // R4-BUG-011 修复：缓冲区上限保护，避免无 \n\n 分隔符时 OOM
+                            if this.buffer.len() + bytes.len() > SSE_MAX_BUFFER_SIZE {
+                                this.done = true;
+                                return Poll::Ready(Some(Err(ModelError::ParseError(
+                                    format!(
+                                        "SSE 缓冲区超过上限 ({} bytes)，上游数据格式异常（缺少事件分隔符）",
+                                        SSE_MAX_BUFFER_SIZE
+                                    )
+                                ))));
+                            }
+                            let text = String::from_utf8_lossy(&bytes).to_string();
+                            // 统一换行符，简化后续解析
+                            this.buffer.push_str(&text.replace("\r\n", "\n"));
+                            continue;
+                        }
+                        Poll::Ready(Some(Err(e))) => {
+                            return Poll::Ready(Some(Err(ModelError::HttpError(e))));
+                        }
+                        Poll::Ready(None) => {
+                            this.done = true;
+                            continue;
+                        }
+                        Poll::Pending => {
+                            return Poll::Pending;
+                        }
+                    }
                 }
             }
         }
@@ -6077,6 +6116,90 @@ mod tests {
             "末尾 message.reasoning_content 必须被兜底映射进 delta.thinking，实际 thinking='{}'",
             thinking
         );
+    }
+
+    // ----- v1.0.481 后回归测试：SSE 多 data 行语义 -----
+    // 会话 202610162240193770000 的 SSE 解析缺陷：同一事件的多条 data 行被当成
+    // 独立事件逐条产出（违反 SSE 规范），且 [DONE] 会清空同事件中尚未产出的内容。
+
+    #[tokio::test]
+    async fn test_sse_stream_joins_multiline_data_payload() {
+        use futures::StreamExt as _;
+        // 一个 JSON 被拆成两条 data 行；按规范应以 \n 拼接后解析。
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"多行拼接\"},\n",
+            "data: \"index\":0}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+            futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(sse))]).boxed();
+        let mut sse_stream = OpenAiSseStream::new(stream);
+
+        let mut content = String::new();
+        while let Some(res) = sse_stream.next().await {
+            if let Ok(chunk) = res {
+                for choice in chunk.choices {
+                    if let Some(c) = choice.delta.content {
+                        content.push_str(&c);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            content, "多行拼接",
+            "同一事件的多条 data 行必须用 \\n 拼接后再解析，否则内容被静默丢弃"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sse_stream_emits_multiple_chunks_in_one_event() {
+        use futures::StreamExt as _;
+        // 非标准网关：一个事件里直接塞两条完整 JSON，拼接解析失败须逐条兜底。
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"A\"},\"index\":0}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"B\"},\"index\":0}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+            futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(sse))]).boxed();
+        let mut sse_stream = OpenAiSseStream::new(stream);
+
+        let mut content = String::new();
+        while let Some(res) = sse_stream.next().await {
+            if let Ok(chunk) = res {
+                for choice in chunk.choices {
+                    if let Some(c) = choice.delta.content {
+                        content.push_str(&c);
+                    }
+                }
+            }
+        }
+        assert_eq!(content, "AB", "同一事件内的多条完整 JSON 必须全部产出且保序");
+    }
+
+    #[tokio::test]
+    async fn test_sse_stream_done_does_not_drop_queued_data() {
+        use futures::StreamExt as _;
+        // [DONE] 与有效载荷出现在同一事件：载荷必须在流结束前产出，不得被清空。
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"末尾\"},\"index\":0}]}\n",
+            "data: [DONE]\n\n",
+        );
+        let stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+            futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(sse))]).boxed();
+        let mut sse_stream = OpenAiSseStream::new(stream);
+
+        let mut content = String::new();
+        while let Some(res) = sse_stream.next().await {
+            if let Ok(chunk) = res {
+                for choice in chunk.choices {
+                    if let Some(c) = choice.delta.content {
+                        content.push_str(&c);
+                    }
+                }
+            }
+        }
+        assert_eq!(content, "末尾", "[DONE] 不得丢弃同事件中先出现的载荷");
     }
 
     // ----- 既有测试 -----

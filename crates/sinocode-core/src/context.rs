@@ -3845,15 +3845,41 @@ impl ContextManager {
         // 消息数。为 0 说明折叠范围内从未实际派发子代理；>0 说明曾派发（不区分是否
         // 成功回填）。该值是稳定整数（对固定折叠区间而言不随每轮新增消息变化），
         // 写入摘要不破坏前缀缓存安全性。
-        let folded_subagent_calls = middle_msgs
-            .iter()
-            .filter(|m| {
-                m.role == "assistant"
-                    && m.tool_calls.as_ref().is_some_and(|tcs| {
-                        tcs.iter().any(|tc| tc.function.name == "run_subagents_parallel")
-                    })
-            })
-            .count();
+        //
+        // 2026-10-17 会话修复：同时收集这些调用的 tool_call id。折叠后
+        // assistant(tool_calls) 消息本身被摘要替换，模型只剩「派发过 N 次」
+        // 这句叙述、拿不到任何取回键，于是 read_tool_result 缺 id 失败、
+        // 已回填的结论被弃用。聚合结果以 tc.id 为键存入 tool_result_store
+        // （asynchronous completion 的 call_id 即 tc.id），因此把最近几个 id
+        // 写进摘要即可恢复取回链路。只留最近 3 个，限制摘要体积；对固定折叠
+        // 区间字节稳定。
+        let mut folded_subagent_calls = 0usize;
+        let mut folded_subagent_ids: Vec<String> = Vec::new();
+        for m in &middle_msgs {
+            if m.role != "assistant" {
+                continue;
+            }
+            let Some(tcs) = m.tool_calls.as_ref() else {
+                continue;
+            };
+            if !tcs
+                .iter()
+                .any(|tc| tc.function.name == "run_subagents_parallel")
+            {
+                continue;
+            }
+            folded_subagent_calls += 1;
+            for tc in tcs
+                .iter()
+                .filter(|tc| tc.function.name == "run_subagents_parallel" && !tc.id.is_empty())
+            {
+                folded_subagent_ids.push(tc.id.clone());
+            }
+        }
+        if folded_subagent_ids.len() > 3 {
+            let excess = folded_subagent_ids.len() - 3;
+            folded_subagent_ids.drain(..excess);
+        }
 
         for msg in middle_msgs {
             match msg.role.as_str() {
@@ -4048,11 +4074,25 @@ impl ContextManager {
                 0 => summary.push_str(
                     "\n[子代理派发状态: 折叠范围内从未调用 run_subagents_parallel。若后续任务需要并行探索，须重新实际派发，不要假定子代理结果已拿到。]",
                 ),
-                n => summary.push_str(
-                    &format!(
+                n => {
+                    summary.push_str(&format!(
                         "\n[子代理派发状态: 折叠范围内曾调用 run_subagents_parallel 共 {n} 次。已回填的结论可复用；若需新的并行探索，须重新实际派发，不要假定此前的结果仍有效。]",
-                    ),
-                ),
+                    ));
+                    // 2026-10-17 会话修复：给出可用的取回入口。原摘要只声明
+                    // 「派发过 N 次」，折叠后既没有 id 也没有查询方式，模型只能
+                    // 凭记忆复述或盲猜参数（会话实证：read_tool_result 只传
+                    // intent 直接失败）。
+                    if folded_subagent_ids.is_empty() {
+                        summary.push_str(
+                            "\n[子代理结果取回: 用 read_tool_result(tool_call_id=\"run_subagents_parallel\") 可读取最近批次的聚合结果或进度；参数名必须是 tool_call_id（或别名 id），不可省略。]",
+                        );
+                    } else {
+                        summary.push_str(&format!(
+                            "\n[子代理结果取回: 用 read_tool_result(tool_call_id=\"<id>\") 读取对应批次的完整聚合结果；可用 id: {}。参数名必须是 tool_call_id（或别名 id），不可省略；若 id 已失效，改用字面量 \"run_subagents_parallel\" 查询最近批次。]",
+                            folded_subagent_ids.join(", ")
+                        ));
+                    }
+                }
             }
             // "失忆"修复：折叠时保留用户指令与助手方案/进展，防止后续轮次丢失任务上下文
             // 恰好一条（first==last）时不重复输出
@@ -8379,6 +8419,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    // 2026-10-17 会话修复回归：折叠掉 run_subagents_parallel 的
+    // assistant(tool_calls) 后，摘要必须保留可用的取回 id，否则模型只能盲猜
+    // read_tool_result 参数。
+    #[test]
+    fn test_layer2_collapse_summary_keeps_subagent_retrieval_ids() {
+        let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
+        msgs.push(ChatMessage::assistant_with_tools(
+            "派发子代理",
+            vec![ToolCall {
+                id: "call_sub_abc".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "run_subagents_parallel".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+        ));
+        msgs.push(ChatMessage::tool_result(
+            "call_sub_abc",
+            "批次已派发（后台运行）",
+        ));
+        for i in 0..12 {
+            msgs.push(ChatMessage::assistant(format!(
+                "第{}轮结论：{}",
+                i,
+                "分析".repeat(42)
+            )));
+            msgs.push(ChatMessage::tool_result(
+                format!("call_{}", i),
+                format!("输出{}：{}", i, "数据".repeat(30)),
+            ));
+        }
+
+        assert!(
+            ContextManager::snip_compact_if_needed(&mut msgs, 20, 4, 1),
+            "长会话应触发第 2 层裁剪"
+        );
+        let summary = msgs
+            .iter()
+            .find(|m| m.content.as_text().contains(COLLAPSED_SUMMARY_MARKER))
+            .expect("应走整段折叠出口");
+        let text = summary.content.as_text();
+        assert!(
+            text.contains("run_subagents_parallel"),
+            "摘要应说明子代理派发状态，实际={}",
+            text
+        );
+        assert!(
+            text.contains("call_sub_abc"),
+            "折叠后必须保留子代理批次的取回 id，否则 read_tool_result 只能盲猜，实际={}",
+            text
+        );
+        assert!(
+            text.contains("read_tool_result(tool_call_id="),
+            "摘要应给出取回工具的调用形式（含参数名），实际={}",
+            text
+        );
     }
 
 #[test]
