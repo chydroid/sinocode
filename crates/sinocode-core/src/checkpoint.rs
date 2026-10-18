@@ -209,6 +209,10 @@ const DEFAULT_MAX_CHECKPOINTS: usize = 50;
 const INDEX_FILE_NAME: &str = "index.json";
 /// 会话文件变更记录的持久化文件（存放于每个项目检查点目录下）
 const SESSION_CHANGES_FILE: &str = "session_changes.json";
+/// 会话写前基线的持久化文件（与变更记录同目录）。
+/// 必须持久化：基线检查点会被超限 GC，git HEAD 在内容已提交时也无法反映改动，
+/// 仅靠内存会让 App 重启后的行数统计退化为 0。
+const SESSION_BASELINES_FILE: &str = "session_baselines.json";
 
 // =============================================================================
 // 检查点管理器
@@ -1679,8 +1683,10 @@ fn count_diff_lines(old_content: &str, new_content: &str) -> (usize, usize) {
 
     for op in diff.ops() {
         match op.tag() {
-            similar::DiffTag::Insert => added += 1,
-            similar::DiffTag::Delete => removed += 1,
+            // 注意：一个 op 可能覆盖连续多行，必须按 range 长度累加；
+            // 只 +1 会把"连续插入 N 行"统计成 1 行，导致徽标行数严重偏小。
+            similar::DiffTag::Insert => added += op.new_range().len(),
+            similar::DiffTag::Delete => removed += op.old_range().len(),
             similar::DiffTag::Replace => {
                 // Replace 操作包含旧行（删除）和新行（新增）
                 removed += op.old_range().len();
@@ -1801,10 +1807,28 @@ impl CheckpointCallbackWrapper {
                 (k, v)
             })
             .collect();
+        // 写前基线同样要恢复：基线检查点会被超限 GC，git HEAD 在改动已提交时也与
+        // 当前内容一致，二者都无法再还原"写前内容"；只保留内存基线会导致 App 重启后
+        // 文件变动列表的行数全部退化为 0（前端 +N/-M 徽标因此不渲染）。
+        let baselines_path = manager.storage_dir().join(SESSION_BASELINES_FILE);
+        let restored_baselines: std::collections::HashMap<String, SessionBaseline> =
+            std::fs::read_to_string(&baselines_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+        let project_root = manager.project_root().to_path_buf();
+        let baselines = restored_baselines
+            .into_values()
+            .map(|mut b| {
+                let norm = normalize_to_project_relative(&b.file_path, &project_root);
+                b.file_path = norm.clone();
+                (norm, b)
+            })
+            .collect();
         Self {
             inner: Arc::new(manager),
             session_changes: std::sync::Mutex::new(map),
-            session_baselines: std::sync::Mutex::new(std::collections::HashMap::new()),
+            session_baselines: std::sync::Mutex::new(baselines),
             round_checkpoints: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -1826,6 +1850,26 @@ impl CheckpointCallbackWrapper {
         if let Ok(json) = serde_json::to_string(&data) {
             if std::fs::write(self.session_changes_persist_path(), json).is_err() {
                 tracing::warn!("写入会话变更记录到磁盘失败");
+            }
+        }
+    }
+
+    /// 将会话写前基线写入磁盘（捕获 IO 失败，不阻塞主流程）。
+    ///
+    /// 基线内容最长 4MiB/文件，仅在实际记录/清理时写一次；持久化后即使基线检查点
+    /// 被 GC、改动被提交，App 重启后仍能还原"写前内容"并算出正确的增删行数。
+    fn persist_session_baselines(&self) {
+        let data = {
+            let map = self
+                .session_baselines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.clone()
+        };
+        let path = self.inner.storage_dir().join(SESSION_BASELINES_FILE);
+        if let Ok(json) = serde_json::to_string(&data) {
+            if std::fs::write(&path, json).is_err() {
+                tracing::warn!("写入会话写前基线到磁盘失败");
             }
         }
     }
@@ -1884,8 +1928,20 @@ impl CheckpointCallbackWrapper {
         // 保证非版本管理/非 git 工作区也能稳定显示文件变动行数。
         if first_record {
             self.capture_session_baseline(&normalized, !is_new);
+        } else if self
+            .session_baselines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&normalized)
+            .is_none()
+        {
+            // 记录从磁盘恢复（App 重启）或由旧版本写入、内存中没有基线时，
+            // 在本次写操作真正执行前补捕一次写前内容，避免只能回退到已被 GC 的
+            // 基线检查点 / 与当前内容相同的 git HEAD，导致行数统计为 0。
+            self.capture_session_baseline(&normalized, !is_new);
         }
         self.persist_session_changes();
+        self.persist_session_baselines();
     }
 
     /// 同步捕获某文件的会话级"写前基线"（写操作执行前调用）。
@@ -1984,27 +2040,38 @@ impl CheckpointCallbackWrapper {
 
     /// 移除一个文件的变更记录（该文件被还原/确认后不再跟踪）
     pub fn remove_session_change(&self, file_path: &str) {
+        // 兼容前端传入的绝对路径/反斜杠：同时尝试原始 key 与规范化 key
+        let normalized = {
+            let p = std::path::Path::new(file_path);
+            if p.is_absolute() {
+                p.strip_prefix(self.inner.project_root())
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            } else {
+                file_path.replace('\\', "/")
+            }
+        };
         {
             let mut map = self
                 .session_changes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            // 兼容前端传入的绝对路径/反斜杠：同时尝试原始 key 与规范化 key
-            let normalized = {
-                let p = std::path::Path::new(file_path);
-                if p.is_absolute() {
-                    p.strip_prefix(self.inner.project_root())
-                        .unwrap_or(p)
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                } else {
-                    file_path.replace('\\', "/")
-                }
-            };
             map.remove(file_path);
             map.remove(&normalized);
         }
+        // 基线同步移除：否则文件被接受/还原后基线仍占用磁盘并在下次写入时
+        // 被误当作"本次修改前内容"，导致行数统计跨轮次串味。
+        {
+            let mut baselines = self
+                .session_baselines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            baselines.remove(file_path);
+            baselines.remove(&normalized);
+        }
         self.persist_session_changes();
+        self.persist_session_baselines();
     }
 
     /// 清空本次会话的文件变更记录（新会话开始时调用）
@@ -2016,7 +2083,15 @@ impl CheckpointCallbackWrapper {
                 .unwrap_or_else(|e| e.into_inner());
             map.clear();
         }
+        {
+            let mut baselines = self
+                .session_baselines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            baselines.clear();
+        }
         self.persist_session_changes();
+        self.persist_session_baselines();
     }
 
     /// 创建"轮次检查点"并登记到注册表
@@ -2549,6 +2624,86 @@ mod tests {
                 .all(|c| c.file_path == "new.txt"),
             "移除的文件不应再被恢复"
         );
+    }
+
+    /// 回归测试：写前基线随会话变更记录持久化，App 重启后行数统计仍可用。
+    ///
+    /// 背景：基线检查点会被超限 GC，改动提交后 git HEAD 也与当前内容一致，
+    /// 二者都无法还原"写前内容"。若基线仅存内存，重启后 `get_session_changes`
+    /// 只能得到 0/0，前端 +N/-M 徽标不渲染。
+    #[tokio::test]
+    async fn test_session_baseline_persists_across_restart() {
+        let (project_dir, storage_dir, manager) = create_test_manager();
+        let root = project_dir.path().to_path_buf();
+        std::fs::write(root.join("a.txt"), "line1\nline2\n").unwrap();
+
+        let w = CheckpointCallbackWrapper::new(manager);
+        w.record_session_change("a.txt", "cp_baseline");
+        // 写工具执行：2 行 -> 4 行（+2 -0）
+        std::fs::write(root.join("a.txt"), "line1\nline2\nline3\nline4\n").unwrap();
+
+        // 模拟 App 重启：同一存储目录重建 wrapper
+        let manager2 = CheckpointManager::new(root.clone(), storage_dir.path().to_path_buf(), 50)
+            .unwrap();
+        let w2 = CheckpointCallbackWrapper::new(manager2);
+
+        let base = w2
+            .session_baseline("a.txt")
+            .expect("重启后应恢复写前基线（否则行数退化为 0）");
+        assert!(base.existed);
+        assert_eq!(base.content.as_deref(), Some("line1\nline2\n"));
+
+        let diff = w2
+            .manager()
+            .diff_with_session_baseline("a.txt", base.existed, base.content)
+            .await
+            .unwrap()
+            .expect("应按恢复的基线算出 diff");
+        assert_eq!(diff.lines_added, 2, "新增行数应为 2");
+        assert_eq!(diff.lines_removed, 0, "删除行数应为 0");
+    }
+
+    /// 回归测试：从磁盘恢复的变更记录若缺少基线（旧版本数据），
+    /// 下次写前记录时必须补捕，而不是永久退化为 0 行数。
+    #[test]
+    fn test_restored_change_recaptures_missing_baseline() {
+        let (project_dir, storage_dir, manager) = create_test_manager();
+        let root = project_dir.path().to_path_buf();
+        std::fs::write(root.join("a.txt"), "v1\n").unwrap();
+
+        // 模拟旧版本遗留：只有变更记录，没有基线文件
+        let legacy: std::collections::HashMap<String, SessionFileChange> = [(
+            "a.txt".to_string(),
+            SessionFileChange {
+                file_path: "a.txt".to_string(),
+                baseline_checkpoint_id: "cp_gc".to_string(),
+                was_new: false,
+                last_modified: 1,
+            },
+        )]
+        .into_iter()
+        .collect();
+        std::fs::write(
+            storage_dir.path().join(SESSION_CHANGES_FILE),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let manager2 =
+            CheckpointManager::new(root.clone(), storage_dir.path().to_path_buf(), 50).unwrap();
+        let w = CheckpointCallbackWrapper::new(manager2);
+        assert!(
+            w.session_baseline("a.txt").is_none(),
+            "旧数据没有基线文件，恢复后应为空"
+        );
+
+        // 下一次写操作前记录：应补捕当前（写前）内容作为基线
+        w.record_session_change("a.txt", "cp_new");
+        let base = w
+            .session_baseline("a.txt")
+            .expect("既有条目缺基线时应在写前补捕");
+        assert!(base.existed);
+        assert_eq!(base.content.as_deref(), Some("v1\n"));
     }
 
     /// 测试创建检查点（文件不存在的情况）

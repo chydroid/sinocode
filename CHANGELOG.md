@@ -6,6 +6,47 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.485] — 2026-10-18
+
+### 文件变动条行数归零：写前基线改为跨进程持久化
+
+现象：任务结束后文件变动条仍列出被改文件，但 `+N/-M` 徽标不显示（行数为 0/0），
+即使本次确实改了几十行。v1.0.470 修过的是「改几行却显示 +7524/-7524」的反向问题，
+本版修的是它的另一面——统计彻底退化为 0。
+
+#### 1｜根因：写前基线只活在内存里
+
+行数统计依赖写操作**执行前**捕获的"写前内容"（`session_baselines`），而
+`session_changes`（文件变动列表）是会落盘的。App 重启后：
+
+1. 变动列表从 `session_changes.json` 恢复，条目仍在；
+2. 写前基线随旧进程内存消失；
+3. `record_session_change` 只在「首次记录」时捕获基线，恢复出来的条目
+   `first_record=false`，永远不会补捕；
+4. 回退路径也救不回来：基线检查点已被容量上限 GC，而改动提交后
+   `git HEAD` 与工作区内容相同，diff 判定为 Unchanged。
+
+最终 `get_session_changes` 返回 0/0，前端 `LineCountBadge` 在 0/0 时隐藏，
+于是"改了文件但没有任何增删提示"。
+
+#### 2｜修复
+
+- 写前基线持久化到检查点目录下的 `session_baselines.json`，与
+  `session_changes.json` 同生命周期；App 启动时恢复并规范化路径键。
+- `record_session_change` 对「记录已存在但内存无基线」的条目，在本次写入前
+  补捕一次写前内容——覆盖旧版本遗留数据（基线文件尚不存在）的情况。
+- `remove_session_change` / `clear_session_changes` 同步清理基线，避免文件
+  被接受/还原后旧基线残留，下一轮写入时被误当作"写前内容"造成行数串味。
+- 顺带修正 `count_diff_lines`：`Insert`/`Delete` 操作原先按 op 计 1 行，
+  连续插入/删除 N 行只统计成 1 行；改为按 range 长度累加，行数与
+  unified diff 展示一致。
+
+#### 3｜验证
+
+`cargo test -p sinocode-core --lib` 全量 2059 项通过；新增两项回归：
+`test_session_baseline_persists_across_restart`（模拟重启后仍能算出行数）、
+`test_restored_change_recaptures_missing_baseline`（旧数据缺基线时写前补捕）。
+
 ## [1.0.484] — 2026-10-18
 
 ### GUI 闪退取证通道：让下一次崩溃查得出来
