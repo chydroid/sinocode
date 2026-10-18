@@ -53,7 +53,7 @@ dirs-next = "2.0.0"
 # Windows 平台：为 toast 通知显式设置进程 AppUserModelID（AUMID）
 # 复用 sinocode-tools 已引入的同一 windows 版本，避免额外拉取
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

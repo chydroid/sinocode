@@ -15,6 +15,7 @@ use tracing_subscriber::prelude::*;
 
 // 自动更新模块（单一状态源 + 原子 rename 下载落盘 + PowerShell 外部安装脚本）
 mod commands;
+mod crash_log;
 mod dto;
 mod events;
 mod feishu;
@@ -183,9 +184,115 @@ fn clean_old_logs(log_dir: &std::path::Path, max_weeks: u32) {
     }
 }
 
+/// 安装全局 panic hook。
+///
+/// 默认情况下，release 模式（`windows_subsystem = "windows"`）的 panic 信息只输出到
+/// stderr，而无控制台窗口时 stderr 直接丢失，导致闪退无任何记录。
+/// 关键：即使 `panic = "unwind"`，主线程 panic 仍会终止进程。
+///
+/// 必须在 crash_log::init() 之后、任何业务代码之前调用：
+/// tracing 缓冲可能来不及刷盘，因此同时用同步 I/O 写 crash.log；而 hook 若装在
+/// 日志系统之后，参数解析/AppState 构建这段启动期的 panic 就仍然无人记录。
+///
+/// 重要：panic hook 中必须避免任何可能导致二次 panic 的操作：
+/// - 使用 catch_unwind 包裹所有可能 panic 的代码
+/// - 不使用 Backtrace::capture()（堆分配可能在已损坏的堆上 panic）
+/// - 在 catch_unwind 外部不使用任何堆分配操作（如 format!）
+/// - 双重 panic 的回退路径使用栈上固定缓冲区
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // 使用 catch_unwind 包裹可能 panic 的代码（如 format!、to_string() 等堆分配操作）
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let loc = info.location();
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "(non-string panic payload)".to_string());
+
+            if let Some(loc) = loc {
+                eprintln!(
+                    "PANIC: {}:{}:{} {}",
+                    loc.file(),
+                    loc.line(),
+                    loc.column(),
+                    payload
+                );
+                tracing::error!(
+                    "PANIC: {}:{}:{} {}",
+                    loc.file(),
+                    loc.line(),
+                    loc.column(),
+                    payload
+                );
+                crash_log::write_line(
+                    "PANIC",
+                    format_args!(
+                        "thread={:?} {}:{}:{} {}",
+                        std::thread::current().name(),
+                        loc.file(),
+                        loc.line(),
+                        loc.column(),
+                        payload
+                    ),
+                );
+            } else {
+                eprintln!("PANIC: {}", payload);
+                tracing::error!("PANIC: {}", payload);
+                crash_log::write_line("PANIC", format_args!("{}", payload));
+            }
+
+            // v1.0.323：强制捕获 backtrace 写入日志。release 构建默认无 RUST_BACKTRACE，
+            // 此前时间类 panic（如 "overflow when subtracting duration from instant"）
+            // 只能看到 std 库帧、无法定位用户代码调用点，排查极困难。
+            // force_capture 不依赖环境变量；整体已在 catch_unwind 内，截断长度防日志爆炸。
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            const MAX_BT_CHARS: usize = 6000;
+            let bt: String = bt.chars().take(MAX_BT_CHARS).collect();
+            eprintln!("PANIC backtrace:\n{}", bt);
+            tracing::error!("PANIC backtrace:\n{}", bt);
+            crash_log::write_line("PANIC_BACKTRACE", format_args!("{}", bt));
+        }));
+
+        // 如果 panic hook 内部发生了 panic（双重 panic），使用 eprintln 输出回退消息
+        if result.is_err() {
+            eprintln!("DOUBLE_PANIC: panic hook crashed");
+        }
+
+        // 安全地调用默认 hook（如果失败则忽略）
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            default_hook(info);
+        }));
+    }));
+    tracing::debug!("全局 panic hook 已安装");
+}
+
 pub fn run() {
     // CnCoder→SinoCode 更名迁移（env 回落 + 目录改名），必须最先执行
     sinocode_core::legacy_compat::run_startup_migrations();
+
+    // ── 闪退取证通道（crash.log）──
+    // 早于 tracing init：日志系统本身起不来时，这条通道仍然可用。
+    crash_log::init();
+    crash_log::record_startup();
+    install_panic_hook();
+    // 上次运行残留的 active_pids 且 PID 已死 → 上次是异常退出（崩溃/被终止），
+    // 而不是走过退出流程的正常关闭。
+    for crashed in sinocode_core::crash_recovery::find_crashed_sessions() {
+        crash_log::write_line(
+            "PREVIOUS_CRASH",
+            format_args!(
+                "mark={} dead_pid={} started_at={:?}",
+                crashed.session_id, crashed.pid, crashed.started_at
+            ),
+        );
+    }
+    // 本次运行开始持有 PID 标记；正常退出时由 RunEvent::Exit 清除，
+    // 残留即等价于「这次又闪退了」。
+    sinocode_core::crash_recovery::mark_active(crash_log::PID_MARK_ID, std::process::id());
+    crash_log::spawn_watchdog(std::time::Duration::from_secs(30));
 
     // v1.0.369: 解析命令行参数 --project-root PATH，用于"在新窗口中打开历史项目"。
     // 新进程启动时带此参数，跳过"second_instance 不恢复项目"的空态，直接加载目标项目。
@@ -335,76 +442,8 @@ pub fn run() {
             )
             .init();
         tracing::info!("日志系统已初始化，当前日志文件: {:?}", log_path);
-
-        // ── 全局 panic hook ──
-        // 设置自定义 panic hook，将 panic 信息写入日志文件。
-        // 默认情况下，release 模式（windows_subsystem = "windows"）的 panic 信息
-        // 只输出到 stderr，而 stderr 在无控制台窗口时丢失，导致闪退无任何记录。
-        //
-        // 关键：即使 panic = "unwind"，主线程 panic 仍会终止进程。
-        // 且 tracing 缓冲可能来不及刷盘，因此额外用同步 I/O 写入 crash.log。
-        //
-        // 重要：panic hook 中必须避免任何可能导致二次 panic 的操作：
-        // - 使用 catch_unwind 包裹所有可能 panic 的代码
-        // - 不使用 Backtrace::capture()（堆分配可能在已损坏的堆上 panic）
-        // - 在 catch_unwind 外部不使用任何堆分配操作（如 format!）
-        // - 双重 panic 的回退路径使用栈上固定缓冲区
-        {
-            let default_hook = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                // 使用 catch_unwind 包裹可能 panic 的代码（如 format!、to_string() 等堆分配操作）
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let loc = info.location();
-                    let payload = info
-                        .payload()
-                        .downcast_ref::<&str>()
-                        .map(|s| s.to_string())
-                        .or_else(|| info.payload().downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "(non-string panic payload)".to_string());
-
-                    if let Some(loc) = loc {
-                        eprintln!(
-                            "PANIC: {}:{}:{} {}",
-                            loc.file(),
-                            loc.line(),
-                            loc.column(),
-                            payload
-                        );
-                        tracing::error!(
-                            "PANIC: {}:{}:{} {}",
-                            loc.file(),
-                            loc.line(),
-                            loc.column(),
-                            payload
-                        );
-                    } else {
-                        eprintln!("PANIC: {}", payload);
-                        tracing::error!("PANIC: {}", payload);
-                    }
-
-                    // v1.0.323：强制捕获 backtrace 写入日志。release 构建默认无 RUST_BACKTRACE，
-                    // 此前时间类 panic（如 "overflow when subtracting duration from instant"）
-                    // 只能看到 std 库帧、无法定位用户代码调用点，排查极困难。
-                    // force_capture 不依赖环境变量；整体已在 catch_unwind 内，截断长度防日志爆炸。
-                    let bt = std::backtrace::Backtrace::force_capture().to_string();
-                    const MAX_BT_CHARS: usize = 6000;
-                    let bt: String = bt.chars().take(MAX_BT_CHARS).collect();
-                    eprintln!("PANIC backtrace:\n{}", bt);
-                    tracing::error!("PANIC backtrace:\n{}", bt);
-                }));
-
-                // 如果 panic hook 内部发生了 panic（双重 panic），使用 eprintln 输出回退消息
-                if result.is_err() {
-                    eprintln!("DOUBLE_PANIC: panic hook crashed");
-                }
-
-                // 安全地调用默认 hook（如果失败则忽略）
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    default_hook(info);
-                }));
-            }));
-            tracing::debug!("全局 panic hook 已安装");
-        }
+        // 全局 panic hook 已在 crash.log 通道就绪后立即安装（见 install_panic_hook），
+        // 这里不再重复安装——否则启动期（参数解析/AppState 构建）的 panic 会无人记录。
     }
 
     // ── 运行时前置初始化（G17 权限加固 + G18 启动打点 + G20 配置重载回调） ──
@@ -583,7 +622,7 @@ Start-Sleep -Milliseconds 300
         show_system_notification("".to_string(), "".to_string(), Some(sound_type)).await
     }
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -1235,34 +1274,48 @@ Start-Sleep -Milliseconds 300
             commands::feishu::feishu_last_sender_open_id,
             commands::feishu::feishu_send_test_message,
         ])
-        .run(tauri::generate_context!())
-        .unwrap_or_else(|e| {
+        .build(tauri::generate_context!());
+    let app = match app {
+        Ok(app) => app,
+        Err(e) => {
             // 注意：此处使用 eprintln! 而非 tracing::error!，因为 tracing 可能已关闭
             eprintln!("启动 Tauri 应用失败: {}", e);
             // 也尝试写入 tracing 日志（如果 tracing 还在运行）
             tracing::error!("启动 Tauri 应用失败: {}", e);
-            // 写入 crash.log
-            let crash_log_path = dirs::data_dir()
-                .unwrap_or_else(|| std::path::PathBuf::from("."))
-                .join("sinocode")
-                .join("logs")
-                .join("crash.log");
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&crash_log_path)
-                .and_then(|mut file| {
-                    use std::io::Write;
-                    let _ = writeln!(
-                        file,
-                        "[{}] TAURI_RUN_ERROR: 启动 Tauri 应用失败: {}\n",
-                        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.3f UTC"),
-                        e
-                    );
-                    file.flush()
-                });
+            crash_log::write_line("BUILD_ERROR", format_args!("{}", e));
             std::process::exit(1);
-        });
+        }
+    };
+    // ── 退出路径打点 ──
+    // 关键判据：crash.log 里若停在 HEARTBEAT/PANIC 而没有 EXIT_REQUESTED/EXIT，
+    // 说明进程不是自己退出的（原生崩溃 / abort / 被外部终止）；
+    // 若只有 EXIT_REQUESTED 没有 PANIC，则是 Tauri 因最后一个窗口销毁而正常收尾。
+    app.run(|_app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { code, .. } => {
+            crash_log::write_line("EXIT_REQUESTED", format_args!("code={:?}", code));
+        }
+        tauri::RunEvent::Exit => {
+            crash_log::record("EXIT", "事件循环结束，正常退出");
+            // 清除 PID 标记：残留即等价于「这次是闪退」，下次启动会记 PREVIOUS_CRASH
+            sinocode_core::crash_recovery::mark_closed(crash_log::PID_MARK_ID);
+        }
+        tauri::RunEvent::WindowEvent {
+            ref label,
+            ref event,
+            ..
+        } => match event {
+            // CloseRequested 由 on_window_event 拦截并弹确认框，这里只记录事实；
+            // Destroyed 才是「窗口真没了」的时刻——它直接驱动上面的退出流程。
+            tauri::WindowEvent::CloseRequested { .. } => {
+                crash_log::write_line("WINDOW_CLOSE_REQUESTED", format_args!("label={}", label));
+            }
+            tauri::WindowEvent::Destroyed => {
+                crash_log::write_line("WINDOW_DESTROYED", format_args!("label={}", label));
+            }
+            _ => {}
+        },
+        _ => {}
+    });
     tracing::info!("Tauri 应用正常退出");
 }
 

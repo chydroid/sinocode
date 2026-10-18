@@ -6,6 +6,95 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.484] — 2026-10-18
+
+### GUI 闪退取证通道：让下一次崩溃查得出来
+
+本版**只做取证插桩，不改任何业务逻辑**。起因是 2026-10-18 09:58 一次 GUI 闪退：
+窗口瞬间整体消失、无错误对话框，事后翻遍日志拿不到一条与崩溃现场有关的记录。
+这一版把「查不到」这件事本身修掉，下一次闪退可以直接从 `crash.log` 定性。
+
+#### 1｜那次闪退能查到什么、查不到什么
+
+时间线是确定的：09:58:02 最后一次 LLM 调用 → 09:58:49 会话落盘（末条为用户输入
+「继续」）→ 09:58:51 进程消失。已逐项排除：自动更新、用户点击关闭、单实例接管、
+Job Object 误杀子进程树、WER 记录的原生崩溃（ReportArchive 只有 llama-server 的
+`0xc0000409`，没有 sinocode）。
+
+之所以事后无证据，是三条通道同时失效：
+
+1. release 构建带 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`，
+   stderr 全部丢失——panic 文本、runtime 的 `memory allocation failed` 都看不见；
+2. tracing 文件层默认 `EnvFilter = "error"`，且只覆盖「Rust panic」这一种死法。
+   `abort()`、栈溢出、原生访问违例、被外部终止都不经过 panic hook；
+3. 旧 panic hook 的注释写着「写入 crash.log」，但实现里**没有任何写文件的代码**。
+
+另外 `crash_recovery::mark_active/mark_closed` 从未被 GUI 调用过，
+`~/.sinocode/active_pids/` 目录压根不存在——「上次是否异常退出」的检测一直是空转。
+
+#### 2｜新增 `crash_log`：与 tracing 完全解耦的同步落盘通道
+
+`gui/src-tauri/src/crash_log.rs`，落盘 `%APPDATA%\sinocode\logs\crash.log`
+（与 tracing 日志同目录，便于对照；测试可用 `SINOCODE_CRASH_LOG_DIR` 覆盖）。
+超过 4MB 改名为 `crash.log.old` 保留一份旧档。
+
+崩溃场景下的安全性约束：
+
+- `write_line` 走 `io::Write::write_fmt` 直落常驻 `File` 句柄，格式化过程**不做堆
+  分配**（不能在最坏情况下再依赖分配器）；
+- 每行写完立即 `flush`——进程可能在下一微秒被 abort，缓冲留着等于没写；
+- 重入标志：通道内部再触发一次写入时直接丢弃后到的，绝不自锁死；
+- 互斥锁中毒后仍继续写（`PoisonError::into_inner`）；
+- `init()` 之后不再做路径解析；init 失败静默降级为「无 crash.log」，不影响启动。
+
+#### 3｜覆盖的事件与判读表
+
+启动最早期（tracing 就绪前后均可）记录 `START`（pid/version/exe），随后
+`PREVIOUS_CRASH`（`find_crashed_sessions` 结果）、`mark_active`，并起一条 30 秒
+心跳线程（裸 std 线程，不用 tokio——runtime 可能先于退出流程被丢弃）记录
+`HEARTBEAT`，含 `commit_avail_mb` / `commit_total_mb` / `phys_avail_mb`。
+panic hook 改为真实写入 `PANIC` + `PANIC_BACKTRACE`（截断 6000 字符）。
+主链改用 `.build()` + `app.run(callback)`，记录 `WINDOW_CLOSE_REQUESTED`、
+`WINDOW_DESTROYED`、`EXIT_REQUESTED`、`EXIT`，正常退出时 `mark_closed`；
+构建期失败记 `BUILD_ERROR` 后退出。
+
+| `crash.log` 尾部 | 结论 |
+| --- | --- |
+| 有 `EXIT`/`EXIT_REQUESTED`，无 `PANIC` | 不是崩溃：Tauri 因最后一个窗口销毁自行收尾（查 WebView2 子进程） |
+| 停在 `HEARTBEAT` 且 `commit_avail_mb` 持续走低 | 提交内存耗尽导致分配失败 `abort()` |
+| 停在 `HEARTBEAT` 但水位正常 | 原生崩溃或被外部终止（panic hook 收不到），需要 minidump 路线 |
+| 有 `PANIC` + `PANIC_BACKTRACE` | Rust panic，栈直接给出文件行号 |
+| 下次启动出现 `PREVIOUS_CRASH` | 上一次确实异常退出，附死掉的 pid 与启动时间 |
+
+同时修掉一处顺序缺陷：panic hook 原先装在启动流程中段，早于它的失败（参数解析、
+AppState 构建）无人记录；现移到 `crash_log::init()` 之后立即安装。
+
+#### 4｜已知限制（如实说明）
+
+- **无法注册 alloc-error hook**：`std::alloc::set_alloc_error_hook` 在本机
+  `stable-x86_64-pc-windows-gnu` 上仍是 unstable feature（E0658）。提交内存水位只是
+  OOM 的**代理指标**，不是等价物。
+- 原生访问违例与外部 `TerminateProcess` 仍只能靠「停在 HEARTBEAT、无 EXIT」做排除法
+  定性；要精确到栈需要后续引入 minidump（`minidump-writer` / SetUnhandledExceptionFilter）。
+- `EXIT` / `EXIT_REQUESTED` 两条记录未做端到端实测：关闭确认对话框需要鼠标点击，
+  自动化无法完成。代码路径编译通过并单测覆盖写通道本身。
+- 进程内已存在 `SetErrorMode(SEM_NOGPFAULTERRORBOX)`，故障报告 UI 被抑制，因此闪退
+  时不会出现 Windows 错误对话框——这与观察到的「窗口瞬间消失」一致。
+
+#### 5｜验证
+
+- 实测签名（本机连续三轮启动/关闭）：`START`、
+  `HEARTBEAT up=30s commit_avail_mb=12116 commit_total_mb=61353 phys_avail_mb=12182`、
+  `PREVIOUS_CRASH mark=gui dead_pid=…`、`WINDOW_CLOSE_REQUESTED label=main`、
+  `PANIC` + `PANIC_BACKTRACE`（用临时探针触发，验证后已删除），以及残留的
+  `active_pids/gui.pid` 被下次启动正确识别。
+- `crash_log` 新增单测：验证记录**同步落盘**（未 flush 则断言行数失败）。
+- `cargo clippy --workspace --all-targets --no-deps -- -D warnings`：通过，且不再需要
+  上一版对 `if_same_then_else` / `doc_lazy_continuation` 的豁免（随版清理）。
+- `cargo test --workspace`：3,446 passed / 0 failed / 19 ignored（32 个测试套件）。
+- GUI：`vitest run` 351 passed / 1 skipped；`tsc --noEmit` 通过；`vite build` 通过。
+- 体积门禁：`scripts/check-file-sizes.ps1` 通过（430 个文件，0 超限，10 个 3,000+ 预警）。
+
 ## [1.0.483] — 2026-10-18
 
 ### 巨型文件拆分工程：8 个 6k–34k 行源文件改为模块树，并引入文件体积门禁
