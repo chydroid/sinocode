@@ -1338,9 +1338,11 @@ port = 9876
         // 使 is_none() 恒为 false，配置中的 default_provider 被静默忽略
         // （症状：配置默认「聚合nvidar按次」，实际却路由到列表首个 AGNES）。
         // 现改为：配置的默认提供商已注册时，无条件以其为准。
-        if router.get_provider(&self.general.default_provider).is_some() {
-            router.set_default_provider(&self.general.default_provider);
-        } else if router.default_provider_name().is_none() {
+        // 两个分支体相同，合并条件以过 clippy::if_same_then_else：
+        // 配置的默认提供商已注册，或路由器尚无默认提供商时，都以配置为准。
+        if router.get_provider(&self.general.default_provider).is_some()
+            || router.default_provider_name().is_none()
+        {
             router.set_default_provider(&self.general.default_provider);
         }
 

@@ -565,6 +565,7 @@ pub async fn run_headless(config: HeadlessConfig) -> anyhow::Result<HeadlessResu
 ///    症状：`setx` 后新开的进程读不到密钥，请求 401 "Token not provided"）；
 /// 2) 与 create_router 相同的「默认提供商被首个注册者覆盖」bug，导致 -p 模式
 ///    无视配置的 default_provider，始终路由到 provider 列表第一项。
+///
 /// 现直接委托给 create_router，与交互模式（main.rs）保持同一实现，避免漂移。
 fn create_headless_router(config: &SinoCodeConfig, model: &str) -> anyhow::Result<ModelRouter> {
     config
