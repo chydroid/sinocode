@@ -213,6 +213,9 @@ pub(crate) struct ConfiguredProviderInfo {
     /// API 端点 URL
     #[serde(skip_serializing_if = "Option::is_none")]
     base_url: Option<String>,
+    /// 环境变量名（使用 env 模式时存储，明文模式为 None）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_key_env: Option<String>,
 }
 
 /// 列出所有已配置的提供商及其模型
@@ -262,6 +265,7 @@ pub(crate) async fn list_configured_providers(
             available_models,
             is_active,
             base_url: entry.base_url.clone(),
+            api_key_env: entry.api_key_env.clone(),
         });
     }
 
@@ -280,6 +284,7 @@ pub(crate) async fn list_configured_providers(
             available_models,
             is_active,
             base_url: None,
+            api_key_env: config.general.providers.iter().find(|p| p.name == default_provider).and_then(|p| p.api_key_env.clone()),
         });
     }
 

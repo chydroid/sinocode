@@ -380,6 +380,7 @@ export default function Settings({ onClose }: SettingsProps) {
     available_models: string[];
     is_active: boolean;
     base_url?: string;
+    api_key_env?: string;
   }>>([]);
 
   const allAvailableModels = useMemo(() => {
@@ -417,6 +418,7 @@ export default function Settings({ onClose }: SettingsProps) {
     available_models: string[];
     is_active: boolean;
     base_url?: string;
+    api_key_env?: string;
   } | null>(null);
   const [providerDialogForm, setProviderDialogForm] = useState({
     provider_type: "mimo",
@@ -1144,6 +1146,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
         available_models: string[];
         is_active: boolean;
         base_url?: string;
+        api_key_env?: string;
       }>>("list_configured_providers");
       if (!mountedRef.current) return;
       setConfiguredProviders(providers);
@@ -1284,6 +1287,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     available_models: string[];
     is_active: boolean;
     base_url?: string;
+    api_key_env?: string;
   }) => {
     setEditingProvider(provider);
     // 清洗可能被污染的模型数据：默认模型不能是内部标记 __sinocode_auto__，
@@ -1301,7 +1305,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     const dropdownValues = new Set([...builtinNames, "custom"]);
     const rawType = isBuiltinName ? (provider.provider_type || "custom") : "custom";
     const providerType = dropdownValues.has(rawType) ? rawType : "custom";
-    const envFromProvider = (provider as any).api_key_env || (provider as any).apiKeyEnv || "";
+    const envFromProvider = provider.api_key_env || "";
     // v1.0.375: api_keys 键后端统一用小写，前端也需 toLowerCase 匹配
     const providerNameLower = provider.name.toLowerCase();
     const hasPlainKey = !!(config?.api_keys?.[provider.name] ?? config?.api_keys?.[providerNameLower]);

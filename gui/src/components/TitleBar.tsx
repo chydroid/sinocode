@@ -142,6 +142,12 @@ export default function TitleBar({
     setShowAbout(true);
   }, [closeMenus]);
 
+  // 仪表盘入口已从工具栏移入帮助菜单：点击后先收起菜单再切换视图
+  const handleToggleDashboard = useCallback(() => {
+    closeMenus();
+    onToggleDashboard();
+  }, [closeMenus, onToggleDashboard]);
+
   const handleOpenSettings = () => {
     onOpenSettings();
   };
@@ -221,19 +227,6 @@ export default function TitleBar({
 
         {/* 中间：工具栏按钮 */}
         <div className="flex items-center gap-1 shrink-0 px-2">
-          <button
-            onClick={onToggleDashboard}
-            className={`p-1.5 rounded transition-colors ${
-              dashboardVisible
-                ? "bg-surface-active text-text"
-                : "text-text-secondary hover:bg-surface-hover hover:text-text"
-            }`}
-            data-tooltip={dashboardVisible ? "返回编辑器" : "打开仪表盘"}
-            aria-label={dashboardVisible ? "返回编辑器" : "打开仪表盘"}
-            aria-pressed={dashboardVisible}
-          >
-            <FiGrid className="w-4 h-4" />
-          </button>
           <button
             onClick={onToggleFileTree}
             className={`p-1.5 rounded transition-colors ${
@@ -398,6 +391,8 @@ export default function TitleBar({
             </div>
             {showHelpMenu && (
               <div className="absolute top-full right-0 mt-0 bg-surface-secondary border border-border rounded-lg shadow-lg py-1 z-50 min-w-[200px]">
+                <MenuItem icon={<FiGrid className="w-3.5 h-3.5" />} label={dashboardVisible ? "返回编辑器" : "打开仪表盘"} onClick={handleToggleDashboard} />
+                <div className="h-px bg-border my-1 mx-2" />
                 <MenuItem icon={<FiFileText className="w-3.5 h-3.5" />} label="显示更新日志" onClick={handleShowChangelog} />
                 <MenuItem icon={<FiPackage className="w-3.5 h-3.5" />} label="检查更新..." onClick={handleCheckUpdate} />
                 <div className="h-px bg-border my-1 mx-2" />

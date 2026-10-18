@@ -170,6 +170,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [refKind, setRefKind] = useState<"type" | "file" | "symbol" | "skill" | null>(null);
   const projectFilesRef = useRef<RefCandidate[] | null>(null);
   const [selectedModel, setSelectedModel] = useState("");
+  // 选中模型所属提供商：同名模型可能存在于多个提供商，仅靠模型名无法唯一标识，
+  // 需要联合比较才能在分组下拉框中高亮唯一一项
+  const [selectedModelProvider, setSelectedModelProvider] = useState("");
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   // 提供商到模型列表的映射（用于分组显示）
   const [providerModelsMap, setProviderModelsMap] = useState<Map<string, string[]>>(new Map());
@@ -1202,7 +1205,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       // R12-F18: 使用 allSettled 避免单点失败导致模型列表与配置都无法加载
       const [modelsResult, cfgResult, providersResult] = await Promise.allSettled([
         invoke<string[]>("list_available_models"),
-        invoke<{ default_model?: string }>("get_config"),
+        invoke<{ default_model?: string; default_provider?: string }>("get_config"),
         invoke<Array<{ name: string; provider_type: string; model: string; available_models: string[]; is_active: boolean; base_url?: string }>>("list_configured_providers"),
       ]);
       if (!isMountedRef.current) return;
@@ -1244,6 +1247,21 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         initialModel = models[0];
       }
       setSelectedModel(initialModel);
+      // 同名模型跨提供商时，优先使用随默认模型一并持久化的 default_provider 精确定位；
+      // 该提供商不含此模型（配置被外部改动等）时，回退到第一个包含该模型的提供商，
+      // 确保下拉框只高亮一项
+      let initialProvider = "";
+      if (initialModel && initialModel !== AUTO_MODEL_SELECT) {
+        const preferred = cfg.default_provider;
+        if (preferred && (mapping.get(preferred)?.includes(initialModel) ?? false)) {
+          initialProvider = preferred;
+        } else {
+          for (const [provider, models] of mapping) {
+            if (models.includes(initialModel)) { initialProvider = provider; break; }
+          }
+        }
+      }
+      setSelectedModelProvider(initialProvider);
       onModelChange?.(initialModel);
     };
     loadModels();
@@ -4055,6 +4073,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                         type="button"
                         onClick={() => {
                           setSelectedModel(AUTO_MODEL_SELECT);
+                          setSelectedModelProvider("");
                           setModelDropdownOpen(false);
                           onModelChange?.(AUTO_MODEL_SELECT);
                           invoke("set_config", { key: "default_model", value: AUTO_MODEL_SELECT }).catch((e) => {
@@ -4094,21 +4113,27 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                               type="button"
                               onClick={() => {
                                 setSelectedModel(model);
+                                setSelectedModelProvider(group.provider);
                                 setModelDropdownOpen(false);
                                 onModelChange?.(model);
-                                // 选中的模型持久化为默认大模型，下次打开仍保持该默认
+                                // 选中的模型持久化为默认大模型，并把所属提供商一并写入
+                                // default_provider——同名模型跨提供商时可精确定位归属，
+                                // 下次启动恢复默认模型不再退化为"第一个包含该模型的提供商"
                                 invoke("set_config", { key: "default_model", value: model }).catch((e) => {
                                   console.error("持久化默认模型失败:", e);
                                   toast("error", `设置默认模型失败：${String(e)}`, 4000);
                                 });
+                                invoke("set_config", { key: "default_provider", value: group.provider }).catch((e) => {
+                                  console.error("持久化默认提供商失败:", e);
+                                });
                               }}
                               className={`flex items-center gap-2 w-full px-3 py-1.5 text-left text-xs hover:bg-surface-hover transition-colors ${
-                                model === selectedModel
+                                model === selectedModel && group.provider === selectedModelProvider
                                   ? "text-accent font-medium bg-accent/5"
                                   : "text-text-secondary"
                               }`}
                             >
-                              {model === selectedModel && <FiCheck className="w-3 h-3 flex-shrink-0" />}
+                              {model === selectedModel && group.provider === selectedModelProvider && <FiCheck className="w-3 h-3 flex-shrink-0" />}
                               <span className="truncate">{model}</span>
                             </button>
                           ))}
