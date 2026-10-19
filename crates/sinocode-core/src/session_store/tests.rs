@@ -1,0 +1,827 @@
+    use super::*;
+    use crate::session::SessionConfig;
+    use sinocode_models::error::ModelResult;
+    use sinocode_models::provider::{ModelProvider, ProviderConfig, ProviderType};
+    use sinocode_models::types::ChatMessage;
+    use sinocode_models::types::ChatRequest;
+    use sinocode_tools::executor::ToolExecutor;
+    use sinocode_tools::registry::ToolRegistry;
+    use sinocode_tools::types::ToolContext;
+    use std::sync::Arc;
+
+    /// 测试用 Mock 模型提供商
+    struct MockProvider;
+
+    #[async_trait::async_trait]
+    impl ModelProvider for MockProvider {
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+        ) -> ModelResult<sinocode_models::types::ChatResponse> {
+            Err(sinocode_models::error::ModelError::ApiError(
+                "Mock provider".to_string(),
+            ))
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            static CONFIG: std::sync::OnceLock<ProviderConfig> = std::sync::OnceLock::new();
+            CONFIG.get_or_init(|| ProviderConfig::openai("test-key"))
+        }
+    }
+
+    /// 创建测试用 Session
+    fn create_test_session() -> Session {
+        let provider = Arc::new(MockProvider) as Arc<dyn ModelProvider>;
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        Session::new(None, provider, executor)
+    }
+
+    /// 创建测试用消息列表
+    fn create_test_messages() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::system("你是一个有帮助的助手"),
+            ChatMessage::user("请帮我创建一个 Rust 项目"),
+            ChatMessage::assistant("好的，我来帮你创建一个 Rust 项目。"),
+        ]
+    }
+
+    /// 测试 SessionStore 创建
+    #[test]
+    fn test_session_store_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        assert_eq!(store.storage_dir, dir.path());
+    }
+
+    /// 测试默认路径创建
+    #[test]
+    fn test_session_store_default_path() {
+        let store = SessionStore::default_path();
+        assert!(store.is_ok());
+        let store = store.unwrap();
+        assert!(store.storage_dir.to_string_lossy().contains(".sinocode"));
+        assert!(store.storage_dir.to_string_lossy().contains("sessions"));
+    }
+
+    /// 测试会话保存和加载
+    #[tokio::test]
+    async fn test_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let session = create_test_session();
+        let messages = create_test_messages();
+        let session_id = session.id().to_string();
+
+        // 保存
+        store.save(&session, &messages).await.unwrap();
+
+        // 验证文件存在
+        let file_path = dir.path().join(format!("{}.json", session_id));
+        assert!(file_path.exists());
+
+        // 加载
+        let loaded = store.load(&session_id).await.unwrap();
+        assert_eq!(loaded.id, session_id);
+        assert_eq!(loaded.messages.len(), 3);
+        assert_eq!(loaded.status, SessionStatus::New);
+    }
+
+    /// 测试保存时自动创建目录
+    #[tokio::test]
+    async fn test_auto_create_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested_dir = dir.path().join("a").join("b").join("sessions");
+        let store = SessionStore::new(nested_dir.clone());
+
+        let session = create_test_session();
+        let messages = create_test_messages();
+
+        // 保存到不存在的嵌套目录
+        store.save(&session, &messages).await.unwrap();
+        assert!(nested_dir.exists());
+    }
+
+    /// 测试加载不存在的会话
+    #[tokio::test]
+    async fn test_load_nonexistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let result = store.load("nonexistent-id").await;
+        assert!(result.is_err());
+    }
+
+    /// 测试列出会话
+    #[tokio::test]
+    async fn test_list_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        // 保存两个会话
+        let session1 = create_test_session();
+        let id1 = session1.id().to_string();
+        store
+            .save(&session1, &create_test_messages())
+            .await
+            .unwrap();
+
+        let session2 = create_test_session();
+        let id2 = session2.id().to_string();
+        store
+            .save(&session2, &create_test_messages())
+            .await
+            .unwrap();
+
+        // 列出所有会话
+        let list = store.list().await.unwrap();
+        assert_eq!(list.len(), 2);
+
+        // 验证元数据
+        let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&id1.as_str()));
+        assert!(ids.contains(&id2.as_str()));
+
+        // 验证消息数量
+        for metadata in &list {
+            assert_eq!(metadata.message_count, 3);
+        }
+    }
+
+    /// 测试列出空目录
+    #[tokio::test]
+    async fn test_list_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let list = store.list().await.unwrap();
+        assert!(list.is_empty());
+    }
+
+    /// 测试删除会话
+    #[tokio::test]
+    async fn test_delete_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let session = create_test_session();
+        let id = session.id().to_string();
+        store.save(&session, &create_test_messages()).await.unwrap();
+
+        // 删除
+        store.delete(&id).await.unwrap();
+
+        // 验证文件已删除
+        let file_path = dir.path().join(format!("{}.json", id));
+        assert!(!file_path.exists());
+
+        // 再次加载应失败
+        let result = store.load(&id).await;
+        assert!(result.is_err());
+    }
+
+    /// 测试删除不存在的会话
+    #[tokio::test]
+    async fn test_delete_nonexistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let result = store.delete("nonexistent-id").await;
+        assert!(result.is_err());
+    }
+
+    /// 测试导出 Markdown
+    #[test]
+    fn test_export_markdown() {
+        let data = SessionData {
+            id: "test-id".to_string(),
+            title: Some("测试会话".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::Completed,
+            config: SessionConfig::default(),
+            messages: vec![
+                ChatMessage::system("系统提示"),
+                ChatMessage::user("你好"),
+                ChatMessage::assistant("你好！"),
+            ],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            agent_loop_state: None,
+            model: None,
+            interrupt_reason: None,
+            context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
+            rewind_undo_snapshot: None,
+            project_root: None,
+        };
+
+        let md = SessionStore::export_markdown(&data);
+
+        assert!(md.contains("# 测试会话"));
+        assert!(md.contains("👤 User"));
+        assert!(md.contains("🤖 Assistant"));
+        assert!(md.contains("⚙️ System"));
+        assert!(md.contains("你好"));
+        assert!(md.contains("你好！"));
+    }
+
+    /// 测试导出 Markdown - 未命名会话
+    #[test]
+    fn test_export_markdown_no_title() {
+        let data = SessionData {
+            id: "test-id".to_string(),
+            title: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::New,
+            config: SessionConfig::default(),
+            messages: vec![],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            agent_loop_state: None,
+            model: None,
+            interrupt_reason: None,
+            context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
+            rewind_undo_snapshot: None,
+            project_root: None,
+        };
+
+        let md = SessionStore::export_markdown(&data);
+        assert!(md.contains("# 未命名会话"));
+    }
+
+    /// 测试导出 Markdown - 带工具调用的消息
+    #[test]
+    fn test_export_markdown_with_tool_calls() {
+        let data = SessionData {
+            id: "test-id".to_string(),
+            title: Some("工具调用测试".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::Running,
+            config: SessionConfig::default(),
+            messages: vec![ChatMessage::assistant_with_tools(
+                "让我读取文件",
+                vec![sinocode_models::types::ToolCall {
+                    id: "call_1".to_string(),
+                    call_type: "function".to_string(),
+                    function: sinocode_models::types::FunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: "{\"path\": \"/test.txt\"}".to_string(),
+                    },
+                }],
+            )],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            agent_loop_state: None,
+            model: None,
+            interrupt_reason: None,
+            context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
+            rewind_undo_snapshot: None,
+            project_root: None,
+        };
+
+        let md = SessionStore::export_markdown(&data);
+        assert!(md.contains("调用工具"));
+        assert!(md.contains("read_file"));
+    }
+
+    /// 测试导出 JSON
+    #[test]
+    fn test_export_json() {
+        let data = SessionData {
+            id: "test-id".to_string(),
+            title: Some("测试会话".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::Completed,
+            config: SessionConfig::default(),
+            messages: vec![ChatMessage::user("你好")],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            agent_loop_state: None,
+            model: None,
+            interrupt_reason: None,
+            context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
+            rewind_undo_snapshot: None,
+            project_root: None,
+        };
+
+        let json = SessionStore::export_json(&data).unwrap();
+
+        // 验证 JSON 格式正确
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["id"], "test-id");
+        assert_eq!(parsed["title"], "测试会话");
+        assert_eq!(parsed["messages"].as_array().unwrap().len(), 1);
+    }
+
+    /// 测试 SessionData 序列化和反序列化
+    #[test]
+    fn test_session_data_roundtrip() {
+        let data = SessionData {
+            id: "roundtrip-id".to_string(),
+            title: Some("往返测试".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::WaitingForUser,
+            config: SessionConfig::default(),
+            messages: vec![
+                ChatMessage::user("测试消息"),
+                ChatMessage::assistant("回复消息"),
+            ],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            agent_loop_state: None,
+            model: None,
+            interrupt_reason: None,
+            context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
+            rewind_undo_snapshot: None,
+            project_root: None,
+        };
+
+        let json = serde_json::to_string(&data).unwrap();
+        let deserialized: SessionData = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(deserialized.id, data.id);
+        assert_eq!(deserialized.title, data.title);
+        assert_eq!(deserialized.status, data.status);
+        assert_eq!(deserialized.messages.len(), data.messages.len());
+    }
+
+    /// 测试 extract_metadata
+    #[test]
+    fn test_extract_metadata() {
+        let data = SessionData {
+            id: "meta-test-id".to_string(),
+            title: Some("元数据测试".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::Running,
+            config: SessionConfig::default(),
+            messages: vec![
+                ChatMessage::user("消息1"),
+                ChatMessage::assistant("消息2"),
+                ChatMessage::user("消息3"),
+            ],
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            agent_loop_state: None,
+            model: None,
+            interrupt_reason: None,
+            context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
+            rewind_undo_snapshot: None,
+            project_root: None,
+        };
+
+        let json = serde_json::to_string(&data).unwrap();
+        let metadata = SessionStore::extract_metadata(&json).unwrap();
+
+        assert_eq!(metadata.id, "meta-test-id");
+        assert_eq!(metadata.title, Some("元数据测试".to_string()));
+        assert_eq!(metadata.status, SessionStatus::Running);
+        assert_eq!(metadata.message_count, 3);
+    }
+
+    /// 测试 extract_metadata - 缺少必要字段
+    #[test]
+    fn test_extract_metadata_missing_fields() {
+        let json = r#"{"title": "no id"}"#;
+        let result = SessionStore::extract_metadata(json);
+        assert!(result.is_err());
+    }
+
+    /// 测试完整流程：保存 → 列表 → 加载 → 删除
+    #[tokio::test]
+    async fn test_full_workflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        // 创建并保存会话
+        let session = create_test_session();
+        let mut messages = create_test_messages();
+        let id = session.id().to_string();
+
+        store.save(&session, &messages).await.unwrap();
+
+        // 列表查询
+        let list = store.list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id);
+
+        // 加载
+        let loaded = store.load(&id).await.unwrap();
+        assert_eq!(loaded.id, id);
+        assert_eq!(loaded.messages.len(), 3);
+
+        // 追加消息并重新保存
+        messages.push(ChatMessage::user("追加消息"));
+        store.save(&session, &messages).await.unwrap();
+
+        // 重新加载验证
+        let loaded = store.load(&id).await.unwrap();
+        assert_eq!(loaded.messages.len(), 4);
+
+        // 删除
+        store.delete(&id).await.unwrap();
+        let list = store.list().await.unwrap();
+        assert!(list.is_empty());
+    }
+
+    /// 测试会话文件路径生成
+    #[test]
+    fn test_session_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        // 合法 ID 应成功（可读式 ID，不再是 UUID）
+        let valid_uuid = generate_session_id(None);
+        let path = store.session_file_path(&valid_uuid).unwrap();
+        assert_eq!(path, dir.path().join(format!("{}.json", valid_uuid)));
+        assert!(store.session_file_path("abc-123").is_ok());
+
+        // 非法 ID 应失败（含路径分隔符 / Windows 非法文件名字符 / "."、".."）
+        assert!(store.session_file_path("../../etc/passwd").is_err());
+        assert!(store.session_file_path("会话:123").is_err());
+        assert!(store.session_file_path(".").is_err());
+        assert!(store.session_file_path("..").is_err());
+    }
+
+    /// 测试 SQLite 索引与 JSON 文件的一致性
+    ///
+    /// 验证 save/delete 后索引记录数与实际会话数一致，
+    /// 以及 list() 能正确从索引读取。
+    #[tokio::test]
+    async fn test_sqlite_index_consistency() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        // 初始索引应为空（或 0）
+        assert_eq!(store.index_count().unwrap_or(0), 0);
+
+        // 保存 3 个会话
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let session = create_test_session();
+            let id = session.id().to_string();
+            store.save(&session, &create_test_messages()).await.unwrap();
+            ids.push(id);
+        }
+
+        // 索引应包含 3 条记录
+        assert_eq!(store.index_count().unwrap_or(0), 3);
+
+        // list() 应返回 3 条（优先从 SQLite 索引读取）
+        let list = store.list().await.unwrap();
+        assert_eq!(list.len(), 3);
+
+        // 删除一个
+        store.delete(&ids[0]).await.unwrap();
+
+        // 索引应只剩 2 条
+        assert_eq!(store.index_count().unwrap_or(0), 2);
+
+        // list() 应返回 2 条
+        let list = store.list().await.unwrap();
+        assert_eq!(list.len(), 2);
+        // 被删除的 id 不应出现在列表中
+        assert!(!list.iter().any(|m| m.id == ids[0]));
+    }
+
+    /// 测试索引重建：删除 sessions.db 后 list() 应自动回退并重建
+    #[tokio::test]
+    async fn test_index_rebuild_on_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = SessionStore::new(dir.path().to_path_buf());
+
+            // 保存 2 个会话
+            let session1 = create_test_session();
+            let id1 = session1.id().to_string();
+            store
+                .save(&session1, &create_test_messages())
+                .await
+                .unwrap();
+
+            let session2 = create_test_session();
+            let id2 = session2.id().to_string();
+            store
+                .save(&session2, &create_test_messages())
+                .await
+                .unwrap();
+
+            // 索引应有 2 条
+            assert_eq!(store.index_count().unwrap_or(0), 2);
+
+            // 记录 id 用于后续验证
+            let ids = (id1, id2);
+
+            // 显式 drop store，释放 SQLite 文件锁（Windows 上必须）
+            drop(store);
+
+            // 删除 SQLite 索引文件，模拟索引丢失
+            let db_path = dir.path().join("sessions.db");
+            let _ = std::fs::remove_file(&db_path);
+            // WAL/SHM 临时文件也清理
+            let _ = std::fs::remove_file(dir.path().join("sessions.db-wal"));
+            let _ = std::fs::remove_file(dir.path().join("sessions.db-shm"));
+
+            // 重新创建 store（重新打开索引）
+            let store2 = SessionStore::new(dir.path().to_path_buf());
+
+            // list() 应回退到 JSON 扫描并重建索引
+            let list = store2.list().await.unwrap();
+            assert_eq!(list.len(), 2);
+
+            // 重建后索引应有 2 条
+            assert_eq!(store2.index_count().unwrap_or(0), 2);
+
+            // 验证两个 id 都在列表中
+            let list_ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
+            assert!(list_ids.contains(&ids.0.as_str()));
+            assert!(list_ids.contains(&ids.1.as_str()));
+        }
+    }
+
+    /// M9: 测试并发保存同一会话不会导致数据丢失或文件损坏
+    ///
+    /// 启动多个并发任务同时保存同一 session_id（带不同的消息内容），
+    /// 验证：
+    /// 1. 所有保存操作都能成功完成（无 panic、无写入失败）
+    /// 2. 最终文件存在且可被正确反序列化
+    /// 3. 文件内容是某一次完整保存的结果（而非多次写入交错的损坏数据）
+    #[tokio::test]
+    async fn test_concurrent_save_same_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+
+        // 使用同一 session_id 进行并发保存（必须是合法 UUID 格式）
+        let session_id = generate_session_id(None);
+
+        // 构造 N 个不同的 SessionData 变体（每个有不同 user/assistant 内容，便于验证完整性）
+        let n = 8;
+        let mut handles = Vec::new();
+        for i in 0..n {
+            let store_clone = store.clone();
+            let data = SessionData {
+                id: session_id.clone(),
+                title: Some(format!("concurrent-{}", i)),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                status: SessionStatus::Running,
+                config: SessionConfig::default(),
+                messages: vec![
+                    ChatMessage::system("test"),
+                    ChatMessage::user(format!("variant-{}", i)),
+                    ChatMessage::assistant(format!("reply-{}", i)),
+                ],
+                snapshots: Vec::new(),
+                snapshot_index: 0,
+                events: None,
+                parent_session_id: None,
+                agent_loop_state: None,
+                model: None,
+                interrupt_reason: None,
+                context_snapshot: None,
+                iteration_count: 0,
+                tool_call_decisions: HashMap::new(),
+                rewind_undo_snapshot: None,
+                project_root: None,
+            };
+            handles.push(tokio::spawn(async move {
+                store_clone.save_data(&data).await.expect("并发保存失败")
+            }));
+        }
+
+        // 等待所有保存完成
+        for handle in handles {
+            handle.await.expect("task panicked");
+        }
+
+        // 验证文件存在且可加载
+        let loaded = store.load(&session_id).await.expect("加载失败");
+        assert_eq!(loaded.id, session_id);
+        // 消息数量必须是某次完整保存的结果（3 条），不能是交错写入的损坏数据
+        assert_eq!(
+            loaded.messages.len(),
+            3,
+            "消息数量异常，可能是并发写入导致数据交错损坏"
+        );
+
+        // 验证消息内容成对一致（即 user/assistant 必须来自同一次保存）
+        let user_content = loaded
+            .messages
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.as_text())
+            .unwrap_or_default();
+        let assistant_content = loaded
+            .messages
+            .iter()
+            .find(|m| m.role == "assistant")
+            .map(|m| m.content.as_text())
+            .unwrap_or_default();
+        assert!(
+            user_content.starts_with("variant-"),
+            "user 内容异常: {}",
+            user_content
+        );
+        // 提取 variant 索引
+        let idx: usize = user_content
+            .strip_prefix("variant-")
+            .and_then(|s| s.parse().ok())
+            .expect("无法解析 variant 索引");
+        assert_eq!(
+            assistant_content,
+            format!("reply-{}", idx),
+            "user/assistant 不匹配，可能是并发写入交错: user={} assistant={}",
+            user_content,
+            assistant_content
+        );
+    }
+
+    /// M9: 测试并发保存不同会话可以并行执行（不阻塞）
+    ///
+    /// 不同 session_id 的保存应可并行，验证锁是 per-session 而非全局。
+    #[tokio::test]
+    async fn test_concurrent_save_different_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+
+        let n = 5;
+        let mut handles = Vec::new();
+        for _ in 0..n {
+            let store_clone = store.clone();
+            let session_id = generate_session_id(None);
+            let data = SessionData {
+                id: session_id.clone(),
+                title: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                status: SessionStatus::New,
+                config: SessionConfig::default(),
+                messages: create_test_messages(),
+                snapshots: Vec::new(),
+                snapshot_index: 0,
+                events: None,
+                parent_session_id: None,
+                agent_loop_state: None,
+                model: None,
+                interrupt_reason: None,
+                context_snapshot: None,
+                iteration_count: 0,
+                tool_call_decisions: HashMap::new(),
+                rewind_undo_snapshot: None,
+                project_root: None,
+            };
+            handles.push(tokio::spawn(async move {
+                store_clone.save_data(&data).await.expect("保存失败");
+                session_id
+            }));
+        }
+
+        let mut saved_ids = Vec::new();
+        for handle in handles {
+            saved_ids.push(handle.await.expect("task panicked"));
+        }
+
+        // 所有不同 session 都应成功保存
+        assert_eq!(saved_ids.len(), n);
+        let list = store.list().await.unwrap();
+        assert_eq!(list.len(), n);
+    }
+
+    /// 测试 .bak 备份在保存时被创建
+    ///
+    /// 借鉴 jcode `backup_previous_session_file`：保存已存在的会话时应生成 .bak 备份。
+    #[tokio::test]
+    async fn test_bak_backup_created_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let session_id = generate_session_id(None);
+        let mut data = SessionData {
+            id: session_id.clone(),
+            title: Some("v1".to_string()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: SessionStatus::New,
+            config: SessionConfig::default(),
+            messages: create_test_messages(),
+            snapshots: Vec::new(),
+            snapshot_index: 0,
+            events: None,
+            parent_session_id: None,
+            agent_loop_state: None,
+            model: None,
+            interrupt_reason: None,
+            context_snapshot: None,
+            iteration_count: 0,
+            tool_call_decisions: HashMap::new(),
+            rewind_undo_snapshot: None,
+            project_root: None,
+        };
+
+        // 第一次保存（无 .bak 生成，因为文件不存在）
+        store.save_data(&data).await.unwrap();
+
+        let bak_path = dir.path().join(format!("{}.bak", session_id));
+        assert!(
+            !bak_path.exists(),
+            "首次保存不应生成 .bak（无旧文件可备份）"
+        );
+
+        // 修改后第二次保存（应生成 .bak）
+        data.title = Some("v2".to_string());
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        store.save_data(&data).await.unwrap();
+
+        assert!(bak_path.exists(), "第二次保存应生成 .bak 备份");
+        // .bak 内容应是 v1
+        let bak_content = tokio::fs::read_to_string(&bak_path).await.unwrap();
+        assert!(bak_content.contains("v1"), ".bak 应保留上一版内容");
+    }
+
+    /// 测试 prune_old_backups 清理过期 .bak 文件
+    ///
+    /// 借鉴 jcode `prune_old_backups`：超过 max_age_days 的 .bak 应被清理，
+    /// 新于 max_age_days 的应保留。
+    #[tokio::test]
+    async fn test_prune_old_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        // 1. 创建一个"旧" .bak 文件（修改时间为 60 天前）
+        let old_bak = dir.path().join("old-session.bak");
+        tokio::fs::write(&old_bak, b"{}").await.unwrap();
+
+        // 把修改时间设置为 60 天前
+        let old_time =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 24 * 60 * 60);
+        let _ = filetime::set_file_mtime(&old_bak, filetime::FileTime::from_system_time(old_time));
+
+        // 2. 创建一个"新" .bak 文件（修改时间为当前）
+        let new_bak = dir.path().join("new-session.bak");
+        tokio::fs::write(&new_bak, b"{}").await.unwrap();
+
+        // 3. 创建一个非 .bak 文件（不应被清理）
+        let json_file = dir.path().join("session.json");
+        tokio::fs::write(&json_file, b"{}").await.unwrap();
+
+        // 执行清理：保留 30 天
+        let pruned = store.prune_old_backups(30).await.unwrap();
+
+        // 应清理 1 个（旧的）
+        assert_eq!(pruned, 1, "应清理 1 个过期 .bak 文件");
+        assert!(!old_bak.exists(), "旧 .bak 应被删除");
+        assert!(new_bak.exists(), "新 .bak 应保留");
+        assert!(json_file.exists(), "非 .bak 文件不应被清理");
+    }
+
+    /// 测试 prune_old_backups 在空目录上不报错
+    #[tokio::test]
+    async fn test_prune_old_backups_empty_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+
+        let pruned = store.prune_old_backups(30).await.unwrap();
+        assert_eq!(pruned, 0, "空目录应清理 0 个文件");
+    }
+
+    /// 测试 prune_old_backups 在不存在的目录上不报错
+    #[tokio::test]
+    async fn test_prune_old_backups_nonexistent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let nonexistent = dir.path().join("does-not-exist");
+        let store = SessionStore::new(nonexistent);
+
+        let pruned = store.prune_old_backups(30).await.unwrap();
+        assert_eq!(pruned, 0, "不存在的目录应清理 0 个文件");
+    }
