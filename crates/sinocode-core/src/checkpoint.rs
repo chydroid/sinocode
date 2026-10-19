@@ -2667,7 +2667,7 @@ mod tests {
     /// 下次写前记录时必须补捕，而不是永久退化为 0 行数。
     #[test]
     fn test_restored_change_recaptures_missing_baseline() {
-        let (project_dir, storage_dir, manager) = create_test_manager();
+        let (project_dir, storage_dir, _manager) = create_test_manager();
         let root = project_dir.path().to_path_buf();
         std::fs::write(root.join("a.txt"), "v1\n").unwrap();
 
