@@ -132,6 +132,16 @@ describe("Dashboard 组件", () => {
     });
   });
 
+  it("右上角关闭按钮点击时触发 onClose", async () => {
+    const onClose = vi.fn();
+    render(<Dashboard onClose={onClose} />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "关闭仪表盘" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "关闭仪表盘" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("invoke 失败时显示错误信息", async () => {
     mockInvoke(() => Promise.reject(new Error("加载失败")));
     render(<Dashboard />);

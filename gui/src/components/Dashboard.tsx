@@ -11,6 +11,7 @@ import {
   FiMessageSquare,
   FiTool,
   FiRefreshCw,
+  FiX,
 } from "react-icons/fi";
 import type {
   DashboardStats,
@@ -135,7 +136,7 @@ function ProgressBar({ percent, color, label }: { percent: number; color: string
   );
 }
 
-export default function Dashboard() {
+export default function Dashboard({ onClose }: { onClose?: () => void }) {
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [usage, setUsage] = useState<UsageAccountingStats | null>(null);
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
@@ -366,15 +367,27 @@ export default function Dashboard() {
     <div className="h-full overflow-auto p-6 bg-surface">
       <div className="flex items-center justify-between mb-6">
         <h2 className="text-xl font-semibold text-text">项目仪表盘</h2>
-        <button
-          onClick={handleRefresh}
-          disabled={refreshing}
-          className="p-2 text-text-secondary hover:text-text hover:bg-surface-hover rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-          title="刷新数据"
-          aria-label="刷新数据"
-        >
-          <FiRefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={handleRefresh}
+            disabled={refreshing}
+            className="p-2 text-text-secondary hover:text-text hover:bg-surface-hover rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            title="刷新数据"
+            aria-label="刷新数据"
+          >
+            <FiRefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
+          </button>
+          {onClose && (
+            <button
+              onClick={onClose}
+              className="p-2 text-text-secondary hover:text-text hover:bg-surface-hover rounded-lg transition-colors"
+              title="关闭仪表盘"
+              aria-label="关闭仪表盘"
+            >
+              <FiX className="w-4 h-4" />
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="flex gap-6 items-start">

@@ -860,7 +860,7 @@ export default function Layout() {
         <div className={`flex-1 flex flex-col overflow-hidden bg-surface-middle ${focusMode ? "hidden" : ""}`}>
             <div className="flex-1 overflow-hidden">
               {dashboardVisible ? (
-                <Dashboard />
+                <Dashboard onClose={() => setDashboardVisible(false)} />
               ) : diffViewerVisible ? (
                 <DiffViewer />
               ) : (
