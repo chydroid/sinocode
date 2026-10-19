@@ -116,6 +116,34 @@ export function splitSummaryContent(content: string): { leadIn: string; body: st
   };
 }
 
+/// 剥离模型自造的「私有思考频道」块（`<system-reasoning>` / `<thinking>` / `<reasoning>`）。
+///
+/// 弱模型会模仿应用注入的 `<system-reminder>` 标记，把内部推演套上自造标签当正文输出
+/// （实证会话 session_202610180812318700000 的两轮回复以 `<system-reasoning>…` 开头）。
+/// 后端 v1.0.487 已在写历史与 InferenceComplete 事件前剥离，本函数覆盖两处后端管不到的地方：
+/// 1. 流式阶段——token 逐字进入界面，此时推理块尚未闭合，按「持续到文末」整体隐藏，
+///    用户不会先看到推理原文再看到答案；
+/// 2. 旧会话重载——修复前落盘的 sessions/*.json 正文仍带标签，渲染时兜底剥离。
+///
+/// 代码围栏感知（与 stripJsLeakOutsideFence 同样按 ``` 奇偶切分）：讲解 JSX/提示词
+/// 格式时围栏内的 `<thinking>` 是合法示例代码，原样保留。
+function stripReasoningLeakBlocks(content: string): string {
+  // 标签名后必须紧跟 `>` 或空白，避免误伤 `<thinkingNote>` 等同前缀标签
+  const patterns = [
+    /<system-reasoning(?=[\s>])[\s\S]*?(?:<\/system-reasoning[^>]*>|$)/gi,
+    /<thinking(?=[\s>])[\s\S]*?(?:<\/thinking[^>]*>|$)/gi,
+    /<reasoning(?=[\s>])[\s\S]*?(?:<\/reasoning[^>]*>|$)/gi,
+  ];
+  const parts = content.split("```");
+  for (let i = 0; i < parts.length; i += 2) {
+    // 奇数段为围栏内代码，保持原样
+    let p = parts[i];
+    for (const re of patterns) p = p.replace(re, "");
+    parts[i] = p;
+  }
+  return parts.join("```").replace(/\n{3,}/g, "\n\n");
+}
+
 /// 移除 LLM 输出包裹总结内容的确定性标志标签，仅保留内部 Markdown
 /// 兼容所有 summary/interrupt 标签变体：
 /// - `<summary-start>`、`</summary-start>`、`<summary-end>`、`</summary-end>`
@@ -123,8 +151,10 @@ export function splitSummaryContent(content: string): { leadIn: string; body: st
 /// 且无论标签出现在内容何处都剥离（模型可能在标签前残留引导语或多余内容）。
 /// 同时兼容残缺的标签（流中断截断/模型退化缺 `>`），
 /// 避免残缺标签残留显示在总结正文里。
+/// v1.0.487：一并剥离模型自造的 `<system-reasoning>` 等私有思考频道块——本函数是
+/// 所有 assistant 正文渲染路径（流式/完成/折叠首尾/重载）的统一出口，在此挂钩即全覆盖。
 export function stripSummaryMarkers(content: string): string {
-  return content
+  return stripReasoningLeakBlocks(content)
     // 处理所有 summary/interrupt 标签（开始和结束，包括异常的关闭开始标签）
     .replace(/<\/?(?:summary|interrupt)-(?:start|end)\s*>?\s*/g, "")
     // 处理可能的残缺标签（没有 > 结尾的情况）

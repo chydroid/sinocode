@@ -633,6 +633,129 @@ fn test_strip_empty_link_refs_keeps_summary_tags() {
     );
 }
 
+/// 测试剥离模型自造的私有思考频道块（v1.0.487 修复根因）
+///
+/// 对应真实会话事故（session_202610180812318700000，2026-10-18 20:45 / 20:55）：
+/// 模型模仿应用注入的 `<system-reminder>` 标记，把内部推演套上自造的
+/// `<system-reasoning>` 标签当正文输出，推理原文随后进入对话历史、sessions/*.json
+/// 与 auto_capture 沉淀的 MEMORY.md 记忆条目，被下一轮继续模仿（反馈循环）。
+#[test]
+fn test_strip_self_authored_reasoning_blocks() {
+    // 真实形状：推理块在前，规范任务总结在后
+    let input = concat!(
+        "<system-reasoning>\n\
+         验证完成：tag v1.0.486 中 TitleBar.tsx 的工具栏第一个图标是 FiSidebar。\n\
+         任务完成，给出总结即可。\n\
+         </system-reasoning>\n\n",
+        "<summary-start>\n## 发布完成：v1.0.486\n已上传 NSIS 安装包。\n</summary-end>",
+    );
+    let cleaned = AgentLoop::strip_self_authored_reasoning_blocks(input);
+    assert!(
+        !cleaned.contains("system-reasoning"),
+        "自造标签与块内推演原文应整体剥离"
+    );
+    assert!(!cleaned.contains("FiSidebar"), "块内推理文本不应保留");
+    assert!(
+        cleaned.starts_with("<summary-start>"),
+        "剥离后应直接以规范总结块开头，实际为: {cleaned}"
+    );
+    assert!(cleaned.contains("已上传 NSIS 安装包"), "应保留给用户的正文");
+
+    // 大小写不敏感 + 开标签带属性
+    let variant = "<SYSTEM-REASONING type=\"chain\">\n暗中推演中，先读文件再核对\
+                   \n</SYSTEM-REASONING>\n真正的回答内容保留在这里";
+    let cleaned2 = AgentLoop::strip_self_authored_reasoning_blocks(variant);
+    assert!(!cleaned2.contains("REASONING"), "大小写变体同样剥离");
+    assert!(cleaned2.contains("真正的回答内容保留在这里"), "应保留正文");
+
+    // `<thinking>` 同族（同日 15:35 事件实证：正文以 <thinking>Precheck done… 开头）
+    let thinking = "<thinking>Precheck done: master branch, 0 behind origin.\n</thinking>\n\
+                    预检通过，开始发布。";
+    let cleaned3 = AgentLoop::strip_self_authored_reasoning_blocks(thinking);
+    assert!(!cleaned3.contains("Precheck done"), "<thinking> 块应剥离");
+    assert!(cleaned3.contains("预检通过，开始发布"), "应保留正文");
+}
+
+/// 测试自造推理块的未闭合与误伤边界（v1.0.487）
+#[test]
+fn test_strip_self_authored_reasoning_blocks_edge_cases() {
+    // 有开无合（流中断/模型退化）：块按惯例持续到文末，整体丢弃
+    let unclosed = "<system-reasoning>\n这段推演没有闭合标签，后面所有文字都属于推演";
+    let cleaned = AgentLoop::strip_self_authored_reasoning_blocks(unclosed);
+    assert!(
+        cleaned.is_empty(),
+        "未闭合块应丢弃到文末，实际为: {cleaned}"
+    );
+
+    // 代码围栏内的同名字符串是合法示例，不能误伤
+    let fenced = concat!(
+        "提示词里常用的标签写法：\n\n",
+        "```\n<thinking>模型内部推理</thinking>\n```\n\n",
+        "以上就是该标签的用法。",
+    );
+    let cleaned2 = AgentLoop::strip_self_authored_reasoning_blocks(fenced);
+    assert!(
+        cleaned2.contains("<thinking>模型内部推理</thinking>"),
+        "围栏内的示例代码应原样保留，实际为: {cleaned2}"
+    );
+    assert!(cleaned2.contains("以上就是该标签的用法"), "应保留正文");
+
+    // 同前缀标签名不误伤（`<thinkingNote>` 不是 `<thinking>`）
+    let prefix = "<thinkingNote>这是一段正常内容</thinkingNote>";
+    assert_eq!(
+        AgentLoop::strip_self_authored_reasoning_blocks(prefix),
+        prefix,
+        "标签名后非 > / 空白时不应匹配"
+    );
+
+    // 无标签文本原样返回（热路径零开销早退）
+    let plain = "普通回复，没有任何标签。";
+    assert_eq!(
+        AgentLoop::strip_self_authored_reasoning_blocks(plain),
+        plain
+    );
+}
+
+/// 测试写历史路径统一继承推理块剥离（v1.0.487）
+///
+/// `strip_empty_link_refs` 是所有写历史调用点的统一清洗入口，在此挂钩即同时覆盖
+/// 会话历史、sessions/*.json 持久化与 memory.auto_capture 沉淀，无需逐个调用点改。
+#[test]
+fn test_strip_empty_link_refs_removes_reasoning_blocks() {
+    let input = "<system-reasoning>\n先确认 CHANGELOG 顶部有没有 1.0.486 标题。\n\
+                 </system-reasoning>\n\n已确认，1.0.486 章节存在，开始发布。";
+    let cleaned = AgentLoop::strip_empty_link_refs(input);
+    assert!(
+        !cleaned.contains("system-reasoning") && !cleaned.contains("CHANGELOG 顶部"),
+        "写历史时应剥掉推理块，实际为: {cleaned}"
+    );
+    assert!(cleaned.contains("已确认，1.0.486 章节存在"), "应保留正文");
+}
+
+/// 测试整轮只有自造推理块时判定为异常输出（v1.0.487）
+#[test]
+fn test_detect_output_anomaly_fake_reasoning() {
+    // 整轮回复只有推演、没有任务产出 → 不接受为最终回复，注入定向恢复
+    let only_reasoning = "<system-reasoning>\n接下来我应该读取 CHANGELOG 的第 1-40 行，\
+                          确认标题是否存在，然后再决定要不要发布。\n</system-reasoning>";
+    assert_eq!(
+        AgentLoop::detect_output_anomaly(only_reasoning),
+        Some("fake_reasoning"),
+        "只有自造推理块时应判定为 fake_reasoning"
+    );
+
+    // 推理块 + 足量正文（真实 20:55 那轮）→ 正常放行，交给 strip 清洗
+    let with_answer = format!(
+        "{only_reasoning}\n\n## 发布完成 v1.0.486\n版本同步、构建、打 tag 与 Gitee Release \
+         上传均已完成，附件包含 NSIS 安装包与 CLI zip。"
+    );
+    assert_eq!(
+        AgentLoop::detect_output_anomaly(&with_answer),
+        None,
+        "剥离推理块后仍有实质内容，不应判定异常"
+    );
+}
+
 /// 测试剥离 JS 内省泄漏/未插值占位符（v1.0.136 修复根因）
 ///
 /// 对应真实聊天记录退化场景：国产模型在正文给出排查步骤时，

@@ -72,6 +72,46 @@ describe("stripSummaryMarkers", () => {
   });
 });
 
+// v1.0.487：模型自造的私有思考频道块（<system-reasoning>/<thinking>/<reasoning>）
+// 实证会话 session_202610180812318700000 两轮回复以 <system-reasoning>…</system-reasoning>
+// 开头，正文与推理原文一起显示给用户。后端已在写历史/发事件前剥离，这里覆盖流式阶段
+// 与旧会话重载两条后端管不到的渲染路径。
+describe("stripSummaryMarkers 剥离自造推理块", () => {
+  it("剥离成对 <system-reasoning> 块，保留其后的任务总结", () => {
+    const content =
+      "<system-reasoning>\n验证完成：tag v1.0.486 工具栏首个图标是 FiSidebar。\n</system-reasoning>\n\n" +
+      "<summary-start>\n## 发布完成：v1.0.486\n已上传 NSIS 安装包。\n</summary-end>";
+    const result = stripSummaryMarkers(content);
+    expect(result).not.toContain("system-reasoning");
+    expect(result).not.toContain("FiSidebar");
+    expect(result).toContain("发布完成：v1.0.486");
+  });
+
+  it("流式阶段未闭合的推理块按持续到文末隐藏（用户不会先看到推理原文）", () => {
+    const partial = "<system-reasoning>\n先确认 CHANGELOG 顶部有没有 1.0.486 标题，然后再…";
+    expect(stripSummaryMarkers(partial).trim()).toBe("");
+  });
+
+  it("剥离同族的 <thinking> 与 <reasoning>", () => {
+    expect(stripSummaryMarkers("<thinking>Precheck done: master branch.</thinking>\n预检通过")).toContain(
+      "预检通过"
+    );
+    expect(stripSummaryMarkers("<thinking>Precheck done: master branch.</thinking>\n预检通过")).not.toContain(
+      "Precheck"
+    );
+    expect(stripSummaryMarkers("<reasoning>内部权衡</reasoning>结论：可以发布")).toBe("结论：可以发布");
+  });
+
+  it("大小写不敏感，且不误伤同前缀标签与围栏内示例代码", () => {
+    expect(stripSummaryMarkers("<SYSTEM-REASONING>暗中推演</SYSTEM-REASONING>正文").trim()).toBe("正文");
+    expect(stripSummaryMarkers("<thinkingNote>这是正常内容</thinkingNote>")).toContain(
+      "thinkingNote"
+    );
+    const explained = "提示词常用写法：\n\n```\n<thinking>模型内部推理</thinking>\n```\n\n以上是用法说明。";
+    expect(stripSummaryMarkers(explained)).toContain("<thinking>模型内部推理</thinking>");
+  });
+});
+
 describe("stripTaskStepMarkers", () => {
   it("移除 [task-step]/[/task-step]/[task-current N] 标记，保留标签文本", () => {
     const result = stripTaskStepMarkers(

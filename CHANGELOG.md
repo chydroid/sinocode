@@ -6,6 +6,68 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.487] — 2026-10-19
+
+### 模型自造 `<system-reasoning>` 推理块泄露到正文；仪表盘补右上角关闭按钮
+
+现象：GUI 回复正文顶部出现一整段模型的内部推演，被 `<system-reasoning>…</system-reasoning>`
+包裹（实证会话 `session_202610180812318700000` 的 message 38（20:45）与 message 48（20:55），
+同日 15:35 还有同一形状的 `<thinking>Precheck done…</thinking>` 一次）。这些文本既不是
+`reasoning_content`（该字段在这两条消息上根本不存在），也不是应用生成的，而是模型把私密
+思考直接写进了 `delta.content`。
+
+#### 1｜根因：标签族白名单缺项 + 泄露内容反哺提示词
+
+应用内部有一套「确定性标记」约定（注入用的 `<system-reminder>`、总结用的
+`<summary-start>`），模型在上下文里反复看到它们，弱模型会**模仿这套语法自造标签**——
+`<system-reasoning>` 就是把 `<system-reminder>` 与自己的推理拼出来的产物。
+
+而既有清洗链路对该标签族零覆盖，泄露内容因此沿四条路径扩散：
+
+- `strip_empty_link_refs`（写历史统一入口）只认 `summary`/空链接/JS 泄漏，不认推理块 →
+  推理原文写进对话历史，下一轮继续被模仿（反馈循环）；
+- `detect_output_anomaly` 的自造标签门控只查 `<system-reminder` → 整轮只有推演的回复
+  被当作正常输出放行；
+- `step_decide` 两处 `InferenceComplete.content` 直接透传原文 → TUI 打印、GUI 渲染与
+  `sessions/*.json` 事件流同时带毒；
+- `memory.auto_capture` 把最终回复原样沉淀 → `.sinocode/memory/MEMORY.md` 里留下
+  一条完整的 `<system-reasoning>` Decision 条目，而记忆会被检索注入后续提示词。
+
+#### 2｜修复
+
+- 新增 `AgentLoop::strip_self_authored_reasoning_blocks`：剥离 `<system-reasoning>` /
+  `<thinking>` / `<reasoning>` 成对块，语义对齐既有的 `strip_system_reminder_blocks`
+  （大小写不敏感、开标签可带属性、有开无合时该块视为持续到文末）。复用
+  `mask_code_regions` 做**代码围栏与行内代码感知**，讲解 JSX/提示词格式时反引号内的
+  `<thinking>` 示例原样保留；同前缀标签（`<thinkingNote>`）不误伤。
+- 挂进写历史统一入口 `strip_empty_link_refs` 的首步，一处覆盖会话历史、`sessions/*.json`
+  持久化与 `auto_capture` 记忆沉淀三条路径。
+- `step_decide` 的两处 `InferenceComplete`（工具调用轮 / 最终轮）事件正文改为剥离后发送；
+  `content` 本身保留原文，异常检测与 Goal Gate 仍在完整输出上判定。
+- `detect_output_anomaly` 新增 `"fake_reasoning"` 分支（剥离推理块后剩余实质内容 <30 字符
+  即命中），并在 `handle_text_ngram_recovery` 配一条定向纠正提示，与既有
+  `fake_reminder` / `prompt_echo` 共用输出异常恢复预算。
+- 前端 `stripSummaryMarkers`（所有 assistant 正文渲染路径的统一出口）增加同样的剥离：
+  覆盖流式阶段（推理块未闭合时按持续到文末隐藏，用户不会先看到推理原文再看答案）
+  与修复前已落盘的旧会话重载。
+
+#### 3｜验证
+
+`cargo test -p sinocode-core --lib` 2063 passed / 0 failed（含 4 条按真实泄露正文形状新写的
+单测：成对剥离、大小写与属性变体、未闭合、围栏与同前缀不误伤、写历史继承、
+`fake_reasoning` 判定）；`npx vitest run`（gui）356 passed / 1 skipped；
+`rustfmt --check` 对新增代码零 diff（仅余仓库存量噪音）。
+
+#### 4｜仪表盘右上角关闭按钮（v1.0.486 迁移遗留补齐）
+
+现象：v1.0.486 把仪表盘入口从工具栏迁到帮助菜单后，仪表盘本体头部右侧只剩刷新按钮，
+进入仪表盘后无法就地返回编辑器，只能再打开帮助菜单点一次「返回编辑器」。
+
+修复：`Dashboard.tsx` 新增可选 `onClose` 属性，头部右侧在原刷新按钮旁并排渲染
+`FiX` 关闭按钮（仅在宿主传入 `onClose` 时出现，独立全屏用法不受影响）；
+`Layout.tsx` 传入 `() => setDashboardVisible(false)`；`Dashboard.test.tsx` 补关闭按钮
+存在性与点击回调断言。
+
 ## [1.0.486] — 2026-10-18
 
 ### GUI 修复：模型选择器同名模型同时选中、仪表盘入口迁移
