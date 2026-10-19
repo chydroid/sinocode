@@ -8,6 +8,7 @@
 #   pwsh scripts/publish.ps1 -Build              # 强制重新构建 CLI + GUI + NSIS（GNU 工具链）
 #   pwsh scripts/publish.ps1 -WhatIf             # 只读演练：打印计划，不改任何文件/不发布
 #   pwsh scripts/publish.ps1 -NoPrune            # 发布但不删除 Gitee 历史 release
+#   pwsh scripts/publish.ps1 -LimitRateKB 400    # 附件限速上传（KB/s），治大文件被链路掐断
 #
 # 流程（对应用户要求的发布前动作）：
 #   1. 预检：仓库 / 分支 / 工作树 / 产物 / token / 版本
@@ -29,6 +30,7 @@ param(
   [string]$Note = "",
   [switch]$Build,          # 默认不构建；加 -Build 才重新编译
   [switch]$NoPrune,        # 不删除历史 release
+  [int]$LimitRateKB = 0,   # 附件上传限速（KB/s），0 = 不限速（原全速路径）
   [switch]$WhatIf,
   [string]$Branch = "master"
 )
@@ -382,20 +384,82 @@ if ($WhatIf) {
   #  - 系统 curl.exe 的 POST 被 ADAS/DLP 网关稳定拦截（HTML 400），.NET in-process HTTP 可穿透
   #  - 网关会**瞬态**掐断大文件流（"Error while copying content to a stream"），
   #    15.9MB 安装包实测第 4 次成功 —— 必须多重试（默认 6 次，指数退避）
+  #  - 2026-10-19 更新：这条链路会进入「稳定失败」态——29~30MB 安装包全速连败 30+ 次
+  #    （RST / SEC_E_MESSAGE_ALTERED / copying content to a stream 随机切换，断点从 0.2MB
+  #    到 26MB 不等），换 IP、chunked、SendChunked 均无效，而同刻 11MB 的 CLI zip 一次成功。
+  #    **实测解法是降速**：`-LimitRateKB 400` 首次即传上 30.06MB。所以全速连败时不要加大
+  #    $MaxAttempt（只是烧时间），直接带 -LimitRateKB 400 重跑（幂等，只补缺的附件）。
+  if ($LimitRateKB -gt 0) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+
+/// 只读节流包装流：按累计字节数换算应有耗时，不足就 Sleep，把读取速率压到目标值。
+/// HttpClient 的 StreamContent 序列化会经 Read(byte[],int,int) 逐块取数据（异步默认实现
+/// 也回落到这里），因此节流点放在 Read 上即可覆盖全速与限速两条路径。
+public sealed class ThrottledStream : Stream {
+    private readonly Stream _inner;
+    private readonly long _bytesPerSec;
+    private readonly Stopwatch _watch = new Stopwatch();
+    private long _carried;
+    public ThrottledStream(Stream inner, long bytesPerSec) {
+        _inner = inner;
+        _bytesPerSec = bytesPerSec;
+    }
+    public override bool CanRead { get { return _inner.CanRead; } }
+    public override bool CanSeek { get { return _inner.CanSeek; } }
+    public override bool CanWrite { get { return false; } }
+    public override long Length { get { return _inner.Length; } }
+    public override long Position {
+        get { return _inner.Position; }
+        set { _inner.Position = value; }
+    }
+    public override void Flush() { }
+    public override int Read(byte[] buffer, int offset, int count) {
+        if (!_watch.IsRunning) _watch.Start();
+        int n = _inner.Read(buffer, offset, count);
+        if (n > 0 && _bytesPerSec > 0) {
+            _carried += n;
+            double waitSec = (double)_carried / _bytesPerSec - _watch.Elapsed.TotalSeconds;
+            if (waitSec > 0) Thread.Sleep((int)Math.Ceiling(waitSec * 1000.0));
+        }
+        return n;
+    }
+    public override long Seek(long offset, SeekOrigin origin) { return _inner.Seek(offset, origin); }
+    public override void SetLength(long value) { throw new NotSupportedException(); }
+    public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+    protected override void Dispose(bool disposing) {
+        if (disposing) { _inner.Dispose(); }
+        base.Dispose(disposing);
+    }
+}
+'@
+    Ok "附件上传限速已启用：$LimitRateKB KB/s"
+  }
   function Send-Asset {
     param([string]$path, [string]$name, [int]$MaxAttempt = 6)
     Add-Type -AssemblyName System.Net.Http
     $url = "$api/$rid/attach_files"
+    # 限速时整轮耗时 = 体积 / 速率，超时必须跟着放大，否则 HttpClient 先超时
+    $toSec = 600
+    if ($LimitRateKB -gt 0) {
+      $toSec = [Math]::Max(600, [Math]::Ceiling((Get-Item $path).Length / ($LimitRateKB * 1024.0) * 3) + 120)
+    }
     for ($t = 1; $t -le $MaxAttempt; $t++) {
       $client = $null; $fs = $null
       try {
         $fs = [System.IO.File]::OpenRead($path)
+        if ($LimitRateKB -gt 0) {
+          $fs = [ThrottledStream]::new($fs, [long]($LimitRateKB * 1024))
+        }
         $multipart = New-Object System.Net.Http.MultipartFormDataContent
         $fc = New-Object System.Net.Http.StreamContent($fs)
         $fc.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse("application/octet-stream")
         $multipart.Add($fc, "file", $name)
         $client = New-Object System.Net.Http.HttpClient
-        $client.Timeout = [TimeSpan]::FromSeconds(600)
+        $client.Timeout = [TimeSpan]::FromSeconds($toSec)
         $client.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "token $token") | Out-Null
         $client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", $ua) | Out-Null
         $resp = $client.PostAsync([Uri]$url, $multipart).GetAwaiter().GetResult()
@@ -407,7 +471,7 @@ if ($WhatIf) {
       } catch {
         Warn "上传 $name 第 $t 次失败：$($_.Exception.Message)"
         if ($t -lt $MaxAttempt) { Start-Sleep -Seconds (10 * $t) }
-        else { Die "上传 $name 连续 $MaxAttempt 次失败（重跑脚本可幂等续传）" }
+        else { Die "上传 $name 连续 $MaxAttempt 次失败：加大重试次数无用，改用 `pwsh scripts/publish.ps1 -Version $Version -LimitRateKB 400` 限速重跑（幂等，只补缺的附件）" }
       } finally {
         if ($fs) { $fs.Dispose() }
         if ($client) { $client.Dispose() }
