@@ -1308,13 +1308,20 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     const envFromProvider = provider.api_key_env || "";
     // v1.0.375: api_keys 键后端统一用小写，前端也需 toLowerCase 匹配
     const providerNameLower = provider.name.toLowerCase();
-    const hasPlainKey = !!(config?.api_keys?.[provider.name] ?? config?.api_keys?.[providerNameLower]);
+    // 取值时用「非空（trim 后）」判断：历史数据里可能存在键存在但值为空串的情况，
+    // 直接 !!(...) 会把空串当成「没有 key」，导致默认错误切到环境变量模式、
+    // 且切回明文模式时 API Key 框为空（v1.0.463 修复）。
+    const rawKey = (config?.api_keys?.[provider.name] ?? config?.api_keys?.[providerNameLower]) ?? "";
+    const existingKey = rawKey.trim();
+    const hasPlainKey = existingKey.length > 0;
     setProviderDialogForm({
       provider_type: providerType,
       name: provider.name,
       base_url: provider.base_url || "",
       model: cleanModel,
-      api_key: hasPlainKey ? (config?.api_keys?.[provider.name] ?? config?.api_keys?.[providerNameLower] ?? "") : "",
+      // 有明文 key 时回填，避免用户切到明文模式后框为空、被迫重输一遍
+      api_key: existingKey,
+      // 有明文 key 且未配置 env → 默认明文模式；否则默认环境变量模式
       use_env: !!envFromProvider || !hasPlainKey,
       api_key_env: envFromProvider,
       available_models: cleanModels,
