@@ -664,7 +664,11 @@ impl SubagentManager {
             // `tool_calls.is_empty()` 分支会把这段协议文本当成**最终回复**返回 ✅ 成功，
             // 父代理收到的「审查报告」其实是一整段标签，且全程没有任何一轮报错。
             // 三道闸与 run_single 共用同一个 `reconcile_text_tool_call`，口径不许分叉。
-            let mut text = content.as_text();
+            // 正文先剥离模型自造的私有思考块（`<system-reasoning>` 等）再进协议闸：
+            // 下面历史 push、`tool_calls.is_empty()` 的最终返回、触顶结论保全全从 `text`
+            // 流出，这里是子代理唯一的入口，漏一处就等于把推理原文交回父代理并写进父代理历史。
+            let mut text =
+                crate::agent::AgentLoop::strip_self_authored_reasoning_blocks(&content.as_text());
             let (recovered, needs_call_retry) =
                 crate::agent::AgentLoop::reconcile_text_tool_call(&mut text, &mut tool_calls);
             if recovered > 0 {

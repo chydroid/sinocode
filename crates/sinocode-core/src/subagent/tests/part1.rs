@@ -1256,3 +1256,74 @@ use super::*;
         );
     }
 
+    /// v1.0.488 回归：模型把自己编的 `<system-reasoning>` 块当正文吐出来时，子代理不许
+    /// 把推理原文交回父代理。`impl_loop` 的历史 push、最终返回、触顶结论保全三条路都从
+    /// 同一个 `text` 流出，本用例验最外圈那条（父代理收到的 output）。
+    #[tokio::test]
+    async fn test_self_authored_reasoning_block_not_returned_to_parent() {
+        struct LeakProvider {
+            config: ProviderConfig,
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for LeakProvider {
+            async fn chat(
+                &self,
+                _request: ChatRequest,
+            ) -> sinocode_models::error::ModelResult<ChatResponse> {
+                let open = "<system-reasoning>";
+                let close = concat!("<", "/", "system-reasoning>");
+                Ok(ChatResponse {
+                    id: "leak-id".to_string(),
+                    model: "leak-model".to_string(),
+                    choices: vec![Choice {
+                        index: 0,
+                        message: ChatMessage::assistant(format!(
+                            "{open}\n先查 impl_loop 的历史写入点，再看 step_decide 的 emit，\
+                             两处都要改。\n{close}\n\n结论：需要在正文入口剥离自造推理块。"
+                        )),
+                        finish_reason: "stop".to_string(),
+                    }],
+                    usage: Usage::default(),
+                    thinking: None,
+                })
+            }
+            fn provider_type(&self) -> ProviderType {
+                ProviderType::OpenAI
+            }
+            fn config(&self) -> &ProviderConfig {
+                &self.config
+            }
+        }
+
+        let provider = Arc::new(LeakProvider {
+            config: ProviderConfig::openai("mock-key"),
+        });
+        let registry = Arc::new(ToolRegistry::default());
+        let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+        let manager = SubagentManager::new(provider, executor);
+        let config = SubagentConfig {
+            name: "leak-test".to_string(),
+            ..Default::default()
+        };
+        let result = manager
+            .execute(config, "排查推理泄露".to_string())
+            .await
+            .unwrap();
+
+        assert!(
+            result.success,
+            "有正文的正常结论应判成功，错误={:?}",
+            result.error
+        );
+        assert!(
+            !result.output.contains("system-reasoning") && !result.output.contains("先查"),
+            "推理原文不得交回父代理: {:?}",
+            result.output
+        );
+        assert!(
+            result.output.contains("剥离自造推理块"),
+            "剥离后正常结论必须保留: {:?}",
+            result.output
+        );
+    }
+

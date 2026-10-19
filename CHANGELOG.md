@@ -6,6 +6,32 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.488] — 2026-10-19
+
+### 子代理正文同样剥离模型自造的推理块（1.0.487 的漏覆盖路径）
+
+1.0.487 切断了主循环四条泄露路径，但复核 `subagent` 时发现第五条：子代理把模型正文
+**原样**写进自己的上下文并交回父代理，主循环的清洗一行都没接过去。同一条推理原文因此
+有两个新出口——子代理自身的历史（下一轮继续模仿）与父代理上下文（`tool_result` 里带毒，
+污染面比单会话更大）。
+
+#### 1｜修复
+
+`run_subagent` 主循环的正文入口 `impl_loop.rs` 里 `let mut text = content.as_text();`
+改为先过 `AgentLoop::strip_self_authored_reasoning_blocks`。这是子代理本轮正文唯一的入口：
+下方的历史 push、`tool_calls.is_empty()` 的最终返回、触顶时的结论保全（`collect_partial_findings`）
+三条路全从同一个 `text` 流出，改一处即全覆盖。剥离排在 `reconcile_text_tool_call` 之前：
+私有推演里若混进协议标签，不该进工具调用解析器。
+
+#### 2｜验证
+
+- 新增端到端回归 `subagent::tests::part1::test_self_authored_reasoning_block_not_returned_to_parent`：
+  Mock provider 返回「`<system-reasoning>` 推演 + 正常结论」，断言 `execute` 判成功、
+  父代理收到的 `output` 既无 `system-reasoning` 也无推演原文「先查」，且正常结论保留。
+- `cargo test --workspace --no-fail-fast`：3,453 passed / 0 failed / 22 ignored
+- `cargo clippy --workspace --all-targets --no-deps -- -D warnings`：exit 0，无豁免
+- 文件体积棘轮：431 个文件通过；本轮新增代码 rustfmt 零差异
+
 ## [1.0.487] — 2026-10-19
 
 ### 模型自造 `<system-reasoning>` 推理块泄露到正文；仪表盘补右上角关闭按钮
