@@ -6,6 +6,34 @@
 > 按 productName 生成（旧为 `HKCU\...\Uninstall\CnCoder`），改名后新版本装到
 > `%LOCALAPPDATA%\SinoCode` 且**不会**被识别为旧版的原地升级，已装用户需先卸载旧版。
 
+## [1.0.490] — 2026-10-19
+
+### 连接测试（test_connection）改为流式探活：首块即判连通，慢思考模型不再误报超时
+
+现象：GUI 提供商配置里点「测试连接」，对思考型模型（DeepSeek-R1 / Qwen thinking /
+Claude extended thinking）常报「连接测试超时（15 秒）」，但该模型实际完全可用。
+
+#### 1｜原因与修复
+
+`gui/src-tauri/src/commands/config.rs` 的 `test_connection` 旧实现走非流式
+`provider.chat()` + 15 秒外层超时——必须等**整轮**生成结束才返回。思考型模型在吐出
+"OK" 之前会先生成大量思考 token，叠加国内网关冷启动与 TLS 握手重试，整轮极易超 15 秒，
+于是「能连通但被误判为超时」。
+
+改为**流式探活**（`provider.chat_stream()`，请求 `stream: true`、`max_tokens: 16`）：
+
+- **判据从「整轮结束」改为「收到首个流式数据块」**——首块一到即确认端点可达且鉴权通过，
+  慢思考不再是失败条件；端点真死时仍会在 `PROBE_BUDGET_SECS`（60s）预算内快速报错。
+- 首块之后再给一段 `PROBE_DRAIN_SECS`（10s）排空预算，只为凑出 ≤80 字的可读回复摘录；
+  排空阶段的超时或中断**一律按成功处理**，不因此翻转为失败。
+- 回复文本为空时回显「连接成功（模型已响应，未返回文本内容）」，而非误判失败。
+
+新增 `ChatStreamChunk` 导入与 `chunk_text` 局部闭包（拼接 `choices[].delta.content`）。
+
+#### 2｜验证
+
+- `cargo check -p sinocode-gui`：编译通过，无新增告警。
+
 ## [1.0.489] — 2026-10-19
 
 ### 编辑自定义提供商时，明文 API Key 不回填、且被默认切到「环境变量」模式

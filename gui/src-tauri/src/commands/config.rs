@@ -10,7 +10,7 @@ use tauri::Manager;
 use sinocode_core::config::ProviderEntry;
 use sinocode_models::provider::create_provider;
 use sinocode_models::router::AUTO_MODEL_SELECT;
-use sinocode_models::types::{ChatMessage as ModelChatMessage, ChatRequest};
+use sinocode_models::types::{ChatMessage as ModelChatMessage, ChatRequest, ChatStreamChunk};
 use sinocode_sandbox::guard::SandboxGuard;
 
 use crate::commands::plugins::reload_plugin_runtime;
@@ -529,8 +529,10 @@ pub(crate) async fn get_env_var(key: String) -> Option<String> {
 
 /// 测试 LLM 提供商连接
 ///
-/// 使用提供的配置创建临时 provider，发送一个最小化测试请求。
+/// 使用提供的配置创建临时 provider，发送一个最小化流式测试请求。
 /// 成功返回 Ok(模型回复文本)，失败返回 Err(错误信息)。
+///
+/// 探活判据是「收到首个流式数据块」而非「整轮生成结束」——详见函数体内的说明。
 ///
 /// v1.0.375：加 State 参数做兜底——当前端没传 api_key 也没传 api_key_env 时，
 /// 从当前运行时 config.general.providers 里按 provider_type 匹配读取已保存的
@@ -648,7 +650,7 @@ pub(crate) async fn test_connection(
     // 创建临时 provider
     let provider = create_provider(config).map_err(|e| format!("创建提供商失败: {}", e))?;
 
-    // 构建最小化测试请求
+    // 构建最小化测试请求（流式：首个数据块即可确认端点可达且鉴权通过）
     let request = ChatRequest {
         model: provider.default_model().to_string(),
         messages: vec![ModelChatMessage::user(
@@ -658,33 +660,73 @@ pub(crate) async fn test_connection(
         tool_choice: None,
         max_tokens: Some(16),
         temperature: Some(0.0),
-        stream: Some(false),
+        stream: Some(true),
         stop: None,
         extended_thinking: None,
         cancel_token: None,
     };
 
-    // 使用 tokio::time::timeout 限制测试请求时间（15 秒）
-    let result =
-        tokio::time::timeout(std::time::Duration::from_secs(15), provider.chat(request)).await;
+    // 探活改用流式，且只等「首个数据块」。
+    // 旧实现用非流式 chat() + 15s 外层超时，必须等整轮生成结束；思考型模型
+    // （DeepSeek-R1 / Qwen thinking / Claude extended thinking）在吐出 "OK" 之前
+    // 会先生成大量思考 token，叠加国内网关冷启动与 TLS 握手重试，整轮常超 15s，
+    // 于是出现「该模型实际可用、连接测试却报超时」的误判。流式下首块一到即判成功，
+    // 慢思考不再是失败条件；端点真死时仍在预算内快速报错。
+    const PROBE_BUDGET_SECS: u64 = 60;
+    const PROBE_DRAIN_SECS: u64 = 10;
+    const PROBE_EXCERPT_CHARS: usize = 80;
 
-    match result {
-        Ok(Ok(response)) => {
-            let reply = response
-                .choices
-                .first()
-                .map(|c| c.message.content.as_text())
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if reply.is_empty() {
-                Ok("连接成功（空响应）".to_string())
-            } else {
-                Ok(format!("连接成功: {}", reply))
+    use futures::StreamExt;
+    let probe_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(PROBE_BUDGET_SECS);
+    let mut stream =
+        match tokio::time::timeout_at(probe_deadline, provider.chat_stream(request)).await {
+            Err(_) => {
+                return Err(format!(
+                    "连接测试超时（{} 秒未收到流式响应），请检查网络或 API 端点",
+                    PROBE_BUDGET_SECS
+                ))
             }
+            Ok(Err(e)) => return Err(format!("连接测试失败: {}", e)),
+            Ok(Ok(stream)) => stream,
+        };
+
+    let chunk_text = |chunk: &ChatStreamChunk| -> String {
+        chunk
+            .choices
+            .iter()
+            .map(|c| c.delta.content.clone().unwrap_or_default())
+            .collect::<String>()
+    };
+
+    let mut reply = match tokio::time::timeout_at(probe_deadline, stream.next()).await {
+        Err(_) => {
+            return Err(format!(
+                "连接测试超时（{} 秒未收到首个数据块），请检查网络或 API 端点",
+                PROBE_BUDGET_SECS
+            ))
         }
-        Ok(Err(e)) => Err(format!("连接测试失败: {}", e)),
-        Err(_) => Err("连接测试超时（15秒），请检查网络或 API 端点".to_string()),
+        Ok(None) => return Err("连接测试失败：服务端未返回任何数据".to_string()),
+        Ok(Some(Err(e))) => return Err(format!("连接测试失败: {}", e)),
+        Ok(Some(Ok(chunk))) => chunk_text(&chunk),
+    };
+
+    // 连通性此时已确认：再给一小段排空预算，只为凑出可读的回复摘录，
+    // 排空阶段的超时或中断一律按成功处理（不因此判失败）。
+    let drain_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(PROBE_DRAIN_SECS);
+    while reply.chars().count() < PROBE_EXCERPT_CHARS {
+        match tokio::time::timeout_at(drain_deadline, stream.next()).await {
+            Ok(Some(Ok(chunk))) => reply.push_str(&chunk_text(&chunk)),
+            _ => break,
+        }
+    }
+
+    let reply = reply.trim().to_string();
+    if reply.is_empty() {
+        Ok("连接成功（模型已响应，未返回文本内容）".to_string())
+    } else {
+        Ok(format!("连接成功: {}", reply))
     }
 }
 
